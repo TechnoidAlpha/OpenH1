@@ -14,6 +14,7 @@ Who does what:
   modes would refuse it: royale_insertion_creating, which the game engine's
   remap asks, says TRUE while it is made. The network carries the vehicles to
   the clients, as it carries the Pelicans.
+- The host seats a slot in one at a match second (the switch's second form).
 - The host logs each made vehicle each match second, and at once when its
   dead bit, its riders or its side of the fire's front changes; every machine
   logs its count of vehicles by kind at match second 60 and at RESULTS' first
@@ -87,9 +88,10 @@ static struct
 	boolean switch_on;
 	long seat_second;
 	long seat_slot;
-	/* the host's: made (once a match), and TRUE while object_new makes one
-	(royale_vehicles_creating) */
+	/* the host's: made (once a match), the seat asked (once), and TRUE while
+	object_new makes one (royale_vehicles_creating) */
 	boolean made;
+	boolean seat_done;
 	boolean creating;
 	/* the vehicles watched, and the match second last logged (NONE none) */
 	short count;
@@ -238,6 +240,113 @@ static void royale_vehicles_make(
 			}
 		}
 	}
+}
+
+/* ---- seating a slot (the host's) */
+
+/* the player of a slot, NONE if none */
+static long royale_vehicles_player_of_slot(
+	long slot)
+{
+	struct data_iterator iterator;
+
+	data_iterator_new(&iterator, player_data);
+	while (data_iterator_next(&iterator))
+	{
+		if (DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index) == slot)
+			return iterator.datum_index;
+	}
+	return NONE;
+}
+
+/* a vehicle's driver's seat while it is free, NONE if none */
+static short royale_vehicles_free_driver_seat(
+	long vehicle_index)
+{
+	short seat_count = unit_definition_get(object_get(vehicle_index)->definition_index)->unit.seats.count;
+	short seat_index;
+
+	for (seat_index = 0; seat_index < seat_count; seat_index++)
+	{
+		if (unit_seat_is_driver(vehicle_index, seat_index) && !unit_seat_filled(vehicle_index, seat_index))
+			return seat_index;
+	}
+	return NONE;
+}
+
+/* (a test's: the switch's make:<second>:<slot>) at that match second, the
+slot's player, on foot and alive whatever their Royale state, into the
+driver's seat of the nearest made vehicle not dead with that seat free */
+static void royale_vehicles_seat(
+	void)
+{
+	long slot = royale_vehicles.seat_slot;
+	long player_index = royale_vehicles_player_of_slot(slot);
+	struct player_datum *player = player_index != NONE ? player_try_and_get(player_index) : NULL;
+	struct object_datum *unit;
+	long nearest_index = NONE;
+	short nearest_number = NONE;
+	short nearest_seat = NONE;
+	real nearest_distance = 0.0f;
+	short index;
+
+	royale_vehicles.seat_done = TRUE;
+	if (!player)
+	{
+		platform_log("royale vehicles: slot %ld cannot sit: not in the game", slot);
+		return;
+	}
+	unit = player->unit_index != NONE ? object_try_and_get(player->unit_index) : NULL;
+	if (!unit)
+	{
+		platform_log("royale vehicles: slot %ld (state %d) cannot sit: no unit", slot, royale_player_state(player_index));
+		return;
+	}
+	if (TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+	{
+		platform_log("royale vehicles: slot %ld (state %d) cannot sit: dead", slot, royale_player_state(player_index));
+		return;
+	}
+	if (unit->object.parent_object_index != NONE)
+	{
+		platform_log("royale vehicles: slot %ld (state %d) cannot sit: seated", slot, royale_player_state(player_index));
+		return;
+	}
+	for (index = 0; index < royale_vehicles.count; index++)
+	{
+		struct royale_vehicles_watched const *vehicle = &royale_vehicles.vehicles[index];
+		struct object_datum *object = vehicle->object_index != NONE ? object_try_and_get(vehicle->object_index) : NULL;
+		short seat_index;
+		real distance;
+
+		if (!object || TEST_FLAG(object->object.damage_flags, _object_dead_bit))
+			continue;
+		seat_index = royale_vehicles_free_driver_seat(vehicle->object_index);
+		if (seat_index == NONE)
+			continue;
+		distance = distance_squared3d(&unit->object.position, &object->object.position);
+		if (nearest_index == NONE || distance < nearest_distance)
+		{
+			nearest_index = vehicle->object_index;
+			nearest_number = index;
+			nearest_seat = seat_index;
+			nearest_distance = distance;
+		}
+	}
+	if (nearest_index == NONE)
+	{
+		platform_log("royale vehicles: slot %ld (state %d) cannot sit: no free vehicle", slot,
+			royale_player_state(player_index));
+		return;
+	}
+	if (!unit_enter_seat(player->unit_index, nearest_index, nearest_seat))
+	{
+		platform_log("royale vehicles: slot %ld (state %d) cannot sit: unit_enter_seat refused %d's seat %d", slot,
+			royale_player_state(player_index), nearest_number, nearest_seat);
+		return;
+	}
+	platform_log("royale vehicles: slot %ld (state %d) takes the driver's seat of %d (seat %d, %.1f away)", slot,
+		royale_player_state(player_index), nearest_number, nearest_seat, sqrtf(nearest_distance));
 }
 
 /* ---- watching them */
@@ -412,6 +521,11 @@ void royale_vehicles_tick(
 	{
 		if (!royale_vehicles.made && phase == ROYALE_PHASE_INSERTION)
 			royale_vehicles_make();
+		if (royale_vehicles.made && !royale_vehicles.seat_done && royale_vehicles.seat_second != NONE &&
+			second >= royale_vehicles.seat_second)
+		{
+			royale_vehicles_seat();
+		}
 	}
 	else if (phase != ROYALE_PHASE_LOBBY && second != royale_vehicles.last_second)
 	{
@@ -450,6 +564,7 @@ void royale_vehicles_reset(
 	royale_vehicles.seat_second = NONE;
 	royale_vehicles.seat_slot = NONE;
 	royale_vehicles.made = FALSE;
+	royale_vehicles.seat_done = FALSE;
 	royale_vehicles.creating = FALSE;
 	royale_vehicles.count = 0;
 	for (index = 0; index < ROYALE_GLASSED_MAXIMUM_VEHICLES; index++)
