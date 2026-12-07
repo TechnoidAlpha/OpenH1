@@ -136,6 +136,7 @@ static long control_unit=NONE;
 static boolean fail_allocation;
 static boolean require_detached,detached_before_construction;
 static int damage_replayed_events,kill_calls,damage_replaying_kill,damage_replaying_killer_score;
+static int damage_replaying_no_statistics;
 static long damage_replaying_killer=NONE;
 /* Narrow storage views for the real damage reset and report sender. The
    source controls queue consumption; serialization/delivery ends at capture. */

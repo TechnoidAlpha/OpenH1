@@ -70,6 +70,8 @@ are).
 int config_boolean(char const *name);
 void platform_log(char const *format, ...);
 unsigned long game_options_random_seed(void);
+/* network_damage.c */
+boolean network_damage_replaying_no_statistics(void);
 
 #define DUEL_COUNTDOWN_SECONDS 3
 #define DUEL_FIGHT_SECONDS 60
@@ -348,7 +350,8 @@ animation and sound, as the line watches it fall). The no-statistics death
 still runs game_engine_player_killed as the player's
 suicide, whose line the HUD would print: the unit is noted, and
 duel_death_message drops that line (as mcc_ui_teams.c's team change makes
-its own death no one's) */
+its own death no one's). A client, which notes nothing, knows the death by
+the host's killing blow, dealt with no statistics */
 static void duel_end_unit(
 	long player_index,
 	long unit_index,
@@ -393,7 +396,23 @@ long duel_death_message(
 	long slot = duel_slot(dead_player_index);
 	long unit_index;
 
-	if (!duel_active() || slot < 0 || slot >= DUEL_RULES_MAXIMUM_SLOTS || duel.ended_unit[slot] == NONE)
+	if (!duel_active() || slot < 0 || slot >= DUEL_RULES_MAXIMUM_SLOTS)
+		return message;
+	/* (a client, which has no ended_unit: the host's killing blow of the
+	player's unit, as their own suicide, dealt with no statistics. In a Duel
+	game that is Duel's own end: a player who quits dies so too, but their
+	line is the quit's, and a team move's death needs teams, which a Duel
+	game has none of) */
+	if (!duel_host())
+	{
+		if (killing_player_index != dead_player_index || !network_damage_replaying_no_statistics())
+			return message;
+		if (duel.hud_log)
+			platform_log("duel hud: player %ld's unit ended by the host, as its killing blow says (a client), "
+				"message %ld dropped", slot, message);
+		return NONE;
+	}
+	if (duel.ended_unit[slot] == NONE)
 		return message;
 	unit_index = duel.ended_unit[slot];
 	duel.ended_unit[slot] = NONE;
