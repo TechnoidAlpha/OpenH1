@@ -23,5 +23,15 @@ const char *xgpu_vulkan_lt2_material_name(uint32_t material);
 LT2_MATERIALS_BUFFER) for the frame's dispatches: called by lane I's begin
 entry, before any of them */
 void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame);
+/* a material's emission_scale (the table's, else 1) */
+float xgpu_vulkan_lt2_material_emission_scale(uint32_t material);
+/* whether its entry sets an emission_scale */
+int xgpu_vulkan_lt2_material_emission_set(uint32_t material);
+/* an object's glow's emitted radiance over what it draws, before its
+material's emission_scale (lane D's moving glows', the bake's still
+objects'): its entry's glow_light, else XGPU_VULKAN_LT2_OBJECT_GLOW_LIGHT
+(xgpu_vulkan_lt2_materials.c; HALO_LT2_OBJECT_GLOW_LIGHT, checking, in its
+place) */
+float xgpu_vulkan_lt2_material_glow_light(uint32_t material);
 
 #endif

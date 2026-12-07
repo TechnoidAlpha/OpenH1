@@ -20,10 +20,12 @@
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/section_7" x="28" y="231"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_stereo_spread" x="28" y="253"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_resampler" x="28" y="278"/>
-		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_menu_sounds" x="28" y="303"/>
-		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_inhouse_prebake" x="28" y="328"/>
-		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_speaker_render" x="28" y="353"/>
-		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_crossover_hz" x="28" y="378"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_doppler" x="28" y="303"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_buffer_frames" x="28" y="328"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_menu_sounds" x="28" y="353"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_inhouse_prebake" x="28" y="378"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_speaker_render" x="28" y="403"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_crossover_hz" x="28" y="428"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/button_bar" x="0" y="448"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/button_bar" role="buttons" type="column_list" box="0 0 640 28" place="foot">
@@ -177,6 +179,36 @@
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/resampler_spinner" type="spinner" box="0 1 140 23" wide="40 120" past="60 60" header="bitmaps/arrow_sm_left" header_box="-6 6 0 18" footer="bitmaps/arrow_sm_right" footer_box="140 6 146 18">
 		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 0" items="XBOX|CLEAN|CLASSIC" scale="1 1.2"/>
 	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_doppler" box="0 0 344 24" wide="-106 244" past="-143 193" picture="main_menu/settings/row_tall">
+		<text color="#FF2896FF"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/doppler_label" x="0" y="0"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/doppler_spinner" x="188" y="0"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/doppler_seg0" x="188" y="2"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/doppler_seg1" x="240" y="2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/doppler_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="10" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/doppler_seg0" type="text" box="0 0 48 20" wide="40 0" past="60 0" place="keep_ends" picture="main_menu/settings/segment_tall">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 1" flags="no_focus_test" text="ON" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/doppler_seg1" type="text" box="0 0 48 20" wide="40 0" past="60 0" place="keep_ends" picture="main_menu/settings/segment_tall">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 1" flags="no_focus_test" text="OFF" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/doppler_spinner" type="spinner" box="0 1 140 23" wide="40 120" past="60 60" header="bitmaps/arrow_sm_left" header_box="-6 6 0 18" footer="bitmaps/arrow_sm_right" footer_box="140 6 146 18">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 0" items="ON|OFF" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_buffer_frames" box="0 0 344 24" wide="-106 244" past="-143 193" picture="main_menu/settings/row_tall">
+		<text color="#FF2896FF"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/buffer_frames_label" x="0" y="0"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/buffer_frames_spinner" x="188" y="0"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/buffer_frames_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="11" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/buffer_frames_spinner" type="spinner" box="0 1 140 23" wide="40 120" past="60 60" header="bitmaps/arrow_sm_left" header_box="-6 6 0 18" footer="bitmaps/arrow_sm_right" footer_box="140 6 146 18">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 0" items="AUTO|128 (3 MS)|256 (5 MS)|512 (11 MS)|1024 (21 MS)|2048 (43 MS)|4096 (85 MS)|8192 (171 MS)" scale="1 1.2"/>
+	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/op_menu_sounds" box="0 0 344 24" wide="-106 244" past="-143 193" picture="main_menu/settings/row_tall">
 		<text color="#FF2896FF"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/menu_sounds_label" x="0" y="0"/>
@@ -185,7 +217,7 @@
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/menu_sounds_seg1" x="240" y="2"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/menu_sounds_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
-		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="10" scale="1 1.2"/>
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="12" scale="1 1.2"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/menu_sounds_seg0" type="text" box="0 0 48 20" wide="40 0" past="60 0" place="keep_ends" picture="main_menu/settings/segment_tall">
 		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 1" flags="no_focus_test" text="ON" scale="1 1.2"/>
@@ -204,7 +236,7 @@
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_seg1" x="240" y="2"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
-		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="11" scale="1 1.2"/>
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="13" scale="1 1.2"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/inhouse_prebake_seg0" type="text" box="0 0 48 20" wide="40 0" past="60 0" place="keep_ends" picture="main_menu/settings/segment_tall">
 		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 1" flags="no_focus_test" text="ON" scale="1 1.2"/>
@@ -223,7 +255,7 @@
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_seg1" x="248" y="2"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
-		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="12" scale="1 1.2"/>
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="14" scale="1 1.2"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/speaker_render_seg0" type="text" box="0 0 56 20" wide="40 0" past="60 0" place="keep_ends" picture="main_menu/settings/segment_tall">
 		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 1" flags="no_focus_test" text="XBOX" scale="1 1.2"/>
@@ -240,7 +272,7 @@
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/crossover_hz_spinner" x="188" y="0"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/crossover_hz_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
-		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="13" scale="1 1.2"/>
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/labels" index="15" scale="1 1.2"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/advanced_audio/crossover_hz_spinner" type="spinner" box="0 1 140 23" wide="40 120" past="60 60" header="bitmaps/arrow_sm_left" header_box="-6 6 0 18" footer="bitmaps/arrow_sm_right" footer_box="140 6 146 18">
 		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 0" items="OFF|60 HZ|80 HZ|100 HZ|120 HZ" scale="1 1.2"/>

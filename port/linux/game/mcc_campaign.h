@@ -21,7 +21,12 @@ boolean mcc_campaign_unlimited_ammo(void);
 real mcc_campaign_mix_gain(boolean music);
 int mcc_campaign_validate(void const *in, unsigned long bytes);
 int mcc_campaign_restore(void const *in, unsigned long bytes);
+/* game.mcc_breadcrumbs, or a demo's playback's recorded rule. */
+boolean mcc_campaign_breadcrumbs_setting(void);
 /* Implemented beside the native interpreter's private stack declarations. */
 void mcc_sleep_forever_evaluate(short function, long thread, boolean initialize);
 void mcc_script_finished_evaluate(short function, long thread, boolean initialize);
+/* The map's breadcrumbs_navpoints_enabled_override (mcc_scripts.c gives it
+ * map-local storage); FALSE when the map has none. */
+boolean mcc_breadcrumbs_override(void);
 #endif

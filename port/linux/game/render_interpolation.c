@@ -134,6 +134,7 @@ the frame takes its view.
 #include "devices/device_machines.h"
 #include "devices/device_definitions.h"
 #include "passenger_camera.h"
+#include "dead_spectate.h" /* port/linux/game/dead_spectate.c */
 #include "sim_rate.h"
 #include "demo.h"
 #include "network_standard.h"
@@ -1021,6 +1022,12 @@ static void frame_blend(
 	a.scale = 1.0f;
 	b.position = *position_b;
 	b.scale = 1.0f;
+	/* (each with its basis, not none: a frame that did not move, a gun
+	turret's a player drives, is drawn as it is (matrix_blend_rotations),
+	which with no basis was every node of the vehicle and what it carries at
+	its root's place, nothing drawn) */
+	basis_from_quaternion(rotation_a, &a);
+	basis_from_quaternion(rotation_b, &b);
 	ra.quaternion = *rotation_a;
 	ra.is_rotation = TRUE;
 	rb.quaternion = *rotation_b;
@@ -5130,6 +5137,35 @@ static struct observer_result const *render_interpolation_blended_camera(
 			camera->blended.position.x += drawn[0].position.x - nodes[0].position.x;
 			camera->blended.position.y += drawn[0].position.y - nodes[0].position.y;
 			camera->blended.position.z += drawn[0].position.z - nodes[0].position.z;
+			/* (the snapshots start again after) */
+			camera->valid = FALSE;
+			return &camera->blended;
+		}
+	}
+	/* A dead player's view of a teammate (dead_spectate.c: from behind, or
+	through their eyes) is placed by the teammate's unit as it stands now,
+	once a frame (the dead camera's, and the director's eyes'). Blended from
+	its snapshots (each taken at the first frame after a tick, with a
+	different number of the open tick's sub-steps run by then at 60 and 120),
+	it lurched ahead and back along the teammate's path each tick, a step a
+	tick behind the teammate as drawn, who is drawn from their newest
+	sub-steps in a network game (render_interpolation_lead_wanted): watching
+	one in a Ghost snapped between the ticks. It is drawn where the observer
+	has it, moved with the unit from where it is to where it is drawn, as a
+	scripted camera relative to an object is (above) */
+	{
+		long followed_index = dead_spectate_followed_unit(local_player_index);
+
+		if (followed_index != NONE && render_interpolation_object_node_matrices(followed_index))
+		{
+			real_point3d centre = object_get(followed_index)->object.bounding_sphere_center;
+			real_point3d drawn = centre;
+
+			render_interpolation_object_point(followed_index, &drawn);
+			camera->blended = *observer;
+			camera->blended.position.x += drawn.x - centre.x;
+			camera->blended.position.y += drawn.y - centre.y;
+			camera->blended.position.z += drawn.z - centre.z;
 			/* (the snapshots start again after) */
 			camera->valid = FALSE;
 			return &camera->blended;

@@ -129,6 +129,7 @@ void world_scene_map_loaded(void) { scene_loads++; }
 void world_scene_map_unloaded(void) {}
 void world_scene_bsp_switched(short bsp_index) { (void)bsp_index; }
 void world_scene_frame_begin(void) { scene_frames++; }
+int world_scene_lighting_samples(long object_index, float points[5][4]) { (void)object_index; (void)points; return 0; }
 void world_sdf_map_loaded(void) {}
 void world_sdf_map_unloaded(void) {}
 void world_sdf_bsp_switched(short bsp_index) { (void)bsp_index; }
@@ -242,6 +243,13 @@ void world_ao_grid(struct world_proxy const *proxies, long count, float const ca
 	memset(grid, 0, sizeof(float) * 8);
 	memcpy(grid[0], camera, sizeof(float) * 3);
 	cells[0][0] = (unsigned int)count;
+}
+
+/* (the owners' lighting points to the renderer: d3d8_device.c's) */
+void halo_world_ao_lighting(float const (*points)[5][4], int owners)
+{
+	(void)points;
+	(void)owners;
 }
 
 void halo_world_ao_window(float const field[2][4], float const parameters[2][4], float const (*proxies)[3][4],

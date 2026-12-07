@@ -93,6 +93,8 @@ not the game's memory) */
 #undef malloc
 #undef free
 #undef realloc
+#undef calloc
+#undef strdup
 
 /* ---------- constants */
 

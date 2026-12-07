@@ -1,0 +1,97 @@
+// LT2_BAKE_AUDIT.COMP
+//
+// lt2, lane C: the bake audit's summary of each texel (HALO_LT2_AUDIT, xgpu_vulkan_lt2_bake.c's lt2_bake_audit_dump;
+// tools/lt2_audit.py reads it), once a whole bake is there. Two texels of the RGBA32_UINT image in LT2_IMAGE_OWN_STILL
+// a bake texel (as lt/lt2_bake_pack.comp's), 16 half floats, none clamped (a texel past floats' range shows as one):
+//   a.x the lamps' luminance (their mean, E / pi), the gather's
+//   a.y the lamps' mean over the even-numbered samples and over the odd ones (lt/lt2_bake.comp's audit halves: their
+//       difference is the noise), a.z the gather's
+//   a.w the lightmap page's luminance at the texel (^2.2, as the anchor reads it; 0 none), the bake low-passed over the
+//       lightmap's texel there (the anchor's low: its rest and narrow suns, lt2_still_low_pass)
+//   b.x the bake's own flat light there (the anchor's centre, rest and narrow suns), the narrow suns' part of it
+//   b.y the texel's triangle's near lamps (entries with a chance), the share of its samples that met a back face
+//   b.z its samples, 1 where it is held (sampled and on the open side)
+//   b.w its sums' bad values as bits (not halves): 1 a NaN, 2 an infinity, 4 a negative lamps' or gather's sum
+// own.work: x the first texel, y the texels, z the audit halves' first word in lt2's own buffer, w the image's width.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+uint lt2_audit_bad(vec4 q)
+{
+    return (any(isnan(q)) ? 1u : 0u) | (any(isinf(q)) ? 2u : 0u);
+}
+
+void main()
+{
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, 0u, t))
+        return;
+    vec4 q0 = lt2_bake_quad(t, 0u), q1 = lt2_bake_quad(t, 1u), q2 = lt2_bake_quad(t, 2u), q3 = lt2_bake_quad(t, 3u),
+        q4 = lt2_bake_quad(t, 4u);
+    vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    float count = max(q0.w, 1.0), gathered = max(q3.w, 1.0);
+    float lamps = dot(q0.rgb, luma) / count, gather = dot(q3.rgb, luma) / gathered;
+    uint bad = lt2_audit_bad(q0) | lt2_audit_bad(q1) | lt2_audit_bad(q2) | lt2_audit_bad(q3) | lt2_audit_bad(q4) |
+        (any(lessThan(q0.rgb, vec3(0.0))) || any(lessThan(q3.rgb, vec3(0.0))) ? 4u : 0u);
+    // (the halves: lt/lt2_bake.comp's sums over the even- and odd-numbered samples (numbered from 0), each half of
+    // them; the gather's of the samples that met no back face, near enough all of them on the open side)
+    uint at = own.work.z + 4u * t;
+    vec4 halves = uintBitsToFloat(uvec4(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at],
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 1u], lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 2u],
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 3u]));
+    float even = max(ceil(q0.w * 0.5), 1.0), odd = max(floor(q0.w * 0.5), 1.0);
+    // (the texel's place: its triangle, barycentrics and interpolated normal; the anchor's page and low-pass there)
+    float page = 0.0, low = 0.0, own_light = 0.0, sun = 0.0, near_entries = 0.0;
+    uint triangle, r, i, j;
+    if (lt2_bake_point(t, triangle, r, i, j))
+    {
+        uint mesh = table.words[LT2_BAKE_HEADER + 1u], triangles = table.words[LT2_BAKE_HEADER + 2u];
+        uint record = mesh << 2, corners = table.words[record], attributes = table.words[record + 1u];
+        vec2 b = vec2(float(i), float(j)) / float(r);
+        vec3 bary = vec3(1.0 - b.x - b.y, b.x, b.y), n = vec3(0.0);
+        for (int c = 0; c < 3; c++)
+            n += bary[c] * lt2_unfold(unpackSnorm2x16(table.words[attributes + 6u * table.words[corners +
+                triangle * 3u + uint(c)] + 2u]));
+        n = dot(n, n) > 0.0 ? normalize(n) : vec3(0.0, 0.0, 1.0);
+        vec3 centre;
+        if (lt2_still_flat_at(triangle, b, n, centre))
+        {
+            own_light = centre.x + centre.y;
+            sun = centre.y;
+            uint slot;
+            vec2 size, uv[3];
+            if (lt2_still_lightmap_page(mesh, triangle, slot, size, uv))
+            {
+                page = dot(lt2_still_lightmap_sample(slot, size, bary.x * uv[0] + bary.y * uv[1] + bary.z * uv[2]),
+                    luma);
+                vec3 parts = lt2_still_low_pass(triangle, bary, n, centre, size, uv);
+                low = parts.x + parts.y;
+            }
+        }
+        uint count_lamps = lt2_bake_word(0u), near_at;
+        if (lt2_bake_near_list(triangle, count_lamps, near_at))
+        {
+            uint below = 0u;
+            for (uint m = 0u; m < LT2_BAKE_NEAR; m++)
+            {
+                uint word = lt2_bake_word(near_at + m), upto = word >> 16;
+                near_entries += upto > below && (word & 0xFFFFu) < count_lamps ? 1.0 : 0.0;
+                below = upto;
+            }
+        }
+    }
+    uvec4 a = uvec4(packHalf2x16(vec2(lamps, gather)), packHalf2x16(vec2(halves.x / even, halves.y / odd)),
+        packHalf2x16(vec2(halves.z / even, halves.w / odd)), packHalf2x16(vec2(page, low)));
+    uvec4 c = uvec4(packHalf2x16(vec2(own_light, sun)),
+        packHalf2x16(vec2(near_entries, q0.w > 0.0 ? q1.w / q0.w : 1.0)),
+        packHalf2x16(vec2(q0.w, lt2_bake_held(t) ? 1.0 : 0.0)), bad);
+    uint width = max(own.work.w, 2u), place = 2u * t;
+    imageStore(lt2_uint_out[LT2_IMAGE_OWN_STILL], ivec2(int(place % width), int(place / width)), a);
+    imageStore(lt2_uint_out[LT2_IMAGE_OWN_STILL], ivec2(int((place + 1u) % width), int((place + 1u) / width)), c);
+}

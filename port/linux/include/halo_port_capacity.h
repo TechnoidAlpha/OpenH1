@@ -165,11 +165,14 @@ the network, so machines with other limits still play the same game.
 Android's and Linux arm64's (boards and phones' cores)
 keep the Xbox's. (The transparent geometry groups: below.)
 
-The lights found past the rasterizer's 128 are not lit (MAXIMUM_LIGHTS_PER_
-WINDOW, and the enhanced lights' 128-bit masks): more of them are more
-lights to choose the 128 from (dynamic_lights.c ranks them, most visible
-first) and more lens flares (a plasma bolt's glow), each an occlusion test
-and a quad.
+The lights found past the rasterizer's 128 are not lit by classic
+(MAXIMUM_LIGHTS_PER_WINDOW, and the enhanced lights' 128-bit masks): more
+of them are more lights to choose the 128 from (dynamic_lights.c ranks
+them, most visible first) and more lens flares (a plasma bolt's glow), each
+an occlusion test and a quad. The ray-traced lighting lights every one
+found (dynamic_lights_beyond), so the desktop builds find every light in
+view: as many as a map has (HALO_PORT_MAXIMUM_LIGHTS_PER_MAP), none left
+unfound in the fight with the most.
 
 The Steam Frame (Linux arm64 with HALO_VR): twice the Xbox's of each, a
 first guess to tune on the headset. What each costs, from the code: a
@@ -196,7 +199,7 @@ and at 512/128; raise them if the frame has room, lower the runs if not. */
 #define HALO_PORT_MAXIMUM_RENDERED_LIGHTS 256 /* (128) */
 #else
 #define HALO_PORT_MAXIMUM_RENDERED_PARTICLE_GROUPS 2048 /* (512) */
-#define HALO_PORT_MAXIMUM_RENDERED_LIGHTS 512 /* (128) */
+#define HALO_PORT_MAXIMUM_RENDERED_LIGHTS 4096 /* (128): HALO_PORT_MAXIMUM_LIGHTS_PER_MAP's */
 #endif
 
 /* ---------- AI

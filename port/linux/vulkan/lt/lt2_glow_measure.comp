@@ -1,0 +1,90 @@
+// LT2_GLOW_MEASURE.COMP
+//
+// lt2, lane C: what the structure's self-illuminated triangles draw (xgpu_vulkan_lt2_bake.c's lt2_bake_glows, the
+// Remaster's glows, #1785): each listed triangle's emission as its material's evaluation draws it (lt/material.glsl's
+// material_environment: S T, linear), its mean over the triangle, for the CPU to read. The lamps' (radiosity power)
+// over their radiosity's radiance give the BSP's lamp ratio; the glows' (none) times that ratio their light. And what
+// each shows on screen, its lightmap's light in too, as classic's passes draw it (the lightmap pass's light times the
+// material colour, plus S, by the texture pass's T, in Halo's gamma, clamped: a lamp's own lightmap texel holds the
+// light the tool gave it, which is most of how bright it shows): the lamps' measure of their drawn radiance.
+// The buffer (the list's slot, LT2_BAKE_LIST_BUFFER, host memory for this one dispatch): word 0 the count, then the
+// triangles (the structure's mesh's indices), then 8 words a triangle: its mean emission (rgb, linear), its area, its
+// mean shown radiance (rgb, linear), the share of its samples whose lightmap was there to read.
+// Each material is measured still (MATERIAL_STILL_FRAME): the same at every moment, so the bake's key is too.
+// own.work: y the count (lt2_bake_run's).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+// (each material as still: its animations at their means, no texture animation (lt/material.glsl), so what a glow
+// draws, and the bake's light of it and its key, are not the moment's it was measured at)
+#define MATERIAL_STILL_FRAME
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+#define GLOW_LIST lt2_buffers[LT2_BAKE_LIST_BUFFER].words
+#include "lt2_glow_points.glsl"
+
+void main()
+{
+    uint k = gl_GlobalInvocationID.x, count = own.work.y;
+    if (k >= count)
+        return;
+    uint out_at = 1u + count + k * 8u;
+    Committed c;
+    c.t = 0.0;
+    c.custom = 0;
+    c.geometry = 0;
+    c.sbt = table.words[LT2_BAKE_HEADER + 1u];
+    c.primitive = GLOW_LIST[1u + k];
+    c.instance = HIT_INSTANCE_UNKNOWN;
+    c.barycentrics = vec2(1.0 / 3.0);
+    c.to_world = mat4x3(1.0);
+    uint material;
+    vec2 st, uv[3];
+    vec3 position[3];
+    mat3 tbn;
+    vec3 emission = vec3(0.0), shown = vec3(0.0);
+    float area = 0.0, paged = 0.0;
+    if (c.primitive < table.words[LT2_BAKE_HEADER + 2u] && hit_surface(c, material, st, uv, position, tbn))
+    {
+        area = 0.5 * length(cross(position[1] - position[0], position[2] - position[0]));
+        // (each point read as a pixel close by draws it: the maps' own texels, GLOW_FOOTPRINT)
+        vec2 dx = GLOW_FOOTPRINT, dy = GLOW_FOOTPRINT;
+        for (uint s = 0u; s < GLOW_SAMPLES; s++)
+        {
+            vec2 q = glow_point(s);
+            vec2 at = (1.0 - q.x - q.y) * uv[0] + q.x * uv[1] + q.y * uv[2];
+            Material m = material_environment(material, at, dx, dy, tbn, -tbn[2], pass.owners.y);
+            if (!m.known)
+                continue;
+            emission += max(m.emission, vec3(0.0));
+            // (as shown: (the lightmap's light x the material colour + S) x T, the gamma framebuffer's, clamped)
+            vec3 lightmap;
+            vec3 bary = vec3(1.0 - q.x - q.y, q.x, q.y);
+            if (lt2_still_lightmap_at(c.sbt & (HIT_MESHES - 1u), c.primitive, bary, lightmap))
+                paged += 1.0;
+            else
+                lightmap = vec3(0.0);
+            vec3 lit = pow(max(lightmap, vec3(0.0)), vec3(1.0 / 2.2)) * pow(max(m.diffuse, vec3(0.0)), vec3(1.0 / 2.2));
+            shown += pow(clamp(lit + pow(max(m.emission, vec3(0.0)), vec3(1.0 / 2.2)), 0.0, 1.0), vec3(2.2));
+        }
+        emission /= float(GLOW_SAMPLES);
+        shown /= float(GLOW_SAMPLES);
+        paged /= float(GLOW_SAMPLES);
+    }
+    if (any(isnan(emission)) || any(isinf(emission)))
+        emission = vec3(0.0);
+    if (any(isnan(shown)) || any(isinf(shown)))
+        shown = vec3(0.0);
+    GLOW_LIST[out_at] = floatBitsToUint(emission.r);
+    GLOW_LIST[out_at + 1u] = floatBitsToUint(emission.g);
+    GLOW_LIST[out_at + 2u] = floatBitsToUint(emission.b);
+    GLOW_LIST[out_at + 3u] = floatBitsToUint(area);
+    GLOW_LIST[out_at + 4u] = floatBitsToUint(shown.r);
+    GLOW_LIST[out_at + 5u] = floatBitsToUint(shown.g);
+    GLOW_LIST[out_at + 6u] = floatBitsToUint(shown.b);
+    GLOW_LIST[out_at + 7u] = floatBitsToUint(paged);
+}

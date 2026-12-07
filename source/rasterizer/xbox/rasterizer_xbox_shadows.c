@@ -2623,6 +2623,18 @@ it hidden behind a wall). Nothing of it is drawn without a ping. */
 
 static short ping_outline_stencil_mode = NONE;
 
+/* port: the render states the outline's passes change, kept as its begin
+found them and given back at its end. Its end set back colour writes, the
+depth test and the stencil, but not the fog, which the game sets once
+(_rasterizer_initialize) and never again: after the first outline every
+fogged draw of the game went unfogged, the world's atmospheric fog gone and
+each of its shaders made again without fog, mid-play (a burst of compiles
+the first time a unit or vehicle was pinged) */
+static D3DRENDERSTATETYPE const ping_outline_states[] = {
+	D3DRS_FOGENABLE, D3DRS_ALPHATESTENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZBIAS, D3DRS_ZENABLE, D3DRS_ZFUNC,
+	D3DRS_COLORWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_CULLMODE };
+static DWORD ping_outline_kept[NUMBEROF(ping_outline_states)];
+
 static void ping_outline_projection(
 	real offset_x,
 	real offset_y)
@@ -2660,6 +2672,8 @@ static void ping_outline_projection(
 boolean rasterizer_ping_outline_begin(
 	void)
 {
+	long index;
+
 	if (global_window_parameters.rasterizer_target != _rasterizer_target_render_primary ||
 		!rasterizer_debug_options.draw_environment_shadows)
 	{
@@ -2667,6 +2681,8 @@ boolean rasterizer_ping_outline_begin(
 	}
 	shadow_fingerprinting = FALSE;
 	ping_outline_stencil_mode = rasterizer_get_stencil_mode();
+	for (index = 0; index < (long)NUMBEROF(ping_outline_states); index++)
+		IDirect3DDevice8_GetRenderState(global_d3d_device, ping_outline_states[index], &ping_outline_kept[index]);
 	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ALPHATESTENABLE, FALSE);
 	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZWRITEENABLE, FALSE);
 	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZBIAS, 0);
@@ -2766,9 +2782,12 @@ void rasterizer_ping_outline_clear(
 void rasterizer_ping_outline_end(
 	void)
 {
-	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_COLORWRITEENABLE,
-		D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
-	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZENABLE, TRUE);
+	long index;
+
+	/* port: every state its passes changed as its begin found it, the fog
+	among them (ping_outline_kept) */
+	for (index = 0; index < (long)NUMBEROF(ping_outline_states); index++)
+		IDirect3DDevice8_SetRenderState(global_d3d_device, ping_outline_states[index], ping_outline_kept[index]);
 	rasterizer_stencil_mode_restore(ping_outline_stencil_mode);
 
 	return;

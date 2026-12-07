@@ -15826,6 +15826,9 @@ static boolean hs_compile_and_evaluate_command(
 	if (profile_console_command(expression))
 		return TRUE;
 #endif
+	/* port: a dev's break of a breakable surface (breakable_surfaces.c) */
+	if (breakable_surface_port_command(expression))
+		return TRUE;
 	/* port: a dedicated server's commands (sv_*, say, kick, ban...), with the
 	role the line came with (port/linux/game/server_commands.c) */
 	{

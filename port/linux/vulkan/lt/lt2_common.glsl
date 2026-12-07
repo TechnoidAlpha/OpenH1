@@ -104,6 +104,23 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 // (the suns' highlight's split between lanes H and F: H's reflections take a sun narrower than this, of the first
 // LT2_SUN_SHINE_SUNS; F's direct light every other)
 #define LT2_SUN_SHINE_NARROWEST_SPLIT 0.2
+// (a sun narrower than this is the sky's sun, its light an irradiance; one this wide or wider a fill, its cone's
+// radiance: the game's lt_sky_fill.h's LT_SKY_FILL_NARROWEST, radians. Lane C takes the suns apart from the anchor,
+// the fills in it: lt/lt2_still.glsl's "the sun apart")
+#define LT2_SUN_FILL_NARROWEST 0.34732052
+// (the lightmap tool's sun rays' reach, world units, where a sun's own is not said (lt/lt2_lights.glsl's
+// lt2_sun_reach: the sky tag's test distance, each light's, 50 on a10, a30 and b30, 55 on b40): an occluder farther
+// along a sun's ray than this cast no shadow in the tool's lightmaps. Its output agrees: on b40's BSP 0, where the
+// moon's ray from the ground first meets the structure nearer than 53 units every texel is dark (L 0.03), past 57
+// every one is lit as the open snow is (0.9), the change between them a lightmap texel's smear; a30's BSP 0 agrees
+// (its shade lit past 55 to 60). The suns' rays of lane F and of the bake end there, so their shadows are the tool's:
+// a canyon wall 160 units along the moon's ray no longer shades b40's moonlit clearings, the pines' among them
+// (playtest 14.14.32))
+#define LT2_SUN_TOOL_REACH 55.0
+// (the suns' rays' reach in the air, past any BSP: the tool's reach is the lightmap's, the surfaces' alone. The air
+// has no lightmap; ended at the tool's reach, the moon lit b40's whole canyon of fog through the rims above it, a haze
+// over the shaded rock 0.2 linear brighter than Classic's)
+#define LT2_SUN_AIR_REACH 4096.0
 #define LT2_SUN_SHINE_SUNS 2
 #define LT2_IMAGE_VOLUME 71
 #define LT2_IMAGE_OWN_EFFECTS 72
@@ -117,7 +134,8 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_BUFFER_OWN_MOVERS 12
 #define LT2_BUFFER_OWN_REFLECT 14
 #define LT2_BUFFER_OWN_EFFECTS 16
-#define LT2_BUFFERS 20
+#define LT2_BUFFER_EXPOSURE 20
+#define LT2_BUFFERS 21
 
 // (xgpu_vulkan_lt2.h's LT2_VIEW_*, LT2_VIS_*, LT2_LANE_*)
 #define LT2_VIEW_NONE 0
@@ -129,6 +147,7 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_VIEW_LIGHTS 6
 #define LT2_VIEW_VOLUME 7
 #define LT2_VIEW_UPSAMPLE 8
+#define LT2_VIEW_POSE 9
 #define LT2_VIS_NONE 0xffffffffu
 #define LT2_VIS_KIND_NONE 0u
 #define LT2_VIS_KIND_STRUCTURE 1u

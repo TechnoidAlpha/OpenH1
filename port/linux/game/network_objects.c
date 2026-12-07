@@ -63,6 +63,7 @@ same datum index (identifier and all), so that any message can name one:
 #include "items/items.h"
 #include "items/weapons.h"
 #include "items/weapon_definitions.h"
+#include "items/weapon_datum_flags.h"
 #include "items/equipment_definitions.h"
 #include "camera/observer.h"
 #include "cutscene/cinematics.h"
@@ -354,7 +355,9 @@ struct distributed_inventory
 	long unit_index;
 	char grenade_counts[NUMBER_OF_UNIT_GRENADE_TYPES];
 	char current_weapon_index;
-	byte pad;
+	/* the weapons an ally has from a player's swap, a bit for each slot
+	(_weapon_ally_swap_given_bit: ally_weapon_swap.c) */
+	byte swap_given;
 	long weapon_indices[MAXIMUM_WEAPONS_PER_UNIT];
 	/* each weapon's magazines */
 	short rounds_total[MAXIMUM_WEAPONS_PER_UNIT][2];
@@ -2316,6 +2319,8 @@ static void distributed_inventory_from_unit(
 			short magazine;
 
 			inventory->weapon_indices[weapon_slot] = weapon_index;
+			if (TEST_FLAG(weapon->weapon.flags, _weapon_ally_swap_given_bit))
+				SET_FLAG(inventory->swap_given, weapon_slot, TRUE);
 			for (magazine = 0; magazine < 2; magazine++)
 			{
 				inventory->rounds_total[weapon_slot][magazine] = weapon->weapon.magazines[magazine].rounds_total;
@@ -4114,6 +4119,19 @@ static void distributed_client_apply_inventory(
 		{
 			distributed_client_release_item(wanted_index, FALSE);
 			unit_network_add_weapon(inventory->unit_index, wanted_index, weapon_slot);
+		}
+	}
+	/* the weapons an ally has from a swap, which its animations may hold as
+	a stand-in's (ally_weapon_swap.c), as the host's are */
+	for (weapon_slot = 0; weapon_slot < MAXIMUM_WEAPONS_PER_UNIT; weapon_slot++)
+	{
+		long weapon_index = unit->unit.weapon_object_indices[weapon_slot];
+		struct weapon_datum *weapon = weapon_index != NONE ? weapon_try_and_get(weapon_index) : NULL;
+
+		if (weapon && weapon_index == inventory->weapon_indices[weapon_slot])
+		{
+			SET_FLAG(weapon->weapon.flags, _weapon_ally_swap_given_bit,
+				TEST_FLAG(inventory->swap_given, weapon_slot));
 		}
 	}
 	/* the weapon in hand: a client's own player chooses its own, unless its

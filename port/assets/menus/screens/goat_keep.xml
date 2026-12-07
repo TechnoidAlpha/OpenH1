@@ -3,9 +3,11 @@
 has changed the display (its mode, resolution, window size, refresh rate, orientation, HDR or render resolution),
 the change shown under it but not yet saved. REVERT is focused and its label counts down; at 0, or on REVERT or
 B, those settings go back to what they were; KEEP saves them. A or B in its first half second does nothing. The
-countdown and the actions are menu_functions.c's goat_settings.inc (goat.keep_*, "goat keep", "goat keep revert"). -->
+countdown and the actions are menu_functions.c's goat_settings.inc (goat.keep_*, "goat keep", "goat keep revert"). It
+is drawn as the stock alerts are (style="alert"), its bar the time left (goat.keep_left); after REVERT the band says
+DISPLAY CHANGE REVERTED. -->
 <screen name="goat_keep" back="goat keep revert">
-	<dialog title="KEEP THIS DISPLAY?" text="{goat.keep_text}">
+	<dialog title="KEEP THIS DISPLAY?" text="{goat.keep_text}" style="alert" bar="goat.keep_left">
 		<list focus="revert">
 			<item id="keep" label="KEEP" do="goat keep"/>
 			<item id="revert" label="{goat.keep_revert}" do="goat keep revert"/>

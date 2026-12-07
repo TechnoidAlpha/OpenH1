@@ -1,0 +1,190 @@
+// LT2_BAKE_ALPHA.COMP
+//
+// lt2, lane C: Classic's light without the sun against the bake's, once a whole bake is there (xgpu_vulkan_lt2_bake.c's
+// lt2_bake_alpha): the ratio the anchor takes the lightmap's light other than the sun's by (lt/lt2_still.glsl's "the
+// sun apart"). Over the texels where the bake has no sun (its suns' light at the texel under LT2_ALPHA_SUNLESS of the
+// rest of its light, the fills' direct light with it), the lightmap's light at the texel's lattice point over the
+// bake's light there, a histogram of
+// its log2 (LT2_ALPHA_BINS bins of 1 / LT2_ALPHA_PER_STOP stop from -LT2_ALPHA_STOPS stops); then its median and its
+// 5th percentile: the lightmap's light other than the sun's is the bake's that times alpha, and no texel's is less
+// than the bake's times alpha_lo, the fit's own spread.
+// The scratch: the bake's texels' buffer past its last texel (lt2_alpha_scratch() words there, the buffer's room for
+// it: xgpu_vulkan_lt2_bake.c's), the bins, then alpha, alpha_lo, the texels counted.
+// The local alpha beside it (lt/lt2_still.glsl's lt2_alpha_at): the same texels' log2 ratio summed in a hash grid of
+// cells over the BSP by where the texel is (two levels, fine and coarse: lt2_alpha_level), so the anchor's rest follows
+// Classic's level from place to place, which one ratio a BSP could not (a10's cryo bay 0.5 stops off its BSP's median,
+// b40's snow 2). A texel is sunless for both only where the structure shades it from the narrow suns
+// (alpha_structure_shades).
+// The grid is the BSP's own (lt2_alpha_grid): its texels' reach, found first.
+// own.work.w: 0 the scratch cleared, 3 the texels' reach found, 1 the texels counted (own.work as lt/lt2_bake.comp's
+// for both), 2 the answer made.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+// whether the structure alone shades a texel from every narrow sun its horizon (n's) lets in: each sun's ray from the
+// texel (off its flat face, as the bake's own: lt/lt2_bake.comp's origin) meets the structure within the sun's reach
+// (the tool's, lt2_sun_reach). The lightmap tool cast the structure's shadows always but not every scenery placement's
+// (b40's large snow boulders 7 of 22, b30's shrubs about half: FINDINGS.md, "Shadow casters"), so a texel the bake has
+// in an object's shadow may be lit in the page: its ratio is then the tool's sun over the bake's rest, 30 to 50 times
+// the rest's, and the cells about it lit b40's moonlit snow white a triangle at a time. Such a texel is no sunless one
+// for the alpha; the objects' shadows are lane F's trace's
+bool alpha_structure_shades(vec3 point, vec3 n, vec3 face)
+{
+    int suns = lt2_sun_count();
+    for (int s = 0; s < suns; s++)
+    {
+        Lt2Light sun = lt2_sun(s);
+        if (!(lt2_luminance(sun.colour.rgb) > 0.0) || !(sun.extent.x < LT2_SUN_FILL_NARROWEST))
+            continue;
+        vec3 d = normalize(sun.axis.xyz);
+        if (!(dot(n, d) > 0.0))
+            continue;
+        vec3 side = dot(face, n) < 0.0 ? -face : face;
+        vec3 origin = point + side * (0.004 + 2.0e-6 * max(max(abs(point.x), abs(point.y)), abs(point.z)));
+        rayQueryEXT q;
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, RT_MASK_STRUCTURE, origin,
+            0.0, d, lt2_sun_reach(sun)))
+        {
+            vec3 let_through;
+            if (lt2_bake_candidate(q, d, vec2(0.0), let_through))
+                rayQueryConfirmIntersectionEXT(q);
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            return false;
+    }
+    return true;
+}
+
+void main()
+{
+    uint texels = table.words[LT2_BAKE_HEADER + 3u], at = texels * LT2_BAKE_TEXEL_WORDS;
+    uint k = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * LT2_BAKE_ROW;
+    if (own.work.w == 0u)
+    {
+        if (k < lt2_alpha_scratch())
+            lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + k] = 0u;
+        return;
+    }
+    if (own.work.w == 2u)
+    {
+        if (k != 0u)
+            return;
+        uint total = 0u;
+        for (uint b = 0u; b < LT2_ALPHA_BINS; b++)
+            total += lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + b];
+        float alpha = 0.0, alpha_lo = 0.0;
+        // (too few texels with no sun to tell: none, the anchor's whole ratio kept)
+        if (total >= LT2_ALPHA_LEAST)
+        {
+            uint seen = 0u;
+            for (uint b = 0u; b < LT2_ALPHA_BINS; b++)
+            {
+                uint before = seen;
+                seen += lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + b];
+                float middle = exp2((float(b) + 0.5) / LT2_ALPHA_PER_STOP - LT2_ALPHA_STOPS);
+                if (before * 20u < total && seen * 20u >= total)
+                    alpha_lo = middle;
+                if (before * 2u < total && seen * 2u >= total)
+                    alpha = middle;
+            }
+        }
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + LT2_ALPHA_BINS] = floatBitsToUint(alpha);
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + LT2_ALPHA_BINS + 1u] = floatBitsToUint(alpha_lo);
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + LT2_ALPHA_BINS + 2u] = total;
+        return;
+    }
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t) || !lt2_bake_held(t))
+        return;
+    uint triangle, r, i, j;
+    if (!lt2_bake_point(t, triangle, r, i, j))
+        return;
+    uint mesh = table.words[LT2_BAKE_HEADER + 1u], triangles = table.words[LT2_BAKE_HEADER + 2u];
+    vec2 b = vec2(float(i), float(j)) / float(r);
+    vec3 bary = vec3(1.0 - b.x - b.y, b.x, b.y);
+    // (the lattice point's interpolated normal, the one its light is at)
+    uint record = mesh << 2, corners = table.words[record], attributes = table.words[record + 1u];
+    uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+    vec3 n = vec3(0.0), point = vec3(0.0), corner[3];
+    for (int c = 0; c < 3; c++)
+    {
+        uint v = table.words[corners + triangle * 3u + uint(c)];
+        n += bary[c] * lt2_unfold(unpackSnorm2x16(table.words[attributes + 6u * v + 2u]));
+        corner[c] = vec3(uintBitsToFloat(table.words[positions + 3u * v]),
+            uintBitsToFloat(table.words[positions + 3u * v + 1u]),
+            uintBitsToFloat(table.words[positions + 3u * v + 2u]));
+        point += bary[c] * corner[c];
+    }
+    if (triangle >= triangles)
+        return;
+    if (own.work.w == 3u)
+    {
+        ivec3 cell = ivec3(floor(point));
+        for (int c = 0; c < 3; c++)
+        {
+            uint biased = uint(cell[c] + LT2_ALPHA_BIAS);
+            atomicMax(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + LT2_ALPHA_BOUNDS_AT + uint(c)], ~biased);
+            atomicMax(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + LT2_ALPHA_BOUNDS_AT + 3u + uint(c)], biased);
+        }
+        return;
+    }
+    vec3 lightmap;
+    Lt2Still s;
+    vec3 e, lamps;
+    if (triangle >= triangles || !(dot(n, n) > 0.0) || !lt2_still_lightmap_at(mesh, triangle, bary, lightmap) ||
+        !lt2_bake_read(triangle, b, false, s))
+        return;
+    n = normalize(n);
+    if (!lt2_still_shaded(s, n, n, e, lamps))
+        return;
+    // (the bake's light low-passed over the lightmap's texel as the anchor takes it (lt/lt2_still.comp's parts), its
+    // rest and its narrow suns: alpha is the lightmap's light over that, the ratio the anchor applies. Over the texel's
+    // own light, alpha read high wherever the texel is darker than its texel's neighbourhood, as under b40's lit ledge,
+    // and the anchor lit the underside a stop over the lightmap)
+    vec3 parts = vec3(lt2_luminance(e + lt2_still_sun_part(s.seen, n, n, false)),
+        lt2_luminance(lt2_still_sun_part(s.seen, n, n, true)), 0.0);
+    uint page_slot;
+    vec2 size, uv[3];
+    if (lt2_still_lightmap_page(mesh, triangle, page_slot, size, uv))
+        parts = lt2_still_low_pass(triangle, bary, n, parts, size, uv);
+    float rest = parts.x, sun = parts.y;
+    float light = lt2_luminance(lightmap);
+    vec3 face = cross(corner[1] - corner[0], corner[2] - corner[0]);
+    if (!(rest > LT2_ANCHOR_FLOOR) || !(light > 0.0) || !(sun <= LT2_ALPHA_SUNLESS * rest) ||
+        !(dot(face, face) > 0.0) || !alpha_structure_shades(point, n, normalize(face)))
+        return;
+    float ratio = log2(light / rest), bin = floor((ratio + LT2_ALPHA_STOPS) * LT2_ALPHA_PER_STOP);
+    if (bin >= 0.0 && bin < float(LT2_ALPHA_BINS))
+        atomicAdd(lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + uint(bin)], 1u);
+    // (the local alpha: its cell of the hash grid, claimed by the first texel there, its sum and count)
+    uint facing = lt2_alpha_facing(n);
+    if (!(abs(ratio) < LT2_ALPHA_STOPS))
+        return;
+    uint fixed_ratio = uint(int(round(ratio * LT2_ALPHA_FIXED)));
+    Lt2AlphaGrid g = lt2_alpha_grid();
+    // (its cell at both levels, fine and coarse: lt/lt2_still.glsl's lt2_alpha_level)
+    for (int level = 0; level < 2; level++)
+    {
+        uint key = lt2_alpha_key(g, level, lt2_alpha_cell_of(lt2_alpha_level(g, level), point), facing);
+        if (key == 0u)
+            continue;
+        uint grid = at + LT2_ALPHA_GRID_AT, slot = lt2_alpha_hash(key);
+        for (uint probe = 0u; probe < LT2_ALPHA_PROBES; probe++)
+        {
+            uint where = grid + 3u * ((slot + probe) & ((1u << lt2_alpha_slots_log2()) - 1u));
+            uint held = atomicCompSwap(lt2_buffers[LT2_BUFFER_OWN_STILL].words[where], 0u, key);
+            if (held == 0u || held == key)
+            {
+                atomicAdd(lt2_buffers[LT2_BUFFER_OWN_STILL].words[where + 1u], fixed_ratio);
+                atomicAdd(lt2_buffers[LT2_BUFFER_OWN_STILL].words[where + 2u], 1u);
+                break;
+            }
+        }
+    }
+}

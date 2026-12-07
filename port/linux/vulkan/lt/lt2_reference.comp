@@ -11,7 +11,8 @@
 // cosine over pi): the direct light of every light, each by an unbiased estimate with its own shadow ray: the still
 // lamps (the level's emitting triangles and lane D's still lights) by the bake's RIS (lt2_bake_lamps), each sun by
 // one ray to a point of its disk (lt2_bake_suns_seen, lt2_still_sun_light), and every changing light lane D lists at
-// the point by one ray to a point of its emitter. A ray's radiance: the sky where it meets nothing; at a hit, the
+// the point by one ray to a point of its emitter. A ray's radiance: the sky where it meets nothing (the sky tag's, the
+// bake's: lt2_sky_tag); at a hit, the
 // surface's own emission (where no still lamp is its, as the bake takes it) plus its albedo times its E / pi, the
 // same estimate again, to the bounces given (a path, its throughput the albedos and the transparent surfaces it
 // passes). The reflection: the mirror direction about the pixel's shaded normal, its radiance so.
@@ -27,6 +28,8 @@
 // draw: it shades the world, but the first-person weapon's points are where its own projection puts them, about the eye
 // and so inside that body, whose every ray would meet it; lt2_direct.glsl's LT2_MASK_PLAYER, the same rule)
 #define LT2_REFERENCE_PLAYER 0x08u
+// (xgpu_stream.h's first-person weapon and hands: lt2_direct.glsl's LT2_MASK_FIRST_PERSON)
+#define LT2_REFERENCE_FIRST_PERSON 0x04u
 uint lt2_reference_mask = 0xFFu;
 #include "lt2_still.glsl"
 #include "lt2_bake.glsl"
@@ -40,7 +43,7 @@ float lt2_reference_lift(vec3 p)
 }
 
 // the light the scene lets through from origin along d for t_max, the instances skip leaves out (a light's owner
-// and carrier, the receiver's own object; lt2_common.glsl's LT2_SKIP_WALK): 0 where blocked, else the transparent
+// and carrier; lt2_common.glsl's LT2_SKIP_WALK): 0 where blocked, else the transparent
 // surfaces' transmissions on it
 vec3 lt2_reference_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip)
 {
@@ -87,7 +90,7 @@ vec3 lt2_reference_changing(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone,
         vec3 to = q - origin;
         float d = length(to), t_max = d - max(l.extent.x, 0.0);
         if (t_max > 0.0)
-            light *= lt2_reference_visible(origin, to / d, t_max, cone, uvec3(m.owner, m.carrier, owner));
+            light *= lt2_reference_visible(origin, to / d, t_max, cone, uvec3(m.owner, m.carrier, 0u));
         e += light;
     }
     return e;
@@ -99,7 +102,7 @@ vec3 lt2_reference_direct(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, u
 {
     vec3 toward;
     vec3 e = lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward);
-    e += lt2_still_sun_light(lt2_bake_suns_seen(origin, flat_n, cone, h), flat_n, n);
+    e += lt2_still_sun_light(lt2_bake_suns_seen(origin, vec3(0.0), flat_n, flat_n, cone, h), flat_n, n);
     e += lt2_reference_changing(p, origin, n, flat_n, cone, owner, h);
     return e;
 }
@@ -117,7 +120,7 @@ vec3 lt2_reference_radiance(vec3 origin, vec3 d, vec2 cone, int bounces, bool mi
         weight *= hit.through;
         if (!hit.hit)
         {
-            sum += weight * lt2_sky_light(d);
+            sum += weight * lt2_sky_tag(d);
             break;
         }
         uint material;
@@ -196,8 +199,11 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
-    if (lt2_first_person(owner))
-        lt2_reference_mask = 0xFFu & ~LT2_REFERENCE_PLAYER;
+    // (the first-person weapon is drawn where its own projection puts it, about the eye: it is in the world only for
+    // its own pixels, as lt2's rays have it (lt2_direct.glsl's LT2_MASK_SHADOW and LT2_MASK_SUN leave it out). Its
+    // model in every world ray stood between the flashlight's lamp, beside the eye, and all it lit: c20's Library
+    // wall had a hundredth of lt2's flashlight light)
+    lt2_reference_mask = lt2_first_person(owner) ? 0xFFu & ~LT2_REFERENCE_PLAYER : 0xFFu & ~LT2_REFERENCE_FIRST_PERSON;
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x52454631u)).x;
     int bounces = max(int(own.seed.y), 1);
     vec3 view = normalize(pass.camera[0].xyz - p);

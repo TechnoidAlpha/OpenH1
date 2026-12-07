@@ -21,7 +21,12 @@
 //     again;
 //   - lane H's mirrors at the output's resolution: at a mirror's pixel the lighting's reflection (the reflect image's,
 //     under the same weights) is taken out of the right half and the mirror's put in;
-//   - lane F's suns at the output's resolution (HALO_LT2_SUNS_FULL) added to the left half.
+//   - lane F's suns at the output's resolution (HALO_LT2_SUNS_FULL) added to the left half;
+//   - lane V's sun in the fog (lt/lt2_volume_sun.comp, at the lighting's resolution: the difference the compose adds
+//     to the grid's fog, and the distance it runs to) under the same weights as the light, each also by how near its
+//     distance is to the pixel's (exp(-(dd / 5% of d)^2)): the difference is the fog's light from the eye to that
+//     distance, so a texel of the same owner and plane far behind the pixel (past a silhouette) holds the light of a
+//     long reach of air the pixel's ray stops short of; where none is near, the nearest's; its own out.
 // At lighting scale 1 the light is the output's: the texel at the pixel, read as it is.
 // The upsample's count of pixels with none of their surface near (lt2_scale_up's frame buffer word) is not kept: a
 // reader is a draw's fragment, with no buffer to count into.
@@ -43,13 +48,17 @@
 //   20              lt2_read_reflect    sampler2D   lane H's reflect image (the lighting's)
 //   21              lt2_read_mirrors    sampler2D   lane H's mirrors at the output's resolution (a > 0 a mirror's pixel)
 //   22              lt2_read_suns       sampler2D   lane F's suns at the output's resolution
+//   23              lt2_read_air        sampler2D   lane V's sun in the fog at the lighting's resolution (rgb: what
+//                                                   the compose adds to the grid's fog, a the distance it runs to:
+//                                                   lt/lt2_volume_sun.comp)
 // Where a binding has nothing (no mirrors, no output-resolution suns), the parameters' flags say so and it is not
 // read. The host binds them all (xgpu_vulkan_lt2.h's xgpu_vulkan_lt2_light_read, xgpu_vulkan.c's occlusion set).
 //
 // ---------- the parameters (the light image's row H, texels 0 to 8, each four floats, written by lt/lt2_final.comp)
 //   0  the lighting's window corners (the uniforms' corners at the lighting's resolution)
 //   1  the lighting's rectangle (the texels lit)
-//   2  x W (the lighting's width: the right half's offset), y the scale, z flags (LT2_READ_MIRRORS, LT2_READ_SUNS), w 8
+//   2  x W (the lighting's width: the right half's offset), y the scale, z flags (LT2_READ_MIRRORS, LT2_READ_SUNS,
+//      LT2_READ_AIR), w 8
 //      (LT2_VIEW_UPSAMPLE) where each pixel is tinted by how its light was found (LT2_READ_CLASS_*), else 0: the tent's
 //      as it is (red where it is black), the 4 x 4's yellow, the 8 x 8's cyan, the most alike texel's blue, none
 //      magenta
@@ -71,6 +80,7 @@
 
 #define LT2_READ_MIRRORS 1u
 #define LT2_READ_SUNS 2u
+#define LT2_READ_AIR 4u
 #define LT2_READ_PARAMETERS 8
 // (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON)
 #define LT2_READ_PRESENT 0x400u
@@ -96,6 +106,7 @@ layout(set = LT2_LIGHT_READ_SET, binding = 19) uniform usampler2D lt2_read_full_
 layout(set = LT2_LIGHT_READ_SET, binding = 20) uniform sampler2D lt2_read_reflect;
 layout(set = LT2_LIGHT_READ_SET, binding = 21) uniform sampler2D lt2_read_mirrors;
 layout(set = LT2_LIGHT_READ_SET, binding = 22) uniform sampler2D lt2_read_suns;
+layout(set = LT2_LIGHT_READ_SET, binding = 23) uniform sampler2D lt2_read_air;
 #endif
 
 // ---------- the parameters, read once a pixel
@@ -105,6 +116,8 @@ struct Lt2Read
     int width, scale, view;
     uint flags;
     float preview;
+    // the eye's exposure (lt/lt2_final.comp's): 1 none, less where a hot spot stopped the view down
+    float exposure;
     vec4 camera[4];
 };
 
@@ -122,7 +135,9 @@ Lt2Read lt2_read_parameters()
     r.full_corners = ivec4(texelFetch(lt2_read_light, ivec2(3, row), 0));
     for (int k = 0; k < 4; k++)
         r.camera[k] = texelFetch(lt2_read_light, ivec2(4 + k, row), 0);
-    r.preview = texelFetch(lt2_read_light, ivec2(8, row), 0).x;
+    vec4 preview = texelFetch(lt2_read_light, ivec2(8, row), 0);
+    r.preview = preview.x;
+    r.exposure = preview.y > 0.0 ? min(preview.y, 1.0) : 1.0;
     return r;
 }
 
@@ -181,22 +196,24 @@ struct Lt2ReadPixel
 {
     uint owner;
     vec3 n, s, p;
-    float tolerance;
+    float tolerance, distance;
     bool mirror;
 };
 
-// the light gathered: each half, the highlight, the mirror's lighting reflection; their weight
+// the light gathered: each half, the highlight, the mirror's lighting reflection; their weight; and lane V's sun in
+// the fog, by its own weight (the light's by view distance), the nearest texel's in view distance beside it
 struct Lt2ReadSum
 {
-    vec3 left, right, highlight, reflection;
-    float weight;
+    vec3 left, right, highlight, reflection, air, air_nearest;
+    float weight, air_weight, air_apart;
 };
 
 Lt2ReadSum lt2_read_none()
 {
     Lt2ReadSum a;
-    a.left = a.right = a.highlight = a.reflection = vec3(0.0);
-    a.weight = 0.0;
+    a.left = a.right = a.highlight = a.reflection = a.air = a.air_nearest = vec3(0.0);
+    a.weight = a.air_weight = 0.0;
+    a.air_apart = 1.0e30;
     return a;
 }
 
@@ -211,6 +228,19 @@ void lt2_read_add(Lt2Read r, Lt2ReadPixel g, ivec2 texel, float w, inout Lt2Read
     {
         vec4 reflected = texelFetch(lt2_read_reflect, texel, 0);
         a.reflection += w * (reflected.a > 0.0 ? reflected.rgb : vec3(0.0));
+    }
+    if ((r.flags & LT2_READ_AIR) != 0u && w > 0.0)
+    {
+        vec4 air = texelFetch(lt2_read_air, texel, 0);
+        float apart = abs(air.a - g.distance) / (0.05 * g.distance + 1.0e-4);
+        float wa = w * exp(-apart * apart);
+        a.air += wa * air.rgb;
+        a.air_weight += wa;
+        if (apart < a.air_apart)
+        {
+            a.air_apart = apart;
+            a.air_nearest = air.rgb;
+        }
     }
     a.weight += w;
 }
@@ -410,12 +440,14 @@ Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f, floa
     return one;
 }
 
-// both halves of lt2's light at the output's pixel (gl_FragCoord's), as the old full light image held them
-void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
+// both halves of lt2's light at the output's pixel (gl_FragCoord's), as the old full light image held them; and air,
+// lane V's sun in the fog at the pixel (what the compose adds to the grid's fog; 0 where it drew none)
+void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
 {
     Lt2Read r = lt2_read_parameters();
     left = vec4(0.0, 0.0, 0.0, lt2_highlight_pack(vec3(0.0)));
     right = vec4(0.0, 0.0, 0.0, 1.0);
+    air = vec3(0.0);
     if (any(lessThan(pixel, r.full_corners.xy)) || any(greaterThanEqual(pixel, r.full_corners.zw)))
         return;
     // (scale 1: the light is the output's, the texel at the pixel)
@@ -423,6 +455,8 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
     {
         left = texelFetch(lt2_read_light, pixel, 0);
         right = texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0);
+        if ((r.flags & LT2_READ_AIR) != 0u)
+            air = texelFetch(lt2_read_air, pixel, 0).rgb;
         return;
     }
     uvec4 words = texelFetch(lt2_read_full_inputs, pixel, 0);
@@ -439,6 +473,7 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
     float distance = uintBitsToFloat(words.z);
     g.tolerance = 0.01 * distance + 1.0e-4;
+    g.distance = distance;
     g.n = lt2_read_unfold(unpackSnorm2x16(words.x));
     g.s = lt2_read_shaded(texelFetch(lt2_read_full_guides, pixel, 0).x, g.n);
     g.p = lt2_read_ray(r, screen, g.owner) * distance;
@@ -462,6 +497,7 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
         a.left += texelFetch(lt2_read_suns, pixel, 0).rgb;
     left = vec4(a.left, lt2_highlight_pack(max(a.highlight, vec3(0.0))));
     right = vec4(a.right, 1.0);
+    air = a.air_weight > 1.0e-6 ? a.air / a.air_weight : a.air_nearest;
     // (the view "upsample": each pixel tinted by how its light was found; the tent's as it is, red where black)
     if (r.view == LT2_READ_VIEW_UPSAMPLE)
     {
@@ -480,7 +516,8 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right)
 vec4 lt2_light_at(ivec2 pixel, bool reflection_half)
 {
     vec4 left, right;
-    lt2_light_both(pixel, left, right);
+    vec3 air;
+    lt2_light_both(pixel, left, right, air);
     return reflection_half ? right : left;
 }
 

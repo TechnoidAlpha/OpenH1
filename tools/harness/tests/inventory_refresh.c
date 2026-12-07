@@ -21,12 +21,12 @@ typedef word message_header;
 enum { MAXIMUM_TRACKED_OBJECTS = 8, MAXIMUM_TRACKED_PLAYERS = 4, HALO_PORT_MAXIMUM_NETWORK_MACHINES = 2,
 	MAXIMUM_LOCAL_PLAYERS = 1, TICKS_PER_SECOND = 30, DATAGRAM_MAXIMUM_SIZE = 1200, MAXIMUM_WEAPONS_PER_UNIT = 4,
 	NUMBER_OF_UNIT_GRENADE_TYPES = 2, _object_dead_bit = 0, _object_mask_unit = 1, UNITS = 2,
-	_distributed_message_inventories = 4 };
+	_distributed_message_inventories = 4, _weapon_ally_swap_given_bit = 7 };
 struct distributed_message_header { word header; byte type; byte count; long game_time; unsigned long checkpoint_epoch; };
 #define DATAGRAM_ENTRIES(type) 16
 /* the game's units and weapons, as far as an inventory reads them */
 struct magazine { short rounds_total; short rounds_loaded; };
-struct weapon_datum { struct { struct magazine magazines[2]; real age; } weapon; };
+struct weapon_datum { struct { unsigned long flags; struct magazine magazines[2]; real age; } weapon; };
 struct unit_datum
 {
 	struct { unsigned long damage_flags; } object;

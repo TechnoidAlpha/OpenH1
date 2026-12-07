@@ -21,7 +21,8 @@ def generated(control=None):
     header=read('source/rasterizer/rasterizer_lights.h')
     submit=inline(read('source/math/real_math.h'),'valid_real')+'\n'+structure(header,'rasterizer_light_submit_parameters')+'\n'+ \
         structure(header,'rasterizer_lights')
-    body=function(read('source/rasterizer/rasterizer_lights.c'),'rasterizer_light_submit')
+    rasterizer=read('source/rasterizer/rasterizer_lights.c')
+    body=function(rasterizer,'rasterizer_lights_port_window')+'\n'+function(rasterizer,'rasterizer_light_submit')
     if control:
         where,before,after=CONTROLS[control][0]
         if where=='object_lights':lights=mutated(lights,before,after)

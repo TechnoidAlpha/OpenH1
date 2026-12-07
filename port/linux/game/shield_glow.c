@@ -15,9 +15,15 @@ exponent), so the glow rises and falls with the flare seen on the body. Its
 color is the shader's edge color at full brightness. The light is an
 ordinary dynamic light of the game's (light_new_unattached, which
 object_lights.c's light_port_glow_set colors and sizes), drawn with a light
-definition the map already has: no new assets. The units that glow are those
-near any local player's camera, the same for each of a split screen's views
-(lights_preprocess_scene runs for each), so each keeps its one light.
+definition the map already has: no new assets. Every shield glows, near or
+far, each with its one light, the same for each of a split screen's views
+(lights_preprocess_scene runs for each): the renderer lights each pixel by
+the lights that reach it. None is cut by a count or a distance: the eight
+nearest within 25 units glowed, and a Jackal's shield crossing that line
+switched its light on or off at full strength (the a50 playtest,
+2026-12-06). Past the renderer's room for a view's lights
+(HALO_DYNAMIC_LIGHTS_MAXIMUM, which dynamic_lights.c fills with those that
+show the most) the nearest have one.
 
 A shield that is a model's region rather than a modifier shader (a Jackal's
 hand-held shield, the Covenant's standing field generators) glows too, as
@@ -25,7 +31,6 @@ long as it stands: a model with a region named "shield", while that region
 is not destroyed and its permutation is not one of its off ones ("~..."),
 glows steadily at its "shield light" marker, in its change color C (the
 shield's tint), and a standing one (scenery) at least as far as its own size.
-The nearest of all of them glow, at most SHIELD_GLOW_MAXIMUM.
 
 Only the drawing changes: nothing the game simulates, nothing sent between
 machines.
@@ -46,6 +51,7 @@ machines.
 #include "objects/object_types.h"
 #include "models/model_definitions.h"
 #include "network_shield_effects.h"
+#include "halo_dynamic_lights.h"
 
 #include <math.h>
 #include <string.h>
@@ -64,12 +70,12 @@ real_rgb_color const *overshield_effect_glow_color(long unit_index);
 
 enum
 {
-	SHIELD_GLOW_MAXIMUM = 8,
+	/* (the renderer's room for a view's lights: more than it can draw
+	would be drawn by none) */
+	SHIELD_GLOW_MAXIMUM = HALO_DYNAMIC_LIGHTS_MAXIMUM,
 	_shader_type_transparent_plasma_glow = 10, /* (shader_get_and_verify_type's plasma) */
 };
 
-/* units this far from the camera and nearer glow (world units) */
-#define SHIELD_GLOW_RANGE 25.f
 /* how far the glow reaches, world units: at the flare's least and its most */
 #define SHIELD_GLOW_RADIUS_MINIMUM 0.5f
 #define SHIELD_GLOW_RADIUS_MAXIMUM 1.4f
@@ -81,8 +87,9 @@ to SHIELD_GLOW_HELD_RADIUS_MAXIMUM) */
 #define SHIELD_GLOW_HELD_STRENGTH 0.55f
 #define SHIELD_GLOW_HELD_RADIUS 1.0f
 #define SHIELD_GLOW_HELD_RADIUS_MAXIMUM 3.0f
-/* the candidates looked at each frame, of which the nearest glow */
-#define SHIELD_GLOW_CANDIDATES 64
+/* the candidates looked at each frame: past SHIELD_GLOW_MAXIMUM, the
+nearest glow */
+#define SHIELD_GLOW_CANDIDATES (2 * SHIELD_GLOW_MAXIMUM)
 
 /* the plasma shader's fields after its header (rasterizer_xbox_plasma_energy.c's) */
 struct shield_glow_plasma
@@ -168,7 +175,7 @@ static long shield_glow_light_new(
 static real shield_glow_camera_distance(
 	real_point3d const *point)
 {
-	real nearest = SHIELD_GLOW_RANGE * 2.f;
+	real nearest = 1.0e9f;
 	short local_player_index;
 
 	for (local_player_index = local_player_get_next(NONE); local_player_index != NONE;
@@ -365,8 +372,7 @@ void shield_glow_update(
 		static struct shield_glow_candidate candidates[SHIELD_GLOW_CANDIDATES];
 		short count = 0, kept;
 
-		/* (the shields near the cameras: a unit's flaring, a model's shield
-		region standing) */
+		/* (every shield: a unit's flaring, a model's shield region standing) */
 		object_iterator_new(&iterator, _object_mask_unit | _object_mask_scenery, 0);
 		while (object_iterator_next(&iterator) && count < SHIELD_GLOW_CANDIDATES)
 		{
@@ -375,8 +381,6 @@ void shield_glow_update(
 			real flare;
 
 			candidate->distance = shield_glow_camera_distance(&object->object.bounding_sphere_center);
-			if (candidate->distance > SHIELD_GLOW_RANGE)
-				continue;
 			candidate->object_index = iterator.index;
 			flare = TEST_FLAG(_object_mask_unit, object_get_type(iterator.index)) ?
 				shield_glow_flare(iterator.index, &candidate->color) : 0.f;
@@ -393,7 +397,7 @@ void shield_glow_update(
 			}
 			count++;
 		}
-		/* (the nearest first: at most SHIELD_GLOW_MAXIMUM glow) */
+		/* (the nearest first: past SHIELD_GLOW_MAXIMUM, those glow) */
 		for (index = 1; index < count; index++)
 		{
 			struct shield_glow_candidate moved = candidates[index];

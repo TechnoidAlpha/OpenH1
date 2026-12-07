@@ -12,22 +12,22 @@
 			<choice shown="BORDERLESS" value="borderless"/>
 			<choice shown="WINDOWED" value="windowed"/>
 		</row>
-		<row key="resolution" kind="choice" setting="display.resolution" label="RESOLUTION" crumb="VIDEO › DISPLAY" search="monitor" search_choices="native" when="computer+!mode=windowed">
+		<row key="resolution" kind="choice" setting="display.resolution" label="RESOLUTION" crumb="VIDEO › DISPLAY" search="monitor" search_choices="native" when="computer+!mode=windowed computer+goat_menus" enabled="!goat_menus !mode=windowed">
 			<help>What fullscreen and borderless draw at. Native is the display's own, the sharpest; a lower one is lighter on a slow computer, and softer. Fullscreen sets the display to it; borderless scales it.</help>
 			<choice shown="NATIVE" value="native"/>
 		</row>
-		<row key="window_size" kind="choice" setting="display.window_size" label="WINDOW SIZE" crumb="VIDEO › DISPLAY" when="computer+mode=windowed" same_place="true">
+		<row key="window_size" kind="choice" setting="display.window_size" label="WINDOW SIZE" crumb="VIDEO › DISPLAY" when="computer+mode=windowed computer+goat_menus" enabled="!goat_menus mode=windowed" same_place="true">
 			<help>The window's size: 4:3 first, then 16:10, 16:9 and 21:9. Its edges can also be dragged.</help>
 			<choice shown="1280 x 960" value="1280x960"/>
 		</row>
-		<row key="refresh_rate" kind="choice" setting="display.refresh_rate" label="REFRESH RATE" crumb="VIDEO › DISPLAY" search="hz monitor" when="computer+mode=fullscreen+refresh_rates">
+		<row key="refresh_rate" kind="choice" setting="display.refresh_rate" label="REFRESH RATE" crumb="VIDEO › DISPLAY" search="hz monitor" when="computer+mode=fullscreen+refresh_rates computer+goat_menus+refresh_rates" enabled="!goat_menus mode=fullscreen">
 			<help>How many times a second the display shows a picture while the game is fullscreen. Auto keeps the display's own. VSync and Max FPS's Auto follow it.</help>
 			<choice shown="AUTO" value="0"/>
 		</row>
 		<row key="frame_rate_sync" kind="link" label="FRAME RATE &amp; SYNC ›" crumb="VIDEO › DISPLAY" search="fps framerate" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen">
 			<help>VSync, variable refresh (G-SYNC, FreeSync), the most frames a second and low latency.</help>
 		</row>
-		<row key="fov" kind="slider" setting="display.fov" label="FIELD OF VIEW" crumb="VIDEO › DISPLAY" search="fov" least="80" most="160" step="5" typed_least="20" typed_most="160">
+		<row key="fov" kind="slider" setting="display.fov" label="FIELD OF VIEW" crumb="VIDEO › DISPLAY" search="fov" least="80" most="160" step="5" typed_least="20" typed_most="160" unit="°">
 			<help>How wide you see on foot, in degrees across 16:9. Default is the Xbox's. Above 150 needs Panini Projection. Passengers use it too; driver and gunner: First Person.</help>
 			<note>Click the number (or press A) to type 20 to 160. Capped at 110 in Pro 2v2 games.</note>
 			<stop shown="DEFAULT" value="0"/>
@@ -61,24 +61,24 @@
 		<row key="first_person" kind="link" label="FIRST PERSON ›" crumb="VIDEO › DISPLAY" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/first_person_screen">
 			<help>The vehicles' and scopes' fields of view, the Panini projection, how far you see, the reticle, a passenger's view, and your weapon, body and shields.</help>
 		</row>
-		<row key="safe_area" kind="choice" setting="display.safe_area" label="SAFE AREA" crumb="VIDEO › DISPLAY" search_choices="tv monitor" when="goat_menus">
+		<row key="safe_area" kind="slider" setting="display.safe_area" label="SAFE AREA" crumb="VIDEO › DISPLAY" search_choices="tv monitor" when="goat_menus" least="85" most="100" step="1" typed_least="85" typed_most="100" whole="true">
 			<help>How much of the screen the menus and the HUD keep inside. Lower it if they are cut off at your TV's edges. 100% suits a monitor, about 90% a TV.</help>
-			<choice shown="85%" value="85"/>
-			<choice shown="86%" value="86"/>
-			<choice shown="87%" value="87"/>
-			<choice shown="88%" value="88"/>
-			<choice shown="89%" value="89"/>
-			<choice shown="90% TV" value="90"/>
-			<choice shown="91%" value="91"/>
-			<choice shown="92%" value="92"/>
-			<choice shown="93%" value="93"/>
-			<choice shown="94%" value="94"/>
-			<choice shown="95%" value="95"/>
-			<choice shown="96%" value="96"/>
-			<choice shown="97%" value="97"/>
-			<choice shown="98%" value="98"/>
-			<choice shown="99%" value="99"/>
-			<choice shown="100% MONITOR" value="100"/>
+			<stop shown="85%" value="85"/>
+			<stop shown="86%" value="86"/>
+			<stop shown="87%" value="87"/>
+			<stop shown="88%" value="88"/>
+			<stop shown="89%" value="89"/>
+			<stop shown="90% TV" value="90"/>
+			<stop shown="91%" value="91"/>
+			<stop shown="92%" value="92"/>
+			<stop shown="93%" value="93"/>
+			<stop shown="94%" value="94"/>
+			<stop shown="95%" value="95"/>
+			<stop shown="96%" value="96"/>
+			<stop shown="97%" value="97"/>
+			<stop shown="98%" value="98"/>
+			<stop shown="99%" value="99"/>
+			<stop shown="100% MONITOR" value="100"/>
 		</row>
 		<section key="section_11" title="GRAPHICS"/>
 		<row key="graphics" kind="choice" setting="display.graphics" label="QUALITY" crumb="VIDEO › GRAPHICS" search="preset" search_choices="custom">
@@ -119,6 +119,14 @@
 			<help>Where the game's sound and the other players' voices play.</help>
 			<choice shown="SYSTEM DEFAULT" value="default"/>
 		</row>
+		<row key="channels" kind="choice" setting="audio.channels" label="SPEAKERS (RESTART)" crumb="AUDIO › SOUND" search_choices="stereo" when="desktop+goat_menus" restart="true">
+			<help>The speakers the sound is mixed for. Auto follows the system's. 2.1 puts the bass on a subwoofer; 7.1 needs Speaker Render's Panned. Takes effect when the game restarts.</help>
+			<choice shown="AUTO" value="auto"/>
+			<choice shown="STEREO" value="stereo"/>
+			<choice shown="2.1" value="2.1"/>
+			<choice shown="5.1" value="5.1"/>
+			<choice shown="7.1" value="7.1"/>
+		</row>
 		<row key="spatial" kind="choice" setting="audio.spatial" label="3D AUDIO" crumb="AUDIO › SOUND" search_choices="headphones speakers">
 			<help>Where the sounds around you come from. Auto and Headphones place each ahead, behind, above or below you, as the Xbox's 3D audio did on speakers and headphones alike; Speakers pans them left and right.</help>
 			<choice shown="AUTO" value="auto"/>
@@ -141,20 +149,20 @@
 		<row key="voice_chat_settings" kind="link" label="MULTIPLAYER ›" crumb="AUDIO › SOUND" open="main_menu/settings_select/player_setup/player_profile_edit/audio_settings/voice_chat/voice_chat_screen">
 			<help>Voice chat in network games (your microphone and the other players' voices' volume) and hit sounds.</help>
 		</row>
-		<section key="section_7" title="VOLUME"/>
-		<row key="volume" kind="slider" setting="audio.volume" label="MASTER VOLUME" crumb="AUDIO › VOLUME" least="0" most="110" step="1" typed_least="0" typed_most="110" whole="true" curve="volume">
+		<section key="section_8" title="VOLUME"/>
+		<row key="volume" kind="slider" setting="audio.volume" label="MASTER VOLUME" crumb="AUDIO › VOLUME" enabled="!goat_menus !enabled=false" least="0" most="110" step="1" typed_least="0" typed_most="110" whole="true" curve="volume">
 			<help>The volume of everything the game plays. 100% is the Xbox's level; up to 200% is louder.</help>
 		</row>
-		<row key="music_volume" kind="slider" setting="audio.music_volume" label="MUSIC VOLUME" crumb="AUDIO › VOLUME" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
+		<row key="music_volume" kind="slider" setting="audio.music_volume" label="MUSIC VOLUME" crumb="AUDIO › VOLUME" enabled="!goat_menus !enabled=false" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
 			<help>The music's volume.</help>
 		</row>
-		<row key="dialogue_volume" kind="slider" setting="audio.dialogue_volume" label="DIALOGUE VOLUME" crumb="AUDIO › VOLUME" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
+		<row key="dialogue_volume" kind="slider" setting="audio.dialogue_volume" label="DIALOGUE VOLUME" crumb="AUDIO › VOLUME" enabled="!goat_menus !enabled=false" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
 			<help>The characters' speech: Cortana, the Marines and the cutscenes' lines.</help>
 		</row>
-		<row key="effects_volume" kind="slider" setting="audio.effects_volume" label="EFFECTS VOLUME" crumb="AUDIO › VOLUME" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
+		<row key="effects_volume" kind="slider" setting="audio.effects_volume" label="EFFECTS VOLUME" crumb="AUDIO › VOLUME" enabled="!goat_menus !enabled=false" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
 			<help>Every other sound: weapons, vehicles and the world.</help>
 		</row>
-		<row key="background_volume" kind="slider" setting="audio.background_volume" label="BACKGROUND VOLUME" crumb="AUDIO › VOLUME" when="desktop" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
+		<row key="background_volume" kind="slider" setting="audio.background_volume" label="BACKGROUND VOLUME" crumb="AUDIO › VOLUME" when="desktop" enabled="!goat_menus !enabled=false" least="0" most="100" step="1" typed_least="0" typed_most="100" whole="true" curve="volume">
 			<help>The volume while the game's window is in the background or minimized. 0% mutes it; 100% keeps it as it is.</help>
 		</row>
 		<row key="propagation" kind="choice" setting="audio.propagation" label="AUDIO MODE" crumb="AUDIO › VOLUME" search_choices="xbox in house" when="goat_menus">
@@ -197,17 +205,17 @@
 		</row>
 		<section key="section_3" title="COLOR FILTER"/>
 		<row key="color_filter" kind="choice" setting="display.color_filter" label="COLOR FILTER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="protan deutan tritan" when="!vr_build+goat_menus">
-			<help>Shifts the colors the game, the HUD and the menus show, so that reds and greens (Protan, Deutan) or blues and yellows (Tritan) that look alike stand apart. Whites and greys stay as they are.</help>
+			<help>Shifts the colours the game, the HUD and the menus show, so that reds and greens (Protan, Deutan) or blues and yellows (Tritan) that look alike stand apart. Whites and greys stay as they are.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="PROTAN" value="protan"/>
 			<choice shown="DEUTAN" value="deutan"/>
 			<choice shown="TRITAN" value="tritan"/>
 		</row>
-		<row key="color_filter_strength" kind="slider" setting="display.color_filter_strength" label="FILTER STRENGTH" crumb="AUDIO › SUBTITLES &amp; MORE" when="!vr_build+goat_menus" enabled="!color_filter=off" least="0" most="100" step="5" typed_least="0" typed_most="100" whole="true">
-			<help>How far the color filter shifts the colors: 100% fully, lower a little. Off shows the game as it is drawn.</help>
+		<row key="color_filter_strength" kind="slider" setting="display.color_filter_strength" label="FILTER STRENGTH" crumb="AUDIO › SUBTITLES &amp; MORE" when="!vr_build+goat_menus" enabled="!color_filter=off" least="0" most="100" step="5" typed_least="0" typed_most="100" whole="true" unit="%">
+			<help>How far the color filter shifts the colours: 100% fully, lower a little. Off shows the game as it is drawn.</help>
 			<note>Click the number (or press A) to type any from 0 to 100.</note>
 		</row>
-		<row key="subtitles_plate" kind="choice" setting="display.subtitles_plate" label="SUBTITLE PLATE" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="standard solid" when="goat_menus">
+		<row key="subtitles_plate" kind="choice" setting="display.subtitles_plate" label="SUBTITLE PLATE" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="standard solid" when="goat_menus" enabled="!goat_menus mcc_subtitles+subtitles=true">
 			<help>The dark plate behind a subtitle. Standard is see-through; Solid is opaque for the clearest reading; None draws only the text and its outline.</help>
 			<choice shown="STANDARD" value="standard"/>
 			<choice shown="SOLID" value="solid"/>
@@ -223,6 +231,24 @@
 			<choice shown="CLEAN" value="sinc"/>
 			<choice shown="CLASSIC" value="linear"/>
 		</row>
+		<row key="doppler" kind="choice" setting="audio.doppler" label="DOPPLER" crumb="AUDIO › SUBTITLES &amp; MORE" when="goat_menus">
+			<help>Shifts the pitch of sounds moving toward or away from you, as the Xbox did (a Banshee passing by).</help>
+			<note>Off keeps their pitch.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="buffer_frames" kind="choice" setting="audio.buffer_frames" label="AUDIO BUFFER" crumb="AUDIO › SUBTITLES &amp; MORE" when="desktop+goat_menus" restart="true">
+			<help>How much sound the device takes at a time. Smaller is heard sooner; larger rides out stalls that would cut the sound out. From the next start.</help>
+			<note>Auto starts small and grows each time the sound runs dry.</note>
+			<choice shown="AUTO" value="0"/>
+			<choice shown="128 (3 MS)" value="128"/>
+			<choice shown="256 (5 MS)" value="256"/>
+			<choice shown="512 (11 MS)" value="512"/>
+			<choice shown="1024 (21 MS)" value="1024"/>
+			<choice shown="2048 (43 MS)" value="2048"/>
+			<choice shown="4096 (85 MS)" value="4096"/>
+			<choice shown="8192 (171 MS)" value="8192"/>
+		</row>
 		<row key="menu_sounds" kind="choice" setting="audio.menu_sounds" label="MENU SOUNDS" crumb="AUDIO › SUBTITLES &amp; MORE" when="goat_menus">
 			<help>The menus' clicks and beeps as you move, choose and go back. Off keeps them quiet; the game's own sounds play as set.</help>
 			<choice shown="ON" value="true"/>
@@ -234,12 +260,12 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<row key="speaker_render" kind="choice" setting="audio.speaker_render" label="SPEAKER RENDER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="xbox panned" when="desktop+goat_menus">
+		<row key="speaker_render" kind="choice" setting="audio.speaker_render" label="SPEAKER RENDER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="xbox panned" when="desktop+goat_menus" restart="true">
 			<help>On 5.1 and 7.1, how the sounds around you are placed. Xbox plays them from the front and back pairs, as the Xbox did; Panned places each on every speaker around you, the center and sides too. Takes effect when the game restarts.</help>
 			<choice shown="XBOX" value="xbox"/>
 			<choice shown="PANNED" value="panned"/>
 		</row>
-		<row key="crossover_hz" kind="choice" setting="audio.crossover_hz" label="CROSSOVER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="hz" when="desktop+goat_menus">
+		<row key="crossover_hz" kind="choice" setting="audio.crossover_hz" label="CROSSOVER" crumb="AUDIO › SUBTITLES &amp; MORE" search_choices="hz" when="desktop+goat_menus" restart="true">
 			<help>With Panned on 5.1 and 7.1, moves the bass of every speaker below this to the subwoofer, for speakers too small for it. 80 Hz suits most. Takes effect when the game restarts.</help>
 			<choice shown="OFF" value="0"/>
 			<choice shown="60 HZ" value="60"/>
@@ -327,14 +353,34 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<row key="menu_cursor" kind="choice" setting="display.menu_cursor" label="MENU CURSOR" crumb="CONTROLS › MOUSE AND KEYBOARD" search_choices="small medium large extra" when="computer+!vr" not_in_vr="true">
-			<help>The menus' blue arrow for the mouse, and its size. The sizes keep their share of the screen at any resolution.</help>
-			<note>Off shows the system's pointer.</note>
-			<choice shown="OFF" value="off"/>
-			<choice shown="SMALL" value="small"/>
-			<choice shown="MEDIUM" value="medium"/>
-			<choice shown="LARGE" value="large"/>
-			<choice shown="EXTRA LARGE" value="extra_large"/>
+		<row key="menu_cursor" kind="link" label="MENU CURSOR ›" crumb="CONTROLS › MOUSE AND KEYBOARD" when="computer+!vr" open="main_menu/settings_select/player_setup/player_profile_edit/mouse_settings/menu_cursor/menu_cursor_screen" not_in_vr="true">
+			<help>The menus' blue arrow for the mouse, on or off, and its size.</help>
+		</row>
+		<row key="menu_scroll_speed" kind="slider" setting="display.menu_scroll_speed" label="MENU SCROLL SPEED" crumb="CONTROLS › MOUSE AND KEYBOARD" when="computer+goat_menus" least="1" most="5" step="1" typed_least="1" typed_most="5" whole="true">
+			<help>How many rows the list moves for each notch of the mouse wheel.</help>
+		</row>
+		<row key="menu_smooth_scroll" kind="choice" setting="display.menu_smooth_scroll" label="SMOOTH SCROLLING" crumb="CONTROLS › MOUSE AND KEYBOARD" when="computer+goat_menus">
+			<help>The lists and tabs glide as they scroll.</help>
+			<note>Off moves them at once, for less motion.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="menus" kind="choice" setting="display.menus" label="MENU STYLE" crumb="CONTROLS › MOUSE AND KEYBOARD" search_choices="pc xbox" when="goat_menus">
+			<help>The main menu: the PC version's, or the Xbox's.</help>
+			<choice shown="PC" value="pc"/>
+			<choice shown="XBOX" value="xbox"/>
+		</row>
+		<row key="menu_pictures" kind="choice" setting="display.menu_pictures" label="MENU PICTURES" crumb="CONTROLS › MOUSE AND KEYBOARD" when="desktop+goat_menus">
+			<help>Draws the menus' pictures of the missions and multiplayer maps again, sharp, from your own maps, once as the main menu first shows.</help>
+			<note>Off keeps the originals.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="menu_fade" kind="choice" setting="display.menu_fade" label="MENU ANIMATIONS" crumb="CONTROLS › MOUSE AND KEYBOARD" when="goat_menus">
+			<help>Choosing a level fades the menus to black over a second before it loads, as on the Xbox.</help>
+			<note>Off loads it at once.</note>
+			<choice shown="OFF" value="false"/>
+			<choice shown="ON" value="true"/>
 		</row>
 		<row key="key_bindings" kind="link" label="KEY BINDINGS ›" crumb="CONTROLS › MOUSE AND KEYBOARD" search="keybinds keys" open="main_menu/settings_select/player_setup/player_profile_edit/controls_setup/controls_settings_screen">
 			<help>The keys and mouse buttons for each action, two for each.</help>
@@ -345,12 +391,15 @@
 			<choice shown="CONTROLLER" value="controller"/>
 			<choice shown="KEYBOARD" value="keyboard"/>
 		</row>
-		<section key="section_10" title="CONTROLLER"/>
+		<section key="section_15" title="CONTROLLER"/>
 		<row key="controller" kind="link" label="CONTROLLER ›" crumb="CONTROLS › CONTROLLER" open="main_menu/settings_select/player_setup/player_profile_edit/gamepad_setup/gamepad_setup_screen">
 			<help>The look sensitivity and inversion, the button and stick layouts, and vibration, kept in your player profile.</help>
 		</row>
 		<row key="vr_setup" kind="link" label="VR SETUP ›" crumb="CONTROLS › CONTROLLER" when="vr" open="main_menu/settings_select/player_setup/player_profile_edit/vr_controls/vr_controls_screen">
 			<help>Your hands, aiming, turning, your height, the HUD and the menus in VR.</help>
+		</row>
+		<row key="vr_settings" kind="link" label="VR SETTINGS ›" crumb="CONTROLS › CONTROLLER" when="vr+goat_menus" open="main_menu/settings_select/player_setup/player_profile_edit/vr_settings/vr_settings_screen">
+			<help>The headset, comfort, your body and hands, weapons, vehicles, the HUD, the visor and the menus in VR.</help>
 		</row>
 		<row key="crouch" kind="choice" setting="input.crouch" label="CROUCH" crumb="CONTROLS › CONTROLLER" search_choices="hold toggle">
 			<help>Hold crouches while the button is held, as Halo did. Toggle crouches at a tap until you press it again, jump, take a seat or die; holding it still crouches while held.</help>
@@ -367,6 +416,25 @@
 			<help>The touch controls' Crouch. Toggle crouches at a tap until the next tap, a jump, a seat or death; Hold crouches while your finger is on it.</help>
 			<choice shown="TOGGLE" value="toggle"/>
 			<choice shown="HOLD" value="hold"/>
+		</row>
+		<row key="touch_controls" kind="choice" setting="input.touch_controls" label="TOUCH CONTROLS" crumb="CONTROLS › CONTROLLER" when="touch+goat_menus">
+			<help>The on-screen controls in a game. Auto shows them while no controller is connected, On with one too, Off never.</help>
+			<note>The menus take taps in any case.</note>
+			<choice shown="AUTO" value="auto"/>
+			<choice shown="ON" value="on"/>
+			<choice shown="OFF" value="off"/>
+		</row>
+		<row key="touch_captions" kind="choice" setting="input.touch_captions" label="TOUCH CAPTIONS" crumb="CONTROLS › CONTROLLER" when="touch+goat_menus">
+			<help>Writes what each touch button does (JUMP, MELEE, FIRE) under it.</help>
+			<note>Off shows the buttons alone.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="touch_aim_assist" kind="choice" setting="input.touch_aim_assist" label="TOUCH AIM ASSIST" crumb="CONTROLS › CONTROLLER" when="touch+goat_menus">
+			<help>Swipe aiming gets a controller's aim assist: the aim slows over a target and follows a moving one.</help>
+			<note>Off aims as a mouse does.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
 		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this tab's settings back to their defaults. Nothing changes until OK."/>
 		<button key="button_ok" kind="ok" run="port settings ok" help="Keeps your changes, on every tab, and applies them."/>
@@ -449,6 +517,12 @@
 			<choice shown="GEMS" value="gems"/>
 			<choice shown="DARK GEMS" value="menu_gems"/>
 		</row>
+		<row key="hide_hud" kind="choice" setting="display.hide_hud" label="HIDE HUD" crumb="INTERFACE › HUD" when="goat_menus">
+			<help>Hides the HUD, the reticle, the clock and the names over the players, for clean footage and screenshots. The Hide HUD key switches it in a game.</help>
+			<note>Scripts still hide the HUD in cutscenes.</note>
+			<choice shown="OFF" value="false"/>
+			<choice shown="ON" value="true"/>
+		</row>
 		<row key="spartan_link" kind="link" label="SPARTAN LINK ›" crumb="INTERFACE › HUD" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/spartan_link/spartan_link_screen">
 			<help>Your teammates' views beside the motion tracker in co-op and team games: on or off (B or D-pad Down in a game), and their size.</help>
 		</row>
@@ -458,7 +532,7 @@
 		<row key="campaign" kind="link" label="CAMPAIGN ›" crumb="INTERFACE › HUD" open="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen">
 			<help>The campaign's battles: every enemy squad two or three times as large.</help>
 		</row>
-		<section key="section_6" title="MULTIPLAYER"/>
+		<section key="section_7" title="MULTIPLAYER"/>
 		<row key="player_names" kind="choice" setting="display.player_names" label="PLAYER NAMES" crumb="INTERFACE › MULTIPLAYER" search_choices="all allies enemies">
 			<help>In multiplayer, whose names are drawn above their heads.</help>
 			<choice shown="ALL" value="all"/>
@@ -466,7 +540,7 @@
 			<choice shown="ENEMIES" value="enemies"/>
 			<choice shown="NONE" value="none"/>
 		</row>
-		<row key="player_name_scale" kind="choice" setting="display.player_name_scale" label="NAME SIZE" crumb="INTERFACE › MULTIPLAYER">
+		<row key="player_name_scale" kind="choice" setting="display.player_name_scale" label="NAME SIZE" crumb="INTERFACE › MULTIPLAYER" enabled="!goat_menus !player_names=none">
 			<help>How large the players' names are drawn.</help>
 			<choice shown="0.5x" value="0.5"/>
 			<choice shown="0.75x" value="0.75"/>
@@ -485,7 +559,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_11" title="CHAT"/>
+		<section key="section_12" title="CHAT"/>
 		<row key="text_chat" kind="choice" setting="display.text_chat" label="TEXT CHAT" crumb="INTERFACE › CHAT">
 			<help>Shows the text chat. Hide draws none of its lines, and its keys and D-pad Up open nothing.</help>
 			<choice shown="SHOW" value="true"/>
@@ -515,6 +589,21 @@
 		<row key="profiles" kind="link" label="MANAGE PROFILES ›" crumb="PROFILES › PLAYER" when="profile+!in_game" open="main_menu/profile_manager/player_profile_manager" run="port settings profiles">
 			<help>Switch to another player profile, make a new one or delete one. Your changes so far are kept.</help>
 		</row>
+		<row key="menu_language" kind="choice" setting="display.menu_language" label="MENU LANGUAGE" crumb="PROFILES › PLAYER" search_choices="custom edition english" when="goat_menus">
+			<help>The language of the menus' text: your Custom Edition's, from its loc.map, or English. The port's own words are English.</help>
+			<note>Shows after a restart.</note>
+			<choice shown="CUSTOM EDITION'S" value="maps"/>
+			<choice shown="ENGLISH" value="english"/>
+		</row>
+		<row key="game_language" kind="choice" setting="game.language" label="GAME LANGUAGE" crumb="PROFILES › PLAYER" search_choices="english japanese german french spanish italian" when="goat_menus">
+			<help>The language the game asks for. The game's data decides what is translated.</help>
+			<choice shown="ENGLISH" value=""/>
+			<choice shown="JAPANESE" value="ja"/>
+			<choice shown="GERMAN" value="de"/>
+			<choice shown="FRENCH" value="fr"/>
+			<choice shown="SPANISH" value="es"/>
+			<choice shown="ITALIAN" value="it"/>
+		</row>
 		<row key="keyboard_layout" kind="choice" setting="input.keyboard_layout" label="ON-SCREEN KEYBOARD" crumb="PROFILES › PLAYER" search_choices="qwerty azerty qwertz swedish finnish norwegian danish spanish portuguese">
 			<help>The letters of the on-screen keyboard that names and chat are typed with. Auto follows your system's language.</help>
 			<note>Where a text can't take a letter with a mark (the chat), it types the plain letter.</note>
@@ -528,18 +617,24 @@
 			<choice shown="SPANISH" value="spanish"/>
 			<choice shown="PORTUGUESE" value="portuguese"/>
 		</row>
-		<section key="section_6" title="STORAGE"/>
+		<section key="section_8" title="STORAGE"/>
 		<row key="map_cache_megabytes" kind="choice" setting="game.map_cache_megabytes" label="MAP STORAGE" crumb="PROFILES › STORAGE" search="cache disk" search_choices="instant loading disk space saver">
 			<help>Instant Loading keeps every map unpacked, about 3.0 GB, so loads never wait. Disk Space Saver keeps at most 730 MB, saving 2.3 GB or more, little on most drives. A map it has not kept loads a second or more slower.</help>
 			<note>Switching back unpacks them in the background.</note>
 			<choice shown="INSTANT LOADING" value="0"/>
 			<choice shown="DISK SPACE SAVER" value="730"/>
 		</row>
+		<row key="custom_edition" kind="choice" setting="game.custom_edition" label="CUSTOM EDITION MAPS" crumb="PROFILES › STORAGE" when="goat_menus" restart="true">
+			<help>Loads Halo Custom Edition maps from the custom_maps folder, checked as the game's own are. The map lists show them as Custom Singleplayer and Custom Multiplayer. From the next start.</help>
+			<note>Off refuses them.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
 		<row key="clear_caches" kind="status" label="CLEAR CACHES" crumb="PROFILES › STORAGE" search="cache" run="port settings clear caches">
 			<help>Deletes what the game keeps only to start and load faster: the unpacked maps, their prepared draws, the menus' pictures, the ambient occlusion's volumes and the GPU's pipelines, made again as you play.</help>
 			<note>Select it twice: the first asks, the second clears.</note>
 		</row>
-		<section key="section_9" title="HELP"/>
+		<section key="section_12" title="HELP"/>
 		<row key="report" kind="link" label="REPORT A PROBLEM" crumb="PROFILES › HELP" search="bug crash" run="port settings report">
 			<help>Saves a report (the log, your settings and GPU, the frame rate and a screenshot) and opens a GitHub issue filled in with it: say what happened, drag in the report's file, submit. F8 does the same in a game, its screenshot that moment.</help>
 		</row>
@@ -549,7 +644,14 @@
 			<choice shown="ASK" value="ask"/>
 			<choice shown="OFF" value="off"/>
 		</row>
-		<section key="section_12" title="ABOUT"/>
+		<row key="console_log" kind="choice" setting="game.console_log" label="CONSOLE LOG" crumb="PROFILES › HELP" search_choices="important all" when="goat_menus">
+			<help>What the game's console shows on screen of what it logs. Important: bans, refused commands and the errors that stop the game. All: every line. None: only the errors that stop the game.</help>
+			<note>debug.txt has every line.</note>
+			<choice shown="IMPORTANT" value="important"/>
+			<choice shown="ALL" value="all"/>
+			<choice shown="NONE" value="none"/>
+		</row>
+		<section key="section_16" title="ABOUT"/>
 		<row key="about" kind="link" label="GOAT H1" crumb="PROFILES › ABOUT" when="!goat_menus">
 			<help>Halo: Combat Evolved, the Xbox game, on this computer, played from your own copy of its maps. GOAT H1 is a free fan project.</help>
 		</row>
@@ -655,7 +757,7 @@
 			<choice shown="MSAA 2X (BEST)" value="msaa2x"/>
 			<choice shown="MSAA 4X" value="msaa4x"/>
 		</row>
-		<row key="gpu" kind="choice" setting="display.gpu" label="GPU (RESTART)" crumb="VIDEO › ADVANCED GRAPHICS" search="gpu nvidia radeon vulkan card graphics" when="computer" enabled="gpu_choice+!vr">
+		<row key="gpu" kind="choice" setting="display.gpu" label="GPU (RESTART)" crumb="VIDEO › ADVANCED GRAPHICS" search="gpu nvidia radeon vulkan card graphics" when="computer" enabled="gpu_choice+!vr" restart="true">
 			<help>The graphics card that draws the game, from the next start. Auto prefers a separate graphics card over built-in graphics.</help>
 			<note>Not on Mac or in VR.</note>
 			<choice shown="AUTO" value="auto"/>
@@ -673,6 +775,12 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
+		<row key="alpha_coverage" kind="choice" setting="display.alpha_coverage" label="FOLIAGE SMOOTHING" crumb="VIDEO › ADVANCED GRAPHICS" when="goat_menus">
+			<help>Distant fences, grates and leaves keep their density instead of thinning out and shimmering.</help>
+			<note>Off draws them as the Xbox did.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
 		<row key="model_detail" kind="choice" setting="display.model_detail" label="MODEL DETAIL" crumb="VIDEO › ADVANCED GRAPHICS" search="lod" search_choices="xbox full highest">
 			<help>How detailed characters and vehicles stay in the distance. Xbox simplifies them as on a TV; Full keeps their detail for your screen; Highest always draws the most. Auto is Full.</help>
 			<choice shown="AUTO" value="auto"/>
@@ -685,7 +793,13 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_11" title="LIGHTING"/>
+		<row key="prepare_shaders" kind="choice" setting="display.prepare_shaders" label="PREPARE SHADERS" crumb="VIDEO › ADVANCED GRAPHICS" when="goat_menus">
+			<help>Makes a map's shaders while it loads, so that none is made in play and the game never stops to make one.</help>
+			<note>Off makes each the first time it is drawn, which that frame waits for.</note>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<section key="section_13" title="LIGHTING"/>
 		<row key="shadow_resolution" kind="choice" setting="display.shadow_resolution" label="SHADOW QUALITY" crumb="VIDEO › ADVANCED GRAPHICS" search="shadows" search_choices="xbox medium high ultra">
 			<help>How sharp the shadows of characters, vehicles and weapons are. Xbox is the original's soft, blocky shadow; each step up is crisper, and costs a little more of the graphics card.</help>
 			<choice shown="XBOX" value="128"/>
@@ -700,6 +814,12 @@
 		</row>
 		<row key="per_pixel_lighting" kind="choice" setting="display.per_pixel_lighting" label="SMOOTH LIGHTING" crumb="VIDEO › ADVANCED GRAPHICS">
 			<help>Lights characters and weapons smoothly, without the flat facets of the Xbox's lighting, at a small cost.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="smooth_lightmaps" kind="choice" setting="display.smooth_lightmaps" label="SMOOTH LIGHTMAPS" crumb="VIDEO › ADVANCED GRAPHICS" when="goat_menus">
+			<help>Filters the level's baked lighting smoothly, so that its coarse texels don't show as stair steps on walls and floors at high resolutions.</help>
+			<note>Off filters it as the Xbox did.</note>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
@@ -722,7 +842,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<row key="shield_glow_intensity" kind="choice" setting="display.shield_glow_intensity" label="GLOW INTENSITY" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="light">
+		<row key="shield_glow_intensity" kind="choice" setting="display.shield_glow_intensity" label="GLOW INTENSITY" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="light" enabled="!goat_menus !shield_glow=false">
 			<help>Light Show: the shields' glow reaches three times as far, and is brighter. Online: the host's choice.</help>
 			<note>Default in Pro 2v2 games, for everyone.</note>
 			<choice shown="DEFAULT" value="default"/>
@@ -757,13 +877,13 @@
 			<choice shown="ON" value="on"/>
 			<choice shown="OFF" value="off"/>
 		</row>
-		<row key="hdr_mode" kind="choice" setting="display.hdr_mode" label="HDR MODE" crumb="VIDEO › BRIGHTNESS" search_choices="faithful punchy" when="hdr">
+		<row key="hdr_mode" kind="choice" setting="display.hdr_mode" label="HDR MODE" crumb="VIDEO › BRIGHTNESS" search_choices="faithful punchy" when="hdr" enabled="!goat_menus !hdr=off">
 			<help>Faithful keeps the picture and brightens its highlights. Punchy lifts the whole scene, as a remaster would.</help>
 			<note>The pictures are approximate: SDR cannot show HDR.</note>
 			<choice shown="FAITHFUL" value="faithful"/>
 			<choice shown="PUNCHY" value="punchy"/>
 		</row>
-		<row key="hdr_paper_white_nits" kind="choice" setting="display.hdr_paper_white_nits" label="PAPER WHITE" crumb="VIDEO › BRIGHTNESS" when="hdr">
+		<row key="hdr_paper_white_nits" kind="choice" setting="display.hdr_paper_white_nits" label="PAPER WHITE" crumb="VIDEO › BRIGHTNESS" when="hdr" enabled="!goat_menus !hdr=off">
 			<help>With HDR, how bright white surfaces and the HUD are, in nits. System matches your system's SDR brightness. Raise it in a bright room.</help>
 			<choice shown="SYSTEM" value="0"/>
 			<choice shown="80 NITS" value="80"/>
@@ -789,7 +909,7 @@
 			<choice shown="480 NITS" value="480"/>
 			<choice shown="500 NITS" value="500"/>
 		</row>
-		<row key="hdr_ui_nits" kind="choice" setting="display.hdr_ui_nits" label="UI BRIGHTNESS" crumb="VIDEO › BRIGHTNESS" search_choices="paper white" when="hdr">
+		<row key="hdr_ui_nits" kind="choice" setting="display.hdr_ui_nits" label="UI BRIGHTNESS" crumb="VIDEO › BRIGHTNESS" search_choices="paper white" when="hdr" enabled="!goat_menus !hdr=off">
 			<help>With HDR, how bright the HUD and the menus are, in nits, apart from the picture. Paper White keeps them where paper white is. The HUD's glows stay as far above it.</help>
 			<choice shown="PAPER WHITE" value="0"/>
 			<choice shown="80 NITS" value="80"/>
@@ -815,13 +935,13 @@
 			<choice shown="480 NITS" value="480"/>
 			<choice shown="500 NITS" value="500"/>
 		</row>
-		<row key="hdr_sdr_curve" kind="choice" setting="display.hdr_sdr_curve" label="SDR CURVE" crumb="VIDEO › BRIGHTNESS" search_choices="srgb" when="hdr">
+		<row key="hdr_sdr_curve" kind="choice" setting="display.hdr_sdr_curve" label="SDR CURVE" crumb="VIDEO › BRIGHTNESS" search_choices="srgb" when="hdr" enabled="!goat_menus !hdr=off">
 			<help>With HDR, how dark the darkest shadows are: the curve an SDR display shows them by. 2.2 is most PC monitors' and TVs', darker; sRGB is a Mac's. Auto picks sRGB on a Mac, 2.2 elsewhere.</help>
 			<choice shown="AUTO" value="auto"/>
 			<choice shown="SRGB" value="srgb"/>
 			<choice shown="2.2" value="2.2"/>
 		</row>
-		<row key="hdr_peak_nits" kind="choice" setting="display.hdr_peak_nits" label="PEAK BRIGHTNESS" crumb="VIDEO › BRIGHTNESS" when="hdr">
+		<row key="hdr_peak_nits" kind="choice" setting="display.hdr_peak_nits" label="PEAK BRIGHTNESS" crumb="VIDEO › BRIGHTNESS" when="hdr" enabled="!goat_menus !hdr=off">
 			<help>With HDR, the brightest your display shows, in nits, for a display that reports a wrong peak. System uses the one it reports. Only the highlights change.</help>
 			<choice shown="SYSTEM" value="0"/>
 			<choice shown="200 NITS" value="200"/>
@@ -841,12 +961,12 @@
 			<choice shown="3000 NITS" value="3000"/>
 			<choice shown="4000 NITS" value="4000"/>
 		</row>
-		<row key="hdr_gamut" kind="choice" setting="display.hdr_gamut" label="HIGHLIGHT COLORS" crumb="VIDEO › BRIGHTNESS" search_choices="srgb expanded" when="hdr">
+		<row key="hdr_gamut" kind="choice" setting="display.hdr_gamut" label="HIGHLIGHT COLORS" crumb="VIDEO › BRIGHTNESS" search_choices="srgb expanded" when="hdr" enabled="!goat_menus !hdr=off">
 			<help>With HDR, Expanded lets the brightest colors, like plasma and needler shards, grow more vivid than sRGB, keeping their hue. sRGB keeps the picture as it is.</help>
 			<choice shown="SRGB" value="srgb"/>
 			<choice shown="EXPANDED" value="expanded"/>
 		</row>
-		<row key="hdr_highlight_boost" kind="choice" setting="display.hdr_highlight_boost" label="HIGHLIGHT BOOST" crumb="VIDEO › BRIGHTNESS" search_choices="low medium high max" when="hdr">
+		<row key="hdr_highlight_boost" kind="choice" setting="display.hdr_highlight_boost" label="HIGHLIGHT BOOST" crumb="VIDEO › BRIGHTNESS" search_choices="low medium high max" when="hdr" enabled="!goat_menus !hdr=off">
 			<help>With HDR, brighter lights of the game's own: the sun's flares, glows, glowing particles, vehicle lights and panels. Off keeps the picture as it is. The HUD and menus stay as they are.</help>
 			<choice shown="OFF" value="0"/>
 			<choice shown="LOW" value="1"/>
@@ -864,8 +984,7 @@
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen" kind="settings" layout="page" geometry="tall" title="FRAME RATE &amp; SYNC">
 		<row key="monitor" kind="choice" setting="display.monitor" label="DISPLAY" crumb="VIDEO › FRAME RATE &amp; SYNC" search="monitor" search_choices="main display" when="computer+goat_menus" enabled="displays">
-			<help>Which display the game opens on, centered. Main display is the system's own main one. A display unplugged stays chosen; until it is back, the game opens on the main one.</help>
-			<note>Dimmed while only one display is connected.</note>
+			<help>Which display the game opens on, centred. Main display is the system's own main one. A display unplugged stays chosen; until it is back, the game opens on the main one.</help>
 			<choice shown="MAIN DISPLAY" value="main"/>
 		</row>
 		<row key="vsync" kind="choice" setting="display.vsync" label="VSYNC" crumb="VIDEO › FRAME RATE &amp; SYNC">
@@ -893,8 +1012,8 @@
 			<choice shown="9" value="9"/>
 			<choice shown="10" value="10"/>
 		</row>
-		<row key="max_fps" kind="slider" setting="display.max_fps" label="MAX FPS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="fps framerate" when="desktop+vsync=false" least="30" most="540" step="1" typed_least="10" typed_most="1000" whole="true">
-			<help>The most frames drawn a second with VSync off. Auto is twice the display's refresh rate. More feels smoother and uses more power; None draws as fast as it can.</help>
+		<row key="max_fps" kind="slider" setting="display.max_fps" label="MAX FPS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="fps framerate" search_choices="unlimited" when="desktop+vsync=false" least="30" most="540" step="1" typed_least="10" typed_most="1000" whole="true">
+			<help>The most frames drawn a second with VSync off. Auto is twice the display's refresh rate. More feels smoother and uses more power; Unlimited draws as fast as it can.</help>
 			<note>Click the number (or press A) to type 10 to 1000.</note>
 			<stop shown="AUTO" value="0"/>
 			<stop shown="30" value="30"/>
@@ -911,7 +1030,7 @@
 			<stop shown="360" value="360"/>
 			<stop shown="480" value="480"/>
 			<stop shown="540" value="540"/>
-			<stop shown="NONE" value="-1"/>
+			<stop shown="UNLIMITED" value="-1"/>
 		</row>
 		<row key="menu_max_fps" kind="choice" setting="display.menu_max_fps" label="MENU MAX FPS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="fps framerate" search_choices="refresh" when="desktop">
 			<help>The most frames drawn a second in the main menu and the lobby, so the graphics card rests there instead of drawing hundreds. Refresh is the display's refresh rate; Off keeps Max FPS. Games are not changed.</help>
@@ -923,7 +1042,7 @@
 			<choice shown="240" value="240"/>
 			<choice shown="OFF" value="-1"/>
 		</row>
-		<row key="low_latency" kind="choice" setting="display.low_latency" label="LOW LATENCY" crumb="VIDEO › FRAME RATE &amp; SYNC" search="lag" when="!vrr_system">
+		<row key="low_latency" kind="choice" setting="display.low_latency" label="LOW LATENCY" crumb="VIDEO › FRAME RATE &amp; SYNC" search="lag" when="!vrr_system" enabled="vsync=true !goat_menus">
 			<help>With VSync on, starts each frame just in time for the refresh it is shown at, so a press reaches the screen sooner. Off starts each frame as soon as the one before is waiting. Auto is on.</help>
 			<choice shown="AUTO" value="auto"/>
 			<choice shown="ON" value="on"/>
@@ -955,7 +1074,7 @@
 			<choice shown="AMD FSR" value="fsr"/>
 			<choice shown="GET DLSS" value="dlss"/>
 		</row>
-		<row key="temporal_aa_sharpness" kind="slider" setting="display.temporal_aa_sharpness" label="SHARPNESS" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop+temporal_upscale+!vr desktop+temporal_metalfx+!vr android+temporal_upscale+!vr android+temporal_metalfx+!vr" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
+		<row key="temporal_aa_sharpness" kind="slider" setting="display.temporal_aa_sharpness" label="SHARPNESS" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop+temporal_upscale+!vr desktop+temporal_metalfx+!vr android+temporal_upscale+!vr android+temporal_metalfx+!vr" enabled="!goat_menus !temporal_aa=off" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
 			<help>How much AMD FSR or Apple MetalFX sharpens its picture, which offsets the softness of a Render Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.</help>
 			<stop shown="OFF" value="0"/>
 			<stop shown="0.1" value="0.1"/>
@@ -1009,7 +1128,7 @@
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/performance_tools/performance_tools_screen" kind="settings" layout="page" geometry="tall" title="PERFORMANCE TOOLS">
 		<row key="perf_overlay" kind="choice" setting="display.perf_overlay" label="PERFORMANCE OVERLAY" crumb="VIDEO › FRAME RATE &amp; SYNC › PERFORMANCE TOOLS" search="fps framerate frametime gpu stats" search_choices="simple detailed">
-			<help>Shows how the game runs, at the bottom right. Simple is the frame rate: green is 30 or more, red under 30. Detailed adds the frame time, the 1% low, and the milliseconds spent on the GPU, the render thread, the game and waiting for the display.</help>
+			<help>Shows how the game runs, at the bottom right. Simple is the frame rate, green at 30 or more. Detailed adds the frame time, the 1% low (the rate of the slowest 1% of 10 seconds' frames) and the milliseconds spent on the GPU, render thread and game.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="SIMPLE" value="simple"/>
 			<choice shown="DETAILED" value="detailed"/>
@@ -1070,7 +1189,7 @@
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/first_person_screen" kind="settings" layout="page" geometry="tall" title="FIRST PERSON">
 		<section key="section_0" title="VIEW"/>
-		<row key="vehicle_fov" kind="slider" setting="display.vehicle_fov" label="VEHICLE FIELD OF VIEW" crumb="VIDEO › FIRST PERSON" search="fov" search_choices="match" least="80" most="160" step="5" typed_least="20" typed_most="160">
+		<row key="vehicle_fov" kind="slider" setting="display.vehicle_fov" label="VEHICLE FIELD OF VIEW" crumb="VIDEO › FIRST PERSON" search="fov" search_choices="match" least="80" most="160" step="5" typed_least="20" typed_most="160" unit="°">
 			<help>How wide you see from a vehicle's third-person seats (driver, gunner), in degrees across a 16:9 screen. Passenger seats use your Field of View. Default keeps the game's view; Match uses your Field of View. Above 150 needs Panini Projection.</help>
 			<note>Click the number (or press A) to type any from 20 to 160.</note>
 			<stop shown="DEFAULT" value="default"/>
@@ -1128,7 +1247,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<row key="lowered_reticle_amount" kind="slider" setting="display.lowered_reticle_amount" label="RETICLE LOWERED BY" crumb="VIDEO › FIRST PERSON" search="crosshair" least="1" most="25" step="1" typed_least="0" typed_most="30" whole="true">
+		<row key="lowered_reticle_amount" kind="slider" setting="display.lowered_reticle_amount" label="RETICLE LOWERED BY" crumb="VIDEO › FIRST PERSON" search="crosshair" enabled="!goat_menus !lowered_reticle=false" least="1" most="25" step="1" typed_least="0" typed_most="30" whole="true" unit="%">
 			<help>How far below the middle the lowered reticle sits, in percent of the screen's height. 10 is about Halo 2's and 3's.</help>
 			<note>Click the number (or press A) to type any from 0 to 30.</note>
 		</row>
@@ -1157,52 +1276,52 @@
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/weapon_position/weapon_position_screen" kind="settings" layout="page" geometry="tall" title="WEAPON POSITION">
 		<section key="section_0" title="ALL WEAPONS"/>
-		<row key="viewmodel_offset_x" kind="slider" setting="display.viewmodel_offset_x" label="HORIZONTAL" crumb="VIDEO › … › WEAPON POSITION" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20">
-			<help>Moves your weapon and hands right, or left below 0, in centimeters, for every weapon, as far on the screen at any weapon field of view. 0 keeps them where the game puts them. In a game, Settings from the pause menu also sets the weapon you hold on its own.</help>
+		<row key="viewmodel_offset_x" kind="slider" setting="display.viewmodel_offset_x" label="HORIZONTAL" crumb="VIDEO › … › WEAPON POSITION" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20" unit="cm">
+			<help>Moves your weapon and hands right, or left below 0, in centimeters, for every weapon, the same at any weapon field of view. 0 keeps them where the game puts them. In a game, Settings from the pause menu sets the held weapon's alone.</help>
 			<note>Click the number (or press A) to type any from -20 to 20.</note>
 		</row>
-		<row key="viewmodel_offset_y" kind="slider" setting="display.viewmodel_offset_y" label="VERTICAL" crumb="VIDEO › … › WEAPON POSITION" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20">
+		<row key="viewmodel_offset_y" kind="slider" setting="display.viewmodel_offset_y" label="VERTICAL" crumb="VIDEO › … › WEAPON POSITION" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20" unit="cm">
 			<help>Moves your weapon and hands up, or down below 0, in centimeters. Lower it to see more of the screen. In a game, Settings from the pause menu also sets the weapon you hold on its own.</help>
 			<note>Click the number (or press A) to type any from -20 to 20.</note>
 		</row>
-		<row key="viewmodel_offset_z" kind="slider" setting="display.viewmodel_offset_z" label="DEPTH" crumb="VIDEO › … › WEAPON POSITION" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20">
+		<row key="viewmodel_offset_z" kind="slider" setting="display.viewmodel_offset_z" label="DEPTH" crumb="VIDEO › … › WEAPON POSITION" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20" unit="cm">
 			<help>Pushes your weapon and hands away from you, or closer below 0, in centimeters. Too close and they cut off. In a game, Settings from the pause menu also sets the weapon you hold on its own.</help>
 			<note>Click the number (or press A) to type any from -20 to 20.</note>
 		</row>
-		<row key="viewmodel_pitch" kind="slider" setting="display.viewmodel_pitch" label="PITCH" crumb="VIDEO › … › WEAPON POSITION" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15">
+		<row key="viewmodel_pitch" kind="slider" setting="display.viewmodel_pitch" label="PITCH" crumb="VIDEO › … › WEAPON POSITION" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15" unit="°">
 			<help>Tilts your weapon's muzzle up, or down below 0, in degrees, turning it in place. Your shots still go where the reticle points. In a game, Settings from the pause menu also sets the weapon you hold on its own.</help>
 			<note>Click the number (or press A) to type any from -15 to 15.</note>
 		</row>
-		<row key="viewmodel_yaw" kind="slider" setting="display.viewmodel_yaw" label="YAW" crumb="VIDEO › … › WEAPON POSITION" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15">
+		<row key="viewmodel_yaw" kind="slider" setting="display.viewmodel_yaw" label="YAW" crumb="VIDEO › … › WEAPON POSITION" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15" unit="°">
 			<help>Turns your weapon's muzzle right, or left below 0, in degrees. Your shots still go where the reticle points. In a game, Settings from the pause menu also sets the weapon you hold on its own.</help>
 			<note>Click the number (or press A) to type any from -15 to 15.</note>
 		</row>
-		<row key="viewmodel_roll" kind="slider" setting="display.viewmodel_roll" label="ROLL" crumb="VIDEO › … › WEAPON POSITION" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15">
+		<row key="viewmodel_roll" kind="slider" setting="display.viewmodel_roll" label="ROLL" crumb="VIDEO › … › WEAPON POSITION" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15" unit="°">
 			<help>Tilts the top of your weapon right, or left below 0, in degrees. Your shots still go where the reticle points. In a game, Settings from the pause menu also sets the weapon you hold on its own.</help>
 			<note>Click the number (or press A) to type any from -15 to 15.</note>
 		</row>
 		<section key="section_7" title="THIS WEAPON"/>
-		<row key="viewmodel_weapon_x" kind="slider" setting="weapon.x" label="HORIZONTAL" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20">
+		<row key="viewmodel_weapon_x" kind="slider" setting="weapon.x" label="HORIZONTAL" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20" unit="cm">
 			<help>Moves the weapon you hold right, or left below 0, in centimeters, added to All Weapons'. Each weapon keeps its own, a modded map's too.</help>
 			<note>Click the number (or press A) to type any from -20 to 20.</note>
 		</row>
-		<row key="viewmodel_weapon_y" kind="slider" setting="weapon.y" label="VERTICAL" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20">
+		<row key="viewmodel_weapon_y" kind="slider" setting="weapon.y" label="VERTICAL" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20" unit="cm">
 			<help>Moves the weapon you hold up, or down below 0, in centimeters, added to All Weapons'.</help>
 			<note>Click the number (or press A) to type any from -20 to 20.</note>
 		</row>
-		<row key="viewmodel_weapon_z" kind="slider" setting="weapon.z" label="DEPTH" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20">
+		<row key="viewmodel_weapon_z" kind="slider" setting="weapon.z" label="DEPTH" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-20" most="20" step="0.5" typed_least="-20" typed_most="20" unit="cm">
 			<help>Pushes the weapon you hold away, or closer below 0, in centimeters, added to All Weapons'.</help>
 			<note>Click the number (or press A) to type any from -20 to 20.</note>
 		</row>
-		<row key="viewmodel_weapon_pitch" kind="slider" setting="weapon.pitch" label="PITCH" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15">
+		<row key="viewmodel_weapon_pitch" kind="slider" setting="weapon.pitch" label="PITCH" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15" unit="°">
 			<help>Tilts the muzzle of the weapon you hold up, or down below 0, in degrees, added to All Weapons'.</help>
 			<note>Click the number (or press A) to type any from -15 to 15.</note>
 		</row>
-		<row key="viewmodel_weapon_yaw" kind="slider" setting="weapon.yaw" label="YAW" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15">
+		<row key="viewmodel_weapon_yaw" kind="slider" setting="weapon.yaw" label="YAW" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15" unit="°">
 			<help>Turns the muzzle of the weapon you hold right, or left below 0, in degrees, added to All Weapons'.</help>
 			<note>Click the number (or press A) to type any from -15 to 15.</note>
 		</row>
-		<row key="viewmodel_weapon_roll" kind="slider" setting="weapon.roll" label="ROLL" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15">
+		<row key="viewmodel_weapon_roll" kind="slider" setting="weapon.roll" label="ROLL" crumb="VIDEO › … › WEAPON POSITION" when="weapon_held" least="-15" most="15" step="0.5" typed_least="-15" typed_most="15" unit="°">
 			<help>Tilts the top of the weapon you hold right, or left below 0, in degrees, added to All Weapons'.</help>
 			<note>Click the number (or press A) to type any from -15 to 15.</note>
 		</row>
@@ -1220,7 +1339,7 @@
 			<choice shown="SHOW" value="true"/>
 			<choice shown="HIDE" value="false"/>
 		</row>
-		<row key="viewmodel_fov" kind="slider" setting="display.viewmodel_fov" label="WEAPON FIELD OF VIEW" crumb="VIDEO › FIRST PERSON › WEAPON &amp; BODY" search="fov viewmodel gun" least="80" most="150" step="5" typed_least="20" typed_most="150">
+		<row key="viewmodel_fov" kind="slider" setting="display.viewmodel_fov" label="WEAPON FIELD OF VIEW" crumb="VIDEO › FIRST PERSON › WEAPON &amp; BODY" search="fov viewmodel gun" enabled="!goat_menus !viewmodel_visible=false" least="80" most="150" step="5" typed_least="20" typed_most="150" unit="°">
 			<help>How wide your weapon and hands are drawn, in degrees across a 16:9 screen: wider draws them smaller. Default keeps the weapon's own view.</help>
 			<note>Click the number (or press A) to type any from 20 to 150.</note>
 			<stop shown="DEFAULT" value="0"/>
@@ -1240,7 +1359,7 @@
 			<stop shown="145" value="145"/>
 			<stop shown="150" value="150"/>
 		</row>
-		<row key="weapon_position" kind="link" label="WEAPON POSITION ›" crumb="VIDEO › FIRST PERSON › WEAPON &amp; BODY" search="viewmodel gun" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/weapon_position/weapon_position_screen">
+		<row key="weapon_position" kind="link" label="WEAPON POSITION ›" crumb="VIDEO › FIRST PERSON › WEAPON &amp; BODY" search="viewmodel gun" enabled="!goat_menus !viewmodel_visible=false" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/first_person/weapon_position/weapon_position_screen">
 			<help>Moves and turns your weapon and hands on the screen, for every weapon and, in a game, for the one you hold.</help>
 		</row>
 		<section key="section_4" title="BODY"/>
@@ -1250,7 +1369,7 @@
 			<choice shown="OFF" value="false"/>
 		</row>
 		<section key="section_6" title="SHIELDS"/>
-		<row key="viewmodel_shield" kind="choice" setting="display.viewmodel_shield" label="ARM SHIELDS" crumb="VIDEO › FIRST PERSON › WEAPON &amp; BODY">
+		<row key="viewmodel_shield" kind="choice" setting="display.viewmodel_shield" label="ARM SHIELDS" crumb="VIDEO › FIRST PERSON › WEAPON &amp; BODY" enabled="!goat_menus !viewmodel_visible=false">
 			<help>When your shield takes a hit, its flare shows on your first-person arms too, as on your body, and fades as it does there. A full, untouched shield shows nothing.</help>
 			<note>An overshield stays lit on them with Overshield on, below.</note>
 			<choice shown="ON" value="true"/>
@@ -1284,7 +1403,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<row key="overshield_layer_color" kind="choice" setting="display.overshield_layer_color" label="OVERSHIELD COLOR" crumb="VIDEO › FIRST PERSON › WEAPON &amp; BODY" search="colour" search_choices="layers red">
+		<row key="overshield_layer_color" kind="choice" setting="display.overshield_layer_color" label="OVERSHIELD COLOR" crumb="VIDEO › FIRST PERSON › WEAPON &amp; BODY" search="colour" search_choices="layers red" enabled="!goat_menus !overshield_effect=false">
 			<help>The overshield's color as its layers drain, as your shield meter shows them: green while the green layer lasts, then red. Red keeps it red throughout.</help>
 			<choice shown="LAYERS" value="true"/>
 			<choice shown="RED" value="false"/>
@@ -1371,7 +1490,7 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<row key="rumble_strength" kind="choice" setting="input.rumble_strength" label="RUMBLE STRENGTH" crumb="CONTROLS › CONTROLLER" search="rumble haptics">
+		<row key="rumble_strength" kind="choice" setting="input.rumble_strength" label="RUMBLE STRENGTH" crumb="CONTROLS › CONTROLLER" search="rumble haptics" enabled="!goat_menus !vibration=false">
 			<help>How strongly the controller rumbles. 100% is the game's own; Vibration Off turns it off.</help>
 			<choice shown="0%" value="0"/>
 			<choice shown="10%" value="10"/>
@@ -1495,7 +1614,7 @@
 			<choice shown="LEFT STICK" value="left_stick"/>
 			<choice shown="RIGHT STICK" value="right_stick"/>
 		</row>
-		<row key="gyro_sensitivity" kind="slider" setting="input.gyro_sensitivity" label="SENSITIVITY" crumb="CONTROLS › CONTROLLER › GYRO &amp; FLICK STICK" search="sens" when="gyro" least="0.25" most="8" step="0.05" typed_least="0.05" typed_most="20">
+		<row key="gyro_sensitivity" kind="slider" setting="input.gyro_sensitivity" label="SENSITIVITY" crumb="CONTROLS › CONTROLLER › GYRO &amp; FLICK STICK" search="sens" when="gyro" enabled="!goat_menus !gyro_aim=off" least="0.25" most="8" step="0.05" typed_least="0.05" typed_most="20">
 			<help>How far the view turns for each degree you turn the controller: 1 as far, 2 twice as far. Press A, or click the number, to type a value.</help>
 			<note>Zoomed in: as Zoom Aim Speed sets.</note>
 		</row>
@@ -1503,7 +1622,7 @@
 			<help>How far the view turns for each degree you turn this device, with the touch controls' Gyroscope aiming on: 1 as far, 2 twice as far. Press A, or tap the number, to type a value.</help>
 			<note>A controller's gyro has its own, shown while one is connected.</note>
 		</row>
-		<row key="gyro_vertical_sensitivity" kind="choice" setting="input.gyro_vertical_sensitivity" label="VERTICAL SENSITIVITY" crumb="CONTROLS › CONTROLLER › GYRO &amp; FLICK STICK" search="sens" when="gyro">
+		<row key="gyro_vertical_sensitivity" kind="choice" setting="input.gyro_vertical_sensitivity" label="VERTICAL SENSITIVITY" crumb="CONTROLS › CONTROLLER › GYRO &amp; FLICK STICK" search="sens" when="gyro" enabled="!goat_menus !gyro_aim=off">
 			<help>How far the view turns up and down, of how far it turns side to side. 1X turns it as far.</help>
 			<choice shown="0.25X" value="0.25"/>
 			<choice shown="0.5X" value="0.5"/>
@@ -1533,12 +1652,12 @@
 			<choice shown="1.5X" value="1.5"/>
 			<choice shown="2X" value="2"/>
 		</row>
-		<row key="gyro_space" kind="choice" setting="input.gyro_space" label="TURN AXIS" crumb="CONTROLS › CONTROLLER › GYRO &amp; FLICK STICK" search_choices="player space local" when="gyro">
+		<row key="gyro_space" kind="choice" setting="input.gyro_space" label="TURN AXIS" crumb="CONTROLS › CONTROLLER › GYRO &amp; FLICK STICK" search_choices="player space local" when="gyro" enabled="!goat_menus !gyro_aim=off">
 			<help>Player Space turns you as you turn the controller about the up direction, however you hold it: flat, upright or between. Local Space turns you about the controller's own axis, as if held flat.</help>
 			<choice shown="PLAYER SPACE" value="player"/>
 			<choice shown="LOCAL SPACE" value="local"/>
 		</row>
-		<row key="gyro_smoothing" kind="choice" setting="input.gyro_smoothing" label="SMOOTHING" crumb="CONTROLS › CONTROLLER › GYRO &amp; FLICK STICK" search_choices="low medium high" when="gyro">
+		<row key="gyro_smoothing" kind="choice" setting="input.gyro_smoothing" label="SMOOTHING" crumb="CONTROLS › CONTROLLER › GYRO &amp; FLICK STICK" search_choices="low medium high" when="gyro" enabled="!goat_menus !gyro_aim=off">
 			<help>Steadies the smallest motions, your hand's tremor, but never a real turn. Higher steadies faster motions, over a little longer. Off: every motion as it comes.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="LOW" value="low"/>
@@ -1720,7 +1839,7 @@
 			<choice shown="1.75X" value="1.75"/>
 			<choice shown="2X" value="2"/>
 		</row>
-		<row key="look_acceleration_time" kind="choice" setting="input.look_acceleration_time" label="ACCELERATION TIME" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="acceleration">
+		<row key="look_acceleration_time" kind="choice" setting="input.look_acceleration_time" label="ACCELERATION TIME" crumb="CONTROLS › CONTROLLER › STICK SETTINGS" search="acceleration" enabled="!goat_menus !look_acceleration_strength=0">
 			<help>How long the turn takes to reach its full speed while you hold the right stick at its edge, times the map's own (1 second on every stock map): 0.5X is twice as quick.</help>
 			<choice shown="0.25X" value="0.25"/>
 			<choice shown="0.5X" value="0.5"/>
@@ -1766,7 +1885,7 @@
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/screen_layout/screen_layout_screen" kind="settings" layout="page" geometry="tall" title="SCREEN LAYOUT">
 		<section key="section_0" title="PICTURE" when="android"/>
 		<row key="picture_position" kind="choice" setting="display.picture_position" label="PICTURE POSITION" crumb="VIDEO › SCREEN LAYOUT" search_choices="center top bottom" when="android">
-			<help>Where the picture sits on a screen taller than it, such as a folding phone's inner screen or a tablet. Top puts all the black space below it, where the touch controls are; Bottom puts it all above. Portrait always has it near the top, under the strip of buttons.</help>
+			<help>Where the picture sits on a screen taller than it, such as a folding phone's inner screen or a tablet. Top puts the black space below it, where the touch controls are; Bottom puts it above. Portrait always has it near the top, under the strip of buttons.</help>
 			<choice shown="CENTER" value="center"/>
 			<choice shown="TOP" value="top"/>
 			<choice shown="BOTTOM" value="bottom"/>
@@ -1831,20 +1950,27 @@
 		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/campaign_screen" kind="settings" layout="page" geometry="tall" title="CAMPAIGN">
-		<section key="section_0" title="BATTLES"/>
+		<section key="section_0" title="LEVELS"/>
+		<row key="unlock_all_levels" kind="choice" setting="game.unlock_all_levels" label="UNLOCK ALL LEVELS" crumb="INTERFACE › CAMPAIGN" when="goat_menus">
+			<help>A profile made from now on starts with every level finished on every difficulty, so any level can be played. Off opens each level as the one before it is finished, as on the Xbox.</help>
+			<note>Profiles already made keep their progress.</note>
+			<choice shown="OFF" value="false"/>
+			<choice shown="ON" value="true"/>
+		</row>
+		<section key="section_2" title="BATTLES"/>
 		<row key="bigger_battles" kind="choice" setting="campaign.bigger_battles" label="BIGGER BATTLES" crumb="INTERFACE › CAMPAIGN">
 			<help>Every enemy squad in the campaign is two or three times as large, solo, split screen and co-op you host (on top of co-op's Extra Enemies). Legendary gets half as many extras. Starts with the next level; a saved game keeps its own.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="2X" value="2x"/>
 			<choice shown="3X" value="3x"/>
 		</row>
-		<section key="section_2" title="ALLIES"/>
+		<section key="section_4" title="ALLIES"/>
 		<row key="ally_weapon_swap" kind="choice" setting="game.ally_weapon_swap" label="SWAP WEAPONS" crumb="INTERFACE › CAMPAIGN">
 			<help>On foot, facing an armed marine or other ally, hold the action button to trade the weapon in your hand for theirs, as in Halo 2. Online: the host's choice.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_4" title="SCORING"/>
+		<section key="section_6" title="SCORING"/>
 		<row key="scoring" kind="choice" setting="campaign.scoring" label="SCORING" crumb="INTERFACE › CAMPAIGN">
 			<help>Points for your kills in the campaign, solo, split screen and co-op you host: Tab shows each player's score and the team's, and each level ends with a summary and your best. Online: the host's choice.</help>
 			<choice shown="ON" value="true"/>
@@ -1859,6 +1985,22 @@
 			<help>Your score and the leader's at the bottom right of the HUD, as in multiplayer, counting up as you score. Off hides them; Tab still shows the scores.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
+		</row>
+		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
+		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
+		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
+	</screen>
+	<screen name="main_menu/settings_select/player_setup/player_profile_edit/mouse_settings/menu_cursor/menu_cursor_screen" kind="settings" layout="page" geometry="tall" title="MENU CURSOR">
+		<section key="section_0" title="MENU CURSOR" when="computer"/>
+		<row key="menu_cursor" kind="choice" setting="display.menu_cursor" label="MENU CURSOR" crumb="CONTROLS › MENU CURSOR" when="computer+!vr" not_in_vr="true">
+			<help>The menus' blue arrow for the mouse, as tall a share of the screen as Halo PC's at any resolution.</help>
+			<note>Off shows the system's pointer.</note>
+			<choice shown="ON" value="on"/>
+			<choice shown="OFF" value="off"/>
+		</row>
+		<row key="menu_cursor_scale" kind="slider" setting="display.menu_cursor_scale" label="SIZE" crumb="CONTROLS › MENU CURSOR" when="computer" least="0.25" most="4" step="0.025" typed_least="0.1" typed_most="64">
+			<help>The menus' blue arrow this many times Halo PC's size. 1 keeps its share of the screen at any resolution.</help>
+			<note>Type a size from 0.1 to 64; it is at most 2048 pixels tall.</note>
 		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
@@ -1915,6 +2057,453 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
+		<section key="section_6" title="REPLAYS"/>
+		<row key="demo_record" kind="choice" setting="demo.record" label="RECORD REPLAYS" crumb="INTERFACE › STREAMING &amp; SPEEDRUN" when="goat_menus">
+			<help>Records every game this computer plays or hosts as a demo in the demos folder, which plays back exactly.</help>
+			<choice shown="OFF" value="false"/>
+			<choice shown="ON" value="true"/>
+		</row>
+		<row key="keep_count" kind="choice" setting="demo.keep_count" label="REPLAYS KEPT" crumb="INTERFACE › STREAMING &amp; SPEEDRUN" when="goat_menus">
+			<help>The most replays kept: the oldest is deleted as a new one begins.</help>
+			<note>Pinned replays (demos/kept) are never deleted.</note>
+			<choice shown="5" value="5"/>
+			<choice shown="10" value="10"/>
+			<choice shown="20" value="20"/>
+			<choice shown="50" value="50"/>
+			<choice shown="100" value="100"/>
+		</row>
+		<row key="keep_megabytes" kind="choice" setting="demo.keep_megabytes" label="REPLAY SPACE" crumb="INTERFACE › STREAMING &amp; SPEEDRUN" search_choices="gb" when="goat_menus">
+			<help>The most disk space the replays kept may take: the oldest are deleted as a new one begins.</help>
+			<choice shown="512 MB" value="512"/>
+			<choice shown="1 GB" value="1024"/>
+			<choice shown="2 GB" value="2048"/>
+			<choice shown="4 GB" value="4096"/>
+			<choice shown="8 GB" value="8192"/>
+			<choice shown="16 GB" value="16384"/>
+		</row>
+		<row key="clip_seconds" kind="choice" setting="demo.clip_seconds" label="CLIP LENGTH" crumb="INTERFACE › STREAMING &amp; SPEEDRUN" search_choices="seconds" when="goat_menus">
+			<help>How much of the replay before it the clip key marks.</help>
+			<choice shown="10 SECONDS" value="10"/>
+			<choice shown="15 SECONDS" value="15"/>
+			<choice shown="30 SECONDS" value="30"/>
+			<choice shown="60 SECONDS" value="60"/>
+			<choice shown="120 SECONDS" value="120"/>
+		</row>
+		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
+		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
+		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
+	</screen>
+	<screen name="main_menu/settings_select/player_setup/player_profile_edit/vr_settings/vr_settings_screen" kind="settings" layout="page" geometry="tall" title="VR SETTINGS">
+		<section key="section_0" title="HEADSET" when="vr"/>
+		<row key="vr_enabled" kind="choice" setting="vr.enabled" label="VR MODE" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" restart="true">
+			<help>Plays in the headset. Off plays flat, in the window. From the next start.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_resolution_scale" kind="choice" setting="vr.resolution_scale" label="HEADSET RESOLUTION" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" restart="true">
+			<help>Of the size the headset recommends: less is faster, more sharper. From the next start.</help>
+			<choice shown="50%" value="0.5"/>
+			<choice shown="60%" value="0.6"/>
+			<choice shown="75%" value="0.75"/>
+			<choice shown="90%" value="0.9"/>
+			<choice shown="100%" value="1"/>
+			<choice shown="110%" value="1.1"/>
+			<choice shown="125%" value="1.25"/>
+			<choice shown="150%" value="1.5"/>
+		</row>
+		<row key="vr_refresh_rate" kind="choice" setting="vr.refresh_rate" label="HEADSET REFRESH" crumb="CONTROLS › VR SETTINGS" search_choices="headset hz" when="vr+goat_menus" restart="true">
+			<help>The headset's rate, if it offers it; the game draws a frame each refresh. From the next start.</help>
+			<choice shown="HEADSET'S" value="0"/>
+			<choice shown="72 HZ" value="72"/>
+			<choice shown="80 HZ" value="80"/>
+			<choice shown="90 HZ" value="90"/>
+			<choice shown="120 HZ" value="120"/>
+			<choice shown="144 HZ" value="144"/>
+		</row>
+		<row key="vr_foveation" kind="choice" setting="vr.foveation" label="FOVEATION" crumb="CONTROLS › VR SETTINGS" search_choices="eye fixed" when="vr+goat_menus" restart="true">
+			<help>Full detail where you look and less around it, which is faster. Eye follows your eyes where the headset tracks them; Fixed keeps it in the middle of each eye's view. From the next start.</help>
+			<choice shown="EYE" value="eye"/>
+			<choice shown="FIXED" value="fixed"/>
+			<choice shown="OFF" value="off"/>
+		</row>
+		<row key="vr_foveation_inset" kind="slider" setting="vr.foveation_inset" label="FOVEATION INSET" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" restart="true" least="0.3" most="0.8" step="0.05" typed_least="0.3" typed_most="0.8">
+			<help>How much of each eye's view is drawn at full detail: smaller is faster. From the next start.</help>
+		</row>
+		<section key="section_6" title="COMFORT" when="vr"/>
+		<row key="vr_turn" kind="choice" setting="vr.turn" label="TURNING" crumb="CONTROLS › VR SETTINGS" search_choices="snap smooth" when="vr+goat_menus">
+			<help>How the right stick turns you: in steps, or continuously.</help>
+			<choice shown="SNAP" value="snap"/>
+			<choice shown="SMOOTH" value="smooth"/>
+		</row>
+		<row key="vr_snap_turn_angle" kind="choice" setting="vr.snap_turn_angle" label="SNAP TURN ANGLE" crumb="CONTROLS › VR SETTINGS" search_choices="degrees" when="vr+goat_menus">
+			<help>How far each snap turn turns you.</help>
+			<choice shown="15 DEGREES" value="15"/>
+			<choice shown="22.5 DEGREES" value="22.5"/>
+			<choice shown="30 DEGREES" value="30"/>
+			<choice shown="45 DEGREES" value="45"/>
+			<choice shown="60 DEGREES" value="60"/>
+			<choice shown="90 DEGREES" value="90"/>
+		</row>
+		<row key="vr_smooth_turn_speed" kind="choice" setting="vr.smooth_turn_speed" label="SMOOTH TURN SPEED" crumb="CONTROLS › VR SETTINGS" search_choices="deg" when="vr+goat_menus">
+			<help>How fast smooth turning turns you, the stick pushed all the way: degrees a second.</help>
+			<choice shown="60 DEG/S" value="60"/>
+			<choice shown="90 DEG/S" value="90"/>
+			<choice shown="120 DEG/S" value="120"/>
+			<choice shown="150 DEG/S" value="150"/>
+			<choice shown="180 DEG/S" value="180"/>
+			<choice shown="240 DEG/S" value="240"/>
+			<choice shown="300 DEG/S" value="300"/>
+			<choice shown="360 DEG/S" value="360"/>
+		</row>
+		<row key="vr_comfort_vignette" kind="choice" setting="vr.comfort_vignette" label="COMFORT VIGNETTE" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>The edges of your view dim a little as a vehicle turns you fast, speeds up or slows hard.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_physical_crouch" kind="choice" setting="vr.physical_crouch" label="PHYSICAL CROUCH" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>Crouch in the room and you crouch in the game; stand up and you stand.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_vehicle_view" kind="choice" setting="vr.vehicle_view" label="VEHICLE VIEW" crumb="CONTROLS › VR SETTINGS" search_choices="first person third" when="vr+goat_menus">
+			<help>In a vehicle's seat, the view from your head, or the game's camera following the vehicle.</help>
+			<choice shown="FIRST PERSON" value="first_person"/>
+			<choice shown="THIRD PERSON" value="third_person"/>
+		</row>
+		<row key="vr_death_view" kind="choice" setting="vr.death_view" label="DEATH VIEW" crumb="CONTROLS › VR SETTINGS" search_choices="face your body still game camera" when="vr+goat_menus">
+			<help>As you die, the view stays where your head was (turned to your body in a blink), or the game's.</help>
+			<choice shown="FACE YOUR BODY" value="face"/>
+			<choice shown="STILL" value="still"/>
+			<choice shown="GAME'S CAMERA" value="game"/>
+		</row>
+		<row key="vr_seat_motion" kind="choice" setting="vr.seat_motion" label="SEAT MOTION" crumb="CONTROLS › VR SETTINGS" search_choices="still blink follow head" when="vr+goat_menus">
+			<help>Getting in and out of a vehicle's seat in the first person: Still smooths the climb and keeps your eye put in the seat; Blink jumps between places; Follow Head follows the seated body's head.</help>
+			<choice shown="STILL" value="still"/>
+			<choice shown="BLINK" value="blink"/>
+			<choice shown="FOLLOW HEAD" value="head"/>
+		</row>
+		<row key="vr_head_in_wall" kind="choice" setting="vr.head_in_wall" label="HEAD IN WALL" crumb="CONTROLS › VR SETTINGS" search_choices="fade" when="vr+goat_menus">
+			<help>Your head leaned into a wall or a pillar: Fade darkens the view until you step back; Off lets you see through it.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="FADE" value="fade"/>
+		</row>
+		<section key="section_16" title="BODY AND FIT" when="vr"/>
+		<row key="vr_dominant_hand" kind="choice" setting="vr.dominant_hand" label="DOMINANT HAND" crumb="CONTROLS › VR SETTINGS" search_choices="right left" when="vr+goat_menus">
+			<help>The hand that holds the weapon. Left: mirrored, the holsters at your left, the magazines at your right.</help>
+			<choice shown="RIGHT" value="right"/>
+			<choice shown="LEFT" value="left"/>
+		</row>
+		<row key="vr_height" kind="choice" setting="vr.height" label="PLAY POSITION" crumb="CONTROLS › VR SETTINGS" search_choices="seated standing" when="vr+goat_menus" restart="true">
+			<help>Seated: your eyes where they are when you recentre. From the next time the game starts.</help>
+			<choice shown="SEATED" value="seated"/>
+			<choice shown="STANDING" value="standing"/>
+		</row>
+		<row key="vr_player_height" kind="choice" setting="vr.player_height" label="EYE HEIGHT" crumb="CONTROLS › VR SETTINGS" search_choices="m" when="vr+goat_menus">
+			<help>Standing, the height of your eyes above the floor.</help>
+			<choice shown="1.40 M" value="1.4"/>
+			<choice shown="1.45 M" value="1.45"/>
+			<choice shown="1.50 M" value="1.5"/>
+			<choice shown="1.55 M" value="1.55"/>
+			<choice shown="1.60 M" value="1.6"/>
+			<choice shown="1.65 M" value="1.65"/>
+			<choice shown="1.70 M" value="1.7"/>
+			<choice shown="1.75 M" value="1.75"/>
+			<choice shown="1.80 M" value="1.8"/>
+			<choice shown="1.85 M" value="1.85"/>
+			<choice shown="1.90 M" value="1.9"/>
+			<choice shown="1.95 M" value="1.95"/>
+			<choice shown="2.00 M" value="2"/>
+		</row>
+		<row key="vr_world_scale" kind="choice" setting="vr.world_scale" label="WORLD SCALE" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>How large the world looks: more than 1 makes it larger, and you smaller in it.</help>
+			<choice shown="0.75X" value="0.75"/>
+			<choice shown="0.8X" value="0.8"/>
+			<choice shown="0.9X" value="0.9"/>
+			<choice shown="1X" value="1"/>
+			<choice shown="1.1X" value="1.1"/>
+			<choice shown="1.2X" value="1.2"/>
+			<choice shown="1.25X" value="1.25"/>
+			<choice shown="1.5X" value="1.5"/>
+		</row>
+		<section key="section_21" title="HANDS AND AIM" when="vr"/>
+		<row key="vr_hands" kind="choice" setting="vr.hands" label="HANDS" crumb="CONTROLS › VR SETTINGS" search_choices="arms floating hands game" when="vr+goat_menus">
+			<help>Aiming with the controller, your hands: with arms from the shoulders, floating, or the game's arms.</help>
+			<choice shown="ARMS" value="arms"/>
+			<choice shown="FLOATING HANDS" value="floating"/>
+			<choice shown="GAME ARMS" value="game"/>
+		</row>
+		<row key="vr_aim" kind="choice" setting="vr.aim" label="AIM" crumb="CONTROLS › VR SETTINGS" search_choices="controller head gamepad" when="vr+goat_menus">
+			<help>What aims: the right controller, which holds the weapon, your head, or a gamepad's right stick.</help>
+			<choice shown="CONTROLLER" value="controller"/>
+			<choice shown="HEAD" value="head"/>
+			<choice shown="GAMEPAD" value="gamepad"/>
+		</row>
+		<row key="vr_two_handed" kind="choice" setting="vr.two_handed" label="TWO-HANDED AIM" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>The left grip holds a long gun by its foregrip: it aims along the line between your hands.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_aim_assist" kind="choice" setting="vr.aim_assist" label="AIM ASSIST" crumb="CONTROLS › VR SETTINGS" search_choices="weak strong" when="vr+goat_menus">
+			<help>Near an enemy your aim is slow to leave it, and zoomed, it is drawn gently toward it.</help>
+			<choice shown="OFF" value="0"/>
+			<choice shown="WEAK" value="0.5"/>
+			<choice shown="ON" value="1"/>
+			<choice shown="STRONG" value="1.5"/>
+		</row>
+		<row key="vr_gamepad_view" kind="choice" setting="vr.gamepad_view" label="GAMEPAD VIEW" crumb="CONTROLS › VR SETTINGS" search_choices="camera level snap" when="vr+goat_menus">
+			<help>With a gamepad, the right stick turns and pitches the view, only turns it, or in steps.</help>
+			<choice shown="CAMERA" value="camera"/>
+			<choice shown="LEVEL" value="level"/>
+			<choice shown="SNAP" value="snap"/>
+		</row>
+		<row key="vr_swap_sticks" kind="choice" setting="vr.swap_sticks" label="SWAP STICKS" crumb="CONTROLS › VR SETTINGS" search_choices="as the hand" when="vr+goat_menus">
+			<help>Move with the right stick and turn with the left: by default, with the left hand dominant.</help>
+			<choice shown="AS THE HAND" value="auto"/>
+			<choice shown="NO" value="no"/>
+			<choice shown="YES" value="yes"/>
+		</row>
+		<section key="section_28" title="WEAPONS" when="vr"/>
+		<row key="vr_melee_gesture" kind="choice" setting="vr.melee_gesture" label="SWING TO MELEE" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>A hard swing of the right controller melees, as B does; with its grip held, a softer one does.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_holsters" kind="choice" setting="vr.holsters" label="HOLSTERS" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>Reach over your right shoulder for a long gun, or to your right hip for a pistol, and grip to draw it.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_scope_view" kind="choice" setting="vr.scope_view" label="SCOPE VIEW" crumb="CONTROLS › VR SETTINGS" search_choices="smart link at the eye" when="vr+goat_menus">
+			<help>Smart-link: the right stick's click zooms on your visor. At the eye: raise the scope to your eye.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="SMART-LINK" value="smartlink"/>
+			<choice shown="AT THE EYE" value="eye"/>
+		</row>
+		<row key="vr_scopes" kind="choice" setting="vr.scopes" label="SCOPES" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>Aiming with the controller, zooming magnifies a view of its own and leaves the rest as it was. Off uses the game's zoom, which magnifies nothing in the headset.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_scope_gun" kind="choice" setting="vr.scope_gun" label="SCOPE GUN" crumb="CONTROLS › VR SETTINGS" search_choices="hidden ghost visible" when="vr+goat_menus">
+			<help>With the smart-link scope, how your weapon shows where it crosses the zoom's window: behind it, faintly through it, or in front of it.</help>
+			<choice shown="HIDDEN" value="hidden"/>
+			<choice shown="GHOST" value="ghost"/>
+			<choice shown="VISIBLE" value="visible"/>
+		</row>
+		<row key="vr_manual_reload" kind="choice" setting="vr.manual_reload" label="RELOAD BY HAND" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>Take a magazine from your left hip and push it in: loaded at once. X still reloads.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_grenade_throw" kind="choice" setting="vr.grenade_throw" label="GRENADE THROW" crumb="CONTROLS › VR SETTINGS" search_choices="gesture both button" when="vr+goat_menus">
+			<help>Gesture: hold the left grip, draw your hand back, swing and let go. Button: the left trigger. Both: either.</help>
+			<choice shown="GESTURE" value="gesture"/>
+			<choice shown="BOTH" value="both"/>
+			<choice shown="BUTTON" value="button"/>
+		</row>
+		<row key="vr_recoil" kind="slider" setting="vr.recoil" label="RECOIL" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
+			<help>How far the weapon in your hand kicks as it fires. Your aim and the shots stay where you point.</help>
+		</row>
+		<row key="vr_weapon_haptics" kind="slider" setting="vr.weapon_haptics" label="WEAPON HAPTICS" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
+			<help>How strongly the controllers feel each weapon firing, and the hits on you.</help>
+		</row>
+		<row key="vr_grab_world" kind="choice" setting="vr.grab_world" label="GRAB WORLD" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>Reach down and grip to pick up a weapon; push a hand into a door's panel or a switch to press it. X works either way.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_smartlink_size" kind="slider" setting="vr.smartlink_size" label="SMARTLINK SIZE" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" least="30" most="100" step="5" typed_least="30" typed_most="100" whole="true" unit="°">
+			<help>How wide the smart-link zoom's window is, in degrees of your view.</help>
+		</row>
+		<row key="vr_smartlink_place" kind="choice" setting="vr.smartlink_place" label="SMARTLINK PLACE" crumb="CONTROLS › VR SETTINGS" search_choices="reticle visor" when="vr+goat_menus">
+			<help>Where the smart-link zoom's window is: around the reticle, moving with your hand, or on your visor where the HUD is.</help>
+			<choice shown="RETICLE" value="reticle"/>
+			<choice shown="VISOR" value="visor"/>
+		</row>
+		<section key="section_41" title="VEHICLES" when="vr"/>
+		<row key="vr_vehicle_climb" kind="choice" setting="vr.vehicle_climb" label="VEHICLE CLIMB" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>Climb into and out of vehicles with your hands: grip a hold and pull. X works as ever.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_vehicle_flip" kind="choice" setting="vr.vehicle_flip" label="VEHICLE FLIP" crumb="CONTROLS › VR SETTINGS" search_choices="lift button both" when="vr+goat_menus">
+			<help>How an overturned vehicle is flipped: gripping low beside it with both hands and lifting, by X, or either.</help>
+			<choice shown="LIFT" value="lift"/>
+			<choice shown="BUTTON" value="button"/>
+			<choice shown="BOTH" value="both"/>
+		</row>
+		<row key="vr_ghost_steering" kind="choice" setting="vr.ghost_steering" label="GHOST STEERING" crumb="CONTROLS › VR SETTINGS" search_choices="handlebars look" when="vr+goat_menus">
+			<help>Handlebars: grip both handles and turn them, the guns aiming where they point. Look: it steers where the right controller points.</help>
+			<choice shown="HANDLEBARS" value="handlebars"/>
+			<choice shown="LOOK" value="look"/>
+		</row>
+		<row key="vr_warthog_steering" kind="choice" setting="vr.warthog_steering" label="WARTHOG STEERING" crumb="CONTROLS › VR SETTINGS" search_choices="wheel look" when="vr+goat_menus">
+			<help>Wheel: grip the wheel with both hands and turn it. Look: it steers where the right controller points.</help>
+			<choice shown="WHEEL" value="wheel"/>
+			<choice shown="LOOK" value="look"/>
+		</row>
+		<row key="vr_scorpion_view" kind="choice" setting="vr.scorpion_view" label="SCORPION VIEW" crumb="CONTROLS › VR SETTINGS" search_choices="feed hatch inside" when="vr+goat_menus">
+			<help>Driving a Scorpion in the first person: a cockpit with the world on a display all around you, standing in the turret's hatch, or inside the hull at its vision blocks.</help>
+			<choice shown="FEED" value="feed"/>
+			<choice shown="HATCH" value="hatch"/>
+			<choice shown="INSIDE" value="inside"/>
+		</row>
+		<section key="section_47" title="HUD" when="vr"/>
+		<row key="vr_hud" kind="choice" setting="vr.hud" label="HUD" crumb="CONTROLS › VR SETTINGS" search_choices="visor flat" when="vr+goat_menus">
+			<help>On your helmet's visor, curved about your eyes, or a flat screen before them.</help>
+			<choice shown="VISOR" value="visor"/>
+			<choice shown="FLAT" value="flat"/>
+		</row>
+		<row key="vr_hud_distance" kind="choice" setting="vr.hud_distance" label="HUD DISTANCE" crumb="CONTROLS › VR SETTINGS" search_choices="m" when="vr+goat_menus">
+			<help>How far in front of your eyes the HUD is.</help>
+			<choice shown="1.0 M" value="1"/>
+			<choice shown="1.5 M" value="1.5"/>
+			<choice shown="2.0 M" value="2"/>
+			<choice shown="2.5 M" value="2.5"/>
+			<choice shown="3.0 M" value="3"/>
+			<choice shown="4.0 M" value="4"/>
+			<choice shown="5.0 M" value="5"/>
+		</row>
+		<row key="vr_hud_size" kind="choice" setting="vr.hud_size" label="HUD SIZE" crumb="CONTROLS › VR SETTINGS" search_choices="degrees" when="vr+goat_menus">
+			<help>How wide the HUD is, in degrees of your view.</help>
+			<choice shown="40 DEGREES" value="40"/>
+			<choice shown="50 DEGREES" value="50"/>
+			<choice shown="60 DEGREES" value="60"/>
+			<choice shown="70 DEGREES" value="70"/>
+			<choice shown="80 DEGREES" value="80"/>
+			<choice shown="90 DEGREES" value="90"/>
+			<choice shown="100 DEGREES" value="100"/>
+		</row>
+		<row key="vr_hud_depth" kind="choice" setting="vr.hud_depth" label="HUD DEPTH" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>How far apart in depth the HUD's parts are: the tracker nearest, the waypoints farthest.</help>
+			<choice shown="NONE" value="0"/>
+			<choice shown="0.5X" value="0.5"/>
+			<choice shown="0.75X" value="0.75"/>
+			<choice shown="1X" value="1"/>
+			<choice shown="1.25X" value="1.25"/>
+			<choice shown="1.5X" value="1.5"/>
+			<choice shown="2X" value="2"/>
+		</row>
+		<row key="vr_hud_wrap" kind="choice" setting="vr.hud_wrap" label="HUD WRAP" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>The HUD's corners turned out along the visor's curve, toward the edges of your view.</help>
+			<choice shown="NONE" value="0"/>
+			<choice shown="50%" value="0.5"/>
+			<choice shown="100%" value="1"/>
+			<choice shown="150%" value="1.5"/>
+			<choice shown="200%" value="2"/>
+		</row>
+		<row key="vr_hud_lag" kind="choice" setting="vr.hud_lag" label="HUD LAG" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>How far the HUD trails your head's turns.</help>
+			<choice shown="NONE" value="0"/>
+			<choice shown="20 MS" value="0.02"/>
+			<choice shown="30 MS" value="0.03"/>
+			<choice shown="50 MS" value="0.05"/>
+			<choice shown="80 MS" value="0.08"/>
+			<choice shown="120 MS" value="0.12"/>
+		</row>
+		<row key="vr_hud_glow" kind="choice" setting="vr.hud_glow" label="HUD GLOW" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>The HUD's glow on the visor's glass.</help>
+			<choice shown="NONE" value="0"/>
+			<choice shown="25%" value="0.25"/>
+			<choice shown="50%" value="0.5"/>
+			<choice shown="75%" value="0.75"/>
+			<choice shown="100%" value="1"/>
+		</row>
+		<row key="vr_hud_glass" kind="choice" setting="vr.hud_glass" label="HUD ON GLASS" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>The HUD as light on the glass: the world through it, the glass's tint, its bloom and reflection.</help>
+			<choice shown="NONE" value="0"/>
+			<choice shown="25%" value="0.25"/>
+			<choice shown="50%" value="0.5"/>
+			<choice shown="75%" value="0.75"/>
+			<choice shown="100%" value="1"/>
+		</row>
+		<row key="vr_hud_react" kind="choice" setting="vr.hud_react" label="HUD REACTS" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>More contrast in bright light, dimmer in the dark, a flicker as your shields are hit.</help>
+			<choice shown="NONE" value="0"/>
+			<choice shown="25%" value="0.25"/>
+			<choice shown="50%" value="0.5"/>
+			<choice shown="75%" value="0.75"/>
+			<choice shown="100%" value="1"/>
+		</row>
+		<row key="vr_hud_depth_tracker" kind="slider" setting="vr.hud_depth_tracker" label="HUD DEPTH TRACKER" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" least="-1" most="2" step="0.05" typed_least="-1" typed_most="2" unit="m">
+			<help>With the visor HUD, how far the motion tracker is from the HUD at depth 1X, in meters: less than 0 is nearer.</help>
+		</row>
+		<row key="vr_hud_depth_status" kind="slider" setting="vr.hud_depth_status" label="HUD DEPTH STATUS" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" least="-1" most="2" step="0.05" typed_least="-1" typed_most="2" unit="m">
+			<help>With the visor HUD, how far the shields and health are from the HUD at depth 1X, in meters.</help>
+		</row>
+		<row key="vr_hud_depth_weapon" kind="slider" setting="vr.hud_depth_weapon" label="HUD DEPTH WEAPON" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" least="-1" most="2" step="0.05" typed_least="-1" typed_most="2" unit="m">
+			<help>With the visor HUD, how far the weapon, its ammunition and the grenades are from the HUD at depth 1X, in meters.</help>
+		</row>
+		<row key="vr_hud_depth_world" kind="slider" setting="vr.hud_depth_world" label="HUD DEPTH WORLD" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" least="-1" most="2" step="0.05" typed_least="-1" typed_most="2" unit="m">
+			<help>With the visor HUD, how far the waypoints and the players' names are from the HUD at depth 1X, in meters.</help>
+		</row>
+		<row key="vr_hud_tracker_tilt" kind="slider" setting="vr.hud_tracker_tilt" label="HUD TRACKER TILT" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" least="-45" most="45" step="5" typed_least="-45" typed_most="45" whole="true" unit="°">
+			<help>With the visor HUD in depth, how far the motion tracker tilts back.</help>
+		</row>
+		<section key="section_62" title="VISOR" when="vr"/>
+		<row key="vr_helmet_rim" kind="choice" setting="vr.helmet_rim" label="HELMET RIM" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>The helmet's faceplate about the visor, at the edges of your view, in depth.</help>
+			<choice shown="NONE" value="0"/>
+			<choice shown="25%" value="0.25"/>
+			<choice shown="50%" value="0.5"/>
+			<choice shown="75%" value="0.75"/>
+			<choice shown="100%" value="1"/>
+		</row>
+		<row key="vr_helmet_rim_depth" kind="choice" setting="vr.helmet_rim_depth" label="RIM DEPTH" crumb="CONTROLS › VR SETTINGS" search_choices="cm" when="vr+goat_menus">
+			<help>How far before your eyes the helmet's rim is.</help>
+			<choice shown="6 CM" value="0.06"/>
+			<choice shown="8 CM" value="0.08"/>
+			<choice shown="10 CM" value="0.1"/>
+			<choice shown="12 CM" value="0.12"/>
+			<choice shown="15 CM" value="0.15"/>
+			<choice shown="20 CM" value="0.2"/>
+		</row>
+		<row key="vr_helmet_rim_reach" kind="slider" setting="vr.helmet_rim_reach" label="HELMET RIM REACH" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus" least="0" most="0.2" step="0.01" typed_least="0" typed_most="0.2">
+			<help>How far in from the edges of your view the helmet's rim begins, a fraction of them.</help>
+		</row>
+		<row key="vr_visor_frame" kind="choice" setting="vr.visor_frame" label="VISOR SHADE" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>The helmet's shadow on the glass at the edges of your view, and the glass's faint gold.</help>
+			<choice shown="NONE" value="0"/>
+			<choice shown="20%" value="0.2"/>
+			<choice shown="40%" value="0.4"/>
+			<choice shown="60%" value="0.6"/>
+			<choice shown="80%" value="0.8"/>
+			<choice shown="100%" value="1"/>
+		</row>
+		<row key="vr_visor_effects" kind="choice" setting="vr.visor_effects" label="SHIELD EFFECTS" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>The shields on the glass: their energy, the red warning, the HUD's flicker as they break.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
+		<row key="vr_visor_energy" kind="choice" setting="vr.visor_energy" label="SHIELD ENERGY" crumb="CONTROLS › VR SETTINGS" when="vr+goat_menus">
+			<help>How strong the shields' energy across the glass is, as they are hit and as they recharge.</help>
+			<choice shown="25%" value="0.25"/>
+			<choice shown="50%" value="0.5"/>
+			<choice shown="75%" value="0.75"/>
+			<choice shown="100%" value="1"/>
+			<choice shown="150%" value="1.5"/>
+			<choice shown="200%" value="2"/>
+		</row>
+		<section key="section_69" title="MENUS" when="vr"/>
+		<row key="vr_menu_distance" kind="choice" setting="vr.menu_distance" label="MENU DISTANCE" crumb="CONTROLS › VR SETTINGS" search_choices="m" when="vr+goat_menus">
+			<help>How far in front of you the menus are.</help>
+			<choice shown="1.5 M" value="1.5"/>
+			<choice shown="2.0 M" value="2"/>
+			<choice shown="2.5 M" value="2.5"/>
+			<choice shown="3.0 M" value="3"/>
+			<choice shown="3.5 M" value="3.5"/>
+			<choice shown="4.0 M" value="4"/>
+		</row>
+		<row key="vr_menu_width" kind="choice" setting="vr.menu_width" label="MENU WIDTH" crumb="CONTROLS › VR SETTINGS" search_choices="m" when="vr+goat_menus">
+			<help>How wide the menus are.</help>
+			<choice shown="1.6 M" value="1.6"/>
+			<choice shown="2.0 M" value="2"/>
+			<choice shown="2.3 M" value="2.3"/>
+			<choice shown="2.6 M" value="2.6"/>
+			<choice shown="3.0 M" value="3"/>
+			<choice shown="3.5 M" value="3.5"/>
+			<choice shown="4.0 M" value="4"/>
+		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
 		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
 		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
@@ -1927,21 +2516,21 @@
 			<choice shown="OFF" value="false"/>
 		</row>
 		<section key="section_2" title="WORDS HIDDEN"/>
-		<row key="slurs" kind="choice" setting="streamer.slurs" label="SLURS" crumb="ONLINE › STREAMER MODE" search="censor" search_choices="severe strong mild">
+		<row key="slurs" kind="choice" setting="streamer.slurs" label="SLURS" crumb="ONLINE › STREAMER MODE" search="censor" search_choices="severe strong mild" enabled="!goat_menus !enabled=false">
 			<help>Slurs about race, sexuality, gender and disability.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="SEVERE" value="severe"/>
 			<choice shown="STRONG &amp; WORSE" value="strong"/>
 			<choice shown="MILD &amp; WORSE" value="mild"/>
 		</row>
-		<row key="swearing" kind="choice" setting="streamer.swearing" label="SWEARING" crumb="ONLINE › STREAMER MODE" search="censor profanity" search_choices="severe strong mild">
+		<row key="swearing" kind="choice" setting="streamer.swearing" label="SWEARING" crumb="ONLINE › STREAMER MODE" search="censor profanity" search_choices="severe strong mild" enabled="!goat_menus !enabled=false">
 			<help>Swearing and sexual words. Strong and Worse leaves the mildest showing.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="SEVERE" value="severe"/>
 			<choice shown="STRONG &amp; WORSE" value="strong"/>
 			<choice shown="MILD &amp; WORSE" value="mild"/>
 		</row>
-		<row key="insults" kind="choice" setting="streamer.insults" label="INSULTS" crumb="ONLINE › STREAMER MODE" search="censor" search_choices="severe strong mild">
+		<row key="insults" kind="choice" setting="streamer.insults" label="INSULTS" crumb="ONLINE › STREAMER MODE" search="censor" search_choices="severe strong mild" enabled="!goat_menus !enabled=false">
 			<help>Name-calling and insults that are not slurs.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="SEVERE" value="severe"/>
@@ -2017,7 +2606,12 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_2" title="STYLES"/>
+		<row key="playstation_kernel_driver" kind="choice" setting="input.playstation_kernel_driver" label="PLAYSTATION DRIVER" crumb="CONTROLS › … › CONTROLLER BUTTONS" search_choices="sdl kernel" when="desktop+linux+goat_menus" restart="true">
+			<help>How a DualSense or DualShock 4 is read. SDL needs Steam's udev rules to open it; Kernel uses Linux's own driver, which needs no setup. From the next start.</help>
+			<choice shown="SDL" value="false"/>
+			<choice shown="KERNEL" value="true"/>
+		</row>
+		<section key="section_3" title="STYLES"/>
 		<row key="hud_button_style_xbox" kind="choice" setting="display.hud_button_style_xbox" label="XBOX" crumb="CONTROLS › … › CONTROLLER BUTTONS" search_choices="gems dark modern">
 			<help>An Xbox controller's buttons. Modern: today's Xbox controller's.</help>
 			<choice shown="CLASSIC" value="classic"/>
@@ -2182,7 +2776,7 @@ zoomed, it is drawn gently toward it.</help>
 		</row>
 		<row key="melee_gesture" kind="choice" setting="vr.melee_gesture" label="SWING TO MELEE:">
 			<help>A hard swing of the right controller melees, as
-B does; with its grip held, a softer one will do.</help>
+B does; with its grip held, a softer one does.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>

@@ -109,13 +109,15 @@ drawn (halo_motion_resolve), or, without one, stretched into them after its
 tone map, anti-aliasing and panini, before the HUD (halo_screen_view_end):
 the screen's scale is the 3D view's while it draws (rendering:
 halo_screen_view_begin to the upscale or the stretch), the display's
-(display) otherwise. The HUD and menus are always drawn at the display's. */
+(display) otherwise. The HUD and menus are always drawn at the display's.
+upscaled: a technique upscaled the window's view, which is drawn whole once
+the lens flares over its tone map are (halo_motion_view_drawn). */
 static struct
 {
 	float factor;
 	float display[2];
-	BOOL rendering;
-} temporal = { 1.0f, { 1.0f, 1.0f }, FALSE };
+	BOOL rendering, upscaled;
+} temporal = { 1.0f, { 1.0f, 1.0f }, FALSE, FALSE };
 static long ui_offset;
 #define UI_OFFSET ((long)ui_offset)
 /* display.temporal_aa's technique (port/linux/game/motion_vectors.c: 0
@@ -534,6 +536,19 @@ struct draw_inputs
 	of it as the setting is now (rt_reflection_modes), so that a record made
 	with it off makes the traced variants as it plays with it on */
 	uint32_t rt_reflection;
+	/* the ray-traced lighting's material pass (~/dev/rt2-material-pass.md):
+	the draw's material as the game names it (halo_world_rt_material_draw),
+	whatever the setting: its shader's tag index plus one (0 none; an
+	address is not the same in another run), its permutation, how the draw
+	is drawn (the twin argument, with MATERIAL_AS_MODEL where it is an
+	environment shader drawn on a model), and the structure's pass being
+	drawn (halo_world_rt_pass: XGPU_WORLD_RT_PASS_*, 0 none). The draw's
+	uniforms name its material by them as the pass is now
+	(draw_material_take), so that a record made with the pass off names
+	each draw's material as it plays with it on, as a walk does: the models'
+	material and masking pipelines prepared with the map, never first made
+	in play */
+	int32_t material_shader, material_permutation, material_kind, material_pass;
 	/* the region of its texture each stage samples, as a texture of its own
 	with its border beyond it (d3d8_texture_region: its size and origin, in
 	the texture's coordinates; size 0: the whole texture) */
@@ -562,14 +577,15 @@ static struct
 	display.hdr_ui_nits as last sent to the backend (sent: once at least) */
 	BOOL active, sent;
 	int mode, paper_white_nits, paper_white, ui_nits;
-	/* (the camera's) display.rt_auto_exposure, as last sent (the mode's
-	XGPU_HDR_MODE_AUTO_EXPOSURE) */
-	int auto_exposure;
 	/* display.hdr_highlight_boost's level (0 none: XGPU_HDR_BOOST_MOST at
 	most; #1123) */
 	int boost;
 	/* the draws' target is the HDR back buffer (bind_targets) */
 	BOOL target;
+	/* the display shows HDR (xgpu_backend_display_hdr, read between
+	frames): where it does not, what goes past paper white for an HDR
+	display's sake alone clips there (xgpu_hdr_classify) */
+	BOOL display;
 	/* the display's state, last logged; its peak and SDR white, last
 	logged, and the frames since (a change logged once it has held a
 	moment: a Mac's headroom follows its brightness as it is slid) */
@@ -620,8 +636,10 @@ void halo_hdr_category(int category)
 	/* (and to the backend, which times the GPU's work by it) */
 	category_send(category);
 	inputs.hdr_category = category;
-	/* (the 3D view's categories: past the clear, before the HUD's) */
-	if (category > 0 && category < 26)
+	/* (the 3D view's categories: past the clear, before the lens flares'
+	(25), which are drawn over the tone mapped view, as the HUD's are, or in
+	a view already begun: source/render/render.c, rasterizer_lights.c) */
+	if (category > 0 && category < 25)
 		inputs.hdr_view = TRUE;
 }
 
@@ -926,6 +944,19 @@ void halo_world_ao_span(int span)
 	inputs.world_span = span;
 }
 
+/* (the window's owner slots' lighting points, halo_world_ao_lighting's,
+for its next block) */
+static float world_ao_lighting[XGPU_WORLD_AO_PROXIES_MAXIMUM][XGPU_WORLD_AO_LIGHTING_POINTS][4];
+
+void halo_world_ao_lighting(float const (*points)[5][4], int owners)
+{
+	_Static_assert(XGPU_WORLD_AO_LIGHTING_POINTS == 5, "world_scene_lighting_samples' five points");
+	memset(world_ao_lighting, 0, sizeof(world_ao_lighting));
+	if (points && owners > 0)
+		memcpy(world_ao_lighting, points, (size_t)(owners < XGPU_WORLD_AO_PROXIES_MAXIMUM ? owners :
+			XGPU_WORLD_AO_PROXIES_MAXIMUM) * sizeof(world_ao_lighting[0]));
+}
+
 void halo_world_ao_window(float const field[2][4], float const parameters[2][4], float const (*proxies)[3][4],
 	int count, float const grid[2][4], unsigned int const (*cells)[4])
 {
@@ -965,6 +996,7 @@ void halo_world_ao_window(float const field[2][4], float const parameters[2][4],
 	made->parameters[1][3] = world_ao.scale;
 	memcpy(made->grid, grid, sizeof(made->grid));
 	memcpy(made->cells, cells, sizeof(made->cells));
+	memcpy(made->lighting, world_ao_lighting, sizeof(made->lighting));
 	xgpu_backend_world_ao_window(made);
 }
 
@@ -1033,6 +1065,7 @@ _Static_assert(sizeof(struct world_rt_mesh_header) == sizeof(struct xgpu_world_r
 	WORLD_RT_MATERIAL_TRANSPARENT == XGPU_WORLD_RT_MATERIAL_TRANSPARENT &&
 	WORLD_RT_TRANSMISSION_COLOUR == XGPU_WORLD_RT_TRANSMISSION_COLOUR &&
 	WORLD_RT_TRANSMISSION_ALPHA == XGPU_WORLD_RT_TRANSMISSION_ALPHA &&
+	WORLD_RT_TRANSMISSION_SHAPE == XGPU_WORLD_RT_TRANSMISSION_SHAPE &&
 	WORLD_RT_TRANSMISSION_MODE_SHIFT == XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT &&
 	WORLD_RT_MATERIAL_MASK_BUMP == XGPU_WORLD_RT_MATERIAL_MASK_BUMP &&
 	WORLD_RT_MATERIAL_MASK_MULTIPURPOSE == XGPU_WORLD_RT_MATERIAL_MASK_MULTIPURPOSE &&
@@ -1104,7 +1137,8 @@ void halo_world_rt_instance_colours(unsigned int const *words, unsigned long cou
 }
 
 _Static_assert(WORLD_RT_FACTS_INSTANCES == XGPU_WORLD_AO_MESH_INSTANCE_FACTS &&
-	WORLD_RT_FACTS_TEXTURES == XGPU_WORLD_AO_MESH_TEXTURE_FACTS && WORLD_RT_FACT_STILL == XGPU_WORLD_RT_FACT_STILL,
+	WORLD_RT_FACTS_TEXTURES == XGPU_WORLD_AO_MESH_TEXTURE_FACTS && WORLD_RT_FACT_STILL == XGPU_WORLD_RT_FACT_STILL &&
+	WORLD_RT_FACT_PLACED == XGPU_WORLD_RT_FACT_PLACED,
 	"the renderer's facts");
 
 void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned long count)
@@ -1186,6 +1220,7 @@ static unsigned short hdr_tag(const struct xgpu_pipeline_key *key)
 		draw.kind |= HALO_HDR_KIND_LIGHT;
 	draw.mode = hdr.mode;
 	draw.boost = hdr.boost;
+	draw.sdr_output = !hdr.display;
 	tag = xgpu_hdr_classify(&draw);
 	if (stars && !stars_said)
 	{
@@ -3326,6 +3361,7 @@ int halo_ui_pointer_update(int menus_active, struct halo_ui_pointer *pointer)
 	pointer->moved = state.moved != FALSE;
 	pointer->left_clicks = (unsigned char)(state.left_clicks < 255 ? state.left_clicks : 255);
 	pointer->right_clicks = (unsigned char)(state.right_clicks < 255 ? state.right_clicks : 255);
+	pointer->middle_clicks = (unsigned char)(state.middle_clicks < 255 ? state.middle_clicks : 255);
 	pointer->wheel_steps = (signed char)(state.wheel_steps < -8 ? -8 : state.wheel_steps > 8 ? 8 : state.wheel_steps);
 	pointer->touch = state.touch != FALSE;
 	pointer->left_held = state.touch == FALSE ? state.left_held != FALSE : state.finger_held != FALSE;
@@ -3359,10 +3395,10 @@ static void hdr_read(void)
 	/* (the settings, read again as they change: config_changes; the
 	display is asked every frame) */
 	static unsigned long read_at = (unsigned long)-1;
-	static int setting_read, paper_white_read, paper_white_nits_read, ui_nits_read, mode_read, auto_exposure_read;
+	static int setting_read, paper_white_read, paper_white_nits_read, ui_nits_read, mode_read;
 	float headroom = 1.0f;
 	BOOL display = FALSE, active = FALSE;
-	int setting, paper_white, paper_white_nits, ui_nits, mode, auto_exposure = 0;
+	int setting, paper_white, paper_white_nits, ui_nits, mode;
 
 	if (read_at != config_changes())
 	{
@@ -3373,7 +3409,6 @@ static void hdr_read(void)
 		ui_nits_read = (int)config_integer("display.hdr_ui_nits");
 		mode_read = config_string("display.hdr_mode") && !strcmp(config_string("display.hdr_mode"), "punchy") ?
 			XGPU_HDR_MODE_PUNCHY : XGPU_HDR_MODE_FAITHFUL;
-		auto_exposure_read = config_boolean("display.rt_auto_exposure") ? 1 : 0;
 		/* (display.hdr_highlight_boost: the draws' tags take it as they are
 		made, #1123) */
 		hdr.boost = (int)config_integer("display.hdr_highlight_boost");
@@ -3393,21 +3428,19 @@ static void hdr_read(void)
 		/* (display.ray_traced_lighting: the pass's light is physical, past
 		white where it is bright; the frame drawn in HDR to keep it, on an
 		SDR display too, and the 3D view through the camera (xgpu_hdr.h's
-		XGPU_HDR_MODE_CAMERA), which brings it into the display's range) */
+		XGPU_HDR_MODE_CAMERA), which brings it into the display's range, at
+		exposure 1, as Classic's light is shown) */
 		if (lt_lights_pass_on())
 		{
 			active = TRUE;
 			mode = XGPU_HDR_MODE_CAMERA;
-			/* (display.rt_auto_exposure: the camera's exposure metered and
-			adapted, xgpu_hdr.h's XGPU_HDR_CAMERA_KEY; the bit the backend
-			takes off the mode) */
-			auto_exposure = auto_exposure_read;
 		}
 	}
 #ifdef HALO_VR
 	if (halo_vr_running())
 		active = FALSE;
 #endif
+	hdr.display = display;
 	/* (display.hdr_paper_white, the percent of the system's white, only
 	while paper white is the system's) */
 	if (paper_white_nits > 0)
@@ -3449,20 +3482,17 @@ static void hdr_read(void)
 	if (active != hdr.active)
 	{
 		platform_log("HDR: %s (display.hdr \"%s\", %s)", active ? "on" : "off", config_string("display.hdr"),
-			mode == XGPU_HDR_MODE_CAMERA ? (auto_exposure ? "the ray-traced lighting's camera, its exposure adapting" :
-			"the ray-traced lighting's camera") : mode == XGPU_HDR_MODE_PUNCHY ?
+			mode == XGPU_HDR_MODE_CAMERA ? "the ray-traced lighting's camera" : mode == XGPU_HDR_MODE_PUNCHY ?
 			"punchy" : "faithful");
 		hdr.active = active;
 		render_targets_evict();
 	}
-	if (!hdr.sent || mode != hdr.mode || auto_exposure != hdr.auto_exposure || paper_white_nits != hdr.paper_white_nits ||
+	if (!hdr.sent || mode != hdr.mode || paper_white_nits != hdr.paper_white_nits ||
 		paper_white != hdr.paper_white || ui_nits != hdr.ui_nits || active != hdr.active)
 	{
-		xgpu_backend_hdr(active, mode | (auto_exposure ? XGPU_HDR_MODE_AUTO_EXPOSURE : 0), paper_white_nits,
-			paper_white, ui_nits);
+		xgpu_backend_hdr(active, mode, paper_white_nits, paper_white, ui_nits);
 		hdr.sent = TRUE;
 		hdr.mode = mode;
-		hdr.auto_exposure = auto_exposure;
 		hdr.paper_white_nits = paper_white_nits;
 		hdr.paper_white = paper_white;
 		hdr.ui_nits = ui_nits;
@@ -5470,22 +5500,46 @@ kept, the tables unchanged since */
 
 static DWORD draw_uniform_inputs[DRAW_UNIFORM_INPUT_COUNT];
 /* the engine's material pass (~/dev/rt2-material-pass.md, M1b): the next
-draws' material among the ray-traced scene's plus one (0 none) and the
-view's axis, their uniforms' material[0] and [4] to [6] */
+draws' material among the ray-traced scene's plus one (0 none), the
+structure's pass, how the draw is drawn and the view's axis, their
+uniforms' material[0] to [2] and [4] to [6]: the first three taken from the
+draw inputs (draw_material_take), the axis as the game last gave it */
 static float draw_material[8];
+
+/* (draw_inputs' material_kind: an environment shader drawn on a model,
+world_rt_material_of_model's material) */
+#define MATERIAL_AS_MODEL 0x100
+
+/* the draws' material, pass and kind from the draw inputs, as the pass is
+now: none of them with it off (as the game's classic draws are drawn), the
+material made where the map has none yet and its evaluation sent before
+the draw that names it (world_rt_material_named). As the game names them,
+and as a record's entry is played (journal_restore) */
+static void draw_material_take(void)
+{
+	int on = world_rt_material_pass_on();
+
+	draw_material[0] = (float)world_rt_material_named(inputs.material_shader - 1, (short)inputs.material_permutation,
+		(inputs.material_kind & MATERIAL_AS_MODEL) != 0);
+	draw_material[1] = on ? (float)inputs.material_pass : 0.0f;
+	draw_material[2] = on ? (float)(inputs.material_kind & ~MATERIAL_AS_MODEL) : 0.0f;
+}
 
 /* the structure's pass being drawn (xgpu_stream.h's XGPU_WORLD_RT_PASS_*,
 the draw uniforms' material[1]; 0 none: rasterizer_xbox_environment.c's
-environment_pass) */
+environment_pass), whatever the setting */
 void halo_world_rt_pass(int pass)
 {
-	draw_material[1] = (float)pass;
+	inputs.material_pass = pass;
+	draw_material_take();
 }
 
-void halo_world_rt_material_draw(unsigned long material, float const *view_axis, int twin)
+void halo_world_rt_material_draw(void const *shader, short permutation, int as_model, float const *view_axis, int twin)
 {
-	draw_material[0] = (float)material;
-	draw_material[2] = (float)twin;
+	inputs.material_shader = (int32_t)(world_rt_material_shader(shader) + 1);
+	inputs.material_permutation = inputs.material_shader ? permutation : 0;
+	inputs.material_kind = twin | (as_model ? MATERIAL_AS_MODEL : 0);
+	draw_material_take();
 	if (view_axis)
 		memcpy(&draw_material[4], view_axis, 3 * sizeof(float));
 }
@@ -8171,10 +8225,15 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	memset(&facts, 0, sizeof(facts));
 	facts.blend = pipeline_key.blend;
 	/* (the ray-traced lighting's light grid: a transparent of the 3D view
-	that reflects light, xgpu_draw_lt_grid; the manifest's derive alike) */
-	facts.lt_grid = lt_lights_pass_on() && xgpu_draw_lt_grid(pipeline_key.blend, pipeline_key.blend_source,
+	that reflects light, xgpu_draw_lt_grid; the manifest's derive alike. Its
+	answer as it is, not as a truth value: XGPU_LT_GRID_LIT, a draw the game
+	left unlit for the grid (a detail object, a lit particle), taken as 1
+	was derived as a transparent's grid light, which its program has no
+	light input for, and drawn unlit: grass as bright in shadow as in the
+	sun) */
+	facts.lt_grid = lt_lights_pass_on() ? xgpu_draw_lt_grid(pipeline_key.blend, pipeline_key.blend_source,
 		pipeline_key.blend_destination, pipeline_key.blend_operation, inputs.hdr_category, inputs.hdr_view,
-		inputs.hdr_kind);
+		inputs.hdr_kind) : 0;
 	facts.color = target_has_color;
 	facts.immediate = immediate != 0;
 	facts.packed_attributes = (uint32_t)pipeline_key.packed_attributes;
@@ -9960,6 +10019,7 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
 	destination->target.written = ++render_target_write_serial;
 	destination->last_rendered = device.frame + 1;
+	temporal.upscaled = TRUE;
 }
 
 void halo_motion_resolve(short x0, short y0, short x1, short y1, float const reproject[4][4], int history,
@@ -9995,6 +10055,21 @@ void halo_motion_resolve(short x0, short y0, short x1, short y1, float const rep
 	of it too) */
 	if (temporal_upscaling())
 		temporal_upscale(target, x0, y0, x1, y1, history, window, camera);
+}
+
+/* ... and the window's view, upscaled and tone mapped, drawn whole: the
+lens flares added over it (source/render/render.c), the HUD next
+(xgpu_stream.h's XGPU_MOTION_VIEW_DRAWN: display.frame_generation's frame before
+its HUD is this one) */
+void halo_motion_view_drawn(void)
+{
+	struct render_target_entry *target;
+
+	if (!temporal.upscaled)
+		return;
+	temporal.upscaled = FALSE;
+	if (device.gl_ready && (target = render_target_get(&device.back_buffer)))
+		xgpu_backend_motion(XGPU_MOTION_VIEW_DRAWN, target->target.number, NULL);
 }
 
 /* display.panini's pass over a window's 3D view (port/linux/game/panini.c),
@@ -10820,6 +10895,21 @@ unsigned char *d3d8_back_buffer_read(unsigned long *width, unsigned long *height
 	return pixels;
 }
 
+/* the frame being drawn's middle as a small picture (RGB, rows from the
+top; port/linux/game/checkpoint_history.c's), begun and not waited for: the
+host writes rgb once the GPU has drawn the frame, then *done (1 made, 2 not:
+read it with d3d8_back_buffer_read then); FALSE where none can begin */
+BOOL d3d8_back_buffer_thumbnail(unsigned char *rgb, unsigned long width, unsigned long height, unsigned long samples,
+	volatile unsigned int *done)
+{
+	struct render_target_entry *back_buffer;
+
+	if (!device.gl_ready || !(back_buffer = render_target_get(&device.back_buffer)) || !back_buffer->target.number)
+		return FALSE;
+	render_target_resolve(&back_buffer->target);
+	return xgpu_backend_read_thumbnail(back_buffer->target.number, rgb, width, height, samples, done);
+}
+
 void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destination_rectangle,
 	void *unused, void *unused2)
 {
@@ -10832,7 +10922,7 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 	if (device.gl_ready && vr_gl.ready)
 	{
 		/* (the window stays hidden: the headset paces the frames) */
-		vr_present(vr_screenshot_wanted || screenshot_this_frame());
+		vr_present(vr_screenshot_wanted || (!lt2_bake_hold_active() && screenshot_this_frame()));
 		vr_screenshot_wanted = FALSE;
 		xgpu_backend_frame_end();
 	}
@@ -10847,7 +10937,11 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 				back_buffer->target.number);
 		render_target_resolve(&back_buffer->target);
 		xgpu_backend_visibility_frame();
-		if (screenshot_this_frame() || screenshot_name[0])
+		/* (none of a frame the loading screen's hold for lt2's bake draws
+		unseen, its light and structure left out (lt2_bake_hold.c): a
+		debug.screenshot_at moment, the screenshot key's picture, a video's
+		frames wait for the hold to let go) */
+		if (!lt2_bake_hold_active() && (screenshot_this_frame() || screenshot_name[0]))
 			write_screenshot(back_buffer);
 		if (determinism_log_frames())
 		{
@@ -12388,6 +12482,8 @@ static void journal_restore(const struct journal_state *state)
 			journal_unmatched_streams |= 1u << index;
 	}
 	inputs = state->inputs;
+	/* (its material named as the pass is now: draw_inputs' material_*) */
+	draw_material_take();
 	dynamic_lights.reach_count = -1;
 	dynamic_lights.model_reach_count = -1;
 	dynamic_lights.model_unreached = FALSE;
@@ -12871,6 +12967,7 @@ int halo_gpu_journal_replay(const unsigned int *words, unsigned int count, const
 	device.immediate_count = 0;
 	device.immediate_written = 0;
 	inputs = saved.inputs;
+	draw_material_take();
 	dynamic_lights.reach_count = -1;
 	dynamic_lights.model_reach_count = -1;
 	dynamic_lights.model_unreached = FALSE;

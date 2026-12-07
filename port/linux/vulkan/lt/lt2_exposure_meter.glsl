@@ -1,6 +1,6 @@
 // LT2_EXPOSURE_METER.GLSL
 //
-// display.rt_auto_exposure's meter (xgpu_hdr.h's XGPU_HDR_CAMERA_KEY, xgpu_vulkan_exposure.c): each step-th pixel each
+// HALO_RT_AUTO_EXPOSURE's meter (xgpu_hdr.h's XGPU_HDR_CAMERA_KEY, xgpu_vulkan_exposure.c): each step-th pixel each
 // way of the view's rectangle, its light (the frame's value made linear, as the tone map's hdr_camera takes it) as
 // Rec. 709 luminance, counted into its view's histogram of log2 luminance: bin 0 black and what is under the range,
 // bins 1 to bins - 1 the range evenly, what is over it the last. A pixel counts 4 at the view's centre, down to 2 at its

@@ -3,8 +3,8 @@
 // lt2, lane F (xgpu_vulkan_lt2.h, docs/lt2.md): the direct image's shared parts, for lt/lt2_tiles.comp,
 // lt/lt2_direct_sun.comp and lt/lt2_direct.comp. Included after lt2_common.glsl and lt2_lights.glsl.
 //
-// The direct image (LT2_IMAGE_DIRECT, RGBA16F): rgb the suns' and the changing lights' direct light as E / pi at the
-// shaded normal (the old pass's units: lt/e1.frag's sun_real and light_sample), shadowed by everything; a the suns'
+// The direct image (LT2_IMAGE_DIRECT, RGBA16F): rgb the suns' and the lightmap's live fixtures' direct light as E / pi
+// at the shaded normal (the changing lights' apart, in Halo's gamma: LT2_IMAGE_DIRECT_CHANGING, below) (the old pass's units: lt/e1.frag's sun_real and light_sample), shadowed by everything; a the suns'
 // visibility. Deterministic: no history, no reservoirs, a still pixel's rays the same every frame.
 //
 // The frame: lt2_tiles.comp, a work group a 16 x 16 tile, finds the tile's surface points' box, gathers the changing
@@ -19,6 +19,8 @@
 
 // (lane B's: the vis's triangle, its corners and vertex normals: the shadow terminator's smooth origin)
 #include "lt2_vis.glsl"
+// (lane C's: the suns the bake found hidden, lt2_still_suns_unseen)
+#include "lt2_still.glsl"
 
 // a loop kept rolled ([[dont_unroll]]) where the includer enables GL_EXT_control_flow_attributes and says so with
 // LT2_ROLLED: lane F's kernels in their RADV form alone (LT_RQ_PROCEED_FIRST), where the rolled loops cut AMD's
@@ -83,7 +85,6 @@
 // draw. Its shadow falls on the world, but the first-person weapon's rays leave it out: they start at the eye, which
 // is inside its head, so every one of them would meet it from within and the weapon would never see a light)
 #define LT2_MASK_PLAYER 0x08u
-#define LT2_SUN_REACH 4096.0
 // (an instance a ray leaves out: none; the structure's is 0, which no ray leaves out)
 #define LT2_SKIP_NONE 0u
 
@@ -115,15 +116,30 @@ float lt2_pixel_wide(vec3 p)
     return angle * length(p - pass.camera[0].xyz);
 }
 
+// the least distance a ray's start is moved off its surface, in float steps of its largest coordinate
+// (lt2_offset_ray)
+#define LT2_OFFSET_STEPS 32.0
+
 // a point of a surface moved off it along n by its position's floating-point error (Waechter and Binder, Ray Tracing
-// Gems chapter 6; lt/e1.frag's offset_ray)
+// Gems chapter 6; lt/e1.frag's offset_ray), and by at least LT2_OFFSET_STEPS of the step of the largest coordinate
+// (the point's or the eye's). Waechter's offset is each coordinate's own error, right for a point a ray's hit made
+// from that coordinate; a receiver's point is the eye's plus its ray times the depth, on a triangle whose corners are
+// as far from the origin as the eye, so its error off the surface is the largest coordinate's, in every axis. On
+// ground near z = 0 far from the origin (Blood Gulch's floor at z 0 to 1, x and y about 100) the offset along the
+// normal was z's own 256 steps (about 1.5e-5 at z 0.9, half that under 0.5), no more than the point's error (about
+// 1e-5): the sun's ray met its own triangle at t 0, and parts of the ground bounded by the triangles' edges and by
+// where z crosses a power of two were black in the sun (the 2026-12-05 play-test's shadows with no caster)
 vec3 lt2_offset_ray(vec3 p, vec3 n)
 {
     const float origin = 1.0 / 32.0, float_scale = 1.0 / 65536.0, int_scale = 256.0;
     ivec3 of_i = ivec3(int_scale * n);
     vec3 p_i = intBitsToFloat(floatBitsToInt(p) + ivec3(mix(vec3(of_i), vec3(-of_i), lessThan(p, vec3(0.0)))));
-    return vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x, abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
-        abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
+    vec3 moved = vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x,
+        abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y, abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
+    vec3 at = abs(p), eye = abs(pass.camera[0].xyz);
+    float largest = max(max(max(at.x, at.y), at.z), max(max(eye.x, eye.y), eye.z));
+    float least = LT2_OFFSET_STEPS * 1.1920929e-7 * largest, along = dot(moved - p, n);
+    return along >= least ? moved : moved + n * (least - along);
 }
 
 // ---------- the shadow rays' walk (lt/e1.frag's visible_through, the alpha tests and the transparent surfaces'
@@ -131,6 +147,9 @@ vec3 lt2_offset_ray(vec3 p, vec3 n)
 
 #define LT2_MATERIAL_TRANSPARENT 4u
 #define LT2_TRANSMISSION_ALPHA 2u
+// (a shape's: a breakable pane's flying shard, Halo's sprite of it its map: clear where its alpha is at most the
+// cutoff, else the colour alone; world_rt.h's WORLD_RT_TRANSMISSION_SHAPE)
+#define LT2_TRANSMISSION_SHAPE 3u
 #define LT2_TRANSMISSION_MODE_SHIFT 24
 #define LT2_TRANSMISSION_SCALE 127.0
 
@@ -253,7 +272,11 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 #endif
 
 // a candidate taken (it blocks: opaque, or alpha-tested and its alpha passes), or not, and then the light it lets
-// through (a transparent one's tint, linear; 1 an alpha-tested one's cut-out)
+// through (a transparent one's tint, linear; 1 an alpha-tested one's cut-out). Every walk here is a light's
+// visibility, so an alpha-tested map is read at its finest level where the ray meets it, not at the pixel's footprint
+// there: a ray has no footprint, and a map's coarse levels may have lost its holes (lt/lt2_bake.glsl's
+// lt2_bake_candidate: the Covenant's alpha grate, solid from its 8x8 level down). A transparent one's tint at the
+// footprint: a mean
 bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
 {
     through = vec3(1.0);
@@ -261,31 +284,50 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, float wide, out vec3 through)
         return true;
     uint at = lt2_candidate_material(q);
     bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
-    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, wide, at) : vec4(1.0);
+    vec4 texel = !transparent ? lt2_candidate_texel(q, d, 0.0, at) :
+        table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, wide, at) : vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
-    uint word = table.words[at + 15u];
-    vec3 let_through = (word >> LT2_TRANSMISSION_MODE_SHIFT) == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
-        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * texel.rgb;
+    uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
+    if (mode == LT2_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
+        return false;
+    vec3 let_through = mode == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * (mode == LT2_TRANSMISSION_SHAPE ? vec3(1.0) :
+        texel.rgb);
     through = pow(max(let_through, vec3(0.0)), vec3(2.2));
     return false;
 }
 
 // the light the segment from origin along the unit d for t_max lets through: 0 where something blocks it, else the
 // product of the transparent surfaces' tints. skip: up to three instances (their custom index) that do not block it
-// (the light's owner and carrier, the receiver's own object; 0 none: the structure is never left out). One scene, its
+// (the light's owner and carrier; 0 none: the structure is never left out). One scene, its
 // opaque triangles opaque (xgpu_vulkan_rt.c: no candidates' twin): the walk keeps the hardware's opaque path, the
 // left-out instances' alpha-tested and transparent candidates passed over; it is exact where it ends on nothing or on
 // a surface taken. Only where the surface it ended on is a left-out instance's (an opaque triangle the hardware took
 // unseen; any one ends it, so another may lie before it) is it walked again with every triangle a candidate
 // (gl_RayFlagsNoOpaqueEXT), the left-out instances' passed over (lt/e1.frag's visible_through). The first surface
 // taken ends a walk
-vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
+// whether a ray passes a candidate: its owner among skip (custom indices, 0 none), or its instance the emitter's:
+// its id plus one (an object's glow's own glowing instance, lt2_lights.glsl's LT2_LIGHT_FLAG_INSTANCES), or with
+// LT2_EMITTER_OBJECT any instance made for that object (the rest its index plus one, as a light's carrier: the
+// scene record's SCENE_INSTANCE_OBJECT, a held weapon's its own, not its holder's); 0 none
+#define LT2_EMITTER_OBJECT 0x80000000u
+bool lt2_passed(uint custom, uint instance, uvec3 skip, uint emitter)
+{
+    if (custom != 0u && any(equal(uvec3(custom), skip)))
+        return true;
+    if ((emitter & LT2_EMITTER_OBJECT) == 0u)
+        return instance + 1u == emitter;
+    uint object = table.words[lt2_vis_instance_at(instance) + SCENE_INSTANCE_OBJECT];
+    return object != 0xffffffffu && (object & 0xFFFFu) + 1u == (emitter & ~LT2_EMITTER_OBJECT);
+}
+
+vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip, uint emitter)
 {
     vec3 through = vec3(1.0);
     if (!(t_max > 0.0))
         return through;
-    bool skips = any(notEqual(skip, uvec3(0u)));
+    bool skips = any(notEqual(skip, uvec3(0u))) || emitter != 0u;
     float wide = lt2_pixel_wide(origin);
     rayQueryEXT q;
     for (uint walk = 0u; walk < 2u; walk++)
@@ -294,8 +336,8 @@ vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
         LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
             (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), mask, origin, 0.0, d, t_max))
         {
-            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-            if (candidate != 0u && any(equal(uvec3(candidate), skip)))
+            if (lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
+                uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), skip, emitter))
                 continue;
             vec3 let_through;
             if (lt2_candidate_taken(q, d, wide, let_through))
@@ -305,11 +347,16 @@ vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
         }
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
             return through;
-        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-        if (walk == 1u || !skips || hit == 0u || !any(equal(uvec3(hit), skip)))
+        if (walk == 1u || !skips || !lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
+            uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), skip, emitter))
             return vec3(0.0);
     }
     return vec3(0.0);
+}
+
+vec3 lt2_through(vec3 origin, vec3 d, float t_max, uint mask, uvec3 skip)
+{
+    return lt2_through(origin, d, t_max, mask, skip, 0u);
 }
 
 // whether the first-person weapon and hands leave the segment from their point start toward end clear (their own
@@ -338,32 +385,59 @@ struct Lt2Receiver
 {
     vec3 p, n, shaded;
     uint owner;
+    // the scene's instance its triangle is of (the vis's: its id as a ray query names it); 0xffffffff not known
+    uint instance;
     // the first-person weapon's pixel: its rays toward a light start at the eye (the world shadows it where it
     // shadows the eye; a wall the gun clips into does not darken it), and the weapon and hands shadow it from its own
     // point (lt/e1.frag's from_eye, weapon_here)
     bool weapon;
     // a leaf card's pixel (the pre-pass's inputs' XGPU_WORLD_AO_INPUT_CARDS): its far side's sun let through
     bool card;
+    // the shadow terminator's lift (lt2_receiver_smooth): the point on the smooth surface less the point, and the
+    // vis's triangle's own normal on the side the eye sees; a ray that leaves below that triangle's plane starts
+    // lifted (lt2_receiver_lift). Zero where there is none
+    vec3 lift, face;
 #ifndef LT_RQ_PROCEED_FIRST
     // (kept, the plain form's: NVIDIA's; the RADV form makes them where used, fewer registers across the walks)
     vec3 origin, weapon_start;
 #endif
 };
 
-// where its rays start (the eye at the weapon's pixels, else its point off its surface by its position's error) and
-// where the weapon's own walk starts: made where a ray needs them, not kept (AMD's registers across the walks)
+// where its rays start (the eye at the weapon's pixels, else its point off its surface by its position's error; a ray
+// toward d lifted as lt2_receiver_lift says) and where the weapon's own walk starts: made where a ray needs them, not
+// kept (AMD's registers across the walks)
 vec3 lt2_receiver_facing(Lt2Receiver r)
 {
     return dot(r.n, pass.camera[0].xyz - r.p) < 0.0 ? -r.n : r.n;
 }
 
-vec3 lt2_receiver_origin(Lt2Receiver r)
+// the lift of a ray along d (lt2_receiver_smooth's): all of it where the ray leaves below the plane of the receiver's
+// own triangle, none where it leaves above it. Hanika's lift is for the first: a facet's ray below its own plane meets
+// the facet and the ring about it at once, which the smooth surface the shading draws would not. A ray above its own
+// plane meets no part of a convex ring (the facet's plane bounds it), so what it meets is real: a facet of the mesh
+// that rises above the plane, as the flat mesh is (and as the level's lightmap shades it). Lifted, such a ray started
+// 0.2 to 0.3 m above the facets that block it, and cleared them: a30's big rock's top facets were lit in
+// a hard-edged, speckled triangle at a grazing sun (cosine 0.05 to 0.13) where the facets beside them block it
+vec3 lt2_receiver_lift(Lt2Receiver r, vec3 d)
+{
+    return dot(r.face, d) < 0.0 ? r.lift : vec3(0.0);
+}
+
+vec3 lt2_receiver_origin(Lt2Receiver r, vec3 d)
 {
 #ifdef LT_RQ_PROCEED_FIRST
-    return r.weapon ? pass.camera[0].xyz : lt2_offset_ray(r.p, lt2_receiver_facing(r));
+    return r.weapon ? pass.camera[0].xyz : lt2_offset_ray(r.p, lt2_receiver_facing(r)) + lt2_receiver_lift(r, d);
 #else
-    return r.origin;
+    return r.origin + lt2_receiver_lift(r, d);
 #endif
+}
+
+// the start of the rays toward a point (target): lifted where the ray from the lifted start leaves below the
+// triangle's plane (so that the ray's direction from the start it is given says the same, lt2_receiver_origin)
+vec3 lt2_receiver_origin_toward(Lt2Receiver r, vec3 target)
+{
+    vec3 lifted = lt2_receiver_origin(r, -r.face);
+    return dot(r.face, target - lifted) < 0.0 ? lifted : lt2_receiver_origin(r, r.face);
 }
 
 vec3 lt2_receiver_weapon_start(Lt2Receiver r)
@@ -378,6 +452,7 @@ vec3 lt2_receiver_weapon_start(Lt2Receiver r)
 void lt2_receiver_origins(inout Lt2Receiver r)
 {
     r.weapon = lt2_first_person(r.owner);
+    r.lift = r.face = vec3(0.0);
 #ifndef LT_RQ_PROCEED_FIRST
     vec3 facing = dot(r.n, pass.camera[0].xyz - r.p) < 0.0 ? -r.n : r.n;
     r.origin = r.weapon ? pass.camera[0].xyz : lt2_offset_ray(r.p, facing);
@@ -397,6 +472,7 @@ uint lt2_receiver_mask(Lt2Receiver r, uint mask)
 bool lt2_receiver(ivec2 pixel, out Lt2Receiver r)
 {
     bool present = lt2_surface(pixel, r.p, r.n, r.shaded, r.owner);
+    r.instance = present ? lt2_vis_read(pixel).instance : 0xffffffffu;
     r.card = (lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & LT2_INPUT_CARDS) != 0u;
     lt2_receiver_origins(r);
     return present;
@@ -412,6 +488,7 @@ bool lt2_receiver_full(ivec2 pixel, ivec4 corners, out Lt2Receiver r)
     if (dot(r.shaded, r.shaded) < 0.5 || dot(r.shaded, r.n) < 0.0)
         r.shaded = r.n;
     r.owner = words.w;
+    r.instance = 0xffffffffu;
     r.card = (words.y & LT2_INPUT_CARDS) != 0u;
     vec2 low = vec2(corners.xy), size = vec2(corners.zw) - low;
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
@@ -432,12 +509,12 @@ bool lt2_receiver_full(ivec2 pixel, ivec4 corners, out Lt2Receiver r)
 // its candidates' alpha test once a call, not once a walk (each copy the texel's footprint and its sampling: the
 // registers a kernel is given are its largest region's, and AMD's occupancy falls with them). The same rays, the same
 // results as the functions it stands for
-vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip, vec3 weapon_end)
+vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip, uint emitter, vec3 weapon_end)
 {
     vec3 through = vec3(1.0);
     if (!(t_max > 0.0))
         return through;
-    bool skips = any(notEqual(skip, uvec3(0u)));
+    bool skips = any(notEqual(skip, uvec3(0u))) || emitter != 0u;
     rayQueryEXT q;
     // (walk 0 the opaque walk, 1 every triangle a candidate (a left-out instance's opaque surface ended walk 0), 2 the
     // weapon's own)
@@ -445,7 +522,7 @@ vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip,
     LT2_DONT_UNROLL for (uint step = 0u; step < 3u; step++)
     {
         bool own = walk == 2u;
-        vec3 origin = own ? lt2_receiver_weapon_start(r) : lt2_receiver_origin(r), along = d;
+        vec3 origin = own ? lt2_receiver_weapon_start(r) : lt2_receiver_origin(r, d), along = d;
         float reach = t_max;
         if (own)
         {
@@ -460,8 +537,8 @@ vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip,
         LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
             (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), own ? LT2_MASK_FIRST_PERSON : mask, origin, 0.0, along, reach))
         {
-            uint candidate = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-            if (!own && candidate != 0u && any(equal(uvec3(candidate), skip)))
+            if (!own && lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
+                uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), skip, emitter))
                 continue;
             vec3 let_through;
             if (lt2_candidate_taken(q, along, wide, let_through))
@@ -480,8 +557,8 @@ vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip,
             walk = 2u;
             continue;
         }
-        uint hit = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-        if (walk == 1u || !skips || hit == 0u || !any(equal(uvec3(hit), skip)))
+        if (walk == 1u || !skips || !lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
+            uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), skip, emitter))
             return vec3(0.0);
         walk = 1u;
     }
@@ -490,42 +567,43 @@ vec3 lt2_receiver_ray(Lt2Receiver r, vec3 d, float t_max, uint mask, uvec3 skip,
 
 // the light through toward a point (target), from the receiver's origin; short ends the segment that far before the
 // target (an emitter's own body)
-vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip)
+vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip, uint emitter)
 {
-    vec3 ray = target - lt2_receiver_origin(r);
+    vec3 ray = target - lt2_receiver_origin_toward(r, target);
     float length_to = length(ray);
     if (!(length_to > short_by))
         return vec3(1.0);
-    return lt2_receiver_ray(r, ray / length_to, length_to - short_by, mask, skip, target);
+    return lt2_receiver_ray(r, ray / length_to, length_to - short_by, mask, skip, emitter, target);
 }
 
-// along a sun's direction d, as far as LT2_SUN_REACH
-vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
+// along a sun's direction d, as far as its reach (lt2_sun_reach)
+vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d, float reach)
 {
-    return lt2_receiver_ray(r, d, LT2_SUN_REACH, lt2_receiver_mask(r, LT2_MASK_SUN), uvec3(LT2_SKIP_NONE),
-        lt2_receiver_weapon_start(r) + d * LT2_SUN_REACH);
+    return lt2_receiver_ray(r, d, reach, lt2_receiver_mask(r, LT2_MASK_SUN), uvec3(LT2_SKIP_NONE), 0u,
+        lt2_receiver_weapon_start(r) + d * reach);
 }
 #else
-// the light through toward a point (target) or along a direction (sun: d, as far as LT2_SUN_REACH), from the
+// the light through toward a point (target) or along a direction (sun: d, as far as its reach), from the
 // receiver's origin; short ends the segment that far before the target (an emitter's own body)
-vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip)
+vec3 lt2_receiver_through(Lt2Receiver r, vec3 target, float short_by, uint mask, uvec3 skip, uint emitter)
 {
-    vec3 ray = target - r.origin;
+    vec3 origin = lt2_receiver_origin_toward(r, target), ray = target - origin;
     float length_to = length(ray);
     if (!(length_to > short_by))
         return vec3(1.0);
     vec3 d = ray / length_to;
-    vec3 through = lt2_through(r.origin, d, length_to - short_by, mask, skip);
+    vec3 through = lt2_through(origin, d, length_to - short_by, mask, skip, emitter);
     if (r.weapon && any(greaterThan(through, vec3(0.0))) && !lt2_weapon_clear(r.weapon_start, target))
         through = vec3(0.0);
     return through;
 }
 
-vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
+vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d, float reach)
 {
-    vec3 through = lt2_through(r.origin, d, LT2_SUN_REACH, lt2_receiver_mask(r, LT2_MASK_SUN), uvec3(LT2_SKIP_NONE));
+    vec3 through = lt2_through(lt2_receiver_origin(r, d), d, reach, lt2_receiver_mask(r, LT2_MASK_SUN),
+        uvec3(LT2_SKIP_NONE));
     if (r.weapon && any(greaterThan(through, vec3(0.0))) &&
-        !lt2_weapon_clear(r.weapon_start, r.weapon_start + d * LT2_SUN_REACH))
+        !lt2_weapon_clear(r.weapon_start, r.weapon_start + d * reach))
         through = vec3(0.0);
     return through;
 }
@@ -541,29 +619,29 @@ vec3 lt2_receiver_through_sun(Lt2Receiver r, vec3 d)
 // smooth surface the vertex normals describe: at the point p, each corner's tangent plane (its position, its vertex
 // normal) gives p projected onto it, and those three, by p's barycentrics, are the curved surface's point above p.
 // Never inward (only where it lies outside the facet), zero where the corners' normals are the face's (flat ground:
-// no offset, contact shadows stay attached), as much as the curvature where the facets would shadow themselves.
+// no offset, contact shadows stay attached), as much as the curvature where the facets would shadow themselves. Only
+// the rays that leave below the facet's own plane start there (lt2_receiver_lift): the others meet no part of the
+// facet's own surface, and what they meet shades the point.
 
-// the receiver's point moved onto the smooth surface of the vis's triangle (the lighting texel's, texel), its origins
-// with it; unchanged where the vis has no triangle, the point is not on it (another triangle's, at the output's
-// resolution), or a corner's normal faces away from the side the eye sees. Not at the weapon's pixels (their rays start
-// at the eye)
+// the receiver's lift onto the smooth surface of the vis's triangle (the lighting texel's, texel), and that triangle's
+// normal on the side the eye sees; none where the vis has no triangle, the point is not on it (another triangle's, at
+// the output's resolution), or the smooth surface is not above it. Not at the weapon's pixels (their rays start at the
+// eye)
 void lt2_receiver_smooth(ivec2 texel, inout Lt2Receiver r)
 {
     if (r.weapon)
         return;
     Lt2Vis v = lt2_vis_read(texel);
     uvec3 index;
-    uint attributes, positions;
-    if (!lt2_vis_corners(v, index, attributes, positions))
+    uint attributes, positions, skinned;
+    if (!lt2_vis_corners(v, index, attributes, positions, skinned))
         return;
     mat4x3 to_world = lt2_vis_to_world(v.instance);
     vec3 c[3], vn[3];
     for (int k = 0; k < 3; k++)
     {
-        uint where = positions + index[k] * 3u;
-        c[k] = to_world * vec4(uintBitsToFloat(uvec3(table.words[where], table.words[where + 1u],
-            table.words[where + 2u])), 1.0);
-        vn[k] = normalize(mat3(to_world) * lt2_unfold(unpackSnorm2x16(table.words[attributes + index[k] * 6u + 2u])));
+        c[k] = to_world * vec4(lt2_vis_position(skinned, positions, index[k]), 1.0);
+        vn[k] = normalize(mat3(to_world) * hit_skinned_normal(skinned, attributes, index[k]));
     }
     vec3 e1 = c[1] - c[0], e2 = c[2] - c[0], w = r.p - c[0], face = cross(e1, e2);
     float area = dot(face, face);
@@ -594,8 +672,8 @@ void lt2_receiver_smooth(ivec2 texel, inout Lt2Receiver r)
     // (only outward: the curved surface's point above the facet)
     if (dot(smooth_ - r.p, out_) > 0.0 && !any(isnan(smooth_)))
     {
-        r.p = smooth_;
-        lt2_receiver_origins(r);
+        r.lift = smooth_ - r.p;
+        r.face = out_;
     }
 }
 
@@ -644,10 +722,18 @@ bool lt2_shine_wide_suns_any()
 
 // the suns' direct light at the receiver (each its unblocked irradiance, power x the shaded cosine at its axis, by the
 // share of its disk the rays find clear: lt/e1.frag's sun_real), and their visibility (a), weighed by their light
-vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine)
+// (kinds: LT2_SUNS_NARROW the suns narrower than LT2_SUN_FILL_NARROWEST, LT2_SUNS_WIDE the fills, or both; weight: the
+// suns' power taken, the visibility's weight)
+#define LT2_SUNS_NARROW 1u
+#define LT2_SUNS_WIDE 2u
+#define LT2_SUNS_ALL 3u
+
+vec4 lt2_suns_kinds(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine, uint kinds,
+    uint unseen, out float weight)
 {
     vec3 light = vec3(0.0);
-    float seen_sum = 0.0, weight = 0.0;
+    float seen_sum = 0.0;
+    weight = 0.0;
     int suns = lt2_sun_count();
     LT2_DONT_UNROLL for (int s = 0; s < suns; s++)
     {
@@ -655,7 +741,8 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         vec3 f = normalize(sun.axis.xyz);
         float half_cos = cos(0.5 * max(sun.extent.x, 0.0));
         float power = lt2_luminance(sun.colour.rgb);
-        if (!(power > 0.0) || sun.extent.x > LT2_SUN_DOME_DIAMETER)
+        if (!(power > 0.0) || sun.extent.x > LT2_SUN_DOME_DIAMETER ||
+            (kinds & (sun.extent.x < LT2_SUN_FILL_NARROWEST ? LT2_SUNS_NARROW : LT2_SUNS_WIDE)) == 0u)
             continue;
         float half_sin = sqrt(max(1.0 - half_cos * half_cos, 0.0));
         float axis = max(dot(r.shaded, f), 0.0);
@@ -671,12 +758,14 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
                 float through = max(dot(-shaded, f), 0.0);
                 if (through > 0.0)
                     light += LT2_FOLIAGE_TRANSMISSION * sun.colour.rgb * through *
-                        lt2_through(lt2_offset_ray(r.p, -toward), f, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                        lt2_through(lt2_offset_ray(r.p, -toward), f, lt2_sun_reach(sun), LT2_MASK_SUN,
+                            uvec3(LT2_SKIP_NONE));
                 continue;
             }
         }
-        // (none of its disk above the surface's horizon)
-        if (dot(r.n, f) <= -half_sin)
+        // (none of its disk above the surface's horizon, or none of it seen past the level's structure from about here:
+        // the bake's, lt2_direct_suns_unseen; its rays would all end on the BSP)
+        if (dot(r.n, f) <= -half_sin || (s < 32 && ((unseen >> uint(s)) & 1u) != 0u))
             continue;
 #ifdef LT_RQ_PROCEED_FIRST
         // (a sharp sun one ray to its middle, a wide one LT2_SUN_FILL_RAYS of the fixed pattern: one call of the ray,
@@ -688,7 +777,7 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         {
             vec3 d = sharp ? f : lt2_sun_direction(s, lt2_sun_pattern(pixel, k));
             if (dot(r.n, d) > 0.0)
-                seen += lt2_receiver_through_sun(r, d);
+                seen += lt2_receiver_through_sun(r, d, lt2_sun_reach(sun));
         }
         seen /= float(rays);
 #else
@@ -697,7 +786,7 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
         if (half_cos >= LT2_SUN_SHARP_COS)
         {
             if (dot(r.n, f) > 0.0)
-                seen = lt2_receiver_through_sun(r, f);
+                seen = lt2_receiver_through_sun(r, f, lt2_sun_reach(sun));
         }
         else
         {
@@ -705,7 +794,7 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
             {
                 vec3 d = lt2_sun_direction(s, lt2_sun_pattern(pixel, k));
                 if (dot(r.n, d) > 0.0)
-                    seen += lt2_receiver_through_sun(r, d);
+                    seen += lt2_receiver_through_sun(r, d, lt2_sun_reach(sun));
             }
             seen /= float(LT2_SUN_FILL_RAYS);
         }
@@ -720,11 +809,59 @@ vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v
     return vec4(light, weight > 0.0 ? seen_sum / weight : 1.0);
 }
 
-// the same without a highlight (lt2_direct_sun_full.comp's: the output's resolution has no shine image)
+vec4 lt2_suns_shine(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine, uint unseen)
+{
+    float weight;
+    return lt2_suns_kinds(r, pixel, alpha, normal, v, shine, LT2_SUNS_ALL, unseen, weight);
+}
+
+// the suns at a pixel under lane C's anchor (its slot 1, lt/lt2_still.glsl's "the anchor" and "the sun apart"): a 0
+// none, every sun as traced at the shaded normal; a 1 the lightmap holds them, their traced light in its ratio (rgb,
+// the lightmap over the bake's light low-passed), at the interpolated normal, never on top of it: their shadows' detail
+// kept, their level, colour and bump response the lightmap's (0 where the pixel is the lightmap alone); a 2 the suns
+// apart: the narrow suns as traced, Classic's sun term times their visibility at the shaded normal, on top of the
+// lightmap's light without them, and the fills, which it holds, in its ratio as a 1's
+vec4 lt2_suns_anchored(Lt2Receiver r, ivec2 pixel, float alpha, vec3 normal, vec3 v, inout vec3 shine, vec4 anchor,
+    uint unseen)
+{
+    Lt2Receiver lit = r;
+    lit.shaded = r.n;
+    if (!(anchor.a > 0.0))
+        return lt2_suns_shine(r, pixel, alpha, normal, v, shine, unseen);
+    if (!(anchor.a > 1.5))
+    {
+        vec4 held = lt2_suns_shine(lit, pixel, alpha, normal, v, shine, unseen);
+        return vec4(max(anchor.rgb, vec3(0.0)) * lt2_luminance(held.rgb), held.a);
+    }
+    float narrow_weight, wide_weight;
+    vec4 narrow = lt2_suns_kinds(r, pixel, alpha, normal, v, shine, LT2_SUNS_NARROW, unseen, narrow_weight);
+    // (a 3 and over: the narrow suns at most the anchor's a less 3, what the lightmap shows less its rest)
+    float most = anchor.a - 3.0, narrow_light = lt2_luminance(narrow.rgb);
+    if (anchor.a > 2.5 && narrow_light > most)
+        narrow.rgb *= max(most, 0.0) / narrow_light;
+    vec4 wide = lt2_suns_kinds(lit, pixel, alpha, normal, v, shine, LT2_SUNS_WIDE, unseen, wide_weight);
+    float weights = narrow_weight + wide_weight;
+    return vec4(narrow.rgb + max(anchor.rgb, vec3(0.0)) * lt2_luminance(wide.rgb),
+        weights > 0.0 ? (narrow.a * narrow_weight + wide.a * wide_weight) / weights : 1.0);
+}
+
+// the same without a highlight (lt2_direct_sun_full.comp's: the output's resolution has no shine image), every sun
+// traced
 vec4 lt2_suns(Lt2Receiver r, ivec2 pixel)
 {
     vec3 shine = vec3(0.0);
-    return lt2_suns_shine(r, pixel, 0.0, vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), shine);
+    return lt2_suns_shine(r, pixel, 0.0, vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), shine, 0u);
+}
+
+// the suns the level's structure hides wholly about a receiver at the lighting's pixel (a bit each, lane D's order):
+// the bake's (lt2_still_suns_unseen) at the vis's point of the structure; none at an object's pixel or the weapon's,
+// whose rays start elsewhere, or where the bake cannot say. Its rays need not be traced: they would all be blocked
+uint lt2_direct_suns_unseen(ivec2 pixel, Lt2Receiver r)
+{
+    if (r.weapon || r.owner != 0u)
+        return 0u;
+    Lt2Vis v = lt2_vis_read(pixel);
+    return v.mesh == LT2_VIS_NONE ? 0u : lt2_still_suns_unseen(v.mesh, v.triangle, v.bary);
 }
 
 // the lane's row of the uniforms (xgpu_vulkan_lt2_direct.c's): x 1 where the suns are traced at the output's
@@ -755,8 +892,8 @@ bool lt2_suns_any()
 // whether a light's range reaches the box (low, high); a light with no range (0) reaches everywhere
 bool lt2_light_reaches(Lt2Light light, vec3 low, vec3 high, out float d2)
 {
-    vec3 nearest = clamp(light.position.xyz, low, high), v = light.position.xyz - nearest;
-    d2 = dot(v, v);
+    // (from its emitter: a line's segment, any other's middle)
+    d2 = lt2_light_box_d2(light, low, high);
     return !(light.position.w > 0.0) || d2 < light.position.w * light.position.w;
 }
 
@@ -764,9 +901,19 @@ bool lt2_light_reaches(Lt2Light light, vec3 low, vec3 high, out float d2)
 // middle as the receiver sees it, lt2_light_centre) and how far short of it the ray stops (its emitter's body)
 vec3 lt2_light_at(Lt2Light light, Lt2LightMore more, Lt2Receiver r, out vec3 to, out float short_by)
 {
-    to = lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
-    short_by = max(light.extent.x, 0.0);
-    if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || (more.unlit != 0u && more.unlit == r.owner))
+    to = int(light.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_line_peak(light, r.p, r.n) :
+        lt2_light_point(light, more, lt2_light_centre(light, more, r.weapon), r.p, vec2(0.5));
+    // (short of the emitter's body, its rays not to end inside it; an object's glow named by its emitter passes its
+    // emitter, and its rays end at its middle: whatever else lies near it, a vehicle's legs about its glowing ring,
+    // shadows it. A glow whose emitter no ray meets (a GLOW instance with no rigid carrier: one riding a skinned body,
+    // a Jackal's shield's) passes nothing, so its rays stop short of its body as any light's: ending at its middle, on
+    // the shield's face, the shield shadowed its own light or not as the arm moved by a hair, a pool of blue light at
+    // the Jackal's feet on and off from one frame to the next (the a50 playtest, 2026-12-06))
+    short_by = (more.flags & LT2_LIGHT_FLAG_INSTANCES) != 0u && more.emitter != 0u ? 0.0 : max(light.extent.x, 0.0);
+    // (an object's glow leaves its own glowing instances unlit: their light is their emission, and its middle is
+    // inside them)
+    if (int(light.axis.w + 0.5) == LT2_LIGHT_SUN || (more.unlit != 0u && more.unlit == r.owner) ||
+        (more.emitter != 0u && r.instance + 1u == more.emitter))
         return vec3(0.0);
     return lt2_light_unshadowed(light, more, to, r.p, r.n, r.shaded);
 }
@@ -781,16 +928,35 @@ bool lt2_light_misses(Lt2Light light, Lt2Receiver r)
         return true;
     if (r.weapon)
         return false;
-    vec3 to = light.position.xyz - r.p;
+    // (a line's from its segment's nearest point, and behind only where both its ends are)
+    vec3 to = lt2_light_nearest(light, r.p) - r.p;
     float d2 = dot(to, to);
-    return (light.position.w > 0.0 && d2 >= light.position.w * light.position.w) || dot(r.n, to) <= 0.0 ||
+    if (shape == LT2_LIGHT_LINE)
+        return (light.position.w > 0.0 && d2 >= light.position.w * light.position.w) ||
+            max(dot(r.n, light.position.xyz + light.axis.xyz * light.extent.z - r.p),
+                dot(r.n, light.position.xyz - light.axis.xyz * light.extent.z - r.p)) <= -max(light.extent.x, 0.0);
+    // (wholly behind the surface: its emitter's sphere below the horizon, lt/lt2_direct_classic.glsl's sphere lights)
+    return (light.position.w > 0.0 && d2 >= light.position.w * light.position.w) ||
+        dot(r.n, to) <= -max(light.extent.x, 0.0) ||
         ((shape == LT2_LIGHT_SPOT || shape == LT2_LIGHT_PANEL) && dot(light.axis.xyz, to) >= 0.0);
 }
 
+// (the receiver's own object is not left out: it shadows itself, as from the suns. Left out, every changing light
+// reached all of an object through its own body: an empty Shade's ring, hidden under its lowered pod, lit its legs
+// and the pod's top cyan from inside)
+// A light on an object (its carrier: a held weapon's glow or charge, a bolt in flight, a lamp on a body), not the
+// view's own (the flashlight, the first-person weapon's), passes that object's own triangles alone, not its owner's
+// whole: a held weapon's owner is its holder (the scene's custom index is the holder's on the weapon too), and left
+// out whole, the holder cast no shadow from its own weapon's light (a30 at night, 2026-12-06: the grunts' plasma
+// pistols lit the grass all about them, no grunt's shadow in it). The holder shadows it now as any body does; the
+// ray still passes the emitting object, which holds the light, so it never shuts its own light in
 vec3 lt2_light_shadow(Lt2LightMore more, Lt2Receiver r, vec3 to, float short_by)
 {
+    bool carried = more.carrier != 0u && more.emitter == 0u &&
+        (more.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
     return lt2_receiver_through(r, to, short_by, lt2_receiver_mask(r, LT2_MASK_SHADOW),
-        uvec3(more.owner, more.carrier, r.owner != 0u && !r.weapon ? r.owner : LT2_SKIP_NONE));
+        carried ? uvec3(LT2_SKIP_NONE) : uvec3(more.owner, more.carrier, LT2_SKIP_NONE),
+        carried ? LT2_EMITTER_OBJECT | more.carrier : more.emitter);
 }
 
 // ---------- the changing lights' highlight (LT2_IMAGE_SHINE: classic's dynamic-light specular pass,
@@ -826,6 +992,7 @@ float lt2_shine_lobe(vec3 n, vec3 v, vec3 l, float alpha)
 #define LT2_HIT_EVALS (4096u * 4u + 4096u * 16u)
 #define LT2_EVAL_CLASS_ENVIRONMENT 1u
 #define LT2_EVAL_BUMP_IS_SPECULAR_MASK (1u << 11)
+#define LT2_EVAL_SPECULAR_OVERBRIGHT (1u << 16)
 #define LT2_EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
 #define LT2_EVAL_DYNAMIC_MIRROR (1u << 21)
 
@@ -850,26 +1017,40 @@ void lt2_shine_frame(Lt2Receiver r, out vec3 normal, out vec3 v)
     normal = dot(r.shaded, v) > 0.0 ? r.shaded : n;
 }
 
-float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
+// the pixel's material's evaluation record (its first word in the table) where it has classic's highlight: an
+// environment shader with a specular brightness, not a dynamic mirror; 0 none
+uint lt2_shine_record(ivec2 pixel)
 {
-    lt2_shine_frame(r, normal, v);
     Lt2Vis seen = lt2_vis_read(pixel);
     if (seen.kind != LT2_VIS_KIND_STRUCTURE && seen.kind != LT2_VIS_KIND_STILL && seen.kind != LT2_VIS_KIND_MOVING)
-        return 0.0;
+        return 0u;
     uint record = (seen.mesh & (HIT_MESHES - 1u)) << 2;
     if (table.words[record + 1u] == 0u)
-        return 0.0;
+        return 0u;
     uint word = table.words[table.words[record + 2u] + (seen.triangle >> 1)];
     uint material = (word >> ((seen.triangle & 1u) << 4)) & 0xFFFFu;
     uint at = LT2_HIT_EVALS + material * 32u;
     uint bits = table.words[at + 1u];
     if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT || (bits & LT2_EVAL_DYNAMIC_MIRROR) != 0u ||
         !(uintBitsToFloat(table.words[at + 24u]) > 0.0))
+        return 0u;
+    return at;
+}
+
+float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
+{
+    lt2_shine_frame(r, normal, v);
+    uint at = lt2_shine_record(pixel);
+    if (at == 0u)
         return 0.0;
+    uint bits = table.words[at + 1u];
+    uint material = (at - LT2_HIT_EVALS) / 32u;
     uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
     float exponent = (bits & LT2_EVAL_SPECULAR_EXTRA_SHINY) != 0u ? 32.0 : 8.0;
     float phong = sqrt(2.0 / (4.0 * exponent + 2.0));
-    float variance = (bits & LT2_EVAL_BUMP_IS_SPECULAR_MASK) != 0u ? 0.0 : float(guide.z & 255u) / 255.0;
+    // (a model's draw holds its material there, not a variance: lt/material_draw.frag's GUIDES_MATERIAL_MARK)
+    float variance = (bits & LT2_EVAL_BUMP_IS_SPECULAR_MASK) != 0u || (guide.z & 0x8000u) != 0u ? 0.0 :
+        float(guide.z & 255u) / 255.0;
     // (lt/material.glsl's roughness_of: the linear roughness, alpha its square)
     float roughness = clamp(sqrt(sqrt(phong * phong + 2.0 * variance)), 0.0, 1.0);
     roughness = clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
@@ -895,6 +1076,26 @@ float lt2_shine_alpha(ivec2 pixel, Lt2Receiver r, out vec3 normal, out vec3 v)
 // the still light (lane G's movers' a) off it as it does off the still light: RGBA16F at the lighting's size, rgb the
 // still lamps' highlight in LT2_IMAGE_SHINE's units, a 1; zeros where none)
 #define LT2_IMAGE_DIRECT_STILL_SHINE (LT2_IMAGE_OWN_DIRECT + 1)
+
+// The changing lights apart (the lane's own slot LT2_IMAGE_DIRECT_CHANGING, RGBA16F at the lighting's size): rgb their
+// light in Halo's gamma, the sum of each light's x^(1 / 2.2), not in the direct image. Classic draws its dynamic lights
+// as a pass of their own between the lightmap pass and the texture pass, a draw each light, each added to the
+// framebuffer's light in its gamma (rasterizer_xbox_environment.c's _diffuse_lights_begin: D3DBLEND_ONE by ONE into the
+// 8-bit framebuffer, which the texture pass then multiplies by the texture: DESTCOLOR by ZERO), so a pixel shows
+//   (g(lightmap) + sum of g(light i)) x T,   g(x) = x^(1 / 2.2)
+// where light i is the light's term at the pixel; lt2_final.comp adds this to the rest of the pixel's light (the still
+// light, its suns, the objects' bounce: light the lightmap stands for, linear, added as light adds) in that gamma. Each
+// light's share of it is its own light by its visibility, g(e v) = g(e) g(v): a traced light's g(e) t g(seen), the rest
+// g(e) (1 - t) g(the traced lights' mean visibility) (exact where t is 0 or 1, and with shadows off; between, the two
+// visibilities' gamma mixed by t). The lights the lightmap holds (LT2_LIGHT_FLAG_LIGHTMAP, the fixtures the tool baked,
+// lit live where the still light is not anchored) are the lightmap's light, not classic's dynamic lights: they stay in
+// the direct image, linear. Zeros where no changing light reaches
+#define LT2_IMAGE_DIRECT_CHANGING (LT2_IMAGE_OWN_DIRECT + 2)
+
+vec3 lt2_direct_gamma(vec3 x)
+{
+    return pow(max(x, vec3(0.0)), vec3(1.0 / 2.2));
+}
 
 bool lt2_still_lamps_at(ivec2 pixel, out vec3 lamps, out vec3 d)
 {
@@ -944,7 +1145,11 @@ vec4 lt2_direct_base(ivec2 pixel, Lt2Receiver r, float alpha, out vec3 shine, ou
     lt2_shine_frame(r, normal, v);
     shine = still_shine = vec3(0.0);
     if (!lt2_suns_full())
-        direct = lt2_suns_shine(r, pixel, alpha, normal, v, shine);
+    {
+        // (lane C's anchor at a structure pixel: lt2_suns_anchored)
+        direct = lt2_suns_anchored(r, pixel, alpha, normal, v, shine, lt2_fetch(LT2_IMAGE_OWN_STILL + 1, pixel),
+            lt2_direct_suns_unseen(pixel, r));
+    }
     if (lt2_still_lamps_at(pixel, lamps, d))
         still_shine = lt2_still_shine(lamps, d, r.n, normal, v, alpha);
     shine = any(isnan(shine)) || any(isinf(shine)) ? vec3(0.0) : max(shine, vec3(0.0));

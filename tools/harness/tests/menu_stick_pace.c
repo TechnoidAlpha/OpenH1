@@ -2,7 +2,7 @@
 #include <string.h>
 
 /* A held stick's and ui_widget.c's own screens' held D-pad pace (event_manager.c's event_manager_port_stick_pace,
-ui_widget.c's ui_widget_port_dpad_wait): with GOAT H1's menus off (display.goat_menus, false by default) no
+ui_widget.c's ui_widget_port_dpad_wait): with GOAT H1's menus off (display.goat_menus, on by default) no
 change: the stick's stock rule is used (-1, nothing kept) and the D-pad waits DPAD_EVENT_REPEAT_MILLISECONDS each time;
 on, a push from the centre posts at once, held the same way it repeats after input.menu_repeat_delay and then at
 input.menu_repeat_speed's step, and one axis wavering at the threshold no longer posts each time it crosses. */

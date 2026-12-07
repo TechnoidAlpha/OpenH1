@@ -18,7 +18,8 @@ from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 
 CASES = ["classic", "substeps", "substeps_60", "carried", "camera_slow", "projectile", "projectile_late",
          "projectile_turning", "vr_release", "respawn", "respawn_120", "scripted_camera", "scripted_camera_120",
-         "scripted_camera_fast", "scripted_camera_fast_120", "scripted_camera_cut", "steady_part", "still", "still_120",
+         "scripted_camera_fast", "scripted_camera_fast_120", "scripted_camera_cut", "spectate", "spectate_120",
+         "still_frame", "steady_part", "still", "still_120",
          "lead",
          "lead_60", "lead_glide", "lead_classic"]
 
@@ -87,6 +88,15 @@ NEGATIVE_CONTROLS = {
     # carry on) taken for another cut: drawn from the latest, a tick ahead
     "scripted-camera-cut-twice": (("\t\treach += speed * ticks;", "\t\treach += 0.0f * ticks;"),
                                   "scripted_camera_cut"),
+    # a dead player's view of a teammate blended from its snapshots, as if each were its tick's: it lurches ahead and
+    # back along the teammate's path each tick at 120, a tick behind the teammate as drawn
+    "spectate-from-snapshots": (("\t\tif (followed_index != NONE && "
+                                 "render_interpolation_object_node_matrices(followed_index))",
+                                 "\t\tif (0)"), "spectate_120"),
+    # a vehicle's frame that did not move blended with no basis: the vehicle and what it carries drawn as points,
+    # not seen (a gun turret a client's player drives, on the host)
+    "still-frame-no-basis": (("\tbasis_from_quaternion(rotation_a, &a);\n\tbasis_from_quaternion(rotation_b, &b);",
+                              "\t;"), "still_frame"),
     # a part moving steadily further than a limb moves in a tick taken for a new pose each tick: drawn stepping
     "steady-part-snaps": (("NODE_SNAP_DISTANCE + (steady ? NODE_STEADY_GROWTH * moves_before[node_index] : 0.0f)",
                            "NODE_SNAP_DISTANCE"), "steady_part"),
@@ -208,7 +218,7 @@ def generated(fault=None, newest=False):
                  "render_interpolation_frame_begin", "render_interpolation_frame_end",
                  "render_interpolation_pending_from", "render_interpolation_blend_in_frame",
                  "render_interpolation_object_between",
-                 "render_interpolation_object_node_matrices", "observer_blend", "observer_cut", "observer_timed_cut",
+                 "render_interpolation_object_node_matrices", "render_interpolation_object_point", "observer_blend", "observer_cut", "observer_timed_cut",
                  "render_interpolation_camera_timed",
                  "render_interpolation_camera_substep_unit", "render_interpolation_camera_at_tick",
                  "render_interpolation_camera_anchors", "render_interpolation_camera_substep_vehicle",
@@ -236,7 +246,7 @@ def test_case(case):
 # the cases whose frames come at times drawn from a seed, run from many seeds (the test's own generator: the same
 # frames on every system), so that a rare frame timing cannot pass on one machine and fail on another
 SEEDED = ["scripted_camera", "scripted_camera_120", "scripted_camera_fast", "scripted_camera_fast_120",
-          "scripted_camera_cut"]
+          "scripted_camera_cut", "spectate", "spectate_120"]
 SEEDS = 200
 
 

@@ -1,13 +1,20 @@
 // LT2_STILL.COMP
 //
-// lt2, lane C (xgpu_vulkan_lt2.h, docs/lt2.md): the still image (LT2_IMAGE_STILL) and the still direction
-// (LT2_IMAGE_STILL_DIRECTION): at each pixel whose vis is a triangle of the bake's structure, the bake's light there
-// (lt/lt2_still.glsl): its texels about the vis's barycentrics, at the triangle's interpolated normal (the one they
-// were lit for) and the pixel's shaded normal (the guides': the bump's tilt by the lamps' dominant direction and the
-// gather's first moment), E / pi, a 1; the still lamps' dominant direction (unit, toward the light) and their share
-// of the still light. While a whole bake is under way, once every texel has a sample, its means so far (lt2_still_shown:
-// the lamps' light at once, the bounces as its rounds add them). Elsewhere (an object, the sky, a triangle with no
-// texels, no bake to show) zeros: a 0. No rays: a few reads of the hit table and of nine texels' words a pixel.
+// lt2, lane C (xgpu_vulkan_lt2.h, docs/lt2.md): the still image (LT2_IMAGE_STILL), the still direction
+// (LT2_IMAGE_STILL_DIRECTION) and the anchor (LT2_IMAGE_STILL_ANCHOR, lane C's own slot 1). At each pixel whose vis
+// is a triangle of the bake's structure, the bake's light there (lt/lt2_still.glsl): its texels about the vis's
+// barycentrics, at the triangle's interpolated normal (the one they were lit for) and the pixel's shaded normal (the
+// guides': the bump's tilt by the lamps' dominant direction and the gather's first moment), E / pi, a 1; the still
+// lamps' dominant direction (unit, toward the light) and their share of the still light. While a whole bake is under
+// way, once every texel has a sample, its means so far (lt2_still_shown: the lamps' light at once, the bounces as its
+// rounds add them). Elsewhere (an object, the sky, a triangle with no texels, no bake to show) zeros: a 0.
+// Anchored (HALO_LT2_ANCHOR, on unless 0; lt/lt2_still.glsl's "the anchor"): where the triangle has a lightmap page,
+// the still light is the lightmap's as classic shows it (times the lightmap pass's incident shading at the pixel's
+// bump, lt2_still_incident) times the bake's ratio to itself low-passed over the lightmap's texel (luminance, both at
+// the triangle's interpolated normal), and the anchor's rgb that lightmap over the low-pass, by which lane F takes its
+// suns (at the interpolated normal too); where the bake has too little
+// there to trust a ratio, or none yet, the lightmap alone (the anchor's rgb 0: the suns are in it). No rays: a few
+// reads of the hit table, the page and nine texels' words a pixel (a lattice finer than the page: eight taps more).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "lt2_common.glsl"
@@ -20,15 +27,15 @@ void main()
     ivec2 pixel;
     if (!lt2_pixel(pixel))
         return;
-    vec4 still = vec4(0.0), direction = vec4(0.0);
+    vec4 still = vec4(0.0), direction = vec4(0.0), anchor = vec4(0.0);
     Lt2Vis vis = lt2_vis_read(pixel);
-    Lt2Still s;
-    if (vis.kind == LT2_VIS_KIND_STRUCTURE && lt2_still_shown(vis.mesh) &&
-        lt2_bake_read(vis.triangle, vis.bary.yz, false, s))
+    uint triangles = table.words[LT2_BAKE_HEADER + 2u];
+    if (vis.kind == LT2_VIS_KIND_STRUCTURE && vis.mesh == pass.lane[LT2_LANE_STILL].z && vis.mesh != 0u &&
+        table.words[LT2_BAKE_HEADER] != 0u && vis.triangle < triangles)
     {
         // (the triangle's interpolated normal and point, from the hit table: the structure's instance is at the
         // world's own place, xgpu_vulkan_rt.c's rt_store_structure, so its normals and positions are the world's)
-        uint triangles = table.words[LT2_BAKE_HEADER + 2u], record = vis.mesh << 2;
+        uint record = vis.mesh << 2;
         uint corners = table.words[record], attributes = table.words[record + 1u];
         uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
         vec3 n = vec3(0.0), point = vec3(0.0), at[3];
@@ -56,17 +63,128 @@ void main()
                 shaded = normalize(shaded);
             else
                 shaded = n;
+            // (the lightmap's page and its light at the pixel, where anchored)
+            uint slot;
+            vec2 size, uv[3];
+            bool paged = lt2_still_anchor_on() && lt2_still_lightmap_page(vis.mesh, vis.triangle, slot, size, uv);
+            vec3 lightmap = paged ? lt2_still_lightmap_sample(slot, size,
+                vis.bary.x * uv[0] + vis.bary.y * uv[1] + vis.bary.z * uv[2]) : vec3(0.0);
+            paged = paged && !any(isnan(lightmap)) && !any(isinf(lightmap));
+            // (the page's own light, before the incident shading: the local alpha's page, lt/lt2_bake_alpha.comp's)
+            vec3 page_light = lightmap;
+            // (as classic shows it: times the lightmap pass's incident shading at the pixel's bump, lt2_still_incident)
+            if (paged)
+                lightmap *= lt2_still_incident(vis.mesh, vis.triangle, vis.bary, shaded);
             // (a light that is not finite: none, a 0, the final pass's other light there, never a black pixel)
+            Lt2Still s;
             vec3 lamps, e;
-            if (lt2_still_shaded(s, n, shaded, e, lamps))
+            if (lt2_still_shown(vis.mesh) && lt2_bake_read(vis.triangle, vis.bary.yz, false, s) &&
+                lt2_still_shaded(s, n, shaded, e, lamps))
             {
                 float total = dot(e, vec3(0.2126, 0.7152, 0.0722)), lit = dot(lamps, vec3(0.2126, 0.7152, 0.0722));
                 still = vec4(e, 1.0);
                 if (dot(s.direction, s.direction) > 0.0 && total > 0.0)
                     direction = vec4(normalize(s.direction), clamp(lit / total, 0.0, 1.0));
+                if (paged)
+                {
+                    // (the bake's flat light at the pixel, its suns by their baked visibility, then over the
+                    // lightmap's texel; the pixel's own light flat too (at the interpolated normal), the bump's
+                    // response the incident shading's alone, in the lightmap above)
+                    vec3 flat_e, flat_lamps;
+                    bool flat_held = lt2_still_shaded(s, n, n, flat_e, flat_lamps);
+                    float own = flat_held ? dot(flat_e, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
+                    // (the lamps apart's light: the glows', lt/lt2_still.glsl's "the lamps apart")
+                    float own_lamps = flat_held ? s.shown * dot(flat_lamps, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
+                    // (the anchor's measure of them less the share of their light the lightmap holds: the lamps
+                    // they took the place of lit it, so the ratio is the lightmap's over the rest and those lamps)
+                    float own_held = flat_held ? s.held * dot(flat_lamps, vec3(0.2126, 0.7152, 0.0722)) : 0.0;
+                    vec3 centre = flat_held ? vec3(own + dot(lt2_still_sun_part(s.seen, n, n, false),
+                        vec3(0.2126, 0.7152, 0.0722)), dot(lt2_still_sun_part(s.seen, n, n, true),
+                        vec3(0.2126, 0.7152, 0.0722)), own_lamps - own_held) : vec3(0.0);
+                    vec3 parts = lt2_still_low_pass(vis.triangle, vis.bary, n, centre, size, uv);
+                    float low = parts.x + parts.y, light = dot(lightmap, vec3(0.2126, 0.7152, 0.0722));
+                    float alpha, alpha_lo;
+                    bool lamps_apart = lt2_still_lamps_apart();
+                    // (the suns apart (lt/lt2_still.glsl's "the sun apart"): the lightmap's light other than the
+                    // narrow suns', by the bake's rest of the light (its fills' with it), and the anchor's 2 for lane
+                    // F: its narrow suns Classic's sun term times their traced visibility, its fills in this ratio)
+                    // (the ratio's trust, 1 to 0 as the lightmap is 6 to 8 stops over the bake: the anchored light
+                    // and the lightmap mixed by it, lt2_still_anchor_trust)
+                    bool apart = lt2_still_sun_apart(alpha, alpha_lo) && !any(isnan(parts)) && !any(isinf(parts));
+                    float trust = apart ? lt2_still_anchor_trust(light, parts.x) : 0.0;
+                    if (trust > 0.0)
+                    {
+                        // (the rest of the light: the bake's (its fills' with it) times alpha, in the lightmap's
+                        // incident shading. Where the bake holds no narrow sun here (its share of the low-passed
+                        // light, sun, under LT2_ALPHA_SUNLESS: the texels the cells take), the lightmap holds none
+                        // either but where the tool's shadows and the trace's part, and alpha is the pixel's own
+                        // ratio, the page over the bake's rest, exact; the cells' mean there took a10's sunless bay 0.1
+                        // to 0.3 stops off it. Past it the local alpha's (lt2_alpha_at), the own ratio given way over
+                        // as much again: the page holds the tool's sun there, and its own ratio, weighed in by the
+                        // share alone, lit b40's moonlit snow white a triangle at a time. The lightmap is never parted
+                        // texel by texel where it holds a sun)
+                        float page = dot(page_light, vec3(0.2126, 0.7152, 0.0722));
+                        float sun = clamp(parts.y / (parts.x + parts.y), 0.0, 1.0);
+                        // (the lamps apart: the ratio the lightmap's over the bake's rest less the glows' (parts.z,
+                        // their low-pass), as lt/lt2_still.glsl's "the lamps apart" has it. Over the whole bake, the
+                        // glows in it, the rest was taken down by their share and they came back at the bake's
+                        // level: where the bake is under the lightmap, a50's Covenant halls 40-55% dark once all
+                        // their glows were lamps)
+                        float rest_low = lamps_apart ? max(parts.x - parts.z, LT2_ANCHOR_FLOOR) : parts.x;
+                        float own_alpha = max(page, LT2_ALPHA_PAGE_LEAST) / rest_low;
+                        float own_weight = clamp(2.0 - sun / LT2_ALPHA_SUNLESS, 0.0, 1.0);
+                        // (and never past the own ratio: the rest is part of the lightmap's light, no more than all
+                        // of it. Cells about b40's moonlit snow held texels the bake's moon missed and the tool's lit,
+                        // their ratio the page's moon over the bake's rest, 30 to 50 times the snow's own: the snow by
+                        // them lit white a triangle at a time)
+                        float local = own_weight < 1.0 ? min(exp2(mix(log2(lt2_alpha_at(point, n, alpha)),
+                            log2(own_alpha), own_weight)), own_alpha) : own_alpha;
+                        float rest = local * rest_low * (page > 0.0 ? light / page : 1.0);
+                        vec3 k = lightmap / max(light, LT2_ANCHOR_FLOOR) * (rest / rest_low);
+                        still = vec4(k * min(own, LT2_ANCHOR_MOST * parts.x), 1.0);
+                        // (the lamps apart: the rest's ratio takes every other lamp, the bounce and the fills; the
+                        // glows' own light added as the bake traced it at the pixel's bump, never through the ratio:
+                        // their pools, their shadows the trace's)
+                        if (lamps_apart)
+                            still = vec4(k * min(max(own - own_lamps, 0.0), LT2_ANCHOR_MOST * rest_low) +
+                                s.shown * lamps, 1.0);
+                        // (where the ratio is trusted less, the lightmap's own share: its whole light at 0, lane F's
+                        // suns none, as below: the wide ones by k, the narrow ones by the cap, HALO_LT2_SUN_CAP's)
+                        still = vec4(mix(lightmap, still.rgb, trust), 1.0);
+                        anchor = vec4(k * trust, 2.0);
+                        // (HALO_LT2_SUN_CAP: lane F's narrow suns at most what the lightmap shows less the rest, its
+                        // fills' with it: a 3 and over, the most the anchor's a less 3)
+                        if ((pass.lane[LT2_LANE_STILL].w & 8u) != 0u)
+                        {
+                            float fills = dot(lt2_still_sun_part(s.seen, n, n, false), vec3(0.2126, 0.7152, 0.0722));
+                            // (the lamps apart: the rest's share less theirs, their own light as it is)
+                            float shown = lamps_apart ? rest * (max(own - own_lamps, 0.0) + fills) / rest_low + own_lamps :
+                                rest * (own + fills) / rest_low;
+                            anchor.a = 3.0 + trust * max(light - shown, 0.0);
+                        }
+                    }
+                    else if (!isnan(low) && (trust = lt2_still_anchor_trust(light, low)) > 0.0)
+                    {
+                        vec3 k = lightmap / low;
+                        still = vec4(mix(lightmap, k * min(own, LT2_ANCHOR_MOST * low), trust), 1.0);
+                        anchor = vec4(k * trust, 1.0);
+                    }
+                    else
+                    {
+                        still = vec4(lightmap, 1.0);
+                        anchor = vec4(0.0, 0.0, 0.0, 1.0);
+                    }
+                }
+            }
+            // (anchored with no bake to show yet, or none held here: the lightmap alone, never a dark frame)
+            else if (paged)
+            {
+                still = vec4(lightmap, 1.0);
+                anchor = vec4(0.0, 0.0, 0.0, 1.0);
             }
         }
     }
     imageStore(lt2_float_out[LT2_IMAGE_STILL], pixel, still);
     imageStore(lt2_float_out[LT2_IMAGE_STILL_DIRECTION], pixel, direction);
+    imageStore(lt2_float_out[LT2_IMAGE_STILL_ANCHOR], pixel, anchor);
 }

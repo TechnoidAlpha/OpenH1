@@ -115,6 +115,14 @@ class RecordingKey(unittest.TestCase):
         self.assertEqual(hosts.newest(names, "a50_shields-at46@k"), "a50_shields-at46@k")
         self.assertEqual(hosts.newest(names, "a50_shields-classic-at*@k"), "a50_shields-classic-at46@k")
         self.assertEqual(hosts.newest(names, "a50_shields-s12345678-at*@k"), None)
+        # (a recording made with record --set: found by a query taking any settings; its own first, then one made
+        # without; two others and none without: ambiguous, said)
+        variant = {"a50_shields-at46-s11111111@k"}
+        self.assertEqual(hosts.newest(variant, "a50_shields-at*-s*@k"), "a50_shields-at46-s11111111@k")
+        both = variant | {"a50_shields-at46-s22222222@k"}
+        self.assertEqual(len(hosts.ambiguous(both, "a50_shields-at*-s*@k")), 2)
+        self.assertEqual(hosts.newest(both, "a50_shields-at*-s*22222222@k"), "a50_shields-at46-s22222222@k")
+        self.assertEqual(hosts.newest(both | {"a50_shields-at46@k"}, "a50_shields-at*-s*@k"), "a50_shields-at46@k")
 
     def test_generations(self):
         names = {"a@k", "a@k~3", "a@k~2", "a-classic@k", "a@kk"}
@@ -362,8 +370,9 @@ class SharedRecordingNamed(unittest.TestCase):
         self.assertNotIn(("named", "playtest-b30-1747-r1538-classic"), ready)
 
     def test_setting_off_asks_for_the_classic_recording(self):
-        on = hosts.shared_id("a10_cryo", "k" + hosts.recipe_hash("a10_cryo"), at=hosts.ANY_AT)
-        off = hosts.shared_id("a10_cryo", "k" + hosts.recipe_hash("a10_cryo"), setting_off=True, at=hosts.ANY_AT)
+        on = hosts.shared_id("a10_cryo", "k" + hosts.recipe_hash("a10_cryo"), at=hosts.ANY_AT, any_sets="")
+        off = hosts.shared_id("a10_cryo", "k" + hosts.recipe_hash("a10_cryo"), setting_off=True, at=hosts.ANY_AT,
+                              any_sets="")
         needs, _ = self.needs([], setting_off=True)
         self.assertIn(("shared", off), needs)
         self.assertNotIn(("shared", on), needs)

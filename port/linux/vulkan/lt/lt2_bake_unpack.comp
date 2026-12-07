@@ -4,7 +4,7 @@
 // RGBA32_UINT image in LT2_IMAGE_OWN_STILL, lt/lt2_bake_pack.comp's layout: texel t at 2t and 2t + 1 in rows of
 // own.work.w) made the bake's texels again (lt/lt2_still.glsl's layout), their counts 1: 0 the lamps and a count of 1,
 // 1 their direction and the back share, 2 the suns' visibilities, 3 the gather and a count of 1, 4 its moment, 5 the
-// gather again (xgpu_vulkan_lt2_bake.c freezes the whole light from them next). A half that is not finite reads 0.
+// gather again (xgpu_vulkan_lt2_bake.c freezes the whole light from them next), and the suns seen, the whole bake's. A half that is not finite reads 0.
 // own.work: x the first texel, y the texels, z 0, w the image's width.
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -50,4 +50,7 @@ void main()
     lt2_bake_put(t, 3u, vec4(h[7], h[8], h[9], 1.0));
     lt2_bake_put(t, 4u, vec4(h[10], h[11], h[12], 0.0));
     lt2_bake_put(t, 5u, vec4(h[7], h[8], h[9], 1.0));
+    uint suns_seen = (b.z >> 16) & 255u;
+    lt2_buffers[LT2_BUFFER_OWN_STILL].words[t * LT2_BAKE_TEXEL_WORDS + LT2_BAKE_SUNS_SEEN_WORD] = suns_seen |
+        suns_seen << LT2_BAKE_SUNS_SEEN_WHOLE_SHIFT | LT2_BAKE_SUNS_SEEN_WHOLE;
 }

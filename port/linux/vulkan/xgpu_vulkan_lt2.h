@@ -35,7 +35,8 @@ computes what is still once and traces only what changes):
                      light), at every pixel
   movers   (lane G)  the objects in the still light: a probe grid filled
                      from the bake as the map loads; the objects' shadows
-                     on the still light, from the world AO's proxies
+                     on the still light, traced against the objects
+                     that can move where the world AO's proxies are near
   reflect  (lane H)  one reflection ray at the pixels that shine (a list
                      the GPU compacts), its hit lit from the bake
   final    (frame)   the light image as the old pass's FINAL writes it, so
@@ -80,8 +81,12 @@ enum
 	LT2_VIEW_REFLECT,  /* reflect's rgb */
 	LT2_VIEW_LIGHTS,   /* the count of the tile's changing lights, as a heat map (lane F draws it into direct) */
 	LT2_VIEW_VOLUME,   /* the lit air: the fog's in-scattered light at the pixel, its coverage (1 - transmittance) added as grey */
-	LT2_VIEW_UPSAMPLE  /* the light as drawn, each output pixel tinted by how the readers' upsample found its light
+	LT2_VIEW_UPSAMPLE, /* the light as drawn, each output pixel tinted by how the readers' upsample found its light
 	                      (lt/lt2_light_read.glsl's LT2_READ_CLASS_*); not in cycle's turn */
+	LT2_VIEW_POSE      /* whether the traced objects are the drawn ones: at an object's pixel, the drawn point's
+	                      distance from the vis's triangle as the lanes read it (r) and from the traced scene's own
+	                      surface (g), and the normals' angle (b) or no vis triangle (b 2): lt/lt2_final.comp's
+	                      lt2_final_pose; not in cycle's turn */
 };
 int xgpu_vulkan_lt2_view(void);
 /* whether the HALO_LT2_* settings may have changed since *seen: 1 at the
@@ -113,8 +118,8 @@ struct xgpu_vulkan_lt2_light_read
 	struct xgpu_vulkan_image *light;
 	/* LT2_READ's, in order: the pre-pass's inputs and guides at the
 	lighting's resolution, its inputs and guides at the output's, lane H's
-	reflect image, its mirrors and lane F's suns at the output's (NULL: none,
-	the stand-in, not read) */
+	reflect image, its mirrors and lane F's suns at the output's, lane V's sun
+	in the fog at the output's (NULL: none, the stand-in, not read) */
 	struct xgpu_vulkan_image *reads[XGPU_VULKAN_LT2_READS];
 };
 /* this frame's (0: lt2 drew no light) */
@@ -284,7 +289,8 @@ enum
 	LT2_BUFFER_OWN_MOVERS = 12,  /* 2 */
 	LT2_BUFFER_OWN_REFLECT = 14, /* 2 */
 	LT2_BUFFER_OWN_EFFECTS = 16, /* 4 */
-	LT2_BUFFERS = 20
+	LT2_BUFFER_EXPOSURE = 20,    /* the frame lane's, kept: the eye's exposure (lt/lt2_final.comp) */
+	LT2_BUFFERS = 21
 };
 /* a written slot in a dispatch's list: an image's slot, or a buffer's by
 LT2_WRITES_BUFFER(slot) */
@@ -373,6 +379,10 @@ void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer);
 /* a lane's image let go of, as a buffer is */
 void xgpu_vulkan_lt2_image_free(struct xgpu_vulkan_image *image);
 /* the buffer cleared (its words zero, or value) before the next dispatch */
+/* size bytes of one buffer copied into another at the frame's work (both
+from their starts): FALSE where it could not be */
+int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *from,
+	struct xgpu_vulkan_buffer *to, uint32_t size);
 void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t offset, uint32_t size,
 	uint32_t value);
 
@@ -429,6 +439,36 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame);
 /* 1 once the bake is whole for the map's structure (its readers read
 nothing before) */
 int xgpu_vulkan_lt2_bake_ready(void);
+/* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole
+and nothing of it is under way: no bake begun again (other lamps, the
+sky), no boxes baked again, no file being read */
+int xgpu_vulkan_lt2_bake_settled(void);
+/* the loading screen's hold for the bake (xgpu_vulkan_lt2_bake.c's header):
+the XGPU_STREAM_BAKE_HOLD reply, 0 where none is wanted */
+uint32_t xgpu_vulkan_lt2_bake_hold(int screen);
+/* whether the loading screen holds for the bake now and the bake is not
+whole (its frames unseen): lt2's frame draws only what the bake reads */
+int xgpu_vulkan_lt2_bake_holding(void);
+/* whether this window's lt2 frame was one of the hold's, its lanes left out
+and no light drawn: a frame never shown (the hold lets go only after lt2's
+frames are whole again), whose light the material pass does not compose */
+int xgpu_vulkan_lt2_held(void);
+/* lt2's frames drawn whole (every lane, the light; a window's each) in a row
+since the last the hold left its lanes out of; LT2_WHOLE_NONE_HELD while
+none has been */
+#define LT2_WHOLE_NONE_HELD 0x40000000u
+uint32_t xgpu_vulkan_lt2_whole_frames(void);
+/* lt2's frames drawn whole in all (counted as each begins its lanes) */
+uint64_t xgpu_vulkan_lt2_drawn_frames(void);
+/* lane H's reflection scales of the bake shown still being made (the
+lane drawn in lt2's last whole frame): the hold waits for them
+(xgpu_vulkan_lt2_reflect_scale.c) */
+int xgpu_vulkan_lt2_reflect_scale_pending(void);
+/* lt2's clock in seconds (the wall clock's, or with HALO_LT2_FRAME_SECONDS
+one that steps that much each lt2 frame), and whether it steps: the auto
+exposure adapts by it */
+double xgpu_vulkan_lt2_clock(void);
+int xgpu_vulkan_lt2_clock_stepped(void);
 /* 1 where the frame's scene has a structure the bake takes (a lattice: a
 structure instance at the world's place with lightmapped triangles), 0
 none (the menu's sky box): then lt2 has no still light anywhere, and an
@@ -470,6 +510,17 @@ bakes). */
 void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame);
 /* fills frame->lights */
 void xgpu_vulkan_lt2_lights_draw(struct xgpu_vulkan_lt2_frame *frame);
+/* the stamp the light in the air wrote its first sun's visibility with this
+frame (lt/lt2_lights_air.comp's AIR_SUN_NOW, LT2_IMAGE_OWN_LIGHTS + 3: a cell's
+a where it was lit now; lane V's sun edges read it); 0 where it wrote none */
+uint32_t xgpu_vulkan_lt2_lights_air_stamp(void);
+/* the sky's mean radiance over the sphere as the lightmap tool lit the level
+(E / pi's unit, rgb): its dome's and its wide fills' (lt/lt2_sky_tag.glsl's
+lights, as the bake and lane G's probes take them), each its radiance by
+the share of the sphere it fills; the open air's light besides the suns
+(lane D's air past the probes, lane V's reference). The last list's where
+the frame has none; 0 where the sky has no such light */
+void xgpu_vulkan_lt2_sky_tag_mean(float mean[3]);
 /* the still lights for the bake: count, and each one's record in lane D's
 layout (lt2_lights.glsl's Lt2Light, as the host has it) */
 struct xgpu_vulkan_lt2_light
@@ -479,8 +530,12 @@ struct xgpu_vulkan_lt2_light
 	float axis[4];       /* a spot's or panel's axis; w the shape (LT2_LIGHT_*) */
 	float extent[4];     /* the emitter's size (a disk's radius, a panel's halves) */
 };
-enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN };
+enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN, LT2_LIGHT_LINE };
 int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights);
+/* whether the still set is whole: no light of the last list waiting for its
+gel's texture to come into the scene (lane C's bake begins once it is,
+xgpu_vulkan_lt2_bake.c's lt2_bake_inputs_whole) */
+int xgpu_vulkan_lt2_lights_still_whole(void);
 /* changes since the frame before, for lane C's bake_changed: boxes of what a
 light's change reaches (count 0: none) */
 int xgpu_vulkan_lt2_lights_changed(const float (**boxes)[2][3]);
@@ -514,9 +569,11 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_direct_suns_full(struct xgpu_vulkan_lt
 
 movers: RGBA16F at the frame's size: at an object's pixel rgb its still
 light (E / pi at its shaded normal, from the probe grid), a the share of it
-the other objects leave (their proxies; the pixel's own object left out); at a structure
-pixel rgb 0, a the share of the still light the objects leave (1 none
-blocked: the world AO's proxies against the bake's dominant direction).
+the other objects leave (rays against the objects that can move; the
+pixel's own object left out); at a structure pixel rgb 0, a the share of
+the still light the objects leave (1 none blocked: rays against the objects
+that can move, about the bake's dominant direction and from every side,
+where the world AO's proxies say one is near).
 The probe grid (LT2_IMAGE_PROBES and lane G's buffers) is read by others only
 through lt/lt2_movers.glsl's lt2_probe_at (the reflections' hits on objects). */
 void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame);
@@ -557,9 +614,19 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_volume_prepare(void);
 /* (the frame lane's) whether this frame made the fog's grid */
 int xgpu_vulkan_lt2_volume_drawn(void);
+/* the first sun's light in the fog at the lighting's resolution where the
+grid's cells are too coarse for it (lt/lt2_volume_sun.comp: RGBA16F, rgb what
+the compose adds to the grid's fog, upsampled with the light), this frame's;
+NULL none */
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
+/* a dispatch recorded with structure (the frame's effects' structure) in
+its set: the slot that holds it read by the submission being recorded, so
+that no later frame builds into it, or writes its quads, before the GPU is
+past that submission (xgpu_vulkan_lt2_effects.c) */
+void xgpu_vulkan_lt2_effects_used(VkAccelerationStructureKHR structure);
 
 /* ---------- lane H: reflect (xgpu_vulkan_lt2_reflect.c, lt/lt2_reflect.frag)
 
@@ -574,12 +641,31 @@ whether an lt2 frame was drawn in this submission; and a glass draw's layer
 (RGBA32_UINT, xgpu_spirv.c's glass layer words, the window's size) traced over
 rectangle (the window's corners) with that frame's slots and uniforms into the
 lane's own light (RGBA16F, the layer's size: rgb the radiance, a 1 where the
-ray met the scene or a sky not black), returned; NULL where it cannot be */
+ray met the scene or a sky not black), returned; NULL where it cannot be.
+anchored (a glass's or a model's blended pass's, whose cube map is classic's
+reflection: not a mirror's): its ratio to classic's cube texel at each pixel
+instead (rgb, a 2: lt/lt2_reflect_glass_anchor.comp), which the draw
+multiplies its cube texel by (xgpu_spirv.c's lt_reflection_texel) */
 int xgpu_vulkan_lt2_reflect_glass_ready(void);
-struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass(struct xgpu_vulkan_image *layer, const int32_t rectangle[4],
+	int anchored);
+/* glass's own (shader_transparent_glass): its mirror ray's light by glass's
+Fresnel added to screen (the window's colour's copy) in place; the light the
+draw then reads, 0 at its glass; NULL where it cannot be */
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own(struct xgpu_vulkan_image *layer,
+	const int32_t rectangle[4], struct xgpu_vulkan_image *screen);
 /* water: the same layer, one reflection ray a block of the lighting's pixel's
 side, the block's ripples' spread as the lobe, no reflection scale (its cube
 map is the game's sky as it is) */
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
+/* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and
+their fragments (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLASS), drawn into
+screen (a copy of the window's colour, its format, a storage image) over
+rectangle, in place, each pixel's eye ray through the window's corners
+(the pre-pass's) to the opaque surface: the frame behind tinted, the glass's
+mirror ray's light added. 1 drawn, 0 not (no lt2 frame in this submission,
+no glass in the scene, the kernel not made) */
+int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const int32_t rectangle[4],
+	const int32_t corners[4]);
 
 #endif

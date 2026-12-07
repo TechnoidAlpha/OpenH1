@@ -26,7 +26,7 @@ CONTROLS = {
 
 def generated(fault=None):
     source = read(SOURCE)
-    decls = "".join(re.findall(r"^#define LT2_BAKE_(?:SUNS|LAMPS_AT)\b[^\n]*\n", source, re.M))
+    decls = "".join(re.findall(r"^#define LT2_BAKE_(?:SUNS|SKY_AT|SKY_MOST|LAMPS_AT)\b[^\n]*\n", source, re.M))
     code = "\n".join(function(source, name) for name in FUNCTIONS) + "\n"
     if fault:
         code = mutated(code, *fault)

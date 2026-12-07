@@ -234,6 +234,9 @@ struct platform_ui_pointer
 	/* the mouse's left button is held (a slider dragged); never the
 	touchscreen's, whose drags scroll */
 	BOOL left_held;
+	/* the mouse's middle button's presses since the last read (a table's
+	autoscroll: menu_screen_tall.inc) */
+	int middle_clicks;
 	/* the touchscreen's: a finger is down and went sideways first, x and y
 	where it is now (when no tap moved the pointer): a slider it went down
 	on follows it */
@@ -249,7 +252,8 @@ nonzero while a menu is up (platform_ui_pointer_set_active) */
 BOOL platform_ui_pointer_read(struct platform_ui_pointer *pointer);
 /* a scripted run's click on the menus, 0 to 1 of the window (debug.test_input
 "menu:... click:<x>:<y> ...", xinput_sdl.c): 1, or 2 for a move without a
-click ("point:<x>:<y>") */
+click ("point:<x>:<y>"), or 3 while its "drag:<x0>:<x1>:<y>" holds the
+left button */
 int platform_test_menu_click(float *x, float *y);
 /* its typing and Enter ("type:<letters and digits>", "enter", xinput_sdl.c) */
 int platform_test_menu_keys(char *typed, int size, int *enter);

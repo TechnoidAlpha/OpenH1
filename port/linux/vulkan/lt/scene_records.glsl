@@ -77,8 +77,10 @@
 // word 14: its BSP cluster, an object's root's (gpu-feed lane; 0xFFFFFFFF not known; the structure's are per
 // triangle: SCENE_MESH_CLUSTERS)
 #define SCENE_INSTANCE_CLUSTER 14u
-// word 15: reserved
-#define SCENE_INSTANCE_RESERVED 15u
+// word 15: a skinned object's posed vertices: their first word in the skinning's output plus 1 (xgpu_vulkan_rt.c's
+// rt_skinned's out_at; lt/hit_skinned.glsl reads a hit's corners there), 0 any other instance (its mesh's own
+// positions, normals and tangents in the hit table, which a skinned mesh's are at rest)
+#define SCENE_INSTANCE_SKINNED 15u
 
 // its flags:
 // (engine-still) its nodes can never move, from the tags: structure; scenery, sound scenery or a light fixture with

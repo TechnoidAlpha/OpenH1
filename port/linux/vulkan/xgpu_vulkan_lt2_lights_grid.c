@@ -11,11 +11,15 @@ Classified:
 - the suns: the list's directional records the lightmap lit directly
   (LIGHTMAP_DIRECT), but the sky's stand-ins (a level lit live: the dome and
   the wide fills, whose light is the sky map's: lt_sky_stand_in);
-- the still lights: the list's point, spot and panel records the game classed
-  still (XGPU_LT_LIGHT_STILL) and the backend has not seen change
-  (SCENE_LIGHT_STILL): kept for the map from the first list that has them,
-  out of view too, until one is seen to change (SCENE_LIGHT_DEMOTED: then it
-  is a changing light, and its box a change for the bake). The bake's;
+- the still lights: the BSP's point, spot and panel lights the game classed
+  still (XGPU_LT_LIGHT_STILL), every one whatever is in view, from its load
+  (the stream's still set: port/linux/game/lt_lights.c's still survey,
+  xgpu_vulkan_lt_still_set), and the fixtures' lights the lightmap holds;
+  kept for the map until one is seen to change in the list
+  (SCENE_LIGHT_DEMOTED: then it is a changing light, and its box a change
+  for the bake). The bake's. (A stream with no still set, a recording made
+  before it: the list's still records, kept from the first list that has
+  them);
 - the changing lights: the dynamic lights' block's rows (the lights the game
   draws this frame, the flashlights among them), each with its list record
   where it has one, but the still ones.
@@ -30,10 +34,13 @@ Classified:
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(LT2_GRID_X == 64 && LT2_GRID_Y == 64 && LT2_GRID_Z == 32 && LT2_CELL_TEXELS == 2 &&
-	LT2_CELL_CAP == 24, "lt/lt2_lights.glsl's grid");
-_Static_assert(LT2_LIGHTS_MOST <= 256, "a slot a byte");
+_Static_assert(LT2_GRID_X == 64 && LT2_GRID_Y == 64 && LT2_GRID_Z == 32 && LT2_CELL_TEXELS == 1 &&
+	LT2_LIGHT_ROW_STILL == 8, "lt/lt2_lights.glsl's grid and rows");
+_Static_assert((LT2_LISTS_FIRST & (LT2_LISTS_FIRST - 1)) == 0 && LT2_LISTS_FIRST % LT2_LIST_PAGE == 0,
+	"the lists' buffer's size a power of two, of whole pages");
 _Static_assert(LT2_COOKIE_ROWS * LT2_GRID_WIDTH * 16 >= LT2_COOKIE_SIZE * LT2_COOKIE_SIZE, "the cookie's rows");
+_Static_assert(LT2_COOKIE_SIZE * LT2_COOKIE_SIZE % 16 == 0 && LT2_FALLOFF_TEXEL / LT2_GRID_WIDTH < LT2_COOKIE_ROWS &&
+	LT2_FALLOFF_TEXEL % LT2_GRID_WIDTH + LT2_FALLOFF_VALUES / 4 <= LT2_GRID_WIDTH, "the falloff after the cookie, in a row");
 
 /* the cookie's and the block's places (xgpu.h's, which this file does not
 include: the old pass's lt_record and lt_table's disk) */
@@ -52,6 +59,26 @@ static void lt2_set(float texel[4], float x, float y, float z, float w)
 	texel[1] = y;
 	texel[2] = z;
 	texel[3] = w;
+}
+
+/* *items grown to hold need of size bytes each (doubling, from first; its
+contents kept, the new room zeroed): FALSE where it cannot be */
+static int lt2_grow(void **items, int *capacity, int need, size_t size, int first)
+{
+	int now = *capacity, grown = now > 0 ? now : first;
+	void *made;
+
+	if (need <= now && *items)
+		return 1;
+	while (grown < need)
+		grown *= 2;
+	made = realloc(*items, (size_t)grown * size);
+	if (!made)
+		return 0;
+	memset((unsigned char *)made + (size_t)now * size, 0, (size_t)(grown - now) * size);
+	*items = made;
+	*capacity = grown;
+	return 1;
 }
 
 static float lt2_bits_float(uint32_t bits)
@@ -105,24 +132,48 @@ static uint32_t lt2_id_hash(const uint32_t id[2], uint32_t size)
 
 static int lt2_demoted(const struct lt2_lights *lights, const uint32_t id[2])
 {
-	uint32_t at;
+	uint32_t at, mask = (uint32_t)lights->demoted_capacity - 1u;
 
-	for (at = lt2_id_hash(id, 1024u); lights->demoted[at][1]; at = (at + 1u) & 1023u)
+	if (!lights->demoted)
+		return 0;
+	for (at = lt2_id_hash(id, (uint32_t)lights->demoted_capacity); lights->demoted[at][1]; at = (at + 1u) & mask)
 		if (lights->demoted[at][0] == id[0] && lights->demoted[at][1] == id[1])
 			return 1;
 	return 0;
 }
 
+/* an id into the table (room there) */
+static void lt2_demoted_put(uint32_t (*table)[2], int capacity, const uint32_t id[2])
+{
+	uint32_t at, mask = (uint32_t)capacity - 1u;
+
+	for (at = lt2_id_hash(id, (uint32_t)capacity); table[at][1]; at = (at + 1u) & mask)
+		;
+	table[at][0] = id[0];
+	table[at][1] = id[1];
+}
+
 static void lt2_demote(struct lt2_lights *lights, const uint32_t id[2])
 {
-	uint32_t at;
-
-	if (!id[1] || lights->demoted_count >= 768 || lt2_demoted(lights, id))
+	if (!id[1] || lt2_demoted(lights, id))
 		return;
-	for (at = lt2_id_hash(id, 1024u); lights->demoted[at][1]; at = (at + 1u) & 1023u)
-		;
-	lights->demoted[at][0] = id[0];
-	lights->demoted[at][1] = id[1];
+	/* (no more than three quarters full: the table doubles, its ids put
+	again) */
+	if ((lights->demoted_count + 1) * 4 > lights->demoted_capacity * 3)
+	{
+		int capacity = lights->demoted_capacity ? lights->demoted_capacity * 2 : 1024, index;
+		uint32_t (*table)[2] = calloc((size_t)capacity, sizeof(*table));
+
+		if (!table)
+			return;
+		for (index = 0; index < lights->demoted_capacity; index++)
+			if (lights->demoted[index][1])
+				lt2_demoted_put(table, capacity, lights->demoted[index]);
+		free(lights->demoted);
+		lights->demoted = table;
+		lights->demoted_capacity = capacity;
+	}
+	lt2_demoted_put(lights->demoted, lights->demoted_capacity, id);
 	lights->demoted_count++;
 }
 
@@ -172,32 +223,19 @@ static void lt2_changed_light(struct lt2_lights *lights, const float t[4][4])
 	lt2_changed(lights, low, high);
 }
 
-/* ---------- the gels (xgpu_vulkan_lt.c's lt_gel: entries kept while named this frame or the last) */
+/* ---------- the gels
 
+A light's gel cube is the hit set's gel cube of its own scene texture slot
+(set 1 binding 4, one entry a slot, xgpu_vulkan_rt.c): every gel a frame
+names has its entry, whatever their count. Its code (row 3's y) the slot
+plus one; -1 where its cube is not made yet (the light waits for it) */
 static int lt2_gel(struct lt2_lights *lights, const struct lt2_lights_input *input, uint32_t texture)
 {
-	uint32_t entry, free = 8;
-
-	if (!input->gel_found || !input->gel_found(input->context, texture))
+	(void)lights;
+	if (!texture || texture >= XGPU_WORLD_RT_TEXTURES || !input->gel_found ||
+		!input->gel_found(input->context, texture))
 		return -1;
-	for (entry = 0; entry < 8; entry++)
-	{
-		if (lights->gels[entry] == texture)
-		{
-			lights->gel_named[entry] = lights->gel_frame;
-			return (int)entry + 1;
-		}
-		if (free == 8 && (!lights->gels[entry] || lights->gel_named[entry] + 1 < lights->gel_frame))
-			free = entry;
-	}
-	if (free == 8)
-	{
-		lights->gels_full_said = 1;
-		return -1;
-	}
-	lights->gels[free] = texture;
-	lights->gel_named[free] = lights->gel_frame;
-	return (int)free + 1;
+	return (int)texture + 1;
 }
 
 /* ---------- a light's record */
@@ -224,12 +262,40 @@ static uint32_t lt2_flags(const struct xgpu_stream_lt_light *light)
 		flags |= LT2_LIGHT_MODELS_ONLY;
 	if (light->flags & XGPU_LT_LIGHT_REAL_SKY)
 		flags |= LT2_LIGHT_SKY;
+	/* (a light the lightmap holds: a fixture's light the tool baked, lit
+	live (dynamic_lights.c's baked lights, their ids' source FIXTURE), or a
+	glow standing where the lightmap lights (BAKED). Where lt2's still light
+	is anchored to the lightmap it is in it already: lt/lt2_direct.comp
+	leaves it out there, and lights the rest, objects among them, with it) */
+	if ((light->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_FIXTURE || (light->flags & XGPU_LT_LIGHT_BAKED))
+		flags |= LT2_LIGHT_LIGHTMAP;
+	if (light->flags & XGPU_LT_LIGHT_GLOWING_EMITTER)
+		flags |= LT2_LIGHT_GLOWING;
+	if (light->flags & XGPU_LT_LIGHT_HEADLIGHT)
+		flags |= LT2_LIGHT_HEADLIGHT;
 	return flags;
 }
 
+/* the scale that takes a record's power back to the colour the game draws it
+with (texel 7's z): a point's or spot's power is that colour's, c^2.2, by its
+power_scale (lt_lights_build.c's lt_power_scale: r^2 J / w, a spot's by its
+cone's ratio), so 1 over it. None (0) where the power is not the drawn
+colour's: a panel's (its radiance), a fixture's (its tag's radiosity
+intensity), a sun's */
+static float lt2_classic_scale(const struct xgpu_stream_lt_light *light)
+{
+	if ((light->kind != XGPU_LT_LIGHT_POINT && light->kind != XGPU_LT_LIGHT_SPOT) ||
+		(light->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_FIXTURE || !(light->power_scale > 0.0f) ||
+		!(light->power_scale < 1.0e30f))
+		return 0.0f;
+	return 1.0f / light->power_scale;
+}
+
 /* a point, spot or panel record's texels (gel: its gel cube's entry plus 1,
-0 none); as lt_table's row */
-static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, uint32_t extra, float t[8][4])
+0 none; cookie_width: the flashlight's cookie's half width, the dynamic
+lights' cells', 0 none); as lt_table's row */
+static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, float cookie_width, uint32_t extra,
+	float t[8][4])
 {
 	int shape = light->kind == XGPU_LT_LIGHT_SPOT ? LT2_SHAPE_SPOT : light->kind == XGPU_LT_LIGHT_PANEL ?
 		LT2_SHAPE_PANEL : LT2_SHAPE_POINT;
@@ -240,11 +306,16 @@ static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, u
 		gel_code = (float)gel;
 		gel_width = light->gel_width;
 	}
-	else if (light->gel_slot >= 0 && light->gel_slot < XGPU_LT_GEL_TEXTURE && light->gel_width > 0.0f)
+	else if (((light->gel_slot >= 0 && light->gel_slot < XGPU_LT_GEL_TEXTURE) ||
+		(light->flags & XGPU_LT_LIGHT_FLASHLIGHT)) && (light->gel_width > 0.0f || cookie_width > 0.0f))
 	{
-		/* (the flashlight table's slot: the one cookie, di.glsl's t5.y >= 0) */
+		/* (the flashlight table's slot, or a flashlight whose gel cube is not
+		there: the one cookie, di.glsl's t5.y >= 0,
+		as wide as the cells' cookie is made (d3d8_device.c's
+		halo_dynamic_lights_gel): the list's records carry no width, so the
+		cookie went unread and the flashlight lit without its gel's rings) */
 		gel_code = -1.0f;
-		gel_width = light->gel_width;
+		gel_width = light->gel_width > 0.0f ? light->gel_width : cookie_width;
 	}
 	memset(t, 0, sizeof(float) * 8 * 4);
 	lt2_set(t[0], light->emitter[0], light->emitter[1], light->emitter[2], light->range > 0.0f ? light->range : 0.0f);
@@ -258,7 +329,8 @@ static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, u
 		(float)(light->owner ? light->owner : (light->object & 0xFFFFu) + 1u) : 0.0f);
 	lt2_set(t[6], light->position[0], light->position[1], light->position[2], (float)light->owner);
 	lt2_set(t[7], light->object != 0xffffffffu ? (float)((light->object & 0xFFFFu) + 1u) : 0.0f,
-		(float)((light->id[0] ^ light->id[1] * 0x9e3779b9u) & 0xFFFFFu), 0.0f, 0.0f);
+		(float)((light->id[0] ^ light->id[1] * 0x9e3779b9u) & 0xFFFFFu), lt2_classic_scale(light),
+		lt2_classic_scale(light) > 0.0f && light->spot_specular_radius > 0.0f ? light->spot_specular_radius : 0.0f);
 }
 
 /* a block row without a record: its position and 1 / radius, colour (w a
@@ -287,7 +359,8 @@ static void lt2_from_block(const float position[4], const float color[4], const 
 		lt2_bits_float(LT2_LIGHT_BLOCK_ONLY));
 	lt2_set(t[5], lx, ly, lz, 0.0f);
 	lt2_set(t[6], position[0], position[1], position[2], 0.0f);
-	lt2_set(t[7], 0.0f, (float)(0x80000u | (unsigned)row), 0.0f, 0.0f);
+	/* (its colour the game's as drawn: a point's or spot's power is it, -1) */
+	lt2_set(t[7], 0.0f, (float)(0x80000u | (unsigned)row), shape == LT2_SHAPE_PANEL ? 0.0f : -1.0f, 0.0f);
 }
 
 /* the list's record of the block's light at position (its 1 / radius in w):
@@ -346,6 +419,26 @@ static float lt2_reach(const float t[8][4])
 	return (range > 0.0f && range <= LT2_RANGE_MOST ? range : LT2_RANGE_MOST) + (t[3][0] > 0.0f ? t[3][0] : 0.0f);
 }
 
+/* the emitter's point nearest p: a line's on its segment (its middle +-
+t[3][2] along t[2]), any other light's its middle (lt/lt2_lights.glsl's
+lt2_light_nearest) */
+static void lt2_nearest(const float t[8][4], const float p[3], float out[3])
+{
+	float along = 0.0f, h = t[3][2];
+	int axis;
+
+	if ((int)t[2][3] != LT2_SHAPE_LINE)
+	{
+		memcpy(out, t[0], 3 * sizeof(float));
+		return;
+	}
+	for (axis = 0; axis < 3; axis++)
+		along += (p[axis] - t[0][axis]) * t[2][axis];
+	along = along < -h ? -h : along > h ? h : along;
+	for (axis = 0; axis < 3; axis++)
+		out[axis] = t[0][axis] + along * t[2][axis];
+}
+
 /* whether a light can reach the cell c, and its strength at the cell's box */
 static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 {
@@ -353,16 +446,26 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 	int axis, shape = (int)t[2][3];
 	float floor2 = t[3][0] * t[3][0];
 
+	float q[3], b[3];
+	int turn;
+
 	for (axis = 0; axis < 3; axis++)
 	{
-		float p = t[0][axis], nearest;
-
 		low[axis] = (float)c[axis] * LT2_CELL - LT2_CELL_MARGIN;
 		high[axis] = (float)(c[axis] + 1) * LT2_CELL + LT2_CELL_MARGIN;
 		middle[axis] = 0.5f * (low[axis] + high[axis]);
-		nearest = p < low[axis] ? low[axis] : p > high[axis] ? high[axis] : p;
-		d2 += (p - nearest) * (p - nearest);
 	}
+	/* (from the emitter, a line's segment or a middle, to the box: their
+	nearest points by turns, as lt/lt2_lights.glsl's lt2_light_box_d2) */
+	memcpy(b, middle, sizeof(b));
+	for (turn = 0; turn < 4; turn++)
+	{
+		lt2_nearest(t, b, q);
+		for (axis = 0; axis < 3; axis++)
+			b[axis] = q[axis] < low[axis] ? low[axis] : q[axis] > high[axis] ? high[axis] : q[axis];
+	}
+	for (axis = 0; axis < 3; axis++)
+		d2 += (q[axis] - b[axis]) * (q[axis] - b[axis]);
 	if (d2 >= r * r)
 		return 0;
 	cell_radius = 0.5f * sqrtf(3.0f) * (LT2_CELL + 2.0f * LT2_CELL_MARGIN);
@@ -371,7 +474,9 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 	flashlight's cone from its gel's origin too: the view's flashlight lights
 	the weapon in hand from behind the eye, lt2_lights.glsl's
 	lt2_light_centre, and the weapon is partly behind its lamp) */
-	if (shape == LT2_SHAPE_SPOT || shape == LT2_SHAPE_PANEL)
+	/* (a spot with a gel: the gel's pyramid alone, below, as the game draws it
+	on the structure, its gel the shape and no cone, lt/lt2_direct_classic.glsl) */
+	if ((shape == LT2_SHAPE_SPOT && !(t[3][2] > 0.0f && t[3][1] != 0.0f)) || shape == LT2_SHAPE_PANEL)
 	{
 		float cosine = shape == LT2_SHAPE_SPOT && t[1][3] > 0.0f ? t[1][3] : 0.0f;
 		uint32_t flags;
@@ -403,16 +508,19 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 static int lt2_box(const float t[8][4], int box[2][3])
 {
 	float r = lt2_reach(t) + LT2_CELL_MARGIN;
-	int axis;
+	int axis, line = (int)t[2][3] == LT2_SHAPE_LINE;
 
 	if ((int)t[2][3] == LT2_SHAPE_SUN)
 		return 0;
 	for (axis = 0; axis < 3; axis++)
 	{
-		if (!(t[0][axis] == t[0][axis]))
+		/* (a line's: its segment's ends' box, grown by its reach) */
+		float along = line ? fabsf(t[2][axis]) * t[3][2] : 0.0f;
+
+		if (!(t[0][axis] == t[0][axis]) || !(along == along))
 			return 0;
-		box[0][axis] = lt2_cell_of(t[0][axis] - r, axis);
-		box[1][axis] = lt2_cell_of(t[0][axis] + r, axis);
+		box[0][axis] = lt2_cell_of(t[0][axis] - along - r, axis);
+		box[1][axis] = lt2_cell_of(t[0][axis] + along + r, axis);
 	}
 	return 1;
 }
@@ -431,53 +539,169 @@ static void lt2_dirty(struct lt2_lights *lights, int row, int low, int high)
 		lights->dirty[row][1] = (uint16_t)high;
 }
 
-/* the cell c's list made again from every light */
-static void lt2_cell_make(struct lt2_lights *lights, const int c[3])
-{
-	int slots[LT2_LIGHTS_MOST], count = 0, slot, k, row, texel;
-	float strengths[LT2_LIGHTS_MOST];
-	uint32_t entry[LT2_CELL_TEXELS][4], key = lt2_key(c), *at = lt2_entry(lights, c, &row, &texel);
-	unsigned char *bytes = (unsigned char *)entry;
+/* ---------- the cells' lists (the lists' buffer: rooms of a power of two
+times LT2_LIST_LEAST words, by their class) */
 
-	for (slot = 0; slot < lights->top; slot++)
+static int lt2_list_class(uint32_t count)
+{
+	int class = 0;
+
+	while ((LT2_LIST_LEAST << class) < count)
+		class++;
+	return class;
+}
+
+static void lt2_list_dirty(struct lt2_lights *lights, uint32_t first, uint32_t count)
+{
+	uint32_t page;
+
+	for (page = first / LT2_LIST_PAGE; count && page <= (first + count - 1u) / LT2_LIST_PAGE; page++)
+		lights->list_dirty[page] = 1;
+}
+
+/* a room of class's words let go of (reused by the next list of its class) */
+static void lt2_list_free(struct lt2_lights *lights, uint32_t first, uint32_t room)
+{
+	int class = lt2_list_class(room);
+
+	if (!room || class >= 32)
+		return;
+	lights->lists_used -= room;
+	if (!lt2_grow((void **)&lights->free[class], &lights->free_capacity[class], lights->free_count[class] + 1,
+		sizeof(uint32_t), 64))
+		return;
+	lights->free[class][lights->free_count[class]++] = first;
+}
+
+/* a room for count words: its first word (and its room's size), the buffer
+grown where it is full; 0xffffffff none (no memory) */
+static uint32_t lt2_list_take(struct lt2_lights *lights, uint32_t count, uint32_t *room)
+{
+	int class = lt2_list_class(count);
+	uint32_t size = LT2_LIST_LEAST << class, first;
+
+	*room = size;
+	if (lights->free_count[class] > 0)
 	{
-		const struct lt2_lights_slot *s = &lights->slots[slot];
+		lights->lists_used += size;
+		return lights->free[class][--lights->free_count[class]];
+	}
+	if (lights->lists_top + size > lights->lists_capacity)
+	{
+		uint32_t grown = lights->lists_capacity ? lights->lists_capacity : LT2_LISTS_FIRST;
+		uint32_t *words;
+		unsigned char *dirty;
+
+		while (lights->lists_top + size > grown)
+			grown *= 2u;
+		words = realloc(lights->lists, (size_t)grown * sizeof(uint32_t));
+		if (!words)
+			return 0xffffffffu;
+		lights->lists = words;
+		dirty = realloc(lights->list_dirty, grown / LT2_LIST_PAGE);
+		if (!dirty)
+			return 0xffffffffu;
+		lights->list_dirty = dirty;
+		memset(words + lights->lists_capacity, 0, (size_t)(grown - lights->lists_capacity) * sizeof(uint32_t));
+		memset(dirty + lights->lists_capacity / LT2_LIST_PAGE, 0, (grown - lights->lists_capacity) / LT2_LIST_PAGE);
+		lights->lists_capacity = grown;
+		lights->lists_grown = 1;
+	}
+	first = lights->lists_top;
+	lights->lists_top += size;
+	lights->lists_used += size;
+	return first;
+}
+
+/* a cell's candidates, strongest first, the lower slot first between equals
+(the same order from frame to frame) */
+static const float *lt2_sort_strengths;
+
+static int lt2_strength_order(const void *a, const void *b)
+{
+	int x = *(const int *)a, y = *(const int *)b;
+	float sx = lt2_sort_strengths[x], sy = lt2_sort_strengths[y];
+
+	if (sx != sy)
+		return sx > sy ? -1 : 1;
+	return x < y ? -1 : x > y;
+}
+
+/* the cell c's list made again from the lights whose boxes meet its box of
+cells (candidates: count slots): every light that reaches it, strongest
+first */
+static void lt2_cell_make(struct lt2_lights *lights, const int c[3], const int *candidates, int candidate_count)
+{
+	int count = 0, slot, k, row, texel, index;
+	uint32_t entry[4], key = lt2_key(c), *at = lt2_entry(lights, c, &row, &texel), first, room;
+
+	for (index = 0; index < candidate_count; index++)
+	{
+		const struct lt2_lights_slot *s = &lights->slots[slot = candidates[index]];
 		float strength;
 
 		if (!s->used || !s->boxed || c[0] < s->box[0][0] || c[0] > s->box[1][0] || c[1] < s->box[0][1] ||
 			c[1] > s->box[1][1] || c[2] < s->box[0][2] || c[2] > s->box[1][2] ||
-			!lt2_reaches((const float (*)[4])lights->rows[LT2_LIGHT_ROW_CHANGING + slot], c, &strength))
+			!lt2_reaches((const float (*)[4])lights->rows[lights->changing_row + slot], c, &strength))
 			continue;
-		/* (strongest first: an insertion) */
-		for (k = count; k > 0 && strengths[k - 1] < strength; k--)
-		{
-			strengths[k] = strengths[k - 1];
-			slots[k] = slots[k - 1];
-		}
-		strengths[k] = strength;
-		slots[k] = slot;
-		count++;
+		lights->cell_strengths[slot] = strength;
+		lights->cell_slots[count++] = slot;
 	}
 	lights->cells_made++;
-	if (count > LT2_CELL_CAP)
+	if (count > 1)
 	{
-		lights->cells_over++;
-		count = LT2_CELL_CAP;
+		lt2_sort_strengths = lights->cell_strengths;
+		qsort(lights->cell_slots, (size_t)count, sizeof(int), lt2_strength_order);
 	}
 	if (count > lights->longest)
 		lights->longest = count;
 	memset(entry, 0, sizeof(entry));
-	if (count)
+	if (!count)
 	{
-		entry[0][0] = key;
-		entry[0][1] = (uint32_t)count;
-		for (k = 0; k < count; k++)
-			bytes[8 + k] = (unsigned char)slots[k];
-	}
-	else if (at[0] != key)
 		/* (none, and the entry another cell's (the window's last) or none:
-		it reads as none for this cell as it is) */
+		it reads as none for this cell as it is; this cell's: its room let
+		go of) */
+		if (at[0] != key)
+			return;
+		lt2_list_free(lights, at[2], at[3]);
+		memcpy(at, entry, sizeof(entry));
+		lt2_dirty(lights, row, texel, texel + LT2_CELL_TEXELS);
 		return;
+	}
+	/* (its room: its own where the list fits it and fills a quarter of it,
+	else a room of its size; another cell's (the window's last) let go of) */
+	first = at[2];
+	room = at[3];
+	if (at[0] && room && (at[0] != key || (uint32_t)count > room ||
+		(room > LT2_LIST_LEAST && (uint32_t)count * 4u <= room)))
+	{
+		lt2_list_free(lights, first, room);
+		room = 0;
+	}
+	if (!at[0] || !room)
+	{
+		first = lt2_list_take(lights, (uint32_t)count, &room);
+		if (first == 0xffffffffu)
+		{
+			/* (no memory: none listed, the entry none) */
+			memcpy(at, entry, sizeof(entry));
+			lt2_dirty(lights, row, texel, texel + LT2_CELL_TEXELS);
+			return;
+		}
+	}
+	entry[0] = key;
+	entry[1] = (uint32_t)count;
+	entry[2] = first;
+	entry[3] = room;
+	for (k = 0; k < count; k++)
+		if (lights->lists[first + (uint32_t)k] != (uint32_t)lights->cell_slots[k])
+			break;
+	if (k < count)
+	{
+		for (; k < count; k++)
+			lights->lists[first + (uint32_t)k] = (uint32_t)lights->cell_slots[k];
+		lt2_list_dirty(lights, first, (uint32_t)count);
+	}
 	if (!memcmp(at, entry, sizeof(entry)))
 		return;
 	memcpy(at, entry, sizeof(entry));
@@ -487,7 +711,7 @@ static void lt2_cell_make(struct lt2_lights *lights, const int c[3])
 /* the cells of a box of cells in the window made again (each once a frame) */
 static void lt2_cells_make(struct lt2_lights *lights, const int box[2][3])
 {
-	int c[3], low[3], high[3], axis;
+	int c[3], low[3], high[3], axis, slot, candidates = 0;
 	const int size[3] = { LT2_GRID_X, LT2_GRID_Y, LT2_GRID_Z };
 
 	for (axis = 0; axis < 3; axis++)
@@ -497,6 +721,15 @@ static void lt2_cells_make(struct lt2_lights *lights, const int box[2][3])
 			lights->origin[axis] + size[axis] - 1;
 		if (low[axis] > high[axis])
 			return;
+	}
+	/* (the lights whose boxes meet this one: each cell's candidates) */
+	for (slot = 0; slot < lights->top; slot++)
+	{
+		const struct lt2_lights_slot *s = &lights->slots[slot];
+
+		if (s->used && s->boxed && s->box[0][0] <= high[0] && s->box[1][0] >= low[0] && s->box[0][1] <= high[1] &&
+			s->box[1][1] >= low[1] && s->box[0][2] <= high[2] && s->box[1][2] >= low[2])
+			lights->box_slots[candidates++] = slot;
 	}
 	for (c[2] = low[2]; c[2] <= high[2]; c[2]++)
 		for (c[1] = low[1]; c[1] <= high[1]; c[1]++)
@@ -508,7 +741,7 @@ static void lt2_cells_make(struct lt2_lights *lights, const int box[2][3])
 				if (lights->stamps[index] == lights->serial)
 					continue;
 				lights->stamps[index] = lights->serial;
-				lt2_cell_make(lights, c);
+				lt2_cell_make(lights, c, lights->box_slots, candidates);
 			}
 }
 
@@ -536,6 +769,7 @@ static void lt2_window_clear(struct lt2_lights *lights)
 				inside &= c[axis] >= lights->origin[axis] && c[axis] < lights->origin[axis] + size[axis];
 			if (inside)
 				continue;
+			lt2_list_free(lights, entry[2], entry[3]);
 			memset(entry, 0, LT2_CELL_TEXELS * 16);
 			lt2_dirty(lights, row, texel, texel + LT2_CELL_TEXELS);
 		}
@@ -572,16 +806,114 @@ void lt2_lights_forget(struct lt2_lights *lights)
 {
 	while (lights->still_count > 0)
 		lt2_still_remove(lights, lights->still_count - 1);
-	memset(lights->demoted, 0, sizeof(lights->demoted));
+	if (lights->demoted)
+		memset(lights->demoted, 0, sizeof(lights->demoted[0]) * (size_t)lights->demoted_capacity);
 	lights->demoted_count = 0;
 }
 
-/* the list's still records into the set, its demoted ones out of it (once a
-list) */
+/* room for count still lights: their ids' and rows' (the changing lights'
+rows moved up after the still lights' new room, their slots kept): FALSE
+where it cannot be */
+static int lt2_still_room(struct lt2_lights *lights, int count)
+{
+	int capacity = lights->still_capacity ? lights->still_capacity : LT2_LIGHTS_STILL_FIRST, ids = lights->still_capacity;
+	int rows = lights->rows_capacity, changing;
+
+	if (count <= lights->still_capacity && lights->still_ids)
+		return 1;
+	while (capacity < count)
+		capacity *= 2;
+	if (!lt2_grow((void **)&lights->still_ids, &ids, capacity, sizeof(lights->still_ids[0]), capacity))
+		return 0;
+	changing = LT2_LIGHT_ROW_STILL + capacity;
+	if (!lt2_grow((void **)&lights->rows, &rows, changing + lights->slot_capacity, sizeof(lights->rows[0]),
+		changing + LT2_LIGHTS_FIRST))
+		return 0;
+	lights->rows_capacity = rows;
+	if (lights->changing_row && lights->slot_capacity)
+	{
+		memmove(lights->rows[changing], lights->rows[lights->changing_row],
+			sizeof(lights->rows[0]) * (size_t)lights->slot_capacity);
+		memset(lights->rows[LT2_LIGHT_ROW_STILL + lights->still_capacity], 0,
+			sizeof(lights->rows[0]) * (size_t)(changing - LT2_LIGHT_ROW_STILL - lights->still_capacity));
+	}
+	lights->still_capacity = capacity;
+	lights->changing_row = changing;
+	return 1;
+}
+
+/* whether a light is a fixture's the lightmap holds: dynamic_lights.c's baked
+lights (their ids' source FIXTURE), lit live at their light tags' radiosity,
+the lightmap tool's, which never changes. The bake's still set takes them
+whatever the game classed them (a light fixture a script or a device group
+could reach is not classed still, nor a fixture's light datum a function
+drives, though the light lit from it is its tag's radiosity): the anchor
+holds the bake's light in a ratio to the lightmap's (lt/lt2_still.glsl), and
+a bake without the lightmap's fixtures shaped their light by the lamps'
+alone. d20's and a50's ceiling spots (110 in view of d20's BSP 3, none still)
+lit the floor under them at the lightmap's 0.45 while the bake there held the
+grated circuits' 0.016, 4.8 stops under it, and the floor drew the circuits'
+crease along a triangle's edge as a dark line. They stay changing lights too:
+lane F lights the objects with them, and where the still light is not
+anchored, the structure (lt/lt2_direct.comp: held), so the probes leave them
+out (lt/lt2_probes_fill.comp). One seen to change place or power is let go
+of for the map, as a demoted one is */
+static int lt2_lightmap_fixture(const struct xgpu_stream_lt_light *light)
+{
+	return (light->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_FIXTURE && !(light->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
+}
+
+/* a still light (a record of the BSP's still set, or of the list where the
+stream sends no set) into the set where it is not, not demoted, there is
+room and its gel is there (a gel not found yet: the light waits for it,
+never baked without it, and the bake waits for the light) */
+static void lt2_still_add(struct lt2_lights *lights, const struct lt2_lights_input *input,
+	const struct xgpu_stream_lt_light *light)
+{
+	float t[8][4];
+	int gel;
+
+	if ((light->flags & XGPU_LT_LIGHT_UNSTABLE_ID) || lt2_demoted(lights, light->id) ||
+		lt2_still_find(lights, light->id) >= 0 || !lt2_still_room(lights, lights->still_count + 1))
+		return;
+	gel = light->gel_slot >= XGPU_LT_GEL_TEXTURE ?
+		lt2_gel(lights, input, (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)) : 0;
+	if (gel < 0)
+	{
+		if (input->gel_found && !input->gel_found(input->context, (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)))
+			lights->still_waiting++;
+		return;
+	}
+	lt2_from_record(light, gel, input->cookie_width, LT2_LIGHT_STILL, t);
+	memcpy(lights->rows[LT2_LIGHT_ROW_STILL + lights->still_count], t, sizeof(t));
+	memcpy(lights->still_ids[lights->still_count], light->id, sizeof(light->id));
+	lights->still_count++;
+	lt2_changed_light(lights, (const float (*)[4])t);
+}
+
+/* whether a record is one the still set takes: a point, spot or panel the
+game classed still, or a fixture's light the lightmap holds
+(lt2_lightmap_fixture) */
+static int lt2_still_kind(const struct xgpu_stream_lt_light *light, uint32_t bits, int from_set)
+{
+	if (light->kind != XGPU_LT_LIGHT_POINT && light->kind != XGPU_LT_LIGHT_SPOT && light->kind != XGPU_LT_LIGHT_PANEL)
+		return 0;
+	return (from_set ? (light->flags & XGPU_LT_LIGHT_STILL) != 0 : (bits & SCENE_LIGHT_STILL) != 0) ||
+		lt2_lightmap_fixture(light);
+}
+
+/* the still set (once a list): the BSP's still lights, every one whatever is
+in view (input->still_set: lt_lights.c's still survey), so that the set, and
+the bake's key, are the BSP's from its load, not what the player has looked
+at (lights first seen began a bake under way again, or baked their boxes
+again in play); a light of the list seen to change (demoted, a fixture's
+power or place) out of it for the map. A stream that sends no set (a
+recording made before it): the list's still records, as they are drawn */
 static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_input *input)
 {
 	int index, fresh = input->listed > 0, forget = input->emitters_new;
 
+	lights->still_waiting = 0;
 	if (!input->bits)
 		return;
 	/* (a map let go of: the list after it compared with none, every light
@@ -598,6 +930,7 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 	}
 	if (forget || (fresh && input->cut && lights->list_seen))
 		lt2_lights_forget(lights);
+	/* (the list's lights seen to change: out of the set) */
 	for (index = 0; index < input->listed; index++)
 	{
 		const struct xgpu_stream_lt_light *light = &input->list[index];
@@ -607,40 +940,126 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 		if (light->kind != XGPU_LT_LIGHT_POINT && light->kind != XGPU_LT_LIGHT_SPOT &&
 			light->kind != XGPU_LT_LIGHT_PANEL)
 			continue;
-		if (bits & SCENE_LIGHT_DEMOTED)
+		if ((bits & SCENE_LIGHT_DEMOTED) ||
+			(!(bits & SCENE_LIGHT_STILL) && lt2_lightmap_fixture(light) && (bits & (SCENE_LIGHT_POWER | SCENE_LIGHT_PLACE))))
 		{
 			lt2_demote(lights, light->id);
 			at = lt2_still_find(lights, light->id);
 			if (at >= 0)
 				lt2_still_remove(lights, at);
-			continue;
 		}
-		if (!(bits & SCENE_LIGHT_STILL) || (light->flags & XGPU_LT_LIGHT_UNSTABLE_ID) ||
-			lt2_still_find(lights, light->id) >= 0 || lights->still_count >= LT2_LIGHTS_STILL_MOST)
-			continue;
+	}
+	if (!input->still_set_sent)
+	{
+		for (index = 0; index < input->listed; index++)
 		{
-			float t[8][4];
-			int gel = light->gel_slot >= XGPU_LT_GEL_TEXTURE ?
-				lt2_gel(lights, input, (uint32_t)(light->gel_slot - XGPU_LT_GEL_TEXTURE)) : 0;
-
-			/* (a gel not found yet: the light waits for it, never baked
-			without it) */
-			if (gel < 0)
-				continue;
-			lt2_from_record(light, gel, LT2_LIGHT_STILL, t);
-			memcpy(lights->rows[LT2_LIGHT_ROW_STILL + lights->still_count], t, sizeof(t));
-			memcpy(lights->still_ids[lights->still_count], light->id, sizeof(light->id));
-			lights->still_count++;
-			lt2_changed_light(lights, (const float (*)[4])t);
+			if (lt2_still_kind(&input->list[index], input->bits[index], 0))
+				lt2_still_add(lights, input, &input->list[index]);
 		}
+		return;
+	}
+	/* (the BSP's set not whole yet: the bake waits for it) */
+	if (!input->still_set)
+	{
+		lights->still_waiting++;
+		return;
+	}
+	/* (another set: a new BSP's, or one whose objects a script made or took
+	away in play (d20's BSP 3 takes 12 ceiling lights away as its play
+	begins, after the loading screen lets go): what is not in it let go of,
+	its boxes the bake's to make again; what came taken below) */
+	if (input->still_set_version != lights->still_set_version)
+	{
+		lights->still_set_version = input->still_set_version;
+		for (index = lights->still_count - 1; index >= 0; index--)
+		{
+			int other;
+
+			for (other = 0; other < input->still_set_count; other++)
+			{
+				if (input->still_set[other].id[0] == lights->still_ids[index][0] &&
+					input->still_set[other].id[1] == lights->still_ids[index][1])
+					break;
+			}
+			if (other == input->still_set_count)
+				lt2_still_remove(lights, index);
+		}
+	}
+	for (index = 0; index < input->still_set_count; index++)
+	{
+		if (lt2_still_kind(&input->still_set[index], 0u, 1))
+			lt2_still_add(lights, input, &input->still_set[index]);
 	}
 }
 
 /* ---------- the frame */
 
+void lt2_lights_free(struct lt2_lights *lights)
+{
+	int class;
+
+	free(lights->rows);
+	free(lights->still_ids);
+	free(lights->demoted);
+	free(lights->slots);
+	free(lights->lists);
+	free(lights->list_dirty);
+	for (class = 0; class < 32; class++)
+		free(lights->free[class]);
+	free(lights->frame);
+	free(lights->gone);
+	free(lights->box_slots);
+	free(lights->regions);
+	free(lights->cell_slots);
+	free(lights->cell_strengths);
+	free(lights->taken);
+	free(lights->lamp_owners);
+	free(lights->lamp_meshes);
+	free(lights->lamp_groups);
+	free(lights->lamp_rank);
+	free(lights->lamp_chosen);
+	memset(lights, 0, sizeof(*lights));
+}
+
+/* the slots' room (and the rows', the work space's by slot) for slots
+lights: FALSE where it cannot be */
+static int lt2_slots_room(struct lt2_lights *lights, int slots)
+{
+	int capacity = lights->slot_capacity, rows = lights->rows_capacity, k;
+
+	if (slots <= capacity && lights->rows)
+		return 1;
+	if (!lt2_grow((void **)&lights->slots, &capacity, slots, sizeof(lights->slots[0]), LT2_LIGHTS_FIRST))
+		return 0;
+	/* (each slot's own room in the per-slot arrays: their capacity the slots') */
+	k = lights->slot_capacity;
+	if (!lt2_grow((void **)&lights->cell_slots, &k, capacity, sizeof(int), LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow((void **)&lights->cell_strengths, &k, capacity, sizeof(float), LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow((void **)&lights->taken, &k, capacity, 1, LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow((void **)&lights->gone, &k, capacity, sizeof(int), LT2_LIGHTS_FIRST))
+		return 0;
+	k = lights->slot_capacity;
+	if (!lt2_grow((void **)&lights->box_slots, &k, capacity, sizeof(int), LT2_LIGHTS_FIRST))
+		return 0;
+	if (!lt2_grow((void **)&lights->rows, &rows, lights->changing_row + capacity, sizeof(lights->rows[0]),
+		lights->changing_row + LT2_LIGHTS_FIRST))
+		return 0;
+	lights->slot_capacity = capacity;
+	lights->rows_capacity = rows;
+	return 1;
+}
+
 void lt2_lights_reset(struct lt2_lights *lights)
 {
-	memset(lights, 0, sizeof(*lights));
+	lt2_lights_free(lights);
+	lt2_still_room(lights, LT2_LIGHTS_STILL_FIRST);
+	lt2_slots_room(lights, LT2_LIGHTS_FIRST);
 	lights->all_dirty = 1;
 }
 
@@ -659,7 +1078,9 @@ static void lt2_suns(struct lt2_lights *lights, const struct lt2_lights_input *i
 		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT) ||
 			lt2_sky_stand_in(light))
 			continue;
-		lt2_set(t[0], light->forward[0], light->forward[1], light->forward[2], 0.0f);
+		/* (w its rays' reach, the tag's: lt/lt2_lights.glsl's lt2_sun_reach) */
+		lt2_set(t[0], light->forward[0], light->forward[1], light->forward[2],
+			light->range > 0.0f && light->range < 1.0e6f ? light->range : 0.0f);
 		lt2_set(t[1], light->power[0], light->power[1], light->power[2], cosf(0.5f * light->angular_diameter));
 		lt2_set(t[2], light->forward[0], light->forward[1], light->forward[2], (float)LT2_SHAPE_SUN);
 		lt2_set(t[3], light->angular_diameter, 0.0f, 0.0f, -1.0f);
@@ -698,7 +1119,7 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 {
 	int row, count = 0;
 
-	for (row = 0; row < input->rows && count < LT2_LIGHTS_MOST; row++)
+	for (row = 0; row < input->rows; row++)
 	{
 		const float *position = input->position[row], *color = input->color[row];
 		struct lt2_frame_light *light = &out[count];
@@ -713,16 +1134,42 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 			const struct xgpu_stream_lt_light *r = &input->list[record];
 			int gel = 0;
 
-			/* (still: the bake's) */
-			if (input->bits && (input->bits[record] & SCENE_LIGHT_STILL))
+			/* (still: the bake's, where its still set has it; one it has not,
+			whose gel is not there yet or past the set's room, lit as a
+			changing light meanwhile) */
+			if (input->bits && (input->bits[record] & SCENE_LIGHT_STILL) && lt2_still_find(lights, r->id) >= 0)
 				continue;
 			if (r->gel_slot >= XGPU_LT_GEL_TEXTURE)
 				gel = lt2_gel(lights, input, (uint32_t)(r->gel_slot - XGPU_LT_GEL_TEXTURE));
+			/* (the flashlight's gel cube not there yet: its cookie meanwhile) */
+			if (gel < 0 && (r->flags & XGPU_LT_LIGHT_FLASHLIGHT))
+				gel = 0;
 			if (gel < 0)
 				continue;
-			lt2_from_record(r, gel, 0u, light->t);
+			lt2_from_record(r, gel, input->cookie_width, 0u, light->t);
 			light->identified = !(r->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
 			memcpy(light->id, r->id, sizeof(light->id));
+			/* (a vehicle's headlight's other lamps: its copies in the list,
+			the game's one row its first lamp's (lt_lights_build.c's), each a
+			changing light of its own, through the same gel) */
+			if (r->flags & XGPU_LT_LIGHT_HEADLIGHT)
+			{
+				int other;
+
+				for (other = 0; other < input->listed; other++)
+				{
+					const struct xgpu_stream_lt_light *c = &input->list[other];
+
+					if (other == record || !(c->flags & XGPU_LT_LIGHT_HEADLIGHT) || c->id[0] != r->id[0] ||
+						(c->id[1] >> 24) != XGPU_LT_LIGHT_SOURCE_COPY)
+						continue;
+					light->slot = -1;
+					light = &out[++count];
+					lt2_from_record(c, gel, input->cookie_width, 0u, light->t);
+					light->identified = !(c->flags & XGPU_LT_LIGHT_UNSTABLE_ID);
+					memcpy(light->id, c->id, sizeof(light->id));
+				}
+			}
 		}
 		else
 		{
@@ -738,6 +1185,42 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 	return count;
 }
 
+/* whether a sphere (middle, radius) reaches into the view's pyramid: on the
+inner side of each of its four side planes (each through the eye and two
+of its corners, middle +- right +- down) and of the eye's plane, by less
+than its radius */
+static int lt2_sphere_in_view(const struct lt2_lights_input *input, const float middle[3], float radius)
+{
+	const float *m = input->view[0], *r = input->view[1], *d = input->view[2];
+	float w[3], corners[4][3];
+	int side, k;
+
+	for (k = 0; k < 3; k++)
+	{
+		w[k] = middle[k] - input->camera[k];
+		corners[0][k] = m[k] + r[k] + d[k];
+		corners[1][k] = m[k] - r[k] + d[k];
+		corners[2][k] = m[k] - r[k] - d[k];
+		corners[3][k] = m[k] + r[k] - d[k];
+	}
+	if (w[0] * m[0] + w[1] * m[1] + w[2] * m[2] < -radius * sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]))
+		return 0;
+	for (side = 0; side < 4; side++)
+	{
+		const float *a = corners[side], *b = corners[(side + 1) & 3];
+		float n[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+		float length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), facing;
+
+		if (!(length > 0.0f))
+			continue;
+		/* (its inner side the view's middle's) */
+		facing = n[0] * m[0] + n[1] * m[1] + n[2] * m[2] < 0.0f ? -1.0f : 1.0f;
+		if (facing * (n[0] * w[0] + n[1] * w[1] + n[2] * w[2]) / length < -radius)
+			return 0;
+	}
+	return 1;
+}
+
 /* the objects' glows as changing lights (the needler's crystals, plasma, a
 glowing weapon dropped): each object's self-illuminated triangles one point
 light at their light's middle, its disk of their whole area, its owner the
@@ -746,42 +1229,188 @@ light is inside it, as a projectile's is). Its power from the triangles'
 own: a triangle of radiance L and area A sends L A cos into its hemisphere,
 L A / 4 over the whole sphere (L A / 2 glowing both ways), so in lt2's units
 (E / pi = P / d^2) P = sum L A k / pi, k a quarter or a half. Its reach where
-its light falls under the display's least step (LT2_LAMP_LEAST). The
-strongest LT2_LAMP_LIGHTS at the eye (P over the larger of its distance's
-square and its disk's) taken; the count added to out */
-static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_light *out, int room)
+its light falls under LT2_LAMP_LEAST, its range window's end. The
+glows all taken, none cut by a count (the eight strongest were, and a
+Jackal's shield's light went off and on as it lost and won the last place:
+the a50 playtest, 2026-12-06), the strongest at the eye first (P over the larger of its distance's
+square and its disk's) taken; the count added to out. A lamp on no object
+(owner 0: a glowing particle's sprite, a particle system's, a contrail's,
+lt_lights.c's lt_gather_particle_lamps and the rest) is no object's glow
+and makes no light here: grouped by their owner, every such lamp in view
+made one light at their middle, its disk the size of all of them (a30's
+waterfall spray and the fight's plasma, some 800 to 2000 square units), in
+the air where nothing glows, its middle drifting as particles came and
+went, the trees' shadows it cast sweeping over the cliffs until the
+particles settled */
+struct lt2_lamp_group
 {
-	struct
-	{
-		uint32_t owner;
-		float power[3], middle[3], weight, area;
-	} groups[64];
-	float rank[64];
-	int count = 0, index, k, taken = 0, chosen[LT2_LAMP_LIGHTS];
+	uint32_t owner;
+	float power[3], middle[3], weight, area;
+	/* its glowing area's sums by area alone, for its shape (lt2_lamp_line):
+	of its middles (sum of A x) and its second moments about the world's
+	origin (xx, yy, zz, xy, xz, yz: sum of A E[x x^T]) */
+	double shape[3], moment[6];
+	/* its emitter: the glowing instance it is (LT2_GLOW_UNMET its
+	owner's GLOW instances, which no ray meets; 0xffffffff its owner's
+	whole, a lamp's or a glow whose instance is not known) */
+	uint32_t instance, mesh;
+};
 
-	if (room <= 0)
+/* (a covariance's six: xx, yy, zz, xy, xz, yz) */
+static const int lt2_pairs[6][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 1 }, { 0, 2 }, { 1, 2 } };
+
+/* a group's glowing area as a line (its light's middle already divided
+out): its shape's middle (by area alone), its long axis (the area's
+spread's first eigenvector), its half length past its thickness,
+sqrt(3 (l1 - l2)) (a uniform segment's spread along it is h^2 / 3; what of
+it its width also has, l2, is no length), its thickness, sqrt(l2 + l3) (a
+tube's radius), and its emission's ramp along it: its emission per length
+as 1 + ramp s / h (s from the shape's middle), the ramp 3 d / h where its
+light's middle lies d along the axis from its shape's (a linear density's
+middle lies a third of the ramp off), within -1 to 1. A beam whose foot
+glows hottest and thins as it rises puts its light low, so does its light.
+FALSE where it has no spread */
+static int lt2_lamp_line(const struct lt2_lamp_group *g, float middle[3], float axis[3], float *half_length,
+	float *across, float *ramp)
+{
+	double c[3][3], v[3] = { 0.0, 0.0, 0.0 }, w[3], l1 = 0.0, trace, minors, rest, product, l2, root, shape[3], off = 0.0;
+	int k, i, step;
+
+	if (!(g->area > 0.0f) || !(g->weight > 0.0f))
 		return 0;
+	for (k = 0; k < 3; k++)
+		shape[k] = g->shape[k] / (double)g->area;
+	for (k = 0; k < 6; k++)
+	{
+		int a = lt2_pairs[k][0], b = lt2_pairs[k][1];
+
+		c[a][b] = c[b][a] = g->moment[k] / (double)g->area - shape[a] * shape[b];
+	}
+	trace = c[0][0] + c[1][1] + c[2][2];
+	if (!(trace > 0.0) || !isfinite(trace))
+		return 0;
+	/* (the largest eigenvalue's vector by repeated products, begun on the
+	largest diagonal's axis) */
+	k = c[1][1] > c[0][0] ? (c[2][2] > c[1][1] ? 2 : 1) : (c[2][2] > c[0][0] ? 2 : 0);
+	v[k] = 1.0;
+	for (step = 0; step < 64; step++)
+	{
+		double length = 0.0;
+
+		for (i = 0; i < 3; i++)
+			w[i] = c[i][0] * v[0] + c[i][1] * v[1] + c[i][2] * v[2];
+		for (i = 0; i < 3; i++)
+			length += w[i] * w[i];
+		length = sqrt(length);
+		if (!(length > 0.0))
+			return 0;
+		for (i = 0; i < 3; i++)
+			v[i] = w[i] / length;
+		l1 = length;
+	}
+	/* (the other two from the trace and the principal minors: l2 + l3 and
+	l2 l3) */
+	minors = c[0][0] * c[1][1] - c[0][1] * c[0][1] + c[0][0] * c[2][2] - c[0][2] * c[0][2] + c[1][1] * c[2][2] -
+		c[1][2] * c[1][2];
+	rest = trace - l1;
+	product = minors - l1 * rest;
+	root = rest * rest - 4.0 * product;
+	l2 = 0.5 * (rest + sqrt(root > 0.0 ? root : 0.0));
+	for (i = 0; i < 3; i++)
+	{
+		axis[i] = (float)v[i];
+		middle[i] = (float)shape[i];
+		off += ((double)g->middle[i] - shape[i]) * v[i];
+	}
+	*half_length = (float)sqrt(3.0 * (l1 - l2 > 0.0 ? l1 - l2 : 0.0));
+	*across = (float)sqrt(rest > 0.0 ? rest : 0.0);
+	*ramp = *half_length > 0.0f ? (float)(3.0 * off / *half_length) : 0.0f;
+	*ramp = *ramp < -1.0f ? -1.0f : *ramp > 1.0f ? 1.0f : *ramp;
+	return isfinite(*half_length) && isfinite(*across) && isfinite(*ramp);
+}
+
+/* how far a group's segment as a line reaches from its light's middle (0
+none: a point), for its reach's sphere about that middle */
+static float lt2_lamp_half_length(const struct lt2_lamp_group *g)
+{
+	float middle[3], axis[3], half_length, across, ramp, d2 = 0.0f;
+	int k;
+
+	if (!lt2_lamp_line(g, middle, axis, &half_length, &across, &ramp))
+		return 0.0f;
+	for (k = 0; k < 3; k++)
+		d2 += (middle[k] - g->middle[k]) * (middle[k] - g->middle[k]);
+	return sqrtf(d2) + half_length;
+}
+
+/* the most groups the glows and lamps can make (each one at most) */
+static int lt2_lamps_most(const struct lt2_lights_input *input)
+{
+	return (input->glows ? input->glow_count : 0) + (input->lamps ? input->lamp_count : 0);
+}
+
+static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *input, struct lt2_frame_light *out)
+{
+	struct lt2_lamp_group *groups;
+	float *rank;
+	int count = 0, index, k, taken = 0, *chosen, most = lt2_lamps_most(input), capacity = lights->lamp_capacity;
+
+	lights->lamp_owner_count = 0;
+	if (most <= 0)
+		return 0;
+	/* (the work space for every glow and lamp: none cut by a count) */
+	if (most > lights->lamp_capacity)
+	{
+		int c;
+
+		c = lights->lamp_capacity;
+		if (!lt2_grow(&lights->lamp_groups, &c, most, sizeof(struct lt2_lamp_group), 256))
+			return 0;
+		c = lights->lamp_capacity;
+		if (!lt2_grow((void **)&lights->lamp_rank, &c, most, sizeof(float), 256))
+			return 0;
+		c = lights->lamp_capacity;
+		if (!lt2_grow((void **)&lights->lamp_chosen, &c, most, sizeof(int), 256))
+			return 0;
+		c = lights->lamp_capacity;
+		if (!lt2_grow((void **)&lights->lamp_owners, &c, most, sizeof(uint32_t), 256))
+			return 0;
+		if (!lt2_grow((void **)&lights->lamp_meshes, &capacity, most, sizeof(uint32_t), 256))
+			return 0;
+		lights->lamp_capacity = capacity;
+	}
+	groups = lights->lamp_groups;
+	rank = lights->lamp_rank;
+	chosen = lights->lamp_chosen;
 	for (index = 0; input->glows && index < input->glow_count; index++)
 	{
 		const struct lt2_glow_in *glow = &input->glows[index];
 		float luminance = 0.2126f * glow->power[0] + 0.7152f * glow->power[1] + 0.0722f * glow->power[2];
 		int group;
 
-		if (!(luminance > 0.0f) || !(luminance < 1.0e6f) || !(glow->weight > 0.0f) || !(glow->area > 0.0f) ||
+		/* (owner 0 with no instance of its own: no object's; a lightmapped
+		placement's, owner 0 as the structure's, has its instance and is
+		a light apart, lt2d_glows_read) */
+		if ((!glow->owner && glow->instance == LT2_GLOW_UNMET) || !(luminance > 0.0f) || !(luminance < 1.0e6f) || !(glow->weight > 0.0f) || !(glow->area > 0.0f) ||
 			!(glow->area < 1.0e6f) || !(glow->weight < 1.0e12f))
 			continue;
 		for (k = 0; k < 3 && glow->middle[k] == glow->middle[k] && fabsf(glow->middle[k]) < 1.0e6f; k++)
 			;
 		if (k < 3)
 			continue;
-		for (group = 0; group < count && groups[group].owner != glow->owner; group++)
+		/* (one light an emitter: an instance a ray meets its own, so that
+		its rays pass it and nothing else of its owner's (a vehicle's legs
+		about its glowing ring, a holder about its weapon); its owner's
+		glows no ray meets one light) */
+		for (group = 0; group < count && (groups[group].owner != glow->owner ||
+			groups[group].instance != glow->instance); group++)
 			;
 		if (group == count)
 		{
-			if (count == 64)
-				continue;
 			memset(&groups[group], 0, sizeof(groups[group]));
 			groups[group].owner = glow->owner;
+			groups[group].instance = glow->instance;
+			groups[group].mesh = glow->instance == LT2_GLOW_UNMET ? LT2_GLOW_UNMET : glow->mesh;
 			count++;
 		}
 		for (k = 0; k < 3; k++)
@@ -789,6 +1418,11 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 			groups[group].power[k] += glow->power[k];
 			groups[group].middle[k] += glow->weight * glow->middle[k];
 		}
+		for (k = 0; k < 3; k++)
+			groups[group].shape[k] += (double)glow->area * glow->shape[k];
+		for (k = 0; k < 6; k++)
+			groups[group].moment[k] += (double)glow->area * ((double)glow->spread[k] +
+				(double)glow->shape[lt2_pairs[k][0]] * (double)glow->shape[lt2_pairs[k][1]]);
 		groups[group].weight += glow->weight;
 		groups[group].area += glow->area;
 	}
@@ -810,22 +1444,34 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 		area = 0.5f * sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
 		share = (lamp->both_sides ? 0.5f : 0.25f) * area / 3.14159265f;
 		glow = 0.2126f * lamp->radiance[0] + 0.7152f * lamp->radiance[1] + 0.0722f * lamp->radiance[2];
-		if (!(area > 0.0f) || !(glow > 0.0f) || !(area < 1.0e6f) || !(glow < 1.0e6f))
+		if (!lamp->owner || !(area > 0.0f) || !(glow > 0.0f) || !(area < 1.0e6f) || !(glow < 1.0e6f))
 			continue;
-		for (group = 0; group < count && groups[group].owner != lamp->owner; group++)
+		for (group = 0; group < count && (groups[group].owner != lamp->owner ||
+			groups[group].instance != 0xffffffffu); group++)
 			;
 		if (group == count)
 		{
-			if (count == 64)
-				continue;
 			memset(&groups[group], 0, sizeof(groups[group]));
 			groups[group].owner = lamp->owner;
+			groups[group].instance = groups[group].mesh = 0xffffffffu;
 			count++;
 		}
 		for (k = 0; k < 3; k++)
 		{
 			groups[group].power[k] += lamp->radiance[k] * share;
 			groups[group].middle[k] += glow * area * (c[k] + c[3 + k] + c[6 + k]) / 3.0f;
+		}
+		/* (its middle, and a uniform triangle's E[x x^T]: its corners' v v^T
+		and their sum's S S^T, over 12) */
+		for (k = 0; k < 3; k++)
+			groups[group].shape[k] += (double)area * ((double)c[k] + c[3 + k] + c[6 + k]) / 3.0;
+		for (k = 0; k < 6; k++)
+		{
+			int i = lt2_pairs[k][0], j = lt2_pairs[k][1];
+			double sum_i = (double)c[i] + c[3 + i] + c[6 + i], sum_j = (double)c[j] + c[3 + j] + c[6 + j];
+
+			groups[group].moment[k] += (double)area * ((double)c[i] * c[j] + (double)c[3 + i] * c[3 + j] +
+				(double)c[6 + i] * c[6 + j] + sum_i * sum_j) / 12.0;
 		}
 		groups[group].weight += glow * area;
 		groups[group].area += area;
@@ -842,21 +1488,23 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 			d2 += (groups[index].middle[k] - input->camera[k]) * (groups[index].middle[k] - input->camera[k]);
 		}
 		rank[index] = p / (d2 > r2 ? d2 : r2);
+		/* (none whose light no pixel of the view can show: its reach's
+		sphere wholly outside the view's pyramid. A near glow behind the
+		eye, or beside a scope's narrow view, took a place from the glows
+		the view looks at) */
+		if (input->view_on && !lt2_sphere_in_view(input, groups[index].middle, sqrtf(p / LT2_LAMP_LEAST) +
+			lt2_lamp_half_length(&groups[index])))
+			rank[index] = 0.0f;
 	}
-	for (taken = 0; taken < LT2_LAMP_LIGHTS && taken < room; taken++)
+	/* (the strongest first: an insertion) */
+	for (index = 0; index < count; index++)
 	{
-		int best = -1;
-
-		for (index = 0; index < count; index++)
-		{
-			for (k = 0; k < taken && chosen[k] != index; k++)
-				;
-			if (k == taken && (best < 0 || rank[index] > rank[best]))
-				best = index;
-		}
-		if (best < 0)
-			break;
-		chosen[taken] = best;
+		if (!(rank[index] > 0.0f))
+			continue;
+		for (k = taken; k > 0 && rank[chosen[k - 1]] < rank[index]; k--)
+			chosen[k] = chosen[k - 1];
+		chosen[k] = index;
+		taken++;
 	}
 	for (index = 0; index < taken; index++)
 	{
@@ -865,21 +1513,81 @@ static int lt2_lamps(const struct lt2_lights_input *input, struct lt2_frame_ligh
 		float luminance = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
 		float reach = sqrtf(luminance / LT2_LAMP_LEAST), owner = (float)groups[chosen[index]].owner;
 
+		float shape[3], axis[3], half_length, across, ramp, disk = sqrtf(groups[chosen[index]].area / 3.14159265f);
+
 		memset(light->t, 0, sizeof(light->t));
 		lt2_set(light->t[0], m[0], m[1], m[2], reach);
 		lt2_set(light->t[1], p[0], p[1], p[2], -1.0f);
-		lt2_set(light->t[2], 0.0f, 0.0f, 1.0f, (float)LT2_SHAPE_POINT);
-		lt2_set(light->t[3], sqrtf(groups[chosen[index]].area / 3.14159265f), 0.0f, 0.0f, -1.0f);
-		lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(LT2_LIGHT_PROJECTILE));
-		lt2_set(light->t[5], 0.0f, 1.0f, 0.0f, owner);
-		lt2_set(light->t[6], m[0], m[1], m[2], owner);
-		lt2_set(light->t[7], 0.0f, (float)((groups[chosen[index]].owner * 0x9e3779b9u) & 0xFFFFFu), 0.0f, 0.0f);
-		light->id[0] = groups[chosen[index]].owner;
-		light->id[1] = 0x4c414d50u;
+		/* (a glow longer than its disk is wide, a beam's, a column's: a line
+		light along its long axis, its body as thick as the glow is; else a
+		point with its disk, as before) */
+		if (lt2_lamp_line(&groups[chosen[index]], shape, axis, &half_length, &across, &ramp) && half_length > disk)
+		{
+			lt2_set(light->t[0], shape[0], shape[1], shape[2], reach);
+			lt2_set(light->t[2], axis[0], axis[1], axis[2], (float)LT2_SHAPE_LINE);
+			lt2_set(light->t[3], across, 0.0f, half_length, ramp);
+		}
+		else
+		{
+			lt2_set(light->t[2], 0.0f, 0.0f, 1.0f, (float)LT2_SHAPE_POINT);
+			lt2_set(light->t[3], disk, 0.0f, 0.0f, -1.0f);
+		}
+		/* (named by its emitter, the instance its rays pass and it leaves
+		unlit, not its owner's whole: a held weapon's owner is its holder's,
+		whose body then neither took its light nor cast its shadow (a grunt's
+		needler lit the ground evenly about it); else its owner's, as a
+		projectile's) */
+		if (groups[chosen[index]].instance != 0xffffffffu)
+		{
+			uint32_t instance = groups[chosen[index]].instance;
+
+			lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(LT2_LIGHT_INSTANCES));
+			lt2_set(light->t[5], 0.0f, 1.0f, 0.0f, instance == LT2_GLOW_UNMET ? 0.0f : (float)(instance + 1u));
+			lt2_set(light->t[6], m[0], m[1], m[2], 0.0f);
+		}
+		else
+		{
+			lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(LT2_LIGHT_PROJECTILE));
+			lt2_set(light->t[5], 0.0f, 1.0f, 0.0f, owner);
+			lt2_set(light->t[6], m[0], m[1], m[2], owner);
+		}
+		lt2_set(light->t[7], 0.0f, (float)(((groups[chosen[index]].owner ^ groups[chosen[index]].mesh *
+			0x85ebca6bu) * 0x9e3779b9u & 0xFFFFFu)), 0.0f, 0.0f);
+		/* (a lightmapped placement's, owner 0: by its instance, placements of
+		one mesh apart) */
+		light->id[0] = groups[chosen[index]].owner ? groups[chosen[index]].owner :
+			0x80000000u | groups[chosen[index]].instance;
+		light->id[1] = 0x4c414d50u ^ groups[chosen[index]].mesh;
 		light->identified = 1;
 		light->slot = -1;
+		lights->lamp_owners[index] = groups[chosen[index]].owner;
+		lights->lamp_meshes[index] = groups[chosen[index]].mesh;
 	}
+	lights->lamp_owner_count = taken;
 	return taken;
+}
+
+/* the list's lights the game draws no row of (XGPU_LT_LIGHT_SOURCE_EFFECT:
+an effect's or a contrail's glow, lt_lights.c's lt_glows_append, which
+chose and budgeted them): each a changing light as its record has it; the
+count added to out */
+static int lt2_list_only(const struct lt2_lights_input *input, struct lt2_frame_light *out)
+{
+	int index, count = 0;
+
+	for (index = 0; input->list && !input->effect_glows_off && index < input->listed; index++)
+	{
+		const struct xgpu_stream_lt_light *r = &input->list[index];
+
+		if ((r->id[1] >> 24) != XGPU_LT_LIGHT_SOURCE_EFFECT || r->kind != XGPU_LT_LIGHT_POINT)
+			continue;
+		lt2_from_record(r, 0, 0.0f, 0u, out[count].t);
+		out[count].identified = 1;
+		memcpy(out[count].id, r->id, sizeof(out[count].id));
+		out[count].slot = -1;
+		count++;
+	}
+	return count;
 }
 
 /* the frame's lights given their slots: the same light's (its id; a light
@@ -888,10 +1596,15 @@ one */
 static void lt2_slots(struct lt2_lights *lights, struct lt2_frame_light *frame, int count, int *gone,
 	int *gone_count)
 {
-	unsigned char taken[LT2_LIGHTS_MOST];
+	unsigned char *taken;
 	int index, slot;
 
-	memset(taken, 0, sizeof(taken));
+	/* (room for every light: its own slot, or a new one; the slots grow) */
+	if (!lt2_slots_room(lights, lights->top + count))
+		return;
+	gone = lights->gone;
+	taken = lights->taken;
+	memset(taken, 0, (size_t)lights->slot_capacity);
 	for (index = 0; index < count; index++)
 	{
 		struct lt2_frame_light *light = &frame[index];
@@ -899,7 +1612,7 @@ static void lt2_slots(struct lt2_lights *lights, struct lt2_frame_light *frame, 
 		for (slot = 0; slot < lights->top; slot++)
 		{
 			const struct lt2_lights_slot *s = &lights->slots[slot];
-			const float (*was)[4] = lights->rows[LT2_LIGHT_ROW_CHANGING + slot];
+			const float (*was)[4] = lights->rows[lights->changing_row + slot];
 
 			if (!s->used || taken[slot] || s->identified != light->identified)
 				continue;
@@ -928,9 +1641,9 @@ static void lt2_slots(struct lt2_lights *lights, struct lt2_frame_light *frame, 
 	{
 		if (frame[index].slot >= 0)
 			continue;
-		while (slot < LT2_LIGHTS_MOST && (lights->slots[slot].used || taken[slot]))
+		while (slot < lights->slot_capacity && (lights->slots[slot].used || taken[slot]))
 			slot++;
-		if (slot == LT2_LIGHTS_MOST)
+		if (slot == lights->slot_capacity)
 			break;
 		frame[index].slot = slot;
 		taken[slot] = 1;
@@ -939,13 +1652,26 @@ static void lt2_slots(struct lt2_lights *lights, struct lt2_frame_light *frame, 
 
 void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *input)
 {
-	static struct lt2_frame_light frame[LT2_LIGHTS_MOST];
-	int gone[LT2_LIGHTS_MOST], gone_count, count, index, slot, axis, moved = 0, camera[3];
-	int regions[3 * LT2_LIGHTS_MOST][2][3], region_count = 0;
+	struct lt2_frame_light *frame;
+	int *gone, gone_count = 0, count, index, slot, axis, moved = 0, camera[3], most, room;
+	int (*regions)[2][3], region_count = 0;
 	const int size[3] = { LT2_GRID_X, LT2_GRID_Y, LT2_GRID_Z };
 
+	if (!lights->rows && !lt2_slots_room(lights, LT2_LIGHTS_FIRST))
+		return;
+	/* (the work space for every light the frame can have: the block's rows,
+	the glows' and lamps' groups, the list's own records; none cut by a
+	count) */
+	most = (input->rows > 0 ? input->rows : 0) + lt2_lamps_most(input) + (input->list ? input->listed : 0);
+	if (input->copies > 1)
+		most *= input->copies;
+	room = lights->frame_capacity;
+	if (!lt2_grow((void **)&lights->frame, &room, most + 1, sizeof(lights->frame[0]), LT2_LIGHTS_FIRST))
+		return;
+	lights->frame_capacity = room;
+	frame = lights->frame;
+
 	lights->serial++;
-	lights->gel_frame++;
 	/* (the last frame's changes gone, those since kept: a forgetting
 	between frames) */
 	if (lights->changed_count > lights->changed_read)
@@ -953,8 +1679,8 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 			(size_t)(lights->changed_count - lights->changed_read) * sizeof(lights->changed[0]));
 	lights->changed_count -= lights->changed_read;
 	lights->changed_read = 0;
-	lights->cells_made = lights->cells_over = lights->longest = 0;
-	lights->light_rows[0] = LT2_LIGHT_ROWS;
+	lights->cells_made = lights->longest = 0;
+	lights->light_rows[0] = lights->rows_capacity;
 	lights->light_rows[1] = 0;
 
 	/* (the suns; the still set once a list) */
@@ -966,18 +1692,9 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		lights->list_seen = 1;
 	}
 
-	/* (the still lights' gels named, so that their entries are kept) */
-	for (index = 0; index < lights->still_count; index++)
-	{
-		float code = lights->rows[LT2_LIGHT_ROW_STILL + index][3][1];
-
-		if (code > 0.0f && code <= 8.0f)
-			lights->gel_named[(int)code - 1] = lights->gel_frame;
-	}
-
 	/* (the changing lights, in their slots) */
 	count = lt2_changing(lights, input, frame);
-	lights->lamps_taken = lt2_lamps(input, frame + count, LT2_LIGHTS_MOST - count);
+	lights->lamps_taken = lt2_lamps(lights, input, frame + count);
 	lights->lamps_strongest = 0.0f;
 	for (index = 0; index < lights->lamps_taken; index++)
 	{
@@ -988,7 +1705,40 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 			lights->lamps_strongest = luminance;
 	}
 	count += lights->lamps_taken;
-	lt2_slots(lights, frame, count, gone, &gone_count);
+	count += lt2_list_only(input, frame + count);
+	/* (checking: each light as copies lights, its light shared as the game
+	shares a light among its markers, dynamic_lights_share's: the changing
+	lights add in the game's gamma (lt/lt2_direct.comp, as classic draws
+	them), so each copy's power is its light's by copies^2.2, the copies'
+	colours adding to its own) */
+	if (input->copies > 1)
+	{
+		int copy, made = count, axis2;
+		float share = powf((float)input->copies, -2.2f);
+
+		for (index = 0; index < made; index++)
+		{
+			for (axis2 = 0; axis2 < 3; axis2++)
+				frame[index].t[1][axis2] *= share;
+			for (copy = 1; copy < input->copies; copy++)
+			{
+				struct lt2_frame_light *light = &frame[count++];
+
+				*light = frame[index];
+				light->t[0][0] += 0.002f * (float)copy;
+				light->id[1] ^= (uint32_t)copy * 0x01000193u;
+			}
+		}
+	}
+	lt2_slots(lights, frame, count, NULL, &gone_count);
+	gone = lights->gone;
+	/* (the boxes of cells to make: a gone light's, a moved one's old and new) */
+	room = lights->regions_capacity;
+	if (!lt2_grow((void **)&lights->regions, &room, gone_count + 2 * count + 1, sizeof(lights->regions[0]),
+		LT2_LIGHTS_FIRST))
+		return;
+	lights->regions_capacity = room;
+	regions = lights->regions;
 	for (index = 0; index < gone_count; index++)
 	{
 		struct lt2_lights_slot *s = &lights->slots[gone[index]];
@@ -996,7 +1746,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		if (s->boxed)
 			memcpy(regions[region_count++], s->box, sizeof(s->box));
 		s->boxed = 0;
-		memset(lights->rows[LT2_LIGHT_ROW_CHANGING + gone[index]], 0, sizeof(lights->rows[0]));
+		memset(lights->rows[lights->changing_row + gone[index]], 0, sizeof(lights->rows[0]));
 	}
 	lights->changing = 0;
 	for (index = 0; index < count; index++)
@@ -1009,7 +1759,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		if (light->slot < 0)
 			continue;
 		s = &lights->slots[light->slot];
-		row = lights->rows[LT2_LIGHT_ROW_CHANGING + light->slot];
+		row = lights->rows[lights->changing_row + light->slot];
 		fresh = !s->used;
 		/* (its place, reach, shape, cone and gel: all but its power) */
 		place = fresh || memcmp(row[0], light->t[0], sizeof(row[0])) || row[1][3] != light->t[1][3] ||
@@ -1033,9 +1783,11 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		lights->changing++;
 	}
 	lights->top = 0;
-	for (slot = 0; slot < LT2_LIGHTS_MOST; slot++)
+	for (slot = 0; slot < lights->slot_capacity; slot++)
 		if (lights->slots[slot].used)
 			lights->top = slot + 1;
+	if (lights->changing > lights->peak_changing)
+		lights->peak_changing = lights->changing;
 
 	/* (the window about the camera: moved where the camera left its middle half) */
 	for (axis = 0; axis < 3; axis++)
@@ -1058,6 +1810,10 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 	}
 	for (index = 0; index < region_count; index++)
 		lt2_cells_make(lights, (const int (*)[3])regions[index]);
+	if (lights->longest > lights->peak_longest)
+		lights->peak_longest = lights->longest;
+	if (lights->lists_used > lights->peak_words)
+		lights->peak_words = lights->lists_used;
 
 	/* (the cookie) */
 	if (input->cookie && memcmp(lights->grid[LT2_COOKIE_ROW], input->cookie, LT2_COOKIE_SIZE * LT2_COOKIE_SIZE))
@@ -1066,13 +1822,26 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 		for (index = 0; index < LT2_COOKIE_ROWS; index++)
 			lt2_dirty(lights, LT2_COOKIE_ROW + index, 0, LT2_GRID_WIDTH);
 	}
+	/* (the falloff, after it) */
+	if (input->falloff)
+	{
+		uint32_t (*texels)[4] = &lights->grid[LT2_COOKIE_ROW + LT2_FALLOFF_TEXEL / LT2_GRID_WIDTH]
+			[LT2_FALLOFF_TEXEL % LT2_GRID_WIDTH];
+
+		if (memcmp(texels, input->falloff, LT2_FALLOFF_VALUES * sizeof(float)))
+		{
+			memcpy(texels, input->falloff, LT2_FALLOFF_VALUES * sizeof(float));
+			lt2_dirty(lights, LT2_COOKIE_ROW + LT2_FALLOFF_TEXEL / LT2_GRID_WIDTH, LT2_FALLOFF_TEXEL % LT2_GRID_WIDTH,
+				LT2_FALLOFF_TEXEL % LT2_GRID_WIDTH + LT2_FALLOFF_VALUES / 4);
+		}
+	}
 
 	/* (the lights' rows the GPU reads this frame: the suns', the slots', the
 	still ones') */
 	lights->light_rows[0] = 0;
 	lights->light_rows[1] = LT2_LIGHT_ROW_STILL + lights->still_count;
-	if (lights->light_rows[1] < LT2_LIGHT_ROW_CHANGING + lights->top)
-		lights->light_rows[1] = LT2_LIGHT_ROW_CHANGING + lights->top;
+	if (lights->light_rows[1] < lights->changing_row + lights->top)
+		lights->light_rows[1] = lights->changing_row + lights->top;
 	lights->changed_read = lights->changed_count;
 }
 
@@ -1142,11 +1911,51 @@ int lt2_lights_regions(struct lt2_lights *lights, struct lt2_lights_region *regi
 	return count;
 }
 
-int lt2_lights_at(const struct lt2_lights *lights, const float p[3], int slots[LT2_CELL_CAP])
+int lt2_lights_list_regions(struct lt2_lights *lights, struct lt2_lights_words *runs, int most)
+{
+	uint32_t page = 0, pages = lights->lists_top / LT2_LIST_PAGE + (lights->lists_top % LT2_LIST_PAGE != 0u);
+	int count = 0;
+
+	if (!lights->list_dirty || most < 1)
+		return 0;
+	while (page < pages)
+	{
+		uint32_t end;
+
+		if (!lights->list_dirty[page])
+		{
+			page++;
+			continue;
+		}
+		for (end = page + 1u; end < pages && lights->list_dirty[end]; end++)
+			;
+		if (count == most)
+		{
+			/* (past the most: the rest in the last) */
+			uint32_t last = page;
+
+			for (; page < pages; page++)
+				if (lights->list_dirty[page])
+					last = page + 1u;
+			runs[most - 1].count = last * LT2_LIST_PAGE - runs[most - 1].first;
+			break;
+		}
+		runs[count].first = page * LT2_LIST_PAGE;
+		runs[count].count = (end - page) * LT2_LIST_PAGE;
+		count++;
+		page = end;
+	}
+	/* (the last page's words past those given out are not sent) */
+	if (count && runs[count - 1].first + runs[count - 1].count > lights->lists_top)
+		runs[count - 1].count = lights->lists_top - runs[count - 1].first;
+	memset(lights->list_dirty, 0, lights->lists_capacity / LT2_LIST_PAGE);
+	return count;
+}
+
+int lt2_lights_at(const struct lt2_lights *lights, const float p[3], int *slots, int most)
 {
 	int c[3], axis, row, texel, count, k;
 	const uint32_t *entry;
-	const unsigned char *bytes;
 
 	for (axis = 0; axis < 3; axis++)
 		c[axis] = lt2_cell_of(p[axis], axis);
@@ -1154,8 +1963,7 @@ int lt2_lights_at(const struct lt2_lights *lights, const float p[3], int slots[L
 	if (entry[0] != lt2_key(c))
 		return 0;
 	count = (int)entry[1];
-	bytes = (const unsigned char *)entry;
-	for (k = 0; k < count && k < LT2_CELL_CAP; k++)
-		slots[k] = bytes[8 + k];
+	for (k = 0; k < count && k < most; k++)
+		slots[k] = (int)lights->lists[entry[2] + (uint32_t)k];
 	return count;
 }

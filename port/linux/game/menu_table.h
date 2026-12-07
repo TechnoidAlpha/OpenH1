@@ -97,6 +97,13 @@ struct menu_table_cell
 	short edited;
 	short disabled;
 	short pin;
+	/* a swatch before its words, a rounded square filled with it,
+	0xRRGGBBAA (0: none; GOAT Settings' shield colors, as pre-PR
+	af62ba7bd's) */
+	unsigned long swatch;
+	/* its words the text field being typed into (pc_menu_text_field_show
+	shows them, its caret blinking), in the place of its control */
+	short editing;
 	/* a control cell's (kind="control") control, drawn in the place of its
 	words (MENU_TABLE_CONTROL_*: none, its words alone); for segments, how
 	many (2 to MENU_TABLE_CHOICES) and the one chosen (NONE: none), each
@@ -111,6 +118,23 @@ struct menu_table_cell
 	short control_mark;
 	short control_limit;
 	unsigned short choices[MENU_TABLE_CHOICES][MENU_TABLE_CHOICE_LENGTH];
+	/* a control cell's: what its row opens (MENU_TABLE_OPENS_*), drawn as
+	a mark in the place of its arrows where its column has them
+	(<column arrows="...">); elsewhere its words alone, as they are */
+	short opens;
+};
+
+/* what a control cell's row opens (menu_table_cell's opens) */
+enum
+{
+	MENU_TABLE_OPENS_NONE,
+	/* (a page: no words, one triangle pointing right at the place's left) */
+	MENU_TABLE_OPENS_PAGE,
+	/* (a list: its words, a burger of three bars at the place's right) */
+	MENU_TABLE_OPENS_LIST,
+	/* (a change it lets go of: its words, an open-loop arrow at the
+	place's right) */
+	MENU_TABLE_OPENS_REVERT
 };
 
 /* a control cell's controls (menu_table_cell's control) */
@@ -131,6 +155,13 @@ enum
 on its control cell's segments or bar: where along them, in thousandths
 (NONE: not on one, or no click) */
 extern short menu_table_control_pick;
+/* (menu_table_control_pick's for a second click on a slider's bar of a
+table scrolling by the pixel, soon and close by: its number typed) */
+#define MENU_TABLE_CONTROL_TYPED (-2)
+/* the width of the value whose row's action opens a list pop-up (its last
+cell of words, its plate's room each side), in the menus' units; 0 none:
+the pop-up is as wide as that, its columns or its least */
+extern short menu_table_list_anchor;
 
 /* a row's state (a table's source's state): not shown (a lane's place
 with no row), a row, or a row marked as its own (framed: this machine's
@@ -166,6 +197,13 @@ struct menu_table_source
 	int (*step)(short vertical);
 	void (*wheel)(float notches);
 	void (*scroll_to)(float offset);
+	/* a table of scroll="pixel"'s control bar pressed and moved along (NULL:
+	none drags): the row's value where the pointer is along the bar, in
+	thousandths (0 to 999), past its ends too, until the button is let go */
+	void (*drag)(short index, short pick);
+	/* a heading that is the way back (NULL: none is): a click or a tap on
+	its words goes back (go nonzero), else only whether it would (nonzero) */
+	int (*heading_click)(short index, int go);
 };
 
 /* a chat's line, as its source says it is */

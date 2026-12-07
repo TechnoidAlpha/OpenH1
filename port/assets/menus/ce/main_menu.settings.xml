@@ -171,8 +171,10 @@
 		<string text="SCREEN LAYOUT"/>
 		<string text="GAMEPLAY"/>
 		<string text="CAMPAIGN"/>
+		<string text="MENU CURSOR"/>
 		<string text="SPARTAN LINK"/>
 		<string text="STREAMING &amp; SPEEDRUN"/>
+		<string text="VR SETTINGS"/>
 		<string text="STREAMER MODE"/>
 		<string text="FILTERS"/>
 		<string text="CONTROLLER BUTTONS"/>

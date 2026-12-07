@@ -59,7 +59,8 @@ enum
 	_category_environment_fog,
 	_category_environment_fog_screen,
 	_category_water,
-	_category_screen_effect = 26,
+	_category_lens_flares = 25,
+	_category_screen_effect,
 	_category_hud,
 	_category_screen_flash,
 };
@@ -171,6 +172,22 @@ unsigned short xgpu_hdr_classify(const struct xgpu_hdr_draw *draw)
 	unsigned short hdr = 0;
 	int glow = XGPU_HDR_CEILING_NONE;
 
+	/* (the lens flares, added over the tone mapped view as the Xbox added
+	them to its 8-bit frame, clipped where they pass the display's white:
+	paper white on an SDR display, the lights' ceiling on an HDR one, gained
+	by display.hdr_highlight_boost there as an emitter's light is;
+	source/rasterizer/rasterizer_lights.c) */
+	if (draw->interface && draw->category == _category_lens_flares && colour && additive &&
+		!(draw->color_mask & XGPU_WRITE_ALPHA))
+	{
+		if (draw->sdr_output || source != XGPU_BLEND_SOURCE_ALPHA || destination != XGPU_BLEND_ONE)
+			hdr = (unsigned short)(XGPU_HDR_CEILING(XGPU_HDR_CEILING_PAPER_WHITE) |
+				XGPU_HDR_BLEND(source, destination, operation));
+		else
+			hdr = XGPU_HDR_FLARE(draw->boost < 0 ? 0 : draw->boost < XGPU_HDR_BOOST_MOST ? draw->boost :
+				XGPU_HDR_BOOST_MOST);
+		return hdr;
+	}
 	if (draw->kind & HALO_HDR_KIND_HUD_GLOW)
 		glow = XGPU_HDR_CEILING_HUD;
 	/* (the weapon's numbers, its ammunition counter: a lit screen, past
@@ -181,8 +198,12 @@ unsigned short xgpu_hdr_classify(const struct xgpu_hdr_draw *draw)
 		glow = XGPU_HDR_CEILING_WEAPON;
 	else if ((draw->kind & HALO_HDR_KIND_LIGHT) && additive && !draw->interface)
 		glow = XGPU_HDR_CEILING_LIGHT;
+	/* (on an SDR display a glow can show nothing past paper white, and its
+	expansion would only push what was darker toward white with the rest,
+	the tone map then drawing it all white, a light card's pattern lost:
+	the 8-bit frame's clip there) */
 	if (glow != XGPU_HDR_CEILING_NONE && colour)
-		hdr = XGPU_HDR_CEILING(glow);
+		hdr = XGPU_HDR_CEILING(draw->sdr_output ? XGPU_HDR_CEILING_PAPER_WHITE : glow);
 	else if (out_of_range && (surface(draw) || underflows(source, destination, operation)))
 		hdr = XGPU_HDR_CEILING(XGPU_HDR_CEILING_PAPER_WHITE);
 	else if (draw->category == _category_screen_effect && colour)
@@ -193,7 +214,7 @@ unsigned short xgpu_hdr_classify(const struct xgpu_hdr_draw *draw)
 		hdr |= XGPU_HDR_BLEND(source, destination, operation);
 	/* (a self-illuminated surface's pass: what its own blend leaves past
 	white is its own, a ceiling or the alpha limit first) */
-	else if ((draw->kind & HALO_HDR_KIND_SELF_ILLUMINATION) && colour && !draw->interface)
+	else if ((draw->kind & HALO_HDR_KIND_SELF_ILLUMINATION) && colour && !draw->interface && !draw->sdr_output)
 		hdr = XGPU_HDR_SELF_ILLUMINATION(draw->kind >> 8);
 	/* (display.hdr_highlight_boost, #1123: a self-illuminated surface's
 	pass, and an emitter's additive draw the fixed function blends, gained

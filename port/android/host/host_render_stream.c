@@ -60,6 +60,7 @@ then to the frame on screen.
 
 #include <errno.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -244,7 +245,7 @@ int host_render_stream_loading_holds(void)
 	return loading.frame.active && !loading.ready;
 }
 
-void host_render_stream_loading_service(void)
+static void loading_service(int waiting)
 {
 	uint64_t now, interval, completed, maximum, budget, slack, margin;
 	unsigned index;
@@ -254,7 +255,10 @@ void host_render_stream_loading_service(void)
 	now = monotonic_nanoseconds();
 	if (now < loading.next)
 		return;
-	if (loading_stream_waits() && now - loading.drawn < LOADING_DEFERRED_MOST_NS)
+	/* (deferred while the stream waits for this thread's work, not while
+	this thread itself waits for the pipelines' compilers: a picture then
+	holds up nothing) */
+	if (!waiting && loading_stream_waits() && now - loading.drawn < LOADING_DEFERRED_MOST_NS)
 		return;
 	loading.servicing = 1;
 	preparation_caption_update(loading.backend);
@@ -294,6 +298,16 @@ void host_render_stream_loading_service(void)
 		loading.next = completed + budget;
 	}
 	loading.servicing = 0;
+}
+
+void host_render_stream_loading_service(void)
+{
+	loading_service(0);
+}
+
+void host_render_stream_loading_service_waiting(void)
+{
+	loading_service(1);
 }
 
 static void loading_set(const struct host_render_backend *backend, int active)
@@ -396,8 +410,9 @@ struct host_render_decoder
 
 	/* the records played reached a frame's end */
 	int frame_ended;
-	/* the frame being ended's input time (FRAME_END's; 0 unknown) */
-	uint64_t frame_input;
+	/* the frame being ended's input time and the frames' own clock at it
+	(FRAME_END's; 0 unknown) */
+	uint64_t frame_input, frame_clock;
 	int trace_preparing;
 	struct { uint64_t count; double seconds, maximum; } trace_operations[XGPU_STREAM_RECORD_TYPES];
 };
@@ -414,6 +429,8 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_LOADING_MODE] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_CAPTION] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_LOADING_GLYPH] = sizeof(struct xgpu_stream_value),
+	[XGPU_STREAM_BAKE_HOLD] = sizeof(struct xgpu_stream_reply_record),
+	[XGPU_STREAM_BAKE_ASK] = sizeof(struct xgpu_stream_reply_record),
 	[XGPU_STREAM_SKIP] = sizeof(struct xgpu_stream_record),
 	[XGPU_STREAM_INITIALIZE] = sizeof(struct xgpu_stream_reply_record),
 	[XGPU_STREAM_INVALIDATE] = sizeof(struct xgpu_stream_record),
@@ -462,6 +479,8 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_CLEAR] = sizeof(struct xgpu_stream_clear),
 	[XGPU_STREAM_CLEAR_TARGET] = sizeof(struct xgpu_stream_clear_target),
 	[XGPU_STREAM_READ_TARGET] = sizeof(struct xgpu_stream_read_target),
+	[XGPU_STREAM_READ_THUMBNAIL] = sizeof(struct xgpu_stream_read_thumbnail),
+	[XGPU_STREAM_LT_LEVEL_STARTED] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_SET_TEXTURES] = sizeof(struct xgpu_stream_set_textures),
 	[XGPU_STREAM_CONSTANTS] = sizeof(struct xgpu_stream_constants),
 	[XGPU_STREAM_VERTEX_PROGRAM] = sizeof(struct xgpu_stream_vertex_program),
@@ -595,6 +614,39 @@ void host_render_stream_set_screenshot_halves_writer(host_render_screenshot_halv
 }
 
 static host_render_screenshot_later_writer screenshot_later_writer;
+static host_render_thumbnail_writer thumbnail_writer;
+
+void host_render_stream_set_thumbnail_writer(host_render_thumbnail_writer writer)
+{
+	thumbnail_writer = writer;
+}
+
+/* XGPU_STREAM_READ_THUMBNAIL: the target's copy begun (read_target_later)
+and handed to the host's thread that samples it once the GPU has made it,
+which writes done; done written 2 now where there is no backend's later
+read or no writer (a replay, Metal: the guest reads the target then) */
+static void read_thumbnail(const struct host_render_backend *backend, void *context,
+	const struct xgpu_stream_read_thumbnail *read)
+{
+	uint32_t failed = 2u;
+
+	if (!read->done)
+		return;
+	if (backend->read_target_later && thumbnail_writer && read->pixels && read->width && read->height &&
+		read->samples && read->source_width && read->source_height &&
+		(uint64_t)read->width * read->height * 3u <= read->size)
+	{
+		struct host_render_later_pixels *later = backend->read_target_later(context, read->target,
+			read->source_width, read->source_height);
+
+		if (later && thumbnail_writer(later, read->source_width, read->source_height, host_pointer(read->pixels),
+			read->width, read->height, read->samples, host_pointer(read->done)))
+		{
+			return;
+		}
+	}
+	__atomic_store_n((uint32_t *)host_pointer(read->done), failed, __ATOMIC_RELEASE);
+}
 
 void host_render_stream_set_screenshot_later_writer(host_render_screenshot_later_writer writer)
 {
@@ -904,6 +956,14 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		preparation_caption_piece(head[0], start + sizeof(*value) + sizeof(head), head[1], head[2]);
 		break;
 	}
+	case XGPU_STREAM_BAKE_HOLD:
+	case XGPU_STREAM_BAKE_ASK:
+	{
+		uint32_t hold = backend->bake_hold ? backend->bake_hold(context, type == XGPU_STREAM_BAKE_HOLD) : 0u;
+
+		answer(((const struct xgpu_stream_reply_record *)start)->reply, &hold, sizeof(hold));
+		break;
+	}
 	case XGPU_STREAM_LOADING_OWNED:
 	{
 		uint32_t owned = host_render_stream_loading_holds() && backend->loading_owned &&
@@ -1060,6 +1120,9 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		CALL(lt_lights, list);
 		break;
 	}
+	case XGPU_STREAM_LT_LEVEL_STARTED:
+		CALL(lt_level_started, ((const struct xgpu_stream_value *)start)->value != 0);
+		break;
 	case XGPU_STREAM_FOG:
 		CALL(fog, (const void *)start);
 		break;
@@ -1209,6 +1272,9 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		answer(read->reply, &written, sizeof(written));
 		break;
 	}
+	case XGPU_STREAM_READ_THUMBNAIL:
+		read_thumbnail(backend, context, (const void *)start);
+		break;
 	case XGPU_STREAM_SCREENSHOT:
 	{
 		const struct xgpu_stream_screenshot *shot = (const void *)start;
@@ -1493,11 +1559,14 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		break;
 	case XGPU_STREAM_FRAME_END:
 		decoder->frame_input = 0;
-		if (size >= sizeof(struct xgpu_stream_frame_end))
+		decoder->frame_clock = 0;
+		if (size >= offsetof(struct xgpu_stream_frame_end, clock_low))
 		{
 			const struct xgpu_stream_frame_end *end = (const void *)start;
 
 			decoder->frame_input = (uint64_t)end->input_high << 32 | end->input_low;
+			if (size >= sizeof(struct xgpu_stream_frame_end))
+				decoder->frame_clock = (uint64_t)end->clock_high << 32 | end->clock_low;
 		}
 		CALL0(frame_end);
 		decoder->frame_ended = 1;
@@ -2418,6 +2487,11 @@ uint64_t host_render_stream_frame_input(void)
 	return render.decoder ? render.decoder->frame_input : 0;
 }
 
+uint64_t host_render_stream_frame_clock(void)
+{
+	return render.decoder ? render.decoder->frame_clock : 0;
+}
+
 void host_render_stream_variable_latency(int least)
 {
 	pthread_mutex_lock(&render.lock);
@@ -2553,6 +2627,19 @@ void host_render_stream_frame_shown(uint64_t input, uint64_t shown)
 uint32_t host_render_stream_latency(float *median, float *high)
 {
 	return frame_pacing_latency_take(&latency, median, high);
+}
+
+/* (the input events' wait in the queue: SDL's clock, any thread) */
+static struct frame_pacing_latency input_wait;
+
+void host_render_stream_input_waited(uint64_t sent, uint64_t read)
+{
+	frame_pacing_latency_add(&input_wait, sent, read);
+}
+
+uint32_t host_render_stream_input_wait(float *median, float *high)
+{
+	return frame_pacing_latency_take(&input_wait, median, high);
 }
 
 /* sleeps until a time of CLOCK_MONOTONIC. On Apple's systems a thread's

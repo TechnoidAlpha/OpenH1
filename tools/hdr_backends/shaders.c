@@ -7,7 +7,8 @@ colour (v0) as the game's shaders hand it to the blend, tagged with each
 blend the game's draws have and each tag (xgpu_hdr.h), a screen effect's
 pass unclamped (XGPU_HDR_UNCLAMPED), a self-illuminated surface's pass
 (XGPU_HDR_SELF_ILLUMINATION) and the same untagged and boosted, and an
-emitter's colour boosted (XGPU_HDR_EMITTER, #1123), written as the
+emitter's colour boosted (XGPU_HDR_EMITTER, #1123), a lens flare over
+the tone mapped view (XGPU_HDR_FLARE), written as the
 Vulkan backend's SPIR-V (xgpu_spirv.c, reading the pixel drawn over as an
 input attachment) and the Metal backend's MSL (xgpu_msl.c, reading it as
 [[color(0)]]). The test makes the SPIR-V Metal's with SPIRV-Cross and runs
@@ -217,6 +218,37 @@ int main(int argc, char **argv)
 		snprintf(name, sizeof(name), "draw-emitter%s", tag ? "-weapon" : "");
 		if (!xgpu_spirv_pixel_shader(&program, &spirv, &module))
 			return 1;
+		snprintf(file, sizeof(file), "%s.spv", name);
+		if (!write_file(argv[1], file, module.words, module.count * 4))
+			return 1;
+		free(module.words);
+		source = xgpu_msl_pixel_shader(&program, &msl);
+		if (!source)
+			return 1;
+		snprintf(file, sizeof(file), "%s.metal", name);
+		if (!write_file(argv[1], file, source, strlen(source)))
+			return 1;
+		free(source);
+		fprintf(index, "%s %u\n", name, (unsigned)program.hdr);
+	}
+	/* a lens flare over the tone mapped view on an HDR display
+	(XGPU_HDR_FLARE): the diffuse colour times its alpha added, gained by no
+	boost and by the most, each channel clipped at the lights' ceiling; and
+	interlocked */
+	for (tag = 0; tag < 4; tag++)
+	{
+		memset(&program, 0, sizeof(program));
+		program.final.present = 1;
+		program.final.inputs[3].reg = XGPU_REGISTER_V0;
+		program.final.inputs[6].reg = XGPU_REGISTER_V0;
+		program.final.inputs[6].alpha = 1;
+		program.hdr = XGPU_HDR_FLARE(tag & 1 ? XGPU_HDR_BOOST_MOST : 0);
+		snprintf(name, sizeof(name), "draw-flare%s%s", tag & 1 ? "-boost" : "", tag & 2 ? "-interlock" : "");
+		spirv.interlock = tag & 2 ? XGPU_SPIRV_INTERLOCK_PIXEL : XGPU_SPIRV_INTERLOCK_NONE;
+		spirv.interlock_mask = 15;
+		if (!xgpu_spirv_pixel_shader(&program, &spirv, &module))
+			return 1;
+		spirv.interlock = XGPU_SPIRV_INTERLOCK_NONE;
 		snprintf(file, sizeof(file), "%s.spv", name);
 		if (!write_file(argv[1], file, module.words, module.count * 4))
 			return 1;

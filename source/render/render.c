@@ -872,7 +872,11 @@ static void render_window(
 			network_markers_render_outlines(local_player_index);
 		/* port: (port/linux/game/render_enumerate.c) */
 		profile_scope(render_window_render_enumerate_lens_flares_section, render_enumerate_lens_flares();)
-		profile_scope(render_window_rasterizer_lens_flares_draw_section, rasterizer_lens_flares_draw();)
+		/* port: the sun's glow and the first-person weapon's flares that
+		test the depth, in the view; the other flares over its tone map,
+		below (rasterizer_lens_flares_port_draw) */
+		profile_scope(render_window_rasterizer_lens_flares_draw_section,
+			rasterizer_lens_flares_port_draw(RASTERIZER_LENS_FLARES_PORT_VIEW);)
 		/* port: the 3D view tone mapped (display.hdr) and antialiased
 		(display.anti_aliasing), before the HUD and menus are drawn over it
 		(not the VR mode's eye pass: its targets have a layer for each eye) */
@@ -888,6 +892,13 @@ static void render_window(
 				rasterizer_camera->viewport_bounds.y0,
 				rasterizer_camera->viewport_bounds.x1,
 				rasterizer_camera->viewport_bounds.y1);
+			/* port: the lens flares added to the tone mapped view, where they
+			clip to white as the Xbox's 8-bit frame clipped them
+			(rasterizer_lights.c); then the frame generation's view whole
+			(port/linux/game/motion_vectors.c) */
+			profile_scope(render_window_rasterizer_lens_flares_draw_section,
+				rasterizer_lens_flares_port_draw(RASTERIZER_LENS_FLARES_PORT_OVER_VIEW);)
+			halo_motion_view_drawn();
 			halo_screen_anti_alias(
 				rasterizer_camera->viewport_bounds.x0,
 				rasterizer_camera->viewport_bounds.y0,

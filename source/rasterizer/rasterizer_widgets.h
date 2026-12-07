@@ -106,6 +106,11 @@ glass) in place of their draws' depth test: the lens flares' with the
 ray-traced lighting on, not the first-person weapon's (drawn in a view of
 its own, not in the scene) (rasterizer_lights.c, rasterizer_xbox_widgets.c) */
 extern boolean rasterizer_widget_port_occlusion_rays;
+/* port: of the occlusion test submitted last, the part of its pixels it
+can count: those on the screen where it is drawn (its count is of them
+alone), all where it is counted by rays; 1 where it is not tested
+(rasterizer_xbox_widgets.c) */
+extern real rasterizer_widget_port_occlusion_test_on_screen;
 /* port: a slot's latest count, and in test the number of the test it is of
 (d3d8_visibility_test_number's; 0: none yet): the count is of that test or
 a later one of the slot (rasterizer_xbox_widgets.c) */

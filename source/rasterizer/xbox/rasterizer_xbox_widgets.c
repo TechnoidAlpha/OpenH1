@@ -997,6 +997,7 @@ long _rasterizer_widget_submit_occlusion_test(
 	HRESULT result;
 	boolean success = TRUE;
 
+	rasterizer_widget_port_occlusion_test_on_screen = 1.0f; /* port */
 	if (rasterizer_debug_options.lens_flare_occlusion_enabled)
 	{
 		if (rasterizer_widget_project_billboard(
@@ -1033,6 +1034,16 @@ long _rasterizer_widget_submit_occlusion_test(
 			}
 			else if (pixel_count > 0)
 			{
+				/* port: (its draw counts only its pixels on the screen) */
+				{
+					long width = global_window_parameters.camera.viewport_bounds.x1 -
+						global_window_parameters.camera.viewport_bounds.x0;
+					long height = global_window_parameters.camera.viewport_bounds.y1 -
+						global_window_parameters.camera.viewport_bounds.y0;
+					long on_screen = MAX(0, MIN(x1, width) - MAX(x0, 0)) * MAX(0, MIN(y1, height) - MAX(y0, 0));
+
+					rasterizer_widget_port_occlusion_test_on_screen = (real)on_screen / (real)pixel_count;
+				}
 				IDirect3DDevice8_BeginVisibilityTest(global_d3d_device);
 				IDirect3DDevice8_Begin(
 					global_d3d_device,
@@ -1100,6 +1111,7 @@ long _rasterizer_widget_submit_occlusion_test(
 /* ---------- private code */
 
 boolean rasterizer_widget_port_occlusion_rays = FALSE;
+real rasterizer_widget_port_occlusion_test_on_screen = 1.0f;
 
 /* port: a screen point (sx, sy: the window's pixels, as
 rasterizer_widget_project_billboard places them) at the view depth of

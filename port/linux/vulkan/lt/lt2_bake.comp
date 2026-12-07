@@ -53,12 +53,6 @@ bool lt2_bake_wedge(int k, int i, int j, int r, out ivec2 a, out ivec2 b)
     return j >= 1 && inner;
 }
 
-// a ray's lift off a surface at p (lt/store_bake.glsl's store_lift, with the position's own float error far out)
-float lt2_bake_lift(vec3 p)
-{
-    return 0.004 + 2.0e-6 * max(max(abs(p.x), abs(p.y)), abs(p.z));
-}
-
 // the still world's light a gather ray's hit sends back along it (the radiance): its own emission where it glows with
 // no lamp of the bake's for it, and E / pi times the hit's albedo: the bake's frozen light at the structure's texels
 // there (the last round's whole light, lt2_bake_frozen: none in the first round), else (the scenery, a triangle of none)
@@ -101,8 +95,14 @@ vec3 lt2_bake_hit_light_at(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out
     // sampled by RIS (the level's emitters, port/assets/emitters' rule, and the structure's self-illuminated shaders
     // at their intensity: xgpu_vulkan_lt2_bake.c): its emission not taken twice. Its light reaches the texels by the
     // gather alone, every bounce of it with it)
-    bool lamp = structure && uintBitsToFloat(table.words[HIT_EVALS + material * 32u + 31u]) > 0.0;
-    vec3 glow = lamp ? vec3(0.0) : max(m.emission, vec3(0.0));
+    // (and a structure's self-illuminated shader with none, a glow: one of the bake's lamps too, at its drawn radiance
+    // times the BSP's lamp ratio, xgpu_vulkan_lt2_bake.c's lt2_bake_glows)
+    uint eval_bits = table.words[HIT_EVALS + material * 32u + 1u];
+    bool lamp = structure && (uintBitsToFloat(table.words[HIT_EVALS + material * 32u + 31u]) > 0.0 ||
+        ((eval_bits & 15u) == EVAL_CLASS_ENVIRONMENT && (eval_bits & EVAL_SELF_ILLUMINATION) != 0u));
+    // (an object's emission is no light here: a still object's glow is one of the bake's lamps, at lane D's emission
+    // (xgpu_vulkan_lt2_bake.c's lt2_bake_object_glows), and any other's is lane D's light)
+    vec3 glow = lamp || !structure ? vec3(0.0) : max(m.emission, vec3(0.0));
     if (all(equal(m.diffuse, vec3(0.0))))
         return glow;
     vec3 frozen;
@@ -121,7 +121,7 @@ vec3 lt2_bake_hit_light_at(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out
     from = origin;
     facing = flat_n;
     return glow + m.diffuse * (lt2_bake_lamps(p, origin, n, flat_n, cone, h, toward) +
-        lt2_still_sun_light(lt2_bake_suns_seen(origin, flat_n, cone, h), flat_n, n));
+        lt2_still_sun_light(lt2_bake_suns_seen(origin, vec3(0.0), flat_n, flat_n, cone, h), flat_n, n));
 }
 
 // the same with a surface of no texels' light from every side (a still object's: a rock's, a tree's, the Pelican's):
@@ -144,7 +144,7 @@ vec3 lt2_bake_hit_light(Lt2BakeHit hit, vec3 d, float wide, inout uint h, out bo
     Lt2BakeHit next = lt2_bake_trace(from, g, LT2_BAKE_REACH, vec2(wide, spread));
     vec3 arriving;
     if (!next.hit)
-        arriving = next.through * lt2_sky_light(g);
+        arriving = next.through * lt2_sky_tag(g);
     else
     {
         bool next_back;
@@ -201,26 +201,34 @@ void main()
     if (dot(flat_n, n) < 0.0)
         flat_n = -flat_n;
     // (the shadow terminator's offset: p projected onto each corner's tangent plane where it lies below it, blended by
-    // the barycentrics, Hanika 2021)
+    // the barycentrics, Hanika 2021; as lane F's lt2_receiver_smooth makes it, whose traced suns the anchor holds the
+    // bake's in a ratio: each corner's normal on the triangle's side, and only outward, never into the facet. Only a
+    // ray that leaves below the triangle's plane starts lifted, lane F's rule (lt/lt2_direct.glsl's lt2_receiver_lift):
+    // the suns' rays (lt2_bake_suns_seen); the lamps', the gather's and the sky's leave above it, from origin)
     vec3 lifted = vec3(0.0);
     for (int c = 0; c < 3; c++)
     {
+        vec3 corner_n = dot(normal[c], flat_n) < 0.0 ? -normal[c] : normal[c];
         vec3 to = p - corner[c];
-        to -= min(dot(to, normal[c]), 0.0) * normal[c];
+        to -= min(dot(to, corner_n), 0.0) * corner_n;
         lifted += bw[c] * (corner[c] + to);
     }
-    vec3 origin = lifted + flat_n * lt2_bake_lift(lifted);
+    if (!(dot(lifted - p, flat_n) > 0.0) || any(isnan(lifted)))
+        lifted = p;
+    vec3 origin = p + flat_n * lt2_bake_lift(p);
     // (the texel's footprint: its sub-triangles' side, the triangle's longest over R)
     float wide = max(max(distance(corner[0], corner[1]), distance(corner[1], corner[2])),
         distance(corner[2], corner[0])) / float(r);
     vec2 cone = vec2(wide, 0.0);
 
-    // the still lamps and the suns' visibility
+    // the still lamps (their candidates half from the triangle's near lamps) and the suns' visibility
     vec3 toward;
-    vec3 lamps = lt2_bake_lamps(lifted, origin, n, flat_n, cone, h, toward);
-    vec4 seen = lt2_bake_suns_seen(origin, flat_n, cone, h);
+    vec3 lamps = lt2_bake_lamps_near(triangle, p, origin, n, flat_n, cone, h, toward);
+    uint seen_bits;
+    vec4 seen = lt2_bake_suns_seen_bits(origin, lifted - p, flat_n, n, cone, h,
+        pcg4d(uvec4(t, floatBitsToUint(number), 0x53554e53u, 11u)).x, seen_bits);
 
-    // the gather: a cosine ray and a sky ray, the balance heuristic between them
+    // the gather: a cosine ray and a ray drawn from the sky's fills, the balance heuristic between them
     vec3 gathered = vec3(0.0), moment = vec3(0.0);
     bool back = false;
     vec3 d = lt2_bake_cosine(n, u.xy);
@@ -231,8 +239,8 @@ void main()
         vec3 c = vec3(0.0);
         if (!hit.hit)
         {
-            float sky = lt2_sky_pdf(d);
-            c = hit.through * lt2_sky_light(d) * (cosine > 0.0 ? cosine / (cosine + sky) : 0.0);
+            float sky = lt2_sky_tag_pdf(d);
+            c = hit.through * lt2_sky_tag(d) * (cosine > 0.0 ? cosine / (cosine + sky) : 0.0);
         }
         else
         {
@@ -243,11 +251,11 @@ void main()
         moment += lt2_luminance(c) * d;
     }
     float sky_density;
-    vec3 s = lt2_sky_sample(u.zw, sky_density);
+    vec3 s = lt2_sky_tag_sample(u.zw, sky_density);
     if (sky_density > 0.0 && dot(s, flat_n) > 0.0 && dot(s, n) > 0.0)
     {
         float cosine = dot(n, s) / LT2_BAKE_PI;
-        vec3 c = lt2_bake_visible(origin, s, LT2_BAKE_REACH, cone) * lt2_sky_light(s) * (cosine / (cosine + sky_density));
+        vec3 c = lt2_bake_visible(origin, s, LT2_BAKE_REACH, cone) * lt2_sky_tag(s) * (cosine / (cosine + sky_density));
         gathered += c;
         moment += lt2_luminance(c) * s;
     }
@@ -258,8 +266,21 @@ void main()
         lamps = toward = vec3(0.0);
     if (any(isnan(seen)) || any(isinf(seen)))
         seen = vec4(0.0);
+    // (the suns seen: a bit set by any sample of the texel's)
+    lt2_buffers[LT2_BUFFER_OWN_STILL].words[t * LT2_BAKE_TEXEL_WORDS + LT2_BAKE_SUNS_SEEN_WORD] |= seen_bits;
     if (any(isnan(gathered)) || any(isinf(gathered)) || any(isnan(moment)) || any(isinf(moment)))
         gathered = moment = vec3(0.0);
+    // (the bake audit, HALO_LT2_AUDIT: own.work.w the halves' first word in lt2's own buffer, 0 none; each sample's
+    // lamps' and gather's luminance added to its texel's odd or even half by its number, lt/lt2_bake_audit.comp's)
+    if (own.work.w != 0u)
+    {
+        uint at = own.work.w + 4u * t + (uint(number) & 1u);
+        lt2_buffers[LT2_BUFFER_OWN_STILL].words[at] = floatBitsToUint(uintBitsToFloat(
+            lt2_buffers[LT2_BUFFER_OWN_STILL].words[at]) + lt2_luminance(lamps));
+        if (!back)
+            lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 2u] = floatBitsToUint(uintBitsToFloat(
+                lt2_buffers[LT2_BUFFER_OWN_STILL].words[at + 2u]) + lt2_luminance(gathered));
+    }
     lt2_bake_put(t, 0u, q0 + vec4(lamps, 1.0));
     lt2_bake_put(t, 1u, lt2_bake_quad(t, 1u) + vec4(toward, back ? 1.0 : 0.0));
     lt2_bake_put(t, 2u, lt2_bake_quad(t, 2u) + seen);

@@ -111,7 +111,11 @@ struct effects_slot
 	/* and each quad's sphere (its middle, the square of the radius that
 	holds it however it turns: a candidate's first test, 16 bytes a quad) */
 	struct xgpu_vulkan_buffer *spheres;
-	/* the submission that last built it */
+	/* the last submission that built it or read it (a dispatch with its
+	structure in its set, xgpu_vulkan_lt2_effects_used: a frame's lt2
+	work may be submitted in a later submission than the one it was built
+	in, where something waits for the GPU in between, as the reflections'
+	scale's read back does) */
 	uint64_t serial;
 };
 
@@ -722,6 +726,19 @@ static void effects_build(struct effects_slot *slot, uint32_t box_count)
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
 	xgpu_vulkan_work_timed(commands, NULL, 1);
 	slot->serial = xgpu_vulkan_serial();
+}
+
+void xgpu_vulkan_lt2_effects_used(VkAccelerationStructureKHR structure)
+{
+	uint64_t serial;
+	int k;
+
+	if (!structure)
+		return;
+	serial = xgpu_vulkan_serial();
+	for (k = 0; k < EFFECTS_SLOTS; k++)
+		if (effects.slots[k].top == structure && effects.slots[k].serial < serial)
+			effects.slots[k].serial = serial;
 }
 
 void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)

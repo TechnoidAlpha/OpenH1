@@ -15,7 +15,8 @@ forward slashes (main_menu/main_menu); the root is the main menu.
 
 The bitmaps are drawn from the high-res redraws (--redraws, hand-made SVGs
 in the PC bitmaps' layout), copied to port/assets/menus/svg, at up to 4
-times their size. The pictures with no redraw (renders, screenshots, logos)
+times their size, or for a painted redraw (PAINTED_BITMAPS: a PNG) shipped as
+it is. The pictures with no redraw (renders, screenshots, logos)
 are the Xbox map's bitmap of the same name, where it has the same pictures
 in the same order (XBOX_BITMAPS: the player's own ui.map draws them, and
 nothing is shipped), else nothing: the frame is drawn empty, so that a
@@ -223,14 +224,25 @@ XBOX_BITMAPS = {
 # are shown (port/linux/src/menu_vector.c): each frame's SVG, width and
 # height (in the menus' units), and its slice (the edges kept as it
 # stretches: the element's sizing), or None for one stretched whole
-VECTOR_BITMAPS = {
-    "ui\\shell\\main_menu\\halo_logo": [("vector/elements/halo-logo-3bb24336857b.svg", 640, 256, None)],
+VECTOR_BITMAPS = {}
+# the PC bitmaps drawn from a painted redraw (--redraws, copied to
+# port/assets/menus/svg), shipped as it is: its frame's PNG, width and height
+# (in the menus' units). The file is any whole multiple of that size, which
+# MAXIMUM_SIZE does not limit: the main menu's logo is 6x, sharp at 4K
+PAINTED_BITMAPS = {
+    "ui\\shell\\main_menu\\halo_logo": [("shell/main_menu/halo_logo.png", 640, 256)],
 }
 # the port's own bitmaps of vector elements, by name: each frame's SVGs
 # (one, or two separated by a space, the second over the first), width,
 # height and slice (four edges for each SVG, its element's sizing), for the
-# screens whose originals have frames (<item backdrop=...>); none yet
-VECTOR_PORT_BITMAPS = {}
+# screens whose originals have frames (<item backdrop=...>)
+VECTOR_PORT_BITMAPS = {
+    # (Custom Edition's small arrow, arrow_sm, dim and lit, pointing left: a
+    # control column's arrows="parts/arrow_sm", menu_screen_tall.inc's
+    # tall_arrows_draw, the right one drawn turned over)
+    "parts/arrow_sm": [("vector/elements/arrow_sm-67e06c8fe412.svg", 6, 11, None),
+                       ("vector/elements/arrow_sm-9d4efade3f69.svg", 6, 11, None)],
+}
 # the frames with no redraw that are drawn from a frame of the Xbox map's
 # bitmap of the same name, whose other frames differ (<frame map=...>):
 # the same picture, or for the profile settings the Xbox's for the same
@@ -541,11 +553,34 @@ class Art:
         lines.append("\t</bitmap>")
         return "\n".join(lines)
 
+    def painted_bitmap(self, tag: str, frames: list) -> str:
+        """a <bitmap> of painted redraws' PNGs, each file as it is"""
+        relative = tag.replace("\\", "/")[3:]
+        lines = [f"\t<bitmap{attributes([('name', our_name(tag))])}>"]
+        for index, (source, width, height) in enumerate(frames):
+            painted = self.redraws / source
+            with Image.open(painted) as image:
+                size = image.size
+            if size[0] % width or size[1] % height or size[0] // width != size[1] // height:
+                sys.exit(f"{painted}: {size[0]}x{size[1]}, not a whole multiple of {width}x{height}")
+            copy = SVG_COPIES / source
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(painted, copy)
+            png = f"ce/{relative}__{index}.png"
+            (MENUS / png).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(painted, MENUS / png)
+            self.pngs.append(png)
+            lines.append(f"\t\t<frame{attributes([('png', png), ('width', width), ('height', height)])}/>")
+        lines.append("\t</bitmap>")
+        return "\n".join(lines)
+
     def bitmap(self, tag: str) -> str:
         """a <bitmap> for the bitmap tag, its frames drawn (or a vector
         element's SVGs, drawn by the game: VECTOR_BITMAPS)"""
         if tag in VECTOR_BITMAPS:
             return self.vector_bitmap(our_name(tag), VECTOR_BITMAPS[tag])
+        if tag in PAINTED_BITMAPS:
+            return self.painted_bitmap(tag, PAINTED_BITMAPS[tag])
         group = self.tags.load(tag, "bitmap")
         data, sequences = group["bitmap data"], group["bitmap group sequence"]
         relative = tag.replace("\\", "/")[3:]

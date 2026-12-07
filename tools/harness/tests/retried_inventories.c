@@ -4,6 +4,8 @@
 typedef unsigned short word;
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define SET_FLAG(flags, bit, value) ((value) ? ((flags) |= FLAG(bit)) : ((flags) &= ~FLAG(bit)))
+enum { _weapon_ally_swap_given_bit = 7 };
 #include "config.inc"
 
 /* A client's world: the host's objects, each here or not yet (the stream
@@ -16,7 +18,7 @@ struct tag_block { long count; void *address; };
 struct weapon_magazine_definition { short rounds_total_initial, rounds_total_maximum, rounds_loaded_maximum; };
 struct weapon_definition { struct { struct tag_block magazines; } weapon; };
 struct weapon_magazine { short rounds_total, rounds_loaded; };
-struct weapon_datum { long definition_index; struct { struct weapon_magazine magazines[2]; real age; } weapon; };
+struct weapon_datum { long definition_index; struct { unsigned long flags; struct weapon_magazine magazines[2]; real age; } weapon; };
 struct unit_datum
 {
 	struct { unsigned long damage_flags; } object;

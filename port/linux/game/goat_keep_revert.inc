@@ -38,7 +38,16 @@ static struct
 	/* (APPLY's display changes, at their new values) */
 	struct settings_pending changes[GOAT_KEEP_SETTINGS];
 	short count;
+	/* (asked as B's SAVE left Settings: KEEP leaves it then) */
+	boolean leave;
 } goat_keep;
+
+/* whether an answer to the question leaves Settings: KEEP's, while it is
+asked as B's SAVE left (REVERT, B and the countdown's end stay) */
+static boolean goat_keep_leaves(boolean up, boolean leave, char const *name)
+{
+	return up && leave && !strcmp(name, "goat keep");
+}
 
 /* before APPLY's writes: the display settings it changes, each once; their
 count */
@@ -138,6 +147,7 @@ static void goat_keep_answer(boolean revert)
 	}
 	settings_held_revert();
 	platform_display_apply();
+	goat_notice_set("DISPLAY CHANGE REVERTED");
 	platform_log("menus: GOAT settings: %d display changes reverted", (int)goat_keep.count);
 	ui_play_audio_feedback_sound(SOUND_BACK);
 }
@@ -201,15 +211,26 @@ answered and closed; after the countdown's end (answered already), closed */
 static boolean goat_keep_action(struct widget_instance *widget, struct event_record *event, char const *name,
 	int *deleted)
 {
-	boolean widget_deleted = FALSE;
+	short local_player_index = widget->local_player_index;
+	boolean widget_deleted = FALSE, leaves;
 
 	if (goat_keep.up &&
 		(!goat_keep.started || (long)system_milliseconds() - goat_keep.started_at < GOAT_KEEP_GUARD_MILLISECONDS))
 	{
 		return TRUE;
 	}
+	leaves = goat_keep_leaves(goat_keep.up, goat_keep.leave, name);
 	goat_keep_answer(strcmp(name, "goat keep") != 0);
+	goat_keep.leave = FALSE;
 	menu_tags_back(widget, event, &widget_deleted);
 	*deleted = widget_deleted;
+	if (leaves)
+	{
+		struct widget_instance *settings = ui_widget_port_active_screen(local_player_index);
+		int settings_deleted = FALSE;
+
+		if (settings)
+			goat_leave(settings, event, &settings_deleted);
+	}
 	return TRUE;
 }

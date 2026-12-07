@@ -15,7 +15,7 @@ from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 
 INPUTS = "port/linux/src/xinput_sdl.c"
 TALL = "port/linux/game/menu_screen_tall.inc"
-CASES = ["keystrokes", "names"]
+CASES = ["keystrokes", "names", "x-key"]
 
 # a fault in the code, the code it is in, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -26,6 +26,12 @@ NEGATIVE_CONTROLS = {
                            "keystrokes"),
     # the arrows (the controller's D-pad) passed as keystrokes
     "arrows-passed": ("inputs", ("key <= 0x24 /* home */", "key <= 0x28"), "keystrokes"),
+    # E pressing X on a screen of the keyboard's own keys too: it resets the focused row as it changes tab
+    "e-clash": ("inputs", ("\tif (menu_keys)\n\t\treturn FALSE;\n", ""), "x-key"),
+    # Delete not X on such a screen: its RESET has no key
+    "no-delete": ("inputs", ("if (k[SDL_SCANCODE_DELETE])", "if (!menu_keys && k[SDL_SCANCODE_DELETE])"), "x-key"),
+    # E not X off such a screen: Load Game's delete gone
+    "no-e": ("inputs", ("k[SDL_SCANCODE_TAB] != 0 : k[SDL_SCANCODE_E] != 0", "k[SDL_SCANCODE_TAB] != 0 : 0"), "x-key"),
     # 9 named as the last tab's off by one
     "digits-off-by-one": ("tall", ("MENU_NAV_KEY_DIGIT_1 + (key_code - _key_1)", "MENU_NAV_KEY_DIGIT_1 + (key_code - _key_0)"),
                           "names"),
@@ -33,7 +39,7 @@ NEGATIVE_CONTROLS = {
 
 
 def generated(fault=None):
-    inputs = function(read(INPUTS), "menu_keys_keystroke")
+    inputs = function(read(INPUTS), "menu_keys_keystroke") + "\n\n" + function(read(INPUTS), "keyboard_x_pressed")
     tall = function(read(TALL), "tall_nav_key")
     if fault:
         where, change, _ = NEGATIVE_CONTROLS[fault]
@@ -42,12 +48,21 @@ def generated(fault=None):
         else:
             tall = mutated(tall, *change)
     config = "typedef unsigned char BYTE;\ntypedef char CHAR;\ntypedef int BOOL;\n"
+    config += "enum {SDL_SCANCODE_E = 8, SDL_SCANCODE_TAB = 43, SDL_SCANCODE_DELETE = 76};\n"
     config += "\n".join(re.findall(r"^#define XINPUT_DEBUG_KEYSTROKE_FLAG_\w+ [^\n]+", read("port/include/xdk/xdk_xkbd.h"),
                                    re.M)) + "\n"
     config += structure(read("port/linux/src/sdl_platform.h"), "platform_keystroke") + "\n"
     config += enum_with(read("source/input/input.h"), "_key_tab") + "\n"
     config += read("port/linux/game/menu_nav.h") + "\n"
     return (("config.inc", config), ("under_test.inc", inputs + "\n\n" + tall + "\n"))
+
+
+def test_x_prompt_del():
+    """the X prompt on a screen of the keyboard's own keys is Del, its key there; and its negative control"""
+    rule = '"Tab" : halo_keyboard_menu_keys_active() ? "Del" : "E"'
+    widget = function(read("source/interface/ui_widget.c"), "ui_widget_port_menu_key")
+    assert rule in widget
+    assert rule not in mutated(widget, rule, '"Tab" : "E"')
 
 
 @pytest.mark.parametrize("case", CASES)

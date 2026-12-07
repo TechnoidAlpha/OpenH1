@@ -1,0 +1,350 @@
+// LT2_VOLUME_SUN.COMP
+//
+// lt2, lane V (lt/lt2_volume.glsl): the first sun's light in the fog where the grid's cells are too coarse for it, at
+// the lighting's resolution, as the other lanes' pixel kernels: a thread a lighting texel, for the output pixel under
+// its middle (lt/lt2_scale_down.comp's). The grid (lt/lt2_volume_grid.comp) holds the fog's in-scattered light along
+// 160 x 90 columns, and a pixel's read blends the four columns about it (lt/compose.frag's fog_cells). A sun's
+// shadow's edge in the air (a shaft's side) is sharp, and each cell holds its mean of it (lane D's:
+// lt/lt2_lights_air.comp), so the blend drew the edge as a ramp a column wide (24 pixels at 4K) that stepped at every
+// column: stairs along the shaft (b40's canyon, the 2026-12-05 playtest). Here, at the slices where the cells about
+// the pixel's read do not agree (the grid's sun edges, VOLUME_EDGES), the sun's visibility is traced along the pixel's
+// own ray through the slice's depth, as a cell takes its own through its depth (a point behind the pixel's surface
+// moved onto it, in front, as lane D's are, so that where the cells agree the ray agrees with them): at the slice's
+// ends and middle, and where two of those differ, the shadow's edge between them found by halving, to a thirty-second
+// of the slice. Its difference from the cells' blend, as the sun's in-scattered light by the grid's own steps (lane
+// V's: the fog's shares from slice middle to slice middle, each step's light the mean of its two ends', the read
+// between the two slices about the pixel's view distance), is written here (rgb, signed; a the pixel's distance along
+// its ray, which the difference runs to), and the readers take it to each output pixel with the rest of lt2's light,
+// by the same upsample on the pixel's own surface, each texel weighed also by how near its distance is to the
+// pixel's (lt/lt2_light_read.glsl's lt2_light_both); the compose adds it to the grid's fog: the fog's light is the
+// grid's where the cells agree and the pixel's own where a shadow's edge passes; 0 everywhere else. A column is 12
+// lighting texels at 4K (scale 2), so the edge is still placed well within a column, and the upsample's tent draws it
+// straight between texels. A slice whose light the fog does not weigh (before the fog begins, or behind where it is
+// already whole) is not traced: none of its light would be seen. (At the output's resolution, 4 times the texels,
+// tracing every marked slice, this was lt2's costliest kernel: 9.5 to 12.3 ms a frame on a 4090 at 4K looking down
+// through a50's night fog, the 2026-12-05 playtest; 0.6 ms now.) The sun's light at a cell over the open air's,
+// toward the eye along v (lane V's lt2_volume_light, of the sun alone: e0 P / 4 and e1 lum(P) d / 2 give
+// P / 4 (1 + 3 g (d . v))) is linear in its visibility, so the difference is exact for the sun's own term. An edge's
+// place within its last halving is the same every frame for a pixel (interleaved gradient noise: no history, no
+// flicker), a grain too fine to see, not bands.
+// own: lane V's (the fog, the mode, the output's corners), sun.x lane D's stamp this frame (0: none).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// (the RADV form's loops kept rolled, lt/lt2_direct.glsl's LT2_DONT_UNROLL: AMD's registers; NVIDIA's faster unrolled)
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
+#endif
+#define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 mode; vec4 screen; ivec4 corners; ivec4 sun; vec4 sky;
+#include "lt2_common.glsl"
+#include "lt2_volume.glsl"
+#include "lt2_lights.glsl"
+#define LT2_DIRECT_NO_TILES
+#include "lt2_direct.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// (lt/lt2_volume_grid.comp's)
+#define VOLUME_EDGES (LT2_IMAGE_OWN_VOLUME + 1)
+#define VOLUME_AIR_SUN (LT2_IMAGE_OWN_LIGHTS + 3)
+// this kernel's output (RGBA16F at the lighting's size)
+#define VOLUME_SUN (LT2_IMAGE_OWN_VOLUME + 2)
+// the halvings that find a shadow's edge in each half of a slice along the pixel's ray (to a 32nd of the slice)
+#define SUN_HALVINGS 4
+
+// the cells' blend of the first sun's visibility at slice s (the four columns about the pixel, their weights f)
+vec3 volume_sun_cells(ivec2 base, vec2 f, int s)
+{
+    ivec2 high = min(base + 1, ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
+    int row = s * LT2_VOLUME_H;
+    vec3 a = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(base.x, row + base.y), 0).rgb;
+    vec3 b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(high.x, row + base.y), 0).rgb;
+    vec3 c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(base.x, row + high.y), 0).rgb;
+    vec3 d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(high.x, row + high.y), 0).rgb;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// the first sun's visibility at slice coordinate t along the texel's ray (the eye's plus ray z, z its view distance;
+// its surface at distance seen along the unit): behind the surface, moved onto it, in front (as lane D's points are,
+// so that where the cells agree the pixel's ray agrees with them)
+vec3 volume_sun_at(vec3 eye, vec3 ray, vec3 unit, float seen, float t, float near, float far, vec3 d, float reach)
+{
+    float z = lt2_volume_z(t, near, far);
+    vec3 q = length(ray) * z > seen ? eye + unit * max(seen - (0.05 + 0.002 * seen), 0.0) : eye + ray * z;
+    return lt2_through(q, d, reach, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+}
+
+// the visibility's integral over [a, b] (slice coordinates) from its ends' values: where they agree, the whole of it
+// theirs; else the shadow's edge found between them by halving SUN_HALVINGS times, its place within the last half
+// the offset's (a pixel's own, the same every frame: the halvings' steps a fine grain, not bands), each side the
+// value at its end
+vec3 volume_sun_span(vec3 eye, vec3 ray, vec3 unit, float seen, float a, float b, vec3 at_a, vec3 at_b, float offset,
+    float near, float far, vec3 d, float reach)
+{
+    if (all(equal(at_a, at_b)))
+        return at_a * (b - a);
+    float low = a, high = b;
+    for (int k = 0; k < SUN_HALVINGS; k++)
+    {
+        float middle = 0.5 * (low + high);
+        if (all(equal(volume_sun_at(eye, ray, unit, seen, middle, near, far, d, reach), at_a)))
+            low = middle;
+        else
+            high = middle;
+    }
+    float edge = mix(low, high, offset);
+    return at_a * (edge - a) + at_b * (b - edge);
+}
+
+// the fog's shares of its coverage (lt/fog.glsl's fog_shares) along the ray at slice s's middle
+vec2 volume_sun_shares(Fog fog, vec3 eye, vec3 ray, int s, float share, float near, float far)
+{
+    float z = lt2_volume_z(float(s) + 0.5, near, far);
+    return fog_shares(fog_coverage(fog, eye, eye + ray * z, z), share);
+}
+
+// the difference at the output pixel (its distance seen along its own ray, from the pre-pass)
+vec3 volume_sun(ivec2 pixel, float seen)
+{
+    if (own.sun.x <= 0 || own.mode.x <= 0.0 || lt2_sun_count() < 1)
+        return vec3(0.0);
+    Fog fog = lt2_volume_fog();
+    if (!fog_present(fog))
+        return vec3(0.0);
+    Lt2Light sun = lt2_sun(0);
+    vec3 power = max(sun.colour.rgb, vec3(0.0));
+    if (!(lt2_luminance(power) > 0.0))
+        return vec3(0.0);
+    // (the pixel's place in the grid, as the compose reads it: lt/compose.frag's fog_cells)
+    vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    vec3 eye = pass.camera[0].xyz;
+    vec3 ray = camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0);
+    vec3 unit = normalize(ray);
+    float near = max(pass.camera[0].w, 1.0e-4);
+    float far = max(pass.camera[1].w, 2.0 * near);
+    float z;
+    camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, unit * seen, 1.0, z);
+    vec3 cell = vec3((vec2(pixel) + 0.5 - low) / size * vec2(LT2_VOLUME_W, LT2_VOLUME_H),
+        log2(max(z, near) / near) / log2(far / near) * float(LT2_VOLUME_D)) - 0.5;
+    cell = clamp(cell, vec3(0.0), vec3(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1, LT2_VOLUME_D - 1));
+    ivec3 base = ivec3(floor(cell));
+    vec3 f = cell - vec3(base);
+    int last = min(base.z + 1, LT2_VOLUME_D - 1);
+    // (the slices of an edge up to the last the read takes: the edges of the four cells the read blends and of those
+    // about them, since an edge can cut the corner of the four's square with each of them whole on one side of it)
+    uvec2 edges = uvec2(0u);
+    for (int k = 0; k < 9; k++)
+        edges |= lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(k % 3, k / 3) - 1, ivec2(0),
+            ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1))).xy;
+    if (last < 32)
+        edges = uvec2(edges.x & (last == 31 ? 0xffffffffu : (2u << uint(last)) - 1u), 0u);
+    else if (last < 63)
+        edges.y &= (2u << uint(last - 32)) - 1u;
+    if (edges.x == 0u && edges.y == 0u)
+        return vec3(0.0);
+    int first = edges.x != 0u ? findLSB(edges.x) : 32 + findLSB(edges.y);
+    // (the sun's light over the open air's along v, per unit of its visibility: lane V's, of the sun alone)
+    vec3 open = max(own.sky.rgb, vec3(0.0));
+    for (int i = 0; i < lt2_sun_count(); i++)
+        open += 0.25 * max(lt2_sun(i).colour.rgb, vec3(0.0));
+    open = max(open, vec3(1.0e-6));
+    vec3 d = normalize(sun.axis.xyz);
+    float reach = LT2_SUN_AIR_REACH;
+    // (a sun's light is the sky's: by channel over the open air's, as lane V's lt2_volume_light takes it)
+    // (by the share of the fog lit, as the grid's light is: lt/lt2_volume_grid.comp)
+    vec3 relative = min(own.mode.x, 1.0) * 0.25 * power * max(1.0 + 3.0 * own.mode.z * dot(d, unit), 0.0) / open;
+    float share = fog_eye_share(fog, eye, own.mode.y);
+    vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);
+    // (where in its last halving an edge is put: interleaved gradient noise, Jimenez 2014, the same every frame)
+    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    vec3 difference_before = vec3(0.0), sum = vec3(0.0), at_base = vec3(0.0), at_last = vec3(0.0);
+    // (the fog's shares of its coverage before the steps' ends, slice middle to slice middle: the step into slice s
+    // takes its light by after less before, the step out of it by next less after)
+    vec2 before = first > 0 ? volume_sun_shares(fog, eye, ray, first - 1, share, near, far) : vec2(0.0);
+    vec2 after = volume_sun_shares(fog, eye, ray, first, share, near, far);
+    // (the visibility at the slice's start, kept from the slice before's end where it was traced)
+    vec3 start = vec3(0.0);
+    int start_at = -1;
+    // (the subgroup's texels go through the same slices together, so that their marked slices' rays are traced at
+    // once: their marks are their columns', alike across a group, but their first and last slices are not)
+    int lowest = subgroupMin(first), highest = subgroupMax(last);
+    for (int s = lowest; s <= highest; s++)
+    {
+        if (s < first || s > last)
+            continue;
+        vec2 next = s < last ? volume_sun_shares(fog, eye, ray, s + 1, share, near, far) : after;
+        vec2 change = after - before;
+        // (a slice's light is taken by the step into it and the one out of it (the last's by the step into it alone):
+        // where the fog adds nothing over both, none of the slice's light is seen, where the fog is not yet begun or
+        // is already whole in front of it, and it is not traced)
+        bool weighed = any(notEqual(change, vec2(0.0))) || any(notEqual(next - after, vec2(0.0)));
+        vec3 difference = vec3(0.0);
+        if (weighed && (edges[s >> 5] & (1u << uint(s & 31))) != 0u)
+        {
+            float t = float(s), o = fract(offset + 0.618034 * t);
+            if (start_at != s)
+                start = volume_sun_at(eye, ray, unit, seen, t, near, far, d, reach);
+            vec3 middle = volume_sun_at(eye, ray, unit, seen, t + 0.5, near, far, d, reach);
+            vec3 end = volume_sun_at(eye, ray, unit, seen, t + 1.0, near, far, d, reach);
+            vec3 pixel_light =
+                volume_sun_span(eye, ray, unit, seen, t, t + 0.5, start, middle, o, near, far, d, reach) +
+                volume_sun_span(eye, ray, unit, seen, t + 0.5, t + 1.0, middle, end, o, near, far, d, reach);
+            start = end;
+            start_at = s + 1;
+            difference = relative * (pixel_light - volume_sun_cells(base.xy, f.xy, s));
+        }
+        before = after;
+        after = next;
+        sum += (atmospheric * change.x + planar * change.y) * (s == 0 ? difference : 0.5 * (difference +
+            difference_before));
+        difference_before = difference;
+        if (s == base.z)
+            at_base = sum;
+        if (s == last)
+            at_last = sum;
+    }
+    return mix(at_base, at_last, f.z);
+}
+
+// ---------- the projectors' beams
+//
+// A spot light through a gel (a vehicle's headlights, a turning alarm's beams, a soldier's flashlight: every game
+// spot that projects a gel, the view's own flashlight aside) lights the air it passes through, and the beam shows
+// from its lamp, shaped by its gel as the spot it lights is. The radiance the air scatters toward the eye along the
+// pixel's ray, to its surface:
+//   L = integral of sigma(x) T(x) (E(x) / pi) (1 + 3 g cos) / 4 V(x) dt
+// E / pi the light's at x head on (lane D's lt2_light_unshadowed: its power, cone, range window, gel), V its shadow ray
+// from x to the lamp, cos between the light's way at x and the eye's ray (lane V's phase function, Henyey-Greenstein's
+// first order, own.mode.z's g), T the fog's transmittance from the eye to x. sigma the air's scattering at x: clear
+// air's, LT2_BEAM_AIR, and where the window has fog, the fog's own, its extinction there (the fall of its
+// transmittance along the ray, -d ln T / dt): a beam in b30's open air is the faint shaft real haze shows, brightest
+// at the lamp, where the light is densest, and in the fog it is as thick as the fog is. A clear air as thick as fog
+// (the first form's, a twentieth of a unit's scattering at full) lit everything in front of a headlight looking into
+// it, a wall of haze over half the view in the shade of b30's structure. Taken where the ray is inside the light's
+// reach and in front of its lamp, by BEAM_STEPS points placed by the angle they make at the lamp (equiangular
+// sampling, Kulla and Fajardo 2012: their density 1 / d^2 as the light's, so a beam passing close by the eye is as
+// smooth as one far off), each a shadow ray, their places in their strata a pixel's own (interleaved gradient noise,
+// the same every frame: no history, no flicker). Halo's fog lit by the lamps is lane V's grid's, as before.
+#ifndef LT2_BEAM_AIR
+// clear air's scattering a world unit (about 3 m): a light haze's, about 5 km of visibility (Koschmieder's 3.9 /
+// sigma: 2.5e-3 a world unit)
+#define LT2_BEAM_AIR 0.0025
+#endif
+#define BEAM_STEPS 12
+// (a light listed with no range reaches as far as the lights' lists take it: xgpu_vulkan_lt2_lights_grid.h's
+// LT2_RANGE_MOST)
+#define BEAM_RANGE_MOST 48.0
+// the step either side of a point over which the fog's extinction there is taken (world units)
+#define BEAM_FOG_STEP 0.25
+
+// the fog's transmittance from the eye to its ray's point at t
+float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
+{
+    vec3 x = eye + unit * max(t, 0.0);
+    float z;
+    camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, x - eye, 1.0, z);
+    return fog_transmittance(fog, eye, x, max(z, 0.0));
+}
+
+vec3 volume_beams(ivec2 pixel, float seen)
+{
+    uint count = pass.lane[LT2_LANE_LIGHTS].y;
+    if (count == 0u)
+        return vec3(0.0);
+    vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    vec3 eye = pass.camera[0].xyz;
+    vec3 unit = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    Fog fog = lt2_volume_fog();
+    bool fogged = fog_present(fog);
+    vec3 sum = vec3(0.0);
+    uint first = LT2_LIGHT_ROW_CHANGING;
+    for (uint row = first; row < first + count; row++)
+    {
+        Lt2Light l = lt2_light_record(row);
+        if (int(l.axis.w + 0.5) != LT2_LIGHT_SPOT || l.extent.y == 0.0 || !(lt2_luminance(l.colour.rgb) > 0.0))
+            continue;
+        Lt2LightMore m = lt2_light_more(row);
+        if ((m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u)
+            continue;
+        vec3 lamp = l.position.xyz, axis = l.axis.xyz;
+        float reach = l.position.w > 0.0 ? min(l.position.w, BEAM_RANGE_MOST) : BEAM_RANGE_MOST;
+        // (the ray's part inside the reach's sphere, before the surface)
+        vec3 from_lamp = eye - lamp;
+        float b = dot(from_lamp, unit), c = dot(from_lamp, from_lamp) - reach * reach, disc = b * b - c;
+        if (!(disc > 0.0))
+            continue;
+        float root = sqrt(disc), t0 = max(-b - root, 0.0), t1 = min(-b + root, seen);
+        // (and in front of the lamp, where its spot shines: dot(x - lamp, axis) > 0)
+        float s0 = dot(from_lamp, axis), sd = dot(unit, axis);
+        if (abs(sd) < 1.0e-6)
+        {
+            if (!(s0 > 0.0))
+                continue;
+        }
+        else if (sd > 0.0)
+            t0 = max(t0, -s0 / sd);
+        else
+            t1 = min(t1, -s0 / sd);
+        if (!(t1 > t0))
+            continue;
+        // (equiangular: the angle at the lamp from the ray's nearest point)
+        float tc = -b, h = max(length(from_lamp + unit * tc), 1.0e-3);
+        float a0 = atan((t0 - tc) / h), a1 = atan((t1 - tc) / h);
+        if (!(a1 > a0))
+            continue;
+        vec3 light_sum = vec3(0.0);
+        for (int k = 0; k < BEAM_STEPS; k++)
+        {
+            float angle = mix(a0, a1, (float(k) + fract(offset + 0.618034 * float(k))) / float(BEAM_STEPS));
+            float along = tan(angle), t = tc + h * along;
+            vec3 x = eye + unit * t, to = lamp - x;
+            float d = length(to);
+            if (!(d > 1.0e-4))
+                continue;
+            vec3 dir = to / d;
+            vec3 e = lt2_light_unshadowed(l, m, lamp, x, dir, dir);
+            if (!(lt2_luminance(e) > 0.0))
+                continue;
+            // (the air's scattering at x and the fog's transmittance to it)
+            float sigma = LT2_BEAM_AIR, transmittance = 1.0;
+            if (fogged)
+            {
+                float before = max(t - BEAM_FOG_STEP, 0.0), after = t + BEAM_FOG_STEP;
+                float t_before = beam_fog_transmittance(fog, eye, unit, before);
+                float t_after = beam_fog_transmittance(fog, eye, unit, after);
+                transmittance = beam_fog_transmittance(fog, eye, unit, t);
+                sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / (after - before);
+            }
+            float phase = max(1.0 + 3.0 * own.mode.z * dot(dir, unit), 0.0);
+            vec3 through = lt2_through(x, dir, d - max(l.extent.x, 0.0), LT2_MASK_SHADOW,
+                uvec3(m.owner, m.carrier, LT2_SKIP_NONE), m.emitter);
+            // (over the density h / ((a1 - a0) (h^2 + (t - tc)^2)): times (a1 - a0) (1 + along^2) h)
+            light_sum += e * through * (sigma * transmittance * phase * h * (1.0 + along * along));
+        }
+        sum += 0.25 * light_sum * ((a1 - a0) / float(BEAM_STEPS));
+    }
+    return sum;
+}
+
+void main()
+{
+    ivec2 texel;
+    if (!lt2_pixel(texel))
+        return;
+    // (the output pixel under the texel's middle, lt/lt2_scale_down.comp's, and its own distance along its own ray: not
+    // the lighting inputs', which scale_down measures again along the texel's ray to that pixel's plane, a point far
+    // off the surface where the ray grazes it at a silhouette, and its air a long reach of fog the pixel's stops short
+    // of: bright ticks along b40's rock edges)
+    vec2 screen = (vec2(texel) + 0.5 - vec2(pass.corners.xy)) * 2.0 / vec2(pass.corners.zw - pass.corners.xy) - 1.0;
+    ivec2 pixel = clamp(ivec2(floor(vec2(own.corners.xy) + (screen + 1.0) * 0.5 * vec2(own.corners.zw -
+        own.corners.xy))), own.corners.xy, own.corners.zw - 1);
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+    bool present = (words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w);
+    float seen = present ? uintBitsToFloat(words.z) : 0.0;
+    imageStore(lt2_float_out[VOLUME_SUN], texel,
+        vec4(present ? volume_sun(pixel, seen) + volume_beams(pixel, seen) : vec3(0.0), seen));
+}

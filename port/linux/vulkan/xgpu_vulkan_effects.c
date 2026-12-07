@@ -26,6 +26,8 @@ a queue of jobs waiting and one of jobs finished, under one lock.
 /* an inside texel's distance before the transform: farther than any (finite,
 so that two of them make no infinity less infinity) */
 #define FAR_AWAY 1.0e20f
+/* a sprite's radius (texels) no more than a speck's */
+#define SPECK_RADIUS 2.0f
 
 /* ---------- the distances */
 
@@ -134,6 +136,44 @@ static void join(uint32_t *parent, uint32_t a, uint32_t b)
 		parent[a < b ? b : a] = a < b ? a : b;
 }
 
+/* the mask closed (a 3x3 square's dilation, then its erosion, the texels
+past the edges as the nearest within): its gaps of one or two texels
+filled, its outline otherwise as it was. scratch: width x height bytes */
+static void closed(uint8_t *inside, uint8_t *scratch, uint32_t width, uint32_t height)
+{
+	int pass;
+
+	for (pass = 0; pass < 2; pass++)
+	{
+		/* (dilation: any of the 3x3 inside; erosion: all of them) */
+		uint8_t want = pass == 0 ? 1 : 0;
+		uint32_t x, y;
+
+		memcpy(scratch, inside, (size_t)width * height);
+		for (y = 0; y < height; y++)
+		{
+			for (x = 0; x < width; x++)
+			{
+				uint8_t value = scratch[(size_t)y * width + x];
+				int dx, dy;
+
+				for (dy = -1; dy <= 1 && value != want; dy++)
+				{
+					for (dx = -1; dx <= 1 && value != want; dx++)
+					{
+						uint32_t nx = (uint32_t)((int)x + dx < 0 ? 0 : (int)x + dx >= (int)width ? (int)width - 1 : (int)x + dx);
+						uint32_t ny = (uint32_t)((int)y + dy < 0 ? 0 : (int)y + dy >= (int)height ? (int)height - 1 : (int)y + dy);
+
+						if ((scratch[(size_t)ny * width + nx] != 0) == want)
+							value = want;
+					}
+				}
+				inside[(size_t)y * width + x] = value;
+			}
+		}
+	}
+}
+
 /* a box blur of radius 1 along x, then y, in place (scratch: count floats) */
 static void blur(float *values, float *scratch, uint32_t width, uint32_t height)
 {
@@ -218,6 +258,9 @@ int xgpu_vulkan_thickness_bake(const uint32_t *texels, uint32_t width, uint32_t 
 		mask[index] = (float)(alpha_mask ? texel >> 24 : brightest) / 255.0f;
 		inside[index] = mask[index] > XGPU_VULKAN_THICKNESS_INSIDE;
 	}
+	/* (the silhouette closed: the specks and dithered texels of a faint
+	edge are its sprite's, not sprites of their own) */
+	closed(inside, (uint8_t *)parent, width, height);
 	if (!xgpu_vulkan_thickness_distances(inside, width, height, squared))
 	{
 		made = 0;
@@ -238,6 +281,11 @@ int xgpu_vulkan_thickness_bake(const uint32_t *texels, uint32_t width, uint32_t 
 				join(parent, (uint32_t)index, (uint32_t)index + 1);
 			if (y + 1 < height && inside[index + width])
 				join(parent, (uint32_t)index, (uint32_t)(index + width));
+			/* (and across their corners) */
+			if (y + 1 < height && x + 1 < width && inside[index + width + 1])
+				join(parent, (uint32_t)index, (uint32_t)(index + width + 1));
+			if (y + 1 < height && x > 0 && inside[index + width - 1])
+				join(parent, (uint32_t)index, (uint32_t)(index + width - 1));
 		}
 	}
 	for (index = 0; index < count; index++)
@@ -277,8 +325,18 @@ int xgpu_vulkan_thickness_bake(const uint32_t *texels, uint32_t width, uint32_t 
 	for (index = 0; index < count; index++)
 		height_map[index] *= sqrtf(mask[index]);
 	/* the radius into the clear texels about each sprite, and the typical
-	radius past them */
+	radius past them; within a sprite's reach (3 texels) the largest about
+	it, so that a small sprite of a sprite's stray bits beside it (a puff's
+	ragged edge) is the sprite's, not a pit in its fade (#1890) */
 	typical = area > 0.0 ? (float)(radius_sum / area) : (float)(width < height ? width : height) * 0.25f;
+	/* (a speck, a sprite of a texel or two apart from the rest, takes the
+	radius about it as a clear texel does: a sprite's stray bits are no
+	sprites of their own, whose radius of a texel would be a pit in the
+	fade across the sprite's middle, #1890; a sheet of specks alone keeps
+	its typical one) */
+	for (index = 0; index < count; index++)
+		if (inside[index] && radius[index] < SPECK_RADIUS)
+			radius[index] = 0.0f;
 	for (pass = 0; pass < 3; pass++)
 	{
 		memcpy(scratch, radius, sizeof(float) * count);
@@ -288,8 +346,6 @@ int xgpu_vulkan_thickness_bake(const uint32_t *texels, uint32_t width, uint32_t 
 			{
 				float largest = scratch[(size_t)y * width + x];
 
-				if (largest > 0.0f)
-					continue;
 				if (x > 0 && scratch[(size_t)y * width + x - 1] > largest)
 					largest = scratch[(size_t)y * width + x - 1];
 				if (x + 1 < width && scratch[(size_t)y * width + x + 1] > largest)
@@ -302,10 +358,17 @@ int xgpu_vulkan_thickness_bake(const uint32_t *texels, uint32_t width, uint32_t 
 			}
 		}
 	}
+	/* the typical radius where no sprite's reached, and smoothed: a sprite's
+	radius meets its neighbour's, or the typical one, over a few texels, not
+	in a step (a step in the radius is one in the soft fade's span, #1890) */
+	for (index = 0; index < count; index++)
+		radius[index] = radius[index] > 0.0f ? radius[index] : typical;
+	for (pass = 0; pass < 2; pass++)
+		blur(radius, scratch, width, height);
 	for (index = 0; index < count; index++)
 	{
 		thickness[index * 4 + 0] = encoded(height_map[index]);
-		thickness[index * 4 + 1] = encoded(radius[index] > 0.0f ? radius[index] : typical);
+		thickness[index * 4 + 1] = encoded(radius[index]);
 		thickness[index * 4 + 2] = 0;
 		thickness[index * 4 + 3] = 0;
 	}

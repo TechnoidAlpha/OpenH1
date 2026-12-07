@@ -1989,6 +1989,13 @@ static char *report_text(const char *name, int crash)
 		{
 			report_frame_summary(micros, at_ms, count, now_ms, summary, 4096);
 			REPORT_PRINT("%s", summary);
+			/* (so that a long frame lines up with the keys and the readings
+			around it: the game reads its input at each frame's start, after
+			a long frame, so the steps that catch up its time take the input
+			as it is then, not as it was before it) */
+			if (strstr(summary, "Longest frames:\n"))
+				REPORT_PRINT("(the input trace's clock, input.txt's, read %.3f s as these were counted: a frame N s "
+					"ago is at that less N there)\n", input_trace_now_ns() / 1e9);
 			if (count)
 			{
 				report_gpu_summary(micros, work, count, summary, 4096);

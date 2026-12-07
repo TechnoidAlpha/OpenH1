@@ -17,6 +17,7 @@ frames).
 
 #include "host.h"
 #include "xgpu.h"
+#include "xgpu_backend.h"
 #include "xgpu_spirv.h"
 #include "xgpu_stream.h"
 #include "xgpu_vulkan.h"
@@ -51,6 +52,8 @@ static struct
 	struct xgpu_vulkan_pipeline_description compose;
 	/* (the fog screen the compose applies: xgpu_vulkan_lt_fog_screen) */
 	struct xgpu_vulkan_lt_fog_screen fog_screen;
+	/* (the compose's next: its undrawn pixels the window's clear) */
+	int undrawn_clear;
 } lt;
 
 void xgpu_vulkan_lt_guides(struct xgpu_vulkan_image *guides)
@@ -503,6 +506,13 @@ static void lt_compose_with(struct xgpu_vulkan_pipeline_description *compose, Vk
 	compose->primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
 	/* (the colour alone: the window's alpha as the passes left it) */
 	compose->color_mask = 7;
+	/* (its pixels written whole, alpha 1; at a pixel no surface of it
+	covers, the fog screen over what is there, premultiplied by its
+	coverage: lt/compose.frag's fog_screen_over) */
+	compose->blend = 1;
+	compose->blend_source = XGPU_BLEND_ONE;
+	compose->blend_destination = XGPU_BLEND_ONE_MINUS_SOURCE_ALPHA;
+	compose->blend_operation = XGPU_BLEND_ADD;
 	compose->color_format = format;
 	compose->samples = 1;
 }
@@ -584,6 +594,11 @@ void xgpu_vulkan_lt_compose_prepare(uint8_t format)
 		(void)xgpu_vulkan_pipeline_prepare(&lt.compose);
 }
 
+void xgpu_vulkan_lt_compose_clear(int clear)
+{
+	lt.undrawn_clear = clear != 0;
+}
+
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
 	int decals_alone)
@@ -616,7 +631,8 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	specular pass's albedo, lt/compose.frag) */
 	params.sizes[1] = 1;
 	/* (HALO_LT2_HIGHLIGHT_VIEW, checking: 1 the lights' highlight
-	times the specular pass's albedo alone, 2 that albedo, 3 the highlight,
+	times the specular pass's albedo alone, 2 that albedo, 3 the highlight;
+	4 at a model's pixel its R over 2 (red) and the objects' share (green),
 	in the compose's place: lt/compose.frag) */
 	{
 		static unsigned seen;
@@ -627,7 +643,7 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 			const char *given = getenv("HALO_LT2_HIGHLIGHT_VIEW");
 
 			view = given ? atoi(given) : 0;
-			if (view < 0 || view > 3)
+			if (view < 0 || view > 4)
 				view = 0;
 		}
 		params.sizes[2] = view;
@@ -636,6 +652,10 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	memcpy(params.fog_screen_colours, lt.fog_screen.colours, sizeof(params.fog_screen_colours));
 	params.fog_screen_count[0] = lt.fog_screen.layers;
 	params.fog_screen_count[1] = lt.fog_screen.fans;
+	/* (z 1: the pixels it does not light are the window's clear, no sky
+	drawn over it: xgpu_vulkan_lt_compose_clear, lt/compose.frag's
+	fog_undrawn) */
+	params.fog_screen_count[2] = lt.undrawn_clear ? 1.0f : 0.0f;
 	lt_triangle_draw(into, rectangle, pass, &params, &lt.compose, textures, 7, 'C');
 	return 1;
 }

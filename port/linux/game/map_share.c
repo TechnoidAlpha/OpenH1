@@ -78,6 +78,8 @@ what it says it has grows.
 hashing thread allocates what the game's thread frees) */
 #undef malloc
 #undef free
+#undef calloc
+#undef strdup
 #undef realloc
 
 /* port_config.c's, network_game_globals.c's, network_server_message_handler.c's,

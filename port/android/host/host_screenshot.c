@@ -422,3 +422,138 @@ int host_screenshot_write_later(struct host_render_later_pixels *pixels, uint32_
 		pixels->release(pixels);
 	return written;
 }
+
+/* ---------- READ_THUMBNAIL's pictures (host_render_stream.c's read_thumbnail)
+
+A kept checkpoint's small picture of the frame: the frame's copy waited for
+here, on a thread of its own, and its middle (cut to the picture's shape)
+sampled at samples by samples points a texel, each point read as the
+screenshot's pixels are (display.hdr's tone mapped, xgpu_hdr_sdr_pixel;
+display.output_depth's rounded to 8 bits), their mean the texel: what the
+game made of the whole frame read back and tone mapped on the render
+thread (checkpoint_history.c's checkpoint_shot_sample), from its few points
+alone, with the render thread and the game waiting for neither */
+
+struct thumbnail_job
+{
+	struct host_render_later_pixels *later;
+	uint32_t source_width, source_height, width, height, samples;
+	unsigned char *rgb;
+	uint32_t *done;
+};
+
+/* a point of the frame as BGRA8, as the screenshot's pixels read */
+static void thumbnail_point(const void *pixels, int format, size_t at, unsigned char bgra[4])
+{
+	if (format == HOST_RENDER_LATER_HALVES)
+	{
+		const uint16_t *from = (const uint16_t *)pixels + at * 4;
+		float rgba[4] = { half_value(from[0]), half_value(from[1]), half_value(from[2]), half_value(from[3]) };
+
+		xgpu_hdr_sdr_pixel(rgba, bgra);
+	}
+	else if (format == HOST_RENDER_LATER_DEEP)
+	{
+		const uint16_t *from = (const uint16_t *)pixels + at * 4;
+
+		bgra[0] = (unsigned char)((from[2] * 255u + 32767u) / 65535u);
+		bgra[1] = (unsigned char)((from[1] * 255u + 32767u) / 65535u);
+		bgra[2] = (unsigned char)((from[0] * 255u + 32767u) / 65535u);
+		bgra[3] = (unsigned char)((from[3] * 255u + 32767u) / 65535u);
+	}
+	else
+		memcpy(bgra, (const unsigned char *)pixels + at * 4, 4);
+}
+
+/* the frame's middle (cut to the picture's shape) sampled into rgb: width
+by height texels, each the mean of samples by samples points */
+static void thumbnail_sample(const void *pixels, int format, uint32_t source_width, uint32_t source_height,
+	unsigned char *rgb, uint32_t width, uint32_t height, uint32_t samples)
+{
+	uint64_t crop_width = source_width, crop_height = source_height, x0 = 0, y0 = 0;
+	uint32_t x, y, sx, sy, channel, n = samples;
+
+	if ((uint64_t)source_width * height > (uint64_t)source_height * width)
+	{
+		crop_width = (uint64_t)source_height * width / height;
+		x0 = (source_width - crop_width) / 2;
+	}
+	else
+	{
+		crop_height = (uint64_t)source_width * height / width;
+		y0 = (source_height - crop_height) / 2;
+	}
+	for (y = 0; y < height; y++)
+	{
+		for (x = 0; x < width; x++)
+		{
+			uint32_t sums[3] = { 0, 0, 0 };
+
+			for (sy = 0; sy < n; sy++)
+			{
+				uint64_t py = y0 + ((uint64_t)y * n + sy) * crop_height / ((uint64_t)height * n);
+
+				for (sx = 0; sx < n; sx++)
+				{
+					uint64_t px = x0 + ((uint64_t)x * n + sx) * crop_width / ((uint64_t)width * n);
+					unsigned char bgra[4];
+
+					thumbnail_point(pixels, format, (size_t)(py * source_width + px), bgra);
+					sums[0] += bgra[2];
+					sums[1] += bgra[1];
+					sums[2] += bgra[0];
+				}
+			}
+			for (channel = 0; channel < 3; channel++)
+				rgb[((size_t)y * width + x) * 3 + channel] = (unsigned char)(sums[channel] / (n * n));
+		}
+	}
+}
+
+static int SDLCALL thumbnail_run(void *data)
+{
+	struct thumbnail_job *job = data;
+	const void *pixels = job->later->wait(job->later);
+	uint32_t result = 2u;
+
+	if (pixels)
+	{
+		thumbnail_sample(pixels, job->later->format, job->source_width, job->source_height, job->rgb, job->width,
+			job->height, job->samples);
+		result = 1u;
+	}
+	job->later->release(job->later);
+	__atomic_store_n(job->done, result, __ATOMIC_RELEASE);
+	SDL_free(job);
+	return 0;
+}
+
+int host_screenshot_thumbnail(struct host_render_later_pixels *pixels, uint32_t source_width, uint32_t source_height,
+	unsigned char *rgb, uint32_t width, uint32_t height, uint32_t samples, uint32_t *done)
+{
+	struct thumbnail_job *job = SDL_calloc(1, sizeof(*job));
+	SDL_Thread *thread;
+
+	if (!job)
+	{
+		pixels->release(pixels);
+		return 0;
+	}
+	job->later = pixels;
+	job->source_width = source_width;
+	job->source_height = source_height;
+	job->rgb = rgb;
+	job->width = width;
+	job->height = height;
+	job->samples = samples;
+	job->done = done;
+	thread = SDL_CreateThread(thumbnail_run, "thumbnail", job);
+	if (!thread)
+	{
+		pixels->release(pixels);
+		SDL_free(job);
+		return 0;
+	}
+	SDL_DetachThread(thread);
+	return 1;
+}

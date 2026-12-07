@@ -10,8 +10,9 @@
 // where the ray met the scene or a sky that is not black, 0 not (the glass's reflection stage reads it in its cube
 // map's texel's place: xgpu_spirv.c's lt_reflection_texel; Halo's mask, tint and Fresnel after it).
 // Its brightness the level's reflection scale (lt2_reflect_scale.glsl's default: glass's shader has no evaluation).
-// own: block y nonzero, each texel taken cleared (the stream's glass_trace: its layer cleared whole once a
-// submission); the layer's rectangle (its window's corners, which may be another size than lt2's frame: the window's, where
+// own: block w nonzero, glass's own (below); block y nonzero, each texel taken cleared (the stream's glass_trace: its layer cleared whole once a
+// submission); block z nonzero, anchored (lt2_reflect_glass_anchor.comp takes it after): a glass pixel's a is 0.5 plus
+// half the share that met, so that one whose ray met nothing is still told from no glass; the layer's rectangle (its window's corners, which may be another size than lt2's frame: the window's, where
 // lt2 lights a reduced one) and its width in pixels for the rays' cone.
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -20,6 +21,9 @@
 #include "lt2_reflect.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+
+// (glass's reflectance head-on, one face: ((1.5 - 1) / (1.5 + 1))^2; lt2_glass.comp's)
+#define LT2_GLASS_F0 0.04
 
 void main()
 {
@@ -43,7 +47,24 @@ void main()
     float met;
     vec3 radiance = lt2_reflect_ray(p + l * lt2_ray_lift(wide), l, LT2_MASK_REFLECTIONS,
         vec2(wide, lt2_pixel_angle(width)), pass.lane[LT2_LANE_REFLECT].z, met);
-    // (the level's scale, lifting no higher than a glass's cube map's white: lt2_reflect_scale_ceiling's 1)
+    // (block w nonzero, glass's own reflection (shader_transparent_glass): the light glass reflects, its Fresnel at the
+    // view times the ray's radiance as traced (no level's scale: that scale matches a cube map's art, not light), rgb,
+    // and that Fresnel in a, which lt2_reflect_glass_add.comp adds to the window in its place before the draw, the draw's own reflection then none: lt2_glass.comp's Fresnel, a pane's two faces
+    // from glass's 4% head-on, never the glass shader's reflection art, whose cube map stood for the world about it,
+    // not for what the pane sees. The surface's normal is the one the mirror vector was turned by (its bump's in it):
+    // l = v - 2 (v.n) n, so n lies along l - v)
+    if (own.block.w != 0)
+    {
+        vec3 v = normalize(p - pass.camera[0].xyz), m = l - v;
+        vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
+        float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
+        float strength = 2.0 * schlick / (1.0 + schlick);
+        imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)) * strength, strength));
+        return;
+    }
+    // (else the light the draw's reflection stage takes in its cube map's texel's place: the level's scale, lifting no
+    // higher than a glass's cube map's white (lt2_reflect_scale_ceiling's 1), as the cube map's art is scaled)
     radiance = lt2_reflect_scaled(radiance, lt2_reflect_scale_default(), 1.0);
-    imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)), met));
+    imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(radiance, vec3(0.0)),
+        own.block.z != 0 ? 0.5 + 0.5 * met : met));
 }

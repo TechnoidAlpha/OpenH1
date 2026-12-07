@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- The question as GOAT Settings' changes' REVERT ALL is pressed (screens/goat_changes.xml), a pop-up over them:
-OK lets go of every change waiting and goes back to Settings; CANCEL and B close the question. -->
+<!-- The question as GOAT Settings' changes' REVERT is pressed (screens/goat_changes.xml), a pop-up over Settings in
+the changes' place: OK lets go of every change waiting; CANCEL goes back to the changes ("goat changes" opens them again in its place); B closes it. -->
 <screen name="goat_revert_all">
 	<dialog title="ARE YOU SURE?" text="Revert all settings back to their previous state?" style="alert">
 		<list focus="cancel">
 			<item id="ok" label="OK" do="goat changes revert ok"/>
-			<item id="cancel" label="CANCEL" do="back"/>
+			<item id="cancel" label="CANCEL" do="goat changes"/>
 		</list>
 	</dialog>
 </screen>

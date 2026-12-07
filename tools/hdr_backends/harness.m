@@ -860,6 +860,7 @@ static void draws_test(NSString *dir)
 	static float colors[2 * PIXELS * 4], had[PIXELS * 4], vulkan[PIXELS * 4], metal[PIXELS * 4];
 	unsigned spirv_offset = 0, msl_offset = 0, spirv_constants = 0, msl_constants = 0, seed = 12345;
 	int pixel, channel, draws = 0, compared = 0, unclamped = 0, self_illuminated = 0, interlocked_draws = 0, emitted = 0;
+	int flares_past = 0;
 	NSUInteger line;
 
 	if (!index || lines.count < 2 || sscanf(lines[0].UTF8String, "blend_constant %u %u ps_c0 %u %u", &spirv_offset,
@@ -1009,6 +1010,29 @@ static void draws_test(NSString *dir)
 					emitted += v > colors[pixel * 4 + channel] + 0.01f;
 				}
 			}
+			if (XGPU_HDR_IS_FLARE(tag))
+			{
+				/* (a lens flare: the reference's sum, each channel clipped at
+				max(what the pixel had, the lights' ceiling), what passes it
+				spilled into the others; past white where it adds past it) */
+				float flared[3], had_rgb[3], source[4];
+
+				for (channel = 0; channel < 4; channel++)
+					source[channel] = colors[pixel * 4 + channel];
+				for (channel = 0; channel < 3; channel++)
+					had_rgb[channel] = had[pixel * 4 + channel];
+				xgpu_hdr_flare(flared, had_rgb, source, XGPU_HDR_FLARE_BOOST(tag), XGPU_HDR_CEILING_LIGHT_VALUE,
+					XGPU_HDR_FLARE_SPILL);
+				for (channel = 0; channel < 3; channel++)
+				{
+					float v = vulkan[pixel * 4 + channel];
+
+					if (fabsf(v - flared[channel]) > 0.003f + 0.002f * flared[channel])
+						FAIL("%s: pixel %d channel %d: %.5f, the reference's %.5f", name, pixel, channel, (double)v,
+							(double)flared[channel]);
+					flares_past += v > 1.0f && had_rgb[channel] < 1.0f;
+				}
+			}
 			if (XGPU_HDR_GLOW(tag))
 			{
 				/* (a glow's ceiling is its brightest channel's) */
@@ -1021,10 +1045,12 @@ static void draws_test(NSString *dir)
 		}
 	}
 	printf("draws: %d draws (%d interlocked), %d values compared between the backends, %d past 1 unclamped, "
-		"%d past 1 self-illuminated, %d gained\n", draws, interlocked_draws, compared, unclamped, self_illuminated,
-		emitted);
-	if (draws != 144 || interlocked_draws != 72)
-		FAIL("draws: %d drawn (%d interlocked), not 144 (72)", draws, interlocked_draws);
+		"%d past 1 self-illuminated, %d gained, %d flared past 1\n", draws, interlocked_draws, compared, unclamped,
+		self_illuminated, emitted, flares_past);
+	if (draws != 148 || interlocked_draws != 74)
+		FAIL("draws: %d drawn (%d interlocked), not 148 (74)", draws, interlocked_draws);
+	if (flares_past < PIXELS / 4)
+		FAIL("draws: %d values flared past 1", flares_past);
 	if (emitted < PIXELS)
 		FAIL("draws: %d values gained by the boost", emitted);
 	if (unclamped < PIXELS)

@@ -1,13 +1,14 @@
-/* The keys and mouse buttons the game holds are what the system holds as it
-takes its input (port/linux/src/sdl_platform.c: input_held_take and the
-events' parts, taken whole), not what the events left held: a release lost
-on its way leaves nothing held; a tap between two readings counts once; a
-press counts at the reading after its event; nothing is held without the
-focus, and a key down as the focus comes is ignored until let go of; a
-layer that cannot be read (macOS's without Input Monitoring) is found and
-left; the mouse's button that closes a menu fires nothing; a scripted run's
-Return stays held. The input trace (input_trace.c, whole) records where the
-events and the layer read disagree. */
+/* The keys and mouse buttons the game holds are what the system's state
+holds as it takes its input (port/linux/src/sdl_platform.c: input_held_take
+and the events' parts, taken whole), one state, not what SDL's events or
+state left held: a release lost on its way leaves nothing held; SDL's state
+decides only where the system has none; a tap between two readings counts
+once; a press counts at the reading after its event; nothing is held
+without the focus, and a key down as the focus comes is ignored until let
+go of; the mouse's button that closes a menu fires nothing; a scripted
+run's Return stays held. Where the system's state and SDL's disagree a
+while, the cause ring (input_trace.c, whole: SDL's last key, button, focus
+and text input events) is written into the trace once, naming the key. */
 #include "harness.h"
 
 #include <pthread.h>
@@ -29,10 +30,13 @@ typedef int SDL_Scancode;
 #define SDL_BUTTON_MASK(button) (1u << ((button) - 1))
 #define PLATFORM_MOUSE_BUTTON_COUNT 8
 #define INPUT_MOUSE SDL_SCANCODE_COUNT
+/* (SDL_Keymod's) */
+#define SDL_KMOD_LSHIFT 0x0001
 
 static unsigned long long now_ns = 5000000000ull;
 unsigned long long input_trace_now_ns(void) { return now_ns; }
 static Uint64 SDL_GetTicks(void) { return now_ns / 1000000ull; }
+static Uint64 SDL_GetTicksNS(void) { return now_ns; }
 void halo_input_name(int input, char *name, size_t size)
 {
 	snprintf(name, size, "%s", input == SDL_SCANCODE_W ? "W" : input == SDL_SCANCODE_D ? "D" :
@@ -68,6 +72,9 @@ static unsigned char mouse_buttons_pressed[PLATFORM_MOUSE_BUTTON_COUNT];
 static unsigned mouse_buttons_down;
 static BOOL scoreboard_pointer_active;
 static BOOL test_menu_run(void) { return FALSE; }
+/* SDL's text input */
+static BOOL text_input;
+static BOOL screen_keyboard_active(void) { return text_input; }
 /* (test_menu_keys: debug.test_input "menu:...") */
 static int test_enter_held;
 static int scripted_enter;
@@ -80,7 +87,8 @@ static int platform_test_menu_keys(char *typed, int size, int *enter)
 }
 static void queue_test_keystroke(BYTE virtual_key, CHAR ascii) { (void)virtual_key; (void)ascii; }
 
-/* the host: what SDL's state and the system's (one layer, sources) hold */
+/* the host: what SDL's state and the system's (one state, system_source;
+none, 0) hold */
 static unsigned char sdl_keys[SDL_SCANCODE_COUNT], system_keys[SDL_SCANCODE_COUNT];
 static unsigned char sdl_buttons[PLATFORM_MOUSE_BUTTON_COUNT], system_buttons[PLATFORM_MOUSE_BUTTON_COUNT];
 static int system_source = INPUT_SOURCE_X11;
@@ -124,18 +132,35 @@ static int read_button(int button)
 	return held;
 }
 
+/* a key's event as SDL brings it (the cause ring has it: input_trace_event) */
+static void key_event(int scancode, int down, int repeat, int modifiers)
+{
+	input_trace_cause(now_ns, INPUT_CAUSE_KEY, scancode, down, repeat, modifiers);
+	input_held_key_event(scancode, down, repeat);
+}
+
 /* a key pressed, as the keyboard, SDL and the system have it */
 static void key_down(int scancode)
 {
 	sdl_keys[scancode] = system_keys[scancode] = 1;
-	input_held_key_event(scancode, 1, 0);
+	key_event(scancode, 1, 0, 0);
 }
 
 /* the focus, as the window's events bring it */
 static void focus(void)
 {
+	input_trace_cause(now_ns, INPUT_CAUSE_FOCUS_GAINED, 0, 0, 0, 0);
 	input_state.focused = TRUE;
 	input_held_focus_gained();
+}
+
+static int count_of(const char *text, const char *what)
+{
+	int count = 0;
+
+	for (text = strstr(text, what); text; text = strstr(text + 1, what))
+		count++;
+	return count;
 }
 
 int main(int argc, char **argv)
@@ -148,51 +173,172 @@ int main(int argc, char **argv)
 	pump();
 	CASE("lost_release")
 	{
-		/* D pressed: the X server's state is read once it holds a press */
+		/* D pressed: the X server's state, the one read */
 		key_down(SDL_SCANCODE_D);
 		pump();
 		CHECK(read_key(SDL_SCANCODE_D), "D not held at the reading after its press");
 		CHECK(strstr(logged, "input: the keys held are read from the X server's state"), "log: %s", logged);
-		/* let go of; its release never reaches SDL (whose state holds it
-		too, as macOS's did) */
+		/* let go of; its release never reaches SDL, whose state holds it (as
+		macOS's did) */
 		system_keys[SDL_SCANCODE_D] = 0;
 		pump();
 		CHECK(!read_key(SDL_SCANCODE_D), "D held after it was let go of");
 		pump();
 		CHECK(!read_key(SDL_SCANCODE_D), "D held after it was let go of");
-		/* (logged once it has been so a while: a shorter while is a release
-		on its way) */
-		CHECK(!strstr(logged, "its release never came"), "logged at once: %s", logged);
+		/* (written once it has been so a while: a shorter while is a
+		release on its way) */
+		CHECK(!strstr(logged, "input: D:"), "logged at once: %s", logged);
 		for (index = 0; index < 40; index++)
 			pump();
 		CHECK(!read_key(SDL_SCANCODE_D), "D held after it was let go of");
-		CHECK(strstr(logged, "input: D held by its events, but the X server's state has it up: its release never came"),
-			"log: %s", logged);
+		CHECK(count_of(logged, "input: D: SDL's state holds it, the X server's state lets go of it for 100 ms: SDL's "
+			"last events are in the input trace") == 1, "log: %s", logged);
 		text = input_trace_text(30, NULL);
-		CHECK(text && strstr(text, "D: its events hold it, the X server's state has it up (its release never came)"),
+		CHECK(text && strstr(text, "D: SDL's state holds it, the X server's has it up (its release never reached SDL), "
+			"a while: the last events SDL took, oldest first"), "trace: %s", text ? text : "");
+		CHECK(text && strstr(text, ": focus gained, modifiers -\n") && strstr(text, ": key D down, modifiers -\n"),
 			"trace: %s", text ? text : "");
+		CHECK(text && count_of(text, "a while: the last events") == 1, "the ring written more than once: %s", text);
 		free(text);
-		/* pressed again: held, and a release that comes lets it go */
-		input_held_key_event(SDL_SCANCODE_D, 1, 1);
+		/* pressed again: held, and its release (which comes) lets it go */
+		key_event(SDL_SCANCODE_D, 1, 1, 0);
 		system_keys[SDL_SCANCODE_D] = 1;
 		pump();
 		CHECK(read_key(SDL_SCANCODE_D), "D not held when pressed again");
 		sdl_keys[SDL_SCANCODE_D] = system_keys[SDL_SCANCODE_D] = 0;
-		input_held_key_event(SDL_SCANCODE_D, 0, 0);
+		key_event(SDL_SCANCODE_D, 0, 0, 0);
 		pump();
 		CHECK(!read_key(SDL_SCANCODE_D), "D held after its release");
+		text = input_trace_text(30, NULL);
+		CHECK(text && strstr(text, "D: SDL's state and the X server's agree again (held)"), "trace: %s", text ? text : "");
+		free(text);
+	}
+	else CASE("press_missed")
+	{
+		/* the system holds W, whose press never reached SDL: held, the one
+		state read */
+		system_keys[SDL_SCANCODE_W] = 1;
+		key_event(SDL_SCANCODE_LSHIFT, 1, 0, SDL_KMOD_LSHIFT);
+		pump();
+		CHECK(read_key(SDL_SCANCODE_W), "W the system holds not held");
+		for (index = 0; index < 10; index++)
+			pump();
+		CHECK(read_key(SDL_SCANCODE_W), "W the system holds not held");
+		CHECK(strstr(logged, "input: W: SDL's state lets go of it, the X server's state holds it for 100 ms"),
+			"log: %s", logged);
+		text = input_trace_text(30, NULL);
+		CHECK(text && strstr(text, "W: the X server's state holds it, SDL's has it up (its press never reached SDL)"),
+			"trace: %s", text ? text : "");
+		CHECK(text && strstr(text, ": key Left Shift down, modifiers lshift\n"), "trace: %s", text ? text : "");
+		free(text);
+	}
+	else CASE("session")
+	{
+		/* macOS without Input Monitoring: the session's state, which SDL's
+		does not outvote */
+		system_source = INPUT_SOURCE_SESSION;
+		sdl_keys[SDL_SCANCODE_W] = 1;
+		key_event(SDL_SCANCODE_W, 1, 0, 0);
+		pump();
+		CHECK(read_key(SDL_SCANCODE_W), "W pressed not counted");
+		pump();
+		CHECK(!read_key(SDL_SCANCODE_W), "W held by SDL's state alone");
+		CHECK(strstr(logged, "input: the keys held are read from the session's state"), "log: %s", logged);
+		CHECK(strstr(logged, "input: the mouse's buttons held are read from the session's state"), "log: %s", logged);
 	}
 	else CASE("lost_release_sdl")
 	{
-		/* no system layer (native Wayland): SDL's state, whose release the
-		events lost on the way (its queue full) */
+		/* no system state (native Wayland, Android): SDL's */
 		system_source = 0;
 		key_down(SDL_SCANCODE_W);
 		pump();
 		CHECK(read_key(SDL_SCANCODE_W), "W not held");
+		CHECK(strstr(logged, "input: the keys held are read from SDL's state"), "log: %s", logged);
 		sdl_keys[SDL_SCANCODE_W] = 0;
 		pump();
 		CHECK(!read_key(SDL_SCANCODE_W), "W held though SDL has it up");
+	}
+	else CASE("dropped_release")
+	{
+		/* debug.drop_key_releases: SDL's state taken to hold D, the system's
+		has it up */
+		key_down(SDL_SCANCODE_D);
+		pump();
+		CHECK(read_key(SDL_SCANCODE_D), "D not held");
+		sdl_keys[SDL_SCANCODE_D] = system_keys[SDL_SCANCODE_D] = 0;
+		input_held_release_dropped(SDL_SCANCODE_D);
+		for (index = 0; index < 10; index++)
+			pump();
+		CHECK(!read_key(SDL_SCANCODE_D), "D held after it was let go of");
+		CHECK(strstr(logged, "input: D: SDL's state holds it, the X server's state lets go of it"), "log: %s", logged);
+		/* pressed again: no longer dropped */
+		key_down(SDL_SCANCODE_D);
+		pump();
+		sdl_keys[SDL_SCANCODE_D] = system_keys[SDL_SCANCODE_D] = 0;
+		key_event(SDL_SCANCODE_D, 0, 0, 0);
+		pump();
+		text = input_trace_text(30, NULL);
+		CHECK(text && strstr(text, "D: SDL's state and the X server's agree again (held)"), "trace: %s", text ? text : "");
+		free(text);
+	}
+	else CASE("cause_ring")
+	{
+		/* the ring's last INPUT_TRACE_CAUSES events, text input too, oldest
+		first; a key repeating; written again only after a while */
+		text_input = TRUE;
+		pump();
+		text_input = FALSE;
+		pump();
+		for (index = 0; index < INPUT_TRACE_CAUSES - 3; index++)
+			input_trace_cause(now_ns, INPUT_CAUSE_BUTTON, SDL_BUTTON_LEFT, index & 1, 0, 0);
+		key_event(SDL_SCANCODE_D, 1, 1, SDL_KMOD_LSHIFT);
+		system_keys[SDL_SCANCODE_W] = 1;
+		for (index = 0; index < 10; index++)
+			pump();
+		text = input_trace_text(30, NULL);
+		CHECK(text && !strstr(text, "focus gained"), "the ring kept more than its events: %s", text ? text : "");
+		CHECK(text && strstr(text, ": text input started, modifiers -\n") &&
+			strstr(text, ": text input stopped, modifiers -\n"), "trace: %s", text ? text : "");
+		CHECK(text && strstr(text, ": key D down (repeat), modifiers lshift\n"), "trace: %s", text ? text : "");
+		CHECK(text && strstr(text, ": text input started") < strstr(text, ": key D down"), "not oldest first: %s",
+			text ? text : "");
+		CHECK(text && count_of(text, "  event at ") == INPUT_TRACE_CAUSES, "trace: %s", text ? text : "");
+		free(text);
+		/* another key at once: logged, the ring not written again */
+		system_keys[SDL_SCANCODE_RETURN] = 1;
+		for (index = 0; index < 10; index++)
+			pump();
+		CHECK(strstr(logged, "input: Return: SDL's state lets go of it, the X server's state holds it for 100 ms\n"),
+			"log: %s", logged);
+		text = input_trace_text(30, NULL);
+		CHECK(text && count_of(text, "a while: the last events") == 1, "the ring written twice at once: %s", text);
+		free(text);
+	}
+	else CASE("load")
+	{
+		/* W held as a map's load starts; no events are taken during it, and
+		W is let go of then: the first take after it reads the system's
+		state, before the queued release reaches the game or SDL */
+		key_down(SDL_SCANCODE_W);
+		pump();
+		CHECK(read_key(SDL_SCANCODE_W), "W not held before the load");
+		system_keys[SDL_SCANCODE_W] = 0;
+		now_ns += 2800000000ull;
+		pump();
+		CHECK(!read_key(SDL_SCANCODE_W), "W let go of during the load held after it");
+		/* the release's burst, late */
+		sdl_keys[SDL_SCANCODE_W] = 0;
+		key_event(SDL_SCANCODE_W, 0, 0, 0);
+		pump();
+		CHECK(!read_key(SDL_SCANCODE_W), "W held after its late release");
+		/* a tap during the load counts once after it */
+		now_ns += 2800000000ull;
+		key_event(SDL_SCANCODE_W, 1, 0, 0);
+		key_event(SDL_SCANCODE_W, 0, 0, 0);
+		pump();
+		CHECK(read_key(SDL_SCANCODE_W), "a tap during the load lost");
+		pump();
+		CHECK(!read_key(SDL_SCANCODE_W), "a tap during the load held");
 	}
 	else CASE("tap")
 	{
@@ -200,10 +346,10 @@ int main(int argc, char **argv)
 		key_down(SDL_SCANCODE_W);
 		pump();
 		sdl_keys[SDL_SCANCODE_W] = system_keys[SDL_SCANCODE_W] = 0;
-		input_held_key_event(SDL_SCANCODE_W, 0, 0);
+		key_event(SDL_SCANCODE_W, 0, 0, 0);
 		pump();
-		input_held_key_event(SDL_SCANCODE_W, 1, 0);
-		input_held_key_event(SDL_SCANCODE_W, 0, 0);
+		key_event(SDL_SCANCODE_W, 1, 0, 0);
+		key_event(SDL_SCANCODE_W, 0, 0, 0);
 		pump();
 		CHECK(read_key(SDL_SCANCODE_W), "a tap inside one reading not counted");
 		CHECK(!read_key(SDL_SCANCODE_W), "a tap counted twice");
@@ -222,7 +368,7 @@ int main(int argc, char **argv)
 		focus();
 		/* (and SDL's own press of a modifier held as the focus comes: X11) */
 		sdl_keys[SDL_SCANCODE_LSHIFT] = system_keys[SDL_SCANCODE_LSHIFT] = 1;
-		input_held_key_event(SDL_SCANCODE_LSHIFT, 1, 0);
+		key_event(SDL_SCANCODE_LSHIFT, 1, 0, SDL_KMOD_LSHIFT);
 		pump();
 		CHECK(!read_key(SDL_SCANCODE_W), "W pressed elsewhere held as the focus came");
 		CHECK(!read_key(SDL_SCANCODE_LSHIFT), "Shift held elsewhere counted as the focus came");
@@ -233,7 +379,7 @@ int main(int argc, char **argv)
 		free(text);
 		/* let go of, then pressed: held */
 		sdl_keys[SDL_SCANCODE_W] = system_keys[SDL_SCANCODE_W] = 0;
-		input_held_key_event(SDL_SCANCODE_W, 0, 0);
+		key_event(SDL_SCANCODE_W, 0, 0, 0);
 		pump();
 		CHECK(!read_key(SDL_SCANCODE_W), "W held once let go of");
 		key_down(SDL_SCANCODE_W);
@@ -260,29 +406,6 @@ int main(int argc, char **argv)
 		input_held_forget();
 		pump();
 		CHECK(!read_key(SDL_SCANCODE_W), "W held without the focus");
-	}
-	else CASE("unreadable")
-	{
-		/* macOS's HID state without Input Monitoring: every key up */
-		int press;
-
-		system_source = INPUT_SOURCE_HID;
-		for (press = 0; press < 5; press++)
-		{
-			sdl_keys[SDL_SCANCODE_W] = 1;
-			input_held_key_event(SDL_SCANCODE_W, 1, 0);
-			pump();
-			CHECK(read_key(SDL_SCANCODE_W), "W (press %d) not held: the layer that cannot be read was", press);
-			pump();
-			CHECK(read_key(SDL_SCANCODE_W), "W (press %d) not held at the next reading", press);
-			sdl_keys[SDL_SCANCODE_W] = 0;
-			input_held_key_event(SDL_SCANCODE_W, 0, 0);
-			pump();
-			CHECK(!read_key(SDL_SCANCODE_W), "W held after its release");
-		}
-		CHECK(strstr(logged, "input: the HID system's state of the keys did not hold 4 presses SDL held: not read"),
-			"log: %s", logged);
-		CHECK(!strstr(logged, "read from the HID system's"), "log: %s", logged);
 	}
 	else CASE("menu_click")
 	{

@@ -203,7 +203,8 @@ object's place with another's cluster references).
 
 A header of 512 bytes (`OH1DEMO`, the format's version (4), the build, the
 network version, the game state's allocations' checksum, the connection,
-the rate, the difficulty, the game's rules, the map), then blocks, each packed with zlib on a
+the rate, the difficulty, the game's rules, the dead bodies it keeps, the
+map), then blocks, each packed with zlib on a
 thread of its own as the game plays (`demo_writer_*`): a second of records
 (`R`), a snapshot the playback takes (`K`: the start, a reload) or one only
 a seek takes (`k`). A record is its type (a byte), its length (4 bytes) and
@@ -252,8 +253,11 @@ settings of the machine it plays on: the players' animation enhancements
 turning with the aim, and their way of picking up a second weapon
 (`game.auto_pickup`), whether it played OpenH1's fixes of the
 original's simulation (a Legacy game plays the original's), and whether its
-players hijacked vehicles (`game.vehicle_hijack`), as the recorded
-game had them (`network_standard.c`'s `network_standard_demo_rules`). A
+players hijacked vehicles (`game.vehicle_hijack`), and what an MCC map's
+scripts were told of MCC's breadcrumbs nav points (`game.mcc_breadcrumbs`), as the recorded
+game had them (`network_standard.c`'s `network_standard_demo_rules`), and
+the dead bodies a multiplayer game kept (`game.max_bodies`,
+`network_standard_max_bodies`). A
 host's recording plays the hijack rule as its record had it each tick (the
 G records' network game), so that Host Controls' change of it during the
 game plays back too. Nothing a machine's drawing settings

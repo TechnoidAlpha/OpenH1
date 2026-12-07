@@ -8,9 +8,11 @@ game does not carry: the player puts them in a folder beside the game (or
 names one in HALO_FSR4_DIR). On Windows they are loaded as they are; on
 Linux through ffx-vk-linux (port/third_party/ffx-vk-linux), a loader of
 Windows DLLs with no Wine, built beside the game as libffx_vk_linux.so.
-Anywhere they are missing, the GPU has no FSR 4 (AMD's own check: RDNA 3
-and 4, and the integrated RDNA 3.5), or anything fails, FSR 3.1, ours
-(xgpu_vulkan_fsr.c), upscales as before. Render thread alone, as the core.
+Anywhere they are missing, the GPU has no FSR 4 (AMD's own check: the
+Radeon RX 6000, 7000 and 9000 series, and some of AMD's integrated GPUs),
+FSR 4's picture is found black where the view is not, or anything fails,
+FSR 3.1, ours (xgpu_vulkan_fsr.c), upscales as before. Render thread alone,
+as the core.
 */
 
 #ifndef XGPU_VULKAN_FSR4_H
@@ -30,7 +32,9 @@ void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhys
 /* the window's view upscaled by FSR 4 into its destination; 0 where it is
 not (FSR 4 not here, or failed: FSR 3.1 then) */
 int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame);
-/* (the device idle) its contexts let go of */
+/* (the device idle) its contexts let go of; _stop: its check of its
+picture's readback alone (before the core's readbacks stop) */
 void xgpu_vulkan_fsr4_destroy(void);
+void xgpu_vulkan_fsr4_stop(void);
 
 #endif

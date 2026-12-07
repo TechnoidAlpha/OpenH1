@@ -13,12 +13,19 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
-CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order"]
+CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order", "named"]
 GAME = "port/linux/game/world_rt.c"
 CONTROLS = [
     # a material a draw makes sent with the next frame's, after the draw naming it (a stream's first frame composed
     # with surfaces the renderer has no material for)
     ("\tif (material)\n\t\tworld_rt_material_evals_send();\n", "", "order"),
+    # a record's draw named by its shader's tag as another shader's material (an environment shader on a model's
+    # as the shader's own)
+    ("\treturn address ? world_rt_material_find(address, permutation, as_model) : 0;",
+     "\treturn address ? world_rt_material_find(address, permutation, 0) : 0;", "named"),
+    # ... or its tag a stale one, the slot's first shader's
+    ("\t\t\tif (found[slot].shader == shader)\n\t\t\t\treturn found[slot].tag;",
+     "\t\t\treturn found[slot].tag;", "named"),
     # ... or its textures' slots after it
     ("\tworld_rt_textures_frame();\n\thalo_world_rt_material_evals(", "\thalo_world_rt_material_evals(", "order"),
     # every node's collision mesh its first permutation's, whatever the object has (a dead Jackal's shield, #1311)

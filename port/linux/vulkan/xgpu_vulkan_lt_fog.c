@@ -28,6 +28,8 @@ static struct
 	the constants and colours once one came */
 	float recorded[3][4];
 	int record;
+	/* the record's share of the fog at Classic's brightness (0 lit) */
+	float classic;
 	/* the atmosphere dominant at the eye (0 or 1: xgpu_vulkan_lt_fog_eye_share) */
 	float dominant;
 	/* the fog screen's depth ramp (xgpu_vulkan_lt_fog_screen_ramp) */
@@ -73,7 +75,7 @@ static uint32_t fog_colour(const float colour[4])
 }
 
 void xgpu_vulkan_lt_fog_record(const float plane[4], const float atmospheric[4], const float planar[4],
-	const float colours[2][4])
+	const float colours[2][4], float classic)
 {
 	memcpy(fog.recorded[0], plane, sizeof(fog.recorded[0]));
 	memcpy(fog.recorded[1], atmospheric, sizeof(fog.recorded[1]));
@@ -82,6 +84,7 @@ void xgpu_vulkan_lt_fog_record(const float plane[4], const float atmospheric[4],
 	fog.recorded[2][2] = (float)fog_colour(colours[0]);
 	fog.recorded[2][3] = (float)fog_colour(colours[1]);
 	fog.record = 1;
+	fog.classic = classic >= 0.0f && classic <= 1.0f ? classic : 0.0f;
 }
 
 /* the fog's twelve numbers as lt/fog.glsl's struct Fog holds them, from
@@ -143,6 +146,7 @@ int xgpu_vulkan_lt_fog_now(const float eye[3], float now[4][4])
 	memset(now[3], 0, sizeof(now[3]));
 	fog_rows(eye, (float (*)[4])now);
 	now[3][0] = fog.dominant;
+	now[3][1] = fog.record ? 1.0f - fog.classic : 1.0f;
 	return now[1][2] > 0.0f || now[2][1] > 0.0f;
 }
 

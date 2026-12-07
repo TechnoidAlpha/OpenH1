@@ -24,6 +24,12 @@
 //                                   (lt2_reflect_cube_mean.comp; 0 not measured)
 //   LT2_SCALE_RECORDS + 6 r         the measurement's samples: material (LT2_SCALE_NONE none), direction
 //                                   (octahedral), weight (the triangle's area share), lum(traced), classic(d), 0
+//   LT2_SCALE_CUBE_TILES + slot     a cube map's tile in the cube atlas plus 1 (0 none: not made yet, or past the
+//                                   atlas's LT2_SCALE_ATLAS_TILES)
+//
+// The cube atlas (LT2_SCALE_ATLAS, RGBA16F, lt2_reflect_cube_atlas.comp's): every cube map the materials reflect, each
+// an octahedral tile of LT2_SCALE_ATLAS_TILE texels a side, its texels C as stored (Halo's gamma), so that a pixel's
+// reflection can read classic's cube along its own reflected direction (the anchor: lt2_reflect_pixel.glsl).
 
 #ifndef LT2_REFLECT_SCALE_GLSL
 #define LT2_REFLECT_SCALE_GLSL
@@ -41,6 +47,12 @@
 #define LT2_SCALE_BUFFER (LT2_BUFFER_OWN_REFLECT + 1)
 // (the cube map's faces, copied into 2D images: +X, -X, +Y, -Y, +Z, -Z, as Vulkan's and D3D's cube faces)
 #define LT2_SCALE_FACES (LT2_IMAGE_OWN_REFLECT + 1)
+// (the cube atlas: LT2_SCALE_ATLAS_ACROSS tiles a row, as many rows; its slot the lane's first, free of the faces')
+#define LT2_SCALE_ATLAS LT2_IMAGE_OWN_REFLECT
+#define LT2_SCALE_ATLAS_TILE 64
+#define LT2_SCALE_ATLAS_ACROSS 16u
+#define LT2_SCALE_ATLAS_TILES 256u
+#define LT2_SCALE_CUBE_TILES (LT2_SCALE_RECORDS + LT2_SCALE_SAMPLES * LT2_SCALE_RECORD_WORDS)
 
 // (xgpu_stream.h's struct xgpu_world_rt_material_eval in the hit table: words 22 and 23 the reflection's
 // perpendicular and parallel colours (D3DCOLOR: brightness in alpha, the tint in rgb), slot 6 the cube map's)
@@ -164,6 +176,68 @@ vec3 lt2_scale_classic_environment(vec3 d, uint at)
     vec3 t = 0.5 * (lt2_scale_color(table.words[at + 22u]) + lt2_scale_color(table.words[at + 23u]));
     vec3 c2 = c * c, c4 = c2 * c2;
     return pow(mix(c4 * c4, c, t), vec3(2.2)) / max(lt2_scale_luminance(pow(t, vec3(2.2))), 1.0e-4);
+}
+
+// ---------- classic's cube term at a pixel (the anchor: lt2_reflect_pixel.glsl)
+
+// a material's cube map's tile in the atlas; false none (no cube map, not made yet)
+bool lt2_scale_atlas_tile(uint material, out uint tile)
+{
+    tile = 0u;
+    if (material >= LT2_SCALE_MATERIALS)
+        return false;
+    uint slot = table.words[LT2_EVAL_WORDS(material) + LT2_EVAL_CUBE_SLOT];
+    if (slot == 0u || slot >= LT2_SCALE_CUBE_SLOTS)
+        return false;
+    uint word = lt2_buffers[LT2_SCALE_BUFFER].words[LT2_SCALE_CUBE_TILES + slot];
+    if (word == 0u || word > LT2_SCALE_ATLAS_TILES)
+        return false;
+    tile = word - 1u;
+    return true;
+}
+
+// the atlas's texel of a tile along d (unit): the cube's C, bilinear within the tile (its border half a texel in, so
+// that no neighbour's texels bleed in)
+vec3 lt2_scale_atlas(uint tile, vec3 d)
+{
+    vec2 size = vec2(textureSize(lt2_float[LT2_SCALE_ATLAS], 0));
+    vec2 corner = vec2(float(tile % LT2_SCALE_ATLAS_ACROSS), float(tile / LT2_SCALE_ATLAS_ACROSS)) *
+        float(LT2_SCALE_ATLAS_TILE);
+    vec2 inside = clamp((lt2_scale_fold(d) * 0.5 + 0.5) * float(LT2_SCALE_ATLAS_TILE), vec2(0.5),
+        vec2(float(LT2_SCALE_ATLAS_TILE) - 0.5));
+    return clamp(textureLod(sampler2D(lt2_float[LT2_SCALE_ATLAS], lt2_linear), (corner + inside) / size, 0.0).rgb,
+        0.0, 1.0);
+}
+
+// classic's reflection along d (unit) at a pixel of the material, per unit of the compose's specular albedo there,
+// per channel (the header's rule at the pixel itself: its own direction, its own tint): an environment shader's
+// (lerp(C^8, C, T) / T)^2.2, T the reflection's tint lerped by the view as the material pass lerps it (f the shaded
+// normal's cosine to the camera's axis, squared: lt/material.glsl), its brightness and mask cancelling; a model's
+// C^2.2 (its reflection linear in the cube's texel, the tint and strength the albedo's). False where the material has
+// no cube map in the atlas
+bool lt2_scale_classic_at(uint material, vec3 d, vec3 normal, vec3 view, out vec3 classic)
+{
+    classic = vec3(0.0);
+    uint tile;
+    if (!lt2_scale_atlas_tile(material, tile))
+        return false;
+    uint at = LT2_EVAL_WORDS(material), bits = table.words[at + 1u];
+    vec3 c = lt2_scale_atlas(tile, d);
+    if ((bits & 15u) == LT2_EVAL_CLASS_MODEL)
+    {
+        classic = pow(c, vec3(2.2));
+        return true;
+    }
+    if ((bits & 15u) != LT2_EVAL_CLASS_ENVIRONMENT || (bits & LT2_EVAL_REFLECTION) == 0u)
+        return false;
+    float f = clamp(dot(normal, -view), 0.0, 1.0);
+    f = f * f;
+    vec3 t = clamp(mix(lt2_scale_color(table.words[at + 23u]), lt2_scale_color(table.words[at + 22u]), f), 0.0, 1.0);
+    vec3 c2 = c * c, c4 = c2 * c2;
+    // (a channel the tint leaves at 0 sends nothing in either: 0 there)
+    classic = mix(vec3(0.0), pow(mix(c4 * c4, c, t) / max(t, vec3(1.0 / 255.0)), vec3(2.2)),
+        greaterThanEqual(t, vec3(1.0 / 255.0)));
+    return true;
 }
 
 #endif

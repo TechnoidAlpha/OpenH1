@@ -81,6 +81,11 @@ uint16_t xgpu_vulkan_kernel_label(const char *text)
 	return kernel_add(text);
 }
 
+const char *xgpu_vulkan_kernel_label_text(uint16_t label)
+{
+	return label < kernel.count ? kernel.texts[label] : "";
+}
+
 struct kernel_sorted
 {
 	int64_t at;

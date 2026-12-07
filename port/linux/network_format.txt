@@ -55,7 +55,7 @@ define DISTRIBUTED_ANGULAR_VELOCITY_SCALE 4096.0f
 define DISTRIBUTED_TIME_WINDOW_TICKS DISTRIBUTED_TICK_WINDOW_TICKS
 define DISTRIBUTED_UNIT_SCALE 32767.0f
 define DISTRIBUTED_VELOCITY_SCALE 1024.0f
-define HALO_PORT_STANDARD_NETWORK_VERSION 40
+define HALO_PORT_STANDARD_NETWORK_VERSION 43
 define MCC_ADMISSION_DEADLINE 120000u
 define MCC_ADMISSION_GRACE 15000u
 define MCC_ADMISSION_HEARD 20000u
@@ -394,7 +394,7 @@ struct distributed_host_team f1d7a205a4b0
 struct distributed_host_teleport a8aea7ff5adc
 struct distributed_infection_player d8b98eecf26b
 struct distributed_infection_state 8a01c46945ad
-struct distributed_inventory 05a279a76ba5
+struct distributed_inventory 68dd9e01f567
 struct distributed_inventory_message 11825a84dc29
 struct distributed_live_control 641fd545d05f
 struct distributed_map_share_offer 4bea857123c2

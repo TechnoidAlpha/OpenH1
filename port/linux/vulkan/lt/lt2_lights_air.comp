@@ -8,26 +8,30 @@
 // additive effects never read it.
 //
 // A cell (WIDTH x HEIGHT across the view's window, DEPTH slices of view distance, logarithmic from the near clip to the
-// far one), a thread, at its middle, for the cells someone reads alone (lt/lt2_lights_air_mark.comp's list: the
-// surfaces' shell, the effects' boxes, the fog's steps; this kernel launched by the count it wrote); deterministic, no
-// history, the same every frame for the same scene:
-// - the suns: one shadow ray to each sun's middle through what lane F's suns meet (lt2_direct.glsl's lt2_through, its
-//   mask, its transparent surfaces' tints);
-// - the still light: lane G's probe grid (its harmonics, the bake's still lights and every bounce);
+// far one), a thread, at its middle, for the cells that can be read alone (lt/lt2_lights_air_mark.comp's list: every
+// cell in front of the surfaces; this kernel launched by the count it wrote); deterministic, no history, the same every
+// frame for the same scene:
+// - the suns: the mean of AIR_SUN_POINTS shadow rays to each sun's middle from points spread through the cell
+//   (air_sun_point), through what lane F's suns meet (lt2_direct.glsl's lt2_through, its mask, its transparent
+//   surfaces' tints): what reaches the air of the cell's volume, not its middle alone, each point behind the surface
+//   drawn at its own pixel moved onto that surface, in front;
+// - the still light: lane G's probe grid (its harmonics, the bake's still lights and every bounce); past it the open
+//   air's, the sky tag's mean radiance (own.sky: the sky the probes and the bake are lit by);
 // - the changing lights: the cell's list (lt2_lights_at), its strongest AIR_LIGHTS, unshadowed.
 // Each as E(n) = e0 + e1 . n over a plane's normal n: e0 the mean over every n, e1 three times the first moment of
 // its luminance, the old grid's terms (a light of irradiance P / pi head on from d: e0 += P / 4, e1 += lum(P) d / 2;
 // the probes' linear harmonics read at the six axes). A cell's middle behind the surface drawn at its pixel is moved
 // onto it, in front: what is drawn there is in front of that surface, never in it.
 //
-// The image: RGBA32F, 2 WIDTH x (HEIGHT DEPTH + 1): a cell's (e0, 1) at x, (e1, 1) at x + WIDTH (the old grid's fog
+// The image: RGBA32F, 2 WIDTH x (HEIGHT DEPTH + 1): a cell's (e0, 1) at x, (e1, the luminance of e0's lamps' part:
+// lane V's) at x + WIDTH (the old grid's fog
 // quarters left out: a transparent's fog register finds a medium of no fog, as the compose finds none in a grid this
 // narrow; lane V lays them out with its own); a cell no one reads (0, 0): not live, the draws' classic light; the last
 // row the view (the marking kernel's).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // (lane F's kernels' own, which lt2_direct.glsl reads, then this one's)
-#define LT2_OWN uvec4 tiles; uvec4 lists; uvec4 air;
+#define LT2_OWN uvec4 tiles; uvec4 lists; uvec4 air; vec4 sky;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_direct.glsl"
@@ -109,6 +113,36 @@ void air_add(inout vec3 e0, inout vec3 e1, vec3 power, vec3 d)
     e1 += lt2_luminance(power) * 0.5 * d;
 }
 
+// the sun's rays a cell takes, from points spread through its volume (air_sun_point)
+#define AIR_SUN_POINTS 8
+
+// the cell's k-th point of AIR_SUN_POINTS: its slice's depth in even strata (the cell's middle a stratum's middle
+// where the count is odd; a slice is long and thin, a sixth of its distance deep and a few hundredths of it wide, so
+// the strata go along it), across it by the plastic constant's sequence (R2: an even spread over the cell's square for
+// any count), within the half a cell about the middle; where it is behind the surface drawn at its own pixel, moved
+// onto that surface along its ray, in front, so that it is always in the air before what is seen there. Not onto the
+// farthest surface about the cell, as the middle is (main's surface): on a wall that recedes across the cell (b40's
+// canyon seen up its face, the 2026-12-05 playtest's 14.07.57) the farthest is deeper than the wall along most of the
+// cell's rays, so the points put there, and those left between the wall and it, were in the rock, and their rays to
+// the sun left by the rock's back into the open sky: the cells at the wall lit or not by where it met them, a slice
+// and a column at a time, and the fog before the wall in stairs along its depth. (The first-person weapon's pixels and
+// the sky's leave the point where it is: the weapon is not the air beyond it)
+vec3 air_sun_point(int k, vec3 eye, vec3 axis, vec2 screen, float slice, float near, float far)
+{
+    float along = (float(k) + 0.5) / float(AIR_SUN_POINTS) - 0.5;
+    vec2 across = fract(vec2(0.5) + float(k) * vec2(0.7548777, 0.5698403)) - 0.5;
+    vec2 at = screen + 2.0 * across / vec2(AIR_WIDTH, AIR_HEIGHT);
+    vec3 ray = axis + pass.camera[2].xyz * at.x + pass.camera[3].xyz * at.y;
+    float z = air_distance(slice + 0.5 + along, near, far), length_ray = length(ray);
+    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    ivec2 pixel = clamp(ivec2(low + (at + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    float seen = uintBitsToFloat(words.z);
+    if ((words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w) && length_ray * z > seen)
+        return eye + ray / length_ray * max(seen - (0.05 + 0.002 * seen), 0.0);
+    return eye + ray * z;
+}
+
 void main()
 {
     uint index = gl_GlobalInvocationID.x;
@@ -127,41 +161,69 @@ void main()
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
     float z = air_distance(float(slice) + 0.5, near, far), length_ray = length(ray);
     vec3 eye = pass.camera[0].xyz, unit = ray / length_ray, p = eye + ray * z;
+    // (behind the surfaces drawn over the cell's middle and its half a cell about it: onto the farthest of them, in
+    // front. Their farthest, not the one pixel's: at a silhouette (a leaf against the sea) the pixel under the middle
+    // changes with the jitter and the motion, and the cell's point with it, the leaf's one frame and the air's the
+    // next; the farthest moves it only where every surface about it is in front)
+    float farthest = 0.0;
+    bool every = true;
+    for (int k = 0; k < 9; k++)
     {
-        // (behind the surfaces drawn over the cell's middle and its half a cell about it: onto the farthest of them,
-        // in front. Their farthest, not the one pixel's: at a silhouette (a leaf against the sea) the pixel under the
-        // middle changes with the jitter and the motion, and the cell's point with it, the leaf's one frame and the
-        // air's the next; the farthest moves it only where every surface about it is in front)
-        float reach = length_ray * z, farthest = 0.0;
-        bool every = true;
-        for (int k = 0; k < 9; k++)
-        {
-            vec2 at_screen = screen + (vec2(float(k % 3), float(k / 3)) - 1.0) / vec2(AIR_WIDTH, AIR_HEIGHT);
-            ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
-            uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
-            if ((words.y & LT2_INPUT_PRESENT) == 0u)
-                every = false;
-            else
-                farthest = max(farthest, uintBitsToFloat(words.z));
-        }
-        if (every && reach > farthest)
-            p = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
+        vec2 at_screen = screen + (vec2(float(k % 3), float(k / 3)) - 1.0) / vec2(AIR_WIDTH, AIR_HEIGHT);
+        ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
+        if ((words.y & LT2_INPUT_PRESENT) == 0u)
+            every = false;
+        else
+            farthest = max(farthest, uintBitsToFloat(words.z));
     }
+    vec3 surface = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
+    if (every && length_ray * z > farthest)
+        p = surface;
     vec3 e0 = vec3(0.0), e1 = vec3(0.0);
-    // (the suns: one ray each from the cell's point, the first sun's averaged with its history at the same place in the
-    // world: as the camera moves the cell's point slides through a canopy and its ray's visibility flips, the whole
-    // cell blinking. The point is the same each frame for a still camera (no jitter of its own, none of the view's),
-    // so a still view is still; the history follows the world point through the previous camera, so the shafts stay
-    // where they are and the camera's motion does not smear them; the other terms (the still light, the changing
-    // lights) are this frame's alone, never lagging)
-    vec3 q = p;
+    // (the suns: what each lets through to the cell, the mean of AIR_SUN_POINTS rays from points spread through the
+    // cell's volume (air_sun_point), the first sun's averaged with its history at the same place in the world. A cell
+    // stands for its volume, which its readers interpolate between (the draws' and lane V's trilinear reads): one ray
+    // from its middle point-sampled the shadows in the air, a cell all lit or all dark wherever a shadow's edge
+    // crossed it, and a slice is a sixth of its distance deep (64 slices from the near clip to the far, about 2^-0.22
+    // each), so in a dense fog each column's in-scattered light stepped by a whole slice's share where a shadow's edge
+    // passed its middle, and the steps, a cell (24 pixels at 4K) wide, showed as stairs along the shadows (b40's
+    // canyon, the 2026-12-05 playtest). The points are the same every frame for a still camera (no jitter of their
+    // own, none of the view's), so a still view is still; as the camera moves they slide through a canopy, the
+    // history following the cell's middle through the previous camera, so the shafts stay where they are and the
+    // camera's motion does not smear them; the other terms (the still light, the changing lights) are this frame's
+    // alone, never lagging)
     for (int s = 0; s < lt2_sun_count(); s++)
     {
         Lt2Light sun = lt2_sun(s);
         vec3 d = normalize(sun.axis.xyz);
         if (lt2_luminance(sun.colour.rgb) <= 0.0)
             continue;
-        vec3 through = lt2_through(q, d, LT2_SUN_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+        // (every other point first, spread through the cell; where they all let the same through, the cell is taken
+        // as whole on one side of every shadow's edge and the rest are not traced: the others only where an edge
+        // crosses it, most cells' rays halved)
+        vec3 first = vec3(0.0), through = vec3(0.0);
+        bool same = true;
+        for (int k = 0; k < AIR_SUN_POINTS; k += 2)
+        {
+            vec3 q = air_sun_point(k, eye, axis, screen, float(slice), near, far);
+            vec3 t = lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+            if (k == 0)
+                first = t;
+            same = same && all(equal(t, first));
+            through += t;
+        }
+        if (same)
+            through = first;
+        else
+        {
+            for (int k = 1; k < AIR_SUN_POINTS; k += 2)
+            {
+                vec3 q = air_sun_point(k, eye, axis, screen, float(slice), near, far);
+                through += lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+            }
+            through /= float(AIR_SUN_POINTS);
+        }
         if (s == 0)
         {
             vec3 before;
@@ -172,32 +234,68 @@ void main()
         }
         air_add(e0, e1, sun.colour.rgb * through, d);
     }
-    // (the still light: the probes' linear harmonics at the six axes)
+    // (the still light: the probes' linear harmonics at the six axes, where the grid has them; past it, and where it
+    // has none about the cell, the open air's, the sky tag's mean radiance over the sphere (own.sky,
+    // xgpu_vulkan_lt2_sky_tag_mean: lane V's reference light, lt/lt2_volume.glsl's L_open, with the suns), blended into
+    // the probes' over the coarser box's last cells. With none there a cell the suns did not reach was black, which
+    // lane V reads as no light at all and carries the light of the cell before it, the open air's: the shadowed air
+    // past the grid (64 units about the eye across, 32 up and down) was lit where its suns' rays all met something and
+    // dark where one got through, blocks of cells showing in the fog (b40's canyon). The sky tag's, as the probes' own
+    // (lt/lt2_probes_fill.comp's lt2_probes_sky), not the drawn sky map's: the probes are lit by the tag's dome and
+    // fills, as the lightmap tool lit the level, and the drawn sky's mean is another light altogether (b40's night sky
+    // all but black, where its dome lights the canyon: the far air in the moon's shadow black past the probes' box, the
+    // air in it lit, the canyon's far fog dark against Classic's)
+    // (lamps: the luminance of the lamps' part of e0, the lamps' share of the probes' light (lane G's
+    // lt2_probe_harmonics_lamps) and the changing lights'; the sky's and the suns' are the rest. Lane V keeps Halo's
+    // fog colour in the lamps' light and the light's own hue in the sky's and the suns': lt/lt2_volume.glsl)
+    float lamps = 0.0;
     {
         Lt2Harmonics h;
-        if (lt2_probe_harmonics(p, -unit, h))
+        float probe_lamps;
+        vec3 still = max(own.sky.rgb, vec3(0.0));
+        if (lt2_probe_harmonics_lamps(p, -unit, h, probe_lamps))
         {
             vec3 px = lt2_harmonics_light(h, vec3(1.0, 0.0, 0.0)), nx = lt2_harmonics_light(h, vec3(-1.0, 0.0, 0.0));
             vec3 py = lt2_harmonics_light(h, vec3(0.0, 1.0, 0.0)), ny = lt2_harmonics_light(h, vec3(0.0, -1.0, 0.0));
             vec3 pz = lt2_harmonics_light(h, vec3(0.0, 0.0, 1.0)), nz = lt2_harmonics_light(h, vec3(0.0, 0.0, -1.0));
-            e0 += max((px + nx + py + ny + pz + nz) / 6.0, vec3(0.0));
-            e1 += 0.5 * vec3(lt2_luminance(px - nx), lt2_luminance(py - ny), lt2_luminance(pz - nz));
+            float w = lt2_probes_inside(1, p, -unit);
+            vec3 probed = max((px + nx + py + ny + pz + nz) / 6.0, vec3(0.0));
+            float l0 = lt2_luminance(max(h.l0, vec3(0.0)));
+            still = mix(still, probed, w);
+            lamps += w * lt2_luminance(probed) * (l0 > 0.0 ? clamp(probe_lamps / l0, 0.0, 1.0) : 0.0);
+            e1 += w * 0.5 * vec3(lt2_luminance(px - nx), lt2_luminance(py - ny), lt2_luminance(pz - nz));
         }
+        e0 += still;
     }
-    // (the changing lights, unshadowed, from each one's middle)
+    // (the changing lights, unshadowed, from each one's middle; the view's flashlight from where the game projects it,
+    // its gel's origin behind the eye (lt2_light_centre's, as at the weapon in hand's pixels): its cone is that
+    // projector's, and from its lamp on the barrel the air beside the lamp, inside that wide cone a hand's breadth from
+    // the lamp, took its 1 / d^2 there, hundreds of times the light a pace ahead. Every ray from the eye passed by it:
+    // in c10's swamp the mist within two units of the gun lit into an opaque white-lavender wall over half the view,
+    // the ground behind it gone. From the projector the light along any ray from the eye is at most what it is at the
+    // eye, and a pace ahead, where the beam lights the ground, the same)
     uvec2 range = lt2_lights_at(p);
     for (uint i = range.x; i < range.x + min(range.y, AIR_LIGHTS); i++)
     {
         uint light_row = lt2_light_row(i);
         Lt2Light l = lt2_light_record(light_row);
         Lt2LightMore m = lt2_light_more(light_row);
-        vec3 to = l.position.xyz - p;
+        // (a spot's beam is lt2_volume_sun.comp's, per pixel and shadowed, in the clear air and the fog alike: from
+        // here, unshadowed over a cell's breadth, a headlight lit the whole fog in front of it, a haze over half the
+        // view in b30's shade. The view's own flashlight stays here)
+        if (int(l.axis.w + 0.5) == LT2_LIGHT_SPOT && l.extent.y != 0.0 && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) == 0u)
+            continue;
+        // (a line's from its segment's point nearest p)
+        vec3 from = int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_light_nearest(l, p) : lt2_light_centre(l, m, true);
+        vec3 to = from - p;
         float d2 = dot(to, to);
         if (!(d2 > 1.0e-8))
             continue;
         vec3 d = to * inversesqrt(d2);
-        air_add(e0, e1, lt2_light_unshadowed(l, m, l.position.xyz, p, d, d), d);
+        vec3 power = lt2_light_unshadowed(l, m, from, p, d, d);
+        air_add(e0, e1, power, d);
+        lamps += 0.25 * lt2_luminance(max(power, vec3(0.0)));
     }
     imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(max(e0, vec3(0.0)), 1.0));
-    imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1, 1.0));
+    imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1, max(lamps, 0.0)));
 }

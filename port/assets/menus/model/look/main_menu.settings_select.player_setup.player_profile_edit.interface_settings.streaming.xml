@@ -7,7 +7,7 @@
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/options_menu" x="0" y="0"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/header_streaming" type="text" box="24 0 616 40" wide="-106 0" past="-143 0">
-		<text font="heading" color="#FF2995FD" at="0 9" string_list="main_menu/settings/tall_titles" index="20" scale="1.4 1.4"/>
+		<text font="heading" color="#FF2995FD" at="0 9" string_list="main_menu/settings/tall_titles" index="21" scale="1.4 1.4"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/options_menu" type="column_list">
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/section_0" x="28" y="50"/>
@@ -16,6 +16,11 @@
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/section_3" x="28" y="128"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_match_timer" x="28" y="150"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_practice_keys" x="28" y="175"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/section_6" x="28" y="206"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_demo_record" x="28" y="228"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_keep_count" x="28" y="253"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_keep_megabytes" x="28" y="278"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_clip_seconds" x="28" y="303"/>
 		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/button_bar" x="0" y="448"/>
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/button_bar" role="buttons" type="column_list" box="0 0 640 28" place="foot">
@@ -119,5 +124,63 @@
 	</look>
 	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/practice_keys_spinner" type="spinner" box="0 1 140 23" wide="40 120" past="60 60" header="bitmaps/arrow_sm_left" header_box="-6 6 0 18" footer="bitmaps/arrow_sm_right" footer_box="140 6 146 18">
 		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 0" items="ON|OFF" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/section_6" box="0 0 344 20" wide="-106 244" past="-143 193" picture="main_menu/settings/section_tall">
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/section_6_title" x="0" y="0"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/section_6_title" type="text" box="0 0 344 20" wide="0 244" past="0 193">
+		<text font="ui\small_ui" color="#FF6F9CD0" at="2 2" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" index="6" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_demo_record" box="0 0 344 24" wide="-106 244" past="-143 193" picture="main_menu/settings/row_tall">
+		<text color="#FF2896FF"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_label" x="0" y="0"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_spinner" x="188" y="0"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_seg0" x="188" y="2"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_seg1" x="240" y="2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" index="7" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_seg0" type="text" box="0 0 48 20" wide="40 0" past="60 0" place="keep_ends" picture="main_menu/settings/segment_tall">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 1" flags="no_focus_test" text="OFF" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_seg1" type="text" box="0 0 48 20" wide="40 0" past="60 0" place="keep_ends" picture="main_menu/settings/segment_tall">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 1" flags="no_focus_test" text="ON" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_spinner" type="spinner" box="0 1 140 23" wide="40 120" past="60 60" header="bitmaps/arrow_sm_left" header_box="-6 6 0 18" footer="bitmaps/arrow_sm_right" footer_box="140 6 146 18">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 0" items="OFF|ON" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_keep_count" box="0 0 344 24" wide="-106 244" past="-143 193" picture="main_menu/settings/row_tall">
+		<text color="#FF2896FF"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_count_label" x="0" y="0"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_count_spinner" x="188" y="0"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_count_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" index="8" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_count_spinner" type="spinner" box="0 1 140 23" wide="40 120" past="60 60" header="bitmaps/arrow_sm_left" header_box="-6 6 0 18" footer="bitmaps/arrow_sm_right" footer_box="140 6 146 18">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 0" items="5|10|20|50|100" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_keep_megabytes" box="0 0 344 24" wide="-106 244" past="-143 193" picture="main_menu/settings/row_tall">
+		<text color="#FF2896FF"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_megabytes_label" x="0" y="0"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_megabytes_spinner" x="188" y="0"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_megabytes_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" index="9" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_megabytes_spinner" type="spinner" box="0 1 140 23" wide="40 120" past="60 60" header="bitmaps/arrow_sm_left" header_box="-6 6 0 18" footer="bitmaps/arrow_sm_right" footer_box="140 6 146 18">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 0" items="512 MB|1 GB|2 GB|4 GB|8 GB|16 GB" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_clip_seconds" box="0 0 344 24" wide="-106 244" past="-143 193" picture="main_menu/settings/row_tall">
+		<text color="#FF2896FF"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/clip_seconds_label" x="0" y="0"/>
+		<at widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/clip_seconds_spinner" x="188" y="0"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/clip_seconds_label" type="text" box="0 0 184 24" wide="0 40" past="0 60">
+		<text font="ui\small_ui" color="#FF2896FF" at="10 3" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" index="10" scale="1 1.2"/>
+	</look>
+	<look name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/clip_seconds_spinner" type="spinner" box="0 1 140 23" wide="40 120" past="60 60" header="bitmaps/arrow_sm_left" header_box="-6 6 0 18" footer="bitmaps/arrow_sm_right" footer_box="140 6 146 18">
+		<text font="ui\small_ui" color="#FF2896FF" align="center" at="0 0" items="10 SECONDS|15 SECONDS|30 SECONDS|60 SECONDS|120 SECONDS" scale="1 1.2"/>
 	</look>
 </model>

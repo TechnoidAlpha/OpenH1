@@ -331,6 +331,33 @@ static boolean mcc_boolean_result(struct hs_syntax_node *node,boolean value)
     return TRUE;
 }
 
+/* Names of map-local globals that stand in for MCC names a native global
+ * cannot hold: the debug floats f0-f5, and the breadcrumbs override, whose
+ * name is longer than a global's 31 characters. */
+enum { MCC_LOCAL_BREADCRUMBS=6, MCC_LOCAL_NAME_COUNT };
+static char const mcc_local_names[MCC_LOCAL_NAME_COUNT][17]={"__mcc_scratch_f0","__mcc_scratch_f1",
+    "__mcc_scratch_f2","__mcc_scratch_f3","__mcc_scratch_f4","__mcc_scratch_f5",MCC_BREADCRUMBS_OVERRIDE_GLOBAL};
+
+/* Append mcc_local_names to the string constants once; their offset there. */
+static long mcc_local_name_strings(struct mcc_runtime *runtime, struct scenario *scenario,
+    char const **strings, long *offset)
+{
+    char *expanded;
+    if (*offset!=NONE) return *offset;
+    if (scenario->hs_string_constants.size<1024) return NONE;
+    expanded=mcc_runtime_allocate(runtime,
+        (uint32_t)scenario->hs_string_constants.size+sizeof(mcc_local_names));
+    if (!expanded) return NONE;
+    /* The final 1 KiB belongs to console source, not map strings. */
+    *offset=scenario->hs_string_constants.size-1024;
+    memcpy(expanded,*strings,(unsigned long)*offset);
+    memcpy(expanded+*offset,mcc_local_names,sizeof(mcc_local_names));
+    memset(expanded+*offset+sizeof(mcc_local_names),0,1024);
+    *strings=expanded;scenario->hs_string_constants.address=expanded;
+    scenario->hs_string_constants.size+=sizeof(mcc_local_names);
+    return *offset;
+}
+
 int mcc_scripts_prepare(struct mcc_runtime *runtime)
 {
     uint32_t address;
@@ -339,10 +366,8 @@ int mcc_scripts_prepare(struct mcc_runtime *runtime)
     struct hs_syntax_node *nodes;
     char const *strings;
     long i, missing = 0;
-    short developer=NONE, score=NONE, speed=NONE, scratch[6]={NONE,NONE,NONE,NONE,NONE,NONE};
+    short developer=NONE, score=NONE, speed=NONE, breadcrumbs=NONE, scratch[6]={NONE,NONE,NONE,NONE,NONE,NONE};
     long scratch_strings=NONE;
-    static char const scratch_names[6][17]={"__mcc_scratch_f0","__mcc_scratch_f1",
-        "__mcc_scratch_f2","__mcc_scratch_f3","__mcc_scratch_f4","__mcc_scratch_f5"};
     memcpy(&address, runtime->tag_index + (runtime->report.scenario_handle & 0xFFFFu) * 32 + 20, 4);
     scenario = mcc_runtime_pointer(runtime, address, sizeof(*scenario));
     if (!scenario) return FALSE;
@@ -375,12 +400,11 @@ int mcc_scripts_prepare(struct mcc_runtime *runtime)
             if (!csstrcasecmp(name,"set")) {
                 struct hs_syntax_node *target = datum_try_and_get(syntax,nodes[child].next_node_index);
                 char const *target_name=target ? mcc_script_string(strings,scenario->hs_string_constants.size,target->string_offset) : NULL;
-                if (target && (target->flags&5)==5 && target_name && (!csstrcasecmp(target_name,"object_prediction") ||
-                    !csstrcasecmp(target_name,"breadcrumbs_navpoints_enabled_override"))) {
+                if (target && (target->flags&5)==5 && target_name && !csstrcasecmp(target_name,"object_prediction")) {
                     struct hs_syntax_node *value=datum_try_and_get(syntax,target->next_node_index);
-                    /* Prediction and MCC breadcrumb availability are always
-                     * enabled. A literal enable agrees with those policies;
-                     * never discard a disable request or computed value. */
+                    /* Prediction is always enabled. A literal enable agrees
+                     * with that policy; never discard a disable request or
+                     * computed value. */
                     if (value && (value->flags&7)==1 && value->type==_hs_type_boolean &&
                         value->constant_type==_hs_type_boolean && value->boolean_value && value->next_node_index==NONE) {
                         if (!mcc_boolean_result(node,TRUE)) return FALSE;
@@ -410,9 +434,27 @@ int mcc_scripts_prepare(struct mcc_runtime *runtime)
         } else if ((node->flags & 5) == 5 && ((uint16_t)node->data & 0x8000)) {
             name = mcc_script_string(strings, scenario->hs_string_constants.size, node->string_offset);
             if (!name) return FALSE;
-            if (!csstrcasecmp(name,"object_prediction") || !csstrcasecmp(name,"breadcrumbs_navpoints_enabled_override")) {
+            if (!csstrcasecmp(name,"object_prediction")) {
                 if (node->type!=_hs_type_boolean) return FALSE;
                 node->flags&=~4;node->constant_type=_hs_type_boolean;node->data=TRUE;continue;
+            }
+            /* MCC's override of the player's breadcrumbs setting
+             * (mcc_breadcrumbs_active_evaluate): a map-local boolean, false
+             * as each map begins, whose reads and writes (false included)
+             * are kept, as debug_score's are. Its name is too long for a
+             * global's, so it is renamed as the debug floats are. */
+            if (!csstrcasecmp(name,"breadcrumbs_navpoints_enabled_override")) {
+                if (node->type!=_hs_type_boolean ||
+                    mcc_local_name_strings(runtime,scenario,&strings,&scratch_strings)==NONE) return FALSE;
+                if (breadcrumbs==NONE) breadcrumbs=mcc_local_global(runtime,scenario,syntax,
+                    mcc_local_names[MCC_LOCAL_BREADCRUMBS],_hs_type_boolean);
+                if (breadcrumbs==NONE) {
+                    error(_error_silent,"mcc: no scenario storage for breadcrumbs_navpoints_enabled_override");
+                    return FALSE;
+                }
+                node->data=breadcrumbs;
+                node->string_offset=scratch_strings+MCC_LOCAL_BREADCRUMBS*sizeof(mcc_local_names[0]);
+                continue;
             }
             if (mcc_disabled_skull(name)) {
                 if (node->type != _hs_type_boolean) return FALSE;
@@ -455,23 +497,10 @@ int mcc_scripts_prepare(struct mcc_runtime *runtime)
              * Rename tokens too: the native recompiler resolves them again. */
             if ((name[0]=='f' || name[0]=='F') && name[1]>='0' && name[1]<='5' && !name[2]) {
                 unsigned slot=(unsigned)(name[1]-'0');
-                if (scratch_strings==NONE) {
-                    char *expanded;
-                    if (scenario->hs_string_constants.size<1024) return FALSE;
-                    expanded=mcc_runtime_allocate(runtime,
-                        (uint32_t)scenario->hs_string_constants.size+sizeof(scratch_names));
-                    if (!expanded) return FALSE;
-                    /* The final 1 KiB belongs to console source, not map strings. */
-                    scratch_strings=scenario->hs_string_constants.size-1024;
-                    memcpy(expanded,strings,(unsigned long)scratch_strings);
-                    memcpy(expanded+scratch_strings,scratch_names,sizeof(scratch_names));
-                    memset(expanded+scratch_strings+sizeof(scratch_names),0,1024);
-                    strings=expanded;scenario->hs_string_constants.address=expanded;
-                    scenario->hs_string_constants.size+=sizeof(scratch_names);
-                }
-                if (scratch[slot]==NONE) scratch[slot]=mcc_local_global(runtime,scenario,syntax,scratch_names[slot],_hs_type_real);
+                if (mcc_local_name_strings(runtime,scenario,&strings,&scratch_strings)==NONE) return FALSE;
+                if (scratch[slot]==NONE) scratch[slot]=mcc_local_global(runtime,scenario,syntax,mcc_local_names[slot],_hs_type_real);
                 if (scratch[slot]==NONE) return FALSE;
-                node->data=scratch[slot];node->string_offset=scratch_strings+slot*sizeof(scratch_names[0]);
+                node->data=scratch[slot];node->string_offset=scratch_strings+slot*sizeof(mcc_local_names[0]);
                 continue;
             }
             index = hs_find_global_by_name(name);

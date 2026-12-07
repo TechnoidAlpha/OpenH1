@@ -11,10 +11,67 @@
 #include "lt2_movers.glsl"
 #include "lt2_movers_occlusion.glsl"
 #include "lt2_lights.glsl"
+#include "lt2_vis.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
 #include "lt2_movers_shapes.glsl"
+
+// a point of a surface moved off it along n by its position's floating-point error (Waechter and Binder, Ray Tracing
+// Gems chapter 6), and by at least 32 float steps of the largest coordinate (the point's or the eye's): the
+// triangle's corners are as far from the origin as that, so the point's error off the surface is the largest
+// coordinate's in every axis, not each coordinate's own (lt/lt2_direct.glsl's lt2_offset_ray, copied: why there)
+vec3 lt2_owner_offset_ray(vec3 p, vec3 n)
+{
+    const float origin = 1.0 / 32.0, float_scale = 1.0 / 65536.0, int_scale = 256.0;
+    ivec3 of_i = ivec3(int_scale * n);
+    vec3 p_i = intBitsToFloat(floatBitsToInt(p) + ivec3(mix(vec3(of_i), vec3(-of_i), lessThan(p, vec3(0.0)))));
+    vec3 moved = vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x,
+        abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y, abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
+    vec3 at = abs(p), eye = abs(pass.camera[0].xyz);
+    float largest = max(max(max(at.x, at.y), at.z), max(max(eye.x, eye.y), eye.z));
+    float least = 32.0 * 1.1920929e-7 * largest, along = dot(moved - p, n);
+    return along >= least ? moved : moved + n * (least - along);
+}
+
+// a model's pixel's sun rays' start, on the side of its surface toward d: on the ray-traced scene's own triangle (the
+// vis's: the drawn depth's point is not on it, by the raster's and the BLAS's precision), off it by its floating-point
+// error (lt2_owner_offset_ray); and facing, the cosine between d and the triangle's own face on the side the eye sees.
+// Not lifted onto the curved surface its corners' normals make (Hanika's shadow terminator): lt/lt2_direct.glsl's
+// lt2_receiver_lift lifts only a ray that leaves below its triangle's plane, and these leave on d's side of it. False
+// where the vis has no triangle there: p then
+bool lt2_owner_ray_start(ivec2 pixel, vec3 p, vec3 d, out vec3 start, out float facing)
+{
+    start = p;
+    facing = 0.0;
+    Lt2Vis v = lt2_vis_read(pixel);
+    uvec3 index;
+    uint attributes, positions, skinned;
+    if (v.kind == LT2_VIS_KIND_NONE || !lt2_vis_corners(v, index, attributes, positions, skinned))
+        return false;
+    mat4x3 to_world = lt2_vis_to_world(v.instance);
+    vec3 c[3];
+    // (a skinned object's corners as posed, as its structure was refit: lt/hit_skinned.glsl)
+    for (int k = 0; k < 3; k++)
+        c[k] = to_world * vec4(lt2_vis_position(skinned, positions, index[k]), 1.0);
+    vec3 e1 = c[1] - c[0], e2 = c[2] - c[0], face = cross(e1, e2);
+    float area = dot(face, face);
+    if (!(area > 1.0e-12))
+        return false;
+    vec3 out_ = (dot(face, d) < 0.0 ? -face : face) * inversesqrt(area);
+    facing = dot(face, pass.camera[0].xyz - p) < 0.0 ? -dot(face, d) * inversesqrt(area) : dot(face, d) * inversesqrt(area);
+    // (p onto the triangle's plane, its barycentrics clamped to it)
+    vec3 on = p - dot(p - c[0], out_) * out_, w = on - c[0];
+    float d11 = dot(e1, e1), d12 = dot(e1, e2), d22 = dot(e2, e2), dw1 = dot(w, e1), dw2 = dot(w, e2);
+    float denominator = d11 * d22 - d12 * d12;
+    if (!(abs(denominator) > 0.0))
+        return false;
+    float b1 = (d22 * dw1 - d12 * dw2) / denominator, b2 = (d11 * dw2 - d12 * dw1) / denominator;
+    vec3 b = clamp(vec3(1.0 - b1 - b2, b1, b2), 0.0, 1.0);
+    b /= max(b.x + b.y + b.z, 1.0e-6);
+    start = lt2_owner_offset_ray(b.x * c[0] + b.y * c[1] + b.z * c[2], out_);
+    return true;
+}
 
 // a leaf's (a two-sided model shader's card's) light through it against the light it reflects: green leaves let
 // through about 0.7 of what they reflect (reflectance about 0.10, transmittance about 0.07 at 550 nm, the PROSPECT
@@ -24,14 +81,19 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // crowns' boxes, which stand for solid shapes)
 #define LT2_FOLIAGE_OCCLUSION 0
 #define LT2_INPUT_CARDS 0x800u
+// the cosine to the sun of a model's face past which its own body shades it whole (below it, blended toward leaving
+// the body out, down to 0)
+#define LT2_OWN_SHADOW_FADE 0.25
 
 shared uint tile_low[3], tile_high[3];
 shared uint tile_count, tile_directed;
 // the tile's shapes: their records (lt2_movers_shapes.glsl's four rows each), copied from the frame's
 shared vec4 tile_shapes[PROXIES_MOST * LT2_SHAPE_RECORD_ROWS];
 // each thread's point (and its object's slot) and normal (and kind), for its 2x2 quad's sharing of the shapes' work;
-// then, once the quads have read them, its part of its quad's products (bounce, open; left)
+// then, once the quads have read them, its part of its quad's sums (the shapes' bounce and shares; open)
 shared vec4 quad_point[64], quad_normal[64];
+// each thread's whether an object's shape is near enough to shade it from every side (its quad's rays)
+shared uint quad_near[64];
 
 // (floats ordered as unsigned words, for the tile's box by atomics)
 uint lt2_order(float x)
@@ -45,36 +107,127 @@ float lt2_unorder(uint u)
     return uintBitsToFloat((u & 0x80000000u) != 0u ? u & 0x7fffffffu : ~u);
 }
 
-float lt2_shape_cover(Lt2Shape shape, vec3 p, vec3 L, float k)
+// The objects' shadows on the still light, traced against the objects that can move as they are drawn (their
+// triangles), not their shapes: a shadow is the shape of what is there, a Shade's legs and gun, not its box's (a box
+// is solid: a point under a Shade's was wholly dark, a square with hard edges). Each pixel casts LT2_MOVERS_RAYS rays,
+// a pattern of Vogel's spiral turned about its middle by the pixel's place in a 4 x 4 block (an ordered dither's, as
+// lane F's wide suns' pattern, lt/lt2_direct.glsl's lt2_sun_pattern), the same every frame: no noise, no history. Each
+// of a pattern's points casts a hard shadow of the object, offset by its direction: one pattern for every pixel drew a
+// penumbra as 8 offset copies of the shadow, hard-edged layers an eighth deep, faceted by the model's triangles (b40's
+// Shade). Turned, a block's 16 patterns are 128 directions, and the frame lane takes each pixel's share as the mean of
+// the 4 x 4 block about it on the pixel's own surface (lt/lt2_final.comp's lt2_movers_resolved): the penumbra is the
+// 128 rays', without the dither's grain. Where all of them meet one, each ray's part changes smoothly with its distance
+// (the fade at the reach's end, the measure 1 - (t / reach)^2), so their mean has no steps. The shapes only say where
+// rays are worth casting.
+// - The dominant direction's share: rays from p about L through the cone of tangent k (Vogel's spiral on its disk:
+//   the share of the disk the objects leave, the penumbra), a hit at t taking its light, faded out from 0.6 to 1 times
+//   LT2_SHADOW_REACH (the dominant direction is the still lights' mean, whose own distance is not known: a far mover's
+//   shadow is left to the light from every side).
+// - The light from every side (the sky's, the bounce's): the share of the cosine-weighted hemisphere about n the
+//   objects block (Malley's: the spiral lifted onto the hemisphere), a hit at t counting 1 - (t / LT2_OPEN_REACH)^2:
+//   the world AO's rays' measure (docs/world-ao.md, "The dynamic objects by rays"). A quad that shares them casts its
+//   pattern together, a quarter at each pixel, turned by the quad's place in a 2 x 2 block (lt2_movers_quad_turn: any
+//   4 x 4 block of pixels holds the four turns alike, so the resolve's mean is of 32 directions, evenly).
+// skip: the receiver's own instance (an object's pixel; 0 none), which its own terms light.
+#define LT2_MOVERS_RAYS 8u
+#define LT2_OPEN_REACH 2.0
+// (lt/lt2_direct.glsl's masks: the structure, which ends a ray (the still light holds what it blocks: a mover past a
+// wall shades nothing); XGPU_VULKAN_INSTANCE_MOVING, the objects that can move; and the viewer's own body in first
+// person (LT2_MASK_PLAYER), as the shapes held both. The objects classed still are the bake's, their shadow in the
+// still light already, and those that cast no shadow are left out)
+#define LT2_MOVERS_MASK 0x89u
+
+// the pattern's index-th point on the unit disk (Vogel's spiral), turned by turn (its cosine and sine)
+vec2 lt2_movers_point(uint index, vec2 turn)
 {
-    // (the ray's nearest approach to the shape: a capsule's segment's, a box's centre's)
-    float along;
-    if (shape.box || dot(shape.b - shape.a, shape.b - shape.a) < 1.0e-8)
-        along = dot(shape.centre - p, L);
-    else
+    float r = sqrt((float(index) + 0.5) / float(LT2_MOVERS_RAYS)), a = float(index) * 2.39996323;
+    vec2 at = vec2(cos(a), sin(a));
+    return r * vec2(at.x * turn.x - at.y * turn.y, at.x * turn.y + at.y * turn.x);
+}
+
+// a pixel's turn of the pattern: sixteenths of the circle, by its place in a 4 x 4 block, an ordered dither's
+// (neighbours far apart), the same every frame
+vec2 lt2_movers_turn(ivec2 pixel)
+{
+    const uint bayer[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+    float a = 6.28318531 * (float(bayer[(uint(pixel.y) & 3u) * 4u + (uint(pixel.x) & 3u)]) + 0.5) / 16.0;
+    return vec2(cos(a), sin(a));
+}
+
+// a shared quad's turn: quarters of the circle, by the quad's place in a 2 x 2 block (quad: the pixel / 2), an
+// ordered dither's
+vec2 lt2_movers_quad_turn(ivec2 quad)
+{
+    const uint bayer[4] = uint[4](0u, 2u, 3u, 1u);
+    float a = 6.28318531 * (float(bayer[(uint(quad.y) & 1u) * 2u + (uint(quad.x) & 1u)]) + 0.5) / 4.0;
+    return vec2(cos(a), sin(a));
+}
+
+// the nearest distance along d from p within reach at which a ray meets an object that can move (the structure first:
+// none), else -1
+float lt2_movers_hit(vec3 p, vec3 d, float reach, uint skip)
+{
+    rayQueryEXT q;
+    uvec3 skips = uvec3(skip, 0u, 0u);
+    for (uint walk = 0u; walk < 2u; walk++)
     {
-        vec3 u = shape.b - shape.a, w = p - shape.a;
-        float b = dot(L, u), c = dot(u, u), d = dot(L, w), e = dot(u, w), denominator = c - b * b;
-        float s = denominator > 1.0e-6 ? clamp((d * b - e) / denominator, 0.0, 1.0) : 0.5;
-        along = dot(shape.a + u * s - p, L);
-    }
-    if (along + shape.bound < LT2_SHADOW_NEAR || along - shape.bound > LT2_SHADOW_REACH)
-        return 1.0;
-    float cover = 1.0, at = along;
-    for (int k_step = -2; k_step <= 2; k_step++)
-    {
-        float t = along + float(k_step) * 0.5 * shape.bound;
-        if (t < LT2_SHADOW_NEAR || t > LT2_SHADOW_REACH)
-            continue;
-        float c = clamp(0.5 + 0.5 * lt2_shape_distance(shape, p + L * t) / (k * t), 0.0, 1.0);
-        if (c < cover)
+        LT2_SKIP_WALK(q, walk, gl_RayFlagsNoneEXT, LT2_MOVERS_MASK, p, d, reach)
         {
-            cover = c;
-            at = t;
+            if (lt2_walk_skipped(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)), skips))
+                continue;
+            // (a candidate, an alpha-tested triangle's, taken whole: lt2_movers_shapes.glsl's lt2_light_sun_clear's
+            // rule)
+            if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+                rayQueryConfirmIntersectionEXT(q);
         }
+        if (lt2_walk_final(q, walk, skips))
+            break;
     }
-    cover = smoothstep(0.0, 1.0, cover);
-    return mix(cover, 1.0, smoothstep(0.6 * LT2_SHADOW_REACH, LT2_SHADOW_REACH, at));
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
+        rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) == 0)
+        return -1.0;
+    return rayQueryGetIntersectionTEXT(q, true);
+}
+
+// a unit vector's two perpendiculars
+void lt2_movers_frame(vec3 axis, out vec3 u, out vec3 v)
+{
+    u = normalize(abs(axis.z) < 0.9 ? cross(axis, vec3(0.0, 0.0, 1.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
+    v = cross(axis, u);
+}
+
+// the share of the dominant direction's light the objects leave
+float lt2_movers_cover(vec3 p, vec3 L, float k, vec2 turn, uint skip)
+{
+    vec3 u, v;
+    lt2_movers_frame(L, u, v);
+    float sum = 0.0;
+    for (uint index = 0u; index < LT2_MOVERS_RAYS; index++)
+    {
+        vec2 disk = k * lt2_movers_point(index, turn);
+        float t = lt2_movers_hit(p, normalize(L + disk.x * u + disk.y * v), LT2_SHADOW_REACH, skip);
+        sum += t < 0.0 ? 1.0 : smoothstep(0.6 * LT2_SHADOW_REACH, LT2_SHADOW_REACH, t);
+    }
+    return sum / float(LT2_MOVERS_RAYS);
+}
+
+// the share of the light from every side the objects block, by the pattern's points first, first + step, ... (a
+// quad's quarter of them, or all)
+float lt2_movers_blocked(vec3 p, vec3 n, uint first, uint step, vec2 turn, uint skip)
+{
+    vec3 u, v;
+    lt2_movers_frame(n, u, v);
+    float sum = 0.0, rays = 0.0;
+    for (uint index = first; index < LT2_MOVERS_RAYS; index += step)
+    {
+        vec2 disk = lt2_movers_point(index, turn);
+        float t = lt2_movers_hit(p, disk.x * u + disk.y * v + sqrt(max(1.0 - dot(disk, disk), 0.0)) * n,
+            LT2_OPEN_REACH, skip);
+        if (t >= 0.0)
+            sum += 1.0 - (t / LT2_OPEN_REACH) * (t / LT2_OPEN_REACH);
+        rays += 1.0;
+    }
+    return rays > 0.0 ? sum / rays : 0.0;
 }
 
 // an object's light from the BSP's default lighting at normal s, E / pi: the game's object lighting where no lightmap is
@@ -151,7 +304,8 @@ void main()
                 n = dot(n, view) < 0.0 ? -n : n;
                 shaded = dot(shaded, view) < 0.0 ? -shaded : shaded;
             }
-            has_light = (pass.lane[LT2_LANE_MOVERS].w & 2u) == 0u && lt2_probe_harmonics(at, shaded, harmonics);
+            // (held to the lightmap under each probe: the game lights an object by the lightmap below it)
+            has_light = (pass.lane[LT2_LANE_MOVERS].w & 2u) == 0u && lt2_probe_harmonics_as(at, shaded, true, harmonics);
         }
     }
     // (the block's counts are floats: d3d8_device.c's halo_world_ao_window)
@@ -219,73 +373,101 @@ void main()
     vec3 L = directed ? normalize(direction.xyz) : n;
     float share = directed ? clamp(direction.w, 0.0, 1.0) : 0.0, k = mix(LT2_SHADOW_WIDE, LT2_SHADOW_NARROW, share);
     float left = 1.0, open = 1.0;
+    // (off the surface a little, so a shape resting on it is not inside the receiver's own point; from the ray-traced
+    // scene's own triangle there, on the side the eye sees (lt2_owner_ray_start, as a model's sun rays start), not
+    // the drawn depth's point, which the raster's and the BLAS's precision put off it, the more so where the surface
+    // is seen edge-on: a ray from behind the triangle meets it, the structure, which ends a ray as unshadowed)
+    vec3 from = p + n * 0.005;
+    if (inside && kind != LT2_VIS_KIND_NONE)
+    {
+        vec3 start;
+        float facing;
+        if (lt2_owner_ray_start(pixel, p, normalize(pass.camera[0].xyz - p), start, facing))
+            from = start + n * 0.005;
+    }
+    bool receiver_object = kind != LT2_VIS_KIND_STRUCTURE || unbaked;
     // (the objects' light they send onto the still ground: each shape's share of the receiver's hemisphere times its
-    // light toward it, E / pi; at the bake's structure alone)
+    // light toward it, E / pi; at the bake's structure alone. The shapes' shares (their sum, shares) only divide the
+    // share the rays found blocked among them, by which shape's light reaches the receiver)
     vec3 bounce = vec3(0.0), sun_toward = lt2_sun_count() > 0 ? normalize(lt2_sun(0).axis.xyz) : vec3(0.0, 0.0, 1.0);
+    float shares = 0.0;
+    // (whether an object's shape is near enough to shade the point: along the dominant direction, from every side)
+    bool cover_near = false, open_near = false;
+    if (shadowed && inside)
+        for (uint k_item = 0u; k_item < tile_count && !(cover_near && open_near); k_item++)
+        {
+            uint at = k_item * LT2_SHAPE_RECORD_ROWS;
+            if (tile_shapes[at + 3u].x == own_slot)
+                continue;
+            // (along the dominant direction: the shape's bound within the cone's width of the ray toward L over its
+            // reach; from every side: within the reach of the shape's occlusion, LT2_AO_LEAST's)
+            vec3 to = tile_shapes[at].xyz - from;
+            float bound = abs(tile_shapes[at + 2u].w), along = clamp(dot(to, L), 0.0, LT2_SHADOW_REACH);
+            cover_near = cover_near || (directed && length(to - L * along) < bound + k * along + 0.05);
+            open_near = open_near || length(to) < min(tile_shapes[at].w, bound + LT2_OPEN_REACH);
+        }
+    // (a split quad's four cast the rays from every side together, each a quarter of them: where any of them is near)
+    quad_near[thread] = open_near ? 1u : 0u;
+    barrier();
+    if (split)
+        open_near = (quad_near[quad << 2] | quad_near[(quad << 2) + 1u] | quad_near[(quad << 2) + 2u] |
+            quad_near[(quad << 2) + 3u]) != 0u;
     if (shadowed && inside)
     {
-        // (the share from the dominant direction: each shape's soft shadow about it; the rest, the light from every
-        // side: the share of the cosine-weighted hemisphere each shape leaves. Off the surface a little, so a shape
-        // resting on it is not inside the receiver's own point)
-        vec3 from = p + n * 0.005;
-        bool receiver_object = kind != LT2_VIS_KIND_STRUCTURE || unbaked;
-        uint listed = tile_count, step = split ? 4u : 1u;
-        float cover_reach = directed ? LT2_SHADOW_REACH : -1.0e9;
-        for (uint k_item = split ? lane : 0u; k_item < listed && (left > 0.0 || open > 0.0); k_item += step)
+        if (cover_near)
+            left = lt2_movers_cover(from, L, k, lt2_movers_turn(pixel), receiver_object ? owner : 0u);
+        if (open_near)
+            open = 1.0 - lt2_movers_blocked(from, n, split ? lane : 0u, split ? 4u : 1u,
+                split ? lt2_movers_quad_turn(pixel >> 1) : lt2_movers_turn(pixel), receiver_object ? owner : 0u);
+        uint listed = receiver_object ? 0u : tile_count, step = split ? 4u : 1u;
+        for (uint k_item = split ? lane : 0u; k_item < listed; k_item += step)
         {
             // (the record's centre and reach first: most of a tile's shapes are past most of its pixels)
             uint at = k_item * LT2_SHAPE_RECORD_ROWS;
             vec4 r0 = tile_shapes[at], r2 = tile_shapes[at + 2u];
             float away = length(r0.xyz - from);
-            bool occludes = away < r0.w, covers = away < abs(r2.w) + cover_reach;
-            if (!occludes && !covers)
+            if (!(away < r0.w))
                 continue;
             vec4 r3 = tile_shapes[at + 3u];
             if (r3.x == own_slot)
                 continue;
             Lt2Shape shape = lt2_record_shape(r0, tile_shapes[at + 1u], r2, r3.x);
-            // (at an object's pixel, a shape about the receiver's own point is its own, whatever its slot says: a
-            // static placement's box of its collision geometry, a slot the pre-pass did not get)
-            if (receiver_object && lt2_shape_distance(shape, from) < 0.02 + 0.05 * shape.bound)
-                continue;
-            if (directed && covers)
-                left *= lt2_shape_cover(shape, from, L, k);
-            // (the light from every side: past the shape's reach none, faded to it over its last fifth)
-            if (occludes)
+            // (its share of the hemisphere: past the shape's reach none, faded to it over its last fifth)
+            float occluded = (1.0 - smoothstep(0.8 * shape.reach, shape.reach, away)) *
+                (shape.box ? lt2_box_occlusion(shape.centre, shape.axes, shape.extents, from, n) :
+                lt2_capsule_occlusion(shape.a, shape.b, shape.radius, from, n));
+            if (occluded > 0.0)
             {
-                float occluded = (1.0 - smoothstep(0.8 * shape.reach, shape.reach, away)) *
-                    (shape.box ? lt2_box_occlusion(shape.centre, shape.axes, shape.extents, from, n) :
-                    lt2_capsule_occlusion(shape.a, shape.b, shape.radius, from, n));
-                open *= 1.0 - occluded;
-                if (!receiver_object && occluded > 0.0)
-                {
-                    // (the shape as a Lambertian sphere seen from the receiver: its disk's mean radiance at phase
-                    // angle alpha, 2/3 of its albedo times the light's E / pi at full phase, by the Lambert sphere's
-                    // phase function (sin a + (pi - a) cos a) / pi, here as the quadratic in c = cos a through its
-                    // ends and middle, 1/pi + c/2 + (1/2 - 1/pi) c^2 (within 0.008 of it); and the light from every
-                    // side)
-                    vec3 sun, around;
-                    lt2_record_light(r3, sun, around);
-                    float c = dot(sun_toward, (from - shape.centre) / max(away, 1.0e-6));
-                    float phase = max(0.31830989 + 0.5 * c + 0.18169011 * c * c, 0.0);
-                    bounce += occluded * LT2_BOUNCE_ALBEDO * ((2.0 / 3.0) * phase * sun + around);
-                }
+                // (the shape as a Lambertian sphere seen from the receiver: its disk's mean radiance at phase
+                // angle alpha, 2/3 of its albedo times the light's E / pi at full phase, by the Lambert sphere's
+                // phase function (sin a + (pi - a) cos a) / pi, here as the quadratic in c = cos a through its
+                // ends and middle, 1/pi + c/2 + (1/2 - 1/pi) c^2 (within 0.008 of it); and the light from every
+                // side)
+                vec3 sun, around;
+                lt2_record_light(r3, sun, around);
+                float c = dot(sun_toward, (from - shape.centre) / max(away, 1.0e-6));
+                float phase = max(0.31830989 + 0.5 * c + 0.18169011 * c * c, 0.0);
+                bounce += occluded * LT2_BOUNCE_ALBEDO * ((2.0 / 3.0) * phase * sun + around);
+                shares += occluded;
             }
         }
     }
-    // (the quads' points and normals read: their slots take each thread's parts)
+    // (the quads' points and normals read: their slots take each thread's parts of the shapes' bounce)
     barrier();
-    quad_point[thread] = vec4(bounce, open);
-    quad_normal[thread].x = left;
+    quad_point[thread] = vec4(bounce, shares);
+    quad_normal[thread].x = open;
     barrier();
     if (split)
     {
         uint at = quad << 2;
         vec4 a0 = quad_point[at], a1 = quad_point[at + 1u], a2 = quad_point[at + 2u], a3 = quad_point[at + 3u];
-        open = a0.w * a1.w * a2.w * a3.w;
         bounce = a0.rgb + a1.rgb + a2.rgb + a3.rgb;
-        left = quad_normal[at].x * quad_normal[at + 1u].x * quad_normal[at + 2u].x * quad_normal[at + 3u].x;
+        shares = a0.w + a1.w + a2.w + a3.w;
+        // (each cast a quarter of the rays from every side: their mean)
+        open = 0.25 * (quad_normal[at].x + quad_normal[at + 1u].x + quad_normal[at + 2u].x + quad_normal[at + 3u].x);
     }
+    // (the bounce of the share the rays found blocked, divided among the shapes as their shares are)
+    bounce = shares > 0.0 ? bounce * ((1.0 - open) / shares) : vec3(0.0);
 
     if (!inside)
         return;
@@ -387,5 +569,78 @@ void main()
     if (pass.lane[LT2_LANE_MOVERS].z >= 14u && pass.lane[LT2_LANE_MOVERS].z <= 16u && kind == LT2_VIS_KIND_STRUCTURE)
         result.a = pass.lane[LT2_LANE_MOVERS].z == 14u ? open : pass.lane[LT2_LANE_MOVERS].z == 15u ? left : share;
 #endif
+    // (a model's pixel whose draw gave its material, which classic's v0 lights (lt2_final.comp's classic_still): rgb
+    // R, its light over its lighting points' (lt2_movers_shapes.glsl), a as above. Its rays start on the ray-traced
+    // scene's own triangle there (lt2_owner_ray_start), a skinned object's as posed. On the side of the model that
+    // faces the sun its own body is in them (an arm's shadow on its torso), past its own surface about the start
+    // (0.005 + 0.002 x the distance along the ray: the triangle the ray leaves and its neighbours, met again by the
+    // ray's float error). On the side away from it its body is left out: v0's own term turns that side from the sun,
+    // and the body would shade it again from inside. Between them, where the triangle's own face turns from the sun
+    // while its smooth normals still face it (a low model's terminator: whole facets shadowed by their neighbours), the
+    // two are blended over the face's cosine 0 to LT2_OWN_SHADOW_FADE. Where the vis has no triangle the start is off
+    // the drawn point and the body is left out too. The weapon in hand: the player's lighting, 1)
+    if (inside && kind != LT2_VIS_KIND_STRUCTURE && kind != LT2_VIS_KIND_NONE &&
+        (lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).z & 0x8000u) != 0u)
+    {
+        // (both for a receiver facing as the pixel does: lt2_movers_shapes.glsl's R)
+        float there = kind == LT2_VIS_KIND_FIRST_PERSON ? 0.0 : lt2_owner_light(int(own_slot), n);
+        float ratio = 1.0, around = 1.0;
+        if (there > 0.0)
+        {
+            vec3 toward = lt2_sun_count() > 0 ? normalize(lt2_sun(0).axis.xyz) : vec3(0.0, 0.0, 1.0);
+            float distance = length(p - pass.camera[0].xyz);
+            vec3 start;
+            float facing;
+            bool on = lt2_owner_ray_start(pixel, p, toward, start, facing);
+            if (!on)
+                start = p + (dot(n, toward) >= 0.0 ? n : -n) * (0.01 + 0.002 * distance);
+            float own_share = on ? smoothstep(0.0, LT2_OWN_SHADOW_FADE, min(facing, dot(n, toward))) : 0.0;
+            float suns = own_share < 1.0 ? lt2_owner_suns(p, start - p, n, LT2_LIGHT_MASK_SUN, owner, 0u, 0.0) : 0.0;
+            if (own_share > 0.0)
+                suns = mix(suns, lt2_owner_suns(p, start - p, n, LT2_LIGHT_MASK_SUN, 0u, owner, 0.005 + 0.002 * distance),
+                    own_share);
+            // (the still light at the pixel from the probes outside the object's own body (its shapes in the tile),
+            // as far as they can tell it: where the body holds the probes about the pixel, the light at the lighting
+            // points, classic's level; lt2_movers_shapes.glsl's R)
+            lt2_probes_body_count = 0;
+            lt2_probes_body_all = lt2_probes_body_kept = 0.0;
+            for (uint k_item = 0u; k_item < tile_count && lt2_probes_body_count < LT2_PROBES_BODIES; k_item++)
+            {
+                uint at = k_item * LT2_SHAPE_RECORD_ROWS;
+                if (tile_shapes[at + 3u].x != own_slot)
+                    continue;
+                Lt2Shape shape = lt2_record_shape(tile_shapes[at], tile_shapes[at + 1u], tile_shapes[at + 2u],
+                    own_slot);
+                int b = lt2_probes_body_count++;
+                lt2_probes_body_centre[b] = shape.box ? shape.centre : shape.a;
+                lt2_probes_body_axes[b] = shape.box ? shape.axes : mat3(shape.b, vec3(0.0), vec3(0.0));
+                lt2_probes_body_extents[b] = shape.box ? shape.extents : vec3(-1.0, shape.radius, 0.0);
+            }
+            float probed = lt2_owner_still_at(lt2_owner_still(p, n), n);
+            float told = lt2_probes_body_count == 0 ? 1.0 :
+                lt2_probes_body_all > 0.0 ? clamp(lt2_probes_body_kept / lt2_probes_body_all, 0.0, 1.0) : 0.0;
+            lt2_probes_body_count = 0;
+            float here = mix(lt2_owner_still_light(int(own_slot), n), probed, told) + suns;
+            for (uint k_item = 0u; k_item < tile_count && lt2_probes_body_count < LT2_PROBES_BODIES; k_item++)
+            {
+                uint at = k_item * LT2_SHAPE_RECORD_ROWS;
+                if (tile_shapes[at + 3u].x != own_slot)
+                    continue;
+                Lt2Shape shape = lt2_record_shape(tile_shapes[at], tile_shapes[at + 1u], tile_shapes[at + 2u],
+                    own_slot);
+                int b = lt2_probes_body_count++;
+                lt2_probes_body_centre[b] = shape.box ? shape.centre : shape.a;
+                lt2_probes_body_axes[b] = shape.box ? shape.axes : mat3(shape.b, vec3(0.0), vec3(0.0));
+                lt2_probes_body_extents[b] = shape.box ? shape.extents : vec3(-1.0, shape.radius, 0.0);
+            }
+            lt2_probes_body_count = 0;
+            ratio = lt2_owner_light_ratio(here, there);
+            // (the light from every side alone, the still light's at both ends: what v0's ambient and light from
+            // below stand for, which the suns' shadows do not touch)
+            around = lt2_owner_light_ratio(mix(lt2_owner_still_light(int(own_slot), n), probed, told),
+                lt2_owner_still_light(int(own_slot), n));
+        }
+        result.rgb = vec3(ratio, ratio, around);
+    }
     imageStore(lt2_float_out[LT2_IMAGE_MOVERS], pixel, result);
 }

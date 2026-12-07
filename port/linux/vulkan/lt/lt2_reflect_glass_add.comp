@@ -1,0 +1,38 @@
+// LT2_REFLECT_GLASS_ADD.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2_reflect.c's forward glass): glass's own reflection (shader_transparent_glass: the
+// stream's glass_trace, its kind XGPU_RT_REFLECTION_GLASS) added to the window where the glass's draw would add its
+// reflection pass, just before that draw. lt2_reflect_glass.comp left, at each glass pixel, the light the glass
+// reflects (rgb: its mirror ray's radiance times its Fresnel) and that Fresnel (a). The window's colour (a copy, read
+// and written in place, in the glass ratio's slot, which only the anchored glass uses) is Halo's, in its gamma (2.2):
+// taken linear, what the glass reflects taken off what passes it and its reflection added, put back, as
+// lt2_glass.comp does for the traced panes. The light image is then cleared there, so the draw's reflection stage
+// reads none (xgpu_spirv.c's lt_reflection_texel: its texel the light's rgb when a is under 1.5) and its own
+// reflection art adds nothing over it. A pixel with no glass is not written.
+// own: the rectangle to work.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 rectangle;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_GLASS_ADD_SCREEN LT2_REFLECT_GLASS_RATIO
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rectangle.xy;
+    if (any(greaterThanEqual(pixel, own.rectangle.zw)))
+        return;
+    vec4 reflected = texelFetch(lt2_float[LT2_REFLECT_GLASS_LIGHT], pixel, 0);
+    if (!(reflected.a > 0.0))
+        return;
+    imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(0.0));
+    if (any(isnan(reflected)) || any(isinf(reflected)))
+        return;
+    vec4 screen = texelFetch(lt2_float[LT2_GLASS_ADD_SCREEN], pixel, 0);
+    vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
+    vec3 seen = behind * (1.0 - clamp(reflected.a, 0.0, 1.0)) + max(reflected.rgb, vec3(0.0));
+    imageStore(lt2_float_out[LT2_GLASS_ADD_SCREEN], pixel, vec4(pow(seen, vec3(1.0 / 2.2)), screen.a));
+}

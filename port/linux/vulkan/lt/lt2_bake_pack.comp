@@ -3,8 +3,9 @@
 // lt2, lane C: the whole bake packed for its disk cache (xgpu_vulkan_lt2_bake.c reads it back and writes the file):
 // each texel's means as 14 half floats and a word, two texels of the RGBA32_UINT image in LT2_IMAGE_OWN_STILL
 // (own.work.w wide, texel t at 2t and 2t + 1 in rows from the first): the lamps' rgb and the share of its samples that
-// met a back face (1 where it has none), the lamps' direction, the gather's and its moment, then the suns' four
-// visibilities as unorm bytes. own.work: x the first texel, y
+// met a back face (1 where it has none), the lamps' direction, the gather's and its moment, the suns seen (the last
+// whole bake's bits, lt/lt2_still.glsl's word 24: all 8 where it has none) in the moment's word's high half, then the
+// suns' four visibilities as unorm bytes. own.work: x the first texel, y
 // the texels, z 0, w the image's width.
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -34,8 +35,10 @@ void main()
     float back = q0.w > 0.0 ? q1.w / q0.w : 1.0;
     uvec4 a = uvec4(lt2_bake_half2(lamps.r, lamps.g), lt2_bake_half2(lamps.b, back),
         lt2_bake_half2(direction.x, direction.y), lt2_bake_half2(direction.z, gather.r));
+    uint suns_seen = lt2_buffers[LT2_BUFFER_OWN_STILL].words[t * LT2_BAKE_TEXEL_WORDS + LT2_BAKE_SUNS_SEEN_WORD];
+    suns_seen = (suns_seen & LT2_BAKE_SUNS_SEEN_WHOLE) != 0u ? (suns_seen >> LT2_BAKE_SUNS_SEEN_WHOLE_SHIFT) & 255u : 255u;
     uvec4 b = uvec4(lt2_bake_half2(gather.g, gather.b), lt2_bake_half2(moment.x, moment.y),
-        lt2_bake_half2(moment.z, 0.0), packUnorm4x8(seen));
+        (lt2_bake_half2(moment.z, 0.0) & 0xFFFFu) | suns_seen << 16, packUnorm4x8(seen));
     uint width = max(own.work.w, 2u), at = 2u * t;
     imageStore(lt2_uint_out[LT2_IMAGE_OWN_STILL], ivec2(int(at % width), int(at / width)), a);
     imageStore(lt2_uint_out[LT2_IMAGE_OWN_STILL], ivec2(int((at + 1u) % width), int((at + 1u) / width)), b);

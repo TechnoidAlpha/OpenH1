@@ -391,10 +391,24 @@ static const struct config_setting config_settings[] =
 	{ "display.interpolation", _config_boolean, "true", "HALO_INTERPOLATION", _environment_value, _platform_all,
 		"Draw a frame for every display refresh, blending between the game's 30\n"
 		"ticks a second; false keeps the original 30 frames a second." },
-	{ "display.menu_cursor", _config_string, "\"medium\"", "HALO_MENU_CURSOR", _environment_value, _platform_desktop,
-		"The menus' pointer for the mouse: the game's blue arrow, \"small\",\n"
-		"\"medium\", \"large\" or \"extra_large\" (18, 24, 32 or 40 of the menus'\n"
-		"480 lines tall, at any resolution), or \"off\" for the system's pointer." },
+	{ "display.menu_cursor", _config_string, "\"on\"", "HALO_MENU_CURSOR", _environment_value, _platform_desktop,
+		"The menus' pointer for the mouse: \"on\", the game's blue arrow, as tall\n"
+		"a share of the screen's lines as Halo PC's at any resolution, times\n"
+		"display.menu_cursor_scale; or \"off\" for the system's pointer. The\n"
+		"older sizes \"small\", \"large\" and \"extra_large\" (18, 32 or 40 of the\n"
+		"menus' 480 lines) still apply while the scale is 1.0; \"medium\" is \"on\"." },
+	{ "display.menu_cursor_scale", _config_real, "1.0", "HALO_MENU_CURSOR_SCALE", _environment_value,
+		_platform_desktop,
+		"The menus' blue arrow this many times Halo PC's size, 0.1 to 64.0\n"
+		"(1.0: the same share of the screen's lines as Halo PC's); at most\n"
+		"2048 pixels tall." },
+	{ "display.menu_scroll_speed", _config_integer, "1", "HALO_MENU_SCROLL_SPEED", _environment_value, _platform_desktop,
+		"With GOAT H1's menus (display.goat_menus): the rows GOAT Settings' list\n"
+		"moves for each notch of the mouse wheel, 1 to 5; 1 as before." },
+	{ "display.menu_smooth_scroll", _config_boolean, "true", "HALO_MENU_SMOOTH_SCROLL", _environment_value, _platform_all,
+		"With GOAT H1's menus (display.goat_menus): their lists and tabs glide\n"
+		"as the wheel or the d-pad scrolls them; false moves them at once (less\n"
+		"motion)." },
 	{ "display.direct_camera", _config_boolean, "true", "HALO_DIRECT_CAMERA", _environment_value, _platform_all,
 		"Point the view where the player aims now instead of where the last\n"
 		"tick left it: the view turns the frame the mouse, the touch swipe or\n"
@@ -595,17 +609,6 @@ static const struct config_setting config_settings[] =
 		"Still in progress: expect visual bugs and a lower frame rate. Vulkan\n"
 		"where the GPU has ray queries, with display.dynamic_lights \"enhanced\";\n"
 		"off elsewhere. Off, nothing of it runs (port/linux/game/lt_lights.h)." },
-	{ "display.rt_auto_exposure", _config_boolean, "true", "HALO_RT_AUTO_EXPOSURE", _environment_value, _platform_all,
-		"With display.ray_traced_lighting: the view's exposure follows its\n"
-		"light part of the way, as eyes adapt between a room and the outdoors,\n"
-		"metered on the GPU from the surfaces (not the sky): a sunlit outdoor\n"
-		"frame, and frames near it, as the classic picture shows them, a room\n"
-		"the sun reaches only by bounces up to two stops brighter, a\n"
-		"brighter frame up to one stop darker, still darker or brighter than\n"
-		"the other (the levels' moods kept); the light adapts in about 0.4 s\n"
-		"into the light, 1.5 s into the dark. false: exposure 1, the light as\n"
-		"the pass makes it. Nothing without the ray-traced lighting (xgpu_hdr.h's\n"
-		"XGPU_HDR_CAMERA_KEY)." },
 	{ "display.shadows", _config_string, "\"classic\"", "HALO_SHADOWS", _environment_value, _platform_all,
 		"The objects' shadows on the level: \"classic\" as the game draws them\n"
 		"(each drawn into a map, blurred and laid over the ground under it), or\n"
@@ -634,7 +637,7 @@ static const struct config_setting config_settings[] =
 		"What runs the PC menus' generated screens: \"classic\" the game's\n"
 		"widgets, built from the menus' files; \"new\" the port's menu engine,\n"
 		"from the menus' model (docs/menu_engine.md), drawn the same way." },
-	{ "display.goat_menus", _config_boolean, "false", "HALO_GOAT_MENUS", _environment_value, _platform_all,
+	{ "display.goat_menus", _config_boolean, "true", "HALO_GOAT_MENUS", _environment_value, _platform_all,
 		"Settings in the GOAT layout (with display.menu_engine \"new\"): one\n"
 		"screen of tabs, each its rows of Settings' pages, changed in place and\n"
 		"kept with APPLY. Off: Settings' own tabs and pages." },
@@ -1840,7 +1843,8 @@ static const struct config_setting config_settings[] =
 		"explosion or a melee blow flies in its airborne death animation and\n"
 		"goes limp where it lands; one a vehicle hits goes limp at once and\n"
 		"rolls over the hood or off the side), and comes to rest where it\n"
-		"lands (Jolt Physics); the default. false: its death\n"
+		"lands (Jolt Physics), staying where the game has the body, so it is\n"
+		"hit where it is drawn; the default. false: its death\n"
 		"animation, as on the Xbox. Drawing only: the body, hit boxes, saved\n"
 		"games and the network are as before, and each machine of a network\n"
 		"game has its own. The idea is from jojoxdk's Halo 1 MCC Box3D Physics\n"
@@ -1942,6 +1946,13 @@ static const struct config_setting config_settings[] =
 		"this computer's reads it as its map begins; in a co-op game the host's\n"
 		"decides, read in the lobby; a Legacy game never swaps (OpenCE's way).\n"
 		"false turns it off." },
+	{ "game.max_bodies", _config_integer, "12", "HALO_MAX_BODIES", _environment_value, _platform_all,
+		"The most dead bodies a multiplayer game keeps on the ground: past it,\n"
+		"the oldest that no person sees goes (a bot's view does not count, nor\n"
+		"does anyone see one go). 12, the ragdolls' budget, so every body is drawn\n"
+		"as it fell. 0: the game's own garbage collection (50 per 16 players).\n"
+		"The campaign keeps the game's own. Hosting: the host's decides, read as\n"
+		"the map begins." },
 	{ "game.royale", _config_boolean, "false", "HALO_ROYALE", _environment_value, _platform_all,
 		"Experimental and unfinished, for testing: an extra game type in the\n"
 		"menus. Leave it false." },
@@ -2193,6 +2204,13 @@ static const struct config_setting config_settings[] =
 	{ "game.mcc_collections", _config_boolean, "true", "HALO_MCC_COLLECTIONS", _environment_value, _platform_all,
 		"Group identified MCC packages into the bundled Workshop collections.\n"
 		"Works with imported packages without Steam; reopen the map list after changing." },
+	{ "game.mcc_breadcrumbs", _config_boolean, "false", "HALO_MCC_BREADCRUMBS", _environment_value, _platform_all,
+		"MCC maps: MCC's improved (\"breadcrumbs\") nav points, the trail of\n"
+		"markers to each objective that campaign mods built on MCC's own levels\n"
+		"show only while they are on. false: off, as MCC played them for the\n"
+		"players who reported them (issue 1658), unless a map turns on its own\n"
+		"breadcrumbs_navpoints_enabled_override; true: on. In co-op the host's\n"
+		"decides; a demo plays by its recording's." },
 
 	{ "network.address", _config_string, "\"\"", "HALO_NET_ADDRESS", _environment_value, _platform_all,
 		"This machine's IPv4 address for system link, for a machine on several\n"
@@ -3309,9 +3327,10 @@ static const struct config_setting config_settings[] =
 		"loses the focus." },
 	{ "debug.drop_key_releases", _config_boolean, "false", "HALO_DROP_KEY_RELEASES", _environment_set_is_true,
 		_platform_all,
-		"Drop every key's release event before the game sees it, as a release\n"
-		"lost on its way would be, to test that the keys held follow the\n"
-		"system's own state (a key let go of is not held)." },
+		"Drop every key's release event before the game sees it, and take\n"
+		"SDL's state to hold the key, as a release that never reached SDL\n"
+		"leaves it: a test that the keys held follow the system's own state\n"
+		"(a key let go of is not held) and of the input trace's cause ring." },
 	{ "debug.voice_test", _config_boolean, "false", "HALO_VOICE_TEST", _environment_set_is_true, _platform_all,
 		"Voice chat's automated tests: a tone instead of the microphone, and\n"
 		"each voice heard logged once a second." },
@@ -3346,8 +3365,9 @@ static const struct config_setting config_settings[] =
 		"of the same input (tools/determinism_compare.py); empty for none." },
 	{ "debug.ragdolls", _config_integer, "0", "HALO_RAGDOLLS_DEBUG", _environment_value, _platform_desktop,
 		"1: a line in debug.txt each time a ragdoll starts, sleeps, wakes or is\n"
-		"let go, and their cost every ten seconds; 2: each one's rig too. Also\n"
-		"lets the console's ragdolls tests run in a local game\n"
+		"let go, and their cost every ten seconds; 2: each one's rig too, and\n"
+		"how far each is from its body. Also lets the console's ragdolls\n"
+		"tests run in a local game\n"
 		"(port/linux/game/ragdolls.c). 0 for none." },
 	{ "debug.demo_seek", _config_string, "\"\"", "HALO_DEMO_SEEK", _environment_value, _platform_all,
 		"\"<at>,<by>\": the demo played seeks by seconds (negative: back) once it\n"
@@ -4298,6 +4318,9 @@ static const char *const config_retired_settings[] =
 	"simple", config_migrate_frame_rate) */
 	"display.show_fps",
 	"display.show_frame_rate",
+	/* (the ray-traced lighting's auto exposure: its exposure 1 now, as
+	Classic's light is shown; HALO_RT_AUTO_EXPOSURE=1 a test's, xgpu_vulkan.c) */
+	"display.rt_auto_exposure",
 	NULL,
 };
 
@@ -5870,7 +5893,7 @@ static const struct
 	{ "display.spartan_link_position", { "bottom", "top", NULL }, NULL },
 	{ "display.menus", { "pc", "xbox", NULL }, NULL },
 	{ "display.menu_engine", { "classic", "new", NULL }, NULL },
-	{ "display.menu_cursor", { "off", "small", "medium", "large", "extra_large", NULL }, "medium" },
+	{ "display.menu_cursor", { "on", "off", "small", "medium", "large", "extra_large", NULL }, "on" },
 	{ "display.player_names", { "all", "allies", "enemies", "none", NULL }, NULL },
 	{ "display.scoreboard_team_layout", { "teams", "score", NULL }, NULL },
 	{ "display.chat_style", { "colors", "white", NULL }, NULL },

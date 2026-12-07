@@ -47,6 +47,25 @@ static void mcc_hs_speed_reconcile(word designator, boolean write)
     value.number=game_time_get_speed();
     global->value=value.bits;
 }
+boolean mcc_breadcrumbs_override(void)
+{
+    struct scenario *scenario;
+    struct hs_global const *globals;
+    struct hs_global_datum const *global;
+    long index;
+    if (!mcc_cache_tags_loaded() || !hs_global_data || !hs_global_data->valid) return FALSE;
+    scenario=global_scenario_get();
+    if (!scenario) return FALSE;
+    globals=(struct hs_global const *)scenario->hs_globals.address;
+    for (index=0;index<scenario->hs_globals.count;index++) {
+        if (globals[index].type!=_hs_type_boolean || globals[index].name[sizeof(globals[index].name)-1] ||
+            csstrcmp(globals[index].name,MCC_BREADCRUMBS_OVERRIDE_GLOBAL)) continue;
+        global=datum_try_and_get(hs_global_data,index+hs_external_global_count);
+        return global && (boolean)global->value;
+    }
+    return FALSE;
+}
+
 long hs_cast(long thread_index, short actual_type, short desired_type, long value);
 static void mcc_hs_release_thread(long thread_index);
 

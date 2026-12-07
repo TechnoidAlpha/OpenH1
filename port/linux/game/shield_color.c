@@ -29,6 +29,26 @@ static char const *const shield_color_names[] =
 	"cyan", "cobalt", "orange", "teal", "sage", "brown", "tan", "maroon", "salmon",
 };
 
+/* port: a shield color's own (its armor color's, the profile's), by its name
+(FALSE: none, "default" among them): GOAT Settings' list of them, a swatch
+each (pre-PR af62ba7bd's) */
+boolean shield_color_named(
+	char const *name,
+	real_rgb_color *color)
+{
+	short index;
+
+	for (index = 0; name && index < (short)NUMBEROF(shield_color_names); index++)
+	{
+		if (!strcmp(name, shield_color_names[index]))
+		{
+			*color = player_profile_get_rgb_color(index);
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 static unsigned long shield_color_changes = (unsigned long)-1;
 /* each local player's color (NONE: the shield's own) */
 static short shield_color_indices[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];

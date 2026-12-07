@@ -16,7 +16,9 @@
 // lane row's y), then the mirrors' list (a pixel a word, x | y << 16), the two tile lists (a tile a word) and the
 // tiles' stamps.
 // Its own image slots: LT2_REFLECT_GLASS_LAYER (forward glass's layer, xgpu_spirv.c's glass layer words) and
-// LT2_REFLECT_GLASS_LIGHT (the glass's reflection, RGBA16F: rgb the radiance, a the share that met the scene or sky).
+// LT2_REFLECT_GLASS_LIGHT (the glass's reflection, RGBA16F: rgb the radiance, a the share that met the scene or sky; an
+// anchored glass's (own.block.z): a 0.5 plus half that share, 0 no glass) and LT2_REFLECT_GLASS_RATIO (an anchored
+// glass's reflection, RGBA16F: rgb its ratio to classic's cube texel, a 2; 0 no glass: lt2_reflect_glass_anchor.comp).
 // The reflect image (LT2_IMAGE_REFLECT): rgb the reflected radiance, a 0 not traced, else 1 plus the narrow suns'
 // highlight at the pixel per unit of the specular pass's albedo, its luminance (lt2_final takes it times the suns' hue,
 // lt2_reflect_sun_hue, to the light's left half's alpha: lt/lt2_highlight.glsl).
@@ -24,9 +26,10 @@
 // A reflection's ray and the light its hit sends back, with no history, cache or second bounce:
 // - its hit's material: lt/material.glsl's evaluation (an environment or a model shader, at the ray cone's
 //   footprint), else the hit table's approximate reading (lt/indirect.glsl's hit_material_approximate, copied);
-// - its light: the bake's on the structure (lt2_still_whole_at: every bounce and the suns' direct light from its
-//   visibilities, no ray), the probes' on an object (lt2_probe_at; the structure's too where the bake holds none of
-//   it) with the suns' direct light by one shadow ray each, its emission and glow, and the changing lights lane D
+// - its light: the still light on the structure (the BSP's lightmap there times its incident shading, as lane C's
+//   anchored still light: every still light, the suns' direct with it; the bake's where it has none, with no ray),
+//   the probes' on an object (lt2_probe_at; the structure's too where the bake holds none of it) with the suns'
+//   direct light by one shadow ray each, its emission and glow, and the changing lights lane D
 //   lists there (at most 6, a shadow ray each: lt2_changing_at);
 // - a ray that meets nothing: the sky map's radiance along it (lt/sky.glsl's, read from LT2_IMAGE_SKY).
 // The transparent surfaces the ray passes tint what it brings back (lt/e1.frag's candidate_through), and the frame's
@@ -46,8 +49,14 @@
 #define LT2_REFLECT_FULL_MIRRORS (LT2_IMAGE_OWN_REFLECT + 3)
 // (the upsample's reads of the reflections, lt2_reflect_mirror_at and lt2_reflect_low: lt2_reflect_mirror.glsl)
 #include "lt2_reflect_mirror.glsl"
+// (the anchor's, at the lighting's resolution, lt2_reflect_pixel.glsl: the traced image, RGBA32F, rgb an anchored
+// pixel's traced radiance, a its material plus 1 (0 not anchored: the selection clears it); the surface's mean,
+// RGBA16F, rgb the mean traced radiance of its material's pixels about it, a 1 where known)
+#define LT2_REFLECT_TRACED (LT2_IMAGE_OWN_REFLECT + 4)
+#define LT2_REFLECT_AROUND (LT2_IMAGE_OWN_REFLECT + 5)
 #define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
 #define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
+#define LT2_REFLECT_GLASS_RATIO (LT2_IMAGE_OWN_REFLECT + 6)
 // the lane row's flags: the suns' direct light at a hit (one shadow ray a sun), the suns' shine at the pixel
 #define LT2_REFLECT_SUN_AT_HIT 1u
 #define LT2_REFLECT_SHINE 2u
@@ -58,6 +67,8 @@
 #define LT2_REFLECT_LIGHT_SHADOWS 8u
 #define LT2_REFLECT_LIGHTS_MOST 6
 #define LT2_REFLECT_LIGHTS_SHADOWED 1
+// each pixel's reflection anchored to classic's cube term there (lt2_reflect_pixel.glsl; HALO_LT2_REFLECT_ANCHOR=0 off)
+#define LT2_REFLECT_ANCHOR 16u
 // the debug views: the selection (green chosen; red a specular lobe below the threshold; blue a specular albedo but no
 // lobe in the guides), the reflection as traced before the compose's product, the hits' kinds (green the structure lit
 // by the bake, red the structure not, cyan an object lit by the probes, magenta an object not, blue the sky, yellow a
@@ -86,6 +97,11 @@
 // scale: the traced radiance, lt2's estimate of a physical mirror's, for tools/lt2_reference.py's comparison against
 // the reference's mirror ray, which has no scale)
 #define LT2_REFLECT_DEBUG_UNSCALED 11u
+// (the anchor's terms: classic's cube term at the pixel, per unit of the albedo (what classic showed there); and the
+// traced reflection's ratio to the light the surface receives (the content the anchor keeps), grey 1 at 0.5, a heat
+// map's colours past it: lt2_reflect_pixel.glsl)
+#define LT2_REFLECT_DEBUG_CLASSIC 12u
+#define LT2_REFLECT_DEBUG_CONTENT 13u
 // (the debug views': the kind lt2_reflect_ray met, its distance, light and albedo)
 vec3 lt2_reflect_kind = vec3(0.0), lt2_reflect_seen[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
 
@@ -189,7 +205,8 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 #define LT2_SHINE_NO_REFLECTION vec3(-1.0)
 
 // the ratio at a pixel of the vis v (the eye's surface), n its shaded normal (unit), view the camera's forward axis
-// (unit: the material pass's view_axis, the reflection's f = dot(n, -view)^4 as lt/material.glsl takes it): per channel
+// (unit: the material pass's view_axis; the specular pass's f = dot(n, -view)^4, the reflection's squared as
+// lt/material.glsl takes it): per channel
 // ((S_spec B_spec o) / (T_refl B_refl))^2.2; 0 where the material has no specular pass (or none is known: no surface,
 // not evaluated, a model); LT2_SHINE_NO_REFLECTION (every channel -1) where it has one but no reflection to scale
 vec3 lt2_shine_albedo_ratio(Lt2Vis v, vec3 n, vec3 view)
@@ -213,8 +230,10 @@ vec3 lt2_shine_albedo_ratio(Lt2Vis v, vec3 n, vec3 view)
     if ((bits & (LT2_EVAL_REFLECTION | LT2_EVAL_DYNAMIC_MIRROR)) == 0u)
         return LT2_SHINE_NO_REFLECTION;
     uint perpendicular = table.words[at + 22u], parallel = table.words[at + 23u];
+    float f_reflection = clamp(dot(n, -view), 0.0, 1.0);
+    f_reflection *= f_reflection;
     vec4 tint = clamp(mix(vec4(lt2_scale_color(parallel), float(parallel >> 24) / 255.0),
-        vec4(lt2_scale_color(perpendicular), float(perpendicular >> 24) / 255.0), f), 0.0, 1.0);
+        vec4(lt2_scale_color(perpendicular), float(perpendicular >> 24) / 255.0), f_reflection), 0.0, 1.0);
     vec3 reflection = clamp(tint.rgb * tint.a, 0.0, 1.0);
     if (max(reflection.r, max(reflection.g, reflection.b)) < 1.0 / 255.0)
         return LT2_SHINE_NO_REFLECTION;
@@ -242,6 +261,9 @@ float lt2_ray_lift(float wide)
 
 #define LT2_MATERIAL_TRANSPARENT 4u
 #define LT2_TRANSMISSION_ALPHA 2u
+// (a shape's: a breakable pane's flying shard, Halo's sprite of it its map: clear where its alpha is at most the
+// cutoff, else the colour alone; world_rt.h's WORLD_RT_TRANSMISSION_SHAPE)
+#define LT2_TRANSMISSION_SHAPE 3u
 #define LT2_TRANSMISSION_MODE_SHIFT 24
 #define LT2_TRANSMISSION_SCALE 127.0
 
@@ -282,24 +304,42 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
 }
 
 // whether a candidate is taken (an opaque one, an alpha-tested one its alpha map passes; never a transparent one),
-// and where not, the light it lets through (tint false: not read)
-bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 through)
+// and where not, the light it lets through (tint false: not read). The reflection's own ray (tint) is a picture: an
+// alpha-tested map read at its cone's footprint, as the raster draws it at that size. The walks without tint are a
+// light's visibility (lt2_clear, lt2_clear_skipping): read at the map's finest level where the ray meets it, as
+// lt/lt2_bake.glsl's lt2_bake_candidate says why
+// (cut: a shape's candidate (LT2_TRANSMISSION_SHAPE) its map clear there, so no surface at all: lt2_glass.comp's)
+bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 through, out bool cut)
 {
     through = vec3(1.0);
+    cut = false;
     if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
         return true;
     uint at = lt2_candidate_material(q);
     bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
     if (transparent && !tint)
         return false;
-    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, cone, at) : vec4(1.0);
+    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, tint ? cone : vec2(0.0), at) :
+        vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
-    uint word = table.words[at + 15u];
-    vec3 let_through = (word >> LT2_TRANSMISSION_MODE_SHIFT) == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
-        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * texel.rgb;
+    uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
+    if (mode == LT2_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
+    {
+        cut = true;
+        return false;
+    }
+    vec3 let_through = mode == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) * (mode == LT2_TRANSMISSION_SHAPE ? vec3(1.0) :
+        texel.rgb);
     through = pow(max(let_through, vec3(0.0)), vec3(2.2));
     return false;
+}
+
+bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 through)
+{
+    bool cut;
+    return lt2_candidate_taken(q, d, cone, tint, through, cut);
 }
 
 // whether the segment from origin along d (unit) for t_max is clear of what mask takes (the suns' shadow rays: the
@@ -349,7 +389,7 @@ bool lt2_clear_skipping(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone, 
 // instance owner: the scene's custom index, 0 the structure), E / pi: the lights lane D lists at p (strongest first),
 // the first LT2_REFLECT_LIGHTS_MOST that light it (as lane F's cap), each unshadowed (lt2_light_unshadowed, its gel
 // in) at its emitter's middle, and where shadows is set, the first LT2_REFLECT_LIGHTS_SHADOWED a shadow ray to it (its
-// owner and carrier, and the hit's own object, left out); a light's unlit instance gets none of it
+// owner and carrier left out; the hit's own object shadows it, as lane F's); a light's unlit instance gets none of it
 vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool shadows)
 {
     vec3 e = vec3(0.0);
@@ -373,7 +413,7 @@ vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool s
             vec3 to = q - origin;
             float d = length(to), t_max = d - max(l.extent.x, 0.0);
             if (t_max > 0.0 && !lt2_clear_skipping(origin, to / d, t_max, LT2_MASK_SUN, vec2(wide, 0.0),
-                uvec3(m.owner, m.carrier, owner)))
+                uvec3(m.owner, m.carrier, 0u)))
                 continue;
         }
         e += light;
@@ -584,15 +624,25 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     else
         lt2_material_approximate(HIT_MATERIALS + (material << 4), st, albedo, emission);
 
-    // (its light: the bake on the structure (the custom index 0), else, or where the bake holds none, the probes)
+    // (its light: the still light on the structure (the custom index 0): classic's there, the lightmap's times the
+    // lightmap pass's incident shading at the hit's bump normal, as the pixels' own anchored still light is (lane C's
+    // lt2_still_lightmap_at and lt2_still_incident: the art's light), the bake's where it has no lightmap (and with the
+    // anchor off, HALO_LT2_REFLECT_ANCHOR=0, the bake's alone, as before); else, or where neither holds it, the probes)
     vec3 e = vec3(0.0);
     bool lit = false;
     if (c.custom == 0)
     {
         uint mesh = c.sbt & (HIT_MESHES - 1u);
         uint triangle = c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
-        lit = lt2_still_whole_at(mesh, triangle, vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics), interpolated,
-            shaded, e);
+        vec3 at = vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics);
+        if ((pass.lane[LT2_LANE_REFLECT].z & LT2_REFLECT_ANCHOR) != 0u && lt2_still_anchor_on() &&
+            mesh == pass.lane[LT2_LANE_STILL].z && lt2_still_lightmap_at(mesh, triangle, at, e))
+        {
+            e *= lt2_still_incident(mesh, triangle, at, shaded);
+            lit = true;
+        }
+        else
+            lit = lt2_still_whole_at(mesh, triangle, at, interpolated, shaded, e);
     }
     bool baked = lit;
     lt2_reflect_kind = c.custom == 0 ? (lit ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)) : vec3(1.0, 0.0, 1.0);
@@ -601,7 +651,8 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
         lit = true;
         lt2_reflect_kind = c.custom == 0 ? vec3(0.0, 0.5, 0.0) : vec3(0.0, 1.0, 1.0);
     }
-    // (the bake's answer has the suns in it, from its visibilities, with no ray; elsewhere one shadow ray a sun)
+    // (the still answer has the suns in it (the lightmap's, or the bake's from its visibilities), with no ray;
+    // elsewhere one shadow ray a sun)
     if (suns && !baked)
         e += lt2_suns_at(p, n, shaded, wide);
     // (the changing lights: the muzzle flashes, plasma, explosions, the flashlight)
@@ -637,9 +688,12 @@ vec3 lt2_reflect_sun_hue()
 // ---------- a pixel's reflection lobe
 
 // the pixel's reflection roughness (linear; GGX alpha its square; guide the pixel's guides' words), from what the surface is, as lt/material.glsl's
-// environment_roughness and model_roughness have it, not from the guides alone: the guides carry a roughness only where
-// a material has an ORM map (lt_e1_guides; 255 elsewhere, every stock map), which wins where it is there. Else the
-// vis's triangle's material: an environment shader a dynamic mirror 0; with a specular highlight (word 24 above 0)
+// environment_roughness and model_roughness have it, not from the guides alone: the guides' roughness wins only where
+// it is authored (a model's ORM map: lt/material_draw.frag's GUIDES_MATERIAL_AUTHORED). The material draws write the
+// shader data's roughness there for every other surface (a reflecting model's 0, an environment's without the cube's
+// blur), which is the derivation below short of the cube's blur, so it is not taken where the material is known: a
+// drawn model's from its draw (lt2_guide_material), the structure's from the vis's triangle. Its material: an
+// environment shader a dynamic mirror 0; with a specular highlight (word 24 above 0)
 // classic's Phong exponent (8, 32 extra shiny) as GGX's (phong_alpha), widened by its bump map's variance within the
 // pixel (the guides' low byte, Toksvig's; none where the bump map is the specular mask); with a reflection alone, its
 // cube map's mirror lookup widened by that variance alone; a model's a mirror where it reflects (model_roughness); a
@@ -661,14 +715,35 @@ float lt2_reflect_cube_alpha(uint at)
     return roughness > 0.0 && roughness <= 1.0 ? roughness * roughness : 0.0;
 }
 
+// a model's draw's material in its guides (lt/material_draw.frag's GUIDES_MATERIAL_*): the material, or LT2_SCALE_NONE
+// where the draw wrote none (the structure's, whose low byte is its bump map's variance)
+#define LT2_GUIDE_MATERIAL_MARK 0x8000u
+#define LT2_GUIDE_MATERIAL_AUTHORED 0x4000u
+
+uint lt2_guide_material(uvec4 guide)
+{
+    uint index = guide.z & (LT2_GUIDE_MATERIAL_AUTHORED - 1u);
+    return (guide.z & LT2_GUIDE_MATERIAL_MARK) != 0u && index != 0u ? index - 1u : LT2_SCALE_NONE;
+}
+
+// the pixel's material for its reflection: a model's draw's own (the vis finds a moving object's instance as last
+// drawn, and the first-person weapon's not at all), else the vis's triangle's; LT2_SCALE_NONE none known
+uint lt2_reflect_material(uvec4 guide, Lt2Vis v)
+{
+    uint material = lt2_guide_material(guide);
+    if (material < LT2_SCALE_MATERIALS)
+        return material;
+    return v.kind == LT2_VIS_KIND_NONE ? LT2_SCALE_NONE : lt2_scale_material(v.mesh, v.triangle);
+}
+
 float lt2_reflect_roughness_derived(uvec4 guide, Lt2Vis v)
 {
     uint byte = (guide.z >> 16) & 255u;
-    if (byte != 255u)
+    uint material = lt2_reflect_material(guide, v);
+    // (authored, or no material to derive it from: the guides' as they are)
+    if (byte != 255u && ((guide.z & (LT2_GUIDE_MATERIAL_MARK | LT2_GUIDE_MATERIAL_AUTHORED)) ==
+        (LT2_GUIDE_MATERIAL_MARK | LT2_GUIDE_MATERIAL_AUTHORED) || material >= LT2_SCALE_MATERIALS))
         return float(byte) / 255.0;
-    if (v.kind == LT2_VIS_KIND_NONE)
-        return 0.0;
-    uint material = lt2_scale_material(v.mesh, v.triangle);
     if (material >= LT2_SCALE_MATERIALS)
         return 0.0;
     uint at = LT2_EVAL_WORDS(material), bits = table.words[at + 1u];
@@ -678,21 +753,27 @@ float lt2_reflect_roughness_derived(uvec4 guide, Lt2Vis v)
         return 0.0;
     if ((bits & EVAL_DYNAMIC_MIRROR) != 0u)
         return 0.0;
-    float variance = (bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u ? 0.0 : float(guide.z & 255u) / 255.0;
+    float variance = (bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || (guide.z & LT2_GUIDE_MATERIAL_MARK) != 0u ? 0.0 :
+        float(guide.z & 255u) / 255.0;
     float cube = lt2_reflect_cube_alpha(at);
+    // (the structure's draw's own, lt/material.glsl's environment_roughness at the output's pixel: the same rule with
+    // its bump map's spread there, short of the cube's blur; the wider of the two)
+    float drawn = byte != 255u && (guide.z & LT2_GUIDE_MATERIAL_MARK) == 0u ? float(byte) / 255.0 : 0.0;
     if (uintBitsToFloat(table.words[at + 24u]) > 0.0)
-        return roughness_of(max(phong_alpha((bits & EVAL_SPECULAR_EXTRA_SHINY) != 0u ? 32.0 : 8.0), cube), variance);
+        return max(roughness_of(max(phong_alpha((bits & EVAL_SPECULAR_EXTRA_SHINY) != 0u ? 32.0 : 8.0), cube),
+            variance), drawn);
     if ((bits & EVAL_REFLECTION) != 0u)
-        return roughness_of(cube, variance);
+        return max(roughness_of(cube, variance), drawn);
     return 1.0;
 }
 
 float lt2_reflect_roughness(uvec4 guide, Lt2Vis v)
 {
     float derived = lt2_reflect_roughness_derived(guide, v);
-    if (v.kind == LT2_VIS_KIND_NONE)
+    uint material = lt2_reflect_material(guide, v);
+    if (material >= LT2_SCALE_MATERIALS)
         return derived;
-    return lt2_material_roughness(lt2_scale_material(v.mesh, v.triangle), derived);
+    return lt2_material_roughness(material, derived);
 }
 
 // ---------- the lobe (lt/indirect.glsl's, copied)

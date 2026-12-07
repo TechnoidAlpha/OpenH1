@@ -1,9 +1,12 @@
 /*
 XGPU_VULKAN_EXPOSURE.C
 
-display.rt_auto_exposure (xgpu_vulkan_exposure.h; the choices and their
-numbers are xgpu_hdr.h's, XGPU_HDR_CAMERA_KEY). Each window's view (split
-screen's each, told apart by their rectangles) has a histogram of its
+The auto exposure (xgpu_vulkan_exposure.h; the choices and their numbers
+are xgpu_hdr.h's, XGPU_HDR_CAMERA_KEY), a test's alone:
+HALO_RT_AUTO_EXPOSURE=1 (xgpu_vulkan.c's xgpu_vulkan_hdr_state). Without it
+the camera's exposure is 1, as Classic's, and nothing here runs. Each
+window's view (split screen's each, told apart by their rectangles) has a
+histogram of its
 pixels' log2 luminance and a state (its shown exposure's log2, its frame's
 light, the exposure, the stops asked for). As the tone map is about to be
 drawn over a view, one piece of work outside the passes, after everything
@@ -256,6 +259,9 @@ static int exposure_surfaces_usable(struct xgpu_vulkan_image *image,
 
 static double exposure_seconds(void)
 {
+	/* (lt2's own clock where it steps a frame at a time: HALO_LT2_FRAME_SECONDS) */
+	if (xgpu_vulkan_lt2_clock_stepped())
+		return xgpu_vulkan_lt2_clock();
 	return host_load_trace_clock(CLOCK_MONOTONIC);
 }
 

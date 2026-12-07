@@ -1,0 +1,74 @@
+// LT2_REFLECT_ANCHOR.COMP
+//
+// lt2, lane H (lt2_reflect_pixel.glsl's anchor): after the trace, at each pixel of the lane's list (launched by the
+// count the GPU wrote, as the trace) that the trace anchored (the traced image's w, its material plus 1): over the
+// pixels of the same material within LT2_ANCHOR_REACH lighting pixels (every LT2_ANCHOR_STEP-th each way, its own
+// among them), the mean traced radiance of its surface about it, into the surface's mean (LT2_REFLECT_AROUND, which the
+// mirrors at the output's resolution read), and the lobe's estimate of it, the same rays each weighed by the pixel's
+// lobe at its direction (lt2_reflect_pixel.glsl's "the content's confidence"); and the reflect image, which holds
+// classic's term there, multiplied by the lobe's estimate's ratio to the surface's mean (lt2_reflect_content), its
+// alpha (the suns' shine) kept.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+#include "lt2_reflect_pixel.glsl"
+
+layout(local_size_x = 64) in;
+
+#define LIST lt2_buffers[LT2_BUFFER_OWN_REFLECT].words
+// (the window: 7 x 7 taps, 2 lighting pixels apart)
+#define LT2_ANCHOR_REACH 6
+#define LT2_ANCHOR_STEP 2
+
+void main()
+{
+    uint item = gl_GlobalInvocationID.x;
+    if (item >= min(LIST[3], pass.lane[LT2_LANE_REFLECT].y))
+        return;
+    uint packed = LIST[LT2_REFLECT_LIST + item];
+    ivec2 pixel = ivec2(packed & 0xFFFFu, packed >> 16);
+    vec3 own_traced, own_d;
+    float alpha;
+    uint material;
+    if (!lt2_reflect_traced_unpack(lt2_fetch_uint(LT2_REFLECT_TRACED, pixel), own_traced, alpha, own_d, material))
+    {
+        imageStore(lt2_float_out[LT2_REFLECT_AROUND], pixel, vec4(0.0));
+        return;
+    }
+    ivec2 low = pass.rectangle.xy, high = pass.rectangle.zw - 1;
+    vec3 sum = vec3(0.0), lobe_sum = vec3(0.0);
+    float count = 0.0, lobe_weight = 0.0;
+    for (int y = -LT2_ANCHOR_REACH; y <= LT2_ANCHOR_REACH; y += LT2_ANCHOR_STEP)
+        for (int x = -LT2_ANCHOR_REACH; x <= LT2_ANCHOR_REACH; x += LT2_ANCHOR_STEP)
+        {
+            ivec2 at = pixel + ivec2(x, y);
+            if (any(lessThan(at, low)) || any(greaterThan(at, high)))
+                continue;
+            vec3 t, d;
+            float a;
+            uint m;
+            if (!lt2_reflect_traced_unpack(lt2_fetch_uint(LT2_REFLECT_TRACED, at), t, a, d, m) || m != material)
+                continue;
+            t = max(t, vec3(0.0));
+            sum += t;
+            count += 1.0;
+            // (the pixel's own ray at its lobe's peak: weight 1)
+            float w = x == 0 && y == 0 ? 1.0 : lt2_reflect_lobe_weight(alpha, own_d, d);
+            lobe_sum += w * t;
+            lobe_weight += w;
+        }
+    vec3 mean = sum / max(count, 1.0);
+    imageStore(lt2_float_out[LT2_REFLECT_AROUND], pixel, vec4(mean, 1.0));
+    float content;
+    vec3 lobe = lobe_weight > 0.0 ? lobe_sum / lobe_weight : max(own_traced, vec3(0.0));
+    vec3 ratio = lt2_reflect_content(lobe, mean, content);
+    vec4 reflected = lt2_fetch(LT2_IMAGE_REFLECT, pixel);
+    if (pass.lane[LT2_LANE_REFLECT].w == LT2_REFLECT_DEBUG_CONTENT)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, lt2_reflect_debug(content <= 1.0 ? vec3(0.5 * content) :
+            lt2_reflect_heat(content), lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb));
+        return;
+    }
+    imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(max(reflected.rgb * ratio, vec3(0.0)), reflected.a));
+}

@@ -606,7 +606,15 @@ static struct pool *pool_new(void)
 			address = find_gap(POOL_SIZE, minimum);
 		}
 		if (!address)
+		{
+			/* (the guest's malloc fails from here on: said once) */
+			static int said;
+
+			if (!said)
+				host_logf(HOST_LOG_ERROR, "guest memory: no room for another pool below 4 GB (%d in use)", pool_count);
+			said = 1;
 			return NULL;
+		}
 		if (reserve(address, POOL_SIZE, 0) == 0)
 		{
 			pool = calloc(1, sizeof(*pool));

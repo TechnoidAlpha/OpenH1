@@ -42,6 +42,9 @@ LIMITS = "port/linux/include/halo_port_limits.h"
 VERSION = "HALO_PORT_STANDARD_NETWORK_VERSION"
 # the history's last sentence, which follows its numbered entries
 HISTORY_END = "Legacy games, and what an OpenCE machine sees, are unchanged"
+# the wire format's record (tools/network_format.py), which holds the Standard
+# version and the numbers given out: recorded again by a bump
+FORMAT_RECORD = "port/linux/network_format.txt"
 BUMP_SUBJECT = "Assign the network numbers"
 PENDING_CLASH = " (pending: tools/netver.py bump gives it a free one)"
 
@@ -239,12 +242,23 @@ def bump(root: Path) -> list[str]:
     return done
 
 
+def record_format() -> None:
+    """records the wire format again (tools/network_format.py --record), as
+    a bump changes what it holds: the Standard version, the numbers given"""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import network_format
+    try:
+        network_format.record()
+    except SystemExit as stop:
+        raise NetverError(f"{FORMAT_RECORD} not recorded: {stop}") from None
+
+
 def git(*args: str, check_result: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(ROOT), *args], check=check_result, text=True, capture_output=True)
 
 
 def commit_bump(done: list[str]) -> None:
-    paths = [kind.path for kind in KINDS] + [LIMITS, CHANGES]
+    paths = [kind.path for kind in KINDS] + [LIMITS, CHANGES, FORMAT_RECORD]
     git("add", "-A", "--", *paths)
     git("commit", "-q", "-m", BUMP_SUBJECT + "\n\n" + "\n".join(done))
 
@@ -291,6 +305,7 @@ def main() -> int:
         if not done:
             print("Nothing pending.")
             return 0
+        record_format()
         if args.command == "rebump" or not args.no_commit:
             commit_bump(done)
         print("\n".join(done))

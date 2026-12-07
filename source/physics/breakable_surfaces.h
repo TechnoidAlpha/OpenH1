@@ -80,6 +80,8 @@ nothing if it is already broken */
 void breakable_surface_port_break(
 	short breakable_surface_index,
 	real_point3d const *epicenter);
+boolean breakable_surface_port_command(
+	char const *expression);
 void breakable_surfaces_initialize(
 	void);
 void breakable_surfaces_dispose(

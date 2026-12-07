@@ -168,6 +168,10 @@ def tree_pin_lines(replay, lock):
             f'exec 6>>~/goat-rig/locks/tree-{name}.runs', 'flock -s 6', 'exec 7>&-']
 
 
+# (the rig's GPU pin, ~/goat-rig/gpu (tools/rig/README.md), as HALO_GPU for the replay, unless the job gives one)
+RIG_GPU_LINE = 'if [ -z "${HALO_GPU:-}" ] && [ -s ~/goat-rig/gpu ]; then export HALO_GPU="$(head -1 ~/goat-rig/gpu)"; fi'
+
+
 def remote_script(command, lock, replay=None):
     """a bash script on a rig: the replay (when given) built from its tree's commit (replay_check), the owner's own
     game not running, the GPU lock as goat-rig takes it ("shared": gpu.lock shared and one of its 3 picture slots;
@@ -175,7 +179,7 @@ def remote_script(command, lock, replay=None):
     allows it"""
     lines = ['set -e', *rt2_stability.replay_check(replay),
              f'if pgrep -f "{rt2_stability.OWNER_GAME}" >/dev/null; then '
-             'echo "the machine owner is playing" >&2; exit 3; fi', 'mkdir -p ~/goat-rig/locks']
+             'echo "the machine owner is playing" >&2; exit 3; fi', 'mkdir -p ~/goat-rig/locks', RIG_GPU_LINE]
     lines += tree_pin_lines(replay, lock)
     if lock == "shared":
         lines += ['exec 9>>~/goat-rig/locks/gpu.lock', 'flock -s 9',
@@ -198,10 +202,13 @@ class Service(rt2_stability.Service):
     """the replay's service (--serve) on a rig over ssh, under the GPU lock"""
 
     def __init__(self, host, replay, recording, env, lock):
+        # (RT2_BENCH_LOG=<file>: the replay's log, verbose (its bake's and lights' lines), kept there; else thrown
+        # away)
+        kept = os.environ.get("RT2_BENCH_LOG")
         command = " ".join(["env", *[shlex.quote(e) for e in env], shlex.quote(replay), shlex.quote(recording),
-                            "--serve"])
+                            "--serve", *(["--verbose"] if kept else [])])
         self.host = host
-        self.errors = tempfile.TemporaryFile()
+        self.errors = open(kept, "w+b") if kept else tempfile.TemporaryFile()
         self.process = subprocess.Popen(ssh(host, remote_script(command, lock, replay)), stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.errors, text=True, bufsize=1)
 

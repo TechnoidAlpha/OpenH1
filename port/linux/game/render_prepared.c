@@ -161,6 +161,12 @@ records, what every value of it would:
 - rt_reflections: each draw's reflection's tag is journaled whatever the
   setting (d3d8_device.c, draw_inputs' rt_reflection), traced as the
   setting is now;
+- (ray_traced_lighting, in the derivation below) each draw's material for
+  the material pass is journaled whatever the setting, by its shader's tag
+  (d3d8_device.c, draw_inputs' material_*), named as the pass is now, the
+  frame's ray-traced scene made before the record plays
+  (render_enumerate.c), so that a record made with the lighting off makes
+  its material and masking pipelines as it plays with it on;
 - shadow_resolution: the shadow maps' size, which the journal does not hold;
 - smooth_lightmaps: the lightmap pass's pipelines, made as the record
   plays (d3d8_device.c, smooth_lightmaps_on);

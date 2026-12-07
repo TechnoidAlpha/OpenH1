@@ -64,6 +64,7 @@ OBJECTS.C
 #include "sim_rate.h" /* port: the sub-steps (port/linux/game/sim_rate.c) */
 #include "vehicle_riding_bipeds.h" /* port: port/linux/game/vehicle_riding_bipeds.c */
 #include "network_standard.h" /* port: an OpenCE player's lane (port/linux/game/network_standard.c) */
+#include "garbage_bodies.h" /* port: game.max_bodies (port/linux/game/garbage_bodies.c) */
 /* port: object_bounds_cache.c's */
 void object_bounds_cache_update(long object_index, real_point3d const *center, real radius);
 /* port: port/linux/game/first_person_legs.c's */
@@ -4870,10 +4871,34 @@ static boolean objects_garbage_active_due(
 	return garbage_active_retry_time == NONE || now >= garbage_active_retry_time;
 }
 
+long objects_first_garbage_object_index(
+	void)
+{
+	return object_globals->first_garbage_object_index;
+}
+
+void object_garbage_collect(
+	long object_index)
+{
+	if (TEST_FLAG(object_header_get(object_index)->flags, _object_header_active_bit))
+	{
+		--object_globals->active_garbage_object_count;
+	}
+
+	object_set_garbage(object_index, FALSE);
+	object_delete_immediately(object_index);
+
+	return;
+}
+
 void objects_garbage_collection(
 	void)
 {
 	short garbage_collect_mode = NONE;
+
+	/* port: a multiplayer game's dead bodies past game.max_bodies, the oldest
+	nobody sees first (port/linux/game/garbage_bodies.c) */
+	garbage_bodies_collect();
 
 	if (object_globals->force_garbage_collection)
 	{

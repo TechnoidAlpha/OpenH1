@@ -17,8 +17,8 @@ internal, DLSS Super Resolution), p90, on b30, a10 and a50.
 | 1 | B vis | `LT2_IMAGE_VIS`, RGBA32_UINT | each pixel's triangle, found once; nothing after it traces the eye's ray |
 | 2 | D lights | `LT2_IMAGE_LIGHTS` (lane D's layout) | the suns, the changing lights, each BSP cluster's list of the changing lights that reach it |
 | 3 | C still | `LT2_IMAGE_STILL`, RGBA16F | the bake's light at the structure's pixels: the still lights' direct light with still shadows, every bounce |
-| 4 | F direct | `LT2_IMAGE_DIRECT`, RGBA16F | the suns' (one shadow ray each) and the changing lights' (a short list, one ray each) direct light |
-| 5 | G movers | `LT2_IMAGE_MOVERS`, RGBA16F | the objects' still light from a probe grid; the objects' shadows on the still light from the AO's proxies |
+| 4 | F direct | `LT2_IMAGE_DIRECT`, RGBA16F; its own slot 42 | the suns' (one shadow ray each, none to a sun the bake found the still world hides wholly about the pixel: lane C's suns seen) direct light; the changing lights' (a short list, one ray each) apart, in Halo's gamma, which the frame lane adds there as classic's dynamic lights pass does |
+| 5 | G movers | `LT2_IMAGE_MOVERS`, RGBA16F | the objects' still light from a probe grid; the objects' shadows on the still light, traced against the objects that can move (their triangles) where the AO's proxies say one is near |
 | 6 | H reflect | `LT2_IMAGE_REFLECT`, RGBA16F | one reflection ray where a pixel shines, a compacted list, the hit lit from the bake |
 | 7 | frame | `LT2_IMAGE_FINAL`, RGBA32F, 2 x width | the old pass's light image |
 
@@ -40,6 +40,12 @@ Rules every lane keeps:
 - Every lane's output can be seen alone: `HALO_LT2_VIEW=vis|still|direct|movers|reflect|lights`. `HALO_LT2_VIEW=cycle`
   shows each in turn (none first), 32 frames each (`cycle:<n>`): one run's shots every 9 x 32 = 288 frames (8 views) step one
   view a shot, so every view comes from a single run.
+- `HALO_LT2_VIEW=pose` (not in the cycle) checks that the traced objects are the drawn ones. At each object's pixel
+  it shows, in world units: r, the drawn point's distance from the vis triangle as the lanes read its corners; g, its
+  distance from the traced scene's own surface (a ray query). b is the angle between the pre-pass's normal and the
+  triangle's vertex normal, in degrees over 180, or 2 where the vis found no triangle. The replay's `rt_view` with
+  `"accumulate": "lt2"` reads the values. A skinned object's corners, normals and tangents are read from the skinning's
+  output, as posed, not from the hit table's rest pose (`lt/hit_skinned.glsl`).
 
 ## Who owns what
 
@@ -195,13 +201,14 @@ GLSL's include graph from every kernel; each `getenv` name's files.
 ### Settings
 
 No `config.toml` setting steers the old pass alone. `display.ray_traced_lighting` (`HALO_RAY_TRACED_LIGHTING`) turns
-the ray-traced lighting on (lt2 too); `display.rt_auto_exposure` is lt2's (`xgpu_vulkan_exposure.c`). The old pass's
+the ray-traced lighting on (lt2 too); lt2's light is shown at exposure 1, as Classic's (the auto exposure,
+`xgpu_vulkan_exposure.c`, once `display.rt_auto_exposure`, is a test's alone: `HALO_RT_AUTO_EXPOSURE=1`). The old pass's
 knobs are environment variables:
 
 | Variables | Class |
 | --- | --- |
 | `HALO_LT_E1` (host: the mode; guest: `lt_lights.c`'s switch), `_E1_DUMP`, `_E1_DUMP_DIR`, `_E1_DUMP_EVERY`, `_E1_DUMP_FINAL`, `_E1_DUMP_REACH`, `_E1_UNSHADOWED`, `HALO_LT_DI`, `_DOME`, `_DROP`, `_GRID`, `_GRID_LIST`, `_GUIDES`, `_GUIDE_VIEW`, `_HEROES`, `_INDIRECT`, `_KIND_OFF`, `_MASK`, `_MATERIAL_RAYS`, `_ONLY`, `_RESTIR`, `_REUSE`, `_SCALE`, `_SPECULAR`, `_SPECULAR_DUMP`, `_STATE_EVERY`, `_STATE_FROM`, `_STATE_LOG`, `_STORE`, `_TABLE_LOG`, `_SKY_DUMP`, `HALO_LT_DENOISE_*` (9), `HALO_LT_SHINE_VIEW` | old |
-| `HALO_LT_SHADER_DIR`, `HALO_LT_SKY_LIGHT` (also lt2's bake), `HALO_LT_SUN`, `_SUN_ANGLES`, `_REAL_SKY`, `_LIGHTS`, `_LIGHTS_DUMP`, `_LIGHTS_RECEIVED`, `_INPUTS`, `_EMITTERS`, `_MATERIAL_CHECK`, `_MATERIAL_CHECK_REPORT`, `_MASKING_DRAWN`, `_TWINS_LOG`, `_GRID_LOG`, `_GRID_VIEW`, `_SEND_COMPOSED`, `HALO_LT_UNIT` | lt2 (the list, the sky, the material pass, the kernels' folder, the replay's unit) |
+| `HALO_LT_SHADER_DIR`, `HALO_LT_SKY_LIGHT`, `HALO_LT_SUN`, `_SUN_ANGLES`, `_REAL_SKY`, `_LIGHTS`, `_LIGHTS_DUMP`, `_LIGHTS_RECEIVED`, `_INPUTS`, `_EMITTERS`, `_MATERIAL_CHECK`, `_MATERIAL_CHECK_REPORT`, `_MASKING_DRAWN`, `_TWINS_LOG`, `_GRID_LOG`, `_GRID_VIEW`, `_SEND_COMPOSED`, `HALO_LT_UNIT` | lt2 (the list, the sky, the material pass, the kernels' folder, the replay's unit) |
 | `HALO_LT2_VIEW`, `HALO_LT2_*` (lt2's own) | lt2 (`HALO_LT2` itself is gone: the ray-traced lighting is lt2) |
 | `HALO_RT_BOUNCE_*`, `HALO_RT_REFLECTIONS_VIEW`, `HALO_RT_EMITTERS_CPU`, `HALO_RT_EXPOSURE_*` | other / lt2 |
 

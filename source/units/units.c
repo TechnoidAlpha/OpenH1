@@ -702,6 +702,7 @@ symbols in this file:
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
 #include "demo.h" /* port: port/linux/game/demo.c */
 #include "vehicle_hijack.h" /* port: port/linux/game/vehicle_hijack.c */
+#include "ally_weapon_swap.h" /* port: port/linux/game/ally_weapon_swap.c */
 #include "mcc_grenades.h" /* port: port/linux/game/mcc_grenades.h */
 #include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
 
@@ -2476,7 +2477,9 @@ boolean unit_can_use_weapon(
 	weapon_get(weapon_index);
 
 	seat_label = unit_get_seat_label(unit_index);
-	weapon_label = weapon_get_label(weapon_index);
+	/* port: an ally's weapon from the player's swap held with a stand-in's
+	animations, its graph having none of its own (ally_weapon_swap.c) */
+	weapon_label = ally_weapon_swap_weapon_label(unit_index, weapon_index, weapon_get_label(weapon_index), seat_label);
 
 	can_use_weapon = unit_set_or_test_seat_and_weapon_label(
 		unit_index,
@@ -3206,8 +3209,9 @@ boolean unit_enter_seat(
 				0);
 			unit_ready_desired_weapon(unit_index, TRUE);
 			weapon_index = unit_get_current_weapon_index(unit_index);
+			/* port: (a stand-in's for a swap's weapon: ally_weapon_swap.c) */
 			weapon_label = weapon_index==NONE ?
-				"unarmed" : weapon_get_label(weapon_index);
+				"unarmed" : ally_weapon_swap_weapon_label(unit_index, weapon_index, weapon_get_label(weapon_index), seat->label);
 			if (!unit_set_or_test_seat_and_weapon_label(
 				unit_index,
 				seat->label,
@@ -7007,10 +7011,12 @@ static void unit_ping_animation(
 				char const *seat_label =
 					base_seat_labels[_unit_base_seat_stand];
 
+				/* port: (a stand-in's for a swap's weapon: ally_weapon_swap.c) */
 				unit_set_or_test_seat_and_weapon_label(
 					unit_index,
 					seat_label,
-					unit_get_current_weapon_label(unit_index),
+					ally_weapon_swap_weapon_label(unit_index, unit_get_current_weapon_index(unit_index),
+						unit_get_current_weapon_label(unit_index), seat_label),
 					TRUE);
 			}
 
@@ -7938,7 +7944,11 @@ static void unit_ready_desired_weapon(
 			struct animation_graph_unit_seat *unit_seat;
 			struct animation_graph_weapon_class *weapon_class;
 
-			unit_set_or_test_seat_and_weapon_label(unit_index, unit_get_seat_label(unit_index), weapon_get_label(desired_weapon_index), TRUE);
+			/* port: (a stand-in's for a swap's weapon, whose class's markers
+			hold it: ally_weapon_swap.c) */
+			unit_set_or_test_seat_and_weapon_label(unit_index, unit_get_seat_label(unit_index),
+				ally_weapon_swap_weapon_label(unit_index, desired_weapon_index, weapon_get_label(desired_weapon_index),
+					unit_get_seat_label(unit_index)), TRUE);
 
 			animation_graph = animation_graph_definition_get(unit_definition->object.animation_graph.index);
 			unit_seat = TAG_BLOCK_GET_ELEMENT(&animation_graph->unit_seats, unit->unit.animation.seat_index, struct animation_graph_unit_seat);
@@ -10598,10 +10608,13 @@ short unit_update_animation(
 				desired_state);
 			if (can_change_animation)
 			{
+				/* port: (a stand-in's for a swap's weapon, the new seat's:
+				ally_weapon_swap.c) */
 				unit_set_or_test_seat_and_weapon_label(
 					unit_index,
 					base_seat_label_get(desired_base_seat_index),
-					unit_get_current_weapon_label(unit_index),
+					ally_weapon_swap_weapon_label(unit_index, unit_get_current_weapon_index(unit_index),
+						unit_get_current_weapon_label(unit_index), base_seat_label_get(desired_base_seat_index)),
 					TRUE);
 			}
 		}

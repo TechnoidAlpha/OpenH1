@@ -17,6 +17,10 @@ enum weapon_datum_flag
 	_weapon_integrated_light_on_bit,
 	_weapon_multiplayer_inventory_bit,
 	_weapon_multiplayer_bit,
+	/* port: given to an AI ally by a player's swap, which holds it with a
+	stand-in's animations where its own have none for it
+	(port/linux/game/ally_weapon_swap.c) */
+	_weapon_ally_swap_given_bit,
 	NUMBER_OF_WEAPON_DATUM_FLAGS,
 };
 

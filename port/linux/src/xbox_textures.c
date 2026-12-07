@@ -754,10 +754,17 @@ unsigned int xgpu_texture_replacement(DWORD resource, struct xgpu_texture_descri
 
 /* ---------- MCC textures (xgpu.h)
 
-Each MCC texture's image, found by its header, made of its first level as
-the texture is first bound (or as its map loads: xgpu_mcc_texture_prepare)
-and kept until the texture is let go (xgpu_mcc_texture_forget); a P8
-texture's is made again if it is bound with another palette. The game and
+Each MCC texture's image, found by its header, made as the texture is first
+bound (or as its map loads: xgpu_mcc_texture_prepare) and kept until the
+texture is let go (xgpu_mcc_texture_forget). The image is the texture's
+texels as the map's were converted (xgpu_stream.h's XGPU_STREAM_IMAGE_TEXELS),
+which the host decodes, every stored level of them: a detail map's fade to
+grey down its levels, which levels made from the first do not have (issue
+#1681: a boulder's detail tiles seen far away as a regular lattice of
+lines). The game keeps no decoded copy: a mod's own bitmaps.map (Brutality
+Evolved's, 1108 textures, 825 MB converted) had copies of most of its
+textures' levels in the game's memory beside their texels, more than the
+game's 4 GB had room for once the copies held every level. The game and
 the front end share a thread. */
 
 #define MCC_IMAGE_BUCKET_COUNT 1024
@@ -767,8 +774,6 @@ struct mcc_image
 	struct mcc_image *next;
 	const DWORD *resource;
 	unsigned int image;
-	/* the palette its image was decoded with (a P8 texture's) */
-	unsigned long palette_hash;
 	/* no image could be made: not tried again */
 	BOOL failed;
 };
@@ -798,83 +803,45 @@ static struct mcc_image *mcc_image_find(const DWORD *resource, BOOL create)
 	return entry;
 }
 
-static unsigned long mcc_palette_hash(const D3DCOLOR *palette)
-{
-	unsigned long hash = 2166136261UL;
-	int index;
-
-	if (!palette)
-		return 0;
-	for (index = 0; index < 256; index++)
-		hash = (hash ^ (unsigned long)palette[index]) * 16777619UL;
-	return hash | 1;
-}
-
-/* the RGBA bytes of an MCC texture's first level (malloc's), NULL for one
-with no image (a cube map, a volume, a P8 texture with no palette, texels
-short of the level) or no memory */
-static unsigned char *mcc_image_decode(const struct xgpu_texture_description *description, const void *pixels,
-	unsigned long bytes, const D3DCOLOR *palette)
-{
-	unsigned long count = description->width * description->height, index;
-	DWORD *texels;
-
-	if (description->cube_map || description->depth > 1 || !description->width || !description->height ||
-		description->width > 16384 || description->height > 16384 || !pixels ||
-		xgpu_texture_level_size(description, 0) > bytes || (description->format == 0x0b && !palette))
-	{
-		return NULL;
-	}
-	texels = malloc(count * sizeof(DWORD));
-	if (!texels)
-		return NULL;
-	if (description->compressed)
-	{
-		xgpu_texture_decode_dxt(description, 0, (const unsigned char *)pixels, texels);
-	}
-	else if (!xgpu_texture_decode_level(description, 0, (const unsigned char *)pixels, palette, texels))
-	{
-		free(texels);
-		return NULL;
-	}
-	/* (ARGB words, BGRA bytes, to the images' RGBA) */
-	for (index = 0; index < count; index++)
-	{
-		DWORD value = texels[index];
-
-		texels[index] = (value & 0xff00ff00UL) | ((value >> 16) & 0xffUL) | ((value & 0xffUL) << 16);
-	}
-	return (unsigned char *)texels;
-}
-
-/* the entry's image made (or made again for another palette); FALSE if it
-has none */
+/* the entry's image made; FALSE if it has none (a cube map, a volume, a P8
+texture, texels short of the first level: xgpu_texture_texels_describe) */
 static BOOL mcc_image_make(struct mcc_image *entry, const struct xgpu_texture_description *description,
-	const void *pixels, unsigned long bytes, const D3DCOLOR *palette)
+	const void *pixels, unsigned long bytes)
 {
-	unsigned long hash = description->format == 0x0b ? mcc_palette_hash(palette) : 0;
-	unsigned char *rgba;
+	struct xgpu_texture_description drawn;
+	struct xgpu_stream_image_texels *block;
+	unsigned long levels;
 
-	if (entry->image && entry->palette_hash == hash)
+	if (entry->image)
 		return TRUE;
-	if (entry->failed && entry->palette_hash == hash)
+	if (entry->failed)
 		return FALSE;
-	xgpu_image_delete(entry->image);
-	entry->image = 0;
-	entry->palette_hash = hash;
 	entry->failed = TRUE;
-	rgba = mcc_image_decode(description, pixels, bytes, palette);
-	if (!rgba)
+	levels = description->cube_map || description->depth > 1 || !pixels ? 0 :
+		xgpu_texture_texels_describe(description->format, description->width, description->height, description->pitch,
+			description->levels, bytes, &drawn);
+	if (!levels)
 	{
 		platform_log("mcc textures: a %lux%lux%lu texture of format %02lx%s is not drawn", description->width,
 			description->height, description->depth, (unsigned long)description->format,
 			description->cube_map ? " (a cube map)" : description->depth > 1 ? " (a volume)" :
-			description->format == 0x0b && !palette ? " (P8 with no palette)" : "");
+			description->format == 0x0b ? " (P8)" : "");
 		return FALSE;
 	}
-	/* (its levels made by the host from the first) */
-	entry->image = xgpu_image_create(rgba, description->width, description->height,
-		description->linear ? 1 : description->levels, XGPU_IMAGE_RGBA, TRUE);
+	block = malloc(sizeof(*block));
+	if (!block)
+		return FALSE;
+	block->magic = XGPU_STREAM_IMAGE_TEXELS_MAGIC;
+	block->format = (uint32_t)description->format;
+	block->width = (uint32_t)description->width;
+	block->height = (uint32_t)description->height;
+	block->pitch = (uint32_t)description->pitch;
+	block->levels = (uint32_t)description->levels;
+	block->texels = (uint32_t)(uintptr_t)pixels;
+	block->bytes = (uint32_t)bytes;
+	/* (the block is the image's; the texels are the map's, kept while it is
+	loaded: mcc_texture_bridge_dispose) */
+	entry->image = xgpu_image_create(block, description->width, description->height, levels, XGPU_IMAGE_TEXELS, TRUE);
 	entry->failed = !entry->image;
 	return entry->image != 0;
 }
@@ -901,8 +868,9 @@ unsigned int xgpu_mcc_texture_image(DWORD resource, DWORD palette, struct xgpu_t
 		description->hires_point_threshold = hud_hires_override_point_threshold(hud_asset);
 		return image;
 	}
+	(void)palette;
 	entry = mcc_image_find(header, TRUE);
-	if (!entry || !mcc_image_make(entry, &mcc, pixels, bytes, (const D3DCOLOR *)palette))
+	if (!entry || !mcc_image_make(entry, &mcc, pixels, bytes))
 		return 0;
 	if (description->linear)
 		description->levels = 1;
@@ -919,14 +887,15 @@ unsigned long xgpu_mcc_texture_prepare(const DWORD *resource, unsigned long budg
 
 	if (!resource || !mcc_texture_bridge_texels(resource, &description, &pixels, &bytes, &hud_asset) ||
 		description.format == 0x0b || (hud_asset >= 0 && hud_hires_enabled()) ||
-		(unsigned long long)description.width * description.height * 4 > budget)
+		(unsigned long long)description.width * description.height * 4 * 4 / 3 > budget)
 	{
 		return 0;
 	}
 	entry = mcc_image_find(resource, TRUE);
-	if (!entry || entry->image || entry->failed || !mcc_image_make(entry, &description, pixels, bytes, NULL))
+	if (!entry || entry->image || entry->failed || !mcc_image_make(entry, &description, pixels, bytes))
 		return 0;
-	return description.width * description.height * 4;
+	/* (its levels: at most a third more than the first) */
+	return description.width * description.height * 4 * 4 / 3;
 }
 
 void xgpu_mcc_texture_forget(const DWORD *resource)

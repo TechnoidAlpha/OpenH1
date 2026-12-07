@@ -221,7 +221,9 @@ guest, compiled as the game's sources are.
   framed panels, a focused row's frame), `rasterizer_draw_unicode_string` and
   `draw_string_and_hack_in_icons` (text, through the high-res text path:
   `display.text_renderer`, MSDF), the key prompts (`hud_key_prompt_*`), the
-  carets and rounded pictures (`menu_shapes.c`), the colours
+  carets and rounded pictures (`menu_shapes.c`; a shape whose outline is one
+  closed path, its fill, edge and rim drawn from that path alone, through
+  `menu_shape_path.c`), the colours
   (`get_ui_argb_white`, the text's focus white, `pc_menu_text_color`) and the
   fade's alpha. The port's helpers in `ui_widget.c` that lay text out (its
   wrap and fit, #523 and #689, the key labels and legends, the caret) are

@@ -1026,6 +1026,15 @@ boolean render_enumerate_begin(boolean mirrors, boolean scope)
 	fog_screens.count = fog_screens.next = 0;
 	if (enumerate.everything)
 		fog_screens_collect();
+	/* (with the ray-traced lighting, the frame's ray-traced scene made
+	first, its structure's materials and their evaluations with it, as the
+	walk's first window makes it (world_ao.c): a record's draws then name
+	their materials as the walk's do (d3d8_device.c's draw inputs), and the
+	material pass's pipelines are made with the rest. Played before it,
+	none was named: their surfaces composed with no material (an error
+	each), the models' material and masking pipelines first made in play) */
+	if (enumerate.everything && !scope && lt_lights_pass_on() && world_ao_rt_scene_ready())
+		world_ao_rt_frame();
 	/* (a map's first: from its record, where it has one: render_prepared.c;
 	its structure's materials then counted as the walk counts them) */
 	if (enumerate.everything && !scope && render_prepared_replay(enumerate.mirrors))

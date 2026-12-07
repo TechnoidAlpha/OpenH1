@@ -262,6 +262,23 @@ p/100 x count); `regions` (`[x, y, w, h, ...]` in pixels from the top-left): eac
 mean (`std`) and that over its mean. Over a run of moving frames the deviation is the motion's as well as the
 noise's; a hold's is the noise's. No pixels are masked (the bench's moments hide the HUD).
 
+Where `capabilities` has `"halves"` (Vulkan's): `"halves": true` (with `dir`, played frames, not a hold) also
+writes each kept picture's frame as its half floats, `dir/rt_<n>_<k>.rgba16f` in `debug.screenshot_halves`' format
+(the bytes `H1HALF16`, the width and height as 32-bit little-endian numbers, then each pixel's RGBA halves, the top
+row first), named by each picture's `"halves"` (null where the back buffer is not half floats: `display.hdr` off).
+With `HALO_TONE_MAP_SKIP=1` in the service's environment (or `rt_set`'s: it is read each frame) the view is left as
+drawn, not tone mapped, as the game leaves it with `debug.screenshot_halves`: the light at exposure 1, past 1.0
+kept. `"until_baked": true` ends a hold once lt2's bake is whole for the frame (made, or read from
+`HALO_LT2_BAKE_CACHE`) and nothing of it is under way (no bake begun again, no boxes baked again, no file being
+read): the reply's `"baked_at"`, the play it was so at; every reply has `"baked"`, whether it was so at the last
+play. `"switch_env": "VAR=value ...|VAR=value ...|..."` with `"switch_every": S` (a hold): before plays 2, 2 + S,
+2 + 2S, ... the next set is taken into the environment (as `rt_set`'s `env`) and lt2's settings read again, without
+its state begun again; the first play and each set's last (1, 1 + S, 1 + 2S, ...) are kept. A frame held with
+`HALO_LT2_VIEW` switched so gives every view of one moment from one play. `tools/lt2_classic_drift.py`'s replay mode
+uses them all. `info`'s `"target_reads"` lists the frames (at most 256) in which the game read a
+picture back (`READ_TARGET`: its screenshots, `debug.screenshot_at`'s among them), so that a client finds the frame
+of a picture the game saved.
+
 ### rt_view: lt2's light (the reference's views)
 
 Where `capabilities` has `"rt_view"`: `rt_frames`'s play and reply, then the backend's view of the last play's

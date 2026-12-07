@@ -59,7 +59,7 @@ NO_BUILD_TESTS = [
     "tools/test_mcc_tag_validation.py", "tools/test_mcc_share.py", "tools/test_mcc_share_rules.py",
     "tools/test_mcc_share_stage.py", "tools/test_mcc_share_storage.py", "tools/test_mcc_share_metadata.py",
     "tools/test_mcc_load_network.py", "tools/test_checkpoint_epoch.py", "tools/test_coop_checkpoint.py",
-    "tools/test_coop_checkpoint_recovery.py", "tools/test_mcc_checkpoint.py", "tools/test_hud_button_style.py",
+    "tools/test_coop_checkpoint_recovery.py", "tools/test_mcc_checkpoint.py", "tools/test_checkpoint_thumbnail.py", "tools/test_hud_button_style.py",
     "tools/test_ci_plan.py", "tools/test_mcc_subtitles.py", "tools/test_render_manifest.py",
     "tools/test_preparation_coverage.py", "tools/test_loading_assets.py", "tools/test_rt2_bench.py",
     "tools/test_rt2_light_colour.py", "tools/test_color_filter.py",

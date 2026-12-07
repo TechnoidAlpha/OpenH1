@@ -21,13 +21,14 @@ truth export's lights.json, so the two agree at a tick):
   pass and the enhanced flashlight have it); left = forward x up.
 - emitter: the middle of what emits, the position but for a first-person
   flashlight, whose gel is projected from behind the eye
-  (first_person_weapon_center_flashlight) and whose lamp is on the weapon in
-  hand (first_person_weapon_flashlight_lamp): E1's disk, its shadows' origin.
+  (first_person_weapon_center_flashlight) and whose lamp is its helmet light
+  (first_person_weapon_flashlight_lamp): E1's disk, its shadows' origin.
 - emitter_radius: what is seen to glow there (lt_lights_inputs.h's
   visible_radius): a projectile's light its projectile's bounding sphere,
-  an effect's light its effect's live particles as one disk of their whole
-  area; a panel's from its area (light_sources.c: radius squared in its
-  cone offset); nothing seen, a point (0).
+  an effect's light the spread of its effect's glowing particles and
+  particle systems about it (lt_gather_visible), a sphere's; a panel's
+  from its area (light_sources.c: radius squared in its cone offset);
+  nothing seen, a point (0).
 - power: the light's flux from the game's own light (lt_lights_build.c's
   derivation): the color as the enhanced lights draw it, taken to linear
   (^2.2), times r^2 J, J the game's distance attenuation's energy over the
@@ -90,6 +91,7 @@ against the truth export's lights.json at the same tick.
 #include "lt_sky_fill.h"
 #include "lt_sun_k.h"
 #include "world_rt.h"
+#include "world_proxies.h"
 #include "lt_light_colour.h"
 
 #include <math.h>
@@ -109,6 +111,9 @@ layout, for window) */
 void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned int frame);
 /* (the same: the frame's inputs, bytes of them, xgpu_stream.h's LT_INPUTS) */
 void xgpu_backend_lt_inputs(const void *inputs, unsigned int bytes, int window, unsigned int frame);
+/* (the same: whether the level's first tick has run, xgpu_stream.h's
+LT_LEVEL_STARTED) */
+void xgpu_backend_lt_level_started(int started);
 /* (object_lights.c) */
 extern struct data_array *light_data;
 
@@ -140,8 +145,12 @@ struct lt_light_definition
 	real_argb_color color_upper_bound;
 	byte reserved58[0xC];
 	struct tag_reference gel_map;
+	byte reserved74[0x38];
+	struct tag_reference lens_flare;
 };
 typedef char lt_light_definition_gel_assert[offsetof(struct lt_light_definition, gel_map) == 0x64 ? 1 : -1];
+typedef char lt_light_definition_flare_assert[offsetof(struct lt_light_definition, lens_flare) == 0xAC ? 1 : -1];
+#define LT_LIGHT_TAG 0x6C696768 /* 'ligh' */
 enum
 {
 	_lt_definition_no_specular_bit = 1,
@@ -179,15 +188,17 @@ static struct
 	char dump_path[1024];
 	FILE *dump;
 	unsigned int frame;
-	struct xgpu_stream_lt_light lights[XGPU_STREAM_LT_LIGHTS_MAXIMUM];
+	/* the frame's list (lights_room of room: it grows to the frame's
+	count, lt_records_room) */
+	struct xgpu_stream_lt_light *lights;
+	int lights_room;
 	/* the frame's inputs (lt_lights_inputs.h): the header, its lights, its
-	lamps, one record */
-	union
-	{
-		struct lt_inputs head;
-		unsigned char bytes[sizeof(struct lt_inputs) + LT_INPUTS_LIGHTS_MOST * sizeof(struct lt_input_light) +
-			LT_INPUTS_LAMPS_MOST * sizeof(struct lt_input_lamp)];
-	} inputs;
+	lamps, one record (inputs_room bytes of room: it grows with the
+	frame's lights) */
+	struct lt_inputs *inputs;
+	size_t inputs_room;
+	/* the lamps' room in the inputs (it doubles to the frame's lamps) */
+	long lamps_room;
 	/* the sky lights.json names (the most clusters'), for the BSP it was found for */
 	void const *sky_bsp;
 	short sky_index;
@@ -196,6 +207,62 @@ static struct
 	int live;
 } lt = { -1 };
 
+/* room for count records in the frame's list (lt.lights: it doubles, its
+records kept): the list, NULL where memory is out */
+static struct xgpu_stream_lt_light *lt_records_room(int count)
+{
+	if (count > lt.lights_room)
+	{
+		int room = lt.lights_room ? lt.lights_room : 1024;
+		struct xgpu_stream_lt_light *grown;
+
+		while (room < count)
+			room *= 2;
+		grown = realloc(lt.lights, (size_t)room * sizeof(*grown));
+		if (!grown)
+			return NULL;
+		lt.lights = grown;
+		lt.lights_room = room;
+	}
+	return lt.lights;
+}
+
+/* bytes of room for the frame's inputs (lt.inputs: what it holds kept):
+FALSE where memory is out */
+static boolean lt_inputs_room(size_t bytes)
+{
+	struct lt_inputs *grown;
+
+	if (bytes <= lt.inputs_room)
+		return TRUE;
+	grown = realloc(lt.inputs, bytes);
+	if (!grown)
+		return FALSE;
+	lt.inputs = grown;
+	lt.inputs_room = bytes;
+	return TRUE;
+}
+
+/* an array of count elements of size bytes at *array (*room of them: it
+doubles): FALSE where memory is out */
+static boolean lt_array_room(void *array, long *room, long count, size_t size)
+{
+	void **at = (void **)array;
+	long grown_room = *room ? *room : 256;
+	void *grown;
+
+	if (count <= *room)
+		return TRUE;
+	while (grown_room < count)
+		grown_room *= 2;
+	grown = realloc(*at, (size_t)grown_room * size);
+	if (!grown)
+		return FALSE;
+	*at = grown;
+	*room = grown_room;
+	return TRUE;
+}
+
 /* the effects' lights and particles (lt_lights.h's lt_lights_effect_*):
 by absolute index, the datum's handle and its effect's (render-only) */
 static struct
@@ -203,7 +270,37 @@ static struct
 	long making;
 	long lights[HALO_PORT_MAXIMUM_LIGHTS_PER_MAP][2];
 	long particles[HALO_PORT_MAXIMUM_PARTICLES][2];
+	long systems[HALO_PORT_MAXIMUM_PARTICLE_SYSTEMS][2];
+	/* (each effect as it made its parts: its handle, its tag, where it was,
+	whether it plays once; kept after it is gone, as an explosion's effect
+	ends in the tick it made its parts and they glow on) */
+	struct
+	{
+		long handle, definition;
+		real_point3d place;
+		boolean one_time;
+	} made[HALO_PORT_MAXIMUM_EFFECTS];
 } lt_effects = { NONE };
+
+/* (effects.c) */
+boolean effects_port_get(long effect_index, long *definition_index, real_point3d *position, boolean *one_time);
+
+static void lt_effect_made(long effect_index)
+{
+	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(effect_index);
+	long definition;
+	real_point3d place;
+	boolean one_time;
+
+	if (effect_index == NONE || absolute >= HALO_PORT_MAXIMUM_EFFECTS ||
+		lt_effects.made[absolute].handle == effect_index ||
+		!effects_port_get(effect_index, &definition, &place, &one_time))
+		return;
+	lt_effects.made[absolute].handle = effect_index;
+	lt_effects.made[absolute].definition = definition;
+	lt_effects.made[absolute].place = place;
+	lt_effects.made[absolute].one_time = one_time;
+}
 
 long lt_lights_effect_making(long effect_index)
 {
@@ -231,6 +328,28 @@ void lt_lights_effect_particle(long particle_index)
 		return;
 	lt_effects.particles[absolute][0] = particle_index;
 	lt_effects.particles[absolute][1] = lt_effects.making;
+	lt_effect_made(lt_effects.making);
+}
+
+void lt_lights_effect_particle_system(long system_index)
+{
+	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(system_index);
+
+	if (system_index == NONE || absolute >= HALO_PORT_MAXIMUM_PARTICLE_SYSTEMS)
+		return;
+	lt_effects.systems[absolute][0] = system_index;
+	lt_effects.systems[absolute][1] = lt_effects.making;
+	lt_effect_made(lt_effects.making);
+}
+
+/* the effect a particle system was made by (lt_lights_effect_particle_system), NONE none */
+static long lt_system_effect(long system_index)
+{
+	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(system_index);
+
+	if (absolute >= HALO_PORT_MAXIMUM_PARTICLE_SYSTEMS || lt_effects.systems[absolute][0] != system_index)
+		return NONE;
+	return lt_effects.systems[absolute][1];
 }
 
 /* the effect a light of the frame belongs to (its key): a game light's
@@ -249,47 +368,164 @@ static long lt_light_effect(unsigned long long key)
 	return NONE;
 }
 
-/* each light's visible radius (lt_lights_inputs.h): a projectile's (its
-bounding sphere) as gathered; an effect's light's, its effect's live
-particles' whole area as one disk, sqrt(sum r^2) */
+/* one draw of a system's particle: its state's sprite, its scale, colour
+(as drawn, 0 to 1) and weight, at position */
+struct lt_system_draw
+{
+	struct particle_system_type_particle_state const *state;
+	short sprite_index;
+	real scale, weight;
+	real_argb_color colour;
+	real_point3d const *position;
+};
+
+/* whether a frame's light (of lights, count) is an effect's light part's */
+static boolean lt_effect_lit(long effect, struct lt_input_light const *lights, long count)
+{
+	long index;
+
+	for (index = 0; effect != NONE && index < count; index++)
+	{
+		if (lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]) == effect)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static int lt_particle_glow(struct particle_definition const *definition);
+static long lt_particle_effect(long particle_index);
+static boolean lt_particle_light(long particle_index, real_point3d *position, real *radius, float radiance[3]);
+static int lt_system_particle_draws(struct particle_system_type const *type_definition, struct particle_type const *type,
+	struct ps_particle_datum const *particle, struct lt_system_draw draws[2]);
+static boolean lt_system_glow(struct lt_system_draw const *draw, float radiance[3], real *half_width,
+	real *half_height);
+
+/* an emitter's glowing part at point (radius r, its light's luminance by
+its area: its power, w) in a light's sums about middle */
+static void lt_visible_add(double sums[2], float const middle[3], real_point3d const *point, real r, float radiance[3])
+{
+	double w = (double)r * r * lt_light_luminance(radiance), dx = point->x - middle[0], dy = point->y - middle[1],
+		dz = point->z - middle[2];
+
+	if (!(w > 0.0))
+		return;
+	sums[0] += w;
+	sums[1] += w * (dx * dx + dy * dy + dz * dz + (double)r * r);
+}
+
+/* each light's visible radius (lt_lights_inputs.h) and whether it glows
+whole: a projectile's (its bounding sphere) and a powerup's own as
+gathered; an effect's light's, what of its effect glows (an explosion's
+fireball, a bolt's impact flash), when anything does: its glowing particles
+and its particle systems' glowing particles (lt_lights_effect_particle,
+_particle_system), as drawn (the lamps' measures: lt_particle_light,
+lt_system_glow), not its smoke, dust or debris. Its radius the glow's
+spread about the light, each part weighed by its power: the root of the
+mean, over the parts, of the distance squared from the light plus the
+part's own radius squared (a sphere's second moment: a glow of one sprite
+at the light its radius; a fireball of many, the ball they make). The
+effect's lights are then spheres of that radius (lt/lt2_direct_classic.glsl),
+and its glowing parts are not lamps as well (lt_gather_particle_lamps,
+lt_gather_system_lamps) */
 static void lt_gather_visible(struct lt_input_light *lights, long count)
 {
-	static long effects[LT_INPUTS_LIGHTS_MOST];
-	static float area[LT_INPUTS_LIGHTS_MOST];
-	long index, particle_index, any = 0;
+	static long *effects, effects_room;
+	static double (*sums)[2];
+	static long sums_room;
+	long index, handle, any = 0;
+
+	if (!lt_array_room(&effects, &effects_room, count, sizeof(*effects)) ||
+		!lt_array_room(&sums, &sums_room, count, sizeof(*sums)))
+		return;
 
 	for (index = 0; index < count; index++)
 	{
 		unsigned long long key = ((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0];
 
+		if (lights[index].visible_radius > 0.0f)
+			lights[index].glowing = TRUE;
 		effects[index] = lights[index].visible_radius > 0.0f ? NONE : lt_light_effect(key);
-		area[index] = 0.0f;
+		sums[index][0] = sums[index][1] = 0.0;
 		any |= effects[index] != NONE;
 	}
-	if (!any || !particle_data)
+	if (!any)
 		return;
-	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE;
-		particle_index = data_next_index(particle_data, particle_index))
+	for (handle = particle_data ? data_next_index(particle_data, NONE) : NONE; handle != NONE;
+		handle = data_next_index(particle_data, handle))
 	{
-		long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(particle_index), effect;
-		struct particle_datum const *particle;
+		long effect = lt_particle_effect(handle);
+		real_point3d position;
+		real radius;
+		float radiance[3];
 
-		if (absolute >= HALO_PORT_MAXIMUM_PARTICLES || lt_effects.particles[absolute][0] != particle_index)
-			continue;
-		effect = lt_effects.particles[absolute][1];
 		if (effect == NONE)
 			continue;
-		particle = particle_get(particle_index);
+		for (index = 0; index < count && effects[index] != effect; index++)
+			;
+		if (index == count || !lt_particle_light(handle, &position, &radius, radiance))
+			continue;
 		for (index = 0; index < count; index++)
 		{
 			if (effects[index] == effect)
-				area[index] += particle->radius * particle->radius;
+				lt_visible_add(sums[index], lights[index].position, &position, radius, radiance);
+		}
+	}
+	for (handle = particle_systems && system_particles ? data_next_index(particle_systems, NONE) : NONE; handle != NONE;
+		handle = data_next_index(particle_systems, handle))
+	{
+		long effect = lt_system_effect(handle);
+		struct particle_system_datum *system;
+		struct particle_system_definition *definition;
+		short type_index;
+
+		if (effect == NONE)
+			continue;
+		for (index = 0; index < count && effects[index] != effect; index++)
+			;
+		if (index == count)
+			continue;
+		system = particle_system_get(handle);
+		definition = particle_system_definition_get(system->definition_index);
+		for (type_index = 0; type_index < definition->types.count && type_index < MAXIMUM_PARTICLE_SYSTEM_TYPES_PER_SYSTEM;
+			type_index++)
+		{
+			struct particle_system_type const *type_definition =
+				TAG_BLOCK_GET_ELEMENT(&definition->types, type_index, struct particle_system_type);
+			struct particle_type const *type = &system->types[type_index];
+			short particle_index = (short)type->first_particle_index;
+
+			if (type->state_index == NONE || TEST_FLAG(type_definition->flags, _particle_system_type_disabled_bit))
+				continue;
+			for (; particle_index != NONE; particle_index = (short)ps_particle_get(particle_index)->next_particle_index)
+			{
+				struct ps_particle_datum const *particle = ps_particle_get(particle_index);
+				struct lt_system_draw draws[2];
+				int draw_count = lt_system_particle_draws(type_definition, type, particle, draws), draw;
+
+				for (draw = 0; draw < draw_count; draw++)
+				{
+					float radiance[3];
+					real half_width, half_height;
+
+					if (!lt_system_glow(&draws[draw], radiance, &half_width, &half_height))
+						continue;
+					for (index = 0; index < count; index++)
+					{
+						if (effects[index] == effect)
+							lt_visible_add(sums[index], lights[index].position, &particle->position,
+								(real)sqrt((double)half_width * half_height), radiance);
+					}
+				}
+			}
 		}
 	}
 	for (index = 0; index < count; index++)
 	{
-		if (effects[index] != NONE && area[index] > 0.0f)
-			lights[index].visible_radius = sqrtf(area[index]);
+		if (effects[index] != NONE && sums[index][0] > 0.0)
+		{
+			lights[index].visible_radius = (float)sqrt(sums[index][1] / sums[index][0]);
+			lights[index].glowing = TRUE;
+		}
 	}
 }
 
@@ -527,7 +763,7 @@ static void lt_gather_sky(struct lt_inputs *in)
 	in->sky_index = sky_index;
 	in->live = lt_lights_real_sky();
 	block = (struct tag_block const *)(sky + LT_SKY_LIGHTS_OFFSET);
-	for (index = 0; block->address && index < block->count && index < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
+	for (index = 0; block->address && index < block->count; index++)
 	{
 		struct lt_sky_light const *light = (struct lt_sky_light const *)block->address + index;
 		struct lt_input_sky_light *out;
@@ -561,6 +797,7 @@ static void lt_gather_sky(struct lt_inputs *in)
 		out->power = light->power;
 		out->diameter = light->diameter;
 		out->flags = (unsigned int)light->flags;
+		out->test_distance = light->test_distance > 0.0f && light->test_distance < 1.0e6f ? light->test_distance : 0.0f;
 	}
 	/* (each narrow sun at the strength the level's own bake shows it, the
 	others its fills: lt_sun_k.c; 1 where the bake does not tell) */
@@ -614,20 +851,28 @@ static void lt_gather_default(struct lt_inputs *in)
 /* (object_lights.c) whether a light's colour and power change only with its
 object, and that object */
 boolean light_port_constant(long light_index, long *object_index);
+/* (object_lights.c) the rasterizer light the game would submit for a constant
+light, in view or not, and its enhanced lights' flags and cone */
+boolean light_port_still_submit(long light_index, struct rasterizer_light_submit_parameters *parameters, long *flags,
+	real *cone_scale, real *cone_offset);
 
 /* whether a light of the frame's can never change its power, colour or
 place (#1699; lt_lights_inputs.h's still): one the game's light datum is
 (a game light, a copy of one on another marker, a fixture's light datum),
 constant (attached, no function or change colour drives it:
 light_port_constant) on an object that never moves (world_rt_source_still:
-its marker's place fixed); a fixture's attachment that has no datum
-(dynamic_lights.c's datumless: its tag's colour and intensity) on such an
-object. Not the port's own lights (light_sources.c's), nor one with no id.
-A hint: the backend demotes one it sees change (xgpu_vulkan_lt_lights.c) */
-static unsigned int lt_light_still(unsigned int source, unsigned long long key)
+its marker's place fixed), whose gel (its tag's: definition, NULL none)
+does not turn (rasterizer_environment_port_gel_turns: an alarm's beams
+sweep); a fixture's attachment that has no datum (dynamic_lights.c's
+datumless: its tag's colour and intensity) on such an object. Not the
+port's own lights (light_sources.c's), nor one with no id. A hint: the
+backend demotes one it sees change (xgpu_vulkan_lt_lights.c) */
+static unsigned int lt_light_still(unsigned int source, unsigned long long key, void const *definition)
 {
 	long light = (long)(key & 0xffffffffull), object = NONE;
 
+	if (definition && rasterizer_environment_port_gel_turns(definition))
+		return 0;
 	switch (source)
 	{
 	case XGPU_LT_LIGHT_SOURCE_GAME:
@@ -645,6 +890,154 @@ static unsigned int lt_light_still(unsigned int source, unsigned long long key)
 	}
 }
 
+/* one light's inputs: the light as drawn (light), its key, object, owner
+and baked, and the rasterizer's light it is (drawn: the game's lights;
+NULL none), and what its tag, its datum, the gel pass and its object say
+of it. The frame's lights (lt_gather_lights) and the still survey's, of
+lights not drawn this frame (lt_still_survey), alike */
+/* a vehicle's headlight's lamps: the markers of its vehicle's lens flares
+(a light attachment with a lens flare and no gel: the Warthog's
+"headlights", on its grille) in front of the headlight's own place (the
+game's single spot, a projector on the hood: "headlights light"), into
+lamps; their count. The tags give the spot's light from one point behind
+the lamps the eye sees glowing, so its beam began on the hood, apart from
+them (the 2026-12-06 playtest); from the lamps, shared among them, it
+leaves the lamps. The taillights' flares are behind it */
+static unsigned int lt_headlight_lamps(long object_index, float const position[3], float const axis[3],
+	float lamps[LT_HEADLIGHT_LAMPS_MOST][3])
+{
+	struct object_datum const *object = (struct object_datum const *)object_try_and_get(object_index);
+	struct object_definition const *definition;
+	unsigned int count = 0;
+	long attachment_index;
+
+	if (!object)
+		return 0;
+	definition = (struct object_definition const *)tag_get(OBJECT_DEFINITION_TAG, object->definition_index);
+	if (!definition)
+		return 0;
+	for (attachment_index = 0; attachment_index < definition->object.attachments.count &&
+		attachment_index < MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT; attachment_index++)
+	{
+		struct object_attachment_definition const *attachment = TAG_BLOCK_GET_ELEMENT(
+			&definition->object.attachments, attachment_index, struct object_attachment_definition);
+		struct lt_light_definition const *flare;
+		struct object_marker markers[LT_HEADLIGHT_LAMPS_MOST];
+		short found, marker;
+
+		if (attachment->type.index == NONE || attachment->type.group_tag != LT_LIGHT_TAG)
+			continue;
+		flare = (struct lt_light_definition const *)tag_get(LT_LIGHT_TAG, attachment->type.index);
+		if (!flare || flare->lens_flare.index == NONE || flare->gel_map.index != NONE)
+			continue;
+		found = object_get_marker_by_name(object_index, attachment->marker_name, markers, LT_HEADLIGHT_LAMPS_MOST);
+		for (marker = 0; marker < found && count < LT_HEADLIGHT_LAMPS_MOST; marker++)
+		{
+			real_point3d const *at = &markers[marker].matrix.position;
+			float ahead = (at->x - position[0]) * axis[0] + (at->y - position[1]) * axis[1] +
+				(at->z - position[2]) * axis[2];
+
+			if (!(ahead > 0.0f))
+				continue;
+			lamps[count][0] = at->x;
+			lamps[count][1] = at->y;
+			lamps[count][2] = at->z;
+			count++;
+		}
+	}
+	return count;
+}
+
+static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light const *light, unsigned long long key,
+	long object_index, unsigned long owner, unsigned char baked,
+	struct rasterizer_light_submit_parameters const *drawn)
+{
+	unsigned int source = (unsigned int)(key >> 56);
+	long carrier = object_index != NONE ? object_index : (source == 2 || source == 3) ? (long)(key & 0xffffffffull) :
+		NONE;
+	real_vector3d forward, up, left;
+
+	memset(out, 0, sizeof(*out));
+	memcpy(out->position, light->position, sizeof(out->position));
+	memcpy(out->axis, light->axis, sizeof(out->axis));
+	out->radius = light->radius;
+	memcpy(out->color, light->color, sizeof(out->color));
+	out->flags = (unsigned int)light->flags;
+	out->cone_scale = light->cone_scale;
+	out->cone_offset = light->cone_offset;
+	out->key[0] = (unsigned int)(key & 0xffffffffull);
+	out->key[1] = (unsigned int)(key >> 32);
+	out->object = (int)object_index;
+	out->owner = (unsigned int)owner;
+	out->baked = baked != 0;
+	out->gel_index = NONE;
+	if (drawn)
+	{
+		struct lt_light_definition const *definition =
+			(struct lt_light_definition const *)(void const *)drawn->definition;
+
+		out->has_drawn = TRUE;
+		out->drawn_up[0] = drawn->up.i;
+		out->drawn_up[1] = drawn->up.j;
+		out->drawn_up[2] = drawn->up.k;
+		if (definition)
+		{
+			out->has_definition = TRUE;
+			out->falloff_cosine = definition->runtime_cosine_falloff_angle;
+			out->cutoff_cosine = definition->runtime_cosine_cutoff_angle;
+			out->definition_flags = (unsigned int)definition->flags;
+			out->gel_index = (int)definition->gel_map.index;
+			out->specular_radius_multiplier = definition->specular_radius_multiplier;
+			out->gel_texture_slot = world_rt_gel_slot(out->gel_index);
+		}
+	}
+	if (source == XGPU_LT_LIGHT_SOURCE_GAME && light_data)
+	{
+		struct lt_light_datum const *datum = datum_try_and_get(light_data, (long)out->key[0]);
+
+		out->first_person = datum && TEST_FLAG(datum->flags, LT_LIGHT_DATUM_FIRST_PERSON_BIT);
+	}
+	if (drawn && rasterizer_environment_port_gel_frame(drawn, &forward, &up, &left))
+	{
+		real_point3d lamp;
+
+		out->has_gel = TRUE;
+		memcpy(out->gel_forward, &forward, sizeof(out->gel_forward));
+		memcpy(out->gel_up, &up, sizeof(out->gel_up));
+		memcpy(out->gel_left, &left, sizeof(out->gel_left));
+		if ((light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) && object_index != NONE &&
+			first_person_weapon_flashlight_lamp(object_index, &lamp))
+		{
+			out->has_lamp = TRUE;
+			memcpy(out->lamp, &lamp, sizeof(out->lamp));
+		}
+	}
+	if (carrier != NONE)
+	{
+		struct object_datum const *object = (struct object_datum const *)object_try_and_get(carrier);
+
+		out->carrier_exists = object != NULL;
+		out->carrier_projectile = object && object->object.type == _object_type_projectile;
+		out->carrier_vehicle = object && object->object.type == _object_type_vehicle;
+		/* (a vehicle's headlight: a spot through a gel on it, not a
+		flashlight; lt_lights_build.c's XGPU_LT_LIGHT_HEADLIGHT) */
+		if (out->carrier_vehicle && out->has_gel && out->gel_index != NONE && !(light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT))
+			out->lamp_count = lt_headlight_lamps(carrier, light->position, out->gel_forward, out->lamps);
+		/* (the carrier's own instances, dynamic_lights_owner's) */
+		out->carrier_owner = object ? (unsigned int)world_rt_owner(world_proxies_source_rays_object(carrier)) : 0;
+		/* (a projectile's light: the projectile is what glows, its
+		bounding sphere; so a powerup's own light (light_sources.c's),
+		its powerup glowing whole) */
+		if (out->carrier_projectile || (source == 2 && object && object->object.type == _object_type_equipment))
+			out->visible_radius = object->object.bounding_sphere_radius;
+	}
+	out->still = lt_light_still(source, key, drawn ? (void const *)drawn->definition : NULL);
+}
+
+/* (dynamic_lights.c) a light's parameters as drawn: the window's or one past
+it; NULL none */
+struct rasterizer_light_submit_parameters const *dynamic_lights_drawn_parameters(long index);
+
 /* the lights' part: each light as drawn and what its rasterizer light, its
 tag, its datum, the gel pass and its object say of it */
 static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_lights,
@@ -655,92 +1048,277 @@ static void lt_gather_lights(struct lt_inputs *in, struct lt_input_light *out_li
 
 	in->light_count = (int)count;
 	in->game_count = (int)game_count;
-	if (count > LT_INPUTS_LIGHTS_MOST)
-	{
-		in->version = 0;
-		in->light_count = 0;
-		return;
-	}
 	for (index = 0; index < count; index++)
 	{
-		struct halo_dynamic_light const *light = &lights[index];
-		struct lt_input_light *out = &out_lights[index];
-		unsigned long long key = keys[index];
-		unsigned int source = (unsigned int)(key >> 56);
-		long carrier = objects[index] != NONE ? objects[index] : (source == 2 || source == 3) ? (long)(key & 0xffffffffull) :
-			NONE;
-		real_vector3d forward, up, left;
-
-		memset(out, 0, sizeof(*out));
-		memcpy(out->position, light->position, sizeof(out->position));
-		memcpy(out->axis, light->axis, sizeof(out->axis));
-		out->radius = light->radius;
-		memcpy(out->color, light->color, sizeof(out->color));
-		out->flags = (unsigned int)light->flags;
-		out->cone_scale = light->cone_scale;
-		out->cone_offset = light->cone_offset;
-		out->key[0] = (unsigned int)(key & 0xffffffffull);
-		out->key[1] = (unsigned int)(key >> 32);
-		out->object = (int)objects[index];
-		out->owner = (unsigned int)owners[index];
-		out->baked = baked[index] != 0;
-		out->gel_index = NONE;
-		if (index < rasterizer_lights.light_count)
-		{
-			struct rasterizer_light_submit_parameters const *drawn = &rasterizer_lights.lights[index];
-			struct lt_light_definition const *definition =
-				(struct lt_light_definition const *)(void const *)drawn->definition;
-
-			out->has_drawn = TRUE;
-			out->drawn_up[0] = drawn->up.i;
-			out->drawn_up[1] = drawn->up.j;
-			out->drawn_up[2] = drawn->up.k;
-			if (definition)
-			{
-				out->has_definition = TRUE;
-				out->falloff_cosine = definition->runtime_cosine_falloff_angle;
-				out->cutoff_cosine = definition->runtime_cosine_cutoff_angle;
-				out->definition_flags = (unsigned int)definition->flags;
-				out->gel_index = (int)definition->gel_map.index;
-				out->gel_texture_slot = world_rt_gel_slot(out->gel_index);
-			}
-		}
-		if (source == XGPU_LT_LIGHT_SOURCE_GAME && light_data)
-		{
-			struct lt_light_datum const *datum = datum_try_and_get(light_data, (long)out->key[0]);
-
-			out->first_person = datum && TEST_FLAG(datum->flags, LT_LIGHT_DATUM_FIRST_PERSON_BIT);
-		}
-		if (index < game_count && rasterizer_environment_port_gel(index, &forward, &up, &left, NULL, NULL))
-		{
-			real_point3d lamp;
-
-			out->has_gel = TRUE;
-			memcpy(out->gel_forward, &forward, sizeof(out->gel_forward));
-			memcpy(out->gel_up, &up, sizeof(out->gel_up));
-			memcpy(out->gel_left, &left, sizeof(out->gel_left));
-			if ((light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT) && objects[index] != NONE &&
-				first_person_weapon_flashlight_lamp(objects[index], &lamp))
-			{
-				out->has_lamp = TRUE;
-				memcpy(out->lamp, &lamp, sizeof(out->lamp));
-			}
-		}
-		if (carrier != NONE)
-		{
-			struct object_datum const *object = (struct object_datum const *)object_try_and_get(carrier);
-
-			out->carrier_exists = object != NULL;
-			out->carrier_projectile = object && object->object.type == _object_type_projectile;
-			out->carrier_owner = object ? (unsigned int)world_rt_owner(object_get_ultimate_parent(carrier)) : 0;
-			/* (a projectile's light: the projectile is what glows, its
-			bounding sphere) */
-			if (out->carrier_projectile)
-				out->visible_radius = object->object.bounding_sphere_radius;
-		}
-		out->still = lt_light_still(source, key);
+		lt_gather_one(&out_lights[index], &lights[index], keys[index], objects[index], owners[index], baked[index],
+			dynamic_lights_drawn_parameters(index));
 	}
 	lt_gather_visible(out_lights, count);
+}
+
+/* ---------- the BSP's still lights, whatever is in view
+
+The ray-traced lighting's bake holds the still lights (lt2's lane D still
+set, xgpu_vulkan_lt2_lights_grid.c). It took them from the frame's list
+(above) as each was first drawn, so the set and its file's key were what
+the player had looked at: lights_preprocess_scene draws the lights of the
+clusters in view (structure_visibility_find_objects), and dynamic_lights.c
+the fixtures' within some 40 world units of the camera. A light first seen
+began a bake under way again (d20's lamps 5512 to 5565 as the camera
+turned: the whole BSP baked again under another key), or baked its boxes
+again in play, and a level's cached bake was read back only from the same
+view. So every still light of the BSP goes to the backend whatever is in
+view: the game's lights that are still (lt_light_still) and that
+lights_preprocess_scene would draw, as it would draw them this frame
+(object_lights.c's light_port_still_submit), and every light of a fixture
+the lightmap holds that dynamic_lights.c lights live, wherever the camera
+is (dynamic_lights_fixtures_survey), each in a cluster of the BSP; their
+records built as the frame's are (lt_gather_one, lt_lights_build_list), so
+a light drawn is the same record in the frame's list. Made again where what
+they come from changes (lt_still_fingerprint), its generation the records'
+hash. It rides in the lists as the level's light sources' triangles do, a
+share a frame (LT_STILL_A_FRAME): a record of kind XGPU_LT_LIGHT_STILL_SET
+(id[1] the set's generation, object its size, id[0] the share's first
+index, owner the share's count), then the share's records flagged
+XGPU_LT_LIGHT_SURVEYED, which the backend gathers into one set
+(xgpu_vulkan_lt_lights.c); a BSP of none says so, a set of none. */
+#define LT_STILL_A_FRAME 64
+
+/* (dynamic_lights.c) every fixture's light lit live, wherever the camera is */
+long dynamic_lights_fixtures_survey(struct halo_dynamic_light *lights, unsigned long long *keys, long *objects,
+	long most);
+
+static struct
+{
+	unsigned int fingerprint, generation;
+	int made, count, next;
+	/* (each array's room: they grow to the BSP's count, lt_still_room) */
+	long inputs_room, built_room, records_room, fixtures_room, keys_room, objects_room;
+	struct lt_input_light *inputs;
+	struct xgpu_stream_lt_light *built;
+	struct xgpu_stream_lt_light *records;
+	struct halo_dynamic_light *fixtures;
+	unsigned long long *fixture_keys;
+	long *fixture_objects;
+} lt_still;
+
+/* the survey's room for count lights (games and fixtures together, the
+list built from them its suns and skies more): FALSE where it cannot be */
+static boolean lt_still_room(long count)
+{
+	return lt_array_room(&lt_still.inputs, &lt_still.inputs_room, count, sizeof(*lt_still.inputs)) &&
+		lt_array_room(&lt_still.built, &lt_still.built_room, count + LT_INPUTS_SKY_LIGHTS + 2,
+			sizeof(*lt_still.built)) &&
+		lt_array_room(&lt_still.records, &lt_still.records_room, count, sizeof(*lt_still.records)) &&
+		lt_array_room(&lt_still.fixtures, &lt_still.fixtures_room, count, sizeof(*lt_still.fixtures)) &&
+		lt_array_room(&lt_still.fixture_keys, &lt_still.keys_room, count, sizeof(*lt_still.fixture_keys)) &&
+		lt_array_room(&lt_still.fixture_objects, &lt_still.objects_room, count, sizeof(*lt_still.fixture_objects));
+}
+
+static unsigned int lt_still_mix(unsigned int hash, unsigned int value)
+{
+	return (hash ^ value) * 16777619u;
+}
+
+/* what the survey is made from: the scenario and its BSP, every light
+datum and the scenery and devices (whose attachments are the datumless
+fixtures), and what they are lit by (the level lit live, the enhanced
+lights, the falloff) */
+static unsigned int lt_still_fingerprint(struct lt_inputs const *in)
+{
+	struct object_iterator iterator;
+	unsigned int hash = 2166136261u;
+	long index;
+
+	hash = lt_still_mix(hash, (unsigned int)(unsigned long)global_scenario_try_and_get());
+	hash = lt_still_mix(hash, (unsigned int)global_structure_bsp_index);
+	hash = lt_still_mix(hash, (unsigned int)in->live);
+	hash = lt_still_mix(hash, (unsigned int)halo_dynamic_lights_enhanced());
+	hash = lt_still_mix(hash, (unsigned int)in->has_falloff);
+	for (index = light_data ? data_next_index(light_data, NONE) : NONE; index != NONE;
+		index = data_next_index(light_data, index))
+		hash = lt_still_mix(hash, (unsigned int)index);
+	object_iterator_new(&iterator, _object_mask_scenery | _object_mask_device, 0);
+	while (object_iterator_next(&iterator))
+		hash = lt_still_mix(hash, (unsigned int)iterator.index);
+	return hash;
+}
+
+/* how many of the survey's lights came and went since its last generation
+(by id), for its log */
+static void lt_still_changes(int *came, int *went)
+{
+	static unsigned int (*ids)[2];
+	static long ids_room;
+	static int count;
+	int index, other;
+
+	*came = lt_still.count;
+	*went = 0;
+	for (index = 0; index < count; index++)
+	{
+		for (other = 0; other < lt_still.count; other++)
+			if (lt_still.records[other].id[0] == ids[index][0] && lt_still.records[other].id[1] == ids[index][1])
+				break;
+		if (other < lt_still.count)
+			(*came)--;
+		else
+			(*went)++;
+	}
+	count = lt_array_room(&ids, &ids_room, lt_still.count, sizeof(*ids)) ? lt_still.count : 0;
+	for (index = 0; index < count; index++)
+	{
+		ids[index][0] = lt_still.records[index].id[0];
+		ids[index][1] = lt_still.records[index].id[1];
+	}
+}
+
+/* the survey made (frame: the frame's inputs, for the falloff and the
+level's live lighting) */
+static void lt_still_survey(struct lt_inputs const *frame)
+{
+	static struct lt_inputs in;
+	int enhanced = halo_dynamic_lights_enhanced(), games = 0, written, index;
+	long fixtures, light_index;
+	unsigned int hash = 2166136261u;
+
+	memset(&in, 0, sizeof(in));
+	in.version = LT_INPUTS_VERSION;
+	in.window = frame->window;
+	in.live = frame->live;
+	in.has_falloff = frame->has_falloff;
+	memcpy(in.falloff, frame->falloff, sizeof(in.falloff));
+	/* (the game's lights, as lights_preprocess_scene and dynamic_lights.c
+	would make them: its flags and cone noted with the enhanced lights
+	only, dynamic_lights_note) */
+	for (light_index = light_data ? data_next_index(light_data, NONE) : NONE;
+		light_index != NONE; light_index = data_next_index(light_data, light_index))
+	{
+		struct rasterizer_light_submit_parameters drawn;
+		struct halo_dynamic_light light;
+		struct location location;
+		unsigned long long key = ((unsigned long long)XGPU_LT_LIGHT_SOURCE_GAME << 56) |
+			((unsigned long long)(unsigned long)light_index & 0xffffffffull);
+		long flags, object_index;
+		real cone_scale, cone_offset;
+
+		if (!light_port_still_submit(light_index, &drawn, &flags, &cone_scale, &cone_offset) ||
+			!lt_light_still(XGPU_LT_LIGHT_SOURCE_GAME, key, drawn.definition))
+			continue;
+		scenario_location_from_point(&location, &drawn.position);
+		if (location.cluster_index == NONE)
+			continue;
+		(void)light_port_constant(light_index, &object_index);
+		light.position[0] = drawn.position.x;
+		light.position[1] = drawn.position.y;
+		light.position[2] = drawn.position.z;
+		light.radius = drawn.radius;
+		light.color[0] = drawn.color.red;
+		light.color[1] = drawn.color.green;
+		light.color[2] = drawn.color.blue;
+		light.axis[0] = drawn.forward.i;
+		light.axis[1] = drawn.forward.j;
+		light.axis[2] = drawn.forward.k;
+		light.flags = enhanced ? flags : 0;
+		light.cone_scale = enhanced ? cone_scale : 0.0f;
+		light.cone_offset = enhanced ? cone_offset : 1.0f;
+		if (!lt_still_room(games + 1))
+			break;
+		lt_gather_one(&lt_still.inputs[games], &light, key, object_index,
+			enhanced ? world_rt_owner(world_proxies_source_rays_object(object_index)) : 0, 0, &drawn);
+		games++;
+	}
+	/* (the fixtures' lights the lightmap holds, after them) */
+	/* (every one: where there was not room for them all, room made for the
+	count and surveyed again) */
+	if (!lt_still_room(games + 64))
+		return;
+	fixtures = dynamic_lights_fixtures_survey(lt_still.fixtures, lt_still.fixture_keys, lt_still.fixture_objects,
+		lt_still.fixtures_room);
+	if (fixtures > lt_still.fixtures_room)
+	{
+		if (!lt_still_room(games + fixtures))
+			return;
+		fixtures = dynamic_lights_fixtures_survey(lt_still.fixtures, lt_still.fixture_keys, lt_still.fixture_objects,
+			lt_still.fixtures_room);
+		if (fixtures > lt_still.fixtures_room)
+			fixtures = lt_still.fixtures_room;
+	}
+	if (!lt_still_room(games + fixtures))
+		return;
+	for (index = 0; index < (int)fixtures; index++)
+	{
+		lt_gather_one(&lt_still.inputs[games + index], &lt_still.fixtures[index], lt_still.fixture_keys[index],
+			lt_still.fixture_objects[index], 0, 0, NULL);
+	}
+	in.light_count = games + (int)fixtures;
+	in.game_count = games;
+	lt_gather_visible(lt_still.inputs, in.light_count);
+	written = lt_lights_build_list(&in, lt_still.inputs, lt_still.built, (int)lt_still.built_room);
+	/* (the still ones, and every fixture's the lightmap holds, whatever the
+	game classed it: what the bake's still set takes) */
+	lt_still.count = 0;
+	for (index = 0; index < written; index++)
+	{
+		struct xgpu_stream_lt_light *record = &lt_still.built[index];
+
+		if (record->kind != XGPU_LT_LIGHT_POINT && record->kind != XGPU_LT_LIGHT_SPOT &&
+			record->kind != XGPU_LT_LIGHT_PANEL)
+			continue;
+		if (!(record->flags & XGPU_LT_LIGHT_STILL) && (record->id[1] >> 24) != XGPU_LT_LIGHT_SOURCE_FIXTURE)
+			continue;
+		record->flags |= XGPU_LT_LIGHT_SURVEYED;
+		lt_still.records[lt_still.count++] = *record;
+	}
+	for (index = 0; index < lt_still.count * (int)sizeof(lt_still.records[0]); index++)
+		hash = lt_still_mix(hash, ((unsigned char const *)lt_still.records)[index]);
+	hash = lt_still_mix(hash, (unsigned int)global_structure_bsp_index);
+	if ((hash & 0xffffffu ? hash & 0xffffffu : 1u) != lt_still.generation)
+	{
+		int came, went;
+
+		lt_still.generation = hash & 0xffffffu ? hash & 0xffffffu : 1u;
+		lt_still.next = 0;
+		lt_still_changes(&came, &went);
+		platform_log("lt lights: the BSP's still lights: %d (%d the game's, %ld fixtures'; %d came, %d went), "
+			"generation %06x", lt_still.count, games, fixtures, came, went, lt_still.generation);
+	}
+}
+
+/* this frame's share of the survey after count records (no more than
+maximum): the count with it */
+static int lt_still_append(struct lt_inputs const *frame, struct xgpu_stream_lt_light *lights, int count, int maximum)
+{
+	unsigned int fingerprint = lt_still_fingerprint(frame);
+	struct xgpu_stream_lt_light *head;
+	int share;
+
+	if (!lt_still.made || fingerprint != lt_still.fingerprint)
+	{
+		lt_still.made = 1;
+		lt_still.fingerprint = fingerprint;
+		lt_still_survey(frame);
+	}
+	if (count >= maximum)
+		return count;
+	head = &lights[count++];
+	share = lt_still.count - lt_still.next;
+	if (share > LT_STILL_A_FRAME)
+		share = LT_STILL_A_FRAME;
+	if (share > maximum - count)
+		share = maximum - count;
+	memset(head, 0, sizeof(*head));
+	head->id[0] = (unsigned int)lt_still.next;
+	head->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_STILL_SET << 24 | lt_still.generation;
+	head->kind = XGPU_LT_LIGHT_STILL_SET;
+	head->object = (unsigned int)lt_still.count;
+	head->owner = (unsigned int)share;
+	head->gel_slot = -1;
+	head->gel_tag = -1;
+	memcpy(&lights[count], &lt_still.records[lt_still.next], sizeof(lights[0]) * (size_t)share);
+	count += share;
+	lt_still.next = lt_still.count ? (lt_still.next + share) % lt_still.count : 0;
+	return count;
 }
 
 /* ---------- the dump */
@@ -786,9 +1364,10 @@ static void lt_dump(int count, int window)
 		lt_dump_vector(lt.dump, "color", light->color);
 		lt_dump_vector(lt.dump, "power", light->power);
 		fprintf(lt.dump, ",\"power_scale\":%.6g,\"emitter_radius\":%.6g,\"radius\":%.6g,\"cone_cosines\":[%.6g,%.6g],"
-			"\"angular_diameter\":%.6g,\"gel_slot\":%d,\"gel_tag\":%d,\"gel\":\"", (double)light->power_scale,
-			(double)light->emitter_radius, (double)light->range, (double)light->cone_inner, (double)light->cone_outer,
-			(double)light->angular_diameter, light->gel_slot, light->gel_tag);
+			"\"angular_diameter\":%.6g,\"spot_specular_radius\":%.6g,\"gel_slot\":%d,\"gel_tag\":%d,\"gel\":\"",
+			(double)light->power_scale, (double)light->emitter_radius, (double)light->range, (double)light->cone_inner,
+			(double)light->cone_outer, (double)light->angular_diameter, (double)light->spot_specular_radius,
+			light->gel_slot, light->gel_tag);
 		for (; tag && *tag; tag++)
 			fprintf(lt.dump, *tag == '\\' || *tag == '"' ? "\\%c" : "%c", *tag);
 		fprintf(lt.dump, "\"}");
@@ -813,8 +1392,7 @@ static void lt_gather_lamps(struct lt_inputs *in, struct lt_input_lamp *out)
 	in->camera[2] = render.camera.position.z;
 	in->lamps_in_world = (int)lamps;
 	in->has_sides = sides != NULL;
-	taken = lamps <= LT_INPUTS_LAMPS_MOST ? lamps : XGPU_STREAM_LT_LIGHTS_MAXIMUM < LT_INPUTS_LAMPS_MOST ?
-		XGPU_STREAM_LT_LIGHTS_MAXIMUM : LT_INPUTS_LAMPS_MOST;
+	taken = lamps <= lt.lamps_room ? lamps : lt.lamps_room;
 	for (index = 0; index < taken; index++)
 	{
 		memcpy(out[index].corners, corners[index], sizeof(out[index].corners));
@@ -1016,14 +1594,45 @@ int lt_lights_effect_glows(long effect_index)
 /* the glowing particles' lamps after the inputs' lamps (room in all), two
 triangles each, counted in the inputs; lights: the frame's lights (an
 effect with a light of its own is lit by it) */
+/* a glowing particle's light as drawn (above): its place, its radius and its
+radiance (linear); FALSE where it is no light */
+static boolean lt_particle_light(long particle_index, real_point3d *position, real *radius, float radiance[3])
+{
+	struct particle_datum const *particle = particle_get(particle_index);
+	struct particle_definition const *definition = particle_definition_get(particle->definition_index);
+	int mode = lt_particle_glow(definition), channel;
+	float mean[3], colour[3], fade = 1.0f, remaining = particle->lifespan - particle->age, weight;
+
+	*radius = particle_get_radius(particle_index);
+	if (mode < 0 || TEST_FLAG(particle->flags, LT_PARTICLE_ATTACHED_TO_LOCAL_PLAYER_BIT) || !(*radius > 0.0f))
+		return FALSE;
+	if (!lt_particle_place(particle, position) ||
+		!lt_sprite_mean(definition->bitmap.index, particle->sequence_index, particle->frame_index, mode, mean))
+		return FALSE;
+	/* (the draw's fade: render_particles.c's) */
+	if (definition->fade_in_time > 0.0f && particle->age < definition->fade_in_time)
+		fade = particle->age / definition->fade_in_time;
+	if (definition->fade_out_time > 0.0f && remaining < definition->fade_out_time)
+		fade *= remaining / definition->fade_out_time;
+	colour[0] = particle->color.rgb.red;
+	colour[1] = particle->color.rgb.green;
+	colour[2] = particle->color.rgb.blue;
+	lt_light_colour_drawn(colour, colour);
+	weight = mode == LT_PARTICLE_BLEND_ALPHA ? particle->color.alpha * fade : lt_image_linear(fade);
+	for (channel = 0; channel < 3; channel++)
+		radiance[channel] = colour[channel] * mean[channel] * weight;
+	return lt_light_luminance(radiance) > 0.0f;
+}
+
 static void lt_gather_particle_lamps(struct lt_inputs *in, struct lt_input_lamp *out, long room,
 	struct lt_input_light const *lights)
 {
-	static long lit[LT_INPUTS_LIGHTS_MOST];
+	static long *lit, lit_room;
 	real_vector3d left, up;
 	long particle_index, count = in->lamp_count, lit_count = 0, index;
 
-	if (!particle_data || in->lamp_count != in->lamps_in_world)
+	if (!particle_data || in->lamp_count != in->lamps_in_world ||
+		!lt_array_room(&lit, &lit_room, in->light_count, sizeof(*lit)))
 		return;
 	for (index = 0; index < in->light_count; index++)
 	{
@@ -1039,36 +1648,17 @@ static void lt_gather_particle_lamps(struct lt_inputs *in, struct lt_input_lamp 
 	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE && count + 2 <= room;
 		particle_index = data_next_index(particle_data, particle_index))
 	{
-		struct particle_datum const *particle = particle_get(particle_index);
-		struct particle_definition const *definition = particle_definition_get(particle->definition_index);
-		int mode = lt_particle_glow(definition), channel, triangle;
+		int triangle;
 		long effect = lt_particle_effect(particle_index);
-		float mean[3], colour[3], radiance[3], fade = 1.0f, remaining = particle->lifespan - particle->age, weight;
-		real radius = particle_get_radius(particle_index);
+		float radiance[3];
+		real radius;
 		real_point3d position;
 
-		if (mode < 0 || TEST_FLAG(particle->flags, LT_PARTICLE_ATTACHED_TO_LOCAL_PLAYER_BIT) || !(radius > 0.0f))
-			continue;
 		for (index = 0; effect != NONE && index < lit_count && lit[index] != effect; index++)
 			;
 		if (effect != NONE && index < lit_count)
 			continue;
-		if (!lt_particle_place(particle, &position) ||
-			!lt_sprite_mean(definition->bitmap.index, particle->sequence_index, particle->frame_index, mode, mean))
-			continue;
-		/* (the draw's fade: render_particles.c's) */
-		if (definition->fade_in_time > 0.0f && particle->age < definition->fade_in_time)
-			fade = particle->age / definition->fade_in_time;
-		if (definition->fade_out_time > 0.0f && remaining < definition->fade_out_time)
-			fade *= remaining / definition->fade_out_time;
-		colour[0] = particle->color.rgb.red;
-		colour[1] = particle->color.rgb.green;
-		colour[2] = particle->color.rgb.blue;
-		lt_light_colour_drawn(colour, colour);
-		weight = mode == LT_PARTICLE_BLEND_ALPHA ? particle->color.alpha * fade : lt_image_linear(fade);
-		for (channel = 0; channel < 3; channel++)
-			radiance[channel] = colour[channel] * mean[channel] * weight;
-		if (!(lt_light_luminance(radiance) > 0.0f))
+		if (!lt_particle_light(particle_index, &position, &radius, radiance))
 			continue;
 		for (triangle = 0; triangle < 2; triangle++)
 		{
@@ -1174,46 +1764,53 @@ static void lt_camera_axes(real_vector3d *left, real_vector3d *up)
 	normalize3d(up);
 }
 
-/* one draw of a system's particle: its state's sprite at position, its
-colour (as drawn, 0 to 1) and its weight: its lamps after count */
-static long lt_system_sprite(struct lt_input_lamp *out, long count, struct particle_system_type_particle_state const *state,
-	short sprite_index, real scale, real_argb_color const *colour, real weight, real_point3d const *position,
-	real_vector3d const *left, real_vector3d const *up)
+/* a draw's glow: its radiance (linear) and its sprite's half width and
+height (world units); FALSE where it is no light */
+static boolean lt_system_glow(struct lt_system_draw const *draw, float radiance[3], real *half_width,
+	real *half_height)
 {
+	struct particle_system_type_particle_state const *state = draw->state;
 	int blend = lt_glowing_blend(state->shader.framebuffer_blend_function), channel;
 	struct bitmap_group *group;
 	struct bitmap_group_sequence const *sequence;
 	struct bitmap_group_sprite const *sprite;
 	struct bitmap_data const *bitmap;
-	float mean[3], linear[3], radiance[3], rgb[3], fade;
+	float mean[3], linear[3], rgb[3], fade;
+
+	if (blend < 0 || !(draw->weight > 0.0f) || state->bitmaps.index == NONE ||
+		!(group = bitmap_group_get(state->bitmaps.index)) || !VALID_INDEX(state->sequence_index, group->sequences.count))
+		return FALSE;
+	sequence = TAG_BLOCK_GET_ELEMENT(&group->sequences, state->sequence_index, struct bitmap_group_sequence);
+	if (draw->sprite_index < 0 || draw->sprite_index >= sequence->sprites.count)
+		return FALSE;
+	sprite = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, draw->sprite_index, struct bitmap_group_sprite);
+	if (!VALID_INDEX(sprite->bitmap_index, group->bitmaps.count))
+		return FALSE;
+	bitmap = TAG_BLOCK_GET_ELEMENT(&group->bitmaps, sprite->bitmap_index, struct bitmap_data);
+	if (!lt_sprite_mean(state->bitmaps.index, state->sequence_index, draw->sprite_index, blend, mean))
+		return FALSE;
+	rgb[0] = draw->colour.rgb.red;
+	rgb[1] = draw->colour.rgb.green;
+	rgb[2] = draw->colour.rgb.blue;
+	lt_light_colour_drawn(rgb, linear);
+	fade = lt_image_linear(draw->weight);
+	for (channel = 0; channel < 3; channel++)
+		radiance[channel] = linear[channel] * mean[channel] * fade;
+	*half_width = 0.5f * (sprite->bounds.x1 - sprite->bounds.x0) * (real)bitmap->width * draw->scale;
+	*half_height = 0.5f * (sprite->bounds.y1 - sprite->bounds.y0) * (real)bitmap->height * draw->scale;
+	return lt_light_luminance(radiance) > 0.0f && *half_width > 0.0f && *half_height > 0.0f;
+}
+
+/* a draw's lamps, facing the camera (left, up), after count */
+static long lt_system_sprite(struct lt_input_lamp *out, long count, struct lt_system_draw const *draw,
+	real_vector3d const *left, real_vector3d const *up)
+{
+	float radiance[3];
 	real half_width, half_height;
 	real_point3d corners[4];
 	int corner;
 
-	if (blend < 0 || !(weight > 0.0f) || state->bitmaps.index == NONE ||
-		!(group = bitmap_group_get(state->bitmaps.index)) || !VALID_INDEX(state->sequence_index, group->sequences.count))
-		return count;
-	sequence = TAG_BLOCK_GET_ELEMENT(&group->sequences, state->sequence_index, struct bitmap_group_sequence);
-	if (sprite_index < 0 || sprite_index >= sequence->sprites.count)
-		return count;
-	sprite = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, sprite_index, struct bitmap_group_sprite);
-	if (!VALID_INDEX(sprite->bitmap_index, group->bitmaps.count))
-		return count;
-	bitmap = TAG_BLOCK_GET_ELEMENT(&group->bitmaps, sprite->bitmap_index, struct bitmap_data);
-	if (!lt_sprite_mean(state->bitmaps.index, state->sequence_index, sprite_index, blend, mean))
-		return count;
-	rgb[0] = colour->rgb.red;
-	rgb[1] = colour->rgb.green;
-	rgb[2] = colour->rgb.blue;
-	lt_light_colour_drawn(rgb, linear);
-	fade = lt_image_linear(weight);
-	for (channel = 0; channel < 3; channel++)
-		radiance[channel] = linear[channel] * mean[channel] * fade;
-	if (!(lt_light_luminance(radiance) > 0.0f))
-		return count;
-	half_width = 0.5f * (sprite->bounds.x1 - sprite->bounds.x0) * (real)bitmap->width * scale;
-	half_height = 0.5f * (sprite->bounds.y1 - sprite->bounds.y0) * (real)bitmap->height * scale;
-	if (!(half_width > 0.0f) || !(half_height > 0.0f))
+	if (!lt_system_glow(draw, radiance, &half_width, &half_height))
 		return count;
 	for (corner = 0; corner < 4; corner++)
 	{
@@ -1221,16 +1818,109 @@ static long lt_system_sprite(struct lt_input_lamp *out, long count, struct parti
 		real a = (corner == 1 || corner == 2 ? 1.0f : -1.0f) * half_width;
 		real b = (corner >= 2 ? 1.0f : -1.0f) * half_height;
 
-		corners[corner].x = position->x + a * left->i + b * up->i;
-		corners[corner].y = position->y + a * left->j + b * up->j;
-		corners[corner].z = position->z + a * left->k + b * up->k;
+		corners[corner].x = draw->position->x + a * left->i + b * up->i;
+		corners[corner].y = draw->position->y + a * left->j + b * up->j;
+		corners[corner].z = draw->position->z + a * left->k + b * up->k;
 	}
 	return lt_lamp_quad(out, count, corners, radiance);
 }
 
+/* a system's particle's draws as particle_system_render draws it: none, one,
+or two (a transition between unlike states, each by its weight as the
+fade): their count */
+static int lt_system_particle_draws(struct particle_system_type const *type_definition, struct particle_type const *type,
+	struct ps_particle_datum const *particle, struct lt_system_draw draws[2])
+{
+	struct particle_system_type_particle_state const *state, *transition = NULL;
+	struct particle_system_type_particle_state_interpolated_randomized_variables const *multipliers =
+		&type->variables.particle_state_randomized_multipliers;
+	real state_weight = 1.0f, transition_weight = 0.0f, scale;
+	real_argb_color colour;
+	short sprite_index;
+	struct bitmap_group *group;
+	int count = 0, k;
+
+	if (!particle->valid || !VALID_INDEX(particle->state_index, type_definition->particle_states.count) ||
+		particle->sprite_index < 0.0f)
+		return 0;
+	state = TAG_BLOCK_GET_ELEMENT(&type_definition->particle_states, particle->state_index,
+		struct particle_system_type_particle_state);
+	scale = particle->randomized_variables.scale;
+	colour = particle->randomized_variables.color;
+	if (particle->transition_state_index != NONE &&
+		VALID_INDEX(particle->transition_state_index, type_definition->particle_states.count))
+	{
+		transition = TAG_BLOCK_GET_ELEMENT(&type_definition->particle_states, particle->transition_state_index,
+			struct particle_system_type_particle_state);
+		state_weight = particle->state_length > 0.0f ? particle->time_left_in_state / particle->state_length : 0.0f;
+		state_weight = state_weight < 0.0f ? 0.0f : state_weight > 1.0f ? 1.0f : state_weight;
+		transition_weight = 1.0f - state_weight;
+		scale = particle->transition_randomized_variables.scale * transition_weight + scale * state_weight;
+		colour.alpha = particle->transition_randomized_variables.color.alpha * transition_weight +
+			colour.alpha * state_weight;
+		colour.rgb.red = particle->transition_randomized_variables.color.red * transition_weight +
+			colour.rgb.red * state_weight;
+		colour.rgb.green = particle->transition_randomized_variables.color.green * transition_weight +
+			colour.rgb.green * state_weight;
+		colour.rgb.blue = particle->transition_randomized_variables.color.blue * transition_weight +
+			colour.rgb.blue * state_weight;
+		/* (one draw where the two states draw alike) */
+		if (state->shader.framebuffer_blend_function == transition->shader.framebuffer_blend_function &&
+			state->shader.primary_map_flags == transition->shader.primary_map_flags &&
+			state->sequence_index == transition->sequence_index)
+		{
+			state_weight = 1.0f;
+			transition_weight = 0.0f;
+		}
+	}
+	scale *= multipliers->scale;
+	colour.alpha *= multipliers->color.alpha;
+	colour.rgb.red *= multipliers->color.red;
+	colour.rgb.green *= multipliers->color.green;
+	colour.rgb.blue *= multipliers->color.blue;
+	/* (its sprite: the draw's, of the state's sequence) */
+	if (state->bitmaps.index == NONE || !(group = bitmap_group_get(state->bitmaps.index)) ||
+		!VALID_INDEX(state->sequence_index, group->sequences.count))
+		return 0;
+	{
+		short sprites = (short)TAG_BLOCK_GET_ELEMENT(&group->sequences, state->sequence_index,
+			struct bitmap_group_sequence)->sprites.count;
+
+		if (sprites <= 0)
+			return 0;
+		sprite_index = (short)((short)particle->sprite_index % sprites);
+		if (sprite_index < 0)
+			sprite_index += sprites;
+	}
+	if (state_weight > 0.01f)
+	{
+		draws[count].state = state;
+		draws[count].weight = state_weight;
+		count++;
+	}
+	if (transition && transition_weight > 0.01f)
+	{
+		draws[count].state = transition;
+		draws[count].weight = transition_weight;
+		count++;
+	}
+	for (k = 0; k < count; k++)
+	{
+		draws[k].sprite_index = sprite_index;
+		draws[k].scale = scale;
+		draws[k].colour = colour;
+		draws[k].position = &particle->position;
+	}
+	return count;
+}
+
 /* the glowing particle systems' particles' lamps after the inputs' (room
-in all), counted in the inputs */
-static void lt_gather_system_lamps(struct lt_inputs *in, struct lt_input_lamp *out, long room)
+in all), counted in the inputs; a system an effect with a light made (an
+explosion's fireball: lt_lights_effect_particle_system) is that light's
+emitter (lt_gather_visible), not lamps too, as such an effect's particles
+are not (lt_gather_particle_lamps) */
+static void lt_gather_system_lamps(struct lt_inputs *in, struct lt_input_lamp *out, long room,
+	struct lt_input_light const *lights)
 {
 	real_vector3d left, up;
 	long system_index, count = in->lamp_count;
@@ -1245,6 +1935,8 @@ static void lt_gather_system_lamps(struct lt_inputs *in, struct lt_input_lamp *o
 		struct particle_system_definition *definition = particle_system_definition_get(system->definition_index);
 		short type_index;
 
+		if (lt_effect_lit(lt_system_effect(system_index), lights, in->light_count))
+			continue;
 		for (type_index = 0; type_index < definition->types.count && type_index < MAXIMUM_PARTICLE_SYSTEM_TYPES_PER_SYSTEM;
 			type_index++)
 		{
@@ -1258,73 +1950,12 @@ static void lt_gather_system_lamps(struct lt_inputs *in, struct lt_input_lamp *o
 			for (; particle_index != NONE && count + 4 <= room;
 				particle_index = (short)ps_particle_get(particle_index)->next_particle_index)
 			{
-				struct ps_particle_datum const *particle = ps_particle_get(particle_index);
-				struct particle_system_type_particle_state const *state, *transition = NULL;
-				struct particle_system_type_particle_state_interpolated_randomized_variables const *multipliers =
-					&type->variables.particle_state_randomized_multipliers;
-				real state_weight = 1.0f, transition_weight = 0.0f, scale;
-				real_argb_color colour;
-				short sprite_index;
-				struct bitmap_group *group;
+				struct lt_system_draw draws[2];
+				int draw_count = lt_system_particle_draws(type_definition, type, ps_particle_get(particle_index), draws),
+					draw;
 
-				if (!particle->valid || !VALID_INDEX(particle->state_index, type_definition->particle_states.count) ||
-					particle->sprite_index < 0.0f)
-					continue;
-				state = TAG_BLOCK_GET_ELEMENT(&type_definition->particle_states, particle->state_index,
-					struct particle_system_type_particle_state);
-				scale = particle->randomized_variables.scale;
-				colour = particle->randomized_variables.color;
-				if (particle->transition_state_index != NONE &&
-					VALID_INDEX(particle->transition_state_index, type_definition->particle_states.count))
-				{
-					transition = TAG_BLOCK_GET_ELEMENT(&type_definition->particle_states, particle->transition_state_index,
-						struct particle_system_type_particle_state);
-					state_weight = particle->state_length > 0.0f ? particle->time_left_in_state / particle->state_length : 0.0f;
-					state_weight = state_weight < 0.0f ? 0.0f : state_weight > 1.0f ? 1.0f : state_weight;
-					transition_weight = 1.0f - state_weight;
-					scale = particle->transition_randomized_variables.scale * transition_weight + scale * state_weight;
-					colour.alpha = particle->transition_randomized_variables.color.alpha * transition_weight +
-						colour.alpha * state_weight;
-					colour.rgb.red = particle->transition_randomized_variables.color.red * transition_weight +
-						colour.rgb.red * state_weight;
-					colour.rgb.green = particle->transition_randomized_variables.color.green * transition_weight +
-						colour.rgb.green * state_weight;
-					colour.rgb.blue = particle->transition_randomized_variables.color.blue * transition_weight +
-						colour.rgb.blue * state_weight;
-					/* (one draw where the two states draw alike) */
-					if (state->shader.framebuffer_blend_function == transition->shader.framebuffer_blend_function &&
-						state->shader.primary_map_flags == transition->shader.primary_map_flags &&
-						state->sequence_index == transition->sequence_index)
-					{
-						state_weight = 1.0f;
-						transition_weight = 0.0f;
-					}
-				}
-				scale *= multipliers->scale;
-				colour.alpha *= multipliers->color.alpha;
-				colour.rgb.red *= multipliers->color.red;
-				colour.rgb.green *= multipliers->color.green;
-				colour.rgb.blue *= multipliers->color.blue;
-				/* (its sprite: the draw's, of the state's sequence) */
-				if (state->bitmaps.index == NONE || !(group = bitmap_group_get(state->bitmaps.index)) ||
-					!VALID_INDEX(state->sequence_index, group->sequences.count))
-					continue;
-				{
-					short sprites = (short)TAG_BLOCK_GET_ELEMENT(&group->sequences, state->sequence_index,
-						struct bitmap_group_sequence)->sprites.count;
-
-					if (sprites <= 0)
-						continue;
-					sprite_index = (short)((short)particle->sprite_index % sprites);
-					if (sprite_index < 0)
-						sprite_index += sprites;
-				}
-				if (state_weight > 0.01f)
-					count = lt_system_sprite(out, count, state, sprite_index, scale, &colour, state_weight,
-						&particle->position, &left, &up);
-				if (transition && transition_weight > 0.01f)
-					count = lt_system_sprite(out, count, transition, sprite_index, scale, &colour, transition_weight,
-						&particle->position, &left, &up);
+				for (draw = 0; draw < draw_count; draw++)
+					count = lt_system_sprite(out, count, &draws[draw], &left, &up);
 			}
 		}
 	}
@@ -1478,6 +2109,642 @@ static void lt_gather_contrail_lamps(struct lt_inputs *in, struct lt_input_lamp 
 	in->lamp_count = (int)count;
 }
 
+/* ---------- the glows of effects and contrails as lights
+
+An effect's glowing particles and a contrail's glowing ribbon light their
+surroundings, as the game draws them, though their tags give them no
+light: 345 of the campaign's 373 glowing effects have no light part (the
+plasma weapons' impacts, the fuel rods' and the Wraith mortar's blasts, a
+needle bursting), and no contrail has one (a Sentinel's beam, a Banshee's
+wingtip trails). Their sprites are gathered as lamps above, of no object,
+and lane D lights by none of them (#1802: all of them made one light at
+their moving middle, which swept the trees' shadows over a30's cliff).
+Here each is one light of its own, a glowing sphere
+(XGPU_LT_LIGHT_GLOWING_EMITTER, lt/lt2_direct_classic.glsl), with its own
+id (XGPU_LT_LIGHT_SOURCE_EFFECT), which lane D takes as a changing light:
+
+- an effect that plays once (effects.c's effects_port_one_time: an impact,
+  an explosion; a looping one an object carries is that object's), whose
+  glowing particles and particle systems' particles are alive and which has
+  no light of its own in the frame's list (its light part's, or an own
+  light of light_sources.c's): one light at the effect's own place
+  (effects_port_next's first location, kept once the effect is gone while
+  its particles live on), never its sprites' moving middle. Its radius the
+  sprites' spread about it (lt_visible_add's, a sphere's second moment);
+  a place on a wall leaves the sphere's half in the wall, and the sphere's
+  light is clipped by each receiver's horizon (Snyder's), so the wall about
+  the hit is lit by the half in front of it;
+- a contrail: its ribbon cut into LT_GLOW_PIECES pieces at most (one each
+  LT_GLOW_PIECE world units), each a sphere at its quads' light-weighted
+  middle as wide as half the piece, on the contrail's object (its rays pass
+  that object, a projectile's as a projectile's light: a Sentinel's beam).
+  None on a projectile that glows itself: its glow is its light (a needle's
+  crystal, lane D's object glows), and its trail no second one.
+
+The power, scene-referred as an object's glow's (lane D's
+LT2_GLOW_EMISSION, the campaign's lamps' radiance over what they draw): a
+sprite of drawn radiance L and area A glows both ways, L A / 2 over the
+sphere, so P = EMISSION sum L A / (2 pi) in lt2's units (E / pi = P / d^2),
+as lane D's lt2_lamps sums an object's two-sided lamps. Smoothed in time
+(LT_GLOW_SMOOTH seconds, the game's clock: neither the frame rate nor the
+tick rate matters), so a sprite born or gone doesn't flicker the light and
+a flash too short to see lights nothing much; it fades as its sprites fade,
+and the effect's light goes when nothing is left of it. Its reach where its
+light falls under LT_GLOW_LEAST (lane D's LT2_LAMP_LEAST), from the light it
+has now (a quarter octave up: lane D's cells made again as it crosses one,
+not each frame); none past its own sphere, no light.
+
+No budget: every glow that lights is sent, and lane D's grid samples them
+as it does every light (none is left out by a count; the table holds
+the table grows to as many as glow, and the light list's room with it). An effect
+is known by the parts it made (lt_effect_made): an explosion's effect ends
+in the tick it makes its parts, which glow on, so its light is theirs, at
+the place it made them. A
+projectile's trail whose light a world unit is under LT_GLOW_BEAM_LEAST is
+no light (a bullet's tracer: a streak too thin and brief to light
+anything); a vehicle's (a Banshee's wingtips) or a device's (c20's index
+platform) is. Each
+light traces its shadows as every changing light does: a hit behind a wall
+does not light its far side.
+
+HALO_LT_GLOWS=0 sends none; HALO_LT_GLOWS_LOG=1 logs each second the
+lights sent and the strongest. Render-only: nothing the game reads. */
+/* (the table's room to start: it doubles as more glow at once; a glow
+fading on past its effect's end holds its slot, so no count of effects or
+contrails bounds it) */
+#define LT_GLOWS_FIRST 512
+#define LT_GLOW_PIECES 4
+#define LT_GLOW_PIECE 8.0f
+#define LT_GLOW_EMISSION 48.0f
+#define LT_GLOW_LEAST 1.0e-3f
+#define LT_GLOW_RANGE_MOST 48.0f
+#define LT_GLOW_SMOOTH 0.05f
+/* a projectile's trail's least light a world unit of it (scene-referred
+power over its length): a tracer's is about 0.04 (b30's assault rifle,
+measured), a Sentinel's beam's, from its tag, about 2.5 times that (twice
+as wide, white not yellow) */
+#define LT_GLOW_BEAM_LEAST 0.08f
+
+struct lt_glow
+{
+	/* the effect's or contrail's handle (NONE: a free slot), its kind (0 an
+	effect, 1 + n a contrail's nth piece) */
+	long handle;
+	unsigned int kind;
+	/* its place, power (smoothed), radius and reach; a contrail's object
+	and that object's ray-traced owner */
+	float place[3], power[3], radius, range;
+	unsigned int object, owner;
+	/* a contrail's on a projectile */
+	int projectile;
+	/* its tag (the log's) */
+	long definition;
+	/* this frame's sums: power, the spread's (about the place), a contrail
+	piece's light-weighted middle */
+	int now_any;
+	float now_power[3];
+	double spread[2], middle[3], weight;
+	real now_radius;
+};
+
+static struct
+{
+	/* the glows (top of them used, capacity room), the free slots below
+	top, and the slots by handle and kind (hash_size of them, a power of
+	two, -1 none: lt_glow_slot) */
+	struct lt_glow *glows;
+	int top, capacity;
+	int *free_slots, free_count;
+	int *hash, hash_size;
+	int *chosen;
+	double seconds, said;
+	int started, sent, strongest_kind;
+	float strongest;
+	/* the one-time effects alive this frame and their places */
+	int alive_count, effect_count;
+	/* the effects with a light of their own in the frame's list (lit_room
+	of room: it grows with the list) */
+	long *lit, lit_room;
+	int lit_count;
+} lt_glows;
+
+/* (effects.c) */
+boolean effects_port_one_time(long effect_index);
+long effects_port_next(long effect_index, long *definition_index, long *object_index, boolean *going,
+	real_point3d *position);
+
+static float lt_glow_luminance(float const power[3])
+{
+	return 0.2126f * power[0] + 0.7152f * power[1] + 0.0722f * power[2];
+}
+
+static unsigned int lt_glow_hash(long handle, unsigned int kind)
+{
+	return ((unsigned int)handle * 0x9e3779b1u) ^ (kind * 0x85ebca77u);
+}
+
+static void lt_glow_hash_put(int index)
+{
+	unsigned int mask = (unsigned int)lt_glows.hash_size - 1u;
+	unsigned int at = lt_glow_hash(lt_glows.glows[index].handle, lt_glows.glows[index].kind) & mask;
+
+	while (lt_glows.hash[at] >= 0)
+		at = (at + 1u) & mask;
+	lt_glows.hash[at] = index;
+}
+
+/* the slots by handle and kind made again from the glows, and the free
+slots: a slot freed since (its glow gone) is no longer found. Each moment
+of the clock, before the glows are summed */
+static void lt_glows_index(void)
+{
+	int index;
+
+	for (index = 0; index < lt_glows.hash_size; index++)
+		lt_glows.hash[index] = -1;
+	lt_glows.free_count = 0;
+	for (index = lt_glows.top - 1; index >= 0; index--)
+	{
+		if (lt_glows.glows[index].handle == NONE)
+			lt_glows.free_slots[lt_glows.free_count++] = index;
+		else
+			lt_glow_hash_put(index);
+	}
+}
+
+/* room for capacity glows (and the hash twice that): FALSE where memory
+is out */
+static boolean lt_glows_room(int capacity)
+{
+	struct lt_glow *glows;
+	int *free_slots, *hash, *chosen, index;
+
+	if (capacity <= lt_glows.capacity)
+		return TRUE;
+	glows = realloc(lt_glows.glows, (size_t)capacity * sizeof(*glows));
+	if (glows)
+		lt_glows.glows = glows;
+	free_slots = realloc(lt_glows.free_slots, (size_t)capacity * sizeof(*free_slots));
+	if (free_slots)
+		lt_glows.free_slots = free_slots;
+	chosen = realloc(lt_glows.chosen, (size_t)capacity * sizeof(*chosen));
+	if (chosen)
+		lt_glows.chosen = chosen;
+	hash = realloc(lt_glows.hash, (size_t)capacity * 2u * sizeof(*hash));
+	if (hash)
+		lt_glows.hash = hash;
+	if (!glows || !free_slots || !chosen || !hash)
+		return FALSE;
+	for (index = lt_glows.capacity; index < capacity; index++)
+		lt_glows.glows[index].handle = NONE;
+	lt_glows.capacity = capacity;
+	lt_glows.hash_size = capacity * 2;
+	lt_glows_index();
+	return TRUE;
+}
+
+/* the slot of (handle, kind), made where make (the table grows: none is
+refused for room): NULL none */
+static struct lt_glow *lt_glow_slot(long handle, unsigned int kind, boolean make)
+{
+	struct lt_glow *free_slot;
+	unsigned int mask, at;
+	int index;
+
+	if (!lt_glows.hash_size && !lt_glows_room(LT_GLOWS_FIRST))
+		return NULL;
+	mask = (unsigned int)lt_glows.hash_size - 1u;
+	for (at = lt_glow_hash(handle, kind) & mask; lt_glows.hash[at] >= 0; at = (at + 1u) & mask)
+	{
+		struct lt_glow *glow = &lt_glows.glows[lt_glows.hash[at]];
+
+		if (glow->handle == handle && glow->kind == kind)
+			return glow;
+	}
+	if (!make)
+		return NULL;
+	if (lt_glows.free_count > 0)
+		index = lt_glows.free_slots[--lt_glows.free_count];
+	else
+	{
+		if (lt_glows.top == lt_glows.capacity && !lt_glows_room(lt_glows.capacity * 2))
+			return NULL;
+		index = lt_glows.top++;
+	}
+	free_slot = &lt_glows.glows[index];
+	memset(free_slot, 0, sizeof(*free_slot));
+	free_slot->handle = handle;
+	free_slot->kind = kind;
+	free_slot->object = 0xffffffffu;
+	free_slot->definition = NONE;
+	lt_glow_hash_put(index);
+	return free_slot;
+}
+
+static int lt_long_order(void const *a, void const *b)
+{
+	long x = *(long const *)a, y = *(long const *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* an effect's slot for a sprite of it: its own, else made where the effect
+plays once and has no light of its own, at the place it made its parts
+(lt_effect_made: alive still or not) */
+static struct lt_glow *lt_glow_effect(long effect)
+{
+	struct lt_glow *glow;
+	long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(effect);
+
+	if (effect == NONE || absolute >= HALO_PORT_MAXIMUM_EFFECTS)
+		return NULL;
+	if (lt_glows.lit_count && bsearch(&effect, lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]),
+		lt_long_order))
+		return NULL;
+	if ((glow = lt_glow_slot(effect, 0, FALSE)) != NULL)
+		return glow;
+	if (lt_effects.made[absolute].handle != effect || !lt_effects.made[absolute].one_time ||
+		!(glow = lt_glow_slot(effect, 0, TRUE)))
+		return NULL;
+	glow->place[0] = lt_effects.made[absolute].place.x;
+	glow->place[1] = lt_effects.made[absolute].place.y;
+	glow->place[2] = lt_effects.made[absolute].place.z;
+	glow->definition = lt_effects.made[absolute].definition;
+	return glow;
+}
+
+/* a sprite of a glow: radiance (linear, as drawn), at point, its area */
+static void lt_glow_add(struct lt_glow *glow, real_point3d const *point, real r, real area, float radiance[3])
+{
+	int k;
+
+	for (k = 0; k < 3; k++)
+		glow->now_power[k] += LT_GLOW_EMISSION * radiance[k] * area / (2.0f * 3.14159265f);
+	glow->now_any = TRUE;
+	lt_visible_add(glow->spread, glow->place, point, r, radiance);
+}
+
+/* the effects' sprites this frame (their glows' sums) */
+static void lt_glows_effects(void)
+{
+	long handle, definition_index, object_index;
+	boolean going;
+	real_point3d position;
+
+	lt_glows.alive_count = lt_glows.effect_count = 0;
+	for (handle = effects_port_next(NONE, &definition_index, &object_index, &going, &position); handle != NONE;
+		handle = effects_port_next(handle, &definition_index, &object_index, &going, &position))
+	{
+		struct lt_glow *glow;
+
+		lt_glows.effect_count++;
+		if (!effects_port_one_time(handle))
+			continue;
+		/* (an effect on a moving object moves with it) */
+		if ((glow = lt_glow_slot(handle, 0, FALSE)) != NULL)
+		{
+			glow->place[0] = position.x;
+			glow->place[1] = position.y;
+			glow->place[2] = position.z;
+		}
+		lt_glows.alive_count++;
+	}
+	for (handle = particle_data ? data_next_index(particle_data, NONE) : NONE; handle != NONE;
+		handle = data_next_index(particle_data, handle))
+	{
+		struct lt_glow *glow;
+		float radiance[3];
+		real radius;
+
+		if (!(glow = lt_glow_effect(lt_particle_effect(handle))) ||
+			!lt_particle_light(handle, &position, &radius, radiance))
+			continue;
+		lt_glow_add(glow, &position, radius, 4.0f * radius * radius, radiance);
+	}
+	for (handle = particle_systems && system_particles ? data_next_index(particle_systems, NONE) : NONE; handle != NONE;
+		handle = data_next_index(particle_systems, handle))
+	{
+		struct lt_glow *glow = lt_glow_effect(lt_system_effect(handle));
+		struct particle_system_datum *system;
+		struct particle_system_definition *definition;
+		short type_index;
+
+		if (!glow)
+			continue;
+		system = particle_system_get(handle);
+		definition = particle_system_definition_get(system->definition_index);
+		for (type_index = 0; type_index < definition->types.count && type_index < MAXIMUM_PARTICLE_SYSTEM_TYPES_PER_SYSTEM;
+			type_index++)
+		{
+			struct particle_system_type const *type_definition =
+				TAG_BLOCK_GET_ELEMENT(&definition->types, type_index, struct particle_system_type);
+			struct particle_type const *type = &system->types[type_index];
+			short particle_index = (short)type->first_particle_index;
+
+			if (type->state_index == NONE || TEST_FLAG(type_definition->flags, _particle_system_type_disabled_bit))
+				continue;
+			for (; particle_index != NONE; particle_index = (short)ps_particle_get(particle_index)->next_particle_index)
+			{
+				struct ps_particle_datum const *particle = ps_particle_get(particle_index);
+				struct lt_system_draw draws[2];
+				int draw_count = lt_system_particle_draws(type_definition, type, particle, draws), draw;
+
+				for (draw = 0; draw < draw_count; draw++)
+				{
+					float radiance[3];
+					real half_width, half_height;
+
+					if (lt_system_glow(&draws[draw], radiance, &half_width, &half_height))
+						lt_glow_add(glow, &particle->position, (real)sqrt((double)half_width * half_height),
+							4.0f * half_width * half_height, radiance);
+				}
+			}
+		}
+	}
+}
+
+/* the contrails' ribbons this frame, in pieces (their glows' sums) */
+static void lt_glows_contrails(void)
+{
+	long contrail_index;
+
+	for (contrail_index = contrail_data && contrail_point_data ? data_next_index(contrail_data, NONE) : NONE;
+		contrail_index != NONE; contrail_index = data_next_index(contrail_data, contrail_index))
+	{
+		struct contrail_datum const *contrail = datum_get(contrail_data, contrail_index);
+		struct contrail_definition const *definition = contrail_definition_get(contrail->definition_index);
+		int blend = lt_glowing_blend(lt_contrail_blend(definition)), instance, pieces, pass;
+		real length = 0.0f, along = 0.0f;
+		unsigned int object = 0xffffffffu, owner = 0;
+		/* (one left by an object gone: a projectile's, as it may be) */
+		int projectile = TRUE;
+		float mean[3];
+
+		if (blend < 0 || !lt_sprite_mean(definition->bitmap.index, contrail->sequence_index,
+			(short)(-1 - contrail->frame_index), blend, mean))
+			continue;
+		if (contrail->object_index != NONE && object_try_and_get(contrail->object_index))
+		{
+			/* (a projectile that glows itself is lit by its own glow, lane D's
+			object glows: a needle's trail is its crystal's light) */
+			if (object_get(contrail->object_index)->object.type == _object_type_projectile &&
+				world_rt_object_glows(contrail->object_index))
+				continue;
+			projectile = object_get(contrail->object_index)->object.type == _object_type_projectile;
+			object = (unsigned int)contrail->object_index;
+			owner = (unsigned int)world_rt_owner(world_proxies_source_rays_object(contrail->object_index));
+		}
+		/* (pass 0 its length, pass 1 its quads into its pieces) */
+		for (pass = 0, pieces = 1; pass < 2; pass++)
+		{
+			if (pass == 1)
+			{
+				if (!(length > 0.0f))
+					break;
+				pieces = (int)ceilf(length / LT_GLOW_PIECE);
+				pieces = pieces < 1 ? 1 : pieces > LT_GLOW_PIECES ? LT_GLOW_PIECES : pieces;
+			}
+			for (instance = 0; instance < LT_CONTRAIL_INSTANCES; instance++)
+			{
+				long point_index = contrail->first_contrail_point_indices[instance];
+				short points = contrail->contrail_point_counts[instance], number = 0;
+				struct contrail_point_datum const *before = NULL;
+				real_argb_color before_colour;
+				real before_width = 0.0f;
+
+				for (; point_index != NONE; number++)
+				{
+					struct contrail_point_datum const *point = datum_get(contrail_point_data, point_index);
+					real_argb_color colour;
+					real width;
+
+					lt_contrail_point(contrail, definition, point, &colour, &width);
+					if ((number == 0 && !TEST_FLAG(definition->flags, LT_CONTRAIL_FIRST_POINT_UNFADED_BIT)) ||
+						(number == points - 1 && !TEST_FLAG(definition->flags, LT_CONTRAIL_LAST_POINT_UNFADED_BIT)))
+						colour.alpha = 0.0f;
+					if (before)
+					{
+						real_vector3d step;
+						real span;
+
+						vector_from_points3d(&before->position, &point->position, &step);
+						span = magnitude3d(&step);
+						if (pass == 0)
+							length += span;
+						else
+						{
+							float radiance[3];
+							int channel, piece = (int)((along + 0.5f * span) / length * (real)pieces);
+							struct lt_glow *glow;
+							real area = span * (before_width + width);
+							real_point3d middle;
+							double w;
+
+							piece = piece < 0 ? 0 : piece >= pieces ? pieces - 1 : piece;
+							for (channel = 0; channel < 3; channel++)
+								radiance[channel] = 0.5f * (lt_image_linear((&before_colour.rgb.red)[channel]) *
+									lt_image_linear(before_colour.alpha) + lt_image_linear((&colour.rgb.red)[channel]) *
+									lt_image_linear(colour.alpha)) * mean[channel];
+							w = (double)lt_light_luminance(radiance) * area;
+							if (w > 0.0 && (glow = lt_glow_slot(contrail_index, 1u + (unsigned int)piece, TRUE)) != NULL)
+							{
+								middle.x = 0.5f * (before->position.x + point->position.x);
+								middle.y = 0.5f * (before->position.y + point->position.y);
+								middle.z = 0.5f * (before->position.z + point->position.z);
+								for (channel = 0; channel < 3; channel++)
+									glow->now_power[channel] +=
+										LT_GLOW_EMISSION * radiance[channel] * area / (2.0f * 3.14159265f);
+								glow->middle[0] += w * middle.x;
+								glow->middle[1] += w * middle.y;
+								glow->middle[2] += w * middle.z;
+								glow->weight += w;
+								glow->now_any = TRUE;
+								glow->now_radius = 0.5f * length / (real)pieces;
+								glow->object = object;
+								glow->owner = owner;
+								glow->projectile |= projectile;
+								glow->definition = contrail->definition_index;
+							}
+							along += span;
+						}
+					}
+					before = point;
+					before_colour = colour;
+					before_width = width;
+					point_index = point->next_contrail_point_index;
+				}
+			}
+		}
+	}
+}
+
+/* the glows' lights after count records of the frame's list (lt.lights,
+room made for every one): the count after */
+static int lt_glows_append(int count, struct lt_input_light const *lights, long light_count)
+{
+	struct xgpu_stream_lt_light *records;
+	int maximum;
+	static int on = -1, log = -1;
+	double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
+	float dt = 0.0f, a;
+	int index, k, taken[2] = { 0, 0 }, *chosen, chosen_count = 0;
+	unsigned int sky = lt_lights_real_sky() ? XGPU_LT_LIGHT_REAL_SKY : 0u;
+
+	if (on < 0)
+	{
+		on = lt_switch("HALO_LT_GLOWS") != 0;
+		log = lt_switch("HALO_LT_GLOWS_LOG") > 0;
+	}
+	if (!on || !lt_glows_room(LT_GLOWS_FIRST))
+		return count;
+	/* (a new map, a jump back or far ahead of the clock: none kept) */
+	if (!lt_glows.started || seconds < lt_glows.seconds || seconds - lt_glows.seconds > 1.0)
+	{
+		lt_glows.top = 0;
+		lt_glows_index();
+		lt_glows.started = TRUE;
+		lt_glows.seconds = lt_glows.said = seconds;
+	}
+	else
+		dt = (float)(seconds - lt_glows.seconds);
+	/* (the sums once a moment of the clock: a second window's frame of the
+	same moment, or a paused game, takes the glows as they are) */
+	if (dt > 0.0f)
+	{
+		lt_glows.seconds = seconds;
+		lt_glows.lit_count = 0;
+		if (!lt_array_room(&lt_glows.lit, &lt_glows.lit_room, light_count, sizeof(lt_glows.lit[0])))
+			light_count = 0;
+		for (index = 0; index < light_count; index++)
+		{
+			long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
+
+			if (effect != NONE)
+				lt_glows.lit[lt_glows.lit_count++] = effect;
+		}
+		qsort(lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]), lt_long_order);
+		lt_glows_index();
+		for (index = 0; index < lt_glows.top; index++)
+		{
+			struct lt_glow *glow = &lt_glows.glows[index];
+
+			glow->now_any = FALSE;
+			glow->now_power[0] = glow->now_power[1] = glow->now_power[2] = 0.0f;
+			glow->spread[0] = glow->spread[1] = glow->weight = 0.0;
+			glow->middle[0] = glow->middle[1] = glow->middle[2] = 0.0;
+		}
+		lt_glows_effects();
+		lt_glows_contrails();
+		a = 1.0f - expf(-dt / LT_GLOW_SMOOTH);
+		for (index = 0; index < lt_glows.top; index++)
+		{
+			struct lt_glow *glow = &lt_glows.glows[index];
+			real radius = glow->now_radius;
+			float reach;
+
+			if (glow->handle == NONE)
+				continue;
+			if (glow->kind == 0 && glow->spread[0] > 0.0)
+				radius = (real)sqrt(glow->spread[1] / glow->spread[0]);
+			if (glow->kind != 0 && glow->weight > 0.0)
+			{
+				for (k = 0; k < 3; k++)
+					glow->place[k] = (float)(glow->middle[k] / glow->weight);
+			}
+			if (glow->now_any)
+				glow->radius = lt_glow_luminance(glow->power) > 0.0f ? glow->radius + (radius - glow->radius) * a : radius;
+			for (k = 0; k < 3; k++)
+				glow->power[k] += (glow->now_power[k] - glow->power[k]) * a;
+			/* (gone: its light under a hundredth of the least, nothing left) */
+			if (!glow->now_any && lt_glow_luminance(glow->power) < 0.01f * LT_GLOW_LEAST)
+			{
+				glow->handle = NONE;
+				continue;
+			}
+			/* (its reach the light it has now: a fading light reaches less, as
+			far as its light is LT_GLOW_LEAST; up to a quarter octave, so its
+			cells in lane D's grid are made again only as it crosses one) */
+			reach = sqrtf(lt_glow_luminance(glow->power) / LT_GLOW_LEAST);
+			reach = reach > 0.0f ? exp2f(ceilf(4.0f * log2f(reach)) / 4.0f) : 0.0f;
+			glow->range = reach > LT_GLOW_RANGE_MOST ? LT_GLOW_RANGE_MOST : reach;
+		}
+	}
+	/* (every one that lights: lane D's grid samples them as it does every
+	light, none left out by a count; a projectile's trail only past a
+	beam's light a world unit) */
+	chosen = lt_glows.chosen;
+	for (index = 0; index < lt_glows.top; index++)
+	{
+		struct lt_glow const *glow = &lt_glows.glows[index];
+		float p = glow->handle == NONE ? 0.0f : lt_glow_luminance(glow->power);
+
+		if (!(p > 0.0f) || !(glow->range > glow->radius) ||
+			(glow->kind != 0 && glow->projectile && !(p > LT_GLOW_BEAM_LEAST * 2.0f * glow->radius)))
+			continue;
+		taken[glow->kind != 0]++;
+		chosen[chosen_count++] = index;
+	}
+	if (!(records = lt_records_room(count + chosen_count)))
+		return count;
+	maximum = count + chosen_count;
+	for (index = 0; index < chosen_count && count < maximum; index++)
+	{
+		struct lt_glow const *glow = &lt_glows.glows[chosen[index]];
+		struct xgpu_stream_lt_light *out = &records[count++];
+		float p = lt_glow_luminance(glow->power);
+
+		memset(out, 0, sizeof(*out));
+		out->id[0] = (unsigned int)glow->handle;
+		out->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_EFFECT << 24) | glow->kind;
+		out->kind = XGPU_LT_LIGHT_POINT;
+		out->flags = XGPU_LT_LIGHT_GLOWING_EMITTER | sky | (glow->owner ? XGPU_LT_LIGHT_PROJECTILE : 0u);
+		out->object = glow->object;
+		out->owner = glow->owner;
+		out->gel_slot = out->gel_tag = -1;
+		for (k = 0; k < 3; k++)
+		{
+			out->position[k] = out->emitter[k] = glow->place[k];
+			out->power[k] = glow->power[k];
+		}
+		out->emitter_radius = glow->radius;
+		out->forward[2] = 1.0f;
+		out->up[1] = 1.0f;
+		out->left[0] = -1.0f;
+		out->range = glow->range;
+		out->cone_inner = out->cone_outer = -1.0f;
+		if (p > lt_glows.strongest)
+		{
+			lt_glows.strongest = p;
+			lt_glows.strongest_kind = (int)glow->kind;
+		}
+	}
+	lt_glows.sent += chosen_count;
+	if (log && seconds - lt_glows.said >= 1.0)
+	{
+		int kept = 0;
+
+		for (index = 0; index < lt_glows.top; index++)
+			kept += lt_glows.glows[index].handle != NONE;
+		platform_log("lt lights: glows: %d kept (%d effects, %d one-time, %d with lights of their own), %d effects and %d contrail pieces sent "
+			"now, %d this second; the strongest %.3g (%s)", kept, lt_glows.effect_count, lt_glows.alive_count, lt_glows.lit_count, taken[0], taken[1],
+			lt_glows.sent, (double)lt_glows.strongest,
+			lt_glows.strongest_kind ? "a contrail's" : "an effect's");
+		for (index = 0; index < chosen_count; index++)
+		{
+			struct lt_glow const *glow = &lt_glows.glows[chosen[index]];
+
+			platform_log("lt lights: glow %08lx/%u %s at %.2f %.2f %.2f power %.3g radius %.2f reach %.1f",
+				(unsigned long)glow->handle, glow->kind, glow->definition != NONE ? tag_get_name(glow->definition) : "?", (double)glow->place[0], (double)glow->place[1],
+				(double)glow->place[2], (double)lt_glow_luminance(glow->power), (double)glow->radius,
+				(double)glow->range);
+		}
+		lt_glows.said = seconds;
+		lt_glows.sent = 0;
+		lt_glows.strongest = 0.0f;
+	}
+	return count;
+}
+
 int lt_lights_object_glows(long object_index)
 {
 	long index;
@@ -1559,14 +2826,25 @@ static int lt_inputs_sent(void)
 static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsigned long long const *keys, long const *objects,
 	unsigned long const *owners, unsigned char const *baked, long game_count, long count)
 {
-	int written, window = render.window_index;
-	struct lt_inputs *in = &lt.inputs.head;
-	struct lt_input_light *in_lights = (struct lt_input_light *)(in + 1);
+	int written, total, window = render.window_index;
+	size_t bytes;
+	struct lt_inputs *in;
+	struct lt_input_light *in_lights;
 	struct lt_input_lamp *in_lamps;
 
 	lt_lights_announce(lt_lights_wanted());
 	if (!lt_lights_wanted())
 		return;
+	/* (room for the inputs of every light the frame has, and its lamps':
+	lt_lights_room) */
+	if (!lt.lamps_room)
+		lt.lamps_room = LT_INPUTS_LAMPS_FIRST;
+	bytes = sizeof(struct lt_inputs) + (size_t)count * sizeof(struct lt_input_light) +
+		(size_t)lt.lamps_room * sizeof(struct lt_input_lamp);
+	if (!lt_inputs_room(bytes))
+		return;
+	in = lt.inputs;
+	in_lights = (struct lt_input_light *)(in + 1);
 	/* (what the building reads of the game, then the list built from it
 	alone: lt_lights_build.c) */
 	memset(in, 0, sizeof(*in));
@@ -1574,24 +2852,54 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	in->window = window;
 	lt_gather_sky(in);
 	lt_gather_lights(in, in_lights, lights, keys, objects, owners, baked, game_count, count);
-	in_lamps = (struct lt_input_lamp *)(in_lights + in->light_count);
-	lt_gather_lamps(in, in_lamps);
-	lt_gather_particle_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST, in_lights);
-	lt_gather_system_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST);
-	lt_gather_contrail_lamps(in, in_lamps, LT_INPUTS_LAMPS_MOST);
+	/* (every lamp: where the room ran short of one (each gatherer's
+	steps are no more than LT_INPUTS_LAMPS_STEP), the room doubled and the
+	lamps taken again, the lights before them kept) */
+	for (;;)
+	{
+		in_lamps = (struct lt_input_lamp *)(in_lights + in->light_count);
+		lt_gather_lamps(in, in_lamps);
+		lt_gather_particle_lamps(in, in_lamps, lt.lamps_room, in_lights);
+		lt_gather_system_lamps(in, in_lamps, lt.lamps_room, in_lights);
+		lt_gather_contrail_lamps(in, in_lamps, lt.lamps_room);
+		if (in->lamps_in_world <= lt.lamps_room - LT_INPUTS_LAMPS_STEP &&
+			in->lamp_count <= lt.lamps_room - LT_INPUTS_LAMPS_STEP)
+			break;
+		bytes = sizeof(struct lt_inputs) + (size_t)in->light_count * sizeof(struct lt_input_light) +
+			(size_t)lt.lamps_room * 2 * sizeof(struct lt_input_lamp);
+		if (lt.lamps_room > (1L << 24) || !lt_inputs_room(bytes))
+			break;
+		lt.lamps_room *= 2;
+		in = lt.inputs;
+		in_lights = (struct lt_input_light *)(in + 1);
+	}
 	/* (the game's distance attenuation, the lights' falloff: d3d8_device.c's
 	reading of the globals' texture) */
 	in->has_falloff = halo_dynamic_lights_falloff(in->falloff, LT_INPUTS_FALLOFF);
 	lt_gather_default(in);
 	in->bytes = (unsigned int)(sizeof(*in) + in->light_count * sizeof(*in_lights) + in->lamp_count * sizeof(*in_lamps));
-	written = lt_lights_build_list(in, in_lights, lt.lights);
+	if (!lt_records_room(LT_LIGHTS_BUILD_MOST(in)))
+		return;
+	written = lt_lights_build_list(in, in_lights, lt.lights, LT_LIGHTS_BUILD_MOST(in));
 	lt.frame++;
 	if (lt_inputs_sent())
 		xgpu_backend_lt_inputs(in, in->bytes, window, lt.frame);
+	/* (whether the list is of the level as it starts: its first tick run,
+	which may place lights; lt2's bake waits for such a list) */
+	xgpu_backend_lt_level_started(game_time_get() >= 1);
 	/* (and this frame's share of the level's light sources' triangles, after
-	the lights: not in the dump) */
-	xgpu_backend_lt_lights(lt.lights, lt_lights_build_lamps(in, in_lamps, lt.lights, lt_emitters_append(lt.lights, written,
-		XGPU_STREAM_LT_LIGHTS_MAXIMUM), XGPU_STREAM_LT_LIGHTS_MAXIMUM), window, lt.frame);
+	the lights, and of the BSP's still lights, the glows and the object
+	lamps: not in the dump; the list's room made for each first, as much as
+	it may write) */
+	total = written;
+	if (lt_records_room(total + LT_EMITTERS_A_FRAME + 1))
+		total = lt_emitters_append(lt.lights, total, total + LT_EMITTERS_A_FRAME + 1);
+	if (lt_records_room(total + LT_STILL_A_FRAME + 1))
+		total = lt_still_append(in, lt.lights, total, total + LT_STILL_A_FRAME + 1);
+	total = lt_glows_append(total, in_lights, in->light_count);
+	if (lt_records_room(total + in->lamp_count))
+		total = lt_lights_build_lamps(in, in_lamps, lt.lights, total, total + in->lamp_count);
+	xgpu_backend_lt_lights(lt.lights, total, window, lt.frame);
 	lt_dump(written, window);
 }
 

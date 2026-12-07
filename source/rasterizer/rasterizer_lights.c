@@ -90,6 +90,7 @@ symbols in this file:
 #include "render.h"
 #include "render/render_cameras_internal.h" /* port: render_frustum_sphere_visible */
 #include "scenario/scenario.h"
+#include <stdlib.h> /* port: getenv (rasterizer_lights_port_window) */
 #include "tag_files/tag_groups.h"
 #include "rasterizer_widgets.h"
 #include "rasterizer.h"
@@ -416,6 +417,9 @@ static unsigned long lens_flare_test_frame = 0;
 /* the frame's flares' slots (NONE: none) and tests' numbers (0: none) */
 static short local_lens_flare_test_slots[MAXIMUM_LENS_FLARES_PER_FRAME];
 static unsigned long local_lens_flare_tests[MAXIMUM_LENS_FLARES_PER_FRAME];
+/* the part of the frame's flares' tests' pixels that they can count (1
+where untested: rasterizer_widget_port_occlusion_test_on_screen) */
+static real local_lens_flare_test_on_screen[MAXIMUM_LENS_FLARES_PER_FRAME];
 extern short global_screenshot_count;
 #ifdef HALO_VR
 /* port: the flares of the frame not tested, drawn as wholly visible (the VR
@@ -424,6 +428,9 @@ static boolean local_lens_flare_untested[MAXIMUM_LENS_FLARES_PER_FRAME];
 /* port/linux/game/vr_render.c's */
 boolean vr_render_eye_pass(void);
 #endif
+/* port: the part of the lens flares rasterizer_lens_flares_draw draws
+(rasterizer_lens_flares_port_draw: all of them, outside it) */
+static short lens_flares_port_part = RASTERIZER_LENS_FLARES_PORT_ALL;
 
 /* ---------- private code */
 
@@ -773,6 +780,73 @@ real rasterizer_lens_flare_port_brightness(
 	return PIN(brightness / brightest, 0.0f, 1.0f);
 }
 
+/* port: the color a lens flare draws in at a light's color and scale, as
+rasterizer_lens_flares_draw has it: a reflection of no tint in the light's
+color, a tinted one in its tint (at the light's strength, its brightest
+component), the reflections mixed by how bright each draws at the scale.
+The enhanced dynamic lights light a lens-flare-only light in it
+(object_lights.c): the Banshee's cockpit light is white in its tag, and its
+flare, tinted, draws purple (#1856) */
+void rasterizer_lens_flare_port_color(
+	long lens_flare_index,
+	real light_scale,
+	real_rgb_color *color)
+{
+	struct lens_flare_definition *definition;
+	real strength = MAX(color->red, MAX(color->green, color->blue));
+	real_rgb_color mixed = { 0.0f, 0.0f, 0.0f };
+	real total = 0.0f;
+	long reflection_index;
+
+	if (lens_flare_index == NONE)
+		return;
+	definition = lens_flare_definition_get(lens_flare_index);
+	light_scale = PIN(light_scale, 0.0f, 1.0f);
+	for (reflection_index = 0; reflection_index < definition->reflections.count; reflection_index++)
+	{
+		struct lens_flare_reflection const *reflection = TAG_BLOCK_GET_ELEMENT(
+			&definition->reflections,
+			reflection_index,
+			struct lens_flare_reflection);
+		real drawn = reflection->brightness_lower_bounds +
+			(reflection->brightness_upper_bounds - reflection->brightness_lower_bounds) * light_scale;
+		boolean tinted = reflection->tint_color.alpha != 0.0f || reflection->tint_color.red != 0.0f ||
+			reflection->tint_color.green != 0.0f || reflection->tint_color.blue != 0.0f;
+
+		if (!(drawn > 0.0f))
+			continue;
+		mixed.red += drawn * (tinted ? PIN(reflection->tint_color.red, 0.0f, 1.0f) * strength : color->red);
+		mixed.green += drawn * (tinted ? PIN(reflection->tint_color.green, 0.0f, 1.0f) * strength : color->green);
+		mixed.blue += drawn * (tinted ? PIN(reflection->tint_color.blue, 0.0f, 1.0f) * strength : color->blue);
+		total += drawn;
+	}
+	if (total > 0.0f)
+	{
+		color->red = mixed.red / total;
+		color->green = mixed.green / total;
+		color->blue = mixed.blue / total;
+	}
+}
+
+/* port: how much of a flare's light is seen, 0 to 1: its occlusion tests'
+result (which its reflections are drawn by, rasterizer_lens_flares_draw),
+of the part of its test that could be counted. A test drawn counts only
+its pixels on the screen, so a light at the screen's edge is as seen as
+the part of it on the screen is, not taken as half hidden */
+real rasterizer_lens_flare_port_visibility(
+	struct rasterizer_lens_flare_submit_parameters const *flare)
+{
+	long lens_flare_index = (long)(flare - local_lens_flare_parameters);
+	real visibility = *lens_flare_occlusion_test_results_get(
+		(struct rasterizer_lens_flare_submit_parameters *)flare)*(1.0f/255.0f);
+	real on_screen;
+
+	if (lens_flare_index < 0 || lens_flare_index >= local_lens_flare_count)
+		return visibility;
+	on_screen = local_lens_flare_test_on_screen[lens_flare_index];
+	return on_screen > 0.0f ? MIN(1.0f, visibility/on_screen) : 0.0f;
+}
+
 void rasterizer_lens_flare_submit(
 	struct rasterizer_lens_flare_submit_parameters const *parameters)
 {
@@ -829,6 +903,7 @@ void rasterizer_lens_flare_submit(
 				/* port: (no test yet: rasterizer_lens_flares_submit_occlusion_tests) */
 				local_lens_flare_test_slots[local_lens_flare_count-1]= NONE;
 				local_lens_flare_tests[local_lens_flare_count-1]= 0;
+				local_lens_flare_test_on_screen[local_lens_flare_count-1]= 1.0f;
 #ifdef HALO_VR
 				local_lens_flare_untested[local_lens_flare_count-1]= FALSE;
 #endif
@@ -1008,6 +1083,25 @@ void rasterizer_lights_begin(
 	return;
 }
 
+/* port: the window's room for lights: MAXIMUM_LIGHTS_PER_WINDOW, or fewer
+with HALO_LIGHTS_WINDOW=N (checking: classic draws N, and the ray-traced
+lighting, which is not held to the window, every light still:
+port/linux/game/dynamic_lights.c's dynamic_lights_beyond) */
+long rasterizer_lights_port_window(
+	void)
+{
+	static long window = -1;
+
+	if (window < 0)
+	{
+		char const *given = getenv("HALO_LIGHTS_WINDOW");
+
+		window = given && atol(given) > 0 && atol(given) < MAXIMUM_LIGHTS_PER_WINDOW ? atol(given) :
+			MAXIMUM_LIGHTS_PER_WINDOW;
+	}
+	return window;
+}
+
 long rasterizer_light_submit(
 	struct rasterizer_light_submit_parameters const *parameters)
 {
@@ -1047,7 +1141,7 @@ long rasterizer_light_submit(
 		return NONE;
 	}
 
-	if (rasterizer_lights.light_count<MAXIMUM_LIGHTS_PER_WINDOW)
+	if (rasterizer_lights.light_count<rasterizer_lights_port_window())
 	{
 		light_index= rasterizer_lights.light_count++;
 		rasterizer_lights.lights[light_index]= *parameters;
@@ -1259,6 +1353,7 @@ void rasterizer_lens_flares_submit_occlusion_tests(
 								occlusion_radius,
 								slot);
 						rasterizer_widget_port_occlusion_rays = FALSE;
+						local_lens_flare_test_on_screen[lens_flare_index] = rasterizer_widget_port_occlusion_test_on_screen;
 						if (d3d8_visibility_test_number() != test)
 							local_lens_flare_tests[lens_flare_index] = d3d8_visibility_test_number();
 						lens_flare_test_slot_tested(slot, local_lens_flare_tests[lens_flare_index],
@@ -1533,6 +1628,15 @@ void rasterizer_lens_flares_draw(
 										break;
 									}
 
+									/* port: drawn in its part alone
+									(rasterizer_lens_flares_port_draw) */
+									if (lens_flares_port_part != RASTERIZER_LENS_FLARES_PORT_ALL &&
+										(lens_flares_port_part == RASTERIZER_LENS_FLARES_PORT_VIEW) !=
+										(TEST_FLAG(reflection->flags, _lens_flare_reflection_zbuffer_bit) && first_person))
+									{
+										continue;
+									}
+
 									rasterizer_widget_set_tint_factor(tint_factor);
 									if (TEST_FLAG(reflection->flags, _lens_flare_reflection_zbuffer_bit) &&
 										(lens_flare_parameters->compressed_window_index & _lens_flare_first_person_weapon_flag))
@@ -1563,7 +1667,9 @@ void rasterizer_lens_flares_draw(
 		rasterizer_set_stencil_mode(RASTERIZER_STENCIL_MODE_NONE);
 		rasterizer_widget_end();
 
-		if (rasterizer_debug_options.lens_flare_sun_glow_enabled)
+		/* port: (the sun's glow, depth tested, in the view) */
+		if (rasterizer_debug_options.lens_flare_sun_glow_enabled &&
+			lens_flares_port_part != RASTERIZER_LENS_FLARES_PORT_OVER_VIEW)
 		{
 			for (lens_flare_index = 0; lens_flare_index < local_lens_flare_count; lens_flare_index++)
 			{
@@ -1584,6 +1690,29 @@ void rasterizer_lens_flares_draw(
 	}
 
 	rasterizer_profile_end(_rasterizer_profile_lens_flares);
+
+	return;
+}
+
+/* port: the lens flares in two parts (source/render/render.c). Their
+reflections are added light, which the Xbox added to its 8-bit frame, where
+they clipped to white over a bright surface (the white-hot core of b40's
+floor spotlights). The view is drawn in HDR and tone mapped now (display.hdr,
+the ray-traced lighting), so most of them are drawn over the tone mapped
+view, where they add and clip as the Xbox's did, at the display's white
+(xgpu_hdr.h's XGPU_HDR_FLARE: paper white on an SDR display, past it on an
+HDR one). They test no depth (their occlusion tests, in the view, say
+how much is seen), so they can be drawn there whatever the view's scale.
+The sun's glow, which tests the depth and blurs the view, and a first-person
+reflection that tests the depth (the weapon's stencil rejects it) stay in
+the view, before its tone map: RASTERIZER_LENS_FLARES_PORT_VIEW, then
+_OVER_VIEW */
+void rasterizer_lens_flares_port_draw(
+	short part)
+{
+	lens_flares_port_part = part;
+	rasterizer_lens_flares_draw();
+	lens_flares_port_part = RASTERIZER_LENS_FLARES_PORT_ALL;
 
 	return;
 }

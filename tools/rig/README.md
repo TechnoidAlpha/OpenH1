@@ -376,6 +376,12 @@ code), the reflections' scales (`lt2_reflect_measure`, `_scales`, `_cube_mean`, 
   (`@data/init.txt=…`); `@link/<path>=<target>` and `@copy/<path>=<source>` link or copy into it.
 - **exec** `<branch> -- <command>` runs a tree's own tool in its worktree, niced, inside a private network.
 - **fetch**, **clean** `[--older-than DAYS] [--builds]`, **status** (locks, disk, cache).
+- **The GPU pin.** `~/goat-rig/gpu` (written by install.sh) names the GPU every game and replay on the rig draws
+  with, as `HALO_GPU` (a part of its name): goat-rig run puts it in each game's settings, and every replay launched
+  over ssh (rt2_scorecard's remote_script: rt2_bench, its kept replays, lt2_reference, demo_to_recording; f8-moment)
+  exports it; a job's own `HALO_GPU` still wins. omarchy's is `8060S`, its integrated Radeon: stay OFF its RTX 3090
+  eGPU, which runs other work (a model server, ~23 GB) and is bosgame's passthrough card. The replay log's `vulkan:
+  GPU ... chosen` line says which one drew.
 
 Install or update the kit from a checkout: `tools/rig/install.sh omarchy` (or `5900x`). It needs no root. It
 pins ccache 4.14.2's static release, checked against its SHA-256.

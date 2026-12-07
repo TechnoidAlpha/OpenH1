@@ -46,6 +46,17 @@ void rasterizer_environment_port_gel_textures(
 	long gel_bitmap_group_index,
 	void const **gel,
 	void const **attenuation);
+/* port: (rasterizer_xbox_environment.c: a light's gel frame from its submit
+parameters, a light not submitted this frame's too; whether a light
+definition's gel turns: port/linux/game/lt_lights.c's still lights) */
+struct rasterizer_light_submit_parameters;
+boolean rasterizer_environment_port_gel_frame(
+	struct rasterizer_light_submit_parameters const *light,
+	union real_vector3d *forward,
+	union real_vector3d *up,
+	union real_vector3d *left);
+boolean rasterizer_environment_port_gel_turns(
+	void const *light_definition);
 void rasterizer_environment_specular_lights_begin(
 	void);
 void rasterizer_environment_fog_begin(

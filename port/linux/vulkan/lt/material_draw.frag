@@ -33,6 +33,9 @@ layout(set = 0, binding = 1, std140) uniform Draw
     vec4 fog_parameters;
     // (each stage's coordinates' scale, as the draws' pixel shaders take it: xgpu_spirv.c's U_TEXTURE_SCALE)
     layout(offset = 496) vec4 texture_scale[4];
+    // (the model lighting's constants, xgpu_backend.h's XGPU_MODEL_LIGHT_REGISTER: c[-82], then c[-79] to c[-69], as
+    // the game's rasterizer_set_model_lighting sets them for the draw's object: xgpu_spirv.c's model_lighting)
+    layout(offset = 656) vec4 model_lights[13];
     // (the draw's object: its owner slot, its reference, its instance among the ray-traced scene's, its cards:
     // xgpu_spirv.h's world_ao)
     layout(offset = 1488) vec4 world_ao;
@@ -178,6 +181,11 @@ vec4 klass;
 #define INPUT_PRESENT 0x400u
 #define INPUT_CARDS 0x800u
 #define GUIDES_ROUGHNESS_NONE 255u
+// (a model's draw: its material in the guides' third word's low bits, as lt/lt2_reflect.glsl's lt2_guide_material
+// reads it: the material plus 1 below GUIDES_MATERIAL_AUTHORED, its roughness its .orm.png's there, and the mark. A
+// model writes no bump variance there, which the structure's draws do)
+#define GUIDES_MATERIAL_MARK 0x8000u
+#define GUIDES_MATERIAL_AUTHORED 0x4000u
 #define GUIDES_MOTION_FLIP 0x80008000u
 #define GUIDES_MOTION_RANGE 0.25
 
@@ -302,6 +310,31 @@ vec3 model_mapped_normal(vec3 n, vec2 uv)
     return normalize(tangent * (scale * t.x) - binormal * (scale * t.y) + n * max(t.z, 0.001));
 }
 
+// a model's still light in Halo's gamma, classic's (rasterizer_xbox_vertex_shaders' model programs, whose oD0 the
+// combiners' v0 is: xgpu_spirv.c's model_lighting has them per pixel): the ambient, the lightmap's light along the
+// radiosity normal (its back lit by the translucency) and the light from below (the ground's colour), each from the
+// object's lighting (object_lights.c's build_distant_lights: the lightmap and the ground's diffuse texel under the
+// object, sampled at its points and eased), at the pixel's normal (the vertex's, at its length, as the program takes
+// it). Not its point lights: lane F draws each changing light at a model's pixel with the game's own model term
+// (lt/lt2_direct_classic.glsl) times its shadow ray, which classic leaves out, in Halo's gamma as classic's oD0 sums
+// it. Clamped as the program's output is
+// (and in a, the mark less the share of it that is not the lightmap's light along the radiosity normal: the ambient's
+// and the light from below, which lt2's light from every side scales, where the compose scales the directional term
+// by the light along it: lt/compose.frag)
+#define MODEL_STILL_MARK -2.0
+vec4 model_still_light()
+{
+    vec3 normal = world_normal.xyz;
+    vec3 n = normal * (world_normal.w * inversesqrt(max(dot(normal, normal), 1.0e-24)));
+    float facing = dot(n, -draw.model_lights[7].xyz);
+    vec3 around = draw.model_lights[11].xyz + max(dot(n, -draw.model_lights[9].xyz), 0.0) * draw.model_lights[10].xyz;
+    vec3 light = around + max(max(facing, -facing * draw.model_lights[0].z), 0.0) * draw.model_lights[8].xyz;
+    vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    float whole = dot(max(light, vec3(0.0)), luma);
+    float share = whole > 0.0 ? clamp(dot(max(around, vec3(0.0)), luma) / whole, 0.0, 1.0) : 1.0;
+    return vec4(clamp(light, 0.0, 1.0), MODEL_STILL_MARK - share);
+}
+
 // a model's draw (M2): its own textures at its own coordinates, its colours its uniforms' (models.c's constants)
 void main()
 {
@@ -341,6 +374,12 @@ void main()
         if ((flags & MATERIAL_FLAG_ORM_MAP) != 0u)
             roughness = texture(orm_map, uv).g;
         guides = guide_words(shaded, (flags & MATERIAL_FLAG_PER_PIXEL) != 0u, roughness, -1.0);
+        // (its material, the draw's own: the light pass's vis finds a moving object's instance as last drawn, and
+        // the first-person weapon's not at all, so its reflection's material comes from here: lt2_reflect_pixel.glsl)
+        if (index != 0u && index < GUIDES_MATERIAL_AUTHORED &&
+            (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
+            guides.z |= GUIDES_MATERIAL_MARK | index |
+                ((flags & MATERIAL_FLAG_ORM_MAP) != 0u ? GUIDES_MATERIAL_AUTHORED : 0u);
     }
     if (index == 0u)
         return;
@@ -355,35 +394,29 @@ void main()
     Material m = material_model_at(bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0), clamp(d1, 0.0, 1.0),
         draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb, draw.ps_final_c0, model_fog(),
         classic, fogged);
-    // (the specular albedo the record's v1, as a ray's hit has it (material_model), not the draw's: the draw's v1 is
-    // the record's by the object's reflection tint (object_lights.c: from the lightmap under the object and its
-    // ambient, a stand-in for the light the cube map would show), light the traced reflection already carries)
-    {
-        uint at = HIT_EVALS + (index - 1u) * 32u;
-        float f = reg(dot(interpolated_normal(), normalize(world_block.grid0.xyz - world_position)));
-        f = reg(f * f);
-        f = reg(f * f);
-        vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
-        vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
-        vec4 unlit, unused_fog;
-        m.specular = material_model_at(bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0),
-            clamp(mix(parallel, perpendicular, f), 0.0, 1.0), draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb,
-            draw.ps_c1[5].rgb, draw.ps_final_c0, model_fog(), unlit, unused_fog).specular;
-    }
+    // (the specular albedo the draw's own v1, classic's exactly: its vertex program's lerp(parallel, perpendicular,
+    // N.V) of the shader's tints and brightnesses by the object's reflection tint (object_lights.c's
+    // build_distant_lights: the ground's diffuse texel and the lightmap's under the object, averaged over its
+    // samples and eased) and its distance fade (reflection_fraction), rasterizer_xbox_models.c's constants. The
+    // reflection it multiplies is classic's cube term (the anchor, lt2_reflect_pixel.glsl), so the tint is classic's
+    // stand-in for the light no more than classic's own is)
     diffuse_albedo = vec4(m.diffuse, 1.0);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
     fog = fogged;
+    // (with lt2, a model's still light as classic lights it, in the fog's place, which lt2 reads not as fog: the
+    // compose's, lt/compose.frag, with lt2_final's share the other objects leave)
+    if ((flags & MATERIAL_FLAG_INPUTS) != 0u && index < GUIDES_MATERIAL_AUTHORED)
+        fog = model_still_light();
     check = classic;
     // (HALO_LT_MATERIAL_CHECK: the reflection's tint and strength a ray's hit derives from the record, material_model's
-    // v1, lerp(parallel, perpendicular, f) with f = (N.V)^4 by the eye's direction, against the draw's own v1 (its
-    // vertex program's): their largest channel's difference in the class's green, xgpu_vulkan_stream.c's report)
+    // v1, lerp(parallel, perpendicular, f) with f = N.V by the eye's direction, against the draw's own v1 (its
+    // vertex program's, which also holds the object's reflection tint and distance fade, a hit's not): their largest
+    // channel's difference in the class's green, xgpu_vulkan_stream.c's report)
     if ((flags & MATERIAL_FLAG_CUBE) != 0u)
     {
         uint at = HIT_EVALS + (index - 1u) * 32u;
         float f = reg(dot(interpolated_normal(), normalize(world_block.grid0.xyz - world_position)));
-        f = reg(f * f);
-        f = reg(f * f);
         vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
         vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
         vec4 apart = abs(clamp(mix(parallel, perpendicular, f), 0.0, 1.0) - clamp(d1, 0.0, 1.0));
@@ -464,7 +497,10 @@ void main()
             vec3 tint = reg(mix(eval_color(table.words[at + 27u]).rgb, eval_color(table.words[at + 26u]).rgb, f));
             // (the brightness not clamped alone: classic's stage 2 alpha is the light's brightness times it, clamped
             // as a product; the light's is lane F's, so the product's clamp is the colour's below)
-            vec3 x = clamp(tint * brightness * ((bits & (1u << 16)) != 0u ? 2.0 : 1.0), 0.0, 1.0) * m.mask;
+            // (by the framebuffer's alpha, which the specular lightmap pass blends by: the bump map's alpha times M,
+            // as the reflection's: lt/material.glsl)
+            vec3 x = clamp(tint * brightness * ((bits & (1u << 16)) != 0u ? 2.0 : 1.0), 0.0, 1.0) *
+                (m.mask * bump_texel.a);
             if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
                 x *= bump_texel.rgb;
             specular_pass = pow(clamp(x, 0.0, 1.0), vec3(2.2));

@@ -35,6 +35,9 @@ render-only.
 #include "game/game.h"
 #include "math/periodic_functions.h"
 #include "structures/structure_bsp_definitions.h"
+#include "physics/breakable_surfaces.h"
+#include "effects/particles.h"
+#include "effects/material_effect_definitions.h"
 #include "tag_files/tag_groups.h"
 #include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
@@ -51,6 +54,7 @@ render-only.
 #include "world_scene.h"
 #include "model_detail.h"
 #include "render/render.h"
+#include "render/render_sprite.h"
 #include "rasterizer/rasterizer_console_vars.h"
 #include "lt_light_colour.h"
 #include "../src/xgpu_coverage.h"
@@ -466,10 +470,15 @@ scale, where it has either); water, its base map's colour where its
 "base map color modulates background" flag is set (rasterizer_xbox_water.c:
 the frame times the base map, at the vertices' coordinates); a generic or
 chicago shader by its framebuffer blend on its first map (a 2D one):
-multiply, the frame times its colour; double multiply, twice that; alpha
-blend, the frame times 1 less its alpha. FALSE where it blocks nothing
-(the adding blends, subtract, min and max; plasma and meter; a cube first
-map, which a hit's 2D maps cannot read), so it is left out */
+multiply, the frame times its colour; double multiply, twice that. FALSE
+where it blocks nothing (the adding blends, subtract, min and max; plasma
+and meter; a cube first map, which a hit's 2D maps cannot read), so it is
+left out; and an alpha-blended sheet (b30's waves, a30's waterfalls and
+river top): a thin layer of foam or spray whose drawn alpha comes from
+maps that scroll, so 1 less its static first map's alpha laid a fixed,
+mottled shadow under the moving foam (#1834). Bungie's lightmap tool cast
+none from them either: its lightmaps under b30's waves have 0.99 of the
+light beside them, under a30's waterfalls 1.02 */
 static boolean material_transmission(struct shader const *shader, struct world_rt_source_material *material)
 {
 	struct tag_reference const *map = NULL;
@@ -525,9 +534,6 @@ static boolean material_transmission(struct shader const *shader, struct world_r
 			break;
 		case _world_rt_framebuffer_blend_double_multiply:
 			word = transmission_word(2.0f, 2.0f, 2.0f, WORLD_RT_TRANSMISSION_COLOUR);
-			break;
-		case _world_rt_framebuffer_blend_alpha_blend:
-			word = transmission_word(1.0f, 1.0f, 1.0f, WORLD_RT_TRANSMISSION_ALPHA);
 			break;
 		default:
 			return FALSE;
@@ -638,6 +644,16 @@ static unsigned long material_roughness(struct shader const *shader, float stren
 	return (unsigned long)code << WORLD_RT_MATERIAL_ROUGHNESS_SHIFT;
 }
 
+/* (shader_transparent_glass's reflection: its type, its colours head-on and
+at grazing view (real_argb_color, brightness first), its cube map's tag
+index: rasterizer_xbox_transparent_geometry.c's
+shader_transparent_glass_definition) */
+#define WORLD_RT_GLASS_REFLECTION_TYPE 0x8A
+#define WORLD_RT_GLASS_REFLECTION_DYNAMIC_MIRROR 2
+#define WORLD_RT_GLASS_REFLECTION_PERPENDICULAR 0x8C
+#define WORLD_RT_GLASS_REFLECTION_PARALLEL 0x9C
+#define WORLD_RT_GLASS_REFLECTION_MAP_INDEX (0xAC + 12)
+
 static void material_reflection(struct shader const *shader, struct world_rt_source_material *material)
 {
 	float perpendicular, parallel;
@@ -661,6 +677,29 @@ static void material_reflection(struct shader const *shader, struct world_rt_sou
 		parallel = shader_real(shader, WORLD_RT_MODEL_REFLECTION_PARALLEL) *
 			shader_luminance(shader, WORLD_RT_MODEL_REFLECTION_PARALLEL + 4);
 		material->flags |= WORLD_RT_MATERIAL_MASK_MULTIPURPOSE;
+	}
+	else if (shader->base.type == _world_rt_shader_type_transparent_glass)
+	{
+		/* (glass: its reflection pass's colours head-on and at grazing view,
+		each its brightness (alpha) times its colour's luminance, where the
+		game draws the pass: a reflection map, or the ray-traced lighting's
+		own mirror ray, and a brightness; lt2's traced glass reads them,
+		lt/lt2_glass.comp. A mirror's, roughness none) */
+		long reflection_map;
+
+		memcpy(&reflection_map, (char const *)shader + WORLD_RT_GLASS_REFLECTION_MAP_INDEX, sizeof(reflection_map));
+		perpendicular = shader_real(shader, WORLD_RT_GLASS_REFLECTION_PERPENDICULAR) *
+			shader_luminance(shader, WORLD_RT_GLASS_REFLECTION_PERPENDICULAR + 4);
+		parallel = shader_real(shader, WORLD_RT_GLASS_REFLECTION_PARALLEL) *
+			shader_luminance(shader, WORLD_RT_GLASS_REFLECTION_PARALLEL + 4);
+		if (reflection_map == NONE && shader_short(shader, WORLD_RT_GLASS_REFLECTION_TYPE) !=
+			WORLD_RT_GLASS_REFLECTION_DYNAMIC_MIRROR)
+			perpendicular = parallel = 0.0f;
+		material->flags |= reflection_byte(perpendicular) << WORLD_RT_MATERIAL_REFLECTION_PERPENDICULAR_SHIFT |
+			reflection_byte(parallel) << WORLD_RT_MATERIAL_REFLECTION_PARALLEL_SHIFT;
+		if (perpendicular > 0.0f || parallel > 0.0f)
+			material->flags |= 1ul << WORLD_RT_MATERIAL_ROUGHNESS_SHIFT;
+		return;
 	}
 	else
 		return;
@@ -881,23 +920,340 @@ long world_rt_source_structure(short bsp_index, float *triangles, long maximum)
 	return count;
 }
 
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced);
+enum { STRUCTURE_MESH_TRACED, STRUCTURE_MESH_ALL, STRUCTURE_MESH_LEFT_OUT };
+/* (structure_mesh's pane: every material but the breakable panes', the
+structure's own; every material, the panes' too) */
+#define STRUCTURE_MESH_NO_PANES (-2)
+#define STRUCTURE_MESH_EVERY (-1)
+
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int mode, short pane);
+
+/* a structure material's breakable pane: its breakable surface's index, one
+the game can break (NONE: none, or one past the breakable surfaces' flags,
+which breakable_surface_extant holds whole for good: the structure's own) */
+static short structure_material_pane(struct structure_bsp const *structure_bsp,
+	struct structure_material const *material)
+{
+	short pane = material->breakable_surface_index;
+
+	if (pane < 0 || pane >= structure_bsp->breakable_surfaces.count || pane >= MAXIMUM_BREAKABLE_SURFACES_PER_MAP)
+		return NONE;
+	return pane;
+}
 
 long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, TRUE);
+	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_TRACED, STRUCTURE_MESH_NO_PANES);
 }
 
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh)
 {
-	return structure_mesh(bsp_index, mesh, FALSE);
+	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_ALL, STRUCTURE_MESH_EVERY);
+}
+
+short world_rt_source_pane_count(short bsp_index)
+{
+	struct structure_bsp const *structure_bsp;
+
+	if (bsp_index < 0 || bsp_index != world_rt_source_bsp() || !(structure_bsp = global_structure_bsp_get()))
+		return 0;
+	return (short)MIN(structure_bsp->breakable_surfaces.count, MAXIMUM_BREAKABLE_SURFACES_PER_MAP);
+}
+
+long world_rt_source_pane_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh)
+{
+	return pane >= 0 ? structure_mesh(bsp_index, mesh, STRUCTURE_MESH_TRACED, pane) : 0;
+}
+
+int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3])
+{
+	struct structure_bsp const *structure_bsp;
+	struct structure_breakable_surface const *surface;
+
+	if (bsp_index < 0 || bsp_index != world_rt_source_bsp() || !(structure_bsp = global_structure_bsp_get()) ||
+		pane < 0 || pane >= structure_bsp->breakable_surfaces.count || !structure_bsp->breakable_surfaces.address)
+		return 0;
+	surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->breakable_surfaces, pane, struct structure_breakable_surface);
+	centre[0] = surface->centroid.x;
+	centre[1] = surface->centroid.y;
+	centre[2] = surface->centroid.z;
+	return 1;
+}
+
+/* a shard's mesh: Halo's sprite of it (build_sprite's quad: its corners at
+their offsets from the registration point in the plane z 0, facing +z, its
+coordinates the sprite's in its bitmap), of the pane's first traced
+material (the glass it is of: world_rt_source_structure_mesh's material,
+its tint and reflection) with the sprite its shape: its map the sprite's
+bitmap, clear where the texel's alpha is at most WORLD_RT_SHARD_CUTOFF
+(WORLD_RT_TRANSMISSION_SHAPE), the glass's tint colour elsewhere, seen from
+both sides, no lightmap (a shard flies off the page its pane had); its
+counts, then its data (0: none). The cutoff half the shards' alpha: b40's
+sprites (effects\particles\solid\bitmaps\glass breakable large, DXT3)
+are 0 around each piece and 0.2 over it, which the game blends by */
+#define WORLD_RT_SHARD_CUTOFF 0.1f
+
+long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_shard_sprite const *sprite,
+	struct world_rt_source_mesh *mesh)
+{
+	struct world_rt_source_mesh found;
+	long count, corner;
+	int filled = mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
+
+	memset(&found, 0, sizeof(found));
+	count = sprite && sprite->bitmap != NONE ? world_rt_source_pane_mesh(bsp_index, pane, &found) : 0;
+	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
+	if (count <= 0 || found.material_count <= 0)
+		return 0;
+	/* (the pane's materials described, the first taken) */
+	found.vertices = malloc(sizeof(*found.vertices) * (size_t)found.vertex_count);
+	found.triangles = malloc(sizeof(*found.triangles) * (size_t)found.triangle_count);
+	found.triangle_materials = malloc(sizeof(*found.triangle_materials) * (size_t)found.triangle_count);
+	found.materials = malloc(sizeof(*found.materials) * (size_t)found.material_count);
+	if (!found.vertices || !found.triangles || !found.triangle_materials || !found.materials ||
+		world_rt_source_pane_mesh(bsp_index, pane, &found) != count)
+	{
+		count = 0;
+	}
+	if (count > 0 && filled)
+	{
+		struct world_rt_source_material *material = &mesh->materials[0];
+		unsigned int tint = found.materials[0].transmission & ((1u << WORLD_RT_TRANSMISSION_MODE_SHIFT) - 1u);
+
+		*material = found.materials[0];
+		material->flags |= WORLD_RT_MATERIAL_TWO_SIDED;
+		material->maps[WORLD_RT_MAP_LIGHTMAP].bitmap = NONE;
+		material->maps[WORLD_RT_MAP_LIGHTMAP].index = NONE;
+		/* (its shape the sprite's alpha, its tint the glass's colour alone) */
+		material->maps[WORLD_RT_MAP_BASE].bitmap = sprite->bitmap;
+		material->maps[WORLD_RT_MAP_BASE].index = sprite->bitmap_index;
+		material->alpha_map = WORLD_RT_MAP_BASE;
+		material->alpha_scale[0] = material->alpha_scale[1] = 1.0f;
+		material->alpha_cutoff = WORLD_RT_SHARD_CUTOFF;
+		material->transmission = (found.materials[0].transmission ? tint : 0x7F7F7Fu) |
+			(unsigned int)WORLD_RT_TRANSMISSION_SHAPE << WORLD_RT_TRANSMISSION_MODE_SHIFT;
+		for (corner = 0; corner < 4; corner++)
+		{
+			struct world_rt_source_vertex *out = &mesh->vertices[corner];
+			/* (build_sprite's corner: its u and v, and their offsets from the
+			registration point) */
+			float u = (((corner >> 1) ^ corner) & 1) ? sprite->bounds[1] : sprite->bounds[0];
+			float v = (corner & 2) ? sprite->bounds[2] : sprite->bounds[3];
+
+			memset(out, 0, sizeof(*out));
+			out->position[0] = u - (sprite->bounds[0] + sprite->registration[0]);
+			out->position[1] = (sprite->registration[1] + sprite->bounds[2]) - v;
+			out->normal[2] = 1.0f;
+			out->tangent[0] = 1.0f;
+			out->binormal[1] = 1.0f;
+			out->uv[0] = u;
+			out->uv[1] = v;
+			out->weight = 1.0f;
+		}
+		mesh->triangles[0][0] = 0;
+		mesh->triangles[0][1] = 1;
+		mesh->triangles[0][2] = 2;
+		mesh->triangles[1][0] = 0;
+		mesh->triangles[1][1] = 2;
+		mesh->triangles[1][2] = 3;
+		mesh->triangle_materials[0] = mesh->triangle_materials[1] = 0;
+	}
+	if (count > 0)
+	{
+		mesh->vertex_count = 4;
+		mesh->triangle_count = 2;
+		/* (opaque where its pane's glass is, else past the opaque ones) */
+		mesh->opaque_count = found.opaque_count > 0 ? 2 : 0;
+		mesh->material_count = 1;
+	}
+	free(found.vertices);
+	free(found.triangles);
+	free(found.triangle_materials);
+	free(found.materials);
+	return count > 0 ? 2 : 0;
+}
+
+/* whether a particle definition is a breakable surface's shard: one of a
+game material's breakable surface particle effects' particles */
+static boolean shard_definition(long definition_index)
+{
+	struct game_globals *globals = scenario_get_game_globals();
+	long material, effect;
+
+	if (definition_index == NONE || !globals || !globals->materials.address)
+		return FALSE;
+	for (material = 0; material < globals->materials.count; material++)
+	{
+		struct material_definition const *definition = TAG_BLOCK_GET_ELEMENT(&globals->materials, material,
+			struct material_definition);
+
+		for (effect = 0; effect < definition->breakable_surface.particle_effects.count &&
+			definition->breakable_surface.particle_effects.address; effect++)
+		{
+			struct breakable_surface_particle_effect const *particle = TAG_BLOCK_GET_ELEMENT(
+				&definition->breakable_surface.particle_effects, effect, struct breakable_surface_particle_effect);
+
+			if (particle->particle.index == definition_index)
+				return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+int world_rt_source_shard_particle(long definition_index)
+{
+	return shard_definition(definition_index) ? 1 : 0;
+}
+
+real render_frustum_sphere_diameter_in_pixels(struct render_frustum const *frustum, real_point3d const *center,
+	real radius);
+
+/* (world_rt_source_shards) a shard particle's sprite and its corners'
+basis in the world, as build_sprite draws it (render_sprite.c: its basis by
+the definition's orientation in the view's space, then its spin, mirroring
+and size; render_particles.c: its size from its radius, at least the
+definition's least pixels, none under its cutoff): FALSE where the game
+draws none */
+static boolean shard_sprite(struct particle_definition const *definition, struct particle_datum const *particle,
+	long particle_index, struct world_rt_shard *shard)
+{
+	struct bitmap_group *group;
+	struct bitmap_group_sequence const *sequence;
+	struct bitmap_group_sprite const *sprite;
+	struct bitmap_data const *bitmap;
+	real_point3d origin;
+	real_vector3d direction, forward, left, world_forward, world_left;
+	real radius = particle_get_radius(particle_index), diameter, scale, c = 1.0f, s = 0.0f, mx, my;
+	int axis;
+
+	if (definition->bitmap.index == NONE || !(group = bitmap_group_get(definition->bitmap.index)) ||
+		particle->sequence_index < 0 || particle->sequence_index >= group->sequences.count)
+		return FALSE;
+	sequence = TAG_BLOCK_GET_ELEMENT(&group->sequences, particle->sequence_index, struct bitmap_group_sequence);
+	if (sequence->first_bitmap_index == NONE || particle->frame_index < 0 ||
+		particle->frame_index >= sequence->sprites.count)
+		return FALSE;
+	sprite = TAG_BLOCK_GET_ELEMENT(&sequence->sprites, particle->frame_index, struct bitmap_group_sprite);
+	if (sprite->bitmap_index == NONE || sprite->bitmap_index < 0 || sprite->bitmap_index >= group->bitmaps.count)
+		return FALSE;
+	bitmap = TAG_BLOCK_GET_ELEMENT(&group->bitmaps, sprite->bitmap_index, struct bitmap_data);
+	/* (its size: render_particles.c's) */
+	diameter = render_frustum_sphere_diameter_in_pixels(&render.frustum, &particle->position, radius);
+	if (!(diameter > definition->lod_cutoff))
+		return FALSE;
+	scale = (radius + radius) * definition->runtime_oo_width;
+	if (diameter < definition->minimum_pixels)
+		scale *= definition->minimum_pixels / diameter;
+	scale *= (real)bitmap->width * mod_bitmaps_size_scale(bitmap);
+	/* (its basis in the view's space: build_sprite_compute_basis') */
+	matrix4x3_transform_point(&render.frustum.world_to_view, &particle->position, &origin);
+	matrix4x3_transform_normal(&render.frustum.world_to_view, &particle->direction, &direction);
+	if (definition->sprite_orientation == _build_sprite_parallel)
+	{
+		forward = direction;
+		if (normalize3d(&forward) == 0.0f)
+			return FALSE;
+		cross_product3d((real_vector3d const *)&origin, &forward, &left);
+		normalize3d(&left);
+	}
+	else if (definition->sprite_orientation == _build_sprite_perpendicular)
+	{
+		real_vector3d reference, up;
+		real dot;
+
+		matrix4x3_transform_normal(&render.frustum.world_to_view, global_up3d, &reference);
+		dot = dot_product3d(&direction, &reference);
+		if (dot * dot > magnitude_squared3d(&direction) * 0.99f)
+			matrix4x3_transform_normal(&render.frustum.world_to_view, global_left3d, &reference);
+		cross_product3d(&direction, &reference, &forward);
+		if (normalize3d(&forward) == 0.0f)
+			return FALSE;
+		left = forward;
+		up = direction;
+		normalize3d(&up);
+		rotate_vector_about_axis(&left, &up, -1.0f, 0.0f);
+	}
+	else
+	{
+		set_real_vector3d(&forward, 1.0f, 0.0f, 0.0f);
+		set_real_vector3d(&left, 0.0f, 1.0f, 0.0f);
+	}
+	matrix4x3_transform_normal(&render.frustum.view_to_world, &forward, &world_forward);
+	matrix4x3_transform_normal(&render.frustum.view_to_world, &left, &world_left);
+	/* (its spin and mirroring: build_sprite's x, y of a corner's offsets) */
+	if (particle->rotation != 0.0f)
+	{
+		s = sine(particle->rotation);
+		c = cosine(particle->rotation);
+	}
+	mx = TEST_FLAG(particle->flags, _particle_datum_u_mirror_bit) ? -scale : scale;
+	my = TEST_FLAG(particle->flags, _particle_datum_v_mirror_bit) ? -scale : scale;
+	for (axis = 0; axis < 3; axis++)
+	{
+		real f = world_forward.n[axis], l = world_left.n[axis];
+
+		shard->axes[0][axis] = mx * c * f + my * s * l;
+		shard->axes[1][axis] = -mx * s * f + my * c * l;
+		shard->position[axis] = particle->position.n[axis];
+	}
+	shard->sprite.bitmap = definition->bitmap.index;
+	shard->sprite.bitmap_index = sprite->bitmap_index;
+	shard->sprite.bounds[0] = sprite->bounds.x0;
+	shard->sprite.bounds[1] = sprite->bounds.x1;
+	shard->sprite.bounds[2] = sprite->bounds.y0;
+	shard->sprite.bounds[3] = sprite->bounds.y1;
+	shard->sprite.registration[0] = sprite->registration_point.x;
+	shard->sprite.registration[1] = sprite->registration_point.y;
+	return TRUE;
+}
+
+long world_rt_source_shards(struct world_rt_shard *shards, long most)
+{
+	long particle_index, count = 0, last_definition = NONE;
+	boolean last_shard = FALSE;
+
+	if (!particle_data)
+		return 0;
+	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE && count < most;
+		particle_index = data_next_index(particle_data, particle_index))
+	{
+		struct particle_datum const *particle = particle_get(particle_index);
+
+		if (particle->object_index != NONE)
+			continue;
+		if (particle->definition_index != last_definition)
+		{
+			last_definition = particle->definition_index;
+			last_shard = shard_definition(last_definition);
+		}
+		if (!last_shard)
+			continue;
+		memset(&shards[count], 0, sizeof(shards[count]));
+		if (shard_sprite(particle_definition_get(particle->definition_index), particle, particle_index,
+			&shards[count]))
+			count++;
+	}
+	return count;
+}
+
+int world_rt_source_pane_whole(short pane)
+{
+	return breakable_surface_extant(pane) ? 1 : 0;
+}
+
+long world_rt_source_structure_glows(short bsp_index, struct world_rt_source_mesh *mesh)
+{
+	return structure_mesh(bsp_index, mesh, STRUCTURE_MESH_LEFT_OUT, STRUCTURE_MESH_EVERY);
 }
 
 /* (the structure's render surfaces: the opaque, then the alpha-tested, then
-the transparent; traced, the scene's, those that block nothing left out,
-else every one: lt_emitters.c's glowing surfaces) */
-static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, boolean traced)
+the transparent; traced, the scene's, those that block nothing left out;
+all, every one: lt_emitters.c's glowing surfaces; left out, only the
+transparent ones the scene leaves out, those that let all light through:
+world_rt.c's structure glows) */
+static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int mode, short pane)
 {
+	boolean traced = mode != STRUCTURE_MESH_ALL;
 	struct structure_bsp const *structure_bsp;
 	long vertex_size = rasterizer_geometry_get_vertex_size(_rasterizer_vertex_type_environment_compressed);
 	long lightmap_index;
@@ -937,8 +1293,17 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, b
 					material->compressed_vertex_data.size >= vertex_count * (vertex_size + 8) ?
 					vertices + vertex_count * vertex_size : NULL;
 
+				/* (a breakable pane's materials its own mesh's, which the scene
+				holds while the pane is whole, not the structure's) */
+				if (pane != STRUCTURE_MESH_EVERY &&
+					(pane == STRUCTURE_MESH_NO_PANES ? structure_material_pane(structure_bsp, material) != NONE :
+						structure_material_pane(structure_bsp, material) != pane))
+					continue;
 				if (left_out && surfaces == WORLD_RT_SURFACES_OPAQUE)
 					mesh->left_out += MAX(material->surface_count, 0);
+				/* (left out: those alone, once) */
+				if (mode == STRUCTURE_MESH_LEFT_OUT)
+					kind = left_out && surfaces == WORLD_RT_SURFACES_OPAQUE ? surfaces : -1;
 				/* (its compressed vertices there to read and its surfaces among
 				the BSP's: mod_lightmaps.c's material_readable) */
 				if (kind != surfaces || !vertices || vertex_count <= 0 ||
@@ -974,9 +1339,15 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, b
 						if (lightmap_vertices)
 						{
 							short const *uv = (short const *)(lightmap_vertices + vertex_index * 8 + 4);
+							unsigned int incident;
 
 							out->lightmap_uv[0] = uv[0];
 							out->lightmap_uv[1] = uv[1];
+							/* (its incident radiosity, the lightmap pass's
+							incident shading's: environment_lightmap_vertex_
+							compressed's first word) */
+							memcpy(&incident, lightmap_vertices + vertex_index * 8, sizeof(incident));
+							unpacked(incident, out->incident);
 						}
 						out->weight = 1.0f;
 					}
@@ -1392,7 +1763,9 @@ static short model_detail_key(struct model const *model, long definition, short 
 	return (short)(detail + offset);
 }
 
-short world_rt_source_detail(long definition, long object_index)
+/* (an object's detail drawn at pixels on the screen, its own
+permutations) */
+static short world_rt_detail_at(long definition, long object_index, real pixels)
 {
 	struct model const *model = definition_model(definition);
 	struct object_datum *object = object_index != NONE ? object_try_and_get(object_index) : NULL;
@@ -1400,14 +1773,26 @@ short world_rt_source_detail(long definition, long object_index)
 
 	if (!model || !model->regions.address || !model->geometries.address)
 		return 0;
-	/* (an object at its size on the screen; a view model at 0, as
-	first_person_weapons.c draws it) */
-	model_detail_drawn(model, object_index != NONE ? render_objects_port_level_of_detail_pixels(object_index) : 0.0f,
-		&level, &rules);
+	model_detail_drawn(model, pixels, &level, &rules);
 	/* (its permutations its own, as render_model draws it) */
 	if (object && object->definition_index == definition)
 		choice = world_rt_permutation_index(definition, model, object);
 	return model_detail_key(model, definition, (short)(level + _world_rt_model_detail_levels * rules), choice);
+}
+
+short world_rt_source_detail(long definition, long object_index)
+{
+	/* (an object at its size on the screen; a view model at 0, as
+	first_person_weapons.c draws it) */
+	return world_rt_detail_at(definition, object_index,
+		object_index != NONE ? render_objects_port_level_of_detail_pixels(object_index) : 0.0f);
+}
+
+short world_rt_source_detail_most(long definition, long object_index)
+{
+	/* (as drawn filling any screen: the most detailed level, the rules
+	of the closest view) */
+	return world_rt_detail_at(definition, object_index, 1.0e9f);
 }
 
 short world_rt_source_details(long definition, short *details, short maximum)
@@ -1704,10 +2089,30 @@ static struct
 	signed char still;
 } still_cache[STILL_SLOTS];
 
+static void placed_forget(void);
+
 void world_rt_source_still_forget(void)
 {
 	memset(still_cache, 0, sizeof(still_cache));
 	still_groups.scenario = NULL;
+	placed_forget();
+}
+
+void world_rt_source_still_check(void)
+{
+	static long last = -1;
+	long now = object_header_data && object_header_data->valid ?
+		(long)(unsigned short)object_header_data->next_identifier : -1;
+
+	/* (the objects' next handle gone back: the array emptied (its
+	identifiers seeded again, data_delete_all) or a game state read, its
+	next handles the same as some already answered for. a10's start gave a
+	crewman the handle an exhaust of BSP 7 had had: the placed answer kept
+	for the exhaust made the crewman placed, held by lt2's bake wherever a
+	frame first saw him, a still set unlike any before) */
+	if (last >= 0 && now >= 0 && now < last)
+		world_rt_source_still_forget();
+	last = now;
 }
 
 int world_rt_source_still(long object_index)
@@ -1754,6 +2159,145 @@ int world_rt_source_still(long object_index)
 		still_cache[slot].still = still ? 1 : -1;
 	}
 	return still;
+}
+
+/* the scenario's placements of the kinds the lightmaps were made with
+(scenery, machines, controls, light fixtures: struct scenario's blocks,
+their elements' sizes tag_schema_scenario.c's, as world_sdf.c's
+sdf_scenery_kinds), each one's definition and position, sorted by x: made
+the first time they are asked for in a scenario, let go of with the map */
+struct placed_entry
+{
+	long definition;
+	float position[3];
+};
+static struct
+{
+	void const *scenario;
+	struct placed_entry *entries;
+	long count;
+} placed;
+/* (world_rt_source_placed's answers, as world_rt_source_still's: 1 placed,
+-1 not, 0 not yet asked) */
+static struct
+{
+	long handle;
+	signed char placed;
+} placed_cache[STILL_SLOTS];
+
+static void placed_forget(void)
+{
+	free(placed.entries);
+	memset(&placed, 0, sizeof(placed));
+	memset(placed_cache, 0, sizeof(placed_cache));
+}
+
+static int placed_order(void const *a, void const *b)
+{
+	float x = ((struct placed_entry const *)a)->position[0], y = ((struct placed_entry const *)b)->position[0];
+
+	return x < y ? -1 : x > y;
+}
+
+static void placed_make(struct scenario *scenario)
+{
+	struct tag_block const *blocks[4], *palettes[4];
+	static long const sizes[4] = { 0x48, 0x40, 0x40, 0x58 };
+	long room = 0, index;
+	int kind;
+
+	free(placed.entries);
+	memset(&placed, 0, sizeof(placed));
+	placed.scenario = scenario;
+	blocks[0] = &scenario->scenery;
+	palettes[0] = &scenario->scenery_palette;
+	blocks[1] = &scenario->machines;
+	palettes[1] = &scenario->machine_palette;
+	blocks[2] = &scenario->controls;
+	palettes[2] = &scenario->control_palette;
+	blocks[3] = &scenario->light_fixtures;
+	palettes[3] = &scenario->light_fixtures_palette;
+	for (kind = 0; kind < 4; kind++)
+		room += blocks[kind]->address && blocks[kind]->count > 0 ? blocks[kind]->count : 0;
+	placed.entries = room ? malloc((size_t)room * sizeof(*placed.entries)) : NULL;
+	for (kind = 0; placed.entries && kind < 4; kind++)
+	{
+		for (index = 0; blocks[kind]->address && index < blocks[kind]->count; index++)
+		{
+			struct scenario_object_datum const *placement = (struct scenario_object_datum const *)
+				((char const *)blocks[kind]->address + index * sizes[kind]);
+			struct placed_entry *entry = &placed.entries[placed.count];
+
+			if (!palettes[kind]->address || placement->palette_entry_index < 0 ||
+				placement->palette_entry_index >= palettes[kind]->count)
+				continue;
+			entry->definition = TAG_BLOCK_GET_ELEMENT(palettes[kind], placement->palette_entry_index,
+				struct scenario_object_palette_entry)->reference.index;
+			if (entry->definition == NONE)
+				continue;
+			entry->position[0] = placement->position.x;
+			entry->position[1] = placement->position.y;
+			entry->position[2] = placement->position.z;
+			placed.count++;
+		}
+	}
+	if (placed.count > 1)
+		qsort(placed.entries, (size_t)placed.count, sizeof(*placed.entries), placed_order);
+}
+
+/* whether an object (scenery or a device on no other object) stands at one
+of the scenario's placements of its definition */
+static int placed_found(struct object_datum const *object)
+{
+	struct scenario *scenario = global_scenario_get();
+	long low = 0, high, index;
+
+	if (!scenario || object->object.parent_object_index != NONE || (object->object.type != _object_type_scenery &&
+		object->object.type != _object_type_machine && object->object.type != _object_type_control &&
+		object->object.type != _object_type_light_fixture))
+		return 0;
+	if (placed.scenario != scenario)
+		placed_make(scenario);
+	high = placed.count;
+	while (low < high)
+	{
+		long middle = (low + high) / 2;
+
+		if (placed.entries[middle].position[0] < object->object.position.x)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	for (index = low; index < placed.count && placed.entries[index].position[0] == object->object.position.x; index++)
+	{
+		if (placed.entries[index].definition == object->definition_index &&
+			placed.entries[index].position[1] == object->object.position.y &&
+			placed.entries[index].position[2] == object->object.position.z)
+			return 1;
+	}
+	return 0;
+}
+
+int world_rt_source_placed(long object_index)
+{
+	unsigned long slot = (unsigned long)object_index & 0xffffu;
+	struct object_datum const *object;
+	int found;
+
+	if (object_index == NONE)
+		return 0;
+	if (slot < STILL_SLOTS && placed_cache[slot].placed && placed_cache[slot].handle == object_index)
+		return placed_cache[slot].placed > 0;
+	object = (struct object_datum const *)object_try_and_get(object_index);
+	if (!object)
+		return 0;
+	found = placed_found(object);
+	if (slot < STILL_SLOTS)
+	{
+		placed_cache[slot].handle = object_index;
+		placed_cache[slot].placed = found ? 1 : -1;
+	}
+	return found;
 }
 
 void const *world_rt_source_cube_texture(struct world_rt_source_map const *map)
@@ -2118,8 +2662,26 @@ short rasterizer_transparent_glow(struct shader *shader, struct render_animation
 	struct pixel_shader_definition *program, long maps[4], unsigned long *map_flags, real transforms[4][2][4],
 	real *fade);
 
+static int source_glow(long shader_index, struct world_rt_source_shading const *shading, real game_time,
+	struct world_rt_glow *glow, struct world_rt_source_map maps[4]);
+
 int world_rt_source_glow(long shader_index, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
 	struct world_rt_source_map maps[4])
+{
+	return source_glow(shader_index, shading, (real)world_rt_source_game_time(), glow, maps);
+}
+
+/* (still: at game time 0; shading an object's functions and change
+colours, NULL the structure's, which its draw gives none of: no animation,
+so each stage's colour its own function's, its fade 1) */
+int world_rt_source_glow_still(long shader_index, struct world_rt_source_shading const *shading,
+	struct world_rt_glow *glow, struct world_rt_source_map maps[4])
+{
+	return source_glow(shader_index, shading, 0.0f, glow, maps);
+}
+
+static int source_glow(long shader_index, struct world_rt_source_shading const *shading, real game_time,
+	struct world_rt_glow *glow, struct world_rt_source_map maps[4])
 {
 	struct shader *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
@@ -2145,7 +2707,12 @@ int world_rt_source_glow(long shader_index, struct world_rt_source_shading const
 	}
 	animation.values = values;
 	animation.colors = colours;
-	map_count = rasterizer_transparent_glow(shader, &animation, (real)world_rt_source_game_time(), &program, bitmaps,
+	/* (no shading: drawn as the structure's draws are, with no animation, so
+	that a stage its object's function would drive takes its own function's
+	colour and a faded draw its whole light, not an object's of functions 0
+	and change colours white, which took the light of a fade-sourced glow
+	and the colour of a change-coloured one) */
+	map_count = rasterizer_transparent_glow(shader, shading ? &animation : NULL, game_time, &program, bitmaps,
 		&map_flags, transforms, &fade);
 	if (map_count <= 0 || map_count > 4)
 		return FALSE;
@@ -2644,19 +3211,53 @@ double world_rt_source_game_time(void)
 	return global_frame_parameters.game_time_sec;
 }
 
+/* a periodic function's mean over its period (the midpoints of
+WORLD_RT_STILL_SAMPLES equal parts: its table's lookups, the same on every
+machine) */
+#define WORLD_RT_STILL_SAMPLES 32
+static real world_rt_periodic_mean(short function)
+{
+	real sum = 0.0f;
+	long k;
+
+	for (k = 0; k < WORLD_RT_STILL_SAMPLES; k++)
+		sum += periodic_function_evaluate(function, ((real)k + 0.5f) / (real)WORLD_RT_STILL_SAMPLES);
+	return sum / (real)WORLD_RT_STILL_SAMPLES;
+}
+
+/* the self-illumination's colours at their animations' values (the lightmap
+pass's lerp from the off colour to the on), packed as the frame's */
+static void world_rt_illumination_colours(struct world_rt_eval_environment_self_illumination const *illumination,
+	real primary_value, real secondary_value, unsigned int *primary_out, unsigned int *secondary_out)
+{
+	real_rgb_color primary, secondary;
+
+	scale_vector3d((real_vector3d const *)&illumination->primary_off_color, 1.0f - primary_value,
+		(real_vector3d *)&primary);
+	scale_vector3d((real_vector3d const *)&illumination->secondary_off_color, 1.0f - secondary_value,
+		(real_vector3d *)&secondary);
+	point_from_line3d((real_point3d const *)&primary, (real_vector3d const *)&illumination->primary_on_color,
+		primary_value, (real_point3d *)&primary);
+	point_from_line3d((real_point3d const *)&secondary, (real_vector3d const *)&illumination->secondary_on_color,
+		secondary_value, (real_point3d *)&secondary);
+	*primary_out = world_rt_eval_rgb(&primary);
+	*secondary_out = world_rt_eval_rgb(&secondary);
+}
+
 int world_rt_source_material_frame(long shader_index, double game_time, struct world_rt_material_frame *frame)
 {
 	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
 	struct world_rt_eval_environment_self_illumination const *illumination;
 	real time = (real)game_time, primary_value, secondary_value, plasma_value;
-	real_rgb_color primary, secondary;
 	unsigned int index = frame->index;
 
 	memset(frame, 0, sizeof(*frame));
 	frame->index = index;
 	if (!shader || shader->base.type != _world_rt_shader_type_environment)
 		return 0;
+	/* (the still values given, none animating yet: WORLD_RT_FRAME_STILL) */
+	frame->pad[0] = WORLD_RT_FRAME_STILL;
 	/* (the base map's offset, as every environment pass has it) */
 	shader_environment_texture_animation_evaluate(shader, time, &frame->offset[0], &frame->offset[1]);
 	/* (the self-illumination's colours and plasma value, as the lightmap
@@ -2671,17 +3272,18 @@ int world_rt_source_material_frame(long shader_index, double game_time, struct w
 			(time + illumination->secondary_animation_phase) / illumination->secondary_animation_period);
 		plasma_value = periodic_function_evaluate(illumination->plasma_animation_function,
 			(time + illumination->plasma_animation_phase) / illumination->plasma_animation_period);
-		scale_vector3d((real_vector3d const *)&illumination->primary_off_color, 1.0f - primary_value,
-			(real_vector3d *)&primary);
-		scale_vector3d((real_vector3d const *)&illumination->secondary_off_color, 1.0f - secondary_value,
-			(real_vector3d *)&secondary);
-		point_from_line3d((real_point3d const *)&primary, (real_vector3d const *)&illumination->primary_on_color,
-			primary_value, (real_point3d *)&primary);
-		point_from_line3d((real_point3d const *)&secondary, (real_vector3d const *)&illumination->secondary_on_color,
-			secondary_value, (real_point3d *)&secondary);
-		frame->primary = world_rt_eval_rgb(&primary);
-		frame->secondary = world_rt_eval_rgb(&secondary);
+		world_rt_illumination_colours(illumination, primary_value, secondary_value, &frame->primary,
+			&frame->secondary);
 		frame->plasma = (unsigned int)((long)__builtin_rint((double)plasma_value * 255.0)) << 24;
+		/* (and as still: each animation at its mean over its period, the same
+		at every moment, for what the bake measures of a glow, lt/lt2_glow_measure.comp:
+		a glow measured at the moment its lightmap's pages came in gave a bake
+		of that moment's phase, a key that differed from load to load) */
+		world_rt_illumination_colours(illumination, world_rt_periodic_mean(illumination->primary_animation_function),
+			world_rt_periodic_mean(illumination->secondary_animation_function), &frame->pad[0], &frame->pad[1]);
+		frame->pad[0] |= WORLD_RT_FRAME_STILL;
+		frame->pad[1] |= (unsigned int)((long)__builtin_rint(
+			(double)world_rt_periodic_mean(illumination->plasma_animation_function) * 255.0) & 0xff) << 24;
 	}
 	return 1;
 }

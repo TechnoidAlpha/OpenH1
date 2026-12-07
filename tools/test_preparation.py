@@ -44,8 +44,10 @@ static uint64_t callback(void *context, const struct loading_presentation_frame 
     return interval;
 }
 ''' + functions + r'''
-/* the stream is played to its end: the picture waits only for its interval */
-static int loading_stream_waits(void) { return 0; }
+/* the stream is played to its end: the picture waits only for its interval
+(stream_waits: the guest waits for the render thread's work) */
+static int stream_waits;
+static int loading_stream_waits(void) { return stream_waits; }
 int main(void) {
     struct host_render_backend backend = {0, callback, 0, 0};
     uint64_t start;
@@ -87,6 +89,23 @@ int main(void) {
     clock_now += 100000000;
     host_render_stream_loading_service();
     assert(calls == start);
+    /* (the guest waiting on the stream: the picture deferred up to
+    LOADING_DEFERRED_MOST_NS after the last; not while the render thread
+    itself waits for the compilers) */
+    loading_set(&backend, 0);
+    interval = 16000000;
+    duration = 1000000;
+    loading_set(&backend, 1);
+    stream_waits = 1;
+    start = calls;
+    clock_now = loading.next;
+    host_render_stream_loading_service();
+    assert(calls == start);
+    host_render_stream_loading_service_waiting();
+    assert(calls == start + 1);
+    clock_now = loading.drawn + LOADING_DEFERRED_MOST_NS;
+    host_render_stream_loading_service();
+    assert(calls == start + 2);
     return 0;
 }
 '''
@@ -118,6 +137,8 @@ static void halo_loading_scene(void) { assert(scenes == epochs); scenes++; }
 static int menu_pictures_preparing(void) { return preparing; }
 /* (the speedrun state block's loading flag: speedrun_state.c) */
 static void speedrun_state_loading(void) {}
+/* (the ray-traced lighting's bake holding the loading screen: lt2_bake_hold.c; none here) */
+int lt2_bake_hold_deferring(void) { return 0; }
 static void halo_loading_fade_begin(void) { fades++; }
 static void xgpu_backend_loading_progress(float progress) { (void)progress; }
 static void xgpu_backend_loading(int phase) { if (phase == 1) epochs++; }
@@ -452,11 +473,20 @@ static void service(void)
     serviced++;
 }
 #define HOST_LOG_INFO 0
+#define HOST_LOG_WARN 1
 static void host_logf(int level, const char *format, ...)
 {
     (void)level; (void)format;
 }
 static void pipeline_compiler_thread_lower(void) {}
+static double seconds_now(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+/* (said of a pipeline made in play by its caller's distance from it: pipeline_made_in_play) */
+VkPipeline xgpu_vulkan_pipeline(const struct xgpu_vulkan_pipeline_description *description);
 ''' + code + r'''
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
     VkResult *result, double *elapsed)

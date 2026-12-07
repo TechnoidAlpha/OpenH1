@@ -89,6 +89,7 @@ symbols in this file:
 
 #include "rasterizer_xbox.h"
 #include "rasterizer/xbox/rasterizer_xbox_pixel_shader.h"
+#include "rasterizer/rasterizer_lights.h" /* port: rasterizer_lens_flare_port_visibility */
 
 /* ---------- constants */
 
@@ -203,6 +204,15 @@ void rasterizer_sun_glow_draw(
 	{
 		brightness = intensity;
 	}
+	/* port: with the ray-traced lighting, and by how much of the sun is
+	seen, its lens flare's occlusion test (rasterizer_lens_flare_port_visibility),
+	as the flare's own reflections are. The glow is masked to the sky it is
+	drawn over, but it was as bright with the sun half behind a wall's edge,
+	or nearly all of it, as in the open: a bright half disc on the sky beside
+	the edge, the sun shining through the wall (bloodgulch's base pillars).
+	Classic keeps the glow as the Xbox draws it */
+	if (lt_lights_pass_on())
+		brightness *= rasterizer_lens_flare_port_visibility(flare);
 
 	viewport_width = global_window_parameters.camera.viewport_bounds.x1 -
 		global_window_parameters.camera.viewport_bounds.x0;

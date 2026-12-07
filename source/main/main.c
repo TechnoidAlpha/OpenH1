@@ -2464,6 +2464,12 @@ static void main_skip_private(
 
 		game_time_set_speed(1.0f);
 		main_skipping = TRUE;
+		/* port: none of the skip's ticks while the loading screen holds for
+		the lighting's bake, whose clock is stopped (port/linux/game/lt2_bake_hold.c):
+		debug.skip_cinematics's skip of a cinematic that cannot be skipped
+		would play the level's first seconds under the screen */
+		if (lt2_bake_hold_seconds(1.0f / TICKS_PER_SECOND) <= 0.0f)
+			main_globals.skip_ticks = 0;
 		while (main_globals.skip_ticks-- > 0)
 			game_time_update(1.0f / TICKS_PER_SECOND);
 		main_skipping = FALSE;
@@ -3109,6 +3115,20 @@ and whether its time is the computer's (main_frame_lead_seconds); 0 none */
 static unsigned long long main_frame_read_microseconds;
 static boolean main_frame_time_real;
 
+/* port: the frames' own clock, the sum of every frame's time as it ran
+(main_globals.seconds_elapsed: debug.frame_time's, a movie's, a fixed
+step's, VR's or the computer's), in microseconds, which the render stream's
+FRAME_END carries (xgpu_stream_encode.c) for the ray-traced lighting's clock
+(xgpu_vulkan_lt2.c's lt2_seconds): its eye adapts by the time the frames
+show, a replay's as the game's, not by when the renderer drew them */
+static double main_frames_seconds;
+
+unsigned long long main_frames_clock_microseconds(
+	void)
+{
+	return (unsigned long long)(main_frames_seconds * 1.0e6);
+}
+
 static void main_update_time_unthrottled(
 	void)
 {
@@ -3176,6 +3196,7 @@ static void main_update_time_unthrottled(
 
 	main_globals.frame_start_milliseconds = system_milliseconds();
 	main_globals.seconds_elapsed = seconds_elapsed;
+	main_frames_seconds += (double)seconds_elapsed;
 	profile_seconds_elapsed(seconds_elapsed);
 	main_globals.rasterizer_initial_index =
 		rasterizer_globals.frame_and_vertical_blank_index;
@@ -3456,6 +3477,7 @@ static void main_update_time(
 	main_globals.frame_start_milliseconds = end_milliseconds;
 	main_globals.rasterizer_target_index = target_index;
 	main_globals.seconds_elapsed = seconds_elapsed;
+	main_frames_seconds += (double)seconds_elapsed;
 	profile_seconds_elapsed(seconds_elapsed);
 	main_globals.rasterizer_initial_index =
 		rasterizer_globals.frame_and_vertical_blank_index;
@@ -4812,7 +4834,10 @@ void main_loop(
 						if (!network_chat_typing())
 							debug_keys_update();
 						cheats_update();
-						player_control_update((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);
+						/* port: none of the frame's time while the loading screen holds for
+						the lighting's bake (port/linux/game/lt2_bake_hold.c) */
+						player_control_update(lt2_bake_hold_seconds((real)main_globals.halt_time_scale*
+							main_globals.seconds_elapsed));
 					}
 
 					connection = main_globals.connection;
@@ -4833,7 +4858,8 @@ void main_loop(
 						unsigned long long step_time;
 
 						profile_scope(main_game_time_update_section,
-							game_time_update((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);)
+							game_time_update(lt2_bake_hold_seconds((real)main_globals.halt_time_scale*
+								main_globals.seconds_elapsed));) /* port: (lt2_bake_hold.c) */
 						step_time = SDL_GetTicksNS() - step_began;
 
 						/* port: (a frame that ran a step, drawn or not: the step's
@@ -4853,6 +4879,10 @@ void main_loop(
 					if (halo_interpolation_enabled())
 						render_frame = main_globals.main_menu_scenario_loaded || main_globals.halt_time_scale;
 					render_frame &= !game_engine_running() || game_time_get()>=3;
+					/* port: every frame drawn while the loading screen holds for the
+					lighting's bake, with no tick (port/linux/game/lt2_bake_hold.c) */
+					if (lt2_bake_hold_active())
+						render_frame = TRUE;
 					/* port: while the menus' pictures are rendered, only the frames
 					kept (menu_pictures_render.c) */
 					if (menu_pictures_preparing())
@@ -4896,8 +4926,13 @@ void main_loop(
 					LATENCY_LOG(latency_log_frame_begin()); /* port: debug.latency_log */
 					main_game_render((double)main_globals.seconds_elapsed);
 					LATENCY_LOG(latency_log_frame_rendered()); /* port: debug.latency_log */
-					halo_loading_ready(); /* port: a picture with no player window has no enumeration handoff */
-					loading_game_frame = TRUE; /* port: preparation is complete for this picture */
+					/* port: the screen given back only once the lighting's bake needs no
+					hold (port/linux/game/lt2_bake_hold.c) */
+					if (!lt2_bake_hold_frame())
+					{
+						halo_loading_ready(); /* port: a picture with no player window has no enumeration handoff */
+						loading_game_frame = TRUE; /* port: preparation is complete for this picture */
+					}
 					render_interpolation_frame_end();
 					profile_render_end();
 				}

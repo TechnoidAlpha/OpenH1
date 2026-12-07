@@ -32,8 +32,11 @@
 //   albedo: it tops 1 on several maps (b30's blue 1.5, b40 2.1, blood gulch 2.0), as the air is also lit by the
 //   visible sky (a blue sky makes blue haze), which the tag's lights leave out; so nothing is clamped. Where the
 //   level is not lit live (no e0_sky) e0_sky is 1, the old reading.
-// - the blend is linear (the medium's light adds in linear), where Halo lerps in gamma: at partial coverage the haze
-//   is somewhat brighter than Halo's (at T = 0.5 of a mid grey, the linear mix shows lighter); kept, not tuned.
+// - the blend over the surfaces is linear, as light adds: T linear + S, S each fog's colour by its share of the
+//   point's coverage, times the light in the fog over the open air's (lt/compose.frag's fogged). Halo lerps in its
+//   framebuffer's gamma, the Xbox's limit, so a fog over a surface darker than it shows more of its light here than
+//   Halo's (Blood Gulch's aerial haze). The transparents, blended by the hardware into that gamma framebuffer, keep
+//   Halo's lerp, lit so (xgpu_spirv.c's lt_fog_register).
 // - not modelled, as Halo's medium is camera-relative: the medium's own shadow toward the lights, and light scattered
 //   more than once within it (the light it scatters is the scene's light: the suns', the lamps', the bounce's).
 
@@ -132,7 +135,7 @@ vec2 fog_shares(vec2 f, float e)
 // blended over the whole window as a layer at the eye). Its colour is a lit colour as the fog's (relative to the
 // sky's light, fog_step_scatter), its in-scattered light N times the ramp's, each step C (e0 there / e0_sky)
 // (R after - R before) (the old light pass's grid_fog_screen). It is in front of the fog, as Halo draws it over the
-// fogged picture: linear' = (1 - N R)(T linear + S) + N S_R.
+// fogged picture: linear' = (1 - N R)(T linear + S) + N R S_R / R.
 // the fog screen's share of its coverage before view distance z (screen: near, far, r, the colour; r 0 none)
 float fog_screen_ramp(vec4 screen, float z)
 {

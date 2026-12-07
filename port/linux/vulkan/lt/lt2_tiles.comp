@@ -138,6 +138,7 @@ void main()
             imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(0.0, 0.0, 0.0, 1.0));
             imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
             imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_DIRECT_CHANGING], pixel, vec4(0.0));
         }
         return;
     }
@@ -202,6 +203,7 @@ void main()
             imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(colour, 1.0));
             imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0));
             imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_DIRECT_CHANGING], pixel, vec4(0.0));
         }
         return;
     }
@@ -222,5 +224,6 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_DIRECT], pixel, vec4(lt2_direct_debug_shine() ? shine : vec3(0.0), 1.0));
         imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(0.0, 0.0, 0.0, 1.0));
         imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(shine, 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_DIRECT_CHANGING], pixel, vec4(0.0));
     }
 }

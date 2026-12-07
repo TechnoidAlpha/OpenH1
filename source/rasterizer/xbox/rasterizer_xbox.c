@@ -423,7 +423,8 @@ symbols in this file:
 #include "motion_vectors.h" /* port: port/linux/game/motion_vectors.c */
 #include "mods.h" /* port: port/linux/game/mod_bitmaps.c */
 int lt_lights_pass_on(void); /* port: port/linux/game/lt_lights.c (the ray-traced lighting on) */
-void xgpu_backend_fog(const float values[5][4]); /* port: port/linux/src/xgpu_stream_encode.c */
+float lt_fog_level_lit(void); /* port: port/linux/game/lt_fog_levels.c (the level's fog lit, 0 to 1) */
+void xgpu_backend_fog(const float values[5][4], float lit); /* port: port/linux/src/xgpu_stream_encode.c */
 
 /* ---------- constants */
 
@@ -1005,7 +1006,8 @@ back: what it is made into below is not given again as it was) */
 		D3DRS_FOGCOLOR,
 		real_rgb_color_to_pixel32(&global_window_parameters.fog.atmospheric_color));
 	/* port: with the ray-traced lighting, the window's fog as its draws
-	have it, for the light pass's medium (port/linux/vulkan/lt/fog.glsl) */
+	have it, for the light pass's medium (port/linux/vulkan/lt/fog.glsl),
+	and the share of it the pass lights on this level */
 	if (lt_lights_pass_on())
 	{
 		const struct render_fog *fog = &global_window_parameters.fog;
@@ -1017,7 +1019,7 @@ back: what it is made into below is not given again as it was) */
 			{ fog->atmospheric_color.red, fog->atmospheric_color.green, fog->atmospheric_color.blue, 0.0f },
 			{ fog->planar_color.red, fog->planar_color.green, fog->planar_color.blue, 0.0f } };
 
-		xgpu_backend_fog(values);
+		xgpu_backend_fog(values, lt_fog_level_lit());
 	}
 	return;
 }

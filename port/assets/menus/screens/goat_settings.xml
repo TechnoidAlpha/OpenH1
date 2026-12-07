@@ -6,42 +6,65 @@ tools/port_settings.py's GOAT_TABS), drawn as folders, a dot after a tab with a 
 in the table at the left, under their sections' headings, each on a plate (style="plate"), its label and its
 value (a choice's word, a slider's number, › for a row that opens a page; a slider and a choice of numbers
 drawn as a bar, notched at its default: kind="control"), a bar at the plate's left while it has a change
-waiting, dimmed where its page dims it; and in the panel the chosen row's label and help. Left and right step
+waiting, dimmed where its page dims it; and in the panel the chosen row's label, its default (a choice's or a
+slider's: goat.default) and help. Left and right step
 a choice or a slider, A steps a choice (a toggle flips) or opens the row's page, the changes kept as they are
 on that page; a click along a bar sets it there; X (RESET, a key alone) lets go of the chosen row's change;
 R3 (a key alone) or a click on the plate's pin mark pins the row or unpins it (display.menu_pins, written at
 once), PINNED, the first tab, listing the rows pinned, shown only while one is;
 Y (APPLY) writes the changes, B goes back and lets go of them (asking first while
-changes wait: screens/goat_leave.xml), View (CHANGES) shows them as rows (screens/goat_changes.xml). The rows and what each key does are
+changes wait: screens/goat_leave.xml), View (CHANGES) shows them as rows (screens/goat_changes.xml). The band counts
+the changes that apply at restart; once APPLY saved one, RESTART NOW (RT) starts the game again. PIN is offered
+only for a row that can be pinned; Y with nothing waiting does nothing, held by a key-only APPLY. The rows and what each key does are
 menu_functions.c's goat_settings.inc (the row source goat.rows, the goat.* bindings, the goat actions).
 The keyboard (keys="extended"): Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Up and Down and Ctrl+1 to 9 pick the
 tabs (9 the last); Tab and Shift+Tab move to the next or previous heading's rows; Page Up and Down move a
-page of rows; Home and End go to the first and last rows. -->
-<screen name="goat_settings" background="tall" keys="extended">
-	<header title="SETTINGS" detail="{goat.pending}"/>
-	<tabs current="goat.tab" style="folder" marked="goat.tab_edited">
+page of rows; Home and End go to the first and last rows.
+Search (the band's field at its right, LT, Ctrl+F; a touchscreen's at the top's right): what is typed finds rows
+across every tab, listed under their tabs' names (goat.search, goat_settings.inc's goat_search_list); a tab or B
+clears it.
+Custom Edition's look (docs/menu_screens.md): its frame drawn as vectors at the tall layout's own lines, the
+screen's whole height (band="40", the footer's line the tall layout's: CE's 640x480 lines at 70 and 409 cut 64
+units off the rows), SETTINGS with CE's glow and in line with the rows' labels (glow, indent), the changes waiting a link to
+CHANGES (detail-do); the tabs' keys CE's arrows (keys); no plate behind the resting rows, the focused row a plasma
+tab running into the panel as one shape (rest, fill, join), the labels under each heading indented (indent); the
+values between CE's small arrows, a page's and a change's marks in their place (arrows); the panel a plasma plate
+and its text CE's size (style, fill, scale); restart badges as CE's capsules (badge); the buttons in CE's frames,
+all on the right as APPLY and BACK, with no SELECT (style="frame", side), View's CHANGES a key alone (the
+band's link shows it); the values' column as wide as CE's, its arrows from its left. -->
+<screen name="goat_settings" background="tall" keys="extended" band="40">
+	<header title="SETTINGS" detail="{goat.pending}" detail-do="goat changes" glow="ce" indent="48"/>
+	<search value="goat.search" label="SEARCH"/>
+	<tabs current="goat.tab" style="folder" marked="goat.tab_edited" keys="parts/arrow_sm">
 		<tab id="pinned" label="PINNED" if="goat.pins" do="goat tab pinned"/>
 		<tab id="display" label="DISPLAY" do="goat tab display"/>
 		<tab id="graphics" label="GRAPHICS" do="goat tab graphics"/>
 		<tab id="audio" label="AUDIO" do="goat tab audio"/>
 		<tab id="controls" label="CONTROLS" do="goat tab controls"/>
 		<tab id="gameplay" label="GAMEPLAY" do="goat tab gameplay"/>
+		<tab id="access" label="ACCESS" do="goat tab access"/>
 		<tab id="system" label="SYSTEM" do="goat tab system"/>
+		<tab id="vr" label="VR" if="goat.vr" do="goat tab vr"/>
+		<tab id="help" label="HELP" do="goat tab help"/>
 	</tabs>
-	<table source="goat.rows" style="plate" pin="goat pin" do="goat row" left="goat left" right="goat right" empty="{goat.empty}">
-		<column id="label" label="SETTING" kind="strong" width="236" grow="70" title-width="96" touch="12 7 220 0 70"/>
-		<column id="value" label="VALUE" kind="control" do="goat pick" width="150" grow="74" align="right" touch="236 7 150 70 74"/>
+	<table source="goat.rows" style="plate" scroll="pixel" badge="capsule" rest="none" fill="plasma" join="panel" indent="31" pin="goat pin" do="goat row" left="goat left" right="goat right" empty="{goat.empty}" wheel="goat.menu.wheel">
+		<column id="label" label="SETTING" kind="strong" width="200" grow="72" title-width="96" touch="12 7 200 0 72"/>
+		<column id="value" label="VALUE" kind="control" arrows="parts/arrow_sm" do="goat pick" width="160" gap="16" grow="72" align="right" touch="212 7 140 72 72"/>
 	</table>
-	<panel>
+	<panel style="plate" fill="plasma" scale="0.875">
 		<heading text="{goat.title}" lines="2"/>
-		<text text="{goat.help}" lines="8" touch-lines="4"/>
+		<text text="{goat.default}" lines="1"/>
+		<text text="{goat.help}" lines="10" touch-lines="5"/>
+		<text text="{goat.pin_note}" lines="2" if="goat.can_pin" when="computer"/>
 	</panel>
-	<buttons>
-		<button key="back" label="BACK" do="goat cancel"/>
-		<button key="view" label="CHANGES" if="goat.changed" do="goat changes"/>
+	<buttons style="frame">
 		<button key="x" label="RESET" if="goat.edited" do="goat reset" key-only="true"/>
-		<button key="r3" label="PIN" do="goat pin" key-only="true"/>
+		<button key="r3" label="PIN" if="goat.can_pin" do="goat pin" key-only="true"/>
+		<button key="lt" label="SEARCH" side="right" do="search next" key-only="true"/>
+		<button key="rt" label="RESTART NOW" side="right" if="goat.can_restart" do="goat restart" when="computer"/>
 		<button key="y" label="APPLY" side="right" if="goat.changed" do="goat apply"/>
-		<button key="accept" label="SELECT" side="right"/>
+		<button key="y" label="APPLY" side="right" do="goat apply" key-only="true"/>
+		<button key="view" label="CHANGES" side="right" if="goat.changed" do="goat changes" key-only="true"/>
+		<button key="back" label="BACK" side="right" do="goat cancel"/>
 	</buttons>
 </screen>

@@ -160,6 +160,22 @@ boolean menu_screen_widget_steps(struct widget_instance *widget, short vertical)
 the rows of a table of scroll="pixel", its view scrolled, its focus as it
 was (TRUE: taken) */
 boolean menu_screen_wheel(struct widget_instance *screen, long notches, short x, short y);
+/* whether the pointer giving the widget the focus leaves who moved the focus
+last as it was (ui_widget.c's ui_mouse_give_focus): a tall screen's
+<header detail-do> link, which the d-pad's cue keeps */
+boolean menu_screen_pointer_keeps_cue(struct widget_instance *widget);
+/* a click on nothing at a place on a screen (ui_widget.c): outside a list
+pop-up's box, which B then closes (TRUE: so) */
+boolean menu_screen_click_outside(struct widget_instance *screen, short x, short y);
+/* whether a read of the pointer at a place (ui_widget.c) is to give no
+focus on a screen with a table of scroll="pixel": a screen come on top
+until the pointer moved 4 units, and while the keys moved the focus last
+a move under 4 units from where it rested (TRUE: no hover) */
+boolean menu_screen_pointer_rests(struct widget_instance *screen, short x, short y, boolean moved);
+/* whether a place on a screen is over the rows of a table of scroll="pixel"
+(ui_widget.c's hover): they sound the row the pointer enters themselves, so
+the engine's hover sounds none there */
+boolean menu_screen_rows_sound_hover(struct widget_instance *screen, short x, short y);
 /* B or Back on the screen: its back action run (TRUE), else FALSE for the
 engine to take the event */
 boolean menu_screen_back(struct widget_instance *screen, struct event_record *event, boolean *deleted);
@@ -177,6 +193,10 @@ drawn in (what its widget's own size shows of it), not cut to it: the
 original picture in a tall panel's <spartan> line, smaller than the
 picture */
 boolean menu_screen_picture_stretched(struct widget_instance const *widget);
+/* whether a hand-written screen's widget draws no picture of its own: the
+widget a <dialog> is made in, whose box the dialog draws itself (Quit's, the
+PC version's quit_screen and its alert box) */
+boolean menu_screen_picture_hidden(struct widget_instance const *widget);
 /* the screen a pause menu opens as (name: the map's pause screen's tag):
 under the menu engine, the hand-written pause menu that takes its place,
 else name */

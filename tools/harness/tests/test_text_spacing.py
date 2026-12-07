@@ -55,6 +55,8 @@ def generated(fault=None):
     enum = re.search(r"^enum\n\{\n\tMAXIMUM_PORT_RUN_CHARACTERS = \d+,\n\};", draw, re.M).group(0)
     code = "\n\n".join([
         enum,
+        # (the run break's lit-words character, U+E000)
+        re.search(r"^#define DRAW_STRING_PORT_LIT .*$", draw, re.M).group(0),
         static_struct(draw, "draw_string_port_line"),
         function(draw, "draw_string_port_line_begin"),
         function(draw, "draw_string_port_run_break"),

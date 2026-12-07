@@ -8,9 +8,13 @@ keys, source/interface/virtual_keyboard.c; the keyboard's panels shaded
 from one colour at the top to another at the bottom), a picture with its corners cut
 round (a menu bitmap's radius: the campaign's mission pictures,
 source/interface/ui_widget.c), a text field's caret (a bar about the
-capitals, source/interface/ui_widget.c), and a band shaded from one colour
+capitals, source/interface/ui_widget.c), a band shaded from one colour
 at its top to another at its bottom (the name keyboard's backdrop, as the
-menus' bitmaps\gradient has it). Each is drawn as quadrilaterals of the
+menus' bitmaps\gradient has it), a triangle, a control cell's revert
+mark (an open-loop arrow: menu_table_cell's opens) and a table's pin mark
+(a map pin); a shape whose outline is
+one closed path (menu_shape_path.h) is drawn from that path alone, its fill,
+edge and blended rim sharing its corners. Each is drawn as quadrilaterals of the
 maps' white texture (the game globals' default textures), or of the
 picture's, their corners in the display's pixels, so that it is as sharp
 at any resolution as the high-res text drawn with it.
@@ -19,13 +23,16 @@ Only what this machine draws: nothing is sent.
 */
 
 #include "cseries.h"
+#include "cseries/cseries_windows.h"
 #include "bitmaps/bitmaps.h"
 #include "bitmaps/bitmap_group.h"
 #include "game/game_globals.h"
+#include "interface/interface.h"
 #include "rasterizer/rasterizer.h"
 #include "scenario/scenario.h"
 
 #include "menu_shape_band.h"
+#include "menu_shape_path.h"
 
 #include <math.h>
 
@@ -47,9 +54,18 @@ void menu_shape_rounded_picture(struct bitmap_data *bitmap, real x0, real y0, re
 	real u1, real v1, real radius, pixel32 color);
 void menu_shape_band(real x0, real y0, real x1, real y1, pixel32 top, pixel32 bottom);
 void menu_shape_caret(real x, real y0, real y1, real width, pixel32 color);
+void menu_shape_triangle(real x0, real y0, real x1, real y1, real x2, real y2, pixel32 color);
+void menu_shape_bar_fill(real x0, real y0, real x1, real y1, real radius, real end_radius, pixel32 fill);
+void menu_shape_revert(real cx, real cy, real radius, real line, pixel32 color);
+void menu_shape_pin(real cx, real cy, real radius, real line, pixel32 fill, pixel32 color);
 void menu_shape_folder(real x0, real y0, real x1, real y1, real left, real right, real radius, real edge, pixel32 fill,
 	pixel32 color);
 real menu_shape_pixels(void);
+void menu_shape_plasma_set(boolean on);
+boolean menu_shape_tab_panel(real tab_x0, real tab_y0, real tab_y1, real x0, real y0, real x1, real y1,
+	real tab_radius, real panel_radius, real edge, pixel32 fill, pixel32 color, boolean draw);
+void menu_shape_glow(real x0, real y0, real x1, real y1, pixel32 color, real const *outset, real const *alpha,
+	short count);
 
 /* ---------- constants */
 
@@ -62,6 +78,10 @@ centres, rasterizer_xbox_dynavobgeom.c) */
 /* the band a menu_shape_rounded_box_band's quadrilaterals are cut to and
 faded in by, in the display's pixels, while it draws (NULL otherwise) */
 static struct menu_shape_band const *menu_shape_band_now = NULL;
+
+/* whether a rounded box's fill drawn now has the menus' plasma over it
+(menu_shape_plasma_set) */
+static boolean menu_shape_plasma_now = FALSE;
 
 /* ---------- private code */
 
@@ -89,7 +109,80 @@ struct menu_shape_texture
 	real x0, y0, x1, y1;
 	real u0, v0, u1, v1;
 	pixel32 top, bottom;
+	/* (the menus' plasma over it: menu_shape_plasma) */
+	boolean plasma;
 };
+
+/* the plasma's two maps' offsets at a time in milliseconds (x and y of the
+first, then of the second), as the engine's focused list item has them
+(source/interface/ui_widget.c, draw_bitmap_columns_in_rect: each drifting at
+its own pace, wrapped every 311 and 201 of the screen's pixels) */
+static void menu_shape_plasma_offsets(long time, real offsets[4])
+{
+	static real const paces[4] = { 0.03215434f, 0.026795285f, 0.035536603f, 0.031094525f };
+	short index;
+
+	for (index = 0; index < 4; index++)
+	{
+		real wrapped = (real)fmod(paces[index] * 0.001f * time, 1.0);
+
+		offsets[index] = index < 2 ? wrapped * 311.0f : -wrapped * 201.0f;
+	}
+}
+
+/* whether a fill is drawn with the plasma: asked for, and the interface's
+third map there (map_index NONE or no bitmaps in it: a flat fill) */
+static boolean menu_shape_plasma_ready(boolean plasma, long map_index, long bitmaps)
+{
+	return plasma && map_index != NONE && bitmaps > 0;
+}
+
+/* a draw's parameters given the menus' plasma over the fill's texture (under),
+as the engine gives a focused list item's (draw_bitmap_columns_in_rect: the
+interface's third map twice, wrapped and anchored to the screen, drifting,
+blended by their least; a lift of 0.05 at most); left as they were, a flat
+fill, where the map is missing. The map is the player's own */
+static void menu_shape_plasma(struct rasterizer_dynamic_screen_geometry_parameters *parameters,
+	struct bitmap_data *under)
+{
+	static real_rgb_color const tint = { 0.9f, 0.9f, 0.9f };
+	static real const fade = 0.9f;
+	static real_point2d offsets[2];
+	long map_index = interface_get_tag_index(_interface_bitmap_iface_map3);
+	struct bitmap_group *group = map_index == NONE ? NULL : bitmap_group_get(map_index);
+	unsigned long fixed_time;
+	real drift[4];
+	short index;
+
+	if (!menu_shape_plasma_ready(TRUE, map_index, group ? group->bitmaps.count : 0))
+		return;
+	/* (the frames' time where it is fixed, as the engine's: two runs draw
+	the plasma alike) */
+	menu_shape_plasma_offsets(frames_clock(&fixed_time) ? (long)fixed_time : (long)system_milliseconds(), drift);
+	for (index = 0; index < 2; index++)
+	{
+		offsets[index].x = drift[index * 2];
+		offsets[index].y = drift[index * 2 + 1];
+		parameters->map[index] = TAG_BLOCK_GET_ELEMENT(&group->bitmaps, 0, struct bitmap_data);
+		parameters->map_scale[index].i = parameters->map_scale[index].j = 1.0f;
+		parameters->map_wrapped[index] = TRUE;
+		parameters->map_anchor_screen[index] = TRUE;
+		parameters->map_texture_scale[index].i = parameters->map_texture_scale[index].j =
+			1.0f / (index ? 201.0f : 311.0f);
+		parameters->map_tint[index] = &tint;
+		parameters->map_fade[index] = &fade;
+		parameters->map_offset[index] = &offsets[index];
+	}
+	parameters->map0_to_1_blend_function = 5;
+	parameters->map1_to_2_blend_function = 0;
+	parameters->plasma_fade.alpha = 0.0f;
+	parameters->plasma_fade.red = parameters->plasma_fade.green = parameters->plasma_fade.blue = 0.05f;
+	parameters->map[2] = under;
+	parameters->map_fade[2] = NULL;
+	parameters->map_texture_scale[2].i = parameters->map_texture_scale[2].j = 1.0f;
+	parameters->map_scale[2].i = parameters->map_scale[2].j = 1.0f;
+	parameters->doing_plasma_effect = TRUE;
+}
 
 /* a colour times the texture's shade where y falls between its top and
 bottom (each channel of the one by the other's, out of 255) */
@@ -134,6 +227,8 @@ static void menu_shape_quad_draw(struct bitmap_data *white, struct menu_shape_te
 	parameters.map[0] = texture && texture->bitmap ? texture->bitmap : white;
 	parameters.map_texture_scale[0].i = parameters.map_texture_scale[0].j = 1.0f;
 	parameters.map_scale[0].i = parameters.map_scale[0].j = 1.0f;
+	if (texture && texture->plasma)
+		menu_shape_plasma(&parameters, parameters.map[0]);
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_cinematics;
 	rasterizer_psuedo_dynamic_screen_quad_draw(&parameters, vertices);
 	rasterizer_globals.current_lock_operation = _rasterizer_lock_none;
@@ -354,6 +449,182 @@ static void menu_shape_folder_drawn(struct bitmap_data *white, real pixels, real
 	}
 }
 
+/* a quadrilateral whichever way its corners turn, drawn as the rectangles'
+turn (which the renderer may cull otherwise); nothing for none */
+static void menu_shape_quad_turned(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
+	real const x[4], real const y[4], pixel32 const color[4])
+{
+	real area = menu_shape_path_turn(x, y, 4);
+	short index;
+
+	if (area > 0.0f)
+		menu_shape_quad(white, texture, pixels, x, y, color);
+	else if (area < 0.0f)
+	{
+		real rx[4], ry[4];
+		pixel32 rcolor[4];
+
+		for (index = 0; index < 4; index++)
+		{
+			rx[index] = x[(4 - index) % 4];
+			ry[index] = y[(4 - index) % 4];
+			rcolor[index] = color[(4 - index) % 4];
+		}
+		menu_shape_quad(white, texture, pixels, rx, ry, rcolor);
+	}
+}
+
+/* a strip between two of a path's offsets (as many corners each), from
+a_color along the one to b_color along the other: each quadrilateral
+sharing its sides with the next, none overlapping, no gap */
+static void menu_shape_strip(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
+	real const *ax, real const *ay, real const *bx, real const *by, short count, pixel32 a_color, pixel32 b_color)
+{
+	short index;
+
+	if (!(a_color >> 24) && !(b_color >> 24))
+		return;
+	for (index = 0; index < count; index++)
+	{
+		short next = (short)((index + 1) % count);
+		real x[4], y[4];
+		pixel32 colors[4];
+
+		x[0] = ax[index]; y[0] = ay[index];
+		x[1] = ax[next]; y[1] = ay[next];
+		x[2] = bx[next]; y[2] = by[next];
+		x[3] = bx[index]; y[3] = by[index];
+		colors[0] = colors[1] = a_color;
+		colors[2] = colors[3] = b_color;
+		menu_shape_quad_turned(white, texture, pixels, x, y, colors);
+	}
+}
+
+/* a closed path drawn (menu_shape_path.h): its inside filled with fill (and
+the texture's picture or shade), edged edge pixels wide in color (none for
+0, or a colour of no alpha), its rim blended over the pixel about the path,
+and the edge's inner side blended into the fill as well; every triangle and
+strip sharing its corners with the next, so nothing is pieced and nothing
+meets at a seam */
+static void menu_shape_path_draw(struct bitmap_data *white, struct menu_shape_texture const *texture, real pixels,
+	struct menu_shape_path *path, real edge, pixel32 fill, pixel32 color)
+{
+	static real ax[MENU_SHAPE_PATH_MAXIMUM], ay[MENU_SHAPE_PATH_MAXIMUM];
+	static real bx[MENU_SHAPE_PATH_MAXIMUM], by[MENU_SHAPE_PATH_MAXIMUM];
+	static short corners[3 * MENU_SHAPE_PATH_MAXIMUM];
+	boolean edged = edge > 0.0f && (color >> 24) != 0;
+	pixel32 rim = edged ? color : fill;
+	short count, triangles, index;
+
+	if (!menu_shape_path_close(path))
+		return;
+	count = path->count;
+	/* (the fill, to the edge's inner rim, or to the path's) */
+	menu_shape_path_offset(path, edged ? edge - 0.5f : 0.5f, ax, ay);
+	triangles = (fill >> 24) ? menu_shape_path_triangles(ax, ay, count, corners) : 0;
+	for (index = 0; index < triangles; index++)
+	{
+		real x[4], y[4];
+		pixel32 colors[4];
+		short corner;
+
+		for (corner = 0; corner < 4; corner++)
+		{
+			short at = corners[index * 3 + (corner < 3 ? corner : 2)];
+
+			x[corner] = ax[at];
+			y[corner] = ay[at];
+			colors[corner] = fill;
+		}
+		menu_shape_quad_turned(white, texture, pixels, x, y, colors);
+	}
+	/* (the rim: from nothing half a pixel out to the edge's colour, or the
+	fill's, half a pixel in) */
+	menu_shape_path_offset(path, -0.5f, ax, ay);
+	menu_shape_path_offset(path, 0.5f, bx, by);
+	menu_shape_strip(white, edged ? NULL : texture, pixels, ax, ay, bx, by, count, rim & 0x00FFFFFFUL, rim);
+	if (!edged)
+		return;
+	if (edge > 1.0f)
+	{
+		menu_shape_path_offset(path, edge - 0.5f, ax, ay);
+		menu_shape_strip(white, NULL, pixels, bx, by, ax, ay, count, color, color);
+	}
+	else
+	{
+		for (index = 0; index < count; index++)
+		{
+			ax[index] = bx[index];
+			ay[index] = by[index];
+		}
+	}
+	menu_shape_path_offset(path, edge + 0.5f, bx, by);
+	menu_shape_strip(white, NULL, pixels, ax, ay, bx, by, count, color, color & 0x00FFFFFFUL);
+}
+
+/* the revert arrow's path about x, y (the display's pixels): an open ring
+line w wide on radius r, from its top round by the right, under and up to
+its left, then its head at the top pointing left (an anticlockwise arrow):
+the outer arc, the inner arc back, the head's inner wing, point and outer
+wing */
+static void menu_shape_revert_path(struct menu_shape_path *path, real x, real y, real r, real w)
+{
+	real quarter = MENU_SHAPE_PATH_QUARTER_TURN, wing = 1.4f * w;
+
+	path->count = 0;
+	menu_shape_path_arc(path, x, y, r + 0.5f * w, -quarter, 2.0f * quarter);
+	menu_shape_path_arc(path, x, y, r - 0.5f * w, 2.0f * quarter, -quarter);
+	menu_shape_path_point(path, x, y - (r - wing));
+	menu_shape_path_point(path, x - 1.5f * wing, y - r);
+	menu_shape_path_point(path, x, y - (r + wing));
+}
+
+/* the pin mark's path about x, y (the display's pixels): a map pin, its
+round head radius r about x, y, its point twice as far straight below, the
+point's sides tangent to the head (a sixth of a turn either side of straight
+down, as the point is 2r from the head's middle): from the head's lower
+left round by the top to its lower right, then the point */
+static void menu_shape_pin_path(struct menu_shape_path *path, real x, real y, real r)
+{
+	real quarter = MENU_SHAPE_PATH_QUARTER_TURN, side = 2.0f * quarter / 3.0f;
+
+	path->count = 0;
+	menu_shape_path_arc(path, x, y, r, quarter + side, 5.0f * quarter - side);
+	menu_shape_path_point(path, x, y + 2.0f * r);
+}
+
+/* (a glow's path's points about each of a box's corners, less one: its
+quarter turn's steps) */
+#define MENU_SHAPE_GLOW_STEPS 12
+#define MENU_SHAPE_GLOW_POINTS (4 * (MENU_SHAPE_GLOW_STEPS + 1))
+
+/* a glow's path at a distance from a box's sides (more than 0: out, round
+about its corners; less: in, mitred), clockwise from its top left corner's
+first point, the same number of points at every distance
+(MENU_SHAPE_GLOW_POINTS), so that the bands between two of them share their
+corners; its count */
+static short menu_shape_glow_path(real left, real top, real right, real bottom, real distance, real *x, real *y)
+{
+	static real const corners[4][2] = { { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 1.0f, 1.0f }, { -1.0f, 1.0f } };
+	real quarter = 0.5f * (real)M_PI;
+	short corner, step, count = 0;
+
+	for (corner = 0; corner < 4; corner++)
+	{
+		real cx = corners[corner][0] < 0.0f ? left : right, cy = corners[corner][1] < 0.0f ? top : bottom;
+		real start = (real)((corner + 2) % 4) * quarter;
+
+		for (step = 0; step <= MENU_SHAPE_GLOW_STEPS; step++)
+		{
+			real angle = start + quarter * (real)step / (real)MENU_SHAPE_GLOW_STEPS;
+
+			x[count] = distance >= 0.0f ? cx + distance * cosf(angle) : cx + distance * corners[corner][0];
+			y[count++] = distance >= 0.0f ? cy + distance * sinf(angle) : cy + distance * corners[corner][1];
+		}
+	}
+	return count;
+}
+
 /* a position in the screen's units as the display's pixel edge nearest it */
 static real menu_shape_pixel_edge(real units, real pixels)
 {
@@ -368,6 +639,81 @@ real menu_shape_pixels(void)
 	real pixels = halo_screen_pixel_scale();
 
 	return pixels > 0.0f ? pixels : 1.0f;
+}
+
+/* the rounded boxes drawn from now (menu_shape_rounded_box and the ones
+that draw through it), their fill with the menus' plasma over it while on
+(a flat fill where the map has no plasma map), their edge without: a
+<table>'s or a <panel>'s fill="plasma" (port/linux/game/menu_screen_tall.inc).
+Off again once they are drawn */
+void menu_shape_plasma_set(boolean on)
+{
+	menu_shape_plasma_now = on;
+}
+
+/* a table's focused plate's tab (its left tab_x0, from tab_y0 to tab_y1)
+and the panel it runs into (x0, y0 to x1, y1), in the screen's units, as one
+path (menu_shape_path_tab_panel: the tab's left corners rounded by
+tab_radius, its top and foot meeting the panel's left edge square, the
+panel's corners rounded by panel_radius), filled with fill (the menus'
+plasma over it while menu_shape_plasma_set has it on) and edged edge units
+wide in color; each in the display's pixels, so that each curve meets the
+next exactly. FALSE, nothing drawn, where they do not join (draw FALSE:
+nothing drawn, only whether they would) */
+boolean menu_shape_tab_panel(
+	real tab_x0,
+	real tab_y0,
+	real tab_y1,
+	real x0,
+	real y0,
+	real x1,
+	real y1,
+	real tab_radius,
+	real panel_radius,
+	real edge,
+	pixel32 fill,
+	pixel32 color,
+	boolean draw)
+{
+	static struct menu_shape_path path;
+	struct bitmap_data *white = menu_shape_white();
+	struct menu_shape_texture plasma;
+	real pixels = menu_shape_pixels();
+	real top = menu_shape_pixel_edge(tab_y0, pixels), foot = menu_shape_pixel_edge(tab_y1, pixels);
+	short index;
+
+	/* (the tab's corners no rounder than half its height, as a plate's:
+	menu_shape_rounded) */
+	tab_radius = MIN(floorf(tab_radius * pixels + 0.5f), floorf((foot - top) / 2.0f));
+	if (!menu_shape_path_tab_panel(&path, menu_shape_pixel_edge(tab_x0, pixels), top, foot,
+		menu_shape_pixel_edge(x0, pixels), menu_shape_pixel_edge(y0, pixels), menu_shape_pixel_edge(x1, pixels),
+		menu_shape_pixel_edge(y1, pixels), tab_radius, floorf(panel_radius * pixels + 0.5f), 0.0f))
+	{
+		return FALSE;
+	}
+	if (!draw || !white)
+		return TRUE;
+	edge = edge > 0.0f ? MAX(floorf(edge * pixels + 0.5f), 1.0f) : 0.0f;
+	if (!menu_shape_plasma_now)
+	{
+		menu_shape_path_draw(white, NULL, pixels, &path, edge, fill, color);
+		return TRUE;
+	}
+	/* (the plasma over the fill alone: the edge is drawn without it) */
+	csmemset(&plasma, 0, sizeof(plasma));
+	plasma.x0 = plasma.x1 = path.x[0];
+	plasma.y0 = plasma.y1 = path.y[0];
+	for (index = 1; index < path.count; index++)
+	{
+		plasma.x0 = MIN(plasma.x0, path.x[index]);
+		plasma.x1 = MAX(plasma.x1, path.x[index]);
+		plasma.y0 = MIN(plasma.y0, path.y[index]);
+		plasma.y1 = MAX(plasma.y1, path.y[index]);
+	}
+	plasma.top = plasma.bottom = 0xFFFFFFFFUL;
+	plasma.plasma = TRUE;
+	menu_shape_path_draw(white, &plasma, pixels, &path, edge, fill, color);
+	return TRUE;
 }
 
 /* a box in the display's pixels (its sides on their edges), its corners
@@ -385,10 +731,24 @@ void menu_shape_rounded_box_pixels(
 	pixel32 color)
 {
 	struct bitmap_data *white = menu_shape_white();
+	struct menu_shape_texture plasma;
 
 	if (!white)
 		return;
-	menu_shape_rounded(white, NULL, menu_shape_pixels(), x0, y0, x1, y1, radius, edge, fill, color);
+	if (!menu_shape_plasma_now)
+	{
+		menu_shape_rounded(white, NULL, menu_shape_pixels(), x0, y0, x1, y1, radius, edge, fill, color);
+		return;
+	}
+	/* (the plasma over the fill alone: the edge is drawn without it) */
+	csmemset(&plasma, 0, sizeof(plasma));
+	plasma.x0 = x0;
+	plasma.y0 = y0;
+	plasma.x1 = x1;
+	plasma.y1 = y1;
+	plasma.top = plasma.bottom = 0xFFFFFFFFUL;
+	plasma.plasma = TRUE;
+	menu_shape_rounded(white, &plasma, menu_shape_pixels(), x0, y0, x1, y1, radius, edge, fill, color);
 }
 
 /* a box in the screen's units (x from the menus' 640's left, which a wide
@@ -544,6 +904,7 @@ void menu_shape_rounded_picture(
 	texture.u1 = u1;
 	texture.v1 = v1;
 	texture.top = texture.bottom = 0xFFFFFFFFUL;
+	texture.plasma = FALSE;
 	if (texture.x1 <= texture.x0 || texture.y1 <= texture.y0)
 		return;
 	menu_shape_rounded(NULL, &texture, pixels, texture.x0, texture.y0, texture.x1, texture.y1,
@@ -595,4 +956,185 @@ void menu_shape_caret(
 	shadow = MAX(floorf(scale * pixels + 0.5f), 1.0f);
 	menu_shape_rectangle(white, NULL, pixels, left + shadow, top + shadow, right + shadow, bottom + shadow, dark, dark);
 	menu_shape_rectangle(white, NULL, pixels, left, top, right, bottom, color, color);
+}
+
+/* a bar's fill in the screen's units, its sides on the display's pixels'
+edges as menu_shape_rounded_box's: its left corners rounded by radius, its
+right ones by end_radius (0 square), each no rounder than half the box;
+filled, its sides blended over the pixel about them: one path
+(menu_shape_path_draw) */
+void menu_shape_bar_fill(
+	real x0,
+	real y0,
+	real x1,
+	real y1,
+	real radius,
+	real end_radius,
+	pixel32 fill)
+{
+	static struct menu_shape_path path;
+	struct bitmap_data *white = menu_shape_white();
+	real pixels = menu_shape_pixels();
+	real left = menu_shape_pixel_edge(x0, pixels), top = menu_shape_pixel_edge(y0, pixels);
+	real right = menu_shape_pixel_edge(x1, pixels), bottom = menu_shape_pixel_edge(y1, pixels);
+	real most = MIN(right - left, bottom - top) * 0.5f;
+	real start = MIN(MAX(radius * pixels, 0.0f), most), end = MIN(MAX(end_radius * pixels, 0.0f), most);
+	real quarter = MENU_SHAPE_PATH_QUARTER_TURN;
+
+	if (!white || !(fill >> 24) || right <= left || bottom <= top)
+		return;
+	path.count = 0;
+	menu_shape_path_arc(&path, left + start, top + start, start, 2.0f * quarter, 3.0f * quarter);
+	menu_shape_path_arc(&path, right - end, top + end, end, 3.0f * quarter, 4.0f * quarter);
+	menu_shape_path_arc(&path, right - end, bottom - end, end, 0.0f, quarter);
+	menu_shape_path_arc(&path, left + start, bottom - start, start, quarter, 2.0f * quarter);
+	menu_shape_path_draw(white, NULL, pixels, &path, 0.0f, fill, 0);
+}
+
+/* a triangle in the screen's units, its corners in the display's pixels
+where they fall (not on their edges: a point's place is its own), filled,
+its sides blended over the pixel about them: one path
+(menu_shape_path_draw) */
+void menu_shape_triangle(
+	real x0,
+	real y0,
+	real x1,
+	real y1,
+	real x2,
+	real y2,
+	pixel32 color)
+{
+	static struct menu_shape_path path;
+	struct bitmap_data *white = menu_shape_white();
+	real pixels = menu_shape_pixels();
+
+	if (!white || !(color >> 24))
+		return;
+	path.count = 0;
+	menu_shape_path_point(&path, (x0 - MENU_SHAPE_PIXEL_ORIGIN) * pixels, (y0 - MENU_SHAPE_PIXEL_ORIGIN) * pixels);
+	menu_shape_path_point(&path, (x1 - MENU_SHAPE_PIXEL_ORIGIN) * pixels, (y1 - MENU_SHAPE_PIXEL_ORIGIN) * pixels);
+	menu_shape_path_point(&path, (x2 - MENU_SHAPE_PIXEL_ORIGIN) * pixels, (y2 - MENU_SHAPE_PIXEL_ORIGIN) * pixels);
+	menu_shape_path_draw(white, NULL, pixels, &path, 0.0f, color, 0);
+}
+
+/* the revert arrow (a control cell's revert mark): an open ring about cx,
+cy (the screen's units) line wide on radius, its head at the top pointing
+left (menu_shape_revert_path); one closed path, drawn as every mark is
+(menu_shape_path_draw), its rim blended */
+void menu_shape_revert(
+	real cx,
+	real cy,
+	real radius,
+	real line,
+	pixel32 color)
+{
+	static struct menu_shape_path path;
+	struct bitmap_data *white = menu_shape_white();
+	real pixels = menu_shape_pixels();
+	real w = line * pixels;
+
+	if (!white || !(color >> 24) || radius * pixels - 0.5f * w <= 0.0f)
+		return;
+	menu_shape_revert_path(&path, (cx - MENU_SHAPE_PIXEL_ORIGIN) * pixels, (cy - MENU_SHAPE_PIXEL_ORIGIN) * pixels,
+		radius * pixels, w);
+	menu_shape_path_draw(white, NULL, pixels, &path, 0.0f, color, 0);
+}
+
+/* a table's pin mark: a map pin, its round head radius units about cx, cy
+(the screen's units), its point below (menu_shape_pin_path); one closed
+path filled with fill, edged line units wide in color (none for 0, or a
+colour of no alpha): filled pinned, edged alone not */
+void menu_shape_pin(
+	real cx,
+	real cy,
+	real radius,
+	real line,
+	pixel32 fill,
+	pixel32 color)
+{
+	static struct menu_shape_path path;
+	struct bitmap_data *white = menu_shape_white();
+	real pixels = menu_shape_pixels();
+	real r = radius * pixels;
+
+	if (!white || r <= 0.0f || (!(fill >> 24) && (!(color >> 24) || line <= 0.0f)))
+		return;
+	menu_shape_pin_path(&path, (cx - MENU_SHAPE_PIXEL_ORIGIN) * pixels, (cy - MENU_SHAPE_PIXEL_ORIGIN) * pixels, r);
+	menu_shape_path_draw(white, NULL, pixels, &path, line > 0.0f ? MAX(floorf(line * pixels + 0.5f), 1.0f) : 0.0f,
+		fill, color);
+}
+
+/* a soft glow about a box in the screen's units: color's red, green and
+blue at each of count distances from the box's sides (outset, rising, 0
+among them; less than 0, in from them, at most to the box's middle) at that
+alpha, blended between them: round about the box's corners out past it, a
+solid core inside the first (a <header glow>'s title glow) */
+void menu_shape_glow(
+	real x0,
+	real y0,
+	real x1,
+	real y1,
+	pixel32 color,
+	real const *outset,
+	real const *alpha,
+	short count)
+{
+	static real ax[MENU_SHAPE_GLOW_POINTS], ay[MENU_SHAPE_GLOW_POINTS];
+	static real bx[MENU_SHAPE_GLOW_POINTS], by[MENU_SHAPE_GLOW_POINTS];
+	struct bitmap_data *white = menu_shape_white();
+	real pixels = menu_shape_pixels();
+	real left = (x0 - MENU_SHAPE_PIXEL_ORIGIN) * pixels, top = (y0 - MENU_SHAPE_PIXEL_ORIGIN) * pixels;
+	real right = (x1 - MENU_SHAPE_PIXEL_ORIGIN) * pixels, bottom = (y1 - MENU_SHAPE_PIXEL_ORIGIN) * pixels;
+	real half = 0.5f * MIN(right - left, bottom - top);
+	short index, point, points;
+
+	if (!white || count < 2 || half <= 0.0f)
+		return;
+	/* (one path at each distance, the same corners at all of them: the core
+	filled inside the first, fanned from the box's middle, each band a strip
+	between two) */
+	for (index = 0; index + 1 < count; index++)
+	{
+		real d0 = MAX(outset[index] * pixels, -half), d1 = MAX(outset[index + 1] * pixels, -half);
+		pixel32 c0 = (color & 0xFFFFFFUL) | ((pixel32)(PIN(alpha[index], 0.0f, 1.0f) * 255.0f + 0.5f) << 24);
+		pixel32 c1 = (color & 0xFFFFFFUL) | ((pixel32)(PIN(alpha[index + 1], 0.0f, 1.0f) * 255.0f + 0.5f) << 24);
+
+		points = menu_shape_glow_path(left, top, right, bottom, d0, ax, ay);
+		if (index == 0 && d0 > -half)
+		{
+			for (point = 0; point < points; point++)
+			{
+				real x[4], y[4];
+				pixel32 colors[4] = { c0, c0, c0, c0 };
+				short next = (short)((point + 1) % points);
+
+				x[0] = 0.5f * (left + right);
+				y[0] = 0.5f * (top + bottom);
+				x[1] = ax[point];
+				y[1] = ay[point];
+				x[2] = x[3] = ax[next];
+				y[2] = y[3] = ay[next];
+				menu_shape_quad_turned(white, NULL, pixels, x, y, colors);
+			}
+		}
+		if (d1 <= d0)
+			continue;
+		menu_shape_glow_path(left, top, right, bottom, d1, bx, by);
+		for (point = 0; point < points; point++)
+		{
+			real x[4], y[4];
+			pixel32 colors[4] = { c1, c1, c0, c0 };
+			short next = (short)((point + 1) % points);
+
+			x[0] = bx[point];
+			y[0] = by[point];
+			x[1] = bx[next];
+			y[1] = by[next];
+			x[2] = ax[next];
+			y[2] = ay[next];
+			x[3] = ax[point];
+			y[3] = ay[point];
+			menu_shape_quad_turned(white, NULL, pixels, x, y, colors);
+		}
+	}
 }

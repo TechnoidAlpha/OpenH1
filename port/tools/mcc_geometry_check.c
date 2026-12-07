@@ -13,6 +13,8 @@
  * calls present in the adapter under test, backed by CRT storage here. */
 #undef malloc
 #undef free
+#undef calloc
+#undef strdup
 #undef memset
 #undef memcpy
 #undef fopen

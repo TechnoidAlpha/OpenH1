@@ -73,7 +73,7 @@ enum
 /* GLSL.std.450's instructions */
 enum
 {
-	GLSL_F_ABS = 4, GLSL_F_SIGN = 6, GLSL_ACOS = 17, GLSL_ATAN = 18, GLSL_ATAN2 = 25, GLSL_FLOOR = 8, GLSL_FRACT = 10, GLSL_SIN = 13, GLSL_COS = 14, GLSL_POW = 26, GLSL_EXP = 27, GLSL_EXP2 = 29,
+	GLSL_ROUND = 1, GLSL_F_ABS = 4, GLSL_F_SIGN = 6, GLSL_ACOS = 17, GLSL_ATAN = 18, GLSL_ATAN2 = 25, GLSL_FLOOR = 8, GLSL_CEIL = 9, GLSL_FRACT = 10, GLSL_SIN = 13, GLSL_COS = 14, GLSL_POW = 26, GLSL_EXP = 27, GLSL_EXP2 = 29,
 	GLSL_LOG2 = 30, GLSL_SQRT = 31, GLSL_INVERSE_SQRT = 32, GLSL_F_MIN = 37, GLSL_F_MAX = 40, GLSL_F_CLAMP = 43,
 	GLSL_U_MIN = 38, GLSL_S_MIN = 39, GLSL_S_MAX = 42, GLSL_S_CLAMP = 45, GLSL_F_MIX = 46, GLSL_SMOOTH_STEP = 49, GLSL_LENGTH = 66, GLSL_CROSS = 68, GLSL_NORMALIZE = 69, GLSL_REFRACT = 72, GLSL_FIND_I_LSB = 73,
 	GLSL_PACK_SNORM_2X16 = 56, GLSL_PACK_HALF_2X16 = 58, GLSL_UNPACK_SNORM_2X16 = 60, GLSL_UNPACK_HALF_2X16 = 62,
@@ -6201,8 +6201,12 @@ static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned in
 	float knee = ceiling == XGPU_HDR_CEILING_LIGHT || ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_EXPAND_LIGHT_KNEE :
 		XGPU_HDR_EXPAND_KNEE;
 	unsigned int d = *read = hdr_destination(m, options, frag_coord, store), v, rgb, had, alpha;
-	unsigned int source = fmul(m, 4, s, hdr_factor(m, XGPU_HDR_BLEND_SOURCE(hdr), s, d));
-	unsigned int destination = fmul(m, 4, d, hdr_factor(m, XGPU_HDR_BLEND_DESTINATION(hdr), s, d));
+	/* (a lens flare's blend is its own: its colour times its alpha, added;
+	XGPU_HDR_FLARE) */
+	unsigned int source = fmul(m, 4, s, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_SOURCE_ALPHA :
+		XGPU_HDR_BLEND_SOURCE(hdr), s, d));
+	unsigned int destination = fmul(m, 4, d, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_ONE :
+		XGPU_HDR_BLEND_DESTINATION(hdr), s, d));
 
 	switch (XGPU_HDR_BLEND_OPERATION(hdr))
 	{
@@ -6215,8 +6219,11 @@ static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned in
 	v = fmax_scalar(m, 4, v, 0.0f);
 	rgb = xyz(m, v);
 	had = xyz(m, d);
-	/* (a glow: more of the light the draw added, where it is bright:
-	xgpu_hdr_expand) */
+	/* (a glow: more of the light the draw added, where it is bright, from
+	the sum the 8-bit frame had, clipped at white or what the pixel had past
+	it: xgpu_hdr_expand) */
+	if (XGPU_HDR_GLOW(hdr))
+		rgb = ext2(m, GLSL_F_MIN, m->t_v3, rgb, fmax_scalar(m, 3, had, 1.0f));
 	if (XGPU_HDR_GLOW(hdr))
 	{
 		unsigned int added = fmax_scalar(m, 3, fsub(m, 3, rgb, had), 0.0f);
@@ -6243,6 +6250,17 @@ static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned in
 
 		rgb = fscale(m, 3, rgb, op3(m, OP_SELECT, m->t_float, compare(m, OP_F_ORD_GREATER_THAN, brightest, limit),
 			fdiv(m, 1, limit, fmax_scalar(m, 1, brightest, 1.0e-6f)), constant_float(m, 1.0f)));
+	}
+	/* (a lens flare's: each channel's, what they have past it spilled into
+	the others: xgpu_hdr_flare) */
+	else if (XGPU_HDR_IS_FLARE(hdr))
+	{
+		unsigned int limit = fmax_scalar(m, 3, had, ceiling_value);
+		unsigned int past = fmax_scalar(m, 3, fsub(m, 3, rgb, limit), 0.0f);
+		unsigned int spill = fmul(m, 1, fadd(m, 1, fadd(m, 1, extract(m, past, 0), extract(m, past, 1)),
+			extract(m, past, 2)), constant_float(m, XGPU_HDR_FLARE_SPILL));
+
+		rgb = ext2(m, GLSL_F_MIN, m->t_v3, fadd(m, 3, rgb, splat(m, 3, spill)), limit);
 	}
 	else if (ceiling)
 		rgb = ext2(m, GLSL_F_MIN, m->t_v3, rgb, fmax_scalar(m, 3, had, ceiling_value));
@@ -7342,13 +7360,17 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	if (effect)
 		result = effect_fade(&m, options->effect_fade, result, effect_fade_value);
 	/* (an emitter's light gained by display.hdr_highlight_boost's level,
-	before the fixed function adds it: xgpu_hdr_boost_emitter) */
-	if (!program->source_blend && XGPU_HDR_IS_EMITTER(program->hdr))
+	before the fixed function adds it: xgpu_hdr_boost_emitter; a lens
+	flare's so before the shader adds it, XGPU_HDR_FLARE) */
+	if (!program->source_blend && (XGPU_HDR_IS_EMITTER(program->hdr) ||
+		(XGPU_HDR_IS_FLARE(program->hdr) && XGPU_HDR_FLARE_BOOST(program->hdr))))
 	{
 		unsigned int rgb = xyz(&m, result);
-		int bound = XGPU_HDR_EMITTER_BOUND(program->hdr);
+		int flare = XGPU_HDR_IS_FLARE(program->hdr);
+		int bound = flare ? XGPU_HDR_CEILING_LIGHT : XGPU_HDR_EMITTER_BOUND(program->hdr);
 
-		result = vec4_of(&m, fadd(&m, 3, rgb, boost_extra(&m, rgb, rgb, XGPU_HDR_BOOST_OF(program->hdr),
+		result = vec4_of(&m, fadd(&m, 3, rgb, boost_extra(&m, rgb, rgb, flare ? XGPU_HDR_FLARE_BOOST(program->hdr) :
+			XGPU_HDR_BOOST_OF(program->hdr),
 			bound == XGPU_HDR_CEILING_WEAPON ? XGPU_HDR_CEILING_WEAPON_VALUE : XGPU_HDR_CEILING_LIGHT_VALUE)),
 			extract(&m, result, 3));
 	}
@@ -7497,11 +7519,16 @@ enum
 {
 	WORLD_AO_PASS_CAMERA, WORLD_AO_PASS_CORNERS, WORLD_AO_PASS_CASCADES, WORLD_AO_PASS_PREVIOUS,
 	WORLD_AO_PASS_PREVIOUS_CORNERS, WORLD_AO_PASS_HISTORY,
+	/* (with ray queries, after the struct: the objects changed, their count
+	in the first's x (-1 every texel's) and their spheres after it;
+	xgpu_vulkan_rt_ao_changes) */
+	WORLD_AO_PASS_CHANGES,
 };
+#define WORLD_AO_PASS_CHANGES_OFFSET (176 + 16 * XGPU_WORLD_CASCADES)
 
 static void world_ao_pass_declare(struct module *m, struct world_ao_pass_state *pass, BOOL rays)
 {
-	unsigned int members[6], block, unsigned_image = type_sampled_image(m, DIM_2D, FALSE, TRUE, TRUE);
+	unsigned int members[7], block, unsigned_image = type_sampled_image(m, DIM_2D, FALSE, TRUE, TRUE);
 
 	members[0] = block_array(m, 4);
 	members[1] = m->t_iv4;
@@ -7509,7 +7536,9 @@ static void world_ao_pass_declare(struct module *m, struct world_ao_pass_state *
 	members[3] = members[0];
 	members[4] = m->t_iv4;
 	members[5] = m->t_v4;
-	block = type_struct(m, 6, members);
+	if (rays)
+		members[6] = block_array(m, 1 + XGPU_WORLD_AO_CHANGES);
+	block = type_struct(m, rays ? 7 : 6, members);
 	decorate(m, block, DECORATION_BLOCK, 0, NULL);
 	member_decorate(m, block, 0, DECORATION_OFFSET, 0);
 	member_decorate(m, block, 1, DECORATION_OFFSET, 64);
@@ -7517,6 +7546,8 @@ static void world_ao_pass_declare(struct module *m, struct world_ao_pass_state *
 	member_decorate(m, block, 3, DECORATION_OFFSET, 80 + 16 * XGPU_WORLD_CASCADES);
 	member_decorate(m, block, 4, DECORATION_OFFSET, 144 + 16 * XGPU_WORLD_CASCADES);
 	member_decorate(m, block, 5, DECORATION_OFFSET, 160 + 16 * XGPU_WORLD_CASCADES);
+	if (rays)
+		member_decorate(m, block, 6, DECORATION_OFFSET, WORLD_AO_PASS_CHANGES_OFFSET);
 	name(m, block, "world_ao_pass_block");
 	pass->pass = variable(m, block, STORAGE_UNIFORM, "world_ao_pass");
 	decorate1(m, pass->pass, DECORATION_DESCRIPTOR_SET, XGPU_SPIRV_SET_DRAW);
@@ -7619,8 +7650,9 @@ A ray query's candidate in an instance's alpha-tested geometry (geometry
 1: a grate, a fence, a foliage card) is taken only where its material's
 alpha map passes the cutoff at the hit: the instance's mesh (its shader
 binding table offset), the mesh's record, the triangle's corners and their
-texture coordinates, its material's record, its alpha map sampled at a
-fixed level (no derivatives in the loop), as GLSL:
+texture coordinates, its material's record, its alpha map sampled at its
+finest level (XGPU_SPIRV_RT_ALPHA_LEVEL: no derivatives in the loop, and
+a ray has no footprint), as GLSL:
 
 bool passes = true;
 if (rayQueryGetIntersectionGeometryIndexEXT(q, false) == 1) {
@@ -7752,7 +7784,7 @@ static unsigned int rt_candidate_commits(struct module *m, struct words *locals,
 	operands[0] = sampled;
 	operands[1] = st;
 	operands[2] = IMAGE_OPERANDS_LOD;
-	operands[3] = constant_float(m, XGPU_SPIRV_RT_HIT_LEVEL);
+	operands[3] = constant_float(m, XGPU_SPIRV_RT_ALPHA_LEVEL);
 	texel = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
 	/* (never a transparent one: the structure's glass and water, which a
 	ray passes) */
@@ -8179,6 +8211,82 @@ static unsigned int world_ao_evaluate(struct module *m, struct pixel_state *stat
 	return fselect(m, lightmap, level, model);
 }
 
+/* "ray_traced"'s texels (the pass's, which its filter reads; #1429): x
+the occlusion, y the distance, as "world"'s; z the normal's two components
+as 12-bit integers (their sum with 4096 times the second, exact in a
+float); w the history's length */
+static unsigned int world_ao_history_pack(struct module *m, unsigned int occlusion, unsigned int n, unsigned int nearest,
+	unsigned int packed)
+{
+	unsigned int q = fadd(m, 2, ext1(m, GLSL_ROUND, m->t_v2, fscale(m, 2, ext3(m, GLSL_F_CLAMP, m->t_v2, packed,
+		constant_splat(m, 2, -1.0f), constant_splat(m, 2, 1.0f)), constant_float(m, 2047.0f))),
+		constant_splat(m, 2, 2048.0f));
+
+	return construct4(m, occlusion, nearest, fadd(m, 1, extract(m, q, 0), fmul(m, 1, extract(m, q, 1),
+		constant_float(m, 4096.0f))), n);
+}
+
+/* its length (*n_out), and the texel as "world"'s (none's normal 0, as
+the pass leaves it) */
+static unsigned int world_ao_history_unpack(struct module *m, unsigned int texel, unsigned int *n_out)
+{
+	unsigned int z = extract(m, texel, 2);
+	unsigned int qy = ext1(m, GLSL_FLOOR, m->t_float, fmul(m, 1, z, constant_float(m, 1.0f / 4096.0f)));
+	unsigned int qx = fsub(m, 1, z, fmul(m, 1, qy, constant_float(m, 4096.0f)));
+	unsigned int present = compare(m, OP_F_ORD_GREATER_THAN, extract(m, texel, 1), constant_float(m, 0.0f));
+	unsigned int normal = op(m, OP_COMPOSITE_CONSTRUCT, m->t_v2, 2, (unsigned int[]){ qx, qy });
+
+	normal = fscale(m, 2, fsub(m, 2, normal, constant_splat(m, 2, 2048.0f)), constant_float(m, 1.0f / 2047.0f));
+	normal = op3(m, OP_SELECT, m->t_v2, op(m, OP_COMPOSITE_CONSTRUCT, m->t_bv2, 2, (unsigned int[]){ present, present }),
+		normal, constant_splat(m, 2, 0.0f));
+	if (n_out)
+		*n_out = extract(m, texel, 3);
+	return construct4(m, extract(m, texel, 0), extract(m, texel, 1), extract(m, normal, 0), extract(m, normal, 1));
+}
+
+/* whether a point is within the rays' reach of an object changed since the
+frame before (WORLD_AO_PASS_CHANGES' spheres, which hold the reach; all
+where there were more than the most): for (i = 0; i < count && !in; i++)
+in = length(p - s[i].xyz) < s[i].w */
+static unsigned int world_ao_history_changed(struct module *m, struct words *locals, struct world_ao_pass_state *pass,
+	unsigned int p)
+{
+	unsigned int in_variable = local(m, locals, m->t_bool), i_variable = local(m, locals, m->t_int);
+	unsigned int header = id_new(m), condition = id_new(m), body = id_new(m), next = id_new(m), merge = id_new(m);
+	unsigned int first = extract(m, world_ao_pass_vector(m, pass, WORLD_AO_PASS_CHANGES, 0), 0);
+	unsigned int count = ext2(m, GLSL_S_MIN, m->t_int, op1(m, OP_CONVERT_F_TO_S, m->t_int, first),
+		constant_int(m, XGPU_WORLD_AO_CHANGES));
+	unsigned int operands[3], i, chain[3], sphere, d;
+
+	store(m, in_variable, compare(m, OP_F_ORD_LESS_THAN, first, constant_float(m, 0.0f)));
+	store(m, i_variable, constant_int(m, 0));
+	branch(m, header);
+	label_at(m, header);
+	operands[0] = merge;
+	operands[1] = next;
+	operands[2] = 0;
+	op_void(m, OP_LOOP_MERGE, 3, operands);
+	branch(m, condition);
+	label_at(m, condition);
+	i = load(m, m->t_int, i_variable);
+	branch_conditional(m, op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_S_LESS_THAN, m->t_bool, i, count),
+		op1(m, OP_LOGICAL_NOT, m->t_bool, load(m, m->t_bool, in_variable))), body, merge);
+	label_at(m, body);
+	chain[0] = pass->pass;
+	chain[1] = constant_int(m, WORLD_AO_PASS_CHANGES);
+	chain[2] = op2(m, OP_I_ADD, m->t_int, i, constant_int(m, 1));
+	sphere = load(m, m->t_v4, op(m, OP_ACCESS_CHAIN, type_pointer(m, STORAGE_UNIFORM, m->t_v4), 3, chain));
+	d = fsub(m, 3, p, xyz(m, sphere));
+	store(m, in_variable, compare(m, OP_F_ORD_LESS_THAN, fdot(m, d, d), fmul(m, 1, extract(m, sphere, 3),
+		extract(m, sphere, 3))));
+	branch(m, next);
+	label_at(m, next);
+	store(m, i_variable, op2(m, OP_I_ADD, m->t_int, i, constant_int(m, 1)));
+	branch(m, header);
+	label_at(m, merge);
+	return load(m, m->t_bool, in_variable);
+}
+
 /* the occlusion's pass: at its block's nearest pixel drawn (a quarter of
 the pixels: pass.camera[3].w 2; else each pixel's own), the static term
 (a model's field relative to its reference; the lightmap pass's page's
@@ -8242,7 +8350,10 @@ static void world_ao_occlusion_main(struct module *m, struct world_ao_pass_state
 	ray, but on the weapon's own projection's) */
 	occlusion = fselect(m, op2(m, OP_I_EQUAL, m->t_bool, uextract(m, words, 3), constant_uint(m, 0xFFFFu)),
 		constant_float(m, 1.0f), occlusion);
-	store(m, out, construct4(m, occlusion, nearest, extract(m, packed, 0), extract(m, packed, 1)));
+	if (pass->scene)
+		store(m, out, world_ao_history_pack(m, occlusion, constant_float(m, 1.0f), nearest, packed));
+	else
+		store(m, out, construct4(m, occlusion, nearest, extract(m, packed, 0), extract(m, packed, 1)));
 	/* the previous frame's occlusion at the same point, where it is the same
 	surface, blended with this frame's (xgpu_msl.c's xgpu_world_ao_pass) */
 	history = world_ao_pass_vector(m, pass, WORLD_AO_PASS_HISTORY, 0);
@@ -8250,7 +8361,7 @@ static void world_ao_occlusion_main(struct module *m, struct world_ao_pass_state
 	{
 		unsigned int previous[4], previous_corners = world_ao_pass_vector(m, pass, WORLD_AO_PASS_PREVIOUS_CORNERS, 0);
 		unsigned int v, f, r, u, along, screen, low, high, at, texel, valid, valid_merge, image, operands[4], old, distance;
-		unsigned int same;
+		unsigned int same, old_n = 0;
 		int index;
 
 		for (index = 0; index < 4; index++)
@@ -8282,6 +8393,8 @@ static void world_ao_occlusion_main(struct module *m, struct world_ao_pass_state
 		operands[2] = IMAGE_OPERANDS_LOD;
 		operands[3] = constant_int(m, 0);
 		old = op(m, OP_IMAGE_FETCH, m->t_v4, 4, operands);
+		if (pass->scene)
+			old = world_ao_history_unpack(m, old, &old_n);
 		distance = flength(m, v);
 		same = op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_LOGICAL_AND, m->t_bool,
 			compare(m, OP_F_ORD_GREATER_THAN, extract(m, old, 1), constant_float(m, 0.0f)),
@@ -8289,12 +8402,99 @@ static void world_ao_occlusion_main(struct module *m, struct world_ao_pass_state
 			fmul(m, 1, constant_float(m, XGPU_WORLD_AO_HISTORY_DISTANCE), distance))),
 			compare(m, OP_F_ORD_GREATER_THAN_EQUAL, fdot(m, world_ao_unfold(m, op(m, OP_VECTOR_SHUFFLE, m->t_v2, 4,
 			(unsigned int[]){ old, old, 2, 3 })), world_ao_unfold(m, packed)), constant_float(m, XGPU_WORLD_AO_HISTORY_NORMAL)));
-		occlusion = fselect(m, same, ext3(m, GLSL_F_MIX, m->t_float, extract(m, old, 0), occlusion, extract(m, history, 2)),
-			occlusion);
-		store(m, out, construct4(m, occlusion, nearest, extract(m, packed, 0), extract(m, packed, 1)));
+		if (pass->scene)
+		{
+			/* ("ray_traced": the history's length one more, at most the longest;
+			at most HISTORY_MOVING (the share "world" takes) within the rays'
+			reach of an object changed since the frame before; one where it is
+			not the same surface) */
+			unsigned int moved = world_ao_history_changed(m, &state->locals, pass, p);
+			unsigned int n = ext2(m, GLSL_F_MIN, m->t_float, fadd(m, 1, old_n, constant_float(m, 1.0f)),
+				fselect(m, moved, constant_float(m, XGPU_WORLD_AO_HISTORY_MOVING),
+				constant_float(m, XGPU_WORLD_AO_HISTORY_LONGEST)));
+
+			n = fselect(m, same, n, constant_float(m, 1.0f));
+			occlusion = fselect(m, same, ext3(m, GLSL_F_MIX, m->t_float, extract(m, old, 0), occlusion,
+				fdiv(m, 1, constant_float(m, 1.0f), n)), occlusion);
+			store(m, out, world_ao_history_pack(m, occlusion, n, nearest, packed));
+		}
+		else
+		{
+			occlusion = fselect(m, same, ext3(m, GLSL_F_MIX, m->t_float, extract(m, old, 0), occlusion,
+				extract(m, history, 2)), occlusion);
+			store(m, out, construct4(m, occlusion, nearest, extract(m, packed, 0), extract(m, packed, 1)));
+		}
 		selection_end(m, valid_merge);
 	}
 	selection_end(m, history_merge);
+	selection_end(m, merge);
+}
+
+/* "ray_traced"'s filter (XGPU_SPIRV_WORLD_AO_FILTER): the occlusion's
+texels after the pass, each the weighted mean of the 3x3 about it of the
+same surface (by the history's distance and normal tests), what the
+surfaces read; the pass's own texels stay the history. Its rays are 4 a
+texel, turned each frame, so its history alone left each texel's own
+noise (#1429), which no temporal technique averages under SMAA, FXAA or
+none, as GLSL:
+
+ivec2 t = ivec2(gl_FragCoord.xy); vec4 c = texelFetch(occlusion, t, 0); out = c;
+if (c.y > 0.0) {
+  vec3 n = unfold(c.zw); float sum = 4.0 * c.x, total = 4.0;
+  (the pass's texels: low = floor(max(corners.xy, 0) / scale), high = min(ceil(corners.zw / scale), size) - 1)
+  for each d of the 8 about it: vec4 o = texelFetch(occlusion, clamp(t + d, low, high), 0);
+    if (o.y > 0.0 && abs(o.y - c.y) <= HISTORY_DISTANCE * c.y && dot(unfold(o.zw), n) >= HISTORY_NORMAL)
+      { float w = d.x == 0 || d.y == 0 ? 2.0 : 1.0; sum += w * o.x; total += w; }
+  out = vec4(sum / total, c.yzw);
+} */
+static void world_ao_filter_main(struct module *m, struct world_ao_pass_state *pass, unsigned int out)
+{
+	unsigned int at = op1(m, OP_CONVERT_F_TO_S, m->t_iv2, xy(m, load(m, m->t_v4, pass->frag_coord)));
+	unsigned int sampled = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), pass->history);
+	unsigned int image = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &sampled);
+	unsigned int centre = world_ao_history_unpack(m, world_ao_pixels_fetch(m, image, at), NULL), merge;
+
+	store(m, out, centre);
+	selection_begin(m, compare(m, OP_F_ORD_GREATER_THAN, extract(m, centre, 1), constant_float(m, 0.0f)), &merge);
+	{
+		unsigned int corners = op1(m, OP_CONVERT_S_TO_F, m->t_v4, world_ao_pass_vector(m, pass, WORLD_AO_PASS_CORNERS, 0));
+		unsigned int scale = splat(m, 2, ext2(m, GLSL_F_MAX, m->t_float, extract(m, world_ao_pass_vector(m, pass,
+			WORLD_AO_PASS_CAMERA, 3), 3), constant_float(m, 1.0f)));
+		unsigned int low = op1(m, OP_CONVERT_F_TO_S, m->t_iv2, ext1(m, GLSL_FLOOR, m->t_v2, fdiv(m, 2,
+			ext2(m, GLSL_F_MAX, m->t_v2, xy(m, corners), constant_splat(m, 2, 0.0f)), scale)));
+		unsigned int high = op2(m, OP_I_SUB, m->t_iv2, ext2(m, GLSL_S_MIN, m->t_iv2, op1(m, OP_CONVERT_F_TO_S, m->t_iv2,
+			ext1(m, GLSL_CEIL, m->t_v2, fdiv(m, 2, op(m, OP_VECTOR_SHUFFLE, m->t_v2, 4,
+			(unsigned int[]){ corners, corners, 2, 3 }), scale))), image_size(m, image, m->t_iv2)),
+			op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2, (unsigned int[]){ constant_int(m, 1), constant_int(m, 1) }));
+		unsigned int distance = extract(m, centre, 1);
+		unsigned int n = world_ao_unfold(m, op(m, OP_VECTOR_SHUFFLE, m->t_v2, 4, (unsigned int[]){ centre, centre, 2, 3 }));
+		unsigned int sum = fmul(m, 1, extract(m, centre, 0), constant_float(m, 4.0f)), total = constant_float(m, 4.0f);
+		int dx, dy;
+
+		for (dy = -1; dy <= 1; dy++)
+		{
+			for (dx = -1; dx <= 1; dx++)
+			{
+				unsigned int near, same, weight;
+
+				if (!dx && !dy)
+					continue;
+				near = world_ao_history_unpack(m, world_ao_pixels_fetch(m, image, ext3(m, GLSL_S_CLAMP, m->t_iv2,
+					op2(m, OP_I_ADD, m->t_iv2, at, op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2,
+					(unsigned int[]){ constant_int(m, dx), constant_int(m, dy) })), low, high)), NULL);
+				same = op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_LOGICAL_AND, m->t_bool,
+					compare(m, OP_F_ORD_GREATER_THAN, extract(m, near, 1), constant_float(m, 0.0f)),
+					compare(m, OP_F_ORD_LESS_THAN_EQUAL, ext1(m, GLSL_F_ABS, m->t_float, fsub(m, 1, extract(m, near, 1),
+					distance)), fmul(m, 1, constant_float(m, XGPU_WORLD_AO_HISTORY_DISTANCE), distance))),
+					compare(m, OP_F_ORD_GREATER_THAN_EQUAL, fdot(m, world_ao_unfold(m, op(m, OP_VECTOR_SHUFFLE, m->t_v2, 4,
+					(unsigned int[]){ near, near, 2, 3 })), n), constant_float(m, XGPU_WORLD_AO_HISTORY_NORMAL)));
+				weight = fselect(m, same, constant_float(m, dx && dy ? 1.0f : 2.0f), constant_float(m, 0.0f));
+				sum = fadd(m, 1, sum, fmul(m, 1, extract(m, near, 0), weight));
+				total = fadd(m, 1, total, weight);
+			}
+		}
+		store(m, out, construct4(m, fdiv(m, 1, sum, total), distance, extract(m, centre, 2), extract(m, centre, 3)));
+	}
 	selection_end(m, merge);
 }
 
@@ -8335,10 +8535,13 @@ BOOL xgpu_spirv_world_ao_pass(int which, const struct xgpu_spirv_options *option
 	}
 	module_begin(&m, EXECUTION_MODEL_FRAGMENT);
 	world_ao_declare(&m);
-	world_ao_pass_declare(&m, &pass, options->ray_queries);
+	world_ao_pass_declare(&m, &pass, which != XGPU_SPIRV_WORLD_AO_FILTER && options->ray_queries);
 	out = interface_variable(&m, m.t_v4, STORAGE_OUTPUT, 0, "world_ao_occlusion");
 	main_id = function_begin(&m);
-	world_ao_occlusion_main(&m, &pass, &state, out);
+	if (which == XGPU_SPIRV_WORLD_AO_FILTER)
+		world_ao_filter_main(&m, &pass, out);
+	else
+		world_ao_occlusion_main(&m, &pass, &state, out);
 	if (!module_end(&m, EXECUTION_MODEL_FRAGMENT, main_id, &state.locals, module))
 	{
 		free(state.locals.words);
@@ -8429,15 +8632,21 @@ layout(local_size_x = GROUP) in;
 uint job = gl_GlobalInvocationID.y, i = gl_GlobalInvocationID.x;
 uint rest = frame[job * 4], count = frame[job * 4 + 1], matrices = frame[job * 4 + 2], at = frame[job * 4 + 3];
 if (i < count) {
-  uint v = rest + i * 5; vec3 p = uintBitsToFloat(rests[v ..+2]); uint nodes = rests[v + 3];
+  uint v = rest + i * 8; vec3 p = uintBitsToFloat(rests[v ..+2]); uint nodes = rests[v + 3];
   float w = uintBitsToFloat(rests[v + 4]);
+  vec2 a = unpackHalf2x16(rests[v + 5]), b = unpackHalf2x16(rests[v + 6]), c = unpackHalf2x16(rests[v + 7]);
+  vec3 n = vec3(a, b.x), t = vec3(b.y, c);
   uint m0 = matrices + min(nodes & 0xFF, 63) * 12, m1 = matrices + min((nodes >> 8) & 0xFF, 63) * 12;
-  for each row k: out[at + i * 3 + k] = floatBitsToUint(mix(dot(row(m1, k), vec4(p, 1)), dot(row(m0, k), vec4(p, 1)), w));
+  uint o = at + i * 6;
+  for each row k: out[o + k] = floatBitsToUint(mix(dot(row(m1, k), vec4(p, 1)), dot(row(m0, k), vec4(p, 1)), w));
+  for each row k: n'[k] = mix(dot(row(m1, k).xyz, n), dot(row(m0, k).xyz, n), w); t' the same of t
+  out[o + 3] = packHalf2x16(n'.xy); out[o + 4] = packHalf2x16(vec2(n'.z, t'.x)); out[o + 5] = packHalf2x16(t'.yz);
 }
 
 the game's skinned vertex programs' blend of two nodes (nv2a_vsh.c's
-model programs: the position by each node's matrix, weighted). No loop: one
-vertex an invocation, its job's count bounding it. */
+model programs: the position by each node's matrix, weighted; the normal
+and tangent by its rotation, weighted, left for their reader to normalize).
+No loop: one vertex an invocation, its job's count bounding it. */
 
 /* a storage buffer of words at the skinning set's binding */
 static unsigned int rt_skin_buffer(struct module *m, unsigned int binding, BOOL written, const char *buffer_name)
@@ -8489,8 +8698,8 @@ BOOL xgpu_spirv_rt_skin(struct xgpu_spirv_module *module)
 	struct module m;
 	struct words locals = { 0 };
 	unsigned int rests, frame, out, invocation, main_id, id, job, i, rest, count, matrices, at, merge, v, p[3], nodes, w;
-	unsigned int bases[2];
-	int node, row, k;
+	unsigned int bases[2], o, axes[6], turned[6];
+	int node, row, k, which;
 
 	module_begin(&m, EXECUTION_MODEL_GL_COMPUTE);
 	rests = rt_skin_buffer(&m, XGPU_SPIRV_RT_SKIN_RESTS, FALSE, "rt_skin_rests");
@@ -8507,7 +8716,8 @@ BOOL xgpu_spirv_rt_skin(struct xgpu_spirv_module *module)
 	matrices = rt_skin_word(&m, frame, uadd(&m, job, constant_uint(&m, 2)));
 	at = rt_skin_word(&m, frame, uadd(&m, job, constant_uint(&m, 3)));
 	selection_begin(&m, op2(&m, OP_U_LESS_THAN, m.t_bool, i, count), &merge);
-	v = uadd(&m, rest, op2(&m, OP_I_MUL, m.t_uint, i, constant_uint(&m, 5)));
+	v = uadd(&m, rest, op2(&m, OP_I_MUL, m.t_uint, i, constant_uint(&m, XGPU_SPIRV_RT_SKIN_REST_WORDS)));
+	o = uadd(&m, at, op2(&m, OP_I_MUL, m.t_uint, i, constant_uint(&m, XGPU_SPIRV_RT_SKIN_OUT_WORDS)));
 	for (k = 0; k < 3; k++)
 		p[k] = rt_skin_float(&m, rests, uadd(&m, v, constant_uint(&m, (unsigned int)k)));
 	nodes = rt_skin_word(&m, rests, uadd(&m, v, constant_uint(&m, 3)));
@@ -8535,9 +8745,46 @@ BOOL xgpu_spirv_rt_skin(struct xgpu_spirv_module *module)
 		}
 		/* (the second node's, toward the first's by its weight) */
 		value = fadd(&m, 1, q[1], fmul(&m, 1, fsub(&m, 1, q[0], q[1]), w));
-		operands[0] = rt_skin_pointer(&m, out, uadd(&m, at, uadd(&m, op2(&m, OP_I_MUL, m.t_uint, i, constant_uint(&m, 3)),
-			constant_uint(&m, (unsigned int)row))));
+		operands[0] = rt_skin_pointer(&m, out, uadd(&m, o, constant_uint(&m, (unsigned int)row)));
 		operands[1] = op1(&m, OP_BITCAST, m.t_uint, value);
+		op_void(&m, OP_STORE, 2, operands);
+	}
+	/* its normal and tangent (halves: nx ny, nz tx, ty tz), turned by the
+	nodes' rotations as the position is moved by their matrices */
+	for (k = 0; k < 3; k++)
+	{
+		unsigned int pair = ext1(&m, GLSL_UNPACK_HALF_2X16, m.t_v2, rt_skin_word(&m, rests, uadd(&m, v,
+			constant_uint(&m, 5u + (unsigned int)k))));
+
+		axes[k * 2] = extract(&m, pair, 0);
+		axes[k * 2 + 1] = extract(&m, pair, 1);
+	}
+	for (which = 0; which < 2; which++)
+	{
+		for (row = 0; row < 3; row++)
+		{
+			unsigned int q[2];
+
+			for (node = 0; node < 2; node++)
+			{
+				unsigned int first = uadd(&m, bases[node], constant_uint(&m, (unsigned int)row * 4));
+
+				q[node] = fmul(&m, 1, rt_skin_float(&m, frame, first), axes[which * 3]);
+				for (k = 1; k < 3; k++)
+					q[node] = fadd(&m, 1, q[node], fmul(&m, 1, rt_skin_float(&m, frame, uadd(&m, first,
+						constant_uint(&m, (unsigned int)k))), axes[which * 3 + k]));
+			}
+			turned[which * 3 + row] = fadd(&m, 1, q[1], fmul(&m, 1, fsub(&m, 1, q[0], q[1]), w));
+		}
+	}
+	for (k = 0; k < 3; k++)
+	{
+		unsigned int operands[2], pair[2];
+
+		pair[0] = turned[k * 2];
+		pair[1] = turned[k * 2 + 1];
+		operands[0] = rt_skin_pointer(&m, out, uadd(&m, o, constant_uint(&m, 3u + (unsigned int)k)));
+		operands[1] = ext1(&m, GLSL_PACK_HALF_2X16, m.t_uint, construct(&m, 2, pair));
 		op_void(&m, OP_STORE, 2, operands);
 	}
 	selection_end(&m, merge);
@@ -10816,6 +11063,68 @@ static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, u
 		0.0f));
 }
 
+/* (lt/fog.glsl's FOG_PLANAR_RAMP: the planar fog density bitmap's 16
+texels, of 255) */
+static const float lt_fog_planar_ramp_texels[16] = { 0.0f, 3.0f, 11.0f, 24.0f, 42.0f, 64.0f, 88.0f, 114.0f, 141.0f,
+	167.0f, 191.0f, 213.0f, 231.0f, 244.0f, 252.0f, 255.0f };
+
+/* lt/fog.glsl's fog_planar_ramp at u (a float): the bitmap bilinear between
+its texels, clamped */
+static unsigned int lt_fog_planar_ramp(struct module *m, unsigned int u)
+{
+	unsigned int x = ext3(m, GLSL_F_CLAMP, m->t_float, fsub(m, 1, fmul(m, 1, u, constant_float(m, 16.0f)),
+		constant_float(m, 0.5f)), constant_float(m, 0.0f), constant_float(m, 15.0f));
+	unsigned int i = ext1(m, GLSL_FLOOR, m->t_float, x), j = ext2(m, GLSL_F_MIN, m->t_float, fadd(m, 1, i,
+		constant_float(m, 1.0f)), constant_float(m, 15.0f));
+	unsigned int at_i = constant_float(m, 0.0f), at_j = constant_float(m, 0.0f);
+	int k;
+
+	for (k = 1; k < 16; k++)
+	{
+		unsigned int value = constant_float(m, lt_fog_planar_ramp_texels[k] / 255.0f);
+		unsigned int place = constant_float(m, (float)k);
+
+		at_i = op3(m, OP_SELECT, m->t_float, compare(m, OP_F_ORD_EQUAL, i, place), value, at_i);
+		at_j = op3(m, OP_SELECT, m->t_float, compare(m, OP_F_ORD_EQUAL, j, place), value, at_j);
+	}
+	return ext3(m, GLSL_F_MIX, m->t_float, at_i, at_j, fsub(m, 1, x, i));
+}
+
+/* the fog's transmittance from the eye to the world point p (a vec3) at
+view distance z, as lt/fog.glsl's fog_transmittance and the compose have it
+(Halo's fog read exactly: no grid's cells), from the grid's fog record
+(its last row's texels 2 to 4: the plane, the atmospheric fog, the planar
+fog) */
+static unsigned int lt_fog_transmittance(struct module *m, struct pixel_state *state, unsigned int eye, unsigned int p,
+	unsigned int z)
+{
+	unsigned int image, raw, size, plane, atmospheric, planar, range, depth, a, e, h, f, zero = constant_float(m, 0.0f),
+		one = constant_float(m, 1.0f);
+
+	lt_grid_declare(m, state);
+	image = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), state->lt_grid);
+	raw = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &image);
+	size = image_size(m, raw, m->t_iv2);
+	plane = lt_grid_fetch(m, raw, size, constant_int(m, 2), constant_int(m, XGPU_LT_GRID_ROWS - 1));
+	atmospheric = lt_grid_fetch(m, raw, size, constant_int(m, 3), constant_int(m, XGPU_LT_GRID_ROWS - 1));
+	planar = lt_grid_fetch(m, raw, size, constant_int(m, 4), constant_int(m, XGPU_LT_GRID_ROWS - 1));
+	range = fmax_scalar(m, 1, fsub(m, 1, extract(m, atmospheric, 1), extract(m, atmospheric, 0)), 1.0e-6f);
+	depth = fmax_scalar(m, 1, extract(m, atmospheric, 3), 1.0e-6f);
+	/* (fog_ramp: the atmospheric bitmap, texel k k / 15) */
+	a = fmul(m, 1, extract(m, atmospheric, 2), fdiv(m, 1, ext3(m, GLSL_F_CLAMP, m->t_float, fsub(m, 1,
+		fmul(m, 1, fdiv(m, 1, fsub(m, 1, z, extract(m, atmospheric, 0)), range), constant_float(m, 16.0f)),
+		constant_float(m, 0.5f)), zero, constant_float(m, 15.0f)), constant_float(m, 15.0f)));
+	e = ext3(m, GLSL_F_CLAMP, m->t_float, fdiv(m, 1, fsub(m, 1, extract(m, plane, 3), fdot(m, xyz(m, plane), eye)), depth),
+		zero, one);
+	h = fdiv(m, 1, fsub(m, 1, extract(m, plane, 3), fdot(m, xyz(m, plane), p)), depth);
+	f = fmul(m, 1, fmul(m, 1, extract(m, planar, 1), lt_fog_planar_ramp(m, fdiv(m, 1, z,
+		fmax_scalar(m, 1, extract(m, planar, 0), 1.0e-6f)))), fadd(m, 1, e, fmul(m, 1, fsub(m, 1, one, e),
+		lt_fog_planar_ramp(m, h))));
+	a = ext3(m, GLSL_F_CLAMP, m->t_float, a, zero, one);
+	f = ext3(m, GLSL_F_CLAMP, m->t_float, f, zero, one);
+	return fmul(m, 1, fsub(m, 1, one, a), fsub(m, 1, one, f));
+}
+
 /* The volumetric fog (port/linux/vulkan/lt/fog.glsl: Halo's fog read as a
 medium lit by the light pass) for a blended draw with the ray-traced
 lighting, in its fog register's place. Classic: the fog's colour and the
@@ -10825,37 +11134,37 @@ the atmospheric ramp (z - start) / (opaque - start) (rasterizer_xbox.c's
 window fog constants), and the combiners read it so: a model's final
 combiner is (1 - fog.a) r0 + fog.a fog.rgb (rasterizer_xbox_models.c), the
 water's reflection is faded by 1 - fog.a and its base map's multiply by
-fog.a + (1 - fog.a) t0 (rasterizer_xbox_water.c). Here: the medium's
-transmittance T from the eye to the fragment and its in-scattered light S
-there, the light grid's fog layout read trilinear at the fragment's place
-and view distance (lt_grid_light's cells). The draw blends in Halo's gamma
-as it always has (~/dev/rt2-material-pass.md R5), so the register keeps the
-classic form, lerp(colour, fog.rgb, fog.a): its factor is the medium's
-coverage 1 - T, its colour the medium's own toward the eye, S / (1 - T), in
-that gamma (so T colour + S). Where the draw's classic fog colour is a
-blend's neutral (black: an additive draw's; white: a multiplying draw's),
-the fog only fades it to that neutral by T, as classic does, the medium's
-light added once by what is behind. Where the grid is not made yet (its 1x1
-stand-in: not live), the classic register. As GLSL:
+fog.a + (1 - fog.a) t0 (rasterizer_xbox_water.c). Here the classic
+register lit by the air: its coverage Halo's, its colour times the light in
+the fog over the open air's there (lane V's, the light grid's fog layout,
+read trilinear at the fragment's place and view distance: lt_grid_light's
+cells), in linear light, the draw blending in Halo's gamma as it always has
+(~/dev/rt2-material-pass.md R5). In the open air the light is the open
+air's and the register Halo's exactly. Not the medium's own colour, its
+in-scattered light over its coverage read from the cells: past a surface a
+column's points are under it, where the planar fog's share is deeper, so a
+transparent on the ground (c10's swamp water) took the colour of the cells
+past it by how far into their slice it lay, in bands. Where the draw's
+classic fog colour is a blend's neutral (black: an additive draw's; white: a
+multiplying draw's) it is kept, the fog fading the draw to it as classic
+does. Where the grid is not made yet (its 1x1 stand-in: not live), the
+classic register. As GLSL:
 
-g = grid_fog(); T = g.a; neutral = all(fog_color <= 0) || all(fog_color >= 1);
-fog = live ? vec4(neutral ? fog_color : pow(max(g.rgb, 0) / max(1 - T, 1e-6), 1 / 2.2), 1 - T) : classic */
+g = grid_fog(); neutral = all(fog_color <= 0) || all(fog_color >= 1);
+fog = live && !neutral ? vec4(pow(pow(fog_color, 2.2) * max(g.rgb, 0), 1 / 2.2), classic.a) : classic */
 static unsigned int lt_fog_register(struct module *m, struct pixel_state *state, unsigned int classic)
 {
-	unsigned int live, fog, transmittance, coverage, colour, medium, black, white, neutral;
+	unsigned int live, fog, colour, medium, black, white, neutral;
 
 	(void)lt_grid_light(m, state, 0, &live, &fog);
-	transmittance = saturate(m, 1, extract(m, fog, 3));
-	coverage = fsub(m, 1, constant_float(m, 1.0f), transmittance);
-	colour = xyz(m, uniform(m, U_FOG_COLOR, -1));
-	medium = ext2(m, GLSL_POW, m->t_v3, fdiv(m, 3, fmax_scalar(m, 3, xyz(m, fog), 0.0f),
-		splat(m, 3, fmax_scalar(m, 1, coverage, 1.0e-6f))),
-		constant_splat(m, 3, 1.0f / 2.2f));
+	colour = xyz(m, classic);
+	medium = ext2(m, GLSL_POW, m->t_v3, fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, colour, 0.0f),
+		constant_splat(m, 3, 2.2f)), fmax_scalar(m, 3, xyz(m, fog), 0.0f)), constant_splat(m, 3, 1.0f / 2.2f));
 	black = op1(m, OP_ALL, m->t_bool, op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3, colour, constant_splat(m, 3, 0.0f)));
 	white = op1(m, OP_ALL, m->t_bool, op2(m, OP_F_ORD_GREATER_THAN_EQUAL, m->t_bv3, colour,
 		constant_splat(m, 3, 1.0f)));
 	neutral = op2(m, OP_LOGICAL_OR, m->t_bool, black, white);
-	return select_n(m, 4, live, vec4_of(m, select_n(m, 3, neutral, colour, medium), coverage), classic);
+	return select_n(m, 4, live, vec4_of(m, select_n(m, 3, neutral, colour, medium), extract(m, classic, 3)), classic);
 }
 
 /* HALO_LT_GRID_VIEW: what a draw the grid lights reads of it (lt_grid_view) */
@@ -11076,6 +11385,12 @@ Handbook of Chemistry and Physics, "Index of refraction of water"), air's
 1.0003 taken as 1 (its difference is under the fourth figure) */
 #define WATER_REFRACTIVE_INDEX 1.333f
 
+/* the refraction's march along its bent ray (water_refraction): its
+steps, each twice as far as the one before, and the halvings that find
+where it goes behind the screen's surface within the step it did */
+#define REFRACTION_STEPS 8
+#define REFRACTION_REFINES 5
+
 /* a depth copy's texel at a pixel (an ivec2), as the game has it */
 static unsigned int refraction_depth_at(struct module *m, struct pixel_state *state, unsigned int image, unsigned int pixel)
 {
@@ -11096,34 +11411,28 @@ the reflection's own (texture 3's DOT_REFLECT_SPECULAR lookup: the bump
 map's ripples in the world, refract_normal), the surface point the water's
 vertex position in the world, the eye and the view's transforms the
 window's (the uniforms' effect_unproject[0], [1] and effect_eye[0]:
-refraction_uniforms). How far under the surface the ray goes is how far the
-straight ray went to the surface behind it, from the depth's copy (texture
-2): the bent ray's point at that distance, projected, is where the screen
-is read. The base map's multiply and the reflection, Halo's own, are drawn
+refraction_uniforms). The bent ray is marched against the depth's copy
+(texture 2) as far as the straight ray went under the water, and the screen
+read where it first goes behind the surface the copy shows (the march's
+own comment, below). The base map's multiply and the reflection, Halo's own, are drawn
 over it after. As GLSL:
 
 vec3 v = normalize(xWorldPosition - eye[0].xyz), n = normalize(refract_normal);
-bool below = dot(n, v) > 0.0;      (the eye under the water: out of it into the air)
+vec3 plane = cross(dFdx(xWorldPosition), dFdy(xWorldPosition));
+bool below = dot(v, plane) * dot(n, plane) > 0.0;      (the eye under the water's surface: out of it into the air)
 n = below ? -n : n;
 vec3 t = refract(v, n, below ? WATER_REFRACTIVE_INDEX : 1.0 / WATER_REFRACTIVE_INDEX);
 vec4 f = unproject[0] * gl_FragCoord.x + unproject[1] * gl_FragCoord.y + unproject[2] * depth(pixel) + unproject[3];
 bool open = depth(pixel) >= 1.0 || f.w <= 0.0;      (nothing under it: the ray's direction, a point at infinity)
-vec4 q = open ? vec4(t, 0.0) : vec4(xWorldPosition + t * length(f.xyz / f.w - xWorldPosition), 1.0);
-vec4 w = vec4(dot(project[0], q), dot(project[1], q), dot(project[2], q), dot(project[3], q));
-vec2 bent = w.xy / w.w;
-vec3 plane = cross(dFdx(xWorldPosition), dFdy(xWorldPosition));
-vec4 g = unproject[0] * bent.x + unproject[1] * bent.y + unproject[2] * depth(bent) + unproject[3];
-bool under = w.w > 0.0 && (depth(bent) >= 1.0 || g.w <= 0.0 ||
-	sign(dot(g.xyz / g.w - xWorldPosition, plane)) != sign(dot(eye[0].xyz - xWorldPosition, plane)));
-vec2 at = under ? bent : gl_FragCoord.xy;
+vec2 at = (the march along t from xWorldPosition: below);
 colour = vec4(dot(t, t) > 0.0 ? textureLod(screen, at / textureSize(screen, 0), 0.0).rgb : vec3(0.0), 1.0);
 
-The screen holds what the bent ray meets only where the surface drawn at
-the bent pixel lies beyond the water's surface from the eye (the plane
-through the pixel's surface point, its geometric normal: water is level);
-where something on the eye's side of it is drawn there (an object standing
-in the water, out of it), the copy has nothing of what is under the water
-at that pixel, and the pixel's own (the straight ray's) is read. At total
+The screen holds what the bent ray meets only where the surface it goes
+behind lies beyond the water's surface from the eye (the plane through the
+pixel's surface point, its geometric normal: water is level:
+refraction_under); where something on the eye's side of it is drawn there
+(an object standing out of the water), the copy has nothing of what is
+under the water there, and the pixel's own texel is read. At total
 internal reflection (the eye under the water, past the critical angle) no
 light crosses the surface: none (refract's 0), the reflection Halo adds
 the whole of it. */
@@ -11149,12 +11458,36 @@ static unsigned int refraction_under(struct module *m, struct pixel_state *state
 		op2(m, OP_LOGICAL_NOT_EQUAL, m->t_bool, side_there, side_eye));
 }
 
+/* whether the depth copy's surface at the pixel a world point r projects
+to is nearer the eye than r (water_refraction's march): r has gone behind
+what the screen shows there; also where r is behind the eye. Nothing there
+(the far plane, a point at infinity) is never nearer */
+static unsigned int refraction_behind(struct module *m, struct pixel_state *state, unsigned int depth_image,
+	unsigned int last, const unsigned int columns[4], const unsigned int rows[4], unsigned int r, unsigned int eye)
+{
+	unsigned int zero = constant_float(m, 0.0f), one = constant_float(m, 1.0f), q, w, at, at_pixel, there, g, nearer;
+
+	q = vec4_of(m, r, one);
+	w = vec4_parts(m, fdot(m, rows[0], q), fdot(m, rows[1], q), fdot(m, rows[2], q), fdot(m, rows[3], q));
+	at = fdiv(m, 2, xy(m, w), splat(m, 2, extract(m, w, 3)));
+	at_pixel = ext3(m, GLSL_S_CLAMP, m->t_iv2, op1(m, OP_CONVERT_F_TO_S, m->t_iv2, at),
+		op(m, OP_COMPOSITE_CONSTRUCT, m->t_iv2, 2, (unsigned int[]){ constant_int(m, 0), constant_int(m, 0) }), last);
+	there = refraction_depth_at(m, state, depth_image, at_pixel);
+	g = fadd(m, 4, fadd(m, 4, fadd(m, 4, fscale(m, 4, columns[0], extract(m, at, 0)), fscale(m, 4, columns[1],
+		extract(m, at, 1))), fscale(m, 4, columns[2], there)), columns[3]);
+	nearer = op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_LOGICAL_AND, m->t_bool,
+		compare(m, OP_F_ORD_LESS_THAN, there, one), compare(m, OP_F_ORD_GREATER_THAN, extract(m, g, 3), zero)),
+		compare(m, OP_F_ORD_GREATER_THAN_EQUAL, ext1(m, GLSL_LENGTH, m->t_float, fsub(m, 3, r, eye)),
+		ext1(m, GLSL_LENGTH, m->t_float, fsub(m, 3, effect_point(m, g), eye))));
+	return op2(m, OP_LOGICAL_OR, m->t_bool, compare(m, OP_F_ORD_LESS_THAN_EQUAL, extract(m, w, 3), zero), nearer);
+}
+
 static unsigned int water_refraction(struct module *m, struct pixel_state *state)
 {
 	unsigned int sampled_type = type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE);
 	unsigned int image_type = type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE);
-	unsigned int frag, p, eye, v, n, below, t, depth_image, screen, last, pixel, here, f, open, under_length, q, w;
-	unsigned int bent, plane, side_eye, under, at, size, texel, colour;
+	unsigned int frag, p, eye, v, n, below, t, depth_image, screen, last, pixel, here, f, open, q, w;
+	unsigned int bent, plane, side_eye, at, size, texel, colour, valid;
 	unsigned int columns[4], rows[4], operands[4], zero = constant_float(m, 0.0f), one = constant_float(m, 1.0f);
 	int index;
 
@@ -11180,10 +11513,18 @@ static unsigned int water_refraction(struct module *m, struct pixel_state *state
 	frag = load(m, m->t_v4, state->frag_coord);
 	p = pixel_input(m, state, state->in_world_position, m->t_v3);
 	eye = xyz(m, uniform(m, U_EFFECT_EYE, 0));
-	/* Snell's law at the rippled surface */
+	/* Snell's law at the rippled surface. Which side of the water the eye
+	is on is the surface's, not a ripple's: the plane through the pixel's
+	surface point (its geometric normal, the screen's derivatives' cross,
+	turned to the ripples' side). A ripple's normal turned from the eye (a
+	wave's far slope, any view near grazing) was taken for the eye under
+	the water: refracted from water into air at past the critical angle,
+	total internal reflection, no light, black blotches in the troughs and
+	speckles toward the horizon */
 	v = ext1(m, GLSL_NORMALIZE, m->t_v3, fsub(m, 3, p, eye));
 	n = ext1(m, GLSL_NORMALIZE, m->t_v3, state->refract_normal);
-	below = compare(m, OP_F_ORD_GREATER_THAN, fdot(m, n, v), zero);
+	plane = ext2(m, GLSL_CROSS, m->t_v3, op1(m, OP_DPDX, m->t_v3, p), op1(m, OP_DPDY, m->t_v3, p));
+	below = compare(m, OP_F_ORD_GREATER_THAN, fmul(m, 1, fdot(m, v, plane), fdot(m, n, plane)), zero);
 	n = select_n(m, 3, below, fneg(m, 3, n), n);
 	t = ext3(m, GLSL_REFRACT, m->t_v3, v, n, op3(m, OP_SELECT, m->t_float, below,
 		constant_float(m, WATER_REFRACTIVE_INDEX), constant_float(m, 1.0f / WATER_REFRACTIVE_INDEX)));
@@ -11201,46 +11542,84 @@ static unsigned int water_refraction(struct module *m, struct pixel_state *state
 		extract(m, frag, 1))), fscale(m, 4, columns[2], here)), columns[3]);
 	open = op2(m, OP_LOGICAL_OR, m->t_bool, compare(m, OP_F_ORD_GREATER_THAN_EQUAL, here, one),
 		compare(m, OP_F_ORD_LESS_THAN_EQUAL, extract(m, f, 3), zero));
-	under_length = ext1(m, GLSL_LENGTH, m->t_float, fsub(m, 3, effect_point(m, f), p));
-	q = select_n(m, 4, open, vec4_of(m, t, zero), vec4_of(m, fadd(m, 3, p, fscale(m, 3, t, under_length)), one));
-	/* the bent point on the screen */
-	w = vec4_parts(m, fdot(m, rows[0], q), fdot(m, rows[1], q), fdot(m, rows[2], q), fdot(m, rows[3], q));
-	bent = fdiv(m, 2, xy(m, w), splat(m, 2, extract(m, w, 3)));
-	/* (what the screen shows there under the water's plane, beyond it from
-	the eye) */
-	plane = ext2(m, GLSL_CROSS, m->t_v3, op1(m, OP_DPDX, m->t_v3, p), op1(m, OP_DPDY, m->t_v3, p));
 	side_eye = compare(m, OP_F_ORD_GREATER_THAN, fdot(m, fsub(m, 3, eye, p), plane), zero);
-	under = refraction_under(m, state, depth_image, last, columns, bent, p, plane, side_eye);
-	under = op2(m, OP_LOGICAL_AND, m->t_bool, compare(m, OP_F_ORD_GREATER_THAN, extract(m, w, 3), zero), under);
-	/* port: with the light pass, the first-person weapon is in the window's
-	colour and depth when the water draws (the compose lit it before the
-	transparents; classic draws it after them): a bent point on it took the
-	pixel's own unbent texel, a halo about the weapon where the water's
-	refraction stopped. The weapon is never what lies under the water, and
-	its pixels cannot be told in the depth copy (its stencil mark is not
-	copied), so where the bent point is not under the water the bend is
-	stepped back toward the pixel (3/4, 1/2, 1/4 of it) to the first point
-	that is, the unbent texel only where none is: the halo shrinks to where
-	the occluder covers the whole bend. Only the light pass's refraction
-	(lt_refraction); classic's water draws no refraction pass */
+	/* port: the bent ray marched against the depth's copy, the screen read
+	where it first goes behind the surface the copy shows: what it meets.
+	It was taken as far along the bend as the straight ray went to the
+	surface behind the pixel (then as deep as that surface), and the
+	screen read wherever that point projected if the surface drawn there
+	was under the water's plane at all: but b30's floor rises toward the
+	beach, so the straight ray toward a deep, far point meets the shallow
+	floor (and the rocks) far nearer the eye, and the deep water was read
+	from the shallows: the surf drawn into the far water, and where the
+	point fell on a rock, the bend stepped back to 3/4, 1/2 or 1/4 of
+	itself, the rock's outline repeated as bands into the water behind it
+	(the more, the narrower the field of view: the scope's). Now the ray is
+	walked out to the straight ray's length in REFRACTION_STEPS steps, each
+	twice as far as the one before, and the first that is behind the copy's
+	surface found to REFRACTION_REFINES halvings; where that surface is not
+	under the water (a rock standing out of it, the first-person weapon,
+	which the compose lit before the transparents), what the ray meets is
+	hidden and the pixel's own texel is read, as classic's water shows it.
+	Where nothing is behind the surface at the pixel (open: past the
+	world's floor, where the planar fog is drawn at the far plane, or the
+	sky), the medium under it is the same whichever way the ray bends: the
+	pixel's own texel too. As GLSL:
+
+	bool behind(vec3 r)      (the copy's surface at r's pixel nearer the eye than r)
 	{
-		static const float shares[3] = { 0.25f, 0.5f, 0.75f };
-		unsigned int straight = xy(m, frag), offset = fsub(m, 2, bent, straight), w_valid;
+		vec4 w = vec4(dot(project[0], vec4(r, 1.0)), ..., dot(project[3], vec4(r, 1.0)));
+		vec2 at = w.xy / w.w;
+		vec4 g = unproject[0] * at.x + unproject[1] * at.y + unproject[2] * depth(at) + unproject[3];
+		return w.w <= 0.0 || (depth(at) < 1.0 && g.w > 0.0 && distance(r, eye) >= distance(g.xyz / g.w, eye));
+	}
+	float far = length(f.xyz / f.w - xWorldPosition), lo = 0.0, hi = far;
+	bool found = false;
+	for (int k = 1; k <= REFRACTION_STEPS; k++)
+	{
+		float u = far * (exp2(k) - 1.0) / (exp2(REFRACTION_STEPS) - 1.0);
+		bool b = behind(xWorldPosition + t * u);
+		hi = !found && b ? u : hi; lo = !found && !b ? u : lo; found = found || b;
+	}
+	for (int i = 0; i < REFRACTION_REFINES; i++)
+	{
+		float mid = 0.5 * (lo + hi);
+		bool b = behind(xWorldPosition + t * mid);
+		hi = found && b ? mid : hi; lo = found && !b ? mid : lo;
+	}
+	vec4 w = project(xWorldPosition + t * (found ? hi : far));
+	vec2 bent = w.xy / w.w;
+	vec2 at = !open && w.w > 0.0 && under(bent) ? bent : gl_FragCoord.xy; */
+	{
+		unsigned int far = ext1(m, GLSL_LENGTH, m->t_float, fsub(m, 3, effect_point(m, f), p));
+		unsigned int lo = zero, hi = far, found = constant_bool(m, FALSE), u, behind;
 		int k;
 
-		w_valid = compare(m, OP_F_ORD_GREATER_THAN, extract(m, w, 3), zero);
-		at = straight;
-		/* (from the nearest to the pixel out: each farther one that is under
-		the water taken in its place) */
-		for (k = 0; k < 3; k++)
+		for (k = 1; k <= REFRACTION_STEPS; k++)
 		{
-			unsigned int point = fadd(m, 2, straight, fscale(m, 2, offset, constant_float(m, shares[k])));
-			unsigned int point_under = op2(m, OP_LOGICAL_AND, m->t_bool, w_valid,
-				refraction_under(m, state, depth_image, last, columns, point, p, plane, side_eye));
-
-			at = select_n(m, 2, point_under, point, at);
+			u = fmul(m, 1, far, constant_float(m, (float)((1u << k) - 1u) / (float)((1u << REFRACTION_STEPS) - 1u)));
+			behind = refraction_behind(m, state, depth_image, last, columns, rows, fadd(m, 3, p, fscale(m, 3, t, u)), eye);
+			hi = op3(m, OP_SELECT, m->t_float, op2(m, OP_LOGICAL_AND, m->t_bool, op1(m, OP_LOGICAL_NOT, m->t_bool, found),
+				behind), u, hi);
+			lo = op3(m, OP_SELECT, m->t_float, op2(m, OP_LOGICAL_AND, m->t_bool, op1(m, OP_LOGICAL_NOT, m->t_bool, found),
+				op1(m, OP_LOGICAL_NOT, m->t_bool, behind)), u, lo);
+			found = op2(m, OP_LOGICAL_OR, m->t_bool, found, behind);
 		}
-		at = select_n(m, 2, under, bent, at);
+		for (k = 0; k < REFRACTION_REFINES; k++)
+		{
+			u = fmul(m, 1, constant_float(m, 0.5f), fadd(m, 1, lo, hi));
+			behind = refraction_behind(m, state, depth_image, last, columns, rows, fadd(m, 3, p, fscale(m, 3, t, u)), eye);
+			hi = op3(m, OP_SELECT, m->t_float, op2(m, OP_LOGICAL_AND, m->t_bool, found, behind), u, hi);
+			lo = op3(m, OP_SELECT, m->t_float, op2(m, OP_LOGICAL_AND, m->t_bool, found,
+				op1(m, OP_LOGICAL_NOT, m->t_bool, behind)), u, lo);
+		}
+		q = vec4_of(m, fadd(m, 3, p, fscale(m, 3, t, op3(m, OP_SELECT, m->t_float, found, hi, far))), one);
+		w = vec4_parts(m, fdot(m, rows[0], q), fdot(m, rows[1], q), fdot(m, rows[2], q), fdot(m, rows[3], q));
+		bent = fdiv(m, 2, xy(m, w), splat(m, 2, extract(m, w, 3)));
+		valid = op2(m, OP_LOGICAL_AND, m->t_bool, op2(m, OP_LOGICAL_AND, m->t_bool, op1(m, OP_LOGICAL_NOT, m->t_bool, open),
+			compare(m, OP_F_ORD_GREATER_THAN, extract(m, w, 3), zero)),
+			refraction_under(m, state, depth_image, last, columns, bent, p, plane, side_eye));
+		at = select_n(m, 2, valid, bent, xy(m, frag));
 	}
 	/* the screen there */
 	{
@@ -11253,6 +11632,54 @@ static unsigned int water_refraction(struct module *m, struct pixel_state *state
 		operands[2] = IMAGE_OPERANDS_LOD;
 		operands[3] = zero;
 		texel = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands);
+	}
+	/* port: the bend shows only as much as the water's fog lets through.
+	Where the march met a rock and read the pixel's own texel, its outline
+	stood as a pale column up the far water beside the bent reads: the
+	screen's texels are the compose's, each surface seen through the fog
+	along its own pixel's straight ray (T L + S, lt/compose.frag's fogged),
+	the pixel's own texel the far floor through a long path under the water,
+	a bent read the floor just under the surface through a short one, and
+	under lane V's lit fog those two fogs differ (lavender toward the
+	horizon, teal near). What the bend moves is the floor seen through the
+	fog, T L, not the fog: so the bent read is taken by the share the
+	pixel's own fog lets through, T at its straight surface (Halo's fog
+	read exactly, lt_fog_transmittance), and the pixel's own texel for the
+	rest. Where that fog hides the floor (deep water) the pixel shows what
+	classic's does, and a fallback beside it is the same; in the shallows
+	the floor bends. (The fogs cannot be taken out of the texels instead:
+	what the screen shows over the floor is not all at the floor's depth,
+	the surf drawn before the water is at the surface.) As GLSL (lin(x) =
+	pow(x, 2.2)):
+
+	float share = valid && live ? fog_transmittance(eye, f.xyz / f.w, w(f)) : 1.0;
+	colour = pow(mix(lin(own.rgb), lin(texel.rgb), share), vec3(1.0 / 2.2)) */
+	{
+		unsigned int live, share, own, mixed, operands_own[4];
+
+		lt_grid_declare(m, state);
+		{
+			unsigned int image = load(m, type_sampled_image(m, DIM_2D, FALSE, FALSE, TRUE), state->lt_grid);
+			unsigned int raw = op(m, OP_IMAGE, type_sampled_image(m, DIM_2D, FALSE, FALSE, FALSE), 1, &image);
+
+			live = op1(m, OP_LOGICAL_NOT, m->t_bool, op2(m, OP_S_LESS_THAN, m->t_bool,
+				op2(m, OP_COMPOSITE_EXTRACT, m->t_int, image_size(m, raw, m->t_iv2), 0),
+				constant_int(m, 3 * XGPU_LT_GRID_WIDTH)));
+		}
+		share = lt_fog_transmittance(m, state, eye, effect_point(m, f),
+			fdot(m, rows[3], vec4_of(m, effect_point(m, f), one)));
+		share = op3(m, OP_SELECT, m->t_float, op2(m, OP_LOGICAL_AND, m->t_bool, valid, live), share, one);
+		operands_own[0] = load(m, sampled_type, state->refract_screen);
+		operands_own[1] = fdiv(m, 2, xy(m, frag), size);
+		operands_own[2] = IMAGE_OPERANDS_LOD;
+		operands_own[3] = zero;
+		own = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands_own);
+		mixed = ext3(m, GLSL_F_MIX, m->t_v3,
+			ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, own), 0.0f), constant_splat(m, 3, 2.2f)),
+			ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, texel), 0.0f), constant_splat(m, 3, 2.2f)),
+			splat(m, 3, share));
+		texel = vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, mixed, 0.0f), constant_splat(m, 3, 1.0f / 2.2f)),
+			extract(m, texel, 3));
 	}
 	colour = select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, fdot(m, t, t), zero), xyz(m, texel),
 		constant_splat(m, 3, 0.0f));
@@ -11320,9 +11747,14 @@ static unsigned int lt_reflection_texel(struct module *m, struct pixel_state *st
 	/* (glass: its ray's radiance alone, a miss's what the pass gives the
 	opaque reflections' misses (the compose's reflected radiance there:
 	lt/indirect.glsl's specular_main), never the glass tag's cube map, so
-	glass and the opaque surfaces about it reflect alike) */
+	glass and the opaque surfaces about it reflect alike. With lt2, a glass's
+	reflection is anchored to classic's as the opaque ones are (a 2: lt/
+	lt2_reflect_glass_anchor.comp): the cube map's texel, linear, times the
+	traced reflection's ratio to its mean over the glass about the pixel.
+	As GLSL: rgb = s.a > 1.5 ? pow(cube.rgb, 2.2) * s.rgb : s.rgb) */
 	if (glass)
-		rgb = xyz(m, s);
+		rgb = select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, extract(m, s, 3), constant_float(m, 1.5f)),
+			fmul(m, 3, linear, xyz(m, s)), xyz(m, s));
 	rgb = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, rgb, 0.0f), constant_splat(m, 3, 1.0f / 2.2f));
 	/* (HALO_RT_REFLECTIONS_VIEW=1: green by the hits' share, red the rest) */
 	if (rt_reflections_view() == 1)

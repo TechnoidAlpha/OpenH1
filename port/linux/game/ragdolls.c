@@ -91,20 +91,40 @@ had the tick before, each part moving and turning as the animation moved it
 and for the first quarter second is pulled toward the animation's pose as
 it goes on - half the way a tick at first, less each tick - then left to
 fall limp (ragdoll_drive). A big blow's starts as before: from the pose at
-the death, moving as the game threw it but no
-faster than 6 m/s (Halo's blasts throw a body at 15 m/s and more, 20 m and
-further; a ragdoll a body's length or two; a local player's own, which the
-camera follows, as the game threw it), and the blow that killed it
-(object_damage_aftermath) adds to that: an explosion spreads the limbs from
-its centre, the nearest the most; a shot pushes the part nearest its line
-(3.5 m/s at least) and knocks the whole body back; a melee blow throws the
-whole body along it at 12 m/s or more. A blow that strikes a ragdoll wakes
-it and throws it again. The render finds a ragdoll in the cluster it lies
-in, not only where the game has its body.
+the death, moving as the game threw it, and the blow that killed it
+(object_damage_aftermath) bends it: an explosion spreads the limbs from its
+centre, the nearest the most; a shot pushes the part nearest its line (3.5
+m/s at least), a melee blow the same a little upward (6 m/s at least), and
+their neighbours half as much. A blow that strikes a ragdoll wakes it and
+bends it again. A blow's pushes are relative (their mean by mass taken out):
+the whole body moves only as the game moves it.
+
+The ragdoll follows its body (ragdoll_follow), so that what is drawn stays
+where the game's melee blows, grenades and shots find the body: it flops
+freely, but goes where the game has the body. A blow that throws the game's
+body (a grenade's blast) throws every part of the ragdoll as it changed the
+body's velocity, and one that does not move it (a melee blow on a dead body)
+only bends the ragdoll; the game's body moving (sliding, pushed, still
+thrown from the death) moves the ragdoll with it, and its root (the pelvis),
+more than 9 cm across from the body's root node, is drawn back toward it
+smoothly, the whole ragdoll at once (at least 0.75 m/s, 3 m/s at most, over
+the body's own motion), never slowed when it already goes that way faster,
+so its fall is its own. Not while it is pulled toward its death animation,
+nor in a vehicle's hit's first quarter second, while the hull strikes it
+(then it goes where the game throws the body, ahead of the vehicle). One asleep wakes when the game moves its body.
+Before, the ragdolls were thrown by blows of their own (a melee blow at 12
+m/s and more, a body's launch no faster than 6 m/s) and drifted from their
+bodies: metres from where the game hit them (#1768). Another way would make
+the ragdolls game state, the game's body and hits following the ragdoll,
+which needs Jolt to be deterministic across machines and in saved games and
+checkpoints: not done. The render finds a ragdoll in the cluster it lies in,
+not only where the game has its body.
 
 The budget: four awake at most, twelve kept (asleep, drawn as they came to
 rest). One falls asleep when Jolt puts it to sleep, when no part has moved
-1.5 mm a tick for half a second, or after ten seconds awake; a death past
+1.5 mm a tick for half a second, or after ten seconds awake, and wakes to
+follow its body when the game moves it 6 cm (with no room among the awake,
+let go once it has moved 6 m, its body drawn as the game has it); a death past
 four awake puts to sleep one nearly at rest, else waits up to three seconds
 (its death animation playing) and starts from where that has it; two start
 in a tick at most; past twelve kept, the one asleep and not drawn longest is
@@ -113,12 +133,14 @@ revert or a saved game lets every one go.
 
 debug.ragdolls (config.toml): 1 a log line each time a ragdoll starts,
 sleeps, wakes or is let go, and the cost every ten seconds while any is
-kept; 2 each rig too. With it the console's "ragdolls" commands
-(ragdolls_command) test them: "ragdolls stats", "ragdolls boom|shoot|
-headshot|backshot|punch|kill [count] [range] [name]" (a grenade's blast
-beside, a rifle bullet - at the chest, the head, or from behind -, a melee
-blow or a plain kill of the nearest living characters, those whose tag's
-name holds name, or other players' with "players"), "ragdolls ram [count]
+kept; 2 each rig too, and how far each one's root is from its body's, each
+tick it is awake and each second it sleeps. With it the console's
+"ragdolls" commands (ragdolls_command) test them: "ragdolls stats",
+"ragdolls boom|shoot|headshot|backshot|punch|kill [count] [range] [name]"
+(a grenade's blast beside, a rifle bullet - at the chest, the head, or from
+behind -, a melee blow or a plain kill of the nearest living characters,
+those whose tag's name holds name, or other players' with "players", or of
+the last body to die, dead, with "body"), "ragdolls ram [count]
 [range] [name]" (a Warthog, empty, sent into them), "ragdolls drive" (a
 Warthog where the player stands, the player driving it: debug.test_input's
 move drives it into those "ragdolls spawn" stood), "ragdolls spawn [count]
@@ -303,25 +325,37 @@ enum
 /* the limp body node radius when the graph gives none, and its bounds */
 #define RAGDOLL_DEFAULT_RADIUS 0.03f
 #define RAGDOLL_MAXIMUM_RADIUS 0.07f
-/* the most a body's own motion starts its ragdoll with (6 m/s), world
-units a tick */
-#define RAGDOLL_LAUNCH_SPEED (6.0f / 3.048f / TICKS_PER_SECOND)
 /* moved less than this in a tick (1.5 mm): still */
 #define RAGDOLL_STILL 0.0005f
-/* a shot's least push (3.5 m/s), world units a tick */
+/* a shot's least push on the part it meets (3.5 m/s), world units a tick */
 #define RAGDOLL_SHOT_SPEED (3.5f / 3.048f / TICKS_PER_SECOND)
-/* the shot that kills knocks the whole body back along it, a little
-upward: at least 3.5 m/s, at most 6 */
-#define RAGDOLL_SHOT_KNOCKBACK (3.5f / 3.048f / TICKS_PER_SECOND)
-#define RAGDOLL_SHOT_KNOCKBACK_SCALE 0.5f
-/* a melee blow's least push (12 m/s), world units a tick: the whole body
-thrown along it (the damage category melee) */
-#define RAGDOLL_MELEE_SPEED (12.0f / 3.048f / TICKS_PER_SECOND)
+/* a melee blow's least push on the part it meets (6 m/s), world units a
+tick (the damage category melee) */
+#define RAGDOLL_MELEE_SPEED (6.0f / 3.048f / TICKS_PER_SECOND)
 #define RAGDOLL_DAMAGE_CATEGORY_MELEE 6
-/* the most an impulse adds to a part (8 m/s); a melee blow's whole body
-throw, 14 */
+/* the most a blow pushes a part (8 m/s), and any push (14) */
 #define RAGDOLL_MAXIMUM_IMPULSE (8.0f / 3.048f / TICKS_PER_SECOND)
 #define RAGDOLL_MELEE_MAXIMUM (14.0f / 3.048f / TICKS_PER_SECOND)
+/* a ragdoll follows its body (ragdoll_follow): its root this far across
+from the body's root node (world units: 9 cm) is left be; further, drawn
+toward it at three times the distance beyond that a second, at least 0.75 m/s
+and at most 3 m/s over the body's own motion, 12 m/s in all, its speed
+changed by 0.75 m/s a tick at most */
+#define RAGDOLL_FOLLOW_SLACK 0.03f
+#define RAGDOLL_FOLLOW_RATE (3.0f / TICKS_PER_SECOND)
+#define RAGDOLL_FOLLOW_SLOWEST (0.75f / 3.048f / TICKS_PER_SECOND)
+#define RAGDOLL_FOLLOW_CLOSING (3.0f / 3.048f / TICKS_PER_SECOND)
+#define RAGDOLL_FOLLOW_FASTEST (12.0f / 3.048f / TICKS_PER_SECOND)
+#define RAGDOLL_FOLLOW_STEP (0.75f / 3.048f / TICKS_PER_SECOND)
+/* asleep, its body moved this far by the game (world units: 6 cm): woken to
+follow it */
+#define RAGDOLL_FOLLOW_WAKE 0.02f
+/* a body the game moves faster than this (world units a tick: 30 m/s) was
+put there, not moved: not followed that tick */
+#define RAGDOLL_FOLLOW_JUMP (30.0f / 3.048f / TICKS_PER_SECOND)
+/* a vehicle's hit: the ragdoll left to the hull's blow this long (ticks: a
+quarter second) before it follows the body the game threw ahead */
+#define RAGDOLL_FOLLOW_STRUCK_TICKS 8
 /* the death animation: the ragdoll takes over this far through it at the
 latest, or when the trunk leans this much further from upright than at the
 death (radians: 30 degrees) */
@@ -354,7 +388,8 @@ for each metre up (1.7: 30 degrees; ragdoll_vehicle_ramp) */
 /* a ragdoll this far from its body's root node is let go (world units:
 150 m; only a body put elsewhere) */
 #define RAGDOLL_TETHER 50.0f
-/* asleep, its body moved this far by the game: let go (world units: 6 m) */
+/* asleep, its body moved this far by the game with no room among the awake
+to follow it: let go (world units: 6 m) */
 #define RAGDOLL_BODY_MOVED 2.0f
 /* the drawn sphere: around the parts, this much more */
 #define RAGDOLL_SPHERE_MARGIN 0.12f
@@ -490,6 +525,12 @@ struct ragdoll
 	float spin[RAGDOLL_MAXIMUM_BODIES][3];
 	/* the ticks left of the pull toward the death animation's pose */
 	short drive_ticks;
+	/* its body's root node and its velocity (world units a tick) where the
+	game had them the last tick (ragdoll_follow), and whether a blow struck
+	the body since */
+	real_point3d game_root;
+	real_vector3d game_velocity;
+	boolean blow;
 };
 
 /* why a ragdoll takes over from the body (the log's words) */
@@ -2444,21 +2485,56 @@ static void ragdoll_push(
 	particle->previous.z -= direction->k * per_step;
 }
 
-/* a blow: an explosion throws each part from its centre, the nearest the
-most, a little upward; a melee blow the whole body along it; a shot the
-part nearest its line, and its neighbours half as much, and the shot that
-kills (killing) the whole body back too */
-static void ragdoll_apply_note(
+/* a blow's pushes on a ragdoll's parts, less their mean by mass (previous:
+each part's before them): a blow bends the body, its limbs flung apart, but
+moves the whole of it only as the game moves the body (ragdoll_follow) */
+static void ragdoll_pushes_relative(
 	struct ragdoll *ragdoll,
-	struct ragdoll_damage_note const *note,
-	boolean killing)
+	real_point3d const *previous)
 {
+	struct ragdoll_rig const *rig = &ragdoll_rigs[ragdoll - ragdolls];
+	real_vector3d mean = { 0.f, 0.f, 0.f };
+	real mass = 0.f;
 	short index;
 
+	for (index = 0; index < ragdoll->particle_count; index++)
+	{
+		struct ragdoll_particle const *particle = &ragdoll->particles[index];
+		real part = index < rig->body_count && rig->bodies[index].mass > 0.f ? rig->bodies[index].mass : 1.f;
+
+		mean.i += part * (previous[index].x - particle->previous.x);
+		mean.j += part * (previous[index].y - particle->previous.y);
+		mean.k += part * (previous[index].z - particle->previous.z);
+		mass += part;
+	}
+	if (!(mass > 0.f))
+		return;
+	for (index = 0; index < ragdoll->particle_count; index++)
+	{
+		struct ragdoll_particle *particle = &ragdoll->particles[index];
+
+		particle->previous.x += mean.i / mass;
+		particle->previous.y += mean.j / mass;
+		particle->previous.z += mean.k / mass;
+	}
+}
+
+/* a blow: an explosion throws each part from its centre, the nearest the
+most, a little upward; a melee blow or a shot the part nearest its line, and
+its neighbours half as much (a melee blow a little upward). Only the body
+bent: the pushes are relative (ragdoll_pushes_relative), the whole body
+moving only as the game throws it */
+static void ragdoll_apply_note(
+	struct ragdoll *ragdoll,
+	struct ragdoll_damage_note const *note)
+{
+	real_point3d previous[RAGDOLL_MAXIMUM_PARTICLES];
+	short index;
+
+	for (index = 0; index < ragdoll->particle_count; index++)
+		previous[index] = ragdoll->particles[index].previous;
 	if (note->explosion)
 	{
-		real_vector3d pushes[RAGDOLL_MAXIMUM_PARTICLES];
-		real_vector3d mean = { 0.f, 0.f, 0.f };
 		real nearest = REAL_MAX, farthest = 0.f;
 
 		for (index = 0; index < ragdoll->particle_count; index++)
@@ -2471,43 +2547,26 @@ static void ragdoll_apply_note(
 		for (index = 0; index < ragdoll->particle_count; index++)
 		{
 			struct ragdoll_particle *particle = &ragdoll->particles[index];
-			real_vector3d *push = &pushes[index];
+			real_vector3d push;
 			real distance = ragdoll_distance(&note->origin, &particle->position);
 			real near = farthest > nearest ? 1.f - (distance - nearest) / (farthest - nearest) : 1.f;
 			real speed = MIN(note->speed, RAGDOLL_MAXIMUM_IMPULSE) * (0.3f + 0.7f * near);
 
-			ragdoll_between(&note->origin, &particle->position, push);
-			if (ragdoll_normalize(push) < 1e-5f)
-				*push = note->direction;
-			push->k += 0.25f;
-			ragdoll_normalize(push);
-			push->i *= speed;
-			push->j *= speed;
-			push->k *= speed;
-			mean.i += push->i / ragdoll->particle_count;
-			mean.j += push->j / ragdoll->particle_count;
-			mean.k += push->k / ragdoll->particle_count;
-		}
-		/* (the blast spreads the limbs, the nearest the most: the whole body
-		is thrown as the game threw it, which its motion already has) */
-		for (index = 0; index < ragdoll->particle_count; index++)
-		{
-			real_vector3d spread;
-			real speed;
-
-			spread.i = pushes[index].i - mean.i;
-			spread.j = pushes[index].j - mean.j;
-			spread.k = pushes[index].k - mean.k;
-			speed = ragdoll_normalize(&spread);
-			ragdoll_push(&ragdoll->particles[index], &spread, speed);
+			ragdoll_between(&note->origin, &particle->position, &push);
+			if (ragdoll_normalize(&push) < 1e-5f)
+				push = note->direction;
+			push.k += 0.25f;
+			ragdoll_normalize(&push);
+			ragdoll_push(particle, &push, speed);
 		}
 	}
 	else
 	{
 		short nearest = NONE;
 		real nearest_distance = REAL_MAX;
-		real speed = note->melee ? MAX(note->speed, RAGDOLL_MELEE_SPEED) :
-			MIN(MAX(note->speed, RAGDOLL_SHOT_SPEED), RAGDOLL_MAXIMUM_IMPULSE);
+		real speed = MIN(MAX(note->speed, note->melee ? RAGDOLL_MELEE_SPEED : RAGDOLL_SHOT_SPEED),
+			RAGDOLL_MAXIMUM_IMPULSE);
+		real_vector3d direction = note->direction;
 
 		for (index = 0; index < ragdoll->particle_count; index++)
 		{
@@ -2527,35 +2586,17 @@ static void ragdoll_apply_note(
 			return;
 		if (note->melee)
 		{
-			/* (a melee blow: the whole body thrown along it, a little upward,
-			the part nearest its line a quarter harder, so it turns as it
-			goes) */
-			real_vector3d throw_direction = note->direction;
-
-			throw_direction.k += 0.3f;
-			ragdoll_normalize(&throw_direction);
-			for (index = 0; index < ragdoll->particle_count; index++)
-				ragdoll_push(&ragdoll->particles[index], &throw_direction, speed * 0.85f);
-			ragdoll_push(&ragdoll->particles[nearest], &throw_direction, speed * 0.25f);
-			return;
+			direction.k += 0.3f;
+			ragdoll_normalize(&direction);
 		}
-		ragdoll_push(&ragdoll->particles[nearest], &note->direction, speed);
+		ragdoll_push(&ragdoll->particles[nearest], &direction, speed);
 		for (index = 0; index < ragdoll->particle_count; index++)
 		{
 			if (ragdoll->particles[index].parent == nearest || ragdoll->particles[nearest].parent == index)
-				ragdoll_push(&ragdoll->particles[index], &note->direction, speed * 0.5f);
-		}
-		if (killing)
-		{
-			real_vector3d back = note->direction;
-			real knockback = PIN(note->speed * RAGDOLL_SHOT_KNOCKBACK_SCALE, RAGDOLL_SHOT_KNOCKBACK, RAGDOLL_LAUNCH_SPEED);
-
-			back.k += 0.25f;
-			ragdoll_normalize(&back);
-			for (index = 0; index < ragdoll->particle_count; index++)
-				ragdoll_push(&ragdoll->particles[index], &back, knockback);
+				ragdoll_push(&ragdoll->particles[index], &direction, speed * 0.5f);
 		}
 	}
+	ragdoll_pushes_relative(ragdoll, previous);
 }
 
 /* ---------- Jolt's ragdoll */
@@ -2825,25 +2866,6 @@ static short ragdoll_slot_new(
 	return chosen;
 }
 
-/* the body is a local player's own unit (its dead camera follows where the
-game has it) */
-static boolean ragdoll_local_player_body(
-	long object_index)
-{
-	short local_player_index;
-
-	for (local_player_index = 0; local_player_index < MAXIMUM_LOCAL_PLAYERS; local_player_index++)
-	{
-		long player_index = local_player_get_player_index(local_player_index);
-		struct player_datum *player = player_index != NONE ? player_get(player_index) : NULL;
-
-		/* (player_died has it as its dead unit) */
-		if (player && (player->unit_index == object_index || player->dead_unit_index == object_index))
-			return TRUE;
-	}
-	return FALSE;
-}
-
 /* a part's spin as a pose's node turned from before to now in a tick
 (radians a second, the world's axes), no faster than a ragdoll's start */
 static void ragdoll_spin(
@@ -2956,22 +2978,10 @@ static boolean ragdoll_start(
 	ragdoll_start_pose = NULL;
 	if (made)
 	{
-		/* (the body's own motion, as the game threw it; no faster than a
-		blast plausibly throws a body, but a local player's own, which the
-		camera follows) */
+		/* (the body's own motion, as the game threw it: the ragdoll goes
+		where the game's body goes, ragdoll_follow) */
 		if (!ragdoll_finite((real_point3d const *)&velocity))
 			velocity = *global_zero_vector3d;
-		if (!ragdoll_local_player_body(object_index))
-		{
-			real speed = ragdoll_length(&velocity);
-
-			if (speed > RAGDOLL_LAUNCH_SPEED)
-			{
-				velocity.i *= RAGDOLL_LAUNCH_SPEED / speed;
-				velocity.j *= RAGDOLL_LAUNCH_SPEED / speed;
-				velocity.k *= RAGDOLL_LAUNCH_SPEED / speed;
-			}
-		}
 		/* (from the tick before but another animation now - landed, its
 		airborne death over -: the whole body moving as it last moved) */
 		if (animated && !same_animation)
@@ -3041,7 +3051,7 @@ static boolean ragdoll_start(
 			particle->previous.z = particle->position.z - moved.k / RAGDOLL_SUBSTEPS;
 		}
 		if (note)
-			ragdoll_apply_note(ragdoll, note, TRUE);
+			ragdoll_apply_note(ragdoll, note);
 		made = ragdoll_jolt_start(ragdoll, rig);
 	}
 	if (!made)
@@ -3063,6 +3073,9 @@ static boolean ragdoll_start(
 	ragdoll->body = object->object.position;
 	ragdoll->started_tick = ragdoll_ticks;
 	ragdoll->struck = from && from->handoff == _ragdoll_handoff_vehicle;
+	ragdoll->game_root = live[ragdoll->particles[0].node_index].position;
+	ragdoll->game_velocity = object->object.translational_velocity;
+	ragdoll->blow = FALSE;
 	ragdoll->drawn_frame = ragdoll_frames;
 	ragdoll_pose_make(ragdoll);
 	ragdoll_slot_by_object[absolute_index] = (unsigned char)(slot + 1);
@@ -3177,6 +3190,28 @@ static boolean ragdoll_step(
 	else if (ragdoll->awake_ticks >= RAGDOLL_AWAKE_TICKS)
 		ragdoll_sleep(ragdoll, "awake too long");
 	return TRUE;
+}
+
+/* (debug.ragdolls 2) how far a ragdoll's root is from its body's root node,
+where the game has the body: a line a tick while it is awake, a second while
+it sleeps */
+static void ragdoll_log_apart(
+	struct ragdoll const *ragdoll,
+	struct object_datum *object)
+{
+	real_matrix4x3 const *live = (real_matrix4x3 const *)object_header_block_get(ragdoll->object_index,
+		&object->object.node_matrices);
+	real_point3d const *root = &ragdoll->particles[0].position;
+	real_point3d const *body = &live[ragdoll->particles[0].node_index].position;
+	real dx = body->x - root->x, dy = body->y - root->y;
+
+	if (ragdolls_debug() < 2 || (ragdoll->state != _ragdoll_awake && ragdoll_ticks % TICKS_PER_SECOND != 0))
+		return;
+	platform_log("ragdolls: %08lx apart, tick %lu, %s: root %.3f %.3f %.3f, the body's %.3f %.3f %.3f: %.3f m, "
+		"%.3f m across", (unsigned long)ragdoll->object_index, ragdoll_ticks, ragdoll->state == _ragdoll_awake ?
+		"awake" : "asleep", (double)root->x, (double)root->y, (double)root->z, (double)body->x, (double)body->y,
+		(double)body->z, (double)(ragdoll_distance(root, body) * RAGDOLL_JOLT_METRES),
+		sqrt((double)(dx * dx + dy * dy)) * RAGDOLL_JOLT_METRES);
 }
 
 /* the body a ragdoll is of, while it is still a dead body (NULL: let go, why
@@ -3587,6 +3622,97 @@ static void ragdoll_drive(
 	}
 }
 
+/* a tick of an awake ragdoll, before the step: it follows its body where
+the game has it. A blow that threw the body since the last tick throws every
+part of the ragdoll alike, as the game changed the body's velocity (a blow
+the game's body does not move moves only the ragdoll's limbs:
+ragdoll_apply_note); and its root, further across than RAGDOLL_FOLLOW_SLACK
+from the body's root node, is drawn toward it, moving as the body moves and
+closing the distance, by a velocity along the way to it, every part alike
+(the body moved, not bent; never slowed when it already goes that way faster:
+its own fall kept). So what is drawn stays where the game's hits find the
+body. Not while it is pulled toward its death animation (ragdoll_drive), nor
+in a vehicle's hit's first quarter second, while the hull strikes it */
+static void ragdoll_follow(
+	struct ragdoll *ragdoll,
+	struct object_datum *object)
+{
+	real_matrix4x3 const *live = (real_matrix4x3 const *)object_header_block_get(ragdoll->object_index,
+		&object->object.node_matrices);
+	struct ragdoll_rig const *rig = &ragdoll_rigs[ragdoll - ragdolls];
+	real_point3d const *body = &live[ragdoll->particles[0].node_index].position;
+	real_vector3d change = { 0.f, 0.f, 0.f }, velocity = { 0.f, 0.f, 0.f }, moved, gap;
+	real mass = 0.f, distance;
+	short index;
+
+	if (ragdoll->jolt == NONE || ragdoll->jolt_generation != physics_jolt_generation() || !ragdoll_finite(body))
+		return;
+	/* (a blow: the body's velocity as the game changed it) */
+	if (ragdoll->blow)
+	{
+		change.i = object->object.translational_velocity.i - ragdoll->game_velocity.i;
+		change.j = object->object.translational_velocity.j - ragdoll->game_velocity.j;
+		change.k = object->object.translational_velocity.k - ragdoll->game_velocity.k;
+		if (!ragdoll_finite((real_point3d const *)&change) || ragdoll_length(&change) > RAGDOLL_FOLLOW_JUMP)
+			change = *global_zero_vector3d;
+	}
+	/* (the body's motion this tick, and the ragdoll's: its parts' by mass) */
+	ragdoll_between(&ragdoll->game_root, body, &moved);
+	if (!ragdoll_finite((real_point3d const *)&moved) || ragdoll_length(&moved) > RAGDOLL_FOLLOW_JUMP)
+		moved = *global_zero_vector3d;
+	for (index = 0; index < ragdoll->particle_count; index++)
+	{
+		struct ragdoll_particle const *particle = &ragdoll->particles[index];
+		real part = index < rig->body_count && rig->bodies[index].mass > 0.f ? rig->bodies[index].mass : 1.f;
+
+		velocity.i += part * (particle->position.x - particle->previous.x);
+		velocity.j += part * (particle->position.y - particle->previous.y);
+		velocity.k += part * (particle->position.z - particle->previous.z);
+		mass += part;
+	}
+	if (mass > 0.f)
+	{
+		velocity.i /= mass;
+		velocity.j /= mass;
+		velocity.k /= mass;
+	}
+	/* (drawn toward the body across: its height is the ground's and the
+	pose's, the fall's) */
+	ragdoll_between(&ragdoll->particles[0].position, body, &gap);
+	gap.k = 0.f;
+	distance = ragdoll_normalize(&gap);
+	/* (not the tick it started, or a blow struck: its parts' motion then is
+	what they start with, not what they moved) */
+	if (distance > RAGDOLL_FOLLOW_SLACK && !ragdoll->blow && ragdoll->started_tick != ragdoll_ticks &&
+		ragdoll->drive_ticks <= 0 && !(ragdoll->struck && ragdoll->age < RAGDOLL_FOLLOW_STRUCK_TICKS))
+	{
+		real want = MIN(ragdoll_dot(&moved, &gap) +
+			PIN((distance - RAGDOLL_FOLLOW_SLACK) * RAGDOLL_FOLLOW_RATE, RAGDOLL_FOLLOW_SLOWEST, RAGDOLL_FOLLOW_CLOSING),
+			RAGDOLL_FOLLOW_FASTEST);
+		real speed = ragdoll_dot(&velocity, &gap);
+
+		if (speed < want)
+		{
+			real step = MIN(want - speed, RAGDOLL_FOLLOW_STEP);
+
+			change.i += gap.i * step;
+			change.j += gap.j * step;
+			change.k += gap.k * step;
+		}
+	}
+	if (change.i == 0.f && change.j == 0.f && change.k == 0.f)
+		return;
+	{
+		float add[3];
+
+		add[0] = change.i * RAGDOLL_JOLT_METRES * TICKS_PER_SECOND;
+		add[1] = change.j * RAGDOLL_JOLT_METRES * TICKS_PER_SECOND;
+		add[2] = change.k * RAGDOLL_JOLT_METRES * TICKS_PER_SECOND;
+		for (index = 0; index < ragdoll->particle_count; index++)
+			physics_jolt_rig_add_velocity(ragdoll->jolt, index, add);
+	}
+}
+
 /* ---------- public code: the game's side */
 
 void ragdolls_reset(
@@ -3720,14 +3846,14 @@ void ragdolls_note_damage(
 		note->object_index = NONE;
 		return;
 	}
-	/* (a ragdoll struck: thrown again, awake) */
+	/* (a ragdoll struck: its body bent by the blow, awake; the whole of it
+	thrown only as the game throws the body, ragdoll_follow) */
 	ragdoll = ragdoll_of_object(object_index);
 	if (ragdoll && ragdoll->jolt != NONE && (note->explosion || note->melee || note->speed > 0.f))
 	{
 		real_point3d before[RAGDOLL_MAXIMUM_PARTICLES];
-		real_vector3d direction = note->direction;
-		real speed = MIN(note->speed, RAGDOLL_LAUNCH_SPEED);
 
+		ragdoll->blow = TRUE;
 		/* (its bodies still, what the blow gives them their velocities:
 		ragdoll_jolt_kick) */
 		for (index = 0; index < ragdoll->particle_count; index++)
@@ -3743,19 +3869,7 @@ void ragdolls_note_damage(
 				platform_log("ragdolls: %08lx (%s) woken by a blow", (unsigned long)object_index,
 					ragdoll_object_name(object_index));
 		}
-		ragdoll_apply_note(ragdoll, note, FALSE);
-		/* (the whole body thrown as object_damage_aftermath throws it - a
-		little upward -, no faster than a body's launch) */
-		direction.k += 0.45f;
-		if (speed > 0.f && ragdoll_normalize(&direction) > 1e-5f)
-		{
-			for (index = 0; index < ragdoll->particle_count; index++)
-			{
-				ragdoll->particles[index].previous.x -= direction.i * speed / RAGDOLL_SUBSTEPS;
-				ragdoll->particles[index].previous.y -= direction.j * speed / RAGDOLL_SUBSTEPS;
-				ragdoll->particles[index].previous.z -= direction.k * speed / RAGDOLL_SUBSTEPS;
-			}
-		}
+		ragdoll_apply_note(ragdoll, note);
 		ragdoll_jolt_kick(ragdoll, before);
 	}
 }
@@ -3897,17 +4011,18 @@ void ragdolls_tick(
 	if (awake && physics_jolt_exists())
 	{
 		/* (those that took over from a death animation pulled toward it a
-		moment) */
+		moment; each following its body) */
 		for (slot = 0; slot < RAGDOLL_SLOTS; slot++)
 		{
 			struct ragdoll *ragdoll = &ragdolls[slot];
 			struct object_datum *object;
 			short reason;
 
-			if (ragdoll->state == _ragdoll_awake && ragdoll->drive_ticks > 0 &&
-				(object = ragdoll_body(ragdoll, &reason)) != NULL)
+			if (ragdoll->state == _ragdoll_awake && (object = ragdoll_body(ragdoll, &reason)) != NULL)
 			{
-				ragdoll_drive(ragdoll, object);
+				if (ragdoll->drive_ticks > 0)
+					ragdoll_drive(ragdoll, object);
+				ragdoll_follow(ragdoll, object);
 			}
 		}
 		ragdoll_world_update();
@@ -3936,16 +4051,42 @@ void ragdolls_tick(
 			ragdoll_release(slot, reason);
 			continue;
 		}
-		/* (asleep, its body moved far by the game - pushed by a vehicle, put
-		elsewhere by a script -: drawn as the game has it again; not while
-		the game's body is still flying from the death) */
-		if (ragdoll->state == _ragdoll_asleep && ragdoll_ticks - ragdoll->started_tick < RAGDOLL_FLIGHT_TICKS)
+		/* (asleep, its body moved by the game - thrown, still sliding from
+		the death, pushed by a vehicle -: woken to follow it, with room among
+		the awake; with none, once it has moved far, drawn as the game has it
+		again, but not while the game's body is still flying from the death) */
+		if (ragdoll->state == _ragdoll_asleep && woken_awake < RAGDOLL_ACTIVE && ragdoll->jolt != NONE &&
+			ragdoll->jolt_generation == physics_jolt_generation() &&
+			ragdoll_distance(&ragdoll->body, &object->object.position) > RAGDOLL_FOLLOW_WAKE)
+		{
+			physics_jolt_rig_set_active(ragdoll->jolt, TRUE);
+			ragdoll->state = _ragdoll_awake;
+			ragdoll->still_ticks = 0;
+			ragdoll->awake_ticks = 0;
+			ragdoll->woken = ++ragdoll_sequence;
+			ragdoll_stats.woken++;
+			woken_awake++;
+			if (ragdolls_debug())
+				platform_log("ragdolls: %08lx (%s) woken: its body moved", (unsigned long)ragdoll->object_index,
+					ragdoll_object_name(ragdoll->object_index));
+		}
+		else if (ragdoll->state == _ragdoll_asleep && ragdoll_ticks - ragdoll->started_tick < RAGDOLL_FLIGHT_TICKS)
 			ragdoll->body = object->object.position;
 		else if (ragdoll->state == _ragdoll_asleep &&
 			ragdoll_distance(&ragdoll->body, &object->object.position) > RAGDOLL_BODY_MOVED)
 		{
 			ragdoll_release(slot, _ragdoll_released_body_moved);
 			continue;
+		}
+		/* (where the game has its body this tick: the next tick's
+		ragdoll_follow moves it as the body moved since) */
+		{
+			real_matrix4x3 const *live = (real_matrix4x3 const *)object_header_block_get(ragdoll->object_index,
+				&object->object.node_matrices);
+
+			ragdoll->game_root = live[ragdoll->particles[0].node_index].position;
+			ragdoll->game_velocity = object->object.translational_velocity;
+			ragdoll->blow = FALSE;
 		}
 		kept++;
 		if (ragdoll->state == _ragdoll_asleep && ragdoll->jolt != NONE &&
@@ -3966,7 +4107,10 @@ void ragdolls_tick(
 			}
 		}
 		if (ragdoll->state != _ragdoll_awake)
+		{
+			ragdoll_log_apart(ragdoll, object);
 			continue;
+		}
 		awake++;
 		ragdoll_stats.steps++;
 		if (!ragdoll_step(ragdoll, object, &reason))
@@ -3974,6 +4118,8 @@ void ragdolls_tick(
 			ragdoll_release(slot, reason);
 			kept--;
 		}
+		else
+			ragdoll_log_apart(ragdoll, object);
 	}
 	if (ragdolls_out_of_memory())
 		return;
@@ -4029,6 +4175,20 @@ real_matrix4x3 *ragdolls_drawn_pose(
 		return NULL;
 	ragdoll->drawn_frame = ragdoll_frames;
 	return ragdoll->pose;
+}
+
+boolean ragdolls_body_center(
+	long object_index,
+	real_point3d *center)
+{
+	struct ragdoll const *ragdoll = ragdoll_of_object(object_index);
+	struct object_datum const *object;
+
+	if (!ragdoll || ragdoll->node_count < 1 || !(object = object_try_and_get(object_index)))
+		return FALSE;
+	matrix4x3_transform_point(&ragdoll->pose[0],
+		&object_definition_get(object->definition_index)->object.bounding_offset, center);
+	return TRUE;
 }
 
 boolean ragdolls_frame_begin(
@@ -4117,7 +4277,8 @@ short ragdolls_find_rendered(
 
 /* the living characters nearest the first local player's unit within range,
 whose tag's name holds filter ("" any; "players": other players' units, else
-none of them): at most count, nearest first */
+none of them): at most count, nearest first; "body": the last body to die,
+dead */
 static short ragdoll_test_targets(
 	long *targets,
 	short count,
@@ -4138,6 +4299,18 @@ static short ragdoll_test_targets(
 	*player_index_reference = player_index;
 	if (!unit || count <= 0)
 		return 0;
+	/* ("body": the last body to die, dead) */
+	if (!strcmp(filter, "body"))
+	{
+		object = ragdoll_last_death != NONE ? object_try_and_get(ragdoll_last_death) : NULL;
+		if (!object || !TEST_FLAG(object->object.damage_flags, _object_dead_bit) ||
+			ragdoll_distance(&object->object.position, &unit->object.position) > range)
+		{
+			return 0;
+		}
+		targets[0] = ragdoll_last_death;
+		return 1;
+	}
 	object_iterator_new(&iterator, _object_mask_biped, 0);
 	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL &&
 		candidate_count < (short)NUMBEROF(candidates))

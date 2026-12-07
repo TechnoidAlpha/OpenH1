@@ -116,9 +116,6 @@ the integrands are smooth on each piece, so this is exact to the float */
 /* (halo_dynamic_lights.h's HALO_DYNAMIC_LIGHTS_FLASHLIGHTS: the backend's
 flashlight table's slots) */
 #define LT_FLASHLIGHT_SLOTS 4
-/* the object lamps a view's pass takes (xgpu_vulkan_lt_lights.h's
-XGPU_VULKAN_LT_OBJECT_LAMPS_MAXIMUM) */
-#define LT_OBJECT_LAMPS_SENT 512
 
 /* ---------- the game's math, as real_math.h has it */
 
@@ -181,14 +178,14 @@ static void lt_left(struct xgpu_stream_lt_light *out)
 }
 
 /* the suns after count records; the count of all */
-static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *lights, int count)
+static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *lights, int count, int maximum)
 {
 	int live = in->live, index;
 	short sky_index = (short)in->sky_index;
 
 	if (!in->has_sky)
 		return count;
-	for (index = 0; index < in->sky_light_count && count < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
+	for (index = 0; index < in->sky_light_count && count < maximum; index++)
 	{
 		struct lt_input_sky_light const *light = &in->sky_lights[index];
 		struct xgpu_stream_lt_light *out = &lights[count];
@@ -219,13 +216,16 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		lt_copy3(out->power, colour[0] * light->power * out->power_scale, colour[1] * light->power * out->power_scale,
 			colour[2] * light->power * out->power_scale);
 		out->angular_diameter = light->diameter;
+		/* (a sun's range: how far its shadow rays reach, the tag's test
+		distance, as the lightmap tool traced them; 0 not said) */
+		out->range = light->test_distance;
 		count++;
 	}
 	/* (lit live: the sky's outdoor ambient radiosity, a dome of that
 	radiance over the whole sphere (the lightmap tool's uniform sky; below
 	the horizon the ground stands in front of it), forward up, its angular
 	diameter the whole turn) */
-	if (live && count < XGPU_STREAM_LT_LIGHTS_MAXIMUM)
+	if (live && count < maximum)
 	{
 		struct xgpu_stream_lt_light *out = &lights[count];
 		float const *color = in->ambient_color;
@@ -429,13 +429,13 @@ static long lt_copy_parent(struct lt_input_light const *lights, long game_count,
 
 /* the lights' records and the suns', every float finite: the count */
 int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,
-	struct xgpu_stream_lt_light *records)
+	struct xgpu_stream_lt_light *records, int maximum)
 {
 	long index, game_count = in->game_count, count = in->light_count;
 	int written = 0, flashlights = 0;
 	float reach_energy = lt_reach_energy(in) / lt_window_energy();
 
-	for (index = 0; index < count && written < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
+	for (index = 0; index < count && written < maximum; index++)
 	{
 		struct lt_input_light const *light = &lights[index];
 		struct xgpu_stream_lt_light *out = &records[written];
@@ -492,9 +492,11 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			if (light->carrier_exists && light->carrier_projectile)
 				out->flags |= XGPU_LT_LIGHT_PROJECTILE;
 		}
-		/* (its owner in every mode: the top parent of the object it is on,
-		a held weapon's holder (world_rt_owner is the handle's arithmetic
-		alone). dynamic_lights.c records one only with ray-traced shadows,
+		/* (its owner in every mode: the object it is on as the ray-traced
+		scene has it, a held weapon's holder, not its top parent, which
+		on a vehicle's rider is the vehicle (world_proxies_source_rays_object;
+		world_rt_owner is the handle's arithmetic alone). dynamic_lights.c
+		records one only with ray-traced shadows,
 		and none for its own lights, the ammo counter's in its holder's
 		hands among them. The pass's rays leave the owner out, and its
 		lights never light the owner's own surfaces (the old light pass's
@@ -533,6 +535,14 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 				out->flags |= XGPU_LT_LIGHT_GEL;
 				out->gel_tag = definition->gel_index;
 			}
+			/* (the game draws a spot with a gel and a highlight in a specular
+			pass of its own, out to the specular radius along its beam:
+			rasterizer_xbox_environment.c's _specular_light_begin. The lane's
+			highlight takes that pass's term: lt/lt2_direct_classic.glsl) */
+			if (definition->falloff_cosine != -1.0f && definition->gel_index != NONE &&
+				!(definition->definition_flags & (1u << LT_DEFINITION_NO_SPECULAR_BIT)) &&
+				definition->specular_radius_multiplier > 0.0f)
+				out->spot_specular_radius = definition->specular_radius_multiplier * light->radius;
 		}
 		else if (light->flags & XGPU_LT_LIGHT_PANEL_FLAG)
 			out->kind = XGPU_LT_LIGHT_PANEL;
@@ -556,7 +566,12 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			if ((light->flags & XGPU_LT_LIGHT_FLASHLIGHT) && !(light->flags & XGPU_LT_LIGHT_MODELS_ONLY) &&
 				flashlights < LT_FLASHLIGHT_SLOTS)
 			{
-				out->gel_slot = flashlights++;
+				/* (its gel cube itself where the scene has it, its texels whole,
+				projected per pixel as the game does: the table's cookie, 80
+				texels square and warped, lost the gel's rings) */
+				out->gel_slot = light->gel_texture_slot ? (int)(XGPU_LT_GEL_TEXTURE + light->gel_texture_slot) :
+					flashlights;
+				flashlights++;
 				if (light->object != NONE && light->has_lamp)
 					lt_copy3(out->emitter, light->lamp[0], light->lamp[1], light->lamp[2]);
 			}
@@ -573,11 +588,24 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 			out->kind = XGPU_LT_LIGHT_POINT;
 			out->cone_inner = out->cone_outer = -1.0f;
 		}
+		/* (a vehicle's headlight: a spot through a gel on a vehicle, the
+		Warthog's "headlights light", lit while it has a driver; the
+		ray-traced lighting gives it a gain of its own, lt/lt2_lights.glsl's
+		LT2_HEADLIGHT_GAIN) */
+		if (out->kind == XGPU_LT_LIGHT_SPOT && (out->flags & XGPU_LT_LIGHT_GEL) &&
+			!(out->flags & XGPU_LT_LIGHT_FLASHLIGHT) && light->carrier_exists && light->carrier_vehicle)
+			out->flags |= XGPU_LT_LIGHT_HEADLIGHT;
 		/* (the emitter's size: what is seen to glow there, lt_lights_inputs.h's
 		visible_radius; a panel's its own area (light_sources.c: radius
 		squared in its cone offset); nothing seen, a point) */
 		out->emitter_radius = out->kind == XGPU_LT_LIGHT_PANEL ? (light->cone_offset > 0.0f ?
 			sqrtf(light->cone_offset) : 0.0f) : light->visible_radius > 0.0f ? light->visible_radius : 0.0f;
+		/* (the thing that glows is about the light, whole: the object it is
+		on (a projectile's light, a powerup's own: lt_lights.c gave them its
+		bounding sphere), or its effect's glowing particles (an explosion's
+		fireball, a bolt's impact flash: their spread about it)) */
+		if (out->kind != XGPU_LT_LIGHT_PANEL && out->emitter_radius > 0.0f && light->glowing)
+			out->flags |= XGPU_LT_LIGHT_GLOWING_EMITTER;
 		/* (the power: its flux from the game's light, once its kind is
 		known, above) */
 		out->power_scale = lt_power_scale(out, source, reach_energy);
@@ -590,11 +618,51 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		if (in->live)
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
 		written++;
+		/* (a vehicle's headlight from its lamps, its light shared among them
+		(lt_lights.c's lt_headlight_lamps): each lamp its emitter, where its
+		light and its beam leave from, its gel projected from there in the
+		gel's frame (lt2_lights.glsl's lt2_light_gel), the lamps a few inches
+		apart, their pools on the ground the tags' all but exactly. Its
+		position stays the game's, the projector's on the hood, as the
+		game's light block has it (xgpu_vulkan_lt2_lights_grid.c's
+		lt2_record finds a record by it; its copies are added after it,
+		lt2_changing). The first lamp this record, the rest its copies,
+		numbered among its copies as the game's lights' are) */
+		if ((out->flags & XGPU_LT_LIGHT_HEADLIGHT) && light->lamp_count > 0)
+		{
+			unsigned int lamp, lamps = light->lamp_count;
+
+			/* (and its classic term shared too: the game's draws its lights
+			added in its gamma, so each lamp's colour as drawn a lamps'th of
+			the light's, its power a lamps'th of the power: the scale back to
+			that colour (xgpu_vulkan_lt2_lights_grid.c's lt2_classic_scale, 1
+			over power_scale) lamps^-1.2 of the light's) */
+			for (channel = 0; channel < 3; channel++)
+				out->power[channel] /= (float)lamps;
+			out->power_scale *= powf((float)lamps, 1.2f);
+			lt_copy3(out->emitter, light->lamps[0][0], light->lamps[0][1], light->lamps[0][2]);
+			for (lamp = 1; lamp < lamps && written < maximum; lamp++)
+			{
+				struct xgpu_stream_lt_light *copy = &records[written];
+				unsigned int number = 1;
+				int other;
+
+				*copy = *out;
+				lt_copy3(copy->emitter, light->lamps[lamp][0], light->lamps[lamp][1], light->lamps[lamp][2]);
+				for (other = 0; other < written; other++)
+				{
+					if (records[other].id[0] == copy->id[0] && (records[other].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_COPY)
+						number++;
+				}
+				copy->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_COPY << 24) | number;
+				written++;
+			}
+		}
 	}
-	written = lt_suns(in, records, written);
+	written = lt_suns(in, records, written, maximum);
 	/* (the BSP's default lighting, as the tag stores it: lt_lights.h's
 	XGPU_LT_LIGHT_DEFAULT_LIGHTING) */
-	if (in->has_default && written < XGPU_STREAM_LT_LIGHTS_MAXIMUM)
+	if (in->has_default && written < maximum)
 	{
 		struct xgpu_stream_lt_light *out = &records[written];
 
@@ -632,81 +700,21 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 
 /* ---------- the object lamps */
 
-/* a lamp's importance to a view: its power (luminance by area) over its
-distance squared from the camera, no nearer than its own size */
-static float lt_object_lamp_importance(float const corners[9], float const radiance[3], float const eye[3])
-{
-	float e1[3], e2[3], c[3], middle[3], d2, area;
-	int axis;
-
-	for (axis = 0; axis < 3; axis++)
-	{
-		e1[axis] = corners[3 + axis] - corners[axis];
-		e2[axis] = corners[6 + axis] - corners[axis];
-		middle[axis] = (corners[axis] + corners[3 + axis] + corners[6 + axis]) / 3.0f - eye[axis];
-	}
-	c[0] = e1[1] * e2[2] - e1[2] * e2[1];
-	c[1] = e1[2] * e2[0] - e1[0] * e2[2];
-	c[2] = e1[0] * e2[1] - e1[1] * e2[0];
-	area = 0.5f * sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
-	d2 = middle[0] * middle[0] + middle[1] * middle[1] + middle[2] * middle[2];
-	return (0.2126f * radiance[0] + 0.7152f * radiance[1] + 0.0722f * radiance[2]) * area / (d2 > area ? d2 : area);
-}
-
-static float const *lt_object_lamp_order_importances;
-
-static int lt_object_lamp_order(void const *a, void const *b)
-{
-	float x = lt_object_lamp_order_importances[*(long const *)a], y = lt_object_lamp_order_importances[*(long const *)b];
-
-	return x > y ? -1 : x < y ? 1 : 0;
-}
-
 /* the frame's object lamps after the list: records of kind
-XGPU_LT_LIGHT_OBJECT_EMITTER, every object's where the pass has room, else
-those that matter most to this view (a far Pelican's strips do not take a
-near shield's room); the count with them */
+XGPU_LT_LIGHT_OBJECT_EMITTER, every one the inputs took (the caller's room
+holds them all: maximum), in the order taken; the count with them */
 int lt_lights_build_lamps(struct lt_inputs const *in, struct lt_input_lamp const *taken_lamps,
 	struct xgpu_stream_lt_light *lights, int count, int maximum)
 {
-	static float *importances;
-	static long *order;
-	long lamps = in->lamps_in_world, index, taken;
-	int sides = in->has_sides, sorted = 0;
+	long lamps = in->lamp_count, index, taken;
+	int sides = in->has_sides;
 
-	if (maximum - count > LT_OBJECT_LAMPS_SENT)
-		maximum = count + LT_OBJECT_LAMPS_SENT;
-	if (lamps > maximum - count)
-	{
-		if (!importances)
-			importances = malloc(sizeof(*importances) * 4096);
-		if (!order)
-			order = malloc(sizeof(*order) * 4096);
-		if (lamps > 4096 || !importances || !order)
-			lamps = lamps < (long)(maximum - count) ? lamps : (long)(maximum - count);
-		else
-		{
-			for (index = 0; index < lamps; index++)
-			{
-				importances[index] = lt_object_lamp_importance(taken_lamps[index].corners, taken_lamps[index].radiance,
-					in->camera) * (sides && (taken_lamps[index].sides & 3) == 2 ? 2.0f : 1.0f);
-				order[index] = index;
-			}
-			lt_object_lamp_order_importances = importances;
-			qsort(order, (size_t)lamps, sizeof(*order), lt_object_lamp_order);
-			sorted = 1;
-		}
-	}
-	/* (no more than the inputs took: lt_lights.c takes every lamp this can
-	reach) */
-	if (!sorted && lamps > in->lamp_count)
-		lamps = in->lamp_count;
 	for (taken = 0; taken < lamps && count < maximum; taken++)
 	{
 		struct xgpu_stream_lt_light *out = &lights[count++];
 		struct lt_input_lamp const *lamp;
 
-		index = sorted ? order[taken] : taken;
+		index = taken;
 		lamp = &taken_lamps[index];
 		memset(out, 0, sizeof(*out));
 		out->id[0] = (unsigned int)index;
@@ -734,8 +742,10 @@ int lt_lights_build_lamps(struct lt_inputs const *in, struct lt_input_lamp const
 A frame's LT_INPUTS record (its header, lights and lamps) and the LT_LIGHTS
 table the game sent with it: the table built again by this code, the level's
 light sources' triangles (lt_emitters.c's, kind XGPU_LT_LIGHT_EMITTER: a
-share of its set each frame, not built here) taken from the recorded table
-in their place, after the lights. The count, or -1 where the inputs are not
+share of its set each frame, not built here) and the BSP's still lights'
+share (lt_lights.c's still survey: XGPU_LT_LIGHT_STILL_SET and the records
+flagged XGPU_LT_LIGHT_SURVEYED after it) taken from the recorded table in
+their place, after the lights. The count, or -1 where the inputs are not
 this layout's */
 __attribute__((visibility("default"))) int lt_lights_unit_version = LT_INPUTS_VERSION;
 
@@ -749,18 +759,21 @@ __attribute__((visibility("default"))) int lt_lights_unit_build(void const *reco
 
 	if (bytes < sizeof(*in) || in->version != LT_INPUTS_VERSION || in->bytes != bytes || in->light_count < 0 ||
 		in->lamp_count < 0 || in->sky_light_count < 0 || in->sky_light_count > LT_INPUTS_SKY_LIGHTS ||
-		maximum < XGPU_STREAM_LT_LIGHTS_MAXIMUM ||
 		sizeof(*in) + (unsigned long)in->light_count * sizeof(*lights) + (unsigned long)in->lamp_count * sizeof(*lamps) !=
-			bytes)
+			bytes ||
+		maximum < LT_LIGHTS_BUILD_MOST(in) + recorded_count)
 		return -1;
 	lights = (struct lt_input_light const *)(in + 1);
 	lamps = (struct lt_input_lamp const *)(lights + in->light_count);
-	count = lt_lights_build_list(in, lights, out);
-	for (index = 0; index < recorded_count && count < XGPU_STREAM_LT_LIGHTS_MAXIMUM; index++)
+	count = lt_lights_build_list(in, lights, out, maximum);
+	for (index = 0; index < recorded_count && count < maximum; index++)
 	{
-		if (recorded[index].kind == XGPU_LT_LIGHT_EMITTER)
+		/* (and the effects' and contrails' glows, lt_lights.c's, of no input) */
+		if (recorded[index].kind == XGPU_LT_LIGHT_EMITTER || recorded[index].kind == XGPU_LT_LIGHT_STILL_SET ||
+			(recorded[index].flags & XGPU_LT_LIGHT_SURVEYED) ||
+			(recorded[index].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_EFFECT)
 			out[count++] = recorded[index];
 	}
-	return lt_lights_build_lamps(in, lamps, out, count, XGPU_STREAM_LT_LIGHTS_MAXIMUM);
+	return lt_lights_build_lamps(in, lamps, out, count, maximum);
 }
 #endif

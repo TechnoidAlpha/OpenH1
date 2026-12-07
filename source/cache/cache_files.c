@@ -145,6 +145,7 @@ symbols in this file:
 #include "structure_culling.h" /* port: port/linux/game/structure_culling.c */
 #include "mcc_share.h" /* port: port/linux/game/mcc_share.c */
 #include "mods.h" /* port: port/linux/game/mods.c */
+#include "structure_card_edges.h" /* port: port/linux/game/structure_card_edges.c */
 
 /* port: the cache file's vertex buffers' tables, by the tag whose they
 are (NONE the tags') and their part (port/linux/src/d3d8_device.c: a map's
@@ -1756,6 +1757,12 @@ boolean scenario_structure_bsp_load(
 	if (custom_edition_cache_tags_loaded() &&
 		!custom_edition_structure_bsp_load(structure_bsp_header->base_address, reference->structure_bsp.index))
 		return FALSE;
+
+	/* port: its light cards' texture coordinates kept off the next picture
+	of their atlas, before its buffers are drawn from them (a Custom Edition
+	bsp's as its vertices are compressed: custom_edition_geometry.c) */
+	if (!custom_edition_cache_tags_loaded())
+		structure_card_edges_fix(structure_bsp_header->base_address);
 
 	cache_file_globals.structure_bsp_header = structure_bsp_header;
 	match_assert(

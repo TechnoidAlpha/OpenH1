@@ -418,6 +418,8 @@ struct stream_target
     int depth;
     struct xgpu_vulkan_image *depth_copy, *depth_copied_from;
     uint32_t depth_writes, depth_copied;
+    struct xgpu_vulkan_image *stencil_copy, *stencil_copied_from;
+    uint32_t stencil_copied, stencil_clears, stencil_copied_clears;
 };
 static struct { int preparing; uint32_t depth_copies; } stream;
 static struct xgpu_vulkan_image made[8];
@@ -435,7 +437,8 @@ static struct xgpu_vulkan_image *target_image_make(const struct stream_target *t
     image->description.depth_or_layers = target->layers > 1 ? target->layers : 1;
     return image;
 }
-static int xgpu_vulkan_image_copy_depth(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination)
+/* (the copy drawn, or copied: xgpu_vulkan_stream.c, #1847) */
+static int depth_copy_make(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination)
 {
     (void)source; (void)destination;
     copies++;
@@ -466,9 +469,12 @@ int main(void)
     /* another image given the target (borrowed): copied from it */
     target.image = &other;
     assert(target_depth_sampled(&target) == first && copies == 3);
-    /* the target's size changed: a new copy of the new size */
+    /* the target's size changed: a new copy of the new size, its stencil
+    not yet copied into it */
+    target.stencil_copy = first;
     target.width = 128;
     assert(target_depth_sampled(&target) != first && first->destroyed && copies == 4);
+    assert(!target.stencil_copy);
     /* preparation copies nothing */
     target.depth_writes++;
     stream.preparing = 1;

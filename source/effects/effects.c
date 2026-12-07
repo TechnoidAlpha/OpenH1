@@ -3252,6 +3252,48 @@ effect_index (NONE: the first), its definition, the object it is on (NONE:
 none), whether it is going (not stopped or hidden from view) and where its
 first location is at the tick (the object's origin where it has none);
 NONE after the last. It only reads */
+/* (one effect's: FALSE where it has no place) */
+static boolean effects_port_place(
+	long effect_index,
+	long *definition_index,
+	long *object_index,
+	boolean *going,
+	real_point3d *position)
+{
+	struct effect_datum const *effect = effect_get(effect_index);
+	struct effect_location_datum const *instance = effect->location_datum_indices[0] != NONE
+		? (struct effect_location_datum const *)datum_try_and_get(effect_location_data,
+			effect->location_datum_indices[0])
+		: NULL;
+
+	*definition_index = effect->definition_index;
+	*object_index = effect->object_index;
+	*going = !TEST_FLAG(effect->header.flags, _effect_stopped_bit) &&
+		!TEST_FLAG(effect->header.flags, _effect_stopping_bit) &&
+		!TEST_FLAG(effect->header.flags, _effect_invisible_bit);
+	if (instance && instance->node_designator == NONE)
+	{
+		*position = instance->matrix.position;
+	}
+	else if (effect->object_index != NONE && object_try_and_get(effect->object_index))
+	{
+		if (instance)
+		{
+			matrix4x3_transform_point(object_get_node_matrix(effect->object_index, instance->node_designator),
+				&instance->matrix.position, position);
+		}
+		else
+		{
+			object_get_origin(effect->object_index, position);
+		}
+	}
+	else
+	{
+		return FALSE;
+	}
+	return TRUE;
+}
+
 long effects_port_next(
 	long effect_index,
 	long *definition_index,
@@ -3263,38 +3305,42 @@ long effects_port_next(
 		return NONE;
 	while ((effect_index = data_next_index(effect_data, effect_index)) != NONE)
 	{
-		struct effect_datum const *effect = effect_get(effect_index);
-		struct effect_location_datum const *instance = effect->location_datum_indices[0] != NONE
-			? (struct effect_location_datum const *)datum_try_and_get(effect_location_data,
-				effect->location_datum_indices[0])
-			: NULL;
-
-		*definition_index = effect->definition_index;
-		*object_index = effect->object_index;
-		*going = !TEST_FLAG(effect->header.flags, _effect_stopped_bit) &&
-			!TEST_FLAG(effect->header.flags, _effect_stopping_bit) &&
-			!TEST_FLAG(effect->header.flags, _effect_invisible_bit);
-		if (instance && instance->node_designator == NONE)
-		{
-			*position = instance->matrix.position;
-		}
-		else if (effect->object_index != NONE && object_try_and_get(effect->object_index))
-		{
-			if (instance)
-			{
-				matrix4x3_transform_point(object_get_node_matrix(effect->object_index, instance->node_designator),
-					&instance->matrix.position, position);
-			}
-			else
-			{
-				object_get_origin(effect->object_index, position);
-			}
-		}
-		else
-		{
-			continue;
-		}
-		return effect_index;
+		if (effects_port_place(effect_index, definition_index, object_index, going, position))
+			return effect_index;
 	}
 	return NONE;
+}
+
+/* port: port/linux/game/lt_lights.c: one effect's as effects_port_next
+gives it, and whether it plays once (not a looping one an object carries);
+FALSE where it is not one or has no place. It only reads */
+boolean effects_port_get(
+	long effect_index,
+	long *definition_index,
+	real_point3d *position,
+	boolean *one_time)
+{
+	struct effect_datum const *effect;
+	long object_index;
+	boolean going;
+
+	if (!effect_data || !effect_data->valid || !effect_location_data || !effect_location_data->valid ||
+		effect_index == NONE || !(effect = (struct effect_datum const *)datum_try_and_get(effect_data, effect_index)))
+		return FALSE;
+	*one_time = !TEST_FLAG(effect->header.flags, _effect_loop_bit);
+	return effects_port_place(effect_index, definition_index, &object_index, &going, position);
+}
+
+/* port: port/linux/game/lt_lights.c (the ray-traced lighting's lights for
+the effects that glow but have no light part): an effect that plays once,
+not a looping one an object carries. It only reads */
+boolean effects_port_one_time(
+	long effect_index)
+{
+	struct effect_datum const *effect;
+
+	if (!effect_data || !effect_data->valid || effect_index == NONE ||
+		!(effect = (struct effect_datum const *)datum_try_and_get(effect_data, effect_index)))
+		return FALSE;
+	return !TEST_FLAG(effect->header.flags, _effect_loop_bit);
 }

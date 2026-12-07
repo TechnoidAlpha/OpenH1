@@ -17,6 +17,7 @@
  * flashlight's cube map), the ray tracing's material textures. */
 #include "xgpu.h"
 #include "mcc_texture_bridge.h"
+#include "xgpu_backend.h"
 #include "hud_hires.h"
 #include "zlib_prefixed.h"
 #include <stdint.h>
@@ -207,6 +208,10 @@ void const *mcc_texture_bridge_bitmap(void const *header)
 void mcc_texture_bridge_dispose(void)
 {
     unsigned long bucket;
+    /* The host reads an image's texels where they are (xbox_textures.c),
+     * and the map's are freed after this (mcc_bitmaps_dispose): the frames
+     * that drew them are played first. */
+    xgpu_backend_consume();
     memset(mcc_gpu_hardware,0,sizeof(mcc_gpu_hardware));
     for (bucket=0;bucket<MCC_TEXTURE_BUCKETS;bucket++) {
         struct mcc_gpu_texture *entry=mcc_gpu_textures[bucket];

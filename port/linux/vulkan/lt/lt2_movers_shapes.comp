@@ -41,6 +41,34 @@ void main()
                 sun = max(light.colour.rgb, vec3(0.0));
         }
     }
+    // (the owner slot index's light at its lighting points: the mean over the points the game samples, lifted a
+    // little off the floor each is on, of the still light's harmonics read for that floor (lt2_owner_still, a normal
+    // up), which each pixel turns to its own normal (lt2_owner_light), and of its suns' past the still world alone
+    // (lt2_owner_suns): the lightmap the game reads there holds no moving object)
+    if (index < PROXIES_MOST)
+    {
+        vec4 still = vec4(0.0);
+        float suns = 0.0, points = 0.0;
+        for (uint k = 0u; k < LT2_LIGHTING_POINTS; k++)
+        {
+            uint at = LT2_LIGHTING_AT + (index * LT2_LIGHTING_POINTS + k) * 4u;
+            vec4 point = uintBitsToFloat(uvec4(lt2_buffers[LT2_MOVERS_PROXIES].words[at],
+                lt2_buffers[LT2_MOVERS_PROXIES].words[at + 1u], lt2_buffers[LT2_MOVERS_PROXIES].words[at + 2u],
+                lt2_buffers[LT2_MOVERS_PROXIES].words[at + 3u]));
+            if (point.w > 0.5)
+            {
+                vec3 lifted = point.xyz + vec3(0.0, 0.0, 0.05);
+                still += lt2_owner_still(lifted, vec3(0.0, 0.0, 1.0));
+                suns += lt2_owner_suns(lifted, vec3(0.0), vec3(0.0), LT2_LIGHT_MASK_STILL, 0u, 0u, 0.0);
+                points += 1.0;
+            }
+        }
+        vec4 words[2] = vec4[2](points > 0.0 ? still / points : vec4(0.0),
+            vec4(points > 0.0 ? suns / points : 0.0, points > 0.0 ? 1.0 : 0.0, 0.0, 0.0));
+        uint at = LT2_OWNER_LIGHT_AT + index * LT2_OWNER_LIGHT_WORDS;
+        for (uint k = 0u; k < LT2_OWNER_LIGHT_WORDS; k++)
+            lt2_buffers[LT2_MOVERS_PROXIES].words[at + k] = floatBitsToUint(words[k >> 2][k & 3u]);
+    }
     // (the shape's record: lt2_movers_shapes.glsl's; reach -1 an empty slot)
     vec4 rows[4];
     if (index < count && lt2_shape(index, shape))

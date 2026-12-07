@@ -34,6 +34,7 @@ Edition vertices (docs/custom_edition_caches.md).
 #include "cache_file_formats.h"
 #include "custom_edition_cache.h"
 #include "mods.h"
+#include "structure_card_edges.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -1286,10 +1287,14 @@ boolean custom_edition_structure_bsp_load(
 				structure_material_compress(material, material->vertices.count, material->lightmap_vertices.count,
 					vertices);
 			}
+			/* (a light card's texture coordinates kept off the next picture of
+			its atlas: structure_card_edges.c; the same again for kept ones) */
+			structure_card_edges_material(structure_bsp, material);
 			success = structure_material_buffers(material, vertices);
 			vertices_offset += material->compressed_vertex_data.size;
 		}
 	}
+	structure_card_edges_done();
 	if (success)
 	{
 		error(

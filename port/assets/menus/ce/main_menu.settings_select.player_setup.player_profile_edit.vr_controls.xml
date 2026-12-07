@@ -214,7 +214,7 @@
 		<string text="With a gamepad, the right stick turns and\npitches the view, only turns it, or in steps."/>
 		<string text="The left grip holds a long gun by its foregrip:\nit aims along the line between your hands."/>
 		<string text="Near an enemy your aim is slow to leave it, and\nzoomed, it is drawn gently toward it."/>
-		<string text="A hard swing of the right controller melees, as\nB does; with its grip held, a softer one will do."/>
+		<string text="A hard swing of the right controller melees, as\nB does; with its grip held, a softer one does."/>
 		<string text="Reach over your right shoulder for a long gun, or\nto your right hip for a pistol, and grip to draw it."/>
 		<string text="Crouch in the room and you crouch in the game;\nstand up and you stand."/>
 		<string text="Smart-link: the right stick's click zooms on your\nvisor. At the eye: raise the scope to your eye."/>

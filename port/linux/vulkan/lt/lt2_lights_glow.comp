@@ -11,10 +11,14 @@
 // once the GPU is done (a frame or two later).
 //
 // The buffer (LT2_BUFFER_OWN_LIGHTS + 1, the CPU's: host memory, in turn): from word 0, the jobs (GLOW_JOB_WORDS each:
-// xgpu_vulkan_rt.c's XGPU_VULKAN_RT_GLOW_JOB_WORDS); from GLOW_SUMMARY, each job's summary (GLOW_SUMMARY_WORDS): its
+// xgpu_vulkan_rt.c's XGPU_VULKAN_RT_GLOW_JOB_WORDS), own.jobs.x of them; from own.jobs.y (the room for jobs the
+// buffer has, times GLOW_JOB_WORDS: as many jobs as the frame asks), each job's summary (GLOW_SUMMARY_WORDS): its
 // power rgb (sum of L A k / pi, k 1/4 a one-sided triangle's, 1/2 a two-sided or additive one's: E / pi units, as a
 // point light's power), its glowing area, the light-weighted sum of its triangles' middles (xyz) and the weight (sum of
-// luminance(L) A), and its glowing triangles' count.
+// luminance(L) A), its glowing triangles' count and the sum of their middles by their area (its shape's middle); then
+// its glowing area's second moments about the mesh's origin (sum of A E[x x^T] over each triangle, uniform over it: xx,
+// yy, zz, then xy, xz, yz), which give its long axis and how long it is: a beam or a column is a line light, its
+// emission along it as its light's middle lies off its shape's (xgpu_vulkan_lt2_lights_grid.c's lt2_lamp_line).
 
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -27,11 +31,12 @@ layout(local_size_x = 64) in;
 
 #define GLOW_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS + 1].words
 #define GLOW_JOB_WORDS 20u
-#define GLOW_JOBS 64u
-#define GLOW_SUMMARY (GLOW_JOBS * GLOW_JOB_WORDS)
-#define GLOW_SUMMARY_WORDS 12u
+#define GLOW_SUMMARY own.jobs.y
+#define GLOW_SUMMARY_WORDS 20u
 #define GLOW_ALL 0xFFFFFFFFu
-#define GLOW_SAMPLES 16u
+// (every frame: fewer points than the bake's measures, lt/lt2_glow_points.glsl)
+#define GLOW_SAMPLES 64u
+#include "lt2_glow_points.glsl"
 
 // ---------- what lt/material.glsl asks its includer for (lt/e1.frag's, copied)
 
@@ -226,14 +231,14 @@ vec3 glow_run(uint at, vec2 st, vec2 dx, vec2 dy)
 
 // ---------- the sums
 
-shared vec4 sums[64][3];
+shared vec4 sums[64][5];
 
 void main()
 {
     uint job = gl_WorkGroupID.x, thread = gl_LocalInvocationID.x;
-    vec3 power = vec3(0.0), middle = vec3(0.0);
+    vec3 power = vec3(0.0), middle = vec3(0.0), shape = vec3(0.0), square = vec3(0.0), cross_ = vec3(0.0);
     float area = 0.0, weight = 0.0, glowing = 0.0;
-    if (job < min(own.jobs.x, GLOW_JOBS))
+    if (job < own.jobs.x)
     {
         uint at = job * GLOW_JOB_WORDS;
         mat4x3 to_world;
@@ -250,6 +255,8 @@ void main()
         c.custom = int(owner);
         c.geometry = 0;
         c.sbt = mesh;
+        // (a rigid object's job: its mesh's own corners, xgpu_vulkan_rt.c's xgpu_vulkan_rt_glowing)
+        c.instance = HIT_INSTANCE_UNKNOWN;
         c.barycentrics = vec2(1.0 / 3.0);
         c.to_world = to_world;
         for (uint triangle = thread; triangle < triangles; triangle += 64u)
@@ -267,11 +274,10 @@ void main()
                 break;
             vec3 e1 = position[1] - position[0], e2 = position[2] - position[0];
             float a = 0.5 * length(cross(e1, e2));
-            // (its mean radiance, linear: GLOW_SAMPLES points over it (a 4 x 4 grid folded onto the triangle), each
-            // read over its own share of the triangle and taken to linear light before the mean. One read over the
-            // whole triangle averaged the texture in Halo's gamma first: a needle's or a shield's sparse bright veins,
-            // 10% of the map at 1, came out 0.1^2.2 = 0.006 where their linear mean is 0.1)
-            vec2 dx = (uv[1] - uv[0]) * 0.25, dy = (uv[2] - uv[0]) * 0.25;
+            // (its mean radiance, linear: GLOW_SAMPLES points over it, each read at the maps' own texels and taken to
+            // linear light before the mean, lt/lt2_glow_points.glsl: a needle's or a shield's sparse bright veins, 10%
+            // of the map at 1, read blurred came out 0.1^2.2 = 0.006 where their linear mean is 0.1)
+            vec2 dx = GLOW_FOOTPRINT, dy = GLOW_FOOTPRINT;
             vec3 radiance = vec3(0.0);
             float k = 0.25;
             uint glow_at = 0xFFFFFFFFu;
@@ -297,9 +303,7 @@ void main()
                 continue;
             for (uint sample_ = 0u; sample_ < GLOW_SAMPLES; sample_++)
             {
-                vec2 q = (vec2(float(sample_ & 3u), float(sample_ >> 2)) + 0.5) * 0.25;
-                if (q.x + q.y > 1.0)
-                    q = 1.0 - q;
+                vec2 q = glow_point(sample_);
                 vec2 at = (1.0 - q.x - q.y) * uv[0] + q.x * uv[1] + q.y * uv[2];
                 if (wanted == GLOW_ALL)
                     radiance += pow(glow_run(glow_at, at, dx, dy), vec3(2.2));
@@ -318,25 +322,36 @@ void main()
             power += radiance * (a * k / 3.14159265);
             middle += glow * a * (position[0] + position[1] + position[2]) / 3.0;
             weight += glow * a;
+            // (a uniform triangle's E[x x^T]: (sum of its corners' v v^T + (sum of v)(sum of v)^T) / 12)
+            vec3 s3 = position[0] + position[1] + position[2];
+            shape += a * s3 / 3.0;
+            square += a * (position[0] * position[0] + position[1] * position[1] + position[2] * position[2] +
+                s3 * s3) / 12.0;
+            cross_ += a * (vec3(position[0].x * position[0].y, position[0].x * position[0].z,
+                position[0].y * position[0].z) + vec3(position[1].x * position[1].y, position[1].x * position[1].z,
+                position[1].y * position[1].z) + vec3(position[2].x * position[2].y, position[2].x * position[2].z,
+                position[2].y * position[2].z) + vec3(s3.x * s3.y, s3.x * s3.z, s3.y * s3.z)) / 12.0;
             area += a;
             glowing += 1.0;
         }
     }
     sums[thread][0] = vec4(power, area);
     sums[thread][1] = vec4(middle, weight);
-    sums[thread][2] = vec4(glowing, 0.0, 0.0, 0.0);
+    sums[thread][2] = vec4(glowing, shape);
+    sums[thread][3] = vec4(square, 0.0);
+    sums[thread][4] = vec4(cross_, 0.0);
     barrier();
     for (uint half_ = 32u; half_ > 0u; half_ >>= 1)
     {
         if (thread < half_)
-            for (int k = 0; k < 3; k++)
+            for (int k = 0; k < 5; k++)
                 sums[thread][k] += sums[thread + half_][k];
         barrier();
     }
-    if (thread == 0u && job < min(own.jobs.x, GLOW_JOBS))
+    if (thread == 0u && job < own.jobs.x)
     {
         uint out_at = GLOW_SUMMARY + job * GLOW_SUMMARY_WORDS;
-        for (int k = 0; k < 3; k++)
+        for (int k = 0; k < 5; k++)
             for (int w = 0; w < 4; w++)
                 GLOW_WORDS[out_at + uint(k * 4 + w)] = floatBitsToUint(sums[0][k][w]);
     }

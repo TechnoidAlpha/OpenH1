@@ -453,6 +453,9 @@ long particle_system_new_unattached(
 			datum_delete(particle_systems, system_index);
 			return NONE;
 		}
+		/* port: the effect making it noted (port/linux/game/lt_lights.c: an
+		effect's light's emitter is its glowing particles), render-only */
+		lt_lights_effect_particle_system(system_index);
 	}
 
 	return system_index;

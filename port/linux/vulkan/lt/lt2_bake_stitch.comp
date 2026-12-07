@@ -1,0 +1,227 @@
+// LT2_BAKE_STITCH.COMP
+//
+// lt2, lane C: the bake made one across the triangles' edges (xgpu_vulkan_lt2_bake.c's end steps, after the
+// smoothing). Each triangle's lattice is sampled on its own, a point on an edge from the half of its hat inside its
+// triangle (lt/lt2_bake.comp's wedges), so two triangles sharing an edge each held their own estimate of the light
+// along it, a few percent apart, and the bake (and the anchor's ratio, which reads it) stepped at every edge. Here each
+// texel on an edge that is no crease (xgpu_vulkan_rt.c's edges' table, after the triangles' table) takes the mean of
+// its own light and the neighbour's at the same point (the neighbour's edge texels interpolated there: the two
+// lattices' spacings differ), each weighted by its lattice's cell area (the share of the whole hat about the point its
+// samples covered); a corner takes the mean of every texel at that point about the fan of triangles there. A
+// texel's light is its layer's sums over their count, so the sums are scaled to the mean and the counts kept.
+//
+// One layer a run, in two dispatches over every texel (own.work as lt/lt2_bake.comp's, never a list: a list's
+// texels' neighbours are outside it): own.work.w's low bits the layer (0 the lamps, 1 their direction, 2 the suns'
+// visibilities, 3 the gather, 4 its moment), bit 4 clear: the layer's means copied into layer 5, the scratch the
+// stitch reads (so both sides of an edge average the same values, whatever order the threads run in); bit 4 set: the
+// layer stitched from them. The texels' counts (layer 0's w, layer 1's back-face count, layer 3's w) are never
+// written, so a texel's held state is the same throughout.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+#define LT2_STITCH_JOIN 16u
+// (the triangles a fan's walk takes each way at most)
+#define LT2_STITCH_FAN 24
+
+uint stitch_layer;
+
+// (xgpu_vulkan_rt.c's edges' table: RT_STORE_EDGE_NONE)
+#define LT2_STITCH_EDGE_NONE 0xFFFFFFFFu
+
+// the edges' table's word for a triangle's edge (from its corner edge to the next): the triangle across << 3, bit 2
+// its edge running the same way, bits 0-1 which of its edges; LT2_STITCH_EDGE_NONE a border or a crease
+uint stitch_edge(uint triangle, uint edge)
+{
+    uint table_at = table.words[LT2_BAKE_HEADER], triangles = table.words[LT2_BAKE_HEADER + 2u];
+    return table.words[table_at + triangles + 3u * triangle + edge];
+}
+
+// a texel's count for the layer's sums (the lamps', their direction's and the suns' are layer 0's; the gather's and
+// its moment's layer 3's)
+float stitch_count(uint t)
+{
+    return lt2_bake_quad(t, stitch_layer < 3u ? 0u : 3u).w;
+}
+
+// whether a texel's layer has a mean: held (sampled, on the open side) and counted
+bool stitch_usable(uint t)
+{
+    return lt2_bake_held(t) && stitch_count(t) > 0.0;
+}
+
+// a triangle's table word (its first texel << 10 | R)
+uint stitch_word(uint triangle)
+{
+    return table.words[table.words[LT2_BAKE_HEADER] + triangle];
+}
+
+// a triangle's lattice's cell area (its area over R^2): the weight of its share of a point's hat; 0 none
+float stitch_cell(uint triangle, uint r)
+{
+    if (r == 0u)
+        return 0.0;
+    uint mesh = table.words[LT2_BAKE_HEADER + 1u], triangles = table.words[LT2_BAKE_HEADER + 2u];
+    uint record = mesh << 2, corners = table.words[record];
+    uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+    vec3 p[3];
+    for (int c = 0; c < 3; c++)
+    {
+        uint v = table.words[corners + triangle * 3u + uint(c)];
+        p[c] = vec3(uintBitsToFloat(table.words[positions + 3u * v]),
+            uintBitsToFloat(table.words[positions + 3u * v + 1u]), uintBitsToFloat(table.words[positions + 3u * v + 2u]));
+    }
+    float cell = 0.5 * length(cross(p[1] - p[0], p[2] - p[0])) / float(r * r);
+    return cell > 0.0 && !isinf(cell) ? cell : 0.0;
+}
+
+// the lattice point k steps along a triangle's edge (from its corner edge to the next), its texel
+uint stitch_along(uint first, uint r, uint edge, uint k)
+{
+    if (edge == 0u)
+        return first + lt2_bake_index(k, 0u, r);
+    if (edge == 1u)
+        return first + lt2_bake_index(r - k, k, r);
+    return first + lt2_bake_index(0u, r - k, r);
+}
+
+// a triangle's corner's texel
+uint stitch_corner(uint first, uint r, uint corner)
+{
+    return corner == 0u ? first : corner == 1u ? first + lt2_bake_index(r, 0u, r) : first + lt2_bake_index(0u, r, r);
+}
+
+// a texel's layer's mean as the copy left it (layer 5), where usable and finite
+bool stitch_mean(uint t, out vec4 mean)
+{
+    mean = lt2_bake_quad(t, 5u);
+    return stitch_usable(t) && !any(isnan(mean)) && !any(isinf(mean));
+}
+
+// the light at s (0 at its first corner, 1 at its last) along a triangle's edge, its edge texels interpolated over
+// the usable ones; false none
+bool stitch_edge_light(uint triangle, uint edge, float s, out vec4 light)
+{
+    light = vec4(0.0);
+    uint word = stitch_word(triangle), r = word & LT2_BAKE_MOST_R, first = word >> 10;
+    if (r == 0u)
+        return false;
+    float x = clamp(s, 0.0, 1.0) * float(r);
+    uint k = min(uint(floor(x)), r - 1u);
+    float f = x - float(k), weights = 0.0;
+    vec4 a, b;
+    if (f < 1.0 && stitch_mean(stitch_along(first, r, edge, k), a))
+    {
+        light += (1.0 - f) * a;
+        weights += 1.0 - f;
+    }
+    if (f > 0.0 && stitch_mean(stitch_along(first, r, edge, k + 1u), b))
+    {
+        light += f * b;
+        weights += f;
+    }
+    if (!(weights > 0.0))
+        return false;
+    light /= weights;
+    return true;
+}
+
+// the fan's texels at a triangle's corner, walked from it across its edge cross (one of the corner's two) till the
+// walk comes back to it (true) or meets a border or a crease: each one's light times its cell into sum, the cells
+// into weights
+bool stitch_fan(uint triangle, uint corner, uint crossed, inout vec4 sum, inout float weights)
+{
+    uint at = triangle, at_corner = corner;
+    for (int step = 0; step < LT2_STITCH_FAN; step++)
+    {
+        uint word = stitch_edge(at, crossed);
+        if (word == LT2_STITCH_EDGE_NONE)
+            return false;
+        uint next = word >> 3, next_edge = word & 3u;
+        bool same = ((word >> 2) & 1u) != 0u;
+        // (the point is the crossed edge's first corner or its last; the neighbour's edge has it at the same end
+        // where the two run the same way)
+        bool at_start = crossed == at_corner;
+        uint next_corner = (same ? at_start : !at_start) ? next_edge : (next_edge + 1u) % 3u;
+        if (next == triangle && next_corner == corner)
+            return true;
+        uint next_word = stitch_word(next), r = next_word & LT2_BAKE_MOST_R;
+        vec4 light;
+        if (r > 0u && stitch_mean(stitch_corner(next_word >> 10, r, next_corner), light))
+        {
+            float cell = stitch_cell(next, r);
+            sum += cell * light;
+            weights += cell;
+        }
+        // (on across the neighbour's other edge at the point)
+        crossed = next_edge == next_corner ? (next_corner + 2u) % 3u : next_corner;
+        at = next;
+        at_corner = next_corner;
+    }
+    return false;
+}
+
+void main()
+{
+    uint t;
+    if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t))
+        return;
+    stitch_layer = own.work.w & 7u;
+    if (stitch_layer > 4u)
+        return;
+    float count = stitch_count(t);
+    if ((own.work.w & LT2_STITCH_JOIN) == 0u)
+    {
+        lt2_bake_put(t, 5u, stitch_usable(t) ? lt2_bake_quad(t, stitch_layer) / count : vec4(0.0));
+        return;
+    }
+    vec4 own_mean;
+    if (!stitch_mean(t, own_mean))
+        return;
+    uint triangle, r, i, j;
+    if (!lt2_bake_point(t, triangle, r, i, j))
+        return;
+    bool on0 = j == 0u, on1 = i + j == r, on2 = i == 0u;
+    int on = int(on0) + int(on1) + int(on2);
+    if (on == 0)
+        return;
+    float own_cell = stitch_cell(triangle, r);
+    if (!(own_cell > 0.0))
+        return;
+    vec4 sum = own_cell * own_mean;
+    float weights = own_cell;
+    if (on == 1)
+    {
+        // (the edge, and the point's place along it from its first corner)
+        uint edge = on0 ? 0u : on1 ? 1u : 2u;
+        float s = edge == 0u ? float(i) / float(r) : edge == 1u ? float(j) / float(r) : float(r - j) / float(r);
+        uint word = stitch_edge(triangle, edge);
+        if (word == LT2_STITCH_EDGE_NONE)
+            return;
+        uint next = word >> 3, next_edge = word & 3u, next_r = stitch_word(next) & LT2_BAKE_MOST_R;
+        bool same = ((word >> 2) & 1u) != 0u;
+        vec4 light;
+        if (!stitch_edge_light(next, next_edge, same ? s : 1.0 - s, light))
+            return;
+        float cell = stitch_cell(next, next_r);
+        sum += cell * light;
+        weights += cell;
+    }
+    else
+    {
+        // (a corner: the fan about it one way, and the other way where that way did not come round)
+        uint corner = on0 && on2 ? 0u : on0 ? 1u : 2u;
+        if (!stitch_fan(triangle, corner, corner, sum, weights))
+            stitch_fan(triangle, corner, (corner + 2u) % 3u, sum, weights);
+    }
+    vec4 mean = sum / weights;
+    if (any(isnan(mean)) || any(isinf(mean)))
+        return;
+    vec4 now = lt2_bake_quad(t, stitch_layer);
+    lt2_bake_put(t, stitch_layer, stitch_layer == 2u ? mean * count : vec4(mean.xyz * count, now.w));
+}

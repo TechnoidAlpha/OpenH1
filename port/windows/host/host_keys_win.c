@@ -1,9 +1,9 @@
 /*
 HOST_KEYS_WIN.C
 
-Windows's own state of the keys and mouse buttons, beside SDL's, for the
-keys and buttons the game holds (port/android/host/host_keys.c says why;
-host_sdl.c: host_sdl_input_state): GetAsyncKeyState, the state the keyboard
+Windows's own state of the keys and mouse buttons, the keys and buttons
+the game holds (port/android/host/host_keys.c says why; host_sdl.c:
+host_sdl_input_state): GetAsyncKeyState, the state the keyboard
 and mouse have now (with what SendInput sends: a remote desktop's), by the
 key's virtual key, which its scancode is in the foreground window's
 keyboard layout (MapVirtualKeyExW, MAPVK_VSC_TO_VK_EX: the left and right

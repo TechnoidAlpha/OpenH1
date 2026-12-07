@@ -115,6 +115,54 @@
 		<on event="created" run="port setting load"/>
 		<on event="a" run="port setting segment"/>
 	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/section_6" width="344" height="18" bitmap="main_menu/settings/section" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/section_6_title"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/section_6_title" type="text" controller="1" width="344" height="18" wide="0 244" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" string_index="6" color="#FF6F9CD0" text_x="2" text_y="1" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_demo_record" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_label"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_spinner" x="188"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_seg0" x="188" y="1"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_seg1" x="240" y="1"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" string_index="7" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_seg0" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="OFF" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_seg1" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="ON" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/demo_record_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="OFF|ON" setting="demo.record" values="false|true" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="created" run="port setting load"/>
+		<on event="a" run="port setting segment"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_keep_count" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_count_label"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_count_spinner" x="188"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_count_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" string_index="8" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_count_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="5|10|20|50|100" setting="demo.keep_count" values="5|10|20|50|100" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="created" run="port setting load"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_keep_megabytes" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_megabytes_label"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_megabytes_spinner" x="188"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_megabytes_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" string_index="9" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/keep_megabytes_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="512 MB|1 GB|2 GB|4 GB|8 GB|16 GB" setting="demo.keep_megabytes" values="512|1024|2048|4096|8192|16384" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="created" run="port setting load"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/op_clip_seconds" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/clip_seconds_label"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/clip_seconds_spinner" x="188"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/clip_seconds_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels" string_index="10" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/clip_seconds_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="10 SECONDS|15 SECONDS|30 SECONDS|60 SECONDS|120 SECONDS" setting="demo.clip_seconds" values="10|15|30|60|120" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="created" run="port setting load"/>
+	</widget>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/labels">
 		<string text="STREAMING"/>
 		<string text="STATE FILE"/>
@@ -122,6 +170,11 @@
 		<string text="SPEEDRUN"/>
 		<string text="MATCH TIMER"/>
 		<string text="PRACTICE KEYS"/>
+		<string text="REPLAYS"/>
+		<string text="RECORD REPLAYS"/>
+		<string text="REPLAYS KEPT"/>
+		<string text="REPLAY SPACE"/>
+		<string text="CLIP LENGTH"/>
 	</strings>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/help_strings">
 		<string text=""/>
@@ -131,5 +184,10 @@
 		<string text=""/>
 		<string text="Draws a clock at the bottom right: in multiplayer the game's, counting up from its start; in the campaign and co-op the mission's, which stops while the game is paused."/>
 		<string text="Keys that save and load a state and restart the level (game.practice_save_key, _load_key and _restart_key in config.toml). They, a cheat or game_speed show PRACTICE until a fresh start."/>
+		<string text=""/>
+		<string text="Records every game this computer plays or hosts as a demo in the demos folder, which plays back exactly."/>
+		<string text="The most replays kept: the oldest is deleted as a new one begins.|Pinned replays (demos/kept) are never deleted."/>
+		<string text="The most disk space the replays kept may take: the oldest are deleted as a new one begins."/>
+		<string text="How much of the replay before it the clip key marks."/>
 	</strings>
 </menus>

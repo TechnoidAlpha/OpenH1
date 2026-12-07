@@ -102,10 +102,10 @@ enum
 	front end's, while the light-transport pass is on; below) */
 	XGPU_HDR_MODE_CAMERA,
 };
-/* (the mode the front end sends, xgpu_backend_hdr's: the camera's with
-display.rt_auto_exposure on has this bit too; the backends that know it
-take it off, xgpu_hdr_frame.auto_exposure, and the others' modes never
-were the camera's) */
+/* (the mode the front end sent, xgpu_backend_hdr's: the camera's with
+display.rt_auto_exposure on, a setting no more, had this bit too, which a
+recording may still carry; Vulkan's backend takes it off and ignores it,
+and the others' modes never were the camera's) */
 #define XGPU_HDR_MODE_AUTO_EXPOSURE 0x100
 
 /* display.hdr_paper_white_nits: paper white in nits, these at most and
@@ -199,12 +199,33 @@ XGPU_HDR_ALPHA_LIMIT */
 #define XGPU_HDR_ALPHA_LIMIT 0x4000
 #define XGPU_HDR_LIGHTS 0x8000
 /* the shader blends the draw itself (its fixed-function blend is off; a
-blend operation a draw has: the operations past them, 6 and 7, are the
-tags below, whose ceiling's bits are a highlight boost's level) */
+blend operation a draw has, or a lens flare's, 5: the operations past them,
+6 and 7, are the tags below, whose ceiling's bits are a highlight boost's
+level) */
 #define XGPU_HDR_SHADER_BLENDS(hdr) (XGPU_HDR_BLEND_OPERATION(hdr) < 6 && \
 	(XGPU_HDR_CEILING_OF(hdr) != 0 || ((hdr) & XGPU_HDR_ALPHA_LIMIT) != 0))
 /* the draw is a glow, brightened toward its ceiling (xgpu_hdr_expand) */
-#define XGPU_HDR_GLOW(hdr) (XGPU_HDR_BLEND_OPERATION(hdr) < 6 && XGPU_HDR_CEILING_OF(hdr) >= XGPU_HDR_CEILING_WEAPON)
+#define XGPU_HDR_GLOW(hdr) (XGPU_HDR_BLEND_OPERATION(hdr) < 5 && XGPU_HDR_CEILING_OF(hdr) >= XGPU_HDR_CEILING_WEAPON)
+/* a lens flare added over the tone mapped view on an HDR display
+(source/rasterizer/rasterizer_lights.c, xgpu_hdr_classify): a blend
+operation no draw has, 5, with a ceiling (so the shader blends it), its
+blend the lens flares' own (the colour times its alpha, added: the widgets'
+D3DBLEND_SRCALPHA and ONE), display.hdr_highlight_boost's level in the
+source's bits: its colour gained by the level toward the lights' ceiling as
+an emitter's is, then added, each channel clipped at max(what the pixel
+had, the ceiling), as the Xbox's 8-bit frame clipped it at white, what a
+channel has past it spilled into the others (XGPU_HDR_FLARE_SPILL of it
+each, up to the ceiling): the ceiling is far enough past white that a
+cyan flare's red would stay short of it where the 8-bit frame's met, so
+the sum whitens as it passes, and a core whose light passes the ceiling
+is white there, past paper white (xgpu_hdr_flare). On an SDR display a
+flare is a ceiling at paper white with its own blend: the 8-bit frame's
+clip, no spill */
+#define XGPU_HDR_FLARE(level) \
+	((unsigned short)(XGPU_HDR_BLEND((level), 0, 5) | XGPU_HDR_CEILING(XGPU_HDR_CEILING_LIGHT)))
+#define XGPU_HDR_IS_FLARE(hdr) (XGPU_HDR_BLEND_OPERATION(hdr) == 5 && XGPU_HDR_CEILING_OF(hdr) != 0)
+#define XGPU_HDR_FLARE_BOOST(hdr) XGPU_HDR_BLEND_SOURCE(hdr)
+#define XGPU_HDR_FLARE_SPILL 0.5f
 /* the pixel stage unclamped above (a blend operation no draw has, without
 a ceiling or the alpha limit: no draw the shader blends) */
 #define XGPU_HDR_UNCLAMPED XGPU_HDR_BLEND(0, 0, 7)
@@ -316,15 +337,16 @@ shows) is
   a dim surround), not to the scene. So the pass's unit 1 is the display's
   reference white, and a frame like the ones the levels were made for (a
   sunlit outdoor frame) is shown at exposure 1, as the classic picture is.
-  But the pass's light is physical where the classic picture's was painted:
-  an interior the sun reaches only by bounces is darker than the artists'
-  lightmap made it, a sunlit beach as bright. With display.rt_auto_exposure
-  (on by default) the camera meters the view and adapts part of the way, as
-  eyes do between a room and the outdoors (XGPU_HDR_CAMERA_KEY below): a
-  dark corridor brighter than its raw light but still darker than the
-  beach, the levels' moods kept. Off, the exposure is 1
-  (XGPU_HDR_CAMERA_EXPOSURE). No contrast curve either way. The light's
-  power is the tags' (lt_light_colour.h), and nothing here changes it.
+  Every frame is: the exposure is 1 (XGPU_HDR_CAMERA_EXPOSURE), as
+  Classic's, which has none (its lightmaps and textures are the final
+  brightness, as the levels were tuned). The pass's light is anchored to
+  Classic's own terms (the lightmaps', docs/lt2.md), so at exposure 1 it is
+  Classic's brightness; an auto exposure (XGPU_HDR_CAMERA_KEY below, once
+  display.rt_auto_exposure, made when the pass's light was physical and its
+  bounce-lit interiors darker than their lightmaps) moved it away again, and
+  is a test's alone now (HALO_RT_AUTO_EXPOSURE=1). No contrast curve. The
+  light's power is the tags' (lt_light_colour.h), and nothing here changes
+  it.
 - tone mapped by a published operator, none of its numbers ours
   (xgpu_hdr.c's hdr_camera): on an SDR frame Khronos PBR Neutral (Khronos
   3D Formats Working Group, 2024: made for reference white 1.0, base colours
@@ -343,7 +365,8 @@ exposure 1 (DLSS's no exposure texture and pre-exposure 1, openh1_dlss.c;
 FSR's default exposure, xgpu_vulkan_fsr.c). */
 #define XGPU_HDR_CAMERA_EXPOSURE 1.0f
 
-/* display.rt_auto_exposure: the camera's exposure from the view's light,
+/* (HALO_RT_AUTO_EXPOSURE=1, a test's; once display.rt_auto_exposure, on
+by default) the camera's exposure from the view's light,
 metered and adapted on the GPU (port/linux/vulkan/xgpu_vulkan_exposure.c,
 lt/lt2_exposure_*.comp), with no reading back. The meter: each 4th pixel
 each way of the view, its luminance's log2 (Rec. 709's, of the light the
@@ -470,8 +493,8 @@ struct xgpu_hdr_frame
 	(xgpu_hdr_gamut_target's: -1 sRGB's, 0 P3's, 1 BT.2020's) */
 	int gamut;
 	float gamut_target;
-	/* (the camera's) display.rt_auto_exposure: the exposure metered and
-	adapted (XGPU_HDR_CAMERA_KEY); 0, 1 (XGPU_HDR_CAMERA_EXPOSURE) */
+	/* (the camera's) the exposure metered and adapted (XGPU_HDR_CAMERA_KEY:
+	HALO_RT_AUTO_EXPOSURE=1, a test's); 0, 1 (XGPU_HDR_CAMERA_EXPOSURE) */
 	int auto_exposure;
 };
 
@@ -623,6 +646,14 @@ static inline void xgpu_hdr_expand_toward(float rgb[3], const float had[3], floa
 the light the draw added to what the pixel had (had) */
 static inline void xgpu_hdr_expand(float rgb[3], const float had[3], int ceiling)
 {
+	int channel;
+
+	/* (from the picture the 8-bit frame had: the blend's sum clipped at
+	white, or at what the pixel had past it, so that what was darker there
+	is darker here: a light card's pattern, a sum past white in its bright
+	parts, is not all pushed to the ceiling) */
+	for (channel = 0; channel < 3; channel++)
+		rgb[channel] = fminf(rgb[channel], fmaxf(had[channel], 1.0f));
 	xgpu_hdr_expand_reaching(rgb, had, xgpu_hdr_ceiling_value(ceiling), xgpu_hdr_expand_knee(ceiling),
 		XGPU_HDR_EXPAND_TO_CEILING(ceiling));
 }
@@ -675,6 +706,33 @@ static inline void xgpu_hdr_boost_emitter(float rgb[3], int level, int bound)
 	static const float none[3] = { 0.0f, 0.0f, 0.0f };
 
 	xgpu_hdr_boost_toward(rgb, none, level, xgpu_hdr_ceiling_value(bound));
+}
+
+/* a lens flare's pixel over the tone mapped view: its colour (source, the
+shader's in [0, 1], and its alpha) gained by the level as an emitter's
+toward the lights' ceiling, times its alpha, added to what the pixel had
+(had), each channel no further than its limit, max(had, the ceiling), what
+the channels have past their limits spilled into each (spill of it, up to
+the limit). An HDR display's (XGPU_HDR_FLARE): XGPU_HDR_CEILING_LIGHT_VALUE,
+XGPU_HDR_FLARE_SPILL; an SDR one's: paper white, the level 0 and no spill,
+the 8-bit frame's sum clipped at white */
+static inline void xgpu_hdr_flare(float rgb[3], const float had[3], const float source[4], int level, float ceiling,
+	float spill)
+{
+	float gained[3], limit[3], past = 0.0f;
+	int channel;
+
+	for (channel = 0; channel < 3; channel++)
+		gained[channel] = source[channel];
+	xgpu_hdr_boost_emitter(gained, level, XGPU_HDR_CEILING_LIGHT);
+	for (channel = 0; channel < 3; channel++)
+	{
+		rgb[channel] = fmaxf(had[channel] + gained[channel] * source[3], 0.0f);
+		limit[channel] = fmaxf(had[channel], ceiling);
+		past += fmaxf(rgb[channel] - limit[channel], 0.0f);
+	}
+	for (channel = 0; channel < 3; channel++)
+		rgb[channel] = fminf(rgb[channel] + past * spill, limit[channel]);
 }
 
 /* the soft shoulder: identity to the knee, then toward the peak, never
@@ -1055,6 +1113,10 @@ struct xgpu_hdr_draw
 	/* a structure's lightmap pass lit by the enhanced dynamic lights */
 	int dynamic_lights;
 	int mode;
+	/* the display shows SDR (xgpu_backend_display_hdr: none): what goes
+	past paper white for an HDR display's sake alone clips there instead,
+	as the 8-bit frame clipped it (xgpu_hdr_classify) */
+	int sdr_output;
 	/* display.hdr_highlight_boost's level (0 none: XGPU_HDR_BOOST_MOST at
 	most) */
 	int boost;

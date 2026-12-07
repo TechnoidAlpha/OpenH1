@@ -102,8 +102,14 @@ enum
 	_demo_rule_simulation_fixes_bit,
 	_demo_rule_vehicle_hijack_bit,
 	_demo_rule_ally_weapon_swap_bit,
+	/* game.mcc_breadcrumbs: an MCC map's scripts read it
+	(mcc_campaign_breadcrumbs_setting) */
+	_demo_rule_mcc_breadcrumbs_bit,
 };
 boolean demo_playback_rules(unsigned long *rules);
+/* ... and the dead bodies its game kept (network_standard_max_bodies: the
+header's) */
+boolean demo_playback_max_bodies(long *bodies);
 /* ... and in a host's recording's playback the network game its host had
 at each tick (its record, which a rule changed during the game is in:
 network_standard_vehicle_hijack); NULL otherwise */

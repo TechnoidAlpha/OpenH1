@@ -134,6 +134,7 @@ NOT_RENDER_SIDE = (
     "port/linux/src/xgpu_spirv.*", "port/linux/src/xgpu_msl.*",  # (the backends' shader translation)
     "port/linux/game/lt_lights_build.c",  # (the light-list unit: rebuilt by the replay from LT_INPUTS)
     "port/linux/game/lt_sky_fill.h",  # (its sun/fill bound, which only it and the backend read)
+    "port/assets/rt/materials.toml",  # (lt2's material table: embedded in the backend, xgpu_vulkan_lt2_materials_table.inc)
     # bots and AI
     "source/ai/*", "port/linux/game/bots*", "port/assets/bots/*",
     # menus and their assets
@@ -194,8 +195,14 @@ def recipe_hash(moment, clips=rt2_clips):
     return hashlib.sha256(text.encode()).hexdigest()[:8]
 
 
-def shared_id(moment, key, setting_off=False, at=None, sets=()):
-    """the shared recording's folder name: the moment, the recipe's parts that differ from the default, @key"""
+def sets_hash(sets):
+    """record's --set in a shared recording's name: the hash of the settings (any order), None for none"""
+    return hashlib.sha256("\n".join(sorted(sets)).encode()).hexdigest()[:8] if sets else None
+
+
+def shared_id(moment, key, setting_off=False, at=None, sets=(), any_sets=None):
+    """the shared recording's folder name: the moment, the recipe's parts that differ from the default, @key.
+    any_sets (a query's, not a folder's): any record --set, the one whose hash is any_sets ("" none) preferred"""
     end = rt2_clips.MOMENTS[moment][2] if moment in rt2_clips.MOMENTS else None
     parts = [moment]
     if setting_off:
@@ -204,8 +211,10 @@ def shared_id(moment, key, setting_off=False, at=None, sets=()):
         parts.append("at" + ANY_AT)
     elif at is not None and (end is None or float(at) != float(end)):
         parts.append(f"at{float(at):g}")
-    if sets:
-        parts.append("s" + hashlib.sha256("\n".join(sorted(sets)).encode()).hexdigest()[:8])
+    if any_sets is not None:
+        parts.append("s" + ANY_SETS + any_sets)
+    elif sets:
+        parts.append("s" + sets_hash(sets))
     return "-".join(parts) + "@" + key
 
 
@@ -218,8 +227,42 @@ def builder_of(host):
 
 
 def tree_of(host, ref):
-    # (goat-rig's worktree name, rt2_scorecard.build_folder: not imported, it needs numpy)
-    return ref.replace("/", "-") + (".win" if rt2_clips.windows(host) else "")
+    # (goat-rig's worktree name, rt2_scorecard.build_folder: not imported, it needs numpy): a commit's "sha-" and its
+    # first 10 hex digits, a branch's name with each run of other characters a "-"
+    if re.fullmatch(r"[0-9a-f]{10,40}", ref):
+        name = "sha-" + ref[:10]
+    else:
+        name = re.sub(r"[^A-Za-z0-9._-]+", "-", ref).strip("-") or "unnamed"
+    return name + (".win" if rt2_clips.windows(host) else "")
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def whole_sha(ref, hosts=("5900x", "omarchy")):
+    """a commit given by a short sha (7 to 39 hex digits) as its whole sha, so that every name of a commit finds the
+    same goat-rig tree (goat-rig build names a commit's tree sha-<its first 10 hex digits> whatever was typed: a
+    short sha's tree_of would look for another); this checkout's git first, else a rig's mirror; a branch of that
+    name (origin's) stays a branch, as goat-rig build resolves it. Anything else unchanged"""
+    if not re.fullmatch(r"[0-9a-f]{7,39}", ref or ""):
+        return ref
+
+    def local(name):
+        return subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"], cwd=ROOT,
+                              capture_output=True, text=True).stdout.strip()
+    if local(f"refs/remotes/origin/{ref}"):
+        return ref
+    found = local(ref)
+    for host in ([] if found else hosts):
+        from rt2_bench import ssh
+        found = ssh(host, f"git -C ~/goat-rig/repo.git rev-parse --verify --quiet '{ref}^{{commit}}'",
+                    check=False).strip()
+        if found:
+            break
+    if not re.fullmatch(r"[0-9a-f]{40}", found):
+        raise SystemExit(f"rt2_bench: {ref}: no such commit here or in a rig's mirror (git fetch, or give a branch)")
+    say(f"rt2_bench: {ref} is the commit {found} (goat-rig's tree sha-{found[:10]})")
+    return found
 
 
 KEY_SCRIPT = """
@@ -355,6 +398,7 @@ REGISTRY = Path.home() / "dev" / "rt2-recordings.md"  # (the hand-kept list on t
 
 
 ANY_AT = "*"  # (shared_id's at for a query: any end second)
+ANY_SETS = "*"  # (a query's settings flag "s*<hash>": any record --set, <hash>'s first; parse_id's sets "*<hash>")
 
 
 def parse_id(name):
@@ -386,18 +430,45 @@ def shared_name(name):
 def generation(name, rid):
     """name's generation when it is a recording rid asks for (rid's at "*": any end second), else 0"""
     a, b = parse_id(name), parse_id(rid)
-    if not a or not b or a[:2] != b[:2] or a[3:5] != b[3:5]:
+    if not a or not b or a[:2] != b[:2] or a[4] != b[4]:
+        return 0
+    if not (b[3] or "").startswith(ANY_SETS) and a[3] != b[3]:
         return 0
     if b[2] != ANY_AT and a[2] != b[2]:
         return 0
     return a[5]
 
 
+def preferred_sets(rid):
+    """a query's preferred settings hash ("s*<hash>"), else None (a folder's name, or no preference)"""
+    sets = (parse_id(rid) or (None,) * 4)[3] or ""
+    return sets[len(ANY_SETS):] or None if sets.startswith(ANY_SETS) else None
+
+
 def newest(names, rid):
-    """the recording among names that rid asks for: the moment's own end before another (any end second asked),
-    then the newest generation (a --force-new recording supersedes the one before), or None"""
-    found = [((parse_id(n)[2] is None, generation(n, rid)), n) for n in names if generation(n, rid)]
+    """the recording among names that rid asks for: (any record --set asked) the one recorded with the preferred
+    settings, then one recorded with none, then another; the moment's own end before another (any end second
+    asked); then the newest generation (a --force-new recording supersedes the one before), or None"""
+    want = preferred_sets(rid)
+
+    def rank(name):
+        sets = parse_id(name)[3]
+        return 2 if want and sets == want else 1 if sets is None else 0
+    found = [((rank(n), parse_id(n)[2] is None, generation(n, rid)), n) for n in names if generation(n, rid)]
     return max(found)[1] if found else None
+
+
+def ambiguous(names, rid):
+    """where rid takes any record --set and names hold neither the preferred one nor one recorded without: the
+    newest of each settings variant when there is more than one (which to use is the caller's to say), else []"""
+    b = parse_id(rid)
+    if not b or not (b[3] or "").startswith(ANY_SETS):
+        return []
+    want = preferred_sets(rid)
+    variants = {parse_id(n)[3] for n in names if generation(n, rid)}
+    if None in variants or (want and want in variants) or len(variants) < 2:
+        return []
+    return sorted(newest([n for n in names if parse_id(n)[3] == v], rid) for v in variants)
 
 
 def everywhere(platform, hosts=HOSTS):
@@ -789,10 +860,15 @@ def wanted_ids(args, tree_key):
     auto's classic one"""
     recipe = recipe_hash(args.moment)
     at = ANY_AT if args.at is None else args.at
+    # (a recording made with record --set (its name's -s<hash>) found too: the one whose settings are this
+    # command's own --set first, else one made without, else the only one; several others: the command says which
+    # there are and stops (provide))
+    prefer = sets_hash(getattr(args, "set", ()) or ()) or ""
     # (run --setting-off and the rest: the moment's classic recording, the setting off, not its ray-traced one)
-    ids = [shared_id(args.moment, tree_key + recipe, setting_off=bool(getattr(args, "setting_off", False)), at=at)]
+    ids = [shared_id(args.moment, tree_key + recipe, setting_off=bool(getattr(args, "setting_off", False)), at=at,
+                     any_sets=prefer)]
     if args.what == "triage" and args.classic in ("auto", "shared"):
-        ids.append(shared_id(args.moment, tree_key + recipe, setting_off=True, at=at))
+        ids.append(shared_id(args.moment, tree_key + recipe, setting_off=True, at=at, any_sets=prefer))
     return ids
 
 
@@ -835,8 +911,9 @@ def provide(args, host, state, states, needs_of, build_fn):
         state["needs"], state["ready"] = needs_of(state)
     built_from, wanted = state.get("from", {}).get(args.build, ("-", "-"))
     if not replay_fresh(built_from, wanted):
-        raise SystemExit(f"rt2_bench: {host}'s replay of {args.build} is not its commit's (built from {built_from}, "
-                         f"{args.build} is {wanted}); not running it")
+        raise SystemExit(f"rt2_bench: {host}'s replay of {args.build} (~/goat-rig/builds/{tree_of(host, args.build)}) "
+                         f"is not its commit's after building it (built from {built_from}, {args.build} is {wanted}); "
+                         "not running it")
     say(f"rt2_bench: the replay on {host} built from {built_from[:9]} ({args.build})")
     if args.name is None:
         key = state["keys"].get(args.build)
@@ -846,11 +923,22 @@ def provide(args, host, state, states, needs_of, build_fn):
         got = []
         for rid in ids:
             alt = state.get("alt", {}).get(rid, rid)
+            choices = ambiguous(state["have"], rid) or ambiguous(state["have"], alt)
+            if not newest(state["have"], rid) and not newest(state["have"], alt):
+                for other in states:
+                    if other["host"] != host and not rt2_clips.windows(other["host"]):
+                        choices = choices or ambiguous(other["have"], alt)
+            if choices:
+                refuse_variants(host, args, choices)
             name = newest(state["have"], rid) or newest(state["have"], alt)
             if not name:
                 name = bring(host, alt, [s for s in states if s["host"] != host])
             got.append(name)
             touch(host, f"{SHARED}/{name}")
+            if parse_id(name)[3]:
+                said = recorded_sets(host, [name]).get(name) or "?"
+                say(f"rt2_bench: NOTE: {name} was recorded with record --set {said} (the game's settings then); "
+                    f"another: --name shared/<id>")
         args.name = f"shared/{got[0]}"
         if len(got) > 1:
             args.classic = f"shared/{got[1]}"
@@ -874,6 +962,29 @@ def provide(args, host, state, states, needs_of, build_fn):
                                  "(record without --name for a shared one)")
             say(f"rt2_bench: {host} lacks {need[1]}: copying it from {sources[0]}")
             copy(sources[0], host, need[1])
+
+
+def recorded_sets(host, names):
+    """{name: its record --set as one line} from the shared recordings' manifests on host"""
+    from rt2_bench import ssh
+    text = ssh(host, "; ".join(f"echo \"{n} $(tr -d '\\n' < ~/{SHARED}/{shlex.quote(n)}/manifest.json 2>/dev/null)\""
+                               for n in names), check=False)
+    found = {}
+    for line in text.splitlines():
+        name, _, manifest = line.partition(" ")
+        try:
+            found[name] = " ".join(json.loads(manifest).get("set") or [])
+        except ValueError:
+            pass
+    return found
+
+
+def refuse_variants(host, args, choices):
+    """several recordings of the moment made with different record --set and none without: which to use is said"""
+    sets = recorded_sets(host, choices)
+    raise SystemExit(f"rt2_bench: {args.moment} has recordings with different record --set and none without; "
+                     "say which with --name shared/<id> (or --set the same settings as one):\n" +
+                     "\n".join(f"    shared/{n}: {sets.get(n, '(on another rig)')}" for n in choices))
 
 
 # ---------- the recordings used: their stored key against the build's, however they were named

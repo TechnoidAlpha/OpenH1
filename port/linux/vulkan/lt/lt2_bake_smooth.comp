@@ -1,11 +1,12 @@
 // LT2_BAKE_SMOOTH.COMP
 //
-// lt2, lane C: the bake's last step (xgpu_vulkan_lt2_bake.c), after lt/lt2_bake_freeze.comp's copy of every texel's
-// gather mean into layer 5: each of the work's texels' gather made the mean of its own (twice) and its held lattice
-// neighbours' in its triangle (the six about it whose gather is known), its counts made 1. The gather is the light
-// from all about the point, smooth over a texel's spacing but for what the hat basis already interpolates; this takes
-// out its samples' last noise (about a third of its variance) without moving a shadow's edge (the lamps' and the
-// suns' layers are untouched). own.work as lt/lt2_bake.comp's.
+// lt2, lane C: a step of the bake's end (xgpu_vulkan_lt2_bake.c), after lt/lt2_bake_freeze.comp's copy of every
+// texel's gather mean into layer 5: each of the work's texels' gather made the mean of its own (twice) and its held
+// lattice neighbours' in its triangle (the six about it whose gather is known), its counts made 1. The gather is the
+// light from all about the point, smooth over a texel's spacing but for what the hat basis already interpolates; this
+// takes out its samples' last noise (about a third of its variance) without moving a shadow's edge (the lamps' and
+// the suns' layers are untouched). The stitch across the triangles' edges follows it (lt/lt2_bake_stitch.comp).
+// own.work as lt/lt2_bake.comp's.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 work;

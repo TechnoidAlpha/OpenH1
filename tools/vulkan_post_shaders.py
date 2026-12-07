@@ -57,7 +57,10 @@ space, a step at a time projected into the depth: a step behind what the
 depth holds, by less than a guessed thickness, is in shadow. Its steps are
 the same for every pixel (no noise, which no pass after it averages under
 SMAA: #1290's dotted fringe), and its normal comes from the nearer of each
-pair of neighbours, never across an object's outline. Drawn after
+pair of neighbours, never across an object's outline. The first-person
+weapon's pixels (the stencil's first bit, which it reads beside the depth)
+are no part of the world to it: their depth is the weapon's own
+projection's (#1861). Drawn after
 the classic receivers, it writes the light taken before them (its second
 texture) times its shadow, and the blend keeps the lesser of that and the
 pixel: the darker of the two shadows, not both. Its uniforms are a block of
@@ -67,6 +70,16 @@ Beside them, CLEAR is the pixel shader of the core's clears of some of a
 target's colour channels (xgpu_vulkan.c, xgpu_vulkan_clear), which
 vkCmdClearAttachments cannot do: drawn with the vertex shader above,
 through the channels' write mask, it writes the uniforms' colour.
+
+DEPTH_COPY is the copy of a depth target its own draws sample
+(xgpu_vulkan_stream.c's target_depth_sampled, and the depth handed between
+display.ambient_occlusion "world"'s pre-pass and the window): drawn with the
+vertex shader above into the copy's depth attachment, depth test ALWAYS,
+depth written, stencil neither tested nor written, it writes each texel of
+the depth it samples (set 1, binding 0). A draw, not a vkCmdCopyImage of
+the depth aspect alone between depth and stencil images (#1847): the
+target is read as any depth texture is and the copy written as any depth
+attachment is, never around the driver's depth path.
 """
 
 from __future__ import annotations
@@ -694,6 +707,15 @@ void main()
 \tresult = color;
 }
 """
+# the depth's copy (DEPTH_COPY above): the depth read (set 1, binding 0) by
+# texel
+DEPTH_COPY = """#version 450
+layout(set = 1, binding = 0) uniform sampler2D depth_texture;
+void main()
+{
+\tgl_FragDepth = texelFetch(depth_texture, ivec2(gl_FragCoord.xy), 0).r;
+}
+"""
 # display.contact_shadows' pass: its block (std140, set 0, binding 1; as
 # xgpu_vulkan_contact_shadows.c's struct contact_header writes it) and the
 # depth (set 1, binding 0). unproject's rows take the framebuffer's (x, y,
@@ -705,7 +727,8 @@ void main()
 # bounds the viewport's pixels (x0, y0, x1, y1). Each caster two vec4s:
 # its bounding sphere, and its direction's x and y, its darkness's bits
 # (red lowest). The light before the classic receivers (set 1, binding 1),
-# by texel, at the pixel's place.
+# by texel, at the pixel's place. The depth's stencil (set 1, binding 2),
+# whose first bit marks the first-person weapon's pixels.
 CONTACT_SHADOWS = """#version 450
 const int STEPS = 12;
 const int CASTERS = 48;
@@ -718,18 +741,27 @@ layout(std140, set = 0, binding = 1) uniform ContactUniforms
 \tvec4 view;
 \tvec4 bounds;
 \tvec4 reserved[4];
-\tvec4 casters[CASTERS * 2];
+\tuvec4 casters[CASTERS * 2];
 };
 layout(set = 1, binding = 0) uniform sampler2D depth_texture;
 layout(set = 1, binding = 1) uniform sampler2D light_texture;
+layout(set = 1, binding = 2) uniform usampler2D stencil_texture;
 layout(location = 0) out vec4 result;
 
+// (the world's depth at a pixel: the first-person weapon's pixels, the
+// stencil's first bit, hold its own projection's depth, which the world's
+// unprojection puts about five times farther than the weapon, near the
+// floor below it (#1861): read as the sky's, nothing known of the world
+// behind them)
 float depth_at(vec2 pixel)
 {
+\tivec2 texel = ivec2(pixel);
+\tif ((texelFetch(stencil_texture, texel, 0).r & 1u) != 0u)
+\t\treturn 1.0;
 #if REVERSED_DEPTH
-\treturn 1.0 - texelFetch(depth_texture, ivec2(pixel), 0).r;
+\treturn 1.0 - texelFetch(depth_texture, texel, 0).r;
 #else
-\treturn texelFetch(depth_texture, ivec2(pixel), 0).r;
+\treturn texelFetch(depth_texture, texel, 0).r;
 #endif
 }
 
@@ -778,8 +810,7 @@ void main()
 \tvec3 light = vec3(1.0);
 \tfor (int i = 0; i < count; i++)
 \t{
-\t\tvec4 a = casters[i * 2], b = casters[i * 2 + 1];
-\t\tvec3 v = vec3(b.xy, -sqrt(max(1.0 - dot(b.xy, b.xy), 0.0)));
+\t\t// (read as bits: the darkness is bytes, not a float, and no float\n\t\t// operation may flush or quiet it on the way)\n\t\tvec4 a = uintBitsToFloat(casters[i * 2]);\n\t\tvec2 direction = uintBitsToFloat(casters[i * 2 + 1].xy);\n\t\tvec3 v = vec3(direction, -sqrt(max(1.0 - dot(direction, direction), 0.0)));
 \t\tvec3 rel = p - a.xyz;
 \t\tfloat along = dot(rel, v);
 \t\tvec3 side = rel - v * along;
@@ -836,7 +867,7 @@ void main()
 \t\t\tbehind_before = behind;
 \t\t}
 \t\tfloat ends = along >= 0.0 ? 1.0 - along / (2.0 * a.w) : 1.0 + along / (0.5 * a.w);
-\t\tvec3 darkness = unpackUnorm4x8(floatBitsToUint(b.z)).rgb;
+\t\tvec3 darkness = unpackUnorm4x8(casters[i * 2 + 1].z).rgb;
 \t\tlight *= 1.0 - darkness * (hit * clamp(ends, 0.0, 1.0) * smoothstep(0.05, 0.3, facing) * faded * view.w);
 \t}
 \tif (all(greaterThanEqual(light, vec3(0.998))))
@@ -948,6 +979,7 @@ def generate(args):
     programs["clear"] = ("frag", CLEAR)
     programs["contact_shadows"] = ("frag", CONTACT_SHADOWS.replace("#version 450\n", "#version 450\n"
                                                                    "#define REVERSED_DEPTH 1\n", 1))
+    programs["depth_copy"] = ("frag", DEPTH_COPY)
     text = [
         "/* Generated by tools/vulkan_post_shaders.py from its GLSL, xgpu_hdr.c and port/third_party/smaa. "
         "Do not edit. */\n",
@@ -955,7 +987,7 @@ def generate(args):
     ]
     for name, (stage, code) in programs.items():
         path = build / f"{name}.{stage}"
-        path.write_text(code if name in ("clear", "contact_shadows") else translate(stage, code, UNITS))
+        path.write_text(code if name in ("clear", "contact_shadows", "depth_copy") else translate(stage, code, UNITS))
         spv = path.with_suffix(f".{stage}.spv")
         spv.unlink(missing_ok=True)
         subprocess.run([args.compiler, "-V", "--target-env", "vulkan1.1", "-o", str(spv), str(path)],
@@ -973,6 +1005,8 @@ def generate(args):
     text.append("\tclear_frag, sizeof(clear_frag) / 4,\n};\n")
     text.append("const struct xgpu_vulkan_post_module xgpu_vulkan_post_contact_shadows =\n{")
     text.append("\tcontact_shadows_frag, sizeof(contact_shadows_frag) / 4,\n};\n")
+    text.append("const struct xgpu_vulkan_post_module xgpu_vulkan_post_depth_copy =\n{")
+    text.append("\tdepth_copy_frag, sizeof(depth_copy_frag) / 4,\n};\n")
     for name, file, width, height, channels in TEXTURES:
         texels = zlib.decompress((SMAA / file).read_bytes())
         if len(texels) != width * height * channels:

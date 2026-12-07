@@ -12,12 +12,15 @@ from the report the player sends (F8: input.txt, report.c) or the log
     gamepads' buttons, their sticks and triggers as they cross a quarter of
     their range, gamepads coming and going, and the window's focus,
     visibility, fullscreen and the mouse entering and leaving it;
-  - each key or button whose events disagree with the layer the keys
-    held are read from (SDL's state, or the system's own: sdl_platform.c,
-    input_held_take), as it begins and ends: a release that never came
-    (its events hold it, the system has it up) is here; each key down as
-    the window took the focus, ignored until let go of; the layer read, as
-    it changes;
+  - each key or button whose state as the system has it (the one the
+    keys held are read from: sdl_platform.c, input_held_take) and SDL's
+    disagree, as it begins and ends: a release that never reached SDL (SDL
+    holds it, the system has it up) is here, and once it has lasted a while
+    the cause ring with it (the last INPUT_TRACE_CAUSES events that make
+    SDL's state: the keys, the mouse's buttons, the focus, the text input,
+    each with its own time, the modifiers and the repeat), written once;
+    each key down as the window took the focus, ignored until let go of;
+    the state the keys held are read from;
   - the controller's readings, as the game takes them: the keys and
     buttons held and those latched (pressed and let go of since the last
     reading, counted in it), what the first controller then reads (its
@@ -64,6 +67,8 @@ enum
 	_trace_disagree,
 	_trace_ignored,
 	_trace_source,
+	_trace_stuck,
+	_trace_cause,
 	_trace_reading,
 	_trace_latched,
 	_trace_pad,
@@ -100,6 +105,17 @@ static struct
 	unsigned int id;
 	unsigned char past[INPUT_TRACE_AXES];
 } trace_axes[INPUT_TRACE_GAMEPADS];
+/* (trace_lock) the cause ring, and how many events it has had */
+static struct
+{
+	unsigned long long ns;
+	unsigned char what;
+	unsigned char down;
+	unsigned char repeat;
+	unsigned short code;
+	unsigned short modifiers;
+} causes[INPUT_TRACE_CAUSES];
+static unsigned long cause_count;
 
 static void trace_put(int kind, unsigned long long event_ns, int a, int b, int c, int d)
 {
@@ -189,9 +205,9 @@ void input_trace_window(unsigned long long event_ns, int what)
 	trace_put(_trace_window, event_ns, what, 0, 0, 0);
 }
 
-void input_trace_disagree(int input, int source, int events_held, int held)
+void input_trace_disagree(int input, int source, int sdl_held, int held)
 {
-	trace_put(_trace_disagree, 0, source, input, events_held != 0, held != 0);
+	trace_put(_trace_disagree, 0, source, input, sdl_held != 0, held != 0);
 }
 
 void input_trace_ignored(int input)
@@ -199,9 +215,56 @@ void input_trace_ignored(int input)
 	trace_put(_trace_ignored, 0, 0, input, 0, 0);
 }
 
-void input_trace_source(int buttons, int source, int refused)
+void input_trace_source(int buttons, int source)
 {
-	trace_put(_trace_source, 0, source, buttons != 0, refused, 0);
+	trace_put(_trace_source, 0, source, buttons != 0, 0, 0);
+}
+
+void input_trace_cause(unsigned long long event_ns, int what, int code, int down, int repeat, int modifiers)
+{
+	unsigned long slot;
+
+	pthread_mutex_lock(&trace_lock);
+	slot = cause_count++ % INPUT_TRACE_CAUSES;
+	causes[slot].ns = event_ns;
+	causes[slot].what = (unsigned char)what;
+	causes[slot].down = (unsigned char)(down != 0);
+	causes[slot].repeat = (unsigned char)(repeat != 0);
+	causes[slot].code = (unsigned short)code;
+	causes[slot].modifiers = (unsigned short)modifiers;
+	pthread_mutex_unlock(&trace_lock);
+}
+
+void input_trace_stuck(int input, int source, int sdl_held, int held)
+{
+	unsigned long first, index, count;
+	unsigned long long ns[INPUT_TRACE_CAUSES];
+	unsigned int flags[INPUT_TRACE_CAUSES];
+	int what[INPUT_TRACE_CAUSES], code[INPUT_TRACE_CAUSES];
+
+	trace_put(_trace_stuck, 0, source, input, sdl_held != 0, held != 0);
+	pthread_mutex_lock(&trace_lock);
+	count = cause_count;
+	first = count > INPUT_TRACE_CAUSES ? count - INPUT_TRACE_CAUSES : 0;
+	for (index = first; index < count; index++)
+	{
+		unsigned long slot = index % INPUT_TRACE_CAUSES;
+
+		ns[index - first] = causes[slot].ns;
+		what[index - first] = causes[slot].what;
+		code[index - first] = causes[slot].code;
+		flags[index - first] = causes[slot].down | (unsigned int)causes[slot].repeat << 1 |
+			(unsigned int)causes[slot].modifiers << 2;
+	}
+	pthread_mutex_unlock(&trace_lock);
+	/* (each event's own time: its ms, and the µs past them beside its
+	flags) */
+	for (index = 0; index < count - first; index++)
+	{
+		trace_put(_trace_cause, 0, what[index], code[index],
+			(int)(flags[index] | (unsigned int)(ns[index] / 1000ull % 1000ull) << 18),
+			(int)(ns[index] / 1000000ull));
+	}
 }
 
 const char *input_source_name(int source)
@@ -310,6 +373,18 @@ static const char *const window_events[NUMBER_OF_INPUT_TRACE_WINDOW_EVENTS] =
 	"fullscreen", "windowed", "mouse entered", "mouse left", "keyboard removed",
 };
 
+static const char *const cause_events[NUMBER_OF_INPUT_CAUSES] =
+{
+	"?", "key", "mouse", "focus gained", "focus lost", "text input started", "text input stopped",
+};
+
+/* SDL_Keymod's bits, by name */
+static const char *const modifier_names[16] =
+{
+	"lshift", "rshift", "level5", "?", "?", "?", "lctrl", "rctrl", "lalt", "ralt", "lgui", "rgui", "num", "caps",
+	"mode", "scroll",
+};
+
 static const char *const pad_buttons[16] =
 {
 	"up", "down", "left", "right", "start", "back", "left-stick", "right-stick",
@@ -398,27 +473,49 @@ static void text_record(struct trace_text *text, const struct input_trace_record
 		text_add(text, "window: %s", record->a < NUMBER_OF_INPUT_TRACE_WINDOW_EVENTS ? window_events[record->a] : "?");
 		break;
 	case _trace_disagree:
+	case _trace_stuck:
 		text_input_name(text, record->b);
 		if (record->c == record->d)
-			text_add(text, ": its events and %s state agree again (%s)", input_source_name(record->a),
+			text_add(text, ": SDL's state and %s agree again (%s)", input_source_name(record->a),
 				record->d ? "held" : "up");
 		else if (record->c)
-			text_add(text, ": its events hold it, %s state has it up (its release never came)",
+			text_add(text, ": SDL's state holds it, %s has it up (its release never reached SDL)",
 				input_source_name(record->a));
 		else
-			text_add(text, ": %s state holds it, its events have it up", input_source_name(record->a));
+			text_add(text, ": %s state holds it, SDL's has it up (its press never reached SDL)",
+				input_source_name(record->a));
+		if (record->kind == _trace_stuck)
+			text_add(text, ", a while: the last events SDL took, oldest first");
+		break;
+	case _trace_cause:
+		text_add(text, "  event at %u.%03u%03u: %s", (unsigned int)record->d / 1000u, (unsigned int)record->d % 1000u,
+			((unsigned int)record->c >> 18) % 1000u,
+			record->a < NUMBER_OF_INPUT_CAUSES ? cause_events[record->a] : "?");
+		if (record->a == INPUT_CAUSE_KEY)
+		{
+			text_add(text, " ");
+			text_input_name(text, record->b);
+		}
+		else if (record->a == INPUT_CAUSE_BUTTON)
+			text_add(text, " %d", record->b);
+		if (record->a == INPUT_CAUSE_KEY || record->a == INPUT_CAUSE_BUTTON)
+			text_add(text, " %s%s", record->c & 1 ? "down" : "up", record->c & 2 ? " (repeat)" : "");
+		text_add(text, ", modifiers");
+		if (!((record->c >> 2) & 0xffff))
+			text_add(text, " -");
+		for (index = 0; index < 16; index++)
+		{
+			if (record->c & (1 << (index + 2)))
+				text_add(text, " %s", modifier_names[index]);
+		}
 		break;
 	case _trace_ignored:
 		text_input_name(text, record->b);
 		text_add(text, " ignored until let go of: down as the focus came");
 		break;
 	case _trace_source:
-		if (record->c)
-			text_add(text, "%s state refused for the %s: it did not hold the presses SDL held",
-				input_source_name(record->a), record->b ? "mouse's buttons" : "keys");
-		else
-			text_add(text, "the %s held are read from %s state", record->b ? "mouse's buttons" : "keys",
-				input_source_name(record->a));
+		text_add(text, "the %s held are read from %s state", record->b ? "mouse's buttons" : "keys",
+			input_source_name(record->a));
 		break;
 	case _trace_reading:
 		text_add(text, "read: keys");

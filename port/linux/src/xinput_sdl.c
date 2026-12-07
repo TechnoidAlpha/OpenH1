@@ -1189,6 +1189,21 @@ static BOOL menu_keys_keystroke(const struct platform_keystroke *keystroke)
 	return key >= '1' && key <= '9' && (keystroke->flags & XINPUT_DEBUG_KEYSTROKE_FLAG_CTRL) != 0;
 }
 
+/* whether the keys k press X: Delete, and E (Load Game's, Profiles' and the
+gametypes' delete); in a server browser Tab instead of E, its sort, drawn as
+Tab in the menus' prompts while the keyboard and mouse play (ui_widget.c),
+but on a screen of the keyboard's own keys, whose Tab moves through its
+rows. On such a screen (menu_keys) E is its next tab alone, RB, not also
+X: its X is Delete, drawn as Del */
+static BOOL keyboard_x_pressed(const unsigned char *k, BOOL browser, BOOL menu_keys)
+{
+	if (k[SDL_SCANCODE_DELETE])
+		return TRUE;
+	if (menu_keys)
+		return FALSE;
+	return browser ? k[SDL_SCANCODE_TAB] != 0 : k[SDL_SCANCODE_E] != 0;
+}
+
 static void keyboard_gamepad(const struct platform_input_state *input, XINPUT_GAMEPAD *pad)
 {
 	const unsigned char *k = input->keys;
@@ -1245,14 +1260,11 @@ static void keyboard_gamepad(const struct platform_input_state *input, XINPUT_GA
 	/* the system back key (gesture or button) backs out of menus */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_B] |= analog(k[SDL_SCANCODE_AC_BACK]);
 #endif
-	/* (Delete and E as X: Load Game's, Profiles' and the gametypes' delete;
-	in a server browser Tab instead, its sort, drawn as Tab in the menus'
-	prompts while the keyboard and mouse play: ui_widget.c; but on a screen
-	of the keyboard's own keys, whose Tab moves through its rows) */
-	pad->bAnalogButtons[XINPUT_GAMEPAD_X] |= analog(k[SDL_SCANCODE_DELETE] ||
-		(browser ? !menu_keys && k[SDL_SCANCODE_TAB] : k[SDL_SCANCODE_E]));
+	/* (Delete and E as X, Tab in a server browser: keyboard_x_pressed) */
+	pad->bAnalogButtons[XINPUT_GAMEPAD_X] |= analog(keyboard_x_pressed(k, browser, menu_keys));
 	/* (Q and E as LB and RB, the white and black buttons: Settings' and the
-	server browsers' tabs) */
+	server browsers' tabs; on a screen of the keyboard's own keys E is not
+	also X) */
 	pad->bAnalogButtons[XINPUT_GAMEPAD_WHITE] |= analog(k[SDL_SCANCODE_Q]);
 	pad->bAnalogButtons[XINPUT_GAMEPAD_BLACK] |= analog(k[SDL_SCANCODE_E]);
 	/* (F as Y: the server browsers' favorite, drawn as F; Tab too but in a
@@ -2309,7 +2321,10 @@ static void test_input_menu_gamepad(XINPUT_GAMEPAD *pad, int port)
 window) clicks the menus' pointer there, once, in its second
 (platform_ui_pointer_read, sdl_platform.c: the mouse's own path through the
 menus), and its "point:<x>:<y>" moves the pointer there without a click (a
-hover); returns 1 for a click, 2 for a move */
+hover); returns 1 for a click, 2 for a move. Its "drag:<x0>:<x1>:<y>"
+presses the left button at x0 and holds it as the pointer moves along to
+x1 over most of its second (3 each frame while held), then lets it go
+there (2) */
 int platform_test_menu_click(float *x, float *y)
 {
 	static Uint64 clicked_step = (Uint64)-1;
@@ -2329,6 +2344,19 @@ int platform_test_menu_click(float *x, float *y)
 		token += length;
 	}
 	step = elapsed / 1000;
+	if (length && !strncmp(token, "drag:", 5) && step != clicked_step)
+	{
+		float from, to, along = (float)(elapsed % 1000) / 800.0f;
+
+		if (sscanf(token + 5, "%f:%f:%f", &from, &to, y) != 3)
+			return 0;
+		along = along < 0.1f ? 0.0f : along > 1.0f ? 1.0f : (along - 0.1f) / 0.9f;
+		*x = from + (to - from) * along;
+		if ((elapsed % 1000) < 900)
+			return 3;
+		clicked_step = step;
+		return 2;
+	}
 	if (!length || (strncmp(token, "click:", 6) && strncmp(token, "point:", 6)) || step == clicked_step ||
 		sscanf(token + 6, "%f:%f", x, y) != 2)
 		return 0;
@@ -2533,6 +2561,7 @@ static void test_script_parse(const char *script)
 		{ "crouch", -1, XINPUT_GAMEPAD_LEFT_THUMB },
 		{ "zoom", -1, XINPUT_GAMEPAD_RIGHT_THUMB },
 		{ "flashlight", XINPUT_GAMEPAD_WHITE, 0 },
+		{ "grenades", XINPUT_GAMEPAD_BLACK, 0 },
 		{ "back", -1, XINPUT_GAMEPAD_BACK },
 		{ "start", -1, XINPUT_GAMEPAD_START },
 		{ "up", -1, XINPUT_GAMEPAD_DPAD_UP },

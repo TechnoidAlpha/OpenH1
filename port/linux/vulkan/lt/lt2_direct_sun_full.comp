@@ -37,8 +37,13 @@ void main()
             vec2(own.full_corners.zw - own.full_corners.xy) - 1.0;
         ivec2 texel = ivec2(floor(vec2(pass.corners.xy) + (screen + 1.0) * 0.5 * vec2(pass.corners.zw -
             pass.corners.xy)));
-        lt2_receiver_smooth(clamp(texel, pass.rectangle.xy, pass.rectangle.zw - 1), r);
-        suns = lt2_suns(r, pixel);
+        texel = clamp(texel, pass.rectangle.xy, pass.rectangle.zw - 1);
+        lt2_receiver_smooth(texel, r);
+        // (lane C's anchor under the pixel, as lt2_direct_base takes it: lt2_suns_anchored; every sun traced, the
+        // output's point not always on the lighting texel's triangle, whose bake lt2_direct_suns_unseen reads)
+        vec3 shine = vec3(0.0);
+        suns = lt2_suns_anchored(r, pixel, 0.0, vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), shine,
+            lt2_fetch(LT2_IMAGE_OWN_STILL + 1, texel), 0u);
     }
     imageStore(lt2_float_out[LT2_IMAGE_OWN_DIRECT], pixel, vec4(max(suns.rgb, vec3(0.0)), suns.a));
 }

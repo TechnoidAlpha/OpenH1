@@ -592,6 +592,16 @@ void *debug_realloc(
 				size - old_size);
 		}
 	}
+	else if (pointer != NULL && size != 0)
+	{
+		/* port: the reallocation failed, and the pointer is the caller's as
+		it was: it is valid again. The original left it marked disposed and
+		out of the list, so the caller's next use of it halted ("Pointer has
+		been disposed") where the memory had run out */
+		header = (struct debug_memory_header *)pointer - 1;
+		header->signature = debug_memory_allocated_signature;
+		debug_memory_add_pointer(header);
+	}
 
 	if (result != NULL || size == 0)
 	{

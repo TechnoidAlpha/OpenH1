@@ -137,6 +137,10 @@ uint64_t d3d_frame_input_time(void);
 /* ... stamped now instead: the frame after a step frame's wait reads its
 input at that wait's end (sdl_platform.c's platform_frame_wait) */
 void d3d_frame_input_now(void);
+/* (the game's, source/main/main.c: not in the hosts) the frames' own clock,
+microseconds: the sum of every frame's time as the game ran it (the render
+stream's FRAME_END) */
+unsigned long long main_frames_clock_microseconds(void);
 
 struct frame_pacing_latency
 {

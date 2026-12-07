@@ -1012,6 +1012,12 @@ nothing more */
 noted */
 #define ACQUIRE_PART_NS 100000000ull
 #define ACQUIRE_STALL_NS 2000000000ull
+/* a wait for the GPU that has not ended by this is reported (serial_wait):
+what the submission it waits for held, still waited for */
+#define SERIAL_STALL_NS 10000000000ull
+/* the named work a submission's report lists (serial_stalled) */
+#define SLOT_WORKS 48
+#define SLOT_WORK_NAME 40
 /* the upload ring */
 #define RING_SIZE (128u * 1024 * 1024)
 /* (bytes past the ring's end, read by none, so that every range of the
@@ -1074,8 +1080,10 @@ struct xgpu_vulkan_image
 	VkImageAspectFlags aspect;
 	struct allocation memory;
 	/* sampled (depth alone for a depth/stencil image), an array's first
-	layer sampled as 2D, and attachment views (made on their first use) */
-	VkImageView sampled, sampled_2d;
+	layer sampled as 2D, a depth/stencil image's stencil sampled
+	(XGPU_VULKAN_IMAGE_2D_STENCIL), and attachment views (made on their
+	first use) */
+	VkImageView sampled, sampled_2d, sampled_stencil;
 	VkImageView *attachments;
 	uint32_t attachment_count;
 	/* a vertex stage samples it (xgpu_vulkan_image_vertex_read) */
@@ -1108,9 +1116,12 @@ struct xgpu_vulkan_image
 	/* with discards: a count of what wrote it (passes with it as an
 	attachment, copies, uploads, resolves into it); a multisampled
 	image's last resolve, the number of the image it went into and both
-	images' counts after it (xgpu_vulkan_image_resolve) */
+	images' counts after it (xgpu_vulkan_image_resolve), and whether that
+	resolve was in light (its samples each made the mean, #1227) or kept
+	them as drawn (xgpu_vulkan_image_resolve_kept) */
 	uint32_t writes, resolved_writes, resolved_into_writes;
 	uint64_t resolved_into;
+	uint8_t resolved_in_light;
 	/* with aside passes: the chain of the passes put aside from whose
 	pieces sampled it (its chain_number) */
 	uint64_t aside_read;
@@ -1199,6 +1210,17 @@ struct slot
 	its pool, and those used since it was reset */
 	VkCommandBuffer *secondaries;
 	uint32_t secondary_count, secondary_used;
+	/* for a wait's report, should the GPU not finish it (serial_stalled):
+	the frame it was recorded in, the semaphores its submission waited for
+	and signalled besides the timeline, and the named work recorded into it
+	in order (xgpu_vulkan_work_timed: each kernel launched, the scene's
+	builds), each with how many times in a row, and the names past
+	SLOT_WORKS */
+	uint64_t frame;
+	VkSemaphore waited, signalled;
+	uint32_t buffers, work_count, works_dropped;
+	char works[SLOT_WORKS][SLOT_WORK_NAME];
+	uint32_t work_times[SLOT_WORKS];
 };
 
 /* HALO_VULKAN_DISCARDS: a piece of the main command buffer's work, in its
@@ -1736,8 +1758,8 @@ static struct
 	encode. */
 	uint32_t window_hdr, window_sdr_white, window_headroom, window_hdr_changed;
 	int hdr_active, hdr_mode, hdr_paper_white_nits, hdr_paper_white, hdr_ui_nits;
-	/* (the camera's) display.rt_auto_exposure, as the front end sends it
-	(XGPU_HDR_MODE_AUTO_EXPOSURE) or HALO_RT_AUTO_EXPOSURE says */
+	/* (the camera's) its auto exposure, a test's alone (HALO_RT_AUTO_EXPOSURE=1:
+	xgpu_vulkan_hdr_state); else its exposure is 1 */
 	int hdr_auto_exposure;
 	/* (display.temporal_aa "fsr" by AMD's FSR 4) the device made with the
 	cooperative matrices' conversions (device_make) */
@@ -2207,10 +2229,96 @@ static int serial_passed(uint64_t serial)
 static void garbage_collect(void);
 static void ring_reclaim(void);
 
+static void kt_stalled(uint64_t serial);
+
+/* (serial_wait) the GPU has not passed serial in SERIAL_STALL_NS: what is
+known of it logged, for a GPU that hangs (an endless shader, a dispatch
+beyond the device's limits: the driver may stop the work and never signal
+the timeline, nor say the device is lost) to be found: the timeline's
+value as the driver gives it now, the stuck submission's frame, semaphores
+and named work, and where debug.kernel_times times its frame, the first of
+its timestamps the GPU never wrote */
+static void serial_stalled(uint64_t serial)
+{
+	const struct slot *slot = &vk.slots[serial % SLOTS];
+	uint64_t value = 0;
+	VkResult result = vkGetSemaphoreCounterValue(vk.device, vk.timeline, &value);
+	char line[512];
+	size_t used;
+	uint32_t index;
+
+	host_logf(HOST_LOG_ERROR, "vulkan: the GPU has not passed serial %llu in %llu s: the timeline at %llu (%s), "
+		"%llu passed, %llu taken, frame %llu", (unsigned long long)serial,
+		(unsigned long long)(SERIAL_STALL_NS / 1000000000ull), (unsigned long long)value, result_name(result),
+		(unsigned long long)vk.completed, (unsigned long long)vk.serial, (unsigned long long)vk.frame);
+	if (slot->serial != serial)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: its slot holds %llu now, nothing more known",
+			(unsigned long long)serial, (unsigned long long)slot->serial);
+		return;
+	}
+	/* (submit's: the one queue, a present's acquire semaphore waited for at
+	the transfer stage, its presentable semaphore signalled; none of the
+	frames without a present) */
+	host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: frame %llu's, on the one queue, %u command buffers, "
+		"waited for %s semaphore %p, signalled %s semaphore %p besides the timeline", (unsigned long long)serial,
+		(unsigned long long)slot->frame, slot->buffers, slot->waited ? "the acquire" : "no",
+		(void *)(uintptr_t)slot->waited, slot->signalled ? "the presentable" : "no",
+		(void *)(uintptr_t)slot->signalled);
+	used = 0;
+	line[0] = 0;
+	for (index = 0; index < slot->work_count; index++)
+	{
+		int wrote = slot->work_times[index] > 1 ?
+			snprintf(line + used, sizeof(line) - used, "%s%s x%u", used ? ", " : "", slot->works[index],
+				slot->work_times[index]) :
+			snprintf(line + used, sizeof(line) - used, "%s%s", used ? ", " : "", slot->works[index]);
+
+		if (wrote < 0 || (size_t)wrote >= sizeof(line) - used)
+		{
+			host_logf(HOST_LOG_ERROR, "vulkan: serial %llu's work: %s", (unsigned long long)serial, line);
+			used = 0;
+			line[0] = 0;
+			index--;
+			continue;
+		}
+		used += (size_t)wrote;
+	}
+	host_logf(HOST_LOG_ERROR, "vulkan: serial %llu's work: %s%s (%u more not named)", (unsigned long long)serial,
+		line, slot->work_count ? "" : "none named", slot->works_dropped);
+	kt_stalled(serial);
+}
+
+/* (xgpu_vulkan_work_timed) named work recorded into the submission being
+recorded, for serial_stalled */
+static void slot_work(const char *name)
+{
+	struct slot *slot = vk.recording ? vk.slot : NULL;
+	char text[SLOT_WORK_NAME];
+
+	if (!slot || !name)
+		return;
+	if (vk.pass_owner && strcmp(vk.pass_owner, name))
+		snprintf(text, sizeof(text), "%s %s", vk.pass_owner, name);
+	else
+		snprintf(text, sizeof(text), "%s", name);
+	if (slot->work_count && !strcmp(slot->works[slot->work_count - 1], text))
+		slot->work_times[slot->work_count - 1]++;
+	else if (slot->work_count < SLOT_WORKS)
+	{
+		memcpy(slot->works[slot->work_count], text, sizeof(text));
+		slot->work_times[slot->work_count++] = 1;
+	}
+	else
+		slot->works_dropped++;
+}
+
 /* waits until the GPU has passed serial */
 static void serial_wait(uint64_t serial)
 {
 	VkSemaphoreWaitInfo info;
+	VkResult result;
+	uint64_t stalled;
 	double started;
 
 	if (serial_passed(serial))
@@ -2221,7 +2329,18 @@ static void serial_wait(uint64_t serial)
 	info.pSemaphores = &vk.timeline;
 	info.pValues = &serial;
 	started = host_load_trace_enabled() ? host_load_trace_clock(CLOCK_MONOTONIC) : -1.0;
-	check(vkWaitSemaphores(vk.device, &info, UINT64_MAX), "vkWaitSemaphores");
+	/* (a wait the GPU has not ended in SERIAL_STALL_NS: reported, then
+	waited for still) */
+	result = vkWaitSemaphores(vk.device, &info, SERIAL_STALL_NS);
+	if (result == VK_TIMEOUT)
+	{
+		serial_stalled(serial);
+		for (stalled = 1; (result = vkWaitSemaphores(vk.device, &info, SERIAL_STALL_NS)) == VK_TIMEOUT; stalled++)
+			;
+		host_logf(HOST_LOG_WARN, "vulkan: serial %llu passed after %llu s more", (unsigned long long)serial,
+			(unsigned long long)(stalled * (SERIAL_STALL_NS / 1000000000ull)));
+	}
+	check(result, "vkWaitSemaphores");
 	if (started >= 0.0)
 	{
 		double finished = host_load_trace_clock(CLOCK_MONOTONIC);
@@ -2596,6 +2715,9 @@ static void recording_begin(void)
 	vk.slot = slot;
 	slot->serial = vk.serial;
 	slot->ring_end = 0;
+	slot->frame = vk.frame;
+	slot->waited = slot->signalled = VK_NULL_HANDLE;
+	slot->buffers = slot->work_count = slot->works_dropped = 0;
 	vkResetCommandPool(vk.device, slot->pool, 0);
 	/* (only the pools sets were allocated from: the others are empty) */
 	if (slot->descriptor_pool_dirty)
@@ -4441,6 +4563,43 @@ static void kt_measured(uint64_t serial, double milliseconds)
 	}
 }
 
+/* (serial_stalled) where the frame debug.kernel_times times holds serial:
+the first timestamp, in the order recorded, the GPU has not written, and
+the one before it; the work between them, or before the first unwritten,
+is what has not ended (the order recorded is not quite the order run: with
+discards, the passes are played at the submission) */
+static void kt_stalled(uint64_t serial)
+{
+	static uint64_t times[KT_QUERIES][2];
+	uint32_t index, written = 0;
+	VkResult result;
+
+	if (!kt.every)
+		return;
+	if (!(kt.active || kt.pending) || serial < kt.first_serial || (kt.pending && serial > kt.serial) || !kt.used)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: not in a frame debug.kernel_times times",
+			(unsigned long long)serial);
+		return;
+	}
+	result = vkGetQueryPoolResults(vk.device, kt.pool, 0, kt.used, sizeof(times[0]) * kt.used, times,
+		sizeof(times[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+	if (result != VK_SUCCESS && result != VK_NOT_READY)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: its frame's timestamps not read (%s)",
+			(unsigned long long)serial, result_name(result));
+		return;
+	}
+	for (index = 0; index < kt.used; index++)
+		written += times[index][1] != 0;
+	for (index = 0; index < kt.used && times[index][1]; index++)
+		;
+	host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: frame %llu's timestamps: %u of %u written; the first not, "
+		"#%u, ends %s; the one before it ends %s", (unsigned long long)serial, (unsigned long long)kt.frame,
+		written, kt.used, index, index < kt.used ? xgpu_vulkan_kernel_label_text(kt.labels[index]) : "(none)",
+		index ? xgpu_vulkan_kernel_label_text(kt.labels[index - 1]) : "(none)");
+}
+
 static void kt_collect(void)
 {
 	static uint64_t times[KT_QUERIES][2];
@@ -4633,6 +4792,8 @@ static void timing_draw_mark(VkCommandBuffer commands, int after)
 
 void xgpu_vulkan_work_timed(VkCommandBuffer commands, const char *name, int after)
 {
+	if (!after)
+		slot_work(name);
 	kt_named(commands, name, after);
 	if (!timing.active)
 		return;
@@ -5332,6 +5493,9 @@ static VkComponentSwizzle swizzle_of(uint32_t source)
 	return components[source & 3];
 }
 
+/* (view_make's sampled: a depth/stencil image's stencil) */
+#define VIEW_STENCIL 2
+
 static VkImageView view_make(const struct xgpu_vulkan_image *image, VkImageViewType type, uint32_t first_layer,
 	uint32_t layers, int sampled)
 {
@@ -5343,8 +5507,10 @@ static VkImageView view_make(const struct xgpu_vulkan_image *image, VkImageViewT
 	info.image = image->image;
 	info.viewType = type;
 	info.format = image->format;
-	info.subresourceRange.aspectMask = sampled && (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ?
-		VK_IMAGE_ASPECT_DEPTH_BIT : image->aspect;
+	/* (sampled: a depth/stencil image's depth, or with VIEW_STENCIL its
+	stencil) */
+	info.subresourceRange.aspectMask = sampled == VIEW_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT :
+		sampled && (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : image->aspect;
 	info.subresourceRange.baseMipLevel = 0;
 	info.subresourceRange.levelCount = sampled ? image->description.levels : 1;
 	info.subresourceRange.baseArrayLayer = first_layer;
@@ -5683,6 +5849,17 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 			vk.light_shadows = NULL;
 		xgpu_vulkan_world_ao_touch();
 	}
+	/* (and lt2's readers' images: the pre-pass's guides, let go of on a
+	new level's lights before lt2 drew again, were named by the next frame's
+	first draws' set, a freed image's view in vkUpdateDescriptorSets) */
+	for (index = 0; index < XGPU_VULKAN_LT2_READS; index++)
+	{
+		if (vk.lt2_read[index] == image)
+		{
+			vk.lt2_read[index] = NULL;
+			xgpu_vulkan_world_ao_touch();
+		}
+	}
 	/* (with discards: the submission's passes keep their views, which are
 	freed after it, and store what they drew as before) */
 	for (index = 0; index < vk.segment_count; index++)
@@ -5717,6 +5894,11 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 	if (image->sampled_2d)
 	{
 		item.view = image->sampled_2d;
+		garbage_add(&item);
+	}
+	if (image->sampled_stencil)
+	{
+		item.view = image->sampled_stencil;
 		garbage_add(&item);
 	}
 	for (index = 0; index < image->attachment_count; index++)
@@ -5921,7 +6103,8 @@ void xgpu_vulkan_image_make_levels(struct xgpu_vulkan_image *image, uint32_t fro
 }
 
 static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
-	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer, int depth_alone);
+	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer,
+	VkImageAspectFlags alone);
 
 void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
 	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer)
@@ -5945,14 +6128,29 @@ int xgpu_vulkan_image_copy_depth(struct xgpu_vulkan_image *source, struct xgpu_v
 	/* (each layer: the VR mode's eyes) */
 	for (layer = 0; layer < (source->description.depth_or_layers ? source->description.depth_or_layers : 1); layer++)
 	{
-		if (!image_copy(source, 0, layer, destination, 0, layer, 1))
+		if (!image_copy(source, 0, layer, destination, 0, layer, VK_IMAGE_ASPECT_DEPTH_BIT))
 			return 0;
 	}
 	return 1;
 }
 
+int xgpu_vulkan_image_copy_stencil(struct xgpu_vulkan_image *source, struct xgpu_vulkan_image *destination)
+{
+	if (!source || !destination || !(source->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ||
+		source->aspect != destination->aspect || source->description.format != destination->description.format ||
+		source->description.samples > 1 || destination->description.samples > 1 ||
+		source->description.width != destination->description.width ||
+		source->description.height != destination->description.height ||
+		source->description.depth_or_layers > 1 || destination->description.depth_or_layers > 1)
+	{
+		return 0;
+	}
+	return image_copy(source, 0, 0, destination, 0, 0, VK_IMAGE_ASPECT_STENCIL_BIT);
+}
+
 static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
-	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer, int depth_alone)
+	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer,
+	VkImageAspectFlags alone)
 {
 	VkCommandBuffer commands;
 	VkImageCopy copy;
@@ -5983,14 +6181,17 @@ static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, u
 	image_use(source);
 	image_use(destination);
 	image_written(destination);
+	/* (a depth/stencil image's aspects one at a time; one alone: the
+	destination's other kept) */
 	if (source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
 	{
 		copy.srcSubresource.aspectMask = copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-		vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+		if (alone != VK_IMAGE_ASPECT_STENCIL_BIT)
+			vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1,
+				&copy);
 		copy.srcSubresource.aspectMask = copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
 	}
-	/* (the depth alone: the destination's stencil kept) */
-	if (!depth_alone || !(source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
+	if (alone != VK_IMAGE_ASPECT_DEPTH_BIT || !(source->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
 		vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
 	image_transfer_done(commands, destination, source);
 	return 1;
@@ -6257,16 +6458,22 @@ static int resolve_in_pass(struct xgpu_vulkan_image *multisampled, struct xgpu_v
 	return 1;
 }
 
-void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image)
+/* (in_light: a colour's samples made the mean of each pixel's light first,
+#1227; 0 keeps them as drawn) */
+static void image_resolve(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image, int in_light)
 {
 	VkCommandBuffer commands;
+	int light;
 
 	/* (samples not drawn since they were last resolved into this image,
 	which nothing has written since: the same pixels again, not resolved,
 	as the samples may since have been discarded at a frame's end; the
-	stream resolves a target bound but not drawn into) */
+	stream resolves a target bound but not drawn into. Not after a resolve
+	that kept the samples, where one in light is asked for: its pixels are
+	the codes' mean, where the device has the resolve in light) */
 	if (vk.deferred && multisampled->resolved_into == image->number &&
-		multisampled->resolved_writes == multisampled->writes && multisampled->resolved_into_writes == image->writes)
+		multisampled->resolved_writes == multisampled->writes && multisampled->resolved_into_writes == image->writes &&
+		(multisampled->resolved_in_light || !in_light || (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)))
 	{
 		vk.statistics.resolves_skipped++;
 		return;
@@ -6274,7 +6481,8 @@ void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xg
 	/* (a colour's samples first each made the mean of the pixel's light,
 	in the pass, so that the resolves below, which average codes, average
 	equal samples, #1227) */
-	if (!(image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && resolve_in_light(multisampled))
+	light = in_light && !(image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && resolve_in_light(multisampled);
+	if (light)
 		vk.statistics.resolves_in_light++;
 	if (vk.deferred)
 	{
@@ -6282,6 +6490,7 @@ void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xg
 		multisampled->resolved_into = image->number;
 		multisampled->resolved_writes = multisampled->writes;
 		multisampled->resolved_into_writes = image->writes;
+		multisampled->resolved_in_light = (uint8_t)(in_light != 0);
 	}
 	if (resolve_in_pass(multisampled, image))
 		return;
@@ -6386,6 +6595,16 @@ void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xg
 			&resolve);
 		image_transfer_done(commands, image, multisampled);
 	}
+}
+
+void xgpu_vulkan_image_resolve(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image)
+{
+	image_resolve(multisampled, image, 1);
+}
+
+void xgpu_vulkan_image_resolve_kept(struct xgpu_vulkan_image *multisampled, struct xgpu_vulkan_image *image)
+{
+	image_resolve(multisampled, image, 0);
 }
 
 /* a half float's value (IEEE 754's binary16) */
@@ -6742,6 +6961,11 @@ const void *xgpu_vulkan_readback_wait(struct xgpu_vulkan_readback *readback)
 		if (stopping)
 			return NULL;
 	}
+}
+
+const void *xgpu_vulkan_readback_done(struct xgpu_vulkan_readback *readback)
+{
+	return readback && serial_passed(readback->serial) ? readback->mapped : NULL;
 }
 
 void xgpu_vulkan_readback_release(struct xgpu_vulkan_readback *readback)
@@ -7554,6 +7778,10 @@ void xgpu_vulkan_preparation_serve(void)
 		pipeline_compiler.service();
 }
 
+/* the stream in play: a map prepared, none being prepared
+(xgpu_vulkan_pipelines_in_play) */
+static int pipelines_in_play;
+
 /* a map's preparation's pipelines (xgpu_vulkan_preparation_service sets
 it going and ends it): the compilers' jobs at its start and when it began */
 static struct
@@ -7567,6 +7795,11 @@ void xgpu_vulkan_preparation_service(void (*service)(void))
 {
 	if (!service)
 		pipeline_wait(NULL, 0);
+	/* (a map's preparation begun: out of play until the stream says it is
+	prepared, xgpu_vulkan_pipelines_in_play; the map before's play left it
+	set, and a preparation's pipelines are made as before, waited for) */
+	else
+		pipelines_in_play = 0;
 	pipeline_compiler.service = service;
 	pthread_mutex_lock(&pipeline_compiler.mutex);
 	preparation_counts.active = service != NULL;
@@ -7980,21 +8213,56 @@ static struct pipeline_entry *pipeline_find(const struct xgpu_vulkan_pipeline_de
 	return pipeline_find_apart(description, 0);
 }
 
+/* (in play, out of a map's preparation, a pipeline asked for ahead of its
+draws, the flashlight's shadow's as one is first lit: made on the
+compilers, not on the render thread, which made it there and then, a frame
+stopped while the driver compiled it) */
 int xgpu_vulkan_pipeline_prepare(const struct xgpu_vulkan_pipeline_description *description)
 {
-	struct pipeline_entry *entry = pipeline_find(description);
+	struct pipeline_entry *entry = pipeline_find_apart(description, pipelines_in_play && !pipeline_compiler.service);
 
-	return entry && (entry->pending || entry->pipeline != VK_NULL_HANDLE);
+	if (entry && entry->waiting && !pipeline_request_apart(entry))
+		pipeline_request(entry);
+	return entry && (entry->pending || entry->waiting || entry->pipeline != VK_NULL_HANDLE);
+}
+
+/* (the time a pipeline made or waited for on the render thread in play is
+said from, in seconds: a small one's few milliseconds are not) */
+#define PIPELINE_IN_PLAY_SAID 0.010
+
+void xgpu_vulkan_pipelines_in_play(int in_play)
+{
+	pipelines_in_play = in_play;
+}
+
+/* A pipeline made on the render thread in play (asked for by
+xgpu_vulkan_pipeline: one the map's preparation did not make) stops the
+frame for as long as the driver takes: a large shader's took 4 s once on
+an NVIDIA GPU, the game frozen. Each such pipeline is said, with its time
+and where it was asked for from, so that the next one is found from the
+log, not guessed at. */
+static void pipeline_made_in_play(const struct xgpu_vulkan_pipeline_description *description, double seconds,
+	const void *caller)
+{
+	/* (the caller as its distance from xgpu_vulkan_pipeline, which the
+	build's symbols place: nm's address of that function plus it) */
+	host_logf(HOST_LOG_WARN, "vulkan: a pipeline made (or waited for) on the render thread in play, not in the map's "
+		"preparation: %.1f ms, the frame stopped meanwhile (hash %08x, asked for from xgpu_vulkan_pipeline%+lld)",
+		seconds * 1000.0, description_hash(description),
+		(long long)((uintptr_t)caller - (uintptr_t)&xgpu_vulkan_pipeline));
 }
 
 VkPipeline xgpu_vulkan_pipeline(const struct xgpu_vulkan_pipeline_description *description)
 {
+	double started = pipelines_in_play ? seconds_now() : 0.0;
 	struct pipeline_entry *entry = pipeline_find(description);
 
 	if (!entry)
 		return VK_NULL_HANDLE;
 	if (entry->pending)
 		pipeline_wait(entry, 0);
+	if (pipelines_in_play && !pipeline_compiler.service && seconds_now() - started > PIPELINE_IN_PLAY_SAID)
+		pipeline_made_in_play(description, seconds_now() - started, __builtin_return_address(0));
 	return entry->pipeline;
 }
 
@@ -8811,7 +9079,11 @@ samples where it is still open, so that they are read where they are and
 may still be discarded after the resolve, and a transient image's too.
 Where the device has no local reads (Android's, and any without
 VK_KHR_dynamic_rendering_local_read), the resolve averages the codes as
-before. Depth and stencil keep their first sample. */
+before. Depth and stencil keep their first sample. Its samples made the
+mean, a pixel no longer knows which surface each was: a resolve of a view
+still being drawn into (xgpu_vulkan_image_resolve_kept: the contact
+shadows' light, between the level's lightmap pass and its textures) is made
+without it, its samples as they were drawn (#1882). */
 
 /* its pipeline, into a multisampled colour of its format and samples, with
 a depth attachment beside it or none and the motion's format (none 0),
@@ -9504,6 +9776,19 @@ static int texture_images(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_
 			if (!image->sampled_2d)
 				return 0;
 			images[stage].imageView = image->sampled_2d;
+		}
+		/* (a depth/stencil image's stencil, read as unsigned integers: its
+		own image or none, never a stand-in, whose texels are not) */
+		if (texture->kind == XGPU_VULKAN_IMAGE_2D_STENCIL)
+		{
+			if (image != texture->image || !(image->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ||
+				image->description.type != XGPU_VULKAN_IMAGE_2D)
+				return 0;
+			if (!image->sampled_stencil)
+				image->sampled_stencil = view_make(image, VK_IMAGE_VIEW_TYPE_2D, 0, 1, VIEW_STENCIL);
+			if (!image->sampled_stencil)
+				return 0;
+			images[stage].imageView = image->sampled_stencil;
 		}
 		images[stage].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		sampled[stage] = image;
@@ -10492,6 +10777,9 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	info.signalSemaphoreCount = signal_semaphore ? 2 : 1;
 	info.pSignalSemaphores = signals;
 	/* (one at a time with display.frame_generation's presenting thread) */
+	vk.slot->waited = wait_semaphore;
+	vk.slot->signalled = signal_semaphore;
+	vk.slot->buffers = count;
 	xgpu_vulkan_framegen_queue_lock();
 	check(vkQueueSubmit(vk.queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit");
 	xgpu_vulkan_framegen_queue_unlock();
@@ -10939,15 +11227,19 @@ void xgpu_vulkan_hdr_state(int active, int mode, int paper_white_nits, int paper
 {
 	static int forced = -2;
 
-	/* (HALO_RT_AUTO_EXPOSURE=0 or 1, for an A/B: the setting's value
-	whatever the front end sends, a recording's too) */
+	/* (the camera's exposure is 1, as Classic's: its light is anchored to
+	the lightmaps' (docs/lt2.md), which are the final brightness, with no
+	exposure. The auto exposure, xgpu_vulkan_exposure.c, only where
+	HALO_RT_AUTO_EXPOSURE=1 asks for it, a test's or an A/B's; the mode's
+	XGPU_HDR_MODE_AUTO_EXPOSURE, which the front end sent while
+	display.rt_auto_exposure was a setting (a recording's), ignored) */
 	if (forced == -2)
 	{
 		const char *given = getenv("HALO_RT_AUTO_EXPOSURE");
 
-		forced = given && *given ? atoi(given) != 0 : -1;
+		forced = given && *given && atoi(given) != 0;
 	}
-	vk.hdr_auto_exposure = forced >= 0 ? forced : (mode & XGPU_HDR_MODE_AUTO_EXPOSURE) != 0;
+	vk.hdr_auto_exposure = forced;
 	mode &= ~XGPU_HDR_MODE_AUTO_EXPOSURE;
 	vk.hdr_active = active != 0;
 	vk.hdr_mode = mode == XGPU_HDR_MODE_PUNCHY || mode == XGPU_HDR_MODE_CAMERA ? mode : XGPU_HDR_MODE_FAITHFUL;
@@ -15963,8 +16255,8 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	at the ring's end is read through the descriptor's 384: draw_set_make) */
 	if (!buffer_make(RING_SIZE + RING_TAIL, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
 		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-		/* (display.rt_auto_exposure's exposure, copied by the GPU into the
-		tone map's uniforms: xgpu_vulkan_exposure.c) */
+		/* (the auto exposure's exposure, HALO_RT_AUTO_EXPOSURE=1's, copied by
+		the GPU into the tone map's uniforms: xgpu_vulkan_exposure.c) */
 		VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_RING, &vk.ring, &vk.ring_memory,
 		(void **)&vk.ring_mapped))
 		return 0;
@@ -16099,7 +16391,9 @@ void xgpu_vulkan_shutdown(void)
 		xgpu_vulkan_fence();
 	xgpu_vulkan_framegen_stop();
 	vkDeviceWaitIdle(vk.device);
-	/* (the pictures' threads done with what they read back) */
+	/* (the pictures' threads done with what they read back; FSR 4's check
+	of its picture lets go of its own: xgpu_vulkan_fsr4.c) */
+	xgpu_vulkan_fsr4_stop();
 	readbacks_stop();
 	xgpu_vulkan_pacing_stop();
 	xgpu_vulkan_pipeline_cache_save();

@@ -271,6 +271,12 @@ uint32_t host_render_stream_latency(float *median, float *high)
 	*median = *high = 0.0f;
 	return 0;
 }
+
+uint32_t host_render_stream_input_wait(float *median, float *high)
+{
+	*median = *high = 0.0f;
+	return 0;
+}
 #endif
 
 /* host_metal.m */

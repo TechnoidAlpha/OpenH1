@@ -6,9 +6,12 @@ menu_screen_tall.inc: whether a tab's id is one of the marked binding's
 words, a folder's width, the folders' places along the room between the
 keys (spread where they fit, side by side where they do not, a hidden one
 taking no room) and where folders wider than the room are shown from (the
-tab kept and one either side of it in sight). The generated
-under_test.inc supplies the TALL_FOLDER_* constants and tall_word_in,
-tall_folder_width, tall_folders_along and tall_folders_start.
+tab kept and one either side of it in sight); with keys of a picture
+(keys="..."), how the folders glide to where they are shown from and which
+are shown while they are cut between the keys. The generated under_test.inc
+supplies the TALL_FOLDER_* and TALL_TABS_GLIDE_MS constants and
+tall_word_in, tall_folder_width, tall_folders_along, tall_folders_start,
+tall_tabs_glide and tall_folder_in.
 */
 
 #include "harness.h"
@@ -133,6 +136,47 @@ int main(int argc, char **argv)
 		first = COUNT - 1;
 		start = tall_folders_start(COUNT, span, along, right, room, NONE, &first);
 		CHECK(start <= right - room, "none kept: shown from %ld, past the last", start);
+	}
+	CASE("glide")
+	{
+		real at = 0.0f, was;
+		long frames = 0;
+
+		/* (the first frame: there at once) */
+		CHECK(tall_tabs_glide(37.0f, 200.0f, -1) == 200.0f, "the first frame not where they are shown from");
+		/* (no time: where they were) */
+		CHECK(tall_tabs_glide(37.0f, 200.0f, 0) == 37.0f, "moved in no time");
+		/* (most of the way in TALL_TABS_GLIDE_MS, more of it the longer) */
+		at = tall_tabs_glide(0.0f, 100.0f, (long)TALL_TABS_GLIDE_MS);
+		CHECK(at >= 40.0f && at < 100.0f, "%.1f of the way in the glide's time", at);
+		CHECK(tall_tabs_glide(0.0f, 100.0f, 1000) > at, "no further in longer");
+		/* (back the other way, as far) */
+		CHECK(tall_tabs_glide(100.0f, 0.0f, (long)TALL_TABS_GLIDE_MS) == 100.0f - at, "not alike both ways");
+		/* (frame by frame: never past it, there in a few hundred milliseconds) */
+		at = 0.0f;
+		do
+		{
+			was = at;
+			at = tall_tabs_glide(at, 300.0f, 16);
+			CHECK(at > was && at <= 300.0f, "frame %ld: from %.2f to %.2f", frames, was, at);
+			frames++;
+		} while (at != 300.0f && frames < 1000);
+		CHECK(at == 300.0f && frames * 16 <= 600, "there after %ld frames (%.2f)", frames, at);
+	}
+	CASE("in")
+	{
+		/* (whole: only those whole in the room) */
+		CHECK(tall_folder_in(0.0f, 50, 200, FALSE), "the first whole one not shown");
+		CHECK(tall_folder_in(150.0f, 50, 200, FALSE), "the last whole one not shown");
+		CHECK(!tall_folder_in(-10.0f, 50, 200, FALSE), "a part one before the room shown");
+		CHECK(!tall_folder_in(160.0f, 50, 200, FALSE), "a part one past the room shown");
+		CHECK(tall_folder_in(-0.4f, 50, 200, FALSE) && tall_folder_in(150.4f, 50, 200, FALSE),
+			"a whole one half a unit out not shown");
+		/* (cut: any part of it in the room) */
+		CHECK(tall_folder_in(-10.0f, 50, 200, TRUE), "a cut one partly before the room not shown");
+		CHECK(tall_folder_in(160.0f, 50, 200, TRUE), "a cut one partly past the room not shown");
+		CHECK(!tall_folder_in(-50.0f, 50, 200, TRUE), "a cut one wholly before the room shown");
+		CHECK(!tall_folder_in(200.0f, 50, 200, TRUE), "a cut one wholly past the room shown");
 	}
 	return 0;
 }

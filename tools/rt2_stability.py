@@ -216,6 +216,9 @@ class Service:
                           f"exit 3; fi; {remote}")
             # (goat-rig's GPU lock, shared: a run for pictures, not timings)
             remote = f"mkdir -p ~/goat-rig/locks; flock -s ~/goat-rig/locks/gpu.lock sh -c {shlex.quote(remote)}"
+            # (the rig's GPU pin, ~/goat-rig/gpu: HALO_GPU for the replay unless set)
+            remote = ('[ -s ~/goat-rig/gpu ] && [ -z "${HALO_GPU:-}" ] && export HALO_GPU="$(head -1 ~/goat-rig/gpu)"; '
+                      + remote)
             command = ["ssh", "-C", target, remote]
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                         bufsize=1)

@@ -1,0 +1,131 @@
+// LT2_GLASS.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2_reflect.c's traced glass): the ray-traced glass (the structure's breakable panes while
+// they stand and the shards they break into: world_rt.c's instances with the glass bit, XGPU_WORLD_AO_INSTANCE_GLASS,
+// mask LT2_GLASS_MASK alone). Run once a view, as its transparent draws begin (xgpu_vulkan_stream.c's traced_glass),
+// over a copy of the window's colour (LT2_GLASS_SCREEN, the window's format, read and written in place): each pixel's
+// eye ray, to the opaque surface the pre-pass found there (LT2_IMAGE_FULL_INPUTS' distance; the sky's reach where none),
+// meets the glass in front of it nearest first (LT2_GLASS_LAYERS at most). Each pane it meets lets the frame behind it
+// through times its material's tint (its transmission and tint map, linear: lt2_candidate_taken's, the light the
+// shadows and reflections pass through it too) and adds its own mirror ray's light (lt2_reflect_ray, lit from the bake as
+// the forward glass's reflection is: lt2_reflect_glass.comp) times glass's Fresnel at the view (a pane's two faces,
+// not the glass shader's reflection art); what it reflects
+// does not pass it. A breakable pane's flying shard is Halo's sprite of it (world_rt.c's shards): its clear texels
+// no glass. The window's colour is Halo's, in its gamma (2.2): taken linear, tinted,
+// added to and put back, as the game's own multiply and add do. A pixel with no glass is not written. Deterministic: one
+// ray a pixel and one a glass layer, no history.
+// own: the rectangle to work (the window's pixels), the pre-pass's window corners (the pixels' rays).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 rectangle; ivec4 corners;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// (the window's colour, in place: xgpu_vulkan_lt2_reflect.c's LT2_GLASS_SCREEN)
+#define LT2_GLASS_SCREEN (LT2_IMAGE_OWN_REFLECT + 2)
+// (the traced glass's instances' own mask bit: xgpu_vulkan_rt.c's, from the instance's glass bit)
+#define LT2_GLASS_MASK 0x10u
+#define LT2_GLASS_LAYERS 4
+// (glass's reflectance head-on, one face: ((1.5 - 1) / (1.5 + 1))^2)
+#define LT2_GLASS_F0 0.04
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rectangle.xy;
+    if (any(greaterThanEqual(pixel, own.rectangle.zw)))
+        return;
+    // (the opaque surface behind: the pre-pass's inputs, at the window's size; mapped where they are another)
+    ivec2 screen_size = textureSize(lt2_float[LT2_GLASS_SCREEN], 0);
+    ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+    ivec2 at = inputs_size == screen_size ? pixel :
+        clamp(ivec2((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1)))), ivec2(0),
+            inputs_size - 1);
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, at);
+    bool present = (words.y & LT2_INPUT_PRESENT) != 0u;
+    // (the weapon in hand is in front of every pane)
+    if (present && lt2_first_person(words.w))
+        return;
+    float t_max = present ? uintBitsToFloat(words.z) : LT2_REFLECT_REACH;
+    if (!(t_max > 0.0))
+        return;
+    vec3 eye = pass.camera[0].xyz;
+    vec2 screen_at = (vec2(pixel) + 0.5 - vec2(own.corners.xy)) * 2.0 / vec2(max(own.corners.zw - own.corners.xy,
+        ivec2(1))) - 1.0;
+    vec3 d = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen_at, 1.0));
+    float angle = lt2_pixel_angle(float(own.corners.z - own.corners.x));
+
+    vec3 added = vec3(0.0), through = vec3(1.0);
+    float t_min = 0.0;
+    bool met_glass = false;
+    for (int layer = 0; layer < LT2_GLASS_LAYERS; layer++)
+    {
+        // (the nearest glass past t_min: every candidate of the glass's instances confirmed, the walk keeping the
+        // nearest; its tint, the one at the nearest)
+        rayQueryEXT q;
+        float nearest = t_max;
+        vec3 tint = vec3(1.0);
+        bool opaque = false;
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_GLASS_MASK, eye, t_min, d, t_max))
+        {
+            vec3 let_through;
+            bool cut;
+            float t = rayQueryGetIntersectionTEXT(q, false);
+            bool taken = lt2_candidate_taken(q, d, vec2(0.0, angle), true, let_through, cut);
+            // (a shard's sprite clear there: no glass)
+            if (cut)
+                continue;
+            if (t < nearest)
+            {
+                nearest = t;
+                tint = let_through;
+                opaque = taken;
+            }
+            rayQueryConfirmIntersectionEXT(q);
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT || opaque)
+            break;
+        Committed c = hit_committed(q);
+        uint material;
+        vec2 st, uv[3];
+        vec3 position[3];
+        mat3 tbn;
+        if (!hit_surface(c, material, st, uv, position, tbn))
+            break;
+        met_glass = true;
+        vec3 n = normalize(cross(position[1] - position[0], position[2] - position[0]));
+        if (!(dot(n, n) > 0.5))
+            n = tbn[2];
+        if (dot(n, d) > 0.0)
+            n = -n;
+        // (glass's own Fresnel, a pane's two faces: Schlick's from glass's 4% head-on (index 1.5) to all at grazing,
+        // twice over less what passes both, 2F / (1 + F). Not the glass shader's reflection art (its perpendicular and
+        // parallel brightness), which scaled a cube map standing for the world about the pane: taken as a floor, it
+        // put a milky sheet of the room's reflection over a bright view through the glass)
+        float f = clamp(-dot(n, d), 0.0, 1.0);
+        float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - f, 5.0);
+        float strength = 2.0 * schlick / (1.0 + schlick);
+        {
+            vec3 p = eye + d * c.t;
+            float wide = angle * c.t;
+            float met;
+            vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), reflect(d, n), LT2_MASK_REFLECTIONS,
+                vec2(wide, angle), pass.lane[LT2_LANE_REFLECT].z, met);
+            // (the ray's radiance as traced: the level's reflection scale matches a cube map's art, not light)
+            if (!any(isnan(radiance)) && !any(isinf(radiance)))
+                added += through * max(radiance, vec3(0.0)) * strength;
+        }
+        // (what it reflects does not pass it)
+        through *= tint * (1.0 - strength);
+        t_min = c.t + max(1.0e-4, c.t * 1.0e-5);
+        if (t_min >= t_max)
+            break;
+    }
+    if (!met_glass)
+        return;
+    vec4 screen = texelFetch(lt2_float[LT2_GLASS_SCREEN], pixel, 0);
+    vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
+    vec3 seen = pow(max(behind * through + added, vec3(0.0)), vec3(1.0 / 2.2));
+    imageStore(lt2_float_out[LT2_GLASS_SCREEN], pixel, vec4(seen, screen.a));
+}

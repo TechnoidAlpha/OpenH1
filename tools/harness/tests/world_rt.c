@@ -80,6 +80,58 @@ long world_rt_source_structure(short index, float *triangles, long maximum)
 	return 2;
 }
 
+/* (no breakable panes) */
+short world_rt_source_pane_count(short index)
+{
+	(void)index;
+	return 0;
+}
+
+long world_rt_source_pane_mesh(short index, short pane, struct world_rt_source_mesh *mesh)
+{
+	(void)index;
+	(void)pane;
+	(void)mesh;
+	return 0;
+}
+
+int world_rt_source_pane_whole(short pane)
+{
+	(void)pane;
+	return 1;
+}
+
+int world_rt_source_pane_centre(short index, short pane, float centre[3])
+{
+	(void)index;
+	(void)pane;
+	(void)centre;
+	return 0;
+}
+
+long world_rt_source_shard_mesh(short index, short pane, struct world_rt_shard_sprite const *sprite,
+	struct world_rt_source_mesh *mesh)
+{
+	(void)index;
+	(void)pane;
+	(void)sprite;
+	(void)mesh;
+	return 0;
+}
+
+int world_rt_source_shard_particle(long definition_index)
+{
+	(void)definition_index;
+	return 0;
+}
+
+long world_rt_source_shards(struct world_rt_shard *shards, long most)
+{
+	(void)shards;
+	(void)most;
+	return 0;
+}
+
 /* (the render mesh: two opaque triangles of material 0, an alpha-tested
 one of material 1, one transparent left out; and the times it was read,
 and filled) */
@@ -145,6 +197,13 @@ static int model_on, model_asked;
 
 /* (every model drawn at one detail) */
 short world_rt_source_detail(long definition, long object_index)
+{
+	(void)definition;
+	(void)object_index;
+	return 0;
+}
+
+short world_rt_source_detail_most(long definition, long object_index)
 {
 	(void)definition;
 	(void)object_index;
@@ -249,6 +308,20 @@ int world_rt_source_glow(long shader, struct world_rt_source_shading const *shad
 	return 0;
 }
 
+/* (nor the structure: it has no additive surfaces) */
+long world_rt_source_structure_glows(short index, struct world_rt_source_mesh *mesh)
+{
+	CHECK(index == bsp_index, "another BSP's glows: %d", index);
+	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
+	return 0;
+}
+
+int world_rt_source_glow_still(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
+	struct world_rt_source_map maps[4])
+{
+	return world_rt_source_glow(shader, shading, glow, maps);
+}
+
 void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count)
 {
 	(void)glows;
@@ -286,6 +359,17 @@ int world_rt_source_still(long object_index)
 
 void world_rt_source_still_forget(void)
 {
+}
+
+/* (the placed objects held as the still bake has them: world_rt_game.c's) */
+void world_rt_source_still_check(void)
+{
+}
+
+int world_rt_source_placed(long object_index)
+{
+	(void)object_index;
+	return 0;
 }
 
 /* (the instances' facts handed just before (their count; -1 none since the
@@ -1109,6 +1193,35 @@ static void order_case(void)
 	CHECK(evals_sent == 4, "sent again: %d", evals_sent);
 }
 
+/* a draw's material named by its shader's tag index (world_rt_material_shader's:
+what a map's preparation's record keeps, d3d8_device.c's draw inputs), as a
+record plays: the material its address names, an environment shader on a
+model its own, its evaluation sent before the draw; none with no shader,
+nor once the pass is off (the map let go of) */
+static void named_case(void)
+{
+	long tag;
+	unsigned long material;
+
+	render_on = eval_on = 1;
+	world_rt_frame(1);
+	tag = world_rt_material_shader(&shader_tags[150]);
+	CHECK(tag == 150, "shader 150's tag: %ld", tag);
+	CHECK(world_rt_material_shader(&shader_tags[151]) == 151 && world_rt_material_shader(&shader_tags[150]) == 150,
+		"found again beside another");
+	CHECK(world_rt_material_shader(NULL) == -1, "no shader's tag");
+	material = world_rt_material_named(tag, 0, 0);
+	drawn_with(material);
+	CHECK(material == world_rt_material_of(&shader_tags[150], 0), "shader 150's material by its tag: %lu", material);
+	material = world_rt_material_named(tag, 0, 1);
+	drawn_with(material);
+	CHECK(material == world_rt_material_of_model(&shader_tags[150], 0) &&
+		material != world_rt_material_named(tag, 0, 0), "shader 150 on a model by its tag: %lu", material);
+	CHECK(!world_rt_material_named(-1, 0, 0), "no shader's material");
+	world_rt_map_unloaded();
+	CHECK(!world_rt_material_named(tag, 0, 0), "a material with the pass off");
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -1127,6 +1240,8 @@ int main(int argc, char **argv)
 		permutation_case();
 	else if (!strcmp(name, "order"))
 		order_case();
+	else if (!strcmp(name, "named"))
+		named_case();
 	else
 		return 2;
 	return 0;

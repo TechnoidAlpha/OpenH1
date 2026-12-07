@@ -31,6 +31,19 @@ FidelityFX API (its headers: ffx-vk-linux's copy, the SDK 2.4.0's):
 - On the core's command buffer between wide barriers, as FSR 3.1's work.
 - Any failure (a context not made, a dispatch refused) and FSR 4 is let go
   of for good, said once: FSR 3.1 upscales from the next frame.
+- Its picture checked once (fsr4_check_*): AMD's DLLs offer FSR 4 to a GPU
+  by their own test of its family, and a context made and dispatches taken
+  do not say that its picture comes out (issue #1838: an RX 6600 on AMD's
+  Windows driver, offered FSR 4.1.2, gave a black view, nothing failing).
+  From a context's third frame, a grid of samples of the input's rectangle
+  and of FSR 4's output (before the output's blit), and of the destination's
+  rectangle (after it: what is shown), blits of the nearest texel into one
+  small RGBA16F image, is read back without waiting; where enough of the
+  input's samples are lit and every one of them came out black (or not a
+  number) where shown, FSR 4 is let go of as a failure is. Once a lit view's samples came out, never
+  again; a dark view's tell nothing, and the samples are taken again a
+  second later. A frame's 6 KB, no wait. HALO_VULKAN_FSR4_NO_DISPATCH=1
+  leaves the dispatch out (the output never written: the check's test).
 */
 
 #include "xgpu_vulkan_fsr4.h"
@@ -76,7 +89,21 @@ struct fsr4_context
 	/* its output (RGBA16F, the destination's size, a storage image) and the
 	inputs copied to the top left corner (made as a window needs them) */
 	struct xgpu_vulkan_image *output, *color, *depth, *motion;
+	/* the frames it upscaled (its picture's check from the third) */
+	uint32_t frames;
 };
+
+/* the check of FSR 4's picture: a grid of FSR4_CHECK by FSR4_CHECK samples
+(the input's on the left of the image, the output's on the right); a
+context's frame it is first taken, the frames until it is taken again after
+a dark view, the lit samples a check needs, what is lit (the largest of red,
+green and blue: of an SDR picture's 0 to 1) and what is black */
+#define FSR4_CHECK 16
+#define FSR4_CHECK_FIRST 3
+#define FSR4_CHECK_AGAIN 60
+#define FSR4_CHECK_LIT_SAMPLES 16
+#define FSR4_CHECK_LIT 0.05f
+#define FSR4_CHECK_BLACK 0.002f
 
 static struct
 {
@@ -96,6 +123,12 @@ static struct
 	PFN_vkCmdBlitImage blit_image;
 	PFN_vkCmdPipelineBarrier barrier;
 	struct fsr4_context contexts[XGPU_VULKAN_FSR_WINDOWS];
+	/* its picture's check: passed (never again), the frames until it is
+	taken again, the samples' image, their readback on its way */
+	int checked, no_dispatch;
+	uint32_t check_wait;
+	struct xgpu_vulkan_image *check_image;
+	struct xgpu_vulkan_readback *check_readback;
 } fsr4;
 
 /* ---------- the DLLs' folder */
@@ -303,6 +336,8 @@ static int fsr4_version_choose(void)
 	}
 	if (!fsr4.version)
 		host_logf(HOST_LOG_INFO, "vulkan: FSR 4: AMD's DLLs offer this GPU no FSR 4 (%s)", listed);
+	else
+		host_logf(HOST_LOG_INFO, "vulkan: FSR 4: AMD's DLLs offer this GPU %s", listed);
 	return fsr4.version != 0;
 }
 
@@ -318,6 +353,8 @@ void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhys
 	fsr4.blit_image = (PFN_vkCmdBlitImage)device->get_device_proc_addr(device->device, "vkCmdBlitImage");
 	fsr4.barrier = (PFN_vkCmdPipelineBarrier)device->get_device_proc_addr(device->device, "vkCmdPipelineBarrier");
 	fsr4.tried = fsr4.ready = fsr4.failed = 0;
+	fsr4.checked = 0;
+	fsr4.check_wait = 0;
 }
 
 /* (the first frame upscaled with FSR: the DLLs, their API and a version of
@@ -327,6 +364,7 @@ static int fsr4_begin(void)
 	if (fsr4.tried)
 		return fsr4.ready;
 	fsr4.tried = 1;
+	fsr4.no_dispatch = getenv("HALO_VULKAN_FSR4_NO_DISPATCH") != NULL;
 	if (!fsr4.device.vkDevice || !fsr4.copy_image || !fsr4.blit_image || !fsr4.barrier)
 		return 0;
 	/* (the folder found as the device was made: else not wanted) */
@@ -508,51 +546,231 @@ static void fsr4_memory_barrier(VkCommandBuffer commands, VkPipelineStageFlags f
 	fsr4.barrier(commands, from, to, 0, 1, &barrier, 0, NULL, 0, NULL);
 }
 
-/* the inputs at the top left corner: the window's own images where it is
-there, else the context's copies (made as first needed) */
+/* the colour's rectangle into another image's top left corner as RGBA16F
+(a blit, which converts) */
+static void fsr4_convert_to_corner(VkCommandBuffer commands, struct xgpu_vulkan_image *from, const int32_t rectangle[4],
+	struct xgpu_vulkan_image *to)
+{
+	VkImageBlit blit;
+
+	memset(&blit, 0, sizeof(blit));
+	blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
+	blit.srcOffsets[0].x = rectangle[0];
+	blit.srcOffsets[0].y = rectangle[1];
+	blit.srcOffsets[1].x = rectangle[2];
+	blit.srcOffsets[1].y = rectangle[3];
+	blit.srcOffsets[1].z = 1;
+	blit.dstOffsets[1].x = rectangle[2] - rectangle[0];
+	blit.dstOffsets[1].y = rectangle[3] - rectangle[1];
+	blit.dstOffsets[1].z = 1;
+	fsr4.blit_image(commands, xgpu_vulkan_image_handle(from), VK_IMAGE_LAYOUT_GENERAL, xgpu_vulkan_image_handle(to),
+		VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+}
+
+/* the inputs at the top left corner, in formats AMD's API has: the window's
+own images where they are, else the context's copies (made as first
+needed). A colour of a format AMD's API has no name for is converted to
+RGBA16F: the SDR view's RGBA16 (UNORM: XGPU_VULKAN_FORMAT_RGBA16, the deep
+SDR target), which its ffxApiGetSurfaceFormatVK does not know, was told as
+FFX_API_SURFACE_FORMAT_UNKNOWN and viewed by AMD's backend as
+VK_FORMAT_UNDEFINED (the validation layers' VUID-VkImageViewCreateInfo-
+image-12397 and -None-02273), a view no driver need read (#1838) */
 static int fsr4_inputs(VkCommandBuffer commands, struct fsr4_context *context, const struct xgpu_vulkan_fsr_frame *frame,
 	struct xgpu_vulkan_image **color, struct xgpu_vulkan_image **depth, struct xgpu_vulkan_image **motion)
 {
 	const struct xgpu_vulkan_image_description *source = xgpu_vulkan_image_description(frame->color);
+	int corner = !frame->source[0] && !frame->source[1];
+	int convert = fsr4_format(xgpu_vulkan_image_format(frame->color)) == FFX_API_SURFACE_FORMAT_UNKNOWN;
+	uint8_t color_format = convert ? XGPU_VULKAN_FORMAT_RGBA16F : source->format;
 
 	*color = frame->color;
 	*depth = frame->depth;
 	*motion = frame->motion;
-	if (!frame->source[0] && !frame->source[1])
+	if (corner && !convert)
 		return 1;
+	/* (a colour of another format than the copy's: made again) */
+	if (context->color && xgpu_vulkan_image_description(context->color)->format != color_format)
+	{
+		xgpu_vulkan_image_destroy(context->color);
+		context->color = NULL;
+	}
 	if (!context->color)
-		context->color = fsr4_image(source->format, source->width, source->height, 0);
-	if (!context->depth)
+		context->color = fsr4_image(color_format, source->width, source->height, 0);
+	if (!corner && !context->depth)
 		context->depth = fsr4_image(xgpu_vulkan_image_description(frame->depth)->format, source->width,
 			source->height, 0);
-	if (!context->motion)
+	if (!corner && !context->motion)
 		context->motion = fsr4_image(xgpu_vulkan_image_description(frame->motion)->format, source->width,
 			source->height, 0);
-	if (!context->color || !context->depth || !context->motion)
+	if (!context->color || (!corner && (!context->depth || !context->motion)))
 		return 0;
-	fsr4_copy_to_corner(commands, frame->color, VK_IMAGE_ASPECT_COLOR_BIT, frame->source, context->color);
-	fsr4_copy_to_corner(commands, frame->depth, VK_IMAGE_ASPECT_DEPTH_BIT, frame->source, context->depth);
-	fsr4_copy_to_corner(commands, frame->motion, VK_IMAGE_ASPECT_COLOR_BIT, frame->source, context->motion);
-	fsr4_memory_barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	if (convert)
+		fsr4_convert_to_corner(commands, frame->color, frame->source, context->color);
+	else
+		fsr4_copy_to_corner(commands, frame->color, VK_IMAGE_ASPECT_COLOR_BIT, frame->source, context->color);
 	*color = context->color;
-	*depth = context->depth;
-	*motion = context->motion;
+	if (!corner)
+	{
+		fsr4_copy_to_corner(commands, frame->depth, VK_IMAGE_ASPECT_DEPTH_BIT, frame->source, context->depth);
+		fsr4_copy_to_corner(commands, frame->motion, VK_IMAGE_ASPECT_COLOR_BIT, frame->source, context->motion);
+		*depth = context->depth;
+		*motion = context->motion;
+	}
+	fsr4_memory_barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	return 1;
+}
+
+/* ---------- its picture's check */
+
+/* a half float's value; *finite 0 where it is an infinity or not a number */
+static float fsr4_half(uint16_t half, int *finite)
+{
+	uint32_t exponent = (half >> 10) & 0x1f, mantissa = half & 0x3ff;
+	float value;
+
+	if (exponent == 0x1f)
+	{
+		*finite = 0;
+		return 0.0f;
+	}
+	value = exponent ? (float)(mantissa | 0x400) * (float)(1u << exponent) / (float)(1u << 25) :
+		(float)mantissa / (float)(1u << 24);
+	return half & 0x8000 ? -value : value;
+}
+
+/* a sample's largest of red, green and blue, its magnitude's; -1 where one
+is not a number */
+static float fsr4_sample(const uint16_t *rgba)
+{
+	float largest = 0.0f, value;
+	int channel, finite = 1;
+
+	for (channel = 0; channel < 3; channel++)
+	{
+		value = fsr4_half(rgba[channel], &finite);
+		if (value < 0.0f)
+			value = -value;
+		if (value > largest)
+			largest = value;
+	}
+	return finite ? largest : -1.0f;
+}
+
+static void fsr4_check_release(void)
+{
+	xgpu_vulkan_readback_release(fsr4.check_readback);
+	fsr4.check_readback = NULL;
+}
+
+/* whether this frame of the context takes the samples: their image then
+(made as first needed), else NULL */
+static struct xgpu_vulkan_image *fsr4_check_due(struct fsr4_context *context)
+{
+	if (fsr4.checked || fsr4.check_readback || context->frames < FSR4_CHECK_FIRST)
+		return NULL;
+	if (fsr4.check_wait)
+	{
+		fsr4.check_wait--;
+		return NULL;
+	}
+	if (!fsr4.check_image)
+		fsr4.check_image = fsr4_image(XGPU_VULKAN_FORMAT_RGBA16F, 3 * FSR4_CHECK, FSR4_CHECK, 0);
+	/* (none: not checked) */
+	if (!fsr4.check_image)
+		fsr4.checked = 1;
+	return fsr4.check_image;
+}
+
+/* a rectangle (left, top, right, bottom) of an image into the samples'
+column (0 the input, 1 FSR 4's output, 2 the destination), FSR4_CHECK by
+FSR4_CHECK texels, the nearest */
+static void fsr4_check_blit(VkCommandBuffer commands, struct xgpu_vulkan_image *from, const int32_t rectangle[4],
+	int column)
+{
+	VkImageBlit blit;
+
+	memset(&blit, 0, sizeof(blit));
+	blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
+	blit.srcOffsets[0].x = rectangle[0];
+	blit.srcOffsets[0].y = rectangle[1];
+	blit.srcOffsets[1].x = rectangle[2];
+	blit.srcOffsets[1].y = rectangle[3];
+	blit.srcOffsets[1].z = 1;
+	blit.dstOffsets[0].x = column * FSR4_CHECK;
+	blit.dstOffsets[1].x = (column + 1) * FSR4_CHECK;
+	blit.dstOffsets[1].y = FSR4_CHECK;
+	blit.dstOffsets[1].z = 1;
+	fsr4.blit_image(commands, xgpu_vulkan_image_handle(from), VK_IMAGE_LAYOUT_GENERAL,
+		xgpu_vulkan_image_handle(fsr4.check_image), VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+}
+
+/* the samples read back, where the GPU has copied them: 0 where the
+picture came out black where the view is lit (FSR 4 let go of). The
+destination's decide (what is shown); FSR 4's own output's are said too,
+which tells its failure from the blit's */
+static int fsr4_check_read(void)
+{
+	const uint16_t *halves;
+	uint32_t x, y, lit = 0, black = 0, output_black = 0;
+	int index;
+
+	if (!fsr4.check_readback || !(halves = (const uint16_t *)xgpu_vulkan_readback_done(fsr4.check_readback)))
+		return 1;
+	for (y = 0; y < FSR4_CHECK; y++)
+	{
+		for (x = 0; x < FSR4_CHECK; x++)
+		{
+			const uint16_t *row = halves + y * 3 * FSR4_CHECK * 4;
+
+			if (fsr4_sample(row + x * 4) < FSR4_CHECK_LIT)
+				continue;
+			lit++;
+			if (fsr4_sample(row + (FSR4_CHECK + x) * 4) < FSR4_CHECK_BLACK)
+				output_black++;
+			if (fsr4_sample(row + (2 * FSR4_CHECK + x) * 4) < FSR4_CHECK_BLACK)
+				black++;
+		}
+	}
+	fsr4_check_release();
+	/* (a view too dark to tell: again a second later) */
+	if (lit < FSR4_CHECK_LIT_SAMPLES)
+	{
+		fsr4.check_wait = FSR4_CHECK_AGAIN;
+		return 1;
+	}
+	if (black < lit)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"fsr\": FSR 4's picture checked (of %u lit samples, %u "
+			"black shown, %u in FSR 4's output)", lit, black, output_black);
+		fsr4.checked = 1;
+		return 1;
+	}
+	host_logf(HOST_LOG_WARN, "vulkan: FSR 4: its picture black where the view is lit (the %u of %u samples lit in "
+		"its input all black where shown; %u black in FSR 4's own output)", lit, (uint32_t)(FSR4_CHECK * FSR4_CHECK),
+		output_black);
+	fsr4_give_up("gave a black picture");
+	/* (its contexts let go of, the GPU idle first: FSR 3.1's from now) */
+	xgpu_vulkan_wait(xgpu_vulkan_fence());
+	for (index = 0; index < XGPU_VULKAN_FSR_WINDOWS; index++)
+		fsr4_context_free(&fsr4.contexts[index]);
+	return 0;
 }
 
 int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 {
 	struct fsr4_context *context = window >= 0 && window < XGPU_VULKAN_FSR_WINDOWS ? &fsr4.contexts[window] : NULL;
 	const struct xgpu_vulkan_image_description *source, *destination;
-	struct xgpu_vulkan_image *read[3], *written[1], *color, *depth, *motion;
+	struct xgpu_vulkan_image *read[3], *written[2], *color, *depth, *motion, *check;
 	struct ffxDispatchDescUpscale dispatch;
 	VkCommandBuffer commands;
 	VkImageBlit blit;
 	int32_t render[2], upscale[2];
-	int hdr = frame->hdr != 0, ok;
+	int hdr = frame->hdr != 0, ok, format;
 
 	if (!context || fsr4.failed || !frame->color || !frame->depth || !frame->motion || !frame->destination ||
-		!fsr4_begin())
+		!fsr4_begin() || !fsr4_check_read())
 		return 0;
 	source = xgpu_vulkan_image_description(frame->color);
 	destination = xgpu_vulkan_image_description(frame->destination);
@@ -582,11 +800,14 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		}
 	}
 	xgpu_vulkan_pass_owner("FSR");
+	context->frames++;
+	check = fsr4_check_due(context);
 	read[0] = frame->color;
 	read[1] = frame->depth;
 	read[2] = frame->motion;
 	written[0] = frame->destination;
-	commands = xgpu_vulkan_outside_begin(read, 3, written, 1);
+	written[1] = check;
+	commands = xgpu_vulkan_outside_begin(read, 3, written, check ? 2 : 1);
 	ok = fsr4_inputs(commands, context, frame, &color, &depth, &motion);
 	if (ok)
 	{
@@ -620,12 +841,28 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		dispatch.cameraFovAngleVertical = frame->field_of_view;
 		dispatch.viewSpaceToMetersFactor = frame->meters > 0.0f ? frame->meters : 1.0f;
 		dispatch.flags = hdr ? 0 : FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
-		ok = fsr4.dispatch(&context->context, &dispatch.header) == FFX_API_RETURN_OK;
+		ok = fsr4.no_dispatch || fsr4.dispatch(&context->context, &dispatch.header) == FFX_API_RETURN_OK;
 	}
 	/* the output into the destination's rectangle (its format's: a blit) */
 	if (ok)
 	{
-		fsr4_memory_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+		int32_t output_rectangle[4] = { 0, 0, 0, 0 };
+
+		/* (the samples of the input too, then: after AMD's own barriers, of
+		any stage) */
+		fsr4_memory_barrier(commands, check ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT);
+		/* (the input's samples and FSR 4's output's before the blit, which
+		at the native scale writes the input's image; the destination's
+		after it, what is shown) */
+		if (check)
+		{
+			output_rectangle[2] = upscale[0];
+			output_rectangle[3] = upscale[1];
+			fsr4_check_blit(commands, frame->color, frame->source, 0);
+			fsr4_check_blit(commands, context->output, output_rectangle, 1);
+			fsr4_memory_barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+		}
 		memset(&blit, 0, sizeof(blit));
 		blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
@@ -639,12 +876,27 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		blit.dstOffsets[1].z = 1;
 		fsr4.blit_image(commands, xgpu_vulkan_image_handle(context->output), VK_IMAGE_LAYOUT_GENERAL,
 			xgpu_vulkan_image_handle(frame->destination), VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+		if (check)
+		{
+			fsr4_memory_barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+			fsr4_check_blit(commands, frame->destination, frame->destination_rectangle, 2);
+		}
 	}
 	xgpu_vulkan_outside_end(commands);
 	xgpu_vulkan_pass_owner(NULL);
 	if (!ok)
 		fsr4_give_up("could not record a frame");
+	/* (the samples on their way: read a frame or two later, never waited
+	for; no readback free now, taken again on the next frame) */
+	else if (check && (!(fsr4.check_readback = xgpu_vulkan_readback_begin(check, 0, &format)) ||
+		format != XGPU_VULKAN_FORMAT_RGBA16F))
+		fsr4_check_release();
 	return ok;
+}
+
+void xgpu_vulkan_fsr4_stop(void)
+{
+	fsr4_check_release();
 }
 
 void xgpu_vulkan_fsr4_destroy(void)
@@ -653,4 +905,8 @@ void xgpu_vulkan_fsr4_destroy(void)
 
 	for (index = 0; index < XGPU_VULKAN_FSR_WINDOWS; index++)
 		fsr4_context_free(&fsr4.contexts[index]);
+	fsr4_check_release();
+	if (fsr4.check_image)
+		xgpu_vulkan_image_destroy(fsr4.check_image);
+	fsr4.check_image = NULL;
 }

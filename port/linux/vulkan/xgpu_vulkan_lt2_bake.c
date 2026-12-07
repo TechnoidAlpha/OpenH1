@@ -8,13 +8,31 @@ THE STILL WORLD: the structure (the BSP, and the scenery placed as its
 instances: world_rt.c's lightmapped placements, which a level's scenery
 mostly is with the pass on) and the objects classed still
 (XGPU_VULKAN_INSTANCE_STILL: scenery that can never move, by the game's
-world_rt_source_still, not yet seen to move). Their set (the placements
-and those objects, xgpu_vulkan_rt_store_still) is kept with the bake. A
-bake begins at once, with the set as it is; once the set has stayed the
-same a second (the scene's lists filling in as the map loads), what
-differs from the one it began with is baked again in its boxes, and one
+world_rt_source_still, not yet seen to move), and the objects the level's
+lightmaps were made with that may move (the scenery and devices standing
+at their scenario placements, the game's world_rt_source_placed: a door,
+a tree that sways), counted in the set where they first stood
+(xgpu_vulkan_rt.c's rt_held), so that the
+bake sees the world the lightmaps saw and its ratio to its own low-pass
+(lt2_still.comp's anchor) holds no light the lightmap lacks. Their set
+(the placements and those objects, xgpu_vulkan_rt_store_still) is kept
+with the bake (file_set: what the bake shown holds). A
+bake begins once its inputs are whole (lt2_bake_inputs_whole: the level's
+first tick run, no still light waiting for its gel), with the set as it
+is; once the set has stayed the same a second (the scene's lists filling
+in as the map loads), what differs from the one it holds is baked again in its boxes, and one
 that comes or goes later (a demoted object's place too) is baked again
-where it stands, as bake_changed's boxes.
+where it stands, as bake_changed's boxes (lt2_bake_against). A placed
+object the bake holds (its signature's lowest bit, xgpu_vulkan_rt.c's) is
+kept in it while it is not there, as rt_held keeps one that moved: a
+level's script may make its placed objects some ticks after the loading
+screen lets go (a10's 98 instances of doors, devices and emitters at tick
+3, after its BSP switch at tick 2), or take them away; the bake read from
+its file at the next load, made with them, is the bake to show, not one
+to make again as they come. (Each load of a10 baked twice: once without
+them behind the loading screen, 16 s, once with them as it played, each
+file the other's to undo.) A file of an older set (no such bit) differs
+once, and is made again.
 
 THE BAKE. The light store's lattice (xgpu_vulkan_rt.c's rt_store_*: each
 triangle of the level's structure a lattice of texels as fine as its
@@ -36,9 +54,11 @@ slices: a
 number of texel samples a frame, made from the GPU time the frame may give
 it (LT2_BAKE_BUDGET_MS at least, more where the frame's GPU time leaves
 room under LT2_BAKE_FRAME_MS) at the rate its own timestamps measure, so a
-weaker GPU bakes over more frames, never dropping frames for it; only in
-frames whose sky map is whole (#1716), or after LT2_BAKE_SKY_WAIT_SECONDS
-without the sky. Its passes give every texel one sample each,
+weaker GPU bakes over more frames, never dropping frames for it. It
+reads no sky map: its sky is the sky tag's (lt/lt2_sky_tag.glsl), so a
+bake never waits for the drawn sky (#1716's wait, and an interior's bake
+made without it, went with the drawn sky's light). Its
+passes give every texel one sample each,
 LT2_BAKE_SAMPLES of them, in five rounds, each twice the last (an
 eightieth of them, then two, four and eight), then the rest: the first
 bounce is there after a few passes. Each round ends with each texel's whole
@@ -50,19 +70,28 @@ none: four bounces in all, past which an interior's albedos leave little)
 and no sample reads a mean still filling: the bake is the same however its
 passes are sliced over the frames, whatever the GPU's speed. Last, the
 gather is smoothed over each texel's lattice neighbours
-(lt/lt2_bake_smooth.comp). Each sample's two
+(lt/lt2_bake_smooth.comp), and every layer stitched across the triangles'
+edges (lt/lt2_bake_stitch.comp: each triangle's lattice is sampled on its
+own, so two sharing an edge each held their own estimate of the light
+along it, and the bake stepped there; an edge's texels now take the mean
+of both sides', a corner's its fan's, where the surface goes on smoothly:
+xgpu_vulkan_rt.c's edges' table). Each sample's two
 gather directions are the texel's own low-discrepancy sequence
 (lt/lt2_bake.glsl's R4), the lamps drawn by RIS: the noise left is well
 under a display step on the gather's smooth light.
 
-Meanwhile the still image shows it (lt/lt2_still.glsl's lt2_still_shown,
-the row's w): its means so far, the lamps' light at once and the bounces as
-the rounds add them. A bake from nothing makes its first pass in its first
-frame, every texel sampled before the still image reads them; one begun
-again over a bake shown (other lights, another sky, too much of the still
-set changed) starts from its means as one sample each (lt/lt2_bake_clear
-.comp's LT2_BAKE_SEED), a list's texels too: a level whose bake has no
-file (a BSP first entered) is never dark a frame while it bakes.
+A bake done is copied to the bake shown (texels_shown, lamps_shown),
+which every reader reads from then on, while a bake begun again (other
+lights, the still set changed, a list's boxes) goes on in the buffers
+apart, from nothing, and is shown once, when it is done: never its means
+under way, which change each pass (b40's BSP 8, its walls and floor
+stepping as a bake begun again ran). Only a lattice's first bake, with none
+shown, is shown under way (lt/lt2_still.glsl's lt2_still_shown, the row's
+w): its means so far, the lamps' light at once and the bounces as the
+rounds add them, its first pass made in its first frame, every texel
+sampled before the still image reads them: a level whose bake has no file
+(a BSP first entered) is never dark a frame while it bakes. A replay
+(HALO_LT2_BAKE_BY_WORK) slices by work, not by the GPU's time.
 
 THE CACHE. A whole bake is written to the caches' folder (host_vulkan.c's:
 XDG_CACHE_HOME/openh1 or ~/.cache/openh1, LOCALAPPDATA\OpenH1 on Windows;
@@ -85,6 +114,31 @@ frame.
 THE STILL IMAGE (lt/lt2_still.comp) and the still direction: the bake read
 at each pixel of the structure that the vis names, no rays.
 
+THE LOADING SCREEN'S HOLD (xgpu_vulkan_lt2_bake_hold): a level is never
+played on a bake under way. As a map loads, the game asks after its first
+picture whether its bake is settled (made whole, or read from its file, and
+the still lights and set steady since: nothing to bake again); while it is
+not, the game keeps the loading screen up and draws its frames unseen (the
+host presents none while the loading screen holds), with no tick of its
+simulation in a game of this machine alone (port/linux/game/lt2_bake_hold.c),
+and the bake takes LT2_BAKE_HOLD_MS of GPU time a frame (HALO_LT2_BAKE_HOLD_MS)
+in place of a played frame's least (up to LT2_BAKE_HOLD_SLICE_MOST samples),
+lt2 drawing nothing else meanwhile (xgpu_vulkan_lt2_bake_holding: lane D's
+lights and the bake alone; no other lane, no air, no still image, no light:
+the Deck's lanes are some 20 ms of each unseen frame), until the bake is
+whole. Its progress is logged every two seconds. A hold lets go (settled,
+or by its escapes below) only once lt2 has drawn LT2_BAKE_HOLD_WHOLE_FRAMES
+frames whole since the last it left its lanes out of, lane H's reflection
+scales made for the bake (lt2_bake_hold_light): the game shows the frame
+it drew before it asked, and a frame of the hold has no light, its
+structure left out (#1767's first frames after a fresh bake: the sky over
+an empty world). The hold's answer carries the bake's
+progress and its seconds left at its pace so far, which the loading screen
+shows ("BAKING LIGHT n%"). It never hangs: a hold past LT2_BAKE_HOLD_SECONDS
+(HALO_LT2_BAKE_HOLD, 0 never holds), or one whose bake has made no progress
+for LT2_BAKE_HOLD_IDLE_SECONDS, is let go, said in the log, and that
+lattice's bake goes on as frames are played, as before the hold.
+
 xgpu_vulkan_lt2_bake_changed: the texels on the triangles in the boxes
 taken again from nothing (a list, its own passes), the rest kept and read
 meanwhile; a full bake when there are too many.
@@ -93,6 +147,7 @@ meanwhile; a full bake when there are too many.
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt_lights.h"
+#include "xgpu_vulkan_lt2_materials.h"
 #include "host.h"
 #include "../game/lt_sky_fill.h"
 
@@ -104,15 +159,28 @@ meanwhile; a full bake when there are too many.
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 /* (xgpu_vulkan_rt.c's rt_store_* section: lane C's) */
 uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made);
+int xgpu_vulkan_rt_store_dump(const char *path, const uint32_t *lamps, uint32_t lamp_count_words);
 int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash[2]);
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
+int xgpu_vulkan_rt_store_glows(float (*out)[16], int most);
+int xgpu_vulkan_rt_store_still_glows(float (*out)[16], uint32_t (*jobs)[4], int most);
+int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count);
+int xgpu_vulkan_rt_store_material_maps_found(uint32_t material);
+int xgpu_vulkan_rt_store_object_glows(float (*out)[16], int most, uint64_t hash[2]);
+void xgpu_vulkan_rt_store_object_glows_baked(const uint32_t *objects, int count);
 uint32_t xgpu_vulkan_rt_store_texels_in(const float (*boxes)[2][3], int count, uint32_t *list, uint32_t most);
 int xgpu_vulkan_rt_store_still(uint64_t hash[2], float (*boxes)[2][3], int most, int reset);
 int xgpu_vulkan_rt_store_still_entries(uint64_t *signatures, float (*boxes)[2][3], int most);
 float xgpu_vulkan_rt_timestamp_period(void);
+void xgpu_vulkan_rt_store_lightmaps(uint32_t *pages, uint32_t *loaded);
+/* the anchor's image (lane C's own slot 1, lt/lt2_still.glsl's LT2_IMAGE_STILL_ANCHOR): rgb the lightmap over the
+bake's light low-passed to the lightmap's texel at a structure pixel, by which lane F's suns are anchored; a 1 where
+anchored, 0 not */
+#define LT2_IMAGE_STILL_ANCHOR (LT2_IMAGE_OWN_STILL + 1)
 
 /* the bake's version (a change of what a texel holds or how it is made:
 the disk cache's files of another are not read). 6: the ray scene's objects
@@ -121,25 +189,119 @@ placed rock's other variant in its place is made again, not read; the still
 set's signatures alone (a mesh's counts) need not tell two variants apart.
 7: a gather ray's hit on a surface of no texels (a still object's) takes
 the sky and the bounce by one cosine ray more, not its direct light alone
-(lt/lt2_bake.comp's lt2_bake_hit_light) */
-#define LT2_BAKE_VERSION 7u
-/* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's) */
-#define LT2_BAKE_TEXEL_BYTES 96u
+(lt/lt2_bake.comp's lt2_bake_hit_light). 8: the bake stitched across its
+triangles' edges (lt/lt2_bake_stitch.comp). 9: a texel's suns judged by lane
+F's rule (lt/lt2_bake.glsl's lt2_bake_suns_seen: the interpolated normal's
+horizon, the smoothed origin only outward), so the anchor's ratio holds two
+answers to one question. 10: only a ray that leaves below its triangle's
+plane starts on the smoothed origin, lane F's rule (lt/lt2_direct.glsl's
+lt2_receiver_lift); the others from the flat point. 11: the sky's light the
+sky tag's, as the lightmap tool lit the level (its dome and its wide fills,
+lt2_bake_list_suns), not the drawn sky map's. 12: the suns' rays end at the
+lightmap tool's reach (lt/lt2_common.glsl's LT2_SUN_TOOL_REACH). 13: half
+the lamps' candidates from each triangle's near lamps (lt/lt2_bake_near.comp):
+the same light, far less noise where a lamp is near. 14: alpha-blended
+sheets (b30's waves, a30's waterfalls) left out of the scene, so they cast
+no shadow (world_rt_game.c's material_transmission). 15: an alpha-tested
+surface's map tested at its finest level where a ray meets it, not at the
+texel's footprint (lt/lt2_bake.glsl's lt2_bake_candidate): the Covenant's
+grates let their circuits' light through. 16: the still lights every one of
+the BSP's from its load, whatever is in view (lt_lights.c's still survey), so
+a key is the BSP's lights, not a view's. 17: every self-illuminated
+triangle's glow (LT2_BAKE_GLOWS_MOST), not the first 8192. 18: each texel's
+suns seen (lt/lt2_still.glsl's word 24, in the file the moment's word's high
+half), which lane F's suns' rays leave out where none was. 19: the still
+objects' glows the bake's lamps (lt2_bake_object_glows), and a gather ray's
+hit on an object no light of its emission (it is a lamp, or lane D's) */
+#define LT2_BAKE_VERSION 19u
+/* (lt/lt2_still.glsl's, lt/lt2_bake.glsl's: 25 words) */
+#define LT2_BAKE_TEXEL_BYTES 100u
+/* the words of lt/lt2_bake_alpha.comp's scratch past a lattice of texels
+texels (lt/lt2_still.glsl's lt2_alpha_scratch: its histogram, then alpha,
+alpha_lo, the count, the texels' reach, then the local alpha's hash
+table, three words a slot, its slots twice the texels, a power
+of two, at least 2^16), and the texels' room it takes in the buffer */
+static uint32_t lt2_bake_alpha_words(uint32_t texels)
+{
+	uint32_t slots = 1u << 16;
+
+	while (slots < 2u * texels && slots < (1u << 30))
+		slots <<= 1;
+	return 256u + 10u + 3u * slots;
+}
+
+static uint32_t lt2_bake_alpha_texels(uint32_t texels)
+{
+	return (lt2_bake_alpha_words(texels) + LT2_BAKE_TEXEL_BYTES / 4u - 1u) / (LT2_BAKE_TEXEL_BYTES / 4u);
+}
+/* the texels a frame of lt/lt2_bake_power.comp's pass over the texels takes */
+#define LT2_BAKE_POWER_SLICE (1u << 17)
+/* (a glow's lamp, a self-lit structure surface lit at what it draws,
+scene-referred (lt2_bake_glows), more than any light the lightmap tool gave
+it, is apart from the anchor (lt/lt2_still.glsl's "the lamps apart"): its
+word 11 a float, 1 plus the share of its light the lightmap holds, its
+lamp's that it took the place of; 0 not a glow) */
+/* a structure glow's light over what it draws, on top of its material's
+glow_light and emission_scale (port/assets/rt/materials.toml): 1, as an
+object's glow (#1913's rule): a self-lit surface gives off what it draws,
+and only one authored as a lamp there (glow_light, with its reason) more.
+(Until 2026-12-06 every structure glow was lit x75, chosen by eye on b40
+with the drawn radiance then measured at a blurred mip, several times too
+dim: honestly measured, x75 washed Blood Gulch's floor red from its signs.)
+HALO_LT2_GLOW_EMISSION another, for a look */
+#define LT2_BAKE_GLOW_EMISSION 1.0f
+/* (a structure glow's file lamp: its lifted triangle's middle within this
+of the glow's, world units: lt_emitters.c lifts its triangles 0.01) */
+#define LT2_BAKE_GLOW_MATCH 0.05f
+/* a glow's fixture (lt2_bake_glow_fixture): the share of its light thrown
+back onto what it is mounted on, and from how far off it, world units */
+#define LT2_BAKE_GLOW_BACK 0.5f
+#define LT2_BAKE_GLOW_LIFT 0.15f
 #define LT2_BAKE_SUNS 8
-#define LT2_BAKE_LAMPS_AT (4u + LT2_BAKE_SUNS * 16u)
+/* (the sky's lights after the suns: 8 words each, lt/lt2_sky_tag.glsl's) */
+#define LT2_BAKE_SKY_AT (4u + LT2_BAKE_SUNS * 16u)
+#define LT2_BAKE_SKY_MOST 8u
+#define LT2_BAKE_LAMPS_AT (LT2_BAKE_SKY_AT + LT2_BAKE_SKY_MOST * 8u)
 #define LT2_BAKE_LAMP_TRIANGLE 0u
+#define LT2_BAKE_LAMP_FIXTURE 1u
+/* (a lamp's kind its word 3's low bits; a fixture's lift above them, in
+1e-4 wu: lt/lt2_bake.glsl's) */
+#define LT2_BAKE_LAMP_KIND_BITS 8u
+#define LT2_BAKE_LAMP_LIFT_UNIT 1.0e-4f
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_ROW_GROUPS 16384u
 #define LT2_BAKE_FROM_LIST 1u
 #define LT2_BAKE_KEEP 2u
 #define LT2_BAKE_GATHER 4u
 #define LT2_BAKE_SEED 8u
-/* the most lamps: the level's emitters, the structure's self-illuminated
-triangles, lane D's still lights */
-#define LT2_BAKE_SELF_LIT_MOST 8192
-#define LT2_BAKE_STILL_LIGHTS_MOST 1024
-#define LT2_BAKE_LAMPS_MOST (XGPU_VULKAN_LT_EMITTERS_MAXIMUM + LT2_BAKE_SELF_LIT_MOST + LT2_BAKE_STILL_LIGHTS_MOST)
+/* lt/lt2_bake_stitch.comp's: the layers it stitches (the lamps, their
+direction, the suns', the gather, its moment), and its step that joins a
+layer from its copy (own.work's w) */
+#define LT2_BAKE_STITCH_LAYERS 5
+#define LT2_BAKE_STITCH_JOIN 16u
+/* the structure's self-illuminated lamp triangles' room at first (it
+doubles to their count) */
+#define LT2_BAKE_SELF_LIT_FIRST 8192
+/* the structure's self-illuminated triangles measured for the glows
+(lt2_bake_glows: the lamps among them and the glows), and the glows lit.
+The Covenant BSPs have up to 12,766 (d20's BSP 3; a50's 10,548): 8192
+dropped the last of them in the triangles' order, a third of d20's glow
+light and lamps from the ratio. Room for 2.5 times that; with the rest
+the lamps stay under lt/lt2_bake.glsl's 16 bits (LT2_BAKE_NEAR_NONE), and
+a BSP past it is logged (lt2_bake_glows) */
+#define LT2_BAKE_GLOWS_MOST 32768
+/* (the lamps' room: what a near list's 16-bit index can name, 0xFFFF
+none; the still objects' glowing triangles (lt2_bake_object_glows) as many
+as there are, a two-sided one two lamps, within it: c10's BSP 1 has 16563) */
+#define LT2_BAKE_LAMPS_MOST 0xFFFEu
 #define LT2_BAKE_LAMP_WORDS (LT2_BAKE_LAMPS_AT + LT2_BAKE_LAMPS_MOST * 18u)
+/* (a lamp's index in a triangle's near list is 16 bits, 0xFFFF none: every
+kind of lamp counts toward it, lt2_bake_triangle and lt2_bake_still_lights
+stopping at it) */
+_Static_assert(LT2_BAKE_LAMPS_MOST < 0xFFFF, "lt2's lamps past the near list's 16 bits");
+/* each structure triangle's near lamps' words, after the lamps' (lt/lt2_bake.glsl's LT2_BAKE_NEAR: past the alias
+table, so at most past LT2_BAKE_LAMP_WORDS) */
+#define LT2_BAKE_NEAR 32u
 /* the settings' defaults: the texels the lattice may take (the old store's
 2M: its density by the lightmap's texel, #1706), the samples a texel, the
 first slice and its bounds (texel samples a frame), the frame time the
@@ -163,12 +325,6 @@ slices' time over their samples), the slice made from it */
 /* (and for its lamps to have stayed the same this long: lane D's still
 lights are found over a map's first frames) */
 #define LT2_BAKE_STEADY_SECONDS 1.0f
-/* how long a bake under way waits for a whole sky map before it bakes
-without the sky (a level whose sky is never drawn: an interior, putput's,
-ratrace's, chillout's), and baked again with it if one comes */
-#define LT2_BAKE_SKY_WAIT_SECONDS 4.0f
-/* (the key of a bake made without the sky: the one with it, so marked) */
-#define LT2_BAKE_SKYLESS 0x736b796c6573736bull
 /* the most dispatches of the bake's a frame (a list's few texels take
 many passes a frame; each dispatch a descriptor set of lt2's pool, 64 a
 frame for every lane) */
@@ -180,6 +336,30 @@ frame for every lane) */
 /* the seconds a bake read from its file waits for the still set to stay
 the same before what differs from its own is baked again, at most */
 #define LT2_BAKE_DIFFER_SECONDS 4.0f
+/* the seconds a new lattice's bake waits for its inputs to be whole
+(lt2_bake_inputs_whole) at most, before it begins without them (said in the
+log): an input that never comes (a gel whose texture never reaches the
+scene) leaves the level a bake all the same */
+#define LT2_BAKE_INPUTS_SECONDS 4.0f
+/* the loading screen's hold (xgpu_vulkan_lt2_bake_hold): the bake's GPU
+time a frame meanwhile, the longest hold, and the longest it may make no
+progress */
+#define LT2_BAKE_HOLD_MS 40.0f
+#define LT2_BAKE_HOLD_SECONDS 300.0f
+#define LT2_BAKE_HOLD_IDLE_SECONDS 20.0f
+/* (the most texel samples a frame meanwhile) */
+#define LT2_BAKE_HOLD_SLICE_MOST (1u << 25)
+/* lt2's frames drawn whole (every lane, the light) a hold waits for before
+it lets go, once its lanes were left out (lt2_bake_hold_light: the light's
+readers a frame behind the bake, lane D's lights' visibility, the air's
+history); and the longest it waits for them (lt2 drawing none: let go, the
+compose's failure then said) */
+#define LT2_BAKE_HOLD_WHOLE_FRAMES 4u
+#define LT2_BAKE_HOLD_LIGHT_SECONDS 5.0
+/* the frames a hold waits for the level's structure in the scene (a
+lattice) before it lets go with none (a level of none, the menus' ring's;
+lt2's kernels still being made: its bake then begins as the level plays) */
+#define LT2_BAKE_HOLD_SCENE_FRAMES 30
 /* the cache's file: its magic and the pack image's width */
 #define LT2_BAKE_MAGIC "LT2BAKE3"
 #define LT2_BAKE_PACK_WIDTH 2048u
@@ -234,7 +414,31 @@ static struct
 	double frame_gpu_ms;
 	/* the buffers (the texels and the list the lattice's size, the lamps at their most) */
 	struct xgpu_vulkan_buffer *texels, *lamps, *list;
-	struct xgpu_vulkan_image *still, *direction;
+	/* the bake shown: the texels' and the lamps' buffers as they were when
+	the last bake was done (whole, its file's light frozen, its glows' share
+	and suns apart made), a copy the readers read while the bake goes on in
+	texels and lamps, so that a bake under way never shows (its means change
+	each pass, the walls and floor stepping: b40's BSP 8 begun again as its
+	floor strips' glows changed); copied once, as a bake is done. Held, its
+	bake's serial, the copies' sizes, and whether its suns and lamps apart
+	were made */
+	struct xgpu_vulkan_buffer *texels_shown, *lamps_shown;
+	uint32_t texels_bytes, lamps_bytes;
+	int shown_held, shown_alpha, shown_power;
+	uint32_t shown_serial;
+	/* the slice by work, not by the GPU's time (HALO_LT2_BAKE_BY_WORK, set by
+	a replay; or lt2's clock stepped): the same frames bake the same */
+	int by_work;
+	struct xgpu_vulkan_image *still, *direction, *anchor;
+	/* the still light anchored to the BSP's lightmap (HALO_LT2_ANCHOR, 1
+	unless "0"); the lightmap pages named and loaded as last logged */
+	int anchor_on;
+	/* the suns apart never past the lightmap (lt/lt2_still.glsl's "the sun apart"; HALO_LT2_SUN_CAP=0: uncapped,
+	checking) */
+	int sun_cap;
+	/* (the bake begun without its inputs whole, said for this lattice) */
+	int inputs_said;
+	uint32_t anchor_pages, anchor_loaded;
 	/* the lattice: its making's number, texels, mesh, triangles, the hash
 	of what it is of */
 	uint64_t made;
@@ -244,13 +448,31 @@ static struct
 	count, hash, and what they were made from (the emitters' set's number,
 	lane D's still lights' hash, the suns' hash) */
 	uint32_t lamp_used, lamp_count;
+	/* the lamps' buffer's room for the triangles' near lamps (triangles),
+	and the near lamps wanted and made (each lamps' upload or lattice one
+	more wanted: lt2_bake_near makes them before the bake's next pass) */
+	uint32_t near_room;
+	uint64_t near_wanted, near_made;
+	/* the bake audit (HALO_LT2_AUDIT, a folder; none unset): the halves'
+	first word in the texels' buffer (past the alpha's scratch), a whole
+	bake's summary to write, the dumps written, and when the lattice was
+	made and its whole bake begun (seconds) */
+	char audit_dir[512];
+	uint32_t audit_at;
+	int audit_pending, audit_count;
+	double audit_lattice, audit_begun;
+	/* (the lamps' parts as last made, for the log's "begun again": the
+	emitters' triangles and their set's number, the structure's self-lit
+	triangles, lane D's still lights, the list's suns and sky lights; and a
+	hash of each part's words) */
+	uint32_t parts[5], parts_before[5];
+	uint64_t parts_hash[4], parts_hash_before[4];
 	uint64_t lights[2];
 	int lamps_uploaded, lamp_written;
 	uint64_t inputs;
 	float waited, steady;
-	/* the key (0: none), and the key with the sky (the bake's without it
-	is that, LT2_BAKE_SKYLESS marked) */
-	uint64_t key[2], key_sky[2];
+	/* the key (0: none) */
+	uint64_t key[2];
 	/* its file being read beside the bake (1 its thread reading, 2 its
 	upload to unpack at the draw), the upload; the still set to compare
 	with the scene's once that is steady (file_set: the one the bake shown
@@ -262,10 +484,6 @@ static struct
 	whole bake begun again starts from their means (LT2_BAKE_SEED), never
 	from nothing; the next start's to be seeded */
 	int shown, seed;
-	/* (baked without the sky: none whole when it waited LT2_BAKE_SKY_WAIT
-	_SECONDS; the seconds the bake under way has waited for it) */
-	int skyless;
-	float sky_waited;
 	/* the bake */
 	int state, ready, list_mode, save_pending, present;
 	/* (xgpu_vulkan_lt2_bake_serial: one more each bake made whole) */
@@ -275,24 +493,114 @@ static struct
 	draw is the next frame's, for the C and the GPU alike */
 	int ready_shown;
 	uint32_t serial_shown;
+	/* the bake (its serial) whose suns are apart: lt/lt2_bake_alpha.comp's alpha made for it (lt2_bake_alpha) */
+	uint32_t alpha_serial;
+	int alpha_made;
+	/* the bake (its serial) whose texels' shares of the lamps apart
+	lt/lt2_bake_power.comp made (lt2_bake_power), its next texel while it
+	makes them */
+	uint32_t power_serial, power_next;
+	int power_made;
+	/* the Remaster's terms (HALO_LT2_REMASTER, on unless 0: the glows'
+	light, #1804); the glows (lt2_bake_glows): the lattice they were listed
+	for, the list, its measure's buffer and submission, each one's drawn
+	emission (rgb) and area as measured, whether measured, the lamp ratio */
+	int remaster;
+	/* a glow's light over what it draws (HALO_LT2_GLOW_EMISSION, else
+	LT2_BAKE_GLOW_EMISSION); its fixture's light: the share of it thrown back
+	onto its mount (HALO_LT2_GLOW_BACK) from this far off it, world units
+	(HALO_LT2_GLOW_LIFT): lt2_bake_glow_fixture */
+	float glow_emission, glow_back, glow_lift;
+	uint64_t glows_made;
+	int glow_count, glows_measured;
+	/* (of them, the self-illuminated triangles first, then the structure's
+	additive ones: xgpu_vulkan_rt_store_still_glows, measured by
+	lt/lt2_bake_glow_draw.comp into a buffer of their own) */
+	int glow_senv, glow_still;
+	struct xgpu_vulkan_buffer *glow_still_buffer;
+	struct xgpu_vulkan_buffer *glow_buffer;
+	uint64_t glow_serial;
+	float glow_ratio;
+	/* the still objects' glows (lt2_bake_object_glows): the lattice they
+	were listed for, the list's hash and count, its measures' buffers
+	(the model materials', the additive parts') and submission, whether
+	measured; the objects lit and their boxes (the light's reach), the
+	last measure's, for what came and went */
+	uint64_t object_glows_made, object_glows_hash[2];
+	int object_glow_count, object_glows_measured;
+	struct xgpu_vulkan_buffer *object_glow_buffers[2];
+	uint64_t object_glow_serial;
+	int object_glow_objects;
 	uint32_t pass, next, list_count, frozen;
 	int end_step, refreeze;
 	float slice;
 	/* bake_changed's boxes kept while a bake is under way (all: too many) */
 	float boxes[LT2_BAKE_BOXES][2][3];
 	int boxes_count, boxes_all;
-	int said_waiting, said_baking;
+	int said_baking;
 	/* the bake's kernels' stamp it was begun with (xgpu_vulkan_lt2_kernels_stamp) */
 	unsigned kernels_stamp;
+	/* the loading screen's hold: its settings (the longest, 0 none; the
+	bake's GPU time a frame meanwhile), whether one is under way, its
+	beginning and the last time the bake made progress (nanoseconds), that
+	progress, and the lattice whose hold was let go of unsettled (its
+	making's number: none again for it) */
+	float hold_most, hold_ms;
+	int holding, hold_scene_waits;
+	uint64_t hold_began, hold_moved;
+	double hold_done;
+	uint64_t hold_dropped, hold_said, hold_asked;
+	/* (the hold answered whole since it began: a BSP switched to ends its
+	wait at that answer, its frames shown from the next; xgpu_vulkan_lt2_
+	bake_holding) */
+	int hold_whole;
+	/* (letting go: the hold's end decided, its answer held until lt2's light
+	is whole again (lt2_bake_hold_light); when it was last asked; since when
+	the light has been waited for (0 not)) */
+	int letting;
+	uint64_t letting_asked, light_waited;
 } bake;
 
 static uint32_t lamp_words[LT2_BAKE_LAMP_WORDS];
-static float self_lit[LT2_BAKE_SELF_LIT_MOST][16];
+static float (*self_lit)[16];
+static int self_lit_room;
+/* the glows' list (xgpu_vulkan_rt_store_glows' records) and each one's
+measure: its drawn emission (rgb, linear), area, and what it shows (rgb,
+its lightmap's light in) */
+static float glow_list[LT2_BAKE_GLOWS_MOST][16];
+static float glow_drawn[LT2_BAKE_GLOWS_MOST][8];
+/* the structure's additive triangles' jobs (xgpu_vulkan_rt_store_still_glows'),
+from glow_list's bake.glow_senv on */
+static uint32_t glow_jobs[LT2_BAKE_GLOWS_MOST][4];
+/* (lt2_bake_glows_decide) each glow's light (its drawn radiance x
+LT2_BAKE_GLOW_EMISSION x its glow_light x its emission_scale), whether it is lit (it
+outshines its lamp's), and the file lamps a glow outshines */
+static float glow_light[LT2_BAKE_GLOWS_MOST][3];
+static unsigned char glow_lit[LT2_BAKE_GLOWS_MOST];
+/* each lit glow's lamp it takes the place of, its light over the glow's (luminance; 0 none): the lightmap holds that
+lamp's light, so the anchor's ratio counts the glow's light so scaled as the lightmap's (lt/lt2_bake_power.comp) */
+static float glow_replaced[LT2_BAKE_GLOWS_MOST];
+static float lamp_replaced[LT2_BAKE_GLOWS_MOST * 2];
+/* (each of the level's light sources' triangles: emitter_room of them, the
+set's count) */
+static unsigned char *emitter_outshone;
+static int emitter_room;
+/* the still objects' glowing triangles (xgpu_vulkan_rt_store_object_glows'
+records) and each one's drawn emission (rgb, linear; w 1 measured) */
+/* (as many as are listed: object_glow_room) */
+static float (*object_glow_list)[16];
+static float (*object_glow_drawn)[4];
+static int *object_glow_kinds, object_glow_room;
+#define LT2_BAKE_OBJECT_GLOW_OBJECTS 4096
+static uint32_t object_glow_handles[LT2_BAKE_OBJECT_GLOW_OBJECTS];
+static float object_glow_boxes[LT2_BAKE_OBJECT_GLOW_OBJECTS][2][3];
 /* the still set a whole bake began with (what its file keeps), and the one
 a file read was baked with */
 static struct lt2_bake_file_still baked_set[LT2_BAKE_STILL_MOST], file_set[LT2_BAKE_STILL_MOST],
 	read_set[LT2_BAKE_STILL_MOST];
 static uint32_t baked_set_count, file_set_count, read_set_count;
+/* (the lattice file_set is of: its making's number) */
+static uint64_t file_set_made;
 
 /* the file's texels read on a thread of their own (the render thread
 uploads them once it is done): the open file, the words (the pack image's
@@ -347,15 +655,90 @@ static void lt2_bake_settings(void)
 		return;
 	bake.read = 1;
 	bake.texels_most = lt2_bake_setting("HALO_LT2_BAKE_TEXELS", LT2_BAKE_TEXELS, 1u << 16, 1u << 22);
+	given = getenv("HALO_LT2_AUDIT");
+	if (given && *given)
+	{
+		snprintf(bake.audit_dir, sizeof(bake.audit_dir), "%s", given);
+		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: audited into %s (HALO_LT2_AUDIT)", bake.audit_dir);
+	}
 	bake.samples = lt2_bake_setting("HALO_LT2_BAKE_SAMPLES", LT2_BAKE_SAMPLES, 16u, 1u << 16);
 	bake.slice_least = LT2_BAKE_SLICE_LEAST;
 	bake.slice_most = LT2_BAKE_SLICE_MOST;
 	bake.slice = (float)lt2_bake_setting("HALO_LT2_BAKE_SLICE", LT2_BAKE_SLICE, LT2_BAKE_SLICE_LEAST,
 		LT2_BAKE_SLICE_MOST);
+	given = getenv("HALO_LT2_ANCHOR");
+	bake.anchor_on = !(given && *given && atoi(given) == 0);
+	given = getenv("HALO_LT2_SUN_CAP");
+	bake.sun_cap = !(given && *given && atoi(given) == 0);
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 still: anchored to the lightmaps %s (HALO_LT2_ANCHOR)",
+		bake.anchor_on ? "on" : "off");
+	given = getenv("HALO_LT2_REMASTER");
+	bake.remaster = !(given && *given && atoi(given) == 0);
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: the Remaster's terms (the glows' light) %s (HALO_LT2_REMASTER)",
+		bake.remaster ? "on" : "off");
+	given = getenv("HALO_LT2_GLOW_EMISSION");
+	bake.glow_emission = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_GLOW_EMISSION;
+	given = getenv("HALO_LT2_GLOW_BACK");
+	bake.glow_back = given && *given && atof(given) >= 0.0 ? (float)atof(given) : LT2_BAKE_GLOW_BACK;
+	given = getenv("HALO_LT2_GLOW_LIFT");
+	bake.glow_lift = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_GLOW_LIFT;
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: lit at their drawn radiance x%.3g (HALO_LT2_GLOW_EMISSION) x their glow_light, %.3g of "
+		"it thrown back onto their mounts from %.3g wu off (HALO_LT2_GLOW_BACK, HALO_LT2_GLOW_LIFT)",
+		(double)bake.glow_emission, (double)bake.glow_back, (double)bake.glow_lift);
 	given = getenv("HALO_LT2_BAKE_MS");
 	bake.budget_ms = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_BUDGET_MS;
 	given = getenv("HALO_LT2_BAKE_FRAME_MS");
 	bake.frame_ms = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_FRAME_MS;
+	given = getenv("HALO_LT2_BAKE_HOLD");
+	bake.hold_most = given && *given ? (float)atof(given) : LT2_BAKE_HOLD_SECONDS;
+	given = getenv("HALO_LT2_BAKE_HOLD_MS");
+	bake.hold_ms = given && atof(given) > 0.0 ? (float)atof(given) : LT2_BAKE_HOLD_MS;
+	given = getenv("HALO_LT2_BAKE_BY_WORK");
+	bake.by_work = (given && *given && atoi(given) != 0) || xgpu_vulkan_lt2_clock_stepped();
+	if (bake.by_work)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: sliced by work, not by the GPU's time (the same frames bake "
+			"the same)");
+}
+
+/* the still buffers bound (lt/lt2_still.glsl's texels, lt/lt2_bake.glsl's
+lamps): the bake under way's for the bake's own work (baking), else the
+bake shown where one is held apart, the readers' */
+static void lt2_bake_bind(struct xgpu_vulkan_lt2_frame *frame, int baking)
+{
+	int shown = !baking && bake.shown_held;
+
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL, shown ? bake.texels_shown : bake.texels);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, shown ? bake.lamps_shown : bake.lamps);
+}
+
+static void lt2_bake_alpha_and_power(int *alpha, int *power)
+{
+	*alpha = bake.alpha_made && bake.alpha_serial == bake.serial;
+	*power = bake.power_made && bake.power_serial == bake.serial;
+}
+
+/* a bake done (whole, its file's light frozen, its glows' share and its
+suns apart made, nothing more under way): copied to the bake shown, which
+the readers read from the next work on; once a bake */
+static void lt2_bake_show(struct xgpu_vulkan_lt2_frame *frame)
+{
+	int alpha, power;
+
+	if (bake.state != LT2_BAKE_WHOLE || bake.list_mode || bake.refreeze || bake.loading ||
+		(bake.shown_held && bake.shown_serial == bake.serial))
+		return;
+	lt2_bake_alpha_and_power(&alpha, &power);
+	if (bake.anchor_on && (!alpha || (bake.remaster && !power)))
+		return;
+	if (!xgpu_vulkan_lt2_copy(frame, bake.texels, bake.texels_shown, bake.texels_bytes) ||
+		!xgpu_vulkan_lt2_copy(frame, bake.lamps, bake.lamps_shown, bake.lamps_bytes))
+		return;
+	if (!bake.shown_held)
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: shown (a bake under way from now on is not, till it is done)");
+	bake.shown_held = 1;
+	bake.shown_serial = bake.serial;
+	bake.shown_alpha = alpha;
+	bake.shown_power = power;
 }
 
 /* ---------- hashing (FNV-1a, two bases: the key's 128 bits) */
@@ -406,7 +789,14 @@ static int lt2_bake_triangle(const float c0[3], const float e1[3], const float e
 	float cross[3], area, power;
 
 	if (bake.lamp_count >= LT2_BAKE_LAMPS_MOST)
+	{
+		static int said;
+
+		if (!said++)
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: the lamps' room full (%d, LT2_BAKE_LAMPS_MOST: the near "
+				"list's 16-bit index): the rest give no light", LT2_BAKE_LAMPS_MOST);
 		return 0;
+	}
 	cross[0] = e1[1] * e2[2] - e1[2] * e2[1];
 	cross[1] = e1[2] * e2[0] - e1[0] * e2[2];
 	cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
@@ -432,7 +822,7 @@ static int lt2_bake_triangle(const float c0[3], const float e1[3], const float e
 /* a sun (its unit direction toward it, its disk's angular diameter, its
 power: the old light pass's sun rows), into the header's next */
 static void lt2_bake_sun(const float forward[3], const float up[3], const float left[3], float diameter,
-	const float power[3])
+	const float power[3], float reach)
 {
 	uint32_t suns = lamp_words[1], at = 4u + suns * 16u, k;
 
@@ -446,6 +836,8 @@ static void lt2_bake_sun(const float forward[3], const float up[3], const float 
 		lt2_bake_put(at + 12u + k, left[k]);
 	}
 	lt2_bake_put(at + 3u, cosf(0.5f * diameter));
+	/* (its rays' reach, for the key: the kernels read lane D's row's) */
+	lt2_bake_put(at + 7u, reach);
 	lamp_words[1] = suns + 1u;
 }
 
@@ -459,8 +851,6 @@ static void lt2_bake_still_lights(void)
 	const struct xgpu_vulkan_lt2_light *lights = NULL;
 	int count = xgpu_vulkan_lt2_lights_still(&lights), index;
 
-	if (count > LT2_BAKE_STILL_LIGHTS_MOST)
-		count = LT2_BAKE_STILL_LIGHTS_MOST;
 	for (index = 0; lights && index < count && bake.lamp_count < LT2_BAKE_LAMPS_MOST; index++)
 	{
 		uint32_t at = LT2_BAKE_LAMPS_AT + bake.lamp_count * 16u;
@@ -476,15 +866,35 @@ static void lt2_bake_still_lights(void)
 	}
 }
 
+/* a sky light of the tag's that the lightmap tool lit the level with as
+sky, not as a sun: the dome (its outdoor ambient) and the wide fills, lit
+live (lane D's lt2_sky_stand_in, which leaves them out of its suns and so
+out of lane F's direct light: their light is the bake's gather alone) */
+static int lt2_bake_sky_light(const struct xgpu_stream_lt_light *light)
+{
+	return (light->flags & XGPU_LT_LIGHT_REAL_SKY) &&
+		((light->flags & XGPU_LT_LIGHT_SKY_DOME) || light->angular_diameter >= LT_SKY_FILL_NARROWEST);
+}
+
 /* the suns of the light list, as the old pass's sun rows take them
 (xgpu_vulkan_lt.c's lt_table): its directional records the lightmap lit
-directly, but the sky's stand-ins (lt_sky_stand_in: the dome and the wide
-fills, the sky map's light here) */
+directly, for the key alone (the kernels read lane D's suns); and the sky's
+lights (lt2_bake_sky_light), which the kernels read as the sky's radiance
+along a ray that leaves the scene (lt/lt2_sky_tag.glsl; lane G's probes'
+too): each
+its axis toward it and the cosine of its half angle (the dome's -2: the whole
+sphere, the tool's uniform sky, below the horizon the ground in front of
+it), its radiance (its power over its power scale, lt_lights_build.c's
+lt_sky_light_scale: the dome's 1, a fill's sin^2 of its half angle, so its
+disk's radiance is the tag's colour times power) and the chance a fill's
+draw takes it (its share of the fills' light, power's luminance; the dome's
+0: the cosine ray samples it as well as any draw would) */
 static void lt2_bake_list_suns(void)
 {
 	const struct xgpu_stream_lt_light *list;
-	const char *sky = getenv("HALO_LT_SKY_LIGHT");
-	int listed = 0, index, sky_light = !sky || strcmp(sky, "0");
+	int listed = 0, index;
+	uint32_t skies = 0, k;
+	float fills = 0.0f;
 
 	list = xgpu_vulkan_lt_lights(xgpu_vulkan_lt_lights_window(), &listed, NULL);
 	for (index = 0; list && index < listed; index++)
@@ -493,11 +903,41 @@ static void lt2_bake_list_suns(void)
 
 		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL || !(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT))
 			continue;
-		if (sky_light && (light->flags & XGPU_LT_LIGHT_REAL_SKY) &&
-			((light->flags & XGPU_LT_LIGHT_SKY_DOME) || light->angular_diameter >= LT_SKY_FILL_NARROWEST))
+		if (lt2_bake_sky_light(light))
+		{
+			uint32_t at = LT2_BAKE_SKY_AT + skies * 8u;
+			int dome = (light->flags & XGPU_LT_LIGHT_SKY_DOME) != 0;
+			float scale = light->power_scale, along = 0.0f;
+
+			if (skies >= LT2_BAKE_SKY_MOST || !(scale > 0.0f) || !(lt2_bake_luminance(light->power) > 0.0f) ||
+				!isfinite(lt2_bake_luminance(light->power) / scale))
+				continue;
+			for (k = 0; k < 3; k++)
+				along += light->forward[k] * light->forward[k];
+			if (!dome && !(along > 0.0f))
+				continue;
+			along = dome ? 1.0f : 1.0f / sqrtf(along);
+			for (k = 0; k < 3; k++)
+			{
+				lt2_bake_put(at + k, light->forward[k] * along);
+				lt2_bake_put(at + 4u + k, light->power[k] / scale);
+			}
+			lt2_bake_put(at + 3u, dome ? -2.0f : cosf(0.5f * light->angular_diameter));
+			lt2_bake_put(at + 7u, dome ? 0.0f : lt2_bake_luminance(light->power));
+			if (!dome)
+				fills += lt2_bake_luminance(light->power);
+			skies++;
 			continue;
-		lt2_bake_sun(light->forward, light->up, light->left, light->angular_diameter, light->power);
+		}
+		lt2_bake_sun(light->forward, light->up, light->left, light->angular_diameter, light->power, light->range);
 	}
+	for (k = 0; k < skies; k++)
+	{
+		uint32_t at = LT2_BAKE_SKY_AT + k * 8u + 7u;
+
+		lt2_bake_put(at, fills > 0.0f ? lt2_bake_get(at) / fills : 0.0f);
+	}
+	lamp_words[3] = skies;
 }
 
 /* the lamps' alias table (Walker; Vose's making), after the lamps */
@@ -564,20 +1004,851 @@ static void lt2_bake_alias(void)
 	lt2_bake_put(2u, total);
 }
 
-/* the lamps' words made again from what they come from, their hash */
+/* the glows (the Remaster's, #1785): Bungie's lightmap tool lit a glowing
+surface by its radiosity power alone (power x colour / pi), whatever it
+draws: a self-illuminated shader with none gave no light, and one drawn far
+brighter than its power (b40's energy column: power 3, drawn as bright as
+the strips of power 40) little. The rule here is what it draws: every
+self-lit structure surface (a self-illuminated environment shader's, and
+the structure's additive surfaces the traced mesh leaves out, world_rt.c's
+structure glows) emits the higher of its lamp's light (the tool's: its
+self-illuminated lamp's, or its file lamp's, lt_emitters.c's) and its drawn
+radiance times LT2_BAKE_GLOW_EMISSION times its material's glow_light and emission_scale
+(port/assets/rt/materials.toml: a glow that looks wrong set there, with its
+reason); one lit so is a glow, apart from the anchor, its lamp left out
+(lt2_bake_glows_decide). Once a lattice: the triangles listed
+(xgpu_vulkan_rt_store_glows, _store_still_glows), what each draws measured
+on the GPU (lt/lt2_glow_measure.comp, its material's evaluation;
+lt/lt2_bake_glow_draw.comp, its glow's draw; linear) and read back a frame
+or two later; then the lamps made again with them (lt2_bake_lamps_make).
+The BSP's lamp ratio (each lamp shader's radiance over what it draws, their
+median) is logged beside them, for reference only. */
+static int lt2_bake_run(struct xgpu_vulkan_lt2_frame *frame, const char *kernel, uint32_t first, uint32_t count,
+	uint32_t flags, uint32_t extra, int written);
+
+static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
+{
+	uint32_t *words, *still_words;
+	const uint32_t *read, *still_read;
+	int index, dispatched;
+
+	if (!bake.made || bake.state == LT2_BAKE_NONE)
+		return;
+	if (bake.glows_made != bake.made)
+	{
+		bake.glows_made = bake.made;
+		bake.glows_measured = 0;
+		bake.glow_serial = 0;
+		bake.glow_ratio = 0.0f;
+		bake.glow_count = xgpu_vulkan_rt_store_glows(glow_list, LT2_BAKE_GLOWS_MOST);
+		if (bake.glow_count > LT2_BAKE_GLOWS_MOST)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 glows: %d self-illuminated triangles, room for %d "
+				"(LT2_BAKE_GLOWS_MOST): the last %d in the structure's order give no light and no ratio",
+				bake.glow_count, LT2_BAKE_GLOWS_MOST, bake.glow_count - LT2_BAKE_GLOWS_MOST);
+			bake.glow_count = LT2_BAKE_GLOWS_MOST;
+		}
+		bake.glow_senv = bake.glow_count;
+		/* (then the structure's additive surfaces) */
+		bake.glow_still = xgpu_vulkan_rt_store_still_glows(glow_list + bake.glow_senv, glow_jobs,
+			LT2_BAKE_GLOWS_MOST - bake.glow_senv);
+		if (bake.glow_still > LT2_BAKE_GLOWS_MOST - bake.glow_senv)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 glows: %d additive triangles, room for %d (LT2_BAKE_GLOWS_MOST): "
+				"the rest give no light", bake.glow_still, LT2_BAKE_GLOWS_MOST - bake.glow_senv);
+			bake.glow_still = LT2_BAKE_GLOWS_MOST - bake.glow_senv;
+		}
+		bake.glow_count += bake.glow_still;
+		/* (none yet: the hit table's materials may not be in it in the
+		lattice's first frames, so looked for again, till the bake's set is
+		taken as whole) */
+		if (!bake.glow_count)
+		{
+			if (bake.waited < LT2_BAKE_DIFFER_SECONDS)
+				bake.glows_made = 0;
+			else
+			{
+				bake.glows_measured = 1;
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: the BSP has no self-illuminated or additive triangles");
+			}
+			return;
+		}
+		/* (the additive ones' draw reads their maps: measured once each is
+		found, or at most LT2_BAKE_DIFFER_SECONDS in) */
+		for (index = 0; index < bake.glow_still && bake.waited < LT2_BAKE_DIFFER_SECONDS; index++)
+			if (!xgpu_vulkan_rt_store_glow_maps_found(glow_jobs[index][2], glow_jobs[index][3]))
+			{
+				bake.glows_made = 0;
+				return;
+			}
+		/* (the lamps' shown radiance reads their lightmap: measured once its
+		pages are loaded, or at most LT2_BAKE_DIFFER_SECONDS in) */
+		{
+			uint32_t pages = 0, loaded = 0;
+
+			xgpu_vulkan_rt_store_lightmaps(&pages, &loaded);
+			if (loaded < pages && bake.waited < LT2_BAKE_DIFFER_SECONDS)
+			{
+				bake.glows_made = 0;
+				return;
+			}
+		}
+		if (!bake.glow_buffer)
+			bake.glow_buffer = xgpu_vulkan_buffer_create((1u + LT2_BAKE_GLOWS_MOST * 9u) * (uint32_t)sizeof(uint32_t));
+		if (!bake.glow_still_buffer)
+			bake.glow_still_buffer = xgpu_vulkan_buffer_create((1u + LT2_BAKE_GLOWS_MOST * 8u) *
+				(uint32_t)sizeof(uint32_t));
+		words = bake.glow_buffer ? (uint32_t *)xgpu_vulkan_buffer_contents(bake.glow_buffer) : NULL;
+		still_words = bake.glow_still_buffer ? (uint32_t *)xgpu_vulkan_buffer_contents(bake.glow_still_buffer) : NULL;
+		if (!words || !still_words)
+		{
+			bake.glows_measured = 1;
+			return;
+		}
+		words[0] = (uint32_t)bake.glow_senv;
+		for (index = 0; index < bake.glow_senv; index++)
+			memcpy(&words[1 + index], &glow_list[index][3], sizeof(uint32_t));
+		still_words[0] = (uint32_t)bake.glow_still;
+		for (index = 0; index < bake.glow_still; index++)
+			memcpy(&still_words[1 + index * 4], glow_jobs[index], sizeof(glow_jobs[index]));
+		dispatched = 1;
+		if (bake.glow_senv)
+		{
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.glow_buffer);
+			dispatched = lt2_bake_run(frame, "lt2_glow_measure.comp", 0u, (uint32_t)bake.glow_senv, 0u, 0u,
+				LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2));
+		}
+		if (dispatched && bake.glow_still)
+		{
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.glow_still_buffer);
+			dispatched = lt2_bake_run(frame, "lt2_bake_glow_draw.comp", 0u, (uint32_t)bake.glow_still, 0u, 0u,
+				LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2));
+		}
+		if (dispatched)
+		{
+			bake.glow_serial = xgpu_vulkan_serial();
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: %d self-illuminated and %d additive triangles measured",
+				bake.glow_senv, bake.glow_still);
+		}
+		else
+		{
+			static int said;
+
+			if (!said++)
+				host_logf(HOST_LOG_WARN, "vulkan: lt2 glows: their measure not dispatched (%d triangles)",
+					bake.glow_count);
+			bake.glows_made = 0;
+		}
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
+		return;
+	}
+	if (bake.glows_measured || !bake.glow_serial || bake.glow_serial > xgpu_vulkan_completed())
+		return;
+	read = (const uint32_t *)xgpu_vulkan_buffer_contents(bake.glow_buffer);
+	still_read = (const uint32_t *)xgpu_vulkan_buffer_contents(bake.glow_still_buffer);
+	if (!read || !still_read)
+		return;
+	for (index = 0; index < bake.glow_senv; index++)
+		memcpy(glow_drawn[index], &read[1 + bake.glow_senv + index * 8], sizeof(glow_drawn[index]));
+	/* (an additive one's: its glow's emission, its area, the same as shown,
+	and whether its glow ran) */
+	for (index = 0; index < bake.glow_still; index++)
+	{
+		float *drawn = glow_drawn[bake.glow_senv + index];
+
+		memcpy(drawn, &still_read[1 + bake.glow_still * 4 + index * 4], sizeof(float) * 3);
+		drawn[3] = glow_list[bake.glow_senv + index][7];
+		memcpy(drawn + 4, drawn, sizeof(float) * 3);
+		memcpy(&drawn[7], &still_read[1 + bake.glow_still * 4 + index * 4 + 3], sizeof(float));
+	}
+	/* (each lamp shader's ratio: its radiance's luminance over its drawn
+	luminance, area weighted over its triangles; the median of the
+	shaders') */
+	{
+		static uint32_t shader_of[LT2_BAKE_GLOWS_MOST];
+		static float tool_sum[LT2_BAKE_GLOWS_MOST], drawn_sum[LT2_BAKE_GLOWS_MOST], ratios[LT2_BAKE_GLOWS_MOST];
+		int shaders = 0, k, m, glows = 0;
+		float glow_area = 0.0f;
+
+		for (index = 0; index < bake.glow_count; index++)
+		{
+			uint32_t material;
+			/* (a lamp's drawn radiance what it shows, its lightmap texel's
+			light in: most of a lamp's brightness on screen is the light
+			the tool gave its own surface; a glow's, its emission) */
+			float area = glow_drawn[index][3], drawn = lt2_bake_luminance(glow_drawn[index] + 4);
+
+			if (!(glow_list[index][15] > 0.0f))
+			{
+				glows++;
+				glow_area += area > 0.0f ? area : 0.0f;
+				continue;
+			}
+			/* (a lamp whose lightmap could not be read shows less than it does:
+			left out) */
+			if (!(area > 0.0f) || !(drawn > 0.0f) || !(glow_drawn[index][7] >= 0.5f))
+				continue;
+			memcpy(&material, &glow_list[index][11], sizeof(material));
+			for (k = 0; k < shaders && shader_of[k] != material; k++)
+				;
+			if (k == shaders)
+			{
+				shader_of[shaders] = material;
+				tool_sum[shaders] = drawn_sum[shaders] = 0.0f;
+				shaders++;
+			}
+			tool_sum[k] += lt2_bake_luminance(glow_list[index] + 12) * area;
+			drawn_sum[k] += drawn * area;
+		}
+		for (k = 0; k < shaders; k++)
+		{
+			float r = tool_sum[k] / drawn_sum[k];
+
+			for (m = k; m > 0 && ratios[m - 1] > r; m--)
+				ratios[m] = ratios[m - 1];
+			ratios[m] = r;
+		}
+		bake.glow_ratio = shaders ? (shaders % 2 ? ratios[shaders / 2] :
+			0.5f * (ratios[shaders / 2 - 1] + ratios[shaders / 2])) : 0.0f;
+		bake.glow_ratio = isfinite(bake.glow_ratio) && bake.glow_ratio > 0.0f ? bake.glow_ratio : 0.0f;
+		for (k = 0; k < shaders; k++)
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: lamp %s: its radiance x area %.3g over its drawn x area %.3g, "
+				"x%.3g", xgpu_vulkan_lt2_material_name(shader_of[k]), (double)tool_sum[k], (double)drawn_sum[k],
+				(double)(tool_sum[k] / drawn_sum[k]));
+		{
+			/* (the glows' shaders: their drawn radiance (area-weighted) and area) */
+			static uint32_t glow_shader[LT2_BAKE_GLOWS_MOST];
+			static float glow_drawn_area[LT2_BAKE_GLOWS_MOST], glow_shader_area[LT2_BAKE_GLOWS_MOST];
+			int glow_shaders = 0;
+
+			for (index = 0; index < bake.glow_count; index++)
+			{
+				uint32_t material;
+				float area = glow_drawn[index][3];
+
+				if (glow_list[index][15] > 0.0f || !(area > 0.0f))
+					continue;
+				memcpy(&material, &glow_list[index][11], sizeof(material));
+				for (k = 0; k < glow_shaders && glow_shader[k] != material; k++)
+					;
+				if (k == glow_shaders)
+				{
+					glow_shader[glow_shaders] = material;
+					glow_drawn_area[glow_shaders] = glow_shader_area[glow_shaders] = 0.0f;
+					glow_shaders++;
+				}
+				glow_drawn_area[k] += lt2_bake_luminance(glow_drawn[index]) * area;
+				glow_shader_area[k] += area;
+			}
+			for (k = 0; k < glow_shaders; k++)
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: glow %s: drawn %.3g over %.1f wu^2",
+					xgpu_vulkan_lt2_material_name(glow_shader[k]), (double)(glow_drawn_area[k] / glow_shader_area[k]),
+					(double)glow_shader_area[k]);
+		}
+		if (shaders)
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: the BSP's lamp ratio x%.3g (the median of %d lamp shaders' "
+				"radiance over their drawn radiance, x%.3g to x%.3g; for reference: every glow is lit at its drawn "
+				"radiance x%.3g); %d triangles with no lamp's light (%.1f wu^2) (the Remaster's, %s: "
+				"HALO_LT2_REMASTER)", (double)bake.glow_ratio, shaders, (double)ratios[0], (double)ratios[shaders - 1],
+				(double)bake.glow_emission, glows, (double)glow_area, bake.remaster ? "on" : "off");
+		else
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: no self-illuminated lamp in the BSP to take a ratio from; its %d "
+				"triangles with no lamp's light lit at their drawn radiance x%.3g", glows,
+				(double)bake.glow_emission);
+	}
+	bake.glows_measured = 1;
+	/* (the lamps made again with them, at the next look) */
+	bake.inputs = 0;
+}
+
+/* each glow's light and whether it is lit (lt2_bake_glows): its drawn
+radiance x LT2_BAKE_GLOW_EMISSION x its material's glow_light x emission_scale, lit
+where that is more than its lamp's light (luminance). By kind:
+- a self-illuminated environment surface (panels, strips, screens): its
+  own lamp's light (the tool's: power x colour / pi, 0 none);
+- an additive surface with a file lamp (radiosity power: a light card,
+  b40's energy column): that lamp's (lt_emitters.c's lifted copy of the
+  same triangle, its middle within LT2_BAKE_GLOW_MATCH facing the same
+  way), which is then outshone (left out of the lamps);
+- an additive surface with none (no power: haze, smoke and "fake light"
+  cards, energy shafts): none by rule; only where materials.toml sets its
+  emission_scale (authored, with a reason).
+With the Remaster's terms off, or the glows not yet measured, none */
+struct lt2_bake_middle
+{
+	float x;
+	int index;
+};
+
+static int lt2_bake_middle_order(const void *a, const void *b)
+{
+	const struct lt2_bake_middle *p = a, *q = b;
+
+	return p->x < q->x ? -1 : p->x > q->x ? 1 : p->index - q->index;
+}
+
+static void lt2_bake_glows_decide(const struct xgpu_vulkan_lt_emitter *emitters, int count)
+{
+	static struct lt2_bake_middle *order;
+	static float (*middle)[3], (*facing)[3];
+	int index, lit = 0, outshone_lamps = 0, outshone_files = 0, k;
+	double power = 0.0, taken = 0.0;
+
+	memset(glow_lit, 0, sizeof(glow_lit));
+	count = emitters && count > 0 ? count : 0;
+	/* (room for every triangle of the set) */
+	if (count > emitter_room)
+	{
+		int room = emitter_room ? emitter_room : 1024;
+		unsigned char *outshone;
+		struct lt2_bake_middle *orders;
+		float (*middles)[3], (*facings)[3];
+
+		while (room < count)
+			room *= 2;
+		outshone = realloc(emitter_outshone, (size_t)room);
+		if (outshone)
+			emitter_outshone = outshone;
+		orders = realloc(order, sizeof(*orders) * (size_t)room);
+		if (orders)
+			order = orders;
+		middles = realloc(middle, sizeof(*middles) * (size_t)room);
+		if (middles)
+			middle = middles;
+		facings = realloc(facing, sizeof(*facings) * (size_t)room);
+		if (facings)
+			facing = facings;
+		if (outshone && orders && middles && facings)
+			emitter_room = room;
+	}
+	if (emitter_outshone)
+		memset(emitter_outshone, 0, (size_t)emitter_room);
+	if (!bake.remaster || !bake.glows_measured)
+		return;
+	if (count > emitter_room)
+		count = emitter_room;
+	for (index = 0; index < count; index++)
+	{
+		const float *c = emitters[index].corners;
+		float e1[3], e2[3];
+
+		for (k = 0; k < 3; k++)
+		{
+			middle[index][k] = (c[k] + c[3 + k] + c[6 + k]) / 3.0f;
+			e1[k] = c[3 + k] - c[k];
+			e2[k] = c[6 + k] - c[k];
+		}
+		facing[index][0] = e1[1] * e2[2] - e1[2] * e2[1];
+		facing[index][1] = e1[2] * e2[0] - e1[0] * e2[2];
+		facing[index][2] = e1[0] * e2[1] - e1[1] * e2[0];
+		order[index].x = middle[index][0];
+		order[index].index = index;
+	}
+	qsort(order, (size_t)count, sizeof(order[0]), lt2_bake_middle_order);
+	for (index = 0; index < bake.glow_count; index++)
+	{
+		const float *g = glow_list[index];
+		uint32_t material;
+		float scale, light, lamp = 0.0f;
+		int match = -1;
+
+		memcpy(&material, &g[11], sizeof(material));
+		scale = bake.glow_emission * xgpu_vulkan_lt2_material_glow_light(material) *
+			xgpu_vulkan_lt2_material_emission_scale(material);
+		for (k = 0; k < 3; k++)
+			glow_light[index][k] = glow_drawn[index][k] > 0.0f && isfinite(glow_drawn[index][k]) ?
+				glow_drawn[index][k] * scale : 0.0f;
+		light = lt2_bake_luminance(glow_light[index]);
+		if (!(light > 0.0f) || !(g[7] > 0.0f))
+			continue;
+		if (index < bake.glow_senv)
+			lamp = g[15] > 0.0f ? lt2_bake_luminance(g + 12) : 0.0f;
+		else
+		{
+			/* (its file lamp: the nearest lifted copy, facing its way) */
+			float m[3], n[3], best = LT2_BAKE_GLOW_MATCH * LT2_BAKE_GLOW_MATCH;
+			int low = 0, high = count;
+
+			for (k = 0; k < 3; k++)
+				m[k] = g[k] + (g[4 + k] + g[8 + k]) / 3.0f;
+			n[0] = g[5] * g[10] - g[6] * g[9];
+			n[1] = g[6] * g[8] - g[4] * g[10];
+			n[2] = g[4] * g[9] - g[5] * g[8];
+			while (low < high)
+			{
+				int mid = (low + high) / 2;
+
+				if (order[mid].x < m[0] - LT2_BAKE_GLOW_MATCH)
+					low = mid + 1;
+				else
+					high = mid;
+			}
+			for (k = low; k < count && order[k].x <= m[0] + LT2_BAKE_GLOW_MATCH; k++)
+			{
+				int e = order[k].index, axis;
+				float d2 = 0.0f;
+
+				for (axis = 0; axis < 3; axis++)
+					d2 += (middle[e][axis] - m[axis]) * (middle[e][axis] - m[axis]);
+				if (d2 < best && facing[e][0] * n[0] + facing[e][1] * n[1] + facing[e][2] * n[2] > 0.0f)
+				{
+					best = d2;
+					match = e;
+				}
+			}
+			if (match >= 0)
+				lamp = lt2_bake_luminance(emitters[match].radiance);
+			/* (none: a surface with no radiosity power, which the level never
+			made a light (an energy shaft, a haze or smoke card, a "fake
+			light" cone): it emits only where materials.toml says it does) */
+			else if (!xgpu_vulkan_lt2_material_emission_set(material))
+				continue;
+		}
+		if (!(light > lamp))
+			continue;
+		/* (its colour its lamp's where it has one: the level's light colour
+		for the shader; what it draws is clamped at white where it is
+		brightest, and a bright pale blue light drawn is near white) */
+		if (lamp > 0.0f)
+		{
+			const float *colour = match >= 0 ? emitters[match].radiance : g + 12;
+
+			for (k = 0; k < 3; k++)
+				glow_light[index][k] = colour[k] * (light / lamp);
+		}
+		glow_lit[index] = 1;
+		glow_replaced[index] = lamp > 0.0f ? lamp / light : 0.0f;
+		lit++;
+		power += (double)light * g[7];
+		if (index < bake.glow_senv && g[15] > 0.0f)
+			outshone_lamps++;
+		if (match >= 0)
+		{
+			emitter_outshone[match] = 1;
+			outshone_files++;
+			taken += (double)lamp * g[7];
+		}
+	}
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: %d of %d self-lit triangles (%d self-illuminated, %d additive) lit at "
+		"their drawn radiance x%.3g, luminance x area %.4g; in the place of %d self-illuminated lamps' and %d file "
+		"lamps' (%.4g)", lit, bake.glow_count, bake.glow_senv, bake.glow_still, (double)bake.glow_emission, power,
+		outshone_lamps, outshone_files, taken);
+	{
+		/* (the lit glows' shaders that give the most light: each one's light x
+		area and its colour, the light's shares in red, green and blue) */
+		static uint32_t shader[LT2_BAKE_GLOWS_MOST];
+		static double sum[LT2_BAKE_GLOWS_MOST][7];
+		int shaders = 0, best, shown;
+
+		for (index = 0; index < bake.glow_count; index++)
+		{
+			uint32_t material;
+
+			if (!glow_lit[index])
+				continue;
+			memcpy(&material, &glow_list[index][11], sizeof(material));
+			for (k = 0; k < shaders && shader[k] != material; k++)
+				;
+			if (k == shaders)
+			{
+				shader[shaders] = material;
+				memset(sum[shaders], 0, sizeof(sum[shaders]));
+				shaders++;
+			}
+			for (best = 0; best < 3; best++)
+			{
+				sum[k][best] += (double)glow_light[index][best] * glow_list[index][7];
+				/* (its place: its triangles' middles weighted by their area) */
+				sum[k][3 + best] += (double)(glow_list[index][best] + (glow_list[index][4 + best] +
+					glow_list[index][8 + best]) / 3.0f) * glow_list[index][7];
+			}
+			sum[k][6] += glow_list[index][7];
+		}
+		for (shown = 0; shown < 8 && shown < shaders; shown++)
+		{
+			double most = -1.0, total;
+			uint32_t keep_shader;
+			double keep[7];
+
+			best = shown;
+			for (k = shown; k < shaders; k++)
+				if (0.2126 * sum[k][0] + 0.7152 * sum[k][1] + 0.0722 * sum[k][2] > most)
+				{
+					most = 0.2126 * sum[k][0] + 0.7152 * sum[k][1] + 0.0722 * sum[k][2];
+					best = k;
+				}
+			keep_shader = shader[shown];
+			memcpy(keep, sum[shown], sizeof(keep));
+			shader[shown] = shader[best];
+			memcpy(sum[shown], sum[best], sizeof(keep));
+			shader[best] = keep_shader;
+			memcpy(sum[best], keep, sizeof(keep));
+			total = sum[shown][0] + sum[shown][1] + sum[shown][2];
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: lit %s: luminance x area %.4g, colour %.2f %.2f %.2f, "
+				"area %.3g about %.1f %.1f %.1f", xgpu_vulkan_lt2_material_name(shader[shown]), most,
+				total > 0.0 ? sum[shown][0] / total : 0.0, total > 0.0 ? sum[shown][1] / total : 0.0,
+				total > 0.0 ? sum[shown][2] / total : 0.0, sum[shown][6], sum[shown][6] > 0.0 ? sum[shown][3] /
+				sum[shown][6] : 0.0, sum[shown][6] > 0.0 ? sum[shown][4] / sum[shown][6] : 0.0, sum[shown][6] > 0.0 ?
+				sum[shown][5] / sum[shown][6] : 0.0);
+		}
+	}
+}
+
+/* a glow's fixture: a flat light can light nothing in its own plane, so
+alone a glow on a wall leaves its wall dark around it, where a real fixture
+lights its wall through its housing and the air before it. Each lit glow
+also throws a share of its light back onto its mount: its triangle lifted
+off along its facing, turned to face back. (Every self-lit structure
+surface is mounted on the structure: a decal on its wall, or the wall
+itself.) */
+static void lt2_bake_glow_fixture(const float g[16], const float light[3])
+{
+	float c0[3], n[3], length, back[3];
+	int k;
+
+	if (!(bake.glow_back > 0.0f))
+		return;
+	n[0] = g[5] * g[10] - g[6] * g[9];
+	n[1] = g[6] * g[8] - g[4] * g[10];
+	n[2] = g[4] * g[9] - g[5] * g[8];
+	length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+	if (!(length > 0.0f))
+		return;
+	for (k = 0; k < 3; k++)
+	{
+		c0[k] = g[k] + n[k] / length * bake.glow_lift;
+		back[k] = light[k] * bake.glow_back;
+	}
+	/* (its edges swapped: lit toward its mount; about the glow alone, lt/lt2_bake.glsl's LT2_BAKE_LAMP_FIXTURE) */
+	/* (its kind's word's high bits its lift, in LT2_BAKE_LAMP_LIFT_UNIT: the
+	glow's own plane that far behind it, which it never lights, lt/lt2_bake.glsl's) */
+	if (lt2_bake_triangle(c0, g + 8, g + 4, back))
+		lamp_words[LT2_BAKE_LAMPS_AT + (bake.lamp_count - 1u) * 16u + 3u] = LT2_BAKE_LAMP_FIXTURE |
+			(uint32_t)(bake.glow_lift / LT2_BAKE_LAMP_LIFT_UNIT + 0.5f) << LT2_BAKE_LAMP_KIND_BITS;
+}
+
+/* the still objects' glows: an object classed still whose glow does not
+change (xgpu_vulkan_rt.c's xgpu_vulkan_rt_store_object_glows: rigid
+scenery, sound scenery and light fixtures on nothing, with no animation, no
+device group, not named by the scripts, never seen to move) lights once, in
+the bake, its glowing triangles each one of its lamps at what it draws
+(measured on the GPU: its model materials' emission by
+lt/lt2_bake_object_glow.comp, its additive parts' draw by
+lt/lt2_bake_glow_draw.comp) times lane D's emission (LT2_BAKE_OBJECT_GLOW_
+EMISSION) and its material's emission_scale, with every bounce and the
+still world's shadows, at no cost a frame; lane D's 8 glows a frame are
+left for the rest (xgpu_vulkan_rt_store_object_glows_baked). Listed again
+where the list's hash changes (an object come, gone, demoted, or its glow
+seen to change: lane D's from then), measured, the lamps made again; once
+the bake is whole, it is baked again where a glow that came or went
+reached (its object's light's reach, LT2_LAMP_LEAST's rule: lt2_bake_
+changed's boxes). Said once a list */
+#define LT2_BAKE_OBJECT_GLOW_LEAST 1.0e-3f
+static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
+{
+	static uint32_t handles[LT2_BAKE_OBJECT_GLOW_OBJECTS];
+	static float boxes[LT2_BAKE_OBJECT_GLOW_OBJECTS][2][3], power[LT2_BAKE_OBJECT_GLOW_OBJECTS][4];
+	static float changed[LT2_BAKE_BOXES + 1][2][3];
+	static int kinds_of[LT2_BAKE_OBJECT_GLOW_OBJECTS];
+	int *kinds = object_glow_kinds;
+	uint64_t now[2];
+	int index, k, count[2] = { 0, 0 }, objects = 0, found = 0, a, b;
+
+	if (!bake.made || bake.state == LT2_BAKE_NONE)
+		return;
+	if (bake.object_glows_made != bake.made)
+	{
+		bake.object_glows_made = bake.made;
+		bake.object_glows_measured = 0;
+		bake.object_glow_serial = 0;
+		bake.object_glow_count = 0;
+		bake.object_glow_objects = 0;
+		bake.object_glows_hash[0] = bake.object_glows_hash[1] = 0;
+		xgpu_vulkan_rt_store_object_glows_baked(NULL, 0);
+	}
+	/* (a measure under way: read once the GPU is done with it) */
+	if (bake.object_glow_serial)
+	{
+		const uint32_t *read[2];
+
+		if (bake.object_glow_serial > 1u && bake.object_glow_serial > xgpu_vulkan_completed())
+			return;
+		bake.object_glow_serial = 0;
+		for (k = 0; k < 2; k++)
+			read[k] = bake.object_glow_buffers[k] ? (const uint32_t *)xgpu_vulkan_buffer_contents(
+				bake.object_glow_buffers[k]) : NULL;
+		for (index = 0; index < bake.object_glow_count; index++)
+		{
+			const uint32_t *words = read[kinds[index] >> 30];
+			uint32_t n = words ? words[0] : 0u, at = (uint32_t)kinds[index] & 0x3FFFFFFFu;
+
+			memset(object_glow_drawn[index], 0, sizeof(object_glow_drawn[index]));
+			if (words && at < n)
+				memcpy(object_glow_drawn[index], &words[1u + n * 4u + at * 4u], sizeof(object_glow_drawn[index]));
+			if (!isfinite(object_glow_drawn[index][0] + object_glow_drawn[index][1] + object_glow_drawn[index][2]))
+				memset(object_glow_drawn[index], 0, sizeof(object_glow_drawn[index]));
+		}
+		/* (each object's light: its power, its middle, its reach) */
+		for (index = 0; index < bake.object_glow_count; index++)
+		{
+			const float *one = object_glow_list[index];
+			uint32_t handle, word;
+			float lit, middle[3];
+			int axis;
+
+			memcpy(&handle, one + 15, sizeof(handle));
+			memcpy(&word, one + 14, sizeof(word));
+			lit = lt2_bake_luminance(object_glow_drawn[index]) * xgpu_vulkan_lt2_material_glow_light(word & 0xFFFFu) *
+				xgpu_vulkan_lt2_material_emission_scale(word & 0xFFFFu) * one[7] * ((word >> 31) ? 0.5f : 0.25f) /
+				3.14159265f;
+			if (!(lit > 0.0f) || !(object_glow_drawn[index][3] > 0.0f))
+				continue;
+			for (k = 0; k < objects && handles[k] != handle; k++)
+				;
+			if (k == objects)
+			{
+				if (objects == LT2_BAKE_OBJECT_GLOW_OBJECTS)
+					continue;
+				handles[objects] = handle;
+				kinds_of[objects] = 0;
+				memset(power[objects], 0, sizeof(power[objects]));
+				for (axis = 0; axis < 3; axis++)
+				{
+					boxes[objects][0][axis] = 1.0e30f;
+					boxes[objects][1][axis] = -1.0e30f;
+				}
+				objects++;
+			}
+			for (axis = 0; axis < 3; axis++)
+			{
+				middle[axis] = one[axis] + (one[4 + axis] + one[8 + axis]) / 3.0f;
+				boxes[k][0][axis] = fminf(boxes[k][0][axis], middle[axis]);
+				boxes[k][1][axis] = fmaxf(boxes[k][1][axis], middle[axis]);
+			}
+			power[k][0] += lit;
+			/* (its colour: what it draws, weighted by its triangles' area, for the log) */
+			for (axis = 0; axis < 3; axis++)
+				power[k][1 + axis] += object_glow_drawn[index][axis] * one[7];
+			kinds_of[k] |= 1 << (int)(((uint32_t)kinds[index]) >> 30);
+		}
+		for (k = 0; k < objects; k++)
+		{
+			float reach = sqrtf(power[k][0] / LT2_BAKE_OBJECT_GLOW_LEAST);
+			int axis;
+
+			for (axis = 0; axis < 3; axis++)
+			{
+				boxes[k][0][axis] -= reach;
+				boxes[k][1][axis] += reach;
+			}
+		}
+		/* (what came and went, by handle, against the last measure's:
+		baked again in its boxes, once a bake is whole) */
+		for (a = 0; a < bake.object_glow_objects; a++)
+		{
+			for (b = 0; b < objects && handles[b] != object_glow_handles[a]; b++)
+				;
+			if (b == objects && found <= LT2_BAKE_BOXES)
+				memcpy(changed[found], object_glow_boxes[a], sizeof(changed[0]));
+			found += b == objects;
+		}
+		for (b = 0; b < objects; b++)
+		{
+			for (a = 0; a < bake.object_glow_objects && object_glow_handles[a] != handles[b]; a++)
+				;
+			if (a == bake.object_glow_objects && found <= LT2_BAKE_BOXES)
+				memcpy(changed[found], boxes[b], sizeof(changed[0]));
+			found += a == bake.object_glow_objects;
+		}
+		if (found && bake.state == LT2_BAKE_WHOLE)
+			xgpu_vulkan_lt2_bake_changed((const float (*)[2][3])changed, found <= LT2_BAKE_BOXES ? found :
+				LT2_BAKE_BOXES + 1);
+		memcpy(object_glow_handles, handles, sizeof(handles[0]) * (size_t)objects);
+		memcpy(object_glow_boxes, boxes, sizeof(boxes[0]) * (size_t)objects);
+		bake.object_glow_objects = objects;
+		bake.object_glows_measured = 1;
+		xgpu_vulkan_rt_store_object_glows_baked(bake.remaster ? handles : NULL, bake.remaster ? objects : 0);
+		{
+			float strongest = 0.0f;
+
+			for (k = 0; k < objects; k++)
+				strongest = fmaxf(strongest, power[k][0]);
+			/* (each lit object, the first dozen: its power, colour, kind and place) */
+			for (k = 0; k < objects && k < 12; k++)
+			{
+				float sum = power[k][1] + power[k][2] + power[k][3];
+
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: a still object's glow: object %08x, %s, its power %.3g, "
+					"its colour %.3f %.3f %.3f (a share of the sum), at %.1f %.1f %.1f", handles[k],
+					kinds_of[k] == 3 ? "its model and additive parts" : kinds_of[k] == 2 ? "its additive parts" :
+					"its model", (double)power[k][0], sum > 0.0f ? (double)(power[k][1] / sum) : 0.0,
+					sum > 0.0f ? (double)(power[k][2] / sum) : 0.0, sum > 0.0f ? (double)(power[k][3] / sum) : 0.0,
+					(double)(boxes[k][0][0] + boxes[k][1][0]) * 0.5, (double)(boxes[k][0][1] + boxes[k][1][1]) * 0.5,
+					(double)(boxes[k][0][2] + boxes[k][1][2]) * 0.5);
+			}
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still objects' glows: %d objects lit (%d triangles), "
+				"the strongest's power %.3g (its reach %.1f); %d came or went", objects, bake.object_glow_count,
+				(double)strongest, sqrt((double)strongest / LT2_BAKE_OBJECT_GLOW_LEAST), found);
+		}
+		/* (the lamps made again with them, at the next look) */
+		bake.inputs = 0;
+		return;
+	}
+	/* (the list as it would be now: listed and measured again where it differs) */
+	if (xgpu_vulkan_rt_store_object_glows(NULL, 0, now) < 0 ||
+		(!memcmp(now, bake.object_glows_hash, sizeof(now)) && bake.object_glows_measured))
+		return;
+	/* (room for them all: the list, its measures and its jobs' buffers
+	grown to the count, no glow left out) */
+	found = xgpu_vulkan_rt_store_object_glows(NULL, 0, now);
+	if (found > object_glow_room)
+	{
+		float (*list)[16] = realloc(object_glow_list, sizeof(*list) * (size_t)found);
+		float (*drawn)[4] = list ? realloc(object_glow_drawn, sizeof(*drawn) * (size_t)found) : NULL;
+		int *jobs = drawn ? realloc(object_glow_kinds, sizeof(*jobs) * (size_t)found) : NULL;
+
+		if (list)
+			object_glow_list = list;
+		if (drawn)
+			object_glow_drawn = drawn;
+		if (jobs)
+			object_glow_kinds = jobs;
+		if (!jobs)
+		{
+			bake.object_glow_count = 0;
+			bake.object_glows_measured = 1;
+			return;
+		}
+		object_glow_room = found;
+		for (k = 0; k < 2; k++)
+		{
+			xgpu_vulkan_buffer_destroy(bake.object_glow_buffers[k]);
+			bake.object_glow_buffers[k] = xgpu_vulkan_buffer_create((1u + (uint32_t)found * 8u) *
+				(uint32_t)sizeof(uint32_t));
+		}
+		kinds = object_glow_kinds;
+	}
+	bake.object_glow_count = xgpu_vulkan_rt_store_object_glows(object_glow_list, object_glow_room, now);
+	if (bake.object_glow_count > object_glow_room)
+		bake.object_glow_count = object_glow_room;
+	found = 0;
+	/* (each one's maps found before it is measured: a map not yet looked
+	for reads as nothing, a50's shields' masks white; measured once they
+	are, or at most LT2_BAKE_DIFFER_SECONDS in) */
+	for (index = 0; index < bake.object_glow_count && bake.waited < LT2_BAKE_DIFFER_SECONDS; index++)
+	{
+		const float *one = object_glow_list[index];
+		uint32_t glows_at, word;
+
+		memcpy(&glows_at, one + 13, sizeof(glows_at));
+		memcpy(&word, one + 14, sizeof(word));
+		if (glows_at != 0xFFFFFFFFu ? !xgpu_vulkan_rt_store_glow_maps_found(glows_at, (word >> 16) & 0x7FFFu) :
+			!xgpu_vulkan_rt_store_material_maps_found(word & 0xFFFFu))
+		{
+			static uint32_t said;
+
+			if (said != bake.made)
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still objects' glows wait for their maps (the first: "
+					"%s, material %u, %.1f s in)", glows_at != 0xFFFFFFFFu ? "an additive part's" : "a model's",
+					word & 0xFFFFu, (double)bake.waited);
+			said = bake.made;
+			memset(bake.object_glows_hash, 0, sizeof(bake.object_glows_hash));
+			bake.object_glow_count = 0;
+			return;
+		}
+	}
+	memcpy(bake.object_glows_hash, now, sizeof(now));
+	if (!bake.object_glow_buffers[0] || !bake.object_glow_buffers[1])
+	{
+		bake.object_glow_count = 0;
+		bake.object_glows_measured = 1;
+		return;
+	}
+	{
+		uint32_t *words[2];
+
+		for (k = 0; k < 2; k++)
+			words[k] = (uint32_t *)xgpu_vulkan_buffer_contents(bake.object_glow_buffers[k]);
+		if (!words[0] || !words[1])
+		{
+			bake.object_glow_count = 0;
+			bake.object_glows_measured = 1;
+			return;
+		}
+		/* (each triangle a job of its kind's kernel: a model material's
+		(its mesh, triangle, built id, material), an additive part's (its
+		mesh, triangle, glows' first word and count)) */
+		for (index = 0; index < bake.object_glow_count; index++)
+		{
+			const float *one = object_glow_list[index];
+			uint32_t job[4], glows_at, word;
+			int kind;
+
+			memcpy(&job[0], one + 3, sizeof(uint32_t));
+			memcpy(&job[1], one + 11, sizeof(uint32_t));
+			memcpy(&glows_at, one + 13, sizeof(uint32_t));
+			memcpy(&word, one + 14, sizeof(uint32_t));
+			kind = glows_at != 0xFFFFFFFFu;
+			if (kind)
+			{
+				job[2] = glows_at;
+				job[3] = (word >> 16) & 0x7FFFu;
+			}
+			else
+			{
+				memcpy(&job[2], one + 12, sizeof(uint32_t));
+				job[3] = word & 0xFFFFu;
+			}
+			memcpy(&words[kind][1u + (uint32_t)count[kind] * 4u], job, sizeof(job));
+			kinds[index] = (kind << 30) | count[kind]++;
+		}
+		for (k = 0; k < 2; k++)
+			words[k][0] = (uint32_t)count[k];
+	}
+	for (k = 0; k < 2; k++)
+	{
+		if (!count[k])
+			continue;
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.object_glow_buffers[k]);
+		if (!lt2_bake_run(frame, k ? "lt2_bake_glow_draw.comp" : "lt2_bake_object_glow.comp", 0u, (uint32_t)count[k],
+			0u, 0u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 2)))
+		{
+			/* (not dispatched: listed again next frame) */
+			bake.object_glows_hash[0] = bake.object_glows_hash[1] = 0;
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
+			return;
+		}
+	}
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
+	/* (none dispatched: read at the next frame, with nothing) */
+	bake.object_glow_serial = count[0] || count[1] ? xgpu_vulkan_serial() : 1u;
+}
+
+/* the lamps' words made again from what they come from, their hash; then
+each glow marked (word 11, after the hash: lt/lt2_bake_power.comp's, which
+the bake does not read) */
 static void lt2_bake_lamps_make(void)
 {
 	const struct xgpu_vulkan_lt_emitter *emitters;
 	int count = 0, groups = 0, solved = 0, version = 0, index, lit_count;
+	uint32_t marks[3], lamp, glows_from;
+	uint64_t part[2];
 
+	memcpy(bake.parts_before, bake.parts, sizeof(bake.parts));
+	memcpy(bake.parts_hash_before, bake.parts_hash, sizeof(bake.parts_hash));
 	memset(lamp_words, 0, sizeof(uint32_t) * LT2_BAKE_LAMPS_AT);
 	bake.lamp_count = 0;
 	emitters = xgpu_vulkan_lt_emitters(&count, &groups, &solved, &version);
+	lt2_bake_glows_decide(emitters, count);
 	for (index = 0; emitters && index < count; index++)
 	{
 		const struct xgpu_vulkan_lt_emitter *emitter = &emitters[index];
 		float e1[3], e2[3];
 		int k;
+
+		/* (a structure glow outshines it: the glow's light in its place) */
+		if (index < emitter_room && emitter_outshone[index])
+			continue;
 
 		for (k = 0; k < 3; k++)
 		{
@@ -586,16 +1857,115 @@ static void lt2_bake_lamps_make(void)
 		}
 		(void)lt2_bake_triangle(emitter->corners, e1, e2, emitter->radiance);
 	}
-	lit_count = xgpu_vulkan_rt_store_emitters(self_lit, LT2_BAKE_SELF_LIT_MOST);
+	marks[0] = bake.lamp_count;
+	/* (the glows measured: the self-illuminated lamps no glow outshines,
+	at the tool's light, from the glows' list, which holds them) */
+	if (bake.remaster && bake.glows_measured)
+	{
+		for (index = 0; index < bake.glow_senv; index++)
+			if (glow_list[index][15] > 0.0f && !glow_lit[index])
+				(void)lt2_bake_triangle(glow_list[index], glow_list[index] + 4, glow_list[index] + 8,
+					glow_list[index] + 12);
+		lit_count = 0;
+	}
+	else
+	{
+		/* (every one: the room grown to the count and they are taken again) */
+		lit_count = xgpu_vulkan_rt_store_emitters(self_lit, self_lit ? self_lit_room : 0);
+		if (lit_count > self_lit_room)
+		{
+			int room = self_lit_room ? self_lit_room : LT2_BAKE_SELF_LIT_FIRST;
+			float (*grown)[16];
+
+			while (room < lit_count)
+				room *= 2;
+			grown = realloc(self_lit, sizeof(*grown) * (size_t)room);
+			if (grown)
+			{
+				self_lit = grown;
+				self_lit_room = room;
+			}
+			lit_count = self_lit ? xgpu_vulkan_rt_store_emitters(self_lit, self_lit_room) : 0;
+			if (lit_count > self_lit_room)
+				lit_count = self_lit_room;
+		}
+	}
 	for (index = 0; index < lit_count; index++)
 		(void)lt2_bake_triangle(self_lit[index], self_lit[index] + 4, self_lit[index] + 8, self_lit[index] + 12);
+	/* (the glows, lit at their drawn radiance times the BSP's lamp ratio
+	and their material's emission_scale: lt2_bake_glows; none with the
+	Remaster's terms off, so that its bake holds no light of theirs, their
+	bounce neither) */
+	glows_from = bake.lamp_count;
+	memset(lamp_replaced, 0, sizeof(lamp_replaced));
+	for (index = 0; bake.remaster && bake.glows_measured && index < bake.glow_count; index++)
+		if (glow_lit[index])
+		{
+			if (lt2_bake_triangle(glow_list[index], glow_list[index] + 4, glow_list[index] + 8, glow_light[index]))
+				lamp_replaced[bake.lamp_count - 1u - glows_from] = glow_replaced[index];
+			lt2_bake_glow_fixture(glow_list[index], glow_light[index]);
+		}
+	/* (the still objects' glows, lit at what they draw times lane D's
+	emission and their material's emission_scale: lt2_bake_object_glows; a
+	two-sided or additive part both ways. With the glows apart from the
+	anchor, as the structure's: none with the Remaster's terms off) */
+	for (index = 0; bake.remaster && bake.object_glows_measured && index < bake.object_glow_count; index++)
+	{
+		const float *one = object_glow_list[index];
+		uint32_t word;
+		float radiance[3], scale;
+		int channel;
+
+		if (!(object_glow_drawn[index][3] > 0.0f))
+			continue;
+		memcpy(&word, one + 14, sizeof(word));
+		scale = xgpu_vulkan_lt2_material_glow_light(word & 0xFFFFu) * xgpu_vulkan_lt2_material_emission_scale(word & 0xFFFFu);
+		for (channel = 0; channel < 3; channel++)
+			radiance[channel] = object_glow_drawn[index][channel] * scale;
+		(void)lt2_bake_triangle(one, one + 4, one + 8, radiance);
+		if (word >> 31)
+		{
+			float c1[3];
+
+			for (channel = 0; channel < 3; channel++)
+				c1[channel] = one[channel];
+			(void)lt2_bake_triangle(c1, one + 8, one + 4, radiance);
+		}
+	}
+	marks[1] = bake.lamp_count;
 	lt2_bake_still_lights();
+	marks[2] = bake.lamp_count;
 	lt2_bake_list_suns();
+	bake.parts[0] = marks[0];
+	bake.parts[1] = (uint32_t)version;
+	bake.parts[2] = marks[1] - marks[0];
+	bake.parts[3] = marks[2] - marks[1];
+	bake.parts[4] = lamp_words[1] + lamp_words[3];
+	lt2_bake_hash_start(part);
+	lt2_bake_hash(part, lamp_words + LT2_BAKE_LAMPS_AT, sizeof(uint32_t) * 16u * marks[0]);
+	bake.parts_hash[0] = part[0];
+	lt2_bake_hash_start(part);
+	lt2_bake_hash(part, lamp_words + LT2_BAKE_LAMPS_AT + 16u * marks[0], sizeof(uint32_t) * 16u * (marks[1] - marks[0]));
+	bake.parts_hash[1] = part[0];
+	lt2_bake_hash_start(part);
+	lt2_bake_hash(part, lamp_words + LT2_BAKE_LAMPS_AT + 16u * marks[1], sizeof(uint32_t) * 16u * (marks[2] - marks[1]));
+	bake.parts_hash[2] = part[0];
+	lt2_bake_hash_start(part);
+	lt2_bake_hash(part, lamp_words, sizeof(uint32_t) * LT2_BAKE_LAMPS_AT);
+	bake.parts_hash[3] = part[0];
 	lamp_words[0] = bake.lamp_count;
 	lt2_bake_alias();
 	bake.lamp_used = LT2_BAKE_LAMPS_AT + bake.lamp_count * 18u;
 	lt2_bake_hash_start(bake.lights);
 	lt2_bake_hash(bake.lights, lamp_words, sizeof(uint32_t) * bake.lamp_used);
+	/* (word 11 1 plus the share of its light the lightmap holds: a fixture's none) */
+	for (lamp = glows_from; lamp < marks[1]; lamp++)
+	{
+		float mark = 1.0f + (lamp - glows_from < sizeof(lamp_replaced) / sizeof(lamp_replaced[0]) ?
+			lamp_replaced[lamp - glows_from] : 0.0f);
+
+		memcpy(&lamp_words[LT2_BAKE_LAMPS_AT + lamp * 16u + 11u], &mark, sizeof(mark));
+	}
 	bake.lamps_uploaded = 0;
 }
 
@@ -615,8 +1985,7 @@ static uint64_t lt2_bake_inputs(void)
 	lt2_bake_hash(hash, &count, sizeof(count));
 	count = xgpu_vulkan_lt2_lights_still(&lights);
 	if (lights && count > 0)
-		lt2_bake_hash(hash, lights, sizeof(*lights) * (size_t)(count < LT2_BAKE_STILL_LIGHTS_MOST ? count :
-			LT2_BAKE_STILL_LIGHTS_MOST));
+		lt2_bake_hash(hash, lights, sizeof(*lights) * (size_t)count);
 	list = xgpu_vulkan_lt_lights(xgpu_vulkan_lt_lights_window(), &listed, NULL);
 	for (index = 0; list && index < listed; index++)
 	{
@@ -625,6 +1994,7 @@ static uint64_t lt2_bake_inputs(void)
 		lt2_bake_hash(hash, list[index].forward, sizeof(list[index].forward));
 		lt2_bake_hash(hash, list[index].power, sizeof(list[index].power));
 		lt2_bake_hash(hash, &list[index].angular_diameter, sizeof(float));
+		lt2_bake_hash(hash, &list[index].range, sizeof(float));
 		lt2_bake_hash(hash, &list[index].flags, sizeof(uint32_t));
 	}
 	return hash[0] ^ (hash[1] << 1);
@@ -634,7 +2004,8 @@ static uint64_t lt2_bake_inputs(void)
 
 /* the bake's own kernels */
 static const char *const lt2_bake_kernels[] = { "lt2_bake.comp", "lt2_bake_clear.comp", "lt2_bake_freeze.comp",
-	"lt2_bake_smooth.comp", "lt2_bake_pack.comp", "lt2_bake_unpack.comp" };
+	"lt2_bake_smooth.comp", "lt2_bake_stitch.comp", "lt2_bake_pack.comp", "lt2_bake_unpack.comp",
+	"lt2_bake_near.comp" };
 
 /* the bake's kernels' code into the key: each one's SPIR-V as built in, or
 the kernels' folder's file of it where one is there (HALO_LT_SHADER_DIR's,
@@ -748,8 +2119,7 @@ static float lt2_bake_half(uint16_t h)
 	return value;
 }
 
-/* the key of the bake of this lattice with these lights (and the key with
-the sky): the bake's version and settings, the structure, the lamps and
+/* the key of the bake of this lattice with these lights: the bake's version and settings, the structure, the lamps and
 suns, the kernels' code */
 static void lt2_bake_key(void)
 {
@@ -763,7 +2133,6 @@ static void lt2_bake_key(void)
 	lt2_bake_hash(bake.key, bake.geometry, sizeof(bake.geometry));
 	lt2_bake_hash(bake.key, bake.lights, sizeof(bake.lights));
 	lt2_bake_code(bake.key);
-	memcpy(bake.key_sky, bake.key, sizeof(bake.key));
 }
 
 /* the pack image's rows for count texels (two pixels each) */
@@ -894,39 +2263,196 @@ static uint32_t lt2_bake_set_now(struct lt2_bake_file_still *set)
 	return (uint32_t)count;
 }
 
-/* what of the still set differs from the one the bake shown was made with
-(file_set: a whole bake's at its start, a file's), both sorted by
-signature, baked again in its boxes */
-static void lt2_bake_differ(void)
+/* (the room within which a member of the scene's still set is the one of
+the bake's whose box is that far apart at most: LT2_BAKE_SAME_BOX) */
+#define LT2_BAKE_SAME_BOX (1.0f / 32.0f)
+
+static int lt2_bake_still_order(const void *a, const void *b)
 {
-	static struct lt2_bake_file_still now[LT2_BAKE_STILL_MOST];
-	static float boxes[LT2_BAKE_BOXES + 1][2][3];
-	uint32_t count = lt2_bake_set_now(now), a = 0, b = 0;
-	int found = 0;
+	uint64_t x = ((const struct lt2_bake_file_still *)a)->signature,
+		y = ((const struct lt2_bake_file_still *)b)->signature;
 
-	while (found <= LT2_BAKE_BOXES && (a < file_set_count || b < count))
+	return x < y ? -1 : x > y;
+}
+
+/* the members of the scene's still set (sorted by signature) that are the
+bake's own (file_set's) a float's width apart taken by its signatures: a
+member the bake's set lacks, and one of the bake's the scene lacks, of the
+same kind (a placed object's held or not, the signature's lowest bit) whose
+boxes are the same to LT2_BAKE_SAME_BOX, well under a lightmap texel. A
+signature hashes the transform's bits, and they are not the same from one
+load to the next: b40's BSP 3's three stacked placed objects were held a
+float's width apart at each load (their boxes the same to a thousandth), so
+the set read from the file differed from the scene's by them (three come,
+three held) at every load, a third of the BSP's texels baked again, and the
+file's set grew by three held at each. The count taken */
+static int lt2_bake_set_as_file(struct lt2_bake_file_still *now, uint32_t count)
+{
+	static uint32_t lone_now[LT2_BAKE_STILL_MOST], lone_file[LT2_BAKE_STILL_MOST];
+	uint32_t a = 0, b = 0, nows = 0, files = 0, i, j;
+	int taken = 0;
+
+	if (file_set_made != bake.made)
+		return 0;
+	while (a < file_set_count || b < count)
 	{
-		const struct lt2_bake_file_still *one;
-
 		if (b == count || (a < file_set_count && file_set[a].signature < now[b].signature))
-			one = &file_set[a++];
+			lone_file[files++] = a++;
 		else if (a == file_set_count || now[b].signature < file_set[a].signature)
-			one = &now[b++];
+			lone_now[nows++] = b++;
 		else
 		{
 			a++;
 			b++;
+		}
+	}
+	for (i = 0; i < nows; i++)
+	{
+		struct lt2_bake_file_still *one = &now[lone_now[i]];
+
+		for (j = 0; j < files; j++)
+		{
+			const struct lt2_bake_file_still *theirs = lone_file[j] < file_set_count ? &file_set[lone_file[j]] : NULL;
+			int corner, axis, near = theirs && !((theirs->signature ^ one->signature) & 1ull);
+
+			for (corner = 0; near && corner < 2; corner++)
+				for (axis = 0; axis < 3; axis++)
+					near = near && fabsf(theirs->box[corner][axis] - one->box[corner][axis]) <= LT2_BAKE_SAME_BOX;
+			if (!near)
+				continue;
+			one->signature = theirs->signature;
+			memcpy(one->box, theirs->box, sizeof(one->box));
+			/* (each of the bake's taken once) */
+			lone_file[j] = file_set_count;
+			taken++;
+			break;
+		}
+	}
+	if (taken)
+		qsort(now, count, sizeof(now[0]), lt2_bake_still_order);
+	return taken;
+}
+
+/* the scene's still set into set, with the placed objects the bake holds of
+the same lattice that are not there now (lt2_bake_against's, kept across a
+whole bake made again: a placed object is judged once a lattice, its going
+no bake to make, so a10's taken away as its play begins are not missed at
+its next load) */
+static uint32_t lt2_bake_set_held(struct lt2_bake_file_still *set)
+{
+	static struct lt2_bake_file_still now[LT2_BAKE_STILL_MOST];
+	uint32_t count = lt2_bake_set_now(now), a = 0, b = 0, made = 0;
+
+	if (file_set_made != bake.made)
+		file_set_count = 0;
+	(void)lt2_bake_set_as_file(now, count);
+	while ((a < file_set_count || b < count) && made < LT2_BAKE_STILL_MOST)
+	{
+		if (b == count || (a < file_set_count && file_set[a].signature < now[b].signature))
+		{
+			if (file_set[a].signature & 1ull)
+				set[made++] = file_set[a];
+			a++;
+		}
+		else
+		{
+			if (a < file_set_count && now[b].signature == file_set[a].signature)
+				a++;
+			set[made++] = now[b++];
+		}
+	}
+	return made;
+}
+
+/* what of the still set differs from what the bake shown holds (file_set:
+a whole bake's at its start, a file's, and the changes since), both sorted
+by signature, baked again in its boxes (bake_changed's), and file_set made
+the scene's: what came, and what went but a placed object's
+(xgpu_vulkan_rt.c's signature's lowest bit), which the bake keeps while
+it is not there, as rt_held keeps one that moved: a script's placed
+objects made some ticks after the loading screen let go (a10's at tick
+3), or taken away, are no bake to make again. The boxes' count; *held
+the placed ones kept */
+static int lt2_bake_against(int *held, int *came)
+{
+	static struct lt2_bake_file_still now[LT2_BAKE_STILL_MOST], kept[LT2_BAKE_STILL_MOST];
+	static float boxes[LT2_BAKE_BOXES + 1][2][3];
+	uint32_t count = lt2_bake_set_now(now), a = 0, b = 0, made = 0;
+	int found = 0, keeping = 0, coming = 0, taken = lt2_bake_set_as_file(now, count);
+	static int taken_said;
+
+	while (a < file_set_count || b < count)
+	{
+		const struct lt2_bake_file_still *one;
+
+		if (b == count || (a < file_set_count && file_set[a].signature < now[b].signature))
+		{
+			one = &file_set[a++];
+			/* (a placed object's, not there now: kept) */
+			if (one->signature & 1ull)
+			{
+				if (made < LT2_BAKE_STILL_MOST)
+					kept[made++] = *one;
+				keeping++;
+				continue;
+			}
+		}
+		else if (a == file_set_count || now[b].signature < file_set[a].signature)
+		{
+			one = &now[b++];
+			if (made < LT2_BAKE_STILL_MOST)
+				kept[made++] = *one;
+			coming++;
+		}
+		else
+		{
+			if (made < LT2_BAKE_STILL_MOST)
+				kept[made++] = now[b];
+			a++;
+			b++;
 			continue;
 		}
-		memcpy(boxes[found++], one->box, sizeof(one->box));
+		if (found <= LT2_BAKE_BOXES)
+			memcpy(boxes[found], one->box, sizeof(one->box));
+		found++;
 	}
+	if (taken && taken_said < 8)
+	{
+		taken_said++;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %d of the still set the bake's own, their boxes within %g of its",
+			taken, (double)LT2_BAKE_SAME_BOX);
+	}
+	memcpy(file_set, kept, sizeof(kept[0]) * made);
+	file_set_count = made;
+	file_set_made = bake.made;
+	if (held)
+		*held = keeping;
+	if (came)
+		*came = coming;
+	if (found)
+		xgpu_vulkan_lt2_bake_changed((const float (*)[2][3])boxes, found <= LT2_BAKE_BOXES ? found :
+			LT2_BAKE_BOXES + 1);
+	return found;
+}
+
+/* the still set compared with the bake's own once steady (lt2_bake_against),
+said where it differs */
+static void lt2_bake_differ(void)
+{
+	uint32_t had = file_set_count;
+	int held = 0, came = 0, found = lt2_bake_against(&held, &came);
+
 	bake.differ = 0;
 	if (!found)
+	{
+		if (held)
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still set as the bake's, %d placed objects of it not "
+				"there yet held", held);
 		return;
-	host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %s%d of the still set's %u differ%s from the bake's %u: baked again there",
-		found > LT2_BAKE_BOXES ? "more than " : "", found > LT2_BAKE_BOXES ? LT2_BAKE_BOXES : found, count,
-		found == 1 ? "s" : "", file_set_count);
-	xgpu_vulkan_lt2_bake_changed((const float (*)[2][3])boxes, found);
+	}
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: %d of the still set differ%s from the bake's %u (%d come, %d gone; "
+		"%d placed objects of it not there held): baked again there", found, found == 1 ? "s" : "", had, came,
+		found - came, held);
 }
 
 /* ---------- dispatching */
@@ -955,6 +2481,12 @@ static int lt2_bake_all(struct xgpu_vulkan_lt2_frame *frame, const char *kernel,
 		flags | (bake.list_mode ? LT2_BAKE_FROM_LIST : 0u), 0u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL));
 }
 
+/* the bake's work over every texel, whatever its list (extra: own.work's w) */
+static int lt2_bake_every(struct xgpu_vulkan_lt2_frame *frame, const char *kernel, uint32_t flags, uint32_t extra)
+{
+	return lt2_bake_run(frame, kernel, 0u, bake.count, flags, extra, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL));
+}
+
 /* ---------- the bake's steps */
 
 /* a bake to start at the frame's draw (all the texels, or the list's).
@@ -969,17 +2501,19 @@ static void lt2_bake_start(int list_mode)
 	bake.pass = bake.next = 0;
 	bake.frozen = 0;
 	bake.end_step = 0;
-	bake.sky_waited = 0.0f;
 	bake.save_pending = 0;
-	bake.seed = bake.shown;
+	/* (with a bake shown held apart, from nothing: what the texels held is
+	not shown, and the bake is the same whatever came before it) */
+	bake.seed = bake.shown && !bake.shown_held;
 	bake.said_baking = 0;
 	/* (a whole bake: the still set it begins with, what its file keeps and
 	what the scene's is compared with once steady, lt2_bake_differ) */
 	if (!list_mode)
 	{
-		baked_set_count = lt2_bake_set_now(baked_set);
+		baked_set_count = lt2_bake_set_held(baked_set);
 		memcpy(file_set, baked_set, sizeof(baked_set[0]) * baked_set_count);
 		file_set_count = baked_set_count;
+		file_set_made = bake.made;
 		bake.differ = 1;
 	}
 }
@@ -994,23 +2528,55 @@ static void lt2_bake_empty(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	else
 		xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_STILL, 0u, bake.count * LT2_BAKE_TEXEL_BYTES, 0u);
+	/* (the audit's halves emptied for a whole bake) */
+	if (bake.audit_at && !bake.list_mode)
+	{
+		struct timespec now;
+
+		xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_STILL, bake.audit_at * 4u, bake.count * 16u, 0u);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		bake.audit_begun = (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
+	}
 	bake.seed = 0;
 	bake.state = LT2_BAKE_BAKING;
 }
 
 /* a whole bake begun with the lights as they are (a new lattice's at its
-first frame, or again: other lights, another sky): its key, made without
-the sky where its map is not whole now (again with it once it is), its
-file read beside it where there is one (the bake shown till it is) */
-static void lt2_bake_full(struct xgpu_vulkan_lt2_frame *frame)
+first frame, or again: other lights): its key, its file read beside it
+where there is one (the bake shown till it is) */
+static void lt2_bake_full(void)
 {
 	lt2_bake_key();
-	bake.skyless = !frame->common->sky[0];
-	if (bake.skyless)
-		bake.key[0] ^= LT2_BAKE_SKYLESS;
 	lt2_bake_read_stop();
 	if (lt2_bake_open())
 		bake.loading = 1;
+	bake.boxes_count = bake.boxes_all = 0;
+	lt2_bake_start(0);
+}
+
+/* a whole bake made again for what changed since the bake shown
+(lt2_bake_boxes): its key the lights it bakes, and its file read where
+that key is not the bake shown's (lights first seen in play: d20's BSP 3's
+that a script takes away). Under the bake shown's own key the file is
+that bake, or one whose still set differs from the scene's, which is what
+asked for this bake: read again, it was shown in place of it and differed
+again, a whole bake asked for and the file read at each frame (b40's BSP
+3 at its second load, its set 3 placed objects apart, the boxes over a
+third of its texels: 500 times a run, the bake in flux). It is made, and
+written under that key with its own set (baked_set), which the next load
+reads and agrees with */
+static void lt2_bake_again(void)
+{
+	uint64_t shown[2];
+
+	memcpy(shown, bake.key, sizeof(shown));
+	lt2_bake_key();
+	if (memcmp(shown, bake.key, sizeof(shown)))
+	{
+		lt2_bake_full();
+		return;
+	}
+	lt2_bake_read_stop();
 	bake.boxes_count = bake.boxes_all = 0;
 	lt2_bake_start(0);
 }
@@ -1024,10 +2590,16 @@ static void lt2_bake_boxes(void)
 
 	if (!bake.boxes_count && !bake.boxes_all)
 		return;
+	/* (a whole bake again, as a new lattice's: its key the lights it bakes,
+	its file read where there is one. It was the key of the lights the bake
+	began with, so a set changed in play wrote its bake under the load's
+	key, and the next load read it as the load's; and a change that comes
+	at each play (d20's BSP 3's lights a script takes away as its play
+	begins) is now read from its file the next time, not baked again) */
 	if (bake.boxes_all)
 	{
 		bake.boxes_all = bake.boxes_count = 0;
-		lt2_bake_start(0);
+		lt2_bake_again();
 		return;
 	}
 	list = malloc(sizeof(uint32_t) * bake.count);
@@ -1039,7 +2611,7 @@ static void lt2_bake_boxes(void)
 	if (found > bake.count / 3u)
 	{
 		free(list);
-		lt2_bake_start(0);
+		lt2_bake_again();
 		return;
 	}
 	if (found)
@@ -1126,6 +2698,71 @@ static int lt2_bake_writer_free(void)
 /* the whole bake packed and read back without waiting for the GPU, then
 written to its file on a thread of its own (or, where no readback can be
 had, read back waiting for the GPU and written now) */
+/* the bake audit (HALO_LT2_AUDIT, tools/lt2_audit.py): a whole bake's
+summary written into the folder, beside the structure's mesh and the
+lamps (xgpu_vulkan_rt_store_dump) and its numbers: bsp-<n>.audit, its
+"LT2AUD01", texels and triangles, then each texel's two words' quads of
+lt/lt2_bake_audit.comp; bsp-<n>-<triangles>.bin; bsp-<n>.json. The game
+is the same with it unset; set, the bake keeps its halves and the frame
+the summary is made in waits for it (a debug run's) */
+static void lt2_bake_audit_dump(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct xgpu_vulkan_image *pack;
+	uint32_t *words = NULL, header[4], height = lt2_bake_pack_height(bake.count);
+	char path[700];
+	struct timespec now;
+	double seconds;
+	FILE *file;
+
+	bake.audit_pending = 0;
+	pack = xgpu_vulkan_lt2_image(NULL, XGPU_VULKAN_FORMAT_RGBA32_UINT, LT2_BAKE_PACK_WIDTH, height);
+	if (!pack)
+		return;
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_STILL, pack);
+	if (lt2_bake_run(frame, "lt2_bake_audit.comp", 0u, bake.count, bake.audit_at, LT2_BAKE_PACK_WIDTH,
+		LT2_IMAGE_OWN_STILL) && xgpu_vulkan_read_words(pack, 0, &words) > 0 && words)
+	{
+		snprintf(path, sizeof(path), "%s/bsp-%d.audit", bake.audit_dir, bake.audit_count);
+		file = fopen(path, "wb");
+		if (file)
+		{
+			memcpy(header, "LT2AUD01", 8);
+			header[2] = bake.count;
+			header[3] = bake.triangles;
+			fwrite(header, 4, 4, file);
+			fwrite(words, 32, bake.count, file);
+			fclose(file);
+		}
+		snprintf(path, sizeof(path), "%s/bsp-%d", bake.audit_dir, bake.audit_count);
+		(void)xgpu_vulkan_rt_store_dump(path, lamp_words, bake.lamp_used);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		seconds = (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
+		snprintf(path, sizeof(path), "%s/bsp-%d.json", bake.audit_dir, bake.audit_count);
+		file = fopen(path, "w");
+		if (file)
+		{
+			fprintf(file, "{\"mesh\": %u, \"triangles\": %u, \"texels\": %u, \"samples\": %u, \"geometry\": "
+				"\"%016llx\", \"lamps\": %u, \"emitters\": %u, \"self_lit\": %u, \"still_lights\": %u, "
+				"\"suns_and_sky\": %u, \"glows\": %d, \"ms_per_million\": %.4f, \"gpu_seconds\": %.3f, "
+				"\"seconds_lattice_to_whole\": %.2f, \"seconds_bake\": %.2f, \"texels_buffer_bytes\": %llu, "
+				"\"lamps_buffer_bytes\": %llu, \"lattice_room\": %u, \"near_room\": %u}\n", bake.mesh,
+				bake.triangles, bake.count, bake.samples, (unsigned long long)bake.geometry[0], bake.lamp_count,
+				bake.parts[0], bake.parts[2], bake.parts[3], bake.parts[4], bake.glow_count, bake.ms_per_million,
+				bake.ms_per_million * (double)bake.count * (double)bake.samples * 1.0e-9, seconds - bake.audit_lattice,
+				seconds - bake.audit_begun, (unsigned long long)(bake.room + lt2_bake_alpha_texels(bake.room)) *
+				LT2_BAKE_TEXEL_BYTES + (unsigned long long)bake.room * 16u, (unsigned long long)(LT2_BAKE_LAMP_WORDS +
+				bake.near_room * LT2_BAKE_NEAR) * 4u, bake.room, bake.near_room);
+			fclose(file);
+		}
+		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: audit %d written (%u texels, %u triangles)", bake.audit_count,
+			bake.count, bake.triangles);
+		bake.audit_count++;
+	}
+	free(words);
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_STILL, NULL);
+	xgpu_vulkan_lt2_image_free(pack);
+}
+
 static void lt2_bake_save(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct xgpu_vulkan_image *pack;
@@ -1282,6 +2919,20 @@ static int lt2_bake_round_end(uint32_t pass)
 	return 0;
 }
 
+/* each structure triangle's near lamps made for the lamps and the lattice
+as they are, where they are not yet (lt/lt2_bake_near.comp), before any
+pass samples with them: FALSE not made (no pass this frame) */
+static int lt2_bake_near(struct xgpu_vulkan_lt2_frame *frame)
+{
+	if (bake.near_made == bake.near_wanted)
+		return 1;
+	if (bake.near_room < bake.triangles || !lt2_bake_run(frame, "lt2_bake_near.comp", 0u, bake.triangles, 0u, 0u,
+		LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 1)))
+		return 0;
+	bake.near_made = bake.near_wanted;
+	return 1;
+}
+
 /* this frame's slice of the bake: passes of one sample a texel, the
 rounds' freezes at their starts, the smoothing at the end */
 static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
@@ -1292,6 +2943,8 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 	uint64_t nanoseconds;
 	int measured;
 
+	if (!lt2_bake_near(frame))
+		return;
 	/* (the slice from the GPU time it may take: its least budget, more
 	where the frame (the backend's GPU time a frame, less the bake's own)
 	leaves room under the frame's time; at the measured rate, the first
@@ -1302,11 +2955,17 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 	if (measured && bake.gpu_nanoseconds && nanoseconds > bake.gpu_nanoseconds)
 		bake.frame_gpu_ms = (double)(nanoseconds - bake.gpu_nanoseconds) * 1.0e-6;
 	bake.gpu_nanoseconds = measured ? nanoseconds : 0;
-	if (bake.ms_per_million > 0.0)
+	if (bake.by_work)
+		bake.slice = xgpu_vulkan_lt2_bake_holding() ? (float)LT2_BAKE_HOLD_SLICE_MOST : (float)bake.slice_most;
+	else if (bake.ms_per_million > 0.0)
 	{
 		double own = bake.ms_per_million * bake.slice * 1.0e-6, room = bake.budget_ms;
 
-		if (bake.frame_gpu_ms > 0.0)
+		/* (the loading screen holding for it: its frames unseen, the
+		bake takes the hold's time) */
+		if (xgpu_vulkan_lt2_bake_holding())
+			room = bake.hold_ms;
+		else if (bake.frame_gpu_ms > 0.0)
 		{
 			double rest = bake.frame_gpu_ms - own, spare = (double)bake.frame_ms - rest;
 
@@ -1315,8 +2974,14 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 		}
 		bake.slice = (float)(room / bake.ms_per_million * 1.0e6);
 	}
-	bake.slice = bake.slice < (float)bake.slice_least ? (float)bake.slice_least :
-		bake.slice > (float)bake.slice_most ? (float)bake.slice_most : bake.slice;
+	/* (the most a frame: more while the loading screen holds, where a fast
+	GPU's slice of the hold's time is past a played frame's most) */
+	{
+		float most = xgpu_vulkan_lt2_bake_holding() ? (float)LT2_BAKE_HOLD_SLICE_MOST : (float)bake.slice_most;
+
+		bake.slice = bake.slice < (float)bake.slice_least ? (float)bake.slice_least : bake.slice > most ? most :
+			bake.slice;
+	}
 	budget = (uint32_t)bake.slice;
 	/* (a whole bake from nothing, nothing shown: its first pass in its first
 	frame, whatever it costs, so the still image has every texel at once:
@@ -1342,23 +3007,36 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 			if (bake.pass == bake.samples)
 			{
 				/* (the gather's means copied, then smoothed from the copy,
-				then the whole light frozen from it for a later bake of
-				boxes to read: each step once, the next frame on from the
-				one not done) */
+				then stitched, then the whole light frozen from it for a
+				later bake of boxes to read: each step once, the next frame
+				on from the one not done) */
 				if (bake.end_step == 0 && lt2_bake_all(frame, "lt2_bake_freeze.comp", LT2_BAKE_KEEP | LT2_BAKE_GATHER))
 					bake.end_step = 1;
 				if (bake.end_step == 1 && lt2_bake_all(frame, "lt2_bake_smooth.comp", 0u))
 					bake.end_step = 2;
-				if (bake.end_step == 2 && lt2_bake_all(frame, "lt2_bake_freeze.comp", LT2_BAKE_KEEP))
-					bake.end_step = 3;
-				if (bake.end_step != 3)
+				/* (then each layer stitched across the triangles' edges, its
+				means copied into layer 5 and stitched from the copy, over
+				every texel: a list's edges' neighbours are outside it; and
+				the whole light frozen again over every texel, layer 5 having
+				held the copies) */
+				while (bake.end_step >= 2 && bake.end_step < 2 + 2 * LT2_BAKE_STITCH_LAYERS &&
+					lt2_bake_every(frame, "lt2_bake_stitch.comp", 0u, (uint32_t)(bake.end_step - 2) / 2u |
+						((bake.end_step - 2) % 2 ? LT2_BAKE_STITCH_JOIN : 0u)))
+					bake.end_step++;
+				if (bake.end_step == 2 + 2 * LT2_BAKE_STITCH_LAYERS &&
+					lt2_bake_every(frame, "lt2_bake_freeze.comp", LT2_BAKE_KEEP, 0u))
+					bake.end_step++;
+				if (bake.end_step != 3 + 2 * LT2_BAKE_STITCH_LAYERS)
 					break;
 				bake.state = LT2_BAKE_WHOLE;
 				bake.serial++;
 				bake.save_pending = !bake.list_mode;
+				bake.audit_pending = bake.audit_at && !bake.list_mode;
 				bake.ready = 1;
 				bake.list_mode = 0;
-				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: whole");
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: whole (%u texels, %u samples each, %u lamps; %.3f ms of "
+					"GPU time a million texel samples, about %.1f s in all)", work, bake.samples, bake.lamp_count,
+					bake.ms_per_million, bake.ms_per_million * (double)work * (double)bake.samples * 1.0e-9);
 				break;
 			}
 			/* (the rounds: four freezes, each round twice the last, each
@@ -1372,7 +3050,8 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 			}
 		}
 		n = work - bake.next < budget ? work - bake.next : budget;
-		if (!lt2_bake_run(frame, "lt2_bake.comp", bake.next, n, bake.list_mode ? LT2_BAKE_FROM_LIST : 0u, 0u,
+		if (!lt2_bake_run(frame, "lt2_bake.comp", bake.next, n, bake.list_mode ? LT2_BAKE_FROM_LIST : 0u,
+			bake.list_mode ? 0u : bake.audit_at,
 			LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)))
 			break;
 		budget -= n;
@@ -1397,6 +3076,36 @@ static void lt2_bake_slice(struct xgpu_vulkan_lt2_frame *frame)
 
 /* ---------- the lane's entries */
 
+/* whether every input a whole bake reads is whole, so that it begins once,
+not begun again a frame or two in as the rest come (each restart the bake's
+work thrown away, and its file looked for under a key that is not the
+level's): the light list's, from the level as it starts (its first tick
+run, xgpu_vulkan_lt_level_started: a campaign level's scripts' start places
+and turns on lights, a50's one still light, which its first picture's list
+lacked: 68 lamps, then 69 a frame later, begun again); and lane D's still
+set, none of its still lights waiting for its gel's texture to come into
+the scene (xgpu_vulkan_lt2_lights_still_whole). The one place a bake's
+inputs are waited for: another input that comes a few frames after the
+lattice (the objects' glows' measure) joins here. (Not the lightmap pages
+the still image's anchor reads, which the bake does not: lt2_still.comp
+reads them as it draws.) Waited for at most LT2_BAKE_INPUTS_SECONDS of the
+lattice's frames */
+static int lt2_bake_inputs_whole(void)
+{
+	int whole = xgpu_vulkan_lt_level_started() && xgpu_vulkan_lt2_lights_still_whole();
+
+	if (whole || bake.waited < LT2_BAKE_INPUTS_SECONDS)
+		return whole;
+	if (!bake.inputs_said)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: its inputs not whole after %.0f s of the lattice's frames (%s): "
+			"begun without them", (double)LT2_BAKE_INPUTS_SECONDS, !xgpu_vulkan_lt_level_started() ?
+			"the level's first tick not run" : "a still light's gel not in the scene");
+		bake.inputs_said = 1;
+	}
+	return 1;
+}
+
 void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t *row = frame->common->lane[LT2_LANE_STILL], texels;
@@ -1407,6 +3116,23 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 	bake.present = 0;
 	bake.ready_shown = 0;
 	lt2_bake_settings();
+	/* (w's bit 1: the still light anchored to the lightmaps, lt/lt2_still.glsl's lt2_still_anchor_on) */
+	row[3] = bake.anchor_on ? 2u : 0u;
+	if (bake.anchor_on)
+	{
+		uint32_t pages, loaded;
+
+		xgpu_vulkan_rt_store_lightmaps(&pages, &loaded);
+		if (pages != bake.anchor_pages || loaded != bake.anchor_loaded)
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 still: %u of %u lightmap pages loaded for the anchor", loaded,
+				pages);
+			bake.anchor_pages = pages;
+			bake.anchor_loaded = loaded;
+		}
+	}
+	/* (the drawn sky's map, for lt2's lanes that see the sky as drawn: the
+	reflections, the air; the bake and lane G's probes read the sky tag's) */
 	if (sky)
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY, sky);
 	/* (no lattice this frame (no structure in its scene: a load's frames):
@@ -1422,26 +3148,39 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		xgpu_vulkan_lt2_buffer_free(bake.texels);
 		xgpu_vulkan_lt2_buffer_free(bake.list);
-		bake.texels = bake.list = NULL;
+		xgpu_vulkan_lt2_buffer_free(bake.texels_shown);
+		bake.texels = bake.list = bake.texels_shown = NULL;
+		bake.shown_held = 0;
 	}
 	if (!bake.texels)
 	{
 		uint32_t room = texels + texels / 4u < bake.texels_most ? texels + texels / 4u : bake.texels_most;
 
 		room = room > texels ? room : texels;
-		bake.texels = xgpu_vulkan_lt2_buffer(room * LT2_BAKE_TEXEL_BYTES);
+		/* (the audit's halves past the alpha's scratch, four words a texel) */
+		bake.audit_at = bake.audit_dir[0] ? (room + lt2_bake_alpha_texels(room)) * (LT2_BAKE_TEXEL_BYTES / 4u) : 0u;
+		bake.texels = xgpu_vulkan_lt2_buffer((room + lt2_bake_alpha_texels(room)) * LT2_BAKE_TEXEL_BYTES +
+			(bake.audit_at ? room * 16u : 0u));
 		bake.list = xgpu_vulkan_lt2_buffer(room * (uint32_t)sizeof(uint32_t));
+		bake.texels_bytes = (room + lt2_bake_alpha_texels(room)) * LT2_BAKE_TEXEL_BYTES;
+		bake.texels_shown = xgpu_vulkan_lt2_buffer(bake.texels_bytes);
+		bake.shown_held = 0;
 		bake.room = room;
 		/* (a buffer new: whatever bake was in the old one gone) */
 		bake.made = 0;
 	}
 	if (!bake.lamps)
-		bake.lamps = xgpu_vulkan_lt2_buffer(LT2_BAKE_LAMP_WORDS * (uint32_t)sizeof(uint32_t));
-	if (!bake.texels || !bake.lamps || !bake.list)
+	{
+		bake.lamps_bytes = LT2_BAKE_LAMP_WORDS * (uint32_t)sizeof(uint32_t);
+		bake.lamps = xgpu_vulkan_lt2_buffer(bake.lamps_bytes);
+		xgpu_vulkan_lt2_buffer_free(bake.lamps_shown);
+		bake.lamps_shown = xgpu_vulkan_lt2_buffer(bake.lamps_bytes);
+		bake.shown_held = 0;
+	}
+	if (!bake.texels || !bake.lamps || !bake.list || !bake.texels_shown || !bake.lamps_shown)
 		return;
-	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL, bake.texels);
-	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, bake.lamps);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 2, bake.list);
+	lt2_bake_bind(frame, 0);
 	/* (a new lattice: a new structure, or the same made again; its bake
 	from its cache or made) */
 	if (made != bake.made || texels != bake.count)
@@ -1450,42 +3189,77 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.made = made;
 		bake.count = texels;
 		bake.state = LT2_BAKE_WAITING;
+		bake.glows_measured = 0;
+		bake.object_glows_measured = 0;
 		bake.ready = 0;
 		bake.waited = bake.steady = 0.0f;
 		bake.inputs = 0;
 		bake.key[0] = bake.key[1] = 0;
 		bake.boxes_count = bake.boxes_all = 0;
-		bake.said_waiting = 0;
 		bake.differ = bake.shown = bake.seed = 0;
+		bake.shown_held = 0;
+		lt2_bake_bind(frame, 0);
+		bake.inputs_said = 0;
 		if (!xgpu_vulkan_rt_store_info(&bake.mesh, &bake.triangles, bake.geometry))
 		{
 			bake.state = LT2_BAKE_NONE;
 			return;
 		}
+		{
+			struct timespec now;
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			bake.audit_lattice = (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
+		}
+		bake.near_wanted++;
+	}
+	/* (the lamps' buffer's room for the triangles' near lamps, made again
+	for more triangles, a quarter more: its lamps written again) */
+	if (bake.near_room < bake.triangles)
+	{
+		uint32_t room = bake.triangles + bake.triangles / 4u;
+		struct xgpu_vulkan_buffer *lamps = xgpu_vulkan_lt2_buffer((LT2_BAKE_LAMP_WORDS + room * LT2_BAKE_NEAR) *
+			(uint32_t)sizeof(uint32_t));
+		struct xgpu_vulkan_buffer *shown;
+
+		if (!lamps)
+			return;
+		shown = xgpu_vulkan_lt2_buffer((LT2_BAKE_LAMP_WORDS + room * LT2_BAKE_NEAR) * (uint32_t)sizeof(uint32_t));
+		if (!shown)
+		{
+			xgpu_vulkan_lt2_buffer_free(lamps);
+			return;
+		}
+		xgpu_vulkan_lt2_buffer_free(bake.lamps);
+		xgpu_vulkan_lt2_buffer_free(bake.lamps_shown);
+		bake.lamps = lamps;
+		bake.lamps_shown = shown;
+		bake.lamps_bytes = (LT2_BAKE_LAMP_WORDS + room * LT2_BAKE_NEAR) * (uint32_t)sizeof(uint32_t);
+		bake.shown_held = 0;
+		bake.near_room = room;
+		bake.lamps_uploaded = 0;
+		lt2_bake_bind(frame, 0);
 	}
 	/* (the still objects, XGPU_VULKAN_INSTANCE_STILL: their set in the
 	key; those that came or went since the last frame baked again, a
 	demoted one's place too; a set that changes before the bake begins
 	keeps it waiting) */
 	{
-		float still_boxes[LT2_BAKE_BOXES][2][3];
 		uint64_t before[2];
-		int changes;
 
 		memcpy(before, bake.still_set, sizeof(before));
-		/* (the set compared with the bake's own once steady, lt2_bake_differ,
-		not frame by frame meanwhile: a level's lists filling in as it loads) */
-		changes = xgpu_vulkan_rt_store_still(bake.still_set, still_boxes, LT2_BAKE_BOXES,
-			bake.state == LT2_BAKE_WAITING || bake.differ);
+		/* (the set's changes judged against what the bake holds, not the
+		frame before's (lt2_bake_against); and with the bake's own once
+		steady, lt2_bake_differ, not frame by frame meanwhile: a level's
+		lists filling in as it loads) */
+		(void)xgpu_vulkan_rt_store_still(bake.still_set, NULL, 0, 1);
 		if (memcmp(before, bake.still_set, sizeof(before)))
-			bake.steady = 0.0f;
-		if (changes > LT2_BAKE_BOXES)
 		{
-			if (bake.state == LT2_BAKE_BAKING || bake.state == LT2_BAKE_WHOLE)
-				bake.boxes_all = 1;
+			bake.steady = 0.0f;
+			if (!bake.differ && (bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING ||
+				bake.state == LT2_BAKE_WHOLE))
+				(void)lt2_bake_against(NULL, NULL);
 		}
-		else if (changes > 0)
-			xgpu_vulkan_lt2_bake_changed((const float (*)[2][3])still_boxes, changes);
 	}
 	/* (a frame's time at most a tenth of a second: a load's long frames
 	are not seconds the scene's lists had to fill in) */
@@ -1519,7 +3293,14 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 			if (((bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING) && !bake.list_mode) ||
 				(bake.state == LT2_BAKE_WHOLE && bake.waited < LT2_BAKE_DIFFER_SECONDS))
 			{
-				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still lights changed: begun again");
+				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still lights changed: begun again (emitters %u to %u "
+					"triangles, set %u to %u%s; the structure's self-lit %u to %u%s; lane D's %u to %u%s; suns and sky "
+					"lights %u to %u%s)", bake.parts_before[0], bake.parts[0], bake.parts_before[1], bake.parts[1],
+					bake.parts_hash_before[0] != bake.parts_hash[0] ? ", changed" : "", bake.parts_before[2],
+					bake.parts[2], bake.parts_hash_before[1] != bake.parts_hash[1] ? ", changed" : "",
+					bake.parts_before[3], bake.parts[3], bake.parts_hash_before[2] != bake.parts_hash[2] ? ", changed" :
+					"", bake.parts_before[4], bake.parts[4], bake.parts_hash_before[3] != bake.parts_hash[3] ?
+					", changed" : "");
 				bake.state = LT2_BAKE_WAITING;
 			}
 		}
@@ -1530,15 +3311,7 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	{
 		xgpu_vulkan_buffer_write(bake.lamps, 0, lamp_words, bake.lamp_used * (uint32_t)sizeof(uint32_t), 0);
 		bake.lamps_uploaded = 1;
-	}
-	/* (the sky: a bake made without it (no whole sky map when it began, or
-	none for LT2_BAKE_SKY_WAIT_SECONDS) begun again with it once the map is
-	whole: its file read, else baked from the means shown) */
-	if (bake.skyless && frame->common->sky[0] &&
-		(bake.state == LT2_BAKE_BAKING || bake.state == LT2_BAKE_WHOLE) && !bake.list_mode)
-	{
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the sky map whole: begun again with the sky");
-		bake.state = LT2_BAKE_WAITING;
+		bake.near_wanted++;
 	}
 	/* (a reload's bake kernel drawn from now (the replay's rt_reload,
 	debug.agent_link's reload): the bake begun again with it, its key with
@@ -1558,11 +3331,16 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 			}
 		}
 	}
-	/* (a new lattice, or other lights or sky: a whole bake begun at once,
+	/* (a new lattice, or other lights: a whole bake begun at once,
 	the lights as they are now, its file read beside it where there is
-	one; the still set compared with the bake's own once it is steady) */
-	if (bake.state == LT2_BAKE_WAITING)
-		lt2_bake_full(frame);
+	one; the still set compared with the bake's own once it is steady),
+	once its inputs are whole (lt2_bake_inputs_whole) */
+	/* (and once the glows are measured, the lamps with them: else a bake
+	begun again for them a few frames in, or one read from its file that is
+	not theirs; at most LT2_BAKE_DIFFER_SECONDS) */
+	if (bake.state == LT2_BAKE_WAITING && lt2_bake_inputs_whole() &&
+		((bake.glows_measured && bake.object_glows_measured) || bake.waited >= LT2_BAKE_DIFFER_SECONDS))
+		lt2_bake_full();
 	/* (the file's texels read: uploaded, unpacked at the draw, the bake
 	under way shown till then) */
 	if (bake.loading == 1)
@@ -1585,8 +3363,8 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	if (bake.state == LT2_BAKE_WHOLE && !bake.save_pending)
 		lt2_bake_boxes();
 	bake.present = bake.state != LT2_BAKE_NONE;
-	bake.ready_shown = bake.ready && bake.present;
-	bake.serial_shown = bake.serial;
+	bake.ready_shown = (bake.ready || bake.shown_held) && bake.present;
+	bake.serial_shown = bake.shown_held ? bake.shown_serial : bake.serial;
 	row[0] = (uint32_t)bake.ready_shown;
 	row[1] = bake.count;
 	row[2] = bake.mesh;
@@ -1594,19 +3372,87 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	it starts from nothing), or a file unpacked in this frame's draw: the
 	still image shows its means so far, lt/lt2_still.glsl's lt2_still_shown,
 	every texel of them sampled) */
-	row[3] = (uint32_t)(bake.present && (bake.loading == 2 || ((bake.state == LT2_BAKE_STARTING ||
-		bake.state == LT2_BAKE_BAKING) && !bake.list_mode)));
+	/* (with a bake shown held apart, it alone: what it was made with) */
+	if (bake.shown_held)
+		row[3] = (bake.anchor_on ? 2u : 0u) | (bake.anchor_on && bake.shown_alpha ? 4u : 0u) | (bake.sun_cap ? 8u : 0u) |
+			(bake.anchor_on && bake.shown_power ? 16u : 0u);
+	else
+		row[3] = (uint32_t)(bake.present && (bake.loading == 2 || ((bake.state == LT2_BAKE_STARTING ||
+			bake.state == LT2_BAKE_BAKING) && !bake.list_mode))) | (bake.anchor_on ? 2u : 0u) |
+			(bake.anchor_on && bake.alpha_made && bake.alpha_serial == bake.serial ? 4u : 0u) |
+			(bake.sun_cap ? 8u : 0u) | (bake.anchor_on && bake.power_made && bake.power_serial == bake.serial ? 16u : 0u);
+}
+
+/* the suns apart (lt/lt2_still.glsl's "the sun apart"): once a whole bake is
+there, made or read, Classic's light other than the sun's against the
+bake's, lt/lt2_bake_alpha.comp's alpha and alpha_lo, in the scratch past
+its texels; the still image takes the suns apart from the next frame */
+static void lt2_bake_alpha(struct xgpu_vulkan_lt2_frame *frame)
+{
+	if (!bake.anchor_on || bake.state != LT2_BAKE_WHOLE || bake.list_mode ||
+		(bake.alpha_made && bake.alpha_serial == bake.serial))
+		return;
+	/* (after the glows' shares, where they are apart: alpha is of the
+	bake's light as the anchor then takes it) */
+	if (bake.remaster && !(bake.power_made && bake.power_serial == bake.serial))
+		return;
+	if (lt2_bake_run(frame, "lt2_bake_alpha.comp", 0u, lt2_bake_alpha_words(bake.count), 0u, 0u,
+			LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)) &&
+		lt2_bake_run(frame, "lt2_bake_alpha.comp", 0u, bake.count, 0u, 3u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)) &&
+		lt2_bake_run(frame, "lt2_bake_alpha.comp", 0u, bake.count, 0u, 1u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)) &&
+		lt2_bake_run(frame, "lt2_bake_alpha.comp", 0u, 1u, 0u, 2u, LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)))
+	{
+		bake.alpha_serial = bake.serial;
+		bake.alpha_made = 1;
+	}
+}
+
+/* the lamps apart (lt/lt2_still.glsl's "the lamps apart": the glows'):
+once a whole bake is there, made or read, each texel's share of its lamps'
+light that is the glows' (lt/lt2_bake_power.comp, a slice a frame); the
+still image takes them apart once it is made, the frame after. With the
+Remaster's terms off the bake holds no glow: none apart, no pass */
+static void lt2_bake_power(struct xgpu_vulkan_lt2_frame *frame)
+{
+	uint32_t n;
+
+	if (!bake.anchor_on || !bake.remaster || bake.state != LT2_BAKE_WHOLE || bake.list_mode ||
+		(bake.power_made && bake.power_serial == bake.serial))
+		return;
+	if (bake.power_serial != bake.serial)
+	{
+		bake.power_serial = bake.serial;
+		bake.power_made = 0;
+		bake.power_next = 0;
+	}
+	/* (its samples draw from the triangles' near lamps: made first where a
+	bake read from its file has none yet) */
+	if (!lt2_bake_near(frame))
+		return;
+	n = bake.count - bake.power_next < LT2_BAKE_POWER_SLICE ? bake.count - bake.power_next : LT2_BAKE_POWER_SLICE;
+	if (n && !lt2_bake_run(frame, "lt2_bake_power.comp", bake.power_next, n, 0u, 3u,
+		LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL)))
+		return;
+	bake.power_next += n;
+	if (bake.power_next < bake.count)
+		return;
+	bake.power_made = 1;
+	host_logf(HOST_LOG_INFO, "vulkan: lt2 still: the glows' light apart from the anchor (%u lamps, %u texels)",
+		bake.lamp_count, bake.count);
 }
 
 void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t groups[3];
-	int written[2] = { LT2_IMAGE_STILL, LT2_IMAGE_STILL_DIRECTION };
+	int written[3] = { LT2_IMAGE_STILL, LT2_IMAGE_STILL_DIRECTION, LT2_IMAGE_STILL_ANCHOR };
 
 	if (bake.present && bake.texels && bake.lamps && bake.list)
 	{
 		const float (*boxes)[2][3] = NULL;
 		int changed = xgpu_vulkan_lt2_lights_changed(&boxes);
+
+		/* (the bake's own work on the bake under way's buffers) */
+		lt2_bake_bind(frame, 1);
 
 		/* (what lane D's lights' changes reach this frame: baked again
 		once the bake is whole, lt2_bake_boxes) */
@@ -1630,6 +3476,7 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 				bake.list_mode = 0;
 				memcpy(file_set, read_set, sizeof(read_set[0]) * read_set_count);
 				file_set_count = read_set_count;
+				file_set_made = bake.made;
 				bake.differ = 1;
 			}
 			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_STILL, NULL);
@@ -1643,63 +3490,60 @@ void xgpu_vulkan_lt2_still_draw(struct xgpu_vulkan_lt2_frame *frame)
 		if (bake.state == LT2_BAKE_STARTING)
 			lt2_bake_empty(frame);
 		if (bake.state == LT2_BAKE_BAKING)
-		{
-			/* (samples only from frames whose sky map is whole (#1716); a
-			level whose sky never is, an interior's, baked without the sky
-			after LT2_BAKE_SKY_WAIT_SECONDS: its rays that leave the scene
-			read no sky (lt2_sky_made: the frame's whole bit), the light a
-			level with no visible sky has) */
-			if (frame->common->sky[0] || bake.skyless)
-				lt2_bake_slice(frame);
-			else
-			{
-				bake.sky_waited += frame->delta > 0.0f ? frame->delta : 0.0f;
-				if (!bake.said_waiting)
-				{
-					bake.said_waiting = 1;
-					host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: no samples until the sky map is whole (at most %.0f s)",
-						(double)LT2_BAKE_SKY_WAIT_SECONDS);
-				}
-				if (bake.sky_waited >= LT2_BAKE_SKY_WAIT_SECONDS && !bake.list_mode)
-				{
-					/* (begun again without it: its file, else from the
-					means shown) */
-					host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: no whole sky map in %.0f s: baked without the sky",
-						(double)LT2_BAKE_SKY_WAIT_SECONDS);
-					lt2_bake_full(frame);
-					lt2_bake_empty(frame);
-					lt2_bake_slice(frame);
-				}
-				else if (bake.sky_waited >= LT2_BAKE_SKY_WAIT_SECONDS)
-					lt2_bake_slice(frame);
-			}
-		}
+			lt2_bake_slice(frame);
 		if (bake.state == LT2_BAKE_WHOLE && bake.save_pending)
 			lt2_bake_save(frame);
+		if (bake.state == LT2_BAKE_WHOLE && bake.audit_pending)
+			lt2_bake_audit_dump(frame);
+		/* (the glows measured, at the draw: lt2_bake_glows) */
+		lt2_bake_glows(frame);
+		lt2_bake_object_glows(frame);
+		if (!bake.refreeze)
+		{
+			lt2_bake_power(frame);
+			lt2_bake_alpha(frame);
+		}
+		lt2_bake_show(frame);
+		lt2_bake_bind(frame, 0);
 	}
 
+	/* (no still image while the loading screen holds for the bake: no
+	picture reads it) */
+	if (xgpu_vulkan_lt2_bake_holding())
+		return;
 	bake.still = xgpu_vulkan_lt2_image(bake.still, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
 	bake.direction = xgpu_vulkan_lt2_image(bake.direction, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
-	if (!bake.still || !bake.direction)
+	bake.anchor = xgpu_vulkan_lt2_image(bake.anchor, XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	if (!bake.still || !bake.direction || !bake.anchor)
 		return;
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_STILL, bake.still);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_STILL_DIRECTION, bake.direction);
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_STILL_ANCHOR, bake.anchor);
 	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8;
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8;
 	groups[2] = 1;
-	if (xgpu_vulkan_lt2_dispatch(frame, "lt2_still.comp", groups, NULL, 0, written, 2))
+	if (xgpu_vulkan_lt2_dispatch(frame, "lt2_still.comp", groups, NULL, 0, written, 3))
 		frame->still = bake.still;
 }
 
 void xgpu_vulkan_lt2_bake_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_still.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_alpha.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_power.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_glow_measure.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_object_glow.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_glow_draw.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_clear.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_freeze.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_smooth.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_stitch.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_pack.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_unpack.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_near.comp");
+	if (getenv("HALO_LT2_AUDIT") && *getenv("HALO_LT2_AUDIT"))
+		xgpu_vulkan_lt2_kernel_prepare("lt2_bake_audit.comp");
 }
 
 /* (not yet in the contract's header: lane G's) one more each time a bake is
@@ -1724,6 +3568,205 @@ int xgpu_vulkan_lt2_bake_lattice(void)
 int xgpu_vulkan_lt2_bake_ready(void)
 {
 	return bake.ready_shown;
+}
+
+int xgpu_vulkan_lt2_bake_settled(void)
+{
+	return bake.state == LT2_BAKE_WHOLE && !bake.list_mode && !bake.loading;
+}
+
+static uint64_t lt2_bake_now(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+}
+
+/* (a hold the game still asks after: each picture it draws while it holds
+asks, so one not asked after for a quarter of a second has ended, whatever
+the loading screen; the frames of a hold are never shown) */
+int xgpu_vulkan_lt2_bake_holding(void)
+{
+	/* (and only until the bake is whole: then every lane again, so that the
+	light is whole before the hold lets go, lt2_bake_hold_light) */
+	/* (nor once it has answered whole: a BSP switched to ends its wait at
+	that answer and its next frame is shown, whatever comes after it (d20's
+	BSP 3's lights a script takes away as its play begins: its bake begun
+	again a frame later, a held frame shown, its light left out) */
+	return bake.holding && bake.hold_asked && lt2_bake_now() - bake.hold_asked < 250000000ull &&
+		!bake.hold_whole && !xgpu_vulkan_lt2_bake_settled();
+}
+
+/* the share of the bake under way made (0 to 1; 1 whole, though it may not
+be settled yet) */
+static double lt2_bake_done(void)
+{
+	uint32_t work = bake.list_mode ? bake.list_count : bake.count;
+
+	if (bake.state == LT2_BAKE_WHOLE)
+		return 1.0;
+	if (bake.state != LT2_BAKE_BAKING || !work || !bake.samples)
+		return 0.0;
+	return ((double)bake.pass * work + bake.next) / ((double)bake.samples * work);
+}
+
+/* whether lt2's light is whole again for a hold to let go: drawn whole
+LT2_BAKE_HOLD_WHOLE_FRAMES frames in a row since the last frame it left
+its lanes out of (none: at once), and lane H's reflection scales made for
+the bake shown, so that the level comes up with its light and its
+reflections' scales, not the sky over an empty world for a frame (a hold's
+frame, whose light lt2 left out: the game shows the frame it drew before
+asking) or a reflections' change a few frames in. Waited for at most
+LT2_BAKE_HOLD_LIGHT_SECONDS, said in the log (lt2 drawing nothing) */
+static int lt2_bake_hold_light(uint64_t now)
+{
+	if (xgpu_vulkan_lt2_whole_frames() >= LT2_BAKE_HOLD_WHOLE_FRAMES && !xgpu_vulkan_lt2_reflect_scale_pending())
+	{
+		bake.light_waited = 0;
+		return 1;
+	}
+	if (!bake.light_waited)
+		bake.light_waited = now;
+	if ((double)(now - bake.light_waited) * 1.0e-9 < LT2_BAKE_HOLD_LIGHT_SECONDS)
+		return 0;
+	host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: the light not whole after %.0f s of letting the hold go (%u frames "
+		"drawn whole, the reflections' scales %s): let go", LT2_BAKE_HOLD_LIGHT_SECONDS,
+		xgpu_vulkan_lt2_whole_frames(), xgpu_vulkan_lt2_reflect_scale_pending() ? "still being made" : "made");
+	bake.light_waited = 0;
+	return 1;
+}
+
+/* the hold's answer while it lets go (lt2_bake_hold_light): held, the bake's
+progress (no kind: a BSP switched to waits on, lt2_bake_hold.c) */
+static uint32_t lt2_bake_hold_letting(uint64_t now)
+{
+	double done = lt2_bake_done();
+
+	bake.letting = 1;
+	bake.letting_asked = now;
+	return XGPU_STREAM_BAKE_HOLD_HELD | (uint32_t)((done < 1.0 ? done : 1.0) * 1000.0);
+}
+
+uint32_t xgpu_vulkan_lt2_bake_hold(int screen)
+{
+	uint64_t now;
+	double done, elapsed, left;
+	uint32_t permille, seconds, kind;
+
+	lt2_bake_settings();
+	if (!(bake.hold_most > 0.0f))
+		return 0u;
+	now = lt2_bake_now();
+	/* (no wait for the light while the bake is not whole, nor letting go:
+	lt2_bake_hold_light's wait from when it is) */
+	if (!xgpu_vulkan_lt2_bake_settled() && !bake.letting)
+		bake.light_waited = 0;
+	/* (letting go, decided below: held until lt2's light is whole again;
+	one not asked after for a quarter of a second is over) */
+	if (bake.letting && now - bake.letting_asked > 250000000ull)
+		bake.letting = 0;
+	if (bake.letting)
+	{
+		if (!lt2_bake_hold_light(now))
+			return lt2_bake_hold_letting(now);
+		bake.letting = 0;
+		return 0u;
+	}
+	/* (no lattice drawn yet: the level's structure may come into the scene
+	a frame or two after its first picture; none in LT2_BAKE_HOLD_SCENE_FRAMES
+	(lt2 off, no ray queries, its kernels not made yet, a level of no
+	structure): nothing to hold for) */
+	if (!bake.present || bake.state == LT2_BAKE_NONE)
+	{
+		if (++bake.hold_scene_waits <= LT2_BAKE_HOLD_SCENE_FRAMES)
+			return XGPU_STREAM_BAKE_HOLD_HELD;
+		if (bake.holding && screen)
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: no structure to bake in %d frames: the loading screen let go",
+				LT2_BAKE_HOLD_SCENE_FRAMES);
+		bake.hold_scene_waits = 0;
+		bake.holding = 0;
+		return 0u;
+	}
+	if (bake.hold_dropped == bake.made)
+		return 0u;
+	/* (settled: whole, its file unpacked, the still set compared with its
+	own, and its lights and set steady a while: nothing more to bake) */
+	/* (and its file written: a game that quits then, debug.lt2_bake_maps's,
+	keeps it) */
+	if (xgpu_vulkan_lt2_bake_settled() && !bake.differ && bake.steady >= LT2_BAKE_STEADY_SECONDS &&
+		!bake.save_pending && lt2_bake_writer_free())
+	{
+		int light = lt2_bake_hold_light(now);
+
+		if (bake.holding && screen)
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: settled after %.1f s of the loading screen: let go%s",
+				(double)(now - bake.hold_began) * 1.0e-9, light ? "" : " once lt2's light is whole again");
+		if (screen)
+			bake.holding = 0;
+		bake.hold_scene_waits = 0;
+		return light ? 0u : lt2_bake_hold_letting(now);
+	}
+	/* (what kind of wait: whole, its steady second left (its file read);
+	or a bake made from nothing, past the lattice's first second (no file
+	of its key once its lights came in): a hold of seconds) */
+	/* (whole only once lt2's light is too: a BSP switched to ends its wait
+	then, lt2_bake_hold.c) */
+	kind = bake.state == LT2_BAKE_WHOLE && !bake.list_mode && !bake.loading && !bake.save_pending &&
+		lt2_bake_hold_light(now) ? XGPU_STREAM_BAKE_HOLD_WHOLE : (bake.state == LT2_BAKE_STARTING ||
+		bake.state == LT2_BAKE_BAKING) && !bake.list_mode && !bake.loading && bake.waited >= LT2_BAKE_STEADY_SECONDS ?
+		XGPU_STREAM_BAKE_HOLD_FRESH : 0u;
+	done = lt2_bake_done();
+	/* (asked with no loading screen up: what it is, no hold counted) */
+	if (!screen)
+		return XGPU_STREAM_BAKE_HOLD_HELD | kind | (uint32_t)(done * 1000.0);
+	/* (a hold not asked after since it was let go of by the game (a BSP
+	switched to, whole before settled): a new one) */
+	if (bake.holding && now - bake.hold_asked > 250000000ull)
+		bake.holding = 0;
+	bake.hold_asked = now;
+	if (!bake.holding)
+	{
+		bake.holding = 1;
+		bake.hold_whole = 0;
+		bake.hold_said = 0;
+		bake.hold_began = bake.hold_moved = now;
+		bake.hold_done = done;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the loading screen held for the bake (%u texels, %u samples each; "
+			"at most %.0f s, HALO_LT2_BAKE_HOLD)", bake.count, bake.samples, (double)bake.hold_most);
+	}
+	if (done > bake.hold_done)
+	{
+		bake.hold_done = done;
+		bake.hold_moved = now;
+	}
+	elapsed = (double)(now - bake.hold_began) * 1.0e-9;
+	if (elapsed > (double)bake.hold_most || (double)(now - bake.hold_moved) * 1.0e-9 > LT2_BAKE_HOLD_IDLE_SECONDS)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: not settled after %.0f s of the loading screen (%.0f%% made, %s): "
+			"let go, the bake goes on as the level plays", elapsed, done * 100.0,
+			elapsed > (double)bake.hold_most ? "the hold's most" : "no progress");
+		bake.hold_dropped = bake.made;
+		bake.holding = 0;
+		bake.hold_scene_waits = 0;
+		return lt2_bake_hold_light(now) ? 0u : lt2_bake_hold_letting(now);
+	}
+	/* (the seconds left at the pace so far, once it is known) */
+	left = done > 0.02 && done < 1.0 ? elapsed * (1.0 - done) / done : 0.0;
+	/* (its progress logged every two seconds of it) */
+	if ((uint64_t)(elapsed / 2.0) != bake.hold_said)
+	{
+		bake.hold_said = (uint64_t)(elapsed / 2.0);
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: held %.0f s: %.0f%% made (pass %u of %u%s), %.0f texel samples a "
+			"frame at %.3f ms of GPU time a million, about %.0f s left", elapsed, done * 100.0, bake.pass, bake.samples,
+			bake.state == LT2_BAKE_BAKING ? "" : ", not baking", (double)bake.slice, bake.ms_per_million, left);
+	}
+	permille = (uint32_t)(done * 1000.0);
+	seconds = left < 65535.0 ? (uint32_t)(left + 0.5) : 65535u;
+	if (kind == XGPU_STREAM_BAKE_HOLD_WHOLE)
+		bake.hold_whole = 1;
+	return XGPU_STREAM_BAKE_HOLD_HELD | kind | (permille > 1000u ? 1000u : permille) |
+		(seconds << XGPU_STREAM_BAKE_HOLD_SECONDS_SHIFT);
 }
 
 void xgpu_vulkan_lt2_bake_changed(const float (*boxes)[2][3], int count)

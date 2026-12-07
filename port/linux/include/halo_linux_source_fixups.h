@@ -548,6 +548,16 @@ run is one; its start, before the game's (shell_xbox.c); its frames' pace
 (main.c); the game's fatal error ended with (main.c); and the console's
 output, which it logs and captures for its commands' replies (terminal.c) */
 int halo_server_mode(void);
+/* the ray-traced lighting's bake behind a map load's loading screen
+(port/linux/game/lt2_bake_hold.c, main.c): after the level's picture is
+drawn, whether the screen holds (no halo_loading_ready then); the seconds
+the game's clock runs this frame (none while it holds a game of this
+machine alone); whether it holds */
+int lt2_bake_hold_frame(void);
+float lt2_bake_hold_seconds(float seconds);
+int lt2_bake_hold_active(void);
+/* (scenario.c: a BSP switched to mid-level, which waits for its bake) */
+void lt2_bake_hold_bsp_switched(void);
 void server_mode_start(void);
 void server_mode_pace_frame(void);
 void server_mode_pace_frame_receiving(int (*receive)(long milliseconds));

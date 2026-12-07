@@ -1,11 +1,12 @@
 /*
 XGPU_VULKAN_EXPOSURE.H
 
-display.rt_auto_exposure: the ray-traced lighting's camera's exposure,
-metered from the view's light and adapted in time on the GPU, with nothing
-read back (xgpu_hdr.h's XGPU_HDR_CAMERA_KEY; xgpu_vulkan_exposure.c,
-lt/lt2_exposure_meter.comp and lt2_exposure_adapt.comp). Render thread
-alone.
+The ray-traced lighting's camera's auto exposure, a test's alone
+(HALO_RT_AUTO_EXPOSURE=1: the camera's exposure is 1 otherwise, as
+Classic's; once display.rt_auto_exposure), metered from the view's light
+and adapted in time on the GPU, with nothing read back (xgpu_hdr.h's
+XGPU_HDR_CAMERA_KEY; xgpu_vulkan_exposure.c, lt/lt2_exposure_meter.comp
+and lt2_exposure_adapt.comp). Render thread alone.
 */
 
 #ifndef __HALO_LINUX_XGPU_VULKAN_EXPOSURE_H

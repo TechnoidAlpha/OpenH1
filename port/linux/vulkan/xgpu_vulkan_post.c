@@ -863,8 +863,9 @@ void xgpu_vulkan_post_tone_map(struct xgpu_vulkan_image *target, struct xgpu_vul
 	uniforms->metrics[3] = (float)description->height;
 	memcpy(uniforms->hdr, hdr, sizeof(uniforms->hdr));
 	/* (the camera's: paper white's nits, xgpu_hdr.c's hdr_camera; its
-	exposure 1, or display.rt_auto_exposure's, which the GPU's meter writes
-	over this one, xgpu_vulkan_exposure.c) */
+	exposure 1, or with HALO_RT_AUTO_EXPOSURE=1 (a test's) the auto
+	exposure's, which the GPU's meter writes over this one,
+	xgpu_vulkan_exposure.c) */
 	uniforms->window[0] = paper_nits;
 	uniforms->window[1] = XGPU_HDR_CAMERA_EXPOSURE;
 	draw.constants = draw.uniforms;

@@ -7,20 +7,21 @@
 //   left out, by the pre-pass's owner slot). The first-person weapon and hands are lit from the grid at the eye
 //   (their own projection puts their points where a wall the gun clips into can hide them), their a 1: the viewer's
 //   own shapes would shade them. Their suns, changing lights and reflections are lanes F's and H's.
-// - A structure pixel: rgb 0; a the share of the still light the objects leave, against the window's dynamic
-//   objects' proxies (the world AO's spheres, capsules, boxes and vehicles' fields as their boxes), analytic, no rays:
-//   the share the still light's dominant direction holds (lane C's still direction) darkened by each shape's soft
-//   shadow of a cone about it (below); the rest, the light from every side (the sky's, the bounce's), by the share of
-//   the cosine-weighted hemisphere each shape leaves (lt2_movers_occlusion.glsl: the world AO's exact forms).
+// - A structure pixel: rgb 0; a the share of the still light the objects leave: the share the still light's dominant
+//   direction holds (lane C's still direction) darkened by the objects' shadow about it; the rest, the light from every
+//   side (the sky's, the bounce's), by the share of the hemisphere the objects block. Both traced against the objects
+//   that can move as they are drawn (their triangles), a pattern of rays turned by the pixel's place in a 4 x 4 block
+//   (lt2_movers_main.glsl's lt2_movers_cover and lt2_movers_blocked), which the frame lane resolves, a's mean over the
+//   block about each pixel on its own surface (lt2_final.comp's lt2_movers_resolved); the objects' bounce onto it from the window's dynamic objects' proxies (the world AO's
+//   spheres, capsules and boxes: lt2_movers_occlusion.glsl), each its part of the share the rays found blocked.
 // The proxies are culled a tile at a time: the tile's points' box against each proxy's reach (its occlusion's, and
 // where a pixel of the tile has a dominant direction its bound grown by the shadow's), decoded once into the tile's
-// shared list, which its threads read. The body is lt2_movers_main.glsl (its debug views: lt2_movers_debug.comp).
+// shared list, which its threads read; a pixel casts rays only where one of them is near enough to shade it. The body
+// is lt2_movers_main.glsl (its debug views: lt2_movers_debug.comp).
 //
-// A proxy's shadow: the cone from the point p along the light's direction L, of half angle whose tangent is k, against
-// the shape's distance field f: along the ray, at a few distances t about the shape's nearest approach, the cone's
-// cover min over t of saturate(1/2 + f(p + t L) / (2 k t)) (the share of the cone's disk the shape leaves, its
-// penumbra linear in the distance over the disk's radius: Quilez's soft shadows, one shape at a time), faded out past
-// LT2_SHADOW_REACH. A wide cone where the still light is spread (the share low), a narrow one where it is one light.
+// The shadows were the proxies' own (a cone's cover of each shape's distance field, Quilez's soft shadows; the
+// hemisphere each shape's exact form leaves): a vehicle's proxies are boxes, solid, so a Shade's shadow was a box's and
+// the ground under its legs, inside its box, wholly dark: a square with hard edges.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require

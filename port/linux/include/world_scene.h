@@ -120,6 +120,10 @@ long world_scene_collision_fan(void const *collision_bsp, float *positions);
 /* each frame, once the objects stand where they are drawn (render_frame,
 inside render_interpolation_frame_begin/_end): the objects found again */
 void world_scene_frame_begin(void);
+/* where the game samples an object's lighting (object_lights.c's
+lights_prepare_for_object_static): its five points, each the structure's
+surface its raycast meets, [3] 1 where it samples there; the count */
+int world_scene_lighting_samples(long object_index, float points[5][4]);
 
 /* the frame's instances and lights (valid until the next
 world_scene_frame_begin) */

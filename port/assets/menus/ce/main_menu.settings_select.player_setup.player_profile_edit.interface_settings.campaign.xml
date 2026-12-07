@@ -13,14 +13,14 @@
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/options_menu" type="column_list" width="640" height="480" flags="pass_unhandled_to_focused_child up_down_tabs_children" description="main_menu/settings/page_panel" source="tools/port_settings.py settings_files/_settings_page">
 		<data input="port settings page"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_0" x="28" y="80"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_bigger_battles" x="28" y="100"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_2" x="28" y="127"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_ally_weapon_swap" x="28" y="147"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_4" x="28" y="174"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_scoring" x="28" y="194"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_score_popups" x="28" y="215"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_score_corner" x="28" y="236"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_2" x="28" y="86"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_bigger_battles" x="28" y="106"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_4" x="28" y="133"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_ally_weapon_swap" x="28" y="153"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_6" x="28" y="180"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_scoring" x="28" y="200"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_score_popups" x="28" y="221"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_score_corner" x="28" y="242"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/button_bar" y="414"/>
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/button_bar" type="column_list" width="640" height="28" flags="pass_unhandled_to_focused_child left_right_tabs_items" source="tools/port_settings.py settings_files/_settings_page">
@@ -48,6 +48,27 @@
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_0_title" type="text" controller="1" width="344" height="18" wide="0 244" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" color="#FF6F9CD0" text_x="2" text_y="1" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_unlock_all_levels" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/unlock_all_levels_label"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/unlock_all_levels_spinner" x="188"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/unlock_all_levels_seg0" x="188" y="1"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/unlock_all_levels_seg1" x="240" y="1"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/unlock_all_levels_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="1" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/unlock_all_levels_seg0" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="OFF" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/unlock_all_levels_seg1" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="ON" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/unlock_all_levels_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="OFF|ON" setting="game.unlock_all_levels" values="false|true" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+		<on event="created" run="port setting load"/>
+		<on event="a" run="port setting segment"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_2" width="344" height="18" bitmap="main_menu/settings/section" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_2_title"/>
+	</widget>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_2_title" type="text" controller="1" width="344" height="18" wide="0 244" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="2" color="#FF6F9CD0" text_x="2" text_y="1" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_bigger_battles" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/bigger_battles_label"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/bigger_battles_spinner" x="188"/>
@@ -55,7 +76,7 @@
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/bigger_battles_seg1" x="240" y="1"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/bigger_battles_seg2" x="292" y="1"/>
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/bigger_battles_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="1" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/bigger_battles_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="3" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/bigger_battles_seg0" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="OFF" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
@@ -67,10 +88,10 @@
 		<on event="created" run="port setting load"/>
 		<on event="a" run="port setting segment"/>
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_2" width="344" height="18" bitmap="main_menu/settings/section" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_2_title"/>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_4" width="344" height="18" bitmap="main_menu/settings/section" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_4_title"/>
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_2_title" type="text" controller="1" width="344" height="18" wide="0 244" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="2" color="#FF6F9CD0" text_x="2" text_y="1" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_4_title" type="text" controller="1" width="344" height="18" wide="0 244" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="4" color="#FF6F9CD0" text_x="2" text_y="1" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_ally_weapon_swap" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/ally_weapon_swap_label"/>
@@ -78,7 +99,7 @@
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/ally_weapon_swap_seg0" x="188" y="1"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/ally_weapon_swap_seg1" x="240" y="1"/>
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/ally_weapon_swap_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="3" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/ally_weapon_swap_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="5" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/ally_weapon_swap_seg0" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="ON" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
@@ -88,10 +109,10 @@
 		<on event="created" run="port setting load"/>
 		<on event="a" run="port setting segment"/>
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_4" width="344" height="18" bitmap="main_menu/settings/section" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_4_title"/>
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_6" width="344" height="18" bitmap="main_menu/settings/section" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_6_title"/>
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_4_title" type="text" controller="1" width="344" height="18" wide="0 244" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="4" color="#FF6F9CD0" text_x="2" text_y="1" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/section_6_title" type="text" controller="1" width="344" height="18" wide="0 244" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="6" color="#FF6F9CD0" text_x="2" text_y="1" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/op_scoring" width="344" height="20" flags="pass_unhandled_to_focused_child" bitmap="main_menu/settings/row" color="#FF2896FF" wide="-106 244" source="tools/port_settings.py settings_files/_settings_page">
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/scoring_label"/>
@@ -99,7 +120,7 @@
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/scoring_seg0" x="188" y="1"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/scoring_seg1" x="240" y="1"/>
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/scoring_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="5" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/scoring_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="7" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/scoring_seg0" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="ON" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
@@ -115,7 +136,7 @@
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_popups_seg0" x="188" y="1"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_popups_seg1" x="240" y="1"/>
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_popups_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="6" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_popups_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="8" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_popups_seg0" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="ON" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
@@ -131,7 +152,7 @@
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_corner_seg0" x="188" y="1"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_corner_seg1" x="240" y="1"/>
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_corner_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="7" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_corner_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels" string_index="9" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/score_corner_seg0" type="text" controller="1" width="48" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="ON" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
@@ -142,6 +163,8 @@
 		<on event="a" run="port setting segment"/>
 	</widget>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/labels">
+		<string text="LEVELS"/>
+		<string text="UNLOCK ALL LEVELS"/>
 		<string text="BATTLES"/>
 		<string text="BIGGER BATTLES"/>
 		<string text="ALLIES"/>
@@ -153,6 +176,8 @@
 	</strings>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/campaign/help_strings">
 		<string text=""/>
+		<string text=""/>
+		<string text="A profile made from now on starts with every level finished on every difficulty, so any level can be played. Off opens each level as the one before it is finished, as on the Xbox.|Profiles already made keep their progress."/>
 		<string text=""/>
 		<string text="Every enemy squad in the campaign is two or three times as large, solo, split screen and co-op you host (on top of co-op's Extra Enemies). Legendary gets half as many extras. Starts with the next level; a saved game keeps its own."/>
 		<string text=""/>

@@ -57,27 +57,60 @@ renderer has it: Settings > Video > Frame Rate & Sync > Upscaler (`xgpu_backend_
 - **FSR 4.** Where AMD's own FSR 4 can run, it upscales in FSR 3.1's place (`port/linux/vulkan/xgpu_vulkan_fsr4.c`),
   through AMD's FidelityFX API (SDK 2.4.0, its headers ffx-vk-linux's copy). Its code is AMD's signed Vulkan DLLs,
   `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` (the SDK's `Kits/FidelityFX/signedbin`), which
-  the game does not carry: the folder `HALO_FSR4_DIR` names, else `fsr4` beside the executable, else the Linux
-  release's `lib/openh1/fsr4`. On Windows the loader DLL is loaded from there; on Linux through ffx-vk-linux
-  (`port/third_party/ffx-vk-linux`: a loader of Windows DLLs with no Wine, built beside the game as
-  `libffx_vk_linux.so` where the build computer has OpenSSL's libcrypto, libdrm_amdgpu and SPIRV-Tools). The device
-  is made with the features FSR 4's shaders use (16-bit floats, 8-bit integers, integer dot products, the subgroups'
-  size, compute shaders' derivatives, AMD's coherent memory, cooperative matrices, 8-bit floats: those the device has)
-  only on an AMD GPU with the DLLs found; every other device is made as before. The newest FSR 4 the DLLs offer the GPU
-  (`ffxQuery`'s versions) is taken; the log says which. None (a GPU AMD's FSR 4 does not take), the DLLs or the bridge
-  missing, or any failure (a context not made, a dispatch refused), and FSR 3.1 upscales, said once. The inputs are
-  FSR 3.1's; the SDR picture is told it has sRGB's curve; no reactive mask; RCAS as `display.temporal_aa_sharpness`
-  says. `HALO_VULKAN_NO_FSR4=1` as without the DLLs.
+  the Linux x86-64 and Windows releases carry and the repository does not: the folder `HALO_FSR4_DIR` names, else
+  `fsr4` beside the executable, else the Linux release's `lib/openh1/fsr4`. On Windows the loader DLL is loaded from
+  there; on Linux through ffx-vk-linux (`port/third_party/ffx-vk-linux`: a loader of Windows DLLs with no Wine, built
+  beside the game as `libffx_vk_linux.so` where the build computer has OpenSSL's libcrypto, libdrm_amdgpu and
+  SPIRV-Tools). The device is made with the features FSR 4's shaders use (16-bit floats, 8-bit integers, integer dot
+  products, the subgroups' size, compute shaders' derivatives, AMD's coherent memory, cooperative matrices, 8-bit
+  floats: those the device has) only on an AMD GPU with the DLLs found; every other device is made as before.
+- **Which GPUs get FSR 4.** AMD's DLLs decide, and the game takes their answer: the newest FSR 4 they offer the GPU
+  (`ffxQuery`'s versions, which the log lists) is taken. The DLLs pick a model by the GPU's family, not by a Vulkan
+  feature (ffx-vk-linux's `docs/driver-provider.md` reads their checks; AMD's SDK 2.4.0 notes and
+  `super-resolution-ml.md` list the GPUs): the FP8 model on the Radeon RX 9000 series (RDNA 4), the INT8 model on the
+  RX 7000 series (RDNA 3), the RX 6000 series (RDNA 2, new in SDK 2.4.0) and the Ryzen AI Max ("Strix Halo"), and a
+  smaller INT8 model ("Lite") on the Ryzen AI 300 and 400 series' and the Ryzen Z2's GPUs. RDNA 2 has no cooperative
+  matrices and RDNA 3 none of 8-bit floats, yet AMD's INT8 models run on both, so no Vulkan feature tells which GPUs
+  FSR 4 runs on: AMD's list, as its DLLs apply it, is the rule. Other GPUs get FSR 3.1.
+- **FSR 4's picture checked.** A context made and dispatches accepted do not prove that the picture comes out: an
+  RX 6600 on AMD's Windows driver 26.11.2, offered FSR 4.1.2, drew a black view with nothing failing (#1838). So from
+  a context's third frame the game blits 16 by 16 samples of the input's rectangle and of FSR 4's output (before the
+  output's blit into the destination, which at the native scale is the input's image) and of the destination's
+  rectangle (after it: what is shown) into one small RGBA16F image, and reads it back without waiting (6 KB, a frame
+  or two later). Where at least 16 samples of the input are lit (their largest channel 0.05 or more) and every one of
+  them came out black where shown (under 0.002, or not a number), FSR 4 is let go of for the run, said in the log
+  with how many of FSR 4's own output's samples were black (its failure or the blit's), and FSR 3.1 upscales from the
+  next frame. Once a lit view's samples have come out, it is not checked again; a view too dark to tell is sampled
+  again a second later. `HALO_VULKAN_FSR4_NO_DISPATCH=1` leaves FSR 4's dispatch out, its output never written, to
+  test the check.
+- **The colour's format.** AMD's API names no 16-bit UNORM format, and the SDR view's target is RGBA16 UNORM (the deep
+  SDR target): told as `FFX_API_SURFACE_FORMAT_UNKNOWN`, AMD's backend viewed it as `VK_FORMAT_UNDEFINED` (the
+  validation layers' VUID-VkImageViewCreateInfo-image-12397), which RADV read anyway and AMD's Windows driver need not
+  (#1838's black view). A colour of a format AMD's API has no name for is blitted into an RGBA16F image of the
+  context's first; FSR 4 then runs with no validation messages.
+- **The shaders' needs.** The SPIR-V modules AMD's upscaler DLL gives `vkCreateShaderModule` (dumped through
+  ffx-vk-linux on Strix Halo, for the full INT8 model, Lite, and the RX 6000 model by telling the DLL a Navi 23)
+  declare Shader, Float16, Int8 (the full INT8 model's alone), DotProduct and DotProductInput4x8BitPacked,
+  StorageImageExtendedFormats, StorageImageWriteWithoutFormat, GroupNonUniformQuad and
+  ComputeDerivativeGroupLinearKHR, with SPV_KHR_integer_dot_product and SPV_KHR_compute_shader_derivatives: the
+  features above (`shaderFloat16`, `shaderInt8`, `shaderIntegerDotProduct`, the storage images' two,
+  `computeDerivativeGroupLinear`) and the subgroups' quad operations. No cooperative matrices, 8- or 16-bit storage
+  or extended gathers in these models.
+- **When it fails.** No FSR 4 offered (a GPU AMD's FSR 4 does not take), the DLLs or the bridge missing, a failure
+  (a context not made, a dispatch refused) or the check above, and FSR 3.1 upscales, said once. The inputs are FSR
+  3.1's; the SDR picture is told it has sRGB's curve; no reactive mask; RCAS as `display.temporal_aa_sharpness` says.
+  `HALO_VULKAN_NO_FSR4=1` as without the DLLs.
 - **Exposure.** Fixed at 1 (the SDK's default exposure, no pre-exposure). The frame time is fixed at 1/60 s: it only
   smooths FSR's own luminance.
 - **Frame order.** The window's 3D view is drawn at `display.render_scale`'s fraction of the screen's scale (the front
   end's targets of that scale: `d3d8_device.c`'s `temporal`). Then its motion is resolved, and FSR upscales colour,
   depth, motion, jitter and reset into the window of the back buffer at the display's scale. The tone map
-  (`display.hdr`'s, on FSR's output), the Panini pass, the HUD and the menus follow at the display's resolution.
+  (`display.hdr`'s, on FSR's output), the lens flares over it (unjittered: they test no depth, `docs/hdr.md`), the
+  Panini pass, the HUD and the menus follow at the display's resolution.
   FXAA, SMAA, MSAA and supersampling are off while it is on. At the native scale the two targets are one.
 - **Reactive mask.** The window's colour is copied after the level's transparent surfaces and fog
   (`motion_vectors_opaque`, `render.c`). Particles, effects, contrails, transparent objects, water decals, the dynamic
-  lights' glows and lens flares come after that. The SDK's generated mask marks where they changed the colour (tone
+  lights' glows and the sun's glow come after that; the lens flares are drawn after the upscale, outside it. The SDK's generated mask marks where they changed the colour (tone
   mapped, largest channel, 0.9 past 0.2). The first-person weapon and the objects write their own motion.
 - **Preparation.** A map prepared with a technique on also makes the objects' pipelines' motion variants. The
   enumeration's models are drawn as the window's objects are, and FSR's compute pipelines are made then too.
@@ -196,7 +229,8 @@ run); AMD FSR's frame generation is to come as another of the same generators (`
   recommended, never scRGB or scene-referred linear light; `DLSSG.ColorBuffersHDR` marks it. Our `display.hdr` back
   buffer is linear light (RGBA16F) until the frame's last pass (`xgpu_vulkan_post_encode`: the PQ encoding), and the
   view's tone map comes before the HUD. So an HDR frame is generated from its encoding: the frame before its HUD is
-  taken again after the tone map (the HUD's light is then all that differs), and both it and the frame drawn go
+  taken again after the tone map and the lens flares over it (`XGPU_MOTION_VIEW_DRAWN`, SDR's too: the HUD's light is
+  then all that differs), and both it and the frame drawn go
   through the frame's last pass as the present draws it (`xgpu_vulkan.c`'s `frame_encoded`, at the picture's size)
   into images of their own; the generated frame and the encoded drawn one are presented as they are. scRGB's output
   (Windows' HDR swapchain where HDR10's is not offered) is linear light: none generated there, the log says so. An

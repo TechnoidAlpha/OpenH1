@@ -191,7 +191,7 @@
 	</strings>
 	<strings name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/performance_tools/help_strings">
 		<string text=""/>
-		<string text="Shows how the game runs, at the bottom right. Simple is the frame rate: green is 30 or more, red under 30. Detailed adds the frame time, the 1% low, and the milliseconds spent on the GPU, the render thread, the game and waiting for the display."/>
+		<string text="Shows how the game runs, at the bottom right. Simple is the frame rate, green at 30 or more. Detailed adds the frame time, the 1% low (the rate of the slowest 1% of 10 seconds' frames) and the milliseconds spent on the GPU, render thread and game."/>
 		<string text="The corner the performance overlay sits in: the frame rate in the corner, the Detailed times beside it. Bottom right is where the console drew it."/>
 		<string text="Times the game's own work (AI, objects, effects, scripts...) and, with Vulkan, each graphics setting's passes on the GPU, shown in the Detailed overlay with counts of objects and effects. Off times nothing."/>
 		<string text="Saves a log of each frame's times beside every demo recorded, lined up with the demo's ticks, so a hitch seen in play can be found in the demo. The demo itself is unchanged."/>

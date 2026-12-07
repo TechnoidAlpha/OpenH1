@@ -26,7 +26,11 @@ BREAKABLE_SURFACES.C
 #include "sound/game_sound.h"
 #include "structures/structure_bsp_definitions.h"
 #include "tag_files/tag_groups.h"
+#include "tag_files/tag_files.h"
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+
+#include <stdlib.h>
+#include <string.h>
 
 /* ---------- structures */
 
@@ -329,6 +333,133 @@ void breakable_surface_port_break(
 	breakable_surface_get(breakable_surface_index)->vitality = 0.0f;
 	BIT_VECTOR_SET_FLAG((long *)breakable_surface_flags_get(), breakable_surface_index, FALSE);
 	breakable_surface_effect(breakable_surface_index, &damage, breakable_surface->collision_surface_index);
+}
+
+/* port: the console's breakable_surface_break <index> [x y z]: the loaded
+bsp's breakable surface shot until it breaks, from the point given (else
+from in front of it), by the assault rifle's bullet as a hit's damage is
+dealt (breakable_surface_damage: its shards fly as a shot's do). A dev
+command for the workbench's moments (tools/rt2_clips.py), as a weapon
+would; TRUE where the line was this command */
+void platform_log(char const *format, ...);
+
+boolean breakable_surface_port_command(
+	char const *expression)
+{
+	static char const word[] = "breakable_surface_break";
+	struct structure_bsp *structure_bsp;
+	struct structure_breakable_surface *breakable_surface;
+	struct collision_bsp *collision_bsp;
+	struct damage_data damage;
+	real_point3d shooter;
+	char *end;
+	long index, shot;
+	short material_type = NONE;
+
+	while (*expression == ' ' || *expression == '\t' || *expression == '(')
+		expression++;
+	/* port: breakable_surface_list: the loaded bsp's breakable surfaces
+	logged, each its middle, its radius and the shaders of its materials
+	(their surfaces' count): which glass a level has, and where */
+	if (!strncmp(expression, "breakable_surface_list", 22) &&
+		(!expression[22] || expression[22] == ' ' || expression[22] == ')'))
+	{
+		short bsp_surface;
+
+		structure_bsp = global_structure_bsp_get();
+		if (!structure_bsp)
+			return TRUE;
+		platform_log("breakable_surface_list: bsp %d, %ld breakable surfaces", (int)global_structure_bsp_index_get(),
+			structure_bsp->breakable_surfaces.count);
+		for (bsp_surface = 0; bsp_surface < structure_bsp->breakable_surfaces.count; bsp_surface++)
+		{
+			struct structure_breakable_surface const *surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->breakable_surfaces,
+				bsp_surface, struct structure_breakable_surface);
+			long lightmap_index, material_index;
+
+			platform_log("breakable_surface_list: bsp %d surface %d at %.2f %.2f %.2f radius %.2f",
+				(int)global_structure_bsp_index_get(), (int)bsp_surface, surface->centroid.x, surface->centroid.y,
+				surface->centroid.z, surface->bounding_radius);
+			for (lightmap_index = 0; lightmap_index < structure_bsp->lightmaps.count; lightmap_index++)
+			{
+				struct structure_lightmap const *lightmap = TAG_BLOCK_GET_ELEMENT(&structure_bsp->lightmaps,
+					lightmap_index, struct structure_lightmap);
+
+				for (material_index = 0; material_index < lightmap->materials.count; material_index++)
+				{
+					struct structure_material const *material = TAG_BLOCK_GET_ELEMENT(&lightmap->materials,
+						material_index, struct structure_material);
+
+					if (material->breakable_surface_index == bsp_surface)
+						platform_log("breakable_surface_list:   material %s, %ld surfaces",
+							material->shader.index != NONE ? tag_get_name(material->shader.index) : "(none)",
+							material->surface_count);
+				}
+			}
+		}
+		return TRUE;
+	}
+	if (strncmp(expression, word, sizeof(word) - 1) ||
+		(expression[sizeof(word) - 1] && expression[sizeof(word) - 1] != ' ' && expression[sizeof(word) - 1] != ')'))
+		return FALSE;
+	expression += sizeof(word) - 1;
+	index = strtol(expression, &end, 10);
+	structure_bsp = global_structure_bsp_get();
+	collision_bsp = global_collision_bsp_get();
+	if (end == expression || !globals || !structure_bsp || !collision_bsp || index < 0 ||
+		index >= structure_bsp->breakable_surfaces.count || !breakable_surface_indices_valid((short)index))
+	{
+		platform_log("breakable_surface_break: no breakable surface %ld here", index);
+		return TRUE;
+	}
+	breakable_surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->breakable_surfaces, index, struct structure_breakable_surface);
+	shooter = breakable_surface->centroid;
+	shooter.z += 1.0f;
+	expression = end;
+	shooter.x = (real)strtod(expression, &end);
+	if (end != expression)
+	{
+		expression = end;
+		shooter.y = (real)strtod(expression, &end);
+		expression = end;
+		shooter.z = (real)strtod(expression, &end);
+	}
+	else
+		shooter.x = breakable_surface->centroid.x;
+	if (collision_bsp_valid_surface_index(collision_bsp, breakable_surface->collision_surface_index))
+	{
+		struct collision_surface const *surface = TAG_BLOCK_GET_ELEMENT(&collision_bsp->surfaces,
+			breakable_surface->collision_surface_index, struct collision_surface);
+
+		if (surface->material_index >= 0 && surface->material_index < structure_bsp->collision_materials.count)
+			material_type = TAG_BLOCK_GET_ELEMENT(&structure_bsp->collision_materials, surface->material_index,
+				struct structure_collision_material)->runtime_physics_material_type;
+	}
+	csmemset(&damage, 0, sizeof(damage));
+	damage.definition_index = tag_loaded(DAMAGE_EFFECT_DEFINITION_TAG, "weapons\\assault rifle\\bullet");
+	damage.owner_player_index = NONE;
+	damage.owner_object_index = NONE;
+	damage.owner_team_index = NONE;
+	damage.origin = shooter;
+	damage.epicenter = breakable_surface->centroid;
+	vector_from_points3d(&shooter, &breakable_surface->centroid, &damage.direction);
+	if (normalize3d(&damage.direction) == 0.0f)
+		damage.direction = *global_up3d;
+	damage.scale = damage.multiplier = damage.material_effect_scale = 1.0f;
+	damage.material_type = material_type;
+	scenario_location_from_point(&damage.location, &damage.epicenter);
+	if (damage.definition_index == NONE || material_type == NONE)
+	{
+		breakable_surface_port_break((short)index, &damage.epicenter);
+		platform_log("breakable_surface_break: surface %ld broken (no bullet's damage: material type %d)", index,
+			(int)material_type);
+		return TRUE;
+	}
+	for (shot = 0; shot < 256 && breakable_surface_extant((short)index); shot++)
+		breakable_surface_damage((short)index, &damage, breakable_surface->collision_surface_index);
+	platform_log("breakable_surface_break: surface %ld (material type %d) %s after %ld shots", index,
+		(int)material_type, breakable_surface_extant((short)index) ? "still whole" : "broken", shot);
+	return TRUE;
 }
 
 /* ---------- private code */

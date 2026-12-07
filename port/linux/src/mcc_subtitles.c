@@ -283,16 +283,19 @@ static int space(unsigned short character)
 }
 
 /* a key to its tag path: ASCII, its doubled backslashes one, '/' a backslash,
-lower case; 0 for a key that is none's */
+lower case; 0 for a key that is none's. Spaces inside it are the tag's (#1773:
+sound\dialog\b30\b30_350_pilot 2), not at either end */
 static int key_path(const unsigned short *key, unsigned long length, char *path)
 {
 	unsigned long index, out = 0;
 
+	if (!length || space(key[0]) || space(key[length - 1]))
+		return 0;
 	for (index = 0; index < length; index++)
 	{
 		unsigned short character = key[index];
 
-		if (character <= 0x20 || character > 0x7E || out >= MAXIMUM_KEY)
+		if (character < 0x20 || character > 0x7E || out >= MAXIMUM_KEY)
 			return 0;
 		if (character == '/')
 			character = '\\';
@@ -310,16 +313,42 @@ static int line_compare(const void *a, const void *b)
 }
 
 /* a line of the list (without its line break): its key and text, unescaped;
-0 for a line that is not a dialogue line's */
+0 for a line that is not a dialogue line's. The key is in quotes (as the list
+writes a key with spaces: "CTRL_Mouse btn 3") or bare, everything before the
+spaces before the text's opening quote, its own spaces kept (#1773) */
 static int list_line(const unsigned short *text, unsigned long length, struct line *line)
 {
 	char key[MAXIMUM_KEY + 1];
 	unsigned short words[MCC_SUBTITLES_MAXIMUM_TEXT];
-	unsigned long index = 0, start, count = 0;
+	unsigned long index = 0, start, end, count = 0;
 
-	while (index < length && !space(text[index]))
-		index++;
-	if (!index || !key_path(text, index, key) || strncmp(key, DIALOG_PREFIX, strlen(DIALOG_PREFIX)))
+	if (length && text[0] == '"')
+	{
+		/* (to its closing quote, a doubled backslash in it one character) */
+		for (index = 1; index < length && text[index] != '"'; index++)
+		{
+			if (text[index] == '\\' && index + 1 < length)
+				index++;
+		}
+		if (index >= length)
+			return 0;
+		start = 1;
+		end = index++;
+		if (index >= length || !space(text[index]))
+			return 0;
+	}
+	else
+	{
+		while (index < length && text[index] != '"')
+			index++;
+		if (index >= length || !index || !space(text[index - 1]))
+			return 0;
+		start = 0;
+		end = index;
+		while (end > start && space(text[end - 1]))
+			end--;
+	}
+	if (!key_path(text + start, end - start, key) || strncmp(key, DIALOG_PREFIX, strlen(DIALOG_PREFIX)))
 		return 0;
 	while (index < length && space(text[index]))
 		index++;

@@ -32,6 +32,9 @@ struct xgpu_vulkan_kernel_mark
 /* the label's number (the same text, the same number) */
 uint16_t xgpu_vulkan_kernel_label(const char *text);
 
+/* the label's text ("" for a number never given) */
+const char *xgpu_vulkan_kernel_label_text(uint16_t label);
+
 /* a timed frame's timestamps, in the order they were recorded (not the
 order the GPU ran them: they are sorted by their times), each tick
 tick_milliseconds long, mask the clock's valid bits; summed, and logged

@@ -159,6 +159,8 @@ unsigned long mod_bitmaps_builtin_extra_bytes(void);
 /* (texture_cache_start_loading_bitmap) whether a bitmap is a mod's, its
 pixels read at once into buffer and made the hardware's */
 boolean mod_bitmaps_read(struct bitmap_data *bitmap, void *buffer);
+/* whether a bitmap is a mod's, drawn for the map's (its pixels not the map's) */
+boolean mod_bitmaps_drawn(struct bitmap_data const *bitmap);
 /* whether a bitmap is a mod's (whose linear rows are padded as they load) */
 boolean mod_bitmaps_contain(struct bitmap_data const *bitmap);
 /* the map's size of what a bitmap draws to its own: 1 for the map's own

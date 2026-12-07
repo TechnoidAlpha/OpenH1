@@ -25,6 +25,7 @@ symbols in this file:
 #include "game/players.h"
 #include "memory/data.h"
 #include "objects/objects.h"
+#include "ragdolls.h" /* port: port/linux/game/ragdolls.c */
 
 /* ---------- constants */
 
@@ -142,6 +143,11 @@ void dead_camera_update(
 	if (unit)
 	{
 		result->position = unit->object.bounding_sphere_center;
+#ifdef HALO_PORT_RAGDOLLS
+		/* port: a body drawn as a ragdoll (display.ragdolls) is watched where
+		it is drawn, not where the game has it: the camera only */
+		ragdolls_body_center(camera->unit_index, &result->position);
+#endif
 	}
 	else
 	{

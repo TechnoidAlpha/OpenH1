@@ -715,6 +715,16 @@ def free_port():
             return number
 
 
+def rig_gpu():
+    """the rig's GPU pin (~/goat-rig/gpu, written by install.sh: omarchy's \"8060S\", its integrated Radeon, so
+    nothing lands on the RTX 3090 its other work holds): HALO_GPU for every game and replay on the rig, else None
+    (display.gpu's auto)"""
+    try:
+        return (RIG / "gpu").read_text().split()[0]
+    except (OSError, IndexError):
+        return None
+
+
 def base_env(run, address, peers, port, args, width, height, tree):
     home, data = run / "home", run / "data"
     env = {
@@ -742,6 +752,10 @@ def base_env(run, address, peers, port, args, width, height, tree):
     }
     if tree is not None and (tree / "port/assets/menus").is_dir():
         env["HALO_MENU_FILES"] = str(tree / "port/assets/menus")
+    gpu = rig_gpu()
+    if gpu:
+        # (the rig's GPU pin; a run's own HALO_GPU setting still wins)
+        env["HALO_GPU"] = gpu
     if args.fast:
         env.update({"HALO_NULL_RENDERER": "1", "HALO_FIXED_STEP": "1"})
     if args.online:
@@ -1214,6 +1228,11 @@ def cmd_clean(argv):
     if args.builds:
         for tree in sorted(BUILDS.glob("*")) if BUILDS.exists() else []:
             log = tree / "build.log"
+            if not tree.exists():
+                # a link whose build is gone: nothing to keep (it made every clean stop here)
+                tree.unlink(missing_ok=True)
+                say("removed broken link", tree.name)
+                continue
             if (log.stat().st_mtime if log.exists() else tree.stat().st_mtime) < cutoff:
                 with locked(f"build-{tree.name}.lock", "clean"):
                     git("worktree", "remove", "--force", str(tree), check=False)

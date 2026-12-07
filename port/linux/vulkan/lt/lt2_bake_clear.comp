@@ -1,7 +1,7 @@
 // LT2_BAKE_CLEAR.COMP
 //
-// lt2, lane C: the work's texels emptied (lt/lt2_still.glsl's layout), its six vec4s zero: a texel the bake takes
-// again (xgpu_vulkan_lt2_bake_changed's, from its list). With LT2_BAKE_SEED (a whole bake begun again over one that is
+// lt2, lane C: the work's texels emptied (lt/lt2_still.glsl's layout), its six vec4s and its suns seen zero: a texel
+// the bake takes again (xgpu_vulkan_lt2_bake_changed's, from its list). With LT2_BAKE_SEED (a whole bake begun again over one that is
 // shown: other lights, another sky, the still set changed past its boxes) each texel's sums made its means as one
 // sample instead, its frozen light (layer 5) kept: the still image goes on showing it, the new bake's own samples soon
 // outweighing it, never a dark frame while it bakes again. own.work as lt/lt2_bake.comp's.
@@ -21,6 +21,9 @@ void main()
     uint t;
     if (!lt2_bake_texel(own.work.x, own.work.y, own.work.z, t))
         return;
+    // (its suns seen, the last whole bake's too: none known till this bake is whole, lt/lt2_bake_freeze.comp, as the
+    // sky or the still world may be another's now)
+    lt2_buffers[LT2_BUFFER_OWN_STILL].words[t * LT2_BAKE_TEXEL_WORDS + LT2_BAKE_SUNS_SEEN_WORD] = 0u;
     if ((own.work.z & LT2_BAKE_SEED) != 0u)
     {
         vec4 q0 = lt2_bake_quad(t, 0u), q3 = lt2_bake_quad(t, 3u);

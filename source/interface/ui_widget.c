@@ -1461,8 +1461,11 @@ struct bitmap_data const *hud_hires_sprite_bitmap(
 	struct bitmap_data const *sheet,
 	short sequence_index);
 /* port: the keyboard and mouse's keys in the prompts (port/linux/game/hud_key_prompts.c),
-and whether a server browser's are the menus' (port/linux/src/xinput_sdl.c) */
+and whether a server browser's are the menus', or a screen of the keyboard's own keys'
+(port/linux/src/xinput_sdl.c) */
 int halo_keyboard_browser_keys_active(
+	void);
+int halo_keyboard_menu_keys_active(
 	void);
 boolean hud_key_prompt_draw(
 	short local_player_index,
@@ -4771,7 +4774,9 @@ static void render_state_bitmap(
 with (port/linux/src/xinput_sdl.c's keyboard_gamepad, the controller the
 keyboard is in the menus): A as Enter (or Space), B as Esc (or Backspace),
 X as E (the delete of Load Game, Profiles and the gametypes), or in a server
-browser as Tab (its sort: halo_keyboard_browser_keys_active), Y as F (their
+browser as Tab (its sort: halo_keyboard_browser_keys_active), or on a screen
+of the keyboard's own keys, whose E is its next tab, as Del (Delete:
+halo_keyboard_menu_keys_active), Y as F (their
 favorite), LB and RB (the white and black buttons, Settings' and the
 browsers' tabs) as Q and E, the right trigger (Multiplayer's and the
 browsers' refresh) as R, the left trigger (the browsers' Filters) as L, back
@@ -4789,7 +4794,7 @@ static char const *ui_widget_port_menu_key(
 	case _icon_b_button:
 		return "Esc";
 	case _icon_x_button:
-		return halo_keyboard_browser_keys_active() ? "Tab" : "E";
+		return halo_keyboard_browser_keys_active() ? "Tab" : halo_keyboard_menu_keys_active() ? "Del" : "E";
 	case _icon_black_button:
 		return "E";
 	case _icon_right_trigger:
@@ -7220,6 +7225,11 @@ a click (or the d-pad): the server browser's game stays chosen
 (menu_functions.c) */
 static boolean ui_mouse_hovered_last = FALSE;
 static short ui_mouse_hover_x, ui_mouse_hover_y;
+/* port: the widget the pointer passing over last took the focus to (NULL:
+over none since): its sound once, until the pointer leaves it (a widget
+whose screen takes the focus back each frame, as GOAT H1's tabs and rows,
+sounded at every move); compared, never followed */
+static struct widget_instance const *ui_mouse_hover_entered = NULL;
 /* port: the wheel steps a row its own left and right step through
 (ui_widget_port_wheel_sideways: Choose Mission's cards) a card a notch, but
 no sooner than this after its last step, the notches between dropped
@@ -7628,8 +7638,9 @@ static boolean ui_widget_port_key_label_text(
 }
 
 /* a widget's left in its parent, as widget_instance_render_recursive
-places it */
-static short ui_widget_port_left_in_parent(
+places it (port: not static, for the hand-written screens' tables:
+ui_widget.h) */
+short ui_widget_port_left_in_parent(
 	struct widget_instance *widget)
 {
 	struct ui_widget_definition *definition = ui_widget_definition_get(widget->definition_tag_index);
@@ -8611,24 +8622,50 @@ static boolean ui_mouse_tap_chooses_first(
 }
 
 /* moves the focus to the widget as the d-pad would, with the selection of
-the column lists on the way (widget_event_function_list_widget_goto_next_item) */
-static void ui_mouse_give_focus(
+the column lists on the way (widget_event_function_list_widget_goto_next_item);
+port: without its sound (TRUE: the focus moved) */
+static boolean ui_mouse_take_focus(
 	struct widget_instance *widget)
 {
 	struct widget_instance *ancestor;
 
-	ui_mouse_focused_last = TRUE;
+	/* port: (menu_screen_pointer_keeps_cue) */
+	if (!menu_screen_pointer_keeps_cue(widget))
+		ui_mouse_focused_last = TRUE;
 	if (ui_mouse_widget_has_focus(widget))
-		return;
+		return FALSE;
 	widget_instance_give_focus_directly(widget_instance_get_topmost_parent(widget), widget);
 	for (ancestor = widget; ancestor->parent; ancestor = ancestor->parent)
 	{
 		if (ancestor->parent->type == _ui_widget_type_column_list)
 			ancestor->parent->parameters.list.selected_index = (short)ui_mouse_child_index(ancestor);
 	}
-	ui_play_audio_feedback_sound(_ui_audio_feedback_cursor);
+
+	return TRUE;
+}
+
+/* moves the focus to the widget, its sound if it moved */
+static void ui_mouse_give_focus(
+	struct widget_instance *widget)
+{
+	if (ui_mouse_take_focus(widget))
+		ui_play_audio_feedback_sound(_ui_audio_feedback_cursor);
 
 	return;
+}
+
+/* port: whether the pointer passing over a widget sounds it (took: the
+focus moved to it; entered: the widget it last took the focus to, NULL
+since it left; rows_own: it is over a pixel-scrolling table's rows, which
+sound the row it enters themselves, menu_scroll's entered): once as it
+enters, up or down, again only after it left */
+static boolean ui_mouse_hover_sounds(
+	boolean took,
+	struct widget_instance const *widget,
+	struct widget_instance const *entered,
+	boolean rows_own)
+{
+	return took && widget != entered && !rows_own;
 }
 
 /* port: whether the pointer moved the menus' focus last, rather than the
@@ -8952,6 +8989,10 @@ item (its place and when), for a slider (menu_functions.c's settings
 slider: a click on its track sets it, the mouse held drags it) */
 static boolean ui_widget_port_pointer_active;
 static boolean ui_widget_port_pointer_held;
+/* port: (the middle button's latest press, as a click's: when, and whether a
+table took it: its autoscroll, ui_widget_port_take_middle) */
+static unsigned long ui_widget_port_middle_time;
+static boolean ui_widget_port_middle_taken = TRUE;
 static short ui_widget_port_pointer_x, ui_widget_port_pointer_y;
 static short ui_widget_port_click_x, ui_widget_port_click_y;
 static unsigned long ui_widget_port_click_time;
@@ -8986,8 +9027,20 @@ boolean ui_widget_port_pointer_place(
 	return ui_widget_port_pointer_active;
 }
 
+/* port: whether the middle button was pressed this frame, taken once (a
+table's autoscroll, menu_screen_tall.inc) */
+boolean ui_widget_port_take_middle(void)
+{
+	if (ui_widget_port_middle_taken ||
+		widget_globals.current_system_milliseconds - ui_widget_port_middle_time > 250)
+		return FALSE;
+	ui_widget_port_middle_taken = TRUE;
+	return TRUE;
+}
+
 /* the latest click on an item, once, if it was at most a quarter of a
 second ago (the press it made is being handled) */
+
 boolean ui_widget_port_take_click(
 	short *x,
 	short *y)
@@ -9094,6 +9147,12 @@ static void ui_widgets_process_mouse(
 	keyboard_pointer(&pointer, pointer_active);
 	/* port: (ui_widget_port_pointer) */
 	ui_widget_port_pointer_active = pointer_active;
+	/* port: (the middle button's press, ui_widget_port_take_middle) */
+	if (pointer_active && pointer.middle_clicks)
+	{
+		ui_widget_port_middle_time = widget_globals.current_system_milliseconds;
+		ui_widget_port_middle_taken = FALSE;
+	}
 	if (pointer_active)
 	{
 		ui_widget_port_pointer_held = pointer.left_held != 0;
@@ -9133,6 +9192,10 @@ static void ui_widgets_process_mouse(
 	}
 	else
 	{
+		/* port: (a resting pointer's jitter, or one not yet moved over a
+		screen come on top, gives no focus: menu_screen_pointer_rests) */
+		if (menu_screen_pointer_rests(ui_mouse_menu(), pointer.x, pointer.y, pointer.moved != 0))
+			pointer.moved = FALSE;
 		if (pointer.moved)
 		{
 			ui_mouse_hover_pending = TRUE;
@@ -9235,6 +9298,8 @@ static void ui_widgets_process_mouse(
 		}
 		if (!ui_mouse_press_count && ui_mouse_hover_pending)
 		{
+			struct widget_instance const *entered = NULL;
+
 			ui_mouse_hover_pending = FALSE;
 			target = ui_mouse_target_at(ui_mouse_hover_x, ui_mouse_hover_y);
 			if (target)
@@ -9250,7 +9315,15 @@ static void ui_widgets_process_mouse(
 					if (!ui_mouse_selection_row(target->widget) &&
 						!(target->kind == _ui_mouse_target_item && ui_mouse_pointer_is_touch))
 					{
-						ui_mouse_give_focus(target->widget);
+						/* port: (its sound once as the pointer enters it:
+						ui_mouse_hover_sounds) */
+						if (ui_mouse_hover_sounds(ui_mouse_take_focus(target->widget), target->widget,
+							ui_mouse_hover_entered,
+							menu_screen_rows_sound_hover(ui_mouse_menu(), ui_mouse_hover_x, ui_mouse_hover_y)))
+						{
+							ui_play_audio_feedback_sound(_ui_audio_feedback_cursor);
+						}
+						entered = target->widget;
 						/* port: (ui_mouse_hovered_last) */
 						ui_mouse_hovered_last = TRUE;
 						/* port: (ui_widget_port_take_point) */
@@ -9269,6 +9342,7 @@ static void ui_widgets_process_mouse(
 					break;
 				}
 			}
+			ui_mouse_hover_entered = entered;
 		}
 		if (!ui_mouse_press_count && ui_mouse_click_pending)
 		{
@@ -9356,7 +9430,14 @@ static void ui_widgets_process_mouse(
 					if (ui_mouse_targets[index].kind != _ui_mouse_target_button)
 						break;
 				}
-				if (index == ui_mouse_target_count)
+				/* port: (a click outside a list pop-up's box is its B:
+				menu_screen_click_outside) */
+				if (!ui_mouse_pointer_is_touch &&
+					menu_screen_click_outside(ui_mouse_menu(), ui_mouse_click_x, ui_mouse_click_y))
+				{
+					ui_mouse_press(_gamepad_analog_button_b);
+				}
+				else if (index == ui_mouse_target_count)
 					ui_mouse_press(_gamepad_analog_button_a);
 			}
 		}
@@ -9449,6 +9530,15 @@ static void widget_instance_render_recursive(
 		pictured.bounds = bounds;
 		if (picture_index != NONE)
 			pictured.background_bitmap.index = picture_index;
+		definition = &pictured;
+	}
+	/* port: a hand-written screen's widget that draws no picture of its own
+	(a <dialog>'s, whose box the dialog draws: port/linux/game/menu_screen.c) */
+	if (menu_screen_picture_hidden(widget))
+	{
+		if (definition != &pictured)
+			pictured = *definition;
+		pictured.background_bitmap.index = NONE;
 		definition = &pictured;
 	}
 	if (!use_nifty_plasma_fx &&
@@ -10078,6 +10168,7 @@ void ui_widget_port_pointer_forget(
 	ui_mouse_focused_last = FALSE;
 	ui_mouse_hovered_last = FALSE;
 	ui_mouse_hover_pending = FALSE;
+	ui_mouse_hover_entered = NULL;
 }
 
 /* port: the screen of a tag's name opened alone (the others closed, a
@@ -10721,8 +10812,10 @@ static void widget_instance_process_one_event_recursive(
 		event->data.button.index <= _widget_event_dpad_right)
 	{
 		ui_mouse_focused_last = FALSE;
-		/* port: (ui_mouse_hovered_last) */
+		/* port: (ui_mouse_hovered_last; the pointer's next item sounds
+		again, ui_mouse_hover_entered) */
 		ui_mouse_hovered_last = FALSE;
+		ui_mouse_hover_entered = NULL;
 	}
 	/* port: (a fresh press: its held repeats counted again; ui_widget_port_dpad_wait) */
 	if (event->type == _event_type_button &&
@@ -11334,6 +11427,7 @@ void ui_widget_port_pointer_not_last(
 {
 	ui_mouse_focused_last = FALSE;
 	ui_mouse_hovered_last = FALSE;
+	ui_mouse_hover_entered = NULL;
 }
 
 /* port: whether no screen is open for any player (the return to the main

@@ -1,0 +1,224 @@
+// LT2_BAKE_NEAR.COMP
+//
+// lt2, lane C: each structure triangle's near lamps (lt/lt2_bake.glsl's lt2_bake_near_*), which half of a texel's
+// lamp candidates are drawn from (lt2_bake_lamps_near_which). For each of the work's triangles (own.work: x the first,
+// y how many), every lamp's most light on it (lt2_bake_near_bound: a triangle lamp's radiance times the solid angle it
+// can fill from the triangle's nearest point, times the cosines at both ends as far as the two let them be; lane D's
+// still light its colour over max(d^2, r^2) times the receiver's cosine; none where it cannot light the triangle at
+// all: wholly behind its front, the triangle wholly behind a lamp's lit side, past a light's range); the
+// LT2_BAKE_NEAR_CUT largest weighed by the share of a few rays between them the still world lets through; then the
+// LT2_BAKE_NEAR largest, each by its share of their sum, quantized to 65535ths (the chance a draw takes it and the
+// chance it is read with are the same numbers). A triangle with no texels, or no lamp that reaches it, gets an empty
+// list (its candidates all by power). Only the candidates' choice: the weights never bias the light, the mixture's
+// density does the rest. Once a bake, whenever the lamps or the lattice change (xgpu_vulkan_lt2_bake.c's
+// lt2_bake_near): a triangle a thread, every lamp's bound, LT2_BAKE_NEAR_CUT x LT2_BAKE_NEAR_RAYS rays.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 work;
+#include "lt2_common.glsl"
+#include "lt2_still.glsl"
+#include "lt2_bake.glsl"
+
+layout(local_size_x = 64) in;
+
+// a point's distance to a triangle (Ericson's closest point, Real-Time Collision Detection 5.1.5)
+float lt2_bake_near_distance(vec3 p, vec3 a, vec3 b, vec3 c)
+{
+    vec3 ab = b - a, ac = c - a, ap = p - a;
+    float d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0)
+        return length(p - a);
+    vec3 bp = p - b;
+    float d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3)
+        return length(p - b);
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+        return length(p - (a + ab * (d1 / (d1 - d3))));
+    vec3 cp = p - c;
+    float d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6)
+        return length(p - c);
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+        return length(p - (a + ac * (d2 / (d2 - d6))));
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0)
+        return length(p - (b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))));
+    float denominator = va + vb + vc;
+    if (!(abs(denominator) > 0.0))
+        return length(p - a);
+    vec3 q = a + ab * (vb / denominator) + ac * (vc / denominator);
+    return length(p - q);
+}
+
+// the first cut's size, the rays a kept lamp's visibility takes, and the least share a hidden one keeps
+#define LT2_BAKE_NEAR_CUT 64u
+#define LT2_BAKE_NEAR_RAYS 4u
+#define LT2_BAKE_NEAR_HIDDEN 0.05
+
+// lamp k's most light on a triangle (corners, front its unit normal), E / pi's luminance, 0 where it cannot light it:
+// a triangle lamp's radiance times the solid angle it can fill (its area over pi d^2, at most the hemisphere) times
+// the cosines at both ends as far as the two let them be (each side's height off the other's plane over d), d the
+// nearest the lamp comes to the triangle; lane D's still light its colour over max(d^2, r^2) times the receiver's
+// cosine. A lamp flush with a wall lights the wall beside it at grazing angles, little: by its area alone such lamps
+// (the Remaster's glow panels) filled a wall's list ahead of the lamps across the room that light it
+float lt2_bake_near_bound(uint lamp, vec3 corner[3], vec3 front)
+{
+    uint word = LT2_BAKE_LAMPS_AT + lamp * 16u;
+    if ((lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_TRIANGLE || (lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_FIXTURE)
+    {
+        vec4 w0 = lt2_bake_vec4(word), w1 = lt2_bake_vec4(word + 4u), w2 = lt2_bake_vec4(word + 8u),
+            w3 = lt2_bake_vec4(word + 12u);
+        vec3 lit = cross(w1.xyz, w2.xyz), q[3] = vec3[3](w0.xyz, w0.xyz + w1.xyz, w0.xyz + w2.xyz);
+        if (!(dot(lit, lit) > 0.0))
+            return 0.0;
+        lit = normalize(lit);
+        float ahead = max(max(dot(corner[0] - q[0], lit), dot(corner[1] - q[0], lit)), dot(corner[2] - q[0], lit));
+        float above = max(max(dot(q[0] - corner[0], front), dot(q[1] - corner[0], front)), dot(q[2] - corner[0], front));
+        if (ahead <= 0.0 || above <= 0.0)
+            return 0.0;
+        vec3 middle = (q[0] + q[1] + q[2]) / 3.0;
+        float reach = sqrt(max(max(dot(q[0] - middle, q[0] - middle), dot(q[1] - middle, q[1] - middle)),
+            dot(q[2] - middle, q[2] - middle)));
+        float d = max(lt2_bake_near_distance(middle, corner[0], corner[1], corner[2]) - reach, 0.0);
+        float d2 = max(d * d, 1.0e-8), far = max(d, 1.0e-4);
+        return lt2_luminance(w3.rgb) * min(1.0, w1.w / (LT2_BAKE_PI * d2)) * min(1.0, ahead / far) *
+            min(1.0, above / far);
+    }
+    uint which = lt2_bake_word(word + 4u);
+    if (which >= lt2_still_count())
+        return 0.0;
+    Lt2Light l = lt2_light_record(lt2_still_row(which));
+    float radius = max(l.extent.x, 0.0), above = dot(l.position.xyz - corner[0], front) + radius;
+    if (above <= 0.0)
+        return 0.0;
+    float d = max(lt2_bake_near_distance(l.position.xyz, corner[0], corner[1], corner[2]) - radius, 0.0);
+    if (l.position.w > 0.0 && d >= l.position.w)
+        return 0.0;
+    return lt2_luminance(l.colour.rgb) / max(d * d, max(radius * radius, LT2_BAKE_LAMP_NEAREST2)) *
+        min(1.0, above / max(d, 1.0e-4));
+}
+
+// a point of lamp k for a visibility ray (u in [0, 1)^2): a triangle lamp's (lifted off its lit side, as the bake's
+// own shadow rays end), lane D's light's middle
+vec3 lt2_bake_near_point(uint lamp, vec2 u)
+{
+    uint word = LT2_BAKE_LAMPS_AT + lamp * 16u;
+    if ((lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_TRIANGLE || (lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_FIXTURE)
+    {
+        vec3 c0 = lt2_bake_vec4(word).xyz, e1 = lt2_bake_vec4(word + 4u).xyz, e2 = lt2_bake_vec4(word + 8u).xyz;
+        if (u.x + u.y > 1.0)
+            u = 1.0 - u;
+        vec3 normal = cross(e1, e2);
+        return lt2_bake_offset(c0 + u.x * e1 + u.y * e2, dot(normal, normal) > 0.0 ? normalize(normal) : vec3(0.0));
+    }
+    uint which = lt2_bake_word(word + 4u);
+    return which < lt2_still_count() ? lt2_light_record(lt2_still_row(which)).position.xyz : vec3(0.0);
+}
+
+void main()
+{
+    uint k = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * LT2_BAKE_ROW;
+    if (k >= own.work.y)
+        return;
+    uint triangle = own.work.x + k, triangles = table.words[LT2_BAKE_HEADER + 2u];
+    uint count = lt2_bake_word(0u);
+    if (table.words[LT2_BAKE_HEADER] == 0u || triangle >= triangles)
+        return;
+    uint at = lt2_bake_near_at(count) + triangle * LT2_BAKE_NEAR;
+    // (the first cut: the LT2_BAKE_NEAR_CUT largest bounds, then weighed by how much of each the triangle sees)
+    uint index[LT2_BAKE_NEAR_CUT];
+    float most[LT2_BAKE_NEAR_CUT];
+    for (uint m = 0u; m < LT2_BAKE_NEAR_CUT; m++)
+    {
+        index[m] = LT2_BAKE_NEAR_NONE;
+        most[m] = 0.0;
+    }
+    uint r = table.words[table.words[LT2_BAKE_HEADER] + triangle] & LT2_BAKE_MOST_R;
+    vec3 corner[3], front = vec3(0.0);
+    if (r != 0u)
+    {
+        uint mesh = table.words[LT2_BAKE_HEADER + 1u];
+        uint record = mesh << 2, corners = table.words[record], attributes = table.words[record + 1u];
+        uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+        vec3 normals = vec3(0.0);
+        for (int c = 0; c < 3; c++)
+        {
+            uint v = table.words[corners + triangle * 3u + uint(c)];
+            corner[c] = vec3(uintBitsToFloat(table.words[positions + 3u * v]),
+                uintBitsToFloat(table.words[positions + 3u * v + 1u]),
+                uintBitsToFloat(table.words[positions + 3u * v + 2u]));
+            normals += lt2_unfold(unpackSnorm2x16(table.words[attributes + 6u * v + 2u]));
+        }
+        // (the triangle's front: its plane's normal on its vertex normals' side, as lt/lt2_bake.comp's flat_n)
+        front = cross(corner[1] - corner[0], corner[2] - corner[0]);
+        front = dot(front, normals) < 0.0 ? -front : front;
+        front = dot(front, front) > 0.0 ? normalize(front) : front;
+        for (uint lamp = 0u; lamp < count && lamp < LT2_BAKE_NEAR_NONE; lamp++)
+        {
+            float light = lt2_bake_near_bound(lamp, corner, front);
+            if (!(light > most[LT2_BAKE_NEAR_CUT - 1u]) || isinf(light))
+                continue;
+            // (kept in order, largest first)
+            uint m = LT2_BAKE_NEAR_CUT - 1u;
+            while (m > 0u && light > most[m - 1u])
+            {
+                most[m] = most[m - 1u];
+                index[m] = index[m - 1u];
+                m--;
+            }
+            most[m] = light;
+            index[m] = lamp;
+        }
+        // (each kept lamp's bound times the share of LT2_BAKE_NEAR_RAYS rays between points of the triangle and the
+        // lamp that the still world lets through, at least LT2_BAKE_NEAR_HIDDEN: a lamp the triangle cannot see gives
+        // it little, and a corridor's lamps beyond a turn filled the list ahead of the ones that light it)
+        uint h = pcg4d(uvec4(triangle, 0x4e454152u, 5u, 23u)).x;
+        for (uint m = 0u; m < LT2_BAKE_NEAR_CUT; m++)
+        {
+            if (index[m] == LT2_BAKE_NEAR_NONE)
+                break;
+            float seen = 0.0;
+            for (uint k = 0u; k < LT2_BAKE_NEAR_RAYS; k++)
+            {
+                vec2 u = vec2(lt2_bake_random(h), lt2_bake_random(h));
+                if (u.x + u.y > 1.0)
+                    u = 1.0 - u;
+                vec3 p = corner[0] + u.x * (corner[1] - corner[0]) + u.y * (corner[2] - corner[0]);
+                vec3 y = lt2_bake_near_point(index[m], vec2(lt2_bake_random(h), lt2_bake_random(h)));
+                vec3 origin = p + front * lt2_bake_lift(p), to = y - origin;
+                float length_to = length(to);
+                if (!(length_to > 0.0) || !(dot(to, front) > 0.0))
+                    continue;
+                seen += lt2_luminance(lt2_bake_visible(origin, to / length_to, length_to, vec2(0.0)));
+            }
+            most[m] *= mix(LT2_BAKE_NEAR_HIDDEN, 1.0, seen / float(LT2_BAKE_NEAR_RAYS));
+        }
+        // (the largest LT2_BAKE_NEAR of them first)
+        for (uint m = 1u; m < LT2_BAKE_NEAR_CUT; m++)
+        {
+            float light = most[m];
+            uint lamp = index[m], k = m;
+            while (k > 0u && light > most[k - 1u])
+            {
+                most[k] = most[k - 1u];
+                index[k] = index[k - 1u];
+                k--;
+            }
+            most[k] = light;
+            index[k] = lamp;
+        }
+    }
+    float sum = 0.0;
+    for (uint m = 0u; m < LT2_BAKE_NEAR; m++)
+        sum += most[m];
+    float below = 0.0;
+    for (uint m = 0u; m < LT2_BAKE_NEAR; m++)
+    {
+        below += most[m];
+        uint upto = sum > 0.0 ? (m == LT2_BAKE_NEAR - 1u ? 65535u : min(uint(round(below / sum * 65535.0)), 65535u)) :
+            0u;
+        lt2_buffers[LT2_BAKE_LAMPS_BUFFER].words[at + m] = (upto << 16) | index[m];
+    }
+}

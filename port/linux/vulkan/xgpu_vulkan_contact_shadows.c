@@ -11,9 +11,9 @@ it (the ray-traced shadows' casters: render_objects.c's, with the classic
 shadow's direction and darkness), a march of 12 steps over half a world
 unit toward the caster's light, each step projected into the depth; the
 first step behind what the depth holds there, by less than a guessed
-thickness, shadows the pixel, more the nearer it is. The level's pixels
-alone (the stencil's first bit is the models': the classic receivers'
-test), as the ray-traced pass's are. Drawn after the classic shadows'
+thickness, shadows the pixel, more the nearer it is. Not on the
+first-person weapon's pixels (the stencil's first bit, which its draws
+mark: the classic receivers' test). Drawn after the classic shadows'
 receivers, it writes the lesser of what they left and the light taken
 before them (xgpu_vulkan_stream.c's contact_shadows_light) times its own
 shadow: a pixel in both is darkened by the darker alone, not twice.
@@ -24,9 +24,15 @@ away under SMAA, so it stayed a dotted fringe around bodies that crawled as
 the view moved); where the march went behind the depth is found between two
 steps, and the shadow fades to nothing at the march's end. A pixel's normal
 is from the nearer neighbour on each side, never across an object's outline.
-Its pipeline is made as a map is prepared (a record of no casters), for
-each of the map's targets. Off screen nothing casts, and a caster's
-thickness is guessed: the plan's limits of a screen-space pass.
+The weapon's pixels are read as the sky's (#1861): their depth is of its
+own projection, which the world's puts about five times farther than the
+weapon, near the floor below it, so the march went behind the weapon there
+and the floor under it took its outline as a shadow wherever a caster's
+volume reached. The pass reads them from the depth's stencil, copied with
+the depth (xgpu_vulkan_stream.c's target_stencil_sampled). Its pipeline is
+made as a map is prepared (a record of no casters), for each of the map's
+targets. Off screen nothing casts, and a caster's thickness is guessed: the
+plan's limits of a screen-space pass.
 */
 
 #include "xgpu_vulkan_contact_shadows.h"
@@ -122,7 +128,8 @@ int xgpu_vulkan_contact_shadows_pipeline(uint8_t color_format, uint8_t depth_for
 	pipeline->blend_destination = XGPU_BLEND_ONE;
 	pipeline->blend_operation = XGPU_BLEND_MIN;
 	pipeline->color_mask = 7;
-	/* (the level's pixels alone: the models' have the stencil's first bit) */
+	/* (not the first-person weapon's pixels: they have the stencil's first
+	bit) */
 	pipeline->stencil_test = 1;
 	pipeline->stencil_function = XGPU_COMPARE_EQUAL;
 	pipeline->stencil_fail = pipeline->stencil_depth_fail = pipeline->stencil_pass = XGPU_STENCIL_KEEP;

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="6" height="11" viewBox="0 0 6 11" fill="#2996ff" fill-opacity="0.266667" stroke="#2996ff" stroke-opacity="0.272727">
+  <defs>
+    <clipPath id="arrow_sm-67e06c8fe412-arrow-1">
+      <polygon points="0,5.5 6,-0.5 6,11.5" />
+    </clipPath>
+  </defs>
+  <g id="arrow_sm-67e06c8fe412">
+    <polygon points="0,5.5 6,-0.5 6,11.5" stroke-width="2" stroke-linejoin="round" clip-path="url(#arrow_sm-67e06c8fe412-arrow-1)" />
+  </g>
+</svg>

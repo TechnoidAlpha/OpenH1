@@ -5,10 +5,12 @@
 // For every lane, read-only:
 //   lt2_vis_world(v, p, n)  a Lt2Vis's point in the world and its interpolated vertex normal (unit, the world's), from
 //                           the triangle's corners and the instance's transform in the frame's scene copy: the point
-//                           the eye sees at the pixel, on the traced triangle (not the pre-pass's depth). False where
-//                           v has no triangle or its mesh has no record.
+//                           the eye sees at the pixel, on the traced triangle (not the pre-pass's depth), a skinned
+//                           object's as posed (lt/hit_skinned.glsl). False where v has no triangle or its mesh has no
+//                           record.
 //   lt2_vis_corners(v, ...) the triangle's three corners' places in the hit table's mesh data (a lane that reads
-//                           more of a corner: its uv, its tangent)
+//                           more of a corner: its uv, its tangent), and a skinned object's posed vertices' (the
+//                           corners' positions and directions read with lt2_vis_position and hit_skinned_axes)
 // Both need the frame's scene copy (Lt2Uniforms' scene_at.y): the instance's transform is read from it.
 //
 // For lt2_vis.comp: the alpha test of a candidate (lt/e1.frag's alpha_passes, copied: e1.frag's bindings are not
@@ -18,6 +20,7 @@
 #define LT2_VIS_GLSL
 
 #include "scene_records.glsl"
+#include "hit_skinned.glsl"
 
 // the instances' masks (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_*): the structure; the objects as the eye sees them
 // (an object, one that casts no shadow, one classed still, 0x40: not the structure, the first-person models, the
@@ -99,12 +102,13 @@ uint lt2_vis_instance_at(uint instance)
 }
 
 // the triangle's corners' indices into its mesh's attributes (6 words a corner: uv, the packed normal, ...) and
-// positions (3 floats a corner, the mesh's space), and the attributes' and positions' first words. False where v has
-// no triangle or its mesh's record is empty
-bool lt2_vis_corners(Lt2Vis v, out uvec3 index, out uint attributes, out uint positions)
+// positions (3 floats a corner, the mesh's space), the attributes' and positions' first words, and a skinned object's
+// posed vertices' (lt/hit_skinned.glsl's hit_skinned_at: 0 none, the positions and directions the hit table's). False
+// where v has no triangle or its mesh's record is empty
+bool lt2_vis_corners(Lt2Vis v, out uvec3 index, out uint attributes, out uint positions, out uint skinned)
 {
     index = uvec3(0u);
-    attributes = positions = 0u;
+    attributes = positions = skinned = 0u;
     if (v.kind == LT2_VIS_KIND_NONE || v.mesh == 0u || v.mesh >= HIT_MESHES)
         return false;
     uint record = v.mesh << 2;
@@ -114,7 +118,15 @@ bool lt2_vis_corners(Lt2Vis v, out uvec3 index, out uint attributes, out uint po
     positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
     uint corners = table.words[record] + v.triangle * 3u;
     index = uvec3(table.words[corners], table.words[corners + 1u], table.words[corners + 2u]);
+    skinned = hit_skinned_at(v.instance);
     return true;
+}
+
+// a corner's place in the instance's space, a skinned object's posed (index, positions and skinned:
+// lt2_vis_corners')
+vec3 lt2_vis_position(uint skinned, uint positions, uint index)
+{
+    return hit_skinned_position(skinned, positions, index);
 }
 
 // the instance's object-to-world transform this frame (the scene copy's, row-major 3x4)
@@ -135,17 +147,15 @@ bool lt2_vis_world(Lt2Vis v, out vec3 p, out vec3 n)
 {
     p = n = vec3(0.0);
     uvec3 index;
-    uint attributes, positions;
-    if (!lt2_vis_corners(v, index, attributes, positions))
+    uint attributes, positions, skinned;
+    if (!lt2_vis_corners(v, index, attributes, positions, skinned))
         return false;
     mat4x3 to_world = lt2_vis_to_world(v.instance);
     vec3 local = vec3(0.0), normal = vec3(0.0);
     for (int corner = 0; corner < 3; corner++)
     {
-        uint where = positions + index[corner] * 3u;
-        local += v.bary[corner] * uintBitsToFloat(uvec3(table.words[where], table.words[where + 1u],
-            table.words[where + 2u]));
-        normal += v.bary[corner] * lt2_unfold(unpackSnorm2x16(table.words[attributes + index[corner] * 6u + 2u]));
+        local += v.bary[corner] * lt2_vis_position(skinned, positions, index[corner]);
+        normal += v.bary[corner] * normalize(hit_skinned_normal(skinned, attributes, index[corner]));
     }
     p = to_world * vec4(local, 1.0);
     n = normalize(mat3(to_world) * normal);

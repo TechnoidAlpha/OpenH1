@@ -15,7 +15,8 @@
 //         vec3 q = lt2_light_point(l, m, lt2_light_centre(l, m, first_person), p, xi);
 //         vec3 e = lt2_light_unshadowed(l, m, q, p, n, shaded);   // then one shadow ray from p to q
 //     }
-// The list is strongest first (at the cell), at most LT2_CELL_CAP. A light's light is E / pi at p as the old pass has
+// The list is strongest first (at the cell), every light that reaches the cell (no cap: as long as the lights are
+// many). A light's light is E / pi at p as the old pass has
 // it (lt/di.glsl's di_light for a point of its disk: its units, falloff, cone, gel): power x profile x
 // max(dot(shaded, l), 0) x the range window x the gel, zero where the geometric normal faces away. A sun's: power x
 // max(dot(shaded, axis), 0) x the share of its disk seen (lt2_sun_direction samples the disk as the old pass's
@@ -27,17 +28,23 @@
 // one light (xgpu_vulkan_lt2.h's struct xgpu_vulkan_lt2_light; xgpu_vulkan_lt2_lights_grid.h's texels 0 to 3)
 struct Lt2Light
 {
-    vec4 position;   // xyz the emitter's middle; w the range (0 none: no window). A sun: xyz its direction toward it, w 0
+    vec4 position;   // xyz the emitter's middle; w the range (0 none: no window). A sun: xyz its direction toward it, w
+                     // its rays' reach (lt2_sun_reach)
     vec4 colour;     // linear rgb power; w the cone's outer cosine (-1 none; a sun: its disk's half angle's cosine)
-    vec4 axis;       // a spot's or panel's axis (forward; a sun's direction); w the shape (LT2_LIGHT_*)
-    vec4 extent;     // x the emitter's radius (a sun: its angular diameter, radians), y the gel: 0 none, -1 the
-                     // flashlight's cookie, k > 0 the hit set's gel cube k - 1, z the gel's half width (tan), w the
-                     // cone's inner cosine (-1 none; a hard edge where it is no more than the outer)
+    vec4 axis;       // a spot's or panel's axis (forward; a sun's direction; a line's along it); w the shape
+                     // (LT2_LIGHT_*)
+    vec4 extent;     // x the emitter's radius (a sun: its angular diameter, radians; a line: its body's, across it), y
+                     // the gel: 0 none, -1 the flashlight's cookie, k > 0 the hit set's gel cube k - 1, z the gel's half
+                     // width (tan; a line: its half length), w the cone's inner cosine (-1 none; a hard edge where it is
+                     // no more than the outer)
 };
 #define LT2_LIGHT_POINT 0
 #define LT2_LIGHT_SPOT 1
 #define LT2_LIGHT_PANEL 2
 #define LT2_LIGHT_SUN 3
+// a long glow (a beam, a column: xgpu_vulkan_lt2_lights_grid.c's lt2_lamps): its power spread evenly along a segment,
+// its middle +- extent.z along axis, no gel. Its range (position.w) from the segment, as every distance of it is
+#define LT2_LIGHT_LINE 4
 
 // the rest of a light's row (texels 4 to 7)
 struct Lt2LightMore
@@ -47,32 +54,58 @@ struct Lt2LightMore
     vec3 left;
     uint unlit;       // the instance it leaves unlit (0 none: a projectile's or a "don't light own object" light's owner)
     vec3 gel_origin;  // where the cookie is projected from (the view's flashlight: behind the eye; its emitter is its lamp)
-    uint owner;       // the instance its shadow rays leave out (its top parent's; 0 none)
+    uint owner;       // the instance its shadow rays leave out (its object's, a held weapon's holder's; 0 none)
     uint carrier;     // the instance it is on, left out by its shadow rays too (0 none)
     uint id;          // its id's hash (20 bits; the block's light alone: 0x80000 | its row)
+    uint emitter;     // an object's glow (LT2_LIGHT_FLAG_INSTANCES): its glowing instance's id plus one (the scene's,
+                      // as a ray query and the vis name it), which its rays pass and it leaves unlit; 0 none
 };
 #define LT2_LIGHT_FLAG_FIRST_PERSON 1u
 #define LT2_LIGHT_FLAG_FLASHLIGHT 2u
+// the flashlight's light over its derived power (lt2_light_unshadowed)
+#ifndef LT2_FLASHLIGHT_GAIN
+#define LT2_FLASHLIGHT_GAIN 4.0
+#endif
 #define LT2_LIGHT_FLAG_NO_SPECULAR 4u
 #define LT2_LIGHT_FLAG_PROJECTILE 8u
 #define LT2_LIGHT_FLAG_MODELS_ONLY 16u
 #define LT2_LIGHT_FLAG_STILL 32u
 #define LT2_LIGHT_FLAG_BLOCK_ONLY 64u
 #define LT2_LIGHT_FLAG_SKY 128u
+#define LT2_LIGHT_FLAG_LIGHTMAP 256u
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_INSTANCES: an object's glow named by its emitter, texel 5's w its
+// glowing instance's id plus one (0 none: its emitter one no ray meets), not its owner: its holder, a held weapon's
+// owner, is lit by it and shadows it, a vehicle's legs about its glowing ring shadow it. Its rays end at its middle)
+#define LT2_LIGHT_FLAG_INSTANCES 1024u
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_HEADLIGHT: a vehicle's lamp, a spot with a gel on a vehicle, the list's
+// XGPU_LT_LIGHT_HEADLIGHT)
+#define LT2_LIGHT_FLAG_HEADLIGHT 2048u
+// a vehicle's headlight over its derived power (lt2_light_unshadowed) and over the game's term (lt/lt2_direct_classic.
+// glsl's lt2_light_classic): the game's lamp, classic's, is a fortieth of b30's sun on the ground ahead, as real
+// headlights are by day, and its beam and the spot it lights did not read at all where the eye is adapted to the sun;
+// this many times it they read by day, and more in shade and at night, where the eye opens up
+#ifndef LT2_HEADLIGHT_GAIN
+#define LT2_HEADLIGHT_GAIN 16.0
+#endif
 
-// (xgpu_vulkan_lt2_lights_grid.h's)
-#define LT2_LIGHT_ROW_CHANGING 8u
-#define LT2_LIGHT_ROW_STILL 264u
+// (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', as many as there are, the changing
+// lights' after them (their first row the lane's w over 2, its room grown with the still set), as many as there are;
+// a cell's entry one texel; the cells' lists in lane D's third buffer, a word a light)
+#define LT2_LIGHT_ROW_STILL 8u
+#define LT2_LIGHT_ROW_CHANGING (pass.lane[LT2_LANE_LIGHTS].w >> 1u)
+// (the lane's w's low bit: the frame has the cookie and the falloff)
+#define LT2_LIGHTS_COOKIE_ON ((pass.lane[LT2_LANE_LIGHTS].w & 1u) != 0u)
 #define LT2_CELL 4.0
-#define LT2_CELL_CAP 24u
-#define LT2_GRID_WIDTH 128
+#define LT2_GRID_WIDTH 64
 #define LT2_COOKIE_ROW 2048
+#define LT2_LISTS_BUFFER (LT2_BUFFER_OWN_LIGHTS + 2)
 #define LT2_COOKIE_SIZE 80
 
-// (the hit set's gel cubes, xgpu_vulkan_rt_gels' entries: lt/e1.frag's gels)
+// (the hit set's gel cubes: xgpu_vulkan_rt.c's set 1 binding 4)
 #ifndef LT2_GELS_DECLARED
 #define LT2_GELS_DECLARED
-layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[8];
+// (one a scene texture slot: xgpu_stream.h's XGPU_WORLD_RT_TEXTURES, each slot's cube, a stand-in where it has none)
+layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[512];
 #endif
 
 // what this file gives beyond the contract's stub (lane F tests them)
@@ -91,6 +124,12 @@ Lt2Light lt2_light_record(uint row)
         texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(3, r), 0));
 }
 
+// a light's flags alone (texel 4's w: LT2_LIGHT_FLAG_*), without the rest of its row
+uint lt2_light_flags(uint row)
+{
+    return floatBitsToUint(texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(4, int(row)), 0).w);
+}
+
 Lt2LightMore lt2_light_more(uint row)
 {
     int r = int(row);
@@ -107,6 +146,12 @@ Lt2LightMore lt2_light_more(uint row)
     m.owner = uint(t6.w);
     m.carrier = uint(t7.x);
     m.id = uint(t7.y);
+    m.emitter = 0u;
+    if ((m.flags & LT2_LIGHT_FLAG_INSTANCES) != 0u)
+    {
+        m.emitter = m.unlit;
+        m.unlit = m.owner = 0u;
+    }
     return m;
 }
 
@@ -122,6 +167,13 @@ int lt2_sun_count()
 Lt2Light lt2_sun(int index)
 {
     return lt2_light_record(uint(index));
+}
+
+// how far a sun's rays reach (an occluder farther along them casts no shadow): the sky tag's test distance, the light's
+// own (lt_lights_build.c), as the lightmap tool traced it; LT2_SUN_TOOL_REACH where the light does not say
+float lt2_sun_reach(Lt2Light sun)
+{
+    return sun.position.w > 0.0 ? sun.position.w : LT2_SUN_TOOL_REACH;
 }
 
 // a direction toward a point of the sun's disk for xi in [0, 1)^2 (its angular diameter's cone, sampled evenly over
@@ -147,21 +199,17 @@ uvec2 lt2_lights_at(vec3 p)
     ivec3 c = clamp(ivec3(floor(p / LT2_CELL)), ivec3(-1023, -1023, -511), ivec3(1022, 1022, 510));
     uint key = uint(c.x + 1024) | uint(c.y + 1024) << 11 | uint(c.z + 512) << 22;
     ivec3 m = c & ivec3(63, 63, 31);
-    ivec2 texel = ivec2(m.x * 2, m.z * 64 + m.y);
-    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], texel, 0);
+    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(m.x, m.z * 64 + m.y), 0);
     if (head.x != key)
         return uvec2(0u);
-    // (the list's bytes from the entry's ninth)
-    return uvec2(uint(texel.y * LT2_GRID_WIDTH + texel.x) * 16u + 8u, min(head.y, LT2_CELL_CAP));
+    // (the list's first word in the lists' buffer, its count)
+    return uvec2(head.z, head.y);
 }
 
 // the list's index-th light's row in the lights' image (an index of lt2_lights_at's range)
 uint lt2_light_row(uint index)
 {
-    int t = int(index >> 4);
-    uvec4 words = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(t & (LT2_GRID_WIDTH - 1), t / LT2_GRID_WIDTH), 0);
-    uint word = words[(index >> 2) & 3u];
-    return LT2_LIGHT_ROW_CHANGING + ((word >> ((index & 3u) * 8u)) & 255u);
+    return LT2_LIGHT_ROW_CHANGING + lt2_buffers[LT2_LISTS_BUFFER].words[index];
 }
 
 // the list's index-th light (an index of lt2_lights_at's range)
@@ -214,7 +262,7 @@ float lt2_cookie_byte(int x, int y)
 
 float lt2_cookie(float a, float b)
 {
-    if (pass.lane[LT2_LANE_LIGHTS].w == 0u)
+    if (!LT2_LIGHTS_COOKIE_ON)
         return 1.0;
     vec2 xy = (vec2(sign(a) * sqrt(abs(a)), sign(b) * sqrt(abs(b))) * 0.5 + 0.5) * float(LT2_COOKIE_SIZE) - 0.5;
     vec2 f = floor(xy), t = xy - f;
@@ -224,8 +272,88 @@ float lt2_cookie(float a, float b)
         mix(lt2_cookie_byte(i0.x, i1.y), lt2_cookie_byte(i1.x, i1.y), t.x), t.y);
 }
 
+// the emitter's point nearest p: a line light's on its segment, any other light's its middle
+vec3 lt2_light_nearest(Lt2Light l, vec3 p)
+{
+    if (int(l.axis.w + 0.5) != LT2_LIGHT_LINE)
+        return l.position.xyz;
+    return l.position.xyz + l.axis.xyz * clamp(dot(p - l.position.xyz, l.axis.xyz), -l.extent.z, l.extent.z);
+}
+
+// the distance squared from the emitter (a line's segment, any other's middle) to the box low..high: the two nearest
+// points by turns (each convex: a middle's exact at once, a segment's within a hair after three)
+float lt2_light_box_d2(Lt2Light l, vec3 low, vec3 high)
+{
+    vec3 q = lt2_light_nearest(l, 0.5 * (low + high)), b = clamp(q, low, high);
+    for (int k = 0; k < 3; k++)
+    {
+        q = lt2_light_nearest(l, b);
+        b = clamp(q, low, high);
+    }
+    return dot(q - b, q - b);
+}
+
+// a line light's light at p as E / pi, unshadowed and before its window: its emission along it P / 2h (1 + k s / h), s
+// from its middle, k its ramp (extent.w, -1 to 1: a beam hottest at its foot and thinning as it rises; its power P
+// whatever k is), each piece a point, cos / d^2 integrated exactly over it, the cosine toward shaded, the part behind
+// the geometric normal's plane cut off (the segment's points relative to p, v + t u: v from p square to the axis, t
+// along it, s = t - along; n.(v + t u) > 0 the part in front). The axis's distance floored by the emitter's body
+// (extent.x) as a sphere's is. Its limit as h goes to 0 is a point's cos / d^2: the same light, made long
+float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
+{
+    vec3 u = l.axis.xyz, c = l.position.xyz - p;
+    float h = max(l.extent.z, 1.0e-4), along = dot(c, u);
+    vec3 v = c - along * u;
+    float t0 = along - h, t1 = along + h, nv = dot(n, v), nu = dot(n, u);
+    if (abs(nu) > 1.0e-6)
+    {
+        float cut = -nv / nu;
+        if (nu > 0.0)
+            t0 = max(t0, cut);
+        else
+            t1 = min(t1, cut);
+    }
+    else if (nv <= 0.0)
+        return 0.0;
+    if (!(t1 > t0))
+        return 0.0;
+    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), d = sqrt(d2);
+    float r0 = sqrt(d2 + t0 * t0), r1 = sqrt(d2 + t1 * t1), a = dot(shaded, v), b = dot(shaded, u);
+    float k = clamp(l.extent.w, -1.0, 1.0);
+    // (of (a + b t) / (d2 + t^2)^(3/2) from t0 to t1, by t^0, t^1, t^2: i0 = t / (d2 r), i1 = -1 / r,
+    // i2 = asinh(t / d) - t / r)
+    float i0 = t1 / (d2 * r1) - t0 / (d2 * r0), i1 = 1.0 / r0 - 1.0 / r1;
+    float i2 = asinh(t1 / d) - asinh(t0 / d) - t1 / r1 + t0 / r0;
+    float e = (1.0 - k * along / h) * (a * i0 + b * i1) + (k / h) * (a * i1 + b * i2);
+    return max(e, 0.0) / (2.0 * h);
+}
+
+// a line light's point that gives p the most light, for p's shadow ray (n the receiver's normal): its integrand's
+// peak, (a + b t) / (d2 + t^2)^(3/2) at t = 2 b d2 / (3 a + sqrt(9 a^2 + 8 b^2 d2)) (a = n.v, b = n.u), kept on the
+// segment's part in front of p. Its nearest point is that for a wall beside it (b = 0); for the ground under a column
+// the peak is up it, where the light comes from, not at its foot behind a ledge
+vec3 lt2_line_peak(Lt2Light l, vec3 p, vec3 n)
+{
+    vec3 u = l.axis.xyz, c = l.position.xyz - p;
+    float h = max(l.extent.z, 1.0e-4), along = dot(c, u);
+    vec3 v = c - along * u;
+    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), a = dot(n, v), b = dot(n, u);
+    float t = 2.0 * b * d2 / max(3.0 * a + sqrt(9.0 * a * a + 8.0 * b * b * d2), 1.0e-8);
+    float t0 = along - h, t1 = along + h;
+    if (abs(b) > 1.0e-6)
+    {
+        float cut = -a / b;
+        if (b > 0.0)
+            t0 = max(t0, cut);
+        else
+            t1 = min(t1, cut);
+    }
+    return p + v + u * clamp(t, t0, max(t0, t1));
+}
+
 // the light's gel at p (linear: the old pass's pow(gel, 2.2)): 1 none; the cookie's from the gel's origin (0 outside
-// its frame), a gel cube's from the emitter's middle (lt/e1.frag's gel_cube)
+// its frame), a gel cube's from the emitter's middle (lt/e1.frag's gel_cube), the flashlight's cube from the gel's
+// origin (its texels whole: the cookie's 80 squared, warped, lost the gel's rings)
 vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
 {
     if (l.extent.y == 0.0)
@@ -242,7 +370,8 @@ vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
             return vec3(0.0);
         return vec3(pow(max(lt2_cookie(a, b), 0.0), 2.2));
     }
-    vec3 v = p - l.position.xyz;
+    // (the flashlight's gel from where the game projects it, behind the eye, as the cookie is: its lamp is its emitter)
+    vec3 v = p - ((m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? m.gel_origin : l.position.xyz);
     vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.y) - 1)], vec3(dot(v, f), dot(v, m.left),
         dot(v, m.up)), 0.0).rgb;
     return pow(max(c, vec3(0.0)), vec3(2.2));
@@ -262,7 +391,10 @@ vec3 lt2_light_centre(Lt2Light l, Lt2LightMore m, bool first_person)
 vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
 {
     vec2 disk = lt2_concentric(xi) * l.extent.x;
-    if (int(l.axis.w) == LT2_LIGHT_POINT)
+    // (a line's: its disk about its segment's point nearest p)
+    if (int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
+        centre += l.axis.xyz * clamp(dot(p - centre, l.axis.xyz), -l.extent.z, l.extent.z);
+    if (int(l.axis.w) == LT2_LIGHT_POINT || int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
     {
         vec3 w = normalize(p - centre);
         vec3 a = normalize(abs(w.z) < 0.9 ? cross(w, vec3(0.0, 0.0, 1.0)) : cross(w, vec3(1.0, 0.0, 0.0)));
@@ -276,6 +408,13 @@ vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
 // outside its cone (the old pass's di_light; the window and the profile's floor by the emitter's radius as there)
 vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, vec3 shaded)
 {
+    // (a line's: its segment's whole, whatever point of it q is; its window from its nearest point)
+    if (int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
+    {
+        float lit = lt2_line_light(l, p, n, shaded) * lt2_range_window(length(lt2_light_nearest(l, p) - p),
+            l.position.w);
+        return lit > 0.0 ? l.colour.rgb * lit : vec3(0.0);
+    }
     vec3 to = q - p;
     float d2 = max(dot(to, to), 1.0e-8), d = sqrt(d2);
     vec3 dir = to / d;
@@ -301,7 +440,11 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
     float lit = profile * max(dot(shaded, dir), 0.0) * window;
     if (lit <= 0.0)
         return vec3(0.0);
-    return l.colour.rgb * lit * lt2_light_gel(l, m, p);
+    // (the flashlight LT2_FLASHLIGHT_GAIN times its derived power: the game's light reads dim beside a torch
+    // ray-traced, and the view's eye adaptation (lt2_final.comp's exposure) takes the hot spot close up)
+    float gain = (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_GAIN :
+        (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_GAIN : 1.0;
+    return l.colour.rgb * (lit * gain) * lt2_light_gel(l, m, p);
 }
 
 // the light at p from its emitter's middle, unshadowed, as E / pi, the one definition every lane lights by (lane C's
@@ -321,6 +464,7 @@ vec3 lt2_light_irradiance(Lt2Light light, vec3 p, vec3 n)
     none.owner = 0u;
     none.carrier = 0u;
     none.id = 0u;
+    none.emitter = 0u;
     light.extent.y = 0.0;
     return lt2_light_unshadowed(light, none, light.position.xyz, p, n, n);
 }
@@ -344,9 +488,9 @@ vec3 lt2_light_gel(uint index, vec3 p)
     return lt2_light_gel(lt2_light_record(row), lt2_light_more(row), p);
 }
 
-// x its owner (the flashlight's wearer: its top parent), y its carrier (the part it is on), z the instance it leaves
-// unlit (a projectile's own body): the scene's instances' custom indices (the owner, world_rt_owner's), 0xffffffff
-// none
+// x its owner (the flashlight's wearer; a held weapon's holder), y its carrier (the part it is on), z the instance it
+// leaves unlit (a projectile's own body): the scene's instances' custom indices (the owner, world_rt_owner's),
+// 0xffffffff none
 uvec3 lt2_light_owners(uint index)
 {
     Lt2LightMore m = lt2_light_more(lt2_light_row(index));

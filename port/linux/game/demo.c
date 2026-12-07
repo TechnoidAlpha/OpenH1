@@ -158,6 +158,7 @@ void *main_port_demo_state(short part, long *size);
 void *main_port_demo_saving_state(long *size);
 void *scripted_camera_port_demo_state(long *size);
 unsigned long network_standard_demo_rules(void);
+long network_standard_max_bodies(void);
 extern struct game_variant game_variant_global;
 void main_build_identity(long *number, char *flavor, size_t flavor_size, char *repository, size_t repository_size,
 	char *version, size_t version_size);
@@ -409,6 +410,8 @@ static struct
 	long rate;
 	/* the recorded game's rules (_demo_rule_*: the header's) */
 	unsigned long rules;
+	/* ... and the dead bodies it kept (game.max_bodies: the header's) */
+	long max_bodies;
 	/* the records of a tick's code (D, F, I, L) the playback's code did not
 	take, left at a sub-step's or the tick's end: its code ran otherwise
 	than the recording's (it has parted, or is about to) */
@@ -1011,6 +1014,8 @@ static void demo_header_write(
 			/* (the game's rules this machine's settings would give a game
 			of the playback's machine otherwise: network_standard.c) */
 			network_standard_demo_rules(),
+			/* (the dead bodies the game keeps: garbage_bodies.c) */
+			(unsigned long)network_standard_max_bodies(),
 		};
 		long index;
 
@@ -2818,6 +2823,15 @@ boolean demo_playback_rules(
 	return TRUE;
 }
 
+boolean demo_playback_max_bodies(
+	long *bodies)
+{
+	if (!demo_player.playing)
+		return FALSE;
+	*bodies = demo_player.max_bodies;
+	return TRUE;
+}
+
 /* (only inside the ticks: the frames, the menus and the netcode stay
 those of a game of this machine's own. A multiplayer game's ticks run as
 this machine's, as they always did: what the host decided by its machines
@@ -3877,6 +3891,7 @@ static boolean demo_playback_open(
 	demo_player.rate = (long)demo_read_u32(header + 96);
 	demo_player.difficulty = (long)demo_read_u32(header + 100);
 	demo_player.rules = demo_read_u32(header + 120);
+	demo_player.max_bodies = (long)demo_read_u32(header + 124);
 	header[128 + DEMO_MAP_NAME_SIZE - 1] = 0;
 	snprintf(demo_player.map_name, sizeof(demo_player.map_name), "%s", (char const *)header + 128);
 	if (demo_player.connection != _game_connection_local && demo_player.connection != _game_connection_network_server)

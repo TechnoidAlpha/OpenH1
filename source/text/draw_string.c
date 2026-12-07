@@ -325,13 +325,19 @@ static void draw_string_port_line_begin(
 	return;
 }
 
+/* port: a Unicode string's mark that lights the words after it white, up
+to the next one (U+E000, of the Private Use Area, in no font: no glyph, no
+width); GOAT Settings' help, its *words* (goat_help_lit) */
+#define DRAW_STRING_PORT_LIT 0xE000
+
 /* port: whether a character ends a run: a tab, a line's end, the string's
-end, or a code of a style or a justification ("|" and a letter) */
+end, a code of a style or a justification ("|" and a letter), or the mark
+that lights words (DRAW_STRING_PORT_LIT) */
 static boolean draw_string_port_run_break(
 	word character)
 {
 	return character == 0 || character == '\t' || character == '\r' || character == '\n' ||
-		(character & 0xFF00) == 0x7C00;
+		(character & 0xFF00) == 0x7C00 || character == DRAW_STRING_PORT_LIT;
 }
 
 /* port: (draw_string.h) */
@@ -1128,6 +1134,9 @@ static void draw_unicode_string_partial(
 	if (clip_left < clip_right && clip_top < clip_bottom)
 	{
 		struct parse_string_state state;
+		/* port: (lit: the marks that light words before the line, odd) */
+		boolean lit = FALSE;
+		short mark_index;
 
 		parse_string_new(
 			&state,
@@ -1138,6 +1147,11 @@ static void draw_unicode_string_partial(
 			&font_drawing_globals.current_color);
 		/* port: the line, for the high-res text's runs (draw_string_port_run) */
 		draw_string_port_line_begin(string, TRUE, string_index, string_length);
+		for (mark_index = 0; mark_index < string_index; mark_index++)
+		{
+			if (string[mark_index] == DRAW_STRING_PORT_LIT)
+				lit = !lit;
+		}
 
 		for (state.string_index = string_index; state.string_index < string_length; )
 		{
@@ -1148,6 +1162,13 @@ static void draw_unicode_string_partial(
 			struct font_character *character;
 
 			parse_unicode_string(&state);
+			if (state.character == DRAW_STRING_PORT_LIT)
+			{
+				lit = !lit;
+				continue;
+			}
+			if (lit)
+				character_color = (character_color & 0xFF000000) | 0x00FFFFFF;
 			character = font_get_character_by_ascii_code(state.font_header, state.character);
 			if (character)
 			{

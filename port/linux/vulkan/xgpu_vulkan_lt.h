@@ -42,7 +42,9 @@ pass's */
 void xgpu_vulkan_lt_sky_atlas(struct xgpu_vulkan_image *atlas, const float (*basis)[3][3]);
 int xgpu_vulkan_lt_sky_frame(int light, int cut);
 void xgpu_vulkan_lt_sky_prepare(void);
-/* (lt2's bake, xgpu_vulkan_lt2_bake.c: LT2_IMAGE_SKY) the sky map as
+/* (lt2's lanes that see the drawn sky, bound by xgpu_vulkan_lt2_bake.c as
+LT2_IMAGE_SKY: the reflections, the air; not the bake or lane G's probes,
+whose sky is the sky tag's) the sky map as
 xgpu_vulkan_lt_sky_frame last made it whole (lt/sky.glsl's layout), NULL
 none (no map, or one not whole: a draw of it not drawn) */
 struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_image(void);
@@ -81,6 +83,10 @@ void xgpu_vulkan_lt_drawn_pass(struct xgpu_world_ao_pass *pass, const float draw
 decals' light (decals: RGBA16F, the window's size; xgpu_vulkan_stream.c's
 decal_draw) added to the pass's; decals_alone: drawn again at the pixels a
 decal drew alone (its alpha past 0). FALSE not drawn */
+/* whether the pixels the next compose does not light are the window's clear
+(no sky drawn into it this frame): their fog then the medium's at the far
+clip (lt/compose.frag's fog_undrawn) */
+void xgpu_vulkan_lt_compose_clear(int clear);
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
 	int decals_alone);
@@ -116,9 +122,10 @@ gave them */
 void xgpu_vulkan_lt_fog_given(const float constants[4][4]);
 void xgpu_vulkan_lt_fog_colours(uint32_t atmospheric, uint32_t planar);
 /* ... or the window's fog as the game sent it (xgpu_stream.h's FOG), which
-then stands in for both from that window's frame on */
+then stands in for both from that window's frame on, with the share of it
+drawn at Classic's brightness on the level (the record's classic) */
 void xgpu_vulkan_lt_fog_record(const float plane[4], const float atmospheric[4], const float planar[4],
-	const float colours[2][4]);
+	const float colours[2][4], float classic);
 /* the atmospheric fog's eye share the game's fog pass drew with
 (rasterizer_xbox_environment_fog.c: the eye's height over the atmospheric
 fog's maximum distance, or 1 where the fog's atmosphere is dominant): 1
@@ -131,8 +138,9 @@ near density over its far and its colour (8-bit r << 16 | g << 8 | b); all
 zero: no fog screen */
 void xgpu_vulkan_lt_fog_screen_ramp(const float ramp[4]);
 /* the window's fog now, for the eye given: fog[0..2] lt/fog.glsl's struct Fog,
-fog[3][0] the atmosphere dominant at the eye; 0 where the window has no fog
-(lt2's lit air and volume) */
+fog[3][0] the atmosphere dominant at the eye, fog[3][1] the share of it lit
+physically on the level (1 where no record said: lt_fog_levels.c); 0 where
+the window has no fog (lt2's lit air and volume) */
 int xgpu_vulkan_lt_fog_now(const float eye[3], float fog[4][4]);
 /* the fog screen's depth ramp now (near, far, the near density over the far,
 the colour; all zero none), for lt2's volume */

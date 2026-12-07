@@ -130,6 +130,10 @@ in the lobby (a client, which the record cannot tell, offers it in any OpenH1
 game and its host decides); never in a Legacy game; this machine's setting
 as the map began in a game of its own; a demo's recording's in its playback */
 boolean network_standard_ally_weapon_swap(void);
+/* the dead bodies a multiplayer game keeps (garbage_bodies.c): this
+machine's game.max_bodies as the map began, the host's; a client's none (it
+collects nothing); a demo's recording's in its playback */
+long network_standard_max_bodies(void);
 /* the host's own word on it (Host Controls' row), and its change (the
 host's, in an OpenH1 game, its clients told; a game of this machine's own):
 FALSE if this game has no such rule to change (a Legacy game, a client's) */

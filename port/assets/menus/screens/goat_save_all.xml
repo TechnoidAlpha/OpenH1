@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- The question as GOAT Settings' changes' SAVE ALL is pressed (screens/goat_changes.xml), a pop-up over them: OK
-saves every change waiting as APPLY does and goes back to Settings (KEEP or REVERT asked there for a display change);
-CANCEL and B close the question. -->
+<!-- The question as GOAT Settings' changes' SAVE is pressed (screens/goat_changes.xml), a pop-up over Settings in the
+changes' place: OK saves every change waiting as APPLY does (KEEP or REVERT asked over Settings for a display
+change); CANCEL goes back to the changes ("goat changes" opens them again in its place); B closes it. -->
 <screen name="goat_save_all">
 	<dialog title="ARE YOU SURE?" text="Save all changes?" style="alert">
 		<list focus="cancel">
 			<item id="ok" label="OK" do="goat changes save ok"/>
-			<item id="cancel" label="CANCEL" do="back"/>
+			<item id="cancel" label="CANCEL" do="goat changes"/>
 		</list>
 	</dialog>
 </screen>

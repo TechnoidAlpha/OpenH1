@@ -20,6 +20,8 @@ unsigned long system_milliseconds(void);
  * allocations (including calloc), so keep their original matching frees. */
 #undef malloc
 #undef free
+#undef calloc
+#undef strdup
 
 #define MCC_RESOURCE_METADATA_LIMIT 0x1000000u
 struct mcc_resource_item { uint32_t name, size, offset; };

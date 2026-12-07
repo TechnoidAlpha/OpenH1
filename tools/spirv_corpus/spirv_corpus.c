@@ -584,6 +584,19 @@ static void hdr_programs(void)
 			}
 		}
 	}
+	/* (a lens flare over the tone mapped view on an HDR display, no boost
+	and the most: XGPU_HDR_FLARE) */
+	for (tag = 0; tag < 2; tag++)
+	{
+		synthetic_base(&program);
+		synthetic_stage(&program, 0, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+		program.hdr = XGPU_HDR_FLARE(tag ? XGPU_HDR_BOOST_MOST : 0);
+		memset(&options, 0, sizeof(options));
+		options.input_samples = 1;
+		snprintf(name, sizeof(name), "hdr-flare%u", tag);
+		emit(name, "display.hdr's lens flare over the view", xgpu_spirv_pixel_shader(&program, &options, &module),
+			&module);
+	}
 	/* (the structure's lightmap pass: the dynamic lights past white, and
 	that with a ceiling, which the front end never gives it, still valid) */
 	for (tag = 0; tag < 2; tag++)

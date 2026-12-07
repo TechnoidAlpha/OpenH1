@@ -320,6 +320,10 @@ grid (world_ao_grid). count < 0: none (the window draws as without it,
 from here on) */
 void halo_world_ao_window(float const field[2][4], float const parameters[2][4], float const (*proxies)[3][4],
 	int count, float const grid[2][4], unsigned int const (*cells)[4]);
+/* the next window's owner slots' lighting points (by slot, owners of them:
+world_scene_lighting_samples'), which the ray-traced lighting measures its
+own light at (xgpu_stream.h's struct xgpu_world_ao_block's lighting) */
+void halo_world_ao_lighting(float const (*points)[5][4], int owners);
 /* the object drawn next: its slot among the window's proxies' owners
 (WORLD_AO_OWNER_NONE: none, the structure; WORLD_AO_OWNER_UNLIT: drawn
 without the occlusion), its reference, the field's occlusion at its
@@ -371,13 +375,15 @@ struct world_rt_material_eval;
 struct world_rt_material_frame;
 void halo_world_rt_material_evals(struct world_rt_material_eval const *evals, unsigned long count);
 void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, unsigned long count);
-/* the next draws' material for the material pass, its index among the
-ray-traced scene's plus one (0: none; ~/dev/rt2-material-pass.md, M1b),
-the view's axis (the camera's forward, three floats; NULL as it was), and
+/* the next draws' material for the material pass (~/dev/rt2-material-
+pass.md, M1b), named whatever the setting: its shader (NULL none), its
+permutation and whether it is an environment shader drawn on a model (the
+material world_rt_material_of or _of_model finds, with the pass on), the
+view's axis (the camera's forward, three floats; NULL as it was), and
 whether the draw is the pre-pass's twin too, a model's own draw (1, the
-first-person weapon's 2) or the material pass's alone (0, the structure's
-texture pass drawn again) */
-void halo_world_rt_material_draw(unsigned long material, float const *view_axis, int twin);
+first-person weapon's 2), a structure's lightmap pass (3) or the material
+pass's alone (0, the structure's texture pass drawn again) */
+void halo_world_rt_material_draw(void const *shader, short permutation, int as_model, float const *view_axis, int twin);
 void halo_world_ao_instances(struct world_ao_instance const *instances, unsigned long count);
 /* ... the instances that moved since the last instances or moves handed
 (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_MOVES: as its struct

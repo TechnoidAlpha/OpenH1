@@ -119,6 +119,8 @@ symbols in this file:
 #include "models/models.h"
 #include "networking/network_connection.h"
 #include "objects/objects.h"
+#include "objects/object_lights.h" /* port: (the flashlight's helmet marker) */
+#include "physics/collisions.h" /* port: (the flashlight's lamp kept out of the walls) */
 #include "rasterizer/rasterizer_model_types.h"
 #include "render/render.h"
 #include "saved games/game_state.h"
@@ -1106,11 +1108,117 @@ boolean first_person_weapon_center_flashlight(
 	return centered;
 }
 
-/* port: the enhanced flashlight's shadows (port/linux/game/dynamic_lights.c)
-cast from its lamp on the weapon in hand, where its barrel is (its primary
-trigger marker, else its flashlight marker): the game shines it from the
-view's own axis, from which no shadow is ever seen beside what casts it;
-FALSE where the unit's first-person weapon is not drawn */
+/* port: the enhanced flashlight's lamp (port/linux/game/dynamic_lights.c,
+lt_lights.c): where its light comes from and its shadows are cast from;
+FALSE where the unit's first-person weapon is not drawn (the view's frame
+is its). The game shines it from the view's own axis, behind the eye (its
+gel's projection, first_person_weapon_center_flashlight, which still aims
+the beam at the crosshair), from which no shadow is ever seen beside what
+casts it. The lamp is the helmet light: the unit's own flashlight's marker
+on its body (object_port_flashlight_marker: where the third-person view and
+the other players see it), as it stands off the head marker in the head's
+looking frame, set off the eye by as much in the view's frame, so it turns
+and crouches with the view. Where the unit's model has no such marker (or
+its marker is not on the head: more than LAMP_HEAD_REACH from it), at the
+weapon in hand's barrel (its primary trigger marker, else its flashlight
+marker) brought back to the eye's depth, below and beside the view's axis */
+#define LAMP_HEAD_REACH 0.3f
+/* (the lamp set out from the eye by at least this much to the marker's side
+and above it: the helmet's own lamp, a few centimeters off the eye, hid
+every shadow it cast behind what cast it (a grunt in the beam cast none
+the player could see); out here a character's shadow falls beside it on the
+floor and the walls, the beam still aimed at the crosshair) */
+#define LAMP_SHADOW_SIDE 0.2f
+#define LAMP_SHADOW_ABOVE 0.24f
+/* (how far short of a surface about the head the lamp stays) */
+#define LAMP_WALL_MARGIN 0.02f
+
+static boolean first_person_weapon_helmet_lamp(
+	long unit_index,
+	struct first_person_weapon const *first_person_weapon,
+	real_point3d *position)
+{
+	struct unit_datum *unit= unit_get(unit_index);
+	char const *marker_name= object_port_flashlight_marker(unit_index);
+	struct object_marker head, lamp;
+	real_vector3d look, up, left, view_up, view_left, offset;
+	real_vector3d const world_up= {0.0f, 0.0f, 1.0f};
+	real ahead, side, above;
+	static boolean said= FALSE;
+
+	if (!marker_name || !marker_name[0] ||
+		object_get_marker_by_name(unit_index, "head", &head, 1)<1 ||
+		object_get_marker_by_name(unit_index, marker_name, &lamp, 1)<1)
+	{
+		return FALSE;
+	}
+	vector_from_points3d(&head.matrix.position, &lamp.matrix.position, &offset);
+	if (magnitude_squared3d(&offset)>LAMP_HEAD_REACH*LAMP_HEAD_REACH)
+		return FALSE;
+	/* (the head's looking frame: its look, the world's up made square to it) */
+	look= unit->unit.looking_vector;
+	if (normalize3d(&look)==0.0f || look.k>0.999f || look.k<-0.999f)
+		return FALSE;
+	up= world_up;
+	scale_vector3d(&look, dot_product3d(&up, &look), &offset);
+	up.i-= offset.i; up.j-= offset.j; up.k-= offset.k;
+	normalize3d(&up);
+	cross_product3d(&up, &look, &left);
+	vector_from_points3d(&head.matrix.position, &lamp.matrix.position, &offset);
+	ahead= dot_product3d(&offset, &look);
+	side= dot_product3d(&offset, &left);
+	above= dot_product3d(&offset, &up);
+	if ((side<0.0f ? -side : side)<LAMP_SHADOW_SIDE)
+		side= side<0.0f ? -LAMP_SHADOW_SIDE : LAMP_SHADOW_SIDE;
+	if (above<LAMP_SHADOW_ABOVE)
+		above= LAMP_SHADOW_ABOVE;
+	/* (the view's frame alike) */
+	view_up= world_up;
+	scale_vector3d(&first_person_weapon->render_forward, dot_product3d(&view_up, &first_person_weapon->render_forward),
+		&offset);
+	view_up.i-= offset.i; view_up.j-= offset.j; view_up.k-= offset.k;
+	if (normalize3d(&view_up)==0.0f)
+		return FALSE;
+	cross_product3d(&view_up, &first_person_weapon->render_forward, &view_left);
+	position->x= first_person_weapon->render_position.x + ahead * first_person_weapon->render_forward.i +
+		side * view_left.i + above * view_up.i;
+	position->y= first_person_weapon->render_position.y + ahead * first_person_weapon->render_forward.j +
+		side * view_left.j + above * view_up.j;
+	position->z= first_person_weapon->render_position.z + ahead * first_person_weapon->render_forward.k +
+		side * view_left.k + above * view_up.k;
+	/* (never inside what is about the head: a low ceiling, a vent's sides,
+	the wall beside it; the lamp drawn back along its way out from the eye
+	short of anything there. Read only, no game state touched) */
+	{
+		struct collision_result collision;
+		real_vector3d out;
+
+		vector_from_points3d(&first_person_weapon->render_position, position, &out);
+		if (collision_test_vector(FLAG(_collision_test_front_facing_surfaces_bit) |
+				FLAG(_collision_test_back_facing_surfaces_bit) | FLAG(_collision_test_structure_bit) |
+				FLAG(_collision_test_objects_bit) | _collision_test_objects_sight_blocking_flags,
+				&first_person_weapon->render_position, &out, unit_index, &collision))
+		{
+			real length= magnitude3d(&out);
+			real keep= length>0.0f ? collision.t - LAMP_WALL_MARGIN / length : 0.0f;
+
+			keep= keep<0.0f ? 0.0f : keep;
+			position->x= first_person_weapon->render_position.x + out.i * keep;
+			position->y= first_person_weapon->render_position.y + out.j * keep;
+			position->z= first_person_weapon->render_position.z + out.k * keep;
+		}
+	}
+	if (!said)
+	{
+		void platform_log(char const *format, ...);
+
+		said= TRUE;
+		platform_log("flashlight: its lamp by the helmet's marker \"%s\", %.3f ahead of the eye, %.3f to its left, %.3f above",
+			marker_name, ahead, side, above);
+	}
+	return TRUE;
+}
+
 boolean first_person_weapon_flashlight_lamp(
 	long unit_index,
 	real_point3d *position)
@@ -1118,17 +1226,27 @@ boolean first_person_weapon_flashlight_lamp(
 	short local_player_index= first_person_weapon_index_from_unit_index(unit_index);
 	struct object_marker marker;
 	struct first_person_weapon *first_person_weapon;
+	real ahead;
 
 	if (local_player_index==NONE)
 		return FALSE;
 	first_person_weapon= first_person_weapon_get(local_player_index);
-	if (!first_person_weapon->visible ||
-		(first_person_weapon_get_marker_by_name(first_person_weapon->weapon_index, "primary trigger", &marker, 1)<1 &&
-		first_person_weapon_get_marker_by_name(first_person_weapon->weapon_index, "flashlight", &marker, 1)<1))
+	if (!first_person_weapon->visible)
+		return FALSE;
+	if (first_person_weapon_helmet_lamp(unit_index, first_person_weapon, position))
+		return TRUE;
+	if (first_person_weapon_get_marker_by_name(first_person_weapon->weapon_index, "primary trigger", &marker, 1)<1 &&
+		first_person_weapon_get_marker_by_name(first_person_weapon->weapon_index, "flashlight", &marker, 1)<1)
 	{
 		return FALSE;
 	}
-	*position= marker.matrix.position;
+	/* (along the view's axis, the eye's depth) */
+	ahead= (marker.matrix.position.x - first_person_weapon->render_position.x) * first_person_weapon->render_forward.i +
+		(marker.matrix.position.y - first_person_weapon->render_position.y) * first_person_weapon->render_forward.j +
+		(marker.matrix.position.z - first_person_weapon->render_position.z) * first_person_weapon->render_forward.k;
+	position->x= marker.matrix.position.x - ahead * first_person_weapon->render_forward.i;
+	position->y= marker.matrix.position.y - ahead * first_person_weapon->render_forward.j;
+	position->z= marker.matrix.position.z - ahead * first_person_weapon->render_forward.k;
 	return TRUE;
 }
 

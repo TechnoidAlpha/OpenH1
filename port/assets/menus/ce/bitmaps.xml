@@ -154,7 +154,7 @@
 		<frame png="ce/shell/main_menu/gametype_select/header_select_gametype__0.png" width="512" height="64"/>
 	</bitmap>
 	<bitmap name="main_menu/halo_logo">
-		<frame svg="vector/elements/halo-logo-3bb24336857b.svg" width="640" height="256"/>
+		<frame png="ce/shell/main_menu/halo_logo__0.png" width="640" height="256"/>
 	</bitmap>
 	<bitmap name="main_menu/menu_load_campaign">
 		<frame png="ce/shell/main_menu/menu_load_campaign__0.png" width="256" height="64"/>
@@ -401,6 +401,9 @@
 	<bitmap name="main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/header_streaming">
 		<frame png="ce/port/main_menu/settings_select/player_setup/player_profile_edit/interface_settings/streaming/header_streaming.png" width="512" height="64"/>
 	</bitmap>
+	<bitmap name="main_menu/settings_select/player_setup/player_profile_edit/mouse_settings/menu_cursor/header_menu_cursor">
+		<frame png="ce/port/main_menu/settings_select/player_setup/player_profile_edit/mouse_settings/menu_cursor/header_menu_cursor.png" width="512" height="64"/>
+	</bitmap>
 	<bitmap name="main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/header_discord_account">
 		<frame png="ce/port/main_menu/settings_select/player_setup/player_profile_edit/network_setup/discord_account/header_discord_account.png" width="512" height="64"/>
 	</bitmap>
@@ -442,6 +445,9 @@
 	</bitmap>
 	<bitmap name="main_menu/settings_select/player_setup/player_profile_edit/vr_display/header_vr_display">
 		<frame png="ce/port/main_menu/settings_select/player_setup/player_profile_edit/vr_display/header_vr_display.png" width="512" height="64"/>
+	</bitmap>
+	<bitmap name="main_menu/settings_select/player_setup/player_profile_edit/vr_settings/header_vr_settings">
+		<frame png="ce/port/main_menu/settings_select/player_setup/player_profile_edit/vr_settings/header_vr_settings.png" width="512" height="64"/>
 	</bitmap>
 	<bitmap name="main_menu/training/header_training">
 		<frame png="ce/port/main_menu/training/header_training.png" width="512" height="64"/>
@@ -508,6 +514,10 @@
 	<bitmap name="main_menu/menu_coop">
 		<frame png="ce/port/main_menu/menu_coop__0.png" width="256" height="64"/>
 		<frame png="ce/port/main_menu/menu_coop__1.png" width="256" height="64"/>
+	</bitmap>
+	<bitmap name="parts/arrow_sm">
+		<frame svg="vector/elements/arrow_sm-67e06c8fe412.svg" width="6" height="11"/>
+		<frame svg="vector/elements/arrow_sm-9d4efade3f69.svg" width="6" height="11"/>
 	</bitmap>
 	<bitmap name="mods/status">
 		<frame png="ce/port/mods/status__0.png" width="24" height="24"/>

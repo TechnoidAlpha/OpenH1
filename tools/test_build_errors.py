@@ -37,6 +37,8 @@ MISTAKES = {
     "int-conversion": "int *f(void) { int a = 0; return a; }\n",
     "incompatible-pointer-types": "int f(void) { long a = 0; long *b = &a; int *c = b; return *c; }\n",
 }
+# (what C2x removed from the language: an error in that mode whatever the warning flags)
+C2X_REMOVED = ("implicit-function-declaration", "implicit-int")
 TOOLCHAIN = GuestToolchain(cc="clang", ld="ld.lld", ar="llvm-ar", objdump="llvm-objdump")
 
 
@@ -80,6 +82,11 @@ def let_through(flags: List[str], tmp_path: Path) -> List[str]:
             result = subprocess.run([CLANG, *flags, "-fsyntax-only", str(source)], capture_output=True,
                                     text=True)
             errors = [line for line in result.stderr.splitlines() if "error:" in line]
+            # (C2x and C23 removed implicit declarations and implicit int from the language: a unit in
+            # those modes rejects both with plain errors that name no -W flag)
+            if result.returncode != 0 and name in C2X_REMOVED and any(
+                    flag in ("-std=c2x", "-std=gnu2x", "-std=c23", "-std=gnu23") for flag in flags):
+                continue
             if result.returncode == 0 or not any(line.endswith(f"-W{name}]") for line in errors):
                 passed.append(name)
         _verdicts[key] = passed

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A GOAT Settings choice's values (docs/menu_screens.md, "GOAT Settings"), as A, or a click, on a choice of 5
+values or more not drawn as a bar opens them: a pop-up over Settings (a table of style="list"), Settings dimmed under
+it. Each value is a row (the row source goat.choices), worded as the row shows it, the one it has chosen in view as it
+opens. A, or a click, keeps the value as a change and closes it; B (CANCEL) closes it as it was. The rows and actions
+are menu_functions.c's goat_settings.inc. -->
+<screen name="goat_choices">
+	<table source="goat.choices" style="list" rest="none" do="goat choose">
+		<column id="value" label="VALUE" kind="strong" width="120"/>
+	</table>
+	<buttons style="frame">
+		<button key="back" label="CANCEL" side="right"/>
+	</buttons>
+</screen>

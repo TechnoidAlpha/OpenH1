@@ -1684,10 +1684,15 @@ static void latency_log(double now)
 		shown = host_render_stream_latency(&median, &high);
 	if (frames)
 	{
-		char latency[160] = "";
+		char latency[256] = "";
 
 		if (shown)
 			snprintf(latency, sizeof(latency), "; input to screen %.1f ms median, %.1f ms 95th percentile", median, high);
+		/* (and before that read, the presses' and releases' wait in the
+		queues: host_render_stream_input_waited) */
+		if (presentation.stats_interval <= 0.0 && host_render_stream_input_wait(&median, &high))
+			snprintf(latency + strlen(latency), sizeof(latency) - strlen(latency),
+				"; keys and buttons waited %.1f ms median, %.1f ms 95th percentile before that read", median, high);
 		if (after_ms >= 0.0)
 			snprintf(latency + strlen(latency), sizeof(latency) - strlen(latency), "; on screen %.1f ms after drawn",
 				after_ms);

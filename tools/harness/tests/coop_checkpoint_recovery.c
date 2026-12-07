@@ -42,6 +42,7 @@ enum {_game_connection_network_client=1,_game_connection_network_server=2};
 enum {_distributed_to_host_reliably};
 #include "config.inc"
 enum { _player_action_result_reload, _netgame_flag_teleporter_source };
+enum { _weapon_ally_swap_given_bit = 7 };
 enum { OBJECT_DEFINITION_TAG=1, BIPED_DEFINITION_TAG, VEHICLE_DEFINITION_TAG,
        WEAPON_DEFINITION_TAG, EQUIPMENT_DEFINITION_TAG, game_engine_ctf, DAMAGE_EFFECT_DEFINITION_TAG };
 #define unit_datum object_datum
@@ -71,7 +72,7 @@ struct object_datum {
         real_vector3d desired_facing_vector,desired_aiming_vector,desired_looking_vector;
         real_vector3d aiming_vector,looking_vector;
     } unit;
-    struct {struct weapon_magazine magazines[2];real age;long game_time_last_fired;} weapon;
+    struct {unsigned long flags;struct weapon_magazine magazines[2];real age;long game_time_last_fired;} weapon;
 };
 struct object_header { short identifier; struct object_datum *datum; };
 struct player_datum {

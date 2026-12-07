@@ -1911,6 +1911,12 @@ real mod_bitmaps_size_scale(
 	return 1.f;
 }
 
+boolean mod_bitmaps_drawn(
+	struct bitmap_data const *bitmap)
+{
+	return bitmap_of(bitmap) != NULL;
+}
+
 boolean mod_bitmaps_read(
 	struct bitmap_data *bitmap,
 	void *buffer)

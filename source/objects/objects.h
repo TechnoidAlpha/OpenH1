@@ -382,6 +382,11 @@ void object_set_object_index_for_name_index(short name_index, long object_index)
 void objects_fix_for_deleted_object(long deleted_object_index);
 void object_set_garbage(long object_index, boolean garbage);
 void garbage_collect_now(void);
+/* port: (port/linux/game/garbage_bodies.c) the newest garbage object, whose
+next_garbage_object_index is the one before it; and one collected, as
+objects_garbage_collection collects it */
+long objects_first_garbage_object_index(void);
+void object_garbage_collect(long object_index);
 void objects_information_get(struct objects_information *information);
 void object_pvs_set_object(long object_index);
 void object_pvs_set_camera_point(short camera_point_index);

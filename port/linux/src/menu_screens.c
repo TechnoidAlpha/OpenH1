@@ -40,6 +40,8 @@ the building blocks' widgets (read by menu_files.c, not here) */
 /* the watched folder looked at no more often than this */
 #define SCREENS_POLL_MILLISECONDS 500
 #define SCREENS_MAXIMUM_DEPTH 6
+/* the most attributes one element may have (attributes_read) */
+#define MENU_SCREEN_READER_ATTRIBUTES 24
 
 /* ---------- reading */
 
@@ -208,6 +210,14 @@ static void source_check(struct reader *reader, char const *source)
 }
 
 /* a number of an attribute's, from least to most (0, a problem) */
+/* whether a <table>'s rest suits its style: rest="none" (rows at rest with
+no plate, their words alone) is for tables of plates, style="plate" or a
+pop-up's style="list" */
+static boolean table_rest_fits(short rest, short style)
+{
+	return rest == MENU_SCREEN_REST_FILL || style == MENU_SCREEN_STYLE_PLATE || style == MENU_SCREEN_STYLE_LIST;
+}
+
 static short number_read(struct reader *reader, char const *text, char const *what, long least, long most)
 {
 	char *end = NULL;
@@ -222,6 +232,23 @@ static short number_read(struct reader *reader, char const *text, char const *wh
 		return 0;
 	}
 	return (short)number;
+}
+
+/* a size, 0.5 to 1 (as "0.875"), in thousandths */
+static short scale_read(struct reader *reader, char const *text, char const *what)
+{
+	char *end = NULL;
+	double scale = strtod(text, &end);
+
+	if (!end || end == text || *end || !(scale >= 0.5 && scale <= 1.0))
+	{
+		char detail[128];
+
+		snprintf(detail, sizeof(detail), "%s is a size, 0.5 to 1: \"%.32s\"", what, text);
+		reader_problem(reader, "%s", detail);
+		return 0;
+	}
+	return (short)(scale * 1000.0 + 0.5);
 }
 
 /* the SVG an <art> names: in the menus' folder, its own path (no drive,
@@ -270,8 +297,9 @@ static void when_check(struct reader *reader, char const *when)
 	}
 }
 
-/* an element's attributes: each one of the names (NULL-ended) it may have,
-into the values (NULL where not written) */
+/* an element's attributes: each one of the names (NULL-ended, at most
+MENU_SCREEN_READER_ATTRIBUTES) it may have, into the values (NULL where not
+written) */
 static void attributes_read(struct reader *reader, char const *element, XML_Char const **attributes,
 	char const *const *names, char const **values)
 {
@@ -293,6 +321,20 @@ static void attributes_read(struct reader *reader, char const *element, XML_Char
 		}
 		values[name] = reader_string(reader, attributes[index + 1]);
 	}
+}
+
+/* the value attributes_read read for one of an element's names (NULL where
+not written): an attribute found by its name, not its place in the names */
+static char const *attribute_value(char const *const *names, char const *const *values, char const *name)
+{
+	int index;
+
+	for (index = 0; names[index]; index++)
+	{
+		if (!strcmp(names[index], name))
+			return values[index];
+	}
+	return NULL;
 }
 
 static int block_add(struct reader *reader, int kind, int parent)
@@ -344,6 +386,23 @@ static void shown_check(struct reader *reader, char const *condition, char const
 		binding_check(reader, condition);
 	if (!reader->failed && when)
 		when_check(reader, when);
+}
+
+/* a <table>'s or a <panel>'s fill (flat or plasma: plasma for one of
+style="plate" alone), if it has one */
+static void fill_read(struct reader *reader, char const *text, char const *element, struct menu_screen_block *block)
+{
+	if (reader->failed || !text)
+		return;
+	if (strcmp(text, "flat") && strcmp(text, "plasma"))
+	{
+		reader_problem(reader, "a %s's fill is flat or plasma", element);
+		return;
+	}
+	if (!strcmp(text, "plasma"))
+		block->fill = MENU_SCREEN_FILL_PLASMA;
+	if (block->fill != MENU_SCREEN_FILL_FLAT && block->style != MENU_SCREEN_STYLE_PLATE)
+		reader_problem(reader, "a %s of fill=\"plasma\" is of style=\"plate\"", element);
 }
 
 /* a column's touch place, "x y width move grow" */
@@ -413,8 +472,9 @@ static int button_read(struct reader *reader, XML_Char const **attributes, int p
 			action_check(reader, button->action);
 		if (!reader->failed && values[4])
 			button->width = number_read(reader, values[4], "a <button>'s width", 1, 640);
-		if (!reader->failed && values[7])
-			button->touch_width = number_read(reader, values[7], "a <button>'s touch-width", 1, 640);
+		if (!reader->failed && attribute_value(names, values, "touch-width"))
+			button->touch_width = number_read(reader, attribute_value(names, values, "touch-width"),
+				"a <button>'s touch-width", 1, 640);
 		shown_check(reader, button->condition, button->when);
 	}
 	return block;
@@ -527,12 +587,12 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 	int parent_block, int *element)
 {
 	struct menu_screen *screen = reader->screen;
-	char const *values[16];
+	char const *values[MENU_SCREEN_READER_ATTRIBUTES];
 	int block = -1;
 
 	if (parent_element == _element_screen && !strcmp(name, "tabs"))
 	{
-		static char const *const names[] = { "id", "current", "if", "when", "style", "marked", NULL };
+		static char const *const names[] = { "id", "current", "if", "when", "style", "marked", "keys", NULL };
 
 		*element = _element_tabs;
 		attributes_read(reader, name, attributes, names, values);
@@ -553,6 +613,9 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 				screen->blocks[block].style = MENU_SCREEN_STYLE_FOLDER;
 			if (!reader->failed && values[5])
 				binding_check(reader, values[5]);
+			screen->blocks[block].arrows = values[6];
+			if (!reader->failed && values[6] && (!values[6][0] || screen->blocks[block].style != MENU_SCREEN_STYLE_FOLDER))
+				reader_problem(reader, "a <tabs>' keys (a picture's name) is of style=\"folder\"", NULL);
 			shown_check(reader, values[2], values[3]);
 		}
 	}
@@ -587,10 +650,14 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 	else if (parent_element == _element_screen && !strcmp(name, "table"))
 	{
 		static char const *const names[] = { "id", "source", "sorted", "do", "empty", "lanes", "left", "right", "style", "pin",
-			"scroll", NULL };
+			"scroll", "rest", "fill", "join", "indent", "badge", "wheel", NULL };
+		char const *rest, *join, *badge;
 
 		*element = _element_table;
 		attributes_read(reader, name, attributes, names, values);
+		rest = attribute_value(names, values, "rest");
+		join = attribute_value(names, values, "join");
+		badge = attribute_value(names, values, "badge");
 		one_check(reader, MENU_SCREEN_TABLE, "table");
 		block = block_add(reader, MENU_SCREEN_TABLE, -1);
 		if (block >= 0 && !reader->failed)
@@ -638,6 +705,31 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 				table->scroll = MENU_SCREEN_SCROLL_PIXEL;
 			if (!reader->failed && table->scroll == MENU_SCREEN_SCROLL_PIXEL && table->style == MENU_SCREEN_STYLE_STOCK)
 				reader_problem(reader, "a <table> of scroll=\"pixel\" is of style=\"plate\" or \"list\"", NULL);
+			if (!reader->failed && rest && strcmp(rest, "fill") && strcmp(rest, "none"))
+				reader_problem(reader, "a <table>'s rest is fill or none", NULL);
+			if (rest && !strcmp(rest, "none"))
+				table->rest = MENU_SCREEN_REST_NONE;
+			if (!reader->failed && !table_rest_fits(table->rest, table->style))
+				reader_problem(reader, "a <table> of rest=\"none\" is of style=\"plate\" or \"list\"", NULL);
+			fill_read(reader, attribute_value(names, values, "fill"), "<table>", table);
+			if (!reader->failed && join && strcmp(join, "none") && strcmp(join, "panel"))
+				reader_problem(reader, "a <table>'s join is none or panel", NULL);
+			if (join && !strcmp(join, "panel"))
+				table->join = MENU_SCREEN_JOIN_PANEL;
+			if (!reader->failed && table->join != MENU_SCREEN_JOIN_NONE && table->style != MENU_SCREEN_STYLE_PLATE)
+				reader_problem(reader, "a <table> of join=\"panel\" is of style=\"plate\"", NULL);
+			if (!reader->failed && attribute_value(names, values, "indent"))
+				table->indent = number_read(reader, attribute_value(names, values, "indent"), "a <table>'s indent", 0,
+					120);
+			if (!reader->failed && badge && strcmp(badge, "stock") && strcmp(badge, "capsule"))
+				reader_problem(reader, "a <table>'s badge is stock or capsule", NULL);
+			if (badge && !strcmp(badge, "capsule"))
+				table->badge = MENU_SCREEN_BADGE_CAPSULE;
+			table->wheel = attribute_value(names, values, "wheel");
+			if (!reader->failed && table->wheel && (table->wheel[0] < '0' || table->wheel[0] > '9'))
+				binding_check(reader, table->wheel);
+			else if (!reader->failed && table->wheel)
+				number_read(reader, table->wheel, "a <table>'s wheel", 1, 5);
 		}
 	}
 	else if (parent_element == _element_table && !strcmp(name, "lane"))
@@ -670,7 +762,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 	else if (parent_element == _element_table && !strcmp(name, "column"))
 	{
 		static char const *const names[] = { "id", "label", "kind", "width", "grow", "align", "sort", "do", "touch",
-			"when", "gap", "title-width", "if", NULL };
+			"when", "gap", "title-width", "if", "arrows", NULL };
 		static char const *const kinds[] = { "text", "strong", "ping", "star", "dot", "swatch", "symbol", "control" };
 
 		*element = _element_column;
@@ -714,6 +806,9 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			if (!reader->failed && values[5] && strcmp(values[5], "left") && strcmp(values[5], "right"))
 				reader_problem(reader, "a <column>'s align is left or right", NULL);
 			column->right = values[5] && !strcmp(values[5], "right");
+			column->arrows = attribute_value(names, values, "arrows");
+			if (!reader->failed && column->arrows && (!column->arrows[0] || column->cell != MENU_SCREEN_CELL_CONTROL))
+				reader_problem(reader, "a <column>'s arrows (a picture's name) is of kind=\"control\"", NULL);
 			text_attribute_check(reader, column->label);
 			if (!reader->failed && column->sort)
 				action_check(reader, column->sort);
@@ -749,10 +844,12 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 	}
 	else if (parent_element == _element_screen && !strcmp(name, "panel"))
 	{
-		static char const *const names[] = { "id", "if", NULL };
+		static char const *const names[] = { "id", "if", "style", "fill", "scale", NULL };
+		char const *style;
 
 		*element = _element_panel;
 		attributes_read(reader, name, attributes, names, values);
+		style = attribute_value(names, values, "style");
 		if (!reader->failed && kind_count(screen, MENU_SCREEN_PANEL) >= MENU_SCREEN_MAXIMUM_PANELS)
 			reader_problem(reader, "a screen has at most %s <panel>s", "4");
 		block = block_add(reader, MENU_SCREEN_PANEL, -1);
@@ -761,6 +858,14 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			screen->blocks[block].id = values[0];
 			screen->blocks[block].condition = values[1];
 			shown_check(reader, values[1], NULL);
+			if (!reader->failed && style && strcmp(style, "stock") && strcmp(style, "plate"))
+				reader_problem(reader, "a <panel>'s style is stock or plate", NULL);
+			if (style && !strcmp(style, "plate"))
+				screen->blocks[block].style = MENU_SCREEN_STYLE_PLATE;
+			fill_read(reader, attribute_value(names, values, "fill"), "<panel>", &screen->blocks[block]);
+			if (!reader->failed && attribute_value(names, values, "scale"))
+				screen->blocks[block].scale = scale_read(reader, attribute_value(names, values, "scale"),
+					"a <panel>'s scale");
 		}
 	}
 	else if ((parent_element == _element_screen || parent_element == _element_panel) && !strcmp(name, "art"))
@@ -811,10 +916,10 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 				reader_problem(reader, "<%s> has no text", name);
 			text_attribute_check(reader, text->label);
 			if (!reader->failed && values[1])
-				text->lines = number_read(reader, values[1], "a text's lines", 1, 8);
+				text->lines = number_read(reader, values[1], "a text's lines", 1, 12);
 			text->touch_lines = text->lines;
 			if (!reader->failed && values[2])
-				text->touch_lines = number_read(reader, values[2], "a text's touch-lines", 1, 8);
+				text->touch_lines = number_read(reader, values[2], "a text's touch-lines", 1, 12);
 			shown_check(reader, text->condition, text->when);
 		}
 	}
@@ -998,7 +1103,7 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 	int parent_block = reader->depth ? reader->blocks[reader->depth - 1] : -1;
 	int element = -1;
 	int block = -1;
-	char const *values[16];
+	char const *values[MENU_SCREEN_READER_ATTRIBUTES];
 
 	if (reader->failed)
 		return;
@@ -1009,7 +1114,8 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 	}
 	if (!strcmp(name, "screen") && parent_element == -1)
 	{
-		static char const *const names[] = { "name", "back", "start", "background", "keys", "sky", "sky-layers", NULL };
+		static char const *const names[] = { "name", "back", "start", "background", "keys", "sky", "sky-layers", "band", "foot",
+			NULL };
 
 		element = _element_screen;
 		attributes_read(reader, name, attributes, names, values);
@@ -1036,6 +1142,12 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 			reader_problem(reader, "a <screen>'s sky-layers are stock or baked: \"%s\"", values[6]);
 		screen->sky_layers = !values[6] ? MENU_SCREEN_SKY_UNSET : !strcmp(values[6], "baked") ?
 			MENU_SCREEN_SKY_GALAXY : MENU_SCREEN_SKY_STOCK;
+		/* (its frame's lines: the band's from the tall layout's 40 down to
+		160, the footer's from its 443 up to 320) */
+		if (!reader->failed && attribute_value(names, values, "band"))
+			screen->band = number_read(reader, attribute_value(names, values, "band"), "a <screen>'s band", 40, 160);
+		if (!reader->failed && attribute_value(names, values, "foot"))
+			screen->foot = number_read(reader, attribute_value(names, values, "foot"), "a <screen>'s foot", 320, 443);
 	}
 	else if (parent_element == _element_screen && (!strcmp(name, "title-art") || !strcmp(name, "space")))
 	{
@@ -1112,10 +1224,15 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 	}
 	else if (parent_element == _element_screen && !strcmp(name, "header"))
 	{
-		static char const *const names[] = { "title", "picture", "detail", "fallback", NULL };
+		static char const *const names[] = { "title", "picture", "detail", "fallback", "detail-do", "glow", "indent",
+			NULL };
+		char const *detail_do, *glow, *indent;
 
 		element = _element_header;
 		attributes_read(reader, name, attributes, names, values);
+		detail_do = attribute_value(names, values, "detail-do");
+		glow = attribute_value(names, values, "glow");
+		indent = attribute_value(names, values, "indent");
 		if (!reader->failed && kind_count(screen, MENU_SCREEN_HEADER))
 			reader_problem(reader, "a screen has one <header>", NULL);
 		if (!reader->failed && (!values[0] || !values[0][0]))
@@ -1125,6 +1242,13 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 		text_attribute_check(reader, values[3]);
 		if (!reader->failed && values[3] && !values[2])
 			reader_problem(reader, "<header> has a fallback and no detail", NULL);
+		/* (detail-do: a click on its detail, or A on it, runs it) */
+		if (!reader->failed && detail_do && !values[2])
+			reader_problem(reader, "<header> has a detail-do and no detail", NULL);
+		if (!reader->failed && detail_do)
+			action_check(reader, detail_do);
+		if (!reader->failed && glow && strcmp(glow, "none") && strcmp(glow, "ce"))
+			reader_problem(reader, "a <header>'s glow is none or ce", NULL);
 		block = block_add(reader, MENU_SCREEN_HEADER, -1);
 		if (block >= 0)
 		{
@@ -1132,6 +1256,11 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 			screen->blocks[block].picture = values[1];
 			screen->blocks[block].empty = values[2];
 			screen->blocks[block].source = values[3];
+			screen->blocks[block].action = detail_do;
+			if (glow && !strcmp(glow, "ce"))
+				screen->blocks[block].glow = MENU_SCREEN_GLOW_CE;
+			if (indent)
+				screen->blocks[block].indent = number_read(reader, indent, "a <header>'s indent", 0, 120);
 		}
 	}
 	else if (parent_element == _element_screen && !strcmp(name, "cards"))
@@ -1347,13 +1476,22 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 	}
 	else if (parent_element == _element_screen && !strcmp(name, "buttons"))
 	{
-		static char const *const names[] = { NULL };
+		static char const *const names[] = { "style", NULL };
 
 		element = _element_buttons;
 		attributes_read(reader, name, attributes, names, values);
 		if (kind_count(screen, MENU_SCREEN_BUTTONS))
 			reader_problem(reader, "a screen has one <buttons>", NULL);
 		block = block_add(reader, MENU_SCREEN_BUTTONS, -1);
+		/* (style="frame": each in a rounded frame, menu_screen_tall.inc's
+		tall_button_frame_draw) */
+		if (!reader->failed && block >= 0 && values[0])
+		{
+			if (!strcmp(values[0], "frame"))
+				screen->blocks[block].style = MENU_SCREEN_STYLE_FRAME;
+			else
+				reader_problem(reader, "<buttons>' style is frame", values[0]);
+		}
 	}
 	else if (parent_element == _element_buttons && !strcmp(name, "button"))
 	{
@@ -1604,7 +1742,9 @@ int menu_screen_text(char const *text, menu_screen_value value, void *context, c
 
 		if (*text == '{' && (end = strchr(text, '}')) != NULL)
 		{
-			char name[64], found[MENU_SCREEN_MAXIMUM_TEXT];
+			/* (a binding as long as a panel's text: a row's help with its
+			default before it runs past MENU_SCREEN_MAXIMUM_TEXT) */
+			char name[64], found[MENU_SCREEN_MAXIMUM_TEXT * 2];
 			unsigned long length;
 
 			snprintf(name, sizeof(name), "%.*s", (int)(end - text - 1), text + 1);

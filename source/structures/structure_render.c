@@ -102,6 +102,7 @@ symbols in this file:
 #include "structures/structure_visibility.h"
 #include "tag_files/tag_groups.h"
 #include "render_enumerate.h" /* port: port/linux/game/render_enumerate.c */
+int world_rt_pane_traced(short pane); /* port: port/linux/game/world_rt.c */
 
 /* ---------- constants */
 
@@ -606,7 +607,11 @@ static void structure_render_pass(
 							&material->vertices);
 					}
 				}
-				else if (draw_transparent_triangles)
+				/* port: a breakable pane the ray-traced lighting traces is
+				its traced glass alone (port/linux/game/world_rt.c's panes,
+				lt/lt2_glass.comp), never drawn as raster glass too */
+				else if (draw_transparent_triangles &&
+					!world_rt_pane_traced(material->breakable_surface_index))
 				{
 					draw_transparent_triangles(
 						shader,

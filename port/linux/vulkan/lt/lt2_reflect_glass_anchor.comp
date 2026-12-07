@@ -1,0 +1,80 @@
+// LT2_REFLECT_GLASS_ANCHOR.COMP
+//
+// lt2, lane H (xgpu_vulkan_lt2_reflect.c's forward glass): forward glass's reflection anchored to classic's, as the
+// opaque reflections are (lt2_reflect_pixel.glsl's anchor). After lt2_reflect_glass.comp has traced each glass pixel's
+// mirror ray into LT2_REFLECT_GLASS_LIGHT (rgb the radiance, a 0.5 plus half the share that met: the anchored form),
+// each glass pixel of the rectangle: the mean traced radiance of the glass about it (the glass pixels within
+// GLASS_REACH window pixels, every GLASS_STEP-th each way, its own among them) and its own, smoothed over GLASS_NEAR,
+// to that mean, in luminance alone, within GLASS_CONTENT_MOST either way, into LT2_REFLECT_GLASS_RATIO, a 2 (0 no glass). The glass's
+// draw takes classic's cube texel times it (xgpu_spirv.c's lt_reflection_texel): over each pane the reflection is as
+// strong and as tinted as classic's, the traced content the variation about it. Narrower than the opaque anchor's
+// (lt2_reflect_content: 4 times either way, and the colour's share): classic's glass is its cube map, smooth, and a
+// pane's one sharp mirror ray a pixel with no history put its traced content's full range on c10's facility window
+// as hard vertical stripes, and the colour's ratio pink and green fringes at its edge. The stripes are not noise a
+// history would average (the mirror ray is the same each frame) but detail of what the pane sees, a pixel wide: the
+// pixel's own content is the traced light near it, smoothed, not its one ray. Before, the draw took the traced
+// radiance alone at the level's reflection scale, which lifted b40's glass floor's reflection of the lit dome and the
+// tower's glowing strips 30 to 40 times over classic's at the grate's bevels under it.
+// own: the rectangle (as lt2_reflect_glass.comp's).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 rectangle;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// (the window: 7 x 7 taps, 4 window pixels apart: the opaque anchor's reach at a window twice the lighting's size)
+#define GLASS_REACH 12
+#define GLASS_STEP 4
+// (the pixel's own content: the traced light within 4 window pixels of it, 5 x 5 taps, so that a pane's
+// one sharp ray a pixel, with no history, gives the ratio no detail finer than about the lighting's own pixel)
+#define GLASS_NEAR 4
+// (the traced content's most either way about classic's: half to twice, a guard)
+#define GLASS_CONTENT_MOST 2.0
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rectangle.xy;
+    if (any(greaterThanEqual(pixel, own.rectangle.zw)))
+        return;
+    vec4 traced = texelFetch(lt2_float[LT2_REFLECT_GLASS_LIGHT], pixel, 0);
+    if (!(traced.a >= 0.25))
+    {
+        imageStore(lt2_float_out[LT2_REFLECT_GLASS_RATIO], pixel, vec4(0.0));
+        return;
+    }
+    ivec2 low = own.rectangle.xy, high = own.rectangle.zw - 1;
+    // (the glass's traced light about the pixel, near (within GLASS_NEAR, every pixel but alternate ones: the pixel's
+    // own content, smoothed) and wide (the surface's mean)), the glass's pixels alone
+    vec3 sum = vec3(0.0), near = vec3(0.0);
+    float count = 0.0, near_count = 0.0;
+    for (int y = -GLASS_REACH; y <= GLASS_REACH; y += GLASS_STEP)
+        for (int x = -GLASS_REACH; x <= GLASS_REACH; x += GLASS_STEP)
+        {
+            ivec2 at = pixel + ivec2(x, y);
+            if (any(lessThan(at, low)) || any(greaterThan(at, high)))
+                continue;
+            vec4 t = texelFetch(lt2_float[LT2_REFLECT_GLASS_LIGHT], at, 0);
+            if (!(t.a >= 0.25) || any(isnan(t.rgb)) || any(isinf(t.rgb)))
+                continue;
+            sum += max(t.rgb, vec3(0.0));
+            count += 1.0;
+        }
+    for (int y = -GLASS_NEAR; y <= GLASS_NEAR; y += 2)
+        for (int x = -GLASS_NEAR; x <= GLASS_NEAR; x += 2)
+        {
+            ivec2 at = pixel + ivec2(x, y);
+            if (any(lessThan(at, low)) || any(greaterThan(at, high)))
+                continue;
+            vec4 t = texelFetch(lt2_float[LT2_REFLECT_GLASS_LIGHT], at, 0);
+            if (!(t.a >= 0.25) || any(isnan(t.rgb)) || any(isinf(t.rgb)))
+                continue;
+            near += max(t.rgb, vec3(0.0));
+            near_count += 1.0;
+        }
+    float seen = lt2_luminance(near / max(near_count, 1.0)), around = lt2_luminance(sum / max(count, 1.0));
+    float content = around > 1.0e-7 ? clamp(seen / around, 1.0 / GLASS_CONTENT_MOST, GLASS_CONTENT_MOST) : 1.0;
+    content = isnan(content) || isinf(content) ? 1.0 : content;
+    imageStore(lt2_float_out[LT2_REFLECT_GLASS_RATIO], pixel, vec4(vec3(content), 2.0));
+}

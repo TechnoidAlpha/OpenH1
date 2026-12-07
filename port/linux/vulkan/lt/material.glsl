@@ -9,7 +9,7 @@
 //   (its final combiner's constant), and S, the self-illumination its combiners 0-5 add after the light, which the
 //   texture pass then multiplies by T;
 // - the reflection pass (_reflection_draw): its strength at the view, the tint (1 - f) parallel + f perpendicular,
-//   f = dot(N, -the view's axis)^4, by its brightness and M (linear in the reflected light: the design's R2).
+//   f = dot(N, -the view's axis)^2, by its brightness and M (linear in the reflected light: the design's R2).
 // The light-dependent parts (the lightmap, its incident direction's bump shading, the specular lightmap's highlight,
 // the reflection mask's lightmap darkening) are the light transport's, not here. Everything in Halo's gamma, as the
 // combiners compute it; the outputs linear (each product's ^2.2: the gamma framebuffer's products are the linear
@@ -186,6 +186,11 @@ Coords environment_coords(uint material, vec2 uv, vec2 dx, vec2 dy, uint frame_a
     Coords c;
     uint at = HIT_EVALS + material * 32u, frame = frame_at + material * 8u;
     vec2 base = uv + vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+#ifdef MATERIAL_STILL_FRAME
+    // (still: no texture animation's offset, where the frame gives its still values)
+    if ((table.words[frame + 6u] >> 24) == 0xFFu)
+        base = uv;
+#endif
     vec2 scales[6] = vec2[6](vec2(1.0),
         vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u])),
         vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u])),
@@ -277,6 +282,16 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
         vec3 primary = eval_color(table.words[frame + 3u]).rgb;
         vec3 secondary = eval_color(table.words[frame + 4u]).rgb;
         float plasma = eval_color(table.words[frame + 5u]).a;
+#ifdef MATERIAL_STILL_FRAME
+        // (still: each animation at its mean over its period, where the frame gives them (xgpu_stream.h's
+        // xgpu_world_rt_material_frame): the same at every moment)
+        if ((table.words[frame + 6u] >> 24) == 0xFFu)
+        {
+            primary = eval_color(table.words[frame + 6u]).rgb;
+            secondary = eval_color(table.words[frame + 7u]).rgb;
+            plasma = eval_color(table.words[frame + 7u]).a;
+        }
+#endif
         vec3 plasma_on = eval_color(table.words[at + 20u]).rgb, plasma_off = eval_color(table.words[at + 21u]).rgb;
         // (combiner 0: the plasma's band about the map's alpha, both ways)
         float a0 = reg(plasma + 0.5 - i1.a), b0 = reg(i1.a + 0.5 - plasma);
@@ -295,19 +310,24 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     m.illumination = clamp(s, 0.0, 1.0);
 
     // the reflection pass's strength at the view (its stage 3), by the mask (and the bump map's colour where the
-    // bump map is the specular mask: its final combiner's F)
+    // bump map is the specular mask: its final combiner's F). The reflection pass blends by the framebuffer's alpha
+    // (D3DBLEND_DESTALPHA), which is the bump map's alpha (the lightmap pass's final combiner's G, its write of every
+    // channel) times M (the texture pass's DESTCOLOR blend multiplies the alpha too): so by bump.a as well. (m.mask
+    // stays M alone, the texture pass's own output, which HALO_LT_MATERIAL_CHECK compares)
     m.specular = vec3(0.0);
     if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR)) != 0u)
     {
         vec4 perpendicular = eval_color(table.words[at + 22u]), parallel = eval_color(table.words[at + 23u]);
+        // (f the cosine squared once: combiner 0 the dot product into r0, combiner 1 r0 r0 into r0; combiner 2 squares
+        // only the cube's term (r1, C^4 to C^8) and discards its r0, so combiner 3's lerp reads (N.V)^2,
+        // rasterizer_xbox_environment.c's _reflection_draw)
         float f = reg(dot(m.normal, -view_axis));
-        f = reg(f * f);
         f = reg(f * f);
         vec4 tint = reg((1.0 - f) * parallel + f * perpendicular);
         vec3 strength = clamp(tint.rgb * tint.a, 0.0, 1.0);
         if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
             strength *= bump.rgb;
-        m.specular = pow(clamp(strength * m.mask, 0.0, 1.0), vec3(2.2));
+        m.specular = pow(clamp(strength * (m.mask * bump.a), 0.0, 1.0), vec3(2.2));
     }
     vec3 material_color = eval_color(table.words[at + 19u]).rgb;
     m.diffuse = pow(clamp(material_color * m.texture_result, 0.0, 1.0), vec3(2.2));
@@ -433,8 +453,11 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
 // (instance_colours). Its light-dependent inputs are the light transport's: v0 (the model lighting) none, the cube's
 // texel none (the reflected light is traced), the fog none (not the material's). v1, the reflection's tint and
 // strength, as the model's vertex program makes it from the same constants: lerp(parallel, perpendicular, f), f the
-// view's cosine to the fourth as the environment's reflection takes it (to be checked against the draws' own v1 by the
-// material check); the camera-distance fade of the cube (reflection_falloff/cutoff) is a level of detail of the
+// view's cosine itself (the model programs 9, 10 and 17, rasterizer_xbox_vertex_shaders_data.inc, program 9's
+// instructions 37 to 44: r3 the eye's direction normalized, r4 = dp3(r3, the normal), oD1 = r4 c[-81] + c[-80], c[-81]
+// perpendicular less parallel, c[-80] parallel (rasterizer_xbox_models.c), the colour output clamped; no power, where
+// the environment's reflection pass squares it); the
+// camera-distance fade of the cube (reflection_falloff/cutoff) is a level of detail of the
 // cube's, not the material's, and is left out.
 
 // (the hit table's instance colours, xgpu_spirv.h's XGPU_SPIRV_RT_HIT_INSTANCES: at instances_at (the current
@@ -481,8 +504,6 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     vec4 t1 = eval_texel(table.words[at + 3u], st * detail_scale, dx * detail_scale, dy * detail_scale, false);
     vec4 t2 = eval_texel(table.words[at + 4u], st * base_scale, dx * base_scale, dy * base_scale, false);
     float f = reg(dot(normalize(tbn[2]), -view_axis));
-    f = reg(f * f);
-    f = reg(f * f);
     vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
     vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
     vec4 v1 = clamp(mix(parallel, perpendicular, f), 0.0, 1.0);
@@ -502,14 +523,18 @@ Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn
 }
 
 #ifndef MATERIAL_NO_HITS
+#include "hit_skinned.glsl"
+
 // a ray query's committed hit, read out of it (hit_committed): what its triangle's surface is found from. Plain values,
 // so that a hit can be carried where the query cannot (the old light pass's trace: past the reorder of a ray-tracing
-// pipeline's threads, which carries a thread's values, not its ray queries)
+// pipeline's threads, which carries a thread's values, not its ray queries). Its instance: the built one's id in the
+// frame's scene copy, whose record names a skinned object's posed vertices (lt/hit_skinned.glsl;
+// HIT_INSTANCE_UNKNOWN: its mesh's own)
 struct Committed
 {
     float t;
     int custom, geometry;
-    uint sbt, primitive;
+    uint sbt, primitive, instance;
     vec2 barycentrics;
     mat4x3 to_world;
 };
@@ -522,14 +547,15 @@ Committed hit_committed(rayQueryEXT q)
     c.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, true);
     c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
     c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+    c.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     c.barycentrics = rayQueryGetIntersectionBarycentricsEXT(q, true);
     c.to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
     return c;
 }
 
 // a committed hit's triangle: its material, base coordinates st and its corners' (uv), its corners' world positions,
-// its frame (tangent, binormal, normal: world space, the vertices' interpolated). False where its mesh has no
-// attributes
+// its frame (tangent, binormal, normal: world space, the vertices' interpolated), a skinned object's as posed (its
+// instance's record's: lt/hit_skinned.glsl). False where its mesh has no attributes
 bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
 {
     material = 0u;
@@ -546,25 +572,20 @@ bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], ou
     mat4x3 to_world = c.to_world;
     vec3 normal[3], tangent[3];
     float flip = 1.0;
+    // (its positions after its triangles' materials: xgpu_vulkan_rt.c's mesh data; its triangles' count from its
+    // corners' and attributes' words. A skinned object's positions, normals and tangents its posed ones)
+    uint triangles = (attributes - table.words[record]) / 3u;
+    uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+    uint skinned = hit_skinned_at(c.instance);
     for (int corner = 0; corner < 3; corner++)
     {
         uint index = table.words[corners + uint(corner)];
         uint first = attributes + index * 6u;
         uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        normal[corner] = unfold(unpackSnorm2x16(table.words[first + 2u]));
-        tangent[corner] = unfold(unpackSnorm2x16(table.words[first + 3u]));
+        hit_skinned_axes(skinned, attributes, index, normal[corner], tangent[corner]);
         if ((table.words[first + 5u] & 1u) != 0u)
             flip = -1.0;
-    }
-    // (its positions after its triangles' materials: xgpu_vulkan_rt.c's mesh data; its triangles' count from its
-    // corners' and attributes' words)
-    uint triangles = (attributes - table.words[record]) / 3u;
-    uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
-    for (int corner = 0; corner < 3; corner++)
-    {
-        uint first = positions + table.words[corners + uint(corner)] * 3u;
-        position[corner] = to_world * vec4(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]),
-            uintBitsToFloat(table.words[first + 2u]), 1.0);
+        position[corner] = to_world * vec4(hit_skinned_position(skinned, positions, index), 1.0);
     }
     vec2 b = c.barycentrics;
     vec3 w = vec3(1.0 - b.x - b.y, b.x, b.y);

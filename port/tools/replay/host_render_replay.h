@@ -180,6 +180,19 @@ struct host_render_replay_platform
 	/* (the render thread) a colour target's pixels as an SDR display
 	shows them: BGRA rows from the top, malloc'd; NULL if it has none */
 	unsigned char *(*read_target)(uint32_t target, uint32_t *width, uint32_t *height);
+	/* Debug (NULL: none): (the render thread) a colour target's half
+	floats as drawn, RGBA rows from the top, malloc'd; NULL if it is not
+	half floats (rt_frames' "halves": display.hdr's back buffer before the
+	display's encoding, the light past 1.0 kept) */
+	uint16_t *(*read_halves)(uint32_t target, uint32_t *width, uint32_t *height);
+	/* Debug (NULL: none): nonzero once the ray-traced lighting's bake is
+	whole for the scene played (made, or read from its cache) and nothing of
+	it is under way: rt_frames' "until_baked" ends a hold there */
+	int (*lt2_baked)(void);
+	/* Debug (NULL: none): the ray-traced lighting's settings read again
+	from the environment, without beginning its state again (rt_frames'
+	"switch_env") */
+	void (*lt_settings_changed)(void);
 	/* The ID buffer (NULL: none). ids_begin: the frame about to be played
 	(the render thread, before its first record) keeps one for the target it
 	presents, of depth draws a pixel; ids_draw: what the backend is

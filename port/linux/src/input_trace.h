@@ -32,11 +32,12 @@ enum
 	NUMBER_OF_INPUT_TRACE_WINDOW_EVENTS
 };
 
-/* the layers that say which keys and mouse buttons are held, a bit each
-(sdl_platform.c: input_held_take; the host's port/android/host/host_input.h,
-whose HOST_INPUT_* they are): SDL's own state, made from its events; macOS's
-HID system's and session's (CGEventSourceKeyState); the X server's
-(XQueryKeymap); Windows's (GetAsyncKeyState) */
+/* the states of the keys and mouse buttons held, a bit each (sdl_platform.c:
+input_held_take; the host's port/android/host/host_input.h, whose
+HOST_INPUT_* they are): SDL's own, made from its events; macOS's HID
+system's or session's (CGEventSourceKeyState); the X server's
+(XQueryKeymap); Windows's (GetAsyncKeyState). The keys held are read from
+one of the system's where it has one, else from SDL's. */
 #define INPUT_SOURCE_SDL 1
 #define INPUT_SOURCE_HID 2
 #define INPUT_SOURCE_SESSION 4
@@ -59,17 +60,38 @@ void input_trace_gamepad_axis(unsigned long long event_ns, unsigned int id, int 
 void input_trace_gamepad_device(unsigned long long event_ns, unsigned int id, int added);
 void input_trace_window(unsigned long long event_ns, int what);
 /* a key (a scancode) or a mouse button (INPUT_MOUSE + its number) whose
-events and the layer it is read from (INPUT_SOURCE_*) disagree, or agree
-again (events_held == held): what its events left it, and what the layer
-says */
-void input_trace_disagree(int input, int source, int events_held, int held);
+state as the system has it (the source the keys held are read from,
+INPUT_SOURCE_*) and SDL's disagree, or agree again (sdl_held == held) */
+void input_trace_disagree(int input, int source, int sdl_held, int held);
 /* a key or button down as the window took the focus (or as the mouse came
 back to the game from the menus), ignored until it is let go of */
 void input_trace_ignored(int input);
-/* the layer the keys (buttons: the mouse's buttons) are read from now;
-refused, a layer that is no longer read: it did not hold the presses SDL
-held */
-void input_trace_source(int buttons, int source, int refused);
+/* the source the keys (buttons: the mouse's buttons) held are read from */
+void input_trace_source(int buttons, int source);
+
+/* the cause ring: the last INPUT_TRACE_CAUSES of the events that make SDL's
+state of the keys and buttons (each with its own time, SDL's clock, the
+modifiers as SDL had them and whether it was a key's repeat), kept apart
+from the trace and written into it once a key's or button's state as the
+system has it and SDL's have disagreed a while (input_trace_stuck) */
+#define INPUT_TRACE_CAUSES 64
+enum
+{
+	INPUT_CAUSE_KEY = 1,
+	INPUT_CAUSE_BUTTON,
+	INPUT_CAUSE_FOCUS_GAINED,
+	INPUT_CAUSE_FOCUS_LOST,
+	INPUT_CAUSE_TEXT_INPUT_STARTED,
+	INPUT_CAUSE_TEXT_INPUT_STOPPED,
+	NUMBER_OF_INPUT_CAUSES
+};
+/* an event (what: INPUT_CAUSE_*; code: a key's scancode or a button's
+number; modifiers: SDL_Keymod's) */
+void input_trace_cause(unsigned long long event_ns, int what, int code, int down, int repeat, int modifiers);
+/* a key or button whose state as the system has it (source) and SDL's
+have disagreed a while: the cause ring written into the trace, headed by
+it */
+void input_trace_stuck(int input, int source, int sdl_held, int held);
 /* a layer's name, for the log and the trace ("the X server's") */
 const char *input_source_name(int source);
 

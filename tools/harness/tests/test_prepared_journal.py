@@ -150,12 +150,9 @@ def test_draw_inputs_negative(name):
 KEPT_ELSEWHERE = {
     'halo_world_ao_object': "the ray-traced scene's owner: a uniform (world_object), no key",
     'halo_world_ao_cards': "the cards' flag: a uniform (world_object), no key",
-    'halo_world_rt_material_draw': "the material pass's material and view axis: uniforms (draw_material), no key; "
-                                   "its draws' pipelines are made as they are first drawn, a record's playback "
-                                   "carrying no material draw (preparing them with the map: the design's M7)",
-    'halo_world_rt_pass': "the structure's pass being drawn, named for the material pass: a uniform (draw_material), "
-                          "no key; the backend reads it to leave out passes the compose lights, never to make a "
-                          "pipeline, so a record's playback without it prepares the same pipelines",
+    'halo_world_rt_material_draw': "the material pass's view axis: a uniform (draw_material), no key; the draw's "
+                                   "material, kind and pass are struct draw_inputs' (material_*), which a record's "
+                                   "playback names again as the pass is now",
     'halo_shadow_map_scale':"display.shadow_resolution's scale: the shadow maps' size, made as a record plays",
     'halo_screen_ui_offset': "the menus' centring: the viewport, dynamic state",
     'halo_screen_ui_offset_to': "the menus' centring: the viewport, dynamic state",
@@ -193,6 +190,9 @@ KEPT_ELSEWHERE = {
                           "objects draw their motion: the backend's own record, sent again as a record plays",
     'halo_motion_objects': "the backend's motion target bound (its own record); the objects' span, which their "
                            "variants are derived from, is struct draw_inputs' motion_objects",
+    'halo_motion_view_drawn': "the upscaled view drawn whole (temporal.upscaled, set by the upscale): frame "
+                              "generation's marker, a MOTION record of the backend's own, no draw's pipeline built "
+                              "from it",
     'halo_target_detail': "the size in pixels of the targets the game makes from then on (the water's ripples, the "
                           "motion sensor's): a target is made as the game asks for it, played back or not, and a "
                           "pipeline is built from its format and samples, never its size",

@@ -45,6 +45,13 @@ hidden from that view and its first-person weapon drawn), or NONE */
 long dead_spectate_eyes_unit(
 	short local_player_index);
 
+/* the teammate's unit a dead local player's view follows, through their
+eyes or from behind (network co-op's, coop_spectate.c), or NONE: the view
+is drawn following the unit as the frame draws it
+(render_interpolation_blended_camera) */
+long dead_spectate_followed_unit(
+	short local_player_index);
+
 /* the unit whose first-person weapon a local player's slot shows: its own,
 or while it watches through a teammate's eyes, the teammate's
 (first_person_weapons.c) */

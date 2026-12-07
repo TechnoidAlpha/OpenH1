@@ -76,9 +76,9 @@ unsigned int host_sdl_create_window(const char *title, int width, int height, lo
 void host_sdl_window_size_in_pixels(unsigned int window, int *width, int *height);
 int host_sdl_set_relative_mouse(unsigned int window, int enabled);
 int host_sdl_poll_event(void *event);
-/* the keys and mouse buttons held now, as SDL and the system each say
-(keys[scancode], buttons[button]: a bit each layer, host_input.h), the
-layers read and the buttons the system's can say anything of: host_sdl.c */
+/* the keys and mouse buttons held now, as the system's state and SDL's
+each say (keys[scancode], buttons[button]: a bit each, host_input.h), the
+states read and the buttons the system's can say anything of: host_sdl.c */
 unsigned int host_sdl_input_state(unsigned char *keys, int count, unsigned char *buttons, int button_count);
 int host_sdl_set_clipboard_text(const char *text);
 void host_sdl_get_clipboard_text(char *buffer, unsigned int size);

@@ -193,6 +193,8 @@ void dynamic_lights_note(long rasterizer_light_index, long flags, real cone_scal
 	real_point3d const *tick_position);
 boolean dynamic_lights_first_person(long weapon_index, real_point3d *position);
 void dynamic_lights_submit(void);
+void dynamic_lights_begin(void);
+long dynamic_lights_beyond(struct rasterizer_light_submit_parameters const *parameters);
 void rt_lights_materials_debug_frame(void); /* port: port/linux/game/rt_lights_materials.c */
 void dynamic_lights_brighten(long rasterizer_light_index, real scale);
 void dynamic_lights_owner(long rasterizer_light_index, long object_index);
@@ -1134,6 +1136,42 @@ static boolean light_port_flare_lights(
 		object->object.type == _object_type_weapon || object->object.type == _object_type_equipment;
 }
 
+/* port: whether a lens-flare-only light is one lamp's flare whose light the
+tags give already: its object has a dynamic light on the same function, so
+the two go on and off together (a Warthog's headlights: the white flares on
+its "headlights" markers and the spot that lights the road, "headlights
+light", both on the driver's seat). The enhanced dynamic lights light such
+a flare no more than Classic does: its lamp is lit by the dynamic light, and
+the flare's own made a second, white light under a driven Warthog (#1856).
+A flare on no function (the Monitor's glows beside its light, both always
+on) is not taken for the same lamp */
+static boolean light_port_flare_lit_by_tags(
+	struct light_datum const *light,
+	struct object_datum const *object)
+{
+	struct object_definition *definition = object_definition_get(object->definition_index);
+	short attachment_count = (short)MIN(definition->object.attachments.count, MAXIMUM_NUMBER_OF_ATTACHMENTS_PER_OBJECT);
+	short attachment_index;
+
+	if (light->function_index == NONE)
+		return FALSE;
+	for (attachment_index = 0; attachment_index < attachment_count; attachment_index++)
+	{
+		struct object_attachment_definition const *attachment = TAG_BLOCK_GET_ELEMENT(
+			&definition->object.attachments, attachment_index, struct object_attachment_definition);
+
+		if (attachment->type.group_tag == LIGHT_DEFINITION_TAG &&
+			attachment->type.index != NONE &&
+			attachment->type.index != light->definition_index &&
+			attachment->primary_scale_function_reference - 1 == light->function_index &&
+			TEST_FLAG(light_definition_get(attachment->type.index)->flags, _light_definition_dynamic_bit))
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /* port: how much of a weapon's glow its rounds leave (light_port_weapon_glow):
 the share of its magazine loaded, where the light's function is scaled by
 the weapon's ammunition (the needler's "needle glow" by the needles
@@ -1312,6 +1350,7 @@ void lights_preprocess_scene(
 	dynamic_lights_rank(lights_globals.scene_point_lights, lights_globals.scene_point_light_count,
 		light_port_rank_describe);
 	rasterizer_lights_begin();
+	dynamic_lights_begin();
 	for (rendered_cluster_index = 0;
 		rendered_cluster_index < render.rendered_cluster_count;
 		rendered_cluster_index++)
@@ -1342,6 +1381,9 @@ void lights_preprocess_scene(
 		/* port: a weapon's glow's brightness past the rasterizer's
 		(light_port_weapon_glow) */
 		real weapon_glow_scale = 1.0f;
+		/* port: its index among the frame's lights: the rasterizer's, or past
+		the window's room (dynamic_lights_beyond); NONE none */
+		long port_light_index = NONE;
 		/* port: a lens-flare-only light's other markers, where its flare
 		is drawn too (lit as its flare draws, below) */
 		struct object_marker flare_markers[MAXIMUM_LENS_FLARES_PER_LIGHT];
@@ -1484,10 +1526,11 @@ void lights_preprocess_scene(
 		is only its lens flare's (a plasma bolt's: the game lights nothing
 		with them) lights too, by its tag's color and radius
 		(port/linux/game/dynamic_lights.c), and so does a unit's or an
-		item's (light_port_flare_lights) */
+		item's (light_port_flare_lights); not a flare whose lamp the tags
+		light with a dynamic light (light_port_flare_lit_by_tags) */
 		projectile_lights = !TEST_FLAG(light->flags, _point_light_dynamic_bit) && object &&
 			(object->object.type == _object_type_projectile || light_port_flare_lights(object)) &&
-			halo_dynamic_lights_enhanced();
+			halo_dynamic_lights_enhanced() && !light_port_flare_lit_by_tags(light, object);
 		if (light->color.red != 0.0f
 			|| light->color.green != 0.0f
 			|| light->color.blue != 0.0f)
@@ -1646,17 +1689,23 @@ void lights_preprocess_scene(
 					white its color fades to as its function goes to 0), and on
 					each marker of the attachment's name its flare is drawn on
 					(a Banshee's two wings, a Ghost's three running lights,
-					a Warthog's lamps), the light's brightness shared over them
+					a Pelican's thrusters), the light's brightness shared over them
 					in linear light (dynamic_lights_share); the first is the
 					game's rasterizer light, the others its copies
-					(dynamic_lights_copy). Not a first-person weapon's (its
-					flares are on the first-person model's markers, the light
-					about the hands), nor one that lights not its own object
-					(the renderer leaves out only the game's own light) */
+					(dynamic_lights_copy); in the color its flare draws in
+					(rasterizer_lens_flare_port_color: a tinted flare's tint,
+					the Banshee's cockpit's purple, not its tag's white). Not a
+					first-person weapon's (its flares are on the first-person
+					model's markers, the light about the hands), nor one that
+					lights not its own object (the renderer leaves out only the
+					game's own light) */
 					if (projectile_lights && object && light->parent_light_index == NONE)
 					{
 						real flare_scale = rasterizer_lens_flare_port_brightness(definition->lens_flare.index,
 							drawn_intensity);
+
+						rasterizer_lens_flare_port_color(definition->lens_flare.index, drawn_intensity,
+							&light_parameters.color);
 
 						if (!TEST_FLAG(light->flags, _point_light_attached_to_first_person_weapon_bit) &&
 							!TEST_FLAG(definition->flags, _light_definition_dont_light_own_object_bit))
@@ -1684,6 +1733,11 @@ void lights_preprocess_scene(
 						&light_parameters.color);
 					light->rasterizer_light_index = rasterizer_light_submit(
 						&light_parameters);
+					/* port: (one the window had no room for: the ray-traced
+					lighting's list has it past the window, its index there,
+					port/linux/game/dynamic_lights.c; classic's 128 as they are) */
+					port_light_index = light->rasterizer_light_index != NONE ?
+						light->rasterizer_light_index : dynamic_lights_beyond(&light_parameters);
 					/* (port: the lights submitted so far: not a light the
 					window had no room for (MAXIMUM_LIGHTS_PER_WINDOW), whose
 					index is NONE: that made the count 0, and every object
@@ -1711,7 +1765,7 @@ void lights_preprocess_scene(
 					cone (as rasterizer_set_model_lighting_point_light's), a
 					bolt's glow, and whether the structure is lit by the
 					game's own pass (light_port_lights_structure) */
-					if (light->rasterizer_light_index != NONE && halo_dynamic_lights_enhanced())
+					if (port_light_index != NONE && halo_dynamic_lights_enhanced())
 					{
 						real cone_scale = 0.0f;
 						real cone_offset = 1.0f;
@@ -1738,18 +1792,18 @@ void lights_preprocess_scene(
 							if (object_definition_get(object->definition_index)->object.model.index == NONE)
 								flags |= HALO_DYNAMIC_LIGHT_HALO;
 						}
-						dynamic_lights_note(light->rasterizer_light_index, flags, cone_scale, cone_offset, &light->position);
-						dynamic_lights_owner(light->rasterizer_light_index, light->object_index);
-						dynamic_lights_identify(light->rasterizer_light_index, scene_light_handle);
+						dynamic_lights_note(port_light_index, flags, cone_scale, cone_offset, &light->position);
+						dynamic_lights_owner(port_light_index, light->object_index);
+						dynamic_lights_identify(port_light_index, scene_light_handle);
 						if (weapon_glow_scale != 1.0f)
-							dynamic_lights_brighten(light->rasterizer_light_index, weapon_glow_scale);
+							dynamic_lights_brighten(port_light_index, weapon_glow_scale);
 						/* (and its copies on its flare's other markers) */
 						{
 							short marker_index;
 
 							for (marker_index = 1; marker_index < flare_marker_count; marker_index++)
 							{
-								dynamic_lights_copy(light->rasterizer_light_index, marker_index,
+								dynamic_lights_copy(port_light_index, marker_index,
 									&flare_markers[marker_index].matrix.position,
 									&flare_markers[marker_index].matrix.forward);
 							}
@@ -1759,7 +1813,9 @@ void lights_preprocess_scene(
 						the game gathers its surfaces, or its own clusters where it
 						is drawn in no cluster; every one where the game lights
 						every surface in view with it, a first-person weapon's
-						supersized light) */
+						supersized light; the classic window's lights alone: one past
+						it has no mask) */
+						if (light->rasterizer_light_index != NONE)
 						{
 							short clusters[MAXIMUM_CLUSTERS_PER_LIGHT];
 							short cluster_count = NONE;
@@ -3505,6 +3561,36 @@ void lights_prepare_for_object_static(
 	return;
 }
 
+/* port (render-only, read only): the marker on an object's model its
+first-person flashlight is attached at (its tag's attachment: the cyborg's
+helmet light, where the third-person view and the other players see it);
+NULL none */
+char const *object_port_flashlight_marker(
+	long object_index)
+{
+	struct object_datum *object = object_try_and_get(object_index);
+	struct object_definition *definition;
+	short index;
+
+	if (!object)
+		return NULL;
+	definition = object_definition_get(object->definition_index);
+	for (index = 0; index < definition->object.attachments.count; index++)
+	{
+		struct object_attachment_definition *attachment = TAG_BLOCK_GET_ELEMENT(
+			&definition->object.attachments, index, struct object_attachment_definition);
+
+		if (attachment->type.group_tag == LIGHT_DEFINITION_TAG && attachment->type.index != NONE &&
+			TEST_FLAG(light_definition_get(attachment->type.index)->flags,
+				_light_definition_is_first_person_flashlight_bit))
+		{
+			return attachment->marker_name;
+		}
+	}
+
+	return NULL;
+}
+
 /* port (render-only, read only: #1699): whether a light's colour and power
 can change only with its object, never on their own: attached to an object
 (not an unattached light fading by its transition, parent_light_index its
@@ -3528,4 +3614,73 @@ boolean light_port_constant(
 		light->object_index != NONE &&
 		light->function_index == NONE &&
 		light->color_function_index == NONE;
+}
+
+/* port (render-only, read only: port/linux/game/lt_lights.c's still survey,
+which gives the ray-traced lighting's bake every still light of the BSP
+whatever is in view): the rasterizer light lights_preprocess_scene submits
+for a constant light (light_port_constant) it draws, as it would draw it
+this frame wherever the view is: its colour and reach at its intensity (1:
+no function drives it, object_get_function_value), on its marker as drawn,
+and what it notes of it for the enhanced dynamic lights (its flags and
+cone, HALO_DYNAMIC_LIGHT_*). FALSE for one it would not draw: not dynamic,
+dark, reaching nowhere; the first-person flashlight (never on an object
+that stays) */
+boolean light_port_still_submit(
+	long light_index,
+	struct rasterizer_light_submit_parameters *parameters,
+	long *flags,
+	real *cone_scale,
+	real *cone_offset)
+{
+	struct light_datum const *light;
+	struct point_light_definition *definition;
+	struct object_marker drawn;
+	long object_index;
+	real intensity;
+	real_rgb_color color;
+	real radius;
+
+	if (!light_port_constant(light_index, &object_index) || !object_try_and_get(object_index))
+		return FALSE;
+	light = light_get(light_index);
+	definition = light_definition_get(light->definition_index);
+	if (!TEST_FLAG(light->flags, _point_light_dynamic_bit) ||
+		TEST_FLAG(definition->flags, _light_definition_is_first_person_flashlight_bit))
+	{
+		return FALSE;
+	}
+	object_get_function_value(object_index, light->function_index, &intensity);
+	rgb_colors_interpolate_and_scale(&color, definition->color_interpolation_flags, &definition->color_lower_bound,
+		&definition->color_upper_bound, global_real_rgb_white, intensity);
+	if (color.red == 0.0f && color.green == 0.0f && color.blue == 0.0f)
+		return FALSE;
+	radius = (definition->radius_modifier_lower_bound * (1.0f - intensity) +
+		definition->radius_modifier_upper_bound * intensity) * definition->radius;
+	if (!(radius > 0.0f))
+		return FALSE;
+	parameters->definition = definition;
+	parameters->position = light->position;
+	parameters->forward = light->forward;
+	parameters->up = light->up;
+	parameters->radius = radius;
+	parameters->color = color;
+	if (object_get_marker_by_name(object_index, object_get_attachment_marker_name(object_index,
+		light->attachment_marker_index), &drawn, 1) > 0)
+	{
+		parameters->position = drawn.matrix.position;
+		parameters->forward = drawn.matrix.forward;
+		parameters->up = drawn.matrix.up;
+	}
+	*flags = 0;
+	*cone_scale = 0.0f;
+	*cone_offset = 1.0f;
+	if (definition->runtime_cosine_falloff_angle != -1.0f)
+	{
+		*cone_scale = 1.0f / (definition->runtime_cosine_falloff_angle - definition->runtime_cosine_cutoff_angle);
+		*cone_offset = -(*cone_scale * definition->runtime_cosine_cutoff_angle);
+	}
+	if (!light_port_lights_structure(definition))
+		*flags |= HALO_DYNAMIC_LIGHT_MODELS_ONLY;
+	return TRUE;
 }

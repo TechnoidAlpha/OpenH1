@@ -1230,6 +1230,11 @@ boolean scenario_switch_structure_bsp(
 		(port/linux/game/world_ao.c: nothing unless it is on) */
 		if (loaded)
 			world_ao_bsp_switched(global_structure_bsp_index);
+		/* port: a BSP switched to mid-level waits for the ray-traced
+		lighting's bake, never played on one under way
+		(port/linux/game/lt2_bake_hold.c) */
+		if (result && had_old_structure_bsp)
+			lt2_bake_hold_bsp_switched();
 	}
 
 	return result;

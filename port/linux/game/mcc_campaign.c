@@ -27,6 +27,8 @@
 #include "network_distributed.h"
 #include "network_coop.h"
 #include "effects/player_effects.h"
+#include "demo.h"
+#include "../src/port_config.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -516,11 +518,29 @@ static void mcc_physics_reset_evaluate(short function, long thread, boolean init
     hs_return(thread,0);
 }
 
+boolean mcc_campaign_breadcrumbs_setting(void)
+{
+    unsigned long rules;
+    if (demo_playback_rules(&rules)) return TEST_FLAG(rules,_demo_rule_mcc_breadcrumbs_bit) ? TRUE : FALSE;
+    return config_boolean("game.mcc_breadcrumbs") ? TRUE : FALSE;
+}
+
+/* MCC's improved ("breadcrumbs") nav points: on when the player's setting
+ * is, or when the map's scripts set breadcrumbs_navpoints_enabled_override
+ * (the H1A tools': "off by default"). MCC's own a30, which campaign mods
+ * build on, wakes its trail of markers only when they are on, and its
+ * breadcrumbs_activate_* "fail" while the setting is off (the tools'
+ * hs_doc). Only the host runs a level's scripts; the markers they show
+ * reach the clients as the host's (mcc_network.c). */
+static boolean mcc_breadcrumbs_active(void)
+{
+    return mcc_campaign_breadcrumbs_setting() || mcc_breadcrumbs_override();
+}
+
 static void mcc_breadcrumbs_active_evaluate(short function, long thread, boolean initialize)
 {
     (void)function;(void)initialize;
-    /* This is feature availability, not whether a marker currently exists. */
-    hs_return(thread,TRUE);
+    hs_return(thread,mcc_breadcrumbs_active());
 }
 
 /* MCC integer operators use 32-bit values, including a zero-filling right
@@ -725,8 +745,12 @@ short mcc_campaign_find(char const *name)
 static void mcc_nav_evaluate(short function, long thread, boolean initialize)
 {
     long *args=hs_macro_function_evaluate(function,thread,initialize);
+    short operation=function-MCC_HS_CAMPAIGN_FIRST;
     if (!args) return;
-    if (mcc_campaign_owned && game_connection()!=_game_connection_network_client) switch (function-MCC_HS_CAMPAIGN_FIRST) {
+    /* An activation does nothing while breadcrumbs are off, as MCC's;
+     * a deactivation always clears. */
+    if ((operation==7 || operation==9 || operation==11) && !mcc_breadcrumbs_active()) operation=NONE;
+    if (mcc_campaign_owned && game_connection()!=_game_connection_network_client) switch (operation) {
     case 7: {
         real_point3d position;
         position.x=mcc_campaign_argument(args[2]);position.y=mcc_campaign_argument(args[3]);position.z=mcc_campaign_argument(args[4]);

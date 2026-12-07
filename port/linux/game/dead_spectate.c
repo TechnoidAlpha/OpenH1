@@ -14,8 +14,10 @@ shows nobody's view (the game's own death camera, which orbits the body);
 nor does a game with no living teammate.
 
 The view is a camera of the director's (director.c), so the observer, the
-frames' interpolation between ticks, the sound's listener and the HUD's
-marks follow it as they follow a player's own first-person camera. The
+sound's listener and the HUD's marks follow it as they follow a player's own
+first-person camera; the frames draw it, and the view from behind, moved
+with the teammate as each frame draws them (dead_spectate_followed_unit,
+render_interpolation_blended_camera), not blended between the ticks. The
 host sends a far player's aim less often than a near one's (the
 distributed netcode's priorities), so the aim is eased toward the unit's
 over a few frames rather than stepping with each update. A teammate in a
@@ -35,6 +37,7 @@ teammate from behind (coop_spectate.c), as before.
 */
 
 #include "cseries.h"
+#include "camera/dead_camera.h"
 #include "camera/director.h"
 #include "camera/observer.h"
 #include "camera/first_person_camera.h"
@@ -513,6 +516,36 @@ long dead_spectate_eyes_unit(
 		local_player_index, (void *)dead_spectate_camera_update);
 	if (!camera || camera->unit_index == NONE || !object_try_and_get(camera->unit_index))
 		return NONE;
+	return camera->unit_index;
+}
+
+long dead_spectate_followed_unit(
+	short local_player_index)
+{
+	struct dead_camera const *camera;
+	long player_index;
+	long watched;
+	long unit_index = dead_spectate_eyes_unit(local_player_index);
+
+	if (unit_index != NONE)
+		return unit_index;
+	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS)
+		return NONE;
+	player_index = local_player_get_player_index(local_player_index);
+	watched = dead_spectate_watched[local_player_index];
+	if (player_index == NONE || player_get(player_index)->unit_index != NONE || watched == NONE ||
+		!player_try_and_get(watched))
+	{
+		return NONE;
+	}
+	/* (from behind: the dead camera on the teammate's unit, not on the
+	player's own body) */
+	camera = (struct dead_camera const *)director_port_camera_data(local_player_index, (void *)dead_camera_update);
+	if (!camera || camera->unit_index == NONE || camera->unit_index != player_get(watched)->unit_index ||
+		!object_try_and_get(camera->unit_index))
+	{
+		return NONE;
+	}
 	return camera->unit_index;
 }
 

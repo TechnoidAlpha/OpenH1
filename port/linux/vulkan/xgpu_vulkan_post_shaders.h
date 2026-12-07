@@ -112,6 +112,10 @@ the vertex shader above, it reads the depth (set 1, binding 0) and its
 block (set 0, binding 1: the pass's header and casters), and writes the
 light its pixel keeps, multiplied in by the blend */
 extern const struct xgpu_vulkan_post_module xgpu_vulkan_post_contact_shadows;
+/* the copy of a depth target its own draws sample (xgpu_vulkan_stream.c's
+target_depth_sampled): drawn with the vertex shader above into the copy's
+depth attachment, it writes the depth it reads (set 1, binding 0) */
+extern const struct xgpu_vulkan_post_module xgpu_vulkan_post_depth_copy;
 
 /* SMAA's lookup textures, their texels' bytes four to a word (the first in
 the lowest bits): the area texture's two channels, the search texture's

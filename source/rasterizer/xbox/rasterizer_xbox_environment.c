@@ -512,22 +512,22 @@ static void rasterizer_environment_specular_spot_light_begin(
 /* port: the material pass (structure_render.h; port/linux/game/world_rt.c,
 port/linux/src/d3d8_device.c) */
 extern boolean structure_render_material_pass;
-unsigned long world_rt_material_of(struct shader const *shader, short permutation);
-void halo_world_rt_material_draw(unsigned long material, float const *view_axis, int twin);
-int world_rt_material_pass_on(void); /* port: port/linux/game/world_rt.c */
+void halo_world_rt_material_draw(void const *shader, short permutation, int as_model, float const *view_axis,
+	int twin);
 void halo_world_rt_pass(int pass); /* port: port/linux/src/d3d8_device.c */
 
 /* port: the material pass (~/dev/rt2-material-pass.md, M3): each of the
-structure's passes names itself to the backend while the pass is on
-(xgpu_stream.h's XGPU_WORLD_RT_PASS_*: 1 the lightmaps, 2 the diffuse
-textures, 3 the diffuse lights, 4 the specular lights, 5 the specular
-lightmaps, 6 the reflections' lightmap masks, 7 the reflections; 0 none),
-so that with the light applied once (the compose) the backend leaves out
-the passes whose light it applies; classic draws as ever */
+structure's passes names itself to the backend (xgpu_stream.h's
+XGPU_WORLD_RT_PASS_*: 1 the lightmaps, 2 the diffuse textures, 3 the
+diffuse lights, 4 the specular lights, 5 the specular lightmaps, 6 the
+reflections' lightmap masks, 7 the reflections; 0 none), so that with the
+light applied once (the compose) the backend leaves out the passes whose
+light it applies; named whatever the setting (a map's preparation's record
+carries it), the front end passes it on only while the pass is on: classic
+draws as ever */
 static void environment_pass(int pass)
 {
-	if (!pass || world_rt_material_pass_on())
-		halo_world_rt_pass(pass);
+	halo_world_rt_pass(pass);
 }
 
 /* ---------- globals */
@@ -1053,9 +1053,9 @@ void _rasterizer_environment_lightmap_draw(
 		/* port: the material pass (structure_render.h): a surface whose
 		material the pass evaluates has its lightmap pass's draw named as
 		that material's (kind 3), so that the backend's pre-pass takes the
-		material draw's inputs for it, not this draw's twin */
-		if (world_rt_material_pass_on())
-			halo_world_rt_material_draw(world_rt_material_of(shader, bitmap_index), NULL, 3);
+		material draw's inputs for it, not this draw's twin (named
+		whatever the setting: a map's preparation's record carries it) */
+		halo_world_rt_material_draw(shader, bitmap_index, FALSE, NULL, 3);
 
 		rasterizer_draw_dynamic_triangles_static_vertices2(
 			dynamic_triangle_buffer_index,
@@ -1064,8 +1064,7 @@ void _rasterizer_environment_lightmap_draw(
 			vertex_buffer,
 			vertex_buffer + !rasterizer_environment_globals.lightmap_missing);
 		halo_hdr_draw_kind(HALO_HDR_KIND_NONE); /* port: (drawn) */
-		if (world_rt_material_pass_on())
-			halo_world_rt_material_draw(0, NULL, 0); /* port: (drawn) */
+		halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0); /* port: (drawn) */
 		if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_enabled)
 		{
 			rasterizer_frame_statistics.lightmap_dynamic_draw_count++;
@@ -1321,13 +1320,30 @@ boolean rasterizer_environment_port_gel(
 	void const **attenuation)
 {
 	struct rasterizer_light_submit_parameters *light;
-	struct point_light_gel_parameters const *parameters;
-	real_matrix4x3 gel_rotation;
-	real yaw, pitch, roll;
 
 	if (light_index < 0 || light_index >= rasterizer_lights.light_count)
 		return FALSE;
 	light = &rasterizer_lights.lights[light_index];
+	if (!rasterizer_environment_port_gel_frame(light, forward, up, left))
+		return FALSE;
+	if (gel || attenuation)
+		rasterizer_environment_port_gel_textures(light->definition->gel.map.index, gel, attenuation);
+	return TRUE;
+}
+
+/* port: ... the gel frame of a light as submitted (rasterizer_environment_
+port_gel's; port/linux/game/lt_lights.c's still survey, of a light not
+submitted this frame); FALSE where it has no gel */
+boolean rasterizer_environment_port_gel_frame(
+	struct rasterizer_light_submit_parameters const *light,
+	real_vector3d *forward,
+	real_vector3d *up,
+	real_vector3d *left)
+{
+	struct point_light_gel_parameters const *parameters;
+	real_matrix4x3 gel_rotation;
+	real yaw, pitch, roll;
+
 	if (!light->definition || light->definition->gel.map.index == NONE)
 		return FALSE;
 	parameters = &light->definition->gel;
@@ -1342,9 +1358,26 @@ boolean rasterizer_environment_port_gel(
 	matrix4x3_transform_normal(&gel_rotation, &light->up, up);
 	cross_product3d(forward, up, left);
 	normalize3d(left);
-	if (gel || attenuation)
-		rasterizer_environment_port_gel_textures(parameters->map.index, gel, attenuation);
 	return TRUE;
+}
+
+/* port: ... whether a light definition's gel turns as the game's time goes
+(a yaw, pitch or roll of a period by a periodic function that is not one
+of the constant ones, one and zero: periodic_functions.c's first two), so
+that the light is not still (port/linux/game/lt_lights.c's lt_light_still) */
+#define PORT_GEL_CONSTANT_FUNCTIONS 2
+boolean rasterizer_environment_port_gel_turns(
+	void const *light_definition)
+{
+	struct point_light_definition const *definition = light_definition;
+	struct point_light_gel_parameters const *parameters;
+
+	if (!definition || definition->gel.map.index == NONE)
+		return FALSE;
+	parameters = &definition->gel;
+	return (parameters->yaw_period > 0.0f && parameters->yaw_function >= PORT_GEL_CONSTANT_FUNCTIONS) ||
+		(parameters->pitch_period > 0.0f && parameters->pitch_function >= PORT_GEL_CONSTANT_FUNCTIONS) ||
+		(parameters->roll_period > 0.0f && parameters->roll_function >= PORT_GEL_CONSTANT_FUNCTIONS);
 }
 
 /* port: ... a gel's texture (its bitmap group, its first) and the distance
@@ -1866,7 +1899,7 @@ void _rasterizer_environment_diffuse_texture_draw(
 			/* port: the material pass's draw (structure_render.h): its
 			material, the evaluation the backend draws in its place */
 			if (structure_render_material_pass)
-				halo_world_rt_material_draw(world_rt_material_of(shader, bitmap_index),
+				halo_world_rt_material_draw(shader, bitmap_index, FALSE,
 					&global_window_parameters.camera.forward.i, 0);
 			rasterizer_draw_dynamic_triangles_static_vertices(
 				dynamic_triangle_buffer_index,
@@ -1874,7 +1907,7 @@ void _rasterizer_environment_diffuse_texture_draw(
 				triangle_count,
 				vertex_buffer);
 			if (structure_render_material_pass)
-				halo_world_rt_material_draw(0, NULL, 0);
+				halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0);
 			if (rasterizer_debug_options.statistics_mode == _rasterizer_statistics_mode_enabled)
 			{
 				rasterizer_frame_statistics.diffuse_texture_dynamic_draw_count++;

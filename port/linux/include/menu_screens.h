@@ -121,15 +121,17 @@ enum menu_screen_block_kind
 screens draw it); a <table>'s rows as plates, or as plates in a pop-up's box
 in the middle of the screen; <tabs> as folders (the current one's outline
 open into a line across the strip, the others their words, a marked one with
-a dot after them); or a <dialog>'s alert (the stock alert's box: 159 tall at
-least, its words at its top from the left in the title's blue) */
+a dot after them); a <dialog>'s alert (the stock alert's box: 159 tall at
+least, its words at its top from the left in the title's blue); or
+<buttons>' frames (each button in a rounded frame, no picture) */
 enum menu_screen_style
 {
 	MENU_SCREEN_STYLE_STOCK,
 	MENU_SCREEN_STYLE_PLATE,
 	MENU_SCREEN_STYLE_LIST,
 	MENU_SCREEN_STYLE_FOLDER,
-	MENU_SCREEN_STYLE_ALERT
+	MENU_SCREEN_STYLE_ALERT,
+	MENU_SCREEN_STYLE_FRAME
 };
 
 /* how a <table>'s rows scroll (its scroll): a row at a time, as the stock
@@ -139,6 +141,48 @@ enum menu_screen_scroll
 {
 	MENU_SCREEN_SCROLL_ROWS,
 	MENU_SCREEN_SCROLL_PIXEL
+};
+
+/* a table of plates' rows not focused (its rest): each on its plate (the
+default), or their words alone, the focused row's plate the only one */
+enum menu_screen_rest
+{
+	MENU_SCREEN_REST_FILL,
+	MENU_SCREEN_REST_NONE
+};
+
+/* a plate's fill (a table of plates' focused row's, a panel of plates'): flat
+(the default), or with the menus' plasma over it, as the engine's focused list
+item has (a flat fill where the map has no plasma map) */
+enum menu_screen_fill
+{
+	MENU_SCREEN_FILL_FLAT,
+	MENU_SCREEN_FILL_PLASMA
+};
+
+/* a table of plates' focused row's plate: its own (the default), or as one
+shape with the panel of plates beside it, the plate's tab running into the
+panel's left edge (the tall layout's alone; not on touchscreens) */
+enum menu_screen_join
+{
+	MENU_SCREEN_JOIN_NONE,
+	MENU_SCREEN_JOIN_PANEL
+};
+
+/* a <header>'s title's glow (its glow): none, or Custom Edition's (its
+navy about the title's words, its falloff measured on CE's SETTINGS) */
+enum menu_screen_glow
+{
+	MENU_SCREEN_GLOW_NONE,
+	MENU_SCREEN_GLOW_CE
+};
+
+/* a <table>'s cells' badges (its badge): the stock pill picture, or a
+capsule drawn as wide as each badge's words */
+enum menu_screen_badge
+{
+	MENU_SCREEN_BADGE_STOCK,
+	MENU_SCREEN_BADGE_CAPSULE
 };
 
 /* a <spartan>'s color: the focused <colors> item's, the profile's, or a
@@ -234,6 +278,10 @@ struct menu_screen_block
 	short width, grow, gap;
 	/* (its title's width, 0: as its words need) */
 	short title_width;
+	/* (a control column's arrows: the menus' picture of its left arrow,
+	dim and lit, drawn at a value's ends, its words centred between them;
+	folder tabs' keys="...": the picture drawn as their keys; NULL, none) */
+	char const *arrows;
 	int right;
 	short touch_x, touch_y, touch_width, touch_move, touch_grow;
 	/* (a <button>'s key-only="true": its key works while its if holds, but
@@ -243,6 +291,9 @@ struct menu_screen_block
 	short lines, touch_lines;
 	/* (a pill's frame, a number, or a binding's name giving one; a lane's) */
 	char const *tone;
+	/* (a table's wheel: the rows a notch of the desktop wheel steps over its
+	rows, 1 to 5, a number or a binding's name giving one; NULL: 1) */
+	char const *wheel;
 	/* (a table's lanes, 1 for none; the actions of left and right on its
 	rows, and on a choice (right also A); a choice's binding whose value
 	dims it, its steps then refused) */
@@ -250,13 +301,29 @@ struct menu_screen_block
 	char const *left_action;
 	char const *right_action;
 	char const *dim;
-	/* (a block's style, MENU_SCREEN_STYLE_*: a <table>'s, a <tabs>' or a
-	<dialog>'s; and a table's action of a click on a row's pin mark, NULL for
+	/* (a block's style, MENU_SCREEN_STYLE_*: a <table>'s, a <tabs>', a
+	<dialog>'s, <buttons>' or a <panel>'s (stock or plate); and a table's action of a click on a row's pin mark, NULL for
 	none) */
 	short style;
 	char const *pin_action;
 	/* (a table's scroll, MENU_SCREEN_SCROLL_*) */
 	short scroll;
+	/* (a table of plates' rows not focused, MENU_SCREEN_REST_*) */
+	short rest;
+	/* (a table of plates' focused row's or a panel of plates' fill,
+	MENU_SCREEN_FILL_*) */
+	short fill;
+	/* (a table of plates' focused row's plate with the panel, MENU_SCREEN_JOIN_*) */
+	short join;
+	/* (a <header>'s title's glow, MENU_SCREEN_GLOW_*, and its indent: how
+	far right of its place its title stands, in the menus' units; a
+	<table>'s indent: how far in its rows' labels under a heading stand) */
+	short glow;
+	short indent;
+	/* (a <panel>'s text's size, in thousandths of its own: 0, as it is) */
+	short scale;
+	/* (a table's badges, MENU_SCREEN_BADGE_*) */
+	short badge;
 	/* (a <tabs>' marked: the binding naming its marked tabs, their ids split
 	by spaces; NULL, none) */
 	char const *marked;
@@ -288,6 +355,10 @@ struct menu_screen
 	screen's own, background="tall"; else the generated screen's, the tall
 	layout's where it has none) */
 	int tall_background;
+	/* (a tall screen's frame drawn as vectors, its band's line at band and
+	its footer's at foot: band="70" foot="409", CE's; 0 where unset, the
+	tall layout's own, 40 and 443) */
+	short band, foot;
 	/* (the keyboard's own keys on a tall screen's tabs and table besides the
 	controller's: Ctrl+Tab, Ctrl+Page Up and Down and Ctrl+1 to 9 its tabs,
 	Tab and Shift+Tab its rows' groups, Page Up and Down a page of its rows,

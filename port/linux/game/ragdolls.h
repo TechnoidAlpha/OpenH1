@@ -52,6 +52,10 @@ the object has none */
 boolean ragdolls_pose(long object_index, real_matrix4x3 *matrices, short node_count);
 /* the ragdoll's pose to draw the object with, or NULL */
 real_matrix4x3 *ragdolls_drawn_pose(long object_index);
+/* the death camera (dead_camera.c): the middle of the body as it is drawn,
+the game's own (its root node carrying the object's bounding offset) taken
+from the ragdoll's pose; FALSE: the object has no ragdoll */
+boolean ragdolls_body_center(long object_index, real_point3d *center);
 /* while a frame is drawn: each ragdoll's body's sphere is the ragdoll's
 (level of detail, lighting, culling), put back as it was at the frame's
 end, before any tick. TRUE: a ragdoll is kept this frame (FALSE: no object

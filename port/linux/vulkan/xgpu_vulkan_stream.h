@@ -38,6 +38,10 @@ it has none. The shot: them as a PNG at path, nonzero if written
 (host_render_record.h's shooter). */
 unsigned char *xgpu_vulkan_stream_read(uint32_t number, uint32_t *width, uint32_t *height);
 int xgpu_vulkan_stream_shot(uint32_t number, const char *path);
+/* (the render thread) a display.hdr colour target's half floats as drawn
+(RGBA, rows from the top, malloc'd); NULL if it is not one: the replay's
+read_halves (rt_frames' "halves") */
+uint16_t *xgpu_vulkan_stream_read_halves(uint32_t number, uint32_t *width, uint32_t *height);
 
 /* (the render thread) the replay's ID buffer (port/tools/replay/
 host_render_replay.h): of the target a frame presents, its draws numbered

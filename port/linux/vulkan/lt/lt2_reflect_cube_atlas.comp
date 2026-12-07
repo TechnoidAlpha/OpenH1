@@ -1,0 +1,31 @@
+// LT2_REFLECT_CUBE_ATLAS.COMP
+//
+// lt2, lane H (lt2_reflect_scale.glsl): one cube map's tile of the cube atlas (LT2_SCALE_ATLAS), so that every pixel's
+// reflection can read classic's cube along its own direction (the anchor: lt2_reflect_pixel.glsl). Its faces in the
+// lane's slots (LT2_SCALE_FACES), own.cube.x a material whose cube map it is, own.cube.y its tile. Each texel of the
+// tile the cube's texel C (as stored: Halo's gamma) along the octahedral direction of its middle; thread 0 of group 0
+// then names the tile at the cube's slot (LT2_SCALE_CUBE_TILES). One thread a texel, 8 x 8 a group.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 cube;
+#include "lt2_common.glsl"
+#include "lt2_reflect.glsl"
+#include "lt2_reflect_scale.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define SCALE lt2_buffers[LT2_SCALE_BUFFER].words
+
+void main()
+{
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    uint tile = own.cube.y;
+    if (any(greaterThanEqual(texel, ivec2(LT2_SCALE_ATLAS_TILE))) || tile >= LT2_SCALE_ATLAS_TILES)
+        return;
+    vec3 d = lt2_unfold((vec2(texel) + 0.5) / float(LT2_SCALE_ATLAS_TILE) * 2.0 - 1.0);
+    ivec2 corner = ivec2(int(tile % LT2_SCALE_ATLAS_ACROSS), int(tile / LT2_SCALE_ATLAS_ACROSS)) * LT2_SCALE_ATLAS_TILE;
+    imageStore(lt2_float_out[LT2_SCALE_ATLAS], corner + texel, vec4(lt2_scale_cube(d), 1.0));
+    uint slot = table.words[LT2_EVAL_WORDS(own.cube.x) + LT2_EVAL_CUBE_SLOT];
+    if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u && slot != 0u && slot < LT2_SCALE_CUBE_SLOTS)
+        SCALE[LT2_SCALE_CUBE_TILES + slot] = tile + 1u;
+}

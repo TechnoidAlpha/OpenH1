@@ -210,6 +210,59 @@ unsigned long xgpu_texture_face_size(const struct xgpu_texture_description *desc
 	return size;
 }
 
+unsigned long xgpu_texture_texels_describe(DWORD format, unsigned long width, unsigned long height,
+	unsigned long pitch, unsigned long levels, unsigned long bytes, struct xgpu_texture_description *description)
+{
+	struct format_information information = format_information(format);
+	unsigned long level;
+
+	memset(description, 0, sizeof(*description));
+	if (information.kind == _texel_p8 || !width || !height || width > 16384 || height > 16384)
+		return 0;
+	description->format = format;
+	description->width = width;
+	description->height = height;
+	description->depth = 1;
+	description->compressed = kind_compressed(information.kind);
+	description->linear = information.linear;
+	description->pitch = description->linear ? pitch : description->compressed ?
+		((width + 3) / 4) * information.bytes : width * information.bytes;
+	if (description->linear && pitch < width * information.bytes)
+		return 0;
+	description->levels = description->linear || !levels ? 1 : levels < 15 ? levels : 15;
+	if (xgpu_texture_level_size(description, 0) > bytes)
+		return 0;
+	/* (the levels whose texels are all there: the first always) */
+	for (level = 1; level < description->levels; level++)
+	{
+		if (xgpu_texture_level_offset(description, level) + xgpu_texture_level_size(description, level) > bytes)
+			break;
+	}
+	description->levels = level;
+	return level;
+}
+
+BOOL xgpu_texture_decode_rgba(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *texels, DWORD *destination)
+{
+	const unsigned char *source = texels + xgpu_texture_level_offset(description, level);
+	unsigned long count = xgpu_texture_level_dimension(description->width, level) *
+		xgpu_texture_level_dimension(description->height, level), index;
+
+	if (description->compressed)
+		xgpu_texture_decode_dxt(description, level, source, destination);
+	else if (!xgpu_texture_decode_level(description, level, source, NULL, destination))
+		return FALSE;
+	/* (ARGB words, BGRA bytes, to RGBA) */
+	for (index = 0; index < count; index++)
+	{
+		DWORD value = destination[index];
+
+		destination[index] = (value & 0xff00ff00UL) | ((value >> 16) & 0xffUL) | ((value & 0xffUL) << 16);
+	}
+	return TRUE;
+}
+
 int xgpu_texture_minimum_alpha(const struct xgpu_texture_description *description, const unsigned char *texels)
 {
 	struct format_information information = format_information(description->format);

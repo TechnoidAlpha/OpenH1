@@ -107,6 +107,11 @@ XGPU_WORLD_AO_MESH_INSTANCE_COLOURS; the current copy's start is a pass's unifor
 #define XGPU_SPIRV_RT_HIT_INSTANCE_ENTRIES (2u * 4096u)
 #define XGPU_SPIRV_RT_HIT_INSTANCE_COPY (2u * 4096u + 3u * 4096u * 4u)
 #define XGPU_SPIRV_RT_HIT_LEVEL 1.0f
+/* (an alpha-tested candidate's map's level: its finest, where the ray meets
+it. A ray has no footprint, and a map's coarse levels may have lost its
+holes: the Covenant's alpha grate, a P8 bump map, is solid from its 8x8
+level down: lt/lt2_bake.glsl's lt2_bake_candidate) */
+#define XGPU_SPIRV_RT_ALPHA_LEVEL 0.0f
 #define XGPU_SPIRV_BINDING_WORLD_SDF 1
 #define XGPU_SPIRV_BINDING_WORLD_AO 2
 #define XGPU_SPIRV_BINDING_WORLD_SDF_TABLE 3
@@ -508,11 +513,15 @@ occlusion (1: a vec4 a texel, each 2x2 block's nearest pixel's at a quarter
 of the pixels: the occlusion, the distance, the normal octahedral). Their bindings:
 XGPU_SPIRV_WORLD_AO_PASS_*. options: subgroups and ray_queries alone (the
 occlusion's rays through the ray-traced scene: the pass's history[3] 2).
-FALSE if out of memory. */
+FALSE if out of memory. The filter (2): "ray_traced"'s occlusion (at
+XGPU_SPIRV_WORLD_AO_PASS_HISTORY) averaged over the 3x3 texels about each
+of the same surface, what the surfaces read; the pass's own stay the
+history. */
 enum
 {
 	XGPU_SPIRV_WORLD_AO_VERTEX,
 	XGPU_SPIRV_WORLD_AO_OCCLUSION,
+	XGPU_SPIRV_WORLD_AO_FILTER,
 };
 BOOL xgpu_spirv_world_ao_pass(int pass, const struct xgpu_spirv_options *options, struct xgpu_spirv_module *module);
 
@@ -550,13 +559,19 @@ own body, who sees themself in a polished floor) */
 /* the ray-traced scene's skinning (xgpu_vulkan_rt.c): a compute shader of
 XGPU_SPIRV_RT_SKIN_GROUP invocations a group, one a vertex (x) of a job
 (y), its set 0 three storage buffers of words: the skinned meshes' rest
-vertices (five words each: position, nodes, weight), the frame's jobs
-(four words each: the mesh's first rest word, its vertices, its matrices'
-first word in the same buffer, the first word its positions go to) and
-matrices (twelve words a node, at most XGPU_SPIRV_RT_SKIN_NODES), and the
-skinned positions (three words a vertex) */
+vertices (XGPU_SPIRV_RT_SKIN_REST_WORDS each: position, nodes, weight, then
+its normal and tangent as halves, two a word: nx ny, nz tx, ty tz), the
+frame's jobs (four words each: the mesh's first rest word, its vertices,
+its matrices' first word in the same buffer, the first word its vertices go
+to) and matrices (twelve words a node, at most XGPU_SPIRV_RT_SKIN_NODES),
+and the skinned vertices (XGPU_SPIRV_RT_SKIN_OUT_WORDS each: the position,
+three floats, the structure's input at that stride, then the normal and
+tangent turned as the position is, as halves as at rest: what a hit on it
+reads, lt/hit_skinned.glsl) */
 #define XGPU_SPIRV_RT_SKIN_GROUP 64u
 #define XGPU_SPIRV_RT_SKIN_NODES 64u
+#define XGPU_SPIRV_RT_SKIN_REST_WORDS 8u
+#define XGPU_SPIRV_RT_SKIN_OUT_WORDS 6u
 #define XGPU_SPIRV_RT_SKIN_RESTS 0
 #define XGPU_SPIRV_RT_SKIN_FRAME 1
 #define XGPU_SPIRV_RT_SKIN_OUT 2
@@ -658,7 +673,7 @@ lt2_light_read.glsl): the light at the lighting's resolution in
 XGPU_SPIRV_BINDING_RT_BOUNCE, and XGPU_SPIRV_LT2_READS more from this one,
 in xgpu_vulkan.h's XGPU_VULKAN_BINDING_LT2_READ's order */
 #define XGPU_SPIRV_BINDING_LT2_READ 16
-#define XGPU_SPIRV_LT2_READS 7
+#define XGPU_SPIRV_LT2_READS 8
 #define XGPU_SPIRV_LT_SKY_SH_X 512
 #define XGPU_SPIRV_LT_SKY_SH_ROW 511
 #define XGPU_SPIRV_LT_TABLE_TEXELS 8

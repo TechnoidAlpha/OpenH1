@@ -40,7 +40,7 @@ screen file's, set on each widget as the screen is made. -->
 		<on event="a" run="port screen do"/>
 		<on event="left_mouse" run="port screen do"/>
 	</widget>
-	<!-- Halo's title art, as the main menu has it (the vector element, drawn at the display's size:
+	<!-- Halo's title art, as the main menu has it (a painted PNG, 6x:
 	ce/bitmaps.xml's main_menu/halo_logo) -->
 	<widget name="screens/title_art" width="640" height="256" bitmap="main_menu/halo_logo"/>
 	<!-- a list: the d-pad, the stick and the wheel step its items -->
@@ -118,11 +118,19 @@ picture, the line, the words for no rows) -->
 	<!-- the tall layout's background (its band's line, its footer's), for a screen that takes the place of one
 	without its own (on a touchscreen, background_tall_touch: menu_tags.c's widget_build) -->
 	<widget name="screens/background" width="640" height="480" bitmap="main_menu/parts/background_tall"/>
+	<!-- (a screen's frame of band= or foot=, drawn as vectors on it: menu_screen_tall.inc's tall_frame_draw) -->
+	<widget name="screens/frame" width="640" height="480"/>
 	<widget name="screens/body" type="column_list" width="640" height="480" flags="pass_unhandled_to_focused_child up_down_tabs_children"/>
 	<!-- a bar of one or more buttons in the body (the panel's, a table's) -->
 	<widget name="screens/bar" type="column_list" width="640" height="24" flags="pass_unhandled_to_focused_child left_right_tabs_items"/>
 	<!-- the band's detail, at its right (on a touchscreen, under the title's left) -->
 	<widget name="screens/header_detail" type="text" width="312" height="18" font="ui\small_ui" color="#FF6F9CD0" align="right" text_flags="no_focus_test"/>
+	<!-- <header detail-do>'s detail: a link, A or a click runs its do
+	(menu_screen_tall.inc's tall_detail_draw draws its chevron and frame) -->
+	<widget name="screens/header_detail_do" type="text" width="312" height="18" font="ui\small_ui" color="#FF6F9CD0" align="right" text_flags="no_focus_test">
+		<on event="a" run="port screen do"/>
+		<on event="left_mouse" run="port screen do"/>
+	</widget>
 	<widget name="screens/header_detail_left" type="text" width="300" height="16" font="ui\small_ui" color="#FF6F9CD0" text_flags="no_focus_test"/>
 	<!-- tabs: a strip, each tab framed (its picture's frames: the current
 	one's, and the one with the focus outlined), A or a click does its do;
@@ -149,6 +157,10 @@ picture, the line, the words for no rows) -->
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</widget>
 	<widget name="screens/tab_key" type="text" width="30" height="22" font="ui\small_ui" color="#FF2896FF" text_x="2" text_y="2" text_flags="no_focus_test"/>
+	<!-- folder tabs' keys of a picture (keys="..."): named for LB and RB, so
+	that a click on one presses it -->
+	<widget name="screens/white_butn_tab_key" type="text" width="30" height="22" font="ui\small_ui" color="#FF2896FF" text_x="2" text_y="2" text_flags="no_focus_test"/>
+	<widget name="screens/black_butn_tab_key" type="text" width="30" height="22" font="ui\small_ui" color="#FF2896FF" text_x="2" text_y="2" text_flags="no_focus_test"/>
 	<!-- a table's columns' titles: a click, a tap or A sorts by one (its
 	arrow after it); a column's search, its magnifying glass, the field
 	typed into in the title's place, and its X -->
@@ -210,6 +222,29 @@ picture, the line, the words for no rows) -->
 		<on event="left_mouse" run="mouse emit accept event"/>
 		<on event="double_click" run="port screen do"/>
 	</widget>
+	<!-- a row of a table of join="panel" (style="plate"): no picture, its
+	focused plate drawn with the panel as one shape (tall_join); left and
+	right its table's (GOAT H1's own tables only: a table without left or
+	right leaves them to the menu) -->
+	<widget name="screens/plate_row" width="404" height="24">
+		<on event="a" run="port screen do"/>
+		<on event="start" run="port screen do"/>
+		<on event="left" run="port screen left"/>
+		<on event="right" run="port screen right"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+		<on event="double_click" run="port screen do"/>
+	</widget>
+	<!-- a row whose table steps a value with left and right (a table with
+	left or right, display.goat_menus): the row's, and the table's left and
+	right (tall_row_widget) -->
+	<widget name="screens/step_row" width="404" height="24" flags="keep_ends" bitmap="main_menu/parts/row_404x24">
+		<on event="a" run="port screen do"/>
+		<on event="start" run="port screen do"/>
+		<on event="left" run="port screen left"/>
+		<on event="right" run="port screen right"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+		<on event="double_click" run="port screen do"/>
+	</widget>
 	<widget name="screens/touch_row" width="364" height="52" flags="keep_ends" bitmap="main_menu/parts/touch_row_364x52">
 		<on event="a" run="port screen do"/>
 		<on event="start" run="port screen do"/>
@@ -225,6 +260,7 @@ picture, the line, the words for no rows) -->
 	<widget name="screens/touch_cell_large" type="text" width="220" height="20" font="ui\large_ui" color="#FFFFFFFF" text_flags="no_focus_test"/>
 	<widget name="screens/touch_cell_large_right" type="text" width="80" height="20" font="ui\large_ui" color="#FFC9DCF7" align="right" text_flags="no_focus_test"/>
 	<widget name="screens/cell_badge" type="text" width="30" height="16" bitmap="main_menu/parts/pill_30" font="ui\small_ui" color="#FFFFFFFF" align="center" text_y="-1" text_flags="no_focus_test"/>
+	<widget name="screens/cell_badge_capsule" type="text" width="30" height="16" font="ui\small_ui" color="#FFFFFFFF" align="center" text_y="-1" text_flags="no_focus_test"/>
 	<!-- a control cell's words centred in their place (kind="control": a segment's, a bar's value and arrows),
 	placed each frame (menu_screen_tall.inc's tall_control_frame) -->
 	<widget name="screens/cell_centred" type="text" width="40" height="24" font="ui\small_ui" color="#FF2895FF" align="center" text_y="3" text_flags="no_focus_test"/>
@@ -262,6 +298,8 @@ picture, the line, the words for no rows) -->
 	<!-- a panel: its picture, its heading (large, white), its lines (small,
 	blue), its pills, its label and value pairs, its button -->
 	<widget name="screens/panel" width="172" height="362" flags="keep_ends" bitmap="main_menu/parts/panel_172x362"/>
+	<!-- a style="plate" panel's: no picture, its shape drawn (tall_plate_draw) -->
+	<widget name="screens/plate_panel" width="172" height="362"/>
 	<widget name="screens/panel_heading" type="text" width="148" height="48" font="ui\large_ui" color="#FFFFFFFF" text_flags="no_focus_test"/>
 	<widget name="screens/panel_text" type="text" width="148" height="44" font="ui\small_ui" color="#FF2896FF" text_flags="no_focus_test"/>
 	<widget name="screens/pair_label" type="text" width="70" height="20" font="ui\small_ui" color="#FF6F9CD0" text_flags="no_focus_test"/>
@@ -311,6 +349,13 @@ picture, the line, the words for no rows) -->
 	<!-- a footer of prompts each as wide as its words, spread across the
 	bar (a table's screen's) -->
 	<widget name="screens/prompt_spread" type="text" width="96" height="24" flags="keep_ends" bitmap="main_menu/parts/item_96x24" font="ui\small_ui" color="#FFCFE3FF" text_x="5" text_y="3">
+		<on event="a" run="port screen key"/>
+		<on event="start" run="port screen key"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
+	<!-- <buttons style="frame">' buttons: their words in the middle of a frame
+	drawn as vectors (menu_screen_tall.inc's tall_button_frame_draw) -->
+	<widget name="screens/prompt_frame" type="text" width="128" height="24" flags="keep_ends" font="ui\small_ui" color="#FFCFE3FF" align="center" text_y="3">
 		<on event="a" run="port screen key"/>
 		<on event="start" run="port screen key"/>
 		<on event="left_mouse" run="mouse emit accept event"/>
@@ -427,9 +472,12 @@ picture, the line, the words for no rows) -->
 	<!-- KEEP or REVERT after GOAT Settings' APPLY changes the display (screens/goat_keep.xml, goat_keep_revert.inc),
 	a pop-up -->
 	<widget name="screens/goat_keep" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
-	<!-- GOAT Settings' changes waiting (screens/goat_changes.xml, as its CHANGES opens it: goat_settings.inc), pausing
-	the game as Settings' pages do -->
-	<widget name="screens/goat_changes" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
+	<!-- GOAT Settings' changes waiting (screens/goat_changes.xml, as its CHANGES opens it: goat_settings.inc), a
+	pop-up over Settings -->
+	<widget name="screens/goat_changes" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
+	<!-- a GOAT Settings choice's values (screens/goat_choices.xml, as its row's A opens them: goat_settings.inc), a
+	pop-up over Settings -->
+	<widget name="screens/goat_choices" width="640" height="480" flags="pass_unhandled_to_focused_child"/>
 	<!-- the questions over GOAT Settings and its changes (screens/goat_leave.xml as B leaves with changes waiting,
 	screens/goat_save_all.xml and screens/goat_revert_all.xml as SAVE ALL and REVERT ALL ask), pop-ups -->
 	<widget name="screens/goat_leave" width="640" height="480" flags="pass_unhandled_to_focused_child"/>

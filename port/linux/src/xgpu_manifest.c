@@ -954,9 +954,10 @@ int xgpu_manifest_derive(const struct xgpu_manifest_draw *draw, const struct xgp
 	facts.smooth_lightmaps = settings->smooth_lightmaps;
 	facts.lightmap_stage = ((key->pixel.texture_modes >> 10) & 0x1f) == 1 /* PROJECT2D */ &&
 		key->pixel.sampler_type[2] == _xgpu_sampler_2d;
-	/* (d3d8_device.c's: the ray-traced lighting's light grid) */
-	facts.lt_grid = settings->light_model && xgpu_draw_lt_grid(key->blend, key->blend_source, key->blend_destination,
-		key->blend_operation, context->hdr_category, context->hdr_view, context->hdr_kind);
+	/* (d3d8_device.c's: the ray-traced lighting's light grid, its answer as
+	it is: XGPU_LT_GRID_LIT kept) */
+	facts.lt_grid = settings->light_model ? xgpu_draw_lt_grid(key->blend, key->blend_source, key->blend_destination,
+		key->blend_operation, context->hdr_category, context->hdr_view, context->hdr_kind) : 0;
 	lit = xgpu_draw_derive(&facts, unlit, &parts);
 	/* (its bytes, padding too: a draw's hash is of them) */
 	memcpy(derived, draw, sizeof(*derived));

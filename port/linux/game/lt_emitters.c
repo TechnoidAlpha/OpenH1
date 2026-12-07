@@ -16,8 +16,7 @@ radiance power x colour of emitted light x LT_TOOL_K (1 / pi: the tool's
 exitance as radiance; the colour linearized keeping its luminance,
 lt_light_colour.h), toward its vertex normal only, as the bake lights (a
 transparent shader's two-sided flag is a draw flag, not an emission rule:
-a50's and b30's bakes show no light behind a glowing card); the
-strongest LT_EMITTERS_TRIANGLES_MAXIMUM by power when there are more,
+a50's and b30's bakes show no light behind a glowing card); every one,
 grouped by shader and 12 wu cell. A surface whose material's evaluation
 emits (an environment shader with a self-illumination map) is the
 backend's light tree's instead (the old light tree: its self-illumination
@@ -65,12 +64,10 @@ built in (checking against the rule).
 void platform_log(const char *format, ...);
 boolean tag_index_is_group(long tag_index, long group_tag);
 
-/* the most triangles and groups a BSP's set holds (the backend's light
-table has room for them: xgpu_vulkan_lt.c's LT_EMITTER_*_MAXIMUM) */
-#define LT_EMITTERS_TRIANGLES_MAXIMUM 8192
-#define LT_EMITTERS_GROUPS_MAXIMUM 1024
-/* records a frame (of the list's XGPU_STREAM_LT_LIGHTS_MAXIMUM) */
-#define LT_EMITTERS_A_FRAME 192
+/* a built-in pack's counts past which it is not believed (a sanity bound
+on a damaged asset, not a cap: a BSP's set holds every triangle it has, its
+room and the backend's grown to it) */
+#define LT_EMITTERS_PACK_MOST (1u << 22)
 /* (the one emission rule's constant is lt_light_colour.h's LT_TOOL_K: a
 shader's radiosity power x colour of emitted light is the lightmap tool's
 emitted exitance M, and a Lambertian emitter of exitance M has radiance
@@ -130,11 +127,13 @@ static void lt_emitters_clear(void)
 	lt_emitters.solved = 0;
 }
 
-static int lt_emitters_room(void)
+/* room for the set's triangles and groups (the set cleared): FALSE where
+there is not */
+static int lt_emitters_room(long triangles, long groups)
 {
-	lt_emitters.triangles = malloc(sizeof(*lt_emitters.triangles) * LT_EMITTERS_TRIANGLES_MAXIMUM);
-	lt_emitters.group_of = malloc(sizeof(*lt_emitters.group_of) * LT_EMITTERS_TRIANGLES_MAXIMUM);
-	lt_emitters.radiance = malloc(sizeof(*lt_emitters.radiance) * LT_EMITTERS_GROUPS_MAXIMUM);
+	lt_emitters.triangles = malloc(sizeof(*lt_emitters.triangles) * (size_t)(triangles > 0 ? triangles : 1));
+	lt_emitters.group_of = malloc(sizeof(*lt_emitters.group_of) * (size_t)(triangles > 0 ? triangles : 1));
+	lt_emitters.radiance = malloc(sizeof(*lt_emitters.radiance) * (size_t)(groups > 0 ? groups : 1));
 	return lt_emitters.triangles && lt_emitters.group_of && lt_emitters.radiance;
 }
 
@@ -172,11 +171,17 @@ static int lt_emitters_solved(char const *scenario, short bsp_index)
 	triangle_count = size >= 8 ? lt_emitters_word(pack + 4) : 0;
 	groups = pack + 8;
 	triangles = groups + (size_t)group_count * 20;
-	if (size < 8 || group_count > LT_EMITTERS_GROUPS_MAXIMUM * 64u || triangle_count > LT_EMITTERS_TRIANGLES_MAXIMUM * 64u ||
+	if (size < 8 || group_count > LT_EMITTERS_PACK_MOST || triangle_count > LT_EMITTERS_PACK_MOST ||
 		(size_t)size != 8 + (size_t)group_count * 20 + (size_t)triangle_count * 36)
 	{
 		platform_log("lt emitters: the built-in pack for bsp %d is not whole", bsp_index);
 		free(pack);
+		return FALSE;
+	}
+	if (!lt_emitters_room((long)triangle_count, (long)group_count))
+	{
+		free(pack);
+		lt_emitters_clear();
 		return FALSE;
 	}
 	for (group = 0; group < group_count; group++)
@@ -186,8 +191,7 @@ static int lt_emitters_solved(char const *scenario, short bsp_index)
 		first = lt_emitters_word(source + 12);
 		count = lt_emitters_word(source + 16);
 		if (first > triangle_count || count > triangle_count - first ||
-			lt_emitters.group_count >= LT_EMITTERS_GROUPS_MAXIMUM ||
-			lt_emitters.triangle_count + (int)count > LT_EMITTERS_TRIANGLES_MAXIMUM)
+			lt_emitters.triangle_count + (int)count > (int)triangle_count)
 			break;
 		for (value = 0; value < 3; value++)
 			lt_emitters.radiance[lt_emitters.group_count][value] = lt_emitters_float(source + 4 * value);
@@ -221,17 +225,6 @@ static int lt_emitters_found_order(void const *a, void const *b)
 		return x->material < y->material ? -1 : 1;
 	if (x->cell != y->cell)
 		return x->cell < y->cell ? -1 : 1;
-	return x->order < y->order ? -1 : x->order > y->order;
-}
-
-/* (the strongest first; ties by the mesh's order, so the choice is the same
-every run) */
-static int lt_emitters_found_power(void const *a, void const *b)
-{
-	struct lt_emitters_found const *x = a, *y = b;
-
-	if (x->power != y->power)
-		return x->power > y->power ? -1 : 1;
 	return x->order < y->order ? -1 : x->order > y->order;
 }
 
@@ -277,9 +270,8 @@ static void lt_emitters_rule(long shader_index, float radiance[3])
 
 /* the BSP's glowing surfaces by the rule: every structure surface, opaque,
 alpha-tested or transparent, whose shader emits (lt_emitters_rule), lifted
-off its surface toward its vertex normal (one-sided, as the bake), the
-strongest LT_EMITTERS_TRIANGLES_MAXIMUM by power, grouped by shader and
-cell */
+off its surface toward its vertex normal (one-sided, as the bake), every
+one, grouped by shader and cell */
 static void lt_emitters_tags(short bsp_index)
 {
 	struct world_rt_source_mesh mesh;
@@ -380,12 +372,12 @@ static void lt_emitters_tags(short bsp_index)
 			count++;
 		}
 	}
-	/* (the strongest within the backend's room, the same every run) */
+	/* (every one, the set's room and the backend's grown to them) */
 	kept = count;
-	if (kept > LT_EMITTERS_TRIANGLES_MAXIMUM)
+	if (!lt_emitters_room(kept, kept))
 	{
-		qsort(found, (size_t)count, sizeof(*found), lt_emitters_found_power);
-		kept = LT_EMITTERS_TRIANGLES_MAXIMUM;
+		lt_emitters_clear();
+		goto done;
 	}
 	for (index = 0; index < kept; index++)
 		total_kept += found[index].power;
@@ -394,8 +386,6 @@ static void lt_emitters_tags(short bsp_index)
 	{
 		if (!index || found[index].material != found[index - 1].material || found[index].cell != found[index - 1].cell)
 		{
-			if (lt_emitters.group_count == LT_EMITTERS_GROUPS_MAXIMUM)
-				break;
 			memcpy(lt_emitters.radiance[lt_emitters.group_count++], radiance[found[index].material], sizeof(float) * 3);
 		}
 		memcpy(lt_emitters.triangles[lt_emitters.triangle_count], found[index].corners, sizeof(float) * 9);
@@ -403,14 +393,12 @@ static void lt_emitters_tags(short bsp_index)
 	}
 	/* (the four strongest groups, where they are: for staging a look) */
 	{
-		int shown, group, best;
-		static float group_power[LT_EMITTERS_GROUPS_MAXIMUM], group_middle[LT_EMITTERS_GROUPS_MAXIMUM][3];
-		int used[LT_EMITTERS_GROUPS_MAXIMUM];
+		int shown, group, best, groups = lt_emitters.group_count > 0 ? lt_emitters.group_count : 1;
+		float *group_power = calloc((size_t)groups, sizeof(*group_power));
+		float (*group_middle)[3] = calloc((size_t)groups, sizeof(*group_middle));
+		int *used = calloc((size_t)groups, sizeof(*used));
 
-		memset(group_power, 0, sizeof(group_power));
-		memset(group_middle, 0, sizeof(group_middle));
-		memset(used, 0, sizeof(used));
-		for (index = 0; index < lt_emitters.triangle_count; index++)
+		for (index = 0; group_power && group_middle && used && index < lt_emitters.triangle_count; index++)
 		{
 			float const *c = lt_emitters.triangles[index], *r = lt_emitters.radiance[lt_emitters.group_of[index]];
 			float e1[3], e2[3], n[3], area;
@@ -429,7 +417,7 @@ static void lt_emitters_tags(short bsp_index)
 			for (axis = 0; axis < 3; axis++)
 				group_middle[lt_emitters.group_of[index]][axis] += area * (c[axis] + c[3 + axis] + c[6 + axis]) / 3.0f;
 		}
-		for (shown = 0; shown < 4 && shown < lt_emitters.group_count; shown++)
+		for (shown = 0; group_power && group_middle && used && shown < 4 && shown < lt_emitters.group_count; shown++)
 		{
 			best = -1;
 			for (group = 0; group < lt_emitters.group_count; group++)
@@ -447,6 +435,9 @@ static void lt_emitters_tags(short bsp_index)
 					area > 0.0f ? group_middle[best][2] / area : 0.0f);
 			}
 		}
+		free(group_power);
+		free(group_middle);
+		free(used);
 	}
 	platform_log("lt emitters: the rule's glowing surfaces: %ld triangles (%ld materials, %ld the light tree's), %ld "
 		"kept, %.1f%% of their power; total power %.3g", count, mesh.material_count, tree, kept,
@@ -472,7 +463,7 @@ static void lt_emitters_update(void)
 		return;
 	lt_emitters_clear();
 	lt_emitters.bsp = bsp;
-	if (!bsp || !setting || !global_scenario_try_and_get() || !lt_emitters_room())
+	if (!bsp || !setting || !global_scenario_try_and_get())
 		return;
 	scenario = global_scenario_index != NONE ? tag_get_name(global_scenario_index) : NULL;
 	if (setting == 3)
@@ -510,6 +501,20 @@ int lt_emitters_append(struct xgpu_stream_lt_light *lights, int count, int maxim
 	int sent;
 
 	lt_emitters_update();
+	/* (a BSP of no glowing surfaces says so, a record of none: else the
+	backend kept the last BSP's set, which a level's switch back to a BSP
+	of none (a10's 0, from its 6) baked and lit with) */
+	if (!lt_emitters.triangle_count && lt_emitters.generation && count < maximum)
+	{
+		struct xgpu_stream_lt_light *out = &lights[count++];
+
+		memset(out, 0, sizeof(*out));
+		out->id[1] = (unsigned int)XGPU_LT_LIGHT_SOURCE_EMITTER << 24 | lt_emitters.generation;
+		out->kind = XGPU_LT_LIGHT_EMITTER;
+		out->gel_slot = -1;
+		out->gel_tag = -1;
+		return count;
+	}
 	for (sent = 0; sent < LT_EMITTERS_A_FRAME && sent < lt_emitters.triangle_count && count < maximum; sent++)
 	{
 		struct xgpu_stream_lt_light *out = &lights[count++];

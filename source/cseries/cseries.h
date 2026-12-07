@@ -288,7 +288,35 @@ void stack_walk_disregard_symbol_names(boolean disregard);
 #define malloc(size) match_malloc(__FILE__, __LINE__, size)
 #define free(ptr) match_free(__FILE__, __LINE__, ptr)
 #define realloc(ptr, size) match_realloc(__FILE__, __LINE__, ptr, size)
+/* port: calloc too, so that what it gives is the debug allocator's, as the
+free above takes (a system calloc's block freed there read a header that is
+not one and crashed, lt_emitters.c); strdup's alike. A file that undefines
+free undefines calloc and strdup with it */
+#define calloc(count, size) match_calloc(__FILE__, __LINE__, count, size)
+#define strdup(string) match_strdup(__FILE__, __LINE__, string)
 #endif
+
+/* port: calloc's count x size, cleared, from the debug allocator (NULL where
+the product passes its size's room) */
+static inline void *match_calloc_cleared(unsigned long count, unsigned long size, const char *file, long line)
+{
+	if (size && count > 0xffffffffUL / size)
+		return NULL;
+	return debug_malloc((unsigned int)(count * size), TRUE, file, line);
+}
+#define match_calloc(file, line, count, size) match_calloc_cleared(count, size, MATCH_FILE(file), MATCH_LINE(line))
+
+/* port: strdup's copy from the debug allocator, as calloc's */
+static inline char *match_strdup_copied(const char *string, const char *file, long line)
+{
+	size_t bytes = string ? csstrlen(string) + 1 : 0;
+	char *copy = string && bytes <= 0xffffffffUL ? debug_malloc((unsigned int)bytes, FALSE, file, line) : NULL;
+
+	if (copy)
+		csmemcpy(copy, string, bytes);
+	return copy;
+}
+#define match_strdup(file, line, string) match_strdup_copied(string, MATCH_FILE(file), MATCH_LINE(line))
 
 /* ---------- globals */
 

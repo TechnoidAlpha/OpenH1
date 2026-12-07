@@ -1934,6 +1934,10 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		view_stretch(record);
 		return;
 	}
+	/* (the upscaled view whole: nothing of Metal's, which generates no
+	frames) */
+	if (record->phase == XGPU_MOTION_NONE && record->pad == XGPU_MOTION_NONE_VIEW_DRAWN)
+		return;
 	/* (the previous frame's registers this frame's, from the first: the
 	game sets some of them once) */
 	if (!motion.on)

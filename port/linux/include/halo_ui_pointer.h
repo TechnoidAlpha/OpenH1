@@ -33,6 +33,9 @@ struct halo_ui_pointer
 	/* nonzero while the mouse's left button is held, or a finger on the
 	touchscreen drags sideways (a slider dragged: menu_functions.c) */
 	unsigned char left_held;
+	/* the mouse's middle button's presses since the last read (a table's
+	autoscroll) */
+	unsigned char middle_clicks;
 };
 
 /* gives the menus the pointer; frees the mouse for the menus while

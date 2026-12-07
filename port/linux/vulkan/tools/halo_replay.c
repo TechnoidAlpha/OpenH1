@@ -63,6 +63,10 @@ static int vulkan_initialize(int window, int width, int height)
 	memset(&options, 0, sizeof(options));
 	options.cache_path = cache && *cache ? cache : NULL;
 	options.validation = validation && atoi(validation);
+	/* (HALO_GPU, the game's display.gpu variable: a device's index or a part
+	of its name, else auto; a rig pins it to keep off a GPU its other work
+	holds, tools/rig/README.md) */
+	options.gpu = getenv("HALO_GPU");
 	/* (its frames' GPU times) */
 	options.statistics = 1;
 	if (!xgpu_vulkan_initialize(&options))
@@ -179,6 +183,9 @@ static const struct host_render_replay_platform vulkan_platform =
 	.shutdown = xgpu_vulkan_shutdown,
 	.frame_statistics = vulkan_frame_statistics,
 	.read_target = xgpu_vulkan_stream_read,
+	.read_halves = xgpu_vulkan_stream_read_halves,
+	.lt2_baked = xgpu_vulkan_lt2_bake_settled,
+	.lt_settings_changed = xgpu_vulkan_lt_settings_set,
 	.ids_begin = xgpu_vulkan_stream_ids_begin,
 	.ids_draw = vulkan_ids_draw,
 	.ids_read = xgpu_vulkan_stream_ids_read,
@@ -251,5 +258,18 @@ int main(int argc, char *argv[])
 			break;
 		}
 	}
-	return host_render_replay_main(argc, argv, &vulkan_platform);
+	index = host_render_replay_main(argc, argv, &vulkan_platform);
+#ifndef _WIN32
+	/* (ended as the game ends, host_exit's _exit: the backend's shutdown
+	destroys no device, so the driver's own threads may still run (NVIDIA's
+	compiles a pipeline again, optimized, on threads of its own after it
+	is made); exit()'s teardown of the libraries under them crashed about
+	one replay in three as it ended, SIGSEGV in NVIDIA's SPIR-V compiler's
+	thread, or glibc's "double free or corruption", after a whole replay,
+	its pictures and numbers already out) */
+	fflush(NULL);
+	_exit(index);
+#else
+	return index;
+#endif
 }

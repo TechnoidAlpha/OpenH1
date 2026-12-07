@@ -18,7 +18,16 @@
 #                     lane H's measured scale (classic's cube map's
 #                     brightness over what the trace sees)
 #   highlight_scale   0 or more: the lights' and suns' highlights times this
-#   emission_scale    0 or more: the material's emission times this
+#   emission_scale    0 or more: the material's emission times this, and so
+#                     the light its glow gives off (lt2's Remaster glows: a
+#                     self-illuminated shader with no radiosity power lights
+#                     at its drawn radiance times its BSP's lamp ratio,
+#                     xgpu_vulkan_lt2_bake.c's lt2_bake_glows; 0 none)
+#   glow_light        0 or more: a glow's light over what it draws (an
+#                     object's, lane D's and the bake's still objects', and
+#                     a self-lit structure surface's; 1 when left out: a
+#                     lamp's is 48), emission_scale on top
+#   reason            a string: why the entry is there (read past)
 #
 # For example:
 #
@@ -30,3 +39,746 @@
 # The build embeds this file (tools/lt2_materials.py writes
 # port/linux/vulkan/xgpu_vulkan_lt2_materials_table.inc from it); a run
 # reads another in its place with HALO_LT2_MATERIALS=<file>.
+
+# ---------- the structure's additive surfaces with no radiosity power
+# (lt2_bake_glows_decide): no light unless set here. Those that are a light
+# source on, the rest left dark with their reason.
+
+["levels/b40/shaders/b40_shaftenergy"]
+glow_light = 75
+emission_scale = 1.0
+reason = "b40/c40 BSP 3's energy shaft is a light source, drawn bright; the level gave it no power"
+
+["levels/b40/shaders/b40_tubeenergy"]
+glow_light = 75
+emission_scale = 2.0
+reason = "b40/c40's energy columns: two thin additive shells draw a small share of the light such a column throws; more washed b40's Covenant room"
+
+["scenery/vehicles/poa/shaders/poa engine exhaust"]
+emission_scale = 1.0
+reason = "a10 BSP 7: the Pillar of Autumn's engine exhaust is a light source; the level gave it no power"
+
+["levels/b40/shaders/b40_foglamp_fake"]
+emission_scale = 0.0
+reason = "haze around b40's lamps: lit air, not a light"
+
+["levels/a10/shaders/volume light hot"]
+emission_scale = 0.0
+reason = "a volume-light cone (d40 BSP 4): lit air, not a light"
+
+["levels/c20/shaders/c20light_fake"]
+emission_scale = 0.0
+reason = "c20's fake-light cards stand for a light; a real light belongs at the fixture, not this card"
+
+["levels/b40/shaders/b40_light_white_fake"]
+emission_scale = 0.0
+reason = "a tiny fake-light card at b40's room middles: a stand-in, not a source"
+
+["levels/b40/shaders/b40_domesky"]
+emission_scale = 0.0
+reason = "b40's dome sky card: the sky's light is the sky tag's, not a card's"
+
+["levels/a50/shaders/ship opening"]
+emission_scale = 0.0
+reason = "the ship's opening drawn as a glow (a50 BSP 0, d20 BSP 1): haze in an opening, not a lamp"
+
+["levels/d20/shaders/covenant inviz coolant"]
+emission_scale = 0.0
+reason = "d20's coolant sheen: a see-through effect, not a light"
+
+
+["levels/c10/shaders/c10light 25paleblue"]
+glow_light = 75
+emission_scale = 0.3
+reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
+
+["levels/c10/shaders/c10light 50paleblue"]
+glow_light = 75
+emission_scale = 0.3
+reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
+
+["levels/c10/shaders/c10light 100paleblue"]
+glow_light = 75
+emission_scale = 0.3
+reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
+
+["levels/c10/shaders/c10light 150paleblue"]
+glow_light = 75
+emission_scale = 0.3
+reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
+
+# ---------- the structure's light fixtures (glow_light: lt2_bake_glows_decide).
+# A self-lit structure surface gives off what it draws, x1, as an object's
+# glow does: panels, screens, signs, hot metal. One that is a lamp (a light
+# fixture, clipped white or near it on screen) lights at x75, the gain
+# the campaign's structure lamps were approved at (#1893).
+
+["levels/a10/shaders/flourescent"]
+glow_light = 75
+reason = "a10's fluorescent tubes: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/a30/shaders/a30light bright overhead"]
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/a30/shaders/a30light bright white"]
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/a30/shaders/a30light dim blue"]
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/a30/shaders/a30light dim white"]
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/a30/shaders/a30lightbrighter"]
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/a30/shaders/light large bright"]
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/a30/shaders/light large thin dim"]
+glow_light = 75
+reason = "a30's light fixtures and indicators: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/b30/shaders/light bright overhead"]
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/b30/shaders/light bright white"]
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/b30/shaders/light dim blue"]
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/b30/shaders/light dim white"]
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/b30/shaders/light pin bright"]
+glow_light = 75
+reason = "b30's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/b40/shaders/b40_light_25green"]
+glow_light = 75
+reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/b40/shaders/b40_light_25orange"]
+glow_light = 75
+reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/b40/shaders/b40_light_50orange_flare"]
+glow_light = 75
+reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/b40/shaders/b40_light_yellow"]
+glow_light = 75
+reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/c10/shaders/c10light 100blue"]
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/c10/shaders/c10light bright overhead"]
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/c10/shaders/c10light bright white"]
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/c10/shaders/c10light dim white"]
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/c10/shaders/c10light pin bright"]
+glow_light = 75
+reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/test/chillout/shaders/chillout pin light"]
+glow_light = 75
+reason = "Chillout's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/test/chillout/shaders/chillout yellow light"]
+glow_light = 75
+reason = "Chillout's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+
+["levels/a10/shaders/c board light"]
+glow_light = 75
+reason = "a10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/a10/shaders/flourescent flicker"]
+glow_light = 75
+reason = "a10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/a10/shaders/halogen on"]
+glow_light = 75
+reason = "a10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/a10/shaders/hazard light on"]
+glow_light = 75
+reason = "a10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/a10/shaders/light-door closed"]
+glow_light = 75
+reason = "a10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/a10/shaders/red light dim"]
+glow_light = 75
+reason = "a10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/a30/shaders/light pin bright"]
+glow_light = 75
+reason = "a30's light fixture: a light source, at the structure lamps' x75"
+
+["levels/a50/shaders/covenant light dim white"]
+glow_light = 75
+reason = "a50's light fixture: a light source, at the structure lamps' x75"
+
+["levels/d20/shaders/covenant light 40 white"]
+glow_light = 75
+reason = "a50's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_crevlight"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_flashlight"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_foglamp"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_foglamp_50a"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_foglampsource"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_landingpad"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_light_100blue"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_light_15orange"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_light_200blue"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_light_25orange_flare"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_light_25red"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_light_blueb"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_pitlights"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b40/shaders/b40_smalllightsource"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light 1blue"]
+glow_light = 75
+reason = "b40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/beavercreek/shaders/bright blue beaver"]
+glow_light = 75
+reason = "the multiplayer map beavercreek's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/beavercreek/shaders/bright yellow beaver"]
+glow_light = 75
+reason = "the multiplayer map beavercreek's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/beavercreek/shaders/greenlight"]
+glow_light = 75
+reason = "the multiplayer map beavercreek's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/prisoner/shaders/light bright overhead prisoner"]
+glow_light = 75
+reason = "the multiplayer map beavercreek's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/bloodgulch/shaders/bloodgulch light black"]
+glow_light = 75
+reason = "the multiplayer map bloodgulch's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/bloodgulch/shaders/greenlight"]
+glow_light = 75
+reason = "the multiplayer map bloodgulch's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/bloodgulch/shaders/mp lights small strips"]
+glow_light = 75
+reason = "the multiplayer map boardingaction's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/boardingaction/shaders/boarding black light"]
+glow_light = 75
+reason = "the multiplayer map boardingaction's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/boardingaction/shaders/boarding blue light"]
+glow_light = 75
+reason = "the multiplayer map boardingaction's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/boardingaction/shaders/greenlight"]
+glow_light = 75
+reason = "the multiplayer map boardingaction's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/alpha grate light"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10_light_60orange"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light 100green"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light 100white"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light 200blue"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light 200white"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light 25blue"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light 25white"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light 300white"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light brightspotgreen"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10light brightspotred"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/c10lightbrighter"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c10/shaders/swamp pipe lights"]
+glow_light = 75
+reason = "c10's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light bright white"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim blue"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim blue b"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim blue c"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim green"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim orange"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim purple"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim white"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim white b"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim white c"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim white d"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light dim yellow"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20 light fuzzyblue"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20light_10orange"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/c20/shaders/c20light_8warmwhite"]
+glow_light = 75
+reason = "c20's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/carousel/shaders/car_circlelight"]
+glow_light = 75
+reason = "the multiplayer map carousel's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/carousel/shaders/car_evilblue"]
+glow_light = 75
+reason = "the multiplayer map carousel's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/carousel/shaders/car_greenlight"]
+glow_light = 75
+reason = "the multiplayer map carousel's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/carousel/shaders/car_spacelight"]
+glow_light = 75
+reason = "the multiplayer map carousel's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/chillout/shaders/chillout blue black light"]
+glow_light = 75
+reason = "the multiplayer map chillout's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/chillout/shaders/chillout blue light"]
+glow_light = 75
+reason = "the multiplayer map chillout's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/chillout/shaders/chillout greenlight"]
+glow_light = 75
+reason = "the multiplayer map chillout's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/chillout/shaders/chillout overhead light"]
+glow_light = 75
+reason = "the multiplayer map chillout's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/chillout/shaders/chillout yellow black light"]
+glow_light = 75
+reason = "the multiplayer map chillout's light fixture: a light source, at the structure lamps' x75"
+
+["levels/d40/shaders/d40_flourescent"]
+glow_light = 75
+reason = "d40's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/hangemhigh/shaders/hangemhigh blue light"]
+glow_light = 75
+reason = "the multiplayer map hangemhigh's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/longest/shaders/longest blue light"]
+glow_light = 75
+reason = "the multiplayer map longest's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/longest/shaders/longest hallway"]
+glow_light = 75
+reason = "the multiplayer map longest's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/longest/shaders/longest light dim blue"]
+glow_light = 75
+reason = "the multiplayer map longest's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/longest/shaders/longest red light"]
+glow_light = 75
+reason = "the multiplayer map longest's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/prisoner/shaders/black light prisoner"]
+glow_light = 75
+reason = "the multiplayer map prisoner's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/prisoner/shaders/light bright white prisoner"]
+glow_light = 75
+reason = "the multiplayer map prisoner's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/prisoner/shaders/light dim blue prisoner"]
+glow_light = 75
+reason = "the multiplayer map prisoner's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/prisoner/shaders/light dim red prisoner"]
+glow_light = 75
+reason = "the multiplayer map prisoner's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/prisoner/shaders/light dim white prisoner"]
+glow_light = 75
+reason = "the multiplayer map prisoner's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/prisoner/shaders/light pin bright prisoner"]
+glow_light = 75
+reason = "the multiplayer map prisoner's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/ratrace/shaders/black light ratrace"]
+glow_light = 75
+reason = "the multiplayer map ratrace's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/ratrace/shaders/greenlight"]
+glow_light = 75
+reason = "the multiplayer map ratrace's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/ratrace/shaders/ratlpower"]
+glow_light = 75
+reason = "the multiplayer map ratrace's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/ratrace/shaders/ratlred"]
+glow_light = 75
+reason = "the multiplayer map ratrace's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/ratrace/shaders/ratlwhite"]
+glow_light = 75
+reason = "the multiplayer map ratrace's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/sidewinder/shaders/greenlight"]
+glow_light = 75
+reason = "the multiplayer map sidewinder's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/sidewinder/shaders/sidewinder red bright"]
+glow_light = 75
+reason = "the multiplayer map sidewinder's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/sidewinder/shaders/sidewinder red dim"]
+glow_light = 75
+reason = "the multiplayer map sidewinder's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/sidewinder/shaders/sidewinder yellow bright"]
+glow_light = 75
+reason = "the multiplayer map sidewinder's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/sidewinder/shaders/sidewinder yellow dim"]
+glow_light = 75
+reason = "the multiplayer map sidewinder's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/wizard/shaders/greenlight"]
+glow_light = 75
+reason = "the multiplayer map wizard's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/wizard/shaders/wizard dim white"]
+glow_light = 75
+reason = "the multiplayer map wizard's light fixture: a light source, at the structure lamps' x75"
+
+["levels/test/wizard/shaders/wizard white light"]
+glow_light = 75
+reason = "the multiplayer map wizard's light fixture: a light source, at the structure lamps' x75"
+
+["levels/b30/shaders/tech dense circuits"]
+glow_light = 75
+reason = "b30's display walls behind the hologram consoles are their dark rooms' light: at x1 they lit nothing past their own face"
+
+["levels/test/bloodgulch/shaders/bloodgulch light red"]
+glow_light = 24
+reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 nothing seen; at x24 a soft pool just before the sign"
+
+["levels/test/bloodgulch/shaders/bloodgulch light blue"]
+glow_light = 24
+reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 nothing seen; at x24 a soft pool just before the sign"
+
+["levels/test/bloodgulch/shaders/bloodgulch light yellow"]
+glow_light = 24
+reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 nothing seen; at x24 a soft pool just before the sign"
+
+["levels/b30/devices/interior tech objects/holo control/shaders/holo control"]
+glow_light = 48
+reason = "b30's hologram displays are their dark room's light: at x1 they lit nothing past their own face"
+
+# ---------- the objects' glows' light (glow_light: lane D's moving glows and
+# the bake's still objects'; xgpu_vulkan_lt2_materials.c's
+# XGPU_VULKAN_LT2_OBJECT_GLOW_LIGHT): an object's glow lights at what it
+# draws, x1, as it is seen: armor lights, a Jackal's shield, trims, screens,
+# powerups, nav lights. A glow that is a lamp (clipped white on screen: a
+# light fixture, an engine's flame, a plasma crystal) lights at the
+# campaign lamps' x48; an energy field between the two, by eye. Each with
+# its reason.
+
+["weapons/needler/shaders/needler luminous 3p"]
+glow_light = 48
+reason = "a needler's crystals are plasma, clipped white-pink on screen: a lamp, they light the ground and the bodies about them as the level's lamps do"
+
+["levels/a50/shaders/covenant light dim blue"]
+glow_light = 48
+reason = "a50's Covenant light fixtures (devices' lamps): light sources, at the campaign lamps' x48"
+
+["levels/a50/shaders/covenant light bright white"]
+glow_light = 48
+reason = "a50's Covenant light fixtures (devices' lamps): light sources, at the campaign lamps' x48"
+
+["levels/b40/shaders/b40_light_blue"]
+glow_light = 48
+reason = "b40's blue light discs (objects on the walls, the shaft's among them): light sources, at the campaign lamps' x48"
+
+["levels/c10/shaders/c10light dim blue"]
+glow_light = 48
+reason = "c10's Covenant light fixtures as objects: light sources, at the campaign lamps' x48"
+
+["levels/b30/devices/light fixtures/shaders/area lights"]
+glow_light = 48
+reason = "b30's light fixture devices' lamps: light sources, at the campaign lamps' x48 (their haze cones, light fixture vol, are lit air: x1)"
+
+["levels/a10/shaders/light siren"]
+glow_light = 48
+reason = "a10's alarm sirens: a lamp turning, light sources, at the campaign lamps' x48"
+
+["vehicles/c gun turret/shaders/beam tendril"]
+glow_light = 7
+reason = "a Shade's ring is a coil's glow, not a lamp: at x48 it lit a50's clearing and the cliff behind it teal; at x7 a soft glow on the turret and the ground at its feet"
+
+["scenery/c_field_generator/shaders/generator shield"]
+glow_light = 12
+reason = "a field generator's shield is a wide energy dome, not a lamp: at x48 its area lit a50's whole cliff wall purple, 3 to 5 times Classic; at x12 a soft pool at its foot, the wall near Classic"
+
+# ---------- Reflections (lane H): surfaces whose reflection is the real material's
+# (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then
+# traced, unanchored, in the place of classic's cube map. roughness: GGX, perceptual, in the place of classic's
+# highlight exponent, which blurred every shiny surface to 0.35-0.49)
+
+["levels/b40/shaders/b40_cliff_ice"]
+roughness = 0.08
+reflectance = 0.018
+reason = "b40's frozen pools: smooth clear ice (n 1.31), faint head-on, a clear mirror at grazing angles"
+
+["levels/b40/shaders/b40_cliff_iceb"]
+roughness = 0.08
+reflectance = 0.018
+reason = "b40's frozen pools (second set): smooth clear ice, as b40_cliff_ice"
+
+["levels/b40/shaders/b40_cliff_icefall"]
+roughness = 0.2
+reflectance = 0.018
+reason = "b40's frozen falls: ice with a rippled, run-off surface, glossy rather than a mirror"
+
+["levels/b40/shaders/b40_ctrlmirror"]
+roughness = 0.03
+reflectance = 0.04
+reason = "b40's control room glass panels (material glass, classic's lightmap mask off): polished glass, a clear mirror at grazing angles"
+
+["levels/b40/shaders/b40_ctrlmirrorb"]
+roughness = 0.03
+reflectance = 0.04
+reason = "b40's control room glass panels (second set), as b40_ctrlmirror"
+
+["levels/d40/shaders/d40_water"]
+roughness = 0.05
+reflectance = 0.02
+body = 1
+bump_scale = 0.3
+reason = "d40's open sea (material water): the sky's reflection by Fresnel over the water's own colour (classic's look, its body); its ripple map, drawn for a cube lookup, turned each facet to another patch of sky: kept at 0.3 of its slope, a sea's swell at this scale"
+
+# (polished metal: a conductor's reflectance (F0 past 0.2), tinted by the surface's own colour, the art's specular
+# mask kept (lt/lt2_reflect_pixel.glsl's LT2_REFLECT_CONDUCTOR); traced, unanchored. Floors glossier than walls, so
+# that the floors mirror the halls and the walls only sheen)
+
+["levels/a50/shaders/covenant plate floor"]
+roughness = 0.15
+reflectance = 0.6
+reason = "the Covenant ship's polished floor plates (a50, d20): glossy metal that mirrors the pillars, panels and lights, softly"
+
+["levels/a50/shaders/covenant cor floor"]
+roughness = 0.15
+reflectance = 0.6
+reason = "the Covenant ship's corridor floors (a50, d20): polished, as covenant plate floor"
+
+["levels/a50/shaders/covenant metal generic"]
+roughness = 0.25
+reflectance = 0.25
+body = 1
+reason = "the Covenant ship's walls and pillars (a50, d20): polished metal, the traced hall by Fresnel over classic's own purple sheen (its cube map's colour, the body), as Covenant metal reads"
+
+["levels/a50/shaders/covenant metal panel"]
+roughness = 0.25
+reflectance = 0.25
+body = 1
+reason = "the Covenant ship's wall panels (a50, d20): as covenant metal generic"
+
+["levels/a50/shaders/covenant metal strips wide"]
+roughness = 0.2
+reflectance = 0.3
+body = 1
+reason = "the Covenant ship's trim strips (a50, d20): polished metal bands"
+
+["levels/a50/shaders/covenant metal strips narrow"]
+roughness = 0.2
+reflectance = 0.3
+body = 1
+reason = "the Covenant ship's narrow trim strips (a50, d20): as the wide ones"
+
+["levels/b30/shaders/metal plate floor"]
+roughness = 0.15
+reflectance = 0.55
+reason = "the Forerunner polished floor plates (b30, a30, b40, c10, c20): glossy metal that mirrors the halls"
+
+["levels/c20/shaders/metal flat generic-copper"]
+roughness = 0.2
+reflectance = 0.5
+reason = "c20's Library floors and walls: polished copper-toned metal"
+
+["levels/c20/shaders/metal flat generic-copper a"]
+roughness = 0.2
+reflectance = 0.5
+reason = "c20's Library floors and walls (second set): as metal flat generic-copper"
+
+["levels/c20/shaders/metal panels generator-copper"]
+roughness = 0.25
+reflectance = 0.5
+reason = "c20's Library generator panels: polished copper-toned metal, a sheen"
+
+["levels/b30/shaders/metal flat generic"]
+roughness = 0.22
+reflectance = 0.5
+reason = "the Forerunner flat metal walls and floors (b30, a30, b40, c10): polished metal"
+
+["levels/b30/shaders/metal panels generic"]
+roughness = 0.25
+reflectance = 0.45
+reason = "the Forerunner wall panels (b30, c20): polished metal, a sheen"
+
+["levels/b30/shaders/metal panels generator"]
+roughness = 0.25
+reflectance = 0.45
+reason = "the Forerunner generator panels (b30, b40, c10): polished metal, a sheen"
+
+["levels/b30/shaders/metal strips wide"]
+roughness = 0.22
+reflectance = 0.45
+reason = "the Forerunner trim strips (b30, a30, b40, c10, c20): polished metal bands"
+
+["levels/b30/shaders/metal strips wide a"]
+roughness = 0.22
+reflectance = 0.45
+reason = "the Forerunner trim strips (second set): as metal strips wide"
+
+["levels/b30/shaders/metal strips narrow"]
+roughness = 0.22
+reflectance = 0.45
+reason = "the Forerunner narrow trim strips: as metal strips wide"

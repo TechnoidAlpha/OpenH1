@@ -1,6 +1,6 @@
 // LT2_EXPOSURE_ADAPT.COMP
 //
-// display.rt_auto_exposure's exposure (xgpu_hdr.h's XGPU_HDR_CAMERA_KEY, xgpu_vulkan_exposure.c), one group a view: its
+// HALO_RT_AUTO_EXPOSURE's exposure (xgpu_hdr.h's XGPU_HDR_CAMERA_KEY, xgpu_vulkan_exposure.c), one group a view: its
 // histogram's surfaces' pixels between the low and high percentiles (their counts' share, a bin's in part where they
 // cut it), their mean log2 luminance the frame's light (each bin at its middle; bin 0, black, at the range's least);
 // the stops it asks for, strength times the stops from it to the key less a smooth dead zone about the key

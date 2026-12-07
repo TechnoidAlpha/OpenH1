@@ -45,6 +45,7 @@ nothing here is read by the simulation.
 #include "structures/structure_vector_tests.h"
 #include "structures/structures.h"
 #include "structures/structure_bsp_definitions.h"
+#include "shaders/shader_definitions.h"
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 #include "world_scene.h"
@@ -812,6 +813,78 @@ static void world_scene_frame_begin_timed(void)
 
 /* (the profiling build's section around it: profile_sections.h) */
 PROFILE_SECTION(world_scene_frame_begin_section, "world_scene_frame_begin")
+
+/* where lights_prepare_for_object_static (object_lights.c) samples an
+object's lighting: its bounding sphere's centre (the game's, at the tick)
+and the four points 0.70710678 of its radius from it in x and y, each the
+first surface of the structure its raycast meets (10 units down, or the four
+sideways ones where the object's _object_static_lighting_raycast_sideways_bit
+is set: lights_distant_lighting_at_point's), which it samples where its
+shader is an environment shader with a lightmap (that function's test, but
+for its bitmaps' load); points[k][3] 1 there, 0 where nothing is sampled.
+The count sampled */
+/* (shader_definitions' _shader_type_environment, which no header the port
+includes names: structure_culling.c's) */
+#define WORLD_SCENE_SHADER_ENVIRONMENT 3
+
+int world_scene_lighting_samples(long object_index, float points[5][4])
+{
+	static real_vector3d const down = { 0.0f, 0.0f, -10.0f };
+	static real_vector3d const sideways[4] = {
+		{ -10.0f, 0.0f, 0.0f }, { 10.0f, 0.0f, 0.0f }, { 0.0f, -10.0f, 0.0f }, { 0.0f, 10.0f, 0.0f } };
+	struct object_datum *object = object_try_and_get(object_index);
+	struct structure_bsp *structure_bsp = global_structure_bsp_get();
+	int k, found = 0;
+
+	memset(points, 0, sizeof(float) * 5 * 4);
+	if (!object || !structure_bsp)
+		return 0;
+	for (k = 0; k < 5; k++)
+	{
+		boolean sideways_rays = TEST_FLAG(object->object.flags, _object_static_lighting_raycast_sideways_bit);
+		real_point3d point = object->object.bounding_sphere_center;
+		short raycast;
+
+		if (k > 0)
+		{
+			point.x += ((k - 1) & 1 ? 0.70710678f : -0.70710678f) * object->object.bounding_sphere_radius;
+			point.y += ((k - 1) & 2 ? 0.70710678f : -0.70710678f) * object->object.bounding_sphere_radius;
+		}
+		for (raycast = 0; raycast < (sideways_rays ? 4 : 1); raycast++)
+		{
+			real_point3d hit;
+			short lightmap_index, material_index;
+			long surface_index;
+			real s, t;
+
+			if (structure_test_vector(&point, sideways_rays ? &sideways[raycast] : &down, &hit, &lightmap_index,
+				&material_index, &surface_index, &s, &t))
+			{
+				struct structure_lightmap *lightmap;
+				struct structure_material *material;
+				struct shader *shader;
+
+				/* (the first surface met, sampled or not: the game's loop's break) */
+				if (lightmap_index == NONE || material_index == NONE)
+					break;
+				lightmap = TAG_BLOCK_GET_ELEMENT(&structure_bsp->lightmaps, lightmap_index, struct structure_lightmap);
+				material = TAG_BLOCK_GET_ELEMENT(&lightmap->materials, material_index, struct structure_material);
+				shader = material->shader.index != NONE ? shader_definition_get(material->shader.index) : NULL;
+				if (shader && shader->base.type == WORLD_SCENE_SHADER_ENVIRONMENT &&
+					structure_bsp->lightmap_group.index != NONE && lightmap->bitmap_index != NONE)
+				{
+					points[k][0] = hit.x;
+					points[k][1] = hit.y;
+					points[k][2] = hit.z;
+					points[k][3] = 1.0f;
+					found++;
+				}
+				break;
+			}
+		}
+	}
+	return found;
+}
 
 void world_scene_frame_begin(void)
 {

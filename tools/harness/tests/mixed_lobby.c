@@ -129,6 +129,22 @@ static struct network_game *demo_playback_recorded_game(void)
 	return NULL;
 }
 
+static boolean demo_playback_max_bodies(long *bodies)
+{
+	return FALSE;
+}
+
+/* (game.max_bodies: garbage_bodies.c's; mcc.breadcrumbs: mcc_campaign.c's) */
+static long garbage_bodies_setting(void)
+{
+	return 12;
+}
+
+static boolean mcc_campaign_breadcrumbs_setting(void)
+{
+	return FALSE;
+}
+
 /* (the hijacks' rule told the clients: network_hijack.c's, test_vehicle_hijack.py's) */
 static void network_hijack_send_rule(boolean on)
 {

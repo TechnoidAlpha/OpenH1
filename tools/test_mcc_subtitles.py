@@ -65,6 +65,11 @@ ENGLISH = "\r\n".join([
     'sound\\\\dialog\\\\t10\\\\t10_050_open\t\t\t\t"no closing quote',
     'sound\\\\dialog\\\\x10\\\\x10_01_delta\t"One tab only."',
     'sound\\\\dialog\\\\t10\\\\t10_010_alpha\t\t\t\t"A second line of the same key."',
+    # (#1773: keys with a space, in quotes as the list writes them and bare;
+    # one with a space at its end, none's)
+    '"sound\\\\dialog\\\\t10\\\\t10_060_two words"\t\t\t\t"A quoted key."',
+    'sound\\\\dialog\\\\t10\\\\t10_070_bare words\t\t\t\t"A bare key."',
+    '"sound\\\\dialog\\\\t10\\\\t10_080_trailing "\t"A key ending in a space."',
 ]) + "\r\n"
 FRENCH = "\r\n".join([
     'sound\\\\dialog\\\\t10\\\\t10_010_alpha\t\t\t\t"Première réplique."',
@@ -139,13 +144,17 @@ def test_reads_dialogue_lines(reader):
     lines = read(reader, good_pak(), "english", "sound\\dialog\\t10\\t10_010_alpha",
                  "SOUND/Dialog/t10/t10_020_beta", "sound\\dialog\\t10\\t10_030_gamma",
                  "sound\\dialog\\x10\\x10_01_delta", "sound\\dialog\\t10\\t10_040_blank",
-                 "sound\\dialog\\t10\\t10_050_open", "ui_accept", "sound\\dialog\\t10\\missing")
-    # (alpha, beta, gamma, delta: not the UI's keys, the blank line, the line
-    # cut short; a key twice, its first)
-    assert lines[0] == "4"
+                 "sound\\dialog\\t10\\t10_050_open", "ui_accept", "sound\\dialog\\t10\\missing",
+                 "sound\\dialog\\t10\\t10_060_two words", "Sound/Dialog/T10/t10_070_BARE words",
+                 "sound\\dialog\\t10\\t10_070_bare  words", "sound\\dialog\\t10\\t10_080_trailing ",
+                 "sound\\dialog\\t10\\t10_080_trailing")
+    # (alpha, beta, gamma, delta, the two keys with a space: not the UI's
+    # keys, the blank line, the line cut short, the key ending in a space; a
+    # key twice, its first)
+    assert lines[0] == "6"
     assert lines[1:] == ["First line, said plainly.", 'A "quoted" word,\\nthen a second line.',
                          "Upper case key — and a dash.", "One tab only.", "(none)", "(none)", "(none)",
-                         "(none)"]
+                         "(none)", "A quoted key.", "A bare key.", "(none)", "(none)", "(none)"]
 
 
 def test_other_language_and_chunking(reader):

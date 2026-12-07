@@ -96,7 +96,7 @@ surface removal leaves the opaque layers' overdraw out, not the alpha-tested fol
   objects' distance in cascade 1, whose range is 2 wu, says so first. Still walked: the occlusion fields (vehicles,
   scenery: they hold occlusion, not distance), and the static scenery's shapes where a lightmap page has no layer.
 - **Temporal accumulation.** Each frame's occlusion is blended into the last frame's at the same point (a fifth of
-  the new). The point is reprojected by the window's previous camera, and the history is taken only where it is the
+  the new; with ray queries, a share by each texel's history's length: [Hardware ray queries](#hardware-ray-queries-602)). The point is reprojected by the window's previous camera, and the history is taken only where it is the
   same surface: its distance from that frame's eye within 5%, its normal within about 37°. Otherwise this frame's
   stands alone. The backend keeps two occlusion textures in turn. The front end gives the history only where one
   window draws a frame, this one and the last, alike in place (split screen's windows share the texture), so a
@@ -551,6 +551,34 @@ says why once in the log. Off by default.
   the cascades' reach. The dynamic objects' occlusion fields (the vehicles') are not walked: their meshes are traced.
   The facing was checked on the GPU: a box wound counterclockwise seen from outside, placed about the camera, shades
   nothing inside it unflipped and the floor inside it flipped (`HALO_VULKAN_RT_FLIP=1`).
+- **The history's length** (#1429): `"world"`'s history takes a fixed fifth of each frame, so a still scene's noise
+  never falls below about a third of one frame's 4 rays, whatever the frame count: a grain near bodies that boiled
+  frame to frame, which under SMAA, FXAA or no anti-aliasing nothing after it averages away. With ray queries each
+  texel keeps its history's length n (in the texel's w; its normal as two 12-bit integers in z) and takes 1/n of the
+  new frame, up to 32 (`XGPU_WORLD_AO_HISTORY_LONGEST`): a still scene's noise falls as the frames come. Its length
+  starts again where the surface is not the same (the tests above), and is held to 5 (`_HISTORY_MOVING`, `"world"`'s
+  fifth) within the rays' reach of an object they meet that changed since the frame before: the backend finds, a
+  frame, the instances (by object, mesh and kind) that moved more than 0.005 wu, were posed otherwise (a skinned
+  one's pose key), came or went (`xgpu_vulkan_rt_ao_changes`), and gives the pass a sphere about where each was and
+  is (its mesh's bounding sphere, a skinned one's given half again and 0.5 wu for its pose), grown by the reach; at
+  most 64 (`XGPU_WORLD_AO_CHANGES`), more and every texel's is held so. A still body is none of them, so the texels
+  about it keep their history. The objects' proxies in the cascades would not do: an object traced by its mesh
+  alone is not among them.
+- **The filter** (`XGPU_SPIRV_WORLD_AO_FILTER`): a second quarter-resolution pass after the rays' writes each
+  texel's occlusion as the mean of the 3x3 about it of the same surface (the history's distance and normal tests;
+  weights 4 at the centre, 2 at the sides, 1 at the corners), as `"world"`'s texels, and the surfaces read that; the
+  rays' own texels stay the next frame's history, so the filter neither compounds nor lags. It is what the frames
+  after a change have, with a short history. The rays' pass is drawn only with its filter ready, and a history the
+  other pass wrote is not read.
+- **Measured** (#1429): b40's BSP 8, a body a world unit from the camera, its frame held 120 plays (RTX 4090,
+  1920x1080; the pixels' temporal standard deviation over plays 61 to 120, in levels of 255, in the 240x136 block
+  where it was highest, the floor before the body): 0.764 before, 0.540 with the filter alone, 0.128 with the
+  history's length and the filter (0.201 the length alone; the mean picture the same). Played through (frames 300
+  to 1,700 of the same recording: the camera moving, cuts, bipeds walking, objects coming), the pictures are the
+  filter alone's at the median frame's 99.9th percentile of the pixels' difference (0 levels; 2 from master's, the
+  filter's smoothing); the most, up to 25 levels in a few thousand pixels, is the 5 frames after a cut, about
+  walking bipeds' feet, where the length's even mean of the frames since the cut weighs the first ones more than a
+  fifth's would.
 - **Measured** (RTX 4090, release, a10's start held still: fixed-step frames, offscreen, unpaced, windowed; the
   medians of 600-frame windows of `HALO_GPU_STATS`' GPU time a frame, and of `HALO_VULKAN_DRAW_TIMES=10`'s pass,
   `aofe`, in runs of their own):

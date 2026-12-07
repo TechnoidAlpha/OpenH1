@@ -33,6 +33,8 @@ pieces' hashes any player sends it, and each piece as it arrives.
 hashing thread allocates what the game's thread frees) */
 #undef malloc
 #undef free
+#undef calloc
+#undef strdup
 #undef realloc
 
 /* (p2p_crypto.c's) */

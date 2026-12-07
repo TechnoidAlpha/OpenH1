@@ -43,4 +43,5 @@ void main()
     // (no changing light here: the wide suns' highlight, and the still lamps' in their own slot)
     imageStore(lt2_float_out[LT2_IMAGE_SHINE], pixel, vec4(shine, 1.0));
     imageStore(lt2_float_out[LT2_IMAGE_DIRECT_STILL_SHINE], pixel, vec4(still_shine, 1.0));
+    imageStore(lt2_float_out[LT2_IMAGE_DIRECT_CHANGING], pixel, vec4(0.0));
 }

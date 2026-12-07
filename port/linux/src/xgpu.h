@@ -465,6 +465,16 @@ holds the reach, cascade 1's 2 wu) */
 #define XGPU_WORLD_AO_HISTORY_NEW 0.2f
 #define XGPU_WORLD_AO_HISTORY_DISTANCE 0.05f
 #define XGPU_WORLD_AO_HISTORY_NORMAL 0.8f
+/* "ray_traced"'s history (#1429): each texel's length n, the new frame
+1/n of it up to the longest (a still scene's noise falls as 1/n, where a
+fixed share leaves a third of a frame's for ever); within the rays' reach
+of an object its rays meet that moved, was posed otherwise, came or went
+since the frame before, at most HISTORY_MOVING frames (a fifth of the new,
+"world"'s share); the spheres about those objects a frame, at most
+CHANGES (more: every texel's) */
+#define XGPU_WORLD_AO_HISTORY_LONGEST 32.0f
+#define XGPU_WORLD_AO_HISTORY_MOVING 5.0f
+#define XGPU_WORLD_AO_CHANGES 64
 
 /* ---------- enhanced dynamic lights
 
@@ -753,6 +763,19 @@ BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *descriptio
 /* a level of a DXT texture, as xgpu_texture_decode_level */
 void xgpu_texture_decode_dxt(const struct xgpu_texture_description *description, unsigned long level,
 	const unsigned char *source, DWORD *destination);
+/* an MCC texture drawn as an image of its texels (xgpu_stream.h's
+XGPU_STREAM_IMAGE_TEXELS): its description, from its format (D3DFMT_*),
+sides, pitch (a linear one's) and stored levels, and how many of those
+levels have all their texels in its bytes (each after the one before: a
+linear texture's first alone); 0 when it has no image (a P8 texture, whose
+texels are read with a palette, sides no image has, or texels short of the
+first level). The game and the hosts agree on it so */
+unsigned long xgpu_texture_texels_describe(DWORD format, unsigned long width, unsigned long height,
+	unsigned long pitch, unsigned long levels, unsigned long bytes, struct xgpu_texture_description *description);
+/* a level of such a texture, from its texels (the first level's), as RGBA
+bytes (a DWORD each), rows from the first; FALSE when out of memory */
+BOOL xgpu_texture_decode_rgba(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *texels, DWORD *destination);
 
 /* ---------- levels that keep an alpha test's coverage
 
@@ -804,10 +827,10 @@ An MCC map's textures (port/linux/game/mcc_texture_cache.c) are converted to
 Xbox formats in memory of their own, outside the Xbox's contiguous memory
 the host's texture cache reads texels from. Each has a header of its own
 (mcc_texture_bridge.c) whose Data is XGPU_MCC_TEXTURE_DATA, never read as an
-address, and is drawn as an image (xgpu_images.h) in its place: its first
-level decoded to RGBA as it is first bound, or as the map loads
-(xgpu_mcc_texture_prepare), and the levels past it made by the host
-(xbox_textures.c). A cube map, a volume or a P8 texture has no image
+address, and is drawn as an image (xgpu_images.h) in its place, made as it
+is first bound, or as the map loads (xgpu_mcc_texture_prepare): its texels
+where they are, every stored level of them, which the host decodes
+(xbox_textures.c, XGPU_IMAGE_TEXELS). A cube map, a volume or a P8 texture has no image
 (images are 2D, and a P8 texture's texels are read with the stage's
 palette): its texels are copied into contiguous memory as it is registered,
 its Data is their physical address, and it is drawn as any Xbox texture. */
@@ -826,8 +849,8 @@ resource (0 none: not an MCC texture's, or one with no image), and its
 description as it is drawn; palette: a P8 texture's 256 D3DCOLORs (0 none) */
 unsigned int xgpu_mcc_texture_image(DWORD resource, DWORD palette, struct xgpu_texture_description *description);
 /* (xbox_textures.c) an MCC texture's image made ahead, as its map loads, if
-its first level's RGBA is at most budget bytes: those bytes, 0 if it was not
-made (or was already) */
+its levels' RGBA is at most budget bytes: those bytes, 0 if it was not made
+(or was already) */
 unsigned long xgpu_mcc_texture_prepare(const DWORD *resource, unsigned long budget);
 /* (xbox_textures.c) an MCC texture let go: its image deleted (once the
 frames that drew it are done) */

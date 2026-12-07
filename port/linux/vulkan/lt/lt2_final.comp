@@ -5,12 +5,25 @@
 // readers' parameters, lt/lt2_light_read.glsl's, which take it to each output pixel), as the old pass's FINAL writes
 // it with the level lit live
 // (lt/e1.frag's FINAL with LIGHTS_REAL: no sun share taken off, alpha 1): its left half the diffuse light, E / pi;
-// its right half the reflections' radiance. The diffuse light is
+// its right half the reflections' radiance. The diffuse light is (g(rest) + changing)^2.2, g(x) = x^(1 / 2.2), where
+// changing is lane F's changing lights in Halo's gamma (each light's g, summed: lt/lt2_direct.glsl's
+// LT2_IMAGE_DIRECT_CHANGING, classic's dynamic lights pass, which adds each light to the lightmap's light in its
+// framebuffer's gamma before the texture multiplies it in) and rest the light the lightmap stands for, linear:
 //   a structure pixel the bake holds: still x the share the objects leave (movers' a) + the objects' bounce
 //                                      (movers' rgb there) + direct
-//   an object's pixel:                 the probes' still light (movers' rgb) x the share other objects leave
+//   a model's pixel (its draw's material in the guides): nothing here: its still light is classic's v0 but its
+//                                      point lights, the material pass's (the ambient, the lightmap's light along the
+//                                      radiosity normal, the light from below: the sun in the lightmap's), which the
+//                                      compose adds in Halo's gamma by R (lane G's movers' rgb there: lt2's light at
+//                                      the pixel over its light where the game sampled the object's), carried in the
+//                                      alpha; its point lights are the changing lights, added below
+//   another object's pixel:            the probes' still light (movers' rgb) x the share other objects leave
 //                                      (movers' a) + direct
 //   else:                              direct
+// (direct: lane F's suns and the lightmap's live fixtures. The bounce is light the surface receives that classic has
+// no term for: it adds to the still light as light adds, linear, and goes into the gamma sum with it. The compose
+// multiplies the sum by the albedo, (g(rest) + changing)^2.2 A = (g(rest) g(A) + changing g(A))^2.2: classic's
+// (g(lightmap) + sum of g(light i)) T)
 // The right half: the reflection. The left half's alpha: the lights' highlight, lane F's changing lights' and wide
 // suns' (LT2_IMAGE_SHINE), its still lamps' (its slot 41, by the objects' shadow) and lane H's narrow suns' (the reflect image's alpha past 1, by their hue), rgb radiance per unit
 // of the specular pass's albedo in the light's own hue, packed (lt/lt2_highlight.glsl), which the compose multiplies
@@ -19,16 +32,81 @@
 // HALO_LT2_VIEW shows one lane's output in its place (the checkpoints' views).
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 // (preview x: HALO_LT2_REFLECT_PREVIEW, the reflections' light times it: a look's preview, 1 none; y
 // HALO_LT2_STILL_SHINE. full_corners: the output's window corners; read: x the lighting scale, y the readers' flags,
-// lt/lt2_light_read.glsl's LT2_READ_*)
+// lt/lt2_light_read.glsl's LT2_READ_*; z the frame's parity, the exposure's meter's half it fills)
 #define LT2_OWN vec4 preview; ivec4 full_corners; ivec4 read;
 #include "lt2_common.glsl"
 #include "lt2_highlight.glsl"
 #include "lt2_reflect.glsl"
 #include "lt2_volume_read.glsl"
+#include "lt2_vis.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+
+// ---------- the eye's adaptation (the exposure the compose takes the picture by: lt/compose.frag)
+// A hot spot (the flashlight a hand from a wall) is far past white: an eye, or a camera, looking at it stops down, and
+// the room about it goes dark, recovering when it looks away. The meter: the diffuse light (E / pi: 1 a white surface
+// lit to white) of the frame's pixels, centre-weighted (a Gaussian, 0.3 of the height wide), the weapon in hand not
+// (its own lamp a hand from it), each subgroup's sum one atomic into one of LT2_EXPOSURE_BINS bins (fixed point), the
+// frame's parity's half; the next frame's first thread takes the whole, clears it, and moves the exposure toward
+// min(1, LT2_EXPOSURE_WHITE / mean): down fast, up slowly, never above 1 (a dim room is not brightened: classic's
+// picture where nothing is past white). On a cut it is the target at once.
+// The buffer (LT2_BUFFER_EXPOSURE, uints): [half * 2 * BINS + 2 * bin] the bin's sum of w L, then of w; [4 * BINS] the
+// exposure (float bits; 0 not yet: 1)
+#define LT2_EXPOSURE_BINS 64u
+#define LT2_EXPOSURE_WHITE 1.0
+#define LT2_EXPOSURE_DOWN 0.15
+#define LT2_EXPOSURE_UP 1.2
+#define LT2_EXPOSURE_L 16.0
+#define LT2_EXPOSURE_W 256.0
+#define LT2_EXPOSURE_MOST 64.0
+#define EXPOSURE lt2_buffers[LT2_BUFFER_EXPOSURE].words
+
+// the frame's exposure from the last frame's meter (the rectangle's first thread alone)
+float lt2_exposure_update()
+{
+    uint last = (uint(own.read.z) ^ 1u) & 1u;
+    float sum_l = 0.0, sum_w = 0.0;
+    for (uint b = 0u; b < LT2_EXPOSURE_BINS; b++)
+    {
+        uint at = last * 2u * LT2_EXPOSURE_BINS + 2u * b;
+        sum_l += float(EXPOSURE[at]) / LT2_EXPOSURE_L;
+        sum_w += float(EXPOSURE[at + 1u]) / LT2_EXPOSURE_W;
+        EXPOSURE[at] = 0u;
+        EXPOSURE[at + 1u] = 0u;
+    }
+    float target = sum_w > 0.0 ? min(1.0, LT2_EXPOSURE_WHITE / max(sum_l / sum_w, 1.0e-6)) : 1.0;
+    uint bits = EXPOSURE[4u * LT2_EXPOSURE_BINS];
+    float was = bits == 0u ? 1.0 : uintBitsToFloat(bits);
+    float tau = target < was ? LT2_EXPOSURE_DOWN : LT2_EXPOSURE_UP, dt = clamp(pass.time.y, 0.0, 0.25);
+    float now = pass.size.w == 1 ? target : target + (was - target) * exp(-dt / tau);
+    now = now > 0.999 ? 1.0 : clamp(now, 1.0e-3, 1.0);
+    EXPOSURE[4u * LT2_EXPOSURE_BINS] = floatBitsToUint(now);
+    return now;
+}
+
+// the pixel's share of this frame's meter
+void lt2_exposure_meter(ivec2 pixel, vec3 diffuse, bool metered)
+{
+    vec2 size = vec2(pass.rectangle.zw - pass.rectangle.xy);
+    vec2 d = (vec2(pixel - pass.rectangle.xy) + 0.5 - 0.5 * size) / size.y;
+    float w = metered ? exp(-dot(d, d) / (2.0 * 0.3 * 0.3)) : 0.0;
+    float l = min(dot(max(diffuse, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), LT2_EXPOSURE_MOST);
+    uint sum_l = subgroupAdd(uint(w * l * LT2_EXPOSURE_L + 0.5)), sum_w = subgroupAdd(uint(w * LT2_EXPOSURE_W + 0.5));
+    if (subgroupElect() && sum_w > 0u)
+    {
+        uint bin = (gl_WorkGroupID.x * 7u + gl_WorkGroupID.y * 13u + gl_SubgroupID) % LT2_EXPOSURE_BINS;
+        uint at = (uint(own.read.z) & 1u) * 2u * LT2_EXPOSURE_BINS + 2u * bin;
+        atomicAdd(EXPOSURE[at], sum_l);
+        atomicAdd(EXPOSURE[at + 1u], sum_w);
+    }
+}
+
+// (lane F's own slot of the changing lights in Halo's gamma: lt/lt2_direct.glsl's LT2_IMAGE_DIRECT_CHANGING)
+#define LT2_FINAL_CHANGING (LT2_IMAGE_OWN_DIRECT + 2)
 
 vec3 lt2_hue(uint h)
 {
@@ -36,11 +114,130 @@ vec3 lt2_hue(uint h)
     return vec3(float(h & 255u), float((h >> 8) & 255u), float((h >> 16) & 255u)) / 255.0;
 }
 
+// (HALO_LT2_VIEW=pose) whether the traced scene is the drawn one, at the pixel of an object (the pre-pass's owner
+// neither the structure nor the weapon in hand), in world units: r the drawn point's (the pre-pass's distance along
+// the pixel's ray) distance from the plane of the vis's triangle as the lanes read its corners (lt2_vis_corners and
+// lt2_vis_position: a skinned object's posed), g its distance along the ray from the nearest of the owner's triangles in the traced scene
+// itself (a ray query of the structures as built: 1 none within 0.5), b the angle between the pre-pass's normal and
+// the triangle's interpolated vertex normal as the lanes read it (lt2_vis_world), in degrees over 180, plus 0.001,
+// or 2 where the vis has no triangle; 0 elsewhere. Both distances about 0 where the traced pose and level of detail
+// are the drawn ones
+vec3 lt2_final_pose(ivec2 pixel, Lt2Vis v)
+{
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    float distance = uintBitsToFloat(words.z);
+    uint owner = words.w;
+    if ((words.y & LT2_INPUT_PRESENT) == 0u || owner == 0u || lt2_first_person(owner) ||
+        !(distance > 0.0 && distance < 1.0e30))
+        return vec3(0.0);
+    vec3 eye = pass.camera[0].xyz, d = lt2_pixel_ray(pixel, owner), drawn = eye + d * distance;
+    vec3 shown = vec3(0.0, 1.0, 2.0);
+    // (the traced scene's own surface: every triangle a candidate, the owner's taken (a static placement's custom
+    // index 0 on a mesh not the structure's, as lt2_vis.comp's lt2_vis_owned), the nearest kept)
+    float start = max(distance - 0.5, 0.0);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_VIS_MASK_OBJECTS | LT2_VIS_MASK_STRUCTURE,
+        eye + d * start, 0.0, d, distance + 0.5 - start);
+    while (rayQueryProceedEXT(q))
+    {
+        if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT)
+            continue;
+        uint custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+        uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+        if (custom == owner || (custom == 0u && mesh != table.words[1u]))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        shown.g = abs(start + rayQueryGetIntersectionTEXT(q, true) - distance);
+    // (the vis's triangle as the lanes read it)
+    vec3 p, n;
+    if (lt2_vis_world(v, p, n))
+    {
+        uvec3 index;
+        uint attributes, positions, skinned;
+        lt2_vis_corners(v, index, attributes, positions, skinned);
+        mat4x3 to_world = lt2_vis_to_world(v.instance);
+        vec3 c[3];
+        for (int k = 0; k < 3; k++)
+            c[k] = to_world * vec4(lt2_vis_position(skinned, positions, index[k]), 1.0);
+        vec3 face = cross(c[1] - c[0], c[2] - c[0]);
+        float size = length(face);
+        shown.r = size > 0.0 ? abs(dot(drawn - c[0], face)) / size : 1.0;
+        vec3 drawn_normal = lt2_unfold(unpackSnorm2x16(words.x));
+        shown.b = 0.001 + degrees(acos(clamp(abs(dot(drawn_normal, n)), 0.0, 1.0))) / 180.0;
+    }
+    return shown;
+}
+
 // the still lamps' highlight: in its light's colour, or (own.preview.y, HALO_LT2_STILL_SHINE=white) by its brightness
 // alone, as classic's specular passes take a light (Rec. 709 luminance)
 vec3 lt2_still_shine(vec3 c)
 {
     return own.preview.y > 0.5 ? vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))) : c;
+}
+
+// whether the pixel's surface has classic's specular lightmap pass: the still lamps' highlight is that pass's
+// counterpart (lt/lt2_direct.glsl's lt2_still_lamps_at), and classic draws the pass only on an environment shader with a
+// specular brightness and its specular lightmap flag (rasterizer_xbox_environment.c's _specular_lightmap_draw:
+// specular.brightness > 0 and _shader_environment_specular_lightmap_bit; the evaluation record's
+// XGPU_WORLD_RT_EVAL_BIT_SPECULAR_LIGHTMAP). Elsewhere classic shows no highlight of the still light, so neither does
+// lt2 (c10's facility: no specular lightmap pass in classic's frame; docs/lt2-findings.md, "Classic adds its passes
+// in its gamma"). The narrow suns' highlight on the structure is that pass's too (lt2_reflect_pixel.glsl: the suns are
+// the lightmap's light), so it follows the same rule: b40's alpha grate, which has no such pass, showed the night
+// sun's olive highlight over one triangle's wedge where lane F's sun visibility let it through, and none beside it
+#define LT2_FINAL_HIT_EVALS (4096u * 4u + 4096u * 16u)
+#define LT2_FINAL_EVAL_SPECULAR_LIGHTMAP (1u << 18)
+bool lt2_specular_lightmap_at(Lt2Vis v)
+{
+    if (v.kind != LT2_VIS_KIND_STRUCTURE)
+        return false;
+    uint record = (v.mesh & (HIT_MESHES - 1u)) << 2;
+    if (table.words[record + 1u] == 0u)
+        return false;
+    uint word = table.words[table.words[record + 2u] + (v.triangle >> 1)];
+    uint at = LT2_FINAL_HIT_EVALS + ((word >> ((v.triangle & 1u) << 4)) & 0xFFFFu) * 32u;
+    return (table.words[at + 1u] & 15u) == 1u && (table.words[at + 1u] & LT2_FINAL_EVAL_SPECULAR_LIGHTMAP) != 0u &&
+        uintBitsToFloat(table.words[at + 24u]) > 0.0;
+}
+
+// lane G's share of the still light the objects leave at the pixel (movers' a), resolved: lane G turns each pixel's
+// pattern of rays by its place in a 4 x 4 block (lt/lt2_movers_main.glsl), so a pixel's own share holds the dither's
+// grain, and the 4 x 4 block about it together the whole pattern's directions. The share here is the block's mean:
+// the 5 x 5 about the pixel, its outer ring at half weight (its corners a quarter), so that every place in the block
+// weighs alike, whichever pixel it is centred on, and the mean is not moved half a pixel. A neighbour is taken only on
+// the pixel's own surface, the tests of the readers' joint upsample (lt/lt2_light_read.glsl): the pixel's owner (no
+// shadow of the floor onto the object that casts it, nor its own onto the floor), its point on the pixel's plane
+// within 3 tolerances (1% of the distance), weighed by exp(-plane^2), and its normal within 0.9 (no shadow across a
+// crease). The share, not the light: a texture's detail is never blurred. No noise, no history: the same every frame.
+// Not where lane G draws a debug view, nor with HALO_LT2_MOVERS_SKIP's 4 (the raw share, to compare)
+float lt2_movers_resolved(ivec2 pixel, float raw)
+{
+    uvec4 lane = pass.lane[LT2_LANE_MOVERS];
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    if (lane.z != 0u || (lane.w & 4u) != 0u || (words.y & LT2_INPUT_PRESENT) == 0u)
+        return raw;
+    vec3 eye = pass.camera[0].xyz, n = lt2_unfold(unpackSnorm2x16(words.x));
+    float distance = uintBitsToFloat(words.z), tolerance = 0.01 * distance + 1.0e-4;
+    vec3 p = eye + lt2_pixel_ray(pixel, words.w) * distance;
+    float sum = 0.0, weight = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++)
+        {
+            ivec2 q = pixel + ivec2(x, y);
+            if (any(lessThan(q, pass.rectangle.xy)) || any(greaterThanEqual(q, pass.rectangle.zw)))
+                continue;
+            uvec4 w = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
+            if ((w.y & LT2_INPUT_PRESENT) == 0u || w.w != words.w ||
+                dot(lt2_unfold(unpackSnorm2x16(w.x)), n) < 0.9)
+                continue;
+            float plane = abs(dot(eye + lt2_pixel_ray(q, w.w) * uintBitsToFloat(w.z) - p, n)) / tolerance;
+            if (plane > 3.0)
+                continue;
+            float k = (abs(x) == 2 ? 0.5 : 1.0) * (abs(y) == 2 ? 0.5 : 1.0) * exp(-plane * plane);
+            sum += k * clamp(lt2_fetch(LT2_IMAGE_MOVERS, q).a, 0.0, 1.0);
+            weight += k;
+        }
+    return weight > 0.0 ? sum / weight : raw;
 }
 
 void main()
@@ -64,20 +261,36 @@ void main()
         for (int k = 0; k < 4; k++)
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
         float k_preview = own.preview.x >= 1000.0 ? own.preview.x - 1000.0 : own.preview.x;
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), vec4(k_preview > 0.0 ? k_preview : 1.0, 0.0, 0.0, 0.0));
+        // (y: the eye's exposure, the compose's)
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), vec4(k_preview > 0.0 ? k_preview : 1.0,
+            lt2_exposure_update(), 0.0, 0.0));
     }
     Lt2Vis v = lt2_vis_read(pixel);
     vec4 still = lt2_fetch(LT2_IMAGE_STILL, pixel), direct = lt2_fetch(LT2_IMAGE_DIRECT, pixel);
     vec4 movers = lt2_fetch(LT2_IMAGE_MOVERS, pixel), reflected = lt2_fetch(LT2_IMAGE_REFLECT, pixel);
+    movers.a = lt2_movers_resolved(pixel, movers.a);
     vec3 diffuse = direct.rgb;
     // (a pixel with no triangle found but a surface the pre-pass drew is an object's: lane G's grid lights it, as
     // lane B's vis misses some scenery placements, docs/lt2-findings.md)
     bool object = v.kind != LT2_VIS_KIND_NONE ||
         (lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & LT2_INPUT_PRESENT) != 0u;
-    if (v.kind == LT2_VIS_KIND_STRUCTURE && still.a > 0.0)
+    // (a model's pixel whose draw gave its material (lt/material_draw.frag's guides): classic's still light, which the
+    // material pass works out from the draw's own lighting and the compose adds, by the share the other objects
+    // leave, carried in the highlight's place (a model has no specular pass). Its suns are in that light (the
+    // lightmap's under it), so not added again: its rest here 0. Its point lights are lane F's changing lights, the
+    // game's model term by each one's shadow ray (lt/lt2_direct_classic.glsl), added in Halo's gamma below)
+    bool classic_still = v.kind != LT2_VIS_KIND_STRUCTURE &&
+        (lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).z & LT2_GUIDE_MATERIAL_MARK) != 0u;
+    if (classic_still)
+        diffuse = vec3(0.0);
+    else if (v.kind == LT2_VIS_KIND_STRUCTURE && still.a > 0.0)
         diffuse += still.rgb * movers.a + movers.rgb; // (the objects' shadow on the still light, and their bounce)
     else if (object)
         diffuse += movers.rgb * movers.a;
+    // (the changing lights added in Halo's gamma, as classic's dynamic lights pass adds them: above)
+    vec3 changing = max(lt2_fetch(LT2_FINAL_CHANGING, pixel).rgb, vec3(0.0));
+    if (any(greaterThan(changing, vec3(0.0))))
+        diffuse = pow(pow(max(diffuse, vec3(0.0)), vec3(1.0 / 2.2)) + changing, vec3(2.2));
     // (a preview of 1000 or more: lane B's upsample classes view on, the preview itself less 1000)
     float preview = own.preview.x >= 1000.0 ? own.preview.x - 1000.0 : own.preview.x;
     preview = preview > 0.0 ? preview : 1.0;
@@ -96,8 +309,10 @@ void main()
     // multiplies by that albedo (lt/compose.frag, lt/material_draw.frag's), not by the reflection's: the reflection's
     // tint left the door panels' highlight orange and dim where classic's is white)
     vec3 highlight = max(lt2_fetch(LT2_IMAGE_SHINE, pixel).rgb, vec3(0.0)) +
-        lt2_still_shine(max(lt2_fetch(LT2_IMAGE_OWN_DIRECT + 1, pixel).rgb, vec3(0.0))) * clamp(movers.a, 0.0, 1.0) +
-        (reflected.a > 1.0 ? (reflected.a - 1.0) * lt2_reflect_sun_hue() : vec3(0.0));
+        (lt2_specular_lightmap_at(v) ? lt2_still_shine(max(lt2_fetch(LT2_IMAGE_OWN_DIRECT + 1, pixel).rgb,
+        vec3(0.0))) * clamp(movers.a, 0.0, 1.0) : vec3(0.0)) +
+        (reflected.a > 1.0 && (v.kind != LT2_VIS_KIND_STRUCTURE || lt2_specular_lightmap_at(v)) ?
+        (reflected.a - 1.0) * lt2_reflect_sun_hue() : vec3(0.0));
     // (HALO_LT2_STILL_SHINE=all: every light's highlight by its brightness alone, classic's whole rule, to compare)
     if (own.preview.y > 1.5)
         highlight = vec3(dot(highlight, vec3(0.2126, 0.7152, 0.0722)));
@@ -112,6 +327,9 @@ void main()
         shine = vec3(0.0);
         break;
     case LT2_VIEW_DIRECT:
+        diffuse = pow(pow(max(direct.rgb, vec3(0.0)), vec3(1.0 / 2.2)) + changing, vec3(2.2));
+        shine = vec3(0.0);
+        break;
     case LT2_VIEW_LIGHTS:
         diffuse = direct.rgb;
         shine = vec3(0.0);
@@ -122,6 +340,10 @@ void main()
         break;
     case LT2_VIEW_REFLECT:
         diffuse = vec3(0.0);
+        break;
+    case LT2_VIEW_POSE:
+        diffuse = lt2_final_pose(pixel, v);
+        shine = vec3(0.0);
         break;
     case LT2_VIEW_VOLUME:
     {
@@ -134,6 +356,22 @@ void main()
     diffuse = max(diffuse, vec3(0.0));
     if (pass.size.z != LT2_VIEW_NONE && pass.size.z != LT2_VIEW_UPSAMPLE)
         highlight = vec3(0.0);
+    // (a model's classic still light's factors, above: r R, its light over its lighting points' (lane G's movers' rgb,
+    // lt2_movers_shapes.glsl), g the share the other objects leave; in the picture and in the movers view, the objects'
+    // still light's, which shows it alone)
+    if (classic_still)
+    {
+        bool shown = pass.size.z == LT2_VIEW_NONE || pass.size.z == LT2_VIEW_UPSAMPLE ||
+            pass.size.z == LT2_VIEW_MOVERS;
+        highlight = shown ? vec3(clamp(movers.r, 0.0, 4.0), clamp(movers.a, 0.0, 1.0), clamp(movers.b, 0.0, 4.0)) :
+            vec3(0.0);
+        // (g: lane G's share, for the R view alone (lt/compose.frag's HALO_LT2_HIGHLIGHT_VIEW 4); the compose does not
+        // take it)
+        if (pass.size.z == LT2_VIEW_MOVERS)
+            diffuse = vec3(0.0);
+    }
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, lt2_highlight_pack(max(highlight, vec3(0.0)))));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0), vec4(max(shine, vec3(0.0)), 1.0));
+    // (a surface's, not the sky's nor the weapon in hand's)
+    lt2_exposure_meter(pixel, diffuse, object && v.kind != LT2_VIS_KIND_FIRST_PERSON);
 }

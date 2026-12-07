@@ -47,8 +47,11 @@ CONTACT_SHADOWS (display.contact_shadows), which a host of 25 would refuse
 as a record it does not know. 27: GPUS (display.gpu's devices, Settings'
 GRAPHICS CARD), which a host of 26 would refuse so. 28: LT_LIGHTS (the
 light-transport pass's light list), which a host of 27 would refuse so. 29:
-COLOR_FILTER, which a host of 28 would not know */
-#define XGPU_STREAM_VERSION 29
+COLOR_FILTER, which a host of 28 would not know. 30: LT_LIGHTS' records
+148 bytes (spot_specular_radius), which a host of 29 would read out of
+place. 31: WORLD_AO_WINDOW's block with its owners' lighting points after
+its cells, which a host of 30 would read as a record of another size */
+#define XGPU_STREAM_VERSION 31
 #define XGPU_STREAM_LOADING_ART_BYTES (640u * 480u * 4u)
 /* the longest DEV_COMMAND's text */
 #define XGPU_STREAM_DEV_COMMAND_MOST 4096u
@@ -416,8 +419,35 @@ enum
 	SHADERS n OF m" from them while a map's preparation compiles
 	(host_render_stream.c's preparation caption) */
 	XGPU_STREAM_LOADING_GLYPH,
+	/* synchronous: whether the loading screen is to hold for the ray-traced
+	lighting's bake (xgpu_backend_lt2_bake_hold): the reply a word,
+	XGPU_STREAM_BAKE_HOLD_HELD where it is, the bake's progress in
+	thousandths in its low 10 bits, and its seconds left (0 not known yet)
+	from XGPU_STREAM_BAKE_HOLD_SECONDS_SHIFT; 0 none */
+	XGPU_STREAM_BAKE_HOLD,
+	/* synchronous: BAKE_HOLD's question asked with no loading screen up
+	(a BSP switched to mid-level: port/linux/game/lt2_bake_hold.c), its
+	reply the same; the renderer counts no hold of it, and draws its lanes */
+	XGPU_STREAM_BAKE_ASK,
+	/* a small picture of a target (xgpu_stream_read_thumbnail), begun and
+	not waited for */
+	XGPU_STREAM_READ_THUMBNAIL,
+	/* the ray-traced lighting on: whether the level's first tick has run,
+	before the frame's light list (xgpu_backend_lt_level_started): value 1
+	it has, 0 not yet. A campaign level's first tick runs its scripts'
+	start, which may place lights and turn them on: a list before it lacks
+	those, and lt2's bake waits for one after it (xgpu_vulkan_lt2_bake.c's
+	lt2_bake_inputs_whole) */
+	XGPU_STREAM_LT_LEVEL_STARTED,
 	XGPU_STREAM_RECORD_TYPES,
 };
+/* (BAKE_HOLD's reply: the bake not settled; and of it, whole (made, or its
+file read: only its steady second left), or made from nothing (no file of
+its key: a hold of seconds)) */
+#define XGPU_STREAM_BAKE_HOLD_HELD 0x80000000u
+#define XGPU_STREAM_BAKE_HOLD_WHOLE 0x40000000u
+#define XGPU_STREAM_BAKE_HOLD_FRESH 0x20000000u
+#define XGPU_STREAM_BAKE_HOLD_SECONDS_SHIFT 10
 /* the pieces: the words, the ten digits, "OF", and the line under it */
 enum
 {
@@ -438,11 +468,18 @@ struct xgpu_stream_record
 
 /* FRAME_END: when the game read the frame's input, nanoseconds of its
 monotonic clock (0 unknown; a recording's older FRAME_END is its header
-alone), for the time from it to the frame on screen (frame_pacing.h) */
+alone), for the time from it to the frame on screen (frame_pacing.h); and
+the frames' own clock at the frame, microseconds plus one (0 unknown: a
+stream before it ends at input_high): the sum of the frames' times as the
+game ran them (main.c's main_frames_clock_microseconds: debug.frame_time's,
+a movie's, the computer's), the ray-traced lighting's clock
+(xgpu_vulkan_lt2.c's lt2_seconds). Added in 31 without raising the version:
+a reader takes it only where the record is long enough */
 struct xgpu_stream_frame_end
 {
 	uint32_t header;
 	uint32_t input_low, input_high;
+	uint32_t clock_low, clock_high;
 };
 
 /* a record of one value: ANTI_ALIASING_PREPARE (smaa), TARGET_DELETE,
@@ -687,8 +724,13 @@ point its ambient sample already holds) and three spare; then the
 proxies, three vec4s each (world_proxies.h's struct world_proxy); then
 their grid about the camera (world_ao.h's world_ao_grid): [0] the camera,
 [1] each axis's scale and one over the cell, and the cells' 64-bit masks of
-the proxies that can reach them, two cells a uvec4 */
+the proxies that can reach them, two cells a uvec4; then, by the proxies'
+owner slot, the points the game samples each one's object's lighting at
+(world_scene.h's world_scene_lighting_samples: five, w 1 where it samples
+there), which the ray-traced lighting measures its own light at
+(lt/lt2_movers_shapes.glsl's lt2_owner_light) */
 #define XGPU_WORLD_AO_GRID_CELLS_MAXIMUM (16 * 16 * 8)
+#define XGPU_WORLD_AO_LIGHTING_POINTS 5
 struct xgpu_world_ao_block
 {
 	float field[2][4];
@@ -696,6 +738,7 @@ struct xgpu_world_ao_block
 	float proxies[XGPU_WORLD_AO_PROXIES_MAXIMUM][3][4];
 	float grid[2][4];
 	uint32_t cells[XGPU_WORLD_AO_GRID_CELLS_MAXIMUM / 2][4];
+	float lighting[XGPU_WORLD_AO_PROXIES_MAXIMUM][XGPU_WORLD_AO_LIGHTING_POINTS][4];
 };
 
 /* WORLD_AO_WINDOW: display.ambient_occlusion "world"'s block for the
@@ -813,7 +856,13 @@ transparent draws, over the pass's corners, kept for the technique's
 reactive mask: where they changed it; the pass's motion[0] the window, 0 to
 3), _UPSCALE (the technique: the window's view, resolved, into pad, the
 window's target at the display's scale: the pass is a struct
-xgpu_temporal_pass, its bytes the same). */
+xgpu_temporal_pass, its bytes the same). _NONE with pad
+XGPU_MOTION_NONE_VIEW_DRAWN: the upscaled view in target, tone mapped and
+its lens flares added over it, is whole, the HUD next
+(display.frame_generation's frame before its HUD is this one); the call's
+phase XGPU_MOTION_VIEW_DRAWN (xgpu_backend_motion). Not a phase of its own,
+which a host of an older stream would refuse: such a host takes it as
+_NONE, which does nothing there. */
 enum
 {
 	XGPU_MOTION_NONE,
@@ -823,6 +872,8 @@ enum
 	XGPU_MOTION_OPAQUE,
 	XGPU_MOTION_UPSCALE,
 };
+#define XGPU_MOTION_VIEW_DRAWN 0x100
+#define XGPU_MOTION_NONE_VIEW_DRAWN 1u
 /* the previous frame's registers' first, in CONSTANTS */
 #define XGPU_STREAM_PREVIOUS_CONSTANTS 192u
 /* the window's corners in its target's pixels (left, top, right, bottom);
@@ -992,6 +1043,28 @@ struct xgpu_stream_read_target
 	uint32_t reply;
 };
 
+/* READ_THUMBNAIL: a small picture of a target (a kept checkpoint's:
+port/linux/game/checkpoint_history.c), which the game does not wait for:
+the target's copy is begun after the work before it, and on a thread of
+the host's, once the GPU has made it, its middle cut to the picture's
+shape is sampled, samples by samples points evenly over each of the
+picture's texels, each point as READ_TARGET's tone_map reads it (BGRA8),
+their mean as RGB into pixels (guest memory of width * height * 3 bytes,
+rows from the top); then the uint32_t at done (guest memory) is written,
+1 made, 2 not (no host thread or backend for it: READ_TARGET it then).
+source_width and source_height are the target's size. A 4K display.hdr
+frame read with READ_TARGET (the GPU waited for, its 8.3 million pixels
+tone mapped on the render thread) held the game 55 ms at a checkpoint */
+struct xgpu_stream_read_thumbnail
+{
+	uint32_t header;
+	uint32_t target;
+	uint32_t source_width, source_height;
+	uint32_t width, height, samples;
+	uint32_t pixels, size;
+	uint32_t done;
+};
+
 /* synchronous: the screenshot key's picture. The host reads the target as
 READ_TARGET does, tone mapped, into pixels (guest memory of width * height
 * 4 bytes), and writes it as a PNG file in the folder the record ends with
@@ -1043,13 +1116,41 @@ resource_format its pixels' kind (XGPU_IMAGE_*: RGBA, 4 bytes each),
 resource_size a serial that
 changes with its pixels (no two images have the same), data its first
 level's pixels, width by height, rows from the first; the host makes its
-levels (levels of them) from the first. A stage's source on the wire:
+levels (levels of them) from the first. An image of kind
+XGPU_STREAM_IMAGE_RGBA_LEVELS has its levels stored instead, each after the
+one before (each half the one before's width and height, at least 1:
+xgpu_stream_image_bytes), which the host draws as they are (the game makes
+none now; the render streams recorded with them still play). An image of
+kind XGPU_STREAM_IMAGE_TEXELS (an MCC map's texture, xbox_textures.c) is
+the texture's texels as the map's were converted, in the game's memory,
+which data's xgpu_stream_image_texels describes: the host decodes its
+stored levels (levels of them) and draws them as they are, as
+XGPU_STREAM_IMAGE_RGBA_LEVELS's (a map's detail maps fade to grey down
+their levels, which levels made from the first do not), and the game keeps
+no decoded copy (a mod's bitmaps.map of a thousand textures has hundreds
+of megabytes of them). A stage's source on the wire:
 none, an Xbox texture, a render target (xgpu_backend.h's XGPU_SOURCE_*, the
 same values: xgpu_stream_encode.c checks them) or an image */
 #define XGPU_STREAM_SOURCE_NONE 0
 #define XGPU_STREAM_SOURCE_TEXTURE 1
 #define XGPU_STREAM_SOURCE_TARGET 2
 #define XGPU_STREAM_SOURCE_IMAGE 3
+/* (xgpu_images.h's XGPU_IMAGE_RGBA_LEVELS and XGPU_IMAGE_TEXELS) */
+#define XGPU_STREAM_IMAGE_RGBA_LEVELS 2u
+#define XGPU_STREAM_IMAGE_TEXELS 3u
+#define XGPU_STREAM_IMAGE_TEXELS_MAGIC 0x4c584554u /* TEXL, little endian */
+
+/* an XGPU_STREAM_IMAGE_TEXELS image's texels: an MCC texture's, converted
+to an Xbox format (format: its D3DFMT_* number, never P8), width by height,
+pitch a linear one's bytes from a row to the next, levels its stored levels
+whose texels are all in bytes (xgpu.h's xgpu_texture_texels_describe), at
+texels in the game's memory, which keeps them until the image is deleted */
+struct xgpu_stream_image_texels
+{
+	uint32_t magic;
+	uint32_t format, width, height, pitch, levels;
+	uint32_t texels, bytes;
+};
 
 struct xgpu_stream_texture_stage
 {
@@ -1068,6 +1169,27 @@ struct xgpu_stream_texture_level
 {
 	uint32_t target, written;
 };
+
+/* the bytes of an image's pixels (4 a texel) the host reads at its stage's
+data: the first level's, or each level's of one of kind
+XGPU_STREAM_IMAGE_RGBA_LEVELS (and the RGBA an XGPU_STREAM_IMAGE_TEXELS
+image's levels decode to); 0 for a size no image has */
+static inline uint64_t xgpu_stream_image_bytes(const struct xgpu_stream_texture_stage *stage)
+{
+	uint64_t bytes = 0;
+	uint32_t level, levels = stage->resource_format == XGPU_STREAM_IMAGE_RGBA_LEVELS ||
+		stage->resource_format == XGPU_STREAM_IMAGE_TEXELS ? stage->levels : 1;
+
+	if (!stage->width || !stage->height || stage->width > 16384 || stage->height > 16384 || !levels || levels > 15)
+		return 0;
+	for (level = 0; level < levels; level++)
+	{
+		uint64_t width = stage->width >> level, height = stage->height >> level;
+
+		bytes += (width ? width : 1) * (height ? height : 1) * 4;
+	}
+	return bytes;
+}
 
 /* the stages whose bits are set in changed follow, in order, each an
 xgpu_stream_texture_stage and its level_count levels; the others are as
@@ -1731,12 +1853,14 @@ struct xgpu_stream_rt_bounce
 /* LT_LIGHTS: a window's light list for the light-transport pass
 (~/dev/rt2-realtime-design.md's contract C4; port/linux/game/lt_lights.c,
 whose lt_lights.h has the game's copy of the light, the same: change both):
-count lights (0 to XGPU_STREAM_LT_LIGHTS_MAXIMUM, 144 bytes each) inline at
+count lights (148 bytes each; as many as the frame has: the list is no
+fixed size, XGPU_STREAM_LT_LIGHTS_MAXIMUM only a stream's sanity, far past
+any frame's, a longer one broken) inline at
 lights (none: 0), the window (0 to 3) and the game's count of lists sent.
 A list turns the ray-traced lighting on (display.ray_traced_lighting); window -1, with none, turns it off; window -2, with none, turns
 it on before its first list (as a map is prepared, so that its shaders are
 the pass's variant: lt_lights.c's lt_lights_announce) */
-#define XGPU_STREAM_LT_LIGHTS_MAXIMUM 1024
+#define XGPU_STREAM_LT_LIGHTS_MAXIMUM (1 << 20)
 enum
 {
 	XGPU_LT_LIGHT_POINT,
@@ -1755,7 +1879,21 @@ enum
 	members): the backend keeps the window's last (xgpu_vulkan_lt_lights.c's
 	xgpu_vulkan_lt_default_lighting) */
 	XGPU_LT_LIGHT_DEFAULT_LIGHTING,
+	/* a share of the BSP's still lights, not a light (port/linux/game/
+	lt_lights.c's still survey, lt_lights.h has its members): the share's
+	records follow it, flagged XGPU_LT_LIGHT_SURVEYED; the backend gathers
+	a set's by its generation (xgpu_vulkan_lt_lights.c's
+	xgpu_vulkan_lt_still_set). Added in 31 without raising the version, as
+	the kinds before it were: a stream before it has none, and the backend
+	then takes the list's still lights as they are drawn (a recording of 31
+	plays as it did); a host before it, which only an older replay of a
+	newer recording would be, keeps these records in the list as lights */
+	XGPU_LT_LIGHT_STILL_SET,
 };
+/* a still set's size past which a share's head is not believed (a
+sanity bound on a damaged stream, not a cap: the set is every still light
+the BSP has, its storage grown to it) */
+#define XGPU_STREAM_LT_STILL_MAXIMUM (1 << 20)
 /* an XGPU_LT_LIGHT_OBJECT_EMITTER record's flags: an additive part drawn
 from both sides, which glows toward both */
 #define XGPU_LT_LAMP_TWO_SIDED 1u
@@ -1791,6 +1929,23 @@ enum
 	hint: the backend demotes a light it sees change, for the map
 	(lt/scene_records.glsl's SCENE_LIGHT_STILL_FLAG, the same bit) */
 	XGPU_LT_LIGHT_STILL = 1 << 18,
+	/* its emitter is the thing that glows, whole: a sphere of its
+	emitter_radius (a projectile's light, its projectile's bounding sphere;
+	a powerup's own light, its powerup's), which the ray-traced lighting
+	lights from (lt/lt2_direct_classic.glsl); unset, a lamp of no size its
+	data gives (a light on a marker, an effect's light): a point */
+	XGPU_LT_LIGHT_GLOWING_EMITTER = 1 << 19,
+	/* one of the BSP's still lights, whatever is in view, after an
+	XGPU_LT_LIGHT_STILL_SET record: not a light of the list (the backend
+	takes it out into the set), the record it has in a list where it is
+	drawn */
+	XGPU_LT_LIGHT_SURVEYED = 1 << 20,
+	/* a vehicle's headlight: a spot with a gel on a vehicle, not a
+	flashlight (port/linux/game/lt_lights_build.c), which the ray-traced
+	lighting brightens by its own gain (lt/lt2_lights.glsl's
+	LT2_HEADLIGHT_GAIN). Added without raising the version: a stream before
+	it has none, and plays as it did */
+	XGPU_LT_LIGHT_HEADLIGHT = 1 << 21,
 };
 enum
 {
@@ -1801,6 +1956,10 @@ enum
 	XGPU_LT_LIGHT_SOURCE_FRAME = 7,
 	XGPU_LT_LIGHT_SOURCE_EMITTER = 8,
 	XGPU_LT_LIGHT_SOURCE_FIXTURE = 9,
+	XGPU_LT_LIGHT_SOURCE_STILL_SET = 10,
+	/* an effect's or a contrail's glow (lt_lights.h has its members): a
+	changing light of the list alone, no dynamic light's row of the game's */
+	XGPU_LT_LIGHT_SOURCE_EFFECT = 11,
 };
 /* a record's gel_slot from here on: its gel's cube map, the ray-traced
 scene's texture slot gel_slot - XGPU_LT_GEL_TEXTURE (xgpu_world_rt_texture's),
@@ -1821,6 +1980,7 @@ struct xgpu_stream_lt_light
 	float emitter[3], power_scale;
 	float power[3], angular_diameter;
 	float color[3], gel_width;
+	float spot_specular_radius;
 };
 struct xgpu_stream_lt_lights
 {
@@ -1837,11 +1997,16 @@ pass's medium (port/linux/vulkan/lt/fog.glsl): the planar fog's plane (n,
 d: n . x = d on it); the atmospheric fog's start and opaque distance, its
 maximum density (clamped to [0, 1], 0 none) and the planar fog's maximum
 depth; the planar fog's maximum distance and maximum density (clamped, 0
-none); the atmospheric and planar fogs' colours (the tags', 0 to 1) */
+none); the atmospheric and planar fogs' colours (the tags', 0 to 1).
+classic: the share of the fog the renderer draws at Classic's brightness
+on this level, not lit (port/linux/game/lt_fog_levels.c: 1 - its lit
+share). Added in 31 without raising the version, in a pad word: a stream
+before it sends 0, every level's fog lit, as it was then */
 struct xgpu_stream_fog
 {
 	uint32_t header;
-	uint32_t pad[3];
+	float classic;
+	uint32_t pad[2];
 	float plane[4];
 	float atmospheric[4];
 	float planar[4];
@@ -1849,8 +2014,9 @@ struct xgpu_stream_fog
 };
 
 /* LT_INPUTS: bytes of the inputs (lt_lights_inputs.h's struct lt_inputs,
-its lights and lamps) at inputs, for window's list of frame */
-#define XGPU_STREAM_LT_INPUTS_MOST (4u << 20)
+its lights and lamps) at inputs, for window's list of frame (as many lights
+as the frame has: the most a stream's sanity, far past any frame's) */
+#define XGPU_STREAM_LT_INPUTS_MOST (64u << 20)
 struct xgpu_stream_lt_inputs
 {
 	uint32_t header;
@@ -2145,6 +2311,14 @@ animation graph, in no device group, not named by the scripts
 backend demotes what it sees move, lt/scene_records.glsl's
 SCENE_INSTANCE_STILL_BIT) */
 #define XGPU_WORLD_RT_FACT_STILL 1u
+/* (an instance's: its object is scenery or a device on no other object,
+standing at one of the scenario's placements of its definition when first
+asked of, as the level's lightmaps were made with it (port/linux/game/
+world_rt_game.c's world_rt_source_placed): in lt2's still world, its
+place in the still world's set where it first stood whatever it does
+later (xgpu_vulkan_rt.c's rt_held). It may move: a door, a tree that
+sways) */
+#define XGPU_WORLD_RT_FACT_PLACED 2u
 
 /* An indexed mesh's data (docs/rt-plan/1-geometry.md, "Per-hit data"):
 this header, then its vertices' positions (vertex_count of three floats,
@@ -2173,6 +2347,15 @@ map's, unscaled), its normal and tangent (octahedral, two snorm16: x low),
 its lightmap coordinates (the level's: two snorm16, as its compressed
 lightmap vertex has them; 0 a model's) and flags (XGPU_WORLD_RT_VERTEX_*) */
 #define XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE 1u
+/* (flags' bits 1-30: a structure vertex's incident radiosity, its lightmap
+vertex's, which the lightmap pass's incident shading reads (rasterizer_xbox_
+environment.c's _lightmap_draw: lerp(1, dot(bump, the vector's direction),
+its length squared)): bits 1-8 the length squared, 0 to 1 in eight bits (the
+pass's v0.a); bits 9-19 and 20-30 the direction, octahedral, x and y each
+(value + 1) / 2 in eleven bits. 0 none: a model's, a vertex with no lightmap
+vertex. World_rt.c's world_rt_incident_bits; lt/lt2_still.glsl reads it) */
+#define XGPU_WORLD_RT_VERTEX_INCIDENT_SQUARED_SHIFT 1u
+#define XGPU_WORLD_RT_VERTEX_INCIDENT_DIRECTION_SHIFT 9u
 struct xgpu_world_rt_vertex
 {
 	float uv[2];
@@ -2197,9 +2380,13 @@ blend's factor on what is behind it as the game draws it (world_rt_game.c's
 material_transmission), of its alpha map's texel (the alpha map's slot at
 its scale; slot 0, none: white), gamma as drawn: RGB a colour in bytes of
 1/XGPU_WORLD_RT_TRANSMISSION_SCALE (R low: 0 to 2) times the texel's colour
-(_COLOUR), or 1 less the texel's alpha (_ALPHA), its mode in the top byte) */
+(_COLOUR), or 1 less the texel's alpha (_ALPHA), or a shape's (_SHAPE, a
+breakable pane's flying shard, its map Halo's sprite of it: clear where the
+texel's alpha is at most the alpha cutoff, else the colour alone), its mode
+in the top byte) */
 #define XGPU_WORLD_RT_TRANSMISSION_COLOUR 1u
 #define XGPU_WORLD_RT_TRANSMISSION_ALPHA 2u
+#define XGPU_WORLD_RT_TRANSMISSION_SHAPE 3u
 #define XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT 24
 #define XGPU_WORLD_RT_TRANSMISSION_SCALE 127.0f
 /* (the light transport's reflections, the old light pass: how much a
@@ -2330,13 +2517,19 @@ XGPU_SPIRV_RT_HIT_EVAL_FRAMES + index * 8): its base map's texture
 animation's offset (shader_environment_texture_animation_evaluate's u, v),
 its self-illumination's primary and secondary colours (D3DCOLOR, their
 animations' lerps as the lightmap pass makes them) and plasma value (its
-alpha byte, real_alpha_to_pixel32's) */
+alpha byte, real_alpha_to_pixel32's); and still, the same at every moment
+(each animation at its mean over its period, no texture animation's offset:
+what lt/lt2_glow_measure.comp measures, so the bake's glows are not one
+moment's): its primary colour with XGPU_WORLD_RT_FRAME_STILL in its alpha
+byte (a frame without it, an older recording's, has no still values), its
+secondary colour with the plasma value in its alpha byte */
+#define XGPU_WORLD_RT_FRAME_STILL 0xFF000000u
 struct xgpu_world_rt_material_frame
 {
 	uint32_t index;
 	float offset[2];
 	uint32_t primary, secondary, plasma;
-	uint32_t pad[2];
+	uint32_t still_primary, still_secondary_plasma;
 };
 /* a texture's slot (1 to XGPU_WORLD_RT_TEXTURES - 1) and what it is: an
 Xbox texture (stage's source XGPU_SOURCE_TEXTURE, its header's guest
@@ -2437,6 +2630,20 @@ fixture lit live (dynamic_lights.c's dynamic_lights_fixture_lit: its light
 is its spot, its lens's glow that light seen): the light tree leaves its
 glow out, as the object lamps did */
 #define XGPU_WORLD_AO_INSTANCE_OWN_LIGHT (1u << 31)
+/* (pad, a STRUCTURE or a rigid OBJECT instance, with the ray-traced
+lighting) ray-traced glass: a breakable pane of the structure while it
+stands, or a shard it broke into (port/linux/game/world_rt.c's panes and
+shards). Its instance takes mask bit 16 too (the shadowless objects'
+bit, which nothing sends any more: xgpu_vulkan_rt.c's rt_instance_of), so
+that lt2's traced glass (lt/lt2_glass.comp) meets it alone; every other ray
+meets it by its kind, as before. The game draws no raster glass for it.
+Read on those kinds alone: a GLOW instance's same bit is _STILL_GLOW */
+#define XGPU_WORLD_AO_INSTANCE_GLASS (1u << 30)
+/* (a GLOW instance's pad) the structure's own additive surfaces (b40's
+energy column), still, at the identity, owner 0: lt2's bake lights them
+(xgpu_vulkan_lt2_bake.c's lt2_bake_glows), so the objects' glow lights
+(xgpu_vulkan_rt_glowing) leave them out */
+#define XGPU_WORLD_AO_INSTANCE_STILL_GLOW (1u << 30)
 struct xgpu_world_ao_instance
 {
 	float transform[3][4];
@@ -2460,14 +2667,14 @@ struct xgpu_stream_world_ao_instances
 
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_ring, 120);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_gpu_frames, 128);
-XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_frame_end, 12);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_frame_end, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_capabilities, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_gpus, 8 + 2 * XGPU_STREAM_GPUS_MOST * XGPU_STREAM_GPU_NAME);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_hdr, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_tone_map, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_panini, 56);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_window, 16 + 32 + 32 + XGPU_WORLD_AO_PROXIES_MAXIMUM * 48 + 32 +
-	XGPU_WORLD_AO_GRID_CELLS_MAXIMUM * 8);
+	XGPU_WORLD_AO_GRID_CELLS_MAXIMUM * 8 + XGPU_WORLD_AO_PROXIES_MAXIMUM * XGPU_WORLD_AO_LIGHTING_POINTS * 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_field, 40);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_prepass, 96 + 64 + 64 + 16 + 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_cascades, 40);
@@ -2492,6 +2699,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_mark_view, 72);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_mark_owner, 40);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_clear, 36);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_read_target, 28);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_read_thumbnail, 40);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_screenshot, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_sampler, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_texture_stage, 72);
@@ -2515,7 +2723,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_lights_halos, 192);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_rt_shadow_caster, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_rt_shadows, 160);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_rt_bounce, 16 + 48 * XGPU_STREAM_RT_BOUNCE_LIGHTS);
-XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_lt_light, 144);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_lt_light, 148);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_lt_lights, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_lt_inputs, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_dynamic_lights_world, 12);

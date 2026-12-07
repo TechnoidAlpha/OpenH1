@@ -19,11 +19,11 @@ changed and its frames drawn again by the replay in seconds, with numbers, witho
         picture (lossless PNG) in --out. --watch: again on each saved change of the GLSL or of --settings (VAR=value
         lines: the light pass's HALO_LT_* settings), until Ctrl-C. --repeat 2: unchanged code twice, compared
 
-    python3 tools/rt2_bench.py reference --moment a50_shields --build local/my-branch --region x,y,w,h [--plays 2000]
-        lt2's ground truth on the held frame (REFERENCE_ENV: lt/lt2_reference.comp's path-traced sample a play,
-        every light by its own ray, every bounce, no bake; accumulated), converged when the mean's error from 8
-        batches is under 1%, against the real-time frame: error = bias (the held real-time mean less it) + motion (as
-        recorded less held), and the held noise. (The old light pass's view, terms and triage went with it.)
+    python3 tools/rt2_bench.py reference --moment a50_shields --build local/my-branch [--frame N] [--plays N]
+        lt2's ground truth on the held frame: tools/lt2_reference.py on the recording this command finds (its
+        host, its build, the moment's frame), lt2 against its path-traced reference (lt/lt2_reference.comp, every
+        light by its own ray, every bounce, no bake; accumulated until converged, kept beside the recording); its
+        numbers and its lt2 | reference picture in --out. (The old light pass's view, terms and triage went with it.)
 
 What is drawn is the game's frame sequence as recorded: the camera, the objects and the lights moving as they did,
 the light pass's histories (the denoiser's, the radiance cache's, the reservoirs') made by the same frames as in the
@@ -111,7 +111,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
-import rt2_bench_cache  # noqa: E402
 import rt2_bench_copy  # noqa: E402
 import rt2_bench_hosts  # noqa: E402
 import rt2_bench_remake  # noqa: E402
@@ -122,7 +121,7 @@ import vulkan_lt_shaders  # noqa: E402
 REMOTE = "goat-rig/rt2-bench"  # (under the rig's $HOME)
 SIZE = rt2_clips.SIZE
 # (a moment recorded at 1080p instead: the close-up stills for the players)
-SIZES = {"a50_gravlift": "1920x1080"}
+SIZES = {"a50_gravlift": "1920x1080", "b40_ice": "1920x1080", "d20_covfloor": "1920x1080", "d40_water": "1920x1080"}
 SHOT_EVERY = 20
 VERIFY = f"verify-{os.getpid()}"  # (verify's folder in the recording's: its own, as recordings are shared)
 WINDOWS_BUILDS = "goat-rig/builds"  # (bosgame: the replays in the VM, under its home)
@@ -769,7 +768,7 @@ class Kernels:
     def compile(self):
         """the changed kernels compiled (in parallel): their names; a GLSL error raises CalledProcessError"""
         wanted = {}
-        for _, source, defines in vulkan_lt_shaders.KERNELS:
+        for _, source, defines in vulkan_lt_shaders.KERNELS + vulkan_lt_shaders.LT2_KERNELS:
             name = vulkan_lt_shaders.kernel_name(source, defines)
             key = self.key(source, defines)
             if self.keys.get(name) != key:
@@ -806,7 +805,7 @@ def edited_kernels(args):
     changed = kernels.compile()
     kept.write_text(json.dumps(kernels.keys))
     names = sorted(f"{vulkan_lt_shaders.kernel_name(source, defines)}.spv"
-                   for _, source, defines in vulkan_lt_shaders.KERNELS)
+                   for _, source, defines in vulkan_lt_shaders.KERNELS + vulkan_lt_shaders.LT2_KERNELS)
     digest = hashlib.sha256()
     for name in names:
         digest.update(name.encode() + b"\0" + (local / name).read_bytes())
@@ -1139,348 +1138,31 @@ def run(args):
         scratch.cleanup()
 
 
-# ---------- the results' cache: a replay's accumulated views and replies kept by everything they depend on
-
-# What a replay's result depends on, each part hashed on the rig (FINGERPRINT): the recording (moment.hrpl's
-# bytes: every record the game sent, the lights' tables and their inputs among them), the light pass's code (the
-# replay's binary: the backend's C and the kernels' SPIR-V built into it, with only the two parts that name the
-# build rather than its code blanked: the commit label HALO_REPLAY_BUILD and the linker's build id), any kernels or
-# light-list unit the settings point the replay to (HALO_LT_SHADER_DIR's files, HALO_LT_UNIT's), and the GPU and
-# its driver; then the settings and the request themselves (job_key). The replay draws the same frame bit for bit
-# for the same inputs (verify's DETERMINISM), so a result kept under that key is the result a replay would give.
-# CACHE_VERSION: what the bench asks of a result (its files' layout); raised when that changes.
-CACHE = "cache"  # (beside the recording: ~/goat-rig/rt2-bench/<name>/cache/<key>)
-CACHE_GB = float(os.environ.get("RT2_BENCH_CACHE_GB", "20"))  # (each rig's whole cache, oldest used dropped first)
-CACHE_FREE_GB = 60  # (never cached when the rig's disk would have less free)
-
-from rt2_bench_cache import CACHE_VERSION, FINGERPRINT_LIB, job_key  # noqa: E402,F401
-
-FINGERPRINT = FINGERPRINT_LIB + r"""
-job = json.loads(sys.argv[1])
-home = os.path.expanduser("~")
-tree = os.path.join(home, job["replay"]).split("/build/")[0]
-commits = subprocess.run(["git", "-C", tree, "rev-list", "--max-count=2000", "HEAD"], capture_output=True,
-                         text=True).stdout.split()
-gpu = subprocess.run("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || "
-                     "(pacman -Q mesa vulkan-radeon 2>/dev/null; grep -h PCI_ID /sys/class/drm/card*/device/uevent "
-                     "2>/dev/null | sort -u)", shell=True, capture_output=True, text=True).stdout.strip()
-print(json.dumps(fingerprint(job, home, commits, gpu + " / " + os.uname().release)))
-"""
-
-# the settings that point the replay to files: their contents are part of the key
-FILE_SETTINGS = ("HALO_LT_SHADER_DIR", "HALO_LT_UNIT")
-
-
-class Cache:
-    """the rig's kept results for one build's replay (lookups and saves by job_key); off with --no-cache"""
-
-    def __init__(self, args, folders, env_paths=()):
-        self.host = args.host
-        self.on = not getattr(args, "no_cache", False) and not rt2_clips.windows(args.host)
-        self.hits, self.misses = [], []
-        self.fingerprints = {}
-        if not self.on:
-            return
-        paths = {}
-        for setting in env_paths:
-            key, _, value = setting.partition("=")
-            if key in FILE_SETTINGS:
-                paths[key] = value
-        job = {"folders": list(folders), "replay": replay_path(args.host, args.build), "paths": paths}
-        started = time.monotonic()
-        found = json.loads(ssh(args.host, f"MSYS2_ARG_CONV_EXCL='*' python3 - {shlex.quote(json.dumps(job))} <<'PY'\n{FINGERPRINT}\nPY\n")
-                           .strip().splitlines()[-1])
-        self.seconds = time.monotonic() - started
-        for folder in folders:
-            self.fingerprints[folder] = {"version": CACHE_VERSION, "recording": found["recordings"][folder],
-                                         "code": found["code"], "files": found["files"], "gpu": found["gpu"]}
-
-    def key(self, folder, env, request):
-        # (the replay's whole environment, the HDR view included: a result shown another way is another result)
-        if not self.on:
-            return None  # (--no-cache: nothing looked up or kept, no fingerprints)
-        return job_key(self.fingerprints[folder], shown_env(env), request)
-
-    def place(self, folder, key):
-        return f"{folder}/{CACHE}/{key}"
-
-    def look(self, items):
-        """the kept entries of these (folder, key)s read in one go (each one's use time renewed)"""
-        if not self.on or not items:
-            return
-        script = "".join(f"e=~/{self.place(folder, key)}/entry.json; if [ -f $e ]; then touch $e; "
-                         f"echo \"{key} $(base64 -w0 $e)\"; fi\n" for folder, key in items)
-        self.known = getattr(self, "known", {})
-        for folder, key in items:
-            self.known.setdefault(key, None)
-        for line in ssh(self.host, script, check=False).splitlines():
-            key, _, data = line.partition(" ")
-            if data:
-                self.known[key] = json.loads(base64.b64decode(data))
-
-    def get(self, folder, key, kind):
-        """the kept result (the f32 file's rig path for "f32", else the reply), or None"""
-        if not self.on:
-            return None
-        if key not in getattr(self, "known", {}):
-            self.look([(folder, key)])
-        entry = self.known.get(key)
-        place = self.place(folder, key)
-        if not entry:
-            self.misses.append(key)
-            return None
-        self.hits.append(key)
-        return f"{service_home(self.host)}/{place}/{entry['f32']}" if kind == "f32" else entry["reply"]
-
-    def put(self, folder, key, save, reply, f32=None, inputs=None):
-        """a fresh result kept: the save folder (an f32 accumulation's) moved under the key, or the reply alone"""
-        if not self.on:
-            return f32
-        place = self.place(folder, key)
-        entry = {"key": key, "inputs": inputs, "reply": reply, "made": time.strftime("%Y-%m-%d %H:%M:%S")}
-        if f32:
-            entry["f32"] = os.path.basename(f32)
-        free = f"$(( $(df -Pk ~ | awk 'NR==2 {{print $4}}') / 1048576 ))"
-        script = (f"set -e; if [ {free} -lt {CACHE_FREE_GB + 1} ]; then echo full; exit 0; fi\n"
-                  f"mkdir -p ~/{folder}/{CACHE}; rm -rf ~/{place}.part ~/{place}\n" +
-                  (f"mv ~/{save} ~/{place}.part\n" if f32 else f"mkdir -p ~/{place}.part\n") +
-                  f"cat > ~/{place}.part/entry.json <<'EOF'\n{json.dumps(entry)}\nEOF\n"
-                  f"mv ~/{place}.part ~/{place}; echo kept")
-        if ssh(self.host, script).strip() != "kept":
-            say(f"rt2_bench: the rig has under {CACHE_FREE_GB} GB free: not cached")
-            return f32
-        return f"{service_home(self.host)}/{place}/{entry['f32']}" if f32 else None
-
-    def trim(self):
-        """the rig's whole cache (every recording's) kept under CACHE_GB, the least recently used dropped first"""
-        if not self.on or not self.misses:
-            return
-        script = (f"cd ~/{REMOTE} 2>/dev/null || exit 0\n"
-                  f"ls -d */{CACHE}/*/ 2>/dev/null | grep -v '\\.part/$' | while read d; do "
-                  "echo \"$(stat -c %Y \"$d/entry.json\" 2>/dev/null || echo 0) $(du -sk \"$d\" | cut -f1) $d\"; "
-                  f"done | sort -rn | awk -v cap={int(CACHE_GB * 1048576)} '{{t += $2; if (t > cap) print $3}}' | "
-                  "xargs -r rm -rf")
-        ssh(self.host, script, check=False)
-
-    def summary(self):
-        if not self.on:
-            return "the cache off"
-        return (f"cache: {len(self.hits)} kept, {len(self.misses)} drawn (the inputs hashed in "
-                f"{self.seconds:.1f} s)")
-
-
 # ---------- the ground truth: lt2 against its converged estimate
 
-# the reference: lt2's own (lt/lt2_reference.comp: a path-traced sample a play of lt2's light, every light by its own
-# ray, every bounce to the number given, no bake), the same held frame; tools/lt2_reference.py's
-REFERENCE_ENV = ["HALO_LT2_REFERENCE=8"]
-
-ANALYSE = r"""
-import json, sys, zlib, struct
-import numpy as np
-job = json.loads(sys.argv[1])
-# (the views are at the light pass's resolution, the recording's size or a fraction of it (a 4K play-test's at
-# 1920x1080): their size found from the first file, the recording's aspect kept; the regions, in the recording's
-# pixels, scaled to them)
-first = np.fromfile(next(iter(job["files"].values())), dtype=np.float32)
-pixels = first.size // 13
-scale = (pixels / float(job["width"] * job["height"])) ** 0.5
-W = int(round(job["width"] * scale))
-H = pixels // W
-def load(path):
-    a = np.fromfile(path, dtype=np.float32).reshape(H, W, 13)
-    return a
-def png(path, grey):
-    g = np.clip(grey, 0, 255).astype(np.uint8)
-    raw = b"".join(b"\x00" + bytes(row) for row in g)
-    def chunk(t, d):
-        c = struct.pack(">I", len(d)) + t + d
-        return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
-    open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 0, 0, 0, 0)) +
-                          chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
-images = {k: load(v) for k, v in job["files"].items()}
-boxes = [[0, 0, W, H]] + [[v * scale for v in box] for box in job["regions"]]
-out = {"regions": []}
-for box in boxes:
-    x, y, w, h = [int(v) for v in box]
-    r = {"box": box}
-    for k, a in images.items():
-        sub = a[y:y + h, x:x + w]
-        batches = np.nanmean(sub[:, :, 5:].reshape(-1, 8), axis=0)
-        good = batches[np.isfinite(batches)]
-        r[k] = {"mean": float(sub[:, :, 3].mean()), "rgb": [float(sub[:, :, c].mean()) for c in range(3)],
-                "noise": float(sub[:, :, 4].mean()),
-                "stderr": float(good.std(ddof=1) / np.sqrt(len(good))) if len(good) > 1 else None}
-    out["regions"].append(r)
-def tone(l, white):
-    return 255.0 * np.sqrt(np.clip(l / white, 0, 1))
-pics = job.get("pictures", {})
-for name, spec in pics.items():
-    kind = spec[0]
-    if kind == "light":
-        l = images[spec[1]][:, :, 3]
-        png(f"{job['dir']}/{name}.png", tone(l, spec[2]))
-    elif kind == "error":
-        a, b = images[spec[1]][:, :, 3], images[spec[2]][:, :, 3]
-        rel = (a - b) / np.maximum(b, spec[3])
-        png(f"{job['dir']}/{name}.png", 128.0 + 127.0 * np.clip(rel, -1, 1))
-print(json.dumps(out))
-"""
-
-
-PROBE = "HALO_LT2_VIEWS=1"  # (lt2's views: a setting no code reads, halo_replay's view_setting's)
-
-
-def accumulate(args, folder, env, request, save):
-    """one replay of its own: rt_view's accumulation of the views into the rig's save folder; the reply"""
-    home = service_home(args.host)
-    ssh(args.host, f"mkdir -p ~/{save}")
-    reply, kept = job_reply(args.host, args.build, folder, list(env) + [PROBE],
-                            {**request, "cmd": "rt_view", "save": f"{home}/{save}", "inline": True, "compress": True})
-    return {**reply, "kept": kept}
-
-
-def as_drawn(host, request, kept=None):
-    """the request as its replay plays it, which the cache keys: from the kept replay's checkpoint (kept_request),
-    or from the recording's start in a replay of its own"""
-    kept = kept_wanted(host, request) if kept is None else kept
-    return kept_request(request) if kept else request
-
-
-def analyse(args, files, regions, pictures, save, out):
-    """the saved views' numbers on the rig (whole picture first, then each region), their pictures copied to out"""
-    job = {"width": 1280, "height": 720, "files": files, "regions": regions, "pictures": pictures,
-           "dir": f"{service_home(args.host)}/{save}"}
-    # (the recording's size: its meta's, else the moments' own)
-    size = meta_of(args.host, f"{REMOTE}/{name_of(args)}").get("size", SIZE)
-    w, h = (int(v) for v in size.split("x"))
-    job["width"], job["height"] = w, h
-    # (MSYS2_ARG_CONV_EXCL: Git Bash in bosgame's VM hands the job to Windows' Python unconverted)
-    text = ssh(args.host, f"mkdir -p ~/{save} && MSYS2_ARG_CONV_EXCL='*' python3 - {shlex.quote(json.dumps(job))} "
-                          f"<<'PY'\n{ANALYSE}\nPY\n")
-    result = json.loads(text.strip().splitlines()[-1])
-    if pictures:
-        rt2_bench_hosts.fetch(args.host, save, [f"{name}.png" for name in pictures], out)
-    return result
-
-
-def linux_only(args):
-    """reference, terms and triage: their numbers worked out by numpy on the rig (bosgame's VM too: Python 3.12
-    and numpy there), their pictures copied back (rt2_bench_hosts.fetch: scp, or a tar stream through the VM's
-    hops)"""
-
-
-def regions_of(args):
-    linux_only(args)
-    regions = [[float(v) for v in r.split(",")] for r in args.region]
-    if any(len(r) != 4 for r in regions):
-        raise SystemExit("rt2_bench: --region x,y,w,h")
-    return regions
-
-
-def realtime_and_reference(args, folder, meta, save, cache=None):
-    """the game's light at the moment's frame (as recorded, exact), the same frame held (its noise and its mean), the
-    reference (lt2's, held, accumulated): their saved files and seconds"""
-    frame = args.frame if args.frame is not None else meta["frame"]
-    held = args.hold or 120
-    plays = args.plays
-    skip = args.skip
-    jobs = {
-        "realtime": ([*args.set], {"n": frame, "count": 1, "warm": -1, "last": 1, "accumulate": "lt2"}),
-        "held": ([*args.set], {"n": frame, "hold": held, "warm": -1, "last": held - 20, "accumulate": "lt2"}),
-        "reference": ([*args.set, *REFERENCE_ENV], {"n": frame, "hold": plays + skip, "warm": -1, "last": plays,
-                                                    "accumulate": "lt2"}),
-    }
-    files, seconds = {}, {}
-    cache = cache or Cache(args, [folder], args.set)
-    keys = {name: cache.key(folder, [*env, PROBE], as_drawn(args.host, request)) for name, (env, request) in jobs.items()}
-    cache.look([(folder, key) for key in keys.values()])
-    for name, key in keys.items():
-        path = cache.get(folder, key, "f32")
-        if path:
-            files[name] = path
-            seconds[name] = 0.0
-    wanted = {name: job for name, job in jobs.items() if name not in files}
-
-    def one(item):
-        name, (env, request) = item
-        started = time.monotonic()
-        reply = accumulate(args, folder, env, request, f"{save}/{name}")
-        if not reply.get("ok"):
-            raise SystemExit(f"rt2_bench: {name}: {reply.get('error')}")
-        view = reply["accumulated"][0]
-        drawn = as_drawn(args.host, request, reply["kept"])
-        key = keys[name] if drawn == as_drawn(args.host, request) else cache.key(folder, [*env, PROBE], drawn)
-        path = cache.put(folder, key, f"{save}/{name}", {k: v for k, v in reply.items() if k != "accumulated"},
-                         f32=view["f32"], inputs={"env": sorted([*env, PROBE]), "request": drawn})
-        return name, path, time.monotonic() - started
-
-    if wanted:
-        owner_check(args.host)
-    # (the kept replay answers one job at a time, each from its checkpoint: one after another; replays of their own
-    # (bosgame) three at once, goat-rig run --shared's limit; the longest first)
-    order = sorted(wanted.items(), key=lambda item: -item[1][1].get("hold", 1))
-    kept = any(kept_wanted(args.host, request) for _, request in wanted.values())
-    if kept:
-        # (here, one at a time: a refusal ends the command at once, no job after it started)
-        for item in order:
-            name, path, took = one(item)
-            files[name] = path
-            seconds[name] = took
-            say(f"rt2_bench: {name} in {took:.0f} s")
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            for name, path, took in pool.map(one, order):
-                files[name] = path
-                seconds[name] = took
-    cache.trim()
-    return files, seconds, frame
-
-
-def number(value, digits=4):
-    return "-" if value is None else f"{value:.{digits}g}"
-
-
 def reference(args):
-    folder = f"{REMOTE}/{name_of(args)}"
-    meta = meta_of(args.host, folder)
-    save = f"goat-rig/rt2-bench-views/{name_of(args)}-{os.getpid()}"
-    out = Path(args.out).expanduser()
-    regions = regions_of(args)
-    started = time.monotonic()
-    try:
-        cache = Cache(args, [folder], args.set)
-        files, seconds, frame = realtime_and_reference(args, folder, meta, save, cache=cache)
-        white = args.scale or 0.05
-        pictures = {"reference": ["light", "reference", white], "realtime": ["light", "realtime", white],
-                    "error": ["error", "realtime", "reference", white * 0.02],
-                    "bias": ["error", "held", "reference", white * 0.02]}
-        result = analyse(args, files, regions, pictures, save, out)
-    finally:
-        ssh(args.host, f"rm -rf ~/{save}", check=False)
-    say(f"rt2_bench: reference at frame {frame}: {args.plays} plays (after {args.skip}) with "
-        f"{' '.join(REFERENCE_ENV)} (lt2's reference, its sample accumulated); total "
-        f"{time.monotonic() - started:.0f} s ({', '.join(f'{k} {v:.0f} s' for k, v in seconds.items())}; "
-        f"{cache.summary()}; {denoiser_said(args.host, [folder])})")
-    for name in pictures:
-        say(f"    {name}: {out / (name + '.png')}")
-    for i, r in enumerate(result["regions"]):
-        say(reference_line(r, "whole picture" if i == 0 else f"region {i} {','.join(f'{v:g}' for v in r['box'])}"))
-    if args.json:
-        (out / "reference.json").write_text(json.dumps({"frame": frame, "seconds": seconds, **result}, indent=1))
-    return 0
-
-
-def reference_line(r, label):
-    ref, rt, held = r["reference"], r["realtime"], r["held"]
-    base = ref["mean"] or 1e-12
-    converged = ref["stderr"] is not None and ref["stderr"] <= 0.01 * base
-    return (f"{label}:\n    reference {number(ref['mean'])} +- {number(ref['stderr'], 2)} "
-            f"({'converged' if converged else 'NOT converged'}: the mean's error from 8 batches, <= 1% wanted)\n"
-            f"    realtime {number(rt['mean'])}: error {(rt['mean'] / base - 1) * 100:+.1f}% = bias "
-            f"{(held['mean'] / base - 1) * 100:+.1f}% (the held frame's mean against the reference) + motion "
-            f"{(rt['mean'] - held['mean']) / base * 100:+.1f}% (as recorded against held); noise "
-            f"{held['noise'] / base * 100:.1f}% (each pixel's deviation over the held plays)")
+    """lt2's ground truth on the recording this command chose (its host, its build, its moment's frame):
+    tools/lt2_reference.py, the one implementation (lt2's bake from the rig's cache, its reflections, the reference
+    kept beside the recording until its kernel changes), handed the recording and the settings"""
+    import lt2_reference
+    if rt2_clips.windows(args.host):
+        raise SystemExit("rt2_bench: reference runs on a Linux rig (omarchy or the 5900x): --host 5900x")
+    meta = meta_of(args.host, f"{REMOTE}/{name_of(args)}")
+    frame = args.frame if args.frame is not None else meta["frame"]
+    if args.region:
+        say("rt2_bench: reference: --region is not used: lt2_reference.py reports the structure, the sunlit, half "
+            "shaded and shaded pixels, the weapon, the reflections and the whole picture")
+    owner_check(args.host)
+    argv = ["--host", args.host, "--build", args.build, "--name", name_of(args), "--frame", str(frame),
+            "--out", str(Path(args.out).expanduser())]
+    if args.plays is not None:
+        argv += ["--plays", str(args.plays)]
+    if args.no_cache:
+        argv.append("--fresh")
+    for setting in args.set:
+        argv += ["--set", setting]
+    say(f"rt2_bench: reference: tools/lt2_reference.py {' '.join(shlex.quote(a) for a in argv)}")
+    return lt2_reference.main(argv)
 
 
 def remake_missing(args, missing):
@@ -1559,9 +1241,9 @@ def main():
     parser.add_argument("--watch", action="store_true", help="run: again on each saved change, until Ctrl-C")
     parser.add_argument("--repeat", type=int, default=1, help="run: unchanged code drawn this many times, compared")
     parser.add_argument("--json", action="store_true", help="run: each version's numbers into OUT/versions.jsonl")
-    parser.add_argument("--plays", type=int, default=2000, help="reference/triage: the reference's plays accumulated")
-    parser.add_argument("--skip", type=int, default=200,
-                        help="reference: the held plays first left out (the bounce's own history filling)")
+    parser.add_argument("--plays", type=int, default=None,
+                        help="reference: the reference's most plays (lt2_reference.py's default: it stops once "
+                             "converged)")
     parser.add_argument("--scale", type=float, default=0, help="view: white's value (0: the 99th percentile)")
     parser.add_argument("--full", action="store_true",
                         help="run/verify/view: a play-test recording at its own size (4K), for final looks and "
@@ -1576,9 +1258,8 @@ def main():
                              "lt_lights_build.c (compiled on the rig; run --watch: again on each saved change), or "
                              "the build's own (--unit built); a recording made by a build with the inputs")
     parser.add_argument("--no-cache", action="store_true",
-                        help="reference/terms/triage: every result drawn again, none kept (the cache: ~/goat-rig/"
-                             "rt2-bench/<name>/cache, keyed by the recording, the replay's code, the kernels, the "
-                             "GPU, the settings and the request)")
+                        help="reference: the reference computed again, not read from the one kept beside the "
+                             "recording (lt2_reference.py --fresh)")
     args = parser.parse_args()
     if args.what == "copy":
         if not args.to:
@@ -1586,6 +1267,8 @@ def main():
         return rt2_bench_copy.main(args)
     if not args.moment or not args.build:
         parser.error(f"{args.what}: --moment and --build are required")
+    # (a short sha as its whole one: goat-rig's tree for the commit, sha-<10 hex>, whatever length was typed)
+    args.build = rt2_bench_hosts.whole_sha(args.build)
     shown =[e for e in args.set if e.startswith(HDR_SHOWN + "=") and e != HDR_SHOWN_FAITHFUL]
     if shown and args.what != "record" and not rt2_bench_hosts.let_through(args, f"{shown[0]} (not Faithful)"):
         raise SystemExit(f"rt2_bench: REFUSED: {shown[0]}: a classic answer key is shown Faithful (#1530); "

@@ -28,6 +28,8 @@ listed, pinned and asked for as a map starts.
 
 /* (the frame's pixels read back: port/linux/src/d3d8_device.c) */
 unsigned char *d3d8_back_buffer_read(unsigned long *width, unsigned long *height);
+BOOL d3d8_back_buffer_thumbnail(unsigned char *rgb, unsigned long width, unsigned long height, unsigned long samples,
+	volatile unsigned int *done);
 /* (the build's words: port/linux/src/updater.c) */
 void updater_build_text(char *text, size_t size);
 /* (players.c) */
@@ -80,6 +82,12 @@ static struct
 	short shot_frames;
 	char shot_base[CHECKPOINT_BASE_LENGTH];
 	struct checkpoint_label shot_label;
+	/* the screenshot begun on the host's thread (d3d8_back_buffer_thumbnail)
+	and not taken yet: its pixels and done the host's till done is not 0;
+	stale where a checkpoint or a map came since (its picture not theirs);
+	sync where the host has no such thread (the frame read whole then) */
+	boolean shot_pending, shot_stale, shot_sync;
+	volatile unsigned int shot_done;
 	/* CONTINUE FROM...'s choice, for the next game of its map */
 	char request_base[CHECKPOINT_BASE_LENGTH];
 	char request_map[64];
@@ -637,6 +645,8 @@ void checkpoint_history_saved(
 	snprintf(checkpoint_history.shot_base, sizeof(checkpoint_history.shot_base), "%s", base);
 	checkpoint_history.shot_wanted = TRUE;
 	checkpoint_history.shot_frames = 0;
+	if (checkpoint_history.shot_pending)
+		checkpoint_history.shot_stale = TRUE;
 	checkpoint_history_prune(map_name);
 }
 
@@ -691,6 +701,23 @@ static void checkpoint_shot_sample(
 	}
 }
 
+/* the screenshot written into the label it was asked for (the label still
+there: not let go by a checkpoint since) */
+static void checkpoint_shot_write(
+	unsigned char const *shot)
+{
+	char path[CHECKPOINT_BASE_LENGTH + 16];
+
+	checkpoint_history.shot_label.shot_width = CHECKPOINT_SHOT_WIDTH;
+	checkpoint_history.shot_label.shot_height = CHECKPOINT_SHOT_HEIGHT;
+	if (checkpoint_file_name(path, sizeof(path), checkpoint_history.shot_base, "label") &&
+		checkpoint_file_size(path) != NONE &&
+		!checkpoint_label_write(checkpoint_history.shot_base, &checkpoint_history.shot_label, shot))
+	{
+		error(_error_silent, "checkpoints: the screenshot of %s could not be written", checkpoint_history.shot_base);
+	}
+}
+
 void checkpoint_history_frame_drawn(
 	void)
 {
@@ -698,12 +725,46 @@ void checkpoint_history_frame_drawn(
 	unsigned long width = 0, height = 0;
 	unsigned char *bgra;
 
+	/* (the picture begun on the host's thread: taken once it is done, its
+	pixels the host's till then) */
+	if (checkpoint_history.shot_pending)
+	{
+		unsigned int done = __atomic_load_n(&checkpoint_history.shot_done, __ATOMIC_ACQUIRE);
+
+		if (!done)
+			return;
+		checkpoint_history.shot_pending = FALSE;
+		if (!checkpoint_history.shot_stale)
+		{
+			if (done == 1)
+			{
+				checkpoint_shot_write(shot);
+				return;
+			}
+			/* (none made: the frame read whole, this frame's) */
+			checkpoint_history.shot_sync = TRUE;
+			checkpoint_history.shot_wanted = TRUE;
+		}
+		checkpoint_history.shot_stale = FALSE;
+	}
 	if (!checkpoint_history.shot_wanted)
 		return;
 	/* (the frame after the checkpoint's: the one the save was made in may
 	be half the menus' fade, half the game) */
 	if (++checkpoint_history.shot_frames < 2)
 		return;
+	/* (the picture sampled from the frame on the host's thread as the
+	GPU finishes it, not the frame read whole and tone mapped on the render
+	thread while the game waited: a 4K display.hdr frame's 55 ms stall at
+	each checkpoint) */
+	if (!checkpoint_history.shot_sync && d3d8_back_buffer_thumbnail(shot, CHECKPOINT_SHOT_WIDTH,
+		CHECKPOINT_SHOT_HEIGHT, CHECKPOINT_SHOT_SAMPLES, &checkpoint_history.shot_done))
+	{
+		checkpoint_history.shot_wanted = FALSE;
+		checkpoint_history.shot_pending = TRUE;
+		checkpoint_history.shot_stale = FALSE;
+		return;
+	}
 	bgra = d3d8_back_buffer_read(&width, &height);
 	if (!bgra || width < 16 || height < 16)
 	{
@@ -715,19 +776,7 @@ void checkpoint_history_frame_drawn(
 	checkpoint_history.shot_wanted = FALSE;
 	checkpoint_shot_sample(bgra, width, height, shot);
 	checkpoint_platform_free(bgra);
-	checkpoint_history.shot_label.shot_width = CHECKPOINT_SHOT_WIDTH;
-	checkpoint_history.shot_label.shot_height = CHECKPOINT_SHOT_HEIGHT;
-	/* (the label still there: not let go by a checkpoint since) */
-	{
-		char path[CHECKPOINT_BASE_LENGTH + 16];
-
-		if (checkpoint_file_name(path, sizeof(path), checkpoint_history.shot_base, "label") &&
-			checkpoint_file_size(path) != NONE &&
-			!checkpoint_label_write(checkpoint_history.shot_base, &checkpoint_history.shot_label, shot))
-		{
-			error(_error_silent, "checkpoints: the screenshot of %s could not be written", checkpoint_history.shot_base);
-		}
-	}
+	checkpoint_shot_write(shot);
 }
 
 /* ---------- the chapter titles */
@@ -738,6 +787,8 @@ void checkpoint_history_new_map(
 	checkpoint_history.title_index = NONE;
 	checkpoint_history.checkpoint_title_index = NONE;
 	checkpoint_history.shot_wanted = FALSE;
+	if (checkpoint_history.shot_pending)
+		checkpoint_history.shot_stale = TRUE;
 }
 
 void checkpoint_history_checkpoint_saved(
@@ -963,6 +1014,8 @@ void checkpoint_history_solo_players(
 #undef malloc
 #undef realloc
 #undef free
+#undef calloc
+#undef strdup
 
 static void *checkpoint_platform_malloc(
 	size_t size)

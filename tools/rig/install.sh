@@ -21,6 +21,12 @@ case $host in
   *) target=$host ;;
 esac
 root=$(cd "$(dirname "$0")/../.." && pwd)
+# the rig's GPU pin (~/goat-rig/gpu: HALO_GPU for every game and replay there, a part of the GPU's name): omarchy's
+# integrated Radeon 8060S, never its RTX 3090 eGPU (its own work's: a model server, and bosgame's passthrough card)
+case $host in
+  omarchy) gpu=8060S ;;
+  *) gpu= ;;
+esac
 
 # ccache 4.14.2's static Linux build (GitHub release, 2026-10-18) and its published SHA-256
 ccache_version=4.14.2
@@ -31,9 +37,9 @@ xwin_version=0.10.0
 xwin_sha256=d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88
 
 # (to bash on its input: the 5900X's login shell is fish)
-ssh "$target" bash -s -- "$ccache_version" "$ccache_sha256" "$windows" "$xwin_version" "$xwin_sha256" <<'REMOTE'
+ssh "$target" bash -s -- "$ccache_version" "$ccache_sha256" "$windows" "$xwin_version" "$xwin_sha256" "$gpu" <<'REMOTE'
 set -euo pipefail
-version=$1; sha=$2; windows=$3; xwin_version=$4; xwin_sha=$5
+version=$1; sha=$2; windows=$3; xwin_version=$4; xwin_sha=$5; gpu=${6:-}
 rig=$HOME/goat-rig
 mkdir -p "$rig"/{bin,kit/tools/rig,builds,runs,locks,ccache,tmp}
 
@@ -78,6 +84,8 @@ fi
 # maps, the GPU lock shared with the older scripts
 [ -e "$rig/maps" ] || ln -s "$HOME/halo-x86-maps/maps" "$rig/maps"
 [ -e "$rig/locks/gpu.lock" ] || touch "$rig/locks/gpu.lock"
+# the GPU pin
+if [ -n "$gpu" ]; then echo "$gpu" > "$rig/gpu"; else rm -f "$rig/gpu"; fi
 
 # the Windows cross build's MSVC toolchain and SDK (configure.py --windows-cross wants versioned Include and Lib
 # folders: --use-winsysroot-style; and Lib/<version>/<um|ucrt>/x64, where xwin names them x86_64: linked)

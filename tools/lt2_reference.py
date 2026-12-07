@@ -236,7 +236,7 @@ def bake_held(args, folder):
     return float(out[-1]) if out else 0.0
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="5900x", help="the rig holding the recording")
     parser.add_argument("--build", required=True, help="a ref or commit (pinned to its commit; its replay built)")
@@ -259,7 +259,7 @@ def main():
     parser.add_argument("--reference-set", action="append", default=[],
                         help="VAR=value for the reference's alone (HALO_LT_SHADER_DIR: a kernel try of it, say)")
     parser.add_argument("--out", default="build/lt2_reference")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     clock = Clock()
     args.commit = pin(args.build)
     replay = build(args)

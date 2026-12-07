@@ -125,5 +125,9 @@ frame before; with display.temporal_aa "fsr", the view upscaled (the window,
 0 to 3, and its camera's near and far planes and vertical field of view) */
 void halo_motion_resolve(short x0, short y0, short x1, short y1, float const reproject[4][4], int history,
 	int window, float const camera[3]);
+/* ... and the view, upscaled and tone mapped, drawn whole (its lens flares
+over it: source/render/render.c), before the HUD: display.frame_generation's
+frame before its HUD */
+void halo_motion_view_drawn(void);
 
 #endif

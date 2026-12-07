@@ -1152,9 +1152,10 @@ void xgpu_backend_motion(int phase, xgpu_target target, const struct xgpu_motion
 	if (!stream.open)
 		return;
 	record_body = record(XGPU_STREAM_MOTION, sizeof(*record_body));
-	record_body->phase = (uint32_t)phase;
+	/* (the view whole: a record of phase NONE, marked) */
+	record_body->phase = (uint32_t)(phase == XGPU_MOTION_VIEW_DRAWN ? XGPU_MOTION_NONE : phase);
 	record_body->target = (uint32_t)target;
-	record_body->pad = 0;
+	record_body->pad = phase == XGPU_MOTION_VIEW_DRAWN ? XGPU_MOTION_NONE_VIEW_DRAWN : 0;
 	if (pass)
 	{
 		record_body->pass = *pass;
@@ -1747,6 +1748,28 @@ unsigned short *xgpu_backend_read_target_halves(xgpu_target target)
 		return NULL;
 	}
 	return (unsigned short *)pixels;
+}
+
+BOOL xgpu_backend_read_thumbnail(xgpu_target target, unsigned char *rgb, unsigned long width, unsigned long height,
+	unsigned long samples, volatile unsigned int *done)
+{
+	struct xgpu_stream_read_thumbnail *record_body;
+
+	if (!stream.open || target >= TARGET_MAXIMUM || !stream.targets[target].width || !rgb || !done || !width ||
+		!height || !samples)
+		return FALSE;
+	*done = 0;
+	record_body = record(XGPU_STREAM_READ_THUMBNAIL, sizeof(*record_body));
+	record_body->target = target;
+	record_body->source_width = stream.targets[target].width;
+	record_body->source_height = stream.targets[target].height;
+	record_body->width = (uint32_t)width;
+	record_body->height = (uint32_t)height;
+	record_body->samples = (uint32_t)samples;
+	record_body->pixels = STREAM_ADDRESS(rgb);
+	record_body->size = (uint32_t)(width * height * 3);
+	record_body->done = STREAM_ADDRESS(done);
+	return TRUE;
 }
 
 BOOL xgpu_backend_screenshot(xgpu_target target, const char *directory, char *name, unsigned long name_size)
@@ -2915,16 +2938,19 @@ int xgpu_backend_frame_step_wait(void)
 void xgpu_backend_frame_end(void)
 {
 	struct xgpu_stream_frame_end *record_body;
-	uint64_t input = 0;
+	uint64_t input = 0, clock = 0;
 
 	if (!stream.open)
 		return;
 #ifndef XGPU_STREAM_TEST
 	input = d3d_frame_input_time();
+	clock = (uint64_t)main_frames_clock_microseconds() + 1u;
 #endif
 	record_body = record(XGPU_STREAM_FRAME_END, sizeof(*record_body));
 	record_body->input_low = (uint32_t)input;
 	record_body->input_high = (uint32_t)(input >> 32);
+	record_body->clock_low = (uint32_t)clock;
+	record_body->clock_high = (uint32_t)(clock >> 32);
 #ifndef XGPU_STREAM_TEST
 	/* (from here to the frame cap's sleep's end the game's thread waits for
 	the host and the display and touches nothing of the game: a host of a
@@ -3189,7 +3215,17 @@ void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned 
 	record_body->lights = bytes ? carry_one(&place, lights, bytes) : 0;
 }
 
-void xgpu_backend_fog(const float values[5][4])
+void xgpu_backend_lt_level_started(BOOL started)
+{
+	struct xgpu_stream_value *record_body;
+
+	if (!stream.open)
+		return;
+	record_body = record(XGPU_STREAM_LT_LEVEL_STARTED, sizeof(*record_body));
+	record_body->value = started ? 1u : 0u;
+}
+
+void xgpu_backend_fog(const float values[5][4], float lit)
 {
 	struct xgpu_stream_fog *record_body;
 
@@ -3197,6 +3233,7 @@ void xgpu_backend_fog(const float values[5][4])
 		return;
 	record_body = record(XGPU_STREAM_FOG, sizeof(*record_body));
 	memset(record_body->pad, 0, sizeof(record_body->pad));
+	record_body->classic = lit < 0.0f ? 1.0f : lit > 1.0f ? 0.0f : 1.0f - lit;
 	memcpy(record_body->plane, values[0], sizeof(record_body->plane));
 	memcpy(record_body->atmospheric, values[1], sizeof(record_body->atmospheric));
 	memcpy(record_body->planar, values[2], sizeof(record_body->planar));
@@ -3364,6 +3401,28 @@ void xgpu_backend_loading(int active)
 	would stop loading presentation while the game builds that picture. */
 	if (active != 2)
 		synchronous();
+}
+
+int xgpu_backend_lt2_bake_hold(int screen, float *progress, unsigned long *seconds_left)
+{
+	struct xgpu_stream_reply_record *record_body;
+	uint32_t hold;
+
+	*progress = 0.0f;
+	*seconds_left = 0;
+	if (!stream.open)
+		return 0;
+	record_body = record(screen ? XGPU_STREAM_BAKE_HOLD : XGPU_STREAM_BAKE_ASK, sizeof(*record_body));
+	record_body->reply = STREAM_ADDRESS(&stream.replies->value);
+	stream.replies->value = 0;
+	synchronous();
+	hold = stream.replies->value;
+	if (!(hold & XGPU_STREAM_BAKE_HOLD_HELD))
+		return 0;
+	*progress = (float)(hold & 0x3ffu) / 1000.0f;
+	*seconds_left = (unsigned long)((hold >> XGPU_STREAM_BAKE_HOLD_SECONDS_SHIFT) & 0xffffu);
+	return XGPU_BAKE_WAIT | (hold & XGPU_STREAM_BAKE_HOLD_WHOLE ? XGPU_BAKE_WHOLE : 0) |
+		(hold & XGPU_STREAM_BAKE_HOLD_FRESH ? XGPU_BAKE_FRESH : 0);
 }
 
 int xgpu_backend_loading_owned(void)

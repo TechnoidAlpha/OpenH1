@@ -45,6 +45,25 @@ int main(int argc, char **argv)
 		CHECK(!passed('A', 0) && !passed(0x0D, 0) && !passed(0x25, 0) && !passed(0x20, 0) && !passed(0x1B, 0),
 			"a key of the controller's is passed");
 	}
+	CASE("x-key")
+	{
+		unsigned char k[128];
+
+		memset(k, 0, sizeof(k));
+		k[SDL_SCANCODE_E] = 1;
+		CHECK(keyboard_x_pressed(k, FALSE, FALSE), "E is not X off a screen of the keyboard's own keys");
+		CHECK(!keyboard_x_pressed(k, FALSE, TRUE), "E is X on a screen of the keyboard's own keys, as well as RB");
+		CHECK(!keyboard_x_pressed(k, TRUE, FALSE), "E is X in a server browser");
+		k[SDL_SCANCODE_E] = 0;
+		k[SDL_SCANCODE_TAB] = 1;
+		CHECK(keyboard_x_pressed(k, TRUE, FALSE), "Tab is not X in a server browser");
+		CHECK(!keyboard_x_pressed(k, TRUE, TRUE) && !keyboard_x_pressed(k, FALSE, FALSE),
+			"Tab is X on a screen of the keyboard's own keys, or off a browser");
+		k[SDL_SCANCODE_TAB] = 0;
+		k[SDL_SCANCODE_DELETE] = 1;
+		CHECK(keyboard_x_pressed(k, FALSE, TRUE) && keyboard_x_pressed(k, FALSE, FALSE) && keyboard_x_pressed(k, TRUE, TRUE),
+			"Delete is not X everywhere");
+	}
 	CASE("names")
 	{
 		CHECK(tall_nav_key(_key_tab) == MENU_NAV_KEY_TAB && tall_nav_key(_key_page_up) == MENU_NAV_KEY_PAGE_UP &&

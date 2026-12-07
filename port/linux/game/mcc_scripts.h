@@ -13,6 +13,9 @@ struct mcc_runtime;
 #define MCC_HS_EXECUTING_THREAD 0x7005
 #define MCC_HS_KILL_THREAD 0x7006
 #define MCC_HS_AI_DESELECT 0x7007
+/* The map-local global breadcrumbs_navpoints_enabled_override becomes: that
+ * name is longer than a global's 31 characters (mcc_scripts_prepare). */
+#define MCC_BREADCRUMBS_OVERRIDE_GLOBAL "__mcc_breadcrumb"
 /* Implemented beside the interpreter's private thread and stack types. */
 void mcc_executing_thread_evaluate(short function, long thread, boolean initialize);
 void mcc_kill_thread_evaluate(short function, long thread, boolean initialize);

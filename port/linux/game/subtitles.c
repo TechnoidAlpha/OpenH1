@@ -15,8 +15,10 @@ starts with (sound_manager.c's sound_new_impulse: the scripted lines, the
 cutscenes' among them, and the AI's conversations); a line shows for its
 sound's length and half a second more, by the game's time (so a pause holds
 it), a newer line in its place. MCC names no speaker; the tag's name mostly
-does (a10_010_cryotech, x10_04_cortana), and a name it ends in is shown
-above the line.
+does (a10_010_cryotech, x30's cor_01), and the speaker it names is shown
+above the line: by its last word, else its first, the word as it is (sarge2,
+another sergeant) before its number is dropped (sarge, Johnson), a level's
+own where one is (subtitles_speakers).
 
 It is drawn once over the whole screen, centred near its bottom: in a
 cutscene in the letterbox's lower bar, else above the bottom edge and
@@ -89,29 +91,41 @@ static struct
 	long wrapped_font;
 } subtitles;
 
-/* the tags' speakers: the name the tag's name ends in (its digits and a
-letter after them dropped: cor04b) */
+/* the tags' speakers, by a word of the tag's name (subtitles_speaker); an
+entry with a level is the speaker only in that level's folder
+(sound\dialog\b40\), and comes before the word's entry for every level */
 static struct
 {
+	char const *level;
 	char const *ending;
 	wchar_t const *speaker;
 } const subtitles_speakers[] =
 {
-	{ "cortana", L"CORTANA" }, { "cor", L"CORTANA" },
-	{ "captkeyes", L"CAPTAIN KEYES" }, { "keyes", L"CAPTAIN KEYES" }, { "key", L"CAPTAIN KEYES" },
-	{ "sarge", L"SERGEANT JOHNSON" }, { "sgt", L"SERGEANT JOHNSON" },
-	{ "chief", L"MASTER CHIEF" }, { "player", L"MASTER CHIEF" }, { "self", L"MASTER CHIEF" },
-	{ "monitor", L"343 GUILTY SPARK" },
-	{ "pilot", L"PILOT" }, { "captpilot", L"PILOT" }, { "lifeboatpilot", L"PILOT" },
-	{ "bisenti", L"BISENTI" }, { "bis", L"BISENTI" },
-	{ "fitzgerald", L"FITZGERALD" },
-	{ "mendoza", L"MENDOZA" }, { "men", L"MENDOZA" },
-	{ "jen", L"JENKINS" },
-	{ "cryotech", L"CRYO TECHNICIAN" }, { "tec", L"CRYO TECHNICIAN" },
-	{ "cryoassist", L"CRYO ASSISTANT" }, { "ass", L"CRYO ASSISTANT" },
-	{ "aussie", L"MARINE" }, { "crazymarine", L"MARINE" }, { "marine", L"MARINE" }, { "marines", L"MARINE" },
-	{ "mar", L"MARINE" },
-	{ "crewman", L"CREWMAN" }, { "flightofficer", L"FLIGHT OFFICER" },
+	/* (#1771: two sergeants' voices. sarge is Johnson's (a30, a50, and the
+	cutscenes' sgt); sarge2 (b30's beach assault, MCC's a30 too) is not:
+	the games' credits name him only "Marine Sergeant", so that. b40's
+	sergeant, Fire Team Zulu's, is named by no one, and either sergeant's
+	model may play him) */
+	{ "b40", "sarge", L"SERGEANT" },
+	/* (the Monitor's own lines: player dead1) */
+	{ "monitor", "player", L"343 GUILTY SPARK" },
+	{ NULL, "sarge2", L"MARINE SERGEANT" },
+	{ NULL, "cortana", L"CORTANA" }, { NULL, "cor", L"CORTANA" },
+	{ NULL, "che", L"MASTER CHIEF" }, { NULL, "mon", L"343 GUILTY SPARK" }, { NULL, "lif", L"PILOT" },
+	{ NULL, "captkeyes", L"CAPTAIN KEYES" }, { NULL, "keyes", L"CAPTAIN KEYES" }, { NULL, "key", L"CAPTAIN KEYES" },
+	{ NULL, "sarge", L"SERGEANT JOHNSON" }, { NULL, "sgt", L"SERGEANT JOHNSON" },
+	{ NULL, "chief", L"MASTER CHIEF" }, { NULL, "player", L"MASTER CHIEF" }, { NULL, "self", L"MASTER CHIEF" },
+	{ NULL, "monitor", L"343 GUILTY SPARK" },
+	{ NULL, "pilot", L"PILOT" }, { NULL, "captpilot", L"PILOT" }, { NULL, "lifeboatpilot", L"PILOT" },
+	{ NULL, "bisenti", L"BISENTI" }, { NULL, "bis", L"BISENTI" },
+	{ NULL, "fitzgerald", L"FITZGERALD" },
+	{ NULL, "mendoza", L"MENDOZA" }, { NULL, "men", L"MENDOZA" },
+	{ NULL, "jen", L"JENKINS" },
+	{ NULL, "cryotech", L"CRYO TECHNICIAN" }, { NULL, "tec", L"CRYO TECHNICIAN" },
+	{ NULL, "cryoassist", L"CRYO ASSISTANT" }, { NULL, "ass", L"CRYO ASSISTANT" },
+	{ NULL, "aussie", L"MARINE" }, { NULL, "crazymarine", L"MARINE" }, { NULL, "marine", L"MARINE" },
+	{ NULL, "marines", L"MARINE" }, { NULL, "mar", L"MARINE" },
+	{ NULL, "crewman", L"CREWMAN" }, { NULL, "flightofficer", L"FLIGHT OFFICER" },
 };
 
 /* ---------- private code */
@@ -252,32 +266,82 @@ static boolean subtitles_words(unsigned short const *line, struct font_header *f
 	return TRUE;
 }
 
-/* the speaker the tag's name ends in, if it names one */
-static wchar_t const *subtitles_speaker(char const *tag_path)
+/* the speaker of a word in a level's folder (NULL for one with no folder),
+if the table names one */
+static wchar_t const *subtitles_speaker_entry(char const *level, char const *word)
 {
-	char const *name = strrchr(tag_path, '\\');
-	char const *ending;
-	char word[24];
-	short length, index;
+	short index;
 
-	name = name ? name + 1 : tag_path;
-	ending = strrchr(name, '_');
-	ending = ending ? ending + 1 : name;
-	for (length = 0; ending[length] && length < (short)sizeof(word) - 1; length++)
-		word[length] = (char)(ending[length] >= 'A' && ending[length] <= 'Z' ? ending[length] + 32 : ending[length]);
+	for (index = 0; index < (short)NUMBEROF(subtitles_speakers); index++)
+	{
+		if (strcmp(word, subtitles_speakers[index].ending))
+			continue;
+		if (!subtitles_speakers[index].level ||
+			(level && !strcmp(level, subtitles_speakers[index].level)))
+		{
+			return subtitles_speakers[index].speaker;
+		}
+	}
+	return NULL;
+}
+
+/* the speaker a word of the tag's name names (to its end, a space or an
+underscore): the word as it is (sarge2 is not sarge), else with its digits
+and a letter after them dropped (cor04b, crewman2); number TRUE for a word
+that was no more than those (01, 03b) */
+static wchar_t const *subtitles_speaker_word(char const *level, char const *text, boolean *number)
+{
+	char word[24];
+	wchar_t const *speaker;
+	short length;
+
+	for (length = 0; text[length] && text[length] != ' ' && text[length] != '_' && length < (short)sizeof(word) - 1;
+		length++)
+	{
+		word[length] = (char)(text[length] >= 'A' && text[length] <= 'Z' ? text[length] + 32 : text[length]);
+	}
 	word[length] = 0;
-	/* (cor04b, sgt05: its digits and a letter after them dropped) */
+	*number = FALSE;
+	if ((speaker = subtitles_speaker_entry(level, word)) != NULL)
+		return speaker;
 	if (length && word[length - 1] >= 'a' && word[length - 1] <= 'z' && length > 1 &&
 		word[length - 2] >= '0' && word[length - 2] <= '9')
 		word[--length] = 0;
 	while (length && word[length - 1] >= '0' && word[length - 1] <= '9')
 		word[--length] = 0;
-	for (index = 0; index < (short)NUMBEROF(subtitles_speakers); index++)
+	*number = length == 0;
+	return length ? subtitles_speaker_entry(level, word) : NULL;
+}
+
+/* the speaker the tag's name names, if it names one: its last word
+(a10_010_cryotech, monitor humming, b30_350_pilot 2), or its first where the
+last is a number (the cutscenes' cor_01, sgt_easter_01) */
+static wchar_t const *subtitles_speaker(char const *tag_path)
+{
+	char const *name = strrchr(tag_path, '\\');
+	char const *ending;
+	char level[16];
+	wchar_t const *speaker;
+	boolean number;
+	short length;
+
+	name = name ? name + 1 : tag_path;
+	/* (the level's folder, sound\dialog\<level>\<name>, lower case) */
+	level[0] = 0;
+	if (name - tag_path > 13)
 	{
-		if (!strcmp(word, subtitles_speakers[index].ending))
-			return subtitles_speakers[index].speaker;
+		char const *folder = tag_path + 13;
+
+		for (length = 0; folder + length < name - 1 && length < (short)sizeof(level) - 1; length++)
+			level[length] = (char)(folder[length] >= 'A' && folder[length] <= 'Z' ? folder[length] + 32 : folder[length]);
+		level[folder + length == name - 1 ? length : 0] = 0;
 	}
-	return NULL;
+	ending = strrchr(name, '_');
+	ending = ending ? ending + 1 : name;
+	speaker = subtitles_speaker_word(level[0] ? level : NULL, ending, &number);
+	if (!speaker && number && ending != name)
+		speaker = subtitles_speaker_word(level[0] ? level : NULL, name, &number);
+	return speaker;
 }
 
 /* whether the line names its speaker itself ("Cortana: ...") */

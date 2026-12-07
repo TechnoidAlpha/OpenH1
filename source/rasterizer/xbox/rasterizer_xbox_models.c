@@ -127,10 +127,6 @@ symbols in this file:
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
 #include "mod_materials.h" /* port: port/linux/game/mod_materials.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting */
-/* port: the material pass (structure_render.h; port/linux/game/world_rt.c) */
-int world_rt_material_pass_on(void);
-unsigned long world_rt_material_of(struct shader const *shader, short permutation);
-unsigned long world_rt_material_of_model(struct shader const *shader, short permutation);
 
 /* (GOAT H1: rt_export.c's, when it is linked) */
 extern void rt_export_note_self_illumination(long unique_identifier, void const *shader,
@@ -569,13 +565,15 @@ void rasterizer_model_ambient_reflection_tint(
 }
 
 /* port: the reflection tint a model's reflection is scaled by: the
-object's (object_lights.c's, from the lightmap under it, a stand-in for the
-light the cube map would show); with the ray-traced lighting none (white),
-the traced reflection carrying its own light */
+object's (object_lights.c's, from the ground's diffuse texture and the
+lightmap under it, a stand-in for the light the cube map would show), with
+the ray-traced lighting too: its reflection is classic's cube term anchored
+(port/linux/vulkan/lt/lt2_reflect_pixel.glsl), which the tint scales as it
+does here */
 static real_argb_color const *rasterizer_model_reflection_tint(
 	void)
 {
-	return lt_lights_pass_on() ? global_real_argb_white : &local_parameters->lighting.reflection_tint_color;
+	return &local_parameters->lighting.reflection_tint_color;
 }
 
 /* ---------- private code */
@@ -1790,10 +1788,10 @@ void _rasterizer_model_draw(
 				/* port: the material pass (~/dev/rt2-material-pass.md):
 				an environment shader drawn on a model, by its own one-pass
 				combiners (a model's, below), its draw its material's as a
-				model's is */
-				if (world_rt_material_pass_on())
-					halo_world_rt_material_draw(world_rt_material_of_model(shader, shader_permutation_index), NULL,
-						TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
+				model's is (named whatever the setting, so that a map's
+				preparation's record carries it: d3d8_device.c) */
+				halo_world_rt_material_draw(shader, shader_permutation_index, TRUE, NULL,
+					TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
 				rasterizer_model_draw_environment_shader(
 					shader,
 					shader_permutation_index,
@@ -1802,8 +1800,7 @@ void _rasterizer_model_draw(
 					triangle_count,
 					vertex_buffer,
 					dynamic_vertex_buffer_index);
-				if (world_rt_material_pass_on())
-					halo_world_rt_material_draw(0, NULL, 0); /* port: (drawn) */
+				halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0); /* port: (drawn) */
 			}
 			else
 			{
@@ -2458,10 +2455,10 @@ void _rasterizer_model_draw(
 				where the backend draws it as the pre-pass's (a walk's draws
 				are the pre-pass's and the surfaces' at once: not only those
 				drawn under render_world_ao_prepass; ~/dev/rt2-material-
-				pass.md, M2) */
-				if (world_rt_material_pass_on())
-					halo_world_rt_material_draw(world_rt_material_of(shader, shader_permutation_index), NULL,
-						TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
+				pass.md, M2), named whatever the setting (a map's
+				preparation's record carries it: d3d8_device.c) */
+				halo_world_rt_material_draw(shader, shader_permutation_index, FALSE, NULL,
+					TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
 
 				rasterizer_draw(
 					triangle_buffer,
@@ -2549,7 +2546,7 @@ void _rasterizer_model_draw(
 				halo_hdr_draw_kind(HALO_HDR_KIND_NONE); /* port: (drawn) */
 				world_ao_cards(FALSE); /* port: (drawn) */
 				halo_rt_reflection(HALO_RT_REFLECTION_NONE); /* port: (drawn) */
-				halo_world_rt_material_draw(0, NULL, 0); /* port: (drawn) */
+				halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0); /* port: (drawn) */
 			}
 
 			if (local_environment_fog_screen_flag)

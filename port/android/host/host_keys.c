@@ -3,22 +3,23 @@ HOST_KEYS.C
 
 The system's own state of the keys and mouse buttons, beside SDL's, for
 the keys and buttons the game holds (host_sdl_input_state, host_sdl.c;
-sdl_platform.c: input_held_take). SDL's state is built from its events, so
+sdl_platform.c: input_held_take): one state, chosen as the game starts and
+read as the guest takes its input. SDL's state is built from its events, so
 an event lost before SDL (macOS's release of a key that never came) leaves
-it held; the system's state is what the keyboard holds now. Each system's
-own, read as the guest takes its input:
+it held; the system's is what the keyboard holds now, as the original game
+polled it. The guest holds what it says, and compares SDL's with it only to
+find where an event was lost (the input trace's cause ring):
 
 	- macOS: CoreGraphics's state of a key by its virtual key code
-	  (CGEventSourceKeyState) and of a mouse button, twice: the HID
-	  system's (kCGEventSourceStateHIDSystemState: the keyboards
-	  themselves, a read of shared memory, 0.05 us a key on an M1), and the
+	  (CGEventSourceKeyState) and of a mouse button (ButtonState): with
+	  Input Monitoring granted (CGPreflightListenEventAccess, as the game
+	  starts), the HID system's (kCGEventSourceStateHIDSystemState: the
+	  keyboards themselves, a read of shared memory); without it, the
 	  session's (kCGEventSourceStateCombinedSessionState: the HID system's
-	  and the events programs post, as a remote desktop's or a shared
-	  keyboard's are; a round trip to the window server, 1.7 us a key, so
-	  read only for the keys SDL holds or it held at the last reading). The
-	  system may not let an app without Input Monitoring read them: then it
-	  says every key is up, which the guest finds (a press SDL holds that
-	  the state does not, again and again) and does without that state;
+	  and the events programs post). Neither needs Input Monitoring to be
+	  read: on macOS 27.2 an app without it (CGPreflightListenEventAccess
+	  false), in the background, read a key held in both, as a program
+	  with it did;
 	- Linux under X11 (Xwayland too: the Steam Deck's Game Mode,
 	  gamescope's): the X server's own key map (XQueryKeymap: an X key code
 	  is the kernel's evdev code + 8) and its pointer's buttons
@@ -26,10 +27,13 @@ own, read as the guest takes its input:
 	  time, as SDL loads it, so that nothing links it; the display is SDL's
 	  own (SDL_PROP_WINDOW_X11_DISPLAY_POINTER), read on the window's
 	  thread, which is SDL's. Under native Wayland there is none: SDL's
-	  state follows the compositor's keys (wl_keyboard's enter and leave
-	  carry the keys held), and is the one read;
+	  state is the one read, which the protocol keeps exact (SDL 3.4's
+	  keyboard_handle_leave lets every key go, SDL_ResetKeyboard; its
+	  keyboard_handle_enter takes the modifiers held, and the guest ignores
+	  the other keys down as the focus comes until they are let go of);
 	- Windows: host_keys_win.c;
-	- Android and iOS (whose keyboards are few): none, SDL's state.
+	- Android and iOS: none, SDL's state (Android's input dispatcher sends
+	  the keys held their release as the focus goes).
 
 Each system's key codes are SDL's scancodes by SDL's own tables
 (src/events/scancodes_darwin.h, scancodes_linux.h; SDL 3.4.16, zlib
@@ -75,6 +79,7 @@ typedef int32_t CGEventSourceStateID;
 #define kCGEventSourceStateHIDSystemState 1
 extern bool CGEventSourceKeyState(CGEventSourceStateID state, CGKeyCode key);
 extern bool CGEventSourceButtonState(CGEventSourceStateID state, CGMouseButton button);
+extern bool CGPreflightListenEventAccess(void);
 extern uint32_t KBGetLayoutType(int16_t keyboard_type);
 extern uint8_t LMGetKbdType(void);
 #define kKeyboardISO 0x49534f20u
@@ -129,8 +134,10 @@ static int key_scancode(const struct host_key_code *key, int iso)
 
 unsigned int host_keys_read(uint8_t *keys, int count, uint8_t *buttons, int button_count)
 {
-	/* (the session's, as it was last read: those read again) */
-	static uint8_t session_held[SDL_SCANCODE_COUNT];
+	/* the state read (chosen at the first reading, as the game starts) and
+	its layer's bit */
+	static CGEventSourceStateID state = -1;
+	static unsigned int layer;
 	/* SDL's buttons as CoreGraphics numbers them: the left, middle, right,
 	back and forward (SDL_BUTTON_X1, X2) */
 	static const CGMouseButton button_numbers[] = { 0, 2, 1, 3, 4 };
@@ -138,31 +145,29 @@ unsigned int host_keys_read(uint8_t *keys, int count, uint8_t *buttons, int butt
 	size_t index;
 	int button;
 
+	if (state < 0)
+	{
+		int granted = CGPreflightListenEventAccess();
+
+		state = granted ? kCGEventSourceStateHIDSystemState : kCGEventSourceStateCombinedSessionState;
+		layer = granted ? HOST_INPUT_HID : HOST_INPUT_SESSION;
+		host_logf(HOST_LOG_INFO, "input: Input Monitoring %s: the keys held are the %s state",
+			granted ? "granted" : "not granted", granted ? "HID system's" : "session's");
+	}
 	for (index = 0; index < sizeof(key_codes) / sizeof(key_codes[0]); index++)
 	{
 		int scancode = key_scancode(&key_codes[index], iso);
 
-		if (scancode >= count)
-			continue;
-		if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, key_codes[index].code))
-			keys[scancode] |= HOST_INPUT_HID;
-		if ((keys[scancode] & HOST_INPUT_SDL) || session_held[scancode])
-		{
-			session_held[scancode] = CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,
-				key_codes[index].code) ? 1 : 0;
-			if (session_held[scancode])
-				keys[scancode] |= HOST_INPUT_SESSION;
-		}
+		if (scancode < count && CGEventSourceKeyState(state, key_codes[index].code))
+			keys[scancode] |= (uint8_t)layer;
 	}
 	for (button = 1; button <= 5 && button < button_count; button++)
 	{
-		if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, button_numbers[button - 1]))
-			buttons[button] |= HOST_INPUT_HID;
-		if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, button_numbers[button - 1]))
-			buttons[button] |= HOST_INPUT_SESSION;
+		if (CGEventSourceButtonState(state, button_numbers[button - 1]))
+			buttons[button] |= (uint8_t)layer;
 	}
 	/* (the left to X2) */
-	return HOST_INPUT_HID | HOST_INPUT_SESSION | (HOST_INPUT_HID | HOST_INPUT_SESSION) << 8 | 0x1fu << 16;
+	return layer | layer << 8 | 0x1fu << 16;
 }
 #elif defined(HOST_KEYS_X11)
 /* libX11's, as SDL loads it (Xlib.h's; nothing here links it) */
@@ -261,21 +266,38 @@ static int x11_load(void)
 unsigned int host_keys_read(uint8_t *keys, int count, uint8_t *buttons, int button_count)
 {
 	static int logged;
+	/* SDL's window's X display and window, as last found (the guest holds
+	nothing without the focus, whatever the X server holds) */
+	static Display *display;
+	static Window xwindow;
 	SDL_Window *window = SDL_GetKeyboardFocus();
-	SDL_PropertiesID properties;
-	Display *display;
-	Window xwindow, root, child;
+	Window root, child;
 	char keymap[32];
 	unsigned int mask = 0;
 	int root_x, root_y, x, y;
 	size_t index;
 
-	/* (the focused window's, else none: nothing is held without the focus) */
-	if (!window)
-		return 0;
-	properties = SDL_GetWindowProperties(window);
-	display = (Display *)SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
-	xwindow = (Window)SDL_GetNumberProperty(properties, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+	if (window || !display)
+	{
+		SDL_Window **windows = NULL;
+		SDL_PropertiesID properties;
+
+		if (!window)
+		{
+			int window_count = 0;
+
+			windows = SDL_GetWindows(&window_count);
+			window = windows && window_count > 0 ? windows[0] : NULL;
+		}
+		if (window)
+		{
+			properties = SDL_GetWindowProperties(window);
+			display = (Display *)SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, NULL);
+			xwindow = (Window)SDL_GetNumberProperty(properties, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+		}
+		SDL_free(windows);
+	}
+	/* (native Wayland, or no window yet: SDL's state) */
 	if (!display || !xwindow)
 		return 0;
 	if (!x11_load())

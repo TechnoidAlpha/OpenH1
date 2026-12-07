@@ -54,6 +54,8 @@ debug.audio_propagation_key: Scroll Lock switches audio.propagation for the run
 game's debug one, cseries.h's) */
 #undef malloc
 #undef free
+#undef calloc
+#undef strdup
 #undef realloc
 
 /* port/linux/src/port_config.c */

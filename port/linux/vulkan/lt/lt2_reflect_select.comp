@@ -66,6 +66,9 @@ void main()
     if (inside)
     {
         imageStore(lt2_float_out[LT2_IMAGE_REFLECT], pixel, vec4(0.0));
+        // (the anchor's images: no pixel anchored until the trace says so, no surface's mean known)
+        imageStore(lt2_uint_out[LT2_REFLECT_TRACED], pixel, uvec4(0u));
+        imageStore(lt2_float_out[LT2_REFLECT_AROUND], pixel, vec4(0.0));
         shiny = shines(pixel);
     }
     if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)

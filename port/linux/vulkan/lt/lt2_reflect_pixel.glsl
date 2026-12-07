@@ -20,6 +20,8 @@ struct Lt2ReflectPixel
     Lt2Vis seen;
     float width;
     ivec2 light_pixel;
+    // (its own pixel, in the specular albedo's image at its resolution: the lighting's, or the output's where full)
+    ivec2 pixel;
 };
 
 // ---------- an object's reflection scale against its own surroundings
@@ -45,7 +47,11 @@ float lt2_reflect_cube_typical = 0.0;
 #define LT2_REFLECT_SCALE_OBJECT_UNKNOWN 2u
 #define LT2_REFLECT_SCALE_STRUCTURE_UNKNOWN 3u
 #define LT2_REFLECT_SCALE_TABLE 4u
+#define LT2_REFLECT_SCALE_ANCHORED 5u
 uint lt2_reflect_scale_kind = 0u;
+// (the debug views': the anchor's classic term and content ratio at the pixel, lt2_reflect_anchored)
+vec3 lt2_reflect_anchor_classic = vec3(0.0);
+float lt2_reflect_anchor_content = 0.0;
 
 void lt2_reflect_typical_begin()
 {
@@ -85,8 +91,8 @@ float lt2_reflect_surroundings(vec3 p, vec3 n)
 // the pixel's vis as the reflection takes it: the first-person weapon's not (as none found): its vis is found
 // against the weapon's instances as last drawn, which a weapon that sways or bobs (the player moving) misses and one
 // held still finds, so its material, and with it its reflection's scale and roughness, came and went with the
-// camera's motion (the pistol dark while still, bright while moving). The weapon's reflection takes the level's scale
-// and a mirror's roughness (an ORM map's from the guides as ever), the same every frame
+// camera's motion (the pistol dark while still, bright while moving). Its reflection's material, scale and
+// roughness are its draw's, from the guides (lt2_reflect_material), the same every frame
 Lt2Vis lt2_reflect_vis(Lt2ReflectPixel r)
 {
     Lt2Vis v = r.seen;
@@ -113,6 +119,188 @@ float lt2_reflect_alpha2(Lt2ReflectPixel r, vec3 normal)
     return alpha2 + min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.5);
 }
 
+// ---------- the anchor: each pixel's reflection as strong and as tinted as classic's there
+//
+// The traced reflection shows the real surroundings; Halo's art says how much of them each surface sends back, and in
+// what colour: classic's reflection pass is the cube map's texel along the pixel's reflected direction through the
+// material's own combiners (lt2_reflect_scale.glsl's lt2_scale_classic_at, per unit of the compose's specular albedo).
+// A per-level scale (the materials' scales, below) keeps the level's mean and loses each surface's: a50's Covenant metal
+// sent back 4.6 times its still light, b30's shut door panel shone 2 to 3 stops over classic, and the Covenant crates,
+// whose purple is their cube map's, reflected the brown hall.
+// So where the pixel's material has a cube map, its reflection is classic's term there times what the trace sees that
+// the cube does not:
+//     reflection = classic(d) x traced(d) / mean of traced over the surface about the pixel
+// the mean over the pixels of the same material within LT2_ANCHOR_REACH lighting pixels (lt2_reflect_anchor.comp,
+// after the trace), so that over each surface, a door, a crate's face, a stretch of floor, the reflection is as bright
+// and as tinted as classic's, and within it the traced content, a window's sky, a lamp, a wall's edge, a shadow, is the
+// variation about classic's. The ratio in luminance (at most LT2_ANCHOR_CONTENT_MOST either way) and in colour (each
+// channel's share against the mean's, at most LT2_ANCHOR_HUE_MOST either way, its luminance kept): a red lamp seen in
+// a grey hall stays red. (The light the surface itself receives (its still light), or the probes' light along d, as
+// the measure of what its reflections see on average, were tried first: both are another quantity than the traced
+// reflection, and a50's far door, whose lightmap is dark and which reflects the lit antechamber, came out 3 stops over
+// classic at the ratio's most.) Not anchored: a material with no cube map (a dynamic mirror: its traced reflection is
+// classic's own second view), one whose material is not known (no vis, no draw's: lt2_reflect_material), one the
+// material table gives a scale (the maintainer's, as it is). A model's material is its draw's, the first-person
+// weapon's too.
+// The trace writes classic's term to the reflect image and the traced radiance, its ray and lobe and the material to
+// the lane's traced image (LT2_REFLECT_TRACED); the anchor kernel takes the mean there and the lobe's estimate (below,
+// the content's confidence), multiplies the reflect image by their ratio, and keeps the mean (LT2_REFLECT_AROUND),
+// which the mirrors at the output's resolution take their ratio against.
+#define LT2_ANCHOR_CONTENT_MOST 4.0
+#define LT2_ANCHOR_HUE_MOST 2.0
+
+// the content ratio of a traced reflection against the mean of its surface's (above): luminance and colour
+vec3 lt2_reflect_content(vec3 traced, vec3 mean, out float content)
+{
+    float seen = lt2_luminance(traced), around = lt2_luminance(mean);
+    content = 1.0;
+    if (!(around > 1.0e-7))
+        return vec3(1.0);
+    content = clamp(seen / around, 1.0 / LT2_ANCHOR_CONTENT_MOST, LT2_ANCHOR_CONTENT_MOST);
+    vec3 hue = vec3(1.0);
+    if (seen > 1.0e-7)
+    {
+        hue = clamp((traced / seen) / max(mean / around, vec3(1.0e-3)), vec3(1.0 / LT2_ANCHOR_HUE_MOST),
+            vec3(LT2_ANCHOR_HUE_MOST));
+        hue /= max(lt2_luminance(hue), 1.0e-3);
+    }
+    vec3 ratio = content * hue;
+    return any(isnan(ratio)) || any(isinf(ratio)) ? vec3(1.0) : ratio;
+}
+
+// (the trace's: the anchored pixel's traced radiance, ray direction and material, for the lane's traced image; the
+// mirrors' at the output's resolution set lt2_reflect_full, and take their ratio against the surface's mean at once)
+vec3 lt2_reflect_anchor_traced = vec3(0.0), lt2_reflect_anchor_direction = vec3(0.0, 0.0, 1.0);
+uint lt2_reflect_anchor_material = LT2_SCALE_NONE;
+bool lt2_reflect_full = false;
+
+// The content's confidence. The trace casts one ray a pixel, along the mirror direction, at every roughness: the ray
+// stands for the pixel's whole lobe. Where the lobe is a mirror's, the ray is what the pixel reflects; where it is
+// wide, the ray is one sample of it, and its departure from the lobe's mean is the sample's, not content the surface
+// shows. Taken as the content, it drew d40's rough bumped engine-room floor (a dark room, a few lit things above it)
+// as hard contour lines: each bump's slope turned its one ray from a lit ceiling to a dark pipe, and the ratio swung
+// over its whole range from pixel to pixel, brighter and bluer on the whole than classic's smooth sheen. So the
+// anchor kernel (lt2_reflect_anchor.comp) takes the content as the lobe's own estimate: the rays of its window (the
+// surface's about the pixel) each weighed by the pixel's lobe at its direction, the GGX distribution at the half
+// angle between that ray's direction and the pixel's own, over its peak. A mirror's lobe weighs no ray but its own
+// (its content as traced: a lamp's sharp image); a wide one averages the rays it covers, and the more of the window's
+// rays fall within it, the nearer its content is to the surface's mean, its ratio to 1: classic's term, the lobe's
+// own in classic.
+// The lane's traced image (LT2_REFLECT_TRACED, RGBA32 uint): x the traced radiance's r and g (halves), y its b and the
+// lobe's alpha, z the ray's direction (octahedral), w the material plus 1 (0 not anchored)
+uvec4 lt2_reflect_traced_pack(vec3 traced, float alpha, vec3 d, uint material)
+{
+    return uvec4(packHalf2x16(traced.rg), packHalf2x16(vec2(traced.b, alpha)), packSnorm2x16(lt2_scale_fold(d)),
+        material + 1u);
+}
+
+// a traced image's texel: false where it is not anchored (or its radiance is not finite)
+bool lt2_reflect_traced_unpack(uvec4 words, out vec3 traced, out float alpha, out vec3 d, out uint material)
+{
+    vec2 rg = unpackHalf2x16(words.x), ba = unpackHalf2x16(words.y);
+    traced = vec3(rg, ba.x);
+    alpha = ba.y;
+    d = lt2_unfold(unpackSnorm2x16(words.z));
+    material = words.w - 1u;
+    return words.w != 0u && !any(isnan(traced)) && !any(isinf(traced));
+}
+
+// the pixel's lobe (GGX alpha) at a ray of direction d, the pixel's own ray own, over its peak: the GGX distribution at
+// the half angle between them (its cosine squared (1 + d.own) / 2), alpha^4 / (cos^2 (alpha^2 - 1) + 1)^2
+float lt2_reflect_lobe_weight(float alpha, vec3 own, vec3 d)
+{
+    float a2 = alpha * alpha, c2 = clamp(0.5 * (1.0 + dot(own, d)), 0.0, 1.0);
+    float denominator = c2 * (a2 - 1.0) + 1.0;
+    return a2 * a2 / max(denominator * denominator, 1.0e-12);
+}
+
+// A model's reflection in classic (rasterizer_xbox_models.c, its v1) is scaled by the object's reflection tint
+// (object_lights.c's build_distant_lights: the ground's diffuse texel and the lightmap's under the object, averaged
+// over its samples and eased) and its distance fade (reflection_fraction). Both are in the draw's own v1, which the
+// material pass takes as the specular albedo (material_draw.frag), as classic's combiners take it: the anchored term
+// here is the cube's texel alone, as classic's stage 4 has it.
+
+// The structure's reflection in classic is darkened in its lightmap's shade, which the material pass's albedo does not
+// hold either (the light's, not the material's: lt/material.glsl): before the reflection pass, which blends by the
+// framebuffer's alpha (D3DBLEND_DESTALPHA, D3DBLEND_ONE), rasterizer_xbox_environment.c's
+// _reflection_lightmap_mask_draw multiplies that alpha (its write the alpha alone, D3DBLEND_DESTALPHA, D3DBLEND_ZERO)
+// by its combiners' lerp(s, 1, L): L the lightmap's texel as the pass samples it (bilinear, Halo's gamma) dotted
+// with c0 (0x80, 0xB0, 0x50) / 255, clamped, and s the shader's lightmap brightness scale (the evaluation record's
+// word 25, uploaded as real_alpha_to_pixel32's 8 bits), where s is under 1 and the lightmap is there. The factor,
+// linear: lerp(s, 1, L)^2.2; 1 where there is no mask
+#define LT2_EVAL_LIGHTMAP_BRIGHTNESS_SCALE 25u
+
+float lt2_reflect_lightmap_mask(uint at, Lt2Vis seen)
+{
+    float s = uintBitsToFloat(table.words[at + LT2_EVAL_LIGHTMAP_BRIGHTNESS_SCALE]);
+    vec3 e;
+    if (!(s < 1.0) || seen.kind != LT2_VIS_KIND_STRUCTURE || seen.mesh != pass.lane[LT2_LANE_STILL].z ||
+        !lt2_still_lightmap_at(seen.mesh, seen.triangle, seen.bary, e))
+        return 1.0;
+    s = round(clamp(s, 0.0, 1.0) * 255.0) / 255.0;
+    vec3 texel = pow(e, vec3(1.0 / 2.2));
+    float l = clamp(dot(texel, vec3(128.0, 176.0, 80.0) / 255.0), 0.0, 1.0);
+    return pow(clamp(mix(s, 1.0, l), 0.0, 1.0), 2.2);
+}
+
+// the anchored reflection along l (normal the shaded normal) of a material, traced the traced radiance per unit of the
+// albedo, its vis seen, its point p: classic's term (the trace's, its ratio the anchor kernel's), or at the output's
+// resolution classic's term by the ratio against the surface's mean at the lighting's pixel light_pixel (classic's
+// alone where none is known); false where the material has no cube map in the atlas
+bool lt2_reflect_anchored(uint material, Lt2Vis seen, ivec2 light_pixel, vec3 p, vec3 normal, vec3 l, vec3 traced,
+    out vec3 radiance)
+{
+    radiance = traced;
+    vec3 view = normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz));
+    vec3 classic;
+    if (!lt2_scale_classic_at(material, l, normal, view, classic))
+        return false;
+    // (the structure's: the reflection lightmap mask, classic's darkening of it in the lightmap's shade; a model's
+    // tint and fade are its albedo's, above)
+    uint at = LT2_EVAL_WORDS(material), bits = table.words[at + 1u];
+    if ((bits & 15u) == LT2_EVAL_CLASS_ENVIRONMENT)
+        classic *= lt2_reflect_lightmap_mask(at, seen);
+    lt2_reflect_anchor_classic = classic;
+    lt2_reflect_anchor_traced = max(traced, vec3(0.0));
+    lt2_reflect_anchor_direction = l;
+    lt2_reflect_anchor_material = material;
+    radiance = classic;
+    if (lt2_reflect_full)
+    {
+        vec4 mean = lt2_fetch(LT2_REFLECT_AROUND, light_pixel);
+        if (mean.a > 0.0)
+            radiance = classic * lt2_reflect_content(traced, mean.rgb, lt2_reflect_anchor_content);
+    }
+    return true;
+}
+
+// the narrow suns' shine at the pixel, per unit of the specular pass's albedo (below)
+float lt2_reflect_shine(Lt2ReflectPixel r, vec3 normal, vec3 n, vec3 v, float alpha, uint flags)
+{
+    float shine = 0.0;
+    if ((flags & LT2_REFLECT_SHINE) != 0u)
+    {
+        float visible = clamp(lt2_fetch(LT2_IMAGE_DIRECT, r.light_pixel).a, 0.0, 1.0);
+        int suns = visible > 0.0 ? min(lt2_sun_count(), LT2_SUNS_MOST) : 0;
+        for (int k = 0; k < suns; k++)
+        {
+            Lt2Light sun = lt2_sun(k);
+            vec3 s = normalize(sun.position.xyz);
+            float cosine = max(dot(normal, s), 0.0), diameter = 2.0 * sun.extent.x;
+            if (cosine <= 0.0 || dot(n, s) <= 0.0 || diameter >= LT2_SUN_SHINE_WIDEST)
+                continue;
+            shine += lt2_luminance(sun.colour.rgb) *
+                (cosine * visible * lt2_ggx_lobe(normal, v, s, min(alpha + 0.5 * diameter, 1.0)));
+        }
+        if (isnan(shine) || isinf(shine))
+            shine = 0.0;
+    }
+    return shine;
+}
+
+// (the least reflectance head-on of a conductor: past every clear material's, water 0.02, glass 0.04, diamond 0.17)
+#define LT2_REFLECT_CONDUCTOR 0.2
+
 // the pixel's reflected radiance (what the compose multiplies by the specular albedo); scale its material's
 // reflection scale (lt2_reflect_scale.glsl); shine the narrow suns' highlight, per unit of the specular pass's albedo
 vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
@@ -120,6 +308,14 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     vec3 v;
     vec3 normal = lt2_reflect_normal(r, v), n = r.n;
     float alpha = max(sqrt(lt2_reflect_alpha2(r, normal)), 1.0e-3);
+    Lt2Vis seen = lt2_reflect_vis(r);
+    uint material = lt2_reflect_material(r.guide, seen);
+    // (a material the table gives a bump scale (water: ripple maps drawn for a cube map's lookup, whose every facet
+    // turned the traced ray to another patch of sky, a sea read as gravel): its shaded normal's turn from the
+    // geometric one by that share, for the reflection alone)
+    float bump = material < LT2_SCALE_MATERIALS ? lt2_material_bump_scale(material) : 1.0;
+    if (bump < 1.0)
+        normal = normalize(mix(n, normal, bump));
 
     // (one ray, the mirror direction about the shaded normal, at every roughness: no sample of the lobe, so nothing
     // that moves from frame to frame nor a fixed pattern of the lobe's strata for DLSS SR to keep. The lobe is in
@@ -141,8 +337,7 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     // pixel's material from the vis's triangle. Not the suns' shine below: classic's highlight is its specular
     // passes', not the cube map's)
     // (the material table's in its place where it sets one: lane I's lt2_material.glsl)
-    Lt2Vis seen = lt2_reflect_vis(r);
-    uint material = seen.kind == LT2_VIS_KIND_NONE ? LT2_SCALE_NONE : lt2_scale_material(seen.mesh, seen.triangle);
+    // (a model's material its draw's, the first-person weapon's too: lt2_reflect_material)
     uint bits = material < LT2_SCALE_MATERIALS ? table.words[LT2_EVAL_WORDS(material) + 1u] : 0u;
     bool object = r.owner != 0u;
     vec3 traced = lt2_reflect_ray(r.p + n * lt2_ray_lift(wide), l, mask, cone, flags, met);
@@ -150,7 +345,7 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     if (object && (material >= LT2_SCALE_MATERIALS || (bits & 15u) == LT2_EVAL_CLASS_MODEL))
     {
         // (an object's: none, the traced light as it is. Its specular albedo is classic's reflectance exactly (the
-        // multipurpose map's red by lerp(parallel, perpendicular, (N.V)^4)'s tint and brightness: material_draw.frag),
+        // multipurpose map's red by lerp(parallel, perpendicular, N.V)'s tint and brightness: material_draw.frag),
         // and the traced radiance the light that truly reaches it. Classic's cube was the stand-in for that light, a
         // generic map no level's light: a scale toward its brightness lifted the traced light 8.8 times on a50 at
         // night, the sniper rifle a mirror of the lit rock, where classic's cube shows a dark ground)
@@ -163,13 +358,72 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
             LT2_REFLECT_SCALE_STRUCTURE;
         derived = seen.kind == LT2_VIS_KIND_NONE ? lt2_reflect_scale_default() : lt2_reflect_scale(material);
     }
+    // (a material the table gives a reflectance (F0: ice, water, glass, polished stone): the traced light as it is, by
+    // Schlick's Fresnel at the view, in the place of classic's albedo, which the compose multiplies by and so is
+    // divided out here, and of the anchor. Classic's view term was the art's (ice's head-on
+    // brighter than its grazing), the anchor the cube map's brightness: neither the material's. Physical: a clear
+    // surface faint head-on and strong at grazing angles)
+    float reflectance = material < LT2_SCALE_MATERIALS ? lt2_material_reflectance(material) : -1.0;
+    if (reflectance >= 0.0)
+    {
+        vec3 albedo = lt2_fetch(lt2_reflect_full ? LT2_IMAGE_FULL_SPECULAR_ALBEDO : LT2_IMAGE_SPECULAR_ALBEDO,
+            r.pixel).rgb;
+        float c = 1.0 - clamp(dot(normal, v), 0.0, 1.0), c2 = c * c, edge = c2 * c2 * c;
+        float fresnel = reflectance + (1.0 - reflectance) * edge;
+        // (a dielectric's (F0 under LT2_REFLECT_CONDUCTOR: no clear material reflects more head-on), each channel's:
+        // its reflection is the light's own colour over the whole surface, classic's albedo divided out whole)
+        vec3 divided = fresnel / max(albedo, vec3(1.0e-4));
+        // (a conductor's (polished metal): F0 tinted by the shader's own reflection tint (its specular colours,
+        // perpendicular and parallel, lerped by the view's cosine squared as classic's reflection pass does, words 22
+        // and 23: Covenant metal's purple, the Forerunner's cool grey), Schlick's per channel toward white at grazing,
+        // and only classic's view term (that tint by its brightness) divided out, so that the art's specular mask
+        // (where the metal is bare and where it is worn, painted or grated) stays)
+        if (reflectance >= LT2_REFLECT_CONDUCTOR && material < LT2_SCALE_MATERIALS)
+        {
+            uint at = LT2_EVAL_WORDS(material);
+            vec3 axis = normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz));
+            float f = clamp(dot(normal, -axis), -1.0, 1.0);
+            f = clamp(f * f, 0.0, 1.0);
+            vec4 tint = clamp((1.0 - f) * eval_color(table.words[at + 23u]) + f * eval_color(table.words[at + 22u]),
+                -1.0, 1.0);
+            vec3 colour = pow(clamp(tint.rgb, 0.0, 1.0), vec3(2.2));
+            vec3 f0 = lt2_luminance(colour) > 1.0e-4 ? clamp(reflectance * colour / lt2_luminance(colour), 0.0, 1.0) :
+                vec3(reflectance);
+            vec3 tinted = f0 + (1.0 - f0) * edge;
+            vec3 view_term = pow(clamp(tint.rgb * tint.a, 0.0, 1.0), vec3(2.2));
+            fresnel = lt2_luminance(tinted);
+            divided = tinted / max(view_term, vec3(1.0e-3));
+        }
+        lt2_reflect_scale_kind = LT2_REFLECT_SCALE_TABLE;
+        scale = lt2_luminance(divided);
+        vec3 radiance = traced * divided;
+        // (a material the table gives a body (water): what shows under the surface's reflection, the (1 - F) share,
+        // is classic's own look there, its cube map's picture through its combiners, which is how Halo's art gave its
+        // water its colour; the traced reflection the F share)
+        float body = lt2_material_body(material);
+        vec3 classic;
+        if (body > 0.0 && lt2_scale_classic_at(material, l, normal,
+            normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)), classic))
+        {
+            if ((bits & 15u) == LT2_EVAL_CLASS_ENVIRONMENT)
+                classic *= lt2_reflect_lightmap_mask(LT2_EVAL_WORDS(material), seen);
+            radiance += body * (1.0 - fresnel) * classic;
+        }
+        shine = lt2_reflect_shine(r, normal, n, v, alpha, flags);
+        return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : max(radiance, vec3(0.0));
+    }
     scale = material < LT2_SCALE_MATERIALS ? lt2_material_reflection_scale(material, derived) : derived;
     if (scale != derived)
         lt2_reflect_scale_kind = LT2_REFLECT_SCALE_TABLE;
     // (the derived scale lifts no higher than classic's brightest (lt2_reflect_scale_ceiling); the material table's,
     // where it sets one, is the maintainer's and taken as it is. scale out: the lift taken, for the views)
-    vec3 radiance = scale == derived ? lt2_reflect_scaled(traced, scale, lt2_reflect_scale_ceiling(material)) :
-        traced * scale;
+    vec3 radiance;
+    if (scale == derived && (flags & LT2_REFLECT_ANCHOR) != 0u && material < LT2_SCALE_MATERIALS &&
+        lt2_reflect_anchored(material, seen, r.light_pixel, r.p, normal, l, traced, radiance))
+        lt2_reflect_scale_kind = LT2_REFLECT_SCALE_ANCHORED;
+    else
+        radiance = scale == derived ? lt2_reflect_scaled(traced, scale, lt2_reflect_scale_ceiling(material)) :
+            traced * scale;
     if (lt2_luminance(traced) > 0.0)
         scale = lt2_luminance(radiance) / lt2_luminance(traced);
 
@@ -178,24 +432,7 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     // apart from the reflected light, as radiance per unit of the specular pass's albedo, its luminance here (the
     // reflect image's alpha past 1) and the suns' hue put back by lt2_final (lt2_reflect_sun_hue), which the compose
     // multiplies by that albedo (lt/compose.frag). None where the compose finds no specular pass)
-    shine = 0.0;
-    if ((flags & LT2_REFLECT_SHINE) != 0u)
-    {
-        float visible = clamp(lt2_fetch(LT2_IMAGE_DIRECT, r.light_pixel).a, 0.0, 1.0);
-        int suns = visible > 0.0 ? min(lt2_sun_count(), LT2_SUNS_MOST) : 0;
-        for (int k = 0; k < suns; k++)
-        {
-            Lt2Light sun = lt2_sun(k);
-            vec3 s = normalize(sun.position.xyz);
-            float cosine = max(dot(normal, s), 0.0), diameter = 2.0 * sun.extent.x;
-            if (cosine <= 0.0 || dot(n, s) <= 0.0 || diameter >= LT2_SUN_SHINE_WIDEST)
-                continue;
-            shine += lt2_luminance(sun.colour.rgb) *
-                (cosine * visible * lt2_ggx_lobe(normal, v, s, min(alpha + 0.5 * diameter, 1.0)));
-        }
-        if (isnan(shine) || isinf(shine))
-            shine = 0.0;
-    }
+    shine = lt2_reflect_shine(r, normal, n, v, alpha, flags);
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : max(radiance, vec3(0.0));
 }
 
@@ -231,6 +468,7 @@ bool lt2_reflect_full_surface(ivec2 pixel, ivec4 corners, ivec2 size, out Lt2Ref
     vec2 at = (vec2(pixel) + 0.5 - vec2(corners.xy)) / vec2(corners.zw - corners.xy) *
         vec2(pass.corners.zw - pass.corners.xy) + vec2(pass.corners.xy);
     r.light_pixel = clamp(ivec2(floor(at)), pass.rectangle.xy, pass.rectangle.zw - 1);
+    r.pixel = pixel;
     r.seen = lt2_vis_read(r.light_pixel);
     return (words.y & LT2_INPUT_PRESENT) != 0u && all(greaterThanEqual(pixel, corners.xy)) &&
         all(lessThan(pixel, corners.zw));

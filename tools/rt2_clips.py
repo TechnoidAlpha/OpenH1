@@ -171,6 +171,11 @@ MOMENTS = {
          (30, cam(-70.0, 20.0, 3.4, 25, -9, 12))],
         "",
         "b30's beach in the sun: the Pelicans landing, a Warthog, an Elite, their shadows on the sand; a slow camera move"),
+    "b30_ring": (
+        "levels\\b30\\b30", 30, 33,
+        [(26, "ai_erase_all"), (29, cam(-73.0, 16.0, 3.4, 50, 22)), (30, cam(-73.0, 16.0, 3.4, 50, 22))],
+        "",
+        "b30's beach looking up at the ring overhead (a shadowless object of the sky's size: its glows light nothing)"),
     # (the landing zone's Covenant camp, beach_lz, placed afresh as the player lands (about 36 s), the marines taken
     # away so that it fires at the player, who cannot die; the player turned toward it)
     "b30_fight": (
@@ -210,6 +215,29 @@ MOMENTS = {
          (40, cam(3.0, -30.0, 88.8, 165, -18, 12))],
         "",
         "a50's opening at night: the Covenant's portable shields on the cliff, the ground about them; a slow pan"),
+    # (a50's Covenant camp at night, held still (ai_braindead), its effects made on cue on its actors: a plasma bolt's
+    # impact, a needle's burst, a fuel rod's blast, a Wraith mortar's; effects with no light part, lit by their glow:
+    # lt_lights.c's lt_glows_append)
+    "a50_blasts": (
+        "levels\\a50\\a50", 40, 50,
+        [(30, "set cheat_deathless_player true"), (36, "ai_erase_all"),
+         (37, "ai_place covenant_area2/grunts_middle"), (37, "ai_place covenant_area2/jackals_left"),
+         (37, "ai_place covenant_area2/elites_left"), (37.5, "ai_braindead covenant_area2 true"),
+         (39.5, cam(-4.0, -26.0, 90.0, 318, -12)),
+         # (the impact and the burst from behind a boulder, which hides them: their light must not come through it;
+         # then above it, the blasts in view)
+         (44.5, cam(-4.0, -26.0, 97.0, 318, -38)),
+         (41, 'effect_new_on_object_marker "weapons\\plasma rifle\\effects\\impact stone" '
+              '(list_get (ai_actors covenant_area2/jackals_left) 0) ""'),
+         (43, 'effect_new_on_object_marker "weapons\\needler\\effects\\needle detonate" '
+              '(list_get (ai_actors covenant_area2/elites_left) 0) ""'),
+         (45, 'effect_new_on_object_marker "weapons\\fuel rod gun\\effects\\explosion" '
+              '(list_get (ai_actors covenant_area2/grunts_middle) 0) ""'),
+         (47.5, 'effect_new_on_object_marker "vehicles\\wraith\\effects\\wraith mortar explosion" '
+                '(list_get (ai_actors covenant_area2/jackals_left) 1) ""')],
+        "",
+        "a50's Covenant camp at night: a plasma impact and a needle burst behind a boulder (41, 43 s), then from above "
+        "it a fuel rod blast and a Wraith mortar blast (45, 47.5 s), made on cue on its actors"),
     # (a30's BSP 1, the emitter screen's first spot: a lamp-lit room with no solved file, black live before the one
     # rule; the sweep's scene_a30_bsp1)
     "a30_bsp1": (
@@ -246,12 +274,43 @@ MOMENTS = {
          (40, "debug_camera_set off")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (41, 42)],
         "40.5 aim=70.7,8.5",
         "a50's second boulder at night with black facets, at the flashlight's edge and past it, a held view"),
+    # (a50 at night, a Shade (vehicles\c gun turret) placed on the cliff where the a50_rock report stood, a grunt put in
+    # its seat (debug_object_place's "seat": the Shade's CT-driver), which raises its pod; the ring between the pod and
+    # the legs ("beam tendril", drawn adding, its vertices blended between the body and the turret) glows cyan. A held
+    # camera beside it, low, on the ring and the legs. a50_shade_empty: the same Shade with no gunner, its pod low and
+    # the ring squashed under it, hidden)
+    "a50_shade_manned": (
+        "levels\\a50\\a50", 44, 46,
+        [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
+         (39, 'debug_object_place "vehicles\\c gun turret\\c gun turret 20.5 -27.7 89.6 90"'),
+         (39.2, 'debug_object_place "characters\\grunt\\grunt seat CT-driver"'),
+         (43, cam(23.4, -27.62, 89.4, 180, -5))],
+        "",
+        "a50 at night: a grunt in a Shade, its pod raised, the cyan ring between the pod and the legs, a held camera"),
+    "a50_shade_empty": (
+        "levels\\a50\\a50", 44, 46,
+        [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
+         (39, 'debug_object_place "vehicles\\c gun turret\\c gun turret 20.5 -27.7 89.6 90"'),
+         (43, cam(23.4, -27.62, 89.4, 180, -5))],
+        "",
+        "a50 at night: an empty Shade, its pod low and its ring hidden under it, a held camera"),
     "a10_cryo": (
         "levels\\a10\\a10", 12, 24,
         [(11.5, cam(-52.0, 0.0, 0.6, 180, -12)),
          (12, cam(-51.0, -2.2, 1.5, 158, -16, 12))],
         "",
         "a10's cryo deck, live: the floor grates, the ceiling lamps, the pods and panels; a slow camera move"),
+    "a10_sparks": (
+        "levels\\a10\\a10", 12, 16,
+        [(11.5, cam(-47.22, -1.18, 0.99, -110, -9)), (12, cam(-47.22, -1.18, 0.99, -110, -9))],
+        "",
+        "a10's cryo deck: a placed sparks emitter at -48.1 -3.6 0.6 (its scenario placement), the camera 2.6 off it"),
+    "c10_drips": (
+        "levels\\c10\\c10", 50, 54,
+        [(46, "ai_erase_all"), (47, "switch_bsp 1"),
+         (49, cam(-17.76, 19.63, 39.48, -80, 69)), (50, cam(-17.76, 19.63, 39.48, -80, 69))],
+        "",
+        "c10's BSP 1: the ring of glowing drips at -17.6 18.7 41.9 (its scenario placement), the camera 2.6 below"),
     "a10_shine": (
         "levels\\a10\\a10", 12, 24,
         [(11.5, cam(-54.0, 4.0, 1.6, -90, -15)),
@@ -277,12 +336,77 @@ MOMENTS = {
          (49, cam(269.48, -577.3, 23.87, 240, -9)), (50, cam(269.48, -577.3, 23.87, 270, -9, 10))],
         "",
         "b40's BSP 8 (cells x1.12): a lamp-lit room, live from its emitter file; a slow pan"),
+    # (b40's BSP 8 again, its room's breakable glass windows (levels\\b30\\shaders\\glass floor, the breakable surfaces
+    # 0-2: 7 wu slanted panes over the lit troughs at the base of the room's walls): the script's camera in the room,
+    # low, looking at window 2 in the south wall, which is shot at 53 s (breakable_surface_break, from the camera)
+    "b40_glass": (
+        "levels\\b40\\b40", 50, 57,
+        [(46, "ai_erase_all"), (47, "switch_bsp 8"),
+         (49, cam(261.6, -584.0, 23.35, 285, -10)), (49.5, "cheat_teleport_to_camera"),
+         (53, "breakable_surface_break 2 261.6 -584.0 23.35")],
+        "",
+        "b40's BSP 8: a breakable glass window at the base of the room's south wall, shot and breaking"),
+    # (the same window, aimed at: from beside b40_glass's camera, a little higher, looking straight at BSP 8's pane 2
+    # (its middle at (265.45, -587.34, 23.02), a 7 unit slanted pane over the trough at the south wall's base; the
+    # room's lit column stands just north of it, at about (265.5, -584)); the shot from behind it (the trough's side), so
+    # Halo's big shards fly out into the room toward the camera and fall. The player is put at the camera (cheat_teleport_to_camera) in both glass moments: Halo makes
+    # a particle only in a cluster its local players' units can see (particles.c's new_particle_is_visible), so with
+    # the player left in another BSP no shard was ever made)
+    "b40_glass_near": (
+        "levels\\b40\\b40", 50, 57,
+        [(46, "ai_erase_all"), (47, "switch_bsp 8"),
+         (49, cam(262.5, -584.85, 24.2, 320, -16)), (49.5, "cheat_teleport_to_camera"),
+         (53, "breakable_surface_break 2 265.45 -590.0 22.0")],
+        "",
+        "b40's BSP 8 south window seen close and straight on from the room, shot and breaking into Halo's shards"),
+    "b40_shaft": (
+        "levels\\b40\\b40", 50, 60,
+        [(46, "ai_erase_all"), (47, "switch_bsp 3"),
+         (49, cam(44.553, -13.145, 48.62, 281.2, 71.9)), (50, cam(44.553, -13.145, 48.62, 281.2, 71.9))],
+        "",
+        "b40's BSP 3: a shaft of Covenant wall discs and light strips, looking up (a playtest report's view); held"),
+    # (b40's frozen pools, BSP 0 (levels\\b40\\shaders\\b40_cliff_ice at about (136, -62.6, -1) and (137, -38, -1)): the
+    # script's camera a unit over the ice, looking along it at a low angle, moved slowly sideways past it (lt2's
+    # reflections: the ice's Fresnel, its motion and stability)
+    "b40_ice": (
+        "levels\\b40\\b40", 50, 60,
+        [(46, "ai_erase_all"), (47, "switch_bsp 0"),
+         (49, cam(133.0, -74.0, 0.0, 90, -6)), (50, cam(141.0, -74.0, 0.0, 90, -6, 10))],
+        "",
+        "b40's frozen pools at a low angle, the camera moving slowly sideways past them"),
+    # (lt2's reflections on polished floors and water: the script's camera low over each, moved slowly sideways.
+    # d20's Covenant ship, BSP 3: a lamp-lit hall's floor (levels\\a50\\shaders\\covenant plate floor) at z -82.3)
+    "d20_covfloor": (
+        "levels\\d20\\d20", 8, 18,
+        [(3, "ai_erase_all"), (4, "switch_bsp 3"),
+         (7, cam(-21.0, -80.0, -81.6, 90, -6)), (8, cam(-9.0, -80.0, -81.6, 90, -6, 10))],
+        "",
+        "d20's Covenant ship: a lamp-lit hall's polished floor at a low angle, the camera moving slowly sideways"),
+    # (d40's open water, BSP 8: levels\\d40\\shaders\\d40_water at z -22.5 about (0, 760))
+    "d40_water": (
+        "levels\\d40\\d40", 7, 17,
+        [(3, "ai_erase_all"), (4, "switch_bsp 8"),
+         (6, cam(-10.0, 740.0, -18.0, 90, -8)), (7, cam(10.0, 740.0, -18.0, 90, -8, 10))],
+        "",
+        "d40's open water from a few units above it, the camera moving slowly sideways"),
     "c10_bsp1": (
         "levels\\c10\\c10", 50, 60,
         [(46, "ai_erase_all"), (47, "switch_bsp 1"),
          (49, cam(-53.16, -6.05, 2.86, -15, -9)), (50, cam(-53.16, -6.05, 2.86, 15, -9, 10))],
         "",
         "c10's BSP 1 (the worst cells: x3.60): a lamp-lit room, live from its emitter file; a slow pan"),
+    # (c10's swamp in its lavender fog, BSP 0, under the canopy (lt2_classic_drift.py's c10_swamp camera): the
+    # atmospheric fog opaque at 22 wu, the level in lt_fog_levels.c's table; a held camera)
+    "c10_swamp": (
+        "levels\\c10\\c10", 50, 54,
+        [(46, "ai_erase_all"), (49, cam(-138.0, -41.5, 39.8, 305, -6))],
+        "",
+        "c10's swamp in its fog under the canopy, a held camera"),
+    "c10_swampflash": (
+        "levels\\c10\\c10", 50, 58,
+        [(46, "ai_erase_all")] + [(t, f"unit_set_desired_flashlight_state {PLAYER} 1") for t in (47, 48, 49)],
+        "50-54 move=0,1; 50-58 look=0.1,0",
+        "c10's swamp in first person at night with the flashlight on, walking into the mist, a slow turn"),
     "d40_bsp4": (
         "levels\\d40\\d40", 7, 17,
         [(3, "ai_erase_all"), (4, "switch_bsp 4"),
@@ -449,7 +573,7 @@ def settings(moment, lighting):
     return env
 
 
-def play(host, label, build, moment, lighting, seconds):
+def play(host, label, build, moment, lighting, seconds, extra=()):
     """one side played on the rig: its video kept as ~/goat-rig/rt2-clips/<label>.mp4"""
     if host != "omarchy":
         who = owner_playing(host)
@@ -457,7 +581,7 @@ def play(host, label, build, moment, lighting, seconds):
             raise SystemExit(f"rt2_clips: {host}'s owner is playing ({who}); not starting")
     say(f"rt2_clips: playing {label} ({build}, ray-traced lighting {'on' if lighting else 'off'})")
     result = rig(host, "run", label, "--build", build, "--shared", "--size", SIZE, "--video", str(FPS),
-                 "--seconds", str(seconds), "--", *settings(moment, lighting), capture=True)
+                 "--seconds", str(seconds), "--", *settings(moment, lighting), *extra, capture=True)
     tail = (result.stdout + result.stderr).strip().splitlines()
     if result.returncode or not any("video" in line for line in tail):
         raise SystemExit(f"rt2_clips: {label}: the run failed:\n" + "\n".join(tail[-12:]))
@@ -522,6 +646,8 @@ def main():
     parser.add_argument("--out", help="a local folder for the side-by-side MP4s, sheets and stills")
     parser.add_argument("--seconds", type=float, default=420, help="each run's limit in real seconds (default 420)")
     parser.add_argument("--list", action="store_true", help="the moments")
+    parser.add_argument("--env", action="append", default=[], metavar="VAR=VALUE",
+                        help="a setting for the ray-traced sides only (a view or a switch to look at: HALO_LT2_VIEW=reflect)")
     args = parser.parse_args()
     if args.list:
         for name, moment in MOMENTS.items():
@@ -564,7 +690,8 @@ def main():
         for moment in moments:
             labels = [f"clips-{name}-{moment}-{i}"[:80] for i in (1, 2)]
             try:
-                runs = [pool.submit(play, args.host, label, ref, moment, lighting, args.seconds)
+                runs = [pool.submit(play, args.host, label, ref, moment, lighting, args.seconds,
+                                    args.env if lighting else ())
                         for label, (ref, lighting, _) in zip(labels, sides)]
                 left, right = (run.result() for run in runs)
                 compose(args.host, folder, moment, left, right, sides[0][2], sides[1][2], MOMENTS[moment][1])

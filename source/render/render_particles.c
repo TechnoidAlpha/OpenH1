@@ -31,6 +31,7 @@ symbols in this file:
 #include "units/units.h"
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 #include "rasterizer/rasterizer.h" /* port: (render_particles_cut_run) */
+int world_rt_particle_traced(long definition_index, long object_index); /* port: port/linux/game/world_rt.c */
 /* port: port/linux/game/spartan_link.c: a feed of the HUD's Spartan link is drawn */
 boolean spartan_link_drawing(void);
 
@@ -340,8 +341,11 @@ void render_particles(
 			boolean owned_by_local_player =
 				particle->local_player_index == local_player_index;
 
-			/* port: not the first-person weapon's with it hidden (view_fov.c) */
+			/* port: not the first-person weapon's with it hidden (view_fov.c);
+			nor a breakable pane's shard where the panes are the ray-traced
+			glass, its shards traced as it is (world_rt.c) */
 			if (render_location_visible(&particle->location) &&
+				!world_rt_particle_traced(particle->definition_index, particle->object_index) &&
 				viewmodel_draws_geometry(owned_by_local_player &&
 					TEST_FLAG(particle->flags, _particle_datum_dont_draw_third_person_bit)) &&
 				(!TEST_FLAG(

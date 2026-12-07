@@ -1075,8 +1075,13 @@ void rasterizer_water_draw(
 				mipmap_lod_bias.bits);
 			/* port: display.rt_reflections: the reflection's cube map (texture
 			3) traced, the level's water (its vertices in the world:
-			port/linux/src/d3d8_device.c) */
-			halo_rt_reflection(HALO_RT_REFLECTION_WATER);
+			port/linux/src/d3d8_device.c). Not the sky's water (a30's distant
+			lake and river, part of the sky's model): its vertices are the
+			sky's, not the world's, and it is a picture the sky draws, so it
+			reflects its own cube map as Halo draws it (traced, its reflection
+			was none, and with the ray-traced lighting it was drawn black) */
+			halo_rt_reflection(TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit) ?
+				HALO_RT_REFLECTION_NONE : HALO_RT_REFLECTION_WATER);
 			rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
 			halo_rt_reflection(HALO_RT_REFLECTION_NONE); /* port: (drawn) */
 			IDirect3DDevice8_SetTextureStageState(

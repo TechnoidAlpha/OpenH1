@@ -248,6 +248,11 @@ struct widget_instance *ui_widget_port_popup(
 	short local_player_index);
 void ui_widget_port_popups_close(
 	void);
+/* port: a widget's left in its parent, as it is drawn (its box's left, its
+offset, its anchor's move to the screen's edge and its move in the wide
+layout) */
+short ui_widget_port_left_in_parent(
+	struct widget_instance *widget);
 void main_screen_shell_load(
 	void);
 void network_game_reset_to_pregame_ui(

@@ -60,6 +60,10 @@ enum
 	tree's emitters alone (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLOW: no ray
 	meets them), lit by the frame's glows (halo_world_rt_glows) */
 	WORLD_RT_GLOW = 32,
+	/* (a GLOW instance's pad) the structure's own additive surfaces (its
+	glows), still: lt2's bake lights them, not the objects' glow lights
+	(xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_STILL_GLOW) */
+	WORLD_RT_INSTANCE_STILL_GLOW = 1 << 30,
 	/* the most glows a frame (xgpu_stream.h's XGPU_WORLD_RT_GLOWS) */
 	WORLD_RT_GLOWS = 1024,
 	/* the first-person models' owners (the skinned structures' keys: not
@@ -116,6 +120,10 @@ enum
 	unused), the mode in the top byte (0: no transmission, not traced) */
 	WORLD_RT_TRANSMISSION_COLOUR = 1,
 	WORLD_RT_TRANSMISSION_ALPHA = 2,
+	/* (a breakable pane's flying shard: its map Halo's sprite of it, clear
+	where the texel's alpha is at most the material's alpha cutoff, else the
+	colour alone, untextured) */
+	WORLD_RT_TRANSMISSION_SHAPE = 3,
 	WORLD_RT_TRANSMISSION_MODE_SHIFT = 24,
 	/* (its reflection: xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_MASK_*,
 	_REFLECTION_*) */
@@ -151,9 +159,14 @@ twice white) */
 position (the mesh's space), normal, tangent and binormal, its base map's
 coordinates, its lightmap's (the level's, two shorts of 1/32767), and its
 nodes and the first's weight (a model's) */
+/* (incident: a structure vertex's lightmap vertex's incident radiosity
+vector, world space, as the lightmap pass's vertex shader reads it: its
+direction the light's dominant one, its length squared how much of the
+light comes from it; 0 none) */
 struct world_rt_source_vertex
 {
 	float position[3], normal[3], tangent[3], binormal[3], uv[2];
+	float incident[3];
 	short lightmap_uv[2];
 	short nodes[2];
 	float weight;
@@ -256,6 +269,8 @@ struct world_rt_material_eval
 	/* (xgpu_stream.h's: the shader's intensity, its radiosity) */
 	float intensity[3], radiosity_power;
 };
+/* (pad: the still values, xgpu_stream.h's _material_frame's) */
+#define WORLD_RT_FRAME_STILL 0xFF000000u
 struct world_rt_material_frame
 {
 	unsigned int index;
@@ -311,6 +326,16 @@ once a frame */
 void world_rt_frame(unsigned long frame);
 /* the map unloaded (or the setting turned off): every mesh let go of */
 void world_rt_map_unloaded(void);
+/* the material pass: whether it is on (the ray-traced lighting's, where
+the scene has evaluated materials); a draw's shader (its definition's
+address) as its tag's index (NONE none); and the draw's material by that
+index, its permutation and whether it is an environment shader drawn on a
+model: its index among the scene's plus one, 0 none (and 0 with the pass
+off), its evaluation sent first (d3d8_device.c's
+halo_world_rt_material_draw, and a record's playback) */
+int world_rt_material_pass_on(void);
+long world_rt_material_shader(void const *shader);
+unsigned long world_rt_material_named(long shader, short permutation, int as_model);
 /* whether the last frame's scene held the object (a datum handle) with
 meshes of its own (not the structure's, not an item's box): a ray meets its
 shape, so the light-transport pass's sun shadow is cast by it */
@@ -394,6 +419,49 @@ long world_rt_source_structure_mesh(short bsp_index, struct world_rt_source_mesh
 /* the same with every transparent surface after (their materials and
 triangles last: lt_emitters.c's glowing surfaces) */
 long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_mesh *mesh);
+/* its breakable panes (the glass a shot breaks: structure_bsp's breakable
+surfaces, each one's materials), which world_rt_source_structure_mesh
+leaves out: how many (0 none), a pane's render mesh as that function makes
+the structure's (0: none, or one with nothing traced), and whether a pane
+is whole now (breakable_surface_extant: a broken one leaves the scene) */
+short world_rt_source_pane_count(short bsp_index);
+long world_rt_source_pane_mesh(short bsp_index, short pane, struct world_rt_source_mesh *mesh);
+int world_rt_source_pane_whole(short pane);
+/* the breakable panes' shards flying now: the game's particles of a
+material's breakable surface effect, not on an object, each its sprite as
+the game draws it (render_particles.c, render_sprite.c's build_sprite: its
+sequence's frame's sprite on its bitmap, at the particle's place, its
+orientation's basis, spin, mirroring and size): its sprite (its bitmap
+group's tag, the bitmap in it, its bounds in the bitmap's coordinates u0,
+u1, v0, v1 and registration point) and the sprite's corners' place in the
+world (position plus x times axes[0] plus y times axes[1], x and y the
+sprite's own: build_sprite's offset_x, offset_y); how many, at most most */
+struct world_rt_shard_sprite
+{
+	long bitmap;
+	short bitmap_index;
+	float bounds[4], registration[2];
+};
+struct world_rt_shard
+{
+	struct world_rt_shard_sprite sprite;
+	float position[3], axes[2][3];
+};
+long world_rt_source_shards(struct world_rt_shard *shards, long most);
+/* a pane's middle (breakable_surfaces' centroid; 0: none), and a shard's
+mesh of it: the sprite's quad (its corners at build_sprite's offsets in the
+plane z 0, its coordinates the sprite's), of the pane's glass with the
+sprite its shape (WORLD_RT_TRANSMISSION_SHAPE: 0 none) */
+int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3]);
+long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_shard_sprite const *sprite,
+	struct world_rt_source_mesh *mesh);
+/* whether a particle definition is a breakable surface's shard (its
+particles world_rt_source_shards') */
+int world_rt_source_shard_particle(long definition_index);
+/* the same's transparent surfaces the scene leaves out alone (those that
+let all light through: the additive ones, b40's energy column; world_rt.c's
+structure glows) */
+long world_rt_source_structure_glows(short bsp_index, struct world_rt_source_mesh *mesh);
 /* the detail a definition's model is drawn at (an object's, at its size on
 the screen; object_index -1 a view model's, the first-person weapon's or
 hands'), as render_model chooses it (models.c, display.model_detail's
@@ -403,6 +471,9 @@ count times the index of the object's choice of permutations among its
 definition's (world_rt_source_permutations_gather; the first that draws the
 same; 0 for a definition without a model) */
 short world_rt_source_detail(long definition, long object_index);
+/* an object's detail as world_rt_source_detail gives it, at its most
+detailed, whatever its size on the screen: lt2's still world's (world_rt.c) */
+short world_rt_source_detail_most(long definition, long object_index);
 /* a definition's details that draw geometry of their own (each as
 world_rt_source_detail could give it: the first detail of the same
 geometry), at most maximum; their count */
@@ -446,6 +517,17 @@ renderer demotes what it sees move); answered once an object handle, until
 world_rt_source_still_forget (a map unloaded). Read only */
 int world_rt_source_still(long object_index);
 void world_rt_source_still_forget(void);
+/* world_rt_source_still's and world_rt_source_placed's answers forgotten
+where the objects' next handle has gone back since the last call (their
+array emptied, a game state read: a handle answered for may name another
+object from then). Each frame */
+void world_rt_source_still_check(void);
+/* whether an object is one the level's lightmaps were made with: scenery,
+a machine, a control or a light fixture on no other object, standing at
+one of the scenario's placements of its definition (whatever its name or
+animations: it may move later, a door that opens). Answered once an object
+handle, until world_rt_source_still_forget. Read only */
+int world_rt_source_placed(long object_index);
 /* the map's objects' choices of permutations kept, each a definition's,
 for world_rt_source_detail and world_rt_source_details (an object's other
 choice kept as it is first drawn); forgotten as the map unloads */
@@ -519,6 +601,13 @@ maps; FALSE where it is not a glow the light tree runs (a cube or
 screen-space first map, one scaled by distance, a numeric display) */
 int world_rt_source_glow(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
 	struct world_rt_source_map maps[4]);
+/* the same still, at game time 0 (its maps' animations and functions at
+their start), so it is the same every frame and the bake's light of it is
+too: shading an object's (its functions and change colours: a field
+generator's colour is its change colour), NULL the structure's, drawn with
+no animation as the structure's draws are */
+int world_rt_source_glow_still(long shader, struct world_rt_source_shading const *shading, struct world_rt_glow *glow,
+	struct world_rt_source_map maps[4]);
 /* the frame's glows (as xgpu_stream.h's WORLD_AO_MESH _GLOWS), sent before
 its instances as they change */
 void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count);
@@ -531,6 +620,8 @@ enum
 	WORLD_RT_FACTS_TEXTURES = 12,
 	/* (an instance's facts' still bit: xgpu_stream.h's XGPU_WORLD_RT_FACT_STILL) */
 	WORLD_RT_FACT_STILL = 1,
+	/* (and its placed bit: xgpu_stream.h's XGPU_WORLD_RT_FACT_PLACED) */
+	WORLD_RT_FACT_PLACED = 2,
 };
 void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned long count);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in

@@ -12,10 +12,12 @@
 // distance (clamped to 3 cells) toward each of the six axes' sides, by which a reader tells whether a point is in its
 // view (Chebyshev's bound, as Majercik et al.'s irradiance fields, "Dynamic Diffuse Global Illumination with
 // Ray-Traced Irradiance Fields", JCGT 2019, with six directions in place of their octahedral map). Its texels in the
-// atlas (LT2_IMAGE_PROBES, RGBA16F): 0 (L0 rgb, validity), 1 to 3 (L1 x, y, z rgb, 0), 4 to 6 (x, y, z: the mean
-// and mean square toward + then -), 7 its rays' record (the bake's mean light at its hits, their mean albedo, the
-// sky's mean radiance, the share the bake lit plus 64 times the share not a number). A slot's stamp (the state
-// buffer) names the cell and generation it holds; a slot read for another cell is none.
+// atlas (LT2_IMAGE_PROBES, RGBA16F): 0 (L0 rgb, validity), 1 to 3 (L1 x, y, z rgb, and in their alphas the floor's
+// gain's r, g, b: lt2_probes_fill.comp's lt2_probes_floor, 1 none), 4 to 6 (x, y, z: the mean
+// and mean square toward + then -), 7 its rays' record (the bake's mean light at its hits, the lamps' share of its
+// light (lt2_probes_fill.comp's lt2_probes_lamp_share: the air's light reads it), the sky's mean radiance, the share
+// the bake lit plus 64 times the share not a number). A slot's stamp (the state buffer) names the cell and generation
+// it holds; a slot read for another cell is none.
 
 #ifndef LT2_PROBES_GLSL
 #define LT2_PROBES_GLSL
@@ -136,14 +138,67 @@ vec4 lt2_harmonics_direction(Lt2Harmonics h)
     return vec4(band / length_band, clamp(share, 0.0, 1.0));
 }
 
+// the receiver's own body, for a moving object's pixel (lane G's R, lt2_movers_shapes.glsl): the grid's probes never see
+// the objects that move, so a probe inside the receiver's own body holds the light of the space the body fills (d40's
+// engine pistons: the pit each stands in, read through it), not light its surface can receive; lt2_probes_cascade_as
+// passes over those, and adds the weights it would have given every probe (all) and those it kept (kept): kept over
+// all is how much of the light about the point the grid can tell. Each body a box (centre, its unit axes, half
+// extents) or, its extents' x negative, a capsule (a in the centre's place, b in the axes' first column, the radius
+// the extents' y). None unless a caller sets them (and clears the sums)
+#define LT2_PROBES_BODIES 4
+int lt2_probes_body_count = 0;
+float lt2_probes_body_all = 0.0, lt2_probes_body_kept = 0.0;
+vec3 lt2_probes_body_centre[LT2_PROBES_BODIES];
+mat3 lt2_probes_body_axes[LT2_PROBES_BODIES];
+vec3 lt2_probes_body_extents[LT2_PROBES_BODIES];
+
+bool lt2_probes_in_body(vec3 x)
+{
+    for (int k = 0; k < lt2_probes_body_count; k++)
+    {
+        vec3 e = lt2_probes_body_extents[k];
+        if (e.x >= 0.0)
+        {
+            vec3 local = abs(transpose(lt2_probes_body_axes[k]) * (x - lt2_probes_body_centre[k]));
+            if (all(lessThan(local, e)))
+                return true;
+        }
+        else
+        {
+            vec3 a = lt2_probes_body_centre[k], ba = lt2_probes_body_axes[k][0] - a, pa = x - a;
+            float h = dot(ba, ba) > 0.0 ? clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0) : 0.0;
+            if (length(pa - ba * h) < e.y)
+                return true;
+        }
+    }
+    return false;
+}
+
+// how far inside a cascade's box the point p, for a receiver of normal n, is: 0 within its outermost cell, 1 from
+// four cells in, between them linearly (lt2_probes_cascade_as's weight, where it finds probes; 0 outside the box)
+float lt2_probes_inside(int cascade, vec3 p, vec3 n)
+{
+    float s = lt2_probes_spacing(cascade);
+    if (!(s > 0.0))
+        return 0.0;
+    ivec3 origin = lt2_probes_origin(cascade);
+    vec3 q = (p + n * (0.25 * s)) / s - LT2_PROBES_OFFSET;
+    vec3 inside = min(q - vec3(origin), vec3(origin + LT2_PROBES_SIDE - 1) - q);
+    return clamp((min(inside.x, min(inside.y, inside.z)) - 1.0) / 3.0, 0.0, 1.0);
+}
+
 // the still light at p (a receiver of normal n) from one cascade's 8 probes about it, weighted by where they are,
 // whether they are filled and in the open, which side of the receiver they are on and whether p is in their view.
 // weight: the cascades' blend (1 well inside the box, falling to 0 over its last cells); false where p is outside
-// the box or no probe about it counts
-bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out Lt2Harmonics h, out float weight)
+// the box or no probe about it counts. held: each probe's harmonics times its floor's gain (an object's light, held to
+// the lightmap under it as the game's object lighting is), else as filled (the air's, the reflections')
+// (lamps: the luminance of the lamps' part of h's L0, each probe's by its share, texel 7's g)
+bool lt2_probes_cascade_lamps(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmonics h, out float weight,
+    out float lamps)
 {
     h = Lt2Harmonics(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
     weight = 0.0;
+    lamps = 0.0;
     float s = lt2_probes_spacing(cascade);
     if (!(s > 0.0))
         return false;
@@ -155,11 +210,10 @@ bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out Lt2Harmonics h, out flo
     if (any(lessThan(base, origin)) || any(greaterThan(base + 1, origin + LT2_PROBES_SIDE - 1)))
         return false;
     vec3 f = q - vec3(base);
-    vec3 inside = min(q - vec3(origin), vec3(origin + LT2_PROBES_SIDE - 1) - q);
-    weight = clamp((min(inside.x, min(inside.y, inside.z)) - 1.0) / 3.0, 0.0, 1.0);
+    weight = lt2_probes_inside(cascade, p, n);
     uint generation = lt2_probes_generation();
     Lt2Harmonics sum = h;
-    float total = 0.0;
+    float total = 0.0, lamp_sum = 0.0;
     for (int corner = 0; corner < 8; corner++)
     {
         ivec3 step = ivec3(corner & 1, (corner >> 1) & 1, corner >> 2);
@@ -201,10 +255,21 @@ bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out Lt2Harmonics h, out flo
         if (w < 0.2)
             w = w * w * w * 25.0;
         w *= trilinear.x * trilinear.y * trilinear.z;
-        vec3 lx = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 1)).rgb;
-        vec3 ly = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 2)).rgb;
-        vec3 lz = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 3)).rgb;
-        sum.l0 += w * t0.rgb;
+        if (lt2_probes_body_count > 0)
+        {
+            lt2_probes_body_all += w * weight;
+            if (lt2_probes_in_body(probe))
+                continue;
+            lt2_probes_body_kept += w * weight;
+        }
+        vec4 tx = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 1));
+        vec4 ty = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 2));
+        vec4 tz = lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 3));
+        vec3 gain = held && tx.a > 0.0 && ty.a > 0.0 && tz.a > 0.0 ? vec3(tx.a, ty.a, tz.a) : vec3(1.0);
+        vec3 lx = tx.rgb * gain, ly = ty.rgb * gain, lz = tz.rgb * gain;
+        sum.l0 += w * t0.rgb * gain;
+        lamp_sum += w * dot(t0.rgb * gain, vec3(0.2126, 0.7152, 0.0722)) *
+            clamp(lt2_fetch(LT2_IMAGE_PROBES, lt2_probes_texel(cascade, slot, 7)).g, 0.0, 1.0);
         sum.lx += w * lx;
         sum.ly += w * ly;
         sum.lz += w * lz;
@@ -216,7 +281,19 @@ bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out Lt2Harmonics h, out flo
         return false;
     }
     h = Lt2Harmonics(sum.l0 / total, sum.lx / total, sum.ly / total, sum.lz / total);
+    lamps = lamp_sum / total;
     return true;
+}
+
+bool lt2_probes_cascade_as(int cascade, vec3 p, vec3 n, bool held, out Lt2Harmonics h, out float weight)
+{
+    float lamps;
+    return lt2_probes_cascade_lamps(cascade, p, n, held, h, weight, lamps);
+}
+
+bool lt2_probes_cascade(int cascade, vec3 p, vec3 n, out Lt2Harmonics h, out float weight)
+{
+    return lt2_probes_cascade_as(cascade, p, n, false, h, weight);
 }
 
 // (HALO_LT2_MOVERS_DEBUG's view of the finer cascade about p: magenta the grid not read; else r 1 inside the box, g
@@ -248,7 +325,8 @@ vec3 lt2_probes_debug(vec3 p, vec3 n)
 }
 
 // (HALO_LT2_MOVERS_DEBUG=2: the nearest probe's record of its rays (texel 7), each 1 past 0.05: r the bake's mean light
-// at its hits (E / pi), g their mean albedo, b the sky's mean radiance where they left; =3: its zeroth band, x 4)
+// at its hits (E / pi), g the lamps' share of its light, b the sky's mean radiance where they left; =3: its zeroth
+// band, x 4)
 vec3 lt2_probes_debug_probe(vec3 p, int mode)
 {
     if (!lt2_probes_live())

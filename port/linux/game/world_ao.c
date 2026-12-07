@@ -723,6 +723,34 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	bake holds the sun's direct light too, up to WORLD_AO_INDIRECT; 0, an
 	interior's bake, all of it: xgpu.h's XGPU_AMBIENT_OCCLUSION_INDIRECT) */
 	world_ao.grid[0][3] = lt_lights_pass_on() && world_proxies_source_sky_outdoor() > 0.0f ? WORLD_AO_INDIRECT : 0.0f;
+	/* (with the ray-traced lighting, each owner slot's object's lighting
+	points, where the game samples its lighting: the lighting measures its
+	own light there against the model's pixels', xgpu_stream.h's block's
+	lighting) */
+	if (lt_lights_pass_on())
+	{
+		static float points[WORLD_PROXY_MAXIMUM_PER_WINDOW][5][4];
+		char done[WORLD_PROXY_MAXIMUM_PER_WINDOW];
+		int slots = 0;
+		long index;
+
+		memset(points, 0, sizeof(points));
+		memset(done, 0, sizeof(done));
+		for (index = 0; index < world_ao.count; index++)
+		{
+			int slot = (int)world_ao.proxies[index].v[1][3];
+
+			if (slot < 0 || slot >= WORLD_PROXY_MAXIMUM_PER_WINDOW || done[slot])
+				continue;
+			done[slot] = 1;
+			(void)world_scene_lighting_samples(world_ao.owners[index], points[slot]);
+			if (slot + 1 > slots)
+				slots = slot + 1;
+		}
+		halo_world_ao_lighting((float const (*)[5][4])points, slots);
+	}
+	else
+		halo_world_ao_lighting(NULL, 0);
 	halo_world_ao_window((float const (*)[4])field, (float const (*)[4])parameters,
 		(float const (*)[3][4])world_ao.proxies, (int)world_ao.count, (float const (*)[4])world_ao.grid,
 		(unsigned int const (*)[4])world_ao.cells);

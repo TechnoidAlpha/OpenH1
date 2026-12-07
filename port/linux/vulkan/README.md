@@ -140,7 +140,14 @@ clears ask for; `HALO_VULKAN_STATS` counts the clears drawn.
 `display.prepare_shaders` uses the shared per-map enumeration before play.
 Fixed VR composition pipelines are made at VR initialization. A new scene
 pipeline after preparation logs `pipeline missed map preparation`, with the
-variant that needs coverage.
+variant that needs coverage, and is made on the compilers, its draws left
+out until it is. One that a pass in play still makes on the render thread
+(or waits for there) longer than 10 ms logs `a pipeline made (or waited
+for) on the render thread in play`, with its time and where it was asked
+for from (an offset from `xgpu_vulkan_pipeline`): the frame stops for that
+long. The ray-traced lighting's
+compose is prepared for every colour a window's view may be drawn into
+(BGRA8, RGBA8, RGB10A2, RGBA16F), since it must draw in every frame.
 
 Configuring once fetches the Khronos Vulkan headers (a pinned release, checked
 by SHA-256) into `build/<build>/third_party` (`build/linux_x86_64/third_party`,
@@ -169,6 +176,8 @@ four multiview views and fragment storage-buffer atomics.
 | `HALO_VULKAN_RT_SHADOWS_VIEW=1` | `display.shadows` `"ray_traced"`'s volumes shown magenta on the level and their rays' hits green, in place of the shadows. For checking only |
 | `HALO_LIGHT_SHADOWS_VIEW=1` | `display.shadows` `"ray_traced"`'s dynamic lights' shadows (lane B): the level darkened, each shadowed light drawn in its channel's tint (green, blue, yellow, cyan) where its disk is seen and red where not, magenta where the surfaces read the stand-in; the chosen lights (and any projectile's not chosen) logged once a second, each frame one is a projectile's. `2`: a pixel a light reaches half seen (the mask's writes and reads); `3`: no owner left out; `4`: each ray back into its surface (the scene bound); `5`: each ray toward `HALO_LIGHT_SHADOWS_POINT` (`x,y,z`, inside an object). For checking only |
 | `HALO_VULKAN_RT_FLIP=1` | `"ray_traced"`'s objects' triangles' facing turned (`VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR`), to check which way they face. For checking only |
+| `HALO_RT_STRICT_MEMORY=1` | Every buffer of the ray-traced scene in memory of its own, never a block's range (`xgpu_vulkan_rt.c`'s `rt_buffer_make`): a buffer let go of is unmapped at once, so a read of it after it is let go of faults rather than reading what took its place. For checking only (#1765) |
+| `HALO_RT_SCENE_REMAKE=<n>` | Every `n`th scene's top level made again, as one the instances outgrew is (`rt_scene_room`): with `HALO_RT_STRICT_MEMORY`, the stress that found #1765 (a descriptor set kept by a top level's handle after it was let go of). For checking only |
 | `HALO_VULKAN_NO_SUBGROUPS=1` | Shaders made as for a device without the subgroups' bitwise operations in pixel shaders (`display.ambient_occlusion` `"world"`'s proxies walked a pixel at a time: `docs/world-ao.md`, "Where the time goes") |
 | `HALO_VULKAN_DISCARDS=0`, `=1` | Every attachment stored, passes recorded in the main command buffer as drawn: discards off (they are on by default on a tiler, off on an immediate GPU: attachments stored only where something later reads them, multisampled targets resolved in their pass and, with lazily allocated memory, transient, passes put aside; above); `=1`: on, whatever the GPU |
 | `HALO_VULKAN_ASIDE=0` | With `HALO_VULKAN_DISCARDS`: no passes put aside, no buffers renamed (above) |

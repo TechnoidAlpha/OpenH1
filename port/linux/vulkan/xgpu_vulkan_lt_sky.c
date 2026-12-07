@@ -51,11 +51,17 @@ their targets keep what they hold, and the map its tables, exactly what
 they would draw. The roles are fixed (LOW from map into work, HIGH from
 work into other, TABLE from other into map), so nothing is swapped.
 
-This departs from the bake on purpose: the lightmap tool lit a level by
-the sky tag's dome and wide fills, its model of the sky; the pass lights
-it by the sky the player sees (xgpu_vulkan_lt.c's lt_sky_stand_in drops
-those rows). Where the sky is no light (light 0: HALO_LT_SKY_LIGHT=0,
-comparing; HALO_LT_KIND_OFF's dome) the map is what a ray sees alone.
+The old light pass lit a level by this map, the sky the player sees, in
+place of the sky tag's dome and wide fills (xgpu_vulkan_lt.c's
+lt_sky_stand_in dropped those rows). lt2's bake does not: the lightmap tool
+lit a level by the tag's dome and fills, its model of the sky, and lt2's
+light terms are the tool's, so the sky of the bake and of lane G's probes
+is the tag's (lt/lt2_sky_tag.glsl; at a30's dusk this map is much darker
+than the tag's dome and fill, and the still light was some 0.4 of the
+lightmap's in shade). The map is what a ray that leaves the scene shows:
+the reflections' sky, and the air's. Where the sky is no light (light 0:
+HALO_LT_SKY_LIGHT=0, comparing; HALO_LT_KIND_OFF's dome) the map is what a
+ray sees alone.
 
 HALO_LT_SKY_DUMP=<file> (checking): the next map made, written once as
 "LTSK", its width and height (uint32 each), 0, then its texels as RGBA
