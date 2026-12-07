@@ -93,3 +93,4 @@ ROYALE_WEAK void royale_insertion_redeploy(long player_index) { (void)player_ind
 ROYALE_WEAK boolean royale_insertion_jump(long player_index) { (void)player_index; return FALSE; }
 
 ROYALE_WEAK boolean royale_insertion_creating(void) { return FALSE; }
+ROYALE_WEAK boolean royale_vehicles_creating(void) { return FALSE; }

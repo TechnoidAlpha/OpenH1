@@ -1813,7 +1813,8 @@ boolean royale_insertion_running(void)
 
 boolean royale_insertion_creating(void)
 {
-	return insertion.creating;
+	/* (and Glassed's vehicles: royale_vehicles.c) */
+	return insertion.creating || royale_vehicles_creating();
 }
 
 boolean royale_insertion_jump(long player_index)

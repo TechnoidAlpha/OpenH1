@@ -492,8 +492,11 @@ void royale_insertion_redeploy(long player_index);
 boolean royale_insertion_jump(long player_index);
 
 /* (insertion) TRUE while the insertion lane makes its own objects (its
-Pelicans): the game engine's remap leaves them as they are */
+Pelicans), or Glassed's vehicles lane makes its vehicles
+(royale_vehicles_creating): the game engine's remap leaves them as they are */
 boolean royale_insertion_creating(void);
+/* (vehicles) TRUE while the vehicles lane makes the island file's vehicles */
+boolean royale_vehicles_creating(void);
 
 /* (the game's scoreboard and carnage report, game_engine.c) a player's
 place by their squad's, from 0 (the squads tie), NONE while their squad is
