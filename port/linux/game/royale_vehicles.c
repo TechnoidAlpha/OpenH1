@@ -14,6 +14,10 @@ Who does what:
   modes would refuse it: royale_insertion_creating, which the game engine's
   remap asks, says TRUE while it is made. The network carries the vehicles to
   the clients, as it carries the Pelicans.
+- The host logs each made vehicle each match second, and at once when its
+  dead bit, its riders or its side of the fire's front changes; every machine
+  logs its count of vehicles by kind at match second 60 and at RESULTS' first
+  tick, and a client its own view of the vehicles each second.
 
 Tests: HALO_ROYALE_VEHICLES=make, or make:<second>:<slot> (read strictly,
 royale_vehicles_switch_parse; anything else is refused with one line and the
@@ -45,6 +49,10 @@ void platform_log(char const *format, ...);
 
 /* (a test's) the latest match second the switch may name: an hour */
 #define ROYALE_VEHICLES_MAXIMUM_SECOND 3600
+/* the match second every machine counts its vehicles at */
+#define ROYALE_VEHICLES_COUNT_SECOND 60
+/* a vehicle's riders as the log writes them */
+#define ROYALE_VEHICLES_RIDERS_TEXT 96
 
 /* (damage.c's struct damage_resistance flags) */
 enum
@@ -57,11 +65,18 @@ static char const *const royale_vehicles_tags[NUMBER_OF_ROYALE_GLASSED_VEHICLE_K
 	"vehicles\\ghost\\ghost" };
 static char const *const royale_vehicles_names[NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS] = { "warthog", "ghost" };
 
-/* a vehicle the host made (its number the island file's) */
+/* a vehicle the lane watches: the host's, one it made (its number the
+island file's); a client's, one it found */
 struct royale_vehicles_watched
 {
 	long object_index; /* NONE: not made */
 	short kind;
+	/* what the last line said: gone (logged once), its dead bit, behind the
+	front, its riders */
+	boolean gone;
+	boolean dead;
+	boolean behind;
+	char riders[ROYALE_VEHICLES_RIDERS_TEXT];
 };
 
 static struct
@@ -76,9 +91,13 @@ static struct
 	(royale_vehicles_creating) */
 	boolean made;
 	boolean creating;
-	/* the vehicles made */
+	/* the vehicles watched, and the match second last logged (NONE none) */
 	short count;
 	struct royale_vehicles_watched vehicles[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+	long last_second;
+	/* every machine's count lines: at match second 60, at RESULTS */
+	boolean counted;
+	boolean counted_results;
 } royale_vehicles;
 
 static boolean royale_vehicles_authority(
@@ -134,6 +153,13 @@ static boolean royale_vehicles_switch_parse(
 	*second = numbers[0];
 	*slot = numbers[1];
 	return TRUE;
+}
+
+/* the match's whole seconds */
+static long royale_vehicles_second(
+	void)
+{
+	return royale_match_time() / MAX(royale_seconds_to_ticks(1.0f), 1);
 }
 
 /* ---- making them (the host's) */
@@ -214,6 +240,140 @@ static void royale_vehicles_make(
 	}
 }
 
+/* ---- watching them */
+
+/* (a client's) the vehicles of the kinds the island file may list that it
+has not found yet, in the order its objects are held */
+static void royale_vehicles_find(
+	void)
+{
+	struct object_iterator iterator;
+
+	object_iterator_new(&iterator, _object_mask_vehicle, 0);
+	while (object_iterator_next(&iterator) && royale_vehicles.count < ROYALE_GLASSED_MAXIMUM_VEHICLES)
+	{
+		char const *name = tag_get_name(object_get(iterator.index)->definition_index);
+		short kind;
+		short index;
+
+		for (kind = 0; kind < NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS; kind++)
+		{
+			if (name && !strcmp(name, royale_vehicles_tags[kind]))
+				break;
+		}
+		if (kind == NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS)
+			continue;
+		for (index = 0; index < royale_vehicles.count; index++)
+		{
+			if (royale_vehicles.vehicles[index].object_index == iterator.index)
+				break;
+		}
+		if (index < royale_vehicles.count)
+			continue;
+		royale_vehicles.vehicles[royale_vehicles.count].object_index = iterator.index;
+		royale_vehicles.vehicles[royale_vehicles.count].kind = kind;
+		royale_vehicles.count++;
+	}
+}
+
+/* a vehicle's player riders: "<slot>:<state>:<seat>" each */
+static void royale_vehicles_riders(
+	long vehicle_index,
+	char *text,
+	short size)
+{
+	long child_index;
+	short length = 0;
+
+	text[0] = 0;
+	for (child_index = object_get(vehicle_index)->object.first_child_object_index; child_index != NONE;
+		child_index = object_get(child_index)->object.next_object_index)
+	{
+		struct object_datum *child = object_get(child_index);
+		struct unit_datum *unit = (struct unit_datum *)child;
+
+		if (!TEST_FLAG(_object_mask_unit, child->object.type) || unit->unit.player_index == NONE)
+			continue;
+		snprintf(text + length, (size_t)(size - length), "%s%ld:%d:%d", length ? " " : "",
+			(long)DATUM_INDEX_TO_ABSOLUTE_INDEX(unit->unit.player_index), royale_player_state(unit->unit.player_index),
+			unit->unit.parent_seat_index);
+		length = (short)strlen(text);
+	}
+}
+
+/* each vehicle watched: its line each match second, and at once when its
+dead bit, its riders or its side of the front changes; gone once */
+static void royale_vehicles_watch(
+	boolean second_line)
+{
+	long second = royale_vehicles_second();
+	short index;
+
+	for (index = 0; index < royale_vehicles.count; index++)
+	{
+		struct royale_vehicles_watched *vehicle = &royale_vehicles.vehicles[index];
+		struct object_datum *object;
+		struct object_header_datum *header;
+		char riders[ROYALE_VEHICLES_RIDERS_TEXT];
+		boolean dead;
+		boolean behind;
+		real depth;
+
+		if (vehicle->object_index == NONE || vehicle->gone)
+			continue;
+		/* (the same object, never a stale index: the engine may delete a
+		vehicle itself, its riders with it) */
+		object = object_try_and_get(vehicle->object_index);
+		if (!object || !TEST_FLAG(_object_mask_vehicle, object->object.type))
+		{
+			vehicle->gone = TRUE;
+			platform_log("royale vehicles: %d gone at second %ld", index, second);
+			continue;
+		}
+		header = object_header_get(vehicle->object_index);
+		dead = TEST_FLAG(object->object.damage_flags, _object_dead_bit) != 0;
+		depth = royale_beam_depth(&object->object.position);
+		behind = depth > 0.0f;
+		royale_vehicles_riders(vehicle->object_index, riders, (short)sizeof(riders));
+		if (second_line || dead != vehicle->dead || behind != vehicle->behind || strcmp(riders, vehicle->riders))
+		{
+			platform_log("royale vehicles: %d second %ld at (%.2f, %.2f, %.2f) depth %.1f vitality %.3f dead %d active %d "
+				"riders [%s] object %lx%s", index, second, object->object.position.x, object->object.position.y,
+				object->object.position.z, depth, object->object.body_vitality, dead,
+				TEST_FLAG(header->flags, _object_header_active_bit) != 0, riders, vehicle->object_index,
+				second_line ? "" : " (change)");
+		}
+		vehicle->dead = dead;
+		vehicle->behind = behind;
+		strcpy(vehicle->riders, riders);
+	}
+}
+
+/* every machine's count of its vehicles, by kind */
+static void royale_vehicles_count_line(
+	void)
+{
+	struct object_iterator iterator;
+	short counts[4] = { 0, 0, 0, 0 };
+
+	object_iterator_new(&iterator, _object_mask_vehicle, 0);
+	while (object_iterator_next(&iterator))
+	{
+		char const *name = tag_get_name(object_get(iterator.index)->definition_index);
+
+		if (name && strstr(name, "warthog"))
+			counts[0]++;
+		else if (name && strstr(name, "ghost"))
+			counts[1]++;
+		else if (name && strstr(name, "pelican"))
+			counts[2]++;
+		else
+			counts[3]++;
+	}
+	platform_log("royale vehicles: this machine has %d vehicles: warthog %d, ghost %d, pelican %d, other %d",
+		counts[0] + counts[1] + counts[2] + counts[3], counts[0], counts[1], counts[2], counts[3]);
+}
+
 /* ---- the lane */
 
 void royale_vehicles_start(
@@ -242,10 +402,36 @@ void royale_vehicles_start(
 void royale_vehicles_tick(
 	void)
 {
+	enum royale_phase phase = royale_phase();
+	long second;
+
 	if (!royale_vehicles.switch_on || !royale_glassed())
 		return;
-	if (royale_vehicles_authority() && !royale_vehicles.made && royale_phase() == ROYALE_PHASE_INSERTION)
-		royale_vehicles_make();
+	second = royale_vehicles_second();
+	if (royale_vehicles_authority())
+	{
+		if (!royale_vehicles.made && phase == ROYALE_PHASE_INSERTION)
+			royale_vehicles_make();
+	}
+	else if (phase != ROYALE_PHASE_LOBBY && second != royale_vehicles.last_second)
+	{
+		royale_vehicles_find();
+	}
+	if (phase != ROYALE_PHASE_LOBBY)
+	{
+		royale_vehicles_watch(second != royale_vehicles.last_second);
+		royale_vehicles.last_second = second;
+	}
+	if (!royale_vehicles.counted && second >= ROYALE_VEHICLES_COUNT_SECOND)
+	{
+		royale_vehicles.counted = TRUE;
+		royale_vehicles_count_line();
+	}
+	if (!royale_vehicles.counted_results && phase == ROYALE_PHASE_RESULTS)
+	{
+		royale_vehicles.counted_results = TRUE;
+		royale_vehicles_count_line();
+	}
 }
 
 /* (core: game_engine.c's remap, through royale_insertion_creating) */
@@ -272,5 +458,12 @@ void royale_vehicles_reset(
 
 		vehicle->object_index = NONE;
 		vehicle->kind = NONE;
+		vehicle->gone = FALSE;
+		vehicle->dead = FALSE;
+		vehicle->behind = FALSE;
+		vehicle->riders[0] = 0;
 	}
+	royale_vehicles.last_second = NONE;
+	royale_vehicles.counted = FALSE;
+	royale_vehicles.counted_results = FALSE;
 }
