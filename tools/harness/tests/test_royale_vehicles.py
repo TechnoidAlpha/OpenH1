@@ -1,7 +1,9 @@
 """Glassed's island file's vehicles (port/linux/game/royale_config.c's [[vehicle]] table): up to eight, each of exactly
 three keys, each once (a kind of "warthog" or "ghost", a place inside the play bounds and outside the gulag's and every
 blocked box, a yaw in radians from -pi to pi), or the whole file is refused; Royale's reader skips them; the hash takes
-them only when a file has some, beacons or not, so Glassed's shipped b30 and a file of beacons alone hash as before."""
+them only when a file has some, beacons or not, so Glassed's shipped b30 and a file of beacons alone hash as before.
+The test's switch that makes them (port/linux/game/royale_vehicles.c's royale_vehicles_switch_parse) is read
+strictly: "make" or "make:<second>:<slot>" in whole numbers in range, or nothing."""
 
 import re
 import sys
@@ -10,9 +12,10 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from harness import CHECK_FAILED, build, enum_with, mutated, read, run, skip_without_32_bit_abi, structure  # noqa: E402
+from harness import (CHECK_FAILED, build, constant, enum_with, function, mutated, read, run,  # noqa: E402
+                     skip_without_32_bit_abi, structure)
 
-CASES = ["vehicles-read", "royale-skips", "pinned-hashes", "hash-tiers", "refusals"]
+CASES = ["vehicles-read", "royale-skips", "pinned-hashes", "hash-tiers", "refusals", "switch-parse"]
 
 # a check taken out, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -86,6 +89,21 @@ NEGATIVE_CONTROLS = {
                            "a file of one beacon hashes to"),
 }
 
+# (the switch) a fault in its reading, the case that must catch it, and the check's message it must fail at
+SWITCH_CONTROLS = {
+    # a slot past the players' taken
+    "slot-unbounded": (("ROYALE_MAXIMUM_PLAYERS - 1 };", "999999999 };"), "switch-parse", '"make:40:128" read'),
+    # a missing slot read as slot 0 (as atol read one)
+    "missing-slot-read": (("\t\tif (*cursor != ':')\n\t\t\treturn FALSE;\n\t\tcursor++;",
+                           "\t\tif (*cursor == 0)\n\t\t\tbreak;\n\t\tif (*cursor != ':')\n\t\t\treturn FALSE;\n"
+                           "\t\tcursor++;"), "switch-parse", '"make:40" read'),
+    # anything after the slot taken as the end
+    "trailing-text-read": (("\tif (*cursor != 0)\n\t\treturn FALSE;\n\tif (numbers[0] < 1)", "\tif (numbers[0] < 1)"),
+                           "switch-parse", '"make:40:1x" read'),
+    # match second 0 taken
+    "second-zero-read": (("\tif (numbers[0] < 1)\n\t\treturn FALSE;\n", ""), "switch-parse", '"make:0:0" read'),
+}
+
 # the cases (and so their controls) whose results are bytes of the game's 32-bit ABI
 ABI_DEPENDENT = {
     "pinned-hashes": "the hashes are of the structs' bytes as the game's 32-bit ABI lays them out",
@@ -99,7 +117,7 @@ STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royal
               "royale_glassed_config", "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
 
 
-def generated(fault=None):
+def generated(fault=None, switch_fault=None):
     royale = read("port/linux/game/royale.h")
     body = read("port/linux/game/royale_config.c")
     body = re.sub(r'^#include [<"].*[>"]$', "", body, flags=re.M)
@@ -112,7 +130,14 @@ def generated(fault=None):
     head += "\n" + "\n".join(structure(royale, name) for name in STRUCTURES) + "\n"
     # (the built-in configs as the game has them: Royale's and Glassed's, tools/royale_maps.py's)
     head += "#include <math.h>\n#include <stddef.h>\n" + read("port/linux/game/royale_maps.inc") + "\n"
-    return (("royale_config.inc", head + body),)
+    vehicles = read("port/linux/game/royale_vehicles.c")
+    code = function(vehicles, "royale_vehicles_switch_parse")
+    if switch_fault:
+        code = mutated(code, *switch_fault)
+    limits = "".join(f"#define {name} {constant(source, name)}\n" for name, source in (
+        ("ROYALE_VEHICLES_MAXIMUM_SECOND", vehicles),
+        ("ROYALE_MAXIMUM_PLAYERS", royale + read("port/linux/include/halo_port_limits.h"))))
+    return (("royale_config.inc", head + body), ("royale_vehicles_switch.inc", limits + code))
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -128,6 +153,17 @@ def test_negative_control(control):
     fault, case, message = NEGATIVE_CONTROLS[control]
     skip_without_32_bit_abi(ABI_DEPENDENT, control, case)
     status, output = run(build("royale_vehicles", generated(fault)), case)
+    assert status == CHECK_FAILED, \
+        f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
+    assert message in output, \
+        f"royale_vehicles with a fault ({control}) failed '{case}' at another check, not '{message}': {output}"
+
+
+@pytest.mark.parametrize("control", SWITCH_CONTROLS)
+def test_switch_negative_control(control):
+    """each fault in the switch's reading fails at the check its control names"""
+    fault, case, message = SWITCH_CONTROLS[control]
+    status, output = run(build("royale_vehicles", generated(switch_fault=fault)), case)
     assert status == CHECK_FAILED, \
         f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
     assert message in output, \

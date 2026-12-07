@@ -376,6 +376,11 @@ void royale_bots_tick(void);
 void royale_scale_start(struct royale_map_config const *config);
 void royale_scale_tick(void);
 
+/* (Glassed's, a test's alone: HALO_ROYALE_VEHICLES) the island file's
+vehicles (royale_vehicles.c) */
+void royale_vehicles_start(struct royale_map_config const *config);
+void royale_vehicles_tick(void);
+
 /* a test's setting (HALO_ROYALE_*: an environment variable), NULL unless
 set and the run is a network test's (network_test.c's network_test_hooks):
 a player's game never takes one */
@@ -394,6 +399,7 @@ void royale_beam_reset(void);
 void royale_gulag_reset(void);
 void royale_bots_reset(void);
 void royale_scale_reset(void);
+void royale_vehicles_reset(void);
 
 /* ---- hooks other lanes ask core for are added below, each with the lane
 that asked */

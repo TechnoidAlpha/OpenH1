@@ -6,7 +6,9 @@ Glassed's island file's vehicles (port/linux/game/royale_config.c's
 knows, a place inside the play bounds and outside the gulag's and every
 blocked box, a yaw in radians), read strictly; Royale's reader skips them;
 the hash takes them only when a file has some, so no hash moved with them.
-test_royale_vehicles.py takes the code (royale_config.inc).
+And the test's switch that makes them (port/linux/game/royale_vehicles.c's
+royale_vehicles_switch_parse), read strictly. test_royale_vehicles.py takes
+the code (royale_config.inc, royale_vehicles_switch.inc).
 */
 
 #include "harness.h"
@@ -34,6 +36,7 @@ static boolean royale_glassed(void)
 }
 
 #include "royale_config.inc"
+#include "royale_vehicles_switch.inc"
 
 /* Royale's b30 config hashed (royale_map_config_hash) on master, 7552d9e5e */
 #define ROYALE_B30_HASH 0x95C61240UL
@@ -213,6 +216,34 @@ int main(int argc, char **argv)
 		/* (b30's first blocked box, the north tower's door, and the gulag's) */
 		CHECK(!vehicle_reads(KIND, "position = [-6.0, 28.5, 14.0]\n", YAW, ""), "a vehicle inside a blocked box read");
 		CHECK(!vehicle_reads(KIND, "position = [8.0, 20.0, 12.0]\n", YAW, ""), "a vehicle inside the gulag's box read");
+		return 0;
+	}
+	/* HALO_ROYALE_VEHICLES: "make", or "make:<second>:<slot>" in whole
+	numbers in range; anything else refused with nothing written (the switch
+	stays off) */
+	CASE("switch-parse")
+	{
+		static char const *const refused[] = { "make:", "make:40", "make:40:", "make:abc:0", "make:40:-1", "make:40:128",
+			"make:0:0", "drive", "make:40:1x", "makex", "make ", " make", "make:3601:0", "make:40:1:2", "Make", "",
+			"make:1234567890:0" };
+		long second = -7;
+		long slot = -7;
+		short index;
+
+		CHECK(royale_vehicles_switch_parse("make", &second, &slot) && second == NONE && slot == NONE,
+			"\"make\" read as %ld, %ld", second, slot);
+		CHECK(royale_vehicles_switch_parse("make:40:0", &second, &slot) && second == 40 && slot == 0,
+			"\"make:40:0\" read as %ld, %ld", second, slot);
+		CHECK(royale_vehicles_switch_parse("make:1:127", &second, &slot) && second == 1 && slot == 127,
+			"the first second and the last slot refused");
+		CHECK(royale_vehicles_switch_parse("make:3600:5", &second, &slot) && second == 3600 && slot == 5,
+			"the last second refused");
+		for (index = 0; index < (short)NUMBEROF(refused); index++)
+		{
+			second = slot = -7;
+			CHECK(!royale_vehicles_switch_parse(refused[index], &second, &slot), "\"%s\" read", refused[index]);
+			CHECK(second == -7 && slot == -7, "\"%s\" refused but written", refused[index]);
+		}
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);
