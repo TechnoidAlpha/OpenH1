@@ -64,6 +64,11 @@ NEGATIVE_CONTROLS = {
                               "\t\t\t\tevent->loser = rules->fighter[1 - winner];\n"
                               "\t\t\t\trules->clock_ticks = 0;\n\t\t\t}"), "time-up-one-point",
                              "exactly one point for a time up"),
+    # the fight's clock one tick longer: the case's loop of the clock's length ends with no time up, so the loser's
+    # death that follows would be decided as a kill, unless the case checks how its loop ended
+    "clock-one-tick-long": (("else if (++rules->clock_ticks >= timing->fight_ticks)",
+                             "else if (++rules->clock_ticks > timing->fight_ticks)"), "time-up-one-point",
+                            "the fight ended in a time up"),
     # the round decided at the first recorded death: the second of the tick's deaths counts for nothing
     "first-death-decides": (("\trules->died[side] = TRUE;", "\trules->died[side] = !rules->died[1 - side];"),
                             "both-die", "both died"),
