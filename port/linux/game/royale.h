@@ -141,6 +141,8 @@ boolean royale_squad_drew(short squad);
 #define ROYALE_MAXIMUM_BLOCKED_ENTRANCES 64
 /* (Glassed's) the beacons a file may place */
 #define ROYALE_GLASSED_MAXIMUM_BEACONS 8
+/* (Glassed's) the vehicles a file may place (a limit of the reader's only) */
+#define ROYALE_GLASSED_MAXIMUM_VEHICLES 8
 
 enum royale_side
 {
@@ -242,6 +244,24 @@ struct royale_map_config
 	struct royale_blocked_entrance blocked_entrances[ROYALE_MAXIMUM_BLOCKED_ENTRANCES];
 };
 
+/* (Glassed's) the kinds of vehicle an island file may place: the campaign's,
+whose tags b30 holds (royale_config.c reads them by name in this order) */
+enum royale_glassed_vehicle_kind
+{
+	ROYALE_GLASSED_VEHICLE_WARTHOG = 0,
+	ROYALE_GLASSED_VEHICLE_GHOST,
+	NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS
+};
+
+/* (Glassed's) a vehicle the island file places: the host makes it at
+INSERTION's start, in a test's run alone (royale_vehicles.c) */
+struct royale_glassed_vehicle
+{
+	short kind; /* enum royale_glassed_vehicle_kind */
+	real_point3d position;
+	real yaw; /* radians, -pi to pi */
+};
+
 /* Glassed's own keys in its map file (port/assets/glassed/<map>.toml), kept
 apart from struct royale_map_config so that Royale's config, its parse and
 its hash stay as they are: the beam's shape, a ring's point this far beyond
@@ -249,8 +269,9 @@ the play bounds (drawn round the island from the match's seed), the beam
 stages that are surges, the surge whose start closes the gulag, the land
 (a box round the island's shore with its corners cut: the ring's reach is
 measured over it, and its safe points kept on it), and how long before a
-surge its warning starts; and the beacons, the places a squadmate out of
-the fight may be called back to (none yet: nothing calls one) */
+surge its warning starts; the beacons, the places a squadmate out of the
+fight may be called back to (none yet: nothing calls one); and the vehicles
+the host makes (none yet: a test's alone) */
 struct royale_glassed_config
 {
 	short beam_shape; /* enum royale_beam_shape */
@@ -264,10 +285,14 @@ struct royale_glassed_config
 	none cut */
 	real land_corners[4];
 	real surge_warning_seconds; /* 0: Royale's */
-	/* (last: a file with none hashes as before they were read,
+	/* (after the keys: a file with none hashes as before they were read,
 	royale_glassed_config_hash) */
 	short beacon_count;
 	real_point3d beacons[ROYALE_GLASSED_MAXIMUM_BEACONS];
+	/* (straight after the beacons, and last: a file with none hashes as
+	before they were read. Nothing goes after them unless the hash learns it) */
+	short vehicle_count;
+	struct royale_glassed_vehicle vehicles[ROYALE_GLASSED_MAXIMUM_VEHICLES];
 };
 
 /* the config of the map being played (NULL when not a Royale game) */

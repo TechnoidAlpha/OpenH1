@@ -70,6 +70,11 @@ are):
 
 	[[beacon]]                    # up to eight, each inside the play bounds
 	position = [x, y, z]          #   (Royale's reader skips them too)
+
+	[[vehicle]]                   # up to eight, each inside the play bounds and
+	kind = "warthog"              #   outside the gulag's and every blocked box:
+	position = [x, y, z]          #   "warthog" or "ghost"; exactly these three
+	yaw = 2.50                    #   keys, each once (radians, -pi to pi)
 */
 
 #include "cseries.h"
@@ -91,6 +96,8 @@ or an infinity or a NaN, is a broken file */
 #define ROYALE_CONFIG_MAXIMUM_MAGNITUDE 1.0e6
 /* a scenario's structure BSPs (scenario.h's 32) */
 #define ROYALE_CONFIG_MAXIMUM_STRUCTURE_BSPS 32
+/* (Glassed's vehicles) a yaw's reach either way: pi (radians, not degrees) */
+#define ROYALE_CONFIG_VEHICLE_YAW_LIMIT 3.14159265f
 
 enum
 {
@@ -103,7 +110,16 @@ enum
 	_section_blocked,
 	_section_unknown,
 	/* (Glassed's, read only with its keys) */
-	_section_beacon
+	_section_beacon,
+	_section_vehicle
+};
+
+/* (Glassed's) a vehicle's keys, a flag each: each once, and no other */
+enum
+{
+	_vehicle_key_kind = 0,
+	_vehicle_key_position,
+	_vehicle_key_yaw
 };
 
 struct royale_config_value
@@ -459,14 +475,82 @@ static boolean royale_config_set_glassed(
 	return TRUE;
 }
 
+/* (Glassed's) a vehicle's key: its flag, NONE for a key it has not */
+static short royale_config_vehicle_key(
+	char const *key)
+{
+	if (!strcmp(key, "kind"))
+		return _vehicle_key_kind;
+	if (!strcmp(key, "position"))
+		return _vehicle_key_position;
+	if (!strcmp(key, "yaw"))
+		return _vehicle_key_yaw;
+	return NONE;
+}
+
+/* (Glassed's) a vehicle's kind by name (enum royale_glassed_vehicle_kind's
+order): one string it knows, never a number or two */
+static boolean royale_config_vehicle_kind(
+	struct royale_config_value const *value,
+	short *kind)
+{
+	static char const *const names[] = { "warthog", "ghost" };
+	short index;
+
+	if (!value->is_string)
+		return FALSE;
+	if (value->count != 1)
+		return FALSE;
+	for (index = 0; index < (short)NUMBEROF(names); index++)
+	{
+		if (!strcmp(value->strings[0], names[index]))
+		{
+			*kind = index;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* (Glassed's) a vehicle's key's value: FALSE if it is the wrong kind */
+static boolean royale_config_set_vehicle(
+	struct royale_glassed_vehicle *vehicle,
+	short key,
+	struct royale_config_value const *value)
+{
+	switch (key)
+	{
+	case _vehicle_key_kind:
+		return royale_config_vehicle_kind(value, &vehicle->kind);
+	case _vehicle_key_position:
+		return royale_config_point(value, &vehicle->position);
+	case _vehicle_key_yaw:
+		return royale_config_number(value, &vehicle->yaw) && vehicle->yaw >= -ROYALE_CONFIG_VEHICLE_YAW_LIMIT &&
+			vehicle->yaw <= ROYALE_CONFIG_VEHICLE_YAW_LIMIT;
+	}
+	return FALSE;
+}
+
+/* a point inside a box (its faces too) */
+static boolean royale_config_point_inside(
+	struct royale_bounds const *bounds,
+	real_point3d const *point)
+{
+	return point->x >= bounds->minimum.x && point->x <= bounds->maximum.x && point->y >= bounds->minimum.y &&
+		point->y <= bounds->maximum.y && point->z >= bounds->minimum.z && point->z <= bounds->maximum.z;
+}
+
 /* Glassed's keys as a whole, with the stages read: a ring has its distance,
 the land's box is the right way up and its cut corners each leave its middle
 on it, each surge is a stage the file has, the gulag closes at a surge it has,
-each beacon has a place (beacon_placed) inside the play bounds */
+each beacon has a place (beacon_placed) inside the play bounds, each vehicle
+has its three keys (vehicle_keys) and stands inside the play bounds, outside
+the gulag's box and every blocked box */
 static boolean royale_config_glassed_valid(
 	struct royale_map_config const *config,
 	struct royale_glassed_config const *glassed,
-	boolean const *beacon_placed)
+	boolean const *beacon_placed,
+	short const *vehicle_keys)
 {
 	real middle_x = 0.5f * (glassed->land_minimum[0] + glassed->land_maximum[0]);
 	real middle_y = 0.5f * (glassed->land_minimum[1] + glassed->land_maximum[1]);
@@ -505,6 +589,31 @@ static boolean royale_config_glassed_valid(
 			beacon->z < config->bounds.minimum.z || beacon->z > config->bounds.maximum.z)
 		{
 			return FALSE;
+		}
+	}
+	for (index = 0; index < glassed->vehicle_count; index++)
+	{
+		struct royale_glassed_vehicle const *vehicle = &glassed->vehicles[index];
+		short box;
+
+		if (!TEST_FLAG(vehicle_keys[index], _vehicle_key_kind))
+			return FALSE;
+		if (!TEST_FLAG(vehicle_keys[index], _vehicle_key_position))
+			return FALSE;
+		if (!TEST_FLAG(vehicle_keys[index], _vehicle_key_yaw))
+			return FALSE;
+		if (vehicle->position.x < config->bounds.minimum.x || vehicle->position.x > config->bounds.maximum.x)
+			return FALSE;
+		if (vehicle->position.y < config->bounds.minimum.y || vehicle->position.y > config->bounds.maximum.y)
+			return FALSE;
+		if (vehicle->position.z < config->bounds.minimum.z || vehicle->position.z > config->bounds.maximum.z)
+			return FALSE;
+		if (royale_config_point_inside(&config->gulag.bounds, &vehicle->position))
+			return FALSE;
+		for (box = 0; box < config->blocked_entrance_count; box++)
+		{
+			if (royale_config_point_inside(&config->blocked_entrances[box].bounds, &vehicle->position))
+				return FALSE;
 		}
 	}
 	return glassed->gulag_closes_at_surge <= surges;
@@ -582,6 +691,7 @@ static boolean royale_config_parse_text(
 	short section = _section_root;
 	long line_number = 0;
 	boolean beacon_placed[ROYALE_GLASSED_MAXIMUM_BEACONS] = { FALSE };
+	short vehicle_keys[ROYALE_GLASSED_MAXIMUM_VEHICLES] = { 0 };
 
 	csmemset(config, 0, sizeof(*config));
 	if (glassed)
@@ -615,6 +725,15 @@ static boolean royale_config_parse_text(
 					goto fail;
 				glassed->beacon_count++;
 				section = _section_beacon;
+				continue;
+			}
+			/* (Glassed's vehicles, as its beacons) */
+			if (array && glassed && !strcmp(name, "vehicle"))
+			{
+				if (glassed->vehicle_count >= ROYALE_GLASSED_MAXIMUM_VEHICLES)
+					goto fail;
+				glassed->vehicle_count++;
+				section = _section_vehicle;
 				continue;
 			}
 			section = royale_config_section(config, name, array);
@@ -657,11 +776,27 @@ static boolean royale_config_parse_text(
 					beacon_placed[glassed->beacon_count - 1] = TRUE;
 				}
 			}
+			else if (section == _section_vehicle)
+			{
+				short vehicle = glassed->vehicle_count - 1;
+				short bit = royale_config_vehicle_key(key);
+
+				/* (strictly, unlike the beacons: each of its keys once, and no
+				other) */
+				if (bit == NONE)
+					goto fail;
+				if (TEST_FLAG(vehicle_keys[vehicle], bit))
+					goto fail;
+				if (!royale_config_set_vehicle(&glassed->vehicles[vehicle], bit, &value))
+					goto fail;
+				vehicle_keys[vehicle] |= FLAG(bit);
+			}
 			else if (section != _section_unknown && !royale_config_set(config, section, key, &value))
 				goto fail;
 		}
 	}
-	if (!royale_config_valid(config) || (glassed && !royale_config_glassed_valid(config, glassed, beacon_placed)))
+	if (!royale_config_valid(config) || (glassed && !royale_config_glassed_valid(config, glassed, beacon_placed,
+		vehicle_keys)))
 	{
 		platform_log("royale: map config: a value out of range");
 		csmemset(config, 0, sizeof(*config));
@@ -796,14 +931,23 @@ unsigned long royale_glassed_config_hash(
 	struct royale_glassed_config const *glassed)
 {
 	byte const *bytes = (byte const *)glassed;
-	/* (the beacons, last, only when the file has some: a file with none
-	hashes as it did before they were read, so no hash moved with them) */
-	unsigned long size = glassed->beacon_count > 0 ? (unsigned long)sizeof(*glassed) :
+	/* (the beacons, after the keys, only when the file has some: a file with
+	none hashes as it did before they were read, so no hash moved with them) */
+	unsigned long size = glassed->beacon_count > 0 ? (unsigned long)offsetof(struct royale_glassed_config, vehicle_count) :
 		(unsigned long)offsetof(struct royale_glassed_config, beacon_count);
+	/* (then the vehicles, last, only when the file has some, beacons or not:
+	the same) */
+	unsigned long vehicle_size = glassed->vehicle_count > 0 ? (unsigned long)sizeof(*glassed) : 0;
 	unsigned long index;
+	unsigned long vehicle_index;
 
 	/* (FNV-1a, on from the map config's) */
 	for (index = 0; index < size; index++)
 		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
+	for (vehicle_index = (unsigned long)offsetof(struct royale_glassed_config, vehicle_count);
+		vehicle_index < vehicle_size; vehicle_index++)
+	{
+		hash = ((hash ^ bytes[vehicle_index]) * 16777619UL) & 0xFFFFFFFFUL;
+	}
 	return hash;
 }
