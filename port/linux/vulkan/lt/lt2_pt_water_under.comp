@@ -156,21 +156,14 @@ vec3 water_caustics_rgb(vec2 p_wu, float depth_wu, float t)
     return base * chroma;
 }
 
-void main()
+void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
+    vec2 jitter_ndc, ivec2 screen_size, ivec2 inputs_size)
 {
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rectangle.xy;
-    if (any(greaterThanEqual(pixel, own.rectangle.zw)))
-        return;
-
-    vec2 jitter_ndc = intBitsToFloat(own.flags.yz);
-    ivec2 screen_size = textureSize(lt2_float[LT2_WATER_UNDER_SCREEN], 0);
-    ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
     vec2 jitter_px = 0.5 * jitter_ndc * vec2(inputs_size);
     vec2 inputs_f = (vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px;
     ivec2 at = (inputs_size == screen_size && jitter_ndc == vec2(0.0)) ? pixel :
         clamp(ivec2(floor(inputs_f)), ivec2(0), inputs_size - 1);
 
-    uvec4 water_words = texelFetch(lt2_uint[LT2_WATER_LAYER], pixel, 0);
     if (water_words.x == 0u && water_words.y == 0u && water_words.z == 0u)
     {
         // Physical wet shoreline band: darkened low-roughness wet sand/stone right above
@@ -293,25 +286,6 @@ void main()
         float puddle = smoothstep(0.46, 0.74, p_noise) * smoothstep(0.35, 0.72, wetness) *
                        smoothstep(0.75, 0.94, n_geom.z) * smoothstep(0.0, 0.035, max(dz, 0.0));
 
-        vec4 scr = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], pixel, 0);
-        if (any(isnan(scr.rgb)) || any(isinf(scr.rgb)))
-            return;
-        vec3 col = pow(max(scr.rgb, vec3(0.0)), vec3(2.2));
-        int pm = own.flags.x;
-        if (pm == 2)
-            col = pt_unshoulder(col, true);
-        else if (pm == 1)
-            col = pt_unshoulder(min(col, vec3(0.979)), false);
-
-        // Attenuate wet-sand sky reflection & swash glint by local surface illumination so wet sand
-        // inside character/cliff shadows never glows bright blue-grey brighter than adjacent water.
-        float surf_lum = lt2_luminance(col);
-        float illum_scale = clamp(surf_lum * 3.0, 0.12, 1.0);
-
-        // Wet porous sand/mud/rock darkens & deepens in saturation as water fills micro-pores.
-        vec3 darkened = col * vec3(0.74, 0.70, 0.65);
-        col = mix(col, darkened, clamp(wetness * 0.55 + puddle * 0.10, 0.0, 0.55));
-
         // Wet water-film Fresnel glint reflecting the sky (Halo ring & clouds) + local dynamic lights.
         // Taper gently at the dz -> 0 waterline where water's own Fresnel reflection takes over.
         vec3 n_sh = lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], at, 0).x));
@@ -325,9 +299,10 @@ void main()
         refl_dir.z = abs(refl_dir.z);
         vec3 sky_refl = water_sky_radiance(refl_dir);
         float lip_refl = mix(0.25, 1.0, smoothstep(0.0, 0.03, max(dz, 0.0)));
-        col += sky_refl * (fresnel * wetness * (0.20 * wetness + 0.26 * puddle) * illum_scale * lip_refl);
+        vec3 sky_glint_base = sky_refl * (fresnel * wetness * (0.20 * wetness + 0.26 * puddle) * lip_refl);
 
         // Local dynamic-light wet-film GGX specular (flashlight, plasma fire, explosions, lamps; 0 RT rays).
+        vec3 wet_spec_add = vec3(0.0);
         uvec2 lrange = lt2_lights_at(p_shore);
         if (lrange.y > 0u)
         {
@@ -361,24 +336,42 @@ void main()
                 float spec = clamp(D * 0.25 / max(ndv * ndl + 0.15, 0.15), 0.0, 12.0);
                 wet_spec += e * (spec * fresnel);
             }
-            col += wet_spec * (wetness * (0.38 + 0.55 * puddle));
+            wet_spec_add = wet_spec * (wetness * (0.38 + 0.55 * puddle));
         }
 
         // Delicate waterline swash glint right at the active wet lip (faded by px_fade and illum_scale,
         // and matched symmetrically on the shallow water side for a seamless waterline crossing).
         float foam = (1.0 - smoothstep(0.0, 0.024 + wave * 0.35, max(dz, 0.0))) *
             (1.0 - smoothstep(0.08, 0.45, hdist)) * slope_fade * dist_fade * px_fade;
-        if (foam > 0.01)
-        {
-            vec3 sky_irr_s = water_sky_zenith();
-            vec3 foam_col = (sky_irr_s * 0.45 + vec3(0.10, 0.13, 0.13)) * illum_scale;
-            col = mix(col, max(foam_col, col), foam * 0.24);
-        }
+        vec3 foam_base = foam > 0.01 ? (water_sky_zenith() * 0.45 + vec3(0.10, 0.13, 0.13)) : vec3(0.0);
+        float dark_mix = clamp(wetness * 0.55 + puddle * 0.10, 0.0, 0.55);
+        int pm = own.flags.x;
 
-        if (pm != 0)
-            col = pt_shoulder(col, pm == 2);
-        imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], pixel,
-            vec4(pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), scr.a));
+        for (int sy = first.y; sy < last.y; ++sy)
+        {
+            for (int sx = first.x; sx < last.x; ++sx)
+            {
+                ivec2 spx = ivec2(sx, sy);
+                vec4 scr = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], spx, 0);
+                if (any(isnan(scr.rgb)) || any(isinf(scr.rgb)))
+                    continue;
+                vec3 col = pow(max(scr.rgb, vec3(0.0)), vec3(2.2));
+                if (pm == 2)
+                    col = pt_unshoulder(col, true);
+                else if (pm == 1)
+                    col = pt_unshoulder(min(col, vec3(0.979)), false);
+                float surf_lum = lt2_luminance(col);
+                float illum_scale = clamp(surf_lum * 3.0, 0.12, 1.0);
+                col = mix(col, col * vec3(0.74, 0.70, 0.65), dark_mix);
+                col += sky_glint_base * illum_scale + wet_spec_add;
+                if (foam > 0.01)
+                    col = mix(col, max(foam_base * illum_scale, col), foam * 0.24);
+                if (pm != 0)
+                    col = pt_shoulder(col, pm == 2);
+                imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], spx,
+                    vec4(pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), scr.a));
+            }
+        }
         return;
     }
 
@@ -512,13 +505,20 @@ void main()
     {
         if (horizon_ext <= 1.0e-4)
             return;
-        vec4 far_scr = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], pixel, 0);
-        if (any(isnan(far_scr.rgb)) || any(isinf(far_scr.rgb)))
-            return;
         vec3 sky_srgb = water_sky_horizon_srgb(view_dir);
-        vec3 out_rgb = mix(far_scr.rgb, sky_srgb, horizon_ext);
-        float out_alpha = far_scr.a * (1.0 - horizon_ext);
-        imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], pixel, vec4(out_rgb, out_alpha));
+        for (int sy = first.y; sy < last.y; ++sy)
+        {
+            for (int sx = first.x; sx < last.x; ++sx)
+            {
+                ivec2 spx = ivec2(sx, sy);
+                vec4 far_scr = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], spx, 0);
+                if (any(isnan(far_scr.rgb)) || any(isinf(far_scr.rgb)))
+                    continue;
+                vec3 out_rgb = mix(far_scr.rgb, sky_srgb, horizon_ext);
+                float out_alpha = far_scr.a * (1.0 - horizon_ext);
+                imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], spx, vec4(out_rgb, out_alpha));
+            }
+        }
         return;
     }
 
@@ -850,33 +850,113 @@ void main()
         }
     }
 
-    vec3 underwater = max(behind * transmittance + volume_scatter + caustic_add + wake_add, vec3(0.0));
-    vec3 seen = mix(behind, underwater, submerge_w);
-    // Symmetric waterline swash glint matching the shore-side foam right at vert_depth -> 0.
+    vec3 under_add = volume_scatter + caustic_add + wake_add;
+    float lip_foam = 0.0;
+    vec3 lip_foam_base = vec3(0.0);
     if (!deep_open && vert_depth < 0.06)
     {
         float swash_phase_w = pass.time.x * 1.15 + p_seabed.x * 0.42 + p_seabed.y * 0.31;
         float wave_w = 0.045 * (0.5 + 0.5 * sin(swash_phase_w) + 0.25 * sin(swash_phase_w * 2.1 + 1.4));
-        float lip_foam = (1.0 - smoothstep(0.0, 0.028 + wave_w * 0.35, vert_depth)) * shore_slope * shore_dist * wet_w;
+        lip_foam = (1.0 - smoothstep(0.0, 0.028 + wave_w * 0.35, vert_depth)) * shore_slope * shore_dist * wet_w;
         if (lip_foam > 0.01)
+            lip_foam_base = sky_irr * 0.45 + vec3(0.10, 0.13, 0.13);
+    }
+    vec3 horizon_sky_srgb = horizon_ext > 1.0e-4 ? water_sky_horizon_srgb(view_dir) : vec3(0.0);
+
+    for (int sy = first.y; sy < last.y; ++sy)
+    {
+        for (int sx = first.x; sx < last.x; ++sx)
         {
-            vec3 lip_foam_col = (sky_irr * 0.45 + vec3(0.10, 0.13, 0.13)) * seabed_illum;
-            seen = mix(seen, max(lip_foam_col, seen), lip_foam * 0.24);
+            ivec2 spx = ivec2(sx, sy);
+            vec4 scr_w = (spx == pixel) ? screen : texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], spx, 0);
+            if (any(isnan(scr_w.rgb)) || any(isinf(scr_w.rgb)))
+                continue;
+            vec3 px_behind;
+            float px_illum;
+            if (spx == pixel)
+            {
+                px_behind = behind;
+                px_illum = seabed_illum;
+            }
+            else
+            {
+                px_behind = pow(max(scr_w.rgb, vec3(0.0)), vec3(2.2));
+                if (pt_mode == 2)
+                    px_behind = pt_unshoulder(px_behind, true);
+                else if (pt_mode == 1)
+                    px_behind = pt_unshoulder(min(px_behind, vec3(0.979)), false);
+                px_illum = clamp(lt2_luminance(px_behind) * 3.0, 0.12, 1.0);
+                px_behind = mix(px_behind, px_behind * vec3(0.74, 0.70, 0.65), wet_submerged);
+            }
+            vec3 underwater = max(px_behind * transmittance + under_add, vec3(0.0));
+            vec3 seen = mix(px_behind, underwater, submerge_w);
+            if (lip_foam > 0.01)
+                seen = mix(seen, max(lip_foam_base * px_illum, seen), lip_foam * 0.24);
+            if (pt_mode != 0)
+                seen = pt_shoulder(seen, pt_mode == 2);
+            vec3 seen_srgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
+            float out_alpha = scr_w.a;
+            if (horizon_ext > 1.0e-4)
+            {
+                seen_srgb = mix(seen_srgb, horizon_sky_srgb, horizon_ext);
+                out_alpha *= (1.0 - horizon_ext);
+            }
+            imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], spx, vec4(seen_srgb, out_alpha));
         }
     }
-    if (pt_mode != 0)
-        seen = pt_shoulder(seen, pt_mode == 2);
-    vec3 seen_srgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
-    float out_alpha = screen.a;
-    // Atmospheric horizon extinction on the finite open-ocean mesh: smoothly converge both
-    // screen.rgb toward the exact drawn skybox colour and screen.a (Pass-3 reflection weight)
-    // toward 0 so the final water composite is an exact convex blend (1 - h) * water + h * skybox,
-    // eliminating both the teal band and any additive bright 1px rim at the mesh edge.
-    if (horizon_ext > 1.0e-4)
+}
+
+void main()
+{
+    int side = clamp(own.flags.w, 1, 2);
+    ivec2 first = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * side;
+    if (any(greaterThanEqual(first, own.rectangle.zw)))
+        return;
+    ivec2 last = min(first + side, own.rectangle.zw);
+    vec2 jitter_ndc = intBitsToFloat(own.flags.yz);
+    ivec2 screen_size = textureSize(lt2_float[LT2_WATER_UNDER_SCREEN], 0);
+    ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+
+    if (side <= 1)
     {
-        vec3 sky_srgb = water_sky_horizon_srgb(view_dir);
-        seen_srgb = mix(seen_srgb, sky_srgb, horizon_ext);
-        out_alpha *= (1.0 - horizon_ext);
+        uvec4 ww = texelFetch(lt2_uint[LT2_WATER_LAYER], first, 0);
+        water_under_apply(first, last, first, ww, jitter_ndc, screen_size, inputs_size);
+        return;
     }
-    imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], pixel, vec4(seen_srgb, out_alpha));
+
+    int water_cnt = 0;
+    int px_cnt = 0;
+    uvec4 w0 = uvec4(0u);
+    for (int y = first.y; y < last.y; ++y)
+    {
+        for (int x = first.x; x < last.x; ++x)
+        {
+            uvec4 ww = texelFetch(lt2_uint[LT2_WATER_LAYER], ivec2(x, y), 0);
+            if (px_cnt == 0)
+                w0 = ww;
+            if (ww.x != 0u || ww.y != 0u || ww.z != 0u)
+                water_cnt++;
+            px_cnt++;
+        }
+    }
+    if (water_cnt == 0 || water_cnt == px_cnt)
+    {
+        // Uniform dry or uniform water 2x2 block: run 20-tap wet-shore search, 1080p seabed depth,
+        // RT sun caustic visibility, and Voronoi caustics ONCE per 2x2 block while compositing
+        // per-pixel at full 4K screen resolution.
+        water_under_apply(first, last, first, w0, jitter_ndc, screen_size, inputs_size);
+    }
+    else
+    {
+        // Mixed 2x2 shoreline boundary block: fall back to exact 1x1 pixels for crisp 4K waterlines.
+        for (int y = first.y; y < last.y; ++y)
+        {
+            for (int x = first.x; x < last.x; ++x)
+            {
+                ivec2 px = ivec2(x, y);
+                uvec4 ww = texelFetch(lt2_uint[LT2_WATER_LAYER], px, 0);
+                water_under_apply(px, px + ivec2(1), px, ww, jitter_ndc, screen_size, inputs_size);
+            }
+        }
+    }
 }

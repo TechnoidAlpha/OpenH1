@@ -952,8 +952,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 		own[4] = reflect.kept_pt_mode;
 		memcpy(&own[5], &reflect.kept_jitter_ndc[0], sizeof(float));
 		memcpy(&own[6], &reflect.kept_jitter_ndc[1], sizeof(float));
-		groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
-		groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
+		own[7] = (int32_t)block;
+		groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + block * 8u - 1u) / (block * 8u);
+		groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + block * 8u - 1u) / (block * 8u);
 		groups[2] = 1;
 		(void)lt2_water_wakes_ensure();
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_REFLECT, reflect.water_wakes);

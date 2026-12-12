@@ -3371,9 +3371,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		float d2 = dx * dx + dy * dy + dz * dz;
 		int need_c0_start;
 
-		/* On a continuous walk-through BSP switch, rebuild Cascade 0 in 1 frame
-		(so nearby static lights are 100% present immediately on frame 0) and
-		Cascade 1 in 2 frames instead of trickling over 4 + 8 frames. */
+		/* On a BSP switch or cold start / camera cut where neither C0 nor C1 is valid yet,
+		build Cascade 0 in 1 frame (instead of starving the path tracer for 4 consecutive 17ms
+		frames with no lamp grid). Incremental walking C0 rebuilds stay at 4 slices behind the
+		ping-pong double-buffer. */
 		if (bsp_switch_grid)
 			pt.lamp_grid_fast = 1;
 		else if (frame->cut && pt.lamp_grid_fast)
@@ -3387,7 +3388,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				pt.lamp_grid_c0_slice = 0;
 			}
 		}
-		c0_slices = pt.lamp_grid_fast ? 1u : 4u;
+		c0_slices = (pt.lamp_grid_fast || (!pt.lamp_grid_c0_valid && !pt.lamp_grid_valid) || frame->cut) ? 1u : 4u;
 		c0_slice_cells = (32u * 32u * 16u) / c0_slices;
 		c1_slices = pt.lamp_grid_fast ? 2u : 8u;
 		c1_slice_cells = (64u * 64u * 32u) / c1_slices;

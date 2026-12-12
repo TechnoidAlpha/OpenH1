@@ -29,9 +29,11 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define LT2_GLASS_OWN_SCREEN LT2_REFLECT_GLASS_RATIO
 
 // Workgroup LDS summary of each side x side block for data-race-free frosted-glass macro stabilization
-// (never reads neighbor blocks from LT2_REFLECT_GLASS_LAYER, which threads clear at the end of main()).
+// and same-pane checkerboard radiance sharing (never reads neighbor blocks from LT2_REFLECT_GLASS_LAYER,
+// which threads clear at the end of main()).
 shared vec4 s_glass_pos_cnt[8][8];
 shared vec4 s_glass_dir_cnt[8][8];
+shared vec4 s_glass_rad[8][8];
 
 // (glass's reflectance head-on, one face: ((1.5 - 1) / (1.5 + 1))^2; lt2_glass.comp's)
 #define LT2_GLASS_F0 0.04
@@ -291,8 +293,9 @@ void main()
 
     // Average p and l across all valid glass pixels in the side x side block (like lt2_reflect_water.comp)
     // and publish to workgroup LDS before barrier() so every thread reaches barrier() uniformly.
-    // Cache the 4 layer texels in registers for side == 2 so active blocks never double-fetch glass.layer.
-    uvec4 blk_w[4] = uvec4[4](uvec4(0u), uvec4(0u), uvec4(0u), uvec4(0u));
+    // Track a 4-bit glass_mask (1 VGPR) instead of keeping uvec4 blk_w[4] (16 VGPRs) live across BVH trace.
+    uint glass_mask = 0u;
+    uint clear_mask = 0u;
     vec3 point = vec3(0.0), along = vec3(0.0);
     float count = 0.0;
     bool dirty_layer = false;
@@ -303,18 +306,22 @@ void main()
             for (int x = first.x; x < last.x; ++x)
             {
                 uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
-                if (side == 2)
-                    blk_w[((y - first.y) << 1) | (x - first.x)] = w;
+                uint bit = side == 2 ? (1u << (((y - first.y) << 1) | (x - first.x))) : 0u;
                 if (w.x == 0u && w.y == 0u && w.z == 0u)
                 {
                     if (w.w != 0u)
+                    {
                         dirty_layer = true;
+                        clear_mask |= bit;
+                    }
                     continue;
                 }
                 dirty_layer = true;
+                clear_mask |= bit;
                 vec3 p_px = uintBitsToFloat(w.xyz);
                 if (any(isnan(p_px)) || any(isinf(p_px)))
                     continue;
+                glass_mask |= bit;
                 vec3 l_px = lt2_unfold(unpackSnorm2x16(w.w));
                 point += p_px;
                 along += l_px;
@@ -350,6 +357,121 @@ void main()
     vec3 rep_p = count > 0.0 ? (point / count) : vec3(0.0);
     s_glass_pos_cnt[lid.y][lid.x] = vec4(rep_p, count);
     s_glass_dir_cnt[lid.y][lid.x] = vec4(along, count);
+    s_glass_rad[lid.y][lid.x] = vec4(-1.0);
+    barrier();
+
+    vec3 rep_l = vec3(0.0, 0.0, 1.0);
+    vec3 v_rep = vec3(0.0, 0.0, -1.0);
+    float rep_dist = 0.0;
+    float pane_tol = 0.05;
+    float frost = 0.0;
+    vec3 trace_l = vec3(0.0, 0.0, 1.0);
+    float trace_alpha = 0.0;
+    vec3 radiance = vec3(0.0);
+    float met = 0.0;
+    bool did_trace = false;
+    bool active_blk = in_bounds && count > 0.0;
+
+    if (active_blk)
+    {
+        float along_len = length(along);
+        rep_l = along_len > 1.0e-6 ? (along / along_len) : vec3(0.0, 0.0, 1.0);
+        float resultant = along_len / count;
+        float r = clamp(resultant, 0.0, 0.9999);
+        float kappa = r * (3.0 - r * r) / (1.0 - r * r);
+        float block_alpha = count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(kappa, 1.0e-3))), 0.0, 0.28) : 0.0;
+
+        // Gather same-pane 3x3 block (6x6 pixel) neighborhood from LDS so strongly bumped/frosted glass
+        // damps frame-to-frame micro-normal jitter during camera motion while flat mirrors stay crisp.
+        vec3 to_rep = rep_p - pass.camera[0].xyz;
+        rep_dist = length(to_rep);
+        v_rep = rep_dist > 1.0e-6 ? (to_rep / rep_dist) : vec3(0.0, 0.0, -1.0);
+        pane_tol = 0.10 * rep_dist + 0.05;
+        vec3 nbr_along = vec3(0.0);
+        float nbr_count = 0.0;
+        vec3 p_left = vec3(0.0), p_right = vec3(0.0), p_up = vec3(0.0), p_down = vec3(0.0);
+        float w_left = 0.0, w_right = 0.0, w_up = 0.0, w_down = 0.0;
+        bool has_traced_cardinal = false;
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            int ny = lid.y + dy;
+            if (ny < 0 || ny >= 8)
+                continue;
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                int nx = lid.x + dx;
+                if (nx < 0 || nx >= 8)
+                    continue;
+                vec4 pc = s_glass_pos_cnt[ny][nx];
+                if (!(pc.w > 0.0))
+                    continue;
+                vec3 dp = pc.xyz - rep_p;
+                if (dot(dp, dp) > pane_tol * pane_tol)
+                    continue;
+                vec4 dc = s_glass_dir_cnt[ny][nx];
+                nbr_along += dc.xyz;
+                nbr_count += dc.w;
+                if (dx < 0) { p_left += pc.xyz; w_left += 1.0; }
+                if (dx > 0) { p_right += pc.xyz; w_right += 1.0; }
+                if (dy < 0) { p_up += pc.xyz; w_up += 1.0; }
+                if (dy > 0) { p_down += pc.xyz; w_down += 1.0; }
+                if (((abs(dx) + abs(dy)) == 1) && (((nx ^ ny) & 1) == 0))
+                    has_traced_cardinal = true;
+            }
+        }
+        float nbr_len = length(nbr_along);
+        vec3 nbr_l = (nbr_count > 0.0 && nbr_len > 1.0e-6) ? (nbr_along / nbr_len) : rep_l;
+        float nbr_res = nbr_count > 1.0 ? clamp(nbr_len / nbr_count, 0.0, 0.9999) : r;
+        float nbr_kappa = nbr_res * (3.0 - nbr_res * nbr_res) / (1.0 - nbr_res * nbr_res);
+        float macro_alpha = nbr_count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(nbr_kappa, 1.0e-3))), 0.0, 0.34) : block_alpha;
+
+        float raw_alpha = max(block_alpha, macro_alpha);
+        frost = smoothstep(0.015, 0.09, raw_alpha);
+        trace_l = rep_l;
+        trace_alpha = block_alpha;
+        if (frost > 0.005)
+        {
+            vec3 mix_nbr = mix(rep_l, nbr_l, 0.78 * frost);
+            if (dot(mix_nbr, mix_nbr) > 1.0e-8)
+                trace_l = normalize(mix_nbr);
+            // Reconstruct smooth geometric pane normal from LDS world positions to stabilize reflection
+            // direction across camera motion on frosted glass columns and panels.
+            vec3 dp_x = (w_left > 0.0 && w_right > 0.0) ? (p_right / w_right - p_left / w_left) :
+                (w_right > 0.0 ? (p_right / w_right - rep_p) : (w_left > 0.0 ? (rep_p - p_left / w_left) : vec3(0.0)));
+            vec3 dp_y = (w_up > 0.0 && w_down > 0.0) ? (p_down / w_down - p_up / w_up) :
+                (w_down > 0.0 ? (p_down / w_down - rep_p) : (w_up > 0.0 ? (rep_p - p_up / w_up) : vec3(0.0)));
+            vec3 n_cross = cross(dp_x, dp_y);
+            float nc2 = dot(n_cross, n_cross);
+            if (nc2 > 1.0e-10)
+            {
+                vec3 n_macro = n_cross * inversesqrt(nc2);
+                if (dot(n_macro, -v_rep) < 0.0)
+                    n_macro = -n_macro;
+                vec3 m_nbr = nbr_l - v_rep;
+                vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v_rep;
+                if (dot(n_macro, n_nbr) > 0.45)
+                {
+                    vec3 l_geom = reflect(v_rep, n_macro);
+                    vec3 mix_geom = mix(trace_l, l_geom, 0.65 * frost);
+                    if (dot(mix_geom, mix_geom) > 1.0e-8)
+                        trace_l = normalize(mix_geom);
+                }
+            }
+            trace_alpha = clamp(raw_alpha * mix(1.0, 1.55, frost), 0.0, 0.45);
+        }
+
+        // On heavily frosted 4K glass blocks (side == 2, frost >= 0.35), trace on a 50% checkerboard
+        // within the 8x8 workgroup and share radiance across same-pane cardinal neighbors via LDS.
+        // Clear/mirror glass (frost < 0.35) and boundary blocks without a same-pane traced neighbor
+        // always trace their own full 2x2 block ray.
+        bool share_frosted = (side == 2 && frost >= 0.35 && (((lid.x ^ lid.y) & 1) != 0) && has_traced_cardinal);
+        if (!share_frosted)
+        {
+            radiance = glass_trace_ray(rep_p, trace_l, side, trace_alpha, met);
+            s_glass_rad[lid.y][lid.x] = vec4(radiance, met);
+            did_trace = true;
+        }
+    }
     barrier();
 
     if (!in_bounds)
@@ -367,9 +489,18 @@ void main()
                         imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], px, vec4(0.0));
                     if (own.block.y != 0 && dirty_layer)
                     {
-                        uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
-                        if (w.x != 0u || w.y != 0u || w.z != 0u || w.w != 0u)
-                            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
+                        uint bit = side == 2 ? (1u << (((y - first.y) << 1) | (x - first.x))) : 0u;
+                        if (side == 2)
+                        {
+                            if ((clear_mask & bit) != 0u)
+                                imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
+                        }
+                        else
+                        {
+                            uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
+                            if (w.x != 0u || w.y != 0u || w.z != 0u || w.w != 0u)
+                                imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
+                        }
                     }
                 }
             }
@@ -377,91 +508,39 @@ void main()
         return;
     }
 
-    float along_len = length(along);
-    vec3 rep_l = along_len > 1.0e-6 ? (along / along_len) : vec3(0.0, 0.0, 1.0);
-    float resultant = along_len / count;
-    float r = clamp(resultant, 0.0, 0.9999);
-    float kappa = r * (3.0 - r * r) / (1.0 - r * r);
-    float block_alpha = count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(kappa, 1.0e-3))), 0.0, 0.28) : 0.0;
-
-    // Gather same-pane 3x3 block (6x6 pixel) neighborhood from LDS so strongly bumped/frosted glass
-    // damps frame-to-frame micro-normal jitter during camera motion while flat mirrors stay crisp.
-    vec3 to_rep = rep_p - pass.camera[0].xyz;
-    float rep_dist = length(to_rep);
-    vec3 v_rep = rep_dist > 1.0e-6 ? (to_rep / rep_dist) : vec3(0.0, 0.0, -1.0);
-    float pane_tol = 0.10 * rep_dist + 0.05;
-    vec3 nbr_along = vec3(0.0);
-    float nbr_count = 0.0;
-    vec3 p_left = vec3(0.0), p_right = vec3(0.0), p_up = vec3(0.0), p_down = vec3(0.0);
-    float w_left = 0.0, w_right = 0.0, w_up = 0.0, w_down = 0.0;
-    for (int dy = -1; dy <= 1; ++dy)
+    if (!did_trace)
     {
-        int ny = lid.y + dy;
-        if (ny < 0 || ny >= 8)
-            continue;
-        for (int dx = -1; dx <= 1; ++dx)
+        vec3 rad_sum = vec3(0.0);
+        float met_sum = 0.0;
+        float w_sum = 0.0;
+        const ivec2 card[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 4; ++k)
         {
-            int nx = lid.x + dx;
-            if (nx < 0 || nx >= 8)
+            ivec2 nc = lid + card[k];
+            if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
                 continue;
-            vec4 pc = s_glass_pos_cnt[ny][nx];
-            if (!(pc.w > 0.0))
+            vec4 nr = s_glass_rad[nc.y][nc.x];
+            if (nr.w < 0.0)
                 continue;
+            vec4 pc = s_glass_pos_cnt[nc.y][nc.x];
             vec3 dp = pc.xyz - rep_p;
             if (dot(dp, dp) > pane_tol * pane_tol)
                 continue;
-            vec4 dc = s_glass_dir_cnt[ny][nx];
-            nbr_along += dc.xyz;
-            nbr_count += dc.w;
-            if (dx < 0) { p_left += pc.xyz; w_left += 1.0; }
-            if (dx > 0) { p_right += pc.xyz; w_right += 1.0; }
-            if (dy < 0) { p_up += pc.xyz; w_up += 1.0; }
-            if (dy > 0) { p_down += pc.xyz; w_down += 1.0; }
+            rad_sum += nr.rgb;
+            met_sum += nr.w;
+            w_sum += 1.0;
         }
-    }
-    float nbr_len = length(nbr_along);
-    vec3 nbr_l = (nbr_count > 0.0 && nbr_len > 1.0e-6) ? (nbr_along / nbr_len) : rep_l;
-    float nbr_res = nbr_count > 1.0 ? clamp(nbr_len / nbr_count, 0.0, 0.9999) : r;
-    float nbr_kappa = nbr_res * (3.0 - nbr_res * nbr_res) / (1.0 - nbr_res * nbr_res);
-    float macro_alpha = nbr_count > 1.0 ? clamp(sqrt(1.0 / (2.0 * max(nbr_kappa, 1.0e-3))), 0.0, 0.34) : block_alpha;
-
-    float raw_alpha = max(block_alpha, macro_alpha);
-    float frost = smoothstep(0.015, 0.09, raw_alpha);
-    vec3 trace_l = rep_l;
-    float trace_alpha = block_alpha;
-    if (frost > 0.005)
-    {
-        vec3 mix_nbr = mix(rep_l, nbr_l, 0.78 * frost);
-        if (dot(mix_nbr, mix_nbr) > 1.0e-8)
-            trace_l = normalize(mix_nbr);
-        // Reconstruct smooth geometric pane normal from LDS world positions to stabilize reflection
-        // direction across camera motion on frosted glass columns and panels.
-        vec3 dp_x = (w_left > 0.0 && w_right > 0.0) ? (p_right / w_right - p_left / w_left) :
-            (w_right > 0.0 ? (p_right / w_right - rep_p) : (w_left > 0.0 ? (rep_p - p_left / w_left) : vec3(0.0)));
-        vec3 dp_y = (w_up > 0.0 && w_down > 0.0) ? (p_down / w_down - p_up / w_up) :
-            (w_down > 0.0 ? (p_down / w_down - rep_p) : (w_up > 0.0 ? (rep_p - p_up / w_up) : vec3(0.0)));
-        vec3 n_cross = cross(dp_x, dp_y);
-        float nc2 = dot(n_cross, n_cross);
-        if (nc2 > 1.0e-10)
+        if (w_sum > 0.0)
         {
-            vec3 n_macro = n_cross * inversesqrt(nc2);
-            if (dot(n_macro, -v_rep) < 0.0)
-                n_macro = -n_macro;
-            vec3 m_nbr = nbr_l - v_rep;
-            vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v_rep;
-            if (dot(n_macro, n_nbr) > 0.45)
-            {
-                vec3 l_geom = reflect(v_rep, n_macro);
-                vec3 mix_geom = mix(trace_l, l_geom, 0.65 * frost);
-                if (dot(mix_geom, mix_geom) > 1.0e-8)
-                    trace_l = normalize(mix_geom);
-            }
+            radiance = rad_sum / w_sum;
+            met = met_sum / w_sum;
         }
-        trace_alpha = clamp(raw_alpha * mix(1.0, 1.55, frost), 0.0, 0.45);
+        else
+        {
+            radiance = glass_trace_ray(rep_p, trace_l, side, trace_alpha, met);
+        }
     }
 
-    float met;
-    vec3 radiance = glass_trace_ray(rep_p, trace_l, side, trace_alpha, met);
     uvec2 light_range = lt2_lights_at(rep_p);
     // Compute border fade (against the 1080p G-buffer) and dynamic-light specular glint ONCE per 2x2 block
     // instead of 4x per block, while keeping per-pixel Fresnel, edge fade, and exact screen compositing.
@@ -477,8 +556,16 @@ void main()
         for (int x = first.x; x < last.x; ++x)
         {
             ivec2 px = ivec2(x, y);
-            uvec4 w = side == 2 ? blk_w[((y - first.y) << 1) | (x - first.x)]
-                                : texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
+            uint bit = side == 2 ? (1u << (((y - first.y) << 1) | (x - first.x))) : 0u;
+            if (side == 2 && (glass_mask & bit) == 0u)
+            {
+                if (own.block.y != 0 && (clear_mask & bit) != 0u)
+                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
+                if (own.block.z != 0)
+                    imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], px, vec4(0.0));
+                continue;
+            }
+            uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
             if (own.block.y != 0 && (w.x != 0u || w.y != 0u || w.z != 0u || w.w != 0u))
                 imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
             if (w.x == 0u && w.y == 0u && w.z == 0u)
