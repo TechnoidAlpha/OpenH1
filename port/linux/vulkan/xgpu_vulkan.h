@@ -276,7 +276,7 @@ struct xgpu_vulkan_capabilities
 	xgpu_vulkan_rt.c), unless HALO_VULKAN_NO_RAY_QUERIES */
 	int ray_queries;
 	/* NVIDIA Hardware Shader Execution Reordering (VK_KHR_ray_tracing_pipeline +
-	VK_NV_ray_tracing_invocation_reorder), unless HALO_PT_SER=0 */
+	VK_NV_ray_tracing_invocation_reorder), opt-in via HALO_PT_SER=1 */
 	int ray_tracing_ser;
 	/* a shader adds floats to a storage buffer atomically
 	(VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd: the radiance
