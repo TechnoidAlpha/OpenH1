@@ -102,6 +102,38 @@ void main()
 
     vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
     float wide = cone.x + cone.y * hit_t;
+    bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.25);
+    // Pre-texture SHaRC early-out for glossy reflections hitting distant matte, non-emissive BSP
+    // when the reflection cone footprint is already wider than a SHaRC cell (avoids 4-texture
+    // material decode + direct/terminal ray tracing).
+    if (!sharc_eligible && !delta && cone.y >= 0.02 && (own.seed.w & WF_FLAG_SHARC) != 0u)
+    {
+        uint ev_at = HIT_EVALS + material * 32u;
+        uint ev_bits = table.words[ev_at + 1u];
+        if ((ev_bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
+            !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
+            !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0))
+        {
+            vec3 hit_p = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
+            float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
+            if (hit_t > cell_sz && wide >= cell_sz)
+            {
+                vec3 qp = sharc_jitter_pos(hit_p, flat_n, pass.camera[0].xyz, wf_random_pair(h));
+                vec3 cached_rad;
+                if (sharc_query_min(qp, flat_n, pass.camera[0].xyz, 8u, cached_rad))
+                {
+                    if (spec_capture)
+                    {
+                        ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
+                        wf_spec_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), vec3(through_h) * cached_rad, flat_n);
+                    }
+                    else
+                        wf_result_add(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad);
+                    return;
+                }
+            }
+        }
+    }
     vec2 dx, dy;
     wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
     Material m = material_environment(material, st, dx, dy, tbn, dir, pass.owners.y);
@@ -132,7 +164,6 @@ void main()
     }
     v.foliage = false;
 
-    bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.25);
     if (!sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
         (own.seed.w & WF_FLAG_SHARC) != 0u)
     {
