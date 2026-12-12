@@ -1001,7 +1001,7 @@ vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out 
 {
     float t_hit;
     vec3 behind = lt2_reflect_ray_behind(origin, d, mask, cone, flags, met, t_hit);
-    vec3 glow = lt2_reflect_glow(origin, d, t_hit, cone);
+    vec3 glow = lt2_reflect_glow(origin, d, min(t_hit, 64.0), cone);
     vec4 effects = lt2_effects_along(origin, d, t_hit);
     vec3 seen = effects.rgb + effects.a * (behind + glow);
     if (lt2_luminance(effects.rgb) > 0.0 || lt2_luminance(glow) > 0.0)
@@ -1073,15 +1073,19 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     vec3 interpolated = tbn[2] * (dot(tbn[2], n) < 0.0 ? -1.0 : 1.0);
 
     // Pure-PT frosted/distant reflection fast path: when the reflection cone footprint on static
-    // non-emissive BSP (and static scenery in rippled water reflections) is covered by a warm SHaRC
-    // voxel, query SHaRC directly and skip full 4-texture material decode, 32-lamp scan, 2nd-bounce
-    // GI ray, sun, and changing-light rays.
+    // non-emissive BSP (and static scenery in rippled water / frosted glass reflections) is covered
+    // by a warm SHaRC voxel, query SHaRC directly and skip full 4-texture material decode, 32-lamp
+    // scan, 2nd-bounce GI ray, sun, and changing-light rays.
     if ((flags & LT2_REFLECT_PT_SHARC) != 0u)
     {
         uint hit_mesh = c.sbt & (HIT_MESHES - 1u);
         bool sharc_surf = (c.custom == 0 && hit_mesh == table.words[LT2_BAKE_HEADER + 1u]);
 #ifdef LT2_REFLECT_WATER_FAST
-        if (!sharc_surf)
+        bool allow_still_scenery = true;
+#else
+        bool allow_still_scenery = (lt2_reflect_alpha >= 0.06);
+#endif
+        if (!sharc_surf && allow_still_scenery)
         {
             uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
                 min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
@@ -1089,7 +1093,6 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
                 table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
         }
-#endif
         if (sharc_surf)
         {
             uint ev_bits = table.words[HIT_EVALS + material * 32u + 1u];
@@ -1098,14 +1101,23 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 float cell_sz = sharc_cell_size(p, pass.camera[0].xyz);
 #ifdef LT2_REFLECT_WATER_FAST
                 bool footprint_ok = (c.t > cell_sz && wide >= cell_sz) ||
-                    (c.t >= 6.0 && (wide >= 0.45 * cell_sz || lt2_reflect_alpha >= 0.08));
+                    (c.t >= 3.0 && (wide >= 0.35 * cell_sz || lt2_reflect_alpha >= 0.04));
 #else
-                bool footprint_ok = c.t > cell_sz && wide >= cell_sz;
+                bool footprint_ok = (c.t > cell_sz && wide >= cell_sz) ||
+                    (lt2_reflect_alpha >= 0.06 && c.t >= 4.0 && wide >= 0.55 * cell_sz);
 #endif
                 if (footprint_ok)
                 {
                     vec3 cached_rad;
-                    if (sharc_query_min(p, n, pass.camera[0].xyz, 8u, cached_rad))
+#ifdef LT2_REFLECT_WATER_FAST
+                    bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, 4u, cached_rad) ||
+                        (c.t >= 12.0 && sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad));
+#else
+                    uint min_samples = lt2_reflect_alpha >= 0.06 ? 4u : 8u;
+                    bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, min_samples, cached_rad) ||
+                        (lt2_reflect_alpha >= 0.12 && c.t >= 6.0 && sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad));
+#endif
+                    if (sharc_hit)
                     {
                         lt2_reflect_kind = vec3(0.0, 0.85, 1.0);
                         vec3 radiance = max(cached_rad, vec3(0.0)) * through;
@@ -1207,7 +1219,19 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
             }
         }
         if (!had_gi)
+        {
+#ifdef LT2_REFLECT_WATER_FAST
+            if (c.t >= 20.0)
+            {
+                gi_e = lt2_sky_irradiance(shaded) * 0.45;
+                had_gi = true;
+            }
+            else
+                gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
+#else
             gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
+#endif
+        }
         e += had_gi ? (lamp_e + gi_e) : (lamp_e * 1.15 + min(lamp_fill * 0.08, vec3(0.28)) + gi_e);
         lt2_reflect_kind = had_gi ? vec3(0.0, 1.0, 0.25) : vec3(0.5, 0.5, 0.0);
     }

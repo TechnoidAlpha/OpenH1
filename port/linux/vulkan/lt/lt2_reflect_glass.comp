@@ -35,6 +35,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 shared vec4 s_glass_pos_cnt[8][8];
 shared vec4 s_glass_dir_cnt[8][8];
 shared vec4 s_glass_rad[8][8];
+shared uint s_glass_warp_any[4];
 
 // (glass's reflectance head-on, one face: ((1.5 - 1) / (1.5 + 1))^2; lt2_glass.comp's)
 #define LT2_GLASS_F0 0.04
@@ -298,8 +299,11 @@ void main()
         }
     }
 #if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_vote)
-    // Single-subgroup workgroups (wave64) skip LDS stores and barrier entirely on empty tiles.
-    if (side > 1 && gl_SubgroupSize >= 64u && !subgroupAny(count > 0.0))
+    // Single-subgroup workgroups (wave64) skip LDS stores and barrier entirely on empty tiles;
+    // multi-subgroup workgroups (warp32 on NVIDIA, warp16 on Intel) reduce across subgroups in one barrier
+    // and exit early on empty tiles, skipping the second barrier and all trace setup.
+    bool sg_active = subgroupAny(count > 0.0);
+    if (side > 1 && gl_SubgroupSize >= 64u && !sg_active)
     {
         if (in_bounds && (own.block.z != 0 || (own.block.y != 0 && dirty_layer)))
         {
@@ -328,7 +332,42 @@ void main()
         s_glass_pos_cnt[lid.y][lid.x] = vec4(rep_p, count);
         s_glass_dir_cnt[lid.y][lid.x] = vec4(along, count);
         s_glass_rad[lid.y][lid.x] = vec4(-1.0);
+#if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_vote)
+        if (gl_SubgroupSize < 64u && gl_SubgroupInvocationID == 0u && gl_SubgroupID < 4u)
+            s_glass_warp_any[gl_SubgroupID] = sg_active ? 1u : 0u;
+#endif
         barrier();
+#if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_vote)
+        if (gl_SubgroupSize < 64u)
+        {
+            uint wg_any = s_glass_warp_any[0];
+            if (gl_NumSubgroups > 1u) wg_any |= s_glass_warp_any[1];
+            if (gl_NumSubgroups > 2u) wg_any |= s_glass_warp_any[2];
+            if (gl_NumSubgroups > 3u) wg_any |= s_glass_warp_any[3];
+            if (wg_any == 0u)
+            {
+                if (in_bounds && (own.block.z != 0 || (own.block.y != 0 && dirty_layer)))
+                {
+                    for (int y = first.y; y < last.y; ++y)
+                    {
+                        for (int x = first.x; x < last.x; ++x)
+                        {
+                            ivec2 px = ivec2(x, y);
+                            if (own.block.z != 0)
+                                imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], px, vec4(0.0));
+                            if (own.block.y != 0 && dirty_layer)
+                            {
+                                uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
+                                if (w.x != 0u || w.y != 0u || w.z != 0u || w.w != 0u)
+                                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+#endif
     }
 
     vec3 rep_l = vec3(0.0, 0.0, 1.0);

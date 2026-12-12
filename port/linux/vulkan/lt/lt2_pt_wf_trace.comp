@@ -25,6 +25,12 @@ shared uint s_bsp_base[WF_BSP_MAT_BUCKETS];
 shared uint s_model_base[WF_MODEL_MAT_BUCKETS];
 
 // Minimal helpers needed by lt2_glow_draw.glsl (avoids pulling material.glsl).
+#define EVAL_CLASS_ENVIRONMENT 1u
+#define EVAL_CLASS_MODEL 2u
+#define EVAL_SELF_ILLUMINATION (1u << 12)
+#define EVAL_REFLECTION (1u << 19)
+#define EVAL_DYNAMIC_MIRROR (1u << 21)
+
 vec4 eval_color(uint word)
 {
     return unpackUnorm4x8(word).zyxw;
@@ -294,11 +300,15 @@ void main()
             bool refresh = (refresh_phase & 31u) == 0u;
             bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
                 (!refresh || (!specular_path && (refresh_phase & 127u) != 0u));
+            bool try_glossy_sharc = (is_bsp || is_still_scenery) && !sharc_eligible && !delta &&
+                cone.y >= 0.02 && (own.seed.w & WF_FLAG_SHARC) != 0u;
             bool need_spec_pre = spec_capture && (is_bsp || is_still_scenery) &&
                 cone.y >= 0.09 && cone.y < 0.25 && (own.seed.w & WF_FLAG_SHARC) != 0u;
             uint record = mesh << 2;
             uint attributes = table.words[record + 1u];
-            if ((is_bsp || try_sharc || need_spec_pre) && attributes != 0u)
+            uint mat_id = 0u;
+            bool have_mat_id = false;
+            if ((is_bsp || try_sharc || try_glossy_sharc || need_spec_pre) && attributes != 0u)
             {
                 uint prim = h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u);
                 if (is_bsp)
@@ -362,6 +372,48 @@ void main()
                         }
                     }
                 }
+                // Pre-queue glossy SHaRC early-out (single source of truth in trace.comp):
+                // non-delta glossy reflections whose cone footprint is already wider than a SHaRC cell
+                // resolve directly from the cache without queueing/unpacking in shade_bsp/shade_model.
+                if (!bsp_backface && !cached_hit && try_glossy_sharc)
+                {
+                    vec3 hit_p = origin + dir * hit_t;
+                    float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
+                    float wide = cone.x + cone.y * hit_t;
+                    if (hit_t > cell_sz && wide >= cell_sz)
+                    {
+                        uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
+                        mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
+                        have_mat_id = true;
+                        uint ev_at = HIT_EVALS + mat_id * 32u;
+                        uint ev_bits = table.words[ev_at + 1u];
+                        uint ev_class = ev_bits & 15u;
+                        bool wide_blur = wide >= 1.5 * cell_sz;
+                        bool can_cache = ev_class == EVAL_CLASS_ENVIRONMENT
+                            ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
+                                !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
+                                (wide_blur || ((ev_bits & EVAL_REFLECTION) == 0u &&
+                                    !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))))
+                            : (ev_class == EVAL_CLASS_MODEL &&
+                                !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
+                                (wide_blur || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
+                                    !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0))));
+                        if (can_cache)
+                        {
+                            uint jseed = seed_h ^ 0x53484A54u;
+                            vec3 qp = sharc_jitter_pos(hit_p, hit_face, pass.camera[0].xyz, wf_random_pair(jseed));
+                            vec3 cached_rad;
+                            if (sharc_query_min(qp, hit_face, pass.camera[0].xyz, 8u, cached_rad))
+                            {
+                                if (spec_capture)
+                                    wf_spec_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
+                                else
+                                    rgb += weight * h_through * cached_rad;
+                                cached_hit = true;
+                            }
+                        }
+                    }
+                }
                 if (!bsp_backface && !cached_hit && need_spec_pre)
                 {
                     // Leave geometry for wf_cached_result. Combine only reads radiance
@@ -375,9 +427,12 @@ void main()
             wf_result_write(ray_idx, rgb, specular_path, dist_clamped);
             if (!cached_hit && !bsp_backface && attributes != 0u)
             {
-                uint mat_prim = is_bsp ? h_bsp_prim : (h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u));
-                uint mat_word = table.words[table.words[record + 2u] + (mat_prim >> 1u)];
-                uint mat_id = (mat_word >> ((mat_prim & 1u) << 4u)) & 0xFFFFu;
+                if (!have_mat_id)
+                {
+                    uint mat_prim = is_bsp ? h_bsp_prim : (h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u));
+                    uint mat_word = table.words[table.words[record + 2u] + (mat_prim >> 1u)];
+                    mat_id = (mat_word >> ((mat_prim & 1u) << 4u)) & 0xFFFFu;
+                }
                 if (is_bsp)
                 {
                     bsp_bucket = mat_id & (WF_BSP_MAT_BUCKETS - 1u);

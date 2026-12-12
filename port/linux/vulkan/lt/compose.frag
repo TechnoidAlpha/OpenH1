@@ -92,6 +92,7 @@ layout(location = 0) out vec4 result;
 #define RECEIVER_FIRST_PERSON 65535u
 
 // the light grid's quarter at view distance z, trilinear between the 8 cells about the pixel's place
+// via 2 hardware bilinear textureLod fetches (one per adjacent depth slice; world_ao.sampler is LINEAR)
 vec4 fog_cells(float z, int quarter)
 {
     int last = GRID_HEIGHT * GRID_DEPTH;
@@ -100,17 +101,16 @@ vec4 fog_cells(float z, int quarter)
     vec3 cell = vec3((gl_FragCoord.xy - view.xy) / max(view.zw - view.xy, vec2(1.0)) * vec2(GRID_WIDTH, GRID_HEIGHT),
         log2(max(z, near) / near) / log2(far / near) * float(GRID_DEPTH)) - 0.5;
     cell = clamp(cell, vec3(0.0), vec3(GRID_WIDTH - 1, GRID_HEIGHT - 1, GRID_DEPTH - 1));
-    ivec3 base = ivec3(floor(cell));
-    vec3 f = cell - vec3(base);
-    vec4 scattered = vec4(0.0);
-    for (int k = 0; k < 8; k++)
-    {
-        ivec3 c = min(base + ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1), ivec3(GRID_WIDTH - 1, GRID_HEIGHT - 1,
-            GRID_DEPTH - 1));
-        vec3 w = mix(vec3(1.0) - f, f, vec3(ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1)));
-        scattered += w.x * w.y * w.z * texelFetch(lt_grid, ivec2(quarter * GRID_WIDTH + c.x, c.z * GRID_HEIGHT + c.y), 0);
-    }
-    return max(scattered, vec4(0.0));
+    int z0 = int(floor(cell.z));
+    int z1 = min(z0 + 1, GRID_DEPTH - 1);
+    float fz = cell.z - float(z0);
+    vec2 inv_size = 1.0 / vec2(textureSize(lt_grid, 0));
+    float u = (float(quarter * GRID_WIDTH) + cell.x + 0.5) * inv_size.x;
+    float v0 = (float(z0 * GRID_HEIGHT) + cell.y + 0.5) * inv_size.y;
+    float v1 = (float(z1 * GRID_HEIGHT) + cell.y + 0.5) * inv_size.y;
+    vec4 s0 = textureLod(lt_grid, vec2(u, v0), 0.0);
+    vec4 s1 = z1 != z0 ? textureLod(lt_grid, vec2(u, v1), 0.0) : s0;
+    return max(mix(s0, s1, fz), vec4(0.0));
 }
 
 // the atmosphere's eye share (lt/fog.glsl's fog_eye_share) with the window's dominance, lane V's (the light grid's view

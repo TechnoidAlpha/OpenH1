@@ -617,6 +617,7 @@ enum { MATERIAL_KIND_STRUCTURE, MATERIAL_KIND_MODEL, MATERIAL_KIND_FIRST_PERSON,
 #define MATERIAL_FLAG_INPUTS 16u
 #define MATERIAL_FLAG_OCCLUDER 32u
 #define MATERIAL_FLAG_PT 64u
+#define MATERIAL_FLAG_NO_FOG 128u
 /* (a model's alpha test, its program's D3DCMP_* function, in bits 8-11) */
 #define MATERIAL_ALPHA_SHIFT 8
 
@@ -815,7 +816,9 @@ bent point. said: its first draw told */
 #define UNIFORMS_REFRACTION 3
 static struct
 {
-	struct xgpu_vulkan_image *screen;
+	struct xgpu_vulkan_image *screen, *copied_from;
+	uint64_t copied_serial;
+	uint32_t copied_written;
 	int said;
 } refraction;
 static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES]);
@@ -4709,7 +4712,15 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		stream.definition->key.depth_write && !entry->effect_tests_depth)
 		target_get(stream.depth)->depth_writes++;
 	if (!prepass.drawing && target_get(stream.color))
-		target_get(stream.color)->written++;
+	{
+		struct stream_target *color_target = target_get(stream.color);
+
+		color_target->written++;
+		if (refraction_drawn(entry) && color_target->image == refraction.copied_from &&
+			refraction.copied_serial == xgpu_vulkan_serial() &&
+			refraction.copied_written + 1u == color_target->written)
+			refraction.copied_written = color_target->written;
+	}
 	/* (the weapon's pixels' projection, where they are marked) */
 	first_person_latch(&stream.definition->key);
 	traced = preparation_start();
@@ -5911,6 +5922,7 @@ static void glass_trace(const struct draw_input *input)
 						viewport, screen);
 					if (light && !can_in_place)
 						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+					refraction.copied_from = NULL;
 				}
 				else if (screen && water_under)
 				{
@@ -5919,6 +5931,7 @@ static void glass_trace(const struct draw_input *input)
 					light = xgpu_vulkan_lt2_reflect_water_pt(glass.layer, rectangle, screen);
 					if (light && !can_in_place)
 						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+					refraction.copied_from = NULL;
 				}
 				else if (kind == XGPU_RT_REFLECTION_WATER)
 					light = xgpu_vulkan_lt2_reflect_water(glass.layer, rectangle);
@@ -6330,6 +6343,7 @@ static void glass_batch_flush(void)
 					for (c = 0; c < rect_count; c++)
 						xgpu_vulkan_image_copy_rectangle(screen, 0, color, clusters[c]);
 				}
+				refraction.copied_from = NULL;
 			}
 			else
 			{
@@ -6408,6 +6422,11 @@ static int glass_batch_can_append(uint32_t kind, struct xgpu_vulkan_image *color
 	if (glass_batch.depth_test != stream.definition->key.depth_test ||
 		glass_batch.depth_function != stream.definition->key.depth_function)
 		return 0;
+	/* Consecutive forward glass panes (XGPU_RT_REFLECTION_GLASS) draw into glass.layer with
+	their own per-entry state and composite reflections in one batched LT2 dispatch, avoiding
+	4-6 redundant full-screen lt2_reflect_glass.comp dispatches when Halo omits per-pane scissors. */
+	if (kind == XGPU_RT_REFLECTION_GLASS)
+		return 1;
 	for (i = 0; i < glass_batch.count; i++)
 	{
 		const struct glass_batch_entry *prev = &glass_batch.entries[i];
@@ -6679,6 +6698,7 @@ static void traced_glass(void)
 		{
 			if (!can_in_place)
 				xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+			refraction.copied_from = NULL;
 			if (traced.said != 2)
 				host_logf(HOST_LOG_INFO, "vulkan: lt2: traced glass drawn over the view (%dx%d)",
 					(int)(rectangle[2] - rectangle[0]), (int)(rectangle[3] - rectangle[1]));
@@ -6696,8 +6716,8 @@ fails the run (xgpu_vulkan_fail), the pass not drawn (the screen as it
 was, unbent), never another draw's screen */
 static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
 {
-	struct stream_target *depth = target_get(stream.depth);
-	struct xgpu_vulkan_image *color = target_image(stream.color), *depth_copy = NULL;
+	struct stream_target *color_target = target_get(stream.color), *depth = target_get(stream.depth);
+	struct xgpu_vulkan_image *color = color_target ? color_target->image : NULL, *depth_copy = NULL;
 	const struct xgpu_vulkan_image_description *size = color ? xgpu_vulkan_image_description(color) : NULL;
 	struct xgpu_vulkan_sampler_description sampler;
 	const char *why = NULL;
@@ -6716,6 +6736,7 @@ static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_T
 		struct xgpu_vulkan_image_description description;
 
 		xgpu_vulkan_image_destroy(refraction.screen);
+		refraction.copied_from = NULL;
 		memset(&description, 0, sizeof(description));
 		description.type = XGPU_VULKAN_IMAGE_2D;
 		description.format = size->format;
@@ -6733,8 +6754,18 @@ static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_T
 		xgpu_vulkan_fail("water refraction: not drawn (pipeline %u): %s", (unsigned)stream.pipeline_id, why);
 		return 0;
 	}
-	coalesced_draw_flush();
-	xgpu_vulkan_image_copy(color, 0, 0, refraction.screen, 0, 0);
+	/* Reuse the pre-refraction screen snapshot across consecutive water refraction clusters
+	so multi-cluster ocean draws stay in one render pass without redundant full-screen copies
+	or double-refracting adjacent cluster seams. */
+	if (refraction.copied_from != color || refraction.copied_serial != xgpu_vulkan_serial() ||
+		refraction.copied_written != color_target->written)
+	{
+		coalesced_draw_flush();
+		xgpu_vulkan_image_copy(color, 0, 0, refraction.screen, 0, 0);
+		refraction.copied_from = color;
+		refraction.copied_serial = xgpu_vulkan_serial();
+		refraction.copied_written = color_target->written;
+	}
 	memset(&sampler, 0, sizeof(sampler));
 	sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
 	sampler.anisotropy = 1;
@@ -7149,7 +7180,7 @@ static void sky_capture(const struct draw_input *input)
 			pt_sky_gen = gen;
 			pt_sky_frame = sky.frame;
 		}
-		else if (sky.frame != pt_sky_frame && (sky.frame & 15u) != 0u)
+		else if (sky.frame != pt_sky_frame && (sky.frame & 31u) != 0u)
 			return;
 	}
 	if (stream.samples > 1 || stream.views > 1 || color->multisampled || depth->multisampled)
@@ -9739,6 +9770,8 @@ static int material_draw(const struct draw_input *input)
 	material.flags = material_flags(definition, model);
 	if (material.replaces && xgpu_vulkan_pt_on())
 		material.flags = (float)((unsigned)material.flags | MATERIAL_FLAG_PT);
+	if (!material_fog_needed())
+		material.flags = (float)((unsigned)material.flags | MATERIAL_FLAG_NO_FOG);
 	material.is_model = model;
 	material.relief[0] = material.relief[1] = material.relief[2] = 0.0f;
 	if (model && stream.uniforms.material[0] >= 0.5f)
@@ -10815,6 +10848,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				xgpu_vulkan_lt_compose_clear(!(sky.window_drawn && sky.window_color == stream.color));
 				material.composed = xgpu_vulkan_lt_compose(color->image, color->format, full, &lt_pass,
 					prepass.inputs, decal.light, 0);
+				refraction.copied_from = NULL;
 			}
 			/* (M7: the light is this frame's, drawn above with its pipelines
 			waited for (xgpu_vulkan_lt_draw), so the compose has it from the
@@ -11298,6 +11332,7 @@ static void stream_open(void *context, void *ring, uint32_t ring_size, volatile 
 	glass_batch_flush();
 	coalesced_draw_flush();
 	stream.bound_mode = -1;
+	refraction.copied_from = NULL;
 	prepass.prev_world_camera_valid = 0;
 	stream.ring = ring;
 	stream.ring_size = ring_size;

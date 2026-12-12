@@ -164,7 +164,9 @@ vec4 klass;
 #endif
 
 #define MATERIAL_FLAG_PT 64u
+#define MATERIAL_FLAG_NO_FOG 128u
 #define MATERIAL_PT ((uint(draw.material_view.w + 0.5) & MATERIAL_FLAG_PT) != 0u)
+#define MATERIAL_NO_FOG ((uint(draw.material_view.w + 0.5) & MATERIAL_FLAG_NO_FOG) != 0u)
 #include "material.glsl"
 
 // ---------- the inputs' and guides' words (xgpu_spirv.c's world_ao_inputs, lt_octahedral, lt_e1_guides,
@@ -671,11 +673,20 @@ void main()
         b2 = texture(stage2, projected(t2) * draw.texture_scale[2].xy);
     }
     uint bits = table.words[HIT_EVALS + (index - 1u) * 32u + 1u];
+#ifdef CHECK
     vec4 cube = texture(stage3, t3.xyz);
+#else
+    vec4 cube = vec4(0.0);
+#endif
     vec4 classic, fogged;
+    vec4 m_fog = (MATERIAL_NO_FOG
+#ifdef CHECK
+        && false
+#endif
+        ) ? vec4(0.0) : model_fog();
     Material m = material_model_at(HIT_EVALS + (index - 1u) * 32u, bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0),
         clamp(d1, 0.0, 1.0), draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb,
-        draw.ps_final_c0, model_fog(), classic, fogged);
+        draw.ps_final_c0, m_fog, classic, fogged);
     if (MATERIAL_PT && has_orm)
         material_pt_apply_orm(orm_tex, m);
     float spec_mask = m.mask;
@@ -706,11 +717,15 @@ void main()
     emission = vec4(m.emission, 1.0);
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
         pt_material_guide(index, m.specular, m.grazing);
-    fog = fogged;
-    // (with lt2, a model's still light as classic lights it, in the fog's place, which lt2 reads not as fog: the
-    // compose's, lt/compose.frag, with lt2_final's share the other objects leave)
-    if ((flags & MATERIAL_FLAG_INPUTS) != 0u && index < GUIDES_MATERIAL_AUTHORED)
-        fog = model_still_light();
+    if (!MATERIAL_NO_FOG)
+    {
+        fog = fogged;
+        // (with lt2, a model's still light as classic lights it, in the fog's place, which lt2 reads not as fog: the
+        // compose's, lt/compose.frag, with lt2_final's share the other objects leave)
+        if ((flags & MATERIAL_FLAG_INPUTS) != 0u && index < GUIDES_MATERIAL_AUTHORED)
+            fog = model_still_light();
+    }
+#ifdef CHECK
     check = classic;
     // (HALO_LT_MATERIAL_CHECK: the reflection's tint and strength a ray's hit derives from the record, material_model's
     // v1, lerp(parallel, perpendicular, f) with f = N.V by the eye's direction, against the draw's own v1 (its
@@ -725,6 +740,7 @@ void main()
         vec4 apart = abs(clamp(mix(parallel, perpendicular, f), 0.0, 1.0) - clamp(d1, 0.0, 1.0));
         klass.g = max(max(apart.r, apart.g), max(apart.b, apart.a));
     }
+#endif
 }
 #else
 // Precision-safe integer 3D hash for world-space micro-detail (no sin() drift at large canyon coordinates).

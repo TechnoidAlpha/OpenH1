@@ -468,7 +468,10 @@ void main()
     vec3 nbr_sun_min = vec3(0.0), nbr_sun_max = vec3(1.0);
     float prev_lamps = 0.0, alpha = 1.0, pan_factor = 0.0;
     bool have_sun0 = lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
-    bool checker_skip_candidate = AIR_TEMPORAL && (((column + row + slice + int(own.air.x & 1u)) & 1) != 0);
+    // 4-frame 3D temporal super-sampling (30 Hz froxel refresh at 120 FPS; fast pans and
+    // disocclusions fall through to live evaluation via air_history_fetch).
+    int air_phase4 = (column + row * 2 + slice * 3 + int(own.air.x & 3u)) & 3;
+    bool checker_skip_candidate = AIR_TEMPORAL && (air_phase4 != 0);
     bool carry_forward = false;
     bool have_hist = (AIR_TEMPORAL || have_sun0) &&
         air_history_fetch(p, AIR_TEMPORAL, checker_skip_candidate, prev_sun0, prev_e0, prev_e1, prev_lamps, alpha,
@@ -491,11 +494,11 @@ void main()
     }
     else
     {
-        // On checkerboard-updated froxels (when the opposite parity carries forward), lift alpha slightly so the
-        // half-rate EMA matches full-rate temporal responsiveness while keeping AIR_SUN_NOW and AIR_HIST_NOW locked
+        // On 4-frame temporally super-sampled froxels, lift alpha so quarter-rate EMA
+        // matches full-rate responsiveness while keeping AIR_SUN_NOW and AIR_HIST_NOW locked
         // to the exact same alpha for lt2_volume_sun.comp cancellation.
         if (AIR_TEMPORAL && have_hist && pan_factor < 0.70)
-            alpha = min(alpha * 1.5, 0.5);
+            alpha = min(alpha * 2.0, 0.55);
         // (the suns: always deterministic unjittered AIR_SUN_POINTS (8) rays so shadow-edge froxels never snap to 0/1
         // on a 2-ray early-out or toggle VOLUME_EDGES when walking, while keeping smooth AIR_SUN_BEFORE / AIR_HIST_BEFORE
         // temporal reprojection. CRITICAL algebraic cancellation for lt2_volume_sun.comp: AIR_SUN_NOW stores
@@ -507,6 +510,7 @@ void main()
         bool wf_have_vis = (own.air.y & 8u) != 0u;
         bool wf_sky_seen = !wf_have_vis || lt2_buffers[LT2_BUFFER_OWN_DIRECT].words[12] != 0u;
         bool wf_sun_seen = wf_sky_seen || lt2_buffers[LT2_BUFFER_OWN_DIRECT].words[13] != 0u;
+        bool sun0_open_air = false;
         LT2_DONT_UNROLL for (int s = 0; s < lt2_sun_count(); s++)
         {
             Lt2Light sun = lt2_sun(s);
@@ -519,18 +523,21 @@ void main()
             {
                 through_raw = vec3(0.0);
             }
-            // In deeply shadowed rooms where the 3x3 previous froxel neighborhood saw zero sun,
-            // probe two opposite corners first (k = 0, 4); only if either breaks into light do we
-            // evaluate the remaining 6 points (halves sun rays in sealed interiors, lossless on edges).
-            else if (s == 0 && have_hist && all(equal(prev_sun0, vec3(0.0))) && all(equal(nbr_sun_max, vec3(0.0))))
+            // Symmetric 2-ray opposite-corner probe (k = 0, 4) for both deeply shadowed rooms
+            // (nbr_sun_max == 0) AND wide-open sunlit sky (nbr_sun_min >= 0.99); if either corner
+            // crosses a shadow edge, falls through to all remaining 6 points (100% lossless on edges).
+            else if (s == 0 && have_hist &&
+                ((all(equal(prev_sun0, vec3(0.0))) && all(equal(nbr_sun_max, vec3(0.0)))) ||
+                 (all(greaterThanEqual(prev_sun0, vec3(0.99))) && all(greaterThanEqual(nbr_sun_min, vec3(0.99))))))
             {
+                vec3 expect = all(equal(prev_sun0, vec3(0.0))) ? vec3(0.0) : vec3(1.0);
                 vec3 q0 = air_sun_point(0, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
                 vec3 q4 = air_sun_point(4, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
                 vec3 t0 = lt2_through(q0, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
                 vec3 t4 = lt2_through(q4, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-                if (all(equal(t0, vec3(0.0))) && all(equal(t4, vec3(0.0))))
+                if (all(equal(t0, expect)) && all(equal(t4, expect)))
                 {
-                    through_raw = vec3(0.0);
+                    through_raw = expect;
                     same = true;
                 }
                 else
@@ -591,6 +598,7 @@ void main()
                     imageStore(lt2_float_out[AIR_SUN_NOW], texel, vec4(through_filt, stamp));
                 if (!AIR_TEMPORAL)
                     through_add = through_filt;
+                sun0_open_air = all(greaterThanEqual(through_raw, vec3(0.99)));
             }
             air_add(e0_still, e1_still, sun.colour.rgb * through_add, d);
         }
@@ -626,6 +634,16 @@ void main()
                     if (!wf_sky_seen)
                     {
                         still *= 0.15;
+                    }
+                    else if (sun0_open_air && z > 16.0)
+                    {
+                        // Distant open sunlit canyon/sky air: 3-ray symmetric canopy probe
+                        // (zenith + 2 opposite diagonals, rotating parity by slice).
+                        vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.34;
+                        float sgn = ((slice & 1) == 0) ? 1.0 : -1.0;
+                        sky_vis += lt2_through(p, vec3(0.4731468, 0.4731468 * sgn, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.33;
+                        sky_vis += lt2_through(p, vec3(-0.4731468, -0.4731468 * sgn, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.33;
+                        still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
                     }
                     else
                     {

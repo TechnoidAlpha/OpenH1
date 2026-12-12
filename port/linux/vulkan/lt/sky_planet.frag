@@ -276,6 +276,11 @@ vec3 eval_gas_giant(vec3 N, vec3 sun_dir, float band_angle, float z, float r, ve
                     float disc_px_step, bool is_disc, bool is_space, float edge_fade,
                     vec4 orig_smooth, out float out_alpha)
 {
+    if ((is_disc && r > 1.03) || orig_smooth.a < (1.0 / 255.0))
+    {
+        out_alpha = 0.0;
+        return vec3(0.0);
+    }
     // Rotate sphere normal by -band_angle so zonal bands align with the original bitmap tilt
     float ca = cos(-band_angle);
     float sa = sin(-band_angle);
@@ -327,37 +332,46 @@ vec3 eval_gas_giant(vec3 N, vec3 sun_dir, float band_angle, float z, float r, ve
     vec3 sd1 = R - storm1_c;
     float s1_r = length(vec2(sd1.x * 1.65, sd1.y * 3.20)) + abs(sd1.z) * 1.4;
     float s1_oval = exp(-s1_r * s1_r * 15.0);
-    float s1_rt = (s1_r - 0.22) * 8.5;
-    float s1_ring = exp(-(s1_rt * s1_rt)) * smoothstep(0.45, 0.12, s1_r);
-    float s1_x_safe = sd1.x + ((sd1.x >= 0.0) ? 1.0e-5 : -1.0e-5);
-    float s1_ang = atan(sd1.y * 2.0, s1_x_safe) + s1_oval * 4.2;
-    vec3 s1_swirl_p = vec3(cos(s1_ang) * s1_r * 8.0, sin(s1_ang) * s1_r * 8.0, R.z * 6.0) + vec3(3.2, 5.1, 1.4);
-    float s1_tex = fbm3_aa(s1_swirl_p, 5, px_fp * 16.0);
+    if (s1_oval > 1.0e-3)
+    {
+        float s1_rt = (s1_r - 0.22) * 8.5;
+        float s1_ring = exp(-(s1_rt * s1_rt)) * smoothstep(0.45, 0.12, s1_r);
+        float s1_x_safe = sd1.x + ((sd1.x >= 0.0) ? 1.0e-5 : -1.0e-5);
+        float s1_ang = atan(sd1.y * 2.0, s1_x_safe) + s1_oval * 4.2;
+        vec3 s1_swirl_p = vec3(cos(s1_ang) * s1_r * 8.0, sin(s1_ang) * s1_r * 8.0, R.z * 6.0) + vec3(3.2, 5.1, 1.4);
+        float s1_tex = fbm3_aa(s1_swirl_p, 5, px_fp * 16.0);
+        cloud_pattern = mix(cloud_pattern, 0.72 + (s1_tex - 0.5) * 0.44 + s1_ring * 0.12, s1_oval * 0.62);
+    }
 
     vec3 storm2_c = normalize(vec3(-0.18 * sgn_x, 0.29, 0.94));
     vec3 sd2 = R - storm2_c;
     float s2_r = length(vec2(sd2.x * 2.30, sd2.y * 4.40)) + abs(sd2.z) * 1.8;
     float s2_oval = exp(-s2_r * s2_r * 24.0);
-    float s2_tex = fbm3_aa(R * 18.0 + vec3(sd2.y * 9.0, -sd2.x * 9.0, 4.2), 4, px_fp * 20.0);
-
-    cloud_pattern = mix(cloud_pattern, 0.72 + (s1_tex - 0.5) * 0.44 + s1_ring * 0.12, s1_oval * 0.62);
-    cloud_pattern = mix(cloud_pattern, 0.78 + (s2_tex - 0.5) * 0.34, s2_oval * 0.48);
-
-    // Directional sunlit cloud-top micro-relief gives razor-sharp 4K altitude depth
-    vec3 sun_tang = sun_dir - N * dot(sun_dir, N);
-    float st_len = length(sun_tang);
-    vec3 sun_rot = (st_len > 1.0e-4) ? (sun_tang / st_len) : vec3(1.0, 0.0, 0.0);
-    vec3 R_step = vec3(ca * sun_rot.x - sa * sun_rot.y, sa * sun_rot.x + ca * sun_rot.y, sun_rot.z);
-    vec3 q_step = vec3(R_step.x * 1.60, R_step.y * 6.40, R_step.z * 1.60) * 0.016;
-    float bands_sun = fbm3_aa(vec3((q_warp2.x + q_step.x) * 2.85,
-                                   (q_warp2.y + q_step.y) * 5.40,
-                                   (q_warp2.z + q_step.z) * 2.85) + vec3(4.1, 2.7, 6.3),
-                              5, px_fp * 14.0);
-    float cloud_relief = clamp((bands_fine - bands_sun) * 2.2, -0.18, 0.22);
+    if (s2_oval > 1.0e-3)
+    {
+        float s2_tex = fbm3_aa(R * 18.0 + vec3(sd2.y * 9.0, -sd2.x * 9.0, 4.2), 4, px_fp * 20.0);
+        cloud_pattern = mix(cloud_pattern, 0.78 + (s2_tex - 0.5) * 0.34, s2_oval * 0.48);
+    }
 
     // Phase lighting & atmospheric limb darkening
     float ndl = dot(N, sun_dir);
     float lit_soft = smoothstep(-0.18, 0.26, ndl);
+
+    // Directional sunlit cloud-top micro-relief gives razor-sharp 4K altitude depth
+    float cloud_relief = 0.0;
+    if (lit_soft > 1.0e-3)
+    {
+        vec3 sun_tang = sun_dir - N * dot(sun_dir, N);
+        float st_len = length(sun_tang);
+        vec3 sun_rot = (st_len > 1.0e-4) ? (sun_tang / st_len) : vec3(1.0, 0.0, 0.0);
+        vec3 R_step = vec3(ca * sun_rot.x - sa * sun_rot.y, sa * sun_rot.x + ca * sun_rot.y, sun_rot.z);
+        vec3 q_step = vec3(R_step.x * 1.60, R_step.y * 6.40, R_step.z * 1.60) * 0.016;
+        float bands_sun = fbm3_aa(vec3((q_warp2.x + q_step.x) * 2.85,
+                                       (q_warp2.y + q_step.y) * 5.40,
+                                       (q_warp2.z + q_step.z) * 2.85) + vec3(4.1, 2.7, 6.3),
+                                  5, px_fp * 14.0);
+        cloud_relief = clamp((bands_fine - bands_sun) * 2.2, -0.18, 0.22);
+    }
     float phase_arg = clamp((ndl + 0.14) / 1.14, 0.0, 1.0);
     float phase_diffuse = (phase_arg > 1.0e-5) ? pow(phase_arg, 0.72) : 0.0;
     float limb_dark = is_disc ? mix(0.68, 1.0, pow(max(clamp(z, 0.0, 1.0), 1.0e-5), 0.42)) : 1.0;
@@ -458,51 +472,60 @@ vec3 eval_gas_giant(vec3 N, vec3 sun_dir, float band_angle, float z, float r, ve
 vec3 eval_rocky_moon(vec3 N, vec3 sun_dir, float seed, float z, float r,
                      bool is_disc, bool is_space, vec4 orig_smooth, out float out_alpha)
 {
-    // Deterministic 3D orientation from moon seed
-    float sa = sin(seed * 0.73), ca = cos(seed * 0.73);
-    float sb = sin(seed * 0.41), cb = cos(seed * 0.41);
-    vec3 P = vec3(ca * N.x - sa * N.z, N.y, sa * N.x + ca * N.z);
-    P = vec3(P.x, cb * P.y - sb * P.z, sb * P.y + cb * P.z);
-
-    // Orthonormal tangent frame on the sphere for finite-difference crater normals
-    vec3 up_ref = abs(N.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-    vec3 T = normalize(cross(up_ref, N));
-    vec3 B = cross(N, T);
-    vec3 T_rot = vec3(ca * T.x - sa * T.z, T.y, sa * T.x + ca * T.z);
-    T_rot = vec3(T_rot.x, cb * T_rot.y - sb * T_rot.z, sb * T_rot.y + cb * T_rot.z);
-    vec3 B_rot = vec3(ca * B.x - sa * B.z, B.y, sa * B.x + ca * B.z);
-    B_rot = vec3(B_rot.x, cb * B_rot.y - sb * B_rot.z, sb * B_rot.y + cb * B_rot.z);
-
-    const float eps = 0.0045;
-    float h0 = moon_height(P);
-    float hx = moon_height(normalize(P + T_rot * eps));
-    float hy = moon_height(normalize(P + B_rot * eps));
-    float dhdx = (hx - h0) / eps;
-    float dhdy = (hy - h0) / eps;
-
-    float bump_strength = 0.11;
-    vec3 N_pert = normalize(N - (dhdx * T + dhdy * B) * bump_strength);
-
-    // Basaltic maria (darker plains) vs highland regolith albedo variation
-    float maria = smoothstep(0.36, 0.66, fbm3(P * 2.2 + vec3(4.2, 7.9, 1.5), 4));
-    float regolith_grain = fbm3(P * 11.0 + vec3(2.1, 8.3, 6.4), 4);
-    float albedo_var = mix(0.82, 1.16, maria) * mix(0.90, 1.10, regolith_grain);
-    // Subtle brightening on crater rims
-    albedo_var *= clamp(1.0 + h0 * 0.14, 0.84, 1.18);
-
-    // Physical Lommel-Seeliger lunar shading: craters pop crisply along the crescent terminator
-    float mu0_macro = max(dot(N, sun_dir), 0.0);
-    float mu0 = max(dot(N_pert, sun_dir), 0.0);
-    float mu = max(N_pert.z, 0.06);
-    float ls_pert = (mu0 > 0.0) ? (2.0 * mu0 / (mu0 + mu)) : 0.0;
-    float ls_macro = (mu0_macro > 0.0) ? (2.0 * mu0_macro / (mu0_macro + max(N.z, 0.06))) : 0.0;
-    float terminator = smoothstep(-0.08, 0.15, dot(N, sun_dir));
-    // Relative crater relief ratio around the smooth sphere's Lommel-Seeliger lighting
-    float crater_relief = (ls_macro > 0.03) ? clamp(ls_pert / ls_macro, 0.38, 1.68) : (0.55 + 0.45 * ls_pert);
-
+    if ((is_disc && r > 1.02) || orig_smooth.a < (1.0 / 255.0))
+    {
+        out_alpha = 0.0;
+        return vec3(0.0);
+    }
     float orig_lum = dot(orig_smooth.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float terminator = smoothstep(-0.08, 0.15, dot(N, sun_dir));
     float lit_weight = terminator * smoothstep(0.015, 0.14, orig_lum + 0.03);
-    vec3 surface = orig_smooth.rgb * mix(1.0, albedo_var * mix(1.0, crater_relief, 0.72), lit_weight * 0.78);
+    vec3 surface = orig_smooth.rgb;
+    if (lit_weight > 1.0e-3)
+    {
+        // Deterministic 3D orientation from moon seed
+        float sa = sin(seed * 0.73), ca = cos(seed * 0.73);
+        float sb = sin(seed * 0.41), cb = cos(seed * 0.41);
+        vec3 P = vec3(ca * N.x - sa * N.z, N.y, sa * N.x + ca * N.z);
+        P = vec3(P.x, cb * P.y - sb * P.z, sb * P.y + cb * P.z);
+
+        // Orthonormal tangent frame on the sphere for finite-difference crater normals
+        vec3 up_ref = abs(N.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 T = normalize(cross(up_ref, N));
+        vec3 B = cross(N, T);
+        vec3 T_rot = vec3(ca * T.x - sa * T.z, T.y, sa * T.x + ca * T.z);
+        T_rot = vec3(T_rot.x, cb * T_rot.y - sb * T_rot.z, sb * T_rot.y + cb * T_rot.z);
+        vec3 B_rot = vec3(ca * B.x - sa * B.z, B.y, sa * B.x + ca * B.z);
+        B_rot = vec3(B_rot.x, cb * B_rot.y - sb * B_rot.z, sb * B_rot.y + cb * B_rot.z);
+
+        const float eps = 0.0045;
+        float h0 = moon_height(P);
+        float hx = moon_height(normalize(P + T_rot * eps));
+        float hy = moon_height(normalize(P + B_rot * eps));
+        float dhdx = (hx - h0) / eps;
+        float dhdy = (hy - h0) / eps;
+
+        float bump_strength = 0.11;
+        vec3 N_pert = normalize(N - (dhdx * T + dhdy * B) * bump_strength);
+
+        // Basaltic maria (darker plains) vs highland regolith albedo variation
+        float maria = smoothstep(0.36, 0.66, fbm3(P * 2.2 + vec3(4.2, 7.9, 1.5), 4));
+        float regolith_grain = fbm3(P * 11.0 + vec3(2.1, 8.3, 6.4), 4);
+        float albedo_var = mix(0.82, 1.16, maria) * mix(0.90, 1.10, regolith_grain);
+        // Subtle brightening on crater rims
+        albedo_var *= clamp(1.0 + h0 * 0.14, 0.84, 1.18);
+
+        // Physical Lommel-Seeliger lunar shading: craters pop crisply along the crescent terminator
+        float mu0_macro = max(dot(N, sun_dir), 0.0);
+        float mu0 = max(dot(N_pert, sun_dir), 0.0);
+        float mu = max(N_pert.z, 0.06);
+        float ls_pert = (mu0 > 0.0) ? (2.0 * mu0 / (mu0 + mu)) : 0.0;
+        float ls_macro = (mu0_macro > 0.0) ? (2.0 * mu0_macro / (mu0_macro + max(N.z, 0.06))) : 0.0;
+        // Relative crater relief ratio around the smooth sphere's Lommel-Seeliger lighting
+        float crater_relief = (ls_macro > 0.03) ? clamp(ls_pert / ls_macro, 0.38, 1.68) : (0.55 + 0.45 * ls_pert);
+
+        surface = orig_smooth.rgb * mix(1.0, albedo_var * mix(1.0, crater_relief, 0.72), lit_weight * 0.78);
+    }
 
     if (is_space)
     {
@@ -534,6 +557,11 @@ vec3 eval_rocky_moon(vec3 N, vec3 sun_dir, float seed, float z, float r,
 vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
                     vec4 orig_smooth, out float out_alpha)
 {
+    if (orig_smooth.a < (1.0 / 255.0))
+    {
+        out_alpha = 0.0;
+        return vec3(0.0);
+    }
     const float TWO_PI = 6.28318530718;
 
     bool is_vert = (ring_geom.x > 0.5);
@@ -554,6 +582,11 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
     float fw_v = fwidth(v_raw) / band_span;
     float pixel_fp = max(fw_u, fw_v);
     float detail_mid   = 1.0 - smoothstep(0.015, 0.085, pixel_fp);
+    if (detail_mid <= 1.0e-3)
+    {
+        out_alpha = clamp(orig_smooth.a, 0.0, 1.0);
+        return max(orig_smooth.rgb, vec3(0.0));
+    }
     float detail_fine  = 1.0 - smoothstep(0.004, 0.026, pixel_fp);
     float detail_micro = 1.0 - smoothstep(0.0014, 0.010, pixel_fp);
     float detail_zoom  = 1.0 - smoothstep(0.0005, 0.0045, pixel_fp);
@@ -603,83 +636,115 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
     // Smooth horizon atmospheric haze fade toward alpha/ribbon fade edges
     float haze_atten = smoothstep(0.015, 0.12, edge_dist) * smoothstep(0.05, 0.32, orig_smooth.a);
     float contrast_scale = (is_space ? 1.0 : 0.82) * mix(0.45, 1.0, haze_atten);
+    float w_sum = land_w + water_w + cloud_w + metal_w;
 
-    // 1. Continents, coastlines & mountains: domain-warped ridged spines, slope relief,
-    //    forest/terrain micro-detail (crisp even at 2x Pistol/Sniper zoom) & alpine snowcaps
-    vec3 P_land = P_cyl * 4.6 + seed_off;
-    vec3 w_land = vec3(
-        fbm3(P_land * 0.62, 3),
-        fbm3(P_land * 0.62 + vec3(5.3, 2.1, 7.9), 3),
-        fbm3(P_land * 0.62 + vec3(11.4, 8.7, 3.2), 3)
-    ) - 0.5;
-    vec3 P_ridge = P_land * 1.18 + w_land * 0.85;
-    float ridge_macro = ridged_fbm3(P_ridge, 4);
-    float ridge_fine  = ridged_fbm3(P_land * 3.85 + w_land * 0.45, 4);
-    float canopy_micro = fbm3(P_land * 13.0 + vec3(3.1, 7.4, 2.2), 3);
-    float terrain_zoom = fbm3(P_land * 28.0 + vec3(7.3, 1.9, 5.8), 3);
+    // 1. Continents, coastlines & mountains: only evaluate where land weight is active
+    vec3 land_col = base_rgb;
+    if (land_w > 1.0e-3)
+    {
+        vec3 P_land = P_cyl * 4.6 + seed_off;
+        vec3 w_land = vec3(
+            fbm3(P_land * 0.62, 3),
+            fbm3(P_land * 0.62 + vec3(5.3, 2.1, 7.9), 3),
+            fbm3(P_land * 0.62 + vec3(11.4, 8.7, 3.2), 3)
+        ) - 0.5;
+        vec3 P_ridge = P_land * 1.18 + w_land * 0.85;
+        float ridge_macro = ridged_fbm3(P_ridge, 4);
+        float ridge_fine = detail_fine > 1.0e-3 ? ridged_fbm3(P_land * 3.85 + w_land * 0.45, 4) : ridge_macro;
+        float canopy_micro = detail_micro > 1.0e-3 ? fbm3(P_land * 13.0 + vec3(3.1, 7.4, 2.2), 3) : 0.5;
+        float terrain_zoom = detail_zoom > 1.0e-3 ? fbm3(P_land * 28.0 + vec3(7.3, 1.9, 5.8), 3) : 0.5;
 
-    float slope_u = ridged_fbm3(P_ridge + T_u * 0.032, 3) - ridge_macro;
-    float slope_v = ridged_fbm3(P_ridge + T_v * 0.032, 3) - ridge_macro;
-    float mtn_shade = clamp(1.0 + (slope_u * 1.65 + slope_v * 1.10) * detail_mid, 0.76, 1.28);
+        float slope_u = ridged_fbm3(P_ridge + T_u * 0.032, 3) - ridge_macro;
+        float slope_v = ridged_fbm3(P_ridge + T_v * 0.032, 3) - ridge_macro;
+        float mtn_shade = clamp(1.0 + (slope_u * 1.65 + slope_v * 1.10) * detail_mid, 0.76, 1.28);
 
-    float elev = mix(ridge_macro, ridge_macro * 0.70 + ridge_fine * 0.30, detail_fine);
-    float land_mod = mix(0.84, 1.20, elev) *
-                     mix(1.0, mix(0.90, 1.12, canopy_micro), detail_micro) *
-                     mix(1.0, mix(0.93, 1.08, terrain_zoom), detail_zoom) *
-                     mtn_shade;
-    vec3 land_tint = mix(vec3(0.94, 1.04, 0.94), vec3(1.06, 1.02, 0.96), smoothstep(0.38, 0.76, elev));
-    vec3 land_col = base_rgb * mix(vec3(1.0), land_mod * land_tint, 0.68 * detail_mid * contrast_scale);
-    // Subtle sunlit alpine snowcaps on sharpest high-elevation mountain crests
-    float snow_cap = smoothstep(0.68, 0.90, elev) * detail_fine * vis_gate * (is_space ? 0.20 : 0.14);
-    vec3 snow_tint = mix(vec3(0.88, 0.93, 1.0), base_rgb * 1.45 + vec3(0.18), 0.35);
-    land_col = mix(land_col, max(land_col, snow_tint * max(orig_lum * 1.45, 0.45)), snow_cap);
+        float elev = mix(ridge_macro, ridge_macro * 0.70 + ridge_fine * 0.30, detail_fine);
+        float land_mod = mix(0.84, 1.20, elev) *
+                         mix(1.0, mix(0.90, 1.12, canopy_micro), detail_micro) *
+                         mix(1.0, mix(0.93, 1.08, terrain_zoom), detail_zoom) *
+                         mtn_shade;
+        vec3 land_tint = mix(vec3(0.94, 1.04, 0.94), vec3(1.06, 1.02, 0.96), smoothstep(0.38, 0.76, elev));
+        land_col = base_rgb * mix(vec3(1.0), land_mod * land_tint, 0.68 * detail_mid * contrast_scale);
+        // Subtle sunlit alpine snowcaps on sharpest high-elevation mountain crests
+        float snow_cap = smoothstep(0.68, 0.90, elev) * detail_fine * vis_gate * (is_space ? 0.20 : 0.14);
+        vec3 snow_tint = mix(vec3(0.88, 0.93, 1.0), base_rgb * 1.45 + vec3(0.18), 0.35);
+        land_col = mix(land_col, max(land_col, snow_tint * max(orig_lum * 1.45, 0.45)), snow_cap);
+    }
 
-    // 2. Oceans & coastlines: coastal shelf bathymetry & subtle sunlight wave micro-glint
-    float bath = fbm3(P_cyl * 3.6 + seed_off + vec3(4.1, 9.2, 1.7), 4);
-    float swell = fbm3(P_cyl * 11.5 + seed_off + vec3(8.3, 2.7, 5.1), 3);
-    float glint_n = vnoise3(P_cyl * 38.0 + seed_off + vec3(1.9, 6.3, 4.4));
-    float glint = pow(max(clamp(glint_n, 0.0, 1.0), 1.0e-5), 6.0) *
-                  smoothstep(0.45, 0.85, swell) * detail_micro * vis_gate * (is_space ? 0.18 : 0.12);
-    float water_mod = mix(0.88, 1.14, bath * 0.62 + swell * 0.38);
-    vec3 shelf_tint = mix(vec3(0.92, 0.97, 1.06), vec3(0.92, 1.06, 1.04), smoothstep(0.42, 0.78, bath));
-    vec3 water_col = base_rgb * mix(vec3(1.0), water_mod * shelf_tint, 0.52 * detail_mid * contrast_scale);
-    water_col += vec3(0.84, 0.92, 1.0) * glint * max(orig_lum * 1.15, 0.25);
+    // 2. Oceans & coastlines: only evaluate where water weight is active
+    vec3 water_col = base_rgb;
+    if (water_w > 1.0e-3)
+    {
+        float bath = fbm3(P_cyl * 3.6 + seed_off + vec3(4.1, 9.2, 1.7), 4);
+        float swell = fbm3(P_cyl * 11.5 + seed_off + vec3(8.3, 2.7, 5.1), 3);
+        float glint = 0.0;
+        if (detail_micro > 1.0e-3 && vis_gate > 1.0e-3)
+        {
+            float glint_n = vnoise3(P_cyl * 38.0 + seed_off + vec3(1.9, 6.3, 4.4));
+            glint = pow(max(clamp(glint_n, 0.0, 1.0), 1.0e-5), 6.0) *
+                    smoothstep(0.45, 0.85, swell) * detail_micro * vis_gate * (is_space ? 0.18 : 0.12);
+        }
+        float water_mod = mix(0.88, 1.14, bath * 0.62 + swell * 0.38);
+        vec3 shelf_tint = mix(vec3(0.92, 0.97, 1.06), vec3(0.92, 1.06, 1.04), smoothstep(0.42, 0.78, bath));
+        water_col = base_rgb * mix(vec3(1.0), water_mod * shelf_tint, 0.52 * detail_mid * contrast_scale);
+        water_col += vec3(0.84, 0.92, 1.0) * glint * max(orig_lum * 1.15, 0.25);
+    }
 
-    // 3. Multi-octave wispy cloud decks stretched gently along ring trade winds
-    vec3 P_cloud = vec3(P_cyl.x * 2.6, P_cyl.y * 2.6, P_cyl.z * 5.2) + seed_off * 1.3 + vec3(2.9, 6.1, 1.4);
-    vec3 cw = vec3(
-        fbm3(P_cloud * 0.72, 3),
-        fbm3(P_cloud * 0.72 + vec3(4.7, 1.3, 8.1), 3),
-        fbm3(P_cloud * 0.72 + vec3(9.2, 5.5, 2.6), 3)
-    ) - 0.5;
-    float cloud_macro = fbm3(P_cloud + cw * 1.15, 5);
-    float cloud_wisp  = fbm3(P_cloud * 3.4 + cw * 0.65 + vec3(3.3, 7.1, 5.2), 4);
-    float cloud_fine  = fbm3(P_cloud * 9.5 + cw * 0.35 + vec3(6.2, 2.4, 8.7), 3);
-    float cloud_shape = mix(cloud_macro, cloud_wisp, 0.38 * detail_fine);
-    cloud_shape = mix(cloud_shape, cloud_fine, 0.18 * detail_zoom);
-    float cloud_mod = mix(0.84, 1.18, smoothstep(0.22, 0.82, cloud_shape));
-    vec3 cloud_col = base_rgb * mix(1.0, cloud_mod, 0.64 * detail_mid * contrast_scale);
-    float cloud_crest = smoothstep(0.64, 0.88, cloud_shape) * detail_fine * vis_gate * (is_space ? 0.14 : 0.09);
-    cloud_col += vec3(0.94, 0.97, 1.0) * cloud_crest * max(orig_lum, 0.35);
+    // 3. Multi-octave wispy cloud decks: only evaluate where clouds or cirrus feathering are active
+    vec3 cloud_col = base_rgb;
+    float cloud_wisp = 0.0;
+    bool need_cirrus = detail_fine > 1.0e-3 && vis_gate > 1.0e-3 && haze_atten > 1.0e-3 &&
+                       (1.0 - metal_w) * (1.0 - cloud_w) > 1.0e-3;
+    if (cloud_w > 1.0e-3 || need_cirrus)
+    {
+        vec3 P_cloud = vec3(P_cyl.x * 2.6, P_cyl.y * 2.6, P_cyl.z * 5.2) + seed_off * 1.3 + vec3(2.9, 6.1, 1.4);
+        vec3 cw = vec3(
+            fbm3(P_cloud * 0.72, 3),
+            fbm3(P_cloud * 0.72 + vec3(4.7, 1.3, 8.1), 3),
+            fbm3(P_cloud * 0.72 + vec3(9.2, 5.5, 2.6), 3)
+        ) - 0.5;
+        if (detail_fine > 1.0e-3)
+            cloud_wisp = fbm3(P_cloud * 3.4 + cw * 0.65 + vec3(3.3, 7.1, 5.2), 4);
+        if (cloud_w > 1.0e-3)
+        {
+            float cloud_macro = fbm3(P_cloud + cw * 1.15, 5);
+            float cloud_shape = mix(cloud_macro, cloud_wisp, 0.38 * detail_fine);
+            if (detail_zoom > 1.0e-3)
+            {
+                float cloud_fine = fbm3(P_cloud * 9.5 + cw * 0.35 + vec3(6.2, 2.4, 8.7), 3);
+                cloud_shape = mix(cloud_shape, cloud_fine, 0.18 * detail_zoom);
+            }
+            float cloud_mod = mix(0.84, 1.18, smoothstep(0.22, 0.82, cloud_shape));
+            cloud_col = base_rgb * mix(1.0, cloud_mod, 0.64 * detail_mid * contrast_scale);
+            float cloud_crest = smoothstep(0.64, 0.88, cloud_shape) * detail_fine * vis_gate * (is_space ? 0.14 : 0.09);
+            cloud_col += vec3(0.94, 0.97, 1.0) * cloud_crest * max(orig_lum, 0.35);
+        }
+    }
 
-    // 4. Subtle non-grid outer-rim brushed metallic micro-sheen (ONLY on dark outer hull underside;
-    //    ZERO grid lines, grooves, seams, or rectangular boxes anywhere on the ring!)
-    float brushed_grain = fbm3(vec3(P_cyl.x * 20.0, P_cyl.y * 20.0, P_cyl.z * 32.0) + seed_off + vec3(6.7, 2.3, 9.1), 3);
-    float micro_grain   = fbm3(P_cyl * 48.0 + seed_off + vec3(2.4, 8.1, 3.7), 3);
-    float alloy_mod = mix(0.95, 1.05, brushed_grain) * mix(1.0, mix(0.96, 1.04, micro_grain), detail_micro);
-    vec3 alloy_tint = mix(vec3(0.96, 0.98, 1.03), vec3(1.02, 1.03, 1.05), brushed_grain);
-    vec3 metal_col = base_rgb * mix(vec3(1.0), alloy_mod * alloy_tint, 0.42 * detail_fine * contrast_scale);
-    float rim_sheen = edge_rim * smoothstep(0.55, 0.90, brushed_grain) * detail_fine * vis_gate * (is_space ? 0.10 : 0.06);
-    metal_col += vec3(0.84, 0.90, 0.98) * rim_sheen * max(orig_lum * 1.10, 0.18);
+    // 4. Subtle non-grid outer-rim brushed metallic micro-sheen: only evaluate where metal weight is active
+    vec3 metal_col = base_rgb;
+    if (metal_w > 1.0e-3 && detail_fine > 1.0e-3)
+    {
+        float brushed_grain = fbm3(vec3(P_cyl.x * 20.0, P_cyl.y * 20.0, P_cyl.z * 32.0) + seed_off + vec3(6.7, 2.3, 9.1), 3);
+        float micro_grain = detail_micro > 1.0e-3 ? fbm3(P_cyl * 48.0 + seed_off + vec3(2.4, 8.1, 3.7), 3) : 0.5;
+        float alloy_mod = mix(0.95, 1.05, brushed_grain) * mix(1.0, mix(0.96, 1.04, micro_grain), detail_micro);
+        vec3 alloy_tint = mix(vec3(0.96, 0.98, 1.03), vec3(1.02, 1.03, 1.05), brushed_grain);
+        metal_col = base_rgb * mix(vec3(1.0), alloy_mod * alloy_tint, 0.42 * detail_fine * contrast_scale);
+        float rim_sheen = edge_rim * smoothstep(0.55, 0.90, brushed_grain) * detail_fine * vis_gate * (is_space ? 0.10 : 0.06);
+        metal_col += vec3(0.84, 0.90, 0.98) * rim_sheen * max(orig_lum * 1.10, 0.18);
+    }
 
-    // 5. Smooth organic interior & horizon-haze biosphere variation (for hazy desaturated ring regions)
-    float bio_macro = fbm3(P_cyl * 6.5 + seed_off + vec3(1.4, 8.9, 4.3), 4);
-    float bio_fine  = fbm3(P_cyl * 19.0 + seed_off + vec3(5.2, 3.7, 7.6), 3);
-    float bio_mix = mix(bio_macro, bio_fine, 0.32 * detail_micro);
-    vec3 neutral_col = base_rgb * mix(1.0, mix(0.91, 1.09, bio_mix), 0.50 * detail_mid * contrast_scale);
+    // 5. Smooth organic interior & horizon-haze biosphere variation: only evaluate where neutral weight > 0
+    vec3 neutral_col = base_rgb;
+    if (w_sum < 0.999)
+    {
+        float bio_macro = fbm3(P_cyl * 6.5 + seed_off + vec3(1.4, 8.9, 4.3), 4);
+        float bio_fine = detail_micro > 1.0e-3 ? fbm3(P_cyl * 19.0 + seed_off + vec3(5.2, 3.7, 7.6), 3) : bio_macro;
+        float bio_mix = mix(bio_macro, bio_fine, 0.32 * detail_micro);
+        neutral_col = base_rgb * mix(1.0, mix(0.91, 1.09, bio_mix), 0.50 * detail_mid * contrast_scale);
+    }
 
     // Smoothly blend biome responses without hard transitions
-    float w_sum = land_w + water_w + cloud_w + metal_w;
     vec3 col;
     if (w_sum > 1.0)
     {
@@ -693,9 +758,12 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
     }
 
     // Delicate cirrus wisp feathering across biosphere transitions so DXT cloud edges soften at 4K
-    float cirrus_wisp = smoothstep(0.62, 0.90, cloud_wisp) * (1.0 - metal_w) * (1.0 - cloud_w) *
-                        detail_fine * vis_gate * haze_atten * (is_space ? 0.08 : 0.06);
-    col = mix(col, max(col, mix(base_rgb, vec3(0.92, 0.96, 1.0) * max(orig_lum * 1.35, 0.40), 0.45)), cirrus_wisp);
+    if (need_cirrus)
+    {
+        float cirrus_wisp = smoothstep(0.62, 0.90, cloud_wisp) * (1.0 - metal_w) * (1.0 - cloud_w) *
+                            detail_fine * vis_gate * haze_atten * (is_space ? 0.08 : 0.06);
+        col = mix(col, max(col, mix(base_rgb, vec3(0.92, 0.96, 1.0) * max(orig_lum * 1.35, 0.40), 0.45)), cirrus_wisp);
+    }
 
     out_alpha = clamp(orig_smooth.a, 0.0, 1.0);
     return max(col, vec3(0.0));

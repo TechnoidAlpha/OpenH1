@@ -130,37 +130,36 @@ struct Lt2Read
 Lt2Read lt2_read_parameters()
 {
     Lt2Read r;
-    if (textureSize(lt2_read_meta, 0).x >= 9)
-    {
-        r.corners = ivec4(texelFetch(lt2_read_meta, ivec2(0, 0), 0));
-        r.rectangle = ivec4(texelFetch(lt2_read_meta, ivec2(1, 0), 0));
-        vec4 sizes = texelFetch(lt2_read_meta, ivec2(2, 0), 0);
-        r.width = int(sizes.x);
-        r.scale = int(sizes.y);
-        r.flags = uint(sizes.z);
-        r.view = int(sizes.w);
-        r.full_corners = ivec4(texelFetch(lt2_read_meta, ivec2(3, 0), 0));
-        for (int k = 0; k < 4; k++)
-            r.camera[k] = texelFetch(lt2_read_meta, ivec2(4 + k, 0), 0);
-        vec4 preview = texelFetch(lt2_read_meta, ivec2(8, 0), 0);
-        r.preview = preview.x;
-        r.exposure = preview.y > 0.0 ? min(preview.y, 1.0) : 1.0;
-        return r;
-    }
-    int row = textureSize(lt2_read_light, 0).y - 1;
-    r.corners = ivec4(texelFetch(lt2_read_light, ivec2(0, row), 0));
-    r.rectangle = ivec4(texelFetch(lt2_read_light, ivec2(1, row), 0));
-    vec4 sizes = texelFetch(lt2_read_light, ivec2(2, row), 0);
+    bool from_meta = textureSize(lt2_read_meta, 0).x >= 9;
+    int row = from_meta ? 0 : (textureSize(lt2_read_light, 0).y - 1);
+    vec4 sizes = from_meta ? texelFetch(lt2_read_meta, ivec2(2, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(2, row), 0);
     r.width = int(sizes.x);
     r.scale = int(sizes.y);
     r.flags = uint(sizes.z);
     r.view = int(sizes.w);
-    r.full_corners = ivec4(texelFetch(lt2_read_light, ivec2(3, row), 0));
-    for (int k = 0; k < 4; k++)
-        r.camera[k] = texelFetch(lt2_read_light, ivec2(4 + k, row), 0);
-    vec4 preview = texelFetch(lt2_read_light, ivec2(8, row), 0);
+    r.corners = ivec4(from_meta ? texelFetch(lt2_read_meta, ivec2(0, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(0, row), 0));
+    r.full_corners = ivec4(from_meta ? texelFetch(lt2_read_meta, ivec2(3, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(3, row), 0));
+    vec4 preview = from_meta ? texelFetch(lt2_read_meta, ivec2(8, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(8, row), 0);
     r.preview = preview.x;
     r.exposure = preview.y > 0.0 ? min(preview.y, 1.0) : 1.0;
+    // At lighting scale 1 (pure PT), lt2_light_both reads the pixel directly and never needs
+    // r.rectangle or r.camera[0..3]: skip 5 redundant texelFetches per output pixel.
+    if (r.scale <= 1)
+    {
+        r.rectangle = r.corners;
+        for (int k = 0; k < 4; k++)
+            r.camera[k] = vec4(0.0);
+        return r;
+    }
+    r.rectangle = ivec4(from_meta ? texelFetch(lt2_read_meta, ivec2(1, 0), 0) :
+        texelFetch(lt2_read_light, ivec2(1, row), 0));
+    for (int k = 0; k < 4; k++)
+        r.camera[k] = from_meta ? texelFetch(lt2_read_meta, ivec2(4 + k, 0), 0) :
+            texelFetch(lt2_read_light, ivec2(4 + k, row), 0);
     return r;
 }
 
