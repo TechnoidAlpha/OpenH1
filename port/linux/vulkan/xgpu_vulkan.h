@@ -1464,6 +1464,7 @@ int xgpu_vulkan_update_after_bind(void);
 when unavailable, under OpenXR, or disabled via HALO_VK_ASYNC_COMPUTE=0) */
 int xgpu_vulkan_async_compute_available(void);
 void xgpu_vulkan_image_async_hint(int async_shared);
+void xgpu_vulkan_buffer_async_hint(int async_shared);
 VkCommandBuffer xgpu_vulkan_async_compute_begin(void);
 uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_graphics_serial);
 void xgpu_vulkan_async_compute_wait_main(uint64_t async_serial, VkPipelineStageFlags dst_stage);

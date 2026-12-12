@@ -460,7 +460,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	struct volume_own own;
 	float fog[4][4];
 	uint32_t groups[3];
-	int written[2] = { VOLUME_GRID, VOLUME_EDGES }, fogged;
+	int written[3] = { VOLUME_GRID, VOLUME_EDGES, LT2_IMAGE_OWN_LIGHTS + 3 }, fogged, reproj;
 	float lit;
 
 	volume.sun_now = 0;
@@ -502,10 +502,13 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	own.mode[0] = lit;
 	own.mode[1] = fog[3][0];
 	own.sun[0] = fogged && lit > 0.0f && volume.sun_on ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
+	reproj = xgpu_vulkan_lt2_lights_air_reprojected();
+	own.sun[3] = reproj ? 1 : 0;
 	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
 	groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
 	groups[2] = 1;
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_grid.comp", groups, &own, sizeof(own), written, 2))
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_grid.comp", groups, &own, sizeof(own), written,
+		(reproj && own.sun[0] > 0) ? 3 : 2))
 	{
 		if (xgpu_vulkan_lt_grid_bound(volume.grid))
 			xgpu_vulkan_lt_grid_set(NULL);

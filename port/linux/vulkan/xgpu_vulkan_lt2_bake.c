@@ -5258,7 +5258,11 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		uint32_t room = bake.triangles + bake.triangles / 4u;
 		uint32_t bytes = (LT2_BAKE_LAMP_WORDS + room * LT2_BAKE_NEAR) * (uint32_t)sizeof(uint32_t);
-		struct xgpu_vulkan_buffer *lamps = xgpu_vulkan_lt2_buffer(bytes);
+		struct xgpu_vulkan_buffer *lamps;
+
+		xgpu_vulkan_buffer_async_hint(1);
+		lamps = xgpu_vulkan_lt2_buffer(bytes);
+		xgpu_vulkan_buffer_async_hint(0);
 
 		if (!lamps)
 			return;
@@ -5273,7 +5277,9 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	if (!bake.sources_only && !bake.lamps_shown)
 	{
+		xgpu_vulkan_buffer_async_hint(1);
 		bake.lamps_shown = xgpu_vulkan_lt2_buffer(bake.lamps_bytes);
+		xgpu_vulkan_buffer_async_hint(0);
 		if (!bake.lamps_shown)
 			return;
 	}

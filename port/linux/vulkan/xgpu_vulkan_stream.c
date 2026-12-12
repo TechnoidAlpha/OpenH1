@@ -9425,7 +9425,11 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		destination->written++;
 		/* (the technique: 2 NVIDIA DLSS, else AMD FSR) */
 		if (pass.technique == 2)
+		{
+			/* Overlap volumetric air RT queries on vk.async_queue with DLSS RR Tensor Cores. */
+			xgpu_vulkan_lt2_air_async_kick();
 			(void)xgpu_vulkan_dlss_upscale((int)pass.window, &frame);
+		}
 		else
 			(void)xgpu_vulkan_fsr_upscale((int)pass.window, &frame);
 		/* (display.frame_generation: the view's depth, motion and camera,
@@ -10633,6 +10637,10 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		static const float zero[4];
 		int32_t whole[1][4];
 
+		/* Wait for prior frame's DLSS-RR async volumetric air pass before clearing
+		 * prepass.inputs or rebuilding the TLAS (0.000 ms stall: finished ~3 ms ago). */
+		xgpu_vulkan_lt2_air_async_wait();
+
 		material.walk_depth = 0;
 		material.walk_depth_image = NULL;
 		material.models_seen = 0;
@@ -11363,6 +11371,7 @@ static void stream_frame_end(void *context)
 	int present_window = !host_render_stream_loading_holds();
 
 	(void)context;
+	xgpu_vulkan_lt2_air_async_cancel();
 	glass_batch_flush();
 	coalesced_draw_flush();
 	/* (lt2's visibility tests of the frame traced, before its counts are
@@ -11482,6 +11491,8 @@ static void stream_frame_end(void *context)
 static void stream_open(void *context, void *ring, uint32_t ring_size, volatile uint32_t *visibility)
 {
 	(void)context;
+	xgpu_vulkan_lt2_air_async_wait();
+	xgpu_vulkan_lt2_air_async_cancel();
 	glass_batch_flush();
 	coalesced_draw_flush();
 	stream.bound_mode = -1;

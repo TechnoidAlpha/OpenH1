@@ -562,8 +562,10 @@ static int effects_make(void)
 		slot->bottom_address = effects.structure_address(effects.device, &address);
 		/* (in the bar where there is room, as the mirror's segments: each
 		candidate a ray meets reads its quads) */
+		xgpu_vulkan_buffer_async_hint(1);
 		slot->quads = xgpu_vulkan_buffer_create_mirror(EFFECTS_MOST * sizeof(struct xgpu_lt_effect));
 		slot->spheres = xgpu_vulkan_buffer_create_mirror(EFFECTS_MOST * 4u * sizeof(float));
+		xgpu_vulkan_buffer_async_hint(0);
 		if (!slot->bottom_address || !slot->quads || !slot->spheres)
 			return 0;
 	}

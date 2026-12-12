@@ -23,13 +23,34 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // (lt/lt2_lights_air.comp's AIR_SUN_NOW: rgb, a the frame's stamp, own.sun.x)
 #define VOLUME_EDGES (LT2_IMAGE_OWN_VOLUME + 1)
 #define VOLUME_AIR_SUN (LT2_IMAGE_OWN_LIGHTS + 3)
+#define VOLUME_AIR_SUN_PREV (LT2_IMAGE_OWN_LIGHTS + 4)
 // a visibility's change between cells taken as an edge's
 #define VOLUME_EDGE 0.02
+
+// Reproject current-frame froxel (col, s) into the previous frame's froxel grid when lane D's
+// air pass ran asynchronously during the prior frame's DLSS RR (own.sun.w != 0).
+ivec3 lt2_volume_reproject_cell(ivec2 col, int s, vec3 eye, vec3 axis, vec3 prev_axis,
+    float near, float far, float pnear, float pfar)
+{
+    vec2 scr = (vec2(col) + 0.5) / vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
+    vec3 r = axis + pass.camera[2].xyz * scr.x + pass.camera[3].xyz * scr.y;
+    float z = lt2_volume_z(float(s) + 0.5, near, far);
+    vec3 p = eye + r * z;
+    float along;
+    vec2 was = camera_screen(prev_axis, pass.previous[2].xyz, pass.previous[3].xyz,
+        p - pass.previous[0].xyz, 1.0, along);
+    if (!(along > pnear))
+        return ivec3(col.x, col.y, 0);
+    float d = log(along / pnear) / log(pfar / pnear) * float(LT2_VOLUME_D);
+    vec3 pcell = vec3((was + 1.0) * 0.5 * vec2(LT2_VOLUME_W, LT2_VOLUME_H), d) - 0.5;
+    return clamp(ivec3(round(pcell)), ivec3(0), ivec3(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1, LT2_VOLUME_D - 1));
+}
 
 // the slices where the 2 x 2 cells from the column (each clamped to the grid) differ in their carried sun visibility
 // or straddle a stamped/unstamped depth silhouette; also returns column's own carried sun visibility after its last
 // stamped slice (for VOLUME_EDGES.zw so lt2_volume_sun.comp blends unstamped corners identically to compose.frag)
-uvec2 lt2_volume_edges(ivec2 column, out vec3 col_carried_sun)
+uvec2 lt2_volume_edges(ivec2 column, vec3 eye, vec3 axis, vec3 prev_axis,
+    float near, float far, float pnear, float pfar, bool reproj, out vec3 col_carried_sun)
 {
     uvec2 edges = uvec2(0u);
     col_carried_sun = vec3(1.0);
@@ -41,10 +62,28 @@ uvec2 lt2_volume_edges(ivec2 column, out vec3 col_carried_sun)
     for (int s = 0; s < LT2_VOLUME_D; s++)
     {
         int row = s * LT2_VOLUME_H;
-        vec4 a = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), 0);
-        vec4 b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + column.y), 0);
-        vec4 c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + right.y), 0);
-        vec4 d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + right.y), 0);
+        vec4 a, b, c, d;
+        if (reproj)
+        {
+            ivec3 pa = lt2_volume_reproject_cell(column, s, eye, axis, prev_axis, near, far, pnear, pfar);
+            ivec3 pb = lt2_volume_reproject_cell(ivec2(right.x, column.y), s, eye, axis, prev_axis, near, far, pnear, pfar);
+            ivec3 pc = lt2_volume_reproject_cell(ivec2(column.x, right.y), s, eye, axis, prev_axis, near, far, pnear, pfar);
+            ivec3 pd = lt2_volume_reproject_cell(right, s, eye, axis, prev_axis, near, far, pnear, pfar);
+            a = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(pa.x, pa.z * LT2_VOLUME_H + pa.y), 0);
+            b = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(pb.x, pb.z * LT2_VOLUME_H + pb.y), 0);
+            c = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(pc.x, pc.z * LT2_VOLUME_H + pc.y), 0);
+            d = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(pd.x, pd.z * LT2_VOLUME_H + pd.y), 0);
+            // Store camera-aligned sun visibility into VOLUME_AIR_SUN so lt2_volume_sun.comp
+            // reads the exact values compared here with zero changes.
+            imageStore(lt2_float_out[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), a);
+        }
+        else
+        {
+            a = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), 0);
+            b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + column.y), 0);
+            c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + right.y), 0);
+            d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + right.y), 0);
+        }
         if (a.a == stamp)
             ca = a.rgb;
         if (b.a == stamp)
@@ -129,15 +168,19 @@ void main()
         }
         return;
     }
+    vec3 eye = pass.camera[0].xyz;
+    vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+    vec3 prev_axis = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
+    float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
+    bool reproj = own.sun.w != 0;
     vec3 carried_sun = vec3(1.0);
-    uvec2 col_edges = lit ? lt2_volume_edges(column, carried_sun) : uvec2(0u);
+    uvec2 col_edges = lit ? lt2_volume_edges(column, eye, axis, prev_axis, near, far, pnear, pfar, reproj, carried_sun) :
+        uvec2(0u);
     imageStore(lt2_uint_out[VOLUME_EDGES], column,
         uvec4(col_edges, packHalf2x16(carried_sun.rg), packHalf2x16(vec2(carried_sun.b, 0.0))));
     vec2 screen = (vec2(column) + 0.5) / vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
     // (one unit along the eye's unjittered axis a unit of z, matching lane D's froxel grid: the point at view distance
     // z is the eye's plus it by z)
-    vec3 eye = pass.camera[0].xyz;
-    vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
     vec3 ray = axis + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
     bool fogged = fog_present(fog), screened = fog_screen_present(own.screen);
@@ -156,8 +199,28 @@ void main()
     for (int s = 0; s < LT2_VOLUME_D; s++)
     {
         ivec2 texel = ivec2(column.x, s * LT2_VOLUME_H + column.y);
-        vec4 a = air ? texelFetch(lt2_float[LT2_VOLUME_AIR], texel, 0) : vec4(0.0);
-        vec4 b = air ? texelFetch(lt2_float[LT2_VOLUME_AIR], texel + ivec2(LT2_VOLUME_W, 0), 0) : vec4(0.0);
+        vec4 a = vec4(0.0), b = vec4(0.0);
+        if (air)
+        {
+            ivec2 src = texel;
+            if (reproj)
+            {
+                ivec3 pc = lt2_volume_reproject_cell(column, s, eye, axis, prev_axis, near, far, pnear, pfar);
+                src = ivec2(pc.x, pc.z * LT2_VOLUME_H + pc.y);
+                a = texelFetch(lt2_float[LT2_VOLUME_AIR], src, 0);
+                if (!(a.a > 0.5) && pc.z > 0)
+                {
+                    src = ivec2(pc.x, (pc.z - 1) * LT2_VOLUME_H + pc.y);
+                    a = texelFetch(lt2_float[LT2_VOLUME_AIR], src, 0);
+                }
+                b = texelFetch(lt2_float[LT2_VOLUME_AIR], src + ivec2(LT2_VOLUME_W, 0), 0);
+            }
+            else
+            {
+                a = texelFetch(lt2_float[LT2_VOLUME_AIR], src, 0);
+                b = texelFetch(lt2_float[LT2_VOLUME_AIR], src + ivec2(LT2_VOLUME_W, 0), 0);
+            }
+        }
         imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
         imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
         vec4 illumination;

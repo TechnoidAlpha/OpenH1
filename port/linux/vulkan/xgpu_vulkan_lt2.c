@@ -26,10 +26,13 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include <time.h>
 #include <unistd.h>
 
-/* Lane D helpers in xgpu_vulkan_lt2_lights.c for overlapping air-grid compute on async queue. */
+/* Lane D helpers in xgpu_vulkan_lt2_lights.c for overlapping air-grid compute on async queue during DLSS RR. */
 extern void xgpu_vulkan_lt2_lights_draw_deferred(struct xgpu_vulkan_lt2_frame *frame);
 extern void xgpu_vulkan_lt2_lights_air(struct xgpu_vulkan_lt2_frame *frame);
-extern uint64_t xgpu_vulkan_lt2_lights_air_async(struct xgpu_vulkan_lt2_frame *frame);
+extern int xgpu_vulkan_lt2_lights_air_use_async(struct xgpu_vulkan_lt2_frame *frame);
+extern int xgpu_vulkan_lt2_lights_air_queue_dlss(struct xgpu_vulkan_lt2_frame *frame);
+extern void xgpu_vulkan_lt2_lights_air_kick_dlss(struct xgpu_vulkan_lt2_frame *kept_frame);
+extern void xgpu_vulkan_lt2_lights_air_cancel_dlss(void);
 
 /* Tracks a descriptor set pinned for an in-flight async compute submission. */
 struct lt2_async_set_ref
@@ -236,6 +239,13 @@ struct lt2_internal
 	VkAccelerationStructureKHR cached_structure, cached_effects;
 	VkDeviceAddress cached_structure_address, cached_effects_address;
 };
+
+/* Private snapshot of frame/common/internal for kicking volumetric air onto vk.async_queue
+right before DLSS Ray Reconstruction (zero EXCLUSIVE resources bound). */
+static struct xgpu_vulkan_lt2_frame lt2_air_kept;
+static struct xgpu_vulkan_lt2_common lt2_air_kept_common;
+static struct lt2_internal lt2_air_kept_internal;
+static int lt2_air_kept_valid;
 
 int xgpu_vulkan_lt2_settings_fresh(unsigned *seen)
 {
@@ -827,7 +837,9 @@ static int lt2_make(void)
 	description.format = XGPU_VULKAN_FORMAT_RGBA32_UINT;
 	lt2.blank_uint = xgpu_vulkan_image_create(&description);
 	xgpu_vulkan_image_async_hint(0);
+	xgpu_vulkan_buffer_async_hint(1);
 	lt2.blank_buffer = xgpu_vulkan_buffer_create_device(256);
+	xgpu_vulkan_buffer_async_hint(0);
 	if (!lt2.blank_float || !lt2.blank_uint || !lt2.blank_buffer)
 		return 0;
 	lt2.failed = 0;
@@ -2441,17 +2453,29 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	return async_serial;
 }
 
-static void lt2_air_wait(VkPipelineStageFlags dst_stage)
+void xgpu_vulkan_lt2_air_async_kick(void)
+{
+	if (!lt2_air_kept_valid)
+		return;
+	lt2_air_kept_valid = 0;
+	xgpu_vulkan_lt2_lights_air_kick_dlss(&lt2_air_kept);
+}
+
+void xgpu_vulkan_lt2_air_async_wait(void)
 {
 	if (!lt2.air_async_serial)
 		return;
-	/* Submit the overlapped PT wavefront batch first so it runs concurrently with
-	 * async air-grid tracing, then arm the wait for volume/compose/transparents. */
-	lt2_section_close();
-	(void)xgpu_vulkan_fence();
-	xgpu_vulkan_async_compute_wait_main(lt2.air_async_serial, dst_stage);
+	xgpu_vulkan_async_compute_wait_main(lt2.air_async_serial, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 	lt2_async_set_release(&lt2.air_async_set, xgpu_vulkan_serial());
 	lt2.air_async_serial = 0;
+}
+
+void xgpu_vulkan_lt2_air_async_cancel(void)
+{
+	if (!lt2_air_kept_valid)
+		return;
+	lt2_air_kept_valid = 0;
+	xgpu_vulkan_lt2_lights_air_cancel_dlss();
 }
 
 static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *kernel, const uint32_t groups[3],
@@ -3284,7 +3308,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (!pt.wf_counts)
 	{
 		/* 16 header words (64 B) + 128 histogram words + 128 scatter offset words = 1088 B (rounded to 1152 B). */
+		xgpu_vulkan_buffer_async_hint(1);
 		pt.wf_counts = xgpu_vulkan_lt2_buffer(PT_WF_COUNT_BYTES + PT_WF_PROBE_BYTES);
+		xgpu_vulkan_buffer_async_hint(0);
 		if (!pt.wf_counts)
 			return 0;
 	}
@@ -3348,7 +3374,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		}
 	}
 	if (!pt.lamp_grid)
+	{
+		xgpu_vulkan_buffer_async_hint(1);
 		pt.lamp_grid = xgpu_vulkan_lt2_buffer((16u + (64u * 64u * 32u + 2u * 32u * 32u * 16u) * 64u) * 4u);
+		xgpu_vulkan_buffer_async_hint(0);
+	}
 	if (pt.lamp_grid)
 	{
 		xgpu_vulkan_lt2_set_buffer(frame, slot_lamp_grid, pt.lamp_grid);
@@ -3621,15 +3651,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			pt.sharc_adapt_frames = 0;
 		}
 	}
-	/* All PT resources and pt.lamp_grid are now ready and read-only for the rest of
-	 * wavefront PT: when async compute is enabled, kick volumetric air lighting onto the
-	 * dedicated async queue so it overlaps concurrently with wavefront PT. Otherwise leave
-	 * air_kicked == 0 so air runs right after wavefront PT with fresh lamp_grid and sky/sun flags. */
-	if (air_kicked && !*air_kicked && xgpu_vulkan_async_compute_available())
-	{
-		(void)xgpu_vulkan_lt2_lights_air_async(frame);
-		*air_kicked = 1;
-	}
+	/* Do NOT overlap volumetric air with Wavefront PT (both hammer RT Cores + TLAS L2):
+	 * air runs either via 1-frame reprojected DLSS-RR async compute (overlapped with Tensor
+	 * Cores) or inline right before lt2_pt_wf_reuse.comp. */
 	{
 		/* Older shader overrides also read the ray capacity from w. */
 		wf.wf[3] = pt.probe_xy ? pt.probe_xy : max_rays;
@@ -3733,18 +3757,23 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 
 		/* Run deferred volumetric air + volume grid/sun BEFORE reuse so fused PT compose
 		 * inside lt2_pt_wf_reuse.comp reads this frame's live fog grid & sun-in-fog directly
-		 * and eliminates the separate AO compose graphics render pass. */
+		 * and eliminates the separate AO compose graphics render pass. When DLSS-RR async
+		 * air from the previous frame is available and smooth, reuse + reproject it here
+		 * (*air_kicked = 3) and kick this frame's air onto vk.async_queue during DLSS RR. */
 		if (air_kicked && *air_kicked < 2)
 		{
-			if (!*air_kicked)
+			if (rr && xgpu_vulkan_lt2_lights_air_use_async(frame))
+				*air_kicked = 3;
+			else
+			{
 				xgpu_vulkan_lt2_lights_air(frame);
-			lt2_air_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+				*air_kicked = 2;
+			}
 			lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(frame) : 0;
 			if (!lt2.volume)
 				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_VOLUME + 0, NULL);
 			lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
 			lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
-			*air_kicked = 2;
 		}
 		{
 			static int env_fused = -1;
@@ -4234,16 +4263,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		groups[0] = (uint32_t)(frame.rectangle[2] - frame.rectangle[0] + 7) / 8;
 		groups[1] = (uint32_t)(frame.rectangle[3] - frame.rectangle[1] + 7) / 8;
 		groups[2] = 1;
-		/* Overlap #1: kick 256x256 weather roof ray-tracing onto async compute right after
-		 * TLAS build & common UBO upload so it runs concurrently with scale-down, effects,
-		 * vis, lights, still/PT sources (and hybrid direct/movers/volume). */
-		if (common.weather_params[0] > 0.5f && lt2.weather_roof && async_on)
-		{
-			weather_roof_async = lt2_weather_roof_async(&frame);
-			if (weather_roof_async)
-				weather_wet_pending = common.weather_params[0] < 1.5f && have_materials &&
-					internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] != NULL;
-		}
+		/* Run lt2_weather_roof.comp (~0.025 ms) inline rather than splitting lt2_draw with
+		 * two extra mid-frame vkQueueSubmit flushes; async compute is reserved for the
+		 * DLSS-RR volumetric air overlap (Tensor Cores vs RT Cores). */
+		(void)async_on;
 		/* (the scale's: the lanes' inputs at the lighting's resolution) */
 		if (frame.scale > 1)
 		{
@@ -4390,11 +4413,6 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				args.read[1] = 8 | (lt2.prev_volume_sun ? 4 : 0);
 			if (photo_accum || !pt_wavefront_trace(&frame, groups, rr, &args, &rr_guides_done, air_deferred ? &air_kicked : NULL))
 			{
-				if (air_deferred && !air_kicked)
-				{
-					(void)xgpu_vulkan_lt2_lights_air_async(&frame);
-					air_kicked = 1;
-				}
 				if (photo_accum || !(pt.feedback_mode || pt.secondary_mode) || !pt_feedback_trace(&frame, groups, rr, &args))
 				{
 					int pt_writes[2] = { LT2_IMAGE_FINAL, LT2_IMAGE_META };
@@ -4414,9 +4432,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 
 				if (air_kicked < 2)
 				{
-					if (!air_kicked)
-						xgpu_vulkan_lt2_lights_air(&frame);
-					lt2_air_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+					xgpu_vulkan_lt2_lights_air(&frame);
 					lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
 					lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
 					lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
@@ -4461,6 +4477,31 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			/* Keep the PT frame active for forward RT water and RT glass reflections
 			(lt2_reflect_water.comp, lt2_reflect_glass.comp, lt2_glass.comp). */
 			xgpu_vulkan_lt2_reflect_keep(&frame, rr && !resolved ? 2 : 1);
+			/* If this frame reused the prior frame's async air grid, stage this frame's
+			 * air pass on a sanitized private snapshot (only CONCURRENT air slots bound)
+			 * to kick onto vk.async_queue right before DLSS Ray Reconstruction. */
+			if (air_kicked == 3 && rr && !resolved && xgpu_vulkan_async_compute_available())
+			{
+				memset(&lt2_air_kept_internal, 0, sizeof(lt2_air_kept_internal));
+				lt2_air_kept_internal.images[LT2_IMAGE_INPUTS] = internal.images[LT2_IMAGE_INPUTS];
+				lt2_air_kept_internal.images[LT2_IMAGE_PREVIOUS_INPUTS] = internal.images[LT2_IMAGE_PREVIOUS_INPUTS];
+				lt2_air_kept_internal.images[LT2_IMAGE_LIGHTS] = internal.images[LT2_IMAGE_LIGHTS];
+				lt2_air_kept_internal.images[LT2_IMAGE_OWN_LIGHTS] = internal.images[LT2_IMAGE_OWN_LIGHTS];
+				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_LIGHTS + 2] = internal.buffers[LT2_BUFFER_OWN_LIGHTS + 2];
+				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0];
+				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1];
+				lt2_air_kept_internal.uniforms = internal.uniforms;
+				lt2_air_kept_internal.uniforms_serial = internal.uniforms_serial;
+				lt2_air_kept_internal.uniforms_ok = internal.uniforms_ok;
+				lt2_air_kept_internal.key_dirty = 1;
+				lt2_air_kept = frame;
+				lt2_air_kept_common = common;
+				lt2_air_kept.common = &lt2_air_kept_common;
+				lt2_air_kept.internal = &lt2_air_kept_internal;
+				lt2_air_kept.pass = pass;
+				lt2_air_kept_valid = xgpu_vulkan_lt2_lights_air_queue_dlss(&lt2_air_kept);
+				lt2_air_kept.pass = NULL;
+			}
 		}
 		else
 		{
@@ -4625,10 +4666,10 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 		lt2.cycle_frames++;
 	}
 
-	/* Ensure any pending async compute work (e.g. after an early error exit in lt2_draw)
-	 * is always synchronized and its descriptor set pin released before returning. */
+	/* Ensure any pending weather-roof async work is synchronized before returning.
+	 * DLSS-RR async air is intentionally NOT waited here: it kicks right before
+	 * xgpu_vulkan_dlss_upscale() and waits at the next frame's PREPASS_BEGIN. */
 	lt2_weather_roof_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-	lt2_air_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 	/* (the frame's piece of outside work ended: the draws after it wait for
 	it, its full barrier) */
 	lt2_section_close();

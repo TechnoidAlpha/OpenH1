@@ -1396,8 +1396,9 @@ static struct
 	/* pending async timeline wait attached to the next graphics queue submit */
 	uint64_t async_wait_serial;
 	VkPipelineStageFlags async_wait_stage;
-	/* scoped CONCURRENT sharing hint for images accessed by the async compute queue */
+	/* scoped CONCURRENT sharing hints for resources accessed by the async compute queue */
 	int async_image_hint;
+	int async_buffer_hint;
 	/* Vulkan 1.2 descriptor indexing bindless UPDATE_AFTER_BIND enabled */
 	int update_after_bind;
 	/* the chosen device's place among those the loader lists (physical_choose) */
@@ -2222,8 +2223,9 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 	info.size = size;
 	info.usage = usage;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if (async_compute_active() && (usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)))
+	if (async_compute_active() && (host == BUFFER_RING || vk.async_buffer_hint) &&
+		(usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)))
 	{
 		queue_families[0] = vk.queue_family;
 		queue_families[1] = vk.async_family;
@@ -11796,6 +11798,11 @@ void xgpu_vulkan_image_async_hint(int async_shared)
 	vk.async_image_hint = async_shared != 0;
 }
 
+void xgpu_vulkan_buffer_async_hint(int async_shared)
+{
+	vk.async_buffer_hint = async_shared != 0;
+}
+
 VkCommandBuffer xgpu_vulkan_async_compute_begin(void)
 {
 	uint32_t slot;
@@ -15795,11 +15802,11 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	vk.gpu_count = count;
 	vk.queue_family = families_chosen[chosen];
 	{
-		/* Opt-in via HALO_VK_ASYNC_COMPUTE=1: live RTX 4090 A/B showed
-		   VK_SHARING_MODE_CONCURRENT + extra queue submits cost ~2.2 ms on c10. */
+		/* Default-on async compute for DLSS-RR volumetric air overlap (with scoped
+		   CONCURRENT hints only on async-accessed resources); opt-out via HALO_VK_ASYNC_COMPUTE=0. */
 		const char *async_env = getenv("HALO_VK_ASYNC_COMPUTE");
 		int async_enabled = options->create_device == NULL &&
-			(async_env && strcmp(async_env, "1") == 0);
+			!(async_env && strcmp(async_env, "0") == 0);
 
 		if (async_enabled && async_families[chosen] != UINT32_MAX &&
 			async_families[chosen] != families_chosen[chosen])

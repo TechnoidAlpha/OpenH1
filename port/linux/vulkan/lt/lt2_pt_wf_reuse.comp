@@ -690,9 +690,15 @@ void main()
     {
         if (compose_out)
         {
-            vec3 d_rgb = lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb;
-            vec3 s_rgb = have_spec_fp ? vec3(spec_fp_out) : lt2_fetch(LT2_IMAGE_FINAL, pixel + ivec2(pass.size.x, 0)).rgb;
-            wf_compose_opaque(pixel, words, v.diffuse, d_rgb, s_rgb, compose_air, rr_target);
+            vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+            if (albedo.a < 0.5)
+                wf_compose_sky(pixel, compose_clear, compose_air, rr_target);
+            else
+            {
+                vec3 d_rgb = lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb;
+                vec3 s_rgb = have_spec_fp ? vec3(spec_fp_out) : lt2_fetch(LT2_IMAGE_FINAL, pixel + ivec2(pass.size.x, 0)).rgb;
+                wf_compose_opaque(pixel, words, albedo.rgb, d_rgb, s_rgb, compose_air, rr_target);
+            }
         }
         return;
     }
@@ -939,7 +945,13 @@ void main()
 
     if (compose_out)
     {
-        vec3 s_rgb = have_spec_fp ? vec3(spec_fp_out) : lt2_fetch(LT2_IMAGE_FINAL, pixel + ivec2(pass.size.x, 0)).rgb;
-        wf_compose_opaque(pixel, words, v.diffuse, composed_diff, s_rgb, compose_air, rr_target);
+        vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+        if (albedo.a < 0.5)
+            wf_compose_sky(pixel, compose_clear, compose_air, rr_target);
+        else
+        {
+            vec3 s_rgb = have_spec_fp ? vec3(spec_fp_out) : lt2_fetch(LT2_IMAGE_FINAL, pixel + ivec2(pass.size.x, 0)).rgb;
+            wf_compose_opaque(pixel, words, albedo.rgb, composed_diff, s_rgb, compose_air, rr_target);
+        }
     }
 }
