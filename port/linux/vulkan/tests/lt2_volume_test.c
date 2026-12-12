@@ -69,6 +69,7 @@ void xgpu_vulkan_image_upload(struct xgpu_vulkan_image *image, uint32_t level, u
 	(void)bytes_per_image;
 }
 int xgpu_vulkan_pt_on(void) { return 0; }
+int xgpu_vulkan_lt2_lights_air_reprojected(void) { return 0; }
 
 int xgpu_vulkan_lt_fog_now(const float eye[3], float fog[4][4])
 {
