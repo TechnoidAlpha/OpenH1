@@ -38,6 +38,12 @@ cell's strength distribution for a crowded list. The raw reference evaluates the
 directly. `HALO_PT_UNIFIED_DI=0` selects the older direct lighting pair for comparison.
 The two pairs use different reservoir layouts and must be selected together.
 
+The Vulkan host retains the last uploaded emitter rows and updates the span from
+the first changed row through the last. The grid kernel rebuilds the union of
+currently and previously occupied 4×4×4 bricks. Old cells must be cleared because
+all lists share an allocator that resets each build. A window move or invalidated
+grid still rebuilds every cell. A skipped material pass leaves the rebuild pending.
+
 Object glows outside the camera frustum can illuminate a reflected surface.
 
 This launches native 4K input on an RTX card with the [DLSS add-on](temporal-aa.md#the-add-on) installed.
@@ -119,6 +125,15 @@ This prevents a one-pixel motion from chaining frames with no new observation.
 Other single-sample paths scale the glossy history length with the probability of
 drawing a glossy ray.
 
+At a glossy secondary hit the directional variant keeps the reflected sky, direct
+specular and glossy terminal contribution at the camera receiver that sampled them.
+Only the diffuse estimate used by the world-space cache can reconnect to another
+receiver. The local term averages actual glossy draws, including zero returns.
+The history image stays at two 32-bit words per pixel. One stores the weighted
+diffuse radiance using three 8-bit mantissas and a shared exponent. The other stores
+the local reflection in RGB9E5. Compile the two shade kernels, combine and reuse
+together with `WF_DIRECTIONAL=0` for the previous encoding. Never mix the layouts.
+
 Carried winners and spatial winners need current visibility. A fresh center path already
 has it. The diffuse reservoir records the winner in bit 8, consecutive frames without a
 draw in bits 9 through 11 and relative change in bits 12 through 15. In automatic
@@ -198,6 +213,10 @@ specular hit distance, depth, motion vectors and camera jitter. The HUD is compo
 feature or rejected evaluation falls back to the existing rendering path.
 
 ### Compare a change
+
+For repeatable comparisons across multiple maps, use the [path tracing lab](pt-lab.md).
+It pairs two playable builds, times each on the same streams, and writes a local browser
+report with synchronized playback, peak inspection and held high-sample references.
 
 `b30_beach_gate` in `tools/rt2_clips.py` stages the landing-zone firefight, cuts to the south gate, moves inside
 and turns toward daylight. Record it once with ray-traced lighting and render marks enabled. On the Vulkan machine,

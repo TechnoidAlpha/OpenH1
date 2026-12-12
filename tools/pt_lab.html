@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GOAT H1 · Path tracing lab</title>
+<style>
+:root{color-scheme:dark;--fg:#ebf2f7;--muted:#9faeba;--b:#ffa963;--a:#54e4c4;--line:#283641}
+*{box-sizing:border-box}body{margin:auto;background:#0b1015;color:var(--fg);font:15px/1.5 system-ui,sans-serif;max-width:1480px;padding:22px clamp(12px,3vw,48px) 50px}
+header,nav,.row,.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+header{justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:15px}
+header b,.tag{letter-spacing:.15em;font-size:12px;text-transform:uppercase}
+h1{font-size:clamp(22px,3vw,38px);letter-spacing:-.04em;margin:22px 0 3px}h2{font-size:17px;margin:0 0 10px}
+p,small,.tag,summary{color:var(--muted)}p{margin:4px 0 14px}a{color:var(--a)}button,select{font:inherit;border-radius:7px;padding:7px 12px;background:#19242d;border:1px solid var(--line);color:inherit;cursor:pointer}button:hover,select:hover{border-color:var(--muted)}
+button[aria-pressed=true]{background:var(--a);color:#09221f}input{accent-color:var(--a);min-width:40px;cursor:pointer}
+main{display:grid;grid-template-columns:minmax(0,2.2fr) minmax(350px,1fr);gap:16px;margin:18px 0}
+section,article{border:1px solid var(--line);background:#111a22;border-radius:12px;padding:15px;min-width:0}
+article{margin-bottom:14px}aside article:last-child{margin:0}
+#view{display:block;width:100%;height:auto;touch-action:none;cursor:ew-resize;border-radius:5px;background:#05090c;max-height:70vh;object-fit:contain}
+#player{position:relative;margin:12px 0}.bar input{flex:1}.bar output{min-width:92px}#wipe{width:100%;margin:0}
+#plot{width:100%;height:118px}table{width:100%;font-size:14px;font-variant-numeric:tabular-nums;border-collapse:collapse}
+th,td{text-align:right;padding:5px 0;border-bottom:1px solid var(--line)}th:first-child,td:first-child{text-align:left}th:nth-child(2),.before{color:var(--b)}th:nth-child(3),.after{color:var(--a)}
+#summary{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:18px 0}
+#summary div{border-left:2px solid var(--line);padding-left:14px}strong{display:block;font-size:clamp(19px,2vw,30px);letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+code,output{font:13px/1.6 monospace;overflow-wrap:anywhere}details{margin-top:14px}summary{cursor:pointer}label{font-size:14px}
+@media(max-width:980px){main{grid-template-columns:1fr}#summary{grid-template-columns:1fr 1fr}article,section{padding:10px}select,button{padding:6px 8px}}
+</style>
+<header><b>GOAT H1 &nbsp; / &nbsp; Path tracing lab</b><a href="results.json" download>Download measurements ↓</a></header>
+<h1>Wavefront renderer comparison</h1>
+<p id="setup"></p>
+<nav id="scenes"></nav>
+<div id="summary"></div>
+<main>
+<section>
+<div class="row">
+<select id="sequence" aria-label="Sequence"><option value="held">Held camera</option><option value="motion">In motion</option></select>
+<select id="compare" aria-label="Comparison"><option value="wipe">Split view</option><option value="before">Baseline</option><option value="after">Candidate</option><option value="delta">Absolute difference ×8</option><option value="ref">Held reference</option><option value="error">Candidate vs reference ×4</option></select>
+<label id="controlLabel" hidden><input type="checkbox" id="control"> Use control on left</label>
+<label><input id="native" type="checkbox"> 4K source</label>
+</div>
+<div id="player"><canvas id="view" width="1280" height="720" aria-label="Synchronized image comparison"></canvas></div>
+<input type="range" id="wipe" min="0" max="100" value="50" aria-label="Split position">
+<div class="bar"><button id="play">Play</button><input type="range" id="time" min="0" value="0" aria-label="Shot"><output id="shot"></output></div>
+<p id="message"></p><p id="controlNote" hidden></p>
+<div class="row"><button id="peakB">Baseline peak</button><button id="peakA">Candidate peak</button><button id="resetZoom">Reset zoom</button></div>
+<p><small id="coord">Inspect the brightest excursion in either sequence at the same coordinates.</small></p>
+<div class="row"><label>Inspect <select id="region"></select></label><label>Lag <select id="lag"></select></label><label>Excursion <select id="threshold"><option>3</option><option>5</option><option>8</option><option>16</option><option>32</option></select> codes</label></div>
+<p><small>Drag the divider to compare the <span class="before">baseline or control</span> on the left with the <span class="after">candidate</span> on the right. Select a region to zoom and load the original pixels. Playback advances only when both images are ready.</small></p>
+</section>
+<aside>
+<article><h2>GPU time · ms</h2><svg id="plot" viewBox="0 0 340 118" preserveAspectRatio="none" role="img" aria-label="GPU time per frame"></svg>
+<table id="gpu"></table><small id="range"></small></article>
+<article><h2>Temporal stability</h2><table id="quality"></table><small id="notice"></small></article>
+</aside>
+</main>
+<section><h2>How to read this run</h2>
+<p id="context" hidden></p>
+<p>GPU times come from a separate unpaced replay with no screenshot readback. The dashed line is the 120 Hz frame budget. The trace and image sequences cover different frames.</p>
+<p>Flashes count pixels brighter than both neighboring frames by the selected threshold, per million eligible comparisons. Real motion and lighting changes can also register. Peak and RMS use 8-bit luma codes. Check mean brightness to catch darkening.</p>
+<p id="refnote"></p>
+<details><summary>Capture details and SHA-256 fingerprints</summary><pre style="white-space:pre-wrap"><code id="meta"></code></pre></details>
+</section>
+<script>
+const data=/*DATA*/;
+const el=id=>document.getElementById(id), view=el('view'),ctx=view.getContext('2d',{willReadFrequently:true});
+const seq=el('sequence'),mode=el('compare'),slider=el('time'),region=el('region'),lag=el('lag');
+let scene,c,playing=false,version=0,timer,focusRect,cache=new Map();
+const fmt=(v,d=2)=>v.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
+function left(){return el('control').checked?'control':'before'}
+function table(id,rows){
+ el(id).innerHTML='<tr><th>Metric</th><th>'+(id==='quality'&&left()==='control'?'Control':'Baseline')+'</th><th>Candidate</th></tr>'+rows.map(([label,a,b])=>'<tr><td>'+label+'</td><td>'+fmt(a)+'</td><td>'+fmt(b)+'</td></tr>').join('');
+}
+function chart(a,b){
+ const top=Math.max(10,...a,...b)*1.03, y=v=>113-v*108/top;
+ const line=(v,color)=>'<polyline fill="none" stroke="'+color+'" points="'+v.map((ms,i)=>i*340/(v.length-1)+','+y(ms)).join(' ')+'"/>';
+ el('plot').innerHTML='<path d="M0 '+y(1000/120)+'h340" stroke="#9faeba" stroke-dasharray="4 4"/>'+line(a,'#ffa963')+line(b,'#54e4c4');
+}
+function select(key){
+ stop();scene=data[key];c=scene.case;cache.clear();
+ el('context').hidden=!scene.notes;el('context').textContent=scene.notes||'';
+ el('peakB').textContent='Baseline peak';el('controlLabel').hidden=!scene.control;el('control').checked=false;el('controlNote').hidden=true;
+ mode.querySelector('[value=before]').textContent='Baseline';
+ for(const b of el('scenes').children)b.setAttribute('aria-pressed',b.value===key);
+ el('setup').textContent=(scene.device||'Vulkan')+'  /  '+c.input.join(' × ')+' → '+c.output.join(' × ')+'  /  DLSS Ray Reconstruction  /  Auto samples · 1 bounce';
+ const a=scene.before.gpu,b=scene.after.gpu;
+ chart(a.ms,b.ms);
+ table('gpu',[['Mean','mean'],['Median','median'],['p90','p90'],['p99','p99'],['Over 8.33 ms (%)','missed']].map(([l,k])=>[l,a[k],b[k]]));
+ el('range').textContent=c.timing[1]+' frames × '+c.timing[2]+' loops from frame '+c.timing[0];
+ el('summary').innerHTML=[['Median GPU',fmt(b.median)+' ms',fmt(a.median)+' ms baseline'],['Throughput',fmt(a.median/b.median,3)+'×','Ratio of GPU medians'],['120 Hz budget',fmt(Math.abs(b.median-1000/120))+' ms',b.median>1000/120?'Over budget at median':'Remaining at median']].map(([l,v,n])=>'<div><span class="tag">'+l+'</span><strong>'+v+'</strong><small>'+n+'</small></div>').join('');
+ el('meta').textContent=JSON.stringify({stream:scene.stream,binaries:scene.binaries,settings:c,uncertainty:scene.errors},null,2);
+ el('refnote').textContent=scene.reference?'The raw path tracer averages '+c.plays+' held plays at 16 samples per pixel ('+c.plays*16+' spp). Reference MAE and bias compare the held images with that mean in display luma. This is a finite estimate. Tile uncertainty for each lighting component appears below.':'No high-sample reference was captured for this scene.';
+ reset();
+}
+function reset(){
+ stop();clearFocus();slider.max=c[seq.value]-1;slider.value=0;
+ const options=scene.before[seq.value].scores;
+ region.replaceChildren(...Object.keys(options).map(n=>new Option(n,n)));
+ lag.replaceChildren(...Object.keys(options.Full).filter(n=>Number(n)).map(n=>new Option(n,n)));
+ if(options.Full['3'])lag.value=3;
+ for(const opt of mode.options)if(['ref','error'].includes(opt.value))opt.disabled=!scene.reference||seq.value!=='held';
+ if(mode.selectedOptions[0].disabled)mode.value='wipe';
+ quality();draw();
+}
+function quality(){
+ const [a,b]=[scene[left()],scene.after].map(v=>v[seq.value].scores[region.value]);
+ const rows=[['Flashes / M','flashes_'+el('threshold').value+'_per_million'],['Peak','peak'],['RMS','rms'],['Mean luma','mean_code']].map(([l,k])=>[l,a[lag.value][k],b[lag.value][k]]);
+ if('reference_mae' in a)rows.push(['Reference MAE',a.reference_mae,b.reference_mae],['Signed bias',a.reference_bias,b.reference_bias]);
+ table('quality',rows);
+ el('notice').textContent=region.value+' · '+c[seq.value]+' shots · lag '+lag.value+' · ≥ '+el('threshold').value+' codes';
+}
+function load(url){
+ if(!cache.has(url)){
+  const img=new Image();img.src=url;cache.set(url,img.decode().then(()=>img));
+  if(cache.size>10)cache.delete(cache.keys().next().value);
+ }
+ return cache.get(url);
+}
+function stop(){playing=false;clearTimeout(timer);el('play').textContent='Play'}
+function peak(side){
+ stop();mode.value='wipe';
+ const [k,x,y]=scene[side][seq.value].scores[region.value][lag.value].peak_position;
+ slider.value=k;
+ const [w,h]=c.output,left=Math.max(0,Math.min(x-192,w-384)),top=Math.max(0,Math.min(y-108,h-216));
+ focusRect=[left,top,Math.min(w,left+384),Math.min(h,top+216)];
+ el('coord').textContent='Peak at ('+x+', '+y+') · shot '+(k+1)+' · scrub to inspect nearby frames';
+ draw();
+}
+function clearFocus(){
+ focusRect=null;
+ el('coord').textContent='Inspect the brightest excursion in either sequence at the same coordinates.';
+}
+el('peakB').onclick=()=>peak(left());el('peakA').onclick=()=>peak('after');
+el('control').onchange=()=>{
+ const active=left()==='control';
+ el('controlNote').hidden=!active;el('controlNote').textContent=scene.control.note+' GPU times still compare the two original builds.';
+ mode.querySelector('[value=before]').textContent=active?'Control':'Baseline';
+ el('peakB').textContent=active?'Control peak':'Baseline peak';clearFocus();quality();draw()
+};
+el('resetZoom').onclick=()=>{clearFocus();draw()};
+async function draw(){
+ clearTimeout(timer);const token=++version,n=+slider.value,m=mode.value,held=seq.value==='held';
+ const rect=focusRect||(held?c.regions[region.value]:region.value==='Full'?null:c.motion_region);
+ const full=+(el('native').checked||!!rect||['delta','ref','error'].includes(m));
+ el('wipe').disabled=m!=='wipe';
+ const pair=[scene[left()],scene.after].map(s=>s[seq.value].images[n][full]);
+ if(m==='ref'||m==='error')pair[0]=scene.reference;
+ try{
+ const [a,b]=await Promise.all(pair.map(load));if(token!==version)return;
+ const [x,y,r,d]=rect||[0,0,a.width,a.height],w=r-x,h=d-y;
+ if(view.width!==w||view.height!==h){view.width=w;view.height=h}
+ const paint=img=>ctx.drawImage(img,x,y,w,h,0,0,w,h);
+ paint(m==='after'?b:a);
+ if(m==='wipe'){
+  const split=Math.round(w*el('wipe').value/100);
+  ctx.save();ctx.beginPath();ctx.rect(split,0,w,h);ctx.clip();paint(b);ctx.restore();ctx.fillStyle='#fff';ctx.fillRect(split,0,Math.ceil(w/900),h);
+ }else if(m==='delta'||m==='error'){
+  const u=ctx.getImageData(0,0,w,h);paint(b);const v=ctx.getImageData(0,0,w,h),gain=m==='delta'?8:4;
+  for(let i=0;i<u.data.length;i++)if(i%4!==3)u.data[i]=gain*Math.abs(u.data[i]-v.data[i]);
+  ctx.putImageData(u,0,0);
+ }
+ el('shot').textContent=(n+1)+' / '+c[seq.value];
+ el('message').textContent=(held?'Pose '+c.pose+' · repeat '+(c.warm+n+1):'Frame '+(c.start+n))+' · '+w+' × '+h+(full?' source pixels':' preview');
+ if(playing)timer=setTimeout(()=>{slider.value=(n+1)%c[seq.value];draw()},100);
+ }catch(e){if(token===version){stop();el('message').textContent='Image unavailable. Check raw and preview folders.'}}
+}
+view.onpointerdown=e=>{view.setPointerCapture(e.pointerId);move(e)};
+view.onpointermove=e=>{if(view.hasPointerCapture(e.pointerId))move(e)};
+function move(e){if(mode.value==='wipe'){const bounds=view.getBoundingClientRect();el('wipe').value=100*(e.clientX-bounds.left)/bounds.width;draw()}}
+el('play').onclick=()=>{if(playing)stop();else{playing=true;el('play').textContent='Pause';draw()}};
+slider.oninput=()=>{stop();draw()};el('wipe').oninput=mode.onchange=el('native').onchange=draw;seq.onchange=reset;
+region.onchange=lag.onchange=()=>{clearFocus();quality();draw()};el('threshold').onchange=quality;
+for(const [key,s] of Object.entries(data)){
+ const b=document.createElement('button');b.textContent=s.case.title;b.value=key;b.onclick=()=>select(key);el('scenes').append(b);
+}
+select(Object.keys(data)[0]);
+</script>
+</html>

@@ -14,13 +14,14 @@ import numpy as np
 from PIL import Image
 
 
-def stability(frames, lag=0):
+def stability(frames, lag=0, *, locate=False):
     """Luma excursions from the temporal median or both neighbors, in 8-bit codes."""
     if lag < 0 or len(frames) < max(3, 2 * lag + 1):
         raise ValueError("need a nonnegative lag and enough shots for two neighbors")
     # Process strips to bound the working memory for full 4K images.
     hist = np.zeros(1021, dtype=np.int64)
     total = 0
+    peak = -np.inf
     for y in range(0, frames[0].shape[0], 128):
         values = np.stack([frame[y:y + 128] for frame in frames])
         total += int(values.sum())
@@ -29,11 +30,16 @@ def stability(frames, lag=0):
             delta = values[lag:-lag].astype(np.int16) - reference
         else:
             delta = values - np.median(values, axis=0)
+        if locate and delta.max() > peak:
+            k, row, x = np.unravel_index(delta.argmax(), delta.shape)
+            peak = delta[k, row, x]
+            position = [int(k + lag), int(x), int(y + row)]
         # Even shot counts can give half-integer medians.
         hist += np.bincount((2 * delta + 510).astype(np.int16).ravel(), minlength=len(hist))
     levels = (np.arange(len(hist)) - 510) / 2
     count = int(hist.sum())
-    return dict(mean_code=total / (len(frames) * frames[0].size),
+    return dict(**({"peak_position": position} if locate else {}),
+                mean_code=total / (len(frames) * frames[0].size),
                 rms=float(np.sqrt(hist @ (levels ** 2) / count)),
                 p9999=float(levels[np.searchsorted(hist.cumsum(), 0.9999 * count)]),
                 peak=float(levels[hist > 0][-1]),
