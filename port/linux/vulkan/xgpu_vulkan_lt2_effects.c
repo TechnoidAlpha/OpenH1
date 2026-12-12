@@ -1140,7 +1140,7 @@ void xgpu_vulkan_lt2_effects_used(VkAccelerationStructureKHR structure)
 			effects.slots[k].serial = serial;
 }
 
-void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
+void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int need_structure)
 {
 	uint32_t *row = frame->common->lane[LT2_LANE_EFFECTS];
 	const struct effects_set *sets = effects.sets[effects.current ^ 1];
@@ -1159,7 +1159,7 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 	effects.chosen = NULL;
 	effects.slot = -1;
 	effects.frame_number++;
-	if (frame->cut || !effects_make())
+	if ((!need_structure && !effects_debug()) || frame->cut || !effects_make())
 		return;
 	/* (the frame before's set of this window: its eye's the nearest) */
 	for (k = 0; k < effects.set_counts[effects.current ^ 1]; k++)
@@ -1234,6 +1234,11 @@ void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 effects: %u quads in %u groups (%u with their bitmap's tile), %u boxes, "
 			"%d tiles to make", set->count, set->group_count, tiled, box_count, effects.copy_count);
 	effects.said = 1;
+}
+
+void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame)
+{
+	xgpu_vulkan_lt2_effects_begin_for(frame, 1);
 }
 
 void xgpu_vulkan_lt2_effects_slots(struct xgpu_vulkan_lt2_frame *frame)

@@ -662,6 +662,8 @@ them: the light they add toward the ray's origin and the share of what is
 behind that they let through. The reflections' rays (lane H), the glass's
 and the water's read it, so effects show in reflections. */
 void xgpu_vulkan_lt2_effects_begin(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int need_structure);
+int xgpu_vulkan_lt2_reflect_used_recently(void);
 /* builds the frame's effects' structure (before the lanes that read it:
 called first) */
 void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame);

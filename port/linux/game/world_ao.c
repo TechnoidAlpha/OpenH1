@@ -731,10 +731,18 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	/* (the proxies' grid about the camera: each pixel computes those that
 	can reach its cell alone. Its 16 KB of cells on the heap, made once) */
 	if (!world_ao.cells)
-		world_ao.cells = malloc(sizeof(unsigned int) * 4 * (WORLD_AO_GRID_CELLS / 2));
+		world_ao.cells = calloc(WORLD_AO_GRID_CELLS / 2, sizeof(unsigned int) * 4);
 	if (!world_ao.cells)
 		return;
-	world_ao_grid(world_ao.proxies, world_ao.count, camera_position, world_ao.grid, world_ao.cells);
+	if (pt_on && world_ao.count == 0)
+	{
+		memset(world_ao.grid, 0, sizeof(world_ao.grid));
+		world_ao.grid[0][0] = camera_position[0];
+		world_ao.grid[0][1] = camera_position[1];
+		world_ao.grid[0][2] = camera_position[2];
+	}
+	else
+		world_ao_grid(world_ao.proxies, world_ao.count, camera_position, world_ao.grid, world_ao.cells);
 	/* (and, in its first vector's unused w, the lightmap's indirect light
 	the occlusion takes: under a sky with an outdoor ambient, where the
 	bake holds the sun's direct light too, up to WORLD_AO_INDIRECT; 0, an

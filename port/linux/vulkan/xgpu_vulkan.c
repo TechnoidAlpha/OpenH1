@@ -6566,6 +6566,8 @@ VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read,
 	VkCommandBuffer commands;
 	uint32_t index;
 
+	VkPipelineStageFlags src_stages, dst_stages;
+
 	/* (debug.kernel_times: the work before it timed as what it was where
 	this is named, below, not as work outside passes of its own) */
 	kt_naming(outside_kernel || vk.pass_owner);
@@ -6586,7 +6588,16 @@ VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read,
 			image_written(image);
 	}
 	vk.transfer_unnumbered = 1;
-	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+	src_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+	dst_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+		VK_PIPELINE_STAGE_TRANSFER_BIT;
+	if (vk.capabilities.ray_queries)
+	{
+		src_stages |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+		dst_stages |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	}
+	barrier(commands, src_stages, VK_ACCESS_MEMORY_WRITE_BIT, dst_stages,
 		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 	/* (timed for a caller as its own, between the barriers: named by the
 	kernel launched, else by the setting that owns it) */
@@ -6617,8 +6628,20 @@ int xgpu_vulkan_inside_pass(VkCommandBuffer commands)
 
 void xgpu_vulkan_outside_end(VkCommandBuffer commands)
 {
+	VkPipelineStageFlags src_stages, dst_stages;
+
 	xgpu_vulkan_work_timed(commands, NULL, 1);
-	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+	src_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+	dst_stages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+		VK_PIPELINE_STAGE_TRANSFER_BIT;
+	if (vk.capabilities.ray_queries)
+	{
+		src_stages |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+		dst_stages |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	}
+	barrier(commands, src_stages, VK_ACCESS_MEMORY_WRITE_BIT, dst_stages,
 		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 	/* (the draws after it bind their state again: the compute pipelines
 	took the bind point's descriptor sets' place in the command buffer) */

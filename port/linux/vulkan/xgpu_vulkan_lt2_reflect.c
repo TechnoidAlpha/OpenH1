@@ -92,7 +92,7 @@ static struct
 	uniforms, valid across submissions in the same frame: kept_frame), its light */
 	struct xgpu_vulkan_lt2_frame kept;
 	struct xgpu_vulkan_lt2_common kept_common;
-	uint64_t kept_serial, kept_frame;
+	uint64_t kept_serial, kept_frame, last_used_frame;
 	int kept_valid, kept_pt_mode;
 	float kept_jitter_ndc[2];
 	struct xgpu_vulkan_image *glass_light, *glass_ratio, *glass_zero;
@@ -455,6 +455,13 @@ frame drawn in this submission, the kernel not made, no image. */
 
 /* (declared here until the frame lane puts them in xgpu_vulkan_lt2.h) */
 
+int xgpu_vulkan_lt2_reflect_used_recently(void)
+{
+	uint64_t now = xgpu_vulkan_frame_number();
+
+	return reflect.last_used_frame != 0 && now >= reflect.last_used_frame && now - reflect.last_used_frame <= 16u;
+}
+
 int xgpu_vulkan_lt2_reflect_glass_ready(void)
 {
 	if (!reflect.kept_valid || reflect.kept_frame != xgpu_vulkan_frame_number())
@@ -555,6 +562,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 
 	if (!layer || !rectangles || !rectangle_count || !xgpu_vulkan_lt2_reflect_glass_ready())
 		return NULL;
+	reflect.last_used_frame = xgpu_vulkan_frame_number();
 	size = xgpu_vulkan_image_description(layer);
 	if (own_glass)
 	{

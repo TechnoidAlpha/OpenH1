@@ -1066,6 +1066,32 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     n *= side;
     vec3 interpolated = tbn[2] * (dot(tbn[2], n) < 0.0 ? -1.0 : 1.0);
 
+    // Pure-PT frosted/distant reflection fast path: when the reflection cone footprint on static
+    // non-emissive BSP is already wider than a SHaRC voxel, query SHaRC directly and skip full
+    // 6-texture material decode, 32-lamp scan, 2nd-bounce GI ray, sun, and changing-light rays.
+    if ((flags & LT2_REFLECT_PT_SHARC) != 0u && c.custom == 0)
+    {
+        uint hit_mesh = c.sbt & (HIT_MESHES - 1u);
+        if (hit_mesh == table.words[LT2_BAKE_HEADER + 1u])
+        {
+            uint ev_bits = table.words[HIT_EVALS + material * 32u + 1u];
+            if ((ev_bits & EVAL_SELF_ILLUMINATION) == 0u)
+            {
+                float cell_sz = sharc_cell_size(p, pass.camera[0].xyz);
+                if (c.t > cell_sz && wide >= cell_sz)
+                {
+                    vec3 cached_rad;
+                    if (sharc_query_min(p, n, pass.camera[0].xyz, 8u, cached_rad))
+                    {
+                        lt2_reflect_kind = vec3(0.0, 0.85, 1.0);
+                        vec3 radiance = max(cached_rad, vec3(0.0)) * through;
+                        return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+                    }
+                }
+            }
+        }
+    }
+
     // (its material at the cone's footprint: the structure's or a model's evaluation, else the approximate reading)
     vec2 dx, dy;
     cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
