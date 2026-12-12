@@ -1052,6 +1052,11 @@ int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgp
 	return 1;
 }
 
+int xgpu_vulkan_dlss_rr_linear_pending(void)
+{
+	return dlss.rr.linear_pending != 0;
+}
+
 void xgpu_vulkan_dlss_rr_flush_linear(struct xgpu_vulkan_image *target)
 {
 	struct xgpu_vulkan_image *source = NULL, *albedo = NULL;

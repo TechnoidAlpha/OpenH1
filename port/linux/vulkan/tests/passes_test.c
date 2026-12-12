@@ -216,6 +216,16 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 	return 0;
 }
 
+int xgpu_vulkan_dlss_rr_linear_pending(void)
+{
+	return 0;
+}
+
+void xgpu_vulkan_dlss_rr_flush_linear(struct xgpu_vulkan_image *target)
+{
+	(void)target;
+}
+
 void host_render_stream_variable_latency(int least)
 {
 	(void)least;

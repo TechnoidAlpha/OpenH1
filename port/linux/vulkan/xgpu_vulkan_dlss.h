@@ -218,6 +218,7 @@ void xgpu_vulkan_dlss_rr_output_size(uint32_t *width, uint32_t *height);
  * post-process (weather/blasts/bloom/sun_flare) reads linear_source and writes final gamma-2.2 into target. */
 int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_source,
 	struct xgpu_vulkan_image **out_albedo);
+int xgpu_vulkan_dlss_rr_linear_pending(void);
 void xgpu_vulkan_dlss_rr_flush_linear(struct xgpu_vulkan_image *target);
 
 /* ---------- Frame Generation (display.frame_generation "dlss":

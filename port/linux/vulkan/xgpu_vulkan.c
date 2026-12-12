@@ -6412,6 +6412,11 @@ static int image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, u
 void xgpu_vulkan_image_copy(struct xgpu_vulkan_image *source, uint32_t source_level, uint32_t source_layer,
 	struct xgpu_vulkan_image *destination, uint32_t destination_level, uint32_t destination_layer)
 {
+	if (xgpu_vulkan_dlss_rr_linear_pending())
+	{
+		xgpu_vulkan_dlss_rr_flush_linear(source);
+		xgpu_vulkan_dlss_rr_flush_linear(destination);
+	}
 	(void)image_copy(source, source_level, source_layer, destination, destination_level, destination_layer, 0);
 }
 
@@ -6506,6 +6511,12 @@ void xgpu_vulkan_image_copy_rectangle(struct xgpu_vulkan_image *source, uint32_t
 	VkCommandBuffer commands;
 	VkImageCopy copy;
 	int32_t right = rectangle[2], bottom = rectangle[3];
+
+	if (xgpu_vulkan_dlss_rr_linear_pending())
+	{
+		xgpu_vulkan_dlss_rr_flush_linear(source);
+		xgpu_vulkan_dlss_rr_flush_linear(destination);
+	}
 
 	/* (inside both) */
 	if (right > (int32_t)source->description.width)
@@ -9593,6 +9604,8 @@ void xgpu_vulkan_clear(const int32_t (*rectangles)[4], uint32_t count, uint32_t 
 	parts &= ~(uint32_t)XGPU_VULKAN_CLEAR_ALONE;
 	if (!count || !rectangles || (!vk.color && !vk.depth))
 		return;
+	if (vk.color && xgpu_vulkan_dlss_rr_linear_pending())
+		xgpu_vulkan_dlss_rr_flush_linear(vk.color);
 	if (XGPU_VULKAN_REVERSED_DEPTH)
 		depth = 1.0f - depth;
 	/* (depth or stencil cleared: not in a pass that samples the depth) */
@@ -11102,6 +11115,15 @@ void xgpu_vulkan_draw(const struct xgpu_vulkan_draw *draw)
 {
 	struct xgpu_vulkan_image *looked = inspect_looked();
 
+	if (xgpu_vulkan_dlss_rr_linear_pending())
+	{
+		int stage;
+		if (vk.color)
+			xgpu_vulkan_dlss_rr_flush_linear(vk.color);
+		for (stage = 0; stage < 4 && xgpu_vulkan_dlss_rr_linear_pending(); stage++)
+			if (draw->textures[stage].image)
+				xgpu_vulkan_dlss_rr_flush_linear(draw->textures[stage].image);
+	}
 	if (!looked)
 	{
 		draw_body(draw);
