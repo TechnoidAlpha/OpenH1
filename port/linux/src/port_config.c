@@ -666,9 +666,9 @@ static const struct config_setting config_settings[] =
 		"safe area." },
 	{ "display.menu_galaxy", _config_string, "\"auto\"", "HALO_MENU_GALAXY", _environment_value, _platform_all,
 		"The menus' galaxy sky (a screen's sky=\"galaxy\", docs/menu_screens.md),\n"
-		"Vulkan only: \"auto\" or \"stored\" draws it again over a second's frames\n"
-		"as the camera turns; \"live\" draws it whole each time; \"off\" keeps\n"
-		"ui.map's original bitmap. Other renderers keep it." GRAPHICS_CHOOSES },
+		"Vulkan only: \"auto\" (or \"live\"/\"stored\") draws the smooth live\n"
+		"particle sky; \"off\" keeps ui.map's original bitmap. Other renderers\n"
+		"keep it." GRAPHICS_CHOOSES },
 	{ "display.menu_stars_brightness", _config_real, "1.0", "HALO_MENU_STARS_BRIGHTNESS", _environment_value,
 		_platform_all,
 		"With display.menu_galaxy: the menu sky's baked stars and the galaxy's\n"
