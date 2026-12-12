@@ -52,49 +52,35 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec3 cell_ex, uin
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x434847u)).x;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
     bool use_ris = playable && cell_ex.y > 8u;
-    if (use_ris)
+    const uint RIS_DRAWS = 8u;
+    uint loop_count = use_ris ? RIS_DRAWS : cell_ex.y;
+    float w_sum = 0.0;
+    for (uint i = 0u; i < loop_count; ++i)
     {
-        const uint RIS_DRAWS = 8u;
-        float w_sum = 0.0;
-        for (uint i = 0u; i < RIS_DRAWS; ++i)
+        float prob = 1.0;
+        uint row;
+        if (use_ris)
         {
-            float prob;
-            uint row = lt2_sample_changing_fast(cell_ex, wf_next(h), prob);
+            row = lt2_sample_changing_fast(cell_ex, wf_next(h), prob);
             if (row == 0xffffffffu || !(prob > 0.0))
                 continue;
-            WfUnifiedEval light;
-            vec3 d, s;
-            if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
-                continue;
-            float w = light.target / prob;
-            if (wf_di_offer(w, wf_random(h), w_sum))
-            {
-                selected = light;
-                diffuse = d;
-                specular = s;
-            }
-            transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
         }
-        total = w_sum * (1.0 / float(RIS_DRAWS));
-    }
-    else
-    {
-        for (uint i = 0u; i < cell_ex.y; ++i)
+        else
+            row = lt2_light_row(cell_ex.x + i);
+        WfUnifiedEval light;
+        vec3 d, s;
+        if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
+            continue;
+        float w = use_ris ? (light.target / prob) : light.target;
+        if (wf_di_offer(w, wf_random(h), w_sum))
         {
-            uint row = lt2_light_row(cell_ex.x + i);
-            WfUnifiedEval light;
-            vec3 d, s;
-            if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
-                continue;
-            if (wf_di_offer(light.target, wf_random(h), total))
-            {
-                selected = light;
-                diffuse = d;
-                specular = s;
-            }
-            transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
+            selected = light;
+            diffuse = d;
+            specular = s;
         }
+        transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
     }
+    total = use_ris ? (w_sum * (1.0 / float(RIS_DRAWS))) : w_sum;
     if (selected.target > 0.0 && total > 0.0)
     {
         vec3 through = wf_changing_visible(v, origin, selected);

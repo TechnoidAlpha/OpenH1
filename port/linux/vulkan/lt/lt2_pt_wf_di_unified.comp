@@ -228,23 +228,38 @@ void main()
 #ifdef WF_PROBE
         float static_sum = w_sum;
 #endif
-        // Stratum 2: Suns — all sun candidates (p = 1.0, cone sample UV quantized to unorm16x2).
-        for (int s = 0; s < sun_count; ++s)
+        // Stratum 2: Suns — all sun candidates (cone sample UV quantized to unorm16x2).
+        // When converged temporal history shows this pixel is in persistent sun shadow (indoors or
+        // deep shade: prev_cls != SUN, prev_M >= 4), probe suns at 25% rate (unbiased 4x weight,
+        // matching the 4*bound firefly cap) so the bright unshadowed outdoor sun stops stealing 90%+
+        // of indoor RIS samples and firing wasted ceiling shadow rays.
+        if (sun_count > 0)
         {
-            uint u_pack = packUnorm2x16(wf_sample_pair(pixel, 3u + uint(s)));
-            WfUnifiedEval sev;
-            if (!wf_unified_eval_sun(v, uint(s), unpackUnorm2x16(u_pack), sev))
-                continue;
-            float w = sev.target;
-            if (!(w > 0.0) || isinf(w) || isnan(w))
-                continue;
-            w_sum += w;
-            if (wf_random(h) * w_sum < w)
+            uint prev_cls0 = prev_res.x >> 30u;
+            uint prev_M0 = prev_res.w & 0xFFFFu;
+            float p_sun = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && has_prev &&
+                prev_cls0 != WF_DI_CLASS_SUN && prev_M0 >= 4u) ? 0.25 : 1.0;
+            if (p_sun >= 1.0 || wf_random(h) < p_sun)
             {
-                chosen_cls = WF_DI_CLASS_SUN;
-                chosen_payload = uint(s);
-                chosen_u_pack = u_pack;
-                chosen_ev = sev;
+                float inv_p_sun = 1.0 / p_sun;
+                for (int s = 0; s < sun_count; ++s)
+                {
+                    uint u_pack = packUnorm2x16(wf_sample_pair(pixel, 3u + uint(s)));
+                    WfUnifiedEval sev;
+                    if (!wf_unified_eval_sun(v, uint(s), unpackUnorm2x16(u_pack), sev))
+                        continue;
+                    float w = sev.target * inv_p_sun;
+                    if (!(w > 0.0) || isinf(w) || isnan(w))
+                        continue;
+                    w_sum += w;
+                    if (wf_random(h) * w_sum < w)
+                    {
+                        chosen_cls = WF_DI_CLASS_SUN;
+                        chosen_payload = uint(s);
+                        chosen_u_pack = u_pack;
+                        chosen_ev = sev;
+                    }
+                }
             }
         }
 
