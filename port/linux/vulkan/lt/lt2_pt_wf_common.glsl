@@ -274,20 +274,38 @@ vec2 wf_random_pair(inout uint h)
     return vec2(x, wf_random(h));
 }
 
-// Per-pixel randomized shifts of the R2 sequence. Integer wrap keeps the
-// fractional bits intact on long runs. Give each proposal its own rotation
-// so that skipping a light cannot change the next emitter's sample.
+// Spatiotemporal Blue Noise (STBN): 8 independent 64x64 Ulichney Void-and-Cluster
+// spatial blue-noise channels (64x128 RGBA8, L1-resident) combined with exact integer-wrapped
+// Golden Ratio (1D) / R2 (2D) temporal low-discrepancy shifts. Pushes 1-spp Monte Carlo error
+// into Nyquist spatial frequencies where DLSS Ray Reconstruction removes it without crawling.
+float wf_blue_scalar(ivec2 pixel, uint dim)
+{
+    uint bank = dim >> 3u;
+    ivec2 p = ivec2(int((uint(pixel.x) + bank * 17u) & 63u),
+                    int(((uint(pixel.y) + bank * 31u) & 63u) + ((dim & 4u) << 4u)));
+    vec4 bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], p, 0);
+    uint c = dim & 3u;
+    float v = c == 0u ? bn.r : (c == 1u ? bn.g : (c == 2u ? bn.b : bn.a));
+    uint phase = ((uint(v * 255.0 + 0.5) << 24u) | 0x00800000u) + own.seed.x * 0x9e3779b9u;
+    return float(phase >> 8u) * (1.0 / 16777216.0);
+}
+
 vec2 wf_sample_pair(ivec2 pixel, uint dimension)
 {
-    uvec2 shift = pcg4d(uvec4(uvec2(pixel), dimension, 0x52325054u)).xy;
-    uvec2 phase = shift + own.seed.x * uvec2(0xc13fa9a9u, 0x91e10da5u);
+    uint pair = dimension & 3u;
+    uint bank = dimension >> 2u;
+    ivec2 p = ivec2(int((uint(pixel.x) + bank * 23u) & 63u),
+                    int(((uint(pixel.y) + bank * 41u) & 63u) + ((pair & 2u) << 5u)));
+    vec4 bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], p, 0);
+    vec2 v = (pair & 1u) == 0u ? bn.rg : bn.ba;
+    uvec2 base = (uvec2(v * 255.0 + 0.5) << 24u) | uvec2(0x00800000u);
+    uvec2 phase = base + own.seed.x * uvec2(0xc13fa9a9u, 0x91e10da5u);
     return vec2(phase >> 8u) * (1.0 / 16777216.0);
 }
 
 float wf_lobe_sample(ivec2 pixel)
 {
-    uint phase = pcg4d(uvec4(uvec2(pixel), 0u, 0x4c4f4245u)).x;
-    return float((phase + own.seed.x * 0x9e3779b9u) >> 8u) * (1.0 / 16777216.0);
+    return wf_blue_scalar(pixel, 7u);
 }
 
 // RR accumulates the reconstructed color. Interleave the two reservoirs

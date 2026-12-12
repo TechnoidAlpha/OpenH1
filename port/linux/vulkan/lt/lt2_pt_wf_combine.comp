@@ -228,7 +228,7 @@ void main()
     // On spec_eligible pixels, lt2_pt_wf_reuse.comp overwrites this with the true geometric reflection distance
     // (including on diffuse-turn frames); write a valid non-zero distance here for non-ReSTIR pixels and fallback.
     if (rr_guides)
-        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(hit_distance > 0.0 ? hit_distance : 1.0, 0.0, 0.0, 0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(max(hit_distance, 0.0), 0.0, 0.0, 0.0));
 
     // Cache reprojected previous pixel and surface across GI and Glossy temporal reuse so glossy
     // pixels (both gi_eligible and spec_eligible) only reproject and fetch DI_SURF_PREV once.
@@ -423,7 +423,7 @@ void main()
                     out_M = min(M0 + prev_M, 16u);
                     if (w_sum > 0.0 && !isinf(w_sum) && !isnan(w_sum))
                     {
-                        if (w1 > 0.0 && (w0 <= 0.0 || wf_random(h) * w_sum < w1))
+                        if (w1 > 0.0 && (w0 <= 0.0 || wf_blue_scalar(pixel, 5u) * w_sum < w1))
                         {
                             carried = true;
                             out_pos = prev_pos;
@@ -700,7 +700,7 @@ void main()
             s_out_M = min(s_M0 + s_prev_M, 12u);
             if (w_sum > 0.0 && !isinf(w_sum) && !isnan(w_sum))
             {
-                if (w1 > 0.0 && (w0 <= 0.0 || wf_random(sh) * w_sum < w1))
+                if (w1 > 0.0 && (w0 <= 0.0 || wf_blue_scalar(pixel, 6u) * w_sum < w1))
                 {
                     s_carried = true;
                     s_out_pos = s_prev_pos;

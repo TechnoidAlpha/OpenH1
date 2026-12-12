@@ -338,7 +338,7 @@ void main()
         M_curr = min(M_curr + prev_M, 16u);
         if (comb_sum > 0.0 && !isinf(comb_sum) && !isnan(comb_sum))
         {
-            if (w1 > 0.0 && (w0 <= 0.0 || wf_random(h) * comb_sum < w1))
+            if (w1 > 0.0 && (w0 <= 0.0 || wf_blue_scalar(pixel, 4u) * comb_sum < w1))
             {
                 chosen_cls = prev_cls;
                 chosen_payload = prev_payload;

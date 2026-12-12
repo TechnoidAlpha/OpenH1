@@ -574,8 +574,11 @@ static void *rr_create(VkCommandBuffer commands, const struct openh1_dlss_rr_cre
 	NVSDK_NGX_Handle *handle = NULL;
 	NVSDK_NGX_PerfQuality_Value mode;
 	NVSDK_NGX_Result result;
+	const char *ae_env = getenv("HALO_PT_RR_AUTO_EXPOSURE");
+	int auto_exp = !(ae_env && strcmp(ae_env, "0") == 0);
 	int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted |
-		NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
+		NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+		(auto_exp ? NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0);
 	size_t index;
 
 	if (!module.ready || !module.rr_ready || !create->render[0] || !create->render[1] || !create->output[0] ||

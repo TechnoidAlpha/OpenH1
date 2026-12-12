@@ -300,6 +300,7 @@ enum
 	LT2_IMAGE_OWN_VOLUME = 80,   /* lane V's own: 8 from here */
 	LT2_IMAGE_WEATHER_ROOF = LT2_IMAGE_OWN_VOLUME + 3, /* 256x256 RGBA32F wind-aligned roof height map (slot 83) */
 	LT2_IMAGE_COMPOSE_OUT = LT2_IMAGE_OWN_VOLUME + 5,  /* fused pure-PT compose scene color target (slot 85) */
+	LT2_IMAGE_BLUE_NOISE = LT2_IMAGE_OWN_VOLUME + 6,   /* 64x128 RGBA8 Ulichney Void-and-Cluster blue noise (slot 86) */
 	LT2_IMAGE_SKY_MIP = 88,      /* 1024x1024 RGBA16F octahedral sky radiance with hardware mip chain (11 levels) */
 	LT2_IMAGES = 89
 };

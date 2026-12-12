@@ -15802,11 +15802,12 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	vk.gpu_count = count;
 	vk.queue_family = families_chosen[chosen];
 	{
-		/* Default-on async compute for DLSS-RR volumetric air overlap (with scoped
-		   CONCURRENT hints only on async-accessed resources); opt-out via HALO_VK_ASYNC_COMPUTE=0. */
+		/* Opt-in via HALO_VK_ASYNC_COMPUTE=1: live RTX 4090 A/B proved even scoped
+		   VK_SHARING_MODE_CONCURRENT on shared G-buffer/lamp/light tables + pre-DLSS
+		   queue split regresses Wavefront PT + DLSS RR by +0.9..2.0 ms across all scenes. */
 		const char *async_env = getenv("HALO_VK_ASYNC_COMPUTE");
 		int async_enabled = options->create_device == NULL &&
-			!(async_env && strcmp(async_env, "0") == 0);
+			(async_env && strcmp(async_env, "1") == 0);
 
 		if (async_enabled && async_families[chosen] != UINT32_MAX &&
 			async_families[chosen] != families_chosen[chosen])

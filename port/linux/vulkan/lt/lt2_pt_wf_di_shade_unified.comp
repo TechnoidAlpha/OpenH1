@@ -701,7 +701,7 @@ void main()
                         // VNDF draw, wf_spec_vndf_pdf_pi(), wf_spec_target(), and final shading agree exactly.
                         float sample_r = spec_eligible ? max(v.roughness, 0.10) : v.roughness;
                         float alpha = max(sample_r * sample_r, 0.001);
-                        vec2 u_spec = spec_eligible ? wf_sample_pair(pixel, 0u) : wf_random_pair(rh);
+                        vec2 u_spec = wf_sample_pair(pixel, i * 2u);
                         vec3 hv = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, u_spec);
                         ray = reflect(-v.v, hv);
                         vec3 shade_n = v.n;
@@ -747,7 +747,8 @@ void main()
                         {
                             ivec2 prev;
                             uint frame = spec_eligible ? own.seed.x >> 1u : own.seed.x;
-                            uint phase = frame + pcg4d(uvec4(uvec2(pixel), 0u, 0x47494255u)).x;
+                            const uint b4[4] = uint[4](0u, 2u, 3u, 1u);
+                            uint phase = frame + b4[((uint(pixel.y) & 1u) << 1u) | (uint(pixel.x) & 1u)];
                             if ((phase & 3u) != 0u && previous_pixel(pixel, v.p, 0u, guide_w, prev) &&
                                 wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, prev).w, phase))
                             {
@@ -760,7 +761,7 @@ void main()
                         }
                         bool transmit = v.foliage && samples == 1u && wf_random(rh) < 0.35;
                         vec3 hemi_n = transmit ? -v.n : v.n;
-                        ray = wf_cosine(hemi_n, wf_random_pair(rh));
+                        ray = wf_cosine(hemi_n, wf_sample_pair(pixel, 1u + i * 2u));
                         if (transmit)
                         {
                             origin = v.p - v.face * wf_lift(v.p);

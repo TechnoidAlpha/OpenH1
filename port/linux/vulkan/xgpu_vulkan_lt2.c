@@ -26,6 +26,8 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include <time.h>
 #include <unistd.h>
 
+#include "lt/lt2_blue_noise.inc"
+
 /* Lane D helpers in xgpu_vulkan_lt2_lights.c for overlapping air-grid compute on async queue during DLSS RR. */
 extern void xgpu_vulkan_lt2_lights_draw_deferred(struct xgpu_vulkan_lt2_frame *frame);
 extern void xgpu_vulkan_lt2_lights_air(struct xgpu_vulkan_lt2_frame *frame);
@@ -134,7 +136,7 @@ static struct
 	pthread_t making_thread;
 	struct timespec making_start;
 	/* the stand-ins of an empty slot, and the buffer's */
-	struct xgpu_vulkan_image *blank_float, *blank_uint;
+	struct xgpu_vulkan_image *blank_float, *blank_uint, *blue_noise;
 	struct xgpu_vulkan_buffer *blank_buffer;
 	struct xgpu_vulkan_image *final, *meta;
 	/* the eye's exposure and its meter, kept from frame to frame
@@ -840,8 +842,14 @@ static int lt2_make(void)
 	xgpu_vulkan_buffer_async_hint(1);
 	lt2.blank_buffer = xgpu_vulkan_buffer_create_device(256);
 	xgpu_vulkan_buffer_async_hint(0);
-	if (!lt2.blank_float || !lt2.blank_uint || !lt2.blank_buffer)
+	/* 64x128 RGBA8 Ulichney Void-and-Cluster spatial blue noise (8 independent channels) */
+	description.width = 64;
+	description.height = 128;
+	description.format = XGPU_VULKAN_FORMAT_RGBA8;
+	lt2.blue_noise = xgpu_vulkan_image_create(&description);
+	if (!lt2.blank_float || !lt2.blank_uint || !lt2.blank_buffer || !lt2.blue_noise)
 		return 0;
+	xgpu_vulkan_image_upload(lt2.blue_noise, 0, 0, 0, 0, 0, 64, 128, 1, lt2_blue_noise_rgba8, 64 * 4, 64 * 128 * 4);
 	lt2.failed = 0;
 	lt2.made = 1;
 	return 1;
@@ -4086,6 +4094,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] = frame.materials[0];
 	internal.images[LT2_IMAGE_FULL_SPECULAR_ALBEDO] = frame.materials[1];
 	internal.images[LT2_IMAGE_FULL_EMISSION] = frame.materials[2];
+	internal.images[LT2_IMAGE_BLUE_NOISE] = lt2.blue_noise;
 	if (frame.scale == 1)
 	{
 		internal.images[LT2_IMAGE_INPUTS] = internal.images[LT2_IMAGE_FULL_INPUTS];
