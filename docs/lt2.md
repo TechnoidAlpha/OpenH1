@@ -33,9 +33,14 @@ the split between lobes can still vary. One visibility ray tests the winner. The
 flashlight gets a separate test. The number of candidate evaluations grows with the
 cell list, while the shadow ray budget stays fixed.
 
-At a bounce, the playable tracer evaluates short lists directly and draws from the
-cell's strength distribution for a crowded list. The raw reference evaluates the list
-directly. `HALO_PT_UNIFIED_DI=0` selects the older direct lighting pair for comparison.
+At a wavefront bounce, the playable tracer evaluates up to four changing lights
+directly. For longer lists it samples the cell's strength distribution once. Within
+18 world units of the camera it first evaluates the flashlight if present. The raw
+reference evaluates the entire list. The paths share one evaluation loop so lanes
+with different list lengths can shade together. Keep the random draw inside the
+loop because evaluating the flashlight can advance the hit's random state.
+
+`HALO_PT_UNIFIED_DI=0` selects the older direct lighting pair for comparison.
 The two pairs use different reservoir layouts and must be selected together.
 
 The Vulkan host retains the last uploaded emitter rows and updates the span from

@@ -2607,24 +2607,33 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
     if (range.y == 0u)
         return;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-    if (!playable || range.y <= 4u)
+    // Let lanes with different list lengths shade together. A crowded cell
+    // evaluates the nearby flashlight first, then draws from the alias table
+    // or CDF. The flashlight can advance h, so defer that draw until its turn.
+    bool draw = playable && range.y > 4u;
+    uint flashlight = 0xffffffffu;
+    if (draw && dot(v.p - pass.camera[0].xyz, v.p - pass.camera[0].xyz) < 324.0)
+        flashlight = lt2_changing_flashlight(range);
+    uint count = draw ? (flashlight != 0xffffffffu ? 2u : 1u) : range.y;
+    for (uint i = 0u; i < count; ++i)
     {
-        for (uint i = 0u; i < range.y; ++i)
-            wf_eval_changing_light(v, origin, lt2_light_row(range.x + i), 1.0, false, false, h,
-                diffuse, specular, weapon_light);
-        return;
+        uint row;
+        float weight = 1.0;
+        bool sampled = draw && i + 1u == count;
+        if (!draw)
+            row = lt2_light_row(range.x + i);
+        else if (!sampled)
+            row = flashlight;
+        else
+        {
+            float probability;
+            row = lt2_sample_changing_fast(range_ex, wf_next(h), probability);
+            if (row == 0xffffffffu || !(probability > 0.0))
+                break;
+            weight = 1.0 / probability;
+        }
+        wf_eval_changing_light(v, origin, row, weight, false, sampled, h, diffuse, specular, weapon_light);
     }
-    if (dot(v.p - pass.camera[0].xyz, v.p - pass.camera[0].xyz) < 324.0)
-    {
-        uint flashlight = lt2_changing_flashlight(range);
-        if (flashlight != 0xffffffffu)
-            wf_eval_changing_light(v, origin, flashlight, 1.0, false, false, h, diffuse, specular, weapon_light);
-    }
-    // Secondary hits: O(1) Vose alias draw when available (falls back to CDF binary search).
-    float probability;
-    uint row = lt2_sample_changing_fast(range_ex, wf_next(h), probability);
-    if (row != 0xffffffffu && probability > 0.0)
-        wf_eval_changing_light(v, origin, row, 1.0 / probability, false, true, h, diffuse, specular, weapon_light);
 }
 #endif
 
