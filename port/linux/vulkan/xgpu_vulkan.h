@@ -687,6 +687,8 @@ asked for (host_render_stream.h's preparation_progress); 0 otherwise */
 int xgpu_vulkan_preparation_progress(void *context, uint32_t *done, uint32_t *total);
 /* pipelines made in the pipeline cache besides the compilers' (lt2's kernels): the next save writes them */
 void xgpu_vulkan_pipeline_cache_grew(unsigned made);
+int xgpu_vulkan_pipeline_stats_on(void);
+void xgpu_vulkan_pipeline_stats_log(VkPipeline pipeline, const char *name);
 
 /* ---------- data the GPU reads */
 

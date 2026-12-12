@@ -8143,6 +8143,16 @@ static void pipeline_stats_log(VkPipeline pipeline, const char *name)
 	}
 }
 
+int xgpu_vulkan_pipeline_stats_on(void)
+{
+	return pipeline_stats.on;
+}
+
+void xgpu_vulkan_pipeline_stats_log(VkPipeline pipeline, const char *name)
+{
+	pipeline_stats_log(pipeline, name);
+}
+
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
 	VkResult *result, double *elapsed);
 static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_description *description,

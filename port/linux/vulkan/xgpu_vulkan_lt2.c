@@ -840,6 +840,8 @@ static void lt2_kernel_drawn(int k, VkShaderModule module)
 	if (lt2.kernels[k].drawn && lt2.kernels[k].drawn != module)
 		lt2.kernels[k].stamp = ++lt2.stamps;
 	lt2.kernels[k].drawn = module;
+	if (xgpu_vulkan_pipeline_stats_on())
+		xgpu_vulkan_pipeline_stats_log(lt2.kernels[k].pipeline, lt2.kernels[k].source);
 }
 
 unsigned xgpu_vulkan_lt2_kernels_stamp(const char *const *sources, int count)
@@ -904,12 +906,15 @@ static int lt2_kernel_index(const char *kernel, int make)
 		}
 		memset(&info, 0, sizeof(info));
 		info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+		if (xgpu_vulkan_pipeline_stats_on())
+			info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 		info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = lt2.kernels[k].module;
 		info.stage.pName = "main";
 		info.layout = lt2.pipeline_layout;
-		if (lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &info, NULL, &lt2.kernels[k].pipeline) != VK_SUCCESS)
+		if (lt2.vkCreateComputePipelines(lt2.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2.cache,
+			1, &info, NULL, &lt2.kernels[k].pipeline) != VK_SUCCESS)
 		{
 			/* (a reload's file whose pipeline cannot be made: the build's
 			own kernel kept) */
@@ -918,7 +923,8 @@ static int lt2_kernel_index(const char *kernel, int make)
 			lt2.kernels[k].pipeline = VK_NULL_HANDLE;
 			info.stage.module = built_in;
 			if (built_in && built_in != lt2.kernels[k].module &&
-				lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &info, NULL, &lt2.kernels[k].pipeline) == VK_SUCCESS)
+				lt2.vkCreateComputePipelines(lt2.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2.cache,
+					1, &info, NULL, &lt2.kernels[k].pipeline) == VK_SUCCESS)
 			{
 				host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: the reload's pipeline not made: built in", kernel);
 				lt2.kernels[k].module = built_in;
@@ -948,12 +954,15 @@ static void *lt2_kernels_making(void *unused)
 
 		memset(&info, 0, sizeof(info));
 		info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+		if (xgpu_vulkan_pipeline_stats_on())
+			info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 		info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = lt2.making[k].module;
 		info.stage.pName = "main";
 		info.layout = lt2.pipeline_layout;
-		if (lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &info, NULL, &lt2.making[k].pipeline) != VK_SUCCESS)
+		if (lt2.vkCreateComputePipelines(lt2.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2.cache,
+			1, &info, NULL, &lt2.making[k].pipeline) != VK_SUCCESS)
 			lt2.making[k].pipeline = VK_NULL_HANDLE;
 	}
 	__atomic_store_n(&lt2.making_done, 1, __ATOMIC_RELEASE);
@@ -1104,12 +1113,15 @@ static void *lt2_prepare_worker(void *unused)
 		k = lt2_prepare_batch.kernels[index];
 		memset(&info, 0, sizeof(info));
 		info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+		if (xgpu_vulkan_pipeline_stats_on())
+			info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 		info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = lt2.kernels[k].module;
 		info.stage.pName = "main";
 		info.layout = lt2.pipeline_layout;
-		if (lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
+		if (lt2.vkCreateComputePipelines(lt2.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2.cache,
+			1, &info, NULL, &pipeline) != VK_SUCCESS)
 			pipeline = VK_NULL_HANDLE;
 		/* (each kernel a thread's alone; read once all are done) */
 		lt2.kernels[k].pipeline = pipeline;
