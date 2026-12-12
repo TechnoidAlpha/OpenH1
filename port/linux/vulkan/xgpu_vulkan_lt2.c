@@ -217,6 +217,19 @@ static struct
 	struct lt2_async_set_ref air_async_set;
 	int async_logged;
 	int prev_volume_sun;
+	/* NVIDIA Hardware SER (VK_KHR_ray_tracing_pipeline + VK_NV_ray_tracing_invocation_reorder) */
+	VkShaderStageFlags push_stages;
+#if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
+	PFN_vkCreateRayTracingPipelinesKHR vkCreateRayTracingPipelinesKHR;
+	PFN_vkGetRayTracingShaderGroupHandlesKHR vkGetRayTracingShaderGroupHandlesKHR;
+	PFN_vkCmdTraceRaysIndirectKHR vkCmdTraceRaysIndirectKHR;
+	VkPipeline ser_pipeline;
+	VkBuffer ser_sbt_buf, ser_indirect_buf;
+	VkDeviceMemory ser_sbt_mem, ser_indirect_mem;
+	VkDeviceAddress ser_sbt_addr, ser_indirect_addr;
+	VkStridedDeviceAddressRegionKHR ser_rgen_sbt;
+	int ser_tried, ser_ready;
+#endif
 } lt2 = {
 	.whole_frames = LT2_WHOLE_NONE_HELD,
 	.weather_roof_async_set = { -1, -1, -1 },
@@ -654,6 +667,26 @@ static int lt2_make(void)
 #define X(name) lt2.name = (PFN_##name)device.get_device_proc_addr(device.device, #name); if (!lt2.name) return 0;
 	LT2_FUNCTIONS(X)
 #undef X
+	lt2.push_stages = VK_SHADER_STAGE_COMPUTE_BIT;
+#if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
+	{
+		struct xgpu_vulkan_capabilities caps;
+
+		xgpu_vulkan_capabilities(&caps);
+		if (caps.ray_tracing_ser)
+		{
+			lt2.vkCreateRayTracingPipelinesKHR = (PFN_vkCreateRayTracingPipelinesKHR)
+				device.get_device_proc_addr(device.device, "vkCreateRayTracingPipelinesKHR");
+			lt2.vkGetRayTracingShaderGroupHandlesKHR = (PFN_vkGetRayTracingShaderGroupHandlesKHR)
+				device.get_device_proc_addr(device.device, "vkGetRayTracingShaderGroupHandlesKHR");
+			lt2.vkCmdTraceRaysIndirectKHR = (PFN_vkCmdTraceRaysIndirectKHR)
+				device.get_device_proc_addr(device.device, "vkCmdTraceRaysIndirectKHR");
+			if (lt2.vkCreateRayTracingPipelinesKHR && lt2.vkGetRayTracingShaderGroupHandlesKHR &&
+				lt2.vkCmdTraceRaysIndirectKHR)
+				lt2.push_stages |= VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+		}
+	}
+#endif
 	if (!xgpu_vulkan_rt_hit_layout())
 		return 0;
 	memset(bindings, 0, sizeof(bindings));
@@ -661,7 +694,7 @@ static int lt2_make(void)
 	{
 		bindings[k].binding = (uint32_t)k;
 		bindings[k].descriptorCount = 1;
-		bindings[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		bindings[k].stageFlags = lt2.push_stages;
 	}
 	/* (the uniforms at a dynamic offset: a set kept for its slots serves
 	every frame's uniforms) */
@@ -688,7 +721,7 @@ static int lt2_make(void)
 	layouts[0] = lt2.layout;
 	layouts[1] = xgpu_vulkan_rt_hit_layout();
 	memset(&push, 0, sizeof(push));
-	push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	push.stageFlags = lt2.push_stages;
 	push.size = LT2_OWN_BYTES;
 	memset(&pipeline_info, 0, sizeof(pipeline_info));
 	pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2430,7 +2463,7 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k_mark].pipeline);
 	lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
 	if (mark_own && mark_own_bytes)
-		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
 			(uint32_t)mark_own_bytes, mark_own);
 	lt2.vkCmdDispatch(acmd, mark_groups[0] ? mark_groups[0] : 1u, mark_groups[1] ? mark_groups[1] : 1u,
 		mark_groups[2] ? mark_groups[2] : 1u);
@@ -2445,7 +2478,7 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k_air].pipeline);
 	lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
 	if (air_own && air_own_bytes)
-		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
 			(uint32_t)air_own_bytes, air_own);
 	lt2.vkCmdDispatchIndirect(acmd, air_buf_handle, 0);
 	xgpu_vulkan_lt2_effects_used(frame->effects);
@@ -2484,6 +2517,170 @@ void xgpu_vulkan_lt2_air_async_cancel(void)
 		return;
 	lt2_air_kept_valid = 0;
 	xgpu_vulkan_lt2_lights_air_cancel_dlss();
+}
+
+static int lt2_ser_ensure(void)
+{
+#if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
+	VkShaderModule module;
+	VkPipelineShaderStageCreateInfo stage;
+	VkRayTracingShaderGroupCreateInfoKHR group;
+	VkRayTracingPipelineCreateInfoKHR info;
+	uint32_t handle_size = 0, base_align = 0, handle_align = 0, stride;
+	void *sbt_mapped = NULL, *ind_mapped = NULL;
+	uint32_t init_cmd[4] = { 0u, 1u, 1u, 0u };
+
+	if (lt2.ser_ready)
+		return 1;
+	if (lt2.ser_tried || !(lt2.push_stages & VK_SHADER_STAGE_RAYGEN_BIT_KHR) || !lt2.vkCreateRayTracingPipelinesKHR)
+		return 0;
+	lt2.ser_tried = 1;
+	xgpu_vulkan_rt_pipeline_properties(&handle_size, &base_align, &handle_align);
+	if (!handle_size || !base_align || !handle_align)
+		return 0;
+	module = xgpu_vulkan_lt2_kernel("lt2_pt_ser_bounce.rgen");
+	if (!module)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: lt2: no SER raygen module lt2_pt_ser_bounce.rgen");
+		return 0;
+	}
+	memset(&stage, 0, sizeof(stage));
+	stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stage.stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+	stage.module = module;
+	stage.pName = "main";
+	memset(&group, 0, sizeof(group));
+	group.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+	group.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+	group.generalShader = 0;
+	group.closestHitShader = VK_SHADER_UNUSED_KHR;
+	group.anyHitShader = VK_SHADER_UNUSED_KHR;
+	group.intersectionShader = VK_SHADER_UNUSED_KHR;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
+	info.stageCount = 1;
+	info.pStages = &stage;
+	info.groupCount = 1;
+	info.pGroups = &group;
+	info.maxPipelineRayRecursionDepth = 1;
+	info.layout = lt2.pipeline_layout;
+	if (lt2.vkCreateRayTracingPipelinesKHR(lt2.device, VK_NULL_HANDLE, lt2.cache, 1, &info, NULL,
+		&lt2.ser_pipeline) != VK_SUCCESS || !lt2.ser_pipeline)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: lt2: SER ray tracing pipeline creation failed; using compute wavefront");
+		lt2.ser_pipeline = VK_NULL_HANDLE;
+		return 0;
+	}
+	stride = (handle_size + handle_align - 1u) & ~(handle_align - 1u);
+	if (stride < base_align)
+		stride = base_align;
+	if (!xgpu_vulkan_device_addr_buffer_create(stride, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, 1,
+		&lt2.ser_sbt_buf, &lt2.ser_sbt_mem, &lt2.ser_sbt_addr, &sbt_mapped) || !sbt_mapped)
+	{
+		if (lt2.vkDestroyPipeline)
+			lt2.vkDestroyPipeline(lt2.device, lt2.ser_pipeline, NULL);
+		lt2.ser_pipeline = VK_NULL_HANDLE;
+		return 0;
+	}
+	memset(sbt_mapped, 0, stride);
+	if (lt2.vkGetRayTracingShaderGroupHandlesKHR(lt2.device, lt2.ser_pipeline, 0, 1, handle_size, sbt_mapped) !=
+		VK_SUCCESS)
+	{
+		xgpu_vulkan_device_addr_buffer_destroy(lt2.ser_sbt_buf, lt2.ser_sbt_mem);
+		lt2.ser_sbt_buf = VK_NULL_HANDLE;
+		lt2.ser_sbt_mem = VK_NULL_HANDLE;
+		if (lt2.vkDestroyPipeline)
+			lt2.vkDestroyPipeline(lt2.device, lt2.ser_pipeline, NULL);
+		lt2.ser_pipeline = VK_NULL_HANDLE;
+		return 0;
+	}
+	lt2.ser_rgen_sbt.deviceAddress = lt2.ser_sbt_addr;
+	lt2.ser_rgen_sbt.stride = stride;
+	lt2.ser_rgen_sbt.size = stride;
+	if (!xgpu_vulkan_device_addr_buffer_create(16u,
+		VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1,
+		&lt2.ser_indirect_buf, &lt2.ser_indirect_mem, &lt2.ser_indirect_addr, &ind_mapped) || !ind_mapped)
+	{
+		xgpu_vulkan_device_addr_buffer_destroy(lt2.ser_sbt_buf, lt2.ser_sbt_mem);
+		lt2.ser_sbt_buf = VK_NULL_HANDLE;
+		lt2.ser_sbt_mem = VK_NULL_HANDLE;
+		if (lt2.vkDestroyPipeline)
+			lt2.vkDestroyPipeline(lt2.device, lt2.ser_pipeline, NULL);
+		lt2.ser_pipeline = VK_NULL_HANDLE;
+		return 0;
+	}
+	memcpy(ind_mapped, init_cmd, sizeof(init_cmd));
+	lt2.ser_ready = 1;
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: Hardware SER bounce pipeline active (lt2_pt_ser_bounce.rgen)");
+	return 1;
+#else
+	return 0;
+#endif
+}
+
+static int lt2_dispatch_ser_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
+	const void *own, size_t own_bytes)
+{
+#if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
+	struct lt2_internal *internal = frame ? frame->internal : NULL;
+	struct xgpu_vulkan_buffer *counts_buf;
+	VkBuffer counts_handle;
+	VkDescriptorSet sets[2];
+	VkCommandBuffer commands;
+	VkBufferCopy copy;
+	VkMemoryBarrier mb;
+	VkStridedDeviceAddressRegionKHR empty_sbt;
+	uint32_t dynamic;
+
+	if (!internal || !lt2_ser_ensure() || counts_slot < 0 || counts_slot >= LT2_BUFFERS ||
+		own_bytes > LT2_OWN_BYTES)
+		return 0;
+	counts_buf = internal->buffers[counts_slot];
+	if (!counts_buf || !(counts_handle = xgpu_vulkan_buffer_handle(counts_buf)))
+		return 0;
+	if (internal->uniforms_ok && !lt2_ensure_uniforms(frame))
+		return 0;
+	sets[0] = lt2_set(frame);
+	sets[1] = xgpu_vulkan_rt_hit_set();
+	if (!sets[0] || !sets[1])
+		return 0;
+	commands = lt2_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0u);
+	lt2.section_kernel = "lt2_pt_ser_bounce.rgen";
+	xgpu_vulkan_lt2_effects_used(frame->effects);
+	copy.srcOffset = 12;
+	copy.dstOffset = 0;
+	copy.size = 4;
+	lt2.vkCmdCopyBuffer(commands, counts_handle, lt2.ser_indirect_buf, 1, &copy);
+	memset(&mb, 0, sizeof(mb));
+	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+	lt2.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+		0, 1, &mb, 0, NULL, 0, NULL);
+	dynamic = (uint32_t)internal->uniforms.offset;
+	memset(&empty_sbt, 0, sizeof(empty_sbt));
+	xgpu_vulkan_work_timed(commands, "lt2_pt_ser_bounce.rgen", 0);
+	lt2.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, lt2.ser_pipeline);
+	lt2.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, lt2.pipeline_layout,
+		0, 2, sets, 1, &dynamic);
+	if (own && own_bytes)
+		lt2.vkCmdPushConstants(commands, lt2.pipeline_layout, lt2.push_stages, 0, (uint32_t)own_bytes, own);
+	lt2.vkCmdTraceRaysIndirectKHR(commands, &lt2.ser_rgen_sbt, &empty_sbt, &empty_sbt, &empty_sbt,
+		lt2.ser_indirect_addr);
+	xgpu_vulkan_work_timed(commands, NULL, 1);
+	lt2.bound_valid = 0;
+	lt2.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+	lt2.pending_src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+	return 1;
+#else
+	(void)frame;
+	(void)counts_slot;
+	(void)own;
+	(void)own_bytes;
+	return 0;
+#endif
 }
 
 static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *kernel, const uint32_t groups[3],
@@ -2546,7 +2743,7 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 		lt2.bound_valid = 1;
 	}
 	if (own && own_bytes)
-		lt2.vkCmdPushConstants(commands, lt2.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)own_bytes, own);
+		lt2.vkCmdPushConstants(commands, lt2.pipeline_layout, lt2.push_stages, 0, (uint32_t)own_bytes, own);
 	if (groups)
 	{
 		lt2.vkCmdDispatch(commands, groups[0] ? groups[0] : 1, groups[1] ? groups[1] : 1, groups[2] ? groups[2] : 1);
@@ -3352,7 +3549,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		pt.wf_stripe_pixels = stripe_pixels;
 		pt.wf_stripe_rays = max_rays;
 	}
-	if (pt.ray_sort_on)
+	int use_ser = lt2_ser_ensure();
+	if (!use_ser && pt.ray_sort_on)
 	{
 		if (!pt.wf_ray_order || pt.wf_ray_order_rays < max_rays)
 		{
@@ -3730,30 +3928,38 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			if (!xgpu_vulkan_lt2_dispatch(frame, pt.unified_di_on ? "lt2_pt_wf_di_shade_unified.comp" :
 				"lt2_pt_wf_di_shade.comp", raygen_groups, &wf, sizeof(wf), writes_di_raygen, di_raygen_wc))
 				return 0;
-			if (use_ray_sort)
+			if (use_ser)
 			{
-				uint32_t sort_prefix_groups[3] = { 1u, 1u, 1u };
-				int writes_sort_prefix[1] = { LT2_WRITES_BUFFER(slot_counts) };
-				int writes_sort_scatter[2] = { LT2_WRITES_BUFFER(slot_counts), LT2_WRITES_BUFFER(slot_ray_order) };
-
-				if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_sort_prefix.comp", sort_prefix_groups, &wf, sizeof(wf),
-					writes_sort_prefix, 1))
-					return 0;
-				if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_sort_scatter.comp", slot_counts, 0, &wf, sizeof(wf),
-					writes_sort_scatter, 2))
+				if (!lt2_dispatch_ser_bounce(frame, slot_counts, &wf, sizeof(wf)))
 					return 0;
 			}
-			if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_trace.comp", slot_counts, 0, &wf, sizeof(wf),
-				writes_trace, trace_wc))
-				return 0;
-			if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_shade_bsp.comp", slot_counts, 16, &wf, sizeof(wf),
-				writes_shade_bsp, bsp_wc))
-				return 0;
-			/* BSP and model hits have strictly disjoint ray_idx / pixel writes (and atomic SHaRC):
-			 * overlap shade_model concurrently with shade_bsp with zero barrier between them. */
-			if (!xgpu_vulkan_lt2_dispatch_indirect_nobarrier(frame, "lt2_pt_wf_shade_model.comp", slot_counts, 32,
-				&wf, sizeof(wf), writes_shade_model, model_wc))
-				return 0;
+			else
+			{
+				if (use_ray_sort)
+				{
+					uint32_t sort_prefix_groups[3] = { 1u, 1u, 1u };
+					int writes_sort_prefix[1] = { LT2_WRITES_BUFFER(slot_counts) };
+					int writes_sort_scatter[2] = { LT2_WRITES_BUFFER(slot_counts), LT2_WRITES_BUFFER(slot_ray_order) };
+
+					if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_sort_prefix.comp", sort_prefix_groups, &wf, sizeof(wf),
+						writes_sort_prefix, 1))
+						return 0;
+					if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_sort_scatter.comp", slot_counts, 0, &wf, sizeof(wf),
+						writes_sort_scatter, 2))
+						return 0;
+				}
+				if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_trace.comp", slot_counts, 0, &wf, sizeof(wf),
+					writes_trace, trace_wc))
+					return 0;
+				if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_shade_bsp.comp", slot_counts, 16, &wf, sizeof(wf),
+					writes_shade_bsp, bsp_wc))
+					return 0;
+				/* BSP and model hits have strictly disjoint ray_idx / pixel writes (and atomic SHaRC):
+				 * overlap shade_model concurrently with shade_bsp with zero barrier between them. */
+				if (!xgpu_vulkan_lt2_dispatch_indirect_nobarrier(frame, "lt2_pt_wf_shade_model.comp", slot_counts, 32,
+					&wf, sizeof(wf), writes_shade_model, model_wc))
+					return 0;
+			}
 			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_combine.comp", combine_groups, &wf, sizeof(wf),
 				writes_combine, combine_wc))
 				return 0;

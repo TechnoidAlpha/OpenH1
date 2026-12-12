@@ -239,12 +239,14 @@ layout(set = 1, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
 
 // ---------- helpers
 
+#ifndef LT2_RAYGEN
 // the thread's pixel, or false out of the frame's rectangle (a pixel kernel's first line: if (!lt2_pixel(p)) return;)
 bool lt2_pixel(out ivec2 pixel)
 {
     pixel = ivec2(gl_GlobalInvocationID.xy) + pass.rectangle.xy;
     return all(lessThan(pixel, pass.rectangle.zw));
 }
+#endif
 
 vec4 lt2_fetch(int slot, ivec2 pixel)
 {

@@ -54,16 +54,20 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
     uint head = split ? 6u : cell.y;
     uint tail = split ? (cell.y - 6u) : 0u;
     uint loop_count = split ? 8u : cell.y;
+    // STBN-stratified tail indices and STBN RIS decision push firefight changing-light
+    // variance into Nyquist spatial frequencies for DLSS-RR with zero temporal ghosting.
+    float u_pick = wf_blue_scalar(pixel, 2u);
     for (uint i = 0u; i < loop_count; ++i)
     {
-        uint idx = i < head ? i : (6u + (wf_next(h) % tail));
+        uint idx = i < head ? i : (6u + min(uint(wf_blue_scalar(pixel, 3u + (i - head)) * float(tail)), tail - 1u));
         float w_scale = i < head ? 1.0 : (float(tail) * 0.5);
         uint row = lt2_light_row(cell.x + idx);
         WfUnifiedEval light;
         vec3 d, s;
         if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
             continue;
-        if (wf_di_offer(light.target * w_scale, wf_random(h), total))
+        float u_i = i == 0u ? u_pick : wf_random(h);
+        if (wf_di_offer(light.target * w_scale, u_i, total))
         {
             selected = light;
             diffuse = d;

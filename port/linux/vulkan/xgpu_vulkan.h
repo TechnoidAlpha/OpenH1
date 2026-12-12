@@ -275,6 +275,9 @@ struct xgpu_vulkan_capabilities
 	acceleration structures (VK_KHR_ray_query, VK_KHR_acceleration_structure:
 	xgpu_vulkan_rt.c), unless HALO_VULKAN_NO_RAY_QUERIES */
 	int ray_queries;
+	/* NVIDIA Hardware Shader Execution Reordering (VK_KHR_ray_tracing_pipeline +
+	VK_NV_ray_tracing_invocation_reorder), unless HALO_PT_SER=0 */
+	int ray_tracing_ser;
 	/* a shader adds floats to a storage buffer atomically
 	(VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd: the radiance
 	cache's update, the old light pass), unless
@@ -1465,6 +1468,10 @@ when unavailable, under OpenXR, or disabled via HALO_VK_ASYNC_COMPUTE=0) */
 int xgpu_vulkan_async_compute_available(void);
 void xgpu_vulkan_image_async_hint(int async_shared);
 void xgpu_vulkan_buffer_async_hint(int async_shared);
+void xgpu_vulkan_rt_pipeline_properties(uint32_t *handle_size, uint32_t *base_align, uint32_t *handle_align);
+int xgpu_vulkan_device_addr_buffer_create(uint32_t size, VkBufferUsageFlags usage, int host_visible,
+	VkBuffer *out_buf, VkDeviceMemory *out_mem, VkDeviceAddress *out_addr, void **out_mapped);
+void xgpu_vulkan_device_addr_buffer_destroy(VkBuffer buf, VkDeviceMemory mem);
 VkCommandBuffer xgpu_vulkan_async_compute_begin(void);
 uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_graphics_serial);
 void xgpu_vulkan_async_compute_wait_main(uint64_t async_serial, VkPipelineStageFlags dst_stage);

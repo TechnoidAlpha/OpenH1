@@ -1399,6 +1399,8 @@ static struct
 	/* scoped CONCURRENT sharing hints for resources accessed by the async compute queue */
 	int async_image_hint;
 	int async_buffer_hint;
+	/* VK_KHR_ray_tracing_pipeline SBT properties when capabilities.ray_tracing_ser */
+	uint32_t ser_handle_size, ser_base_align, ser_handle_align;
 	/* Vulkan 1.2 descriptor indexing bindless UPDATE_AFTER_BIND enabled */
 	int update_after_bind;
 	/* the chosen device's place among those the loader lists (physical_choose) */
@@ -6599,6 +6601,13 @@ VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read,
 		src_stages |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 		dst_stages |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 	}
+#ifdef VK_KHR_ray_tracing_pipeline
+	if (vk.capabilities.ray_tracing_ser)
+	{
+		src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+		dst_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+	}
+#endif
 	barrier(commands, src_stages, VK_ACCESS_MEMORY_WRITE_BIT, dst_stages,
 		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 	/* (timed for a caller as its own, between the barriers: named by the
@@ -6643,6 +6652,13 @@ void xgpu_vulkan_outside_end(VkCommandBuffer commands)
 		src_stages |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 		dst_stages |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 	}
+#ifdef VK_KHR_ray_tracing_pipeline
+	if (vk.capabilities.ray_tracing_ser)
+	{
+		src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+		dst_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+	}
+#endif
 	barrier(commands, src_stages, VK_ACCESS_MEMORY_WRITE_BIT, dst_stages,
 		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 	/* (the draws after it bind their state again: the compute pipelines
@@ -11803,6 +11819,96 @@ void xgpu_vulkan_buffer_async_hint(int async_shared)
 	vk.async_buffer_hint = async_shared != 0;
 }
 
+void xgpu_vulkan_rt_pipeline_properties(uint32_t *handle_size, uint32_t *base_align, uint32_t *handle_align)
+{
+	if (handle_size)
+		*handle_size = vk.ser_handle_size;
+	if (base_align)
+		*base_align = vk.ser_base_align;
+	if (handle_align)
+		*handle_align = vk.ser_handle_align;
+}
+
+int xgpu_vulkan_device_addr_buffer_create(uint32_t size, VkBufferUsageFlags usage, int host_visible,
+	VkBuffer *out_buf, VkDeviceMemory *out_mem, VkDeviceAddress *out_addr, void **out_mapped)
+{
+	PFN_vkGetBufferDeviceAddress get_addr;
+	VkBufferCreateInfo info;
+	VkMemoryRequirements req;
+	VkMemoryAllocateFlagsInfo flags_info;
+	VkMemoryAllocateInfo alloc;
+	VkBufferDeviceAddressInfo addr_info;
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	int type;
+
+	if (!vk.device || !size || !out_buf || !out_mem || !out_addr)
+		return 0;
+	*out_buf = VK_NULL_HANDLE;
+	*out_mem = VK_NULL_HANDLE;
+	*out_addr = 0;
+	if (out_mapped)
+		*out_mapped = NULL;
+	get_addr = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(vk.device, "vkGetBufferDeviceAddress");
+	if (!get_addr)
+		return 0;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.size = size;
+	info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(vk.device, &info, NULL, &buf) != VK_SUCCESS)
+		return 0;
+	vkGetBufferMemoryRequirements(vk.device, buf, &req);
+	type = host_visible
+		? memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)
+		: memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+	if (type < 0)
+	{
+		vkDestroyBuffer(vk.device, buf, NULL);
+		return 0;
+	}
+	memset(&flags_info, 0, sizeof(flags_info));
+	flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+	flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+	memset(&alloc, 0, sizeof(alloc));
+	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc.pNext = &flags_info;
+	alloc.allocationSize = req.size;
+	alloc.memoryTypeIndex = (uint32_t)type;
+	if (vkAllocateMemory(vk.device, &alloc, NULL, &mem) != VK_SUCCESS ||
+		vkBindBufferMemory(vk.device, buf, mem, 0) != VK_SUCCESS)
+	{
+		if (mem)
+			vkFreeMemory(vk.device, mem, NULL);
+		vkDestroyBuffer(vk.device, buf, NULL);
+		return 0;
+	}
+	if (out_mapped && host_visible && vkMapMemory(vk.device, mem, 0, VK_WHOLE_SIZE, 0, out_mapped) != VK_SUCCESS)
+	{
+		vkFreeMemory(vk.device, mem, NULL);
+		vkDestroyBuffer(vk.device, buf, NULL);
+		return 0;
+	}
+	memset(&addr_info, 0, sizeof(addr_info));
+	addr_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+	addr_info.buffer = buf;
+	*out_buf = buf;
+	*out_mem = mem;
+	*out_addr = get_addr(vk.device, &addr_info);
+	return *out_addr != 0;
+}
+
+void xgpu_vulkan_device_addr_buffer_destroy(VkBuffer buf, VkDeviceMemory mem)
+{
+	if (!vk.device)
+		return;
+	if (buf)
+		vkDestroyBuffer(vk.device, buf, NULL);
+	if (mem)
+		vkFreeMemory(vk.device, mem, NULL);
+}
+
 VkCommandBuffer xgpu_vulkan_async_compute_begin(void)
 {
 	uint32_t slot;
@@ -15915,6 +16021,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	int micromaps = ray_queries && device_has_extension(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) &&
 		!getenv("HALO_VULKAN_NO_MICROMAPS");
 	VkPhysicalDeviceOpacityMicromapFeaturesEXT available_micromaps, micromap_features;
+#if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
+	const char *ser_env = getenv("HALO_PT_SER");
+	int ray_tracing_ser = ray_queries &&
+		device_has_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) &&
+		device_has_extension(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME) &&
+		!(ser_env && strcmp(ser_env, "0") == 0);
+	VkPhysicalDeviceRayTracingPipelineFeaturesKHR available_rt_pipeline, rt_pipeline_features;
+	VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV available_ser, ser_features;
+#endif
 	/* (floats added atomically in a storage buffer: the radiance cache's
 	update; HALO_VULKAN_NO_FLOAT_ATOMICS as a device without them) */
 	int float_atomics = device_has_extension(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) &&
@@ -16024,6 +16139,18 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		*chain = &available_micromaps;
 		chain = &available_micromaps.pNext;
 	}
+#if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
+	memset(&available_rt_pipeline, 0, sizeof(available_rt_pipeline));
+	available_rt_pipeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+	memset(&available_ser, 0, sizeof(available_ser));
+	available_ser.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV;
+	if (ray_tracing_ser)
+	{
+		*chain = &available_rt_pipeline;
+		available_rt_pipeline.pNext = &available_ser;
+		chain = &available_ser.pNext;
+	}
+#endif
 	memset(&available_floats, 0, sizeof(available_floats));
 	available_floats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
 	if (float_atomics)
@@ -16299,6 +16426,27 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
 		extensions[extension_count++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
 		vk.capabilities.ray_queries = 1;
+		vk.capabilities.ray_tracing_ser = 0;
+#if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
+		if (ray_tracing_ser && available_rt_pipeline.rayTracingPipeline &&
+			available_rt_pipeline.rayTracingPipelineTraceRaysIndirect &&
+			available_ser.rayTracingInvocationReorder)
+		{
+			memset(&rt_pipeline_features, 0, sizeof(rt_pipeline_features));
+			rt_pipeline_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+			rt_pipeline_features.rayTracingPipeline = VK_TRUE;
+			rt_pipeline_features.rayTracingPipelineTraceRaysIndirect = VK_TRUE;
+			memset(&ser_features, 0, sizeof(ser_features));
+			ser_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV;
+			ser_features.rayTracingInvocationReorder = VK_TRUE;
+			*chain = &rt_pipeline_features;
+			rt_pipeline_features.pNext = &ser_features;
+			chain = &ser_features.pNext;
+			extensions[extension_count++] = VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
+			extensions[extension_count++] = VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME;
+			vk.capabilities.ray_tracing_ser = 1;
+		}
+#endif
 		vk.micromaps = 0;
 		if (micromaps && available_micromaps.micromap)
 		{
@@ -16623,18 +16771,48 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		VkPhysicalDeviceAccelerationStructurePropertiesKHR structure_properties;
 		VkPhysicalDeviceProperties2 properties;
 		VkPhysicalDeviceOpacityMicromapPropertiesEXT micromap_properties;
+#ifdef VK_KHR_ray_tracing_pipeline
+		VkPhysicalDeviceRayTracingPipelinePropertiesKHR rt_pipeline_properties;
+#endif
 		struct xgpu_vulkan_rt_device device;
+		void **prop_tail;
 
 		memset(&structure_properties, 0, sizeof(structure_properties));
 		structure_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
 		memset(&micromap_properties, 0, sizeof(micromap_properties));
 		micromap_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT;
+		prop_tail = &structure_properties.pNext;
 		if (vk.micromaps)
-			structure_properties.pNext = &micromap_properties;
+		{
+			*prop_tail = &micromap_properties;
+			prop_tail = &micromap_properties.pNext;
+		}
+#ifdef VK_KHR_ray_tracing_pipeline
+		memset(&rt_pipeline_properties, 0, sizeof(rt_pipeline_properties));
+		rt_pipeline_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
+		if (vk.capabilities.ray_tracing_ser)
+		{
+			*prop_tail = &rt_pipeline_properties;
+			prop_tail = &rt_pipeline_properties.pNext;
+		}
+#endif
 		memset(&properties, 0, sizeof(properties));
 		properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 		properties.pNext = &structure_properties;
 		vkGetPhysicalDeviceProperties2(vk.physical, &properties);
+#ifdef VK_KHR_ray_tracing_pipeline
+		if (vk.capabilities.ray_tracing_ser)
+		{
+			vk.ser_handle_size = rt_pipeline_properties.shaderGroupHandleSize;
+			vk.ser_base_align = rt_pipeline_properties.shaderGroupBaseAlignment;
+			vk.ser_handle_align = rt_pipeline_properties.shaderGroupHandleAlignment;
+			if (!vk.ser_handle_size || !vk.ser_base_align || !vk.ser_handle_align)
+				vk.capabilities.ray_tracing_ser = 0;
+			else
+				host_logf(HOST_LOG_INFO, "vulkan: NVIDIA Hardware SER enabled (handle %u, align %u/%u)",
+					vk.ser_handle_size, vk.ser_handle_align, vk.ser_base_align);
+		}
+#endif
 		memset(&device, 0, sizeof(device));
 		device.device = vk.device;
 		device.get_device_proc_addr = vkGetDeviceProcAddr;
@@ -16643,7 +16821,9 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		device.micromaps = vk.micromaps;
 		device.micromap_levels = micromap_properties.maxOpacity4StateSubdivisionLevel;
 		device.timestamp_period = vk.capabilities.gpu_timestamps ? vk.properties.limits.timestampPeriod : 0.0f;
-		device.stages = 0;
+#ifdef VK_KHR_ray_tracing_pipeline
+		device.stages = vk.capabilities.ray_tracing_ser ? VK_SHADER_STAGE_RAYGEN_BIT_KHR : 0;
+#endif
 		vk.capabilities.ray_queries = xgpu_vulkan_rt_create(&device);
 		/* (the render geometry's budget by the GPU's class: a discrete
 		card's by its memory, an integrated one's, which shares the

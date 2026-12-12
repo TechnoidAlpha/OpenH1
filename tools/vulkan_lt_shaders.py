@@ -72,7 +72,7 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
 # by name so that a lane adds a kernel without editing this list; built in as lt2_kernels[], which
 # xgpu_vulkan_lt2_kernel looks up by its source's name)
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
-               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".vert")]
+               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".vert", ".rgen")]
 # Keep the hit-distance output out of the default path tracer's ray loop.
 LT2_KERNELS.extend([("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]),
                     ("lt2_pt_feedback_comp_spirv", "lt2_pt.comp", ["PT_FEEDBACK"]),
@@ -88,7 +88,7 @@ LT2_KERNELS.extend([("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]),
 # radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are
 # the plain set's)
 LT2_RADV_KERNELS = [(name.replace("_spirv", "_radv_spirv"), source, [*defines, "LT_RQ_PROCEED_FIRST"])
-                    for name, source, defines in LT2_KERNELS]
+                    for name, source, defines in LT2_KERNELS if not source.endswith(".rgen")]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -120,16 +120,17 @@ def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
     glslang's lines and raises CalledProcessError"""
     with tempfile.TemporaryDirectory() as folder:
         output = Path(folder) / "out.spv"
-        # (Vulkan 1.2's SPIR-V 1.5: ray queries; the backend asks for Vulkan 1.3)
+        # (Vulkan 1.2's SPIR-V 1.5 for ray queries; Vulkan 1.3 / SPIR-V 1.6 for NVIDIA SER .rgen)
         stage = []
-        made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", "vulkan1.2", *[f"-D{d}" for d in defines],
+        target_env = "vulkan1.3" if source.suffix == ".rgen" else "vulkan1.2"
+        made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", target_env, *[f"-D{d}" for d in defines],
                                "-o", str(output), str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True)
         if made.returncode:
             sys.stderr.write(made.stdout)
             raise subprocess.CalledProcessError(made.returncode, made.args, made.stdout)
         if validate and shutil.which("spirv-val"):
-            subprocess.run(["spirv-val", "--target-env", "vulkan1.2", str(output)], check=True)
+            subprocess.run(["spirv-val", "--target-env", target_env, str(output)], check=True)
         return output.read_bytes()
 
 
@@ -156,7 +157,7 @@ def text(glslang=None, validate=True) -> str:
     lines.append("static const struct { const char *source; const uint32_t *words, *radv; size_t count, radv_count; } "
                  "lt2_kernels[] = {")
     for name, source, defines in LT2_KERNELS:
-        radv = name.replace("_spirv", "_radv_spirv")
+        radv = name if source.endswith(".rgen") else name.replace("_spirv", "_radv_spirv")
         lines.append(f'\t{{ "{kernel_name(source, defines)}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
                      f'sizeof({radv}) / sizeof(uint32_t) }},')
     lines += ["\t{ NULL, NULL, NULL, 0, 0 }", "};", ""]
@@ -170,7 +171,7 @@ def depfile_text(output: str) -> str:
     the folder's own time, which a file added or removed changes, makes the next build run this again"""
     def escaped(path):
         return str(path).replace(os.sep, "/").replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
-    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".comp", ".glsl"))
+    sources = sorted(path for path in FOLDER.iterdir() if path.suffix in (".frag", ".vert", ".comp", ".rgen", ".glsl"))
     # (the output as the build named it; the sources relative to where it runs, the checkout)
     return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, FOLDER, Path(__file__)]) + \
         "\n"

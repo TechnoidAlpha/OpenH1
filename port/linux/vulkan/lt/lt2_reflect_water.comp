@@ -515,9 +515,10 @@ void main()
                 r_cone, pass.lane[LT2_LANE_REFLECT].z, r_met, r_t_hit);
             bool r_sky_miss = has_sky && r_met > 0.5 &&
                 lt2_reflect_kind.r < 0.5 && lt2_reflect_kind.g < 0.5 && lt2_reflect_kind.b > 0.5;
-            vec3 r_glow = (pass.scene_at.w != 0u && !(r_sky_miss && dist_eye > 35.0)) ?
+            vec3 r_glow = (pass.scene_at.w != 0u && !(r_sky_miss && dist_eye > 25.0)) ?
                 lt2_reflect_glow(r_origin, r_dir, min(r_t_hit, 64.0), r_cone) : vec3(0.0);
-            vec4 r_eff = pass.lane[LT2_LANE_EFFECTS].x != 0u ? lt2_effects_along(r_origin, r_dir, r_t_hit) : vec4(0.0, 0.0, 0.0, 1.0);
+            vec4 r_eff = (pass.lane[LT2_LANE_EFFECTS].x != 0u && !(r_sky_miss && dist_eye > 25.0)) ?
+                lt2_effects_along(r_origin, r_dir, r_t_hit) : vec4(0.0, 0.0, 0.0, 1.0);
             r_eff.rgb += r_eff.a * r_glow;
             if (lt2_luminance(r_eff.rgb) > 0.0)
                 r_met = 1.0;
@@ -632,7 +633,7 @@ void main()
         {
             s_blk_state[lid.y][lid.x] = blk_state;
             barrier();
-            if (in_bounds && count > 0.0 && side > 1 && has_sky && dist_eye < 45.0 && blk_horizon_ext < 0.99)
+            if (in_bounds && count > 0.0 && side > 1 && has_sky && dist_eye < 28.0 && blk_horizon_ext < 0.99)
             {
                 bool has_sky_nbr = (blk_state == 1u);
                 bool has_hit_nbr = (blk_state == 2u);
@@ -649,7 +650,7 @@ void main()
                         has_hit_nbr = true;
                 }
                 bool sky_geom_edge = has_hit_nbr && has_sky_nbr;
-                silhouette_block = sky_geom_edge || (edge_frac > 0.0 && count > 1.0 && dist_eye < 32.0);
+                silhouette_block = sky_geom_edge || (edge_frac > 0.0 && count > 1.0 && dist_eye < 18.0);
             }
         }
     }

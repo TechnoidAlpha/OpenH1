@@ -1110,8 +1110,8 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 {
                     vec3 cached_rad;
 #ifdef LT2_REFLECT_WATER_FAST
-                    bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, 4u, cached_rad) ||
-                        (c.t >= 12.0 && sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad));
+                    bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, 1u, cached_rad) ||
+                        (c.t >= 4.0 && sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad));
 #else
                     uint min_samples = lt2_reflect_alpha >= 0.06 ? 4u : 8u;
                     bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, min_samples, cached_rad) ||
@@ -1221,7 +1221,7 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
         if (!had_gi)
         {
 #ifdef LT2_REFLECT_WATER_FAST
-            if (c.t >= 20.0)
+            if (c.t >= 8.0)
             {
                 gi_e = lt2_sky_irradiance(shaded) * 0.45;
                 had_gi = true;

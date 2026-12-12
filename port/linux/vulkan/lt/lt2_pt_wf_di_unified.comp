@@ -169,7 +169,10 @@ void main()
                 float listed = 0.0;
                 bool lookup = false;
                 if (near && m < draws - 1)
-                    k = near_from_grid ? wf_grid_near_draw(near_at, wf_random(h), listed) : wf_near_draw(near_at, wf_random(h), listed);
+                {
+                    float u_near = m == 0 ? wf_blue_scalar(pixel, 0u) : wf_random(h);
+                    k = near_from_grid ? wf_grid_near_draw(near_at, u_near, listed) : wf_near_draw(near_at, u_near, listed);
+                }
                 else
                 {
                     uint bucket = min(uint(wf_random(h) * float(count)), count - 1u);
