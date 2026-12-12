@@ -293,7 +293,8 @@ struct pt_wf_args
 static struct
 {
 	int enabled, reference, rr, bounces, samples, no_materials, replay_views;
-	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, gi_valid, restir_spec_on, spec_valid,
+	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, restir_gi_explicit, gi_valid,
+		restir_spec_on, restir_spec_explicit, spec_valid,
 		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, fused_resolve_on, fused_di_on,
 		clean_guides_on, lamp_grid_valid, lamp_grid_slice;
 	uint32_t spec_max_m;
@@ -455,6 +456,12 @@ int xgpu_vulkan_pt_on(void)
 		pt.wavefront = pt.enabled && !pt.reference && pt.bounces == 1 && !pt.feedback_mode &&
 			!pt.native_width && pt.samples <= 3 && !(wavefront && !strcmp(wavefront, "0"));
 		pt.sharc_on = pt.wavefront && !(sharc && !strcmp(sharc, "0"));
+		/* Under DLSS-RR, ReSTIR GI + Glossy create double temporal accumulation and cost
+		 * +0.7-1.4 ms/frame on RTX 4090. Default both OFF when DLSS-RR is active (pure
+		 * 1-spp STBN + SHaRC straight into DLSS-RR via lt2_pt_wf_compose_rr.comp), while
+		 * keeping them ON for non-RR local denoising and explicit HALO_PT_RESTIR_*=1 overrides. */
+		pt.restir_gi_explicit = restir_gi && *restir_gi ? 1 : 0;
+		pt.restir_spec_explicit = restir_spec && *restir_spec ? 1 : 0;
 		pt.restir_gi_on = pt.wavefront && !(restir_gi && !strcmp(restir_gi, "0"));
 		pt.restir_spec_on = pt.wavefront && !(restir_spec && !strcmp(restir_spec, "0"));
 		new_light_cdf = !(light_cdf && !strcmp(light_cdf, "0"));
@@ -2978,14 +2985,14 @@ void xgpu_vulkan_lt2_prepare(void)
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_combine.comp");
+			if (pt.fused_resolve_on)
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_compose_rr.comp");
 			if (pt.restir_gi_on || pt.restir_spec_on)
 			{
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_reuse.comp");
 				if (pt.fused_resolve_on)
 					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_resolve_rr.comp");
 			}
-			else if (pt.fused_resolve_on)
-				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_compose_rr.comp");
 			if (pt.sharc_on)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_sharc_resolve.comp");
 		}
@@ -3473,7 +3480,7 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	}
 	/* Trace and shade seed CURR in place. Combine reads only its own pixel
 	before replacing that seed. PREV stays read-only until the frame ends. */
-	if (pt.restir_gi_on)
+	if (pt.restir_gi_on && (!rr || pt.restir_gi_explicit))
 	{
 		int gi_ok = 1;
 
@@ -3496,7 +3503,7 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 		else
 			pt.gi_valid = 0;
 	}
-	if (pt.restir_spec_on)
+	if (pt.restir_spec_on && (!rr || pt.restir_spec_explicit))
 	{
 		int spec_ok = 1;
 
