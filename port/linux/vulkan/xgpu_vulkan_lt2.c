@@ -475,7 +475,9 @@ int xgpu_vulkan_pt_on(void)
 			const char *fused_resolve = getenv("HALO_PT_FUSED_RESOLVE");
 			const char *fused_di = getenv("HALO_PT_FUSED_DI");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
-			pt.fused_di_on = pt.wavefront && pt.unified_di_on && !(fused_di && !strcmp(fused_di, "0"));
+			/* Keep fused DI opt-in (HALO_PT_FUSED_DI=1): RTX 4090 A/B showed split di_unified +
+			 * di_shade_unified beats fused DI by 0.19-0.56 ms due to Ada VGPR occupancy. */
+			pt.fused_di_on = pt.wavefront && pt.unified_di_on && fused_di && !strcmp(fused_di, "1");
 		}
 		if (!pt.ray_sort_on)
 		{
