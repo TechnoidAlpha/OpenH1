@@ -152,7 +152,7 @@ vec3 glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2
     return total;
 }
 
-void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float glass_alpha, uvec2 light_range, float met)
+void glass_store_pixel_with(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float border_fade, vec3 direct_light, float met)
 {
     vec3 to_p = p - pass.camera[0].xyz;
     float glass_dist = length(to_p);
@@ -162,11 +162,9 @@ void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float glass_a
     // Fade grazing edge reflections cleanly and attenuate 1px frame-border depth discontinuities
     // where glass panes meet opaque window frames.
     float edge_fade = smoothstep(0.02, 0.08, abs(dot(n, v)));
-    float border_fade = glass_border_fade(pixel, glass_dist);
     float fade = edge_fade * border_fade;
     float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
     float pane_f = 2.0 * schlick / (1.0 + schlick);
-    vec3 direct_light = fade > 0.0 ? glass_direct_lights(p, n, -v, glass_alpha, light_range) : vec3(0.0);
     // (block w nonzero, glass's own reflection (shader_transparent_glass): composite the glass's Fresnel-weighted
     // mirror reflection directly onto screen (LT2_GLASS_OWN_SCREEN) in place, eliminating the separate full-res
     // lt2_reflect_glass_add.comp pass and all empty-pixel writes to LT2_REFLECT_GLASS_LIGHT; own.block.w - 1 is
@@ -207,6 +205,19 @@ void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float glass_a
         px_rad = lt2_reflect_scaled(px_rad, lt2_reflect_scale_default(), 1.0);
     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], pixel, vec4(max(px_rad, vec3(0.0)),
         own.block.z != 0 ? 0.5 + 0.5 * met : met));
+}
+
+void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float glass_alpha, uvec2 light_range, float met)
+{
+    vec3 to_p = p - pass.camera[0].xyz;
+    float glass_dist = length(to_p);
+    vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
+    vec3 m = l - v;
+    vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
+    float edge_fade = smoothstep(0.02, 0.08, abs(dot(n, v)));
+    float border_fade = glass_border_fade(pixel, glass_dist);
+    vec3 direct_light = (edge_fade * border_fade) > 0.0 ? glass_direct_lights(p, n, -v, glass_alpha, light_range) : vec3(0.0);
+    glass_store_pixel_with(pixel, p, l, radiance, border_fade, direct_light, met);
 }
 
 vec3 glass_trace_ray(vec3 p, vec3 l, int side, float block_alpha, out float met)
@@ -280,6 +291,8 @@ void main()
 
     // Average p and l across all valid glass pixels in the side x side block (like lt2_reflect_water.comp)
     // and publish to workgroup LDS before barrier() so every thread reaches barrier() uniformly.
+    // Cache the 4 layer texels in registers for side == 2 so active blocks never double-fetch glass.layer.
+    uvec4 blk_w[4] = uvec4[4](uvec4(0u), uvec4(0u), uvec4(0u), uvec4(0u));
     vec3 point = vec3(0.0), along = vec3(0.0);
     float count = 0.0;
     bool dirty_layer = false;
@@ -290,6 +303,8 @@ void main()
             for (int x = first.x; x < last.x; ++x)
             {
                 uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                if (side == 2)
+                    blk_w[((y - first.y) << 1) | (x - first.x)] = w;
                 if (w.x == 0u && w.y == 0u && w.z == 0u)
                 {
                     if (w.w != 0u)
@@ -448,15 +463,22 @@ void main()
     float met;
     vec3 radiance = glass_trace_ray(rep_p, trace_l, side, trace_alpha, met);
     uvec2 light_range = lt2_lights_at(rep_p);
+    // Compute border fade (against the 1080p G-buffer) and dynamic-light specular glint ONCE per 2x2 block
+    // instead of 4x per block, while keeping per-pixel Fresnel, edge fade, and exact screen compositing.
+    vec3 rep_m = trace_l - v_rep;
+    vec3 rep_n = dot(rep_m, rep_m) > 1.0e-8 ? normalize(rep_m) : -v_rep;
+    float block_border_fade = glass_border_fade(first, rep_dist);
+    vec3 block_direct_light = glass_direct_lights(rep_p, rep_n, -v_rep, trace_alpha, light_range);
 
     // Clear all block texels in glass.layer and write the reflection result only to valid glass pixels,
-    // computing each pixel's own exact Fresnel, direct dynamic light, and border fade from its own normal (zero bleed onto non-glass).
+    // computing each pixel's own exact Fresnel and edge fade from its own normal (zero bleed onto non-glass).
     for (int y = first.y; y < last.y; ++y)
     {
         for (int x = first.x; x < last.x; ++x)
         {
             ivec2 px = ivec2(x, y);
-            uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
+            uvec4 w = side == 2 ? blk_w[((y - first.y) << 1) | (x - first.x)]
+                                : texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
             if (own.block.y != 0 && (w.x != 0u || w.y != 0u || w.z != 0u || w.w != 0u))
                 imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
             if (w.x == 0u && w.y == 0u && w.z == 0u)
@@ -479,7 +501,7 @@ void main()
                 if (dot(mix_px, mix_px) > 1.0e-8)
                     l_px = normalize(mix_px);
             }
-            glass_store_pixel(px, p_px, l_px, radiance, trace_alpha, light_range, met);
+            glass_store_pixel_with(px, p_px, l_px, radiance, block_border_fade, block_direct_light, met);
         }
     }
 }

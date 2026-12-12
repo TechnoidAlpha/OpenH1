@@ -85,7 +85,7 @@ void main()
     vec2 uv = (rect_min + ((vec2(dst_px) + 0.5) / vec2(own.dst_size.xy)) * rect_size) * inv_tex;
     vec2 uv_min = (rect_min + 0.5) * inv_tex;
     vec2 uv_max = (vec2(own.src_rect.zw) - 0.5) * inv_tex;
-    vec2 d = inv_tex;
+    vec2 d = inv_tex * max(rect_size / (2.0 * vec2(own.dst_size.xy)), vec2(1.0));
 
     bool first_mip = (own.params.x != 0u);
 

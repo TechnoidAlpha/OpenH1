@@ -106,11 +106,13 @@ void wf_probe(ivec2 pixel, uint row, uvec4 value)
 #define WF_LAMP_GRID_C0_X       32u
 #define WF_LAMP_GRID_C0_Y       32u
 #define WF_LAMP_GRID_C0_Z       16u
+#define WF_LAMP_GRID_C0_CELLS   (WF_LAMP_GRID_C0_X * WF_LAMP_GRID_C0_Y * WF_LAMP_GRID_C0_Z)
 #define WF_LAMP_GRID_C0_CELL    2.5
 #define WF_LAMP_GRID_C0_INV     (1.0 / 2.5)
 #define WF_LAMP_GRID_C0_BASE_LEGACY (WF_LAMP_GRID_HEADER + WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z * WF_LAMP_GRID_NEAR)
 #define WF_LAMP_GRID_C0_BASE    (WF_LAMP_GRID_HEADER + WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z * WF_LAMP_GRID_STRIDE)
 #define WF_LAMP_GRID_VOSE_FLAG  0x80000000u
+#define WF_LAMP_GRID_C0_SLOT_FLAG 0x40000000u
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
 #ifndef LT2_INPUT_CARDS
@@ -1638,8 +1640,10 @@ bool wf_grid_near_list(vec3 p, uint count, out uint at)
     uint want_count = vose ? (count | WF_LAMP_GRID_VOSE_FLAG) : count;
     uint stride = vose ? WF_LAMP_GRID_STRIDE : WF_LAMP_GRID_NEAR;
     uint c0_base = vose ? WF_LAMP_GRID_C0_BASE : WF_LAMP_GRID_C0_BASE_LEGACY;
-    if (lt2_buffers[WF_BUF_LAMP_GRID].words[15u] == want_count)
+    uint w15 = lt2_buffers[WF_BUF_LAMP_GRID].words[15u];
+    if ((w15 & ~WF_LAMP_GRID_C0_SLOT_FLAG) == want_count)
     {
+        uint c0_slot = (w15 & WF_LAMP_GRID_C0_SLOT_FLAG) != 0u ? 1u : 0u;
         vec3 c0_min = uintBitsToFloat(uvec3(
             lt2_buffers[WF_BUF_LAMP_GRID].words[12u],
             lt2_buffers[WF_BUF_LAMP_GRID].words[13u],
@@ -1650,7 +1654,7 @@ bool wf_grid_near_list(vec3 p, uint count, out uint at)
         {
             uint cell0 = uint(c0.x) + uint(c0.y) * WF_LAMP_GRID_C0_X +
                 uint(c0.z) * (WF_LAMP_GRID_C0_X * WF_LAMP_GRID_C0_Y);
-            uint at0 = c0_base + cell0 * stride;
+            uint at0 = c0_base + (c0_slot * WF_LAMP_GRID_C0_CELLS + cell0) * stride;
             bool valid0 = vose
                 ? ((lt2_buffers[WF_BUF_LAMP_GRID].words[at0] & 0xFFFFu) != 0xFFFFu)
                 : ((lt2_buffers[WF_BUF_LAMP_GRID].words[at0 + WF_LAMP_GRID_NEAR - 1u] >> 16u) == 65535u);

@@ -630,11 +630,12 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     bool is_vose = false;
     uint near_at = 0u, near_len = 0u;
     uint c0_word = lt2_buffers[GRID_BUF].words[15u];
-    if ((c0_word & 0x7FFFFFFFu) == count)
+    if ((c0_word & 0x3FFFFFFFu) == count)
     {
         bool c0_vose = (c0_word & VOSE_FLAG) != 0u;
+        uint c0_slot = (c0_word & 0x40000000u) != 0u ? 1u : 0u;
         uint stride0 = c0_vose ? 64u : 32u;
-        uint base0 = c0_vose ? C0_BASE_VOSE : C0_BASE_LEGACY;
+        uint base0 = (c0_vose ? C0_BASE_VOSE : C0_BASE_LEGACY) + c0_slot * (32u * 32u * 16u * stride0);
         vec3 c0_min = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[12u], lt2_buffers[GRID_BUF].words[13u],
             lt2_buffers[GRID_BUF].words[14u]));
         ivec3 c0 = ivec3(floor((p - c0_min) * (1.0 / 2.5)));

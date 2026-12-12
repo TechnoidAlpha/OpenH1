@@ -496,6 +496,13 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		uint32_t h = (uint32_t)(rect[3] - rect[1]);
 		int ready = (w >= 4u && h >= 4u);
 
+		/* At 4K output (>= 3200x1800), start mip 0 at quarter-res (960x540) to match
+		 * 1080p's bloom footprint and cut the 13-tap 4K downsample + upsample by 4x. */
+		if (w >= 3200u && h >= 1800u)
+		{
+			w = (w + 1u) / 2u;
+			h = (h + 1u) / 2u;
+		}
 		for (k = 0; k < PT_BLOOM_MIPS && ready; k++)
 		{
 			w = w > 1u ? (w + 1u) / 2u : 1u;
