@@ -8879,11 +8879,16 @@ void xgpu_vulkan_pipelines_waited(int waited)
 	pipelines_waited = waited;
 }
 
+int xgpu_vulkan_pipelines_must_wait(void)
+{
+	return pipelines_waited || pipeline_frames_fixed();
+}
+
 VkPipeline xgpu_vulkan_pipeline_ready(const struct xgpu_vulkan_pipeline_description *description)
 {
 	struct pipeline_entry *entry;
 
-	if (pipelines_waited || pipeline_frames_fixed())
+	if (xgpu_vulkan_pipelines_must_wait())
 		return xgpu_vulkan_pipeline(description);
 	entry = pipeline_find_apart(description, 1);
 
