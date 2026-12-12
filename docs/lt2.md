@@ -41,12 +41,46 @@ surface's diffuse and glossy response to each candidate. At a reflecting model, 
 direction in an artist-blurred cube map. PT measures the angular blur of that cube and uses it for the model's
 GGX roughness at camera and bounce hits. The model's multipurpose reflection mask and the tag's perpendicular
 and parallel reflection colors determine its normal and grazing reflectance. PT and the specular albedo supplied
-to Ray Reconstruction use both endpoints. An explicit roughness override takes precedence.
+to Ray Reconstruction use both endpoints. On curated metal models the multipurpose blue channel
+interpolates from painted dielectric (F0 of 0.04) to exposed metal. Camera and secondary hits
+use the same conversion, including the original cubemap tint.
 
 For an environment shader with a curated metal reflectance (F0 of at least 0.2), the table value
 describes exposed metal. The engine's texture and bump masks determine how much of it reflects at
 each texel. The path tracer applies that coverage at both normal and grazing incidence, including
 secondary hits. Ray Reconstruction receives the same masked material as the camera ray.
+
+In the one-bounce wavefront tracer, unified direct lighting saves the selected light's
+target density in 14 spare bits of the reservoir. A neighbor can read the original
+density even when the two pixels have different materials. It still evaluates the light
+at the receiving surface. The fallback direct lighting kernels leave those bits clear.
+
+Bounce rays run in horizontal stripes. Structure and model hits grow from opposite
+ends of one array, since a closest hit belongs to only one queue. The buffers reserve
+68 bytes per ray (72 with global sorting) plus four bytes per pixel. The automatic
+stripe fits the maximum ray count for every pixel into the smaller of 256 MiB and
+one twelfth of device-local memory. The 24-bit ray offset and the device's storage
+buffer range also limit an explicit `HALO_PT_WAVEFRONT_STRIPE`.
+
+Trace and shade put initial diffuse and glossy samples in the current frame's
+reservoirs. Combine reads each pixel's samples before replacing them with temporal
+results. The previous frame stays read-only. This saves two position and two radiance
+images, or 48 bytes per pixel. Once all stripes finish, spatial reuse streams neighbors
+through pairwise MIS. Spatial winners affect only the displayed frame, so copies of
+one path cannot spread recursively through history.
+
+The surface record already stores roughness. Glossy history uses the spare byte to
+refine the source shading normal. Keep the decoded normal at full precision through
+the GGX evaluation. Rounding to half precision can move the peak of a narrow lobe.
+Ray Reconstruction gets the weighted mean disparity of the reflection candidates
+converted back to distance, independent of the random choice for visibility.
+
+With Ray Reconstruction, a one-sample pixel eligible for both diffuse and glossy reuse
+alternates lobes on a checkerboard. A fresh glossy sample replaces history. On the
+diffuse frame, a reprojected reflection can fill the gap if its lobe still overlaps.
+It needs a visibility test and expires before the next frame, even if motion keeps
+reprojecting to the same checkerboard phase. Other single-sample paths scale the
+glossy history length with the probability of drawing a glossy ray.
 
 The diffuse lighting per unit albedo and the already-weighted specular radiance occupy separate halves of the light
 image. The final material pass applies albedo, adds specular radiance and surface emission, and applies the game's
@@ -141,6 +175,22 @@ specular separately in scene-linear RGB before composition (1,024 samples per pi
 the raw float fields, their tile-level batch error, a three-way image and the playable image's RGB error in display space. A discrepancy that survives increasing the reference's
 sampling budget points to the scene inputs, material conversion or transport model. A discrepancy confined to
 the playable image points to sampling or reconstruction. Use a separate live run for frame-time percentiles.
+
+For sparkle, compare the same warmed-up PNGs from two replay runs. Use one folder per build.
+For a fixed camera, request consecutive `hold` shots. For moving frames, use `rt_frames` with
+`every=1`. Choose a crop that stays on the same surface. The four crop values are left, top,
+right and bottom in output pixels.
+
+```sh
+python tools/pt_stability.py --crop 950 850 2600 1450 before after
+python tools/pt_stability.py --lag 3 --crop 950 850 2600 1450 before after
+```
+
+The first command measures changes from each pixel's median over the hold, including drift
+as lighting converges. The second counts peaks above both neighboring frames at the given lag.
+The tool reports brightness and deviations in 8-bit luma codes, and threshold crossings per
+million pixel observations. Check the mean for changes in exposure. Moving edges and actual
+flashes of light can also cross these thresholds.
 
 To compare secondary light sampling in one executable, pass `--compare-secondary off guided --spp auto`.
 Use `--compare-secondary budget guided --secondary-candidates 4` to isolate the effect of guidance at

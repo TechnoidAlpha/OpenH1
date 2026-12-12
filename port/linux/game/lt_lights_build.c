@@ -430,12 +430,30 @@ static long lt_copy_parent(struct lt_input_light const *lights, long game_count,
 }
 
 /* the lights' records and the suns', every float finite: the count */
-int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,
-	struct xgpu_stream_lt_light *records, int maximum)
+int lt_lights_build_cached(struct lt_inputs const *in, struct lt_input_light const *lights,
+	struct xgpu_stream_lt_light *records, int maximum, struct lt_falloff_cache *cache)
 {
 	long index, game_count = in->game_count, count = in->light_count;
 	int written = 0, flashlights = 0;
-	float reach_energy = lt_reach_energy(in) / lt_window_energy();
+	float reach_energy = 0.0f;
+
+	/* The Xbox attenuation texture usually lasts the whole map. Only
+	reintegrate its 31 spans when the sampled curve actually changes. */
+	if (in->has_falloff)
+	{
+		if (cache && cache->valid && !memcmp(cache->falloff, in->falloff, sizeof(in->falloff)))
+			reach_energy = cache->energy;
+		else
+		{
+			reach_energy = lt_reach_energy(in) / lt_window_energy();
+			if (cache)
+			{
+				memcpy(cache->falloff, in->falloff, sizeof(in->falloff));
+				cache->energy = reach_energy;
+				cache->valid = 1;
+			}
+		}
+	}
 
 	for (index = 0; index < count && written < maximum; index++)
 	{
@@ -763,6 +781,12 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		}
 	}
 	return written;
+}
+
+int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,
+	struct xgpu_stream_lt_light *records, int maximum)
+{
+	return lt_lights_build_cached(in, lights, records, maximum, NULL);
 }
 
 /* ---------- the object lamps */

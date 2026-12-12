@@ -40,7 +40,7 @@ void main()
     float hit_t;
     vec2 bary;
     vec3 through_f;
-    wf_hit_bsp_read(task, ray_idx, hit_t, prim, bary, through_f, instance);
+    wf_hit_read(task, ray_idx, hit_t, prim, bary, through_f, instance);
     if (ray_idx >= own.wf.z)
         return;
     f16vec3 through_h = wf_to_f16_rad(through_f);
@@ -50,6 +50,7 @@ void main()
     uint packed_flags, h;
     wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight_f, cone);
     f16vec3 weight_h = wf_to_f16_rad(weight_f);
+    bool spec_capture = wf_spec_capture(packed_flags, cone.y);
     bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
     bool delta = specular_path && (packed_flags & WF_RAY_FLAG_DELTA) != 0u;
     wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
@@ -118,7 +119,8 @@ void main()
     v.instance = instance;
     v.cone = vec2(wide, 0.0);
     v.triangle = prim;
-    lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask, v.f0, v.f90);
+    lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask,
+        m.environment_mask.r < 0.0 ? m.mask : -1.0, v.f0, v.f90);
     v.roughness = pt_roughness(material, m.roughness, false);
     if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
     {
@@ -139,12 +141,14 @@ void main()
             vec3 cached_rad;
             if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
             {
-                wf_result_add(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad);
+                wf_cached_result(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad,
+                    spec_capture, packed_flags, weight_f);
                 return;
             }
         }
     }
     if ((own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
         pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, task, 0x564f5445u)).yz;
-    wf_shade_secondary_vertex(v, m.emission, vec3(weight_h), vec3(through_h), ray_idx, packed_flags, h, delta, sharc_eligible, hit_t);
+    wf_shade_secondary_vertex(v, m.emission, vec3(weight_h), vec3(through_h),
+        ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t);
 }

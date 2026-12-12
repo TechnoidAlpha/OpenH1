@@ -281,7 +281,7 @@ void main()
         h_fade = h_fade * h_fade * (3.0 - 2.0 * h_fade) * lo_fade;
         float d_fade = 1.0 - smoothstep(0.12, 1.85, hdist);
         float slope_fade = smoothstep(0.35, 0.72, n_geom.z);
-        float dist_fade = smoothstep(48.0, 20.0, t_surf);
+        float dist_fade = (1.0 - smoothstep(20.0, 48.0, t_surf));
         float wetness = pow(clamp(h_fade * d_fade, 0.0, 1.0), 1.35) * slope_fade * dist_fade * px_fade;
         if (wetness < 0.01)
             return;
@@ -299,9 +299,9 @@ void main()
         vec3 col = pow(max(scr.rgb, vec3(0.0)), vec3(2.2));
         int pm = own.flags.x;
         if (pm == 2)
-            col = pt_unshoulder(col);
+            col = pt_unshoulder(col, true);
         else if (pm == 1)
-            col = pt_unshoulder(min(col, vec3(0.979)));
+            col = pt_unshoulder(min(col, vec3(0.979)), false);
 
         // Attenuate wet-sand sky reflection & swash glint by local surface illumination so wet sand
         // inside character/cliff shadows never glows bright blue-grey brighter than adjacent water.
@@ -533,9 +533,9 @@ void main()
     vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
     int pt_mode = own.flags.x;
     if (pt_mode == 2)
-        behind = pt_unshoulder(behind);
+        behind = pt_unshoulder(behind, true);
     else if (pt_mode == 1)
-        behind = pt_unshoulder(min(behind, vec3(0.979)));
+        behind = pt_unshoulder(min(behind, vec3(0.979)), false);
 
     // Record local seabed illumination before wet-sand darkening & absorption for shadow guards.
     float seabed_lum = lt2_luminance(behind);
@@ -552,7 +552,7 @@ void main()
             n_seabed = n_sh_w;
     }
     float shore_slope = deep_open ? 0.0 : smoothstep(0.35, 0.72, n_geom_w.z);
-    float shore_dist = smoothstep(48.0, 20.0, t_water);
+    float shore_dist = (1.0 - smoothstep(20.0, 48.0, t_water));
     float wet_submerged = shore_slope * shore_dist * mix(0.55, 0.30, smoothstep(0.06, 0.80, vert_depth)) * wet_w;
     behind = mix(behind, behind * vec3(0.74, 0.70, 0.65), wet_submerged);
 
@@ -640,7 +640,7 @@ void main()
                 float dt = max(pass.time.y, 1.0 / 240.0);
                 float move_speed = pass.size.w == 0 ? length(eye.xy - pass.previous[0].xy) / dt : 0.0;
                 float activity = clamp(0.32 + 0.60 * smoothstep(0.08, 1.4, move_speed), 0.32, 1.05);
-                float env_r = smoothstep(0.06, 0.28, pr) * exp(-pr * 1.25) * smoothstep(1.35, 0.50, player_dz);
+                float env_r = smoothstep(0.06, 0.28, pr) * exp(-pr * 1.25) * (1.0 - smoothstep(0.50, 1.35, player_dz));
                 float w1 = sin(pr * 13.0 - pass.time.x * 8.5);
                 float w2 = sin(pr * 21.0 - pass.time.x * 12.5 + 1.3) * 0.40;
                 float grad_mask = mix(0.20, 1.0, player_trail_mask);
@@ -767,7 +767,7 @@ void main()
         // Smooth focus ramp: waves need a sliver of depth to focus rays, then scatter softens at depth.
         float depth_env = smoothstep(0.02, 0.25, vert_depth) * exp(-vert_depth * 0.45);
         // Fade caustics gently at distance to avoid sub-pixel aliasing and distant RT rays.
-        float dist_fade = smoothstep(34.0, 12.0, t_water);
+        float dist_fade = (1.0 - smoothstep(12.0, 34.0, t_water));
         float env = ndotl * depth_env * dist_fade * caustic_lum_guard;
 
         if (env > 0.02)
@@ -818,7 +818,7 @@ void main()
         if (wrange.y > 0u)
         {
             float depth_env_w = smoothstep(0.02, 0.20, vert_depth) * exp(-0.65 * vert_depth);
-            float dist_fade_w = smoothstep(24.0, 8.0, t_water);
+            float dist_fade_w = (1.0 - smoothstep(8.0, 24.0, t_water));
             float env_w = depth_env_w * dist_fade_w;
             if (env_w > 0.02)
             {

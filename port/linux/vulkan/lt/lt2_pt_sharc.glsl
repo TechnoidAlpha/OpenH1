@@ -121,7 +121,7 @@ uint sharc_pack_bn(float b, uint frame_age, uint history_n)
 
 void sharc_add_sample(uint at, vec3 rad)
 {
-    if (lt2_buffers[SHARC_BUF].words[at + 5u] >= SHARC_MAX_ACCUM_SAMPLES)
+    if (atomicOr(lt2_buffers[SHARC_BUF].words[at + 5u], 0u) >= SHARC_MAX_ACCUM_SAMPLES)
         return;
     uvec3 q = uvec3(round(rad * SHARC_SCALE));
     if (q.r != 0u)
@@ -133,7 +133,18 @@ void sharc_add_sample(uint at, vec3 rad)
     atomicAdd(lt2_buffers[SHARC_BUF].words[at + 5u], 1u);
 }
 
-// Pure read-only cache lookup (zero atomics). Returns true with resolved linear radiance when the
+// Shading overlaps bucket insertion. Only those passes need atomic key
+// reads. Resolved radiance and history are immutable until the resolve pass.
+uint sharc_load_key(uint word)
+{
+#ifdef WF_HAVE_SUBGROUP_SHARC
+    return atomicOr(lt2_buffers[SHARC_BUF].words[word], 0u);
+#else
+    return lt2_buffers[SHARC_BUF].words[word];
+#endif
+}
+
+// Returns true with resolved linear radiance when the
 // matching cell has accumulated at least min_samples samples in prior resolved frames.
 bool sharc_query_lod_min(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min_samples, out vec3 radiance)
 {
@@ -146,9 +157,9 @@ bool sharc_query_lod_min(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min
     {
         uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
         uint at = bucket * SHARC_WORDS_PER_BUCKET;
-        if (lt2_buffers[SHARC_BUF].words[at + 0u] != key.x)
+        if (sharc_load_key(at + 0u) != key.x)
             continue;
-        if (lt2_buffers[SHARC_BUF].words[at + 1u] != key.y)
+        if (sharc_load_key(at + 1u) != key.y)
             continue;
         uint resolved_bn = lt2_buffers[SHARC_BUF].words[at + 7u];
         uint history_n = (resolved_bn >> 24u) & 0xFFu;
@@ -194,7 +205,7 @@ void sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
     {
         uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
         uint at = bucket * SHARC_WORDS_PER_BUCKET;
-        uint k0 = lt2_buffers[SHARC_BUF].words[at + 0u];
+        uint k0 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 0u], 0u);
         if (k0 == 0u)
         {
             if (first_empty == SHARC_PROBE_LIMIT)
@@ -203,7 +214,7 @@ void sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
         }
         if (k0 == key.x)
         {
-            uint k1 = lt2_buffers[SHARC_BUF].words[at + 1u];
+            uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 1u], 0u);
             if (k1 == key.y)
             {
                 sharc_add_sample(at, rad);

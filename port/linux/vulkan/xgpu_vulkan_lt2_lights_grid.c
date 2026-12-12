@@ -460,6 +460,7 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 	float low[3], high[3], d2, r = lt2_reach(t), profile, window, x2;
 	int shape = (int)t[2][3];
 	float floor2 = t[3][0] * t[3][0];
+	uint32_t flags;
 
 	low[0] = (float)c[0] * LT2_CELL - LT2_CELL_MARGIN;
 	high[0] = (float)(c[0] + 1) * LT2_CELL + LT2_CELL_MARGIN;
@@ -514,7 +515,6 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 		if ((shape == LT2_SHAPE_SPOT && !(t[3][2] > 0.0f && t[3][1] != 0.0f)) || shape == LT2_SHAPE_PANEL)
 		{
 			float cosine = shape == LT2_SHAPE_SPOT && t[1][3] > 0.0f ? t[1][3] : 0.0f;
-			uint32_t flags;
 
 			memcpy(&flags, &t[4][3], sizeof(flags));
 			if (!lt2_sphere_cone(middle, cell_radius + t[3][0], t[0], t[2], cosine) &&
@@ -531,7 +531,8 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 	x2 = t[0][3] > 0.0f ? d2 / (t[0][3] * t[0][3]) : 0.0f;
 	window = 1.0f - x2 * x2;
 	window = window > 0.0f ? window * window : 0.0f;
-	*strength = (0.2126f * t[1][0] + 0.7152f * t[1][1] + 0.0722f * t[1][2]) * profile * window;
+	memcpy(&flags, &t[4][3], sizeof(flags));
+	*strength = lt2_grid_luminance(t[1], flags) * profile * window;
 	/* (a light of no light at the cell's nearest point still listed: its
 	window at the box is 0 only at its range's edge) */
 	if (!(*strength > 0.0f))
@@ -965,7 +966,7 @@ static void lt2_cells_make(struct lt2_lights *lights, const int box[2][3], const
 			f->r2 = r * r;
 			f->floor2 = floor2 < 0.01f ? 0.01f : floor2;
 			f->inv_range2 = t[0][3] > 0.0f ? 1.0f / (t[0][3] * t[0][3]) : 0.0f;
-			f->lum = 0.2126f * t[1][0] + 0.7152f * t[1][1] + 0.0722f * t[1][2];
+			f->lum = lt2_grid_luminance(t[1], flags);
 			f->box_x0 = s->box[0][0];
 			f->box_x1 = s->box[1][0];
 			f->box_y0 = s->box[0][1];

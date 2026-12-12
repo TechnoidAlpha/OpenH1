@@ -165,6 +165,18 @@ enum
 	                                it; a vehicle's legs are its owner's too); its rays end at its middle */
 };
 
+/* Sampling priority includes lt2_light_unshadowed's gain. Keep the stored
+power unchanged so shading applies the gain exactly once. */
+#include "lt/lt2_light_gain.h"
+static inline float lt2_grid_luminance(const float rgb[4], uint32_t flags)
+{
+	float gain = (flags & LT2_LIGHT_FLASHLIGHT) ? LT2_FLASHLIGHT_GAIN :
+		(flags & LT2_LIGHT_HEADLIGHT) ? LT2_HEADLIGHT_GAIN :
+		(flags & LT2_LIGHT_GLOWING) && !(flags & LT2_LIGHT_PROJECTILE) ? LT2_GLOWING_GAIN : 1.0f;
+
+	return (0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2]) * gain;
+}
+
 /* an object's self-illuminated triangle this frame (the light list's
 XGPU_LT_LIGHT_OBJECT_EMITTER records, xgpu_vulkan_lt_object_lamps): its
 corners (wound to glow toward their normal), its radiance (linear, lt2's

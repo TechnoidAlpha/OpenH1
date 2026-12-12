@@ -2909,13 +2909,16 @@ rgb (c) and alpha (a) inputs as register.mapping (a: its alpha), > the
 registers written (AB, CD, sum), then the final combiner's A to G */
 static void lt_light_report(const struct xgpu_pixel_program *pixel, uint64_t hash)
 {
-	char words[640];
+	char words[640] = { 0 };
 	const char *why = NULL;
 	int stage_light, affine = xgpu_spirv_pixel_light(pixel, &stage_light, &why), length = 0;
 	unsigned long stage;
 	int portion, input;
 
-	if (affine > 0 && !getenv("HALO_LT_GRID_LOG"))
+	/* A GRID_LIT effect that never reads v0 gets the grid multiplied
+	into the final colour. Only a negative result signals a failed
+	affinity check and supplies a reason. */
+	if (affine >= 0 && !getenv("HALO_LT_GRID_LOG"))
 		return;
 	for (stage = 0; stage < pixel->combiner_count && stage < 8 && length < (int)sizeof(words) - 64; stage++)
 	{
@@ -2942,7 +2945,8 @@ static void lt_light_report(const struct xgpu_pixel_program *pixel, uint64_t has
 		snprintf(words + length, sizeof(words) - (size_t)length, "]");
 	host_logf(HOST_LOG_WARN, "vulkan: light grid: vertex program %08x%08x's light input %s%s (lightmap stage %d, "
 		"hdr %x): %s", (unsigned)(hash >> 32), (unsigned)hash, affine > 0 ? "lit, affine" :
-		"NOT AFFINE, drawn with the grid's light substituted: ", affine > 0 ? "" : why, stage_light,
+		affine == 0 ? "unused, grid applied to output" : "NOT AFFINE, drawn with the grid's light substituted: ",
+		why ? why : "", stage_light,
 		(unsigned)pixel->hdr, words);
 }
 

@@ -38,7 +38,7 @@ vec3 bloom_prefilter(vec3 encoded)
     {
         if (peak <= 0.975)
         {
-            lin = pt_unshoulder(lin);
+            lin = pt_unshoulder(lin, false);
         }
         else
         {

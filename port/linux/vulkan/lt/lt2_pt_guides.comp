@@ -12,55 +12,7 @@ const float sky_distance = 65504.0;
 #ifndef LT2_INPUT_CARDS
 #define LT2_INPUT_CARDS 0x800u
 #endif
-#define PT_GUIDES_HIT_EVALS (4096u * 4u + 4096u * 16u)
-#define PT_GUIDES_EVAL_CLASS_MODEL 2u
-
-float pt_guides_roughness(uint material, float roughness, bool authored)
-{
-    bool is_model = false;
-    bool has_refl = false;
-    float cube_r = 0.0;
-    if (material < LT2_MATERIALS_MOST)
-    {
-        uint at = PT_GUIDES_HIT_EVALS + material * 32u;
-        if ((table.words[at + 1u] & 15u) == PT_GUIDES_EVAL_CLASS_MODEL)
-        {
-            is_model = true;
-            has_refl = max(uintBitsToFloat(table.words[at + 24u]), uintBitsToFloat(table.words[at + 25u])) > 0.0;
-            uint cube = table.words[at + 8u];
-            if (cube > 0u && cube < HIT_TEXTURES)
-                cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
-        }
-    }
-    float curated = lt2_material_value(material, LT2_MATERIAL_ROUGHNESS, -1.0);
-    if (authored)
-    {
-        float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
-        float r_orm = min(roughness * 2.0, 1.0);
-        roughness = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
-        if (curated >= 0.0)
-            return clamp(curated + (roughness - 0.42) * 0.45, max(curated * 0.72, 0.06), 0.95);
-        return clamp(roughness, 0.0, 1.0);
-    }
-    if (is_model && roughness > 0.002 && roughness < 0.998)
-    {
-        if (curated >= 0.0)
-        {
-            if (has_refl)
-            {
-                float delta = roughness - 0.28;
-                float scale = mix(1.0, 0.45, smoothstep(0.45, 0.80, curated));
-                return clamp(curated + delta * scale, max(curated * 0.78, 0.08), 0.92);
-            }
-            float delta = roughness - 0.76;
-            return clamp(curated + delta, max(curated * 0.82, 0.08), 0.96);
-        }
-        return clamp(roughness, 0.0, 1.0);
-    }
-    if (roughness == 0.0 && cube_r > 0.0)
-        roughness = cube_r;
-    return clamp(curated >= 0.0 ? curated : roughness, 0.0, 1.0);
-}
+#include "lt2_pt_material.glsl"
 
 bool lighting_texel(ivec2 p, uvec4 surface, uvec4 guide, vec3 point, vec3 face, out ivec2 chosen)
 {
@@ -146,7 +98,7 @@ void main()
         ivec2 q;
         bool same = lighting_texel(p, words, guide, ray * uintBitsToFloat(words.z), geometric, q);
         uint material = (guide.z & 0x8000u) != 0u ? (guide.z & 0x3fffu) - 1u : 0xffffffffu;
-        float roughness = pt_guides_roughness(material, float((guide.z >> 16) & 255u) / 255.0,
+        float roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0,
             (guide.z & 0xc000u) == 0xc000u);
         hit = 0.0;
         if (same)
@@ -158,6 +110,7 @@ void main()
         vec3 f0, f90;
         vec4 spec_tex = lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, p);
         lt2_pt_guide_reflectance(material, guide, spec_tex, f0, f90);
+        pt_cube_tint(material, f0, f90);
         vec3 em = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, p).rgb, vec3(0.0));
         float em_l = max(em.r, max(em.g, em.b));
         vec3 rr_diff = clamp(max(albedo.rgb, em / (1.0 + em)), 0.0, 1.0);

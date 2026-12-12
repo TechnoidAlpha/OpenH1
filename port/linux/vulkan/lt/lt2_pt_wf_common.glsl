@@ -40,18 +40,21 @@
 #define WF_IMG_DI_RES_CURR       (LT2_IMAGE_OWN_DIRECT + 1)
 #define WF_IMG_DI_SURF_PREV      (LT2_IMAGE_OWN_DIRECT + 2)
 #define WF_IMG_DI_SURF_CURR      (LT2_IMAGE_OWN_DIRECT + 3)
-#define WF_IMG_GI_INIT_POS       (LT2_IMAGE_OWN_MOVERS + 0)
-#define WF_IMG_GI_INIT_RAD       (LT2_IMAGE_OWN_MOVERS + 1)
 #define WF_IMG_GI_RES_POS_PREV   (LT2_IMAGE_OWN_MOVERS + 2)
 #define WF_IMG_GI_RES_RAD_PREV   (LT2_IMAGE_OWN_MOVERS + 3)
 #define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)
 #define WF_IMG_GI_RES_RAD_CURR   (LT2_IMAGE_OWN_MOVERS + 5)
-#define WF_IMG_SPEC_INIT_POS     (LT2_IMAGE_OWN_STILL + 2)
-#define WF_IMG_SPEC_INIT_RAD     (LT2_IMAGE_OWN_STILL + 3)
 #define WF_IMG_SPEC_RES_POS_PREV (LT2_IMAGE_OWN_STILL + 4)
 #define WF_IMG_SPEC_RES_RAD_PREV (LT2_IMAGE_OWN_STILL + 5)
 #define WF_IMG_SPEC_RES_POS_CURR (LT2_IMAGE_OWN_STILL + 6)
 #define WF_IMG_SPEC_RES_RAD_CURR (LT2_IMAGE_OWN_STILL + 7)
+
+// Trace and shade seed the current reservoir in place. Combine reads only its own
+// seed before replacing it. Spatial reuse runs after all stripes have finished.
+#define WF_IMG_GI_INIT_POS       WF_IMG_GI_RES_POS_CURR
+#define WF_IMG_GI_INIT_RAD       WF_IMG_GI_RES_RAD_CURR
+#define WF_IMG_SPEC_INIT_POS     WF_IMG_SPEC_RES_POS_CURR
+#define WF_IMG_SPEC_INIT_RAD     WF_IMG_SPEC_RES_RAD_CURR
 
 // ---------- ray packed_flags & pixel-map bits
 #define WF_RAY_FLAG_SPECULAR      (1u << 28u)
@@ -68,8 +71,8 @@
 #define WF_BUF_PIXEL_MAP     (LT2_BUFFER_OWN_DIRECT + 1)
 #define WF_BUF_RAYS          (LT2_BUFFER_OWN_DIRECT + 2)
 #define WF_BUF_LAMP_GRID     (LT2_BUFFER_OWN_MOVERS + 0)
-#define WF_BUF_HITS_BSP      (LT2_BUFFER_OWN_MOVERS + 1)
-#define WF_BUF_HITS_MODEL    (LT2_BUFFER_OWN_REFLECT + 0)
+#define WF_BUF_HITS      (LT2_BUFFER_OWN_MOVERS + 1)
+#define WF_BUF_MODEL_META    (LT2_BUFFER_OWN_REFLECT + 0)
 #define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
 #define WF_BUF_RAY_ORDER     (LT2_BUFFER_OWN_STILL + 2)
 #define WF_BUF_LIGHT_ID_LUT  (LT2_BUFFER_OWN_LIGHTS + 1)
@@ -251,6 +254,56 @@ vec2 wf_random_pair(inout uint h)
     return vec2(x, wf_random(h));
 }
 
+// Per-pixel randomized shifts of the R2 sequence. Integer wrap keeps the
+// fractional bits intact on long runs. Give each proposal its own rotation
+// so that skipping a light cannot change the next emitter's sample.
+vec2 wf_sample_pair(ivec2 pixel, uint dimension)
+{
+    uvec2 shift = pcg4d(uvec4(uvec2(pixel), dimension, 0x52325054u)).xy;
+    uvec2 phase = shift + own.seed.x * uvec2(0xc13fa9a9u, 0x91e10da5u);
+    return vec2(phase >> 8u) * (1.0 / 16777216.0);
+}
+
+float wf_lobe_sample(ivec2 pixel)
+{
+    uint phase = pcg4d(uvec4(uvec2(pixel), 0u, 0x4c4f4245u)).x;
+    return float((phase + own.seed.x * 0x9e3779b9u) >> 8u) * (1.0 / 16777216.0);
+}
+
+// RR accumulates the reconstructed color. Interleave the two reservoirs
+// at 1 spp so a stationary pixel refreshes each lobe every other frame.
+// Non-reservoir paths still use their actual draw probability.
+bool wf_interleave(bool single_sample, bool gi, bool spec)
+{
+    return single_sample && gi && spec && (own.seed.w & WF_FLAG_RR) != 0u;
+}
+
+bool wf_glossy_phase(ivec2 pixel)
+{
+    return ((uint(pixel.x ^ pixel.y) ^ own.seed.x) & 1u) != 0u;
+}
+
+// Both direct-lighting kernels must use the same split and throughput
+// probability. Advance the RNG for multi-path draws before stratifying
+// so that the direction keeps its own random dimensions.
+bool wf_draw_glossy(ivec2 pixel, uint i, uint samples, uint primary_paths, bool gi, bool spec,
+    inout float chance, inout uint rh)
+{
+    if (wf_interleave(samples == 1u, gi, spec))
+    {
+        chance = 0.5;
+        return wf_glossy_phase(pixel);
+    }
+    float lobe = samples == 1u && spec ? wf_lobe_sample(pixel) : wf_random(rh);
+    if (primary_paths > 1u && chance > 0.0 && chance < 1.0)
+    {
+        uint paths = clamp(uint(float(primary_paths) * chance + 0.5), 1u, primary_paths - 1u);
+        chance = float(paths) / float(primary_paths);
+        return i < paths;
+    }
+    return lobe < chance;
+}
+
 void wf_frame(vec3 n, out vec3 t, out vec3 b)
 {
     float s = n.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + n.z), c = n.x * n.y * a;
@@ -296,7 +349,7 @@ vec3 wf_primary_origin(vec3 p, vec3 face, uint owner)
     if (d2 > 1.0e-12)
     {
         vec3 view = to_cam / dist;
-        float grazing = smoothstep(0.08, 0.02, dot(face, view));
+        float grazing = (1.0 - smoothstep(0.02, 0.08, dot(face, view)));
         if (grazing > 0.0)
         {
             // Keep grazing view-direction lift tiny so 90-degree wall/corner seams never
@@ -324,18 +377,22 @@ uint wf_path_mask(uint owner)
 }
 
 // Monotonic 1D/2D VkDispatchIndirectCommand update for 64-wide workgroups.
-void wf_indirect_update(uint base_word, uint total_items)
+void wf_indirect_update(uint base_word, uint first, uint total_items)
 {
-    if (total_items == 0u)
+    if (total_items <= first)
         return;
     uint groups = (total_items + 63u) >> 6u;
     uint gx = min(groups, 65535u);
     uint gy = (groups + 65534u) / 65535u;
-    if (lt2_buffers[WF_BUF_COUNTS].words[base_word + 0u] < gx)
-        atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 0u], gx);
-    if (lt2_buffers[WF_BUF_COUNTS].words[base_word + 1u] < gy)
+    // A whole workgroup reserves [first,total_items). Only publish dimensions
+    // that grew. Reservations may complete out of order, so never poll the
+    // command with non-atomic loads while other workgroups publish it.
+    uint previous = (first + 63u) >> 6u;
+    if (gx > previous)
+        atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word], gx);
+    if (gy > (previous + 65534u) / 65535u)
         atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 1u], gy);
-    if (lt2_buffers[WF_BUF_COUNTS].words[base_word + 2u] == 0u)
+    if (first == 0u)
         atomicMax(lt2_buffers[WF_BUF_COUNTS].words[base_word + 2u], 1u);
 }
 
@@ -472,52 +529,7 @@ bool wf_is_rough_spec_fold(PtVertex v, bool glossy_surface, bool pure_mirror, bo
 }
 
 #ifdef LT2_MATERIAL_GLSL
-float pt_roughness(uint material, float roughness, bool authored)
-{
-    bool is_model = false;
-    bool has_refl = false;
-    float cube_r = 0.0;
-    if (material < LT2_MATERIALS_MOST)
-    {
-        uint at = HIT_EVALS + material * 32u;
-        if ((table.words[at + 1u] & 15u) == EVAL_CLASS_MODEL)
-        {
-            is_model = true;
-            has_refl = max(uintBitsToFloat(table.words[at + 24u]), uintBitsToFloat(table.words[at + 25u])) > 0.0;
-            uint cube = table.words[at + 8u];
-            if (cube > 0u && cube < HIT_TEXTURES)
-                cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
-        }
-    }
-    float curated = lt2_material_value(material, LT2_MATERIAL_ROUGHNESS, -1.0);
-    if (authored)
-    {
-        float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
-        float r_orm = min(roughness * 2.0, 1.0);
-        roughness = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
-        if (curated >= 0.0)
-            return clamp(curated + (roughness - 0.42) * 0.45, max(curated * 0.72, 0.06), 0.95);
-        return clamp(roughness, 0.0, 1.0);
-    }
-    if (is_model && roughness > 0.002 && roughness < 0.998)
-    {
-        if (curated >= 0.0)
-        {
-            if (has_refl)
-            {
-                float delta = roughness - 0.28;
-                float scale = mix(1.0, 0.45, smoothstep(0.45, 0.80, curated));
-                return clamp(curated + delta * scale, max(curated * 0.78, 0.08), 0.92);
-            }
-            float delta = roughness - 0.76;
-            return clamp(curated + delta, max(curated * 0.82, 0.08), 0.96);
-        }
-        return clamp(roughness, 0.0, 1.0);
-    }
-    if (roughness == 0.0 && cube_r > 0.0)
-        roughness = cube_r;
-    return clamp(curated >= 0.0 ? curated : roughness, 0.0, 1.0);
-}
+#include "lt2_pt_material.glsl"
 
 // Two-sided alpha-tested shader_model surfaces (Halo foliage/leaves: tree_leafy_leaves,
 // tree_leafydense_leaves, ferns) use thin-walled subsurface translucency (~0.35).
@@ -576,27 +588,7 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     vec4 spec_tex = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel);
     lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
     v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
-    // Preserve authentic Covenant metallic hues (Ghost, Banshee, Wraith, Covenant hulls) whose
-    // Halo CE color came from a strongly chromatic reflection cubemap rather than base_map.
-    if (material < LT2_MATERIALS_MOST)
-    {
-        uint ev_at = HIT_EVALS + material * 32u;
-        uint cube = table.words[ev_at + 8u];
-        if ((table.words[ev_at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
-        {
-            vec4 ct = unpackUnorm4x8(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[HIT_TEXTURES + cube]);
-            if (ct.a > 0.0)
-            {
-                vec3 refl = max(v.f0, v.f90);
-                float r_mx = max(refl.r, max(refl.g, refl.b));
-                float r_mn = min(refl.r, min(refl.g, refl.b));
-                float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
-                float tint_w = ct.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
-                v.f0 *= mix(vec3(1.0), ct.rgb, tint_w * 0.65);
-                v.f90 *= mix(vec3(1.0), ct.rgb, tint_w * 0.50);
-            }
-        }
-    }
+    pt_cube_tint(material, v.f0, v.f90);
     // Specular normal-derivative anti-aliasing (Toksvig / Kaplanyan-Hill): widens GGX roughness
     // strictly on sharp 1-pixel bump-mapped bevels and curved metallic ridges (Forerunner wall
     // trims, Needler shell) to stop microfacet strobing while leaving flat mirrors untouched.
@@ -710,15 +702,18 @@ vec3 wf_unpack_rgb9e5(uint p)
 //   w:   bits  0..1  = kind (0 = invalid, 1 = surface hit, 2 = distant sky dir)
 //        bit   2     = eligible (0 or 1)
 //        bits  3..7  = M (0..31)
-//        bits  8..15 = rough8 (0..255 for Spec; 0 for GI)
+//        bits  8..15 = source normal residual for glossy history; 0 otherwise
 //        bits 16..31 = wf_pack_bump16(n_s) (8+8 snorm octahedral normal)
-// RAD (RG32_UINT):
+// RAD (RG32_UINT for both the initial sample and temporal history):
 //   x: wf_pack_rgb9e5(L_o) (shared-exponent HDR RGB9E5)
-//   y: floatBitsToUint(W) (full FP32 weight)
+//   y: floatBitsToUint(W) (full FP32 weight, zero for initial samples)
 #define WF_RES_KIND_NONE    0u
 #define WF_RES_KIND_SURFACE 1u
 #define WF_RES_KIND_SKY     2u
 #define WF_RES_ELIGIBLE_BIT 4u
+// Glossy M never exceeds 12. Its high bit marks a reprojected sample
+// that must not survive a second frame. GI uses the full five bits.
+#define WF_SPEC_CARRIED 128u
 
 uvec4 wf_res_pack_pos(vec4 pos, vec3 n_s, uint M, float roughness, bool eligible)
 {
@@ -783,7 +778,7 @@ void wf_gi_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, ve
     vec3 c = wf_gi_clamp_radiance(L_o, cap);
     imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel,
         wf_res_pack_pos(vec4(x_s_or_dir, signed_t), n_s, 1u, 0.0, true));
-    imageStore(lt2_uint_out[WF_IMG_GI_INIT_RAD], pixel, wf_res_pack_rad(c, 0.0));
+    imageStore(lt2_uint_out[WF_IMG_GI_INIT_RAD], pixel, uvec4(wf_pack_rgb9e5(c), 0u, 0u, 0u));
 }
 
 vec3 wf_prev_pixel_ray(ivec2 prev, uint owner)
@@ -858,7 +853,7 @@ void wf_spec_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, 
     vec3 c = wf_gi_clamp_radiance(L_o, cap);
     imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel,
         wf_res_pack_pos(vec4(x_s_or_dir, signed_t), n_s, 1u, 0.0, true));
-    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], pixel, wf_res_pack_rad(c, 0.0));
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], pixel, uvec4(wf_pack_rgb9e5(c), 0u, 0u, 0u));
 }
 
 // Pi-scaled GGX VNDF source PDF matching pt_specular()'s E/pi convention:
@@ -966,6 +961,43 @@ float wf_surf_roughness(uvec4 surf)
     return float((surf.w >> 7u) & 0xFFu) * (1.0 / 255.0);
 }
 
+// The surface already stores roughness. In glossy history use that duplicate
+// byte for two four-bit residuals around the surface's oct8 shading normal.
+// At roughness 0.1 the oct8 error can be as wide as the GGX lobe itself,
+// changing the source target by orders of magnitude during pairwise MIS.
+uvec4 wf_spec_pack_pos(vec4 pos, vec3 ns, uint M, uvec4 surf, vec3 n)
+{
+    vec2 base = unpackSnorm4x8(surf.w >> 16u).xy;
+    vec2 error = (wf_oct_encode(n) - base) * 127.0;
+    uvec2 fine = uvec2(clamp(floor(error * 16.0 + 8.5), 0.0, 15.0));
+    uvec4 raw = wf_res_pack_pos(pos, ns, M, 0.0, true);
+    raw.w |= (fine.x << 8u) | (fine.y << 12u);
+    return raw;
+}
+
+void wf_spec_unpack_pos(uvec4 raw, out vec4 pos, out vec3 ns, out uint M, out bool eligible)
+{
+    float unused;
+    raw.w &= ~WF_SPEC_CARRIED;
+    wf_res_unpack_pos(raw, pos, ns, M, unused, eligible);
+}
+
+vec3 wf_spec_source_normal(uvec4 surf, uint meta)
+{
+    vec2 base = unpackSnorm4x8(surf.w >> 16u).xy;
+    vec2 fine = vec2(uvec2(meta >> 8u, meta >> 12u) & 15u);
+    return lt2_unfold(clamp(base + (fine - 8.0) / (16.0 * 127.0), -1.0, 1.0));
+}
+
+// A frame without a fresh glossy draw has no competing proposal to bound
+// the reconnection weight. Only carry a path between overlapping lobes.
+bool wf_spec_overlap(PtVertex v, vec3 source_n, vec3 source_v, float source_r)
+{
+    float r = max(min(v.roughness, source_r), 0.10);
+    vec3 shift = reflect(-v.v, v.n) - reflect(-source_v, source_n);
+    return dot(shift, shift) <= 4.0 * r * r * r * r;
+}
+
 bool wf_surf_two_sided(uvec4 surf)
 {
     return (surf.w & 0x8000u) != 0u;
@@ -1039,25 +1071,7 @@ bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out 
     lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
     float cached_rough = wf_surf_roughness(surf);
     v.roughness = cached_rough;
-    if (material < LT2_MATERIALS_MOST)
-    {
-        uint ev_at = HIT_EVALS + material * 32u;
-        uint cube = table.words[ev_at + 8u];
-        if ((table.words[ev_at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
-        {
-            vec4 ct = unpackUnorm4x8(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[HIT_TEXTURES + cube]);
-            if (ct.a > 0.0)
-            {
-                vec3 refl = max(v.f0, v.f90);
-                float r_mx = max(refl.r, max(refl.g, refl.b));
-                float r_mn = min(refl.r, min(refl.g, refl.b));
-                float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
-                float tint_w = ct.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
-                v.f0 *= mix(vec3(1.0), ct.rgb, tint_w * 0.65);
-                v.f90 *= mix(vec3(1.0), ct.rgb, tint_w * 0.50);
-            }
-        }
-    }
+    pt_cube_tint(material, v.f0, v.f90);
     if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
     {
         float dummy_r = cached_rough;
@@ -1134,34 +1148,6 @@ void wf_result_add(uint ray_idx, vec3 rgb)
     if (any(isnan(rgb)) || any(isinf(rgb)))
         return;
     uint s = own.wf.z;
-    // Intercept early SHaRC fast-path returns in shade_bsp/shade_model for ReSTIR Glossy capture rays
-    // so unweighted secondary radiance lands in WF_IMG_SPEC_INIT_RAD instead of WF_BUF_RESULTS.
-    if ((own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u)
-    {
-        uint pf = lt2_buffers[WF_BUF_RAYS].words[3u * s + ray_idx];
-        if ((pf & (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY | WF_RAY_FLAG_DELTA)) ==
-            (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY))
-        {
-            vec2 w_bc = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[7u * s + ray_idx]);
-            if (w_bc.y >= 0.0064)
-            {
-                vec2 w_rg = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[6u * s + ray_idx]);
-                vec3 pw = vec3(w_rg, w_bc.x);
-                vec3 lo = vec3(
-                    pw.r > 1.0e-5 ? rgb.r / pw.r : 0.0,
-                    pw.g > 1.0e-5 ? rgb.g / pw.g : 0.0,
-                    pw.b > 1.0e-5 ? rgb.b / pw.b : 0.0);
-                ivec2 ray_pixel = ivec2(int(pf & 0x3FFFu), int((pf >> 14u) & 0x3FFFu));
-                uvec4 pre_pos = lt2_fetch_uint(WF_IMG_SPEC_INIT_POS, ray_pixel);
-                pre_pos.w = (pre_pos.w & 0xFFFF0003u) | WF_RES_ELIGIBLE_BIT | (1u << 3u);
-                float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0;
-                vec3 c = wf_gi_clamp_radiance(lo, cap);
-                imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], ray_pixel, pre_pos);
-                imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel, wf_res_pack_rad(c, 0.0));
-                return;
-            }
-        }
-    }
     uint w0 = lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx];
     uint w1 = lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx];
     vec2 cur_rg = unpackHalf2x16(w0);
@@ -1170,6 +1156,37 @@ void wf_result_add(uint ray_idx, vec3 rgb)
     lt2_buffers[WF_BUF_RESULTS].words[0u * s + ray_idx] = packHalf2x16(sum.rg);
     lt2_buffers[WF_BUF_RESULTS].words[1u * s + ray_idx] =
         (w1 & 0xFFFF0000u) | (packHalf2x16(vec2(sum.b, 0.0)) & 0xFFFFu);
+}
+
+bool wf_spec_capture(uint flags, float spread)
+{
+    uint mask = WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY | WF_RAY_FLAG_DELTA;
+    return (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u &&
+        (flags & mask) == (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY) && spread >= 0.0064;
+}
+
+// A glossy SHaRC hit completes the position left by trace. Reuse the ray fields
+// already loaded by shade, including the original weight before FP16 clamping.
+void wf_cached_result(uint ray_idx, vec3 rgb, bool spec_capture, uint flags, vec3 weight)
+{
+    if (!spec_capture)
+    {
+        wf_result_add(ray_idx, rgb);
+        return;
+    }
+    if (any(isnan(rgb)) || any(isinf(rgb)))
+        return;
+    vec3 lo = vec3(
+        weight.r > 1.0e-5 ? rgb.r / weight.r : 0.0,
+        weight.g > 1.0e-5 ? rgb.g / weight.g : 0.0,
+        weight.b > 1.0e-5 ? rgb.b / weight.b : 0.0);
+    ivec2 ray_pixel = ivec2(int(flags & 0x3FFFu), int((flags >> 14u) & 0x3FFFu));
+    uvec4 pre_pos = lt2_fetch_uint(WF_IMG_SPEC_INIT_POS, ray_pixel);
+    pre_pos.w = (pre_pos.w & 0xFFFF0003u) | WF_RES_ELIGIBLE_BIT | (1u << 3u);
+    float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0;
+    vec3 c = wf_gi_clamp_radiance(lo, cap);
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], ray_pixel, pre_pos);
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel, uvec4(wf_pack_rgb9e5(c), 0u, 0u, 0u));
 }
 
 void wf_result_read(uint ray_idx, out vec3 rgb, out bool is_spec, out float hit_dist)
@@ -1184,85 +1201,85 @@ void wf_result_read(uint ray_idx, out vec3 rgb, out bool is_spec, out float hit_
     hit_dist = (w1 & 0x7FFF0000u) != 0u ? bd.y : 0.0;
 }
 
-// ---------- WF_BUF_HITS_BSP (6 uints = 24 B per hit, FP16/Unorm16 SoA layout; -50% vs 48 B AoS)
-// Word 0 (0*s + idx): ray_idx (24 bits)
-// Word 1 (1*s + idx): hit_t (full FP32)
-// Word 2 (2*s + idx): prim (full uint32, geometry offset already applied)
-// Word 3 (3*s + idx): packUnorm2x16(bary)
-// Word 4 (4*s + idx): packHalf2x16(through.rg)
-// Word 5 (5*s + idx): low 16 = half(through.b), high 16 = instance_id (< SCENE_INSTANCES_MOST)
-void wf_hit_bsp_write(uint hit_idx, uint ray_idx, float hit_t, uint prim, vec2 bary,
-    vec3 through, uint instance)
+// ---------- Shared hit queue (six SoA planes plus one model-only word).
+// A ray emits at most one hit. BSP grows from 0, models from capacity - 1,
+// so even a stripe with no misses fits without splitting the capacity in advance.
+// The first four planes hold a header, FP32 distance, full primitive and UNORM16
+// barycentrics. The optional tail holds FP16 transmission and a 16-bit instance.
+// Most BSP hits carry the instance inline and skip both tail planes.
+#define WF_HIT_EXTENDED 0x40000000u
+#define WF_HIT_GLASS    0x80000000u
+
+void wf_hit_write(uint idx, uint header, float hit_t, uint prim, vec2 bary, vec3 through, uint instance)
 {
-    vec3 th = clamp(through, vec3(0.0), vec3(65000.0));
     uint s = own.wf.z;
-    lt2_buffers[WF_BUF_HITS_BSP].words[0u * s + hit_idx] = ray_idx;
-    lt2_buffers[WF_BUF_HITS_BSP].words[1u * s + hit_idx] = floatBitsToUint(hit_t);
-    lt2_buffers[WF_BUF_HITS_BSP].words[2u * s + hit_idx] = prim;
-    lt2_buffers[WF_BUF_HITS_BSP].words[3u * s + hit_idx] = packUnorm2x16(clamp(bary, vec2(0.0), vec2(1.0)));
-    lt2_buffers[WF_BUF_HITS_BSP].words[4u * s + hit_idx] = packHalf2x16(th.rg);
-    lt2_buffers[WF_BUF_HITS_BSP].words[5u * s + hit_idx] =
-        (packHalf2x16(vec2(th.b, 0.0)) & 0xFFFFu) | ((instance & 0xFFFFu) << 16u);
+    if (any(notEqual(through, vec3(1.0))))
+        header |= WF_HIT_GLASS;
+    lt2_buffers[WF_BUF_HITS].words[idx] = header;
+    lt2_buffers[WF_BUF_HITS].words[1u * s + idx] = floatBitsToUint(hit_t);
+    lt2_buffers[WF_BUF_HITS].words[2u * s + idx] = prim;
+    lt2_buffers[WF_BUF_HITS].words[3u * s + idx] = packUnorm2x16(clamp(bary, vec2(0.0), vec2(1.0)));
+    if ((header & (WF_HIT_EXTENDED | WF_HIT_GLASS)) != 0u)
+    {
+        uint tail = instance << 16u;
+        if ((header & WF_HIT_GLASS) != 0u)
+        {
+            vec3 th = clamp(through, vec3(0.0), vec3(65000.0));
+            lt2_buffers[WF_BUF_HITS].words[4u * s + idx] = packHalf2x16(th.rg);
+            tail |= packHalf2x16(vec2(th.b, 0.0));
+        }
+        lt2_buffers[WF_BUF_HITS].words[5u * s + idx] = tail;
+    }
 }
 
-void wf_hit_bsp_read(uint hit_idx, out uint ray_idx, out float hit_t, out uint prim, out vec2 bary,
+uint wf_hit_read(uint idx, out uint ray_idx, out float hit_t, out uint prim, out vec2 bary,
     out vec3 through, out uint instance)
 {
     uint s = own.wf.z;
-    ray_idx = lt2_buffers[WF_BUF_HITS_BSP].words[0u * s + hit_idx];
-    hit_t = uintBitsToFloat(lt2_buffers[WF_BUF_HITS_BSP].words[1u * s + hit_idx]);
-    prim = lt2_buffers[WF_BUF_HITS_BSP].words[2u * s + hit_idx];
-    bary = unpackUnorm2x16(lt2_buffers[WF_BUF_HITS_BSP].words[3u * s + hit_idx]);
-    vec2 th_rg = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_BSP].words[4u * s + hit_idx]);
-    uint w5 = lt2_buffers[WF_BUF_HITS_BSP].words[5u * s + hit_idx];
-    through = vec3(th_rg, unpackHalf2x16(w5 & 0xFFFFu).x);
-    instance = w5 >> 16u;
+    uint header = lt2_buffers[WF_BUF_HITS].words[idx];
+    ray_idx = header & 0x00FFFFFFu;
+    hit_t = uintBitsToFloat(lt2_buffers[WF_BUF_HITS].words[1u * s + idx]);
+    prim = lt2_buffers[WF_BUF_HITS].words[2u * s + idx];
+    bary = unpackUnorm2x16(lt2_buffers[WF_BUF_HITS].words[3u * s + idx]);
+    through = vec3(1.0);
+    instance = header >> 24u;
+    if ((header & (WF_HIT_EXTENDED | WF_HIT_GLASS)) != 0u)
+    {
+        uint tail = lt2_buffers[WF_BUF_HITS].words[5u * s + idx];
+        instance = tail >> 16u;
+        if ((header & WF_HIT_GLASS) != 0u)
+            through = vec3(unpackHalf2x16(lt2_buffers[WF_BUF_HITS].words[4u * s + idx]),
+                unpackHalf2x16(tail & 0xFFFFu).x);
+    }
+    return header;
 }
 
-// ---------- WF_BUF_HITS_MODEL (8 uints = 32 B per hit, FP16/Unorm16 SoA layout; -66.7% vs 96 B AoS)
-// Drops the 48 B mat4x3 to_world payload; shade_model reconstructs it from SCENE_INSTANCE_TRANSFORM.
-// Word 0 (0*s + idx): ray_idx (24 bits)
-// Word 1 (1*s + idx): hit_t (full FP32)
-// Word 2 (2*s + idx): primitive (full uint32)
-// Word 3 (3*s + idx): low 16 = instance_id (< SCENE_INSTANCES_MOST), high 16 = mesh (sbt & (HIT_MESHES - 1))
-// Word 4 (4*s + idx): bits 0..23 = custom (owner), bit 24 = geometry
-// Word 5 (5*s + idx): packUnorm2x16(bary)
-// Word 6 (6*s + idx): packHalf2x16(through.rg)
-// Word 7 (7*s + idx): low 16 = half(through.b)
+void wf_hit_bsp_write(uint hit_idx, uint ray_idx, float hit_t, uint prim, vec2 bary,
+    vec3 through, uint instance)
+{
+    uint header = ray_idx | (instance < 64u ? instance << 24u : WF_HIT_EXTENDED);
+    wf_hit_write(hit_idx, header, hit_t, prim, bary, through, instance);
+}
+
+// Models use bits 24..27 for the upper four mesh bits, bit 28 for geometry.
+// The model-only word carries the low eight mesh bits and the full 24-bit owner.
 void wf_hit_model_write(uint hit_idx, uint ray_idx, float hit_t, uint primitive, uint instance,
     uint sbt, uint custom, uint geom, vec2 bary, vec3 through)
 {
-    vec3 th = clamp(through, vec3(0.0), vec3(65000.0));
-    uint s = own.wf.w;
-    lt2_buffers[WF_BUF_HITS_MODEL].words[0u * s + hit_idx] = ray_idx;
-    lt2_buffers[WF_BUF_HITS_MODEL].words[1u * s + hit_idx] = floatBitsToUint(hit_t);
-    lt2_buffers[WF_BUF_HITS_MODEL].words[2u * s + hit_idx] = primitive;
-    lt2_buffers[WF_BUF_HITS_MODEL].words[3u * s + hit_idx] =
-        (instance & 0xFFFFu) | ((sbt & (HIT_MESHES - 1u)) << 16u);
-    lt2_buffers[WF_BUF_HITS_MODEL].words[4u * s + hit_idx] =
-        (custom & 0x00FFFFFFu) | ((geom & 1u) << 24u);
-    lt2_buffers[WF_BUF_HITS_MODEL].words[5u * s + hit_idx] = packUnorm2x16(clamp(bary, vec2(0.0), vec2(1.0)));
-    lt2_buffers[WF_BUF_HITS_MODEL].words[6u * s + hit_idx] = packHalf2x16(th.rg);
-    lt2_buffers[WF_BUF_HITS_MODEL].words[7u * s + hit_idx] = packHalf2x16(vec2(th.b, 0.0)) & 0xFFFFu;
+    uint mesh = sbt & (HIT_MESHES - 1u);
+    uint header = ray_idx | ((mesh >> 8u) << 24u) | ((geom & 1u) << 28u) | WF_HIT_EXTENDED;
+    wf_hit_write(own.wf.z - 1u - hit_idx, header, hit_t, primitive, bary, through, instance);
+    lt2_buffers[WF_BUF_MODEL_META].words[hit_idx] = (mesh << 24u) | (custom & 0x00FFFFFFu);
 }
 
 void wf_hit_model_read(uint hit_idx, out uint ray_idx, out float hit_t, out uint primitive, out uint instance,
     out uint sbt, out uint custom, out uint geom, out vec2 bary, out vec3 through)
 {
-    uint s = own.wf.w;
-    ray_idx = lt2_buffers[WF_BUF_HITS_MODEL].words[0u * s + hit_idx];
-    hit_t = uintBitsToFloat(lt2_buffers[WF_BUF_HITS_MODEL].words[1u * s + hit_idx]);
-    primitive = lt2_buffers[WF_BUF_HITS_MODEL].words[2u * s + hit_idx];
-    uint inst_mesh = lt2_buffers[WF_BUF_HITS_MODEL].words[3u * s + hit_idx];
-    instance = inst_mesh & 0xFFFFu;
-    sbt = inst_mesh >> 16u;
-    uint cg = lt2_buffers[WF_BUF_HITS_MODEL].words[4u * s + hit_idx];
-    custom = cg & 0x00FFFFFFu;
-    geom = (cg >> 24u) & 1u;
-    bary = unpackUnorm2x16(lt2_buffers[WF_BUF_HITS_MODEL].words[5u * s + hit_idx]);
-    vec2 th_rg = unpackHalf2x16(lt2_buffers[WF_BUF_HITS_MODEL].words[6u * s + hit_idx]);
-    uint w7 = lt2_buffers[WF_BUF_HITS_MODEL].words[7u * s + hit_idx];
-    through = vec3(th_rg, unpackHalf2x16(w7 & 0xFFFFu).x);
+    uint header = wf_hit_read(own.wf.z - 1u - hit_idx, ray_idx, hit_t, primitive, bary, through, instance);
+    uint extra = lt2_buffers[WF_BUF_MODEL_META].words[hit_idx];
+    sbt = ((header >> 16u) & 0xF00u) | (extra >> 24u);
+    custom = extra & 0x00FFFFFFu;
+    geom = (header >> 28u) & 1u;
 }
 
 // ---------- Compute-SER: 8-bucket coherent secondary ray classification & material hit bucket counts
@@ -2604,15 +2621,29 @@ uint wf_changing_id_to_row(uint key)
     return 0xffffffffu;
 }
 
-float wf_unified_target(PtVertex v, vec3 e, vec3 l_dir, bool allow_spec, bool back_foliage)
+// Candidate selection, reuse and final shading must see the same lobe.
+// A stochastic reservoir weight crossing 1 must never change the material.
+vec3 wf_unified_specular(PtVertex v, vec3 l_dir, uint cls, bool still_lamp, bool has_emitter)
+{
+    float scale = (cls == WF_DI_CLASS_CHANGING && has_emitter) ? smoothstep(0.08, 0.30, v.roughness) : 1.0;
+    if (scale == 0.0)
+        return vec3(0.0);
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
+    {
+        if (cls == WF_DI_CLASS_STATIC && !still_lamp)
+            v.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.16);
+        else if (cls == WF_DI_CLASS_CHANGING)
+            v.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.18);
+    }
+    return pt_specular(v, l_dir) * scale;
+}
+
+float wf_unified_target(PtVertex v, vec3 e, vec3 l_dir, bool allow_spec, bool back_foliage,
+    uint cls, bool still_lamp, bool has_emitter)
 {
     vec3 response = v.diffuse * pt_diffuse_share(v, back_foliage ? -l_dir : l_dir);
     if (allow_spec && !back_foliage)
-    {
-        PtVertex vs = v;
-        vs.roughness = max(v.roughness, 0.15);
-        response += pt_specular(vs, l_dir);
-    }
+        response += wf_unified_specular(v, l_dir, cls, still_lamp, has_emitter);
     return wf_luminance(e * response);
 }
 
@@ -2644,7 +2675,7 @@ bool wf_unified_eval_static(PtVertex v, uint k, uint lamp_count, vec2 u_uv, out 
     uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + k * 16u + 3u) & 255u;
     bool is_still = (kind & LT2_BAKE_LAMP_BASE_MASK) == LT2_BAKE_LAMP_STILL;
     bool allow_spec = !pt_mirror(v) || is_still;
-    float t = wf_unified_target(v, e, l_dir, allow_spec, false);
+    float t = wf_unified_target(v, e, l_dir, allow_spec, false, WF_DI_CLASS_STATIC, is_still, false);
     if (!(t > 0.0) || isnan(t) || isinf(t))
         return false;
     ev.e = e;
@@ -2737,7 +2768,7 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
         return false;
     vec3 l_dir = to_l * inversesqrt(d2);
     bool allow_spec = (m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u);
-    float t = wf_unified_target(v, e, l_dir, allow_spec, false);
+    float t = wf_unified_target(v, e, l_dir, allow_spec, false, WF_DI_CLASS_CHANGING, false, m.emitter != 0u);
     if (!(t > 0.0) || isnan(t) || isinf(t))
         return false;
 
@@ -2803,7 +2834,7 @@ bool wf_unified_eval_sun(PtVertex v, uint s, vec2 u_uv, out WfUnifiedEval ev)
     if (!(wf_luminance(e) > 0.0))
         return false;
     bool allow_spec = !back_foliage;
-    float t = wf_unified_target(v, e, l_dir, allow_spec, back_foliage);
+    float t = wf_unified_target(v, e, l_dir, allow_spec, back_foliage, WF_DI_CLASS_SUN, false, false);
     if (!(t > 0.0) || isnan(t) || isinf(t))
         return false;
     ev.e = e;
@@ -3032,7 +3063,7 @@ void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
     {
         uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
         uint at = bucket * SHARC_WORDS_PER_BUCKET;
-        uint k0 = lt2_buffers[SHARC_BUF].words[at + 0u];
+        uint k0 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 0u], 0u);
         if (k0 == 0u)
         {
             if (first_empty == SHARC_PROBE_LIMIT)
@@ -3041,7 +3072,7 @@ void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
         }
         if (k0 == key.x)
         {
-            uint k1 = lt2_buffers[SHARC_BUF].words[at + 1u];
+            uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 1u], 0u);
             if (k1 == key.y)
             {
                 slot = at;
@@ -3079,7 +3110,7 @@ void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
         }
     }
 
-    if (slot == 0xFFFFFFFFu || lt2_buffers[SHARC_BUF].words[slot + 5u] >= SHARC_MAX_ACCUM_SAMPLES)
+    if (slot == 0xFFFFFFFFu || atomicOr(lt2_buffers[SHARC_BUF].words[slot + 5u], 0u) >= SHARC_MAX_ACCUM_SAMPLES)
         return;
 
 #ifdef WF_HAVE_SUBGROUP_SHARC
@@ -3117,7 +3148,7 @@ void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
 #endif
 
 void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_weight, vec3 ray_through,
-    uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, float hit_t)
+    uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, bool spec_capture, float hit_t)
 {
 #ifdef WF_HAVE_FP16
     f16vec3 pw_h = wf_to_f16_rad(primary_weight);
@@ -3457,10 +3488,6 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
 #endif
     bool first_diffuse = (packed_flags & WF_RAY_FLAG_SPECULAR) == 0u &&
         (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
-    bool first_glossy = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u &&
-        (packed_flags & WF_RAY_FLAG_FIRST_GLOSSY) != 0u;
-    bool spec_capture = first_glossy && !delta && (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u &&
-        unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[7u * own.wf.z + ray_idx]).y >= 0.0064;
     if (first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u)
     {
         ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));

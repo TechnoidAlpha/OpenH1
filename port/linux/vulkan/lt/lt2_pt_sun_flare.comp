@@ -104,7 +104,7 @@ void main()
             // Gently attenuated when the sun is dead-center or off-frame so ghosts stay clean and never
             // obscure the aiming reticle.
             float sun_rad = length(sun_ndc);
-            float ghost_fade = on_screen * smoothstep(0.05, 0.30, sun_rad) * smoothstep(1.65, 0.95, sun_rad);
+            float ghost_fade = on_screen * smoothstep(0.05, 0.30, sun_rad) * (1.0 - smoothstep(0.95, 1.65, sun_rad));
             if (ghost_fade > 1.0e-4)
             {
                 vec3 ghosts = vec3(0.0);

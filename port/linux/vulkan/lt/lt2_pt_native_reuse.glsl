@@ -28,7 +28,8 @@ void pt_native_select(ivec2 pixel, bool valid_pixel)
                 uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
                 uint material = lt2_surface_material(guide.z, hit);
                 vec3 f0, f90;
-                lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb, f0, f90);
+                lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel), f0, f90);
+                pt_cube_tint(material, f0, f90);
                 float gloss = max(f90.r, max(f90.g, f90.b));
                 float roughness = pt_roughness(material, float((guide.z >> 16u) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
                 if (!(gloss > 0.0 && roughness < 0.08))

@@ -1614,7 +1614,7 @@ static int lt2d_gpu_grid_dispatch(struct xgpu_vulkan_lt2_frame *frame)
 		m->meta = ((uint32_t)slot & 0x3ffu) | (((uint32_t)shape & 7u) << 10) |
 			((prop_kind & 3u) << 13) | ((uint32_t)(has_gel != 0) << 15) |
 			((uint32_t)(is_flashlight != 0) << 16);
-		m->lum = 0.2126f * t[1][0] + 0.7152f * t[1][1] + 0.0722f * t[1][2];
+		m->lum = lt2_grid_luminance(t[1], flags);
 		m->floor2 = floor2;
 		m->inv_range2 = range > 0.0f ? 1.0f / (range * range) : 0.0f;
 		m->rad = t[3][0];

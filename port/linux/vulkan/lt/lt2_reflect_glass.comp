@@ -183,9 +183,9 @@ void glass_store_pixel(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float glass_a
         vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
         int pt_mode = own.block.w - 1;
         if (pt_mode == 2)
-            behind = pt_unshoulder(behind);
+            behind = pt_unshoulder(behind, true);
         else if (pt_mode == 1)
-            behind = pt_unshoulder(min(behind, vec3(0.979)));
+            behind = pt_unshoulder(min(behind, vec3(0.979)), false);
         vec3 seen = max(behind * (1.0 - clamp(strength, 0.0, 1.0)) + refl_rgb, vec3(0.0));
         if (pt_mode != 0)
             seen = pt_shoulder(seen, pt_mode == 2);

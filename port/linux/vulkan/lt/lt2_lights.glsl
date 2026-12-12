@@ -62,10 +62,6 @@ struct Lt2LightMore
 };
 #define LT2_LIGHT_FLAG_FIRST_PERSON 1u
 #define LT2_LIGHT_FLAG_FLASHLIGHT 2u
-// the flashlight's light over its derived power (lt2_light_unshadowed)
-#ifndef LT2_FLASHLIGHT_GAIN
-#define LT2_FLASHLIGHT_GAIN 4.0
-#endif
 #define LT2_LIGHT_FLAG_NO_SPECULAR 4u
 #define LT2_LIGHT_FLAG_PROJECTILE 8u
 #define LT2_LIGHT_FLAG_MODELS_ONLY 16u
@@ -78,9 +74,6 @@ struct Lt2LightMore
 #ifndef LT2_LIGHT_FLAG_GLOWING
 #define LT2_LIGHT_FLAG_GLOWING 512u
 #endif
-#ifndef LT2_GLOWING_GAIN
-#define LT2_GLOWING_GAIN 4.5
-#endif
 // (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_INSTANCES: an object's glow named by its emitter, texel 5's w its
 // glowing instance's id plus one (0 none: its emitter one no ray meets), not its owner: its holder, a held weapon's
 // owner, is lit by it and shadows it, a vehicle's legs about its glowing ring shadow it. Its rays end at its middle)
@@ -91,13 +84,7 @@ struct Lt2LightMore
 // (bit 4096u is LT2_LIGHT_FLAG_STILL_COPY in lt2_pt.comp / lt2_pt_wf_common.glsl)
 // (sky directional light with a lens_flare tag in Halo's .sky: XGPU_LT_LIGHT_SUN_FLARE)
 #define LT2_LIGHT_FLAG_SUN_FLARE 8192u
-// a vehicle's headlight over its derived power (lt2_light_unshadowed) and over the game's term (lt/lt2_direct_classic.
-// glsl's lt2_light_classic): the game's lamp, classic's, is a fortieth of b30's sun on the ground ahead, as real
-// headlights are by day, and its beam and the spot it lights did not read at all where the eye is adapted to the sun;
-// this many times it they read by day, and more in shade and at night, where the eye opens up
-#ifndef LT2_HEADLIGHT_GAIN
-#define LT2_HEADLIGHT_GAIN 16.0
-#endif
+#include "lt2_light_gain.h"
 
 // (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', as many as there are, the changing
 // lights' after them (their first row the lane's w over 2, its room grown with the still set), as many as there are;

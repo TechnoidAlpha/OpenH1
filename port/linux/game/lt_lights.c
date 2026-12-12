@@ -208,6 +208,7 @@ static struct
 	/* whether that BSP is lit live (lt_lights_real_sky): -1 not known */
 	void const *real_bsp;
 	int live;
+	struct lt_falloff_cache falloff_cache;
 } lt = { -1 };
 
 /* room for count records in the frame's list (lt.lights: it doubles, its
@@ -1308,7 +1309,7 @@ static boolean lt_still_survey(struct lt_inputs const *frame)
 	in.light_count = games + (int)fixtures;
 	in.game_count = games;
 	lt_gather_visible(lt_still.inputs, in.light_count);
-	written = lt_lights_build_list(&in, lt_still.inputs, lt_still.built, (int)lt_still.built_room);
+	written = lt_lights_build_cached(&in, lt_still.inputs, lt_still.built, (int)lt_still.built_room, &lt.falloff_cache);
 	/* (the still ones, and every fixture's the lightmap holds, whatever the
 	game classed it: what the bake's still set takes) */
 	lt_still.count = 0;
@@ -3075,7 +3076,7 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	in->bytes = (unsigned int)(sizeof(*in) + in->light_count * sizeof(*in_lights) + in->lamp_count * sizeof(*in_lamps));
 	if (!lt_records_room(LT_LIGHTS_BUILD_MOST(in)))
 		return;
-	written = lt_lights_build_list(in, in_lights, lt.lights, LT_LIGHTS_BUILD_MOST(in));
+	written = lt_lights_build_cached(in, in_lights, lt.lights, LT_LIGHTS_BUILD_MOST(in), &lt.falloff_cache);
 	lt.frame++;
 	if (lt_inputs_sent())
 		xgpu_backend_lt_inputs(in, in->bytes, window, lt.frame);

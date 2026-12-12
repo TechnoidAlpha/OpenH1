@@ -6539,6 +6539,7 @@ void xgpu_vulkan_lt2_device(struct xgpu_vulkan_fsr_device *device)
 	device->get_device_proc_addr = vkGetDeviceProcAddr;
 	device->memory = vk.memory_properties;
 	device->cache = vk.pipeline_cache;
+	device->max_storage_buffer_range = vk.properties.limits.maxStorageBufferRange;
 }
 
 VkCommandBuffer xgpu_vulkan_outside_begin(struct xgpu_vulkan_image *const *read, uint32_t read_count,

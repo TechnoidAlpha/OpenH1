@@ -256,7 +256,7 @@ void main()
                 float u_density = density * area_scale;
                 vec3 l_dir = to_l * inversesqrt(d2);
                 bool allow_spec = !pt_mirror(v) || is_still;
-                float target = wf_unified_target(v, e, l_dir, allow_spec, false);
+                float target = wf_unified_target(v, e, l_dir, allow_spec, false, WF_DI_CLASS_STATIC, is_still, false);
                 if (!(target > 0.0) || isnan(target) || isinf(target))
                     continue;
                 if (lookup)
@@ -299,7 +299,7 @@ void main()
                 for (uint ci = 0u; ci < chg_range.y; ++ci)
                 {
                     uint row = lt2_light_row(chg_range.x + ci);
-                    vec2 u_uv = unpackUnorm2x16(packUnorm2x16(wf_random_pair(h)));
+                    vec2 u_uv = unpackUnorm2x16(packUnorm2x16(wf_sample_pair(pixel, 1u + ci)));
                     WfUnifiedEval cev;
                     uint cid_key;
                     if (!wf_unified_eval_changing(v, row, my_flashlight, u_uv, cev, cid_key))
@@ -328,7 +328,7 @@ void main()
                     uint row = lt2_sample_changing_fast(chg_range_ex, wf_next(h), p_cell);
                     if (row == 0xffffffffu || !(p_cell > 0.0) || row == my_flashlight)
                         continue;
-                    vec2 u_uv = unpackUnorm2x16(packUnorm2x16(wf_random_pair(h)));
+                    vec2 u_uv = unpackUnorm2x16(packUnorm2x16(wf_sample_pair(pixel, 1u + uint(cm))));
                     WfUnifiedEval cev;
                     uint cid_key;
                     if (!wf_unified_eval_changing(v, row, my_flashlight, u_uv, cev, cid_key))
@@ -356,7 +356,7 @@ void main()
         // Stratum 3: Suns — all sun candidates (p = 1.0, cone sample UV quantized to unorm16x2).
         for (int s = 0; s < sun_count; ++s)
         {
-            vec2 u_uv = unpackUnorm2x16(packUnorm2x16(wf_random_pair(h)));
+            vec2 u_uv = unpackUnorm2x16(packUnorm2x16(wf_sample_pair(pixel, 3u + uint(s))));
             WfUnifiedEval sev;
             if (!wf_unified_eval_sun(v, uint(s), u_uv, sev))
                 continue;

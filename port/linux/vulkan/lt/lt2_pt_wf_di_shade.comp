@@ -1,6 +1,6 @@
 // Wavefront PT Stage 1B + 2A (Fused Striped):
 // Primary ReSTIR DI spatial reuse + suns + changing lights + bounce ray generation.
-// Runs per L2 stripe after Stage 1A (lt2_pt_wf_di.comp) has finished the whole screen,
+// Runs per stripe after Stage 1A (lt2_pt_wf_di.comp) has finished the whole screen,
 // decoding the G-buffer ONCE to both shade primary direct light into LT2_IMAGE_FINAL
 // and emit/compact 0..3 bounce rays into WF_BUF_RAYS (SoA) via subgroup ops.
 #version 460
@@ -393,22 +393,9 @@ void main()
                             vec3 ls = vec3(0.0);
                             if ((chosen_ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
                             {
-                                float emitter_spec = (chosen_cls == WF_DI_CLASS_CHANGING &&
-                                    (chosen_ev.flags & WF_UEV_FLAG_HAS_EMITTER) != 0u)
-                                    ? smoothstep(0.08, 0.30, v.roughness) : 1.0;
-                                if (emitter_spec > 0.0)
-                                {
-                                    PtVertex vs = v;
-                                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
-                                    {
-                                        if (chosen_cls == WF_DI_CLASS_STATIC &&
-                                            (chosen_ev.flags & WF_UEV_FLAG_STILL_LAMP) == 0u)
-                                            vs.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.16);
-                                        else if (chosen_cls == WF_DI_CLASS_CHANGING && W_final > 1.0)
-                                            vs.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.18);
-                                    }
-                                    ls = light_e * pt_specular(vs, chosen_ev.l_dir) * emitter_spec;
-                                }
+                                ls = light_e * wf_unified_specular(v, chosen_ev.l_dir, chosen_cls,
+                                    (chosen_ev.flags & WF_UEV_FLAG_STILL_LAMP) != 0u,
+                                    (chosen_ev.flags & WF_UEV_FLAG_HAS_EMITTER) != 0u);
                             }
                             // Roughness- and grazing-aware specular firefly suppression (preserves mirrors <= 0.06).
                             if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.06)
@@ -422,14 +409,14 @@ void main()
                                 else if (chosen_cls == WF_DI_CLASS_SUN)
                                 {
                                     float rough_t = smoothstep(0.08, 0.30, v.roughness);
-                                    float graze_t = smoothstep(0.30, 0.06, max(dot(v.n, v.v), 0.0));
+                                    float graze_t = (1.0 - smoothstep(0.06, 0.30, max(dot(v.n, v.v), 0.0)));
                                     spec_cap = mix(6.0, 2.5, rough_t) * mix(1.0, 0.70, graze_t);
                                 }
                                 else
                                 {
                                     float ld_lum = wf_luminance(ld);
                                     float rough_t = smoothstep(0.08, 0.30, v.roughness);
-                                    float graze_t = smoothstep(0.32, 0.08, max(dot(v.n, v.v), 0.0));
+                                    float graze_t = (1.0 - smoothstep(0.08, 0.32, max(dot(v.n, v.v), 0.0)));
                                     float max_ceil = is_tr ? mix(3.2, 2.0, rough_t) : mix(2.2, 1.25, rough_t);
                                     float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
                                     float ctx_cap = mix(2.0, 1.2, rough_t) * max(chosen_ev.bound, ld_lum * 2.2) * graze_scale;
@@ -665,7 +652,7 @@ void main()
                                     {
                                         float ld_lum = wf_luminance(ld);
                                         float rough_t = smoothstep(0.08, 0.30, v.roughness);
-                                        float graze_t = smoothstep(0.32, 0.08, max(dot(v.n, v.v), 0.0));
+                                        float graze_t = (1.0 - smoothstep(0.08, 0.32, max(dot(v.n, v.v), 0.0)));
                                         float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
                                         float ctx_cap = mix(2.0, 1.2, rough_t) * max(chosen_bound, ld_lum * 2.2) * graze_scale;
                                         spec_cap = clamp(ctx_cap, 0.05, mix(2.2, 1.25, rough_t) * graze_scale);
@@ -891,13 +878,7 @@ void main()
             {
                 uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
                 float chance = base_chance;
-                bool glossy = wf_random(rh) < chance;
-                if (primary_paths > 1u && chance > 0.0 && chance < 1.0)
-                {
-                    uint specular_paths = clamp(uint(float(primary_paths) * chance + 0.5), 1u, primary_paths - 1u);
-                    chance = float(specular_paths) / float(primary_paths);
-                    glossy = i < specular_paths;
-                }
+                bool glossy = wf_draw_glossy(pixel, i, samples, primary_paths, gi_eligible, spec_eligible, chance, rh);
                 if (!glossy && gi_eligible && had_diffuse)
                     continue;
                 bool delta = glossy && pt_mirror(v);
@@ -912,12 +893,22 @@ void main()
                     // VNDF draw, wf_spec_vndf_pdf_pi(), wf_spec_target(), and final shading agree exactly.
                     float sample_r = spec_eligible ? max(v.roughness, 0.10) : v.roughness;
                     float alpha = max(sample_r * sample_r, 0.001);
-                    vec2 u_spec = wf_random_pair(rh);
+                    vec2 u_spec = spec_eligible ? wf_sample_pair(pixel, 0u) : wf_random_pair(rh);
                     vec3 hv = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, u_spec);
                     ray = reflect(-v.v, hv);
                     vec3 shade_n = v.n;
                     if (dot(v.face, ray) <= 0.0 || dot(shade_n, ray) <= 0.0)
                     {
+                        // A geometric-normal fallback has a different PDF and
+                        // cannot be entered as a draw from the shading VNDF.
+                        if (spec_eligible)
+                        {
+                            // Count a zero draw in MIS, distinct from a diffuse-only frame.
+                            imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel,
+                                wf_res_pack_pos(vec4(0.0), v.n, 1u, 0.0, true));
+                            had_glossy = true;
+                            continue;
+                        }
                         // Bumped-normal reflection pointed below the geometric triangle: fall
                         // back to reflecting around v.face so bumped metal bevels don't drop
                         // bounce energy into black cracks.
@@ -1044,7 +1035,7 @@ void main()
                 total += s_bucket_count[b];
             uint wg_base = total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], total) : 0u;
             if (total > 0u)
-                wf_indirect_update(0u, min(wg_base + total, own.wf.z));
+                wf_indirect_update(0u, wg_base, min(wg_base + total, own.wf.z));
             uint run = wg_base;
             for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
             {

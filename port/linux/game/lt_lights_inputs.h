@@ -170,6 +170,14 @@ every one): their count; then the object lamps after count of them, no
 more than maximum: the count with them */
 #define LT_LIGHTS_BUILD_MOST(in) ((in)->light_count + (in)->sky_light_count + 2)
 struct xgpu_stream_lt_light;
+/* Owned by the gathering context, never part of a recorded input. */
+struct lt_falloff_cache
+{
+	int valid;
+	float falloff[LT_INPUTS_FALLOFF], energy;
+};
+int lt_lights_build_cached(struct lt_inputs const *in, struct lt_input_light const *lights,
+	struct xgpu_stream_lt_light *records, int maximum, struct lt_falloff_cache *cache);
 int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,
 	struct xgpu_stream_lt_light *records, int maximum);
 int lt_lights_build_lamps(struct lt_inputs const *in, struct lt_input_lamp const *lamps,

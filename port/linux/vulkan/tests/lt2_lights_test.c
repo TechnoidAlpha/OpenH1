@@ -327,6 +327,29 @@ static void pt_beyond_classic_cap(void)
 	lt2_lights_free(&lights);
 }
 
+static void check_light_inputs(void)
+{
+	struct lt_falloff_cache cache = { 0 };
+	struct lt_inputs input = { 0 };
+	float white[4] = { 1, 1, 1, 0 };
+	float first;
+
+	CHECK(lt2_grid_luminance(white, LT2_LIGHT_FLASHLIGHT) == 4.0f);
+	CHECK(lt2_grid_luminance(white, LT2_LIGHT_HEADLIGHT) == 16.0f);
+	CHECK(lt2_grid_luminance(white, LT2_LIGHT_GLOWING) == 4.5f);
+	CHECK(lt2_grid_luminance(white, LT2_LIGHT_GLOWING | LT2_LIGHT_PROJECTILE) == 1.0f);
+	input.has_falloff = 1;
+	input.falloff[15] = 1.0f;
+	lt_lights_build_cached(&input, NULL, list, 0, &cache);
+	first = cache.energy;
+	CHECK(cache.valid && first > 0.0f);
+	lt_lights_build_cached(&input, NULL, list, 0, &cache);
+	CHECK(cache.energy == first);
+	input.falloff[15] = 0.5f;
+	lt_lights_build_cached(&input, NULL, list, 0, &cache);
+	CHECK(cache.energy > 0.0f && cache.energy < first);
+}
+
 int main(void)
 {
 	struct lt2_lights_input input;
@@ -335,6 +358,7 @@ int main(void)
 	int count, k, index;
 	float p[3];
 
+	check_light_inputs();
 	lt2_lights_reset(&lights);
 
 	/* a sun, a sky dome (no light: the sky map's), a still light, two changing ones */
