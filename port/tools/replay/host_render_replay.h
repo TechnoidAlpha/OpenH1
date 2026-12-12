@@ -175,6 +175,8 @@ struct host_render_replay_platform
 	void (*shutdown)(void);
 	/* (the render thread, as a frame ends) its measures since the last */
 	void (*frame_statistics)(struct host_render_replay_statistics *statistics);
+	/* (after replay finishes, before report) drain pending tagged GPU times */
+	void (*gpu_time_drain)(void);
 	/* (after a loop's report) the backend's own lines; NULL none */
 	void (*report)(void);
 	/* (the render thread) a colour target's pixels as an SDR display

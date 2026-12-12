@@ -183,6 +183,7 @@ static const struct host_render_replay_platform vulkan_platform =
 	.initialize = vulkan_initialize,
 	.shutdown = xgpu_vulkan_shutdown,
 	.frame_statistics = vulkan_frame_statistics,
+	.gpu_time_drain = xgpu_vulkan_gpu_time_drain,
 	.read_target = xgpu_vulkan_stream_read,
 	.read_halves = xgpu_vulkan_stream_read_halves,
 	.lt2_baked = xgpu_vulkan_lt2_bake_settled,

@@ -2014,6 +2014,7 @@ static struct
 	/* optional low-latency hooks (VK_NV_low_latency2 / Reflex; atomic reads on guest thread) */
 	host_render_stream_latency_sleep_fn latency_sleep;
 	host_render_stream_latency_end_fn latency_sim_end;
+	host_render_stream_gpu_frame_fn gpu_frame_listener;
 } render =
 {
 	.variable_last = 1,
@@ -3287,11 +3288,19 @@ void host_render_stream_latency_hooks(host_render_stream_latency_sleep_fn sleep_
 	__atomic_store_n(&render.latency_sim_end, sim_end_fn, __ATOMIC_RELEASE);
 }
 
+void host_render_stream_set_gpu_frame_listener(host_render_stream_gpu_frame_fn listener)
+{
+	__atomic_store_n(&render.gpu_frame_listener, listener, __ATOMIC_RELEASE);
+}
+
 void host_render_stream_gpu_frame(uint32_t frame, uint64_t nanoseconds)
 {
 	struct xgpu_stream_ring *ring = render.ring;
+	host_render_stream_gpu_frame_fn listener = __atomic_load_n(&render.gpu_frame_listener, __ATOMIC_ACQUIRE);
 	uint64_t microseconds = nanoseconds / 1000u;
 
+	if (listener)
+		listener(frame, nanoseconds);
 	if (!ring || !ring->pipelines || render.gpu_frames_off)
 		return;
 	frame_gpu_publish((struct xgpu_stream_gpu_frames *)((uint8_t *)host_pointer(ring->pipelines) +

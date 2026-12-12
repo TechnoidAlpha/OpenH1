@@ -1418,6 +1418,7 @@ reads to, by its tag: the frame's own time, however late it is read
 (host_render_stream_gpu_frame's) */
 void xgpu_vulkan_gpu_time_tag(uint32_t tag, void (*listener)(uint32_t tag, uint64_t nanoseconds));
 int xgpu_vulkan_gpu_time_read_tagged(double *milliseconds, uint32_t *tag);
+void xgpu_vulkan_gpu_time_drain(void);
 /* the frames' GPU time so far (nanoseconds, a running total), and whether
 it is measured (the frames timed: not the VR mode's, which reads them) */
 uint64_t xgpu_vulkan_gpu_nanoseconds(int *measured);

@@ -1074,6 +1074,8 @@ struct frame_measure
 {
 	double interval_ms, cpu_ms, gpu_ms, compile_ms, shader_ms;
 	uint32_t draws, compiles, shaders;
+	uint32_t gpu_tag;
+	int gpu_tagged;
 };
 
 static const struct host_render_replay_platform *platform;
@@ -1090,6 +1092,7 @@ static struct
 	uint32_t first_frame, last_frame;
 	double last_end;
 	struct frame_measure *frames;
+	size_t gpu_tagged_count, gpu_cursor;
 	const char *shots, *shot_frames;
 	int window, unpaced, quiet, measuring;
 	/* a hitch: an interval over this (and twice the median) */
@@ -1112,6 +1115,29 @@ static double seconds_now(void)
 	return (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
 }
 
+static void replay_gpu_frame(uint32_t tag, uint64_t nanoseconds)
+{
+	size_t i;
+
+	if (!play.frames || !tag)
+		return;
+	while (play.gpu_cursor < play.gpu_tagged_count && play.frames[play.gpu_cursor].gpu_tag < tag)
+		play.gpu_cursor++;
+	for (i = play.gpu_cursor; i < play.gpu_tagged_count; i++)
+	{
+		if (play.frames[i].gpu_tag == tag)
+		{
+			play.frames[i].gpu_ms = (double)nanoseconds * 1.0e-6;
+			play.frames[i].gpu_tagged = 1;
+			if (i == play.gpu_cursor)
+				play.gpu_cursor++;
+			return;
+		}
+		if (play.frames[i].gpu_tag > tag)
+			return;
+	}
+}
+
 /* (the render thread) a frame's end has been played */
 static void frame_closed(void)
 {
@@ -1129,7 +1155,8 @@ static void frame_closed(void)
 
 		measure->interval_ms = (now - play.last_end) * 1000.0;
 		measure->cpu_ms = statistics.cpu_ms;
-		measure->gpu_ms = statistics.gpu_ms;
+		if (!measure->gpu_tagged)
+			measure->gpu_ms = statistics.gpu_ms;
 		measure->compile_ms = statistics.compile_ms;
 		measure->draws = statistics.draws;
 		measure->compiles = statistics.compiles;
@@ -1509,6 +1536,15 @@ static void outer_present(void *context, uint32_t back_buffer)
 
 static void outer_frame_end(void *context)
 {
+	if (play.measuring && play.frames && play.frame >= play.first_frame && play.frame <= play.last_frame &&
+		play.loop < play.loops)
+	{
+		size_t slot = (size_t)play.loop * (play.last_frame - play.first_frame + 1) + (play.frame - play.first_frame);
+
+		play.frames[slot].gpu_tag = host_render_stream_frame_playing();
+		if (slot + 1 > play.gpu_tagged_count)
+			play.gpu_tagged_count = slot + 1;
+	}
 	play.inner->frame_end(context);
 	/* (a frame inspected that presented nothing) */
 	if (inspect.ids_active && play.frame == inspect.frame)
@@ -6152,6 +6188,7 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 	/* (nor the frames' own GPU times: the recording's guest memory past
 	the pipelines' states, an older one's, holds no table for them) */
 	host_render_stream_gpu_frames(0);
+	host_render_stream_set_gpu_frame_listener(replay_gpu_frame);
 
 	/* the ring's header, as it was when the recording began */
 	ring = host_pointer(recording.header.ring_address);
@@ -6199,6 +6236,9 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 		pthread_join(thread, NULL);
 	}
 	host_render_stream_close();
+	if (platform->gpu_time_drain)
+		platform->gpu_time_drain();
+	host_render_stream_set_gpu_frame_listener(NULL);
 	if (!serving)
 	{
 		double seconds = seconds_now() - started;

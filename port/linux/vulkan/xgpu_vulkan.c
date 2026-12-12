@@ -3706,6 +3706,24 @@ int xgpu_vulkan_gpu_time_read_tagged(double *milliseconds, uint32_t *tag)
 	return 1;
 }
 
+void xgpu_vulkan_gpu_time_drain(void)
+{
+	double milliseconds;
+	uint32_t tag;
+
+	if (!vk.device || !vk.gpu_time_pool)
+		return;
+	xgpu_vulkan_wait(xgpu_vulkan_fence());
+	while (xgpu_vulkan_gpu_time_read_tagged(&milliseconds, &tag))
+	{
+		vk.statistics.gpu_milliseconds += milliseconds;
+		vk.statistics.gpu_frames++;
+		vk.gpu_nanoseconds += (uint64_t)(milliseconds * 1e6);
+		if (tag && vk.gpu_frame_listener)
+			vk.gpu_frame_listener(tag, (uint64_t)(milliseconds * 1e6));
+	}
+}
+
 /* ---------- HALO_VULKAN_DRAW_TIMES (measuring)
 
 Every Nth frame (the setting's number), a timestamp at the bottom of the
