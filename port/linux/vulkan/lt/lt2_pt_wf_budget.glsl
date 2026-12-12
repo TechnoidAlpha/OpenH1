@@ -29,3 +29,39 @@ bool wf_gi_defer(uint meta, uint phase)
     uint mask = deviation <= 2u && draws >= 12u ? 3u : 1u;
     return (phase & mask) != 0u;
 }
+
+#ifdef WF_QUEUE_BUCKETS
+// Each invocation contributes 0..3 consecutive rays or 0..1 material hits.
+// Intersect ballots for the bucket index bits to get all peers in one pass.
+// The two count bits give the weighted prefix within that peer set.
+shared uint s_bucket_count[WF_QUEUE_BUCKETS];
+shared uint s_subgroup_start[4 * WF_QUEUE_BUCKETS];
+
+uint wf_queue_offset(uint bucket, uint count)
+{
+    if (gl_NumSubgroups > 4u)
+    {
+        // Small subgroups have little contention. Keep shared memory bounded.
+        uint offset = count > 0u ? atomicAdd(s_bucket_count[bucket], count) : 0u;
+        barrier();
+        return offset;
+    }
+
+    uvec4 peers = uvec4(~0u);
+    for (uint bit = 1u; bit < WF_QUEUE_BUCKETS; bit <<= 1u)
+    {
+        bool set = (bucket & bit) != 0u;
+        uvec4 mask = subgroupBallot(set);
+        peers &= set ? mask : ~mask;
+    }
+    uvec4 lo = peers & subgroupBallot((count & 1u) != 0u);
+    uvec4 hi = peers & subgroupBallot((count & 2u) != 0u);
+    uint offset = subgroupBallotExclusiveBitCount(lo) + 2u * subgroupBallotExclusiveBitCount(hi);
+    uint index = gl_SubgroupID * WF_QUEUE_BUCKETS + bucket;
+    uint total = subgroupBallotBitCount(lo) + 2u * subgroupBallotBitCount(hi);
+    if (count > 0u && offset == 0u)
+        s_subgroup_start[index] = atomicAdd(s_bucket_count[bucket], total);
+    barrier();
+    return count > 0u ? s_subgroup_start[index] + offset : 0u;
+}
+#endif

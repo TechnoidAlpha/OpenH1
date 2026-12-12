@@ -7,6 +7,11 @@
 #ifndef LT2_PT_WF_COMMON_GLSL
 #define LT2_PT_WF_COMMON_GLSL
 
+// Shade, combine and reuse must agree on the glossy history encoding.
+#ifndef WF_DIRECTIONAL
+#define WF_DIRECTIONAL 1
+#endif
+
 #include "lt2_weather_surface.glsl"
 
 // ---------- flags (own.seed.w)
@@ -729,9 +734,12 @@ vec3 wf_unpack_rgb9e5(uint p)
 //        bits  3..7  = M (0..31)
 //        bits  8..15 = glossy normal residual or GI carry, age and change
 //        bits 16..31 = wf_pack_bump16(n_s) (8+8 snorm octahedral normal)
-// RAD (RG32_UINT for both the initial sample and temporal history):
+// GI RAD (RG32_UINT for both the initial sample and temporal history):
 //   x: wf_pack_rgb9e5(L_o) (shared-exponent HDR RGB9E5)
 //   y: floatBitsToUint(W) (full FP32 weight, zero for initial samples)
+// Directional glossy RAD keeps the two components separate. Initially both
+// are incident RGB9E5. History stores W * L_diffuse and the already shaded
+// local reflection. Only the first component can be reconnected.
 #define WF_RES_KIND_NONE    0u
 #define WF_RES_KIND_SURFACE 1u
 #define WF_RES_KIND_SKY     2u
@@ -878,6 +886,50 @@ float wf_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
 }
 
 // ---------- ReSTIR Glossy sample store + exact GGX target/VNDF/Jacobian helpers
+// A change of scale L' = L / s, W' = W * s leaves both W * target and
+// every pairwise balance ratio invariant. Store W * L with a shared FP32
+// exponent, unpacking normalized RGB for FP16 shading and the scale as W.
+// Keeping the exponent range matters for rays in the tails of the VNDF.
+uint wf_pack_weighted_radiance(vec3 L, float W)
+{
+    vec3 weighted = L * W;
+    float peak = max(weighted.r, max(weighted.g, weighted.b));
+    if (!(peak > 0.0) || isinf(peak) || any(isnan(weighted)))
+        return 0u;
+    uint exponent = floatBitsToUint(peak) >> 23u;
+    if (exponent == 0u)
+        return 0u;
+    vec3 normalized = weighted / uintBitsToFloat(exponent << 23u);
+    uvec3 rgb = uvec3(round(normalized * 128.0));
+    if (any(greaterThanEqual(rgb, uvec3(256u))) && exponent < 254u)
+    {
+        ++exponent;
+        rgb = uvec3(round(normalized * 64.0));
+    }
+    rgb = min(rgb, uvec3(255u));
+    return rgb.r | (rgb.g << 8u) | (rgb.b << 16u) | (exponent << 24u);
+}
+
+void wf_spec_unpack_history(uvec2 raw, out vec3 L, out float W)
+{
+#if WF_DIRECTIONAL
+    L = vec3(uvec3(raw.x, raw.x >> 8u, raw.x >> 16u) & 255u) * (1.0 / 128.0);
+    W = uintBitsToFloat((raw.x >> 24u) << 23u);
+#else
+    wf_res_unpack_rad(raw, L, W);
+#endif
+}
+
+// Share the existing incident-radiance limit between the two lobes. Their
+// sum at the sampled view must equal the original unsplit estimate.
+void wf_spec_split(vec3 total, vec3 diffuse, float cap, out vec3 reusable, out vec3 local)
+{
+    float lum = wf_luminance(total);
+    float scale = lum > cap ? cap / lum : 1.0;
+    reusable = min(total, diffuse) * scale;
+    local = total * scale - reusable;
+}
+
 void wf_spec_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, vec3 n_s)
 {
     float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0;
@@ -912,18 +964,18 @@ float wf_spec_vndf_pdf_pi(PtVertex v, vec3 wi)
     return alpha2 / max(2.0 * den * den * (nv + sv), 1.0e-14);
 }
 
-// ReSTIR Glossy target function p_hat(v, r) = lum(L_o * pt_specular(vs, wi)) * max(dot(v.n, wi), 0)
-// using vs.roughness = max(v.roughness, 0.10), matching wf_spec_vndf_pdf_pi() and final shading.
-float wf_spec_target(PtVertex v, vec4 pos, vec3 n_s, vec3 L_o, out vec3 wi)
+// Both parts of a fresh glossy sample use this receiver response and
+// the same VNDF proposal, even if only one part carries light.
+vec3 wf_spec_response(PtVertex v, vec4 pos, vec3 n_s, out vec3 wi)
 {
     wi = vec3(0.0);
     if (pos.w == 0.0)
-        return 0.0;
+        return vec3(0.0);
     if (pos.w < 0.0)
     {
         float l2 = dot(pos.xyz, pos.xyz);
         if (!(l2 > 1.0e-8))
-            return 0.0;
+            return vec3(0.0);
         wi = pos.xyz * inversesqrt(l2);
     }
     else
@@ -931,19 +983,24 @@ float wf_spec_target(PtVertex v, vec4 pos, vec3 n_s, vec3 L_o, out vec3 wi)
         vec3 to = pos.xyz - v.p;
         float d2 = dot(to, to);
         if (!(d2 > 1.0e-6))
-            return 0.0;
+            return vec3(0.0);
         wi = to * inversesqrt(d2);
         if (!(dot(n_s, -wi) > 1.0e-3))
-            return 0.0;
+            return vec3(0.0);
     }
     if (dot(v.face, wi) <= 0.0)
-        return 0.0;
+        return vec3(0.0);
     float cos_v = dot(v.n, wi);
     if (!(cos_v > 0.0))
-        return 0.0;
+        return vec3(0.0);
     PtVertex vs = v;
     vs.roughness = max(v.roughness, 0.10);
-    return wf_luminance(L_o * pt_specular(vs, wi)) * cos_v;
+    return pt_specular(vs, wi) * cos_v;
+}
+
+float wf_spec_target(PtVertex v, vec4 pos, vec3 n_s, vec3 L_o, out vec3 wi)
+{
+    return wf_luminance(L_o * wf_spec_response(v, pos, n_s, wi));
 }
 
 float wf_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
@@ -3044,9 +3101,8 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
 }
 
 #ifdef WF_USE_SHARC
-// Subgroup-coalesced SHaRC hash-table accumulation: resolves or claims the bucket slot per lane,
-// then merges active lanes writing to the exact same slot via subgroup ballot/arithmetic so only
-// one leader lane issues global atomicAdds per distinct voxel in the subgroup.
+// Resolve or claim the bucket per lane, then combine coherent samples in
+// sharc_add_sample without serializing the subgroup over distinct voxels.
 void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
 {
     if (any(isnan(radiance)) || any(isinf(radiance)) || any(lessThan(radiance, vec3(0.0))))
@@ -3110,40 +3166,8 @@ void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
         }
     }
 
-    if (slot == 0xFFFFFFFFu || atomicOr(lt2_buffers[SHARC_BUF].words[slot + 5u], 0u) >= SHARC_MAX_ACCUM_SAMPLES)
-        return;
-
-#ifdef WF_HAVE_SUBGROUP_SHARC
-    uvec3 q = uvec3(round(rad * SHARC_SCALE));
-    bool done = false;
-    // Hard-bounded peel loop (max 64 iterations) with direct break + scalar fallback:
-    // guarantees termination even on drivers without SPV_KHR_maximal_reconvergence.
-    for (uint iter = 0u; iter < 64u; ++iter)
-    {
-        uint leader_slot = subgroupBroadcastFirst(slot);
-        if (slot == leader_slot)
-        {
-            uvec3 sum_q = subgroupAdd(q);
-            uint sum_n = subgroupAdd(1u);
-            if (subgroupElect())
-            {
-                if (sum_q.r != 0u)
-                    atomicAdd(lt2_buffers[SHARC_BUF].words[leader_slot + 2u], sum_q.r);
-                if (sum_q.g != 0u)
-                    atomicAdd(lt2_buffers[SHARC_BUF].words[leader_slot + 3u], sum_q.g);
-                if (sum_q.b != 0u)
-                    atomicAdd(lt2_buffers[SHARC_BUF].words[leader_slot + 4u], sum_q.b);
-                atomicAdd(lt2_buffers[SHARC_BUF].words[leader_slot + 5u], sum_n);
-            }
-            done = true;
-            break;
-        }
-    }
-    if (!done)
+    if (slot != 0xFFFFFFFFu)
         sharc_add_sample(slot, rad);
-#else
-    sharc_add_sample(slot, rad);
-#endif
 }
 #endif
 
@@ -3484,7 +3508,10 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
             vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
             vec3 cached_rad;
             if (sharc_query(query_p, v.face, pass.camera[0].xyz, cached_rad))
+            {
                 rad = cached_rad;
+                sharc_rad = cached_rad;
+            }
         }
     }
 #endif
@@ -3498,7 +3525,20 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     else if (spec_capture)
     {
         ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
+#if WF_DIRECTIONAL
+        // The cache accumulator excludes specular direct lighting, glossy
+        // terminal paths and reflected sky. Those depend on the outgoing
+        // direction at v, which changes when the path is reconnected.
+        vec3 reusable, local;
+        wf_spec_split(out_rt * rad, out_rt * sharc_rad,
+            (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0, reusable, local);
+        imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], ray_pixel,
+            wf_res_pack_pos(vec4(v.p, max(hit_t, 1.0e-4)), v.face, 1u, 0.0, true));
+        imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel,
+            uvec4(wf_pack_rgb9e5(reusable), wf_pack_rgb9e5(local), 0u, 0u));
+#else
         wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), out_rt * rad, v.face);
+#endif
     }
     else
     {

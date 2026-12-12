@@ -154,7 +154,8 @@ void main()
         uint c_M;
         bool c_elig_unused;
         wf_spec_unpack_pos(spec_pos_raw, c_pos, c_ns_f, c_M, c_elig_unused);
-        wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_CURR, pixel).xy, c_L_f, c_W);
+        uvec2 center_rad = lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_CURR, pixel).xy;
+        wf_spec_unpack_history(center_rad, c_L_f, c_W);
         f16vec3 c_ns = wf_to_f16_nrm(c_ns_f);
         f16vec3 c_L = wf_to_f16_rad(c_L_f);
 
@@ -264,7 +265,7 @@ void main()
                 continue;
             vec3 rL;
             float rW;
-            wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_CURR, q).xy, rL, rW);
+            wf_spec_unpack_history(lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_CURR, q).xy, rL, rW);
             float target = wf_spec_target(v, rpos, rns, rL, unused_wi);
             if (!(target > 0.0))
                 continue;
@@ -376,6 +377,11 @@ void main()
             }
         }
 
+#if WF_DIRECTIONAL
+        // This component was traced at the center and already divided by
+        // the VNDF PDF. A blocked or empty spatial winner cannot erase it.
+        spec_rad += wf_unpack_rgb9e5(center_rad.y);
+#endif
         WF_RECORD(pixel, 13u, vec4(spec_rad, hit_dist));
         // Defer LT2_IMAGE_FINAL right-half write until after the uniform 3x3 LDS specular firefly check.
         ivec2 spec_px = pixel + ivec2(pass.size.x, 0);

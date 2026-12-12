@@ -14,14 +14,14 @@
 #include "lt2_pt_sharc.glsl"
 #define WF_NEED_RAY_OPS
 #include "lt2_pt_wf_common.glsl"
+#define WF_QUEUE_BUCKETS (WF_BSP_MAT_BUCKETS + WF_MODEL_MAT_BUCKETS)
+#include "lt2_pt_wf_budget.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // Bucket hits by material within each workgroup before appending to the
 // shared queue. Similar hits tend to use the same texture descriptors.
-shared uint s_bsp_count[WF_BSP_MAT_BUCKETS];
 shared uint s_bsp_base[WF_BSP_MAT_BUCKETS];
-shared uint s_model_count[WF_MODEL_MAT_BUCKETS];
 shared uint s_model_base[WF_MODEL_MAT_BUCKETS];
 
 // Minimal helpers needed by lt2_glow_draw.glsl (avoids pulling material.glsl).
@@ -165,10 +165,8 @@ bool wf_sharc_bounce(vec3 p, vec3 jittered, vec3 face, bool refresh, bool diffus
 void main()
 {
     uint lane = gl_LocalInvocationIndex;
-    if (lane < WF_BSP_MAT_BUCKETS)
-        s_bsp_count[lane] = 0u;
-    if (lane < WF_MODEL_MAT_BUCKETS)
-        s_model_count[lane] = 0u;
+    if (lane < WF_QUEUE_BUCKETS)
+        s_bucket_count[lane] = 0u;
     barrier();
 
     uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
@@ -392,51 +390,16 @@ void main()
         }
     }
 
-    // Compute-SER: workgroup-local LDS histogram + prefix sum by material ID before flushing.
-    uint bsp_local_off = 0u;
-#ifdef GL_KHR_shader_subgroup_ballot
-    for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
-    {
-        uvec4 ballot = subgroupBallot(push_bsp && bsp_bucket == b);
-        uint sg_sum = subgroupBallotBitCount(ballot);
-        uint sg_off = subgroupBallotExclusiveBitCount(ballot);
-        uint sg_base = 0u;
-        if (subgroupElect() && sg_sum > 0u)
-            sg_base = atomicAdd(s_bsp_count[b], sg_sum);
-        sg_base = subgroupBroadcastFirst(sg_base);
-        if (push_bsp && bsp_bucket == b)
-            bsp_local_off = sg_base + sg_off;
-    }
-#else
-    if (push_bsp)
-        bsp_local_off = atomicAdd(s_bsp_count[bsp_bucket], 1u);
-#endif
-
-    uint model_local_off = 0u;
-#ifdef GL_KHR_shader_subgroup_ballot
-    for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
-    {
-        uvec4 ballot = subgroupBallot(push_model && model_bucket == b);
-        uint sg_sum = subgroupBallotBitCount(ballot);
-        uint sg_off = subgroupBallotExclusiveBitCount(ballot);
-        uint sg_base = 0u;
-        if (subgroupElect() && sg_sum > 0u)
-            sg_base = atomicAdd(s_model_count[b], sg_sum);
-        sg_base = subgroupBroadcastFirst(sg_base);
-        if (push_model && model_bucket == b)
-            model_local_off = sg_base + sg_off;
-    }
-#else
-    if (push_model)
-        model_local_off = atomicAdd(s_model_count[model_bucket], 1u);
-#endif
-    barrier();
+    // The two queues share a single classification. Each hit belongs to
+    // exactly one of the eight structure or four model material buckets.
+    uint bucket = push_model ? WF_BSP_MAT_BUCKETS + model_bucket : bsp_bucket;
+    uint local_off = wf_queue_offset(bucket, uint(push_bsp || push_model));
 
     if (lane == 0u)
     {
         uint bsp_total = 0u;
         for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
-            bsp_total += s_bsp_count[b];
+            bsp_total += s_bucket_count[b];
         uint wg_bsp_base = bsp_total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[7], bsp_total) : 0u;
         if (bsp_total > 0u)
             wf_indirect_update(4u, wg_bsp_base, min(wg_bsp_base + bsp_total, own.wf.z));
@@ -444,14 +407,14 @@ void main()
         for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
         {
             s_bsp_base[b] = run;
-            run += s_bsp_count[b];
+            run += s_bucket_count[b];
         }
     }
     else if (lane == 1u)
     {
         uint model_total = 0u;
         for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
-            model_total += s_model_count[b];
+            model_total += s_bucket_count[WF_BSP_MAT_BUCKETS + b];
         uint wg_model_base = model_total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[11], model_total) : 0u;
         if (model_total > 0u)
             wf_indirect_update(8u, wg_model_base, min(wg_model_base + model_total, own.wf.z));
@@ -459,20 +422,20 @@ void main()
         for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
         {
             s_model_base[b] = run;
-            run += s_model_count[b];
+            run += s_bucket_count[WF_BSP_MAT_BUCKETS + b];
         }
     }
     barrier();
 
     if (push_bsp)
     {
-        uint dst = s_bsp_base[bsp_bucket] + bsp_local_off;
+        uint dst = s_bsp_base[bsp_bucket] + local_off;
         if (dst < own.wf.z)
             wf_hit_bsp_write(dst, ray_idx, hit_t, h_bsp_prim, h_bary, h_through, h_instance);
     }
     else if (push_model)
     {
-        uint dst = s_model_base[model_bucket] + model_local_off;
+        uint dst = s_model_base[model_bucket] + local_off;
         if (dst < own.wf.z)
             wf_hit_model_write(dst, ray_idx, hit_t, h_primitive, h_instance, h_sbt, h_custom, h_geom, h_bary, h_through);
     }

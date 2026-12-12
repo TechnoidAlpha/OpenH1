@@ -138,16 +138,37 @@ uint sharc_pack_bn(float b, uint frame_age, uint history_n)
 
 void sharc_add_sample(uint at, vec3 rad)
 {
+    uvec3 q = uvec3(round(rad * SHARC_SCALE));
+    uint count = 1u;
+#ifdef WF_HAVE_SUBGROUP_SHARC
+    // Combine hot voxels while each reduction removes at least four
+    // writers. As soon as addresses scatter, let the remaining lanes
+    // update their cells concurrently. Bound the loop even on drivers
+    // without maximal reconvergence. Round before summing.
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        bool same = at == subgroupBroadcastFirst(at);
+        if (subgroupBallotBitCount(subgroupBallot(same)) < 4u)
+            break;
+        if (same)
+        {
+            q = subgroupAdd(q);
+            count = subgroupAdd(1u);
+            if (!subgroupElect())
+                return;
+            break;
+        }
+    }
+#endif
     if (atomicOr(lt2_buffers[SHARC_BUF].words[at + 5u], 0u) >= SHARC_MAX_ACCUM_SAMPLES)
         return;
-    uvec3 q = uvec3(round(rad * SHARC_SCALE));
     if (q.r != 0u)
         atomicAdd(lt2_buffers[SHARC_BUF].words[at + 2u], q.r);
     if (q.g != 0u)
         atomicAdd(lt2_buffers[SHARC_BUF].words[at + 3u], q.g);
     if (q.b != 0u)
         atomicAdd(lt2_buffers[SHARC_BUF].words[at + 4u], q.b);
-    atomicAdd(lt2_buffers[SHARC_BUF].words[at + 5u], 1u);
+    atomicAdd(lt2_buffers[SHARC_BUF].words[at + 5u], count);
 }
 
 // Shading overlaps bucket insertion. Only those passes need atomic key

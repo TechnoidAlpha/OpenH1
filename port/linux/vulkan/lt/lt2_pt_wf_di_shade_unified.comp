@@ -25,6 +25,7 @@
 #define WF_NO_PRIMARY_VIS
 #define WF_NEED_UNIFIED_DI
 #include "lt2_pt_wf_common.glsl"
+#define WF_QUEUE_BUCKETS WF_RAY_BUCKETS
 #include "lt2_pt_wf_budget.glsl"
 #include "lt2_pt_wf_di_helpers.glsl"
 
@@ -32,7 +33,6 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 // Compute-SER: 8-bucket per-workgroup ray compaction (when WF_FLAG_RAY_SORT is off),
 // and 128-bin global ray-direction histogram (when WF_FLAG_RAY_SORT is on).
-shared uint s_bucket_count[WF_RAY_BUCKETS];
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
 
@@ -668,27 +668,7 @@ void main()
     }
     else
     {
-        // Compute-SER: Coherent 8-bucket workgroup compaction via subgroup reduction before LDS atomics
-        // (<=8 LDS atomics on Wave64, <=16 on Wave32; s_bucket_count[0..7] was zeroed above).
-#ifdef GL_KHR_shader_subgroup_arithmetic
-        for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
-        {
-            uint c = (ray_count > 0u && ray_bucket == b) ? ray_count : 0u;
-            uint sg_sum = subgroupAdd(c);
-            uint sg_off = subgroupExclusiveAdd(c);
-            uint sg_base = 0u;
-            if (subgroupElect() && sg_sum > 0u)
-                sg_base = atomicAdd(s_bucket_count[b], sg_sum);
-            sg_base = subgroupBroadcastFirst(sg_base);
-            if (ray_count > 0u && ray_bucket == b)
-                local_off = sg_base + sg_off;
-        }
-#else
-        if (ray_count > 0u)
-            local_off = atomicAdd(s_bucket_count[ray_bucket], ray_count);
-#endif
-        barrier();
-
+        local_off = wf_queue_offset(ray_bucket, ray_count);
         if (lid == 0u)
         {
             uint total = 0u;

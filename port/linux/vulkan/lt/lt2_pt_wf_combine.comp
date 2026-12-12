@@ -42,6 +42,14 @@ float wf_temporal_weight(float W, float target, float limit)
     return limit > 0.0 && W * target > limit ? limit / target : W;
 }
 
+// The local estimate is conditional on a glossy VNDF draw, just like the
+// reservoir. Include zero observations. A diffuse turn adds no observation.
+vec3 wf_directional_mean(vec3 fresh, uint draws, vec3 history, uint previous_draws)
+{
+    uint total = draws + previous_draws;
+    return total > 0u ? (float(draws) * fresh + float(previous_draws) * history) / float(total) : vec3(0.0);
+}
+
 void main()
 {
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
@@ -83,6 +91,7 @@ void main()
     bool first_person = false;
     bool gi_eligible = false;
     bool spec_eligible = false;
+    bool traced_glossy = false;
     bool single_sample = false;
     ivec2 offset = ivec2(pass.size.x, 0);
     vec4 primary_d = vec4(0.0), primary_s = vec4(0.0);
@@ -133,6 +142,7 @@ void main()
                 bool is_spec;
                 float ray_dist;
                 wf_result_read(idx, rgb, is_spec, ray_dist);
+                traced_glossy = traced_glossy || is_spec;
                 if (ray_dist > 0.0 && hit_distance == 0.0)
                     hit_distance = ray_dist;
                 if (!any(isnan(rgb)) && !any(isinf(rgb)))
@@ -519,24 +529,37 @@ void main()
     f16vec3 s_init_L = f16vec3(0.0);
     f16vec3 s_init_ns = wf_to_f16_nrm(sv.n);
     float s_init_W = 0.0, s_init_p_hat = 0.0;
+    vec3 local_fresh = vec3(0.0);
     if (s_has_init)
     {
-        vec3 s_init_L_f = wf_unpack_rgb9e5(lt2_fetch_uint(WF_IMG_SPEC_INIT_RAD, pixel).x);
+        uvec2 initial = lt2_fetch_uint(WF_IMG_SPEC_INIT_RAD, pixel).xy;
+        vec3 s_init_L_f = wf_unpack_rgb9e5(initial.x);
         s_init_L = wf_to_f16_rad(s_init_L_f);
         s_init_ns = wf_to_f16_nrm(s_init_ns_f);
         vec3 s_init_wi;
-        s_init_p_hat = wf_spec_target(sv, s_init_pos, vec3(s_init_ns), vec3(s_init_L), s_init_wi);
-        if (s_init_p_hat > 0.0)
+        vec3 response = wf_spec_response(sv, s_init_pos, vec3(s_init_ns), s_init_wi);
+        s_init_p_hat = wf_luminance(vec3(s_init_L) * response);
+        if (s_init_p_hat > 0.0 || initial.y != 0u)
         {
             float p_src = wf_spec_vndf_pdf_pi(sv, s_init_wi);
             if (p_src > 0.0)
-                s_init_W = 1.0 / p_src;
+            {
+                s_init_W = s_init_p_hat > 0.0 ? 1.0 / p_src : 0.0;
+#if WF_DIRECTIONAL
+                local_fresh = wf_unpack_rgb9e5(initial.y) * (response / p_src);
+#endif
+            }
         }
     }
     bool interleaved = wf_interleave(single_sample, gi_eligible, spec_eligible);
     uint s_M0 = wf_glossy_draws(interleaved, pixel, s_init_elig, s_init_M_raw);
+#if WF_DIRECTIONAL
+    // A ray ending on a sealed backface also counts as a zero draw.
+    s_M0 = max(s_M0, uint(traced_glossy));
+#endif
 
     bool s_has_prev = false;
+    uint local_previous = 0u;
     vec4 s_prev_pos = vec4(0.0);
     f16vec3 s_prev_L = f16vec3(0.0), s_prev_ns = wf_to_f16_nrm(sv.n);
     float s_prev_W = 0.0;
@@ -593,7 +616,9 @@ void main()
                         s_prev_ns = wf_to_f16_nrm(tmp_ns);
                         s_prev_M = tmp_M;
                         vec3 s_prev_L_f;
-                        wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_PREV, s_prev).xy, s_prev_L_f, s_prev_W);
+                        uvec2 previous_rad = lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_PREV, s_prev).xy;
+                        wf_spec_unpack_history(previous_rad, s_prev_L_f, s_prev_W);
+                        local_previous = previous_rad.y;
                         s_prev_L = wf_to_f16_rad(s_prev_L_f);
                         svp.p = pass.previous[0].xyz + wf_prev_pixel_ray(s_prev, prev_surf.z) * prev_depth;
                         svp.v = normalize(pass.previous[0].xyz - svp.p);
@@ -709,5 +734,15 @@ void main()
     WF_RECORD(pixel, 8u, vec4(s_init_W, s_out_M, s_out_W, s_carried ? 1.0 : 0.0));
     uvec4 packed_spec = wf_spec_pack_pos(s_out_W > 0.0 ? s_out_pos : vec4(0.0), vec3(s_out_ns), s_out_M, s_surf, sv.n);
     imageStore(lt2_uint_out[WF_IMG_SPEC_RES_POS_CURR], pixel, wf_temporal_pos(packed_spec, true, s_carried));
+#if WF_DIRECTIONAL
+    // The outgoing direction is tied to this receiver. Never use the chosen
+    // reservoir's weight or its spatial neighbors for the directional term.
+    bool overlap = s_has_prev && wf_spec_overlap(sv, svp.n, svp.v, svp.roughness);
+    vec3 local = wf_directional_mean(local_fresh, s_M0, wf_unpack_rgb9e5(local_previous),
+        overlap ? s_prev_M : 0u);
+    imageStore(lt2_uint_out[WF_IMG_SPEC_RES_RAD_CURR], pixel,
+        uvec4(wf_pack_weighted_radiance(vec3(s_out_L), s_out_W), wf_pack_rgb9e5(local), 0u, 0u));
+#else
     imageStore(lt2_uint_out[WF_IMG_SPEC_RES_RAD_CURR], pixel, wf_res_pack_rad(vec3(s_out_L), s_out_W));
+#endif
 }
