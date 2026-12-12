@@ -261,6 +261,7 @@ void main()
     float hit_dist = 0.0;
 
     // ---------- Pass 1: Fused ReSTIR Glossy Temporal + 8x8 Shared Disocclusion Spatial + Visibility
+    if (restir_spec)
     {
         uvec4 spec_pos_packed = uvec4(0u);
         uvec2 spec_rad_packed = uvec2(0u);
@@ -481,7 +482,8 @@ void main()
                     }
 
                     float w_sum = w0 + w1;
-                    c_M = min(s_M0 + s_prev_M, 12u);
+                    uint spec_max_m = own.wf.w > 0u ? own.wf.w : 12u;
+                    c_M = min(s_M0 + s_prev_M, spec_max_m);
                     if (w_sum > 0.0 && !isinf(w_sum) && !isnan(w_sum))
                     {
                         if (w1 > 0.0 && (w0 <= 0.0 || wf_blue_scalar(pixel, 6u) * w_sum < w1))
@@ -687,9 +689,11 @@ void main()
         }
     }
 
-    barrier();
+    if (restir_spec && restir_gi)
+        barrier();
 
     // ---------- Pass 2: Fused ReSTIR GI Temporal + 8x8 Shared Disocclusion Spatial + Visibility
+    if (restir_gi)
     {
         uvec4 gi_pos_packed = uvec4(0u);
         uvec2 gi_rad_packed = uvec2(0u);

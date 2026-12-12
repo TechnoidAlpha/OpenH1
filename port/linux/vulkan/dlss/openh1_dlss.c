@@ -523,7 +523,8 @@ static int feature_evaluate(VkCommandBuffer commands, void *feature, const struc
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_MotionVectors, &motion);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_TransparencyMask, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_ExposureTexture, NULL);
-	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask,
+		frame->bias_current_color_mask.view ? &bias_mask : NULL);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, frame->jitter[0]);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, frame->jitter[1]);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Sharpness, 0.0f);
@@ -622,7 +623,7 @@ static void *rr_create(VkCommandBuffer commands, const struct openh1_dlss_rr_cre
 static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct openh1_dlss_rr_frame *frame)
 {
 	NVSDK_NGX_Parameter *parameters = module.parameters;
-	NVSDK_NGX_Resource_VK color, diffuse_albedo, specular_albedo, normals, depth, motion, hit_distance, output;
+	NVSDK_NGX_Resource_VK color, diffuse_albedo, specular_albedo, normals, depth, motion, hit_distance, bias_mask, output;
 	NVSDK_NGX_Result result;
 	const uint32_t *corner = frame->corner;
 
@@ -635,6 +636,7 @@ static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 	depth = resource(&frame->depth, 0);
 	motion = resource(&frame->motion, 0);
 	hit_distance = resource(&frame->specular_hit_distance, 0);
+	bias_mask = resource(&frame->bias_current_color_mask, 0);
 	output = resource(&frame->output, 1);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_Color, &color);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_Output, &output);
@@ -648,7 +650,8 @@ static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 		frame->specular_hit_distance.view ? &hit_distance : NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_TransparencyMask, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_ExposureTexture, NULL);
-	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask,
+		frame->bias_current_color_mask.view ? &bias_mask : NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX,
 		(void *)frame->world_to_view);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX,
@@ -672,6 +675,8 @@ static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_Y, corner[1]);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance_Subrect_Base_X, corner[0]);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance_Subrect_Base_Y, corner[1]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X, corner[0]);
+	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y, corner[1]);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, 0);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, 0);
 	NVSDK_NGX_Parameter_SetUI(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, frame->render[0]);
@@ -687,6 +692,7 @@ static int rr_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_SpecularAlbedo, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_GBuffer_Normals, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance, NULL);
+	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, NULL);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, NULL);
 	if (NVSDK_NGX_FAILED(result))

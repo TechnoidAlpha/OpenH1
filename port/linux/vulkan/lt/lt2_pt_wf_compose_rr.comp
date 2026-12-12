@@ -1,0 +1,173 @@
+// Wavefront PT Ultra-Lean Direct DLSS-RR Compose (used when both ReSTIR GI and ReSTIR Glossy are off):
+// Zero shared memory, zero temporal reservoirs, zero barriers, zero visibility rays.
+// Sums WF_BUF_RESULTS onto WF_IMG_PRIM_RAD, writes LT2_IMAGE_PT_RR_DISTANCE, writes LT2_IMAGE_FINAL
+// left half (for forward transparent rt_bounce_add), and fuses linear->display compose directly into
+// LT2_IMAGE_COMPOSE_OUT + WF_IMG_PRE_TRANSP at maximum Ada warp occupancy.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define WF_HAVE_FP16 1
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "fog.glsl"
+#include "pt_display.glsl"
+#include "lt2_pt_wf_common.glsl"
+#include "lt2_pt_wf_compose.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy) + pass.rectangle.xy;
+    if (pixel.x >= pass.rectangle.z || pixel.y >= pass.rectangle.w)
+        return;
+
+    bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+    bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
+    bool compose_out = (own.seed.w & WF_FLAG_COMPOSE_OUT) != 0u;
+    bool compose_clear = (own.seed.w & WF_FLAG_COMPOSE_CLEAR) != 0u;
+    bool compose_air = (own.seed.w & WF_FLAG_COMPOSE_AIR) != 0u;
+
+    if (all(equal(pixel, pass.rectangle.xy)))
+    {
+        int row = pass.size.y;
+        vec4 m0 = vec4(pass.corners);
+        vec4 m1 = vec4(pass.rectangle);
+        vec4 m2 = vec4(pass.size.x, own.read.x, own.read.y, 0);
+        vec4 m3 = vec4(own.full_corners);
+        vec4 m8 = vec4(1.0, 1.0, 0.0, 0.0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(0, 0), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(1, 0), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(2, 0), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(3, 0), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(4 + k, 0), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(8, 0), m8);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), m8);
+    }
+
+    uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
+        uint(pixel.x - pass.rectangle.x);
+    uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
+    uint first_ray = word & 0x00FFFFFFu;
+    uint ray_count = (word >> 24u) & 0x3u;
+    uint samples = (word >> 26u) & 0x3u;
+    bool first_person = (word & (1u << 28u)) != 0u;
+    bool rough_fold = (word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
+
+    if (samples == 0u && ray_count == 0u)
+    {
+        if (rr_guides)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+        if (compose_out)
+            wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
+        return;
+    }
+
+    PtVertex v;
+    uvec4 words = uvec4(0u), guide = uvec4(0u), surf0 = uvec4(0u);
+    bool present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
+    if (present)
+    {
+        float depth0 = uintBitsToFloat(surf0.y);
+        if (!(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
+            present = false;
+    }
+    if (!present)
+    {
+        if (rr_guides)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+        if (compose_out)
+            wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
+        return;
+    }
+
+    float spec_hit_distance = 0.0;
+    float any_hit_distance = 0.0;
+    vec3 bounce_d = vec3(0.0), bounce_s = vec3(0.0);
+    uint stride = own.wf.z;
+    for (uint k = 0u; k < ray_count; ++k)
+    {
+        uint idx = first_ray + k;
+        if (idx >= stride)
+            break;
+        vec3 rgb;
+        bool is_spec;
+        float ray_dist;
+        wf_result_read(idx, rgb, is_spec, ray_dist);
+        if (ray_dist > 0.0)
+        {
+            if (is_spec && spec_hit_distance == 0.0)
+                spec_hit_distance = ray_dist;
+            if (any_hit_distance == 0.0)
+                any_hit_distance = ray_dist;
+        }
+        if (!any(isnan(rgb)) && !any(isinf(rgb)))
+        {
+            if (is_spec)
+                bounce_s += rgb;
+            else
+                bounce_d += rgb;
+        }
+    }
+    float hit_distance = spec_hit_distance > 0.0 ? spec_hit_distance : any_hit_distance;
+
+    float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
+    vec3 bd = bounce_d * inv_samples;
+    vec3 bs = bounce_s * inv_samples;
+    if (playable)
+    {
+        float bd_lum = wf_luminance(bd);
+        if (bd_lum > 16.0)
+            bd *= 16.0 / bd_lum;
+        float bs_lum = wf_luminance(bs);
+        if (bs_lum > 16.0)
+            bs *= 16.0 / bs_lum;
+    }
+
+    uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, pixel).xy;
+    vec3 diffuse = wf_unpack_rgb9e5(prim_raw.x) + bd;
+    if (any(isnan(diffuse)) || any(isinf(diffuse)))
+        diffuse = vec3(0.0);
+    diffuse = max(diffuse, vec3(0.0));
+
+    vec3 spec_add = bs;
+    if (rough_fold && any(greaterThan(bd, vec3(0.0))))
+    {
+        vec3 fold_s = wf_spec_env_albedo(v.f0, v.f90, v.roughness, max(dot(v.n, v.v), 0.0)) * bd;
+        if (playable)
+            fold_s = wf_gi_clamp_radiance(fold_s, 12.0);
+        spec_add += fold_s;
+    }
+    vec3 specular = wf_unpack_rgb9e5(prim_raw.y) + spec_add;
+    if (any(isnan(specular)) || any(isinf(specular)))
+        specular = vec3(0.0);
+    specular = max(specular, vec3(0.0));
+
+    if (first_person && playable)
+    {
+        vec3 env_hint = max(diffuse + specular, vec3(0.0));
+        vec3 fp_floor = min(env_hint * 0.03, vec3(0.03)) + vec3(0.018);
+        diffuse = max(diffuse, fp_floor);
+    }
+
+    if (rr_guides)
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(max(hit_distance, 0.0), 0.0, 0.0, 0.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
+    if (compose_out)
+    {
+        vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+        if (albedo.a < 0.5)
+            wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
+        else
+            wf_compose_opaque(pixel, words, albedo.rgb, diffuse, specular, compose_air, rr_guides);
+    }
+}

@@ -681,7 +681,7 @@ void main()
             {
                 if (pure_mirror)
                     samples = 1u;
-                else if (can_spec)
+                else if (can_spec || (own.seed.w & WF_FLAG_RR) != 0u)
                     samples = first_person ? 2u : 1u;
                 else if (first_person)
                     samples = pt_mirror(v) ? 2u : 3u;

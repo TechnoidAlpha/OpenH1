@@ -49,7 +49,7 @@ static void barrier(VkCommandBuffer commands, VkPipelineStageFlags source, VkPip
 static void update(VkDevice device, uint32_t count, const VkWriteDescriptorSet *writes, uint32_t copies,
 	const VkCopyDescriptorSet *copy)
 {
-	assert(count == 3 && transfer_count < 2 && writes[2].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+	assert(count == 5 && transfer_count < 2 && writes[2].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 	transfer_views[transfer_count] = writes[2].pImageInfo->imageView;
 }
 

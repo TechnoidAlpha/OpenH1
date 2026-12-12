@@ -34,8 +34,9 @@ openh1_dlss.c is, which includes it (the DLSS add-on: tools/dlss_addon.py).
 /* ---------- the module's calls (its one export, openh1_dlss) */
 
 /* 2: Ray Reconstruction's calls after the first ones (a module of ABI 1
-still gives Super Resolution); 3: Frame Generation's after those */
-#define OPENH1_DLSS_ABI 3
+still gives Super Resolution); 3: Frame Generation's after those;
+4: bias_current_color_mask appended to openh1_dlss_rr_frame */
+#define OPENH1_DLSS_ABI 4
 
 /* an image the feature reads or writes (in the GENERAL layout): its view (a
 depth image's depth alone), size and format */
@@ -94,6 +95,8 @@ struct openh1_dlss_rr_frame
 	float jitter[2], motion_scale[2];
 	float world_to_view[16], view_to_clip[16];
 	int reset;
+	/* (ABI 4) reactive bias mask for forward transparents/particles/emissives (no view: none) */
+	struct openh1_dlss_image bias_current_color_mask;
 };
 
 /* (ABI 3) a Frame Generation feature: the size of the frames it reads and
@@ -202,7 +205,7 @@ int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
    whose DLSS upscale has been observed. They live until that view's upscale. */
 struct xgpu_vulkan_dlss_pt_frame
 {
-	struct xgpu_vulkan_image *normal_roughness, *diffuse_albedo, *specular_albedo, *hit_distance;
+	struct xgpu_vulkan_image *normal_roughness, *diffuse_albedo, *specular_albedo, *hit_distance, *pre_transp;
 	float camera[4][4];
 	int32_t rectangle[4];
 	int reset;

@@ -8,6 +8,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D scene;
 layout(binding = 1) uniform sampler2D albedo;
 layout(binding = 2, rgba16f) uniform writeonly image2D destination;
+layout(binding = 3) uniform sampler2D pre_transp;
+layout(binding = 4, r8) uniform writeonly image2D bias_mask;
 layout(push_constant) uniform Transfer { uint encode; } transfer;
 
 void main()
@@ -17,11 +19,23 @@ void main()
     if (any(greaterThanEqual(p, size)))
         return;
     vec4 color = texelFetch(scene, p, 0);
-    // Decode runs at guide resolution. Encode and the SR resize fallback
-    // can have a different size. Both shoulders are identity below the knee,
-    // so most pixels need neither coverage nor a rescaled guide address.
-    bool decode = transfer.encode != 1u;
-    bool encode = transfer.encode != 0u;
+    // Low two bits: 0 = decode (RR input), 1 = encode (RR output), 2 = SR fallback.
+    // Bit 2 (4u): also emit the DLSS-RR reactive bias mask from post- vs pre-transparent scene color.
+    uint mode = transfer.encode & 3u;
+    bool write_bias = (transfer.encode & 4u) != 0u;
+    bool decode = mode != 1u;
+    bool encode = mode != 0u;
+    if (write_bias)
+    {
+        vec3 cur_c = max(color.rgb, vec3(0.0));
+        vec3 cur_enc = clamp(cur_c / (1.0 + cur_c), 0.0, 1.0);
+        vec4 pre = texelFetch(pre_transp, p, 0);
+        vec3 diff = abs(cur_enc - pre.rgb);
+        float delta = max(diff.r, max(diff.g, diff.b));
+        float transp_bias = smoothstep(0.025, 0.18, delta);
+        float bias = clamp(max(transp_bias, pre.a), 0.0, 1.0);
+        imageStore(bias_mask, p, vec4(bias, 0.0, 0.0, 0.0));
+    }
     if (decode)
         color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(2.2));
     if (max(max(color.r, color.g), color.b) > pt_knee)

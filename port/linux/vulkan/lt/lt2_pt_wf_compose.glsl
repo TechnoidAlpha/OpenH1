@@ -181,6 +181,16 @@ vec3 wf_compose_dither(vec3 rgb, ivec2 pixel)
     return max(rgb + d * min(rgb * 255.0, vec3(1.0)), vec3(0.0));
 }
 
+void wf_compose_store_pre_transp(ivec2 pixel, vec3 out_rgb, float em_peak)
+{
+    if ((own.seed.w & WF_FLAG_PRE_TRANSP) == 0u)
+        return;
+    vec3 c = max(out_rgb, vec3(0.0));
+    vec3 enc = clamp(c / (1.0 + c), 0.0, 1.0);
+    float em_bias = smoothstep(0.6, 2.5, em_peak) * 0.65;
+    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(enc, em_bias));
+}
+
 void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
 {
     bool has_grid = textureSize(lt2_float[WF_COMPOSE_VOL_GRID], 0).x >= 3 * WF_COMPOSE_GRID_W;
@@ -201,6 +211,7 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
             if (!rr_target)
                 out_rgb = wf_compose_dither(out_rgb, pixel);
             imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, 1.0));
+            wf_compose_store_pre_transp(pixel, out_rgb, 0.0);
             return;
         }
     }
@@ -215,8 +226,16 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
             if (!rr_target)
                 beam_gamma = wf_compose_dither(beam_gamma, pixel);
             vec4 dst = lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel);
-            imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(dst.rgb + beam_gamma, dst.a));
+            vec3 out_rgb = dst.rgb + beam_gamma;
+            imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, dst.a));
+            wf_compose_store_pre_transp(pixel, out_rgb, 0.0);
+            return;
         }
+    }
+    if ((own.seed.w & WF_FLAG_PRE_TRANSP) != 0u)
+    {
+        vec4 dst = lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel);
+        wf_compose_store_pre_transp(pixel, dst.rgb, 0.0);
     }
 }
 
@@ -267,6 +286,7 @@ void wf_compose_opaque(ivec2 pixel, uvec4 words, vec3 diff_albedo, vec3 diffuse,
     if (!rr_target)
         out_rgb = wf_compose_dither(out_rgb, pixel);
     imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, 1.0));
+    wf_compose_store_pre_transp(pixel, out_rgb, em_peak);
 }
 
 #endif

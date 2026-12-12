@@ -34,6 +34,8 @@
 #define WF_FLAG_COMPOSE_CLEAR    65536u
 #define WF_FLAG_COMPOSE_AIR      131072u
 #define WF_FLAG_PRIM_RAD         262144u
+#define WF_FLAG_PRE_TRANSP       524288u
+#define WF_FLAG_CLEAN_GUIDES     1048576u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
@@ -49,6 +51,7 @@
 #define WF_IMG_DI_SURF_CURR      (LT2_IMAGE_OWN_DIRECT + 3)
 #define WF_IMG_PT_MAT            (LT2_IMAGE_OWN_DIRECT + 4)
 #define WF_IMG_PRIM_RAD          (LT2_IMAGE_OWN_DIRECT + 5)
+#define WF_IMG_PRE_TRANSP        (LT2_IMAGE_OWN_DIRECT + 6)
 #define WF_IMG_GI_RES_POS_PREV   (LT2_IMAGE_OWN_MOVERS + 2)
 #define WF_IMG_GI_RES_RAD_PREV   (LT2_IMAGE_OWN_MOVERS + 3)
 #define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)

@@ -198,15 +198,16 @@ void main()
                 vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
                 if (albedo.a >= 0.5)
                 {
-                    vec3 em = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
+                    bool clean_guides = (own.seed.w & WF_FLAG_CLEAN_GUIDES) != 0u;
+                    vec3 em = clean_guides ? vec3(0.0) : max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
                     float em_l = max(em.r, max(em.g, em.b));
-                    f16vec3 rr_diff_h = f16vec3(clamp(max(albedo.rgb, em / (1.0 + em)), 0.0, 1.0));
+                    f16vec3 rr_diff_h = f16vec3(clamp(clean_guides ? albedo.rgb : max(albedo.rgb, em / (1.0 + em)), 0.0, 1.0));
                     bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
                     bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
                     bool spec_r_floor = restir_spec && glossy_surface && !pure_mirror && v.roughness >= 0.045;
                     float eff_r = spec_r_floor ? max(v.roughness, 0.10) : v.roughness;
                     float base_r = clamp((own.seed.w & WF_FLAG_PLAYABLE) != 0u ? eff_r : 1.0, 0.0, 1.0);
-                    float nr_w = mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
+                    float nr_w = clean_guides ? base_r : mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
                     f16vec3 gs_h = f16vec3(wf_spec_env_albedo(v.f0, v.f90, nr_w, max(dot(v.n, v.v), 0.0)));
                     imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(v.n, nr_w));
                     imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(rr_diff_h), 1.0));
