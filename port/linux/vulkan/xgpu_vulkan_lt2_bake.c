@@ -278,7 +278,7 @@ back onto what it is mounted on, and from how far off it, world units */
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_LAMP_BASE_MASK 3u
 #define LT2_BAKE_LAMP_QUAD 4u
-#define LT2_BAKE_QUAD_MAX_EDGE 8.0f
+#define LT2_BAKE_QUAD_MAX_EDGE 12.0f
 #define LT2_BAKE_ROW_GROUPS 16384u
 #define LT2_BAKE_FROM_LIST 1u
 #define LT2_BAKE_KEEP 2u
@@ -863,7 +863,7 @@ static int lt2_bake_triangle(const float c0[3], const float e1[3], const float e
 	cross[2] = e1[0] * e2[1] - e1[1] * e2[0];
 	area = 0.5f * sqrtf(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
 	power = lt2_bake_luminance(radiance) * area * 3.14159265f;
-	if (!(power > 0.0f) || !isfinite(power))
+	if (!(power > 1.0e-4f) || !isfinite(power))
 		return 0;
 	for (k = 0; k < 3; k++)
 	{
@@ -3170,7 +3170,7 @@ static uint32_t lt2_merge_cell_hash(int32_t x, int32_t y, int32_t z)
 
 static int lt2_merge_quantize_mid(const float a[3], const float b[3], int32_t out[3])
 {
-	const float inv_cell = 400.0f; /* 2.5e-3 wu cell > 2.0e-3 wu endpoint eps */
+	const float inv_cell = 160.0f; /* 6.25e-3 wu cell > 5.0e-3 wu endpoint eps */
 	int k;
 
 	for (k = 0; k < 3; k++)
@@ -3240,7 +3240,7 @@ static int lt2_merge_compatible(const struct lt2_merge_lamp *a, const struct lt2
 	if (a->kind_word != b->kind_word)
 		return 0;
 	nd = a->n[0] * b->n[0] + a->n[1] * b->n[1] + a->n[2] * b->n[2];
-	if (nd < 0.999f)
+	if (nd < 0.996f)
 		return 0;
 	for (c = 0; c < 3; c++)
 	{
@@ -3249,17 +3249,19 @@ static int lt2_merge_compatible(const struct lt2_merge_lamp *a, const struct lt2
 
 		if (ref < 1.0e-4f)
 			ref = 1.0e-4f;
-		if (fabsf(a->rad[c] - b->rad[c]) > 0.01f * ref)
+		/* Texture-sampled glow triangles on the same light panel often vary by 2-15%;
+		area-weighted averaging preserves exact total emitted flux (sum of area * rad). */
+		if (fabsf(a->rad[c] - b->rad[c]) > 0.15f * ref)
 			return 0;
 	}
-	if (has_replaced && fabsf(a->replaced - b->replaced) > 0.01f)
+	if (has_replaced && fabsf(a->replaced - b->replaced) > 0.10f)
 		return 0;
 	return 1;
 }
 
 static void lt2_bake_lamps_merge_range(uint32_t first, uint32_t *count_io, float *replaced_io)
 {
-	const float eps = 2.0e-3f;
+	const float eps = 5.0e-3f;
 	const float eps2 = eps * eps;
 	const float max_edge2 = LT2_BAKE_QUAD_MAX_EDGE * LT2_BAKE_QUAD_MAX_EDGE;
 	uint32_t count = count_io ? *count_io : 0u;
@@ -3410,9 +3412,9 @@ static void lt2_bake_lamps_merge_range(uint32_t first, uint32_t *count_io, float
 							if (lt2_merge_dist2(u, edges[ei].b) > eps2 || lt2_merge_dist2(vp, edges[ei].a) > eps2)
 								continue;
 							diag_len = sqrtf(lt2_merge_dist2(u, vp));
-							tol = 0.01f * diag_len;
-							if (tol < 1.0e-3f)
-								tol = 1.0e-3f;
+							tol = 0.025f * diag_len;
+							if (tol < 2.0e-3f)
+								tol = 2.0e-3f;
 							for (k = 0; k < 3; k++)
 								err[k] = (w1[k] + edges[ei].extra[k]) - (u[k] + vp[k]);
 							if (err[0] * err[0] + err[1] * err[1] + err[2] * err[2] > tol * tol)
@@ -3580,7 +3582,7 @@ static void lt2_bake_lamps_merge_range(uint32_t first, uint32_t *count_io, float
 								if (!(len2 > 1.0e-6f))
 									continue;
 								cos_in = (into1[0] * into2[0] + into1[1] * into2[1] + into1[2] * into2[2]) / (len1 * len2);
-								if (cos_in > -0.999f)
+								if (cos_in > -0.995f)
 									continue;
 								for (k = 0; k < 3; k++)
 								{
@@ -3852,9 +3854,19 @@ static void lt2_bake_lamps_make(void)
 		scale = xgpu_vulkan_lt2_material_glow_light(word & 0xFFFFu) * xgpu_vulkan_lt2_material_emission_scale(word & 0xFFFFu);
 		for (channel = 0; channel < 3; channel++)
 			radiance[channel] = object_glow_drawn[index][channel] * scale;
-		if (bake.sources_only && object_glow_drawn[index][3] * (0.2126f * radiance[0] +
-			0.7152f * radiance[1] + 0.0722f * radiance[2]) < 2.0e-4f)
-			continue;
+		/* Cull negligible micro-glow triangles on still props (power < 5e-3, reach < ~2 wu)
+		so thousands of dim prop decals never flood the DI alias table or light grid.
+		The prop's surface emission still renders visually in the G-buffer and bounce hits. */
+		{
+			float c_x = one[5] * one[10] - one[6] * one[9];
+			float c_y = one[6] * one[8] - one[4] * one[10];
+			float c_z = one[4] * one[9] - one[5] * one[8];
+			float tri_area = 0.5f * sqrtf(c_x * c_x + c_y * c_y + c_z * c_z);
+			float tri_power = tri_area * lt2_bake_luminance(radiance) * 3.14159265f;
+
+			if (!(tri_power >= 5.0e-3f))
+				continue;
+		}
 		(void)lt2_bake_triangle(one, one + 4, one + 8, radiance);
 		if (word >> 31)
 		{

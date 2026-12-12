@@ -8745,7 +8745,7 @@ static void rt_omm_make(VkCommandBuffer commands)
 		}
 		for (pass = 0; pass < 3; pass++)
 		{
-			if (!rt_settling && pass > 0 && (job_count >= 4096u || mesh_count >= 16u))
+			if (!rt_settling && pass > 0 && (job_count >= 1024u || (job_count > 0u && mesh_count >= 2u) || mesh_count >= 4u))
 				break;
 			for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
 			{
@@ -8760,7 +8760,7 @@ static void rt_omm_make(VkCommandBuffer commands)
 					continue;
 				if (pass == 2 && !mesh->skinned && !mesh->built)
 					continue;
-				if (!rt_settling && pass > 0 && (job_count >= 4096u || mesh_count >= 16u))
+				if (!rt_settling && pass > 0 && (job_count >= 1024u || (job_count > 0u && mesh_count >= 2u) || mesh_count >= 4u))
 					break;
 				for (triangle = mesh->opaque_count; triangle < mesh->count; triangle++)
 				{
@@ -10235,7 +10235,7 @@ static int rt_scene_refits(uint32_t count)
 	const struct rt_scene *from;
 	uint32_t index, activated = 0;
 
-	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= 24u)
+	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= 64u)
 		return 0;
 	from = &rt.scenes[rt.refit_scene - 1];
 	if (!from->built || !from->structure || from->count != count)
@@ -10253,11 +10253,11 @@ static int rt_scene_refits(uint32_t count)
 		/* valid tombstone: zero-scale collapsed point cannot bloat BVH */
 		if (now->mask == 0u)
 			continue;
-		/* newly activated tombstone slot: allow up to 8 per frame (refit_streak >= 24u rebuilds cleanly);
+		/* newly activated tombstone slot: allow up to 24 per frame (refit_streak >= 64u rebuilds cleanly);
 		seed built_spheres[index] to its spawn sphere so subsequent small moves refit too */
 		if (last->mask == 0u)
 		{
-			if (++activated > 8u)
+			if (++activated > 24u)
 				return 0;
 			rt_instance_sphere(now, rt.built_spheres[index]);
 			continue;
@@ -10271,8 +10271,8 @@ static int rt_scene_refits(uint32_t count)
 		y = sphere[1] - rt.built_spheres[index][1];
 		z = sphere[2] - rt.built_spheres[index][2];
 		reach = sphere[3] + rt.built_spheres[index][3];
-		if (reach < 4.0f)
-			reach = 4.0f;
+		if (reach < 12.0f)
+			reach = 12.0f;
 		if (x * x + y * y + z * z > reach * reach)
 			return 0;
 	}
@@ -10292,7 +10292,7 @@ static int rt_scene_refits_moved(uint32_t count)
 {
 	const struct rt_scene *from = rt.refit_scene ? &rt.scenes[rt.refit_scene - 1] : NULL;
 	int refits = from && count && count == rt.instances_last_count && from->built && from->structure &&
-		from->count == count && rt.refit_streak < 24u;
+		from->count == count && rt.refit_streak < 64u;
 	uint32_t index;
 
 	for (index = 0; index < rt.moved_count; index++)
@@ -10316,8 +10316,8 @@ static int rt_scene_refits_moved(uint32_t count)
 		y = sphere[1] - rt.built_spheres[built][1];
 		z = sphere[2] - rt.built_spheres[built][2];
 		reach = sphere[3] + rt.built_spheres[built][3];
-		if (reach < 4.0f)
-			reach = 4.0f;
+		if (reach < 12.0f)
+			reach = 12.0f;
 		if (x * x + y * y + z * z > reach * reach)
 			refits = 0;
 	}

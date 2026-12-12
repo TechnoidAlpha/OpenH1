@@ -21,11 +21,6 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// 3x3 LDS specular firefly suppressor (8x8 workgroup = 256 B): suppresses isolated 1-px
-// ReSTIR Glossy + direct specular spikes on dark rough/mid-rough metallic surfaces before
-// writing final LT2_IMAGE_FINAL right half for DLSS Ray Reconstruction.
-shared float s_spec_lum[8][8];
-
 // Each accepted tap contributes one pairwise MIS estimate. Split the
 // center's sample count over the requested taps, then average the accepted
 // pairs. Each pair's two shares sum to one at any common path. This lets
@@ -74,79 +69,65 @@ void main()
         return;
 
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-    uint lx = gl_LocalInvocationID.x;
-    uint ly = gl_LocalInvocationID.y;
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
     ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy) + pass.rectangle.xy;
-    bool in_bounds = all(lessThan(pixel, pass.rectangle.zw));
+    if (any(greaterThanEqual(pixel, pass.rectangle.zw)))
+        return;
 
     uvec4 spec_pos_raw = uvec4(0u);
     bool spec_elig = false;
     bool gi_elig = false;
-    if (in_bounds)
+    if (spec_on)
     {
-        if (spec_on)
-        {
-            spec_pos_raw = lt2_fetch_uint(WF_IMG_SPEC_RES_POS_CURR, pixel);
-            spec_elig = (spec_pos_raw.w & WF_RES_ELIGIBLE_BIT) != 0u;
-        }
-        if (gi_on)
-        {
-            uvec4 gi_meta = lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, pixel);
-            gi_elig = (gi_meta.w & WF_RES_ELIGIBLE_BIT) != 0u;
-        }
+        spec_pos_raw = lt2_fetch_uint(WF_IMG_SPEC_RES_POS_CURR, pixel);
+        spec_elig = (spec_pos_raw.w & WF_RES_ELIGIBLE_BIT) != 0u;
     }
+    if (gi_on)
+    {
+        uvec4 gi_meta = lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, pixel);
+        gi_elig = (gi_meta.w & WF_RES_ELIGIBLE_BIT) != 0u;
+    }
+    if (!spec_elig && !gi_elig)
+        return;
 
     PtVertex v;
     uvec4 words = uvec4(0u), guide = uvec4(0u), surf0 = uvec4(0u);
-    bool active_px = false;
-    float depth0 = 0.0;
-    bool center_fp = false;
+    if (!wf_primary_vertex_cached(pixel, v, words, guide, surf0))
+        return;
+    float depth0 = uintBitsToFloat(words.z);
+    bool center_fp = lt2_first_person(v.owner);
     float max_rel_dz = 0.0;
-    float base_angle = 0.0;
 
-    if (in_bounds && (spec_elig || gi_elig))
+    // Neighbor depth gradient computed ONCE for both Glossy and GI adaptive search radii.
+    if (pixel.x + 1 < pass.rectangle.z)
     {
-        if (wf_primary_vertex_cached(pixel, v, words, guide, surf0))
-        {
-            active_px = true;
-            depth0 = uintBitsToFloat(words.z);
-            center_fp = lt2_first_person(v.owner);
-
-            // Neighbor depth gradient computed ONCE for both Glossy and GI adaptive search radii.
-            if (pixel.x + 1 < pass.rectangle.z)
-            {
-                uvec4 sx = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(1, 0));
-                float dx_d = uintBitsToFloat(sx.y);
-                if (dx_d > 0.0 && sx.z == v.owner)
-                    max_rel_dz = max(max_rel_dz, abs(dx_d - depth0) / max(depth0, 0.001));
-                else
-                    max_rel_dz = 1.0;
-            }
-            if (pixel.y + 1 < pass.rectangle.w)
-            {
-                uvec4 sy = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(0, 1));
-                float dy_d = uintBitsToFloat(sy.y);
-                if (dy_d > 0.0 && sy.z == v.owner)
-                    max_rel_dz = max(max_rel_dz, abs(dy_d - depth0) / max(depth0, 0.001));
-                else
-                    max_rel_dz = 1.0;
-            }
-
-            float r2_rot = fract(0.7548776662 * float(pixel.x) + 0.5698402910 * float(pixel.y) +
-                0.6180339887 * float(own.seed.x & 1023u));
-            base_angle = r2_rot * (2.0 * LT2_BAKE_PI);
-        }
+        uvec4 sx = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(1, 0));
+        float dx_d = uintBitsToFloat(sx.y);
+        if (dx_d > 0.0 && sx.z == v.owner)
+            max_rel_dz = max(max_rel_dz, abs(dx_d - depth0) / max(depth0, 0.001));
+        else
+            max_rel_dz = 1.0;
     }
+    if (pixel.y + 1 < pass.rectangle.w)
+    {
+        uvec4 sy = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(0, 1));
+        float dy_d = uintBitsToFloat(sy.y);
+        if (dy_d > 0.0 && sy.z == v.owner)
+            max_rel_dz = max(max_rel_dz, abs(dy_d - depth0) / max(depth0, 0.001));
+        else
+            max_rel_dz = 1.0;
+    }
+
+    float r2_rot = fract(0.7548776662 * float(pixel.x) + 0.5698402910 * float(pixel.y) +
+        0.6180339887 * float(own.seed.x & 1023u));
+    float base_angle = r2_rot * (2.0 * LT2_BAKE_PI);
 
     f16vec3 spec_fp_out = f16vec3(0.0);
     bool have_spec_fp = false;
-    vec3 spec_out_final = vec3(0.0);
-    float spec_out_alpha = 0.0, hit_dist = 0.0;
-    bool write_spec_out = false;
+    float hit_dist = 0.0;
 
     // ---------- Pass 1: ReSTIR Glossy Spatial Reuse + Visibility Validation
-    if (active_px && spec_elig)
+    if (spec_elig)
     {
         vec4 c_pos;
         vec3 c_ns_f, c_L_f;
@@ -164,16 +145,21 @@ void main()
         if (!(c_p_hat > 0.0))
             c_W = 0.0;
 
-        float search_radius = mix(10.0, 3.0, smoothstep(0.01, 0.05, max_rel_dz)) *
+        bool rr_active = (own.seed.w & WF_FLAG_RR) != 0u;
+        // When DLSS-RR is active, use 1 tight spatial tap (radius 1.5..4.5 px) so disoccluded
+        // pixels still fill cleanly without creating multi-pixel correlated blobs that make
+        // DLSS-RR boil/crawl on glossy floors. Keep 3 taps when RR is disabled.
+        float max_rad = rr_active ? 4.5 : 10.0;
+        float search_radius = mix(max_rad, 2.0, smoothstep(0.01, 0.05, max_rel_dz)) *
             clamp(v.roughness * 2.0, 0.35, 1.0);
         if (center_fp)
-            search_radius = min(search_radius, 6.0);
-        search_radius = max(search_radius, 2.0);
+            search_radius = min(search_radius, rr_active ? 3.5 : 6.0);
+        search_radius = max(search_radius, 1.5);
 
         uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53505350u)).x;
 
-        const int SPEC_SPATIAL_TAPS = 3;
-        float center_count = float(c_M) / float(SPEC_SPATIAL_TAPS);
+        int spec_taps = (playable && rr_active) ? 1 : 3;
+        float center_count = float(c_M) / float(spec_taps);
         float center_share = 0.0;
         float pairs = 0.0;
         float w_sum = 0.0;
@@ -193,12 +179,12 @@ void main()
         float n_thresh = mix(0.92, 0.82, v.roughness);
         float plane_tol = max(0.03 * depth0, 0.03);
 
-        for (int i = 0; i < SPEC_SPATIAL_TAPS; ++i)
+        for (int i = 0; i < spec_taps; ++i)
         {
-            float angle = base_angle + float(i) * (2.0 * LT2_BAKE_PI / float(SPEC_SPATIAL_TAPS)) +
+            float angle = base_angle + float(i) * (2.0 * LT2_BAKE_PI / float(spec_taps)) +
                 (wf_random(h) - 0.5) * 0.65;
             float r = 1.5 + max(search_radius - 1.5, 0.5) *
-                sqrt((float(i) + wf_random(h)) / float(SPEC_SPATIAL_TAPS));
+                sqrt((float(i) + wf_random(h)) / float(spec_taps));
             ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * r));
             if (all(equal(q, pixel)) || !inside(q, pass.rectangle) || !inside(q, pass.corners))
                 continue;
@@ -368,41 +354,35 @@ void main()
             }
         }
 
+        // Guarantee a valid geometric reflection hit distance on every spec_eligible pixel
+        // (including diffuse-turn and blocked frames) so DLSS-RR reflection parallax never
+        // drops to 1.0 m or diffuse bounce distance on alternating frames.
+        if (hit_dist == 0.0)
+        {
+            vec4 fallback_pos = (sel_pos.w != 0.0) ? sel_pos : c_pos;
+            if (fallback_pos.w != 0.0)
+                hit_dist = min(1.0 / wf_reflected_disparity(v.p, fallback_pos), 65000.0);
+        }
+
 #if WF_DIRECTIONAL
         // This component was traced at the center and already divided by
         // the VNDF PDF. A blocked or empty spatial winner cannot erase it.
-        // Include it BEFORE spec_rad_cap so directional spikes cannot bypass firefly suppression.
         spec_rad += wf_unpack_rgb9e5(center_rad.y);
 #endif
-        if (playable && wf_luminance(spec_rad) > 0.25)
-        {
-            float spec_rad_cap = center_fp ? 1.8 : 3.0;
-            if (!center_fp)
-            {
-                float diff_ctx = wf_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb, vec3(0.0)));
-                float rough_t = smoothstep(0.10, 0.28, v.roughness);
-                float dark_t = 1.0 - smoothstep(0.05, 0.30, diff_ctx);
-                float conf_t = smoothstep(2.0, 12.0, float(sel_M));
-                float graze_t = (1.0 - smoothstep(0.08, 0.35, max(dot(v.n, v.v), 0.0)));
-                float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
-                float bright_cap = mix(3.0, 2.2, rough_t);
-                float dark_cap = mix(mix(0.85, 0.45, rough_t), mix(1.45, 0.85, rough_t), conf_t);
-                spec_rad_cap = mix(bright_cap, dark_cap, dark_t) * graze_scale;
-            }
-            spec_rad = wf_gi_clamp_radiance(spec_rad, spec_rad_cap);
-        }
+        // High physical firefly rail only — no dark-crushing caps or 3x3 LDS spatial clamps
+        // that fight DLSS-RR.
+        if (playable && wf_luminance(spec_rad) > 12.0)
+            spec_rad = wf_gi_clamp_radiance(spec_rad, 12.0);
         WF_RECORD(pixel, 13u, vec4(spec_rad, hit_dist));
-        // Defer LT2_IMAGE_FINAL right-half write until after the uniform 3x3 LDS specular firefly check.
         ivec2 spec_px = pixel + ivec2(pass.size.x, 0);
         vec4 final_s = lt2_fetch(LT2_IMAGE_FINAL, spec_px);
         vec3 specular = final_s.rgb + spec_rad;
         if (any(isnan(specular)) || any(isinf(specular)))
             specular = max(final_s.rgb, vec3(0.0));
-        spec_out_final = max(specular, vec3(0.0));
-        spec_out_alpha = final_s.a;
-        write_spec_out = true;
-        if (playable)
-            s_spec_lum[ly][lx] = wf_luminance(spec_out_final);
+        specular = max(specular, vec3(0.0));
+        spec_fp_out = wf_to_f16_rad(specular);
+        have_spec_fp = true;
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, final_s.a));
 
         if (hit_dist > 0.0 && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(hit_dist, 0.0, 0.0, 0.0));
@@ -412,75 +392,8 @@ void main()
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(d.rgb, hit_dist / LT2_PT_RR_HIT_SCALE));
         }
     }
-    else if (spec_on && playable)
-    {
-        if (in_bounds)
-            s_spec_lum[ly][lx] = wf_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, pixel + ivec2(pass.size.x, 0)).rgb, vec3(0.0)));
-        else
-            s_spec_lum[ly][lx] = -1.0;
-    }
 
-    // Strictly uniform 3x3 LDS specular firefly suppressor on combined direct + ReSTIR Glossy specular.
-    // Uses trimmed neighborhood mean (excluding max neighbor) so 2-3px ReSTIR Glossy firefly clusters
-    // on glossy metallic floors (roughness ~0.04..0.25) are suppressed before DLSS-RR inflates them into circles.
-    if (spec_on && playable)
-    {
-        barrier();
-        if (write_spec_out && v.roughness > 0.025)
-        {
-            float c_lum = wf_luminance(spec_out_final);
-            float rough_w = smoothstep(0.02, 0.09, v.roughness);
-            float floor_lum = mix(0.24, 0.14, smoothstep(0.04, 0.22, v.roughness));
-            if (c_lum > floor_lum && rough_w > 0.0)
-            {
-                float m1 = 0.0, sum_n = 0.0;
-                int valid_n = 0;
-                for (int dy = -1; dy <= 1; ++dy)
-                {
-                    int ny = int(ly) + dy;
-                    if (ny < 0 || ny >= 8)
-                        continue;
-                    for (int dx = -1; dx <= 1; ++dx)
-                    {
-                        if (dx == 0 && dy == 0)
-                            continue;
-                        int nx = int(lx) + dx;
-                        if (nx < 0 || nx >= 8)
-                            continue;
-                        float nl = s_spec_lum[ny][nx];
-                        if (nl < 0.0)
-                            continue;
-                        if (nl > m1)
-                            m1 = nl;
-                        sum_n += nl;
-                        valid_n++;
-                    }
-                }
-                if (valid_n >= 3)
-                {
-                    float trimmed_mean = (sum_n - m1) / float(valid_n - 1);
-                    float soft_ceil = max(2.2 * trimmed_mean, floor_lum);
-                    if (c_lum > soft_ceil)
-                    {
-                        float excess = c_lum - soft_ceil;
-                        float target_lum = soft_ceil + excess / (1.0 + excess * 10.0);
-                        float clamped_lum = mix(c_lum, target_lum, rough_w);
-                        spec_out_final *= clamped_lum / c_lum;
-                    }
-                }
-            }
-        }
-    }
-
-    if (write_spec_out)
-    {
-        spec_fp_out = wf_to_f16_rad(spec_out_final);
-        have_spec_fp = true;
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + ivec2(pass.size.x, 0),
-            vec4(max(spec_out_final, vec3(0.0)), spec_out_alpha));
-    }
-
-    if (!active_px || !gi_elig)
+    if (!gi_elig)
         return;
 
     // ---------- Pass 2: ReSTIR GI Spatial Reuse + Visibility Validation

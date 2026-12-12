@@ -79,15 +79,11 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
         if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
             float d_lum = wf_luminance(diffuse);
-            if (d_lum > 8.0)
-                diffuse *= 8.0 / d_lum;
-            if (v.roughness > 0.06)
-            {
-                float s_cap = mix(3.0, 1.5, smoothstep(0.08, 0.30, v.roughness));
-                float s_lum = wf_luminance(specular);
-                if (s_lum > s_cap)
-                    specular *= s_cap / s_lum;
-            }
+            if (d_lum > 16.0)
+                diffuse *= 16.0 / d_lum;
+            float s_lum = wf_luminance(specular);
+            if (s_lum > 16.0)
+                specular *= 16.0 / s_lum;
         }
     }
     return transient;
@@ -189,7 +185,7 @@ void main()
             {
                 uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
                 uint count = wf_lamp_word(0u);
-                bool has_any_di = (count > 0u || lt2_sun_count() > 0);
+                bool has_any_di = (count > 0u);
 
                 uint chosen_cls = WF_DI_CLASS_NONE;
                 uint chosen_idx = 0xffffffffu;
@@ -214,7 +210,7 @@ void main()
                     uint idx0 = res0.x & 0x3fffffffu;
                     uint u0_pack = res0.y;
                     float target0 = wf_di_source_target(res0.w);
-                    bool valid0 = (cls0 == WF_DI_CLASS_STATIC || cls0 == WF_DI_CLASS_SUN) && M0 > 0u && W0 > 0.0;
+                    bool valid0 = (cls0 == WF_DI_CLASS_STATIC) && M0 > 0u && W0 > 0.0;
                     if (!valid0)
                     {
                         W0 = 0.0;
@@ -297,7 +293,7 @@ void main()
                                             Wn = 0.0;
                                         uint cls_n = rn.x >> 30u;
                                         uint idx_n = rn.x & 0x3fffffffu;
-                                        if ((cls_n == WF_DI_CLASS_STATIC || cls_n == WF_DI_CLASS_SUN) && Wn > 0.0)
+                                        if (cls_n == WF_DI_CLASS_STATIC && Wn > 0.0)
                                         {
                                             vec2 u_n = unpackUnorm2x16(rn.y);
                                             float t_0_of_i = 0.0;
@@ -314,8 +310,7 @@ void main()
                                             }
                                             if (ok_0_of_i)
                                             {
-                                                float ncap = (cls_n == WF_DI_CLASS_SUN) ? max(4.0 * b_0_of_i, 32.0)
-                                                    : min(4.0 * b_0_of_i, 16.0);
+                                                float ncap = min(4.0 * b_0_of_i, 16.0);
                                                 float Wn_clamped = min(Wn, ncap / max(t_0_of_i, 1.0e-6));
                                                 float p_i_self = wf_di_source_target(rn.w);
                                                 float denom_i = fM0 * t_0_of_i + fMi * p_i_self;
@@ -457,7 +452,7 @@ void main()
                                 Wn = 0.0;
                             uint cls_n = rn.x >> 30u;
                             uint idx_n = rn.x & 0x3fffffffu;
-                            if ((cls_n == WF_DI_CLASS_STATIC || cls_n == WF_DI_CLASS_SUN) && Wn > 0.0)
+                            if (cls_n == WF_DI_CLASS_STATIC && Wn > 0.0)
                             {
                                 vec2 u_n = unpackUnorm2x16(rn.y);
                                 float t_0_of_i = 0.0;
@@ -474,8 +469,7 @@ void main()
                                 }
                                 if (ok_0_of_i)
                                 {
-                                    float ncap = (cls_n == WF_DI_CLASS_SUN) ? max(4.0 * b_0_of_i, 32.0)
-                                        : min(4.0 * b_0_of_i, 16.0);
+                                    float ncap = min(4.0 * b_0_of_i, 16.0);
                                     float Wn_clamped = min(Wn, ncap / max(t_0_of_i, 1.0e-6));
                                     float p_i_self = wf_di_source_target(rn.w);
                                     float denom_i = fM0 * t_0_of_i + fMnbr * p_i_self;
@@ -549,12 +543,9 @@ void main()
                         WF_RECORD(pixel, 4u, vec4(chosen_src == 0 ? pixel : di_source, chosen_src, wf_luminance(through)));
                         if (wf_luminance(through) > 0.0)
                         {
-                            if (chosen_cls == WF_DI_CLASS_SUN)
-                                saw_sun = true;
                             if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
                             {
-                                float max_contrib = (chosen_cls == WF_DI_CLASS_SUN) ? max(4.0 * chosen_ev.bound, 32.0)
-                                    : min(4.0 * chosen_ev.bound, 16.0);
+                                float max_contrib = min(4.0 * chosen_ev.bound, 16.0);
                                 if (W_final * chosen_ev.target > max_contrib)
                                     W_final = max_contrib / chosen_ev.target;
                             }
@@ -567,37 +558,31 @@ void main()
                                 ls = light_e * wf_unified_specular(v, chosen_ev.l_dir, chosen_cls,
                                     (chosen_ev.flags & WF_UEV_FLAG_STILL_LAMP) != 0u, false);
                             }
-                            // Roughness- and grazing-aware specular firefly suppression (preserves mirrors <= 0.06).
-                            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.06)
-                            {
-                                float spec_cap;
-                                if (lt2_first_person(v.owner))
-                                {
-                                    spec_cap = (chosen_cls == WF_DI_CLASS_SUN) ? 4.0
-                                        : clamp(2.0 * chosen_ev.bound, 0.08, 1.8);
-                                }
-                                else if (chosen_cls == WF_DI_CLASS_SUN)
-                                {
-                                    float rough_t = smoothstep(0.08, 0.30, v.roughness);
-                                    float graze_t = (1.0 - smoothstep(0.06, 0.30, max(dot(v.n, v.v), 0.0)));
-                                    spec_cap = mix(6.0, 2.5, rough_t) * mix(1.0, 0.70, graze_t);
-                                }
-                                else
-                                {
-                                    float ld_lum = wf_luminance(ld);
-                                    float rough_t = smoothstep(0.08, 0.30, v.roughness);
-                                    float graze_t = (1.0 - smoothstep(0.08, 0.32, max(dot(v.n, v.v), 0.0)));
-                                    float max_ceil = mix(2.2, 1.25, rough_t);
-                                    float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
-                                    float ctx_cap = mix(2.0, 1.2, rough_t) * max(chosen_ev.bound, ld_lum * 2.2) * graze_scale;
-                                    spec_cap = clamp(ctx_cap, 0.05, max_ceil * graze_scale);
-                                }
-                                float ls_lum = wf_luminance(ls);
-                                if (ls_lum > spec_cap)
-                                    ls *= spec_cap / ls_lum;
-                            }
                             diffuse += ld;
                             specular += ls;
+                        }
+                    }
+                }
+
+                // Deterministic directional sun evaluation (outside ReSTIR DI):
+                // 1 clean spatiotemporal blue-noise soft-disk shadow ray per sun-facing pixel.
+                // Eliminates sun-vs-lamp reservoir starvation and shadow-edge collapse/flicker.
+                {
+                    int sun_count = lt2_sun_count();
+                    for (int s = 0; s < sun_count; ++s)
+                    {
+                        WfUnifiedEval sun_ev;
+                        if (!wf_unified_eval_sun(v, uint(s), wf_sample_pair(pixel, 3u + uint(s)), sun_ev))
+                            continue;
+                        vec3 sun_through = wf_persistent_visible(v, origin, WF_DI_CLASS_SUN, sun_ev);
+                        if (wf_luminance(sun_through) > 0.0)
+                        {
+                            saw_sun = true;
+                            vec3 sun_e = sun_ev.e * sun_through;
+                            bool back_foliage = (sun_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
+                            diffuse += sun_e * pt_diffuse_share(v, back_foliage ? -sun_ev.l_dir : sun_ev.l_dir);
+                            if ((sun_ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
+                                specular += sun_e * wf_unified_specular(v, sun_ev.l_dir, WF_DI_CLASS_SUN, false, false);
                         }
                     }
                 }

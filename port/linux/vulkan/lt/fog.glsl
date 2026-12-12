@@ -87,6 +87,17 @@ vec2 fog_coverage(Fog fog, vec3 eye, vec3 p, float z)
 {
     float range = max(fog.atmospheric.y - fog.atmospheric.x, 1.0e-6), depth = max(fog.atmospheric.w, 1.0e-6);
     float atmospheric = fog.atmospheric.z * fog_ramp((z - fog.atmospheric.x) / range);
+    // Physical boundary-layer scale height for upward sky-bound rays: dense horizon mist thins
+    // smoothly with altitude so aircraft flying high against clear sky / Threshold (e.g. b30
+    // Pelican) retain contrast instead of washing out to flat milky grey, while keeping ground,
+    // ocean, and canyon walls untouched.
+    if (atmospheric > 0.0 && p.z > eye.z + 3.0)
+    {
+        float climb = p.z - eye.z;
+        float dist = max(length(p - eye), 1.0e-3);
+        float elev = smoothstep(0.035, 0.14, climb / dist);
+        atmospheric *= mix(1.0, max(exp(-(climb - 3.0) * 0.085), 0.22), elev);
+    }
     float e = clamp((fog.plane.w - dot(fog.plane.xyz, eye)) / depth, 0.0, 1.0);
     float h = (fog.plane.w - dot(fog.plane.xyz, p)) / depth;
     float planar = fog.planar.y * fog_planar_ramp(z / max(fog.planar.x, 1.0e-6)) * (e + (1.0 - e) * fog_planar_ramp(h));

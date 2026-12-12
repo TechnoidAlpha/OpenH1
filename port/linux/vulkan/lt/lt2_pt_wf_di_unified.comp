@@ -1,5 +1,7 @@
 // Wavefront PT Stage 1A (Unified DI): Primary ReSTIR DI initial + temporal resampling.
-// Only static lamp and sun samples can enter the persistent reservoir.
+// Only static local lamp samples enter the persistent reservoir; the directional sun is
+// evaluated deterministically in Stage 1B (di_shade_unified) so shadow edges never collapse
+// or fight local lights for reservoir slots.
 // Runs once per pixel, writing WF_IMG_DI_SURF_CURR and visibility-tested WF_IMG_DI_RES_CURR.
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -50,6 +52,10 @@ void main()
         guide_w = guide.w;
     }
 
+    imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
+    // RIS, DLSS-RR guides, and final shading must all see the exact same quantized roughness.
+    v.roughness = wf_surf_roughness(surf);
+
     // Write DLSS RR material guides here (low register pressure compared to di_shade,
     // restoring Ada occupancy in di_shade while keeping combine.comp free of G-buffer reads).
     if (rr_guides)
@@ -60,7 +66,14 @@ void main()
             vec3 em = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
             float em_l = max(em.r, max(em.g, em.b));
             f16vec3 rr_diff_h = f16vec3(clamp(max(albedo.rgb, em / (1.0 + em)), 0.0, 1.0));
-            float base_r = clamp((own.seed.w & WF_FLAG_PLAYABLE) != 0u ? v.roughness : 1.0, 0.0, 1.0);
+            // Match ReSTIR Glossy's effective roughness floor (max(r, 0.10)) on spec_eligible
+            // surfaces so DLSS-RR never treats a 0.10-roughness lobe as a sharp mirror.
+            bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+            bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
+            bool spec_r_floor = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u &&
+                glossy_surface && !pure_mirror && v.roughness >= 0.045;
+            float eff_r = spec_r_floor ? max(v.roughness, 0.10) : v.roughness;
+            float base_r = clamp((own.seed.w & WF_FLAG_PLAYABLE) != 0u ? eff_r : 1.0, 0.0, 1.0);
             float nr_w = mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
             f16vec3 gs_h = f16vec3(wf_spec_env_albedo(v.f0, v.f90, nr_w, max(dot(v.n, v.v), 0.0)));
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(v.n, nr_w));
@@ -75,14 +88,9 @@ void main()
         }
     }
 
-    imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
-    // RIS and final shading must see the same roughness, including mirror thresholds.
-    v.roughness = wf_surf_roughness(surf);
-
     uint count = wf_lamp_word(0u);
     float total = wf_lamp_float(2u);
-    int sun_count = lt2_sun_count();
-    if ((count == 0u || !(total > 0.0)) && sun_count <= 0)
+    if (count == 0u || !(total > 0.0))
     {
         imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
         return;
@@ -91,8 +99,8 @@ void main()
     wf_ray_mask = wf_path_mask(v.owner);
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
 
-    // The persistent stream only contains static lamps and suns. A changing
-    // light is evaluated at its receiver in the shade pass, never shifted.
+    // The persistent stream only contains static local lamps. Directional suns and
+    // changing lights are evaluated directly at the receiver in the shade pass.
     uint M_curr = 1u;
     float W_curr = 0.0;
     uint chosen_cls = WF_DI_CLASS_NONE;
@@ -121,8 +129,7 @@ void main()
             uint cls = prev_res.x >> 30u;
             uint index = prev_res.x & 0x3fffffffu;
             has_prev = (prev_res.w & 0xffffu) != 0u && (cls == WF_DI_CLASS_NONE ||
-                (cls == WF_DI_CLASS_STATIC && index < count) ||
-                (cls == WF_DI_CLASS_SUN && index < uint(sun_count)));
+                (cls == WF_DI_CLASS_STATIC && index < count));
             if (!has_prev)
                 prev_res = uvec4(0u);
         }
@@ -228,27 +235,7 @@ void main()
 #ifdef WF_PROBE
         float static_sum = w_sum;
 #endif
-        // Stratum 2: Suns — all sun candidates (p = 1.0, cone sample UV quantized to unorm16x2).
-        for (int s = 0; s < sun_count; ++s)
-        {
-            uint u_pack = packUnorm2x16(wf_sample_pair(pixel, 3u + uint(s)));
-            WfUnifiedEval sev;
-            if (!wf_unified_eval_sun(v, uint(s), unpackUnorm2x16(u_pack), sev))
-                continue;
-            float w = sev.target;
-            if (!(w > 0.0) || isinf(w) || isnan(w))
-                continue;
-            w_sum += w;
-            if (wf_random(h) * w_sum < w)
-            {
-                chosen_cls = WF_DI_CLASS_SUN;
-                chosen_payload = uint(s);
-                chosen_u_pack = u_pack;
-                chosen_ev = sev;
-            }
-        }
-
-        WF_RECORD(pixel, 1u, vec4(static_sum, static_draws, w_sum - static_sum, chosen_ev.target));
+        WF_RECORD(pixel, 1u, vec4(static_sum, static_draws, 0.0, chosen_ev.target));
         chosen_target = chosen_ev.target;
         chosen_bound = chosen_ev.bound;
         W_curr = (chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0 && w_sum > 0.0)
@@ -337,8 +324,7 @@ void main()
             vec2 prev_u = unpackUnorm2x16(prev_u_pack);
             if (wf_eval_persistent(v, prev_cls, prev_payload, count, prev_u, prev_ev))
             {
-                float pcap = (prev_cls == WF_DI_CLASS_SUN) ? max(4.0 * prev_ev.bound, 32.0)
-                    : min(4.0 * prev_ev.bound, 16.0);
+                float pcap = min(4.0 * prev_ev.bound, 16.0);
                 prev_W = min(prev_W, pcap / max(prev_ev.target, 1.0e-6));
                 float p1_self = wf_di_source_target(prev_res.w);
                 float denom1 = fM0 * prev_ev.target + fM1 * p1_self;
@@ -371,14 +357,9 @@ void main()
         if (isnan(W_curr) || isinf(W_curr))
             W_curr = 0.0;
 
-        // Visibility ray 2: validate temporal winner to purge newly-occluded history.
-        // On static world surfaces in playable mode, defer 3/4 of temporal checks to di_shade_unified
-        // at 8x8 workgroup granularity so 75% of entire warps skip Ray #2 (verified_clear stays false
-        // so frame-0 shading is still 100% live-shadowed with zero lag, while 1-in-4 frames purges
-        // moving blockers from temporal history within ~33 ms at 120 FPS).
-        bool check_temporal_vis = (own.seed.w & WF_FLAG_PLAYABLE) == 0u || v.owner != 0u ||
-            ((((uint(pixel.x) >> 3u) ^ (uint(pixel.y) >> 3u) ^ own.seed.x) & 3u) == 0u);
-        if (picked_prev && check_temporal_vis && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
+        // Visibility ray 2: always validate temporal winner before spatial reuse so newly-occluded
+        // history is purged immediately and verified_clear lets Stage 1B skip its own shadow ray.
+        if (picked_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
             vec3 through = wf_persistent_visible(v, origin, chosen_cls, prev_ev);
             if (!(wf_luminance(through) > 0.0))
@@ -395,8 +376,7 @@ void main()
     if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0 &&
         (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
-        float res_cap = (chosen_cls == WF_DI_CLASS_SUN) ? max(4.0 * chosen_bound, 32.0)
-            : min(4.0 * chosen_bound, 16.0);
+        float res_cap = min(4.0 * chosen_bound, 16.0);
         if (W_curr * chosen_target > res_cap)
             W_curr = res_cap / chosen_target;
     }

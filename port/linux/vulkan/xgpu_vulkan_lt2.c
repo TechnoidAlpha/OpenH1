@@ -3463,7 +3463,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				pt.lamp_grid_c0_slice = 0;
 			}
 		}
-		c0_slices = (pt.lamp_grid_fast || (!pt.lamp_grid_c0_valid && !pt.lamp_grid_valid) || frame->cut) ? 1u : 4u;
+		/* Keep C0 sliced across 4 frames during live gameplay (including mid-level lamp_grid
+		generation updates when a prop glow changes state) so rebuilding C0 never stalls a live
+		frame or changes slice count mid-build. Use 1-frame fast fill only on BSP switches or cuts. */
+		c0_slices = (pt.lamp_grid_fast || frame->cut) ? 1u : 4u;
 		c0_slice_cells = (32u * 32u * 16u) / c0_slices;
 		c1_slices = pt.lamp_grid_fast ? 2u : 8u;
 		c1_slice_cells = (64u * 64u * 32u) / c1_slices;

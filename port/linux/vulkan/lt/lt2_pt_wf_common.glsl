@@ -621,44 +621,34 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
     v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
     pt_cube_tint(material, v.f0, v.f90);
-    // Specular normal-derivative anti-aliasing (Toksvig / Kaplanyan-Hill): widens GGX roughness
-    // strictly on sharp 1-pixel bump-mapped bevels and curved metallic ridges (Forerunner wall
-    // trims, Needler shell) to stop microfacet strobing while leaving flat mirrors untouched.
+    // Symmetric 4-neighbor specular normal-derivative anti-aliasing (Toksvig / Kaplanyan-Hill):
+    // widens GGX roughness on both sides of 1-pixel bump-mapped bevels and curved metallic ridges
+    // (Forerunner wall trims, Needler shell) to stop microfacet aliasing at the primary hit while
+    // leaving flat mirrors untouched.
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness < 0.65)
     {
         float n_var = 0.0;
-        ivec2 p_rx = pixel + ivec2(1, 0);
-        if (p_rx.x < pass.corners.z)
+        const ivec2 aa_offs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+        for (int k = 0; k < 4; ++k)
         {
-            uvec4 wx = lt2_fetch_uint(LT2_IMAGE_INPUTS, p_rx);
-            if ((wx.y & LT2_INPUT_PRESENT) != 0u && wx.w == words.w)
+            ivec2 q = pixel + aa_offs[k];
+            if (q.x < pass.corners.x || q.x >= pass.corners.z || q.y < pass.corners.y || q.y >= pass.corners.w)
+                continue;
+            uvec4 wq = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
+            if ((wq.y & LT2_INPUT_PRESENT) != 0u && wq.w == words.w)
             {
-                vec3 nx = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, p_rx).x));
-                if (dot(nx, nx) > 0.5 && dot(nx, v.face) > 0.0)
+                vec3 nq = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x));
+                if (dot(nq, nq) > 0.5 && dot(nq, v.face) > 0.0)
                 {
-                    vec3 d = nx - v.n;
+                    vec3 d = nq - v.n;
                     n_var = max(n_var, dot(d, d));
                 }
             }
         }
-        ivec2 p_ry = pixel + ivec2(0, 1);
-        if (p_ry.y < pass.corners.w)
-        {
-            uvec4 wy = lt2_fetch_uint(LT2_IMAGE_INPUTS, p_ry);
-            if ((wy.y & LT2_INPUT_PRESENT) != 0u && wy.w == words.w)
-            {
-                vec3 ny = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, p_ry).x));
-                if (dot(ny, ny) > 0.5 && dot(ny, v.face) > 0.0)
-                {
-                    vec3 d = ny - v.n;
-                    n_var = max(n_var, dot(d, d));
-                }
-            }
-        }
-        if (n_var > 0.002)
+        if (n_var > 0.001)
         {
             float alpha2 = v.roughness * v.roughness;
-            float add_a2 = clamp(n_var * 0.25, 0.0, lt2_first_person(v.owner) ? 0.03 : 0.16);
+            float add_a2 = clamp(n_var * 0.45, 0.0, lt2_first_person(v.owner) ? 0.04 : 0.20);
             v.roughness = sqrt(clamp(alpha2 + add_a2, 0.0, 1.0));
         }
     }
