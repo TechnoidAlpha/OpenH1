@@ -30,6 +30,9 @@
 #define WF_FLAG_LIGHT_CDF        4096u
 #define WF_FLAG_RAY_SORT         8192u
 #define WF_FLAG_ROUGH_SPEC_FOLD  16384u
+#define WF_FLAG_COMPOSE_OUT      32768u
+#define WF_FLAG_COMPOSE_CLEAR    65536u
+#define WF_FLAG_COMPOSE_AIR      131072u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u

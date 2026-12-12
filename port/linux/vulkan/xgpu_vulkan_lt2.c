@@ -294,6 +294,8 @@ static struct
 	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_ray_order, *wf_hits, *wf_model_meta,
 		*wf_results, *sharc, *lamp_grid;
 	int wf_ran_this_frame;
+	struct xgpu_vulkan_image *compose_into;
+	int compose_clear, composed_in_lt2;
 	int feedback_mode, feedback_candidates, feedback_valid, feedback_logged;
 	uint64_t feedback_frame, feedback_generation;
 	int32_t feedback_corners[4];
@@ -540,6 +542,17 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void)
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_counts(void)
 {
 	return (pt.wf_ran_this_frame && pt.wf_counts) ? pt.wf_counts : NULL;
+}
+
+void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear)
+{
+	pt.compose_into = into;
+	pt.compose_clear = clear != 0;
+}
+
+int xgpu_vulkan_lt2_composed_inline(void)
+{
+	return pt.composed_in_lt2;
 }
 
 int xgpu_vulkan_lt2_on(void)
@@ -3244,7 +3257,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int writes_shade_bsp[7];
 	int writes_shade_model[6];
 	int writes_combine[7];
-	int writes_reuse[2];
+	int writes_reuse[3];
 	int writes_sharc[1];
 	int di_raygen_wc = 5, trace_wc = 4;
 
@@ -3716,19 +3729,73 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	if (use_restir_gi || use_restir_spec)
 	{
-		int reuse_wc = 1;
+		int reuse_wc = 1, fuse_compose = 0;
+
+		/* Run deferred volumetric air + volume grid/sun BEFORE reuse so fused PT compose
+		 * inside lt2_pt_wf_reuse.comp reads this frame's live fog grid & sun-in-fog directly
+		 * and eliminates the separate AO compose graphics render pass. */
+		if (air_kicked && *air_kicked < 2)
+		{
+			if (!*air_kicked)
+				xgpu_vulkan_lt2_lights_air(frame);
+			lt2_air_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+			lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(frame) : 0;
+			if (!lt2.volume)
+				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_VOLUME + 0, NULL);
+			lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
+			lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
+			*air_kicked = 2;
+		}
+		{
+			static int env_fused = -1;
+			static unsigned env_seen;
+			const char *hl = getenv("HALO_LT2_HIGHLIGHT_VIEW");
+			int hl_view = hl ? atoi(hl) : 0;
+
+			if (xgpu_vulkan_lt2_settings_fresh(&env_seen))
+			{
+				const char *v = getenv("HALO_PT_FUSED_COMPOSE");
+
+				env_fused = (!v || !*v || strcmp(v, "0") != 0) ? 1 : 0;
+			}
+			if (env_fused && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
+				frame->scale == 1 && !hl_view && !xgpu_vulkan_lt_has_fog_screen())
+			{
+				const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(pt.compose_into);
+
+				if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
+					fuse_compose = 1;
+			}
+		}
 
 		/* Keep the independent temporal reservoirs for the next frame. Feeding
 		 * spatial winners back counts copies of the same path as new samples. */
 		writes_reuse[0] = LT2_IMAGE_FINAL;
 		if (fuse_rr_guides)
 			writes_reuse[reuse_wc++] = LT2_IMAGE_PT_RR_DISTANCE;
+		if (fuse_compose)
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, pt.compose_into);
+			writes_reuse[reuse_wc++] = LT2_IMAGE_COMPOSE_OUT;
+			wf.seed[3] |= 32768u; /* WF_FLAG_COMPOSE_OUT */
+			if (pt.compose_clear)
+				wf.seed[3] |= 65536u; /* WF_FLAG_COMPOSE_CLEAR */
+			if (lt2.light_read.reads[7])
+				wf.seed[3] |= 131072u; /* WF_FLAG_COMPOSE_AIR */
+		}
 		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_reuse.comp", groups, &wf, sizeof(wf),
 			writes_reuse, reuse_wc))
 		{
+			if (fuse_compose)
+				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, NULL);
 			pt.gi_valid = 0;
 			pt.spec_valid = 0;
 			return 0;
+		}
+		if (fuse_compose)
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, NULL);
+			pt.composed_in_lt2 = 1;
 		}
 		pt.gi_valid = use_restir_gi;
 		pt.spec_valid = use_restir_spec;
@@ -4135,6 +4202,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	}
 	pt.no_materials = 0;
 	pt.wf_ran_this_frame = 0;
+	pt.composed_in_lt2 = 0;
 	lt2.drawn_frames++;
 	{
 		int async_on = xgpu_vulkan_async_compute_available();
@@ -4344,12 +4412,15 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			{
 				int actual_read1;
 
-				if (!air_kicked)
-					xgpu_vulkan_lt2_lights_air(&frame);
-				lt2_air_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-				lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
-				lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
-				lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
+				if (air_kicked < 2)
+				{
+					if (!air_kicked)
+						xgpu_vulkan_lt2_lights_air(&frame);
+					lt2_air_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+					lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
+					lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
+					lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
+				}
 				actual_read1 = 8 | (lt2.light_read.reads[7] ? 4 : 0);
 				if ((actual_read1 & 4) != (args.read[1] & 4))
 				{
@@ -4454,6 +4525,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	lt2.light_read.reads[8] = lt2.meta;
 	lt2.light_read_valid = 1;
 	xgpu_vulkan_lt2_read_set(lt2.light_read.reads);
+	pt.compose_into = NULL;
+	pt.compose_clear = 0;
 
 	/* (HALO_LT2_REFERENCE=<bounces>, the replay's reference,
 	tools/lt2_reference.py: lt/lt2_reference.comp's path-traced sample of

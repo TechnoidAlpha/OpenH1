@@ -89,6 +89,9 @@ decal drew alone (its alpha past 0). FALSE not drawn */
 (no sky drawn into it this frame): their fog then the medium's at the far
 clip (lt/compose.frag's fog_undrawn) */
 void xgpu_vulkan_lt_compose_clear(int clear);
+void xgpu_vulkan_lt_compose_target(struct xgpu_vulkan_image *into, int clear);
+int xgpu_vulkan_lt_composed_inline(void);
+int xgpu_vulkan_lt_has_fog_screen(void);
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
 	int decals_alone);

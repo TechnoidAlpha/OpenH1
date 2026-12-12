@@ -619,6 +619,22 @@ void xgpu_vulkan_lt_compose_clear(int clear)
 	lt.undrawn_clear = clear != 0;
 }
 
+void xgpu_vulkan_lt_compose_target(struct xgpu_vulkan_image *into, int clear)
+{
+	lt.undrawn_clear = clear != 0;
+	xgpu_vulkan_lt2_compose_target(into, clear != 0);
+}
+
+int xgpu_vulkan_lt_composed_inline(void)
+{
+	return xgpu_vulkan_lt2_composed_inline();
+}
+
+int xgpu_vulkan_lt_has_fog_screen(void)
+{
+	return lt.fog_screen.layers > 0.0f && lt.fog_screen.fans > 0.0f;
+}
+
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
 	int decals_alone)

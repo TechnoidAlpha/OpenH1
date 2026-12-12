@@ -299,6 +299,7 @@ enum
 	LT2_IMAGE_OWN_EFFECTS = 72,  /* lane I's own: 8 from here */
 	LT2_IMAGE_OWN_VOLUME = 80,   /* lane V's own: 8 from here */
 	LT2_IMAGE_WEATHER_ROOF = LT2_IMAGE_OWN_VOLUME + 3, /* 256x256 RGBA32F wind-aligned roof height map (slot 83) */
+	LT2_IMAGE_COMPOSE_OUT = LT2_IMAGE_OWN_VOLUME + 5,  /* fused pure-PT compose scene color target (slot 85) */
 	LT2_IMAGE_SKY_MIP = 88,      /* 1024x1024 RGBA16F octahedral sky radiance with hardware mip chain (11 levels) */
 	LT2_IMAGES = 89
 };
@@ -696,6 +697,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void);
 in stream order after DLSS Ray Reconstruction switches from render-res to display-res
 (corners: left, top, right, bottom), so post-RR transparents sample exact display coords */
 void xgpu_vulkan_lt2_volume_set_corners(const int32_t corners[4]);
+/* optional scene color storage target for fused pure-PT compose inside lt2_pt_wf_reuse.comp */
+void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear);
+int xgpu_vulkan_lt2_composed_inline(void);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
