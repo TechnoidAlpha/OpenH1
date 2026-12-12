@@ -75,6 +75,11 @@ target density in 14 spare bits of the reservoir. A neighbor can read the origin
 density even when the two pixels have different materials. It still evaluates the light
 at the receiving surface.
 
+The wavefront tracer builds its world-space light grid from the local lamp records
+and the fixture rows they reference. A structure change invalidates visibility even
+when the lamps match. The sky and suns share the lamp upload but do not enter this
+grid. A change to them alone still updates lighting and its history.
+
 After six matching samples on a static surface, unified direct lighting can drop from
 four static lamp proposals to two. Both budgets give the near list three quarters of
 the weight and the global list one quarter. Without a near list all draws are global.

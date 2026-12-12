@@ -507,6 +507,7 @@ static struct
 	more wanted: lt2_bake_near makes them before the bake's next pass) */
 	uint32_t near_room;
 	uint64_t near_wanted, near_made;
+	uint64_t grid_key[2], grid_generation;
 	/* the bake audit (HALO_LT2_AUDIT, a folder; none unset): the halves'
 	first word in the texels' buffer (past the alpha's scratch), a whole
 	bake's summary to write, the dumps written, and when the lattice was
@@ -3671,6 +3672,33 @@ static void lt2_bake_lamps_merge_range(uint32_t first, uint32_t *count_io, float
 	free(touched);
 }
 
+/* The world grid samples local lamps and tests structure visibility. The
+sky and suns share the upload, but their presence can change from one view
+to the next without changing a single grid cell. Include the local rows
+indirected by STILL records, whose lamp entries contain only index and power. */
+static void lt2_bake_grid_update(void)
+{
+	const struct xgpu_vulkan_lt2_light *lights;
+	uint64_t key[2];
+	int count = xgpu_vulkan_lt2_lights_still(&lights);
+
+	while (count > 0 && lights->axis[3] == LT2_LIGHT_SUN)
+	{
+		lights++;
+		count--;
+	}
+	lt2_bake_hash_start(key);
+	lt2_bake_hash(key, &bake.lamp_count, sizeof(bake.lamp_count));
+	lt2_bake_hash(key, lamp_words + LT2_BAKE_LAMPS_AT, sizeof(uint32_t) * 16u * bake.lamp_count);
+	if (count > 0)
+		lt2_bake_hash(key, lights, sizeof(*lights) * (size_t)count);
+	if (memcmp(key, bake.grid_key, sizeof(key)))
+	{
+		memcpy(bake.grid_key, key, sizeof(key));
+		bake.grid_generation++;
+	}
+}
+
 static void lt2_bake_lamps_make(void)
 {
 	const struct xgpu_vulkan_lt_emitter *emitters;
@@ -5119,6 +5147,7 @@ static void lt2_bake_mode(int sources_only)
 	bake.holding = bake.letting = bake.hold_whole = bake.hold_scene_waits = 0;
 	bake.hold_dropped = bake.light_waited = 0;
 	bake.near_wanted++;
+	bake.grid_generation++;
 	if (sources_only)
 	{
 		xgpu_vulkan_lt2_buffer_free(bake.texels);
@@ -5209,6 +5238,7 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 			bake.audit_lattice = (double)now.tv_sec + (double)now.tv_nsec * 1.0e-9;
 		}
 		bake.near_wanted++;
+		bake.grid_generation++; /* New occluders even with identical lamps. */
 	}
 	/* (the lamps' buffer's room for the triangles' near lamps, made again
 	for more triangles, a quarter more: its lamps written again) */
@@ -5281,6 +5311,8 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.inputs = inputs;
 		memcpy(before, bake.lights, sizeof(before));
 		lt2_bake_lamps_make();
+		if (xgpu_vulkan_pt_wavefront())
+			lt2_bake_grid_update();
 		if (!memcmp(before, bake.lights, sizeof(before)) && bake.lamp_written)
 		{
 			bake.lamps_uploaded = 1;
@@ -5599,6 +5631,11 @@ slice, in _still_draw) is no bake to them until the next frame's) */
 uint32_t xgpu_vulkan_lt2_bake_serial(void)
 {
 	return bake.serial_shown;
+}
+
+uint64_t xgpu_vulkan_lt2_bake_grid_generation(void)
+{
+	return bake.present ? bake.grid_generation : 0;
 }
 
 uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void)

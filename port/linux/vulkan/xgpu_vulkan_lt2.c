@@ -532,7 +532,7 @@ int xgpu_vulkan_pt_wavefront(void)
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void)
 {
 	return (pt.lamp_grid && (pt.lamp_grid_valid || pt.lamp_grid_c0_valid) &&
-		pt.lamp_grid_generation == xgpu_vulkan_lt2_bake_lamps_generation()) ? pt.lamp_grid : NULL;
+		pt.lamp_grid_generation == xgpu_vulkan_lt2_bake_grid_generation()) ? pt.lamp_grid : NULL;
 }
 
 int xgpu_vulkan_lt2_on(void)
@@ -3347,7 +3347,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 
 	if (use_lamp_grid)
 	{
-		int bsp_switch_grid = !frame->cut && pt.lamp_grid_generation != 0 && generation != pt.lamp_grid_generation;
+		uint64_t grid_generation = xgpu_vulkan_lt2_bake_grid_generation();
+		int bsp_switch_grid = !frame->cut && pt.lamp_grid_generation != 0 && grid_generation != pt.lamp_grid_generation;
 		uint32_t c0_slices, c0_slice_cells, c1_slices, c1_slice_cells;
 		const float c0_cell = 2.5f;
 		const float *eye = frame->pass->camera[0];
@@ -3386,7 +3387,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		g_c1[0] = c1_slice_cells / 64u;
 		g_c1[1] = g_c1[2] = 1u;
 
-		if (generation != pt.lamp_grid_generation ||
+		if (grid_generation != pt.lamp_grid_generation ||
 			(!pt.lamp_grid_valid && pt.lamp_grid_slice == 0 && !pt.lamp_grid_c0_valid && !pt.lamp_grid_c0_building))
 		{
 			wf_grid.wf[0] = 0u;
@@ -3398,7 +3399,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			pt.lamp_grid_c0_valid = 0;
 			pt.lamp_grid_c0_building = 0;
 			pt.lamp_grid_c0_slice = 0;
-			pt.lamp_grid_generation = generation;
+			pt.lamp_grid_generation = grid_generation;
 		}
 		need_c0_start = pt.lamp_grid_c0_building ?
 			(frame->cut || d2 >= 256.0f) :

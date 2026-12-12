@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 SOURCE = "port/linux/vulkan/xgpu_vulkan_lt2_bake.c"
-CASES = ["alias", "fixtures", "half", "rounds", "hash"]
+CASES = ["alias", "fixtures", "grid", "half", "rounds", "hash"]
 FUNCTIONS = ["lt2_bake_put", "lt2_bake_get", "lt2_bake_alias", "lt2_bake_half", "lt2_bake_round_end",
              "lt2_bake_hash", "lt2_bake_hash_start", "lt2_bake_luminance", "lt2_bake_still_lights"]
 
@@ -35,6 +35,7 @@ def generated(fault=None):
     code += "\n".join(function(source, name) for name in FUNCTIONS) + "\n"
     if fault:
         code = mutated(code, *fault)
+    code += function(source, "lt2_bake_grid_update") + "\n"
     return (("decls.inc", decls), ("under_test.inc", code))
 
 
