@@ -259,7 +259,7 @@ struct pt_wf_args
 {
 	uint32_t seed[4];
 	int32_t full_corners[4], read[4];
-	uint32_t wf[4];
+	uint32_t wf[4]; /* stripe bounds, shared ray capacity, optional probe pixel */
 };
 
 static struct
@@ -272,6 +272,9 @@ static struct
 	float lamp_grid_c0_center[3];
 	uint64_t sharc_generation, lamp_grid_generation;
 	uint32_t sharc_mesh;
+	uint32_t probe_xy;
+	struct xgpu_vulkan_buffer *probe[4];
+	uint64_t probe_serial[4];
 	uint32_t wf_stripe_rows, wf_stripe_pixels, wf_stripe_rays, wf_ray_order_rays;
 	int wf_stripe_explicit;
 	uint32_t logged_width, logged_height, logged_full_width, logged_full_height;
@@ -362,6 +365,8 @@ int xgpu_vulkan_pt_on(void)
 		const char *rough_spec_fold = getenv("HALO_PT_ROUGH_SPEC_FOLD");
 		const char *unified_di = getenv("HALO_PT_UNIFIED_DI");
 		const char *wf_stripe = getenv("HALO_PT_WAVEFRONT_STRIPE");
+		const char *probe = getenv("HALO_PT_PROBE");
+		unsigned probe_x, probe_y;
 		int new_light_cdf;
 
 		pt.enabled = !(mode && !strcmp(mode, "0"));
@@ -440,6 +445,9 @@ int xgpu_vulkan_pt_on(void)
 			pt.wf_ray_order = NULL;
 			pt.wf_ray_order_rays = 0;
 		}
+		pt.probe_xy = 0;
+		if (probe && sscanf(probe, "%5u,%5u", &probe_x, &probe_y) == 2 && probe_x < 16384 && probe_y < 16384)
+			pt.probe_xy = 0x80000000u | (probe_y << 16) | probe_x;
 		pt.wf_stripe_explicit = wf_stripe && *wf_stripe ? 1 : 0;
 		pt.wf_stripe_rows = (uint32_t)((pt_count("HALO_PT_WAVEFRONT_STRIPE", 360, 64, 2160) + 7) & ~7);
 		pt.wavefront_logged = 0;
@@ -475,6 +483,12 @@ int xgpu_vulkan_pt_on(void)
 				xgpu_vulkan_lt2_image_free(pt.di_res[k]);
 				xgpu_vulkan_lt2_image_free(pt.di_surf[k]);
 				pt.di_res[k] = pt.di_surf[k] = NULL;
+			}
+			for (k = 0; k < 4; ++k)
+			{
+				xgpu_vulkan_lt2_buffer_free(pt.probe[k]);
+				pt.probe[k] = NULL;
+				pt.probe_serial[k] = 0;
 			}
 			xgpu_vulkan_lt2_buffer_free(pt.wf_counts);
 			xgpu_vulkan_lt2_buffer_free(pt.wf_pixel_map);
@@ -2530,10 +2544,9 @@ void xgpu_vulkan_lt2_prepare(void)
 	{
 		if (pt.wavefront)
 		{
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di.comp");
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade.comp");
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp");
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade_unified.comp");
+			xgpu_vulkan_lt2_kernel_prepare(pt.unified_di_on ? "lt2_pt_wf_di_unified.comp" : "lt2_pt_wf_di.comp");
+			xgpu_vulkan_lt2_kernel_prepare(pt.unified_di_on ? "lt2_pt_wf_di_shade_unified.comp" :
+				"lt2_pt_wf_di_shade.comp");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_lamp_grid.comp");
 			if (pt.ray_sort_on)
 			{
@@ -3064,6 +3077,48 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	return 1;
 }
 
+/* Debug shader overrides write one path record after the counters.
+Read only completed submissions. A busy ring drops the probe, never
+a render frame. The normal kernels have no instrumentation. */
+#define PT_WF_COUNT_BYTES 1152u
+#define PT_WF_PROBE_BYTES (17u * 16u)
+
+static void pt_probe_read(struct xgpu_vulkan_lt2_frame *frame)
+{
+	uint64_t done = xgpu_vulkan_completed();
+	uint32_t bytes = PT_WF_COUNT_BYTES + PT_WF_PROBE_BYTES;
+	int k, available = -1;
+
+	for (k = 0; k < 4; ++k)
+	{
+		if (pt.probe_serial[k] > done)
+			continue;
+		if (pt.probe_serial[k])
+		{
+			const uint32_t *data = xgpu_vulkan_buffer_contents(pt.probe[k]);
+
+			if (data && data[PT_WF_COUNT_BYTES / 4] == 0x50545746u)
+			{
+				char line[PT_WF_PROBE_BYTES / 4 * 9 + 1];
+				int at = 0;
+				uint32_t i;
+
+				for (i = PT_WF_COUNT_BYTES / 4; i < bytes / 4; ++i)
+					at += snprintf(line + at, sizeof(line) - (size_t)at, " %08x", data[i]);
+				host_logf(HOST_LOG_INFO, "vulkan: PT probe%s", line);
+			}
+			pt.probe_serial[k] = 0;
+		}
+		available = k;
+	}
+	if (available < 0)
+		return;
+	if (!pt.probe[available])
+		pt.probe[available] = xgpu_vulkan_buffer_create(bytes);
+	if (xgpu_vulkan_lt2_copy(frame, pt.wf_counts, pt.probe[available], bytes))
+		pt.probe_serial[available] = xgpu_vulkan_serial();
+}
+
 /* Evaluate direct candidates across the frame, then process horizontal
 stripes through direct shading and bounce generation, trace, concurrent
 BSP/model shading and temporal combine. Spatial reuse runs once after
@@ -3132,7 +3187,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (!pt.wf_counts)
 	{
 		/* 16 header words (64 B) + 128 histogram words + 128 scatter offset words = 1088 B (rounded to 1152 B). */
-		pt.wf_counts = xgpu_vulkan_lt2_buffer(1152u);
+		pt.wf_counts = xgpu_vulkan_lt2_buffer(PT_WF_COUNT_BYTES + PT_WF_PROBE_BYTES);
 		if (!pt.wf_counts)
 			return 0;
 	}
@@ -3251,7 +3306,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		(use_restir_gi ? 256u : 0u) | (gi_history ? 512u : 0u) |
 		(use_restir_spec ? 1024u : 0u) | (spec_history ? 2048u : 0u) |
 		(pt.light_cdf_on ? 4096u : 0u) | (use_ray_sort ? 8192u : 0u) |
-		(pt.rough_spec_fold_on ? 16384u : 0u) | (pt.unified_di_on ? 32768u : 0u);
+		(pt.rough_spec_fold_on ? 16384u : 0u);
 	if (fuse_rr_guides)
 		wf.read[1] |= 16; /* LT2_READ_PT_RR */
 	wf.read[2] = use_secondary ? pt.secondary_candidates : 4;
@@ -3457,12 +3512,15 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		*air_kicked = 1;
 	}
 	{
-		int unified_di = (wf.seed[3] & 32768u) != 0u;
+		/* Older shader overrides also read the ray capacity from w. */
+		wf.wf[3] = pt.probe_xy ? pt.probe_xy : max_rays;
+		if (pt.probe_xy && !lt2_fill(frame, slot_counts, PT_WF_COUNT_BYTES, PT_WF_PROBE_BYTES, 0, NULL))
+			return 0;
 
-		if (!(unified_di && xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di_unified.comp", groups, &wf, sizeof(wf),
-			writes_di, fuse_rr_guides ? 5 : 2)) &&
-			!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di.comp", groups, &wf, sizeof(wf),
-				writes_di, fuse_rr_guides ? 5 : 2))
+		/* Select one producer/consumer pair. Only the specialized shade pass
+		 * integrates changing lights independently of the DI reservoir. */
+		if (!xgpu_vulkan_lt2_dispatch(frame, pt.unified_di_on ? "lt2_pt_wf_di_unified.comp" : "lt2_pt_wf_di.comp",
+			groups, &wf, sizeof(wf), writes_di, fuse_rr_guides ? 5 : 2))
 			return 0;
 		for (y0 = (uint32_t)frame->rectangle[1]; y0 < (uint32_t)frame->rectangle[3]; y0 += stripe_h)
 		{
@@ -3481,7 +3539,6 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			wf.wf[0] = y0;
 			wf.wf[1] = y1;
 			wf.wf[2] = max_rays;
-			wf.wf[3] = max_rays;
 			if (use_sharc)
 			{
 				writes_shade_bsp[bsp_wc++] = LT2_WRITES_BUFFER(slot_sharc);
@@ -3519,10 +3576,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			}
 			if (!lt2_fill(frame, slot_counts, 0, use_ray_sort ? 576u : 64u, 0, NULL))
 				return 0;
-			if (!(unified_di && xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di_shade_unified.comp", raygen_groups,
-				&wf, sizeof(wf), writes_di_raygen, di_raygen_wc)) &&
-				!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_di_shade.comp", raygen_groups, &wf, sizeof(wf),
-					writes_di_raygen, di_raygen_wc))
+			if (!xgpu_vulkan_lt2_dispatch(frame, pt.unified_di_on ? "lt2_pt_wf_di_shade_unified.comp" :
+				"lt2_pt_wf_di_shade.comp", raygen_groups, &wf, sizeof(wf), writes_di_raygen, di_raygen_wc))
 				return 0;
 			if (use_ray_sort)
 			{
@@ -3577,6 +3632,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		pt.gi_valid = 0;
 		pt.spec_valid = 0;
 	}
+	if (pt.probe_xy)
+		pt_probe_read(frame);
 	if (use_sharc)
 	{
 		sharc_params[0] = 0u;

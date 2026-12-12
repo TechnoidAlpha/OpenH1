@@ -59,6 +59,13 @@ float wf_pair_resolve(float w_sum, float pairs, float selected_target)
     return selected_target > 0.0 ? w_sum / (pairs * selected_target) : 0.0;
 }
 
+// Match wf_temporal_pos in combine. Only the newly traced center sample
+// has known visibility here. M alone cannot identify the winning sample.
+bool wf_needs_visibility(bool neighbor, bool glossy, uint meta)
+{
+    return neighbor || (meta & (glossy ? WF_SPEC_CARRIED : WF_GI_CARRIED)) != 0u;
+}
+
 void main()
 {
     bool spec_on = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
@@ -135,7 +142,7 @@ void main()
     f16vec3 spec_fp_out = f16vec3(0.0);
     bool have_spec_fp = false;
     vec3 spec_out_final = vec3(0.0);
-    float spec_out_alpha = 0.0;
+    float spec_out_alpha = 0.0, hit_dist = 0.0;
     bool write_spec_out = false;
 
     // ---------- Pass 1: ReSTIR Glossy Spatial Reuse + Visibility Validation
@@ -174,6 +181,9 @@ void main()
         float sel_p_hat = c_p_hat;
         float sel_W = c_W;
         bool picked_neighbor = false;
+#ifdef WF_PROBE
+        ivec2 source_pixel = pixel;
+#endif
         uint sel_M = c_M;
         float disparity_sum = 0.0;
 
@@ -273,6 +283,9 @@ void main()
                 sel_L = wf_to_f16_rad(rL);
                 sel_p_hat = target;
                 picked_neighbor = true;
+#ifdef WF_PROBE
+                source_pixel = q;
+#endif
             }
         }
 
@@ -293,34 +306,20 @@ void main()
 
         // Visibility validation via wf_visible() (LT2_RAY_WALK, single live rayQueryEXT handle).
         vec3 spec_rad = vec3(0.0);
-        float hit_dist = 0.0;
         if (sel_W > 0.0 && sel_p_hat > 0.0 && sel_pos.w != 0.0)
         {
             float spec_rad_cap = center_fp ? 1.8 : 3.0;
-            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+            if (playable && !center_fp)
             {
-                if (!center_fp)
-                {
-                    float diff_ctx = wf_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb, vec3(0.0)));
-                    float rough_t = smoothstep(0.10, 0.28, v.roughness);
-                    float dark_t = 1.0 - smoothstep(0.05, 0.30, diff_ctx);
-                    float conf_t = smoothstep(2.0, 12.0, float(sel_M));
-                    float graze_t = (1.0 - smoothstep(0.08, 0.35, max(dot(v.n, v.v), 0.0)));
-                    float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
-                    float bright_cap = mix(3.0, 2.2, rough_t);
-                    float dark_cap = mix(mix(0.85, 0.45, rough_t), mix(1.45, 0.85, rough_t), conf_t);
-                    spec_rad_cap = mix(bright_cap, dark_cap, dark_t) * graze_scale;
-                    float w_cap = mix(3.0, 1.8, rough_t) * mix(1.0, 0.70, graze_t);
-                    sel_W = min(sel_W, w_cap);
-                    if (sel_W * sel_p_hat > spec_rad_cap)
-                        sel_W = spec_rad_cap / sel_p_hat;
-                }
-                else
-                {
-                    sel_W = min(sel_W, 1.8);
-                    if (sel_W * sel_p_hat > 1.8)
-                        sel_W = 1.8 / sel_p_hat;
-                }
+                float diff_ctx = wf_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb, vec3(0.0)));
+                float rough_t = smoothstep(0.10, 0.28, v.roughness);
+                float dark_t = 1.0 - smoothstep(0.05, 0.30, diff_ctx);
+                float conf_t = smoothstep(2.0, 12.0, float(sel_M));
+                float graze_t = (1.0 - smoothstep(0.08, 0.35, max(dot(v.n, v.v), 0.0)));
+                float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
+                float bright_cap = mix(3.0, 2.2, rough_t);
+                float dark_cap = mix(mix(0.85, 0.45, rough_t), mix(1.45, 0.85, rough_t), conf_t);
+                spec_rad_cap = mix(bright_cap, dark_cap, dark_t) * graze_scale;
             }
 
             bool is_sky = sel_pos.w < 0.0;
@@ -351,8 +350,7 @@ void main()
 
             if (t_max > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
             {
-                bool need_vis = picked_neighbor || (spec_pos_raw.w & WF_SPEC_CARRIED) != 0u ||
-                    (c_M > 1u && ((wf_next(h) & 3u) == 0u));
+                bool need_vis = wf_needs_visibility(picked_neighbor, true, spec_pos_raw.w);
                 bool vis_ok = true;
                 if (need_vis)
                 {
@@ -363,6 +361,8 @@ void main()
                 // Match wf_spec_target()'s roughness floor so low-roughness GGX peaks stay bounded.
                 PtVertex vs = v;
                 vs.roughness = max(v.roughness, 0.10);
+                WF_RECORD(pixel, 9u, vec4(picked_neighbor ? source_pixel : pixel, sel_W, sel_p_hat));
+                WF_RECORD(pixel, 10u, vec4(need_vis, vis_ok, pairs, wf_luminance(vec3(sel_L))));
                 if (vis_ok)
                 {
                     float cos_v = max(dot(v.n, wi), 0.0);
@@ -376,6 +376,7 @@ void main()
             }
         }
 
+        WF_RECORD(pixel, 13u, vec4(spec_rad, hit_dist));
         // Defer LT2_IMAGE_FINAL right-half write until after the uniform 3x3 LDS specular firefly check.
         ivec2 spec_px = pixel + ivec2(pass.size.x, 0);
         vec4 final_s = lt2_fetch(LT2_IMAGE_FINAL, spec_px);
@@ -388,8 +389,13 @@ void main()
         if (playable)
             s_spec_lum[ly][lx] = wf_luminance(spec_out_final);
 
-        if ((own.seed.w & WF_FLAG_RR_GUIDES) != 0u && hit_dist > 0.0)
+        if (hit_dist > 0.0 && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(hit_dist, 0.0, 0.0, 0.0));
+        else if (hit_dist > 0.0 && !gi_elig && (own.seed.w & WF_FLAG_RR) != 0u)
+        {
+            vec4 d = lt2_fetch(LT2_IMAGE_FINAL, pixel);
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(d.rgb, hit_dist / LT2_PT_RR_HIT_SCALE));
+        }
     }
     else if (spec_on && playable)
     {
@@ -469,7 +475,8 @@ void main()
         float c_W, c_unused_r;
         uint c_M;
         bool c_elig_unused;
-        wf_res_unpack_pos(lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, pixel), c_pos, c_ns_f, c_M, c_unused_r, c_elig_unused);
+        uvec4 gi_pos_raw = lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, pixel);
+        wf_res_unpack_pos(gi_pos_raw, c_pos, c_ns_f, c_M, c_unused_r, c_elig_unused);
         wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_GI_RES_RAD_CURR, pixel).xy, c_L_f, c_W);
         f16vec3 c_ns = wf_to_f16_nrm(c_ns_f);
         f16vec3 c_L = wf_to_f16_rad(c_L_f);
@@ -495,6 +502,9 @@ void main()
         float sel_p_hat = c_p_hat;
         float sel_W = c_W;
         bool picked_neighbor = false;
+#ifdef WF_PROBE
+        ivec2 source_pixel = pixel;
+#endif
 
         float plane_tol = clamp(0.025 * depth0, 0.03, 0.75);
 
@@ -569,6 +579,9 @@ void main()
                 sel_L = wf_to_f16_rad(rL);
                 sel_p_hat = target;
                 picked_neighbor = true;
+#ifdef WF_PROBE
+                source_pixel = q;
+#endif
             }
         }
 
@@ -591,13 +604,6 @@ void main()
         vec3 gi_raw = vec3(0.0);
         if (sel_W > 0.0 && sel_p_hat > 0.0 && sel_pos.w != 0.0)
         {
-            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
-            {
-                sel_W = min(sel_W, 4.5);
-                if (sel_W * sel_p_hat > 5.0)
-                    sel_W = 5.0 / sel_p_hat;
-            }
-
             bool is_sky = sel_pos.w < 0.0;
             vec3 wi = vec3(0.0);
             vec3 ray_dir = vec3(0.0);
@@ -626,8 +632,7 @@ void main()
 
             if (t_max > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
             {
-                bool need_vis = picked_neighbor ||
-                    (c_M > 1u && ((wf_next(h) & 3u) == 0u));
+                bool need_vis = wf_needs_visibility(picked_neighbor, false, gi_pos_raw.w);
                 bool vis_ok = true;
                 if (need_vis)
                 {
@@ -635,6 +640,8 @@ void main()
                     vec3 through = wf_visible(origin, ray_dir, t_max, v.cone);
                     vis_ok = wf_luminance(through) > 0.0;
                 }
+                WF_RECORD(pixel, 11u, vec4(picked_neighbor ? source_pixel : pixel, sel_W, sel_p_hat));
+                WF_RECORD(pixel, 12u, vec4(need_vis, vis_ok, pairs, wf_luminance(vec3(sel_L))));
                 if (vis_ok)
                 {
                     float cos_v = max(dot(v.n, wi), 0.0);
@@ -664,7 +671,7 @@ void main()
             vec3 fp_floor = min(env_hint * 0.03, vec3(0.03)) + vec3(0.018);
             diffuse = max(diffuse, fp_floor);
         }
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), final_d.a));
+        WF_RECORD(pixel, 14u, vec4(gi_irrad, wf_luminance(diffuse)));
 
         // Energy-conserving ultra-rough matte specular fold: approximate indirect specular on
         // dielectric surfaces with roughness >= 0.86 as Karis split-sum directional albedo * GI.
@@ -683,12 +690,17 @@ void main()
                 if (any(isnan(spec_out)) || any(isinf(spec_out)))
                     spec_out = max(final_s.rgb, vec3(0.0));
                 imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(max(spec_out, vec3(0.0)), final_s.a));
-                if ((own.seed.w & WF_FLAG_RR_GUIDES) != 0u && sel_pos.w != 0.0)
+                if ((own.seed.w & WF_FLAG_RR) != 0u && sel_pos.w != 0.0)
                 {
-                    float fold_dist = sel_pos.w < 0.0 ? 65000.0 : clamp(length(sel_pos.xyz - v.p), 0.0, 65000.0);
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(fold_dist, 0.0, 0.0, 0.0));
+                    hit_dist = sel_pos.w < 0.0 ? 65000.0 : clamp(length(sel_pos.xyz - v.p), 0.0, 65000.0);
+                    if ((own.seed.w & WF_FLAG_RR_GUIDES) != 0u)
+                        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(hit_dist, 0.0, 0.0, 0.0));
                 }
             }
         }
+        // Unfused guides sample the left half's alpha at the trace resolution.
+        if (hit_dist > 0.0 && (own.seed.w & (WF_FLAG_RR | WF_FLAG_RR_GUIDES)) == WF_FLAG_RR)
+            final_d.a = hit_dist / LT2_PT_RR_HIT_SCALE;
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), final_d.a));
     }
 }

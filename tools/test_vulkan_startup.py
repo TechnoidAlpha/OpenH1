@@ -18,6 +18,9 @@ def test_physical_device_enumeration(tmp_path):
     text = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
     function = text[text.index("static int physical_choose("):
                     text.index("static int device_make(")]
+    stream = (ROOT / "port/linux/src/xgpu_stream.h").read_text()
+    start = stream.index("#define XGPU_STREAM_GPUS_MOST")
+    gpus = stream[start:stream.index("};", start) + 2]
     source = tmp_path / "devices.c"
     source.write_text(r'''
 #include <assert.h>
@@ -26,7 +29,12 @@ def test_physical_device_enumeration(tmp_path):
 #include <stdint.h>
 #include <string.h>
 #include "xgpu_vulkan_gpu.c"
+''' + gpus + r'''
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES 3
+#define VK_QUEUE_COMPUTE_BIT 2
+#define VK_NULL_HANDLE 0
 #define VK_API_VERSION_1_1 11
+#define VK_API_VERSION_1_2 12
 #define VK_API_VERSION_1_3 13
 #define VK_API_VERSION_MAJOR(version) ((version) / 10)
 #define VK_API_VERSION_MINOR(version) ((version) % 10)
@@ -43,26 +51,31 @@ def test_physical_device_enumeration(tmp_path):
 typedef unsigned VkPhysicalDevice;
 typedef unsigned VkBool32;
 typedef struct {
-    unsigned apiVersion, deviceType;
+    unsigned apiVersion, deviceType, driverVersion, vendorID;
     char deviceName[32];
     struct { float timestampPeriod; } limits;
 } VkPhysicalDeviceProperties;
 typedef struct { unsigned sType; void *pNext; unsigned char deviceLUID[8]; unsigned deviceLUIDValid; }
     VkPhysicalDeviceIDProperties;
+typedef struct { unsigned sType; void *pNext; char driverName[32], driverInfo[32]; }
+    VkPhysicalDeviceDriverProperties;
 typedef struct { unsigned sType; void *pNext; } VkPhysicalDeviceProperties2;
 typedef struct {
     unsigned memoryHeapCount;
     struct { unsigned long long size; unsigned flags; } memoryHeaps[2];
 } VkPhysicalDeviceMemoryProperties;
-typedef struct { unsigned queueFlags, timestampValidBits; } VkQueueFamilyProperties;
+typedef struct { unsigned queueFlags, queueCount, timestampValidBits; } VkQueueFamilyProperties;
 struct xgpu_vulkan_options {
     VkPhysicalDevice (*choose_physical)(unsigned);
+    void (*create_device)(void);
     const char *gpu;
     int display_luid_known;
     unsigned char display_luid[8];
 };
 static struct {
     unsigned instance, surface, physical, queue_family, timestamp_bits, gpu_index, gpu_count;
+    unsigned async_family;
+    struct xgpu_stream_gpus gpus;
     VkPhysicalDeviceMemoryProperties memory_properties;
     VkPhysicalDeviceProperties properties;
     struct { int gpu_timestamps; } capabilities;
@@ -92,6 +105,7 @@ static int vkEnumeratePhysicalDevices(unsigned instance, unsigned *count, VkPhys
 static void vkGetPhysicalDeviceProperties(VkPhysicalDevice device, VkPhysicalDeviceProperties *properties)
 {
     assert(device > 0 && device <= available);
+    memset(properties, 0, sizeof(*properties));
     properties->apiVersion = unsupported ? 12 : 13;
     properties->deviceType = device == 2 || device == 3 ? 2 : 1;
     properties->limits.timestampPeriod = 1.0f;
@@ -102,15 +116,20 @@ static void vkGetPhysicalDeviceProperties2(VkPhysicalDevice device, VkPhysicalDe
     VkPhysicalDeviceIDProperties *id = properties->pNext;
     assert(device && properties->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 && id &&
         id->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES);
+    assert(id->pNext && ((VkPhysicalDeviceDriverProperties *)id->pNext)->sType ==
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES);
     memset(id->deviceLUID, (int)device, 8);
     id->deviceLUIDValid = 1;
 }
 static void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice device, unsigned *count,
     VkQueueFamilyProperties *families)
 {
-    assert(device && *count >= 1);
-    *count = 1;
-    families[0].queueFlags = VK_QUEUE_GRAPHICS_BIT;
+    assert(device && *count >= 2);
+    *count = 2;
+    families[1].queueFlags = VK_QUEUE_COMPUTE_BIT;
+    families[1].queueCount = 1;
+    families[0].queueCount = 1;
+    families[0].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
     families[0].timestampValidBits = 64;
 }
 static void vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice device, unsigned family,
@@ -126,6 +145,10 @@ static void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice device, VkPhysi
     properties->memoryHeaps[1].size = 1 << 20;
     properties->memoryHeaps[1].flags = 0;
 }
+static void layers_log(VkPhysicalDevice device) { assert(device <= available); }
+static void adapters_log(const struct xgpu_vulkan_options *options, const VkPhysicalDeviceProperties *properties,
+    unsigned char (*luids)[8], const int *luid_valid, uint32_t count)
+{ assert(options && properties && luids && luid_valid && count <= available); }
 static VkPhysicalDevice runtime_device(unsigned instance) { assert(instance == 42); return 1; }
 ''' + function + r'''
 static void reset(unsigned devices)
@@ -140,15 +163,21 @@ int main(void)
 {
     struct xgpu_vulkan_options options;
     memset(&options, 0, sizeof(options));
+    unsetenv("HALO_VK_ASYNC_COMPUTE");
     reset(1);
     assert(physical_choose(&options) && vk.physical == 1);
     assert(count_calls == 1 && fetch_calls == 1 && !warnings);
     assert(vk.capabilities.gpu_timestamps && vk.timestamp_bits == 64);
+    assert(vk.async_family == UINT32_MAX);
+    setenv("HALO_VK_ASYNC_COMPUTE", "1", 1);
     reset(2);
     vk.surface = 1;
     assert(physical_choose(&options) && vk.physical == 2);
     /* (#1269: the integrated GPU listed first, the discrete second) */
     assert(vk.gpu_index == 1 && vk.gpu_count == 2);
+    assert(vk.gpus.count == 2 && vk.gpus.chosen == 1);
+    assert(vk.async_family == 1 && vk.queue_family == 0);
+    unsetenv("HALO_VK_ASYNC_COMPUTE");
     reset(3);
     assert(physical_choose(&options) && vk.physical == 3);
     reset(3);

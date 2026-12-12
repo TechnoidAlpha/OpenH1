@@ -24,27 +24,37 @@ bool lighting_texel(ivec2 p, uvec4 surface, uvec4 guide, vec3 point, vec3 face, 
     vec2 uv = (vec2(p - own.corners.xy) + 0.5) / vec2(own.corners.zw - own.corners.xy);
     vec2 low = vec2(pass.corners.xy) + uv * vec2(pass.corners.zw - pass.corners.xy) - 0.5;
     ivec2 base = ivec2(floor(low));
+    // Test the closest texel first. On a continuous surface this avoids
+    // fetching and decoding three more sets of guides. Preserve the lower
+    // coordinate at exact half-texel ties, as in the row-major search.
+    int first = (fract(low.x) > 0.5 ? 1 : 0) + (fract(low.y) > 0.5 ? 2 : 0);
     float nearest = 10.0;
-    for (int y = 0; y < 2; ++y)
-        for (int x = 0; x < 2; ++x)
+    for (int i = 0; i < 4; ++i)
+    {
+        int index = i == 0 ? first : (i <= first ? i - 1 : i);
+        ivec2 corner = ivec2(index & 1, index >> 1);
+        ivec2 q = clamp(base + corner, pass.rectangle.xy, pass.rectangle.zw - 1);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
+        if ((words.y & LT2_INPUT_PRESENT) == 0u || words.w != surface.w ||
+            ((lt2_fetch_uint(LT2_IMAGE_GUIDES, q).z ^ guide.z) & 0x3fffu) != 0u)
+            continue;
+        vec3 other = lt2_pixel_ray(q, words.w) * uintBitsToFloat(words.z);
+        if (abs(dot(other - point, face)) > max(0.003, 0.01 * uintBitsToFloat(surface.z)) ||
+            dot(face, lt2_unfold(unpackSnorm2x16(words.x))) < 0.9)
+            continue;
+        if (i == 0)
         {
-            ivec2 q = clamp(base + ivec2(x,y), pass.rectangle.xy, pass.rectangle.zw - 1);
-            uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
-            if ((words.y & LT2_INPUT_PRESENT) == 0u || words.w != surface.w ||
-                ((lt2_fetch_uint(LT2_IMAGE_GUIDES, q).z ^ guide.z) & 0x3fffu) != 0u)
-                continue;
-            vec3 other = lt2_pixel_ray(q, words.w) * uintBitsToFloat(words.z);
-            if (abs(dot(other - point, face)) > max(0.003, 0.01 * uintBitsToFloat(surface.z)) ||
-                dot(face, lt2_unfold(unpackSnorm2x16(words.x))) < 0.9)
-                continue;
-            vec2 delta = vec2(q) - low;
-            float apart = dot(delta, delta);
-            if (apart < nearest)
-            {
-                chosen = q;
-                nearest = apart;
-            }
+            chosen = q;
+            return true;
         }
+        vec2 delta = vec2(q) - low;
+        float apart = dot(delta, delta);
+        if (apart < nearest)
+        {
+            chosen = q;
+            nearest = apart;
+        }
+    }
     return nearest < 10.0;
 }
 
@@ -97,16 +107,21 @@ void main()
             n = face;
         ivec2 q;
         bool same = lighting_texel(p, words, guide, ray * uintBitsToFloat(words.z), geometric, q);
-        uint material = (guide.z & 0x8000u) != 0u ? (guide.z & 0x3fffu) - 1u : 0xffffffffu;
-        float roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0,
-            (guide.z & 0xc000u) == 0xc000u);
+        uint key = guide.z & 0x3fffu;
+        bool keyed = (guide.z & 0x8000u) != 0u && key != 0u;
+        uint material = keyed ? key - 1u : 0xffffffffu;
+        float roughness;
         hit = 0.0;
         if (same)
         {
-            material = lt2_surface_material(guide.z, lt2_vis_read(q));
+            if (!keyed)
+                material = lt2_surface_material(guide.z, lt2_vis_read(q));
             roughness = lt2_fetch(LT2_IMAGE_FINAL, q + ivec2(pass.size.x, 0)).a;
             hit = lt2_fetch(LT2_IMAGE_FINAL, q).a * LT2_PT_RR_HIT_SCALE;
         }
+        else
+            roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0,
+                (guide.z & 0xc000u) == 0xc000u);
         vec3 f0, f90;
         vec4 spec_tex = lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, p);
         lt2_pt_guide_reflectance(material, guide, spec_tex, f0, f90);

@@ -1,5 +1,5 @@
 // Wavefront PT Stage 2B: Pure bounce geometry trace + hit classification (BSP vs Model).
-// Zero material_environment, zero material_model, zero RIS, zero lights.
+// Only the changing-light grid header is needed for adaptive cache refresh.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -7,6 +7,7 @@
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
 #include "lt2_material.glsl"
+#include "lt2_lights.glsl"
 #include "lt2_sky_tag.glsl"
 #include "sky.glsl"
 #include "hit_skinned.glsl"
@@ -128,6 +129,39 @@ vec3 wf_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_gla
     return sum;
 }
 
+// Retain a live sample every 32 rays for glossy, changing or uncertain cells.
+// Static diffuse cells with recent converged samples may skip three out of four
+// of those refreshes. Never let a coarser cell suppress a fine-cell refresh.
+bool wf_sharc_bounce(vec3 p, vec3 jittered, vec3 face, bool refresh, bool diffuse, bool allow_coarse,
+    out vec3 radiance)
+{
+    vec3 eye = pass.camera[0].xyz;
+    radiance = vec3(0.0);
+    if (any(isnan(jittered)) || any(isinf(jittered)) || any(isnan(eye)) || any(isinf(eye)))
+        return false;
+
+    uvec3 key = sharc_hash_key(jittered, face, eye);
+    bool stable;
+    if (sharc_query_key(key, SHARC_MIN_SAMPLES, 255u, radiance, stable))
+        return !refresh || (stable && lt2_lights_at(p).y == 0u);
+
+    if (!diffuse || refresh)
+        return false;
+
+    // Accumulation uses the unjittered hit. At a cell edge, retry that exact
+    // cell before falling back to a coarser LOD from a previous camera pose.
+    // Limit this path to fresh samples in a static light grid cell.
+    uvec3 center = sharc_hash_key(p, face, eye);
+    if (any(notEqual(key.xy, center.xy)))
+    {
+        if (sharc_query_key(center, 8u, 4u, radiance, stable))
+            return lt2_lights_at(p).y == 0u;
+        return false;
+    }
+    return allow_coarse && sharc_query_key(sharc_hash_key_lod(jittered, face, eye, 1),
+        8u, 8u, radiance, stable);
+}
+
 void main()
 {
     uint lane = gl_LocalInvocationIndex;
@@ -246,7 +280,7 @@ void main()
 
             // Secondary-hit SHaRC query: diffuse and very-rough (cone footprint >= SHaRC cell size)
             // hits on static BSP and static STILL scenery (trees, rocks, boulders, ferns) check the
-            // world-space cache (31/32 rays) with stochastic tangent-plane jitter. Glossy reflections
+            // world-space cache with stochastic tangent-plane jitter. Glossy reflections
             // (<0.50) and dynamic models (characters, vehicles, doors, weapons) always shade live.
             uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
                 min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
@@ -256,7 +290,10 @@ void main()
             bool cached_hit = false;
             bool bsp_backface = false;
             bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.25));
-            bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u && ((ray_idx ^ own.seed.x) & 31u) != 0u;
+            uint refresh_phase = ray_idx ^ own.seed.x;
+            bool refresh = (refresh_phase & 31u) == 0u;
+            bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
+                (!refresh || (!specular_path && (refresh_phase & 127u) != 0u));
             bool need_spec_pre = spec_capture && (is_bsp || is_still_scenery) &&
                 cone.y >= 0.09 && cone.y < 0.25 && (own.seed.w & WF_FLAG_SHARC) != 0u;
             uint record = mesh << 2;
@@ -312,10 +349,8 @@ void main()
                         vec2 jxi = mix(vec2(0.5), wf_random_pair(jseed), jscale);
                         vec3 query_p = sharc_jitter_pos(hit_p, hit_face, pass.camera[0].xyz, jxi);
                         vec3 cached_rad;
-                        bool sharc_hit = sharc_query(query_p, hit_face, pass.camera[0].xyz, cached_rad);
-                        if (!sharc_hit && !specular_path && hit_t >= 2.0 * cell_sz)
-                            sharc_hit = sharc_query_lod_min(query_p, hit_face, pass.camera[0].xyz, 1, 8u, cached_rad);
-                        if (sharc_hit)
+                        if (wf_sharc_bounce(hit_p, query_p, hit_face, refresh, !specular_path,
+                            hit_t >= 2.0 * cell_sz, cached_rad))
                         {
                             if (gi_capture)
                                 wf_gi_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
@@ -419,7 +454,7 @@ void main()
             model_total += s_model_count[b];
         uint wg_model_base = model_total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[11], model_total) : 0u;
         if (model_total > 0u)
-            wf_indirect_update(8u, wg_model_base, min(wg_model_base + model_total, own.wf.w));
+            wf_indirect_update(8u, wg_model_base, min(wg_model_base + model_total, own.wf.z));
         uint run = wg_model_base;
         for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
         {
@@ -438,7 +473,7 @@ void main()
     else if (push_model)
     {
         uint dst = s_model_base[model_bucket] + model_local_off;
-        if (dst < own.wf.w)
+        if (dst < own.wf.z)
             wf_hit_model_write(dst, ray_idx, hit_t, h_primitive, h_instance, h_sbt, h_custom, h_geom, h_bary, h_through);
     }
 }

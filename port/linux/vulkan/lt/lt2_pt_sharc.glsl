@@ -12,7 +12,7 @@
 //   Word [3] accum_g     : atomic fixed-point accumulated linear G
 //   Word [4] accum_b     : atomic fixed-point accumulated linear B
 //   Word [5] accum_n     : atomic sample count added this frame (capped at SHARC_MAX_ACCUM_SAMPLES)
-//   Word [6] resolved_rg : packHalf2x16(vec2(rad.r, rad.g))
+//   Word [6] resolved_rg : packHalf2x16(vec2(rad.r, rad.g)), sign bits hold the refresh state
 //   Word [7] resolved_bn : (packHalf2x16(vec2(rad.b, 0.0)) & 0xFFFFu)
 //                          | ((frame_age & 0xFFu) << 16u)
 //                          | ((history_n & 0xFFu) << 24u)
@@ -106,9 +106,26 @@ uvec3 sharc_hash_key(vec3 p, vec3 face, vec3 cam_pos)
     return sharc_hash_key_lod(p, face, cam_pos, 0);
 }
 
+// Radiance is nonnegative. Keep two bits of temporal evidence in the sign
+// bits of R and G, leaving all three half magnitudes and the age/count intact.
+#define SHARC_UNCERTAIN 0u
+#define SHARC_MATCH     1u
+#define SHARC_STABLE    2u
+#define SHARC_CHANGED   3u
+
+uint sharc_state(uint rg)
+{
+    return ((rg >> 15u) & 1u) | ((rg >> 30u) & 2u);
+}
+
+uint sharc_pack_rg(vec2 rg, uint state)
+{
+    return (packHalf2x16(rg) & 0x7FFF7FFFu) | ((state & 1u) << 15u) | ((state & 2u) << 30u);
+}
+
 vec3 sharc_unpack_radiance(uint resolved_rg, uint resolved_bn)
 {
-    vec2 rg = unpackHalf2x16(resolved_rg);
+    vec2 rg = unpackHalf2x16(resolved_rg & 0x7FFF7FFFu);
     float b = unpackHalf2x16(resolved_bn & 0xFFFFu).x;
     return vec3(rg, b);
 }
@@ -144,15 +161,11 @@ uint sharc_load_key(uint word)
 #endif
 }
 
-// Returns true with resolved linear radiance when the
-// matching cell has accumulated at least min_samples samples in prior resolved frames.
-bool sharc_query_lod_min(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min_samples, out vec3 radiance)
+// The trace pass also uses the resolve's confidence to schedule live shading.
+bool sharc_query_key(uvec3 key, uint min_samples, uint max_age, out vec3 radiance, out bool stable)
 {
     radiance = vec3(0.0);
-    if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
-        return false;
-
-    uvec3 key = sharc_hash_key_lod(p, face, cam_pos, lod_bias);
+    stable = false;
     for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
     {
         uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
@@ -163,13 +176,24 @@ bool sharc_query_lod_min(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min
             continue;
         uint resolved_bn = lt2_buffers[SHARC_BUF].words[at + 7u];
         uint history_n = (resolved_bn >> 24u) & 0xFFu;
-        if (history_n < min_samples)
+        uint age = (resolved_bn >> 16u) & 0xFFu;
+        if (history_n < min_samples || age > max_age)
             return false;
         uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
+        stable = age <= 1u && history_n >= 24u && sharc_state(resolved_rg) == SHARC_STABLE;
         radiance = max(sharc_unpack_radiance(resolved_rg, resolved_bn), vec3(0.0));
         return true;
     }
     return false;
+}
+
+bool sharc_query_lod_min(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min_samples, out vec3 radiance)
+{
+    radiance = vec3(0.0);
+    if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
+        return false;
+    bool unused;
+    return sharc_query_key(sharc_hash_key_lod(p, face, cam_pos, lod_bias), min_samples, 255u, radiance, unused);
 }
 
 bool sharc_query_min(vec3 p, vec3 face, vec3 cam_pos, uint min_samples, out vec3 radiance)

@@ -20,10 +20,24 @@ build, both switches can be set at launch.
 HALO_RAY_TRACED_LIGHTING=1 HALO_PT=1 build/linux_x86_64/halo
 ```
 
-In crowded cells the playable path tracer evaluates the flashlight separately and samples the other
-changing lights twice at a camera hit and once at a bounce. The cell stores the probability of each
-choice, using local strength with a uniform component. A selected light keeps its material response
-and current visibility. Short lists and the raw reference evaluate every changing light in the cell.
+The default wavefront tracer keeps sun and static lamp samples in the direct lighting
+reservoir. A changing light only participates at the current surface, in the current
+frame. This keeps an expired, moved or reassigned light from inheriting the previous
+winner's weight. It also removes the per-frame upload of the light ID lookup table.
+
+At each camera hit the shade pass visits the cell's changing lights. It evaluates
+diffuse and specular lighting at the same sampled point on each emitter and selects
+one with probability proportional to the sum of those lobes' luminance. If all lights
+are visible, every possible winner reconstructs the same total luminance. Color and
+the split between lobes can still vary. One visibility ray tests the winner. The
+flashlight gets a separate test. The number of candidate evaluations grows with the
+cell list, while the shadow ray budget stays fixed.
+
+At a bounce, the playable tracer evaluates short lists directly and draws from the
+cell's strength distribution for a crowded list. The raw reference evaluates the list
+directly. `HALO_PT_UNIFIED_DI=0` selects the older direct lighting pair for comparison.
+The two pairs use different reservoir layouts and must be selected together.
+
 Object glows outside the camera frustum can illuminate a reflected surface.
 
 This launches native 4K input on an RTX card with the [DLSS add-on](temporal-aa.md#the-add-on) installed.
@@ -53,7 +67,25 @@ secondary hits. Ray Reconstruction receives the same masked material as the came
 In the one-bounce wavefront tracer, unified direct lighting saves the selected light's
 target density in 14 spare bits of the reservoir. A neighbor can read the original
 density even when the two pixels have different materials. It still evaluates the light
-at the receiving surface. The fallback direct lighting kernels leave those bits clear.
+at the receiving surface.
+
+After six matching samples on a static surface, unified direct lighting can drop from
+four static lamp proposals to two. Both budgets give the near list three quarters of
+the weight and the global list one quarter. Without a near list all draws are global.
+Moving objects, narrow highlights and large roughness changes keep four proposals.
+The spatial pass tries one random neighbor for direct lighting. To compare the
+previous search budget, compile the shade override with `-DWF_DI_SPATIAL_TAPS=3`.
+
+Only the static lamp and sun pass can mark a sample fully visible. The shading
+pass can skip a shadow ray for that pixel's own verified winner. It always tests
+a neighbor's winner. To audit this optimization, compile the shade override with
+`-DWF_DI_RETRACE=1`. Compare a warmed indoor view with and without the override.
+A large brightness difference indicates a disagreement about occlusion. The
+changing-light traversal that excludes owners is absent from the persistent pass.
+
+At ordinary structure bounce hits, the default playable sampler pairs a nearby and a
+global draw. It samples visibility less often for dim contributions and weights the
+survivors by the reciprocal of that probability.
 
 Bounce rays run in horizontal stripes. Structure and model hits grow from opposite
 ends of one array, since a closest hit belongs to only one queue. The buffers reserve
@@ -67,7 +99,9 @@ reservoirs. Combine reads each pixel's samples before replacing them with tempor
 results. The previous frame stays read-only. This saves two position and two radiance
 images, or 48 bytes per pixel. Once all stripes finish, spatial reuse streams neighbors
 through pairwise MIS. Spatial winners affect only the displayed frame, so copies of
-one path cannot spread recursively through history.
+one path cannot spread recursively through history. Forward and reverse shifts use
+reciprocal solid-angle Jacobians. Extremely distorted pairs are excluded in both
+directions so the two MIS weights agree about whether the path can be shifted.
 
 The surface record already stores roughness. Glossy history uses the spare byte to
 refine the source shading normal. Keep the decoded normal at full precision through
@@ -76,11 +110,27 @@ Ray Reconstruction gets the weighted mean disparity of the reflection candidates
 converted back to distance, independent of the random choice for visibility.
 
 With Ray Reconstruction, a one-sample pixel eligible for both diffuse and glossy reuse
-alternates lobes on a checkerboard. A fresh glossy sample replaces history. On the
-diffuse frame, a reprojected reflection can fill the gap if its lobe still overlaps.
-It needs a visibility test and expires before the next frame, even if motion keeps
-reprojecting to the same checkerboard phase. Other single-sample paths scale the
-glossy history length with the probability of drawing a glossy ray.
+alternates lobes on a checkerboard. Each glossy turn combines a fresh observation
+with up to six previous draws, the same nominal twelve-frame budget used for a
+glossy ray every frame. A ray rejected below the horizon counts as a zero observation.
+On the diffuse turn there was no glossy draw. A reflection can fill that gap only if
+the reprojected pixel was on the previous glossy phase and its lobe still overlaps.
+This prevents a one-pixel motion from chaining frames with no new observation.
+Other single-sample paths scale the glossy history length with the probability of
+drawing a glossy ray.
+
+Carried winners and spatial winners need current visibility. A fresh center path already
+has it. The diffuse reservoir records the winner in bit 8, consecutive frames without a
+draw in bits 9 through 11 and relative change in bits 12 through 15. In automatic
+one-sample Ray Reconstruction mode, stable static receivers can defer one of two
+or three of four diffuse turns. Invalid reprojection, a large change or six frames
+without a draw force a refresh on the next diffuse turn. A deferred receiver still
+participates in temporal and spatial reuse.
+
+The world-space cache tracks agreement across two recent updates in the sign bits
+of the nonnegative red and green channels. A converged static cell without moving
+lights can refresh on one in 128 rays. Uncertain cells keep the one in 32 cadence.
+Two substantial changes in succession reduce the weight of old lighting.
 
 The diffuse lighting per unit albedo and the already-weighted specular radiance occupy separate halves of the light
 image. The final material pass applies albedo, adds specular radiance and surface emission, and applies the game's
@@ -191,6 +241,29 @@ as lighting converges. The second counts peaks above both neighboring frames at 
 The tool reports brightness and deviations in 8-bit luma codes, and threshold crossings per
 million pixel observations. Check the mean for changes in exposure. Moving edges and actual
 flashes of light can also cross these thresholds.
+
+To trace a flash back to a light or reused path, use the same held view and internal
+render size. The coordinates below are an example. Replace them with a trace pixel
+from `find`. Build the four instrumented shader overrides into a separate directory.
+
+```sh
+python tools/pt_probe.py find after --crop 950 850 2600 1450 --lag 3 --trace 1920 1080
+python tools/pt_probe.py build build/probe
+HALO_PT_PROBE=937,616 HALO_LT_SHADER_DIR="$PWD/build/probe" \
+    build/linux_x86_64/halo_replay recording.hrpl --serve 2>probe.log <hold.jsonl
+python tools/pt_probe.py report probe.log --csv probe.csv
+```
+
+In the report, `local_sums` lists static, changing and sun proposal weights before
+visibility. Only the static and sun weights compete. The reported `light` identifies
+the persistent winner. The `changing` pair gives the separate diffuse and specular
+luminance after visibility, excluding the flashlight. The CSV includes the static
+draw budget, cell size, temporal and selected light indices, direct and indirect
+lighting, visibility tests, sample counts
+and the source pixels for reused samples. These are shader values before reconstruction.
+The pixel mapping is approximate with jitter and upscaling. A zero field can mean that
+the path never ran. Readback skips busy slots and the last in-flight frames, so use
+the logged frame numbers. Leave the overrides disabled for performance measurements.
 
 To compare secondary light sampling in one executable, pass `--compare-secondary off guided --spp auto`.
 Use `--compare-secondary budget guided --secondary-candidates 4` to isolate the effect of guidance at

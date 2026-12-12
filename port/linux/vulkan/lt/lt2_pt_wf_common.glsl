@@ -25,14 +25,12 @@
 #define WF_FLAG_LIGHT_CDF        4096u
 #define WF_FLAG_RAY_SORT         8192u
 #define WF_FLAG_ROUGH_SPEC_FOLD  16384u
-#define WF_FLAG_UNIFIED_DI       32768u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
 #define WF_DI_CLASS_STATIC       1u
 #define WF_DI_CLASS_CHANGING     2u
 #define WF_DI_CLASS_SUN          3u
-#define WF_DI_RES_FLAG_TRANSIENT 0x20000000u
 #define WF_DI_RES_FLAG_VERIFIED  0x40000000u
 
 // ---------- image slots (unused in PT)
@@ -75,8 +73,20 @@
 #define WF_BUF_MODEL_META    (LT2_BUFFER_OWN_REFLECT + 0)
 #define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
 #define WF_BUF_RAY_ORDER     (LT2_BUFFER_OWN_STILL + 2)
-#define WF_BUF_LIGHT_ID_LUT  (LT2_BUFFER_OWN_LIGHTS + 1)
-#define WF_LIGHT_ID_LUT_MASK 4095u
+
+// See tools/pt_probe.py. Keep all diagnostic branches out of shipped kernels.
+#ifdef WF_PROBE
+void wf_probe(ivec2 pixel, uint row, uvec4 value)
+{
+    if (own.wf.w != (0x80000000u | (uint(pixel.y) << 16u) | uint(pixel.x)))
+        return;
+    for (uint i = 0u; i < 4u; ++i)
+        lt2_buffers[WF_BUF_COUNTS].words[288u + 4u * row + i] = value[i];
+}
+#define WF_RECORD(pixel, row, value) wf_probe(pixel, row, floatBitsToUint(value))
+#else
+#define WF_RECORD(pixel, row, value)
+#endif
 
 // 2-level cascaded 3D world-space static-lamp near grid in one 36 MiB buffer (stride 64 when WF_FLAG_LIGHT_CDF,
 // else legacy stride 32 in the first 18 MiB):
@@ -281,6 +291,21 @@ bool wf_interleave(bool single_sample, bool gi, bool spec)
 bool wf_glossy_phase(ivec2 pixel)
 {
     return ((uint(pixel.x ^ pixel.y) ^ own.seed.x) & 1u) != 0u;
+}
+
+// An attempted glossy draw below the horizon is a zero observation. A
+// scheduled diffuse turn has no glossy observation and can borrow one.
+uint wf_glossy_draws(bool paired, ivec2 pixel, bool eligible, uint count)
+{
+    return paired ? uint(wf_glossy_phase(pixel)) : (eligible ? min(count, 1u) : 0u);
+}
+
+// The previous frame has the opposite parity. Require a draw at the
+// reprojected source when there is no fresh one here. A carried winner
+// can still represent a valid mixture with a fresh observation.
+bool wf_glossy_history(bool paired, uint draws, ivec2 previous)
+{
+    return !paired || draws != 0u || !wf_glossy_phase(previous);
 }
 
 // Both direct-lighting kernels must use the same split and throughput
@@ -702,7 +727,7 @@ vec3 wf_unpack_rgb9e5(uint p)
 //   w:   bits  0..1  = kind (0 = invalid, 1 = surface hit, 2 = distant sky dir)
 //        bit   2     = eligible (0 or 1)
 //        bits  3..7  = M (0..31)
-//        bits  8..15 = source normal residual for glossy history; 0 otherwise
+//        bits  8..15 = glossy normal residual or GI carry, age and change
 //        bits 16..31 = wf_pack_bump16(n_s) (8+8 snorm octahedral normal)
 // RAD (RG32_UINT for both the initial sample and temporal history):
 //   x: wf_pack_rgb9e5(L_o) (shared-exponent HDR RGB9E5)
@@ -711,8 +736,9 @@ vec3 wf_unpack_rgb9e5(uint p)
 #define WF_RES_KIND_SURFACE 1u
 #define WF_RES_KIND_SKY     2u
 #define WF_RES_ELIGIBLE_BIT 4u
-// Glossy M never exceeds 12. Its high bit marks a reprojected sample
-// that must not survive a second frame. GI uses the full five bits.
+// Mark reprojected winners for visibility validation. Glossy M fits
+// in four bits. GI needs five, but has no normal residual.
+#define WF_GI_CARRIED 256u
 #define WF_SPEC_CARRIED 128u
 
 uvec4 wf_res_pack_pos(vec4 pos, vec3 n_s, uint M, float roughness, bool eligible)
@@ -823,8 +849,9 @@ float wf_gi_target(vec3 x_v, vec3 n_v, vec3 face_v, vec4 pos, vec3 n_s, vec3 L_o
 // Ouyang et al. 2021 Eq. 11 shift Jacobian |d omega_dst / d omega_src| for shifting
 // sample (pos, n_s) from shading point x_src to x_dst:
 //   J_{src -> dst} = (cos_phi_dst / cos_phi_src) * (d_src^2 / d_dst^2)
-// Returns 0.0 if geometrically invalid/extreme; clamped to [0.1, 4.0] (1.0 for sky).
-float wf_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
+// Forward and reverse MIS must use reciprocal densities. Reject an
+// ill-conditioned pair in both directions instead of clipping either ratio.
+float wf_reconnect_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s, float limit)
 {
     if (pos.w == 0.0)
         return 0.0;
@@ -840,10 +867,14 @@ float wf_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
     float cos_dst = dot(n_s, -to_dst * inversesqrt(d_dst2));
     if (!(cos_src > 1.0e-3) || !(cos_dst > 1.0e-3))
         return 0.0;
-    float J = (cos_dst / cos_src) * (d_src2 / d_dst2);
-    if (isnan(J) || isinf(J) || J < 0.05 || J > 10.0)
-        return 0.0;
-    return clamp(J, 0.1, 4.0);
+    float a = cos_dst * d_src2;
+    float b = cos_src * d_dst2;
+    return max(a, b) <= limit * min(a, b) ? a / b : 0.0;
+}
+
+float wf_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
+{
+    return wf_reconnect_jacobian(x_src, x_dst, pos, n_s, 4.0);
 }
 
 // ---------- ReSTIR Glossy sample store + exact GGX target/VNDF/Jacobian helpers
@@ -915,27 +946,9 @@ float wf_spec_target(PtVertex v, vec4 pos, vec3 n_s, vec3 L_o, out vec3 wi)
     return wf_luminance(L_o * pt_specular(vs, wi)) * cos_v;
 }
 
-// Clamped shift Jacobian for glossy reflections ([0.20, 2.5], 1.0 for distant sky hits).
 float wf_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
 {
-    if (pos.w == 0.0)
-        return 0.0;
-    if (pos.w < 0.0)
-        return 1.0;
-    vec3 to_src = pos.xyz - x_src;
-    vec3 to_dst = pos.xyz - x_dst;
-    float d_src2 = dot(to_src, to_src);
-    float d_dst2 = dot(to_dst, to_dst);
-    if (!(d_src2 > 1.0e-6) || !(d_dst2 > 1.0e-6))
-        return 0.0;
-    float cos_src = dot(n_s, -to_src * inversesqrt(d_src2));
-    float cos_dst = dot(n_s, -to_dst * inversesqrt(d_dst2));
-    if (!(cos_src > 1.0e-3) || !(cos_dst > 1.0e-3))
-        return 0.0;
-    float J = (cos_dst / cos_src) * (d_src2 / d_dst2);
-    if (isnan(J) || isinf(J) || J < 0.05 || J > 10.0)
-        return 0.0;
-    return clamp(J, 0.20, 2.5);
+    return wf_reconnect_jacobian(x_src, x_dst, pos, n_s, 2.5);
 }
 
 // ---------- WF_IMG_DI_SURF packing & validation
@@ -2565,7 +2578,6 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
 #define WF_UEV_FLAG_BACK_FOLIAGE  4u
 #define WF_UEV_FLAG_FP_SELF       8u
 #define WF_UEV_FLAG_STILL_LAMP    16u
-#define WF_UEV_FLAG_HAS_EMITTER   32u
 
 struct WfUnifiedEval
 {
@@ -2593,32 +2605,6 @@ WfUnifiedEval wf_unified_eval_zero()
     ev.emitter = 0u;
     ev.flags = 0u;
     return ev;
-}
-
-uint wf_changing_id_key(uint raw_id)
-{
-    return (raw_id & 0x1FFFFFFFu) + 1u;
-}
-
-uint wf_changing_id_to_row(uint key)
-{
-    if (key == 0u || pass.lane[LT2_LANE_LIGHTS].y == 0u)
-        return 0xffffffffu;
-    uint h = key;
-    h ^= h >> 16u;
-    h *= 0x7feb352du;
-    h ^= h >> 15u;
-    uint idx = h & WF_LIGHT_ID_LUT_MASK;
-    for (uint probe = 0u; probe < 16u; ++probe)
-    {
-        uint slot = (idx + probe) & WF_LIGHT_ID_LUT_MASK;
-        uint k = lt2_buffers[WF_BUF_LIGHT_ID_LUT].words[slot * 2u];
-        if (k == key)
-            return lt2_buffers[WF_BUF_LIGHT_ID_LUT].words[slot * 2u + 1u];
-        if (k == 0u)
-            return 0xffffffffu;
-    }
-    return 0xffffffffu;
 }
 
 // Candidate selection, reuse and final shading must see the same lobe.
@@ -2687,20 +2673,12 @@ bool wf_unified_eval_static(PtVertex v, uint k, uint lamp_count, vec2 u_uv, out 
     return true;
 }
 
-// Evaluate a changing light row in exact E/pi units.
+// Keep the two contributions that define the sampling density. Re-evaluating
+// either lobe after selection could give the winner a different response.
 bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec2 u_uv,
-    out WfUnifiedEval ev, out uint out_id_key)
+    out WfUnifiedEval ev, out vec3 diffuse, out vec3 specular)
 {
-    ev.e = vec3(0.0);
-    ev.l_dir = vec3(0.0);
-    ev.y_or_dir = vec3(0.0);
-    ev.target = 0.0;
-    ev.bound = 0.0;
-    ev.reach = 0.0;
-    ev.skip = uvec3(0u);
-    ev.emitter = 0u;
-    ev.flags = 0u;
-    out_id_key = 0u;
+    ev = wf_unified_eval_zero();
     if (row == 0xffffffffu || row == exclude_flashlight)
         return false;
     Lt2Light l = lt2_light_record(row);
@@ -2768,7 +2746,10 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
         return false;
     vec3 l_dir = to_l * inversesqrt(d2);
     bool allow_spec = (m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u);
-    float t = wf_unified_target(v, e, l_dir, allow_spec, false, WF_DI_CLASS_CHANGING, false, m.emitter != 0u);
+    diffuse = e * pt_diffuse_share(v, l_dir);
+    specular = allow_spec ? e * wf_unified_specular(v, l_dir, WF_DI_CLASS_CHANGING, false, m.emitter != 0u)
+                          : vec3(0.0);
+    float t = wf_luminance(diffuse + specular);
     if (!(t > 0.0) || isnan(t) || isinf(t))
         return false;
 
@@ -2778,21 +2759,14 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
     bool fp_self_light = lt2_first_person(v.owner) &&
         (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u &&
         (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u;
-    bool is_transient = glowing || projectile;
 
-    ev.e = e;
-    ev.l_dir = l_dir;
     ev.y_or_dir = q;
     ev.target = t;
-    ev.bound = is_transient ? max(e_lum * 2.0, 0.5) : max(e_lum * 1.5, 0.15);
     ev.reach = (m.emitter != 0u || carried || projectile) ? -1.0 : max(l.extent.x, 0.0);
     ev.skip = carried ? uvec3(0u) : uvec3(m.owner, m.carrier, fp_self_light ? v.owner : 0u);
     ev.emitter = carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter;
-    ev.flags = (allow_spec ? WF_UEV_FLAG_ALLOW_SPEC : 0u) |
-               (is_transient ? WF_UEV_FLAG_TRANSIENT : 0u) |
-               (fp_self_light ? WF_UEV_FLAG_FP_SELF : 0u) |
-               (m.emitter != 0u ? WF_UEV_FLAG_HAS_EMITTER : 0u);
-    out_id_key = wf_changing_id_key(m.id);
+    ev.flags = (glowing || projectile ? WF_UEV_FLAG_TRANSIENT : 0u) |
+               (fp_self_light ? WF_UEV_FLAG_FP_SELF : 0u);
     return true;
 }
 
@@ -2848,32 +2822,20 @@ bool wf_unified_eval_sun(PtVertex v, uint s, vec2 u_uv, out WfUnifiedEval ev)
     return true;
 }
 
-bool wf_unified_eval(PtVertex v, uint cls, uint idx_or_row, uint lamp_count, uint exclude_flashlight,
-    vec2 u_uv, out WfUnifiedEval ev)
+// Only emitters with a persistent sampling domain can cross pixels or frames.
+bool wf_eval_persistent(PtVertex v, uint cls, uint index, uint count, vec2 uv, out WfUnifiedEval ev)
 {
     if (cls == WF_DI_CLASS_STATIC)
-        return wf_unified_eval_static(v, idx_or_row, lamp_count, u_uv, ev);
-    if (cls == WF_DI_CLASS_CHANGING)
-    {
-        uint unused_key;
-        return wf_unified_eval_changing(v, idx_or_row, exclude_flashlight, u_uv, ev, unused_key);
-    }
+        return wf_unified_eval_static(v, index, count, uv, ev);
     if (cls == WF_DI_CLASS_SUN)
-        return wf_unified_eval_sun(v, idx_or_row, u_uv, ev);
-    ev.e = vec3(0.0);
-    ev.l_dir = vec3(0.0);
-    ev.y_or_dir = vec3(0.0);
-    ev.target = 0.0;
-    ev.bound = 0.0;
-    ev.reach = 0.0;
-    ev.skip = uvec3(0u);
-    ev.emitter = 0u;
-    ev.flags = 0u;
+        return wf_unified_eval_sun(v, index, uv, ev);
+    ev = wf_unified_eval_zero();
     return false;
 }
 
-// Single visibility ray for any unified light class (strictly 1 live rayQueryEXT via LT2_RAY_WALK).
-vec3 wf_unified_visible(PtVertex v, vec3 origin, uint cls, WfUnifiedEval ev)
+// Only this traversal can certify visibility in persistent history. Keep
+// owner exclusions and mask changes in the changing-light pass.
+vec3 wf_persistent_visible(PtVertex v, vec3 origin, uint cls, WfUnifiedEval ev)
 {
     if (cls == WF_DI_CLASS_SUN)
     {
@@ -2889,8 +2851,15 @@ vec3 wf_unified_visible(PtVertex v, vec3 origin, uint cls, WfUnifiedEval ev)
     float d = length(to);
     if (!(d > 0.0))
         return vec3(0.0);
-    if (cls == WF_DI_CLASS_STATIC)
-        return wf_visible(origin, to / d, d, v.cone);
+    return wf_visible(origin, to / d, d, v.cone);
+}
+
+vec3 wf_changing_visible(PtVertex v, vec3 origin, WfUnifiedEval ev)
+{
+    vec3 to = ev.y_or_dir - origin;
+    float d = length(to);
+    if (!(d > 0.0))
+        return vec3(0.0);
     float reach = ev.reach < 0.0 ? d : (d - ev.reach);
     if (!(reach > 0.0))
         return vec3(1.0);
@@ -2905,7 +2874,26 @@ vec3 wf_unified_visible(PtVertex v, vec3 origin, uint cls, WfUnifiedEval ev)
 
 // ---------- secondary hit shading (shared by shade_bsp & shade_model)
 #ifdef WF_NEED_SECONDARY_SHADE
-void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candidates, bool glossy_b2,
+#ifndef WF_SECONDARY_BUDGET
+#define WF_SECONDARY_BUDGET 1
+#endif
+
+// The default BSP sampler draws once from each half of the mixture. The
+// global draw preserves support for lights absent from the nearby list.
+bool wf_secondary_near_draw(bool paired, int draw, inout uint h)
+{
+    return paired ? draw == 0 : wf_random(h) < 0.5;
+}
+
+// The reservoir's mean weight estimates unshadowed luminance. Randomize
+// visibility work for dim samples and compensate surviving rays. This
+// preserves the expected signal even below the old hard cutoff.
+float wf_secondary_shadow_probability(float mean_weight)
+{
+    return clamp(mean_weight / 0.004, 0.01, 1.0);
+}
+
+void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candidates, bool paired, bool glossy_b2,
     out vec3 diffuse, out vec3 specular, out uint winner)
 {
     diffuse = vec3(0.0);
@@ -2954,7 +2942,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         }
         else
 #endif
-        if (near && wf_random(h) < 0.5)
+        if (near && wf_secondary_near_draw(paired, m, h))
             k = use_grid_near ? wf_grid_near_draw(near_at, wf_random(h), listed) : wf_near_draw(near_at, wf_random(h), listed);
         else
         {
@@ -2971,7 +2959,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         vec3 f = pt_wf_lamp_draw(k, v.p, v.n, v.face, xi, false, y, density, bound);
         float f_lum = wf_luminance(f);
         float target = f_lum > 0.0 ? pt_lamp_target(v, f, y, k) : 0.0;
-        if (!(target > 0.0) || !(density > 0.0))
+        if (!(target > 0.0) || !(density > 0.0) || isinf(target))
             continue;
         if (lookup)
             listed = use_grid_near ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
@@ -3000,7 +2988,19 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
             chosen_k = k;
         }
     }
-    if (!(chosen_target > 0.0) || ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && sum < 0.00025 * float(candidates)))
+    if (!(chosen_target > 0.0))
+        return;
+    if (paired)
+    {
+        float keep = wf_secondary_shadow_probability(sum / float(candidates));
+        if (keep < 1.0)
+        {
+            if (wf_random(h) >= keep)
+                return;
+            sum /= keep;
+        }
+    }
+    else if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && sum < 0.00025 * float(candidates))
         return;
     vec3 ray = chosen_y - origin;
     float length_to = length(ray);
@@ -3160,7 +3160,9 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     uint winner;
     bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && !sharc_eligible &&
         v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05)));
-    int candidates = max(own.read.z, 1);
+    bool playable_bounce = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && !delta;
+    int candidates = playable_bounce && lt2_sun_count() > 0 ? 2 : 4;
+    bool paired = false;
 #ifdef WF_USE_PT_SECONDARY
     if ((own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
     {
@@ -3170,12 +3172,12 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     else
     {
         pt_secondary_key = 0u;
-        candidates = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && lt2_sun_count() > 0 && !delta) ? 2 : 4;
+        paired = WF_SECONDARY_BUDGET != 0 && playable_bounce;
+        if (paired)
+            candidates = 2;
     }
-#else
-    candidates = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && lt2_sun_count() > 0 && !delta) ? 2 : 4;
 #endif
-    wf_secondary_static_lamps(v, origin, h, candidates, want_glossy_b2, diffuse, specular, winner);
+    wf_secondary_static_lamps(v, origin, h, candidates, paired, want_glossy_b2, diffuse, specular, winner);
 #ifdef WF_USE_PT_SECONDARY
     if (pt_secondary_key != 0u && winner != LT2_BAKE_NO_LAMP)
         pt_secondary_record(winner, wf_luminance(v.diffuse * diffuse + specular));

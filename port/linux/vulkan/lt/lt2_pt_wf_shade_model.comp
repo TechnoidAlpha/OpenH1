@@ -38,7 +38,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main()
 {
-    uint total_hits = min(lt2_buffers[WF_BUF_COUNTS].words[11], own.wf.w);
+    uint total_hits = min(lt2_buffers[WF_BUF_COUNTS].words[11], own.wf.z);
     uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationIndex;
     if (task >= total_hits)
         return;

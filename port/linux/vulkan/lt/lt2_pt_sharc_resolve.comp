@@ -5,9 +5,9 @@
 // Dispatched with ceil(SHARC_BUCKETS / 64) = 4096 workgroups (local_size_x = 64).
 //
 // Push constants (LT2_OWN):
-//   own.params.x : bit 0 = clear_all (zero all buckets on camera cut / map load / lamp change)
-//   own.params.y : max_history (EMA history cap in frames; 0 uses SHARC_DEFAULT_MAX_HISTORY = 16)
-//   own.params.z : max_age (stale frames before eviction; 0 uses SHARC_DEFAULT_MAX_AGE = 32)
+//   own.params.x : bit 0 = clear_all (zero all buckets on camera cut or map load)
+//   own.params.y : max_history (effective sample cap, 0 uses SHARC_DEFAULT_MAX_HISTORY)
+//   own.params.z : max_age (stale frames before eviction, 0 uses SHARC_DEFAULT_MAX_AGE)
 //   own.params.w : reserved
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -63,6 +63,28 @@ void main()
             float(lt2_buffers[SHARC_BUF].words[at + 3u]),
             float(lt2_buffers[SHARC_BUF].words[at + 4u])) / (SHARC_SCALE * float(n_new));
 
+        // Require two recent, independently sampled frames of agreement before
+        // reducing refresh work. Check all channels before the outlier clamp so
+        // a colour change at constant luminance also reactivates sampling.
+        uint state = SHARC_UNCERTAIN;
+        uint history_limit = max_h;
+        if (hist_n >= 8u && max_h >= 24u && age <= 1u && n_new >= 4u)
+        {
+            uint previous = sharc_state(resolved_rg);
+            vec3 delta = abs(rad_new - rad_old);
+            vec3 scale = max(rad_new, rad_old);
+            if (all(lessThanEqual(delta, 0.015 + 0.25 * scale)))
+                state = (previous == SHARC_MATCH || previous == SHARC_STABLE) ? SHARC_STABLE : SHARC_MATCH;
+            else if (n_new >= 8u && any(greaterThan(delta, 0.08 + 0.55 * scale)))
+            {
+                // A sustained large change should replace old lighting promptly.
+                // One noisy frame alone keeps the full history weight.
+                state = SHARC_CHANGED;
+                if (previous == SHARC_CHANGED)
+                    history_limit = 8u;
+            }
+        }
+
         // Soft-clamp per-frame outlier spikes against converged cell history so a single noisy
         // secondary ray can never flash an entire wall voxel while real lighting changes still adapt.
         if (hist_n >= 8u)
@@ -74,7 +96,7 @@ void main()
                 rad_new *= max_lum / new_lum;
         }
 
-        float prev_w = float(min(hist_n, max_h));
+        float prev_w = float(min(hist_n, history_limit));
         float new_w = float(hist_n >= 8u ? min(n_new, 4u) : min(n_new, max_h));
         float total_w = prev_w + new_w;
         vec3 rad_out = (rad_old * prev_w + rad_new * new_w) / max(total_w, 1.0);
@@ -88,7 +110,7 @@ void main()
         lt2_buffers[SHARC_BUF].words[at + 3u] = 0u;
         lt2_buffers[SHARC_BUF].words[at + 4u] = 0u;
         lt2_buffers[SHARC_BUF].words[at + 5u] = 0u;
-        lt2_buffers[SHARC_BUF].words[at + 6u] = packHalf2x16(rad_out.rg);
+        lt2_buffers[SHARC_BUF].words[at + 6u] = sharc_pack_rg(rad_out.rg, state);
         lt2_buffers[SHARC_BUF].words[at + 7u] = sharc_pack_bn(rad_out.b, 0u, next_h);
     }
     else
@@ -97,6 +119,11 @@ void main()
         if (age > max_age)
             sharc_clear_bucket(at);
         else
-            lt2_buffers[SHARC_BUF].words[at + 7u] = (resolved_bn & 0xFF00FFFFu) | ((age & 0xFFu) << 16u);
+        {
+            // A short history during a lamp/BSP transition applies to untouched
+            // cells too, so a dormant cell cannot resume with 64 stale samples.
+            uint kept = min(hist_n, max_h);
+            lt2_buffers[SHARC_BUF].words[at + 7u] = (resolved_bn & 0xFFFFu) | (age << 16u) | (kept << 24u);
+        }
     }
 }

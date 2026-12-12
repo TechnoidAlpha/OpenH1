@@ -261,18 +261,11 @@ static struct
 	uint32_t lists_words;
 	/* GPU-computed changing-light grid (lt/lt2_lights_grid.comp) */
 	struct xgpu_vulkan_buffer *gpu_grid_meta;
-	/* Open-addressed changing-light stable-ID -> row LUT (32 KiB: 4096 x uvec2(key, row))
-	 * bound to LT2_ID_LUT_SLOT after lt2d_glows() for Unified ReSTIR DI temporal/spatial reuse. */
-	struct xgpu_vulkan_buffer *id_lut;
 	int gpu_grid_on, gpu_grid_valid, gpu_grid_frame, gpu_grid_used_last, light_cdf_on;
 } lt2d;
 
 /* the cells' lists' buffer's slot (lt/lt2_lights.glsl's LT2_LISTS_BUFFER) */
 #define LT2_LISTS_SLOT (LT2_BUFFER_OWN_LIGHTS + 2)
-/* changing-light stable-ID LUT slot (reuses LT2_GLOW_SLOT after lt2d_glows() finishes) */
-#define LT2_ID_LUT_SLOT (LT2_BUFFER_OWN_LIGHTS + 1)
-#define LT2_ID_LUT_ENTRIES 4096u
-#define LT2_ID_LUT_BYTES (LT2_ID_LUT_ENTRIES * 2u * 4u)
 /* the lists' uploads a frame (more: the rest in the last) */
 #define LT2_LIST_RUNS_MOST 256
 #define LT2_GPU_GRID_KERNEL "lt2_lights_grid.comp"
@@ -1650,67 +1643,6 @@ static int lt2d_gpu_grid_dispatch(struct xgpu_vulkan_lt2_frame *frame)
 	return ok;
 }
 
-static uint32_t lt2d_id_lut_hash(uint32_t key)
-{
-	key ^= key >> 16;
-	key *= 0x7feb352du;
-	key ^= key >> 15;
-	return key & (LT2_ID_LUT_ENTRIES - 1u);
-}
-
-/* Upload an O(1) open-addressed hash table mapping changing light stable ID keys -> current
- * LT2_IMAGE_LIGHTS row indices so Unified ReSTIR DI resolves temporal/spatial changing lights
- * in O(1) and automatically rejects expired lights. Runs before GPU compute dispatches in
- * lt2d_lights_draw_core() to avoid closing lt2_section(). */
-static void lt2d_id_lut_update(void)
-{
-	static uint32_t table[LT2_ID_LUT_ENTRIES * 2u];
-	int slot;
-
-	if (!lt2_lights.path_traced)
-		return;
-	if (!lt2d.id_lut)
-		lt2d.id_lut = xgpu_vulkan_lt2_buffer(LT2_ID_LUT_BYTES);
-	if (!lt2d.id_lut || lt2_lights.top <= 0)
-		return;
-	memset(table, 0, sizeof(table));
-	for (slot = 0; slot < lt2_lights.top; slot++)
-	{
-		const struct lt2_lights_slot *s = &lt2_lights.slots[slot];
-		const float (*t)[4];
-		uint32_t row, flags, raw_id, key, idx, probe;
-		float id_f;
-		int shape;
-
-		if (!s->used)
-			continue;
-		row = (uint32_t)(lt2_lights.changing_row + slot);
-		t = (const float (*)[4])lt2_lights.rows[row];
-		shape = (int)(t[2][3] + 0.5f);
-		memcpy(&flags, &t[4][3], sizeof(flags));
-		if (shape == LT2_SHAPE_SUN || (flags & LT2_LIGHT_STILL_COPY))
-			continue;
-		id_f = t[7][1];
-		raw_id = (id_f >= 0.0f && id_f < 16777216.0f) ? (uint32_t)id_f : 0u;
-		key = (raw_id & 0x1FFFFFFFu) + 1u;
-		idx = lt2d_id_lut_hash(key);
-		for (probe = 0u; probe < LT2_ID_LUT_ENTRIES; probe++)
-		{
-			uint32_t at = ((idx + probe) & (LT2_ID_LUT_ENTRIES - 1u)) * 2u;
-
-			if (table[at] == 0u)
-			{
-				table[at] = key;
-				table[at + 1u] = row;
-				break;
-			}
-			if (table[at] == key)
-				break;
-		}
-	}
-	xgpu_vulkan_buffer_write(lt2d.id_lut, 0, table, LT2_ID_LUT_BYTES, 1);
-}
-
 static void lt2d_lights_draw_core(struct xgpu_vulkan_lt2_frame *frame, int run_air)
 {
 	int index;
@@ -1765,7 +1697,6 @@ static void lt2d_lights_draw_core(struct xgpu_vulkan_lt2_frame *frame, int run_a
 	if (lt2_lights.light_rows[1] > 0)
 		xgpu_vulkan_image_upload(lt2d.lights, 0, 0, 0, 0, 0, LT2_LIGHT_TEXELS, (uint32_t)lt2_lights.light_rows[1], 1,
 			lt2_lights.rows, LT2_LIGHT_TEXELS * 16, LT2_LIGHT_TEXELS * 16 * (uint32_t)lt2_lights.light_rows[1]);
-	lt2d_id_lut_update();
 
 	frame->lights = lt2d.lights;
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_LIGHTS, lt2d.lights);
@@ -1836,8 +1767,6 @@ static void lt2d_lights_draw_core(struct xgpu_vulkan_lt2_frame *frame, int run_a
 		frame->beam_end = row + 1;
 	}
 	lt2d_glows(frame);
-	if (lt2_lights.path_traced && lt2d.id_lut)
-		xgpu_vulkan_lt2_set_buffer(frame, LT2_ID_LUT_SLOT, lt2d.id_lut);
 	/* (no air while the loading screen holds for the bake: no picture reads it) */
 	if (run_air && !xgpu_vulkan_lt2_bake_holding())
 		xgpu_vulkan_lt2_lights_air(frame);
