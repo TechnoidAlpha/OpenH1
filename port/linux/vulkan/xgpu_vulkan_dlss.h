@@ -209,9 +209,14 @@ struct xgpu_vulkan_dlss_pt_frame
 	float camera[4][4];
 	int32_t rectangle[4];
 	int reset;
+	int linear_output;
 };
 int xgpu_vulkan_dlss_pt_enabled(const int32_t rectangle[4], uint32_t width, uint32_t height);
 void xgpu_vulkan_dlss_pt_frame(const struct xgpu_vulkan_dlss_pt_frame *frame);
+/* When RR wrote linear HDR directly into target (skipping 4K rr_transfer encode),
+ * post-process (weather/blasts/bloom/sun_flare) claims it and performs the single final encode. */
+int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_albedo);
+void xgpu_vulkan_dlss_rr_flush_linear(struct xgpu_vulkan_image *target);
 
 /* ---------- Frame Generation (display.frame_generation "dlss":
 xgpu_vulkan_framegen.h's generator) */

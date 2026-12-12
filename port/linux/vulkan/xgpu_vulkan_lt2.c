@@ -4272,6 +4272,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		guides.specular_albedo = pt.rr_guides[2];
 		guides.hit_distance = pt.rr_guides[3];
 		guides.pre_transp = pt.composed_in_lt2 ? pt.rr_pre_transp : NULL;
+		{
+			const char *lin_env = getenv("HALO_PT_LINEAR_RR_OUT");
+			guides.linear_output = (!pt.reference && !(lin_env && !strcmp(lin_env, "0"))) ? 1 : 0;
+		}
 		memcpy(guides.camera, frame->pass->camera, sizeof(guides.camera));
 		memcpy(guides.rectangle, frame->full_rectangle, sizeof(guides.rectangle));
 		guides.reset = frame->cut;

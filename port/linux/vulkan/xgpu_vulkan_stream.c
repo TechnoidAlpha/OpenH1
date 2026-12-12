@@ -9226,6 +9226,7 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 							xgpu_vulkan_image_copy_rectangle(scratch, 0, target->image, full_rect);
 					}
 				}
+				xgpu_vulkan_dlss_rr_flush_linear(target->image);
 				targets_bind();
 			}
 			xgpu_vulkan_framegen_view_redrawn(target->image);
@@ -11253,6 +11254,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 			}
 		}
 	}
+	xgpu_vulkan_dlss_rr_flush_linear(color_image);
 	/* (paper white's nits: the encoding's units' (scRGB's 1.0 80 cd/m^2, PQ's
 	1.0 10000); an SDR frame's, BT.1886's reference white) */
 	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr,

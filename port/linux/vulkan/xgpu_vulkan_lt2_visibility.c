@@ -31,6 +31,7 @@ put back after: xgpu_vulkan_lt2_effects_slots); the counts' buffer
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_effects.h"
 #include "xgpu_vulkan_lt2_visibility.h"
+#include "xgpu_vulkan_dlss.h"
 #include "host.h"
 
 #include <math.h>
@@ -427,6 +428,8 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
 	int blasts_on = 0, blasts_ready = 0, blasts_ok = 0;
 	int sun_ok = 0, bloom_ok = 0, weather_ok = 0, ok = 0, k;
+	int linear_target = 0;
+	struct xgpu_vulkan_image *linear_albedo = NULL;
 
 	/* Match by frame number rather than submission serial because DLSS RR submits a
 	 * command buffer right before stream_tone_map(), incrementing xgpu_vulkan_serial(). */
@@ -456,8 +459,6 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 			visibility.bloom_enabled = ((!env || env[0] != '0') && (!ref || atoi(ref) == 0)) ? 1 : -1;
 		}
 	}
-	if (!weather_on && !blasts_on && (!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
-		return 0;
 	desc = xgpu_vulkan_image_description(target);
 	if (!desc || !desc->width || !desc->height || !xgpu_vulkan_image_storage(target))
 		return 0;
@@ -466,6 +467,9 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	rect[2] = corners[2] < rect[0] ? rect[0] : corners[2] > (int32_t)desc->width ? (int32_t)desc->width : corners[2];
 	rect[3] = corners[3] < rect[1] ? rect[1] : corners[3] > (int32_t)desc->height ? (int32_t)desc->height : corners[3];
 	if (rect[2] <= rect[0] || rect[3] <= rect[1])
+		return 0;
+	linear_target = xgpu_vulkan_dlss_rr_take_linear(target, &linear_albedo);
+	if (!linear_target && !weather_on && !blasts_on && (!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
 		return 0;
 	vp_w = (uint32_t)(rect[2] - rect[0]);
 	vp_h = (uint32_t)(rect[3] - rect[1]);
@@ -559,7 +563,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 			if (count > XGPU_WORLD_RT_BLASTS)
 				count = XGPU_WORLD_RT_BLASTS;
 			header[0] = count;
-			header[1] = 0u;
+			header[1] = linear_target ? 1u : 0u;
 			header[2] = 0u;
 			header[3] = 0u;
 			memcpy(packed, header, sizeof(header));
@@ -574,6 +578,8 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	/* Bind target, blasts buffer (slot 0, free in sun_flare), half-res weather scratch, and all 5 bloom mips
 	 * up front so the entire post-process runs in one LT2 descriptor set & compute section. */
 	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
+	if (linear_target && linear_albedo)
+		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_PT_RR_DIFFUSE, linear_albedo);
 	if (weather_half_ready)
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, visibility.weather_half);
 	if (blasts_ready)
@@ -600,6 +606,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		memcpy(precip_own.corners, rect, sizeof(rect));
 		memcpy(precip_own.inputs_rect, visibility.kept.full_rectangle, sizeof(precip_own.inputs_rect));
 		memset(precip_own.params, 0, sizeof(precip_own.params));
+		precip_own.params[3] = linear_target ? 1u : 0u;
 
 		if (weather_half_ready)
 		{
@@ -703,6 +710,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 			down_own.params[0] = k == 0 ? 1u : 0u;
 			down_own.params[1] = k == 0 ? (uint32_t)(LT2_IMAGE_OWN_EFFECTS + 1) : (uint32_t)(PT_BLOOM_SLOT_BASE + k - 1);
 			down_own.params[2] = (uint32_t)(PT_BLOOM_SLOT_BASE + k);
+			down_own.params[3] = (k == 0 && linear_target) ? 1u : 0u;
 			groups[0] = (visibility.bloom_w[k] + 7u) / 8u;
 			groups[1] = (visibility.bloom_h[k] + 7u) / 8u;
 			groups[2] = 1u;
@@ -733,12 +741,13 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		}
 	}
 
-	if (sun_ok || bloom_ok)
+	if (sun_ok || bloom_ok || linear_target)
 	{
 		memset(flare_own, 0, sizeof(flare_own));
 		memcpy(flare_own, rect, sizeof(rect));
 		flare_own[4] = bloom_ok ? 1 : 0;
 		flare_own[5] = sun_ok ? 1 : 0;
+		flare_own[6] = linear_target ? 1 : 0;
 		flare_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
 		flare_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
 		flare_groups[2] = 1u;
