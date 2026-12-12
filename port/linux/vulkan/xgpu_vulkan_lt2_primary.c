@@ -741,28 +741,39 @@ void xgpu_vulkan_lt2_primary_prepare(void)
 		return;
 	prim_check_reloads();
 	if (!prim.pipe_shade)
+	{
 		prim.pipe_shade = prim_make_compute("lt2_pt_primary_shade.comp");
+		xgpu_vulkan_preparation_serve();
+	}
 	depth_fmt = xgpu_vulkan_depth_format();
 	if (mode == 1)
 	{
 		if (!prim.pipe_trace)
+		{
 			prim.pipe_trace = prim_make_compute("lt2_pt_primary_trace.comp");
+			xgpu_vulkan_preparation_serve();
+		}
 		if (depth_fmt != VK_FORMAT_UNDEFINED && (!prim.pipe_depth || prim.pipe_depth_fmt != depth_fmt))
 		{
 			prim_drop_pipeline(&prim.pipe_depth);
 			prim.pipe_depth = prim_make_depth_pipeline(depth_fmt);
 			prim.pipe_depth_fmt = prim.pipe_depth ? depth_fmt : VK_FORMAT_UNDEFINED;
+			xgpu_vulkan_preparation_serve();
 		}
 	}
 	else if (mode == 2)
 	{
 		if (!prim.pipe_cull)
+		{
 			prim.pipe_cull = prim_make_compute("lt2_visbuf_cull.comp");
+			xgpu_vulkan_preparation_serve();
+		}
 		if (depth_fmt != VK_FORMAT_UNDEFINED && (!prim.pipe_visbuf || prim.pipe_visbuf_fmt != depth_fmt))
 		{
 			prim_drop_pipeline(&prim.pipe_visbuf);
 			prim.pipe_visbuf = prim_make_visbuf_pipeline(depth_fmt);
 			prim.pipe_visbuf_fmt = prim.pipe_visbuf ? depth_fmt : VK_FORMAT_UNDEFINED;
+			xgpu_vulkan_preparation_serve();
 		}
 	}
 }

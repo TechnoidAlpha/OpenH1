@@ -868,6 +868,8 @@ static struct
 	/* (threads started and not yet joined; 1 while they make the batch) */
 	int running;
 	pthread_t threads[LT2_PREPARE_THREADS_MOST];
+	VkPipelineCache worker_caches[LT2_PREPARE_THREADS_MOST];
+	unsigned char worker_dirty[LT2_PREPARE_THREADS_MOST];
 	int started;
 	struct timespec began;
 	int said_classic;
@@ -1095,14 +1097,20 @@ kernel whose pipeline a thread could not make is made again in turn as before
 make the one before's waits for them first, drawing the loading screen
 (xgpu_vulkan_preparation_serve); the backend's shutdown stops them between
 kernels (xgpu_vulkan_lt2_kernels_stop) before the cache is saved. */
-static void *lt2_prepare_worker(void *unused)
+static void *lt2_prepare_worker(void *argument)
 {
-	(void)unused;
+	int slot = (int)(intptr_t)argument;
+	VkPipelineCache worker_cache = slot >= 0 && slot < LT2_PREPARE_THREADS_MOST ?
+		lt2_prepare_batch.worker_caches[slot] : VK_NULL_HANDLE;
+	int capture_stats = xgpu_vulkan_pipeline_stats_on();
+	int probe_shared = !capture_stats && worker_cache != VK_NULL_HANDLE && xgpu_vulkan_pipeline_cache_probe_ok();
+
 	for (;;)
 	{
 		int index;
 		VkComputePipelineCreateInfo info;
 		VkPipeline pipeline = VK_NULL_HANDLE;
+		VkPipelineCache compile_cache;
 		int k;
 
 		if (__atomic_load_n(&lt2_prepare_batch.stop, __ATOMIC_ACQUIRE))
@@ -1113,16 +1121,29 @@ static void *lt2_prepare_worker(void *unused)
 		k = lt2_prepare_batch.kernels[index];
 		memset(&info, 0, sizeof(info));
 		info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-		if (xgpu_vulkan_pipeline_stats_on())
+		if (capture_stats)
 			info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 		info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = lt2.kernels[k].module;
 		info.stage.pName = "main";
 		info.layout = lt2.pipeline_layout;
-		if (lt2.vkCreateComputePipelines(lt2.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2.cache,
-			1, &info, NULL, &pipeline) != VK_SUCCESS)
-			pipeline = VK_NULL_HANDLE;
+		if (probe_shared && lt2.cache)
+		{
+			VkComputePipelineCreateInfo probe = info;
+
+			probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+			if (lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &probe, NULL, &pipeline) != VK_SUCCESS)
+				pipeline = VK_NULL_HANDLE;
+		}
+		if (pipeline == VK_NULL_HANDLE)
+		{
+			compile_cache = capture_stats ? VK_NULL_HANDLE : (worker_cache ? worker_cache : lt2.cache);
+			if (lt2.vkCreateComputePipelines(lt2.device, compile_cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
+				pipeline = VK_NULL_HANDLE;
+			else if (compile_cache == worker_cache && worker_cache && slot >= 0 && slot < LT2_PREPARE_THREADS_MOST)
+				lt2_prepare_batch.worker_dirty[slot] = 1;
+		}
 		/* (each kernel a thread's alone; read once all are done) */
 		lt2.kernels[k].pipeline = pipeline;
 		__atomic_add_fetch(&lt2_prepare_batch.done, 1, __ATOMIC_ACQ_REL);
@@ -1135,6 +1156,7 @@ static void lt2_prepare_batch_start(void)
 {
 	long processors = sysconf(_SC_NPROCESSORS_ONLN);
 	int wanted = processors > 1 ? (int)processors - 1 : 1;
+	int slot;
 
 	if (!lt2_prepare_batch.count)
 		return;
@@ -1146,15 +1168,38 @@ static void lt2_prepare_batch_start(void)
 	lt2_prepare_batch.next = lt2_prepare_batch.done = lt2_prepare_batch.stop = 0;
 	lt2_prepare_batch.started = 0;
 	lt2_prepare_batch.said_classic = 0;
+	memset(lt2_prepare_batch.worker_caches, 0, sizeof(lt2_prepare_batch.worker_caches));
+	memset(lt2_prepare_batch.worker_dirty, 0, sizeof(lt2_prepare_batch.worker_dirty));
+	for (slot = 0; slot < wanted; slot++)
+		lt2_prepare_batch.worker_caches[slot] = xgpu_vulkan_worker_cache_make();
 	__atomic_store_n(&lt2_prepare_batch.running, 1, __ATOMIC_RELEASE);
 	while (lt2_prepare_batch.started < wanted &&
-		pthread_create(&lt2_prepare_batch.threads[lt2_prepare_batch.started], NULL, lt2_prepare_worker, NULL) == 0)
+		pthread_create(&lt2_prepare_batch.threads[lt2_prepare_batch.started], NULL, lt2_prepare_worker,
+			(void *)(intptr_t)lt2_prepare_batch.started) == 0)
 	{
 		lt2_prepare_batch.started++;
 	}
 	/* (no thread: made here, as before) */
 	if (!lt2_prepare_batch.started)
-		(void)lt2_prepare_worker(NULL);
+		(void)lt2_prepare_worker((void *)(intptr_t)0);
+}
+
+void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total)
+{
+	if (done)
+		*done = 0;
+	if (total)
+		*total = 0;
+	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE) || !lt2_prepare_batch.count)
+		return;
+	if (done)
+	{
+		int finished = __atomic_load_n(&lt2_prepare_batch.done, __ATOMIC_ACQUIRE);
+
+		*done = (uint32_t)(finished < 0 ? 0 : finished > lt2_prepare_batch.count ? lt2_prepare_batch.count : finished);
+	}
+	if (total)
+		*total = (uint32_t)lt2_prepare_batch.count;
 }
 
 /* whether the batch's threads are done (joined, and their kernels taken, if
@@ -1163,6 +1208,8 @@ static int lt2_prepare_batch_finish(int wait)
 {
 	struct timespec now;
 	int k, made, threads;
+	VkPipelineCache dirty[LT2_PREPARE_THREADS_MOST];
+	uint32_t dirty_count = 0;
 
 	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE) && !lt2_prepare_batch.count)
 		return 1;
@@ -1181,6 +1228,22 @@ static int lt2_prepare_batch_finish(int wait)
 	threads = lt2_prepare_batch.started;
 	lt2_prepare_batch.started = 0;
 	__atomic_store_n(&lt2_prepare_batch.running, 0, __ATOMIC_RELEASE);
+	for (k = 0; k < LT2_PREPARE_THREADS_MOST; k++)
+	{
+		if (lt2_prepare_batch.worker_dirty[k] && lt2_prepare_batch.worker_caches[k])
+			dirty[dirty_count++] = lt2_prepare_batch.worker_caches[k];
+	}
+	if (dirty_count)
+		xgpu_vulkan_worker_caches_merge(dirty, dirty_count);
+	for (k = 0; k < LT2_PREPARE_THREADS_MOST; k++)
+	{
+		if (lt2_prepare_batch.worker_caches[k])
+		{
+			xgpu_vulkan_worker_cache_destroy(lt2_prepare_batch.worker_caches[k]);
+			lt2_prepare_batch.worker_caches[k] = VK_NULL_HANDLE;
+		}
+		lt2_prepare_batch.worker_dirty[k] = 0;
+	}
 	made = 0;
 	for (k = 0; k < lt2_prepare_batch.count; k++)
 	{

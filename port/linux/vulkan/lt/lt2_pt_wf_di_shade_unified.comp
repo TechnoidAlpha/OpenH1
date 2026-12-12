@@ -221,12 +221,149 @@ void main()
                         cls0 = WF_DI_CLASS_NONE;
                     }
 
-                    // One random neighbor per frame. The first pass gathers
-                    // counts for defensive pairwise MIS. Keep only coordinates
-                    // across passes, even with extra taps in a comparison build.
+                    // One random neighbor per frame. When WF_DI_SPATIAL_TAPS == 1 (default),
+                    // run single-pass MIS directly on the fetched neighbor with zero duplicate
+                    // G-buffer/reservoir fetches or ray reconstructions.
 #ifndef WF_DI_SPATIAL_TAPS
 #define WF_DI_SPATIAL_TAPS 1
 #endif
+                    chosen_cls = valid0 ? cls0 : WF_DI_CLASS_NONE;
+                    chosen_idx = valid0 ? idx0 : 0xffffffffu;
+                    chosen_u_pack = u0_pack;
+                    float chosen_target = target0;
+                    chosen_src = valid0 ? 0 : -1;
+                    W_final = valid0 ? W0 : 0.0;
+
+#if WF_DI_SPATIAL_TAPS == 1
+                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && (!valid0 || target0 > 0.0))
+                    {
+                        float depth0 = uintBitsToFloat(surf0.y);
+                        float angle = wf_random(h) * (2.0 * LT2_BAKE_PI) + (wf_random(h) - 0.5) * 0.7;
+                        float radius = 1.5 + 8.5 * sqrt(wf_random(h));
+                        ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
+                        if (!all(equal(q, pixel)) && inside(q, pass.rectangle) && inside(q, pass.corners))
+                        {
+                            uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
+                            float rough_n = wf_surf_roughness(sn);
+                            if (wf_di_surf_match(surf0, sn, depth0, v.roughness) &&
+                                !(v.roughness < 0.35 && abs(rough_n - v.roughness) > 0.20))
+                            {
+                                vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
+                                if (abs(dot(pq - v.p, v.face)) <= max(0.025, 0.006 * depth0))
+                                {
+                                    uvec4 rn = lt2_fetch_uint(WF_IMG_DI_RES_CURR, q);
+                                    uint Mn = min(rn.w & 0xFFFFu, 16u);
+                                    if (Mn > 0u)
+                                    {
+                                        float fM0 = float(M0);
+                                        float fMi = float(Mn);
+                                        float fMtot = fM0 + fMi;
+                                        float w_sum = 0.0;
+                                        float m0_sum = fM0 / fMtot;
+
+                                        if (valid0 && M0 > 0u && W0 > 0.0)
+                                        {
+                                            PtVertex vq = v;
+                                            vec3 view_n = normalize(pass.camera[0].xyz - pq);
+                                            vec3 face_n = lt2_unfold(unpackSnorm2x16(sn.x));
+                                            float fv_n = dot(face_n, view_n);
+                                            if (fv_n < 0.0)
+                                                face_n = wf_surf_two_sided(sn) ? -face_n : normalize(face_n + view_n * (0.02 - fv_n));
+                                            vec3 n_n = wf_unpack_bump16(sn.w >> 16u);
+                                            float nv_n = dot(n_n, view_n);
+                                            if (nv_n <= 0.0)
+                                                n_n = normalize(n_n + view_n * (0.02 - nv_n));
+                                            if (dot(n_n, face_n) <= 0.0)
+                                                n_n = face_n;
+                                            vq.p = pq;
+                                            vq.v = view_n;
+                                            vq.face = face_n;
+                                            vq.n = n_n;
+                                            vq.roughness = rough_n;
+
+                                            float p_i_of_0 = 0.0;
+                                            {
+                                                WfUnifiedEval ev_q_of_0;
+                                                if (wf_eval_persistent(vq, cls0, idx0, count,
+                                                        unpackUnorm2x16(u0_pack), ev_q_of_0))
+                                                    p_i_of_0 = ev_q_of_0.target;
+                                            }
+                                            float denom0 = fM0 * target0 + fMi * p_i_of_0;
+                                            m0_sum += (fMi / fMtot) * (denom0 > 0.0 ? (fM0 * target0 / denom0) : 1.0);
+                                        }
+
+                                        float Wn = uintBitsToFloat(rn.z);
+                                        if (isnan(Wn) || isinf(Wn) || !(Wn > 0.0))
+                                            Wn = 0.0;
+                                        uint cls_n = rn.x >> 30u;
+                                        uint idx_n = rn.x & 0x3fffffffu;
+                                        if ((cls_n == WF_DI_CLASS_STATIC || cls_n == WF_DI_CLASS_SUN) && Wn > 0.0)
+                                        {
+                                            vec2 u_n = unpackUnorm2x16(rn.y);
+                                            float t_0_of_i = 0.0;
+                                            float b_0_of_i = 0.0;
+                                            bool ok_0_of_i = false;
+                                            {
+                                                WfUnifiedEval ev_0_of_i;
+                                                if (wf_eval_persistent(v, cls_n, idx_n, count, u_n, ev_0_of_i))
+                                                {
+                                                    ok_0_of_i = true;
+                                                    t_0_of_i = ev_0_of_i.target;
+                                                    b_0_of_i = ev_0_of_i.bound;
+                                                }
+                                            }
+                                            if (ok_0_of_i)
+                                            {
+                                                float ncap = (cls_n == WF_DI_CLASS_SUN) ? max(4.0 * b_0_of_i, 32.0)
+                                                    : min(4.0 * b_0_of_i, 16.0);
+                                                float Wn_clamped = min(Wn, ncap / max(t_0_of_i, 1.0e-6));
+                                                float p_i_self = wf_di_source_target(rn.w);
+                                                float denom_i = fM0 * t_0_of_i + fMi * p_i_self;
+                                                float m_i = denom_i > 0.0 ? ((fMi / fMtot) * (fMi * p_i_self / denom_i)) : 0.0;
+                                                float w_i = m_i * t_0_of_i * Wn_clamped;
+                                                if (w_i > 0.0 && !isinf(w_i) && !isnan(w_i))
+                                                {
+                                                    w_sum += w_i;
+                                                    if (wf_random(h) * w_sum < w_i)
+                                                    {
+                                                        chosen_cls = cls_n;
+                                                        chosen_idx = idx_n;
+                                                        chosen_u_pack = rn.y;
+                                                        chosen_target = t_0_of_i;
+                                                        chosen_src = 1;
+#ifdef WF_PROBE
+                                                        di_source = q;
+#endif
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (valid0 && M0 > 0u && W0 > 0.0 && m0_sum > 0.0)
+                                        {
+                                            float w0 = m0_sum * target0 * W0;
+                                            if (w0 > 0.0 && !isinf(w0) && !isnan(w0))
+                                            {
+                                                w_sum += w0;
+                                                if (wf_random(h) * w_sum < w0)
+                                                {
+                                                    chosen_cls = cls0;
+                                                    chosen_idx = idx0;
+                                                    chosen_u_pack = u0_pack;
+                                                    chosen_target = target0;
+                                                    chosen_src = 0;
+                                                }
+                                            }
+                                        }
+
+                                        W_final = (chosen_src >= 0 && chosen_target > 0.0 && w_sum > 0.0 && !isinf(w_sum) && !isnan(w_sum))
+                                            ? (w_sum / chosen_target) : 0.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+#else
                     const int SPATIAL_TAPS = WF_DI_SPATIAL_TAPS;
                     uint valid_mask = 0u;
                     uint nbr_q[SPATIAL_TAPS];
@@ -262,13 +399,6 @@ void main()
                             M_nbr += Mn;
                         }
                     }
-
-                    chosen_cls = valid0 ? cls0 : WF_DI_CLASS_NONE;
-                    chosen_idx = valid0 ? idx0 : 0xffffffffu;
-                    chosen_u_pack = u0_pack;
-                    float chosen_target = target0;
-                    chosen_src = valid0 ? 0 : -1;
-                    W_final = valid0 ? W0 : 0.0;
 
                     // Pass 2: re-fetch sn/rn hot from L1 cache per valid tap, unpack vq in a single
                     // local variable, and keep at most ONE WfUnifiedEval live at any instant.
@@ -390,6 +520,7 @@ void main()
                         W_final = (chosen_src >= 0 && chosen_target > 0.0 && w_sum > 0.0 && !isinf(w_sum) && !isnan(w_sum))
                             ? (w_sum / chosen_target) : 0.0;
                     }
+#endif
                 }
 
                 // Compute primary ray origin AFTER spatial reuse so it does not occupy VGPRs during Pass 1/2.

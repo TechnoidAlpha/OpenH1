@@ -93,6 +93,7 @@ uint16_t xgpu_vulkan_kernel_label(const char *text) { (void)text; return 0; }
 const char *xgpu_vulkan_kernel_label_text(uint16_t label) { (void)label; return ""; }
 void xgpu_vulkan_kernel_measured(double milliseconds) { (void)milliseconds; }
 void xgpu_vulkan_lt2_kernels_stop(void) {}
+void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total) { if (done) *done = 0; if (total) *total = 0; }
 void xgpu_vulkan_lt2_cache_forget(void) {}
 void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image) { (void)image; }
 void xgpu_vulkan_lt2_lights_forget(void) {}

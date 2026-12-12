@@ -133,7 +133,11 @@ void halo_loading_begin(void)
 		halo_loading_scene();
 		loading_presentation_active = 1;
 		halo_load_trace("loading.request", "begin");
-		xgpu_backend_loading_mode(1);
+		/* Keep the iconic Halo loading sweep animating across the ring, "LOADING...",
+		and "PREPARING SHADERS" captions instead of parking the beam at low progress
+		(which left only the left-side planet dimly lit on a black screen during cold
+		shader compilation). Real progress still drives the monks' chant and completion. */
+		xgpu_backend_loading_mode(0);
 		xgpu_backend_loading_progress(0.0f);
 		xgpu_backend_loading(1);
 		/* (the monks' chant under it, swelling with the load's progress) */

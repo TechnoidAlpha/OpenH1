@@ -679,7 +679,12 @@ void main()
                 float px_dist_aa = smoothstep(18.0, 110.0, px_dist);
                 float smooth_sky_a = clamp(0.015 + 0.13 * px_dist_aa + 0.08 * edge_w_blk, 0.015, 0.26);
                 float smooth_sky_c = clamp(px_ang * 0.75 + smooth_sky_a * 0.45 + 0.025 * px_dist_aa, 0.0, 0.20);
-                if (sky_miss || hit_sky_mix > 0.01 || horizon_ext > 0.005)
+                if (horizon_ext >= 0.999)
+                {
+                    vec3 horizon_sky = have_screen ? vec3(0.0) : water_sky_horizon_rad(view_px);
+                    out_light = vec4(water_clamp_radiance(horizon_sky), 1.0);
+                }
+                else if (sky_miss || hit_sky_mix > 0.01 || horizon_ext > 0.005)
                 {
                     lt2_reflect_alpha = smooth_sky_a;
                     // Per-pixel sky evaluation eliminates 2x2 block quantization speckles and

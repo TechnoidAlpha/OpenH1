@@ -8143,16 +8143,6 @@ static void pipeline_stats_log(VkPipeline pipeline, const char *name)
 	}
 }
 
-int xgpu_vulkan_pipeline_stats_on(void)
-{
-	return pipeline_stats.on;
-}
-
-void xgpu_vulkan_pipeline_stats_log(VkPipeline pipeline, const char *name)
-{
-	pipeline_stats_log(pipeline, name);
-}
-
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
 	VkResult *result, double *elapsed);
 static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_description *description,
@@ -8196,6 +8186,33 @@ static VkPipelineCache pipeline_worker_cache_make(void)
 	if (vkCreatePipelineCache(vk.device, &info, NULL, &cache) != VK_SUCCESS)
 		return VK_NULL_HANDLE;
 	return cache;
+}
+
+VkPipelineCache xgpu_vulkan_worker_cache_make(void)
+{
+	if (!vk.pipeline_cache_control && __atomic_load_n(&vk.pipeline_cache_has_data, __ATOMIC_ACQUIRE))
+		return VK_NULL_HANDLE;
+	return pipeline_worker_cache_make();
+}
+
+void xgpu_vulkan_worker_cache_destroy(VkPipelineCache cache)
+{
+	if (cache && vk.device && vkDestroyPipelineCache)
+		vkDestroyPipelineCache(vk.device, cache, NULL);
+}
+
+void xgpu_vulkan_worker_caches_merge(const VkPipelineCache *caches, uint32_t count)
+{
+	if (!caches || !count || !vk.device || !vk.pipeline_cache || !vkMergePipelineCaches)
+		return;
+	if (vkMergePipelineCaches(vk.device, vk.pipeline_cache, count, caches) == VK_SUCCESS)
+		__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
+}
+
+int xgpu_vulkan_pipeline_cache_probe_ok(void)
+{
+	return vk.pipeline_cache && vk.pipeline_cache_control &&
+		__atomic_load_n(&vk.pipeline_cache_has_data, __ATOMIC_ACQUIRE);
 }
 
 /* Merge dirty per-worker pipeline caches into vk.pipeline_cache when every
@@ -8394,12 +8411,15 @@ caches holding none of them: a first start, or the first after an update
 changed them; a preparation the caches serve ends sooner, and shows no
 line); 0 otherwise. The loading screen's line (host_render_stream.c's
 preparation caption) */
-#define PREPARATION_PROGRESS_AFTER 1.0
+#define PREPARATION_PROGRESS_AFTER 0.5
+
+void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total);
 
 int xgpu_vulkan_preparation_progress(void *context, uint32_t *done, uint32_t *total)
 {
 	struct timespec now;
 	uint64_t submitted, finished;
+	uint32_t lt2_done = 0, lt2_total = 0;
 
 	(void)context;
 	*done = *total = 0;
@@ -8415,6 +8435,9 @@ int xgpu_vulkan_preparation_progress(void *context, uint32_t *done, uint32_t *to
 	submitted = pipeline_compiler.submitted - preparation_counts.submitted;
 	finished = pipeline_compiler.finished - preparation_counts.finished;
 	pthread_mutex_unlock(&pipeline_compiler.mutex);
+	xgpu_vulkan_lt2_prepare_progress(&lt2_done, &lt2_total);
+	submitted += lt2_total;
+	finished += lt2_done;
 	if (!submitted)
 		return 0;
 	*done = (uint32_t)(finished < submitted ? finished : submitted);
@@ -8528,6 +8551,16 @@ static void pipeline_compiler_stop(void)
 		pipeline_compiler.worker_caches[index] = VK_NULL_HANDLE;
 		pipeline_compiler.worker_dirty[index] = 0;
 	}
+}
+
+int xgpu_vulkan_pipeline_stats_on(void)
+{
+	return pipeline_stats.on;
+}
+
+void xgpu_vulkan_pipeline_stats_log(VkPipeline pipeline, const char *name)
+{
+	pipeline_stats_log(pipeline, name);
 }
 
 /* The stream has 16 vertex sources plus constant attributes, but at most

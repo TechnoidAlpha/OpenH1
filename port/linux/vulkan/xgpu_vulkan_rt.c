@@ -7519,49 +7519,25 @@ static void rt_skin(VkCommandBuffer commands)
 			rt.skin_due = 1;
 			goto check_sync_copy;
 		}
-		/* Close/mid frustum-visible skinned objects (< 24 wu ~ 75 m) and first-person weapons
-		always skin their RT BLAS at cadence = 1 (every frame). Distant frustum models still
-		rasterize at full framerate every frame while updating their RT shadow/GI BLAS at
-		cadence 2 (>= 24 wu) or 4 (>= 48 wu, matching Halo's native 30 Hz animation tick at 120 FPS).
-		Off-screen shadow/GI casters step down more aggressively with distance. */
-		if (rt.eye_valid && !object->first_person && object->frame_count > 0u)
+		/* Frustum-visible skinned objects always run at cadence = 1 (every frame);
+		distance-adaptive cadence 2/4 applies ONLY to off-screen shadow/GI casters. */
+		if (!object->in_frustum && rt.eye_valid && !object->first_person && object->frame_count > 0u)
 		{
 			float dx = object->root_transform[0][3] - rt.eye[0];
 			float dy = object->root_transform[1][3] - rt.eye[1];
 			float dz = object->root_transform[2][3] - rt.eye[2];
 			float d2 = dx * dx + dy * dy + dz * dz;
 
-			if (!object->in_frustum)
+			if (d2 >= 28.0f * 28.0f)
 			{
-				if (d2 >= 45.0f * 45.0f)
-				{
-					rot_eps = 1.5e-2f;
-					pos_eps = 1.2e-2f;
-					cadence = 8u;
-				}
-				else if (d2 >= 22.0f * 22.0f)
-				{
-					rot_eps = 1.0e-2f;
-					pos_eps = 8.0e-3f;
-					cadence = 4u;
-				}
-				else if (d2 >= 10.0f * 10.0f)
-				{
-					rot_eps = 4.0e-3f;
-					pos_eps = 3.0e-3f;
-					cadence = 2u;
-				}
-			}
-			else if (d2 >= 48.0f * 48.0f)
-			{
-				rot_eps = 8.0e-3f;
-				pos_eps = 6.0e-3f;
+				rot_eps = 1.0e-2f;
+				pos_eps = 8.0e-3f;
 				cadence = 4u;
 			}
-			else if (d2 >= 24.0f * 24.0f)
+			else if (d2 >= 12.0f * 12.0f)
 			{
-				rot_eps = 3.0e-3f;
-				pos_eps = 2.5e-3f;
+				rot_eps = 4.0e-3f;
+				pos_eps = 3.0e-3f;
 				cadence = 2u;
 			}
 		}
@@ -10816,11 +10792,18 @@ void xgpu_vulkan_rt_prepare(void)
 	if (!rt.ready)
 		return;
 	(void)rt_instances_pipeline_make();
+	xgpu_vulkan_preparation_serve();
 	(void)rt_emitters_pipeline_make();
+	xgpu_vulkan_preparation_serve();
 	(void)rt_skin_pipeline_make();
+	xgpu_vulkan_preparation_serve();
 	(void)rt_bone_interp_pipeline_make();
+	xgpu_vulkan_preparation_serve();
 	if (rt.micromaps)
+	{
 		(void)rt_omm_pipeline_make();
+		xgpu_vulkan_preparation_serve();
+	}
 }
 
 /* what is left to make before the scene stops changing by itself: meshes

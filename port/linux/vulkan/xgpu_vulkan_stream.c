@@ -1937,18 +1937,9 @@ static void stream_lt_prepare(void)
 	}
 	if (color && color->image && !(stream.samples > 1 && color->multisampled))
 	{
-		/* (and into each other colour a window's view is drawn into, which
-		the preparation's draws may not go to: the compose must draw in
-		every frame of play, so one not made was made then and there, on
-		the render thread, a large shader whose compile stopped the game
-		for seconds) */
-		static const uint8_t windows[] = { XGPU_VULKAN_FORMAT_BGRA8, XGPU_VULKAN_FORMAT_RGBA8,
-			XGPU_VULKAN_FORMAT_RGB10A2, XGPU_VULKAN_FORMAT_RGBA16F };
-		size_t index;
-
-		for (index = 0; index < sizeof(windows); index++)
-			if (windows[index] != color->format)
-				xgpu_vulkan_lt_compose_prepare(windows[index]);
+		/* Prepare compose.frag only for the active window format rather than
+		compiling all 4 SDR/HDR formats up front; toggling HDR re-runs map
+		enumeration, and lt_compose() still compiles lazily if ever needed. */
 		xgpu_vulkan_lt_compose_prepare(color->format);
 	}
 }

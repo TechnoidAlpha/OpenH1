@@ -167,8 +167,8 @@ static void xgpu_backend_consume(void) {
 ''' + functions + r'''
 int main(void) {
     halo_loading_begin();
-    /* (a map load's sweep follows real progress (#1673); the chant plays under it) */
-    assert(follows == 1 && chanting);
+    /* (a map load keeps the continuous ring sweep alive; the chant plays under it) */
+    assert(follows == 0 && chanting);
     storage = borrowed = 1;
     halo_loading_begin();
     /* the menu's scene read once, before the presenter takes the screen */
@@ -182,7 +182,7 @@ int main(void) {
     assert(fades == 1 && !chanting);
     /* (the port's own waits are not shown over a map load's) */
     halo_loading_screen_begin(1);
-    assert(epochs == 1 && follows == 1);
+    assert(epochs == 1 && !follows);
     halo_loading_end();
     /* a wait of the port's own: the sweep following its progress, the
     chant, a caption set once for each change, and a map load's end does
@@ -495,6 +495,7 @@ static void host_logf(int level, const char *format, ...)
     (void)level; (void)format;
 }
 static void pipeline_compiler_thread_lower(void) {}
+void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total) { if (done) *done = 0; if (total) *total = 0; }
 static double seconds_now(void)
 {
     struct timespec now;
