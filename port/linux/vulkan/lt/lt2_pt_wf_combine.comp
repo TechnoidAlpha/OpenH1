@@ -320,8 +320,9 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), primary_s.a));
 
     // Only RR hit distance depends on the bounce trace; NORMAL/DIFFUSE/SPECULAR were already written in di_shade.
+    // Never write 0.0 on an active surface (causes DLSS-RR to disable temporal denoising and flash 1-spp noise).
     if (rr_guides)
-        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(hit_distance, 0.0, 0.0, 0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(hit_distance > 0.0 ? hit_distance : 1.0, 0.0, 0.0, 0.0));
 
     // Cache reprojected previous pixel and surface across GI and Glossy temporal reuse so glossy
     // pixels (both gi_eligible and spec_eligible) only reproject and fetch DI_SURF_PREV once.
@@ -611,16 +612,49 @@ void main()
     if ((own.seed.w & WF_FLAG_SPEC_HISTORY) != 0u && pass.size.w == 0)
     {
         ivec2 s_prev;
-        bool have_s_prev = (cached_prev_ok && cached_owner == sv.owner)
+        bool prev_surf_cached = (cached_prev_ok && cached_owner == sv.owner);
+        bool have_s_prev = prev_surf_cached
             ? cached_prev_valid
             : previous_pixel(pixel, sv.p, sv.owner, s_guide.w, s_prev);
-        if (cached_prev_ok && cached_owner == sv.owner)
+        if (prev_surf_cached)
             s_prev = cached_prev_px;
-        if (have_s_prev && wf_glossy_history(interleaved, s_M0, s_prev))
+        uvec4 prev_surf = prev_surf_cached ? cached_prev_surf : uvec4(0u);
+        if (have_s_prev && !wf_glossy_history(interleaved, s_M0, s_prev))
         {
-            uvec4 prev_surf = (cached_prev_ok && cached_owner == sv.owner)
-                ? cached_prev_surf
-                : lt2_fetch_uint(WF_IMG_DI_SURF_PREV, s_prev);
+            // Subpixel TAA jitter or 1-px camera drift landed on the opposite checkerboard parity.
+            // Check the 4 orthogonal neighbors (all of which have the previous frame's glossy parity)
+            // and pick the closest surface match instead of wiping glossy temporal history.
+            const ivec2 offs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+            bool found_parity = false;
+            float best_d = 1.0e30;
+            bool is_fp_p = lt2_first_person(sv.owner);
+            float exp_p = is_fp_p ? s_depth : length(sv.p - pass.previous[0].xyz);
+            float tol_p = (is_fp_p ? 0.14 : 0.05) * max(exp_p, 0.001);
+            for (int k = 0; k < 4; ++k)
+            {
+                ivec2 cand = s_prev + offs[k];
+                if (!inside(cand, pass.rectangle) || !inside(cand, pass.previous_corners))
+                    continue;
+                uvec4 cs = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, cand);
+                float cd = uintBitsToFloat(cs.y);
+                float dd = abs(cd - exp_p);
+                if (cd > 0.0 && !isnan(cd) && !isinf(cd) &&
+                    cs.z == sv.owner && ((cs.w ^ s_surf.w) & 0x7Fu) == 0u &&
+                    dd <= tol_p && dd < best_d)
+                {
+                    best_d = dd;
+                    s_prev = cand;
+                    prev_surf = cs;
+                    prev_surf_cached = true;
+                    found_parity = true;
+                }
+            }
+            have_s_prev = found_parity;
+        }
+        if (have_s_prev)
+        {
+            if (!prev_surf_cached)
+                prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, s_prev);
             float prev_depth = uintBitsToFloat(prev_surf.y);
             bool is_fp = lt2_first_person(sv.owner);
             float expected = is_fp ? s_depth : length(sv.p - pass.previous[0].xyz);

@@ -309,20 +309,6 @@ void main()
         vec3 spec_rad = vec3(0.0);
         if (sel_W > 0.0 && sel_p_hat > 0.0 && sel_pos.w != 0.0)
         {
-            float spec_rad_cap = center_fp ? 1.8 : 3.0;
-            if (playable && !center_fp)
-            {
-                float diff_ctx = wf_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb, vec3(0.0)));
-                float rough_t = smoothstep(0.10, 0.28, v.roughness);
-                float dark_t = 1.0 - smoothstep(0.05, 0.30, diff_ctx);
-                float conf_t = smoothstep(2.0, 12.0, float(sel_M));
-                float graze_t = (1.0 - smoothstep(0.08, 0.35, max(dot(v.n, v.v), 0.0)));
-                float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
-                float bright_cap = mix(3.0, 2.2, rough_t);
-                float dark_cap = mix(mix(0.85, 0.45, rough_t), mix(1.45, 0.85, rough_t), conf_t);
-                spec_rad_cap = mix(bright_cap, dark_cap, dark_t) * graze_scale;
-            }
-
             bool is_sky = sel_pos.w < 0.0;
             vec3 wi = vec3(0.0);
             vec3 ray_dir = vec3(0.0);
@@ -368,10 +354,14 @@ void main()
                 {
                     float cos_v = max(dot(v.n, wi), 0.0);
                     spec_rad = vec3(sel_L) * pt_specular(vs, wi) * cos_v * sel_W;
-                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
-                        spec_rad = wf_gi_clamp_radiance(spec_rad, spec_rad_cap);
                     hit_dist = disparity_sum > 0.0 ? min(w_sum / disparity_sum, 65000.0)
                         : min(1.0 / wf_reflected_disparity(v.p, sel_pos), 65000.0);
+                }
+                else if (sel_pos.w != 0.0)
+                {
+                    // Even on a blocked reconnection, keep a valid geometric reflection distance so
+                    // DLSS-RR never flickers to HitDistance=0.0 on glossy floors.
+                    hit_dist = min(1.0 / wf_reflected_disparity(v.p, sel_pos), 65000.0);
                 }
                 // A blocked reconnection contributes zero, including a previously visible center path.
             }
@@ -380,8 +370,26 @@ void main()
 #if WF_DIRECTIONAL
         // This component was traced at the center and already divided by
         // the VNDF PDF. A blocked or empty spatial winner cannot erase it.
+        // Include it BEFORE spec_rad_cap so directional spikes cannot bypass firefly suppression.
         spec_rad += wf_unpack_rgb9e5(center_rad.y);
 #endif
+        if (playable && any(greaterThan(spec_rad, vec3(0.0))))
+        {
+            float spec_rad_cap = center_fp ? 1.8 : 3.0;
+            if (!center_fp)
+            {
+                float diff_ctx = wf_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb, vec3(0.0)));
+                float rough_t = smoothstep(0.10, 0.28, v.roughness);
+                float dark_t = 1.0 - smoothstep(0.05, 0.30, diff_ctx);
+                float conf_t = smoothstep(2.0, 12.0, float(sel_M));
+                float graze_t = (1.0 - smoothstep(0.08, 0.35, max(dot(v.n, v.v), 0.0)));
+                float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
+                float bright_cap = mix(3.0, 2.2, rough_t);
+                float dark_cap = mix(mix(0.85, 0.45, rough_t), mix(1.45, 0.85, rough_t), conf_t);
+                spec_rad_cap = mix(bright_cap, dark_cap, dark_t) * graze_scale;
+            }
+            spec_rad = wf_gi_clamp_radiance(spec_rad, spec_rad_cap);
+        }
         WF_RECORD(pixel, 13u, vec4(spec_rad, hit_dist));
         // Defer LT2_IMAGE_FINAL right-half write until after the uniform 3x3 LDS specular firefly check.
         ivec2 spec_px = pixel + ivec2(pass.size.x, 0);

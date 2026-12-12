@@ -76,6 +76,19 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
         vec3 through = wf_changing_visible(v, origin, selected);
         diffuse = wf_di_resolve(diffuse, selected.target, total, through);
         specular = wf_di_resolve(specular, selected.target, total, through);
+        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        {
+            float d_lum = wf_luminance(diffuse);
+            if (d_lum > 8.0)
+                diffuse *= 8.0 / d_lum;
+            if (v.roughness > 0.06)
+            {
+                float s_cap = mix(3.0, 1.5, smoothstep(0.08, 0.30, v.roughness));
+                float s_lum = wf_luminance(specular);
+                if (s_lum > s_cap)
+                    specular *= s_cap / s_lum;
+            }
+        }
     }
     return transient;
 }
@@ -499,7 +512,7 @@ void main()
             bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
             bool first_person = lt2_first_person(v.owner);
             rough_spec_fold = wf_is_rough_spec_fold(v, glossy_surface, pure_mirror, first_person);
-            bool can_spec = restir_spec && glossy_surface && !pure_mirror && !rough_spec_fold && v.roughness >= 0.08;
+            bool can_spec = restir_spec && glossy_surface && !pure_mirror && !rough_spec_fold && v.roughness >= 0.045;
             is_fp_pixel = first_person;
             f16vec3 fresnel_h = wf_to_f16_rad(glossy_surface ? pt_fresnel(v, dot(v.n, v.v)) : vec3(0.0));
             float f = float(max(fresnel_h.r, max(fresnel_h.g, fresnel_h.b)));
@@ -624,7 +637,7 @@ void main()
 
                     vec3 w_clamped = clamp(weight, vec3(0.0), vec3(65504.0));
                     float glossy_cy = max(v.roughness * v.roughness, min(2.0 / max(float(pass.size.y), 1.0), 0.006));
-                    bool first_glossy = glossy && !had_glossy && !(restir_spec && !spec_eligible && glossy_cy >= 0.0064);
+                    bool first_glossy = glossy && !had_glossy && !(restir_spec && !spec_eligible && glossy_cy >= 0.002025);
                     if (glossy)
                         had_glossy = true;
                     bool first_diffuse = !glossy && gi_eligible && !had_diffuse;

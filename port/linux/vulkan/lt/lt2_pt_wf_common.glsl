@@ -1065,7 +1065,9 @@ bool wf_spec_overlap(PtVertex v, vec3 source_n, vec3 source_v, float source_r)
 {
     float r = max(min(v.roughness, source_r), 0.10);
     vec3 shift = reflect(-v.v, v.n) - reflect(-source_v, source_n);
-    return dot(shift, shift) <= 4.0 * r * r * r * r;
+    // Small additive tolerance (~1.4 deg normal shift) absorbs oct8 quantization and 1-px
+    // micro-bump variation on shiny metallic surfaces without allowing lobe cross-bleed.
+    return dot(shift, shift) <= 4.0 * r * r * r * r + 0.0025;
 }
 
 bool wf_surf_two_sided(uvec4 surf)
@@ -1232,7 +1234,7 @@ bool wf_spec_capture(uint flags, float spread)
 {
     uint mask = WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY | WF_RAY_FLAG_DELTA;
     return (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u &&
-        (flags & mask) == (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY) && spread >= 0.0064;
+        (flags & mask) == (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY) && spread >= 0.002025;
 }
 
 // A glossy SHaRC hit completes the position left by trace. Reuse the ray fields
@@ -2686,8 +2688,8 @@ vec3 wf_unified_specular(PtVertex v, vec3 l_dir, uint cls, bool still_lamp, bool
         return vec3(0.0);
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
     {
-        if (cls == WF_DI_CLASS_STATIC && !still_lamp)
-            v.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.16);
+        if (cls == WF_DI_CLASS_STATIC)
+            v.roughness = max(v.roughness, still_lamp ? 0.10 : (lt2_first_person(v.owner) ? 0.12 : 0.16));
         else if (cls == WF_DI_CLASS_CHANGING)
             v.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.18);
     }
