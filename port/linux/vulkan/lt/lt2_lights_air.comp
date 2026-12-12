@@ -66,7 +66,8 @@ layout(local_size_x = 64) in;
 #define AIR_FRESH_PAN 0.35
 // (the marking kernel's list, lane D's buffer)
 #define AIR_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS].words
-#define AIR_LIST (4u + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
+#define AIR_LIST (6u + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
+#define AIR_CAPACITY uint(AIR_WIDTH * AIR_HEIGHT * AIR_DEPTH)
 
 float air_distance(float s, float near, float log2_step)
 {
@@ -405,7 +406,16 @@ void main()
     uint index = gl_GlobalInvocationID.x;
     if (index >= AIR_WORDS[3])
         return;
-    uint cell = AIR_WORDS[AIR_LIST + index];
+    uint cell;
+    if ((own.air.y & 16u) != 0u)
+    {
+        uint active_n = AIR_WORDS[4];
+        cell = index < active_n
+            ? AIR_WORDS[AIR_LIST + index]
+            : AIR_WORDS[AIR_LIST + AIR_CAPACITY - 1u - (index - active_n)];
+    }
+    else
+        cell = AIR_WORDS[AIR_LIST + index];
     ivec2 texel = ivec2(int(cell & 0xFFu), int(cell >> 8));
     float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
     float log2_step = log2(far / near) / float(AIR_DEPTH);

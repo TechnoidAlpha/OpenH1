@@ -32,8 +32,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define AIR_ROWS (AIR_HEIGHT * AIR_DEPTH + 1)
 #define AIR_IMAGE (LT2_IMAGE_OWN_LIGHTS + 1)
 #define AIR_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS].words
-#define AIR_MASKS 4u
+#define AIR_MASKS 6u
 #define AIR_LIST (AIR_MASKS + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
+#define AIR_CAPACITY uint(AIR_WIDTH * AIR_HEIGHT * AIR_DEPTH)
 // the surfaces' samples across a column's neighbourhood (each way)
 #define AIR_SAMPLES 9
 
@@ -153,6 +154,55 @@ void main()
     uint count = marked_high >= 0 ? uint(marked_high + 1) : 0u;
     if (count == 0u)
         return;
+    uint col_x = uint(column.x);
+    uint col_y = uint(column.y);
+    if (own.mode.z > 0.5)
+    {
+        // Warp-coherent active/carry partitioning: active froxels (air_phase4 == 0) pack forward from
+        // AIR_LIST + 0 while carry-forward froxels pack backward from AIR_LIST + AIR_CAPACITY - 1 so
+        // 32-thread warps in lt2_lights_air.comp are 100% active ray-traced or 100% fast carry-forward.
+        uint phase = uint(own.mode.z + 0.5) - 1u;
+        uint s0 = (col_x + col_y * 2u + phase) & 3u;
+        uint active_count = count > s0 ? (((count - 1u - s0) >> 2u) + 1u) : 0u;
+        uint carry_count = count - active_count;
+#if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_arithmetic) && defined(GL_KHR_shader_subgroup_ballot)
+        uint sg_total = subgroupAdd(count);
+        uint sg_act_total = subgroupAdd(active_count);
+        uint sg_act_off = subgroupExclusiveAdd(active_count);
+        uint sg_car_total = subgroupAdd(carry_count);
+        uint sg_car_off = subgroupExclusiveAdd(carry_count);
+        uint sg_act_base = 0u, sg_car_base = 0u;
+        if (subgroupElect())
+        {
+            if (sg_total > 0u)
+            {
+                uint tot_base = atomicAdd(AIR_WORDS[3], sg_total);
+                atomicMax(AIR_WORDS[0], (tot_base + sg_total + 63u) / 64u);
+            }
+            if (sg_act_total > 0u)
+                sg_act_base = atomicAdd(AIR_WORDS[4], sg_act_total);
+            if (sg_car_total > 0u)
+                sg_car_base = atomicAdd(AIR_WORDS[5], sg_car_total);
+        }
+        uint act_first = subgroupBroadcastFirst(sg_act_base) + sg_act_off;
+        uint car_first = subgroupBroadcastFirst(sg_car_base) + sg_car_off;
+#else
+        uint tot_base = atomicAdd(AIR_WORDS[3], count);
+        atomicMax(AIR_WORDS[0], (tot_base + count + 63u) / 64u);
+        uint act_first = active_count > 0u ? atomicAdd(AIR_WORDS[4], active_count) : 0u;
+        uint car_first = carry_count > 0u ? atomicAdd(AIR_WORDS[5], carry_count) : 0u;
+#endif
+        uint ai = 0u, ci = 0u;
+        for (uint s = 0u; s < count; s++)
+        {
+            uint entry = col_x | ((s * uint(AIR_HEIGHT) + col_y) << 8);
+            if (((s - s0) & 3u) == 0u)
+                AIR_WORDS[AIR_LIST + act_first + (ai++)] = entry;
+            else
+                AIR_WORDS[AIR_LIST + AIR_CAPACITY - 1u - (car_first + (ci++))] = entry;
+        }
+        return;
+    }
 #if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_arithmetic) && defined(GL_KHR_shader_subgroup_ballot)
     uint sg_total = subgroupAdd(count);
     uint sg_off = subgroupExclusiveAdd(count);
@@ -167,8 +217,6 @@ void main()
     uint first = atomicAdd(AIR_WORDS[3], count);
     atomicMax(AIR_WORDS[0], (first + count + 63u) / 64u);
 #endif
-    uint col_x = uint(column.x);
-    uint col_y = uint(column.y);
     for (uint s = 0u; s < count; s++)
         AIR_WORDS[AIR_LIST + first + s] = col_x | ((s * uint(AIR_HEIGHT) + col_y) << 8);
 }

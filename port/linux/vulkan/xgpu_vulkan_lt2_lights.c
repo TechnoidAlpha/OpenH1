@@ -132,7 +132,7 @@ the list of cells) */
 #define LT2_AIR_KERNEL "lt2_lights_air.comp"
 #define LT2_AIR_MARK_KERNEL "lt2_lights_air_mark.comp"
 #define LT2_AIR_BUFFER_BYTES \
-	(4u * (4u + 2u * XGPU_LT_GRID_WIDTH * XGPU_LT_GRID_HEIGHT + XGPU_LT_GRID_WIDTH * XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH))
+	(4u * (6u + 2u * XGPU_LT_GRID_WIDTH * XGPU_LT_GRID_HEIGHT + XGPU_LT_GRID_WIDTH * XGPU_LT_GRID_HEIGHT * XGPU_LT_GRID_DEPTH))
 struct lt2_air_own
 {
 	uint32_t tiles[4], lists[4];
@@ -1466,7 +1466,15 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 		}
 	}
 	if (lt2d.air_temporal && lt2d.air_sun[0] && lt2d.air_sun[1] && lt2d.air_hist[0] && lt2d.air_hist[1])
+	{
+		const char *part_env = getenv("HALO_LT2_AIR_PARTITION");
 		own->air[1] |= 4u;
+		if (!(part_env && !strcmp(part_env, "0")))
+		{
+			own->air[1] |= 16u;
+			mark->mode[2] = (float)((own->air[0] & 3u) + 1u);
+		}
+	}
 	xgpu_vulkan_lt2_sky_tag_mean(own->sky);
 	*wcount = (own->air[1] & 4u) ? 3 : 2;
 	if (out_parity)
@@ -1502,8 +1510,8 @@ static void lt2d_air_dispatch_inline(struct xgpu_vulkan_lt2_frame *frame, const 
 {
 	int written[3];
 
-	/* (the list's count and the lit kernel's dispatch: 0, 1, 1) */
-	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_LIGHTS, 0, 16, 0);
+	/* (the list's count and the lit kernel's dispatch: 0, 1, 1, 0, 0, 0) */
+	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_LIGHTS, 0, 24, 0);
 	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_LIGHTS, 4, 8, 1);
 	written[0] = LT2_AIR_IMAGE;
 	written[1] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_LIGHTS);

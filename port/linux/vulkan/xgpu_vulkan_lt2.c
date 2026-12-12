@@ -2474,10 +2474,10 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 1, &barrier, 0, NULL, 0, NULL);
-	/* Disjoint fills for {0, 1, 1, 0} dispatch/count header (zero WAW overlap). */
+	/* Disjoint fills for {0, 1, 1, 0, 0, 0} dispatch/count header (zero WAW overlap). */
 	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 0, 4, 0);
 	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 4, 8, 1);
-	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 12, 4, 0);
+	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 12, 12, 0);
 	/* TRANSFER_WRITE -> COMPUTE_SHADER read/write */
 	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
