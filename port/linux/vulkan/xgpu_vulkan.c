@@ -16824,7 +16824,10 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		device.micromap_levels = micromap_properties.maxOpacity4StateSubdivisionLevel;
 		device.timestamp_period = vk.capabilities.gpu_timestamps ? vk.properties.limits.timestampPeriod : 0.0f;
 #ifdef VK_KHR_ray_tracing_pipeline
-		device.stages = vk.capabilities.ray_tracing_ser ? VK_SHADER_STAGE_RAYGEN_BIT_KHR : 0;
+		device.stages = vk.capabilities.ray_tracing_ser
+			? (VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
+				VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR)
+			: 0;
 #endif
 		vk.capabilities.ray_queries = xgpu_vulkan_rt_create(&device);
 		/* (the render geometry's budget by the GPU's class: a discrete

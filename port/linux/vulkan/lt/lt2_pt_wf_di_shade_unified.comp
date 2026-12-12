@@ -177,10 +177,15 @@ void main()
         if (!present)
         {
             saw_sky = true;
-            ivec2 offset = ivec2(pass.size.x, 0);
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset,
-                vec4(0.0, 0.0, 0.0, (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 0.0 : 1.0));
+            if ((own.seed.w & WF_FLAG_PRIM_RAD) != 0u)
+                imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], pixel, uvec4(0u));
+            else
+            {
+                ivec2 offset = ivec2(pass.size.x, 0);
+                imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
+                imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset,
+                    vec4(0.0, 0.0, 0.0, (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 0.0 : 1.0));
+            }
         }
         else
         {
@@ -235,7 +240,9 @@ void main()
                     W_final = valid0 ? W0 : 0.0;
 
 #if WF_DI_SPATIAL_TAPS == 1
-                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && (!valid0 || target0 > 0.0))
+                    bool di_rr = (own.seed.w & WF_FLAG_RR) != 0u;
+                    bool di_want_spatial = !di_rr || (M0 < 4u) || !valid0;
+                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial && (!valid0 || target0 > 0.0))
                     {
                         float depth0 = uintBitsToFloat(surf0.y);
                         float angle = wf_random(h) * (2.0 * LT2_BAKE_PI) + (wf_random(h) - 0.5) * 0.7;
@@ -641,13 +648,23 @@ void main()
                 WF_RECORD(pixel, 16u, vec4(changing_sum, changing_luma, chg_range.y));
 #endif
                 bool rr = (own.seed.w & WF_FLAG_RR) != 0u;
-                bool weapon_history = !rr && lt2_first_person(v.owner) && (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-                float d_alpha = weapon_history ? pt_change_pack(weapon_light) : 0.0;
-                float s_alpha = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? v.roughness : 1.0;
+                bool prim_rad = (own.seed.w & WF_FLAG_PRIM_RAD) != 0u;
+                if (prim_rad)
+                {
+                    imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], pixel,
+                        uvec4(wf_pack_rgb9e5(max(diffuse, vec3(0.0))),
+                              wf_pack_rgb9e5(max(specular, vec3(0.0))), 0u, 0u));
+                }
+                else
+                {
+                    bool weapon_history = !rr && lt2_first_person(v.owner) && (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+                    float d_alpha = weapon_history ? pt_change_pack(weapon_light) : 0.0;
+                    float s_alpha = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? v.roughness : 1.0;
 
-                ivec2 offset = ivec2(pass.size.x, 0);
-                imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
-                imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), s_alpha));
+                    ivec2 offset = ivec2(pass.size.x, 0);
+                    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
+                    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), s_alpha));
+                }
             }
 
             // Phase 3: Fused bounce ray generation using PtVertex v and origin already in registers.

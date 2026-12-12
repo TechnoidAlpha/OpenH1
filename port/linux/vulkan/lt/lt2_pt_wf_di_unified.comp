@@ -39,6 +39,7 @@ void main()
         if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
         {
             imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
+            imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, uvec4(0u));
             imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
             if (rr_guides)
             {
@@ -50,9 +51,10 @@ void main()
         }
         surf = wf_surf_pack(words, guide, v);
         guide_w = guide.w;
+        imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
+        imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
     }
 
-    imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
     // RIS, DLSS-RR guides, and final shading must all see the exact same quantized roughness.
     v.roughness = wf_surf_roughness(surf);
 

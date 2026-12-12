@@ -33,6 +33,7 @@
 #define WF_FLAG_COMPOSE_OUT      32768u
 #define WF_FLAG_COMPOSE_CLEAR    65536u
 #define WF_FLAG_COMPOSE_AIR      131072u
+#define WF_FLAG_PRIM_RAD         262144u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
@@ -46,6 +47,8 @@
 #define WF_IMG_DI_RES_CURR       (LT2_IMAGE_OWN_DIRECT + 1)
 #define WF_IMG_DI_SURF_PREV      (LT2_IMAGE_OWN_DIRECT + 2)
 #define WF_IMG_DI_SURF_CURR      (LT2_IMAGE_OWN_DIRECT + 3)
+#define WF_IMG_PT_MAT            (LT2_IMAGE_OWN_DIRECT + 4)
+#define WF_IMG_PRIM_RAD          (LT2_IMAGE_OWN_DIRECT + 5)
 #define WF_IMG_GI_RES_POS_PREV   (LT2_IMAGE_OWN_MOVERS + 2)
 #define WF_IMG_GI_RES_RAD_PREV   (LT2_IMAGE_OWN_MOVERS + 3)
 #define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)
@@ -1106,67 +1109,60 @@ bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough
     return dot(nb0, nb1) >= (rough0 < 0.35 ? 0.90 : 0.82);
 }
 
+uint wf_pack_u10_rgb(vec3 c)
+{
+    uvec3 q = uvec3(clamp(round(sqrt(clamp(c, 0.0, 1.0)) * 1023.0), 0.0, 1023.0));
+    return q.r | (q.g << 10u) | (q.b << 20u);
+}
+
+vec3 wf_unpack_u10_rgb(uint p)
+{
+    vec3 s = vec3(uvec3(p, p >> 10u, p >> 20u) & 1023u) * (1.0 / 1023.0);
+    return s * s;
+}
+
+uvec4 wf_pt_mat_pack(PtVertex v, uvec4 words, uvec4 guide)
+{
+    uint nx = packSnorm2x16(wf_oct_encode(v.n));
+    uint f0_w = wf_pack_u10_rgb(v.f0) | (v.foliage ? (1u << 30u) : 0u) | (1u << 31u);
+    uint f90_w = wf_pack_u10_rgb(v.f90) | ((words.y & LT2_INPUT_CARDS) != 0u ? (1u << 30u) : 0u);
+    return uvec4(nx, f0_w, f90_w, guide.w);
+}
+
 #ifdef LT2_MATERIAL_GLSL
-// Decode primary camera surface vertex using WF_IMG_DI_SURF_CURR written by lt2_pt_wf_di.comp,
-// skipping the redundant 4-tap neighbor INPUTS/GUIDES Toksvig AA fetches.
+// Decode primary camera surface vertex directly from the PT-native G-buffer
+// (WF_IMG_DI_SURF_CURR + WF_IMG_PT_MAT = 32 B/px): zero INPUTS/GUIDES/SPECULAR_ALBEDO
+// fetches, zero table.words material lookups, zero vis/weather recomputation.
 bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide, out uvec4 surf)
 {
     surf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
-    words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-    guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
-    bool present = (words.y & LT2_INPUT_PRESENT) != 0u &&
-        all(greaterThanEqual(pixel, pass.corners.xy)) &&
-        all(lessThan(pixel, pass.corners.zw));
-    if (!present)
+    uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
+    if ((mat.y & (1u << 31u)) == 0u)
+    {
+        words = uvec4(0u);
+        guide = uvec4(0u);
         return false;
-    v.face = lt2_unfold(unpackSnorm2x16(words.x));
-    v.n = lt2_unfold(unpackSnorm2x16(guide.x));
-    if (dot(v.n, v.n) < 0.5 || dot(v.n, v.face) < 0.0)
-        v.n = v.face;
-    v.owner = words.w;
-    float depth = uintBitsToFloat(words.z);
+    }
+    bool two_sided = (mat.z & (1u << 30u)) != 0u;
+    words = uvec4(surf.x, LT2_INPUT_PRESENT | (two_sided ? LT2_INPUT_CARDS : 0u), surf.y, surf.z);
+    guide = uvec4(mat.x, 0u, 0u, mat.w);
+    v.owner = surf.z;
+    float depth = uintBitsToFloat(surf.y);
     v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
     v.v = normalize(pass.camera[0].xyz - v.p);
-    bool two_sided = (words.y & LT2_INPUT_CARDS) != 0u;
+    v.face = lt2_unfold(unpackSnorm2x16(surf.x));
     float fv = dot(v.face, v.v);
     if (fv < 0.0)
         v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
-    float nv = dot(v.n, v.v);
-    if (nv <= 0.0)
-        v.n = normalize(v.n + v.v * (0.02 - nv));
-    if (dot(v.n, v.face) <= 0.0)
-        v.n = v.face;
-    uint key = guide.z & 0x3fffu;
-    bool has_key = (guide.z & 0x8000u) != 0u && key != 0u;
-    uint material;
-    if (!has_key)
-    {
-        Lt2Vis vis = lt2_vis_read(pixel);
-        v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
-        v.triangle = vis.kind == LT2_VIS_KIND_STRUCTURE ? vis.triangle : LT2_BAKE_NO_TRIANGLE;
-        material = lt2_surface_material(guide.z, vis);
-    }
-    else
-    {
-        v.instance = 0xffffffffu;
-        v.triangle = LT2_BAKE_NO_TRIANGLE;
-        material = key - 1u;
-    }
-    vec4 spec_tex = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel);
-    lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
-    float cached_rough = wf_surf_roughness(surf);
-    v.roughness = cached_rough;
-    pt_cube_tint(material, v.f0, v.f90);
-    if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
-    {
-        float dummy_r = cached_rough;
-        lt2_weather_apply_surface(v.p, v.face, v.owner, v.n, dummy_r, v.f0, v.f90);
-        if (dot(v.n, v.v) <= 0.0)
-            v.n = v.face;
-    }
+    v.n = lt2_unfold(unpackSnorm2x16(mat.x));
+    v.f0 = wf_unpack_u10_rgb(mat.y);
+    v.f90 = wf_unpack_u10_rgb(mat.z);
+    v.roughness = wf_surf_roughness(surf);
+    v.instance = 0xffffffffu;
+    v.triangle = LT2_BAKE_NO_TRIANGLE;
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
-    v.foliage = wf_is_foliage_material(material);
+    v.foliage = (mat.y & (1u << 30u)) != 0u;
     return true;
 }
 #endif

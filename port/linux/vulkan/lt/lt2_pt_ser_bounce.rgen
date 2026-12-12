@@ -1,55 +1,61 @@
-// Wavefront PT Hardware SER Bounce Stage (VK_KHR_ray_tracing_pipeline + VK_NV_ray_tracing_invocation_reorder):
-// Replaces sort_prefix + sort_scatter + trace + shade_bsp + shade_model (5 dispatches, 4 barriers,
-// and intermediate ray_order / hits / model_meta VRAM buffers) with ONE single RayGen pass:
-//   1. Traces the compacted bounce ray via inline rayQueryEXT (100% identical alpha-cutout / glass /
-//      first-person traversal as lt2_pt_wf_trace.comp).
-//   2. Resolves sky misses, BSP backfaces, and warm SHaRC hits immediately.
-//   3. Calls NVIDIA Ada/Blackwell hardware reorderThreadNV(coherenceHint, 6u) to pack finished
-//      threads into exit warps (hint=0), live BSP hits by material ID (1..31), and live Model hits
-//      by material ID (32..63) directly in hardware registers.
-//   4. Shades live BSP / Model hits in coherent warps and writes WF_BUF_RESULTS + ReSTIR init + SHaRC.
+// True Multi-Stage NVIDIA Hardware SER RayGen Stage (Ada / Blackwell):
+// Ultra-low VGPR RayGen (ZERO material_environment, ZERO material_model, ZERO secondary lighting):
+//   1. Traces bounce ray via hardware hitObjectTraceRayNV (+ lt2_pt_ser_anyhit.rahit ONLY on
+//      Geometry 1 non-opaque alpha-cutout / glass triangles).
+//   2. Resolves sky misses, BSP backfaces, and warm SHaRC hits immediately, recording empty hitObjects.
+//   3. Calls reorderThreadNV(hObj, ser_hint, 6u) so Ada/Blackwell SER hardware sorts threads by BOTH
+//      hit-group target (empty exit / bsp.rchit / model.rchit) AND mat_id (0..63).
+//   4. Calls hitObjectExecuteShaderNV(hObj, 0) to invoke independent-VGPR bsp.rchit / model.rchit.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_tracing : require
 #extension GL_NV_shader_invocation_reorder : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
-#extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define LT2_RAYGEN 1
-#define WF_HAVE_SUBGROUP_SHARC 1
 #define WF_HAVE_FP16 1
-#define MATERIAL_PT true
-#define MATERIAL_SECONDARY_FAST
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
 #include "lt2_material.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_sky_tag.glsl"
 #include "sky.glsl"
-#include "lt2_pt_secondary.glsl"
+#include "hit_skinned.glsl"
 #include "lt2_pt_sharc.glsl"
 #define WF_NEED_RAY_OPS
-#define WF_NEED_LAMPS
-#define WF_NEED_LIGHTS_DIRECT
-#define WF_USE_PT_SECONDARY
 #define WF_USE_SHARC
-#define WF_NEED_SECONDARY_SHADE
-#define WF_SECONDARY_FAST_LAMP
 #include "lt2_pt_wf_common.glsl"
 
-vec3 unfold(vec2 e)
+// Minimal helpers needed by lt2_glow_draw.glsl (avoids pulling material.glsl into RayGen).
+#define EVAL_CLASS_ENVIRONMENT 1u
+#define EVAL_CLASS_MODEL 2u
+#define EVAL_SELF_ILLUMINATION (1u << 12)
+#define EVAL_REFLECTION (1u << 19)
+#define EVAL_DYNAMIC_MIRROR (1u << 21)
+
+vec4 eval_color(uint word)
 {
-    return lt2_unfold(e);
+    return unpackUnorm4x8(word).zyxw;
 }
 
-void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
+vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
 {
-    wf_cone_footprint(d, wide, e1, e2, uv, dx, dy);
+    slot = min(slot, HIT_TEXTURES - 1u);
+    if (!point)
+        return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx, dy);
+    vec2 size = vec2(textureSize(hit_textures[nonuniformEXT(slot)], 0));
+    float rho = max(length(dx * size), length(dy * size));
+    int levels = textureQueryLevels(hit_textures[nonuniformEXT(slot)]);
+    int level = clamp(int(floor(log2(max(rho, 1.0e-8)) + 0.5)), 0, levels - 1);
+    ivec2 at = ivec2(floor(fract(st) * vec2(textureSize(hit_textures[nonuniformEXT(slot)], level))));
+    return texelFetch(hit_textures[nonuniformEXT(slot)], at, level);
 }
 
-#include "material.glsl"
 #include "lt2_glow_draw.glsl"
+#include "lt2_pt_ser_payload.glsl"
+
+layout(location = 0) rayPayloadEXT SerPayload payload;
 
 uint wf_glow_draw(uint instance, uint material)
 {
@@ -183,34 +189,14 @@ void main()
     ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
     wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
 
-    float nearest_glass = uintBitsToFloat(0x7f800000u);
-    float hit_t = LT2_BAKE_REACH;
-    uint h_primitive = 0u, h_bsp_prim = 0u, h_sbt = 0u, h_instance = 0u, h_custom = 0u, h_geom = 0u;
-    vec2 h_bary = vec2(0.0);
-    mat4x3 h_to_world = mat4x3(1.0);
+    payload.nearest_glass = uintBitsToFloat(0x7f800000u);
 
-    rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, wf_ray_mask, origin, 0.0, dir, LT2_BAKE_REACH))
-    {
-        uint glass;
-        if (wf_blocks(q, dir, glass))
-            rayQueryConfirmIntersectionEXT(q);
-        else if (glass != 0u)
-            nearest_glass = min(nearest_glass, rayQueryGetIntersectionTEXT(q, false));
-    }
+    hitObjectNV hObj;
+    hitObjectTraceRayNV(hObj, scene, 0u, wf_ray_mask, 0u, 0u, 0u, origin, 0.0, dir, LT2_BAKE_REACH, 0);
 
-    bool hit = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
-    if (hit)
-    {
-        hit_t = rayQueryGetIntersectionTEXT(q, true);
-        h_primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
-        h_sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
-        h_instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
-        h_custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-        h_geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, true));
-        h_bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
-        h_to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
-    }
+    bool hit = !hitObjectIsMissNV(hObj);
+    float hit_t = hit ? hitObjectGetRayTMaxNV(hObj) : LT2_BAKE_REACH;
+    float nearest_glass = payload.nearest_glass;
 
     vec3 h_through = vec3(1.0);
     if (nearest_glass <= hit_t)
@@ -224,9 +210,7 @@ void main()
     float dist_clamped = first_glossy ? (hit ? clamp(hit_t, 0.0, 65000.0) : 65000.0) : 0.0;
 
     bool hit_sky = !hit;
-    bool needs_shade = false;
-    bool is_bsp = false;
-    uint mat_id = 0u;
+    uint ser_hint = 0u;
 
     if (hit_sky)
     {
@@ -248,16 +232,24 @@ void main()
             rgb += weight_f * h_through * sky_col;
             wf_result_write(ray_idx, rgb, specular_path, dist_clamped);
         }
+        hitObjectRecordEmptyNV(hObj);
     }
     else
     {
+        uint h_sbt = hitObjectGetShaderBindingTableRecordIndexNV(hObj);
+        uint h_instance = uint(hitObjectGetInstanceIdNV(hObj));
+        uint h_custom = uint(hitObjectGetInstanceCustomIndexNV(hObj));
+        uint h_primitive = uint(hitObjectGetPrimitiveIndexNV(hObj));
+        uint h_geom = uint(hitObjectGetGeometryIndexNV(hObj));
+        mat4x3 h_to_world = hitObjectGetObjectToWorldNV(hObj);
+
         uint mesh = h_sbt & (HIT_MESHES - 1u);
         bool is_identity =
             all(equal(h_to_world[0], vec3(1.0, 0.0, 0.0))) &&
             all(equal(h_to_world[1], vec3(0.0, 1.0, 0.0))) &&
             all(equal(h_to_world[2], vec3(0.0, 0.0, 1.0))) &&
             all(equal(h_to_world[3], vec3(0.0, 0.0, 0.0)));
-        is_bsp = mesh == table.words[LT2_BAKE_HEADER + 1u] && is_identity && h_custom == 0u;
+        bool is_bsp = mesh == table.words[LT2_BAKE_HEADER + 1u] && is_identity && h_custom == 0u;
 
         uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
             min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
@@ -275,12 +267,12 @@ void main()
             cone.y >= 0.02 && (own.seed.w & WF_FLAG_SHARC) != 0u;
         uint record = mesh << 2;
         uint attributes = table.words[record + 1u];
+        uint mat_id = 0u;
         bool have_mat_id = false;
+        uint prim = h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u);
+
         if ((is_bsp || try_sharc || try_glossy_sharc) && attributes != 0u)
         {
-            uint prim = h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u);
-            if (is_bsp)
-                h_bsp_prim = prim;
             uint corners = table.words[record] + prim * 3u;
             uint triangles = (attributes - table.words[record]) / 3u;
             uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
@@ -381,242 +373,31 @@ void main()
         }
 
         wf_result_write(ray_idx, rgb, specular_path, dist_clamped);
-        if (!cached_hit && !bsp_backface && attributes != 0u)
+        if (cached_hit || bsp_backface || attributes == 0u)
+        {
+            hitObjectRecordEmptyNV(hObj);
+        }
+        else
         {
             if (!have_mat_id)
             {
-                uint mat_prim = is_bsp ? h_bsp_prim : (h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u));
-                uint mat_word = table.words[table.words[record + 2u] + (mat_prim >> 1u)];
-                mat_id = (mat_word >> ((mat_prim & 1u) << 4u)) & 0xFFFFu;
+                uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
+                mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
             }
-            needs_shade = true;
+            ser_hint = mat_id & 63u;
+            payload.ray_idx = ray_idx;
+            payload.packed_flags = packed_flags;
+            payload.seed_h = seed_h;
+            payload.wt_th = ser_pack_wt_th(weight_f, h_through);
+            payload.cone_x = cone.x;
+            payload.cone_y = cone.y;
         }
     }
 
     if (any(notEqual(subgroupBallot(hit_sky), uvec4(0u))) && subgroupElect())
         lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
 
-    // Pack FP16 throughput before hardware thread reorder to minimize live VGPRs across SER.
-    f16vec3 through_h = wf_to_f16_rad(h_through);
-    f16vec3 weight_h = wf_to_f16_rad(weight_f);
-
-    // Hardware Shader Execution Reordering (Ada / Blackwell):
-    //   hint 0      = already finished (sky / SHaRC hit / backface) -> retire in pure exit warps
-    //   hint 1..31  = live BSP shading grouped by material ID (coherent environment textures)
-    //   hint 32..63 = live Model shading grouped by material ID (coherent model textures/skinning)
-    uint ser_hint = !needs_shade ? 0u : (is_bsp ? (1u + (mat_id % 31u)) : (32u + (mat_id & 31u)));
-    reorderThreadNV(ser_hint, 6u);
-
-    if (!needs_shade)
-        return;
-
-    uint h = seed_h;
-
-    if (is_bsp)
-    {
-        uint mesh = table.words[LT2_BAKE_HEADER + 1u] & (HIT_MESHES - 1u);
-        uint record = mesh << 2, attributes = table.words[record + 1u];
-        if (attributes == 0u)
-            return;
-        uint prim = h_bsp_prim;
-        uint corners = table.words[record] + prim * 3u;
-        uint material_word = table.words[table.words[record + 2u] + (prim >> 1)];
-        uint material = (material_word >> ((prim & 1u) << 4)) & 0xFFFFu;
-        uint triangles = (attributes - table.words[record]) / 3u;
-        uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
-
-        vec2 uv[3];
-        vec3 position[3];
-        f16vec3 normal[3], tangent[3];
-        float flip = 1.0;
-        for (int corner = 0; corner < 3; corner++)
-        {
-            uint index = table.words[corners + uint(corner)];
-            uint first = attributes + index * 6u;
-            uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-            normal[corner] = wf_to_f16_nrm(lt2_unfold(unpackSnorm2x16(table.words[first + 2u])));
-            if (specular_path)
-            {
-                tangent[corner] = wf_to_f16_nrm(lt2_unfold(unpackSnorm2x16(table.words[first + 3u])));
-                if ((table.words[first + 5u] & 1u) != 0u)
-                    flip = -1.0;
-            }
-            uint where = positions + index * 3u;
-            position[corner] = uintBitsToFloat(uvec3(table.words[where], table.words[where + 1u], table.words[where + 2u]));
-        }
-
-        vec3 bw = vec3(1.0 - h_bary.x - h_bary.y, h_bary);
-        f16vec3 bw16 = f16vec3(bw);
-        vec2 st = bw.x * uv[0] + bw.y * uv[1] + bw.z * uv[2];
-        vec3 nn = normalize(vec3(bw16.x * normal[0] + bw16.y * normal[1] + bw16.z * normal[2]));
-        mat3 tbn;
-        if (specular_path)
-        {
-            vec3 tt = vec3(bw16.x * tangent[0] + bw16.y * tangent[1] + bw16.z * tangent[2]);
-            tt = normalize(tt - nn * dot(nn, tt));
-            tbn = mat3(tt, cross(nn, tt) * flip, nn);
-        }
-        else
-            tbn = mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), nn);
-
-        vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
-        flat_n = dot(flat_n, flat_n) > 0.0 ? normalize(flat_n) : tbn[2];
-        flat_n = dot(flat_n, tbn[2]) < 0.0 ? -flat_n : flat_n;
-        if (dot(flat_n, dir) > 0.0)
-            return;
-
-        vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
-        float wide = cone.x + cone.y * hit_t;
-        bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.25);
-        vec2 dx, dy;
-        wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
-        material_secondary_diffuse = !specular_path;
-        Material m = material_environment(material, st, dx, dy, tbn, dir, pass.owners.y);
-        if (!m.known)
-            return;
-        vec3 bumped = m.normal * (dot(m.normal, flat_n) < 0.0 ? -1.0 : 1.0);
-        if (dot(bumped, bumped) > 0.5)
-            n = normalize(bumped);
-
-        PtVertex v;
-        v.p = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
-        v.face = flat_n;
-        v.v = -dir;
-        v.n = dot(n, v.v) <= 0.0 ? v.face : n;
-        v.diffuse = max(m.diffuse, vec3(0.0));
-        v.owner = 0u;
-        v.instance = h_instance;
-        v.cone = vec2(wide, 0.0);
-        v.triangle = prim;
-        lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask,
-            m.environment_mask.r < 0.0 ? m.mask : -1.0, v.f0, v.f90);
-        v.roughness = pt_roughness(material, m.roughness, false);
-        if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
-        {
-            lt2_weather_apply_surface(v.p, v.face, v.owner, v.n, v.roughness, v.f0, v.f90);
-            if (dot(v.n, v.v) <= 0.0)
-                v.n = v.face;
-        }
-        v.foliage = false;
-
-        if (!sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
-            (own.seed.w & WF_FLAG_SHARC) != 0u)
-        {
-            float cell_sz = sharc_cell_size(v.p, pass.camera[0].xyz);
-            if (hit_t > cell_sz && wide >= cell_sz)
-            {
-                vec3 qp = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
-                vec3 cached_rad;
-                if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
-                {
-                    if (spec_capture)
-                        wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), vec3(through_h) * cached_rad, v.face);
-                    else
-                        wf_result_add(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad);
-                    return;
-                }
-            }
-        }
-        if ((own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
-            pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, ray_idx, 0x564f5445u)).yz;
-        wf_shade_secondary_vertex(v, m.emission, vec3(weight_h), vec3(through_h),
-            ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t);
-    }
-    else
-    {
-        Committed c;
-        c.t = hit_t;
-        c.custom = int(h_custom);
-        c.geometry = int(h_geom);
-        c.sbt = h_sbt;
-        c.primitive = h_primitive;
-        c.instance = h_instance;
-        c.barycentrics = h_bary;
-        c.to_world = wf_instance_to_world(h_instance);
-
-        uint material;
-        vec2 st, uv[3];
-        vec3 position[3];
-        mat3 tbn;
-        if (!hit_surface(c, material, st, uv, position, tbn))
-            return;
-
-        vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
-        flat_n = dot(flat_n, flat_n) > 0.0 ? normalize(flat_n) : tbn[2];
-        flat_n = dot(flat_n, tbn[2]) < 0.0 ? -flat_n : flat_n;
-        uint mesh = c.sbt & (HIT_MESHES - 1u);
-        bool structure = mesh == table.words[LT2_BAKE_HEADER + 1u];
-        if (dot(flat_n, dir) > 0.0)
-        {
-            if (structure)
-                return;
-            flat_n = -flat_n;
-        }
-
-        vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
-        float wide = cone.x + cone.y * hit_t;
-        vec3 bw = vec3(1.0 - h_bary.x - h_bary.y, h_bary);
-        uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
-            min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
-        bool is_still_scenery = (table.words[inst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
-            table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
-        bool sharc_eligible = is_still_scenery && (!specular_path || (!delta && cone.y >= 0.25));
-
-        vec2 dx, dy;
-        wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
-
-        material_secondary_diffuse = !specular_path;
-        Material m;
-        if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
-        {
-            vec3 si, cc;
-            instance_colours(pass.owners.z, h_instance, material, si, cc);
-            m = material_model(material, st, dx, dy, tbn, dir, si, cc);
-        }
-        else
-            m = material_environment(material, st, dx, dy, tbn, dir, pass.owners.y);
-        if (!m.known)
-            return;
-        vec3 bumped = m.normal * (dot(m.normal, flat_n) < 0.0 ? -1.0 : 1.0);
-        if (dot(bumped, bumped) > 0.5)
-            n = normalize(bumped);
-
-        PtVertex v;
-        v.p = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
-        v.face = flat_n;
-        v.v = -dir;
-        v.n = dot(n, v.v) <= 0.0 ? v.face : n;
-        v.diffuse = max(m.diffuse, vec3(0.0));
-        v.owner = uint(c.custom);
-        v.instance = h_instance;
-        v.cone = vec2(wide, 0.0);
-        v.triangle = structure ? (c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u)) :
-            LT2_BAKE_NO_TRIANGLE;
-        lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask,
-            m.environment_mask.r < 0.0 ? m.mask : -1.0, v.f0, v.f90);
-        pt_cube_tint(material, v.f0, v.f90);
-        v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
-        v.foliage = wf_is_foliage_material(material);
-
-        if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
-            (own.seed.w & WF_FLAG_SHARC) != 0u)
-        {
-            float cell_sz = sharc_cell_size(v.p, pass.camera[0].xyz);
-            if (hit_t > cell_sz && wide >= cell_sz)
-            {
-                vec3 qp = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
-                vec3 cached_rad;
-                if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
-                {
-                    if (spec_capture)
-                        wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), vec3(through_h) * cached_rad, v.face);
-                    else
-                        wf_result_add(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad);
-                    return;
-                }
-            }
-        }
-        wf_shade_secondary_vertex(v, m.emission, vec3(weight_h), vec3(through_h),
-            ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t);
-    }
+    // Hardware SER: sorts by BOTH shader target (empty / bsp.rchit / model.rchit) AND mat_id (6 bits).
+    reorderThreadNV(hObj, ser_hint, 6u);
+    hitObjectExecuteShaderNV(hObj, 0);
 }
