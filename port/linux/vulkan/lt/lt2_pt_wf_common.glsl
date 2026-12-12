@@ -2340,6 +2340,9 @@ float wf_changing_light_est(PtVertex v, PtVertex vs, bool glossy_est, uint row)
 
 void wf_direct_suns(PtVertex v, vec3 origin, bool primary, inout uint h, inout vec3 diffuse, inout vec3 specular)
 {
+    if (!primary && (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
+        lt2_buffers[WF_BUF_COUNTS].words[12] == 0u && lt2_buffers[WF_BUF_COUNTS].words[13] == 0u)
+        return;
     float cam_dist = length(pass.camera[0].xyz - v.p);
     // Clean face-aligned shadow-ray bias on world/terrain surfaces so grazing cliffs & hills
     // don't alternate between self-shadowing and full sunlight frame-to-frame (keep tight origin
@@ -3250,8 +3253,17 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     bool sky_seen = lt2_buffers[WF_BUF_COUNTS].words[12] != 0u;
     bool want_sky = lt2_sky_tag_count() > 0u && (sky_seen || (own.seed.w & WF_FLAG_PLAYABLE) == 0u);
 #ifdef WF_USE_SHARC
-    bool want_multibounce = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u;
+    // Unbiased Russian roulette on multi-bounce SHaRC continuation rays: dark metallic surfaces
+    // (low diffuse albedo) skip most bounce-2 closest-hit BVH traversals while SHaRC averages the
+    // survived samples to exact multi-bounce radiance.
+    float mb_albedo = max(v.diffuse.r, max(v.diffuse.g, v.diffuse.b));
+    float mb_prob = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
+        ? (mb_albedo >= 0.02 ? clamp(mb_albedo, 0.20, 0.85) : 0.0)
+        : 1.0;
+    bool want_multibounce = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
+        (mb_prob >= 1.0 || (mb_prob > 0.0 && wf_random(h) < mb_prob));
 #else
+    float mb_prob = 1.0;
     bool want_multibounce = false;
 #endif
     if (want_sky || want_multibounce || want_glossy_b2)
@@ -3399,7 +3411,7 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                         uint binst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
                             min(binst, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
                         b_is_skinned = table.words[binst_at + SCENE_INSTANCE_SKINNED] != 0u;
-                        b_is_still = (table.words[binst_at + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u &&
+                        b_is_still = (table.words[binst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
                             !b_is_skinned;
                     }
                     if (b_is_bsp || b_is_still || need_glossy_b2_ray)
@@ -3492,7 +3504,7 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                                 {
                                     vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
                                     // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.
-                                    vec3 mb_w = min(v.diffuse * pt_diffuse_share(v, b_ray), vec3(0.72));
+                                    vec3 mb_w = min((v.diffuse / max(mb_prob, 0.20)) * pt_diffuse_share(v, b_ray), vec3(0.72));
                                     vec3 mb_add = mb_w * min(brad, vec3(8.0)) * through;
 #ifdef WF_HAVE_FP16
                                     rad_h = wf_to_f16_rad(vec3(rad_h) + mb_add);

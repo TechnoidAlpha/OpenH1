@@ -670,6 +670,8 @@ void main()
 
     if (any(notEqual(subgroupBallot(saw_sky), uvec4(0u))) && subgroupElect())
         lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
+    if (lt2_sun_count() > 0 && lid == 0u)
+        lt2_buffers[WF_BUF_COUNTS].words[13] = 1u;
 
     uint local_off = 0u;
     if (ray_sort)

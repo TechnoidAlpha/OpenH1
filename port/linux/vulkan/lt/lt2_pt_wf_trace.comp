@@ -285,7 +285,7 @@ void main()
             uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
                 min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
             bool is_still_scenery = !is_bsp &&
-                (table.words[inst_at + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u &&
+                (table.words[inst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
                 table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
             bool cached_hit = false;
             bool bsp_backface = false;

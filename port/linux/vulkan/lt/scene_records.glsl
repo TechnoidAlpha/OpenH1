@@ -127,6 +127,9 @@
 // Bits 4-15 of a GLOW mesh hold its original submitted instance index, the key to its current draw records.
 #define SCENE_INSTANCE_GLOW_INDEX_SHIFT 4u
 #define SCENE_INSTANCE_GLOW_INDEX_MASK 0xfffu
+// (engine-still, bit 16) non-skinned rigid object safe for world-space SHaRC caching this frame
+// (stationary since previous frame, or large non-rotating architectural machine translating slowly)
+#define SCENE_INSTANCE_SHARC_BIT (1u << 16)
 // (16-31 reserved for the owners above in this order: engine-still 16-19, gpu-feed 20-23,
 // bindless 24-27)
 

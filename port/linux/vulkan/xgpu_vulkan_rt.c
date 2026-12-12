@@ -9726,12 +9726,6 @@ static void rt_scene_records(const struct rt_scene *scene)
 			if (object && object->mesh == rt.given[index].mesh && object->built && object->out_at != RT_NO_OUT)
 				record[SCENE_INSTANCE_SKINNED] = object->out_at + 1u;
 		}
-		/* (written only where it changed: the scene's copy holds what its
-		last build wrote, the CPU's mirror of it the same words; a still
-		object's record stays, never sent over the bus again) */
-		if (memcmp(rt.hit_words + at + built * SCENE_INSTANCE_WORDS, record, sizeof(record)))
-			rt_hit_write(at + built * SCENE_INSTANCE_WORDS, record, SCENE_INSTANCE_WORDS);
-
 		/* SCENE_INSTANCE_PREV: match by (object_key, mesh, ordinal) against previous frame.
 		For first-person / non-datum instances, synthesize a stable owner key; for structure,
 		prev == curr (identity). New objects initialize prev == curr so motion = 0 on frame 0. */
@@ -9764,7 +9758,44 @@ static void rt_scene_records(const struct rt_scene *scene)
 			}
 			rt_prev_inst_put(curr_table, obj_key, rt.given[index].mesh, ordinal,
 				rt.given[index].transform, record[SCENE_INSTANCE_SKINNED]);
+			/* Rigid non-skinned world objects (doors, elevators, bridges, crates, parked vehicles)
+			can participate in world-space SHaRC when stationary, or when a large non-rotating
+			architectural machine translates smoothly (prevents 1M+ live shade_model hits on
+			Forerunner elevators and doors without ghosting fast/skinned actors). */
+			if (record[SCENE_INSTANCE_SKINNED] == 0u &&
+				rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_OBJECT &&
+				!(rt.given[index].pad & XGPU_WORLD_AO_INSTANCE_GLASS) &&
+				prev_entry && prev_entry->skinned == 0u)
+			{
+				if (!memcmp(prev_entry->transform, rt.given[index].transform, 12u * sizeof(float)))
+				{
+					record[SCENE_INSTANCE_FLAGS] |= (1u << 16);
+				}
+				else if (mesh && mesh->radius >= 2.0f)
+				{
+					float rot_diff = 0.0f, dx, dy, dz;
+					int r, c;
+
+					for (r = 0; r < 3; r++)
+						for (c = 0; c < 3; c++)
+						{
+							float d = fabsf(rt.given[index].transform[r][c] - prev_entry->transform[r][c]);
+							if (d > rot_diff)
+								rot_diff = d;
+						}
+					dx = rt.given[index].transform[0][3] - prev_entry->transform[0][3];
+					dy = rt.given[index].transform[1][3] - prev_entry->transform[1][3];
+					dz = rt.given[index].transform[2][3] - prev_entry->transform[2][3];
+					if (rot_diff < 1.0e-4f && dx * dx + dy * dy + dz * dz <= 0.12f * 0.12f)
+						record[SCENE_INSTANCE_FLAGS] |= (1u << 16);
+				}
+			}
 		}
+		/* (written only where it changed: the scene's copy holds what its
+		last build wrote, the CPU's mirror of it the same words; a still
+		object's record stays, never sent over the bus again) */
+		if (memcmp(rt.hit_words + at + built * SCENE_INSTANCE_WORDS, record, sizeof(record)))
+			rt_hit_write(at + built * SCENE_INSTANCE_WORDS, record, SCENE_INSTANCE_WORDS);
 		{
 			uint32_t given_kind = rt.given[index].kind;
 			int is_glass = (rt.given[index].pad & XGPU_WORLD_AO_INSTANCE_GLASS) && !(mesh && mesh->skinned) &&

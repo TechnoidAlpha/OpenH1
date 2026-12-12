@@ -512,25 +512,55 @@ void main()
                 continue;
             vec3 first = vec3(0.0), through_raw = vec3(0.0);
             bool same = true;
-            LT2_DONT_UNROLL for (int k = 0; k < sun_points; k += 2)
+            // In deeply shadowed rooms where the 3x3 previous froxel neighborhood saw zero sun,
+            // probe two opposite corners first (k = 0, 4); only if either breaks into light do we
+            // evaluate the remaining 6 points (halves sun rays in sealed interiors, lossless on edges).
+            if (s == 0 && have_hist && all(equal(prev_sun0, vec3(0.0))) && all(equal(nbr_sun_max, vec3(0.0))))
             {
-                vec3 q = air_sun_point(k, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
-                vec3 t = lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-                if (k == 0)
-                    first = t;
-                same = same && all(equal(t, first));
-                through_raw += t;
+                vec3 q0 = air_sun_point(0, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
+                vec3 q4 = air_sun_point(4, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
+                vec3 t0 = lt2_through(q0, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                vec3 t4 = lt2_through(q4, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                if (all(equal(t0, vec3(0.0))) && all(equal(t4, vec3(0.0))))
+                {
+                    through_raw = vec3(0.0);
+                    same = true;
+                }
+                else
+                {
+                    through_raw = t0 + t4;
+                    LT2_DONT_UNROLL for (int k = 1; k < sun_points; k++)
+                    {
+                        if (k == 4)
+                            continue;
+                        vec3 q = air_sun_point(k, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
+                        through_raw += lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                    }
+                    through_raw /= float(sun_points);
+                }
             }
-            if (same)
-                through_raw = first;
             else
             {
-                LT2_DONT_UNROLL for (int k = 1; k < sun_points; k += 2)
+                LT2_DONT_UNROLL for (int k = 0; k < sun_points; k += 2)
                 {
                     vec3 q = air_sun_point(k, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
-                    through_raw += lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                    vec3 t = lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                    if (k == 0)
+                        first = t;
+                    same = same && all(equal(t, first));
+                    through_raw += t;
                 }
-                through_raw /= float(sun_points);
+                if (same)
+                    through_raw = first;
+                else
+                {
+                    LT2_DONT_UNROLL for (int k = 1; k < sun_points; k += 2)
+                    {
+                        vec3 q = air_sun_point(k, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
+                        through_raw += lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                    }
+                    through_raw /= float(sun_points);
+                }
             }
             vec3 through_add = through_raw;
             if (s == 0)

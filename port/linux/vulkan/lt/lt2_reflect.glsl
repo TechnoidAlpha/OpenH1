@@ -771,10 +771,15 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     }
     if (top1_lum > 0.0)
     {
-        vec3 to = top1_y - origin;
-        float d = length(to);
-        if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
-            e += top1_e;
+        if (top1_lum > 0.35 * top0_lum)
+        {
+            vec3 to = top1_y - origin;
+            float d = length(to);
+            if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
+                e += top1_e;
+        }
+        else
+            e += top1_e * 0.5;
     }
     return e;
 }
@@ -1165,8 +1170,25 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
         }
         vec3 lamp_fill;
         vec3 lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
-        bool had_gi;
-        vec3 gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
+        bool had_gi = false;
+        vec3 gi_e = vec3(0.0);
+        // On static BSP hits with a warm SHaRC voxel, extract smooth indirect irradiance directly
+        // from SHaRC instead of firing a 64-wu closest-hit bounce-2 ray per glass/water pixel,
+        // while keeping crisp high-res albedo, bump normal, and live direct lamp shadows.
+        if (is_bsp)
+        {
+            vec3 cached_rad;
+            if (sharc_query(p, n, pass.camera[0].xyz, cached_rad) ||
+                sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
+            {
+                vec3 indirect_rad = max(cached_rad - albedo * lamp_e, vec3(0.0));
+                vec3 safe_albedo = max(albedo, vec3(0.18));
+                gi_e = min(indirect_rad / safe_albedo, vec3(4.0));
+                had_gi = true;
+            }
+        }
+        if (!had_gi)
+            gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
         e += had_gi ? (lamp_e + gi_e) : (lamp_e * 1.15 + min(lamp_fill * 0.08, vec3(0.28)) + gi_e);
         lt2_reflect_kind = had_gi ? vec3(0.0, 1.0, 0.25) : vec3(0.5, 0.5, 0.0);
     }

@@ -89,6 +89,7 @@ void main()
     bool spec_eligible = false;
     bool rough_spec_fold = false;
     bool saw_sky = false;
+    bool saw_sun = false;
     vec3 origin = vec3(0.0);
     uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
     uint r0_w1 = 0u, r1_w1 = 0u, r2_w1 = 0u;
@@ -395,6 +396,8 @@ void main()
                         WF_RECORD(pixel, 4u, vec4(chosen_src == 0 ? pixel : di_source, chosen_src, wf_luminance(through)));
                         if (wf_luminance(through) > 0.0)
                         {
+                            if (chosen_cls == WF_DI_CLASS_SUN)
+                                saw_sun = true;
                             if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
                             {
                                 float max_contrib = (chosen_cls == WF_DI_CLASS_SUN) ? max(4.0 * chosen_ev.bound, 32.0)
@@ -645,6 +648,8 @@ void main()
 
     if (any(notEqual(subgroupBallot(saw_sky), uvec4(0u))) && subgroupElect())
         lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
+    if (any(notEqual(subgroupBallot(saw_sun), uvec4(0u))) && subgroupElect())
+        lt2_buffers[WF_BUF_COUNTS].words[13] = 1u;
 
     uint local_off = 0u;
     if (ray_sort)
