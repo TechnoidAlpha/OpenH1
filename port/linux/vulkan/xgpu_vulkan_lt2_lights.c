@@ -1469,7 +1469,9 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 	{
 		const char *part_env = getenv("HALO_LT2_AIR_PARTITION");
 		own->air[1] |= 4u;
-		if (!(part_env && !strcmp(part_env, "0")))
+		/* Keep active/carry partitioning opt-in (HALO_LT2_AIR_PARTITION=1): RTX 4090 A/B showed
+		 * backward carry packing hurt spatial texture cache locality on c40_early (+0.039 ms). */
+		if (part_env && !strcmp(part_env, "1"))
 		{
 			own->air[1] |= 16u;
 			mark->mode[2] = (float)((own->air[0] & 3u) + 1u);

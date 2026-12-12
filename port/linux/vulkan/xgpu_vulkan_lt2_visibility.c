@@ -428,8 +428,8 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
 	int blasts_on = 0, blasts_ready = 0, blasts_ok = 0;
 	int sun_ok = 0, bloom_ok = 0, weather_ok = 0, ok = 0, k;
-	int linear_target = 0;
-	struct xgpu_vulkan_image *linear_albedo = NULL;
+	int linear_target = 0, src_is_rr = 0;
+	struct xgpu_vulkan_image *linear_source = NULL, *linear_albedo = NULL;
 
 	/* Match by frame number rather than submission serial because DLSS RR submits a
 	 * command buffer right before stream_tone_map(), incrementing xgpu_vulkan_serial(). */
@@ -468,9 +468,10 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	rect[3] = corners[3] < rect[1] ? rect[1] : corners[3] > (int32_t)desc->height ? (int32_t)desc->height : corners[3];
 	if (rect[2] <= rect[0] || rect[3] <= rect[1])
 		return 0;
-	linear_target = xgpu_vulkan_dlss_rr_take_linear(target, &linear_albedo);
+	linear_target = xgpu_vulkan_dlss_rr_take_linear(target, &linear_source, &linear_albedo);
 	if (!linear_target && !weather_on && !blasts_on && (!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
 		return 0;
+	src_is_rr = linear_target && linear_source != NULL;
 	vp_w = (uint32_t)(rect[2] - rect[0]);
 	vp_h = (uint32_t)(rect[3] - rect[1]);
 
@@ -574,10 +575,19 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		}
 	}
 
+	/* If volumetric blasts run without a full-screen weather pass first, copy the untouched
+	 * linear RR image into target so blasts can composite on blasts_rect in linear HDR. */
+	if (blasts_ready && src_is_rr && !weather_on)
+	{
+		xgpu_vulkan_image_copy_rectangle(linear_source, 0, target, rect);
+		src_is_rr = 0;
+	}
 	xgpu_vulkan_pass_owner("LT2");
 	/* Bind target, blasts buffer (slot 0, free in sun_flare), half-res weather scratch, and all 5 bloom mips
 	 * up front so the entire post-process runs in one LT2 descriptor set & compute section. */
 	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
+	if (src_is_rr)
+		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 7, linear_source);
 	if (linear_target && linear_albedo)
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_PT_RR_DIFFUSE, linear_albedo);
 	if (weather_half_ready)
@@ -606,7 +616,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		memcpy(precip_own.corners, rect, sizeof(rect));
 		memcpy(precip_own.inputs_rect, visibility.kept.full_rectangle, sizeof(precip_own.inputs_rect));
 		memset(precip_own.params, 0, sizeof(precip_own.params));
-		precip_own.params[3] = linear_target ? 1u : 0u;
+		precip_own.params[3] = (linear_target ? 1u : 0u) | (src_is_rr ? 2u : 0u);
 
 		if (weather_half_ready)
 		{
@@ -647,7 +657,10 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 				&precip_own, sizeof(precip_own), &precip_written, 1);
 		}
 		if (weather_ok)
+		{
 			ok = 1;
+			src_is_rr = 0;
+		}
 	}
 	/* Procedural 3D raymarched volumetric explosions & refractive shockwaves:
 	 * runs right after weather and BEFORE bloom so glowing fireball cores & shockwave rims
@@ -708,7 +721,9 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 			down_own.dst_size[0] = (int32_t)visibility.bloom_w[k];
 			down_own.dst_size[1] = (int32_t)visibility.bloom_h[k];
 			down_own.params[0] = k == 0 ? 1u : 0u;
-			down_own.params[1] = k == 0 ? (uint32_t)(LT2_IMAGE_OWN_EFFECTS + 1) : (uint32_t)(PT_BLOOM_SLOT_BASE + k - 1);
+			down_own.params[1] = k == 0 ?
+				(uint32_t)(src_is_rr ? (LT2_IMAGE_OWN_EFFECTS + 7) : (LT2_IMAGE_OWN_EFFECTS + 1)) :
+				(uint32_t)(PT_BLOOM_SLOT_BASE + k - 1);
 			down_own.params[2] = (uint32_t)(PT_BLOOM_SLOT_BASE + k);
 			down_own.params[3] = (k == 0 && linear_target) ? 1u : 0u;
 			groups[0] = (visibility.bloom_w[k] + 7u) / 8u;
@@ -747,7 +762,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		memcpy(flare_own, rect, sizeof(rect));
 		flare_own[4] = bloom_ok ? 1 : 0;
 		flare_own[5] = sun_ok ? 1 : 0;
-		flare_own[6] = linear_target ? 1 : 0;
+		flare_own[6] = (linear_target ? 1 : 0) | (src_is_rr ? 2 : 0);
 		flare_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
 		flare_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
 		flare_groups[2] = 1u;
@@ -756,6 +771,7 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	}
 	xgpu_vulkan_lt2_section_end();
 	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
+	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 7, NULL);
 	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, NULL);
 	if (blasts_ready)
 		xgpu_vulkan_lt2_set_buffer(&visibility.kept, LT2_BUFFER_FRAME, NULL);

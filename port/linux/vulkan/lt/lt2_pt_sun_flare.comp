@@ -146,11 +146,12 @@ void main()
         }
     }
 
-    bool linear_target = own.flags.z != 0u;
+    bool linear_target = (own.flags.z & 1u) != 0u;
+    uint flare_src = (own.flags.z & 2u) != 0u ? (LT2_IMAGE_OWN_EFFECTS + 7u) : LT2_SUN_FLARE_TARGET;
     if (!linear_target && !any(greaterThan(add, vec3(1.0e-5))))
         return;
 
-    vec4 screen = texelFetch(lt2_float[LT2_SUN_FLARE_TARGET], pixel, 0);
+    vec4 screen = texelFetch(lt2_float[nonuniformEXT(flare_src)], pixel, 0);
     vec3 linear;
     if (linear_target)
     {
@@ -159,7 +160,7 @@ void main()
             linear = vec3(0.0);
         if (max(max(linear.r, linear.g), linear.b) > pt_knee)
         {
-            ivec2 dst_sz = max(textureSize(lt2_float[LT2_SUN_FLARE_TARGET], 0), ivec2(1));
+            ivec2 dst_sz = max(textureSize(lt2_float[nonuniformEXT(flare_src)], 0), ivec2(1));
             ivec2 guide_sz = textureSize(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], 0);
             ivec2 guide = ivec2((vec2(pixel) + 0.5) * vec2(guide_sz) / vec2(dst_sz));
             if (texelFetch(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], guide, 0).a >= 0.5)

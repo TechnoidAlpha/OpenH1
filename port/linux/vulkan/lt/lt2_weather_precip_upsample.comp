@@ -463,6 +463,7 @@ void main()
     }
 
     bool linear_target = (own.params.w & 1u) != 0u;
+    uint weather_src = (own.params.w & 2u) != 0u ? (LT2_IMAGE_OWN_EFFECTS + 7u) : LT2_WEATHER_TARGET;
     if (tile_needs_visor)
     {
         uint tid = gl_LocalInvocationIndex;
@@ -473,7 +474,7 @@ void main()
             int lx = int(idx % 14u);
             int ly = int(idx / 14u);
             ivec2 sp = clamp(group_origin + ivec2(lx - 3, ly - 3), cmin, cmax);
-            vec3 enc = texelFetch(lt2_float[LT2_WEATHER_TARGET], sp, 0).rgb;
+            vec3 enc = texelFetch(lt2_float[nonuniformEXT(weather_src)], sp, 0).rgb;
             vec3 lin = linear_target ? max(enc, vec3(0.0)) : pow(max(enc, vec3(0.0)), vec3(2.2));
             if (any(isnan(lin)) || any(isinf(lin)))
                 lin = vec3(0.0);
@@ -491,7 +492,7 @@ void main()
         return;
 
     vec2 tile_center = vec2(lid) + 3.0;
-    vec4 orig_px = texelFetch(lt2_float[LT2_WEATHER_TARGET], pixel, 0);
+    vec4 orig_px = texelFetch(lt2_float[nonuniformEXT(weather_src)], pixel, 0);
     vec3 bg_lin;
     if (tile_needs_visor)
     {

@@ -205,7 +205,7 @@ int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
    whose DLSS upscale has been observed. They live until that view's upscale. */
 struct xgpu_vulkan_dlss_pt_frame
 {
-	struct xgpu_vulkan_image *normal_roughness, *diffuse_albedo, *specular_albedo, *hit_distance, *pre_transp;
+	struct xgpu_vulkan_image *normal_roughness, *diffuse_albedo, *specular_albedo, *hit_distance, *pre_transp, *denoised;
 	float camera[4][4];
 	int32_t rectangle[4];
 	int reset;
@@ -213,9 +213,11 @@ struct xgpu_vulkan_dlss_pt_frame
 };
 int xgpu_vulkan_dlss_pt_enabled(const int32_t rectangle[4], uint32_t width, uint32_t height);
 void xgpu_vulkan_dlss_pt_frame(const struct xgpu_vulkan_dlss_pt_frame *frame);
-/* When RR wrote linear HDR directly into target (skipping 4K rr_transfer encode),
- * post-process (weather/blasts/bloom/sun_flare) claims it and performs the single final encode. */
-int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_albedo);
+void xgpu_vulkan_dlss_rr_output_size(uint32_t *width, uint32_t *height);
+/* When RR wrote linear HDR into its read-only denoised image (skipping 4K rr_transfer encode),
+ * post-process (weather/blasts/bloom/sun_flare) reads linear_source and writes final gamma-2.2 into target. */
+int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_source,
+	struct xgpu_vulkan_image **out_albedo);
 void xgpu_vulkan_dlss_rr_flush_linear(struct xgpu_vulkan_image *target);
 
 /* ---------- Frame Generation (display.frame_generation "dlss":
