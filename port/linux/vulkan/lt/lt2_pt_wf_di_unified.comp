@@ -371,8 +371,13 @@ void main()
         if (isnan(W_curr) || isinf(W_curr))
             W_curr = 0.0;
 
-        // Visibility ray 2: validate temporal winner so newly-occluded lights purge immediately.
-        if (picked_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
+        // Visibility ray 2: validate temporal winner to purge newly-occluded history.
+        // On static world surfaces in playable mode, defer 3/4 of temporal checks to di_shade_unified
+        // (verified_clear stays false so frame-0 shading is still 100% live-shadowed with zero lag,
+        // while 1-in-4 frames purges moving blockers from temporal history within ~33 ms at 120 FPS).
+        bool check_temporal_vis = (own.seed.w & WF_FLAG_PLAYABLE) == 0u || v.owner != 0u ||
+            (((uint(pixel.x) ^ uint(pixel.y) ^ own.seed.x) & 3u) == 0u);
+        if (picked_prev && check_temporal_vis && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
             vec3 through = wf_persistent_visible(v, origin, chosen_cls, prev_ev);
             if (!(wf_luminance(through) > 0.0))

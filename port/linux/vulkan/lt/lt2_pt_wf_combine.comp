@@ -88,6 +88,8 @@ void main()
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
 
     bool active_surface = false;
+    bool write_d = false;
+    bool write_s = false;
     bool first_person = false;
     bool gi_eligible = false;
     bool spec_eligible = false;
@@ -128,8 +130,6 @@ void main()
         else
         {
             active_surface = true;
-            primary_d = lt2_fetch(LT2_IMAGE_FINAL, pixel);
-            primary_s = lt2_fetch(LT2_IMAGE_FINAL, pixel + offset);
 
             vec3 bounce_d = vec3(0.0), bounce_s = vec3(0.0);
             uint stride = own.wf.z;
@@ -157,67 +157,93 @@ void main()
             float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
             vec3 bd = bounce_d * inv_samples;
             vec3 bs = bounce_s * inv_samples;
+            bool need_rough_fold = !gi_eligible && rough_fold && any(greaterThan(bd, vec3(0.0)));
+            // Skip no-op LT2_IMAGE_FINAL reads, 3x3 LDS clamp, and writes on ReSTIR-owned pixels
+            // whose bounce contributions are added by lt2_pt_wf_reuse.comp immediately after.
+            write_d = !gi_eligible || (!rr_guides && (own.seed.w & WF_FLAG_RR) != 0u);
+            write_s = !spec_eligible || (!first_person && any(greaterThan(bs, vec3(0.0)))) ||
+                need_rough_fold || (first_person && !gi_eligible && playable);
+
+            if (write_d)
+                primary_d = lt2_fetch(LT2_IMAGE_FINAL, pixel);
+            if (write_s)
+                primary_s = lt2_fetch(LT2_IMAGE_FINAL, pixel + offset);
+
             if (playable)
             {
                 // Tighter bounce firefly clamp on rough/medium surfaces to suppress dark-room single-pixel sparkles,
                 // while keeping sharp mirror reflections high dynamic range.
-                float bd_lum = wf_luminance(bd);
-                if (bd_lum > 4.0)
-                    bd *= 4.0 / bd_lum;
-                float bs_cap = first_person ? 2.8 : (primary_s.a == 0.0 ? 16.0 : (primary_s.a < 0.08 ? 4.0 : 5.0));
-                float bs_lum = wf_luminance(bs);
-                if (bs_lum > bs_cap)
-                    bs *= bs_cap / bs_lum;
-            }
-            diffuse = primary_d.rgb + (gi_eligible ? vec3(0.0) : bd);
-            // When spec_eligible, WF_BUF_RESULTS holds only raw 1-spp direct wf_path_glow residual:
-            // skip it completely on FP viewmodels and restrict it strictly to near-mirror surfaces
-            // (roughness < 0.11) so unfiltered 1-spp glow sparkles never leak onto ReSTIR Glossy floors/ceilings.
-            vec3 spec_add = bs;
-            if (spec_eligible)
-            {
-                if (first_person)
-                    spec_add = vec3(0.0);
-                else
+                if (write_d || need_rough_fold)
                 {
-                    float glow_w = 1.0 - smoothstep(0.03, 0.11, primary_s.a);
-                    if (glow_w > 0.0)
-                    {
-                        spec_add = bs * glow_w;
-                        if (playable)
-                        {
-                            float sa_cap = mix(0.25, 0.65, glow_w);
-                            float sa_lum = wf_luminance(spec_add);
-                            if (sa_lum > sa_cap)
-                                spec_add *= sa_cap / sa_lum;
-                        }
-                    }
+                    float bd_lum = wf_luminance(bd);
+                    if (bd_lum > 4.0)
+                        bd *= 4.0 / bd_lum;
+                }
+                if (write_s)
+                {
+                    float bs_cap = first_person ? 2.8 : (primary_s.a == 0.0 ? 16.0 : (primary_s.a < 0.08 ? 4.0 : 5.0));
+                    float bs_lum = wf_luminance(bs);
+                    if (bs_lum > bs_cap)
+                        bs *= bs_cap / bs_lum;
+                }
+            }
+            if (write_d)
+            {
+                diffuse = primary_d.rgb + (gi_eligible ? vec3(0.0) : bd);
+                if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
+            }
+            if (write_s)
+            {
+                // When spec_eligible, WF_BUF_RESULTS holds only raw 1-spp direct wf_path_glow residual:
+                // skip it completely on FP viewmodels and restrict it strictly to near-mirror surfaces
+                // (roughness < 0.11) so unfiltered 1-spp glow sparkles never leak onto ReSTIR Glossy floors/ceilings.
+                vec3 spec_add = bs;
+                if (spec_eligible)
+                {
+                    if (first_person)
+                        spec_add = vec3(0.0);
                     else
                     {
-                        spec_add = vec3(0.0);
+                        float glow_w = 1.0 - smoothstep(0.03, 0.11, primary_s.a);
+                        if (glow_w > 0.0)
+                        {
+                            spec_add = bs * glow_w;
+                            if (playable)
+                            {
+                                float sa_cap = mix(0.25, 0.65, glow_w);
+                                float sa_lum = wf_luminance(spec_add);
+                                if (sa_lum > sa_cap)
+                                    spec_add *= sa_cap / sa_lum;
+                            }
+                        }
+                        else
+                        {
+                            spec_add = vec3(0.0);
+                        }
                     }
                 }
-            }
-            if (!gi_eligible && rough_fold && any(greaterThan(bd, vec3(0.0))))
-            {
-                // Ultra-rough matte specular fold fallback when ReSTIR GI is off or on foliage:
-                // preserve directional specular albedo energy using the diffuse indirect bounce.
-                PtVertex fv;
-                uvec4 f_words, f_guide, f_surf;
-                if (wf_primary_vertex_cached(pixel, fv, f_words, f_guide, f_surf))
+                if (need_rough_fold)
                 {
-                    vec3 fold_s = wf_spec_env_albedo(fv.f0, fv.f90, fv.roughness, max(dot(fv.n, fv.v), 0.0)) * bd;
-                    if (playable)
-                        fold_s = wf_gi_clamp_radiance(fold_s, 5.0);
-                    spec_add += fold_s;
+                    // Ultra-rough matte specular fold fallback when ReSTIR GI is off or on foliage:
+                    // preserve directional specular albedo energy using the diffuse indirect bounce.
+                    PtVertex fv;
+                    uvec4 f_words, f_guide, f_surf;
+                    if (wf_primary_vertex_cached(pixel, fv, f_words, f_guide, f_surf))
+                    {
+                        vec3 fold_s = wf_spec_env_albedo(fv.f0, fv.f90, fv.roughness, max(dot(fv.n, fv.v), 0.0)) * bd;
+                        if (playable)
+                            fold_s = wf_gi_clamp_radiance(fold_s, 5.0);
+                        spec_add += fold_s;
+                    }
                 }
+                specular = primary_s.rgb + spec_add;
+                if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
+                specular = max(specular, vec3(0.0));
+                if (playable)
+                    s_spec_lum[ly][lx] = wf_luminance(specular);
             }
-            specular = primary_s.rgb + spec_add;
-            if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
-            if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
-            specular = max(specular, vec3(0.0));
-            if (playable)
-                s_spec_lum[ly][lx] = wf_luminance(specular);
+            else if (playable)
+                s_spec_lum[ly][lx] = -1.0;
         }
     }
 
@@ -225,7 +251,7 @@ void main()
     if (playable)
     {
         barrier();
-        if (active_surface && primary_s.a > 0.025)
+        if (write_s && primary_s.a > 0.025)
         {
             float c_lum = wf_luminance(specular);
             float rough = primary_s.a;
@@ -285,9 +311,13 @@ void main()
         diffuse = max(diffuse, fp_floor);
     }
 
-    float d_alpha = (own.seed.w & WF_FLAG_RR) != 0u ? (hit_distance / LT2_PT_RR_HIT_SCALE) : primary_d.a;
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), primary_s.a));
+    if (write_d)
+    {
+        float d_alpha = (own.seed.w & WF_FLAG_RR) != 0u ? (hit_distance / LT2_PT_RR_HIT_SCALE) : primary_d.a;
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
+    }
+    if (write_s)
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), primary_s.a));
 
     // Only RR hit distance depends on the bounce trace; NORMAL/DIFFUSE/SPECULAR were already written in di_shade.
     if (rr_guides)

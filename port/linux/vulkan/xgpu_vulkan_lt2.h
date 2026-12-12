@@ -508,6 +508,7 @@ uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void);
 uint64_t xgpu_vulkan_lt2_bake_grid_generation(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamps(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void);
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_counts(void);
 /* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole
 (or source-only PT has published its measured emitters)
 and nothing of it is under way: no bake begun again (other lamps, the

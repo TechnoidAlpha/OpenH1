@@ -293,6 +293,7 @@ static struct
 	int di_scale;
 	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_ray_order, *wf_hits, *wf_model_meta,
 		*wf_results, *sharc, *lamp_grid;
+	int wf_ran_this_frame;
 	int feedback_mode, feedback_candidates, feedback_valid, feedback_logged;
 	uint64_t feedback_frame, feedback_generation;
 	int32_t feedback_corners[4];
@@ -533,6 +534,11 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void)
 {
 	return (pt.lamp_grid && (pt.lamp_grid_valid || pt.lamp_grid_c0_valid) &&
 		pt.lamp_grid_generation == xgpu_vulkan_lt2_bake_grid_generation()) ? pt.lamp_grid : NULL;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_counts(void)
+{
+	return (pt.wf_ran_this_frame && pt.wf_counts) ? pt.wf_counts : NULL;
 }
 
 int xgpu_vulkan_lt2_on(void)
@@ -3507,9 +3513,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		}
 	}
 	/* All PT resources and pt.lamp_grid are now ready and read-only for the rest of
-	 * wavefront PT: kick volumetric air lighting onto the dedicated async compute queue
-	 * so it overlaps concurrently with the full 4-8 ms wavefront path-tracing pass. */
-	if (air_kicked && !*air_kicked)
+	 * wavefront PT: when async compute is enabled, kick volumetric air lighting onto the
+	 * dedicated async queue so it overlaps concurrently with wavefront PT. Otherwise leave
+	 * air_kicked == 0 so air runs right after wavefront PT with fresh lamp_grid and sky/sun flags. */
+	if (air_kicked && !*air_kicked && xgpu_vulkan_async_compute_available())
 	{
 		(void)xgpu_vulkan_lt2_lights_air_async(frame);
 		*air_kicked = 1;
@@ -3657,6 +3664,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	pt.di_parity = curr_idx;
 	pt.di_valid = 1;
+	pt.wf_ran_this_frame = 1;
 	pt_di_remember(frame, number, generation);
 	if (use_secondary)
 	{
@@ -4030,11 +4038,14 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		return 0;
 	}
 	pt.no_materials = 0;
+	pt.wf_ran_this_frame = 0;
 	lt2.drawn_frames++;
 	{
 		int async_on = xgpu_vulkan_async_compute_available();
 		int weather_roof_async = 0, weather_wet_pending = 0;
-		int air_deferred = path_traced && async_on && xgpu_vulkan_lt2_bake_lattice();
+		/* Defer air grid after wavefront PT (or onto async compute when enabled) so it always
+		 * reads this frame's updated lamp_grid and wavefront sky/sun visibility flags. */
+		int air_deferred = path_traced && xgpu_vulkan_lt2_bake_lattice();
 		int pt_rr = path_traced && pt.rr && !photo_active &&
 			xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
 

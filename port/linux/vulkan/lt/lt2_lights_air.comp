@@ -504,6 +504,9 @@ void main()
         // through_filt directly)
         const int sun_points = AIR_SUN_POINTS;
         const bool sun_jitter = false;
+        bool wf_have_vis = (own.air.y & 8u) != 0u;
+        bool wf_sky_seen = !wf_have_vis || lt2_buffers[LT2_BUFFER_OWN_DIRECT].words[12] != 0u;
+        bool wf_sun_seen = wf_sky_seen || lt2_buffers[LT2_BUFFER_OWN_DIRECT].words[13] != 0u;
         LT2_DONT_UNROLL for (int s = 0; s < lt2_sun_count(); s++)
         {
             Lt2Light sun = lt2_sun(s);
@@ -512,10 +515,14 @@ void main()
                 continue;
             vec3 first = vec3(0.0), through_raw = vec3(0.0);
             bool same = true;
+            if (!wf_sun_seen)
+            {
+                through_raw = vec3(0.0);
+            }
             // In deeply shadowed rooms where the 3x3 previous froxel neighborhood saw zero sun,
             // probe two opposite corners first (k = 0, 4); only if either breaks into light do we
             // evaluate the remaining 6 points (halves sun rays in sealed interiors, lossless on edges).
-            if (s == 0 && have_hist && all(equal(prev_sun0, vec3(0.0))) && all(equal(nbr_sun_max, vec3(0.0))))
+            else if (s == 0 && have_hist && all(equal(prev_sun0, vec3(0.0))) && all(equal(nbr_sun_max, vec3(0.0))))
             {
                 vec3 q0 = air_sun_point(0, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
                 vec3 q4 = air_sun_point(4, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
@@ -616,12 +623,19 @@ void main()
                 //    Skip completely when sky ambient is black (indoor maps).
                 if (any(greaterThan(still, vec3(1.0e-5))))
                 {
-                    vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.24;
-                    sky_vis += lt2_through(p, vec3(0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                    sky_vis += lt2_through(p, vec3(-0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                    sky_vis += lt2_through(p, vec3(0.4731468, -0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                    sky_vis += lt2_through(p, vec3(-0.4731468, -0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                    still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
+                    if (!wf_sky_seen)
+                    {
+                        still *= 0.15;
+                    }
+                    else
+                    {
+                        vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.24;
+                        sky_vis += lt2_through(p, vec3(0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+                        sky_vis += lt2_through(p, vec3(-0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+                        sky_vis += lt2_through(p, vec3(0.4731468, -0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+                        sky_vis += lt2_through(p, vec3(-0.4731468, -0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+                        still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
+                    }
                 }
 
                 // 2. Static emissive lamps & fixtures from the 2-level cascaded PT lamp grid
