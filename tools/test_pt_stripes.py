@@ -32,8 +32,10 @@ int main(void)
     assert(rows == (minimum / (3840 * 3 * 32) & ~7u));
     rows = pt_wf_stripe_height(3840, 2160, 3, 1, 2160, unlimited, vram);
     assert(rows == (0xffffffu / (3840 * 3) & ~7u));
+    rows = pt_wf_stripe_height(1920, 1080, 3, 0, 0, unlimited, vram);
+    assert(rows == 1080);
     rows = pt_wf_stripe_height(3840, 2160, 3, 0, 0, unlimited, vram);
-    assert(rows > 0 && rows % 8 == 0 && rows * 3840 * 208 <= (256u << 20));
+    assert(rows > 0 && rows % 8 == 0 && rows * 3840 * 208 <= (512u << 20));
     assert(pt_wf_stripe_height(3840, 2160, 3, 1, 0, unlimited, vram) < rows);
     rows = pt_wf_stripe_height(3840, 2160, 3, 1, 0, unlimited, 1ull << 30);
     assert(rows > 0 && rows * 3840 * 220 <= (1ull << 30) / 12);

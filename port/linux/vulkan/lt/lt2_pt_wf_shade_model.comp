@@ -20,6 +20,7 @@
 #define WF_NEED_LIGHTS_DIRECT
 #define WF_USE_SHARC
 #define WF_NEED_SECONDARY_SHADE
+#define WF_SECONDARY_FAST_LAMP
 #include "lt2_pt_wf_common.glsl"
 
 vec3 unfold(vec2 e)

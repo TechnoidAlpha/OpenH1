@@ -3022,7 +3022,11 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         vec2 xi = wf_random_pair(h);
         vec3 y;
         float density, bound;
+#ifdef WF_SECONDARY_FAST_LAMP
+        vec3 f = pt_wf_lamp_fast(k, v.p, v.n, v.face, xi, y, density, bound);
+#else
         vec3 f = pt_wf_lamp_draw(k, v.p, v.n, v.face, xi, false, y, density, bound);
+#endif
         float f_lum = wf_luminance(f);
         float target = f_lum > 0.0 ? pt_lamp_target(v, f, y, k) : 0.0;
         if (!(target > 0.0) || !(density > 0.0) || isinf(target))
@@ -3209,6 +3213,10 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
         if (paired)
             candidates = 2;
     }
+#else
+    paired = WF_SECONDARY_BUDGET != 0 && playable_bounce;
+    if (paired)
+        candidates = 2;
 #endif
     wf_secondary_static_lamps(v, origin, h, candidates, paired, want_glossy_b2, diffuse, specular, winner);
 #ifdef WF_USE_PT_SECONDARY

@@ -2956,9 +2956,11 @@ static uint32_t pt_wf_stripe_height(uint32_t width, uint32_t height, uint32_t sp
 	}
 	else
 	{
-		/* Bound transient memory independently of the render resolution. */
-		if (!budget || budget > (256u << 20))
-			budget = 256u << 20;
+		/* Bound transient memory independently of the render resolution,
+		   allowing a single full-frame 1080p stripe (~411 MiB worst-case 3 spp)
+		   on GPUs with ample VRAM while still tiling 4K and smaller GPUs. */
+		if (!budget || budget > (512u << 20))
+			budget = 512u << 20;
 		if (rows > budget / row_bytes)
 			rows = budget / row_bytes;
 	}

@@ -25,6 +25,7 @@
 #define WF_USE_PT_SECONDARY
 #define WF_USE_SHARC
 #define WF_NEED_SECONDARY_SHADE
+#define WF_SECONDARY_FAST_LAMP
 #include "lt2_pt_wf_common.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
