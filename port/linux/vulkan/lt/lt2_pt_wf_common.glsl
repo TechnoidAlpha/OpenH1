@@ -2607,10 +2607,11 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
     if (range.y == 0u)
         return;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-    // Let lanes with different list lengths shade together. A crowded cell
-    // evaluates the nearby flashlight first, then draws from the alias table
-    // or CDF. The flashlight can advance h, so defer that draw until its turn.
-    bool draw = playable && range.y > 4u;
+    // Let lanes with different list lengths shade together. Cells with 2+
+    // changing lights evaluate the nearby flashlight first, then draw once
+    // from the alias table or CDF (built for all count >= 1). Keep the draw
+    // inside the loop because evaluating the flashlight can advance h.
+    bool draw = playable && range.y > 1u;
     uint flashlight = 0xffffffffu;
     if (draw && dot(v.p - pass.camera[0].xyz, v.p - pass.camera[0].xyz) < 324.0)
         flashlight = lt2_changing_flashlight(range);
@@ -3195,8 +3196,11 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     vec3 origin = v.p + v.face * wf_lift(v.p);
     vec3 diffuse, specular;
     uint winner;
-    bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && !sharc_eligible &&
-        v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05)));
+    bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
+    vec3 path_thru = primary_weight * ray_through;
+    bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && specular_path && !sharc_eligible &&
+        v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
+        wf_luminance(path_thru * max(v.f0, v.f90)) >= 0.008;
     bool playable_bounce = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && !delta;
     int candidates = playable_bounce && lt2_sun_count() > 0 ? 2 : 4;
     bool paired = false;
@@ -3241,7 +3245,10 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     // Unified terminal bounce ray: handles sky visibility (on miss), recursive multi-bounce SHaRC
     // GI (on SHaRC-eligible hits), AND targeted 2-bounce glossy/specular reflections on shiny
     // non-SHaRC hits (mirrors, chrome, polished armor) in a SINGLE rayQueryEXT.
-    bool want_sky = lt2_sky_tag_count() > 0u;
+    // Skip terminal sky rays on sealed interior frames where neither primary pixels nor first-bounce
+    // rays saw the sky. Multi-bounce closest-hit rays still evaluate sky if one escapes through an opening.
+    bool sky_seen = lt2_buffers[WF_BUF_COUNTS].words[12] != 0u;
+    bool want_sky = lt2_sky_tag_count() > 0u && (sky_seen || (own.seed.w & WF_FLAG_PLAYABLE) == 0u);
 #ifdef WF_USE_SHARC
     bool want_multibounce = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u;
 #else
@@ -3309,7 +3316,8 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
         if (valid && dot(v.face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
         {
             vec3 sky = want_sky ? lt2_sky_tag(b_ray) : vec3(0.0);
-            bool need_sky_ray = want_sky && wf_luminance(sky) >= 0.002 && wf_luminance(b_w * sky) >= 0.0003;
+            bool need_sky_ray = want_sky && wf_luminance(sky) >= 0.002 && wf_luminance(b_w * sky) >= 0.0003 &&
+                (sharc_eligible || wf_luminance(path_thru * b_w * sky) >= 0.0004);
             bool need_mb_ray = want_multibounce && !glossy;
             bool need_glossy_b2_ray = want_glossy_b2 && glossy;
             bool need_closest_hit = need_mb_ray || need_glossy_b2_ray;
@@ -3335,12 +3343,12 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                 }
                 if (rayQueryGetIntersectionTypeEXT(bq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
                 {
-                    if (need_sky_ray || (need_glossy_b2_ray && want_sky))
+                    if (need_sky_ray || (need_glossy_b2_ray && want_sky) || (need_mb_ray && lt2_sky_tag_count() > 0u))
                     {
 #ifdef WF_HAVE_FP16
-                        vec3 miss_sky = vec3(sky_h);
+                        vec3 miss_sky = want_sky ? vec3(sky_h) : lt2_sky_tag(b_ray);
 #else
-                        vec3 miss_sky = sky;
+                        vec3 miss_sky = want_sky ? sky : lt2_sky_tag(b_ray);
 #endif
 #ifdef LT_SKY_GLSL
                         if (need_glossy_b2_ray && want_sky)

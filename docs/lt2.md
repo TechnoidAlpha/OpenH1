@@ -33,8 +33,9 @@ the split between lobes can still vary. One visibility ray tests the winner. The
 flashlight gets a separate test. The number of candidate evaluations grows with the
 cell list, while the shadow ray budget stays fixed.
 
-At a wavefront bounce, the playable tracer evaluates up to four changing lights
-directly. For longer lists it samples the cell's strength distribution once. Within
+At a wavefront bounce, the playable tracer evaluates a single changing light
+directly. For cells with two or more changing lights it samples the cell's
+strength distribution once. Within
 18 world units of the camera it first evaluates the flashlight if present. The raw
 reference evaluates the entire list. The paths share one evaluation loop so lanes
 with different list lengths can shade together. Keep the random draw inside the

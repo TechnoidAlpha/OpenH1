@@ -53,7 +53,7 @@ def test_secondary_light_order(egl):
     events = list(iter_unpack("=4I", result.read()))
     for case in range(512):
         n = case % 8
-        if (case & 8) == 0 or n <= 4:
+        if (case & 8) == 0 or n <= 1:
             expected = [(10 + i, 1, 0, 2 * i) for i in range(n)]
             state = 2 * n
         else:

@@ -176,6 +176,7 @@ void main()
 
     bool push_bsp = false;
     bool push_model = false;
+    bool hit_sky = false;
     uint bsp_bucket = 0u;
     uint model_bucket = 0u;
     float hit_t = LT2_BAKE_REACH;
@@ -242,6 +243,7 @@ void main()
 
         if (!hit)
         {
+            hit_sky = true;
             vec3 sky_col = lt2_sky_tag(dir);
             // First-glossy reflection rays sample the 1024x1024 captured sky mip chain (LT2_IMAGE_SKY_MIP)
             // with cone-driven LOD (falling back to LT2_IMAGE_SKY) so shiny metal/armor/vehicle hulls
@@ -389,6 +391,9 @@ void main()
             }
         }
     }
+
+    if (any(notEqual(subgroupBallot(hit_sky), uvec4(0u))) && subgroupElect())
+        lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
 
     // The two queues share a single classification. Each hit belongs to
     // exactly one of the eight structure or four model material buckets.

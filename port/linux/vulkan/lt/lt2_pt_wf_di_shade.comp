@@ -102,6 +102,7 @@ void main()
 
     ivec2 offset = ivec2(pass.size.x, 0);
     bool present = false;
+    bool saw_sky = false;
     PtVertex v;
     uvec4 words = uvec4(0u), guide = uvec4(0u);
     vec3 diffuse = vec3(0.0), specular = vec3(0.0);
@@ -121,6 +122,7 @@ void main()
         uvec4 surf0 = uvec4(0u);
         if (!wf_primary_vertex_cached(pixel, v, words, guide, surf0))
         {
+            saw_sky = true;
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset,
                 vec4(0.0, 0.0, 0.0, (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 0.0 : 1.0));
@@ -665,6 +667,9 @@ void main()
             }
         }
     }
+
+    if (any(notEqual(subgroupBallot(saw_sky), uvec4(0u))) && subgroupElect())
+        lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
 
     uint local_off = 0u;
     if (ray_sort)

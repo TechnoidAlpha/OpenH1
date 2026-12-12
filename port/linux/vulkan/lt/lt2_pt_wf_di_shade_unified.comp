@@ -88,6 +88,7 @@ void main()
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
     bool spec_eligible = false;
     bool rough_spec_fold = false;
+    bool saw_sky = false;
     vec3 origin = vec3(0.0);
     uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
     uint r0_w1 = 0u, r1_w1 = 0u, r2_w1 = 0u;
@@ -152,6 +153,7 @@ void main()
         }
         if (!present)
         {
+            saw_sky = true;
             ivec2 offset = ivec2(pass.size.x, 0);
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
             imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset,
@@ -640,6 +642,9 @@ void main()
             }
         }
     }
+
+    if (any(notEqual(subgroupBallot(saw_sky), uvec4(0u))) && subgroupElect())
+        lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
 
     uint local_off = 0u;
     if (ray_sort)

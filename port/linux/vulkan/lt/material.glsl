@@ -272,7 +272,9 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     vec4 t1 = eval_texel(table.words[at + 3u], c.st[COORD_PRIMARY], c.dx[COORD_PRIMARY], c.dy[COORD_PRIMARY], false);
     vec4 t2 = eval_texel(table.words[at + 4u], c.st[COORD_SECONDARY], c.dx[COORD_SECONDARY], c.dy[COORD_SECONDARY],
         false);
+#ifndef MATERIAL_SECONDARY_FAST
     vec4 t3 = eval_texel(table.words[at + 5u], c.st[COORD_MICRO], c.dx[COORD_MICRO], c.dy[COORD_MICRO], false);
+#endif
 #endif
     uint type = (bits >> 4) & 3u;
     vec3 r0;
@@ -292,8 +294,10 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     }
     // (combiner 1: the detail function with the base; combiner 2: the micro detail's)
     r0 = detail_function((bits >> 6) & 3u, t0.rgb, r0);
+#if defined(MATERIAL_DRAW_STAGES) || !defined(MATERIAL_SECONDARY_FAST)
     r0 = detail_function((bits >> 8) & 3u, r0, t3.rgb);
     r0a = reg(r0a * t3.a);
+#endif
     m.texture_result = clamp(r0, 0.0, 1.0);
     m.mask = clamp(r0a, 0.0, 1.0);
 
