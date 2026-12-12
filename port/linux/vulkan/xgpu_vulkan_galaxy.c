@@ -922,9 +922,10 @@ struct xgpu_vulkan_image *xgpu_vulkan_galaxy_image(const struct xgpu_stream_text
 	}
 	memcpy(words, block->cam0, sizeof(words));
 	mode = block->mode;
-	/* (auto is stored on every GPU: live draws the whole image each time the
-	camera's turn shows, a few times a second) */
-	stored = mode != XGPU_GALAXY_LIVE;
+	/* (auto uses live on discrete desktop GPUs so the menu starfield pans smoothly
+	without 1-second chunked snaps, and stored on integrated/mobile GPUs) */
+	stored = mode == XGPU_GALAXY_STORED ||
+		(mode == XGPU_GALAXY_AUTO && galaxy.type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
 	changed = memcmp(entry->words, words, sizeof(words)) != 0 || entry->rows_serial != entry->pending_rows_serial;
 	if (!stored)
 	{

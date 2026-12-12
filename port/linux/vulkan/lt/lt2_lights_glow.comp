@@ -34,9 +34,9 @@ layout(local_size_x = 64) in;
 #define GLOW_SUMMARY own.jobs.y
 #define GLOW_SUMMARY_WORDS 20u
 #define GLOW_ALL 0xFFFFFFFFu
-// (every frame: 16 R2-stratified points per triangle suffice to capture emissive veins while cutting
-// per-frame glow power integration ~4x vs 64 samples)
-#define GLOW_SAMPLES 16u
+// (every frame: 8 R2-stratified points per triangle capture emissive veins across multi-triangle
+// meshes while cutting per-job GPU integration time in half)
+#define GLOW_SAMPLES 8u
 #include "lt2_glow_points.glsl"
 
 // ---------- what lt/material.glsl asks its includer for (lt/e1.frag's, copied)

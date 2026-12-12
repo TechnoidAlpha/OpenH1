@@ -1073,18 +1073,36 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     vec3 interpolated = tbn[2] * (dot(tbn[2], n) < 0.0 ? -1.0 : 1.0);
 
     // Pure-PT frosted/distant reflection fast path: when the reflection cone footprint on static
-    // non-emissive BSP is already wider than a SHaRC voxel, query SHaRC directly and skip full
-    // 6-texture material decode, 32-lamp scan, 2nd-bounce GI ray, sun, and changing-light rays.
-    if ((flags & LT2_REFLECT_PT_SHARC) != 0u && c.custom == 0)
+    // non-emissive BSP (and static scenery in rippled water reflections) is covered by a warm SHaRC
+    // voxel, query SHaRC directly and skip full 4-texture material decode, 32-lamp scan, 2nd-bounce
+    // GI ray, sun, and changing-light rays.
+    if ((flags & LT2_REFLECT_PT_SHARC) != 0u)
     {
         uint hit_mesh = c.sbt & (HIT_MESHES - 1u);
-        if (hit_mesh == table.words[LT2_BAKE_HEADER + 1u])
+        bool sharc_surf = (c.custom == 0 && hit_mesh == table.words[LT2_BAKE_HEADER + 1u]);
+#ifdef LT2_REFLECT_WATER_FAST
+        if (!sharc_surf)
+        {
+            uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+                min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+            sharc_surf = (table.words[inst_at + SCENE_INSTANCE_FLAGS] &
+                (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
+                table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
+        }
+#endif
+        if (sharc_surf)
         {
             uint ev_bits = table.words[HIT_EVALS + material * 32u + 1u];
             if ((ev_bits & EVAL_SELF_ILLUMINATION) == 0u)
             {
                 float cell_sz = sharc_cell_size(p, pass.camera[0].xyz);
-                if (c.t > cell_sz && wide >= cell_sz)
+#ifdef LT2_REFLECT_WATER_FAST
+                bool footprint_ok = (c.t > cell_sz && wide >= cell_sz) ||
+                    (c.t >= 6.0 && (wide >= 0.45 * cell_sz || lt2_reflect_alpha >= 0.08));
+#else
+                bool footprint_ok = c.t > cell_sz && wide >= cell_sz;
+#endif
+                if (footprint_ok)
                 {
                     vec3 cached_rad;
                     if (sharc_query_min(p, n, pass.camera[0].xyz, 8u, cached_rad))

@@ -95,9 +95,54 @@ void main()
 
     vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
     float wide = cone.x + cone.y * hit_t;
+    vec3 bw = vec3(1.0 - bary.x - bary.y, bary);
+    uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+    bool is_still_scenery = (table.words[inst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
+        table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
+    bool sharc_eligible = is_still_scenery && (!specular_path || (!delta && cone.y >= 0.25));
+    // Pre-texture SHaRC early-out for glossy reflections hitting distant matte, non-emissive
+    // static/translating scenery when the reflection cone footprint is wider than a SHaRC cell.
+    if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.02 && (own.seed.w & WF_FLAG_SHARC) != 0u)
+    {
+        uint ev_at = HIT_EVALS + material * 32u;
+        uint ev_bits = table.words[ev_at + 1u];
+        uint ev_class = ev_bits & 15u;
+        bool matte_non_emissive = ev_class == EVAL_CLASS_ENVIRONMENT
+            ? ((ev_bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
+                !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
+                !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0))
+            : (ev_class == EVAL_CLASS_MODEL &&
+                !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
+                !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0) &&
+                !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0));
+        if (matte_non_emissive)
+        {
+            vec3 hit_p = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
+            float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
+            if (hit_t > cell_sz && wide >= cell_sz)
+            {
+                vec3 qp = sharc_jitter_pos(hit_p, flat_n, pass.camera[0].xyz, wf_random_pair(h));
+                vec3 cached_rad;
+                if (sharc_query_min(qp, flat_n, pass.camera[0].xyz, 8u, cached_rad))
+                {
+                    if (spec_capture)
+                    {
+                        ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
+                        wf_spec_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), vec3(through_h) * cached_rad, flat_n);
+                    }
+                    else
+                        wf_result_add(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad);
+                    return;
+                }
+            }
+        }
+    }
+
     vec2 dx, dy;
     wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
 
+    material_secondary_diffuse = !specular_path;
     Material m;
     if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
     {
@@ -113,7 +158,6 @@ void main()
     if (dot(bumped, bumped) > 0.5)
         n = normalize(bumped);
 
-    vec3 bw = vec3(1.0 - bary.x - bary.y, bary);
     PtVertex v;
     v.p = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
     v.face = flat_n;
@@ -131,13 +175,6 @@ void main()
     v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
     v.foliage = wf_is_foliage_material(material);
 
-    // Static STILL scenery (trees, rocks, boulders, ferns) populates SHaRC on diffuse/rough
-    // bounce hits just like BSP; dynamic models (characters, vehicles, doors, weapons) stay live.
-    uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
-        min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
-    bool is_still_scenery = (table.words[inst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
-        table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
-    bool sharc_eligible = is_still_scenery && (!specular_path || (!delta && cone.y >= 0.25));
     if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
         (own.seed.w & WF_FLAG_SHARC) != 0u)
     {

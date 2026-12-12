@@ -185,9 +185,9 @@ each glowing instance once in about count / LT2_GLOW_REFRESH frames, not
 every one every frame (0.58 ms a frame on an RTX 4090 at a50's firefight,
 47 glowing objects) */
 #define LT2_GLOW_KEPT 512
-#define LT2_GLOW_REFRESH 8
+#define LT2_GLOW_REFRESH 4
 /* settled glows (unchanged across 2+ GPU re-sums) refresh at a slower cadence */
-#define LT2_GLOW_SETTLED_INTERVAL 60u
+#define LT2_GLOW_SETTLED_INTERVAL 240u
 struct lt2_glow_turn
 {
 	struct xgpu_vulkan_buffer *buffer;

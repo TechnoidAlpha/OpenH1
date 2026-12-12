@@ -24,6 +24,12 @@
 #ifndef MATERIAL_PT
 #define MATERIAL_PT false
 #endif
+#ifdef MATERIAL_SECONDARY_FAST
+// Set true by secondary bounce shaders on diffuse paths (!specular_path) to skip
+// neutral-mean detail maps and micro-bump fetches while preserving blended terrain
+// (type != 0), pure-multiply details, and emissives.
+bool material_secondary_diffuse = false;
+#endif
 // (xgpu_stream.h's XGPU_WORLD_RT_EVAL_*)
 #define EVAL_CLASS_ENVIRONMENT 1u
 #define EVAL_ALPHA_TESTED (1u << 10)
@@ -268,32 +274,54 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     vec4 t2 = draw_stage_texel(2, c.st[COORD_SECONDARY]);
     vec4 t3 = draw_stage_texel(3, c.st[COORD_MICRO]);
 #else
+    uint type = (bits >> 4) & 3u;
+    uint detail_fn = (bits >> 6) & 3u;
     vec4 t0 = eval_texel(table.words[at + 2u], c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE], false);
+#ifdef MATERIAL_SECONDARY_FAST
+    bool skip_detail = material_secondary_diffuse && type == 0u && detail_fn != 1u;
+    vec4 t1 = skip_detail ? vec4(0.5) :
+        eval_texel(table.words[at + 3u], c.st[COORD_PRIMARY], c.dx[COORD_PRIMARY], c.dy[COORD_PRIMARY], false);
+    vec4 t2 = skip_detail ? vec4(0.5) :
+        eval_texel(table.words[at + 4u], c.st[COORD_SECONDARY], c.dx[COORD_SECONDARY], c.dy[COORD_SECONDARY], false);
+#else
     vec4 t1 = eval_texel(table.words[at + 3u], c.st[COORD_PRIMARY], c.dx[COORD_PRIMARY], c.dy[COORD_PRIMARY], false);
     vec4 t2 = eval_texel(table.words[at + 4u], c.st[COORD_SECONDARY], c.dx[COORD_SECONDARY], c.dy[COORD_SECONDARY],
         false);
-#ifndef MATERIAL_SECONDARY_FAST
     vec4 t3 = eval_texel(table.words[at + 5u], c.st[COORD_MICRO], c.dx[COORD_MICRO], c.dy[COORD_MICRO], false);
 #endif
 #endif
+#ifdef MATERIAL_DRAW_STAGES
     uint type = (bits >> 4) & 3u;
+    uint detail_fn = (bits >> 6) & 3u;
+#endif
     vec3 r0;
     float r0a;
     // (combiner 0: the detail maps blended, by the secondary's alpha (normal) or the base's (the blended types))
     if (type == 0u)
     {
-        r0 = reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb);
-        r0a = reg((1.0 - t2.a) * t2.a + t2.a * t1.a);
-        // (combiner 1's alpha: by the base's)
-        r0a = reg(t0.a * r0a);
+#ifdef MATERIAL_SECONDARY_FAST
+        if (skip_detail)
+        {
+            r0 = t0.rgb;
+            r0a = reg(t0.a * 0.5);
+        }
+        else
+#endif
+        {
+            r0 = reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb);
+            r0a = reg((1.0 - t2.a) * t2.a + t2.a * t1.a);
+            // (combiner 1's alpha: by the base's)
+            r0a = reg(t0.a * r0a);
+            r0 = detail_function(detail_fn, t0.rgb, r0);
+        }
     }
     else
     {
         r0 = reg((1.0 - t0.a) * t2.rgb + t0.a * t1.rgb);
         r0a = type == 1u ? reg((1.0 - t0.a) * t2.a + t0.a * t1.a) : reg(t0.a);
+        // (combiner 1: the detail function with the base; combiner 2: the micro detail's)
+        r0 = detail_function(detail_fn, t0.rgb, r0);
     }
-    // (combiner 1: the detail function with the base; combiner 2: the micro detail's)
-    r0 = detail_function((bits >> 6) & 3u, t0.rgb, r0);
 #if defined(MATERIAL_DRAW_STAGES) || !defined(MATERIAL_SECONDARY_FAST)
     r0 = detail_function((bits >> 8) & 3u, r0, t3.rgb);
     r0a = reg(r0a * t3.a);
@@ -305,14 +333,35 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
 #ifdef MATERIAL_DRAW_STAGES
     // (the raster draw's: the bump map as the lightmap pass's stage 0 samples it, material_draw.frag's stage 4)
     vec4 bump = draw_stage_texel(4, c.st[COORD_BUMP]);
-#else
-    vec4 bump = eval_texel(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
-#endif
     vec3 n = 2.0 * bump.rgb - 1.0;
     vec3 bumped = tbn * n;
     m.normal = MATERIAL_PT && ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(bumped, bumped) < 1.0e-8) ?
         normalize(tbn[2]) : normalize(bumped);
     m.roughness = environment_roughness(at, bits, bump);
+#elif defined(MATERIAL_SECONDARY_FAST)
+    vec4 bump = vec4(0.5, 0.5, 1.0, 1.0);
+    if (material_secondary_diffuse && (bits & EVAL_BUMP_IS_SPECULAR_MASK) == 0u)
+    {
+        m.normal = normalize(tbn[2]);
+        m.roughness = environment_roughness(at, bits, bump);
+    }
+    else
+    {
+        bump = eval_texel(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
+        vec3 n = 2.0 * bump.rgb - 1.0;
+        vec3 bumped = tbn * n;
+        m.normal = MATERIAL_PT && ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(bumped, bumped) < 1.0e-8) ?
+            normalize(tbn[2]) : normalize(bumped);
+        m.roughness = environment_roughness(at, bits, bump);
+    }
+#else
+    vec4 bump = eval_texel(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
+    vec3 n = 2.0 * bump.rgb - 1.0;
+    vec3 bumped = tbn * n;
+    m.normal = MATERIAL_PT && ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(bumped, bumped) < 1.0e-8) ?
+        normalize(tbn[2]) : normalize(bumped);
+    m.roughness = environment_roughness(at, bits, bump);
+#endif
     vec3 s = vec3(0.0);
     if ((bits & EVAL_SELF_ILLUMINATION) != 0u)
     {
@@ -604,7 +653,14 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     vec2 base_scale = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
     vec2 detail_scale = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
     vec4 t0 = eval_texel(table.words[at + 2u], st * base_scale, dx * base_scale, dy * base_scale, false);
+#ifdef MATERIAL_SECONDARY_FAST
+    bool skip_model_detail = material_secondary_diffuse &&
+        (bits & EVAL_ENVIRONMENT_ON_MODEL) == 0u && ((bits >> 6) & 3u) != 1u;
+    vec4 t1 = skip_model_detail ? vec4(0.5) :
+        eval_texel(table.words[at + 3u], st * detail_scale, dx * detail_scale, dy * detail_scale, false);
+#else
     vec4 t1 = eval_texel(table.words[at + 3u], st * detail_scale, dx * detail_scale, dy * detail_scale, false);
+#endif
     vec4 t2 = eval_texel(table.words[at + 4u], st * base_scale, dx * base_scale, dy * base_scale, false);
     float f = reg(dot(normalize(tbn[2]), -view_axis));
     vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
@@ -617,7 +673,11 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     m.roughness = model_roughness(at);
     uint normal_slot = table.words[HIT_MATERIALS + (material << 4) + 12u];
     uint orm_slot = table.words[HIT_MATERIALS + (material << 4) + 13u];
+#ifdef MATERIAL_SECONDARY_FAST
+    if (!material_secondary_diffuse && normal_slot != 0u)
+#else
     if (normal_slot != 0u)
+#endif
     {
         vec3 rgb = eval_texel(normal_slot, st * base_scale, dx * base_scale, dy * base_scale, false).rgb;
         vec3 t = (rgb * 255.0 - 128.0) / 127.0;

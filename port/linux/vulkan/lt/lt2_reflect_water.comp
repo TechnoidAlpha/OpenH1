@@ -18,6 +18,8 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #define LT2_OWN ivec4 rectangle; ivec4 block;
+#define MATERIAL_SECONDARY_FAST
+#define LT2_REFLECT_WATER_FAST
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
 #include "lt2_water_wakes.glsl"
@@ -468,10 +470,11 @@ void main()
             }
 
             float r_met = 0.0, r_t_hit = LT2_REFLECT_REACH;
+            material_secondary_diffuse = (lt2_reflect_alpha >= 0.06);
             vec3 r_behind = lt2_reflect_ray_behind(r_origin, r_dir, refl_mask,
                 r_cone, pass.lane[LT2_LANE_REFLECT].z, r_met, r_t_hit);
-            vec3 r_glow = lt2_reflect_glow(r_origin, r_dir, r_t_hit, r_cone);
-            vec4 r_eff = lt2_effects_along(r_origin, r_dir, r_t_hit);
+            vec3 r_glow = pass.scene_at.w != 0u ? lt2_reflect_glow(r_origin, r_dir, r_t_hit, r_cone) : vec3(0.0);
+            vec4 r_eff = pass.lane[LT2_LANE_EFFECTS].x != 0u ? lt2_effects_along(r_origin, r_dir, r_t_hit) : vec4(0.0, 0.0, 0.0, 1.0);
             r_eff.rgb += r_eff.a * r_glow;
             if (lt2_luminance(r_eff.rgb) > 0.0)
                 r_met = 1.0;
