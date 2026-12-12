@@ -3200,10 +3200,15 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     vec3 diffuse, specular;
     uint winner;
     bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
-    vec3 path_thru = primary_weight * ray_through;
+#ifdef WF_HAVE_FP16
     bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && specular_path && !sharc_eligible &&
         v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
-        wf_luminance(path_thru * max(v.f0, v.f90)) >= 0.008;
+        wf_luminance(vec3(pw_h) * vec3(rt_h) * max(v.f0, v.f90)) >= 0.008;
+#else
+    bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && specular_path && !sharc_eligible &&
+        v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
+        wf_luminance(primary_weight * ray_through * max(v.f0, v.f90)) >= 0.008;
+#endif
     bool playable_bounce = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && !delta;
     int candidates = playable_bounce && lt2_sun_count() > 0 ? 2 : 4;
     bool paired = false;
@@ -3250,20 +3255,22 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     // non-SHaRC hits (mirrors, chrome, polished armor) in a SINGLE rayQueryEXT.
     // Skip terminal sky rays on sealed interior frames where neither primary pixels nor first-bounce
     // rays saw the sky. Multi-bounce closest-hit rays still evaluate sky if one escapes through an opening.
-    bool sky_seen = lt2_buffers[WF_BUF_COUNTS].words[12] != 0u;
-    bool want_sky = lt2_sky_tag_count() > 0u && (sky_seen || (own.seed.w & WF_FLAG_PLAYABLE) == 0u);
+    bool want_sky = lt2_sky_tag_count() > 0u &&
+        (lt2_buffers[WF_BUF_COUNTS].words[12] != 0u || (own.seed.w & WF_FLAG_PLAYABLE) == 0u);
 #ifdef WF_USE_SHARC
     // Unbiased Russian roulette on multi-bounce SHaRC continuation rays: dark metallic surfaces
     // (low diffuse albedo) skip most bounce-2 closest-hit BVH traversals while SHaRC averages the
     // survived samples to exact multi-bounce radiance.
-    float mb_albedo = max(v.diffuse.r, max(v.diffuse.g, v.diffuse.b));
-    float mb_prob = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
-        ? (mb_albedo >= 0.02 ? clamp(mb_albedo, 0.20, 0.85) : 0.0)
-        : 1.0;
-    bool want_multibounce = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
-        (mb_prob >= 1.0 || (mb_prob > 0.0 && wf_random(h) < mb_prob));
+    bool want_multibounce = false;
+    if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u)
+    {
+        float mb_albedo = max(v.diffuse.r, max(v.diffuse.g, v.diffuse.b));
+        float mb_p = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
+            ? (mb_albedo >= 0.02 ? clamp(mb_albedo, 0.20, 0.85) : 0.0)
+            : 1.0;
+        want_multibounce = mb_p >= 1.0 || (mb_p > 0.0 && wf_random(h) < mb_p);
+    }
 #else
-    float mb_prob = 1.0;
     bool want_multibounce = false;
 #endif
     if (want_sky || want_multibounce || want_glossy_b2)
@@ -3328,8 +3335,13 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
         if (valid && dot(v.face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
         {
             vec3 sky = want_sky ? lt2_sky_tag(b_ray) : vec3(0.0);
+#ifdef WF_HAVE_FP16
             bool need_sky_ray = want_sky && wf_luminance(sky) >= 0.002 && wf_luminance(b_w * sky) >= 0.0003 &&
-                (sharc_eligible || wf_luminance(path_thru * b_w * sky) >= 0.0004);
+                (sharc_eligible || wf_luminance(vec3(pw_h) * vec3(rt_h) * b_w * sky) >= 0.0004);
+#else
+            bool need_sky_ray = want_sky && wf_luminance(sky) >= 0.002 && wf_luminance(b_w * sky) >= 0.0003 &&
+                (sharc_eligible || wf_luminance(primary_weight * ray_through * b_w * sky) >= 0.0004);
+#endif
             bool need_mb_ray = want_multibounce && !glossy;
             bool need_glossy_b2_ray = want_glossy_b2 && glossy;
             bool need_closest_hit = need_mb_ray || need_glossy_b2_ray;
@@ -3504,7 +3516,10 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                                 {
                                     vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
                                     // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.
-                                    vec3 mb_w = min((v.diffuse / max(mb_prob, 0.20)) * pt_diffuse_share(v, b_ray), vec3(0.72));
+                                    float mb_p_hit = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
+                                        ? clamp(max(v.diffuse.r, max(v.diffuse.g, v.diffuse.b)), 0.20, 0.85)
+                                        : 1.0;
+                                    vec3 mb_w = min((v.diffuse / mb_p_hit) * pt_diffuse_share(v, b_ray), vec3(0.72));
                                     vec3 mb_add = mb_w * min(brad, vec3(8.0)) * through;
 #ifdef WF_HAVE_FP16
                                     rad_h = wf_to_f16_rad(vec3(rad_h) + mb_add);

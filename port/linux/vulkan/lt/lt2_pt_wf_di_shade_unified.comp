@@ -37,32 +37,65 @@ shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
 
 // Sample visibility once for the current changing-light distribution.
-// The flashlight has its own shadow test. A transient anywhere in the
-// contributing set refreshes GI, regardless of which light wins.
-bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint flashlight,
+// The flashlight has its own shadow test. In sparse cells (<= 8 lights) or reference mode,
+// enumerate every light deterministically; in crowded cells (> 8 lights), draw 8 unbiased RIS
+// candidates from the cell's power-weighted Vose alias table (with its 12.5% uniform defensive floor).
+bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec3 cell_ex, uint flashlight,
     out vec3 diffuse, out vec3 specular, out float total)
 {
     diffuse = specular = vec3(0.0);
     total = 0.0;
+    if (cell_ex.y == 0u)
+        return false;
     bool transient = false;
     WfUnifiedEval selected = wf_unified_eval_zero();
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x434847u)).x;
-    for (uint i = 0u; i < cell.y; ++i)
+    bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+    bool use_ris = playable && cell_ex.y > 8u;
+    if (use_ris)
     {
-        uint row = lt2_light_row(cell.x + i);
-        WfUnifiedEval light;
-        vec3 d, s;
-        if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
-            continue;
-        if (wf_di_offer(light.target, wf_random(h), total))
+        const uint RIS_DRAWS = 8u;
+        float w_sum = 0.0;
+        for (uint i = 0u; i < RIS_DRAWS; ++i)
         {
-            selected = light;
-            diffuse = d;
-            specular = s;
+            float prob;
+            uint row = lt2_sample_changing_fast(cell_ex, wf_next(h), prob);
+            if (row == 0xffffffffu || !(prob > 0.0))
+                continue;
+            WfUnifiedEval light;
+            vec3 d, s;
+            if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
+                continue;
+            float w = light.target / prob;
+            if (wf_di_offer(w, wf_random(h), w_sum))
+            {
+                selected = light;
+                diffuse = d;
+                specular = s;
+            }
+            transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
         }
-        transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
+        total = w_sum * (1.0 / float(RIS_DRAWS));
     }
-    if (selected.target > 0.0)
+    else
+    {
+        for (uint i = 0u; i < cell_ex.y; ++i)
+        {
+            uint row = lt2_light_row(cell_ex.x + i);
+            WfUnifiedEval light;
+            vec3 d, s;
+            if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
+                continue;
+            if (wf_di_offer(light.target, wf_random(h), total))
+            {
+                selected = light;
+                diffuse = d;
+                specular = s;
+            }
+            transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
+        }
+    }
+    if (selected.target > 0.0 && total > 0.0)
     {
         vec3 through = wf_changing_visible(v, origin, selected);
         diffuse = wf_di_resolve(diffuse, selected.target, total, through);
@@ -449,11 +482,12 @@ void main()
                     }
                 }
 
-                uvec2 chg_range = lt2_lights_at(v.p);
+                uvec3 chg_range_ex = lt2_lights_at_ex(v.p);
+                uvec2 chg_range = chg_range_ex.xy;
                 uint my_flashlight = lt2_changing_flashlight(chg_range);
                 vec3 changing_d, changing_s;
                 float changing_sum;
-                transient = wf_changing_direct(v, origin, pixel, chg_range, my_flashlight,
+                transient = wf_changing_direct(v, origin, pixel, chg_range_ex, my_flashlight,
                     changing_d, changing_s, changing_sum);
                 diffuse += changing_d;
                 specular += changing_s;

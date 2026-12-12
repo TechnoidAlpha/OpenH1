@@ -537,8 +537,14 @@ static uint32_t lt2_reflect_glass_block(struct xgpu_vulkan_image *layer, int all
 		return 1u;
 	if (given)
 		return (uint32_t)given;
-	if (layer && reflect.kept_pt_mode && xgpu_vulkan_image_description(layer)->width >= 1920u)
-		block = 2u;
+	if (layer && reflect.kept_pt_mode)
+	{
+		uint32_t w = xgpu_vulkan_image_description(layer)->width;
+		if (w >= 3200u)
+			block = 4u;
+		else if (w >= 1920u)
+			block = 2u;
+	}
 	return block;
 }
 

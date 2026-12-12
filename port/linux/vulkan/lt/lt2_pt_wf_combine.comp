@@ -293,6 +293,14 @@ void main()
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(hit_distance, 0.0, 0.0, 0.0));
 
+    // Cache reprojected previous pixel and surface across GI and Glossy temporal reuse so glossy
+    // pixels (both gi_eligible and spec_eligible) only reproject and fetch DI_SURF_PREV once.
+    bool cached_prev_ok = false;
+    bool cached_prev_valid = false;
+    ivec2 cached_prev_px = ivec2(0);
+    uvec4 cached_prev_surf = uvec4(0u);
+    uint cached_owner = 0u;
+
     if (gi_eligible)
     {
         // Fused ReSTIR GI Temporal Reuse (Ouyang et al. 2021 + Bitterli 2022 2-way Pairwise MIS).
@@ -305,6 +313,7 @@ void main()
         else
         {
             uint owner = surf0.z;
+            cached_owner = owner;
             vec3 x_p = pass.camera[0].xyz + lt2_pixel_ray(pixel, owner) * depth;
             vec3 n_p_f = lt2_unfold(unpackSnorm4x8(surf0.w >> 16u).xy);
             vec3 face_p_f = lt2_unfold(unpackSnorm2x16(surf0.x));
@@ -348,9 +357,13 @@ void main()
             {
                 uint motion = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel).w;
                 ivec2 prev;
-                if (previous_pixel(pixel, x_p, owner, motion, prev))
+                cached_prev_ok = true;
+                cached_prev_valid = previous_pixel(pixel, x_p, owner, motion, prev);
+                if (cached_prev_valid)
                 {
+                    cached_prev_px = prev;
                     uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
+                    cached_prev_surf = prev_surf;
                     float prev_depth = uintBitsToFloat(prev_surf.y);
                     bool is_fp_gi = lt2_first_person(owner);
                     float expected = is_fp_gi ? depth : length(x_p - pass.previous[0].xyz);
@@ -568,10 +581,16 @@ void main()
     if ((own.seed.w & WF_FLAG_SPEC_HISTORY) != 0u && pass.size.w == 0)
     {
         ivec2 s_prev;
-        if (previous_pixel(pixel, sv.p, sv.owner, s_guide.w, s_prev) &&
-            wf_glossy_history(interleaved, s_M0, s_prev))
+        bool have_s_prev = (cached_prev_ok && cached_owner == sv.owner)
+            ? cached_prev_valid
+            : previous_pixel(pixel, sv.p, sv.owner, s_guide.w, s_prev);
+        if (cached_prev_ok && cached_owner == sv.owner)
+            s_prev = cached_prev_px;
+        if (have_s_prev && wf_glossy_history(interleaved, s_M0, s_prev))
         {
-            uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, s_prev);
+            uvec4 prev_surf = (cached_prev_ok && cached_owner == sv.owner)
+                ? cached_prev_surf
+                : lt2_fetch_uint(WF_IMG_DI_SURF_PREV, s_prev);
             float prev_depth = uintBitsToFloat(prev_surf.y);
             bool is_fp = lt2_first_person(sv.owner);
             float expected = is_fp ? s_depth : length(sv.p - pass.previous[0].xyz);
