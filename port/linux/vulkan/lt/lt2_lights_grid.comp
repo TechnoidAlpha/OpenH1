@@ -2,7 +2,7 @@
 //
 // lt2, lane D: GPU-computed 128x128x64 changing-light world grid (xgpu_vulkan_lt2_lights.c,
 // xgpu_vulkan_lt2_lights_grid.h). Each 4x4x4 workgroup (64 threads) processes one 16x16x16 wu
-// brick: cooperatively culls up to 512 active changing lights against the brick's cell AABB and
+// brick: cooperatively culls up to 1024 active changing lights against the brick's cell AABB and
 // world-space bounding box into shared memory, fast-exits empty bricks, then computes exact
 // per-cell reach, top-32 strongest lights (preserving highest-priority explicit flashlight),
 // 31-bit integer PT importance-sampling CDF, and writes LT2_IMAGE_OWN_LIGHTS strictly for
@@ -14,6 +14,8 @@
 //   words  8..11: lum, floor2, inv_range2, rad
 //   word  12    : aux (line_h for LINE, gel_cos for has_gel, cone_cos for SPOT without gel, else 0)
 //   words 13..15: packed int16 cell AABB (min | (max << 16)) for x, y, z
+// With flags_cap.w set, active_count * 16 words are followed by one 5:5:4
+// brick index per dispatched group, including the previous lights' vacated bricks.
 // Output buffer LT2_LISTS_BUFFER (LT2_BUFFER_OWN_LIGHTS + 2): words[0] is the bump allocator cursor
 // (reset to 1u before dispatch); per-cell lists written starting at allocated offset `first`.
 
@@ -92,7 +94,13 @@ void main()
         s_brick_count = 0u;
     barrier();
 
-    ivec3 brick_min_c = own.origin_count.xyz + ivec3(gl_WorkGroupID.xyz) * 4;
+    uvec3 brick = gl_WorkGroupID.xyz;
+    if (own.flags_cap.w != 0u)
+    {
+        uint id = lt2_buffers[LT2_GRID_META_BUFFER].words[uint(own.origin_count.w) * 16u + brick.x];
+        brick = uvec3(id & 31u, (id >> 5u) & 31u, id >> 10u);
+    }
+    ivec3 brick_min_c = own.origin_count.xyz + ivec3(brick) * 4;
     ivec3 brick_max_c = brick_min_c + ivec3(3);
     vec3 brick_low = vec3(brick_min_c) * LT2_CELL - LT2_CELL_MARGIN;
     vec3 brick_high = vec3(brick_max_c + 1) * LT2_CELL + LT2_CELL_MARGIN;
@@ -156,7 +164,7 @@ void main()
     }
     barrier();
 
-    ivec3 c = own.origin_count.xyz + ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 c = brick_min_c + ivec3(gl_LocalInvocationID.xyz);
     ivec3 m = c & ivec3(127, 127, 63);
     ivec2 coord = ivec2(m.x, m.z * 128 + m.y);
     uint brick_n = min(s_brick_count, MAX_ACTIVE_LIGHTS);
