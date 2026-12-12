@@ -566,23 +566,47 @@ void main()
 
                 // Deterministic directional sun evaluation (outside ReSTIR DI):
                 // 1 clean spatiotemporal blue-noise soft-disk shadow ray per sun-facing pixel.
-                // Eliminates sun-vs-lamp reservoir starvation and shadow-edge collapse/flicker.
+                // Evaluates sun visibility directly via wf_visible() (avoiding a second inlined
+                // wf_persistent_visible branch) so shadow edges never collapse or flicker.
                 {
                     int sun_count = lt2_sun_count();
-                    for (int s = 0; s < sun_count; ++s)
+                    if (sun_count > 0)
                     {
-                        WfUnifiedEval sun_ev;
-                        if (!wf_unified_eval_sun(v, uint(s), wf_sample_pair(pixel, 3u + uint(s)), sun_ev))
-                            continue;
-                        vec3 sun_through = wf_persistent_visible(v, origin, WF_DI_CLASS_SUN, sun_ev);
-                        if (wf_luminance(sun_through) > 0.0)
+                        float cam_dist = length(pass.camera[0].xyz - v.p);
+                        vec3 sun_origin = lt2_first_person(v.owner)
+                            ? origin
+                            : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12)));
+                        for (int s = 0; s < sun_count; ++s)
                         {
-                            saw_sun = true;
-                            vec3 sun_e = sun_ev.e * sun_through;
-                            bool back_foliage = (sun_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
-                            diffuse += sun_e * pt_diffuse_share(v, back_foliage ? -sun_ev.l_dir : sun_ev.l_dir);
-                            if ((sun_ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
-                                specular += sun_e * wf_unified_specular(v, sun_ev.l_dir, WF_DI_CLASS_SUN, false, false);
+                            Lt2Light sun = lt2_sun(s);
+                            vec3 sun_axis = normalize(sun.axis.xyz);
+                            vec3 l_raw = lt2_sun_direction(s, wf_sample_pair(pixel, 3u + uint(s)));
+                            float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
+                            float disk_w = smoothstep(0.02, 0.22, grazing_sun);
+                            vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
+                            float nl = dot(v.n, l_dir);
+                            float fl = dot(v.face, l_dir);
+                            if (nl > 0.0 && fl > 0.0)
+                            {
+                                vec3 sun_through = wf_visible(sun_origin, l_dir, lt2_sun_reach(sun), v.cone);
+                                if (wf_luminance(sun_through) > 0.0)
+                                {
+                                    saw_sun = true;
+                                    vec3 sun_e = sun.colour.rgb * nl * sun_through;
+                                    diffuse += sun_e * pt_diffuse_share(v, l_dir);
+                                    specular += sun_e * pt_specular(v, l_dir);
+                                }
+                            }
+                            else if (v.foliage && nl < 0.0 && fl < 0.0)
+                            {
+                                vec3 back_origin = v.p - v.face * wf_lift(v.p);
+                                vec3 sun_through = wf_visible(back_origin, l_dir, lt2_sun_reach(sun), v.cone);
+                                if (wf_luminance(sun_through) > 0.0)
+                                {
+                                    saw_sun = true;
+                                    diffuse += sun.colour.rgb * (-nl * 0.35) * sun_through * pt_diffuse_share(v, -l_dir);
+                                }
+                            }
                         }
                     }
                 }

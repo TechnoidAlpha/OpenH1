@@ -8,6 +8,7 @@
 #define WF_HAVE_SUBGROUP_SHARC 1
 #define WF_HAVE_FP16 1
 #define MATERIAL_PT true
+#define MATERIAL_SECONDARY_FAST
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
 #include "lt2_material.glsl"
@@ -141,6 +142,7 @@ void main()
     vec2 dx, dy;
     wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
 
+    material_secondary_diffuse = !specular_path;
     Material m;
     if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
     {
