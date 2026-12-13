@@ -12,6 +12,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define WF_HAVE_FP16 1
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -20,10 +21,18 @@
 #include "lt2_pt_reproject.glsl"
 #include "fog.glsl"
 #include "pt_display.glsl"
-#define WF_NEED_RAY_OPS
+// Wave 16A: ZERO rayQueryEXT / WF_NEED_RAY_OPS in resolve_rr -> pure ALU/LDS at 2x occupancy.
+// Queued visibility rays are traced by compacted indirect lt2_pt_wf_vis_fixup.comp.
 #include "lt2_pt_wf_common.glsl"
 #include "lt2_pt_wf_budget.glsl"
 #include "lt2_pt_wf_compose.glsl"
+
+#define WF_VIS_FLAG_GLOSSY      (1u << 8u)
+#define WF_VIS_FLAG_HAS_NEXT    (1u << 9u)
+#define WF_VIS_FLAG_SKIP        (1u << 10u)
+#define WF_VIS_FLAG_COMPOSE_OUT (1u << 11u)
+#define WF_VIS_FLAG_COMPOSE_AIR (1u << 12u)
+#define WF_VIS_FLAG_RR_GUIDES   (1u << 13u)
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -158,6 +167,13 @@ void main()
     bool traced_glossy = false;
     bool sky_empty = true;
     float hit_distance = 0.0;
+    // Deferred compacted visibility jobs (Wave 16A)
+    bool q_spec_vis = false;
+    vec3 q_spec_origin = vec3(0.0), q_spec_dir = vec3(0.0), q_spec_delta = vec3(0.0);
+    float q_spec_tmax = 0.0, q_spec_fdist = 0.0;
+    bool q_gi_vis = false;
+    vec3 q_gi_origin = vec3(0.0), q_gi_dir = vec3(0.0), q_gi_ddiff = vec3(0.0), q_gi_dspec = vec3(0.0);
+    float q_gi_tmax = 0.0;
     vec3 diffuse = vec3(0.0);
     vec3 specular = vec3(0.0);
 
@@ -694,23 +710,21 @@ void main()
                 }
                 if (t_max > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
                 {
-                    bool vis_ok = true;
-                    if (wf_needs_visibility(picked_neighbor, true, spec_pos_packed.w,
-                        playable, v.owner, pixel, t_max, is_sky))
-                    {
-                        wf_ray_mask = wf_path_mask(v.owner);
-                        vis_ok = wf_luminance(wf_visible(origin, ray_dir, t_max, v.cone)) > 0.0;
-                    }
+                    bool need_vis = wf_needs_visibility(picked_neighbor, true, spec_pos_packed.w,
+                        playable, v.owner, pixel, t_max, is_sky);
                     PtVertex vs = v;
                     vs.roughness = max(v.roughness, 0.10);
-                    if (vis_ok)
+                    spec_rad = vec3(sel_L) * pt_specular(vs, wi) * max(dot(v.n, wi), 0.0) * sel_W;
+                    float fdist = min(1.0 / wf_reflected_disparity(v.p, sel_pos), 65000.0);
+                    hit_dist = disparity_sum > 0.0 ? min(w_sum / disparity_sum, 65000.0) : fdist;
+                    if (need_vis)
                     {
-                        spec_rad = vec3(sel_L) * pt_specular(vs, wi) * max(dot(v.n, wi), 0.0) * sel_W;
-                        hit_dist = disparity_sum > 0.0 ? min(w_sum / disparity_sum, 65000.0)
-                            : min(1.0 / wf_reflected_disparity(v.p, sel_pos), 65000.0);
+                        q_spec_vis = true;
+                        q_spec_origin = origin;
+                        q_spec_dir = ray_dir;
+                        q_spec_tmax = t_max;
+                        q_spec_fdist = fdist;
                     }
-                    else
-                        hit_dist = min(1.0 / wf_reflected_disparity(v.p, sel_pos), 65000.0);
                 }
             }
             if (hit_dist == 0.0)
@@ -719,11 +733,22 @@ void main()
                 if (fallback_pos.w != 0.0)
                     hit_dist = min(1.0 / wf_reflected_disparity(v.p, fallback_pos), 65000.0);
             }
+            vec3 spec_no_vis = vec3(0.0);
 #if WF_DIRECTIONAL
-            spec_rad += wf_unpack_rgb9e5(local_packed);
+            vec3 local_dir_rad = wf_unpack_rgb9e5(local_packed);
+            spec_rad += local_dir_rad;
+            spec_no_vis = local_dir_rad;
+            if (playable && wf_luminance(spec_no_vis) > 12.0)
+                spec_no_vis = wf_gi_clamp_radiance(spec_no_vis, 12.0);
 #endif
             if (playable && wf_luminance(spec_rad) > 12.0)
                 spec_rad = wf_gi_clamp_radiance(spec_rad, 12.0);
+            if (q_spec_vis)
+            {
+                q_spec_delta = max(spec_rad - spec_no_vis, vec3(0.0));
+                if (!any(greaterThan(q_spec_delta, vec3(1.0e-5))))
+                    q_spec_vis = false;
+            }
             specular += spec_rad;
             if (any(isnan(specular)) || any(isinf(specular)))
                 specular = vec3(0.0);
@@ -1024,26 +1049,28 @@ void main()
                 }
                 if (t_max > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
                 {
-                    bool vis_ok = true;
-                    if (wf_needs_visibility(picked_neighbor, false, gi_pos_packed.w,
-                        playable, v.owner, pixel, t_max, is_sky))
+                    bool need_vis = wf_needs_visibility(picked_neighbor, false, gi_pos_packed.w,
+                        playable, v.owner, pixel, t_max, is_sky);
+                    gi_raw = vec3(sel_L) * max(dot(v.n, wi), 0.0) * sel_W;
+                    gi_irrad = gi_raw * pt_diffuse_share(v, wi);
+                    if (playable)
                     {
-                        wf_ray_mask = wf_path_mask(v.owner);
-                        vis_ok = wf_luminance(wf_visible(origin, ray_dir, t_max, v.cone)) > 0.0;
+                        gi_raw = wf_gi_clamp_radiance(gi_raw, 5.0);
+                        gi_irrad = wf_gi_clamp_radiance(gi_irrad, 5.0);
                     }
-                    if (vis_ok)
+                    if (need_vis)
                     {
-                        gi_raw = vec3(sel_L) * max(dot(v.n, wi), 0.0) * sel_W;
-                        gi_irrad = gi_raw * pt_diffuse_share(v, wi);
-                        if (playable)
-                        {
-                            gi_raw = wf_gi_clamp_radiance(gi_raw, 5.0);
-                            gi_irrad = wf_gi_clamp_radiance(gi_irrad, 5.0);
-                        }
+                        q_gi_vis = true;
+                        q_gi_origin = origin;
+                        q_gi_dir = ray_dir;
+                        q_gi_tmax = t_max;
                     }
                 }
             }
 
+            vec3 diff_no_vis = max(diffuse, vec3(0.0));
+            if (any(isnan(diff_no_vis)) || any(isinf(diff_no_vis)))
+                diff_no_vis = vec3(0.0);
             diffuse += gi_irrad;
             if (any(isnan(diffuse)) || any(isinf(diffuse)))
                 diffuse = vec3(0.0);
@@ -1053,7 +1080,14 @@ void main()
                 vec3 env_hint = max(diffuse + specular, vec3(0.0));
                 vec3 fp_floor = min(env_hint * 0.03, vec3(0.03)) + vec3(0.018);
                 diffuse = max(diffuse, fp_floor);
+                if (q_gi_vis)
+                {
+                    vec3 env_no = max(diff_no_vis + specular, vec3(0.0));
+                    vec3 fp_no = min(env_no * 0.03, vec3(0.03)) + vec3(0.018);
+                    diff_no_vis = max(diff_no_vis, fp_no);
+                }
             }
+            vec3 fold_spec_added = vec3(0.0);
             if (!spec_eligible && any(greaterThan(gi_raw, vec3(0.0))))
             {
                 bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
@@ -1063,10 +1097,18 @@ void main()
                     vec3 fold_spec = wf_spec_env_albedo(v.f0, v.f90, v.roughness, max(dot(v.n, v.v), 0.0)) * gi_raw;
                     if (playable)
                         fold_spec = wf_gi_clamp_radiance(fold_spec, 5.0);
-                    specular = max(specular + fold_spec, vec3(0.0));
+                    fold_spec_added = max(fold_spec, vec3(0.0));
+                    specular = max(specular + fold_spec_added, vec3(0.0));
                     if (sel_pos.w != 0.0)
                         hit_dist = sel_pos.w < 0.0 ? 65000.0 : clamp(length(sel_pos.xyz - v.p), 0.0, 65000.0);
                 }
+            }
+            if (q_gi_vis)
+            {
+                q_gi_ddiff = max(diffuse - diff_no_vis, vec3(0.0));
+                q_gi_dspec = fold_spec_added;
+                if (!any(greaterThan(q_gi_ddiff, vec3(1.0e-5))) && !any(greaterThan(q_gi_dspec, vec3(1.0e-5))))
+                    q_gi_vis = false;
             }
         }
     }
@@ -1091,16 +1133,81 @@ void main()
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(final_dist, 0.0, 0.0, 0.0));
     // Left half = diffuse (for forward transparents & decals). Right half = specular
-    // (only needed when not composing inline, e.g. non-RR lt2_pt_resolve.comp).
+    // (only needed when not composing inline, OR on queued visibility pixels so vis_fixup can recompose).
+    bool queued_vis = q_spec_vis || q_gi_vis;
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
-    if (!compose_out)
+    if (!compose_out || queued_vis)
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(v.roughness, 0.0, 1.0)));
     if (compose_out)
     {
         vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
         if (albedo.a < 0.5)
+        {
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
+            queued_vis = false;
+        }
         else
             wf_compose_opaque(pixel, words, albedo.rgb, diffuse, specular, compose_air, rr_guides);
+    }
+
+    if (queued_vis)
+    {
+        uint n_slots = uint(q_spec_vis) + uint(q_gi_vis);
+        uint sg_total = subgroupAdd(n_slots);
+        uint sg_off = subgroupExclusiveAdd(n_slots);
+        uint sg_base = 0u;
+        if (subgroupElect() && sg_total > 0u)
+        {
+            sg_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[279u], sg_total);
+            wf_indirect_update(276u, min(sg_base, own.wf.z), min(sg_base + sg_total, own.wf.z));
+        }
+        uint slot = subgroupBroadcastFirst(sg_base) + sg_off;
+        if (slot + n_slots <= own.wf.z)
+        {
+            uint px_pack = (uint(pixel.x) & 0xFFFFu) | ((uint(pixel.y) & 0xFFFFu) << 16u);
+            uint common_flags = (wf_path_mask(v.owner) & 0xFFu)
+                | (compose_out ? WF_VIS_FLAG_COMPOSE_OUT : 0u)
+                | (compose_air ? WF_VIS_FLAG_COMPOSE_AIR : 0u)
+                | (rr_guides ? WF_VIS_FLAG_RR_GUIDES : 0u);
+            uint cone_pack = packHalf2x16(v.cone);
+            if (q_spec_vis)
+            {
+                uint rb = slot * 8u;
+                uint hb = slot * 6u;
+                lt2_buffers[WF_BUF_RAYS].words[rb + 0u] = floatBitsToUint(q_spec_origin.x);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 1u] = floatBitsToUint(q_spec_origin.y);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 2u] = floatBitsToUint(q_spec_origin.z);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 3u] = floatBitsToUint(q_spec_tmax);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 4u] = floatBitsToUint(q_spec_dir.x);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 5u] = floatBitsToUint(q_spec_dir.y);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 6u] = floatBitsToUint(q_spec_dir.z);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 7u] = cone_pack;
+                lt2_buffers[WF_BUF_HITS].words[hb + 0u] = px_pack;
+                lt2_buffers[WF_BUF_HITS].words[hb + 1u] = common_flags | WF_VIS_FLAG_GLOSSY
+                    | (q_gi_vis ? WF_VIS_FLAG_HAS_NEXT : 0u);
+                lt2_buffers[WF_BUF_HITS].words[hb + 2u] = 0u;
+                lt2_buffers[WF_BUF_HITS].words[hb + 3u] = wf_pack_rgb9e5(q_spec_delta);
+                lt2_buffers[WF_BUF_HITS].words[hb + 4u] = floatBitsToUint(q_spec_fdist);
+                slot++;
+            }
+            if (q_gi_vis)
+            {
+                uint rb = slot * 8u;
+                uint hb = slot * 6u;
+                lt2_buffers[WF_BUF_RAYS].words[rb + 0u] = floatBitsToUint(q_gi_origin.x);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 1u] = floatBitsToUint(q_gi_origin.y);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 2u] = floatBitsToUint(q_gi_origin.z);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 3u] = floatBitsToUint(q_gi_tmax);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 4u] = floatBitsToUint(q_gi_dir.x);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 5u] = floatBitsToUint(q_gi_dir.y);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 6u] = floatBitsToUint(q_gi_dir.z);
+                lt2_buffers[WF_BUF_RAYS].words[rb + 7u] = cone_pack;
+                lt2_buffers[WF_BUF_HITS].words[hb + 0u] = px_pack;
+                lt2_buffers[WF_BUF_HITS].words[hb + 1u] = common_flags | (q_spec_vis ? WF_VIS_FLAG_SKIP : 0u);
+                lt2_buffers[WF_BUF_HITS].words[hb + 2u] = wf_pack_rgb9e5(q_gi_ddiff);
+                lt2_buffers[WF_BUF_HITS].words[hb + 3u] = wf_pack_rgb9e5(q_gi_dspec);
+                lt2_buffers[WF_BUF_HITS].words[hb + 4u] = 0u;
+            }
+        }
     }
 }

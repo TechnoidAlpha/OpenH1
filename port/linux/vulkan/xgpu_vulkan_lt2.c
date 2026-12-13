@@ -1033,6 +1033,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 	if (!strcmp(base_name, "lt2_pt_wf_di_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_vis_fixup.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_shade_bsp.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_shade_model.comp") ||
 		!strcmp(base_name, "lt2_pt_regir_build.comp") ||
@@ -3213,7 +3214,10 @@ void xgpu_vulkan_lt2_prepare(void)
 			{
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_reuse.comp");
 				if (pt.fused_resolve_on)
+				{
 					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_resolve_rr.comp");
+					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_vis_fixup.comp");
+				}
 			}
 			if (pt.sharc_on)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_sharc_resolve.comp");
@@ -3861,7 +3865,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int writes_shade_bsp[7];
 	int writes_shade_model[6];
 	int writes_combine[7];
-	int writes_reuse[10];
+	int writes_reuse[14];
 	int writes_sharc[1];
 	int di_raygen_wc = 5, trace_wc = 4;
 	int fuse_compose_ready = 0, use_fused_resolve = 0, use_fused_di = 0;
@@ -4469,7 +4473,14 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			"lt2_pt_wf_resolve_rr.comp@2",
 			"lt2_pt_wf_resolve_rr.comp@3",
 		};
+		static const char *const vis_fixup_variants[4] = {
+			"lt2_pt_wf_vis_fixup.comp@0",
+			"lt2_pt_wf_vis_fixup.comp@1",
+			"lt2_pt_wf_vis_fixup.comp@2",
+			"lt2_pt_wf_vis_fixup.comp@3",
+		};
 		int reuse_wc = 1, fuse_compose = rr && fuse_compose_ready;
+		int use_vis_fixup = use_fused_resolve && (use_restir_gi || use_restir_spec);
 		uint32_t res_spec = (fuse_rr_guides ? 1u : 0u) | (fuse_compose ? 2u : 0u);
 		const char *resolve_kernel = use_fused_resolve ?
 			((use_restir_gi || use_restir_spec) ? resolve_rr_variants[res_spec] : "lt2_pt_wf_compose_rr.comp") :
@@ -4530,6 +4541,14 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		}
 		if (use_fused_resolve)
 			wf.wf[3] = pt.spec_max_m;
+		if (use_vis_fixup)
+		{
+			if (!lt2_fill(frame, slot_counts, 1104u, 16u, 0, NULL))
+				return 0;
+			writes_reuse[reuse_wc++] = LT2_WRITES_BUFFER(slot_counts);
+			writes_reuse[reuse_wc++] = LT2_WRITES_BUFFER(slot_rays);
+			writes_reuse[reuse_wc++] = LT2_WRITES_BUFFER(slot_hits);
+		}
 		if (!xgpu_vulkan_lt2_dispatch(frame, resolve_kernel,
 			groups, &wf, sizeof(wf), writes_reuse, reuse_wc))
 		{
@@ -4538,6 +4557,30 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			pt.gi_valid = 0;
 			pt.spec_valid = 0;
 			return 0;
+		}
+		if (use_vis_fixup)
+		{
+			int writes_vis[4];
+			int vis_wc = 0;
+
+			writes_vis[vis_wc++] = LT2_IMAGE_FINAL;
+			if (fuse_rr_guides)
+				writes_vis[vis_wc++] = LT2_IMAGE_PT_RR_DISTANCE;
+			if (fuse_compose)
+			{
+				writes_vis[vis_wc++] = LT2_IMAGE_COMPOSE_OUT;
+				if (fuse_rr_guides && pt.rr_pre_transp)
+					writes_vis[vis_wc++] = img_pre_transp;
+			}
+			if (!xgpu_vulkan_lt2_dispatch_indirect(frame, vis_fixup_variants[res_spec], slot_counts, 1104u,
+				&wf, sizeof(wf), writes_vis, vis_wc))
+			{
+				if (fuse_compose)
+					xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, NULL);
+				pt.gi_valid = 0;
+				pt.spec_valid = 0;
+				return 0;
+			}
 		}
 		if (fuse_compose)
 		{

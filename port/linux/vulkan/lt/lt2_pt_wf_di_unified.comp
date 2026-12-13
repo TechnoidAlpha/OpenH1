@@ -437,14 +437,28 @@ void main()
         }
 
         // Visibility ray 1: validate initial winning candidate before temporal reuse.
+        // Wave 16B: when fresh ReGIR picked the exact same static lamp that was already
+        // verified clear on this static BSP pixel last frame, skip Ray 1 on 3 of 4 rotating
+        // 8x8 tile phases (still re-validates every 4 frames for moving dynamic occluders).
         origin = wf_primary_origin(v.p, v.face, v.owner);
         if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
-            vec3 through = wf_persistent_visible(v, origin, chosen_cls, chosen_ev);
-            if (!(wf_luminance(through) > 0.0))
-                W_curr = 0.0;
+            uint r1_phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
+            bool same_verified_static = has_prev && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
+                (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u &&
+                v.owner == 0u && prev_surf.z == 0u &&
+                chosen_cls == (prev_res.x >> 30u) && chosen_payload == (prev_res.x & 0x3FFFFFFFu) &&
+                ((r1_phase & 3u) != 0u);
+            if (same_verified_static)
+                init_verified_clear = true;
             else
-                init_verified_clear = !any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
+            {
+                vec3 through = wf_persistent_visible(v, origin, chosen_cls, chosen_ev);
+                if (!(wf_luminance(through) > 0.0))
+                    W_curr = 0.0;
+                else
+                    init_verified_clear = !any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
+            }
         }
     }
 
@@ -549,7 +563,8 @@ void main()
                 ((own.seed.w & WF_FLAG_PLAYABLE) != 0u);
             uint phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
             bool will_spatial = (M_curr < 8u) || (v.roughness < 0.45);
-            bool trace_ray2 = !static_bsp || (will_spatial ? ((phase & 3u) == 0u) : ((phase & 1u) == 0u));
+            // Wave 16B: unify static-BSP temporal Ray 2 onto 1-in-4 rotating 8x8 tile cadence.
+            bool trace_ray2 = !static_bsp || ((phase & 3u) == 0u);
             if (trace_ray2)
             {
                 vec3 through = wf_persistent_visible(v, origin, chosen_cls, prev_ev);
