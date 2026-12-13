@@ -418,6 +418,16 @@ void main()
             em *= em_mapped / em_peak;
         }
         vec3 radiance = lit + max(reflected_light.rgb, vec3(0.0)) + em;
+        // Procedural path-traced wet blood puddle clearcoat & meniscus catchlight (lt/decal_blood.frag):
+        // Driven purely by real path-traced room lighting (zero glow in darkness).
+        if (pass.sizes.x == 1 && decal.a >= 64.0)
+        {
+            float wet = clamp((decal.a - 64.0) * (1.0 / 64.0), 0.0, 1.0);
+            vec3 pt_refl = max(reflected_light.rgb, vec3(0.0));
+            vec3 pt_diff = max(diffuse_light.rgb, vec3(0.0));
+            vec3 clearcoat = pt_refl * (0.48 * wet) + (pt_diff * 0.24 + pt_refl * 0.32) * (wet * wet);
+            radiance += clearcoat;
+        }
         vec3 seen = fogged_linear(pixel, words, radiance, air) * read.exposure;
         bool rr_target = (read.flags & LT2_READ_PT_RR) != 0u;
         seen = pt_shoulder(seen, rr_target);

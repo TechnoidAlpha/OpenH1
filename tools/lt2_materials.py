@@ -40,6 +40,11 @@ def problems(text: str) -> list:
                 if not isinstance(value, bool):
                     found.append(f"{path!r}: {key}: expected true or false")
                 continue
+            if key == "specular_tint":
+                if not (isinstance(value, list) and len(value) == 3 and
+                        all(not isinstance(c, bool) and isinstance(c, (int, float)) and 0.0 <= c <= 1.0 for c in value)):
+                    found.append(f"{path!r}: specular_tint: expected [r, g, b] in 0..1")
+                continue
             if key == "reason":
                 if not isinstance(value, str):
                     found.append(f"{path!r}: reason: not a string")

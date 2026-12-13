@@ -523,7 +523,6 @@ static uint32_t lt2_reflect_glass_block(struct xgpu_vulkan_image *layer, int all
 {
 	static int given;
 	static unsigned seen;
-	uint32_t block = 1u;
 
 	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 	{
@@ -537,9 +536,10 @@ static uint32_t lt2_reflect_glass_block(struct xgpu_vulkan_image *layer, int all
 		return 1u;
 	if (given)
 		return (uint32_t)given;
-	if (layer && reflect.kept_pt_mode && xgpu_vulkan_image_description(layer)->width >= 1920u)
-		block = 2u;
-	return block;
+	/* Native 1x1 per-pixel reflections for crisp 4K clear & etched glass (avoids 2x2 block
+	   staircases and false frosted-blur misclassification on etched floor panels). */
+	(void)layer;
+	return 1u;
 }
 
 /* a layer's reflection (the glass's or the water's kernel): over one or more

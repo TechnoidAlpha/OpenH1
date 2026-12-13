@@ -31,8 +31,21 @@
 #define LT2_MATERIAL_REFLECTANCE 4u
 #define LT2_MATERIAL_BODY 5u
 #define LT2_MATERIAL_BUMP_SCALE 6u
+#define LT2_MATERIAL_SPECULAR_TINT_BIT (1u << 9u)
 // Clear materials range from water (0.02) through diamond (0.17); higher table F0 denotes a conductor.
 #define LT2_REFLECT_CONDUCTOR 0.2
+
+bool lt2_material_specular_tint(uint material, out vec3 tint)
+{
+    tint = vec3(1.0);
+    if (material >= LT2_MATERIALS_MOST)
+        return false;
+    uint set = lt2_buffers[LT2_MATERIALS_BUFFER].words[material * LT2_MATERIALS_WORDS];
+    if ((set & LT2_MATERIAL_SPECULAR_TINT_BIT) == 0u)
+        return false;
+    tint = vec3(float((set >> 10u) & 127u), float((set >> 17u) & 127u), float((set >> 24u) & 127u)) * (1.0 / 127.0);
+    return true;
+}
 
 // The authored material key, or the triangle's evaluated shader in an older
 // frame. The path tracer and its reconstruction guides must agree on this.

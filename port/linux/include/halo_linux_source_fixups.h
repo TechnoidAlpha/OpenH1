@@ -439,6 +439,7 @@ port/linux/src/d3d8_device.c): query fitted params for a sky shader and bind
 them into draw_material[0..7] around its draw (NULL to clear) */
 int sky_planets_shader_params(const void *shader, float out_params[8]);
 void halo_sky_planet_draw(const float params[8]);
+void halo_decal_blood_draw(int sprite_seed);
 /* (display.ray_traced_lighting) the sky render_sky draws for the light
 pass's sky light where the view sees none (lt_lights.c: the level's sky,
 the one its light list's suns are of), NONE where none is (the pass off,

@@ -453,7 +453,7 @@ void main()
                             trace_l = normalize(mix_geom);
                     }
                 }
-                trace_alpha = clamp(raw_alpha * mix(1.0, 1.55, frost), 0.0, 0.45);
+                trace_alpha = clamp(raw_alpha * 0.50, 0.0, 0.14);
             }
             // Keep every active 2x2 block traced (avoid 1-in-8 checkerboard macro-blocking on bumpy glass floors).
             share_frosted = false;

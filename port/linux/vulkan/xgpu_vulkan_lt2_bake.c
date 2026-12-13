@@ -4062,13 +4062,52 @@ static uint32_t lt2_bvh_build_recursive(const struct lt2_bvh_leaf *leaves, uint3
 	return node_idx;
 }
 
+static uint64_t lt2_bvh_assign_subtrees(uint32_t *out_words, uint32_t node_idx, int depth,
+	uint32_t *next_sid, int cur_sid, uint32_t node_masks_at, uint8_t *lamp_sids, uint32_t lamp_count)
+{
+	uint32_t base = LT2_LAMP_BVH_HEADER + node_idx * LT2_LAMP_BVH_NODE_WORDS;
+	uint32_t meta = out_words[base + 7u];
+	int is_leaf = (meta & 0x80000000u) != 0u;
+	uint64_t mask;
+
+	if (cur_sid < 0 && (depth >= 6 || is_leaf))
+	{
+		cur_sid = (int)(*next_sid < 63u ? (*next_sid)++ : 63u);
+	}
+	if (is_leaf)
+	{
+		uint32_t lamp = meta & 0x3FFFFFFFu;
+		uint32_t sid = (uint32_t)(cur_sid >= 0 ? cur_sid : 0);
+
+		if (lamp < lamp_count)
+			lamp_sids[lamp] = (uint8_t)sid;
+		mask = (uint64_t)1u << sid;
+	}
+	else
+	{
+		uint32_t left = meta & 0x7FFFu;
+		uint32_t right = (meta >> 15u) & 0x7FFFu;
+		uint64_t ml = lt2_bvh_assign_subtrees(out_words, left, depth + 1, next_sid, cur_sid,
+			node_masks_at, lamp_sids, lamp_count);
+		uint64_t mr = lt2_bvh_assign_subtrees(out_words, right, depth + 1, next_sid, cur_sid,
+			node_masks_at, lamp_sids, lamp_count);
+
+		mask = ml | mr;
+	}
+	out_words[node_masks_at + node_idx * 2u + 0u] = (uint32_t)(mask & 0xFFFFFFFFu);
+	out_words[node_masks_at + node_idx * 2u + 1u] = (uint32_t)(mask >> 32u);
+	return mask;
+}
+
 static void lt2_bake_lamp_bvh_build(void)
 {
 	const struct xgpu_vulkan_lt2_light *still_lights = NULL;
 	int still_count = xgpu_vulkan_lt2_lights_still(&still_lights);
 	uint32_t count = bake.lamp_count;
 	uint32_t max_nodes = count > 0u ? (2u * count - 1u) : 0u;
-	uint32_t need_words = LT2_LAMP_BVH_HEADER + max_nodes * LT2_LAMP_BVH_NODE_WORDS;
+	uint32_t lamp_sub_words = (count + 3u) / 4u;
+	uint32_t need_words = LT2_LAMP_BVH_HEADER + max_nodes * LT2_LAMP_BVH_NODE_WORDS +
+		max_nodes * 2u + lamp_sub_words;
 	struct lt2_bvh_leaf *leaves = NULL;
 	uint32_t *order = NULL;
 	uint32_t active = 0u, k, node_cursor = 0u;
@@ -4243,11 +4282,38 @@ static void lt2_bake_lamp_bvh_build(void)
 	if (active > 0u)
 	{
 		uint32_t root = lt2_bvh_build_recursive(leaves, order, 0u, active, bake.lamp_bvh_words, &node_cursor);
+		uint32_t node_masks_at = LT2_LAMP_BVH_HEADER + node_cursor * LT2_LAMP_BVH_NODE_WORDS;
+		uint32_t lamp_sub_at = node_masks_at + node_cursor * 2u;
+		uint8_t *lamp_sids = calloc(count, sizeof(uint8_t));
 
 		bake.lamp_bvh_words[2] = node_cursor;
 		bake.lamp_bvh_words[3] = root;
+		bake.lamp_bvh_words[4] = 0u;
+		bake.lamp_bvh_words[5] = 0u;
 		bake.lamp_bvh_nodes = node_cursor;
-		bake.lamp_bvh_used = LT2_LAMP_BVH_HEADER + node_cursor * LT2_LAMP_BVH_NODE_WORDS;
+		if (lamp_sids)
+		{
+			uint32_t next_sid = 0u, w;
+
+			lt2_bvh_assign_subtrees(bake.lamp_bvh_words, root, 0, &next_sid, -1,
+				node_masks_at, lamp_sids, count);
+			for (w = 0u; w < lamp_sub_words; w++)
+			{
+				uint32_t base_k = w * 4u, packed = 0u, b;
+
+				for (b = 0u; b < 4u && base_k + b < count; b++)
+					packed |= ((uint32_t)lamp_sids[base_k + b]) << (b * 8u);
+				bake.lamp_bvh_words[lamp_sub_at + w] = packed;
+			}
+			bake.lamp_bvh_words[4] = node_masks_at;
+			bake.lamp_bvh_words[5] = lamp_sub_at;
+			bake.lamp_bvh_used = lamp_sub_at + lamp_sub_words;
+			free(lamp_sids);
+		}
+		else
+		{
+			bake.lamp_bvh_used = node_masks_at;
+		}
 	}
 	free(leaves);
 	free(order);

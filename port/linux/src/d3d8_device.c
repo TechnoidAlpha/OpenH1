@@ -5708,6 +5708,22 @@ void halo_sky_planet_draw(const float params[8])
 		draw_material_take();
 	}
 }
+
+void halo_decal_blood_draw(int sprite_seed)
+{
+	if (sprite_seed >= 0)
+	{
+		float params[8];
+
+		memset(params, 0, sizeof(params));
+		params[0] = (float)(0x8000u | ((unsigned int)sprite_seed & 63u));
+		halo_sky_planet_draw(params);
+	}
+	else
+	{
+		halo_sky_planet_draw(NULL);
+	}
+}
 /* state_hash.uniform_moved as the states' inputs were last read */
 static unsigned long draw_uniform_states_read;
 /* debug.retained_draws_verify: the states read anyway, and the times they

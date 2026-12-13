@@ -64,6 +64,7 @@ decorations each lit as a lamp */
 #define MATERIALS_FIELDS 7
 #define MATERIALS_PT_TAG_POWER (1u << MATERIALS_FIELDS)
 #define MATERIALS_RUBBER_METAL (1u << (MATERIALS_FIELDS + 1))
+#define MATERIALS_SPECULAR_TINT (1u << (MATERIALS_FIELDS + 2))
 #define MATERIALS_MOST XGPU_WORLD_RT_MATERIALS
 
 static const char *const materials_fields[MATERIALS_FIELDS] = {
@@ -215,6 +216,32 @@ static int materials_parse(const char *text, const char *source)
 					entry->set &= ~MATERIALS_RUBBER_METAL;
 				else
 					host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: rubber_metal expects true or false", source, number);
+				continue;
+			}
+			if (!strcmp(key, "specular_tint"))
+			{
+				float rgb[3];
+				char *comment = strchr(value, '#');
+
+				if (comment)
+					*comment = 0;
+				value = materials_trim(value);
+				if (sscanf(value, "[ %f , %f , %f ]", &rgb[0], &rgb[1], &rgb[2]) == 3 &&
+					rgb[0] >= 0.0f && rgb[0] <= 1.0f &&
+					rgb[1] >= 0.0f && rgb[1] <= 1.0f &&
+					rgb[2] >= 0.0f && rgb[2] <= 1.0f)
+				{
+					uint32_t r7 = (uint32_t)(rgb[0] * 127.0f + 0.5f) & 127u;
+					uint32_t g7 = (uint32_t)(rgb[1] * 127.0f + 0.5f) & 127u;
+					uint32_t b7 = (uint32_t)(rgb[2] * 127.0f + 0.5f) & 127u;
+
+					entry->set = (entry->set & ~(0x1FFFFFu << 10u)) | MATERIALS_SPECULAR_TINT |
+						(r7 << 10u) | (g7 << 17u) | (b7 << 24u);
+				}
+				else
+				{
+					host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: specular_tint expects [r, g, b] in 0..1", source, number);
+				}
 				continue;
 			}
 			/* (an object's glow's light over what it draws: host side) */

@@ -146,7 +146,18 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
             ris_s = s;
         }
     }
-    for (int k = 0; k < 2; ++k)
+    // Gate the 2nd deterministic shadow ray to genuine multi-light ties (>8% of strongest & >0.015)
+    // so single-dominant rooms don't pay an extra shadow ray per pixel, while overlapping holograms
+    // and plasma firefights stay completely flicker-free; otherwise fold det[1] into unbiased RIS.
+    bool use_det1 = det_t[1] > max(det_t[0] * 0.08, 0.015);
+    if (!use_det1 && det_t[1] > 0.0 && wf_di_offer_stbn(det_t[1], u_pick, ris_total))
+    {
+        ris_sel = det_l[1];
+        ris_d = det_d[1];
+        ris_s = det_s[1];
+    }
+    int det_n = use_det1 ? 2 : (det_t[0] > 0.0 ? 1 : 0);
+    for (int k = 0; k < det_n; ++k)
     {
         if (det_t[k] > 0.0)
         {

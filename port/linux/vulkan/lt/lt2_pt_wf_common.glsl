@@ -563,7 +563,11 @@ vec3 pt_diffuse_share(PtVertex v, vec3 l)
     vec3 h = h_len2 > 1.0e-12 ? h_sum * inversesqrt(h_len2) : v.n;
     float vh = clamp(dot(v.v, h), 0.0, 1.0);
     vec3 f = v.f0 + (f90_eff - v.f0) * pow(1.0 - vh, 5.0);
-    return clamp(vec3(1.0) - f, vec3(0.18), vec3(1.0));
+    // Allow polished metallic conductors (e.g. MJOLNIR mirror gold visor) to drop diffuse share
+    // near zero so reflections stay crisp optical metal instead of 18%-matte washed out.
+    float f0_peak = max(v.f0.r, max(v.f0.g, v.f0.b));
+    float diff_floor = mix(0.18, 0.02, smoothstep(0.75, 0.92, f0_peak) * smoothstep(0.14, 0.06, v.roughness));
+    return clamp(vec3(1.0) - f, vec3(diff_floor), vec3(1.0));
 }
 
 bool pt_mirror(PtVertex v)
@@ -654,6 +658,14 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
     v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
     pt_cube_tint(material, v.f0, v.f90);
+    // Curated physical conductor specular tint (materials.toml specular_tint, e.g. Master Chief gold visor).
+    vec3 curated_tint;
+    if (lt2_material_specular_tint(material, curated_tint))
+    {
+        float m_f0 = max(max(v.f0.r, max(v.f0.g, v.f0.b)), max(lt2_material_reflectance(material), 0.90));
+        v.f0 = clamp(curated_tint * m_f0, vec3(0.0), vec3(1.0));
+        v.f90 = mix(vec3(1.0), curated_tint, 0.30);
+    }
     // True metallic-roughness PBR for multi-material Xbox models (e.g. Master Chief's gold visor
     // inside cyborg armor): when multipurpose reflection mask is high (> 0.80) and tag specular tint
     // is neutral, tint conductor F0 with the base diffuse map's hue (F0 = mix(0.04, albedo, metallic)).
@@ -683,7 +695,7 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     // widens GGX roughness on coarse high-frequency Xbox bump maps (Forerunner wall ribs, pitted
     // stone/metal floors, Needler shell) so 1-spp specular bounces match filtered microgeometry and
     // DLSS-RR denoises smoothly instead of sharpening bump glitter, while leaving flat mirrors untouched.
-    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness < 0.72)
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness >= 0.08 && v.roughness < 0.72)
     {
         float n_var = 0.0;
         vec3 n_sum = v.n;
@@ -1855,9 +1867,19 @@ float wf_bvh_importance(uint node_idx, vec3 p, vec3 n, bool has_normal, out uint
     return flux * inv_d2 * geo_n * emit_att;
 }
 
-uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
+uint wf_lamp_bvh_subtree(uint lamp_idx)
+{
+    uint table_at = lt2_buffers[WF_BUF_LAMP_GRID].words[5u];
+    if (table_at == 0u)
+        return 0u;
+    uint word = lt2_buffers[WF_BUF_LAMP_GRID].words[table_at + (lamp_idx >> 2u)];
+    return (word >> ((lamp_idx & 3u) * 8u)) & 63u;
+}
+
+uint wf_lamp_bvh_draw_vis(vec3 p, vec3 n, bool has_normal, uvec2 vis_mask, float u, out float pdf)
 {
     uint node = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
+    uint masks_at = (vis_mask.x != 0u || vis_mask.y != 0u) ? lt2_buffers[WF_BUF_LAMP_GRID].words[4u] : 0u;
     uint meta = lt2_buffers[WF_BUF_LAMP_GRID].words[WF_LAMP_BVH_HEADER + node * WF_LAMP_BVH_NODE_WORDS + 7u];
     pdf = 1.0;
     for (int depth = 0; depth < 40; ++depth)
@@ -1869,6 +1891,27 @@ uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
         uint meta_l, meta_r;
         float il = wf_bvh_importance(left, p, n, has_normal, meta_l);
         float ir = wf_bvh_importance(right, p, n, has_normal, meta_r);
+        // Visibility-guided top-6-level pruning: focus 94% of sampling mass onto subtrees
+        // verified visible in this 8x8 tile (pruning lamps behind closed blast doors & walls),
+        // while keeping 6% defensive exploration so newly opened doors/moving rooms stay 100% unbiased.
+        if (masks_at != 0u && depth < 6)
+        {
+            uvec2 ml = uvec2(
+                lt2_buffers[WF_BUF_LAMP_GRID].words[masks_at + left * 2u + 0u],
+                lt2_buffers[WF_BUF_LAMP_GRID].words[masks_at + left * 2u + 1u]);
+            uvec2 mr = uvec2(
+                lt2_buffers[WF_BUF_LAMP_GRID].words[masks_at + right * 2u + 0u],
+                lt2_buffers[WF_BUF_LAMP_GRID].words[masks_at + right * 2u + 1u]);
+            bool vl = ((ml.x & vis_mask.x) | (ml.y & vis_mask.y)) != 0u;
+            bool vr = ((mr.x & vis_mask.x) | (mr.y & vis_mask.y)) != 0u;
+            if (vl != vr)
+            {
+                if (!vl)
+                    il *= 0.06;
+                else
+                    ir *= 0.06;
+            }
+        }
         float tot = il + ir;
         if (!(tot > 0.0))
         {
@@ -1901,6 +1944,11 @@ uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
     }
     pdf = 0.0;
     return LT2_BAKE_NO_LAMP;
+}
+
+uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
+{
+    return wf_lamp_bvh_draw_vis(p, n, has_normal, uvec2(0u), u, pdf);
 }
 
 float wf_near_chance(uint at, uint k)
@@ -3301,9 +3349,9 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
             float rad_lum = wf_luminance(v.diffuse * diffuse + specular);
-            if (rad_lum > 8.0)
+            if (rad_lum > 4.5)
             {
-                float scale = 8.0 / rad_lum;
+                float scale = 4.5 / rad_lum;
                 diffuse *= scale;
                 specular *= scale;
             }

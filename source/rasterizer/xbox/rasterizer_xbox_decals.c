@@ -1131,6 +1131,28 @@ static void rasterizer_decals_blend_function_set(
 	return;
 }
 
+static boolean rasterizer_decal_is_blood_bitmap(long bitmap_group_index)
+{
+	char const *name;
+	char const *p;
+
+	if (bitmap_group_index == NONE)
+		return FALSE;
+	name = tag_get_name(bitmap_group_index);
+	if (!name)
+		return FALSE;
+	for (p = name; *p; p++)
+	{
+		if ((p[0] == 'b' || p[0] == 'B') &&
+			(p[1] == 'l' || p[1] == 'L') &&
+			(p[2] == 'o' || p[2] == 'O') &&
+			(p[3] == 'o' || p[3] == 'O') &&
+			(p[4] == 'd' || p[4] == 'D'))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 void _rasterizer_decals_draw(
 	short cluster_index)
 {
@@ -1170,6 +1192,9 @@ void _rasterizer_decals_draw(
 			rasterizer_decals_draw_batch(); /* port: (decal_batch) */
 			rasterizer_decal_cached_bitmap_group_index = kept->map_index;
 			rasterizer_decal_cached_bitmap_index = (char)decal->bitmap_index;
+			halo_decal_blood_draw(
+				rasterizer_decal_is_blood_bitmap(rasterizer_decal_cached_bitmap_group_index)
+					? ((int)rasterizer_decal_cached_bitmap_index & 63) : -1);
 			rasterizer_set_texture(
 				0,
 				0,
@@ -1246,6 +1271,7 @@ void _rasterizer_decals_end(
 	void)
 {
 	rasterizer_decals_draw_batch(); /* port: (decal_batch) */
+	halo_decal_blood_draw(-1);
 	if (local_layer == _decal_layer_alpha_tested)
 		rasterizer_set_stencil_mode(RASTERIZER_STENCIL_MODE_REJECT);
 

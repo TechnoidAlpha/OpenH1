@@ -153,12 +153,16 @@ void main()
     vec3 bs = bounce_s * inv_samples;
     if (playable)
     {
+        // NVIDIA DLSS-RR indirect firefly clamping: cap 1-spp diffuse bounce at 5.0 and
+        // rough/mid-rough specular at 4.5 while keeping full 14.0 HDR peaks for sharp mirrors
+        // (Master Chief gold visor, chrome) — eliminates dark-corridor single-pixel starfield dots.
         float bd_lum = wf_luminance(bd);
-        if (bd_lum > 16.0)
-            bd *= 16.0 / bd_lum;
+        if (bd_lum > 5.0)
+            bd *= 5.0 / bd_lum;
+        float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, v.roughness));
         float bs_lum = wf_luminance(bs);
-        if (bs_lum > 16.0)
-            bs *= 16.0 / bs_lum;
+        if (bs_lum > bs_cap)
+            bs *= bs_cap / bs_lum;
     }
 
     uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, pixel).xy;

@@ -22,18 +22,27 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// 64-bit tile-coherent Light BVH visibility mask: union of BVH subtrees verified visible
+// across this 8x8 tile in the previous frame (prunes lamps behind closed blast doors & walls).
+shared uvec2 s_tile_vis_mask;
+
 void main()
 {
+    if (gl_LocalInvocationIndex == 0u)
+        s_tile_vis_mask = uvec2(0u);
+    barrier();
+
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
     ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy) + pass.rectangle.xy;
-    if (any(greaterThanEqual(pixel, pass.rectangle.zw)))
-        return;
+    bool in_bounds = !any(greaterThanEqual(pixel, pass.rectangle.zw));
 
     bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
     PtVertex v;
-    uvec4 surf;
-    uint guide_w;
+    uvec4 surf = uvec4(0u);
+    uint guide_w = 0u;
+    bool active_px = false;
+    if (in_bounds)
     {
         uvec4 words, guide;
         if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
@@ -48,93 +57,81 @@ void main()
                 imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
                 imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
             }
-            return;
-        }
-        surf = wf_surf_pack(words, guide, v);
-        guide_w = guide.w;
-        imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
-        imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
-    }
-
-    // RIS, DLSS-RR guides, and final shading must all see the exact same quantized roughness.
-    v.roughness = wf_surf_roughness(surf);
-
-    // Write DLSS RR material guides here (low register pressure compared to di_shade,
-    // restoring Ada occupancy in di_shade while keeping combine.comp free of G-buffer reads).
-    if (rr_guides)
-    {
-        vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
-        if (albedo.a >= 0.5)
-        {
-            bool clean_guides = (own.seed.w & WF_FLAG_CLEAN_GUIDES) != 0u;
-            vec3 em = clean_guides ? vec3(0.0) : max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
-            float em_l = max(em.r, max(em.g, em.b));
-            // Match ReSTIR Glossy's effective roughness floor (max(r, 0.10)) on spec_eligible
-            // surfaces so DLSS-RR never treats a 0.10-roughness lobe as a sharp mirror.
-            bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
-            bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
-            bool spec_r_floor = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u &&
-                glossy_surface && !pure_mirror && v.roughness >= 0.045;
-            float eff_r = spec_r_floor ? max(v.roughness, 0.10) : v.roughness;
-            float base_r = clamp((own.seed.w & WF_FLAG_PLAYABLE) != 0u ? eff_r : 1.0, 0.0, 1.0);
-            float nr_w = clean_guides ? base_r : mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
-            f16vec3 gs_h = f16vec3(wf_spec_env_albedo(v.f0, v.f90, nr_w, max(dot(v.n, v.v), 0.0)));
-            vec3 diff_share = pure_mirror ? vec3(0.0)
-                : (glossy_surface ? clamp(vec3(1.0) - vec3(gs_h), vec3(0.18), vec3(1.0)) : vec3(1.0));
-            vec3 eff_diff = albedo.rgb * diff_share;
-            f16vec3 rr_diff_h = f16vec3(clamp(clean_guides ? eff_diff : max(eff_diff, em / (1.0 + em)), 0.0, 1.0));
-            vec3 cam_axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
-            float z_view = max(dot(v.p - pass.camera[0].xyz, normalize(cam_axis)), 1.0e-4);
-            // Calm high-frequency Xbox bump deviation in the DLSS-RR normal guide on rough/mid-rough
-            // surfaces so DLSS-RR denoises 1-spp bounces smoothly instead of sharpening bump glitter,
-            // while keeping flat mirrors and smooth surfaces 100% crisp.
-            float bump_dev = 1.0 - clamp(dot(v.n, v.face), 0.0, 1.0);
-            float calm = smoothstep(0.14, 0.50, nr_w) * smoothstep(0.015, 0.14, bump_dev) * 0.55;
-            vec3 n_rr = calm > 0.0 ? normalize(mix(v.n, v.face, calm)) : v.n;
-            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(n_rr, nr_w));
-            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(rr_diff_h), 1.0));
-            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(vec3(gs_h), 1.0));
-            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], pixel, vec4(z_view, 0.0, 0.0, 0.0));
         }
         else
         {
-            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
-            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
-            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
-            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+            surf = wf_surf_pack(words, guide, v);
+            guide_w = guide.w;
+            imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
+            imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
+            active_px = true;
+        }
+    }
+
+    // RIS, DLSS-RR guides, and final shading must all see the exact same quantized roughness.
+    if (active_px)
+    {
+        v.roughness = wf_surf_roughness(surf);
+
+        // Write DLSS RR material guides here (low register pressure compared to di_shade,
+        // restoring Ada occupancy in di_shade while keeping combine.comp free of G-buffer reads).
+        if (rr_guides)
+        {
+            vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+            if (albedo.a >= 0.5)
+            {
+                bool clean_guides = (own.seed.w & WF_FLAG_CLEAN_GUIDES) != 0u;
+                vec3 em = clean_guides ? vec3(0.0) : max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
+                float em_l = max(em.r, max(em.g, em.b));
+                bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+                bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
+                bool spec_r_floor = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u &&
+                    glossy_surface && !pure_mirror && v.roughness >= 0.045;
+                float eff_r = spec_r_floor ? max(v.roughness, 0.10) : v.roughness;
+                float base_r = clamp((own.seed.w & WF_FLAG_PLAYABLE) != 0u ? eff_r : 1.0, 0.0, 1.0);
+                float nr_w = clean_guides ? base_r : mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
+                f16vec3 gs_h = f16vec3(wf_spec_env_albedo(v.f0, v.f90, nr_w, max(dot(v.n, v.v), 0.0)));
+                float f0_peak = max(v.f0.r, max(v.f0.g, v.f0.b));
+                float diff_floor = mix(0.18, 0.02, smoothstep(0.75, 0.92, f0_peak) * smoothstep(0.14, 0.06, nr_w));
+                vec3 diff_share = pure_mirror ? vec3(0.0)
+                    : (glossy_surface ? clamp(vec3(1.0) - vec3(gs_h), vec3(diff_floor), vec3(1.0)) : vec3(1.0));
+                vec3 eff_diff = albedo.rgb * diff_share;
+                f16vec3 rr_diff_h = f16vec3(clamp(clean_guides ? eff_diff : max(eff_diff, em / (1.0 + em)), 0.0, 1.0));
+                vec3 cam_axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+                float z_view = max(dot(v.p - pass.camera[0].xyz, normalize(cam_axis)), 1.0e-4);
+                float bump_dev = 1.0 - clamp(dot(v.n, v.face), 0.0, 1.0);
+                float calm = smoothstep(0.14, 0.50, nr_w) * smoothstep(0.015, 0.14, bump_dev) * 0.55;
+                vec3 n_rr = calm > 0.0 ? normalize(mix(v.n, v.face, calm)) : v.n;
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(n_rr, nr_w));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(rr_diff_h), 1.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(vec3(gs_h), 1.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], pixel, vec4(z_view, 0.0, 0.0, 0.0));
+            }
+            else
+            {
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+            }
         }
     }
 
     uint count = wf_lamp_word(0u);
     float total = wf_lamp_float(2u);
-    if (count == 0u || !(total > 0.0))
+    if (active_px && (count == 0u || !(total > 0.0)))
     {
         imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
-        return;
+        active_px = false;
     }
 
-    wf_ray_mask = wf_path_mask(v.owner);
-    uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
-
-    // The persistent stream only contains static local lamps. Directional suns and
-    // changing lights are evaluated directly at the receiver in the shade pass.
-    uint M_curr = 1u;
-    float W_curr = 0.0;
-    uint chosen_cls = WF_DI_CLASS_NONE;
-    uint chosen_payload = 0u;
-    uint chosen_u_pack = 0u;
-    float chosen_target = 0.0;
-    float chosen_bound = 0.0;
-    bool init_verified_clear = false;
-
+    bool use_bvh = use_grid && wf_lamp_bvh_ready(count);
     bool has_prev = false;
     ivec2 prev = ivec2(0);
     uvec4 prev_surf = uvec4(0u);
     uvec4 prev_res = uvec4(0u);
 
-    // Choose the proposal count before sampling any lights. A failed reprojection
-    // leaves M zero and gets all four draws, including on the first frame.
-    if ((own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0 &&
+    if (active_px && (own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0 &&
         previous_pixel(pixel, v.p, v.owner, guide_w, prev))
     {
         prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
@@ -149,8 +146,35 @@ void main()
                 (cls == WF_DI_CLASS_STATIC && index < count));
             if (!has_prev)
                 prev_res = uvec4(0u);
+            else if (use_bvh && cls == WF_DI_CLASS_STATIC && uintBitsToFloat(prev_res.z) > 0.0)
+            {
+                uint sid = wf_lamp_bvh_subtree(index);
+                if (sid < 32u)
+                    atomicOr(s_tile_vis_mask.x, 1u << sid);
+                else
+                    atomicOr(s_tile_vis_mask.y, 1u << (sid - 32u));
+            }
         }
     }
+    barrier();
+    if (!active_px)
+        return;
+
+    uvec2 tile_vis = s_tile_vis_mask;
+    uint prev_M_hint = has_prev ? (prev_res.w & 0xffffu) : 0u;
+    wf_ray_mask = wf_path_mask(v.owner);
+    uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
+
+    // The persistent stream only contains static local lamps. Directional suns and
+    // changing lights are evaluated directly at the receiver in the shade pass.
+    uint M_curr = 1u;
+    float W_curr = 0.0;
+    uint chosen_cls = WF_DI_CLASS_NONE;
+    uint chosen_payload = 0u;
+    uint chosen_u_pack = 0u;
+    float chosen_target = 0.0;
+    float chosen_bound = 0.0;
+    bool init_verified_clear = false;
 
 #ifdef WF_PROBE
     int static_draws = 0;
@@ -166,7 +190,6 @@ void main()
         if (count > 0u && total > 0.0)
         {
             uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at = 0u;
-            bool use_bvh = use_grid && wf_lamp_bvh_ready(count);
             bool near_from_grid = false;
             bool near = false;
             if (!use_bvh && use_grid)
@@ -179,13 +202,21 @@ void main()
 
             int draws = wf_di_static_draws((own.seed.w & WF_FLAG_PLAYABLE) != 0u, v.owner,
                 v.roughness, wf_surf_roughness(prev_surf), prev_res.w);
-            // With continuous Light BVH importance sampling + ReSTIR DI temporal/spatial reuse,
-            // converged world pixels (even smooth metallic walls) only need 2 stratified descents.
-            if (use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.owner == 0u &&
-                abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
-                (prev_res.w & 0xffffu) >= 8u)
+            if (use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
             {
-                draws = min(draws, 2);
+                if (count > 512u)
+                {
+                    // Multi-room campaign maps (2,500-4,800 lamps): keep 4 draws on converged world
+                    // pixels and 6 on fresh/moving pixels or dynamic devices (blast doors).
+                    draws = (v.owner == 0u && prev_M_hint >= 8u &&
+                        abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08) ? 4 : 6;
+                }
+                else if (v.owner == 0u && prev_M_hint >= 8u &&
+                    abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08)
+                {
+                    // Compact arenas (<= 512 lamps): 2 stratified descents with ReSTIR DI reuse.
+                    draws = min(draws, 2);
+                }
             }
 #ifdef WF_PROBE
             static_draws = draws;
@@ -200,7 +231,7 @@ void main()
                 if (use_bvh)
                 {
                     float u_bvh = fract(u0_bvh + float(m) / float(draws));
-                    k = wf_lamp_bvh_draw(v.p, v.face, true, u_bvh, listed);
+                    k = wf_lamp_bvh_draw_vis(v.p, v.face, true, tile_vis, u_bvh, listed);
                 }
                 else if (near && m < draws - 1)
                 {
@@ -253,8 +284,13 @@ void main()
                 }
                 float q = chance * u_density;
                 float brdf_ratio = target / max(wf_luminance(e), 1.0e-12);
+                // Scale playable firefly cap with temporal confidence so moving/disoccluded dark
+                // tunnels never spike low-PDF single-pixel dots while converged bright spotlights stay full.
+                bool confident = prev_M_hint >= 4u;
                 float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
-                    ? min(12.0 * bound * min(brdf_ratio, 6.0), 64.0)
+                    ? (confident
+                        ? min(8.0 * bound * min(brdf_ratio, 5.0), 32.0)
+                        : min(4.0 * bound * min(brdf_ratio, 4.0), 14.0))
                     : (bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-6);
                 float w = (q > 0.0) ? min(target / q, max_w) * share : 0.0;
                 if (!(w > 0.0) || isinf(w) || isnan(w))
@@ -369,7 +405,7 @@ void main()
             vec2 prev_u = unpackUnorm2x16(prev_u_pack);
             if (wf_eval_persistent(v, prev_cls, prev_payload, count, prev_u, prev_ev))
             {
-                float pcap = min(12.0 * prev_ev.bound, 48.0);
+                float pcap = min(8.0 * prev_ev.bound, 32.0);
                 prev_W = min(prev_W, pcap / max(prev_ev.target, 1.0e-6));
                 float p1_self = wf_di_source_target(prev_res.w);
                 float denom1 = fM0 * prev_ev.target + fM1 * p1_self;
@@ -421,7 +457,7 @@ void main()
     if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0 &&
         (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
-        float res_cap = min(12.0 * chosen_bound, 48.0);
+        float res_cap = M_curr >= 4u ? min(8.0 * chosen_bound, 32.0) : min(4.5 * chosen_bound, 14.0);
         if (W_curr * chosen_target > res_cap)
             W_curr = res_cap / chosen_target;
     }

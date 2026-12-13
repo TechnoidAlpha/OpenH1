@@ -915,9 +915,12 @@ mode). A min or max decal (not affine) is drawn as before */
 #define DECAL_CATEGORY_SECONDARY 10u
 static struct
 {
-	struct stream_pipeline *entries[2];
-	struct xgpu_stream_pipeline_define *definitions[2];
+	struct stream_pipeline *entries[2], *blood_entries[2];
+	struct xgpu_stream_pipeline_define *definitions[2], *blood_definitions[2];
 	struct stream_pipeline *drawing;
+	VkShaderModule blood_fragment;
+	unsigned blood_generation, blood_reloads;
+	int blood_failed, blood_drawing;
 	int making, under, pending, cleared, said;
 	/* (depth: the window's depth the decal being drawn is tested against,
 	which targets_bind binds with the material pass's targets; run: those
@@ -3468,6 +3471,7 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 	int refracted = !effect && refraction_drawn(entry);
 	int is_sky_draw = (sky.category == SKY_CATEGORY || sky.category == SKY_LIGHT_CATEGORY);
 	uint32_t sky_planet_code = 0;
+	uint32_t blood_decal_code = 0;
 	/* (the constant depth bias, reversed depth's: the pipeline's and the
 	dynamic state's; for non-biased blended LESSEQUAL non-depth-writing draws,
 	add a 2-ULP D24 tie-breaker so coplanar transparent strips/overlays do not
@@ -3496,13 +3500,19 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 			sky_planet_code |= 64u;
 		sky_planet_code |= (alpha_fn & 15u) << 7;
 	}
+	if (decal.blood_drawing && decal.making > 0 && stream.uniforms.material[0] >= 32768.0f &&
+		(((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x8000u) != 0u)
+	{
+		blood_decal_code = (((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x80FFu) |
+			(((uint32_t)decal.making & 15u) << 8);
+	}
 	uint32_t rt_eval_frame_at = xgpu_vulkan_rt_eval_frame_at();
 	uint32_t vis_counter = xgpu_vulkan_visibility_counter();
 	int lt_mode_on = xgpu_vulkan_lt_mode() != 0;
 
-	if (sky_planet_code != stream.sky_planet_code)
+	if ((sky_planet_code | blood_decal_code) != stream.sky_planet_code)
 	{
-		stream.sky_planet_code = sky_planet_code;
+		stream.sky_planet_code = sky_planet_code | blood_decal_code;
 		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
 		stream.uniforms_dirty = 1;
 	}
@@ -3645,6 +3655,10 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 			{
 				if (sky_planet_code)
 					to->material[0] = (float)sky_planet_code;
+			}
+			else if (blood_decal_code)
+			{
+				to->material[0] = (float)blood_decal_code;
 			}
 			else
 			{
@@ -4293,9 +4307,12 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	/* (a writer's, or a twin's writing its motion into the guides: the
 	frame before's registers too) */
 	previous_constants = motion_writes || (prepass.drawing && prepass.motion_drawing) || material.drawing;
-	/* (the material pass's: lt/material_draw.frag for its pixels; F8 #8 sky planets: lt/sky_planet.frag) */
+	/* (the material pass's: lt/material_draw.frag for its pixels; F8 #8 sky planets: lt/sky_planet.frag;
+	procedural path-traced wet blood puddles: lt/decal_blood.frag) */
 	if (material.drawing)
 		entry->pixel_shader = material.fragment_drawn;
+	else if (decal.blood_drawing)
+		entry->pixel_shader = decal.blood_fragment;
 	else if (sky_planet)
 		entry->pixel_shader = sky.planet_fragment;
 	pipeline.vertex_shader = entry->vertex_shader;
@@ -4510,7 +4527,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 
 		if (stream.preparing)
 			(void)xgpu_vulkan_pipeline_prepare(&pipeline);
-		else if (stream.world_now || frames_fixed() || sky_planet)
+		else if (stream.world_now || frames_fixed() || sky_planet || decal.blood_drawing)
 			draw.pipeline = xgpu_vulkan_pipeline(&pipeline);
 		else if (apart)
 			draw.pipeline = xgpu_vulkan_pipeline_ready(&pipeline);
@@ -7042,38 +7059,79 @@ static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
 state, its entry the variant's (made again where its pipeline id's
 definition changed); made now and waited for where the preparation left
 it out: never a decal over the lit picture in its place */
+static int decal_blood_ready(void)
+{
+	unsigned gen = xgpu_vulkan_lt_kernels_generation();
+	unsigned reloads = xgpu_vulkan_lt_shaders_reloads();
+
+	if ((decal.blood_entries[0] || decal.blood_entries[1]) &&
+		(decal.blood_generation != gen || decal.blood_reloads != reloads))
+	{
+		if (decal.blood_entries[0])
+			memset(decal.blood_entries[0], 0, XGPU_STREAM_PIPELINES * sizeof(*decal.blood_entries[0]));
+		if (decal.blood_entries[1])
+			memset(decal.blood_entries[1], 0, XGPU_STREAM_PIPELINES * sizeof(*decal.blood_entries[1]));
+		decal.blood_fragment = VK_NULL_HANDLE;
+		decal.blood_failed = 0;
+	}
+	if (decal.blood_failed)
+		return 0;
+	if (decal.blood_fragment == VK_NULL_HANDLE)
+	{
+		decal.blood_fragment = xgpu_vulkan_lt_kernel("decal_blood.frag");
+		decal.blood_generation = gen;
+		decal.blood_reloads = reloads;
+		if (decal.blood_fragment == VK_NULL_HANDLE)
+		{
+			decal.blood_failed = 1;
+			return 0;
+		}
+	}
+	return 1;
+}
+
 static int decal_variant_draw(const struct draw_input *input, int under, int mode)
 {
 	uint32_t id = stream.pipeline_id;
 	int made;
+	int use_blood = !stream.preparing && stream.uniforms.material[0] >= 32768.0f &&
+		(((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x8000u) != 0u &&
+		(mode == XGPU_SPIRV_DECAL_OVER || mode == XGPU_SPIRV_DECAL_MULTIPLY ||
+			mode == XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY || mode == XGPU_SPIRV_DECAL_UNDER ||
+			mode == XGPU_SPIRV_DECAL_EMISSION || mode == XGPU_SPIRV_DECAL_PREMULTIPLIED) &&
+		decal_blood_ready();
+	struct stream_pipeline **entries_slot = use_blood ? &decal.blood_entries[under] : &decal.entries[under];
+	struct xgpu_stream_pipeline_define **defs_slot = use_blood ? &decal.blood_definitions[under] : &decal.definitions[under];
 
-	if (!decal.entries[under])
+	if (!*entries_slot)
 	{
-		decal.entries[under] = calloc(XGPU_STREAM_PIPELINES, sizeof(*decal.entries[under]));
-		decal.definitions[under] = calloc(XGPU_STREAM_PIPELINES, sizeof(*decal.definitions[under]));
-		if (!decal.entries[under] || !decal.definitions[under])
+		*entries_slot = calloc(XGPU_STREAM_PIPELINES, sizeof(**entries_slot));
+		*defs_slot = calloc(XGPU_STREAM_PIPELINES, sizeof(**defs_slot));
+		if (!*entries_slot || !*defs_slot)
 		{
-			free(decal.entries[under]);
-			free(decal.definitions[under]);
-			decal.entries[under] = NULL;
-			decal.definitions[under] = NULL;
+			free(*entries_slot);
+			free(*defs_slot);
+			*entries_slot = NULL;
+			*defs_slot = NULL;
 			return 0;
 		}
 	}
 	if (!id || id >= XGPU_STREAM_PIPELINES)
 		return 0;
-	if (memcmp(&decal.definitions[under][id], stream.definition, sizeof(*stream.definition)))
+	if (memcmp(&(*defs_slot)[id], stream.definition, sizeof(*stream.definition)))
 	{
-		decal.definitions[under][id] = *stream.definition;
-		memset(&decal.entries[under][id], 0, sizeof(decal.entries[under][id]));
+		(*defs_slot)[id] = *stream.definition;
+		memset(&(*entries_slot)[id], 0, sizeof((*entries_slot)[id]));
 	}
-	decal.drawing = &decal.entries[under][id];
+	decal.drawing = &(*entries_slot)[id];
 	decal.making = mode;
 	decal.under = under;
+	decal.blood_drawing = use_blood;
 	stream.world_now = !stream.preparing && world_waited();
 	(void)draw_pipeline(input, 0);
 	stream.world_now = 0;
-	made = decal.entries[under][id].state == XGPU_STREAM_PIPELINE_MADE;
+	made = (*entries_slot)[id].state == XGPU_STREAM_PIPELINE_MADE;
+	decal.blood_drawing = 0;
 	decal.making = 0;
 	decal.drawing = NULL;
 	return made;
