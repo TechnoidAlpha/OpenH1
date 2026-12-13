@@ -5759,6 +5759,7 @@ static VkFormat vulkan_format(uint8_t format)
 	case XGPU_VULKAN_FORMAT_R16F: return VK_FORMAT_R16_SFLOAT;
 	case XGPU_VULKAN_FORMAT_R32F: return VK_FORMAT_R32_SFLOAT;
 	case XGPU_VULKAN_FORMAT_RGB10A2: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+	case XGPU_VULKAN_FORMAT_R11G11B10F: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 	case XGPU_VULKAN_FORMAT_ASTC: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
 	case XGPU_VULKAN_FORMAT_R8_SNORM: return VK_FORMAT_R8_SNORM;
 	case XGPU_VULKAN_FORMAT_RG32_UINT: return VK_FORMAT_R32G32_UINT;
@@ -7070,6 +7071,7 @@ uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image)
 		break;
 	case XGPU_VULKAN_FORMAT_RGBA8:
 	case XGPU_VULKAN_FORMAT_RGB10A2:
+	case XGPU_VULKAN_FORMAT_R11G11B10F:
 	case XGPU_VULKAN_FORMAT_R32F:
 		texel = 4;
 		break;
@@ -17131,6 +17133,11 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
 	vk.capabilities.rgba8_material = available.features.shaderStorageImageWriteWithoutFormat &&
 		format_has(VK_FORMAT_R8G8B8A8_UNORM, 0,
+			VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+			VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+	vk.capabilities.r11g11b10f_material = available.features.shaderStorageImageExtendedFormats &&
+		available.features.shaderStorageImageWriteWithoutFormat &&
+		format_has(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 0,
 			VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
 			VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
 	/* (Broadcom's v3dv marks each occlusion query available with a compute

@@ -299,7 +299,7 @@ struct xgpu_vulkan_capabilities
 	int deep_sdr;
 	/* material pass G-buffer compression: A2B10G10R10_UNORM and RGBA8_UNORM
 	usable as sampled, storage (write-without-format), color attachment, and blended */
-	int rgb10a2_material, rgba8_material;
+	int rgb10a2_material, rgba8_material, r11g11b10f_material;
 	/* display.temporal_aa "fsr": AMD FSR 3.1's upscaler's compute passes
 	(xgpu_vulkan_fsr.c): its storage images' formats, and storage images
 	written and read without a format */
@@ -389,6 +389,8 @@ enum
 	XGPU_VULKAN_FORMAT_R16F,
 	/* Linear view-space depth for DLSS Ray Reconstruction, in world units. */
 	XGPU_VULKAN_FORMAT_R32F,
+	/* 32-bit unsigned HDR float (VK_FORMAT_B10G11R11_UFLOAT_PACK32): PT emission MRT */
+	XGPU_VULKAN_FORMAT_R11G11B10F,
 	XGPU_VULKAN_FORMAT_COUNT
 };
 

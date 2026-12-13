@@ -160,6 +160,9 @@ static void render_frame_player_viewed( /* port */
 
 void render_sky(
 	void);
+void render_sky_ex( /* port: Early-Z deferred sky draw in LT/PT mode */
+	boolean queue_lights,
+	boolean draw_model);
 
 /* ---------- globals */
 
@@ -499,6 +502,7 @@ static void render_window(
 	short rendered_cluster_index;
 	boolean world_ao_prepassed; /* port: (below) */
 	boolean world_ao_walked; /* port: (below) */
+	boolean defer_sky; /* port: Early-Z sky draw after opaque prepass depth */
 	float world_ao_camera[4][4]; /* port: (below) */
 
 	profile_render_window_start(TRUE);
@@ -552,7 +556,23 @@ static void render_window(
 	if (!bink_playback_in_progress())
 	{
 		build_sprite_prepare_for_window();
-		profile_scope(render_window_render_sky_section, render_sky();)
+		/* port: Wave 15A — defer visible sky rasterization until after opaque prepass writes
+		the window depth buffer so Hardware Early-Z rejects 50-85% of occluded sky/planet pixels;
+		advance animations & queue lens flares here before lights_preprocess_scene(). */
+		defer_sky = lt_lights_pass_on() &&
+			!render_preparing_frame &&
+			render.visible_sky_model != NULL &&
+			rasterizer_target == _render_target_primary &&
+			!rasterizer_camera->mirrored &&
+			!render_link_pass &&
+#ifdef HALO_VR
+			!render_vr_eye_pass && !render_vr_scope_pass &&
+#endif
+			parameters.frustum.projection_valid;
+		if (defer_sky)
+			profile_scope(render_window_render_sky_section, render_sky_ex(TRUE, FALSE);)
+		else
+			profile_scope(render_window_render_sky_section, render_sky();)
 #ifdef HALO_VR
 		if (render_vr_eye_pass)
 		{
@@ -661,6 +681,11 @@ static void render_window(
 					(float const (*)[4])pass_camera);
 			}
 		}
+		if (defer_sky && !world_ao_walked)
+		{
+			profile_scope(render_window_render_sky_section, render_sky_ex(FALSE, TRUE);)
+			defer_sky = FALSE;
+		}
 		profile_scope(render_window_render_objects_section, render_objects();)
 		/* port: and through every model's parts */
 		profile_scope(render_window_render_enumerate_models_section, render_enumerate_models();)
@@ -674,6 +699,13 @@ static void render_window(
 		alone, never as the surfaces') */
 		if (world_ao_walked)
 			profile_scope(render_window_structure_render_materials_section, structure_render_materials();)
+		/* port: Wave 15A — draw deferred visible sky now against the populated opaque depth
+		buffer (Early-Z at depth == 1.0) before world_ao_prepass_end() runs LT2/PT compose */
+		if (defer_sky && world_ao_walked)
+		{
+			profile_scope(render_window_render_sky_section, render_sky_ex(FALSE, TRUE);)
+			defer_sky = FALSE;
+		}
 		/* port: (the walk drawn as the pre-pass's, then again as the
 		surfaces': above) */
 		if (world_ao_walked)

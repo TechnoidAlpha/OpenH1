@@ -846,7 +846,7 @@ screen: draw_input) */
 static struct
 {
 	struct xgpu_vulkan_image *atlas, *depth;
-	int capturing, said;
+	int capturing, said, deferred, early_z;
 	uint32_t category;
 	unsigned long frame, cleared_frame;
 	float basis[6][3][3];
@@ -1818,8 +1818,9 @@ static void targets_bind(void)
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	}
 	/* (display.ambient_occlusion "world"'s pre-pass draws into its own; the
-	material pass's into the material's) */
-	if (prepass.active)
+	material pass's into the material's; Wave 15A deferred Early-Z sky draws
+	into the window's colour + populated opaque depth buffer) */
+	if (prepass.active && !sky.deferred && !sky.capturing)
 	{
 		struct xgpu_vulkan_image *prepass_color = material.bound ? material.targets[0] : prepass.inputs;
 		struct xgpu_vulkan_image *prepass_depth = prepass_depth_image();
@@ -4186,6 +4187,7 @@ static int pt_fast_path_on(void);
 static int material_fog_needed(void);
 static uint8_t material_diffuse_format(void);
 static uint8_t material_specular_format(void);
+static uint8_t material_emission_format(void);
 
 static int motion_target_matches(void)
 {
@@ -4206,8 +4208,8 @@ static int motion_target_matches(void)
 and, the bound pipeline's, with its variant that writes it (motion.entries') */
 static int draw_motion_drawn(void)
 {
-	return (motion.objects && !prepass.drawing && !stream.preparing && !sky.capturing && motion_target_matches()) ||
-		motion.prepare_variant;
+	return (motion.objects && !prepass.drawing && !stream.preparing && !sky.capturing && !sky.deferred &&
+		motion_target_matches()) || motion.prepare_variant;
 }
 
 static int draw_writes_motion(void)
@@ -4265,6 +4267,15 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		motion.prepare_variant = 1;
 		(void)draw_pipeline(input, apart);
 		motion.prepare_variant = 0;
+	}
+	/* Wave 15A: prepare Early-Z sky pipeline variant during map enumeration so
+	deferred sky draws against the populated opaque depth buffer never hitch. */
+	if (stream.preparing && sky.category == SKY_CATEGORY && !sky.capturing && !sky.early_z &&
+		!material.drawing && !prepass.drawing && xgpu_vulkan_lt_mode())
+	{
+		sky.early_z = 1;
+		(void)draw_pipeline(input, apart);
+		sky.early_z = 0;
 	}
 	/* (F8 #8: 4K procedural atmospheric sky planets, moons & Halo ring on both screen & sky_capture;
 	require SKY_PLANET_FLAG_MAGIC bit 14 so world_rt material indices never hijack ordinary sky meshes) */
@@ -4372,6 +4383,15 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		if (!sky.capturing)
 			pipeline.depth_write = 0;
 	}
+	/* Wave 15A: Hardware Early-Z sky drawn after opaque prepass depth with
+	depth_range = {1, 1} and EQUAL depth test against cleared far plane. */
+	if (sky.early_z && !sky.capturing)
+	{
+		pipeline.depth_format = XGPU_VULKAN_FORMAT_D24S8;
+		pipeline.depth_test = 1;
+		pipeline.depth_write = 0;
+		pipeline.depth_function = XGPU_COMPARE_EQUAL;
+	}
 	/* (a twin in the pre-pass: into its inputs, one sample, nothing blended) */
 	if (prepass.drawing)
 	{
@@ -4425,7 +4445,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			pipeline.motion_format = material_specular_format();
 			pipeline.motion_mask = 15;
 			memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
-			pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA16F;
+			pipeline.extra_formats[0] = material_emission_format();
 			/* (the light pass's inputs and guides) */
 			pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
 			pipeline.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
@@ -4529,7 +4549,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 
 		if (stream.preparing)
 			(void)xgpu_vulkan_pipeline_prepare(&pipeline);
-		else if (stream.world_now || frames_fixed() || sky_planet || decal.blood_drawing)
+		else if (stream.world_now || frames_fixed() || sky_planet || sky.early_z || decal.blood_drawing)
 			draw.pipeline = xgpu_vulkan_pipeline(&pipeline);
 		else if (apart)
 			draw.pipeline = xgpu_vulkan_pipeline_ready(&pipeline);
@@ -5303,6 +5323,13 @@ static uint8_t material_specular_format(void)
 	return XGPU_VULKAN_FORMAT_RGBA16F;
 }
 
+static uint8_t material_emission_format(void)
+{
+	if (!material_fog_needed() && stream.capabilities.r11g11b10f_material)
+		return XGPU_VULKAN_FORMAT_R11G11B10F;
+	return XGPU_VULKAN_FORMAT_RGBA16F;
+}
+
 static int pt_primary_active(void)
 {
 	return xgpu_vulkan_lt2_primary_mode() > 0 && xgpu_vulkan_pt_on() && pt_fast_path_on() &&
@@ -5483,6 +5510,49 @@ static void draw_input(const struct draw_input *input)
 		glass_batch_flush();
 		decal_run_end();
 		sky_capture(input);
+		return;
+	}
+	/* Wave 15A: deferred visible sky drawn right after opaque prepass depth
+	before WORLD_AO_PREPASS_END. Bind window colour + populated opaque depth
+	buffer and draw with Hardware Early-Z (depth == 1.0) so Hi-Z rejects
+	occluded sky & procedural planet/ring fragments before shading. */
+	if (sky.category == SKY_CATEGORY && prepass.active)
+	{
+		float saved_depth_range[2];
+		struct xgpu_vulkan_image *depth_img = target_image(stream.depth);
+		int use_early_z = prepass.direct_depth && !stream.preparing && depth_img &&
+			xgpu_vulkan_image_description(depth_img)->format == XGPU_VULKAN_FORMAT_D24S8;
+
+		glass_batch_flush();
+		decal_run_end();
+		if (material.bound)
+		{
+			coalesced_draw_flush();
+			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+			material.bound = 0;
+			stream.bound_mode = -1;
+		}
+		sky.window_drawn = 1;
+		sky.window_color = stream.color;
+		sky.deferred = 1;
+		sky.early_z = use_early_z;
+		saved_depth_range[0] = stream.dynamic.depth_range[0];
+		saved_depth_range[1] = stream.dynamic.depth_range[1];
+		if (sky.early_z)
+		{
+			stream.dynamic.depth_range[0] = 1.0f;
+			stream.dynamic.depth_range[1] = 1.0f;
+		}
+		xgpu_vulkan_pass_owner(NULL);
+		targets_bind();
+		(void)draw_pipeline(input, 0);
+		coalesced_draw_flush();
+		stream.dynamic.depth_range[0] = saved_depth_range[0];
+		stream.dynamic.depth_range[1] = saved_depth_range[1];
+		sky.early_z = 0;
+		sky_capture(input);
+		sky.deferred = 0;
+		xgpu_vulkan_pass_owner(PASS_OWNER_AO);
 		return;
 	}
 	/* (a sky drawn into a window this frame: its pixels no surface covers
@@ -7083,7 +7153,7 @@ static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
 			pipeline->blend_operation = stream.definition->key.blend_operation;
 		break;
 	}
-	pipeline->motion_format = XGPU_VULKAN_FORMAT_RGBA16F;
+	pipeline->motion_format = material_emission_format();
 	pipeline->motion_mask = 7;
 	pipeline->motion_blended = 1;
 	memset(pipeline->extra_formats, 0, sizeof(pipeline->extra_formats));
@@ -7405,7 +7475,7 @@ static void sky_capture(const struct draw_input *input)
 	int face;
 
 	if ((sky.category != SKY_CATEGORY && sky.category != SKY_LIGHT_CATEGORY) || !xgpu_vulkan_lt_mode() ||
-		prepass.active ||
+		(prepass.active && !sky.deferred) ||
 		!stream.pipeline_id || !stream.definition || !color || !color->image || !depth || !depth->image)
 		return;
 	/* In pure PT, only water/glass reflections read LT2_IMAGE_SKY (PT uses lt2_sky_tag).
@@ -7511,6 +7581,10 @@ static void draw_walk(const struct draw_input *input)
 	const struct xgpu_stream_pipeline_define *definition = stream.definition;
 	struct xgpu_vulkan_pipeline_description pipeline;
 
+	/* Wave 15A: if walk_replay() runs after a deferred Early-Z sky draw,
+	do not re-draw the sky a second time over the composed window. */
+	if (sky.category == SKY_CATEGORY && !stream.preparing && sky.window_drawn && sky.window_color == stream.color)
+		return;
 	/* (the structure's material draws are the pre-pass's alone: a walk
 	played as the surfaces' too leaves them out; prepared as the pre-pass's.
 	A model's draw is its own surface too, drawn as ever) */
@@ -10798,7 +10872,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				target->height);
 			material.targets[1] = prepass_image(material.targets[1], material_specular_format(), target->width,
 				target->height);
-			material.targets[2] = prepass_image(material.targets[2], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
+			material.targets[2] = prepass_image(material.targets[2], material_emission_format(), target->width,
 				target->height);
 			if (material_fog_needed())
 				material.targets[3] = prepass_image(material.targets[3], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
