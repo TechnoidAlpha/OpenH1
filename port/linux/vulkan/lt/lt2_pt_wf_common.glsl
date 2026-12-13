@@ -125,7 +125,7 @@ void wf_probe(ivec2 pixel, uint row, uvec4 value)
 #define WF_LAMP_GRID_C0_SLOT_FLAG 0x40000000u
 #define WF_LAMP_BVH_MAGIC       0x4C425648u
 #define WF_LAMP_BVH_HEADER      16u
-#define WF_LAMP_BVH_NODE_WORDS  16u
+#define WF_LAMP_BVH_NODE_WORDS  8u
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
 #ifndef LT2_INPUT_CARDS
@@ -1793,7 +1793,7 @@ uint wf_grid_near_draw(uint at, float u, out float chance)
 }
 
 // Conty & Kulla (2018) hierarchical Light BVH (stored in WF_BUF_LAMP_GRID when magic == WF_LAMP_BVH_MAGIC).
-// Continuous in world position and surface normal: zero 3D voxel boundaries, zero probe eviction.
+// Compact 32-byte (8-word) L1-resident nodes, 1 inversesqrt per child, strictly conservative upper bound (0 bias).
 bool wf_lamp_bvh_ready(uint count)
 {
     return count > 0u &&
@@ -1802,77 +1802,54 @@ bool wf_lamp_bvh_ready(uint count)
         lt2_buffers[WF_BUF_LAMP_GRID].words[2u] > 0u;
 }
 
-// Exact cos(max(a - b, 0)) for a, b in [0, pi] with zero transcendentals.
-float wf_bvh_cos_sub_clamped(float ca, float sa, float cb, float sb)
+vec3 wf_bvh_oct_decode(uint packed)
 {
-    return ca >= cb ? 1.0 : (ca * cb + sa * sb);
+    vec2 e = unpackSnorm2x16(packed);
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0)
+        v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(v);
 }
 
 float wf_bvh_node_flux(uint node_idx)
 {
-    return uintBitsToFloat(lt2_buffers[WF_BUF_LAMP_GRID].words[WF_LAMP_BVH_HEADER + node_idx * WF_LAMP_BVH_NODE_WORDS + 3u]);
+    return uintBitsToFloat(lt2_buffers[WF_BUF_LAMP_GRID].words[WF_LAMP_BVH_HEADER + node_idx * WF_LAMP_BVH_NODE_WORDS + 4u]);
 }
 
-float wf_bvh_importance(uint node_idx, vec3 p, vec3 n, bool has_normal)
+float wf_bvh_importance(uint node_idx, vec3 p, vec3 n, bool has_normal, out uint meta)
 {
     uint base = WF_LAMP_BVH_HEADER + node_idx * WF_LAMP_BVH_NODE_WORDS;
-    vec4 w0 = uintBitsToFloat(uvec4(
+    vec4 cr = uintBitsToFloat(uvec4(
         lt2_buffers[WF_BUF_LAMP_GRID].words[base + 0u],
         lt2_buffers[WF_BUF_LAMP_GRID].words[base + 1u],
         lt2_buffers[WF_BUF_LAMP_GRID].words[base + 2u],
         lt2_buffers[WF_BUF_LAMP_GRID].words[base + 3u]));
-    float flux = w0.w;
+    float flux = uintBitsToFloat(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 4u]);
+    meta = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 7u];
     if (!(flux > 0.0))
         return 0.0;
-    vec4 w1 = uintBitsToFloat(uvec4(
-        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 4u],
-        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 5u],
-        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 6u],
-        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 7u]));
-    vec3 center = 0.5 * (w0.xyz + w1.xyz);
-    vec3 ext = 0.5 * (w1.xyz - w0.xyz);
-    float r = length(ext);
-    vec3 v = center - p;
+    vec3 v = cr.xyz - p;
     float d2 = dot(v, v);
-    float d = sqrt(max(d2, 1.0e-12));
+    float inv_d = inversesqrt(max(d2, 1.0e-12));
+    float d = d2 * inv_d;
+    float r = cr.w;
     float d_min = max(d - r, 0.0);
     float inv_d2 = 1.0 / max(d_min * d_min, 0.25);
+    float sin_u = min(r * inv_d, 1.0);
+    vec3 dir = v * inv_d;
 
-    float sin_u = d <= r ? 1.0 : clamp(r / d, 0.0, 1.0);
-    float cos_u = d <= r ? 0.0 : sqrt(max(1.0 - sin_u * sin_u, 0.0));
-    vec3 dir = d > 1.0e-6 ? (v / d) : vec3(0.0, 0.0, 1.0);
+    // Conservative C1-continuous upper bound on cos(max(theta_i - theta_u, 0)) with zero extra sqrts.
+    float geo_n = has_normal ? clamp(dot(n, dir) + sin_u, 0.04, 1.0) : 1.0;
 
-    float geo_n = 1.0;
-    if (has_normal)
-    {
-        float cos_i = d <= r ? 1.0 : clamp(dot(n, dir), -1.0, 1.0);
-        float sin_i = sqrt(max(1.0 - cos_i * cos_i, 0.0));
-        float cos_ip = wf_bvh_cos_sub_clamped(cos_i, sin_i, cos_u, sin_u);
-        // Small floor keeps bump-mapped normals that tilt away from v.face strictly positive (0 bias).
-        geo_n = max(cos_ip, 0.04);
-    }
-
-    uint flags = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 15u];
     float emit_att = 1.0;
-    if ((flags & 2u) == 0u)
+    if ((meta & 0x40000000u) == 0u)
     {
-        float cos_te = uintBitsToFloat(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 14u]);
-        if (cos_te > -0.99)
+        vec2 st = unpackSnorm2x16(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 6u]);
+        if (st.y > -0.99)
         {
-            vec4 w2 = uintBitsToFloat(uvec4(
-                lt2_buffers[WF_BUF_LAMP_GRID].words[base + 8u],
-                lt2_buffers[WF_BUF_LAMP_GRID].words[base + 9u],
-                lt2_buffers[WF_BUF_LAMP_GRID].words[base + 10u],
-                lt2_buffers[WF_BUF_LAMP_GRID].words[base + 11u]));
-            float cos_t = d <= r ? 1.0 : clamp(dot(w2.xyz, -dir), -1.0, 1.0);
-            float sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
-            float cos_1 = wf_bvh_cos_sub_clamped(cos_t, sin_t, w1.w, w2.w);
-            float sin_1 = sqrt(max(1.0 - cos_1 * cos_1, 0.0));
-            float cos_2 = wf_bvh_cos_sub_clamped(cos_1, sin_1, cos_u, sin_u);
-            if (cos_2 <= cos_te)
-                emit_att = (d <= r + 0.5) ? 0.01 : 0.0;
-            else
-                emit_att = max(cos_2, 0.05);
+            vec3 axis = wf_bvh_oct_decode(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 5u]);
+            float cos_max = clamp(dot(axis, -dir) + sin_u + st.x, -1.0, 1.0);
+            emit_att = cos_max <= st.y ? ((d <= r + 0.5) ? 0.01 : 0.0) : max(cos_max, 0.05);
         }
     }
     return flux * inv_d2 * geo_n * emit_att;
@@ -1881,17 +1858,17 @@ float wf_bvh_importance(uint node_idx, vec3 p, vec3 n, bool has_normal)
 uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
 {
     uint node = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
+    uint meta = lt2_buffers[WF_BUF_LAMP_GRID].words[WF_LAMP_BVH_HEADER + node * WF_LAMP_BVH_NODE_WORDS + 7u];
     pdf = 1.0;
     for (int depth = 0; depth < 40; ++depth)
     {
-        uint base = WF_LAMP_BVH_HEADER + node * WF_LAMP_BVH_NODE_WORDS;
-        uint flags = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 15u];
-        uint left = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 12u];
-        if ((flags & 1u) != 0u)
-            return left;
-        uint right = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 13u];
-        float il = wf_bvh_importance(left, p, n, has_normal);
-        float ir = wf_bvh_importance(right, p, n, has_normal);
+        if ((meta & 0x80000000u) != 0u)
+            return meta & 0x3FFFFFFFu;
+        uint left = meta & 0x7FFFu;
+        uint right = (meta >> 15u) & 0x7FFFu;
+        uint meta_l, meta_r;
+        float il = wf_bvh_importance(left, p, n, has_normal, meta_l);
+        float ir = wf_bvh_importance(right, p, n, has_normal, meta_r);
         float tot = il + ir;
         if (!(tot > 0.0))
         {
@@ -1911,6 +1888,7 @@ uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
             u = clamp(u / max(pl, 1.0e-30), 0.0, 0.99999994);
             pdf *= pl;
             node = left;
+            meta = meta_l;
         }
         else
         {
@@ -1918,6 +1896,7 @@ uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
             u = clamp((u - pl) / max(pr, 1.0e-30), 0.0, 0.99999994);
             pdf *= pr;
             node = right;
+            meta = meta_r;
         }
     }
     pdf = 0.0;

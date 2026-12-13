@@ -179,6 +179,14 @@ void main()
 
             int draws = wf_di_static_draws((own.seed.w & WF_FLAG_PLAYABLE) != 0u, v.owner,
                 v.roughness, wf_surf_roughness(prev_surf), prev_res.w);
+            // With continuous Light BVH importance sampling + ReSTIR DI temporal/spatial reuse,
+            // converged world pixels (even smooth metallic walls) only need 2 stratified descents.
+            if (use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.owner == 0u &&
+                abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
+                (prev_res.w & 0xffffu) >= 8u)
+            {
+                draws = min(draws, 2);
+            }
 #ifdef WF_PROBE
             static_draws = draws;
 #endif

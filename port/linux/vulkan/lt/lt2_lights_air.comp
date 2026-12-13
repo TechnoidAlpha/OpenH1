@@ -674,43 +674,38 @@ void main()
                             lt2_buffers[GRID_BUF].words[1u] == count &&
                             lt2_buffers[GRID_BUF].words[2u] > 0u)
                         {
-                            // Deterministic 2-sample Light BVH descent (u = 0.25, 0.75) for smooth,
+                            // Deterministic 2-sample compact 32-byte Light BVH descent (u = 0.25, 0.75) for smooth,
                             // voxel-seam-free static lamp lighting in volumetric air froxels.
                             for (int pick = 0; pick < 2; ++pick)
                             {
                                 float u_bvh = pick == 0 ? 0.25 : 0.75;
                                 uint node = lt2_buffers[GRID_BUF].words[3u];
+                                uint meta = lt2_buffers[GRID_BUF].words[16u + node * 8u + 7u];
                                 uint found = 0xFFFFu;
                                 for (int depth = 0; depth < 40; ++depth)
                                 {
-                                    uint base = 16u + node * 16u;
-                                    uint flags = lt2_buffers[GRID_BUF].words[base + 15u];
-                                    uint left = lt2_buffers[GRID_BUF].words[base + 12u];
-                                    if ((flags & 1u) != 0u)
+                                    if ((meta & 0x80000000u) != 0u)
                                     {
-                                        found = left;
+                                        found = meta & 0x3FFFFFFFu;
                                         break;
                                     }
-                                    uint right = lt2_buffers[GRID_BUF].words[base + 13u];
+                                    uint left = meta & 0x7FFFu;
+                                    uint right = (meta >> 15u) & 0x7FFFu;
+                                    uint cmeta[2];
                                     float imp[2];
                                     for (int ch = 0; ch < 2; ++ch)
                                     {
                                         uint cn = ch == 0 ? left : right;
-                                        uint cb = 16u + cn * 16u;
-                                        vec4 cw0 = uintBitsToFloat(uvec4(
+                                        uint cb = 16u + cn * 8u;
+                                        vec4 cr = uintBitsToFloat(uvec4(
                                             lt2_buffers[GRID_BUF].words[cb + 0u],
                                             lt2_buffers[GRID_BUF].words[cb + 1u],
                                             lt2_buffers[GRID_BUF].words[cb + 2u],
                                             lt2_buffers[GRID_BUF].words[cb + 3u]));
-                                        vec4 cw1 = uintBitsToFloat(uvec4(
-                                            lt2_buffers[GRID_BUF].words[cb + 4u],
-                                            lt2_buffers[GRID_BUF].words[cb + 5u],
-                                            lt2_buffers[GRID_BUF].words[cb + 6u],
-                                            lt2_buffers[GRID_BUF].words[cb + 7u]));
-                                        vec3 ctr = 0.5 * (cw0.xyz + cw1.xyz);
-                                        float rad = length(0.5 * (cw1.xyz - cw0.xyz));
-                                        float dmin = max(length(ctr - p_lamp) - rad, 0.0);
-                                        imp[ch] = max(cw0.w, 0.0) / max(dmin * dmin, 0.25);
+                                        float flux = uintBitsToFloat(lt2_buffers[GRID_BUF].words[cb + 4u]);
+                                        cmeta[ch] = lt2_buffers[GRID_BUF].words[cb + 7u];
+                                        float dmin = max(length(cr.xyz - p_lamp) - cr.w, 0.0);
+                                        imp[ch] = max(flux, 0.0) / max(dmin * dmin, 0.25);
                                     }
                                     float tot = imp[0] + imp[1];
                                     float pl = tot > 0.0 ? (imp[0] / tot) : 0.5;
@@ -718,12 +713,14 @@ void main()
                                     {
                                         u_bvh = clamp(u_bvh / max(pl, 1.0e-30), 0.0, 0.99999994);
                                         node = left;
+                                        meta = cmeta[0];
                                     }
                                     else
                                     {
                                         float pr = 1.0 - pl;
                                         u_bvh = clamp((u_bvh - pl) / max(pr, 1.0e-30), 0.0, 0.99999994);
                                         node = right;
+                                        meta = cmeta[1];
                                     }
                                 }
                                 if (found < count)

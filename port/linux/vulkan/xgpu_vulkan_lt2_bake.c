@@ -3683,7 +3683,7 @@ static void lt2_bake_lamps_merge_range(uint32_t first, uint32_t *count_io, float
 
 #define LT2_LAMP_BVH_MAGIC 0x4C425648u
 #define LT2_LAMP_BVH_HEADER 16u
-#define LT2_LAMP_BVH_NODE_WORDS 16u
+#define LT2_LAMP_BVH_NODE_WORDS 8u
 #define LT2_LAMP_BVH_BINS 12
 #define LT2_LAMP_BVH_PI 3.14159265358979323846f
 
@@ -3882,6 +3882,33 @@ static void lt2_bvh_put_f(uint32_t *words, uint32_t at, float v)
 	memcpy(words + at, &v, sizeof(v));
 }
 
+static uint32_t lt2_bvh_pack_snorm2x16(float x, float y)
+{
+	float cx = x < -1.0f ? -1.0f : (x > 1.0f ? 1.0f : x);
+	float cy = y < -1.0f ? -1.0f : (y > 1.0f ? 1.0f : y);
+	int32_t ix = (int32_t)(cx * 32767.0f + (cx >= 0.0f ? 0.5f : -0.5f));
+	int32_t iy = (int32_t)(cy * 32767.0f + (cy >= 0.0f ? 0.5f : -0.5f));
+
+	return ((uint32_t)(uint16_t)(int16_t)ix) | (((uint32_t)(uint16_t)(int16_t)iy) << 16u);
+}
+
+static uint32_t lt2_bvh_oct_encode(const float a[3])
+{
+	float l1 = fabsf(a[0]) + fabsf(a[1]) + fabsf(a[2]);
+	float x = l1 > 1.0e-12f ? a[0] / l1 : 0.0f;
+	float y = l1 > 1.0e-12f ? a[1] / l1 : 0.0f;
+
+	if (a[2] < 0.0f)
+	{
+		float ox = (1.0f - fabsf(y)) * (x >= 0.0f ? 1.0f : -1.0f);
+		float oy = (1.0f - fabsf(x)) * (y >= 0.0f ? 1.0f : -1.0f);
+
+		x = ox;
+		y = oy;
+	}
+	return lt2_bvh_pack_snorm2x16(x, y);
+}
+
 static uint32_t lt2_bvh_build_recursive(const struct lt2_bvh_leaf *leaves, uint32_t *order,
 	uint32_t start, uint32_t end, uint32_t *out_words, uint32_t *node_cursor)
 {
@@ -3889,30 +3916,39 @@ static uint32_t lt2_bvh_build_recursive(const struct lt2_bvh_leaf *leaves, uint3
 	uint32_t node_idx = (*node_cursor)++;
 	uint32_t base = LT2_LAMP_BVH_HEADER + node_idx * LT2_LAMP_BVH_NODE_WORDS;
 	uint32_t n = end - start, i;
+	float cx, cy, cz, ex, ey, ez, radius;
 
 	lt2_bvh_bounds_empty(&whole);
 	for (i = start; i < end; i++)
 		lt2_bvh_bounds_add(&whole, &leaves[order[i]]);
 
-	lt2_bvh_put_f(out_words, base + 0u, whole.bmin[0]);
-	lt2_bvh_put_f(out_words, base + 1u, whole.bmin[1]);
-	lt2_bvh_put_f(out_words, base + 2u, whole.bmin[2]);
-	lt2_bvh_put_f(out_words, base + 3u, whole.flux);
-	lt2_bvh_put_f(out_words, base + 4u, whole.bmax[0]);
-	lt2_bvh_put_f(out_words, base + 5u, whole.bmax[1]);
-	lt2_bvh_put_f(out_words, base + 6u, whole.bmax[2]);
-	lt2_bvh_put_f(out_words, base + 7u, whole.cone.omni ? -1.0f : cosf(whole.cone.theta_o));
-	lt2_bvh_put_f(out_words, base + 8u, whole.cone.axis[0]);
-	lt2_bvh_put_f(out_words, base + 9u, whole.cone.axis[1]);
-	lt2_bvh_put_f(out_words, base + 10u, whole.cone.axis[2]);
-	lt2_bvh_put_f(out_words, base + 11u, whole.cone.omni ? 0.0f : sinf(whole.cone.theta_o));
-	lt2_bvh_put_f(out_words, base + 14u, whole.cone.omni ? -1.0f : cosf(whole.cone.theta_e));
+	/* Compact 32-byte (8-word) L1-friendly node layout:
+	   w0..w3: bounding sphere (center.xyz, radius) — zero per-step AABB center/length sqrt on GPU
+	   w4:     total flux
+	   w5:     octahedral-encoded emission cone axis (snorm2x16)
+	   w6:     packed (sin(theta_o), cos(theta_e)) (snorm2x16)
+	   w7:     bit 31 = is_leaf, bit 30 = omni; leaf: lamp index [0..29]; internal: left [0..14] | right [15..29] */
+	cx = 0.5f * (whole.bmin[0] + whole.bmax[0]);
+	cy = 0.5f * (whole.bmin[1] + whole.bmax[1]);
+	cz = 0.5f * (whole.bmin[2] + whole.bmax[2]);
+	ex = 0.5f * (whole.bmax[0] - whole.bmin[0]);
+	ey = 0.5f * (whole.bmax[1] - whole.bmin[1]);
+	ez = 0.5f * (whole.bmax[2] - whole.bmin[2]);
+	radius = sqrtf(ex * ex + ey * ey + ez * ez);
+	lt2_bvh_put_f(out_words, base + 0u, cx);
+	lt2_bvh_put_f(out_words, base + 1u, cy);
+	lt2_bvh_put_f(out_words, base + 2u, cz);
+	lt2_bvh_put_f(out_words, base + 3u, radius);
+	lt2_bvh_put_f(out_words, base + 4u, whole.flux);
+	out_words[base + 5u] = lt2_bvh_oct_encode(whole.cone.axis);
+	out_words[base + 6u] = lt2_bvh_pack_snorm2x16(
+		whole.cone.omni ? 1.0f : sinf(whole.cone.theta_o),
+		whole.cone.omni ? -1.0f : cosf(whole.cone.theta_e));
 
 	if (n == 1u)
 	{
-		out_words[base + 12u] = leaves[order[start]].lamp;
-		out_words[base + 13u] = 0u;
-		out_words[base + 15u] = 1u | (whole.cone.omni ? 2u : 0u);
+		out_words[base + 7u] = 0x80000000u | (whole.cone.omni ? 0x40000000u : 0u) |
+			(leaves[order[start]].lamp & 0x3FFFFFFFu);
 		return node_idx;
 	}
 
@@ -4019,9 +4055,8 @@ static uint32_t lt2_bvh_build_recursive(const struct lt2_bvh_leaf *leaves, uint3
 			uint32_t left = lt2_bvh_build_recursive(leaves, order, start, mid, out_words, node_cursor);
 			uint32_t right = lt2_bvh_build_recursive(leaves, order, mid, end, out_words, node_cursor);
 
-			out_words[base + 12u] = left;
-			out_words[base + 13u] = right;
-			out_words[base + 15u] = whole.cone.omni ? 2u : 0u;
+			out_words[base + 7u] = (whole.cone.omni ? 0x40000000u : 0u) |
+				(left & 0x7FFFu) | ((right & 0x7FFFu) << 15u);
 		}
 	}
 	return node_idx;
@@ -4061,7 +4096,7 @@ static void lt2_bake_lamp_bvh_build(void)
 	bake.lamp_bvh_used = LT2_LAMP_BVH_HEADER;
 	bake.lamp_bvh_uploaded = 0;
 
-	if (!count)
+	if (!count || max_nodes > 32767u)
 		return;
 	leaves = malloc((size_t)count * sizeof(*leaves));
 	order = malloc((size_t)count * sizeof(*order));
@@ -4132,7 +4167,9 @@ static void lt2_bake_lamp_bvh_build(void)
 						else
 							leaf.bmax[c] += back;
 					}
-					/* Fixtures emit slightly behind their lifted plane so adjacent wall/recess pixels never cull them. */
+					/* Fixtures only illuminate their own mount (~lift + 0.06 wu) before fading to zero;
+					   scale their far-field BVH flux so recessed trim fixtures don't starve real room spotlights. */
+					leaf.flux *= 0.25f;
 					leaf.cone.theta_e = 0.5f * LT2_LAMP_BVH_PI + 0.25f;
 				}
 			}
