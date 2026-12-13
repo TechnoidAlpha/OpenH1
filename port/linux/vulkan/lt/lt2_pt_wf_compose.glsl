@@ -65,6 +65,8 @@ vec3 wf_compose_air_surface(ivec2 pixel, uvec4 words)
     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
     vec3 air_sum = vec3(0.0);
     float w_sum = 0.0;
+    bool any_valid = false;
+    bool any_nonzero = false;
     for (int k = 0; k < 4; ++k)
     {
         ivec2 o = ivec2(k & 1, k >> 1);
@@ -72,14 +74,21 @@ vec3 wf_compose_air_surface(ivec2 pixel, uvec4 words)
         vec4 s = texelFetch(lt2_float[WF_COMPOSE_VOL_SUN], tc, 0);
         if (s.a == 0.0 || abs(s.a) > WF_COMPOSE_SKY_ALPHA)
             continue;
+        any_valid = true;
         float apart = abs(s.a - dist) / (0.05 * dist + 1.0e-4);
         vec2 d = vec2(o) - f;
         float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y)) * exp(-apart * apart);
         air_sum += wb * s.rgb;
         w_sum += wb;
+        if (any(greaterThan(s.rgb, vec3(0.0))))
+            any_nonzero = true;
     }
     if (w_sum > 1.0e-4)
-        return air_sum / w_sum;
+        return any_nonzero ? (air_sum / w_sum) : vec3(0.0);
+    // If all 4 bilinear neighbors were empty/sky (e.g. roofed indoor rooms with zero air),
+    // skip the 9-tap 3x3 depth-mismatch fallback completely.
+    if (!any_valid)
+        return vec3(0.0);
     ivec2 center = clamp(ivec2(floor(at + 0.5)), air_corners.xy, air_corners.zw - 1);
     vec3 sum3 = vec3(0.0), best3_air = vec3(0.0);
     float w3 = 0.0, best3_apart = 1.0e30, best3_dist = 1.0e6;

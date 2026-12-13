@@ -737,7 +737,7 @@ Committed hit_committed(rayQueryEXT q)
 // a committed hit's triangle: its material, base coordinates st and its corners' (uv), its corners' world positions,
 // its frame (tangent, binormal, normal: world space, the vertices' interpolated), a skinned object's as posed (its
 // instance's record's: lt/hit_skinned.glsl). False where its mesh has no attributes
-bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
+bool hit_surface_ex(Committed c, bool need_tangent, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
 {
     material = 0u;
     st = vec2(0.0);
@@ -763,9 +763,14 @@ bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], ou
         uint index = table.words[corners + uint(corner)];
         uint first = attributes + index * 6u;
         uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        hit_skinned_axes(skinned, attributes, index, normal[corner], tangent[corner]);
-        if ((table.words[first + 5u] & 1u) != 0u)
-            flip = -1.0;
+        if (need_tangent)
+        {
+            hit_skinned_axes(skinned, attributes, index, normal[corner], tangent[corner]);
+            if ((table.words[first + 5u] & 1u) != 0u)
+                flip = -1.0;
+        }
+        else
+            normal[corner] = hit_skinned_normal(skinned, attributes, index);
         position[corner] = to_world * vec4(hit_skinned_position(skinned, positions, index), 1.0);
     }
     vec2 b = c.barycentrics;
@@ -773,12 +778,22 @@ bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], ou
     st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
     mat3 normal_to_world = mat3(to_world);
     vec3 nn = normalize(normal_to_world * (w.x * normal[0] + w.y * normal[1] + w.z * normal[2]));
-    vec3 tt = normal_to_world * (w.x * tangent[0] + w.y * tangent[1] + w.z * tangent[2]);
-    tt = normalize(tt - nn * dot(nn, tt));
-    // (the binormal: the normal's cross the tangent, its sign the vertex's: xgpu_stream.h's
-    // XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE)
-    tbn = mat3(tt, cross(nn, tt) * flip, nn);
+    if (need_tangent)
+    {
+        vec3 tt = normal_to_world * (w.x * tangent[0] + w.y * tangent[1] + w.z * tangent[2]);
+        tt = normalize(tt - nn * dot(nn, tt));
+        // (the binormal: the normal's cross the tangent, its sign the vertex's: xgpu_stream.h's
+        // XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE)
+        tbn = mat3(tt, cross(nn, tt) * flip, nn);
+    }
+    else
+        tbn = mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), nn);
     return true;
+}
+
+bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)
+{
+    return hit_surface_ex(c, true, material, st, uv, position, tbn);
 }
 
 // (the same, of q after its proceed loop)

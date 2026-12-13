@@ -78,7 +78,7 @@ void main()
     vec2 st, uv[3];
     vec3 position[3];
     mat3 tbn;
-    if (!hit_surface(c, material, st, uv, position, tbn))
+    if (!hit_surface_ex(c, specular_path, material, st, uv, position, tbn))
         return;
 
     vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);

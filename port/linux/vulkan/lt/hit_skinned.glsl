@@ -69,9 +69,14 @@ void hit_skinned_axes(uint skinned, uint attributes, uint index, out vec3 normal
 
 vec3 hit_skinned_normal(uint skinned, uint attributes, uint index)
 {
-    vec3 normal, tangent;
-    hit_skinned_axes(skinned, attributes, index, normal, tangent);
-    return normal;
+    if (skinned != 0u)
+    {
+        uint at = skinned - 1u + index * HIT_SKINNED_WORDS + 3u;
+        vec2 a = unpackHalf2x16(hit_skinned.words[at]), b = unpackHalf2x16(hit_skinned.words[at + 1u]);
+        return vec3(a, b.x);
+    }
+    uint first = attributes + index * 6u;
+    return lt2_unfold(unpackSnorm2x16(table.words[first + 2u]));
 }
 
 #endif

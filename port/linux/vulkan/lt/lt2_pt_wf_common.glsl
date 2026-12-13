@@ -3404,6 +3404,21 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
             use_grid_near = near;
         }
     }
+    // Sunlit outdoor bounce hits whose underground facility lamps contribute < 2.5% of
+    // local sun irradiance skip all static-lamp draws and the secondary static shadow ray.
+    if (use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && lt2_sun_count() > 0)
+    {
+        Lt2Light s0 = lt2_sun(0);
+        float sn = max(dot(v.face, normalize(s0.axis.xyz)), 0.0);
+        float sun_floor = wf_luminance(s0.colour.rgb) * sn * 0.025;
+        if (sun_floor > 0.01)
+        {
+            uint root_idx = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
+            uint root_meta_unused;
+            if (wf_bvh_importance(root_idx, v.p, v.face, true, root_meta_unused) < max(sun_floor, 0.015))
+                return;
+        }
+    }
     if (!use_bvh && !near && (own.seed.w & WF_FLAG_LAMP_GRID) == 0u)
         near = wf_near_list(v.triangle, count, near_at);
 #ifdef WF_USE_PT_SECONDARY
@@ -3652,11 +3667,11 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     vec3 diffuse, specular;
     uint winner;
 #ifdef WF_HAVE_FP16
-    bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && specular_path && !sharc_eligible &&
+    bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.owner == 0u && specular_path && !sharc_eligible &&
         v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
         wf_luminance(vec3(pw_h) * vec3(rt_h) * max(v.f0, v.f90)) >= 0.008;
 #else
-    bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && specular_path && !sharc_eligible &&
+    bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.owner == 0u && specular_path && !sharc_eligible &&
         v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
         wf_luminance(primary_weight * ray_through * max(v.f0, v.f90)) >= 0.008;
 #endif
