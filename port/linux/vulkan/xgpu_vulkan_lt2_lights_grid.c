@@ -2126,8 +2126,10 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		if (groups[chosen[index]].instance != 0xffffffffu)
 		{
 			uint32_t instance = groups[chosen[index]].instance;
+			uint32_t glow_flags = LT2_LIGHT_INSTANCES |
+				(groups[chosen[index]].owner == 65535u ? LT2_LIGHT_FIRST_PERSON : 0u);
 
-			lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(LT2_LIGHT_INSTANCES));
+			lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(glow_flags));
 			lt2_set(light->t[5], 0.0f, 1.0f, 0.0f, instance == LT2_GLOW_UNMET ? 0.0f : (float)(instance + 1u));
 			lt2_set(light->t[6], m[0], m[1], m[2], 0.0f);
 		}

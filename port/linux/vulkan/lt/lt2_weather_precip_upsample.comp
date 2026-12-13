@@ -697,8 +697,10 @@ void main()
 
     bool has_visor = (visor_bead_mask > 0.004 || visor_trail_mask > 0.004 || visor_frost > 0.004);
 
-    // Skip global store when this pixel received zero precipitation/visor contribution.
-    if (!has_visor && precip_alpha < 1.0e-4 &&
+    // Skip global store when in-place and this pixel received zero precipitation/visor contribution.
+    // When reading from DLSS-RR's denoised image (bit 1), we must always write LT2_WEATHER_TARGET
+    // so downstream passes never observe stale previous-frame pixels.
+    if ((own.params.w & 2u) == 0u && !has_visor && precip_alpha < 1.0e-4 &&
         !any(greaterThan(precip_add, vec3(1.0e-5))))
         return;
 

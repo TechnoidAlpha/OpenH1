@@ -1041,10 +1041,13 @@ void main()
     if (!in_rect)
         return;
 
+    ivec2 spec_px = pixel + ivec2(pass.size.x, 0);
     if (!present)
     {
         if (rr_guides)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
         if (compose_out)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
         return;
@@ -1053,8 +1056,10 @@ void main()
     float final_dist = hit_dist > 0.0 ? hit_dist : max(hit_distance, 0.0);
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(final_dist, 0.0, 0.0, 0.0));
-    // Write LT2_IMAGE_FINAL left half only (forward transparent rt_bounce_add draws read left half).
+    // Write both halves of LT2_IMAGE_FINAL: left = diffuse (forward transparents & decals),
+    // right = specular (decal_compose_again & forward reflective draws).
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, 1.0));
     if (compose_out)
     {
         vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);

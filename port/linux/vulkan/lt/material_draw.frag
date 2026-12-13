@@ -577,7 +577,8 @@ void main()
                 d1_grad = vec2(d1_x, d1_y) * (0.35 * micro_fade);
             }
 
-            vec2 slope = (vec2(gx, gy) * 0.375 + d1_grad) * (relief_bump * fade);
+            float mirror_smooth = smoothstep(0.84, 0.96, b2.r);
+            vec2 slope = (vec2(gx, gy) * 0.375 + d1_grad * (1.0 - 0.85 * mirror_smooth)) * (relief_bump * fade);
             vec3 t = normalize(vec3(-slope.x, -slope.y, 1.0));
             t.z = max(t.z, 0.40);
             t = normalize(t);
@@ -621,8 +622,11 @@ void main()
                     float grit = clamp((0.5 - d_luma) * 0.24, -0.08, 0.08);
                     if (base_mr < 0.5)
                     {
-                        float metal_m = smoothstep(0.10, 0.85, b2.r);
-                        roughness = clamp(mix(0.64, 0.28, metal_m) + (1.0 - cavity) * 0.30 + grit, 0.14, 0.88);
+                        float metal_m = smoothstep(0.10, 0.78, b2.r);
+                        float mirror_m = smoothstep(0.84, 0.96, b2.r);
+                        float r_satin = mix(0.64, 0.28, metal_m) + (1.0 - cavity) * 0.30 + grit;
+                        float r_mirror = clamp(min(base_mr, 0.08), 0.04, 0.14);
+                        roughness = clamp(mix(r_satin, r_mirror, mirror_m), 0.04, 0.88);
                     }
                     else
                     {
@@ -692,11 +696,14 @@ void main()
     float spec_mask = m.mask;
     if (has_relief)
     {
-        m.diffuse *= cavity;
-        m.specular *= mix(1.0, cavity, 0.65);
-        m.grazing *= mix(1.0, cavity, 0.65);
+        float mirror_keep = smoothstep(0.84, 0.96, b2.r);
+        float cav = mix(cavity, 1.0, mirror_keep);
+        m.diffuse *= cav;
+        m.specular *= mix(1.0, cav, 0.65);
+        m.grazing *= mix(1.0, cav, 0.65);
         float d_luma = dot(max(b1.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-        spec_mask *= mix(1.0, cavity, 0.70) * clamp(0.84 + 0.32 * d_luma, 0.72, 1.16);
+        float detail_mod = mix(clamp(0.84 + 0.32 * d_luma, 0.72, 1.16), 1.0, mirror_keep);
+        spec_mask *= mix(1.0, cav, 0.70) * detail_mod;
         if (pom_depth >= 0.015)
         {
             m.specular = max(m.specular, vec3(0.028 * cavity));

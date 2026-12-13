@@ -1112,7 +1112,10 @@ bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough
         return false;
     vec3 nb0 = lt2_unfold(unpackSnorm4x8(curr.w >> 16u).xy);
     vec3 nb1 = lt2_unfold(unpackSnorm4x8(other.w >> 16u).xy);
-    return dot(nb0, nb1) >= (rough0 < 0.35 ? 0.90 : 0.82);
+    // Gate ReSTIR-DI domain matching on geometric face normal + depth, with only a loose
+    // hemisphere sanity check on per-texel bump normals so subpixel jitter on bump-mapped
+    // Forerunner walls doesn't reset M to 1 every frame (p_hat evaluates the exact bump normal).
+    return dot(nb0, nb1) >= (rough0 < 0.12 ? 0.55 : 0.35);
 }
 
 uint wf_pack_u10_rgb(vec3 c)
@@ -2171,6 +2174,8 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
 #ifdef WF_NO_PRIMARY_VIS
     if (m.emitter != 0u && v.owner != 0u)
     {
+        if (lt2_first_person(v.owner) && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u)
+            return false;
         uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
         uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
             em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
@@ -2327,6 +2332,8 @@ float wf_changing_light_est(PtVertex v, PtVertex vs, bool glossy_est, uint row)
 #ifdef WF_NO_PRIMARY_VIS
     if (m.emitter != 0u && v.owner != 0u)
     {
+        if (lt2_first_person(v.owner) && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u)
+            return 0.0;
         uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
         uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
             em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
@@ -2789,6 +2796,8 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
 #ifdef WF_NO_PRIMARY_VIS
     if (m.emitter != 0u && v.owner != 0u)
     {
+        if (lt2_first_person(v.owner) && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u)
+            return false;
         uint em_inst = min(m.emitter - 1u, SCENE_INSTANCES_MOST - 1u);
         uint em_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
             em_inst * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_OBJECT;
@@ -2998,7 +3007,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     bool near = false;
     if ((own.seed.w & WF_FLAG_LAMP_GRID) != 0u)
     {
-        near = wf_grid_near_list(v.p + v.face * 0.65, count, near_at);
+        near = wf_grid_near_list(v.p + v.face * 0.15, count, near_at);
         use_grid_near = near;
     }
     if (!near && (own.seed.w & WF_FLAG_LAMP_GRID) == 0u)

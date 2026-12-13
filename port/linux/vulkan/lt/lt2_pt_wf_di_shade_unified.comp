@@ -48,6 +48,36 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
     if (cell.y == 0u)
         return false;
     bool transient = false;
+    // First-person weapons cover a small screen fraction and have glossy close-up shells where
+    // 1-light RIS coin flips cause visible frame-to-frame flashing in multi-light firefights.
+    // Deterministically accumulate the top 3 changing lights directly on 1P pixels.
+    if (lt2_first_person(v.owner))
+    {
+        uint direct_n = min(cell.y, 3u);
+        for (uint i = 0u; i < direct_n; ++i)
+        {
+            uint row = lt2_light_row(cell.x + i);
+            WfUnifiedEval light;
+            vec3 d, s;
+            if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
+                continue;
+            vec3 through = wf_changing_visible(v, origin, light);
+            diffuse += d * through;
+            specular += s * through;
+            total += light.target;
+            transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
+        }
+        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        {
+            float d_lum = wf_luminance(diffuse);
+            if (d_lum > 16.0)
+                diffuse *= 16.0 / d_lum;
+            float s_lum = wf_luminance(specular);
+            if (s_lum > 16.0)
+                specular *= 16.0 / s_lum;
+        }
+        return transient;
+    }
     WfUnifiedEval selected = wf_unified_eval_zero();
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x434847u)).x;
     bool split = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && cell.y > 8u;
@@ -240,7 +270,7 @@ void main()
 
 #if WF_DI_SPATIAL_TAPS == 1
                     bool di_rr = (own.seed.w & WF_FLAG_RR) != 0u;
-                    bool di_want_spatial = !di_rr || (M0 < 4u) || !valid0;
+                    bool di_want_spatial = !di_rr || (M0 < 8u) || (v.roughness < 0.45) || !valid0;
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial && (!valid0 || target0 > 0.0))
                     {
                         float depth0 = uintBitsToFloat(surf0.y);

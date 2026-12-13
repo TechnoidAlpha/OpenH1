@@ -147,7 +147,7 @@ void main()
     // millions of primary-pixel wf_bsp_triangle ray queries per frame and the 40ms bake_near pass.
     if (use_grid)
     {
-        near = wf_grid_near_list(v.p + v.face * 0.65, count, near_at);
+        near = wf_grid_near_list(v.p + v.face * 0.15, count, near_at);
         near_from_grid = near;
     }
     if (!near && v.owner == 0u && !use_grid)

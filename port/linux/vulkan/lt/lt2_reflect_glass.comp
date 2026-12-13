@@ -469,7 +469,8 @@ void main()
                 }
                 trace_alpha = clamp(raw_alpha * mix(1.0, 1.55, frost), 0.0, 0.45);
             }
-            share_frosted = (side == 2 && frost >= 0.35 && (((lid.x ^ lid.y) & 1) != 0) && has_traced_cardinal);
+            // Keep every active 2x2 block traced (avoid 1-in-8 checkerboard macro-blocking on bumpy glass floors).
+            share_frosted = false;
         }
 
         // ONE single glass_trace_ray() call site for both 1x1 mirrors and 2x2 glass blocks.
@@ -549,12 +550,9 @@ void main()
     }
 
     uvec2 light_range = lt2_lights_at(rep_p);
-    // Compute border fade (against the 1080p G-buffer) and dynamic-light specular glint ONCE per 2x2 block
-    // instead of 4x per block, while keeping per-pixel Fresnel, edge fade, and exact screen compositing.
-    vec3 rep_m = trace_l - v_rep;
-    vec3 rep_n = dot(rep_m, rep_m) > 1.0e-8 ? normalize(rep_m) : -v_rep;
+    // Compute border fade against the G-buffer once per 2x2 block, while evaluating analytic
+    // dynamic-light specular glint per pixel from each pixel's own bump normal (0 rays, full 4K detail).
     float block_border_fade = glass_border_fade(first, rep_dist);
-    vec3 block_direct_light = glass_direct_lights(rep_p, rep_n, -v_rep, trace_alpha, light_range);
 
     // Clear all block texels in glass.layer and write the reflection result only to valid glass pixels,
     // computing each pixel's own exact Fresnel and edge fade from its own normal (zero bleed onto non-glass).
@@ -595,7 +593,13 @@ void main()
                 if (dot(mix_px, mix_px) > 1.0e-8)
                     l_px = normalize(mix_px);
             }
-            glass_store_pixel_with(px, p_px, l_px, radiance, block_border_fade, block_direct_light, met);
+            vec3 to_px = p_px - pass.camera[0].xyz;
+            float d_px = length(to_px);
+            vec3 v_px = d_px > 1.0e-6 ? (to_px / d_px) : v_rep;
+            vec3 m_px = l_px - v_px;
+            vec3 n_px = dot(m_px, m_px) > 1.0e-8 ? normalize(m_px) : -v_px;
+            vec3 px_direct_light = glass_direct_lights(p_px, n_px, -v_px, trace_alpha, light_range);
+            glass_store_pixel_with(px, p_px, l_px, radiance, block_border_fade, px_direct_light, met);
         }
     }
 }

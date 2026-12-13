@@ -6831,6 +6831,8 @@ static void traced_glass(void)
 		if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 			return;
 		coalesced_draw_flush();
+		if (xgpu_vulkan_dlss_rr_linear_pending())
+			xgpu_vulkan_dlss_rr_flush_linear(color);
 		if (!can_in_place)
 			xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 		if (xgpu_vulkan_lt2_reflect_traced_glass(screen, rectangle, glass.corners))

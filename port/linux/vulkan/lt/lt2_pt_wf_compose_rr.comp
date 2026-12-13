@@ -1,8 +1,8 @@
 // Wavefront PT Ultra-Lean Direct DLSS-RR Compose (used when both ReSTIR GI and ReSTIR Glossy are off):
 // Zero shared memory, zero temporal reservoirs, zero barriers, zero visibility rays.
 // Sums WF_BUF_RESULTS onto WF_IMG_PRIM_RAD, writes LT2_IMAGE_PT_RR_DISTANCE, writes LT2_IMAGE_FINAL
-// left half (for forward transparent rt_bounce_add), and fuses linear->display compose directly into
-// LT2_IMAGE_COMPOSE_OUT + WF_IMG_PRE_TRANSP at maximum Ada warp occupancy.
+// (both diffuse left half and specular right half for deferred decals / forward reflections), and fuses
+// linear->display compose directly into LT2_IMAGE_COMPOSE_OUT + WF_IMG_PRE_TRANSP at maximum Ada occupancy.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
@@ -64,10 +64,13 @@ void main()
     bool first_person = (word & (1u << 28u)) != 0u;
     bool rough_fold = (word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
 
+    ivec2 spec_px = pixel + ivec2(pass.size.x, 0);
     if (samples == 0u && ray_count == 0u)
     {
         if (rr_guides)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
         if (compose_out)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
         return;
@@ -86,6 +89,8 @@ void main()
     {
         if (rr_guides)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
         if (compose_out)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
         return;
@@ -185,6 +190,7 @@ void main()
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(max(hit_distance, 0.0), 0.0, 0.0, 0.0));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, 1.0));
     if (compose_out)
     {
         vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);

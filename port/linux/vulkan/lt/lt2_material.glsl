@@ -111,9 +111,18 @@ void lt2_pt_reflectance(float reflectance, vec3 specular, vec3 grazing, vec3 env
         }
         else if (reflectance >= LT2_REFLECT_CONDUCTOR && model_mask >= 0.0)
         {
-            // Multipurpose blue interpolates between paint and exposed metal.
-            f0 = mix(vec3(0.04), f0, clamp(model_mask, 0.0, 1.0));
-            f90 = lt2_pt_default_grazing(f0);
+            // Multipurpose reflection mask interpolates between painted dielectric and exposed
+            // conductor while preserving Halo's authored metallic chroma (e.g. gold visors,
+            // Covenant hulls) and never clamping brighter authored specular down to a flat grey.
+            float m = clamp(model_mask, 0.0, 1.0);
+            vec3 authored = clamp(specular, 0.0, 1.0);
+            vec3 authored_g = clamp(grazing, 0.0, 1.0);
+            vec3 hue_src = max(authored, authored_g);
+            float hue_mx = max(hue_src.r, max(hue_src.g, hue_src.b));
+            vec3 tint = hue_mx > 1.0e-4 ? (hue_src / hue_mx) : vec3(1.0);
+            vec3 metal_f0 = max(vec3(clamp(reflectance, 0.0, 1.0)) * tint, authored);
+            f0 = mix(vec3(0.04), metal_f0, m);
+            f90 = max(lt2_pt_default_grazing(f0), authored_g);
         }
     }
 }

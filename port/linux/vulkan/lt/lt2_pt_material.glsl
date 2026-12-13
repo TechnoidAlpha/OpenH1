@@ -42,7 +42,11 @@ float pt_roughness(uint material, float roughness, bool authored)
             {
                 float delta = roughness - 0.28;
                 float scale = mix(1.0, 0.45, smoothstep(0.45, 0.80, curated));
-                return clamp(curated + delta * scale, max(curated * 0.78, 0.08), 0.92);
+                float satin_r = clamp(curated + delta * scale, max(curated * 0.78, 0.08), 0.92);
+                // Preserve smooth mirror/visor sub-materials encoded via Halo's multipurpose mask
+                // (e.g. Master Chief's visor inside cyborg armor) instead of clamping to satin.
+                float mirror_w = smoothstep(0.22, 0.10, roughness);
+                return mix(satin_r, clamp(roughness, 0.04, satin_r), mirror_w);
             }
             float delta = roughness - 0.76;
             return clamp(curated + delta, max(curated * 0.82, 0.08), 0.96);

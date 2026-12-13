@@ -22,7 +22,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 #define WF_GRID_CANDS 32u
-#define WF_GRID_MAX_FIXTURES 8u
+#define WF_GRID_MAX_FIXTURES 20u
 
 shared vec3 s_min[64];
 shared vec3 s_max[64];

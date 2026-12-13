@@ -32,9 +32,9 @@ float wf_di_source_target(uint meta)
 // narrow highlights, and surfaces with changing roughness.
 int wf_di_static_draws(bool playable, uint owner, float roughness, float previous_roughness, uint previous_meta)
 {
-    bool stable = playable && owner == 0u && roughness >= 0.22 &&
+    bool stable = playable && owner == 0u && roughness >= 0.40 &&
         abs(previous_roughness - roughness) <= 0.08 &&
-        (previous_meta & 0xffffu) >= 6u;
+        (previous_meta & 0xffffu) >= 8u;
     return stable ? WF_DI_STABLE_DRAWS : 4;
 }
 
