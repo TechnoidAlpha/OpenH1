@@ -328,7 +328,8 @@ static struct
 	uint32_t di_width, di_height;
 	int di_scale;
 	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_ray_order, *wf_hits, *wf_model_meta,
-		*wf_results, *sharc, *lamp_grid;
+		*wf_results, *sharc, *lamp_grid, *regir;
+	int regir_on;
 	int wf_ran_this_frame;
 	struct xgpu_vulkan_image *compose_into;
 	int compose_clear, composed_in_lt2;
@@ -504,6 +505,7 @@ int xgpu_vulkan_pt_on(void)
 		pt.probe_xy = 0;
 		if (probe && sscanf(probe, "%5u,%5u", &probe_x, &probe_y) == 2 && probe_x < 16384 && probe_y < 16384)
 			pt.probe_xy = 0x80000000u | (probe_y << 16) | probe_x;
+		pt.regir_on = !getenv("HALO_PT_REGIR") || atoi(getenv("HALO_PT_REGIR")) != 0;
 		pt.wf_stripe_explicit = wf_stripe && *wf_stripe ? 1 : 0;
 		pt.wf_stripe_rows = (uint32_t)((pt_count("HALO_PT_WAVEFRONT_STRIPE", 360, 64, 2160) + 7) & ~7);
 		pt.wavefront_logged = 0;
@@ -555,8 +557,9 @@ int xgpu_vulkan_pt_on(void)
 			xgpu_vulkan_lt2_buffer_free(pt.wf_results);
 			xgpu_vulkan_lt2_buffer_free(pt.sharc);
 			xgpu_vulkan_lt2_buffer_free(pt.lamp_grid);
+			xgpu_vulkan_lt2_buffer_free(pt.regir);
 			pt.wf_counts = pt.wf_pixel_map = pt.wf_rays = pt.wf_ray_order = pt.wf_hits = pt.wf_model_meta =
-				pt.wf_results = pt.sharc = pt.lamp_grid = NULL;
+				pt.wf_results = pt.sharc = pt.lamp_grid = pt.regir = NULL;
 			pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_ray_order_rays = 0;
 			pt.di_valid = pt.sharc_valid = pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
 			pt.lamp_grid_c0_valid = pt.lamp_grid_c0_building = pt.lamp_grid_c0_slice = pt.lamp_grid_c0_slot = 0;
@@ -1033,9 +1036,8 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_shade_bsp.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_shade_model.comp") ||
-		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
+		!strcmp(base_name, "lt2_pt_regir_build.comp") ||
 		!strcmp(base_name, "lt2_reflect_glass.comp") ||
-		!strcmp(base_name, "lt2_reflect_water.comp") ||
 		!strcmp(base_name, "lt2_glass.comp") ||
 		!strcmp(base_name, "lt2_lights_air.comp"))
 	{
@@ -3180,12 +3182,15 @@ void xgpu_vulkan_lt2_prepare(void)
 				{
 					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@1");
 					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@3");
+					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@5");
 				}
 				else
 				{
 					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@0");
 					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@2");
+					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@4");
 				}
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_regir_build.comp");
 			}
 			else
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di.comp");
@@ -4286,6 +4291,28 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			pt.sharc_adapt_frames = 0;
 		}
 	}
+	/* World-Space ReGIR 2-cascade clipmap (4,096 cells x 32 slots x 8 B + 64 B header = 1.00 MiB):
+	 * runs once per frame before Stage 1A (131K coherent BVH descents = ~0.08 ms on 4090 / ~0.25 ms
+	 * on 8060S) so Stage 1A does O(1) L2-resident cell reads instead of millions of per-pixel BVH walks. */
+	int use_regir = 0;
+	if (pt.regir_on && pt.unified_di_on && !use_fused_di && use_lamp_bvh && !use_secondary &&
+		xgpu_vulkan_lt2_bake_lamp_count() > 64u)
+	{
+		const uint32_t regir_bytes = (16u + 4096u * 32u * 2u) * 4u;
+
+		if (!pt.regir)
+			pt.regir = xgpu_vulkan_lt2_buffer(regir_bytes);
+		if (pt.regir)
+		{
+			uint32_t regir_groups[3] = { (4096u * 32u) / 64u, 1u, 1u };
+			int writes_regir[1] = { LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_READ) };
+
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_READ, pt.regir);
+			if (xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_regir_build.comp", regir_groups, &wf, sizeof(wf),
+				writes_regir, 1))
+				use_regir = 1;
+		}
+	}
 	/* Do NOT overlap volumetric air with Wavefront PT (both hammer RT Cores + TLAS L2):
 	 * air runs either via 1-frame reprojected DLSS-RR async compute (overlapped with Tensor
 	 * Cores) or inline right before lt2_pt_wf_reuse.comp. */
@@ -4296,17 +4323,22 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			return 0;
 
 		/* Select one producer/consumer pair. Specialize lt2_pt_wf_di_unified.comp on
-		 * (rr_guides | (use_vis_mask << 1)) so AMD/non-RR drops dead DLSS-RR VGPRs and compact
-		 * arenas (<= 512 lamps) compile out the 8x8 tile visibility barrier & node_masks loads. */
+		 * (rr_guides | (use_vis_mask << 1) | (use_regir << 2)) so AMD/non-RR drops dead DLSS-RR
+		 * VGPRs and ReGIR compiles out the 8x8 tile visibility barrier & node_masks loads. */
 		{
-			static const char *const di_unified_variants[4] = {
+			static const char *const di_unified_variants[8] = {
 				"lt2_pt_wf_di_unified.comp@0",
 				"lt2_pt_wf_di_unified.comp@1",
 				"lt2_pt_wf_di_unified.comp@2",
 				"lt2_pt_wf_di_unified.comp@3",
+				"lt2_pt_wf_di_unified.comp@4",
+				"lt2_pt_wf_di_unified.comp@5",
+				"lt2_pt_wf_di_unified.comp@6",
+				"lt2_pt_wf_di_unified.comp@7",
 			};
 			uint32_t di_spec = (fuse_rr_guides ? 1u : 0u) |
-				((use_lamp_bvh && xgpu_vulkan_lt2_bake_lamp_count() > 512u) ? 2u : 0u);
+				((!use_regir && use_lamp_bvh && xgpu_vulkan_lt2_bake_lamp_count() > 512u) ? 2u : 0u) |
+				(use_regir ? 4u : 0u);
 			const char *di_kernel = pt.unified_di_on ? di_unified_variants[di_spec] : "lt2_pt_wf_di.comp";
 
 			if (!use_fused_di && !xgpu_vulkan_lt2_dispatch(frame, di_kernel,

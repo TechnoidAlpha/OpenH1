@@ -25,10 +25,12 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 // Specialization flags (constant_id = 0):
 //   bit 0: emit DLSS-RR material guides (compiled out on AMD FSR / native -> saves VGPRs)
-//   bit 1: 64-subtree tile visibility mask (compiled out on compact arenas <= 512 lamps -> zero barriers/LDS)
+//   bit 1: 64-subtree tile visibility mask (compiled out on compact arenas <= 512 lamps or ReGIR -> zero barriers/LDS)
+//   bit 2: World-Space ReGIR 2-cascade clipmap O(1) lookup (replaces per-pixel Light BVH descents)
 layout(constant_id = 0) const uint WF_DI_SPEC = 3u;
 const bool SPEC_RR_GUIDES = (WF_DI_SPEC & 1u) != 0u;
 const bool SPEC_VIS_MASK = (WF_DI_SPEC & 2u) != 0u;
+const bool SPEC_REGIR = (WF_DI_SPEC & 4u) != 0u;
 
 // 64-bit tile-coherent Light BVH visibility mask: union of BVH subtrees verified visible
 // across this 8x8 tile in the previous frame (prunes lamps behind closed blast doors & walls).
@@ -240,6 +242,13 @@ void main()
 
             int draws = wf_di_static_draws((own.seed.w & WF_FLAG_PLAYABLE) != 0u, v.owner,
                 v.roughness, wf_surf_roughness(prev_surf), prev_res.w);
+            uint regir_base = 0u;
+            bool use_regir_cell = false;
+            if (SPEC_REGIR && use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+            {
+                vec2 u_jit = vec2(wf_random(h), wf_random(h));
+                use_regir_cell = wf_regir_cell_lookup(v.p, v.face, u_jit, count, regir_base);
+            }
             if (use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
             {
                 if (count > 512u)
@@ -247,7 +256,7 @@ void main()
                     // Multi-room campaign maps (2,500-4,800 lamps): check the L1-resident BVH root's
                     // actual upper-bound importance against direct sunlight. Sunlit outdoor pixels whose
                     // underground facility lamps contribute < 3% of local sun irradiance drop to 1 unbiased
-                    // BVH descent (cuts b30 outdoors ~2x) while indoor rooms keep 4 converged / 6 fresh.
+                    // draw while indoor rooms use O(1) ReGIR (4 converged / 8 fresh) or BVH (2 / 4 / 6).
                     uint root_idx = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
                     uint root_meta_unused;
                     float root_imp = wf_bvh_importance(root_idx, v.p, v.face, true, root_meta_unused);
@@ -267,15 +276,22 @@ void main()
                     {
                         bool bsp_stable = (v.owner == 0u &&
                             abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08);
-                        draws = (bsp_stable && prev_M_hint >= 12u) ? 2 :
-                            ((bsp_stable && prev_M_hint >= 6u) ? 4 : 6);
+                        if (use_regir_cell)
+                            draws = (bsp_stable && prev_M_hint >= 8u) ? 4 : 8;
+                        else
+                            draws = (bsp_stable && prev_M_hint >= 12u) ? 2 :
+                                ((bsp_stable && prev_M_hint >= 6u) ? 4 : 6);
                     }
                 }
                 else if (v.owner == 0u && prev_M_hint >= 8u &&
                     abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08)
                 {
-                    // Compact arenas (<= 512 lamps): 2 stratified descents with ReSTIR DI reuse.
-                    draws = min(draws, 2);
+                    // Compact arenas (<= 512 lamps): 4 O(1) ReGIR slots or 2 BVH descents.
+                    draws = use_regir_cell ? 4 : min(draws, 2);
+                }
+                else if (use_regir_cell)
+                {
+                    draws = 4;
                 }
             }
 #ifdef WF_PROBE
@@ -283,12 +299,21 @@ void main()
 #endif
             float u0_bvh = wf_blue_scalar(pixel, 0u);
             float u_ris = wf_blue_scalar(pixel, 1u);
+            uint regir_stride = use_regir_cell ? max(WF_REGIR_SLOTS / uint(draws), 1u) : 1u;
+            uint regir_start = use_regir_cell ? (uint(u0_bvh * float(regir_stride)) & (regir_stride - 1u)) : 0u;
             for (int m = 0; m < draws; ++m)
             {
                 uint k;
                 float listed = 0.0;
                 bool lookup = false;
-                if (use_bvh)
+                if (use_regir_cell)
+                {
+                    uint rslot = (regir_start + uint(m) * regir_stride) & (WF_REGIR_SLOTS - 1u);
+                    uint rat = regir_base + rslot * 2u;
+                    k = lt2_buffers[WF_BUF_REGIR].words[rat + 0u];
+                    listed = uintBitsToFloat(lt2_buffers[WF_BUF_REGIR].words[rat + 1u]);
+                }
+                else if (use_bvh)
                 {
                     float u_bvh = fract(u0_bvh + float(m) / float(draws));
                     k = wf_lamp_bvh_draw_vis(v.p, v.face, true, tile_vis, u_bvh, listed);

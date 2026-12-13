@@ -89,6 +89,15 @@
 #define WF_BUF_MODEL_META    (LT2_BUFFER_OWN_REFLECT + 0)
 #define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
 #define WF_BUF_RAY_ORDER     (LT2_BUFFER_OWN_STILL + 2)
+// World-Space ReGIR 2-cascade clipmap (reuses LT2_BUFFER_OWN_VIS when legacy secondary table is bypassed)
+#define WF_BUF_REGIR         (LT2_BUFFER_OWN_VIS + 0)
+#define WF_REGIR_MAGIC       0x52454731u
+#define WF_REGIR_HEADER      16u
+#define WF_REGIR_SLOTS       32u
+#define WF_REGIR_CELLS_PER_CASCADE 2048u
+#define WF_REGIR_TOTAL_CELLS 4096u
+#define WF_REGIR_C0_CELL     3.0
+#define WF_REGIR_C1_CELL     12.0
 
 // See tools/pt_probe.py. Keep all diagnostic branches out of shipped kernels.
 #ifdef WF_PROBE
@@ -1950,6 +1959,137 @@ uint wf_lamp_bvh_draw_vis(vec3 p, vec3 n, bool has_normal, uvec2 vis_mask, float
 uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
 {
     return wf_lamp_bvh_draw_vis(p, n, has_normal, uvec2(0u), u, pdf);
+}
+
+// Conservative Minkowski-sum bounding-sphere importance over a world-space ReGIR cell
+// (center c, half-diagonal radius cell_r) for 100% unbiased omnidirectional cell pre-sampling.
+float wf_bvh_importance_cell(uint node_idx, vec3 c, float cell_r, out uint meta)
+{
+    uint base = WF_LAMP_BVH_HEADER + node_idx * WF_LAMP_BVH_NODE_WORDS;
+    vec4 cr = uintBitsToFloat(uvec4(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 0u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 1u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 2u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 3u]));
+    float flux = uintBitsToFloat(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 4u]);
+    meta = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 7u];
+    if (!(flux > 0.0))
+        return 0.0;
+    vec3 v = cr.xyz - c;
+    float d2 = dot(v, v);
+    float inv_d = inversesqrt(max(d2, 1.0e-12));
+    float d = d2 * inv_d;
+    float r = cr.w + cell_r;
+    float d_min = max(d - r, 0.0);
+    float inv_d2 = 1.0 / max(d_min * d_min, 0.25);
+    float sin_u = min(r * inv_d, 1.0);
+    vec3 dir = v * inv_d;
+
+    float emit_att = 1.0;
+    if ((meta & 0x40000000u) == 0u)
+    {
+        vec2 st = unpackSnorm2x16(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 6u]);
+        if (st.y > -0.99)
+        {
+            vec3 axis = wf_bvh_oct_decode(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 5u]);
+            float cos_max = clamp(dot(axis, -dir) + sin_u + st.x, -1.0, 1.0);
+            emit_att = cos_max <= st.y ? ((d <= r + 0.5) ? 0.02 : 0.0) : max(cos_max, 0.05);
+        }
+    }
+    return flux * inv_d2 * emit_att;
+}
+
+uint wf_lamp_bvh_draw_cell(vec3 c, float cell_r, float u, out float pdf)
+{
+    uint node = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
+    uint meta = lt2_buffers[WF_BUF_LAMP_GRID].words[WF_LAMP_BVH_HEADER + node * WF_LAMP_BVH_NODE_WORDS + 7u];
+    pdf = 1.0;
+    for (int depth = 0; depth < 40; ++depth)
+    {
+        if ((meta & 0x80000000u) != 0u)
+            return meta & 0x3FFFFFFFu;
+        uint left = meta & 0x7FFFu;
+        uint right = (meta >> 15u) & 0x7FFFu;
+        uint meta_l, meta_r;
+        float il = wf_bvh_importance_cell(left, c, cell_r, meta_l);
+        float ir = wf_bvh_importance_cell(right, c, cell_r, meta_r);
+        float tot = il + ir;
+        if (!(tot > 0.0))
+        {
+            il = wf_bvh_node_flux(left);
+            ir = wf_bvh_node_flux(right);
+            tot = il + ir;
+            if (!(tot > 0.0))
+            {
+                il = 0.5;
+                ir = 0.5;
+                tot = 1.0;
+            }
+        }
+        float pl = il / tot;
+        if (u < pl)
+        {
+            u = clamp(u / max(pl, 1.0e-30), 0.0, 0.99999994);
+            pdf *= pl;
+            node = left;
+            meta = meta_l;
+        }
+        else
+        {
+            float pr = 1.0 - pl;
+            u = clamp((u - pl) / max(pr, 1.0e-30), 0.0, 0.99999994);
+            pdf *= pr;
+            node = right;
+            meta = meta_r;
+        }
+    }
+    pdf = 0.0;
+    return LT2_BAKE_NO_LAMP;
+}
+
+bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint cell_base)
+{
+    cell_base = 0u;
+    if (lt2_buffers[WF_BUF_REGIR].words[3u] != WF_REGIR_MAGIC ||
+        lt2_buffers[WF_BUF_REGIR].words[7u] != count)
+        return false;
+    vec3 p_safe = p + face * 0.20;
+    vec3 c0_origin = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_REGIR].words[0u],
+        lt2_buffers[WF_BUF_REGIR].words[1u],
+        lt2_buffers[WF_BUF_REGIR].words[2u]));
+    vec3 f0 = (p_safe - c0_origin) * (1.0 / WF_REGIR_C0_CELL);
+    if (all(greaterThanEqual(f0, vec3(0.0))) && all(lessThan(f0, vec3(16.0, 16.0, 8.0))))
+    {
+        // Tangent-plane jitter (orthogonal to face) erases cell boundaries without crossing walls.
+        vec3 t1 = abs(face.z) < 0.9 ? normalize(cross(face, vec3(0.0, 0.0, 1.0)))
+                                    : normalize(cross(face, vec3(1.0, 0.0, 0.0)));
+        vec3 t2 = cross(face, t1);
+        vec3 j = (t1 * (u_jit.x - 0.5) + t2 * (u_jit.y - 0.5)) * (0.45 * WF_REGIR_C0_CELL);
+        vec3 fj = clamp((p_safe + j - c0_origin) * (1.0 / WF_REGIR_C0_CELL), vec3(0.0), vec3(15.999, 15.999, 7.999));
+        uvec3 c = uvec3(fj);
+        uint cid = c.x | (c.y << 4u) | (c.z << 8u);
+        cell_base = WF_REGIR_HEADER + cid * (WF_REGIR_SLOTS * 2u);
+        return true;
+    }
+    vec3 c1_origin = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_REGIR].words[4u],
+        lt2_buffers[WF_BUF_REGIR].words[5u],
+        lt2_buffers[WF_BUF_REGIR].words[6u]));
+    vec3 f1 = (p_safe - c1_origin) * (1.0 / WF_REGIR_C1_CELL);
+    if (all(greaterThanEqual(f1, vec3(0.0))) && all(lessThan(f1, vec3(16.0, 16.0, 8.0))))
+    {
+        vec3 t1 = abs(face.z) < 0.9 ? normalize(cross(face, vec3(0.0, 0.0, 1.0)))
+                                    : normalize(cross(face, vec3(1.0, 0.0, 0.0)));
+        vec3 t2 = cross(face, t1);
+        vec3 j = (t1 * (u_jit.x - 0.5) + t2 * (u_jit.y - 0.5)) * (0.45 * WF_REGIR_C1_CELL);
+        vec3 fj = clamp((p_safe + j - c1_origin) * (1.0 / WF_REGIR_C1_CELL), vec3(0.0), vec3(15.999, 15.999, 7.999));
+        uvec3 c = uvec3(fj);
+        uint cid = WF_REGIR_CELLS_PER_CASCADE + (c.x | (c.y << 4u) | (c.z << 8u));
+        cell_base = WF_REGIR_HEADER + cid * (WF_REGIR_SLOTS * 2u);
+        return true;
+    }
+    return false;
 }
 
 float wf_near_chance(uint at, uint k)

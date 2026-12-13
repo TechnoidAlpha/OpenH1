@@ -1,0 +1,70 @@
+// Wavefront PT World-Space ReGIR Local Light Grid Builder (2-cascade camera clipmap).
+// Pre-samples 32 stratified Conty-Kulla Light BVH draws per cell across 4,096 world-space
+// cells (Cascade 0: 16x16x8 @ 3.0 wu; Cascade 1: 16x16x8 @ 12.0 wu = 1.00 MiB total, L2/MALL
+// resident). Every 32-thread warp/Wave32 builds all 32 slots of ONE cell so top-level Light
+// BVH reads broadcast from L0/L1 scalar cache, replacing millions of per-pixel 12-level BVH
+// descents in Stage 1A (lt2_pt_wf_di_unified.comp) with O(1) L2-resident cell reads.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#define WF_NEED_LAMPS
+#define WF_NO_PRIMARY_VIS
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uint tid = gl_GlobalInvocationID.x;
+    uint count = wf_lamp_word(0u);
+    if (!wf_lamp_bvh_ready(count))
+    {
+        if (tid == 0u)
+            lt2_buffers[WF_BUF_REGIR].words[3u] = 0u;
+        return;
+    }
+
+    vec3 eye = pass.camera[0].xyz;
+    vec3 c0_origin = floor(eye / WF_REGIR_C0_CELL) * WF_REGIR_C0_CELL - vec3(8.0, 8.0, 4.0) * WF_REGIR_C0_CELL;
+    vec3 c1_origin = floor(eye / WF_REGIR_C1_CELL) * WF_REGIR_C1_CELL - vec3(8.0, 8.0, 4.0) * WF_REGIR_C1_CELL;
+
+    if (tid == 0u)
+    {
+        lt2_buffers[WF_BUF_REGIR].words[0u] = floatBitsToUint(c0_origin.x);
+        lt2_buffers[WF_BUF_REGIR].words[1u] = floatBitsToUint(c0_origin.y);
+        lt2_buffers[WF_BUF_REGIR].words[2u] = floatBitsToUint(c0_origin.z);
+        lt2_buffers[WF_BUF_REGIR].words[3u] = WF_REGIR_MAGIC;
+        lt2_buffers[WF_BUF_REGIR].words[4u] = floatBitsToUint(c1_origin.x);
+        lt2_buffers[WF_BUF_REGIR].words[5u] = floatBitsToUint(c1_origin.y);
+        lt2_buffers[WF_BUF_REGIR].words[6u] = floatBitsToUint(c1_origin.z);
+        lt2_buffers[WF_BUF_REGIR].words[7u] = count;
+    }
+
+    uint slot = tid & (WF_REGIR_SLOTS - 1u);
+    uint cell_id = tid >> 5u;
+    if (cell_id >= WF_REGIR_TOTAL_CELLS)
+        return;
+
+    uint cascade = cell_id >> 11u;
+    uint local_id = cell_id & (WF_REGIR_CELLS_PER_CASCADE - 1u);
+    uvec3 ixyz = uvec3(local_id & 15u, (local_id >> 4u) & 15u, local_id >> 8u);
+    float cell_size = cascade == 0u ? WF_REGIR_C0_CELL : WF_REGIR_C1_CELL;
+    vec3 origin = cascade == 0u ? c0_origin : c1_origin;
+    vec3 cell_center = origin + (vec3(ixyz) + 0.5) * cell_size;
+    float cell_r = 0.8660254 * cell_size;
+
+    uint h = pcg4d(uvec4(cell_id, slot, own.seed.x, 0x52454731u)).x;
+    float u = (float(slot) + wf_random(h)) * (1.0 / float(WF_REGIR_SLOTS));
+    float pdf = 0.0;
+    uint k = wf_lamp_bvh_draw_cell(cell_center, cell_r, u, pdf);
+    if (k >= count || !(pdf > 0.0) || isnan(pdf) || isinf(pdf))
+    {
+        k = LT2_BAKE_NO_LAMP;
+        pdf = 0.0;
+    }
+    uint at = WF_REGIR_HEADER + (cell_id * WF_REGIR_SLOTS + slot) * 2u;
+    lt2_buffers[WF_BUF_REGIR].words[at + 0u] = k;
+    lt2_buffers[WF_BUF_REGIR].words[at + 1u] = floatBitsToUint(pdf);
+}
