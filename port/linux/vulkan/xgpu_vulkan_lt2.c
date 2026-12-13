@@ -3232,12 +3232,8 @@ void xgpu_vulkan_lt2_prepare(void)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_sort_scatter.comp");
 			}
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_trace.comp");
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@0");
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@1");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@2");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@3");
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp@0");
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp@1");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp@2");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp@3");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_combine.comp");

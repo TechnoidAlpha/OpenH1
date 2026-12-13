@@ -424,7 +424,8 @@ void main()
                 ? (p_W_rr * wf_di_source_target(prev_res.w)) : 0.0;
             // Relative unbiased Russian Roulette: cull dim fresh candidates that have negligible
             // contribution relative to converged temporal history before paying for Ray #1.
-            float rr_frac = prev_M_hint >= 12u ? 0.16 : 0.08;
+            float rr_frac = (v.owner == 0u && prev_M_hint >= 12u) ? 0.35 :
+                (prev_M_hint >= 12u ? 0.18 : 0.08);
             float rr_cap = max(0.0005, rr_frac * prev_est);
             if (est < rr_cap)
             {
@@ -453,7 +454,9 @@ void main()
                 init_verified_clear = true;
             else
             {
-                vec3 through = wf_persistent_visible(v, origin, chosen_cls, chosen_ev);
+                vec3 to_l = chosen_ev.y_or_dir - origin;
+                float d_l = length(to_l);
+                vec3 through = d_l > 0.0 ? wf_visible(origin, to_l / d_l, d_l, v.cone) : vec3(0.0);
                 if (!(wf_luminance(through) > 0.0))
                     W_curr = 0.0;
                 else
@@ -472,24 +475,6 @@ void main()
         float prev_W = uintBitsToFloat(prev_res.z);
         uint prev_u_pack = prev_res.y;
 
-        PtVertex vp = v;
-        float prev_depth = uintBitsToFloat(prev_surf.y);
-        vp.p = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.z) * prev_depth;
-        vp.v = normalize(pass.previous[0].xyz - vp.p);
-        vec3 pface = lt2_unfold(unpackSnorm2x16(prev_surf.x));
-        float pfv = dot(pface, vp.v);
-        if (pfv < 0.0)
-            pface = wf_surf_two_sided(prev_surf) ? -pface : normalize(pface + vp.v * (0.02 - pfv));
-        vec3 pn = wf_unpack_bump16(prev_surf.w >> 16u);
-        float pnv = dot(pn, vp.v);
-        if (pnv <= 0.0)
-            pn = normalize(pn + vp.v * (0.02 - pnv));
-        if (dot(pn, pface) <= 0.0)
-            pn = pface;
-        vp.face = pface;
-        vp.n = pn;
-        vp.roughness = wf_surf_roughness(prev_surf);
-
         float fM0 = float(M_curr);
         float fM1 = float(prev_M);
         float fMtot = fM0 + fM1;
@@ -497,6 +482,26 @@ void main()
         float w0 = 0.0;
         if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0)
         {
+            // Reconstruct previous-frame vertex ONLY when fresh candidate survived Ray 1 / RR
+            // (skips wf_prev_pixel_ray + 2x octahedral unfold + 3x normalize on ~50% of pixels).
+            PtVertex vp = v;
+            float prev_depth = uintBitsToFloat(prev_surf.y);
+            vp.p = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.z) * prev_depth;
+            vp.v = normalize(pass.previous[0].xyz - vp.p);
+            vec3 pface = lt2_unfold(unpackSnorm2x16(prev_surf.x));
+            float pfv = dot(pface, vp.v);
+            if (pfv < 0.0)
+                pface = wf_surf_two_sided(prev_surf) ? -pface : normalize(pface + vp.v * (0.02 - pfv));
+            vec3 pn = wf_unpack_bump16(prev_surf.w >> 16u);
+            float pnv = dot(pn, vp.v);
+            if (pnv <= 0.0)
+                pn = normalize(pn + vp.v * (0.02 - pnv));
+            if (dot(pn, pface) <= 0.0)
+                pn = pface;
+            vp.face = pface;
+            vp.n = pn;
+            vp.roughness = wf_surf_roughness(prev_surf);
+
             float p1_of_0 = 0.0;
             {
                 WfUnifiedEval ev_prev_of_0;
@@ -567,7 +572,9 @@ void main()
             bool trace_ray2 = !static_bsp || ((phase & 3u) == 0u);
             if (trace_ray2)
             {
-                vec3 through = wf_persistent_visible(v, origin, chosen_cls, prev_ev);
+                vec3 to_l = prev_ev.y_or_dir - origin;
+                float d_l = length(to_l);
+                vec3 through = d_l > 0.0 ? wf_visible(origin, to_l / d_l, d_l, v.cone) : vec3(0.0);
                 if (!(wf_luminance(through) > 0.0))
                 {
                     W_curr = 0.0;
