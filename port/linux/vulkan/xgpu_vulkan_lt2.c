@@ -1048,6 +1048,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		return;
 	if (!strcmp(base_name, "lt2_pt_wf_di_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_shade_bsp.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_shade_model.comp") ||

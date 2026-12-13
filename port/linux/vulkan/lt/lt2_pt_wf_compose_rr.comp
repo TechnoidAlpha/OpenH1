@@ -58,7 +58,7 @@ void main()
     uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
         uint(pixel.x - pass.rectangle.x);
     uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
-    uint first_ray = word & 0x00FFFFFFu;
+    uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
     uint ray_count = (word >> 24u) & 0x3u;
     uint samples = (word >> 26u) & 0x3u;
     bool first_person = (word & (1u << 28u)) != 0u;

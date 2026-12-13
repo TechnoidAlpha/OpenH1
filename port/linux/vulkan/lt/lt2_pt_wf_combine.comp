@@ -85,7 +85,8 @@ void main()
     uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
         uint(pixel.x - pass.rectangle.x);
     uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
-    uint first_ray = word & 0x00FFFFFFu;
+    uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
+    bool spec_zero_draw = (word & WF_PMAP_FLAG_SPEC_ZERO_DRAW) != 0u;
     uint ray_count = (word >> 24u) & 0x3u;
     uint samples = (word >> 26u) & 0x3u;
     bool single_sample = samples == 1u;
@@ -103,6 +104,7 @@ void main()
     }
 
     bool traced_glossy = false;
+    bool traced_diffuse = false;
     float spec_hit_distance = 0.0;
     float any_hit_distance = 0.0;
     vec3 bounce_d = vec3(0.0), bounce_s = vec3(0.0);
@@ -116,7 +118,10 @@ void main()
         bool is_spec;
         float ray_dist;
         wf_result_read(idx, rgb, is_spec, ray_dist);
-        traced_glossy = traced_glossy || is_spec;
+        if (is_spec)
+            traced_glossy = true;
+        else
+            traced_diffuse = true;
         if (ray_dist > 0.0)
         {
             if (is_spec && spec_hit_distance == 0.0)
@@ -259,14 +264,17 @@ void main()
             f16vec3 n_p = wf_to_f16_nrm(n_p_f);
             f16vec3 face_p = wf_to_f16_nrm(face_p_f);
 
-            vec4 init_pos;
-            vec3 init_ns_f, init_L_norm;
-            uint init_M_raw;
-            float init_L_scale;
-            bool init_elig;
-            wf_gi_unpack(lt2_fetch_uint(WF_IMG_GI_INIT_POS, pixel), x_p,
-                init_pos, init_ns_f, init_M_raw, init_elig, init_L_norm, init_L_scale);
-            bool has_init = (init_pos.w != 0.0) && init_elig && (init_M_raw > 0u);
+            vec4 init_pos = vec4(0.0);
+            vec3 init_ns_f = n_p_f, init_L_norm = vec3(0.0);
+            uint init_M_raw = 0u;
+            float init_L_scale = 0.0;
+            bool init_elig = false;
+            if (traced_diffuse)
+            {
+                wf_gi_unpack(lt2_fetch_uint(WF_IMG_GI_INIT_POS, pixel), x_p,
+                    init_pos, init_ns_f, init_M_raw, init_elig, init_L_norm, init_L_scale);
+            }
+            bool has_init = traced_diffuse && (init_pos.w != 0.0) && init_elig && (init_M_raw > 0u);
             f16vec3 init_L = f16vec3(0.0);
             f16vec3 init_ns = n_p;
             float init_W = 0.0, init_p_hat = 0.0;
@@ -467,14 +475,17 @@ void main()
         return;
     }
 
-    vec4 s_init_pos;
-    vec3 s_init_ns_f;
-    uint s_init_M_raw;
-    float s_init_unused_r;
-    bool s_init_elig;
-    wf_res_unpack_pos(lt2_fetch_uint(WF_IMG_SPEC_INIT_POS, pixel),
-        s_init_pos, s_init_ns_f, s_init_M_raw, s_init_unused_r, s_init_elig);
-    bool s_has_init = (s_init_pos.w != 0.0) && s_init_elig && (s_init_M_raw > 0u);
+    vec4 s_init_pos = vec4(0.0);
+    vec3 s_init_ns_f = sv.n;
+    uint s_init_M_raw = spec_zero_draw ? 1u : 0u;
+    float s_init_unused_r = 0.0;
+    bool s_init_elig = spec_zero_draw;
+    if (traced_glossy)
+    {
+        wf_res_unpack_pos(lt2_fetch_uint(WF_IMG_SPEC_INIT_POS, pixel),
+            s_init_pos, s_init_ns_f, s_init_M_raw, s_init_unused_r, s_init_elig);
+    }
+    bool s_has_init = traced_glossy && (s_init_pos.w != 0.0) && s_init_elig && (s_init_M_raw > 0u);
     f16vec3 s_init_L = f16vec3(0.0);
     f16vec3 s_init_ns = wf_to_f16_nrm(sv.n);
     float s_init_W = 0.0, s_init_p_hat = 0.0;

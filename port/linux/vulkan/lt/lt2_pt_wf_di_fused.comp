@@ -508,6 +508,7 @@ void main()
     bool gi_eligible = false;
     bool spec_eligible = false;
     bool rough_spec_fold = false;
+    bool zero_spec_draw = false;
     vec3 origin = vec3(0.0);
     uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
     uint r0_w1 = 0u, r1_w1 = 0u, r2_w1 = 0u;
@@ -803,8 +804,7 @@ void main()
                     {
                         if (spec_eligible)
                         {
-                            imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel,
-                                wf_res_pack_pos(vec4(0.0), v.n, 1u, 0.0, true));
+                            zero_spec_draw = true;
                             had_glossy = true;
                             continue;
                         }
@@ -935,7 +935,9 @@ void main()
         uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
             uint(pixel.x - pass.rectangle.x);
         lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
-            (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
+            (first_ray & WF_PMAP_FIRST_RAY_MASK) |
+            (zero_spec_draw ? WF_PMAP_FLAG_SPEC_ZERO_DRAW : 0u) |
+            ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
             (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
             (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u) |
             (rough_spec_fold ? WF_PMAP_FLAG_ROUGH_FOLD : 0u);

@@ -73,6 +73,8 @@
 #define WF_RAY_FLAG_FIRST_GLOSSY  (1u << 30u) // when WF_RAY_FLAG_SPECULAR is set
 #define WF_RAY_FLAG_FIRST_DIFFUSE (1u << 30u) // when WF_RAY_FLAG_SPECULAR is clear
 #define WF_RAY_FLAG_FIRST_PERSON  (1u << 31u)
+#define WF_PMAP_FIRST_RAY_MASK     0x007FFFFFu
+#define WF_PMAP_FLAG_SPEC_ZERO_DRAW (1u << 23u)
 #define WF_PMAP_FLAG_GI_ELIGIBLE   (1u << 29u)
 #define WF_PMAP_FLAG_SPEC_ELIGIBLE (1u << 30u)
 #define WF_PMAP_FLAG_ROUGH_FOLD    (1u << 31u)
@@ -698,41 +700,18 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
             }
         }
     }
-    // Symmetric 4-neighbor Toksvig + normal-derivative specular anti-aliasing (Kaplanyan-Hill):
-    // widens GGX roughness on coarse high-frequency Xbox bump maps (Forerunner wall ribs, pitted
-    // stone/metal floors, Needler shell) so 1-spp specular bounces match filtered microgeometry and
-    // DLSS-RR denoises smoothly instead of sharpening bump glitter, while leaving flat mirrors untouched.
-    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness >= 0.08 && v.roughness < 0.72)
+    // Hardware-derivative Toksvig / Kaplanyan-Hill specular AA computed in material_draw.frag
+    // via 1-cycle dFdxFine/dFdyFine quad shuffles and packed into words.y[16..23] (bit 31 marker).
+    // Replaces 8 neighbor G-buffer texture fetches (128 B/px) with zero memory bandwidth.
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness >= 0.08 && v.roughness < 0.72 &&
+        (words.y & 0x80000000u) != 0u)
     {
-        float n_var = 0.0;
-        vec3 n_sum = v.n;
-        float n_cnt = 1.0;
-        const ivec2 aa_offs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
-        for (int k = 0; k < 4; ++k)
-        {
-            ivec2 q = pixel + aa_offs[k];
-            if (q.x < pass.corners.x || q.x >= pass.corners.z || q.y < pass.corners.y || q.y >= pass.corners.w)
-                continue;
-            uvec4 wq = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
-            if ((wq.y & LT2_INPUT_PRESENT) != 0u && wq.w == words.w)
-            {
-                vec3 nq = lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x));
-                if (dot(nq, nq) > 0.5 && dot(nq, v.face) > 0.0)
-                {
-                    vec3 d = nq - v.n;
-                    n_var = max(n_var, dot(d, d));
-                    n_sum += nq;
-                    n_cnt += 1.0;
-                }
-            }
-        }
-        float avg_len = length(n_sum / n_cnt);
-        float toksvig = max((1.0 - avg_len) / max(avg_len, 0.25), 0.0);
-        if (n_var > 0.001 || toksvig > 0.0005)
+        float add_a2 = float((words.y >> 16u) & 255u) * (0.36 / 255.0);
+        if (add_a2 > 0.0005)
         {
             float alpha2 = v.roughness * v.roughness;
-            float add_a2 = clamp(n_var * 0.65 + toksvig * 1.2, 0.0, lt2_first_person(v.owner) ? 0.06 : 0.36);
-            v.roughness = sqrt(clamp(alpha2 + add_a2, 0.0, 1.0));
+            float cap = lt2_first_person(v.owner) ? 0.06 : 0.36;
+            v.roughness = sqrt(clamp(alpha2 + min(add_a2, cap), 0.0, 1.0));
         }
     }
     if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
@@ -1131,13 +1110,18 @@ float wf_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
 //   x: words.x (geometric face normal, snorm16x2 octahedral)
 //   y: words.z (linear depth floatBits)
 //   z: words.w (owner)
-//   w: bits  0..6  = 7-bit material key tag ((guide.z ^ (guide.z >> 7)) & 0x7F)
+//   w: bits  0..5  = 6-bit material key tag ((guide.z ^ (guide.z >> 7)) & 0x3F)
+//      bit   6     = ReSTIR Glossy surface eligibility (guarantees matte pixels never match glossy history)
 //      bits  7..14 = 8-bit Toksvig-AA'd + weather roughness (0..255, preserves exact 0.0 mirror)
 //      bit  15     = two_sided ((words.y & LT2_INPUT_CARDS) != 0)
 //      bits 16..31 = wf_pack_bump16(v.n) (8+8 snorm octahedral bump/rippled normal)
 uvec4 wf_surf_pack(uvec4 words, uvec4 guide, PtVertex v)
 {
-    uint mat_tag = (guide.z ^ (guide.z >> 7u)) & 0x7Fu;
+    bool glossy_s = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+    bool mirror_s = glossy_s && all(equal(min(v.f0, v.f90), vec3(1.0)));
+    bool spec_el = glossy_s && !mirror_s &&
+        !wf_is_rough_spec_fold(v, glossy_s, mirror_s, lt2_first_person(v.owner)) && v.roughness >= 0.045;
+    uint mat_tag = ((guide.z ^ (guide.z >> 7u)) & 0x3Fu) | (spec_el ? 0x40u : 0u);
     uint rough8 = uint(clamp(round(v.roughness * 255.0), 0.0, 255.0));
     uint two_sided = (words.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
     return uvec4(words.x, words.z, words.w,
@@ -3324,21 +3308,30 @@ bool wf_eval_persistent(PtVertex v, uint cls, uint index, uint count, vec2 uv, o
 // owner exclusions and mask changes in the changing-light pass.
 vec3 wf_persistent_visible(PtVertex v, vec3 origin, uint cls, WfUnifiedEval ev)
 {
+    vec3 vis_origin = origin;
+    vec3 vis_dir;
+    float vis_reach;
     if (cls == WF_DI_CLASS_SUN)
     {
         float cam_dist = length(pass.camera[0].xyz - v.p);
-        vec3 sun_origin = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u
+        vis_origin = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u
             ? (v.p - v.face * wf_lift(v.p))
             : (lt2_first_person(v.owner)
                 ? origin
                 : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12))));
-        return wf_visible(sun_origin, ev.y_or_dir, ev.reach, v.cone);
+        vis_dir = ev.y_or_dir;
+        vis_reach = ev.reach;
     }
-    vec3 to = ev.y_or_dir - origin;
-    float d = length(to);
-    if (!(d > 0.0))
-        return vec3(0.0);
-    return wf_visible(origin, to / d, d, v.cone);
+    else
+    {
+        vec3 to = ev.y_or_dir - origin;
+        float d = length(to);
+        if (!(d > 0.0))
+            return vec3(0.0);
+        vis_dir = to / d;
+        vis_reach = d;
+    }
+    return wf_visible(vis_origin, vis_dir, vis_reach, v.cone);
 }
 
 vec3 wf_changing_visible(PtVertex v, vec3 origin, WfUnifiedEval ev)

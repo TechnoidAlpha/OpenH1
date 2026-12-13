@@ -272,6 +272,20 @@ uint share_byte(float x)
     return uint(int(floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5)));
 }
 
+// Hardware quad-derivative specular AA (Kaplanyan-Hill / Toksvig): computes screen-space normal
+// variance in 1 cycle with zero memory traffic and packs add_a2 in [0, 0.36] into inputs.y[16..23]
+// (bit 31 marker). Unused by non-PT World AO (which reads inputs.y[16..31] as AO half-float).
+uint pt_toksvig_word(vec3 shaded)
+{
+    vec3 dnx = dFdxFine(shaded);
+    vec3 dny = dFdyFine(shaded);
+    float dx2 = dot(dnx, dnx);
+    float dy2 = dot(dny, dny);
+    float add_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
+        ? clamp(0.55 * (dx2 + dy2) + 0.35 * max(dx2, dy2), 0.0, 0.36) : 0.0;
+    return 0x80000000u | (share_byte(add_a2 * (1.0 / 0.36)) << 16u);
+}
+
 // the guides (lt_e1_guides): shaded the shaded normal, or none (the interpolated one's), roughness < 0 none,
 // variance < 0 none
 uvec4 guide_words(vec3 shaded, bool has_shaded, float roughness, float variance)
@@ -595,6 +609,8 @@ void main()
         {
             // CRITICAL PT SAFETY: inputs (geometric normal, depth) and motion_word are untouched
             inputs = input_words(false);
+            if (MATERIAL_PT)
+                inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(shaded);
             float roughness;
             bool tire_split = rubber_metal || pom_depth >= 0.015;
             if (has_orm)
@@ -658,6 +674,8 @@ void main()
                 model_roughness(HIT_EVALS + (index - 1u) * 32u) : -1.0;
             if (has_normal)
                 shaded = model_mapped_normal(shaded, uv);
+            if (MATERIAL_PT)
+                inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(shaded);
             if (has_orm)
                 roughness = orm_tex.g;
             guides = guide_words(shaded, (flags & MATERIAL_FLAG_PER_PIXEL) != 0u, roughness, -1.0);
@@ -845,6 +863,8 @@ void main()
         // (its roughness from its shader's own data, the bump's spread in: lt/material.glsl's environment_roughness,
         // the value a ray's hit of it takes too)
         guides = guide_words(env_shaded, true, environment_roughness(at, table.words[at + 1u], bump_texel), -1.0);
+        if (MATERIAL_PT)
+            inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(env_shaded);
     }
     mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), env_surface);
     // (the view's axis: the reflection pass's, the camera's forward)
