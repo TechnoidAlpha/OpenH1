@@ -444,12 +444,11 @@ void main()
     {
         vec4 c_pos;
         vec3 c_ns_f, c_L_f;
-        float c_W, c_unused_r;
+        float c_W;
         uint c_M;
         bool c_elig_unused;
         uvec4 gi_pos_raw = lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, pixel);
-        wf_res_unpack_pos(gi_pos_raw, c_pos, c_ns_f, c_M, c_unused_r, c_elig_unused);
-        wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_GI_RES_RAD_CURR, pixel).xy, c_L_f, c_W);
+        wf_gi_unpack(gi_pos_raw, v.p, c_pos, c_ns_f, c_M, c_elig_unused, c_L_f, c_W);
         f16vec3 c_ns = wf_to_f16_nrm(c_ns_f);
         f16vec3 c_L = wf_to_f16_rad(c_L_f);
 
@@ -516,11 +515,11 @@ void main()
                 continue;
 
             vec4 rpos;
-            vec3 rns;
+            vec3 rns, rL;
             uint rM;
-            float r_unused_r;
+            float rW;
             bool relig;
-            wf_res_unpack_pos(lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, q), rpos, rns, rM, r_unused_r, relig);
+            wf_gi_unpack(lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, q), pq, rpos, rns, rM, relig, rL, rW);
             if (!relig || rM == 0u)
                 continue;
 
@@ -535,9 +534,6 @@ void main()
 
             if (rpos.w == 0.0)
                 continue;
-            vec3 rL;
-            float rW;
-            wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_GI_RES_RAD_CURR, q).xy, rL, rW);
             float target = wf_gi_target(v.p, v.n, v.face, rpos, rns, rL, unused_wi);
             if (!(target > 0.0))
                 continue;

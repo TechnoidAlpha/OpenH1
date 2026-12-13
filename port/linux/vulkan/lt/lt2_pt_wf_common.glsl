@@ -36,7 +36,6 @@
 #define WF_FLAG_PRIM_RAD         262144u
 #define WF_FLAG_PRE_TRANSP       524288u
 #define WF_FLAG_CLEAN_GUIDES     1048576u
-#define WF_FLAG_SUN_TILES        2097152u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
@@ -55,9 +54,7 @@
 #define WF_IMG_PRIM_RAD          (LT2_IMAGE_OWN_DIRECT + 5)
 #define WF_IMG_PRE_TRANSP        (LT2_IMAGE_OWN_DIRECT + 6)
 #define WF_IMG_GI_RES_POS_PREV   (LT2_IMAGE_OWN_MOVERS + 2)
-#define WF_IMG_GI_RES_RAD_PREV   (LT2_IMAGE_OWN_MOVERS + 3)
 #define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)
-#define WF_IMG_GI_RES_RAD_CURR   (LT2_IMAGE_OWN_MOVERS + 5)
 #define WF_IMG_SPEC_RES_POS_PREV (LT2_IMAGE_OWN_STILL + 4)
 #define WF_IMG_RR_DIST_PREV      WF_IMG_SPEC_RES_POS_PREV
 #define WF_IMG_SPEC_RES_RAD_PREV (LT2_IMAGE_OWN_STILL + 5)
@@ -67,7 +64,6 @@
 // Trace and shade seed the current reservoir in place. Combine reads only its own
 // seed before replacing it. Spatial reuse runs after all stripes have finished.
 #define WF_IMG_GI_INIT_POS       WF_IMG_GI_RES_POS_CURR
-#define WF_IMG_GI_INIT_RAD       WF_IMG_GI_RES_RAD_CURR
 #define WF_IMG_SPEC_INIT_POS     WF_IMG_SPEC_RES_POS_CURR
 #define WF_IMG_SPEC_INIT_RAD     WF_IMG_SPEC_RES_RAD_CURR
 
@@ -92,8 +88,6 @@
 #define WF_BUF_RAY_ORDER     (LT2_BUFFER_OWN_STILL + 2)
 // World-Space ReGIR 2-cascade clipmap (reuses LT2_BUFFER_OWN_VIS when legacy secondary table is bypassed)
 #define WF_BUF_REGIR         (LT2_BUFFER_OWN_VIS + 0)
-#define WF_BUF_SUN_TILES     (LT2_BUFFER_OWN_VIS + 1)
-#define WF_SUN_TILES_HALF    131072u
 #define WF_REGIR_MAGIC       0x52454731u
 #define WF_REGIR_HEADER      16u
 #define WF_REGIR_SLOTS       32u
@@ -887,13 +881,81 @@ vec3 wf_gi_clamp_radiance(vec3 L_o, float max_lum)
     return L_o;
 }
 
-void wf_gi_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, vec3 n_s)
+uint wf_pack_weighted_radiance(vec3 L, float W)
+{
+    vec3 weighted = L * W;
+    float peak = max(weighted.r, max(weighted.g, weighted.b));
+    if (!(peak > 0.0) || isinf(peak) || any(isnan(weighted)))
+        return 0u;
+    uint exponent = floatBitsToUint(peak) >> 23u;
+    if (exponent == 0u)
+        return 0u;
+    vec3 normalized = weighted / uintBitsToFloat(exponent << 23u);
+    uvec3 rgb = uvec3(round(normalized * 128.0));
+    if (any(greaterThanEqual(rgb, uvec3(256u))) && exponent < 254u)
+    {
+        ++exponent;
+        rgb = uvec3(round(normalized * 64.0));
+    }
+    rgb = min(rgb, uvec3(255u));
+    return rgb.r | (rgb.g << 8u) | (rgb.b << 16u) | (exponent << 24u);
+}
+
+void wf_unpack_weighted_radiance(uint raw, out vec3 L, out float W)
+{
+    L = vec3(uvec3(raw, raw >> 8u, raw >> 16u) & 255u) * (1.0 / 128.0);
+    W = uintBitsToFloat((raw >> 24u) << 23u);
+}
+
+// Single-image 16 B/px ReSTIR GI reservoir (RGBA32_UINT, eliminates separate gi_res_rad image):
+//   x: packHalf2x16(rel.xy) where rel = (kind == SKY) ? dir : (x_s - origin_p)
+//   y: packHalf2x16(vec2(rel.z, 0.0))
+//   z: wf_pack_weighted_radiance(L_o, W) (scale-invariant L*W with full FP32 exponent)
+//   w: meta (kind:2, eligible:1, M:5, carry/confidence:8, n_s:16)
+uvec4 wf_gi_pack(vec3 origin_p, vec4 pos, vec3 n_s, uint M, bool eligible, vec3 L_o, float W)
+{
+    uint kind = (pos.w > 0.0) ? WF_RES_KIND_SURFACE : ((pos.w < 0.0) ? WF_RES_KIND_SKY : WF_RES_KIND_NONE);
+    uint xy = 0u, z0 = 0u, rad_w = 0u;
+    if (kind != WF_RES_KIND_NONE)
+    {
+        vec3 rel = (kind == WF_RES_KIND_SURFACE) ? (pos.xyz - origin_p) : pos.xyz;
+        if (any(isnan(rel)) || any(isinf(rel)))
+            kind = WF_RES_KIND_NONE;
+        else
+        {
+            rel = clamp(rel, vec3(-65504.0), vec3(65504.0));
+            xy = packHalf2x16(rel.xy);
+            z0 = packHalf2x16(vec2(rel.z, 0.0));
+            rad_w = wf_pack_weighted_radiance(L_o, W);
+        }
+    }
+    uint meta = kind
+        | (eligible ? WF_RES_ELIGIBLE_BIT : 0u)
+        | (min(M, 31u) << 3u)
+        | (wf_pack_bump16(n_s) << 16u);
+    return uvec4(xy, z0, rad_w, meta);
+}
+
+void wf_gi_unpack(uvec4 raw, vec3 origin_p, out vec4 pos, out vec3 n_s, out uint M, out bool eligible,
+    out vec3 L_o, out float W)
+{
+    uint meta = raw.w;
+    uint kind = meta & 3u;
+    float w = (kind == WF_RES_KIND_SURFACE) ? 1.0 : ((kind == WF_RES_KIND_SKY) ? -1.0 : 0.0);
+    vec3 rel = vec3(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y).x);
+    pos = vec4((kind == WF_RES_KIND_SURFACE) ? (origin_p + rel) : rel, w);
+    eligible = (meta & WF_RES_ELIGIBLE_BIT) != 0u;
+    M = (meta >> 3u) & 31u;
+    n_s = wf_unpack_bump16(meta >> 16u);
+    wf_unpack_weighted_radiance(raw.z, L_o, W);
+}
+
+void wf_gi_store_init(ivec2 pixel, vec3 rel_or_dir, float signed_t, vec3 L_o, vec3 n_s)
 {
     float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 6.0 : 24.0;
     vec3 c = wf_gi_clamp_radiance(L_o, cap);
     imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel,
-        wf_res_pack_pos(vec4(x_s_or_dir, signed_t), n_s, 1u, 0.0, true));
-    imageStore(lt2_uint_out[WF_IMG_GI_INIT_RAD], pixel, uvec4(wf_pack_rgb9e5(c), 0u, 0u, 0u));
+        wf_gi_pack(vec3(0.0), vec4(rel_or_dir, signed_t), n_s, 1u, true, c, 1.0));
 }
 
 vec3 wf_prev_pixel_ray(ivec2 prev, uint owner)
@@ -967,35 +1029,10 @@ float wf_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
 }
 
 // ---------- ReSTIR Glossy sample store + exact GGX target/VNDF/Jacobian helpers
-// A change of scale L' = L / s, W' = W * s leaves both W * target and
-// every pairwise balance ratio invariant. Store W * L with a shared FP32
-// exponent, unpacking normalized RGB for FP16 shading and the scale as W.
-// Keeping the exponent range matters for rays in the tails of the VNDF.
-uint wf_pack_weighted_radiance(vec3 L, float W)
-{
-    vec3 weighted = L * W;
-    float peak = max(weighted.r, max(weighted.g, weighted.b));
-    if (!(peak > 0.0) || isinf(peak) || any(isnan(weighted)))
-        return 0u;
-    uint exponent = floatBitsToUint(peak) >> 23u;
-    if (exponent == 0u)
-        return 0u;
-    vec3 normalized = weighted / uintBitsToFloat(exponent << 23u);
-    uvec3 rgb = uvec3(round(normalized * 128.0));
-    if (any(greaterThanEqual(rgb, uvec3(256u))) && exponent < 254u)
-    {
-        ++exponent;
-        rgb = uvec3(round(normalized * 64.0));
-    }
-    rgb = min(rgb, uvec3(255u));
-    return rgb.r | (rgb.g << 8u) | (rgb.b << 16u) | (exponent << 24u);
-}
-
 void wf_spec_unpack_history(uvec2 raw, out vec3 L, out float W)
 {
 #if WF_DIRECTIONAL
-    L = vec3(uvec3(raw.x, raw.x >> 8u, raw.x >> 16u) & 255u) * (1.0 / 128.0);
-    W = uintBitsToFloat((raw.x >> 24u) << 23u);
+    wf_unpack_weighted_radiance(raw.x, L, W);
 #else
     wf_res_unpack_rad(raw, L, W);
 #endif
@@ -3987,7 +4024,8 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     if (first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u)
     {
         ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
-        wf_gi_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), out_rt * rad, v.face);
+        float ht = max(hit_t, 1.0e-4);
+        wf_gi_store_init(ray_pixel, (-v.v) * ht, ht, out_rt * rad, v.face);
     }
     else if (spec_capture)
     {

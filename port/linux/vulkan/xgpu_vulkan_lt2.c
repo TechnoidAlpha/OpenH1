@@ -319,7 +319,7 @@ static struct
 	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
 	struct xgpu_vulkan_image *rr_guides[4], *rr_distance[2], *rr_depth, *rr_pre_transp;
 	struct xgpu_vulkan_image *di_res[2], *di_surf[2], *wf_mat, *wf_prim_rad;
-	struct xgpu_vulkan_image *gi_res_pos[2], *gi_res_rad[2];
+	struct xgpu_vulkan_image *gi_res_pos[2];
 	struct xgpu_vulkan_image *spec_res_pos[2], *spec_res_rad[2];
 	int di_parity, di_valid;
 	uint64_t di_frame, di_generation;
@@ -328,8 +328,8 @@ static struct
 	uint32_t di_width, di_height;
 	int di_scale;
 	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_ray_order, *wf_hits, *wf_model_meta,
-		*wf_results, *sharc, *lamp_grid, *regir, *sun_tiles;
-	int regir_on, sun_tiles_on;
+		*wf_results, *sharc, *lamp_grid, *regir;
+	int regir_on;
 	int wf_ran_this_frame;
 	struct xgpu_vulkan_image *compose_into;
 	int compose_clear, composed_in_lt2;
@@ -506,7 +506,6 @@ int xgpu_vulkan_pt_on(void)
 		if (probe && sscanf(probe, "%5u,%5u", &probe_x, &probe_y) == 2 && probe_x < 16384 && probe_y < 16384)
 			pt.probe_xy = 0x80000000u | (probe_y << 16) | probe_x;
 		pt.regir_on = !getenv("HALO_PT_REGIR") || atoi(getenv("HALO_PT_REGIR")) != 0;
-		pt.sun_tiles_on = !getenv("HALO_PT_SUN_TILES") || atoi(getenv("HALO_PT_SUN_TILES")) != 0;
 		pt.wf_stripe_explicit = wf_stripe && *wf_stripe ? 1 : 0;
 		pt.wf_stripe_rows = (uint32_t)((pt_count("HALO_PT_WAVEFRONT_STRIPE", 360, 64, 2160) + 7) & ~7);
 		pt.wavefront_logged = 0;
@@ -518,8 +517,7 @@ int xgpu_vulkan_pt_on(void)
 			for (k = 0; k < 2; k++)
 			{
 				xgpu_vulkan_lt2_image_free(pt.gi_res_pos[k]);
-				xgpu_vulkan_lt2_image_free(pt.gi_res_rad[k]);
-				pt.gi_res_pos[k] = pt.gi_res_rad[k] = NULL;
+				pt.gi_res_pos[k] = NULL;
 			}
 		}
 		if (!pt.restir_spec_on)
@@ -559,9 +557,8 @@ int xgpu_vulkan_pt_on(void)
 			xgpu_vulkan_lt2_buffer_free(pt.sharc);
 			xgpu_vulkan_lt2_buffer_free(pt.lamp_grid);
 			xgpu_vulkan_lt2_buffer_free(pt.regir);
-			xgpu_vulkan_lt2_buffer_free(pt.sun_tiles);
 			pt.wf_counts = pt.wf_pixel_map = pt.wf_rays = pt.wf_ray_order = pt.wf_hits = pt.wf_model_meta =
-				pt.wf_results = pt.sharc = pt.lamp_grid = pt.regir = pt.sun_tiles = NULL;
+				pt.wf_results = pt.sharc = pt.lamp_grid = pt.regir = NULL;
 			pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_ray_order_rays = 0;
 			pt.di_valid = pt.sharc_valid = pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
 			pt.lamp_grid_c0_valid = pt.lamp_grid_c0_building = pt.lamp_grid_c0_slice = pt.lamp_grid_c0_slot = 0;
@@ -3639,9 +3636,7 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	const int img_prim_rad = LT2_IMAGE_OWN_DIRECT + 5;
 	const int img_pre_transp = LT2_IMAGE_OWN_DIRECT + 6;
 	const int img_gi_res_pos_prev = LT2_IMAGE_OWN_MOVERS + 2;
-	const int img_gi_res_rad_prev = LT2_IMAGE_OWN_MOVERS + 3;
 	const int img_gi_res_pos_curr = LT2_IMAGE_OWN_MOVERS + 4;
-	const int img_gi_res_rad_curr = LT2_IMAGE_OWN_MOVERS + 5;
 	const int img_spec_res_pos_prev = LT2_IMAGE_OWN_STILL + 4;
 	const int img_spec_res_rad_prev = LT2_IMAGE_OWN_STILL + 5;
 	const int img_spec_res_pos_curr = LT2_IMAGE_OWN_STILL + 6;
@@ -3731,17 +3726,13 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 		for (k = 0; gi_ok && k < 2; k++)
 		{
 			pt.gi_res_pos[k] = xgpu_vulkan_lt2_image(pt.gi_res_pos[k], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
-			pt.gi_res_rad[k] = xgpu_vulkan_lt2_image(pt.gi_res_rad[k], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
-			if (!pt.gi_res_pos[k] || !pt.gi_res_rad[k] || !xgpu_vulkan_image_storage(pt.gi_res_pos[k]) ||
-				!xgpu_vulkan_image_storage(pt.gi_res_rad[k]))
+			if (!pt.gi_res_pos[k] || !xgpu_vulkan_image_storage(pt.gi_res_pos[k]))
 				gi_ok = 0;
 		}
 		if (gi_ok)
 		{
 			xgpu_vulkan_lt2_set_image(frame, img_gi_res_pos_prev, pt.gi_res_pos[prev_idx]);
-			xgpu_vulkan_lt2_set_image(frame, img_gi_res_rad_prev, pt.gi_res_rad[prev_idx]);
 			xgpu_vulkan_lt2_set_image(frame, img_gi_res_pos_curr, pt.gi_res_pos[curr_idx]);
-			xgpu_vulkan_lt2_set_image(frame, img_gi_res_rad_curr, pt.gi_res_rad[curr_idx]);
 			use_gi = 1;
 		}
 		else
@@ -3845,7 +3836,6 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	const int img_prim_rad = LT2_IMAGE_OWN_DIRECT + 5;
 	const int img_pre_transp = LT2_IMAGE_OWN_DIRECT + 6;
 	const int img_gi_res_pos_curr = LT2_IMAGE_OWN_MOVERS + 4;
-	const int img_gi_res_rad_curr = LT2_IMAGE_OWN_MOVERS + 5;
 	const int img_spec_res_pos_curr = LT2_IMAGE_OWN_STILL + 6;
 	const int img_spec_res_rad_curr = LT2_IMAGE_OWN_STILL + 7;
 	uint32_t rect_w = (uint32_t)(frame->rectangle[2] - frame->rectangle[0]);
@@ -4050,18 +4040,6 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		(!rr || (fuse_rr_guides && fuse_compose_ready));
 	use_fused_di = pt.fused_di_on && pt.unified_di_on && rr && stripe_h >= rect_h && !pt.probe_xy;
 
-	int use_sun_tiles = 0;
-	if (pt.sun_tiles_on && pt.unified_di_on && !use_fused_di && !use_secondary &&
-		xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled())
-	{
-		if (!pt.sun_tiles)
-			pt.sun_tiles = xgpu_vulkan_lt2_buffer(2u * 131072u * 4u);
-		if (pt.sun_tiles)
-		{
-			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_WRITE, pt.sun_tiles);
-			use_sun_tiles = 1;
-		}
-	}
 	memset(&wf, 0, sizeof(wf));
 	memcpy(wf.seed, base->seed, sizeof(wf.seed));
 	memcpy(wf.full_corners, base->full_corners, sizeof(wf.full_corners));
@@ -4072,7 +4050,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		(use_restir_spec ? 1024u : 0u) | (spec_history ? 2048u : 0u) |
 		(pt.light_cdf_on ? 4096u : 0u) | (use_ray_sort ? 8192u : 0u) |
 		(pt.rough_spec_fold_on ? 16384u : 0u) | (use_fused_resolve ? 262144u : 0u) |
-		(pt.clean_guides_on ? 1048576u : 0u) | (use_sun_tiles ? 2097152u : 0u);
+		(pt.clean_guides_on ? 1048576u : 0u);
 	if (fuse_rr_guides)
 		wf.read[1] |= 16; /* LT2_READ_PT_RR */
 	wf.read[2] = use_secondary ? pt.secondary_candidates : 4;
@@ -4095,8 +4073,6 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		writes_di_raygen[di_raygen_wc++] = img_gi_res_pos_curr;
 	if (use_restir_spec)
 		writes_di_raygen[di_raygen_wc++] = img_spec_res_pos_curr;
-	if (use_sun_tiles)
-		writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_WRITE);
 	if (use_fused_di)
 	{
 		writes_di_raygen[di_raygen_wc++] = img_res_curr;
@@ -4115,10 +4091,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	writes_trace[2] = LT2_WRITES_BUFFER(slot_model_meta);
 	writes_trace[3] = LT2_WRITES_BUFFER(slot_results);
 	if (use_restir_gi)
-	{
 		writes_trace[trace_wc++] = img_gi_res_pos_curr;
-		writes_trace[trace_wc++] = img_gi_res_rad_curr;
-	}
 	if (use_restir_spec)
 	{
 		writes_trace[trace_wc++] = img_spec_res_pos_curr;
@@ -4388,9 +4361,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			if (use_restir_gi)
 			{
 				writes_shade_bsp[bsp_wc++] = img_gi_res_pos_curr;
-				writes_shade_bsp[bsp_wc++] = img_gi_res_rad_curr;
 				writes_shade_model[model_wc++] = img_gi_res_pos_curr;
-				writes_shade_model[model_wc++] = img_gi_res_rad_curr;
 			}
 			if (use_restir_spec)
 			{
@@ -4404,10 +4375,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			if (fuse_rr_guides)
 				writes_combine[combine_wc++] = LT2_IMAGE_PT_RR_DISTANCE;
 			if (use_restir_gi)
-			{
 				writes_combine[combine_wc++] = img_gi_res_pos_curr;
-				writes_combine[combine_wc++] = img_gi_res_rad_curr;
-			}
 			if (use_restir_spec)
 			{
 				writes_combine[combine_wc++] = img_spec_res_pos_curr;
@@ -4518,10 +4486,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		{
 			writes_reuse[reuse_wc++] = LT2_IMAGE_META;
 			if (use_restir_gi)
-			{
 				writes_reuse[reuse_wc++] = img_gi_res_pos_curr;
-				writes_reuse[reuse_wc++] = img_gi_res_rad_curr;
-			}
 			if (use_restir_spec)
 			{
 				writes_reuse[reuse_wc++] = img_spec_res_pos_curr;

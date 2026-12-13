@@ -322,7 +322,7 @@ void main()
                         hit_t >= 2.0 * cell_sz, cached_rad))
                     {
                         if (gi_capture)
-                            wf_gi_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
+                            wf_gi_store_init(ray_pixel, hit_p - origin, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
                         else if (spec_capture)
                             wf_spec_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
                         else

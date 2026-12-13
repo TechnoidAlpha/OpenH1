@@ -260,19 +260,19 @@ void main()
             f16vec3 face_p = wf_to_f16_nrm(face_p_f);
 
             vec4 init_pos;
-            vec3 init_ns_f;
+            vec3 init_ns_f, init_L_norm;
             uint init_M_raw;
-            float init_unused_r;
+            float init_L_scale;
             bool init_elig;
-            wf_res_unpack_pos(lt2_fetch_uint(WF_IMG_GI_INIT_POS, pixel),
-                init_pos, init_ns_f, init_M_raw, init_unused_r, init_elig);
+            wf_gi_unpack(lt2_fetch_uint(WF_IMG_GI_INIT_POS, pixel), x_p,
+                init_pos, init_ns_f, init_M_raw, init_elig, init_L_norm, init_L_scale);
             bool has_init = (init_pos.w != 0.0) && init_elig && (init_M_raw > 0u);
             f16vec3 init_L = f16vec3(0.0);
             f16vec3 init_ns = n_p;
             float init_W = 0.0, init_p_hat = 0.0;
             if (has_init)
             {
-                vec3 init_L_f = wf_unpack_rgb9e5(lt2_fetch_uint(WF_IMG_GI_INIT_RAD, pixel).x);
+                vec3 init_L_f = init_L_norm * init_L_scale;
                 init_L = wf_to_f16_rad(init_L_f);
                 init_ns = wf_to_f16_nrm(init_ns_f);
                 vec3 init_wi;
@@ -316,25 +316,25 @@ void main()
                         float gi_n_thresh = is_fp_gi ? 0.82 : 0.85;
                         if (dot(vec3(n_p), pn) >= gi_n_thresh && dot(vec3(face_p), pf) >= gi_n_thresh)
                         {
+                            vec3 x_prev_cand = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.z) * prev_depth;
                             vec4 tmp_pos;
-                            vec3 tmp_ns;
+                            vec3 tmp_ns, tmp_L;
                             uint tmp_M;
-                            float tmp_r;
+                            float tmp_W;
                             bool prev_elig;
                             uvec4 previous_gi = lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, prev);
                             prev_meta = previous_gi.w;
-                            wf_res_unpack_pos(previous_gi,
-                                tmp_pos, tmp_ns, tmp_M, tmp_r, prev_elig);
+                            wf_gi_unpack(previous_gi, x_prev_cand,
+                                tmp_pos, tmp_ns, tmp_M, prev_elig, tmp_L, tmp_W);
                             tmp_M = min(tmp_M, 16u);
                             if (prev_elig && tmp_M > 0u)
                             {
                                 prev_pos = tmp_pos;
                                 prev_ns = wf_to_f16_nrm(tmp_ns);
                                 prev_M = tmp_M;
-                                vec3 prev_L_f;
-                                wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_GI_RES_RAD_PREV, prev).xy, prev_L_f, prev_W);
-                                prev_L = wf_to_f16_rad(prev_L_f);
-                                x_prev = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.z) * prev_depth;
+                                prev_L = wf_to_f16_rad(tmp_L);
+                                prev_W = tmp_W;
+                                x_prev = x_prev_cand;
                                 n_prev = wf_to_f16_nrm(pn);
                                 face_prev = wf_to_f16_nrm(pf);
                                 has_prev = true;
@@ -442,11 +442,10 @@ void main()
             }
 
             out_W = wf_temporal_weight(out_W, out_p_hat, playable ? 12.0 : 0.0);
-            uvec4 packed_gi = wf_res_pack_pos(out_W > 0.0 ? out_pos : vec4(0.0), vec3(out_ns), out_M, 0.0, true);
+            uvec4 packed_gi = wf_gi_pack(x_p, out_W > 0.0 ? out_pos : vec4(0.0), vec3(out_ns), out_M, true, vec3(out_L), out_W);
             packed_gi.w |= wf_gi_confidence(prev_meta, M0 != 0u, previous_energy, out_W * out_p_hat);
             WF_RECORD(pixel, 7u, vec4(init_W, out_M, out_W, carried ? 1.0 : 0.0));
             imageStore(lt2_uint_out[WF_IMG_GI_RES_POS_CURR], pixel, wf_temporal_pos(packed_gi, false, carried));
-            imageStore(lt2_uint_out[WF_IMG_GI_RES_RAD_CURR], pixel, wf_res_pack_rad(vec3(out_L), out_W));
         }
     }
 

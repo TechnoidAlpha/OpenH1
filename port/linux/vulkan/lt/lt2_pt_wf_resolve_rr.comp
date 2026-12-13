@@ -10,6 +10,8 @@
 //      writes LT2_IMAGE_FINAL left half only (for forward transparent rt_bounce_add draws).
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define WF_HAVE_FP16 1
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -35,6 +37,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 shared uvec4 s_surf[64];
 shared uvec4 s_res_pos[64];
 shared uvec2 s_res_rad[64];
+shared uint s_sg_flags[4];
 
 uvec4 wf_temporal_pos(uvec4 pos, bool glossy, bool carried)
 {
@@ -266,6 +269,20 @@ void main()
     }
 
     s_surf[lid] = present ? surf0 : uvec4(0u);
+    uint my_tile_flags = (present && spec_eligible ? 1u : 0u) | (present && gi_eligible ? 2u : 0u);
+    uint sg_tile_flags = subgroupOr(my_tile_flags);
+    uint tile_flags = sg_tile_flags;
+    if (gl_SubgroupSize < 64u)
+    {
+        if (subgroupElect())
+            s_sg_flags[gl_SubgroupID] = sg_tile_flags;
+        barrier();
+        tile_flags = s_sg_flags[0] | s_sg_flags[1];
+        if (gl_NumSubgroups > 2u)
+            tile_flags |= s_sg_flags[2] | s_sg_flags[3];
+    }
+    bool tile_has_spec = restir_spec && ((tile_flags & 1u) != 0u);
+    bool tile_has_gi = restir_gi && ((tile_flags & 2u) != 0u);
 
     // Cache temporal reprojection across Glossy and GI so dual-eligible pixels only reproject once.
     bool cached_prev_ok = false;
@@ -284,7 +301,7 @@ void main()
     float hit_dist = 0.0;
 
     // ---------- Pass 1: Fused ReSTIR Glossy Temporal + 8x8 Shared Disocclusion Spatial + Visibility
-    if (restir_spec)
+    if (tile_has_spec)
     {
         uvec4 spec_pos_packed = uvec4(0u);
         uvec2 spec_rad_packed = uvec2(0u);
@@ -543,10 +560,6 @@ void main()
             imageStore(lt2_uint_out[WF_IMG_SPEC_RES_POS_CURR], pixel, spec_pos_packed);
             imageStore(lt2_uint_out[WF_IMG_SPEC_RES_RAD_CURR], pixel, uvec4(spec_rad_packed, 0u, 0u));
         }
-        else if (in_rect && restir_spec)
-        {
-            imageStore(lt2_uint_out[WF_IMG_SPEC_RES_POS_CURR], pixel, uvec4(0u));
-        }
 
         s_res_pos[lid] = spec_pos_packed;
         s_res_rad[lid] = spec_rad_packed;
@@ -713,14 +726,13 @@ void main()
         }
     }
 
-    if (restir_spec && restir_gi)
+    if (tile_has_spec && tile_has_gi)
         barrier();
 
     // ---------- Pass 2: Fused ReSTIR GI Temporal + 8x8 Shared Disocclusion Spatial + Visibility
-    if (restir_gi)
+    if (tile_has_gi)
     {
         uvec4 gi_pos_packed = uvec4(0u);
-        uvec2 gi_rad_packed = uvec2(0u);
         vec4 c_pos = vec4(0.0);
         f16vec3 c_ns = f16vec3(0.0);
         f16vec3 c_L = f16vec3(0.0);
@@ -737,19 +749,19 @@ void main()
             f16vec3 face_p = wf_to_f16_nrm(face_p_f);
 
             vec4 init_pos;
-            vec3 init_ns_f;
+            vec3 init_ns_f, init_L_norm;
             uint init_M_raw;
-            float init_unused_r;
+            float init_L_scale;
             bool init_elig;
-            wf_res_unpack_pos(lt2_fetch_uint(WF_IMG_GI_INIT_POS, pixel),
-                init_pos, init_ns_f, init_M_raw, init_unused_r, init_elig);
+            wf_gi_unpack(lt2_fetch_uint(WF_IMG_GI_INIT_POS, pixel), v.p,
+                init_pos, init_ns_f, init_M_raw, init_elig, init_L_norm, init_L_scale);
             bool has_init = (init_pos.w != 0.0) && init_elig && (init_M_raw > 0u);
             f16vec3 init_L = f16vec3(0.0);
             f16vec3 init_ns = n_p;
             float init_W = 0.0, init_p_hat = 0.0;
             if (has_init)
             {
-                vec3 init_L_f = wf_unpack_rgb9e5(lt2_fetch_uint(WF_IMG_GI_INIT_RAD, pixel).x);
+                vec3 init_L_f = init_L_norm * init_L_scale;
                 init_L = wf_to_f16_rad(init_L_f);
                 init_ns = wf_to_f16_nrm(init_ns_f);
                 vec3 init_wi;
@@ -781,20 +793,20 @@ void main()
                     float gi_n_thresh = first_person ? 0.82 : 0.85;
                     if (dot(vec3(n_p), pn) >= gi_n_thresh && dot(vec3(face_p), pf) >= gi_n_thresh)
                     {
-                        vec4 tmp_pos; vec3 tmp_ns; uint tmp_M; float tmp_r; bool prev_elig;
+                        vec3 x_prev_cand = pass.previous[0].xyz + wf_prev_pixel_ray(cached_prev_px, prev_surf.z) * prev_depth;
+                        vec4 tmp_pos; vec3 tmp_ns, tmp_L; uint tmp_M; float tmp_W; bool prev_elig;
                         uvec4 previous_gi = lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, cached_prev_px);
                         prev_meta = previous_gi.w;
-                        wf_res_unpack_pos(previous_gi, tmp_pos, tmp_ns, tmp_M, tmp_r, prev_elig);
+                        wf_gi_unpack(previous_gi, x_prev_cand, tmp_pos, tmp_ns, tmp_M, prev_elig, tmp_L, tmp_W);
                         tmp_M = min(tmp_M, 16u);
                         if (prev_elig && tmp_M > 0u)
                         {
                             prev_pos = tmp_pos;
                             prev_ns = wf_to_f16_nrm(tmp_ns);
                             prev_M = tmp_M;
-                            vec3 prev_L_f;
-                            wf_res_unpack_rad(lt2_fetch_uint(WF_IMG_GI_RES_RAD_PREV, cached_prev_px).xy, prev_L_f, prev_W);
-                            prev_L = wf_to_f16_rad(prev_L_f);
-                            x_prev = pass.previous[0].xyz + wf_prev_pixel_ray(cached_prev_px, prev_surf.z) * prev_depth;
+                            prev_L = wf_to_f16_rad(tmp_L);
+                            prev_W = tmp_W;
+                            x_prev = x_prev_cand;
                             n_prev = wf_to_f16_nrm(pn);
                             face_prev = wf_to_f16_nrm(pf);
                             has_prev = true;
@@ -888,20 +900,13 @@ void main()
             }
 
             c_W = wf_temporal_weight(c_W, c_p_hat, playable ? 12.0 : 0.0);
-            uvec4 packed_gi = wf_res_pack_pos(c_W > 0.0 ? c_pos : vec4(0.0), vec3(c_ns), c_M, 0.0, true);
+            uvec4 packed_gi = wf_gi_pack(v.p, c_W > 0.0 ? c_pos : vec4(0.0), vec3(c_ns), c_M, true, vec3(c_L), c_W);
             packed_gi.w |= wf_gi_confidence(prev_meta, M0 != 0u, previous_energy, c_W * c_p_hat);
             gi_pos_packed = wf_temporal_pos(packed_gi, false, carried);
-            gi_rad_packed = wf_res_pack_rad(vec3(c_L), c_W).xy;
             imageStore(lt2_uint_out[WF_IMG_GI_RES_POS_CURR], pixel, gi_pos_packed);
-            imageStore(lt2_uint_out[WF_IMG_GI_RES_RAD_CURR], pixel, uvec4(gi_rad_packed, 0u, 0u));
-        }
-        else if (in_rect && restir_gi)
-        {
-            imageStore(lt2_uint_out[WF_IMG_GI_RES_POS_CURR], pixel, uvec4(0u));
         }
 
         s_res_pos[lid] = gi_pos_packed;
-        s_res_rad[lid] = gi_rad_packed;
         barrier();
 
         if (present && gi_eligible)
@@ -950,8 +955,8 @@ void main()
                     vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sq.z) * dq;
                     if (abs(dot(pq - v.p, v.face)) > plane_tol) continue;
 
-                    vec4 rpos; vec3 rns; uint rM; float r_unused_r; bool relig;
-                    wf_res_unpack_pos(s_res_pos[qid], rpos, rns, rM, r_unused_r, relig);
+                    vec4 rpos; vec3 rns, rL; uint rM; float rW; bool relig;
+                    wf_gi_unpack(s_res_pos[qid], pq, rpos, rns, rM, relig, rL, rW);
                     if (!relig || rM == 0u) continue;
                     pairs += 1.0;
                     vec3 unused_wi;
@@ -962,8 +967,6 @@ void main()
                         center_share += wf_pair_share(center_count * c_p_hat, float(rM) * other * J);
                     }
                     if (rpos.w == 0.0) continue;
-                    vec3 rL; float rW;
-                    wf_res_unpack_rad(s_res_rad[qid], rL, rW);
                     float target = wf_gi_target(v.p, v.n, v.face, rpos, rns, rL, unused_wi);
                     if (!(target > 0.0)) continue;
                     float J = wf_gi_jacobian(pq, v.p, rpos, rns);
@@ -1072,7 +1075,8 @@ void main()
         if (rr_guides)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
+        if (!compose_out)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
         if (compose_out)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
         return;
@@ -1081,10 +1085,11 @@ void main()
     float final_dist = hit_dist > 0.0 ? hit_dist : max(hit_distance, 0.0);
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(final_dist, 0.0, 0.0, 0.0));
-    // Write both halves of LT2_IMAGE_FINAL: left = diffuse (forward transparents & decals),
-    // right = specular (with exact roughness in .a for non-RR lt2_pt_resolve.comp).
+    // Left half = diffuse (for forward transparents & decals). Right half = specular
+    // (only needed when not composing inline, e.g. non-RR lt2_pt_resolve.comp).
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(v.roughness, 0.0, 1.0)));
+    if (!compose_out)
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(v.roughness, 0.0, 1.0)));
     if (compose_out)
     {
         vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
