@@ -13,10 +13,19 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Specialization constant (constant_id = 0, xgpu_vulkan_pt_resolve.c "@<hex>"):
+//   bit 0 (1): WF_SURF - share WF_IMG_DI_SURF_CURR/PREV + WF_IMG_PT_MAT and 2-byte R16F
+//              history length instead of re-fetching INPUTS/GUIDES/VIS and 16-byte RGBA32_UINT.
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0u;
+#define SPEC_WF_SURF ((LT2_SPEC_FLAGS & 1u) != 0u)
+
 #define PT_LIGHT_BEFORE LT2_IMAGE_OWN_VIS
 #define PT_SURFACE_BEFORE (LT2_IMAGE_OWN_VIS + 1)
 #define PT_LIGHT_NOW (LT2_IMAGE_OWN_VIS + 2)
 #define PT_SURFACE_NOW (LT2_IMAGE_OWN_VIS + 3)
+#define WF_IMG_DI_SURF_PREV (LT2_IMAGE_OWN_DIRECT + 2)
+#define WF_IMG_DI_SURF_CURR (LT2_IMAGE_OWN_DIRECT + 3)
+#define WF_IMG_PT_MAT (LT2_IMAGE_OWN_DIRECT + 4)
 #define WF_FLAG_PRE_TRANSP 524288u
 #define WF_IMG_PRE_TRANSP (LT2_IMAGE_OWN_STILL + 3)
 float wf_luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
@@ -28,10 +37,9 @@ float wf_luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 // The spatial filter reads either a 1-pixel border (10x10, 8-tap, converged tiles)
 // or a 2-pixel border (12x12, 20-tap, disoccluded/fresh tiles) around each 8x8 workgroup.
-// Compact LDS layout (~4.6 KB vs 10.4 KB) doubles wave occupancy on RDNA 3.5 / Ada:
-// normals stay octahedral-packed uint, diffuse/specular match RGBA16F bit-exactly as f16vec4,
-// and world rays are computed inline only for neighbors passing material/owner/normal checks.
-shared uvec4 tile_surface[144]; // material/coverage, owner, mesh and depth bits
+// In SPEC_WF_SURF mode, tile_surface stores WF_IMG_DI_SURF directly (face, depth, owner,
+// mat_tag/rough/bump16) so tile_normal_pk is dead-code-eliminated and border loads drop 5 -> 3.
+shared uvec4 tile_surface[144];
 shared uint tile_normal_pk[144];
 shared f16vec4 tile_diffuse[144], tile_specular[144];
 shared uint s_sg_any[4];
@@ -112,17 +120,32 @@ void load_tile_border(ivec2 first, bool wide)
         }
         int idx = by * stride + bx;
         ivec2 q = clamp(first + ivec2(bx, by), pass.rectangle.xy, pass.rectangle.zw - 1);
-        uvec4 w = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
-        if ((w.y & LT2_INPUT_PRESENT) == 0u)
+        if (SPEC_WF_SURF)
         {
-            tile_surface[idx] = uvec4(0xffffffffu, 0u, 0u, 0u);
-            continue;
+            uvec4 sf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
+            if (sf.y == 0u)
+            {
+                tile_surface[idx] = uvec4(0u);
+                continue;
+            }
+            tile_surface[idx] = sf;
+            tile_diffuse[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q));
+            tile_specular[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss));
         }
-        uvec4 g = lt2_fetch_uint(LT2_IMAGE_GUIDES, q);
-        tile_surface[idx] = uvec4(g.z & 0xff003fffu, w.w, lt2_fetch_uint(LT2_IMAGE_VIS, q).x, w.z);
-        tile_normal_pk[idx] = g.x;
-        tile_diffuse[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q));
-        tile_specular[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss));
+        else
+        {
+            uvec4 w = lt2_fetch_uint(LT2_IMAGE_INPUTS, q);
+            if ((w.y & LT2_INPUT_PRESENT) == 0u)
+            {
+                tile_surface[idx] = uvec4(0xffffffffu, 0u, 0u, 0u);
+                continue;
+            }
+            uvec4 g = lt2_fetch_uint(LT2_IMAGE_GUIDES, q);
+            tile_surface[idx] = uvec4(g.z & 0xff003fffu, w.w, lt2_fetch_uint(LT2_IMAGE_VIS, q).x, w.z);
+            tile_normal_pk[idx] = g.x;
+            tile_diffuse[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q));
+            tile_specular[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss));
+        }
     }
     barrier();
 }
@@ -137,9 +160,23 @@ void main()
             ivec2 q = ivec2(i, pass.size.y);
             imageStore(lt2_float_out[PT_LIGHT_NOW], q, lt2_fetch(LT2_IMAGE_FINAL, q));
         }
-    uvec4 words = valid ? lt2_fetch_uint(LT2_IMAGE_INPUTS, p) : uvec4(0u);
-    float depth = uintBitsToFloat(words.z);
-    bool present = valid && (words.y & LT2_INPUT_PRESENT) != 0u && depth > 0.0;
+    uvec4 surf = uvec4(0u);
+    uvec4 words = uvec4(0u);
+    float depth = 0.0;
+    bool present = false;
+    if (SPEC_WF_SURF)
+    {
+        surf = valid ? lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p) : uvec4(0u);
+        depth = uintBitsToFloat(surf.y);
+        present = valid && surf.y != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
+        words = uvec4(surf.x, present ? LT2_INPUT_PRESENT : 0u, surf.y, surf.z);
+    }
+    else
+    {
+        words = valid ? lt2_fetch_uint(LT2_IMAGE_INPUTS, p) : uvec4(0u);
+        depth = uintBitsToFloat(words.z);
+        present = valid && (words.y & LT2_INPUT_PRESENT) != 0u && depth > 0.0;
+    }
     bool fuse_compose = (own.seed.w & 32768u) != 0u;
     ivec2 gloss = ivec2(pass.size.x, 0);
 
@@ -148,7 +185,10 @@ void main()
     {
         if (!valid)
             return;
-        imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(0u, words.z, words.w, 0u));
+        if (SPEC_WF_SURF)
+            imageStore(lt2_float_out[PT_SURFACE_NOW], p, vec4(0.0));
+        else
+            imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(0u, words.z, words.w, 0u));
         if (fuse_compose)
             wf_compose_sky(p, (own.seed.w & 65536u) != 0u, (own.seed.w & 131072u) != 0u, false);
         else
@@ -163,8 +203,8 @@ void main()
 
     vec4 diffuse = vec4(0.0), specular = vec4(0.0);
     uvec4 guide = uvec4(0u);
-    uint mesh = 0u, material = 0u, identity = 0u;
-    vec3 normal = vec3(0.0), point = vec3(0.0);
+    uint mesh = 0u, material = 0u, identity = 0u, mat_tag = 0u;
+    vec3 normal = vec3(0.0), face = vec3(0.0), point = vec3(0.0);
     bool world = false, weapon = false, have_hist = false;
     uint hist_frames = 0u;
     ivec2 old = ivec2(0);
@@ -175,39 +215,73 @@ void main()
     {
         diffuse = lt2_fetch(LT2_IMAGE_FINAL, p);
         specular = lt2_fetch(LT2_IMAGE_FINAL, p + gloss);
-        guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, p);
-        mesh = lt2_fetch_uint(LT2_IMAGE_VIS, p).x;
-        // A 24-bit mesh/material fingerprint plus the history length. Keep the
-        // full owner word to distinguish instances sharing a mesh.
-        material = guide.z & 0x3fffu;
-        identity = ((mesh * 0x9e3779b1u) ^ material) & 0xffffffu;
-        normal = lt2_unfold(unpackSnorm2x16(guide.x));
         point = pass.camera[0].xyz + lt2_pixel_ray(p, words.w) * depth;
+        face = lt2_unfold(unpackSnorm2x16(words.x));
         world = words.w == 0u;
         // RR supplies a nonnegative hit distance here when its guide pass falls back to this resolve.
         weapon = lt2_first_person(words.w) && pt_change_valid(diffuse.a);
         roughness = clamp(specular.a, 0.0, 1.0);
         broad = smoothstep(0.02, 0.15, roughness);
-        int base_gloss = broad > 0.0 && (guide.z >> 24u) != 0u ? 20 : 8;
-        int base_count = world ? 20 : base_gloss;
-        if (own.seed.x != 0u && previous_pixel(p, point, words.w, guide.w, old))
+        if (SPEC_WF_SURF)
         {
-            uvec4 before = lt2_fetch_uint(PT_SURFACE_BEFORE, old);
-            // A first-person receiver and its camera translate together between draws.
-            float expected = weapon ? depth : length(point - pass.previous[0].xyz);
-            if ((before.w >> 24u) != 0u && (before.w & 0xffffffu) == identity && before.z == words.w &&
-                abs(uintBitsToFloat(before.y) - expected) < max(0.003, 0.012 * expected) &&
-                dot(normal, lt2_unfold(unpackSnorm2x16(before.x))) > 0.94)
+            uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
+            mat_tag = surf.w & 0x7Fu;
+            normal = lt2_unfold(unpackSnorm2x16(mat.x));
+            bool glossy_mat = ((mat.y & 0x3FFFFFFFu) != 0u) || ((mat.z & 0x3FFFFFFFu) != 0u);
+            int base_gloss = broad > 0.0 && glossy_mat ? 20 : 8;
+            int base_count = world ? 20 : base_gloss;
+            if (own.seed.x != 0u && previous_pixel(p, point, words.w, mat.w, old))
             {
-                have_hist = true;
-                hist_frames = before.w >> 24u;
+                // Check 2-byte R16F length first; skip 16-byte WF_IMG_DI_SURF_PREV on empty history.
+                float prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).r;
+                if (prev_len_f >= 0.5)
+                {
+                    uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, old);
+                    float expected = weapon ? depth : length(point - pass.previous[0].xyz);
+                    if (prev_surf.y != 0u && prev_surf.z == words.w && (prev_surf.w & 0x7Fu) == mat_tag &&
+                        abs(uintBitsToFloat(prev_surf.y) - expected) < max(0.003, 0.012 * expected) &&
+                        dot(face, lt2_unfold(unpackSnorm2x16(prev_surf.x))) > 0.94 &&
+                        dot(normal, lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy)) > 0.85)
+                    {
+                        have_hist = true;
+                        hist_frames = uint(round(prev_len_f));
+                    }
+                }
             }
+            bool converged = have_hist && hist_frames >= 6u;
+            count = converged ? 8 : base_count;
+            gloss_count = converged ? 8 : base_gloss;
         }
-        // Temporally converged pixels (>= 6 frames) need only the inner 3x3 (8-tap)
-        // spatial prefilter; fresh/disoccluded pixels keep the full 5x5 (20-tap) filter.
-        bool converged = have_hist && hist_frames >= 6u;
-        count = converged ? 8 : base_count;
-        gloss_count = converged ? 8 : base_gloss;
+        else
+        {
+            guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, p);
+            mesh = lt2_fetch_uint(LT2_IMAGE_VIS, p).x;
+            // A 24-bit mesh/material fingerprint plus the history length. Keep the
+            // full owner word to distinguish instances sharing a mesh.
+            material = guide.z & 0x3fffu;
+            identity = ((mesh * 0x9e3779b1u) ^ material) & 0xffffffu;
+            normal = lt2_unfold(unpackSnorm2x16(guide.x));
+            int base_gloss = broad > 0.0 && (guide.z >> 24u) != 0u ? 20 : 8;
+            int base_count = world ? 20 : base_gloss;
+            if (own.seed.x != 0u && previous_pixel(p, point, words.w, guide.w, old))
+            {
+                uvec4 before = lt2_fetch_uint(PT_SURFACE_BEFORE, old);
+                // A first-person receiver and its camera translate together between draws.
+                float expected = weapon ? depth : length(point - pass.previous[0].xyz);
+                if ((before.w >> 24u) != 0u && (before.w & 0xffffffu) == identity && before.z == words.w &&
+                    abs(uintBitsToFloat(before.y) - expected) < max(0.003, 0.012 * expected) &&
+                    dot(normal, lt2_unfold(unpackSnorm2x16(before.x))) > 0.94)
+                {
+                    have_hist = true;
+                    hist_frames = before.w >> 24u;
+                }
+            }
+            // Temporally converged pixels (>= 6 frames) need only the inner 3x3 (8-tap)
+            // spatial prefilter; fresh/disoccluded pixels keep the full 5x5 (20-tap) filter.
+            bool converged = have_hist && hist_frames >= 6u;
+            count = converged ? 8 : base_count;
+            gloss_count = converged ? 8 : base_gloss;
+        }
     }
 
     bool tile_wide = wg_any(count > 8);
@@ -217,13 +291,18 @@ void main()
     int c_ti = (int(gl_LocalInvocationID.y) + pad) * stride + (int(gl_LocalInvocationID.x) + pad);
     if (present)
     {
-        tile_surface[c_ti] = uvec4(guide.z & 0xff003fffu, words.w, mesh, words.z);
-        tile_normal_pk[c_ti] = guide.x;
+        if (SPEC_WF_SURF)
+            tile_surface[c_ti] = surf;
+        else
+        {
+            tile_surface[c_ti] = uvec4(guide.z & 0xff003fffu, words.w, mesh, words.z);
+            tile_normal_pk[c_ti] = guide.x;
+        }
         tile_diffuse[c_ti] = f16vec4(diffuse);
         tile_specular[c_ti] = f16vec4(specular);
     }
     else
-        tile_surface[c_ti] = uvec4(0xffffffffu, 0u, 0u, 0u);
+        tile_surface[c_ti] = SPEC_WF_SURF ? uvec4(0u) : uvec4(0xffffffffu, 0u, 0u, 0u);
     load_tile_border(first, tile_wide);
     if (!valid)
         return;
@@ -234,7 +313,6 @@ void main()
         length_frames = 1u;
         vec2 transient = weapon ? pt_change_unpack(diffuse.a) : vec2(0.0);
         vec2 transient_sum = transient;
-        vec3 face = lt2_unfold(unpackSnorm2x16(words.x));
         float plane = dot(face, point - pass.camera[0].xyz);
         vec3 low_d = diffuse.rgb, high_d = diffuse.rgb, low_s = specular.rgb, high_s = specular.rgb;
         vec3 sum_d = diffuse.rgb, sum_s = specular.rgb;
@@ -260,10 +338,22 @@ void main()
             ivec2 local = q - first;
             int ti = local.y * stride + local.x;
             uvec4 surface = tile_surface[ti];
-            if (surface.x == 0xffffffffu || (surface.x & 0x3fffu) != material || surface.y != words.w ||
-                surface.z != mesh || dot(normal, lt2_unfold(unpackSnorm2x16(tile_normal_pk[ti]))) < 0.94)
-                continue;
-            float near_depth = uintBitsToFloat(surface.w);
+            float near_depth;
+            if (SPEC_WF_SURF)
+            {
+                if (surface.y == 0u || surface.z != words.w || (surface.w & 0x7Fu) != mat_tag ||
+                    dot(face, lt2_unfold(unpackSnorm2x16(surface.x))) < 0.94 ||
+                    dot(normal, lt2_unfold(unpackSnorm4x8(surface.w >> 16u).xy)) < 0.88)
+                    continue;
+                near_depth = uintBitsToFloat(surface.y);
+            }
+            else
+            {
+                if (surface.x == 0xffffffffu || (surface.x & 0x3fffu) != material || surface.y != words.w ||
+                    surface.z != mesh || dot(normal, lt2_unfold(unpackSnorm2x16(tile_normal_pk[ti]))) < 0.94)
+                    continue;
+                near_depth = uintBitsToFloat(surface.w);
+            }
             bool same_depth = abs(near_depth - depth) <= 0.008 * depth;
             float w = i < 4 ? 0.75 : i < 8 ? 0.5 : 0.30;
             // A floor viewed obliquely can span very different ray lengths.
@@ -287,10 +377,18 @@ void main()
             if (i >= gloss_count || !same_depth)
                 continue;
             vec4 s = vec4(tile_specular[ti]);
-            uint mask = guide.z >> 24u, other_mask = surface.x >> 24u;
-            if ((mask == 0u) != (other_mask == 0u) || abs(int(mask) - int(other_mask)) >= 12 ||
-                abs(roughness - s.a) > 12.0 / 255.0)
-                continue;
+            if (SPEC_WF_SURF)
+            {
+                if (abs(roughness - s.a) > 12.0 / 255.0)
+                    continue;
+            }
+            else
+            {
+                uint mask = guide.z >> 24u, other_mask = surface.x >> 24u;
+                if ((mask == 0u) != (other_mask == 0u) || abs(int(mask) - int(other_mask)) >= 12 ||
+                    abs(roughness - s.a) > 12.0 / 255.0)
+                    continue;
+            }
             float y = dot(s.rgb, vec3(0.2126, 0.7152, 0.0722));
             if (y > peak_y)
             {
@@ -366,7 +464,10 @@ void main()
             specular.rgb = mix(clamp(s, low_s - pad_s, high_s + pad_s), specular.rgb, specular_weight);
         }
     }
-    imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(guide.x, words.z, words.w, identity | (length_frames << 24u)));
+    if (SPEC_WF_SURF)
+        imageStore(lt2_float_out[PT_SURFACE_NOW], p, vec4(float(length_frames), 0.0, 0.0, 0.0));
+    else
+        imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(guide.x, words.z, words.w, identity | (length_frames << 24u)));
     if (present || !fuse_compose)
     {
         if (!present)

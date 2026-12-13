@@ -3235,7 +3235,8 @@ void xgpu_vulkan_lt2_prepare(void)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_native_scatter.comp");
 			}
 		}
-		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@1");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@0");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_mean.comp");
 		if (pt.rr)
 		{
@@ -5208,7 +5209,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				int resolve_composed = 0;
 
 				resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final, resolve_compose, pt.compose_clear,
-					lt2.light_read.reads[7] != NULL, pass->corners, &resolve_composed);
+					lt2.light_read.reads[7] != NULL, pass->corners, pt.wf_ran_this_frame, &resolve_composed);
 				if (resolve_composed)
 					pt.composed_in_lt2 = 1;
 			}

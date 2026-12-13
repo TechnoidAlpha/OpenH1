@@ -619,6 +619,8 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     indirect_fill = vec3(0.0);
     const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
     const uint GRID_BUF = LT2_BUFFER_OWN_MOVERS + 0;
+    const uint REGIR_BUF = LT2_BUFFER_OWN_VIS;
+    const uint REGIR_MAGIC = 0x52454731u;
     const uint LAMPS_AT = 196u;
     const uint VOSE_FLAG = 0x80000000u;
     const uint C0_BASE_LEGACY = 16u + 64u * 64u * 32u * 32u;
@@ -626,6 +628,114 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     uint count = lt2_buffers[LAMPS_BUF].words[0u];
     if (count == 0u || count > 65535u)
         return vec3(0.0);
+
+    // O(1) 2-cascade World-Space ReGIR fast path (1 MiB L2-resident grid built by
+    // lt2_pt_regir_build.comp): replaces scattered per-triangle near lists AND lights
+    // reflected dynamic/scenery models that have no triangle list.
+    if (lt2_buffers[REGIR_BUF].words[3u] == REGIR_MAGIC && lt2_buffers[REGIR_BUF].words[7u] == count)
+    {
+        vec3 p_safe = p + face * 0.20;
+        uint regir_base = 0u;
+        bool in_regir = false;
+        vec3 c0_origin = uintBitsToFloat(uvec3(
+            lt2_buffers[REGIR_BUF].words[0u],
+            lt2_buffers[REGIR_BUF].words[1u],
+            lt2_buffers[REGIR_BUF].words[2u]));
+        vec3 f0 = (p_safe - c0_origin) * (1.0 / 3.0);
+        if (all(greaterThanEqual(f0, vec3(0.0))) && all(lessThan(f0, vec3(16.0, 16.0, 8.0))))
+        {
+            uvec3 c = uvec3(clamp(f0, vec3(0.0), vec3(15.999, 15.999, 7.999)));
+            uint cid = c.x | (c.y << 4u) | (c.z << 8u);
+            regir_base = 16u + cid * 64u;
+            in_regir = true;
+        }
+        else
+        {
+            vec3 c1_origin = uintBitsToFloat(uvec3(
+                lt2_buffers[REGIR_BUF].words[4u],
+                lt2_buffers[REGIR_BUF].words[5u],
+                lt2_buffers[REGIR_BUF].words[6u]));
+            vec3 f1 = (p_safe - c1_origin) * (1.0 / 12.0);
+            if (all(greaterThanEqual(f1, vec3(0.0))) && all(lessThan(f1, vec3(16.0, 16.0, 8.0))))
+            {
+                uvec3 c = uvec3(clamp(f1, vec3(0.0), vec3(15.999, 15.999, 7.999)));
+                uint cid = 2048u + (c.x | (c.y << 4u) | (c.z << 8u));
+                regir_base = 16u + cid * 64u;
+                in_regir = true;
+            }
+        }
+        if (in_regir)
+        {
+#ifdef LT2_REFLECT_WATER_FAST
+            const uint REGIR_TAPS = 4u;
+            const uint REGIR_STEP = 8u;
+#else
+            const uint REGIR_TAPS = 6u;
+            const uint REGIR_STEP = 5u;
+#endif
+            vec3 origin = p + face * lt2_ray_lift(wide);
+            vec3 top0_e = vec3(0.0), top0_y = vec3(0.0);
+            vec3 top1_e = vec3(0.0);
+            float top0_lum = 0.0, top1_lum = 0.0;
+            vec3 rest_e = vec3(0.0);
+            uint seen_k[6] = uint[6](0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+            uint seen_n = 0u;
+            for (uint m = 0u; m < REGIR_TAPS; ++m)
+            {
+                uint rslot = (m * REGIR_STEP) & 31u;
+                uint k = lt2_buffers[REGIR_BUF].words[regir_base + rslot * 2u];
+                if (k >= count)
+                    continue;
+                bool dup = false;
+                for (uint j = 0u; j < seen_n; ++j)
+                    if (seen_k[j] == k) { dup = true; break; }
+                if (dup)
+                    continue;
+                seen_k[seen_n++] = k;
+                vec3 y;
+                vec3 lamp_e = lt2_pt_reflect_lamp_e(k, p, face, shaded, y);
+                float lum = lt2_luminance(lamp_e);
+                if (lum > 1.0e-4)
+                {
+                    indirect_fill += lamp_e;
+                    if (lum > top0_lum)
+                    {
+                        if (top1_lum > 0.0)
+                            rest_e += top1_e;
+                        top1_e = top0_e;
+                        top1_lum = top0_lum;
+                        top0_e = lamp_e;
+                        top0_y = y;
+                        top0_lum = lum;
+                    }
+                    else if (lum > top1_lum)
+                    {
+                        if (top1_lum > 0.0)
+                            rest_e += top1_e;
+                        top1_e = lamp_e;
+                        top1_lum = lum;
+                    }
+                    else
+                        rest_e += lamp_e;
+                }
+            }
+            vec3 e = rest_e;
+#ifdef LT2_REFLECT_WATER_FAST
+            e += top0_e + top1_e * 0.72;
+#else
+            if (top0_lum > 0.0)
+            {
+                vec3 to = top0_y - origin;
+                float d = length(to);
+                if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
+                    e += top0_e;
+            }
+            if (top1_lum > 0.0)
+                e += top1_e * 0.72;
+#endif
+            return e;
+        }
+    }
     bool from_grid = false;
     bool is_vose = false;
     uint near_at = 0u, near_len = 0u;
@@ -1225,8 +1335,8 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
         }
 #ifdef LT2_REFLECT_WATER_FAST
-        // On rippled ocean reflections beyond 3 wu, a warm SHaRC voxel already holds both static
-        // lamp direct light and multi-bounce GI, skipping the per-triangle lamp loop entirely.
+        // On rippled ocean reflections beyond 3 wu, a warm SHaRC voxel already holds static
+        // lamp direct light, sun, and multi-bounce GI, skipping the lamp loop and sun ray.
         if (sharc_gi_ok && c.t >= 3.0)
         {
             vec3 cached_rad;
@@ -1236,6 +1346,7 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 vec3 safe_albedo = max(albedo, vec3(0.18));
                 gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(4.0));
                 had_gi = true;
+                baked = true;
             }
         }
         if (!had_gi)
@@ -1255,17 +1366,35 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
             }
         }
 #else
-        lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
-        if (sharc_gi_ok)
+        // On smooth glass reflections beyond 2.5 wu, keep the razor-sharp full-res albedo and
+        // emission from material_environment() while pulling shadow-tested direct + multi-bounce
+        // irradiance directly from warm SHaRC voxels (skipping lamp scan, lamp shadow ray, sun
+        // shadow ray, and 2nd-bounce GI).
+        if (sharc_gi_ok && c.t >= 2.5)
         {
             vec3 cached_rad;
-            if (sharc_query(p, n, pass.camera[0].xyz, cached_rad) ||
-                sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
+            if (sharc_query_min(p, n, pass.camera[0].xyz, 4u, cached_rad))
             {
-                vec3 indirect_rad = max(cached_rad - albedo * lamp_e, vec3(0.0));
                 vec3 safe_albedo = max(albedo, vec3(0.18));
-                gi_e = min(indirect_rad / safe_albedo, vec3(4.0));
+                gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(6.0));
                 had_gi = true;
+                baked = true;
+            }
+        }
+        if (!had_gi)
+        {
+            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
+            if (sharc_gi_ok)
+            {
+                vec3 cached_rad;
+                if (sharc_query(p, n, pass.camera[0].xyz, cached_rad) ||
+                    sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
+                {
+                    vec3 indirect_rad = max(cached_rad - albedo * lamp_e, vec3(0.0));
+                    vec3 safe_albedo = max(albedo, vec3(0.18));
+                    gi_e = min(indirect_rad / safe_albedo, vec3(4.0));
+                    had_gi = true;
+                }
             }
         }
 #endif
