@@ -2760,29 +2760,35 @@ void wf_direct_suns(PtVertex v, vec3 origin, bool primary, inout uint h, inout v
         vec3 l = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
         float nl = dot(v.n, l);
         float fl = dot(v.face, l);
-        if (nl > 0.0 && fl > 0.0)
+        bool front_sun = nl > 0.0 && fl > 0.0;
+        bool back_sun = !front_sun && v.foliage && nl < 0.0 && fl < 0.0;
+        if (front_sun || back_sun)
         {
-            vec3 e = sun.colour.rgb * nl * wf_visible(sun_origin, l, lt2_sun_reach(sun), v.cone);
-            diffuse += e * pt_diffuse_share(v, l);
-            PtVertex vs = v;
-            if (!primary)
-                vs.roughness = max(v.roughness, 0.25);
-            vec3 sun_spec = e * pt_specular(vs, l);
-            if (!primary)
+            vec3 s_orig = front_sun ? sun_origin : (v.p - v.face * wf_lift(v.p));
+            vec3 sun_through = wf_visible(s_orig, l, lt2_sun_reach(sun), v.cone);
+            if (front_sun)
             {
-                float ss_lum = wf_luminance(sun_spec);
-                if (ss_lum > 4.0)
-                    sun_spec *= 4.0 / ss_lum;
+                vec3 e = sun.colour.rgb * nl * sun_through;
+                diffuse += e * pt_diffuse_share(v, l);
+                PtVertex vs = v;
+                if (!primary)
+                    vs.roughness = max(v.roughness, 0.25);
+                vec3 sun_spec = e * pt_specular(vs, l);
+                if (!primary)
+                {
+                    float ss_lum = wf_luminance(sun_spec);
+                    if (ss_lum > 4.0)
+                        sun_spec *= 4.0 / ss_lum;
+                }
+                specular += sun_spec;
             }
-            specular += sun_spec;
-        }
-        else if (v.foliage && nl < 0.0 && fl < 0.0)
-        {
-            // Thin-walled foliage subsurface transmission (Halo shader_model translucency = 0.35):
-            // sunlight striking the back of a leaf blade transmits softly through to the front.
-            vec3 back_origin = v.p - v.face * wf_lift(v.p);
-            vec3 e = sun.colour.rgb * (-nl * 0.35) * wf_visible(back_origin, l, lt2_sun_reach(sun), v.cone);
-            diffuse += e * pt_diffuse_share(v, -l);
+            else
+            {
+                // Thin-walled foliage subsurface transmission (Halo shader_model translucency = 0.35):
+                // sunlight striking the back of a leaf blade transmits softly through to the front.
+                vec3 e = sun.colour.rgb * (-nl * 0.35) * sun_through;
+                diffuse += e * pt_diffuse_share(v, -l);
+            }
         }
     }
 }
@@ -3002,7 +3008,16 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
             wf_eval_changing_light(v, origin, dyn_row, dyn_W, true, true, h, diffuse, specular, weapon_light);
         return;
     }
-    wf_direct_suns(v, origin, false, h, diffuse, specular);
+#ifndef WF_SECONDARY_HAS_SUN
+#define WF_SECONDARY_HAS_SUN true
+#endif
+#ifndef WF_SECONDARY_HAS_CHANGING
+#define WF_SECONDARY_HAS_CHANGING true
+#endif
+    if (WF_SECONDARY_HAS_SUN)
+        wf_direct_suns(v, origin, false, h, diffuse, specular);
+    if (!WF_SECONDARY_HAS_CHANGING)
+        return;
     uvec3 range_ex = lt2_lights_at_ex(v.p);
     uvec2 range = range_ex.xy;
     if (range.y == 0u)
@@ -3716,6 +3731,14 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     // rays saw the sky. Multi-bounce closest-hit rays still evaluate sky if one escapes through an opening.
     bool want_sky = lt2_sky_tag_count() > 0u &&
         (lt2_buffers[WF_BUF_COUNTS].words[12] != 0u || (own.seed.w & WF_FLAG_PLAYABLE) == 0u);
+    float dyn_sky_rr = 1.0;
+    if (want_sky && !sharc_eligible && !specular_path && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && hit_t > 1.5)
+    {
+        if ((wf_next(h) & 1u) != 0u)
+            want_sky = false;
+        else
+            dyn_sky_rr = 2.0;
+    }
 #ifdef WF_USE_SHARC
     // Unbiased Russian roulette on multi-bounce SHaRC continuation rays: dark metallic surfaces
     // (low diffuse albedo) skip most bounce-2 closest-hit BVH traversals while SHaRC averages the
@@ -3840,9 +3863,9 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                         vec3 through = nearest_glass <= LT2_BAKE_REACH ?
                             wf_transmission(origin, b_ray, LT2_BAKE_REACH, b_cone) : vec3(1.0);
 #ifdef WF_HAVE_FP16
-                        vec3 sky_add = vec3(b_w_h) * miss_sky * through;
+                        vec3 sky_add = vec3(b_w_h) * miss_sky * through * dyn_sky_rr;
 #else
-                        vec3 sky_add = b_w * miss_sky * through;
+                        vec3 sky_add = b_w * miss_sky * through * dyn_sky_rr;
 #endif
                         if (need_glossy_b2_ray)
                         {

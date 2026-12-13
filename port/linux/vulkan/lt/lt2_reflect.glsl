@@ -1227,10 +1227,11 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
             }
         }
 #else
-        if (sharc_gi_ok && c.t >= 2.5)
+        if (sharc_gi_ok && c.t >= 1.5)
         {
             vec3 cached_rad;
-            if (sharc_query_min(p, n, pass.camera[0].xyz, 4u, cached_rad))
+            if (sharc_query_min(p, n, pass.camera[0].xyz, 2u, cached_rad) ||
+                (c.t >= 3.0 && sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad)))
             {
                 vec3 safe_albedo = max(albedo, vec3(0.18));
                 gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(6.0));
@@ -1266,7 +1267,7 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
             else
                 gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
 #else
-            if (c.t >= 6.0)
+            if (c.t >= 4.0)
             {
                 gi_e = min(lamp_fill * 0.14, vec3(0.32)) + (suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0));
                 had_gi = true;

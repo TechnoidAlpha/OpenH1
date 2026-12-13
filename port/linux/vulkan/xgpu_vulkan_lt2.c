@@ -107,6 +107,7 @@ static struct
 	struct
 	{
 		const char *source;
+		char source_storage[96];
 		VkShaderModule module;
 		VkPipeline pipeline;
 		/* (the module its pipeline was last made from, and the stamp its
@@ -1084,7 +1085,8 @@ static int lt2_kernel_index(const char *kernel, int make)
 	{
 		if (!make)
 			return -1;
-		lt2.kernels[k].source = kernel;
+		snprintf(lt2.kernels[k].source_storage, sizeof(lt2.kernels[k].source_storage), "%s", kernel);
+		lt2.kernels[k].source = lt2.kernels[k].source_storage;
 	}
 	/* (one the preparation's threads are making: none until they are done,
 	never made again here meanwhile: lt2_prepare_batch) */
@@ -1571,7 +1573,10 @@ void xgpu_vulkan_lt2_kernel_prepare(const char *kernel)
 	if (k == LT2_KERNELS_MOST)
 		return;
 	if (!lt2.kernels[k].source)
-		lt2.kernels[k].source = kernel;
+	{
+		snprintf(lt2.kernels[k].source_storage, sizeof(lt2.kernels[k].source_storage), "%s", kernel);
+		lt2.kernels[k].source = lt2.kernels[k].source_storage;
+	}
 	if (lt2.kernels[k].pipeline)
 		return;
 	{
@@ -3227,8 +3232,14 @@ void xgpu_vulkan_lt2_prepare(void)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_sort_scatter.comp");
 			}
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_trace.comp");
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp");
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@0");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@1");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@2");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@3");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp@0");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp@1");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp@2");
+			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp@3");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_combine.comp");
 			if (pt.fused_resolve_on)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_compose_rr.comp");
@@ -3236,10 +3247,7 @@ void xgpu_vulkan_lt2_prepare(void)
 			{
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_reuse.comp");
 				if (pt.fused_resolve_on)
-				{
 					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_resolve_rr.comp");
-					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_vis_fixup.comp");
-				}
 			}
 			if (pt.sharc_on)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_sharc_resolve.comp");
@@ -4473,14 +4481,31 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_trace.comp", slot_counts, 0, &wf, sizeof(wf),
 					writes_trace, trace_wc))
 					return 0;
-				if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_shade_bsp.comp", slot_counts, 16, &wf, sizeof(wf),
-					writes_shade_bsp, bsp_wc))
-					return 0;
-				/* BSP and model hits have strictly disjoint ray_idx / pixel writes (and atomic SHaRC):
-				 * overlap shade_model concurrently with shade_bsp with zero barrier between them. */
-				if (!xgpu_vulkan_lt2_dispatch_indirect_nobarrier(frame, "lt2_pt_wf_shade_model.comp", slot_counts, 32,
-					&wf, sizeof(wf), writes_shade_model, model_wc))
-					return 0;
+				{
+					static const char *const shade_bsp_variants[4] = {
+						"lt2_pt_wf_shade_bsp.comp@0",
+						"lt2_pt_wf_shade_bsp.comp@1",
+						"lt2_pt_wf_shade_bsp.comp@2",
+						"lt2_pt_wf_shade_bsp.comp@3",
+					};
+					static const char *const shade_model_variants[4] = {
+						"lt2_pt_wf_shade_model.comp@0",
+						"lt2_pt_wf_shade_model.comp@1",
+						"lt2_pt_wf_shade_model.comp@2",
+						"lt2_pt_wf_shade_model.comp@3",
+					};
+					uint32_t sec_spec = ((xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled()) ? 1u : 0u) |
+						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 2u : 0u);
+
+					if (!xgpu_vulkan_lt2_dispatch_indirect(frame, shade_bsp_variants[sec_spec], slot_counts, 16, &wf, sizeof(wf),
+						writes_shade_bsp, bsp_wc))
+						return 0;
+					/* BSP and model hits have strictly disjoint ray_idx / pixel writes (and atomic SHaRC):
+					 * overlap shade_model concurrently with shade_bsp with zero barrier between them. */
+					if (!xgpu_vulkan_lt2_dispatch_indirect_nobarrier(frame, shade_model_variants[sec_spec], slot_counts, 32,
+						&wf, sizeof(wf), writes_shade_model, model_wc))
+						return 0;
+				}
 			}
 			if (!use_fused_resolve && !xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_combine.comp", combine_groups, &wf,
 				sizeof(wf), writes_combine, combine_wc))

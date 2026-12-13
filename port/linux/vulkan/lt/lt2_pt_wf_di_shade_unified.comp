@@ -62,7 +62,7 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
     if (cell.y == 0u)
         return false;
     bool transient = false;
-    uint eval_rows[4];
+    uvec4 eval_rows = uvec4(0xffffffffu);
     uint eval_n = 0u;
     uint ris_slot = 4u;
     uint fl_slot = 4u;
@@ -75,7 +75,12 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
         {
             uint row = lt2_light_row(cell.x + i);
             if (row != flashlight)
-                eval_rows[eval_n++] = row;
+            {
+                if (eval_n == 0u) eval_rows.x = row;
+                else if (eval_n == 1u) eval_rows.y = row;
+                else eval_rows.z = row;
+                eval_n++;
+            }
         }
     }
     else
@@ -133,23 +138,32 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
             det_t = 0.0;
         }
         if (det_t > 0.0 && det_row != 0xffffffffu)
-            eval_rows[eval_n++] = det_row;
+        {
+            eval_rows.x = det_row;
+            eval_n = 1u;
+        }
         if (ris_target > 0.0 && ris_total > 0.0 && ris_row != 0xffffffffu)
         {
             ris_slot = eval_n;
-            eval_rows[eval_n++] = ris_row;
+            if (eval_n == 0u) eval_rows.x = ris_row;
+            else eval_rows.y = ris_row;
+            eval_n++;
         }
     }
     if (flashlight != 0xffffffffu)
     {
         fl_slot = eval_n;
-        eval_rows[eval_n++] = flashlight;
+        if (eval_n == 0u) eval_rows.x = flashlight;
+        else if (eval_n == 1u) eval_rows.y = flashlight;
+        else if (eval_n == 2u) eval_rows.z = flashlight;
+        else eval_rows.w = flashlight;
+        eval_n++;
     }
 
     vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);
     for (uint k = 0u; k < eval_n; ++k)
     {
-        uint row = eval_rows[k];
+        uint row = (k == 0u) ? eval_rows.x : ((k == 1u) ? eval_rows.y : ((k == 2u) ? eval_rows.z : eval_rows.w));
         bool is_fl = (k == fl_slot);
         bool is_ris = (k == ris_slot);
         WfUnifiedEval light;
@@ -300,8 +314,6 @@ void main()
 #endif
                 float W_final = 0.0;
                 bool own_verified_clear = false;
-                bool have_chosen_ev = false;
-                WfUnifiedEval chosen_ev;
 
                 if (has_any_di)
                 {
@@ -404,11 +416,20 @@ void main()
                                         if (cls_n == WF_DI_CLASS_STATIC && Wn > 0.0)
                                         {
                                             vec2 u_n = unpackUnorm2x16(rn.y);
-                                            WfUnifiedEval ev_0_of_i;
-                                            if (wf_eval_persistent(v, cls_n, idx_n, count, u_n, ev_0_of_i))
+                                            float t_0_of_i = 0.0;
+                                            float b_0_of_i = 0.0;
+                                            bool ok_0_of_i = false;
                                             {
-                                                float t_0_of_i = ev_0_of_i.target;
-                                                float b_0_of_i = ev_0_of_i.bound;
+                                                WfUnifiedEval ev_0_of_i;
+                                                if (wf_eval_persistent(v, cls_n, idx_n, count, u_n, ev_0_of_i))
+                                                {
+                                                    ok_0_of_i = true;
+                                                    t_0_of_i = ev_0_of_i.target;
+                                                    b_0_of_i = ev_0_of_i.bound;
+                                                }
+                                            }
+                                            if (ok_0_of_i)
+                                            {
                                                 float ncap = min(4.0 * b_0_of_i, 16.0);
                                                 float Wn_clamped = min(Wn, ncap / max(t_0_of_i, 1.0e-6));
                                                 float p_i_self = wf_di_source_target(rn.w);
@@ -425,8 +446,6 @@ void main()
                                                         chosen_u_pack = rn.y;
                                                         chosen_target = t_0_of_i;
                                                         chosen_src = 1;
-                                                        chosen_ev = ev_0_of_i;
-                                                        have_chosen_ev = true;
 #ifdef WF_PROBE
                                                         di_source = q;
 #endif
@@ -448,7 +467,6 @@ void main()
                                                     chosen_u_pack = u0_pack;
                                                     chosen_target = target0;
                                                     chosen_src = 0;
-                                                    have_chosen_ev = false;
                                                 }
                                             }
                                         }
@@ -629,7 +647,8 @@ void main()
                 // At most 1 shadow ray (skipped completely when chosen_src == 0 && own_verified_clear).
                 if (chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE && W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
                 {
-                    if (have_chosen_ev || wf_eval_persistent(v, chosen_cls, chosen_idx, count,
+                    WfUnifiedEval chosen_ev;
+                    if (wf_eval_persistent(v, chosen_cls, chosen_idx, count,
                             unpackUnorm2x16(chosen_u_pack), chosen_ev))
                     {
                         // A comparison override can retrace every shadow ray to audit

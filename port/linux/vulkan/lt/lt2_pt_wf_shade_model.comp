@@ -22,6 +22,9 @@
 #define WF_USE_SHARC
 #define WF_NEED_SECONDARY_SHADE
 #define WF_SECONDARY_FAST_LAMP
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define WF_SECONDARY_HAS_SUN      ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define WF_SECONDARY_HAS_CHANGING ((LT2_SPEC_FLAGS & 2u) != 0u)
 #include "lt2_pt_wf_common.glsl"
 
 vec3 unfold(vec2 e)
