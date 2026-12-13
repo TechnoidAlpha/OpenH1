@@ -16190,7 +16190,9 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		!getenv("HALO_VULKAN_NO_MICROMAPS");
 	VkPhysicalDeviceOpacityMicromapFeaturesEXT available_micromaps, micromap_features;
 #ifdef VK_KHR_ray_tracing_position_fetch
-	int position_fetch = ray_queries &&
+	/* RADV's ALLOW_DATA_ACCESS_BIT_KHR expands BLAS leaf memory footprint (+0.06 ms on RDNA 3.5);
+	 * enable on non-RADV (NVIDIA Ada hardware-compressed triangle fetch) where it wins. */
+	int position_fetch = ray_queries && driver != VK_DRIVER_ID_MESA_RADV &&
 		device_has_extension(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME) &&
 		!getenv("HALO_VULKAN_NO_POSITION_FETCH");
 	VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR available_pos_fetch, pos_fetch_features;

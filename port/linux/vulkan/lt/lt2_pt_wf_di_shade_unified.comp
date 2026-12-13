@@ -598,9 +598,13 @@ void main()
                 vec3 diffuse = vec3(0.0), specular = vec3(0.0);
                 vec2 weapon_light = vec2(0.0);
 
-                // Unified single-RT-loop direct lighting visibility: ReSTIR DI persistent +
-                // deterministic Sun + Changing/Flashlight ALL execute through ONE single lexical
-                // wf_path_visible() loop (collapsing 4 inlined rayQueryEXT traversals down to 1).
+                vec2 changing_luma = vec2(0.0);
+                float changing_sum = 0.0;
+                uvec2 chg_range = uvec2(0u);
+#ifdef LT_RQ_PROCEED_FIRST
+                // AMD RDNA (RADV): unified single lexical rayQueryEXT traversal loop across
+                // ReSTIR DI persistent + Sun + Changing/Flashlight preserves Wave32 VGPR occupancy
+                // (-0.51 to -0.62 ms on b40, -0.17 ms on c40_hall, -0.13 ms on ratrace).
                 bool need_di_eval = chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE &&
                     W_final > 0.0 && !isinf(W_final) && !isnan(W_final);
 
@@ -624,9 +628,6 @@ void main()
                     }
                 }
 
-                vec2 changing_luma = vec2(0.0);
-                float changing_sum = 0.0;
-                uvec2 chg_range = uvec2(0u);
                 uint my_flashlight = 0xffffffffu;
                 uvec4 eval_rows = uvec4(0xffffffffu);
                 uint eval_n = 0u, ris_slot = 4u, fl_slot = 4u;
@@ -755,29 +756,11 @@ void main()
 
                     if (do_trace)
                     {
-#ifdef LT_RQ_PROCEED_FIRST
-                        // AMD RDNA (RADV): keep one single lexical rayQueryEXT traversal loop
-                        // to preserve Wave32 VGPR occupancy (-0.62 ms on b40, -0.17 ms on c40).
                         uint saved_mask = wf_ray_mask;
                         if (vis_fp_self)
                             wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
                         through = wf_path_visible(vis_orig, vis_dir, vis_tmax, v.cone, vis_skip, vis_emit);
                         wf_ray_mask = saved_mask;
-#else
-                        // NVIDIA Ada / non-RADV: Persistent DI + Sun use single-pass constant
-                        // gl_RayFlagsTerminateOnFirstHitEXT (wf_visible), while Changing lights
-                        // use wf_path_visible() (2 loops total vs 4 before, keeping HW fast-path).
-                        if (slot_kind != 3u)
-                            through = wf_visible(vis_orig, vis_dir, vis_tmax, v.cone);
-                        else
-                        {
-                            uint saved_mask = wf_ray_mask;
-                            if (vis_fp_self)
-                                wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
-                            through = wf_path_visible(vis_orig, vis_dir, vis_tmax, v.cone, vis_skip, vis_emit);
-                            wf_ray_mask = saved_mask;
-                        }
-#endif
                     }
 
                     if (slot_kind == 1u)
@@ -861,6 +844,151 @@ void main()
                     changing_luma = vec2(wf_luminance(changing_d), wf_luminance(changing_s));
                     weapon_light += changing_luma;
                 }
+#else
+                // NVIDIA Ada / non-RADV: sequential non-overlapping phases keep register lifetimes
+                // disjoint for ptxas and preserve constant TerminateOnFirstHitEXT HW fast-paths.
+                if (chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE && W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
+                {
+                    WfUnifiedEval chosen_ev;
+                    if (wf_eval_persistent(v, chosen_cls, chosen_idx, count,
+                            unpackUnorm2x16(chosen_u_pack), chosen_ev))
+                    {
+#ifndef WF_DI_RETRACE
+#define WF_DI_RETRACE 0
+#endif
+                        vec3 through = (WF_DI_RETRACE == 0 && chosen_src == 0 && own_verified_clear)
+                            ? vec3(1.0)
+                            : wf_persistent_visible(v, origin, chosen_cls, chosen_ev);
+                        WF_RECORD(pixel, 3u, vec4(chosen_cls, chosen_idx, chosen_ev.target, W_final));
+                        WF_RECORD(pixel, 4u, vec4(chosen_src == 0 ? pixel : di_source, chosen_src, wf_luminance(through)));
+                        if (wf_luminance(through) > 0.0)
+                        {
+                            if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
+                            {
+                                float max_contrib = min(4.0 * chosen_ev.bound, 16.0);
+                                if (W_final * chosen_ev.target > max_contrib)
+                                    W_final = max_contrib / chosen_ev.target;
+                            }
+                            vec3 light_e = chosen_ev.e * W_final * through;
+                            bool back_foliage = (chosen_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
+                            vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -chosen_ev.l_dir : chosen_ev.l_dir);
+                            vec3 ls = vec3(0.0);
+                            if ((chosen_ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
+                            {
+                                ls = light_e * wf_unified_specular(v, chosen_ev.l_dir, chosen_cls,
+                                    (chosen_ev.flags & WF_UEV_FLAG_STILL_LAMP) != 0u, false);
+                            }
+                            diffuse += ld;
+                            specular += ls;
+                        }
+                    }
+                }
+
+                if (SPEC_HAS_SUN)
+                {
+                    int sun_count = lt2_sun_count();
+                    uint prev_vis = 272u + ((own.seed.x ^ 1u) & 1u) * 2u;
+                    bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
+                        pass.size.w == 0 && pass.history.x > 0.0 &&
+                        lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
+                        ((((swz_wg.x & 3u) + ((swz_wg.y & 1u) << 2u) + own.seed.x) & 7u) != 0u);
+                    if (sun_count > 0 && !indoor_cull_sun)
+                    {
+                        float cam_dist = length(pass.camera[0].xyz - v.p);
+                        vec3 sun_origin = lt2_first_person(v.owner)
+                            ? origin
+                            : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12)));
+                        for (int s = 0; s < sun_count; ++s)
+                        {
+                            Lt2Light sun = lt2_sun(s);
+                            vec3 sun_axis = normalize(sun.axis.xyz);
+                            vec3 l_raw = lt2_sun_direction(s, wf_sample_pair(pixel, 3u + uint(s)));
+                            float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
+                            float disk_w = smoothstep(0.02, 0.22, grazing_sun);
+                            vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
+                            float nl = dot(v.n, l_dir);
+                            float fl = dot(v.face, l_dir);
+                            bool front_sun = nl > 0.0 && fl > 0.0;
+                            bool back_sun = !front_sun && v.foliage && nl < 0.0 && fl < 0.0;
+                            if (front_sun || back_sun)
+                            {
+                                vec3 s_orig = front_sun ? sun_origin : (v.p - v.face * wf_lift(v.p));
+                                vec3 sun_through = wf_visible(s_orig, l_dir, lt2_sun_reach(sun), v.cone);
+                                if (wf_luminance(sun_through) > 0.0)
+                                {
+                                    saw_sun = true;
+                                    if (front_sun)
+                                    {
+                                        vec3 sun_e = sun.colour.rgb * nl * sun_through;
+                                        diffuse += sun_e * pt_diffuse_share(v, l_dir);
+                                        specular += sun_e * pt_specular(v, l_dir);
+                                    }
+                                    else
+                                        diffuse += sun.colour.rgb * (-nl * 0.35) * sun_through * pt_diffuse_share(v, -l_dir);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (SPEC_HAS_CHANGING)
+                {
+                    chg_range = lt2_lights_at(v.p);
+                    uint my_flashlight = lt2_changing_flashlight(chg_range);
+                    uvec4 eval_rows;
+                    uint eval_n, ris_slot, fl_slot;
+                    float ris_total;
+                    transient = wf_changing_select(v, pixel, chg_range, my_flashlight,
+                        eval_rows, eval_n, ris_slot, fl_slot, ris_total);
+                    vec3 changing_d = vec3(0.0), changing_s = vec3(0.0);
+                    vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);
+                    for (uint k = 0u; k < eval_n; ++k)
+                    {
+                        uint row = (k == 0u) ? eval_rows.x : ((k == 1u) ? eval_rows.y : ((k == 2u) ? eval_rows.z : eval_rows.w));
+                        bool is_fl = (k == fl_slot);
+                        bool is_ris = (k == ris_slot);
+                        WfUnifiedEval light;
+                        vec3 d, s;
+                        if (!wf_unified_eval_changing(v, row, is_fl ? 0xffffffffu : my_flashlight,
+                                wf_sample_pair(pixel, row + 256u), light, d, s))
+                            continue;
+                        vec3 through = wf_changing_visible(v, origin, light);
+                        if (is_fl)
+                        {
+                            fl_d = d * through;
+                            fl_s = s * through;
+                        }
+                        else if (is_ris)
+                        {
+                            changing_d += wf_di_resolve(d, light.target, ris_total, through);
+                            changing_s += wf_di_resolve(s, light.target, ris_total, through);
+                            changing_sum += ris_total;
+                        }
+                        else
+                        {
+                            changing_d += d * through;
+                            changing_s += s * through;
+                            changing_sum += light.target;
+                            transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
+                        }
+                    }
+                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && changing_sum > 0.0)
+                    {
+                        float d_lum = wf_luminance(changing_d);
+                        if (d_lum > 16.0)
+                            changing_d *= 16.0 / d_lum;
+                        float s_lum = wf_luminance(changing_s);
+                        if (s_lum > 16.0)
+                            changing_s *= 16.0 / s_lum;
+                    }
+                    changing_d += fl_d;
+                    changing_s += fl_s;
+                    diffuse += changing_d;
+                    specular += changing_s;
+                    changing_luma = vec2(wf_luminance(changing_d), wf_luminance(changing_s));
+                    weapon_light += changing_luma;
+                }
+#endif
 
                 if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
                 if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
