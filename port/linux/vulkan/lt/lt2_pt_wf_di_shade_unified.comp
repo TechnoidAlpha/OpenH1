@@ -684,37 +684,16 @@ void main()
                 if (SPEC_HAS_SUN)
                 {
                     int sun_count = lt2_sun_count();
-                    // Zero-VGPR 64-bit (8x8 coarse macro-grid) workgroup-uniform sun culling with
-                    // 3x3 macro-tile pan-proof dilation: when a macro-tile and all 8 surrounding
-                    // macro-tiles (~720x405 px region) saw zero direct sunlight on the previous
-                    // frame, 7 of 8 whole 8x8 workgroups skip sun RT with zero warp divergence,
-                    // while the 1-in-8 rotating workgroup probe wakes up 100% of pixels in 1 frame.
+                    // Zero-VGPR workgroup-uniform indoor sun culling: when the entire previous frame
+                    // had zero sunlit surface pixels (e.g. roofed indoor chambers with sky visible
+                    // through a window), 7 of 8 whole 8x8 workgroups skip sun RT with zero warp
+                    // divergence while the 1-in-8 rotating workgroup probe wakes up 100% of pixels
+                    // in 1 frame the instant any sunlight reaches a surface.
                     uint prev_vis = 272u + ((own.seed.x ^ 1u) & 1u) * 2u;
-                    uint wg_px = swz_wg.x * 8u;
-                    uint wg_py = swz_wg.y * 8u + uint(max(int(own.wf.x) - pass.rectangle.y, 0));
-                    uint rect_w = uint(max(pass.rectangle.z - pass.rectangle.x, 1));
-                    uint rect_h = uint(max(pass.rectangle.w - pass.rectangle.y, 1));
-                    uint mx = min((wg_px * 8u) / rect_w, 7u);
-                    uint my = min((wg_py * 8u) / rect_h, 7u);
-                    uint xmask = (1u << mx) | (mx > 0u ? (1u << (mx - 1u)) : 0u) | (mx < 7u ? (1u << (mx + 1u)) : 0u);
-                    uint sun_lo = lt2_buffers[WF_BUF_COUNTS].words[prev_vis];
-                    uint sun_hi = lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u];
-                    uint nbr_sun = 0u;
-                    for (int dy = -1; dy <= 1; ++dy)
-                    {
-                        int ny = int(my) + dy;
-                        if (ny >= 0 && ny < 8)
-                        {
-                            uint row_bits = ny < 4
-                                ? ((sun_lo >> (uint(ny) * 8u)) & 0xFFu)
-                                : ((sun_hi >> (uint(ny - 4) * 8u)) & 0xFFu);
-                            nbr_sun |= (row_bits & xmask);
-                        }
-                    }
                     bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
                         pass.size.w == 0 && pass.history.x > 0.0 &&
-                        nbr_sun == 0u &&
-                        ((((swz_wg.x & 3u) + (((wg_py >> 3u) & 1u) << 2u) + own.seed.x) & 7u) != 0u);
+                        lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
+                        ((((swz_wg.x & 3u) + ((swz_wg.y & 1u) << 2u) + own.seed.x) & 7u) != 0u);
                     if (sun_count > 0 && !indoor_cull_sun)
                     {
                         float cam_dist = length(pass.camera[0].xyz - v.p);
@@ -960,20 +939,16 @@ void main()
         }
     }
 
+    uint curr_vis = 272u + (own.seed.x & 1u) * 2u;
     if (any(notEqual(subgroupBallot(saw_sky), uvec4(0u))) && subgroupElect())
+    {
         lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
+        lt2_buffers[WF_BUF_COUNTS].words[curr_vis] = 1u;
+    }
     if (any(notEqual(subgroupBallot(saw_sun), uvec4(0u))) && subgroupElect())
     {
-        uint curr_vis = 272u + (own.seed.x & 1u) * 2u;
-        uint wg_px = swz_wg.x * 8u;
-        uint wg_py = swz_wg.y * 8u + uint(max(int(own.wf.x) - pass.rectangle.y, 0));
-        uint rect_w = uint(max(pass.rectangle.z - pass.rectangle.x, 1));
-        uint rect_h = uint(max(pass.rectangle.w - pass.rectangle.y, 1));
-        uint mx = min((wg_px * 8u) / rect_w, 7u);
-        uint my = min((wg_py * 8u) / rect_h, 7u);
-        uint mbit = my * 8u + mx;
         lt2_buffers[WF_BUF_COUNTS].words[13] = 1u;
-        atomicOr(lt2_buffers[WF_BUF_COUNTS].words[curr_vis + (mbit >> 5u)], 1u << (mbit & 31u));
+        lt2_buffers[WF_BUF_COUNTS].words[curr_vis + 1u] = 1u;
     }
 
     uint local_off = 0u;

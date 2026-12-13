@@ -4340,7 +4340,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 
 			if (!lt2_fill(frame, slot_counts, curr_vis_off, 8u, 0, NULL))
 				return 0;
-			if (!frame_history && !lt2_fill(frame, slot_counts, prev_vis_off, 8u, 0xFFFFFFFFu, NULL))
+			if (!frame_history && !lt2_fill(frame, slot_counts, prev_vis_off, 8u, 1u, NULL))
 				return 0;
 		}
 		for (y0 = (uint32_t)frame->rectangle[1]; y0 < (uint32_t)frame->rectangle[3]; y0 += stripe_h)
