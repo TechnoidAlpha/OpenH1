@@ -847,7 +847,6 @@ static struct
 {
 	struct xgpu_vulkan_image *atlas, *depth;
 	int capturing, said, deferred, early_z;
-	float saved_depth_range[2];
 	uint32_t category;
 	unsigned long frame, cleared_frame;
 	float basis[6][3][3];
@@ -4250,6 +4249,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 {
 	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
 	struct xgpu_vulkan_draw draw;
+	struct xgpu_vulkan_dynamic_state sky_dynamic;
 	struct xgpu_vulkan_texture effect_draw_textures[XGPU_VULKAN_TEXTURES];
 	struct xgpu_vulkan_range previous_range;
 	struct stream_pipeline *entry;
@@ -4688,6 +4688,13 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	draw.constants = previous_constants ? previous_range : stream.constants_range;
 	draw.uniforms = stream.uniforms_range;
 	draw.dynamic = &stream.dynamic;
+	if (sky.early_z && !sky.capturing)
+	{
+		sky_dynamic = stream.dynamic;
+		sky_dynamic.depth_range[0] = 1.0f;
+		sky_dynamic.depth_range[1] = 1.0f;
+		draw.dynamic = &sky_dynamic;
+	}
 	draw.dynamic_lights = stream.definition->pixel_program.dynamic_lights != 0 || entry->lt_light;
 	/* (the light grid's transparents: how many pipelines, said as they come
 	to the first few, checking: HALO_LT_GRID_LOG=1) */
@@ -5521,13 +5528,6 @@ static void sky_deferred_begin(void)
 	sky.deferred = 1;
 	sky.early_z = prepass.direct_depth && !stream.preparing && depth_img &&
 		xgpu_vulkan_image_description(depth_img)->format == XGPU_VULKAN_FORMAT_D24S8;
-	sky.saved_depth_range[0] = stream.dynamic.depth_range[0];
-	sky.saved_depth_range[1] = stream.dynamic.depth_range[1];
-	if (sky.early_z)
-	{
-		stream.dynamic.depth_range[0] = 1.0f;
-		stream.dynamic.depth_range[1] = 1.0f;
-	}
 	xgpu_vulkan_pass_owner(NULL);
 	targets_bind();
 }
@@ -5537,8 +5537,6 @@ static void sky_deferred_end(void)
 	if (!sky.deferred)
 		return;
 	coalesced_draw_flush();
-	stream.dynamic.depth_range[0] = sky.saved_depth_range[0];
-	stream.dynamic.depth_range[1] = sky.saved_depth_range[1];
 	sky.early_z = 0;
 	sky.deferred = 0;
 	if (prepass.active)
@@ -7557,8 +7555,6 @@ static void sky_capture(const struct draw_input *input)
 		}
 	}
 	sky.capturing = 1;
-	stream.dynamic.depth_range[0] = 0.0f;
-	stream.dynamic.depth_range[1] = 1.0f;
 	if (!stream.preparing)
 	{
 		targets_bind();
