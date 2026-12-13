@@ -448,7 +448,11 @@ void main()
     }
 
     if (any(notEqual(subgroupBallot(hit_sky), uvec4(0u))) && subgroupElect())
+    {
+        uint curr_vis = 272u + (own.seed.x & 1u) * 2u;
         lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
+        lt2_buffers[WF_BUF_COUNTS].words[curr_vis] = 1u;
+    }
 
     // The two queues share a single classification. Each hit belongs to
     // exactly one of the eight structure or four model material buckets.

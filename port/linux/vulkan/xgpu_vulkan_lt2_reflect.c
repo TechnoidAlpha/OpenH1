@@ -608,8 +608,15 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	memset(own, 0, sizeof(own));
 	own[4] = (int32_t)block;
 	/* (a layer the kernel can write: each texel it takes cleared, so the
-	stream clears the layer whole once a submission, not at each draw) */
-	own[5] = clear_layer;
+	stream clears the layer whole once a submission, not at each draw;
+	bit 1 signals LT2_BUFFER_OWN_DIRECT holds wavefront sky/sun visibility counts) */
+	{
+		struct xgpu_vulkan_buffer *wf_counts = is_glass_kernel ? xgpu_vulkan_lt2_pt_wf_counts() : NULL;
+
+		own[5] = clear_layer | (wf_counts ? 2 : 0);
+		if (wf_counts)
+			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT, wf_counts);
+	}
 	own[6] = anchored ? 1 : 0;
 	/* (glass's own reflection: 1 + pt_mode so lt2_reflect_glass.comp composites
 	directly onto LT2_REFLECT_GLASS_RATIO without a second glass_add pass) */

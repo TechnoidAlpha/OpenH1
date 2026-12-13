@@ -684,7 +684,17 @@ void main()
                 if (SPEC_HAS_SUN)
                 {
                     int sun_count = lt2_sun_count();
-                    if (sun_count > 0)
+                    // Zero-VGPR workgroup-uniform indoor sun culling: when the entire previous frame
+                    // saw zero primary/bounce sky AND zero sunlit pixels (conservative PVS indoors),
+                    // 7 of 8 whole 8x8 workgroups skip sun RT with zero warp divergence while the 1-in-8
+                    // rotating workgroup probe wakes up 100% of pixels in 1 frame the instant sun enters.
+                    uint prev_vis = 272u + ((own.seed.x ^ 1u) & 1u) * 2u;
+                    bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
+                        pass.size.w == 0 && pass.history.x > 0.0 &&
+                        lt2_buffers[WF_BUF_COUNTS].words[prev_vis] == 0u &&
+                        lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
+                        ((((swz_wg.x & 3u) + ((swz_wg.y & 1u) << 2u) + own.seed.x) & 7u) != 0u);
+                    if (sun_count > 0 && !indoor_cull_sun)
                     {
                         float cam_dist = length(pass.camera[0].xyz - v.p);
                         vec3 sun_origin = lt2_first_person(v.owner)
@@ -929,10 +939,17 @@ void main()
         }
     }
 
+    uint curr_vis = 272u + (own.seed.x & 1u) * 2u;
     if (any(notEqual(subgroupBallot(saw_sky), uvec4(0u))) && subgroupElect())
+    {
         lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
+        lt2_buffers[WF_BUF_COUNTS].words[curr_vis] = 1u;
+    }
     if (any(notEqual(subgroupBallot(saw_sun), uvec4(0u))) && subgroupElect())
+    {
         lt2_buffers[WF_BUF_COUNTS].words[13] = 1u;
+        lt2_buffers[WF_BUF_COUNTS].words[curr_vis + 1u] = 1u;
+    }
 
     uint local_off = 0u;
     if (ray_sort)

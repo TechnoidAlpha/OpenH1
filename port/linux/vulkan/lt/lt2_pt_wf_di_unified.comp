@@ -277,7 +277,8 @@ void main()
                         bool bsp_stable = (v.owner == 0u &&
                             abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08);
                         if (use_regir_cell)
-                            draws = (bsp_stable && prev_M_hint >= 8u) ? 4 : 8;
+                            draws = (bsp_stable && prev_M_hint >= 12u) ? 2 :
+                                ((bsp_stable && prev_M_hint >= 4u) ? 4 : 6);
                         else
                             draws = (bsp_stable && prev_M_hint >= 12u) ? 2 :
                                 ((bsp_stable && prev_M_hint >= 6u) ? 4 : 6);
@@ -286,8 +287,8 @@ void main()
                 else if (v.owner == 0u && prev_M_hint >= 8u &&
                     abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08)
                 {
-                    // Compact arenas (<= 512 lamps): 4 O(1) ReGIR slots or 2 BVH descents.
-                    draws = use_regir_cell ? 4 : min(draws, 2);
+                    // Compact arenas (<= 512 lamps): 2 O(1) ReGIR slots or 2 BVH descents.
+                    draws = use_regir_cell ? 2 : min(draws, 2);
                 }
                 else if (use_regir_cell)
                 {
@@ -418,10 +419,11 @@ void main()
                 ? (p_W_rr * wf_di_source_target(prev_res.w)) : 0.0;
             // Relative unbiased Russian Roulette: cull dim fresh candidates that have negligible
             // contribution relative to converged temporal history before paying for Ray #1.
-            float rr_cap = max(0.0005, 0.08 * prev_est);
+            float rr_frac = prev_M_hint >= 12u ? 0.16 : 0.08;
+            float rr_cap = max(0.0005, rr_frac * prev_est);
             if (est < rr_cap)
             {
-                float p_keep = clamp(est / rr_cap, 0.01, 1.0);
+                float p_keep = clamp(est / rr_cap, 0.04, 1.0);
                 if (wf_random(h) < p_keep)
                     W_curr /= p_keep;
                 else
@@ -540,7 +542,7 @@ void main()
             bool prev_verified = (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
             bool static_bsp = (v.owner == 0u) && (prev_surf.z == 0u) && prev_verified &&
                 ((own.seed.w & WF_FLAG_PLAYABLE) != 0u);
-            uint phase = uint(pixel.x) ^ uint(pixel.y) ^ own.seed.x;
+            uint phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
             bool will_spatial = (M_curr < 8u) || (v.roughness < 0.45);
             bool trace_ray2 = !static_bsp || (will_spatial ? ((phase & 3u) == 0u) : ((phase & 1u) == 0u));
             if (trace_ray2)

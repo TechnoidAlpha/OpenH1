@@ -87,16 +87,21 @@ bool wf_needs_visibility(bool neighbor, bool glossy, uint meta, bool playable, u
         return true;
     if ((meta & (glossy ? WF_SPEC_CARRIED : WF_GI_CARRIED)) == 0u)
         return false;
-    // Reference mode, dynamic/1P receivers, and tight contact shadows always validate immediately.
-    if (!playable || owner != 0u || (!is_sky && t_max < 0.75))
+    // Reference mode, 1P weapons, and tight contact shadows always validate immediately.
+    if (!playable || lt2_first_person(owner) || (!is_sky && t_max < 0.50))
         return true;
-    // Rapid camera translation or rotation validates immediately to prevent parallax shadow lag.
+    // Rapid camera translation validates immediately to prevent parallax shadow lag.
     vec3 dcam = pass.camera[0].xyz - pass.previous[0].xyz;
     if (dot(dcam, dcam) > 0.0064)
         return true;
-    // Static carried BSP reservoirs validate on a staggered 2x2 (4-frame) checkerboard cadence
+    // Whole-tile (8x8) staggered cadence so 75% of entire GPU waves skip TLAS ray traversal
+    // completely (zero warp divergence vs per-pixel 2x2) while active tiles trace coherent rays.
+    // World dynamic actors validate every 2 frames; static BSP validates every 4 frames
     // (offset by +2 frames between Spec and GI so they never trace on the same frame).
-    uint phase = (uint(pixel.x) & 1u) + ((uint(pixel.y) & 1u) << 1u) + own.seed.x + (glossy ? 0u : 2u);
+    uint phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) +
+        own.seed.x + (glossy ? 0u : 2u);
+    if (owner != 0u)
+        return (phase & 1u) == 0u;
     return (phase & 3u) == 0u;
 }
 
