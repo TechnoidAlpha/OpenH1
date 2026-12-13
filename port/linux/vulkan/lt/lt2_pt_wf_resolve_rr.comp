@@ -25,6 +25,13 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Specialization constant bitmask (xgpu_vulkan_lt2.c "@<hex>"):
+//   bit 0 (1): RR_GUIDES   - compile LT2_IMAGE_PT_RR_DISTANCE writes
+//   bit 1 (2): COMPOSE_OUT - compile inline wf_compose_opaque / wf_compose_sky path
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define SPEC_RR_GUIDES   ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_COMPOSE_OUT ((LT2_SPEC_FLAGS & 2u) != 0u)
+
 shared uvec4 s_surf[64];
 shared uvec4 s_res_pos[64];
 shared uvec2 s_res_rad[64];
@@ -85,10 +92,10 @@ void main()
     bool in_rect = pixel.x < pass.rectangle.z && pixel.y < pass.rectangle.w;
 
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-    bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
+    bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
-    bool compose_out = (own.seed.w & WF_FLAG_COMPOSE_OUT) != 0u;
+    bool compose_out = SPEC_COMPOSE_OUT && (own.seed.w & WF_FLAG_COMPOSE_OUT) != 0u;
     bool compose_clear = (own.seed.w & WF_FLAG_COMPOSE_CLEAR) != 0u;
     bool compose_air = (own.seed.w & WF_FLAG_COMPOSE_AIR) != 0u;
 

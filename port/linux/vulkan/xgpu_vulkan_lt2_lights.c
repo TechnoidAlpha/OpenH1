@@ -225,7 +225,7 @@ static struct
 	this frame (lt/lt2_lights_air.comp's AIR_SUN_NOW: its a); 0 none */
 	uint32_t air_stamp;
 	struct xgpu_vulkan_buffer *air_buffer[2];
-	int air_read, air_on, air_said, air_temporal;
+	int air_read, air_on, air_said, air_temporal, air_transp_countdown;
 	/* DLSS-RR async compute overlap state: previous frame's completed air grid
 	reprojected 1 frame in lt2_volume_grid.comp while current frame's air runs
 	asynchronously on vk.async_queue during DLSS Ray Reconstruction */
@@ -1385,7 +1385,7 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 
 	was = lt2d.air[slot];
 	xgpu_vulkan_image_async_hint(1);
-	lt2d.air[slot] = xgpu_vulkan_lt2_image(lt2d.air[slot], XGPU_VULKAN_FORMAT_RGBA32F, 2 * XGPU_LT_GRID_WIDTH,
+	lt2d.air[slot] = xgpu_vulkan_lt2_image(lt2d.air[slot], XGPU_VULKAN_FORMAT_RGBA16F, 2 * XGPU_LT_GRID_WIDTH,
 		XGPU_LT_GRID_ROWS);
 	xgpu_vulkan_image_async_hint(0);
 	fresh = lt2d.air[slot] != was;
@@ -1676,6 +1676,47 @@ int xgpu_vulkan_lt2_lights_air_reprojected(void)
 uint32_t xgpu_vulkan_lt2_lights_air_stamp(void)
 {
 	return lt2d.air_stamp;
+}
+
+int xgpu_vulkan_lt2_lights_sun_count(void)
+{
+	return lt2_lights.suns;
+}
+
+int xgpu_vulkan_lt2_lights_changing_count(void)
+{
+	return lt2_lights.changing;
+}
+
+void xgpu_vulkan_lt2_lights_air_mark_used(void)
+{
+	lt2d.air_transp_countdown = 30;
+}
+
+int xgpu_vulkan_lt2_lights_air_needed(const struct xgpu_vulkan_lt2_frame *frame)
+{
+	float fog[4][4];
+	float screen[4];
+	int has_fog = 0;
+	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0;
+	int transp = lt2d.air_transp_countdown > 0;
+
+	if (lt2d.air_transp_countdown > 0)
+		lt2d.air_transp_countdown--;
+	if (frame && frame->pass)
+	{
+		int fogged = xgpu_vulkan_lt_fog_now(frame->pass->camera[0], fog);
+
+		xgpu_vulkan_lt_fog_screen_now(screen);
+		has_fog = fogged || (screen[2] > 0.0f) || (screen[1] > screen[0]);
+	}
+	if (has_fog || weather_on || transp)
+		return 1;
+	lt2d.air_stamp = 0;
+	lt2d.air_reprojected = 0;
+	lt2d.air_dlss_valid = 0;
+	xgpu_vulkan_lt_grid_set(NULL);
+	return 0;
 }
 
 static void lt2d_upload_cpu_grid_and_lists(void)

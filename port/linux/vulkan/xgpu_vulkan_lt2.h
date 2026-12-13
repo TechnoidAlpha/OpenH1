@@ -717,6 +717,9 @@ PREPASS_BEGIN (zero stall), cancel at frame_end if DLSS did not run this frame. 
 void xgpu_vulkan_lt2_air_async_kick(void);
 void xgpu_vulkan_lt2_air_async_wait(void);
 void xgpu_vulkan_lt2_air_async_cancel(void);
+void xgpu_vulkan_lt2_lights_air_mark_used(void);
+void xgpu_vulkan_lt2_upscaler_seen(void);
+void xgpu_vulkan_lt2_air_async_cancel(void);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);

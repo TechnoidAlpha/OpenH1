@@ -31,6 +31,19 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Specialization constant bitmask (xgpu_vulkan_lt2.c "@<hex>"):
+//   bit 0 (1): HAS_SUN       - compile sun shadow loop only when map has suns
+//   bit 1 (2): PRIM_RAD      - compile WF_IMG_PRIM_RAD vs LT2_IMAGE_FINAL write path
+//   bit 2 (4): RAY_SORT      - compile 128-bin global ray-sort histogram path
+//   bit 3 (8): RR            - compile DLSS-RR path (skips weapon_history / enables GI defer)
+//   bit 4 (16): HAS_CHANGING - compile changing-light cell loop & flashlight check
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define SPEC_HAS_SUN      ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_PRIM_RAD     ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_RAY_SORT     ((LT2_SPEC_FLAGS & 4u) != 0u)
+#define SPEC_RR           ((LT2_SPEC_FLAGS & 8u) != 0u)
+#define SPEC_HAS_CHANGING ((LT2_SPEC_FLAGS & 16u) != 0u)
+
 // Compute-SER: 8-bucket per-workgroup ray compaction (when WF_FLAG_RAY_SORT is off),
 // and 128-bin global ray-direction histogram (when WF_FLAG_RAY_SORT is on).
 shared uint s_bucket_base[WF_RAY_BUCKETS];
@@ -81,16 +94,17 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
     // World pixels: deterministically accumulate the top-2 strongest changing lights
     // (or all lights when <= 2) so overlapping hologram emitters, dropped plasma rifles,
     // and muzzle flashes stop frame-to-frame RIS flickering; use 1 STBN RIS sample for any tail.
+    // Track only winning row indices & targets during the scan (6 VGPRs vs 72 VGPRs for
+    // 3 live WfUnifiedEval + diffuse/specular structs), then re-evaluate the 1..3 winners.
     bool split = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && cell.y > 8u;
     uint head = split ? 6u : cell.y;
     uint tail = split ? (cell.y - 6u) : 0u;
     uint loop_count = split ? 8u : cell.y;
     float u_pick = wf_blue_scalar(pixel, 2u);
-    WfUnifiedEval det_l[2];
-    vec3 det_d[2], det_s[2];
+    uint det_row[2] = uint[2](0xffffffffu, 0xffffffffu);
     float det_t[2] = float[2](0.0, 0.0);
-    WfUnifiedEval ris_sel = wf_unified_eval_zero();
-    vec3 ris_d = vec3(0.0), ris_s = vec3(0.0);
+    uint ris_row = 0xffffffffu;
+    float ris_target = 0.0;
     float ris_total = 0.0;
     for (uint i = 0u; i < loop_count; ++i)
     {
@@ -105,45 +119,30 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
         // Head lights compete for the 2 deterministic slots; displaced/tail lights go into the unbiased RIS stream.
         if (i < head && light.target > det_t[1])
         {
-            WfUnifiedEval ev_out;
-            vec3 d_out, s_out;
+            uint row_out = det_row[1];
             float t_out = det_t[1];
-            if (t_out > 0.0)
-            {
-                ev_out = det_l[1];
-                d_out = det_d[1];
-                s_out = det_s[1];
-            }
             if (light.target > det_t[0])
             {
-                det_l[1] = det_l[0];
-                det_d[1] = det_d[0];
-                det_s[1] = det_s[0];
+                det_row[1] = det_row[0];
                 det_t[1] = det_t[0];
-                det_l[0] = light;
-                det_d[0] = d;
-                det_s[0] = s;
+                det_row[0] = row;
                 det_t[0] = light.target;
             }
             else
             {
-                det_l[1] = light;
-                det_d[1] = d;
-                det_s[1] = s;
+                det_row[1] = row;
                 det_t[1] = light.target;
             }
             if (t_out > 0.0 && wf_di_offer_stbn(t_out, u_pick, ris_total))
             {
-                ris_sel = ev_out;
-                ris_d = d_out;
-                ris_s = s_out;
+                ris_row = row_out;
+                ris_target = t_out;
             }
         }
         else if (wf_di_offer_stbn(light.target * w_scale, u_pick, ris_total))
         {
-            ris_sel = light;
-            ris_d = d;
-            ris_s = s;
+            ris_row = row;
+            ris_target = light.target;
         }
     }
     // Gate the 2nd deterministic shadow ray to genuine multi-light ties (>8% of strongest & >0.015)
@@ -152,27 +151,36 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
     bool use_det1 = det_t[1] > max(det_t[0] * 0.08, 0.015);
     if (!use_det1 && det_t[1] > 0.0 && wf_di_offer_stbn(det_t[1], u_pick, ris_total))
     {
-        ris_sel = det_l[1];
-        ris_d = det_d[1];
-        ris_s = det_s[1];
+        ris_row = det_row[1];
+        ris_target = det_t[1];
     }
     int det_n = use_det1 ? 2 : (det_t[0] > 0.0 ? 1 : 0);
     for (int k = 0; k < det_n; ++k)
     {
-        if (det_t[k] > 0.0)
+        if (det_t[k] > 0.0 && det_row[k] != 0xffffffffu)
         {
-            vec3 through = wf_changing_visible(v, origin, det_l[k]);
-            diffuse += det_d[k] * through;
-            specular += det_s[k] * through;
-            total += det_t[k];
+            WfUnifiedEval light;
+            vec3 d, s;
+            if (wf_unified_eval_changing(v, det_row[k], flashlight, wf_sample_pair(pixel, det_row[k] + 256u), light, d, s))
+            {
+                vec3 through = wf_changing_visible(v, origin, light);
+                diffuse += d * through;
+                specular += s * through;
+                total += light.target;
+            }
         }
     }
-    if (ris_sel.target > 0.0 && ris_total > 0.0)
+    if (ris_target > 0.0 && ris_total > 0.0 && ris_row != 0xffffffffu)
     {
-        vec3 through = wf_changing_visible(v, origin, ris_sel);
-        diffuse += wf_di_resolve(ris_d, ris_sel.target, ris_total, through);
-        specular += wf_di_resolve(ris_s, ris_sel.target, ris_total, through);
-        total += ris_total;
+        WfUnifiedEval light;
+        vec3 d, s;
+        if (wf_unified_eval_changing(v, ris_row, flashlight, wf_sample_pair(pixel, ris_row + 256u), light, d, s))
+        {
+            vec3 through = wf_changing_visible(v, origin, light);
+            diffuse += wf_di_resolve(d, light.target, ris_total, through);
+            specular += wf_di_resolve(s, light.target, ris_total, through);
+            total += ris_total;
+        }
     }
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && total > 0.0)
     {
@@ -239,7 +247,7 @@ void main()
     if (default_light)
         return;
 
-    bool ray_sort = (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
+    bool ray_sort = SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
     uint lid = gl_LocalInvocationIndex;
     if (lid < WF_RAY_BUCKETS)
         s_bucket_count[lid] = 0u;
@@ -270,7 +278,7 @@ void main()
         if (!present)
         {
             saw_sky = true;
-            if ((own.seed.w & WF_FLAG_PRIM_RAD) != 0u)
+            if (SPEC_PRIM_RAD && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u)
                 imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], pixel, uvec4(0u));
             else
             {
@@ -333,8 +341,7 @@ void main()
                     W_final = valid0 ? W0 : 0.0;
 
 #if WF_DI_SPATIAL_TAPS == 1
-                    bool di_rr = (own.seed.w & WF_FLAG_RR) != 0u;
-                    bool di_want_spatial = !di_rr || (M0 < 8u) || (v.roughness < 0.45) || !valid0;
+                    bool di_want_spatial = (M0 < 8u) || (v.roughness < 0.45) || !valid0;
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial && (!valid0 || target0 > 0.0))
                     {
                         float depth0 = uintBitsToFloat(surf0.y);
@@ -672,6 +679,7 @@ void main()
                 // 1 clean spatiotemporal blue-noise soft-disk shadow ray per sun-facing pixel.
                 // Evaluates sun visibility directly via wf_visible() (avoiding a second inlined
                 // wf_persistent_visible branch) so shadow edges never collapse or flicker.
+                if (SPEC_HAS_SUN)
                 {
                     int sun_count = lt2_sun_count();
                     if (sun_count > 0)
@@ -715,21 +723,26 @@ void main()
                     }
                 }
 
-                uvec2 chg_range = lt2_lights_at(v.p);
-                uint my_flashlight = lt2_changing_flashlight(chg_range);
-                vec3 changing_d, changing_s;
-                float changing_sum;
-                transient = wf_changing_direct(v, origin, pixel, chg_range, my_flashlight,
-                    changing_d, changing_s, changing_sum);
-                diffuse += changing_d;
-                specular += changing_s;
-                vec2 changing_luma = vec2(wf_luminance(changing_d), wf_luminance(changing_s));
-                weapon_light += changing_luma;
+                vec2 changing_luma = vec2(0.0);
+                float changing_sum = 0.0;
+                uvec2 chg_range = uvec2(0u);
+                if (SPEC_HAS_CHANGING)
+                {
+                    chg_range = lt2_lights_at(v.p);
+                    uint my_flashlight = lt2_changing_flashlight(chg_range);
+                    vec3 changing_d, changing_s;
+                    transient = wf_changing_direct(v, origin, pixel, chg_range, my_flashlight,
+                        changing_d, changing_s, changing_sum);
+                    diffuse += changing_d;
+                    specular += changing_s;
+                    changing_luma = vec2(wf_luminance(changing_d), wf_luminance(changing_s));
+                    weapon_light += changing_luma;
 
-                // Single deterministic player flashlight check (moving narrow cone: 0-1 ray).
-                if (my_flashlight != 0xffffffffu)
-                    wf_eval_changing_light(v, origin, my_flashlight, 1.0, true, false, h,
-                        diffuse, specular, weapon_light);
+                    // Single deterministic player flashlight check (moving narrow cone: 0-1 ray).
+                    if (my_flashlight != 0xffffffffu)
+                        wf_eval_changing_light(v, origin, my_flashlight, 1.0, true, false, h,
+                            diffuse, specular, weapon_light);
+                }
 
                 if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
                 if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
@@ -740,8 +753,8 @@ void main()
                 WF_RECORD(pixel, 6u, vec4(specular, uintBitsToFloat(surf0.y)));
                 WF_RECORD(pixel, 16u, vec4(changing_sum, changing_luma, chg_range.y));
 #endif
-                bool rr = (own.seed.w & WF_FLAG_RR) != 0u;
-                bool prim_rad = (own.seed.w & WF_FLAG_PRIM_RAD) != 0u;
+                bool rr = SPEC_RR && (own.seed.w & WF_FLAG_RR) != 0u;
+                bool prim_rad = SPEC_PRIM_RAD && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u;
                 if (prim_rad)
                 {
                     imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], pixel,
@@ -855,7 +868,7 @@ void main()
                     {
                         // A deferred pixel emits no bounce and still participates
                         // in temporal combination and visibility-tested spatial reuse.
-                        if (WF_GI_REFRESH != 0 && gi_eligible && !transient && samples == 1u &&
+                        if (SPEC_RR && WF_GI_REFRESH != 0 && gi_eligible && !transient && samples == 1u &&
                             (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RR)) ==
                             (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RR) && pass.size.w == 0 && v.owner == 0u)
                         {

@@ -31,10 +31,13 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 /* Lane D helpers in xgpu_vulkan_lt2_lights.c for overlapping air-grid compute on async queue during DLSS RR. */
 extern void xgpu_vulkan_lt2_lights_draw_deferred(struct xgpu_vulkan_lt2_frame *frame);
 extern void xgpu_vulkan_lt2_lights_air(struct xgpu_vulkan_lt2_frame *frame);
+extern int xgpu_vulkan_lt2_lights_air_needed(const struct xgpu_vulkan_lt2_frame *frame);
 extern int xgpu_vulkan_lt2_lights_air_use_async(struct xgpu_vulkan_lt2_frame *frame);
 extern int xgpu_vulkan_lt2_lights_air_queue_dlss(struct xgpu_vulkan_lt2_frame *frame);
 extern void xgpu_vulkan_lt2_lights_air_kick_dlss(struct xgpu_vulkan_lt2_frame *kept_frame);
 extern void xgpu_vulkan_lt2_lights_air_cancel_dlss(void);
+extern int xgpu_vulkan_lt2_lights_sun_count(void);
+extern int xgpu_vulkan_lt2_lights_changing_count(void);
 
 /* Tracks a descriptor set pinned for an in-flight async compute submission. */
 struct lt2_async_set_ref
@@ -208,6 +211,7 @@ static struct
 	/* unified RT weather state (xgpu_stream.h's XGPU_WORLD_AO_MESH_WEATHER) */
 	struct xgpu_world_rt_weather weather;
 	int weather_active;
+	int upscaler_recent;
 	int weather_visor_env;
 	struct xgpu_vulkan_image *weather_roof;
 	/* dedicated async compute queue overlap state (weather roof & air grid) */
@@ -2636,6 +2640,11 @@ void xgpu_vulkan_lt2_air_async_cancel(void)
 	xgpu_vulkan_lt2_lights_air_cancel_dlss();
 }
 
+void xgpu_vulkan_lt2_upscaler_seen(void)
+{
+	lt2.upscaler_recent = 4;
+}
+
 #define SER_HIT_MESHES 4096u
 
 static int lt2_ser_ensure(void)
@@ -4306,11 +4315,29 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			}
 			if (!lt2_fill(frame, slot_counts, 0, use_ray_sort ? 576u : 64u, 0, NULL))
 				return 0;
-			if (!xgpu_vulkan_lt2_dispatch(frame,
-				use_fused_di ? "lt2_pt_wf_di_fused.comp" :
-				(pt.unified_di_on ? "lt2_pt_wf_di_shade_unified.comp" : "lt2_pt_wf_di_shade.comp"),
-				raygen_groups, &wf, sizeof(wf), writes_di_raygen, di_raygen_wc))
-				return 0;
+			{
+				char di_shade_key[48];
+				const char *di_shade_kernel;
+
+				if (use_fused_di)
+					di_shade_kernel = "lt2_pt_wf_di_fused.comp";
+				else if (pt.unified_di_on)
+				{
+					uint32_t shade_spec = (xgpu_vulkan_lt2_lights_sun_count() > 0 ? 1u : 0u) |
+						(use_fused_resolve ? 2u : 0u) |
+						(use_ray_sort ? 4u : 0u) |
+						(rr ? 8u : 0u) |
+						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u);
+
+					snprintf(di_shade_key, sizeof(di_shade_key), "lt2_pt_wf_di_shade_unified.comp@%x", shade_spec);
+					di_shade_kernel = di_shade_key;
+				}
+				else
+					di_shade_kernel = "lt2_pt_wf_di_shade.comp";
+				if (!xgpu_vulkan_lt2_dispatch(frame, di_shade_kernel,
+					raygen_groups, &wf, sizeof(wf), writes_di_raygen, di_raygen_wc))
+					return 0;
+			}
 			if (use_ser)
 			{
 				if (!lt2_dispatch_ser_bounce(frame, slot_counts, &wf, sizeof(wf)))
@@ -4350,16 +4377,27 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	if (use_restir_gi || use_restir_spec || use_fused_resolve)
 	{
+		static const char *const resolve_rr_variants[4] = {
+			"lt2_pt_wf_resolve_rr.comp@0",
+			"lt2_pt_wf_resolve_rr.comp@1",
+			"lt2_pt_wf_resolve_rr.comp@2",
+			"lt2_pt_wf_resolve_rr.comp@3",
+		};
 		int reuse_wc = 1, fuse_compose = rr && fuse_compose_ready;
+		uint32_t res_spec = (fuse_rr_guides ? 1u : 0u) | (fuse_compose ? 2u : 0u);
 		const char *resolve_kernel = use_fused_resolve ?
-			((use_restir_gi || use_restir_spec) ? "lt2_pt_wf_resolve_rr.comp" : "lt2_pt_wf_compose_rr.comp") :
+			((use_restir_gi || use_restir_spec) ? resolve_rr_variants[res_spec] : "lt2_pt_wf_compose_rr.comp") :
 			"lt2_pt_wf_reuse.comp";
 
 		/* Run deferred volumetric air + volume grid/sun BEFORE reuse/resolve so fused PT compose
-		 * reads this frame's live fog grid & sun-in-fog directly and eliminates AO compose. */
+		 * reads this frame's live fog grid & sun-in-fog directly and eliminates AO compose.
+		 * Skip lt2_lights_air completely when no fog, weather, or lit transparents consume it;
+		 * otherwise overlap it on async compute with DLSS-RR or FSR 4 when active. */
 		if (air_kicked && *air_kicked < 2)
 		{
-			if (rr && xgpu_vulkan_lt2_lights_air_use_async(frame))
+			if (!xgpu_vulkan_lt2_lights_air_needed(frame))
+				*air_kicked = 2;
+			else if ((rr || lt2.upscaler_recent > 0) && xgpu_vulkan_lt2_lights_air_use_async(frame))
 				*air_kicked = 3;
 			else
 			{
@@ -4837,6 +4875,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	pt.wf_ran_this_frame = 0;
 	pt.composed_in_lt2 = 0;
 	lt2.drawn_frames++;
+	if (lt2.upscaler_recent > 0)
+		lt2.upscaler_recent--;
 	{
 		int async_on = xgpu_vulkan_async_compute_available();
 		int weather_roof_async = 0, weather_wet_pending = 0;
@@ -5040,7 +5080,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 
 				if (air_kicked < 2)
 				{
-					xgpu_vulkan_lt2_lights_air(&frame);
+					if (xgpu_vulkan_lt2_lights_air_needed(&frame))
+						xgpu_vulkan_lt2_lights_air(&frame);
 					lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
 					lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
 					lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
@@ -5096,8 +5137,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			xgpu_vulkan_lt2_reflect_keep(&frame, rr && !resolved ? 2 : 1);
 			/* If this frame reused the prior frame's async air grid, stage this frame's
 			 * air pass on a sanitized private snapshot (only CONCURRENT air slots bound)
-			 * to kick onto vk.async_queue right before DLSS Ray Reconstruction. */
-			if (air_kicked == 3 && rr && !resolved && xgpu_vulkan_async_compute_available())
+			 * to kick onto vk.async_queue right before DLSS Ray Reconstruction or FSR 4. */
+			if (air_kicked == 3 && (rr || lt2.upscaler_recent > 0) && xgpu_vulkan_async_compute_available())
 			{
 				memset(&lt2_air_kept_internal, 0, sizeof(lt2_air_kept_internal));
 				lt2_air_kept_internal.images[LT2_IMAGE_INPUTS] = internal.images[LT2_IMAGE_INPUTS];

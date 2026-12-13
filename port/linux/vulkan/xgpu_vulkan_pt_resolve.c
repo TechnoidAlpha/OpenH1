@@ -45,7 +45,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	if (xgpu_vulkan_lt2_settings_fresh(&generation))
 		reuse = 0;
 	valid = 0;
-	light[next] = xgpu_vulkan_lt2_image(light[next], XGPU_VULKAN_FORMAT_RGBA32F, 2 * frame->width, frame->height + 1);
+	light[next] = xgpu_vulkan_lt2_image(light[next], XGPU_VULKAN_FORMAT_RGBA16F, 2 * frame->width, frame->height + 1);
 	surface[next] = xgpu_vulkan_lt2_image(surface[next], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
 	if (!light[next] || !surface[next])
 		return NULL;

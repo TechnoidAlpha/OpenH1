@@ -360,7 +360,13 @@ void main()
             (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
             float est = W_curr * chosen_target;
-            const float rr_cap = 0.0005;
+            uint p_cls_rr = prev_res.x >> 30u;
+            float p_W_rr = uintBitsToFloat(prev_res.z);
+            float prev_est = (p_cls_rr != WF_DI_CLASS_NONE && p_W_rr > 0.0 && !isnan(p_W_rr) && !isinf(p_W_rr))
+                ? (p_W_rr * wf_di_source_target(prev_res.w)) : 0.0;
+            // Relative unbiased Russian Roulette: cull dim fresh candidates that have negligible
+            // contribution relative to converged temporal history before paying for Ray #1.
+            float rr_cap = max(0.0005, 0.08 * prev_est);
             if (est < rr_cap)
             {
                 float p_keep = clamp(est / rr_cap, 0.01, 1.0);
@@ -471,19 +477,36 @@ void main()
         if (isnan(W_curr) || isinf(W_curr))
             W_curr = 0.0;
 
-        // Visibility ray 2: always validate temporal winner before spatial reuse so newly-occluded
-        // history is purged immediately and verified_clear lets Stage 1B skip its own shadow ray.
+        // Visibility ray 2: validate temporal winner, avoiding wasted double rays on static BSP:
+        // - Dynamic objects / unverified history / reference mode always validate immediately.
+        // - Static BSP pixels that will run spatial reuse in Stage 1B (M < 8 or glossy) validate
+        //   on a 1-in-4 cadence here so Stage 1B traces only whichever sample actually wins reuse.
+        // - Converged matte static BSP pixels (which skip spatial reuse) validate on a 1-in-2
+        //   checkerboard cadence and carry forward their prior-frame verified flag on the off beat.
         if (picked_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
-            vec3 through = wf_persistent_visible(v, origin, chosen_cls, prev_ev);
-            if (!(wf_luminance(through) > 0.0))
+            bool prev_verified = (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
+            bool static_bsp = (v.owner == 0u) && (prev_surf.z == 0u) && prev_verified &&
+                ((own.seed.w & WF_FLAG_PLAYABLE) != 0u);
+            uint phase = uint(pixel.x) ^ uint(pixel.y) ^ own.seed.x;
+            bool will_spatial = (M_curr < 8u) || (v.roughness < 0.45);
+            bool trace_ray2 = !static_bsp || (will_spatial ? ((phase & 3u) == 0u) : ((phase & 1u) == 0u));
+            if (trace_ray2)
             {
-                W_curr = 0.0;
-                chosen_cls = WF_DI_CLASS_NONE;
-                M_curr = 0u;
+                vec3 through = wf_persistent_visible(v, origin, chosen_cls, prev_ev);
+                if (!(wf_luminance(through) > 0.0))
+                {
+                    W_curr = 0.0;
+                    chosen_cls = WF_DI_CLASS_NONE;
+                    M_curr = 0u;
+                }
+                else
+                    verified_clear = !any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
             }
-            else
-                verified_clear = !any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
+            else if (!will_spatial)
+            {
+                verified_clear = true;
+            }
         }
     }
 

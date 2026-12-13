@@ -4665,20 +4665,23 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	draw.dynamic_lights = stream.definition->pixel_program.dynamic_lights != 0 || entry->lt_light;
 	/* (the light grid's transparents: how many pipelines, said as they come
 	to the first few, checking: HALO_LT_GRID_LOG=1) */
-	if ((stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID ||
-		stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT) &&
-		debug_switch("HALO_LT_GRID_LOG", &debug_grid_log))
+	if (stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID ||
+		stream.definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT)
 	{
-		static uint8_t *said;
-		static int count;
-
-		if ((said || (said = calloc(XGPU_STREAM_PIPELINES, 1))) && stream.pipeline_id < XGPU_STREAM_PIPELINES &&
-			!said[stream.pipeline_id])
+		xgpu_vulkan_lt2_lights_air_mark_used();
+		if (debug_switch("HALO_LT_GRID_LOG", &debug_grid_log))
 		{
-			said[stream.pipeline_id] = 1;
-			host_logf(HOST_LOG_WARN, "vulkan: light grid: pipeline %u lit by it (%d so far; blend %u, hdr %x)",
-				(unsigned)stream.pipeline_id, ++count, (unsigned)stream.definition->key.blend,
-				(unsigned)stream.definition->pixel_program.hdr);
+			static uint8_t *said;
+			static int count;
+
+			if ((said || (said = calloc(XGPU_STREAM_PIPELINES, 1))) && stream.pipeline_id < XGPU_STREAM_PIPELINES &&
+				!said[stream.pipeline_id])
+			{
+				said[stream.pipeline_id] = 1;
+				host_logf(HOST_LOG_WARN, "vulkan: light grid: pipeline %u lit by it (%d so far; blend %u, hdr %x)",
+					(unsigned)stream.pipeline_id, ++count, (unsigned)stream.definition->key.blend,
+					(unsigned)stream.definition->pixel_program.hdr);
+			}
 		}
 	}
 	draw.ambient_occlusion = stream.definition->pixel_program.ambient_occlusion != 0;
@@ -9498,12 +9501,11 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		frame.sharpness = pass.sharpness > 0.0f ? pass.sharpness : 0.0f;
 		destination->written++;
 		/* (the technique: 2 NVIDIA DLSS, else AMD FSR) */
+		xgpu_vulkan_lt2_upscaler_seen();
+		/* Overlap volumetric air RT queries on vk.async_queue with DLSS-RR or FSR 4. */
+		xgpu_vulkan_lt2_air_async_kick();
 		if (pass.technique == 2)
-		{
-			/* Overlap volumetric air RT queries on vk.async_queue with DLSS RR Tensor Cores. */
-			xgpu_vulkan_lt2_air_async_kick();
 			(void)xgpu_vulkan_dlss_upscale((int)pass.window, &frame);
-		}
 		else
 			(void)xgpu_vulkan_fsr_upscale((int)pass.window, &frame);
 		/* (display.frame_generation: the view's depth, motion and camera,
@@ -10711,8 +10713,9 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		static const float zero[4];
 		int32_t whole[1][4];
 
-		/* Wait for prior frame's DLSS-RR async volumetric air pass before clearing
-		 * prepass.inputs or rebuilding the TLAS (0.000 ms stall: finished ~3 ms ago). */
+		/* Cancel any un-kicked air snapshot (e.g. menu/native transition) and wait for prior
+		 * frame's async volumetric air pass before clearing prepass.inputs or rebuilding TLAS. */
+		xgpu_vulkan_lt2_air_async_cancel();
 		xgpu_vulkan_lt2_air_async_wait();
 
 		material.walk_depth = 0;
