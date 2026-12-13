@@ -1403,6 +1403,8 @@ static struct
 	uint32_t ser_handle_size, ser_base_align, ser_handle_align;
 	/* Vulkan 1.2 descriptor indexing bindless UPDATE_AFTER_BIND enabled */
 	int update_after_bind;
+	/* AMD RDNA Vulkan 1.3 subgroupSizeControl Wave32 for divergent RT compute */
+	int prefer_wave32;
 	/* the chosen device's place among those the loader lists (physical_choose) */
 	uint32_t gpu_index, gpu_count;
 	/* an NVIDIA or AMD adapter Windows lists that Vulkan does not (#1283;
@@ -11839,6 +11841,11 @@ int xgpu_vulkan_async_compute_available(void)
 	return async_compute_active() && vk.async_timeline != VK_NULL_HANDLE;
 }
 
+int xgpu_vulkan_prefer_wave32(void)
+{
+	return vk.prefer_wave32;
+}
+
 void xgpu_vulkan_image_async_hint(int async_shared)
 {
 	vk.async_image_hint = async_shared != 0;
@@ -16756,6 +16763,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		}
 		host_logf(HOST_LOG_INFO, "vulkan: AMD's FSR 4 DLLs found: the device made with the features it uses");
 	}
+	else if (vk.properties.vendorID == 0x1002u && vk.properties.apiVersion >= VK_API_VERSION_1_3 &&
+		available13.subgroupSizeControl)
+	{
+		memset(&fsr4_subgroups, 0, sizeof(fsr4_subgroups));
+		fsr4_subgroups.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+		fsr4_subgroups.subgroupSizeControl = VK_TRUE;
+		*chain = &fsr4_subgroups;
+		chain = &fsr4_subgroups.pNext;
+	}
 	vk.fsr4_conversions = fsr4_conversions;
 	/* (HALO_VK_PIPELINE_STATS: pipeline_stats_log) */
 	memset(&executable_info, 0, sizeof(executable_info));
@@ -16867,6 +16883,31 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		pipeline_stats.on = pipeline_stats.properties && pipeline_stats.statistics;
 	}
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
+	vk.prefer_wave32 = 0;
+	if (vk.properties.vendorID == 0x1002u && vk.properties.apiVersion >= VK_API_VERSION_1_3 &&
+		available13.subgroupSizeControl)
+	{
+		const char *w32 = getenv("HALO_VK_WAVE32");
+
+		if (!w32 || !*w32 || strcmp(w32, "0") != 0)
+		{
+			VkPhysicalDeviceSubgroupSizeControlProperties sg_props;
+			VkPhysicalDeviceProperties2 props2;
+
+			memset(&sg_props, 0, sizeof(sg_props));
+			memset(&props2, 0, sizeof(props2));
+			sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+			props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			props2.pNext = &sg_props;
+			vkGetPhysicalDeviceProperties2(vk.physical, &props2);
+			if (sg_props.minSubgroupSize <= 32u && sg_props.maxSubgroupSize >= 32u &&
+				(sg_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u)
+			{
+				vk.prefer_wave32 = 1;
+				host_logf(HOST_LOG_INFO, "vulkan: AMD RDNA Wave32 subgroup size control enabled for divergent RT kernels");
+			}
+		}
+	}
 	vkGetDeviceQueue(vk.device, vk.queue_family, 0, &vk.queue);
 	vk.async_queue = VK_NULL_HANDLE;
 	if (queue_count == 2)

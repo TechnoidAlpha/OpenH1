@@ -19,6 +19,7 @@
 #define WF_NEED_UNIFIED_DI
 #include "lt2_pt_wf_common.glsl"
 #include "lt2_pt_wf_di_helpers.glsl"
+#include "lt2_pt_wf_budget.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -139,6 +140,7 @@ void main()
 
     bool use_bvh = use_grid && wf_lamp_bvh_ready(count);
     bool has_prev = false;
+    bool gi_defer = false;
     ivec2 prev = ivec2(0);
     uvec4 prev_surf = uvec4(0u);
     uvec4 prev_res = uvec4(0u);
@@ -165,6 +167,29 @@ void main()
                     atomicOr(s_tile_vis_mask.x, 1u << sid);
                 else
                     atomicOr(s_tile_vis_mask.y, 1u << (sid - 32u));
+            }
+            // Hoist converged static-BSP GI bounce deferral out of di_shade_unified.comp:
+            // reuse prev / prev_surf / expected already in registers so di_shade_unified
+            // drops previous_pixel(), two RGBA32U fetches, and wf_di_surf_match() (saves
+            // VGPRs and avoids occupancy cliffs on both AMD RDNA 3.5 and NVIDIA).
+            if (WF_GI_REFRESH != 0 && v.owner == 0u && prev_surf.z == 0u &&
+                (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY)) ==
+                (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY) &&
+                abs(uintBitsToFloat(prev_surf.y) - expected) <= 0.005 * expected)
+            {
+                bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+                bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
+                bool rough_fold = wf_is_rough_spec_fold(v, glossy_surface, pure_mirror, false);
+                bool spec_elig = ((own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u) &&
+                    glossy_surface && !pure_mirror && !rough_fold && v.roughness >= 0.045;
+                uint frame = spec_elig ? (own.seed.x >> 1u) : own.seed.x;
+                const uint b4[4] = uint[4](0u, 2u, 3u, 1u);
+                uint phase = frame + b4[((uint(pixel.y) & 1u) << 1u) | (uint(pixel.x) & 1u)];
+                if ((phase & 3u) != 0u &&
+                    wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, prev).w, phase))
+                {
+                    gi_defer = true;
+                }
             }
         }
     }
@@ -525,7 +550,8 @@ void main()
     uint out_x = valid_out ? ((chosen_cls << 30u) | (chosen_payload & 0x3FFFFFFFu)) : 0u;
     uint out_w = (M_curr & 0xFFFFu)
         | (valid_out ? wf_di_pack_target(chosen_target) : 0u)
-        | ((valid_out && verified_clear) ? WF_DI_RES_FLAG_VERIFIED : 0u);
+        | ((valid_out && verified_clear) ? WF_DI_RES_FLAG_VERIFIED : 0u)
+        | (gi_defer ? WF_DI_RES_FLAG_GI_DEFER : 0u);
     imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
         uvec4(out_x, chosen_u_pack, floatBitsToUint(valid_out ? W_curr : 0.0), out_w));
 }

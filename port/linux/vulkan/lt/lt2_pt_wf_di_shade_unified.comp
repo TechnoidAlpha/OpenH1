@@ -290,6 +290,7 @@ void main()
         }
         else
         {
+            bool gi_defer_px = false;
             // Phase 1 + 2: Unified DI spatial reuse + visibility + shading + flashlight.
             // Scoped strictly BEFORE bounce ray generation so all DI temporaries die early.
             {
@@ -315,6 +316,7 @@ void main()
                     if (isnan(W0) || isinf(W0) || !(W0 > 0.0))
                         W0 = 0.0;
                     own_verified_clear = (res0.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
+                    gi_defer_px = (res0.w & WF_DI_RES_FLAG_GI_DEFER) != 0u;
 
                     uint cls0 = res0.x >> 30u;
                     uint idx0 = res0.x & 0x3fffffffu;
@@ -868,27 +870,11 @@ void main()
                     {
                         // A deferred pixel emits no bounce and still participates
                         // in temporal combination and visibility-tested spatial reuse.
-                        // Enabled for both DLSS-RR and non-RR (FSR 4 / resolve_rr@0),
-                        // since resolve_rr handles M0 == 0 and updates wf_gi_confidence
-                        // identically on both paths.
+                        // Evaluated in Stage 1A (di_unified.comp) from already-reprojected
+                        // prev_surf & WF_IMG_GI_RES_POS_PREV and passed via WF_DI_RES_FLAG_GI_DEFER.
                         if (WF_GI_REFRESH != 0 && gi_eligible && !transient && samples == 1u &&
-                            (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY)) ==
-                            (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY) && pass.size.w == 0 && v.owner == 0u)
-                        {
-                            ivec2 prev;
-                            uint frame = spec_eligible ? own.seed.x >> 1u : own.seed.x;
-                            const uint b4[4] = uint[4](0u, 2u, 3u, 1u);
-                            uint phase = frame + b4[((uint(pixel.y) & 1u) << 1u) | (uint(pixel.x) & 1u)];
-                            if ((phase & 3u) != 0u && previous_pixel(pixel, v.p, 0u, guide_w, prev) &&
-                                wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, prev).w, phase))
-                            {
-                                uvec4 old = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
-                                float depth = length(v.p - pass.previous[0].xyz);
-                                if (old.z == 0u && abs(uintBitsToFloat(old.y) - depth) <= 0.005 * depth &&
-                                    wf_di_surf_match(surf0, old, depth, 0.0))
-                                    continue;
-                            }
-                        }
+                            gi_defer_px)
+                            continue;
                         bool transmit = v.foliage && samples == 1u && wf_random(rh) < 0.35;
                         vec3 hemi_n = transmit ? -v.n : v.n;
                         vec3 hemi_face = transmit ? -v.face : v.face;

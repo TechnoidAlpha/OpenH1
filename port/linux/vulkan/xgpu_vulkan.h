@@ -1474,6 +1474,7 @@ int xgpu_vulkan_update_after_bind(void);
 /* dedicated async compute queue + timeline semaphore (clean no-op fallback
 when unavailable, under OpenXR, or disabled via HALO_VK_ASYNC_COMPUTE=0) */
 int xgpu_vulkan_async_compute_available(void);
+int xgpu_vulkan_prefer_wave32(void);
 void xgpu_vulkan_image_async_hint(int async_shared);
 void xgpu_vulkan_buffer_async_hint(int async_shared);
 void xgpu_vulkan_rt_pipeline_properties(uint32_t *handle_size, uint32_t *base_align, uint32_t *handle_align);

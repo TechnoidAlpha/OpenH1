@@ -43,6 +43,7 @@
 #define WF_DI_CLASS_CHANGING     2u
 #define WF_DI_CLASS_SUN          3u
 #define WF_DI_RES_FLAG_VERIFIED  0x40000000u
+#define WF_DI_RES_FLAG_GI_DEFER  0x20000000u
 
 // ---------- image slots (unused in PT)
 #define WF_IMG_DI_RES_PREV       (LT2_IMAGE_OWN_DIRECT + 0)

@@ -1020,6 +1020,33 @@ static int lt2_kernel_parse_spec(const char *key, char *base, size_t base_cap, u
 	return 1;
 }
 
+/* On AMD RDNA (Vulkan 1.3 subgroupSizeControl), request Wave32 on divergent ray-query
+ * and BVH-traversal compute shaders to halve ray-tail divergence stalls and improve VGPR
+ * occupancy in LPDDR5X (can be disabled via HALO_VK_WAVE32=0 for A/B testing). */
+static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageCreateInfo *stage,
+	VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *sg_info)
+{
+	if (!xgpu_vulkan_prefer_wave32() || !base_name || !stage || !sg_info)
+		return;
+	if (!strcmp(base_name, "lt2_pt_wf_di_unified.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_shade_bsp.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_shade_model.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
+		!strcmp(base_name, "lt2_reflect_glass.comp") ||
+		!strcmp(base_name, "lt2_reflect_water.comp") ||
+		!strcmp(base_name, "lt2_glass.comp") ||
+		!strcmp(base_name, "lt2_lights_air.comp"))
+	{
+		memset(sg_info, 0, sizeof(*sg_info));
+		sg_info->sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+		sg_info->requiredSubgroupSize = 32u;
+		sg_info->pNext = (void *)stage->pNext;
+		stage->pNext = sg_info;
+	}
+}
+
 static int lt2_kernel_index(const char *kernel, int make)
 {
 	int k;
@@ -1042,6 +1069,7 @@ static int lt2_kernel_index(const char *kernel, int make)
 	if (!lt2.kernels[k].pipeline && make && lt2_make())
 	{
 		VkComputePipelineCreateInfo info;
+		VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_info;
 		VkSpecializationMapEntry spec_entry;
 		VkSpecializationInfo spec_info;
 		char base_name[128];
@@ -1062,6 +1090,7 @@ static int lt2_kernel_index(const char *kernel, int make)
 		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = lt2.kernels[k].module;
 		info.stage.pName = "main";
+		lt2_stage_wave32_setup(base_name, &info.stage, &sg_info);
 		if (has_spec)
 		{
 			spec_entry.constantID = 0u;
@@ -1112,11 +1141,13 @@ static void *lt2_kernels_making(void *unused)
 	for (k = 0; k < lt2.making_count; k++)
 	{
 		VkComputePipelineCreateInfo info;
+		VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_info;
 		VkSpecializationMapEntry spec_entry;
 		VkSpecializationInfo spec_info;
+		char base_name[128];
 		uint32_t spec_flags = 0u;
 		int idx = lt2.making[k].index;
-		int has_spec = lt2_kernel_parse_spec(lt2.kernels[idx].source, NULL, 0, &spec_flags);
+		int has_spec = lt2_kernel_parse_spec(lt2.kernels[idx].source, base_name, sizeof(base_name), &spec_flags);
 
 		memset(&info, 0, sizeof(info));
 		info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -1126,6 +1157,7 @@ static void *lt2_kernels_making(void *unused)
 		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = lt2.making[k].module;
 		info.stage.pName = "main";
+		lt2_stage_wave32_setup(base_name, &info.stage, &sg_info);
 		if (has_spec)
 		{
 			spec_entry.constantID = 0u;
@@ -1308,10 +1340,14 @@ static void *lt2_prepare_worker(void *argument)
 		info.stage.module = lt2.kernels[k].module;
 		info.stage.pName = "main";
 		{
+			VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_info;
 			VkSpecializationMapEntry spec_entry;
 			VkSpecializationInfo spec_info;
+			char base_name[128];
 			uint32_t spec_flags = 0u;
-			int has_spec = lt2_kernel_parse_spec(lt2.kernels[k].source, NULL, 0, &spec_flags);
+			int has_spec = lt2_kernel_parse_spec(lt2.kernels[k].source, base_name, sizeof(base_name), &spec_flags);
+
+			lt2_stage_wave32_setup(base_name, &info.stage, &sg_info);
 
 			if (has_spec)
 			{
