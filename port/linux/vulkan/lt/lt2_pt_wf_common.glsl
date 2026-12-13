@@ -2186,8 +2186,15 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
             return vec3(0.0);
         vec3 l = to * inversesqrt(d2);
         vec3 normal = facing * inv_f;
-        float emitting = dot(normal, -l), lit = dot(n, l);
-        if (emitting <= 0.0 || lit <= 0.0 || dot(flat_n, l) <= 0.0)
+        float emitting = dot(normal, -l), fl = dot(flat_n, l);
+        if (emitting <= 0.0 || fl <= 0.0)
+            return vec3(0.0);
+        // Tame the bump-map shadow terminator at grazing angles to wall-mounted area lights
+        // (Estevez/Chiang): when the lamp is strictly above the geometric face (fl > 0), blend
+        // the perturbed bump normal smoothly toward flat_n as fl -> 0 so steep 2001 Xbox bump
+        // grooves don't hard-clip into black salt-and-pepper acne beside recessed strip lights.
+        float lit = mix(fl, max(dot(n, l), 0.0), smoothstep(0.02, 0.35, fl));
+        if (lit <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
         bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));
@@ -2288,8 +2295,15 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
             return vec3(0.0);
         vec3 l = to * inversesqrt(d2);
         vec3 normal = facing * inv_f;
-        float emitting = dot(normal, -l), lit = dot(n, l);
-        if (emitting <= 0.0 || lit <= 0.0 || dot(flat_n, l) <= 0.0)
+        float emitting = dot(normal, -l), fl = dot(flat_n, l);
+        if (emitting <= 0.0 || fl <= 0.0)
+            return vec3(0.0);
+        // Tame the bump-map shadow terminator at grazing angles to wall-mounted area lights
+        // (Estevez/Chiang): when the lamp is strictly above the geometric face (fl > 0), blend
+        // the perturbed bump normal smoothly toward flat_n as fl -> 0 so steep 2001 Xbox bump
+        // grooves don't hard-clip into black salt-and-pepper acne beside recessed strip lights.
+        float lit = mix(fl, max(dot(n, l), 0.0), smoothstep(0.02, 0.35, fl));
+        if (lit <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
         bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));

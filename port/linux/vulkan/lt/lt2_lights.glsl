@@ -492,7 +492,8 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
     float d2 = max(dot(to, to), 1.0e-8), d = sqrt(d2);
     vec3 dir = to / d;
     float window = lt2_range_window(d, l.position.w);
-    if (dot(n, dir) <= 0.0 || window <= 0.0)
+    float fl = dot(n, dir);
+    if (fl <= 0.0 || window <= 0.0)
         return vec3(0.0);
     int shape = int(l.axis.w);
     float r2 = l.extent.x * l.extent.x, e = dot(l.axis.xyz, -dir), profile;
@@ -515,7 +516,9 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
         float r2_soft = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ? min(r2, 0.25) : r2;
         profile = 1.0 / max(d2, r2_soft);
     }
-    float lit = profile * max(dot(shaded, dir), 0.0) * window;
+    // Tame grazing bump-map shadow terminator when shaded != geometric normal n (identity when shaded == n).
+    float cos_l = mix(fl, max(dot(shaded, dir), 0.0), smoothstep(0.02, 0.35, fl));
+    float lit = profile * cos_l * window;
     if (lit <= 0.0)
         return vec3(0.0);
     // (the flashlight LT2_FLASHLIGHT_GAIN times its derived power: the game's light reads dim beside a torch
