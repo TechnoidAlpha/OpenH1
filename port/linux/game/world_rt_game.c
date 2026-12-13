@@ -4260,15 +4260,81 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 		memcpy(wakes, water_wakes, copy_count * sizeof(wakes[0]));
 	return copy_count;
 }
+/* Engine-side portal-PVS sky visibility: returns 1 if any live-visible cluster OR any
+ * 1-hop PVS neighbor of a live-visible cluster has a sky (conservative: catches sunlight
+ * streaming through a doorway behind the camera onto a visible indoor floor), or if BSP
+ * cluster visibility is unavailable; returns 0 when deep indoors with zero portal line of
+ * sight to any sky cluster so Vulkan can compile out sun shadow rays in DI, air, and glass. */
+static int world_rt_pvs_sky_visible(void)
+{
+	struct structure_bsp *bsp;
+	unsigned long *cam_pvs;
+	int use_live_vis;
+	short c;
+
+	if (render.visible_sky_index != NONE)
+		return 1;
+	bsp = global_structure_bsp_get();
+	if (!bsp || render.cluster_index == NONE ||
+		render.cluster_index < 0 || render.cluster_index >= bsp->clusters.count ||
+		bsp->cluster_data.size <= 0)
+	{
+		return 1;
+	}
+	cam_pvs = structure_bsp_get_cluster_pvs(bsp, (short)render.cluster_index);
+	if (!cam_pvs)
+		return 1;
+	use_live_vis = BIT_VECTOR_TEST_FLAG(render.visible_cluster_flags, render.cluster_index) ? 1 : 0;
+	for (c = 0; c < bsp->clusters.count; c++)
+	{
+		struct structure_cluster const *cluster;
+		unsigned long *c_pvs;
+		short p;
+
+		if (use_live_vis)
+		{
+			if (!BIT_VECTOR_TEST_FLAG(render.visible_cluster_flags, c))
+				continue;
+		}
+		else if (!BIT_VECTOR_TEST_FLAG(cam_pvs, c))
+		{
+			continue;
+		}
+		cluster = TAG_BLOCK_GET_ELEMENT(&bsp->clusters, c, struct structure_cluster);
+		if (cluster->sky_index != NONE)
+			return 1;
+		c_pvs = structure_bsp_get_cluster_pvs(bsp, c);
+		if (!c_pvs)
+			return 1;
+		for (p = 0; p < bsp->clusters.count; p++)
+		{
+			struct structure_cluster const *p_cluster;
+
+			if (!BIT_VECTOR_TEST_FLAG(c_pvs, p))
+				continue;
+			p_cluster = TAG_BLOCK_GET_ELEMENT(&bsp->clusters, p, struct structure_cluster);
+			if (p_cluster->sky_index != NONE)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 int world_rt_source_weather(struct world_rt_weather *weather)
 {
 	struct weather_particle_port_state state;
+	unsigned int sky_flags;
 
 	if (!weather)
 		return 0;
 	memset(weather, 0, sizeof(*weather));
+	sky_flags = WORLD_RT_WEATHER_FLAG_SKY_VALID |
+		(world_rt_pvs_sky_visible() ? WORLD_RT_WEATHER_FLAG_SKY_VISIBLE : 0u);
 	if (!weather_particle_systems_port_state(&state) || state.kind == _weather_particle_port_none)
-		return 0;
+	{
+		weather->flags = sky_flags;
+		return 1;
+	}
 	weather->kind = state.kind;
 	weather->precip_intensity = state.precip_intensity;
 	weather->surface_intensity = state.surface_intensity;
@@ -4281,7 +4347,8 @@ int world_rt_source_weather(struct world_rt_weather *weather)
 	weather->tint[1] = state.tint[1];
 	weather->tint[2] = state.tint[2];
 	weather->ripple_rate = state.ripple_rate;
-	weather->flags = (state.flags & _weather_particle_port_flag_visor) ? WORLD_RT_WEATHER_FLAG_VISOR : 0u;
+	weather->flags = sky_flags |
+		((state.flags & _weather_particle_port_flag_visor) ? WORLD_RT_WEATHER_FLAG_VISOR : 0u);
 	return 1;
 }
 

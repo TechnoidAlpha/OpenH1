@@ -2363,6 +2363,8 @@ wind velocity, flake size, linear tint, ripple rate, and visor gate flags */
 #define XGPU_WORLD_RT_WEATHER_RAIN 1u
 #define XGPU_WORLD_RT_WEATHER_SNOW 2u
 #define XGPU_WORLD_RT_WEATHER_FLAG_VISOR 1u
+#define XGPU_WORLD_RT_WEATHER_FLAG_SKY_VALID 2u
+#define XGPU_WORLD_RT_WEATHER_FLAG_SKY_VISIBLE 4u
 struct xgpu_world_rt_weather
 {
 	uint32_t kind;

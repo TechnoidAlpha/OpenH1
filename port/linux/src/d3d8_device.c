@@ -1212,7 +1212,9 @@ _Static_assert(sizeof(struct world_rt_weather) == sizeof(struct xgpu_world_rt_we
 	offsetof(struct world_rt_weather, flags) == offsetof(struct xgpu_world_rt_weather, flags) &&
 	WORLD_RT_WEATHER_RAIN == XGPU_WORLD_RT_WEATHER_RAIN &&
 	WORLD_RT_WEATHER_SNOW == XGPU_WORLD_RT_WEATHER_SNOW &&
-	WORLD_RT_WEATHER_FLAG_VISOR == XGPU_WORLD_RT_WEATHER_FLAG_VISOR,
+	WORLD_RT_WEATHER_FLAG_VISOR == XGPU_WORLD_RT_WEATHER_FLAG_VISOR &&
+	WORLD_RT_WEATHER_FLAG_SKY_VALID == XGPU_WORLD_RT_WEATHER_FLAG_SKY_VALID &&
+	WORLD_RT_WEATHER_FLAG_SKY_VISIBLE == XGPU_WORLD_RT_WEATHER_FLAG_SKY_VISIBLE,
 	"the renderer's weather");
 
 extern void xgpu_backend_world_rt_weather(const void *weather);

@@ -1203,10 +1203,20 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
         vec3 lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
         bool had_gi = false;
         vec3 gi_e = vec3(0.0);
-        // On static BSP hits with a warm SHaRC voxel, extract smooth indirect irradiance directly
-        // from SHaRC instead of firing a 64-wu closest-hit bounce-2 ray per glass/water pixel,
-        // while keeping crisp high-res albedo, bump normal, and live direct lamp shadows.
-        if (is_bsp)
+        // On static BSP or non-skinned static scenery hits with a warm SHaRC voxel, extract
+        // smooth indirect irradiance directly from SHaRC instead of firing a 64-wu closest-hit
+        // bounce-2 ray per glass/water pixel, while keeping crisp high-res albedo, bump normal,
+        // and live direct lamp shadows.
+        bool sharc_gi_ok = is_bsp;
+        if (!sharc_gi_ok)
+        {
+            uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+                min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+            sharc_gi_ok = (table.words[inst_at + SCENE_INSTANCE_FLAGS] &
+                (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
+                table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
+        }
+        if (sharc_gi_ok)
         {
             vec3 cached_rad;
             if (sharc_query(p, n, pass.camera[0].xyz, cached_rad) ||

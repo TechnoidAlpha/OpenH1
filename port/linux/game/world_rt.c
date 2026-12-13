@@ -498,6 +498,8 @@ this map, world_rt_material_of) */
 	unsigned long texture_evictions;
 	unsigned int sent_water_wake_count;
 	int sent_weather;
+	unsigned int sent_weather_kind;
+	unsigned int sent_weather_flags;
 	unsigned int sent_blast_count;
 	/* persistent stable-slot TLAS remapping (tombstones preserve slot indices
 	across spawns and despawns so Vulkan can refit instead of rebuilding) */
@@ -4800,15 +4802,16 @@ void world_rt_frame(unsigned long frame)
 	{
 		struct world_rt_weather weather_state;
 
-		if (world_rt_source_weather(&weather_state) && weather_state.kind != WORLD_RT_WEATHER_NONE)
+		if (world_rt_source_weather(&weather_state) &&
+			(weather_state.kind != WORLD_RT_WEATHER_NONE ||
+			 !world_rt.sent_weather ||
+			 world_rt.sent_weather_kind != weather_state.kind ||
+			 world_rt.sent_weather_flags != weather_state.flags))
 		{
 			halo_world_rt_weather(&weather_state);
 			world_rt.sent_weather = 1;
-		}
-		else if (world_rt.sent_weather)
-		{
-			halo_world_rt_weather(NULL);
-			world_rt.sent_weather = 0;
+			world_rt.sent_weather_kind = weather_state.kind;
+			world_rt.sent_weather_flags = weather_state.flags;
 		}
 	}
 	{
@@ -4951,6 +4954,8 @@ void world_rt_map_unloaded(void)
 	{
 		halo_world_rt_weather(NULL);
 		world_rt.sent_weather = 0;
+		world_rt.sent_weather_kind = WORLD_RT_WEATHER_NONE;
+		world_rt.sent_weather_flags = 0u;
 	}
 	world_rt_source_blasts_reset();
 	if (world_rt.sent_blast_count > 0)

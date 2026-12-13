@@ -211,6 +211,7 @@ static struct
 	/* unified RT weather state (xgpu_stream.h's XGPU_WORLD_AO_MESH_WEATHER) */
 	struct xgpu_world_rt_weather weather;
 	int weather_active;
+	int sky_pvs_culled;
 	int upscaler_recent;
 	int weather_visor_env;
 	struct xgpu_vulkan_image *weather_roof;
@@ -653,9 +654,19 @@ int xgpu_vulkan_lt2_view(void)
 
 void xgpu_vulkan_lt2_weather_set(const struct xgpu_world_rt_weather *weather)
 {
-	if (!weather || weather->kind == XGPU_WORLD_RT_WEATHER_NONE)
+	if (!weather)
 	{
 		memset(&lt2.weather, 0, sizeof(lt2.weather));
+		lt2.weather_active = 0;
+		lt2.sky_pvs_culled = 0;
+		return;
+	}
+	lt2.sky_pvs_culled = ((weather->flags & XGPU_WORLD_RT_WEATHER_FLAG_SKY_VALID) != 0u) &&
+		((weather->flags & XGPU_WORLD_RT_WEATHER_FLAG_SKY_VISIBLE) == 0u);
+	if (weather->kind == XGPU_WORLD_RT_WEATHER_NONE)
+	{
+		memset(&lt2.weather, 0, sizeof(lt2.weather));
+		lt2.weather.flags = weather->flags;
 		lt2.weather_active = 0;
 		return;
 	}
@@ -666,6 +677,11 @@ void xgpu_vulkan_lt2_weather_set(const struct xgpu_world_rt_weather *weather)
 int xgpu_vulkan_lt2_weather_kind(void)
 {
 	return lt2.weather_active ? (int)lt2.weather.kind : 0;
+}
+
+int xgpu_vulkan_lt2_sky_pvs_culled(void)
+{
+	return lt2.sky_pvs_culled;
 }
 
 /* ---------- the layout, made once */
@@ -4323,7 +4339,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 					di_shade_kernel = "lt2_pt_wf_di_fused.comp";
 				else if (pt.unified_di_on)
 				{
-					uint32_t shade_spec = (xgpu_vulkan_lt2_lights_sun_count() > 0 ? 1u : 0u) |
+					uint32_t shade_spec = ((xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled()) ? 1u : 0u) |
 						(use_fused_resolve ? 2u : 0u) |
 						(use_ray_sort ? 4u : 0u) |
 						(rr ? 8u : 0u) |

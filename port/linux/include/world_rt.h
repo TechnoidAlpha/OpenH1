@@ -649,6 +649,8 @@ struct xgpu_world_rt_weather): 0=none, 1=rain, 2=snow; flags bit 0 = 1P visor */
 #define WORLD_RT_WEATHER_RAIN 1u
 #define WORLD_RT_WEATHER_SNOW 2u
 #define WORLD_RT_WEATHER_FLAG_VISOR 1u
+#define WORLD_RT_WEATHER_FLAG_SKY_VALID 2u
+#define WORLD_RT_WEATHER_FLAG_SKY_VISIBLE 4u
 struct world_rt_weather
 {
 	unsigned int kind;

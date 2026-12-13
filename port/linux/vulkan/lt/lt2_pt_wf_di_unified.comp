@@ -240,8 +240,10 @@ void main()
                     }
                     else
                     {
-                        draws = (v.owner == 0u && prev_M_hint >= 8u &&
-                            abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08) ? 4 : 6;
+                        bool bsp_stable = (v.owner == 0u &&
+                            abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08);
+                        draws = (bsp_stable && prev_M_hint >= 12u) ? 2 :
+                            ((bsp_stable && prev_M_hint >= 6u) ? 4 : 6);
                     }
                 }
                 else if (v.owner == 0u && prev_M_hint >= 8u &&

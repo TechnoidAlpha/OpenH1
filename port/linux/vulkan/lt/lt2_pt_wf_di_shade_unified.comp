@@ -868,9 +868,12 @@ void main()
                     {
                         // A deferred pixel emits no bounce and still participates
                         // in temporal combination and visibility-tested spatial reuse.
-                        if (SPEC_RR && WF_GI_REFRESH != 0 && gi_eligible && !transient && samples == 1u &&
-                            (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RR)) ==
-                            (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RR) && pass.size.w == 0 && v.owner == 0u)
+                        // Enabled for both DLSS-RR and non-RR (FSR 4 / resolve_rr@0),
+                        // since resolve_rr handles M0 == 0 and updates wf_gi_confidence
+                        // identically on both paths.
+                        if (WF_GI_REFRESH != 0 && gi_eligible && !transient && samples == 1u &&
+                            (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY)) ==
+                            (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY) && pass.size.w == 0 && v.owner == 0u)
                         {
                             ivec2 prev;
                             uint frame = spec_eligible ? own.seed.x >> 1u : own.seed.x;
