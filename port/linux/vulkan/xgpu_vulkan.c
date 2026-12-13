@@ -16064,12 +16064,15 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	vk.gpu_count = count;
 	vk.queue_family = families_chosen[chosen];
 	{
-		/* Opt-in via HALO_VK_ASYNC_COMPUTE=1: live RTX 4090 A/B proved even scoped
-		   VK_SHARING_MODE_CONCURRENT on shared G-buffer/lamp/light tables + pre-DLSS
-		   queue split regresses Wavefront PT + DLSS RR by +0.9..2.0 ms across all scenes. */
+		/* On NVIDIA (Ada), VK_SHARING_MODE_CONCURRENT disables framebuffer compression and
+		   regresses Wavefront PT + DLSS RR (+0.9..2.0 ms), so async compute stays opt-in via
+		   HALO_VK_ASYNC_COMPUTE=1. On AMD RDNA (vendorID 0x1002), live 8060S A/B confirmed
+		   async air-grid overlap with FSR 4 improves frame time, so enable by default unless
+		   HALO_VK_ASYNC_COMPUTE=0 explicitly disables it. */
 		const char *async_env = getenv("HALO_VK_ASYNC_COMPUTE");
+		int is_amd = properties[chosen].vendorID == 0x1002u;
 		int async_enabled = options->create_device == NULL &&
-			(async_env && strcmp(async_env, "1") == 0);
+			(async_env ? (strcmp(async_env, "1") == 0) : is_amd);
 
 		if (async_enabled && async_families[chosen] != UINT32_MAX &&
 			async_families[chosen] != families_chosen[chosen])

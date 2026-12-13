@@ -77,9 +77,24 @@ float wf_pair_resolve(float w_sum, float pairs, float selected_target)
     return selected_target > 0.0 ? w_sum / (pairs * selected_target) : 0.0;
 }
 
-bool wf_needs_visibility(bool neighbor, bool glossy, uint meta)
+bool wf_needs_visibility(bool neighbor, bool glossy, uint meta, bool playable, uint owner,
+    ivec2 pixel, float t_max, bool is_sky)
 {
-    return neighbor || (meta & (glossy ? WF_SPEC_CARRIED : WF_GI_CARRIED)) != 0u;
+    if (neighbor)
+        return true;
+    if ((meta & (glossy ? WF_SPEC_CARRIED : WF_GI_CARRIED)) == 0u)
+        return false;
+    // Reference mode, dynamic/1P receivers, and tight contact shadows always validate immediately.
+    if (!playable || owner != 0u || (!is_sky && t_max < 0.75))
+        return true;
+    // Rapid camera translation or rotation validates immediately to prevent parallax shadow lag.
+    vec3 dcam = pass.camera[0].xyz - pass.previous[0].xyz;
+    if (dot(dcam, dcam) > 0.0064)
+        return true;
+    // Static carried BSP reservoirs validate on a staggered 2x2 (4-frame) checkerboard cadence
+    // (offset by +2 frames between Spec and GI so they never trace on the same frame).
+    uint phase = (uint(pixel.x) & 1u) + ((uint(pixel.y) & 1u) << 1u) + own.seed.x + (glossy ? 0u : 2u);
+    return (phase & 3u) == 0u;
 }
 
 void main()
@@ -662,7 +677,8 @@ void main()
                 if (t_max > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
                 {
                     bool vis_ok = true;
-                    if (wf_needs_visibility(picked_neighbor, true, spec_pos_packed.w))
+                    if (wf_needs_visibility(picked_neighbor, true, spec_pos_packed.w,
+                        playable, v.owner, pixel, t_max, is_sky))
                     {
                         wf_ray_mask = wf_path_mask(v.owner);
                         vis_ok = wf_luminance(wf_visible(origin, ray_dir, t_max, v.cone)) > 0.0;
@@ -1001,7 +1017,8 @@ void main()
                 if (t_max > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
                 {
                     bool vis_ok = true;
-                    if (wf_needs_visibility(picked_neighbor, false, gi_pos_packed.w))
+                    if (wf_needs_visibility(picked_neighbor, false, gi_pos_packed.w,
+                        playable, v.owner, pixel, t_max, is_sky))
                     {
                         wf_ray_mask = wf_path_mask(v.owner);
                         vis_ok = wf_luminance(wf_visible(origin, ray_dir, t_max, v.cone)) > 0.0;

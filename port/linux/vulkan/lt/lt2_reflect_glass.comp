@@ -27,10 +27,14 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// Specialization constant (constant_id = 0):
-//   1 = native 1x1 glass/mirror path (eliminates 3 KB LDS arrays, neighbor loops, and barriers)
-//   0 = general block path (2x2 frosted/PT glass override)
-layout(constant_id = 0) const uint GLASS_SIDE1 = 0u;
+// Specialization constant bitmask (constant_id = 0, xgpu_vulkan_lt2_reflect.c "@<hex>"):
+//   bit 0 (1): SIDE1    - native 1x1 glass/mirror path (eliminates 3 KB LDS arrays & barriers)
+//   bit 1 (2): OWN      - glass's own Fresnel in-place screen composite (strips GLASS_LIGHT path)
+//   bit 2 (4): ANCHORED - anchored cube-ratio path (strips empty-tile GLASS_LIGHT zero stores)
+layout(constant_id = 0) const uint GLASS_SPEC_FLAGS = 0xFFFFFFFFu;
+#define GLASS_SPEC_SIDE1    ((GLASS_SPEC_FLAGS & 1u) != 0u)
+#define GLASS_SPEC_OWN      ((GLASS_SPEC_FLAGS & 2u) != 0u)
+#define GLASS_SPEC_ANCHORED ((GLASS_SPEC_FLAGS & 4u) != 0u)
 
 #define LT2_GLASS_OWN_SCREEN LT2_REFLECT_GLASS_RATIO
 
@@ -164,7 +168,7 @@ void glass_store_pixel_with(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float bo
     // mirror reflection directly onto screen (LT2_GLASS_OWN_SCREEN) in place, eliminating the separate full-res
     // lt2_reflect_glass_add.comp pass and all empty-pixel writes to LT2_REFLECT_GLASS_LIGHT; own.block.w - 1 is
     // pt_mode: 0 classic/hybrid, 1 PT post-RR, 2 PT pre-RR)
-    if (own.block.w != 0)
+    if (GLASS_SPEC_OWN && own.block.w != 0)
     {
         float strength = pane_f * fade;
         if (!(strength > 0.0) || isnan(strength) || isinf(strength))
@@ -245,7 +249,7 @@ vec3 glass_trace_ray(vec3 p, vec3 l, int side, float block_alpha, out float met)
 
 void main()
 {
-    const bool IS_SIDE1 = GLASS_SIDE1 != 0u;
+    const bool IS_SIDE1 = GLASS_SPEC_SIDE1;
     int side = IS_SIDE1 ? 1 : clamp(own.block.x, 1, 4);
     bool clear_layer = (own.block.y & 1) != 0;
     ivec2 first = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * side;
@@ -321,7 +325,7 @@ void main()
     bool sg_active = subgroupAny(count > 0.0);
     if (IS_SIDE1 && !sg_active)
     {
-        if (in_bounds && own.block.z != 0)
+        if (GLASS_SPEC_ANCHORED && in_bounds && own.block.z != 0)
             imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], first, vec4(0.0));
         if (in_bounds && clear_layer && dirty_layer)
             imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], first, uvec4(0u));

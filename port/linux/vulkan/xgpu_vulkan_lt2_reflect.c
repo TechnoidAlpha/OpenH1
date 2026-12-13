@@ -93,8 +93,9 @@ static struct
 	struct xgpu_vulkan_lt2_frame kept;
 	struct xgpu_vulkan_lt2_common kept_common;
 	uint64_t kept_serial, kept_frame, last_used_frame;
-	int kept_valid, kept_pt_mode;
+	int kept_valid, kept_pt_mode, kept_camera_valid;
 	float kept_jitter_ndc[2];
+	float kept_camera[4][4];
 	struct xgpu_vulkan_image *glass_light, *glass_ratio, *glass_zero;
 	int said_glass, said_glass_own, said_water, said_water_under;
 	uint32_t said_traced_glass;
@@ -408,6 +409,13 @@ void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame, int pt_mo
 	reflect.kept_valid = 1;
 	reflect.kept_pt_mode = pt_mode;
 	reflect.kept_jitter_ndc[0] = reflect.kept_jitter_ndc[1] = 0.0f;
+	if (frame->pass)
+	{
+		memcpy(reflect.kept_camera, frame->pass->camera, sizeof(reflect.kept_camera));
+		reflect.kept_camera_valid = 1;
+	}
+	else
+		reflect.kept_camera_valid = 0;
 }
 
 void xgpu_vulkan_lt2_reflect_post_rr(const float jitter[2], uint32_t render_w, uint32_t render_h)
@@ -584,8 +592,17 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		vp[2] = (int32_t)size->width;
 		vp[3] = (int32_t)size->height;
 	}
+	char glass_key[48];
 	is_glass_kernel = !strcmp(kernel, "lt2_reflect_glass.comp");
-	dispatch_kernel = is_glass_kernel ? (block == 1u ? "lt2_reflect_glass.comp@1" : "lt2_reflect_glass.comp@0") : kernel;
+	if (is_glass_kernel)
+	{
+		uint32_t gspec = (block == 1u ? 1u : 0u) | (own_glass ? 2u : 0u) | (anchored ? 4u : 0u);
+
+		snprintf(glass_key, sizeof(glass_key), "lt2_reflect_glass.comp@%x", gspec);
+		dispatch_kernel = glass_key;
+	}
+	else
+		dispatch_kernel = kernel;
 	own_bytes = is_glass_kernel ? sizeof(own) : 8u * sizeof(own[0]);
 	clear_layer = xgpu_vulkan_image_storage(layer) ? 1 : 0;
 	memset(own, 0, sizeof(own));
@@ -750,6 +767,7 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 	const int32_t corners[4])
 {
 	uint32_t groups[3], glass;
+	int32_t bounds[4];
 	int32_t own[12];
 	int written = LT2_REFLECT_GLASS_LIGHT, ok;
 
@@ -757,17 +775,23 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 		return 0;
 	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1] || !xgpu_vulkan_image_storage(screen))
 		return 0;
-	glass = xgpu_vulkan_rt_glass_count();
-	if (!glass)
+	if (reflect.kept_camera_valid)
+		glass = xgpu_vulkan_rt_glass_screen_bounds(reflect.kept_camera, corners, rectangle, bounds);
+	else
+	{
+		glass = xgpu_vulkan_rt_glass_count();
+		memcpy(bounds, rectangle, sizeof(bounds));
+	}
+	if (!glass || bounds[2] <= bounds[0] || bounds[3] <= bounds[1])
 		return 0;
 	memset(own, 0, sizeof(own));
-	memcpy(own, rectangle, 4 * sizeof(own[0]));
+	memcpy(own, bounds, 4 * sizeof(own[0]));
 	memcpy(own + 4, corners, 4 * sizeof(own[0]));
 	own[8] = reflect.kept_pt_mode;
 	memcpy(&own[9], &reflect.kept_jitter_ndc[0], sizeof(float));
 	memcpy(&own[10], &reflect.kept_jitter_ndc[1], sizeof(float));
-	groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + 7u) / 8u;
-	groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + 7u) / 8u;
+	groups[0] = ((uint32_t)(bounds[2] - bounds[0]) + 7u) / 8u;
+	groups[1] = ((uint32_t)(bounds[3] - bounds[1]) + 7u) / 8u;
 	groups[2] = 1;
 	xgpu_vulkan_pass_owner("LT2");
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, screen);
@@ -884,7 +908,7 @@ static uint32_t lt2_reflect_water_block(struct xgpu_vulkan_image *layer)
 		 * Rippled water reflections at 2x2 (with LDS silhouette 1x1 refinement in
 		 * lt2_reflect_water.comp) save ~5-7 ms at 4K; cap automatic block at 2 so
 		 * low render scales never drop to chunky 3x3 / 4x4 water reflection tiles. */
-		if (reflect.kept_pt_mode && window >= 1920u && block < 2u)
+		if (reflect.kept_pt_mode && window >= 1280u && block < 2u)
 			block = 2u;
 		if (block > 2u)
 			block = 2u;

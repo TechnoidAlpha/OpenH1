@@ -10114,6 +10114,136 @@ uint32_t xgpu_vulkan_rt_glass_count(void)
 	return count;
 }
 
+/* Project every active traced-glass instance's world bounding sphere through the
+ * LT2 camera basis into a conservative screen-space pixel bounding box clamped to
+ * clamp_rect. Returns the number of glass instances potentially visible in the
+ * frustum (0 lets lt2_glass.comp skip completely instead of tracing 8M full-res rays). */
+uint32_t xgpu_vulkan_rt_glass_screen_bounds(const float camera[4][4], const int32_t corners[4],
+	const int32_t clamp_rect[4], int32_t out_rect[4])
+{
+	const float *eye = camera[0], *mid = camera[1], *right = camera[2], *down = camera[3];
+	float r2 = right[0] * right[0] + right[1] * right[1] + right[2] * right[2];
+	float d2 = down[0] * down[0] + down[1] * down[1] + down[2] * down[2];
+	float off_x, off_y, axis[3], a2, a_len;
+	float min_x = 1.0e9f, min_y = 1.0e9f, max_x = -1.0e9f, max_y = -1.0e9f;
+	float cw, ch;
+	uint32_t index, visible = 0;
+
+	if (!camera || !corners || !clamp_rect || !out_rect ||
+		clamp_rect[2] <= clamp_rect[0] || clamp_rect[3] <= clamp_rect[1] ||
+		corners[2] <= corners[0] || corners[3] <= corners[1] ||
+		!(r2 > 1.0e-12f) || !(d2 > 1.0e-12f))
+	{
+		if (clamp_rect && out_rect)
+			memcpy(out_rect, clamp_rect, 4 * sizeof(out_rect[0]));
+		return xgpu_vulkan_rt_glass_count();
+	}
+	off_x = (mid[0] * right[0] + mid[1] * right[1] + mid[2] * right[2]) / r2;
+	off_y = (mid[0] * down[0] + mid[1] * down[1] + mid[2] * down[2]) / d2;
+	axis[0] = mid[0] - right[0] * off_x - down[0] * off_y;
+	axis[1] = mid[1] - right[1] * off_x - down[1] * off_y;
+	axis[2] = mid[2] - right[2] * off_x - down[2] * off_y;
+	a2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+	if (!(a2 > 1.0e-12f))
+	{
+		memcpy(out_rect, clamp_rect, 4 * sizeof(out_rect[0]));
+		return xgpu_vulkan_rt_glass_count();
+	}
+	a_len = sqrtf(a2);
+	cw = (float)(corners[2] - corners[0]);
+	ch = (float)(corners[3] - corners[1]);
+
+	for (index = 0; index < rt.given_count; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const struct rt_mesh *mesh;
+		float cx, cy, cz, scale = 0.0f, rad;
+		float wx, wy, wz, dist_axis;
+		int c, ci;
+
+		if (!((given->pad & XGPU_WORLD_AO_INSTANCE_GLASS) && given->mesh < XGPU_STREAM_WORLD_AO_MESHES &&
+			(mesh = rt.meshes[given->mesh]) != NULL && !mesh->skinned &&
+			(given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT)))
+			continue;
+		for (c = 0; c < 3; c++)
+		{
+			float col2 = given->transform[0][c] * given->transform[0][c] +
+				given->transform[1][c] * given->transform[1][c] +
+				given->transform[2][c] * given->transform[2][c];
+			if (col2 > scale)
+				scale = col2;
+		}
+		rad = mesh->radius * sqrtf(scale > 0.0f ? scale : 1.0f) + 0.1f;
+		cx = given->transform[0][0] * mesh->centre[0] + given->transform[0][1] * mesh->centre[1] +
+			given->transform[0][2] * mesh->centre[2] + given->transform[0][3];
+		cy = given->transform[1][0] * mesh->centre[0] + given->transform[1][1] * mesh->centre[1] +
+			given->transform[1][2] * mesh->centre[2] + given->transform[1][3];
+		cz = given->transform[2][0] * mesh->centre[0] + given->transform[2][1] * mesh->centre[1] +
+			given->transform[2][2] * mesh->centre[2] + given->transform[2][3];
+		wx = cx - eye[0];
+		wy = cy - eye[1];
+		wz = cz - eye[2];
+		dist_axis = (wx * axis[0] + wy * axis[1] + wz * axis[2]) / a_len;
+		/* Completely behind camera plane: cannot be hit by any forward eye ray. */
+		if (dist_axis + rad <= 0.0f)
+			continue;
+		/* Sphere straddles camera near plane: conservatively keep full viewport. */
+		if (dist_axis - rad <= 0.05f)
+		{
+			memcpy(out_rect, clamp_rect, 4 * sizeof(out_rect[0]));
+			return visible + 1u;
+		}
+		/* Project all 8 corners of the conservative world AABB around the sphere. */
+		{
+			float bx0 = 1.0e9f, by0 = 1.0e9f, bx1 = -1.0e9f, by1 = -1.0e9f;
+
+			for (ci = 0; ci < 8; ci++)
+			{
+				float px = wx + ((ci & 1) ? rad : -rad);
+				float py = wy + ((ci & 2) ? rad : -rad);
+				float pz = wz + ((ci & 4) ? rad : -rad);
+				float along = (px * axis[0] + py * axis[1] + pz * axis[2]) / a2;
+				float sx, sy;
+
+				if (along <= 0.005f)
+				{
+					memcpy(out_rect, clamp_rect, 4 * sizeof(out_rect[0]));
+					return visible + 1u;
+				}
+				sx = (px * right[0] + py * right[1] + pz * right[2]) / (r2 * along) - off_x;
+				sy = (px * down[0] + py * down[1] + pz * down[2]) / (d2 * along) - off_y;
+				if (sx < bx0) bx0 = sx;
+				if (sx > bx1) bx1 = sx;
+				if (sy < by0) by0 = sy;
+				if (sy > by1) by1 = sy;
+			}
+			if (bx1 < -1.05f || bx0 > 1.05f || by1 < -1.05f || by0 > 1.05f)
+				continue;
+			visible++;
+			if (bx0 < min_x) min_x = bx0;
+			if (bx1 > max_x) max_x = bx1;
+			if (by0 < min_y) min_y = by0;
+			if (by1 > max_y) max_y = by1;
+		}
+	}
+	if (!visible)
+	{
+		out_rect[0] = out_rect[1] = out_rect[2] = out_rect[3] = 0;
+		return 0;
+	}
+	out_rect[0] = (int32_t)floorf((float)corners[0] + (min_x + 1.0f) * 0.5f * cw) - 8;
+	out_rect[1] = (int32_t)floorf((float)corners[1] + (min_y + 1.0f) * 0.5f * ch) - 8;
+	out_rect[2] = (int32_t)ceilf((float)corners[0] + (max_x + 1.0f) * 0.5f * cw) + 8;
+	out_rect[3] = (int32_t)ceilf((float)corners[1] + (max_y + 1.0f) * 0.5f * ch) + 8;
+	if (out_rect[0] < clamp_rect[0]) out_rect[0] = clamp_rect[0];
+	if (out_rect[1] < clamp_rect[1]) out_rect[1] = clamp_rect[1];
+	if (out_rect[2] > clamp_rect[2]) out_rect[2] = clamp_rect[2];
+	if (out_rect[3] > clamp_rect[3]) out_rect[3] = clamp_rect[3];
+	if (out_rect[2] <= out_rect[0] || out_rect[3] <= out_rect[1])
+		return 0;
+	return visible;
+}
+
 /* an instance as the device takes it (0: left out) */
 static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStructureInstanceKHR *instance)
 {

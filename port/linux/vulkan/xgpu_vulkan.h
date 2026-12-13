@@ -1136,6 +1136,8 @@ LT2_MOVERS_MASK); every other ray takes them by their OBJECT bit */
 /* how many of the frame's instances are traced glass (xgpu_stream.h's
 XGPU_WORLD_AO_INSTANCE_GLASS: their mask's bit 16 too) */
 uint32_t xgpu_vulkan_rt_glass_count(void);
+uint32_t xgpu_vulkan_rt_glass_screen_bounds(const float camera[4][4], const int32_t corners[4],
+	const int32_t clamp_rect[4], int32_t out_rect[4]);
 /* the level's emitters' list (lt/emitters.comp's form) in the hit table,
 made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0
