@@ -36,6 +36,7 @@
 #define WF_FLAG_PRIM_RAD         262144u
 #define WF_FLAG_PRE_TRANSP       524288u
 #define WF_FLAG_CLEAN_GUIDES     1048576u
+#define WF_FLAG_SUN_TILES        2097152u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
@@ -91,6 +92,8 @@
 #define WF_BUF_RAY_ORDER     (LT2_BUFFER_OWN_STILL + 2)
 // World-Space ReGIR 2-cascade clipmap (reuses LT2_BUFFER_OWN_VIS when legacy secondary table is bypassed)
 #define WF_BUF_REGIR         (LT2_BUFFER_OWN_VIS + 0)
+#define WF_BUF_SUN_TILES     (LT2_BUFFER_OWN_VIS + 1)
+#define WF_SUN_TILES_HALF    131072u
 #define WF_REGIR_MAGIC       0x52454731u
 #define WF_REGIR_HEADER      16u
 #define WF_REGIR_SLOTS       32u
@@ -3376,12 +3379,23 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     vec3 chosen_f = vec3(0.0), chosen_y = vec3(0.0);
     uint chosen_k = LT2_BAKE_NO_LAMP;
     float u0_bvh = use_bvh ? wf_random(h) : 0.0;
+    uint regir_base = 0u;
+    bool use_regir_bounce = use_bvh && wf_regir_cell_lookup(v.p, v.face, wf_random_pair(h), count, regir_base);
+    uint regir_stride = use_regir_bounce ? max(WF_REGIR_SLOTS / uint(max(candidates, 1)), 1u) : 1u;
+    uint regir_start = use_regir_bounce ? (uint(u0_bvh * float(regir_stride)) & (regir_stride - 1u)) : 0u;
     for (int m = 0; m < candidates; ++m)
     {
         uint k;
         float listed = 0.0;
         bool lookup = false;
-        if (use_bvh)
+        if (use_regir_bounce)
+        {
+            uint rslot = (regir_start + uint(m) * regir_stride) & (WF_REGIR_SLOTS - 1u);
+            uint rat = regir_base + rslot * 2u;
+            k = lt2_buffers[WF_BUF_REGIR].words[rat + 0u];
+            listed = uintBitsToFloat(lt2_buffers[WF_BUF_REGIR].words[rat + 1u]);
+        }
+        else if (use_bvh)
         {
             float u_bvh = fract(u0_bvh + float(m) / float(candidates));
             k = wf_lamp_bvh_draw(v.p, v.face, true, u_bvh, listed);

@@ -687,11 +687,22 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         if ((lt2_buffers[LAMPS_BUF].words[at + 31u] >> 16u) == 65535u)
         {
             near_at = at;
-            near_len = 32u;
+            // Per-triangle near list is visibility-weighted and sorted strictly largest-first
+            // by lt2_bake_near.comp: scanning top 10 lamps (with 90% CDF early-out) cuts glass
+            // reflection lamp bandwidth ~3x with zero shimmer.
+            near_len = 10u;
         }
     }
     if (near_len == 0u)
+    {
+        // Reflected non-BSP models/scenery have no per-triangle near list: recover smooth
+        // static-lamp irradiance from the warm world-space SHaRC cache instead of returning 0.
+        vec3 cached_rad;
+        if (sharc_query(p, face, pass.camera[0].xyz, cached_rad) ||
+            sharc_query_lod(p, face, pass.camera[0].xyz, 1, cached_rad))
+            return min(max(cached_rad, vec3(0.0)) * 1.35, vec3(6.0));
         return vec3(0.0);
+    }
     vec3 origin = p + face * lt2_ray_lift(wide);
     uint below = 0u;
     vec3 top0_e = vec3(0.0), top0_y = vec3(0.0);
@@ -725,42 +736,45 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         vec3 y;
         vec3 lamp_e = lt2_pt_reflect_lamp_e(k, p, face, shaded, y);
         float lum = lt2_luminance(lamp_e);
-        if (!(lum > 1.0e-4))
-            continue;
-        indirect_fill += lamp_e;
-        if (lum > top0_lum)
+        if (lum > 1.0e-4)
         {
-            if (top1_lum > 0.0 && rest_taken < 6 && (!is_vose || top1_w >= 16u))
+            indirect_fill += lamp_e;
+            if (lum > top0_lum)
             {
-                rest_e += top1_e;
+                if (top1_lum > 0.0 && rest_taken < 5 && (!is_vose || top1_w >= 16u))
+                {
+                    rest_e += top1_e;
+                    rest_taken++;
+                }
+                top1_e = top0_e;
+                top1_y = top0_y;
+                top1_lum = top0_lum;
+                top1_w = top0_w;
+                top0_e = lamp_e;
+                top0_y = y;
+                top0_lum = lum;
+                top0_w = cell_w;
+            }
+            else if (lum > top1_lum)
+            {
+                if (top1_lum > 0.0 && rest_taken < 5 && (!is_vose || top1_w >= 16u))
+                {
+                    rest_e += top1_e;
+                    rest_taken++;
+                }
+                top1_e = lamp_e;
+                top1_y = y;
+                top1_lum = lum;
+                top1_w = cell_w;
+            }
+            else if (rest_taken < 5 && (!is_vose || cell_w >= 16u))
+            {
+                rest_e += lamp_e;
                 rest_taken++;
             }
-            top1_e = top0_e;
-            top1_y = top0_y;
-            top1_lum = top0_lum;
-            top1_w = top0_w;
-            top0_e = lamp_e;
-            top0_y = y;
-            top0_lum = lum;
-            top0_w = cell_w;
         }
-        else if (lum > top1_lum)
-        {
-            if (top1_lum > 0.0 && rest_taken < 6 && (!is_vose || top1_w >= 16u))
-            {
-                rest_e += top1_e;
-                rest_taken++;
-            }
-            top1_e = lamp_e;
-            top1_y = y;
-            top1_lum = lum;
-            top1_w = cell_w;
-        }
-        else if (rest_taken < 6 && (!is_vose || cell_w >= 16u))
-        {
-            rest_e += lamp_e;
-            rest_taken++;
-        }
+        if (!is_vose && m >= 3u && upto >= 59000u)
+            break;
     }
     vec3 e = rest_e;
     if (top0_lum > 0.0)
@@ -772,7 +786,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     }
     if (top1_lum > 0.0)
     {
-        if (top1_lum > 0.35 * top0_lum)
+        if (top1_lum > 0.65 * top0_lum)
         {
             vec3 to = top1_y - origin;
             float d = length(to);
@@ -780,7 +794,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
                 e += top1_e;
         }
         else
-            e += top1_e * 0.5;
+            e += top1_e * 0.65;
     }
     return e;
 }
