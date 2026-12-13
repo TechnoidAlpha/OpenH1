@@ -576,7 +576,9 @@ static void *rr_create(VkCommandBuffer commands, const struct openh1_dlss_rr_cre
 	NVSDK_NGX_Result result;
 	const char *ae_env = getenv("HALO_PT_RR_AUTO_EXPOSURE");
 	int auto_exp = !(ae_env && strcmp(ae_env, "0") == 0);
-	int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted |
+	int linear_depth = create->linear_depth != 0;
+	int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+		(linear_depth ? 0 : NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) |
 		NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
 		(auto_exp ? NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0);
 	size_t index;
@@ -600,7 +602,8 @@ static void *rr_create(VkCommandBuffer commands, const struct openh1_dlss_rr_cre
 		NVSDK_NGX_DLSS_Denoise_Mode_DLUnified);
 	NVSDK_NGX_Parameter_SetUI(module.parameters, NVSDK_NGX_Parameter_DLSS_Roughness_Mode,
 		NVSDK_NGX_DLSS_Roughness_Mode_Packed);
-	NVSDK_NGX_Parameter_SetUI(module.parameters, NVSDK_NGX_Parameter_Use_HW_Depth, NVSDK_NGX_DLSS_Depth_Type_HW);
+	NVSDK_NGX_Parameter_SetUI(module.parameters, NVSDK_NGX_Parameter_Use_HW_Depth,
+		linear_depth ? NVSDK_NGX_DLSS_Depth_Type_Linear : NVSDK_NGX_DLSS_Depth_Type_HW);
 	result = NVSDK_NGX_VULKAN_CreateFeature1(module.device, commands, NVSDK_NGX_Feature_RayReconstruction,
 		module.parameters, &handle);
 	/* (the denoise mode off again for Super Resolution's next feature: the

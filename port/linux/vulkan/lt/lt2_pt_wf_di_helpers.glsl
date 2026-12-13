@@ -63,6 +63,22 @@ bool wf_di_offer(float target, float u, inout float total)
     return u * total < target;
 }
 
+// Single-uniform inverse-CDF reservoir step: preserves Uniform(0,1) across all candidates
+// so one STBN scalar stratifies multi-light RIS cleanly across neighboring pixels.
+bool wf_di_offer_stbn(float w, inout float u, inout float total)
+{
+    float prev = total;
+    total += w;
+    float scaled = u * total;
+    if (scaled < w)
+    {
+        u = clamp(scaled / max(w, 1.0e-30), 0.0, 0.99999994);
+        return true;
+    }
+    u = clamp((scaled - w) / max(prev, 1.0e-30), 0.0, 0.99999994);
+    return false;
+}
+
 vec3 wf_di_resolve(vec3 lobe, float target, float total, vec3 transmission)
 {
     return (lobe / target) * total * transmission;

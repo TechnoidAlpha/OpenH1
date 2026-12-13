@@ -155,5 +155,5 @@ void main()
         }
     }
     wf_shade_secondary_vertex(v, m.emission, vec3(weight_h), vec3(through_h),
-        ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t);
+        ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t, cone.y);
 }

@@ -10,6 +10,7 @@
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
 #include "lt2_material.glsl"
+#include "lt2_pt_reproject.glsl"
 #include "fog.glsl"
 #include "pt_display.glsl"
 #include "lt2_pt_wf_common.glsl"
@@ -118,7 +119,29 @@ void main()
                 bounce_d += rgb;
         }
     }
-    float hit_distance = spec_hit_distance > 0.0 ? spec_hit_distance : any_hit_distance;
+    float hit_distance = spec_hit_distance;
+    if (rr_guides && !(hit_distance > 0.0))
+    {
+        bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+        if (glossy_surface && !rough_fold && (own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0)
+        {
+            ivec2 prev;
+            if (previous_pixel(pixel, v.p, v.owner, guide.w, prev))
+            {
+                uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
+                float expected = lt2_first_person(v.owner) ? uintBitsToFloat(surf0.y)
+                    : length(v.p - pass.previous[0].xyz);
+                if (wf_di_surf_match(surf0, prev_surf, expected, v.roughness))
+                {
+                    float prev_d = lt2_fetch(WF_IMG_RR_DIST_PREV, prev).r;
+                    if (prev_d > 0.0 && !isnan(prev_d) && !isinf(prev_d))
+                        hit_distance = prev_d;
+                }
+            }
+        }
+        if (!(hit_distance > 0.0) && glossy_surface)
+            hit_distance = any_hit_distance;
+    }
 
     float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
     vec3 bd = bounce_d * inv_samples;

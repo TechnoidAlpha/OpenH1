@@ -66,8 +66,7 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
         vec3 d, s;
         if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
             continue;
-        float u_i = i == 0u ? u_pick : wf_random(h);
-        if (wf_di_offer(light.target * w_scale, u_i, total))
+        if (wf_di_offer_stbn(light.target * w_scale, u_pick, total))
         {
             selected = light;
             diffuse = d;
@@ -782,7 +781,11 @@ void main()
                         }
                         bool transmit = v.foliage && samples == 1u && wf_random(rh) < 0.35;
                         vec3 hemi_n = transmit ? -v.n : v.n;
-                        ray = wf_cosine(hemi_n, wf_sample_pair(pixel, 1u + i * 2u));
+                        vec3 hemi_face = transmit ? -v.face : v.face;
+                        vec2 u_diff = wf_sample_pair(pixel, 1u + i * 2u);
+                        ray = wf_cosine(hemi_n, u_diff);
+                        if (dot(hemi_face, ray) <= 0.0)
+                            ray = wf_cosine(hemi_face, u_diff);
                         if (transmit)
                         {
                             origin = v.p - v.face * wf_lift(v.p);
@@ -790,7 +793,7 @@ void main()
                         }
                         else
                             weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);
-                        if (dot(transmit ? -v.face : v.face, ray) <= 0.0)
+                        if (dot(hemi_face, ray) <= 0.0)
                             valid = false;
                     }
                     if (!valid || (glossy && dot(v.face, ray) <= 0.0) || all(lessThanEqual(weight, vec3(0.0))) ||

@@ -383,6 +383,8 @@ enum
 	XGPU_VULKAN_FORMAT_S8,
 	/* Primary specular ray distance for DLSS Ray Reconstruction, in world units. */
 	XGPU_VULKAN_FORMAT_R16F,
+	/* Linear view-space depth for DLSS Ray Reconstruction, in world units. */
+	XGPU_VULKAN_FORMAT_R32F,
 	XGPU_VULKAN_FORMAT_COUNT
 };
 

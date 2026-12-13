@@ -312,7 +312,7 @@ static struct
 	uint32_t number;
 	struct xgpu_vulkan_buffer *cube_roughness;
 	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
-	struct xgpu_vulkan_image *rr_guides[4], *rr_pre_transp, *rr_denoised;
+	struct xgpu_vulkan_image *rr_guides[4], *rr_distance[2], *rr_depth, *rr_pre_transp, *rr_denoised;
 	struct xgpu_vulkan_image *di_res[2], *di_surf[2], *wf_mat, *wf_prim_rad;
 	struct xgpu_vulkan_image *gi_res_pos[2], *gi_res_rad[2];
 	struct xgpu_vulkan_image *spec_res_pos[2], *spec_res_rad[2];
@@ -3446,23 +3446,42 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 
 	if (rr && frame->scale == 1)
 	{
-		static const int rr_slots[4] = {
+		static const int rr_slots[3] = {
 			LT2_IMAGE_PT_RR_NORMAL, LT2_IMAGE_PT_RR_DIFFUSE,
-			LT2_IMAGE_PT_RR_SPECULAR, LT2_IMAGE_PT_RR_DISTANCE
+			LT2_IMAGE_PT_RR_SPECULAR
 		};
 		int ok = 1;
 
-		for (k = 0; k < 4; ++k)
+		for (k = 0; k < 3; ++k)
 		{
-			uint8_t format = rr_slots[k] == LT2_IMAGE_PT_RR_DISTANCE ? XGPU_VULKAN_FORMAT_R16F :
-				XGPU_VULKAN_FORMAT_RGBA16F;
-			pt.rr_guides[k] = xgpu_vulkan_lt2_image(pt.rr_guides[k], format, frame->full_width, frame->full_height);
+			pt.rr_guides[k] = xgpu_vulkan_lt2_image(pt.rr_guides[k], XGPU_VULKAN_FORMAT_RGBA16F,
+				frame->full_width, frame->full_height);
 			if (!pt.rr_guides[k] || !xgpu_vulkan_image_storage(pt.rr_guides[k]))
 			{
 				ok = 0;
 				break;
 			}
 			xgpu_vulkan_lt2_set_image(frame, rr_slots[k], pt.rr_guides[k]);
+		}
+		for (k = 0; ok && k < 2; ++k)
+		{
+			pt.rr_distance[k] = xgpu_vulkan_lt2_image(pt.rr_distance[k], XGPU_VULKAN_FORMAT_R16F,
+				frame->full_width, frame->full_height);
+			if (!pt.rr_distance[k] || !xgpu_vulkan_image_storage(pt.rr_distance[k]))
+				ok = 0;
+		}
+		if (ok)
+		{
+			pt.rr_depth = xgpu_vulkan_lt2_image(pt.rr_depth, XGPU_VULKAN_FORMAT_R32F,
+				frame->full_width, frame->full_height);
+			if (!pt.rr_depth || !xgpu_vulkan_image_storage(pt.rr_depth))
+				ok = 0;
+		}
+		if (ok)
+		{
+			pt.rr_guides[3] = pt.rr_distance[curr_idx];
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_RR_DISTANCE, pt.rr_distance[curr_idx]);
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_RR_DEPTH, pt.rr_depth);
 		}
 		fuse_rr = ok;
 		if (fuse_rr)
@@ -3526,6 +3545,8 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 		else
 			pt.spec_valid = 0;
 	}
+	if (fuse_rr && !use_spec)
+		xgpu_vulkan_lt2_set_image(frame, img_spec_res_pos_prev, pt.rr_distance[prev_idx]);
 	if (out_fuse_rr)
 		*out_fuse_rr = fuse_rr;
 	if (out_use_gi)
@@ -3615,8 +3636,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	struct pt_wf_args wf;
 	uint32_t sharc_groups[3] = { 262144u / 64u, 1u, 1u };
 	uint32_t sharc_params[4] = { 0u, 64u, 180u, 0u };
-	int writes_di[6];
-	int writes_di_raygen[13];
+	int writes_di[7];
+	int writes_di_raygen[14];
 	int writes_trace[8];
 	int writes_shade_bsp[7];
 	int writes_shade_model[6];
@@ -3814,6 +3835,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	writes_di[3] = LT2_IMAGE_PT_RR_NORMAL;
 	writes_di[4] = LT2_IMAGE_PT_RR_DIFFUSE;
 	writes_di[5] = LT2_IMAGE_PT_RR_SPECULAR;
+	writes_di[6] = LT2_IMAGE_PT_RR_DEPTH;
 	writes_di_raygen[0] = use_fused_resolve ? img_prim_rad : LT2_IMAGE_FINAL;
 	writes_di_raygen[1] = LT2_IMAGE_META;
 	writes_di_raygen[2] = LT2_WRITES_BUFFER(slot_counts);
@@ -3833,6 +3855,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			writes_di_raygen[di_raygen_wc++] = LT2_IMAGE_PT_RR_NORMAL;
 			writes_di_raygen[di_raygen_wc++] = LT2_IMAGE_PT_RR_DIFFUSE;
 			writes_di_raygen[di_raygen_wc++] = LT2_IMAGE_PT_RR_SPECULAR;
+			writes_di_raygen[di_raygen_wc++] = LT2_IMAGE_PT_RR_DEPTH;
 		}
 	}
 	writes_trace[0] = LT2_WRITES_BUFFER(slot_counts);
@@ -4046,7 +4069,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		 * ray generation in ONE single pass (no global barrier between di_unified & di_shade). */
 		if (!use_fused_di && !xgpu_vulkan_lt2_dispatch(frame,
 			pt.unified_di_on ? "lt2_pt_wf_di_unified.comp" : "lt2_pt_wf_di.comp",
-			groups, &wf, sizeof(wf), writes_di, fuse_rr_guides ? 6 : 3))
+			groups, &wf, sizeof(wf), writes_di, fuse_rr_guides ? 7 : 3))
 			return 0;
 		for (y0 = (uint32_t)frame->rectangle[1]; y0 < (uint32_t)frame->rectangle[3]; y0 += stripe_h)
 		{
@@ -4271,6 +4294,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		guides.diffuse_albedo = pt.rr_guides[1];
 		guides.specular_albedo = pt.rr_guides[2];
 		guides.hit_distance = pt.rr_guides[3];
+		guides.linear_depth = pt.rr_depth;
 		guides.pre_transp = pt.composed_in_lt2 ? pt.rr_pre_transp : NULL;
 		{
 			const char *lin_env = getenv("HALO_PT_LINEAR_RR_OUT");

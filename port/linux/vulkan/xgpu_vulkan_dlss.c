@@ -91,7 +91,7 @@ static struct
 		char version[64];
 		uint32_t seen_width, seen_height;
 		uint64_t seen_frame, guide_frame, last_frame, linear_frame;
-		int linear_pending;
+		int linear_pending, linear_depth;
 		struct xgpu_vulkan_image *linear_target, *linear_source, *linear_albedo;
 		struct xgpu_vulkan_dlss_pt_frame pt;
 		void *feature;
@@ -792,6 +792,9 @@ static int rr_camera(const struct xgpu_vulkan_fsr_frame *view, struct openh1_dls
 	float near = view->near_plane, far = view->far_plane;
 	int axis, k;
 
+	const char *yup_env = getenv("HALO_PT_RR_CAMERA_YUP");
+	int y_up = !(yup_env && strcmp(yup_env, "0") == 0);
+
 	if (!(far > near && near > 0.0f))
 		return 0;
 	/* The raster's middle ray includes the viewport offset and the current
@@ -807,7 +810,7 @@ static int rr_camera(const struct xgpu_vulkan_fsr_frame *view, struct openh1_dls
 		offset[axis] = (camera[1][0]*v[0] + camera[1][1]*v[1] + camera[1][2]*v[2]) / squared;
 		for (k = 0; k < 3; k++)
 		{
-			axes[axis][k] = v[k];
+			axes[axis][k] = (axis == 1 && y_up) ? -v[k] : v[k];
 			axes[2][k] -= offset[axis] * v[k];
 		}
 	}
@@ -822,13 +825,14 @@ static int rr_camera(const struct xgpu_vulkan_fsr_frame *view, struct openh1_dls
 		for (k = 0; k < 3; k++)
 			frame->world_to_view[12 + axis] -= camera[0][k] * frame->world_to_view[k*4 + axis];
 	}
-	/* NGX row-vector matrices, matching the raster depth (reversed, finite
-	   far plane) and the same jitter sign used for Super Resolution. */
+	/* NGX row-vector matrices (D3D left-handed: +X right, +Y up, +Z forward,
+	   matching framegen_camera), unjittered, reversed finite depth. */
 	frame->world_to_view[15] = 1.0f;
 	frame->view_to_clip[0] = length[2] / length[0];
 	frame->view_to_clip[5] = length[2] / length[1];
 	frame->view_to_clip[8] = -offset[0] - 2.0f * view->jitter[0] / frame->render[0];
-	frame->view_to_clip[9] = -offset[1] - 2.0f * view->jitter[1] / frame->render[1];
+	frame->view_to_clip[9] = y_up ? (offset[1] + 2.0f * view->jitter[1] / frame->render[1])
+		: (-offset[1] - 2.0f * view->jitter[1] / frame->render[1]);
 	frame->view_to_clip[10] = -near / (far - near);
 	frame->view_to_clip[11] = 1.0f;
 	frame->view_to_clip[14] = near * far / (far - near);
@@ -858,16 +862,27 @@ static uint32_t rr_preset_from_env(void)
 	return (uint32_t)strtoul(env, NULL, 10);
 }
 
+static int rr_linear_depth_want(void)
+{
+	const char *env;
+
+	if (!dlss.calls || dlss.calls->abi < 5)
+		return 0;
+	env = getenv("HALO_PT_RR_LINEAR_DEPTH");
+	return !(env && strcmp(env, "0") == 0);
+}
+
 /* Allocate the feature before PT is allowed to bypass its resolve. Resizes
    and cold starts get an ordinary playable frame while this occurs. */
 static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int direct)
 {
-	struct openh1_dlss_rr_create create = { { w, h }, { ow, oh }, rr_preset_from_env() };
+	struct openh1_dlss_rr_create create = { { w, h }, { ow, oh }, (int)rr_preset_from_env(), rr_linear_depth_want() };
 	VkCommandBuffer commands;
 	int ok;
 	if (dlss.rr.feature && dlss.rr.decoded.width == w && dlss.rr.decoded.height == h &&
 		dlss.rr.bias_mask.width == w && dlss.rr.bias_mask.height == h &&
-		dlss.rr.denoised.width == ow && dlss.rr.denoised.height == oh && (direct || dlss.rr.encoded.image))
+		dlss.rr.denoised.width == ow && dlss.rr.denoised.height == oh && (direct || dlss.rr.encoded.image) &&
+		dlss.rr.linear_depth == create.linear_depth)
 		return 1;
 	if (!dlss.rr.transfer && !rr_prepare())
 		return 0;
@@ -881,6 +896,7 @@ static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int direct)
 		(dlss.rr.feature = dlss.calls->rr_create(commands, &create)) != NULL;
 	xgpu_vulkan_outside_end(commands);
 	dlss.rr.preset = create.preset;
+	dlss.rr.linear_depth = ok ? create.linear_depth : 0;
 	dlss.rr.fresh = 1;
 	return ok;
 }
@@ -894,7 +910,9 @@ static int rr_size(struct xgpu_vulkan_image *image, uint32_t width, uint32_t hei
 static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dlss_output **corrected)
 {
 	const struct xgpu_vulkan_dlss_pt_frame *pt = &dlss.rr.pt;
-	struct xgpu_vulkan_image *read[8] = { view->color, view->depth, view->motion, pt->normal_roughness,
+	int use_linear_depth = dlss.rr.linear_depth && pt->linear_depth != NULL;
+	struct xgpu_vulkan_image *depth_src = use_linear_depth ? pt->linear_depth : view->depth;
+	struct xgpu_vulkan_image *read[8] = { view->color, depth_src, view->motion, pt->normal_roughness,
 		pt->diffuse_albedo, pt->specular_albedo, pt->hit_distance, pt->pre_transp };
 	uint32_t read_count = 7u + (pt->pre_transp ? 1u : 0u);
 	struct xgpu_vulkan_image *write[] = { view->destination };
@@ -919,7 +937,7 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 		view->destination_rectangle[0] || view->destination_rectangle[1] ||
 		view->destination_rectangle[2] != (int32_t)output->width ||
 		view->destination_rectangle[3] != (int32_t)output->height;
-	ok = !resized && rr_camera(view, &frame);
+	ok = !resized && (!dlss.rr.linear_depth || use_linear_depth) && rr_camera(view, &frame);
 	for (i = 0; i < read_count; i++)
 		ok = ok && rr_size(read[i], render->width, render->height);
 	if (ok && dlss.calls && dlss.calls->abi >= 4 && pt->pre_transp && dlss.rr.bias_mask.view &&
@@ -946,7 +964,7 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 			dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		frame.color = rr_image(&dlss.rr.decoded);
 		frame.output = linear_out ? image_of(pt->denoised, VK_IMAGE_ASPECT_COLOR_BIT) : rr_image(&dlss.rr.denoised);
-		frame.depth = image_of(view->depth, VK_IMAGE_ASPECT_DEPTH_BIT);
+		frame.depth = image_of(depth_src, use_linear_depth ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
 		frame.motion = image_of(view->motion, VK_IMAGE_ASPECT_COLOR_BIT);
 		frame.normal_roughness = image_of(pt->normal_roughness, VK_IMAGE_ASPECT_COLOR_BIT);
 		frame.specular_hit_distance = image_of(pt->hit_distance, VK_IMAGE_ASPECT_COLOR_BIT);

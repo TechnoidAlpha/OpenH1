@@ -57,6 +57,7 @@
 #define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)
 #define WF_IMG_GI_RES_RAD_CURR   (LT2_IMAGE_OWN_MOVERS + 5)
 #define WF_IMG_SPEC_RES_POS_PREV (LT2_IMAGE_OWN_STILL + 4)
+#define WF_IMG_RR_DIST_PREV      WF_IMG_SPEC_RES_POS_PREV
 #define WF_IMG_SPEC_RES_RAD_PREV (LT2_IMAGE_OWN_STILL + 5)
 #define WF_IMG_SPEC_RES_POS_CURR (LT2_IMAGE_OWN_STILL + 6)
 #define WF_IMG_SPEC_RES_RAD_CURR (LT2_IMAGE_OWN_STILL + 7)
@@ -353,7 +354,7 @@ bool wf_draw_glossy(ivec2 pixel, uint i, uint samples, uint primary_paths, bool 
         chance = 0.5;
         return wf_glossy_phase(pixel);
     }
-    float lobe = samples == 1u && spec ? wf_lobe_sample(pixel) : wf_random(rh);
+    float lobe = samples == 1u ? wf_lobe_sample(pixel) : wf_random(rh);
     if (primary_paths > 1u && chance > 0.0 && chance < 1.0)
     {
         uint paths = clamp(uint(float(primary_paths) * chance + 0.5), 1u, primary_paths - 1u);
@@ -551,6 +552,8 @@ vec3 pt_diffuse_share(PtVertex v, vec3 l)
 {
     if (all(equal(max(v.f0, v.f90), vec3(0.0))))
         return vec3(1.0);
+    if (all(equal(min(v.f0, v.f90), vec3(1.0))))
+        return vec3(0.0);
     vec3 f90_eff = mix(v.f90, v.f0, v.roughness * v.roughness * 0.65);
     vec3 h_sum = v.v + l;
     float h_len2 = dot(h_sum, h_sum);
@@ -2697,13 +2700,14 @@ WfUnifiedEval wf_unified_eval_zero()
 // A stochastic reservoir weight crossing 1 must never change the material.
 vec3 wf_unified_specular(PtVertex v, vec3 l_dir, uint cls, bool still_lamp, bool has_emitter)
 {
-    float scale = (cls == WF_DI_CLASS_CHANGING && has_emitter) ? smoothstep(0.08, 0.30, v.roughness) : 1.0;
+    float scale = (cls == WF_DI_CLASS_CHANGING && has_emitter) ? smoothstep(0.08, 0.30, v.roughness)
+        : (cls == WF_DI_CLASS_STATIC && !still_lamp) ? smoothstep(0.04, 0.20, v.roughness) : 1.0;
     if (scale == 0.0)
         return vec3(0.0);
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
     {
         if (cls == WF_DI_CLASS_STATIC)
-            v.roughness = max(v.roughness, still_lamp ? 0.10 : (lt2_first_person(v.owner) ? 0.12 : 0.16));
+            v.roughness = max(v.roughness, 0.10);
         else if (cls == WF_DI_CLASS_CHANGING)
             v.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.18);
     }
@@ -3205,17 +3209,19 @@ void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
 #endif
 
 void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_weight, vec3 ray_through,
-    uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, bool spec_capture, float hit_t)
+    uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, bool spec_capture, float hit_t,
+    float ray_cone_y)
 {
+    bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
+    float em_w = delta ? 1.0 : (specular_path ? (1.0 - smoothstep(0.04, 0.20, sqrt(max(ray_cone_y, 0.0)))) : 0.0);
 #ifdef WF_HAVE_FP16
     f16vec3 pw_h = wf_to_f16_rad(primary_weight);
     f16vec3 rt_h = wf_to_f16_rad(ray_through);
-    f16vec3 em_h = delta ? wf_to_f16_rad(max(emission_if_delta, vec3(0.0))) : f16vec3(0.0);
+    f16vec3 em_h = em_w > 0.0 ? wf_to_f16_rad(max(emission_if_delta, vec3(0.0)) * em_w) : f16vec3(0.0);
 #endif
     vec3 origin = v.p + v.face * wf_lift(v.p);
     vec3 diffuse, specular;
     uint winner;
-    bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
 #ifdef WF_HAVE_FP16
     bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && specular_path && !sharc_eligible &&
         v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
@@ -3260,7 +3266,7 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     // with view-dependent glossy specular highlights from random incoming bounce directions).
     f16vec3 sharc_rad_h = wf_to_f16_rad(v.diffuse * diffuse);
 #else
-    vec3 rad = (delta ? max(emission_if_delta, vec3(0.0)) : vec3(0.0)) + v.diffuse * diffuse + specular;
+    vec3 rad = (em_w > 0.0 ? max(emission_if_delta, vec3(0.0)) * em_w : vec3(0.0)) + v.diffuse * diffuse + specular;
     // View-independent diffuse radiance for SHaRC accumulation (never poison diffuse cache voxels
     // with view-dependent glossy specular highlights from random incoming bounce directions).
     vec3 sharc_rad = v.diffuse * diffuse;
@@ -3531,11 +3537,12 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                                 else if (need_mb_ray && have_sharc)
                                 {
                                     vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
-                                    // Strict spectral-radius contraction (<= 0.72) prevents multi-bounce energy runaway.
+                                    // Spectral-radius contraction (<= 0.92) prevents multi-bounce energy runaway
+                                    // without systematically discarding 28% of bounce-2+ indirect lighting.
                                     float mb_p_hit = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
                                         ? clamp(max(v.diffuse.r, max(v.diffuse.g, v.diffuse.b)), 0.20, 0.85)
                                         : 1.0;
-                                    vec3 mb_w = min((v.diffuse / mb_p_hit) * pt_diffuse_share(v, b_ray), vec3(0.72));
+                                    vec3 mb_w = min((v.diffuse / mb_p_hit) * pt_diffuse_share(v, b_ray), vec3(0.92));
                                     vec3 mb_add = mb_w * min(brad, vec3(8.0)) * through;
 #ifdef WF_HAVE_FP16
                                     rad_h = wf_to_f16_rad(vec3(rad_h) + mb_add);
@@ -3571,7 +3578,7 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
         // On 1/32 refresh rays, return the smooth jittered SHaRC radiance if the cell is already
         // warm so refresh pixels don't pop as single-pixel sparkles against 31/32 cached neighbors.
         // Keep close-crevice hits (hit_t < 0.06) live so contact lighting isn't washed out by SHaRC.
-        if (hit_t >= 0.06)
+        if (hit_t >= 0.06 && !specular_path)
         {
             vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
             vec3 cached_rad;

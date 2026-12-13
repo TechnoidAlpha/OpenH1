@@ -170,5 +170,5 @@ void main()
     if ((own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
         pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, ray_idx, 0x564f5445u)).yz;
     wf_shade_secondary_vertex(v, m.emission, weight_f, through_f,
-        ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t);
+        ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t, cone.y);
 }

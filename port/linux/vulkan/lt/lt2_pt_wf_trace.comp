@@ -245,7 +245,7 @@ void main()
         if (delta || (first_glossy && cone.y < 0.09 && keep_glow))
             rgb += weight * wf_path_glow(origin, dir, hit_t, cone, nearest_glass);
 
-        float dist_clamped = first_glossy ? (hit ? clamp(hit_t, 0.0, 65000.0) : 65000.0) : 0.0;
+        float dist_clamped = hit ? clamp(hit_t, 0.0, 65000.0) : 65000.0;
 
         if (!hit)
         {
