@@ -493,7 +493,8 @@ vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
         return abs(s.a) > LT2_READ_SKY_ALPHA ? s.rgb : vec3(0.0);
     }
     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
-    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
+    int vs = max(1, (r.width + air_size.x - 1) / air_size.x);
+    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / vs, (r.corners.zw + vs - 1) / vs) : r.corners;
     vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
@@ -548,7 +549,8 @@ vec3 lt2_read_sky_beams(Lt2Read r, ivec2 pixel)
         return s.a > LT2_READ_SKY_ALPHA ? max(s.rgb, vec3(0.0)) : vec3(0.0);
     }
     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
-    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
+    int vs = max(1, (r.width + air_size.x - 1) / air_size.x);
+    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / vs, (r.corners.zw + vs - 1) / vs) : r.corners;
     vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
@@ -593,7 +595,8 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
                 {
                     float dist = uintBitsToFloat(w.z);
                     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
-                    ivec4 air_corners = ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2);
+                    int vs = max(1, (r.width + air_size.x - 1) / air_size.x);
+                    ivec4 air_corners = ivec4(r.corners.xy / vs, (r.corners.zw + vs - 1) / vs);
                     vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
                     ivec2 base = ivec2(floor(at));
                     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));

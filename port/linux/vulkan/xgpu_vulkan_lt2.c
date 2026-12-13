@@ -1059,7 +1059,8 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		!strcmp(base_name, "lt2_reflect_water_trace.comp") ||
 		!strcmp(base_name, "lt2_reflect_water_shade.comp") ||
 		!strcmp(base_name, "lt2_glass.comp") ||
-		!strcmp(base_name, "lt2_lights_air.comp"))
+		!strcmp(base_name, "lt2_lights_air.comp") ||
+		!strcmp(base_name, "lt2_volume_sun.comp"))
 	{
 		memset(sg_info, 0, sizeof(*sg_info));
 		sg_info->sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;

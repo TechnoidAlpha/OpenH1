@@ -59,7 +59,8 @@ vec3 wf_compose_air_surface(ivec2 pixel, uvec4 words)
     float dist = uintBitsToFloat(words.z);
     vec2 screen = (vec2(pixel) + 0.5 - vec2(own.full_corners.xy)) * 2.0 /
         max(vec2(own.full_corners.zw - own.full_corners.xy), vec2(1.0)) - 1.0;
-    ivec4 air_corners = ivec4(pass.corners.xy / 2, (pass.corners.zw + 1) / 2);
+    int vs = max(1, (pass.size.x + air_size.x - 1) / air_size.x);
+    ivec4 air_corners = ivec4(pass.corners.xy / vs, (pass.corners.zw + vs - 1) / vs);
     vec2 at = vec2(air_corners.xy) + (screen + 1.0) * 0.5 * vec2(air_corners.zw - air_corners.xy) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
@@ -138,7 +139,8 @@ vec3 wf_compose_sky_air(ivec2 pixel, bool beams_only)
     }
     vec2 screen = (vec2(pixel) + 0.5 - vec2(own.full_corners.xy)) * 2.0 /
         max(vec2(own.full_corners.zw - own.full_corners.xy), vec2(1.0)) - 1.0;
-    ivec4 air_corners = ivec4(pass.corners.xy / 2, (pass.corners.zw + 1) / 2);
+    int vs = max(1, (pass.size.x + air_size.x - 1) / air_size.x);
+    ivec4 air_corners = ivec4(pass.corners.xy / vs, (pass.corners.zw + vs - 1) / vs);
     vec2 at = vec2(air_corners.xy) + (screen + 1.0) * 0.5 * vec2(air_corners.zw - air_corners.xy) - 0.5;
     ivec2 base = ivec2(floor(at));
     vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));

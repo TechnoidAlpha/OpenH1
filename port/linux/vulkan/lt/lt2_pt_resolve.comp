@@ -61,7 +61,7 @@ bool wg_any(bool v)
 
 // Each lane writes its own interior pixel into LDS before calling load_tile_border(),
 // so only the 36 (10x10) or 80 (12x12) border pixels are fetched from VRAM.
-void load_tile_border(ivec2 first, bool wide)
+void load_tile_border(ivec2 first, bool wide, bool load_spec)
 {
     uint border_count = wide ? 80u : 36u;
     int stride = wide ? 12 : 10;
@@ -130,7 +130,8 @@ void load_tile_border(ivec2 first, bool wide)
             }
             tile_surface[idx] = sf;
             tile_diffuse[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q));
-            tile_specular[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss));
+            if (load_spec)
+                tile_specular[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss));
         }
         else
         {
@@ -144,7 +145,8 @@ void load_tile_border(ivec2 first, bool wide)
             tile_surface[idx] = uvec4(g.z & 0xff003fffu, w.w, lt2_fetch_uint(LT2_IMAGE_VIS, q).x, w.z);
             tile_normal_pk[idx] = g.x;
             tile_diffuse[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q));
-            tile_specular[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss));
+            if (load_spec)
+                tile_specular[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss));
         }
     }
     barrier();
@@ -205,7 +207,7 @@ void main()
     uvec4 guide = uvec4(0u);
     uint mesh = 0u, material = 0u, identity = 0u, mat_tag = 0u;
     vec3 normal = vec3(0.0), face = vec3(0.0), point = vec3(0.0);
-    bool world = false, weapon = false, have_hist = false;
+    bool world = false, weapon = false, have_hist = false, px_has_spec = false;
     uint hist_frames = 0u;
     ivec2 old = ivec2(0);
     float roughness = 0.0, broad = 0.0;
@@ -228,8 +230,9 @@ void main()
             mat_tag = surf.w & 0x7Fu;
             normal = lt2_unfold(unpackSnorm2x16(mat.x));
             bool glossy_mat = ((mat.y & 0x3FFFFFFFu) != 0u) || ((mat.z & 0x3FFFFFFFu) != 0u);
-            int base_gloss = broad > 0.0 && glossy_mat ? 20 : 8;
-            int base_count = world ? 20 : base_gloss;
+            px_has_spec = glossy_mat || any(greaterThan(specular.rgb, vec3(0.0)));
+            int base_gloss = (broad > 0.0 && glossy_mat) ? 20 : (px_has_spec ? 8 : 0);
+            int base_count = world ? 20 : max(base_gloss, 8);
             if (own.seed.x != 0u && previous_pixel(p, point, words.w, mat.w, old))
             {
                 // Check 2-byte R16F length first; skip 16-byte WF_IMG_DI_SURF_PREV on empty history.
@@ -250,7 +253,7 @@ void main()
             }
             bool converged = have_hist && hist_frames >= 6u;
             count = converged ? 8 : base_count;
-            gloss_count = converged ? 8 : base_gloss;
+            gloss_count = !px_has_spec ? 0 : (converged ? 8 : base_gloss);
         }
         else
         {
@@ -261,8 +264,10 @@ void main()
             material = guide.z & 0x3fffu;
             identity = ((mesh * 0x9e3779b1u) ^ material) & 0xffffffu;
             normal = lt2_unfold(unpackSnorm2x16(guide.x));
-            int base_gloss = broad > 0.0 && (guide.z >> 24u) != 0u ? 20 : 8;
-            int base_count = world ? 20 : base_gloss;
+            bool glossy_mat = (guide.z >> 24u) != 0u;
+            px_has_spec = glossy_mat || any(greaterThan(specular.rgb, vec3(0.0)));
+            int base_gloss = (broad > 0.0 && glossy_mat) ? 20 : (px_has_spec ? 8 : 0);
+            int base_count = world ? 20 : max(base_gloss, 8);
             if (own.seed.x != 0u && previous_pixel(p, point, words.w, guide.w, old))
             {
                 uvec4 before = lt2_fetch_uint(PT_SURFACE_BEFORE, old);
@@ -280,11 +285,12 @@ void main()
             // spatial prefilter; fresh/disoccluded pixels keep the full 5x5 (20-tap) filter.
             bool converged = have_hist && hist_frames >= 6u;
             count = converged ? 8 : base_count;
-            gloss_count = converged ? 8 : base_gloss;
+            gloss_count = !px_has_spec ? 0 : (converged ? 8 : base_gloss);
         }
     }
 
     bool tile_wide = wg_any(count > 8);
+    bool tile_has_spec = wg_any(px_has_spec);
     int pad = tile_wide ? 2 : 1;
     int stride = tile_wide ? 12 : 10;
     ivec2 first = p - ivec2(gl_LocalInvocationID.xy) - ivec2(pad);
@@ -299,11 +305,12 @@ void main()
             tile_normal_pk[c_ti] = guide.x;
         }
         tile_diffuse[c_ti] = f16vec4(diffuse);
-        tile_specular[c_ti] = f16vec4(specular);
+        if (tile_has_spec)
+            tile_specular[c_ti] = f16vec4(specular);
     }
     else
         tile_surface[c_ti] = SPEC_WF_SURF ? uvec4(0u) : uvec4(0xffffffffu, 0u, 0u, 0u);
-    load_tile_border(first, tile_wide);
+    load_tile_border(first, tile_wide, tile_has_spec);
     if (!valid)
         return;
 
@@ -330,37 +337,81 @@ void main()
             ivec2(-2,0), ivec2(2,0), ivec2(0,-2), ivec2(0,2),
             ivec2(-2,-1), ivec2(2,-1), ivec2(-2,1), ivec2(2,1),
             ivec2(-1,-2), ivec2(1,-2), ivec2(-1,2), ivec2(1,2));
-        for (int i = 0; i < count; ++i)
+        // Precompute exact linear world-ray scalars outside the 8..20 tap loop,
+        // eliminating 8..20 lt2_pixel_ray() (camera_offset + normalize) calls per pixel.
+        float f_dot_r0 = 0.0, f_dot_dx = 0.0, f_dot_dy = 0.0;
+        float r02 = 1.0, r0_dx = 0.0, r0_dy = 0.0, dx2 = 0.0, dy2 = 0.0, dx_dy = 0.0;
+        float plane_tol = max(0.0001, 0.001 * depth);
+        float depth_tol = 0.008 * depth;
+        if (world)
         {
-            ivec2 q = p + neighbors[i];
+            vec2 low = vec2(pass.corners.xy), csz = vec2(pass.corners.zw) - low;
+            vec2 scr = (vec2(p) + 0.5 - low) * 2.0 / csz - 1.0;
+            vec3 r0 = pass.camera[1].xyz + pass.camera[2].xyz * scr.x + pass.camera[3].xyz * scr.y;
+            vec3 dr_dx = pass.camera[2].xyz * (2.0 / csz.x);
+            vec3 dr_dy = pass.camera[3].xyz * (2.0 / csz.y);
+            f_dot_r0 = dot(face, r0);
+            f_dot_dx = dot(face, dr_dx);
+            f_dot_dy = dot(face, dr_dy);
+            r02 = dot(r0, r0);
+            r0_dx = dot(r0, dr_dx);
+            r0_dy = dot(r0, dr_dy);
+            dx2 = dot(dr_dx, dr_dx);
+            dy2 = dot(dr_dy, dr_dy);
+            dx_dy = dot(dr_dx, dr_dy);
+        }
+        uint self_bump_pk = surf.w >> 16u;
+        int loop_count = world ? count : max(min(count, 8), gloss_count);
+        for (int i = 0; i < loop_count; ++i)
+        {
+            ivec2 dxy = neighbors[i];
+            ivec2 q = p + dxy;
             if (!inside(q, pass.rectangle))
                 continue;
             ivec2 local = q - first;
             int ti = local.y * stride + local.x;
             uvec4 surface = tile_surface[ti];
             float near_depth;
+            bool same_depth;
             if (SPEC_WF_SURF)
             {
-                if (surface.y == 0u || surface.z != words.w || (surface.w & 0x7Fu) != mat_tag ||
-                    dot(face, lt2_unfold(unpackSnorm2x16(surface.x))) < 0.94 ||
-                    dot(normal, lt2_unfold(unpackSnorm4x8(surface.w >> 16u).xy)) < 0.88)
+                if (surface.y == 0u || surface.z != words.w || (surface.w & 0x7Fu) != mat_tag)
                     continue;
                 near_depth = uintBitsToFloat(surface.y);
+                same_depth = abs(near_depth - depth) <= depth_tol;
+                if (!world && !same_depth)
+                    continue;
+                if (surface.x != words.x && dot(face, lt2_unfold(unpackSnorm2x16(surface.x))) < 0.94)
+                    continue;
+                if ((surface.w >> 16u) != self_bump_pk &&
+                    dot(normal, lt2_unfold(unpackSnorm4x8(surface.w >> 16u).xy)) < 0.88)
+                    continue;
             }
             else
             {
                 if (surface.x == 0xffffffffu || (surface.x & 0x3fffu) != material || surface.y != words.w ||
-                    surface.z != mesh || dot(normal, lt2_unfold(unpackSnorm2x16(tile_normal_pk[ti]))) < 0.94)
+                    surface.z != mesh)
                     continue;
                 near_depth = uintBitsToFloat(surface.w);
+                same_depth = abs(near_depth - depth) <= depth_tol;
+                if (!world && !same_depth)
+                    continue;
+                if (tile_normal_pk[ti] != guide.x && dot(normal, lt2_unfold(unpackSnorm2x16(tile_normal_pk[ti]))) < 0.94)
+                    continue;
             }
-            bool same_depth = abs(near_depth - depth) <= 0.008 * depth;
             float w = i < 4 ? 0.75 : i < 8 ? 0.5 : 0.30;
             // A floor viewed obliquely can span very different ray lengths.
             // Compare a BSP neighbor against the receiver's geometric plane.
-            bool diffuse_neighbor = world ?
-                abs(near_depth * dot(face, lt2_pixel_ray(q, words.w)) - plane) <= max(0.0001, 0.001 * depth) :
-                i < 8 && same_depth;
+            bool diffuse_neighbor;
+            if (world)
+            {
+                float fx = float(dxy.x), fy = float(dxy.y);
+                float fd_q = f_dot_r0 + fx * f_dot_dx + fy * f_dot_dy;
+                float r2_q = r02 + fx * (2.0 * r0_dx + fx * dx2) + fy * (2.0 * r0_dy + fy * dy2 + 2.0 * fx * dx_dy);
+                diffuse_neighbor = abs(near_depth * fd_q * inversesqrt(r2_q) - plane) <= plane_tol;
+            }
+            else
+                diffuse_neighbor = (i < 8);
             if (diffuse_neighbor)
             {
                 vec4 td = vec4(tile_diffuse[ti]);
@@ -430,7 +481,8 @@ void main()
             uint cap = lt2_first_person(words.w) ? 4u : world ? 24u : 12u;
             length_frames = min(hist_frames + 1u, cap);
             vec4 previous_d = lt2_fetch(PT_LIGHT_BEFORE, old);
-            vec3 d = previous_d.rgb, s = lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb;
+            vec3 d = previous_d.rgb;
+            vec3 s = px_has_spec ? lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb : vec3(0.0);
             // Expanding the local range slightly retains low-energy
             // histories, while bounding a shadow or muzzle flash trail.
             vec3 pad_d = 0.15 * (high_d - low_d) + 0.005;
@@ -460,8 +512,11 @@ void main()
                 specular_weight = mix(specular_weight, 1.0, fresh.y);
             }
             diffuse.rgb = mix(clamp(d, low_d - pad_d, high_d + pad_d), diffuse.rgb, diffuse_weight);
-            vec3 pad_s = 0.10 * (high_s - low_s) + 0.002;
-            specular.rgb = mix(clamp(s, low_s - pad_s, high_s + pad_s), specular.rgb, specular_weight);
+            if (px_has_spec)
+            {
+                vec3 pad_s = 0.10 * (high_s - low_s) + 0.002;
+                specular.rgb = mix(clamp(s, low_s - pad_s, high_s + pad_s), specular.rgb, specular_weight);
+            }
         }
     }
     if (SPEC_WF_SURF)

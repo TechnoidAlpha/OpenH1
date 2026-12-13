@@ -87,7 +87,7 @@ static struct
 	/* unified per-frame volumetric spotlight beams buffer (LT2_BUFFER_FRAME, up to 64 beams) */
 	struct xgpu_vulkan_buffer *beams;
 	int spots_on;
-	/* HALO_LT2_VOLUME_SCALE override (0 auto, 1 force full-res, 2 force half-res) */
+	/* HALO_LT2_VOLUME_SCALE override (0 auto, 1 force full-res, 2 force half-res, 4 force quarter-res) */
 	int vol_scale;
 	/* the sun's image made this frame */
 	int sun_now;
@@ -113,7 +113,7 @@ static void volume_settings(void)
 	volume.sun_on = !(sun && sun[0] == '0');
 	volume.spots_on = !(spots && spots[0] == '0');
 	volume.vol_scale = (vscale && *vscale) ? atoi(vscale) : 0;
-	if (volume.vol_scale != 1 && volume.vol_scale != 2)
+	if (volume.vol_scale != 1 && volume.vol_scale != 2 && volume.vol_scale != 4)
 		volume.vol_scale = 0;
 	volume.g = g ? (float)atof(g) : VOLUME_G;
 	if (!(volume.g >= 0.0f && volume.g <= 1.0f / 3.0f))
@@ -420,15 +420,19 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 		}
 	}
 
-	/* Pure PT runs at scale 1 (full render res); trace sun-in-fog / volumetric beams at half-res
-	when > 720p (1920x1080 and up) and bilateral-upsample in read (lt2_light_read.glsl).
-	HALO_LT2_VOLUME_SCALE=1 forces full-res for A/B comparison. */
+	/* Pure PT runs at scale 1 (full render res); trace sun-in-fog / volumetric beams at
+	   half-res (> 720p) or quarter-res (>= 4K, 960x540 — matching 1080p half-res density)
+	   and bilateral-upsample in read (lt2_pt_wf_compose.glsl / lt2_light_read.glsl).
+	   HALO_LT2_VOLUME_SCALE=1|2|4 overrides for A/B comparison. */
 	if (frame->scale == 1)
 	{
-		if (volume.vol_scale == 1 || volume.vol_scale == 2)
+		if (volume.vol_scale == 1 || volume.vol_scale == 2 || volume.vol_scale == 4)
 			vol_scale = volume.vol_scale;
 		else
-			vol_scale = ((uint64_t)frame->width * frame->height > 1280u * 720u) ? 2 : 1;
+		{
+			uint64_t px_area = (uint64_t)frame->width * frame->height;
+			vol_scale = (px_area >= 3840u * 2160u) ? 4 : (px_area > 1280u * 720u) ? 2 : 1;
+		}
 	}
 	else
 		vol_scale = 1;
@@ -450,7 +454,16 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	groups[0] = (uint32_t)(rx1 - rx0 + 7) / 8;
 	groups[1] = (uint32_t)(ry1 - ry0 + 7) / 8;
 	groups[2] = 1;
-	return xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_sun.comp", groups, own, sizeof(*own), written, 1);
+	{
+		uint32_t vol_spec = ((own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0) ? 1u : 0u) |
+			(beam_count_u32 > 0u ? 2u : 0u);
+		char key[40];
+
+		if (!vol_spec)
+			return 0;
+		snprintf(key, sizeof(key), "lt2_volume_sun.comp@%x", vol_spec);
+		return xgpu_vulkan_lt2_dispatch(frame, key, groups, own, sizeof(*own), written, 1);
+	}
 }
 
 void xgpu_vulkan_lt2_volume_prebind(struct xgpu_vulkan_lt2_frame *frame)
@@ -540,7 +553,9 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 void xgpu_vulkan_lt2_volume_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_grid.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@1");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@2");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@3");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_weather_precip_upsample.comp");
 }
 

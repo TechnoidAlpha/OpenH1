@@ -45,13 +45,20 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Specialization constant bitmask (constant_id = 0, xgpu_vulkan_lt2_volume.c "@<hex>"):
+//   bit 0 (1): VOL_SPEC_SUN   - trace sun-in-fog shadow edges (dead-stripped indoors / no sun)
+//   bit 1 (2): VOL_SPEC_BEAMS - tile-cull & march volumetric spotlight beams (dead-stripped when beam_count == 0)
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define VOL_SPEC_SUN   ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define VOL_SPEC_BEAMS ((LT2_SPEC_FLAGS & 2u) != 0u)
+
 // (lt/lt2_volume_grid.comp's)
 #define VOLUME_EDGES (LT2_IMAGE_OWN_VOLUME + 1)
 #define VOLUME_AIR_SUN (LT2_IMAGE_OWN_LIGHTS + 3)
 // this kernel's output (RGBA16F at the lighting's size)
 #define VOLUME_SUN (LT2_IMAGE_OWN_VOLUME + 2)
-// the halvings that find a shadow's edge in each half of a slice along the pixel's ray (to a 16th of the slice)
-#define SUN_HALVINGS 3
+// 2 halvings bisect each half-slice to 1/8 slice precision with static IGN dither (33% fewer edge shadow rays)
+#define SUN_HALVINGS 2
 
 // First sun's visibility at column col, slice s: stamped value where lit this frame, else the column's
 // carried sun visibility stored by lt2_volume_grid.comp in VOLUME_EDGES.zw (matching LT2_VOLUME_GRID).
@@ -260,18 +267,18 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen)
                     if ((edge_nbr[k][s >> 5] & bit) != 0u)
                         edge_w = max(edge_w, wx[k % 3] * wy[k / 3]);
             }
-            float t = float(s), o = fract(offset + 0.618034 * t);
-            if (start_at != s)
-                start = volume_sun_at(eye, ray, unit, seen, t, near, far, d, reach);
-            vec3 middle = volume_sun_at(eye, ray, unit, seen, t + 0.5, near, far, d, reach);
-            vec3 end = volume_sun_at(eye, ray, unit, seen, t + 1.0, near, far, d, reach);
-            vec3 pixel_light =
-                volume_sun_span(eye, ray, unit, seen, t, t + 0.5, start, middle, o, near, far, d, reach) +
-                volume_sun_span(eye, ray, unit, seen, t + 0.5, t + 1.0, middle, end, o, near, far, d, reach);
-            start = end;
-            start_at = s + 1;
-            if (edge_w > 0.0)
+            if (edge_w > 1.0e-4)
             {
+                float t = float(s), o = fract(offset + 0.618034 * t);
+                if (start_at != s)
+                    start = volume_sun_at(eye, ray, unit, seen, t, near, far, d, reach);
+                vec3 middle = volume_sun_at(eye, ray, unit, seen, t + 0.5, near, far, d, reach);
+                vec3 end = volume_sun_at(eye, ray, unit, seen, t + 1.0, near, far, d, reach);
+                vec3 pixel_light =
+                    volume_sun_span(eye, ray, unit, seen, t, t + 0.5, start, middle, o, near, far, d, reach) +
+                    volume_sun_span(eye, ray, unit, seen, t + 0.5, t + 1.0, middle, end, o, near, far, d, reach);
+                start = end;
+                start_at = s + 1;
                 vec3 cell_light = volume_sun_cells(base.xy, f.xy, s, stamp);
                 difference = relative * (pixel_light - cell_light) * edge_w;
                 if (any(isnan(difference)) || any(isinf(difference)))
@@ -807,7 +814,8 @@ void main()
     }
 
     // Runs before any out-of-bounds or first-person early return so all 64 threads participate in barrier().
-    volume_cull_tile(vol_corners, group_origin, beam_count, seen_for_tile);
+    if (VOL_SPEC_BEAMS)
+        volume_cull_tile(vol_corners, group_origin, beam_count, seen_for_tile);
 
     if (!in_bounds)
         return;
@@ -816,21 +824,25 @@ void main()
         imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(0.0));
         return;
     }
-    // Evaluate volume_sun() for BOTH surface and sky/undrawn pixels in one warp-coherent pass so
-    // subgroupMin/subgroupMax stay converged across cliff/sky silhouettes and open canyon sky behind
-    // cliffs cancels 24px froxel stairsteps cleanly.
-    float sun_seen = seen;
-    if (!surface_present)
+    vec3 sun_diff = vec3(0.0);
+    if (VOL_SPEC_SUN)
     {
-        float near = max(pass.camera[0].w, 1.0e-4);
-        float far = max(pass.camera[1].w, 2.0 * near);
-        vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
-        vec2 scr_sky = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-        float sky_ray_len = length(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, scr_sky, 1.0));
-        sun_seen = far * sky_ray_len;
+        // Evaluate volume_sun() for BOTH surface and sky/undrawn pixels in one warp-coherent pass so
+        // subgroupMin/subgroupMax stay converged across cliff/sky silhouettes and open canyon sky behind
+        // cliffs cancels 24px froxel stairsteps cleanly.
+        float sun_seen = seen;
+        if (!surface_present)
+        {
+            float near = max(pass.camera[0].w, 1.0e-4);
+            float far = max(pass.camera[1].w, 2.0 * near);
+            vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
+            vec2 scr_sky = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+            float sky_ray_len = length(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, scr_sky, 1.0));
+            sun_seen = far * sky_ray_len;
+        }
+        sun_diff = volume_sun(pixel, texel, sun_seen);
     }
-    vec3 sun_diff = volume_sun(pixel, texel, sun_seen);
-    vec3 beams = beam_count > 0u ? volume_beams(pixel, texel, surface_present ? seen : BEAM_SKY_FAR) : vec3(0.0);
+    vec3 beams = (VOL_SPEC_BEAMS && beam_count > 0u) ? volume_beams(pixel, texel, surface_present ? seen : BEAM_SKY_FAR) : vec3(0.0);
     if (surface_present)
     {
         imageStore(lt2_float_out[VOLUME_SUN], texel,
