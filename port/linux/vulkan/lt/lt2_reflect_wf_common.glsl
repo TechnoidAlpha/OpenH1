@@ -1,0 +1,468 @@
+// LT2_REFLECT_WF_COMMON.GLSL
+//
+// Shared compact packing, indirect dispatch, and lightweight trace/composite helpers
+// for Wave 17 Wavefront Glass & Water reflections. Reuses the idle PT wavefront scratch
+// buffers (WF_BUF_COUNTS/RAYS/HITS bound at LT2_BUFFER_OWN_DIRECT + 0..2).
+#ifndef LT2_REFLECT_WF_COMMON_GLSL
+#define LT2_REFLECT_WF_COMMON_GLSL
+
+#define RWF_BUF_COUNTS (LT2_BUFFER_OWN_DIRECT + 0)
+#define RWF_BUF_RAYS   (LT2_BUFFER_OWN_DIRECT + 1)
+#define RWF_BUF_HITS   (LT2_BUFFER_OWN_DIRECT + 2)
+
+#define RWF_HDR_BSP    268u
+#define RWF_HDR_MODEL  272u
+#define RWF_HDR_WATER  268u
+
+#ifndef LT2_BAKE_HEADER
+#define LT2_BAKE_HEADER 0u
+#endif
+
+#ifndef LT2_REFLECT_GLASS_LAYER
+#define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
+#define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
+#define LT2_REFLECT_GLASS_RATIO (LT2_IMAGE_OWN_REFLECT + 6)
+#endif
+
+#ifndef LT2_MASK_REFLECTIONS
+#define LT2_MASK_REFLECTIONS 0x1Bu
+#endif
+#ifndef LT2_PATH_MASK_PLAYER
+#define LT2_PATH_MASK_PLAYER 0x08u
+#endif
+#ifndef LT2_MASK_REFLECTIONS_GLASS
+#define LT2_MASK_REFLECTIONS_GLASS (LT2_MASK_REFLECTIONS & ~LT2_PATH_MASK_PLAYER)
+#endif
+#ifndef LT2_REFLECT_REACH
+#define LT2_REFLECT_REACH 4096.0
+#endif
+#ifndef LT2_REFLECT_SUN_AT_HIT
+#define LT2_REFLECT_SUN_AT_HIT 1u
+#endif
+
+float rwf_luminance(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec2 rwf_fold(vec3 n)
+{
+    vec2 p = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-8);
+    if (n.z < 0.0)
+        p = (1.0 - abs(p.yx)) * vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    return clamp(p, vec2(-1.0), vec2(1.0));
+}
+
+uint rwf_pack_rgb9e5(vec3 rgb)
+{
+    vec3 c = clamp(rgb, vec3(0.0), vec3(65408.0));
+    float max_c = max(c.r, max(c.g, c.b));
+    if (!(max_c > 0.0))
+        return 0u;
+    int exp_shared = max(-15, int(floor(log2(max_c))) + 1);
+    float denom = exp2(float(exp_shared - 9));
+    uvec3 m = uvec3(round(c / denom));
+    if (max(m.r, max(m.g, m.b)) == 512u)
+    {
+        exp_shared++;
+        denom *= 2.0;
+        m = uvec3(round(c / denom));
+    }
+    m = min(m, uvec3(511u));
+    uint exp_biased = uint(clamp(exp_shared + 15, 0, 31));
+    return m.r | (m.g << 9u) | (m.b << 18u) | (exp_biased << 27u);
+}
+
+vec3 rwf_unpack_rgb9e5(uint p)
+{
+    if (p == 0u)
+        return vec3(0.0);
+    int exp_shared = int(p >> 27u) - 15 - 9;
+    float scale = exp2(float(exp_shared));
+    return vec3(float(p & 511u), float((p >> 9u) & 511u), float((p >> 18u) & 511u)) * scale;
+}
+
+void rwf_indirect_update(uint hdr, uint new_n)
+{
+    uint new_groups = (new_n + 63u) >> 6u;
+    if (new_groups > 0u)
+    {
+        uint gx = min(new_groups, 65535u);
+        uint gy = (new_groups + 65534u) / 65535u;
+        atomicMax(lt2_buffers[RWF_BUF_COUNTS].words[hdr + 0u], gx);
+        atomicMax(lt2_buffers[RWF_BUF_COUNTS].words[hdr + 1u], gy);
+        lt2_buffers[RWF_BUF_COUNTS].words[hdr + 2u] = 1u;
+    }
+}
+
+#ifndef RWF_TRACE_ONLY
+mat4x3 rwf_instance_to_world(uint instance)
+{
+    uint at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS + SCENE_INSTANCE_TRANSFORM;
+    vec4 r0 = uintBitsToFloat(uvec4(table.words[at + 0u], table.words[at + 1u], table.words[at + 2u], table.words[at + 3u]));
+    vec4 r1 = uintBitsToFloat(uvec4(table.words[at + 4u], table.words[at + 5u], table.words[at + 6u], table.words[at + 7u]));
+    vec4 r2 = uintBitsToFloat(uvec4(table.words[at + 8u], table.words[at + 9u], table.words[at + 10u], table.words[at + 11u]));
+    return mat4x3(vec3(r0.x, r1.x, r2.x), vec3(r0.y, r1.y, r2.y), vec3(r0.z, r1.z, r2.z), vec3(r0.w, r1.w, r2.w));
+}
+#endif
+
+#ifdef RWF_TRACE_ONLY
+
+vec3 lt2_sky_radiance_lod(vec3 d, float lod)
+{
+    if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
+        return max(textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+            sky_square(normalize(d)), lod).rgb, vec3(0.0));
+    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+        return vec3(0.0);
+    vec2 q = sky_square(normalize(d)) * float(SKY_SIZE) - 0.5;
+    ivec2 i = ivec2(floor(q));
+    vec2 f = q - vec2(i);
+    ivec2 top = ivec2(SKY_SIZE - 1);
+    vec3 a = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i, ivec2(0), top), 0).rgb;
+    vec3 b = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 0), ivec2(0), top), 0).rgb;
+    vec3 c = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(0, 1), ivec2(0), top), 0).rgb;
+    vec3 e = texelFetch(lt2_float[LT2_IMAGE_SKY], clamp(i + ivec2(1, 1), ivec2(0), top), 0).rgb;
+    return max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), vec3(0.0));
+}
+
+vec3 lt2_sky_lobe(vec3 d, float alpha)
+{
+    float mip_size = float(textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x);
+    if (mip_size >= 256.0)
+    {
+        float lod = clamp(log2(max(alpha * (mip_size / 1.77245385), 1.0)), 0.0, 8.0);
+        vec3 filtered = lt2_sky_radiance_lod(d, lod);
+        float sh_w = smoothstep(0.45, 0.90, alpha);
+        if (sh_w <= 0.0 || textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+            return filtered;
+        float a2 = alpha * alpha;
+        vec3 smooth_sky = vec3(0.0);
+        vec3 u = normalize(d);
+        for (int i = 0; i < 9; i++)
+        {
+            float band = i == 0 ? 0.0 : i < 4 ? 2.0 : 6.0;
+            smooth_sky += exp(-band * a2) * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+                sky_sh_basis(i, u);
+        }
+        return max(mix(filtered, max(smooth_sky, vec3(0.0)), sh_w), vec3(0.0));
+    }
+    vec3 sharp = lt2_sky_radiance_lod(d, 0.0);
+    if (alpha <= 1.0e-2 || textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+        return sharp;
+    float a2 = alpha * alpha;
+    vec3 smooth_sky = vec3(0.0);
+    vec3 u = normalize(d);
+    for (int i = 0; i < 9; i++)
+    {
+        float band = i == 0 ? 0.0 : i < 4 ? 2.0 : 6.0;
+        smooth_sky += exp(-band * a2) * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+            sky_sh_basis(i, u);
+    }
+    return max(mix(max(smooth_sky, vec3(0.0)), sharp, exp(-12.0 * a2)), vec3(0.0));
+}
+
+#define RWF_MATERIAL_TRANSPARENT 4u
+#define RWF_TRANSMISSION_ALPHA 2u
+#define RWF_TRANSMISSION_SHAPE 3u
+#define RWF_TRANSMISSION_MODE_SHIFT 24
+#define RWF_TRANSMISSION_SCALE 127.0
+
+float rwf_pixel_angle(float width)
+{
+    return 2.0 * length(pass.camera[2].xyz) /
+        (length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)) * max(width, 1.0));
+}
+
+float rwf_ray_lift(float wide)
+{
+    return 0.004 + 1.5 * wide;
+}
+
+void rwf_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
+{
+    dx = dy = vec2(0.0);
+    vec3 plane = cross(e1, e2);
+    float area = dot(plane, plane);
+    if (area < 1.0e-24)
+        return;
+    float inv_len = inversesqrt(area);
+    vec3 n_p = plane * inv_len;
+    float dn = dot(d, n_p);
+    float cos_t = abs(dn);
+    if (cos_t < 1.0e-10)
+        return;
+    vec3 proj = d - dn * n_p;
+    float p2 = dot(proj, proj);
+    vec3 t_maj, t_min;
+    if (p2 > 1.0e-12)
+    {
+        t_maj = proj * inversesqrt(p2);
+        t_min = cross(n_p, t_maj);
+    }
+    else
+    {
+        float s = n_p.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + n_p.z), c = n_p.x * n_p.y * a;
+        t_maj = vec3(1.0 + s * n_p.x * n_p.x * a, s * c, -s * n_p.x);
+        t_min = vec3(c, s + n_p.y * n_p.y * a, -n_p.y);
+    }
+    vec3 v_maj = t_maj * (wide / max(cos_t, 0.01));
+    vec3 v_min = t_min * wide;
+    vec3 k1 = cross(e2, n_p) * inv_len;
+    vec3 k2 = cross(n_p, e1) * inv_len;
+    vec2 du1 = uv[1] - uv[0], du2 = uv[2] - uv[0];
+    dx = dot(v_maj, k1) * du1 + dot(v_maj, k2) * du2;
+    dy = dot(v_min, k1) * du1 + dot(v_min, k2) * du2;
+}
+
+uint rwf_candidate_material(rayQueryEXT q)
+{
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
+    uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
+    return HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4)) & 0xFFFFu) << 4);
+}
+
+vec4 rwf_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
+{
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
+    uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
+    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+    vec2 uv[3];
+    vec3 position[3];
+    for (int corner = 0; corner < 3; corner++)
+    {
+        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
+        uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+            uintBitsToFloat(table.words[where + 2u]), 1.0);
+    }
+    vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
+    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
+    vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
+    vec2 dx, dy;
+    rwf_cone_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
+        position[2] - position[0], uv, dx, dy);
+    uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
+    return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
+}
+
+bool rwf_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
+{
+    through = vec3(1.0);
+    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
+        return true;
+    uint at = rwf_candidate_material(q);
+    bool transparent = (table.words[at + 2u] & RWF_MATERIAL_TRANSPARENT) != 0u;
+    vec4 texel = !transparent ? rwf_candidate_texel(q, d, vec2(0.0), at) :
+        table.words[at + 4u] != 0u ? rwf_candidate_texel(q, d, cone, at) : vec4(1.0);
+    if (!transparent)
+        return texel.a > uintBitsToFloat(table.words[at + 3u]);
+    uint word = table.words[at + 15u], mode = word >> RWF_TRANSMISSION_MODE_SHIFT;
+    if (mode == RWF_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
+        return false;
+    vec3 let_through = mode == RWF_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
+        unpackUnorm4x8(word).rgb * (255.0 / RWF_TRANSMISSION_SCALE) * (mode == RWF_TRANSMISSION_SHAPE ? vec3(1.0) :
+        texel.rgb);
+    through = pow(max(let_through, vec3(0.0)), vec3(2.2));
+    return false;
+}
+
+bool rwf_trace_primary(vec3 origin, vec3 d, uint mask, vec2 cone,
+    out float t_hit, out uint primitive, out uint instance, out uint sbt, out uint custom, out uint geom,
+    out vec2 bary, out vec3 through)
+{
+    t_hit = LT2_REFLECT_REACH;
+    through = vec3(1.0);
+    vec3 through0 = vec3(1.0), through1 = vec3(1.0);
+    float t0 = 0.0, t1 = 0.0;
+    int taken = 0;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, LT2_REFLECT_REACH))
+    {
+        vec3 let_through;
+        if (rwf_candidate_taken(q, d, cone, let_through))
+            rayQueryConfirmIntersectionEXT(q);
+        else if (any(notEqual(let_through, vec3(1.0))))
+        {
+            float t = rayQueryGetIntersectionTEXT(q, false);
+            through *= let_through;
+            if (taken == 0)
+            {
+                t0 = t;
+                through0 = let_through;
+            }
+            else if (taken == 1)
+            {
+                t1 = t;
+                through1 = let_through;
+            }
+            taken++;
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        return false;
+    t_hit = rayQueryGetIntersectionTEXT(q, true);
+    primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+    instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+    sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
+    custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+    geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, true));
+    bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    if (taken > 0 && taken <= 2)
+        through = (t0 <= t_hit ? through0 : vec3(1.0)) * (taken > 1 && t1 <= t_hit ? through1 : vec3(1.0));
+    return true;
+}
+
+#endif // RWF_TRACE_ONLY
+
+#ifdef RWF_GLASS
+
+#define LT2_GLASS_F0 0.04
+#define LT2_GLASS_OWN_SCREEN LT2_REFLECT_GLASS_RATIO
+
+float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
+{
+    if (!(glass_dist > 0.01) || !all(lessThan(viewport.xy, viewport.zw)))
+        return 1.0;
+    ivec2 full_sz = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+    if (full_sz.x <= 1 || full_sz.y <= 1)
+        return 1.0;
+    ivec2 g_px = clamp(pixel, ivec2(0), full_sz - 1);
+    uvec4 cw = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px);
+    if ((cw.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(cw.w))
+        return 1.0;
+    float c_d = uintBitsToFloat(cw.z);
+    if (!(c_d > 0.0))
+        return 1.0;
+    float gap = (c_d - glass_dist) / max(glass_dist, 1.0e-3);
+    return mix(0.45, 1.0, smoothstep(0.002, 0.025, gap));
+}
+
+vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
+{
+    if (range.y == 0u)
+        return vec3(0.0);
+    float ndv = max(dot(n, view_dir), 1.0e-4);
+    const float base_alpha = 0.065;
+    const float dust_albedo = 0.035;
+    vec3 sum_glint = vec3(0.0);
+    vec3 sum_dust = vec3(0.0);
+    uint count = min(range.y, 8u);
+    for (uint i = 0u; i < count; ++i)
+    {
+        uint row = lt2_light_row(range.x + i);
+        Lt2Light lt = lt2_light_record(row);
+        int shape = int(lt.axis.w + 0.5);
+        if (shape == LT2_LIGHT_SUN)
+            continue;
+        if (lt.position.w > 0.0)
+        {
+            vec3 dl = p - lt.position.xyz;
+            float max_r = lt.position.w + max(lt.extent.x, 0.0) +
+                (shape == LT2_LIGHT_LINE ? max(lt.extent.z, 0.0) : 0.0);
+            if (dot(dl, dl) >= max_r * max_r)
+                continue;
+        }
+        Lt2LightMore lm = lt2_light_more(row);
+        if ((lm.flags & LT2_LIGHT_FLAG_NO_SPECULAR) != 0u)
+            continue;
+        vec3 q = lt2_light_nearest(lt, p);
+        vec3 e = lt2_light_unshadowed(lt, lm, q, p, n, n);
+        if (!(rwf_luminance(e) > 1.0e-5))
+            continue;
+        vec3 to_l = q - p;
+        float d2 = dot(to_l, to_l);
+        if (!(d2 > 1.0e-8))
+            continue;
+        float inv_d = inversesqrt(d2);
+        vec3 L = to_l * inv_d;
+        float ndl = max(dot(n, L), 1.0e-4);
+        float d = d2 * inv_d;
+        float alpha_eff = clamp(base_alpha + max(lt.extent.x, 0.0) / (2.0 * d + 0.25), 0.065, 0.55);
+        vec3 H_sum = view_dir + L;
+        float h2 = dot(H_sum, H_sum);
+        vec3 H = h2 > 1.0e-12 ? (H_sum * inversesqrt(h2)) : n;
+        float ndh = max(dot(n, H), 0.0);
+        float vdh = clamp(dot(view_dir, H), 0.0, 1.0);
+        float a2 = alpha_eff * alpha_eff;
+        float den = (1.0 - ndh * ndh) + ndh * ndh * a2;
+        float sv = sqrt(a2 + (1.0 - a2) * ndv * ndv);
+        float sl = sqrt(a2 + (1.0 - a2) * ndl * ndl);
+        float vis = 0.5 / max(ndl * sv + ndv * sl, 1.0e-6);
+        float f_h = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - vdh, 5.0);
+        float f_pane = 2.0 * f_h / (1.0 + f_h);
+        bool is_flashlight = (lm.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u;
+        vec3 glint = e * (f_pane * a2 * vis / max(den * den, 1.0e-10));
+        sum_glint += glint * (is_flashlight ? 1.0 : 0.65);
+        sum_dust += e * (dust_albedo * (is_flashlight ? 1.0 : 0.45));
+    }
+    if (any(isnan(sum_glint)) || any(isinf(sum_glint)))
+        sum_glint = vec3(0.0);
+    if (any(isnan(sum_dust)) || any(isinf(sum_dust)))
+        sum_dust = vec3(0.0);
+    sum_glint = max(sum_glint, vec3(0.0));
+    sum_dust = max(sum_dust, vec3(0.0));
+    float glint_lum = rwf_luminance(sum_glint);
+    if (glint_lum > 2.0)
+        sum_glint *= 2.0 / glint_lum;
+    float dust_lum = rwf_luminance(sum_dust);
+    if (dust_lum > 0.55)
+        sum_dust *= 0.55 / dust_lum;
+    vec3 total = sum_glint + sum_dust;
+    float total_lum = rwf_luminance(total);
+    if (total_lum > 2.2)
+        total *= 2.2 / total_lum;
+    return total;
+}
+
+void rwf_glass_composite_own(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, ivec4 viewport, int own_block_w)
+{
+    if (any(isnan(radiance)) || any(isinf(radiance)))
+        radiance = vec3(0.0);
+    radiance = max(radiance, vec3(0.0));
+    float rad_lum = rwf_luminance(radiance);
+    if (rad_lum > 3.0)
+        radiance *= 3.0 / rad_lum;
+
+    vec3 to_p = p - pass.camera[0].xyz;
+    float glass_dist = length(to_p);
+    vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
+    vec3 m = l - v;
+    vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
+    float edge_fade = smoothstep(0.02, 0.08, abs(dot(n, v)));
+    float border_fade = rwf_glass_border_fade(pixel, glass_dist, viewport);
+    float fade = edge_fade * border_fade;
+    float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
+    float pane_f = 2.0 * schlick / (1.0 + schlick);
+    float strength = pane_f * fade;
+    if (!(strength > 0.0) || isnan(strength) || isinf(strength))
+        return;
+
+    uvec2 light_range = lt2_lights_at(p);
+    vec3 direct_light = rwf_glass_direct_lights(p, n, -v, light_range);
+    vec3 refl_rgb = max(radiance * strength + direct_light * fade, vec3(0.0));
+    if (any(isnan(refl_rgb)) || any(isinf(refl_rgb)))
+        return;
+    vec4 screen = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
+    vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
+    int pt_mode = own_block_w - 1;
+    if (pt_mode == 2)
+        behind = pt_unshoulder(behind, true);
+    else if (pt_mode == 1)
+        behind = pt_unshoulder(min(behind, vec3(0.979)), false);
+    vec3 seen = max(behind * (1.0 - clamp(strength, 0.0, 1.0)) + refl_rgb, vec3(0.0));
+    if (pt_mode != 0)
+        seen = pt_shoulder(seen, pt_mode == 2);
+    imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
+        vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
+}
+
+#endif // RWF_GLASS
+
+#endif // LT2_REFLECT_WF_COMMON_GLSL

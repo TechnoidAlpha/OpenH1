@@ -520,6 +520,8 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamp_bvh(void);
 uint32_t xgpu_vulkan_lt2_bake_lamp_count(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_counts(void);
+int xgpu_vulkan_lt2_pt_wf_scratch(struct xgpu_vulkan_buffer **counts,
+	struct xgpu_vulkan_buffer **rays, struct xgpu_vulkan_buffer **hits, uint32_t *max_rays);
 /* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole
 (or source-only PT has published its measured emitters)
 and nothing of it is under way: no bake begun again (other lamps, the

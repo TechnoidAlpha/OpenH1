@@ -1,0 +1,146 @@
+// LT2_REFLECT_GLASS_TRACE.COMP
+//
+// Wave 17A Stage 1: Ultra-lean Wave32 trace + sky-miss composite + BSP/Model hit compaction
+// for 1x1 forward glass own reflections (replaces monolithic lt2_reflect_glass.comp@3).
+// Compiles ZERO material decoders, ZERO SHaRC, ZERO lamp loops, ZERO 2nd-bounce GI -> ~36 VGPRs.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#define LT2_OWN ivec4 rectangle; ivec4 block; ivec4 viewport;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#include "sky.glsl"
+#include "lt2_effects.glsl"
+#include "pt_display.glsl"
+#define RWF_TRACE_ONLY
+#define RWF_GLASS
+#include "lt2_reflect_wf_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy);
+    bool in_bounds = all(lessThan(pixel, own.rectangle.zw));
+    bool clear_layer = (own.block.y & 1) != 0;
+    uint max_slots = uint(own.block.x);
+
+    bool active_px = false;
+    bool dirty_layer = false;
+    vec3 p = vec3(0.0);
+    uint w_l = 0u;
+    if (in_bounds)
+    {
+        uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], pixel, 0);
+        if (w.x != 0u || w.y != 0u || w.z != 0u)
+        {
+            dirty_layer = true;
+            vec3 p_px = uintBitsToFloat(w.xyz);
+            if (!any(isnan(p_px)) && !any(isinf(p_px)))
+            {
+                p = p_px;
+                w_l = w.w;
+                active_px = true;
+            }
+        }
+        else if (w.w != 0u)
+            dirty_layer = true;
+        if (clear_layer && dirty_layer)
+            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], pixel, uvec4(0u));
+    }
+
+    if (!subgroupAny(active_px))
+        return;
+
+    bool hit = false;
+    bool is_bsp = false;
+    float t_hit = LT2_REFLECT_REACH;
+    uint primitive = 0u, instance = 0u, sbt = 0u, custom = 0u, geom = 0u;
+    vec2 bary = vec2(0.0);
+    vec3 through = vec3(1.0);
+    vec3 l = vec3(0.0, 0.0, 1.0);
+
+    if (active_px)
+    {
+        l = lt2_unfold(unpackSnorm2x16(w_l));
+        float width = float(own.viewport.z - own.viewport.x);
+        float px_ang = rwf_pixel_angle(width);
+        vec3 to_p = p - pass.camera[0].xyz;
+        float glass_dist = length(to_p);
+        float wide = px_ang * glass_dist;
+        vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
+        vec3 m = l - v;
+        vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
+        vec3 origin = p + n * rwf_ray_lift(wide);
+        vec2 refl_cone = vec2(wide, px_ang);
+
+        hit = rwf_trace_primary(origin, l, LT2_MASK_REFLECTIONS_GLASS, refl_cone,
+            t_hit, primitive, instance, sbt, custom, geom, bary, through);
+
+        if (!hit)
+        {
+            vec3 behind = lt2_sky_lobe(l, 0.0) * through;
+            vec4 effects = lt2_effects_along(origin, l, LT2_REFLECT_REACH);
+            vec3 seen = effects.rgb + effects.a * behind;
+            vec3 rad = any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
+            rwf_glass_composite_own(pixel, p, l, rad, own.viewport, own.block.w);
+        }
+        else
+        {
+            uint hit_mesh = sbt & (HIT_MESHES - 1u);
+            is_bsp = (custom == 0u) && (hit_mesh == table.words[LT2_BAKE_HEADER + 1u]);
+        }
+    }
+
+    // Subgroup-aggregated compaction: BSP hits grow UP from 0, Model hits grow DOWN from max_slots - 1.
+    uint want_bsp = (hit && is_bsp) ? 1u : 0u;
+    uint want_model = (hit && !is_bsp) ? 1u : 0u;
+
+    uint bsp_total = subgroupAdd(want_bsp);
+    uint bsp_off = subgroupExclusiveAdd(want_bsp);
+    uint bsp_base = 0u;
+    if (subgroupElect() && bsp_total > 0u)
+    {
+        bsp_base = atomicAdd(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_BSP + 3u], bsp_total);
+        rwf_indirect_update(RWF_HDR_BSP, min(bsp_base + bsp_total, max_slots));
+    }
+    uint bsp_idx = subgroupBroadcastFirst(bsp_base) + bsp_off;
+
+    uint mdl_total = subgroupAdd(want_model);
+    uint mdl_off = subgroupExclusiveAdd(want_model);
+    uint mdl_base = 0u;
+    if (subgroupElect() && mdl_total > 0u)
+    {
+        mdl_base = atomicAdd(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_MODEL + 3u], mdl_total);
+        rwf_indirect_update(RWF_HDR_MODEL, min(mdl_base + mdl_total, max_slots));
+    }
+    uint mdl_idx = subgroupBroadcastFirst(mdl_base) + mdl_off;
+
+    if (hit)
+    {
+        uint slot = is_bsp ? bsp_idx : (max_slots - 1u - mdl_idx);
+        if ((is_bsp && bsp_idx < max_slots) || (!is_bsp && mdl_idx < max_slots))
+        {
+            uint rb = slot * 8u;
+            uint hb = slot * 6u;
+            uint px_pack = (uint(pixel.x) & 0xFFFFu) | ((uint(pixel.y) & 0xFFFFu) << 16u);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 0u] = floatBitsToUint(p.x);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 1u] = floatBitsToUint(p.y);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 2u] = floatBitsToUint(p.z);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 3u] = floatBitsToUint(t_hit);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 4u] = w_l;
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 5u] = px_pack;
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 6u] = rwf_pack_rgb9e5(through);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 7u] = custom;
+
+            lt2_buffers[RWF_BUF_HITS].words[hb + 0u] = primitive;
+            lt2_buffers[RWF_BUF_HITS].words[hb + 1u] = instance;
+            lt2_buffers[RWF_BUF_HITS].words[hb + 2u] = (sbt & 0xFFFFu) | ((geom & 0xFFFFu) << 16u);
+            lt2_buffers[RWF_BUF_HITS].words[hb + 3u] = floatBitsToUint(bary.x);
+            lt2_buffers[RWF_BUF_HITS].words[hb + 4u] = floatBitsToUint(bary.y);
+        }
+    }
+}

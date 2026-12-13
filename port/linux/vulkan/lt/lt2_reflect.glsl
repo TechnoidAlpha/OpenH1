@@ -1021,53 +1021,12 @@ vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out 
     return any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
 }
 
-vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out float met, out float t_hit)
+// Shade an already-committed reflection hit (used directly by Wavefront Glass & Water shade passes
+// and by lt2_reflect_ray_behind after its primary ray walk).
+vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags,
+    Committed c, uint instance, vec3 through)
 {
-    t_hit = LT2_REFLECT_REACH;
     bool suns = (flags & LT2_REFLECT_SUN_AT_HIT) != 0u;
-    met = 0.0;
-    // (the transparent candidates' light, the first two kept with their distances: those past the hit found in the
-    // end tint nothing; past two, all of them taken)
-    vec3 through = vec3(1.0), through0 = vec3(1.0), through1 = vec3(1.0);
-    float t0 = 0.0, t1 = 0.0;
-    int taken = 0;
-    rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, LT2_REFLECT_REACH))
-    {
-        vec3 let_through;
-        if (lt2_candidate_taken(q, d, cone, true, let_through))
-            rayQueryConfirmIntersectionEXT(q);
-        else if (any(notEqual(let_through, vec3(1.0))))
-        {
-            float t = rayQueryGetIntersectionTEXT(q, false);
-            through *= let_through;
-            if (taken == 0)
-            {
-                t0 = t;
-                through0 = let_through;
-            }
-            else if (taken == 1)
-            {
-                t1 = t;
-                through1 = let_through;
-            }
-            taken++;
-        }
-    }
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-    {
-        vec3 sky = lt2_sky_lobe(d, lt2_reflect_alpha) * through;
-        met = lt2_luminance(sky) > 0.0 ? 1.0 : 0.0;
-        lt2_reflect_kind = met > 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0);
-        return sky;
-    }
-    met = 1.0;
-    Committed c = hit_committed(q);
-    t_hit = c.t;
-    uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
-    if (taken > 0 && taken <= 2)
-        through = (t0 <= c.t ? through0 : vec3(1.0)) * (taken > 1 && t1 <= c.t ? through1 : vec3(1.0));
-
     uint material;
     vec2 st, uv[3];
     vec3 position[3];
@@ -1090,6 +1049,9 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     // scan, 2nd-bounce GI ray, sun, and changing-light rays.
     if ((flags & LT2_REFLECT_PT_SHARC) != 0u)
     {
+#ifdef LT2_REFLECT_BSP_ONLY
+        bool sharc_surf = true;
+#else
         uint hit_mesh = c.sbt & (HIT_MESHES - 1u);
         bool sharc_surf = (c.custom == 0 && hit_mesh == table.words[LT2_BAKE_HEADER + 1u]);
 #ifdef LT2_REFLECT_WATER_FAST
@@ -1105,6 +1067,7 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
                 table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
         }
+#endif
         if (sharc_surf)
         {
             uint ev_bits = table.words[HIT_EVALS + material * 32u + 1u];
@@ -1144,6 +1107,9 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     vec2 dx, dy;
     cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
     Material m;
+#ifdef LT2_REFLECT_BSP_ONLY
+    m = material_environment(material, st, dx, dy, tbn, d, pass.owners.y);
+#else
     if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
     {
         vec3 si, cc;
@@ -1152,6 +1118,7 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     }
     else
         m = material_environment(material, st, dx, dy, tbn, d, pass.owners.y);
+#endif
     vec3 albedo, emission, shaded = interpolated;
     if (m.known)
     {
@@ -1164,15 +1131,10 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     else
         lt2_material_approximate(HIT_MATERIALS + (material << 4), st, dx, dy, albedo, emission);
 
-    // (its light: the still light on the structure (the custom index 0): classic's there, the lightmap's times the
-    // lightmap pass's incident shading at the hit's bump normal, as the pixels' own anchored still light is (lane C's
-    // lt2_still_lightmap_at and lt2_still_incident: the art's light), the bake's where it has no lightmap (and with the
-    // anchor off, HALO_LT2_REFLECT_ANCHOR=0, the bake's alone, as before); else, or where neither holds it, the probes.
-    // In pure wavefront PT (LT2_REFLECT_PT_SHARC), LT2_BUFFER_OWN_STILL holds SHaRC instead of the bake, so skip
-    // bake/probe lookups and shade with live direct lights + 1-bounce SHaRC multi-bounce GI.)
     vec3 e = vec3(0.0);
     bool lit = false;
     bool baked = false;
+#ifndef LT2_REFLECT_PT_ONLY
     if ((flags & LT2_REFLECT_PT_SHARC) == 0u)
     {
         if (c.custom == 0)
@@ -1197,11 +1159,19 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
             lt2_reflect_kind = c.custom == 0 ? vec3(0.0, 0.5, 0.0) : vec3(0.0, 1.0, 1.0);
         }
     }
+#endif
     uint shadow_mask = LT2_MASK_SUN & (mask | 0x03u);
     if (!lit && (flags & LT2_REFLECT_PT_SHARC) != 0u)
     {
         uint bsp_tri = 0xFFFFFFFFu;
         bool is_bsp = false;
+#ifdef LT2_REFLECT_BSP_ONLY
+        {
+            uint hit_mesh = c.sbt & (HIT_MESHES - 1u);
+            bsp_tri = c.primitive + (c.geometry == 1 ? table.words[(hit_mesh << 2) + 3u] : 0u);
+            is_bsp = true;
+        }
+#else
         if (c.custom == 0)
         {
             uint hit_mesh = c.sbt & (HIT_MESHES - 1u);
@@ -1211,11 +1181,13 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 is_bsp = true;
             }
         }
+#endif
         vec3 lamp_fill = vec3(0.0);
         vec3 lamp_e = vec3(0.0);
         bool had_gi = false;
         vec3 gi_e = vec3(0.0);
         bool sharc_gi_ok = is_bsp;
+#ifndef LT2_REFLECT_BSP_ONLY
         if (!sharc_gi_ok)
         {
             uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
@@ -1224,9 +1196,8 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
                 table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
         }
+#endif
 #ifdef LT2_REFLECT_WATER_FAST
-        // On rippled ocean reflections beyond 3 wu, a warm SHaRC voxel already holds static
-        // lamp direct light, sun, and multi-bounce GI, skipping the lamp loop and sun ray.
         if (sharc_gi_ok && c.t >= 3.0)
         {
             vec3 cached_rad;
@@ -1256,10 +1227,6 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
             }
         }
 #else
-        // On smooth glass reflections beyond 2.5 wu, keep the razor-sharp full-res albedo and
-        // emission from material_environment() while pulling shadow-tested direct + multi-bounce
-        // irradiance directly from warm SHaRC voxels (skipping lamp scan, lamp shadow ray, sun
-        // shadow ray, and 2nd-bounce GI).
         if (sharc_gi_ok && c.t >= 2.5)
         {
             vec3 cached_rad;
@@ -1311,11 +1278,8 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
         e += had_gi ? (lamp_e + gi_e) : (lamp_e * 1.15 + min(lamp_fill * 0.08, vec3(0.28)) + gi_e);
         lt2_reflect_kind = had_gi ? vec3(0.0, 1.0, 0.25) : vec3(0.5, 0.5, 0.0);
     }
-    // (the still answer has the suns in it (the lightmap's, or the bake's from its visibilities), with no ray;
-    // elsewhere one shadow ray a sun)
     if (suns && !baked)
         e += lt2_suns_at(p, n, shaded, wide, shadow_mask);
-    // (the changing lights: the muzzle flashes, plasma, explosions, the flashlight)
     if ((flags & LT2_REFLECT_LIGHTS) != 0u)
         e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u, shadow_mask);
     lt2_reflect_seen[0] = c.t < 32.0 ? vec3(c.t / 32.0) : vec3(1.0, 0.0, 0.0);
@@ -1323,6 +1287,54 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
     lt2_reflect_seen[2] = albedo;
     vec3 radiance = (emission + albedo * max(e, vec3(0.0))) * through;
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+}
+
+vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out float met, out float t_hit)
+{
+    t_hit = LT2_REFLECT_REACH;
+    met = 0.0;
+    // (the transparent candidates' light, the first two kept with their distances: those past the hit found in the
+    // end tint nothing; past two, all of them taken)
+    vec3 through = vec3(1.0), through0 = vec3(1.0), through1 = vec3(1.0);
+    float t0 = 0.0, t1 = 0.0;
+    int taken = 0;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, mask, origin, 0.0, d, LT2_REFLECT_REACH))
+    {
+        vec3 let_through;
+        if (lt2_candidate_taken(q, d, cone, true, let_through))
+            rayQueryConfirmIntersectionEXT(q);
+        else if (any(notEqual(let_through, vec3(1.0))))
+        {
+            float t = rayQueryGetIntersectionTEXT(q, false);
+            through *= let_through;
+            if (taken == 0)
+            {
+                t0 = t;
+                through0 = let_through;
+            }
+            else if (taken == 1)
+            {
+                t1 = t;
+                through1 = let_through;
+            }
+            taken++;
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        vec3 sky = lt2_sky_lobe(d, lt2_reflect_alpha) * through;
+        met = lt2_luminance(sky) > 0.0 ? 1.0 : 0.0;
+        lt2_reflect_kind = met > 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0);
+        return sky;
+    }
+    met = 1.0;
+    Committed c = hit_committed(q);
+    t_hit = c.t;
+    uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+    if (taken > 0 && taken <= 2)
+        through = (t0 <= c.t ? through0 : vec3(1.0)) * (taken > 1 && t1 <= c.t ? through1 : vec3(1.0));
+    return lt2_reflect_shade_committed(origin, d, mask, cone, flags, c, instance, through);
 }
 
 // the narrow suns' hue for their highlight (the reflect image's alpha past 1 is their luminance's: lt2_final takes it
