@@ -70,31 +70,33 @@ void main()
         if (rr_guides)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
+        if (!compose_out)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
         if (compose_out)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
         return;
     }
 
-    PtVertex v;
-    uvec4 words = uvec4(0u), guide = uvec4(0u), surf0 = uvec4(0u);
-    bool present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
-    if (present)
-    {
-        float depth0 = uintBitsToFloat(surf0.y);
-        if (!(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
-            present = false;
-    }
+    // Fetch only WF_IMG_DI_SURF_CURR unconditionally (16 B/px); defer WF_IMG_PT_MAT (16 B/px)
+    // and WF_IMG_DI_SURF_PREV (16 B/px) to pixels that actually need rough-fold or RR distance reprojection.
+    uvec4 surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+    float depth0 = uintBitsToFloat(surf0.y);
+    bool present = surf0.y != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0);
     if (!present)
     {
         if (rr_guides)
             imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
+        if (!compose_out)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
         if (compose_out)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
         return;
     }
+
+    uvec4 words = uvec4(surf0.x, LT2_INPUT_PRESENT, surf0.y, surf0.z);
+    uint owner = surf0.z;
+    float roughness = wf_surf_roughness(surf0);
 
     float spec_hit_distance = 0.0;
     float any_hit_distance = 0.0;
@@ -124,22 +126,35 @@ void main()
                 bounce_d += rgb;
         }
     }
+
+    float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
+    vec3 bd = bounce_d * inv_samples;
+    vec3 bs = bounce_s * inv_samples;
+
     float hit_distance = spec_hit_distance;
-    if (rr_guides && !(hit_distance > 0.0))
+    bool need_rr_reproj = rr_guides && !(hit_distance > 0.0) && !rough_fold;
+    bool need_fold_mat = rough_fold && any(greaterThan(bd, vec3(0.0)));
+    uvec4 mat = (need_rr_reproj || need_fold_mat) ? lt2_fetch_uint(WF_IMG_PT_MAT, pixel) : uvec4(0u);
+    vec3 f0 = (need_rr_reproj || need_fold_mat) ? wf_unpack_u10_rgb(mat.y) : vec3(0.0);
+    vec3 f90 = (need_rr_reproj || need_fold_mat) ? wf_unpack_u10_rgb(mat.z) : vec3(0.0);
+
+    if (need_rr_reproj)
     {
-        bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
-        if (glossy_surface && !rough_fold && (own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0)
+        bool glossy_surface = any(greaterThan(max(f0, f90), vec3(0.0)));
+        if (glossy_surface && (own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0)
         {
+            vec3 p = pass.camera[0].xyz + lt2_pixel_ray(pixel, owner) * depth0;
             ivec2 prev;
-            if (previous_pixel(pixel, v.p, v.owner, guide.w, prev))
+            if (previous_pixel(pixel, p, owner, mat.w, prev))
             {
-                uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
-                float expected = lt2_first_person(v.owner) ? uintBitsToFloat(surf0.y)
-                    : length(v.p - pass.previous[0].xyz);
-                if (wf_di_surf_match(surf0, prev_surf, expected, v.roughness))
+                // Fetch 2-byte R16F RR distance BEFORE 16-byte RGBA32UI prev_surf so empty
+                // histories skip the 8x wider surface fetch.
+                float prev_d = lt2_fetch(WF_IMG_RR_DIST_PREV, prev).r;
+                if (prev_d > 0.0 && prev_d < 65000.0 && !isnan(prev_d) && !isinf(prev_d))
                 {
-                    float prev_d = lt2_fetch(WF_IMG_RR_DIST_PREV, prev).r;
-                    if (prev_d > 0.0 && !isnan(prev_d) && !isinf(prev_d))
+                    uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
+                    float expected = lt2_first_person(owner) ? depth0 : length(p - pass.previous[0].xyz);
+                    if (wf_di_surf_match(surf0, prev_surf, expected, roughness))
                         hit_distance = prev_d;
                 }
             }
@@ -148,9 +163,6 @@ void main()
             hit_distance = any_hit_distance;
     }
 
-    float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
-    vec3 bd = bounce_d * inv_samples;
-    vec3 bs = bounce_s * inv_samples;
     if (playable)
     {
         // NVIDIA DLSS-RR indirect firefly clamping: cap 1-spp diffuse bounce at 5.0 and
@@ -159,7 +171,7 @@ void main()
         float bd_lum = wf_luminance(bd);
         if (bd_lum > 5.0)
             bd *= 5.0 / bd_lum;
-        float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, v.roughness));
+        float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, roughness));
         float bs_lum = wf_luminance(bs);
         if (bs_lum > bs_cap)
             bs *= bs_cap / bs_lum;
@@ -172,9 +184,11 @@ void main()
     diffuse = max(diffuse, vec3(0.0));
 
     vec3 spec_add = bs;
-    if (rough_fold && any(greaterThan(bd, vec3(0.0))))
+    if (need_fold_mat)
     {
-        vec3 fold_s = wf_spec_env_albedo(v.f0, v.f90, v.roughness, max(dot(v.n, v.v), 0.0)) * bd;
+        vec3 n = lt2_unfold(unpackSnorm2x16(mat.x));
+        vec3 vdir = -lt2_pixel_ray(pixel, owner);
+        vec3 fold_s = wf_spec_env_albedo(f0, f90, roughness, max(dot(n, vdir), 0.0)) * bd;
         if (playable)
             fold_s = wf_gi_clamp_radiance(fold_s, 12.0);
         spec_add += fold_s;
@@ -194,7 +208,8 @@ void main()
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(max(hit_distance, 0.0), 0.0, 0.0, 0.0));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(v.roughness, 0.0, 1.0)));
+    if (!compose_out)
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(roughness, 0.0, 1.0)));
     if (compose_out)
     {
         vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
