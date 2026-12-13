@@ -92,6 +92,7 @@ static struct
 		uint32_t seen_width, seen_height;
 		uint64_t seen_frame, guide_frame, last_frame, linear_frame;
 		int linear_pending, linear_depth;
+		int linear_flushed_early, linear_probe_countdown;
 		struct xgpu_vulkan_image *linear_target, *linear_source, *linear_albedo;
 		struct xgpu_vulkan_dlss_pt_frame pt;
 		void *feature;
@@ -610,18 +611,22 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame, const 
    an SDR, split-screen, FSR or reference view on its regular PT path. */
 static int rr_prepare(void)
 {
-	struct xgpu_vulkan_sampler_description nearest = { 0 };
+	struct xgpu_vulkan_sampler_description nearest = { 0 }, linear = { 0 };
 	VkDescriptorSetLayoutBinding binding[5] = { 0 };
 	VkDescriptorSetLayoutCreateInfo descriptors = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t) };
 	VkPipelineLayoutCreateInfo layout = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 	VkComputePipelineCreateInfo pipeline = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-	VkSampler sampler;
+	VkSampler sampler, albedo_sampler;
 	unsigned i;
 
 	nearest.anisotropy = 1;
 	sampler = xgpu_vulkan_sampler(&nearest);
-	if (!sampler)
+	linear.minify = linear.magnify = XGPU_VULKAN_FILTER_LINEAR;
+	linear.address[0] = linear.address[1] = linear.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
+	linear.anisotropy = 1;
+	albedo_sampler = xgpu_vulkan_sampler(&linear);
+	if (!sampler || !albedo_sampler)
 		return 0;
 	for (i = 0; i < 5; i++)
 	{
@@ -630,7 +635,7 @@ static int rr_prepare(void)
 		binding[i].descriptorType = is_sampler ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 		binding[i].descriptorCount = 1;
 		binding[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-		binding[i].pImmutableSamplers = is_sampler ? &sampler : NULL;
+		binding[i].pImmutableSamplers = i == 1 ? &albedo_sampler : is_sampler ? &sampler : NULL;
 	}
 	descriptors.bindingCount = 5;
 	descriptors.pBindings = binding;
@@ -691,6 +696,8 @@ static void rr_release(void)
 {
 	garbage_add(dlss.rr.feature, &dlss.rr.decoded, &dlss.rr.denoised, &dlss.rr.encoded, &dlss.rr.bias_mask);
 	dlss.rr.feature = NULL;
+	dlss.rr.linear_flushed_early = 0;
+	dlss.rr.linear_probe_countdown = 0;
 	memset(&dlss.rr.decoded, 0, sizeof(dlss.rr.decoded));
 	memset(&dlss.rr.denoised, 0, sizeof(dlss.rr.denoised));
 	memset(&dlss.rr.encoded, 0, sizeof(dlss.rr.encoded));
@@ -946,8 +953,18 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 		const char *bm = getenv("HALO_PT_RR_BIAS_MASK");
 		use_bias = !(bm && !strcmp(bm, "0"));
 	}
-	linear_out = ok && direct && pt->linear_output && pt->denoised &&
-		rr_size(pt->denoised, output->width, output->height) && rr_output_storage(pt->denoised);
+	{
+		int try_linear = !dlss.rr.linear_flushed_early;
+		if (dlss.rr.linear_flushed_early)
+		{
+			if (dlss.rr.linear_probe_countdown > 0)
+				dlss.rr.linear_probe_countdown--;
+			else
+				try_linear = 1;
+		}
+		linear_out = ok && direct && try_linear && pt->linear_output && pt->denoised &&
+			rr_size(pt->denoised, output->width, output->height) && rr_output_storage(pt->denoised);
+	}
 	if (linear_out)
 		write[0] = pt->denoised;
 	xgpu_vulkan_pass_owner("DLSS RR");
@@ -1055,19 +1072,35 @@ void xgpu_vulkan_dlss_rr_output_size(uint32_t *width, uint32_t *height)
 		*height = dlss.rr.feature ? dlss.rr.denoised.height : 0u;
 }
 
-int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_source,
-	struct xgpu_vulkan_image **out_albedo)
+static int rr_take_linear_internal(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_source,
+	struct xgpu_vulkan_image **out_albedo, int from_flush)
 {
 	if (!dlss.rr.linear_pending || !target || dlss.rr.linear_target != target ||
 		!dlss.rr.linear_source || dlss.rr.linear_frame != xgpu_vulkan_frame_number())
 		return 0;
 	dlss.rr.linear_pending = 0;
+	if (from_flush)
+	{
+		dlss.rr.linear_flushed_early = 1;
+		dlss.rr.linear_probe_countdown = 60;
+	}
+	else
+	{
+		dlss.rr.linear_flushed_early = 0;
+		dlss.rr.linear_probe_countdown = 0;
+	}
 	if (out_source)
 		*out_source = dlss.rr.linear_source;
 	if (out_albedo)
 		*out_albedo = dlss.rr.linear_albedo;
 	dlss.rr.linear_target = dlss.rr.linear_source = dlss.rr.linear_albedo = NULL;
 	return 1;
+}
+
+int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_source,
+	struct xgpu_vulkan_image **out_albedo)
+{
+	return rr_take_linear_internal(target, out_source, out_albedo, 0);
 }
 
 int xgpu_vulkan_dlss_rr_linear_pending(void)
@@ -1082,7 +1115,7 @@ void xgpu_vulkan_dlss_rr_flush_linear(struct xgpu_vulkan_image *target)
 	struct xgpu_vulkan_image *read[2], *write[1];
 	VkCommandBuffer commands;
 
-	if (!xgpu_vulkan_dlss_rr_take_linear(target, &source, &albedo) || !source || !albedo || !dlss.rr.transfer)
+	if (!rr_take_linear_internal(target, &source, &albedo, 1) || !source || !albedo || !dlss.rr.transfer)
 		return;
 	desc = xgpu_vulkan_image_description(target);
 	if (!desc || !rr_size(source, desc->width, desc->height))
