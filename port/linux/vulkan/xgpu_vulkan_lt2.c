@@ -3612,11 +3612,14 @@ static uint32_t pt_wf_stripe_height(uint32_t width, uint32_t height, uint32_t sp
 	}
 	else
 	{
-		/* Bound transient memory independently of the render resolution,
-		   allowing a single full-frame 1080p stripe (~411 MiB worst-case 3 spp)
-		   on GPUs with ample VRAM while still tiling 4K and smaller GPUs. */
-		if (!budget || budget > (512u << 20))
-			budget = 512u << 20;
+		/* Bound transient memory to at most 1/12 of local VRAM (capped at 1280 MiB,
+		   or 512 MiB if local VRAM is unknown), allowing a single full-frame 4K stripe
+		   (~1107 MiB at playable 2-spp cap) on >=16 GiB GPUs so fused resolve stays
+		   active at native 4K while safely tiling smaller GPUs and 3-spp reference runs. */
+		if (!budget)
+			budget = 512ull << 20;
+		else if (budget > (1280ull << 20))
+			budget = 1280ull << 20;
 		if (rows > budget / row_bytes)
 			rows = budget / row_bytes;
 	}
@@ -3841,7 +3844,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	uint32_t rect_w = (uint32_t)(frame->rectangle[2] - frame->rectangle[0]);
 	uint32_t rect_h = (uint32_t)(frame->rectangle[3] - frame->rectangle[1]);
 	uint32_t stripe_h, stripe_pixels, max_rays, y0;
-	uint32_t spp = pt.samples ? (uint32_t)pt.samples : 3u;
+	uint32_t spp;
 	uint64_t number = xgpu_vulkan_frame_number(), generation = xgpu_vulkan_lt2_bake_lamps_generation();
 	int frame_history = pt_di_continues(frame, number, generation);
 	int di_history = generation && frame_history;
@@ -3876,6 +3879,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (use_restir_spec)
 		spec_history = pt.spec_valid && frame_history;
 
+	/* Playable auto-SPP with DLSS-RR or ReSTIR Spec emits at most 1 ray/px on world
+	   surfaces (2 on mirror-smooth or first-person weapon pixels), so a 2-spp queue
+	   fits 3840x2160 (16.59M rays) inside the 24-bit pixel-map offset as a single
+	   unstriped pass with fused resolve. Explicit pt.samples keeps its exact count. */
+	spp = pt.samples ? (uint32_t)pt.samples : ((rr || use_restir_spec) ? 2u : 3u);
 	stripe_h = pt_wf_stripe_height(rect_w, rect_h, spp, pt.ray_sort_on,
 		pt.wf_stripe_explicit ? pt.wf_stripe_rows : 0u, lt2.max_storage_buffer_range, lt2.local_vram);
 	if (!stripe_h)
@@ -3893,11 +3901,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	if (pt.wf_stripe_pixels < stripe_pixels || pt.wf_stripe_rays < max_rays)
 	{
-		struct xgpu_vulkan_buffer *pm = xgpu_vulkan_lt2_buffer(stripe_pixels * 4u);
-		struct xgpu_vulkan_buffer *ry = xgpu_vulkan_lt2_buffer(max_rays * PT_WF_RAY_BYTES);
-		struct xgpu_vulkan_buffer *hb = xgpu_vulkan_lt2_buffer(max_rays * PT_WF_HIT_BYTES);
-		struct xgpu_vulkan_buffer *hm = xgpu_vulkan_lt2_buffer(max_rays * PT_WF_MODEL_BYTES);
-		struct xgpu_vulkan_buffer *rs = xgpu_vulkan_lt2_buffer(max_rays * PT_WF_RESULT_BYTES);
+		struct xgpu_vulkan_buffer *pm = xgpu_vulkan_lt2_buffer((uint64_t)stripe_pixels * 4u);
+		struct xgpu_vulkan_buffer *ry = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_RAY_BYTES);
+		struct xgpu_vulkan_buffer *hb = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_HIT_BYTES);
+		struct xgpu_vulkan_buffer *hm = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_MODEL_BYTES);
+		struct xgpu_vulkan_buffer *rs = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_RESULT_BYTES);
 
 		if (!pm || !ry || !hb || !hm || !rs)
 		{

@@ -34,9 +34,14 @@ int main(void)
     assert(rows == (0xffffffu / (3840 * 3) & ~7u));
     rows = pt_wf_stripe_height(1920, 1080, 3, 0, 0, unlimited, vram);
     assert(rows == 1080);
+    /* Native 4K playable (2-spp cap) fits in a single unstriped pass on >=16 GiB GPUs. */
+    assert(pt_wf_stripe_height(3840, 2160, 2, 0, 0, unlimited, vram) == 2160);
+    assert(pt_wf_stripe_height(3840, 2160, 2, 0, 0, unlimited, 16ull << 30) == 2160);
+    rows = pt_wf_stripe_height(3840, 2160, 2, 0, 0, unlimited, 8ull << 30);
+    assert(rows > 0 && rows < 2160 && rows * 3840 * 140 <= (8ull << 30) / 12);
     rows = pt_wf_stripe_height(3840, 2160, 3, 0, 0, unlimited, vram);
-    assert(rows > 0 && rows % 8 == 0 && rows * 3840 * 208 <= (512u << 20));
-    assert(pt_wf_stripe_height(3840, 2160, 3, 1, 0, unlimited, vram) < rows);
+    assert(rows > 0 && rows % 8 == 0 && rows * 3840 * 208 <= (1280ull << 20));
+    assert(pt_wf_stripe_height(3840, 2160, 3, 1, 0, unlimited, vram) <= rows);
     rows = pt_wf_stripe_height(3840, 2160, 3, 1, 0, unlimited, 1ull << 30);
     assert(rows > 0 && rows * 3840 * 220 <= (1ull << 30) / 12);
 }
