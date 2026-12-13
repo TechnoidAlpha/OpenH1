@@ -847,6 +847,7 @@ static struct
 {
 	struct xgpu_vulkan_image *atlas, *depth;
 	int capturing, said, deferred, early_z;
+	float saved_depth_range[2];
 	uint32_t category;
 	unsigned long frame, cleared_frame;
 	float basis[6][3][3];
@@ -5492,7 +5493,57 @@ static void decal_compose_again(void);
 static int decal_draw(const struct draw_input *input);
 static void draw_walk(const struct draw_input *input);
 static void sky_capture(const struct draw_input *input);
+static void sky_deferred_begin(void);
+static void sky_deferred_end(void);
 static void decal_run_end(void);
+
+static void sky_deferred_begin(void)
+{
+	struct xgpu_vulkan_image *depth_img;
+
+	if (sky.deferred)
+		return;
+	glass_batch_flush();
+	decal_run_end();
+	if (material.bound)
+	{
+		coalesced_draw_flush();
+		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+		material.bound = 0;
+		stream.bound_mode = -1;
+	}
+	else
+	{
+		coalesced_draw_flush();
+		stream.bound_mode = -1;
+	}
+	depth_img = target_image(stream.depth);
+	sky.deferred = 1;
+	sky.early_z = prepass.direct_depth && !stream.preparing && depth_img &&
+		xgpu_vulkan_image_description(depth_img)->format == XGPU_VULKAN_FORMAT_D24S8;
+	sky.saved_depth_range[0] = stream.dynamic.depth_range[0];
+	sky.saved_depth_range[1] = stream.dynamic.depth_range[1];
+	if (sky.early_z)
+	{
+		stream.dynamic.depth_range[0] = 1.0f;
+		stream.dynamic.depth_range[1] = 1.0f;
+	}
+	xgpu_vulkan_pass_owner(NULL);
+	targets_bind();
+}
+
+static void sky_deferred_end(void)
+{
+	if (!sky.deferred)
+		return;
+	coalesced_draw_flush();
+	stream.dynamic.depth_range[0] = sky.saved_depth_range[0];
+	stream.dynamic.depth_range[1] = sky.saved_depth_range[1];
+	sky.early_z = 0;
+	sky.deferred = 0;
+	if (prepass.active)
+		xgpu_vulkan_pass_owner(PASS_OWNER_AO);
+}
 
 static void draw_input(const struct draw_input *input)
 {
@@ -5513,46 +5564,16 @@ static void draw_input(const struct draw_input *input)
 		return;
 	}
 	/* Wave 15A: deferred visible sky drawn right after opaque prepass depth
-	before WORLD_AO_PREPASS_END. Bind window colour + populated opaque depth
-	buffer and draw with Hardware Early-Z (depth == 1.0) so Hi-Z rejects
-	occluded sky & procedural planet/ring fragments before shading. */
+	before WORLD_AO_PREPASS_END. All sky draws stay in ONE single render pass
+	with Hardware Early-Z (depth == 1.0) via sky_deferred_begin/end. */
 	if (sky.category == SKY_CATEGORY && prepass.active)
 	{
-		float saved_depth_range[2];
-		struct xgpu_vulkan_image *depth_img = target_image(stream.depth);
-		int use_early_z = prepass.direct_depth && !stream.preparing && depth_img &&
-			xgpu_vulkan_image_description(depth_img)->format == XGPU_VULKAN_FORMAT_D24S8;
-
-		glass_batch_flush();
-		decal_run_end();
-		if (material.bound)
-		{
-			coalesced_draw_flush();
-			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
-			material.bound = 0;
-			stream.bound_mode = -1;
-		}
+		if (!sky.deferred)
+			sky_deferred_begin();
 		sky.window_drawn = 1;
 		sky.window_color = stream.color;
-		sky.deferred = 1;
-		sky.early_z = use_early_z;
-		saved_depth_range[0] = stream.dynamic.depth_range[0];
-		saved_depth_range[1] = stream.dynamic.depth_range[1];
-		if (sky.early_z)
-		{
-			stream.dynamic.depth_range[0] = 1.0f;
-			stream.dynamic.depth_range[1] = 1.0f;
-		}
-		xgpu_vulkan_pass_owner(NULL);
-		targets_bind();
 		(void)draw_pipeline(input, 0);
-		coalesced_draw_flush();
-		stream.dynamic.depth_range[0] = saved_depth_range[0];
-		stream.dynamic.depth_range[1] = saved_depth_range[1];
-		sky.early_z = 0;
 		sky_capture(input);
-		sky.deferred = 0;
-		xgpu_vulkan_pass_owner(PASS_OWNER_AO);
 		return;
 	}
 	/* (a sky drawn into a window this frame: its pixels no surface covers
@@ -7536,6 +7557,8 @@ static void sky_capture(const struct draw_input *input)
 		}
 	}
 	sky.capturing = 1;
+	stream.dynamic.depth_range[0] = 0.0f;
+	stream.dynamic.depth_range[1] = 1.0f;
 	if (!stream.preparing)
 	{
 		targets_bind();
@@ -10987,6 +11010,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_END && prepass.active)
 	{
+		sky_deferred_end();
 		/* (the material pass's targets, where they are bound, let go of) */
 		if (material.bound)
 		{
@@ -11226,6 +11250,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	xgpu_vulkan_rt_bounce_end();
 	if (prepass.active)
 	{
+		sky_deferred_end();
 		prepass.active = 0;
 		xgpu_vulkan_pass_owner(NULL);
 		targets_bind();
@@ -11320,6 +11345,10 @@ static void stream_category(void *context, uint32_t category)
 	}
 	sky.category = category;
 	xgpu_vulkan_pass_category(category);
+	if (sky.deferred && category != SKY_CATEGORY)
+		sky_deferred_end();
+	else if (prepass.active && category == SKY_CATEGORY && !sky.deferred)
+		sky_deferred_begin();
 }
 
 /* display.hdr_gamut: the encoding's gamut */
