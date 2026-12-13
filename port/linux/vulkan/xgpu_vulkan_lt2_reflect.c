@@ -691,7 +691,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	{
 		int trace_wc = 0;
 
-		xgpu_vulkan_lt2_fill(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, 1072u, use_wf_glass ? 32u : 16u, 0u);
+		/* Words 276..283 (bytes 1104..1135) of wf_counts: strictly clear of words 272..275 (prev_vis/curr_vis). */
+		xgpu_vulkan_lt2_fill(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, 1104u, use_wf_glass ? 32u : 16u, 0u);
 		written[trace_wc++] = own_glass ? LT2_REFLECT_GLASS_RATIO : LT2_REFLECT_GLASS_LIGHT;
 		if (clear_layer)
 			written[trace_wc++] = LT2_REFLECT_GLASS_LAYER;
@@ -722,14 +723,14 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 			if (use_wf_glass)
 			{
 				ok = xgpu_vulkan_lt2_dispatch_indirect(&reflect.kept, "lt2_reflect_glass_shade_bsp.comp",
-					LT2_BUFFER_OWN_DIRECT + 0, 1072u, own, own_bytes, &shade_out, 1) &&
+					LT2_BUFFER_OWN_DIRECT + 0, 1104u, own, own_bytes, &shade_out, 1) &&
 					xgpu_vulkan_lt2_dispatch_indirect_nobarrier(&reflect.kept, "lt2_reflect_glass_shade_model.comp",
-						LT2_BUFFER_OWN_DIRECT + 0, 1088u, own, own_bytes, &shade_out, 1);
+						LT2_BUFFER_OWN_DIRECT + 0, 1120u, own, own_bytes, &shade_out, 1);
 			}
 			else
 			{
 				ok = xgpu_vulkan_lt2_dispatch_indirect(&reflect.kept, "lt2_reflect_water_shade.comp",
-					LT2_BUFFER_OWN_DIRECT + 0, 1072u, own, own_bytes, &shade_out, 1);
+					LT2_BUFFER_OWN_DIRECT + 0, 1104u, own, own_bytes, &shade_out, 1);
 			}
 		}
 	}

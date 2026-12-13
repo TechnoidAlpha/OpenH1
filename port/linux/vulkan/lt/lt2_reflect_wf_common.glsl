@@ -10,9 +10,12 @@
 #define RWF_BUF_RAYS   (LT2_BUFFER_OWN_DIRECT + 1)
 #define RWF_BUF_HITS   (LT2_BUFFER_OWN_DIRECT + 2)
 
-#define RWF_HDR_BSP    268u
-#define RWF_HDR_MODEL  272u
-#define RWF_HDR_WATER  268u
+// Words 276..283 (bytes 1104..1135) of PT's wf_counts (PT_WF_COUNT_BYTES = 1152 B = 288 words):
+// strictly clear of words 0..15 (PT headers & sky/sun flags), 16..271 (ray-sort), 272..275
+// (cross-frame persistent prev_vis/curr_vis sky/sun latch!), and 288+ (probe).
+#define RWF_HDR_BSP    276u
+#define RWF_HDR_MODEL  280u
+#define RWF_HDR_WATER  276u
 
 #ifndef LT2_BAKE_HEADER
 #define LT2_BAKE_HEADER 0u
