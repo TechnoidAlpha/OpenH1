@@ -379,6 +379,11 @@ static int fsr4_begin(void)
 	return 1;
 }
 
+int xgpu_vulkan_fsr4_available(void)
+{
+	return fsr4_begin();
+}
+
 /* ---------- the contexts */
 
 static struct xgpu_vulkan_image *fsr4_image(uint8_t format, uint32_t width, uint32_t height, int storage)

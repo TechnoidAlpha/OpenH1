@@ -1742,7 +1742,7 @@ static struct
 	its pixels, plus 1; 0 centered (xgpu_vulkan_picture_top; any thread) */
 	int picture_top;
 	VkImage swapchain_images[8];
-	VkImageView swapchain_views[8];
+	VkImageView swapchain_views[8][4];
 	struct xgpu_vulkan_image swapchain_targets[8];
 	int swapchain_direct;
 	uint8_t swapchain_target_format;
@@ -12058,9 +12058,9 @@ static void swapchain_forget(void)
 		if (vk.presentable[index])
 			vkDestroySemaphore(vk.device, vk.presentable[index], NULL);
 		vk.presentable[index] = VK_NULL_HANDLE;
-		if (vk.swapchain_views[index])
-			vkDestroyImageView(vk.device, vk.swapchain_views[index], NULL);
-		vk.swapchain_views[index] = VK_NULL_HANDLE;
+		if (vk.swapchain_views[index][0])
+			vkDestroyImageView(vk.device, vk.swapchain_views[index][0], NULL);
+		memset(vk.swapchain_views[index], 0, sizeof(vk.swapchain_views[index]));
 	}
 	vk.swapchain_direct = 0;
 	vk.swapchain_target_format = XGPU_VULKAN_FORMAT_NONE;
@@ -12849,9 +12849,9 @@ static int swapchain_make(void)
 			if (vk.presentable[index])
 				vkDestroySemaphore(vk.device, vk.presentable[index], NULL);
 			vk.presentable[index] = VK_NULL_HANDLE;
-			if (vk.swapchain_views[index])
-				vkDestroyImageView(vk.device, vk.swapchain_views[index], NULL);
-			vk.swapchain_views[index] = VK_NULL_HANDLE;
+			if (vk.swapchain_views[index][0])
+				vkDestroyImageView(vk.device, vk.swapchain_views[index][0], NULL);
+			memset(vk.swapchain_views[index], 0, sizeof(vk.swapchain_views[index]));
 		}
 		vk.swapchain_direct = 0;
 		vk.swapchain_target_format = XGPU_VULKAN_FORMAT_NONE;
@@ -12908,7 +12908,8 @@ static int swapchain_make(void)
 				view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 				view_info.subresourceRange.levelCount = 1;
 				view_info.subresourceRange.layerCount = 1;
-				if (vkCreateImageView(vk.device, &view_info, NULL, &vk.swapchain_views[index]) != VK_SUCCESS)
+				memset(vk.swapchain_views[index], 0, sizeof(vk.swapchain_views[index]));
+				if (vkCreateImageView(vk.device, &view_info, NULL, &vk.swapchain_views[index][0]) != VK_SUCCESS)
 				{
 					views_ok = 0;
 					break;
@@ -12925,8 +12926,8 @@ static int swapchain_make(void)
 				vk.swapchain_targets[index].image = vk.swapchain_images[index];
 				vk.swapchain_targets[index].format = vk.swapchain_format;
 				vk.swapchain_targets[index].aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-				vk.swapchain_targets[index].attachments = &vk.swapchain_views[index];
-				vk.swapchain_targets[index].attachment_count = 1;
+				vk.swapchain_targets[index].attachments = vk.swapchain_views[index];
+				vk.swapchain_targets[index].attachment_count = 4;
 				vk.swapchain_targets[index].number = ++vk.image_number;
 			}
 			if (views_ok)
@@ -12938,9 +12939,9 @@ static int swapchain_make(void)
 			{
 				for (index = 0; index < vk.swapchain_image_count; index++)
 				{
-					if (vk.swapchain_views[index])
-						vkDestroyImageView(vk.device, vk.swapchain_views[index], NULL);
-					vk.swapchain_views[index] = VK_NULL_HANDLE;
+					if (vk.swapchain_views[index][0])
+						vkDestroyImageView(vk.device, vk.swapchain_views[index][0], NULL);
+					memset(vk.swapchain_views[index], 0, sizeof(vk.swapchain_views[index]));
 				}
 			}
 		}
@@ -13478,7 +13479,7 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 		copied = 1;
 	else if (image && vk.encode && width && height && present_output(image, width, height, &output, &format))
 	{
-		if (vk.encode_into && vk.swapchain_direct && !x && !y &&
+		if (!vk.deferred && vk.encode_into && vk.swapchain_direct && !x && !y &&
 			width == vk.swapchain_extent.width && height == vk.swapchain_extent.height &&
 			format == vk.swapchain_target_format)
 			direct_encode = 1;
@@ -18282,9 +18283,14 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		device.memory = vk.memory_properties;
 		device.cache = vk.pipeline_cache;
 		vk.capabilities.temporal_fsr = xgpu_vulkan_fsr_create(&device);
-		/* (and AMD's FSR 4, where its DLLs are: xgpu_vulkan_fsr4.c) */
+		/* (and AMD's FSR 4, where its DLLs are: xgpu_vulkan_fsr4.c; bit 1 =
+		FSR 4 available, bit 0 = FSR 3.1) */
 		if (vk.capabilities.temporal_fsr)
+		{
 			xgpu_vulkan_fsr4_device(&device, vk.physical, vk.fsr4_conversions);
+			if (xgpu_vulkan_fsr4_available())
+				vk.capabilities.temporal_fsr |= 2;
+		}
 	}
 	{
 		struct xgpu_vulkan_galaxy_device device;

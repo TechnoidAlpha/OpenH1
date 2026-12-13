@@ -499,6 +499,8 @@ int halo_soft_effects_drawn(void);
 int halo_contact_shadows_drawn(void);
 /* display.temporal_aa "fsr": the renderer upscales with AMD FSR (port/linux/src/d3d8_device.c) */
 int halo_temporal_upscale_drawn(void);
+/* display.temporal_aa "fsr": AMD FSR 4 is available on this AMD GPU (port/linux/src/d3d8_device.c) */
+int halo_temporal_fsr4_drawn(void);
 /* display.temporal_aa "dlss": the renderer upscales with NVIDIA DLSS (its
 module beside the game, an NVIDIA GPU: port/linux/src/d3d8_device.c) */
 int halo_temporal_dlss_drawn(void);

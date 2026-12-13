@@ -407,7 +407,7 @@
 		<string text="How much of the screen the menus and the HUD keep inside. Lower it if they are cut off at your TV's edges. 100% suits a monitor, about 90% a TV."/>
 		<string text=""/>
 		<string text="Enhanced: smoother edges, sharper textures and shadows, smoother lighting. Classic looks as the Xbox did.|Changing one shows CUSTOM."/>
-		<string text="Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS Ray Reconstruction or AMD FSR."/>
+		<string text="Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS 4.5 Ray Reconstruction or AMD FSR."/>
 		<string text="Draws text and titles with sharp high-resolution fonts. Off draws the game's own."/>
 		<string text="Up to 60 frames a second and Classic graphics, for a longer battery and a cooler device. Auto turns it on while the device runs on its battery. Your own settings come back as it turns off."/>
 		<string text="How bright the picture is: its gamma, soft particles, and on an HDR display, HDR's look, how bright white and the HUD are, and the display's peak."/>

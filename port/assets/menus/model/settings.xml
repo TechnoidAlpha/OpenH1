@@ -89,7 +89,7 @@
 			<choice shown="CUSTOM" value="custom"/>
 		</row>
 		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="PATH TRACING" crumb="VIDEO › GRAPHICS" search="pathtracing raytracing" when="desktop+ray_queries android+ray_queries">
-			<help>Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS Ray Reconstruction or AMD FSR.</help>
+			<help>Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS 4.5 Ray Reconstruction or AMD FSR.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
@@ -1049,16 +1049,21 @@
 			<help>The performance overlay, the benchmark, and timings and logs of where each frame's time goes, for finding what slows the game down.</help>
 		</row>
 		<section key="section_8" title="UPSCALING" when="desktop android"/>
-		<row key="temporal_aa" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr" when="desktop+temporal_upscale+!temporal_dlss+!vr android+temporal_upscale+!temporal_dlss+!vr">
-			<help>AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
+		<row key="temporal_aa" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="fsr" when="desktop+temporal_upscale+!temporal_fsr4+!temporal_dlss+!vr android+temporal_upscale+!temporal_fsr4+!temporal_dlss+!vr">
+			<help>AMD FSR 3.1 builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
 			<choice shown="OFF" value="off"/>
-			<choice shown="AMD FSR" value="fsr"/>
+			<choice shown="FSR 3.1" value="fsr"/>
 		</row>
-		<row key="temporal_aa_dlss" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr nvidia dlss" when="desktop+temporal_dlss+!vr" same_place="true">
-			<help>AMD FSR and NVIDIA DLSS build each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While one is on, it replaces Anti-Aliasing.</help>
+		<row key="temporal_aa_fsr4" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="fsr" when="desktop+temporal_fsr4+!temporal_dlss+!vr" same_place="true">
+			<help>AMD FSR 4 builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
 			<choice shown="OFF" value="off"/>
-			<choice shown="AMD FSR" value="fsr"/>
-			<choice shown="NVIDIA DLSS" value="dlss"/>
+			<choice shown="FSR 4" value="fsr"/>
+		</row>
+		<row key="temporal_aa_dlss" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="fsr dlss" when="desktop+temporal_dlss+!vr" same_place="true">
+			<help>AMD FSR 3.1 and NVIDIA DLSS 4.5 build each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While one is on, it replaces Anti-Aliasing.</help>
+			<choice shown="OFF" value="off"/>
+			<choice shown="FSR 3.1" value="fsr"/>
+			<choice shown="DLSS 4.5" value="dlss"/>
 		</row>
 		<row key="temporal_aa_metalfx" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="apple metalfx" when="desktop+temporal_metalfx+!vr" same_place="true">
 			<help>Apple MetalFX builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
@@ -1079,17 +1084,17 @@
 			<stop shown="0.9" value="0.9"/>
 			<stop shown="1" value="1"/>
 		</row>
-		<row key="frame_generation" kind="choice" setting="display.frame_generation" label="FRAME GENERATION" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="nvidia dlss" when="desktop+frame_generation_dlss+!vr">
-			<help>NVIDIA DLSS Frame Generation draws a frame between each two the game draws, for up to twice the frames on screen. Input stays at the game's own frame rate, plus about half a frame. Needs an Upscaler on; best at 60 frames a second or more.</help>
+		<row key="frame_generation" kind="choice" setting="display.frame_generation" label="FRAME GENERATION" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="dlss" when="desktop+frame_generation_dlss+!vr">
+			<help>NVIDIA DLSS 4.5 Frame Generation draws a frame between each two the game draws, for up to twice the frames on screen. Input stays at the game's own frame rate, plus about half a frame. Needs an Upscaler on; best at 60 frames a second or more.</help>
 			<choice shown="OFF" value="off"/>
-			<choice shown="NVIDIA DLSS" value="dlss"/>
+			<choice shown="DLSS 4.5" value="dlss"/>
 		</row>
 		<row key="dynamic_resolution" kind="choice" setting="display.dynamic_resolution" label="DYNAMIC RESOLUTION" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop">
 			<help>Lowers the Render Resolution for a moment when the graphics card cannot keep up with the display, down to 50%, instead of dropping frames, and raises it again as it can. Best with an Upscaler.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_15" title="STARTUP"/>
+		<section key="section_16" title="STARTUP"/>
 		<row key="movies" kind="choice" setting="display.movies" label="STARTUP MOVIES" crumb="VIDEO › FRAME RATE &amp; SYNC" search="intro">
 			<help>Plays the Xbox's intro movie as the game starts, and its attract movies on an idle main menu. Any button skips the intro.</help>
 			<note>They are the bink folder of your Xbox disc image, copied with the maps. Without them, put the disc's bink folder beside your maps folder.</note>

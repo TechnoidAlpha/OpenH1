@@ -109,7 +109,7 @@ struct xgpu_backend_capabilities
 	key's vr_effect at 1: d3d8_device.c's soft_effect_key) */
 	BOOL soft_effects;
 	/* display.temporal_aa "fsr": a window's view upscaled with AMD FSR
-	(xgpu_backend_temporal) */
+	(xgpu_backend_temporal; bit 0 = FSR 3.1, bit 1 = AMD FSR 4 available) */
 	BOOL temporal_upscale;
 	/* display.temporal_aa "dlss": a window's view upscaled with NVIDIA DLSS
 	(xgpu_backend_temporal, technique 2) */

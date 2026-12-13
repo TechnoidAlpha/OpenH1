@@ -7120,6 +7120,13 @@ int halo_temporal_upscale_drawn(void)
 	return xgpu_backend_capabilities.temporal_upscale != 0;
 }
 
+/* display.temporal_aa "fsr": AMD FSR 4 available on this GPU (the stream's
+capabilities' temporal_upscale's bit 2: xgpu_vulkan_stream.c) */
+int halo_temporal_fsr4_drawn(void)
+{
+	return (xgpu_backend_capabilities.temporal_upscale & 2) != 0;
+}
+
 int halo_temporal_dlss_drawn(void)
 {
 	return xgpu_backend_capabilities.temporal_dlss != 0;

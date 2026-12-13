@@ -609,6 +609,7 @@ static char const *goat_state_reason(char const *term, unsigned long length, boo
 			"Not while the system's variable refresh is on." },
 		{ "weapon_held", "Only with a weapon held, during a game.", "Not with a weapon held." },
 		{ "temporal_upscale", "This graphics card or its driver cannot run AMD FSR.", "Not with AMD FSR." },
+		{ "temporal_fsr4", "Only with AMD FSR 4.", "Not with AMD FSR 4." },
 		{ "temporal_dlss", "Only with NVIDIA DLSS.", "Not with NVIDIA DLSS." },
 		{ "temporal_metalfx", "Only with Apple's MetalFX.", "Not with Apple's MetalFX." },
 		{ "soft_effects", "Only with the Vulkan renderer.", "Not with the Vulkan renderer." },

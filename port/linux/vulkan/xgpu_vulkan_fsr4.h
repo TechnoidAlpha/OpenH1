@@ -29,6 +29,9 @@ cooperative matrices' conversions (VK_EXT_cooperative_matrix_maintenance_1,
 which the bridge's shaders are told of) */
 void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhysicalDevice physical,
 	int matrix_conversions);
+/* whether AMD's DLLs and this GPU actually offer FSR 4 (checked once, instant
+0 when not wanted or no DLLs were found) */
+int xgpu_vulkan_fsr4_available(void);
 /* the window's view upscaled by FSR 4 into its destination; 0 where it is
 not (FSR 4 not here, or failed: FSR 3.1 then) */
 int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame);
