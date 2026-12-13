@@ -49,24 +49,21 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
 
-// Sample visibility once for the current changing-light distribution AND deterministic flashlight.
-// Cell lists are sorted strongest-first by lt2_lights_grid: evaluate the top 6 lights
-// deterministically and take 2 unbiased uniform draws from any tail beyond 6.
-// All visibility checks (1P top-3, world dominant + tail RIS, and flashlight) execute through ONE
-// shared wf_changing_visible() loop to minimize inlined rayQueryEXT code and VGPR pressure.
-bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint flashlight,
-    out vec3 diffuse, out vec3 specular, out float total)
+// Select changing-light candidates (1P top-3, world dominant + tail RIS, and flashlight)
+// without tracing any rays yet; all visibility rays (ReSTIR DI + Sun + Changing/Flashlight)
+// execute through ONE single lexical wf_path_visible() loop in main() to minimize inlined
+// rayQueryEXT code and VGPR pressure across AMD Wave32 and Ada.
+bool wf_changing_select(PtVertex v, ivec2 pixel, uvec2 cell, uint flashlight,
+    out uvec4 eval_rows, out uint eval_n, out uint ris_slot, out uint fl_slot, out float ris_total)
 {
-    diffuse = specular = vec3(0.0);
-    total = 0.0;
+    eval_rows = uvec4(0xffffffffu);
+    eval_n = 0u;
+    ris_slot = 4u;
+    fl_slot = 4u;
+    ris_total = 0.0;
     if (cell.y == 0u)
         return false;
     bool transient = false;
-    uvec4 eval_rows = uvec4(0xffffffffu);
-    uint eval_n = 0u;
-    uint ris_slot = 4u;
-    uint fl_slot = 4u;
-    float ris_total = 0.0;
 
     if (lt2_first_person(v.owner))
     {
@@ -159,49 +156,6 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
         else eval_rows.w = flashlight;
         eval_n++;
     }
-
-    vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);
-    for (uint k = 0u; k < eval_n; ++k)
-    {
-        uint row = (k == 0u) ? eval_rows.x : ((k == 1u) ? eval_rows.y : ((k == 2u) ? eval_rows.z : eval_rows.w));
-        bool is_fl = (k == fl_slot);
-        bool is_ris = (k == ris_slot);
-        WfUnifiedEval light;
-        vec3 d, s;
-        if (!wf_unified_eval_changing(v, row, is_fl ? 0xffffffffu : flashlight,
-                wf_sample_pair(pixel, row + 256u), light, d, s))
-            continue;
-        vec3 through = wf_changing_visible(v, origin, light);
-        if (is_fl)
-        {
-            fl_d = d * through;
-            fl_s = s * through;
-        }
-        else if (is_ris)
-        {
-            diffuse += wf_di_resolve(d, light.target, ris_total, through);
-            specular += wf_di_resolve(s, light.target, ris_total, through);
-            total += ris_total;
-        }
-        else
-        {
-            diffuse += d * through;
-            specular += s * through;
-            total += light.target;
-            transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
-        }
-    }
-    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && total > 0.0)
-    {
-        float d_lum = wf_luminance(diffuse);
-        if (d_lum > 16.0)
-            diffuse *= 16.0 / d_lum;
-        float s_lum = wf_luminance(specular);
-        if (s_lum > 16.0)
-            specular *= 16.0 / s_lum;
-    }
-    diffuse += fl_d;
-    specular += fl_s;
     return transient;
 }
 
@@ -644,58 +598,17 @@ void main()
                 vec3 diffuse = vec3(0.0), specular = vec3(0.0);
                 vec2 weapon_light = vec2(0.0);
 
-                // At most 1 shadow ray (skipped completely when chosen_src == 0 && own_verified_clear).
-                if (chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE && W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
-                {
-                    WfUnifiedEval chosen_ev;
-                    if (wf_eval_persistent(v, chosen_cls, chosen_idx, count,
-                            unpackUnorm2x16(chosen_u_pack), chosen_ev))
-                    {
-                        // A comparison override can retrace every shadow ray to audit
-                        // the producer's visibility against the shading pass.
-#ifndef WF_DI_RETRACE
-#define WF_DI_RETRACE 0
-#endif
-                        vec3 through = (WF_DI_RETRACE == 0 && chosen_src == 0 && own_verified_clear)
-                            ? vec3(1.0)
-                            : wf_persistent_visible(v, origin, chosen_cls, chosen_ev);
-                        WF_RECORD(pixel, 3u, vec4(chosen_cls, chosen_idx, chosen_ev.target, W_final));
-                        WF_RECORD(pixel, 4u, vec4(chosen_src == 0 ? pixel : di_source, chosen_src, wf_luminance(through)));
-                        if (wf_luminance(through) > 0.0)
-                        {
-                            if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
-                            {
-                                float max_contrib = min(4.0 * chosen_ev.bound, 16.0);
-                                if (W_final * chosen_ev.target > max_contrib)
-                                    W_final = max_contrib / chosen_ev.target;
-                            }
-                            vec3 light_e = chosen_ev.e * W_final * through;
-                            bool back_foliage = (chosen_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
-                            vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -chosen_ev.l_dir : chosen_ev.l_dir);
-                            vec3 ls = vec3(0.0);
-                            if ((chosen_ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
-                            {
-                                ls = light_e * wf_unified_specular(v, chosen_ev.l_dir, chosen_cls,
-                                    (chosen_ev.flags & WF_UEV_FLAG_STILL_LAMP) != 0u, false);
-                            }
-                            diffuse += ld;
-                            specular += ls;
-                        }
-                    }
-                }
+                // Unified single-RT-loop direct lighting visibility: ReSTIR DI persistent +
+                // deterministic Sun + Changing/Flashlight ALL execute through ONE single lexical
+                // wf_path_visible() loop (collapsing 4 inlined rayQueryEXT traversals down to 1).
+                bool need_di_eval = chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE &&
+                    W_final > 0.0 && !isinf(W_final) && !isnan(W_final);
 
-                // Deterministic directional sun evaluation (outside ReSTIR DI):
-                // 1 clean spatiotemporal blue-noise soft-disk shadow ray per sun-facing pixel.
-                // Evaluates sun visibility directly via wf_visible() (avoiding a second inlined
-                // wf_persistent_visible branch) so shadow edges never collapse or flicker.
+                uint sun_slots = 0u;
+                vec3 sun_origin = origin;
                 if (SPEC_HAS_SUN)
                 {
                     int sun_count = lt2_sun_count();
-                    // Zero-VGPR workgroup-uniform indoor sun culling: when the entire previous frame
-                    // had zero sunlit surface pixels (e.g. roofed indoor chambers with sky visible
-                    // through a window), 7 of 8 whole 8x8 workgroups skip sun RT with zero warp
-                    // divergence while the 1-in-8 rotating workgroup probe wakes up 100% of pixels
-                    // in 1 frame the instant any sunlight reaches a surface.
                     uint prev_vis = 272u + ((own.seed.x ^ 1u) & 1u) * 2u;
                     bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
                         pass.size.w == 0 && pass.history.x > 0.0 &&
@@ -703,53 +616,228 @@ void main()
                         ((((swz_wg.x & 3u) + ((swz_wg.y & 1u) << 2u) + own.seed.x) & 7u) != 0u);
                     if (sun_count > 0 && !indoor_cull_sun)
                     {
+                        sun_slots = uint(sun_count);
                         float cam_dist = length(pass.camera[0].xyz - v.p);
-                        vec3 sun_origin = lt2_first_person(v.owner)
+                        sun_origin = lt2_first_person(v.owner)
                             ? origin
                             : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12)));
-                        for (int s = 0; s < sun_count; ++s)
-                        {
-                            Lt2Light sun = lt2_sun(s);
-                            vec3 sun_axis = normalize(sun.axis.xyz);
-                            vec3 l_raw = lt2_sun_direction(s, wf_sample_pair(pixel, 3u + uint(s)));
-                            float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
-                            float disk_w = smoothstep(0.02, 0.22, grazing_sun);
-                            vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
-                            float nl = dot(v.n, l_dir);
-                            float fl = dot(v.face, l_dir);
-                            bool front_sun = nl > 0.0 && fl > 0.0;
-                            bool back_sun = !front_sun && v.foliage && nl < 0.0 && fl < 0.0;
-                            if (front_sun || back_sun)
-                            {
-                                vec3 s_orig = front_sun ? sun_origin : (v.p - v.face * wf_lift(v.p));
-                                vec3 sun_through = wf_visible(s_orig, l_dir, lt2_sun_reach(sun), v.cone);
-                                if (wf_luminance(sun_through) > 0.0)
-                                {
-                                    saw_sun = true;
-                                    if (front_sun)
-                                    {
-                                        vec3 sun_e = sun.colour.rgb * nl * sun_through;
-                                        diffuse += sun_e * pt_diffuse_share(v, l_dir);
-                                        specular += sun_e * pt_specular(v, l_dir);
-                                    }
-                                    else
-                                        diffuse += sun.colour.rgb * (-nl * 0.35) * sun_through * pt_diffuse_share(v, -l_dir);
-                                }
-                            }
-                        }
                     }
                 }
 
                 vec2 changing_luma = vec2(0.0);
                 float changing_sum = 0.0;
                 uvec2 chg_range = uvec2(0u);
+                uint my_flashlight = 0xffffffffu;
+                uvec4 eval_rows = uvec4(0xffffffffu);
+                uint eval_n = 0u, ris_slot = 4u, fl_slot = 4u;
+                float ris_total = 0.0;
+                vec3 changing_d = vec3(0.0), changing_s = vec3(0.0);
+                vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);
                 if (SPEC_HAS_CHANGING)
                 {
                     chg_range = lt2_lights_at(v.p);
-                    uint my_flashlight = lt2_changing_flashlight(chg_range);
-                    vec3 changing_d, changing_s;
-                    transient = wf_changing_direct(v, origin, pixel, chg_range, my_flashlight,
-                        changing_d, changing_s, changing_sum);
+                    my_flashlight = lt2_changing_flashlight(chg_range);
+                    transient = wf_changing_select(v, pixel, chg_range, my_flashlight,
+                        eval_rows, eval_n, ris_slot, fl_slot, ris_total);
+                }
+
+                uint sun_end = 1u + sun_slots;
+                uint total_slots = sun_end + eval_n;
+                for (uint slot = 0u; slot < total_slots; ++slot)
+                {
+                    vec3 vis_orig = origin;
+                    vec3 vis_dir = vec3(0.0);
+                    float vis_tmax = 0.0;
+                    uvec3 vis_skip = uvec3(0u);
+                    uint vis_emit = 0u;
+                    bool vis_fp_self = false;
+                    bool do_trace = false;
+                    vec3 through = vec3(1.0);
+
+                    WfUnifiedEval ev;
+                    vec3 chg_d = vec3(0.0), chg_s = vec3(0.0);
+                    vec3 sun_col = vec3(0.0);
+                    float sun_nl = 0.0;
+                    bool sun_front = false;
+                    bool chg_is_fl = false, chg_is_ris = false;
+                    uint slot_kind = 0u;
+
+                    if (slot == 0u)
+                    {
+                        if (!need_di_eval || !wf_eval_persistent(v, chosen_cls, chosen_idx, count,
+                                unpackUnorm2x16(chosen_u_pack), ev))
+                            continue;
+                        slot_kind = 1u;
+#ifndef WF_DI_RETRACE
+#define WF_DI_RETRACE 0
+#endif
+                        if (!(WF_DI_RETRACE == 0 && chosen_src == 0 && own_verified_clear))
+                        {
+                            if (chosen_cls == WF_DI_CLASS_SUN)
+                            {
+                                float cam_dist = length(pass.camera[0].xyz - v.p);
+                                vis_orig = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u
+                                    ? (v.p - v.face * wf_lift(v.p))
+                                    : (lt2_first_person(v.owner)
+                                        ? origin
+                                        : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12))));
+                                vis_dir = ev.y_or_dir;
+                                vis_tmax = ev.reach;
+                                do_trace = true;
+                            }
+                            else
+                            {
+                                vec3 to = ev.y_or_dir - origin;
+                                float d = length(to);
+                                if (!(d > 0.0))
+                                    through = vec3(0.0);
+                                else
+                                {
+                                    vis_dir = to / d;
+                                    vis_tmax = d;
+                                    do_trace = true;
+                                }
+                            }
+                        }
+                    }
+                    else if (SPEC_HAS_SUN && slot < sun_end)
+                    {
+                        int s = int(slot - 1u);
+                        Lt2Light sun = lt2_sun(s);
+                        vec3 sun_axis = normalize(sun.axis.xyz);
+                        vec3 l_raw = lt2_sun_direction(s, wf_sample_pair(pixel, 3u + uint(s)));
+                        float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
+                        float disk_w = smoothstep(0.02, 0.22, grazing_sun);
+                        vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
+                        float nl = dot(v.n, l_dir);
+                        float fl = dot(v.face, l_dir);
+                        bool front_sun = nl > 0.0 && fl > 0.0;
+                        bool back_sun = !front_sun && v.foliage && nl < 0.0 && fl < 0.0;
+                        if (!(front_sun || back_sun))
+                            continue;
+                        slot_kind = 2u;
+                        sun_front = front_sun;
+                        sun_nl = nl;
+                        sun_col = sun.colour.rgb;
+                        vis_orig = front_sun ? sun_origin : (v.p - v.face * wf_lift(v.p));
+                        vis_dir = l_dir;
+                        vis_tmax = lt2_sun_reach(sun);
+                        do_trace = true;
+                    }
+                    else if (SPEC_HAS_CHANGING)
+                    {
+                        uint k = slot - sun_end;
+                        uint row = (k == 0u) ? eval_rows.x : ((k == 1u) ? eval_rows.y : ((k == 2u) ? eval_rows.z : eval_rows.w));
+                        chg_is_fl = (k == fl_slot);
+                        chg_is_ris = (k == ris_slot);
+                        if (!wf_unified_eval_changing(v, row, chg_is_fl ? 0xffffffffu : my_flashlight,
+                                wf_sample_pair(pixel, row + 256u), ev, chg_d, chg_s))
+                            continue;
+                        slot_kind = 3u;
+                        vec3 to = ev.y_or_dir - origin;
+                        float d = length(to);
+                        if (!(d > 0.0))
+                            through = vec3(0.0);
+                        else
+                        {
+                            float reach = ev.reach < 0.0 ? d : (d - ev.reach);
+                            if (reach > 0.0)
+                            {
+                                vis_dir = to / d;
+                                vis_tmax = reach;
+                                vis_skip = ev.skip;
+                                vis_emit = ev.emitter;
+                                vis_fp_self = (ev.flags & WF_UEV_FLAG_FP_SELF) != 0u;
+                                do_trace = true;
+                            }
+                        }
+                    }
+
+                    if (do_trace)
+                    {
+                        uint saved_mask = wf_ray_mask;
+                        if (vis_fp_self)
+                            wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
+                        through = wf_path_visible(vis_orig, vis_dir, vis_tmax, v.cone, vis_skip, vis_emit);
+                        wf_ray_mask = saved_mask;
+                    }
+
+                    if (slot_kind == 1u)
+                    {
+                        WF_RECORD(pixel, 3u, vec4(chosen_cls, chosen_idx, ev.target, W_final));
+                        WF_RECORD(pixel, 4u, vec4(chosen_src == 0 ? pixel : di_source, chosen_src, wf_luminance(through)));
+                        if (wf_luminance(through) > 0.0)
+                        {
+                            if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
+                            {
+                                float max_contrib = min(4.0 * ev.bound, 16.0);
+                                if (W_final * ev.target > max_contrib)
+                                    W_final = max_contrib / ev.target;
+                            }
+                            vec3 light_e = ev.e * W_final * through;
+                            bool back_foliage = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
+                            vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -ev.l_dir : ev.l_dir);
+                            vec3 ls = vec3(0.0);
+                            if ((ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
+                            {
+                                ls = light_e * wf_unified_specular(v, ev.l_dir, chosen_cls,
+                                    (ev.flags & WF_UEV_FLAG_STILL_LAMP) != 0u, false);
+                            }
+                            diffuse += ld;
+                            specular += ls;
+                        }
+                    }
+                    else if (SPEC_HAS_SUN && slot_kind == 2u)
+                    {
+                        if (wf_luminance(through) > 0.0)
+                        {
+                            saw_sun = true;
+                            if (sun_front)
+                            {
+                                vec3 sun_e = sun_col * sun_nl * through;
+                                diffuse += sun_e * pt_diffuse_share(v, vis_dir);
+                                specular += sun_e * pt_specular(v, vis_dir);
+                            }
+                            else
+                                diffuse += sun_col * (-sun_nl * 0.35) * through * pt_diffuse_share(v, -vis_dir);
+                        }
+                    }
+                    else if (SPEC_HAS_CHANGING && slot_kind == 3u)
+                    {
+                        if (chg_is_fl)
+                        {
+                            fl_d = chg_d * through;
+                            fl_s = chg_s * through;
+                        }
+                        else if (chg_is_ris)
+                        {
+                            changing_d += wf_di_resolve(chg_d, ev.target, ris_total, through);
+                            changing_s += wf_di_resolve(chg_s, ev.target, ris_total, through);
+                            changing_sum += ris_total;
+                        }
+                        else
+                        {
+                            changing_d += chg_d * through;
+                            changing_s += chg_s * through;
+                            changing_sum += ev.target;
+                            transient = transient || (ev.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
+                        }
+                    }
+                }
+
+                if (SPEC_HAS_CHANGING)
+                {
+                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && changing_sum > 0.0)
+                    {
+                        float d_lum = wf_luminance(changing_d);
+                        if (d_lum > 16.0)
+                            changing_d *= 16.0 / d_lum;
+                        float s_lum = wf_luminance(changing_s);
+                        if (s_lum > 16.0)
+                            changing_s *= 16.0 / s_lum;
+                    }
+                    changing_d += fl_d;
+                    changing_s += fl_s;
                     diffuse += changing_d;
                     specular += changing_s;
                     changing_luma = vec2(wf_luminance(changing_d), wf_luminance(changing_s));

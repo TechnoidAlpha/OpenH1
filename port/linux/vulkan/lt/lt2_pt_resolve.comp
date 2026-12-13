@@ -6,6 +6,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #define LT2_OWN uvec4 seed; ivec4 full_corners;
 #include "lt2_common.glsl"
 #include "fog.glsl"
@@ -42,21 +43,35 @@ float wf_luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 shared uvec4 tile_surface[144];
 shared uint tile_normal_pk[144];
 shared f16vec4 tile_diffuse[144], tile_specular[144];
-shared uint s_sg_any[4];
+shared uint s_sg_any0[4];
+shared uint s_sg_bits1[4];
 
-bool wg_any(bool v)
+bool wg_any0(bool v)
 {
     bool sg = subgroupAny(v);
     if (gl_SubgroupSize >= 64u)
         return sg;
     if (subgroupElect())
-        s_sg_any[gl_SubgroupID] = sg ? 1u : 0u;
+        s_sg_any0[gl_SubgroupID] = sg ? 1u : 0u;
     barrier();
-    uint any_s = 0u;
-    for (uint s = 0u; s < gl_NumSubgroups; ++s)
-        any_s |= s_sg_any[s];
-    barrier();
+    uint any_s = s_sg_any0[0] | s_sg_any0[1];
+    if (gl_NumSubgroups > 2u)
+        any_s |= s_sg_any0[2] | s_sg_any0[3];
     return any_s != 0u;
+}
+
+uint wg_or1(uint bits)
+{
+    uint sg = subgroupOr(bits);
+    if (gl_SubgroupSize >= 64u)
+        return sg;
+    if (subgroupElect())
+        s_sg_bits1[gl_SubgroupID] = sg;
+    barrier();
+    uint res = s_sg_bits1[0] | s_sg_bits1[1];
+    if (gl_NumSubgroups > 2u)
+        res |= s_sg_bits1[2] | s_sg_bits1[3];
+    return res;
 }
 
 // Each lane writes its own interior pixel into LDS before calling load_tile_border(),
@@ -183,7 +198,7 @@ void main()
     ivec2 gloss = ivec2(pass.size.x, 0);
 
     // Pure-sky tiles skip all tile loading, barriers, history fetches, and spatial filtering.
-    if (!wg_any(present))
+    if (!wg_any0(present))
     {
         if (!valid)
             return;
@@ -226,14 +241,27 @@ void main()
         broad = smoothstep(0.02, 0.15, roughness);
         if (SPEC_WF_SURF)
         {
-            uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
             mat_tag = surf.w & 0x7Fu;
-            normal = lt2_unfold(unpackSnorm2x16(mat.x));
-            bool glossy_mat = ((mat.y & 0x3FFFFFFFu) != 0u) || ((mat.z & 0x3FFFFFFFu) != 0u);
+            uint motion_word = 0u;
+            bool glossy_mat;
+            if (world)
+            {
+                // Static BSP: skip 16 B/px WF_IMG_PT_MAT fetch (motion == 0, normal in surf.w[16..31],
+                // spec_eligible in surf.w bit 6).
+                normal = lt2_unfold(unpackSnorm4x8(surf.w >> 16u).xy);
+                glossy_mat = ((surf.w & 0x40u) != 0u) || any(greaterThan(specular.rgb, vec3(0.0)));
+            }
+            else
+            {
+                uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
+                normal = lt2_unfold(unpackSnorm2x16(mat.x));
+                glossy_mat = ((mat.y & 0x3FFFFFFFu) != 0u) || ((mat.z & 0x3FFFFFFFu) != 0u);
+                motion_word = mat.w;
+            }
             px_has_spec = glossy_mat || any(greaterThan(specular.rgb, vec3(0.0)));
             int base_gloss = (broad > 0.0 && glossy_mat) ? 20 : (px_has_spec ? 8 : 0);
             int base_count = world ? 20 : max(base_gloss, 8);
-            if (own.seed.x != 0u && previous_pixel(p, point, words.w, mat.w, old))
+            if (own.seed.x != 0u && previous_pixel(p, point, words.w, motion_word, old))
             {
                 // Check 2-byte R16F length first; skip 16-byte WF_IMG_DI_SURF_PREV on empty history.
                 float prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).r;
@@ -289,8 +317,9 @@ void main()
         }
     }
 
-    bool tile_wide = wg_any(count > 8);
-    bool tile_has_spec = wg_any(px_has_spec);
+    uint tile_flags = wg_or1((count > 8 ? 1u : 0u) | (px_has_spec ? 2u : 0u));
+    bool tile_wide = (tile_flags & 1u) != 0u;
+    bool tile_has_spec = (tile_flags & 2u) != 0u;
     int pad = tile_wide ? 2 : 1;
     int stride = tile_wide ? 12 : 10;
     ivec2 first = p - ivec2(gl_LocalInvocationID.xy) - ivec2(pad);

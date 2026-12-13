@@ -1669,8 +1669,7 @@ bool wf_path_skip(uint custom, uint instance, uvec3 skip, uint emitter)
 
 vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, uint emitter)
 {
-    if (skip.x == 0u && skip.y == 0u && skip.z == 0u && emitter == 0u)
-        return wf_visible(origin, d, t_max, cone);
+    bool has_skip = (skip.x != 0u || skip.y != 0u || skip.z != 0u || emitter != 0u);
     vec3 through = vec3(1.0);
     rayQueryEXT q;
     for (uint walk = 0u; walk < 2u; walk++)
@@ -1678,7 +1677,7 @@ vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, ui
         through = vec3(1.0);
         LT2_SKIP_WALK(q, walk, gl_RayFlagsTerminateOnFirstHitEXT, wf_ray_mask, origin, d, t_max)
         {
-            if (wf_path_skip(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
+            if (has_skip && wf_path_skip(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
                 uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), skip, emitter))
                 continue;
             vec3 let_through;
@@ -1687,7 +1686,7 @@ vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, ui
             else
                 through *= let_through;
         }
-        if (walk == 1u || rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
+        if (!has_skip || walk == 1u || rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
             !wf_path_skip(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
                 uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), skip, emitter))
             break;
