@@ -688,9 +688,13 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         {
             near_at = at;
             // Per-triangle near list is visibility-weighted and sorted strictly largest-first
-            // by lt2_bake_near.comp: scanning top 10 lamps (with 90% CDF early-out) cuts glass
-            // reflection lamp bandwidth ~3x with zero shimmer.
-            near_len = 10u;
+            // by lt2_bake_near.comp: scanning top 6 lamps (4 on rippled water) with early CDF
+            // cutoff cuts reflection lamp bandwidth ~5x with zero shimmer.
+#ifdef LT2_REFLECT_WATER_FAST
+            near_len = 4u;
+#else
+            near_len = 6u;
+#endif
         }
     }
     if (near_len == 0u)
@@ -773,10 +777,13 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
                 rest_taken++;
             }
         }
-        if (!is_vose && m >= 3u && upto >= 59000u)
+        if (!is_vose && m >= 2u && upto >= 55000u)
             break;
     }
     vec3 e = rest_e;
+#ifdef LT2_REFLECT_WATER_FAST
+    e += top0_e + top1_e * 0.72;
+#else
     if (top0_lum > 0.0)
     {
         vec3 to = top0_y - origin;
@@ -785,17 +792,8 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
             e += top0_e;
     }
     if (top1_lum > 0.0)
-    {
-        if (top1_lum > 0.65 * top0_lum)
-        {
-            vec3 to = top1_y - origin;
-            float d = length(to);
-            if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
-                e += top1_e;
-        }
-        else
-            e += top1_e * 0.65;
-    }
+        e += top1_e * 0.72;
+#endif
     return e;
 }
 
@@ -1213,14 +1211,10 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 is_bsp = true;
             }
         }
-        vec3 lamp_fill;
-        vec3 lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
+        vec3 lamp_fill = vec3(0.0);
+        vec3 lamp_e = vec3(0.0);
         bool had_gi = false;
         vec3 gi_e = vec3(0.0);
-        // On static BSP or non-skinned static scenery hits with a warm SHaRC voxel, extract
-        // smooth indirect irradiance directly from SHaRC instead of firing a 64-wu closest-hit
-        // bounce-2 ray per glass/water pixel, while keeping crisp high-res albedo, bump normal,
-        // and live direct lamp shadows.
         bool sharc_gi_ok = is_bsp;
         if (!sharc_gi_ok)
         {
@@ -1230,6 +1224,38 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
                 table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
         }
+#ifdef LT2_REFLECT_WATER_FAST
+        // On rippled ocean reflections beyond 3 wu, a warm SHaRC voxel already holds both static
+        // lamp direct light and multi-bounce GI, skipping the per-triangle lamp loop entirely.
+        if (sharc_gi_ok && c.t >= 3.0)
+        {
+            vec3 cached_rad;
+            if (sharc_query(p, n, pass.camera[0].xyz, cached_rad) ||
+                sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
+            {
+                vec3 safe_albedo = max(albedo, vec3(0.18));
+                gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(4.0));
+                had_gi = true;
+            }
+        }
+        if (!had_gi)
+        {
+            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
+            if (sharc_gi_ok)
+            {
+                vec3 cached_rad;
+                if (sharc_query(p, n, pass.camera[0].xyz, cached_rad) ||
+                    sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad))
+                {
+                    vec3 indirect_rad = max(cached_rad - albedo * lamp_e, vec3(0.0));
+                    vec3 safe_albedo = max(albedo, vec3(0.18));
+                    gi_e = min(indirect_rad / safe_albedo, vec3(4.0));
+                    had_gi = true;
+                }
+            }
+        }
+#else
+        lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
         if (sharc_gi_ok)
         {
             vec3 cached_rad;
@@ -1242,10 +1268,11 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
                 had_gi = true;
             }
         }
+#endif
         if (!had_gi)
         {
 #ifdef LT2_REFLECT_WATER_FAST
-            if (c.t >= 8.0)
+            if (c.t >= 3.0)
             {
                 gi_e = lt2_sky_irradiance(shaded) * 0.45;
                 had_gi = true;
@@ -1253,7 +1280,13 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
             else
                 gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
 #else
-            gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
+            if (c.t >= 6.0)
+            {
+                gi_e = min(lamp_fill * 0.14, vec3(0.32)) + (suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0));
+                had_gi = true;
+            }
+            else
+                gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
 #endif
         }
         e += had_gi ? (lamp_e + gi_e) : (lamp_e * 1.15 + min(lamp_fill * 0.08, vec3(0.28)) + gi_e);

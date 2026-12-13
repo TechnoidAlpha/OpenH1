@@ -554,13 +554,13 @@ void main()
             }
 
             float r_met = 0.0, r_t_hit = LT2_REFLECT_REACH;
-            material_secondary_diffuse = (lt2_reflect_alpha >= 0.06);
+            material_secondary_diffuse = true;
             vec3 r_behind = lt2_reflect_ray_behind(r_origin, r_dir, refl_mask,
                 r_cone, pass.lane[LT2_LANE_REFLECT].z, r_met, r_t_hit);
             bool r_sky_miss = has_sky && r_met > 0.5 &&
                 lt2_reflect_kind.r < 0.5 && lt2_reflect_kind.g < 0.5 && lt2_reflect_kind.b > 0.5;
             vec3 r_glow = (pass.scene_at.w != 0u && !(r_sky_miss && dist_eye > 25.0)) ?
-                lt2_reflect_glow(r_origin, r_dir, min(r_t_hit, 64.0), r_cone) : vec3(0.0);
+                lt2_reflect_glow(r_origin, r_dir, min(r_t_hit, 32.0), r_cone) : vec3(0.0);
             vec4 r_eff = (pass.lane[LT2_LANE_EFFECTS].x != 0u && !(r_sky_miss && dist_eye > 25.0)) ?
                 lt2_effects_along(r_origin, r_dir, r_t_hit) : vec4(0.0, 0.0, 0.0, 1.0);
             r_eff.rgb += r_eff.a * r_glow;
