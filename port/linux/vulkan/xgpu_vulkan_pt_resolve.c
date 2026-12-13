@@ -13,7 +13,9 @@ enum
 	PT_SURFACE_NOW
 };
 
-struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *raw)
+struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *raw,
+	struct xgpu_vulkan_image *compose_into, int compose_clear, int compose_air, const int32_t full_corners[4],
+	int *composed_out)
 {
 	static struct xgpu_vulkan_image *light[2], *surface[2];
 	static uint32_t width, height, parity;
@@ -25,12 +27,21 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	uint32_t next = parity ^ 1u;
 	uint32_t reuse = valid && !frame->cut && number == last + 1 && width == frame->width && height == frame->height &&
 		!memcmp(rectangle, frame->rectangle, sizeof(rectangle));
-	int written[] = { PT_LIGHT_NOW, PT_SURFACE_NOW };
+	struct
+	{
+		uint32_t seed[4];
+		int32_t full_corners[4];
+	} own;
+	int written[3] = { PT_LIGHT_NOW, PT_SURFACE_NOW, LT2_IMAGE_COMPOSE_OUT };
+	int written_count = 2;
+	int fuse_compose = 0;
 	uint32_t groups[] = {
 		(uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8,
 		(uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8, 1
 	};
 
+	if (composed_out)
+		*composed_out = 0;
 	if (xgpu_vulkan_lt2_settings_fresh(&generation))
 		reuse = 0;
 	valid = 0;
@@ -38,13 +49,39 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	surface[next] = xgpu_vulkan_lt2_image(surface[next], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
 	if (!light[next] || !surface[next])
 		return NULL;
+	memset(&own, 0, sizeof(own));
+	own.seed[0] = reuse;
+	if (full_corners)
+		memcpy(own.full_corners, full_corners, sizeof(own.full_corners));
+	if (compose_into && xgpu_vulkan_image_storage(compose_into) && frame->scale == 1)
+	{
+		const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(compose_into);
+
+		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
+		{
+			fuse_compose = 1;
+			own.seed[3] = 32768u | (compose_clear ? 65536u : 0u) | (compose_air ? 131072u : 0u);
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, compose_into);
+			written_count = 3;
+		}
+	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FINAL, raw);
 	xgpu_vulkan_lt2_set_image(frame, PT_LIGHT_BEFORE, reuse ? light[parity] : NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_SURFACE_BEFORE, reuse ? surface[parity] : NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_LIGHT_NOW, light[next]);
 	xgpu_vulkan_lt2_set_image(frame, PT_SURFACE_NOW, surface[next]);
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_resolve.comp", groups, &reuse, sizeof(reuse), written, 2))
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_resolve.comp", groups, &own, sizeof(own), written, written_count))
+	{
+		if (fuse_compose)
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, NULL);
 		return NULL;
+	}
+	if (fuse_compose)
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, NULL);
+		if (composed_out)
+			*composed_out = 1;
+	}
 	parity = next;
 	width = frame->width;
 	height = frame->height;

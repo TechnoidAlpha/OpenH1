@@ -25,7 +25,6 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 #define LT2_WATER_LAYER        (LT2_IMAGE_OWN_REFLECT + 1)
 #define LT2_WATER_UNDER_SCREEN (LT2_IMAGE_OWN_REFLECT + 6)
-#define LT2_GLASS_TILE_LIST    lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
 #ifndef LT2_REFLECT_PT_SHARC
 #define LT2_REFLECT_PT_SHARC   32u
 #endif
@@ -909,21 +908,8 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
 
 void main()
 {
-    int side = clamp(own.flags.w & 255, 1, 2);
-    ivec2 tile_origin;
-    if ((own.flags.w & 256) != 0)
-    {
-        uint tile_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
-        if (tile_idx >= LT2_GLASS_TILE_LIST[3u])
-            return;
-        uint packed = LT2_GLASS_TILE_LIST[4u + tile_idx];
-        tile_origin = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
-    }
-    else
-    {
-        tile_origin = own.rectangle.xy + ivec2(gl_WorkGroupID.xy) * (8 * side);
-    }
-    ivec2 first = tile_origin + ivec2(gl_LocalInvocationID.xy) * side;
+    int side = clamp(own.flags.w, 1, 2);
+    ivec2 first = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * side;
     if (any(greaterThanEqual(first, own.rectangle.zw)))
         return;
     ivec2 last = min(first + side, own.rectangle.zw);

@@ -30,7 +30,6 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 #define BLOCK_MOST 16
-#define LT2_GLASS_TILE_LIST lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
 #ifndef LT2_PATH_MASK_PLAYER
 #define LT2_PATH_MASK_PLAYER 0x08u
 #endif
@@ -267,23 +266,8 @@ vec3 water_damp_grazing_dir(vec3 p_px, vec3 l_dir, vec3 eye)
 void main()
 {
     int side = clamp(own.block.x, 1, BLOCK_MOST);
-    bool clear_layer = (own.block.y & 1) != 0;
-    bool use_tiles = (own.block.y & 2) != 0;
     ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-    ivec2 tile_origin;
-    if (use_tiles)
-    {
-        uint tile_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
-        if (tile_idx >= LT2_GLASS_TILE_LIST[3u])
-            return;
-        uint packed = LT2_GLASS_TILE_LIST[4u + tile_idx];
-        tile_origin = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
-    }
-    else
-    {
-        tile_origin = own.rectangle.xy + ivec2(gl_WorkGroupID.xy) * (8 * side);
-    }
-    ivec2 first = tile_origin + lid * side;
+    ivec2 first = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * side;
     bool in_bounds = all(lessThan(first, own.rectangle.zw));
     ivec2 last = min(first + side, own.rectangle.zw);
     vec3 eye = pass.camera[0].xyz;
@@ -368,7 +352,7 @@ void main()
         }
         if (wg_empty)
         {
-            if (in_bounds && clear_layer && dirty_layer)
+            if (in_bounds && own.block.y != 0 && dirty_layer)
             {
                 for (int y = first.y; y < last.y; y++)
                     for (int x = first.x; x < last.x; x++)
@@ -481,14 +465,14 @@ void main()
                 uint bit = side == 2 ? (1u << ((dy << 1) | dx)) : 0u;
                 if (side == 2 && (water_mask & bit) == 0u)
                 {
-                    if (clear_layer && (clear_mask & bit) != 0u)
+                    if (own.block.y != 0 && (clear_mask & bit) != 0u)
                         imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], spx, uvec4(0u));
                     continue;
                 }
                 uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], spx, 0);
                 if (words.x == 0u && words.y == 0u && words.z == 0u)
                 {
-                    if (clear_layer && words.w != 0u)
+                    if (own.block.y != 0 && words.w != 0u)
                         imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], spx, uvec4(0u));
                     continue;
                 }
@@ -505,7 +489,7 @@ void main()
                     if (have_screen)
                         final_rad *= (1.0 - horizon_ext);
                     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], spx, vec4(water_clamp_radiance(final_rad), 1.0));
-                    if (clear_layer)
+                    if (own.block.y != 0)
                         imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], spx, uvec4(0u));
                     continue;
                 }
@@ -641,7 +625,7 @@ void main()
                 }
                 imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], spx,
                     vec4(water_clamp_radiance(final_rad), max(r_met, horizon_ext > 0.005 ? 1.0 : 0.0)));
-                if (clear_layer)
+                if (own.block.y != 0)
                     imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], spx, uvec4(0u));
             }
         }
@@ -675,7 +659,7 @@ void main()
         return;
     if (count <= 0.0)
     {
-        if (clear_layer && dirty_layer)
+        if (own.block.y != 0 && dirty_layer)
         {
             for (int y = first.y; y < last.y; y++)
                 for (int x = first.x; x < last.x; x++)
@@ -699,13 +683,13 @@ void main()
             {
                 if ((water_mask & bit) != 0u)
                     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), light);
-                if (clear_layer && (clear_mask & bit) != 0u)
+                if (own.block.y != 0 && (clear_mask & bit) != 0u)
                     imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
                 continue;
             }
             if (side == 2 && (water_mask & bit) == 0u)
             {
-                if (clear_layer && (clear_mask & bit) != 0u)
+                if (own.block.y != 0 && (clear_mask & bit) != 0u)
                     imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
                 continue;
             }
@@ -713,7 +697,7 @@ void main()
             bool water = !(words.x == 0u && words.y == 0u && words.z == 0u);
             if (!water)
             {
-                if (clear_layer && words.w != 0u)
+                if (own.block.y != 0 && words.w != 0u)
                     imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
                 continue;
             }
@@ -794,7 +778,7 @@ void main()
             }
             imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), out_light);
             // (taken: cleared for the next draw, where the stream asks, as the glass's)
-            if (clear_layer)
+            if (own.block.y != 0)
                 imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
         }
 }

@@ -5079,7 +5079,16 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			else if (pt.reference)
 				resolved = xgpu_vulkan_pt_mean(&frame, lt2.final);
 			else if (!rr || (!rr_guides_done && !pt_pack_rr_guides(&frame, args.read[1])))
-				resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final);
+			{
+				struct xgpu_vulkan_image *resolve_compose = (!xgpu_vulkan_lt_has_fog_screen() &&
+					!pt.composed_in_lt2) ? pt.compose_into : NULL;
+				int resolve_composed = 0;
+
+				resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final, resolve_compose, pt.compose_clear,
+					lt2.light_read.reads[7] != NULL, pass->corners, &resolve_composed);
+				if (resolve_composed)
+					pt.composed_in_lt2 = 1;
+			}
 			if (resolved)
 				lt2.light_read.light = resolved;
 			/* Keep the PT frame active for forward RT water and RT glass reflections

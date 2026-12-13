@@ -27,8 +27,12 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Specialization constant (constant_id = 0):
+//   1 = native 1x1 glass/mirror path (eliminates 3 KB LDS arrays, neighbor loops, and barriers)
+//   0 = general block path (2x2 frosted/PT glass override)
+layout(constant_id = 0) const uint GLASS_SIDE1 = 0u;
+
 #define LT2_GLASS_OWN_SCREEN LT2_REFLECT_GLASS_RATIO
-#define LT2_GLASS_TILE_LIST  lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
 
 // Workgroup LDS summary of each side x side block for data-race-free frosted-glass macro stabilization
 // and same-pane checkerboard radiance sharing (never reads neighbor blocks from LT2_REFLECT_GLASS_LAYER,
@@ -241,25 +245,12 @@ vec3 glass_trace_ray(vec3 p, vec3 l, int side, float block_alpha, out float met)
 
 void main()
 {
-    int side = clamp(own.block.x, 1, 4);
+    const bool IS_SIDE1 = GLASS_SIDE1 != 0u;
+    int side = IS_SIDE1 ? 1 : clamp(own.block.x, 1, 4);
     bool clear_layer = (own.block.y & 1) != 0;
-    bool use_tiles = (own.block.y & 2) != 0;
-    ivec2 tile_origin;
-    if (use_tiles)
-    {
-        uint tile_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
-        if (tile_idx >= LT2_GLASS_TILE_LIST[3u])
-            return;
-        uint packed = LT2_GLASS_TILE_LIST[4u + tile_idx];
-        tile_origin = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
-    }
-    else
-    {
-        tile_origin = own.rectangle.xy + ivec2(gl_WorkGroupID.xy) * (8 * side);
-    }
-    ivec2 first = tile_origin + ivec2(gl_LocalInvocationID.xy) * side;
+    ivec2 first = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * side;
     bool in_bounds = all(lessThan(first, own.rectangle.zw));
-    ivec2 last = min(first + side, own.rectangle.zw);
+    ivec2 last = IS_SIDE1 ? (first + ivec2(1)) : min(first + side, own.rectangle.zw);
     ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 
     // Average p and l across all valid glass pixels in the side x side block (handles both side == 1
@@ -273,42 +264,73 @@ void main()
     uvec4 w_single = uvec4(0u);
     if (in_bounds)
     {
-        for (int y = first.y; y < last.y; ++y)
+        if (IS_SIDE1)
         {
-            for (int x = first.x; x < last.x; ++x)
+            uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], first, 0);
+            w_single = w;
+            if (w.x != 0u || w.y != 0u || w.z != 0u)
             {
-                uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
-                if (side == 1)
-                    w_single = w;
-                uint bit = side == 2 ? (1u << (((y - first.y) << 1) | (x - first.x))) : 0u;
-                if (w.x == 0u && w.y == 0u && w.z == 0u)
-                {
-                    if (w.w != 0u)
-                    {
-                        dirty_layer = true;
-                        clear_mask |= bit;
-                    }
-                    continue;
-                }
                 dirty_layer = true;
-                clear_mask |= bit;
                 vec3 p_px = uintBitsToFloat(w.xyz);
-                if (any(isnan(p_px)) || any(isinf(p_px)))
-                    continue;
-                glass_mask |= bit;
-                vec3 l_px = lt2_unfold(unpackSnorm2x16(w.w));
-                point += p_px;
-                along += l_px;
-                count += 1.0;
+                if (!any(isnan(p_px)) && !any(isinf(p_px)))
+                {
+                    point = p_px;
+                    along = lt2_unfold(unpackSnorm2x16(w.w));
+                    count = 1.0;
+                }
+            }
+            else if (w.w != 0u)
+            {
+                dirty_layer = true;
+            }
+        }
+        else
+        {
+            for (int y = first.y; y < last.y; ++y)
+            {
+                for (int x = first.x; x < last.x; ++x)
+                {
+                    uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                    if (side == 1)
+                        w_single = w;
+                    uint bit = side == 2 ? (1u << (((y - first.y) << 1) | (x - first.x))) : 0u;
+                    if (w.x == 0u && w.y == 0u && w.z == 0u)
+                    {
+                        if (w.w != 0u)
+                        {
+                            dirty_layer = true;
+                            clear_mask |= bit;
+                        }
+                        continue;
+                    }
+                    dirty_layer = true;
+                    clear_mask |= bit;
+                    vec3 p_px = uintBitsToFloat(w.xyz);
+                    if (any(isnan(p_px)) || any(isinf(p_px)))
+                        continue;
+                    glass_mask |= bit;
+                    vec3 l_px = lt2_unfold(unpackSnorm2x16(w.w));
+                    point += p_px;
+                    along += l_px;
+                    count += 1.0;
+                }
             }
         }
     }
 #if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_vote)
+    bool sg_active = subgroupAny(count > 0.0);
+    if (IS_SIDE1 && !sg_active)
+    {
+        if (in_bounds && own.block.z != 0)
+            imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], first, vec4(0.0));
+        if (in_bounds && clear_layer && dirty_layer)
+            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], first, uvec4(0u));
+        return;
+    }
     // Single-subgroup workgroups (wave64) skip LDS stores and barrier entirely on empty tiles;
     // multi-subgroup workgroups (warp32 on NVIDIA, warp16 on Intel) reduce across subgroups in one barrier
     // and exit early on empty tiles, skipping the second barrier and all trace setup.
-    bool sg_active = subgroupAny(count > 0.0);
-    if (side > 1 && gl_SubgroupSize >= 64u && !sg_active)
+    if (!IS_SIDE1 && side > 1 && gl_SubgroupSize >= 64u && !sg_active)
     {
         if (in_bounds && (own.block.z != 0 || (clear_layer && dirty_layer)))
         {
@@ -331,8 +353,8 @@ void main()
         return;
     }
 #endif
-    vec3 rep_p = count > 0.0 ? (point / count) : vec3(0.0);
-    if (side > 1)
+    vec3 rep_p = count > 0.0 ? (IS_SIDE1 ? point : (point / count)) : vec3(0.0);
+    if (!IS_SIDE1 && side > 1)
     {
         s_glass_pos_cnt[lid.y][lid.x] = vec4(rep_p, count);
         s_glass_dir_cnt[lid.y][lid.x] = vec4(along, count);
@@ -397,7 +419,7 @@ void main()
         trace_l = rep_l;
         bool share_frosted = false;
 
-        if (side > 1)
+        if (!IS_SIDE1 && side > 1)
         {
             float resultant = along_len / count;
             float r = clamp(resultant, 0.0, 0.9999);
@@ -482,12 +504,12 @@ void main()
         if (!share_frosted)
         {
             radiance = glass_trace_ray(rep_p, trace_l, side, trace_alpha, met);
-            if (side > 1)
+            if (!IS_SIDE1 && side > 1)
                 s_glass_rad[lid.y][lid.x] = vec4(radiance, met);
             did_trace = true;
         }
     }
-    if (side > 1)
+    if (!IS_SIDE1 && side > 1)
         barrier();
 
     if (!in_bounds)
@@ -529,7 +551,7 @@ void main()
         return;
     }
 
-    if (!did_trace)
+    if (!IS_SIDE1 && !did_trace)
     {
         // has_traced_cardinal guaranteed >= 1 same-pane traced cardinal neighbor in s_glass_rad.
         vec3 rad_sum = vec3(0.0);

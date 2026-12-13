@@ -4,8 +4,10 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
-#define LT2_OWN uint reuse;
+#define LT2_OWN uvec4 seed; ivec4 full_corners;
 #include "lt2_common.glsl"
+#include "fog.glsl"
+#include "pt_display.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -13,9 +15,13 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define PT_SURFACE_BEFORE (LT2_IMAGE_OWN_VIS + 1)
 #define PT_LIGHT_NOW (LT2_IMAGE_OWN_VIS + 2)
 #define PT_SURFACE_NOW (LT2_IMAGE_OWN_VIS + 3)
+#define WF_FLAG_PRE_TRANSP 524288u
+#define WF_IMG_PRE_TRANSP (LT2_IMAGE_OWN_STILL + 3)
+float wf_luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 #include "lt2_pt_reproject.glsl"
 #include "lt2_pt_light_change.glsl"
+#include "lt2_pt_wf_compose.glsl"
 
 
 // The 20-tap filter reads across a two-pixel border around each 8x8 workgroup.
@@ -176,7 +182,7 @@ void main()
             diffuse.a = pt_change_pack(transient);
         }
         ivec2 old;
-        if (own.reuse != 0u && previous_pixel(p, point, words.w, guide.w, old))
+        if (own.seed.x != 0u && previous_pixel(p, point, words.w, guide.w, old))
         {
             uvec4 before = lt2_fetch_uint(PT_SURFACE_BEFORE, old);
             // A first-person receiver and its camera translate together between draws.
@@ -226,4 +232,14 @@ void main()
     imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(guide.x, words.z, words.w, identity | (length_frames << 24u)));
     imageStore(lt2_float_out[PT_LIGHT_NOW], p, diffuse);
     imageStore(lt2_float_out[PT_LIGHT_NOW], p + gloss, vec4(specular.rgb, 1.0));
+    if ((own.seed.w & 32768u) != 0u)
+    {
+        bool compose_clear = (own.seed.w & 65536u) != 0u;
+        bool compose_air = (own.seed.w & 131072u) != 0u;
+        vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, p);
+        if ((words.y & LT2_INPUT_PRESENT) == 0u || !(depth > 0.0) || albedo.a < 0.5)
+            wf_compose_sky(p, compose_clear, compose_air, false);
+        else
+            wf_compose_opaque(p, words, albedo.rgb, diffuse.rgb, specular.rgb, compose_air, false);
+    }
 }
