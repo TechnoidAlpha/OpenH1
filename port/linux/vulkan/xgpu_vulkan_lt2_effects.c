@@ -81,6 +81,7 @@ struct effects_group
 {
 	uint32_t first, count;
 	int textured;
+	uint32_t direct_header;
 	struct xgpu_stream_texture_stage stage;
 };
 
@@ -131,9 +132,12 @@ static struct
 {
 	int made, failed;
 	/* the capture: this frame's sets ([current]) and the frame before's;
-	the group the next draw's stage 0 belongs to (-1 none) */
+	the group the next draw's stage 0 belongs to (-1 none); plus direct
+	current-frame 360-degree pre-pass sets (record->pad != 0) */
 	struct effects_set sets[2][EFFECTS_SETS];
 	int set_counts[2], current;
+	struct effects_set direct[EFFECTS_SETS];
+	int direct_count;
 	int waiting_set, waiting_group;
 	/* the frame's: its set (NULL none), its structure's slot */
 	const struct effects_set *chosen;
@@ -228,45 +232,64 @@ static int effects_set_room(struct effects_set *set)
 
 void xgpu_vulkan_lt2_effects_capture(const struct xgpu_stream_lt_effects *record, const void *data)
 {
-	struct effects_set *sets = effects.sets[effects.current], *set = NULL;
+	int is_direct;
+	struct effects_set *sets, *set = NULL;
+	int *set_count_ptr;
 	struct effects_group *group;
 	uint32_t count;
 	int k;
 
 	if (!effects_on() || !record || !data || !record->count)
 		return;
+	is_direct = record->pad != 0u;
+	sets = is_direct ? effects.direct : effects.sets[effects.current];
+	set_count_ptr = is_direct ? &effects.direct_count : &effects.set_counts[effects.current];
 	/* (the window's set: its eye's) */
-	for (k = 0; k < effects.set_counts[effects.current] && !set; k++)
+	for (k = 0; k < *set_count_ptr && !set; k++)
 		if (fabsf(sets[k].eye[0] - record->eye[0]) < 1.0e-3f && fabsf(sets[k].eye[1] - record->eye[1]) < 1.0e-3f &&
 			fabsf(sets[k].eye[2] - record->eye[2]) < 1.0e-3f)
 			set = &sets[k];
 	if (!set)
 	{
-		if (effects.set_counts[effects.current] >= EFFECTS_SETS)
+		if (*set_count_ptr >= EFFECTS_SETS)
 			return;
-		set = &sets[effects.set_counts[effects.current]];
+		set = &sets[*set_count_ptr];
 		if (!effects_set_room(set))
 			return;
 		memcpy(set->eye, record->eye, sizeof(set->eye));
 		set->count = set->group_count = 0;
-		effects.set_counts[effects.current]++;
+		(*set_count_ptr)++;
 	}
 	count = record->count;
 	if (count > EFFECTS_MOST - set->count)
 		count = EFFECTS_MOST - set->count;
 	if (!count)
 		return;
-	/* (a group sent in several records before its draw is one group) */
-	if (effects.waiting_set == (int)(set - sets) && effects.waiting_group >= 0)
+	if (is_direct)
+	{
+		if (set->group_count > 0 && set->groups[set->group_count - 1].direct_header == record->pad &&
+			set->groups[set->group_count - 1].first + set->groups[set->group_count - 1].count == set->count)
+			group = &set->groups[set->group_count - 1];
+		else
+		{
+			if (set->group_count >= EFFECTS_GROUPS)
+				return;
+			group = &set->groups[set->group_count++];
+			memset(group, 0, sizeof(*group));
+			group->first = set->count;
+			group->textured = 1;
+			group->direct_header = record->pad;
+		}
+	}
+	else if (effects.waiting_set == (int)(set - sets) && effects.waiting_group >= 0)
 		group = &set->groups[effects.waiting_group];
 	else
 	{
 		if (set->group_count >= EFFECTS_GROUPS)
 			return;
 		group = &set->groups[set->group_count];
+		memset(group, 0, sizeof(*group));
 		group->first = set->count;
-		group->count = 0;
-		group->textured = 0;
 		effects.waiting_set = (int)(set - sets);
 		effects.waiting_group = (int)set->group_count++;
 	}
@@ -322,8 +345,12 @@ void xgpu_vulkan_lt2_effects_frame_end(void)
 
 	effects.current ^= 1;
 	effects.set_counts[effects.current] = 0;
+	effects.direct_count = 0;
 	for (k = 0; k < EFFECTS_SETS; k++)
+	{
 		effects.sets[effects.current][k].count = effects.sets[effects.current][k].group_count = 0;
+		effects.direct[k].count = effects.direct[k].group_count = 0;
+	}
 	effects.waiting_set = effects.waiting_group = -1;
 }
 
@@ -872,7 +899,8 @@ static uint32_t effects_tile(const struct effects_group *group)
 
 	if (!group->textured)
 		return EFFECTS_TILE_NONE;
-	image = xgpu_vulkan_textures_get(&group->stage);
+	image = group->direct_header ? xgpu_vulkan_textures_header(group->direct_header)
+		: xgpu_vulkan_textures_get(&group->stage);
 	description = image ? xgpu_vulkan_image_description(image) : NULL;
 	if (!description || description->type != XGPU_VULKAN_IMAGE_2D || description->depth_or_layers != 1)
 		return EFFECTS_TILE_NONE;
@@ -1163,15 +1191,47 @@ void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int 
 	effects.frame_number++;
 	if ((!need_structure && !effects_debug()) || frame->cut || !effects_make())
 		return;
-	/* (the frame before's set of this window: its eye's the nearest) */
-	for (k = 0; k < effects.set_counts[effects.current ^ 1]; k++)
+	/* Prefer current-frame 360-degree pre-pass effects when present (zero 1-frame lag,
+	 * includes behind-camera explosions/contrails); fall back to prior-frame draw capture
+	 * for legacy .hrpl streams or non-particle shader_effect frames. */
+	if (effects.direct_count > 0)
 	{
-		float dx = sets[k].eye[0] - eye[0], dy = sets[k].eye[1] - eye[1], dz = sets[k].eye[2] - eye[2];
-
-		if (sets[k].count && dx * dx + dy * dy + dz * dz < nearest)
+		static int direct_on = -1;
+		static unsigned direct_seen;
+		if (xgpu_vulkan_lt2_settings_fresh(&direct_seen))
 		{
-			nearest = dx * dx + dy * dy + dz * dz;
-			set = &sets[k];
+			const char *env = getenv("HALO_LT2_EFFECTS_DIRECT");
+			direct_on = !(env && *env && atoi(env) == 0);
+		}
+		if (direct_on)
+		{
+			float direct_nearest = EFFECTS_EYE_NEAREST * EFFECTS_EYE_NEAREST;
+			for (k = 0; k < effects.direct_count; k++)
+			{
+				float dx = effects.direct[k].eye[0] - eye[0];
+				float dy = effects.direct[k].eye[1] - eye[1];
+				float dz = effects.direct[k].eye[2] - eye[2];
+				float d2 = dx * dx + dy * dy + dz * dz;
+				if (effects.direct[k].count && d2 < direct_nearest)
+				{
+					direct_nearest = d2;
+					set = &effects.direct[k];
+				}
+			}
+		}
+	}
+	if (!set)
+	{
+		/* (the frame before's set of this window: its eye's the nearest) */
+		for (k = 0; k < effects.set_counts[effects.current ^ 1]; k++)
+		{
+			float dx = sets[k].eye[0] - eye[0], dy = sets[k].eye[1] - eye[1], dz = sets[k].eye[2] - eye[2];
+
+			if (sets[k].count && dx * dx + dy * dy + dz * dz < nearest)
+			{
+				nearest = dx * dx + dy * dy + dz * dz;
+				set = &sets[k];
+			}
 		}
 	}
 	/* (a slot the GPU is done with) */

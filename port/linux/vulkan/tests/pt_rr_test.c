@@ -30,6 +30,12 @@ int xgpu_vulkan_image_storage(const struct xgpu_vulkan_image *image)
 {
 	return current_case == DIRECT || current_case == WRONG_FORMAT;
 }
+struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description)
+{
+	(void)description;
+	return NULL;
+}
+void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image) { (void)image; }
 uint64_t xgpu_vulkan_frame_number(void) { return 63; }
 uint64_t xgpu_vulkan_serial(void) { return 65; }
 

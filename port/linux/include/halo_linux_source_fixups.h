@@ -317,6 +317,7 @@ int d3d8_visibility_rays(unsigned long index, float const eye[3], float const co
 /* whether the light-transport pass lights the frame (display.ray_traced_
 lighting with ray queries: port/linux/game/lt_lights.c) */
 int lt_lights_pass_on(void);
+int world_rt_source_effects_extract(float const eye[3], float const forward[3], float const up[3]);
 /* the viewport's depth range (D3DVIEWPORT8's MinZ and MaxZ), the rest of
 it kept, and the range it had in previous (NULL: not wanted): a range in
 the last step before 1 draws behind everything drawn, still clipped at the

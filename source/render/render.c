@@ -634,6 +634,13 @@ static void render_window(
 				pass_camera[2 + axis][2] = step.k - middle.k;
 				pass_camera[2 + axis][3] = 0.0f;
 			}
+			/* port: extract current-frame 360-degree particles/systems/contrails before
+			WORLD_AO_PREPASS_BEGIN so LT2/PT reflections see this frame's & behind-camera effects */
+			if (lt_lights_pass_on())
+				world_rt_source_effects_extract(
+					&parameters.camera.position.x,
+					&parameters.camera.forward.i,
+					&parameters.camera.up.i);
 			world_ao_prepassed = world_ao_prepass_begin();
 			world_ao_walked = world_ao_prepassed && world_ao_prepass_walked();
 			if (world_ao_prepassed && !world_ao_walked)

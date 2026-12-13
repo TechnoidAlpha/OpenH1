@@ -1305,7 +1305,7 @@ static void prepass_motion_depth_snapshot(void)
 /* unjittered nearest depth + pixel-locked 1-bit first-person stencil upsample
 from render-res depth into display-res dest_depth after DLSS Ray Reconstruction */
 static int depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_image *into,
-	const int32_t src_rect[4], const int32_t dst_rect[4], const float jitter[2])
+	const int32_t src_rect[4], const int32_t dst_rect[4], const float jitter[2], int copy_stencil)
 {
 	static const float zero[4];
 	const struct xgpu_vulkan_image_description *source = xgpu_vulkan_image_description(from);
@@ -1331,18 +1331,22 @@ static int depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vulka
 	if (!depth_copy_pipeline(&pipeline))
 		return 0;
 	depth_pipe = xgpu_vulkan_pipeline(&pipeline);
-	if (!stencil_copy_pipeline(&pipeline))
-		return 0;
-	stencil_pipe = xgpu_vulkan_pipeline(&pipeline);
-	if (!depth_pipe || !stencil_pipe)
+	stencil_pipe = VK_NULL_HANDLE;
+	if (copy_stencil)
+	{
+		if (!stencil_copy_pipeline(&pipeline))
+			return 0;
+		stencil_pipe = xgpu_vulkan_pipeline(&pipeline);
+	}
+	if (!depth_pipe || (copy_stencil && !stencil_pipe))
 		return 0;
 	for (attempt = 0; attempt < 3; attempt++)
 	{
 		uint64_t serial = xgpu_vulkan_serial();
 
 		depth_u = stream_upload(UNIFORMS_RANGE, 256, &depth_range);
-		stencil_u = depth_u ? stream_upload(UNIFORMS_RANGE, 256, &stencil_range) : NULL;
-		if (!depth_u || !stencil_u)
+		stencil_u = (depth_u && copy_stencil) ? stream_upload(UNIFORMS_RANGE, 256, &stencil_range) : NULL;
+		if (!depth_u || (copy_stencil && !stencil_u))
 			return 0;
 		if (serial == xgpu_vulkan_serial())
 			break;
@@ -1362,8 +1366,11 @@ static int depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vulka
 	depth_u->clamp_rect[3] = (float)(src_rect[3] - 1);
 	depth_u->mode[0] = 1.0f;
 	depth_u->mode[1] = 0.0f;
-	*stencil_u = *depth_u;
-	stencil_u->mode[1] = 1.0f;
+	if (copy_stencil)
+	{
+		*stencil_u = *depth_u;
+		stencil_u->mode[1] = 1.0f;
+	}
 	memset(&dynamic, 0, sizeof(dynamic));
 	dynamic.viewport[0] = dynamic.scissor[0] = clear_rect[0][0] = dst_rect[0];
 	dynamic.viewport[1] = dynamic.scissor[1] = clear_rect[0][1] = dst_rect[1];
@@ -1389,10 +1396,14 @@ static int depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vulka
 	draw.pipeline = depth_pipe;
 	draw.uniforms = depth_range;
 	xgpu_vulkan_draw(&draw);
-	dynamic.stencil_reference = 1;
-	draw.pipeline = stencil_pipe;
-	draw.uniforms = stencil_range;
-	xgpu_vulkan_draw(&draw);
+	if (copy_stencil)
+	{
+		dynamic.stencil_reference = 1;
+		draw.writes_depth = 0;
+		draw.pipeline = stencil_pipe;
+		draw.uniforms = stencil_range;
+		xgpu_vulkan_draw(&draw);
+	}
 	targets_bind();
 	return 1;
 }
@@ -9455,7 +9466,7 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		if (dest_depth && dest_depth->depth && dest_depth->samples <= 1 && dest_depth != depth)
 		{
 			if (depth_upsample_make(depth->image, dest_depth->image, frame.source, frame.destination_rectangle,
-				frame.jitter))
+				frame.jitter, stream.first_person_depth == pass.depth))
 			{
 				float sx = (float)(frame.destination_rectangle[2] - frame.destination_rectangle[0]) /
 					(float)(frame.source[2] - frame.source[0]);
@@ -11235,31 +11246,38 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 		target->unresolved = 1;
 	/* Pure-PT procedural HDR optical sun corona/bloom, unified RT weather precipitation, & volumetric blasts:
 	 * composited at native output resolution in linear HDR right before tone mapping so
-	 * highlights roll off cleanly on both HDR and SDR displays without temporal DLSS smearing. */
-	if ((xgpu_vulkan_pt_on() || (xgpu_vulkan_lt2_on() &&
-		(xgpu_vulkan_lt2_weather_kind() != 0 || xgpu_vulkan_lt2_blasts_get(NULL) > 0u))) &&
-		color_image == target->image && stream.samples <= 1 && stream.views <= 1)
+	 * highlights roll off cleanly on both HDR and SDR displays without temporal DLSS smearing.
+	 * When auto_exposure is off and target is storage-capable RGBA16F, fuse HDR tone mapping
+	 * directly into lt2_pt_sun_flare.comp to eliminate the separate 4K post_tone_map render pass. */
 	{
-		if (xgpu_vulkan_image_storage(color_image))
-			xgpu_vulkan_lt2_sun_flare(color_image, record->corners);
-		else
+		float paper_nits = frame.output == XGPU_HDR_OUTPUT_SDR ? XGPU_HDR_CAMERA_WHITE_NITS :
+			frame.paper_white * (frame.output == XGPU_HDR_OUTPUT_SCRGB ? 80.0f : 10000.0f);
+		int sun_tone_mapped = 0;
+
+		if ((xgpu_vulkan_pt_on() || (xgpu_vulkan_lt2_on() &&
+			(xgpu_vulkan_lt2_weather_kind() != 0 || xgpu_vulkan_lt2_blasts_get(NULL) > 0u))) &&
+			color_image == target->image && stream.samples <= 1 && stream.views <= 1)
 		{
-			const struct xgpu_vulkan_image_description *desc = xgpu_vulkan_image_description(color_image);
-			struct xgpu_vulkan_image *scratch = traced_screen(desc);
-			if (scratch)
+			const float *tm_hdr = (!frame.auto_exposure &&
+				xgpu_vulkan_image_description(color_image)->format == XGPU_VULKAN_FORMAT_RGBA16F) ? hdr : NULL;
+			if (xgpu_vulkan_image_storage(color_image))
+				xgpu_vulkan_lt2_sun_flare_hdr(color_image, record->corners, tm_hdr, paper_nits, &sun_tone_mapped);
+			else
 			{
-				xgpu_vulkan_image_copy_rectangle(color_image, 0, scratch, record->corners);
-				if (xgpu_vulkan_lt2_sun_flare(scratch, record->corners))
-					xgpu_vulkan_image_copy_rectangle(scratch, 0, color_image, record->corners);
+				const struct xgpu_vulkan_image_description *desc = xgpu_vulkan_image_description(color_image);
+				struct xgpu_vulkan_image *scratch = traced_screen(desc);
+				if (scratch)
+				{
+					xgpu_vulkan_image_copy_rectangle(color_image, 0, scratch, record->corners);
+					if (xgpu_vulkan_lt2_sun_flare_hdr(scratch, record->corners, tm_hdr, paper_nits, &sun_tone_mapped))
+						xgpu_vulkan_image_copy_rectangle(scratch, 0, color_image, record->corners);
+				}
 			}
 		}
+		xgpu_vulkan_dlss_rr_flush_linear(color_image);
+		if (!sun_tone_mapped)
+			xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr, paper_nits);
 	}
-	xgpu_vulkan_dlss_rr_flush_linear(color_image);
-	/* (paper white's nits: the encoding's units' (scRGB's 1.0 80 cd/m^2, PQ's
-	1.0 10000); an SDR frame's, BT.1886's reference white) */
-	xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr,
-		frame.output == XGPU_HDR_OUTPUT_SDR ? XGPU_HDR_CAMERA_WHITE_NITS :
-		frame.paper_white * (frame.output == XGPU_HDR_OUTPUT_SCRGB ? 80.0f : 10000.0f));
 	/* (display.frame_generation's frame before its HUD: the tone mapped
 	view once its lens flares are added over it, XGPU_MOTION_NONE_VIEW_DRAWN) */
 	/* (the stream's targets again: the same, so that the pass goes on) */

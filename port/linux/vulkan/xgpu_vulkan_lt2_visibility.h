@@ -32,5 +32,7 @@ int xgpu_vulkan_lt2_visibility_flush(void);
 /* Pure-PT procedural HDR optical sun corona & lens flare composited at native
 resolution onto target (must be storage-capable) inside corners [x0,y0,x1,y1]. */
 int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t corners[4]);
+int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_t corners[4],
+	const float hdr[4], float paper_nits, int *tone_mapped);
 
 #endif

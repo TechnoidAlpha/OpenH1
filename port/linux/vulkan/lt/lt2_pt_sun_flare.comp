@@ -6,7 +6,7 @@
 // without temporal smearing or 2001 low-res BMP banding.
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#define LT2_OWN ivec4 corners; uvec4 flags;
+#define LT2_OWN ivec4 corners; uvec4 flags; vec4 hdr; vec4 paper;
 #include "lt2_common.glsl"
 #include "pt_display.glsl"
 
@@ -15,6 +15,152 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define LT2_SUN_FLARE_BUF    lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
 #define LT2_SUN_FLARE_TARGET (LT2_IMAGE_OWN_EFFECTS + 1)
 #define LT2_SUN_FLARE_BLOOM  (LT2_IMAGE_OWN_EFFECTS + 2)
+
+// Exact display.hdr tone map helpers (matching port/linux/src/xgpu_hdr.c) so
+// lt2_pt_sun_flare.comp fuses HDR tone mapping in registers without a second 4K pass.
+const vec3 HDR_LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 hdr_linear(vec3 value)
+{
+    vec3 v = max(value, vec3(0.0));
+    return mix(pow((v + 0.055) / 1.055, vec3(2.4)), v / 12.92, lessThanEqual(v, vec3(0.04045)));
+}
+
+vec3 hdr_encoded(vec3 light)
+{
+    vec3 l = max(light, vec3(0.0));
+    return mix(1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, l * 12.92, lessThanEqual(l, vec3(0.0031308)));
+}
+
+float hdr_shoulder(float x, float knee, float peak)
+{
+    float range = peak - knee;
+    if (x <= knee)
+        return x;
+    if (range <= 0.0)
+        return peak;
+    float t = (x - knee) / range;
+    return knee + range * t / (1.0 + t);
+}
+
+float hdr_highlight(float x, float knee, float peak, float full)
+{
+    if (!(full > knee && full < peak))
+        return hdr_shoulder(x, knee, peak);
+    if (x <= knee)
+        return x;
+    float body = full - knee, rest = peak - full;
+    float u = (x - knee) / body, v = (x - knee) / rest;
+    return knee + body * u / (1.0 + u) + rest * v * v / (1.0 + v * v);
+}
+
+vec3 hdr_tone_map(vec3 value, float mode, float peak, float full)
+{
+    vec3 v = max(value, vec3(0.0));
+    vec3 light = hdr_linear(v);
+    vec3 sdr = min(light, vec3(1.0));
+    float sdr_luminance = dot(sdr, HDR_LUMA);
+    float luminance = dot(light, HDR_LUMA);
+    float gain = 1.0, knee = 1.0;
+    if (mode > 0.5)
+    {
+        gain = 1.2 * (1.0 + 0.6 * smoothstep(0.5, 1.0, sdr_luminance));
+        knee = min(1.0, 0.75 * peak);
+    }
+    else if (luminance <= sdr_luminance)
+        return v;
+    float clipped = smoothstep(1.0, 2.0, max(v.r, max(v.g, v.b)));
+    float most = max(light.r, max(light.g, light.b)) * gain;
+    float hue = most > 0.0 ? gain * hdr_highlight(most, knee, peak, full) / most : 0.0;
+    float brightened = sdr_luminance > 0.0 ? hdr_highlight(gain * luminance / sdr_luminance, knee, peak, full) : 0.0;
+    return hdr_encoded(mix(light * hue, sdr * brightened, clipped));
+}
+
+vec3 hdr_neutral(vec3 color)
+{
+    const float start = 0.8;
+    const float desaturation = 0.15;
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < start)
+        return color;
+    const float d = 1.0 - start;
+    float new_peak = 1.0 - d * d / (peak + d - start);
+    color *= new_peak / peak;
+    float g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return mix(color, vec3(new_peak), g);
+}
+
+float gt7_pq_inverse(float v)
+{
+    float y = max(v, 0.0) * 100.0 / 10000.0;
+    float ym = pow(y, 0.1593017578125);
+    return exp2(78.84375 * (log2(0.8359375 + 18.8515625 * ym) - log2(1.0 + 18.6875 * ym)));
+}
+
+float gt7_pq(float n)
+{
+    n = clamp(n, 0.0, 1.0);
+    float np = pow(n, 1.0 / 78.84375);
+    float l = max(np - 0.8359375, 0.0) / (18.8515625 - 18.6875 * np);
+    return pow(l, 1.0 / 0.1593017578125) * 10000.0 / 100.0;
+}
+
+vec3 gt7_ictcp(vec3 rgb)
+{
+    float l = gt7_pq_inverse((rgb.r * 1688.0 + rgb.g * 2146.0 + rgb.b * 262.0) / 4096.0);
+    float m = gt7_pq_inverse((rgb.r * 683.0 + rgb.g * 2951.0 + rgb.b * 462.0) / 4096.0);
+    float s = gt7_pq_inverse((rgb.r * 99.0 + rgb.g * 309.0 + rgb.b * 3688.0) / 4096.0);
+    return vec3((2048.0 * l + 2048.0 * m) / 4096.0, (6610.0 * l - 13613.0 * m + 7003.0 * s) / 4096.0,
+        (17933.0 * l - 17390.0 * m - 543.0 * s) / 4096.0);
+}
+
+vec3 gt7_rgb(vec3 ictcp)
+{
+    float l = gt7_pq(ictcp.x + 0.00860904 * ictcp.y + 0.11103 * ictcp.z);
+    float m = gt7_pq(ictcp.x - 0.00860904 * ictcp.y - 0.11103 * ictcp.z);
+    float s = gt7_pq(ictcp.x + 0.560031 * ictcp.y - 0.320627 * ictcp.z);
+    return max(vec3(3.43661 * l - 2.50645 * m + 0.0698454 * s, -0.79133 * l + 1.9836 * m - 0.192271 * s,
+        -0.0259499 * l - 0.0989137 * m + 1.12486 * s), vec3(0.0));
+}
+
+float gt7_curve(float x, float target)
+{
+    const float alpha = 0.25, mid = 0.538, linear_section = 0.444, toe = 1.280;
+    if (x < 0.0)
+        return 0.0;
+    float k = (linear_section - 1.0) / (alpha - 1.0);
+    float ka = target * linear_section + target * k;
+    float kb = -target * k * exp(linear_section / k);
+    float kc = -1.0 / (k * target);
+    if (x < linear_section * target)
+    {
+        float weight = smoothstep(0.0, mid, x);
+        return (1.0 - weight) * mid * pow(x / mid, toe) + weight * x;
+    }
+    return ka + kb * exp(x * kc);
+}
+
+vec3 gt7_tone_map(vec3 rgb, float target)
+{
+    vec3 ucs = gt7_ictcp(rgb);
+    vec3 skewed = vec3(gt7_curve(rgb.r, target), gt7_curve(rgb.g, target), gt7_curve(rgb.b, target));
+    vec3 skewed_ucs = gt7_ictcp(skewed);
+    float chroma = 1.0 - smoothstep(0.98, 1.16, ucs.x / gt7_ictcp(vec3(target)).x);
+    vec3 scaled = gt7_rgb(vec3(skewed_ucs.x, ucs.y * chroma, ucs.z * chroma));
+    return min(0.4 * skewed + 0.6 * scaled, vec3(target));
+}
+
+vec3 hdr_camera(vec3 value, float peak, float paper, float exposure)
+{
+    vec3 light = hdr_linear(max(value, vec3(0.0))) * exposure;
+    float target = peak * paper;
+    if (!(target >= 250.0))
+        return hdr_encoded(hdr_neutral(light));
+    vec3 wide = mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595) * light;
+    vec3 mapped = gt7_tone_map(wide * paper / 100.0, target / 100.0) * 100.0 / paper;
+    return hdr_encoded(max(mat3(1.660491, -0.124550, -0.018151, -0.587641, 1.132900, -0.100579, -0.072850, -0.008349,
+        1.118730) * mapped, vec3(0.0)));
+}
 
 // Soft anti-aliased hexagonal bokeh disc (aspect-corrected delta in NDC).
 float hex_disc(vec2 d, float radius, float soft)
@@ -147,8 +293,9 @@ void main()
     }
 
     bool linear_target = (own.flags.z & 1u) != 0u;
+    bool tone_map = (own.flags.z & 4u) != 0u;
     uint flare_src = (own.flags.z & 2u) != 0u ? (LT2_IMAGE_OWN_EFFECTS + 7u) : LT2_SUN_FLARE_TARGET;
-    if (!linear_target && !any(greaterThan(add, vec3(1.0e-5))))
+    if (!linear_target && !tone_map && !any(greaterThan(add, vec3(1.0e-5))))
         return;
 
     vec4 screen = texelFetch(lt2_float[nonuniformEXT(flare_src)], pixel, 0);
@@ -173,6 +320,20 @@ void main()
     }
     else
         linear = pow(max(screen.rgb, vec3(0.0)), vec3(2.2)) + max(add, vec3(0.0));
-    vec3 out_rgb = pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
-    imageStore(lt2_float_out[LT2_SUN_FLARE_TARGET], pixel, vec4(min(out_rgb, vec3(65504.0)), screen.a));
+    vec3 out_rgb = min(pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2)), vec3(65504.0));
+    if (tone_map)
+    {
+        uvec3 bits = floatBitsToUint(out_rgb);
+        bvec3 special = equal(bits & uvec3(0x7f800000u), uvec3(0x7f800000u));
+        bvec3 not_number = notEqual(bits & uvec3(0x007fffffu), uvec3(0u));
+        bvec3 negative = notEqual(bits & uvec3(0x80000000u), uvec3(0u));
+        vec3 frame_val = mix(out_rgb, mix(mix(vec3(65504.0), vec3(-65504.0), negative), vec3(0.0), not_number), special);
+        vec3 mapped = own.hdr.x > 1.5
+            ? hdr_camera(frame_val, own.hdr.y, own.paper.x, own.paper.y > 0.0 ? own.paper.y : 1.0)
+            : hdr_tone_map(frame_val, own.hdr.x, own.hdr.y, own.hdr.w);
+        if (own.hdr.z > 0.0 && own.hdr.z != 1.0)
+            mapped = hdr_encoded(hdr_linear(mapped) / own.hdr.z);
+        out_rgb = min(mapped, vec3(65504.0));
+    }
+    imageStore(lt2_float_out[LT2_SUN_FLARE_TARGET], pixel, vec4(out_rgb, screen.a));
 }

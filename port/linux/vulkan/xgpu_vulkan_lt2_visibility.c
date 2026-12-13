@@ -412,14 +412,21 @@ static int blasts_screen_rect(const float camera[4][4], const int32_t rect[4],
 	return 1;
 }
 
-int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t corners[4])
+int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_t corners[4],
+	const float hdr[4], float paper_nits, int *tone_mapped)
 {
 	const struct xgpu_vulkan_image_description *desc;
 	int32_t rect[4], blasts_rect[4];
 	uint32_t vis_groups[3] = { 1u, 1u, 1u };
 	uint32_t flare_groups[3];
 	uint32_t vis_own[4];
-	int32_t flare_own[8];
+	struct
+	{
+		int32_t corners[4];
+		uint32_t flags[4];
+		float hdr[4];
+		float paper[4];
+	} flare_own;
 	int vis_written = LT2_WRITES_BUFFER(VISIBILITY_COUNTS);
 	int flare_written = LT2_IMAGE_OWN_EFFECTS + 1;
 	int pt_mode = xgpu_vulkan_pt_on();
@@ -428,8 +435,11 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
 	int blasts_on = 0, blasts_ready = 0, blasts_ok = 0;
 	int sun_ok = 0, bloom_ok = 0, weather_ok = 0, ok = 0, k;
-	int linear_target = 0, src_is_rr = 0;
+	int linear_target = 0, src_is_rr = 0, tone_map_on = 0;
 	struct xgpu_vulkan_image *linear_source = NULL, *linear_albedo = NULL;
+
+	if (tone_mapped)
+		*tone_mapped = 0;
 
 	/* Match by frame number rather than submission serial because DLSS RR submits a
 	 * command buffer right before stream_tone_map(), incrementing xgpu_vulkan_serial(). */
@@ -468,8 +478,14 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 	rect[3] = corners[3] < rect[1] ? rect[1] : corners[3] > (int32_t)desc->height ? (int32_t)desc->height : corners[3];
 	if (rect[2] <= rect[0] || rect[3] <= rect[1])
 		return 0;
+	if (hdr && desc->format == XGPU_VULKAN_FORMAT_RGBA16F)
+	{
+		const char *tm_env = getenv("HALO_PT_FUSED_TONE_MAP");
+		tone_map_on = !(tm_env && tm_env[0] == '0');
+	}
 	linear_target = xgpu_vulkan_dlss_rr_take_linear(target, &linear_source, &linear_albedo);
-	if (!linear_target && !weather_on && !blasts_on && (!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
+	if (!linear_target && !tone_map_on && !weather_on && !blasts_on &&
+		(!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
 		return 0;
 	src_is_rr = linear_target && linear_source != NULL;
 	vp_w = (uint32_t)(rect[2] - rect[0]);
@@ -756,18 +772,29 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		}
 	}
 
-	if (sun_ok || bloom_ok || linear_target)
+	if (sun_ok || bloom_ok || linear_target || tone_map_on)
 	{
-		memset(flare_own, 0, sizeof(flare_own));
-		memcpy(flare_own, rect, sizeof(rect));
-		flare_own[4] = bloom_ok ? 1 : 0;
-		flare_own[5] = sun_ok ? 1 : 0;
-		flare_own[6] = (linear_target ? 1 : 0) | (src_is_rr ? 2 : 0);
+		int flare_dispatched;
+
+		memset(&flare_own, 0, sizeof(flare_own));
+		memcpy(flare_own.corners, rect, sizeof(rect));
+		flare_own.flags[0] = bloom_ok ? 1u : 0u;
+		flare_own.flags[1] = sun_ok ? 1u : 0u;
+		flare_own.flags[2] = (linear_target ? 1u : 0u) | (src_is_rr ? 2u : 0u) | (tone_map_on ? 4u : 0u);
+		if (tone_map_on)
+		{
+			memcpy(flare_own.hdr, hdr, sizeof(flare_own.hdr));
+			flare_own.paper[0] = paper_nits;
+			flare_own.paper[1] = 1.0f;
+		}
 		flare_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
 		flare_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
 		flare_groups[2] = 1u;
-		ok |= xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_flare.comp", flare_groups,
-			flare_own, sizeof(flare_own), &flare_written, 1);
+		flare_dispatched = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_flare.comp", flare_groups,
+			&flare_own, sizeof(flare_own), &flare_written, 1);
+		ok |= flare_dispatched;
+		if (flare_dispatched && tone_map_on && tone_mapped)
+			*tone_mapped = 1;
 	}
 	xgpu_vulkan_lt2_section_end();
 	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
@@ -806,4 +833,9 @@ int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t co
 		}
 	}
 	return ok;
+}
+
+int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t corners[4])
+{
+	return xgpu_vulkan_lt2_sun_flare_hdr(target, corners, NULL, 0.0f, NULL);
 }

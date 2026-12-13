@@ -730,8 +730,12 @@ void main()
 \t\t\tivec2(clamp_rect.xy), ivec2(clamp_rect.zw));
 \telse
 \t\ttexel = ivec2(gl_FragCoord.xy);
-\tif (mode.y > 0.5 && (texelFetch(stencil_texture, texel, 0).r & 1u) == 0u)
-\t\tdiscard;
+\tif (mode.y > 0.5)
+\t{
+\t\tif ((texelFetch(stencil_texture, texel, 0).r & 1u) == 0u)
+\t\t\tdiscard;
+\t\treturn;
+\t}
 \tgl_FragDepth = texelFetch(depth_texture, texel, 0).r;
 }
 """

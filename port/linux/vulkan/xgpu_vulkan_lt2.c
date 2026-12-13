@@ -312,7 +312,7 @@ static struct
 	uint32_t number;
 	struct xgpu_vulkan_buffer *cube_roughness;
 	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
-	struct xgpu_vulkan_image *rr_guides[4], *rr_distance[2], *rr_depth, *rr_pre_transp, *rr_denoised;
+	struct xgpu_vulkan_image *rr_guides[4], *rr_distance[2], *rr_depth, *rr_pre_transp;
 	struct xgpu_vulkan_image *di_res[2], *di_surf[2], *wf_mat, *wf_prim_rad;
 	struct xgpu_vulkan_image *gi_res_pos[2], *gi_res_rad[2];
 	struct xgpu_vulkan_image *spec_res_pos[2], *spec_res_rad[2];
@@ -4348,19 +4348,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		guides.pre_transp = pt.composed_in_lt2 ? pt.rr_pre_transp : NULL;
 		{
 			const char *lin_env = getenv("HALO_PT_LINEAR_RR_OUT");
-			int want_lin = (!pt.reference && !(lin_env && !strcmp(lin_env, "0"))) ? 1 : 0;
-			uint32_t out_w = 0u, out_h = 0u;
-			if (want_lin)
-				xgpu_vulkan_dlss_rr_output_size(&out_w, &out_h);
-			if (want_lin && out_w && out_h)
-			{
-				pt.rr_denoised = xgpu_vulkan_lt2_image(pt.rr_denoised, XGPU_VULKAN_FORMAT_RGBA16F, out_w, out_h);
-				if (pt.rr_denoised && xgpu_vulkan_image_storage(pt.rr_denoised))
-				{
-					guides.denoised = pt.rr_denoised;
-					guides.linear_output = 1;
-				}
-			}
+			guides.linear_output = (!pt.reference && !(lin_env && !strcmp(lin_env, "0"))) ? 1 : 0;
 		}
 		memcpy(guides.camera, frame->pass->camera, sizeof(guides.camera));
 		memcpy(guides.rectangle, frame->full_rectangle, sizeof(guides.rectangle));

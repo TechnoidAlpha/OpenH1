@@ -3090,7 +3090,8 @@ void xgpu_backend_visibility_rays(unsigned long slot, unsigned long test, const 
 	memcpy(record_body->down, down, sizeof(record_body->down));
 }
 
-void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3])
+void xgpu_backend_lt_effects_textured(const struct xgpu_lt_effect *effects, unsigned long count,
+	const float eye[3], uint32_t texture_header)
 {
 	struct xgpu_stream_lt_effects *record_body;
 	unsigned char *place;
@@ -3101,8 +3102,9 @@ void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long
 	/* (a record of at most XGPU_STREAM_LT_EFFECTS_MOST at a time) */
 	if (count > XGPU_STREAM_LT_EFFECTS_MOST)
 	{
-		xgpu_backend_lt_effects(effects, XGPU_STREAM_LT_EFFECTS_MOST, eye);
-		xgpu_backend_lt_effects(effects + XGPU_STREAM_LT_EFFECTS_MOST, count - XGPU_STREAM_LT_EFFECTS_MOST, eye);
+		xgpu_backend_lt_effects_textured(effects, XGPU_STREAM_LT_EFFECTS_MOST, eye, texture_header);
+		xgpu_backend_lt_effects_textured(effects + XGPU_STREAM_LT_EFFECTS_MOST, count - XGPU_STREAM_LT_EFFECTS_MOST,
+			eye, texture_header);
 		return;
 	}
 	size = (uint32_t)(count * sizeof(effects[0]));
@@ -3111,7 +3113,12 @@ void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long
 	record_body->size = size;
 	record_body->data = carry_one(&place, effects, size);
 	memcpy(record_body->eye, eye, sizeof(record_body->eye));
-	record_body->pad = 0;
+	record_body->pad = texture_header;
+}
+
+void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3])
+{
+	xgpu_backend_lt_effects_textured(effects, count, eye, 0u);
 }
 
 void xgpu_backend_lt_material_names(const struct xgpu_lt_material_name *names, unsigned long count)

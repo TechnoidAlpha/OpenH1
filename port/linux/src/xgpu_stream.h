@@ -1717,6 +1717,9 @@ struct xgpu_stream_lt_effects
 };
 /* (the guest's: xgpu_stream_encode.c) one LT_EFFECTS record */
 void xgpu_backend_lt_effects(const struct xgpu_lt_effect *effects, unsigned long count, const float eye[3]);
+/* self-contained current-frame pre-pass LT_EFFECTS record with its Xbox texture header pointer in pad */
+void xgpu_backend_lt_effects_textured(const struct xgpu_lt_effect *effects, unsigned long count,
+	const float eye[3], uint32_t texture_header);
 
 /* LT_MATERIAL_NAMES: the ray-traced lighting's materials named (lt2's
 material table, port/assets/rt/materials.toml, is keyed by them, and the

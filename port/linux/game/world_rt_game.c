@@ -37,8 +37,12 @@ render-only.
 #include "structures/structure_bsp_definitions.h"
 #include "physics/breakable_surfaces.h"
 #include "effects/particles.h"
+#include "effects/particle_systems.h"
+#include "effects/contrails.h"
+#include "effects/contrail_definitions.h"
 #include "effects/material_effect_definitions.h"
 #include "effects/weather_particle_systems.h"
+#include "interface/first_person_weapons.h"
 #include "tag_files/tag_groups.h"
 #include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
@@ -59,10 +63,12 @@ render-only.
 #include "mcc_cache.h"
 #include "model_detail.h"
 #include "render/render.h"
+#include "render/render_particles.h"
 #include "render/render_sprite.h"
 #include "rasterizer/rasterizer_console_vars.h"
 #include "lt_light_colour.h"
 #include "../src/xgpu_coverage.h"
+#include "../src/xgpu_stream.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -4254,7 +4260,6 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 		memcpy(wakes, water_wakes, copy_count * sizeof(wakes[0]));
 	return copy_count;
 }
-
 int world_rt_source_weather(struct world_rt_weather *weather)
 {
 	struct weather_particle_port_state state;
@@ -4679,4 +4684,618 @@ unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int 
 	}
 
 	return copy_count;
+}
+
+/* ---------- direct current-frame 360-degree particle/effect extraction (Item 1)
+ * Extracts active particles, particle systems, and contrails straight from Halo's
+ * simulation tables BEFORE WORLD_AO_PREPASS_BEGIN with zero frustum culling (360°
+ * around the eye, up to 64 world units), eliminating the 1-frame reflection lag
+ * and behind-camera blind spot of legacy post-pass draw capture. */
+
+extern int halo_lt2_effects_direct_wanted(void);
+extern void halo_lt2_effects_direct_submit(const void *quads, unsigned long count, const float eye[3],
+	const void *texture_header);
+extern boolean local_player_is_first_person(short local_player_index);
+extern boolean render_contrails_enabled;
+extern int world_rt_particle_traced(long definition_index, long object_index);
+
+#define WORLD_RT_EFFECTS_MAX_QUADS 2048
+#define WORLD_RT_EFFECTS_MAX_BUCKETS 64
+#define WORLD_RT_EFFECTS_MAX_DIST_SQ (64.0f * 64.0f)
+#define WORLD_RT_FX_MAP_U_CLAMP_BIT 1
+#define WORLD_RT_FX_MAP_V_CLAMP_BIT 2
+
+static uint32_t world_rt_fx_half(float value)
+{
+	uint32_t bits, sign, exponent, mantissa;
+
+	if (!(value == value))
+		return 0u;
+	if (value > 65504.0f)
+		value = 65504.0f;
+	if (value < -65504.0f)
+		value = -65504.0f;
+	memcpy(&bits, &value, sizeof(bits));
+	sign = (bits >> 16) & 0x8000u;
+	exponent = (bits >> 23) & 0xffu;
+	mantissa = bits & 0x7fffffu;
+	if (exponent < 103u)
+		return sign;
+	if (exponent < 113u)
+	{
+		mantissa |= 0x800000u;
+		return sign | ((mantissa >> (126u - exponent)) + ((mantissa >> (125u - exponent)) & 1u));
+	}
+	return sign + (((exponent - 112u) << 10) | (mantissa >> 13)) + ((mantissa >> 12) & 1u);
+}
+
+static uint32_t world_rt_fx_halves(float lo, float hi)
+{
+	return world_rt_fx_half(lo) | (world_rt_fx_half(hi) << 16);
+}
+
+static uint32_t world_rt_fx_argb(real a, real r, real g, real b)
+{
+	uint32_t ca, cr, cg, cb;
+
+	ca = a <= 0.0f ? 0u : a >= 1.0f ? 255u : (uint32_t)(a * 255.0f + 0.5f);
+	cr = r <= 0.0f ? 0u : r >= 1.0f ? 255u : (uint32_t)(r * 255.0f + 0.5f);
+	cg = g <= 0.0f ? 0u : g >= 1.0f ? 255u : (uint32_t)(g * 255.0f + 0.5f);
+	cb = b <= 0.0f ? 0u : b >= 1.0f ? 255u : (uint32_t)(b * 255.0f + 0.5f);
+	return (ca << 24) | (cr << 16) | (cg << 8) | cb;
+}
+
+static void world_rt_fx_ortho_basis(float const axis[3], float out_a[3], float out_b[3])
+{
+	float ref[3], len;
+
+	if (fabsf(axis[2]) < 0.9f)
+	{
+		ref[0] = 0.0f; ref[1] = 0.0f; ref[2] = 1.0f;
+	}
+	else
+	{
+		ref[0] = 1.0f; ref[1] = 0.0f; ref[2] = 0.0f;
+	}
+	out_a[0] = axis[1] * ref[2] - axis[2] * ref[1];
+	out_a[1] = axis[2] * ref[0] - axis[0] * ref[2];
+	out_a[2] = axis[0] * ref[1] - axis[1] * ref[0];
+	len = sqrtf(out_a[0] * out_a[0] + out_a[1] * out_a[1] + out_a[2] * out_a[2]);
+	if (len > 1.0e-6f)
+	{
+		out_a[0] /= len; out_a[1] /= len; out_a[2] /= len;
+	}
+	else
+	{
+		out_a[0] = 1.0f; out_a[1] = 0.0f; out_a[2] = 0.0f;
+	}
+	out_b[0] = axis[1] * out_a[2] - axis[2] * out_a[1];
+	out_b[1] = axis[2] * out_a[0] - axis[0] * out_a[2];
+	out_b[2] = axis[0] * out_a[1] - axis[1] * out_a[0];
+}
+
+struct world_rt_fx_bucket
+{
+	void const *header;
+	int first;
+	int count;
+};
+
+struct world_rt_fx_collector
+{
+	struct xgpu_lt_effect quads[WORLD_RT_EFFECTS_MAX_QUADS];
+	int next_idx[WORLD_RT_EFFECTS_MAX_QUADS];
+	struct world_rt_fx_bucket buckets[WORLD_RT_EFFECTS_MAX_BUCKETS];
+	struct xgpu_lt_effect ordered[WORLD_RT_EFFECTS_MAX_QUADS];
+	int total;
+	int bucket_count;
+};
+
+static struct world_rt_fx_collector fx_col;
+
+static void world_rt_fx_push(void const *header, struct xgpu_lt_effect const *quad)
+{
+	int b, idx;
+
+	if (!header || !quad || fx_col.total >= WORLD_RT_EFFECTS_MAX_QUADS)
+		return;
+	for (b = 0; b < fx_col.bucket_count; b++)
+	{
+		if (fx_col.buckets[b].header == header)
+			break;
+	}
+	if (b == fx_col.bucket_count)
+	{
+		if (fx_col.bucket_count >= WORLD_RT_EFFECTS_MAX_BUCKETS)
+			return;
+		fx_col.buckets[b].header = header;
+		fx_col.buckets[b].first = -1;
+		fx_col.buckets[b].count = 0;
+		fx_col.bucket_count++;
+	}
+	idx = fx_col.total++;
+	fx_col.quads[idx] = *quad;
+	fx_col.next_idx[idx] = fx_col.buckets[b].first;
+	fx_col.buckets[b].first = idx;
+	fx_col.buckets[b].count++;
+}
+
+static uint32_t world_rt_fx_shader_flags(struct shader_effect_definition const *shader, int lit)
+{
+	short blend = shader ? shader->framebuffer_blend_function : 0;
+	uint32_t f;
+
+	if (blend < 0 || blend > 7)
+		blend = 0;
+	f = (uint32_t)blend << XGPU_LT_EFFECT_BLEND_SHIFT;
+	if (lit)
+		f |= XGPU_LT_EFFECT_LIT;
+	if (shader)
+	{
+		if (TEST_FLAG(shader->primary_map_flags, WORLD_RT_FX_MAP_U_CLAMP_BIT))
+			f |= XGPU_LT_EFFECT_CLAMP_U;
+		if (TEST_FLAG(shader->primary_map_flags, WORLD_RT_FX_MAP_V_CLAMP_BIT))
+			f |= XGPU_LT_EFFECT_CLAMP_V;
+	}
+	return f;
+}
+
+static void world_rt_fx_sprite_quad(float const pos[3], float const dir[3], float const cam_left[3],
+	float const cam_up[3], float const eye[3], short orient, float half_w, float half_h, float rotation,
+	int u_mirror, int v_mirror, struct bitmap_group_sprite const *sprite, uint32_t colour, uint32_t flags,
+	void const *header)
+{
+	struct xgpu_lt_effect q;
+	float ax[3], ay[3], c = 1.0f, s = 0.0f, mw, mh;
+	float u0, u1, v0, v1, um, vm, ua, va;
+	uint32_t kind = XGPU_LT_EFFECT_FACING;
+	int k;
+
+	if (!(colour >> 24) || !(half_w > 1.0e-4f) || !(half_h > 1.0e-4f))
+		return;
+	if (orient == _build_sprite_parallel && dir)
+	{
+		float dlen = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+		if (dlen > 1.0e-5f)
+		{
+			float to_eye[3], alen;
+
+			ax[0] = dir[0] / dlen; ax[1] = dir[1] / dlen; ax[2] = dir[2] / dlen;
+			to_eye[0] = eye[0] - pos[0]; to_eye[1] = eye[1] - pos[1]; to_eye[2] = eye[2] - pos[2];
+			ay[0] = to_eye[1] * ax[2] - to_eye[2] * ax[1];
+			ay[1] = to_eye[2] * ax[0] - to_eye[0] * ax[2];
+			ay[2] = to_eye[0] * ax[1] - to_eye[1] * ax[0];
+			alen = sqrtf(ay[0] * ay[0] + ay[1] * ay[1] + ay[2] * ay[2]);
+			if (alen > 1.0e-5f)
+			{
+				ay[0] /= alen; ay[1] /= alen; ay[2] /= alen;
+				kind = XGPU_LT_EFFECT_AXIAL;
+			}
+			else
+			{
+				float tmp[3];
+				world_rt_fx_ortho_basis(ax, ay, tmp);
+				kind = XGPU_LT_EFFECT_AXIAL;
+			}
+		}
+		else
+		{
+			memcpy(ax, cam_left, sizeof(ax));
+			memcpy(ay, cam_up, sizeof(ay));
+		}
+	}
+	else if (orient == _build_sprite_perpendicular && dir)
+	{
+		float dlen = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+		if (dlen > 1.0e-5f)
+		{
+			float dn[3];
+			dn[0] = dir[0] / dlen; dn[1] = dir[1] / dlen; dn[2] = dir[2] / dlen;
+			world_rt_fx_ortho_basis(dn, ax, ay);
+			kind = XGPU_LT_EFFECT_FIXED;
+		}
+		else
+		{
+			memcpy(ax, cam_left, sizeof(ax));
+			memcpy(ay, cam_up, sizeof(ay));
+		}
+	}
+	else
+	{
+		memcpy(ax, cam_left, sizeof(ax));
+		memcpy(ay, cam_up, sizeof(ay));
+	}
+	if (rotation != 0.0f)
+	{
+		s = sinf(rotation);
+		c = cosf(rotation);
+	}
+	mw = u_mirror ? -half_w : half_w;
+	mh = v_mirror ? -half_h : half_h;
+	memset(&q, 0, sizeof(q));
+	for (k = 0; k < 3; k++)
+	{
+		q.middle[k] = pos[k];
+		q.along[k] = mw * (c * ax[k] + s * ay[k]);
+		q.across[k] = mh * (-s * ax[k] + c * ay[k]);
+	}
+	q.taper = 0.0f;
+	u0 = sprite ? sprite->bounds.x0 : 0.0f;
+	u1 = sprite ? sprite->bounds.x1 : 1.0f;
+	v0 = sprite ? sprite->bounds.y0 : 0.0f;
+	v1 = sprite ? sprite->bounds.y1 : 1.0f;
+	um = 0.5f * (u0 + u1);
+	vm = 0.5f * (v0 + v1);
+	ua = 0.5f * (u1 - u0);
+	va = 0.5f * (v1 - v0);
+	q.uv_middle = world_rt_fx_halves(um, vm);
+	q.uv_along = world_rt_fx_halves(ua, 0.0f);
+	q.uv_across = world_rt_fx_halves(0.0f, va);
+	q.colour[0] = colour;
+	q.colour[1] = colour;
+	q.flags = kind | flags;
+	world_rt_fx_push(header, &q);
+}
+
+int world_rt_source_effects_extract(float const eye[3], float const forward[3], float const up[3])
+{
+	short local_player_index;
+	long idx;
+	int b;
+	float left[3], llen;
+
+	if (!eye || !forward || !up || !halo_lt2_effects_direct_wanted())
+		return 0;
+	left[0] = up[1] * forward[2] - up[2] * forward[1];
+	left[1] = up[2] * forward[0] - up[0] * forward[2];
+	left[2] = up[0] * forward[1] - up[1] * forward[0];
+	llen = sqrtf(left[0] * left[0] + left[1] * left[1] + left[2] * left[2]);
+	if (llen > 1.0e-5f)
+	{
+		left[0] /= llen; left[1] /= llen; left[2] /= llen;
+	}
+	else
+	{
+		left[0] = 1.0f; left[1] = 0.0f; left[2] = 0.0f;
+	}
+	fx_col.total = 0;
+	fx_col.bucket_count = 0;
+	local_player_index = render.local_player_index;
+	if (local_player_index == NONE || !local_player_is_first_person(local_player_index))
+		local_player_index = MAXIMUM_LOCAL_PLAYERS;
+
+	/* 1. Active standalone particles (360° around eye, no frustum cull). */
+	if (particle_data && particle_data->valid && render_particles_enabled)
+	{
+		for (idx = data_next_index(particle_data, NONE);
+			idx != NONE && fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS;
+			idx = data_next_index(particle_data, idx))
+		{
+			struct particle_datum const *p = particle_get(idx);
+			struct particle_definition const *def;
+			struct bitmap_group const *bg;
+			struct bitmap_group_sequence const *seq;
+			struct bitmap_group_sprite const *spr;
+			struct world_rt_source_map map;
+			void const *header;
+			real_point3d wpos;
+			real_vector3d wdir;
+			float pos[3], dir[3], dx, dy, dz, d2, radius, fade, rem;
+			boolean owned, is_fp;
+			uint32_t col, flags;
+
+			if (!p || p->definition_index == NONE)
+				continue;
+			if (world_rt_particle_traced(p->definition_index, p->object_index))
+				continue;
+			owned = p->local_player_index == local_player_index;
+			if (TEST_FLAG(p->flags, _particle_datum_dont_draw_first_person_bit) && owned)
+				continue;
+			if (TEST_FLAG(p->flags, _particle_datum_dont_draw_third_person_bit) && !owned)
+				continue;
+			is_fp = owned && (TEST_FLAG(p->flags, _particle_datum_dont_draw_third_person_bit) ||
+				TEST_FLAG(p->flags, _particle_datum_attached_to_local_player_bit));
+
+			if (p->object_index != NONE)
+			{
+				real_matrix4x3 const *nm = NULL;
+				if (TEST_FLAG(p->flags, _particle_datum_attached_to_local_player_bit))
+					nm = first_person_weapon_get_node_matrix(p->local_player_index, p->node_index);
+				else if (object_try_and_get(p->object_index))
+					nm = object_get_node_matrix(p->object_index, p->node_index);
+				if (!nm)
+					continue;
+				matrix4x3_transform_point(nm, &p->position, &wpos);
+				matrix4x3_transform_normal(nm, &p->direction, &wdir);
+			}
+			else
+			{
+				wpos = p->position;
+				wdir = p->direction;
+			}
+			pos[0] = wpos.x; pos[1] = wpos.y; pos[2] = wpos.z;
+			dir[0] = wdir.i; dir[1] = wdir.j; dir[2] = wdir.k;
+			if (!isfinite(pos[0] + pos[1] + pos[2]))
+				continue;
+			dx = pos[0] - eye[0]; dy = pos[1] - eye[1]; dz = pos[2] - eye[2];
+			d2 = dx * dx + dy * dy + dz * dz;
+			if (d2 > WORLD_RT_EFFECTS_MAX_DIST_SQ)
+				continue;
+			def = particle_definition_get(p->definition_index);
+			if (!def || def->bitmap.index == NONE)
+				continue;
+			bg = bitmap_group_get(def->bitmap.index);
+			if (!bg || !VALID_INDEX(p->sequence_index, bg->sequences.count))
+				continue;
+			seq = TAG_BLOCK_GET_ELEMENT(&bg->sequences, p->sequence_index, struct bitmap_group_sequence);
+			if (!VALID_INDEX(p->frame_index, seq->sprites.count))
+				continue;
+			spr = TAG_BLOCK_GET_ELEMENT(&seq->sprites, p->frame_index, struct bitmap_group_sprite);
+			if (!VALID_INDEX(spr->bitmap_index, bg->bitmaps.count))
+				continue;
+			map.bitmap = def->bitmap.index;
+			map.index = spr->bitmap_index;
+			header = world_rt_source_texture(&map);
+			if (!header)
+				continue;
+			radius = particle_get_radius(idx);
+			if (!(radius > 1.0e-4f))
+				continue;
+			fade = 1.0f;
+			if (def->fade_in_time > 0.0f && p->age < def->fade_in_time)
+				fade *= p->age / def->fade_in_time;
+			rem = p->lifespan - p->age;
+			if (def->fade_out_time > 0.0f && rem < def->fade_out_time)
+				fade *= rem > 0.0f ? (rem / def->fade_out_time) : 0.0f;
+			if (fade <= 0.01f)
+				continue;
+			col = world_rt_fx_argb(p->color.alpha * fade, p->color.red, p->color.green, p->color.blue);
+			flags = world_rt_fx_shader_flags(&def->shader, 0);
+			if (is_fp)
+				flags |= XGPU_LT_EFFECT_FIRST_PERSON;
+			world_rt_fx_sprite_quad(pos, dir, left, up, eye, def->sprite_orientation, radius, radius,
+				p->rotation, TEST_FLAG(p->flags, _particle_datum_u_mirror_bit) != 0,
+				TEST_FLAG(p->flags, _particle_datum_v_mirror_bit) != 0, spr, col, flags, header);
+		}
+	}
+
+	/* 2. Active particle systems (explosions, fire, plasma, combat smoke, 360°). */
+	if (particle_systems && particle_systems->valid && system_particles && system_particles->valid &&
+		render_particle_systems_enabled)
+	{
+		for (idx = data_next_index(particle_systems, NONE);
+			idx != NONE && fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS;
+			idx = data_next_index(particle_systems, idx))
+		{
+			struct particle_system_datum const *sys = particle_system_get(idx);
+			struct particle_system_definition const *sdef;
+			float sdx, sdy, sdz;
+			long t_idx;
+
+			if (!sys || sys->definition_index == NONE)
+				continue;
+			sdx = sys->position.x - eye[0];
+			sdy = sys->position.y - eye[1];
+			sdz = sys->position.z - eye[2];
+			if (sdx * sdx + sdy * sdy + sdz * sdz > WORLD_RT_EFFECTS_MAX_DIST_SQ * 1.5f)
+				continue;
+			sdef = particle_system_definition_get(sys->definition_index);
+			if (!sdef)
+				continue;
+			for (t_idx = 0; t_idx < sdef->types.count && t_idx < MAXIMUM_PARTICLE_SYSTEM_TYPES_PER_SYSTEM; t_idx++)
+			{
+				struct particle_system_type const *tdef = TAG_BLOCK_GET_ELEMENT(&sdef->types, t_idx,
+					struct particle_system_type);
+				long pidx = sys->types[t_idx].first_particle_index;
+
+				while (pidx != NONE && fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS)
+				{
+					struct ps_particle_datum const *pp = ps_particle_get(pidx);
+					long next_p;
+
+					if (!pp)
+						break;
+					next_p = pp->next_particle_index;
+					if (pp->valid && VALID_INDEX(pp->state_index, tdef->particle_states.count))
+					{
+						struct particle_system_type_particle_state const *st = TAG_BLOCK_GET_ELEMENT(
+							&tdef->particle_states, pp->state_index, struct particle_system_type_particle_state);
+						float pos[3], dir[3], dx, dy, dz, rad;
+
+						pos[0] = pp->position.x; pos[1] = pp->position.y; pos[2] = pp->position.z;
+						dir[0] = pp->axis.i; dir[1] = pp->axis.j; dir[2] = pp->axis.k;
+						dx = pos[0] - eye[0]; dy = pos[1] - eye[1]; dz = pos[2] - eye[2];
+						if (isfinite(pos[0] + pos[1] + pos[2]) &&
+							dx * dx + dy * dy + dz * dz <= WORLD_RT_EFFECTS_MAX_DIST_SQ &&
+							st->bitmaps.index != NONE)
+						{
+							struct bitmap_group const *bg = bitmap_group_get(st->bitmaps.index);
+							short seq_i = st->sequence_index;
+
+							if (bg && VALID_INDEX(seq_i, bg->sequences.count))
+							{
+								struct bitmap_group_sequence const *seq = TAG_BLOCK_GET_ELEMENT(
+									&bg->sequences, seq_i, struct bitmap_group_sequence);
+								if (seq->sprites.count > 0)
+								{
+									short si = pp->sprite_index >= 0.0f ?
+										(short)((long)pp->sprite_index % seq->sprites.count) : 0;
+									struct bitmap_group_sprite const *spr;
+									struct world_rt_source_map map;
+									void const *header;
+
+									if (si < 0)
+										si += (short)seq->sprites.count;
+									spr = TAG_BLOCK_GET_ELEMENT(&seq->sprites, si, struct bitmap_group_sprite);
+									if (VALID_INDEX(spr->bitmap_index, bg->bitmaps.count))
+									{
+										map.bitmap = st->bitmaps.index;
+										map.index = spr->bitmap_index;
+										header = world_rt_source_texture(&map);
+										rad = 0.5f * pp->randomized_variables.scale * sys->scale;
+										if (rad > 0.005f && rad < 25.0f && header)
+										{
+											real r = pp->randomized_variables.color.red * sys->color.red;
+											real g = pp->randomized_variables.color.green * sys->color.green;
+											real bl = pp->randomized_variables.color.blue * sys->color.blue;
+											real a = pp->randomized_variables.color.alpha * sys->color.alpha;
+											uint32_t col, flags;
+
+											if (!st->shader.framebuffer_blend_function)
+											{
+												r *= sys->lighting.red;
+												g *= sys->lighting.green;
+												bl *= sys->lighting.blue;
+											}
+											col = world_rt_fx_argb(a, r, g, bl);
+											flags = world_rt_fx_shader_flags(&st->shader,
+												particle_system_sprites_lit(&st->shader) != 0);
+											world_rt_fx_sprite_quad(pos, dir, left, up, eye, tdef->sprite_render_mode,
+												rad, rad, pp->rotation, 0, 0, spr, col, flags, header);
+										}
+									}
+								}
+							}
+						}
+					}
+					pidx = next_p;
+				}
+			}
+		}
+	}
+
+	/* 3. Active contrails (rocket/grenade/plasma/Banshee ribbons, 360°). */
+	if (contrail_data && contrail_data->valid && contrail_point_data && contrail_point_data->valid &&
+		render_contrails_enabled)
+	{
+		for (idx = data_next_index(contrail_data, NONE);
+			idx != NONE && fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS;
+			idx = data_next_index(contrail_data, idx))
+		{
+			struct contrail_datum const *ct = (struct contrail_datum const *)datum_get(contrail_data, idx);
+			struct contrail_definition const *cdef;
+			struct bitmap_group const *bg;
+			struct shader_effect_definition const *sh;
+			struct world_rt_source_map map;
+			void const *header;
+			uint32_t flags;
+			int inst;
+
+			if (!ct || ct->definition_index == NONE)
+				continue;
+			cdef = contrail_definition_get(ct->definition_index);
+			if (!cdef || cdef->bitmap.index == NONE || cdef->states.count <= 0)
+				continue;
+			bg = bitmap_group_get(cdef->bitmap.index);
+			if (!bg || bg->bitmaps.count <= 0)
+				continue;
+			map.bitmap = cdef->bitmap.index;
+			map.index = 0;
+			header = world_rt_source_texture(&map);
+			if (!header)
+				continue;
+			sh = (struct shader_effect_definition const *)&cdef->shader;
+			flags = world_rt_fx_shader_flags(sh, 0) | XGPU_LT_EFFECT_AXIAL;
+			for (inst = 0; inst < 4; inst++)
+			{
+				long pidx = ct->first_contrail_point_indices[inst];
+				struct contrail_point_datum const *prev = NULL;
+				float prev_w = 0.0f;
+				uint32_t prev_col = 0u;
+				int seg = 0;
+
+				if (ct->contrail_point_counts[inst] < 2)
+					continue;
+				while (pidx != NONE && fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS)
+				{
+					struct contrail_point_datum const *pt = (struct contrail_point_datum const *)datum_get(
+						contrail_point_data, pidx);
+					struct contrail_point_state const *st;
+					real cs, w;
+					uint32_t col;
+
+					if (!pt || !VALID_INDEX((long)pt->state_index, cdef->states.count))
+						break;
+					st = TAG_BLOCK_GET_ELEMENT(&cdef->states, pt->state_index, struct contrail_point_state);
+					cs = (st->scale_flags & (1u << _contrail_state_color_bit)) ? pt->density : 1.0f;
+					w = st->width * ((st->scale_flags & (1u << _contrail_state_width_bit)) ? pt->density : 1.0f);
+					col = world_rt_fx_argb(
+						(st->color_upper_bound.alpha - st->color_lower_bound.alpha) * cs + st->color_lower_bound.alpha,
+						(st->color_upper_bound.red - st->color_lower_bound.red) * cs + st->color_lower_bound.red,
+						(st->color_upper_bound.green - st->color_lower_bound.green) * cs + st->color_lower_bound.green,
+						(st->color_upper_bound.blue - st->color_lower_bound.blue) * cs + st->color_lower_bound.blue);
+					if (prev)
+					{
+						float mid[3], along[3], across[3], to_eye[3], dx, dy, dz, alen, crlen;
+						float avg_w = 0.5f * (prev_w + w);
+
+						mid[0] = 0.5f * (prev->position.x + pt->position.x);
+						mid[1] = 0.5f * (prev->position.y + pt->position.y);
+						mid[2] = 0.5f * (prev->position.z + pt->position.z);
+						dx = mid[0] - eye[0]; dy = mid[1] - eye[1]; dz = mid[2] - eye[2];
+						along[0] = 0.5f * (pt->position.x - prev->position.x);
+						along[1] = 0.5f * (pt->position.y - prev->position.y);
+						along[2] = 0.5f * (pt->position.z - prev->position.z);
+						alen = sqrtf(along[0] * along[0] + along[1] * along[1] + along[2] * along[2]);
+						if (isfinite(mid[0] + mid[1] + mid[2]) &&
+							dx * dx + dy * dy + dz * dz <= WORLD_RT_EFFECTS_MAX_DIST_SQ &&
+							alen > 1.0e-4f && avg_w > 1.0e-4f && ((prev_col >> 24) || (col >> 24)))
+						{
+							struct xgpu_lt_effect q;
+							to_eye[0] = -dx; to_eye[1] = -dy; to_eye[2] = -dz;
+							across[0] = to_eye[1] * along[2] - to_eye[2] * along[1];
+							across[1] = to_eye[2] * along[0] - to_eye[0] * along[2];
+							across[2] = to_eye[0] * along[1] - to_eye[1] * along[0];
+							crlen = sqrtf(across[0] * across[0] + across[1] * across[1] + across[2] * across[2]);
+							if (crlen > 1.0e-5f)
+							{
+								across[0] = across[0] / crlen * avg_w;
+								across[1] = across[1] / crlen * avg_w;
+								across[2] = across[2] / crlen * avg_w;
+							}
+							else
+							{
+								float tmp[3];
+								world_rt_fx_ortho_basis(along, across, tmp);
+								across[0] *= avg_w; across[1] *= avg_w; across[2] *= avg_w;
+							}
+							memset(&q, 0, sizeof(q));
+							memcpy(q.middle, mid, sizeof(mid));
+							memcpy(q.along, along, sizeof(along));
+							memcpy(q.across, across, sizeof(across));
+							q.taper = (prev_w + w) > 1.0e-5f ? (w - prev_w) / (prev_w + w) : 0.0f;
+							q.uv_middle = world_rt_fx_halves(0.5f, 0.5f);
+							q.uv_along = world_rt_fx_halves(0.5f, 0.0f);
+							q.uv_across = world_rt_fx_halves(0.0f, 0.5f);
+							q.colour[0] = prev_col;
+							q.colour[1] = col;
+							q.flags = flags;
+							world_rt_fx_push(header, &q);
+						}
+					}
+					prev = pt;
+					prev_w = w;
+					prev_col = col;
+					pidx = pt->next_contrail_point_index;
+					if (++seg > 256)
+						break;
+				}
+			}
+		}
+	}
+
+	/* Flush each texture bucket as a self-contained pre-pass LT_EFFECTS record. */
+	for (b = 0; b < fx_col.bucket_count; b++)
+	{
+		int n = 0, cur = fx_col.buckets[b].first;
+
+		while (cur >= 0 && n < WORLD_RT_EFFECTS_MAX_QUADS)
+		{
+			fx_col.ordered[n++] = fx_col.quads[cur];
+			cur = fx_col.next_idx[cur];
+		}
+		if (n > 0)
+			halo_lt2_effects_direct_submit(fx_col.ordered, (unsigned long)n, eye, fx_col.buckets[b].header);
+	}
+	return fx_col.total;
 }

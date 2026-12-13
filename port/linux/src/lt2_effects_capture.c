@@ -56,8 +56,9 @@ pixel's half of a 1080p view 90 degrees wide) */
 static struct
 {
 	int wanted;
+	int direct_wanted;
 	struct xgpu_lt_effect quads[XGPU_STREAM_LT_EFFECTS_MOST];
-} capture = { .wanted = -1 };
+} capture = { .wanted = -1, .direct_wanted = -1 };
 
 static int lt2_effects_wanted(void)
 {
@@ -68,6 +69,32 @@ static int lt2_effects_wanted(void)
 		capture.wanted = !(effects && *effects && atoi(effects) == 0);
 	}
 	return capture.wanted;
+}
+
+int halo_lt2_effects_direct_wanted(void)
+{
+	if (!lt2_effects_wanted())
+		return 0;
+	if (capture.direct_wanted < 0)
+	{
+		const char *direct = getenv("HALO_LT2_EFFECTS_DIRECT");
+
+		capture.direct_wanted = !(direct && *direct && atoi(direct) == 0);
+	}
+	return capture.direct_wanted;
+}
+
+void halo_lt2_effects_direct_submit(const void *quads, unsigned long count, const float eye[3],
+	const void *texture_header)
+{
+	uint32_t header;
+
+	if (!halo_lt2_effects_direct_wanted() || !quads || !count || !eye || !texture_header)
+		return;
+	header = (uint32_t)(uintptr_t)texture_header;
+	if (!header)
+		return;
+	xgpu_backend_lt_effects_textured((const struct xgpu_lt_effect *)quads, count, eye, header);
 }
 
 static float lt2_dot(const float a[3], const float b[3])
