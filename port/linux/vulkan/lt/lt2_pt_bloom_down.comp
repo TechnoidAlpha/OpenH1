@@ -101,51 +101,52 @@ void main()
     vec2 d = inv_tex * max(rect_size / (2.0 * vec2(own.dst_size.xy)), vec2(1.0));
 
     bool first_mip = (own.params.x != 0u);
-
-    // Jimenez 13-tap box filter:
-    //   a . b . c
-    //   . d . e .
-    //   f . g . h
-    //   . i . j .
-    //   k . l . m
-    vec3 a = sample_src(src_slot, uv + vec2(-2.0, -2.0) * d, uv_min, uv_max, first_mip);
-    vec3 b = sample_src(src_slot, uv + vec2( 0.0, -2.0) * d, uv_min, uv_max, first_mip);
-    vec3 c = sample_src(src_slot, uv + vec2( 2.0, -2.0) * d, uv_min, uv_max, first_mip);
-
-    vec3 d0 = sample_src(src_slot, uv + vec2(-1.0, -1.0) * d, uv_min, uv_max, first_mip);
-    vec3 e0 = sample_src(src_slot, uv + vec2( 1.0, -1.0) * d, uv_min, uv_max, first_mip);
-
-    vec3 f = sample_src(src_slot, uv + vec2(-2.0,  0.0) * d, uv_min, uv_max, first_mip);
-    vec3 g = sample_src(src_slot, uv,                        uv_min, uv_max, first_mip);
-    vec3 h = sample_src(src_slot, uv + vec2( 2.0,  0.0) * d, uv_min, uv_max, first_mip);
-
-    vec3 i0 = sample_src(src_slot, uv + vec2(-1.0,  1.0) * d, uv_min, uv_max, first_mip);
-    vec3 j0 = sample_src(src_slot, uv + vec2( 1.0,  1.0) * d, uv_min, uv_max, first_mip);
-
-    vec3 k = sample_src(src_slot, uv + vec2(-2.0,  2.0) * d, uv_min, uv_max, first_mip);
-    vec3 l = sample_src(src_slot, uv + vec2( 0.0,  2.0) * d, uv_min, uv_max, first_mip);
-    vec3 m = sample_src(src_slot, uv + vec2( 2.0,  2.0) * d, uv_min, uv_max, first_mip);
-
     vec3 out_col;
     if (first_mip)
     {
-        // Karis average over the 5 sub-boxes suppresses single-pixel specular firefly shimmer.
-        vec3 g0 = (d0 + e0 + i0 + j0) * 0.25;
-        vec3 g1 = (a  + b  + f  + g ) * 0.25;
-        vec3 g2 = (b  + c  + g  + h ) * 0.25;
-        vec3 g3 = (f  + g  + k  + l ) * 0.25;
-        vec3 g4 = (g  + h  + l  + m ) * 0.25;
+        // Fast 5-tap Karis-weighted bilinear prefilter on mip 0 (half output res): covers the
+        // full 4x4 source footprint via hardware bilinear filtering with 2.6x fewer texture loads
+        // and pow(2.2) evaluations than 13-tap while preserving firefly-free Karis weighting.
+        vec3 g  = sample_src(src_slot, uv,                       uv_min, uv_max, true);
+        vec3 d0 = sample_src(src_slot, uv + vec2(-1.0, -1.0) * d, uv_min, uv_max, true);
+        vec3 e0 = sample_src(src_slot, uv + vec2( 1.0, -1.0) * d, uv_min, uv_max, true);
+        vec3 i0 = sample_src(src_slot, uv + vec2(-1.0,  1.0) * d, uv_min, uv_max, true);
+        vec3 j0 = sample_src(src_slot, uv + vec2( 1.0,  1.0) * d, uv_min, uv_max, true);
 
-        float w0 = 0.5   / (1.0 + bloom_luma(g0));
-        float w1 = 0.125 / (1.0 + bloom_luma(g1));
-        float w2 = 0.125 / (1.0 + bloom_luma(g2));
-        float w3 = 0.125 / (1.0 + bloom_luma(g3));
-        float w4 = 0.125 / (1.0 + bloom_luma(g4));
-        out_col = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) /
-            max(w0 + w1 + w2 + w3 + w4, 1.0e-5);
+        float wg = 0.5   / (1.0 + bloom_luma(g));
+        float w0 = 0.125 / (1.0 + bloom_luma(d0));
+        float w1 = 0.125 / (1.0 + bloom_luma(e0));
+        float w2 = 0.125 / (1.0 + bloom_luma(i0));
+        float w3 = 0.125 / (1.0 + bloom_luma(j0));
+        out_col = (g * wg + d0 * w0 + e0 * w1 + i0 * w2 + j0 * w3) /
+            max(wg + w0 + w1 + w2 + w3, 1.0e-5);
     }
     else
     {
+        // Jimenez 13-tap box filter for mips 1..4:
+        //   a . b . c
+        //   . d . e .
+        //   f . g . h
+        //   . i . j .
+        //   k . l . m
+        vec3 a  = sample_src(src_slot, uv + vec2(-2.0, -2.0) * d, uv_min, uv_max, false);
+        vec3 b  = sample_src(src_slot, uv + vec2( 0.0, -2.0) * d, uv_min, uv_max, false);
+        vec3 c  = sample_src(src_slot, uv + vec2( 2.0, -2.0) * d, uv_min, uv_max, false);
+
+        vec3 d0 = sample_src(src_slot, uv + vec2(-1.0, -1.0) * d, uv_min, uv_max, false);
+        vec3 e0 = sample_src(src_slot, uv + vec2( 1.0, -1.0) * d, uv_min, uv_max, false);
+
+        vec3 f  = sample_src(src_slot, uv + vec2(-2.0,  0.0) * d, uv_min, uv_max, false);
+        vec3 g  = sample_src(src_slot, uv,                        uv_min, uv_max, false);
+        vec3 h  = sample_src(src_slot, uv + vec2( 2.0,  0.0) * d, uv_min, uv_max, false);
+
+        vec3 i0 = sample_src(src_slot, uv + vec2(-1.0,  1.0) * d, uv_min, uv_max, false);
+        vec3 j0 = sample_src(src_slot, uv + vec2( 1.0,  1.0) * d, uv_min, uv_max, false);
+
+        vec3 k  = sample_src(src_slot, uv + vec2(-2.0,  2.0) * d, uv_min, uv_max, false);
+        vec3 l  = sample_src(src_slot, uv + vec2( 0.0,  2.0) * d, uv_min, uv_max, false);
+        vec3 m  = sample_src(src_slot, uv + vec2( 2.0,  2.0) * d, uv_min, uv_max, false);
+
         out_col = g * 0.125;
         out_col += (a + c + k + m) * 0.03125;
         out_col += (b + f + h + l) * 0.0625;

@@ -478,9 +478,10 @@ void main()
     vec3 nbr_sun_min = vec3(0.0), nbr_sun_max = vec3(1.0);
     float prev_lamps = 0.0, alpha = 1.0, pan_factor = 0.0;
     bool have_sun0 = lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
-    // 4-frame 3D temporal super-sampling (30 Hz froxel refresh at 120 FPS; fast pans and
-    // disocclusions fall through to live evaluation via air_history_fetch).
-    int air_phase4 = (column + row * 2 + slice * 3 + int(own.air.x & 3u)) & 3;
+    // Workgroup-uniform 4-frame temporal super-sampling so 75% of entire GPU warps
+    // take carry_forward together with zero warp divergence (fast pans and disocclusions
+    // fall through to live evaluation via air_history_fetch).
+    int air_phase4 = int((gl_WorkGroupID.x + gl_WorkGroupID.y * 2u + (own.air.x & 3u)) & 3u);
     bool checker_skip_candidate = AIR_TEMPORAL && (air_phase4 != 0);
     bool carry_forward = false;
     bool have_hist = (AIR_TEMPORAL || have_sun0) &&
