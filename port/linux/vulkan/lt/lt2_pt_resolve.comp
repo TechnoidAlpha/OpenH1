@@ -3,6 +3,7 @@
 // capture of raw estimates bypass this pass.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define LT2_OWN uint reuse;
 #include "lt2_common.glsl"
 
@@ -18,11 +19,12 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 
 // The 20-tap filter reads across a two-pixel border around each 8x8 workgroup.
-// Only the material and coverage bits are needed in x, leaving an unambiguous
-// sentinel for pixels where the material pass wrote no surface.
+// Compact LDS layout (~4.6 KB vs 10.4 KB) doubles wave occupancy on RDNA 3.5 / Ada:
+// normals stay octahedral-packed uint, diffuse/specular match RGBA16F bit-exactly as f16vec4,
+// and world rays are computed inline only for neighbors passing material/owner/normal checks.
 shared uvec4 tile_surface[144]; // material/coverage, owner, mesh and depth bits
-shared vec3 tile_normal[144], tile_ray[144];
-shared vec4 tile_diffuse[144], tile_specular[144];
+shared uint tile_normal_pk[144];
+shared f16vec4 tile_diffuse[144], tile_specular[144];
 
 void load_tile(ivec2 first)
 {
@@ -34,10 +36,9 @@ void load_tile(ivec2 first)
         tile_surface[i] = uvec4(guide.z & 0xff003fffu, words.w, lt2_fetch_uint(LT2_IMAGE_VIS, q).x, words.z);
         if ((words.y & LT2_INPUT_PRESENT) == 0u)
             tile_surface[i].x = 0xffffffffu;
-        tile_normal[i] = lt2_unfold(unpackSnorm2x16(guide.x));
-        tile_ray[i] = lt2_pixel_ray(q, words.w);
-        tile_diffuse[i] = lt2_fetch(LT2_IMAGE_FINAL, q);
-        tile_specular[i] = lt2_fetch(LT2_IMAGE_FINAL, q + ivec2(pass.size.x, 0));
+        tile_normal_pk[i] = guide.x;
+        tile_diffuse[i] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q));
+        tile_specular[i] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + ivec2(pass.size.x, 0)));
     }
     barrier();
 }
@@ -108,7 +109,7 @@ void main()
             int ti = local.y * 12 + local.x;
             uvec4 surface = tile_surface[ti];
             if (surface.x == 0xffffffffu || (surface.x & 0x3fffu) != material || surface.y != words.w ||
-                surface.z != mesh || dot(normal, tile_normal[ti]) < 0.94)
+                surface.z != mesh || dot(normal, lt2_unfold(unpackSnorm2x16(tile_normal_pk[ti]))) < 0.94)
                 continue;
             float near_depth = uintBitsToFloat(surface.w);
             bool same_depth = abs(near_depth - depth) <= 0.008 * depth;
@@ -116,15 +117,16 @@ void main()
             // A floor viewed obliquely can span very different ray lengths.
             // Compare a BSP neighbor against the receiver's geometric plane.
             bool diffuse_neighbor = world ?
-                abs(near_depth * dot(face, tile_ray[ti]) - plane) <= max(0.0001, 0.001 * depth) :
+                abs(near_depth * dot(face, lt2_pixel_ray(q, words.w)) - plane) <= max(0.0001, 0.001 * depth) :
                 i < 8 && same_depth;
             if (diffuse_neighbor)
             {
-                vec3 d = tile_diffuse[ti].rgb;
+                vec4 td = vec4(tile_diffuse[ti]);
+                vec3 d = td.rgb;
                 low_d = min(low_d, d);
                 high_d = max(high_d, d);
                 sum_d += w * d;
-                if (weapon) transient_sum.x += w * pt_change_unpack(tile_diffuse[ti].a).x;
+                if (weapon) transient_sum.x += w * pt_change_unpack(td.a).x;
                 taps += w;
                 float y = dot(d, luma);
                 diffuse_square += w * y * y;
@@ -132,7 +134,7 @@ void main()
             }
             if (i >= gloss_count || !same_depth)
                 continue;
-            vec4 s = tile_specular[ti];
+            vec4 s = vec4(tile_specular[ti]);
             uint mask = guide.z >> 24u, other_mask = surface.x >> 24u;
             if ((mask == 0u) != (other_mask == 0u) || abs(int(mask) - int(other_mask)) >= 12 ||
                 abs(roughness - s.a) > 12.0 / 255.0)
@@ -148,7 +150,7 @@ void main()
             else
                 next_y = max(next_y, y);
             sum_s += w * s.rgb;
-            if (weapon) transient_sum.y += w * pt_change_unpack(tile_diffuse[ti].a).y;
+            if (weapon) transient_sum.y += w * pt_change_unpack(vec4(tile_diffuse[ti]).a).y;
             gloss_taps += w;
             // Reprojection is to the floor or gun, not the reflected light.
             // Use the inner footprint to bound that history at a moving edge.

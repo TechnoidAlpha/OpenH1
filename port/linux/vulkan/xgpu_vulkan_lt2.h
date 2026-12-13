@@ -517,6 +517,7 @@ uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void);
 uint64_t xgpu_vulkan_lt2_bake_grid_generation(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamps(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamp_bvh(void);
+uint32_t xgpu_vulkan_lt2_bake_lamp_count(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_counts(void);
 /* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole

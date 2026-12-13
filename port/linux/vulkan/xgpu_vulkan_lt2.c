@@ -971,6 +971,35 @@ static struct
 /* (by kernel: in the batch the threads are making) */
 static unsigned char lt2_prepare_queued[LT2_KERNELS_MOST];
 
+/* Parse optional "@<hex>" specialization suffix on a kernel key (e.g. "lt2_pt_wf_di_unified.comp@2")
+ * so multiple specialized VkPipelines share one compiled SPIR-V VkShaderModule with dead branches
+ * eliminated at driver compile time. */
+static int lt2_kernel_parse_spec(const char *key, char *base, size_t base_cap, uint32_t *spec_flags)
+{
+	const char *at = key ? strchr(key, '@') : NULL;
+	size_t len;
+
+	if (spec_flags)
+		*spec_flags = 0u;
+	if (!at)
+	{
+		if (base && base_cap)
+			snprintf(base, base_cap, "%s", key ? key : "");
+		return 0;
+	}
+	len = (size_t)(at - key);
+	if (base && base_cap)
+	{
+		if (len >= base_cap)
+			len = base_cap - 1u;
+		memcpy(base, key, len);
+		base[len] = '\0';
+	}
+	if (spec_flags)
+		*spec_flags = (uint32_t)strtoul(at + 1, NULL, 16);
+	return 1;
+}
+
 static int lt2_kernel_index(const char *kernel, int make)
 {
 	int k;
@@ -993,8 +1022,13 @@ static int lt2_kernel_index(const char *kernel, int make)
 	if (!lt2.kernels[k].pipeline && make && lt2_make())
 	{
 		VkComputePipelineCreateInfo info;
+		VkSpecializationMapEntry spec_entry;
+		VkSpecializationInfo spec_info;
+		char base_name[128];
+		uint32_t spec_flags = 0u;
+		int has_spec = lt2_kernel_parse_spec(kernel, base_name, sizeof(base_name), &spec_flags);
 
-		lt2.kernels[k].module = xgpu_vulkan_lt2_kernel(kernel);
+		lt2.kernels[k].module = xgpu_vulkan_lt2_kernel(base_name);
 		if (!lt2.kernels[k].module)
 		{
 			host_logf(HOST_LOG_WARN, "vulkan: lt2: no kernel %s", kernel);
@@ -1008,13 +1042,24 @@ static int lt2_kernel_index(const char *kernel, int make)
 		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = lt2.kernels[k].module;
 		info.stage.pName = "main";
+		if (has_spec)
+		{
+			spec_entry.constantID = 0u;
+			spec_entry.offset = 0u;
+			spec_entry.size = sizeof(spec_flags);
+			spec_info.mapEntryCount = 1u;
+			spec_info.pMapEntries = &spec_entry;
+			spec_info.dataSize = sizeof(spec_flags);
+			spec_info.pData = &spec_flags;
+			info.stage.pSpecializationInfo = &spec_info;
+		}
 		info.layout = lt2.pipeline_layout;
 		if (lt2.vkCreateComputePipelines(lt2.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2.cache,
 			1, &info, NULL, &lt2.kernels[k].pipeline) != VK_SUCCESS)
 		{
 			/* (a reload's file whose pipeline cannot be made: the build's
 			own kernel kept) */
-			VkShaderModule built_in = xgpu_vulkan_lt2_kernel_built_in(kernel);
+			VkShaderModule built_in = xgpu_vulkan_lt2_kernel_built_in(base_name);
 
 			lt2.kernels[k].pipeline = VK_NULL_HANDLE;
 			info.stage.module = built_in;
@@ -1047,6 +1092,11 @@ static void *lt2_kernels_making(void *unused)
 	for (k = 0; k < lt2.making_count; k++)
 	{
 		VkComputePipelineCreateInfo info;
+		VkSpecializationMapEntry spec_entry;
+		VkSpecializationInfo spec_info;
+		uint32_t spec_flags = 0u;
+		int idx = lt2.making[k].index;
+		int has_spec = lt2_kernel_parse_spec(lt2.kernels[idx].source, NULL, 0, &spec_flags);
 
 		memset(&info, 0, sizeof(info));
 		info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -1056,6 +1106,17 @@ static void *lt2_kernels_making(void *unused)
 		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = lt2.making[k].module;
 		info.stage.pName = "main";
+		if (has_spec)
+		{
+			spec_entry.constantID = 0u;
+			spec_entry.offset = 0u;
+			spec_entry.size = sizeof(spec_flags);
+			spec_info.mapEntryCount = 1u;
+			spec_info.pMapEntries = &spec_entry;
+			spec_info.dataSize = sizeof(spec_flags);
+			spec_info.pData = &spec_flags;
+			info.stage.pSpecializationInfo = &spec_info;
+		}
 		info.layout = lt2.pipeline_layout;
 		if (lt2.vkCreateComputePipelines(lt2.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2.cache,
 			1, &info, NULL, &lt2.making[k].pipeline) != VK_SUCCESS)
@@ -1151,7 +1212,12 @@ static void lt2_kernels_reload(void)
 		}
 		/* (one whose words are the same kept: a module is the same for the
 		same words, xgpu_vulkan_shader) */
-		module = xgpu_vulkan_lt2_kernel(lt2.kernels[k].source);
+		{
+			char base_name[128];
+
+			(void)lt2_kernel_parse_spec(lt2.kernels[k].source, base_name, sizeof(base_name), NULL);
+			module = xgpu_vulkan_lt2_kernel(base_name);
+		}
 		if (!module || module == lt2.kernels[k].module)
 			continue;
 		lt2.making[lt2.making_count].index = k;
@@ -1221,22 +1287,40 @@ static void *lt2_prepare_worker(void *argument)
 		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		info.stage.module = lt2.kernels[k].module;
 		info.stage.pName = "main";
-		info.layout = lt2.pipeline_layout;
-		if (probe_shared && lt2.cache)
 		{
-			VkComputePipelineCreateInfo probe = info;
+			VkSpecializationMapEntry spec_entry;
+			VkSpecializationInfo spec_info;
+			uint32_t spec_flags = 0u;
+			int has_spec = lt2_kernel_parse_spec(lt2.kernels[k].source, NULL, 0, &spec_flags);
 
-			probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-			if (lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &probe, NULL, &pipeline) != VK_SUCCESS)
-				pipeline = VK_NULL_HANDLE;
-		}
-		if (pipeline == VK_NULL_HANDLE)
-		{
-			compile_cache = capture_stats ? VK_NULL_HANDLE : (worker_cache ? worker_cache : lt2.cache);
-			if (lt2.vkCreateComputePipelines(lt2.device, compile_cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
-				pipeline = VK_NULL_HANDLE;
-			else if (compile_cache == worker_cache && worker_cache && slot >= 0 && slot < LT2_PREPARE_THREADS_MOST)
-				lt2_prepare_batch.worker_dirty[slot] = 1;
+			if (has_spec)
+			{
+				spec_entry.constantID = 0u;
+				spec_entry.offset = 0u;
+				spec_entry.size = sizeof(spec_flags);
+				spec_info.mapEntryCount = 1u;
+				spec_info.pMapEntries = &spec_entry;
+				spec_info.dataSize = sizeof(spec_flags);
+				spec_info.pData = &spec_flags;
+				info.stage.pSpecializationInfo = &spec_info;
+			}
+			info.layout = lt2.pipeline_layout;
+			if (probe_shared && lt2.cache)
+			{
+				VkComputePipelineCreateInfo probe = info;
+
+				probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+				if (lt2.vkCreateComputePipelines(lt2.device, lt2.cache, 1, &probe, NULL, &pipeline) != VK_SUCCESS)
+					pipeline = VK_NULL_HANDLE;
+			}
+			if (pipeline == VK_NULL_HANDLE)
+			{
+				compile_cache = capture_stats ? VK_NULL_HANDLE : (worker_cache ? worker_cache : lt2.cache);
+				if (lt2.vkCreateComputePipelines(lt2.device, compile_cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
+					pipeline = VK_NULL_HANDLE;
+				else if (compile_cache == worker_cache && worker_cache && slot >= 0 && slot < LT2_PREPARE_THREADS_MOST)
+					lt2_prepare_batch.worker_dirty[slot] = 1;
+			}
 		}
 		/* (each kernel a thread's alone; read once all are done) */
 		lt2.kernels[k].pipeline = pipeline;
@@ -1417,7 +1501,12 @@ void xgpu_vulkan_lt2_kernel_prepare(const char *kernel)
 			if (lt2_prepare_batch.kernels[queued] == k)
 				return;
 	}
-	lt2.kernels[k].module = xgpu_vulkan_lt2_kernel(kernel);
+	{
+		char base_name[128];
+
+		(void)lt2_kernel_parse_spec(kernel, base_name, sizeof(base_name), NULL);
+		lt2.kernels[k].module = xgpu_vulkan_lt2_kernel(base_name);
+	}
 	if (!lt2.kernels[k].module)
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: lt2: no kernel %s", kernel);
@@ -3024,7 +3113,21 @@ void xgpu_vulkan_lt2_prepare(void)
 	{
 		if (pt.wavefront)
 		{
-			xgpu_vulkan_lt2_kernel_prepare(pt.unified_di_on ? "lt2_pt_wf_di_unified.comp" : "lt2_pt_wf_di.comp");
+			if (pt.unified_di_on)
+			{
+				if (pt.rr)
+				{
+					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@1");
+					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@3");
+				}
+				else
+				{
+					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@0");
+					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_unified.comp@2");
+				}
+			}
+			else
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di.comp");
 			xgpu_vulkan_lt2_kernel_prepare(pt.unified_di_on ? "lt2_pt_wf_di_shade_unified.comp" :
 				"lt2_pt_wf_di_shade.comp");
 			if (pt.fused_di_on)
@@ -3875,8 +3978,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				fuse_compose_ready = 1;
 		}
 	}
-	use_fused_resolve = pt.fused_resolve_on && pt.unified_di_on && rr && fuse_rr_guides &&
-		stripe_h >= rect_h && fuse_compose_ready;
+	use_fused_resolve = pt.fused_resolve_on && pt.unified_di_on && stripe_h >= rect_h &&
+		(!rr || (fuse_rr_guides && fuse_compose_ready));
 	use_fused_di = pt.fused_di_on && pt.unified_di_on && rr && stripe_h >= rect_h && !pt.probe_xy;
 
 	memset(&wf, 0, sizeof(wf));
@@ -4131,13 +4234,24 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		if (pt.probe_xy && !lt2_fill(frame, slot_counts, PT_WF_COUNT_BYTES, PT_WF_PROBE_BYTES, 0, NULL))
 			return 0;
 
-		/* Select one producer/consumer pair. When use_fused_di is active, lt2_pt_wf_di_fused.comp
-		 * runs initial/temporal DI, 8x8 shared disocclusion reuse, primary shading, and bounce
-		 * ray generation in ONE single pass (no global barrier between di_unified & di_shade). */
-		if (!use_fused_di && !xgpu_vulkan_lt2_dispatch(frame,
-			pt.unified_di_on ? "lt2_pt_wf_di_unified.comp" : "lt2_pt_wf_di.comp",
-			groups, &wf, sizeof(wf), writes_di, fuse_rr_guides ? 7 : 3))
-			return 0;
+		/* Select one producer/consumer pair. Specialize lt2_pt_wf_di_unified.comp on
+		 * (rr_guides | (use_vis_mask << 1)) so AMD/non-RR drops dead DLSS-RR VGPRs and compact
+		 * arenas (<= 512 lamps) compile out the 8x8 tile visibility barrier & node_masks loads. */
+		{
+			static const char *const di_unified_variants[4] = {
+				"lt2_pt_wf_di_unified.comp@0",
+				"lt2_pt_wf_di_unified.comp@1",
+				"lt2_pt_wf_di_unified.comp@2",
+				"lt2_pt_wf_di_unified.comp@3",
+			};
+			uint32_t di_spec = (fuse_rr_guides ? 1u : 0u) |
+				((use_lamp_bvh && xgpu_vulkan_lt2_bake_lamp_count() > 512u) ? 2u : 0u);
+			const char *di_kernel = pt.unified_di_on ? di_unified_variants[di_spec] : "lt2_pt_wf_di.comp";
+
+			if (!use_fused_di && !xgpu_vulkan_lt2_dispatch(frame, di_kernel,
+				groups, &wf, sizeof(wf), writes_di, fuse_rr_guides ? 7 : 3))
+				return 0;
+		}
 		for (y0 = (uint32_t)frame->rectangle[1]; y0 < (uint32_t)frame->rectangle[3]; y0 += stripe_h)
 		{
 			uint32_t y1 = y0 + stripe_h;
@@ -4236,7 +4350,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	if (use_restir_gi || use_restir_spec || use_fused_resolve)
 	{
-		int reuse_wc = 1, fuse_compose = fuse_compose_ready;
+		int reuse_wc = 1, fuse_compose = rr && fuse_compose_ready;
 		const char *resolve_kernel = use_fused_resolve ?
 			((use_restir_gi || use_restir_spec) ? "lt2_pt_wf_resolve_rr.comp" : "lt2_pt_wf_compose_rr.comp") :
 			"lt2_pt_wf_reuse.comp";

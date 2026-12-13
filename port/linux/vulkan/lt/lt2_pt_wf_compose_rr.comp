@@ -194,7 +194,7 @@ void main()
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(max(hit_distance, 0.0), 0.0, 0.0, 0.0));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, 1.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(v.roughness, 0.0, 1.0)));
     if (compose_out)
     {
         vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);

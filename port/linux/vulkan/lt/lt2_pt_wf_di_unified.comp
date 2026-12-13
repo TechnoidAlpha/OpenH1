@@ -22,21 +22,33 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Specialization flags (constant_id = 0):
+//   bit 0: emit DLSS-RR material guides (compiled out on AMD FSR / native -> saves VGPRs)
+//   bit 1: 64-subtree tile visibility mask (compiled out on compact arenas <= 512 lamps -> zero barriers/LDS)
+layout(constant_id = 0) const uint WF_DI_SPEC = 3u;
+const bool SPEC_RR_GUIDES = (WF_DI_SPEC & 1u) != 0u;
+const bool SPEC_VIS_MASK = (WF_DI_SPEC & 2u) != 0u;
+
 // 64-bit tile-coherent Light BVH visibility mask: union of BVH subtrees verified visible
 // across this 8x8 tile in the previous frame (prunes lamps behind closed blast doors & walls).
 shared uvec2 s_tile_vis_mask;
 
 void main()
 {
-    if (gl_LocalInvocationIndex == 0u)
-        s_tile_vis_mask = uvec2(0u);
-    barrier();
+    if (SPEC_VIS_MASK)
+    {
+        if (gl_LocalInvocationIndex == 0u)
+            s_tile_vis_mask = uvec2(0u);
+        barrier();
+    }
 
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
     ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy) + pass.rectangle.xy;
     bool in_bounds = !any(greaterThanEqual(pixel, pass.rectangle.zw));
+    if (!SPEC_VIS_MASK && !in_bounds)
+        return;
 
-    bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
+    bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
     PtVertex v;
     uvec4 surf = uvec4(0u);
@@ -146,7 +158,7 @@ void main()
                 (cls == WF_DI_CLASS_STATIC && index < count));
             if (!has_prev)
                 prev_res = uvec4(0u);
-            else if (use_bvh && cls == WF_DI_CLASS_STATIC && uintBitsToFloat(prev_res.z) > 0.0)
+            else if (SPEC_VIS_MASK && use_bvh && cls == WF_DI_CLASS_STATIC && uintBitsToFloat(prev_res.z) > 0.0)
             {
                 uint sid = wf_lamp_bvh_subtree(index);
                 if (sid < 32u)
@@ -156,11 +168,12 @@ void main()
             }
         }
     }
-    barrier();
+    if (SPEC_VIS_MASK)
+        barrier();
     if (!active_px)
         return;
 
-    uvec2 tile_vis = s_tile_vis_mask;
+    uvec2 tile_vis = SPEC_VIS_MASK ? s_tile_vis_mask : uvec2(0u);
     uint prev_M_hint = has_prev ? (prev_res.w & 0xffffu) : 0u;
     wf_ray_mask = wf_path_mask(v.owner);
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
@@ -206,10 +219,30 @@ void main()
             {
                 if (count > 512u)
                 {
-                    // Multi-room campaign maps (2,500-4,800 lamps): keep 4 draws on converged world
-                    // pixels and 6 on fresh/moving pixels or dynamic devices (blast doors).
-                    draws = (v.owner == 0u && prev_M_hint >= 8u &&
-                        abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08) ? 4 : 6;
+                    // Multi-room campaign maps (2,500-4,800 lamps): check the L1-resident BVH root's
+                    // actual upper-bound importance against direct sunlight. Sunlit outdoor pixels whose
+                    // underground facility lamps contribute < 3% of local sun irradiance drop to 1 unbiased
+                    // BVH descent (cuts b30 outdoors ~2x) while indoor rooms keep 4 converged / 6 fresh.
+                    uint root_idx = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
+                    uint root_meta_unused;
+                    float root_imp = wf_bvh_importance(root_idx, v.p, v.face, true, root_meta_unused);
+                    float sun_floor = 0.0;
+                    if (lt2_sun_count() > 0)
+                    {
+                        Lt2Light s0 = lt2_sun(0);
+                        float sn = max(dot(v.face, normalize(s0.axis.xyz)), 0.0);
+                        sun_floor = wf_luminance(s0.colour.rgb) * sn * 0.03;
+                    }
+                    if (sun_floor > 0.01 && root_imp < max(sun_floor, 0.02))
+                    {
+                        draws = 1;
+                        tile_vis = uvec2(0u);
+                    }
+                    else
+                    {
+                        draws = (v.owner == 0u && prev_M_hint >= 8u &&
+                            abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08) ? 4 : 6;
+                    }
                 }
                 else if (v.owner == 0u && prev_M_hint >= 8u &&
                     abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08)

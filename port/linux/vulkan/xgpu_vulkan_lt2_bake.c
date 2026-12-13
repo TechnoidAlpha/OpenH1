@@ -6346,6 +6346,11 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamp_bvh(void)
 	return (bake.present && bake.lamp_bvh && bake.lamp_bvh_uploaded) ? bake.lamp_bvh : NULL;
 }
 
+uint32_t xgpu_vulkan_lt2_bake_lamp_count(void)
+{
+	return bake.present ? bake.lamp_count : 0u;
+}
+
 int xgpu_vulkan_lt2_bake_lattice(void)
 {
 	return bake.present;

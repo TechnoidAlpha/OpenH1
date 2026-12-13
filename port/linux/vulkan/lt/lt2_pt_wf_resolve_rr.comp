@@ -195,11 +195,12 @@ void main()
             if (playable)
             {
                 float bd_lum = wf_luminance(bd);
-                if (bd_lum > 16.0)
-                    bd *= 16.0 / bd_lum;
+                if (bd_lum > 5.0)
+                    bd *= 5.0 / bd_lum;
+                float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, v.roughness));
                 float bs_lum = wf_luminance(bs);
-                if (bs_lum > 16.0)
-                    bs *= 16.0 / bs_lum;
+                if (bs_lum > bs_cap)
+                    bs *= bs_cap / bs_lum;
             }
 
             uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, pixel).xy;
@@ -1057,9 +1058,9 @@ void main()
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(final_dist, 0.0, 0.0, 0.0));
     // Write both halves of LT2_IMAGE_FINAL: left = diffuse (forward transparents & decals),
-    // right = specular (decal_compose_again & forward reflective draws).
+    // right = specular (with exact roughness in .a for non-RR lt2_pt_resolve.comp).
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, 1.0));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(v.roughness, 0.0, 1.0)));
     if (compose_out)
     {
         vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);

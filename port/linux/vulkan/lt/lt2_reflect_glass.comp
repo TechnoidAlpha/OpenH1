@@ -28,6 +28,7 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 #define LT2_GLASS_OWN_SCREEN LT2_REFLECT_GLASS_RATIO
+#define LT2_GLASS_TILE_LIST  lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
 
 // Workgroup LDS summary of each side x side block for data-race-free frosted-glass macro stabilization
 // and same-pane checkerboard radiance sharing (never reads neighbor blocks from LT2_REFLECT_GLASS_LAYER,
@@ -241,7 +242,22 @@ vec3 glass_trace_ray(vec3 p, vec3 l, int side, float block_alpha, out float met)
 void main()
 {
     int side = clamp(own.block.x, 1, 4);
-    ivec2 first = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * side;
+    bool clear_layer = (own.block.y & 1) != 0;
+    bool use_tiles = (own.block.y & 2) != 0;
+    ivec2 tile_origin;
+    if (use_tiles)
+    {
+        uint tile_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+        if (tile_idx >= LT2_GLASS_TILE_LIST[3u])
+            return;
+        uint packed = LT2_GLASS_TILE_LIST[4u + tile_idx];
+        tile_origin = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
+    }
+    else
+    {
+        tile_origin = own.rectangle.xy + ivec2(gl_WorkGroupID.xy) * (8 * side);
+    }
+    ivec2 first = tile_origin + ivec2(gl_LocalInvocationID.xy) * side;
     bool in_bounds = all(lessThan(first, own.rectangle.zw));
     ivec2 last = min(first + side, own.rectangle.zw);
     ivec2 lid = ivec2(gl_LocalInvocationID.xy);
@@ -254,6 +270,7 @@ void main()
     vec3 point = vec3(0.0), along = vec3(0.0);
     float count = 0.0;
     bool dirty_layer = false;
+    uvec4 w_single = uvec4(0u);
     if (in_bounds)
     {
         for (int y = first.y; y < last.y; ++y)
@@ -261,6 +278,8 @@ void main()
             for (int x = first.x; x < last.x; ++x)
             {
                 uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                if (side == 1)
+                    w_single = w;
                 uint bit = side == 2 ? (1u << (((y - first.y) << 1) | (x - first.x))) : 0u;
                 if (w.x == 0u && w.y == 0u && w.z == 0u)
                 {
@@ -291,7 +310,7 @@ void main()
     bool sg_active = subgroupAny(count > 0.0);
     if (side > 1 && gl_SubgroupSize >= 64u && !sg_active)
     {
-        if (in_bounds && (own.block.z != 0 || (own.block.y != 0 && dirty_layer)))
+        if (in_bounds && (own.block.z != 0 || (clear_layer && dirty_layer)))
         {
             for (int y = first.y; y < last.y; ++y)
             {
@@ -300,7 +319,7 @@ void main()
                     ivec2 px = ivec2(x, y);
                     if (own.block.z != 0)
                         imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], px, vec4(0.0));
-                    if (own.block.y != 0 && dirty_layer)
+                    if (clear_layer && dirty_layer)
                     {
                         uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
                         if (w.x != 0u || w.y != 0u || w.z != 0u || w.w != 0u)
@@ -332,7 +351,7 @@ void main()
             if (gl_NumSubgroups > 3u) wg_any |= s_glass_warp_any[3];
             if (wg_any == 0u)
             {
-                if (in_bounds && (own.block.z != 0 || (own.block.y != 0 && dirty_layer)))
+                if (in_bounds && (own.block.z != 0 || (clear_layer && dirty_layer)))
                 {
                     for (int y = first.y; y < last.y; ++y)
                     {
@@ -341,7 +360,7 @@ void main()
                             ivec2 px = ivec2(x, y);
                             if (own.block.z != 0)
                                 imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], px, vec4(0.0));
-                            if (own.block.y != 0 && dirty_layer)
+                            if (clear_layer && dirty_layer)
                             {
                                 uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
                                 if (w.x != 0u || w.y != 0u || w.z != 0u || w.w != 0u)
@@ -475,7 +494,7 @@ void main()
         return;
     if (count <= 0.0)
     {
-        if (own.block.z != 0 || (own.block.y != 0 && dirty_layer))
+        if (own.block.z != 0 || (clear_layer && dirty_layer))
         {
             for (int y = first.y; y < last.y; ++y)
             {
@@ -484,12 +503,17 @@ void main()
                     ivec2 px = ivec2(x, y);
                     if (own.block.z != 0)
                         imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], px, vec4(0.0));
-                    if (own.block.y != 0 && dirty_layer)
+                    if (clear_layer && dirty_layer)
                     {
                         uint bit = side == 2 ? (1u << (((y - first.y) << 1) | (x - first.x))) : 0u;
                         if (side == 2)
                         {
                             if ((clear_mask & bit) != 0u)
+                                imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
+                        }
+                        else if (side == 1)
+                        {
+                            if (w_single.x != 0u || w_single.y != 0u || w_single.z != 0u || w_single.w != 0u)
                                 imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
                         }
                         else
@@ -547,14 +571,14 @@ void main()
             uint bit = side == 2 ? (1u << (((y - first.y) << 1) | (x - first.x))) : 0u;
             if (side == 2 && (glass_mask & bit) == 0u)
             {
-                if (own.block.y != 0 && (clear_mask & bit) != 0u)
+                if (clear_layer && (clear_mask & bit) != 0u)
                     imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
                 if (own.block.z != 0)
                     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], px, vec4(0.0));
                 continue;
             }
-            uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
-            if (own.block.y != 0 && (w.x != 0u || w.y != 0u || w.z != 0u || w.w != 0u))
+            uvec4 w = (side == 1) ? w_single : texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], px, 0);
+            if (clear_layer && (w.x != 0u || w.y != 0u || w.z != 0u || w.w != 0u))
                 imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], px, uvec4(0u));
             if (w.x == 0u && w.y == 0u && w.z == 0u)
             {

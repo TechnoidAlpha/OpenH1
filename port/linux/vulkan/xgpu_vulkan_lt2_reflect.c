@@ -58,6 +58,7 @@ light (1) adds about 1/255 or less, and is left out
 #define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
 #define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
 #define LT2_REFLECT_GLASS_RATIO (LT2_IMAGE_OWN_REFLECT + 6)
+#define LT2_BUFFER_GLASS_TILES  (LT2_BUFFER_OWN_EFFECTS + 3)
 #define LT2_REFLECT_TRACED (LT2_IMAGE_OWN_REFLECT + 4)
 #define LT2_REFLECT_AROUND (LT2_IMAGE_OWN_REFLECT + 5)
 /* the most items one indirect dispatch takes (Vulkan's least
@@ -96,6 +97,8 @@ static struct
 	int kept_valid, kept_pt_mode;
 	float kept_jitter_ndc[2];
 	struct xgpu_vulkan_image *glass_light, *glass_ratio, *glass_zero;
+	struct xgpu_vulkan_buffer *glass_tiles;
+	uint32_t glass_tiles_cap;
 	int said_glass, said_glass_own, said_water, said_water_under;
 	uint32_t said_traced_glass;
 } reflect;
@@ -422,6 +425,7 @@ void xgpu_vulkan_lt2_reflect_post_rr(const float jitter[2], uint32_t render_w, u
 
 void xgpu_vulkan_lt2_reflect_prepare_glass(void)
 {
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_select.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_anchor.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_glass.comp");
@@ -549,15 +553,33 @@ extra_ratio (screen) in place and returns a 1x1 zero image so the draw's own
 reflection stage adds nothing (eliminating lt2_reflect_glass_add.comp and all
 empty-pixel writes to glass_light). For anchored glass/model reflections, runs
 lt2_reflect_glass_anchor.comp into glass_ratio in the same LT2 section. */
+static int lt2_reflect_ensure_glass_tiles(const struct xgpu_vulkan_image_description *size)
+{
+	uint32_t tiles;
+	struct xgpu_vulkan_buffer *buf;
+
+	if (!size || !size->width || !size->height)
+		return 0;
+	tiles = ((size->width + 7u) / 8u) * ((size->height + 7u) / 8u);
+	if (reflect.glass_tiles && reflect.glass_tiles_cap >= tiles)
+		return 1;
+	buf = xgpu_vulkan_lt2_buffer((4u + tiles) * 4u);
+	if (!buf)
+		return 0;
+	reflect.glass_tiles = buf;
+	reflect.glass_tiles_cap = tiles;
+	return 1;
+}
+
 static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_image *layer,
 	const int32_t (*rectangles)[4], uint32_t rectangle_count, const int32_t viewport[4],
 	const char *kernel, uint32_t block, int anchored, int own_glass, struct xgpu_vulkan_image *extra_ratio,
-	int keep_open)
+	int keep_open, int preselected_tiles)
 {
 	const struct xgpu_vulkan_image_description *size;
 	uint32_t groups[3], r, dispatched = 0;
 	int32_t own[12], vp[4];
-	int written[2], ok = 1, is_glass_kernel;
+	int written[2], ok = 1, is_glass_kernel, clear_layer, use_tiles;
 	size_t own_bytes;
 
 	if (!layer || !rectangles || !rectangle_count || !xgpu_vulkan_lt2_reflect_glass_ready())
@@ -584,12 +606,12 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	}
 	is_glass_kernel = !strcmp(kernel, "lt2_reflect_glass.comp");
 	own_bytes = is_glass_kernel ? sizeof(own) : 8u * sizeof(own[0]);
+	clear_layer = xgpu_vulkan_image_storage(layer) ? 1 : 0;
+	use_tiles = lt2_reflect_ensure_glass_tiles(size);
 	memset(own, 0, sizeof(own));
 	own[4] = (int32_t)block;
-	/* (a layer the kernel can write: each texel it takes cleared, so the
-	stream clears the layer whole once a submission, not at each draw:
-	xgpu_vulkan_lt2_reflect_layer_clears) */
-	own[5] = xgpu_vulkan_image_storage(layer) ? 1 : 0;
+	/* (a layer the kernel can write: bit 0 clears each texel taken; bit 1 enables indirect tile compaction) */
+	own[5] = clear_layer | (use_tiles ? 2 : 0);
 	own[6] = anchored ? 1 : 0;
 	/* (glass's own reflection: 1 + pt_mode so lt2_reflect_glass.comp composites
 	directly onto LT2_REFLECT_GLASS_RATIO without a second glass_add pass) */
@@ -605,6 +627,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, reflect.glass_ratio);
 	else if (extra_ratio)
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, extra_ratio);
+	if (use_tiles)
+		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_GLASS_TILES, reflect.glass_tiles);
 	for (r = 0; r < rectangle_count && ok; r++)
 	{
 		const int32_t *rect = rectangles[r];
@@ -615,9 +639,38 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		groups[0] = ((uint32_t)(rect[2] - rect[0]) + block * 8u - 1u) / (block * 8u);
 		groups[1] = ((uint32_t)(rect[3] - rect[1]) + block * 8u - 1u) / (block * 8u);
 		groups[2] = 1;
-		ok = dispatched ?
-			xgpu_vulkan_lt2_dispatch_nobarrier(&reflect.kept, kernel, groups, own, own_bytes, written, own[5] ? 2 : 1) :
-			xgpu_vulkan_lt2_dispatch(&reflect.kept, kernel, groups, own, own_bytes, written, own[5] ? 2 : 1);
+		if (use_tiles)
+		{
+			if (!preselected_tiles)
+			{
+				int32_t sel_own[8];
+				int sel_writes[3];
+				int sel_n = 0;
+
+				memcpy(sel_own, rect, 4 * sizeof(sel_own[0]));
+				sel_own[4] = (int32_t)block;
+				sel_own[5] = clear_layer;
+				sel_own[6] = own_glass ? 0 : 1;
+				sel_own[7] = (int32_t)reflect.glass_tiles_cap;
+				sel_writes[sel_n++] = LT2_WRITES_BUFFER(LT2_BUFFER_GLASS_TILES);
+				if (!own_glass)
+					sel_writes[sel_n++] = LT2_REFLECT_GLASS_LIGHT;
+				if (clear_layer)
+					sel_writes[sel_n++] = LT2_REFLECT_GLASS_LAYER;
+				xgpu_vulkan_lt2_fill(&reflect.kept, LT2_BUFFER_GLASS_TILES, 0u, 16u, 0u);
+				ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_reflect_glass_select.comp", groups,
+					sel_own, sizeof(sel_own), sel_writes, sel_n);
+			}
+			if (ok)
+				ok = xgpu_vulkan_lt2_dispatch_indirect(&reflect.kept, kernel, LT2_BUFFER_GLASS_TILES, 0u,
+					own, own_bytes, written, clear_layer ? 2 : 1);
+		}
+		else
+		{
+			ok = dispatched ?
+				xgpu_vulkan_lt2_dispatch_nobarrier(&reflect.kept, kernel, groups, own, own_bytes, written, clear_layer ? 2 : 1) :
+				xgpu_vulkan_lt2_dispatch(&reflect.kept, kernel, groups, own, own_bytes, written, clear_layer ? 2 : 1);
+		}
 		dispatched++;
 	}
 	if (!dispatched)
@@ -659,6 +712,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, NULL);
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, NULL);
+		if (use_tiles)
+			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_GLASS_TILES, NULL);
 	}
 	return !ok ? NULL : own_glass ? reflect.glass_zero : anchored ? reflect.glass_ratio : reflect.glass_light;
 }
@@ -673,7 +728,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer(struct xgpu_vulkan_image *lay
 		return NULL;
 	memcpy(one[0], rectangle, sizeof(one[0]));
 	return lt2_reflect_layer_rects(layer, (const int32_t (*)[4])one, 1u, NULL, kernel, block, anchored, own_glass,
-		extra_ratio, keep_open);
+		extra_ratio, keep_open, 0);
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_rects(struct xgpu_vulkan_image *layer,
@@ -682,7 +737,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_rects(struct xgpu_vulkan
 	/* (anchored == 0 is XGPU_RT_REFLECTION_MIRROR: always 1x1; non-mirror uses 2x2 block in PT >= 1920px) */
 	uint32_t block = lt2_reflect_glass_block(layer, anchored != 0);
 	struct xgpu_vulkan_image *light = lt2_reflect_layer_rects(layer, rectangles, rectangle_count, viewport,
-		"lt2_reflect_glass.comp", block, anchored, 0, NULL, 0);
+		"lt2_reflect_glass.comp", block, anchored, 0, NULL, 0, 0);
 
 	if (light && !reflect.said_glass)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: forward glass's reflection its own mirror ray, lit from the bake (%ux%u block)",
@@ -718,7 +773,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own_rects(struct xgpu_vu
 		return NULL;
 	block = lt2_reflect_glass_block(layer, 1);
 	light = lt2_reflect_layer_rects(layer, rectangles, rectangle_count, viewport, "lt2_reflect_glass.comp",
-		block, 0, 1, screen, 0);
+		block, 0, 1, screen, 0, 0);
 	if (light && !reflect.said_glass_own)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: glass's own reflection its mirror ray by glass's Fresnel (%ux%u block)",
 			block, block);
@@ -937,22 +992,25 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 		xgpu_vulkan_lt2_reflect_glass_ready() && xgpu_vulkan_lt2_water_under_on() &&
 		rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 	{
+		const struct xgpu_vulkan_image_description *size = xgpu_vulkan_image_description(layer);
 		uint32_t block = lt2_reflect_water_block(layer);
 		uint32_t groups[3];
-		int32_t own[8];
-		int written = LT2_REFLECT_GLASS_RATIO, ok;
+		int32_t own[8], one[1][4];
+		int written = LT2_REFLECT_GLASS_RATIO, ok, use_tiles;
 		struct xgpu_vulkan_image *light = NULL;
 
-		/* Ensure glass_light BEFORE opening the LT2 section so both lt2_pt_water_under.comp
-		 * and lt2_reflect_water.comp share ONE section with only a narrow compute barrier. */
+		/* Ensure glass_light BEFORE opening the LT2 section so lt2_reflect_glass_select.comp,
+		 * lt2_pt_water_under.comp, and lt2_reflect_water.comp share ONE section and ONE tile list. */
 		if (!lt2_reflect_ensure_glass_images(layer, 0))
 			return NULL;
+		use_tiles = lt2_reflect_ensure_glass_tiles(size);
 		memset(own, 0, sizeof(own));
 		memcpy(own, rectangle, 4 * sizeof(own[0]));
+		memcpy(one[0], rectangle, sizeof(one[0]));
 		own[4] = reflect.kept_pt_mode;
 		memcpy(&own[5], &reflect.kept_jitter_ndc[0], sizeof(float));
 		memcpy(&own[6], &reflect.kept_jitter_ndc[1], sizeof(float));
-		own[7] = (int32_t)block;
+		own[7] = (int32_t)(block | (use_tiles ? 256u : 0u));
 		groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + block * 8u - 1u) / (block * 8u);
 		groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + block * 8u - 1u) / (block * 8u);
 		groups[2] = 1;
@@ -962,16 +1020,38 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, reflect.glass_light);
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, screen);
-		ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_pt_water_under.comp", groups, own, sizeof(own),
-			&written, 1);
+		if (use_tiles)
+		{
+			int32_t sel_own[8];
+			int sel_writes[2] = { LT2_WRITES_BUFFER(LT2_BUFFER_GLASS_TILES), LT2_REFLECT_GLASS_LIGHT };
+
+			memcpy(sel_own, rectangle, 4 * sizeof(sel_own[0]));
+			sel_own[4] = (int32_t)block;
+			sel_own[5] = 0; /* preserve layer for lt2_pt_water_under + lt2_reflect_water */
+			sel_own[6] = 1; /* clear empty tiles in glass_light */
+			sel_own[7] = (int32_t)reflect.glass_tiles_cap;
+			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_GLASS_TILES, reflect.glass_tiles);
+			xgpu_vulkan_lt2_fill(&reflect.kept, LT2_BUFFER_GLASS_TILES, 0u, 16u, 0u);
+			ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_reflect_glass_select.comp", groups,
+				sel_own, sizeof(sel_own), sel_writes, 2);
+			if (ok)
+				ok = xgpu_vulkan_lt2_dispatch_indirect(&reflect.kept, "lt2_pt_water_under.comp",
+					LT2_BUFFER_GLASS_TILES, 0u, own, sizeof(own), &written, 1);
+		}
+		else
+		{
+			ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_pt_water_under.comp", groups, own, sizeof(own),
+				&written, 1);
+		}
 		if (ok && !reflect.said_water_under)
 		{
 			reflect.said_water_under = 1;
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: physical underwater Beer-Lambert absorption & RT-shadowed caustics active");
 		}
 		/* Keep section open across the narrow compute-to-compute barrier into lt2_reflect_water.comp;
-		 * lt2_reflect_layer closes the section and clears the three image slots on exit. */
-		light = lt2_reflect_layer(layer, rectangle, "lt2_reflect_water.comp", block, 0, 0, screen, 0);
+		 * lt2_reflect_layer_rects reuses the exact same compacted tile list and closes the section on exit. */
+		light = lt2_reflect_layer_rects(layer, (const int32_t (*)[4])one, 1u, NULL, "lt2_reflect_water.comp",
+			block, 0, 0, screen, 0, use_tiles);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_REFLECT, reflect.list);
 		if (light && !reflect.said_water)
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: the water's reflection traced, a ray a %ux%u block", block, block);

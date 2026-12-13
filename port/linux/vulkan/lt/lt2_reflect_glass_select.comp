@@ -1,0 +1,110 @@
+// LT2_REFLECT_GLASS_SELECT.COMP
+//
+// Lightweight 8x8 tile compaction for forward glass and water reflections:
+// scans LT2_REFLECT_GLASS_LAYER at full occupancy (zero ray queries / zero reflect uber-shader
+// register pressure) and appends only active 8*side x 8*side tiles that contain valid glass/water
+// pixels into the indirect tile worklist (LT2_BUFFER_OWN_EFFECTS + 3).
+// When zero pixels pass depth test (occluded PVS glass/water behind walls), VkDispatchIndirectCommand.x
+// stays 0 so lt2_reflect_glass.comp / lt2_reflect_water.comp / lt2_pt_water_under.comp launch 0 workgroups.
+//
+// Buffer layout (LT2_BUFFER_OWN_EFFECTS + 3):
+//   words[0..2]: VkDispatchIndirectCommand (gx <= 65535, gy = ceil(count / 65535), gz = 1)
+//   words[3]:    total active tile count
+//   words[4+i]:  packed tile origin (origin_x & 0xFFFF) | ((origin_y & 0xFFFF) << 16)
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#define LT2_OWN ivec4 rectangle; ivec4 block;
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_REFLECT_GLASS_LAYER (LT2_IMAGE_OWN_REFLECT + 1)
+#define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
+#define LT2_GLASS_TILE_LIST     lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
+
+shared uint s_warp_any[4];
+
+void main()
+{
+    if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u && gl_LocalInvocationIndex == 0u)
+    {
+        atomicMax(LT2_GLASS_TILE_LIST[1u], 1u);
+        LT2_GLASS_TILE_LIST[2u] = 1u;
+    }
+
+    int side = clamp(own.block.x, 1, 16);
+    ivec2 tile_origin = own.rectangle.xy + ivec2(gl_WorkGroupID.xy) * (8 * side);
+    ivec2 first = tile_origin + ivec2(gl_LocalInvocationID.xy) * side;
+    bool in_bounds = all(lessThan(first, own.rectangle.zw));
+    ivec2 last = min(first + side, own.rectangle.zw);
+
+    bool has_valid = false;
+    if (in_bounds)
+    {
+        for (int y = first.y; y < last.y; ++y)
+        {
+            for (int x = first.x; x < last.x; ++x)
+            {
+                uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                if (w.x != 0u || w.y != 0u || w.z != 0u)
+                {
+                    vec3 p = uintBitsToFloat(w.xyz);
+                    if (!any(isnan(p)) && !any(isinf(p)))
+                        has_valid = true;
+                    else if (own.block.y != 0)
+                        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                }
+                else if (w.w != 0u && own.block.y != 0)
+                {
+                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                }
+            }
+        }
+    }
+
+    bool sg_any = subgroupAny(has_valid);
+    bool wg_any = sg_any;
+    if (gl_SubgroupSize < 64u)
+    {
+        if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < 4u)
+            s_warp_any[gl_SubgroupID] = sg_any ? 1u : 0u;
+        barrier();
+        uint any_bits = s_warp_any[0];
+        if (gl_NumSubgroups > 1u) any_bits |= s_warp_any[1];
+        if (gl_NumSubgroups > 2u) any_bits |= s_warp_any[2];
+        if (gl_NumSubgroups > 3u) any_bits |= s_warp_any[3];
+        wg_any = any_bits != 0u;
+    }
+
+    if (!wg_any)
+    {
+        // Empty tile: clear glass_light in place when the draw reads glass_light (water / anchored / mirror),
+        // and omit this tile completely from the indirect trace dispatch.
+        if (in_bounds && own.block.z != 0)
+        {
+            for (int y = first.y; y < last.y; ++y)
+            {
+                for (int x = first.x; x < last.x; ++x)
+                    imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), vec4(0.0));
+            }
+        }
+        return;
+    }
+
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        uint slot = atomicAdd(LT2_GLASS_TILE_LIST[3u], 1u);
+        uint cap = uint(max(own.block.w, 0));
+        if (slot < cap)
+        {
+            LT2_GLASS_TILE_LIST[4u + slot] = (uint(tile_origin.x) & 0xFFFFu) | ((uint(tile_origin.y) & 0xFFFFu) << 16u);
+            uint total = slot + 1u;
+            uint gx = min(total, 65535u);
+            uint gy = (total + 65534u) / 65535u;
+            atomicMax(LT2_GLASS_TILE_LIST[0u], gx);
+            atomicMax(LT2_GLASS_TILE_LIST[1u], gy);
+        }
+    }
+}
