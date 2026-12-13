@@ -1134,6 +1134,7 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
     vec3 e = vec3(0.0);
     bool lit = false;
     bool baked = false;
+    bool sharc_total = false;
 #ifndef LT2_REFLECT_PT_ONLY
     if ((flags & LT2_REFLECT_PT_SHARC) == 0u)
     {
@@ -1208,6 +1209,7 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
                 gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(4.0));
                 had_gi = true;
                 baked = true;
+                sharc_total = true;
             }
         }
         if (!had_gi)
@@ -1237,6 +1239,7 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
                 gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(6.0));
                 had_gi = true;
                 baked = true;
+                sharc_total = true;
             }
         }
         if (!had_gi)
@@ -1281,7 +1284,9 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
     }
     if (suns && !baked)
         e += lt2_suns_at(p, n, shaded, wide, shadow_mask);
-    if ((flags & LT2_REFLECT_LIGHTS) != 0u)
+    // SHaRC total radiance already includes changing lights; skip redundant changing-light
+    // shadow rays (and avoid double-counting) when sharc_total resolved the hit.
+    if ((flags & LT2_REFLECT_LIGHTS) != 0u && !sharc_total)
         e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u, shadow_mask);
     lt2_reflect_seen[0] = c.t < 32.0 ? vec3(c.t / 32.0) : vec3(1.0, 0.0, 0.0);
     lt2_reflect_seen[1] = e;

@@ -16189,6 +16189,12 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	int micromaps = ray_queries && device_has_extension(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) &&
 		!getenv("HALO_VULKAN_NO_MICROMAPS");
 	VkPhysicalDeviceOpacityMicromapFeaturesEXT available_micromaps, micromap_features;
+#ifdef VK_KHR_ray_tracing_position_fetch
+	int position_fetch = ray_queries &&
+		device_has_extension(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME) &&
+		!getenv("HALO_VULKAN_NO_POSITION_FETCH");
+	VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR available_pos_fetch, pos_fetch_features;
+#endif
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 	const char *ser_env = getenv("HALO_PT_SER");
 	/* Monolithic .rgen Hardware SER currently loses 0.45-0.69 ms vs split compute wavefront on
@@ -16309,6 +16315,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		*chain = &available_micromaps;
 		chain = &available_micromaps.pNext;
 	}
+#ifdef VK_KHR_ray_tracing_position_fetch
+	memset(&available_pos_fetch, 0, sizeof(available_pos_fetch));
+	available_pos_fetch.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR;
+	if (position_fetch)
+	{
+		*chain = &available_pos_fetch;
+		chain = &available_pos_fetch.pNext;
+	}
+#endif
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 	memset(&available_rt_pipeline, 0, sizeof(available_rt_pipeline));
 	available_rt_pipeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
@@ -16598,6 +16613,19 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
 		extensions[extension_count++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
 		vk.capabilities.ray_queries = 1;
+		vk.capabilities.ray_tracing_position_fetch = 0;
+#ifdef VK_KHR_ray_tracing_position_fetch
+		if (position_fetch && available_pos_fetch.rayTracingPositionFetch)
+		{
+			memset(&pos_fetch_features, 0, sizeof(pos_fetch_features));
+			pos_fetch_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR;
+			pos_fetch_features.rayTracingPositionFetch = VK_TRUE;
+			*chain = &pos_fetch_features;
+			chain = &pos_fetch_features.pNext;
+			extensions[extension_count++] = VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME;
+			vk.capabilities.ray_tracing_position_fetch = 1;
+		}
+#endif
 		vk.capabilities.ray_tracing_ser = 0;
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 		if (ray_tracing_ser && available_rt_pipeline.rayTracingPipeline &&

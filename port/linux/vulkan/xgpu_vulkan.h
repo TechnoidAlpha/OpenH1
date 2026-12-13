@@ -282,6 +282,9 @@ struct xgpu_vulkan_capabilities
 	/* NVIDIA Hardware Shader Execution Reordering (VK_KHR_ray_tracing_pipeline +
 	VK_NV_ray_tracing_invocation_reorder), opt-in via HALO_PT_SER=1 */
 	int ray_tracing_ser;
+	/* VK_KHR_ray_tracing_position_fetch: fetch hit triangle vertex positions directly
+	from BVH leaves in rayQueryEXT (eliminates scattered SSBO vertex loads in trace.comp) */
+	int ray_tracing_position_fetch;
 	/* a shader adds floats to a storage buffer atomically
 	(VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd: the radiance
 	cache's update, the old light pass), unless

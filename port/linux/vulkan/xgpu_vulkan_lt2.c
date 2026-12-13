@@ -1051,6 +1051,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_trace_posfetch.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_shade_bsp.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_shade_model.comp") ||
 		!strcmp(base_name, "lt2_pt_regir_build.comp") ||
@@ -3231,7 +3232,13 @@ void xgpu_vulkan_lt2_prepare(void)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_sort_prefix.comp");
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_sort_scatter.comp");
 			}
-			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_trace.comp");
+			{
+				struct xgpu_vulkan_capabilities caps;
+
+				xgpu_vulkan_capabilities(&caps);
+				xgpu_vulkan_lt2_kernel_prepare(caps.ray_tracing_position_fetch
+					? "lt2_pt_wf_trace_posfetch.comp" : "lt2_pt_wf_trace.comp");
+			}
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@2");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_bsp.comp@3");
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_shade_model.comp@2");
@@ -4474,9 +4481,17 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 						writes_sort_scatter, 2))
 						return 0;
 				}
-				if (!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_trace.comp", slot_counts, 0, &wf, sizeof(wf),
-					writes_trace, trace_wc))
-					return 0;
+				{
+					struct xgpu_vulkan_capabilities caps;
+					const char *trace_kernel;
+
+					xgpu_vulkan_capabilities(&caps);
+					trace_kernel = caps.ray_tracing_position_fetch
+						? "lt2_pt_wf_trace_posfetch.comp" : "lt2_pt_wf_trace.comp";
+					if (!xgpu_vulkan_lt2_dispatch_indirect(frame, trace_kernel, slot_counts, 0, &wf, sizeof(wf),
+						writes_trace, trace_wc))
+						return 0;
+				}
 				{
 					static const char *const shade_bsp_variants[4] = {
 						"lt2_pt_wf_shade_bsp.comp@0",

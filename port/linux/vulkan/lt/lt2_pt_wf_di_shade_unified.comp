@@ -755,11 +755,29 @@ void main()
 
                     if (do_trace)
                     {
+#ifdef LT_RQ_PROCEED_FIRST
+                        // AMD RDNA (RADV): keep one single lexical rayQueryEXT traversal loop
+                        // to preserve Wave32 VGPR occupancy (-0.62 ms on b40, -0.17 ms on c40).
                         uint saved_mask = wf_ray_mask;
                         if (vis_fp_self)
                             wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
                         through = wf_path_visible(vis_orig, vis_dir, vis_tmax, v.cone, vis_skip, vis_emit);
                         wf_ray_mask = saved_mask;
+#else
+                        // NVIDIA Ada / non-RADV: Persistent DI + Sun use single-pass constant
+                        // gl_RayFlagsTerminateOnFirstHitEXT (wf_visible), while Changing lights
+                        // use wf_path_visible() (2 loops total vs 4 before, keeping HW fast-path).
+                        if (slot_kind != 3u)
+                            through = wf_visible(vis_orig, vis_dir, vis_tmax, v.cone);
+                        else
+                        {
+                            uint saved_mask = wf_ray_mask;
+                            if (vis_fp_self)
+                                wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
+                            through = wf_path_visible(vis_orig, vis_dir, vis_tmax, v.cone, vis_skip, vis_emit);
+                            wf_ray_mask = saved_mask;
+                        }
+#endif
                     }
 
                     if (slot_kind == 1u)

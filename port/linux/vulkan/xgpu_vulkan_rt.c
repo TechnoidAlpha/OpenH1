@@ -7280,6 +7280,18 @@ one-shot full MODE_BUILD_KHR (at most RT_SKIN_REBUILD_BUDGET per frame) */
 /* a skinned object's structure's geometries and build (its own buffer made
 the first time: building, else refitting unless full_rebuild requests a fresh
 MODE_BUILD_KHR in place) */
+static VkBuildAccelerationStructureFlagsKHR rt_blas_data_access_flag(void)
+{
+#ifdef VK_KHR_ray_tracing_position_fetch
+	struct xgpu_vulkan_capabilities caps;
+
+	xgpu_vulkan_capabilities(&caps);
+	return caps.ray_tracing_position_fetch ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR : 0;
+#else
+	return 0;
+#endif
+}
+
 static void rt_skinned_geometry(const struct rt_mesh *mesh, const struct rt_skinned *object, int full_rebuild,
 	VkAccelerationStructureGeometryKHR geometries[2], VkAccelerationStructureBuildRangeInfoKHR ranges[2],
 	VkAccelerationStructureBuildGeometryInfoKHR *info, uint32_t primitives[2])
@@ -7315,7 +7327,7 @@ static void rt_skinned_geometry(const struct rt_mesh *mesh, const struct rt_skin
 	info->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 	info->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 	info->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
-		VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+		VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | rt_blas_data_access_flag();
 	info->mode = update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR :
 		VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 	info->srcAccelerationStructure = update ? object->structure : VK_NULL_HANDLE;
@@ -8176,7 +8188,8 @@ static void rt_meshes_build(VkCommandBuffer commands)
 		info->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 		info->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 		info->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
-			(own && rt.compacted_sizes ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0);
+			(own && rt.compacted_sizes ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0) |
+			rt_blas_data_access_flag();
 		info->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 		info->geometryCount = mesh_geometries;
 		info->pGeometries = geometry;
