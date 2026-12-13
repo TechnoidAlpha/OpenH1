@@ -78,15 +78,20 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
         }
         return transient;
     }
-    WfUnifiedEval selected = wf_unified_eval_zero();
-    uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x434847u)).x;
+    // World pixels: deterministically accumulate the top-2 strongest changing lights
+    // (or all lights when <= 2) so overlapping hologram emitters, dropped plasma rifles,
+    // and muzzle flashes stop frame-to-frame RIS flickering; use 1 STBN RIS sample for any tail.
     bool split = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && cell.y > 8u;
     uint head = split ? 6u : cell.y;
     uint tail = split ? (cell.y - 6u) : 0u;
     uint loop_count = split ? 8u : cell.y;
-    // STBN-stratified tail indices and STBN RIS decision push firefight changing-light
-    // variance into Nyquist spatial frequencies for DLSS-RR with zero temporal ghosting.
     float u_pick = wf_blue_scalar(pixel, 2u);
+    WfUnifiedEval det_l[2];
+    vec3 det_d[2], det_s[2];
+    float det_t[2] = float[2](0.0, 0.0);
+    WfUnifiedEval ris_sel = wf_unified_eval_zero();
+    vec3 ris_d = vec3(0.0), ris_s = vec3(0.0);
+    float ris_total = 0.0;
     for (uint i = 0u; i < loop_count; ++i)
     {
         uint idx = i < head ? i : (6u + min(uint(wf_blue_scalar(pixel, 3u + (i - head)) * float(tail)), tail - 1u));
@@ -96,28 +101,76 @@ bool wf_changing_direct(PtVertex v, vec3 origin, ivec2 pixel, uvec2 cell, uint f
         vec3 d, s;
         if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
             continue;
-        if (wf_di_offer_stbn(light.target * w_scale, u_pick, total))
-        {
-            selected = light;
-            diffuse = d;
-            specular = s;
-        }
         transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
-    }
-    if (selected.target > 0.0 && total > 0.0)
-    {
-        vec3 through = wf_changing_visible(v, origin, selected);
-        diffuse = wf_di_resolve(diffuse, selected.target, total, through);
-        specular = wf_di_resolve(specular, selected.target, total, through);
-        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        // Head lights compete for the 2 deterministic slots; displaced/tail lights go into the unbiased RIS stream.
+        if (i < head && light.target > det_t[1])
         {
-            float d_lum = wf_luminance(diffuse);
-            if (d_lum > 16.0)
-                diffuse *= 16.0 / d_lum;
-            float s_lum = wf_luminance(specular);
-            if (s_lum > 16.0)
-                specular *= 16.0 / s_lum;
+            WfUnifiedEval ev_out;
+            vec3 d_out, s_out;
+            float t_out = det_t[1];
+            if (t_out > 0.0)
+            {
+                ev_out = det_l[1];
+                d_out = det_d[1];
+                s_out = det_s[1];
+            }
+            if (light.target > det_t[0])
+            {
+                det_l[1] = det_l[0];
+                det_d[1] = det_d[0];
+                det_s[1] = det_s[0];
+                det_t[1] = det_t[0];
+                det_l[0] = light;
+                det_d[0] = d;
+                det_s[0] = s;
+                det_t[0] = light.target;
+            }
+            else
+            {
+                det_l[1] = light;
+                det_d[1] = d;
+                det_s[1] = s;
+                det_t[1] = light.target;
+            }
+            if (t_out > 0.0 && wf_di_offer_stbn(t_out, u_pick, ris_total))
+            {
+                ris_sel = ev_out;
+                ris_d = d_out;
+                ris_s = s_out;
+            }
         }
+        else if (wf_di_offer_stbn(light.target * w_scale, u_pick, ris_total))
+        {
+            ris_sel = light;
+            ris_d = d;
+            ris_s = s;
+        }
+    }
+    for (int k = 0; k < 2; ++k)
+    {
+        if (det_t[k] > 0.0)
+        {
+            vec3 through = wf_changing_visible(v, origin, det_l[k]);
+            diffuse += det_d[k] * through;
+            specular += det_s[k] * through;
+            total += det_t[k];
+        }
+    }
+    if (ris_sel.target > 0.0 && ris_total > 0.0)
+    {
+        vec3 through = wf_changing_visible(v, origin, ris_sel);
+        diffuse += wf_di_resolve(ris_d, ris_sel.target, ris_total, through);
+        specular += wf_di_resolve(ris_s, ris_sel.target, ris_total, through);
+        total += ris_total;
+    }
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && total > 0.0)
+    {
+        float d_lum = wf_luminance(diffuse);
+        if (d_lum > 16.0)
+            diffuse *= 16.0 / d_lum;
+        float s_lum = wf_luminance(specular);
+        if (s_lum > 16.0)
+            specular *= 16.0 / s_lum;
     }
     return transient;
 }

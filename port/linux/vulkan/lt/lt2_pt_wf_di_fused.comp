@@ -282,26 +282,33 @@ void main()
                 float w_sum = 0.0;
                 WfUnifiedEval chosen_ev = wf_unified_eval_zero();
                 uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at = 0u;
+                bool use_bvh = use_grid && wf_lamp_bvh_ready(count);
                 bool near_from_grid = false;
                 bool near = false;
-                if (use_grid)
+                if (!use_bvh && use_grid)
                 {
                     near = wf_grid_near_list(v.p + v.face * 0.15, count, near_at);
                     near_from_grid = near;
                 }
-                if (!near && v.owner == 0u && !use_grid)
+                if (!use_bvh && !near && v.owner == 0u && !use_grid)
                     near = wf_near_list(v.triangle, count, near_at);
 
                 int draws = wf_di_static_draws((own.seed.w & WF_FLAG_PLAYABLE) != 0u, v.owner,
                     v.roughness, wf_surf_roughness(prev_surf), prev_res.w);
+                float u0_bvh = wf_blue_scalar(pixel, 0u);
                 for (int m = 0; m < draws; ++m)
                 {
                     uint k;
                     float listed = 0.0;
                     bool lookup = false;
-                    if (near && m < draws - 1)
+                    if (use_bvh)
                     {
-                        float u_near = m == 0 ? wf_blue_scalar(pixel, 0u) : wf_random(h);
+                        float u_bvh = fract(u0_bvh + float(m) / float(draws));
+                        k = wf_lamp_bvh_draw(v.p, v.face, true, u_bvh, listed);
+                    }
+                    else if (near && m < draws - 1)
+                    {
+                        float u_near = m == 0 ? u0_bvh : wf_random(h);
                         k = near_from_grid ? wf_grid_near_draw(near_at, u_near, listed) : wf_near_draw(near_at, u_near, listed);
                     }
                     else
@@ -329,16 +336,25 @@ void main()
                     bool allow_spec = !pt_mirror(v) || is_still;
                     float target = wf_unified_target(v, e, l_dir, allow_spec, false, WF_DI_CLASS_STATIC, is_still, false);
                     if (!(target > 0.0) || isnan(target) || isinf(target)) continue;
-                    if (lookup)
-                        listed = near_from_grid ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
-                    float powered = wf_lamp_float(at + 15u) / total;
-                    float chance = wf_di_static_pdf(near, listed, powered);
+                    float chance, share;
+                    if (use_bvh)
+                    {
+                        chance = listed;
+                        share = 1.0 / float(draws);
+                    }
+                    else
+                    {
+                        if (lookup)
+                            listed = near_from_grid ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
+                        float powered = wf_lamp_float(at + 15u) / total;
+                        chance = wf_di_static_pdf(near, listed, powered);
+                        share = wf_di_static_share(near, draws, m);
+                    }
                     float q = chance * u_density;
                     float brdf_ratio = target / max(wf_luminance(e), 1.0e-12);
                     float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
-                        ? min(4.0 * bound * min(brdf_ratio, 4.0), 32.0)
+                        ? min(12.0 * bound * min(brdf_ratio, 6.0), 64.0)
                         : (bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-6);
-                    float share = wf_di_static_share(near, draws, m);
                     float w = (q > 0.0) ? min(target / q, max_w) * share : 0.0;
                     if (!(w > 0.0) || isinf(w) || isnan(w)) continue;
                     w_sum += w;

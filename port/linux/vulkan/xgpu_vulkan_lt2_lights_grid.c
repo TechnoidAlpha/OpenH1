@@ -1705,6 +1705,7 @@ struct lt2_lamp_group
 	owner's GLOW instances, which no ray meets; 0xffffffff its owner's
 	whole, a lamp's or a glow whose instance is not known) */
 	uint32_t instance, mesh;
+	uint32_t first_person;
 };
 
 /* (a covariance's six: xx, yy, zz, xy, xz, yz) */
@@ -1954,6 +1955,8 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 				(double)glow->shape[lt2_pairs[k][0]] * (double)glow->shape[lt2_pairs[k][1]]);
 		groups[group].weight += glow->weight;
 		groups[group].area += glow->area;
+		if (glow->first_person)
+			groups[group].first_person = 1u;
 	}
 	for (index = 0; input->lamps && index < input->lamp_count; index++)
 	{
@@ -2126,8 +2129,9 @@ static int lt2_lamps(struct lt2_lights *lights, const struct lt2_lights_input *i
 		if (groups[chosen[index]].instance != 0xffffffffu)
 		{
 			uint32_t instance = groups[chosen[index]].instance;
-			uint32_t glow_flags = LT2_LIGHT_INSTANCES |
-				(groups[chosen[index]].owner == 65535u ? LT2_LIGHT_FIRST_PERSON : 0u);
+			uint32_t is_fp_glow = groups[chosen[index]].first_person ||
+				groups[chosen[index]].owner == 65535u || groups[chosen[index]].owner >= 0xFFFFF0u;
+			uint32_t glow_flags = LT2_LIGHT_INSTANCES | (is_fp_glow ? LT2_LIGHT_FIRST_PERSON : 0u);
 
 			lt2_set(light->t[4], 1.0f, 0.0f, 0.0f, lt2_bits_float(glow_flags));
 			lt2_set(light->t[5], 0.0f, 1.0f, 0.0f, instance == LT2_GLOW_UNMET ? 0.0f : (float)(instance + 1u));

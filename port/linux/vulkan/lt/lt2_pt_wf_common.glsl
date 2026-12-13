@@ -123,6 +123,9 @@ void wf_probe(ivec2 pixel, uint row, uvec4 value)
 #define WF_LAMP_GRID_C0_BASE    (WF_LAMP_GRID_HEADER + WF_LAMP_GRID_X * WF_LAMP_GRID_Y * WF_LAMP_GRID_Z * WF_LAMP_GRID_STRIDE)
 #define WF_LAMP_GRID_VOSE_FLAG  0x80000000u
 #define WF_LAMP_GRID_C0_SLOT_FLAG 0x40000000u
+#define WF_LAMP_BVH_MAGIC       0x4C425648u
+#define WF_LAMP_BVH_HEADER      16u
+#define WF_LAMP_BVH_NODE_WORDS  16u
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
 #ifndef LT2_INPUT_CARDS
@@ -651,13 +654,40 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
     v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
     pt_cube_tint(material, v.f0, v.f90);
-    // Symmetric 4-neighbor specular normal-derivative anti-aliasing (Toksvig / Kaplanyan-Hill):
-    // widens GGX roughness on both sides of 1-pixel bump-mapped bevels and curved metallic ridges
-    // (Forerunner wall trims, Needler shell) to stop microfacet aliasing at the primary hit while
-    // leaving flat mirrors untouched.
-    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness < 0.65)
+    // True metallic-roughness PBR for multi-material Xbox models (e.g. Master Chief's gold visor
+    // inside cyborg armor): when multipurpose reflection mask is high (> 0.80) and tag specular tint
+    // is neutral, tint conductor F0 with the base diffuse map's hue (F0 = mix(0.04, albedo, metallic)).
+    if ((guide.z & 0x8000u) != 0u && (guide.y & (1u << 30u)) == 0u && spec_tex.a > 0.80)
+    {
+        float f0_mx = max(v.f0.r, max(v.f0.g, v.f0.b));
+        float f0_mn = min(v.f0.r, min(v.f0.g, v.f0.b));
+        float f0_sat = f0_mx > 1.0e-4 ? (f0_mx - f0_mn) / f0_mx : 0.0;
+        if (f0_sat < 0.20)
+        {
+            vec3 base_albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel).rgb;
+            float a_mx = max(base_albedo.r, max(base_albedo.g, base_albedo.b));
+            float a_mn = min(base_albedo.r, min(base_albedo.g, base_albedo.b));
+            float a_sat = a_mx > 1.0e-4 ? (a_mx - a_mn) / a_mx : 0.0;
+            if (a_sat > 0.12)
+            {
+                float w_metal = smoothstep(0.80, 0.92, spec_tex.a) * smoothstep(0.12, 0.35, a_sat) *
+                    (1.0 - smoothstep(0.08, 0.20, f0_sat));
+                vec3 hue = base_albedo / a_mx;
+                float f0_mag = max(f0_mx, mix(f0_mx, 0.86, smoothstep(0.14, 0.06, v.roughness) * w_metal));
+                v.f0 = mix(v.f0, hue * f0_mag, w_metal);
+                v.f90 = mix(v.f90, mix(vec3(1.0), hue, 0.35), w_metal);
+            }
+        }
+    }
+    // Symmetric 4-neighbor Toksvig + normal-derivative specular anti-aliasing (Kaplanyan-Hill):
+    // widens GGX roughness on coarse high-frequency Xbox bump maps (Forerunner wall ribs, pitted
+    // stone/metal floors, Needler shell) so 1-spp specular bounces match filtered microgeometry and
+    // DLSS-RR denoises smoothly instead of sharpening bump glitter, while leaving flat mirrors untouched.
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness < 0.72)
     {
         float n_var = 0.0;
+        vec3 n_sum = v.n;
+        float n_cnt = 1.0;
         const ivec2 aa_offs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
         for (int k = 0; k < 4; ++k)
         {
@@ -672,13 +702,17 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
                 {
                     vec3 d = nq - v.n;
                     n_var = max(n_var, dot(d, d));
+                    n_sum += nq;
+                    n_cnt += 1.0;
                 }
             }
         }
-        if (n_var > 0.001)
+        float avg_len = length(n_sum / n_cnt);
+        float toksvig = max((1.0 - avg_len) / max(avg_len, 0.25), 0.0);
+        if (n_var > 0.001 || toksvig > 0.0005)
         {
             float alpha2 = v.roughness * v.roughness;
-            float add_a2 = clamp(n_var * 0.45, 0.0, lt2_first_person(v.owner) ? 0.04 : 0.20);
+            float add_a2 = clamp(n_var * 0.65 + toksvig * 1.2, 0.0, lt2_first_person(v.owner) ? 0.06 : 0.36);
             v.roughness = sqrt(clamp(alpha2 + add_a2, 0.0, 1.0));
         }
     }
@@ -1756,6 +1790,138 @@ uint wf_grid_near_draw(uint at, float u, out float chance)
     uint below = slot > 0u ? (lt2_buffers[WF_BUF_LAMP_GRID].words[at + slot - 1u] >> 16u) : 0u;
     chance = float((word >> 16u) - below) * (1.0 / 65535.0);
     return word & 0xFFFFu;
+}
+
+// Conty & Kulla (2018) hierarchical Light BVH (stored in WF_BUF_LAMP_GRID when magic == WF_LAMP_BVH_MAGIC).
+// Continuous in world position and surface normal: zero 3D voxel boundaries, zero probe eviction.
+bool wf_lamp_bvh_ready(uint count)
+{
+    return count > 0u &&
+        lt2_buffers[WF_BUF_LAMP_GRID].words[0u] == WF_LAMP_BVH_MAGIC &&
+        lt2_buffers[WF_BUF_LAMP_GRID].words[1u] == count &&
+        lt2_buffers[WF_BUF_LAMP_GRID].words[2u] > 0u;
+}
+
+// Exact cos(max(a - b, 0)) for a, b in [0, pi] with zero transcendentals.
+float wf_bvh_cos_sub_clamped(float ca, float sa, float cb, float sb)
+{
+    return ca >= cb ? 1.0 : (ca * cb + sa * sb);
+}
+
+float wf_bvh_node_flux(uint node_idx)
+{
+    return uintBitsToFloat(lt2_buffers[WF_BUF_LAMP_GRID].words[WF_LAMP_BVH_HEADER + node_idx * WF_LAMP_BVH_NODE_WORDS + 3u]);
+}
+
+float wf_bvh_importance(uint node_idx, vec3 p, vec3 n, bool has_normal)
+{
+    uint base = WF_LAMP_BVH_HEADER + node_idx * WF_LAMP_BVH_NODE_WORDS;
+    vec4 w0 = uintBitsToFloat(uvec4(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 0u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 1u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 2u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 3u]));
+    float flux = w0.w;
+    if (!(flux > 0.0))
+        return 0.0;
+    vec4 w1 = uintBitsToFloat(uvec4(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 4u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 5u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 6u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 7u]));
+    vec3 center = 0.5 * (w0.xyz + w1.xyz);
+    vec3 ext = 0.5 * (w1.xyz - w0.xyz);
+    float r = length(ext);
+    vec3 v = center - p;
+    float d2 = dot(v, v);
+    float d = sqrt(max(d2, 1.0e-12));
+    float d_min = max(d - r, 0.0);
+    float inv_d2 = 1.0 / max(d_min * d_min, 0.25);
+
+    float sin_u = d <= r ? 1.0 : clamp(r / d, 0.0, 1.0);
+    float cos_u = d <= r ? 0.0 : sqrt(max(1.0 - sin_u * sin_u, 0.0));
+    vec3 dir = d > 1.0e-6 ? (v / d) : vec3(0.0, 0.0, 1.0);
+
+    float geo_n = 1.0;
+    if (has_normal)
+    {
+        float cos_i = d <= r ? 1.0 : clamp(dot(n, dir), -1.0, 1.0);
+        float sin_i = sqrt(max(1.0 - cos_i * cos_i, 0.0));
+        float cos_ip = wf_bvh_cos_sub_clamped(cos_i, sin_i, cos_u, sin_u);
+        // Small floor keeps bump-mapped normals that tilt away from v.face strictly positive (0 bias).
+        geo_n = max(cos_ip, 0.04);
+    }
+
+    uint flags = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 15u];
+    float emit_att = 1.0;
+    if ((flags & 2u) == 0u)
+    {
+        float cos_te = uintBitsToFloat(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 14u]);
+        if (cos_te > -0.99)
+        {
+            vec4 w2 = uintBitsToFloat(uvec4(
+                lt2_buffers[WF_BUF_LAMP_GRID].words[base + 8u],
+                lt2_buffers[WF_BUF_LAMP_GRID].words[base + 9u],
+                lt2_buffers[WF_BUF_LAMP_GRID].words[base + 10u],
+                lt2_buffers[WF_BUF_LAMP_GRID].words[base + 11u]));
+            float cos_t = d <= r ? 1.0 : clamp(dot(w2.xyz, -dir), -1.0, 1.0);
+            float sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+            float cos_1 = wf_bvh_cos_sub_clamped(cos_t, sin_t, w1.w, w2.w);
+            float sin_1 = sqrt(max(1.0 - cos_1 * cos_1, 0.0));
+            float cos_2 = wf_bvh_cos_sub_clamped(cos_1, sin_1, cos_u, sin_u);
+            if (cos_2 <= cos_te)
+                emit_att = (d <= r + 0.5) ? 0.01 : 0.0;
+            else
+                emit_att = max(cos_2, 0.05);
+        }
+    }
+    return flux * inv_d2 * geo_n * emit_att;
+}
+
+uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
+{
+    uint node = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
+    pdf = 1.0;
+    for (int depth = 0; depth < 40; ++depth)
+    {
+        uint base = WF_LAMP_BVH_HEADER + node * WF_LAMP_BVH_NODE_WORDS;
+        uint flags = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 15u];
+        uint left = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 12u];
+        if ((flags & 1u) != 0u)
+            return left;
+        uint right = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 13u];
+        float il = wf_bvh_importance(left, p, n, has_normal);
+        float ir = wf_bvh_importance(right, p, n, has_normal);
+        float tot = il + ir;
+        if (!(tot > 0.0))
+        {
+            il = wf_bvh_node_flux(left);
+            ir = wf_bvh_node_flux(right);
+            tot = il + ir;
+            if (!(tot > 0.0))
+            {
+                il = 0.5;
+                ir = 0.5;
+                tot = 1.0;
+            }
+        }
+        float pl = il / tot;
+        if (u < pl)
+        {
+            u = clamp(u / max(pl, 1.0e-30), 0.0, 0.99999994);
+            pdf *= pl;
+            node = left;
+        }
+        else
+        {
+            float pr = 1.0 - pl;
+            u = clamp((u - pl) / max(pr, 1.0e-30), 0.0, 0.99999994);
+            pdf *= pr;
+            node = right;
+        }
+    }
+    pdf = 0.0;
+    return LT2_BAKE_NO_LAMP;
 }
 
 float wf_near_chance(uint at, uint k)
@@ -3002,18 +3168,24 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     float total = wf_lamp_float(2u);
     if (count == 0u || !(total > 0.0))
         return;
-    uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
+    uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at = 0u;
+    bool use_bvh = false;
     bool use_grid_near = false;
     bool near = false;
     if ((own.seed.w & WF_FLAG_LAMP_GRID) != 0u)
     {
-        near = wf_grid_near_list(v.p + v.face * 0.15, count, near_at);
-        use_grid_near = near;
+        if (wf_lamp_bvh_ready(count))
+            use_bvh = true;
+        else
+        {
+            near = wf_grid_near_list(v.p + v.face * 0.15, count, near_at);
+            use_grid_near = near;
+        }
     }
-    if (!near && (own.seed.w & WF_FLAG_LAMP_GRID) == 0u)
+    if (!use_bvh && !near && (own.seed.w & WF_FLAG_LAMP_GRID) == 0u)
         near = wf_near_list(v.triangle, count, near_at);
 #ifdef WF_USE_PT_SECONDARY
-    bool secondary = pt_secondary_key != 0u;
+    bool secondary = !use_bvh && pt_secondary_key != 0u;
     uvec3 ids = secondary ? pt_secondary_ids(count) : uvec3(0u);
     bool use_ids = (own.read.w & 1) != 0 && any(notEqual(ids, uvec3(0u)));
     float original_share = 1.0 - dot(vec3(notEqual(ids, uvec3(0u))), vec3(1.0 / 6.0));
@@ -3021,11 +3193,19 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     float sum = 0.0, chosen_target = 0.0;
     vec3 chosen_f = vec3(0.0), chosen_y = vec3(0.0);
     uint chosen_k = LT2_BAKE_NO_LAMP;
+    float u0_bvh = use_bvh ? wf_random(h) : 0.0;
     for (int m = 0; m < candidates; ++m)
     {
         uint k;
         float listed = 0.0;
         bool lookup = false;
+        if (use_bvh)
+        {
+            float u_bvh = fract(u0_bvh + float(m) / float(candidates));
+            k = wf_lamp_bvh_draw(v.p, v.face, true, u_bvh, listed);
+        }
+        else
+        {
 #ifdef WF_USE_PT_SECONDARY
         uint id = 0u;
         if (use_ids)
@@ -3050,6 +3230,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
                 wf_lamp_word(alias_at + 2u * bucket + 1u);
             lookup = near;
         }
+        }
         if (k >= count)
             continue;
         vec2 xi = wf_random_pair(h);
@@ -3064,20 +3245,26 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         float target = f_lum > 0.0 ? pt_lamp_target(v, f, y, k) : 0.0;
         if (!(target > 0.0) || !(density > 0.0) || isinf(target))
             continue;
-        if (lookup)
-            listed = use_grid_near ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
-        float powered = wf_lamp_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
-        float chance = near ? 0.5 * (powered + listed) : powered;
+        float chance;
+        if (use_bvh)
+            chance = listed;
+        else
+        {
+            if (lookup)
+                listed = use_grid_near ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
+            float powered = wf_lamp_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
+            chance = near ? 0.5 * (powered + listed) : powered;
 #ifdef WF_USE_PT_SECONDARY
-        if (use_ids)
-            chance = original_share * chance + dot(vec3(equal(ids, uvec3(k + 1u))), vec3(1.0 / 6.0));
+            if (use_ids)
+                chance = original_share * chance + dot(vec3(equal(ids, uvec3(k + 1u))), vec3(1.0 / 6.0));
 #endif
+        }
         float q = chance * density;
         float brdf_ratio = target / max(f_lum, 1.0e-12);
         // Bound secondary RIS weight by irradiance in playable mode (never divide by tiny chance,
         // which injected 100x fireflies into SHaRC voxels and flashed walls behind panels).
         float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
-            ? min(4.0 * bound * min(brdf_ratio, 4.0), 32.0)
+            ? min(12.0 * bound * min(brdf_ratio, 6.0), 64.0)
             : (bound * min(brdf_ratio, 8.0)) / max(chance, 1.0e-6);
         float weight = q > 0.0 ? min(target / q, max_w) : 0.0;
         if (!(weight > 0.0) || isinf(weight))

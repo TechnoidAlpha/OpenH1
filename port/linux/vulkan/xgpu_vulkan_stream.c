@@ -6351,6 +6351,8 @@ static void glass_batch_flush(void)
 
 			if (screen && kind == XGPU_RT_REFLECTION_GLASS)
 			{
+				if (xgpu_vulkan_dlss_rr_linear_pending())
+					xgpu_vulkan_dlss_rr_flush_linear(color);
 				if (!can_in_place)
 				{
 					for (c = 0; c < rect_count; c++)

@@ -50,11 +50,9 @@ leaves it out (the grid's fog alone, the comparison).
 /* (lt/lt2_volume_grid.comp's sun edges, lt/lt2_volume_sun.comp's output) */
 #define VOLUME_EDGES (LT2_IMAGE_OWN_VOLUME + 1)
 #define VOLUME_SUN (LT2_IMAGE_OWN_VOLUME + 2)
-/* the phase function's g: a modest forward lobe (haze's aerosols scatter
-forward; the fog tags give none, and a strong one would brighten the haze
-toward the sun past Halo's look; its first order is used, whose g past 1/3
-would go negative behind) */
-#define VOLUME_G 0.25f
+/* the phase function's g: a subtle forward lobe so looking toward the sun
+keeps natural atmospheric bloom without bleaching outdoor valleys milky beige */
+#define VOLUME_G 0.15f
 
 _Static_assert(XGPU_LT_GRID_WIDTH == 160 && XGPU_LT_GRID_HEIGHT == 90 && XGPU_LT_GRID_DEPTH == 64,
 	"lt/lt2_volume.glsl's LT2_VOLUME_W, _H, _D");

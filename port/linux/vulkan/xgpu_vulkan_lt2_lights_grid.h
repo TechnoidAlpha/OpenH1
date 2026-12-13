@@ -210,6 +210,8 @@ struct lt2_glow_in
 	/* its material (its logs' name), XGPU_VULKAN_RT_GLOW_ALL a GLOW
 	instance's every triangle (first_material its first glow's) */
 	uint32_t material, first_material;
+	/* nonzero when emitted by the local player's first-person / held weapon instance */
+	uint32_t first_person;
 };
 /* the objects' glows (their emitters): every one is taken as a changing
 light, the strongest at the view first; and the least light (E / pi) a glow's reach goes

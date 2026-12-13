@@ -5603,6 +5603,7 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 		for (k = 0; k < 3; k++)
 			d2 += (given->transform[k][3] - eye[k]) * (given->transform[k][3] - eye[k]);
 		job[18] = 0xFFFFFFFFu;
+		job[19] = (given->kind == XGPU_WORLD_AO_INSTANCE_PLAYER || given->owner >= 0xFFFFF0u) ? 0x80000000u : 0u;
 		if (given->kind == XGPU_WORLD_AO_INSTANCE_GLOW)
 		{
 			uint32_t other;
@@ -5710,6 +5711,8 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 						!memcmp(part->transform, given->transform, sizeof(given->transform)))
 					{
 						job[18] = rt.built_of[cur_idx];
+						if (part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER)
+							job[19] |= 0x80000000u;
 						break;
 					}
 					slot = (slot + 1u) & ht_mask;
@@ -5729,6 +5732,8 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 						!memcmp(part->transform, given->transform, sizeof(given->transform)))
 					{
 						job[18] = rt.built_of[other];
+						if (part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER)
+							job[19] |= 0x80000000u;
 						break;
 					}
 				}
@@ -5752,6 +5757,8 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 						if (rt.given[cur_idx].owner == given->owner && rt.facts[cur_idx][0] == fact0)
 						{
 							job[18] = rt.built_of[cur_idx];
+							if (rt.given[cur_idx].kind == XGPU_WORLD_AO_INSTANCE_PLAYER)
+								job[19] |= 0x80000000u;
 							break;
 						}
 						slot = (slot + 1u) & ht_mask;
@@ -5771,6 +5778,8 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 							rt.facts[other][0] == rt.facts[index][0])
 						{
 							job[18] = rt.built_of[other];
+							if (part->kind == XGPU_WORLD_AO_INSTANCE_PLAYER)
+								job[19] |= 0x80000000u;
 							break;
 						}
 					}
@@ -5778,7 +5787,7 @@ int xgpu_vulkan_rt_glowing(const float eye[3], uint32_t (*jobs)[XGPU_VULKAN_RT_G
 			}
 			job[16] = RT_HIT_GLOWS + rt.glow_copy * RT_GLOW_COPY + (uint32_t)rt.glow_first[index] * XGPU_WORLD_RT_GLOW_WORDS;
 			job[17] = rt.glow_count[index];
-			job[19] = rt.glow_material[index];
+			job[19] = (job[19] & 0x80000000u) | (rt.glow_material[index] & 0x7FFFFFFFu);
 			first = number = 0;
 		}
 		else

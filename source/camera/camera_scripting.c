@@ -523,9 +523,11 @@ void scripted_camera_update(
 		{
 			struct animation_graph *animation_graph;
 			struct animation *animation;
-			short frame;
 			long frame_count;
-			real_matrix4x3 root_matrix;
+			real exact_frame;
+			long frame0, frame1;
+			real frac;
+			real_matrix4x3 root0, root1;
 
 			animation_graph = animation_graph_definition_get(
 				camera_script_globals.animation_graph_index);
@@ -534,16 +536,67 @@ void scripted_camera_update(
 				camera_script_globals.animation_index,
 				struct animation);
 			frame_count = animation->frame_count;
-			frame = (short)(frame_count - scripted_camera_time_drawn(controls) * 30.f);
+			exact_frame = (real)frame_count - scripted_camera_time_drawn(controls) * 30.f;
+			if (exact_frame < 0.f)
+				exact_frame = 0.f;
+			if (frame_count > 0 && exact_frame > (real)(frame_count - 1))
+				exact_frame = (real)(frame_count - 1);
+			frame0 = (long)exact_frame;
+			frame1 = frame0 + 1 < frame_count ? frame0 + 1 : frame0;
+			frac = exact_frame - (real)frame0;
 			animation_get_root_matrix(
 				NULL,
 				animation,
-				frame < 0 ? 0 : MIN(frame, frame_count - 1),
-				&root_matrix);
-			result->forward = root_matrix.forward;
-			result->up = root_matrix.up;
+				(short)frame0,
+				&root0);
+			/* port: smoothly interpolate animated cutscene cameras between 30 Hz keyframes
+			so cinematics render at full native frame rate, snapping cleanly on camera cuts */
+			if (frame1 != frame0 && frac > 0.0001f)
+			{
+				real_vector3d delta, fwd, up, left;
+				real cut_d2, fwd_dot, up_dot;
+
+				animation_get_root_matrix(
+					NULL,
+					animation,
+					(short)frame1,
+					&root1);
+				delta.i = root1.position.x - root0.position.x;
+				delta.j = root1.position.y - root0.position.y;
+				delta.k = root1.position.z - root0.position.z;
+				cut_d2 = delta.i * delta.i + delta.j * delta.j + delta.k * delta.k;
+				fwd_dot = dot_product3d(&root0.forward, &root1.forward);
+				up_dot = dot_product3d(&root0.up, &root1.up);
+				if (cut_d2 <= 4.f && fwd_dot >= 0.7f && up_dot >= 0.7f)
+				{
+					root0.position.x += delta.i * frac;
+					root0.position.y += delta.j * frac;
+					root0.position.z += delta.k * frac;
+					fwd.i = root0.forward.i + (root1.forward.i - root0.forward.i) * frac;
+					fwd.j = root0.forward.j + (root1.forward.j - root0.forward.j) * frac;
+					fwd.k = root0.forward.k + (root1.forward.k - root0.forward.k) * frac;
+					up.i = root0.up.i + (root1.up.i - root0.up.i) * frac;
+					up.j = root0.up.j + (root1.up.j - root0.up.j) * frac;
+					up.k = root0.up.k + (root1.up.k - root0.up.k) * frac;
+					if (normalize3d(&fwd) > 0.f && normalize3d(&up) > 0.f)
+					{
+						cross_product3d(&up, &fwd, &left);
+						if (normalize3d(&left) > 0.f)
+						{
+							cross_product3d(&fwd, &left, &up);
+							if (normalize3d(&up) > 0.f)
+							{
+								root0.forward = fwd;
+								root0.up = up;
+							}
+						}
+					}
+				}
+			}
+			result->forward = root0.forward;
+			result->up = root0.up;
 			result->field_of_view = DEGREES_TO_RADIANS(70.f);
-			result->position = root_matrix.position;
+			result->position = root0.position;
 			result->depth = 0.f;
 			result->timer = 0.f;
 			result->flags |= FLAG(0);

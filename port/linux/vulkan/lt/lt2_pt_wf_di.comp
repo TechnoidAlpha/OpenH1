@@ -140,33 +140,38 @@ void main()
         }
     }
 
-    uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at;
+    uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at = 0u;
+    bool use_bvh = use_grid && wf_lamp_bvh_ready(count);
     bool near_from_grid = false;
     bool near = false;
-    // Prefer the 64x64x32 world-space lamp grid directly in pure wavefront PT, eliminating
-    // millions of primary-pixel wf_bsp_triangle ray queries per frame and the 40ms bake_near pass.
-    if (use_grid)
+    if (!use_bvh && use_grid)
     {
         near = wf_grid_near_list(v.p + v.face * 0.15, count, near_at);
         near_from_grid = near;
     }
-    if (!near && v.owner == 0u && !use_grid)
+    if (!use_bvh && !near && v.owner == 0u && !use_grid)
         near = wf_near_list(v.triangle, count, near_at);
 
     int warm_near = (own.seed.w & WF_FLAG_LIGHT_CDF) != 0u ? 4 : 6;
-    int cand_count = (has_prev && prev_M >= 4u) ? (near ? warm_near : 8) : (near ? 10 : 10);
+    int cand_count = (has_prev && prev_M >= 4u) ? ((use_bvh || near) ? warm_near : 8) : 10;
     float near_mix = 0.75;
     float w_sum = 0.0, chosen_target = 0.0, chosen_bound = 0.0;
     uint chosen_k = LT2_BAKE_NO_LAMP;
     vec2 chosen_u = vec2(0.0);
     vec3 chosen_y = vec3(0.0);
+    float u0_bvh = use_bvh ? wf_random(h) : 0.0;
 
     for (int m = 0; m < cand_count; ++m)
     {
         uint k;
         float listed = 0.0;
         bool lookup = false;
-        if (near && wf_random(h) < near_mix)
+        if (use_bvh)
+        {
+            float u_bvh = fract(u0_bvh + float(m) / float(cand_count));
+            k = wf_lamp_bvh_draw(v.p, v.face, true, u_bvh, listed);
+        }
+        else if (near && wf_random(h) < near_mix)
             k = near_from_grid ? wf_grid_near_draw(near_at, wf_random(h), listed) : wf_near_draw(near_at, wf_random(h), listed);
         else
         {
@@ -186,16 +191,20 @@ void main()
         float target = f_lum > 0.0 ? pt_lamp_target_ris(v, f, y, k) : 0.0;
         if (!(target > 0.0) || !(density > 0.0))
             continue;
-        if (lookup)
-            listed = near_from_grid ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
-        float powered = wf_lamp_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
-        float chance = near ? (near_mix * listed + (1.0 - near_mix) * powered) : powered;
+        float chance;
+        if (use_bvh)
+            chance = listed;
+        else
+        {
+            if (lookup)
+                listed = near_from_grid ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
+            float powered = wf_lamp_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
+            chance = near ? (near_mix * listed + (1.0 - near_mix) * powered) : powered;
+        }
         float q = chance * density;
         float brdf_ratio = target / max(f_lum, 1.0e-12);
-        // Cap candidate RIS weight by distance-attenuated irradiance bound (never divide by tiny
-        // chance, which created 10,000x outliers that froze in temporal ReSTIR and defeated DLSS RR).
         float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
-            ? min(4.0 * bound * min(brdf_ratio, 4.0), 32.0)
+            ? min(12.0 * bound * min(brdf_ratio, 6.0), 64.0)
             : (bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-6);
         float w = q > 0.0 ? min(target / q, max_w) : 0.0;
         if (!(w > 0.0) || isinf(w))

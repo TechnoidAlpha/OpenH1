@@ -583,6 +583,10 @@ int xgpu_vulkan_pt_wavefront(void)
 
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void)
 {
+	struct xgpu_vulkan_buffer *bvh = xgpu_vulkan_lt2_bake_lamp_bvh();
+
+	if (bvh)
+		return bvh;
 	return (pt.lamp_grid && (pt.lamp_grid_valid || pt.lamp_grid_c0_valid) &&
 		pt.lamp_grid_generation == xgpu_vulkan_lt2_bake_grid_generation()) ? pt.lamp_grid : NULL;
 }
@@ -3681,8 +3685,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int frame_history = pt_di_continues(frame, number, generation);
 	int di_history = generation && frame_history;
 	int curr_idx = pt.di_parity ^ 1;
-	int use_secondary = 0, sec_budget = 0, sec_history = 0, use_sharc = 0, use_lamp_grid = 0, fuse_rr_guides = 0,
-		use_restir_gi = 0, gi_history = 0, use_restir_spec = 0, spec_history = 0, use_ray_sort = 0;
+	int use_secondary = 0, sec_budget = 0, sec_history = 0, use_sharc = 0, use_lamp_grid = 0, use_lamp_bvh = 0,
+		fuse_rr_guides = 0, use_restir_gi = 0, gi_history = 0, use_restir_spec = 0, spec_history = 0, use_ray_sort = 0;
 	struct pt_wf_args wf;
 	uint32_t sharc_groups[3] = { 262144u / 64u, 1u, 1u };
 	uint32_t sharc_params[4] = { 0u, 64u, 180u, 0u };
@@ -3786,16 +3790,29 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			use_sharc = 1;
 		}
 	}
-	if (!pt.lamp_grid)
 	{
-		xgpu_vulkan_buffer_async_hint(1);
-		pt.lamp_grid = xgpu_vulkan_lt2_buffer((16u + (64u * 64u * 32u + 2u * 32u * 32u * 16u) * 64u) * 4u);
-		xgpu_vulkan_buffer_async_hint(0);
-	}
-	if (pt.lamp_grid)
-	{
-		xgpu_vulkan_lt2_set_buffer(frame, slot_lamp_grid, pt.lamp_grid);
-		use_lamp_grid = 1;
+		struct xgpu_vulkan_buffer *lamp_bvh = xgpu_vulkan_lt2_bake_lamp_bvh();
+
+		if (lamp_bvh)
+		{
+			xgpu_vulkan_lt2_set_buffer(frame, slot_lamp_grid, lamp_bvh);
+			use_lamp_grid = 1;
+			use_lamp_bvh = 1;
+		}
+		else
+		{
+			if (!pt.lamp_grid)
+			{
+				xgpu_vulkan_buffer_async_hint(1);
+				pt.lamp_grid = xgpu_vulkan_lt2_buffer((16u + (64u * 64u * 32u + 2u * 32u * 32u * 16u) * 64u) * 4u);
+				xgpu_vulkan_buffer_async_hint(0);
+			}
+			if (pt.lamp_grid)
+			{
+				xgpu_vulkan_lt2_set_buffer(frame, slot_lamp_grid, pt.lamp_grid);
+				use_lamp_grid = 1;
+			}
+		}
 	}
 	{
 		int bypass_secondary = use_lamp_grid && use_sharc && pt.secondary_mode == PT_SECONDARY_GUIDED &&
@@ -3926,7 +3943,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	writes_shade_model[0] = LT2_WRITES_BUFFER(slot_results);
 	writes_sharc[0] = LT2_WRITES_BUFFER(slot_sharc);
 
-	if (use_lamp_grid)
+	if (use_lamp_grid && !use_lamp_bvh)
 	{
 		uint64_t grid_generation = xgpu_vulkan_lt2_bake_grid_generation();
 		int bsp_switch_grid = !frame->cut && pt.lamp_grid_generation != 0 && grid_generation != pt.lamp_grid_generation;

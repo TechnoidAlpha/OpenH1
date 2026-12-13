@@ -1051,20 +1051,22 @@ static void render_player_frame(
 	if (!render_vr_eye_pass && !render_vr_scope_pass)
 #endif
 	{
-		/* port: and the player's own body drawn in the first person, nearer
-		still, so that it cuts nothing of the body (port/linux/game/first_
-		person_legs.c) */
+		/* port: and the player's own body drawn in the first person, or a first-person
+		vehicle seat whose bulkhead sits inches from the eye in 16:9, nearer still */
 		extern real first_person_legs_near_reach(short local_player_index);
+		extern real render_seated_first_person_near_reach(short local_player_index);
 		real body = first_person_legs_near_reach(window->local_player_index);
+		real seat = render_seated_first_person_near_reach(window->local_player_index);
+		real reach = body > 0.0f && seat > 0.0f ? MIN(body, seat) : (body > 0.0f ? body : seat);
 
 		camera->z_near = render_near_clip_distance(camera, &frustum_bounds);
 		window->rasterizer_camera.z_near =
 			render_near_clip_distance(&window->rasterizer_camera, &frustum_bounds);
-		if (body > 0.0f)
+		if (reach > 0.0f)
 		{
-			camera->z_near = render_near_clip_distance_reaching(camera, &frustum_bounds, body);
+			camera->z_near = render_near_clip_distance_reaching(camera, &frustum_bounds, reach);
 			window->rasterizer_camera.z_near =
-				render_near_clip_distance_reaching(&window->rasterizer_camera, &frustum_bounds, body);
+				render_near_clip_distance_reaching(&window->rasterizer_camera, &frustum_bounds, reach);
 		}
 	}
 

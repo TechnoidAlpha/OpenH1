@@ -668,8 +668,9 @@ static void lt2d_glows_place(const float eye[3])
 			!kept->key[0] ? job[14] : LT2_GLOW_UNMET;
 		glow->mesh = job[12];
 		glow->material = job[15];
-		glow->first_material = job[19];
-		light = xgpu_vulkan_lt2_material_glow_light(job[15] == XGPU_VULKAN_RT_GLOW_ALL ? job[19] : job[15]);
+		glow->first_material = job[19] & 0x7FFFFFFFu;
+		glow->first_person = (job[19] >> 31) & 1u;
+		light = xgpu_vulkan_lt2_material_glow_light(job[15] == XGPU_VULKAN_RT_GLOW_ALL ? glow->first_material : job[15]);
 		for (axis = 0; axis < 3; axis++)
 		{
 			glow->power[axis] = kept->power[axis] * scale2 * light;

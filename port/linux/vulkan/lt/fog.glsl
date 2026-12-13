@@ -86,7 +86,13 @@ bool fog_present(Fog fog)
 vec2 fog_coverage(Fog fog, vec3 eye, vec3 p, float z)
 {
     float range = max(fog.atmospheric.y - fog.atmospheric.x, 1.0e-6), depth = max(fog.atmospheric.w, 1.0e-6);
-    float atmospheric = fog.atmospheric.z * fog_ramp((z - fog.atmospheric.x) / range);
+    // Halo's sky tags author atmospheric fog coverage for Xbox gamma-space compositing
+    // (mix(c_srgb, F_srgb, f)). Applying raw gamma coverage directly in linear light
+    // amplifies perceived haze ~1.6x over dark canyon cliffs (e.g. Blood Gulch).
+    // Map gamma-authored atmospheric coverage to perceptually matched linear opacity while
+    // preserving exact 0 and 1 endpoints (opaque z_far unchanged).
+    float atm_gamma = clamp(fog.atmospheric.z * fog_ramp((z - fog.atmospheric.x) / range), 0.0, 1.0);
+    float atmospheric = atm_gamma > 0.0 ? pow(atm_gamma, 1.45) : 0.0;
     // Physical boundary-layer scale height for upward sky-bound rays: dense horizon mist thins
     // smoothly with altitude so aircraft flying high against clear sky / Threshold (e.g. b30
     // Pelican) retain contrast instead of washing out to flat milky grey, while keeping ground,

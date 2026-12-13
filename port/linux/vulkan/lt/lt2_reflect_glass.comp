@@ -42,38 +42,24 @@ shared uint s_glass_warp_any[4];
 
 float glass_border_fade(ivec2 pixel, float glass_dist)
 {
-    float border_fade = 1.0;
-    if (glass_dist > 0.01 && all(lessThan(pass.corners.xy, pass.corners.zw)))
-    {
-        vec2 uv = (vec2(pixel - own.viewport.xy) + 0.5) / max(vec2(own.viewport.zw - own.viewport.xy), vec2(1.0));
-        ivec2 g_px = clamp(ivec2(floor(vec2(pass.corners.xy) + uv * vec2(pass.corners.zw - pass.corners.xy))),
-            pass.corners.xy, pass.corners.zw - 1);
-        uvec4 cw = lt2_fetch_uint(LT2_IMAGE_INPUTS, g_px);
-        float c_d = ((cw.y & LT2_INPUT_PRESENT) != 0u) ? uintBitsToFloat(cw.z) : 1.0e6;
-        if (abs(c_d - glass_dist) < 0.02 * glass_dist)
-        {
-            border_fade = 0.25;
-        }
-        else if (c_d > glass_dist * 1.08)
-        {
-            const ivec2 offs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
-            for (int k = 0; k < 4; ++k)
-            {
-                ivec2 np = clamp(g_px + offs[k], pass.corners.xy, pass.corners.zw - 1);
-                uvec4 nw = lt2_fetch_uint(LT2_IMAGE_INPUTS, np);
-                if ((nw.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(nw.w))
-                {
-                    float n_d = uintBitsToFloat(nw.z);
-                    if (n_d > 0.0 && n_d <= glass_dist * 1.02)
-                    {
-                        border_fade = 0.25;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    return border_fade;
+    if (!(glass_dist > 0.01) || !all(lessThan(own.viewport.xy, own.viewport.zw)))
+        return 1.0;
+    // Sample native-resolution G-buffer (LT2_IMAGE_FULL_INPUTS) per pixel instead of
+    // half-res LT2_IMAGE_INPUTS with 2x2 block + neighbor dilation, eliminating 4x4
+    // blocky staircases along glass/metal rims and circuit cutouts.
+    ivec2 full_sz = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+    if (full_sz.x <= 1 || full_sz.y <= 1)
+        return 1.0;
+    ivec2 g_px = clamp(pixel, ivec2(0), full_sz - 1);
+    uvec4 cw = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px);
+    if ((cw.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(cw.w))
+        return 1.0;
+    float c_d = uintBitsToFloat(cw.z);
+    if (!(c_d > 0.0))
+        return 1.0;
+    // Smoothly attenuate reflection only where glass lies essentially flush on top of an opaque frame.
+    float gap = (c_d - glass_dist) / max(glass_dist, 1.0e-3);
+    return mix(0.45, 1.0, smoothstep(0.002, 0.025, gap));
 }
 
 // Fast 0-ray direct dynamic-light evaluation (flashlight, nearby combat lights) on glass panes:
@@ -550,12 +536,9 @@ void main()
     }
 
     uvec2 light_range = lt2_lights_at(rep_p);
-    // Compute border fade against the G-buffer once per 2x2 block, while evaluating analytic
-    // dynamic-light specular glint per pixel from each pixel's own bump normal (0 rays, full 4K detail).
-    float block_border_fade = glass_border_fade(first, rep_dist);
 
     // Clear all block texels in glass.layer and write the reflection result only to valid glass pixels,
-    // computing each pixel's own exact Fresnel and edge fade from its own normal (zero bleed onto non-glass).
+    // computing each pixel's own exact Fresnel, native-res border fade, and bump-normal direct light.
     for (int y = first.y; y < last.y; ++y)
     {
         for (int x = first.x; x < last.x; ++x)
@@ -599,7 +582,8 @@ void main()
             vec3 m_px = l_px - v_px;
             vec3 n_px = dot(m_px, m_px) > 1.0e-8 ? normalize(m_px) : -v_px;
             vec3 px_direct_light = glass_direct_lights(p_px, n_px, -v_px, trace_alpha, light_range);
-            glass_store_pixel_with(px, p_px, l_px, radiance, block_border_fade, px_direct_light, met);
+            float px_border_fade = glass_border_fade(px, d_px);
+            glass_store_pixel_with(px, p_px, l_px, radiance, px_border_fade, px_direct_light, met);
         }
     }
 }

@@ -499,6 +499,11 @@ static struct
 	count, hash, and what they were made from (the emitters' set's number,
 	lane D's still lights' hash, the suns' hash) */
 	uint32_t lamp_used, lamp_count;
+	/* Conty-Kulla (2018) SAOH hierarchical Light BVH for O(log N) seam-free static lamp importance sampling */
+	struct xgpu_vulkan_buffer *lamp_bvh;
+	uint32_t *lamp_bvh_words;
+	uint32_t lamp_bvh_used, lamp_bvh_room, lamp_bvh_nodes, lamp_bvh_bytes;
+	int lamp_bvh_uploaded;
 	/* static volumetric spotlight cones clustered from emissive lamp lenses and still spot fixtures */
 	struct xgpu_vulkan_lt2_volume_spot volume_spots[256];
 	int volume_spot_count;
@@ -3674,6 +3679,543 @@ static void lt2_bake_lamps_merge_range(uint32_t first, uint32_t *count_io, float
 	free(touched);
 }
 
+/* ---------- Conty & Kulla (2018) SAOH Light BVH (64-byte cache-line nodes) */
+
+#define LT2_LAMP_BVH_MAGIC 0x4C425648u
+#define LT2_LAMP_BVH_HEADER 16u
+#define LT2_LAMP_BVH_NODE_WORDS 16u
+#define LT2_LAMP_BVH_BINS 12
+#define LT2_LAMP_BVH_PI 3.14159265358979323846f
+
+struct lt2_bvh_cone
+{
+	float axis[3];
+	float theta_o;
+	float theta_e;
+	int omni;
+};
+
+struct lt2_bvh_leaf
+{
+	float bmin[3], bmax[3], centroid[3];
+	struct lt2_bvh_cone cone;
+	float flux;
+	uint32_t lamp;
+};
+
+struct lt2_bvh_bounds
+{
+	float bmin[3], bmax[3];
+	struct lt2_bvh_cone cone;
+	float flux;
+	uint32_t count;
+};
+
+static void lt2_bvh_bounds_empty(struct lt2_bvh_bounds *b)
+{
+	b->bmin[0] = b->bmin[1] = b->bmin[2] = 1.0e30f;
+	b->bmax[0] = b->bmax[1] = b->bmax[2] = -1.0e30f;
+	b->cone.axis[0] = 0.0f;
+	b->cone.axis[1] = 0.0f;
+	b->cone.axis[2] = 1.0f;
+	b->cone.theta_o = 0.0f;
+	b->cone.theta_e = 0.0f;
+	b->cone.omni = 0;
+	b->flux = 0.0f;
+	b->count = 0u;
+}
+
+static struct lt2_bvh_cone lt2_bvh_cone_union(struct lt2_bvh_cone a, float fa, struct lt2_bvh_cone b, float fb)
+{
+	struct lt2_bvh_cone out;
+	float dot_ab, theta_d, theta_o, theta_r, ox, oy, oz, olen;
+
+	if (!(fa > 0.0f))
+		return b;
+	if (!(fb > 0.0f))
+		return a;
+	out.theta_e = a.theta_e > b.theta_e ? a.theta_e : b.theta_e;
+	if (a.omni || b.omni || a.theta_o >= LT2_LAMP_BVH_PI - 1.0e-4f || b.theta_o >= LT2_LAMP_BVH_PI - 1.0e-4f)
+	{
+		out.axis[0] = 0.0f;
+		out.axis[1] = 0.0f;
+		out.axis[2] = 1.0f;
+		out.theta_o = LT2_LAMP_BVH_PI;
+		out.theta_e = LT2_LAMP_BVH_PI;
+		out.omni = 1;
+		return out;
+	}
+	if (b.theta_o > a.theta_o)
+	{
+		struct lt2_bvh_cone tmp = a;
+
+		a = b;
+		b = tmp;
+	}
+	dot_ab = a.axis[0] * b.axis[0] + a.axis[1] * b.axis[1] + a.axis[2] * b.axis[2];
+	if (dot_ab > 1.0f)
+		dot_ab = 1.0f;
+	else if (dot_ab < -1.0f)
+		dot_ab = -1.0f;
+	theta_d = acosf(dot_ab);
+	if (fminf(theta_d + b.theta_o, LT2_LAMP_BVH_PI) <= a.theta_o + 1.0e-5f)
+	{
+		out.axis[0] = a.axis[0];
+		out.axis[1] = a.axis[1];
+		out.axis[2] = a.axis[2];
+		out.theta_o = a.theta_o;
+		out.omni = 0;
+		return out;
+	}
+	theta_o = 0.5f * (a.theta_o + theta_d + b.theta_o);
+	if (theta_o >= LT2_LAMP_BVH_PI - 1.0e-4f)
+	{
+		out.axis[0] = 0.0f;
+		out.axis[1] = 0.0f;
+		out.axis[2] = 1.0f;
+		out.theta_o = LT2_LAMP_BVH_PI;
+		out.theta_e = LT2_LAMP_BVH_PI;
+		out.omni = 1;
+		return out;
+	}
+	theta_r = theta_o - a.theta_o;
+	ox = b.axis[0] - a.axis[0] * dot_ab;
+	oy = b.axis[1] - a.axis[1] * dot_ab;
+	oz = b.axis[2] - a.axis[2] * dot_ab;
+	olen = sqrtf(ox * ox + oy * oy + oz * oz);
+	if (olen > 1.0e-6f)
+	{
+		float c = cosf(theta_r), s = sinf(theta_r) / olen, nlen;
+
+		out.axis[0] = a.axis[0] * c + ox * s;
+		out.axis[1] = a.axis[1] * c + oy * s;
+		out.axis[2] = a.axis[2] * c + oz * s;
+		nlen = sqrtf(out.axis[0] * out.axis[0] + out.axis[1] * out.axis[1] + out.axis[2] * out.axis[2]);
+		if (nlen > 1.0e-6f)
+		{
+			out.axis[0] /= nlen;
+			out.axis[1] /= nlen;
+			out.axis[2] /= nlen;
+		}
+	}
+	else
+	{
+		float ux = fabsf(a.axis[0]) < 0.9f ? 1.0f : 0.0f;
+		float uy = fabsf(a.axis[0]) < 0.9f ? 0.0f : 1.0f;
+		float px = a.axis[1] * 0.0f - a.axis[2] * uy;
+		float py = a.axis[2] * ux - a.axis[0] * 0.0f;
+		float pz = a.axis[0] * uy - a.axis[1] * ux;
+		float plen = sqrtf(px * px + py * py + pz * pz);
+		float c = cosf(theta_r), s = plen > 1.0e-6f ? sinf(theta_r) / plen : 0.0f;
+
+		out.axis[0] = a.axis[0] * c + px * s;
+		out.axis[1] = a.axis[1] * c + py * s;
+		out.axis[2] = a.axis[2] * c + pz * s;
+	}
+	out.theta_o = theta_o;
+	out.omni = 0;
+	return out;
+}
+
+static void lt2_bvh_bounds_add(struct lt2_bvh_bounds *b, const struct lt2_bvh_leaf *leaf)
+{
+	int k;
+
+	for (k = 0; k < 3; k++)
+	{
+		if (leaf->bmin[k] < b->bmin[k])
+			b->bmin[k] = leaf->bmin[k];
+		if (leaf->bmax[k] > b->bmax[k])
+			b->bmax[k] = leaf->bmax[k];
+	}
+	b->cone = lt2_bvh_cone_union(b->cone, b->flux, leaf->cone, leaf->flux);
+	b->flux += leaf->flux;
+	b->count++;
+}
+
+static void lt2_bvh_bounds_merge(struct lt2_bvh_bounds *dst, const struct lt2_bvh_bounds *src)
+{
+	int k;
+
+	if (!src->count)
+		return;
+	for (k = 0; k < 3; k++)
+	{
+		if (src->bmin[k] < dst->bmin[k])
+			dst->bmin[k] = src->bmin[k];
+		if (src->bmax[k] > dst->bmax[k])
+			dst->bmax[k] = src->bmax[k];
+	}
+	dst->cone = lt2_bvh_cone_union(dst->cone, dst->flux, src->cone, src->flux);
+	dst->flux += src->flux;
+	dst->count += src->count;
+}
+
+static float lt2_bvh_saoh_cost(const struct lt2_bvh_bounds *b)
+{
+	float ex, ey, ez, area, m_omega;
+
+	if (!b->count || !(b->flux > 0.0f))
+		return 0.0f;
+	ex = fmaxf(b->bmax[0] - b->bmin[0], 0.0f);
+	ey = fmaxf(b->bmax[1] - b->bmin[1], 0.0f);
+	ez = fmaxf(b->bmax[2] - b->bmin[2], 0.0f);
+	area = 2.0f * (ex * ey + ey * ez + ez * ex) + 1.0e-3f;
+	if (b->cone.omni || b->cone.theta_o >= LT2_LAMP_BVH_PI - 1.0e-4f)
+		m_omega = 4.0f * LT2_LAMP_BVH_PI;
+	else
+	{
+		float to = b->cone.theta_o;
+		float tw = fminf(to + b->cone.theta_e, LT2_LAMP_BVH_PI);
+		float sto = sinf(to), cto = cosf(to);
+
+		m_omega = 2.0f * LT2_LAMP_BVH_PI * (1.0f - cto) +
+			0.5f * LT2_LAMP_BVH_PI * (2.0f * tw * sto - cosf(to - 2.0f * tw) - 2.0f * to * sto + cto);
+		if (!(m_omega > 1.0e-4f))
+			m_omega = 1.0e-4f;
+	}
+	return b->flux * area * m_omega;
+}
+
+static void lt2_bvh_put_f(uint32_t *words, uint32_t at, float v)
+{
+	memcpy(words + at, &v, sizeof(v));
+}
+
+static uint32_t lt2_bvh_build_recursive(const struct lt2_bvh_leaf *leaves, uint32_t *order,
+	uint32_t start, uint32_t end, uint32_t *out_words, uint32_t *node_cursor)
+{
+	struct lt2_bvh_bounds whole;
+	uint32_t node_idx = (*node_cursor)++;
+	uint32_t base = LT2_LAMP_BVH_HEADER + node_idx * LT2_LAMP_BVH_NODE_WORDS;
+	uint32_t n = end - start, i;
+
+	lt2_bvh_bounds_empty(&whole);
+	for (i = start; i < end; i++)
+		lt2_bvh_bounds_add(&whole, &leaves[order[i]]);
+
+	lt2_bvh_put_f(out_words, base + 0u, whole.bmin[0]);
+	lt2_bvh_put_f(out_words, base + 1u, whole.bmin[1]);
+	lt2_bvh_put_f(out_words, base + 2u, whole.bmin[2]);
+	lt2_bvh_put_f(out_words, base + 3u, whole.flux);
+	lt2_bvh_put_f(out_words, base + 4u, whole.bmax[0]);
+	lt2_bvh_put_f(out_words, base + 5u, whole.bmax[1]);
+	lt2_bvh_put_f(out_words, base + 6u, whole.bmax[2]);
+	lt2_bvh_put_f(out_words, base + 7u, whole.cone.omni ? -1.0f : cosf(whole.cone.theta_o));
+	lt2_bvh_put_f(out_words, base + 8u, whole.cone.axis[0]);
+	lt2_bvh_put_f(out_words, base + 9u, whole.cone.axis[1]);
+	lt2_bvh_put_f(out_words, base + 10u, whole.cone.axis[2]);
+	lt2_bvh_put_f(out_words, base + 11u, whole.cone.omni ? 0.0f : sinf(whole.cone.theta_o));
+	lt2_bvh_put_f(out_words, base + 14u, whole.cone.omni ? -1.0f : cosf(whole.cone.theta_e));
+
+	if (n == 1u)
+	{
+		out_words[base + 12u] = leaves[order[start]].lamp;
+		out_words[base + 13u] = 0u;
+		out_words[base + 15u] = 1u | (whole.cone.omni ? 2u : 0u);
+		return node_idx;
+	}
+
+	{
+		float cmin[3] = { 1.0e30f, 1.0e30f, 1.0e30f };
+		float cmax[3] = { -1.0e30f, -1.0e30f, -1.0e30f };
+		float best_cost = 1.0e38f;
+		int best_axis = -1, best_split = -1, axis;
+		uint32_t mid = start + n / 2u;
+
+		for (i = start; i < end; i++)
+		{
+			const float *c = leaves[order[i]].centroid;
+			int k;
+
+			for (k = 0; k < 3; k++)
+			{
+				if (c[k] < cmin[k])
+					cmin[k] = c[k];
+				if (c[k] > cmax[k])
+					cmax[k] = c[k];
+			}
+		}
+		for (axis = 0; axis < 3; axis++)
+		{
+			float span = cmax[axis] - cmin[axis];
+			struct lt2_bvh_bounds bins[LT2_LAMP_BVH_BINS];
+			struct lt2_bvh_bounds prefix[LT2_LAMP_BVH_BINS - 1];
+			struct lt2_bvh_bounds suffix;
+			float inv_span;
+			int b;
+
+			if (!(span > 1.0e-4f))
+				continue;
+			inv_span = (float)LT2_LAMP_BVH_BINS / span;
+			for (b = 0; b < LT2_LAMP_BVH_BINS; b++)
+				lt2_bvh_bounds_empty(&bins[b]);
+			for (i = start; i < end; i++)
+			{
+				int bi = (int)((leaves[order[i]].centroid[axis] - cmin[axis]) * inv_span);
+
+				if (bi < 0)
+					bi = 0;
+				else if (bi >= LT2_LAMP_BVH_BINS)
+					bi = LT2_LAMP_BVH_BINS - 1;
+				lt2_bvh_bounds_add(&bins[bi], &leaves[order[i]]);
+			}
+			lt2_bvh_bounds_empty(&suffix);
+			for (b = 0; b < LT2_LAMP_BVH_BINS - 1; b++)
+			{
+				if (b == 0)
+					prefix[b] = bins[0];
+				else
+				{
+					prefix[b] = prefix[b - 1];
+					lt2_bvh_bounds_merge(&prefix[b], &bins[b]);
+				}
+			}
+			for (b = LT2_LAMP_BVH_BINS - 1; b >= 1; b--)
+			{
+				float cost;
+
+				lt2_bvh_bounds_merge(&suffix, &bins[b]);
+				if (!prefix[b - 1].count || !suffix.count)
+					continue;
+				cost = lt2_bvh_saoh_cost(&prefix[b - 1]) + lt2_bvh_saoh_cost(&suffix);
+				if (cost < best_cost)
+				{
+					best_cost = cost;
+					best_axis = axis;
+					best_split = b;
+				}
+			}
+		}
+		if (best_axis >= 0)
+		{
+			float span = cmax[best_axis] - cmin[best_axis];
+			float inv_span = (float)LT2_LAMP_BVH_BINS / span;
+			uint32_t lo = start, hi = end;
+
+			while (lo < hi)
+			{
+				int bi = (int)((leaves[order[lo]].centroid[best_axis] - cmin[best_axis]) * inv_span);
+
+				if (bi < 0)
+					bi = 0;
+				else if (bi >= LT2_LAMP_BVH_BINS)
+					bi = LT2_LAMP_BVH_BINS - 1;
+				if (bi < best_split)
+					lo++;
+				else
+				{
+					uint32_t tmp = order[lo];
+
+					hi--;
+					order[lo] = order[hi];
+					order[hi] = tmp;
+				}
+			}
+			if (lo > start && lo < end)
+				mid = lo;
+		}
+		{
+			uint32_t left = lt2_bvh_build_recursive(leaves, order, start, mid, out_words, node_cursor);
+			uint32_t right = lt2_bvh_build_recursive(leaves, order, mid, end, out_words, node_cursor);
+
+			out_words[base + 12u] = left;
+			out_words[base + 13u] = right;
+			out_words[base + 15u] = whole.cone.omni ? 2u : 0u;
+		}
+	}
+	return node_idx;
+}
+
+static void lt2_bake_lamp_bvh_build(void)
+{
+	const struct xgpu_vulkan_lt2_light *still_lights = NULL;
+	int still_count = xgpu_vulkan_lt2_lights_still(&still_lights);
+	uint32_t count = bake.lamp_count;
+	uint32_t max_nodes = count > 0u ? (2u * count - 1u) : 0u;
+	uint32_t need_words = LT2_LAMP_BVH_HEADER + max_nodes * LT2_LAMP_BVH_NODE_WORDS;
+	struct lt2_bvh_leaf *leaves = NULL;
+	uint32_t *order = NULL;
+	uint32_t active = 0u, k, node_cursor = 0u;
+
+	while (still_count > 0 && still_lights->axis[3] == LT2_LIGHT_SUN)
+	{
+		still_lights++;
+		still_count--;
+	}
+	if (need_words > bake.lamp_bvh_room)
+	{
+		uint32_t *grown = realloc(bake.lamp_bvh_words, (size_t)need_words * sizeof(uint32_t));
+
+		if (!grown)
+			return;
+		bake.lamp_bvh_words = grown;
+		bake.lamp_bvh_room = need_words;
+	}
+	memset(bake.lamp_bvh_words, 0, sizeof(uint32_t) * LT2_LAMP_BVH_HEADER);
+	bake.lamp_bvh_words[0] = LT2_LAMP_BVH_MAGIC;
+	bake.lamp_bvh_words[1] = count;
+	bake.lamp_bvh_words[2] = 0u;
+	bake.lamp_bvh_words[3] = 0u;
+	bake.lamp_bvh_nodes = 0u;
+	bake.lamp_bvh_used = LT2_LAMP_BVH_HEADER;
+	bake.lamp_bvh_uploaded = 0;
+
+	if (!count)
+		return;
+	leaves = malloc((size_t)count * sizeof(*leaves));
+	order = malloc((size_t)count * sizeof(*order));
+	if (!leaves || !order)
+	{
+		free(leaves);
+		free(order);
+		return;
+	}
+	for (k = 0u; k < count; k++)
+	{
+		uint32_t at = LT2_BAKE_LAMPS_AT + k * 16u;
+		uint32_t kind_word = lamp_words[at + 3u];
+		uint32_t kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+		uint32_t base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+		int is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
+		float power = lt2_bake_get(at + 15u);
+		struct lt2_bvh_leaf leaf;
+		int c;
+
+		if (!(power > 0.0f) || !isfinite(power))
+			continue;
+		memset(&leaf, 0, sizeof(leaf));
+		leaf.flux = power;
+		leaf.lamp = k;
+		if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
+		{
+			float p0[3], e1[3], e2[3], p1[3], p2[3], p3[3], lit[3], nlen;
+
+			for (c = 0; c < 3; c++)
+			{
+				p0[c] = lt2_bake_get(at + (uint32_t)c);
+				e1[c] = lt2_bake_get(at + 4u + (uint32_t)c);
+				e2[c] = lt2_bake_get(at + 8u + (uint32_t)c);
+				p1[c] = p0[c] + e1[c];
+				p2[c] = p0[c] + e2[c];
+				p3[c] = p0[c] + e1[c] + e2[c];
+				leaf.bmin[c] = fminf(p0[c], fminf(p1[c], p2[c]));
+				leaf.bmax[c] = fmaxf(p0[c], fmaxf(p1[c], p2[c]));
+				if (is_quad)
+				{
+					leaf.bmin[c] = fminf(leaf.bmin[c], p3[c]);
+					leaf.bmax[c] = fmaxf(leaf.bmax[c], p3[c]);
+				}
+			}
+			lit[0] = e1[1] * e2[2] - e1[2] * e2[1];
+			lit[1] = e1[2] * e2[0] - e1[0] * e2[2];
+			lit[2] = e1[0] * e2[1] - e1[1] * e2[0];
+			nlen = sqrtf(lit[0] * lit[0] + lit[1] * lit[1] + lit[2] * lit[2]);
+			if (nlen > 1.0e-12f)
+			{
+				leaf.cone.axis[0] = lit[0] / nlen;
+				leaf.cone.axis[1] = lit[1] / nlen;
+				leaf.cone.axis[2] = lit[2] / nlen;
+				leaf.cone.theta_o = 0.0f;
+				leaf.cone.theta_e = 0.5f * LT2_LAMP_BVH_PI;
+				leaf.cone.omni = 0;
+				if (base_kind == LT2_BAKE_LAMP_FIXTURE)
+				{
+					float lift = (float)(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT + 0.08f;
+
+					for (c = 0; c < 3; c++)
+					{
+						float back = -leaf.cone.axis[c] * lift;
+
+						if (back < 0.0f)
+							leaf.bmin[c] += back;
+						else
+							leaf.bmax[c] += back;
+					}
+					/* Fixtures emit slightly behind their lifted plane so adjacent wall/recess pixels never cull them. */
+					leaf.cone.theta_e = 0.5f * LT2_LAMP_BVH_PI + 0.25f;
+				}
+			}
+			else
+			{
+				leaf.cone.axis[2] = 1.0f;
+				leaf.cone.theta_o = LT2_LAMP_BVH_PI;
+				leaf.cone.theta_e = LT2_LAMP_BVH_PI;
+				leaf.cone.omni = 1;
+			}
+		}
+		else
+		{
+			uint32_t which = lamp_words[at + 4u];
+			const struct xgpu_vulkan_lt2_light *l;
+			int shape;
+			float rad;
+
+			if (!still_lights || which >= (uint32_t)still_count)
+				continue;
+			l = &still_lights[which];
+			shape = (int)(l->axis[3] + 0.5f);
+			rad = fmaxf(l->extent[0], 0.05f);
+			for (c = 0; c < 3; c++)
+			{
+				float pad = rad;
+
+				if (shape == LT2_LIGHT_LINE)
+					pad += fabsf(l->axis[c]) * fmaxf(l->extent[2], 0.0f);
+				else if (shape == LT2_LIGHT_PANEL)
+					pad += fmaxf(l->extent[0], l->extent[1]);
+				leaf.bmin[c] = l->position[c] - pad;
+				leaf.bmax[c] = l->position[c] + pad;
+			}
+			if (shape == LT2_LIGHT_SPOT && l->colour[3] > -0.99f)
+			{
+				float alen = sqrtf(l->axis[0] * l->axis[0] + l->axis[1] * l->axis[1] + l->axis[2] * l->axis[2]);
+				float ocos = l->colour[3] > 1.0f ? 1.0f : (l->colour[3] < -1.0f ? -1.0f : l->colour[3]);
+
+				if (alen > 1.0e-6f)
+				{
+					leaf.cone.axis[0] = l->axis[0] / alen;
+					leaf.cone.axis[1] = l->axis[1] / alen;
+					leaf.cone.axis[2] = l->axis[2] / alen;
+					leaf.cone.theta_o = 0.0f;
+					leaf.cone.theta_e = acosf(ocos);
+					leaf.cone.omni = 0;
+				}
+				else
+				{
+					leaf.cone.axis[2] = 1.0f;
+					leaf.cone.theta_o = LT2_LAMP_BVH_PI;
+					leaf.cone.theta_e = LT2_LAMP_BVH_PI;
+					leaf.cone.omni = 1;
+				}
+			}
+			else
+			{
+				leaf.cone.axis[2] = 1.0f;
+				leaf.cone.theta_o = LT2_LAMP_BVH_PI;
+				leaf.cone.theta_e = LT2_LAMP_BVH_PI;
+				leaf.cone.omni = 1;
+			}
+		}
+		for (c = 0; c < 3; c++)
+			leaf.centroid[c] = 0.5f * (leaf.bmin[c] + leaf.bmax[c]);
+		order[active] = active;
+		leaves[active] = leaf;
+		active++;
+	}
+	if (active > 0u)
+	{
+		uint32_t root = lt2_bvh_build_recursive(leaves, order, 0u, active, bake.lamp_bvh_words, &node_cursor);
+
+		bake.lamp_bvh_words[2] = node_cursor;
+		bake.lamp_bvh_words[3] = root;
+		bake.lamp_bvh_nodes = node_cursor;
+		bake.lamp_bvh_used = LT2_LAMP_BVH_HEADER + node_cursor * LT2_LAMP_BVH_NODE_WORDS;
+	}
+	free(leaves);
+	free(order);
+}
+
 /* The world grid samples local lamps and tests structure visibility. The
 sky and suns share the upload, but their presence can change from one view
 to the next without changing a single grid cell. Include the local rows
@@ -3694,10 +4236,11 @@ static void lt2_bake_grid_update(void)
 	lt2_bake_hash(key, lamp_words + LT2_BAKE_LAMPS_AT, sizeof(uint32_t) * 16u * bake.lamp_count);
 	if (count > 0)
 		lt2_bake_hash(key, lights, sizeof(*lights) * (size_t)count);
-	if (memcmp(key, bake.grid_key, sizeof(key)))
+	if (memcmp(key, bake.grid_key, sizeof(key)) || !bake.lamp_bvh_words)
 	{
 		memcpy(bake.grid_key, key, sizeof(key));
 		bake.grid_generation++;
+		lt2_bake_lamp_bvh_build();
 	}
 }
 
@@ -5371,6 +5914,31 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 		bake.lamps_uploaded = 1;
 		bake.near_wanted++;
 	}
+	if (!bake.lamp_bvh_uploaded && bake.lamp_bvh_words && bake.lamp_bvh_used >= LT2_LAMP_BVH_HEADER)
+	{
+		uint32_t bvh_bytes = bake.lamp_bvh_used * (uint32_t)sizeof(uint32_t);
+
+		if (!bake.lamp_bvh || bake.lamp_bvh_bytes < bvh_bytes)
+		{
+			uint32_t alloc_bytes = bvh_bytes < 4096u ? 4096u : (bvh_bytes + bvh_bytes / 4u);
+			struct xgpu_vulkan_buffer *bvh;
+
+			xgpu_vulkan_buffer_async_hint(1);
+			bvh = xgpu_vulkan_lt2_buffer(alloc_bytes);
+			xgpu_vulkan_buffer_async_hint(0);
+			if (bvh)
+			{
+				xgpu_vulkan_lt2_buffer_free(bake.lamp_bvh);
+				bake.lamp_bvh = bvh;
+				bake.lamp_bvh_bytes = alloc_bytes;
+			}
+		}
+		if (bake.lamp_bvh && bake.lamp_bvh_bytes >= bvh_bytes)
+		{
+			xgpu_vulkan_buffer_write(bake.lamp_bvh, 0, bake.lamp_bvh_words, bvh_bytes, 0);
+			bake.lamp_bvh_uploaded = 1;
+		}
+	}
 	if (bake.sources_only)
 	{
 		bake.present = bake.state != LT2_BAKE_NONE;
@@ -5664,6 +6232,15 @@ uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void)
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamps(void)
 {
 	return bake.present ? bake.lamps : NULL;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamp_bvh(void)
+{
+	const char *env = getenv("HALO_PT_LAMP_BVH");
+
+	if (env && !strcmp(env, "0"))
+		return NULL;
+	return (bake.present && bake.lamp_bvh && bake.lamp_bvh_uploaded) ? bake.lamp_bvh : NULL;
 }
 
 int xgpu_vulkan_lt2_bake_lattice(void)

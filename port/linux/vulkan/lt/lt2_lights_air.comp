@@ -645,18 +645,10 @@ void main()
                     {
                         still *= 0.15;
                     }
-                    else if (sun0_open_air && z > 16.0)
-                    {
-                        // Distant open sunlit canyon/sky air: 3-ray symmetric canopy probe
-                        // (zenith + 2 opposite diagonals, rotating parity by slice).
-                        vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.34;
-                        float sgn = ((slice & 1) == 0) ? 1.0 : -1.0;
-                        sky_vis += lt2_through(p, vec3(0.4731468, 0.4731468 * sgn, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.33;
-                        sky_vis += lt2_through(p, vec3(-0.4731468, -0.4731468 * sgn, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.33;
-                        still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
-                    }
                     else
                     {
+                        // Consistent symmetric 5-ray upper-hemisphere canopy probe across all slices
+                        // (no slice-parity diagonal alternation that strobed canyon cliff fog).
                         vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.24;
                         sky_vis += lt2_through(p, vec3(0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
                         sky_vis += lt2_through(p, vec3(-0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
@@ -666,8 +658,8 @@ void main()
                     }
                 }
 
-                // 2. Static emissive lamps & fixtures from the 2-level cascaded PT lamp grid
-                //    (C0 fine 32x32x16 around camera, falling back to C1 coarse 64x64x32).
+                // 2. Static emissive lamps & fixtures: prefer Conty-Kulla Light BVH (0x4C425648u),
+                //    falling back to the legacy 2-level cascaded PT lamp grid when HALO_PT_LAMP_BVH=0.
                 if ((own.air.y & 2u) != 0u)
                 {
                     const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
@@ -676,89 +668,163 @@ void main()
                     if (count > 0u && count <= 65535u)
                     {
                         vec3 p_lamp = p;
-                        uint gat = 0u;
-                        bool have_grid = false;
-                        bool grid_vose = false;
-                        uint w15 = lt2_buffers[GRID_BUF].words[15u];
-                        if ((w15 & 0x3FFFFFFFu) == count)
+                        uint k0 = 0xFFFFu, k1 = 0xFFFFu;
+                        uint m0 = 0u, m1 = 0u;
+                        if (lt2_buffers[GRID_BUF].words[0u] == 0x4C425648u &&
+                            lt2_buffers[GRID_BUF].words[1u] == count &&
+                            lt2_buffers[GRID_BUF].words[2u] > 0u)
                         {
-                            bool c0_vose = (w15 & 0x80000000u) != 0u;
-                            uint c0_slot = (w15 & 0x40000000u) != 0u ? 1u : 0u;
-                            uint stride0 = c0_vose ? 64u : 32u;
-                            uint c0_base = 16u + 64u * 64u * 32u * stride0 + c0_slot * (32u * 32u * 16u * stride0);
-                            vec3 c0_min = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[12u],
-                                lt2_buffers[GRID_BUF].words[13u], lt2_buffers[GRID_BUF].words[14u]));
-                            ivec3 c0 = ivec3(floor((p_lamp - c0_min) * (1.0 / 2.5)));
-                            if (c0.x >= 0 && c0.x < 32 && c0.y >= 0 && c0.y < 32 && c0.z >= 0 && c0.z < 16)
+                            // Deterministic 2-sample Light BVH descent (u = 0.25, 0.75) for smooth,
+                            // voxel-seam-free static lamp lighting in volumetric air froxels.
+                            for (int pick = 0; pick < 2; ++pick)
                             {
-                                uint cell0 = uint(c0.x) + uint(c0.y) * 32u + uint(c0.z) * 1024u;
-                                uint at0 = c0_base + cell0 * stride0;
-                                bool valid0 = c0_vose ?
-                                    ((lt2_buffers[GRID_BUF].words[at0] & 0xFFFFu) < count && (lt2_buffers[GRID_BUF].words[at0] >> 16u) > 0u) :
-                                    ((lt2_buffers[GRID_BUF].words[at0 + 31u] >> 16u) == 65535u);
-                                if (valid0)
+                                float u_bvh = pick == 0 ? 0.25 : 0.75;
+                                uint node = lt2_buffers[GRID_BUF].words[3u];
+                                uint found = 0xFFFFu;
+                                for (int depth = 0; depth < 40; ++depth)
                                 {
-                                    gat = at0;
-                                    have_grid = true;
-                                    grid_vose = c0_vose;
+                                    uint base = 16u + node * 16u;
+                                    uint flags = lt2_buffers[GRID_BUF].words[base + 15u];
+                                    uint left = lt2_buffers[GRID_BUF].words[base + 12u];
+                                    if ((flags & 1u) != 0u)
+                                    {
+                                        found = left;
+                                        break;
+                                    }
+                                    uint right = lt2_buffers[GRID_BUF].words[base + 13u];
+                                    float imp[2];
+                                    for (int ch = 0; ch < 2; ++ch)
+                                    {
+                                        uint cn = ch == 0 ? left : right;
+                                        uint cb = 16u + cn * 16u;
+                                        vec4 cw0 = uintBitsToFloat(uvec4(
+                                            lt2_buffers[GRID_BUF].words[cb + 0u],
+                                            lt2_buffers[GRID_BUF].words[cb + 1u],
+                                            lt2_buffers[GRID_BUF].words[cb + 2u],
+                                            lt2_buffers[GRID_BUF].words[cb + 3u]));
+                                        vec4 cw1 = uintBitsToFloat(uvec4(
+                                            lt2_buffers[GRID_BUF].words[cb + 4u],
+                                            lt2_buffers[GRID_BUF].words[cb + 5u],
+                                            lt2_buffers[GRID_BUF].words[cb + 6u],
+                                            lt2_buffers[GRID_BUF].words[cb + 7u]));
+                                        vec3 ctr = 0.5 * (cw0.xyz + cw1.xyz);
+                                        float rad = length(0.5 * (cw1.xyz - cw0.xyz));
+                                        float dmin = max(length(ctr - p_lamp) - rad, 0.0);
+                                        imp[ch] = max(cw0.w, 0.0) / max(dmin * dmin, 0.25);
+                                    }
+                                    float tot = imp[0] + imp[1];
+                                    float pl = tot > 0.0 ? (imp[0] / tot) : 0.5;
+                                    if (u_bvh < pl)
+                                    {
+                                        u_bvh = clamp(u_bvh / max(pl, 1.0e-30), 0.0, 0.99999994);
+                                        node = left;
+                                    }
+                                    else
+                                    {
+                                        float pr = 1.0 - pl;
+                                        u_bvh = clamp((u_bvh - pl) / max(pr, 1.0e-30), 0.0, 0.99999994);
+                                        node = right;
+                                    }
+                                }
+                                if (found < count)
+                                {
+                                    if (pick == 0)
+                                    {
+                                        k0 = found;
+                                        m0 = 1u;
+                                    }
+                                    else if (found != k0)
+                                    {
+                                        k1 = found;
+                                        m1 = 1u;
+                                    }
                                 }
                             }
                         }
-                        uint w3 = lt2_buffers[GRID_BUF].words[3u];
-                        if (!have_grid && (w3 & 0x7FFFFFFFu) == count)
+                        else
                         {
-                            bool c1_vose = (w3 & 0x80000000u) != 0u;
-                            uint stride1 = c1_vose ? 64u : 32u;
-                            vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u],
-                                lt2_buffers[GRID_BUF].words[1u], lt2_buffers[GRID_BUF].words[2u]));
-                            vec3 inv_cell = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[4u],
-                                lt2_buffers[GRID_BUF].words[5u], lt2_buffers[GRID_BUF].words[6u]));
-                            ivec3 gc = ivec3(floor((p_lamp - gmin) * inv_cell));
-                            if (gc.x >= 0 && gc.x < 64 && gc.y >= 0 && gc.y < 64 && gc.z >= 0 && gc.z < 32)
+                            uint gat = 0u;
+                            bool have_grid = false;
+                            bool grid_vose = false;
+                            uint w15 = lt2_buffers[GRID_BUF].words[15u];
+                            if ((w15 & 0x3FFFFFFFu) == count)
                             {
-                                uint gcell = uint(gc.x) + uint(gc.y) * 64u + uint(gc.z) * 4096u;
-                                uint at1 = 16u + gcell * stride1;
-                                bool valid1 = c1_vose ?
-                                    ((lt2_buffers[GRID_BUF].words[at1] & 0xFFFFu) < count && (lt2_buffers[GRID_BUF].words[at1] >> 16u) > 0u) :
-                                    ((lt2_buffers[GRID_BUF].words[at1 + 31u] >> 16u) == 65535u);
-                                if (valid1)
+                                bool c0_vose = (w15 & 0x80000000u) != 0u;
+                                uint c0_slot = (w15 & 0x40000000u) != 0u ? 1u : 0u;
+                                uint stride0 = c0_vose ? 64u : 32u;
+                                uint c0_base = 16u + 64u * 64u * 32u * stride0 + c0_slot * (32u * 32u * 16u * stride0);
+                                vec3 c0_min = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[12u],
+                                    lt2_buffers[GRID_BUF].words[13u], lt2_buffers[GRID_BUF].words[14u]));
+                                ivec3 c0 = ivec3(floor((p_lamp - c0_min) * (1.0 / 2.5)));
+                                if (c0.x >= 0 && c0.x < 32 && c0.y >= 0 && c0.y < 32 && c0.z >= 0 && c0.z < 16)
                                 {
-                                    gat = at1;
-                                    have_grid = true;
-                                    grid_vose = c1_vose;
+                                    uint cell0 = uint(c0.x) + uint(c0.y) * 32u + uint(c0.z) * 1024u;
+                                    uint at0 = c0_base + cell0 * stride0;
+                                    bool valid0 = c0_vose ?
+                                        ((lt2_buffers[GRID_BUF].words[at0] & 0xFFFFu) < count && (lt2_buffers[GRID_BUF].words[at0] >> 16u) > 0u) :
+                                        ((lt2_buffers[GRID_BUF].words[at0 + 31u] >> 16u) == 65535u);
+                                    if (valid0)
+                                    {
+                                        gat = at0;
+                                        have_grid = true;
+                                        grid_vose = c0_vose;
+                                    }
+                                }
+                            }
+                            uint w3 = lt2_buffers[GRID_BUF].words[3u];
+                            if (!have_grid && (w3 & 0x7FFFFFFFu) == count)
+                            {
+                                bool c1_vose = (w3 & 0x80000000u) != 0u;
+                                uint stride1 = c1_vose ? 64u : 32u;
+                                vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u],
+                                    lt2_buffers[GRID_BUF].words[1u], lt2_buffers[GRID_BUF].words[2u]));
+                                vec3 inv_cell = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[4u],
+                                    lt2_buffers[GRID_BUF].words[5u], lt2_buffers[GRID_BUF].words[6u]));
+                                ivec3 gc = ivec3(floor((p_lamp - gmin) * inv_cell));
+                                if (gc.x >= 0 && gc.x < 64 && gc.y >= 0 && gc.y < 64 && gc.z >= 0 && gc.z < 32)
+                                {
+                                    uint gcell = uint(gc.x) + uint(gc.y) * 64u + uint(gc.z) * 4096u;
+                                    uint at1 = 16u + gcell * stride1;
+                                    bool valid1 = c1_vose ?
+                                        ((lt2_buffers[GRID_BUF].words[at1] & 0xFFFFu) < count && (lt2_buffers[GRID_BUF].words[at1] >> 16u) > 0u) :
+                                        ((lt2_buffers[GRID_BUF].words[at1 + 31u] >> 16u) == 65535u);
+                                    if (valid1)
+                                    {
+                                        gat = at1;
+                                        have_grid = true;
+                                        grid_vose = c1_vose;
+                                    }
+                                }
+                            }
+                            if (have_grid)
+                            {
+                                uint below = 0u;
+                                for (uint li = 0u; li < 32u; ++li)
+                                {
+                                    uint word = lt2_buffers[GRID_BUF].words[gat + li];
+                                    uint upto = word >> 16u;
+                                    uint k = word & 0xFFFFu;
+                                    uint dm = grid_vose ? upto : (upto > below ? (upto - below) : 0u);
+                                    below = upto;
+                                    if (k >= count || dm == 0u)
+                                        break;
+                                    if (dm > m0)
+                                    {
+                                        k1 = k0;
+                                        m1 = m0;
+                                        k0 = k;
+                                        m0 = dm;
+                                    }
+                                    else if (dm > m1)
+                                    {
+                                        k1 = k;
+                                        m1 = dm;
+                                    }
                                 }
                             }
                         }
-                        if (have_grid)
+                        if (m0 > 0u || m1 > 0u)
                         {
-                            // Scan the cell's 32-entry list once to select the top-2 brightest
-                            // lamps by visibility-weighted PMF/CDF mass, then evaluate them
-                            // deterministically at weight 1.0 (shadowing the strongest near froxels).
-                            uint k0 = 0xFFFFu, k1 = 0xFFFFu;
-                            uint m0 = 0u, m1 = 0u;
-                            uint below = 0u;
-                            for (uint li = 0u; li < 32u; ++li)
-                            {
-                                uint word = lt2_buffers[GRID_BUF].words[gat + li];
-                                uint upto = word >> 16u;
-                                uint k = word & 0xFFFFu;
-                                uint dm = grid_vose ? upto : (upto > below ? (upto - below) : 0u);
-                                below = upto;
-                                if (k >= count || dm == 0u)
-                                    break;
-                                if (dm > m0)
-                                {
-                                    k1 = k0;
-                                    m1 = m0;
-                                    k0 = k;
-                                    m0 = dm;
-                                }
-                                else if (dm > m1)
-                                {
-                                    k1 = k;
-                                    m1 = dm;
-                                }
-                            }
                             float local_lum = lt2_luminance(e0_still + still);
                             float min_power = max(0.001, 0.005 * local_lum);
                             int shadowed = 0;
