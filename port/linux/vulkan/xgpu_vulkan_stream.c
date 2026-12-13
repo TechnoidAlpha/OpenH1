@@ -821,6 +821,8 @@ static struct
 	uint32_t copied_written;
 	int said;
 } refraction;
+static struct xgpu_vulkan_image *refraction_screen_copy_rect(struct xgpu_vulkan_image *src,
+	const struct xgpu_vulkan_image_description *size, const int32_t rectangle[4]);
 static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES]);
 
 /* The visible sky, the scene's sky light, with the light pass (lt/sky.frag,
@@ -4559,6 +4561,9 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		preparation_end(0, traced);
 		return 1;
 	}
+	if (!stream.preparing && !prepass.drawing && refraction_drawn(entry) &&
+		xgpu_vulkan_pt_on() && xgpu_vulkan_lt2_water_under_on())
+		return 1;
 	if (!draw.pipeline)
 		return 1;
 	if (!prepass.active && !prepass.drawing && !sky.capturing && !decal.drawing && !glass.drawing &&
@@ -5957,9 +5962,12 @@ static void glass_trace(const struct draw_input *input)
 				}
 				else if (screen && water_under)
 				{
+					struct xgpu_vulkan_image *refract_src = NULL;
+
 					if (!can_in_place)
 						xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
-					light = xgpu_vulkan_lt2_reflect_water_pt(glass.layer, rectangle, screen);
+					refract_src = refraction_screen_copy_rect(screen, size, rectangle);
+					light = xgpu_vulkan_lt2_reflect_water_pt(glass.layer, rectangle, screen, refract_src);
 					if (light && !can_in_place)
 						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
 					refraction.copied_from = NULL;
@@ -6877,6 +6885,35 @@ now, copied (in the stream's order, before the draw: the screen the pass
 reads is the one it is drawn over). 0 where they cannot be: an error that
 fails the run (xgpu_vulkan_fail), the pass not drawn (the screen as it
 was, unbent), never another draw's screen */
+static struct xgpu_vulkan_image *refraction_screen_copy_rect(struct xgpu_vulkan_image *src,
+	const struct xgpu_vulkan_image_description *size, const int32_t rectangle[4])
+{
+	if (!src || !size || !rectangle || rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+		return NULL;
+	if (!refraction.screen || xgpu_vulkan_image_description(refraction.screen)->width != size->width ||
+		xgpu_vulkan_image_description(refraction.screen)->height != size->height ||
+		xgpu_vulkan_image_description(refraction.screen)->format != size->format)
+	{
+		struct xgpu_vulkan_image_description description;
+
+		xgpu_vulkan_image_destroy(refraction.screen);
+		refraction.copied_from = NULL;
+		memset(&description, 0, sizeof(description));
+		description.type = XGPU_VULKAN_IMAGE_2D;
+		description.format = size->format;
+		description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED;
+		description.width = size->width;
+		description.height = size->height;
+		description.depth_or_layers = 1;
+		description.levels = 1;
+		refraction.screen = xgpu_vulkan_image_create(&description);
+		if (!refraction.screen)
+			return NULL;
+	}
+	xgpu_vulkan_image_copy_rectangle(src, 0, refraction.screen, rectangle);
+	return refraction.screen;
+}
+
 static int refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
 {
 	struct stream_target *color_target = target_get(stream.color), *depth = target_get(stream.depth);

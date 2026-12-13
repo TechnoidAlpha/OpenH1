@@ -894,12 +894,23 @@ static uint32_t lt2_reflect_water_block(struct xgpu_vulkan_image *layer)
 	return block;
 }
 
+static const char *lt2_reflect_water_kernel(uint32_t block, char buf[48])
+{
+	uint32_t spec = (block == 2u ? 1u : 0u) |
+		(reflect.water_wake_count > 0u ? 2u : 0u) |
+		(xgpu_vulkan_lt2_weather_kind() == 1 ? 4u : 0u);
+
+	snprintf(buf, 48, "lt2_reflect_water.comp@%x", spec);
+	return buf;
+}
+
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4])
 {
 	uint32_t block = lt2_reflect_water_block(layer);
 	struct xgpu_vulkan_image *light;
+	char water_key[48];
 	int wakes_bound = 0;
 
 	if (xgpu_vulkan_lt2_reflect_glass_ready())
@@ -908,7 +919,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_REFLECT, reflect.water_wakes);
 		wakes_bound = 1;
 	}
-	light = lt2_reflect_layer(layer, rectangle, "lt2_reflect_water.comp", block, 0, 0, NULL, 0);
+	light = lt2_reflect_layer(layer, rectangle, lt2_reflect_water_kernel(block, water_key), block, 0, 0, NULL, 0);
 	if (wakes_bound)
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_REFLECT, reflect.list);
 	if (light && !reflect.said_water)
@@ -934,7 +945,7 @@ int xgpu_vulkan_lt2_water_under_on(void)
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_image *layer,
-	const int32_t rectangle[4], struct xgpu_vulkan_image *screen)
+	const int32_t rectangle[4], struct xgpu_vulkan_image *screen, struct xgpu_vulkan_image *refract_src)
 {
 	if (layer && rectangle && screen && xgpu_vulkan_image_storage(screen) &&
 		xgpu_vulkan_lt2_reflect_glass_ready() && xgpu_vulkan_lt2_water_under_on() &&
@@ -945,6 +956,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 		int32_t own[8];
 		int written = LT2_REFLECT_GLASS_RATIO, ok;
 		struct xgpu_vulkan_image *light = NULL;
+		char water_key[48];
 
 		/* Ensure glass_light BEFORE opening the LT2 section so both lt2_pt_water_under.comp
 		 * and lt2_reflect_water.comp share ONE section with only a narrow compute barrier. */
@@ -964,17 +976,19 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 		xgpu_vulkan_pass_owner("LT2");
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, reflect.glass_light);
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_TRACED, refract_src);
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, screen);
 		ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_pt_water_under.comp", groups, own, sizeof(own),
 			&written, 1);
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_TRACED, NULL);
 		if (ok && !reflect.said_water_under)
 		{
 			reflect.said_water_under = 1;
-			host_logf(HOST_LOG_INFO, "vulkan: lt2: physical underwater Beer-Lambert absorption & RT-shadowed caustics active");
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: physical underwater Beer-Lambert absorption, Snell refraction & RT-shadowed caustics active");
 		}
 		/* Keep section open across the narrow compute-to-compute barrier into lt2_reflect_water.comp;
 		 * lt2_reflect_layer closes the section and clears the three image slots on exit. */
-		light = lt2_reflect_layer(layer, rectangle, "lt2_reflect_water.comp", block, 0, 0, screen, 0);
+		light = lt2_reflect_layer(layer, rectangle, lt2_reflect_water_kernel(block, water_key), block, 0, 0, screen, 0);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_REFLECT, reflect.list);
 		if (light && !reflect.said_water)
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: the water's reflection traced, a ray a %ux%u block", block, block);

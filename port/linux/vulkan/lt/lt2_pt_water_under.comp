@@ -7,6 +7,8 @@
 // preserving screen.a (the water's reflection Fresnel mask) untouched.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 #ifdef LT_RQ_PROCEED_FIRST
 #extension GL_EXT_control_flow_attributes : require
 #define LT2_ROLLED
@@ -24,7 +26,9 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 #define LT2_WATER_LAYER        (LT2_IMAGE_OWN_REFLECT + 1)
+#define LT2_WATER_REFRACT_SRC  (LT2_IMAGE_OWN_REFLECT + 4)
 #define LT2_WATER_UNDER_SCREEN (LT2_IMAGE_OWN_REFLECT + 6)
+shared uint s_wg_water[4];
 #ifndef LT2_REFLECT_PT_SHARC
 #define LT2_REFLECT_PT_SHARC   32u
 #endif
@@ -157,7 +161,7 @@ vec3 water_caustics_rgb(vec2 p_wu, float depth_wu, float t)
 }
 
 void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
-    vec2 jitter_ndc, ivec2 screen_size, ivec2 inputs_size)
+    vec2 jitter_ndc, ivec2 screen_size, ivec2 inputs_size, bool wg_near_water, bool have_refract_src)
 {
     vec2 jitter_px = 0.5 * jitter_ndc * vec2(inputs_size);
     vec2 inputs_f = (vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px;
@@ -166,6 +170,8 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
 
     if (water_words.x == 0u && water_words.y == 0u && water_words.z == 0u)
     {
+        if (!wg_near_water)
+            return;
         // Physical wet shoreline band: darkened low-roughness wet sand/stone right above
         // actual water pixels, reflecting the captured sky (Halo ring + clouds) & sunlight.
         // Zero RT rays; only activates within ~1.2 m vertically and ~2.6 wu horizontally of
@@ -526,7 +532,70 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     // angles so beaches stay crystal clear while deeper water transitions smoothly to rich teal.
     float optical_depth = deep_open ? 10.0 : min(mix(vert_depth, travel_dist, 0.72), 10.0);
 
+    // Reconstruct rippled water normal once from water_words.w so both Snell underwater screen
+    // refraction and Snell sunlight caustic refraction share the exact same ripple geometry.
+    vec3 n_water_base = vec3(0.0, 0.0, 1.0);
+    {
+        vec3 refl_dir_w = lt2_unfold(unpackSnorm2x16(water_words.w));
+        vec3 n_water_raw = refl_dir_w - view_dir;
+        if (dot(n_water_raw, n_water_raw) > 1.0e-4)
+        {
+            vec3 n_cand = normalize(n_water_raw);
+            if (n_cand.z > 0.15)
+                n_water_base = n_cand;
+        }
+    }
+
+    // Physical Snell's-law underwater refraction (replaces Halo's 13-step 4K raster depth-march
+    // pass + 4K depth copy): runs ONLY on shallow visible submerged water blocks using the
+    // already-present LT2_IMAGE_FULL_INPUTS depth buffer and read-only rectangle screen copy.
+    vec2 refract_off = vec2(0.0);
+    bool use_refract = false;
+    if (have_refract_src && !deep_open && submerge_w > 0.01 && optical_depth < 8.0 && t_water < 80.0 && travel_dist > 0.01)
+    {
+        vec3 n_snell = n_water_base;
+        if (dot(-view_dir, n_snell) < 0.08)
+            n_snell = normalize(mix(n_snell, vec3(0.0, 0.0, 1.0), 0.75));
+        vec3 refr_v = refract(view_dir, n_snell, 0.75);
+        if (dot(refr_v, refr_v) > 0.25)
+        {
+            vec3 p_refr = p_water + refr_v * min(travel_dist, 6.0);
+            float r_along;
+            vec2 r_ndc = camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+                p_refr - eye, 1.0, r_along);
+            if (r_along > 0.05)
+            {
+                vec2 vp_low_r = vec2(own.rectangle.xy);
+                vec2 vp_size_r = max(vec2(own.rectangle.zw - own.rectangle.xy), vec2(1.0));
+                vec2 bent_px = vp_low_r + (r_ndc - jitter_ndc + 1.0) * 0.5 * vp_size_r;
+                vec2 delta_px = bent_px - (vec2(pixel) + 0.5);
+                float max_px = float(max(int(own.rectangle.z - own.rectangle.x) / 960, 1) * 28);
+                float dlen = length(delta_px);
+                if (dlen > max_px)
+                    delta_px *= max_px / dlen;
+                vec2 check_px = clamp(vec2(pixel) + 0.5 + delta_px,
+                    vec2(own.rectangle.xy) + 0.5, vec2(own.rectangle.zw) - 0.5);
+                vec2 check_in = check_px * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px;
+                ivec2 check_at = clamp(ivec2(floor(check_in)), ivec2(0), inputs_size - 1);
+                uvec4 cw = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], check_at, 0);
+                if ((cw.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(cw.w) &&
+                    uintBitsToFloat(cw.z) >= t_water - 0.04)
+                {
+                    float refr_fade = submerge_w * (1.0 - smoothstep(4.5, 8.0, optical_depth));
+                    refract_off = delta_px * refr_fade;
+                    use_refract = dot(refract_off, refract_off) > 0.04;
+                }
+            }
+        }
+    }
+
     vec4 screen = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], pixel, 0);
+    if (use_refract)
+    {
+        vec2 ruv = clamp(vec2(pixel) + 0.5 + refract_off,
+            vec2(own.rectangle.xy) + 0.5, vec2(own.rectangle.zw) - 0.5) / vec2(max(screen_size, ivec2(1)));
+        screen.rgb = textureLod(sampler2D(lt2_float[LT2_WATER_REFRACT_SRC], lt2_linear), ruv, 0.0).rgb;
+    }
     if (any(isnan(screen.rgb)) || any(isinf(screen.rgb)))
         return;
 
@@ -651,16 +720,8 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
         }
     }
 
-    // Construct rippled + wake-perturbed water surface normal for Snell refraction of sunlight.
-    vec3 n_water = vec3(0.0, 0.0, 1.0);
-    vec3 refl_dir_w = lt2_unfold(unpackSnorm2x16(water_words.w));
-    vec3 n_water_raw = refl_dir_w - view_dir;
-    if (dot(n_water_raw, n_water_raw) > 1.0e-4)
-    {
-        vec3 n_cand = normalize(n_water_raw);
-        if (n_cand.z > 0.15)
-            n_water = n_cand;
-    }
+    // Combine rippled water normal with wake + swell perturbation for Snell sunlight caustics.
+    vec3 n_water = n_water_base;
     float swell_t = pass.time.x * 2.1;
     vec2 swell_grad = vec2(
         cos(p_water.x * 3.4 + p_water.y * 1.7 + swell_t) * 0.055 +
@@ -869,6 +930,12 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
         {
             ivec2 spx = ivec2(sx, sy);
             vec4 scr_w = (spx == pixel) ? screen : texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], spx, 0);
+            if (use_refract && spx != pixel)
+            {
+                vec2 ruv = clamp(vec2(spx) + 0.5 + refract_off,
+                    vec2(own.rectangle.xy) + 0.5, vec2(own.rectangle.zw) - 0.5) / vec2(max(screen_size, ivec2(1)));
+                scr_w.rgb = textureLod(sampler2D(lt2_float[LT2_WATER_REFRACT_SRC], lt2_linear), ruv, 0.0).rgb;
+            }
             if (any(isnan(scr_w.rgb)) || any(isinf(scr_w.rgb)))
                 continue;
             vec3 px_behind;
@@ -910,41 +977,101 @@ void main()
 {
     int side = clamp(own.flags.w, 1, 2);
     ivec2 first = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * side;
-    if (any(greaterThanEqual(first, own.rectangle.zw)))
-        return;
+    bool in_bounds = all(lessThan(first, own.rectangle.zw));
     ivec2 last = min(first + side, own.rectangle.zw);
     vec2 jitter_ndc = intBitsToFloat(own.flags.yz);
     ivec2 screen_size = textureSize(lt2_float[LT2_WATER_UNDER_SCREEN], 0);
     ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+    bool have_refract_src = textureSize(lt2_float[LT2_WATER_REFRACT_SRC], 0) == screen_size;
 
-    if (side <= 1)
-    {
-        uvec4 ww = texelFetch(lt2_uint[LT2_WATER_LAYER], first, 0);
-        water_under_apply(first, last, first, ww, jitter_ndc, screen_size, inputs_size);
-        return;
-    }
-
+    // Workgroup-wide coarse water-proximity check (2 coalesced taps per thread across an 8x8 grid
+    // spanning the tile + +/-18*sc wet-shore radius) so dry sky/cliff/upper-beach tiles skip the
+    // 20-tap scattered wet-shore search completely (10x fewer texture fetches on dry tiles).
     int water_cnt = 0;
     int px_cnt = 0;
     uvec4 w0 = uvec4(0u);
-    for (int y = first.y; y < last.y; ++y)
+    if (in_bounds)
     {
-        for (int x = first.x; x < last.x; ++x)
+        if (side <= 1)
         {
-            uvec4 ww = texelFetch(lt2_uint[LT2_WATER_LAYER], ivec2(x, y), 0);
-            if (px_cnt == 0)
-                w0 = ww;
-            if (ww.x != 0u || ww.y != 0u || ww.z != 0u)
-                water_cnt++;
-            px_cnt++;
+            w0 = texelFetch(lt2_uint[LT2_WATER_LAYER], first, 0);
+            px_cnt = 1;
+            water_cnt = (w0.x != 0u || w0.y != 0u || w0.z != 0u) ? 1 : 0;
+        }
+        else
+        {
+            for (int y = first.y; y < last.y; ++y)
+            {
+                for (int x = first.x; x < last.x; ++x)
+                {
+                    uvec4 ww = texelFetch(lt2_uint[LT2_WATER_LAYER], ivec2(x, y), 0);
+                    if (px_cnt == 0)
+                        w0 = ww;
+                    if (ww.x != 0u || ww.y != 0u || ww.z != 0u)
+                        water_cnt++;
+                    px_cnt++;
+                }
+            }
         }
     }
+
+    bool local_near = (water_cnt > 0);
+    if (!local_near)
+    {
+        int sc = max(int(own.rectangle.z - own.rectangle.x) / 960, 1);
+        int rad = 18 * sc;
+        ivec2 wg_orig = own.rectangle.xy + ivec2(gl_WorkGroupID.xy) * (8 * side);
+        ivec2 r_min = own.rectangle.xy;
+        ivec2 r_max = own.rectangle.zw - ivec2(1);
+        ivec2 span = ivec2(8 * side + 2 * rad);
+        ivec2 g_xy = ivec2(gl_LocalInvocationID.xy);
+        ivec2 p_out = clamp(wg_orig - ivec2(rad) + (g_xy * span + ivec2(span >> 4)) / 7, r_min, r_max);
+        uvec4 ow = texelFetch(lt2_uint[LT2_WATER_LAYER], p_out, 0);
+        if (ow.x != 0u || ow.y != 0u || ow.z != 0u)
+            local_near = true;
+        else
+        {
+            ivec2 span_in = ivec2(8 * side + rad);
+            ivec2 p_in = clamp(wg_orig - ivec2(rad >> 1) + (g_xy * span_in) / 7, r_min, r_max);
+            uvec4 iw = texelFetch(lt2_uint[LT2_WATER_LAYER], p_in, 0);
+            if (iw.x != 0u || iw.y != 0u || iw.z != 0u)
+                local_near = true;
+        }
+    }
+    bool wg_near_water = true;
+#if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_vote)
+    {
+        bool sg_near = subgroupAny(local_near);
+        if (gl_SubgroupSize >= 64u)
+            wg_near_water = sg_near;
+        else
+        {
+            if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < 4u)
+                s_wg_water[gl_SubgroupID] = sg_near ? 1u : 0u;
+            barrier();
+            uint wg_any = s_wg_water[0];
+            if (gl_NumSubgroups > 1u) wg_any |= s_wg_water[1];
+            if (gl_NumSubgroups > 2u) wg_any |= s_wg_water[2];
+            if (gl_NumSubgroups > 3u) wg_any |= s_wg_water[3];
+            wg_near_water = (wg_any != 0u);
+        }
+    }
+#endif
+    if (!in_bounds)
+        return;
+
+    if (side <= 1)
+    {
+        water_under_apply(first, last, first, w0, jitter_ndc, screen_size, inputs_size, wg_near_water, have_refract_src);
+        return;
+    }
+
     if (water_cnt == 0 || water_cnt == px_cnt)
     {
         // Uniform dry or uniform water 2x2 block: run 20-tap wet-shore search, 1080p seabed depth,
-        // RT sun caustic visibility, and Voronoi caustics ONCE per 2x2 block while compositing
-        // per-pixel at full 4K screen resolution.
-        water_under_apply(first, last, first, w0, jitter_ndc, screen_size, inputs_size);
+        // Snell underwater refraction, RT sun caustic visibility, and Voronoi caustics ONCE per
+        // 2x2 block while compositing per-pixel at full 4K screen resolution.
+        water_under_apply(first, last, first, w0, jitter_ndc, screen_size, inputs_size, wg_near_water, have_refract_src);
     }
     else
     {
@@ -955,7 +1082,7 @@ void main()
             {
                 ivec2 px = ivec2(x, y);
                 uvec4 ww = texelFetch(lt2_uint[LT2_WATER_LAYER], px, 0);
-                water_under_apply(px, px + ivec2(1), px, ww, jitter_ndc, screen_size, inputs_size);
+                water_under_apply(px, px + ivec2(1), px, ww, jitter_ndc, screen_size, inputs_size, wg_near_water, have_refract_src);
             }
         }
     }
