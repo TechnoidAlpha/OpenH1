@@ -417,7 +417,7 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 		}
 		else
 		{
-			xgpu_vulkan_buffer_write(volume.beams, 0, beams, (uint32_t)beam_count * (uint32_t)sizeof(beams[0]), 1);
+			xgpu_vulkan_lt2_buffer_write(frame, volume.beams, 0, beams, (uint32_t)beam_count * (uint32_t)sizeof(beams[0]));
 			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_FRAME, volume.beams);
 		}
 	}
@@ -453,6 +453,18 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	groups[1] = (uint32_t)(ry1 - ry0 + 7) / 8;
 	groups[2] = 1;
 	return xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_sun.comp", groups, own, sizeof(*own), written, 1);
+}
+
+void xgpu_vulkan_lt2_volume_prebind(struct xgpu_vulkan_lt2_frame *frame)
+{
+	if (!frame)
+		return;
+	if (volume.grid)
+		xgpu_vulkan_lt2_set_image(frame, VOLUME_GRID, volume.grid);
+	if (volume.edges)
+		xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
+	if (volume.sun)
+		xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
 }
 
 int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)

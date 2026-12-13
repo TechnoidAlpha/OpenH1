@@ -230,7 +230,7 @@ static struct
 	VkStridedDeviceAddressRegionKHR ser_rgen_sbt, ser_miss_sbt, ser_hit_sbt;
 	uint8_t *ser_hit_mapped;
 	uint8_t ser_bsp_handle[64], ser_model_handle[64];
-	uint32_t ser_handle_size, ser_hit_stride, ser_bsp_mesh;
+	uint32_t ser_handle_size, ser_hit_stride, ser_hit_offset, ser_bsp_mesh;
 	int ser_tried, ser_ready;
 #endif
 } lt2 = {
@@ -2647,7 +2647,8 @@ static int lt2_ser_ensure(void)
 	hit_stride = ((handle_size + 4u) + handle_align - 1u) & ~(handle_align - 1u);
 	hit_size = SER_HIT_MESHES * hit_stride;
 	sbt_total = rgen_size + miss_size + hit_size;
-	if (!xgpu_vulkan_device_addr_buffer_create(sbt_total, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, 1,
+	if (!xgpu_vulkan_device_addr_buffer_create(sbt_total,
+		VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1,
 		&lt2.ser_sbt_buf, &lt2.ser_sbt_mem, &lt2.ser_sbt_addr, &sbt_mapped) || !sbt_mapped)
 	{
 		if (lt2.vkDestroyPipeline)
@@ -2666,6 +2667,7 @@ static int lt2_ser_ensure(void)
 	lt2.ser_hit_mapped = (uint8_t *)sbt_mapped + rgen_size + miss_size;
 	lt2.ser_handle_size = handle_size;
 	lt2.ser_hit_stride = hit_stride;
+	lt2.ser_hit_offset = rgen_size + miss_size;
 	lt2.ser_bsp_mesh = UINT32_MAX;
 	for (m = 0; m < SER_HIT_MESHES; m++)
 	{
@@ -2731,25 +2733,42 @@ static int lt2_dispatch_ser_bounce(struct xgpu_vulkan_lt2_frame *frame, int coun
 	sets[1] = xgpu_vulkan_rt_hit_set();
 	if (!sets[0] || !sets[1])
 		return 0;
-	/* Keep the Hit SBT's single BSP mesh entry pointed at BSP HitGroup (Group 2). */
-	bsp_mesh = (frame->common && xgpu_vulkan_lt2_bake_lattice())
-		? (frame->common->lane[LT2_LANE_STILL][2] & (SER_HIT_MESHES - 1u)) : UINT32_MAX;
-	if (bsp_mesh < SER_HIT_MESHES && bsp_mesh != lt2.ser_bsp_mesh && lt2.ser_hit_mapped)
-	{
-		if (lt2.ser_bsp_mesh < SER_HIT_MESHES)
-		{
-			xgpu_vulkan_wait(xgpu_vulkan_serial());
-			memcpy(lt2.ser_hit_mapped + lt2.ser_bsp_mesh * lt2.ser_hit_stride,
-				lt2.ser_model_handle, lt2.ser_handle_size);
-		}
-		memcpy(lt2.ser_hit_mapped + bsp_mesh * lt2.ser_hit_stride,
-			lt2.ser_bsp_handle, lt2.ser_handle_size);
-		lt2.ser_bsp_mesh = bsp_mesh;
-	}
 	commands = lt2_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
 		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
 		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0u);
 	lt2.section_kernel = "lt2_pt_ser_bounce.rgen";
+	/* Keep the Hit SBT's single BSP mesh entry pointed at BSP HitGroup (Group 2)
+	 * in-stream via staging copy (zero synchronous xgpu_vulkan_wait stall on BSP switch). */
+	bsp_mesh = (frame->common && xgpu_vulkan_lt2_bake_lattice())
+		? (frame->common->lane[LT2_LANE_STILL][2] & (SER_HIT_MESHES - 1u)) : UINT32_MAX;
+	if (bsp_mesh < SER_HIT_MESHES && bsp_mesh != lt2.ser_bsp_mesh && lt2.ser_sbt_buf)
+	{
+		struct xgpu_vulkan_range sbt_stage;
+		uint32_t copies_n = (lt2.ser_bsp_mesh < SER_HIT_MESHES) ? 2u : 1u;
+		uint8_t *dst_stage = xgpu_vulkan_upload(copies_n * lt2.ser_handle_size, 16u, &sbt_stage);
+
+		if (dst_stage)
+		{
+			VkBufferCopy sbt_copies[2];
+			uint32_t ci = 0;
+
+			if (lt2.ser_bsp_mesh < SER_HIT_MESHES)
+			{
+				memcpy(dst_stage, lt2.ser_model_handle, lt2.ser_handle_size);
+				sbt_copies[ci].srcOffset = sbt_stage.offset;
+				sbt_copies[ci].dstOffset = lt2.ser_hit_offset + lt2.ser_bsp_mesh * lt2.ser_hit_stride;
+				sbt_copies[ci].size = lt2.ser_handle_size;
+				ci++;
+			}
+			memcpy(dst_stage + ci * lt2.ser_handle_size, lt2.ser_bsp_handle, lt2.ser_handle_size);
+			sbt_copies[ci].srcOffset = sbt_stage.offset + ci * lt2.ser_handle_size;
+			sbt_copies[ci].dstOffset = lt2.ser_hit_offset + bsp_mesh * lt2.ser_hit_stride;
+			sbt_copies[ci].size = lt2.ser_handle_size;
+			ci++;
+			lt2.vkCmdCopyBuffer(commands, sbt_stage.buffer, lt2.ser_sbt_buf, ci, sbt_copies);
+			lt2.ser_bsp_mesh = bsp_mesh;
+		}
+	}
 	xgpu_vulkan_lt2_effects_used(frame->effects);
 	copy.srcOffset = 12;
 	copy.dstOffset = 0;
@@ -2758,8 +2777,9 @@ static int lt2_dispatch_ser_bounce(struct xgpu_vulkan_lt2_frame *frame, int coun
 	memset(&mb, 0, sizeof(mb));
 	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-	lt2.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+	mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+	lt2.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
 		0, 1, &mb, 0, NULL, 0, NULL);
 	dynamic = (uint32_t)internal->uniforms.offset;
 	memset(&empty_sbt, 0, sizeof(empty_sbt));
@@ -2944,6 +2964,36 @@ int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan
 	memset(&copy, 0, sizeof(copy));
 	copy.size = size;
 	lt2.vkCmdCopyBuffer(commands, xgpu_vulkan_buffer_handle(from), xgpu_vulkan_buffer_handle(to), 1, &copy);
+	lt2.pending_src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+	lt2.pending_src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+	return 1;
+}
+
+int xgpu_vulkan_lt2_buffer_write(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *buffer,
+	uint32_t offset, const void *bytes, uint32_t size)
+{
+	struct xgpu_vulkan_range range;
+	VkCommandBuffer commands;
+	VkBufferCopy copy;
+	VkBuffer dst;
+	void *staging;
+
+	if (!size)
+		return 1;
+	if (!frame || !buffer || !bytes || !lt2_make() || !(dst = xgpu_vulkan_buffer_handle(buffer)))
+		return 0;
+	staging = xgpu_vulkan_upload(size, 16u, &range);
+	if (!staging)
+		return 0;
+	memcpy(staging, bytes, size);
+	commands = lt2_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, 0u);
+	if (!commands)
+		return 0;
+	lt2.section_kernel = "a buffer's upload";
+	copy.srcOffset = range.offset;
+	copy.dstOffset = offset;
+	copy.size = size;
+	lt2.vkCmdCopyBuffer(commands, range.buffer, dst, 1, &copy);
 	lt2.pending_src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	lt2.pending_src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
 	return 1;
@@ -4695,6 +4745,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		if (path_traced && !photo_accum && pt.wavefront && !pt.reference && pt.bounces == 1 && !pt.feedback_mode &&
 			!pt.native_width && pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice())
 			(void)pt_wavefront_ensure_images(&frame, pt_rr, NULL, NULL, NULL);
+		if (pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into))
+			xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, pt.compose_into);
+		xgpu_vulkan_lt2_lights_air_prebind(&frame);
+		xgpu_vulkan_lt2_volume_prebind(&frame);
 		groups[0] = (uint32_t)(frame.rectangle[2] - frame.rectangle[0] + 7) / 8;
 		groups[1] = (uint32_t)(frame.rectangle[3] - frame.rectangle[1] + 7) / 8;
 		groups[2] = 1;

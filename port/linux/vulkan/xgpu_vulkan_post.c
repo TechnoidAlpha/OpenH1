@@ -939,13 +939,14 @@ int xgpu_vulkan_post_encode_prepare(void)
 	return 1;
 }
 
-struct xgpu_vulkan_image *xgpu_vulkan_post_encode(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
-	uint8_t format, const struct xgpu_vulkan_output *output)
+struct xgpu_vulkan_image *xgpu_vulkan_post_encode_into(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
+	uint8_t format, const struct xgpu_vulkan_output *output, struct xgpu_vulkan_image *target)
 {
 	const struct xgpu_vulkan_image_description *description, *encoded;
 	struct xgpu_vulkan_post_uniforms *uniforms;
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
+	struct xgpu_vulkan_image *destination;
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	int stage, index;
 
@@ -959,17 +960,23 @@ struct xgpu_vulkan_image *xgpu_vulkan_post_encode(struct xgpu_vulkan_image *imag
 	if (!pipeline)
 		return NULL;
 	description = xgpu_vulkan_image_description(image);
-	encoded = post.encoded ? xgpu_vulkan_image_description(post.encoded) : NULL;
-	if (encoded && (encoded->width != output->width || encoded->height != output->height ||
-		encoded->format != format))
+	if (target)
+		destination = target;
+	else
 	{
-		xgpu_vulkan_image_destroy(post.encoded);
-		post.encoded = NULL;
+		encoded = post.encoded ? xgpu_vulkan_image_description(post.encoded) : NULL;
+		if (encoded && (encoded->width != output->width || encoded->height != output->height ||
+			encoded->format != format))
+		{
+			xgpu_vulkan_image_destroy(post.encoded);
+			post.encoded = NULL;
+		}
+		if (!post.encoded)
+			post.encoded = image_make(format, XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET, output->width,
+				output->height);
+		destination = post.encoded;
 	}
-	if (!post.encoded)
-		post.encoded = image_make(format, XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET, output->width,
-			output->height);
-	if (!post.encoded)
+	if (!destination)
 		return NULL;
 	memset(&draw, 0, sizeof(draw));
 	draw.pipeline = pipeline;
@@ -1013,9 +1020,15 @@ struct xgpu_vulkan_image *xgpu_vulkan_post_encode(struct xgpu_vulkan_image *imag
 	draw.dynamic = &dynamic;
 	draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
 	draw.count = 3;
-	xgpu_vulkan_set_target_views(post.encoded, NULL, 0, 1);
+	xgpu_vulkan_set_target_views(destination, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
-	return post.encoded;
+	return destination;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_post_encode(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
+	uint8_t format, const struct xgpu_vulkan_output *output)
+{
+	return xgpu_vulkan_post_encode_into(image, frame, format, output, NULL);
 }
 
 /* ---------- the loading screen's sharp frame (loading_art.h's "drawn by the GPU")

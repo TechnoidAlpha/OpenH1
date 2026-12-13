@@ -1742,6 +1742,10 @@ static struct
 	its pixels, plus 1; 0 centered (xgpu_vulkan_picture_top; any thread) */
 	int picture_top;
 	VkImage swapchain_images[8];
+	VkImageView swapchain_views[8];
+	struct xgpu_vulkan_image swapchain_targets[8];
+	int swapchain_direct;
+	uint8_t swapchain_target_format;
 	uint32_t swapchain_image_count;
 	VkSemaphore acquired[SLOTS], presentable[8];
 	/* the swapchain made with display.frame_generation's image more */
@@ -1874,6 +1878,8 @@ static struct
 	made) */
 	struct xgpu_vulkan_image *(*encode)(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
 		uint8_t format, const struct xgpu_vulkan_output *output);
+	struct xgpu_vulkan_image *(*encode_into)(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
+		uint8_t format, const struct xgpu_vulkan_output *output, struct xgpu_vulkan_image *target);
 	/* display.gamma's setting (a float's bits; 0 or 1: none) */
 	uint32_t gamma_setting;
 	/* display.color_filter's (xgpu_hdr_color_filter_value's; 0 none) */
@@ -11669,7 +11675,7 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	{
 		waits[wait_count] = wait_semaphore;
 		wait_values[wait_count] = 0;
-		wait_stages[wait_count] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		wait_stages[wait_count] = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 		wait_count++;
 	}
 	if (vk.async_wait_serial && vk.async_timeline)
@@ -12052,7 +12058,12 @@ static void swapchain_forget(void)
 		if (vk.presentable[index])
 			vkDestroySemaphore(vk.device, vk.presentable[index], NULL);
 		vk.presentable[index] = VK_NULL_HANDLE;
+		if (vk.swapchain_views[index])
+			vkDestroyImageView(vk.device, vk.swapchain_views[index], NULL);
+		vk.swapchain_views[index] = VK_NULL_HANDLE;
 	}
+	vk.swapchain_direct = 0;
+	vk.swapchain_target_format = XGPU_VULKAN_FORMAT_NONE;
 	reflex_swapchain_set(VK_NULL_HANDLE);
 	xgpu_vulkan_pacing_swapchain(VK_NULL_HANDLE);
 	vkDestroySwapchainKHR(vk.device, vk.swapchain, NULL);
@@ -12801,6 +12812,8 @@ static int swapchain_make(void)
 	info.imageExtent = vk.swapchain_extent;
 	info.imageArrayLayers = 1;
 	info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	if (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+		info.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	info.preTransform = turns ? capabilities.currentTransform :
 		(capabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ?
@@ -12836,7 +12849,12 @@ static int swapchain_make(void)
 			if (vk.presentable[index])
 				vkDestroySemaphore(vk.device, vk.presentable[index], NULL);
 			vk.presentable[index] = VK_NULL_HANDLE;
+			if (vk.swapchain_views[index])
+				vkDestroyImageView(vk.device, vk.swapchain_views[index], NULL);
+			vk.swapchain_views[index] = VK_NULL_HANDLE;
 		}
+		vk.swapchain_direct = 0;
+		vk.swapchain_target_format = XGPU_VULKAN_FORMAT_NONE;
 	}
 	result = vkCreateSwapchainKHR(vk.device, &info, NULL, &vk.swapchain);
 	if (result < 0)
@@ -12865,6 +12883,68 @@ static int swapchain_make(void)
 	semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 	for (index = 0; index < vk.swapchain_image_count; index++)
 		vkCreateSemaphore(vk.device, &semaphore, NULL, &vk.presentable[index]);
+	vk.swapchain_direct = 0;
+	vk.swapchain_target_format = XGPU_VULKAN_FORMAT_NONE;
+	if (info.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+	{
+		uint8_t sc_fmt = vk.swapchain_format == VK_FORMAT_B8G8R8A8_UNORM ? XGPU_VULKAN_FORMAT_BGRA8 :
+			vk.swapchain_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? XGPU_VULKAN_FORMAT_RGB10A2 :
+			vk.swapchain_format == VK_FORMAT_R16G16B16A16_SFLOAT ? XGPU_VULKAN_FORMAT_RGBA16F :
+			XGPU_VULKAN_FORMAT_NONE;
+
+		if (sc_fmt != XGPU_VULKAN_FORMAT_NONE)
+		{
+			int views_ok = 1;
+
+			for (index = 0; index < vk.swapchain_image_count; index++)
+			{
+				VkImageViewCreateInfo view_info;
+
+				memset(&view_info, 0, sizeof(view_info));
+				view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+				view_info.image = vk.swapchain_images[index];
+				view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+				view_info.format = vk.swapchain_format;
+				view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				view_info.subresourceRange.levelCount = 1;
+				view_info.subresourceRange.layerCount = 1;
+				if (vkCreateImageView(vk.device, &view_info, NULL, &vk.swapchain_views[index]) != VK_SUCCESS)
+				{
+					views_ok = 0;
+					break;
+				}
+				memset(&vk.swapchain_targets[index], 0, sizeof(vk.swapchain_targets[index]));
+				vk.swapchain_targets[index].description.type = XGPU_VULKAN_IMAGE_2D;
+				vk.swapchain_targets[index].description.format = sc_fmt;
+				vk.swapchain_targets[index].description.usage = XGPU_VULKAN_USAGE_TARGET;
+				vk.swapchain_targets[index].description.width = vk.swapchain_extent.width;
+				vk.swapchain_targets[index].description.height = vk.swapchain_extent.height;
+				vk.swapchain_targets[index].description.depth_or_layers = 1;
+				vk.swapchain_targets[index].description.levels = 1;
+				vk.swapchain_targets[index].description.samples = 1;
+				vk.swapchain_targets[index].image = vk.swapchain_images[index];
+				vk.swapchain_targets[index].format = vk.swapchain_format;
+				vk.swapchain_targets[index].aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+				vk.swapchain_targets[index].attachments = &vk.swapchain_views[index];
+				vk.swapchain_targets[index].attachment_count = 1;
+				vk.swapchain_targets[index].number = ++vk.image_number;
+			}
+			if (views_ok)
+			{
+				vk.swapchain_direct = 1;
+				vk.swapchain_target_format = sc_fmt;
+			}
+			else
+			{
+				for (index = 0; index < vk.swapchain_image_count; index++)
+				{
+					if (vk.swapchain_views[index])
+						vkDestroyImageView(vk.device, vk.swapchain_views[index], NULL);
+					vk.swapchain_views[index] = VK_NULL_HANDLE;
+				}
+			}
+		}
+	}
 	vk.swapchain_stale = 0;
 	vk.swapchain_turns = turns;
 	vk.surface_extent = capabilities.currentExtent;
@@ -13250,8 +13330,8 @@ own of the output's size and format); the targets and visibility test as
 they were. Where it cannot be: an HDR swapchain's frame NULL (logged; the
 swapchain is SDR from then on, and the display told it shows no HDR), an
 SDR one's the frame itself, as drawn. */
-static struct xgpu_vulkan_image *present_last(struct xgpu_vulkan_image *image, const struct xgpu_vulkan_output *output,
-	uint8_t format)
+static struct xgpu_vulkan_image *present_last_into(struct xgpu_vulkan_image *image, const struct xgpu_vulkan_output *output,
+	uint8_t format, struct xgpu_vulkan_image *target)
 {
 	struct xgpu_vulkan_image *color = vk.color, *depth = vk.depth, *drawn;
 	uint32_t layer = vk.layer, views = vk.views;
@@ -13261,7 +13341,8 @@ static struct xgpu_vulkan_image *present_last(struct xgpu_vulkan_image *image, c
 	xgpu_vulkan_hdr_frame(&frame);
 	pass_end();
 	vk.test_active = 0;
-	drawn = vk.encode(image, &frame, format, output);
+	drawn = target && vk.encode_into ? vk.encode_into(image, &frame, format, output, target) :
+		vk.encode(image, &frame, format, output);
 	pass_end();
 	vk.test_active = test_active;
 	xgpu_vulkan_set_target_views(color, depth, layer, views);
@@ -13271,8 +13352,15 @@ static struct xgpu_vulkan_image *present_last(struct xgpu_vulkan_image *image, c
 		return image;
 	host_logf(HOST_LOG_WARN, "vulkan: the frame cannot be encoded for the HDR swapchain: the window is SDR");
 	vk.encode = NULL;
+	vk.encode_into = NULL;
 	vk.swapchain_stale = 1;
 	return NULL;
+}
+
+static struct xgpu_vulkan_image *present_last(struct xgpu_vulkan_image *image, const struct xgpu_vulkan_output *output,
+	uint8_t format)
+{
+	return present_last_into(image, output, format, NULL);
 }
 
 /* the picture's rectangle in the swapchain: letterboxed to the image's
@@ -13348,7 +13436,7 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 	struct xgpu_vulkan_output output;
 	uint32_t index, width = 0, height = 0, x = 0, y = 0;
 	uint8_t format;
-	int turns = 0, copied = 0, fifo;
+	int turns = 0, copied = 0, fifo, direct_encode = 0;
 
 	uint64_t serial;
 
@@ -13390,12 +13478,19 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 		copied = 1;
 	else if (image && vk.encode && width && height && present_output(image, width, height, &output, &format))
 	{
-		struct xgpu_vulkan_image *frame_image = image;
+		if (vk.encode_into && vk.swapchain_direct && !x && !y &&
+			width == vk.swapchain_extent.width && height == vk.swapchain_extent.height &&
+			format == vk.swapchain_target_format)
+			direct_encode = 1;
+		else
+		{
+			struct xgpu_vulkan_image *frame_image = image;
 
-		image = present_last(image, &output, format);
-		if (!image)
-			return 0;
-		copied = image != frame_image;
+			image = present_last(image, &output, format);
+			if (!image)
+				return 0;
+			copied = image != frame_image;
+		}
 	}
 	/* (the slot's semaphore free: the recording begun, which waits for the
 	slot's last submission) */
@@ -13458,62 +13553,98 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 	whole.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	whole.levelCount = 1;
 	whole.layerCount = 1;
-	memset(&transition, 0, sizeof(transition));
-	transition.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-	transition.srcAccessMask = 0;
-	transition.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	transition.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transition.srcQueueFamilyIndex = transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	transition.image = vk.swapchain_images[index];
-	transition.subresourceRange = whole;
-	vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
-		&transition);
-	/* black about the picture: not where the picture covers the window (a
-	clear is a job of its own on a tile-based GPU, of every tile, each
-	frame) */
-	if (!image || x || y || width != vk.swapchain_extent.width || height != vk.swapchain_extent.height)
+	if (direct_encode)
 	{
-		memset(&black, 0, sizeof(black));
-		black.float32[3] = 1.0f;
-		vkCmdClearColorImage(commands, vk.swapchain_images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
-		barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			VK_ACCESS_TRANSFER_WRITE_BIT);
+		memset(&transition, 0, sizeof(transition));
+		transition.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		transition.srcAccessMask = 0;
+		transition.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		transition.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		transition.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		transition.srcQueueFamilyIndex = transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		transition.image = vk.swapchain_images[index];
+		transition.subresourceRange = whole;
+		vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &transition);
+		drawn = present_last_into(image, &output, format, &vk.swapchain_targets[index]);
+		if (drawn == &vk.swapchain_targets[index])
+		{
+			commands = main_commands();
+			transition.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			transition.dstAccessMask = 0;
+			transition.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			transition.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+			vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &transition);
+		}
+		else
+		{
+			direct_encode = 0;
+			if (!drawn)
+				return 0;
+			image = drawn;
+			commands = main_commands();
+		}
 	}
-	if (image)
+	if (!direct_encode)
 	{
-		/* (into the picture's rectangle: the last pass's image copied 1:1) */
-		memset(&blit, 0, sizeof(blit));
-		blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
-		blit.srcOffsets[1].x = (int32_t)image->description.width;
-		blit.srcOffsets[1].y = (int32_t)image->description.height;
-		blit.srcOffsets[1].z = 1;
-		blit.dstOffsets[0].x = (int32_t)x;
-		blit.dstOffsets[0].y = (int32_t)y;
-		blit.dstOffsets[1].x = (int32_t)(x + width);
-		blit.dstOffsets[1].y = (int32_t)(y + height);
-		blit.dstOffsets[1].z = 1;
-		image->used = vk.serial;
-		image_use(image);
-		/* (the last pass's image: copied pixel for pixel; else, smaller
-		than it is shown: scaled up sharply, from an image of its own where
-		it is not by whole multiples) */
-		drawn = image;
-		filter = copied ? VK_FILTER_NEAREST : present_sharp(commands, &image, &blit);
-		vkCmdBlitImage(commands, image->image, VK_IMAGE_LAYOUT_GENERAL, vk.swapchain_images[index],
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
-		/* (what draws or copies into the frame's image again, the next
-		frame's, comes after this, and after its scaling up into another:
-		"the transfers a pass waits for") */
-		image_read_done(commands, drawn);
+		memset(&transition, 0, sizeof(transition));
+		transition.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		transition.srcAccessMask = 0;
+		transition.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		transition.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		transition.srcQueueFamilyIndex = transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		transition.image = vk.swapchain_images[index];
+		transition.subresourceRange = whole;
+		vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+			&transition);
+		/* black about the picture: not where the picture covers the window (a
+		clear is a job of its own on a tile-based GPU, of every tile, each
+		frame) */
+		if (!image || x || y || width != vk.swapchain_extent.width || height != vk.swapchain_extent.height)
+		{
+			memset(&black, 0, sizeof(black));
+			black.float32[3] = 1.0f;
+			vkCmdClearColorImage(commands, vk.swapchain_images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+			barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_ACCESS_TRANSFER_WRITE_BIT);
+		}
+		if (image)
+		{
+			/* (into the picture's rectangle: the last pass's image copied 1:1) */
+			memset(&blit, 0, sizeof(blit));
+			blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
+			blit.srcOffsets[1].x = (int32_t)image->description.width;
+			blit.srcOffsets[1].y = (int32_t)image->description.height;
+			blit.srcOffsets[1].z = 1;
+			blit.dstOffsets[0].x = (int32_t)x;
+			blit.dstOffsets[0].y = (int32_t)y;
+			blit.dstOffsets[1].x = (int32_t)(x + width);
+			blit.dstOffsets[1].y = (int32_t)(y + height);
+			blit.dstOffsets[1].z = 1;
+			image->used = vk.serial;
+			image_use(image);
+			/* (the last pass's image: copied pixel for pixel; else, smaller
+			than it is shown: scaled up sharply, from an image of its own where
+			it is not by whole multiples) */
+			drawn = image;
+			filter = copied ? VK_FILTER_NEAREST : present_sharp(commands, &image, &blit);
+			vkCmdBlitImage(commands, image->image, VK_IMAGE_LAYOUT_GENERAL, vk.swapchain_images[index],
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
+			/* (what draws or copies into the frame's image again, the next
+			frame's, comes after this, and after its scaling up into another:
+			"the transfers a pass waits for") */
+			image_read_done(commands, drawn);
+		}
+		transition.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		transition.dstAccessMask = 0;
+		transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		transition.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+		vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL,
+			1, &transition);
 	}
-	transition.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	transition.dstAccessMask = 0;
-	transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	transition.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-	vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL,
-		1, &transition);
 	if (vk.gpu_time_present)
 	{
 		vk.gpu_time_present = 0;
@@ -16360,7 +16491,9 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			chain = &interlock.pNext;
 			features.features.shaderStorageImageMultisample = VK_TRUE;
 			vk.capabilities.pixel_interlock = 1;
-			if (available_compression.imageCompressionControl)
+			/* Only disable DCC compression on RADV (Mesa RDNA 3.5 interlock bug);
+			   keep full hardware lossless Delta Color Compression active on NVIDIA. */
+			if (available_compression.imageCompressionControl && driver != VK_DRIVER_ID_NVIDIA_PROPRIETARY)
 			{
 				memset(&compression, 0, sizeof(compression));
 				compression.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
@@ -17977,6 +18110,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	vk.sharp_upscale = options->sharp_upscale;
 	vk.hdr_sdr_curve = XGPU_HDR_SDR_CURVE_AUTO;
 	vk.encode = options->encode;
+	vk.encode_into = options->encode_into;
 	vk.display_hdr_told = -1;
 	vk.hdr_paper_white = 100;
 	if (!vk.window_headroom)
@@ -18198,7 +18332,10 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	/* (the frame's last pass's pipelines made now, as the loading screen's
 	presentation may draw it while a map is prepared) */
 	if (vk.encode && (!options->encode_prepare || !options->encode_prepare()))
+	{
 		vk.encode = NULL;
+		vk.encode_into = NULL;
+	}
 	/* (and the loading screen's sharp frame's, which it then draws on the
 	GPU) */
 	if (vk.surface && options->loading_prepare && options->loading_prepare())

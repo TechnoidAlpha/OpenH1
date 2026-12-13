@@ -420,6 +420,7 @@ struct rt_scene
 {
 	VkAccelerationStructureKHR structure;
 	struct rt_buffer storage, instances;
+	VkDeviceSize scratch_offset;
 	uint32_t capacity;
 	/* the last submission that reads it */
 	uint64_t used;
@@ -7361,6 +7362,14 @@ static int rt_skinning_same(const float a[][3][4], const float b[][3][4], uint32
 	return 1;
 }
 
+static VkPipelineStageFlags rt_ser_stage_bit(void)
+{
+	struct xgpu_vulkan_capabilities caps;
+
+	xgpu_vulkan_capabilities(&caps);
+	return caps.ray_tracing_ser ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0u;
+}
+
 static void rt_skin(VkCommandBuffer commands)
 {
 	VkAccelerationStructureBuildGeometryInfoKHR infos[XGPU_WORLD_RT_POSES];
@@ -7965,8 +7974,9 @@ static void rt_skin(VkCommandBuffer commands)
 	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
-		NULL, 0, NULL);
+		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+		rt_ser_stage_bit(),
+		0, 1, &barrier, 0, NULL, 0, NULL);
 	if (timed)
 	{
 		rt.timestamp(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, rt.skin_times, 1);
@@ -8257,8 +8267,9 @@ static void rt_meshes_build(VkCommandBuffer commands)
 	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
-		NULL, 0, NULL);
+		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+		rt_ser_stage_bit(),
+		0, 1, &barrier, 0, NULL, 0, NULL);
 done:
 	/* (every mesh tried: their triangles let go of, but a posed one's whose
 	micromap is yet to be made, which is built again with it; recount pending
@@ -9957,12 +9968,50 @@ void xgpu_vulkan_rt_instance_moves(const struct xgpu_world_ao_instance_move *mov
 	}
 }
 
-/* the scenes' builds: fast to build (each new instance set is built
-again: PREFER_FAST_TRACE was measured no faster to trace, and not
-bit-identical), and refit where only their transforms and the skinned
-objects' poses changed (rt_scene_refits) */
-#define RT_SCENE_FLAGS \
-	(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+static VkBuildAccelerationStructureFlagsKHR rt_scene_flags(void)
+{
+	static int fast_trace = -1;
+
+	if (fast_trace < 0)
+	{
+		const char *env = getenv("HALO_RT_TLAS_FAST_TRACE");
+
+		fast_trace = (env && !strcmp(env, "1")) ? 1 : 0;
+	}
+	return (fast_trace ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR :
+		VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) |
+		VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+}
+
+static uint32_t rt_scene_refit_max(void)
+{
+	static int limit = -1;
+
+	if (limit < 0)
+	{
+		const char *env = getenv("HALO_RT_TLAS_REFIT_MAX");
+
+		limit = (env && env[0]) ? atoi(env) : 16;
+		if (limit < 0)
+			limit = 0;
+	}
+	return (uint32_t)limit;
+}
+
+static float rt_scene_refit_reach(void)
+{
+	static float min_reach = -1.0f;
+
+	if (min_reach < 0.0f)
+	{
+		const char *env = getenv("HALO_RT_TLAS_REFIT_REACH");
+
+		min_reach = (env && env[0]) ? (float)atof(env) : 4.0f;
+		if (min_reach < 0.5f)
+			min_reach = 0.5f;
+	}
+	return min_reach;
+}
 
 /* a scene's structure, with room for count instances (made again where it
 has not, or where again: the old let go of once its work is done); 0 if it
@@ -9999,7 +10048,7 @@ static int rt_scene_room(struct rt_scene *scene, uint32_t count, int again)
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 	info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-	info.flags = RT_SCENE_FLAGS;
+	info.flags = rt_scene_flags();
 	info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 	info.geometryCount = 1;
 	info.pGeometries = &geometry;
@@ -10009,8 +10058,9 @@ static int rt_scene_room(struct rt_scene *scene, uint32_t count, int again)
 	/* (its scratch after its structure, in the same buffer: a build's or a
 	refit's, the larger) */
 	scratch_bytes = sizes.buildScratchSize > sizes.updateScratchSize ? sizes.buildScratchSize : sizes.updateScratchSize;
-	if (!rt_buffer_make(((sizes.accelerationStructureSize + rt.scratch_alignment - 1) &
-		~(VkDeviceSize)(rt.scratch_alignment - 1)) + scratch_bytes + rt.scratch_alignment,
+	scene->scratch_offset = (sizes.accelerationStructureSize + rt.scratch_alignment - 1) &
+		~(VkDeviceSize)(rt.scratch_alignment - 1);
+	if (!rt_buffer_make(scene->scratch_offset + scratch_bytes + rt.scratch_alignment,
 		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &scene->storage))
 		return 0;
 	/* (written by the CPU or by the GPU's pass: rt_instances_write) */
@@ -10157,9 +10207,7 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 	VkAccelerationStructureBuildGeometryInfoKHR info;
 	VkAccelerationStructureBuildRangeInfoKHR range;
 	const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range;
-	VkDeviceSize structure_bytes;
 	VkMemoryBarrier barrier;
-	VkAccelerationStructureBuildSizesInfoKHR sizes;
 
 	memset(&geometry, 0, sizeof(geometry));
 	geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -10169,19 +10217,14 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 	info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-	info.flags = RT_SCENE_FLAGS;
+	info.flags = rt_scene_flags();
 	info.mode = from ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 	info.srcAccelerationStructure = from ? from->structure : VK_NULL_HANDLE;
 	info.geometryCount = 1;
 	info.pGeometries = &geometry;
 	info.dstAccelerationStructure = scene->structure;
-	memset(&sizes, 0, sizeof(sizes));
-	sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
-	rt.sizes(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &scene->capacity, &sizes);
-	structure_bytes = (sizes.accelerationStructureSize + rt.scratch_alignment - 1) &
-		~(VkDeviceSize)(rt.scratch_alignment - 1);
 	info.scratchData.deviceAddress = ((scene->storage.address + rt.scratch_alignment - 1) &
-		~(VkDeviceAddress)(rt.scratch_alignment - 1)) + structure_bytes;
+		~(VkDeviceAddress)(rt.scratch_alignment - 1)) + scene->scratch_offset;
 	memset(&range, 0, sizeof(range));
 	range.primitiveCount = count;
 	rt.build(commands, 1, &info, &ranges);
@@ -10192,7 +10235,9 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
 		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, NULL, 0, NULL);
+		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+		rt_ser_stage_bit(),
+		0, 1, &barrier, 0, NULL, 0, NULL);
 	scene->built = 1;
 	scene->count = count;
 }
@@ -10235,7 +10280,7 @@ static int rt_scene_refits(uint32_t count)
 	const struct rt_scene *from;
 	uint32_t index, activated = 0;
 
-	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= 64u)
+	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= rt_scene_refit_max())
 		return 0;
 	from = &rt.scenes[rt.refit_scene - 1];
 	if (!from->built || !from->structure || from->count != count)
@@ -10271,8 +10316,8 @@ static int rt_scene_refits(uint32_t count)
 		y = sphere[1] - rt.built_spheres[index][1];
 		z = sphere[2] - rt.built_spheres[index][2];
 		reach = sphere[3] + rt.built_spheres[index][3];
-		if (reach < 12.0f)
-			reach = 12.0f;
+		if (reach < rt_scene_refit_reach())
+			reach = rt_scene_refit_reach();
 		if (x * x + y * y + z * z > reach * reach)
 			return 0;
 	}
@@ -10292,7 +10337,7 @@ static int rt_scene_refits_moved(uint32_t count)
 {
 	const struct rt_scene *from = rt.refit_scene ? &rt.scenes[rt.refit_scene - 1] : NULL;
 	int refits = from && count && count == rt.instances_last_count && from->built && from->structure &&
-		from->count == count && rt.refit_streak < 64u;
+		from->count == count && rt.refit_streak < rt_scene_refit_max();
 	uint32_t index;
 
 	for (index = 0; index < rt.moved_count; index++)
@@ -10316,8 +10361,8 @@ static int rt_scene_refits_moved(uint32_t count)
 		y = sphere[1] - rt.built_spheres[built][1];
 		z = sphere[2] - rt.built_spheres[built][2];
 		reach = sphere[3] + rt.built_spheres[built][3];
-		if (reach < 12.0f)
-			reach = 12.0f;
+		if (reach < rt_scene_refit_reach())
+			reach = rt_scene_refit_reach();
 		if (x * x + y * y + z * z > reach * reach)
 			refits = 0;
 	}

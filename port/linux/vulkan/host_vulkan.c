@@ -922,6 +922,7 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 			over an SDR frame, the dither; not the VR build's) */
 			options.encode_prepare = xgpu_vulkan_post_encode_prepare;
 			options.encode = xgpu_vulkan_post_encode;
+			options.encode_into = xgpu_vulkan_post_encode_into;
 #endif
 		}
 	}

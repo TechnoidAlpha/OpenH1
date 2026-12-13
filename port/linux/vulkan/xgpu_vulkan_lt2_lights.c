@@ -1538,6 +1538,26 @@ static void lt2d_air_dispatch_inline(struct xgpu_vulkan_lt2_frame *frame, const 
 /* the light in the air: its cells read marked (lt/lt2_lights_air_mark.comp)
 and lit (lt/lt2_lights_air.comp), bound for the draws as the light grid;
 none bound where it is not made */
+void xgpu_vulkan_lt2_lights_air_prebind(struct xgpu_vulkan_lt2_frame *frame)
+{
+	int slot = xgpu_vulkan_async_compute_available() ? (int)((lt2d.air_frames + 1u) & 1u) : 0;
+
+	if (!frame || !lt2d.air_on || !xgpu_vulkan_lt2_bake_lattice())
+		return;
+	if (lt2d.air[slot])
+		xgpu_vulkan_lt2_set_image(frame, LT2_AIR_IMAGE, lt2d.air[slot]);
+	if (lt2d.air_sun[0] && lt2d.air_sun[1])
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_AIR_SUN_NOW, lt2d.air_sun[0]);
+		xgpu_vulkan_lt2_set_image(frame, LT2_AIR_SUN_BEFORE, lt2d.air_sun[1]);
+	}
+	if (lt2d.air_temporal && lt2d.air_hist[0] && lt2d.air_hist[1])
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_AIR_HIST_NOW, lt2d.air_hist[0]);
+		xgpu_vulkan_lt2_set_image(frame, LT2_AIR_HIST_BEFORE, lt2d.air_hist[1]);
+	}
+}
+
 void xgpu_vulkan_lt2_lights_air(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct lt2_air_mark_own mark;
@@ -1785,7 +1805,8 @@ static int lt2d_gpu_grid_dispatch(struct xgpu_vulkan_lt2_frame *frame)
 	uploads[1].offset = uploads[0].size;
 	uploads[1].bytes = work;
 	uploads[1].size = brick_count < LT2_BRICKS ? brick_count * 4u : 0u;
-	if (!xgpu_vulkan_buffer_write_ordered_batch(lt2d.gpu_grid_meta, uploads, 2))
+	if (!xgpu_vulkan_lt2_buffer_write(frame, lt2d.gpu_grid_meta, uploads[0].offset, uploads[0].bytes, uploads[0].size) ||
+		(uploads[1].size && !xgpu_vulkan_lt2_buffer_write(frame, lt2d.gpu_grid_meta, uploads[1].offset, uploads[1].bytes, uploads[1].size)))
 		return 0;
 
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_LIGHTS, lt2d.gpu_grid_meta);

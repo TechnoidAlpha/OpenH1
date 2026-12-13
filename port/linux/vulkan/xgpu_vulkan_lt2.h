@@ -432,8 +432,14 @@ void xgpu_vulkan_lt2_image_free(struct xgpu_vulkan_image *image);
 from their starts): FALSE where it could not be */
 int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *from,
 	struct xgpu_vulkan_buffer *to, uint32_t size);
+/* size bytes uploaded into buffer at offset inside the active lt2_section
+(narrow transfer barrier, never breaking lt2_section with ALL_COMMANDS) */
+int xgpu_vulkan_lt2_buffer_write(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buffer *buffer,
+	uint32_t offset, const void *bytes, uint32_t size);
 void xgpu_vulkan_lt2_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t offset, uint32_t size,
 	uint32_t value);
+void xgpu_vulkan_lt2_lights_air_prebind(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_volume_prebind(struct xgpu_vulkan_lt2_frame *frame);
 
 /* ---------- lane B: vis (xgpu_vulkan_lt2_vis.c, lt/lt2_vis.frag)
 

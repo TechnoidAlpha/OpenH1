@@ -190,6 +190,10 @@ swapchain takes where the surface has it (0: the swap interval's choice) */
 	int (*loading_prepare)(void);
 	struct xgpu_vulkan_image *(*encode)(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
 		uint8_t format, const struct xgpu_vulkan_output *output);
+	/* optional: same as encode, drawing directly into target when non-NULL
+	(eliminates the 4K intermediate image + vkCmdBlitImage to the swapchain) */
+	struct xgpu_vulkan_image *(*encode_into)(struct xgpu_vulkan_image *image, const struct xgpu_hdr_frame *frame,
+		uint8_t format, const struct xgpu_vulkan_output *output, struct xgpu_vulkan_image *target);
 	/* a frame smaller than the window (display.render_scale on a computer,
 	"original" resolution scaling) scaled up sharply: nearest by whole
 	multiples, then linear for the rest (present_sharp). 0: linear alone
