@@ -467,8 +467,7 @@ void main()
             int base_count = world ? 20 : max(base_gloss, 8);
             if (own.seed.x != 0u && previous_pixel(p, point, words.w, motion_word, old))
             {
-                /* XGPU_VULKAN_FORMAT_COVERAGE (R8_UNORM) swizzles R -> A on sampled views */
-                float prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).a * 255.0;
+                float prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).r;
                 if (prev_len_f >= 0.5)
                 {
                     uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, old);
@@ -530,8 +529,7 @@ void main()
             if (own.seed.x != 0u && previous_pixel(p, point, words.w, motion_word, old))
             {
                 // Check 2-byte R16F length first; skip 16-byte WF_IMG_DI_SURF_PREV on empty history.
-                /* XGPU_VULKAN_FORMAT_COVERAGE (R8_UNORM) swizzles R -> A on sampled views */
-                float prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).a * 255.0;
+                float prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).r;
                 if (prev_len_f >= 0.5)
                 {
                     uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, old);
@@ -969,7 +967,7 @@ void main()
         }
     }
     if (SPEC_WF_SURF)
-        imageStore(lt2_float_out[PT_SURFACE_NOW], p, vec4(float(length_frames) * (1.0 / 255.0), 0.0, 0.0, 0.0));
+        imageStore(lt2_float_out[PT_SURFACE_NOW], p, vec4(float(length_frames), 0.0, 0.0, 0.0));
     else
         imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(guide.x, words.z, words.w, identity | (length_frames << 24u)));
     if (present || !fuse_compose)
