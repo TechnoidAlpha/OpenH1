@@ -492,10 +492,9 @@ int xgpu_vulkan_pt_on(void)
 			const char *fused_di = getenv("HALO_PT_FUSED_DI");
 			const char *clean_guides = getenv("HALO_PT_RR_CLEAN_GUIDES");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
-			/* Wave 41: Single-pass fused DI + 0-cycle 8x8 LDS spatial reuse + bounce raygen
-			 * eliminates WF_IMG_DI_RES_TEMP (-133 MB/frame), duplicate G-buffer decode (-203 MB/frame),
-			 * and one full-screen dispatch/barrier (set HALO_PT_FUSED_DI=0 to force split DI). */
-			pt.fused_di_on = pt.wavefront && pt.unified_di_on && !(fused_di && !strcmp(fused_di, "0"));
+			/* Keep fused DI opt-in (HALO_PT_FUSED_DI=1): Wave 41 A/B proved split di_unified +
+			 * di_shade_unified beats fused DI by 1.34-1.71 ms on RTX 4090 due to Ada VGPR occupancy. */
+			pt.fused_di_on = pt.wavefront && pt.unified_di_on && fused_di && !strcmp(fused_di, "1");
 			pt.clean_guides_on = !(clean_guides && !strcmp(clean_guides, "0"));
 			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
 		}

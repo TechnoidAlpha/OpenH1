@@ -130,13 +130,13 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
         {
             if (playable)
             {
-                // Bounded-variance unbiased STBN RR: changing lights >= 25% of static DI trace
-                // at p=1.0; dim distant changing lights trace proportionally (min p=0.15) so
-                // boosted impulses never exceed max(0.25 * static_di_est, 0.03).
-                float rr_ref = max(0.25 * static_di_est, 0.03);
+                // Bounded-variance unbiased STBN RR: changing lights >= 40% of static DI trace
+                // at p=1.0; dim distant changing lights trace proportionally (min p=0.04, matching
+                // static DI RR) so boosted impulses stay bounded while culling dim console glows.
+                float rr_ref = max(0.40 * static_di_est, 0.04);
                 if (ris_total < rr_ref)
                 {
-                    float p_keep = clamp(ris_total / rr_ref, 0.15, 1.0);
+                    float p_keep = clamp(ris_total / rr_ref, 0.04, 1.0);
                     if (wf_blue_scalar(pixel, 5u) < p_keep)
                         ris_total /= p_keep;
                     else
