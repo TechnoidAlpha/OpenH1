@@ -201,9 +201,10 @@ void main()
     float hit_distance = spec_hit_distance;
     bool need_rr_reproj = rr_guides && !(hit_distance > 0.0) && !rough_fold;
     bool need_fold_mat = rough_fold && any(greaterThan(bd, vec3(0.0)));
-    uvec4 mat = (need_rr_reproj || need_fold_mat) ? lt2_fetch_uint(WF_IMG_PT_MAT, pixel) : uvec4(0u);
-    vec3 f0 = (need_rr_reproj || need_fold_mat) ? wf_unpack_u10_rgb(mat.y) : vec3(0.0);
-    vec3 f90 = (need_rr_reproj || need_fold_mat) ? wf_unpack_u10_rgb(mat.z) : vec3(0.0);
+    bool fetch_mat = ((surf0.w & WF_SURF_FLAG_HAS_MAT) != 0u) && (need_rr_reproj || need_fold_mat);
+    uvec4 mat = fetch_mat ? lt2_fetch_uint(WF_IMG_PT_MAT, pixel) : uvec4(0u);
+    vec3 f0 = fetch_mat ? wf_unpack_u10_rgb(mat.y) : vec3(0.0);
+    vec3 f90 = fetch_mat ? wf_unpack_u10_rgb(mat.z) : vec3(0.0);
 
     if (need_rr_reproj)
     {

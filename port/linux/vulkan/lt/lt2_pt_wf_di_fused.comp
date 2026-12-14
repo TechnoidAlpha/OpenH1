@@ -166,7 +166,6 @@ void main()
         {
             saw_sky = true;
             imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
-            imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, uvec4(0u));
             imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
             if (rr_guides)
             {
@@ -190,7 +189,8 @@ void main()
             surf0 = wf_surf_pack(words, guide, v);
             guide_w = guide.w;
             imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf0);
-            imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
+            if ((surf0.w & WF_SURF_FLAG_HAS_MAT) != 0u)
+                imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
             v.roughness = wf_surf_roughness(surf0);
 
             if (rr_guides)

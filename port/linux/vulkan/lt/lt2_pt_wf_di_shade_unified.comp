@@ -54,7 +54,11 @@ shared uint s_hist[WF_RAY_SORT_BINS];
 // on RADV all visibility rays execute through ONE single lexical wf_path_visible() loop in
 // main() to minimize inlined rayQueryEXT code and VGPR pressure across AMD Wave32.
 bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight, float static_di_est,
-    out uvec4 eval_rows, out uint eval_n, out uint ris_slot, out uint fl_slot, out float ris_total)
+    out uvec4 eval_rows, out uint eval_n, out uint ris_slot, out uint fl_slot, out float ris_total
+#ifndef LT_RQ_PROCEED_FIRST
+    , out WfUnifiedEval ris_ev_out, out vec3 ris_d_out, out vec3 ris_s_out
+#endif
+    )
 {
     uvec2 cell = cell_ex.xy;
     eval_rows = uvec4(0xffffffffu);
@@ -62,6 +66,11 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
     ris_slot = 4u;
     fl_slot = 4u;
     ris_total = 0.0;
+#ifndef LT_RQ_PROCEED_FIRST
+    ris_ev_out = wf_unified_eval_zero();
+    ris_d_out = vec3(0.0);
+    ris_s_out = vec3(0.0);
+#endif
     if (cell.y == 0u)
         return false;
     bool transient = false;
@@ -123,6 +132,11 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
             {
                 ris_row = row;
                 ris_target = light.target;
+#ifndef LT_RQ_PROCEED_FIRST
+                ris_ev_out = light;
+                ris_d_out = d;
+                ris_s_out = s;
+#endif
             }
         }
         if (ris_target > 0.0 && ris_total > 0.0 && ris_row != 0xffffffffu)
@@ -231,13 +245,11 @@ void main()
     {
         PtVertex v;
         uvec4 surf0 = uvec4(0u);
-        uint guide_w;
         bool present = false;
         bool transient = false;
         {
             uvec4 words, guide;
             present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
-            guide_w = guide.w;
         }
         if (!present)
         {
@@ -623,7 +635,7 @@ void main()
                     bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
                         pass.size.w == 0 && pass.history.x > 0.0 &&
                         lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
-                        ((((swz_wg.x & 3u) + ((swz_wg.y & 3u) << 2u) + own.seed.x) & 15u) != 0u);
+                        ((((swz_wg.x & 7u) + ((swz_wg.y & 7u) << 3u) + own.seed.x) & 63u) != 0u);
                     if (sun_count > 0 && !indoor_cull_sun)
                     {
                         sun_slots = uint(sun_count);
@@ -898,7 +910,7 @@ void main()
                     bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
                         pass.size.w == 0 && pass.history.x > 0.0 &&
                         lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
-                        ((((swz_wg.x & 3u) + ((swz_wg.y & 3u) << 2u) + own.seed.x) & 15u) != 0u);
+                        ((((swz_wg.x & 7u) + ((swz_wg.y & 7u) << 3u) + own.seed.x) & 63u) != 0u);
                     if (sun_count > 0 && !indoor_cull_sun)
                     {
                         float cam_dist = length(pass.camera[0].xyz - v.p);
@@ -946,8 +958,10 @@ void main()
                     uvec4 eval_rows;
                     uint eval_n, ris_slot, fl_slot;
                     float ris_total;
+                    WfUnifiedEval ris_ev;
+                    vec3 ris_d, ris_s;
                     transient = wf_changing_select(v, pixel, chg_range_ex, my_flashlight, static_di_est,
-                        eval_rows, eval_n, ris_slot, fl_slot, ris_total);
+                        eval_rows, eval_n, ris_slot, fl_slot, ris_total, ris_ev, ris_d, ris_s);
                     vec3 changing_d = vec3(0.0), changing_s = vec3(0.0);
                     vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);
                     for (uint k = 0u; k < eval_n; ++k)
@@ -957,7 +971,13 @@ void main()
                         bool is_ris = (k == ris_slot);
                         WfUnifiedEval light;
                         vec3 d, s;
-                        if (!wf_unified_eval_changing(v, row, is_fl ? 0xffffffffu : my_flashlight,
+                        if (is_ris)
+                        {
+                            light = ris_ev;
+                            d = ris_d;
+                            s = ris_s;
+                        }
+                        else if (!wf_unified_eval_changing(v, row, is_fl ? 0xffffffffu : my_flashlight,
                                 wf_sample_pair(pixel, row + 256u), light, d, s))
                             continue;
                         vec3 through = wf_changing_visible(v, origin, light);

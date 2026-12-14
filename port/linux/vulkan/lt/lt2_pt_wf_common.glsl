@@ -671,46 +671,101 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
         v.triangle = LT2_BAKE_NO_TRIANGLE;
         material = key - 1u;
     }
-    // Wave 27 Pillar C: matte BSP structure pixels with zero reflection f0 ((guide.z>>24)==0
-    // and guide.y bit 30 set) always have specular_albedo.rgb == 0 and ignore alpha, so skip
-    // the 8 B/px LT2_IMAGE_SPECULAR_ALBEDO fetch.
-    vec4 spec_tex = ((guide.z & 0xFF008000u) == 0x00008000u && (guide.y & (1u << 30u)) != 0u)
-        ? vec4(0.0) : lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel);
-    lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
-    v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
-    pt_cube_tint(material, v.f0, v.f90);
-    // Curated physical conductor specular tint (materials.toml specular_tint, e.g. Master Chief gold visor).
-    vec3 curated_tint;
-    if (lt2_material_specular_tint(material, curated_tint))
+    // Wave 30: Environment BSP fast-path — material_draw.frag sets guide.y bit 30 exclusively
+    // on environment shaders (never EVAL_CLASS_MODEL, never foliage, never model cube maps).
+    // Collapses 6 SSBO buffer lookups (HIT_EVALS, HIT_MATERIALS, OWN_REFLECT+1, 3x MATERIALS)
+    // down to 1 single L1-cached uint load from LT2_MATERIALS_BUFFER.
+    if (has_key && (guide.y & (1u << 30u)) != 0u)
     {
-        float m_f0 = max(max(v.f0.r, max(v.f0.g, v.f0.b)), max(lt2_material_reflectance(material), 0.90));
-        v.f0 = clamp(curated_tint * m_f0, vec3(0.0), vec3(1.0));
-        v.f90 = mix(vec3(1.0), curated_tint, 0.30);
-    }
-    // True metallic-roughness PBR for multi-material Xbox models (e.g. Master Chief's gold visor
-    // inside cyborg armor): when multipurpose reflection mask is high (> 0.80) and tag specular tint
-    // is neutral, tint conductor F0 with the base diffuse map's hue (F0 = mix(0.04, albedo, metallic)).
-    if ((guide.z & 0x8000u) != 0u && (guide.y & (1u << 30u)) == 0u && spec_tex.a > 0.80)
-    {
-        float f0_mx = max(v.f0.r, max(v.f0.g, v.f0.b));
-        float f0_mn = min(v.f0.r, min(v.f0.g, v.f0.b));
-        float f0_sat = f0_mx > 1.0e-4 ? (f0_mx - f0_mn) / f0_mx : 0.0;
-        if (f0_sat < 0.20)
+        uint mat_base = material * LT2_MATERIALS_WORDS;
+        uint mat_set = material < LT2_MATERIALS_MOST ? lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base] : 0u;
+        float r_raw = float((guide.z >> 16u) & 255u) * (1.0 / 255.0);
+        if (mat_set == 0u)
         {
-            vec3 base_albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel).rgb;
-            float a_mx = max(base_albedo.r, max(base_albedo.g, base_albedo.b));
-            float a_mn = min(base_albedo.r, min(base_albedo.g, base_albedo.b));
-            float a_sat = a_mx > 1.0e-4 ? (a_mx - a_mn) / a_mx : 0.0;
-            if (a_sat > 0.12)
+            v.roughness = r_raw;
+            if ((guide.z & 0xFF000000u) == 0u)
             {
-                float w_metal = smoothstep(0.80, 0.92, spec_tex.a) * smoothstep(0.12, 0.35, a_sat) *
-                    (1.0 - smoothstep(0.08, 0.20, f0_sat));
-                vec3 hue = base_albedo / a_mx;
-                float f0_mag = max(f0_mx, mix(f0_mx, 0.86, smoothstep(0.14, 0.06, v.roughness) * w_metal));
-                v.f0 = mix(v.f0, hue * f0_mag, w_metal);
-                v.f90 = mix(v.f90, mix(vec3(1.0), hue, 0.35), w_metal);
+                v.f0 = vec3(0.0);
+                v.f90 = vec3(0.0);
+            }
+            else
+            {
+                v.f0 = clamp(lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb, 0.0, 1.0);
+                if ((guide.y & (1u << 31u)) != 0u)
+                {
+                    vec3 gamma = vec3(uvec3(guide.y, guide.y >> 10u, guide.y >> 20u) & 1023u) * (1.0 / 1023.0);
+                    v.f90 = gamma * gamma;
+                }
+                else
+                    v.f90 = vec3(0.0);
             }
         }
+        else
+        {
+            float reflectance = (mat_set & (1u << LT2_MATERIAL_REFLECTANCE)) != 0u
+                ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_REFLECTANCE])
+                : -1.0;
+            vec3 spec_rgb = (guide.z & 0xFF000000u) == 0u
+                ? vec3(0.0) : lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb;
+            vec3 gamma = vec3(uvec3(guide.y, guide.y >> 10u, guide.y >> 20u) & 1023u) * (1.0 / 1023.0);
+            vec3 env_mask = gamma * gamma;
+            vec3 grazing = (guide.y & (1u << 31u)) != 0u ? env_mask : vec3(0.0);
+            lt2_pt_reflectance(reflectance, spec_rgb, grazing, env_mask, -1.0, v.f0, v.f90);
+            float curated_r = (mat_set & (1u << LT2_MATERIAL_ROUGHNESS)) != 0u
+                ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_ROUGHNESS])
+                : -1.0;
+            v.roughness = clamp(curated_r >= 0.0 ? curated_r : r_raw, 0.0, 1.0);
+            if ((mat_set & LT2_MATERIAL_SPECULAR_TINT_BIT) != 0u)
+            {
+                vec3 curated_tint = vec3(float((mat_set >> 10u) & 127u), float((mat_set >> 17u) & 127u),
+                    float((mat_set >> 24u) & 127u)) * (1.0 / 127.0);
+                float m_f0 = max(max(v.f0.r, max(v.f0.g, v.f0.b)), max(reflectance, 0.90));
+                v.f0 = clamp(curated_tint * m_f0, vec3(0.0), vec3(1.0));
+                v.f90 = mix(vec3(1.0), curated_tint, 0.30);
+            }
+        }
+        v.foliage = false;
+    }
+    else
+    {
+        vec4 spec_tex = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel);
+        lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
+        v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
+        pt_cube_tint(material, v.f0, v.f90);
+        // Curated physical conductor specular tint (materials.toml specular_tint, e.g. Master Chief gold visor).
+        vec3 curated_tint;
+        if (lt2_material_specular_tint(material, curated_tint))
+        {
+            float m_f0 = max(max(v.f0.r, max(v.f0.g, v.f0.b)), max(lt2_material_reflectance(material), 0.90));
+            v.f0 = clamp(curated_tint * m_f0, vec3(0.0), vec3(1.0));
+            v.f90 = mix(vec3(1.0), curated_tint, 0.30);
+        }
+        // True metallic-roughness PBR for multi-material Xbox models (e.g. Master Chief's gold visor
+        // inside cyborg armor): when multipurpose reflection mask is high (> 0.80) and tag specular tint
+        // is neutral, tint conductor F0 with the base diffuse map's hue (F0 = mix(0.04, albedo, metallic)).
+        if (has_key && spec_tex.a > 0.80)
+        {
+            float f0_mx = max(v.f0.r, max(v.f0.g, v.f0.b));
+            float f0_mn = min(v.f0.r, min(v.f0.g, v.f0.b));
+            float f0_sat = f0_mx > 1.0e-4 ? (f0_mx - f0_mn) / f0_mx : 0.0;
+            if (f0_sat < 0.20)
+            {
+                vec3 base_albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel).rgb;
+                float a_mx = max(base_albedo.r, max(base_albedo.g, base_albedo.b));
+                float a_mn = min(base_albedo.r, min(base_albedo.g, base_albedo.b));
+                float a_sat = a_mx > 1.0e-4 ? (a_mx - a_mn) / a_mx : 0.0;
+                if (a_sat > 0.12)
+                {
+                    float w_metal = smoothstep(0.80, 0.92, spec_tex.a) * smoothstep(0.12, 0.35, a_sat) *
+                        (1.0 - smoothstep(0.08, 0.20, f0_sat));
+                    vec3 hue = base_albedo / a_mx;
+                    float f0_mag = max(f0_mx, mix(f0_mx, 0.86, smoothstep(0.14, 0.06, v.roughness) * w_metal));
+                    v.f0 = mix(v.f0, hue * f0_mag, w_metal);
+                    v.f90 = mix(v.f90, mix(vec3(1.0), hue, 0.35), w_metal);
+                }
+            }
+        }
+        v.foliage = wf_is_foliage_material(material);
     }
     // Hardware-derivative Toksvig / Kaplanyan-Hill specular AA computed in material_draw.frag
     // via 1-cycle dFdxFine/dFdyFine quad shuffles and packed into words.y[16..23] (bit 31 marker).
@@ -734,7 +789,6 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     }
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
-    v.foliage = wf_is_foliage_material(material);
     return true;
 }
 
@@ -1122,18 +1176,23 @@ float wf_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
 //   x: words.x (geometric face normal, snorm16x2 octahedral)
 //   y: words.z (linear depth floatBits)
 //   z: words.w (owner)
-//   w: bits  0..5  = 6-bit material key tag ((guide.z ^ (guide.z >> 7)) & 0x3F)
+//   w: bits  0..4  = 5-bit material key tag ((guide.z ^ (guide.z >> 7)) & 0x1F)
+//      bit   5     = WF_SURF_FLAG_HAS_MAT (0x20: owner != 0 || glossy || foliage -> WF_IMG_PT_MAT valid)
 //      bit   6     = ReSTIR Glossy surface eligibility (guarantees matte pixels never match glossy history)
 //      bits  7..14 = 8-bit Toksvig-AA'd + weather roughness (0..255, preserves exact 0.0 mirror)
 //      bit  15     = two_sided ((words.y & LT2_INPUT_CARDS) != 0)
 //      bits 16..31 = wf_pack_bump16(v.n) (8+8 snorm octahedral bump/rippled normal)
+#define WF_SURF_FLAG_HAS_MAT 0x20u
+
 uvec4 wf_surf_pack(uvec4 words, uvec4 guide, PtVertex v)
 {
     bool glossy_s = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
     bool mirror_s = glossy_s && all(equal(min(v.f0, v.f90), vec3(1.0)));
     bool spec_el = glossy_s && !mirror_s &&
         !wf_is_rough_spec_fold(v, glossy_s, mirror_s, lt2_first_person(v.owner)) && v.roughness >= 0.045;
-    uint mat_tag = ((guide.z ^ (guide.z >> 7u)) & 0x3Fu) | (spec_el ? 0x40u : 0u);
+    bool has_mat = (v.owner != 0u) || glossy_s || v.foliage;
+    uint mat_tag = ((guide.z ^ (guide.z >> 7u)) & 0x1Fu) |
+        (has_mat ? WF_SURF_FLAG_HAS_MAT : 0u) | (spec_el ? 0x40u : 0u);
     uint rough8 = uint(clamp(round(v.roughness * 255.0), 0.0, 255.0));
     uint two_sided = (words.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
     return uvec4(words.x, words.z, words.w,
@@ -1231,42 +1290,6 @@ uvec4 wf_pt_mat_pack(PtVertex v, uvec4 words, uvec4 guide)
 }
 
 #ifdef LT2_MATERIAL_GLSL
-// Decode primary camera surface vertex directly from the PT-native G-buffer
-// (WF_IMG_DI_SURF_CURR + WF_IMG_PT_MAT = 32 B/px): zero INPUTS/GUIDES/SPECULAR_ALBEDO
-// fetches, zero table.words material lookups, zero vis/weather recomputation.
-bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide, out uvec4 surf)
-{
-    surf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
-    uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
-    if ((mat.y & (1u << 31u)) == 0u)
-    {
-        words = uvec4(0u);
-        guide = uvec4(0u);
-        return false;
-    }
-    bool two_sided = (mat.z & (1u << 30u)) != 0u;
-    words = uvec4(surf.x, LT2_INPUT_PRESENT | (two_sided ? LT2_INPUT_CARDS : 0u), surf.y, surf.z);
-    guide = uvec4(mat.x, 0u, 0u, mat.w);
-    v.owner = surf.z;
-    float depth = uintBitsToFloat(surf.y);
-    v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
-    v.v = normalize(pass.camera[0].xyz - v.p);
-    v.face = lt2_unfold(unpackSnorm2x16(surf.x));
-    float fv = dot(v.face, v.v);
-    if (fv < 0.0)
-        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
-    v.n = lt2_unfold(unpackSnorm2x16(mat.x));
-    v.f0 = wf_unpack_u10_rgb(mat.y);
-    v.f90 = wf_unpack_u10_rgb(mat.z);
-    v.roughness = wf_surf_roughness(surf);
-    v.instance = 0xffffffffu;
-    v.triangle = LT2_BAKE_NO_TRIANGLE;
-    v.diffuse = vec3(1.0);
-    v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
-    v.foliage = (mat.y & (1u << 30u)) != 0u;
-    return true;
-}
-
 // Fast PT-native primary unpack from WF_IMG_DI_SURF_CURR alone (skips 16 B/px WF_IMG_PT_MAT
 // on matte static BSP pixels where owner == 0, f0 == f90 == 0, motion == 0, and oct8 normal suffices).
 bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uvec4 words, out uvec4 guide)
@@ -1302,6 +1325,50 @@ bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = false;
+    return true;
+}
+
+// Decode primary camera surface vertex directly from the PT-native G-buffer:
+// Wave 30: sky (surf.y == 0) and matte static BSP ((surf.w & WF_SURF_FLAG_HAS_MAT) == 0)
+// never touch WF_IMG_PT_MAT (16 B/px read saved on ~75% of pixels across every PT pass).
+bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide, out uvec4 surf)
+{
+    surf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+    if (surf.y == 0u)
+    {
+        words = uvec4(0u);
+        guide = uvec4(0u);
+        return false;
+    }
+    if ((surf.w & WF_SURF_FLAG_HAS_MAT) == 0u)
+        return wf_primary_vertex_surf_only(pixel, surf, v, words, guide);
+    uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
+    if ((mat.y & (1u << 31u)) == 0u)
+    {
+        words = uvec4(0u);
+        guide = uvec4(0u);
+        return false;
+    }
+    bool two_sided = (mat.z & (1u << 30u)) != 0u;
+    words = uvec4(surf.x, LT2_INPUT_PRESENT | (two_sided ? LT2_INPUT_CARDS : 0u), surf.y, surf.z);
+    guide = uvec4(mat.x, 0u, 0u, mat.w);
+    v.owner = surf.z;
+    float depth = uintBitsToFloat(surf.y);
+    v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
+    v.v = normalize(pass.camera[0].xyz - v.p);
+    v.face = lt2_unfold(unpackSnorm2x16(surf.x));
+    float fv = dot(v.face, v.v);
+    if (fv < 0.0)
+        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+    v.n = lt2_unfold(unpackSnorm2x16(mat.x));
+    v.f0 = wf_unpack_u10_rgb(mat.y);
+    v.f90 = wf_unpack_u10_rgb(mat.z);
+    v.roughness = wf_surf_roughness(surf);
+    v.instance = 0xffffffffu;
+    v.triangle = LT2_BAKE_NO_TRIANGLE;
+    v.diffuse = vec3(1.0);
+    v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.foliage = (mat.y & (1u << 30u)) != 0u;
     return true;
 }
 #endif

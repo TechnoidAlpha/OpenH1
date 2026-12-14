@@ -300,7 +300,7 @@ void main()
             f16vec3 n_prev = f16vec3(0.0), face_prev = f16vec3(0.0);
             if ((own.seed.w & WF_FLAG_GI_HISTORY) != 0u && pass.size.w == 0)
             {
-                uint motion = lt2_fetch_uint(WF_IMG_PT_MAT, pixel).w;
+                uint motion = ((surf0.w & WF_SURF_FLAG_HAS_MAT) != 0u) ? lt2_fetch_uint(WF_IMG_PT_MAT, pixel).w : 0u;
                 ivec2 prev;
                 cached_prev_ok = true;
                 cached_prev_valid = previous_pixel(pixel, x_p, owner, motion, prev);

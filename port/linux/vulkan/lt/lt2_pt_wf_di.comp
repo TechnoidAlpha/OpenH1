@@ -67,7 +67,6 @@ void main()
     if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
     {
         imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
-        imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, uvec4(0u));
         imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
         if (rr_guides)
         {
@@ -105,7 +104,8 @@ void main()
 
     uvec4 surf = wf_surf_pack(words, guide, v);
     imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
-    imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
+    if ((surf.w & WF_SURF_FLAG_HAS_MAT) != 0u)
+        imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
 
     uint count = wf_lamp_word(0u);
     float total = wf_lamp_float(2u);

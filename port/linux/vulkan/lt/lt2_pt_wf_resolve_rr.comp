@@ -183,24 +183,14 @@ void main()
 
         if (!sky_empty)
         {
-            // Wave 27 Pillar C: matte static BSP pixels skip the 16 B/px WF_IMG_PT_MAT fetch
-            // and unpack directly from WF_IMG_DI_SURF_CURR alone.
-            surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
-            if (!spec_eligible && !rough_fold && !first_person && surf0.z == 0u)
+            // Wave 30: wf_primary_vertex_cached fetches WF_IMG_DI_SURF_CURR once and skips
+            // the 16 B/px WF_IMG_PT_MAT fetch whenever (surf0.w & WF_SURF_FLAG_HAS_MAT) == 0.
+            present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
+            if (present)
             {
-                present = wf_primary_vertex_surf_only(pixel, surf0, v, words, guide);
-                if (present)
-                    depth0 = uintBitsToFloat(surf0.y);
-            }
-            else
-            {
-                present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
-                if (present)
-                {
-                    depth0 = uintBitsToFloat(surf0.y);
-                    if (!(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
-                        present = false;
-                }
+                depth0 = uintBitsToFloat(surf0.y);
+                if (!(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
+                    present = false;
             }
         }
         if (present)
@@ -1220,7 +1210,7 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(final_dist, 0.0, 0.0, 0.0));
     // Left half = diffuse (for forward transparents & decals; alpha = 1.0 signals non-zero
     // specular in right half when !compose_out so lt2_pt_resolve skips right-half fetches on matte px).
-    bool has_spec_out = (v.owner != 0u) || ((surf0.w & 0x40u) != 0u) || spec_eligible || rough_fold ||
+    bool has_spec_out = ((surf0.w & WF_SURF_FLAG_HAS_MAT) != 0u) || spec_eligible || rough_fold ||
         any(greaterThan(specular, vec3(0.0)));
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, (!compose_out && has_spec_out) ? 1.0 : 0.0));
     if (!compose_out && (has_spec_out || rr_guides))
