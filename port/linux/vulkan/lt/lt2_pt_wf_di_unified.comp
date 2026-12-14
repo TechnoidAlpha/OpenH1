@@ -1,8 +1,9 @@
-// Wavefront PT Stage 1A (Unified DI): Primary ReSTIR DI initial + temporal resampling.
-// Only static local lamp samples enter the persistent reservoir; the directional sun is
-// evaluated deterministically in Stage 1B (di_shade_unified) so shadow edges never collapse
-// or fight local lights for reservoir slots.
-// Runs once per pixel, writing WF_IMG_DI_SURF_CURR and visibility-tested WF_IMG_DI_RES_CURR.
+// Wavefront PT Stage 1A (Unified DI — True 1-Ray Deferred RTXDI):
+// Pure high-occupancy compute pass with ZERO rayQueryEXT instructions.
+// Performs primary ReSTIR DI initial + temporal resampling for static local lamps and
+// writes the unvalidated candidate reservoir to WF_IMG_DI_RES_TEMP; Stage 1B
+// (di_shade_unified.comp) performs spatial reuse, traces at most 1 final shadow ray, and
+// writes the visibility-verified reservoir back to WF_IMG_DI_RES_CURR for next frame.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
@@ -12,9 +13,7 @@
 #include "lt2_material.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_pt_reproject.glsl"
-#define WF_NEED_RAY_OPS
 #define WF_NEED_LAMPS
-#define WF_NEED_LIGHTS_DIRECT
 #define WF_NO_PRIMARY_VIS
 #define WF_NEED_UNIFIED_DI
 #include "lt2_pt_wf_common.glsl"
@@ -63,7 +62,7 @@ void main()
         if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
         {
             imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
-            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+            imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], pixel, uvec4(0u));
             if (rr_guides)
             {
                 imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
@@ -138,7 +137,7 @@ void main()
     float total = wf_lamp_float(2u);
     if (active_px && (count == 0u || !(total > 0.0)))
     {
-        imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+        imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], pixel, uvec4(0u));
         active_px = false;
     }
 
@@ -201,7 +200,6 @@ void main()
 
     uvec2 tile_vis = SPEC_VIS_MASK ? s_tile_vis_mask : uvec2(0u);
     uint prev_M_hint = has_prev ? (prev_res.w & 0xffffu) : 0u;
-    wf_ray_mask = wf_path_mask(v.owner);
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
 
     // Wave 26 Pillar B: 8x8 tile-coherent 1-in-2 alternating fresh DI refresh on converged
@@ -243,7 +241,6 @@ void main()
 #ifdef WF_PROBE
     int static_draws = 0;
 #endif
-    vec3 origin = vec3(0.0);
 
     if (!fresh_skip)
     {
@@ -460,30 +457,18 @@ void main()
             }
         }
 
-        // Visibility ray 1: validate initial winning candidate before temporal reuse.
-        // Wave 16B: when fresh ReGIR picked the exact same static lamp that was already
-        // verified clear on this static BSP pixel last frame, skip Ray 1 on 3 of 4 rotating
-        // 8x8 tile phases (still re-validates every 4 frames for moving dynamic occluders).
-        origin = wf_primary_origin(v.p, v.face, v.owner);
+        // Wave 31 (True 1-Ray Deferred RTXDI): ZERO rayQueryEXT in Stage 1A.
+        // Only carry init_verified_clear when fresh ReGIR picked the exact same static lamp
+        // already verified clear on this static BSP pixel last frame (3-of-4 rotating 8x8 tile
+        // cadence); all other fresh winners defer visibility to Stage 1B's single final ray
+        // with occlusion feedback written back to WF_IMG_DI_RES_CURR.
         if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
-            bool same_verified_static = has_prev && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
+            init_verified_clear = has_prev && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
                 (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u &&
                 v.owner == 0u && prev_surf.z == 0u &&
                 chosen_cls == (prev_res.x >> 30u) && chosen_payload == (prev_res.x & 0x3FFFFFFFu) &&
                 ((tile_phase & 3u) != 0u);
-            if (same_verified_static)
-                init_verified_clear = true;
-            else
-            {
-                vec3 to_l = chosen_ev.y_or_dir - origin;
-                float d_l = length(to_l);
-                uint vis = d_l > 0.0 ? wf_visible_check(origin, to_l / d_l, d_l) : 0u;
-                if (vis == 0u)
-                    W_curr = 0.0;
-                else
-                    init_verified_clear = (vis == 1u);
-            }
         }
     }
 
@@ -579,41 +564,17 @@ void main()
         if (isnan(W_curr) || isinf(W_curr))
             W_curr = 0.0;
 
-        // Visibility ray 2: validate temporal winner, avoiding wasted double rays on static BSP:
-        // - Dynamic objects / unverified history / reference mode always validate immediately.
-        // - Static BSP pixels that will run spatial reuse in Stage 1B (disoccluded M < 4, or
-        //   glossy roughness < 0.30 with M < 8) validate on the 1-in-4 cadence here so Stage 1B
-        //   traces only whichever sample wins reuse.
-        // - Converged static BSP pixels (which skip spatial reuse) carry forward their prior-frame
-        //   verified flag on 3 of 4 rotating 8x8 tile phases and re-validate every 4th frame.
+        // Wave 31 (True 1-Ray Deferred RTXDI): carry verified_clear on 3 of 4 rotating 8x8
+        // static BSP tile phases when temporal winner is already verified clear and will not
+        // run spatial reuse; all other pixels validate via Stage 1B's single final shadow ray
+        // and write the verified (or occlusion-zeroed) reservoir back to WF_IMG_DI_RES_CURR.
         if (picked_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
             bool prev_verified = (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
             bool static_bsp = (v.owner == 0u) && (prev_surf.z == 0u) && prev_verified &&
                 ((own.seed.w & WF_FLAG_PLAYABLE) != 0u);
             bool will_spatial = (M_curr < 4u) || (v.roughness < 0.30 && M_curr < 8u);
-            // Wave 16B/26: unify static-BSP temporal Ray 2 onto 1-in-4 rotating 8x8 tile cadence.
-            bool trace_ray2 = !static_bsp || ((tile_phase & 3u) == 0u);
-            if (trace_ray2)
-            {
-                if (fresh_skip)
-                    origin = wf_primary_origin(v.p, v.face, v.owner);
-                vec3 to_l = prev_ev.y_or_dir - origin;
-                float d_l = length(to_l);
-                uint vis = d_l > 0.0 ? wf_visible_check(origin, to_l / d_l, d_l) : 0u;
-                if (vis == 0u)
-                {
-                    W_curr = 0.0;
-                    chosen_cls = WF_DI_CLASS_NONE;
-                    M_curr = 0u;
-                }
-                else
-                    verified_clear = (vis == 1u);
-            }
-            else if (!will_spatial)
-            {
-                verified_clear = true;
-            }
+            verified_clear = static_bsp && !will_spatial && ((tile_phase & 3u) != 0u);
         }
     }
 
@@ -632,6 +593,6 @@ void main()
         | (valid_out ? wf_di_pack_target(chosen_target) : 0u)
         | ((valid_out && verified_clear) ? WF_DI_RES_FLAG_VERIFIED : 0u)
         | (gi_defer ? WF_DI_RES_FLAG_GI_DEFER : 0u);
-    imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
+    imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], pixel,
         uvec4(out_x, chosen_u_pack, floatBitsToUint(valid_out ? W_curr : 0.0), out_w));
 }

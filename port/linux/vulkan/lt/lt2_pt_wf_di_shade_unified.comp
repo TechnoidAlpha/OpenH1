@@ -54,11 +54,7 @@ shared uint s_hist[WF_RAY_SORT_BINS];
 // on RADV all visibility rays execute through ONE single lexical wf_path_visible() loop in
 // main() to minimize inlined rayQueryEXT code and VGPR pressure across AMD Wave32.
 bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight, float static_di_est,
-    out uvec4 eval_rows, out uint eval_n, out uint ris_slot, out uint fl_slot, out float ris_total
-#ifndef LT_RQ_PROCEED_FIRST
-    , out WfUnifiedEval ris_ev_out, out vec3 ris_d_out, out vec3 ris_s_out
-#endif
-    )
+    out uvec4 eval_rows, out uint eval_n, out uint ris_slot, out uint fl_slot, out float ris_total)
 {
     uvec2 cell = cell_ex.xy;
     eval_rows = uvec4(0xffffffffu);
@@ -66,11 +62,6 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
     ris_slot = 4u;
     fl_slot = 4u;
     ris_total = 0.0;
-#ifndef LT_RQ_PROCEED_FIRST
-    ris_ev_out = wf_unified_eval_zero();
-    ris_d_out = vec3(0.0);
-    ris_s_out = vec3(0.0);
-#endif
     if (cell.y == 0u)
         return false;
     bool transient = false;
@@ -132,11 +123,6 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
             {
                 ris_row = row;
                 ris_target = light.target;
-#ifndef LT_RQ_PROCEED_FIRST
-                ris_ev_out = light;
-                ris_d_out = d;
-                ris_s_out = s;
-#endif
             }
         }
         if (ris_target > 0.0 && ris_total > 0.0 && ris_row != 0xffffffffu)
@@ -254,6 +240,7 @@ void main()
         if (!present)
         {
             saw_sky = true;
+            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
             if (SPEC_PRIM_RAD && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u)
                 imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], pixel, uvec4(0u));
             else
@@ -283,12 +270,14 @@ void main()
 #endif
                 float W_final = 0.0;
                 float static_di_est = 0.0;
+                uint M_out = 0u;
                 bool own_verified_clear = false;
 
                 if (has_any_di)
                 {
-                    uvec4 res0 = lt2_fetch_uint(WF_IMG_DI_RES_CURR, pixel);
+                    uvec4 res0 = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, pixel);
                     uint M0 = min(res0.w & 0xFFFFu, 16u);
+                    M_out = M0;
                     float W0 = uintBitsToFloat(res0.z);
                     if (isnan(W0) || isinf(W0) || !(W0 > 0.0))
                         W0 = 0.0;
@@ -337,10 +326,11 @@ void main()
                                 vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
                                 if (abs(dot(pq - v.p, v.face)) <= max(0.025, 0.006 * depth0))
                                 {
-                                    uvec4 rn = lt2_fetch_uint(WF_IMG_DI_RES_CURR, q);
+                                    uvec4 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q);
                                     uint Mn = min(rn.w & 0xFFFFu, 16u);
                                     if (Mn > 0u)
                                     {
+                                        M_out = min(M0 + min(Mn, 4u), 16u);
                                         float fM0 = float(M0);
                                         float fMi = float(Mn);
                                         float fMtot = fM0 + fMi;
@@ -475,7 +465,7 @@ void main()
                             vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
                             if (abs(dot(pq - v.p, v.face)) > max(0.025, 0.006 * depth0))
                                 continue;
-                            uint Mn = min(lt2_fetch_uint(WF_IMG_DI_RES_CURR, q).w & 0xFFFFu, 16u);
+                            uint Mn = min(lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q).w & 0xFFFFu, 16u);
                             if (Mn == 0u)
                                 continue;
                             uint q_pack = (uint(q.x) & 0xFFFFu) | ((uint(q.y) & 0xFFFFu) << 16u);
@@ -489,6 +479,7 @@ void main()
                     // local variable, and keep at most ONE WfUnifiedEval live at any instant.
                     if (M_nbr > 0u)
                     {
+                        M_out = min(M0 + min(M_nbr, 4u), 16u);
                         float fM0 = float(M0);
                         float fMnbr = float(M_nbr);
                         float fMtot = fM0 + fMnbr;
@@ -502,7 +493,7 @@ void main()
                             uint qp = nbr_q[si];
                             ivec2 q = ivec2(int(qp & 0xFFFFu), int(qp >> 16u));
                             uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-                            uvec4 rn = lt2_fetch_uint(WF_IMG_DI_RES_CURR, q);
+                            uvec4 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q);
                             float fMi = float(min(rn.w & 0xFFFFu, 16u));
 
                             PtVertex vq = v;
@@ -686,7 +677,10 @@ void main()
                     {
                         if (!need_di_eval || !wf_eval_persistent(v, chosen_cls, chosen_idx, count,
                                 unpackUnorm2x16(chosen_u_pack), ev))
+                        {
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
                             continue;
+                        }
                         slot_kind = 1u;
 #ifndef WF_DI_RETRACE
 #define WF_DI_RETRACE 0
@@ -794,6 +788,13 @@ void main()
                                 if (W_final * ev.target > max_contrib)
                                     W_final = max_contrib / ev.target;
                             }
+                            bool res_verified = (chosen_src == 0 && own_verified_clear) ||
+                                (through.r >= 0.999 && through.g >= 0.999 && through.b >= 0.999);
+                            uint out_x = (chosen_cls << 30u) | (chosen_idx & 0x3FFFFFFFu);
+                            uint out_w = (M_out & 0xFFFFu) | wf_di_pack_target(ev.target) |
+                                (res_verified ? WF_DI_RES_FLAG_VERIFIED : 0u);
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
+                                uvec4(out_x, chosen_u_pack, floatBitsToUint(W_final), out_w));
                             vec3 light_e = ev.e * W_final * through;
                             bool back_foliage = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
                             vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -ev.l_dir : ev.l_dir);
@@ -805,6 +806,10 @@ void main()
                             }
                             diffuse += ld;
                             specular += ls;
+                        }
+                        else
+                        {
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
                         }
                     }
                     else if (SPEC_HAS_SUN && slot_kind == 2u)
@@ -888,6 +893,13 @@ void main()
                                 if (W_final * chosen_ev.target > max_contrib)
                                     W_final = max_contrib / chosen_ev.target;
                             }
+                            bool res_verified = (chosen_src == 0 && own_verified_clear) ||
+                                (through.r >= 0.999 && through.g >= 0.999 && through.b >= 0.999);
+                            uint out_x = (chosen_cls << 30u) | (chosen_idx & 0x3FFFFFFFu);
+                            uint out_w = (M_out & 0xFFFFu) | wf_di_pack_target(chosen_ev.target) |
+                                (res_verified ? WF_DI_RES_FLAG_VERIFIED : 0u);
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
+                                uvec4(out_x, chosen_u_pack, floatBitsToUint(W_final), out_w));
                             vec3 light_e = chosen_ev.e * W_final * through;
                             bool back_foliage = (chosen_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
                             vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -chosen_ev.l_dir : chosen_ev.l_dir);
@@ -900,7 +912,19 @@ void main()
                             diffuse += ld;
                             specular += ls;
                         }
+                        else
+                        {
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+                        }
                     }
+                    else
+                    {
+                        imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+                    }
+                }
+                else
+                {
+                    imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
                 }
 
                 if (SPEC_HAS_SUN)
@@ -958,10 +982,8 @@ void main()
                     uvec4 eval_rows;
                     uint eval_n, ris_slot, fl_slot;
                     float ris_total;
-                    WfUnifiedEval ris_ev;
-                    vec3 ris_d, ris_s;
                     transient = wf_changing_select(v, pixel, chg_range_ex, my_flashlight, static_di_est,
-                        eval_rows, eval_n, ris_slot, fl_slot, ris_total, ris_ev, ris_d, ris_s);
+                        eval_rows, eval_n, ris_slot, fl_slot, ris_total);
                     vec3 changing_d = vec3(0.0), changing_s = vec3(0.0);
                     vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);
                     for (uint k = 0u; k < eval_n; ++k)
@@ -971,13 +993,7 @@ void main()
                         bool is_ris = (k == ris_slot);
                         WfUnifiedEval light;
                         vec3 d, s;
-                        if (is_ris)
-                        {
-                            light = ris_ev;
-                            d = ris_d;
-                            s = ris_s;
-                        }
-                        else if (!wf_unified_eval_changing(v, row, is_fl ? 0xffffffffu : my_flashlight,
+                        if (!wf_unified_eval_changing(v, row, is_fl ? 0xffffffffu : my_flashlight,
                                 wf_sample_pair(pixel, row + 256u), light, d, s))
                             continue;
                         vec3 through = wf_changing_visible(v, origin, light);

@@ -53,6 +53,7 @@
 #define WF_IMG_PT_MAT            (LT2_IMAGE_OWN_DIRECT + 4)
 #define WF_IMG_PRIM_RAD          (LT2_IMAGE_OWN_DIRECT + 5)
 #define WF_IMG_PRE_TRANSP        (LT2_IMAGE_OWN_DIRECT + 6)
+#define WF_IMG_DI_RES_TEMP       (LT2_IMAGE_OWN_DIRECT + 7)
 #define WF_IMG_GI_RES_POS_PREV   (LT2_IMAGE_OWN_MOVERS + 2)
 #define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)
 #define WF_IMG_SPEC_RES_POS_PREV (LT2_IMAGE_OWN_STILL + 4)
@@ -3324,6 +3325,7 @@ bool wf_unified_eval_static(PtVertex v, uint k, uint lamp_count, vec2 u_uv, out 
     return true;
 }
 
+#ifdef WF_NEED_LIGHTS_DIRECT
 // Keep the two contributions that define the sampling density. Re-evaluating
 // either lobe after selection could give the winner a different response.
 bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec2 u_uv,
@@ -3422,6 +3424,7 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
                (fp_self_light ? WF_UEV_FLAG_FP_SELF : 0u);
     return true;
 }
+#endif
 
 // Evaluate a sun s in exact E/pi units.
 bool wf_unified_eval_sun(PtVertex v, uint s, vec2 u_uv, out WfUnifiedEval ev)
@@ -3486,6 +3489,7 @@ bool wf_eval_persistent(PtVertex v, uint cls, uint index, uint count, vec2 uv, o
     return false;
 }
 
+#ifdef WF_NEED_RAY_OPS
 // Only this traversal can certify visibility in persistent history. Keep
 // owner exclusions and mask changes in the changing-light pass.
 vec3 wf_persistent_visible(PtVertex v, vec3 origin, uint cls, WfUnifiedEval ev)
@@ -3532,6 +3536,7 @@ vec3 wf_changing_visible(PtVertex v, vec3 origin, WfUnifiedEval ev)
     wf_ray_mask = saved_mask;
     return through;
 }
+#endif
 #endif
 
 // ---------- secondary hit shading (shared by shade_bsp & shade_model)
