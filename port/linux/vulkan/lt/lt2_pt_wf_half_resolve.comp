@@ -222,7 +222,6 @@ void main()
         }
     }
 
-    vec3 vis_origin = present ? wf_primary_origin(v.p, v.face, v.owner) : vec3(0.0);
     bool spec_need_vis = false;
     bool spec_has_pend = false;
     bool spec_ran = false;
@@ -583,39 +582,56 @@ void main()
             if (sel_W > 0.0 && sel_p_hat > 0.0 && sel_pos.w != 0.0)
             {
                 bool is_sky = sel_pos.w < 0.0;
-                vec3 wi = vec3(0.0), ray_dir = vec3(0.0);
-                float t_max = 0.0;
+                vec3 wi = vec3(0.0);
+                float dist_v = 0.0;
                 if (is_sky)
                 {
-                    wi = normalize(sel_pos.xyz); ray_dir = wi; t_max = LT2_BAKE_REACH;
+                    wi = normalize(sel_pos.xyz);
+                    dist_v = LT2_BAKE_REACH;
                 }
                 else
                 {
                     vec3 to_v = sel_pos.xyz - v.p;
-                    vec3 to_o = sel_pos.xyz - vis_origin;
                     float dv2 = dot(to_v, to_v);
-                    float dist_o = length(to_o);
-                    if (dv2 > 1.0e-6 && dist_o > 0.005)
+                    if (dv2 > 2.5e-5)
                     {
-                        wi = to_v * inversesqrt(dv2);
-                        ray_dir = to_o / dist_o;
-                        t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
+                        float inv_d = inversesqrt(dv2);
+                        wi = to_v * inv_d;
+                        dist_v = dv2 * inv_d;
                     }
                 }
-                if (t_max > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
+                if (dist_v > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
                 {
                     PtVertex vs = v;
                     vs.roughness = max(v.roughness, 0.10);
                     vec3 cand_rad = vec3(sel_L) * pt_specular(vs, wi) * max(dot(v.n, wi), 0.0) * sel_W;
+                    float est_tmax = is_sky ? LT2_BAKE_REACH : max(dist_v - min(0.015, 0.02 * dist_v), 0.002);
                     if (wf_needs_visibility(picked_neighbor, true, spec_pos_packed.w,
-                        playable, v.owner, pixel, t_max, is_sky))
+                        playable, v.owner, pixel, est_tmax, is_sky))
                     {
-                        spec_need_vis = true;
-                        spec_has_pend = true;
-                        spec_ray_dir = ray_dir;
-                        spec_t_max = t_max;
-                        spec_rad_pend = wf_to_f16_rad(cand_rad);
-                        spec_local_pend = local_packed;
+                        vec3 ray_dir = wi;
+                        float t_max = LT2_BAKE_REACH;
+                        if (!is_sky)
+                        {
+                            vec3 to_o = sel_pos.xyz - wf_primary_origin(v.p, v.face, v.owner);
+                            float dist_o = length(to_o);
+                            if (dist_o > 0.005)
+                            {
+                                ray_dir = to_o / dist_o;
+                                t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
+                            }
+                            else
+                                t_max = 0.0;
+                        }
+                        if (t_max > 0.0)
+                        {
+                            spec_need_vis = true;
+                            spec_has_pend = true;
+                            spec_ray_dir = ray_dir;
+                            spec_t_max = t_max;
+                            spec_rad_pend = wf_to_f16_rad(cand_rad);
+                            spec_local_pend = local_packed;
+                        }
                     }
                     else
                         spec_rad = cand_rad;
@@ -922,26 +938,25 @@ void main()
             if (sel_W > 0.0 && sel_p_hat > 0.0 && sel_pos.w != 0.0)
             {
                 bool is_sky = sel_pos.w < 0.0;
-                vec3 wi = vec3(0.0), ray_dir = vec3(0.0);
-                float t_max = 0.0;
+                vec3 wi = vec3(0.0);
+                float dist_v = 0.0;
                 if (is_sky)
                 {
-                    wi = normalize(sel_pos.xyz); ray_dir = wi; t_max = LT2_BAKE_REACH;
+                    wi = normalize(sel_pos.xyz);
+                    dist_v = LT2_BAKE_REACH;
                 }
                 else
                 {
                     vec3 to_v = sel_pos.xyz - v.p;
-                    vec3 to_o = sel_pos.xyz - vis_origin;
                     float dv2 = dot(to_v, to_v);
-                    float dist_o = length(to_o);
-                    if (dv2 > 1.0e-6 && dist_o > 0.005)
+                    if (dv2 > 2.5e-5)
                     {
-                        wi = to_v * inversesqrt(dv2);
-                        ray_dir = to_o / dist_o;
-                        t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
+                        float inv_d = inversesqrt(dv2);
+                        wi = to_v * inv_d;
+                        dist_v = dv2 * inv_d;
                     }
                 }
-                if (t_max > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
+                if (dist_v > 0.0 && dot(v.face, wi) > 0.0 && dot(v.n, wi) > 0.0)
                 {
                     vec3 gr = vec3(sel_L) * max(dot(v.n, wi), 0.0) * sel_W;
                     vec3 gi_i = gr * pt_diffuse_share(v, wi);
@@ -952,12 +967,30 @@ void main()
                     }
                     gi_raw_pend = wf_to_f16_rad(gr);
                     gi_irrad_pend = wf_to_f16_rad(gi_i);
+                    float est_tmax = is_sky ? LT2_BAKE_REACH : max(dist_v - min(0.015, 0.02 * dist_v), 0.002);
                     if (wf_needs_visibility(picked_neighbor, false, gi_pos_packed.w,
-                        playable, v.owner, pixel, t_max, is_sky))
+                        playable, v.owner, pixel, est_tmax, is_sky))
                     {
-                        gi_need_vis = true;
-                        gi_ray_dir = ray_dir;
-                        gi_t_max = t_max;
+                        vec3 ray_dir = wi;
+                        float t_max = LT2_BAKE_REACH;
+                        if (!is_sky)
+                        {
+                            vec3 to_o = sel_pos.xyz - wf_primary_origin(v.p, v.face, v.owner);
+                            float dist_o = length(to_o);
+                            if (dist_o > 0.005)
+                            {
+                                ray_dir = to_o / dist_o;
+                                t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
+                            }
+                            else
+                                t_max = 0.0;
+                        }
+                        if (t_max > 0.0)
+                        {
+                            gi_need_vis = true;
+                            gi_ray_dir = ray_dir;
+                            gi_t_max = t_max;
+                        }
                     }
                 }
             }
@@ -1035,6 +1068,7 @@ void main()
         uint slot = sg_base + subgroupBallotExclusiveBitCount(vis_ballot);
         if (slot < own.wf.z)
         {
+            vec3 vis_origin = wf_primary_origin(v.p, v.face, v.owner);
             uint base = slot * 8u;
             uint meta = (uint(half_px.x) & 0x1FFFu) | ((uint(half_px.y) & 0x1FFFu) << 13u) |
                 (spec_need_vis ? (1u << 26u) : 0u) | (gi_need_vis ? (1u << 27u) : 0u) |

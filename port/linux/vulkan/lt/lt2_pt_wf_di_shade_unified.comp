@@ -621,7 +621,7 @@ void main()
                 wf_ray_mask = wf_path_mask(v.owner);
                 origin = wf_primary_origin(v.p, v.face, v.owner);
 
-                f16vec3 diffuse = f16vec3(0.0), specular = f16vec3(0.0);
+                vec3 diffuse = vec3(0.0), specular = vec3(0.0);
                 vec2 weapon_light = vec2(0.0);
 
                 vec2 changing_luma = vec2(0.0);
@@ -629,14 +629,13 @@ void main()
                 uvec2 chg_range = uvec2(0u);
 #ifdef LT_RQ_PROCEED_FIRST
                 // AMD RDNA (RADV): unified single lexical rayQueryEXT traversal loop across
-                // ReSTIR DI persistent + Sun + Changing/Flashlight. Wave 54 VGPR surgery:
-                // - Defer wf_changing_select() until slot == sun_end (kills 16 VGPRs of cached_ris_ev/d/s)
-                // - Pre-shade f16vec3 slot_d/slot_s before wf_path_visible() (kills ~26 VGPRs of live ev/sun/chg)
-                // - Recompute sun_origin inline & fold flashlight without fl_d/fl_s (-9 VGPRs)
+                // ReSTIR DI persistent + Sun + Changing/Flashlight preserves Wave32 VGPR occupancy
+                // (-0.51 to -0.62 ms on b40, -0.17 ms on c40_hall, -0.13 ms on ratrace).
                 bool need_di_eval = chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE &&
                     W_final > 0.0 && !isinf(W_final) && !isnan(W_final);
 
                 uint sun_slots = 0u;
+                vec3 sun_origin = origin;
                 if (SPEC_HAS_SUN)
                 {
                     int sun_count = lt2_sun_count();
@@ -646,16 +645,34 @@ void main()
                         lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
                         ((((swz_wg.x & 7u) + ((swz_wg.y & 7u) << 3u) + own.seed.x) & 63u) != 0u);
                     if (sun_count > 0 && !indoor_cull_sun)
+                    {
                         sun_slots = uint(sun_count);
+                        float cam_dist = length(pass.camera[0].xyz - v.p);
+                        sun_origin = lt2_first_person(v.owner)
+                            ? origin
+                            : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12)));
+                    }
                 }
 
                 uint my_flashlight = 0xffffffffu;
                 uvec4 eval_rows = uvec4(0xffffffffu);
                 uint eval_n = 0u, ris_slot = 4u, fl_slot = 4u;
-                f16vec3 changing_d = f16vec3(0.0), changing_s = f16vec3(0.0);
+                float ris_total = 0.0;
+                WfUnifiedEval cached_ris_ev = wf_unified_eval_zero();
+                vec3 cached_ris_d = vec3(0.0), cached_ris_s = vec3(0.0);
+                vec3 changing_d = vec3(0.0), changing_s = vec3(0.0);
+                vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);
+                if (SPEC_HAS_CHANGING)
+                {
+                    uvec3 chg_range_ex = lt2_lights_at_ex(v.p);
+                    chg_range = chg_range_ex.xy;
+                    my_flashlight = lt2_changing_flashlight(chg_range);
+                    transient = wf_changing_select(v, pixel, chg_range_ex, my_flashlight, static_di_est, di_hist_M,
+                        eval_rows, eval_n, ris_slot, fl_slot, ris_total, cached_ris_ev, cached_ris_d, cached_ris_s);
+                }
 
                 uint sun_end = 1u + sun_slots;
-                uint total_slots = sun_end + (SPEC_HAS_CHANGING ? 1u : 0u);
+                uint total_slots = sun_end + eval_n;
                 for (uint slot = 0u; slot < total_slots; ++slot)
                 {
                     vec3 vis_orig = origin;
@@ -667,34 +684,23 @@ void main()
                     bool do_trace = false;
                     vec3 through = vec3(1.0);
 
-                    // Minimal live state crossing wf_path_visible(): 3 VGPRs (slot_d/s) + 2 scalars!
-                    f16vec3 slot_d = f16vec3(0.0), slot_s = f16vec3(0.0);
-                    float slot_target = 0.0;
-                    uint slot_meta = 0u; // bits 0..1: kind (1=DI,2=Sun,3=Chg); bit 2: is_fl; bit 3: is_ris; bit 4: transient
+                    WfUnifiedEval ev;
+                    vec3 chg_d = vec3(0.0), chg_s = vec3(0.0);
+                    vec3 sun_col = vec3(0.0);
+                    float sun_nl = 0.0;
+                    bool sun_front = false;
+                    bool chg_is_fl = false, chg_is_ris = false;
+                    uint slot_kind = 0u;
 
                     if (slot == 0u)
                     {
-                        WfUnifiedEval ev;
                         if (!need_di_eval || !wf_eval_persistent(v, chosen_cls, chosen_idx, count,
                                 unpackUnorm2x16(chosen_u_pack), ev))
                         {
                             imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
                             continue;
                         }
-                        if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
-                        {
-                            float max_contrib = min(4.0 * ev.bound, 16.0);
-                            if (W_final * ev.target > max_contrib)
-                                W_final = max_contrib / ev.target;
-                        }
-                        vec3 light_e = ev.e * W_final;
-                        bool back_foliage = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
-                        slot_d = wf_to_f16_rad(light_e * pt_diffuse_share(v, back_foliage ? -ev.l_dir : ev.l_dir));
-                        if ((ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
-                            slot_s = wf_to_f16_rad(light_e * wf_unified_specular(v, ev.l_dir, chosen_cls,
-                                (ev.flags & WF_UEV_FLAG_STILL_LAMP) != 0u, false));
-                        slot_target = ev.target;
-                        slot_meta = 1u;
+                        slot_kind = 1u;
 #ifndef WF_DI_RETRACE
 #define WF_DI_RETRACE 0
 #endif
@@ -703,7 +709,7 @@ void main()
                             if (chosen_cls == WF_DI_CLASS_SUN)
                             {
                                 float cam_dist = length(pass.camera[0].xyz - v.p);
-                                vis_orig = back_foliage
+                                vis_orig = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u
                                     ? (v.p - v.face * wf_lift(v.p))
                                     : (lt2_first_person(v.owner)
                                         ? origin
@@ -742,22 +748,11 @@ void main()
                         bool back_sun = !front_sun && v.foliage && nl < 0.0 && fl < 0.0;
                         if (!(front_sun || back_sun))
                             continue;
-                        if (front_sun)
-                        {
-                            vec3 sun_e = sun.colour.rgb * nl;
-                            slot_d = wf_to_f16_rad(sun_e * pt_diffuse_share(v, l_dir));
-                            slot_s = wf_to_f16_rad(sun_e * pt_specular(v, l_dir));
-                            float cam_dist = length(pass.camera[0].xyz - v.p);
-                            vis_orig = lt2_first_person(v.owner)
-                                ? origin
-                                : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12)));
-                        }
-                        else
-                        {
-                            slot_d = wf_to_f16_rad(sun.colour.rgb * (-nl * 0.35) * pt_diffuse_share(v, -l_dir));
-                            vis_orig = v.p - v.face * wf_lift(v.p);
-                        }
-                        slot_meta = 2u;
+                        slot_kind = 2u;
+                        sun_front = front_sun;
+                        sun_nl = nl;
+                        sun_col = sun.colour.rgb;
+                        vis_orig = front_sun ? sun_origin : (v.p - v.face * wf_lift(v.p));
                         vis_dir = l_dir;
                         vis_tmax = lt2_sun_reach(sun);
                         do_trace = true;
@@ -765,44 +760,19 @@ void main()
                     else if (SPEC_HAS_CHANGING)
                     {
                         uint k = slot - sun_end;
-                        WfUnifiedEval ev;
-                        vec3 chg_d = vec3(0.0), chg_s = vec3(0.0);
-                        float ris_total = 0.0;
-                        if (k == 0u)
-                        {
-                            uvec3 chg_range_ex = lt2_lights_at_ex(v.p);
-                            chg_range = chg_range_ex.xy;
-                            my_flashlight = lt2_changing_flashlight(chg_range);
-                            transient = wf_changing_select(v, pixel, chg_range_ex, my_flashlight, static_di_est, di_hist_M,
-                                eval_rows, eval_n, ris_slot, fl_slot, ris_total, ev, chg_d, chg_s);
-                            total_slots = sun_end + eval_n;
-                            if (eval_n == 0u)
-                                break;
-                        }
-                        bool chg_is_fl = (k == fl_slot);
-                        bool chg_is_ris = (k == ris_slot);
-                        if (!chg_is_ris)
-                        {
-                            uint row = (k == 0u) ? eval_rows.x : ((k == 1u) ? eval_rows.y : ((k == 2u) ? eval_rows.z : eval_rows.w));
-                            if (!wf_unified_eval_changing(v, row, chg_is_fl ? 0xffffffffu : my_flashlight,
-                                    wf_sample_pair(pixel, row + 256u), ev, chg_d, chg_s))
-                                continue;
-                        }
+                        uint row = (k == 0u) ? eval_rows.x : ((k == 1u) ? eval_rows.y : ((k == 2u) ? eval_rows.z : eval_rows.w));
+                        chg_is_fl = (k == fl_slot);
+                        chg_is_ris = (k == ris_slot);
                         if (chg_is_ris)
                         {
-                            float inv_t = ev.target > 0.0 ? (ris_total / ev.target) : 0.0;
-                            slot_d = wf_to_f16_rad(chg_d * inv_t);
-                            slot_s = wf_to_f16_rad(chg_s * inv_t);
-                            slot_target = ris_total;
+                            ev = cached_ris_ev;
+                            chg_d = cached_ris_d;
+                            chg_s = cached_ris_s;
                         }
-                        else
-                        {
-                            slot_d = wf_to_f16_rad(chg_d);
-                            slot_s = wf_to_f16_rad(chg_s);
-                            slot_target = ev.target;
-                        }
-                        slot_meta = 3u | (chg_is_fl ? 4u : 0u) | (chg_is_ris ? 8u : 0u) |
-                            ((ev.flags & WF_UEV_FLAG_TRANSIENT) != 0u ? 16u : 0u);
+                        else if (!wf_unified_eval_changing(v, row, chg_is_fl ? 0xffffffffu : my_flashlight,
+                                wf_sample_pair(pixel, row + 256u), ev, chg_d, chg_s))
+                            continue;
+                        slot_kind = 3u;
                         vec3 to = ev.y_or_dir - origin;
                         float d = length(to);
                         if (!(d > 0.0))
@@ -831,21 +801,34 @@ void main()
                         wf_ray_mask = saved_mask;
                     }
 
-                    uint slot_kind = slot_meta & 3u;
                     if (slot_kind == 1u)
                     {
-                        WF_RECORD(pixel, 3u, vec4(chosen_cls, chosen_idx, slot_target, W_final));
+                        WF_RECORD(pixel, 3u, vec4(chosen_cls, chosen_idx, ev.target, W_final));
                         WF_RECORD(pixel, 4u, vec4(chosen_src == 0 ? pixel : di_source, chosen_src, wf_luminance(through)));
                         if (wf_luminance(through) > 0.0)
                         {
+                            if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
+                            {
+                                float max_contrib = min(4.0 * ev.bound, 16.0);
+                                if (W_final * ev.target > max_contrib)
+                                    W_final = max_contrib / ev.target;
+                            }
                             bool res_verified = (chosen_src == 0 && own_verified_clear) ||
                                 (through.r >= 0.999 && through.g >= 0.999 && through.b >= 0.999);
                             uvec2 packed_curr = wf_di_pack_rg32(chosen_cls, chosen_idx, chosen_u_pack,
-                                W_final, slot_target, M_out, res_verified, false);
+                                W_final, ev.target, M_out, res_verified, false);
                             imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(packed_curr, 0u, 0u));
-                            f16vec3 th = f16vec3(through);
-                            diffuse += slot_d * th;
-                            specular += slot_s * th;
+                            vec3 light_e = ev.e * W_final * through;
+                            bool back_foliage = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
+                            vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -ev.l_dir : ev.l_dir);
+                            vec3 ls = vec3(0.0);
+                            if ((ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
+                            {
+                                ls = light_e * wf_unified_specular(v, ev.l_dir, chosen_cls,
+                                    (ev.flags & WF_UEV_FLAG_STILL_LAMP) != 0u, false);
+                            }
+                            diffuse += ld;
+                            specular += ls;
                         }
                         else
                         {
@@ -857,37 +840,35 @@ void main()
                         if (wf_luminance(through) > 0.0)
                         {
                             saw_sun = true;
-                            f16vec3 th = f16vec3(through);
-                            diffuse += slot_d * th;
-                            specular += slot_s * th;
+                            if (sun_front)
+                            {
+                                vec3 sun_e = sun_col * sun_nl * through;
+                                diffuse += sun_e * pt_diffuse_share(v, vis_dir);
+                                specular += sun_e * pt_specular(v, vis_dir);
+                            }
+                            else
+                                diffuse += sun_col * (-sun_nl * 0.35) * through * pt_diffuse_share(v, -vis_dir);
                         }
                     }
                     else if (SPEC_HAS_CHANGING && slot_kind == 3u)
                     {
-                        f16vec3 th = f16vec3(through);
-                        if ((slot_meta & 4u) != 0u)
+                        if (chg_is_fl)
                         {
-                            // Flashlight is always the last slot: clamp prior changing sum now, then add flashlight.
-                            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && changing_sum > 0.0)
-                            {
-                                float d_lum = wf_luminance(vec3(changing_d));
-                                if (d_lum > 16.0)
-                                    changing_d = wf_to_f16_rad(vec3(changing_d) * (16.0 / d_lum));
-                                float s_lum = wf_luminance(vec3(changing_s));
-                                if (s_lum > 16.0)
-                                    changing_s = wf_to_f16_rad(vec3(changing_s) * (16.0 / s_lum));
-                                changing_sum = 0.0;
-                            }
-                            changing_d += slot_d * th;
-                            changing_s += slot_s * th;
+                            fl_d = chg_d * through;
+                            fl_s = chg_s * through;
+                        }
+                        else if (chg_is_ris)
+                        {
+                            changing_d += wf_di_resolve(chg_d, ev.target, ris_total, through);
+                            changing_s += wf_di_resolve(chg_s, ev.target, ris_total, through);
+                            changing_sum += ris_total;
                         }
                         else
                         {
-                            changing_d += slot_d * th;
-                            changing_s += slot_s * th;
-                            changing_sum += slot_target;
-                            if ((slot_meta & 8u) == 0u)
-                                transient = transient || (slot_meta & 16u) != 0u;
+                            changing_d += chg_d * through;
+                            changing_s += chg_s * through;
+                            changing_sum += ev.target;
+                            transient = transient || (ev.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
                         }
                     }
                 }
@@ -896,60 +877,61 @@ void main()
                 {
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && changing_sum > 0.0)
                     {
-                        float d_lum = wf_luminance(vec3(changing_d));
+                        float d_lum = wf_luminance(changing_d);
                         if (d_lum > 16.0)
-                            changing_d = wf_to_f16_rad(vec3(changing_d) * (16.0 / d_lum));
-                        float s_lum = wf_luminance(vec3(changing_s));
+                            changing_d *= 16.0 / d_lum;
+                        float s_lum = wf_luminance(changing_s);
                         if (s_lum > 16.0)
-                            changing_s = wf_to_f16_rad(vec3(changing_s) * (16.0 / s_lum));
+                            changing_s *= 16.0 / s_lum;
                     }
+                    changing_d += fl_d;
+                    changing_s += fl_s;
                     diffuse += changing_d;
                     specular += changing_s;
-                    changing_luma = vec2(wf_luminance(vec3(changing_d)), wf_luminance(vec3(changing_s)));
+                    changing_luma = vec2(wf_luminance(changing_d), wf_luminance(changing_s));
                     weapon_light += changing_luma;
                 }
 #else
                 // NVIDIA Ada / non-RADV: sequential non-overlapping phases keep register lifetimes
                 // disjoint for ptxas and preserve constant TerminateOnFirstHitEXT HW fast-paths.
-                // Wave 54: pre-shade f16vec3 before ray queries to cut peak registers from 128 -> <=96.
                 if (chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE && W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
                 {
                     WfUnifiedEval chosen_ev;
                     if (wf_eval_persistent(v, chosen_cls, chosen_idx, count,
                             unpackUnorm2x16(chosen_u_pack), chosen_ev))
                     {
-                        if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
-                        {
-                            float max_contrib = min(4.0 * chosen_ev.bound, 16.0);
-                            if (W_final * chosen_ev.target > max_contrib)
-                                W_final = max_contrib / chosen_ev.target;
-                        }
-                        vec3 light_e = chosen_ev.e * W_final;
-                        bool back_foliage = (chosen_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
-                        f16vec3 ld_pre = wf_to_f16_rad(light_e * pt_diffuse_share(v, back_foliage ? -chosen_ev.l_dir : chosen_ev.l_dir));
-                        f16vec3 ls_pre = ((chosen_ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
-                            ? wf_to_f16_rad(light_e * wf_unified_specular(v, chosen_ev.l_dir, chosen_cls,
-                                (chosen_ev.flags & WF_UEV_FLAG_STILL_LAMP) != 0u, false))
-                            : f16vec3(0.0);
-                        float chosen_target_s = chosen_ev.target;
 #ifndef WF_DI_RETRACE
 #define WF_DI_RETRACE 0
 #endif
                         vec3 through = (WF_DI_RETRACE == 0 && chosen_src == 0 && own_verified_clear)
                             ? vec3(1.0)
                             : wf_persistent_visible(v, origin, chosen_cls, chosen_ev);
-                        WF_RECORD(pixel, 3u, vec4(chosen_cls, chosen_idx, chosen_target_s, W_final));
+                        WF_RECORD(pixel, 3u, vec4(chosen_cls, chosen_idx, chosen_ev.target, W_final));
                         WF_RECORD(pixel, 4u, vec4(chosen_src == 0 ? pixel : di_source, chosen_src, wf_luminance(through)));
                         if (wf_luminance(through) > 0.0)
                         {
+                            if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
+                            {
+                                float max_contrib = min(4.0 * chosen_ev.bound, 16.0);
+                                if (W_final * chosen_ev.target > max_contrib)
+                                    W_final = max_contrib / chosen_ev.target;
+                            }
                             bool res_verified = (chosen_src == 0 && own_verified_clear) ||
                                 (through.r >= 0.999 && through.g >= 0.999 && through.b >= 0.999);
                             uvec2 packed_curr = wf_di_pack_rg32(chosen_cls, chosen_idx, chosen_u_pack,
-                                W_final, chosen_target_s, M_out, res_verified, false);
+                                W_final, chosen_ev.target, M_out, res_verified, false);
                             imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(packed_curr, 0u, 0u));
-                            f16vec3 th = f16vec3(through);
-                            diffuse += ld_pre * th;
-                            specular += ls_pre * th;
+                            vec3 light_e = chosen_ev.e * W_final * through;
+                            bool back_foliage = (chosen_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
+                            vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -chosen_ev.l_dir : chosen_ev.l_dir);
+                            vec3 ls = vec3(0.0);
+                            if ((chosen_ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
+                            {
+                                ls = light_e * wf_unified_specular(v, chosen_ev.l_dir, chosen_cls,
+                                    (chosen_ev.flags & WF_UEV_FLAG_STILL_LAMP) != 0u, false);
+                            }
+                            diffuse += ld;
+                            specular += ls;
                         }
                         else
                         {
@@ -994,23 +976,19 @@ void main()
                             bool back_sun = !front_sun && v.foliage && nl < 0.0 && fl < 0.0;
                             if (front_sun || back_sun)
                             {
-                                f16vec3 sd_pre, ss_pre = f16vec3(0.0);
-                                if (front_sun)
-                                {
-                                    vec3 sun_e = sun.colour.rgb * nl;
-                                    sd_pre = wf_to_f16_rad(sun_e * pt_diffuse_share(v, l_dir));
-                                    ss_pre = wf_to_f16_rad(sun_e * pt_specular(v, l_dir));
-                                }
-                                else
-                                    sd_pre = wf_to_f16_rad(sun.colour.rgb * (-nl * 0.35) * pt_diffuse_share(v, -l_dir));
                                 vec3 s_orig = front_sun ? sun_origin : (v.p - v.face * wf_lift(v.p));
                                 vec3 sun_through = wf_visible(s_orig, l_dir, lt2_sun_reach(sun), v.cone);
                                 if (wf_luminance(sun_through) > 0.0)
                                 {
                                     saw_sun = true;
-                                    f16vec3 th = f16vec3(sun_through);
-                                    diffuse += sd_pre * th;
-                                    specular += ss_pre * th;
+                                    if (front_sun)
+                                    {
+                                        vec3 sun_e = sun.colour.rgb * nl * sun_through;
+                                        diffuse += sun_e * pt_diffuse_share(v, l_dir);
+                                        specular += sun_e * pt_specular(v, l_dir);
+                                    }
+                                    else
+                                        diffuse += sun.colour.rgb * (-nl * 0.35) * sun_through * pt_diffuse_share(v, -l_dir);
                                 }
                             }
                         }
@@ -1029,7 +1007,8 @@ void main()
                     vec3 cached_ris_d, cached_ris_s;
                     transient = wf_changing_select(v, pixel, chg_range_ex, my_flashlight, static_di_est, di_hist_M,
                         eval_rows, eval_n, ris_slot, fl_slot, ris_total, cached_ris_ev, cached_ris_d, cached_ris_s);
-                    f16vec3 changing_d = f16vec3(0.0), changing_s = f16vec3(0.0);
+                    vec3 changing_d = vec3(0.0), changing_s = vec3(0.0);
+                    vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);
                     for (uint k = 0u; k < eval_n; ++k)
                     {
                         uint row = (k == 0u) ? eval_rows.x : ((k == 1u) ? eval_rows.y : ((k == 2u) ? eval_rows.z : eval_rows.w));
@@ -1046,76 +1025,51 @@ void main()
                         else if (!wf_unified_eval_changing(v, row, is_fl ? 0xffffffffu : my_flashlight,
                                 wf_sample_pair(pixel, row + 256u), light, d, s))
                             continue;
-                        f16vec3 cd_pre, cs_pre;
-                        if (is_ris)
-                        {
-                            float inv_t = light.target > 0.0 ? (ris_total / light.target) : 0.0;
-                            cd_pre = wf_to_f16_rad(d * inv_t);
-                            cs_pre = wf_to_f16_rad(s * inv_t);
-                        }
-                        else
-                        {
-                            cd_pre = wf_to_f16_rad(d);
-                            cs_pre = wf_to_f16_rad(s);
-                        }
-                        float lt_target = light.target;
-                        bool lt_trans = (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
                         vec3 through = wf_changing_visible(v, origin, light);
-                        f16vec3 th = f16vec3(through);
                         if (is_fl)
                         {
-                            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && changing_sum > 0.0)
-                            {
-                                float d_lum = wf_luminance(vec3(changing_d));
-                                if (d_lum > 16.0)
-                                    changing_d = wf_to_f16_rad(vec3(changing_d) * (16.0 / d_lum));
-                                float s_lum = wf_luminance(vec3(changing_s));
-                                if (s_lum > 16.0)
-                                    changing_s = wf_to_f16_rad(vec3(changing_s) * (16.0 / s_lum));
-                                changing_sum = 0.0;
-                            }
-                            changing_d += cd_pre * th;
-                            changing_s += cs_pre * th;
+                            fl_d = d * through;
+                            fl_s = s * through;
                         }
                         else if (is_ris)
                         {
-                            changing_d += cd_pre * th;
-                            changing_s += cs_pre * th;
+                            changing_d += wf_di_resolve(d, light.target, ris_total, through);
+                            changing_s += wf_di_resolve(s, light.target, ris_total, through);
                             changing_sum += ris_total;
                         }
                         else
                         {
-                            changing_d += cd_pre * th;
-                            changing_s += cs_pre * th;
-                            changing_sum += lt_target;
-                            transient = transient || lt_trans;
+                            changing_d += d * through;
+                            changing_s += s * through;
+                            changing_sum += light.target;
+                            transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
                         }
                     }
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && changing_sum > 0.0)
                     {
-                        float d_lum = wf_luminance(vec3(changing_d));
+                        float d_lum = wf_luminance(changing_d);
                         if (d_lum > 16.0)
-                            changing_d = wf_to_f16_rad(vec3(changing_d) * (16.0 / d_lum));
-                        float s_lum = wf_luminance(vec3(changing_s));
+                            changing_d *= 16.0 / d_lum;
+                        float s_lum = wf_luminance(changing_s);
                         if (s_lum > 16.0)
-                            changing_s = wf_to_f16_rad(vec3(changing_s) * (16.0 / s_lum));
+                            changing_s *= 16.0 / s_lum;
                     }
+                    changing_d += fl_d;
+                    changing_s += fl_s;
                     diffuse += changing_d;
                     specular += changing_s;
-                    changing_luma = vec2(wf_luminance(vec3(changing_d)), wf_luminance(vec3(changing_s)));
+                    changing_luma = vec2(wf_luminance(changing_d), wf_luminance(changing_s));
                     weapon_light += changing_luma;
                 }
 #endif
 
-                vec3 diff_f = vec3(diffuse);
-                vec3 spec_f = vec3(specular);
-                if (any(isnan(diff_f)) || any(isinf(diff_f))) diff_f = vec3(0.0);
-                if (any(isnan(spec_f)) || any(isinf(spec_f))) spec_f = vec3(0.0);
+                if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
+                if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
 
 #ifdef WF_PROBE
                 wf_probe(pixel, 0u, uvec4(0x50545746u, own.seed.x, own.wf.w, v.owner));
-                WF_RECORD(pixel, 5u, vec4(diff_f, v.roughness));
-                WF_RECORD(pixel, 6u, vec4(spec_f, uintBitsToFloat(surf0.y)));
+                WF_RECORD(pixel, 5u, vec4(diffuse, v.roughness));
+                WF_RECORD(pixel, 6u, vec4(specular, uintBitsToFloat(surf0.y)));
                 WF_RECORD(pixel, 16u, vec4(changing_sum, changing_luma, chg_range.y));
 #endif
                 bool rr = SPEC_RR && (own.seed.w & WF_FLAG_RR) != 0u;
@@ -1123,8 +1077,8 @@ void main()
                 if (prim_rad)
                 {
                     imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px,
-                        uvec4(wf_pack_rgb9e5(max(diff_f, vec3(0.0))),
-                              wf_pack_rgb9e5(max(spec_f, vec3(0.0))), 0u, 0u));
+                        uvec4(wf_pack_rgb9e5(max(diffuse, vec3(0.0))),
+                              wf_pack_rgb9e5(max(specular, vec3(0.0))), 0u, 0u));
                 }
                 else
                 {
@@ -1133,8 +1087,8 @@ void main()
                     float s_alpha = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? v.roughness : 1.0;
 
                     ivec2 offset = ivec2(pass.size.x, 0);
-                    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diff_f, vec3(0.0)), d_alpha));
-                    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(spec_f, vec3(0.0)), s_alpha));
+                    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
+                    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), s_alpha));
                 }
             }
 

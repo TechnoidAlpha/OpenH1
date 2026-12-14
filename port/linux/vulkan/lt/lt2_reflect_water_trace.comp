@@ -500,7 +500,7 @@ void main()
             else if (st == 2u)
                 has_hit_nbr = true;
         }
-        silhouette_block = (has_hit_nbr && has_sky_nbr) || (edge_frac > 0.0 && count > 1.0 && dist_eye < 18.0);
+        silhouette_block = (has_hit_nbr && has_sky_nbr);
     }
 
     // Handle all non-silhouette blocks:

@@ -16,8 +16,6 @@
 #define LT2_OWN ivec4 rectangle; ivec4 flags;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
-#define LT2_DIRECT_NO_TILES
-#include "lt2_direct.glsl"
 #include "sky.glsl"
 #include "pt_display.glsl"
 #include "lt2_pt_sharc.glsl"
@@ -34,6 +32,11 @@ shared uint s_wg_water[4];
 #endif
 // Narrow directional suns/moons (< ~19.5 deg diameter); excludes wide sky fills.
 #define LT2_WATER_SUN_MAX_DIAMETER 0.34
+
+float lt2_luminance(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
 
 // Direct sky radiance from the 1024x1024 captured sky mip image (falls back to LT2_IMAGE_SKY).
 bool water_sky_available()
@@ -141,18 +144,21 @@ float water_caustic_layer(vec2 p, float t)
     return exp(-6.2 * max(d2 - d1, 0.0));
 }
 
-// Dual-layer animated optical caustic web (2x9 taps total) with subtle refractive chromatic dispersion.
+// Single-Voronoi + analytic secondary-ripple caustic web (9 taps instead of 18) with chromatic dispersion.
 vec3 water_caustics_rgb(vec2 p_wu, float depth_wu, float t)
 {
-    // Layer A: primary wave scale (~1.05 m cells in Halo world units)
+    // Layer A: primary Voronoi wave scale (~1.05 m cells in Halo world units)
     vec2 uv_a = p_wu * 2.85 + vec2(0.17, 0.11) * t;
-    // Layer B: rotated secondary fine ripples (~0.70 m cells)
+    // Layer B: fast analytic rotated secondary fine ripples (~0.70 m cells, 0 Voronoi loop)
     const mat2 rot = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
     vec2 uv_b = (rot * p_wu) * 4.25 + vec2(-0.15, 0.22) * t;
 
     float ra = water_caustic_layer(uv_a, t);
-    float rb = water_caustic_layer(uv_b, -t * 0.88 + 3.1);
-    float base = 0.42 * ra + 0.26 * rb + 0.90 * (ra * rb);
+    float w1 = sin(uv_b.x * 2.45 + sin(uv_b.y * 1.85 - t * 1.25));
+    float w2 = cos(uv_b.y * 2.35 - cos(uv_b.x * 1.75 + t * 1.05));
+    float rb = max(0.5 + 0.5 * (w1 * w2), 0.0);
+    rb = rb * rb * rb;
+    float base = 0.48 * ra + 0.18 * rb + 0.85 * (ra * rb);
 
     // Subtle RGB dispersion along filament boundaries without extra Voronoi evaluations.
     float disp = clamp(depth_wu * 0.22, 0.04, 0.18) * (ra - rb);
@@ -734,11 +740,13 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
 
     // Snell refraction of incoming sunlight (air -> water, n_air / n_water = 1 / 1.333 = 0.75)
     // and projection from p_seabed up along -refr_in to the water surface entry point p_entry.
+    // Wave 56A: Derive sun visibility directly from the path-traced, RT-shadowed seabed radiance
+    // (`behind` / `albedo` vs `sky_irr`), eliminating ALL rayQueryEXT shadow rays from water_under.
     vec3 refr_in = vec3(0.0, 0.0, -1.0);
     vec3 p_entry = p_water;
-    vec3 sun_vis_refr = vec3(1.0);
-    bool sun_vis_traced = false;
     bool has_valid_sun = (best_sun >= 0 && sun_dir.z > 0.08 && best_lum > 0.02);
+    vec3 seabed_albedo = vec3(0.35);
+    float pt_sun_vis = 1.0;
     if (has_valid_sun)
     {
         vec3 n_refr = n_water;
@@ -758,25 +766,16 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
             if (shift_len > max_shift)
                 horiz_shift *= max_shift / shift_len;
             p_entry = vec3(p_seabed.xy + horiz_shift, p_water.z);
-        }
 
-        // Trace Snell-refracted sun visibility from the water surface entry point p_entry to gate
-        // shallow volume in-scattering, wake foam, and underwater caustics while leaving the path
-        // tracer's denoised seabed RT shadow in `behind` untouched.
-        float ndotl_sun = max(dot(n_seabed, sun_dir), 0.0);
-        float ndotl_refr = max(dot(n_seabed, -refr_in), 0.0);
-        if (!deep_open && water_depth > 0.03 && vert_depth < 2.6 && t_water < 34.0 &&
-            (ndotl_sun > 0.01 || ndotl_refr > 0.01 || wake_foam > 1.0e-3))
-        {
-            sun_vis_refr = max(lt2_through(p_entry + vec3(0.0, 0.0, 0.015), sun_dir, sun_reach,
-                LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)), vec3(0.0));
-            sun_vis_traced = true;
-        }
-        else if (wake_foam > 1.0e-3 && t_water < 38.0)
-        {
-            sun_vis_refr = max(lt2_through(p_water + vec3(0.0, 0.0, 0.02), sun_dir, sun_reach,
-                LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)), vec3(0.0));
-            sun_vis_traced = true;
+            vec3 raw_alb = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], at, 0).rgb;
+            seabed_albedo = dot(raw_alb, vec3(1.0)) < 1.0e-3
+                ? clamp(behind * 0.5, vec3(0.08), vec3(0.70))
+                : clamp(raw_alb, vec3(0.05), vec3(0.95));
+            float alb_lum = max(lt2_luminance(seabed_albedo), 0.08);
+            float seabed_irr = (seabed_lum * 3.14159265) / alb_lum;
+            float sky_lum = lt2_luminance(sky_irr);
+            float ndotl_s = max(dot(n_seabed, sun_dir), 0.15);
+            pt_sun_vis = clamp((seabed_irr - sky_lum * 0.90) / max(best_lum * ndotl_s * 0.45, 0.08), 0.0, 1.0);
         }
     }
 
@@ -784,9 +783,7 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     // (modulated in shallow shadowed zones so shadowed shore water never glows turquoise), and
     // live SHaRC multi-bounce GI at the seabed (bringing indoor pool glow & warm sand bounce).
     vec3 water_illum = sky_irr;
-    float shallow_sun_vis = sun_vis_traced ?
-        mix(clamp(lt2_luminance(sun_vis_refr), 0.15, 1.0), 1.0, smoothstep(0.35, 1.45, vert_depth)) :
-        mix(clamp(seabed_lum * 4.0, 0.15, 1.0), 1.0, smoothstep(0.30, 1.35, vert_depth));
+    float shallow_sun_vis = mix(clamp(pt_sun_vis, 0.15, 1.0), 1.0, smoothstep(0.30, 1.35, vert_depth));
     if (best_sun >= 0)
         water_illum += sun_col * (max(sun_dir.z, 0.0) * 0.28 * shallow_sun_vis);
     // Reserve unjittered SHaRC multi-bounce seabed scatter for indoor/shaded water where sky
@@ -807,10 +804,9 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     vec3 wake_add = vec3(0.0);
     if (wake_foam > 1.0e-3)
     {
-        vec3 wake_vis = sun_vis_traced ? clamp(sun_vis_refr, vec3(0.0), vec3(1.0)) : vec3(shallow_sun_vis);
         vec3 wake_light = has_valid_sun ?
             (min(sky_irr * 0.48 + sun_col * (max(sun_dir.z, 0.0) * 0.24), vec3(1.6)) *
-                mix(vec3(0.18), vec3(1.0), wake_vis)) :
+                mix(vec3(0.18), vec3(1.0), vec3(shallow_sun_vis))) :
             (min(water_illum, vec3(1.0)) * 0.32);
         float soft_foam = wake_foam / (wake_foam + 0.45);
         float foam_alpha = smoothstep(0.025, 0.78, soft_foam) * 0.28;
@@ -818,10 +814,10 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     }
 
     // 3. Animated sunlit underwater caustics with Snell projection, ripple perturbation, and
-    // Snell-refracted RT sun shadow visibility + surface luminance guard (never glows in shadows/night).
+    // path-traced seabed sun visibility + surface luminance guard (never glows in shadows/night).
     vec3 caustic_add = vec3(0.0);
     float caustic_lum_guard = smoothstep(0.004, 0.04, seabed_lum);
-    if (has_valid_sun && caustic_lum_guard > 0.01 &&
+    if (has_valid_sun && pt_sun_vis > 0.02 && caustic_lum_guard > 0.01 &&
         !deep_open && vert_depth > 0.02 && vert_depth < 2.4 && t_water < 34.0)
     {
         float ndotl = max(dot(n_seabed, -refr_in), 0.0);
@@ -829,7 +825,7 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
         float depth_env = smoothstep(0.02, 0.25, vert_depth) * exp(-vert_depth * 0.45);
         // Fade caustics gently at distance to avoid sub-pixel aliasing and distant RT rays.
         float dist_fade = (1.0 - smoothstep(12.0, 34.0, t_water));
-        float env = ndotl * depth_env * dist_fade * caustic_lum_guard;
+        float env = ndotl * depth_env * dist_fade * caustic_lum_guard * pt_sun_vis;
 
         if (env > 0.02)
         {
@@ -841,32 +837,16 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
 
             if (max(c_rgb.r, max(c_rgb.g, c_rgb.b)) > 0.05)
             {
-                if (!sun_vis_traced)
-                {
-                    sun_vis_refr = max(lt2_through(p_entry + vec3(0.0, 0.0, 0.015), sun_dir, sun_reach,
-                        LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)), vec3(0.0));
-                    sun_vis_traced = true;
-                }
-
-                if (any(greaterThan(sun_vis_refr, vec3(1.0e-4))))
-                {
-                    vec3 albedo = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], at, 0).rgb;
-                    if (dot(albedo, vec3(1.0)) < 1.0e-3)
-                        albedo = clamp(behind * 0.5, vec3(0.08), vec3(0.70));
-                    else
-                        albedo = clamp(albedo, vec3(0.05), vec3(0.95));
-
-                    // Attenuate caustic light along both downward sun path and upward view path.
-                    float down_path = vert_depth / max(-refr_in.z, 0.25);
-                    vec3 caustic_T = exp(-sigma_a * min(optical_depth + down_path * 0.55, 10.0));
-                    vec3 sun_caustic = (albedo * (1.0 / 3.14159265)) * sun_col * sun_vis_refr * c_rgb *
-                        caustic_T * (env * 1.80 * wake_caustic_boost);
-                    // Gentle highlight knee keeps shallow reef caustics crisp without clipping.
-                    float sc_lum = lt2_luminance(sun_caustic);
-                    if (sc_lum > 1.8)
-                        sun_caustic *= (1.8 + 0.35 * (sc_lum - 1.8)) / sc_lum;
-                    caustic_add += sun_caustic;
-                }
+                // Attenuate caustic light along both downward sun path and upward view path.
+                float down_path = vert_depth / max(-refr_in.z, 0.25);
+                vec3 caustic_T = exp(-sigma_a * min(optical_depth + down_path * 0.55, 10.0));
+                vec3 sun_caustic = (seabed_albedo * (1.0 / 3.14159265)) * sun_col * c_rgb *
+                    caustic_T * (env * 1.80 * wake_caustic_boost);
+                // Gentle highlight knee keeps shallow reef caustics crisp without clipping.
+                float sc_lum = lt2_luminance(sun_caustic);
+                if (sc_lum > 1.8)
+                    sun_caustic *= (1.8 + 0.35 * (sc_lum - 1.8)) / sc_lum;
+                caustic_add += sun_caustic;
             }
         }
     }

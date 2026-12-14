@@ -1076,6 +1076,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_fused.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_half_resolve.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace_posfetch.comp") ||
@@ -1089,7 +1090,6 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		!strcmp(base_name, "lt2_reflect_glass_shade_model.comp") ||
 		!strcmp(base_name, "lt2_reflect_water_trace.comp") ||
 		!strcmp(base_name, "lt2_reflect_water_shade.comp") ||
-		!strcmp(base_name, "lt2_glass.comp") ||
 		!strcmp(base_name, "lt2_lights_air.comp") ||
 		!strcmp(base_name, "lt2_volume_sun.comp"))
 	{

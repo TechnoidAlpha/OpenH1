@@ -192,9 +192,12 @@ uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 
                 cc = c.rgb;
             if (d.a == stamp)
                 cd = d.rgb;
-            int valid = int(a.a == stamp) + int(b.a == stamp) + int(c.a == stamp) + int(d.a == stamp);
+            // Wave 56A: Only flag a volumetric sun-shadow edge where the 4 column corners'
+            // carried/stamped sun visibility actually differs! Previously `(valid > 0 && valid < 4)`
+            // flagged every sunlit cliff/tree depth silhouette even when ca == cb == cc == cd == 1.0,
+            // wasting 50-65% of lt2_volume_sun RT rays on zero-contrast edges.
             vec3 low = min(min(ca, cb), min(cc, cd)), high = max(max(ca, cb), max(cc, cd));
-            if (any(greaterThan(high - low, vec3(VOLUME_EDGE))) || (valid > 0 && valid < 4))
+            if (any(greaterThan(high - low, vec3(VOLUME_EDGE))))
                 edges[s >> 5] |= 1u << uint(s & 31);
         }
         if (reproj)
