@@ -12,9 +12,14 @@
 #include "lt2_common.glsl"
 #include "pt_display.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 16, local_size_y = 16) in;
 
 #define LT2_BLOOM_BASE (LT2_IMAGE_OWN_EFFECTS + 1)
+
+shared vec3 s_m0[16][16];
+shared vec3 s_m1[8][8];
+shared vec3 s_m2[4][4];
+shared vec3 s_m3[2][2];
 
 float bloom_luma(vec3 c)
 {
@@ -83,10 +88,7 @@ vec3 sample_src(uint src_slot, vec2 uv, vec2 uv_min, vec2 uv_max, bool first_mip
 
 void main()
 {
-    ivec2 dst_px = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(dst_px, own.dst_size.xy)))
-        return;
-
+    uint mode = own.params.x;
     uint src_slot = own.params.y;
     uint dst_slot = own.params.z;
 
@@ -94,13 +96,93 @@ void main()
     vec2 inv_tex = 1.0 / tex_size;
     vec2 rect_min = vec2(own.src_rect.xy);
     vec2 rect_size = vec2(max(own.src_rect.zw - own.src_rect.xy, ivec2(1)));
-
-    vec2 uv = (rect_min + ((vec2(dst_px) + 0.5) / vec2(own.dst_size.xy)) * rect_size) * inv_tex;
     vec2 uv_min = (rect_min + 0.5) * inv_tex;
     vec2 uv_max = (vec2(own.src_rect.zw) - 0.5) * inv_tex;
     vec2 d = inv_tex * max(rect_size / (2.0 * vec2(own.dst_size.xy)), vec2(1.0));
 
-    bool first_mip = (own.params.x != 0u);
+    // Wave 51: Single-Pass Downsampler (SPD) computes all 5 bloom mips (0..4) in ONE 16x16
+    // LDS workgroup dispatch with zero inter-mip VRAM round-trips and zero inter-mip barriers.
+    if (mode == 2u)
+    {
+        ivec2 dst0 = own.dst_size.xy;
+        ivec2 p0 = ivec2(gl_GlobalInvocationID.xy);
+        ivec2 p0_c = min(p0, max(dst0 - 1, ivec2(0)));
+        uint lx = gl_LocalInvocationID.x;
+        uint ly = gl_LocalInvocationID.y;
+        vec2 uv = (rect_min + ((vec2(p0_c) + 0.5) / vec2(dst0)) * rect_size) * inv_tex;
+
+        vec3 g  = sample_src(src_slot, uv,                        uv_min, uv_max, true);
+        vec3 d0 = sample_src(src_slot, uv + vec2(-1.0, -1.0) * d, uv_min, uv_max, true);
+        vec3 e0 = sample_src(src_slot, uv + vec2( 1.0, -1.0) * d, uv_min, uv_max, true);
+        vec3 i0 = sample_src(src_slot, uv + vec2(-1.0,  1.0) * d, uv_min, uv_max, true);
+        vec3 j0 = sample_src(src_slot, uv + vec2( 1.0,  1.0) * d, uv_min, uv_max, true);
+
+        float wg = 0.5   / (1.0 + bloom_luma(g));
+        float w0 = 0.125 / (1.0 + bloom_luma(d0));
+        float w1 = 0.125 / (1.0 + bloom_luma(e0));
+        float w2 = 0.125 / (1.0 + bloom_luma(i0));
+        float w3 = 0.125 / (1.0 + bloom_luma(j0));
+        vec3 c0 = max((g * wg + d0 * w0 + e0 * w1 + i0 * w2 + j0 * w3) /
+            max(wg + w0 + w1 + w2 + w3, 1.0e-5), vec3(0.0));
+        s_m0[ly][lx] = c0;
+        if (p0.x < dst0.x && p0.y < dst0.y)
+            imageStore(lt2_float_out[nonuniformEXT(dst_slot)], p0, vec4(c0, 1.0));
+        barrier();
+
+        ivec2 dst1 = (dst0 + 1) >> 1;
+        ivec2 dst2 = (dst1 + 1) >> 1;
+        ivec2 dst3 = (dst2 + 1) >> 1;
+        ivec2 dst4 = (dst3 + 1) >> 1;
+
+        if (lx < 8u && ly < 8u)
+        {
+            vec3 c1 = 0.25 * (s_m0[ly * 2u][lx * 2u] + s_m0[ly * 2u][lx * 2u + 1u] +
+                s_m0[ly * 2u + 1u][lx * 2u] + s_m0[ly * 2u + 1u][lx * 2u + 1u]);
+            s_m1[ly][lx] = c1;
+            ivec2 p1 = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(lx, ly);
+            if (p1.x < dst1.x && p1.y < dst1.y)
+                imageStore(lt2_float_out[nonuniformEXT(dst_slot + 1u)], p1, vec4(c1, 1.0));
+        }
+        barrier();
+
+        if (lx < 4u && ly < 4u)
+        {
+            vec3 c2 = 0.25 * (s_m1[ly * 2u][lx * 2u] + s_m1[ly * 2u][lx * 2u + 1u] +
+                s_m1[ly * 2u + 1u][lx * 2u] + s_m1[ly * 2u + 1u][lx * 2u + 1u]);
+            s_m2[ly][lx] = c2;
+            ivec2 p2 = ivec2(gl_WorkGroupID.xy) * 4 + ivec2(lx, ly);
+            if (p2.x < dst2.x && p2.y < dst2.y)
+                imageStore(lt2_float_out[nonuniformEXT(dst_slot + 2u)], p2, vec4(c2, 1.0));
+        }
+        barrier();
+
+        if (lx < 2u && ly < 2u)
+        {
+            vec3 c3 = 0.25 * (s_m2[ly * 2u][lx * 2u] + s_m2[ly * 2u][lx * 2u + 1u] +
+                s_m2[ly * 2u + 1u][lx * 2u] + s_m2[ly * 2u + 1u][lx * 2u + 1u]);
+            s_m3[ly][lx] = c3;
+            ivec2 p3 = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(lx, ly);
+            if (p3.x < dst3.x && p3.y < dst3.y)
+                imageStore(lt2_float_out[nonuniformEXT(dst_slot + 3u)], p3, vec4(c3, 1.0));
+        }
+        barrier();
+
+        if (lx == 0u && ly == 0u)
+        {
+            vec3 c4 = 0.25 * (s_m3[0][0] + s_m3[0][1] + s_m3[1][0] + s_m3[1][1]);
+            ivec2 p4 = ivec2(gl_WorkGroupID.xy);
+            if (p4.x < dst4.x && p4.y < dst4.y)
+                imageStore(lt2_float_out[nonuniformEXT(dst_slot + 4u)], p4, vec4(c4, 1.0));
+        }
+        return;
+    }
+
+    ivec2 dst_px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(dst_px, own.dst_size.xy)))
+        return;
+
+    vec2 uv = (rect_min + ((vec2(dst_px) + 0.5) / vec2(own.dst_size.xy)) * rect_size) * inv_tex;
+    bool first_mip = (mode != 0u);
     vec3 out_col;
     if (first_mip)
     {

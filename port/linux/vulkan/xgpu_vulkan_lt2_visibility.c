@@ -715,6 +715,41 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 
 	if (bloom_ok)
 	{
+		int spd_ok = PT_BLOOM_MIPS == 5 && visibility.bloom_w[0] >= 16u && visibility.bloom_h[0] >= 16u &&
+			visibility.bloom_w[1] == ((visibility.bloom_w[0] + 1u) >> 1) && visibility.bloom_h[1] == ((visibility.bloom_h[0] + 1u) >> 1) &&
+			visibility.bloom_w[2] == ((visibility.bloom_w[1] + 1u) >> 1) && visibility.bloom_h[2] == ((visibility.bloom_h[1] + 1u) >> 1) &&
+			visibility.bloom_w[3] == ((visibility.bloom_w[2] + 1u) >> 1) && visibility.bloom_h[3] == ((visibility.bloom_h[2] + 1u) >> 1) &&
+			visibility.bloom_w[4] == ((visibility.bloom_w[3] + 1u) >> 1) && visibility.bloom_h[4] == ((visibility.bloom_h[3] + 1u) >> 1);
+
+		if (spd_ok)
+		{
+			struct
+			{
+				int32_t src_rect[4];
+				int32_t dst_size[4];
+				uint32_t params[4];
+			} down_own;
+			uint32_t groups[3];
+			int written[5] = {
+				PT_BLOOM_SLOT_BASE + 0, PT_BLOOM_SLOT_BASE + 1, PT_BLOOM_SLOT_BASE + 2,
+				PT_BLOOM_SLOT_BASE + 3, PT_BLOOM_SLOT_BASE + 4
+			};
+
+			memset(&down_own, 0, sizeof(down_own));
+			memcpy(down_own.src_rect, rect, sizeof(rect));
+			down_own.dst_size[0] = (int32_t)visibility.bloom_w[0];
+			down_own.dst_size[1] = (int32_t)visibility.bloom_h[0];
+			down_own.params[0] = 2u;
+			down_own.params[1] = (uint32_t)(src_is_rr ? (LT2_IMAGE_OWN_EFFECTS + 7) : (LT2_IMAGE_OWN_EFFECTS + 1));
+			down_own.params[2] = (uint32_t)PT_BLOOM_SLOT_BASE;
+			down_own.params[3] = linear_target ? 1u : 0u;
+			groups[0] = (visibility.bloom_w[0] + 15u) / 16u;
+			groups[1] = (visibility.bloom_h[0] + 15u) / 16u;
+			groups[2] = 1u;
+			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_down.comp", groups,
+				&down_own, sizeof(down_own), written, 5);
+		}
+		else
 		for (k = 0; k < PT_BLOOM_MIPS && bloom_ok; k++)
 		{
 			struct
@@ -742,8 +777,8 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 				(uint32_t)(PT_BLOOM_SLOT_BASE + k - 1);
 			down_own.params[2] = (uint32_t)(PT_BLOOM_SLOT_BASE + k);
 			down_own.params[3] = (k == 0 && linear_target) ? 1u : 0u;
-			groups[0] = (visibility.bloom_w[k] + 7u) / 8u;
-			groups[1] = (visibility.bloom_h[k] + 7u) / 8u;
+			groups[0] = (visibility.bloom_w[k] + 15u) / 16u;
+			groups[1] = (visibility.bloom_h[k] + 15u) / 16u;
 			groups[2] = 1u;
 			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_down.comp", groups,
 				&down_own, sizeof(down_own), &written, 1);

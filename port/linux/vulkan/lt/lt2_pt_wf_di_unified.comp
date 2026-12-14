@@ -117,89 +117,31 @@ void main()
     uvec4 surf = uvec4(0u);
     uint guide_w = 0u;
     bool active_px = false;
-    bool fast_matte_active = false;
     if (in_bounds)
     {
-        bool handled_fast = false;
-        if (!rr_guides && use_grid)
+        uvec4 words, guide;
+        if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
         {
-            uvec4 w_a = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-            if ((w_a.y & LT2_INPUT_PRESENT) == 0u ||
-                any(lessThan(pixel, pass.corners.xy)) ||
-                any(greaterThanEqual(pixel, pass.corners.zw)))
+            imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
+            imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], di_px, uvec4(0u));
+            if (rr_guides)
             {
-                imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
-                imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], di_px, uvec4(0u));
-                if (!SPEC_VIS_MASK)
-                    return;
-                handled_fast = true;
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
             }
-            else
-            {
-                uvec4 g_a = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
-                uint k_a = g_a.z & 0x3fffu;
-                bool hk_a = (g_a.z & 0x8000u) != 0u && k_a != 0u;
-                uint mat_a = hk_a ? (k_a - 1u) : LT2_MATERIALS_MOST;
-                if (w_a.w == 0u && hk_a && (g_a.y & (1u << 30u)) != 0u &&
-                    (g_a.z & 0xFF000000u) == 0u && pass.weather_params.z == 0.0 &&
-                    (mat_a >= LT2_MATERIALS_MOST ||
-                     lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_a * LT2_MATERIALS_WORDS] == 0u))
-                {
-                    float d_a = uintBitsToFloat(w_a.z);
-                    if (d_a > 0.0 && !isnan(d_a) && !isinf(d_a))
-                    {
-                        uint mtag = (g_a.z ^ (g_a.z >> 7u)) & 0x1Fu;
-                        uint r8 = (g_a.z >> 16u) & 0xFFu;
-                        uint ts = (w_a.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
-                        uint b16 = packSnorm4x8(vec4(unpackSnorm2x16(g_a.x), 0.0, 0.0)) & 0xFFFFu;
-                        surf = uvec4(w_a.x, w_a.z, 0u, mtag | (r8 << 7u) | ts | (b16 << 16u));
-                        imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
-                        v.owner = 0u;
-                        v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, 0u) * d_a;
-                        v.v = vec3(0.0);
-                        v.face = vec3(0.0, 0.0, 1.0);
-                        v.n = vec3(0.0, 0.0, 1.0);
-                        v.roughness = float(r8) * (1.0 / 255.0);
-                        v.f0 = vec3(0.0);
-                        v.f90 = vec3(0.0);
-                        v.diffuse = vec3(1.0);
-                        v.foliage = false;
-                        v.instance = 0xffffffffu;
-                        v.triangle = LT2_BAKE_NO_TRIANGLE;
-                        v.cone = vec2(max(d_a * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
-                        active_px = true;
-                        fast_matte_active = true;
-                        handled_fast = true;
-                    }
-                }
-            }
+            if (!SPEC_VIS_MASK)
+                return;
         }
-        if (!handled_fast)
+        else
         {
-            uvec4 words, guide;
-            if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
-            {
-                imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
-                imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], di_px, uvec4(0u));
-                if (rr_guides)
-                {
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
-                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
-                }
-                if (!SPEC_VIS_MASK)
-                    return;
-            }
-            else
-            {
-                surf = wf_surf_pack(words, guide, v);
-                guide_w = guide.w;
-                imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
-                if ((surf.w & WF_SURF_FLAG_HAS_MAT) != 0u)
-                    imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
-                active_px = true;
-            }
+            surf = wf_surf_pack(words, guide, v);
+            guide_w = guide.w;
+            imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
+            if ((surf.w & WF_SURF_FLAG_HAS_MAT) != 0u)
+                imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
+            active_px = true;
         }
     }
 
@@ -366,8 +308,7 @@ void main()
         (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
         wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC &&
         abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
-        (!checker || ((prev_surf.w >> 16u) == (surf.w >> 16u)) ||
-            dot(fast_matte_active ? wf_unpack_bump16(surf.w >> 16u) : v.n, wf_unpack_bump16(prev_surf.w >> 16u)) > 0.96) &&
+        (!checker || dot(v.n, wf_unpack_bump16(prev_surf.w >> 16u)) > 0.96) &&
         ((tile_phase & 3u) != 0u))
     {
         if (v.roughness >= 0.20)
@@ -376,28 +317,9 @@ void main()
         {
             vec3 prev_to_eye = pass.previous[0].xyz - v.p;
             float prev_d2 = dot(prev_to_eye, prev_to_eye);
-            vec3 view_dir = fast_matte_active ? normalize(pass.camera[0].xyz - v.p) : v.v;
-            if (prev_d2 > 1.0e-12 && dot(view_dir, prev_to_eye * inversesqrt(prev_d2)) > 0.999)
+            if (prev_d2 > 1.0e-12 && dot(v.v, prev_to_eye * inversesqrt(prev_d2)) > 0.999)
                 fresh_skip = true;
         }
-    }
-
-    // Wave 50: Fast-matte static-BSP pixels defer v.v/v.face/v.n unpack until after fresh_skip
-    // so 75% of tiles pass through prev_res with zero normalizations and zero SPECULAR/PT_MAT traffic.
-    if (fast_matte_active && (!fresh_skip || !has_prev || wf_di_rg32_cls(prev_res) != WF_DI_CLASS_STATIC ||
-        !(wf_di_rg32_W(prev_res) > 0.0) || !(wf_di_rg32_target(prev_res) > 0.0)))
-    {
-        v.v = normalize(pass.camera[0].xyz - v.p);
-        v.face = lt2_unfold(unpackSnorm2x16(surf.x));
-        float fv_m = dot(v.face, v.v);
-        if (fv_m < 0.0)
-            v.face = wf_surf_two_sided(surf) ? -v.face : normalize(v.face + v.v * (0.02 - fv_m));
-        v.n = wf_unpack_bump16(surf.w >> 16u);
-        float nv_m = dot(v.n, v.v);
-        if (nv_m <= 0.0)
-            v.n = normalize(v.n + v.v * (0.02 - nv_m));
-        if (dot(v.n, v.face) <= 0.0)
-            v.n = v.face;
     }
 
     // The persistent stream only contains static local lamps. Directional suns and
@@ -474,8 +396,7 @@ void main()
                     bool bsp_stable = (v.owner == 0u &&
                         abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08);
                     if (use_regir_cell)
-                        draws = (bsp_stable && prev_M_hint >= 8u) ? 1 :
-                            ((bsp_stable && prev_M_hint >= 4u) ? 2 : 4);
+                        draws = (bsp_stable && prev_M_hint >= 4u) ? 1 : 2;
                     else
                         draws = (bsp_stable && prev_M_hint >= 12u) ? 2 :
                             ((bsp_stable && prev_M_hint >= 6u) ? 4 : 6);
@@ -488,7 +409,7 @@ void main()
                 }
                 else if (use_regir_cell)
                 {
-                    draws = 4;
+                    draws = 2;
                 }
             }
 #ifdef WF_PROBE

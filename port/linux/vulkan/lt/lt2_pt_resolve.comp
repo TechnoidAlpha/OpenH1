@@ -400,6 +400,7 @@ void main()
         present = valid && (words.y & LT2_INPUT_PRESENT) != 0u && depth > 0.0;
     }
     bool fuse_compose = (own.seed.w & 32768u) != 0u;
+    bool pack_len_in_light = SPEC_WF_HALF_UP && fuse_compose;
     ivec2 gloss = ivec2(pass.size.x, 0);
 
     // Pure-sky tiles skip all tile loading, barriers, history fetches, and spatial filtering.
@@ -407,10 +408,13 @@ void main()
     {
         if (!valid)
             return;
-        if (SPEC_WF_SURF)
-            imageStore(lt2_float_out[PT_SURFACE_NOW], p, vec4(0.0));
-        else
-            imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(0u, words.z, words.w, 0u));
+        if (!pack_len_in_light)
+        {
+            if (SPEC_WF_SURF)
+                imageStore(lt2_float_out[PT_SURFACE_NOW], p, vec4(0.0));
+            else
+                imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(0u, words.z, words.w, 0u));
+        }
         if (fuse_compose)
             wf_compose_sky(p, (own.seed.w & 65536u) != 0u, (own.seed.w & 131072u) != 0u, false);
         else
@@ -425,10 +429,12 @@ void main()
 
     ivec2 h0 = ivec2(0);
     vec4 diffuse = vec4(0.0), specular = vec4(0.0);
+    vec4 prev_d_cached = vec4(0.0);
     uvec4 guide = uvec4(0u);
     uint mesh = 0u, material = 0u, identity = 0u, mat_tag = 0u;
     vec3 normal = vec3(0.0), face = vec3(0.0), point = vec3(0.0);
     bool world = false, weapon = false, have_hist = false, px_has_spec = false;
+    bool px_active = !SPEC_WF_CHECKER || pt_checker_active(p);
     uint hist_frames = 0u;
     ivec2 old = ivec2(0);
     float roughness = 0.0, broad = 0.0;
@@ -466,7 +472,14 @@ void main()
             int base_count = world ? 20 : max(base_gloss, 8);
             if (own.seed.x != 0u && previous_pixel(p, point, words.w, motion_word, old))
             {
-                float prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).r;
+                float prev_len_f;
+                if (pack_len_in_light)
+                {
+                    prev_d_cached = lt2_fetch(PT_LIGHT_BEFORE, old);
+                    prev_len_f = prev_d_cached.a;
+                }
+                else
+                    prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).r;
                 if (prev_len_f >= 0.5)
                 {
                     uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, old);
@@ -484,7 +497,10 @@ void main()
             bool converged = have_hist && hist_frames >= 4u;
             bool deep_conv = have_hist && hist_frames >= 8u;
             count = deep_conv ? 4 : (converged ? 8 : base_count);
-            gloss_count = !px_has_spec ? 0 : (deep_conv ? 4 : (converged ? 8 : base_gloss));
+            // Wave 51: On converged off-parity checkerboard pixels (hist_frames >= 2), w_off_s is
+            // identically 0.0 (exact specular history hold), so skip all specular neighbor taps.
+            gloss_count = (!px_has_spec || (SPEC_WF_CHECKER && !px_active && have_hist && hist_frames >= 2u))
+                ? 0 : (deep_conv ? 4 : (converged ? 8 : base_gloss));
             px_need_border = !have_hist || hist_frames < 12u || !world;
         }
     }
@@ -586,7 +602,6 @@ void main()
     bool tile_has_spec = (tile_flags & 2u) != 0u;
     bool tile_no_border = SPEC_WF_HALF_UP && (tile_flags & 4u) == 0u;
 
-    bool px_active = !SPEC_WF_CHECKER || pt_checker_active(p);
     if (SPEC_WF_HALF_UP)
     {
         ivec2 rect_sz = pass.rectangle.zw - pass.rectangle.xy;
@@ -882,7 +897,7 @@ void main()
         {
             uint cap = lt2_first_person(words.w) ? 4u : world ? 24u : 12u;
             length_frames = min(hist_frames + 1u, cap);
-            vec4 previous_d = lt2_fetch(PT_LIGHT_BEFORE, old);
+            vec4 previous_d = pack_len_in_light ? prev_d_cached : lt2_fetch(PT_LIGHT_BEFORE, old);
             vec3 d = previous_d.rgb;
             vec3 s = px_has_spec ? lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb : vec3(0.0);
             if (SPEC_WF_CHECKER && !px_active)
@@ -963,7 +978,9 @@ void main()
             }
         }
     }
-    if (SPEC_WF_SURF)
+    if (pack_len_in_light)
+        diffuse.a = float(length_frames);
+    else if (SPEC_WF_SURF)
         imageStore(lt2_float_out[PT_SURFACE_NOW], p, vec4(float(length_frames), 0.0, 0.0, 0.0));
     else
         imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(guide.x, words.z, words.w, identity | (length_frames << 24u)));
