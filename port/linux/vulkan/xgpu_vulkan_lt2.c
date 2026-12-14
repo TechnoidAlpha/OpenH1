@@ -2863,10 +2863,12 @@ void xgpu_vulkan_lt2_air_async_wait(void)
 
 void xgpu_vulkan_lt2_air_async_cancel(void)
 {
+	/* Cancel ONLY un-kicked pending async snapshots (e.g. menu/native transitions);
+	 * never wipe pt.regir_async_in_flight or pt.regir_async_ready, because PREPASS_BEGIN
+	 * calls cancel() right before wait() on every frame to drop un-kicked work while
+	 * still awaiting and harvesting the already-kicked prior frame's async compute! */
 	pt.sharc_async_pending = 0;
 	pt.regir_async_pending = 0;
-	pt.regir_async_in_flight = 0;
-	pt.regir_async_ready = 0;
 	lt2_pt_async_kept_valid = 0;
 	if (!lt2_air_kept_valid)
 		return;

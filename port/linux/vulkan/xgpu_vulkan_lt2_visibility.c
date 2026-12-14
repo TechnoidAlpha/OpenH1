@@ -517,9 +517,10 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		uint32_t h = (uint32_t)(rect[3] - rect[1]);
 		int ready = (w >= 4u && h >= 4u);
 
-		/* At >= 1440p output (>= 2560x1440), start mip 0 at quarter-res (640x360 at 1440p,
-		 * 960x540 at 4K) to match 1080p's relative bloom footprint and cut downsample + upsample 4x. */
-		if (w >= 2560u && h >= 1440u)
+		/* At >= 900p internal render (1707x960 FSR Quality for 1440p, 1920x1080 DLSS for 4K,
+		 * native 1440p, native 4K), start mip 0 at quarter-res (427x240..960x540) with an
+		 * exact 4-tap 4x4 Karis downsample in lt2_pt_bloom_down.comp, cutting bloom BW 4x. */
+		if (w >= 1600u && h >= 900u)
 		{
 			w = (w + 1u) / 2u;
 			h = (h + 1u) / 2u;
