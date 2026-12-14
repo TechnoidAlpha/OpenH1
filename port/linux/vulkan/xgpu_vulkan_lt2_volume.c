@@ -421,17 +421,19 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	}
 
 	/* Pure PT runs at scale 1 (full render res); trace sun-in-fog / volumetric beams at
-	   half-res (> 720p) or quarter-res (>= 4K, 960x540 — matching 1080p half-res density)
+	   half-res (> 720p), third-res (>= 900p / 1440p FSR, 569x320), or quarter-res (>= 4K, 960x540)
 	   and bilateral-upsample in read (lt2_pt_wf_compose.glsl / lt2_light_read.glsl).
-	   HALO_LT2_VOLUME_SCALE=1|2|4 overrides for A/B comparison. */
+	   HALO_LT2_VOLUME_SCALE=1|2|3|4 overrides for A/B comparison. */
 	if (frame->scale == 1)
 	{
-		if (volume.vol_scale == 1 || volume.vol_scale == 2 || volume.vol_scale == 4)
+		if (volume.vol_scale >= 1 && volume.vol_scale <= 4)
 			vol_scale = volume.vol_scale;
 		else
 		{
 			uint64_t px_area = (uint64_t)frame->width * frame->height;
-			vol_scale = (px_area >= 3840u * 2160u) ? 4 : (px_area > 1280u * 720u) ? 2 : 1;
+			vol_scale = (px_area >= 3840u * 2160u) ? 4 :
+				(px_area >= 1600u * 900u) ? 3 :
+				(px_area > 1280u * 720u) ? 2 : 1;
 		}
 	}
 	else
@@ -455,7 +457,8 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	groups[1] = (uint32_t)(ry1 - ry0 + 7) / 8;
 	groups[2] = 1;
 	{
-		uint32_t vol_spec = ((own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0) ? 1u : 0u) |
+		uint32_t vol_spec = ((own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
+			!xgpu_vulkan_lt2_sky_pvs_culled()) ? 1u : 0u) |
 			(beam_count_u32 > 0u ? 2u : 0u);
 		char key[40];
 

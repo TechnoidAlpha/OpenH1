@@ -4545,7 +4545,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		{
 			if (!xgpu_vulkan_lt2_lights_air_needed(frame))
 				*air_kicked = 2;
-			else if ((rr || lt2.upscaler_recent > 0) && xgpu_vulkan_lt2_lights_air_use_async(frame))
+			else if (xgpu_vulkan_lt2_lights_air_use_async(frame))
 				*air_kicked = 3;
 			else
 			{
@@ -5282,8 +5282,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			xgpu_vulkan_lt2_reflect_keep(&frame, rr && !resolved ? 2 : 1);
 			/* If this frame reused the prior frame's async air grid, stage this frame's
 			 * air pass on a sanitized private snapshot (only CONCURRENT air slots bound)
-			 * to kick onto vk.async_queue right before DLSS Ray Reconstruction or FSR 4. */
-			if (air_kicked == 3 && (rr || lt2.upscaler_recent > 0) && xgpu_vulkan_async_compute_available())
+			 * to kick onto vk.async_queue right before DLSS Ray Reconstruction / FSR 4
+			 * (or immediately on native frames to overlap with transparents, SMAA & bloom). */
+			if (air_kicked == 3 && xgpu_vulkan_async_compute_available())
 			{
 				memset(&lt2_air_kept_internal, 0, sizeof(lt2_air_kept_internal));
 				lt2_air_kept_internal.images[LT2_IMAGE_INPUTS] = internal.images[LT2_IMAGE_INPUTS];
@@ -5304,6 +5305,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				lt2_air_kept.pass = pass;
 				lt2_air_kept_valid = xgpu_vulkan_lt2_lights_air_queue_dlss(&lt2_air_kept);
 				lt2_air_kept.pass = NULL;
+				if (lt2_air_kept_valid && !rr && lt2.upscaler_recent == 0)
+					xgpu_vulkan_lt2_air_async_kick();
 			}
 		}
 		else
