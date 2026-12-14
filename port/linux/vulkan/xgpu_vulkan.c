@@ -16195,13 +16195,14 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	vk.gpu_count = count;
 	vk.queue_family = families_chosen[chosen];
 	{
-		/* Wave 74: Enable async compute with scoped CONCURRENT sharing (only tiny froxel air/weather
-		   images set async_image_hint(1); zero full-res G-buffers or render targets) on BOTH AMD
-		   and NVIDIA, and only kick when volumetric air overlaps DLSS-RR / FSR 4 / post-FX
-		   (never split graphics mid-frame for 0.04 ms sharc+regir alone). */
+		/* Wave 74: Enable async compute with scoped CONCURRENT sharing by default on AMD RDNA
+		   (dedicated ACE queues: 120 FPS on 8060S c40 FSR). On NVIDIA Ada, A/B benchmarks proved
+		   a second queue + CONCURRENT buffers slow DLSS-RR (+0.31 ms) and Wavefront PT (+0.45 ms)
+		   even when strictly scoped to air overlap, so keep NVIDIA opt-in (HALO_VK_ASYNC_COMPUTE=1). */
 		const char *async_env = getenv("HALO_VK_ASYNC_COMPUTE");
+		int is_amd = properties[chosen].vendorID == 0x1002u;
 		int async_enabled = options->create_device == NULL &&
-			(async_env ? (strcmp(async_env, "1") == 0) : 1);
+			(async_env ? (strcmp(async_env, "1") == 0) : is_amd);
 
 		vk.async_images_concurrent = async_enabled;
 		if (async_enabled && async_families[chosen] != UINT32_MAX &&
