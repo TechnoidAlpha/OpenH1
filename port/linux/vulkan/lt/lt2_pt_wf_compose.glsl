@@ -251,10 +251,10 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
     }
 }
 
-void wf_compose_opaque_at(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,
-    vec3 diff_albedo, vec3 diffuse, vec3 specular, bool air_on, bool rr_target)
+void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,
+    vec3 diff_albedo, vec3 diffuse, vec3 specular, bool air_on, bool rr_target, bool has_emission)
 {
-    vec3 em = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
+    vec3 em = has_emission ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0)) : vec3(0.0);
     float em_peak = max(em.r, max(em.g, em.b));
     if (em_peak > 1.2)
     {
@@ -313,10 +313,22 @@ void wf_compose_opaque_at(ivec2 pixel, uvec4 words, vec3 point_in, bool have_poi
     wf_compose_store_pre_transp(pixel, out_rgb, em_peak);
 }
 
+void wf_compose_opaque_at(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,
+    vec3 diff_albedo, vec3 diffuse, vec3 specular, bool air_on, bool rr_target)
+{
+    wf_compose_opaque_at_em(pixel, words, point_in, have_point, diff_albedo, diffuse, specular, air_on, rr_target, true);
+}
+
 void wf_compose_opaque(ivec2 pixel, uvec4 words, vec3 diff_albedo, vec3 diffuse, vec3 specular,
     bool air_on, bool rr_target)
 {
-    wf_compose_opaque_at(pixel, words, vec3(0.0), false, diff_albedo, diffuse, specular, air_on, rr_target);
+    wf_compose_opaque_at_em(pixel, words, vec3(0.0), false, diff_albedo, diffuse, specular, air_on, rr_target, true);
+}
+
+void wf_compose_opaque_em(ivec2 pixel, uvec4 words, vec3 diff_albedo, vec3 diffuse, vec3 specular,
+    bool air_on, bool rr_target, bool has_emission)
+{
+    wf_compose_opaque_at_em(pixel, words, vec3(0.0), false, diff_albedo, diffuse, specular, air_on, rr_target, has_emission);
 }
 
 #endif

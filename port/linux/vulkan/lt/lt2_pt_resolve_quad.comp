@@ -190,6 +190,7 @@ void main()
     bool present = valid && surf.z != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
     uvec4 words = uvec4(surf.x, present ? LT2_INPUT_PRESENT : 0u, surf.z, surf.w);
     bool fuse_compose = (own.seed.w & 32768u) != 0u;
+    bool packed_rg32 = (own.seed.w & 262144u) != 0u;
     ivec2 gloss = ivec2(pass.size.x, 0);
 
     // Pure-sky tiles skip all anchor loading, barriers, history fetches, and filtering.
@@ -202,8 +203,13 @@ void main()
             wf_compose_sky(p, (own.seed.w & 65536u) != 0u, (own.seed.w & 131072u) != 0u, false);
         else
         {
-            imageStore(lt2_float_out[PT_LIGHT_NOW], p, vec4(0.0));
-            imageStore(lt2_float_out[PT_LIGHT_NOW], p + gloss, vec4(0.0, 0.0, 0.0, 1.0));
+            if (packed_rg32)
+                imageStore(lt2_uint_out[PT_LIGHT_NOW], p, uvec4(0u));
+            else
+            {
+                imageStore(lt2_float_out[PT_LIGHT_NOW], p, vec4(0.0));
+                imageStore(lt2_float_out[PT_LIGHT_NOW], p + gloss, vec4(0.0, 0.0, 0.0, 1.0));
+            }
         }
         return;
     }
@@ -321,29 +327,12 @@ void main()
     {
         length_frames = 1u;
         const f16vec3 luma16 = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
-        vec3 face32 = vec3(face);
-        float plane = dot(face32, point - pass.camera[0].xyz);
+        float plane = 0.0;
         float f_dot_r0 = 0.0, f_dot_dx = 0.0, f_dot_dy = 0.0;
         float r02 = 1.0, r0_dx = 0.0, r0_dy = 0.0, dx2 = 0.0, dy2 = 0.0, dx_dy = 0.0;
+        bool have_plane = false;
         float plane_tol = max(0.0001, 0.001 * depth);
         float depth_tol = 0.008 * depth;
-        if (world)
-        {
-            vec2 low = vec2(pass.corners.xy), csz = vec2(pass.corners.zw) - low;
-            vec2 scr = (vec2(p) + 0.5 - low) * 2.0 / csz - 1.0;
-            vec3 r0 = pass.camera[1].xyz + pass.camera[2].xyz * scr.x + pass.camera[3].xyz * scr.y;
-            vec3 dr_dx = pass.camera[2].xyz * (2.0 / csz.x);
-            vec3 dr_dy = pass.camera[3].xyz * (2.0 / csz.y);
-            f_dot_r0 = dot(face32, r0);
-            f_dot_dx = dot(face32, dr_dx);
-            f_dot_dy = dot(face32, dr_dy);
-            r02 = dot(r0, r0);
-            r0_dx = dot(r0, dr_dx);
-            r0_dy = dot(r0, dr_dy);
-            dx2 = dot(dr_dx, dr_dx);
-            dy2 = dot(dr_dy, dr_dy);
-            dx_dy = dot(dr_dx, dr_dy);
-        }
         uint self_bump_pk = surf.y >> 16u;
         int lmax = odd_rect ? 6 : 5;
 
@@ -468,6 +457,26 @@ void main()
             bool diffuse_nbr = true;
             if (world && !same_depth)
             {
+                if (!have_plane)
+                {
+                    vec3 face32 = vec3(face);
+                    plane = dot(face32, point - pass.camera[0].xyz);
+                    vec2 low = vec2(pass.corners.xy), csz = vec2(pass.corners.zw) - low;
+                    vec2 scr = (vec2(p) + 0.5 - low) * 2.0 / csz - 1.0;
+                    vec3 r0 = pass.camera[1].xyz + pass.camera[2].xyz * scr.x + pass.camera[3].xyz * scr.y;
+                    vec3 dr_dx = pass.camera[2].xyz * (2.0 / csz.x);
+                    vec3 dr_dy = pass.camera[3].xyz * (2.0 / csz.y);
+                    f_dot_r0 = dot(face32, r0);
+                    f_dot_dx = dot(face32, dr_dx);
+                    f_dot_dy = dot(face32, dr_dy);
+                    r02 = dot(r0, r0);
+                    r0_dx = dot(r0, dr_dx);
+                    r0_dy = dot(r0, dr_dy);
+                    dx2 = dot(dr_dx, dr_dx);
+                    dy2 = dot(dr_dy, dr_dy);
+                    dx_dy = dot(dr_dx, dr_dy);
+                    have_plane = true;
+                }
                 float fx = float(dxy.x), fy = float(dxy.y);
                 float fd_q = f_dot_r0 + fx * f_dot_dx + fy * f_dot_dy;
                 float r2_q = r02 + fx * (2.0 * r0_dx + fx * dx2) + fy * (2.0 * r0_dy + fy * dy2 + 2.0 * fx * dx_dy);
@@ -557,8 +566,18 @@ void main()
         {
             uint cap = is_fp ? 4u : world ? 16u : 12u;
             length_frames = min(hist_frames + 1u, cap);
-            f16vec3 d_hist = f16vec3(lt2_fetch(PT_LIGHT_BEFORE, old).rgb);
-            f16vec3 s_hist = px_has_spec ? f16vec3(lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb) : f16vec3(0.0hf);
+            f16vec3 d_hist, s_hist;
+            if (packed_rg32)
+            {
+                uvec2 hl = lt2_fetch_uint(PT_LIGHT_BEFORE, old).xy;
+                d_hist = f16vec3(pt_unpack_rgb9e5(hl.x));
+                s_hist = px_has_spec ? f16vec3(pt_unpack_rgb9e5(hl.y)) : f16vec3(0.0hf);
+            }
+            else
+            {
+                d_hist = f16vec3(lt2_fetch(PT_LIGHT_BEFORE, old).rgb);
+                s_hist = px_has_spec ? f16vec3(lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb) : f16vec3(0.0hf);
+            }
 
             if (px_active)
             {
@@ -629,9 +648,18 @@ void main()
     imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(length_frames, 0u, 0u, 0u));
     if (present || !fuse_compose)
     {
-        imageStore(lt2_float_out[PT_LIGHT_NOW], p, vec4(vec3(diffuse_rgb), 0.0));
-        if (!fuse_compose || px_has_spec)
-            imageStore(lt2_float_out[PT_LIGHT_NOW], p + gloss, vec4(vec3(specular_rgb), 1.0));
+        if (packed_rg32)
+        {
+            uint pk_d = pt_pack_rgb9e5(vec3(diffuse_rgb));
+            uint pk_s = px_has_spec ? pt_pack_rgb9e5(vec3(specular_rgb)) : 0u;
+            imageStore(lt2_uint_out[PT_LIGHT_NOW], p, uvec4(pk_d, pk_s, 0u, 0u));
+        }
+        else
+        {
+            imageStore(lt2_float_out[PT_LIGHT_NOW], p, vec4(vec3(diffuse_rgb), 0.0));
+            if (!fuse_compose || px_has_spec)
+                imageStore(lt2_float_out[PT_LIGHT_NOW], p + gloss, vec4(vec3(specular_rgb), 1.0));
+        }
     }
     if (fuse_compose)
     {
@@ -645,7 +673,8 @@ void main()
             if (albedo.a < 0.5)
                 wf_compose_sky(p, compose_clear, compose_air, false);
             else
-                wf_compose_opaque_at(p, words, point, true, albedo.rgb, vec3(diffuse_rgb), vec3(specular_rgb), compose_air, false);
+                wf_compose_opaque_at_em(p, words, point, true, albedo.rgb, vec3(diffuse_rgb), vec3(specular_rgb),
+                    compose_air, false, albedo.a > 0.875);
         }
     }
 }

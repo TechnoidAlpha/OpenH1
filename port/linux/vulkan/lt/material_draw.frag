@@ -908,7 +908,7 @@ void main()
     // samples and eased) and its distance fade (reflection_fraction), rasterizer_xbox_models.c's constants. The
     // reflection it multiplies is classic's cube term (the anchor, lt2_reflect_pixel.glsl), so the tint is classic's
     // stand-in for the light no more than classic's own is)
-    diffuse_albedo = vec4(m.diffuse, 1.0);
+    diffuse_albedo = vec4(m.diffuse, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
     specular_albedo = vec4(m.specular, clamp(spec_mask, 0.0, 1.0));
     emission = vec4(m.emission, 1.0);
 #ifdef PT_NATIVE
@@ -1234,7 +1234,7 @@ void main()
             }
         }
     }
-    diffuse_albedo = vec4(m.diffuse, 1.0);
+    diffuse_albedo = vec4(m.diffuse, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
 #ifdef PT_NATIVE

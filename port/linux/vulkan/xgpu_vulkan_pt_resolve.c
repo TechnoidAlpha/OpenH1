@@ -37,6 +37,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	int written[3] = { PT_LIGHT_NOW, PT_SURFACE_NOW, LT2_IMAGE_COMPOSE_OUT };
 	int written_count = 2;
 	int fuse_compose = 0;
+	int packed_rg32 = 0;
 	const char *kernel = spec_wf >= 15 ? "lt2_pt_resolve_quad.comp" :
 		(spec_wf >= 7 ? "lt2_pt_resolve.comp@7" :
 		(spec_wf >= 3 ? "lt2_pt_resolve.comp@3" :
@@ -53,17 +54,37 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 		xgpu_vulkan_capabilities(&caps);
 		r11_light = wf_surf && caps.r11g11b10f_material;
 	}
+	if (compose_into && xgpu_vulkan_image_storage(compose_into) && frame->scale == 1)
+	{
+		const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(compose_into);
+
+		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
+			fuse_compose = 1;
+	}
+	/* Wave 71: In quad_di + fused compose mode, pack diffuse + specular temporal history into
+	 * ONE W x H RG32_UINT texel (RGB9E5 x 2) instead of 2*W x H R11G11B10F: identical 8 B/px
+	 * VRAM, HALF the fetch/store instructions, and ZERO stride-W cache-line/TLB misses. */
+	packed_rg32 = (spec_wf >= 15 && fuse_compose);
 	if (composed_out)
 		*composed_out = 0;
 	if (xgpu_vulkan_lt2_settings_fresh(&generation))
 		reuse = 0;
 	valid = 0;
-	/* Wave 27 Pillar C: in Wavefront PT mode, lt2_read_meta carries frame metadata and
-	 * resolve_rr does not pack weapon alpha into PT_LIGHT_NOW, so R11G11B10F halves history
-	 * VRAM bandwidth (16 B/px -> 8 B/px across diffuse + specular halves). */
-	light[next] = xgpu_vulkan_lt2_image(light[next],
-		r11_light ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F,
-		2 * frame->width, frame->height + 1);
+	if (packed_rg32)
+		light[next] = xgpu_vulkan_lt2_image(light[next], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
+	else
+		light[next] = xgpu_vulkan_lt2_image(light[next],
+			r11_light ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F,
+			2 * frame->width, frame->height + 1);
+	if (reuse && light[parity])
+	{
+		const struct xgpu_vulkan_image_description *pd = xgpu_vulkan_image_description(light[parity]);
+		uint8_t want_fmt = packed_rg32 ? XGPU_VULKAN_FORMAT_RG32_UINT :
+			(r11_light ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F);
+
+		if (!pd || pd->format != want_fmt)
+			reuse = 0;
+	}
 	/* Wave 60: In Wavefront PT mode, reuse WF_IMG_DI_SURF_CURR/PREV already in VRAM and store only
 	 * the 1-byte R8_UINT history frame counter here (2x smaller than R16F, 16x smaller than RGBA32UI). */
 	surface[next] = xgpu_vulkan_lt2_image(surface[next],
@@ -74,20 +95,14 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	own.seed[0] = reuse;
 	own.seed[1] = wf_max_rays;
 	own.seed[2] = (uint32_t)frame->rectangle[1];
-	own.seed[3] = checker_phase;
+	own.seed[3] = checker_phase | (packed_rg32 ? 262144u : 0u);
 	if (full_corners)
 		memcpy(own.full_corners, full_corners, sizeof(own.full_corners));
-	if (compose_into && xgpu_vulkan_image_storage(compose_into) && frame->scale == 1)
+	if (fuse_compose)
 	{
-		const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(compose_into);
-
-		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
-		{
-			fuse_compose = 1;
-			own.seed[3] |= 32768u | (compose_clear ? 65536u : 0u) | (compose_air ? 131072u : 0u);
-			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, compose_into);
-			written_count = 3;
-		}
+		own.seed[3] |= 32768u | (compose_clear ? 65536u : 0u) | (compose_air ? 131072u : 0u);
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, compose_into);
+		written_count = 3;
 	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FINAL, raw);
 	xgpu_vulkan_lt2_set_image(frame, PT_LIGHT_BEFORE, reuse ? light[parity] : NULL);

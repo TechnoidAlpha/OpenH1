@@ -1009,7 +1009,7 @@ void main()
             if (albedo.a < 0.5)
                 wf_compose_sky(p, compose_clear, compose_air, false);
             else
-                wf_compose_opaque_at(p, words, point, true, albedo.rgb, diffuse.rgb, specular.rgb, compose_air, false);
+                wf_compose_opaque_at_em(p, words, point, true, albedo.rgb, diffuse.rgb, specular.rgb, compose_air, false, albedo.a > 0.875);
         }
     }
 }

@@ -307,6 +307,8 @@ void main()
 #endif
             bool s_has_prev = false;
             bool same_pose_s = false;
+            bool planar_s = false;
+            float shift_s2 = 0.0;
             uint local_previous = 0u;
             vec4 s_prev_pos = vec4(0.0);
             f16vec3 s_prev_L = f16vec3(0.0), s_prev_ns = wf_to_f16_nrm(v.n);
@@ -366,10 +368,16 @@ void main()
                             // unconditionally). Skipping J on a distance threshold across rotating
                             // checker/quad offsets breaks closed-loop measure conservation (prod J != 1)
                             // on grazing slopes and ratchets c_W exponentially to the luminance clamp.
+                            vec3 dp_s = v.p - svp.p;
+                            shift_s2 = dot(dp_s, dp_s);
                             same_pose_s = s_has_prev && !first_person && v.owner == 0u &&
                                 all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0)) &&
-                                dot(v.p - svp.p, v.p - svp.p) < 1.0e-6 &&
+                                shift_s2 < 1.0e-6 &&
                                 dot(v.v, svp.v) > 0.9995 && dot(v.n, svp.n) > 0.9995;
+                            planar_s = same_pose_s || (s_has_prev && !first_person && v.owner == 0u &&
+                                abs(dot(dp_s, v.face)) < 0.002 &&
+                                dot(v.v, svp.v) > 0.9995 && dot(v.n, svp.n) > 0.9995 &&
+                                abs(v.roughness - svp.roughness) < 0.004);
                         }
                     }
                 }
@@ -390,7 +398,9 @@ void main()
                     vec3 prev_wi;
                     float p_hat_p = (s_prev_W > 0.0 && s_prev_pos.w != 0.0) ?
                         wf_spec_target(v, s_prev_pos, vec3(s_prev_ns), vec3(s_prev_L), prev_wi) : 0.0;
-                    float J_q_to_p = p_hat_p > 0.0 ? (same_pose_s ? 1.0 : wf_spec_jacobian(svp.p, v.p, s_prev_pos, vec3(s_prev_ns))) : 0.0;
+                    bool unit_j_prev = same_pose_s || (planar_s &&
+                        (s_prev_pos.w < 0.0 || shift_s2 < 1.0e-4 * dot(s_prev_pos.xyz - v.p, s_prev_pos.xyz - v.p)));
+                    float J_q_to_p = p_hat_p > 0.0 ? (unit_j_prev ? 1.0 : wf_spec_jacobian(svp.p, v.p, s_prev_pos, vec3(s_prev_ns))) : 0.0;
                     if (p_hat_p > 0.0 && J_q_to_p > 0.0 && s_prev_W > 0.0)
                     {
                         s_carried = true;
@@ -417,7 +427,9 @@ void main()
                     if (s_init_p_hat > 0.0 && s_init_W > 0.0)
                     {
                         float p_prev_at_p = s_init_p_hat;
-                        if (!same_pose_s)
+                        bool unit_j_init = same_pose_s || (planar_s &&
+                            (s_init_pos.w < 0.0 || shift_s2 < 1.0e-4 * dot(s_init_pos.xyz - v.p, s_init_pos.xyz - v.p)));
+                        if (!unit_j_init)
                         {
                             vec3 unused_wi;
                             float p_hat_prev_of_init = wf_spec_target(svp, s_init_pos, vec3(s_init_ns), vec3(s_init_L), unused_wi);
@@ -435,11 +447,13 @@ void main()
                         prev_p_hat_at_p = wf_spec_target(v, s_prev_pos, vec3(s_prev_ns), vec3(s_prev_L), prev_wi);
                         if (prev_p_hat_at_p > 0.0)
                         {
-                            float J_q_to_p = same_pose_s ? 1.0 : wf_spec_jacobian(svp.p, v.p, s_prev_pos, vec3(s_prev_ns));
+                            bool unit_j_prev = same_pose_s || (planar_s &&
+                                (s_prev_pos.w < 0.0 || shift_s2 < 1.0e-4 * dot(s_prev_pos.xyz - v.p, s_prev_pos.xyz - v.p)));
+                            float J_q_to_p = unit_j_prev ? 1.0 : wf_spec_jacobian(svp.p, v.p, s_prev_pos, vec3(s_prev_ns));
                             if (J_q_to_p > 0.0)
                             {
                                 float p_hat_prev_self = prev_p_hat_at_p;
-                                if (!same_pose_s)
+                                if (!unit_j_prev)
                                 {
                                     vec3 unused_wi;
                                     p_hat_prev_self = wf_spec_target(svp, s_prev_pos, vec3(s_prev_ns), vec3(s_prev_L), unused_wi);
@@ -711,6 +725,8 @@ void main()
 
             bool has_prev = false;
             bool same_pose_g = false;
+            bool planar_g = false;
+            float shift_g2 = 0.0;
             vec4 prev_pos = vec4(0.0);
             f16vec3 prev_L = f16vec3(0.0), prev_ns = wf_to_f16_nrm(v.n);
             float prev_W = 0.0, previous_energy = 0.0;
@@ -751,10 +767,15 @@ void main()
                             has_prev = true;
                             // Exact same-pixel identity only (see Specular note above: skipping J on a
                             // threshold across rotating quad offsets creates an asymmetric Jacobian pump).
+                            vec3 dp_g = v.p - x_prev;
+                            shift_g2 = dot(dp_g, dp_g);
                             same_pose_g = !first_person && v.owner == 0u &&
                                 all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0)) &&
-                                dot(v.p - x_prev, v.p - x_prev) < 1.0e-6 &&
+                                shift_g2 < 1.0e-6 &&
                                 dot(v.n, pn) > 0.998 && dot(v.face, pf) > 0.998;
+                            planar_g = same_pose_g || (!first_person && v.owner == 0u &&
+                                abs(dot(dp_g, v.face)) < 0.002 &&
+                                dot(v.n, pn) > 0.998 && dot(v.face, pf) > 0.998);
                         }
                     }
                 }
@@ -775,7 +796,9 @@ void main()
                     vec3 prev_wi;
                     float p_hat_p = (prev_W > 0.0 && prev_pos.w != 0.0) ?
                         wf_gi_target(v.p, v.n, v.face, prev_pos, vec3(prev_ns), vec3(prev_L), prev_wi) : 0.0;
-                    float J_q_to_p = p_hat_p > 0.0 ? (same_pose_g ? 1.0 : wf_gi_jacobian(x_prev, v.p, prev_pos, vec3(prev_ns))) : 0.0;
+                    bool unit_j_prev = same_pose_g || (planar_g &&
+                        (prev_pos.w < 0.0 || shift_g2 < 1.0e-4 * dot(prev_pos.xyz - v.p, prev_pos.xyz - v.p)));
+                    float J_q_to_p = p_hat_p > 0.0 ? (unit_j_prev ? 1.0 : wf_gi_jacobian(x_prev, v.p, prev_pos, vec3(prev_ns))) : 0.0;
                     if (p_hat_p > 0.0 && J_q_to_p > 0.0 && prev_W > 0.0)
                     {
                         carried = true;
@@ -797,7 +820,9 @@ void main()
                     if (init_p_hat > 0.0 && init_W > 0.0)
                     {
                         float p_prev_at_p = init_p_hat;
-                        if (!same_pose_g)
+                        bool unit_j_init = same_pose_g || (planar_g &&
+                            (init_pos.w < 0.0 || shift_g2 < 1.0e-4 * dot(init_pos.xyz - v.p, init_pos.xyz - v.p)));
+                        if (!unit_j_init)
                         {
                             vec3 unused_wi;
                             float p_hat_prev_of_init = wf_gi_target(x_prev, vec3(n_prev), vec3(face_prev), init_pos, vec3(init_ns), vec3(init_L), unused_wi);
@@ -815,11 +840,13 @@ void main()
                         prev_p_hat_at_p = wf_gi_target(v.p, v.n, v.face, prev_pos, vec3(prev_ns), vec3(prev_L), prev_wi);
                         if (prev_p_hat_at_p > 0.0)
                         {
-                            float J_q_to_p = same_pose_g ? 1.0 : wf_gi_jacobian(x_prev, v.p, prev_pos, vec3(prev_ns));
+                            bool unit_j_prev = same_pose_g || (planar_g &&
+                                (prev_pos.w < 0.0 || shift_g2 < 1.0e-4 * dot(prev_pos.xyz - v.p, prev_pos.xyz - v.p)));
+                            float J_q_to_p = unit_j_prev ? 1.0 : wf_gi_jacobian(x_prev, v.p, prev_pos, vec3(prev_ns));
                             if (J_q_to_p > 0.0)
                             {
                                 float p_hat_prev_self = prev_p_hat_at_p;
-                                if (!same_pose_g)
+                                if (!unit_j_prev)
                                 {
                                     vec3 unused_wi;
                                     p_hat_prev_self = wf_gi_target(x_prev, vec3(n_prev), vec3(face_prev), prev_pos, vec3(prev_ns), vec3(prev_L), unused_wi);

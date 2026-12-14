@@ -129,52 +129,55 @@ uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 
     int ly = int(gl_LocalInvocationID.y);
     ivec2 wg_base = ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy);
     vec3 ca = vec3(1.0), cb = vec3(1.0), cc = vec3(1.0), cd = vec3(1.0);
+    bool reproj_lds = reproj && !cam_still;
     for (int s = 0; s < LT2_VOLUME_D; s++)
     {
         int row = s * LT2_VOLUME_H;
-        if (reproj)
+        if (reproj_lds)
         {
             // Load own cell + right/bottom 1-cell halo into 9x9 LDS tile (81 cells vs 256).
             ivec2 col_c = clamp(column, ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-            vec4 val = cam_still
-                ? texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(col_c.x, row + col_c.y), 0)
-                : lt2_volume_reproject_sun(col_c, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
+            vec4 val = lt2_volume_reproject_sun(col_c, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
             s_sun_slice[ly][lx] = val;
             if (active_col)
                 imageStore(lt2_float_out[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), val);
             if (lx == 7)
             {
                 ivec2 rc = clamp(ivec2(wg_base.x + 8, wg_base.y + ly), ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-                s_sun_slice[ly][8] = cam_still
-                    ? texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(rc.x, row + rc.y), 0)
-                    : lt2_volume_reproject_sun(rc, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
+                s_sun_slice[ly][8] = lt2_volume_reproject_sun(rc, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
             }
             if (ly == 7)
             {
                 ivec2 bc = clamp(ivec2(wg_base.x + lx, wg_base.y + 8), ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-                s_sun_slice[8][lx] = cam_still
-                    ? texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(bc.x, row + bc.y), 0)
-                    : lt2_volume_reproject_sun(bc, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
+                s_sun_slice[8][lx] = lt2_volume_reproject_sun(bc, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
             }
             if (lx == 7 && ly == 7)
             {
                 ivec2 cc_i = clamp(wg_base + ivec2(8, 8), ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-                s_sun_slice[8][8] = cam_still
-                    ? texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(cc_i.x, row + cc_i.y), 0)
-                    : lt2_volume_reproject_sun(cc_i, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
+                s_sun_slice[8][8] = lt2_volume_reproject_sun(cc_i, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
             }
             barrier();
         }
         if (active_col)
         {
             vec4 a, b, c, d;
-            if (reproj)
+            if (reproj_lds)
             {
                 a = s_sun_slice[ly][lx];
                 b = (column.x + 1 < LT2_VOLUME_W) ? s_sun_slice[ly][lx + 1] : a;
                 c = (column.y + 1 < LT2_VOLUME_H) ? s_sun_slice[ly + 1][lx] : a;
                 d = (column.x + 1 < LT2_VOLUME_W && column.y + 1 < LT2_VOLUME_H) ? s_sun_slice[ly + 1][lx + 1]
                     : ((column.x + 1 < LT2_VOLUME_W) ? b : c);
+            }
+            else if (reproj)
+            {
+                // cam_still: VOLUME_AIR_SUN_PREV is already aligned — sample directly with ZERO barriers!
+                ivec2 right = ivec2(min(column.x + 1, LT2_VOLUME_W - 1), min(column.y + 1, LT2_VOLUME_H - 1));
+                a = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(column.x, row + column.y), 0);
+                imageStore(lt2_float_out[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), a);
+                b = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(right.x, row + column.y), 0);
+                c = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(column.x, row + right.y), 0);
+                d = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(right.x, row + right.y), 0);
             }
             else
             {
@@ -200,7 +203,7 @@ uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 
             if (any(greaterThan(high - low, vec3(VOLUME_EDGE))))
                 edges[s >> 5] |= 1u << uint(s & 31);
         }
-        if (reproj)
+        if (reproj_lds)
             barrier();
     }
     col_carried_sun = ca;

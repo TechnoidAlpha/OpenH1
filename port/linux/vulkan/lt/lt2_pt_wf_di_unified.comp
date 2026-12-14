@@ -61,26 +61,106 @@ void main()
         : !any(greaterThanEqual(pixel, pass.rectangle.zw));
     bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
     bool pt_native = (own.seed.w & WF_FLAG_PT_NATIVE_GBUF) != 0u;
+    bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
 
     // Wave 44/45: In 2x1 checkerboard DI mode (dispatched at W/2 x H), unpack the adjacent
     // off-parity partner's G-buffer surface in the same L1 cache line (zero ReGIR/ReSTIR).
     // Wave 64: In direct PT-native G-buffer mode, prepass already emitted channel-aligned
     // DI_SURF + PT_MAT for every pixel, so skip partner unpacking completely!
+    // Wave 72: Under DLSS-RR 2x1 checkerboard DI, write the off-parity partner's full-res
+    // RR material guides right here in the same L1 cache line.
     if (checker && !quad_di)
     {
         ivec2 partner = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (px_par ^ 1), px_y);
         if (partner.x < pass.rectangle.z && partner.y < pass.rectangle.w)
         {
-            bool partner_half = !in_bounds && ((px_y - pass.rectangle.y) & 1) == 0;
+            bool partner_half = !in_bounds && ((px_y - pass.rectangle.y) & 1) == 0 &&
+                (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
             ivec2 partner_hp = ivec2(int(swz_gid.x), (px_y - pass.rectangle.y) >> 1);
             if (pt_native)
             {
-                if (partner_half)
+                if (partner_half || rr_guides)
                 {
                     uvec4 s_off = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, partner);
                     bool p_ok = s_off.z != 0u && all(greaterThanEqual(partner, pass.corners.xy)) &&
                         all(lessThan(partner, pass.corners.zw));
-                    imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, p_ok ? s_off : uvec4(0u));
+                    if (partner_half)
+                        imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, p_ok ? s_off : uvec4(0u));
+                    if (rr_guides)
+                    {
+                        bool wrote_rr = false;
+                        if (p_ok)
+                        {
+                            vec4 alb_p = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, partner);
+                            if (alb_p.a >= 0.5)
+                            {
+                                bool clean_g = (own.seed.w & WF_FLAG_CLEAN_GUIDES) != 0u;
+                                vec3 em_p = (!clean_g && alb_p.a > 0.875)
+                                    ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, partner).rgb, vec3(0.0)) : vec3(0.0);
+                                float em_l = max(em_p.r, max(em_p.g, em_p.b));
+                                vec3 cam_axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+                                if (s_off.w == 0u && (s_off.y & WF_SURF_FLAG_HAS_MAT) == 0u)
+                                {
+                                    float depth_p = uintBitsToFloat(s_off.z);
+                                    float rough_p = wf_surf_roughness(s_off);
+                                    float base_r = clamp((own.seed.w & WF_FLAG_PLAYABLE) != 0u ? rough_p : 1.0, 0.0, 1.0);
+                                    float nr_w = clean_g ? base_r : mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
+                                    vec3 rr_diff = clamp(clean_g ? alb_p.rgb : max(alb_p.rgb, em_p / (1.0 + em_p)), 0.0, 1.0);
+                                    vec3 ray_p = lt2_pixel_ray(partner, 0u);
+                                    float z_view = max(dot(ray_p * depth_p, normalize(cam_axis)), 1.0e-4);
+                                    vec3 f_p = lt2_unfold(unpackSnorm2x16(s_off.x));
+                                    vec3 n_p = wf_unpack_bump16(s_off.y >> 16u);
+                                    float bump_dev = 1.0 - clamp(dot(n_p, f_p), 0.0, 1.0);
+                                    float calm = smoothstep(0.14, 0.50, nr_w) * smoothstep(0.015, 0.14, bump_dev) * 0.55;
+                                    vec3 n_rr = calm > 0.0 ? normalize(mix(n_p, f_p, calm)) : n_p;
+                                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], partner, vec4(n_rr, nr_w));
+                                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], partner, vec4(rr_diff, 1.0));
+                                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], partner, vec4(0.0, 0.0, 0.0, 1.0));
+                                    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], partner, vec4(z_view, 0.0, 0.0, 0.0));
+                                    wrote_rr = true;
+                                }
+                                else
+                                {
+                                    PtVertex vp_off;
+                                    uvec4 wt_off, gt_off;
+                                    if (wf_primary_vertex_from_surf(partner, s_off, vp_off, wt_off, gt_off))
+                                    {
+                                        vp_off.roughness = wf_surf_roughness(s_off);
+                                        bool glossy_surface = any(greaterThan(max(vp_off.f0, vp_off.f90), vec3(0.0)));
+                                        bool pure_mirror = glossy_surface && all(equal(min(vp_off.f0, vp_off.f90), vec3(1.0)));
+                                        bool spec_r_floor = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u &&
+                                            glossy_surface && !pure_mirror && vp_off.roughness >= 0.045;
+                                        float eff_r = spec_r_floor ? max(vp_off.roughness, 0.10) : vp_off.roughness;
+                                        float base_r = clamp((own.seed.w & WF_FLAG_PLAYABLE) != 0u ? eff_r : 1.0, 0.0, 1.0);
+                                        float nr_w = clean_g ? base_r : mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
+                                        f16vec3 gs_h = f16vec3(wf_spec_env_albedo(vp_off.f0, vp_off.f90, nr_w, max(dot(vp_off.n, vp_off.v), 0.0)));
+                                        float f0_peak = max(vp_off.f0.r, max(vp_off.f0.g, vp_off.f0.b));
+                                        float diff_floor = mix(0.18, 0.02, smoothstep(0.75, 0.92, f0_peak) * smoothstep(0.14, 0.06, nr_w));
+                                        vec3 diff_share = pure_mirror ? vec3(0.0)
+                                            : (glossy_surface ? clamp(vec3(1.0) - vec3(gs_h), vec3(diff_floor), vec3(1.0)) : vec3(1.0));
+                                        vec3 eff_diff = alb_p.rgb * diff_share;
+                                        f16vec3 rr_diff_h = f16vec3(clamp(clean_g ? eff_diff : max(eff_diff, em_p / (1.0 + em_p)), 0.0, 1.0));
+                                        float z_view = max(dot(vp_off.p - pass.camera[0].xyz, normalize(cam_axis)), 1.0e-4);
+                                        float bump_dev = 1.0 - clamp(dot(vp_off.n, vp_off.face), 0.0, 1.0);
+                                        float calm = smoothstep(0.14, 0.50, nr_w) * smoothstep(0.015, 0.14, bump_dev) * 0.55;
+                                        vec3 n_rr = calm > 0.0 ? normalize(mix(vp_off.n, vp_off.face, calm)) : vp_off.n;
+                                        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], partner, vec4(n_rr, nr_w));
+                                        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], partner, vec4(vec3(rr_diff_h), 1.0));
+                                        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], partner, vec4(vec3(gs_h), 1.0));
+                                        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], partner, vec4(z_view, 0.0, 0.0, 0.0));
+                                        wrote_rr = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!wrote_rr)
+                        {
+                            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], partner, vec4(0.0));
+                            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], partner, vec4(vec3(0.5), 0.0));
+                            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], partner, vec4(0.0, 0.0, 0.0, 1.0));
+                            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], partner, vec4(65504.0, 0.0, 0.0, 0.0));
+                        }
+                    }
                 }
             }
             else
@@ -135,7 +215,6 @@ void main()
     if (!SPEC_VIS_MASK && !in_bounds)
         return;
 
-    bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     ivec2 di_px = wf_di_coord(pixel);
     uint tile_phase = ((swz_wg.x & 1u) + ((swz_wg.y & 1u) << 1u)) + own.seed.x;
     bool ver_cadence = (tile_phase & 3u) != 0u;
@@ -179,11 +258,12 @@ void main()
         {
             if (is_half_anchor)
                 imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, surf);
-            // Wave 70: Unlock 75% matte_bsp temporal fast-skip under DLSS-RR too by writing
-            // the 4 trivial matte-BSP RR guides (f0 == 0 -> spec = 0) right here.
-            bool matte_bsp = !SPEC_VIS_MASK && use_grid &&
-                surf.w == 0u && (surf.y & WF_SURF_FLAG_HAS_MAT) == 0u;
-            if (matte_bsp)
+            // Wave 70/72: Unlock 75% static-BSP temporal fast-skip for ALL static BSP surfaces
+            // (including Forerunner metal walls/floors with WF_SURF_FLAG_HAS_MAT when !rr_guides),
+            // skipping WF_IMG_PT_MAT + wf_primary_vertex_from_surf + Phase 2 completely!
+            bool has_mat = (surf.y & WF_SURF_FLAG_HAS_MAT) != 0u;
+            bool fast_bsp = !SPEC_VIS_MASK && use_grid && surf.w == 0u && (!rr_guides || !has_mat);
+            if (fast_bsp)
             {
                 float depth_m = uintBitsToFloat(surf.z);
                 float rough_m = wf_surf_roughness(surf);
@@ -197,7 +277,8 @@ void main()
                     if (alb_m.a >= 0.5)
                     {
                         bool clean_g = (own.seed.w & WF_FLAG_CLEAN_GUIDES) != 0u;
-                        vec3 em_m = clean_g ? vec3(0.0) : max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
+                        vec3 em_m = (!clean_g && alb_m.a > 0.875)
+                            ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0)) : vec3(0.0);
                         float em_l = max(em_m.r, max(em_m.g, em_m.b));
                         float base_r = clamp((own.seed.w & WF_FLAG_PLAYABLE) != 0u ? rough_m : 1.0, 0.0, 1.0);
                         float nr_w = clean_g ? base_r : mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
@@ -225,15 +306,15 @@ void main()
                         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
                     }
                 }
+                bool cam_still_m = all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
+                    all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
+                    all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
+                    all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
                 bool can_fast_skip = ver_cadence &&
                     (own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) == (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY) &&
-                    pass.size.w == 0 && count_m > 0u && (rough_m >= 0.20);
+                    pass.size.w == 0 && count_m > 0u && (rough_m >= 0.20 || cam_still_m);
                 if (can_fast_skip)
                 {
-                    bool cam_still_m = all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
-                        all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
-                        all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
-                        all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
                     ivec2 prev_m = pixel;
                     float exp_m = depth_m;
                     bool got_prev = cam_still_m;
@@ -322,11 +403,14 @@ void main()
                     }
                 }
                 uvec4 w_tmp, g_tmp;
-                if (wf_primary_vertex_surf_only(pixel, surf, v, w_tmp, g_tmp))
+                bool ok_v = has_mat
+                    ? wf_primary_vertex_from_surf(pixel, surf, v, w_tmp, g_tmp)
+                    : wf_primary_vertex_surf_only(pixel, surf, v, w_tmp, g_tmp);
+                if (ok_v)
                 {
                     if (have_vp_m)
                         v.p = vp_m;
-                    guide_w = 0u;
+                    guide_w = has_mat ? g_tmp.w : 0u;
                     active_px = true;
                 }
             }
@@ -564,7 +648,8 @@ void main()
             if (albedo.a >= 0.5)
             {
                 bool clean_guides = (own.seed.w & WF_FLAG_CLEAN_GUIDES) != 0u;
-                vec3 em = clean_guides ? vec3(0.0) : max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
+                vec3 em = (!clean_guides && albedo.a > 0.875)
+                    ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0)) : vec3(0.0);
                 float em_l = max(em.r, max(em.g, em.b));
                 bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
                 bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));

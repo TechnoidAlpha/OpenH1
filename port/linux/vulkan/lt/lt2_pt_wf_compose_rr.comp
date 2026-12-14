@@ -38,6 +38,9 @@ void main()
     bool compose_out = (own.seed.w & WF_FLAG_COMPOSE_OUT) != 0u;
     bool compose_clear = (own.seed.w & WF_FLAG_COMPOSE_CLEAR) != 0u;
     bool compose_air = (own.seed.w & WF_FLAG_COMPOSE_AIR) != 0u;
+    bool checker_di = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
+    bool is_active_di = !checker_di ||
+        (pixel.x == (pass.rectangle.x + ((pixel.x - pass.rectangle.x) & ~1) + wf_checker_parity(pixel.y, own.seed.x)));
 
     if (in_rect && all(equal(pixel, pass.rectangle.xy)))
     {
@@ -69,63 +72,120 @@ void main()
     float depth0 = 0.0, roughness = 0.0;
     float spec_hit_distance = 0.0, any_hit_distance = 0.0;
     vec3 bd = vec3(0.0), bs = vec3(0.0);
+    vec3 tot_d = vec3(0.0), tot_s = vec3(0.0);
 
     if (in_rect)
     {
-        uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
-            uint(pixel.x - pass.rectangle.x);
-        uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
-        uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
-        ray_count = (word >> 24u) & 0x3u;
-        samples = (word >> 26u) & 0x3u;
-        first_person = (word & (1u << 28u)) != 0u;
-        rough_fold = (word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
+        if (is_active_di)
+        {
+            uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
+                uint(pixel.x - pass.rectangle.x);
+            uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
+            uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
+            ray_count = (word >> 24u) & 0x3u;
+            samples = (word >> 26u) & 0x3u;
+            first_person = (word & (1u << 28u)) != 0u;
+            rough_fold = (word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
 
-        if (!(samples == 0u && ray_count == 0u))
+            if (!(samples == 0u && ray_count == 0u))
+            {
+                surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+                depth0 = uintBitsToFloat(surf0.z);
+                present = surf0.z != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0);
+            }
+            if (present)
+            {
+                roughness = wf_surf_roughness(surf0);
+                vec3 bounce_d = vec3(0.0), bounce_s = vec3(0.0);
+                uint stride = own.wf.z;
+                for (uint k = 0u; k < ray_count; ++k)
+                {
+                    uint idx = first_ray + k;
+                    if (idx >= stride)
+                        break;
+                    vec3 rgb;
+                    bool is_spec;
+                    float ray_dist;
+                    wf_result_read(idx, rgb, is_spec, ray_dist);
+                    if (ray_dist > 0.0)
+                    {
+                        if (is_spec && spec_hit_distance == 0.0)
+                            spec_hit_distance = ray_dist;
+                        if (any_hit_distance == 0.0)
+                            any_hit_distance = ray_dist;
+                    }
+                    if (!any(isnan(rgb)) && !any(isinf(rgb)))
+                    {
+                        if (is_spec)
+                            bounce_s += rgb;
+                        else
+                            bounce_d += rgb;
+                    }
+                }
+                float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
+                bd = bounce_d * inv_samples;
+                bs = bounce_s * inv_samples;
+                if (checker_di)
+                {
+                    // Wave 72: Pre-combine DI + clamped bounce + rough_fold on active 2x1 checker
+                    // pixels so off-checker pixels bilaterally reconstruct BOTH DI and indirect
+                    // in ONE zero-extra-LDS lookup.
+                    if (playable)
+                    {
+                        float bd_lum = wf_luminance(bd);
+                        if (bd_lum > 5.0)
+                            bd *= 5.0 / bd_lum;
+                        float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, roughness));
+                        float bs_lum = wf_luminance(bs);
+                        if (bs_lum > bs_cap)
+                            bs *= bs_cap / bs_lum;
+                    }
+                    vec3 spec_add = bs;
+                    if (rough_fold && any(greaterThan(bd, vec3(0.0))) && ((surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u))
+                    {
+                        uvec4 m_fold = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
+                        vec3 f0_f = wf_unpack_u10_rgb(m_fold.y);
+                        vec3 f90_f = wf_unpack_u10_rgb(m_fold.z);
+                        vec3 n_f = lt2_unfold(unpackSnorm2x16(m_fold.x));
+                        vec3 v_f = -lt2_pixel_ray(pixel, surf0.w);
+                        vec3 fold_s = wf_spec_env_albedo(f0_f, f90_f, roughness, max(dot(n_f, v_f), 0.0)) * bd;
+                        if (playable)
+                            fold_s = wf_gi_clamp_radiance(fold_s, 12.0);
+                        spec_add += fold_s;
+                    }
+                    uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, wf_di_coord(pixel)).xy;
+                    tot_d = max(wf_unpack_rgb9e5(prim_raw.x) + bd, vec3(0.0));
+                    tot_s = max(wf_unpack_rgb9e5(prim_raw.y) + spec_add, vec3(0.0));
+                    if (any(isnan(tot_d)) || any(isinf(tot_d))) tot_d = vec3(0.0);
+                    if (any(isnan(tot_s)) || any(isinf(tot_s))) tot_s = vec3(0.0);
+                }
+            }
+        }
+        else
         {
             surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
             depth0 = uintBitsToFloat(surf0.z);
             present = surf0.z != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0);
-        }
-        if (present)
-        {
-            roughness = wf_surf_roughness(surf0);
-            vec3 bounce_d = vec3(0.0), bounce_s = vec3(0.0);
-            uint stride = own.wf.z;
-            for (uint k = 0u; k < ray_count; ++k)
+            if (present)
             {
-                uint idx = first_ray + k;
-                if (idx >= stride)
-                    break;
-                vec3 rgb;
-                bool is_spec;
-                float ray_dist;
-                wf_result_read(idx, rgb, is_spec, ray_dist);
-                if (ray_dist > 0.0)
-                {
-                    if (is_spec && spec_hit_distance == 0.0)
-                        spec_hit_distance = ray_dist;
-                    if (any_hit_distance == 0.0)
-                        any_hit_distance = ray_dist;
-                }
-                if (!any(isnan(rgb)) && !any(isinf(rgb)))
-                {
-                    if (is_spec)
-                        bounce_s += rgb;
-                    else
-                        bounce_d += rgb;
-                }
+                roughness = wf_surf_roughness(surf0);
+                first_person = lt2_first_person(surf0.w);
             }
-            float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
-            bd = bounce_d * inv_samples;
-            bs = bounce_s * inv_samples;
         }
     }
 
     float traced_hd = spec_hit_distance > 0.0 ? spec_hit_distance : any_hit_distance;
     s_surf[lid] = present ? surf0 : uvec4(0u);
-    s_bd_hd[lid] = f16vec4(clamp(bd, vec3(0.0), vec3(65000.0)), clamp(traced_hd, 0.0, 65000.0));
-    s_bs_tr[lid] = f16vec4(clamp(bs, vec3(0.0), vec3(65000.0)), (present && ray_count > 0u) ? 1.0 : 0.0);
+    if (checker_di)
+    {
+        s_bd_hd[lid] = f16vec4(clamp(tot_d, vec3(0.0), vec3(65000.0)), clamp(traced_hd, 0.0, 65000.0));
+        s_bs_tr[lid] = f16vec4(clamp(tot_s, vec3(0.0), vec3(65000.0)), (present && is_active_di) ? 1.0 : 0.0);
+    }
+    else
+    {
+        s_bd_hd[lid] = f16vec4(clamp(bd, vec3(0.0), vec3(65000.0)), clamp(traced_hd, 0.0, 65000.0));
+        s_bs_tr[lid] = f16vec4(clamp(bs, vec3(0.0), vec3(65000.0)), (present && ray_count > 0u) ? 1.0 : 0.0);
+    }
     barrier();
 
     if (!in_rect)
@@ -147,7 +207,65 @@ void main()
     uvec4 words = uvec4(surf0.x, LT2_INPUT_PRESENT, surf0.z, surf0.w);
     uint owner = surf0.w;
 
-    if (ray_count == 0u && samples == 1u && !first_person)
+    if (checker_di)
+    {
+        if (!is_active_di)
+        {
+            // Bilateral up-to-4-neighbor reconstruction from immediate opposite-parity LDS neighbors.
+            vec3 n0 = lt2_unfold(unpackSnorm4x8(surf0.y >> 16u).xy);
+            uint nids[4];
+            int ncnt = 0;
+            if (local_xy.x > 0) nids[ncnt++] = uint(local_xy.y * 8 + (local_xy.x - 1));
+            if (local_xy.x < 7) nids[ncnt++] = uint(local_xy.y * 8 + (local_xy.x + 1));
+            if (local_xy.y > 0) nids[ncnt++] = uint((local_xy.y - 1) * 8 + local_xy.x);
+            if (local_xy.y < 7) nids[ncnt++] = uint((local_xy.y + 1) * 8 + local_xy.x);
+            vec3 sum_d = vec3(0.0), sum_s = vec3(0.0);
+            float sum_hd = 0.0, w_sum = 0.0;
+            vec3 fb_d = vec3(0.0), fb_s = vec3(0.0);
+            float fb_hd = 0.0, fb_err = 1.0e30;
+            for (int k = 0; k < ncnt; ++k)
+            {
+                uint qid = nids[k];
+                if (float(s_bs_tr[qid].w) < 0.5)
+                    continue;
+                uvec4 sq = s_surf[qid];
+                float dq = uintBitsToFloat(sq.z);
+                float derr = abs(dq - depth0);
+                vec3 nd = vec3(s_bd_hd[qid].xyz);
+                vec3 ns = vec3(s_bs_tr[qid].xyz);
+                float nhd = float(s_bd_hd[qid].w);
+                if (derr < fb_err)
+                {
+                    fb_err = derr;
+                    fb_d = nd;
+                    fb_s = ns;
+                    fb_hd = nhd;
+                }
+                if (sq.w == owner && derr <= 0.04 * max(depth0, 0.001) &&
+                    dot(n0, lt2_unfold(unpackSnorm4x8(sq.y >> 16u).xy)) >= 0.85)
+                {
+                    sum_d += nd;
+                    sum_s += ns;
+                    sum_hd += nhd;
+                    w_sum += 1.0;
+                }
+            }
+            if (w_sum > 0.0)
+            {
+                float inv_w = 1.0 / w_sum;
+                tot_d = sum_d * inv_w;
+                tot_s = sum_s * inv_w;
+                spec_hit_distance = sum_hd * inv_w;
+            }
+            else if (fb_err < 1.0e20)
+            {
+                tot_d = fb_d;
+                tot_s = fb_s;
+                spec_hit_distance = fb_hd;
+            }
+        }
+    }
+    else if (ray_count == 0u && samples == 1u && !first_person)
     {
         // Bilateral 2-tap reconstruction from immediate on-checkerboard LDS neighbors (x^1,y) and (x,y^1).
         vec3 n0 = lt2_unfold(unpackSnorm4x8(surf0.y >> 16u).xy);
@@ -200,7 +318,7 @@ void main()
 
     float hit_distance = spec_hit_distance;
     bool need_rr_reproj = rr_guides && !(hit_distance > 0.0) && !rough_fold;
-    bool need_fold_mat = rough_fold && any(greaterThan(bd, vec3(0.0)));
+    bool need_fold_mat = !checker_di && rough_fold && any(greaterThan(bd, vec3(0.0)));
     bool fetch_mat = ((surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u) && (need_rr_reproj || need_fold_mat);
     uvec4 mat = fetch_mat ? lt2_fetch_uint(WF_IMG_PT_MAT, pixel) : uvec4(0u);
     vec3 f0 = fetch_mat ? wf_unpack_u10_rgb(mat.y) : vec3(0.0);
@@ -231,40 +349,49 @@ void main()
             hit_distance = any_hit_distance;
     }
 
-    if (playable)
+    vec3 diffuse, specular;
+    if (checker_di)
     {
-        // NVIDIA DLSS-RR indirect firefly clamping: cap 1-spp diffuse bounce at 5.0 and
-        // rough/mid-rough specular at 4.5 while keeping full 14.0 HDR peaks for sharp mirrors
-        // (Master Chief gold visor, chrome) — eliminates dark-corridor single-pixel starfield dots.
-        float bd_lum = wf_luminance(bd);
-        if (bd_lum > 5.0)
-            bd *= 5.0 / bd_lum;
-        float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, roughness));
-        float bs_lum = wf_luminance(bs);
-        if (bs_lum > bs_cap)
-            bs *= bs_cap / bs_lum;
+        diffuse = tot_d;
+        specular = tot_s;
     }
-
-    uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, pixel).xy;
-    vec3 diffuse = wf_unpack_rgb9e5(prim_raw.x) + bd;
-    if (any(isnan(diffuse)) || any(isinf(diffuse)))
-        diffuse = vec3(0.0);
-    diffuse = max(diffuse, vec3(0.0));
-
-    vec3 spec_add = bs;
-    if (need_fold_mat)
+    else
     {
-        vec3 n = lt2_unfold(unpackSnorm2x16(mat.x));
-        vec3 vdir = -lt2_pixel_ray(pixel, owner);
-        vec3 fold_s = wf_spec_env_albedo(f0, f90, roughness, max(dot(n, vdir), 0.0)) * bd;
         if (playable)
-            fold_s = wf_gi_clamp_radiance(fold_s, 12.0);
-        spec_add += fold_s;
+        {
+            // NVIDIA DLSS-RR indirect firefly clamping: cap 1-spp diffuse bounce at 5.0 and
+            // rough/mid-rough specular at 4.5 while keeping full 14.0 HDR peaks for sharp mirrors
+            // (Master Chief gold visor, chrome) — eliminates dark-corridor single-pixel starfield dots.
+            float bd_lum = wf_luminance(bd);
+            if (bd_lum > 5.0)
+                bd *= 5.0 / bd_lum;
+            float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, roughness));
+            float bs_lum = wf_luminance(bs);
+            if (bs_lum > bs_cap)
+                bs *= bs_cap / bs_lum;
+        }
+
+        uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, pixel).xy;
+        diffuse = wf_unpack_rgb9e5(prim_raw.x) + bd;
+        if (any(isnan(diffuse)) || any(isinf(diffuse)))
+            diffuse = vec3(0.0);
+        diffuse = max(diffuse, vec3(0.0));
+
+        vec3 spec_add = bs;
+        if (need_fold_mat)
+        {
+            vec3 n = lt2_unfold(unpackSnorm2x16(mat.x));
+            vec3 vdir = -lt2_pixel_ray(pixel, owner);
+            vec3 fold_s = wf_spec_env_albedo(f0, f90, roughness, max(dot(n, vdir), 0.0)) * bd;
+            if (playable)
+                fold_s = wf_gi_clamp_radiance(fold_s, 12.0);
+            spec_add += fold_s;
+        }
+        specular = wf_unpack_rgb9e5(prim_raw.y) + spec_add;
+        if (any(isnan(specular)) || any(isinf(specular)))
+            specular = vec3(0.0);
+        specular = max(specular, vec3(0.0));
     }
-    vec3 specular = wf_unpack_rgb9e5(prim_raw.y) + spec_add;
-    if (any(isnan(specular)) || any(isinf(specular)))
-        specular = vec3(0.0);
-    specular = max(specular, vec3(0.0));
 
     if (first_person && playable)
     {
@@ -284,6 +411,6 @@ void main()
         if (albedo.a < 0.5)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
         else
-            wf_compose_opaque(pixel, words, albedo.rgb, diffuse, specular, compose_air, rr_guides);
+            wf_compose_opaque_em(pixel, words, albedo.rgb, diffuse, specular, compose_air, rr_guides, albedo.a > 0.875);
     }
 }

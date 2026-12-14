@@ -1113,15 +1113,13 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 {
 	if (!xgpu_vulkan_prefer_wave32() || !base_name || !stage || !sg_info)
 		return;
-	if (!strcmp(base_name, "lt2_pt_wf_di_unified.comp") ||
-		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
-		!strcmp(base_name, "lt2_pt_wf_di_shade_unified_decoupled.comp") ||
+	/* Wave 72: Keep Wave32 strictly for divergent rayQueryEXT/BVH traversal kernels; let
+	 * zero-rayQueryEXT compute kernels (di_unified, di_shade_decoupled, di_fused_decoupled,
+	 * half_resolve, resolve_rr) run at full Wave64 VALU throughput on AMD RDNA 3.5. */
+	if (!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_fused.comp") ||
-		!strcmp(base_name, "lt2_pt_wf_di_fused_decoupled.comp") ||
-		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
 		!strcmp(base_name, "lt2_pt_resolve.comp") ||
-		!strcmp(base_name, "lt2_pt_wf_half_resolve.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace_posfetch.comp") ||
@@ -4016,8 +4014,11 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	const int img_spec_res_rad_curr = LT2_IMAGE_OWN_STILL + 7;
 	int prev_idx = pt.di_parity, curr_idx = pt.di_parity ^ 1;
 	int half_res = pt_wf_use_half_res_buf(frame, rr);
-	int checker_di = half_res && pt.checker_di_on && !pt.fused_di_on;
-	int quad_di = checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
+	int rr_checker_di = rr && pt.fused_resolve_on && pt.unified_di_on && pt.checker_di_on && !pt.fused_di_on &&
+		!photo_mode.active && !pt.reference && frame->scale == 1 && !pt.probe_xy &&
+		xgpu_vulkan_lt2_pt_native_gbuffer() && !pt.restir_gi_on && !pt.restir_spec_on;
+	int checker_di = (half_res || rr_checker_di) && pt.checker_di_on && !pt.fused_di_on;
+	int quad_di = half_res && checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
 		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && (uint64_t)frame->width * (uint64_t)frame->height >= 1600u * 900u));
 	uint32_t res_w = half_res ? (frame->width + 1u) / 2u : frame->width;
 	uint32_t res_h = half_res ? (frame->height + 1u) / 2u : frame->height;
@@ -4631,7 +4632,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		use_fused_di = pt.fused_di_on && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy;
 		use_fused_decoupled_di = env_fused_dec && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy &&
 			!use_fused_di && !has_sun_early && use_lamp_bvh && (base->read[1] & 32) == 0;
-		use_checker_di = use_half_resolve && pt.checker_di_on && !use_fused_di && pt.di_checker;
+		use_checker_di = (use_half_resolve || (rr && use_fused_resolve && !use_restir_gi && !use_restir_spec)) &&
+			pt.checker_di_on && !use_fused_di && pt.di_checker;
 	}
 
 	memset(&wf, 0, sizeof(wf));
@@ -4640,7 +4642,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	memcpy(wf.read, base->read, sizeof(wf.read));
 	int pt_native_gbuf = (frame->inputs == pt.di_surf[curr_idx] &&
 		xgpu_vulkan_lt_guides_image() == pt.wf_mat && pt.di_surf[curr_idx] != NULL);
-	use_quad_di = use_checker_di && pt_native_gbuf && pt.di_quad;
+	if (rr && !pt_native_gbuf)
+		use_checker_di = 0;
+	use_quad_di = use_half_resolve && use_checker_di && pt_native_gbuf && pt.di_quad;
 	wf.seed[3] |= (rr ? 4u : 0u) | (di_history ? 8u : 0u) | (use_secondary ? 16u : 0u) |
 		(use_sharc ? 32u : 0u) | (fuse_rr_guides ? 64u : 0u) | (use_lamp_grid ? 128u : 0u) |
 		(use_restir_gi ? 256u : 0u) | (gi_history ? 512u : 0u) |

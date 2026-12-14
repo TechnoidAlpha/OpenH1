@@ -1473,8 +1473,10 @@ void main()
                 }
                 else
                 {
-                    // Wave 25 Pillar A: 2x1 alternating checkerboard indirect bounce (DLSS-RR).
-                    bool checker_eligible = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
+                    // Wave 25 Pillar A / Wave 72: 2x1 alternating checkerboard indirect bounce (DLSS-RR).
+                    // When WF_FLAG_CHECKER_DI is already active, 100% of dispatched threads ARE the
+                    // active checkerboard pixels, so never double-skip!
+                    bool checker_eligible = !checker && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
                         samples == 1u && !first_person && !pure_mirror &&
                         ((!restir_gi && !restir_spec) || gi_eligible || spec_eligible);
                     checker_skip = (!my_spec_anchor && !gi_eligible) ||
