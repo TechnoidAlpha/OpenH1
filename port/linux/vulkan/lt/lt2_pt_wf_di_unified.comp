@@ -53,60 +53,6 @@ void main()
     bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
 
-    // Wave 41B: Tile-coherent zero-GUIDES/zero-SPEC_ALBEDO/zero-PT_MAT fast-path on stationary
-    // static BSP fresh_skip tiles (75% of 8x8 workgroups). WF_IMG_PT_MAT is persistent in VRAM,
-    // and matching INPUTS.xz == prev_surf.xy with owner == 0 proves the static BSP surface is
-    // bit-identical, cutting bandwidth 116 B/px -> 40 B/px read + 24 B/px write.
-    if (!SPEC_VIS_MASK && !rr_guides &&
-        (own.seed.w & (WF_FLAG_DI_HISTORY | WF_FLAG_PLAYABLE)) == (WF_FLAG_DI_HISTORY | WF_FLAG_PLAYABLE) &&
-        pass.size.w == 0 && pass.weather_params.z == 0.0 &&
-        all(equal(pass.corners, pass.previous_corners)) &&
-        all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
-        all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
-        all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
-        all(equal(pass.camera[3].xyz, pass.previous[3].xyz)))
-    {
-        uint tile_phase_fast = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
-        if ((tile_phase_fast & 3u) != 0u)
-        {
-            uvec4 w_fast = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-            if ((w_fast.y & LT2_INPUT_PRESENT) != 0u && w_fast.w == 0u &&
-                all(greaterThanEqual(pixel, pass.corners.xy)) &&
-                all(lessThan(pixel, pass.corners.zw)))
-            {
-                uvec4 ps = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, pixel);
-                if (ps.x == w_fast.x && ps.y == w_fast.z && ps.z == 0u && ps.y != 0u)
-                {
-                    uvec2 pr = lt2_fetch_uint(WF_IMG_DI_RES_PREV, pixel).xy;
-                    uint pr_M = wf_di_rg32_M(pr);
-                    uint pr_idx = wf_di_rg32_idx(pr);
-                    uint lamp_cnt = wf_lamp_word(0u);
-                    if (pr_M >= 12u && (pr.y & WF_DI_PACK_VERIFIED) != 0u &&
-                        wf_di_rg32_cls(pr) == WF_DI_CLASS_STATIC && pr_idx < lamp_cnt &&
-                        wf_di_rg32_target(pr) > 0.0)
-                    {
-                        bool gi_def = false;
-                        if (WF_GI_REFRESH != 0 &&
-                            (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI)) ==
-                            (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI) &&
-                            wf_gi_half_anchor(pixel))
-                        {
-                            const uint b4[4] = uint[4](0u, 3u, 1u, 2u);
-                            ivec2 gi_rel = (pixel - pass.rectangle.xy) >> 1;
-                            uint phase = own.seed.x + b4[((uint(gi_rel.y) & 1u) << 1u) | (uint(gi_rel.x) & 1u)];
-                            if ((phase & 3u) != 0u &&
-                                wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, wf_res_coord(pixel)).w, phase))
-                                gi_def = true;
-                        }
-                        imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, ps);
-                        uint out_y = (pr.y & ~WF_DI_PACK_GI_DEFER) | (gi_def ? WF_DI_PACK_GI_DEFER : 0u);
-                        imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], pixel, uvec4(pr.x, out_y, 0u, 0u));
-                        return;
-                    }
-                }
-            }
-        }
-    }
     PtVertex v;
     uvec4 surf = uvec4(0u);
     uint guide_w = 0u;

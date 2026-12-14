@@ -72,13 +72,15 @@ bool wf_needs_visibility(bool neighbor, bool glossy, uint meta, bool playable, u
         return true;
     if ((meta & (glossy ? WF_SPEC_CARRIED : WF_GI_CARRIED)) == 0u)
         return false;
-    if (!playable || lt2_first_person(owner) || (!is_sky && t_max < 0.50))
+    if (!playable || lt2_first_person(owner) || (!is_sky && t_max < 0.12))
         return true;
     vec3 dcam = pass.camera[0].xyz - pass.previous[0].xyz;
     float dcam2 = dot(dcam, dcam);
     if (dcam2 > 0.25)
         return true;
-    uint phase8 = ((uint(pixel.x) >> 3u) & 3u) + (((uint(pixel.y) >> 3u) & 1u) << 2u) + own.seed.x;
+    // Align visibility phase to the 8x8 half-res workgroup (16x16 full-res pixels) so
+    // 7/8 of static-BSP workgroups take the zero-ray path with 100% warp coherence.
+    uint phase8 = ((uint(pixel.x) >> 4u) & 3u) + (((uint(pixel.y) >> 4u) & 1u) << 2u) + own.seed.x;
     if (dcam2 > 0.015 || owner != 0u)
         return (phase8 & 1u) == 0u;
     return (phase8 & 7u) == 0u;
