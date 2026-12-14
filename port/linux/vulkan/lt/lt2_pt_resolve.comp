@@ -73,16 +73,26 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
     vec3 s = pt_unpack_rgb9e5(prim_raw.y);
     float q_rough = float((q_surf.w >> 7u) & 0xFFu) * (1.0 / 255.0);
 
-    uint local_idx = uint(q.y - int(own.seed.z)) * uint(pass.rectangle.z - pass.rectangle.x) +
-        uint(q.x - pass.rectangle.x);
-    uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
-    uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
-    uint ray_count = (word >> 24u) & 0x3u;
-    uint samples = (word >> 26u) & 0x3u;
-    bool q_fp = (word & (1u << 28u)) != 0u;
-    bool gi_el = (word & WF_PMAP_FLAG_GI_ELIGIBLE) != 0u;
-    bool sp_el = (word & WF_PMAP_FLAG_SPEC_ELIGIBLE) != 0u;
-    bool r_fold = (word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
+    ivec2 rel_q = q - pass.rectangle.xy;
+    ivec2 hq = rel_q >> 1;
+    bool is_anchor = ((uint(rel_q.x) | uint(rel_q.y)) & 1u) == 0u;
+    bool fast_matte_bsp = !is_anchor && q_surf.z == 0u && (q_surf.w & 0x8040u) == 0u;
+
+    uint first_ray = 0u, ray_count = 0u, samples = 1u;
+    bool q_fp = false, gi_el = true, sp_el = false, r_fold = false;
+    if (!fast_matte_bsp)
+    {
+        uint local_idx = uint(q.y - int(own.seed.z)) * uint(pass.rectangle.z - pass.rectangle.x) +
+            uint(q.x - pass.rectangle.x);
+        uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
+        first_ray = word & WF_PMAP_FIRST_RAY_MASK;
+        ray_count = (word >> 24u) & 0x3u;
+        samples = (word >> 26u) & 0x3u;
+        q_fp = (word & (1u << 28u)) != 0u;
+        gi_el = (word & WF_PMAP_FLAG_GI_ELIGIBLE) != 0u;
+        sp_el = (word & WF_PMAP_FLAG_SPEC_ELIGIBLE) != 0u;
+        r_fold = (word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
+    }
 
     if (ray_count > 0u)
     {
@@ -135,9 +145,6 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
     bool want_sp = need_spec && (sp_el || r_fold);
     if (gi_el || want_sp)
     {
-        ivec2 rel_q = q - pass.rectangle.xy;
-        ivec2 hq = rel_q >> 1;
-        bool is_anchor = ((uint(rel_q.x) | uint(rel_q.y)) & 1u) == 0u;
         if (is_anchor)
         {
             int hidx = clamp(hq.y - h0.y + 1, 0, 6) * 7 + clamp(hq.x - h0.x + 1, 0, 6);
@@ -160,13 +167,11 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
             vec3 gi_sum = vec3(0.0), gi_fb = vec3(0.0);
             vec3 sp_sum = vec3(0.0), sp_fb = vec3(0.0);
             float gi_w = 0.0, gi_fb_w = 0.0, sp_w = 0.0, sp_fb_w = 0.0;
-            for (int oy = 0; oy <= 1; ++oy)
+            for (int oy = 0; oy <= oy_max; ++oy)
             {
-                float wy = (oy_max != 0) ? 0.5 : (oy == 0 ? 0.92 : 0.08);
                 int hy = clamp(hq.y + oy - h0.y + 1, 0, 6);
-                for (int ox = 0; ox <= 1; ++ox)
+                for (int ox = 0; ox <= ox_max; ++ox)
                 {
-                    float wx = (ox_max != 0) ? 0.5 : (ox == 0 ? 0.92 : 0.08);
                     int hx = clamp(hq.x + ox - h0.x + 1, 0, 6);
                     int hidx = hy * 7 + hx;
                     uvec4 as = s_half_surf[hidx];
@@ -180,7 +185,7 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
                     if (nd < 0.65)
                         continue;
                     uvec2 ind = s_half_ind[hidx];
-                    float bw = wx * wy * (1.0 / (1.0 + dd * 4.0));
+                    float bw = 1.0 / (1.0 + dd * 4.0);
                     bool strict = ((as.w & 0x7Fu) == q_mtag) && dd <= depth_tol && nd >= 0.90;
                     if (gi_el && ind.x != 0xFFFFFFFFu)
                     {

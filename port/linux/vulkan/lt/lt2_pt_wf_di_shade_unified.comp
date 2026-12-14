@@ -89,7 +89,8 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
         // STBN Russian Roulette when changing irradiance is small relative to static ReSTIR DI.
         bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
         bool use_vose = playable && cell.y > 2u;
-        uint loop_count = use_vose ? 2u : cell.y;
+        uint loop_count = use_vose ? (v.roughness >= 0.25 ? 1u : 2u) : cell.y;
+        float inv_vose_n = 1.0 / float(loop_count);
         float u_pick = wf_blue_scalar(pixel, 2u);
         float u_alias0 = use_vose ? wf_blue_scalar(pixel, 3u) : 0.0;
         uint h_chg = use_vose ? pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x43484752u)).x : 0u;
@@ -101,13 +102,13 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
             float inv_pdf = 1.0;
             if (use_vose)
             {
-                uint r_hi = uint(fract(u_alias0 + float(i) * 0.5) * 65536.0) & 0xFFFFu;
+                uint r_hi = uint(fract(u_alias0 + float(i) * inv_vose_n) * 65536.0) & 0xFFFFu;
                 uint r_lo = wf_next(h_chg) & 0xFFFFu;
                 float prob = 0.0;
                 row = lt2_sample_changing_fast(cell_ex, (r_hi << 16u) | r_lo, prob);
                 if (row == 0xffffffffu || !(prob > 0.0))
                     continue;
-                inv_pdf = 0.5 / prob;
+                inv_pdf = inv_vose_n / prob;
             }
             else
             {
@@ -275,19 +276,17 @@ void main()
 
                 if (has_any_di)
                 {
-                    uvec4 res0 = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, pixel);
-                    uint M0 = min(res0.w & 0xFFFFu, 16u);
+                    uvec2 res0 = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, pixel).xy;
+                    uint M0 = min(wf_di_rg32_M(res0), 16u);
                     M_out = M0;
-                    float W0 = uintBitsToFloat(res0.z);
-                    if (isnan(W0) || isinf(W0) || !(W0 > 0.0))
-                        W0 = 0.0;
-                    own_verified_clear = (res0.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
-                    gi_defer_px = (res0.w & WF_DI_RES_FLAG_GI_DEFER) != 0u;
+                    float W0 = wf_di_rg32_W(res0);
+                    own_verified_clear = (res0.y & WF_DI_PACK_VERIFIED) != 0u;
+                    gi_defer_px = (res0.y & WF_DI_PACK_GI_DEFER) != 0u;
 
-                    uint cls0 = res0.x >> 30u;
-                    uint idx0 = res0.x & 0x3fffffffu;
-                    uint u0_pack = res0.y;
-                    float target0 = wf_di_source_target(res0.w);
+                    uint cls0 = wf_di_rg32_cls(res0);
+                    uint idx0 = wf_di_rg32_idx(res0);
+                    uint u0_pack = wf_di_rg32_u16(res0);
+                    float target0 = wf_di_rg32_target(res0);
                     bool valid0 = (cls0 == WF_DI_CLASS_STATIC) && M0 > 0u && W0 > 0.0;
                     if (!valid0)
                     {
@@ -326,8 +325,8 @@ void main()
                                 vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
                                 if (abs(dot(pq - v.p, v.face)) <= max(0.025, 0.006 * depth0))
                                 {
-                                    uvec4 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q);
-                                    uint Mn = min(rn.w & 0xFFFFu, 16u);
+                                    uvec2 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q).xy;
+                                    uint Mn = min(wf_di_rg32_M(rn), 16u);
                                     if (Mn > 0u)
                                     {
                                         M_out = min(M0 + min(Mn, 4u), 16u);
@@ -368,14 +367,13 @@ void main()
                                             m0_sum += (fMi / fMtot) * (denom0 > 0.0 ? (fM0 * target0 / denom0) : 1.0);
                                         }
 
-                                        float Wn = uintBitsToFloat(rn.z);
-                                        if (isnan(Wn) || isinf(Wn) || !(Wn > 0.0))
-                                            Wn = 0.0;
-                                        uint cls_n = rn.x >> 30u;
-                                        uint idx_n = rn.x & 0x3fffffffu;
+                                        float Wn = wf_di_rg32_W(rn);
+                                        uint cls_n = wf_di_rg32_cls(rn);
+                                        uint idx_n = wf_di_rg32_idx(rn);
                                         if (cls_n == WF_DI_CLASS_STATIC && Wn > 0.0)
                                         {
-                                            vec2 u_n = unpackUnorm2x16(rn.y);
+                                            uint rn_u16 = wf_di_rg32_u16(rn);
+                                            vec2 u_n = unpackUnorm2x16(rn_u16);
                                             float t_0_of_i = 0.0;
                                             float b_0_of_i = 0.0;
                                             bool ok_0_of_i = false;
@@ -392,7 +390,7 @@ void main()
                                             {
                                                 float ncap = min(4.0 * b_0_of_i, 16.0);
                                                 float Wn_clamped = min(Wn, ncap / max(t_0_of_i, 1.0e-6));
-                                                float p_i_self = wf_di_source_target(rn.w);
+                                                float p_i_self = wf_di_rg32_target(rn);
                                                 float denom_i = fM0 * t_0_of_i + fMi * p_i_self;
                                                 float m_i = denom_i > 0.0 ? ((fMi / fMtot) * (fMi * p_i_self / denom_i)) : 0.0;
                                                 float w_i = m_i * t_0_of_i * Wn_clamped;
@@ -403,7 +401,7 @@ void main()
                                                     {
                                                         chosen_cls = cls_n;
                                                         chosen_idx = idx_n;
-                                                        chosen_u_pack = rn.y;
+                                                        chosen_u_pack = rn_u16;
                                                         chosen_target = t_0_of_i;
                                                         chosen_src = 1;
 #ifdef WF_PROBE
@@ -465,7 +463,7 @@ void main()
                             vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
                             if (abs(dot(pq - v.p, v.face)) > max(0.025, 0.006 * depth0))
                                 continue;
-                            uint Mn = min(lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q).w & 0xFFFFu, 16u);
+                            uint Mn = min(wf_di_rg32_M(lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q).xy), 16u);
                             if (Mn == 0u)
                                 continue;
                             uint q_pack = (uint(q.x) & 0xFFFFu) | ((uint(q.y) & 0xFFFFu) << 16u);
@@ -493,8 +491,8 @@ void main()
                             uint qp = nbr_q[si];
                             ivec2 q = ivec2(int(qp & 0xFFFFu), int(qp >> 16u));
                             uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-                            uvec4 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q);
-                            float fMi = float(min(rn.w & 0xFFFFu, 16u));
+                            uvec2 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q).xy;
+                            float fMi = float(min(wf_di_rg32_M(rn), 16u));
 
                             PtVertex vq = v;
                             vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
@@ -528,14 +526,13 @@ void main()
                                 m0_sum += (fMi / fMtot) * (denom0 > 0.0 ? (fM0 * target0 / denom0) : 1.0);
                             }
 
-                            float Wn = uintBitsToFloat(rn.z);
-                            if (isnan(Wn) || isinf(Wn) || !(Wn > 0.0))
-                                Wn = 0.0;
-                            uint cls_n = rn.x >> 30u;
-                            uint idx_n = rn.x & 0x3fffffffu;
+                            float Wn = wf_di_rg32_W(rn);
+                            uint cls_n = wf_di_rg32_cls(rn);
+                            uint idx_n = wf_di_rg32_idx(rn);
                             if (cls_n == WF_DI_CLASS_STATIC && Wn > 0.0)
                             {
-                                vec2 u_n = unpackUnorm2x16(rn.y);
+                                uint rn_u16 = wf_di_rg32_u16(rn);
+                                vec2 u_n = unpackUnorm2x16(rn_u16);
                                 float t_0_of_i = 0.0;
                                 float b_0_of_i = 0.0;
                                 bool ok_0_of_i = false;
@@ -552,7 +549,7 @@ void main()
                                 {
                                     float ncap = min(4.0 * b_0_of_i, 16.0);
                                     float Wn_clamped = min(Wn, ncap / max(t_0_of_i, 1.0e-6));
-                                    float p_i_self = wf_di_source_target(rn.w);
+                                    float p_i_self = wf_di_rg32_target(rn);
                                     float denom_i = fM0 * t_0_of_i + fMnbr * p_i_self;
                                     float m_i = denom_i > 0.0 ? ((fMi / fMtot) * (fMnbr * p_i_self / denom_i)) : 0.0;
                                     float w_i = m_i * t_0_of_i * Wn_clamped;
@@ -563,7 +560,7 @@ void main()
                                         {
                                             chosen_cls = cls_n;
                                             chosen_idx = idx_n;
-                                            chosen_u_pack = rn.y;
+                                            chosen_u_pack = rn_u16;
                                             chosen_target = t_0_of_i;
                                             chosen_src = si + 1;
 #ifdef WF_PROBE
@@ -790,11 +787,9 @@ void main()
                             }
                             bool res_verified = (chosen_src == 0 && own_verified_clear) ||
                                 (through.r >= 0.999 && through.g >= 0.999 && through.b >= 0.999);
-                            uint out_x = (chosen_cls << 30u) | (chosen_idx & 0x3FFFFFFFu);
-                            uint out_w = (M_out & 0xFFFFu) | wf_di_pack_target(ev.target) |
-                                (res_verified ? WF_DI_RES_FLAG_VERIFIED : 0u);
-                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
-                                uvec4(out_x, chosen_u_pack, floatBitsToUint(W_final), out_w));
+                            uvec2 packed_curr = wf_di_pack_rg32(chosen_cls, chosen_idx, chosen_u_pack,
+                                W_final, ev.target, M_out, res_verified, false);
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(packed_curr, 0u, 0u));
                             vec3 light_e = ev.e * W_final * through;
                             bool back_foliage = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
                             vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -ev.l_dir : ev.l_dir);
@@ -895,11 +890,9 @@ void main()
                             }
                             bool res_verified = (chosen_src == 0 && own_verified_clear) ||
                                 (through.r >= 0.999 && through.g >= 0.999 && through.b >= 0.999);
-                            uint out_x = (chosen_cls << 30u) | (chosen_idx & 0x3FFFFFFFu);
-                            uint out_w = (M_out & 0xFFFFu) | wf_di_pack_target(chosen_ev.target) |
-                                (res_verified ? WF_DI_RES_FLAG_VERIFIED : 0u);
-                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
-                                uvec4(out_x, chosen_u_pack, floatBitsToUint(W_final), out_w));
+                            uvec2 packed_curr = wf_di_pack_rg32(chosen_cls, chosen_idx, chosen_u_pack,
+                                W_final, chosen_ev.target, M_out, res_verified, false);
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(packed_curr, 0u, 0u));
                             vec3 light_e = chosen_ev.e * W_final * through;
                             bool back_foliage = (chosen_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
                             vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -chosen_ev.l_dir : chosen_ev.l_dir);

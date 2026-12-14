@@ -146,7 +146,7 @@ void main()
     bool gi_defer = false;
     ivec2 prev = ivec2(0);
     uvec4 prev_surf = uvec4(0u);
-    uvec4 prev_res = uvec4(0u);
+    uvec2 prev_res = uvec2(WF_DI_PACK_NONE, 0u);
 
     if (active_px && (own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0 &&
         previous_pixel(pixel, v.p, v.owner, guide_w, prev))
@@ -156,14 +156,14 @@ void main()
         float expected = lt2_first_person(v.owner) ? depth : length(v.p - pass.previous[0].xyz);
         if (wf_di_surf_match(surf, prev_surf, expected, v.roughness))
         {
-            prev_res = lt2_fetch_uint(WF_IMG_DI_RES_PREV, prev);
-            uint cls = prev_res.x >> 30u;
-            uint index = prev_res.x & 0x3fffffffu;
-            has_prev = (prev_res.w & 0xffffu) != 0u && (cls == WF_DI_CLASS_NONE ||
+            prev_res = lt2_fetch_uint(WF_IMG_DI_RES_PREV, prev).xy;
+            uint cls = wf_di_rg32_cls(prev_res);
+            uint index = wf_di_rg32_idx(prev_res);
+            has_prev = wf_di_rg32_M(prev_res) != 0u && (cls == WF_DI_CLASS_NONE ||
                 (cls == WF_DI_CLASS_STATIC && index < count));
             if (!has_prev)
-                prev_res = uvec4(0u);
-            else if (SPEC_VIS_MASK && use_bvh && cls == WF_DI_CLASS_STATIC && uintBitsToFloat(prev_res.z) > 0.0)
+                prev_res = uvec2(WF_DI_PACK_NONE, 0u);
+            else if (SPEC_VIS_MASK && use_bvh && cls == WF_DI_CLASS_STATIC && (prev_res.y & 0xFFFFu) != 0u)
             {
                 uint sid = wf_lamp_bvh_subtree(index);
                 if (sid < 32u)
@@ -200,7 +200,7 @@ void main()
         return;
 
     uvec2 tile_vis = SPEC_VIS_MASK ? s_tile_vis_mask : uvec2(0u);
-    uint prev_M_hint = has_prev ? (prev_res.w & 0xffffu) : 0u;
+    uint prev_M_hint = has_prev ? wf_di_rg32_M(prev_res) : 0u;
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
 
     // Wave 26/35 Pillar B: 8x8 tile-coherent 3-of-4 alternating fresh DI skip on converged
@@ -212,8 +212,8 @@ void main()
     bool fresh_skip = false;
     if (has_prev && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
         v.owner == 0u && prev_surf.z == 0u && prev_M_hint >= 12u &&
-        (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u &&
-        (prev_res.x >> 30u) == WF_DI_CLASS_STATIC && uintBitsToFloat(prev_res.z) > 0.0 &&
+        (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
+        wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC &&
         abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
         ((tile_phase & 3u) != 0u))
     {
@@ -264,7 +264,7 @@ void main()
                 near = wf_near_list(v.triangle, count, near_at);
 
             int draws = wf_di_static_draws((own.seed.w & WF_FLAG_PLAYABLE) != 0u, v.owner,
-                v.roughness, wf_surf_roughness(prev_surf), prev_res.w);
+                v.roughness, wf_surf_roughness(prev_surf), prev_M_hint);
             uint regir_base = 0u;
             bool use_regir_cell = false;
             if (SPEC_REGIR && use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
@@ -437,10 +437,10 @@ void main()
             (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
             float est = W_curr * chosen_target;
-            uint p_cls_rr = prev_res.x >> 30u;
-            float p_W_rr = uintBitsToFloat(prev_res.z);
-            float prev_est = (p_cls_rr != WF_DI_CLASS_NONE && p_W_rr > 0.0 && !isnan(p_W_rr) && !isinf(p_W_rr))
-                ? (p_W_rr * wf_di_source_target(prev_res.w)) : 0.0;
+            uint p_cls_rr = wf_di_rg32_cls(prev_res);
+            float p_W_rr = wf_di_rg32_W(prev_res);
+            float prev_est = (p_cls_rr != WF_DI_CLASS_NONE && p_W_rr > 0.0)
+                ? (p_W_rr * wf_di_rg32_target(prev_res)) : 0.0;
             // Relative unbiased Russian Roulette: cull dim fresh candidates that have negligible
             // contribution relative to converged temporal history before paying for Ray #1.
             float rr_frac = (v.owner == 0u && prev_M_hint >= 12u) ? 0.35 :
@@ -464,9 +464,9 @@ void main()
         if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
             init_verified_clear = has_prev && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
-                (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u &&
+                (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
                 v.owner == 0u && prev_surf.z == 0u &&
-                chosen_cls == (prev_res.x >> 30u) && chosen_payload == (prev_res.x & 0x3FFFFFFFu) &&
+                chosen_cls == wf_di_rg32_cls(prev_res) && chosen_payload == wf_di_rg32_idx(prev_res) &&
                 ((tile_phase & 3u) != 0u);
         }
     }
@@ -475,37 +475,31 @@ void main()
     bool verified_clear = init_verified_clear;
     if (has_prev)
     {
-        uint prev_M = min(prev_res.w & 0xFFFFu, 16u);
-        uint prev_cls = prev_res.x >> 30u;
-        uint prev_payload = prev_res.x & 0x3FFFFFFFu;
-        float prev_W = uintBitsToFloat(prev_res.z);
-        uint prev_u_pack = prev_res.y;
+        uint prev_M = min(wf_di_rg32_M(prev_res), 16u);
+        uint prev_cls = wf_di_rg32_cls(prev_res);
+        uint prev_payload = wf_di_rg32_idx(prev_res);
+        float prev_W = wf_di_rg32_W(prev_res);
+        uint prev_u_pack = wf_di_rg32_u16(prev_res);
         vec3 dcam_di = pass.camera[0].xyz - pass.previous[0].xyz;
         bool same_pose_di = v.owner == 0u && all(equal(prev, pixel)) && all(equal(prev_surf, surf)) &&
             dot(dcam_di, dcam_di) < 1.0e-6;
 
-        // Wave 34/35: Universal algebraic zero-eval passthrough on fresh_skip static BSP
-        // (both stationary and moving cameras!). Because M_curr == 0 and w0 == 0, Bitterli MIS
-        // gives m1 = 1 and W_curr = (target * prev_W) / target = prev_W identically, so
-        // wf_eval_persistent() (64B lamp fetch + full GGX/area math) cancels out completely.
+        // Wave 34/35/40: Universal algebraic zero-eval, zero-unpack passthrough on fresh_skip static BSP!
+        // Because M_curr == 0 and w0 == 0, prev_res passes through bit-exact with only VERIFIED/GI_DEFER updated.
         if (fresh_skip && prev_cls == WF_DI_CLASS_STATIC &&
             prev_W > 0.0 && !isinf(prev_W) && !isnan(prev_W))
         {
-            float p1_self = wf_di_source_target(prev_res.w);
-            if (p1_self > 0.0)
+            if (wf_di_rg32_target(prev_res) > 0.0)
             {
-                bool prev_verified = (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
+                bool prev_verified = (prev_res.y & WF_DI_PACK_VERIFIED) != 0u;
                 bool will_spatial = (prev_M < 4u) || (v.roughness < 0.30 && prev_M < 8u);
                 bool out_verified = prev_verified && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
                     !will_spatial && ((tile_phase & 3u) != 0u);
                 WF_RECORD(pixel, 2u, vec4(prev_cls, prev_payload, prev_M, prev_W));
-                uint out_x = (prev_cls << 30u) | (prev_payload & 0x3FFFFFFFu);
-                uint out_w = (prev_M & 0xFFFFu)
-                    | wf_di_pack_target(p1_self)
-                    | (out_verified ? WF_DI_RES_FLAG_VERIFIED : 0u)
-                    | (gi_defer ? WF_DI_RES_FLAG_GI_DEFER : 0u);
-                imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], pixel,
-                    uvec4(out_x, prev_u_pack, floatBitsToUint(prev_W), out_w));
+                uint out_y = (prev_res.y & ~(WF_DI_PACK_VERIFIED | WF_DI_PACK_GI_DEFER))
+                    | (out_verified ? WF_DI_PACK_VERIFIED : 0u)
+                    | (gi_defer ? WF_DI_PACK_GI_DEFER : 0u);
+                imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], pixel, uvec4(prev_res.x, out_y, 0u, 0u));
                 return;
             }
         }
@@ -565,7 +559,7 @@ void main()
             {
                 float pcap = min(8.0 * prev_ev.bound, 32.0);
                 prev_W = min(prev_W, pcap / max(prev_ev.target, 1.0e-6));
-                float p1_self = wf_di_source_target(prev_res.w);
+                float p1_self = wf_di_rg32_target(prev_res);
                 float denom1 = fM0 * prev_ev.target + fM1 * p1_self;
                 float m1 = denom1 > 0.0 ? ((fM1 / fMtot) * (fM1 * p1_self / denom1)) : 0.0;
                 w1 = m1 * prev_ev.target * prev_W;
@@ -604,7 +598,7 @@ void main()
         // and write the verified (or occlusion-zeroed) reservoir back to WF_IMG_DI_RES_CURR.
         if (picked_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
-            bool prev_verified = (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
+            bool prev_verified = (prev_res.y & WF_DI_PACK_VERIFIED) != 0u;
             bool static_bsp = (v.owner == 0u) && (prev_surf.z == 0u) && prev_verified &&
                 ((own.seed.w & WF_FLAG_PLAYABLE) != 0u);
             bool will_spatial = (M_curr < 4u) || (v.roughness < 0.30 && M_curr < 8u);
@@ -621,12 +615,7 @@ void main()
     }
 
     WF_RECORD(pixel, 2u, vec4(chosen_cls, chosen_payload, M_curr, W_curr));
-    bool valid_out = (W_curr > 0.0) && (chosen_cls != WF_DI_CLASS_NONE);
-    uint out_x = valid_out ? ((chosen_cls << 30u) | (chosen_payload & 0x3FFFFFFFu)) : 0u;
-    uint out_w = (M_curr & 0xFFFFu)
-        | (valid_out ? wf_di_pack_target(chosen_target) : 0u)
-        | ((valid_out && verified_clear) ? WF_DI_RES_FLAG_VERIFIED : 0u)
-        | (gi_defer ? WF_DI_RES_FLAG_GI_DEFER : 0u);
-    imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], pixel,
-        uvec4(out_x, chosen_u_pack, floatBitsToUint(valid_out ? W_curr : 0.0), out_w));
+    uvec2 packed_out = wf_di_pack_rg32(chosen_cls, chosen_payload, chosen_u_pack, W_curr, chosen_target,
+        M_curr, verified_clear, gi_defer);
+    imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], pixel, uvec4(packed_out, 0u, 0u));
 }

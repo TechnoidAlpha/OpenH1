@@ -3723,15 +3723,18 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 		pt.di_half_res = half_res;
 	}
 
+	uint8_t di_res_fmt = (pt.unified_di_on && !pt.fused_di_on) ?
+		XGPU_VULKAN_FORMAT_RG32_UINT : XGPU_VULKAN_FORMAT_RGBA32_UINT;
+
 	for (k = 0; k < 2; k++)
 	{
-		pt.di_res[k] = xgpu_vulkan_lt2_image(pt.di_res[k], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
+		pt.di_res[k] = xgpu_vulkan_lt2_image(pt.di_res[k], di_res_fmt, frame->width, frame->height);
 		pt.di_surf[k] = xgpu_vulkan_lt2_image(pt.di_surf[k], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
 		if (!pt.di_res[k] || !pt.di_surf[k] || !xgpu_vulkan_image_storage(pt.di_res[k]) ||
 			!xgpu_vulkan_image_storage(pt.di_surf[k]))
 			return 0;
 	}
-	pt.di_res_temp = xgpu_vulkan_lt2_image(pt.di_res_temp, XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
+	pt.di_res_temp = xgpu_vulkan_lt2_image(pt.di_res_temp, di_res_fmt, frame->width, frame->height);
 	pt.wf_mat = xgpu_vulkan_lt2_image(pt.wf_mat, XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
 	pt.wf_prim_rad = xgpu_vulkan_lt2_image(pt.wf_prim_rad, XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
 	if (!pt.di_res_temp || !pt.wf_mat || !pt.wf_prim_rad || !xgpu_vulkan_image_storage(pt.di_res_temp) ||
