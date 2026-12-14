@@ -255,9 +255,10 @@ vec4 rwf_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
     return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
 
-bool rwf_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
+bool rwf_candidate_taken_cut(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through, out bool cut)
 {
     through = vec3(1.0);
+    cut = false;
     if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
         return true;
     uint at = rwf_candidate_material(q);
@@ -268,12 +269,44 @@ bool rwf_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
     uint word = table.words[at + 15u], mode = word >> RWF_TRANSMISSION_MODE_SHIFT;
     if (mode == RWF_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
+    {
+        cut = true;
         return false;
+    }
     vec3 let_through = mode == RWF_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
         unpackUnorm4x8(word).rgb * (255.0 / RWF_TRANSMISSION_SCALE) * (mode == RWF_TRANSMISSION_SHAPE ? vec3(1.0) :
         texel.rgb);
     through = pow(max(let_through, vec3(0.0)), vec3(2.2));
     return false;
+}
+
+bool rwf_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
+{
+    bool cut;
+    return rwf_candidate_taken_cut(q, d, cone, through, cut);
+}
+
+vec3 rwf_committed_normal(rayQueryEXT q, vec3 d)
+{
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) + table.words[record + 3u];
+    uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
+    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+    vec3 p[3];
+    for (int corner = 0; corner < 3; corner++)
+    {
+        uint index = table.words[corners + uint(corner)], where = positions + index * 3u;
+        p[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+            uintBitsToFloat(table.words[where + 2u]), 1.0);
+    }
+    vec3 n = cross(p[1] - p[0], p[2] - p[0]);
+    float n2 = dot(n, n);
+    n = n2 > 1.0e-12 ? (n * inversesqrt(n2)) : -d;
+    if (dot(n, d) > 0.0)
+        n = -n;
+    return n;
 }
 
 bool rwf_trace_primary(vec3 origin, vec3 d, uint mask, vec2 cone,
@@ -435,28 +468,32 @@ void rwf_glass_composite_quad(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 r
     if (rad_lum > 3.0)
         radiance *= 3.0 / rad_lum;
 
+    bool traced_add = own_block_w < 0;
+    int pt_mode = (traced_add ? -own_block_w : own_block_w) - 1;
+
     vec3 to_p = p - pass.camera[0].xyz;
     float glass_dist = length(to_p);
     vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
     vec3 m = l - v;
     vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
-    float edge_fade = smoothstep(0.02, 0.08, abs(dot(n, v)));
-    float border_fade = rwf_glass_border_fade(base, glass_dist, viewport);
-    float fade = edge_fade * border_fade;
     float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
     float pane_f = 2.0 * schlick / (1.0 + schlick);
+    float fade = traced_add ? 1.0 : (smoothstep(0.02, 0.08, abs(dot(n, v))) * rwf_glass_border_fade(base, glass_dist, viewport));
     float strength = pane_f * fade;
     if (!(strength > 0.0) || isnan(strength) || isinf(strength))
         return;
 
-    uvec2 light_range = lt2_lights_at(p);
-    vec3 direct_light = rwf_glass_direct_lights(p, n, -v, light_range);
+    vec3 direct_light = vec3(0.0);
+    if (!traced_add)
+    {
+        uvec2 light_range = lt2_lights_at(p);
+        direct_light = rwf_glass_direct_lights(p, n, -v, light_range);
+    }
     vec3 refl_rgb = max(radiance * strength + direct_light * fade, vec3(0.0));
     if (any(isnan(refl_rgb)) || any(isinf(refl_rgb)))
         return;
 
-    float keep_behind = 1.0 - clamp(strength, 0.0, 1.0);
-    int pt_mode = own_block_w - 1;
+    float keep_behind = traced_add ? 1.0 : (1.0 - clamp(strength, 0.0, 1.0));
     for (uint qi = 0u; qi < 4u; ++qi)
     {
         if (((quad_mask >> qi) & 1u) == 0u)

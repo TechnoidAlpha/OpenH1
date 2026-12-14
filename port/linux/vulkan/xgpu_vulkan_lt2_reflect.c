@@ -437,9 +437,11 @@ void xgpu_vulkan_lt2_reflect_prepare_glass(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_shade_model.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_anchor.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_glass.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_glass_trace.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water_trace.comp@1");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water_shade.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water_shade_bsp.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water_shade_model.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_water_under.comp");
 }
 
@@ -694,7 +696,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		int trace_wc = 0;
 
 		/* Words 276..283 (bytes 1104..1135) of wf_counts: strictly clear of words 272..275 (prev_vis/curr_vis). */
-		xgpu_vulkan_lt2_fill(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, 1104u, use_wf_glass ? 32u : 16u, 0u);
+		xgpu_vulkan_lt2_fill(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, 1104u, 32u, 0u);
 		written[trace_wc++] = own_glass ? LT2_REFLECT_GLASS_RATIO : LT2_REFLECT_GLASS_LIGHT;
 		if (clear_layer)
 			written[trace_wc++] = LT2_REFLECT_GLASS_LAYER;
@@ -732,8 +734,10 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 			}
 			else
 			{
-				ok = xgpu_vulkan_lt2_dispatch_indirect(&reflect.kept, "lt2_reflect_water_shade.comp",
-					LT2_BUFFER_OWN_DIRECT + 0, 1104u, own, own_bytes, &shade_out, 1);
+				ok = xgpu_vulkan_lt2_dispatch_indirect(&reflect.kept, "lt2_reflect_water_shade_bsp.comp",
+					LT2_BUFFER_OWN_DIRECT + 0, 1104u, own, own_bytes, &shade_out, 1) &&
+					xgpu_vulkan_lt2_dispatch_indirect_nobarrier(&reflect.kept, "lt2_reflect_water_shade_model.comp",
+						LT2_BUFFER_OWN_DIRECT + 0, 1120u, own, own_bytes, &shade_out, 1);
 			}
 		}
 	}
@@ -891,42 +895,133 @@ dispatches, which set and clear it each): read and written in place. */
 int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const int32_t rectangle[4],
 	const int32_t corners[4])
 {
-	uint32_t groups[3], glass;
-	int32_t bounds[4];
-	int32_t own[12];
-	int written = LT2_REFLECT_GLASS_LIGHT, ok;
+	uint32_t groups[3], glass, rect_count = 0, r, dispatched = 0;
+	int32_t rects[16][4];
+	uint64_t total_rect_pixels = 0;
+	struct xgpu_vulkan_buffer *wf_counts = NULL, *wf_rays = NULL, *wf_hits = NULL;
+	uint32_t wf_max_rays = 0;
+	int use_wf_traced = 0;
+	int ok = 1;
 
 	if (!screen || !rectangle || !corners || !xgpu_vulkan_lt2_reflect_glass_ready())
 		return 0;
 	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1] || !xgpu_vulkan_image_storage(screen))
 		return 0;
 	if (reflect.kept_camera_valid)
-		glass = xgpu_vulkan_rt_glass_screen_bounds(reflect.kept_camera, corners, rectangle, bounds);
+		glass = xgpu_vulkan_rt_glass_screen_rects(reflect.kept_camera, corners, rectangle, rects, 16u, &rect_count);
 	else
 	{
 		glass = xgpu_vulkan_rt_glass_count();
-		memcpy(bounds, rectangle, sizeof(bounds));
+		if (glass)
+		{
+			memcpy(rects[0], rectangle, sizeof(rects[0]));
+			rect_count = 1u;
+		}
 	}
-	if (!glass || bounds[2] <= bounds[0] || bounds[3] <= bounds[1])
+	if (!glass || !rect_count)
 		return 0;
-	memset(own, 0, sizeof(own));
-	memcpy(own, bounds, 4 * sizeof(own[0]));
-	memcpy(own + 4, corners, 4 * sizeof(own[0]));
-	own[8] = reflect.kept_pt_mode;
-	memcpy(&own[9], &reflect.kept_jitter_ndc[0], sizeof(float));
-	memcpy(&own[10], &reflect.kept_jitter_ndc[1], sizeof(float));
-	groups[0] = ((uint32_t)(bounds[2] - bounds[0]) + 7u) / 8u;
-	groups[1] = ((uint32_t)(bounds[3] - bounds[1]) + 7u) / 8u;
-	groups[2] = 1;
+	for (r = 0; r < rect_count; r++)
+	{
+		if (rects[r][2] > rects[r][0] && rects[r][3] > rects[r][1])
+			total_rect_pixels += (uint64_t)(rects[r][2] - rects[r][0]) *
+				(uint64_t)(rects[r][3] - rects[r][1]);
+	}
+	if (!total_rect_pixels)
+		return 0;
+	if (reflect.kept_pt_mode > 0 && lt2_wf_reflect_on() &&
+		xgpu_vulkan_lt2_pt_wf_scratch(&wf_counts, &wf_rays, &wf_hits, &wf_max_rays) &&
+		(total_rect_pixels + 3u) / 4u <= (uint64_t)wf_max_rays)
+		use_wf_traced = 1;
+
 	xgpu_vulkan_pass_owner("LT2");
-	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, screen);
-	ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_glass.comp", groups, own, sizeof(own), &written, 1);
-	xgpu_vulkan_lt2_section_end();
-	xgpu_vulkan_pass_owner(NULL);
-	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
+	if (use_wf_traced)
+	{
+		int32_t own[16];
+		int trace_written[4] = {
+			LT2_REFLECT_GLASS_RATIO,
+			LT2_WRITES_BUFFER(LT2_BUFFER_OWN_DIRECT + 0),
+			LT2_WRITES_BUFFER(LT2_BUFFER_OWN_DIRECT + 1),
+			LT2_WRITES_BUFFER(LT2_BUFFER_OWN_DIRECT + 2)
+		};
+		int shade_out = LT2_REFLECT_GLASS_RATIO;
+
+		memset(own, 0, sizeof(own));
+		own[4] = (int32_t)wf_max_rays;
+		own[5] = 2;
+		own[6] = 0;
+		own[7] = -(1 + reflect.kept_pt_mode);
+		memcpy(own + 8, corners, 4 * sizeof(own[0]));
+		memcpy(&own[12], &reflect.kept_jitter_ndc[0], sizeof(float));
+		memcpy(&own[13], &reflect.kept_jitter_ndc[1], sizeof(float));
+
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, screen);
+		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, wf_counts);
+		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 1, wf_rays);
+		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 2, wf_hits);
+		xgpu_vulkan_lt2_fill(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, 1104u, 32u, 0u);
+		for (r = 0; r < rect_count && ok; r++)
+		{
+			if (rects[r][2] <= rects[r][0] || rects[r][3] <= rects[r][1])
+				continue;
+			memcpy(own, rects[r], 4 * sizeof(own[0]));
+			groups[0] = ((uint32_t)(rects[r][2] - rects[r][0]) + 15u) / 16u;
+			groups[1] = ((uint32_t)(rects[r][3] - rects[r][1]) + 15u) / 16u;
+			groups[2] = 1;
+			ok = dispatched ?
+				xgpu_vulkan_lt2_dispatch_nobarrier(&reflect.kept, "lt2_glass_trace.comp", groups,
+					own, sizeof(own), trace_written, 4) :
+				xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_glass_trace.comp", groups,
+					own, sizeof(own), trace_written, 4);
+			dispatched++;
+		}
+		if (ok && dispatched)
+		{
+			ok = xgpu_vulkan_lt2_dispatch_indirect(&reflect.kept, "lt2_reflect_glass_shade_bsp.comp",
+				LT2_BUFFER_OWN_DIRECT + 0, 1104u, own, 12u * sizeof(own[0]), &shade_out, 1) &&
+				xgpu_vulkan_lt2_dispatch_indirect_nobarrier(&reflect.kept, "lt2_reflect_glass_shade_model.comp",
+					LT2_BUFFER_OWN_DIRECT + 0, 1120u, own, 12u * sizeof(own[0]), &shade_out, 1);
+		}
+		xgpu_vulkan_lt2_section_end();
+		xgpu_vulkan_pass_owner(NULL);
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, NULL);
+		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 1, NULL);
+		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 2, NULL);
+	}
+	else
+	{
+		int32_t own[12];
+		int written = LT2_REFLECT_GLASS_LIGHT;
+
+		memset(own, 0, sizeof(own));
+		memcpy(own + 4, corners, 4 * sizeof(own[0]));
+		own[8] = reflect.kept_pt_mode;
+		memcpy(&own[9], &reflect.kept_jitter_ndc[0], sizeof(float));
+		memcpy(&own[10], &reflect.kept_jitter_ndc[1], sizeof(float));
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, screen);
+		for (r = 0; r < rect_count && ok; r++)
+		{
+			if (rects[r][2] <= rects[r][0] || rects[r][3] <= rects[r][1])
+				continue;
+			memcpy(own, rects[r], 4 * sizeof(own[0]));
+			groups[0] = ((uint32_t)(rects[r][2] - rects[r][0]) + 7u) / 8u;
+			groups[1] = ((uint32_t)(rects[r][3] - rects[r][1]) + 7u) / 8u;
+			groups[2] = 1;
+			ok = dispatched ?
+				xgpu_vulkan_lt2_dispatch_nobarrier(&reflect.kept, "lt2_glass.comp", groups,
+					own, sizeof(own), &written, 1) :
+				xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_glass.comp", groups,
+					own, sizeof(own), &written, 1);
+			dispatched++;
+		}
+		xgpu_vulkan_lt2_section_end();
+		xgpu_vulkan_pass_owner(NULL);
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, NULL);
+	}
+	if (!dispatched)
+		ok = 0;
 	if (ok && reflect.said_traced_glass != glass)
-		host_logf(HOST_LOG_INFO, "vulkan: lt2: traced glass, %u instances (the breakable panes and their fragments)",
-			(unsigned)glass);
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: traced glass, %u instances (%u disjoint rects, %s)",
+			(unsigned)glass, (unsigned)rect_count, use_wf_traced ? "2x2 wavefront" : "1x1");
 	if (ok)
 		reflect.said_traced_glass = glass;
 	return ok;

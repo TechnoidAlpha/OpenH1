@@ -1,0 +1,246 @@
+// LT2_GLASS_TRACE.COMP
+//
+// Wave 66A: Ultra-lean Wave32 2x2 wavefront trace for breakable ray-traced glass panes
+// and shards (LT2_GLASS_MASK = 0x10u). Replaces monolithic full-res lt2_glass.comp in PT:
+// - Walks LT2_GLASS_MASK (up to 4 layers) per pixel in the 2x2 block for exact full-res
+//   pane silhouettes, shard alpha cutouts, and multi-layer tint transmission.
+// - Traces ONE lean mirror reflection ray per 2x2 quad via rwf_trace_primary (4x fewer
+//   reflection rays, ~36 VGPRs, zero material decoders/SHaRC/lamp loops).
+// - Composites sky misses in a single RMW; for geometry hits, applies per-pixel transmission
+//   and compacts into RWF_HDR_BSP / RWF_HDR_MODEL for split lt2_reflect_glass_shade_bsp/model.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#define LT2_OWN ivec4 rectangle; ivec4 block; ivec4 viewport; ivec4 extra;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#include "sky.glsl"
+#include "lt2_effects.glsl"
+#include "pt_display.glsl"
+#define RWF_TRACE_ONLY
+#define RWF_GLASS
+#include "lt2_reflect_wf_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_GLASS_MASK 0x10u
+#define LT2_GLASS_LAYERS 4
+
+void main()
+{
+    ivec2 base = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * 2;
+    uint max_slots = uint(own.block.x);
+    vec2 jitter_ndc = intBitsToFloat(own.extra.xy);
+    ivec2 screen_size = textureSize(lt2_float[LT2_GLASS_OWN_SCREEN], 0);
+    ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+    vec2 jitter_px = 0.5 * jitter_ndc * vec2(inputs_size);
+    vec3 eye = pass.camera[0].xyz;
+    vec2 vp_min = vec2(own.viewport.xy);
+    vec2 vp_size = vec2(max(own.viewport.zw - own.viewport.xy, ivec2(1)));
+    float angle = rwf_pixel_angle(vp_size.x);
+
+    uint quad_mask = 0u;
+    uint px_through_pack[4];
+    px_through_pack[0] = 0u;
+    px_through_pack[1] = 0u;
+    px_through_pack[2] = 0u;
+    px_through_pack[3] = 0u;
+    vec3 rep_p = vec3(0.0);
+    vec3 rep_n = vec3(0.0, 0.0, 1.0);
+    vec3 rep_l = vec3(0.0, 0.0, 1.0);
+    float rep_strength = 0.0;
+    bool have_rep = false;
+    uint pref_qi = uint(((base.x >> 1) ^ (base.y >> 1)) & 3);
+
+    for (uint step = 0u; step < 4u; ++step)
+    {
+        uint qi = (pref_qi + step) & 3u;
+        ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
+        if (any(greaterThanEqual(pixel, own.rectangle.zw)))
+            continue;
+        ivec2 at = (inputs_size == screen_size && jitter_ndc == vec2(0.0)) ? pixel :
+            clamp(ivec2(floor((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px)),
+                ivec2(0), inputs_size - 1);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, at);
+        bool present = words.z != 0u;
+        if (present && lt2_first_person(words.w))
+            continue;
+        float t_max = present ? uintBitsToFloat(words.z) : LT2_REFLECT_REACH;
+        if (!(t_max > 0.0))
+            continue;
+
+        vec2 screen_at = (vec2(pixel) + 0.5 - vp_min) * 2.0 / vp_size - 1.0 + jitter_ndc;
+        vec3 d = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen_at, 1.0));
+
+        vec3 through = vec3(1.0);
+        float t_min = 0.0;
+        bool met_glass = false;
+        for (int layer = 0; layer < LT2_GLASS_LAYERS; layer++)
+        {
+            rayQueryEXT q;
+            float nearest = t_max;
+            vec3 tint = vec3(1.0);
+            bool opaque = false;
+            LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_GLASS_MASK, eye, t_min, d, t_max))
+            {
+                vec3 let_through;
+                bool cut;
+                float t = rayQueryGetIntersectionTEXT(q, false);
+                bool taken = rwf_candidate_taken_cut(q, d, vec2(0.0, angle), let_through, cut);
+                if (cut)
+                    continue;
+                if (t < nearest)
+                {
+                    nearest = t;
+                    tint = let_through;
+                    opaque = taken;
+                }
+                rayQueryConfirmIntersectionEXT(q);
+            }
+            if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT || opaque)
+                break;
+            float ct = rayQueryGetIntersectionTEXT(q, true);
+            vec3 n = rwf_committed_normal(q, d);
+            float f = clamp(-dot(n, d), 0.0, 1.0);
+            float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - f, 5.0);
+            float strength = 2.0 * schlick / (1.0 + schlick);
+            if (!met_glass)
+            {
+                met_glass = true;
+                if (!have_rep)
+                {
+                    rep_p = eye + d * ct;
+                    rep_n = n;
+                    rep_l = normalize(reflect(d, n));
+                    rep_strength = strength;
+                    have_rep = true;
+                }
+            }
+            through *= tint * (1.0 - strength);
+            t_min = ct + max(1.0e-4, ct * 1.0e-5);
+            if (t_min >= t_max)
+                break;
+        }
+        if (met_glass)
+        {
+            quad_mask |= (1u << qi);
+            px_through_pack[qi] = rwf_pack_rgb9e5(through);
+        }
+    }
+
+    if (!subgroupAny(have_rep))
+        return;
+
+    bool hit = false;
+    bool is_bsp = false;
+    float t_hit = LT2_REFLECT_REACH;
+    uint primitive = 0u, instance = 0u, sbt = 0u, custom = 0u, geom = 0u;
+    vec2 bary = vec2(0.0);
+    vec3 refl_through = vec3(1.0);
+    vec3 sky_add = vec3(0.0);
+
+    if (have_rep)
+    {
+        float px_ang = angle * 2.0;
+        float glass_dist = length(rep_p - eye);
+        float wide = px_ang * glass_dist;
+        vec3 origin = rep_p + rep_n * rwf_ray_lift(wide);
+        vec2 refl_cone = vec2(wide, px_ang);
+
+        hit = rwf_trace_primary(origin, rep_l, LT2_MASK_REFLECTIONS_GLASS, refl_cone,
+            t_hit, primitive, instance, sbt, custom, geom, bary, refl_through);
+
+        if (!hit)
+        {
+            vec3 behind_sky = lt2_sky_lobe(rep_l, 0.0) * refl_through;
+            vec4 effects = pass.lane[LT2_LANE_EFFECTS].x != 0u
+                ? lt2_effects_along(origin, rep_l, LT2_REFLECT_REACH) : vec4(0.0, 0.0, 0.0, 1.0);
+            vec3 seen = effects.rgb + effects.a * behind_sky;
+            vec3 rad = any(isnan(seen)) || any(isinf(seen)) ? behind_sky : seen;
+            if (any(isnan(rad)) || any(isinf(rad)))
+                rad = vec3(0.0);
+            rad = max(rad, vec3(0.0));
+            float rad_lum = rwf_luminance(rad);
+            if (rad_lum > 3.0)
+                rad *= 3.0 / rad_lum;
+            sky_add = rad * rep_strength;
+        }
+        else
+        {
+            uint hit_mesh = sbt & (HIT_MESHES - 1u);
+            is_bsp = (custom == 0u) && (hit_mesh == table.words[LT2_BAKE_HEADER + 1u]);
+        }
+
+        // Apply exact full-res per-pixel glass transmission (plus inline sky reflection on miss).
+        // For geometry hits, split shade shaders add reflection additively (own.block.w < 0).
+        int pt_mode = abs(own.block.w) - 1;
+        for (uint qi = 0u; qi < 4u; ++qi)
+        {
+            if (((quad_mask >> qi) & 1u) == 0u)
+                continue;
+            ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
+            vec4 screen = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
+            vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
+            if (pt_mode == 2)
+                behind = pt_unshoulder(behind, true);
+            else if (pt_mode == 1)
+                behind = pt_unshoulder(min(behind, vec3(0.979)), false);
+            vec3 linear = max(behind * rwf_unpack_rgb9e5(px_through_pack[qi]) + sky_add, vec3(0.0));
+            if (pt_mode != 0)
+                linear = pt_shoulder(linear, pt_mode == 2);
+            imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
+                vec4(pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
+        }
+    }
+
+    uint want_bsp = (hit && is_bsp) ? 1u : 0u;
+    uint want_model = (hit && !is_bsp) ? 1u : 0u;
+
+    uint bsp_total = subgroupAdd(want_bsp);
+    uint bsp_off = subgroupExclusiveAdd(want_bsp);
+    uint bsp_base = 0u;
+    if (subgroupElect() && bsp_total > 0u)
+    {
+        bsp_base = atomicAdd(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_BSP + 3u], bsp_total);
+        rwf_indirect_update(RWF_HDR_BSP, min(bsp_base + bsp_total, max_slots));
+    }
+    uint bsp_idx = subgroupBroadcastFirst(bsp_base) + bsp_off;
+
+    uint mdl_total = subgroupAdd(want_model);
+    uint mdl_off = subgroupExclusiveAdd(want_model);
+    uint mdl_base = 0u;
+    if (subgroupElect() && mdl_total > 0u)
+    {
+        mdl_base = atomicAdd(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_MODEL + 3u], mdl_total);
+        rwf_indirect_update(RWF_HDR_MODEL, min(mdl_base + mdl_total, max_slots));
+    }
+    uint mdl_idx = subgroupBroadcastFirst(mdl_base) + mdl_off;
+
+    if (hit)
+    {
+        uint slot = is_bsp ? bsp_idx : (max_slots - 1u - mdl_idx);
+        if ((is_bsp && bsp_idx < max_slots) || (!is_bsp && mdl_idx < max_slots))
+        {
+            uint rb = slot * 8u;
+            uint hb = slot * 6u;
+            uint px_pack = (uint(base.x) & 0xFFFFu) | ((uint(base.y) & 0xFFFFu) << 16u);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 0u] = floatBitsToUint(rep_p.x);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 1u] = floatBitsToUint(rep_p.y);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 2u] = floatBitsToUint(rep_p.z);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 3u] = floatBitsToUint(t_hit);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 4u] = packSnorm2x16(rwf_fold(rep_l));
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 5u] = px_pack;
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 6u] = rwf_pack_rgb9e5(refl_through);
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 7u] = (custom & 0xFFFFFFu) | ((quad_mask & 0xFu) << 24u);
+
+            lt2_buffers[RWF_BUF_HITS].words[hb + 0u] = primitive;
+            lt2_buffers[RWF_BUF_HITS].words[hb + 1u] = instance;
+            lt2_buffers[RWF_BUF_HITS].words[hb + 2u] = (sbt & 0xFFFFu) | ((geom & 0xFFFFu) << 16u);
+            lt2_buffers[RWF_BUF_HITS].words[hb + 3u] = floatBitsToUint(bary.x);
+            lt2_buffers[RWF_BUF_HITS].words[hb + 4u] = floatBitsToUint(bary.y);
+        }
+    }
+}

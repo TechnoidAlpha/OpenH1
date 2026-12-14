@@ -233,18 +233,34 @@ void water_enqueue_hit(bool emit, uint max_slots, ivec2 origin_px, uint water_ma
     float alpha, vec3 r_origin, vec3 r_dir, vec2 r_cone, float t_hit, uint primitive, uint instance,
     uint sbt, uint custom, uint geom, vec2 bary, vec3 through)
 {
-    uint want = emit ? 1u : 0u;
-    uint sg_total = subgroupAdd(want);
-    uint sg_off = subgroupExclusiveAdd(want);
-    uint sg_base = 0u;
-    if (subgroupElect() && sg_total > 0u)
+    uint hit_mesh = sbt & (HIT_MESHES - 1u);
+    bool is_bsp = emit && (custom == 0u) && (hit_mesh == table.words[LT2_BAKE_HEADER + 1u]);
+    uint want_bsp = is_bsp ? 1u : 0u;
+    uint want_model = (emit && !is_bsp) ? 1u : 0u;
+
+    uint bsp_total = subgroupAdd(want_bsp);
+    uint bsp_off = subgroupExclusiveAdd(want_bsp);
+    uint bsp_base = 0u;
+    if (subgroupElect() && bsp_total > 0u)
     {
-        sg_base = atomicAdd(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_WATER + 3u], sg_total);
-        rwf_indirect_update(RWF_HDR_WATER, min(sg_base + sg_total, max_slots));
+        bsp_base = atomicAdd(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_BSP + 3u], bsp_total);
+        rwf_indirect_update(RWF_HDR_BSP, min(bsp_base + bsp_total, max_slots));
     }
-    uint slot = subgroupBroadcastFirst(sg_base) + sg_off;
-    if (emit && slot < max_slots)
+    uint bsp_idx = subgroupBroadcastFirst(bsp_base) + bsp_off;
+
+    uint mdl_total = subgroupAdd(want_model);
+    uint mdl_off = subgroupExclusiveAdd(want_model);
+    uint mdl_base = 0u;
+    if (subgroupElect() && mdl_total > 0u)
     {
+        mdl_base = atomicAdd(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_MODEL + 3u], mdl_total);
+        rwf_indirect_update(RWF_HDR_MODEL, min(mdl_base + mdl_total, max_slots));
+    }
+    uint mdl_idx = subgroupBroadcastFirst(mdl_base) + mdl_off;
+
+    if (emit && ((is_bsp && bsp_idx < max_slots) || (!is_bsp && mdl_idx < max_slots)))
+    {
+        uint slot = is_bsp ? bsp_idx : (max_slots - 1u - mdl_idx);
         uint rb = slot * 8u;
         uint hb = slot * 6u;
         uint px_pack = (uint(origin_px.x) & 0xFFFFu) | ((uint(origin_px.y) & 0xFFFFu) << 16u);

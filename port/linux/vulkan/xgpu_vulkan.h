@@ -1150,6 +1150,8 @@ XGPU_WORLD_AO_INSTANCE_GLASS: their mask's bit 16 too) */
 uint32_t xgpu_vulkan_rt_glass_count(void);
 uint32_t xgpu_vulkan_rt_glass_screen_bounds(const float camera[4][4], const int32_t corners[4],
 	const int32_t clamp_rect[4], int32_t out_rect[4]);
+uint32_t xgpu_vulkan_rt_glass_screen_rects(const float camera[4][4], const int32_t corners[4],
+	const int32_t clamp_rect[4], int32_t (*out_rects)[4], uint32_t max_rects, uint32_t *out_rect_count);
 /* the level's emitters' list (lt/emitters.comp's form) in the hit table,
 made again where the structure's instances or the materials' evaluations
 changed: its word and its count; its generation (a new list a new one; 0

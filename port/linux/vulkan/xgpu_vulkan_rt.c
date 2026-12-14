@@ -10346,6 +10346,226 @@ uint32_t xgpu_vulkan_rt_glass_screen_bounds(const float camera[4][4], const int3
 	return visible;
 }
 
+/* Wave 66A: Project each visible breakable-glass instance into a tight 2x2-aligned
+ * screen rect and merge overlapping or close (<= 32 px gap) rects to a fixed point,
+ * yielding up to max_rects strictly disjoint rects (zero pixel overlap so nobarrier
+ * parallel dispatches never race on screen RMW). Falls back to 1 full clamp_rect if
+ * any glass sphere straddles the camera near plane. */
+static void glass_rects_merge_pass(int32_t (*rects)[4], uint32_t *count, int32_t pad)
+{
+	int merged = 1;
+
+	while (merged)
+	{
+		uint32_t i, j;
+
+		merged = 0;
+		for (i = 0; i < *count && !merged; i++)
+		{
+			for (j = i + 1u; j < *count; j++)
+			{
+				if (rects[i][0] <= rects[j][2] + pad && rects[i][2] + pad >= rects[j][0] &&
+					rects[i][1] <= rects[j][3] + pad && rects[i][3] + pad >= rects[j][1])
+				{
+					if (rects[j][0] < rects[i][0]) rects[i][0] = rects[j][0];
+					if (rects[j][1] < rects[i][1]) rects[i][1] = rects[j][1];
+					if (rects[j][2] > rects[i][2]) rects[i][2] = rects[j][2];
+					if (rects[j][3] > rects[i][3]) rects[i][3] = rects[j][3];
+					(*count)--;
+					if (j < *count)
+						memcpy(rects[j], rects[*count], sizeof(rects[0]));
+					merged = 1;
+					break;
+				}
+			}
+		}
+	}
+}
+
+uint32_t xgpu_vulkan_rt_glass_screen_rects(const float camera[4][4], const int32_t corners[4],
+	const int32_t clamp_rect[4], int32_t (*out_rects)[4], uint32_t max_rects, uint32_t *out_rect_count)
+{
+	const float *eye, *mid, *right, *down;
+	float r2, d2, off_x, off_y, axis[3], a2, a_len, cw, ch;
+	uint32_t index, visible = 0, count = 0;
+	const int32_t merge_pad = 32;
+
+	if (out_rect_count)
+		*out_rect_count = 0;
+	if (!out_rects || !max_rects || !out_rect_count)
+		return 0;
+	if (!camera || !corners || !clamp_rect ||
+		clamp_rect[2] <= clamp_rect[0] || clamp_rect[3] <= clamp_rect[1] ||
+		corners[2] <= corners[0] || corners[3] <= corners[1])
+	{
+		uint32_t n = xgpu_vulkan_rt_glass_count();
+
+		if (n && clamp_rect)
+		{
+			memcpy(out_rects[0], clamp_rect, sizeof(out_rects[0]));
+			*out_rect_count = 1u;
+		}
+		return n;
+	}
+	eye = camera[0];
+	mid = camera[1];
+	right = camera[2];
+	down = camera[3];
+	r2 = right[0] * right[0] + right[1] * right[1] + right[2] * right[2];
+	d2 = down[0] * down[0] + down[1] * down[1] + down[2] * down[2];
+	if (!(r2 > 1.0e-12f) || !(d2 > 1.0e-12f))
+	{
+		uint32_t n = xgpu_vulkan_rt_glass_count();
+
+		if (n)
+		{
+			memcpy(out_rects[0], clamp_rect, sizeof(out_rects[0]));
+			*out_rect_count = 1u;
+		}
+		return n;
+	}
+	off_x = (mid[0] * right[0] + mid[1] * right[1] + mid[2] * right[2]) / r2;
+	off_y = (mid[0] * down[0] + mid[1] * down[1] + mid[2] * down[2]) / d2;
+	axis[0] = mid[0] - right[0] * off_x - down[0] * off_y;
+	axis[1] = mid[1] - right[1] * off_x - down[1] * off_y;
+	axis[2] = mid[2] - right[2] * off_x - down[2] * off_y;
+	a2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+	if (!(a2 > 1.0e-12f))
+	{
+		uint32_t n = xgpu_vulkan_rt_glass_count();
+
+		if (n)
+		{
+			memcpy(out_rects[0], clamp_rect, sizeof(out_rects[0]));
+			*out_rect_count = 1u;
+		}
+		return n;
+	}
+	a_len = sqrtf(a2);
+	cw = (float)(corners[2] - corners[0]);
+	ch = (float)(corners[3] - corners[1]);
+
+	for (index = 0; index < rt.given_count; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const struct rt_mesh *mesh;
+		float cx, cy, cz, scale = 0.0f, rad;
+		float wx, wy, wz, dist_axis;
+		float bx0 = 1.0e9f, by0 = 1.0e9f, bx1 = -1.0e9f, by1 = -1.0e9f;
+		int32_t r[4];
+		int c, ci;
+
+		if (!((given->pad & XGPU_WORLD_AO_INSTANCE_GLASS) && given->mesh < XGPU_STREAM_WORLD_AO_MESHES &&
+			(mesh = rt.meshes[given->mesh]) != NULL && !mesh->skinned &&
+			(given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT)))
+			continue;
+		for (c = 0; c < 3; c++)
+		{
+			float col2 = given->transform[0][c] * given->transform[0][c] +
+				given->transform[1][c] * given->transform[1][c] +
+				given->transform[2][c] * given->transform[2][c];
+			if (col2 > scale)
+				scale = col2;
+		}
+		rad = mesh->radius * sqrtf(scale > 0.0f ? scale : 1.0f) + 0.1f;
+		cx = given->transform[0][0] * mesh->centre[0] + given->transform[0][1] * mesh->centre[1] +
+			given->transform[0][2] * mesh->centre[2] + given->transform[0][3];
+		cy = given->transform[1][0] * mesh->centre[0] + given->transform[1][1] * mesh->centre[1] +
+			given->transform[1][2] * mesh->centre[2] + given->transform[1][3];
+		cz = given->transform[2][0] * mesh->centre[0] + given->transform[2][1] * mesh->centre[1] +
+			given->transform[2][2] * mesh->centre[2] + given->transform[2][3];
+		wx = cx - eye[0];
+		wy = cy - eye[1];
+		wz = cz - eye[2];
+		dist_axis = (wx * axis[0] + wy * axis[1] + wz * axis[2]) / a_len;
+		if (dist_axis + rad <= 0.0f)
+			continue;
+		if (dist_axis - rad <= 0.05f)
+		{
+			memcpy(out_rects[0], clamp_rect, sizeof(out_rects[0]));
+			*out_rect_count = 1u;
+			return visible + 1u;
+		}
+		for (ci = 0; ci < 8; ci++)
+		{
+			float px = wx + ((ci & 1) ? rad : -rad);
+			float py = wy + ((ci & 2) ? rad : -rad);
+			float pz = wz + ((ci & 4) ? rad : -rad);
+			float along = (px * axis[0] + py * axis[1] + pz * axis[2]) / a2;
+			float sx, sy;
+
+			if (along <= 0.005f)
+			{
+				memcpy(out_rects[0], clamp_rect, sizeof(out_rects[0]));
+				*out_rect_count = 1u;
+				return visible + 1u;
+			}
+			sx = (px * right[0] + py * right[1] + pz * right[2]) / (r2 * along) - off_x;
+			sy = (px * down[0] + py * down[1] + pz * down[2]) / (d2 * along) - off_y;
+			if (sx < bx0) bx0 = sx;
+			if (sx > bx1) bx1 = sx;
+			if (sy < by0) by0 = sy;
+			if (sy > by1) by1 = sy;
+		}
+		if (bx1 < -1.05f || bx0 > 1.05f || by1 < -1.05f || by0 > 1.05f)
+			continue;
+		r[0] = (int32_t)floorf((float)corners[0] + (bx0 + 1.0f) * 0.5f * cw) - 8;
+		r[1] = (int32_t)floorf((float)corners[1] + (by0 + 1.0f) * 0.5f * ch) - 8;
+		r[2] = (int32_t)ceilf((float)corners[0] + (bx1 + 1.0f) * 0.5f * cw) + 8;
+		r[3] = (int32_t)ceilf((float)corners[1] + (by1 + 1.0f) * 0.5f * ch) + 8;
+		if (r[0] < clamp_rect[0]) r[0] = clamp_rect[0];
+		if (r[1] < clamp_rect[1]) r[1] = clamp_rect[1];
+		if (r[2] > clamp_rect[2]) r[2] = clamp_rect[2];
+		if (r[3] > clamp_rect[3]) r[3] = clamp_rect[3];
+		/* Align to 2x2 pixel blocks relative to clamp_rect origin so 2x2 quads align cleanly. */
+		r[0] = clamp_rect[0] + ((r[0] - clamp_rect[0]) & ~1);
+		r[1] = clamp_rect[1] + ((r[1] - clamp_rect[1]) & ~1);
+		r[2] = clamp_rect[0] + (((r[2] - clamp_rect[0]) + 1) & ~1);
+		r[3] = clamp_rect[1] + (((r[3] - clamp_rect[1]) + 1) & ~1);
+		if (r[2] > clamp_rect[2]) r[2] = clamp_rect[2];
+		if (r[3] > clamp_rect[3]) r[3] = clamp_rect[3];
+		if (r[2] <= r[0] || r[3] <= r[1])
+			continue;
+		visible++;
+		/* Merge into an overlapping/close existing rect, or append (merging cheapest pair if full). */
+		if (count < max_rects)
+		{
+			memcpy(out_rects[count++], r, sizeof(r));
+			glass_rects_merge_pass(out_rects, &count, merge_pad);
+		}
+		else
+		{
+			uint32_t best_i = 0, i;
+			int64_t best_waste = INT64_MAX;
+
+			for (i = 0; i < count; i++)
+			{
+				int32_t u0 = r[0] < out_rects[i][0] ? r[0] : out_rects[i][0];
+				int32_t u1 = r[1] < out_rects[i][1] ? r[1] : out_rects[i][1];
+				int32_t u2 = r[2] > out_rects[i][2] ? r[2] : out_rects[i][2];
+				int32_t u3 = r[3] > out_rects[i][3] ? r[3] : out_rects[i][3];
+				int64_t ua = (int64_t)(u2 - u0) * (int64_t)(u3 - u1);
+				int64_t ea = (int64_t)(out_rects[i][2] - out_rects[i][0]) *
+					(int64_t)(out_rects[i][3] - out_rects[i][1]);
+				int64_t waste = ua - ea;
+
+				if (waste < best_waste)
+				{
+					best_waste = waste;
+					best_i = i;
+				}
+			}
+			if (r[0] < out_rects[best_i][0]) out_rects[best_i][0] = r[0];
+			if (r[1] < out_rects[best_i][1]) out_rects[best_i][1] = r[1];
+			if (r[2] > out_rects[best_i][2]) out_rects[best_i][2] = r[2];
+			if (r[3] > out_rects[best_i][3]) out_rects[best_i][3] = r[3];
+			glass_rects_merge_pass(out_rects, &count, merge_pad);
+		}
+	}
+	*out_rect_count = count;
+	return visible;
+}
+
 /* an instance as the device takes it (0: left out) */
 static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStructureInstanceKHR *instance)
 {

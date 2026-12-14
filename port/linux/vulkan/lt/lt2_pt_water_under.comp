@@ -1041,33 +1041,26 @@ void main()
         }
     }
 #endif
-    if (!in_bounds)
+    if (!in_bounds || (water_cnt == 0 && !wg_near_water))
         return;
 
-    if (side <= 1)
+    // Wave 66B: Collapse all 3 water_under_apply call sites into ONE so GLSL inlines the
+    // ~790-line body once instead of 3x (~3x smaller I-cache footprint and lower VGPR pressure).
+    // Uniform dry/water blocks run 1 iteration; mixed shoreline 2x2 blocks run 1x1 iterations.
+    bool split_1x1 = (side > 1) && (water_cnt > 0) && (water_cnt < px_cnt);
+    int bw = max(last.x - first.x, 1);
+    int iters = split_1x1 ? (bw * (last.y - first.y)) : 1;
+    for (int it = 0; it < iters; ++it)
     {
-        water_under_apply(first, last, first, w0, jitter_ndc, screen_size, inputs_size, wg_near_water, have_refract_src);
-        return;
-    }
-
-    if (water_cnt == 0 || water_cnt == px_cnt)
-    {
-        // Uniform dry or uniform water 2x2 block: run 20-tap wet-shore search, 1080p seabed depth,
-        // Snell underwater refraction, RT sun caustic visibility, and Voronoi caustics ONCE per
-        // 2x2 block while compositing per-pixel at full 4K screen resolution.
-        water_under_apply(first, last, first, w0, jitter_ndc, screen_size, inputs_size, wg_near_water, have_refract_src);
-    }
-    else
-    {
-        // Mixed 2x2 shoreline boundary block: fall back to exact 1x1 pixels for crisp 4K waterlines.
-        for (int y = first.y; y < last.y; ++y)
+        ivec2 sub_first = first;
+        ivec2 sub_last = last;
+        uvec4 sub_w = w0;
+        if (split_1x1)
         {
-            for (int x = first.x; x < last.x; ++x)
-            {
-                ivec2 px = ivec2(x, y);
-                uvec4 ww = texelFetch(lt2_uint[LT2_WATER_LAYER], px, 0);
-                water_under_apply(px, px + ivec2(1), px, ww, jitter_ndc, screen_size, inputs_size, wg_near_water, have_refract_src);
-            }
+            sub_first = first + ivec2(it % bw, it / bw);
+            sub_last = sub_first + ivec2(1);
+            sub_w = texelFetch(lt2_uint[LT2_WATER_LAYER], sub_first, 0);
         }
+        water_under_apply(sub_first, sub_last, sub_first, sub_w, jitter_ndc, screen_size, inputs_size, wg_near_water, have_refract_src);
     }
 }
