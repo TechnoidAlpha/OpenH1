@@ -623,7 +623,7 @@ void main()
                     bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
                         pass.size.w == 0 && pass.history.x > 0.0 &&
                         lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
-                        ((((swz_wg.x & 3u) + ((swz_wg.y & 1u) << 2u) + own.seed.x) & 7u) != 0u);
+                        ((((swz_wg.x & 3u) + ((swz_wg.y & 3u) << 2u) + own.seed.x) & 15u) != 0u);
                     if (sun_count > 0 && !indoor_cull_sun)
                     {
                         sun_slots = uint(sun_count);
@@ -898,7 +898,7 @@ void main()
                     bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
                         pass.size.w == 0 && pass.history.x > 0.0 &&
                         lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
-                        ((((swz_wg.x & 3u) + ((swz_wg.y & 1u) << 2u) + own.seed.x) & 7u) != 0u);
+                        ((((swz_wg.x & 3u) + ((swz_wg.y & 3u) << 2u) + own.seed.x) & 15u) != 0u);
                     if (sun_count > 0 && !indoor_cull_sun)
                     {
                         float cam_dist = length(pass.camera[0].xyz - v.p);

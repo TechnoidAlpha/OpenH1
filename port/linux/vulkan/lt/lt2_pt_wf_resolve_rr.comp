@@ -1148,7 +1148,7 @@ void main()
                 continue;
             vec3 rdir = (vk == 0) ? spec_ray_dir : gi_ray_dir;
             float rtmax = (vk == 0) ? spec_t_max : gi_t_max;
-            bool ok = wf_luminance(wf_visible(vis_origin, rdir, rtmax, v.cone)) > 0.0;
+            bool ok = wf_visible_binary(vis_origin, rdir, rtmax);
             if (vk == 0)
                 spec_vis_ok = ok;
             else

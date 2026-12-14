@@ -478,11 +478,11 @@ void main()
             {
                 vec3 to_l = chosen_ev.y_or_dir - origin;
                 float d_l = length(to_l);
-                vec3 through = d_l > 0.0 ? wf_visible(origin, to_l / d_l, d_l, v.cone) : vec3(0.0);
-                if (!(wf_luminance(through) > 0.0))
+                uint vis = d_l > 0.0 ? wf_visible_check(origin, to_l / d_l, d_l) : 0u;
+                if (vis == 0u)
                     W_curr = 0.0;
                 else
-                    init_verified_clear = !any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
+                    init_verified_clear = (vis == 1u);
             }
         }
     }
@@ -600,15 +600,15 @@ void main()
                     origin = wf_primary_origin(v.p, v.face, v.owner);
                 vec3 to_l = prev_ev.y_or_dir - origin;
                 float d_l = length(to_l);
-                vec3 through = d_l > 0.0 ? wf_visible(origin, to_l / d_l, d_l, v.cone) : vec3(0.0);
-                if (!(wf_luminance(through) > 0.0))
+                uint vis = d_l > 0.0 ? wf_visible_check(origin, to_l / d_l, d_l) : 0u;
+                if (vis == 0u)
                 {
                     W_curr = 0.0;
                     chosen_cls = WF_DI_CLASS_NONE;
                     M_curr = 0u;
                 }
                 else
-                    verified_clear = !any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
+                    verified_clear = (vis == 1u);
             }
             else if (!will_spatial)
             {

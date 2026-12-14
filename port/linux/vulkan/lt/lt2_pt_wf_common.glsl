@@ -1676,6 +1676,41 @@ vec3 wf_visible(vec3 origin, vec3 d, float t_max, vec2 cone)
     return through;
 }
 
+// Fast boolean visibility (ReSTIR GI/Glossy validation): skips glass transmission texture fetch,
+// RGB tint math, and pow(2.2), slashing VGPR pressure inside resolve_rr.comp while matching
+// wf_luminance(wf_visible()) > 0.0 on opaque + alpha-cutout geometry.
+bool wf_visible_binary(vec3 origin, vec3 d, float t_max)
+{
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, wf_ray_mask, origin, 0.0, d, t_max))
+    {
+        uint glass;
+        if (wf_blocks(q, d, glass))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// Fast 3-state visibility check for di_unified.comp:
+//   0u = blocked, 1u = completely clear (verified_clear), 2u = passed through transparent glass.
+// Eliminates glass texture fetch, RGB tint math, and pow(2.2) from di_unified.comp.
+uint wf_visible_check(vec3 origin, vec3 d, float t_max)
+{
+    bool saw_glass = false;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, wf_ray_mask, origin, 0.0, d, t_max))
+    {
+        uint glass;
+        if (wf_blocks(q, d, glass))
+            rayQueryConfirmIntersectionEXT(q);
+        else if (glass != 0u)
+            saw_glass = true;
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        return 0u;
+    return saw_glass ? 2u : 1u;
+}
+
 vec3 wf_transmission(vec3 origin, vec3 d, float t_max, vec2 cone)
 {
     vec3 through = vec3(1.0);
@@ -1717,15 +1752,24 @@ bool wf_path_skip(uint custom, uint instance, uvec3 skip, uint emitter)
     return obj != 0xffffffffu && (obj & 0xFFFFu) + 1u == (emitter & ~WF_EMITTER_OBJECT);
 }
 
+// Wave 29: pure hardware-opaque shadow traversal with zero gl_RayFlagsNoOpaqueEXT fallback.
+// - No skip (!has_skip): 1-hop TerminateOnFirstHitEXT.
+// - Emitter-only glow (only_emitter): 1-hop hardware closest-hit; if closest hit is the emitter
+//   itself (or NONE), nothing in front blocked it -> return through in 1 ray!
+// - Skipped owner/carrier (flashlight/carried/projectile): hardware closest-hit proves [t_min, t_hit)
+//   clear, then advances t_min past t_hit in full hardware-opaque mode (never NoOpaqueEXT).
 vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, uint emitter)
 {
     bool has_skip = (skip.x != 0u || skip.y != 0u || skip.z != 0u || emitter != 0u);
+    bool only_emitter = has_skip && skip.x == 0u && skip.y == 0u && skip.z == 0u &&
+        (emitter & WF_EMITTER_OBJECT) == 0u;
+    uint rflags = has_skip ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT;
     vec3 through = vec3(1.0);
+    float t_min = 0.0;
     rayQueryEXT q;
-    for (uint walk = 0u; walk < 2u; walk++)
+    for (uint hop = 0u; hop < 4u; ++hop)
     {
-        through = vec3(1.0);
-        LT2_SKIP_WALK(q, walk, gl_RayFlagsTerminateOnFirstHitEXT, wf_ray_mask, origin, d, t_max)
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, rflags, wf_ray_mask, origin, t_min, d, t_max))
         {
             if (has_skip && wf_path_skip(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
                 uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), skip, emitter))
@@ -1736,12 +1780,19 @@ vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, ui
             else
                 through *= let_through;
         }
-        if (!has_skip || walk == 1u || rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ||
-            !wf_path_skip(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
-                uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), skip, emitter))
-            break;
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            return through;
+        if (!has_skip || !wf_path_skip(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
+            uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), skip, emitter))
+            return vec3(0.0);
+        if (only_emitter)
+            return through;
+        float t_hit = rayQueryGetIntersectionTEXT(q, true);
+        t_min = t_hit + max(0.002, t_hit * 1.0e-4);
+        if (!(t_min < t_max))
+            return through;
     }
-    return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ? vec3(0.0) : through;
+    return through;
 }
 #endif
 
