@@ -302,7 +302,7 @@ static struct
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, restir_gi_explicit, gi_valid,
 		restir_spec_on, restir_spec_explicit, spec_valid,
 		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, fused_resolve_on, fused_di_on,
-		clean_guides_on, lamp_grid_valid, lamp_grid_slice;
+		checker_di_on, clean_guides_on, lamp_grid_valid, lamp_grid_slice;
 	uint32_t spec_max_m;
 	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice, lamp_grid_c0_slot, lamp_grid_fast;
 	int sharc_adapt_frames;
@@ -322,7 +322,7 @@ static struct
 	struct xgpu_vulkan_image *di_res[2], *di_res_temp, *di_surf[2], *wf_mat, *wf_prim_rad, *wf_indirect_half;
 	struct xgpu_vulkan_image *gi_res_pos[2];
 	struct xgpu_vulkan_image *spec_res_pos[2], *spec_res_rad[2];
-	int di_parity, di_valid, di_half_res;
+	int di_parity, di_valid, di_half_res, di_checker;
 	uint64_t di_frame, di_generation;
 	int32_t di_corners[4];
 	float di_camera[4][4];
@@ -331,8 +331,8 @@ static struct
 	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_ray_order, *wf_hits, *wf_model_meta,
 		*wf_results, *sharc, *lamp_grid, *regir;
 	int regir_on;
-	int wf_ran_this_frame, wf_half_resolve_this_frame;
-	uint32_t wf_half_max_rays;
+	int wf_ran_this_frame, wf_half_resolve_this_frame, wf_checker_this_frame;
+	uint32_t wf_half_max_rays, wf_checker_seed;
 	struct xgpu_vulkan_image *compose_into;
 	int compose_clear, composed_in_lt2;
 	int feedback_mode, feedback_candidates, feedback_valid, feedback_logged;
@@ -490,11 +490,14 @@ int xgpu_vulkan_pt_on(void)
 		{
 			const char *fused_resolve = getenv("HALO_PT_FUSED_RESOLVE");
 			const char *fused_di = getenv("HALO_PT_FUSED_DI");
+			const char *checker_di = getenv("HALO_PT_CHECKER_DI");
 			const char *clean_guides = getenv("HALO_PT_RR_CLEAN_GUIDES");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
 			/* Keep fused DI opt-in (HALO_PT_FUSED_DI=1): Wave 41 A/B proved split di_unified +
 			 * di_shade_unified beats fused DI by 1.34-1.71 ms on RTX 4090 due to Ada VGPR occupancy. */
 			pt.fused_di_on = pt.wavefront && pt.unified_di_on && fused_di && !strcmp(fused_di, "1");
+			pt.checker_di_on = pt.wavefront && pt.unified_di_on && !pt.fused_di_on &&
+				!(checker_di && !strcmp(checker_di, "0"));
 			pt.clean_guides_on = !(clean_guides && !strcmp(clean_guides, "0"));
 			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
 		}
@@ -3286,6 +3289,7 @@ void xgpu_vulkan_lt2_prepare(void)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_native_scatter.comp");
 			}
 		}
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@7");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@3");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@1");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@0");
@@ -3718,8 +3722,10 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	const int img_spec_res_rad_curr = LT2_IMAGE_OWN_STILL + 7;
 	int prev_idx = pt.di_parity, curr_idx = pt.di_parity ^ 1;
 	int half_res = pt_wf_use_half_res_buf(frame, rr);
+	int checker_di = half_res && pt.checker_di_on && !pt.fused_di_on;
 	uint32_t res_w = half_res ? (frame->width + 1u) / 2u : frame->width;
 	uint32_t res_h = half_res ? (frame->height + 1u) / 2u : frame->height;
+	uint32_t di_w = checker_di ? (frame->width + 1u) / 2u : frame->width;
 	int fuse_rr = 0, use_gi = 0, use_spec = 0, k;
 
 	if (pt.di_half_res != half_res)
@@ -3728,21 +3734,26 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 		pt.spec_valid = 0;
 		pt.di_half_res = half_res;
 	}
+	if (pt.di_checker != checker_di)
+	{
+		pt.di_valid = 0;
+		pt.di_checker = checker_di;
+	}
 
 	uint8_t di_res_fmt = pt.unified_di_on ?
 		XGPU_VULKAN_FORMAT_RG32_UINT : XGPU_VULKAN_FORMAT_RGBA32_UINT;
 
 	for (k = 0; k < 2; k++)
 	{
-		pt.di_res[k] = xgpu_vulkan_lt2_image(pt.di_res[k], di_res_fmt, frame->width, frame->height);
+		pt.di_res[k] = xgpu_vulkan_lt2_image(pt.di_res[k], di_res_fmt, di_w, frame->height);
 		pt.di_surf[k] = xgpu_vulkan_lt2_image(pt.di_surf[k], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
 		if (!pt.di_res[k] || !pt.di_surf[k] || !xgpu_vulkan_image_storage(pt.di_res[k]) ||
 			!xgpu_vulkan_image_storage(pt.di_surf[k]))
 			return 0;
 	}
-	pt.di_res_temp = xgpu_vulkan_lt2_image(pt.di_res_temp, di_res_fmt, frame->width, frame->height);
+	pt.di_res_temp = xgpu_vulkan_lt2_image(pt.di_res_temp, di_res_fmt, di_w, frame->height);
 	pt.wf_mat = xgpu_vulkan_lt2_image(pt.wf_mat, XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
-	pt.wf_prim_rad = xgpu_vulkan_lt2_image(pt.wf_prim_rad, XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
+	pt.wf_prim_rad = xgpu_vulkan_lt2_image(pt.wf_prim_rad, XGPU_VULKAN_FORMAT_RG32_UINT, di_w, frame->height);
 	if (!pt.di_res_temp || !pt.wf_mat || !pt.wf_prim_rad || !xgpu_vulkan_image_storage(pt.di_res_temp) ||
 		!xgpu_vulkan_image_storage(pt.wf_mat) || !xgpu_vulkan_image_storage(pt.wf_prim_rad))
 		return 0;
@@ -3969,10 +3980,12 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int writes_sharc[1];
 	int di_raygen_wc = 5, trace_wc = 4;
 	int fuse_compose_ready = 0, use_fused_resolve = 0, use_fused_di = 0, half_res_buf = 0, use_half_resolve = 0;
+	int use_checker_di = 0;
 
 	if (rr_guides_done)
 		*rr_guides_done = 0;
 	pt.wf_half_resolve_this_frame = 0;
+	pt.wf_checker_this_frame = 0;
 	pt.wf_half_max_rays = 0;
 
 	if (!pt.wavefront || pt.reference || pt.bounces != 1 || pt.feedback_mode || pt.native_width || pt.samples > 3)
@@ -4155,6 +4168,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		(!rr || (fuse_rr_guides && fuse_compose_ready));
 	use_half_resolve = half_res_buf && use_fused_resolve && (use_restir_gi || use_restir_spec);
 	use_fused_di = pt.fused_di_on && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy;
+	use_checker_di = use_half_resolve && pt.checker_di_on && !use_fused_di && pt.di_checker;
 
 	memset(&wf, 0, sizeof(wf));
 	memcpy(wf.seed, base->seed, sizeof(wf.seed));
@@ -4166,7 +4180,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		(use_restir_spec ? 1024u : 0u) | (spec_history ? 2048u : 0u) |
 		(pt.light_cdf_on ? 4096u : 0u) | (use_ray_sort ? 8192u : 0u) |
 		(pt.rough_spec_fold_on ? 16384u : 0u) | (use_fused_resolve ? 262144u : 0u) |
-		(pt.clean_guides_on ? 1048576u : 0u) | (use_half_resolve ? 2097152u : 0u);
+		(pt.clean_guides_on ? 1048576u : 0u) | (use_half_resolve ? 2097152u : 0u) |
+		(use_checker_di ? 4194304u : 0u);
 	if (fuse_rr_guides)
 		wf.read[1] |= 16; /* LT2_READ_PT_RR */
 	wf.read[2] = use_secondary ? pt.secondary_candidates : 4;
@@ -4446,10 +4461,14 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			uint32_t di_spec = (fuse_rr_guides ? 1u : 0u) |
 				((!use_regir && use_lamp_bvh && xgpu_vulkan_lt2_bake_lamp_count() > 512u) ? 2u : 0u) |
 				(use_regir ? 4u : 0u);
+			uint32_t di_groups[3] = {
+				use_checker_di ? (((rect_w + 1u) / 2u + 7u) / 8u) : groups[0],
+				groups[1], 1u
+			};
 			const char *di_kernel = pt.unified_di_on ? di_unified_variants[di_spec] : "lt2_pt_wf_di.comp";
 
 			if (!use_fused_di && !xgpu_vulkan_lt2_dispatch(frame, di_kernel,
-				groups, &wf, sizeof(wf), writes_di, fuse_rr_guides ? 7 : 3))
+				di_groups, &wf, sizeof(wf), writes_di, fuse_rr_guides ? 7 : 3))
 				return 0;
 		}
 		{
@@ -4469,7 +4488,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 
 			if (y1 > (uint32_t)frame->rectangle[3])
 				y1 = (uint32_t)frame->rectangle[3];
-			raygen_groups[0] = groups[0];
+			raygen_groups[0] = use_checker_di ? (((rect_w + 1u) / 2u + 7u) / 8u) : groups[0];
 			raygen_groups[1] = (y1 - y0 + 7u) / 8u;
 			raygen_groups[2] = 1u;
 			combine_groups[0] = (rect_w + 15u) / 16u;
@@ -4670,6 +4689,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				return 0;
 			}
 			pt.wf_half_resolve_this_frame = 1;
+			pt.wf_checker_this_frame = use_checker_di;
+			pt.wf_checker_seed = wf.seed[0];
 			pt.wf_half_max_rays = max_rays;
 		}
 		else
@@ -5386,7 +5407,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 
 				resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final, resolve_compose, pt.compose_clear,
 					lt2.light_read.reads[7] != NULL, pass->corners,
-					pt.wf_half_resolve_this_frame ? 3 : (pt.wf_ran_this_frame && pt.fused_resolve_on ? 1 : 0),
+					pt.wf_checker_this_frame ? (7 | ((int)(pt.wf_checker_seed & 1u) << 8)) :
+					(pt.wf_half_resolve_this_frame ? 3 : (pt.wf_ran_this_frame && pt.fused_resolve_on ? 1 : 0)),
 					pt.wf_half_max_rays, &resolve_composed);
 				if (resolve_composed)
 					pt.composed_in_lt2 = 1;

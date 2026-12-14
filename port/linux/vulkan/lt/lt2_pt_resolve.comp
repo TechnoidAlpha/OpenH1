@@ -19,9 +19,12 @@ layout(local_size_x = 8, local_size_y = 8) in;
 //              history length instead of re-fetching INPUTS/GUIDES/VIS and 16-byte RGBA32_UINT.
 //   bit 1 (2): WF_HALF_UP (Wave 38) - fuse W/2xH/2 bilateral upsample of WF_IMG_INDIRECT_HALF +
 //              WF_IMG_PRIM_RAD + WF_BUF_RESULTS directly here, eliminating LT2_IMAGE_FINAL completely.
+//   bit 2 (4): WF_CHECKER (Wave 44) - 2x1 alternating checkerboard primary DI (W/2 x H); off-parity
+//              pixels reconstruct from 4 cardinal active neighbors in LDS + 1-frame-ago exact history.
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0u;
 #define SPEC_WF_SURF ((LT2_SPEC_FLAGS & 1u) != 0u)
 #define SPEC_WF_HALF_UP ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_WF_CHECKER ((LT2_SPEC_FLAGS & 4u) != 0u)
 
 #define PT_LIGHT_BEFORE LT2_IMAGE_OWN_VIS
 #define PT_SURFACE_BEFORE (LT2_IMAGE_OWN_VIS + 1)
@@ -66,16 +69,27 @@ shared uvec4 s_half_surf[49];
 shared uint s_sg_any0[4];
 shared uint s_sg_bits1[4];
 
+bool pt_checker_active(ivec2 q)
+{
+    uint frame_bit = (own.seed.w >> 20u) & 1u;
+    return (((q.x - pass.rectangle.x) ^ q.y ^ int(frame_bit)) & 1) == 0;
+}
+
 void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec4 out_d, out vec4 out_s)
 {
-    uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, q).xy;
+    ivec2 prim_px = SPEC_WF_CHECKER
+        ? ivec2((q.x - pass.rectangle.x) >> 1, q.y - pass.rectangle.y)
+        : q;
+    uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, prim_px).xy;
     vec3 d = pt_unpack_rgb9e5(prim_raw.x);
     vec3 s = pt_unpack_rgb9e5(prim_raw.y);
     float q_rough = float((q_surf.w >> 7u) & 0xFFu) * (1.0 / 255.0);
 
     ivec2 rel_q = q - pass.rectangle.xy;
     ivec2 hq = rel_q >> 1;
-    bool is_anchor = ((uint(rel_q.x) | uint(rel_q.y)) & 1u) == 0u;
+    bool is_anchor = SPEC_WF_CHECKER
+        ? ((rel_q.y & 1) == 0 && pt_checker_active(q))
+        : (((uint(rel_q.x) | uint(rel_q.y)) & 1u) == 0u);
     bool fast_matte_bsp = q_surf.z == 0u && (q_surf.w & 0x8060u) == 0u;
 
     uint first_ray = 0u, ray_count = 0u, samples = 1u;
@@ -316,12 +330,15 @@ void load_tile_border(ivec2 first, ivec2 h0, bool wide, bool load_spec)
             tile_surface[idx] = sf;
             if (SPEC_WF_HALF_UP)
             {
-                vec4 td_b, ts_b;
-                bool b_has_spec = load_spec && (((sf.w & 0x40u) != 0u) || sf.z != 0u);
-                pt_eval_half_pixel(q, sf, h0, b_has_spec, td_b, ts_b);
-                tile_diffuse[idx] = f16vec4(td_b);
-                if (load_spec)
-                    tile_specular[idx] = b_has_spec ? f16vec4(ts_b) : f16vec4(0.0, 0.0, 0.0, 1.0);
+                if (!SPEC_WF_CHECKER || pt_checker_active(q))
+                {
+                    vec4 td_b, ts_b;
+                    bool b_has_spec = load_spec && (((sf.w & 0x40u) != 0u) || sf.z != 0u);
+                    pt_eval_half_pixel(q, sf, h0, b_has_spec, td_b, ts_b);
+                    tile_diffuse[idx] = f16vec4(td_b);
+                    if (load_spec)
+                        tile_specular[idx] = b_has_spec ? f16vec4(ts_b) : f16vec4(0.0, 0.0, 0.0, 1.0);
+                }
             }
             else
             {
@@ -568,11 +585,13 @@ void main()
     bool tile_has_spec = (tile_flags & 2u) != 0u;
     bool tile_no_border = SPEC_WF_HALF_UP && (tile_flags & 4u) == 0u;
 
+    bool px_active = !SPEC_WF_CHECKER || pt_checker_active(p);
     if (SPEC_WF_HALF_UP)
     {
         ivec2 rect_sz = pass.rectangle.zw - pass.rectangle.xy;
         ivec2 half_max = max(((rect_sz + 1) >> 1) - 1, ivec2(0));
         uint lid = gl_LocalInvocationIndex;
+        uint cframe = (own.seed.w >> 20u) & 1u;
         if (tile_no_border)
         {
             // Deeply converged static-BSP tiles skip border loads, so interior 8x8 pixels
@@ -582,7 +601,9 @@ void main()
                 int hx = int(lid % 5u);
                 int hy = int(lid / 5u);
                 ivec2 hp = clamp(h0 + ivec2(hx, hy), ivec2(0), half_max);
-                ivec2 ap = min(pass.rectangle.xy + hp * 2, pass.rectangle.zw - 1);
+                int ay = pass.rectangle.y + hp.y * 2;
+                int apar = SPEC_WF_CHECKER ? ((ay ^ int(cframe)) & 1) : 0;
+                ivec2 ap = min(ivec2(pass.rectangle.x + hp.x * 2 + apar, ay), pass.rectangle.zw - 1);
                 int dst = (hy + 1) * 7 + (hx + 1);
                 s_half_ind[dst] = lt2_fetch_uint(WF_IMG_INDIRECT_HALF, hp).xy;
                 s_half_surf[dst] = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, ap);
@@ -593,12 +614,14 @@ void main()
             int hx = int(lid % 7u) - 1;
             int hy = int(lid / 7u) - 1;
             ivec2 hp = clamp(h0 + ivec2(hx, hy), ivec2(0), half_max);
-            ivec2 ap = min(pass.rectangle.xy + hp * 2, pass.rectangle.zw - 1);
+            int ay = pass.rectangle.y + hp.y * 2;
+            int apar = SPEC_WF_CHECKER ? ((ay ^ int(cframe)) & 1) : 0;
+            ivec2 ap = min(ivec2(pass.rectangle.x + hp.x * 2 + apar, ay), pass.rectangle.zw - 1);
             s_half_ind[lid] = lt2_fetch_uint(WF_IMG_INDIRECT_HALF, hp).xy;
             s_half_surf[lid] = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, ap);
         }
         barrier();
-        if (present)
+        if (present && px_active)
         {
             bool fetch_spec_px = !world || ((surf.w & 0x40u) != 0u);
             pt_eval_half_pixel(p, surf, h0, fetch_spec_px, diffuse, specular);
@@ -620,9 +643,12 @@ void main()
             tile_surface[c_ti] = uvec4(guide.z & 0xff003fffu, words.w, mesh, words.z);
             tile_normal_pk[c_ti] = guide.x;
         }
-        tile_diffuse[c_ti] = f16vec4(diffuse);
-        if (tile_has_spec)
-            tile_specular[c_ti] = f16vec4(specular);
+        if (px_active)
+        {
+            tile_diffuse[c_ti] = f16vec4(diffuse);
+            if (tile_has_spec)
+                tile_specular[c_ti] = f16vec4(specular);
+        }
     }
     else
         tile_surface[c_ti] = SPEC_WF_SURF ? uvec4(0u) : uvec4(0xffffffffu, 0u, 0u, 0u);
@@ -640,17 +666,22 @@ void main()
         vec2 transient = weapon ? pt_change_unpack(diffuse.a) : vec2(0.0);
         vec2 transient_sum = transient;
         float plane = dot(face, point - pass.camera[0].xyz);
-        vec3 low_d = diffuse.rgb, high_d = diffuse.rgb, low_s = specular.rgb, high_s = specular.rgb;
-        vec3 sum_d = diffuse.rgb, sum_s = specular.rgb;
-        float gloss_taps = 1.0;
+        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+        vec3 low_d = px_active ? diffuse.rgb : vec3(1.0e9);
+        vec3 high_d = px_active ? diffuse.rgb : vec3(0.0);
+        vec3 low_s = px_active ? specular.rgb : vec3(1.0e9);
+        vec3 high_s = px_active ? specular.rgb : vec3(0.0);
+        vec3 sum_d = px_active ? diffuse.rgb : vec3(0.0);
+        vec3 sum_s = px_active ? specular.rgb : vec3(0.0);
+        float gloss_taps = px_active ? 1.0 : 0.0;
         // The largest sample gets a leave-one-out test. Two bright samples
         // corroborate a real highlight; one very large path may be a firefly.
-        vec3 peak = specular.rgb;
-        float peak_y = dot(peak, vec3(0.2126, 0.7152, 0.0722)), next_y = 0.0, peak_weight = 1.0;
-        float taps = 1.0;
-        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
-        float centre_y = dot(diffuse.rgb, luma);
-        float diffuse_square = centre_y * centre_y, weight_square = 1.0;
+        vec3 peak = px_active ? specular.rgb : vec3(0.0);
+        float peak_y = px_active ? dot(peak, luma) : 0.0, next_y = 0.0, peak_weight = 1.0;
+        float taps = px_active ? 1.0 : 0.0;
+        float centre_y = px_active ? dot(diffuse.rgb, luma) : 0.0;
+        float diffuse_square = px_active ? (centre_y * centre_y) : 0.0;
+        float weight_square = px_active ? 1.0 : 0.0;
         const ivec2 neighbors[20] = ivec2[20](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
             ivec2(-1,-1), ivec2(1,-1), ivec2(-1,1), ivec2(1,1),
             ivec2(-2,0), ivec2(2,0), ivec2(0,-2), ivec2(0,2),
@@ -681,11 +712,15 @@ void main()
         }
         uint self_bump_pk = surf.w >> 16u;
         int loop_count = world ? count : max(min(count, 8), gloss_count);
-        for (int i = 0; i < loop_count; ++i)
+        bool shift_diag = SPEC_WF_CHECKER && px_active && loop_count == 4;
+        for (int idx = 0; idx < loop_count; ++idx)
         {
+            int i = shift_diag ? (idx + 4) : idx;
             ivec2 dxy = neighbors[i];
             ivec2 q = p + dxy;
             if (!inside(q, pass.rectangle))
+                continue;
+            if (SPEC_WF_CHECKER && !pt_checker_active(q))
                 continue;
             ivec2 local = q - first;
             if (tile_no_border && (any(lessThan(local, ivec2(0))) || any(greaterThanEqual(local, ivec2(8)))))
@@ -790,13 +825,42 @@ void main()
         // Filter the new estimate once, before temporal blending. Feeding
         // the previous filtered image into this spatial gather each frame
         // would progressively blur a stationary image.
-        diffuse.rgb = mix(diffuse.rgb, sum_d / taps, world ? 1.0 : 0.70);
-        if (gloss_taps >= 3.0 && peak_y > 0.0)
+        bool checker_isolated = SPEC_WF_CHECKER && !px_active && taps <= 0.0;
+        if (SPEC_WF_CHECKER && !px_active)
         {
-            float cap_y = 4.0 * next_y + 0.01;
-            sum_s -= peak * (peak_weight * max(0.0, 1.0 - cap_y / peak_y));
+            if (taps > 0.0)
+            {
+                diffuse.rgb = sum_d / taps;
+                if (gloss_taps >= 3.0 && peak_y > 0.0)
+                {
+                    float cap_y = 4.0 * next_y + 0.01;
+                    sum_s -= peak * (peak_weight * max(0.0, 1.0 - cap_y / peak_y));
+                }
+                specular.rgb = gloss_taps > 0.0 ? max(sum_s / gloss_taps, vec3(0.0)) : vec3(0.0);
+                if (gloss_taps <= 0.0)
+                {
+                    low_s = vec3(0.0);
+                    high_s = vec3(0.0);
+                }
+            }
+            else if (!have_hist)
+            {
+                bool fetch_spec_px = !world || ((surf.w & 0x40u) != 0u);
+                pt_eval_half_pixel(p, surf, h0, fetch_spec_px, diffuse, specular);
+                if (!fetch_spec_px)
+                    specular = vec4(0.0, 0.0, 0.0, 1.0);
+            }
         }
-        specular.rgb = mix(specular.rgb, max(sum_s / gloss_taps, vec3(0.0)), broad);
+        else
+        {
+            diffuse.rgb = mix(diffuse.rgb, sum_d / taps, world ? 1.0 : 0.70);
+            if (gloss_taps >= 3.0 && peak_y > 0.0)
+            {
+                float cap_y = 4.0 * next_y + 0.01;
+                sum_s -= peak * (peak_weight * max(0.0, 1.0 - cap_y / peak_y));
+            }
+            specular.rgb = mix(specular.rgb, max(sum_s / gloss_taps, vec3(0.0)), broad);
+        }
         if (weapon)
         {
             transient = mix(transient, transient_sum / vec2(taps, gloss_taps), vec2(0.70, broad));
@@ -809,39 +873,57 @@ void main()
             vec4 previous_d = lt2_fetch(PT_LIGHT_BEFORE, old);
             vec3 d = previous_d.rgb;
             vec3 s = px_has_spec ? lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb : vec3(0.0);
-            // Expanding the local range slightly retains low-energy
-            // histories, while bounding a shadow or muzzle flash trail.
-            vec3 pad_d = 0.15 * (high_d - low_d) + 0.005;
-            float diffuse_weight = 1.0 / float(length_frames);
-            if (world && taps > 1.0)
+            if (checker_isolated)
             {
-                // Test a change in incident light against the standard error
-                // of this frame's weighted mean. Give a newly covered shadow
-                // or a bright flash half the weight once its neighbors agree.
-                float y = dot(diffuse.rgb, luma);
-                float variance = max(0.0, diffuse_square / taps - y * y);
-                float error = sqrt(variance * weight_square / max(taps * taps - weight_square, 1.0));
-                float threshold = 2.0 * error + 0.05 * y + 0.002;
-                float change = smoothstep(threshold, 2.0 * threshold, abs(dot(d, luma) - y));
-                diffuse_weight = mix(diffuse_weight, 0.5, change);
+                diffuse.rgb = d;
+                if (px_has_spec)
+                    specular.rgb = s;
             }
-            float specular_weight = 1.0 / float(min(length_frames, 4u));
-            if (weapon)
+            else
             {
-                // React to the measured contribution of the changing lamps at this skinned receiver.
-                // This also releases the previous frame's flash when its illuminating source disappears.
-                vec2 change = abs(transient - pt_change_unpack(previous_d.a));
-                vec2 level = vec2(dot(diffuse.rgb + d, luma), dot(specular.rgb + s, luma)) * 0.5;
-                vec2 relative = change / max(level, vec2(0.0001));
-                vec2 fresh = smoothstep(vec2(0.015), vec2(0.075), relative);
-                diffuse_weight = mix(diffuse_weight, 1.0, fresh.x);
-                specular_weight = mix(specular_weight, 1.0, fresh.y);
-            }
-            diffuse.rgb = mix(clamp(d, low_d - pad_d, high_d + pad_d), diffuse.rgb, diffuse_weight);
-            if (px_has_spec)
-            {
-                vec3 pad_s = 0.10 * (high_s - low_s) + 0.002;
-                specular.rgb = mix(clamp(s, low_s - pad_s, high_s + pad_s), specular.rgb, specular_weight);
+                // Expanding the local range slightly retains low-energy
+                // histories, while bounding a shadow or muzzle flash trail.
+                vec3 pad_d = 0.15 * (high_d - low_d) + 0.005;
+                float diffuse_weight = 1.0 / float(length_frames);
+                if (world && taps > 1.0)
+                {
+                    // Test a change in incident light against the standard error
+                    // of this frame's weighted mean. Give a newly covered shadow
+                    // or a bright flash half the weight once its neighbors agree.
+                    float y = dot(diffuse.rgb, luma);
+                    float variance = max(0.0, diffuse_square / taps - y * y);
+                    float error = sqrt(variance * weight_square / max(taps * taps - weight_square, 1.0));
+                    float threshold = 2.0 * error + 0.05 * y + 0.002;
+                    float change = smoothstep(threshold, 2.0 * threshold, abs(dot(d, luma) - y));
+                    diffuse_weight = mix(diffuse_weight, 0.5, change);
+                }
+                float specular_weight = 1.0 / float(min(length_frames, 4u));
+                if (SPEC_WF_CHECKER && !px_active)
+                {
+                    // Off-parity pixel's history was directly shaded 1 frame ago; favor it over
+                    // this frame's 4-tap spatial reconstruction to avoid active/off-parity shimmer.
+                    diffuse_weight = min(diffuse_weight, 0.25);
+                    specular_weight = gloss_taps > 0.0 ? min(specular_weight, 0.25) : 0.0;
+                }
+                if (weapon)
+                {
+                    // React to the measured contribution of the changing lamps at this skinned receiver.
+                    // This also releases the previous frame's flash when its illuminating source disappears.
+                    vec2 change = abs(transient - pt_change_unpack(previous_d.a));
+                    vec2 level = vec2(dot(diffuse.rgb + d, luma), dot(specular.rgb + s, luma)) * 0.5;
+                    vec2 relative = change / max(level, vec2(0.0001));
+                    vec2 fresh = smoothstep(vec2(0.015), vec2(0.075), relative);
+                    diffuse_weight = mix(diffuse_weight, 1.0, fresh.x);
+                    specular_weight = mix(specular_weight, 1.0, fresh.y);
+                }
+                diffuse.rgb = mix(clamp(d, low_d - pad_d, high_d + pad_d), diffuse.rgb, diffuse_weight);
+                if (px_has_spec)
+                {
+                    vec3 pad_s = 0.10 * (high_s - low_s) + 0.002;
+                    specular.rgb = gloss_taps > 0.0
+                        ? mix(clamp(s, low_s - pad_s, high_s + pad_s), specular.rgb, specular_weight)
+                        : s;
+                }
             }
         }
     }

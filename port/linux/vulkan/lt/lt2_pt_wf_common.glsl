@@ -37,6 +37,7 @@
 #define WF_FLAG_PRE_TRANSP       524288u
 #define WF_FLAG_CLEAN_GUIDES     1048576u
 #define WF_FLAG_HALF_RES_BUF     2097152u
+#define WF_FLAG_CHECKER_DI       4194304u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
@@ -341,12 +342,27 @@ bool wf_bounce_checker_on(ivec2 pixel)
     return ((uint(pixel.x ^ pixel.y) ^ own.seed.x) & 1u) == 0u;
 }
 
-// Wave 32: Half-res (W/2 x H/2) diffuse GI anchor relative to pass.rectangle.xy (even-even pixels,
-// guaranteed to align with 8x8 tile local_xy even-even threads). Primary albedo, normals, direct
-// shadows, 1P weapons, mirrors, foliage, and sharp glossy reflections remain full-resolution.
+// Wave 44: 2x1 alternating checkerboard primary DI parity & half-width storage coordinates.
+int wf_checker_parity(int y, uint frame_idx)
+{
+    return (y ^ int(frame_idx)) & 1;
+}
+
+ivec2 wf_di_coord(ivec2 pixel)
+{
+    return (own.seed.w & WF_FLAG_CHECKER_DI) != 0u
+        ? ivec2((pixel.x - pass.rectangle.x) >> 1, pixel.y - pass.rectangle.y)
+        : pixel;
+}
+
+// Wave 32/44: Half-res (W/2 x H/2) diffuse GI anchor relative to pass.rectangle.xy.
+// In 2x1 checkerboard DI mode, every even row has exactly one active pixel per 2 columns
+// (alternating between even and odd X each frame), aligning 1:1 with the W/2 x H/2 GI grid.
 bool wf_gi_half_anchor(ivec2 pixel)
 {
     ivec2 rel = pixel - pass.rectangle.xy;
+    if ((own.seed.w & WF_FLAG_CHECKER_DI) != 0u)
+        return (rel.y & 1) == 0 && ((rel.x ^ pixel.y ^ int(own.seed.x)) & 1) == 0;
     return ((uint(rel.x) | uint(rel.y)) & 1u) == 0u;
 }
 

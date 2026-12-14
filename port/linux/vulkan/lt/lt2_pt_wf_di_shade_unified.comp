@@ -167,8 +167,13 @@ void main()
 {
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
     uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
-    ivec2 pixel = ivec2(int(swz_gid.x) + pass.rectangle.x,
-                        int(swz_gid.y) + int(own.wf.x));
+    bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
+    int px_y = int(swz_gid.y) + int(own.wf.x);
+    int px_par = checker ? wf_checker_parity(px_y, own.seed.x) : 0;
+    ivec2 pixel = checker
+        ? ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + px_par, px_y)
+        : ivec2(int(swz_gid.x) + pass.rectangle.x, px_y);
+    ivec2 di_px = wf_di_coord(pixel);
     bool in_stripe = pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y);
 
     uint ray_count = 0u;
@@ -190,7 +195,7 @@ void main()
     bool default_light = (own.read.y & 32) != 0;
     if (default_light
         ? (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
-        : (in_stripe && all(equal(pixel, pass.rectangle.xy))))
+        : (in_stripe && all(equal(swz_gid, uvec2(0u))) && int(own.wf.x) == pass.rectangle.y))
     {
         int row = pass.size.y;
         vec4 meta0 = vec4(pass.corners);
@@ -241,9 +246,9 @@ void main()
         if (!present)
         {
             saw_sky = true;
-            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
             if (SPEC_PRIM_RAD && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u)
-                imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], pixel, uvec4(0u));
+                imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px, uvec4(0u));
             else
             {
                 ivec2 offset = ivec2(pass.size.x, 0);
@@ -276,7 +281,7 @@ void main()
 
                 if (has_any_di)
                 {
-                    uvec2 res0 = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, pixel).xy;
+                    uvec2 res0 = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, di_px).xy;
                     uint M0 = min(wf_di_rg32_M(res0), 16u);
                     M_out = M0;
                     float W0 = wf_di_rg32_W(res0);
@@ -315,6 +320,8 @@ void main()
                         float angle = wf_random(h) * (2.0 * LT2_BAKE_PI) + (wf_random(h) - 0.5) * 0.7;
                         float radius = 1.5 + 8.5 * sqrt(wf_random(h));
                         ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
+                        if (checker)
+                            q.x = pass.rectangle.x + ((q.x - pass.rectangle.x) & ~1) + wf_checker_parity(q.y, own.seed.x);
                         if (!all(equal(q, pixel)) && inside(q, pass.rectangle) && inside(q, pass.corners))
                         {
                             uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
@@ -325,7 +332,7 @@ void main()
                                 vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
                                 if (abs(dot(pq - v.p, v.face)) <= max(0.025, 0.006 * depth0))
                                 {
-                                    uvec2 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q).xy;
+                                    uvec2 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, wf_di_coord(q)).xy;
                                     uint Mn = min(wf_di_rg32_M(rn), 16u);
                                     if (Mn > 0u)
                                     {
@@ -675,7 +682,7 @@ void main()
                         if (!need_di_eval || !wf_eval_persistent(v, chosen_cls, chosen_idx, count,
                                 unpackUnorm2x16(chosen_u_pack), ev))
                         {
-                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
                             continue;
                         }
                         slot_kind = 1u;
@@ -789,7 +796,7 @@ void main()
                                 (through.r >= 0.999 && through.g >= 0.999 && through.b >= 0.999);
                             uvec2 packed_curr = wf_di_pack_rg32(chosen_cls, chosen_idx, chosen_u_pack,
                                 W_final, ev.target, M_out, res_verified, false);
-                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(packed_curr, 0u, 0u));
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(packed_curr, 0u, 0u));
                             vec3 light_e = ev.e * W_final * through;
                             bool back_foliage = (ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
                             vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -ev.l_dir : ev.l_dir);
@@ -804,7 +811,7 @@ void main()
                         }
                         else
                         {
-                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
                         }
                     }
                     else if (SPEC_HAS_SUN && slot_kind == 2u)
@@ -892,7 +899,7 @@ void main()
                                 (through.r >= 0.999 && through.g >= 0.999 && through.b >= 0.999);
                             uvec2 packed_curr = wf_di_pack_rg32(chosen_cls, chosen_idx, chosen_u_pack,
                                 W_final, chosen_ev.target, M_out, res_verified, false);
-                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(packed_curr, 0u, 0u));
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(packed_curr, 0u, 0u));
                             vec3 light_e = chosen_ev.e * W_final * through;
                             bool back_foliage = (chosen_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
                             vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -chosen_ev.l_dir : chosen_ev.l_dir);
@@ -907,17 +914,17 @@ void main()
                         }
                         else
                         {
-                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+                            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
                         }
                     }
                     else
                     {
-                        imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+                        imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
                     }
                 }
                 else
                 {
-                    imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+                    imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
                 }
 
                 if (SPEC_HAS_SUN)
@@ -1040,7 +1047,7 @@ void main()
                 bool prim_rad = SPEC_PRIM_RAD && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u;
                 if (prim_rad)
                 {
-                    imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], pixel,
+                    imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px,
                         uvec4(wf_pack_rgb9e5(max(diffuse, vec3(0.0))),
                               wf_pack_rgb9e5(max(specular, vec3(0.0))), 0u, 0u));
                 }

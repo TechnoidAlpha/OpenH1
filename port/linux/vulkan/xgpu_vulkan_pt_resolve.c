@@ -25,8 +25,10 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	static int valid, last_wf_surf;
 	uint64_t number = xgpu_vulkan_frame_number();
 	uint32_t next = parity ^ 1u;
+	int spec_wf = wf_surf & 0xFF;
+	uint32_t checker_odd = (wf_surf & 0x100) ? 1048576u : 0u;
 	uint32_t reuse = valid && !frame->cut && number == last + 1 && width == frame->width && height == frame->height &&
-		wf_surf == last_wf_surf && !memcmp(rectangle, frame->rectangle, sizeof(rectangle));
+		spec_wf == last_wf_surf && !memcmp(rectangle, frame->rectangle, sizeof(rectangle));
 	struct
 	{
 		uint32_t seed[4];
@@ -35,8 +37,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	int written[3] = { PT_LIGHT_NOW, PT_SURFACE_NOW, LT2_IMAGE_COMPOSE_OUT };
 	int written_count = 2;
 	int fuse_compose = 0;
-	const char *kernel = wf_surf >= 3 ? "lt2_pt_resolve.comp@3" :
-		(wf_surf ? "lt2_pt_resolve.comp@1" : "lt2_pt_resolve.comp@0");
+	const char *kernel = spec_wf >= 7 ? "lt2_pt_resolve.comp@7" :
+		(spec_wf >= 3 ? "lt2_pt_resolve.comp@3" :
+		(spec_wf ? "lt2_pt_resolve.comp@1" : "lt2_pt_resolve.comp@0"));
 	uint32_t groups[] = {
 		(uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8,
 		(uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8, 1
@@ -70,6 +73,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	own.seed[0] = reuse;
 	own.seed[1] = wf_max_rays;
 	own.seed[2] = (uint32_t)frame->rectangle[1];
+	own.seed[3] = checker_odd;
 	if (full_corners)
 		memcpy(own.full_corners, full_corners, sizeof(own.full_corners));
 	if (compose_into && xgpu_vulkan_image_storage(compose_into) && frame->scale == 1)
@@ -79,7 +83,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
 		{
 			fuse_compose = 1;
-			own.seed[3] = 32768u | (compose_clear ? 65536u : 0u) | (compose_air ? 131072u : 0u);
+			own.seed[3] |= 32768u | (compose_clear ? 65536u : 0u) | (compose_air ? 131072u : 0u);
 			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, compose_into);
 			written_count = 3;
 		}
@@ -106,7 +110,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	height = frame->height;
 	memcpy(rectangle, frame->rectangle, sizeof(rectangle));
 	last = number;
-	last_wf_surf = wf_surf;
+	last_wf_surf = spec_wf;
 	valid = 1;
 	return light[parity];
 }

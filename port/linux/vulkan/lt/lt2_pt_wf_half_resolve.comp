@@ -93,7 +93,10 @@ void main()
     uint lid = gl_LocalInvocationIndex;
     ivec2 tile_half_origin = ivec2(swz_wg * gl_WorkGroupSize.xy);
     ivec2 half_px = tile_half_origin + local_xy;
-    ivec2 pixel = pass.rectangle.xy + half_px * 2;
+    bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
+    int anchor_y = pass.rectangle.y + half_px.y * 2;
+    int anchor_par = checker ? wf_checker_parity(anchor_y, own.seed.x) : 0;
+    ivec2 pixel = ivec2(pass.rectangle.x + half_px.x * 2 + anchor_par, anchor_y);
     bool in_rect = pixel.x < pass.rectangle.z && pixel.y < pass.rectangle.w;
 
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
@@ -208,7 +211,9 @@ void main()
         {
             ivec2 rel_p = max(raw_prev - pass.rectangle.xy, ivec2(0));
             cached_prev_half = rel_p >> 1;
-            cached_prev_px = pass.rectangle.xy + cached_prev_half * 2;
+            int prev_ay = pass.rectangle.y + cached_prev_half.y * 2;
+            int prev_apar = checker ? wf_checker_parity(prev_ay, own.seed.x - 1u) : 0;
+            cached_prev_px = ivec2(pass.rectangle.x + cached_prev_half.x * 2 + prev_apar, prev_ay);
             if (inside(cached_prev_px, pass.rectangle) && inside(cached_prev_px, pass.previous_corners))
             {
                 cached_prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, cached_prev_px);
@@ -497,7 +502,9 @@ void main()
                 if (!all(equal(nxy, local_xy)))
                 {
                     uint qid = uint(nxy.y * 8 + nxy.x);
-                    ivec2 q = pass.rectangle.xy + (tile_half_origin + nxy) * 2;
+                    ivec2 nh = tile_half_origin + nxy;
+                    int qy = pass.rectangle.y + nh.y * 2;
+                    ivec2 q = ivec2(pass.rectangle.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
                     uvec4 sq = s_surf[qid];
                     uvec4 source = s_res_pos[qid];
                     float dq = uintBitsToFloat(sq.y);
@@ -856,7 +863,9 @@ void main()
                     if (all(equal(nxy, local_xy)))
                         continue;
                     uint qid = uint(nxy.y * 8 + nxy.x);
-                    ivec2 q = pass.rectangle.xy + (tile_half_origin + nxy) * 2;
+                    ivec2 nh = tile_half_origin + nxy;
+                    int qy = pass.rectangle.y + nh.y * 2;
+                    ivec2 q = ivec2(pass.rectangle.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
                     uvec4 sq = s_surf[qid];
                     float dq = uintBitsToFloat(sq.y);
                     if (!(dq > 0.0) || sq.z != v.owner || abs(dq - depth0) > 0.03 * max(depth0, 0.001))
