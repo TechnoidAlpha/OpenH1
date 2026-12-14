@@ -16,11 +16,43 @@ the gate opens and nothing is placed); HALO_GLASSED_AI_KILL=<seconds> is
 read with it (nothing acts on it yet). A value glassed_ai_rules.c refuses
 logs one line and leaves the test off.
 
-Each log line starts "glassed ai: ", and none holds a Royale lane's own
-prefix, so the lines the Royale logs are compared by stay as they are.
+With an encounter named, the host places it once, <delay> seconds after
+PLAY begins, as a script's ai_place would (encounter_create, which needs
+only the AI initialized for the map, as it is with ai_place off), on the
+Covenant's team (3) and only if it is on the loaded BSP. Its actors are
+found in the actor array by their encounter, at most
+GLASSED_AI_MAXIMUM_TRACKED units, and only those units are followed. A
+client places nothing.
+
+The log, each line starting "glassed ai: ": the test at the new map; the
+placement (encounter, BSP, team before and after, the difficulty that sets
+the count, the count, the match and game ticks), each living player's place
+and distance to the encounter's first starting location, and each actor;
+then each second each followed unit (place, body and shield, team, and its
+actor's active, dormant, combat status and action), their sum, and each
+player one of them hit in the second just gone; each unit's death once, on
+its tick; the count alive and dead when RESULTS starts. With none, the
+number of actors each second from PLAY's start, so a match with the gate
+open and nothing placed shows it made none. Every line comes from the
+game's ticks and state, nothing from a clock, so two runs of one seed log
+the same. None holds a Royale lane's own prefix, so the lines the Royale
+logs are compared by stay as they are.
 */
 
 #include "cseries.h"
+#include "ai/actors.h"
+#include "ai/ai_scenario_definitions.h"
+#include "ai/encounters.h"
+#include "game/game.h"
+#include "game/players.h"
+#include "math/real_math.h"
+#include "memory/data.h"
+#include "networking/network_game_globals.h"
+#include "objects/objects.h"
+#include "scenario/scenario.h"
+#include "scenario/scenario_definitions.h"
+#include "tag_files/tag_groups.h"
+#include "units/units.h"
 #include "royale.h"
 #include "royale_map.h"
 #include "glassed_ai_rules.h"
@@ -30,6 +62,10 @@ void platform_log(char const *format, ...);
 
 /* the most of a refused value a log line shows */
 #define GLASSED_AI_SHOWN_MAXIMUM 40
+/* the units of the placed encounter followed */
+#define GLASSED_AI_MAXIMUM_TRACKED 32
+/* game.h's Covenant team */
+#define GLASSED_AI_TEAM_COVENANT 3
 
 static struct
 {
@@ -38,6 +74,17 @@ static struct
 	struct glassed_ai_test test;
 	/* seconds from the placement to the test kill, 0 for none */
 	long kill_seconds;
+	/* the placement tried (once), and made (actors created) */
+	boolean tried;
+	boolean placed;
+	long placed_time;
+	long encounter_index;
+	boolean results_logged;
+	/* the placed encounter's units (datum indices, so a reused index is
+	not taken for one), their death or loss logged */
+	short tracked_count;
+	long tracked_unit[GLASSED_AI_MAXIMUM_TRACKED];
+	boolean tracked_ended[GLASSED_AI_MAXIMUM_TRACKED];
 } glassed_ai;
 
 static void glassed_ai_clear(
@@ -64,6 +111,307 @@ static boolean glassed_ai_shown(
 	}
 	shown[length] = 0;
 	return value[length] != 0;
+}
+
+static long glassed_ai_absolute(
+	long datum_index)
+{
+	return datum_index == NONE ? NONE : (long)DATUM_INDEX_TO_ABSOLUTE_INDEX(datum_index);
+}
+
+/* a followed unit, while it is still a biped: NULL once its index names
+something else */
+static struct unit_datum *glassed_ai_tracked_unit(
+	short tracked)
+{
+	return (struct unit_datum *)object_try_and_get_and_verify_type(glassed_ai.tracked_unit[tracked],
+		_object_mask_biped);
+}
+
+/* the object one of the followed units (by absolute index: an attacker's
+record is compared whatever form it keeps) */
+static boolean glassed_ai_is_tracked(
+	long object_index)
+{
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		if (glassed_ai_absolute(glassed_ai.tracked_unit[tracked]) == glassed_ai_absolute(object_index))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* a player's unit, if it lives */
+static struct unit_datum *glassed_ai_living_player_unit(
+	struct player_datum const *player)
+{
+	struct unit_datum *unit = player->unit_index != NONE ? unit_try_and_get(player->unit_index) : NULL;
+
+	return unit && !TEST_FLAG(unit->object.damage_flags, _object_dead_bit) ? unit : NULL;
+}
+
+/* the nearest living player's distance to the point, -1 for none */
+static real glassed_ai_nearest_player(
+	real_point3d const *point)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+	real nearest = -1.0f;
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		real_point3d origin;
+		real distance;
+
+		if (!glassed_ai_living_player_unit(player))
+			continue;
+		object_get_origin(player->unit_index, &origin);
+		distance = distance3d(&origin, point);
+		if (nearest < 0.0f || distance < nearest)
+			nearest = distance;
+	}
+	return nearest;
+}
+
+/* the encounter's first starting location (its first squad that has one) */
+static boolean glassed_ai_encounter_point(
+	struct encounter_definition *encounter,
+	real_point3d *point)
+{
+	short squad_index;
+
+	for (squad_index = 0; squad_index < encounter->squads.count; squad_index++)
+	{
+		struct squad_definition *squad = TAG_BLOCK_GET_ELEMENT(&encounter->squads, squad_index,
+			struct squad_definition);
+
+		if (squad->starting_locations.count > 0)
+		{
+			*point = TAG_BLOCK_GET_ELEMENT(&squad->starting_locations, 0, struct actor_starting_location)->position;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* the host's placement of the test's encounter (encounter_create, as a
+script's ai_place), and its actors found and logged */
+static void glassed_ai_place(
+	void)
+{
+	struct scenario *scenario = global_scenario_get();
+	long index = encounter_get_by_name(glassed_ai.test.encounter);
+	struct encounter_definition *encounter;
+	struct encounter_datum *datum;
+	struct data_iterator iterator;
+	struct actor_datum *actor;
+	struct player_datum *player;
+	real_point3d point = { 0.0f, 0.0f, 0.0f };
+	boolean located;
+	short team_before;
+	long actors_encounter_index = NONE;
+	short count = 0;
+
+	if (index == NONE)
+	{
+		platform_log("glassed ai: encounter %s not found at match tick %ld: nothing placed", glassed_ai.test.encounter,
+			royale_match_time());
+		return;
+	}
+	encounter = TAG_BLOCK_GET_ELEMENT(&scenario->ai_encounters, index, struct encounter_definition);
+	if (encounter->runtime_structure_bsp_reference_index != NONE &&
+		encounter->runtime_structure_bsp_reference_index != global_structure_bsp_index)
+	{
+		platform_log("glassed ai: encounter %ld %s is on bsp %d, bsp %d is loaded: nothing placed", index,
+			encounter->name, (int)encounter->runtime_structure_bsp_reference_index, (int)global_structure_bsp_index);
+		return;
+	}
+	datum = encounter_get(index);
+	team_before = datum->team_index;
+	datum->team_index = GLASSED_AI_TEAM_COVENANT;
+	encounter_create(index, NONE, NONE);
+	data_iterator_new(&iterator, actor_data);
+	while ((actor = (struct actor_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		if (actor->meta.encounter_index == NONE || glassed_ai_absolute(actor->meta.encounter_index) != index)
+			continue;
+		if (actors_encounter_index == NONE)
+			actors_encounter_index = actor->meta.encounter_index;
+		count++;
+		if (actor->meta.unit_index != NONE && glassed_ai.tracked_count < GLASSED_AI_MAXIMUM_TRACKED)
+			glassed_ai.tracked_unit[glassed_ai.tracked_count++] = actor->meta.unit_index;
+	}
+	if (count == 0)
+	{
+		platform_log("glassed ai: encounter %ld %s created no actors at match tick %ld (difficulty %d)", index,
+			encounter->name, royale_match_time(), (int)game_difficulty_level_get());
+		return;
+	}
+	glassed_ai.placed = TRUE;
+	glassed_ai.placed_time = royale_match_time();
+	glassed_ai.encounter_index = index;
+	located = glassed_ai_encounter_point(encounter, &point);
+	platform_log("glassed ai: placed encounter %ld %s, bsp %d, team %d then %d, difficulty %d, %d actors (%d units"
+		" followed), at match tick %ld game tick %ld; the nearest living player %.1f from its first starting location"
+		" (%.1f %.1f %.1f); the actors' encounter index 0x%lx, absolute %ld", index, encounter->name,
+		(int)encounter->runtime_structure_bsp_reference_index, (int)team_before, (int)datum->team_index,
+		(int)game_difficulty_level_get(), (int)count, (int)glassed_ai.tracked_count, royale_match_time(),
+		(long)game_time_get(), located ? glassed_ai_nearest_player(&point) : -1.0f, point.x, point.y, point.z,
+		(unsigned long)actors_encounter_index, glassed_ai_absolute(actors_encounter_index));
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		real_point3d origin;
+
+		if (!glassed_ai_living_player_unit(player))
+			continue;
+		object_get_origin(player->unit_index, &origin);
+		platform_log("glassed ai: player %ld team %ld at (%.2f %.2f %.2f), %.1f from the encounter's point",
+			glassed_ai_absolute(iterator.datum_index), player->team_index, origin.x, origin.y, origin.z,
+			located ? distance3d(&origin, &point) : -1.0f);
+	}
+	data_iterator_new(&iterator, actor_data);
+	while ((actor = (struct actor_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		real_point3d origin = { 0.0f, 0.0f, 0.0f };
+		struct unit_datum *unit;
+
+		if (actor->meta.encounter_index == NONE || glassed_ai_absolute(actor->meta.encounter_index) != index)
+			continue;
+		unit = actor->meta.unit_index != NONE ? unit_try_and_get(actor->meta.unit_index) : NULL;
+		if (unit)
+			object_get_origin(actor->meta.unit_index, &origin);
+		platform_log("glassed ai: actor %ld unit %ld type %d team %d (unit team %d) squad %d at (%.2f %.2f %.2f)",
+			glassed_ai_absolute(iterator.datum_index), glassed_ai_absolute(actor->meta.unit_index),
+			(int)actor->meta.type, (int)actor->meta.team_index, unit ? (int)unit->object.owner_team_index : -1,
+			(int)actor->meta.squad_index, origin.x, origin.y, origin.z);
+	}
+}
+
+/* each followed unit's death, or its loss as a biped, once, on its tick */
+static void glassed_ai_deaths(
+	void)
+{
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		struct unit_datum *unit;
+		short attacker;
+		short most = NONE;
+
+		if (glassed_ai.tracked_ended[tracked])
+			continue;
+		unit = glassed_ai_tracked_unit(tracked);
+		if (!unit)
+		{
+			glassed_ai.tracked_ended[tracked] = TRUE;
+			platform_log("glassed ai: unit %ld no longer a biped at match tick %ld",
+				glassed_ai_absolute(glassed_ai.tracked_unit[tracked]), royale_match_time());
+			continue;
+		}
+		if (!TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+			continue;
+		glassed_ai.tracked_ended[tracked] = TRUE;
+		for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
+		{
+			if (unit->unit.attackers[attacker].damage_inflicted > 0.0f && (most == NONE ||
+				unit->unit.attackers[attacker].damage_inflicted > unit->unit.attackers[most].damage_inflicted))
+			{
+				most = attacker;
+			}
+		}
+		platform_log("glassed ai: unit %ld died at match tick %ld game tick %ld, most damage by object %ld player %ld"
+			" (%.2f)", glassed_ai_absolute(glassed_ai.tracked_unit[tracked]), royale_match_time(),
+			(long)game_time_get(), most == NONE ? NONE : glassed_ai_absolute(unit->unit.attackers[most].object_index),
+			most == NONE ? NONE : glassed_ai_absolute(unit->unit.attackers[most].player_index),
+			most == NONE ? 0.0f : unit->unit.attackers[most].damage_inflicted);
+	}
+}
+
+/* once a second from the placement: each living followed unit, the sum,
+and each player a followed unit hit in the second just gone */
+static void glassed_ai_second(
+	void)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+	long now = game_time_get();
+	short tracked;
+	short alive = 0;
+	real nearest = -1.0f;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		struct unit_datum *unit;
+		struct actor_datum *actor;
+		real_point3d origin;
+		real distance;
+
+		if (glassed_ai.tracked_ended[tracked] || (unit = glassed_ai_tracked_unit(tracked)) == NULL)
+			continue;
+		alive++;
+		object_get_origin(glassed_ai.tracked_unit[tracked], &origin);
+		distance = glassed_ai_nearest_player(&origin);
+		if (distance >= 0.0f && (nearest < 0.0f || distance < nearest))
+			nearest = distance;
+		actor = unit->unit.actor_index != NONE ? actor_try_and_get(unit->unit.actor_index) : NULL;
+		if (actor)
+		{
+			platform_log("glassed ai: t%ld unit %ld (%.2f %.2f %.2f) h%.2f/%.2f team %d | actor %ld active %d dormant %d"
+				" combat %d action %d", royale_match_time(), glassed_ai_absolute(glassed_ai.tracked_unit[tracked]),
+				origin.x, origin.y, origin.z, unit->object.body_vitality, unit->object.shield_vitality,
+				(int)unit->object.owner_team_index, glassed_ai_absolute(unit->unit.actor_index), (int)actor->meta.active,
+				(int)actor->meta.dormant, (int)actor->state.combat_status, (int)actor->state.action);
+		}
+		else
+		{
+			platform_log("glassed ai: t%ld unit %ld (%.2f %.2f %.2f) h%.2f/%.2f team %d | no actor", royale_match_time(),
+				glassed_ai_absolute(glassed_ai.tracked_unit[tracked]), origin.x, origin.y, origin.z,
+				unit->object.body_vitality, unit->object.shield_vitality, (int)unit->object.owner_team_index);
+		}
+	}
+	platform_log("glassed ai: t%ld %d alive %d dead, the nearest living player %.1f from a living unit",
+		royale_match_time(), (int)alive, (int)(glassed_ai.tracked_count - alive), nearest);
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		struct unit_datum *target = player->unit_index != NONE ? unit_try_and_get(player->unit_index) : NULL;
+		short attacker;
+
+		if (!target)
+			continue;
+		for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
+		{
+			struct unit_attacker const *hit = &target->unit.attackers[attacker];
+
+			if (hit->object_index == NONE || hit->damage_inflicted <= 0.0f ||
+				now - (long)hit->game_time_stamp >= TICKS_PER_SECOND || !glassed_ai_is_tracked(hit->object_index))
+			{
+				continue;
+			}
+			platform_log("glassed ai: t%ld player %ld team %ld hit by unit %ld (%.2f so far), h%.2f/%.2f",
+				royale_match_time(), glassed_ai_absolute(iterator.datum_index), player->team_index,
+				glassed_ai_absolute(hit->object_index), hit->damage_inflicted, target->object.body_vitality,
+				target->object.shield_vitality);
+		}
+	}
+}
+
+/* with none: the actors in the actor array, once a second from PLAY */
+static void glassed_ai_count_actors(
+	void)
+{
+	struct data_iterator iterator;
+	long count = 0;
+
+	data_iterator_new(&iterator, actor_data);
+	while (data_iterator_next(&iterator))
+		count++;
+	platform_log("glassed ai: t%ld %ld actors", royale_match_time(), count);
 }
 
 boolean royale_map_ai_off(
@@ -130,6 +478,35 @@ void glassed_ai_reset(
 void glassed_ai_tick(
 	void)
 {
-	if (!glassed_ai.on)
+	long time = royale_match_time();
+
+	if (!glassed_ai.on || network_game_distributed_client() || royale_phase() < ROYALE_PHASE_PLAY)
 		return;
+	if (!glassed_ai.test.place)
+	{
+		if ((time - royale_play_start_time()) % TICKS_PER_SECOND == 0)
+			glassed_ai_count_actors();
+		return;
+	}
+	if (!glassed_ai.tried && time >= royale_play_start_time() + glassed_ai.test.delay_seconds * TICKS_PER_SECOND)
+	{
+		glassed_ai.tried = TRUE;
+		glassed_ai_place();
+	}
+	if (!glassed_ai.placed)
+		return;
+	glassed_ai_deaths();
+	if (time > glassed_ai.placed_time && (time - glassed_ai.placed_time) % TICKS_PER_SECOND == 0)
+		glassed_ai_second();
+	if (!glassed_ai.results_logged && royale_phase() >= ROYALE_PHASE_RESULTS)
+	{
+		short tracked;
+		short alive = 0;
+
+		glassed_ai.results_logged = TRUE;
+		for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+			alive += !glassed_ai.tracked_ended[tracked];
+		platform_log("glassed ai: results at match tick %ld: %d alive %d dead", time, (int)alive,
+			(int)(glassed_ai.tracked_count - alive));
+	}
 }
