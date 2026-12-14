@@ -668,7 +668,7 @@ static int smaa_cs_fit(uint32_t width, uint32_t height)
 	uint32_t grid_h = (height + 7u) / 8u;
 	uint64_t grid_n = (uint64_t)grid_w * (uint64_t)grid_h;
 	uint64_t meta_bytes = (8u + 3u * grid_n) * 4u;
-	uint64_t colors_bytes = grid_n * 100u * 4u;
+	uint64_t colors_bytes = grid_n * 100u * 8u;
 
 	if (smaa_cs.width == width && smaa_cs.height == height &&
 		smaa_cs.edges && smaa_cs.weights && smaa_cs.meta && smaa_cs.colors)
@@ -787,10 +787,11 @@ static int smaa_compute_run(struct xgpu_vulkan_image *target, const struct xgpu_
 	VkBuffer meta_buf;
 	struct smaa_cs_push push;
 	static const uint32_t init_indirect[8] = { 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u };
+	static int logged_active;
 	uint32_t grid_w, grid_h;
-	struct xgpu_vulkan_image *rw[1];
+	struct xgpu_vulkan_image *reads[5], *writes[3];
 
-	if (layer != 0 || description->format != XGPU_VULKAN_FORMAT_BGRA8 ||
+	if (layer != 0 || !target_format_drawn(description->format) ||
 		description->samples > 1 || description->depth_or_layers > 1 ||
 		rectangle[0] != 0 || rectangle[1] != 0 ||
 		rectangle[2] != (int32_t)description->width || rectangle[3] != (int32_t)description->height ||
@@ -815,13 +816,26 @@ static int smaa_compute_run(struct xgpu_vulkan_image *target, const struct xgpu_
 	push.dims[2] = grid_w;
 	push.dims[3] = grid_h;
 
-	rw[0] = target;
+	reads[0] = target;
+	reads[1] = smaa_cs.edges;
+	reads[2] = smaa_cs.weights;
+	reads[3] = post.area;
+	reads[4] = post.search;
+	writes[0] = target;
+	writes[1] = smaa_cs.edges;
+	writes[2] = smaa_cs.weights;
 	meta_buf = xgpu_vulkan_buffer_handle(smaa_cs.meta);
 	xgpu_vulkan_outside_kernel("SMAA compute");
-	cmd = xgpu_vulkan_outside_begin(rw, 1, rw, 1);
+	cmd = xgpu_vulkan_outside_begin(reads, 5, writes, 3);
 	xgpu_vulkan_outside_kernel(NULL);
 	if (!cmd)
 		return 0;
+	if (!logged_active)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: SMAA compute active (%ux%u, format %u)",
+			description->width, description->height, (unsigned)description->format);
+		logged_active = 1;
+	}
 	smaa_cs.vkCmdUpdateBuffer(cmd, meta_buf, 0, sizeof(init_indirect), init_indirect);
 	smaa_cs_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);

@@ -19,7 +19,7 @@ layout(set = 0, binding = 8) buffer SmaaMeta
 } smaa_meta;
 layout(set = 0, binding = 9) writeonly buffer SmaaColors
 {
-    uint pixels[];
+    uvec2 pixels[];
 } smaa_colors;
 
 layout(push_constant) uniform SmaaPush
@@ -29,7 +29,7 @@ layout(push_constant) uniform SmaaPush
 } pc;
 
 shared float s_luma[12][12];
-shared uint s_col[10][10];
+shared uvec2 s_col[10][10];
 shared uint s_wg_flags[4];
 shared uint s_blend_slot;
 
@@ -69,7 +69,7 @@ void main()
         vec4 c = texelFetch(smaa_color, tc, 0);
         s_luma[ly][lx] = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
         if (lx >= 1 && lx <= 10 && ly >= 1 && ly <= 10)
-            s_col[ly - 1][lx - 1] = packUnorm4x8(c);
+            s_col[ly - 1][lx - 1] = uvec2(packHalf2x16(c.rg), packHalf2x16(c.ba));
     }
     if (lid < 4u)
         s_wg_flags[lid] = 0u;

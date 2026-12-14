@@ -16195,16 +16195,15 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	vk.gpu_count = count;
 	vk.queue_family = families_chosen[chosen];
 	{
-		/* Wave 70/71: Enable async compute by default on AMD RDNA (with CONCURRENT image sharing for
-		   async air + sharc/regir overlap). On NVIDIA Ada, A/B benchmarks showed async queue submission
-		   and SM/L2 contention regressed c40_hall by +0.165 ms (Native) and +0.33 ms (DLSS-RR), so keep
-		   NVIDIA opt-in via HALO_VK_ASYNC_COMPUTE=1 (buffer-only, zero CONCURRENT images). */
+		/* Wave 74: Enable async compute with scoped CONCURRENT sharing (only tiny froxel air/weather
+		   images set async_image_hint(1); zero full-res G-buffers or render targets) on BOTH AMD
+		   and NVIDIA, and only kick when volumetric air overlaps DLSS-RR / FSR 4 / post-FX
+		   (never split graphics mid-frame for 0.04 ms sharc+regir alone). */
 		const char *async_env = getenv("HALO_VK_ASYNC_COMPUTE");
-		int is_amd = properties[chosen].vendorID == 0x1002u;
 		int async_enabled = options->create_device == NULL &&
-			(async_env ? (strcmp(async_env, "1") == 0) : is_amd);
+			(async_env ? (strcmp(async_env, "1") == 0) : 1);
 
-		vk.async_images_concurrent = is_amd;
+		vk.async_images_concurrent = async_enabled;
 		if (async_enabled && async_families[chosen] != UINT32_MAX &&
 			async_families[chosen] != families_chosen[chosen])
 			vk.async_family = async_families[chosen];

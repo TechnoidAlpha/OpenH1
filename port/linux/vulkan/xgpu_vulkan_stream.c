@@ -1594,6 +1594,11 @@ static struct xgpu_vulkan_image *target_image_make(const struct stream_target *t
 		target->format == XGPU_VULKAN_FORMAT_RGBA16F || target->format == XGPU_VULKAN_FORMAT_RGBA16 ? target->format :
 		XGPU_VULKAN_FORMAT_BGRA8;
 	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	/* Wave 74: Single-sample 2D viewport color targets get STORAGE_BIT (when format supports it)
+	   for in-place Compute SMAA, zero-copy lt2_sun_flare, and fused PT compose in SDR. */
+	if (!target->depth && samples <= 1 && target->layers <= 1 &&
+		target->width >= 256u && target->height >= 256u)
+		description.usage |= XGPU_VULKAN_USAGE_COMPUTE;
 	/* (an input of the draws that read it: display.hdr's, and a
 	multisampled colour's resolve in light, #1227) */
 	if (description.format == XGPU_VULKAN_FORMAT_RGBA16F || (samples > 1 && !target->depth))

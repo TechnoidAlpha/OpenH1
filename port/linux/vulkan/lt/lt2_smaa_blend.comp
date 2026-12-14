@@ -16,8 +16,13 @@ layout(set = 0, binding = 8) readonly buffer SmaaMeta
 } smaa_meta;
 layout(set = 0, binding = 9) readonly buffer SmaaColors
 {
-    uint pixels[];
+    uvec2 pixels[];
 } smaa_colors;
+
+vec4 smaa_unpack_col(uvec2 p)
+{
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
 
 layout(push_constant) uniform SmaaPush
 {
@@ -59,22 +64,22 @@ void main()
     uint base = bslot * 100u;
     int cx = local_xy.x + 1;
     int cy = local_xy.y + 1;
-    vec4 c0 = unpackUnorm4x8(smaa_colors.pixels[base + uint(cy * 10 + cx)]);
+    vec4 c0 = smaa_unpack_col(smaa_colors.pixels[base + uint(cy * 10 + cx)]);
 
     bool h = max(a.x, a.z) > max(a.y, a.w);
     vec4 blended;
     if (h)
     {
         vec2 w = a.xz / (a.x + a.z);
-        vec4 c_r = unpackUnorm4x8(smaa_colors.pixels[base + uint(cy * 10 + (cx + 1))]);
-        vec4 c_l = unpackUnorm4x8(smaa_colors.pixels[base + uint(cy * 10 + (cx - 1))]);
+        vec4 c_r = smaa_unpack_col(smaa_colors.pixels[base + uint(cy * 10 + (cx + 1))]);
+        vec4 c_l = smaa_unpack_col(smaa_colors.pixels[base + uint(cy * 10 + (cx - 1))]);
         blended = w.x * mix(c0, c_r, a.x) + w.y * mix(c0, c_l, a.z);
     }
     else
     {
         vec2 w = a.yw / (a.y + a.w);
-        vec4 c_b = unpackUnorm4x8(smaa_colors.pixels[base + uint((cy + 1) * 10 + cx)]);
-        vec4 c_t = unpackUnorm4x8(smaa_colors.pixels[base + uint((cy - 1) * 10 + cx)]);
+        vec4 c_b = smaa_unpack_col(smaa_colors.pixels[base + uint((cy + 1) * 10 + cx)]);
+        vec4 c_t = smaa_unpack_col(smaa_colors.pixels[base + uint((cy - 1) * 10 + cx)]);
         blended = w.x * mix(c0, c_b, a.y) + w.y * mix(c0, c_t, a.w);
     }
 
