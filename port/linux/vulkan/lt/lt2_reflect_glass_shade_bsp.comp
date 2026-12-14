@@ -8,6 +8,7 @@
 #define MATERIAL_SECONDARY_FAST
 #define LT2_REFLECT_BSP_ONLY
 #define LT2_REFLECT_PT_ONLY
+#define LT2_REFLECT_GLASS_FAST
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
 #include "pt_display.glsl"

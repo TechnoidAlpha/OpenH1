@@ -781,7 +781,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
             break;
     }
     vec3 e = rest_e;
-#ifdef LT2_REFLECT_WATER_FAST
+#if defined(LT2_REFLECT_WATER_FAST) || defined(LT2_REFLECT_GLASS_FAST)
     e += top0_e + top1_e * 0.72;
 #else
     if (top0_lum > 0.0)
@@ -1198,7 +1198,30 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
                 table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
         }
 #endif
-#ifdef LT2_REFLECT_WATER_FAST
+#ifdef LT2_REFLECT_GLASS_FAST
+        // Wave 36: O(1) SHaRC-first BSP glass reflection shading with ZERO rayQueryEXT inside
+        // lt2_reflect_shade_committed (keeps full-res crisp anisotropic textures + bump + emission
+        // from material_environment() while eliminating 4 heavy secondary rayQueryEXT call sites).
+        if (sharc_gi_ok)
+        {
+            vec3 cached_rad;
+            if (sharc_query_min(p, n, pass.camera[0].xyz, 1u, cached_rad) ||
+                sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 1u, cached_rad))
+            {
+                vec3 safe_albedo = max(albedo, vec3(0.18));
+                gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(6.0));
+                had_gi = true;
+                baked = true;
+                sharc_total = true;
+            }
+        }
+        if (!had_gi)
+        {
+            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
+            gi_e = min(lamp_fill * 0.14, vec3(0.32)) + (suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0));
+            had_gi = true;
+        }
+#elif defined(LT2_REFLECT_WATER_FAST)
         if (sharc_gi_ok && c.t >= 3.0)
         {
             vec3 cached_rad;
@@ -1259,6 +1282,7 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
             }
         }
 #endif
+#ifndef LT2_REFLECT_GLASS_FAST
         if (!had_gi)
         {
 #ifdef LT2_REFLECT_WATER_FAST
@@ -1279,15 +1303,18 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
                 gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
 #endif
         }
+#endif
         e += had_gi ? (lamp_e + gi_e) : (lamp_e * 1.15 + min(lamp_fill * 0.08, vec3(0.28)) + gi_e);
         lt2_reflect_kind = had_gi ? vec3(0.0, 1.0, 0.25) : vec3(0.5, 0.5, 0.0);
     }
+#ifndef LT2_REFLECT_GLASS_FAST
     if (suns && !baked)
         e += lt2_suns_at(p, n, shaded, wide, shadow_mask);
     // SHaRC total radiance already includes changing lights; skip redundant changing-light
     // shadow rays (and avoid double-counting) when sharc_total resolved the hit.
     if ((flags & LT2_REFLECT_LIGHTS) != 0u && !sharc_total)
         e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u, shadow_mask);
+#endif
     lt2_reflect_seen[0] = c.t < 32.0 ? vec3(c.t / 32.0) : vec3(1.0, 0.0, 0.0);
     lt2_reflect_seen[1] = e;
     lt2_reflect_seen[2] = albedo;
