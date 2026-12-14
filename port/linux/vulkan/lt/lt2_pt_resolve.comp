@@ -34,6 +34,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0u;
 #define WF_IMG_DI_SURF_CURR (LT2_IMAGE_OWN_DIRECT + 3)
 #define WF_IMG_PT_MAT (LT2_IMAGE_OWN_DIRECT + 4)
 #define WF_IMG_PRIM_RAD (LT2_IMAGE_OWN_DIRECT + 5)
+#define WF_IMG_HALF_SURF_CURR (LT2_IMAGE_OWN_MOVERS + 1)
 #define WF_IMG_INDIRECT_HALF (LT2_IMAGE_OWN_MOVERS + 3)
 #define WF_BUF_PIXEL_MAP (LT2_BUFFER_OWN_DIRECT + 1)
 #define WF_BUF_RESULTS (LT2_BUFFER_OWN_EFFECTS + 3)
@@ -609,12 +610,9 @@ void main()
                 int hx = int(lid % 5u);
                 int hy = int(lid / 5u);
                 ivec2 hp = clamp(h0 + ivec2(hx, hy), ivec2(0), half_max);
-                int ay = pass.rectangle.y + hp.y * 2;
-                int apar = SPEC_WF_CHECKER ? ((ay ^ int(cframe)) & 1) : 0;
-                ivec2 ap = min(ivec2(pass.rectangle.x + hp.x * 2 + apar, ay), pass.rectangle.zw - 1);
                 int dst = (hy + 1) * 7 + (hx + 1);
                 s_half_ind[dst] = lt2_fetch_uint(WF_IMG_INDIRECT_HALF, hp).xy;
-                s_half_surf[dst] = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, ap);
+                s_half_surf[dst] = lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, hp);
             }
         }
         else if (lid < 49u)
@@ -622,11 +620,8 @@ void main()
             int hx = int(lid % 7u) - 1;
             int hy = int(lid / 7u) - 1;
             ivec2 hp = clamp(h0 + ivec2(hx, hy), ivec2(0), half_max);
-            int ay = pass.rectangle.y + hp.y * 2;
-            int apar = SPEC_WF_CHECKER ? ((ay ^ int(cframe)) & 1) : 0;
-            ivec2 ap = min(ivec2(pass.rectangle.x + hp.x * 2 + apar, ay), pass.rectangle.zw - 1);
             s_half_ind[lid] = lt2_fetch_uint(WF_IMG_INDIRECT_HALF, hp).xy;
-            s_half_surf[lid] = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, ap);
+            s_half_surf[lid] = lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, hp);
         }
         barrier();
         if (present && px_active)

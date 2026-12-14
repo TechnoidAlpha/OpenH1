@@ -56,6 +56,8 @@
 #define WF_IMG_PRIM_RAD          (LT2_IMAGE_OWN_DIRECT + 5)
 #define WF_IMG_PRE_TRANSP        (LT2_IMAGE_OWN_DIRECT + 6)
 #define WF_IMG_DI_RES_TEMP       (LT2_IMAGE_OWN_DIRECT + 7)
+#define WF_IMG_HALF_SURF_PREV    (LT2_IMAGE_OWN_MOVERS + 0)
+#define WF_IMG_HALF_SURF_CURR    (LT2_IMAGE_OWN_MOVERS + 1)
 #define WF_IMG_GI_RES_POS_PREV   (LT2_IMAGE_OWN_MOVERS + 2)
 #define WF_IMG_INDIRECT_HALF     (LT2_IMAGE_OWN_MOVERS + 3)
 #define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)
@@ -1371,9 +1373,8 @@ bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
 // Decode primary camera surface vertex directly from the PT-native G-buffer:
 // Wave 30: sky (surf.y == 0) and matte static BSP ((surf.w & WF_SURF_FLAG_HAS_MAT) == 0)
 // never touch WF_IMG_PT_MAT (16 B/px read saved on ~75% of pixels across every PT pass).
-bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide, out uvec4 surf)
+bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uvec4 words, out uvec4 guide)
 {
-    surf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
     if (surf.y == 0u)
     {
         words = uvec4(0u);
@@ -1410,6 +1411,12 @@ bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out 
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = (mat.y & (1u << 30u)) != 0u;
     return true;
+}
+
+bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide, out uvec4 surf)
+{
+    surf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+    return wf_primary_vertex_from_surf(pixel, surf, v, words, guide);
 }
 #endif
 

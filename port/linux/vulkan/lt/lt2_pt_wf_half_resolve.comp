@@ -150,7 +150,8 @@ void main()
 
         if (!sky_empty && (gi_eligible || spec_eligible))
         {
-            present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
+            surf0 = lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, half_px);
+            present = wf_primary_vertex_from_surf(pixel, surf0, v, words, guide);
             if (present)
             {
                 depth0 = uintBitsToFloat(surf0.y);
@@ -216,7 +217,7 @@ void main()
             cached_prev_px = ivec2(pass.rectangle.x + cached_prev_half.x * 2 + prev_apar, prev_ay);
             if (inside(cached_prev_px, pass.rectangle) && inside(cached_prev_px, pass.previous_corners))
             {
-                cached_prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, cached_prev_px);
+                cached_prev_surf = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, cached_prev_half);
                 cached_prev_valid = true;
             }
         }

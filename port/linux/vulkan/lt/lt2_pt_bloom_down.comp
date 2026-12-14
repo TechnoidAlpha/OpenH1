@@ -79,7 +79,7 @@ vec3 bloom_prefilter(vec3 encoded, bool linear_target)
 
 vec3 sample_src(uint src_slot, vec2 uv, vec2 uv_min, vec2 uv_max, bool first_mip)
 {
-    vec3 c = textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear),
+    vec3 c = textureLod(sampler2D(lt2_float[src_slot], lt2_linear),
         clamp(uv, uv_min, uv_max), 0.0).rgb;
     if (any(isnan(c)) || any(isinf(c)))
         return vec3(0.0);
@@ -92,7 +92,7 @@ void main()
     uint src_slot = own.params.y;
     uint dst_slot = own.params.z;
 
-    vec2 tex_size = vec2(max(textureSize(lt2_float[nonuniformEXT(src_slot)], 0), ivec2(1)));
+    vec2 tex_size = vec2(max(textureSize(lt2_float[src_slot], 0), ivec2(1)));
     vec2 inv_tex = 1.0 / tex_size;
     vec2 rect_min = vec2(own.src_rect.xy);
     vec2 rect_size = vec2(max(own.src_rect.zw - own.src_rect.xy, ivec2(1)));
@@ -126,7 +126,7 @@ void main()
             max(wg + w0 + w1 + w2 + w3, 1.0e-5), vec3(0.0));
         s_m0[ly][lx] = c0;
         if (p0.x < dst0.x && p0.y < dst0.y)
-            imageStore(lt2_float_out[nonuniformEXT(dst_slot)], p0, vec4(c0, 1.0));
+            imageStore(lt2_float_out[dst_slot], p0, vec4(c0, 1.0));
         barrier();
 
         ivec2 dst1 = (dst0 + 1) >> 1;
@@ -141,7 +141,7 @@ void main()
             s_m1[ly][lx] = c1;
             ivec2 p1 = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(lx, ly);
             if (p1.x < dst1.x && p1.y < dst1.y)
-                imageStore(lt2_float_out[nonuniformEXT(dst_slot + 1u)], p1, vec4(c1, 1.0));
+                imageStore(lt2_float_out[dst_slot + 1u], p1, vec4(c1, 1.0));
         }
         barrier();
 
@@ -152,7 +152,7 @@ void main()
             s_m2[ly][lx] = c2;
             ivec2 p2 = ivec2(gl_WorkGroupID.xy) * 4 + ivec2(lx, ly);
             if (p2.x < dst2.x && p2.y < dst2.y)
-                imageStore(lt2_float_out[nonuniformEXT(dst_slot + 2u)], p2, vec4(c2, 1.0));
+                imageStore(lt2_float_out[dst_slot + 2u], p2, vec4(c2, 1.0));
         }
         barrier();
 
@@ -163,7 +163,7 @@ void main()
             s_m3[ly][lx] = c3;
             ivec2 p3 = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(lx, ly);
             if (p3.x < dst3.x && p3.y < dst3.y)
-                imageStore(lt2_float_out[nonuniformEXT(dst_slot + 3u)], p3, vec4(c3, 1.0));
+                imageStore(lt2_float_out[dst_slot + 3u], p3, vec4(c3, 1.0));
         }
         barrier();
 
@@ -172,7 +172,7 @@ void main()
             vec3 c4 = 0.25 * (s_m3[0][0] + s_m3[0][1] + s_m3[1][0] + s_m3[1][1]);
             ivec2 p4 = ivec2(gl_WorkGroupID.xy);
             if (p4.x < dst4.x && p4.y < dst4.y)
-                imageStore(lt2_float_out[nonuniformEXT(dst_slot + 4u)], p4, vec4(c4, 1.0));
+                imageStore(lt2_float_out[dst_slot + 4u], p4, vec4(c4, 1.0));
         }
         return;
     }
@@ -235,5 +235,5 @@ void main()
         out_col += (d0 + e0 + i0 + j0) * 0.125;
     }
 
-    imageStore(lt2_float_out[nonuniformEXT(dst_slot)], dst_px, vec4(max(out_col, vec3(0.0)), 1.0));
+    imageStore(lt2_float_out[dst_slot], dst_px, vec4(max(out_col, vec3(0.0)), 1.0));
 }

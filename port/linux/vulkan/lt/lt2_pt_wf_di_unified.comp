@@ -64,12 +64,16 @@ void main()
         ivec2 partner = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (px_par ^ 1), px_y);
         if (partner.x < pass.rectangle.z && partner.y < pass.rectangle.w)
         {
+            bool partner_half = !in_bounds && ((px_y - pass.rectangle.y) & 1) == 0;
+            ivec2 partner_hp = ivec2(int(swz_gid.x), (px_y - pass.rectangle.y) >> 1);
             uvec4 w_off = lt2_fetch_uint(LT2_IMAGE_INPUTS, partner);
             if ((w_off.y & LT2_INPUT_PRESENT) == 0u ||
                 any(lessThan(partner, pass.corners.xy)) ||
                 any(greaterThanEqual(partner, pass.corners.zw)))
             {
                 imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, uvec4(0u));
+                if (partner_half)
+                    imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, uvec4(0u));
             }
             else
             {
@@ -86,19 +90,27 @@ void main()
                     uint r8 = (g_off.z >> 16u) & 0xFFu;
                     uint ts = (w_off.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
                     uint b16 = packSnorm4x8(vec4(unpackSnorm2x16(g_off.x), 0.0, 0.0)) & 0xFFFFu;
-                    imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner,
-                        uvec4(w_off.x, w_off.z, 0u, mtag | (r8 << 7u) | ts | (b16 << 16u)));
+                    uvec4 s_off = uvec4(w_off.x, w_off.z, 0u, mtag | (r8 << 7u) | ts | (b16 << 16u));
+                    imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, s_off);
+                    if (partner_half)
+                        imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, s_off);
                 }
                 else
                 {
                     PtVertex vp_off;
                     uvec4 w2, g2;
                     if (!wf_primary_vertex_ex(partner, !use_grid, vp_off, w2, g2))
+                    {
                         imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, uvec4(0u));
+                        if (partner_half)
+                            imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, uvec4(0u));
+                    }
                     else
                     {
                         uvec4 s_off = wf_surf_pack(w2, g2, vp_off);
                         imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, s_off);
+                        if (partner_half)
+                            imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, s_off);
                         if ((s_off.w & WF_SURF_FLAG_HAS_MAT) != 0u)
                             imageStore(lt2_uint_out[WF_IMG_PT_MAT], partner, wf_pt_mat_pack(vp_off, w2, g2));
                     }
@@ -113,6 +125,8 @@ void main()
     bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     ivec2 di_px = wf_di_coord(pixel);
     uint tile_phase = ((swz_wg.x & 1u) + ((swz_wg.y & 1u) << 1u)) + own.seed.x;
+    ivec2 half_px = (pixel - pass.rectangle.xy) >> 1;
+    bool is_half_anchor = ((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0);
 
     // Wave 56B: Direct static matte BSP fast-path for the active pixel (~75% of screen),
     // eliminating SPECULAR_ALBEDO fetch, PT_MAT write, and wf_primary_vertex_ex() material
@@ -131,6 +145,8 @@ void main()
         if (!px_present)
         {
             imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
+            if (is_half_anchor)
+                imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, uvec4(0u));
             imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], di_px, uvec4(0u));
             if (rr_guides)
             {
@@ -161,6 +177,8 @@ void main()
                 uint b16 = packSnorm4x8(vec4(unpackSnorm2x16(guide.x), 0.0, 0.0)) & 0xFFFFu;
                 surf = uvec4(words.x, words.z, 0u, mtag | (r8 << 7u) | ts | (b16 << 16u));
                 imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
+                if (is_half_anchor)
+                    imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, surf);
                 float depth_m = uintBitsToFloat(words.z);
                 float rough_m = float(r8) * (1.0 / 255.0);
                 uint count_m = wf_lamp_word(0u);
@@ -280,6 +298,8 @@ void main()
             else if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
             {
                 imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
+                if (is_half_anchor)
+                    imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, uvec4(0u));
                 imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], di_px, uvec4(0u));
                 if (rr_guides)
                 {
@@ -296,6 +316,8 @@ void main()
                 surf = wf_surf_pack(words, guide, v);
                 guide_w = guide.w;
                 imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
+                if (is_half_anchor)
+                    imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, surf);
                 if ((surf.w & WF_SURF_FLAG_HAS_MAT) != 0u)
                     imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
                 active_px = true;
