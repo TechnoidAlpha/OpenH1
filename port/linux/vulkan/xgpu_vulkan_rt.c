@@ -833,8 +833,16 @@ static uint32_t rt_half(float value);
 
 static int rt_memory_type(uint32_t bits, VkMemoryPropertyFlags wanted)
 {
+	/* Prefer cached memory types (avoid VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD = 0x80). */
 	uint32_t index;
 
+	for (index = 0; index < rt.memory.memoryTypeCount; index++)
+	{
+		VkMemoryPropertyFlags flags = rt.memory.memoryTypes[index].propertyFlags;
+
+		if ((bits & (1u << index)) && (flags & wanted) == wanted && !(flags & 0x00000080u))
+			return (int)index;
+	}
 	for (index = 0; index < rt.memory.memoryTypeCount; index++)
 	{
 		if ((bits & (1u << index)) && (rt.memory.memoryTypes[index].propertyFlags & wanted) == wanted)

@@ -1838,9 +1838,9 @@ static struct
 	/* (the camera's) its auto exposure, a test's alone (HALO_RT_AUTO_EXPOSURE=1:
 	xgpu_vulkan_hdr_state); else its exposure is 1 */
 	int hdr_auto_exposure;
-	/* (display.temporal_aa "fsr" by AMD's FSR 4) the device made with the
-	cooperative matrices' conversions (device_make) */
-	int fsr4_conversions;
+	/* (display.temporal_aa "fsr" by AMD's FSR 4) the device made with
+	hardware cooperative matrices (WMMA) and their conversions (device_make) */
+	int fsr4_matrix, fsr4_conversions;
 	unsigned int surface_hdr;
 	int hdr_output;
 	int display_hdr_told, display_window_told;
@@ -1999,8 +1999,19 @@ static double seconds_now(void)
 
 static int memory_type(uint32_t bits, VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags avoided)
 {
+	/* Never land in RADV's AMD device-uncached types (0x80) unless explicitly requested
+	or no cached alternative exists. */
+	const VkMemoryPropertyFlags avoid_uncached = avoided |
+		((wanted & 0x00000080u) ? 0u : 0x00000080u);
 	uint32_t index;
 
+	for (index = 0; index < vk.memory_properties.memoryTypeCount; index++)
+	{
+		VkMemoryPropertyFlags flags = vk.memory_properties.memoryTypes[index].propertyFlags;
+
+		if ((bits & (1u << index)) && (flags & wanted) == wanted && !(flags & avoid_uncached))
+			return (int)index;
+	}
 	for (index = 0; index < vk.memory_properties.memoryTypeCount; index++)
 	{
 		VkMemoryPropertyFlags flags = vk.memory_properties.memoryTypes[index].propertyFlags;
@@ -16227,7 +16238,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	int fsr4_float8_have = fsr4 && device_has_extension(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
 	int fsr4_maintenance_have = fsr4_matrix_have &&
 		device_has_extension(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
-	int fsr4_conversions = 0;
+	int fsr4_matrix_on = 0, fsr4_conversions = 0;
 	VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR available_derivatives, fsr4_derivatives;
 	VkPhysicalDeviceCoherentMemoryFeaturesAMD available_coherent, fsr4_coherent;
 	VkPhysicalDeviceCooperativeMatrixFeaturesKHR available_matrix, fsr4_matrix;
@@ -16774,6 +16785,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			*chain = &fsr4_matrix;
 			chain = &fsr4_matrix.pNext;
 			extensions[extension_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+			fsr4_matrix_on = 1;
 			/* (its conversions: the bridge is told of them, as its probe does) */
 			if (fsr4_maintenance_have && available_maintenance.cooperativeMatrixConversions)
 			{
@@ -16804,6 +16816,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		*chain = &fsr4_subgroups;
 		chain = &fsr4_subgroups.pNext;
 	}
+	vk.fsr4_matrix = fsr4_matrix_on;
 	vk.fsr4_conversions = fsr4_conversions;
 	/* (HALO_VK_PIPELINE_STATS: pipeline_stats_log) */
 	memset(&executable_info, 0, sizeof(executable_info));
@@ -18368,7 +18381,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		FSR 4 available, bit 0 = FSR 3.1) */
 		if (vk.capabilities.temporal_fsr)
 		{
-			xgpu_vulkan_fsr4_device(&device, vk.physical, vk.fsr4_conversions);
+			xgpu_vulkan_fsr4_device(&device, vk.physical, vk.fsr4_conversions, vk.fsr4_matrix, vk.uma);
 			if (xgpu_vulkan_fsr4_available())
 				vk.capabilities.temporal_fsr |= 2;
 		}
