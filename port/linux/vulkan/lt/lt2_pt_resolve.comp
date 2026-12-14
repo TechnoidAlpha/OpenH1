@@ -675,18 +675,17 @@ void main()
         vec2 transient_sum = transient;
         float plane = dot(face, point - pass.camera[0].xyz);
         const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
-        const f16vec3 fp16_hi = f16vec3(65504.0);
-        f16vec3 low_d = px_active ? f16vec3(min(diffuse.rgb, vec3(65504.0))) : fp16_hi;
-        f16vec3 high_d = px_active ? f16vec3(min(diffuse.rgb, vec3(65504.0))) : f16vec3(0.0);
-        f16vec3 low_s = px_active ? f16vec3(min(specular.rgb, vec3(65504.0))) : fp16_hi;
-        f16vec3 high_s = px_active ? f16vec3(min(specular.rgb, vec3(65504.0))) : f16vec3(0.0);
+        vec3 low_d = px_active ? diffuse.rgb : vec3(1.0e9);
+        vec3 high_d = px_active ? diffuse.rgb : vec3(0.0);
+        vec3 low_s = px_active ? specular.rgb : vec3(1.0e9);
+        vec3 high_s = px_active ? specular.rgb : vec3(0.0);
         vec3 sum_d = px_active ? diffuse.rgb : vec3(0.0);
         vec3 sum_s = px_active ? specular.rgb : vec3(0.0);
         float gloss_taps = px_active ? 1.0 : 0.0;
         // The largest sample gets a leave-one-out test. Two bright samples
         // corroborate a real highlight; one very large path may be a firefly.
-        f16vec3 peak = px_active ? f16vec3(min(specular.rgb, vec3(65504.0))) : f16vec3(0.0);
-        float peak_y = px_active ? dot(vec3(peak), luma) : 0.0, next_y = 0.0, peak_weight = 1.0;
+        vec3 peak = px_active ? specular.rgb : vec3(0.0);
+        float peak_y = px_active ? dot(peak, luma) : 0.0, next_y = 0.0, peak_weight = 1.0;
         float taps = px_active ? 1.0 : 0.0;
         float centre_y = px_active ? dot(diffuse.rgb, luma) : 0.0;
         float diffuse_square = px_active ? (centre_y * centre_y) : 0.0;
@@ -795,12 +794,12 @@ void main()
                 diffuse_neighbor = (idx < 8);
             if (diffuse_neighbor)
             {
-                f16vec4 td16 = tile_diffuse[ti];
-                vec3 d = vec3(td16.rgb);
-                low_d = min(low_d, td16.rgb);
-                high_d = max(high_d, td16.rgb);
+                vec4 td = vec4(tile_diffuse[ti]);
+                vec3 d = td.rgb;
+                low_d = min(low_d, d);
+                high_d = max(high_d, d);
                 sum_d += w * d;
-                if (weapon) transient_sum.x += w * pt_change_unpack(float(td16.a)).x;
+                if (weapon) transient_sum.x += w * pt_change_unpack(td.a).x;
                 taps += w;
                 float y = dot(d, luma);
                 diffuse_square += w * y * y;
@@ -808,8 +807,7 @@ void main()
             }
             if (idx >= gloss_count || !same_depth)
                 continue;
-            f16vec4 s16 = tile_specular[ti];
-            vec4 s = vec4(s16);
+            vec4 s = vec4(tile_specular[ti]);
             if (SPEC_WF_SURF)
             {
                 if (abs(roughness - s.a) > 12.0 / 255.0)
@@ -827,7 +825,7 @@ void main()
             {
                 next_y = peak_y;
                 peak_y = y;
-                peak = s16.rgb;
+                peak = s.rgb;
                 peak_weight = w;
             }
             else
@@ -839,8 +837,8 @@ void main()
             // Use the inner footprint to bound that history at a moving edge.
             if (idx < 8)
             {
-                low_s = min(low_s, s16.rgb);
-                high_s = max(high_s, s16.rgb);
+                low_s = min(low_s, s.rgb);
+                high_s = max(high_s, s.rgb);
             }
         }
         // Filter the new estimate once, before temporal blending. Feeding
@@ -855,13 +853,13 @@ void main()
                 if (gloss_taps >= 3.0 && peak_y > 0.0)
                 {
                     float cap_y = 4.0 * next_y + 0.01;
-                    sum_s -= vec3(peak) * (peak_weight * max(0.0, 1.0 - cap_y / peak_y));
+                    sum_s -= peak * (peak_weight * max(0.0, 1.0 - cap_y / peak_y));
                 }
                 specular.rgb = gloss_taps > 0.0 ? max(sum_s / gloss_taps, vec3(0.0)) : vec3(0.0);
                 if (gloss_taps <= 0.0)
                 {
-                    low_s = f16vec3(0.0);
-                    high_s = f16vec3(0.0);
+                    low_s = vec3(0.0);
+                    high_s = vec3(0.0);
                 }
             }
             else if (!have_hist)
@@ -878,7 +876,7 @@ void main()
             if (gloss_taps >= 3.0 && peak_y > 0.0)
             {
                 float cap_y = 4.0 * next_y + 0.01;
-                sum_s -= vec3(peak) * (peak_weight * max(0.0, 1.0 - cap_y / peak_y));
+                sum_s -= peak * (peak_weight * max(0.0, 1.0 - cap_y / peak_y));
             }
             specular.rgb = mix(specular.rgb, max(sum_s / gloss_taps, vec3(0.0)), broad);
         }
@@ -933,8 +931,7 @@ void main()
             {
                 // Expanding the local range slightly retains low-energy
                 // histories, while bounding a shadow or muzzle flash trail.
-                vec3 low_df = vec3(low_d), high_df = vec3(high_d);
-                vec3 pad_d = 0.15 * (high_df - low_df) + 0.005;
+                vec3 pad_d = 0.15 * (high_d - low_d) + 0.005;
                 if (SPEC_WF_CHECKER)
                     pad_d = max(pad_d, 0.35 * diffuse.rgb + 0.015);
                 float diffuse_weight = 1.0 / float(length_frames);
@@ -962,14 +959,13 @@ void main()
                     diffuse_weight = mix(diffuse_weight, 1.0, fresh.x);
                     specular_weight = mix(specular_weight, 1.0, fresh.y);
                 }
-                diffuse.rgb = mix(clamp(d, low_df - pad_d, high_df + pad_d), diffuse.rgb, diffuse_weight);
+                diffuse.rgb = mix(clamp(d, low_d - pad_d, high_d + pad_d), diffuse.rgb, diffuse_weight);
                 if (px_has_spec)
                 {
-                    vec3 low_sf = vec3(low_s), high_sf = vec3(high_s);
-                    vec3 pad_s = 0.10 * (high_sf - low_sf) + 0.002;
+                    vec3 pad_s = 0.10 * (high_s - low_s) + 0.002;
                     if (SPEC_WF_CHECKER)
                         pad_s = max(pad_s, 0.25 * specular.rgb + 0.008);
-                    specular.rgb = mix(clamp(s, low_sf - pad_s, high_sf + pad_s), specular.rgb, specular_weight);
+                    specular.rgb = mix(clamp(s, low_s - pad_s, high_s + pad_s), specular.rgb, specular_weight);
                 }
             }
         }

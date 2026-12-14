@@ -2755,6 +2755,7 @@ float pt_lamp_target_ris(PtVertex v, vec3 f, vec3 y, uint lamp)
 #ifdef WF_NO_PRIMARY_VIS
 #include "scene_records.glsl"
 #endif
+#ifdef WF_NEED_RAY_OPS
 bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weight, bool primary,
     bool sampled, inout uint h, inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light)
 {
@@ -3282,9 +3283,13 @@ void wf_direct_suns_and_changing(PtVertex v, vec3 origin, inout uint h, bool pri
     }
 }
 #endif
+#endif
 
 // ---------- Unified ReSTIR DI (static lamps + changing/combat lights + suns in one reservoir)
 #ifdef WF_NEED_UNIFIED_DI
+#ifndef WF_EMITTER_OBJECT
+#define WF_EMITTER_OBJECT 0x80000000u
+#endif
 #define WF_UEV_FLAG_ALLOW_SPEC    1u
 #define WF_UEV_FLAG_TRANSIENT     2u
 #define WF_UEV_FLAG_BACK_FOLIAGE  4u

@@ -1074,6 +1074,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		return;
 	if (!strcmp(base_name, "lt2_pt_wf_di_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_di_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_fused.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_resolve.comp") ||
@@ -3252,6 +3253,8 @@ void xgpu_vulkan_lt2_prepare(void)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di.comp");
 			xgpu_vulkan_lt2_kernel_prepare(pt.unified_di_on ? "lt2_pt_wf_di_shade_unified.comp" :
 				"lt2_pt_wf_di_shade.comp");
+			if (pt.unified_di_on)
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_vis.comp");
 			if (pt.fused_di_on)
 			{
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_fused.comp@32");
@@ -4091,7 +4094,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	uint32_t sharc_groups[3] = { 262144u / 64u, 1u, 1u };
 	uint32_t sharc_params[4] = { 0u, 64u, 180u, 0u };
 	int writes_di[7];
-	int writes_di_raygen[15];
+	int writes_di_raygen[18];
+	int writes_di_vis[3];
 	int writes_trace[8];
 	int writes_shade_bsp[7];
 	int writes_shade_model[6];
@@ -4325,7 +4329,15 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (use_restir_spec)
 		writes_di_raygen[di_raygen_wc++] = img_spec_res_pos_curr;
 	if (pt.unified_di_on && !use_fused_di)
+	{
 		writes_di_raygen[di_raygen_wc++] = img_res_curr;
+		writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_hits);
+		writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_results);
+		writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_model_meta);
+	}
+	writes_di_vis[0] = use_fused_resolve ? img_prim_rad : LT2_IMAGE_FINAL;
+	writes_di_vis[1] = img_res_curr;
+	writes_di_vis[2] = LT2_WRITES_BUFFER(slot_counts);
 	if (use_fused_di)
 	{
 		writes_di_raygen[di_raygen_wc++] = img_res_curr;
@@ -4653,6 +4665,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			}
 			if (!lt2_fill(frame, slot_counts, 0, use_ray_sort ? 576u : 64u, 0, NULL))
 				return 0;
+			if (pt.unified_di_on && !use_fused_di && !lt2_fill(frame, slot_counts, 276u * 4u, 20u, 0, NULL))
+				return 0;
 			{
 				char di_shade_key[48];
 				const char *di_shade_kernel;
@@ -4685,6 +4699,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 					di_shade_kernel = "lt2_pt_wf_di_shade.comp";
 				if (!xgpu_vulkan_lt2_dispatch(frame, di_shade_kernel,
 					raygen_groups, &wf, sizeof(wf), writes_di_raygen, di_raygen_wc))
+					return 0;
+				if (pt.unified_di_on && !use_fused_di &&
+					!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_di_vis.comp",
+						slot_counts, 276u * 4u, &wf, sizeof(wf), writes_di_vis, 3))
 					return 0;
 			}
 			if (use_ser)
