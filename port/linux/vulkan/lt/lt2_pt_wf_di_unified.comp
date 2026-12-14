@@ -187,7 +187,7 @@ void main()
                 ivec2 gi_prev_px = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
                     ? (pass.rectangle.xy + ((prev - pass.rectangle.xy) & ~1)) : prev;
                 if ((phase & 3u) != 0u &&
-                    wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, gi_prev_px).w, phase))
+                    wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, wf_res_coord(gi_prev_px)).w, phase))
                 {
                     gi_defer = true;
                 }

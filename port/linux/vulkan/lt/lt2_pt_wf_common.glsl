@@ -36,6 +36,7 @@
 #define WF_FLAG_PRIM_RAD         262144u
 #define WF_FLAG_PRE_TRANSP       524288u
 #define WF_FLAG_CLEAN_GUIDES     1048576u
+#define WF_FLAG_HALF_RES_BUF     2097152u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
@@ -55,6 +56,7 @@
 #define WF_IMG_PRE_TRANSP        (LT2_IMAGE_OWN_DIRECT + 6)
 #define WF_IMG_DI_RES_TEMP       (LT2_IMAGE_OWN_DIRECT + 7)
 #define WF_IMG_GI_RES_POS_PREV   (LT2_IMAGE_OWN_MOVERS + 2)
+#define WF_IMG_INDIRECT_HALF     (LT2_IMAGE_OWN_MOVERS + 3)
 #define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)
 #define WF_IMG_SPEC_RES_POS_PREV (LT2_IMAGE_OWN_STILL + 4)
 #define WF_IMG_RR_DIST_PREV      WF_IMG_SPEC_RES_POS_PREV
@@ -346,6 +348,13 @@ bool wf_gi_half_anchor(ivec2 pixel)
 {
     ivec2 rel = pixel - pass.rectangle.xy;
     return ((uint(rel.x) | uint(rel.y)) & 1u) == 0u;
+}
+
+// Wave 38: Half-res (W/2 x H/2) reservoir coordinate when WF_FLAG_HALF_RES_BUF is set
+// (4x smaller GI/Spec reservoirs fit in GPU L2/MALL); full-res pixel otherwise.
+ivec2 wf_res_coord(ivec2 pixel)
+{
+    return (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u ? ((pixel - pass.rectangle.xy) >> 1) : pixel;
 }
 
 bool wf_interleave(bool single_sample, bool gi, bool spec)
@@ -1009,7 +1018,7 @@ void wf_gi_store_init(ivec2 pixel, vec3 rel_or_dir, float signed_t, vec3 L_o, ve
 {
     float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 6.0 : 24.0;
     vec3 c = wf_gi_clamp_radiance(L_o, cap);
-    imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel,
+    imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], wf_res_coord(pixel),
         wf_gi_pack(vec3(0.0), vec4(rel_or_dir, signed_t), n_s, 1u, true, c, 1.0));
 }
 
@@ -1107,9 +1116,10 @@ void wf_spec_store_init(ivec2 pixel, vec3 x_s_or_dir, float signed_t, vec3 L_o, 
 {
     float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0;
     vec3 c = wf_gi_clamp_radiance(L_o, cap);
-    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel,
+    ivec2 rc = wf_res_coord(pixel);
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], rc,
         wf_res_pack_pos(vec4(x_s_or_dir, signed_t), n_s, 1u, 0.0, true));
-    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], pixel, uvec4(wf_pack_rgb9e5(c), 0u, 0u, 0u));
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], rc, uvec4(wf_pack_rgb9e5(c), 0u, 0u, 0u));
 }
 
 // Pi-scaled GGX VNDF source PDF matching pt_specular()'s E/pi convention:
@@ -1478,12 +1488,13 @@ void wf_cached_result(uint ray_idx, vec3 rgb, bool spec_capture, uint flags, vec
         weight.g > 1.0e-5 ? rgb.g / weight.g : 0.0,
         weight.b > 1.0e-5 ? rgb.b / weight.b : 0.0);
     ivec2 ray_pixel = ivec2(int(flags & 0x3FFFu), int((flags >> 14u) & 0x3FFFu));
-    uvec4 pre_pos = lt2_fetch_uint(WF_IMG_SPEC_INIT_POS, ray_pixel);
+    ivec2 rc = wf_res_coord(ray_pixel);
+    uvec4 pre_pos = lt2_fetch_uint(WF_IMG_SPEC_INIT_POS, rc);
     pre_pos.w = (pre_pos.w & 0xFFFF0003u) | WF_RES_ELIGIBLE_BIT | (1u << 3u);
     float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0;
     vec3 c = wf_gi_clamp_radiance(lo, cap);
-    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], ray_pixel, pre_pos);
-    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel, uvec4(wf_pack_rgb9e5(c), 0u, 0u, 0u));
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], rc, pre_pos);
+    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], rc, uvec4(wf_pack_rgb9e5(c), 0u, 0u, 0u));
 }
 
 void wf_result_read(uint ray_idx, out vec3 rgb, out bool is_spec, out float hit_dist)
@@ -4251,9 +4262,10 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
         vec3 reusable, local;
         wf_spec_split(out_rt * rad, out_rt * sharc_rad,
             (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0, reusable, local);
-        imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], ray_pixel,
+        ivec2 rc = wf_res_coord(ray_pixel);
+        imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], rc,
             wf_res_pack_pos(vec4(v.p, max(hit_t, 1.0e-4)), v.face, 1u, 0.0, true));
-        imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel,
+        imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], rc,
             uvec4(wf_pack_rgb9e5(reusable), wf_pack_rgb9e5(local), 0u, 0u));
 #else
         wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), out_rt * rad, v.face);

@@ -1098,16 +1098,20 @@ void main()
                     (first_person ? WF_RAY_FLAG_FIRST_PERSON : 0u);
                 bool had_glossy = false;
                 bool had_diffuse = false;
-                // Wave 32/33: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI + Broad-Roughness
-                // Specular (roughness >= 0.35, non-1P, non-RR) on even-even anchor pixels.
-                // Sharp specular (roughness < 0.35), pure mirrors, foliage, 1P weapons, and DLSS-RR
-                // stay 100% full-resolution.
+                // Wave 32/33/38: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI + Specular
+                // on even-even anchor pixels. When WF_FLAG_HALF_RES_BUF is set (non-RR), all
+                // ReSTIR-eligible GI & Specular (including 1P weapons; pure mirrors, r < 0.045
+                // sharp mirrors, and foliage remain 100% full-resolution via WF_BUF_RESULTS)
+                // use true half-res reservoirs solved by lt2_pt_wf_half_resolve.comp.
+                bool half_res_buf = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
+                bool is_even_anchor = wf_gi_half_anchor(pixel);
                 bool gi_half_mode = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
-                    gi_eligible && !first_person && !pure_mirror && !v.foliage;
-                bool my_gi_anchor = !gi_half_mode || wf_gi_half_anchor(pixel);
+                    gi_eligible && (half_res_buf || !first_person) && !pure_mirror && !v.foliage;
+                bool my_gi_anchor = !gi_half_mode || is_even_anchor;
                 bool spec_half_mode = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
-                    (own.seed.w & WF_FLAG_RR) == 0u && !first_person && spec_eligible && v.roughness >= 0.20;
-                bool my_spec_anchor = !spec_half_mode || wf_gi_half_anchor(pixel);
+                    (own.seed.w & WF_FLAG_RR) == 0u && spec_eligible &&
+                    (half_res_buf || (!first_person && v.roughness >= 0.20));
+                bool my_spec_anchor = !spec_half_mode || is_even_anchor;
                 bool checker_skip;
                 if (gi_half_mode)
                 {
@@ -1218,10 +1222,11 @@ void main()
 
                     vec3 w_clamped = clamp(weight, vec3(0.0), vec3(65504.0));
                     float glossy_cy = max(v.roughness * v.roughness, min(2.0 / max(float(pass.size.y), 1.0), 0.006));
-                    bool first_glossy = glossy && !had_glossy && !(restir_spec && !spec_eligible && glossy_cy >= 0.002025);
+                    bool first_glossy = glossy && !had_glossy && !(restir_spec && !spec_eligible && glossy_cy >= 0.002025) &&
+                        (!half_res_buf || is_even_anchor);
                     if (glossy)
                         had_glossy = true;
-                    bool first_diffuse = !glossy && gi_eligible && !had_diffuse;
+                    bool first_diffuse = !glossy && gi_eligible && !had_diffuse && (!half_res_buf || is_even_anchor);
                     if (first_diffuse)
                         had_diffuse = true;
 
@@ -1250,13 +1255,13 @@ void main()
                 // (mirrors/foliage) won't be overwritten by resolve_rr. Sky, deferred GI (~75%),
                 // matte (!spec_eligible, distinguished via mat_tag bit 6), and interleaved diffuse-turn
                 // glossy pixels (50%) skip the 16B clear completely.
-                if (restir_gi && my_gi_anchor && (!gi_eligible || had_diffuse))
-                    imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel, uvec4(0u));
-                if (spec_eligible && my_spec_anchor && had_glossy && !zero_spec_draw)
-                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel, uvec4(0u));
+                if (restir_gi && my_gi_anchor && (!half_res_buf || is_even_anchor) && (!gi_eligible || had_diffuse))
+                    imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], wf_res_coord(pixel), uvec4(0u));
+                if (spec_eligible && my_spec_anchor && (!half_res_buf || is_even_anchor) && had_glossy && !zero_spec_draw)
+                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], wf_res_coord(pixel), uvec4(0u));
             }
-            else if (restir_gi && (first_person || wf_gi_half_anchor(pixel)))
-                imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel, uvec4(0u));
+            else if (restir_gi && (((own.seed.w & WF_FLAG_HALF_RES_BUF) == 0u && first_person) || wf_gi_half_anchor(pixel)))
+                imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], wf_res_coord(pixel), uvec4(0u));
         }
     }
 

@@ -15,7 +15,7 @@ enum
 
 struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *raw,
 	struct xgpu_vulkan_image *compose_into, int compose_clear, int compose_air, const int32_t full_corners[4],
-	int wf_surf, int *composed_out)
+	int wf_surf, uint32_t wf_max_rays, int *composed_out)
 {
 	static struct xgpu_vulkan_image *light[2], *surface[2];
 	static uint32_t width, height, parity;
@@ -35,7 +35,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	int written[3] = { PT_LIGHT_NOW, PT_SURFACE_NOW, LT2_IMAGE_COMPOSE_OUT };
 	int written_count = 2;
 	int fuse_compose = 0;
-	const char *kernel = wf_surf ? "lt2_pt_resolve.comp@1" : "lt2_pt_resolve.comp@0";
+	const char *kernel = wf_surf >= 3 ? "lt2_pt_resolve.comp@3" :
+		(wf_surf ? "lt2_pt_resolve.comp@1" : "lt2_pt_resolve.comp@0");
 	uint32_t groups[] = {
 		(uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8,
 		(uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8, 1
@@ -67,6 +68,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 		return NULL;
 	memset(&own, 0, sizeof(own));
 	own.seed[0] = reuse;
+	own.seed[1] = wf_max_rays;
+	own.seed[2] = (uint32_t)frame->rectangle[1];
 	if (full_corners)
 		memcpy(own.full_corners, full_corners, sizeof(own.full_corners));
 	if (compose_into && xgpu_vulkan_image_storage(compose_into) && frame->scale == 1)

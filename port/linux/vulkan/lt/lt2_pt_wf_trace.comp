@@ -457,7 +457,7 @@ void main()
                     // Leave geometry for wf_cached_result. Combine only reads radiance
                     // after shade marks the sample eligible with a nonzero count.
                     vec3 hit_p = origin + dir * hit_t;
-                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], ray_pixel,
+                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], wf_res_coord(ray_pixel),
                         wf_res_pack_pos(vec4(hit_p, max(hit_t, 1.0e-4)), hit_face, 0u, 0.0, false));
                 }
             }
