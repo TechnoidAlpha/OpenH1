@@ -20,8 +20,9 @@
 #define WF_NO_PRIMARY_VIS
 #include "lt2_pt_wf_common.glsl"
 
+/* Must match lt2_pt_wf_di_helpers.glsl (bit 30 = VERIFIED_CLEAR; bit 31 is GI_DEFER). */
 #ifndef WF_DI_PACK_VERIFIED
-#define WF_DI_PACK_VERIFIED (1u << 31u)
+#define WF_DI_PACK_VERIFIED 0x40000000u
 #endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
