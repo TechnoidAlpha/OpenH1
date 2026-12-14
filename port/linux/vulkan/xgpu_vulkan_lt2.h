@@ -519,6 +519,7 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamps(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_bake_lamp_bvh(void);
 uint32_t xgpu_vulkan_lt2_bake_lamp_count(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void);
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_regir(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_counts(void);
 int xgpu_vulkan_lt2_pt_wf_scratch(struct xgpu_vulkan_buffer **counts,
 	struct xgpu_vulkan_buffer **rays, struct xgpu_vulkan_buffer **hits, uint32_t *max_rays);

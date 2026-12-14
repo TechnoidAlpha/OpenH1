@@ -7606,9 +7606,11 @@ static void decal_compose_again(void)
 	if (!decal.pending)
 		return;
 	decal.pending = 0;
+	xgpu_vulkan_pass_owner("DECALS COMPOSE");
 	if (!xgpu_vulkan_lt_compose(decal.color, decal.format, decal.rectangle, &decal.pass, prepass.inputs, decal.light,
 		1))
 		xgpu_vulkan_fail("deferred decals: the compose not drawn again at their pixels");
+	xgpu_vulkan_pass_owner(NULL);
 	targets_bind();
 }
 

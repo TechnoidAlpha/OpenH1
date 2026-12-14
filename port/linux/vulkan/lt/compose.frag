@@ -325,6 +325,13 @@ vec3 compose_apply_dither(vec3 rgb, vec2 pixel)
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
+    vec4 decal = vec4(0.0);
+    if (pass.sizes.x == 1)
+    {
+        decal = texelFetch(decals, pixel, 0);
+        if (decal.a <= 0.0)
+            discard;
+    }
     vec4 albedo = texelFetch(diffuse_albedo, pixel, 0);
     uvec4 words = texelFetch(inputs, pixel, 0);
     if (albedo.a < 0.5 || words.z == 0u)
@@ -377,9 +384,7 @@ void main()
         result = over;
         return;
     }
-    vec4 decal = pass.sizes.x == 1 ? texelFetch(decals, pixel, 0) : vec4(0.0);
-    if (pass.sizes.x == 1 && decal.a <= 0.0)
-        discard;
+    // decal was already early-fetched & tested at top of main() when pass.sizes.x == 1.
     // (lt2, sizes.y 1: its light at the pixel from the lighting's resolution, both halves, lt/lt2_light_read.glsl; else
     // the bound light at the pixel)
     vec4 diffuse_light, reflected_light = vec4(0.0);

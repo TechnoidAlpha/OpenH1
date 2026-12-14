@@ -702,22 +702,8 @@ void main()
         float centre_y = px_active ? dot(diffuse.rgb, luma) : 0.0;
         float diffuse_square = px_active ? (centre_y * centre_y) : 0.0;
         float weight_square = px_active ? 1.0 : 0.0;
-        const ivec2 neighbors[20] = ivec2[20](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
-            ivec2(-1,-1), ivec2(1,-1), ivec2(-1,1), ivec2(1,1),
-            ivec2(-2,0), ivec2(2,0), ivec2(0,-2), ivec2(0,2),
-            ivec2(-2,-1), ivec2(2,-1), ivec2(-2,1), ivec2(2,1),
-            ivec2(-1,-2), ivec2(1,-2), ivec2(-1,2), ivec2(1,2));
-        // Wave 46B: Parity-pure active-neighbor tables for 2x1 checkerboard DI so every tap
-        // hits a directly shaded active pixel with zero skipped iterations and full specular
-        // firefly rejection (idx < gloss_count always evaluates all 4..12 active neighbors).
-        const ivec2 checker_act_nbrs[12] = ivec2[12](
-            ivec2(-1,-1), ivec2(1,-1), ivec2(-1,1), ivec2(1,1),
-            ivec2(-2,0), ivec2(2,0), ivec2(0,-2), ivec2(0,2),
-            ivec2(-2,-2), ivec2(2,-2), ivec2(-2,2), ivec2(2,2));
-        const ivec2 checker_off_nbrs[12] = ivec2[12](
-            ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1),
-            ivec2(-2,-1), ivec2(2,-1), ivec2(-2,1), ivec2(2,1),
-            ivec2(-1,-2), ivec2(1,-2), ivec2(-1,2), ivec2(1,2));
+        // Wave 75: Bit-packed neighbor offset tables (6 bits/tap, 5 taps/uint; zero const ivec2[]
+        // arrays so Adreno Turnip never spills to per-fiber pvtmem).
         // Precompute exact linear world-ray scalars outside the 8..20 tap loop,
         // eliminating 8..20 lt2_pixel_ray() (camera_offset + normalize) calls per pixel.
         float f_dot_r0 = 0.0, f_dot_dx = 0.0, f_dot_dy = 0.0;
@@ -747,9 +733,41 @@ void main()
             loop_count = min(loop_count, 12);
         for (int idx = 0; idx < loop_count; ++idx)
         {
-            ivec2 dxy = SPEC_WF_CHECKER
-                ? (px_active ? checker_act_nbrs[idx] : checker_off_nbrs[idx])
-                : neighbors[idx];
+            uint pw;
+            int sh;
+            if (SPEC_WF_CHECKER)
+            {
+                if (idx < 5)
+                {
+                    pw = px_active ? 0x106d92c9u : 0x0868a4d1u;
+                    sh = idx * 6;
+                }
+                else if (idx < 10)
+                {
+                    pw = px_active ? 0x04022094u : 0x0305c60cu;
+                    sh = (idx - 5) * 6;
+                }
+                else
+                {
+                    pw = px_active ? 0x00000920u : 0x000008e1u;
+                    sh = (idx - 10) * 6;
+                }
+            }
+            else
+            {
+                if (idx < 10)
+                {
+                    pw = idx < 5 ? 0x0968a4d1u : 0x1441b64bu;
+                    sh = (idx < 5 ? idx : (idx - 5)) * 6;
+                }
+                else
+                {
+                    pw = idx < 15 ? 0x18308882u : 0x2384305cu;
+                    sh = (idx < 15 ? (idx - 10) : (idx - 15)) * 6;
+                }
+            }
+            uint pcode = (pw >> uint(sh)) & 63u;
+            ivec2 dxy = ivec2(int(pcode & 7u) - 2, int((pcode >> 3u) & 7u) - 2);
             ivec2 q = p + dxy;
             if (!inside(q, pass.rectangle))
                 continue;

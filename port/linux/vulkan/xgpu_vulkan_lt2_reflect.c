@@ -1124,11 +1124,11 @@ static uint32_t lt2_reflect_water_block(struct xgpu_vulkan_image *layer)
 
 		block = (window + reflect.kept.width / 2u) / reflect.kept.width;
 		/* Pure PT lights at scale 1 (full render res), where tracing 1x1 water
-		 * reflections across a half-screen ocean adds ~2M extra full-material rays.
-		 * Rippled water reflections at 2x2 (with LDS silhouette 1x1 refinement in
-		 * lt2_reflect_water.comp) save ~5-7 ms at 4K; cap automatic block at 2 so
-		 * low render scales never drop to chunky 3x3 / 4x4 water reflection tiles. */
-		if (reflect.kept_pt_mode && window >= 1280u && block < 2u)
+		 * reflections across a half-screen ocean adds 4x rays AND bypasses wavefront
+		 * water (block == 2u), falling back to the monolithic lt2_reflect_water.comp
+		 * megakernel on handheld/mobile render scales (< 1280w). Use 2x2 wavefront
+		 * water (with 1x1 LDS silhouette refinement) whenever window >= 640w. */
+		if (reflect.kept_pt_mode && window >= 640u && block < 2u)
 			block = 2u;
 		if (block > 2u)
 			block = 2u;

@@ -291,11 +291,9 @@ void main()
     bool dirty_layer = false;
     float blk_depth_damp = 1.0;
     float blk_open_gate = 0.0;
-    // Cache the 2x2 block's 4 world positions & perturbed reflection directions on the first read
-    // so we never re-fetch LT2_REFLECT_GLASS_LAYER or re-run wake/rain/grazing math 2-3x per pixel.
-    vec3 blk_p_cache[4];
-    vec3 blk_l_cache[4];
-    uint blk_w_cache[4];
+    // Wave 75: Avoid dynamically indexed blk_p_cache[4]/blk_l_cache[4]/blk_w_cache[4] local arrays
+    // (112 bytes of per-fiber pvtmem spill + 28 live VGPRs across ray queries); re-fetch L1-resident
+    // LT2_REFLECT_GLASS_LAYER instead.
     if (in_bounds)
     {
         for (int y = first.y; y < last.y; y++)
@@ -316,13 +314,7 @@ void main()
                 dirty_layer = true;
                 water_mask |= bit;
                 clear_mask |= bit;
-                vec3 p_px = uintBitsToFloat(words.xyz);
-                if (side == 2)
-                {
-                    blk_p_cache[slot] = p_px;
-                    blk_w_cache[slot] = words.w;
-                }
-                point += p_px;
+                point += uintBitsToFloat(words.xyz);
                 count += 1.0;
             }
         if (count > 0.0)
@@ -336,29 +328,16 @@ void main()
                     uint slot = side == 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
                     if (side == 2 && (water_mask & (1u << slot)) == 0u)
                         continue;
-                    vec3 p_px;
-                    uint w_pack;
-                    if (side == 2)
-                    {
-                        p_px = blk_p_cache[slot];
-                        w_pack = blk_w_cache[slot];
-                    }
-                    else
-                    {
-                        uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
-                        if (words.x == 0u && words.y == 0u && words.z == 0u)
-                            continue;
-                        p_px = uintBitsToFloat(words.xyz);
-                        w_pack = words.w;
-                    }
-                    vec3 l_base = lt2_unfold(unpackSnorm2x16(w_pack));
+                    uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                    if (words.x == 0u && words.y == 0u && words.z == 0u)
+                        continue;
+                    vec3 p_px = uintBitsToFloat(words.xyz);
+                    vec3 l_base = lt2_unfold(unpackSnorm2x16(words.w));
                     if (has_wakes)
                         l_base = water_wake_perturb_dir(p_px, l_base, eye, blk_depth_damp);
                     if (has_rain)
                         l_base = water_rain_perturb_dir(p_px, l_base, eye);
                     l_base = water_damp_grazing_dir(p_px, l_base, eye);
-                    if (side == 2)
-                        blk_l_cache[slot] = l_base;
                     along += l_base;
                 }
         }
@@ -504,29 +483,20 @@ void main()
                         imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], spx, uvec4(0u));
                     continue;
                 }
-                vec3 l_base_px;
-                if (side == 2)
+                uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], spx, 0);
+                if (words.x == 0u && words.y == 0u && words.z == 0u)
                 {
-                    p_wpx = blk_p_cache[slot];
-                    l_base_px = blk_l_cache[slot];
+                    if (own.block.y != 0 && words.w != 0u)
+                        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], spx, uvec4(0u));
+                    continue;
                 }
-                else
-                {
-                    uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], spx, 0);
-                    if (words.x == 0u && words.y == 0u && words.z == 0u)
-                    {
-                        if (own.block.y != 0 && words.w != 0u)
-                            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], spx, uvec4(0u));
-                        continue;
-                    }
-                    p_wpx = uintBitsToFloat(words.xyz);
-                    l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
-                    if (has_wakes)
-                        l_base_px = water_wake_perturb_dir(p_wpx, l_base_px, eye, blk_depth_damp);
-                    if (has_rain)
-                        l_base_px = water_rain_perturb_dir(p_wpx, l_base_px, eye);
-                    l_base_px = water_damp_grazing_dir(p_wpx, l_base_px, eye);
-                }
+                p_wpx = uintBitsToFloat(words.xyz);
+                vec3 l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
+                if (has_wakes)
+                    l_base_px = water_wake_perturb_dir(p_wpx, l_base_px, eye, blk_depth_damp);
+                if (has_rain)
+                    l_base_px = water_rain_perturb_dir(p_wpx, l_base_px, eye);
+                l_base_px = water_damp_grazing_dir(p_wpx, l_base_px, eye);
                 vec3 to_w = p_wpx - eye;
                 float px_dist = length(to_w);
                 view_px = px_dist > 1.0e-5 ? (to_w / px_dist) : vec3(0.0, 0.0, -1.0);
@@ -681,10 +651,9 @@ void main()
             {
                 bool has_sky_nbr = (blk_state == 1u);
                 bool has_hit_nbr = (blk_state == 2u);
-                const ivec2 card[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
                 for (int k = 0; k < 4; ++k)
                 {
-                    ivec2 nc = lid + card[k];
+                    ivec2 nc = lid + ivec2(k == 0 ? -1 : (k == 1 ? 1 : 0), k == 2 ? -1 : (k == 3 ? 1 : 0));
                     if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
                         continue;
                     uint st = s_blk_state[nc.y][nc.x];
@@ -738,31 +707,20 @@ void main()
                     imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
                 continue;
             }
-            vec3 p_wpx;
-            vec3 l_base_cached = vec3(0.0, 0.0, 1.0);
-            if (side == 2)
+            uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+            if (words.x == 0u && words.y == 0u && words.z == 0u)
             {
-                p_wpx = blk_p_cache[slot];
-                l_base_cached = blk_l_cache[slot];
+                if (own.block.y != 0 && words.w != 0u)
+                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                continue;
             }
-            else
-            {
-                uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
-                bool water = !(words.x == 0u && words.y == 0u && words.z == 0u);
-                if (!water)
-                {
-                    if (own.block.y != 0 && words.w != 0u)
-                        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
-                    continue;
-                }
-                p_wpx = uintBitsToFloat(words.xyz);
-                l_base_cached = lt2_unfold(unpackSnorm2x16(words.w));
-                if (has_wakes)
-                    l_base_cached = water_wake_perturb_dir(p_wpx, l_base_cached, eye, blk_depth_damp);
-                if (has_rain)
-                    l_base_cached = water_rain_perturb_dir(p_wpx, l_base_cached, eye);
-                l_base_cached = water_damp_grazing_dir(p_wpx, l_base_cached, eye);
-            }
+            vec3 p_wpx = uintBitsToFloat(words.xyz);
+            vec3 l_base_cached = lt2_unfold(unpackSnorm2x16(words.w));
+            if (has_wakes)
+                l_base_cached = water_wake_perturb_dir(p_wpx, l_base_cached, eye, blk_depth_damp);
+            if (has_rain)
+                l_base_cached = water_rain_perturb_dir(p_wpx, l_base_cached, eye);
+            l_base_cached = water_damp_grazing_dir(p_wpx, l_base_cached, eye);
             vec4 out_light = vec4(0.0);
             {
                 vec3 to_w = p_wpx - eye;

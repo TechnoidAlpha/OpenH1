@@ -50,9 +50,15 @@ struct Fog
     vec4 planar;
 };
 
-// (rasterizer data's planar fog density bitmap, 16 texels of its first row: its luminance, of 255)
-const float FOG_PLANAR_RAMP[16] = float[16](0.0, 3.0, 11.0, 24.0, 42.0, 64.0, 88.0, 114.0, 141.0, 167.0, 191.0, 213.0,
-    231.0, 244.0, 252.0, 255.0);
+// (rasterizer data's planar fog density bitmap, 16 texels of its first row: its luminance, of 255;
+// packed into 4 scalar uints instead of const float[16] so dynamic indexing never spills to per-fiber pvtmem)
+float fog_planar_ramp_at(int idx)
+{
+    uint w = idx < 8
+        ? (idx < 4 ? 0x180b0300u : 0x7258402au)
+        : (idx < 12 ? 0xd5bfa78du : 0xfffcf4e7u);
+    return float((w >> ((idx & 3) * 8)) & 255u);
+}
 
 // the atmospheric fog density bitmap at u (texel k k / 15, sampled bilinear and clamped as the fog pass does)
 float fog_ramp(float u)
@@ -65,7 +71,7 @@ float fog_planar_ramp(float u)
 {
     float x = clamp(u * 16.0 - 0.5, 0.0, 15.0);
     int i = int(floor(x)), j = min(i + 1, 15);
-    return mix(FOG_PLANAR_RAMP[i], FOG_PLANAR_RAMP[j], x - float(i)) / 255.0;
+    return mix(fog_planar_ramp_at(i), fog_planar_ramp_at(j), x - float(i)) * (1.0 / 255.0);
 }
 
 // a fog's colour (linear: its 8 bits decoded by 2.2)

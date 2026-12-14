@@ -61,6 +61,7 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_material_draw_model_check_spirv", "material_draw.frag", ["MODEL", "CHECK"]),
            # (the light applied once, M3: xgpu_vulkan_lt.c's xgpu_vulkan_lt_compose)
            ("lt_compose_spirv", "compose.frag", []),
+           ("lt_compose_pt_spirv", "compose_pt.frag", []),
            # (the sky map: xgpu_vulkan_lt_sky.c)
            ("lt_sky_spirv", "sky.frag", []),
            # (4K procedural atmospheric sky planets & moons: xgpu_vulkan_stream.c)

@@ -659,6 +659,11 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_lamp_grid(void)
 		pt.lamp_grid_generation == xgpu_vulkan_lt2_bake_grid_generation()) ? pt.lamp_grid : NULL;
 }
 
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_regir(void)
+{
+	return (pt.regir_on && pt.regir) ? pt.regir : NULL;
+}
+
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_counts(void)
 {
 	return (pt.wf_ran_this_frame && pt.wf_counts) ? pt.wf_counts : NULL;
@@ -2788,14 +2793,14 @@ static void lt2_record_pt_async_post(VkCommandBuffer acmd, VkDescriptorSet sets[
 }
 
 uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
-	const char *mark_kernel, const char *air_kernel, int buffer_slot,
+	const char *mark_kernel, const char *carry_kernel, const char *air_kernel, int buffer_slot,
 	const uint32_t mark_groups[3], const void *mark_own, size_t mark_own_bytes,
 	const void *air_own, size_t air_own_bytes)
 {
 	struct lt2_internal *internal = frame ? frame->internal : NULL;
 	struct xgpu_vulkan_buffer *air_buf;
 	VkBuffer air_buf_handle;
-	int k_mark, k_air;
+	int k_mark, k_carry = -1, k_air;
 	VkDescriptorSet sets[2];
 	struct lt2_async_set_ref set_ref;
 	VkCommandBuffer acmd;
@@ -2811,8 +2816,10 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	if (!air_buf || !(air_buf_handle = xgpu_vulkan_buffer_handle(air_buf)))
 		return 0;
 	k_mark = lt2_kernel_index(mark_kernel, 1);
+	if (carry_kernel && carry_kernel[0])
+		k_carry = lt2_kernel_index(carry_kernel, 1);
 	k_air = lt2_kernel_index(air_kernel, 1);
-	if (k_mark < 0 || k_air < 0)
+	if (k_mark < 0 || k_air < 0 || (carry_kernel && carry_kernel[0] && k_carry < 0))
 		return 0;
 	/* Flush prior graphics work (lights upload, GPU grid, lamp grid, new air image/buffer
 	 * init transitions) so the async queue waits on a submitted graphics serial. */
@@ -2841,10 +2848,12 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 1, &barrier, 0, NULL, 0, NULL);
-	/* Disjoint fills for {0, 1, 1, 0, 0, 0} dispatch/count header (zero WAW overlap). */
+	/* Disjoint fills for 12-word header {0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0} (zero WAW overlap). */
 	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 0, 4, 0);
 	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 4, 8, 1);
-	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 12, 12, 0);
+	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 12, 16, 0);
+	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 28, 8, 1);
+	lt2.vkCmdFillBuffer(acmd, air_buf_handle, 36, 12, 0);
 	/* TRANSFER_WRITE -> COMPUTE_SHADER read/write */
 	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -2865,15 +2874,37 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
 		0, 1, &barrier, 0, NULL, 0, NULL);
-	/* Dispatch 2: lt2_lights_air.comp (indirect) */
+	/* Optional Dispatch 2a: zero-rayQueryEXT lt2_lights_air_carry.comp (indirect offset 0) */
+	if (k_carry >= 0)
+	{
+		lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k_carry].pipeline);
+		lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
+		if (air_own && air_own_bytes)
+			lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
+				(uint32_t)air_own_bytes, air_own);
+		lt2.vkCmdDispatchIndirect(acmd, air_buf_handle, 0);
+		lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+			0, 1, &barrier, 0, NULL, 0, NULL);
+	}
+	/* Dispatch 2b: specialized lt2_lights_air.comp (indirect offset 24 when split, else 0) */
 	lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k_air].pipeline);
 	lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
 	if (air_own && air_own_bytes)
 		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
 			(uint32_t)air_own_bytes, air_own);
-	lt2.vkCmdDispatchIndirect(acmd, air_buf_handle, 0);
+	lt2.vkCmdDispatchIndirect(acmd, air_buf_handle, k_carry >= 0 ? 24u : 0u);
+	/* Execution barrier before lt2_record_pt_async_post so lt2_pt_regir_build.comp never
+	 * overwrites pt.regir while lt2_lights_air.comp is reading it. */
+	if (pt.regir_async_pending)
+	{
+		barrier.srcAccessMask = 0;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			0, 1, &barrier, 0, NULL, 0, NULL);
+	}
 	/* Wave 63C: Batch steady-state sharc_resolve + next-frame regir_build into the same
-	 * async command buffer (disjoint buffers -> zero barrier, zero extra submits). */
+	 * async command buffer. */
 	lt2_record_pt_async_post(acmd, sets, dynamic);
 	xgpu_vulkan_lt2_effects_used(frame->effects);
 	async_serial = xgpu_vulkan_async_compute_submit(acmd, g_serial);
@@ -3456,7 +3487,10 @@ void xgpu_vulkan_lt2_prepare(void)
 				"lt2_pt_wf_di_shade.comp");
 			if (pt.unified_di_on)
 			{
-				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade_unified_decoupled.comp");
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade_unified_decoupled.comp@12");
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade_unified_decoupled.comp@13");
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade_unified_decoupled.comp@2");
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade_unified_decoupled.comp@3");
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_fused_decoupled.comp@32");
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_fused_decoupled.comp@22");
 				if (pt.rr)
@@ -3545,8 +3579,15 @@ void xgpu_vulkan_lt2_prepare(void)
 	lazily on demand when Photo Mode activates (or eagerly above when wavefront
 	is off) so normal startup does not pay for the monolithic megakernel. */
 	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_mean.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_mark.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_carry.comp@0");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_carry.comp@2");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_carry.comp@8");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air_carry.comp@a");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp@5");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp@7");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp@d");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_lights_air.comp@f");
 	xgpu_vulkan_lt2_lights_prepare();
 	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_effects_prepare();
@@ -5018,10 +5059,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				const char *di_shade_kernel;
 				int has_sun = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
 					!pt.sun_absent_this_frame;
-				/* Wave 54C: Compile-time zero-rayQueryEXT variant (no GL_EXT_ray_query -> saves
-				 * 4 KB RADV BVH LDS stack per workgroup!) + compacted indirect lt2_pt_wf_di_vis.comp
-				 * on indoor / no-sun views; keep inline sun+DI on sunlit outdoor views. */
-				int use_di_vis = pt.unified_di_on && !use_fused_di && !has_sun;
+				/* Wave 75: Always use zero-rayQueryEXT decoupled DI shading + compacted indirect
+				 * lt2_pt_wf_di_vis.comp (which already handles both lamp and sun shadow rays),
+				 * eliminating monolithic BVH/IR3 register spills on sunlit outdoor/transition frames. */
+				int use_di_vis = pt.unified_di_on && !use_fused_di;
 
 				if (use_di_vis && !lt2_fill(frame, slot_counts, 276u * 4u, 20u, 0, NULL))
 					return 0;
@@ -5991,9 +6032,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1];
 				if (pt.sharc_async_pending && pt.sharc)
 					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_STILL + 0] = pt.sharc;
+				if (pt.regir_on && pt.regir)
+					lt2_air_kept_internal.buffers[LT2_BUFFER_PT_SECONDARY_READ] = pt.regir;
 				if (pt.regir_async_pending && pt.regir)
 				{
-					lt2_air_kept_internal.buffers[LT2_BUFFER_PT_SECONDARY_READ] = pt.regir;
 					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_STILL + 1] = xgpu_vulkan_lt2_bake_lamps();
 					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_MOVERS + 0] = xgpu_vulkan_lt2_bake_lamp_bvh();
 				}
