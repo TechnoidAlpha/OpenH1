@@ -1113,12 +1113,16 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 {
 	if (!xgpu_vulkan_prefer_wave32() || !base_name || !stage || !sg_info)
 		return;
-	/* Wave 72: Keep Wave32 strictly for divergent rayQueryEXT/BVH traversal kernels; let
-	 * zero-rayQueryEXT compute kernels (di_unified, di_shade_decoupled, di_fused_decoupled,
-	 * half_resolve, resolve_rr) run at full Wave64 VALU throughput on AMD RDNA 3.5. */
-	if (!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
+	/* Wave 72/73: Keep Wave32 on divergent rayQueryEXT/BVH kernels and heavy-VGPR DI shaders
+	 * (ACO Wave64 regressed di_fused_decoupled +0.074 ms on RDNA 3.5); keep half_resolve and
+	 * resolve_quad in Wave64 where they won on RDNA 3.5. */
+	if (!strcmp(base_name, "lt2_pt_wf_di_unified.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_di_shade_unified_decoupled.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_fused.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_di_fused_decoupled.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
 		!strcmp(base_name, "lt2_pt_resolve.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
@@ -4014,9 +4018,12 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	const int img_spec_res_rad_curr = LT2_IMAGE_OWN_STILL + 7;
 	int prev_idx = pt.di_parity, curr_idx = pt.di_parity ^ 1;
 	int half_res = pt_wf_use_half_res_buf(frame, rr);
+	/* Wave 72/73: Under DLSS-RR (rr == 1), ReSTIR GI/Spec are always disabled in
+	 * pt_wavefront_ensure_images regardless of pt.restir_gi_on/spec_on, so enable 2x1
+	 * checkerboard DI directly (matching DLSS-RR's existing 2x1 bounce checkerboard). */
 	int rr_checker_di = rr && pt.fused_resolve_on && pt.unified_di_on && pt.checker_di_on && !pt.fused_di_on &&
 		!photo_mode.active && !pt.reference && frame->scale == 1 && !pt.probe_xy &&
-		xgpu_vulkan_lt2_pt_native_gbuffer() && !pt.restir_gi_on && !pt.restir_spec_on;
+		xgpu_vulkan_lt2_pt_native_gbuffer();
 	int checker_di = (half_res || rr_checker_di) && pt.checker_di_on && !pt.fused_di_on;
 	int quad_di = half_res && checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
 		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && (uint64_t)frame->width * (uint64_t)frame->height >= 1600u * 900u));

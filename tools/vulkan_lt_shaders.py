@@ -80,8 +80,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            # (GPU bone interpolation for skinned meshes: xgpu_vulkan_rt.c's rt_skin)
            ("lt_rt_bone_interp_spirv", "rt_bone_interp.comp", [])]
 # (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag, .comp and .vert, found
-# by name so that a lane adds a kernel without editing this list; built in as lt2_kernels[], which
-# xgpu_vulkan_lt2_kernel looks up by its source's name)
+# by name so that a lane adds a kernel without editing this list; includes lt2_smaa_*.comp for tile-culled compute SMAA;
+# built in as lt2_kernels[], which xgpu_vulkan_lt2_kernel looks up by its source's name)
 RT_SUFFIXES = (".rgen", ".rchit", ".rahit", ".rmiss")
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
                for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".vert", *RT_SUFFIXES)]

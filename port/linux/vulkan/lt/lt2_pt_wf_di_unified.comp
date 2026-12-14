@@ -258,12 +258,9 @@ void main()
         {
             if (is_half_anchor)
                 imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, surf);
-            // Wave 70/72: Unlock 75% static-BSP temporal fast-skip for ALL static BSP surfaces
-            // (including Forerunner metal walls/floors with WF_SURF_FLAG_HAS_MAT when !rr_guides),
-            // skipping WF_IMG_PT_MAT + wf_primary_vertex_from_surf + Phase 2 completely!
-            bool has_mat = (surf.y & WF_SURF_FLAG_HAS_MAT) != 0u;
-            bool fast_bsp = !SPEC_VIS_MASK && use_grid && surf.w == 0u && (!rr_guides || !has_mat);
-            if (fast_bsp)
+            bool matte_bsp = !SPEC_VIS_MASK && use_grid &&
+                surf.w == 0u && (surf.y & WF_SURF_FLAG_HAS_MAT) == 0u;
+            if (matte_bsp)
             {
                 float depth_m = uintBitsToFloat(surf.z);
                 float rough_m = wf_surf_roughness(surf);
@@ -403,14 +400,11 @@ void main()
                     }
                 }
                 uvec4 w_tmp, g_tmp;
-                bool ok_v = has_mat
-                    ? wf_primary_vertex_from_surf(pixel, surf, v, w_tmp, g_tmp)
-                    : wf_primary_vertex_surf_only(pixel, surf, v, w_tmp, g_tmp);
-                if (ok_v)
+                if (wf_primary_vertex_surf_only(pixel, surf, v, w_tmp, g_tmp))
                 {
                     if (have_vp_m)
                         v.p = vp_m;
-                    guide_w = has_mat ? g_tmp.w : 0u;
+                    guide_w = 0u;
                     active_px = true;
                 }
             }

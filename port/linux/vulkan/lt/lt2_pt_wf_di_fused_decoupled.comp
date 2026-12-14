@@ -366,9 +366,9 @@ void main()
         {
             if (is_half_anchor)
                 imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, surf0);
-            bool has_mat = (surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u;
-            bool fast_bsp = !rr_guides && use_grid && surf0.w == 0u;
-            if (fast_bsp)
+            bool matte_bsp = !rr_guides && use_grid &&
+                surf0.w == 0u && (surf0.y & WF_SURF_FLAG_HAS_MAT) == 0u;
+            if (matte_bsp)
             {
                 float depth_m = uintBitsToFloat(surf0.z);
                 float rough_m = wf_surf_roughness(surf0);
@@ -471,12 +471,10 @@ void main()
                 if (!skipped_phase2)
                 {
                     uvec4 w_tmp, g_tmp;
-                    present = has_mat
-                        ? wf_primary_vertex_from_surf(pixel, surf0, v, w_tmp, g_tmp)
-                        : wf_primary_vertex_surf_only(pixel, surf0, v, w_tmp, g_tmp);
+                    present = wf_primary_vertex_surf_only(pixel, surf0, v, w_tmp, g_tmp);
                     if (present && have_vp_m)
                         v.p = vp_m;
-                    guide_w = has_mat ? g_tmp.w : 0u;
+                    guide_w = 0u;
                 }
             }
             else
