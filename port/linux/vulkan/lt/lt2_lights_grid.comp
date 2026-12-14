@@ -351,7 +351,7 @@ void main()
     }
 
     bool path_traced = own.flags_cap.x != 0u;
-    bool build_alias = path_traced && own.flags_cap.z != 0u;
+    bool build_alias = path_traced && own.flags_cap.z != 0u && count > 4u;
     uint words = path_traced ? (build_alias ? (3u * count + 1u) : (2u * count + 1u)) : count;
     uint first = atomicAdd(lt2_buffers[LT2_LISTS_BUFFER].words[0], words);
     if (first + words > own.flags_cap.y)
@@ -441,16 +441,15 @@ void main()
 
         if (build_alias && eligible > 0u)
         {
-            float sc[MAX_CELL_LIGHTS];
-            float prob[MAX_CELL_LIGHTS];
-            uint alias_idx[MAX_CELL_LIGHTS];
-            uint v_small[MAX_CELL_LIGHTS];
-            uint v_large[MAX_CELL_LIGHTS];
+            // Reuse finished LDS s_str[tid][0..31] (sc) and s_slot[tid][0..31] (bits 0..7 = v_small,
+            // bits 8..15 = v_large) and write alias words directly: eliminates 640 B/thread scratch spill.
             uint ns = 0u, nl = 0u;
             uint prev_end = 0u;
             uint first_elig = 0u;
             bool found_elig = false;
             float fcount_over_scale = float(count) * (1.0 / 2147483648.0);
+            for (uint k = 0u; k < count; k++)
+                s_slot[tid][k] = 0u;
             for (uint k = 0u; k < count; k++)
             {
                 uint cur_end = lt2_buffers[LT2_LISTS_BUFFER].words[first + count + k];
@@ -462,49 +461,51 @@ void main()
                     found_elig = true;
                 }
                 float s = float(mass) * fcount_over_scale;
-                sc[k] = s;
+                s_str[tid][k] = s;
                 if (s < 1.0)
-                    v_small[ns++] = k;
-                else
-                    v_large[nl++] = k;
-            }
-            while (ns > 0u && nl > 0u)
-            {
-                uint l = v_small[--ns];
-                uint g = v_large[--nl];
-                prob[l] = sc[l];
-                alias_idx[l] = g;
-                sc[g] = (sc[g] + sc[l]) - 1.0;
-                if (sc[g] < 1.0)
-                    v_small[ns++] = g;
-                else
-                    v_large[nl++] = g;
-            }
-            while (nl > 0u)
-            {
-                uint g = v_large[--nl];
-                prob[g] = 1.0;
-                alias_idx[g] = g;
-            }
-            while (ns > 0u)
-            {
-                uint l = v_small[--ns];
-                if (sc[l] > 0.0)
                 {
-                    prob[l] = 1.0;
-                    alias_idx[l] = l;
+                    s_slot[tid][ns] = (s_slot[tid][ns] & ~0xFFu) | k;
+                    ns++;
                 }
                 else
                 {
-                    prob[l] = 0.0;
-                    alias_idx[l] = first_elig;
+                    s_slot[tid][nl] = (s_slot[tid][nl] & ~0xFF00u) | (k << 8u);
+                    nl++;
                 }
             }
             uint alias_base = first + 2u * count + 1u;
-            for (uint k = 0u; k < count; k++)
+            while (ns > 0u && nl > 0u)
             {
-                uint pq = uint(clamp(round(prob[k] * 65535.0), 0.0, 65535.0));
-                lt2_buffers[LT2_LISTS_BUFFER].words[alias_base + k] = (pq << 16u) | (alias_idx[k] & 0xFFFFu);
+                uint l = s_slot[tid][--ns] & 0xFFu;
+                uint g = (s_slot[tid][--nl] >> 8u) & 0xFFu;
+                float sl = s_str[tid][l];
+                uint pq = uint(clamp(round(sl * 65535.0), 0.0, 65535.0));
+                lt2_buffers[LT2_LISTS_BUFFER].words[alias_base + l] = (pq << 16u) | (g & 0xFFFFu);
+                float sg = (s_str[tid][g] + sl) - 1.0;
+                s_str[tid][g] = sg;
+                if (sg < 1.0)
+                {
+                    s_slot[tid][ns] = (s_slot[tid][ns] & ~0xFFu) | g;
+                    ns++;
+                }
+                else
+                {
+                    s_slot[tid][nl] = (s_slot[tid][nl] & ~0xFF00u) | (g << 8u);
+                    nl++;
+                }
+            }
+            while (nl > 0u)
+            {
+                uint g = (s_slot[tid][--nl] >> 8u) & 0xFFu;
+                lt2_buffers[LT2_LISTS_BUFFER].words[alias_base + g] = (65535u << 16u) | (g & 0xFFFFu);
+            }
+            while (ns > 0u)
+            {
+                uint l = s_slot[tid][--ns] & 0xFFu;
+                uint word = s_str[tid][l] > 0.0
+                    ? ((65535u << 16u) | (l & 0xFFFFu))
+                    : (first_elig & 0xFFFFu);
+                lt2_buffers[LT2_LISTS_BUFFER].words[alias_base + l] = word;
             }
             head_w = 0x80000000u;
         }

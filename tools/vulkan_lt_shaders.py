@@ -49,6 +49,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            # (the engine's material pass: xgpu_vulkan_stream.c's material_draw, ~/dev/rt2-material-pass.md M1b)
            ("lt_material_draw_spirv", "material_draw.frag", []),
            ("lt_material_draw_model_spirv", "material_draw.frag", ["MODEL"]),
+           ("lt_material_draw_opaque_spirv", "material_draw.frag", ["OPAQUE"]),
+           ("lt_material_draw_model_opaque_spirv", "material_draw.frag", ["MODEL", "OPAQUE"]),
            # (and with the check's outputs, HALO_LT_MATERIAL_CHECK: its attachments bound)
            ("lt_material_draw_check_spirv", "material_draw.frag", ["CHECK"]),
            ("lt_material_draw_model_check_spirv", "material_draw.frag", ["MODEL", "CHECK"]),
@@ -58,6 +60,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_sky_spirv", "sky.frag", []),
            # (4K procedural atmospheric sky planets & moons: xgpu_vulkan_stream.c)
            ("lt_sky_planet_spirv", "sky_planet.frag", []),
+           ("lt_sky_planet_bake_spirv", "sky_planet.frag", ["SKY_PLANET_BAKE"]),
+           ("lt_sky_planet_sample_spirv", "sky_planet.frag", ["SKY_PLANET_SAMPLE"]),
            # (4K procedural path-traced wet blood puddles: xgpu_vulkan_stream.c)
            ("lt_decal_blood_spirv", "decal_blood.frag", []),
            # (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*)

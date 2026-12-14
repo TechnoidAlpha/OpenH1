@@ -524,16 +524,23 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			w = (w + 1u) / 2u;
 			h = (h + 1u) / 2u;
 		}
-		for (k = 0; k < PT_BLOOM_MIPS && ready; k++)
 		{
-			w = w > 1u ? (w + 1u) / 2u : 1u;
-			h = h > 1u ? (h + 1u) / 2u : 1u;
-			visibility.bloom_mips[k] = xgpu_vulkan_lt2_image(visibility.bloom_mips[k],
-				XGPU_VULKAN_FORMAT_RGBA16F, w, h);
-			visibility.bloom_w[k] = w;
-			visibility.bloom_h[k] = h;
-			if (!visibility.bloom_mips[k])
-				ready = 0;
+			struct xgpu_vulkan_capabilities caps;
+			uint8_t bloom_fmt;
+
+			xgpu_vulkan_capabilities(&caps);
+			bloom_fmt = caps.r11g11b10f_material ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F;
+			for (k = 0; k < PT_BLOOM_MIPS && ready; k++)
+			{
+				w = w > 1u ? (w + 1u) / 2u : 1u;
+				h = h > 1u ? (h + 1u) / 2u : 1u;
+				visibility.bloom_mips[k] = xgpu_vulkan_lt2_image(visibility.bloom_mips[k],
+					bloom_fmt, w, h);
+				visibility.bloom_w[k] = w;
+				visibility.bloom_h[k] = h;
+				if (!visibility.bloom_mips[k])
+					ready = 0;
+			}
 		}
 		bloom_ok = ready;
 	}

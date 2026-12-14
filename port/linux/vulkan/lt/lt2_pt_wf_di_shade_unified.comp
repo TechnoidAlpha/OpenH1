@@ -736,7 +736,7 @@ void main()
                         int s = int(slot - 1u);
                         Lt2Light sun = lt2_sun(s);
                         vec3 sun_axis = normalize(sun.axis.xyz);
-                        vec3 l_raw = lt2_sun_direction(s, wf_sample_pair(pixel, 3u + uint(s)));
+                        vec3 l_raw = lt2_sun_direction_from(s, sun, wf_sample_pair(pixel, 3u + uint(s)));
                         float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
                         float disk_w = smoothstep(0.02, 0.22, grazing_sun);
                         vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
@@ -964,7 +964,7 @@ void main()
                         {
                             Lt2Light sun = lt2_sun(s);
                             vec3 sun_axis = normalize(sun.axis.xyz);
-                            vec3 l_raw = lt2_sun_direction(s, wf_sample_pair(pixel, 3u + uint(s)));
+                            vec3 l_raw = lt2_sun_direction_from(s, sun, wf_sample_pair(pixel, 3u + uint(s)));
                             float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
                             float disk_w = smoothstep(0.02, 0.22, grazing_sun);
                             vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;

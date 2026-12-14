@@ -62,4 +62,7 @@ int xgpu_vulkan_rt_has_structure(void);
 /* Built instance count in the active RT scene copy (0 if none built). */
 uint32_t xgpu_vulkan_rt_built_instance_count(void);
 
+/* 1 if the BSP/model eval record has EVAL_ALPHA_TESTED (bit 10) set (or RT not ready). */
+int xgpu_vulkan_rt_material_alpha_tested(uint32_t material);
+
 #endif

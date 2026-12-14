@@ -64,9 +64,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 		r11_light ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F,
 		2 * frame->width, frame->height + 1);
 	/* In Wavefront PT mode, reuse WF_IMG_DI_SURF_CURR/PREV already in VRAM and store only the
-	 * 2-byte R16F history frame counter here (8x smaller than 16-byte RGBA32_UINT). */
+	 * 1-byte R8_UNORM history frame counter (0..24 / 255) here (16x smaller than RGBA32_UINT). */
 	surface[next] = xgpu_vulkan_lt2_image(surface[next],
-		wf_surf ? XGPU_VULKAN_FORMAT_R16F : XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
+		wf_surf ? XGPU_VULKAN_FORMAT_COVERAGE : XGPU_VULKAN_FORMAT_RGBA32_UINT, frame->width, frame->height);
 	if (!light[next] || !surface[next])
 		return NULL;
 	memset(&own, 0, sizeof(own));

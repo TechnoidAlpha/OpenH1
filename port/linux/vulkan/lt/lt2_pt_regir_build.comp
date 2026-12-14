@@ -59,12 +59,11 @@ void main()
     float u = (float(slot) + wf_random(h)) * (1.0 / float(WF_REGIR_SLOTS));
     float pdf = 0.0;
     uint k = wf_lamp_bvh_draw_cell(cell_center, cell_r, u, pdf);
-    if (k >= count || !(pdf > 0.0) || isnan(pdf) || isinf(pdf))
+    if (k >= count || k >= 0xFFFFu || !(pdf > 0.0) || isnan(pdf) || isinf(pdf))
     {
-        k = LT2_BAKE_NO_LAMP;
+        k = 0xFFFFu;
         pdf = 0.0;
     }
-    uint at = WF_REGIR_HEADER + (cell_id * WF_REGIR_SLOTS + slot) * 2u;
-    lt2_buffers[WF_BUF_REGIR].words[at + 0u] = k;
-    lt2_buffers[WF_BUF_REGIR].words[at + 1u] = floatBitsToUint(pdf);
+    uint at = WF_REGIR_HEADER + (cell_id * WF_REGIR_SLOTS + slot);
+    lt2_buffers[WF_BUF_REGIR].words[at] = (k & 0xFFFFu) | (wf_pack_e6m10(pdf) << 16u);
 }

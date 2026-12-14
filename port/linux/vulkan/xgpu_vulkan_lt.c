@@ -366,6 +366,10 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "material_draw.frag", lt_material_draw_spirv, sizeof(lt_material_draw_spirv) / sizeof(uint32_t) },
 		{ "material_draw_model.frag", lt_material_draw_model_spirv,
 			sizeof(lt_material_draw_model_spirv) / sizeof(uint32_t) },
+		{ "material_draw_opaque.frag", lt_material_draw_opaque_spirv,
+			sizeof(lt_material_draw_opaque_spirv) / sizeof(uint32_t) },
+		{ "material_draw_model_opaque.frag", lt_material_draw_model_opaque_spirv,
+			sizeof(lt_material_draw_model_opaque_spirv) / sizeof(uint32_t) },
 		/* (the same with the check's outputs: HALO_LT_MATERIAL_CHECK) */
 		{ "material_draw_check.frag", lt_material_draw_check_spirv,
 			sizeof(lt_material_draw_check_spirv) / sizeof(uint32_t) },
@@ -377,6 +381,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "sky.frag", lt_sky_spirv, sizeof(lt_sky_spirv) / sizeof(uint32_t) },
 		/* (4K procedural atmospheric sky planets & moons: xgpu_vulkan_stream.c) */
 		{ "sky_planet.frag", lt_sky_planet_spirv, sizeof(lt_sky_planet_spirv) / sizeof(uint32_t) },
+		{ "sky_planet_bake.frag", lt_sky_planet_bake_spirv, sizeof(lt_sky_planet_bake_spirv) / sizeof(uint32_t) },
+		{ "sky_planet_sample.frag", lt_sky_planet_sample_spirv, sizeof(lt_sky_planet_sample_spirv) / sizeof(uint32_t) },
 		/* (4K procedural path-traced wet blood puddles: xgpu_vulkan_stream.c) */
 		{ "decal_blood.frag", lt_decal_blood_spirv, sizeof(lt_decal_blood_spirv) / sizeof(uint32_t) },
 		/* (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*) */

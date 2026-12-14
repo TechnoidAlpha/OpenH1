@@ -96,26 +96,7 @@ vec3 wf_di_resolve(vec3 lobe, float target, float total, vec3 transmission)
 #define WF_DI_PACK_VERIFIED   0x40000000u
 #define WF_DI_PACK_GI_DEFER   0x80000000u
 
-uint wf_pack_e6m10(float v)
-{
-    if (!(v > 0.0) || isnan(v) || isinf(v))
-        return 0u;
-    uint bits = floatBitsToUint(v);
-    int e = int((bits >> 23u) & 0xFFu) - 96;
-    if (e <= 0)
-        return 0u;
-    if (e >= 63)
-        return 0xFFFFu;
-    return (uint(e) << 10u) | ((bits >> 13u) & 0x3FFu);
-}
-
-float wf_unpack_e6m10(uint p)
-{
-    uint c = p & 0xFFFFu;
-    if (c == 0u)
-        return 0.0;
-    return uintBitsToFloat((((c >> 10u) + 96u) << 23u) | ((c & 0x3FFu) << 13u));
-}
+/* wf_pack_e6m10 / wf_unpack_e6m10 live in lt2_pt_wf_common.glsl (shared with ReGIR) */
 
 uint wf_pack_e6m3(float v)
 {

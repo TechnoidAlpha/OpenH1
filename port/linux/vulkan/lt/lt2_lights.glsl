@@ -175,16 +175,22 @@ float lt2_sun_reach(Lt2Light sun)
 }
 
 // a direction toward a point of the sun's disk for xi in [0, 1)^2 (its angular diameter's cone, sampled evenly over
-// its solid angle as the old pass's sun_real: cos = 1 - r^2 (1 - cos(half)))
-vec3 lt2_sun_direction(int index, vec2 xi)
+// its solid angle as the old pass's sun_real: cos = 1 - r^2 (1 - cos(half))).
+// Uses s.colour.w (already precomputed cos(0.5 * diameter)) to avoid cos() SFU + duplicate 64B lt2_sun() fetch.
+vec3 lt2_sun_direction_from(int index, Lt2Light s, vec2 xi)
 {
-    Lt2Light s = lt2_sun(index);
     Lt2LightMore m = lt2_light_more(uint(index));
     vec2 disk = lt2_concentric(xi);
-    float half_cos = cos(0.5 * s.extent.x), r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos);
+    float half_cos = s.colour.w > 0.0 ? s.colour.w : cos(0.5 * s.extent.x);
+    float r2 = dot(disk, disk), c = 1.0 - r2 * (1.0 - half_cos);
     float sine = sqrt(max(1.0 - c * c, 0.0));
     vec2 around = r2 > 0.0 ? disk * inversesqrt(r2) : vec2(0.0);
     return normalize(s.axis.xyz * c + (m.left * around.x + m.up * around.y) * sine);
+}
+
+vec3 lt2_sun_direction(int index, vec2 xi)
+{
+    return lt2_sun_direction_from(index, lt2_sun(index), xi);
 }
 
 // ---------- the changing lights that reach a point

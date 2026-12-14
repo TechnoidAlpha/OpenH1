@@ -427,9 +427,10 @@ void main()
                 if (use_regir_cell)
                 {
                     uint rslot = (regir_start + uint(m) * regir_stride) & (WF_REGIR_SLOTS - 1u);
-                    uint rat = regir_base + rslot * 2u;
-                    k = lt2_buffers[WF_BUF_REGIR].words[rat + 0u];
-                    listed = uintBitsToFloat(lt2_buffers[WF_BUF_REGIR].words[rat + 1u]);
+                    uint rword = lt2_buffers[WF_BUF_REGIR].words[regir_base + rslot];
+                    uint rk = rword & 0xFFFFu;
+                    k = rk == 0xFFFFu ? LT2_BAKE_NO_LAMP : rk;
+                    listed = wf_unpack_e6m10(rword >> 16u);
                 }
                 else if (use_bvh)
                 {

@@ -214,76 +214,88 @@ void main()
             vec3 sun_add = vec3(0.0);
 
             // 1. Intense HDR solar core + physical Mie atmospheric aureole + subtle chromatic corona ring.
-            float core = exp(-r * r / (0.017 * 0.017)) * 4.2;
-            float inner_glow = 1.15 / pow(1.0 + r / 0.028, 2.35);
-            float mie_halo = 0.28 / pow(1.0 + r / 0.14, 2.0);
+            float core = r < 0.10 ? exp(-r * r * (1.0 / (0.017 * 0.017))) * 4.2 : 0.0;
+            float inner_glow = 1.15 / pow(1.0 + r * (1.0 / 0.028), 2.35);
+            float mie_t = 1.0 + r * (1.0 / 0.14);
+            float mie_halo = 0.28 / (mie_t * mie_t);
             // Warm-core to slightly cool outer atmospheric scattering tint.
             vec3 core_tint = mix(vec3(1.08, 1.02, 0.94), vec3(0.92, 0.98, 1.08), clamp(r * 2.8, 0.0, 1.0));
             sun_add += flare_col * core_tint * (core + inner_glow + mie_halo);
 
-            // Faint prismatic atmospheric corona ring around the sun.
-            vec3 corona_ring = vec3(
-                ghost_ring(d_sun, 0.118, 0.026),
-                ghost_ring(d_sun, 0.112, 0.024),
-                ghost_ring(d_sun, 0.106, 0.023)) * 0.055;
-            sun_add += flare_col * corona_ring;
+            // Faint prismatic atmospheric corona ring around the sun (zero beyond r >= 0.24).
+            if (r < 0.24)
+            {
+                vec3 corona_ring = vec3(
+                    ghost_ring(d_sun, 0.118, 0.026),
+                    ghost_ring(d_sun, 0.112, 0.024),
+                    ghost_ring(d_sun, 0.106, 0.023)) * 0.055;
+                sun_add += flare_col * corona_ring;
+            }
 
-            // 2. Crisp 6-blade optical aperture starburst (with gentle 12-blade harmonic & radial falloff).
-            float theta = atan(d_sun.y, d_sun.x);
-            float sun_spin = 0.22 + (sun_ndc.x * 0.12 - sun_ndc.y * 0.08);
-            float blades6 = pow(abs(cos(3.0 * (theta + sun_spin))), 96.0);
-            float blades12 = pow(abs(cos(6.0 * (theta + sun_spin + 0.26))), 64.0);
-            float star_env = exp(-r * 14.5) * (1.0 - exp(-r * 45.0));
-            vec3 star_chroma = vec3(
-                0.95 + 0.15 * sin(r * 26.0),
-                1.0,
-                0.95 + 0.15 * sin(r * 26.0 + 2.1));
-            sun_add += flare_col * star_chroma * (blades6 * 0.22 + blades12 * 0.06) * star_env;
+            // 2. Crisp 6-blade optical aperture starburst (exp(-0.65 * 14.5) < 8e-5 beyond r >= 0.65).
+            if (r < 0.65)
+            {
+                float theta = atan(d_sun.y, d_sun.x);
+                float sun_spin = 0.22 + (sun_ndc.x * 0.12 - sun_ndc.y * 0.08);
+                float c3 = abs(cos(3.0 * (theta + sun_spin)));
+                float c6 = abs(cos(6.0 * (theta + sun_spin + 0.26)));
+                float blades6 = pow(c3, 96.0);
+                float blades12 = pow(c6, 64.0);
+                float star_env = exp(-r * 14.5) * (1.0 - exp(-r * 45.0));
+                vec3 star_chroma = vec3(
+                    0.95 + 0.15 * sin(r * 26.0),
+                    1.0,
+                    0.95 + 0.15 * sin(r * 26.0 + 2.1));
+                sun_add += flare_col * star_chroma * (blades6 * 0.22 + blades12 * 0.06) * star_env;
+            }
 
-            // 3. Tasteful, thin optical anamorphic horizontal streak (anchored at sun).
-            float streak_y = exp(-abs(d_sun.y) * 78.0);
-            float streak_x = exp(-abs(d_sun.x) * 3.2);
-            float streak_y2 = exp(-abs(d_sun.y) * 24.0) * exp(-abs(d_sun.x) * 6.5);
-            vec3 streak_col = mix(flare_col, flare_col * vec3(0.82, 0.94, 1.18), 0.35);
-            sun_add += streak_col * (streak_y * streak_x * 0.32 + streak_y2 * 0.09);
+            // 3. Tasteful, thin optical anamorphic horizontal streak (exp(-0.45 * 24) < 2e-5).
+            if (abs(d_sun.y) < 0.45)
+            {
+                float streak_y = exp(-abs(d_sun.y) * 78.0);
+                float streak_x = exp(-abs(d_sun.x) * 3.2);
+                float streak_y2 = exp(-abs(d_sun.y) * 24.0) * exp(-abs(d_sun.x) * 6.5);
+                vec3 streak_col = mix(flare_col, flare_col * vec3(0.82, 0.94, 1.18), 0.35);
+                sun_add += streak_col * (streak_y * streak_x * 0.32 + streak_y2 * 0.09);
+            }
 
             // 4. Multi-coated chromatic lens ghosts along the optical axis (sun -> center -> opposite).
-            // Gently attenuated when the sun is dead-center or off-frame so ghosts stay clean and never
-            // obscure the aiming reticle.
             float sun_rad = length(sun_ndc);
             float ghost_fade = on_screen * smoothstep(0.05, 0.30, sun_rad) * (1.0 - smoothstep(0.95, 1.65, sun_rad));
             if (ghost_fade > 1.0e-4)
             {
                 vec3 ghosts = vec3(0.0);
 
-                // Ghost 1: subtle warm-amber soft hex between sun and center (t = 0.45)
                 vec2 g1 = (ndc - sun_ndc * 0.45) * vec2(aspect, 1.0);
-                ghosts += vec3(1.10, 0.85, 0.62) * hex_disc(g1, 0.048, 0.018) * 0.030;
+                if (dot(g1, g1) < 0.010)
+                    ghosts += vec3(1.10, 0.85, 0.62) * hex_disc(g1, 0.048, 0.018) * 0.030;
 
-                // Ghost 2: crisp small teal-emerald hex near opposite side of center (t = -0.32)
                 vec2 g2 = (ndc + sun_ndc * 0.32) * vec2(aspect, 1.0);
-                ghosts += vec3(0.42, 1.05, 0.88) * hex_disc(g2, 0.034, 0.009) * 0.048;
+                if (dot(g2, g2) < 0.004)
+                    ghosts += vec3(0.42, 1.05, 0.88) * hex_disc(g2, 0.034, 0.009) * 0.048;
 
-                // Ghost 3: multi-coated chromatic ring (t = -0.68) with subtle RGB radial dispersion
-                vec2 g3_r = (ndc + sun_ndc * 0.66) * vec2(aspect, 1.0);
                 vec2 g3_g = (ndc + sun_ndc * 0.69) * vec2(aspect, 1.0);
-                vec2 g3_b = (ndc + sun_ndc * 0.72) * vec2(aspect, 1.0);
-                ghosts += vec3(
-                    ghost_ring(g3_r, 0.092, 0.011) * 0.95,
-                    ghost_ring(g3_g, 0.088, 0.010) * 1.00,
-                    ghost_ring(g3_b, 0.084, 0.010) * 1.15) * 0.045;
-                ghosts += vec3(0.55, 0.85, 1.15) * hex_disc(g3_g, 0.084, 0.025) * 0.014;
+                if (dot(g3_g, g3_g) < 0.035)
+                {
+                    vec2 g3_r = (ndc + sun_ndc * 0.66) * vec2(aspect, 1.0);
+                    vec2 g3_b = (ndc + sun_ndc * 0.72) * vec2(aspect, 1.0);
+                    ghosts += vec3(
+                        ghost_ring(g3_r, 0.092, 0.011) * 0.95,
+                        ghost_ring(g3_g, 0.088, 0.010) * 1.00,
+                        ghost_ring(g3_b, 0.084, 0.010) * 1.15) * 0.045;
+                    ghosts += vec3(0.55, 0.85, 1.15) * hex_disc(g3_g, 0.084, 0.025) * 0.014;
+                }
 
-                // Ghost 4: tiny sharp magenta-violet secondary lens bounce (t = -1.08)
                 vec2 g4 = (ndc + sun_ndc * 1.08) * vec2(aspect, 1.0);
-                ghosts += vec3(0.92, 0.58, 1.15) * hex_disc(g4, 0.024, 0.007) * 0.042;
+                if (dot(g4, g4) < 0.0025)
+                    ghosts += vec3(0.92, 0.58, 1.15) * hex_disc(g4, 0.024, 0.007) * 0.042;
 
-                // Ghost 5: large faint outer chromatic halo ring (t = -1.35)
                 vec2 g5 = (ndc + sun_ndc * 1.35) * vec2(aspect, 1.0);
-                ghosts += vec3(
-                    ghost_ring(g5, 0.145, 0.016) * 1.05,
-                    ghost_ring(g5, 0.138, 0.015) * 0.88,
-                    ghost_ring(g5, 0.131, 0.015) * 0.72) * 0.032;
+                if (dot(g5, g5) < 0.050)
+                    ghosts += vec3(
+                        ghost_ring(g5, 0.145, 0.016) * 1.05,
+                        ghost_ring(g5, 0.138, 0.015) * 0.88,
+                        ghost_ring(g5, 0.131, 0.015) * 0.72) * 0.032;
 
                 sun_add += flare_col * ghosts * ghost_fade;
             }
@@ -294,11 +306,14 @@ void main()
 
     bool linear_target = (own.flags.z & 1u) != 0u;
     bool tone_map = (own.flags.z & 4u) != 0u;
-    uint flare_src = (own.flags.z & 2u) != 0u ? (LT2_IMAGE_OWN_EFFECTS + 7u) : LT2_SUN_FLARE_TARGET;
+    bool use_alt_src = (own.flags.z & 2u) != 0u;
     if (!linear_target && !tone_map && !any(greaterThan(add, vec3(1.0e-5))))
         return;
 
-    vec4 screen = texelFetch(lt2_float[nonuniformEXT(flare_src)], pixel, 0);
+    // Uniform branch avoids nonuniformEXT() per-lane waterfall loop on RADV across every output pixel.
+    vec4 screen = use_alt_src
+        ? texelFetch(lt2_float[LT2_IMAGE_OWN_EFFECTS + 7u], pixel, 0)
+        : texelFetch(lt2_float[LT2_SUN_FLARE_TARGET], pixel, 0);
     vec3 linear;
     if (linear_target)
     {
@@ -307,7 +322,9 @@ void main()
             linear = vec3(0.0);
         if (max(max(linear.r, linear.g), linear.b) > pt_knee)
         {
-            ivec2 dst_sz = max(textureSize(lt2_float[nonuniformEXT(flare_src)], 0), ivec2(1));
+            ivec2 dst_sz = max(use_alt_src
+                ? textureSize(lt2_float[LT2_IMAGE_OWN_EFFECTS + 7u], 0)
+                : textureSize(lt2_float[LT2_SUN_FLARE_TARGET], 0), ivec2(1));
             ivec2 guide_sz = textureSize(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], 0);
             float cov = guide_sz == dst_sz
                 ? step(0.5, texelFetch(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], pixel, 0).a)

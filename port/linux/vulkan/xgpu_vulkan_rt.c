@@ -3866,6 +3866,13 @@ static int rt_emitter_is(uint32_t given, uint32_t material)
 	return rt_emitter_glows(given, material);
 }
 
+int xgpu_vulkan_rt_material_alpha_tested(uint32_t material)
+{
+	if (!rt.ready || material >= XGPU_WORLD_RT_MATERIALS)
+		return 1;
+	return (rt.hit_words[RT_HIT_EVAL + material * 32u + 1u] & (1u << 10)) != 0u;
+}
+
 /* room for a list of count words that no frame the GPU has still to
 finish reads (0 none). A list that outgrows its room takes new room in the
 hit table, which never gives words back: room twice its last, or a quarter

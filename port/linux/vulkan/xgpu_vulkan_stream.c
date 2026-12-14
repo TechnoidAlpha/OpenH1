@@ -662,9 +662,9 @@ static struct
 	int check_black;
 	struct stream_pipeline *check_entries, *check_drawing;
 	struct xgpu_stream_pipeline_define *check_definitions;
-	/* (a model's fragment shader, M2: lt/material_draw.frag's MODEL; the
-	one the draw being made takes) */
-	VkShaderModule fragment_model, fragment_drawn;
+	/* (a model's fragment shader, M2: lt/material_draw.frag's MODEL; opaque Early-Z variants
+	without discard for non-alpha-tested BSP & model draws; the one the draw being made takes) */
+	VkShaderModule fragment_model, fragment_opaque, fragment_model_opaque, fragment_drawn;
 	/* (the two with the check's outputs, lt/material_draw.frag's CHECK:
 	checking, the attachments at 6 and 7 bound; and whether the pipelines
 	made were made checking, check_made) */
@@ -854,12 +854,41 @@ static struct
 	draw_input, xgpu_vulkan_lt_compose_clear) */
 	int window_drawn;
 	uint32_t window_color;
-	/* (F8 #8: 4K procedural atmospheric sky planets & moons, lt/sky_planet.frag) */
+	/* (F8 #8: 4K procedural atmospheric sky planets & moons, lt/sky_planet.frag;
+	baked once into cached mipmapped 2D RGBA16F textures so runtime sky costs 1 tex fetch) */
+#define SKY_PLANET_CACHE_SIZE 16
+	struct
+	{
+		uint32_t code_key;
+		struct xgpu_vulkan_image *src_image;
+		float params[7]; /* material[1..3], material_view[0..3] */
+		struct xgpu_vulkan_image *baked;
+		unsigned long used_frame;
+	} planet_cache[SKY_PLANET_CACHE_SIZE];
 	struct stream_pipeline *planet_entries;
-	VkShaderModule planet_fragment;
+	VkShaderModule planet_fragment, planet_bake_fragment, planet_sample_fragment, planet_bake_vertex;
+	VkSampler planet_sampler;
 	unsigned planet_generation, planet_reloads;
+	uint64_t planet_map_gen;
 	int planet_failed;
 } sky = { .category = XGPU_STREAM_CATEGORY_NONE };
+
+static void sky_planet_cache_clear(void)
+{
+	int i;
+
+	for (i = 0; i < SKY_PLANET_CACHE_SIZE; i++)
+	{
+		if (sky.planet_cache[i].baked)
+		{
+			xgpu_vulkan_image_destroy(sky.planet_cache[i].baked);
+			sky.planet_cache[i].baked = NULL;
+		}
+		sky.planet_cache[i].src_image = NULL;
+		sky.planet_cache[i].code_key = 0;
+		sky.planet_cache[i].used_frame = 0;
+	}
+}
 
 static int sky_planet_ready(void)
 {
@@ -870,6 +899,11 @@ static int sky_planet_ready(void)
 	{
 		memset(sky.planet_entries, 0, XGPU_STREAM_PIPELINES * sizeof(*sky.planet_entries));
 		sky.planet_fragment = VK_NULL_HANDLE;
+		sky.planet_bake_fragment = VK_NULL_HANDLE;
+		sky.planet_sample_fragment = VK_NULL_HANDLE;
+		sky.planet_bake_vertex = VK_NULL_HANDLE;
+		sky.planet_sampler = VK_NULL_HANDLE;
+		sky_planet_cache_clear();
 		sky.planet_failed = 0;
 	}
 	if (sky.planet_failed)
@@ -879,6 +913,9 @@ static int sky_planet_ready(void)
 	if (!sky.planet_fragment)
 	{
 		sky.planet_fragment = xgpu_vulkan_lt_kernel("sky_planet.frag");
+		sky.planet_bake_fragment = xgpu_vulkan_lt_kernel("sky_planet_bake.frag");
+		sky.planet_sample_fragment = xgpu_vulkan_lt_kernel("sky_planet_sample.frag");
+		sky.planet_bake_vertex = xgpu_vulkan_lt_kernel("e1.vert");
 		sky.planet_generation = gen;
 		sky.planet_reloads = reloads;
 	}
@@ -4257,6 +4294,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	struct xgpu_vulkan_dynamic_state split_dynamic;
 	uint32_t index, attempt;
 	int motion_drawn, motion_writes, sky_planet, previous_constants, made, split, first_person;
+	struct xgpu_vulkan_image *sky_planet_baked = NULL;
 	double traced;
 
 	if (!stream.pipeline_id || !stream.definition || !input->count)
@@ -4285,6 +4323,145 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		stream.uniforms.material[0] >= 16384.0f &&
 		(((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x4000u) != 0u &&
 		sky_planet_ready();
+	if (sky_planet && !stream.preparing && sky.planet_bake_fragment && sky.planet_sample_fragment &&
+		sky.planet_bake_vertex)
+	{
+		uint32_t raw_code = (uint32_t)(stream.uniforms.material[0] + 0.5f);
+		uint32_t base_kind = raw_code & 15u;
+		uint32_t code_key = raw_code & (15u | 16u | (127u << 15u));
+		uint64_t map_gen = xgpu_vulkan_lt2_bake_lamps_generation();
+		float params[7];
+		int i, slot = -1;
+		unsigned long oldest = ~(unsigned long)0;
+
+		if (map_gen != sky.planet_map_gen)
+		{
+			sky_planet_cache_clear();
+			sky.planet_map_gen = map_gen;
+		}
+		textures_bind();
+		if (stream.textures[0].image && base_kind >= 1u && base_kind <= 5u)
+		{
+			params[0] = stream.uniforms.material[1];
+			params[1] = stream.uniforms.material[2];
+			params[2] = stream.uniforms.material[3];
+			params[3] = stream.uniforms.material[4];
+			params[4] = stream.uniforms.material[5];
+			params[5] = stream.uniforms.material[6];
+			params[6] = stream.uniforms.material[7];
+			for (i = 0; i < SKY_PLANET_CACHE_SIZE; i++)
+			{
+				if (sky.planet_cache[i].baked && sky.planet_cache[i].code_key == code_key &&
+					sky.planet_cache[i].src_image == stream.textures[0].image &&
+					memcmp(sky.planet_cache[i].params, params, sizeof(params)) == 0)
+				{
+					sky.planet_cache[i].used_frame = sky.frame;
+					sky_planet_baked = sky.planet_cache[i].baked;
+					break;
+				}
+				if (!sky.planet_cache[i].baked)
+				{
+					if (slot < 0 || sky.planet_cache[slot].baked)
+						slot = i;
+				}
+				else if ((slot < 0 || sky.planet_cache[slot].baked) && sky.planet_cache[i].used_frame < oldest)
+				{
+					oldest = sky.planet_cache[i].used_frame;
+					slot = i;
+				}
+			}
+			if (!sky_planet_baked && slot >= 0)
+			{
+				uint32_t bw = base_kind == 5u ? 2048u : 1024u;
+				uint32_t bh = 1024u;
+				uint32_t mips = base_kind == 5u ? 12u : 11u;
+				struct xgpu_vulkan_image_description idesc;
+				struct xgpu_vulkan_image *baked_img;
+
+				memset(&idesc, 0, sizeof(idesc));
+				idesc.type = XGPU_VULKAN_IMAGE_2D;
+				idesc.format = XGPU_VULKAN_FORMAT_RGBA16F;
+				idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+				idesc.width = bw;
+				idesc.height = bh;
+				idesc.depth_or_layers = 1;
+				idesc.levels = mips;
+				baked_img = xgpu_vulkan_image_create(&idesc);
+				if (baked_img)
+				{
+					struct xgpu_vulkan_pipeline_description bpipe;
+					struct xgpu_vulkan_draw bdraw;
+					struct xgpu_vulkan_dynamic_state bdyn;
+					struct xgpu_spirv_uniforms *bu;
+
+					memset(&bpipe, 0, sizeof(bpipe));
+					bpipe.vertex_shader = sky.planet_bake_vertex;
+					bpipe.pixel_shader = sky.planet_bake_fragment;
+					bpipe.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+					bpipe.color_mask = 15;
+					bpipe.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+					bpipe.samples = 1;
+					memset(&bdraw, 0, sizeof(bdraw));
+					bdraw.pipeline = xgpu_vulkan_pipeline(&bpipe);
+					bu = bdraw.pipeline ? (struct xgpu_spirv_uniforms *)xgpu_vulkan_upload(
+						UNIFORMS_RANGE, 256, &bdraw.uniforms) : NULL;
+					if (bu)
+					{
+						memset(bu, 0, UNIFORMS_RANGE);
+						bu->texture_scale[0][0] = 1.0f / (float)bw;
+						bu->texture_scale[0][1] = 1.0f / (float)bh;
+						bu->material[0] = (float)raw_code;
+						bu->material[1] = params[0];
+						bu->material[2] = params[1];
+						bu->material[3] = params[2];
+						bu->material[4] = params[3];
+						bu->material[5] = params[4];
+						bu->material[6] = params[5];
+						bu->material[7] = params[6];
+						bdraw.constants = bdraw.uniforms;
+						bdraw.textures[0] = stream.textures[0];
+						bdraw.textures[1] = stream.textures[0];
+						memset(&bdyn, 0, sizeof(bdyn));
+						bdyn.viewport[2] = bdyn.scissor[2] = (int32_t)bw;
+						bdyn.viewport[3] = bdyn.scissor[3] = (int32_t)bh;
+						bdyn.depth_range[1] = 1.0f;
+						bdraw.dynamic = &bdyn;
+						bdraw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
+						bdraw.count = 3;
+						bdraw.kind[0] = 0xfa;
+						bdraw.kind[1] = 'P';
+						xgpu_vulkan_set_target_views(baked_img, NULL, 0, 1);
+						xgpu_vulkan_draw(&bdraw);
+						xgpu_vulkan_image_make_levels(baked_img, 1);
+						stream.bound_mode = 0;
+						targets_bind();
+						if (sky.planet_cache[slot].baked)
+							xgpu_vulkan_image_destroy(sky.planet_cache[slot].baked);
+						sky.planet_cache[slot].code_key = code_key;
+						sky.planet_cache[slot].src_image = stream.textures[0].image;
+						memcpy(sky.planet_cache[slot].params, params, sizeof(params));
+						sky.planet_cache[slot].baked = baked_img;
+						sky.planet_cache[slot].used_frame = sky.frame;
+						sky_planet_baked = baked_img;
+						if (!sky.planet_sampler)
+						{
+							struct xgpu_vulkan_sampler_description sdesc;
+							memset(&sdesc, 0, sizeof(sdesc));
+							sdesc.minify = sdesc.magnify = XGPU_VULKAN_FILTER_LINEAR;
+							sdesc.mip = XGPU_VULKAN_MIP_LINEAR;
+							sdesc.address[0] = sdesc.address[1] = sdesc.address[2] = XGPU_VULKAN_ADDRESS_WRAP;
+							sdesc.anisotropy = 8;
+							sky.planet_sampler = xgpu_vulkan_sampler(&sdesc);
+						}
+					}
+					else
+					{
+						xgpu_vulkan_image_destroy(baked_img);
+					}
+				}
+			}
+		}
+	}
 	/* (display.temporal_aa: a window's objects, into the motion too; those
 	that write it with their variant's shaders, the rest through it.
 	Sky planets draw in render_sky before motion.objects with depth_write = 0,
@@ -4328,7 +4505,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	else if (decal.blood_drawing)
 		entry->pixel_shader = decal.blood_fragment;
 	else if (sky_planet)
-		entry->pixel_shader = sky.planet_fragment;
+		entry->pixel_shader = sky_planet_baked ? sky.planet_sample_fragment : sky.planet_fragment;
 	pipeline.vertex_shader = entry->vertex_shader;
 	pipeline.pixel_shader = entry->pixel_shader;
 	pipeline.primitive_class = primitive_class(input->primitive);
@@ -4662,6 +4839,13 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	if (attempt == 3)
 		return 1;
 	memcpy(draw.textures, stream.textures, sizeof(draw.textures));
+	if (sky_planet && sky_planet_baked)
+	{
+		draw.textures[0].image = sky_planet_baked;
+		draw.textures[0].kind = XGPU_VULKAN_IMAGE_2D;
+		if (sky.planet_sampler)
+			draw.textures[0].sampler = sky.planet_sampler;
+	}
 	/* (a structure's material draw: its bump map at the normal map's
 	binding, by its base map's sampler) */
 	/* (HALO_LT_MATERIAL_CHECK's classic S: the lightmap pass's lightmap, its
@@ -7510,7 +7694,7 @@ static void sky_capture(const struct draw_input *input)
 			pt_sky_gen = gen;
 			pt_sky_frame = sky.frame;
 		}
-		else if (sky.frame != pt_sky_frame && (sky.frame & 31u) != 0u)
+		else if (sky.frame != pt_sky_frame && (sky.frame & 127u) != 0u)
 			return;
 	}
 	if (stream.samples > 1 || stream.views > 1 || color->multisampled || depth->multisampled)
@@ -10042,6 +10226,8 @@ static int material_draw(const struct draw_input *input)
 		material.check_definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.check_definitions));
 		material.fragment = xgpu_vulkan_lt_kernel("material_draw.frag");
 		material.fragment_model = xgpu_vulkan_lt_kernel("material_draw_model.frag");
+		material.fragment_opaque = xgpu_vulkan_lt_kernel("material_draw_opaque.frag");
+		material.fragment_model_opaque = xgpu_vulkan_lt_kernel("material_draw_model_opaque.frag");
 		material.fragment_check = xgpu_vulkan_lt_kernel("material_draw_check.frag");
 		material.fragment_model_check = xgpu_vulkan_lt_kernel("material_draw_model_check.frag");
 		material.check_made = material.check > 0;
@@ -10105,8 +10291,26 @@ static int material_draw(const struct draw_input *input)
 		material.check_definitions[id].pixel_program.per_pixel_lighting = 0;
 		material.check_definitions[id].key.pixel.texture_modes &= ~XGPU_TEXTURE_MODES_RT_REFLECTION;
 	}
-	material.fragment_drawn = material.check > 0 ? (model ? material.fragment_model_check : material.fragment_check) :
-		model ? material.fragment_model : material.fragment;
+	material.flags = material_flags(definition, model);
+	if (material.replaces && xgpu_vulkan_pt_on())
+		material.flags = (float)((unsigned)material.flags | MATERIAL_FLAG_PT);
+	if (!material_fog_needed())
+		material.flags = (float)((unsigned)material.flags | MATERIAL_FLAG_NO_FOG);
+	{
+		int alpha_tested;
+
+		if (model)
+			alpha_tested = ((((unsigned)material.flags) >> MATERIAL_ALPHA_SHIFT) & 15u) != 0u;
+		else
+		{
+			uint32_t midx = stream.uniforms.material[0] >= 0.5f ? (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u : UINT32_MAX;
+			alpha_tested = midx == UINT32_MAX || xgpu_vulkan_rt_material_alpha_tested(midx);
+		}
+		material.fragment_drawn = material.check > 0 ? (model ? material.fragment_model_check : material.fragment_check) :
+			(!alpha_tested && (model ? material.fragment_model_opaque : material.fragment_opaque)) ?
+				(model ? material.fragment_model_opaque : material.fragment_opaque) :
+				(model ? material.fragment_model : material.fragment);
+	}
 	if (!stream.preparing)
 		material_bind(1);
 	if (!material.logged && !stream.preparing)
@@ -10115,11 +10319,6 @@ static int material_draw(const struct draw_input *input)
 		host_logf(HOST_LOG_WARN, "vulkan: material pass: its first draw (material %u)",
 			(unsigned)(stream.uniforms.material[0] + 0.5f) - 1u);
 	}
-	material.flags = material_flags(definition, model);
-	if (material.replaces && xgpu_vulkan_pt_on())
-		material.flags = (float)((unsigned)material.flags | MATERIAL_FLAG_PT);
-	if (!material_fog_needed())
-		material.flags = (float)((unsigned)material.flags | MATERIAL_FLAG_NO_FOG);
 	material.is_model = model;
 	material.relief[0] = material.relief[1] = material.relief[2] = 0.0f;
 	if (model && stream.uniforms.material[0] >= 0.5f)

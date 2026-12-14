@@ -10,6 +10,9 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
+#ifdef OPAQUE
+layout(early_fragment_tests) in;
+#endif
 
 #define HIT_TEXTURES 512u
 #define MATERIAL_NO_HITS
@@ -427,10 +430,12 @@ void main()
     bool environment_on_model = index != 0u &&
         (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & (15u | EVAL_ENVIRONMENT_ON_MODEL)) ==
         (EVAL_CLASS_MODEL | EVAL_ENVIRONMENT_ON_MODEL);
+#ifndef OPAQUE
     float base_alpha = environment_on_model ? texture(stage2, projected(t2) * draw.texture_scale[2].xy).a :
         texture(stage0, uv).a;
     if (alpha_function != 0u && !alpha_passes(alpha_function, base_alpha, draw.alpha_reference))
         discard;
+#endif
     // (its inputs and guides as its twin's: an occluder's none, the first-person weapon's)
     bool has_orm = (flags & MATERIAL_FLAG_ORM_MAP) != 0u;
     bool has_normal = (flags & MATERIAL_FLAG_NORMAL_MAP) != 0u;
@@ -566,18 +571,13 @@ void main()
         }
         else if (relief_bump > 0.0 && fade > 0.001 && valid_jacobian)
         {
+            // 3-tap finite difference reusing h_hit (4 fetches instead of 16-fetch 8-tap Sobel)
             vec2 st = max(1.0 / max(vec2(textureSize(stage0, 0)), vec2(1.0)), 0.5 * (abs(dux0) + abs(duy0)));
             vec2 st2 = st * uv2_ratio;
-            float h_tl = relief_height(uv0_s + vec2(-st.x,  st.y), uv2_s + vec2(-st2.x,  st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_t  = relief_height(uv0_s + vec2( 0.0,   st.y), uv2_s + vec2( 0.0,   st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_tr = relief_height(uv0_s + vec2( st.x,  st.y), uv2_s + vec2( st2.x,  st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_l  = relief_height(uv0_s + vec2(-st.x,  0.0 ), uv2_s + vec2(-st2.x,  0.0 ), dux0, duy0, dux2, duy2, has_orm);
-            float h_r  = relief_height(uv0_s + vec2( st.x,  0.0 ), uv2_s + vec2( st2.x,  0.0 ), dux0, duy0, dux2, duy2, has_orm);
-            float h_bl = relief_height(uv0_s + vec2(-st.x, -st.y), uv2_s + vec2(-st2.x, -st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_b  = relief_height(uv0_s + vec2( 0.0,  -st.y), uv2_s + vec2( 0.0,  -st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float h_br = relief_height(uv0_s + vec2( st.x, -st.y), uv2_s + vec2( st2.x, -st2.y), dux0, duy0, dux2, duy2, has_orm);
-            float gx = (h_tr + 2.0 * h_r + h_br) - (h_tl + 2.0 * h_l + h_bl);
-            float gy = (h_tl + 2.0 * h_t + h_tr) - (h_bl + 2.0 * h_b + h_br);
+            float h_r = relief_height(uv0_s + vec2(st.x, 0.0), uv2_s + vec2(st2.x, 0.0), dux0, duy0, dux2, duy2, has_orm);
+            float h_t = relief_height(uv0_s + vec2(0.0, st.y), uv2_s + vec2(0.0, st2.y), dux0, duy0, dux2, duy2, has_orm);
+            float gx = (h_r - h_hit) * 4.0;
+            float gy = (h_t - h_hit) * 4.0;
 
             // Subtle close-range micro-bump from the detail map (stage1)
             float micro_fade = fade * (1.0 - smoothstep(4.0, 10.0, dist));
@@ -851,10 +851,12 @@ void main()
     {
         bump_texel = texture(bump_map, c.st[COORD_BUMP]);
         vec3 bump = 2.0 * bump_texel.rgb - vec3(1.0);
+#ifndef OPAQUE
         // (the lightmap pass's alpha test, as its twin's: the bump map's alpha, its final combiner's G, greater
         // than its reference 0x7F: rasterizer_xbox_environment.c)
         if ((table.words[at + 1u] & EVAL_ALPHA_TESTED) != 0u && !alpha_passes(5u, bump_texel.a, 127.0))
             discard;
+#endif
         // (a filtered mean of length 0 has no direction: by symmetry the surface's own)
         vec3 mean = world_tangent * bump.x + world_binormal * bump.y + env_surface * bump.z;
         env_shaded = dot(mean, mean) > 0.0 ? normalize(mean) : env_surface;

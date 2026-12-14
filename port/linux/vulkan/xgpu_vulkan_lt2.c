@@ -4540,7 +4540,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (pt.regir_on && pt.unified_di_on && use_lamp_bvh && !use_secondary &&
 		xgpu_vulkan_lt2_bake_lamp_count() > 64u)
 	{
-		const uint32_t regir_bytes = (16u + 4096u * 32u * 2u) * 4u;
+		const uint32_t regir_bytes = (16u + 4096u * 32u) * 4u;
 
 		if (!pt.regir)
 			pt.regir = xgpu_vulkan_lt2_buffer(regir_bytes);

@@ -85,56 +85,72 @@ vec3 wf_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_gla
     vec3 sum = vec3(0.0);
     if (pass.scene_at.w == 0u)
         return sum;
-    rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_PATH_MASK_GLOW, origin, 0.0, d, t_max))
+    // Defer glass wf_transmission() until AFTER rayQueryEXT q goes out of scope so two
+    // rayQueryEXT handles are NEVER live simultaneously (halves trace.comp VGPR bloat on RADV/Ada).
+    vec3 pend_em0 = vec3(0.0), pend_em1 = vec3(0.0);
+    float pend_t0 = 0.0, pend_t1 = 0.0;
+    uint pend_n = 0u;
     {
-        float ct = rayQueryGetIntersectionTEXT(q, false);
-        int geom = rayQueryGetIntersectionGeometryIndexEXT(q, false);
-        uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
-        uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
-        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
-        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, false);
-        mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
-
-        uint mesh = sbt & (HIT_MESHES - 1u);
-        uint record = mesh << 2, attributes = table.words[record + 1u];
-        if (attributes == 0u)
-            continue;
-        uint primitive = prim + (geom == 1 ? table.words[record + 3u] : 0u);
-        uint corners = table.words[record] + primitive * 3u;
-        uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
-        uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
-        uint draw = wf_glow_draw(instance, material);
-        if (draw == 0u)
-            continue;
-
-        uint triangles = (attributes - table.words[record]) / 3u;
-        uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
-        uint skinned = hit_skinned_at(instance);
-        vec2 uv[3];
-        vec3 p[3];
-        for (int corner = 0; corner < 3; corner++)
+        rayQueryEXT q;
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_PATH_MASK_GLOW, origin, 0.0, d, t_max))
         {
-            uint index = table.words[corners + uint(corner)];
-            uint first = attributes + index * 6u;
-            uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-            p[corner] = to_world * vec4(hit_skinned_position(skinned, positions, index), 1.0);
-        }
-        vec3 e1 = p[1] - p[0], e2 = p[2] - p[0];
-        if (dot(cross(e1, e2), d) >= 0.0)
-            continue;
-        vec3 w = vec3(1.0 - bary.x - bary.y, bary);
-        vec2 st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
-        vec2 dx, dy;
-        wf_cone_footprint(d, cone.x + cone.y * ct, e1, e2, uv, dx, dy);
-        vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material) * 1.35;
-        if (any(greaterThan(emission, vec3(0.0))))
-        {
-            if (nearest_glass <= ct)
-                emission *= wf_transmission(origin, d, ct, cone);
-            sum += emission;
+            float ct = rayQueryGetIntersectionTEXT(q, false);
+            int geom = rayQueryGetIntersectionGeometryIndexEXT(q, false);
+            uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+            uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+            uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, false);
+            mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+
+            uint mesh = sbt & (HIT_MESHES - 1u);
+            uint record = mesh << 2, attributes = table.words[record + 1u];
+            if (attributes == 0u)
+                continue;
+            uint primitive = prim + (geom == 1 ? table.words[record + 3u] : 0u);
+            uint corners = table.words[record] + primitive * 3u;
+            uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
+            uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
+            uint draw = wf_glow_draw(instance, material);
+            if (draw == 0u)
+                continue;
+
+            uint triangles = (attributes - table.words[record]) / 3u;
+            uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+            uint skinned = hit_skinned_at(instance);
+            vec2 uv[3];
+            vec3 p[3];
+            for (int corner = 0; corner < 3; corner++)
+            {
+                uint index = table.words[corners + uint(corner)];
+                uint first = attributes + index * 6u;
+                uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+                p[corner] = to_world * vec4(hit_skinned_position(skinned, positions, index), 1.0);
+            }
+            vec3 e1 = p[1] - p[0], e2 = p[2] - p[0];
+            if (dot(cross(e1, e2), d) >= 0.0)
+                continue;
+            vec3 w = vec3(1.0 - bary.x - bary.y, bary);
+            vec2 st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
+            vec2 dx, dy;
+            wf_cone_footprint(d, cone.x + cone.y * ct, e1, e2, uv, dx, dy);
+            vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material) * 1.35;
+            if (any(greaterThan(emission, vec3(0.0))))
+            {
+                if (nearest_glass <= ct)
+                {
+                    if (pend_n == 0u) { pend_em0 = emission; pend_t0 = ct; pend_n = 1u; }
+                    else if (pend_n == 1u) { pend_em1 = emission; pend_t1 = ct; pend_n = 2u; }
+                    else sum += emission;
+                }
+                else
+                    sum += emission;
+            }
         }
     }
+    if (pend_n >= 1u)
+        sum += pend_em0 * wf_transmission(origin, d, pend_t0, cone);
+    if (pend_n >= 2u)
+        sum += pend_em1 * wf_transmission(origin, d, pend_t1, cone);
     return sum;
 }
 

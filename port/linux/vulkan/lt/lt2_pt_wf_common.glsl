@@ -567,7 +567,9 @@ struct PtVertex
 
 vec3 pt_fresnel(PtVertex v, float cosine)
 {
-    return v.f0 + (v.f90 - v.f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+    float t = 1.0 - clamp(cosine, 0.0, 1.0);
+    float t2 = t * t;
+    return v.f0 + (v.f90 - v.f0) * (t2 * t2 * t);
 }
 
 vec3 pt_visible_normal(vec3 v, vec3 n, float alpha, vec2 u)
@@ -614,7 +616,9 @@ vec3 pt_diffuse_share(PtVertex v, vec3 l)
     float h_len2 = dot(h_sum, h_sum);
     vec3 h = h_len2 > 1.0e-12 ? h_sum * inversesqrt(h_len2) : v.n;
     float vh = clamp(dot(v.v, h), 0.0, 1.0);
-    vec3 f = v.f0 + (f90_eff - v.f0) * pow(1.0 - vh, 5.0);
+    float omvh = 1.0 - vh;
+    float omvh2 = omvh * omvh;
+    vec3 f = v.f0 + (f90_eff - v.f0) * (omvh2 * omvh2 * omvh);
     // Allow polished metallic conductors (e.g. MJOLNIR mirror gold visor) to drop diffuse share
     // near zero so reflections stay crisp optical metal instead of 18%-matte washed out.
     float f0_peak = max(v.f0.r, max(v.f0.g, v.f0.b));
@@ -2275,6 +2279,27 @@ uint wf_lamp_bvh_draw_cell(vec3 c, float cell_r, float u, out float pdf)
     return LT2_BAKE_NO_LAMP;
 }
 
+uint wf_pack_e6m10(float v)
+{
+    if (!(v > 0.0) || isnan(v) || isinf(v))
+        return 0u;
+    uint bits = floatBitsToUint(v);
+    int e = int((bits >> 23u) & 0xFFu) - 96;
+    if (e <= 0)
+        return 0u;
+    if (e >= 63)
+        return 0xFFFFu;
+    return (uint(e) << 10u) | ((bits >> 13u) & 0x3FFu);
+}
+
+float wf_unpack_e6m10(uint p)
+{
+    uint c = p & 0xFFFFu;
+    if (c == 0u)
+        return 0.0;
+    return uintBitsToFloat((((c >> 10u) + 96u) << 23u) | ((c & 0x3FFu) << 13u));
+}
+
 bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint cell_base)
 {
     cell_base = 0u;
@@ -2297,7 +2322,7 @@ bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint ce
         vec3 fj = clamp((p_safe + j - c0_origin) * (1.0 / WF_REGIR_C0_CELL), vec3(0.0), vec3(15.999, 15.999, 7.999));
         uvec3 c = uvec3(fj);
         uint cid = c.x | (c.y << 4u) | (c.z << 8u);
-        cell_base = WF_REGIR_HEADER + cid * (WF_REGIR_SLOTS * 2u);
+        cell_base = WF_REGIR_HEADER + cid * WF_REGIR_SLOTS;
         return true;
     }
     vec3 c1_origin = uintBitsToFloat(uvec3(
@@ -2314,7 +2339,7 @@ bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint ce
         vec3 fj = clamp((p_safe + j - c1_origin) * (1.0 / WF_REGIR_C1_CELL), vec3(0.0), vec3(15.999, 15.999, 7.999));
         uvec3 c = uvec3(fj);
         uint cid = WF_REGIR_CELLS_PER_CASCADE + (c.x | (c.y << 4u) | (c.z << 8u));
-        cell_base = WF_REGIR_HEADER + cid * (WF_REGIR_SLOTS * 2u);
+        cell_base = WF_REGIR_HEADER + cid * WF_REGIR_SLOTS;
         return true;
     }
     return false;
@@ -3661,9 +3686,10 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         if (use_regir_bounce)
         {
             uint rslot = (regir_start + uint(m) * regir_stride) & (WF_REGIR_SLOTS - 1u);
-            uint rat = regir_base + rslot * 2u;
-            k = lt2_buffers[WF_BUF_REGIR].words[rat + 0u];
-            listed = uintBitsToFloat(lt2_buffers[WF_BUF_REGIR].words[rat + 1u]);
+            uint rword = lt2_buffers[WF_BUF_REGIR].words[regir_base + rslot];
+            uint rk = rword & 0xFFFFu;
+            k = rk == 0xFFFFu ? LT2_BAKE_NO_LAMP : rk;
+            listed = wf_unpack_e6m10(rword >> 16u);
         }
         else if (use_bvh)
         {

@@ -32,6 +32,7 @@ layout(set = 0, binding = 1, std140) uniform Draw
 layout(set = 1, binding = 0) uniform sampler2D stage0;
 layout(set = 1, binding = 1) uniform sampler2D stage1;
 
+#ifndef SKY_PLANET_BAKE
 layout(location = 0) in vec4 d0;
 layout(location = 1) in vec4 d1;
 layout(location = 2) in vec4 t0;
@@ -39,6 +40,7 @@ layout(location = 3) in vec4 t1;
 layout(location = 4) in vec4 t2;
 layout(location = 5) in vec4 t3;
 layout(location = 6) in float fog_in;
+#endif
 
 layout(location = 0) out vec4 frag_color;
 
@@ -767,6 +769,36 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
     return max(col, vec3(0.0));
 }
 
+#ifdef SKY_PLANET_SAMPLE
+void main()
+{
+    uint code = uint(draw.material.x + 0.5);
+    bool has_stage1 = (code & 32u) != 0u;
+    bool linear_out = (code & 64u) != 0u;
+    uint alpha_fn = (code >> 7u) & 15u;
+
+    vec2 sc0 = (abs(draw.texture_scale[0].x) > 1.0e-6 && abs(draw.texture_scale[0].y) > 1.0e-6) ?
+        draw.texture_scale[0].xy : vec2(1.0);
+    vec2 uv0 = projected(t0) * sc0;
+    vec4 baked = texture(stage0, uv0);
+    vec3 col = baked.rgb;
+    float alpha = baked.a;
+
+    if (has_stage1)
+    {
+        vec2 sc1 = (abs(draw.texture_scale[1].x) > 1.0e-6 && abs(draw.texture_scale[1].y) > 1.0e-6) ?
+            draw.texture_scale[1].xy : vec2(1.0);
+        alpha *= texture(stage1, projected(t1) * sc1).a;
+    }
+    if (alpha_fn != 0u && !alpha_passes(alpha_fn, alpha, draw.alpha_reference))
+        discard;
+    if (linear_out)
+        col = pow(max(col, vec3(1.0e-7)), vec3(2.2)) * step(vec3(1.0e-7), col);
+    else
+        col = clamp(col, 0.0, 1.0);
+    frag_color = vec4(col, clamp(alpha, 0.0, 1.0));
+}
+#else
 void main()
 {
     uint code = uint(draw.material.x + 0.5);
@@ -778,6 +810,12 @@ void main()
     uint aspect_q = (code >> 15u) & 127u;
     float disc_aspect_vu = (aspect_q != 0u) ? (0.375 + float(aspect_q - 1u) * (1.0 / 64.0)) : 1.0;
 
+#ifdef SKY_PLANET_BAKE
+    vec2 inv_bake = draw.texture_scale[0].xy;
+    vec2 uv0 = gl_FragCoord.xy * inv_bake;
+    vec2 duv_dx = vec2(inv_bake.x, 0.0);
+    vec2 duv_dy = vec2(0.0, inv_bake.y);
+#else
     vec2 sc0 = (abs(draw.texture_scale[0].x) > 1.0e-6 && abs(draw.texture_scale[0].y) > 1.0e-6) ?
         draw.texture_scale[0].xy : vec2(1.0);
     vec2 uv0 = projected(t0) * sc0;
@@ -785,6 +823,7 @@ void main()
     // Screen-space UV Jacobian (computed unconditionally on smooth unwrapped uv0)
     vec2 duv_dx = dFdx(uv0);
     vec2 duv_dy = dFdy(uv0);
+#endif
 
     vec3 col;
     float alpha;
@@ -861,6 +900,9 @@ void main()
             col = eval_rocky_moon(N, sun_dir, band_or_seed, z, r, is_disc, is_space, orig_smooth, alpha);
     }
 
+#ifdef SKY_PLANET_BAKE
+    frag_color = vec4(clamp(col, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
+#else
     // Apply optional stage1 alpha mask (do NOT multiply by d0: Halo sky shaders leave d0 = 0!)
     if (has_stage1)
     {
@@ -879,4 +921,6 @@ void main()
         col = clamp(col, 0.0, 1.0);
 
     frag_color = vec4(col, clamp(alpha, 0.0, 1.0));
+#endif
 }
+#endif
