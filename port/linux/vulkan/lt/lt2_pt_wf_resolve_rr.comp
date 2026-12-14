@@ -38,6 +38,7 @@ shared uvec4 s_surf[64];
 shared uvec4 s_res_pos[64];
 shared uvec2 s_res_rad[64];
 shared vec4 s_gi_upsample[16];
+shared uint s_spec_upsample[16];
 shared uint s_sg_flags[4];
 
 uvec4 wf_temporal_pos(uvec4 pos, bool glossy, bool carried)
@@ -300,22 +301,26 @@ void main()
     bool tile_has_spec = restir_spec && ((tile_flags & 1u) != 0u);
     bool tile_has_gi = restir_gi && ((tile_flags & 2u) != 0u);
 
-    // Wave 32: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI — only 16 of 64 threads per
-    // 8x8 tile (even-even pixels, plus full-res 1P weapons) run ReSTIR GI temporal/spatial/vis.
-    // The other 48 threads skip GI history, reprojection (when matte), and GI rayQueryEXT, and
-    // bilaterally upsample the 4 surrounding even-even LDS anchors in 0-cycle shared memory.
+    // Wave 32/33: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI + Broad-Roughness
+    // Specular (roughness >= 0.35, non-1P, non-RR) — only 16 of 64 threads per 8x8 tile
+    // (even-even pixels, plus full-res 1P weapons and sharp specular < 0.35) run ReSTIR
+    // temporal/spatial/vis. The other 48 threads skip history, reprojection, and rayQueryEXT,
+    // and bilaterally upsample the 4 surrounding even-even LDS anchors in 0-cycle shared memory.
     bool gi_half_mode = playable && pass.size.w == 0;
     bool gi_is_anchor = !gi_half_mode || first_person || wf_gi_half_anchor(pixel);
+    bool spec_half_enabled = playable && pass.size.w == 0 && (own.seed.w & WF_FLAG_RR) == 0u;
+    bool spec_half_mode = spec_half_enabled && !first_person && spec_eligible && v.roughness >= 0.35;
+    bool spec_is_anchor = !spec_half_mode || wf_gi_half_anchor(pixel);
 
     // Cache temporal reprojection across Glossy and GI so dual-eligible pixels only reproject once,
-    // and non-anchor matte pixels skip previous_pixel() + 16 B/px WF_IMG_DI_SURF_PREV completely.
+    // and non-anchor matte/rough-spec pixels skip previous_pixel() + 16 B/px WF_IMG_DI_SURF_PREV completely.
     vec3 dcam_rr = pass.camera[0].xyz - pass.previous[0].xyz;
     bool cam_still_rr = dot(dcam_rr, dcam_rr) < 1.0e-6;
     bool cached_prev_ok = false;
     bool cached_prev_valid = false;
     ivec2 cached_prev_px = ivec2(0);
     uvec4 cached_prev_surf = uvec4(0u);
-    if (present && (spec_eligible || (gi_eligible && gi_is_anchor)) &&
+    if (present && ((spec_eligible && spec_is_anchor) || (gi_eligible && gi_is_anchor)) &&
         ((own.seed.w & (WF_FLAG_GI_HISTORY | WF_FLAG_SPEC_HISTORY)) != 0u) && pass.size.w == 0)
     {
         cached_prev_ok = true;
@@ -328,6 +333,8 @@ void main()
     vec3 vis_origin = present ? wf_primary_origin(v.p, v.face, v.owner) : vec3(0.0);
     bool spec_need_vis = false;
     bool spec_has_pend = false;
+    bool spec_ran = false;
+    vec3 spec_indirect_final = vec3(0.0);
     vec3 spec_ray_dir = vec3(0.0);
     float spec_t_max = 0.0;
     f16vec3 spec_rad_pend = f16vec3(0.0);
@@ -354,7 +361,7 @@ void main()
         uint c_M = 0u;
         uint local_packed = 0u;
 
-        if (present && spec_eligible)
+        if (present && spec_eligible && spec_is_anchor)
         {
             vec4 s_init_pos = vec4(0.0);
             vec3 s_init_ns_f = v.n;
@@ -410,6 +417,12 @@ void main()
                 ivec2 s_prev = cached_prev_px;
                 bool have_s_prev = cached_prev_valid;
                 uvec4 prev_surf = cached_prev_surf;
+                if (have_s_prev && spec_half_mode && !wf_gi_half_anchor(s_prev))
+                {
+                    ivec2 rel_sp = s_prev - pass.rectangle.xy;
+                    s_prev = pass.rectangle.xy + (rel_sp & ~1);
+                    prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, s_prev);
+                }
                 if (have_s_prev && !wf_glossy_history(interleaved, s_M0, s_prev))
                 {
                     const ivec2 offs[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
@@ -624,7 +637,7 @@ void main()
         s_res_rad[lid] = spec_rad_packed;
         barrier();
 
-        if (present && spec_eligible)
+        if (present && spec_eligible && spec_is_anchor)
         {
             if (!(c_p_hat > 0.0))
                 c_W = 0.0;
@@ -645,14 +658,17 @@ void main()
                 {
                     // Off-checkerboard disoccluded pixel: deterministically pull from the immediate
                     // on-checkerboard LDS neighbor (guaranteed inside 8x8 tile and opposite parity).
-                    nxy = ivec2(local_xy.x ^ 1, local_xy.y);
+                    int step = spec_half_mode ? 2 : 1;
+                    nxy = ivec2(local_xy.x ^ step, local_xy.y);
                 }
                 else
                 {
                     int dx = int(h & 7u) - 3;
                     int dy = int((h >> 3u) & 7u) - 3;
-                    if (dx == 0 && dy == 0) dx = 1;
+                    if (dx == 0 && dy == 0) dx = spec_half_mode ? 2 : 1;
                     nxy = clamp(local_xy + ivec2(dx, dy), ivec2(0), ivec2(7));
+                    if (spec_half_mode)
+                        nxy = nxy & ~1;
                 }
                 if (!all(equal(nxy, local_xy)))
                 {
@@ -794,10 +810,12 @@ void main()
 #endif
                 if (playable && wf_luminance(spec_rad) > 12.0)
                     spec_rad = wf_gi_clamp_radiance(spec_rad, 12.0);
-                specular += spec_rad;
-                if (any(isnan(specular)) || any(isinf(specular)))
-                    specular = vec3(0.0);
-                specular = max(specular, vec3(0.0));
+                if (any(isnan(spec_rad)) || any(isinf(spec_rad)))
+                    spec_rad = vec3(0.0);
+                spec_rad = max(spec_rad, vec3(0.0));
+                spec_indirect_final = spec_rad;
+                spec_ran = true;
+                specular = max(specular + spec_rad, vec3(0.0));
             }
         }
     }
@@ -1173,14 +1191,16 @@ void main()
 #endif
         if (playable && wf_luminance(spec_rad) > 12.0)
             spec_rad = wf_gi_clamp_radiance(spec_rad, 12.0);
-        specular += spec_rad;
-        if (any(isnan(specular)) || any(isinf(specular)))
-            specular = vec3(0.0);
-        specular = max(specular, vec3(0.0));
+        if (any(isnan(spec_rad)) || any(isinf(spec_rad)))
+            spec_rad = vec3(0.0);
+        spec_rad = max(spec_rad, vec3(0.0));
+        spec_indirect_final = spec_rad;
+        spec_ran = true;
+        specular = max(specular + spec_rad, vec3(0.0));
     }
-    // Wave 32: Publish the 16 even-even half-res GI anchors into 0-cycle LDS shared memory
-    // and bilaterally upsample onto the 48 non-anchor pixels with full-res normals, albedo,
-    // diffuse_share, and rough_spec_fold.
+    // Wave 32/33: Publish the 16 even-even half-res GI + Broad-Roughness Specular anchors into
+    // 0-cycle LDS shared memory (sharing ONE barrier) and bilaterally upsample onto non-anchor
+    // pixels while preserving 100% full-res direct lighting, sharp specular (< 0.35), and 1P.
     vec3 gi_raw_final = vec3(0.0);
     vec3 gi_irrad_final = vec3(0.0);
     bool apply_gi = false;
@@ -1190,7 +1210,8 @@ void main()
         gi_irrad_final = gi_vis_ok ? vec3(gi_irrad_pend) : vec3(0.0);
         apply_gi = true;
     }
-    if (tile_has_gi && gi_half_mode)
+    bool need_half_upsample = (tile_has_gi && gi_half_mode) || (tile_has_spec && spec_half_enabled);
+    if (need_half_upsample)
     {
         if (((local_xy.x | local_xy.y) & 1) == 0)
         {
@@ -1198,9 +1219,14 @@ void main()
             s_gi_upsample[aid] = (present && gi_eligible && gi_ran)
                 ? vec4(gi_raw_final, depth0)
                 : vec4(0.0, 0.0, 0.0, -1.0);
+            s_spec_upsample[aid] = (present && spec_eligible && spec_ran)
+                ? wf_pack_rgb9e5(spec_indirect_final)
+                : 0xFFFFFFFFu;
         }
         barrier();
-        if (present && gi_eligible && !gi_is_anchor)
+        bool need_gi_up = present && gi_eligible && !gi_is_anchor;
+        bool need_spec_up = present && spec_eligible && !spec_is_anchor;
+        if (need_gi_up || need_spec_up)
         {
             int ax0 = local_xy.x & ~1;
             int ax1 = min(ax0 + 2, 6);
@@ -1208,10 +1234,10 @@ void main()
             int ay1 = min(ay0 + 2, 6);
             vec2 wx = (local_xy.x & 1) != 0 ? ((local_xy.x == 7) ? vec2(1.0, 0.0) : vec2(0.5, 0.5)) : vec2(1.0, 0.0);
             vec2 wy = (local_xy.y & 1) != 0 ? ((local_xy.y == 7) ? vec2(1.0, 0.0) : vec2(0.5, 0.5)) : vec2(1.0, 0.0);
-            vec3 sum_gi = vec3(0.0);
-            float w_sum = 0.0;
-            vec3 fb_gi = vec3(0.0);
-            float fb_err = 1.0e30;
+            vec3 sum_gi = vec3(0.0), fb_gi = vec3(0.0);
+            float w_sum_gi = 0.0, fb_err_gi = 1.0e30;
+            vec3 sum_sp = vec3(0.0), fb_sp = vec3(0.0);
+            float w_sum_sp = 0.0, fb_err_sp = 1.0e30;
             float inv_d_sigma = 1.0 / max(0.03 * depth0, 0.015);
             for (int ty = 0; ty < 2; ++ty)
             {
@@ -1226,33 +1252,76 @@ void main()
                         continue;
                     int ax = (tx == 0) ? ax0 : ax1;
                     uint aid = uint((ay >> 1) * 4 + (ax >> 1));
-                    vec4 up = s_gi_upsample[aid];
-                    if (up.w < 0.0)
-                        continue;
                     uvec4 sa = s_surf[uint(ay * 8 + ax)];
-                    float dd = abs(up.w - depth0);
+                    float da = uintBitsToFloat(sa.y);
+                    if (!(da > 0.0))
+                        continue;
+                    float dd = abs(da - depth0);
                     vec3 fa = lt2_unfold(unpackSnorm2x16(sa.x));
                     float nd = max(dot(v.face, fa), 0.0);
                     float err = dd * inv_d_sigma + (1.0 - nd) * 4.0 + (sa.z == v.owner ? 0.0 : 2.0);
-                    if (err < fb_err)
-                    {
-                        fb_err = err;
-                        fb_gi = up.rgb;
-                    }
-                    if (dd <= 0.12 * max(depth0, 0.001) && nd > 0.5)
+                    bool geom_ok = (dd <= 0.12 * max(depth0, 0.001) && nd > 0.5);
+                    float w_geom = 0.0;
+                    if (geom_ok)
                     {
                         float wn = nd * nd;
                         wn = wn * wn;
                         float wo = (sa.z == v.owner) ? 1.0 : 0.02;
-                        float w = (w_x * w_y) * exp(-dd * inv_d_sigma) * wn * wn * wo;
-                        sum_gi += up.rgb * w;
-                        w_sum += w;
+                        w_geom = (w_x * w_y) * exp(-dd * inv_d_sigma) * wn * wn * wo;
+                    }
+                    if (need_gi_up)
+                    {
+                        vec4 up = s_gi_upsample[aid];
+                        if (up.w >= 0.0)
+                        {
+                            if (err < fb_err_gi)
+                            {
+                                fb_err_gi = err;
+                                fb_gi = up.rgb;
+                            }
+                            if (geom_ok)
+                            {
+                                sum_gi += up.rgb * w_geom;
+                                w_sum_gi += w_geom;
+                            }
+                        }
+                    }
+                    if (need_spec_up)
+                    {
+                        uint sp_pk = s_spec_upsample[aid];
+                        if (sp_pk != 0xFFFFFFFFu)
+                        {
+                            float dr = abs(wf_surf_roughness(sa) - v.roughness);
+                            bool same_mat = ((sa.w ^ surf0.w) & 0x7Fu) == 0u;
+                            float err_s = err + dr * 8.0 + (same_mat ? 0.0 : 1.5);
+                            vec3 sp_val = wf_unpack_rgb9e5(sp_pk);
+                            if (err_s < fb_err_sp)
+                            {
+                                fb_err_sp = err_s;
+                                fb_sp = sp_val;
+                            }
+                            if (geom_ok && dr <= 0.22)
+                            {
+                                float wr = exp(-dr * 8.0) * (same_mat ? 1.0 : 0.25);
+                                float ws = w_geom * wr;
+                                sum_sp += sp_val * ws;
+                                w_sum_sp += ws;
+                            }
+                        }
                     }
                 }
             }
-            gi_raw_final = (w_sum > 1.0e-6) ? (sum_gi / w_sum) : (fb_err < 1.0e20 ? fb_gi : vec3(0.0));
-            gi_irrad_final = gi_raw_final * pt_diffuse_share(v, v.n);
-            apply_gi = true;
+            if (need_gi_up)
+            {
+                gi_raw_final = (w_sum_gi > 1.0e-6) ? (sum_gi / w_sum_gi) : (fb_err_gi < 1.0e20 ? fb_gi : vec3(0.0));
+                gi_irrad_final = gi_raw_final * pt_diffuse_share(v, v.n);
+                apply_gi = true;
+            }
+            if (need_spec_up)
+            {
+                vec3 sp_up = (w_sum_sp > 1.0e-6) ? (sum_sp / w_sum_sp) : (fb_err_sp < 1.0e20 ? fb_sp : vec3(0.0));
+                specular = max(specular + sp_up, vec3(0.0));
+            }
         }
     }
     if (apply_gi)

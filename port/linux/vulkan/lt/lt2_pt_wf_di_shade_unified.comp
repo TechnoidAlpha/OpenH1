@@ -1098,12 +1098,16 @@ void main()
                     (first_person ? WF_RAY_FLAG_FIRST_PERSON : 0u);
                 bool had_glossy = false;
                 bool had_diffuse = false;
-                // Wave 32: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI on world ReSTIR-GI
-                // surfaces (keeps 1P weapons, pure mirrors, foliage, reference mode, and DLSS-RR
-                // untouched, and preserves 2x1 checkerboard glossy specular bounces).
+                // Wave 32/33: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI + Broad-Roughness
+                // Specular (roughness >= 0.35, non-1P, non-RR) on even-even anchor pixels.
+                // Sharp specular (roughness < 0.35), pure mirrors, foliage, 1P weapons, and DLSS-RR
+                // stay 100% full-resolution.
                 bool gi_half_mode = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
                     gi_eligible && !first_person && !pure_mirror && !v.foliage;
                 bool my_gi_anchor = !gi_half_mode || wf_gi_half_anchor(pixel);
+                bool spec_half_mode = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
+                    (own.seed.w & WF_FLAG_RR) == 0u && !first_person && spec_eligible && v.roughness >= 0.35;
+                bool my_spec_anchor = !spec_half_mode || wf_gi_half_anchor(pixel);
                 bool checker_skip;
                 if (gi_half_mode)
                 {
@@ -1111,7 +1115,8 @@ void main()
                     if (my_gi_anchor)
                         checker_skip = false;
                     else
-                        checker_skip = matte_only || (samples == 1u && !wf_bounce_checker_on(pixel));
+                        checker_skip = matte_only || !my_spec_anchor ||
+                            (samples == 1u && !wf_bounce_checker_on(pixel));
                 }
                 else
                 {
@@ -1119,7 +1124,8 @@ void main()
                     bool checker_eligible = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
                         samples == 1u && !first_person && !pure_mirror &&
                         ((!restir_gi && !restir_spec) || gi_eligible || spec_eligible);
-                    checker_skip = checker_eligible && !wf_bounce_checker_on(pixel);
+                    checker_skip = (!my_spec_anchor && !gi_eligible) ||
+                        (checker_eligible && !wf_bounce_checker_on(pixel));
                 }
 
                 for (uint i = 0u; !checker_skip && i < samples; ++i)
@@ -1128,6 +1134,8 @@ void main()
                     float chance = base_chance;
                     bool glossy = wf_draw_glossy(pixel, i, samples, primary_paths, gi_eligible, spec_eligible, chance, rh);
                     if (!glossy && !my_gi_anchor)
+                        continue;
+                    if (glossy && !my_spec_anchor)
                         continue;
                     if (!glossy && gi_eligible && had_diffuse)
                         continue;
@@ -1244,7 +1252,7 @@ void main()
                 // glossy pixels (50%) skip the 16B clear completely.
                 if (restir_gi && my_gi_anchor && (!gi_eligible || had_diffuse))
                     imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel, uvec4(0u));
-                if (spec_eligible && had_glossy && !zero_spec_draw)
+                if (spec_eligible && my_spec_anchor && had_glossy && !zero_spec_draw)
                     imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel, uvec4(0u));
             }
             else if (restir_gi && (first_person || wf_gi_half_anchor(pixel)))
