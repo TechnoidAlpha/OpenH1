@@ -580,7 +580,8 @@ void main()
         }
     }
 
-    uint tile_flags = wg_or1((count > 8 ? 1u : 0u) | (px_has_spec ? 2u : 0u) | (px_need_border ? 4u : 0u));
+    uint tile_flags = wg_or1(((SPEC_WF_CHECKER ? (count > 4) : (count > 8)) ? 1u : 0u) |
+        (px_has_spec ? 2u : 0u) | (px_need_border ? 4u : 0u));
     bool tile_wide = (tile_flags & 1u) != 0u;
     bool tile_has_spec = (tile_flags & 2u) != 0u;
     bool tile_no_border = SPEC_WF_HALF_UP && (tile_flags & 4u) == 0u;
@@ -687,6 +688,17 @@ void main()
             ivec2(-2,0), ivec2(2,0), ivec2(0,-2), ivec2(0,2),
             ivec2(-2,-1), ivec2(2,-1), ivec2(-2,1), ivec2(2,1),
             ivec2(-1,-2), ivec2(1,-2), ivec2(-1,2), ivec2(1,2));
+        // Wave 46B: Parity-pure active-neighbor tables for 2x1 checkerboard DI so every tap
+        // hits a directly shaded active pixel with zero skipped iterations and full specular
+        // firefly rejection (idx < gloss_count always evaluates all 4..12 active neighbors).
+        const ivec2 checker_act_nbrs[12] = ivec2[12](
+            ivec2(-1,-1), ivec2(1,-1), ivec2(-1,1), ivec2(1,1),
+            ivec2(-2,0), ivec2(2,0), ivec2(0,-2), ivec2(0,2),
+            ivec2(-2,-2), ivec2(2,-2), ivec2(-2,2), ivec2(2,2));
+        const ivec2 checker_off_nbrs[12] = ivec2[12](
+            ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1),
+            ivec2(-2,-1), ivec2(2,-1), ivec2(-2,1), ivec2(2,1),
+            ivec2(-1,-2), ivec2(1,-2), ivec2(-1,2), ivec2(1,2));
         // Precompute exact linear world-ray scalars outside the 8..20 tap loop,
         // eliminating 8..20 lt2_pixel_ray() (camera_offset + normalize) calls per pixel.
         float f_dot_r0 = 0.0, f_dot_dx = 0.0, f_dot_dy = 0.0;
@@ -712,15 +724,15 @@ void main()
         }
         uint self_bump_pk = surf.w >> 16u;
         int loop_count = world ? count : max(min(count, 8), gloss_count);
-        bool shift_diag = SPEC_WF_CHECKER && px_active && loop_count == 4;
+        if (SPEC_WF_CHECKER)
+            loop_count = min(loop_count, 12);
         for (int idx = 0; idx < loop_count; ++idx)
         {
-            int i = shift_diag ? (idx + 4) : idx;
-            ivec2 dxy = neighbors[i];
+            ivec2 dxy = SPEC_WF_CHECKER
+                ? (px_active ? checker_act_nbrs[idx] : checker_off_nbrs[idx])
+                : neighbors[idx];
             ivec2 q = p + dxy;
             if (!inside(q, pass.rectangle))
-                continue;
-            if (SPEC_WF_CHECKER && !pt_checker_active(q))
                 continue;
             ivec2 local = q - first;
             if (tile_no_border && (any(lessThan(local, ivec2(0))) || any(greaterThanEqual(local, ivec2(8)))))
@@ -755,7 +767,7 @@ void main()
                 if (tile_normal_pk[ti] != guide.x && dot(normal, lt2_unfold(unpackSnorm2x16(tile_normal_pk[ti]))) < 0.94)
                     continue;
             }
-            float w = i < 4 ? 0.75 : i < 8 ? 0.5 : 0.30;
+            float w = idx < 4 ? 0.75 : idx < 8 ? 0.5 : 0.30;
             // A floor viewed obliquely can span very different ray lengths.
             // Compare a BSP neighbor against the receiver's geometric plane.
             bool diffuse_neighbor;
@@ -772,7 +784,7 @@ void main()
                 }
             }
             else
-                diffuse_neighbor = (i < 8);
+                diffuse_neighbor = (idx < 8);
             if (diffuse_neighbor)
             {
                 vec4 td = vec4(tile_diffuse[ti]);
@@ -786,7 +798,7 @@ void main()
                 diffuse_square += w * y * y;
                 weight_square += w * w;
             }
-            if (i >= gloss_count || !same_depth)
+            if (idx >= gloss_count || !same_depth)
                 continue;
             vec4 s = vec4(tile_specular[ti]);
             if (SPEC_WF_SURF)
@@ -816,7 +828,7 @@ void main()
             gloss_taps += w;
             // Reprojection is to the floor or gun, not the reflected light.
             // Use the inner footprint to bound that history at a moving edge.
-            if (i < 8)
+            if (idx < 8)
             {
                 low_s = min(low_s, s.rgb);
                 high_s = max(high_s, s.rgb);
