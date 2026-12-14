@@ -119,7 +119,7 @@ static struct
 	VkDeviceContext device;
 	uint64_t version;
 	char version_name[64];
-	int matrix_conversions, has_matrix, integrated, lite, logged;
+	int matrix_conversions, has_dot, integrated, lite, logged;
 	PFN_vkCmdCopyImage copy_image;
 	PFN_vkCmdBlitImage blit_image;
 	PFN_vkCmdPipelineBarrier barrier;
@@ -344,14 +344,14 @@ static int fsr4_version_choose(void)
 }
 
 void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhysicalDevice physical,
-	int matrix_conversions, int has_matrix, int integrated)
+	int matrix_conversions, int has_dot, int integrated)
 {
 	memset(&fsr4.device, 0, sizeof(fsr4.device));
 	fsr4.device.vkDevice = device->device;
 	fsr4.device.vkPhysicalDevice = physical;
 	fsr4.device.vkDeviceProcAddr = device->get_device_proc_addr;
 	fsr4.matrix_conversions = matrix_conversions;
-	fsr4.has_matrix = has_matrix != 0;
+	fsr4.has_dot = has_dot != 0;
 	fsr4.integrated = integrated != 0;
 	fsr4.lite = 0;
 	fsr4.copy_image = (PFN_vkCmdCopyImage)device->get_device_proc_addr(device->device, "vkCmdCopyImage");
@@ -378,8 +378,10 @@ static int fsr4_begin(void)
 	/* (the folder found as the device was made: else not wanted) */
 	if (!fsr4.folder[0] || !fsr4_load())
 		return 0;
-	/* Query on the real GPU first so non-WMMA integrated GPUs (e.g. Steam Deck /
-	Van Gogh RDNA 2) cleanly fall back to FSR 3.1.6 and are never spoofed as RDNA 3.5. */
+	/* Query on the real GPU first so unsupported pre-RDNA 2 GPUs cleanly fall back
+	to FSR 3.1.6; AMD's SDK DLL natively accepts Steam Deck / Van Gogh (0x90),
+	Strix Point/Halo (0x96), RDNA 2 (0x8F) and RDNA 3/4. FSR4L-i8 uses DP4A
+	(shaderIntegerDotProduct + shaderFloat16) and zero cooperative matrix ops. */
 	if (!fsr4_version_choose())
 	{
 		fsr4_give_up("is not offered for this GPU");
@@ -391,9 +393,9 @@ static int fsr4_begin(void)
 	if (model_env && !strcmp(model_env, "full"))
 		want_lite = 0;
 	else if (model_env && !strcmp(model_env, "lite"))
-		want_lite = fsr4.has_matrix;
+		want_lite = fsr4.has_dot;
 	else
-		want_lite = fsr4.integrated && fsr4.has_matrix;
+		want_lite = fsr4.integrated && fsr4.has_dot;
 	if (fsr4.set_model)
 	{
 		if (fsr4.set_model(want_lite ? "lite" : NULL) == 0)

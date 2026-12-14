@@ -54,8 +54,12 @@ UpdateProvider driverProvider() {
     return driverProviders[threadModel] ? driverProviders[threadModel] : driverProviders[!threadModel];
 }
 
+std::atomic<bool> integratedGpu{false};
+
 __attribute__((ms_abi)) void msProperties2(VkPhysicalDevice device, VkPhysicalDeviceProperties2* properties) {
     r_vkGetPhysicalDeviceProperties2(device, properties);
+    if (properties && properties->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+        integratedGpu.store(true, std::memory_order_relaxed);
     // (for the driver DLL's FSR 4 and for the SDK DLL's own, which asks the same questions when there is no driver DLL)
     identifyDriverAdapter(device, r_vkGetPhysicalDeviceProperties2, properties, !driverProvider());
 }
@@ -94,15 +98,29 @@ bool wave64() {
     static const bool on = [] { const char* e = std::getenv("FFXVK_WAVE64"); return !e || e[0] != '0'; }();
     return on;
 }
+bool wave64Quad() {
+    static const bool on = [] { const char* e = std::getenv("FFXVK_WAVE64_QUAD"); return !e || e[0] != '0'; }();
+    return on;
+}
 
-// a compute shader that can run as wave64: no subgroup operations, a workgroup size that is a multiple of 64
+// a compute shader that can run as wave64: no wave-size-dependent subgroup operations (4-lane GroupNonUniformQuad
+// ops like OpGroupNonUniformQuadSwap are invariant across wave32/wave64 when no subgroup builtins are used), and a
+// workgroup size that is a multiple of 64
 bool wave64Safe(const uint32_t* w, size_t n) {
     uint32_t total = 0;
+    const bool allowQuad = wave64Quad();
     for (size_t i = 5; i < n;) {
         const uint32_t op = w[i] & 0xffff, count = w[i] >> 16;
         if (!count || i + count > n) return false;
-        if (op == 17 && w[i + 1] >= 61 && w[i + 1] <= 69) return false;   // Capability GroupNonUniform*
+        if (op == 17 && w[i + 1] >= 61 && w[i + 1] <= 69) {
+            if (!(allowQuad && w[i + 1] == 68)) return false;   // Capability GroupNonUniform* (68 = Quad only)
+        }
         if (op == 17 && (w[i + 1] == 4423 || w[i + 1] == 5568 || w[i + 1] == 5569)) return false;   // SubgroupBallotKHR, Intel shuffles
+        // OpDecorate(71) / OpMemberDecorate(72) BuiltIn(11): reject subgroup builtins (36..44)
+        if (op == 71 && count >= 4 && w[i + 2] == 11 && w[i + 3] >= 36 && w[i + 3] <= 44) return false;
+        if (op == 72 && count >= 5 && w[i + 3] == 11 && w[i + 4] >= 36 && w[i + 4] <= 44) return false;
+        // Any OpGroupNonUniform* instruction other than QuadBroadcast(365) / QuadSwap(366)
+        if (op >= 333 && op <= 368 && op != 365 && op != 366) return false;
         if (op == 16 && count >= 6 && w[i + 2] == 17) total = w[i + 3] * w[i + 4] * w[i + 5];   // ExecutionMode LocalSize
         if (op == 331) return false;   // ExecutionModeId (LocalSizeId: not known here)
         i += count;
@@ -146,17 +164,21 @@ __attribute__((ms_abi)) VkResult msAllocateMemory(VkDevice device, const VkMemor
         }
     }
     // host-visible allocations in system memory: the device-local, host-visible type with the same flags where that heap
-    // is large (Resizable BAR), as AMD's Windows driver would give them
+    // is large (Resizable BAR, >= 4 GB on discrete GPUs; or >= 1 GB and >= 4x allocationSize on UMA APUs such as
+    // Steam Deck with default 1 GB BIOS carveout), as AMD's Windows driver would give them
     if (hostVram() && info) {
         VkPhysicalDeviceMemoryProperties m;
         { std::lock_guard<std::mutex> lock(tuneMutex); m = memoryTypes; }
         const uint32_t t = info->memoryTypeIndex;
+        const bool isUma = integratedGpu.load(std::memory_order_relaxed);
         if (t < m.memoryTypeCount) {
             const VkMemoryPropertyFlags f = m.memoryTypes[t].propertyFlags;
             if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
                 for (uint32_t i = 0; i < m.memoryTypeCount; ++i) {
                     const auto& heap = m.memoryHeaps[m.memoryTypes[i].heapIndex];
-                    if (m.memoryTypes[i].propertyFlags == (f | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && heap.size >= (4ull << 30)) {
+                    const bool heapOk = (heap.size >= (4ull << 30)) ||
+                        (isUma && heap.size >= (1ull << 30) && info->allocationSize <= heap.size / 4);
+                    if (m.memoryTypes[i].propertyFlags == (f | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && heapOk) {
                         VkMemoryAllocateInfo vram = *info;
                         vram.memoryTypeIndex = i;
                         if (verbose()) std::fprintf(stderr, "ffx-vk-linux: %llu bytes: memory type %u (system) -> %u (VRAM)\n", (unsigned long long)info->allocationSize, t, i);

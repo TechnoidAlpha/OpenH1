@@ -26,12 +26,13 @@ then asked for (device_make): else none of it changes the device */
 int xgpu_vulkan_fsr4_wanted(uint32_t vendor);
 /* (the device made) what of FSR 4's wants it was made with: the
 cooperative matrices' conversions (VK_EXT_cooperative_matrix_maintenance_1,
-which the bridge's shaders are told of), whether the device has hardware
-cooperative matrices (WMMA: RDNA 3/3.5/4, not Steam Deck / Van Gogh RDNA 2),
-and whether it is an integrated GPU (auto-selects FSR 4 Lite on WMMA iGPUs
-such as Radeon 8060S unless overridden by HALO_FSR4_MODEL / FFXVK_FSR4_MODEL) */
+which the bridge's shaders are told of), whether the device has integer dot
+products + FP16 (DP4A: RDNA 2/3/3.5/4, including Steam Deck / Van Gogh —
+FSR4L-i8 uses DP4A and zero cooperative matrix ops), and whether it is an
+integrated GPU (auto-selects FSR 4 Lite on AMD iGPUs such as Radeon 8060S and
+Steam Deck / Van Gogh unless overridden by HALO_FSR4_MODEL / FFXVK_FSR4_MODEL) */
 void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhysicalDevice physical,
-	int matrix_conversions, int has_matrix, int integrated);
+	int matrix_conversions, int has_dot, int integrated);
 /* whether AMD's DLLs and this GPU actually offer FSR 4 (checked once, instant
 0 when not wanted or no DLLs were found) */
 int xgpu_vulkan_fsr4_available(void);
