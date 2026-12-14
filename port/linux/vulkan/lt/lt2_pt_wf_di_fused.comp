@@ -253,7 +253,7 @@ void main()
             surf0 = wf_surf_pack(words, guide, v);
             guide_w = guide.w;
             imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf0);
-            if ((surf0.w & WF_SURF_FLAG_HAS_MAT) != 0u)
+            if ((surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u)
                 imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
             v.roughness = wf_surf_roughness(surf0);
             present = true;
@@ -315,7 +315,7 @@ void main()
             previous_pixel(pixel, v.p, v.owner, guide_w, prev))
         {
             prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
-            float depth = uintBitsToFloat(surf0.y);
+            float depth = uintBitsToFloat(surf0.z);
             float expected = lt2_first_person(v.owner) ? depth : length(v.p - pass.previous[0].xyz);
             if (wf_di_surf_match(surf0, prev_surf, expected, v.roughness))
             {
@@ -327,11 +327,11 @@ void main()
                 if (!has_prev)
                     prev_res = uvec2(WF_DI_PACK_NONE, 0u);
 
-                if (WF_GI_REFRESH != 0 && v.owner == 0u && prev_surf.z == 0u &&
+                if (WF_GI_REFRESH != 0 && v.owner == 0u && prev_surf.w == 0u &&
                     (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI)) ==
                     (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI) &&
                     ((own.seed.w & WF_FLAG_PLAYABLE) == 0u || wf_gi_half_anchor(pixel)) &&
-                    abs(uintBitsToFloat(prev_surf.y) - expected) <= 0.005 * expected)
+                    abs(uintBitsToFloat(prev_surf.z) - expected) <= 0.005 * expected)
                 {
                     const uint b4[4] = uint[4](0u, 3u, 1u, 2u);
                     ivec2 gi_rel = (pixel - pass.rectangle.xy) >> (((own.seed.w & WF_FLAG_PLAYABLE) != 0u) ? 1 : 0);
@@ -351,7 +351,7 @@ void main()
         uint tile_phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
         bool fresh_skip = false;
         if (has_prev && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
-            v.owner == 0u && prev_surf.z == 0u && prev_M_hint >= 12u &&
+            v.owner == 0u && prev_surf.w == 0u && prev_M_hint >= 12u &&
             (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
             wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC &&
             abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
@@ -575,7 +575,7 @@ void main()
                 {
                     init_verified_clear = has_prev && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
                         (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
-                        v.owner == 0u && prev_surf.z == 0u &&
+                        v.owner == 0u && prev_surf.w == 0u &&
                         chosen_cls == wf_di_rg32_cls(prev_res) && chosen_payload == wf_di_rg32_idx(prev_res) &&
                         ((tile_phase & 3u) != 0u);
                 }
@@ -609,14 +609,14 @@ void main()
                     else
                     {
                         PtVertex vp = v;
-                        float prev_depth = uintBitsToFloat(prev_surf.y);
-                        vp.p = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.z) * prev_depth;
+                        float prev_depth = uintBitsToFloat(prev_surf.z);
+                        vp.p = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.w) * prev_depth;
                         vp.v = normalize(pass.previous[0].xyz - vp.p);
                         vec3 pface = lt2_unfold(unpackSnorm2x16(prev_surf.x));
                         float pfv = dot(pface, vp.v);
                         if (pfv < 0.0)
                             pface = wf_surf_two_sided(prev_surf) ? -pface : normalize(pface + vp.v * (0.02 - pfv));
-                        vec3 pn = wf_unpack_bump16(prev_surf.w >> 16u);
+                        vec3 pn = wf_unpack_bump16(prev_surf.y >> 16u);
                         float pnv = dot(pn, vp.v);
                         if (pnv <= 0.0)
                             pn = normalize(pn + vp.v * (0.02 - pnv));
@@ -677,7 +677,7 @@ void main()
                 if (picked_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
                 {
                     bool prev_verified = (prev_res.y & WF_DI_PACK_VERIFIED) != 0u;
-                    bool static_bsp = (v.owner == 0u) && (prev_surf.z == 0u) && prev_verified &&
+                    bool static_bsp = (v.owner == 0u) && (prev_surf.w == 0u) && prev_verified &&
                         ((own.seed.w & WF_FLAG_PLAYABLE) != 0u);
                     bool will_spatial = (M_curr < 4u) || (v.roughness < 0.30 && M_curr < 8u);
                     verified_clear = static_bsp && !will_spatial && ((tile_phase & 3u) != 0u);
@@ -757,7 +757,7 @@ void main()
                 bool di_want_spatial = (M0 < 4u) || (v.roughness < 0.30 && M0 < 8u) || !valid0;
                 if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial && (!valid0 || target0 > 0.0))
                 {
-                    float depth0 = uintBitsToFloat(surf0.y);
+                    float depth0 = uintBitsToFloat(surf0.z);
                     uint rbits = wf_next(h);
                     int dx = int(rbits & 7u) - 3;
                     int dy = int((rbits >> 3u) & 7u) - 3;
@@ -770,10 +770,10 @@ void main()
                         uint qid = uint(nxy.y * 8 + nxy.x);
                         uvec4 sn = s_di_surf[qid];
                         float rough_n = wf_surf_roughness(sn);
-                        if (sn.y != 0u && wf_di_surf_match(surf0, sn, depth0, v.roughness) &&
+                        if (sn.z != 0u && wf_di_surf_match(surf0, sn, depth0, v.roughness) &&
                             !(v.roughness < 0.35 && abs(rough_n - v.roughness) > 0.20))
                         {
-                            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
+                            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.w) * uintBitsToFloat(sn.z);
                             if (abs(dot(pq - v.p, v.face)) <= max(0.025, 0.006 * depth0))
                             {
                                 uvec2 rn = s_di_res[qid];
@@ -793,7 +793,7 @@ void main()
                                         float fv_n = dot(face_n, view_n);
                                         if (fv_n < 0.0)
                                             face_n = wf_surf_two_sided(sn) ? -face_n : normalize(face_n + view_n * (0.02 - fv_n));
-                                        vec3 n_n = wf_unpack_bump16(sn.w >> 16u);
+                                        vec3 n_n = wf_unpack_bump16(sn.y >> 16u);
                                         float nv_n = dot(n_n, view_n);
                                         if (nv_n <= 0.0) n_n = normalize(n_n + view_n * (0.02 - nv_n));
                                         if (dot(n_n, face_n) <= 0.0) n_n = face_n;

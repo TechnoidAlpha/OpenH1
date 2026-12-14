@@ -721,7 +721,13 @@ void xgpu_vulkan_lt2_air_async_wait(void);
 void xgpu_vulkan_lt2_air_async_cancel(void);
 void xgpu_vulkan_lt2_lights_air_mark_used(void);
 void xgpu_vulkan_lt2_upscaler_seen(void);
-void xgpu_vulkan_lt2_air_async_cancel(void);
+/* Wave 64 (Direct PT-Native G-Buffer): whether prepass should emit channel-aligned
+ * DI_SURF + PT_MAT directly into Wavefront PT's own images, dropping specular_albedo
+ * and Stage 1A G-buffer repacking. */
+int xgpu_vulkan_lt2_pt_native_gbuffer(void);
+int xgpu_vulkan_lt2_pt_native_targets(uint32_t width, uint32_t height,
+	struct xgpu_vulkan_image **out_surf, struct xgpu_vulkan_image **out_mat);
+uint32_t xgpu_vulkan_lt2_pt_native_flags(void);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);

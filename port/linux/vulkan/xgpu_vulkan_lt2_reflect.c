@@ -1113,7 +1113,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 			return NULL;
 		memset(own, 0, sizeof(own));
 		memcpy(own, rectangle, 4 * sizeof(own[0]));
-		own[4] = reflect.kept_pt_mode;
+		own[4] = reflect.kept_pt_mode | (xgpu_vulkan_lt2_pt_native_gbuffer() ? 0x100 : 0);
 		memcpy(&own[5], &reflect.kept_jitter_ndc[0], sizeof(float));
 		memcpy(&own[6], &reflect.kept_jitter_ndc[1], sizeof(float));
 		own[7] = (int32_t)block;

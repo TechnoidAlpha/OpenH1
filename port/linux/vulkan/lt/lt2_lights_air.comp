@@ -85,7 +85,7 @@ vec3 air_jitter_point(vec3 j, vec3 eye, vec3 axis, vec2 screen, float slice, flo
     ivec2 pixel = clamp(ivec2(low + (at + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
     float seen = uintBitsToFloat(words.z);
-    if ((words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w) && length_ray * z > seen)
+    if (words.z != 0u && !lt2_first_person(words.w) && length_ray * z > seen)
         return eye + ray / length_ray * max(seen - (0.05 + 0.002 * seen), 0.0);
     return eye + ray * z;
 }
@@ -473,7 +473,7 @@ void main()
         vec2 at_screen = screen + vec2(clamp_offs[k]) / vec2(AIR_WIDTH, AIR_HEIGHT);
         ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
         uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
-        bool present = (words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w);
+        bool present = words.z != 0u && !lt2_first_person(words.w);
         if (k == 0)
             center_present = present;
         if (!present)

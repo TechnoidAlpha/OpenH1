@@ -798,6 +798,7 @@ enum
 	XGPU_VULKAN_CLEAR_COLOR = 16, XGPU_VULKAN_CLEAR_DEPTH = 32, XGPU_VULKAN_CLEAR_STENCIL = 64,
 	XGPU_VULKAN_CLEAR_ALONE = 128,
 	XGPU_VULKAN_CLEAR_EXTRAS = 256,
+	XGPU_VULKAN_CLEAR_SKIP_LAST_EXTRA = 512,
 	XGPU_VULKAN_CLEAR_CHANNELS = 15,
 };
 
@@ -977,6 +978,10 @@ lighting's, and the 16x1 RGBA32F reader metadata (lt2_read_meta, binding 24);
 the bounced light's stand-in where none: xgpu_vulkan_lt2_read_set) */
 #define XGPU_VULKAN_BINDING_LT2_READ 16
 #define XGPU_VULKAN_LT2_READS 9
+/* PT model cubemap blur/tint table (2 * 512 uints = 4 KB, written by lt2_reflect_cube_mean.comp)
+ * bound in XGPU_VULKAN_SET_OCCLUSION for direct PT-native model G-buffer emission in material_draw_model_pt.frag */
+#define XGPU_VULKAN_BINDING_PT_CUBES 25
+void xgpu_vulkan_pt_cubes_set(struct xgpu_vulkan_buffer *buffer);
 /* the bounced light the occlusion's sets name from now on (NULL: the
 stand-in), and whether they name this one */
 void xgpu_vulkan_rt_bounce_set(struct xgpu_vulkan_image *image);

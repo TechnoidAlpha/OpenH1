@@ -597,6 +597,30 @@ int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *b
 	return p > 0.0f || b > 0.0f || a > 0.0f;
 }
 
+uint32_t xgpu_vulkan_lt2_material_pt_info(uint32_t material, float *out_roughness, float *out_reflectance)
+{
+	const uint32_t *words;
+	uint32_t set;
+	float r = -1.0f, refl = -1.0f;
+
+	if (material < MATERIALS_MOST)
+	{
+		words = &materials.words[material * MATERIALS_WORDS];
+		set = words[0];
+		if (set & (1u << 0))
+			memcpy(&r, &words[1 + 0], sizeof(r));
+		if (set & (1u << 4))
+			memcpy(&refl, &words[1 + 4], sizeof(refl));
+	}
+	else
+		set = 0u;
+	if (out_roughness)
+		*out_roughness = r;
+	if (out_reflectance)
+		*out_reflectance = refl;
+	return set;
+}
+
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_relief_buffer(void)
 {
 	if (!materials.relief_buffer)

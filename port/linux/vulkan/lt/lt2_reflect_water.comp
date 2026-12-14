@@ -118,7 +118,7 @@ void water_depth_metrics(ivec2 px, ivec2 layer_size, ivec2 inputs_size, vec3 p_p
             vec2 dpx = (vec2(tap) + 0.5) - inputs_f;
             vec2 b2 = clamp(vec2(1.0) - abs(dpx), vec2(0.0), vec2(1.0));
             float bw = max(b2.x * b2.y, 1.0e-3);
-            if ((w.y & LT2_INPUT_PRESENT) == 0u)
+            if (w.z == 0u)
             {
                 open_w += bw;
                 continue;

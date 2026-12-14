@@ -338,7 +338,7 @@ float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
         return 1.0;
     ivec2 g_px = clamp(pixel, ivec2(0), full_sz - 1);
     uvec4 cw = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px);
-    if ((cw.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(cw.w))
+    if (cw.z == 0u || lt2_first_person(cw.w))
         return 1.0;
     float c_d = uintBitsToFloat(cw.z);
     if (!(c_d > 0.0))

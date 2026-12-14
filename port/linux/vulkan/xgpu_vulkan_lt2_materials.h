@@ -42,5 +42,8 @@ is added to *ao so lt/material_draw.frag can trigger the matte-rubber / satin-me
 split even when parallax = 0.0 (real 3D wheel geometry). */
 #define XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS 2.0f
 int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *bump, float *ao);
+/* PT-native G-buffer per-draw curated material overrides (roughness, reflectance, specular_tint word):
+ * returns the raw mat_set bitmask word (0 when no curated entry exists for this material). */
+uint32_t xgpu_vulkan_lt2_material_pt_info(uint32_t material, float *out_roughness, float *out_reflectance);
 
 #endif

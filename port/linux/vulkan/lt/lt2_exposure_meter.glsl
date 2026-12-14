@@ -64,7 +64,7 @@ void main()
         // it, lt/compose.frag's INPUT_PRESENT; info.w 3. Exclude first-person weapon/arms (owner 65535 in w & 0xFFFFu)
         // so melee swings and dark weapons crossing the center do not pump world exposure or shift the additive HUD.)
         uvec4 input_w = texelFetch(surfaces, at, 0);
-        bool world_surface = (input_w.y & 0x400u) != 0u && (input_w.w & 0xFFFFu) != 65535u;
+        bool world_surface = input_w.z != 0u && (input_w.w & 0xFFFFu) != 65535u;
         vec4 surface = vec4(0.0, 0.0, 0.0, world_surface ? 1.0 : 0.0);
 #else
         vec4 surface = texelFetch(surfaces, at, 0);

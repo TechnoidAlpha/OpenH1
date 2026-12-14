@@ -1825,6 +1825,8 @@ static struct
 	struct xgpu_vulkan_image *lt_sky;
 	/* lt2's light's readers' images (xgpu_vulkan_lt2_read_set) */
 	struct xgpu_vulkan_image *lt2_read[XGPU_VULKAN_LT2_READS];
+	/* PT model cubemap roughness/tint table (xgpu_vulkan_pt_cubes_set) */
+	struct xgpu_vulkan_buffer *pt_cubes, *pt_cubes_stand_in;
 	uint64_t occlusion_serial, occlusion_world_number;
 	/* the window's display (any thread, atomic: HDR on, its SDR white's
 	and its headroom's bits, and whether they changed since the render
@@ -7454,6 +7456,11 @@ void xgpu_vulkan_buffer_destroy(struct xgpu_vulkan_buffer *buffer)
 
 	if (!buffer)
 		return;
+	if (vk.pt_cubes == buffer)
+	{
+		vk.pt_cubes = NULL;
+		xgpu_vulkan_world_ao_touch();
+	}
 	xgpu_vulkan_lt2_cache_forget();
 	/* (freed once the GPU has passed the submission being recorded: every
 	one that named it is that one or before; a renamed buffer's earlier
@@ -9343,8 +9350,10 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 				info->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 				info->imageView = attachment_view(vk.extras[extra], 0, 1);
 				info->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-				info->loadOp = (clear_parts & XGPU_VULKAN_CLEAR_EXTRAS) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-				if (clear_parts & XGPU_VULKAN_CLEAR_EXTRAS)
+				int skip_this = (clear_parts & XGPU_VULKAN_CLEAR_SKIP_LAST_EXTRA) && extra + 1 == vk.extra_count;
+				info->loadOp = ((clear_parts & XGPU_VULKAN_CLEAR_EXTRAS) && !skip_this) ? VK_ATTACHMENT_LOAD_OP_CLEAR :
+					(skip_this ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);
+				if ((clear_parts & XGPU_VULKAN_CLEAR_EXTRAS) && !skip_this)
 					memcpy(info->clearValue.color.float32, clear_color, sizeof(info->clearValue.color.float32));
 				info->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 				if (!info->imageView)
@@ -9681,6 +9690,8 @@ void xgpu_vulkan_clear(const int32_t (*rectangles)[4], uint32_t count, uint32_t 
 					clear_parts |= XGPU_VULKAN_CLEAR_COLOR;
 					if (parts & XGPU_VULKAN_CLEAR_EXTRAS)
 						clear_parts |= XGPU_VULKAN_CLEAR_EXTRAS;
+					if (parts & XGPU_VULKAN_CLEAR_SKIP_LAST_EXTRA)
+						clear_parts |= XGPU_VULKAN_CLEAR_SKIP_LAST_EXTRA;
 				}
 				if (vk.depth)
 					clear_parts |= parts & (XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL);
@@ -10062,7 +10073,7 @@ static VkDescriptorSet input_set(void)
 block (OCCLUSION_IMAGES: the twelve, then lt2's light's readers' images), and
 where the device has ray queries the scene and its twin, every object
 triangle a candidate (the last two) */
-#define OCCLUSION_IMAGES (12 + XGPU_VULKAN_LT2_READS)
+#define OCCLUSION_IMAGES (13 + XGPU_VULKAN_LT2_READS)
 #define OCCLUSION_BINDINGS (OCCLUSION_IMAGES + 2)
 
 /* display.ambient_occlusion "world"'s set, as a draw that lights by the
@@ -10072,7 +10083,7 @@ static VkDescriptorSet occlusion_set(void)
 {
 	VkDescriptorImageInfo field_image, table_image, scenery_image, objects_image, pixels_image, shadows_image, bounce_image;
 	VkDescriptorImageInfo lt_table_image, lt_grid_image, lt_glass_image, lt_sky_image, lt2_read_images[XGPU_VULKAN_LT2_READS];
-	VkDescriptorBufferInfo block;
+	VkDescriptorBufferInfo block, pt_cubes_info;
 	VkWriteDescriptorSet writes[OCCLUSION_BINDINGS];
 	VkWriteDescriptorSetAccelerationStructureKHR scene_write, candidates_write;
 	VkAccelerationStructureKHR scene = VK_NULL_HANDLE, candidates = VK_NULL_HANDLE;
@@ -10222,6 +10233,17 @@ static VkDescriptorSet occlusion_set(void)
 		writes[12 + index].dstBinding = XGPU_VULKAN_BINDING_LT2_READ + (uint32_t)index;
 		writes[12 + index].pImageInfo = &lt2_read_images[index];
 	}
+	{
+		struct xgpu_vulkan_buffer *cubes = vk.pt_cubes ? vk.pt_cubes : vk.pt_cubes_stand_in;
+
+		memset(&pt_cubes_info, 0, sizeof(pt_cubes_info));
+		pt_cubes_info.buffer = cubes ? cubes->buffer : VK_NULL_HANDLE;
+		pt_cubes_info.offset = 0;
+		pt_cubes_info.range = VK_WHOLE_SIZE;
+		writes[12 + XGPU_VULKAN_LT2_READS].dstBinding = XGPU_VULKAN_BINDING_PT_CUBES;
+		writes[12 + XGPU_VULKAN_LT2_READS].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[12 + XGPU_VULKAN_LT2_READS].pBufferInfo = &pt_cubes_info;
+	}
 	if (scene)
 	{
 		memset(&scene_write, 0, sizeof(scene_write));
@@ -10325,6 +10347,25 @@ int xgpu_vulkan_lt_grid_bound(const struct xgpu_vulkan_image *image)
 	return image && vk.lt_grid == image;
 }
 
+
+void xgpu_vulkan_pt_cubes_set(struct xgpu_vulkan_buffer *buffer)
+{
+	if (vk.pt_cubes == buffer)
+		return;
+	vk.pt_cubes = buffer;
+	xgpu_vulkan_world_ao_touch();
+}
+
+static int pt_cubes_stand_in_make(void)
+{
+	static const uint32_t zeros[2 * 512];
+
+	vk.pt_cubes_stand_in = xgpu_vulkan_buffer_create(sizeof(zeros));
+	if (!vk.pt_cubes_stand_in)
+		return 0;
+	xgpu_vulkan_buffer_write(vk.pt_cubes_stand_in, 0, zeros, (uint32_t)sizeof(zeros), 1);
+	return 1;
+}
 
 static int rt_bounce_stand_in_make(void)
 {
@@ -17524,6 +17565,11 @@ static int layouts_make(void)
 		textures[12 + index] = textures[5];
 		textures[12 + index].binding = XGPU_VULKAN_BINDING_LT2_READ + (uint32_t)index;
 	}
+	textures[12 + XGPU_VULKAN_LT2_READS].binding = XGPU_VULKAN_BINDING_PT_CUBES;
+	textures[12 + XGPU_VULKAN_LT2_READS].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	textures[12 + XGPU_VULKAN_LT2_READS].descriptorCount = 1;
+	textures[12 + XGPU_VULKAN_LT2_READS].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	textures[12 + XGPU_VULKAN_LT2_READS].pImmutableSamplers = NULL;
 	info.flags = 0;
 	info.bindingCount = OCCLUSION_IMAGES;
 	/* (and display.ambient_occlusion "ray_traced"'s scene, where the device
@@ -17789,6 +17835,9 @@ static int stand_ins_make(void)
 		return 0;
 	/* (the light-transport pass's table's none) */
 	if (!lt_table_stand_in_make())
+		return 0;
+	/* (PT model cubemap blur/tint stand-in: 4 KB zeros) */
+	if (!pt_cubes_stand_in_make())
 		return 0;
 	(void)sampler;
 	return 1;

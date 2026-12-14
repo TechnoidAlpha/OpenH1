@@ -47,7 +47,7 @@ void main()
         clamp(ivec2(floor((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px)),
             ivec2(0), inputs_size - 1);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, at);
-    bool present = (words.y & LT2_INPUT_PRESENT) != 0u;
+    bool present = words.z != 0u;
     // (the weapon in hand is in front of every pane)
     if (present && lt2_first_person(words.w))
         return;

@@ -38,6 +38,7 @@
 #define WF_FLAG_CLEAN_GUIDES     1048576u
 #define WF_FLAG_HALF_RES_BUF     2097152u
 #define WF_FLAG_CHECKER_DI       4194304u
+#define WF_FLAG_PT_NATIVE_GBUF   8388608u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
@@ -916,7 +917,7 @@ uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, ui
     uint rough8 = uint(clamp(round(rough * 255.0), 0.0, 255.0));
     uint two_sided = (w_off.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
     uint b16 = packSnorm4x8(vec4(unpackSnorm2x16(g_off.x), 0.0, 0.0)) & 0xFFFFu;
-    return uvec4(w_off.x, w_off.z, 0u, mat_tag | (rough8 << 7u) | two_sided | (b16 << 16u));
+    return uvec4(w_off.x, mat_tag | (rough8 << 7u) | two_sided | (b16 << 16u), w_off.z, 0u);
 }
 
 bool wf_primary_vertex(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide)
@@ -1300,16 +1301,16 @@ float wf_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
 }
 
 // ---------- WF_IMG_DI_SURF packing & validation
-// Surface texel layout (RGBA32_UINT):
+// Surface texel layout (RGBA32_UINT) — channel-aligned with prepass.inputs (.x/.z/.w identical!):
 //   x: words.x (geometric face normal, snorm16x2 octahedral)
-//   y: words.z (linear depth floatBits)
-//   z: words.w (owner)
-//   w: bits  0..4  = 5-bit material key tag ((guide.z ^ (guide.z >> 7)) & 0x1F)
+//   y: bits  0..4  = 5-bit material key tag ((guide.z ^ (guide.z >> 7)) & 0x1F)
 //      bit   5     = WF_SURF_FLAG_HAS_MAT (0x20: owner != 0 || glossy || foliage -> WF_IMG_PT_MAT valid)
 //      bit   6     = ReSTIR Glossy surface eligibility (guarantees matte pixels never match glossy history)
 //      bits  7..14 = 8-bit Toksvig-AA'd + weather roughness (0..255, preserves exact 0.0 mirror)
 //      bit  15     = two_sided ((words.y & LT2_INPUT_CARDS) != 0)
 //      bits 16..31 = wf_pack_bump16(v.n) (8+8 snorm octahedral bump/rippled normal)
+//   z: words.z (linear depth floatBits; 0u = sky/not present)
+//   w: words.w (owner; 0u = BSP, 65535u = first-person weapon)
 #define WF_SURF_FLAG_HAS_MAT 0x20u
 
 uvec4 wf_surf_pack(uvec4 words, uvec4 guide, PtVertex v)
@@ -1323,13 +1324,14 @@ uvec4 wf_surf_pack(uvec4 words, uvec4 guide, PtVertex v)
         (has_mat ? WF_SURF_FLAG_HAS_MAT : 0u) | (spec_el ? 0x40u : 0u);
     uint rough8 = uint(clamp(round(v.roughness * 255.0), 0.0, 255.0));
     uint two_sided = (words.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
-    return uvec4(words.x, words.z, words.w,
-        mat_tag | (rough8 << 7u) | two_sided | (wf_pack_bump16(v.n) << 16u));
+    return uvec4(words.x,
+        mat_tag | (rough8 << 7u) | two_sided | (wf_pack_bump16(v.n) << 16u),
+        words.z, words.w);
 }
 
 float wf_surf_roughness(uvec4 surf)
 {
-    return float((surf.w >> 7u) & 0xFFu) * (1.0 / 255.0);
+    return float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0);
 }
 
 // The surface already stores roughness. In glossy history use that duplicate
@@ -1338,7 +1340,7 @@ float wf_surf_roughness(uvec4 surf)
 // changing the source target by orders of magnitude during pairwise MIS.
 uvec4 wf_spec_pack_pos(vec4 pos, vec3 ns, uint M, uvec4 surf, vec3 n)
 {
-    vec2 base = unpackSnorm4x8(surf.w >> 16u).xy;
+    vec2 base = unpackSnorm4x8(surf.y >> 16u).xy;
     vec2 error = (wf_oct_encode(n) - base) * 127.0;
     uvec2 fine = uvec2(clamp(floor(error * 16.0 + 8.5), 0.0, 15.0));
     uvec4 raw = wf_res_pack_pos(pos, ns, M, 0.0, true);
@@ -1355,7 +1357,7 @@ void wf_spec_unpack_pos(uvec4 raw, out vec4 pos, out vec3 ns, out uint M, out bo
 
 vec3 wf_spec_source_normal(uvec4 surf, uint meta)
 {
-    vec2 base = unpackSnorm4x8(surf.w >> 16u).xy;
+    vec2 base = unpackSnorm4x8(surf.y >> 16u).xy;
     vec2 fine = vec2(uvec2(meta >> 8u, meta >> 12u) & 15u);
     return lt2_unfold(clamp(base + (fine - 8.0) / (16.0 * 127.0), -1.0, 1.0));
 }
@@ -1373,15 +1375,15 @@ bool wf_spec_overlap(PtVertex v, vec3 source_n, vec3 source_v, float source_r)
 
 bool wf_surf_two_sided(uvec4 surf)
 {
-    return (surf.w & 0x8000u) != 0u;
+    return (surf.y & 0x8000u) != 0u;
 }
 
 bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough0)
 {
-    float other_depth = uintBitsToFloat(other.y);
+    float other_depth = uintBitsToFloat(other.z);
     if (!(other_depth > 0.0) || isinf(other_depth) || isnan(other_depth))
         return false;
-    if (curr.z != other.z || (curr.w & 0x7Fu) != (other.w & 0x7Fu))
+    if (curr.w != other.w || (curr.y & 0x7Fu) != (other.y & 0x7Fu))
         return false;
     if (abs(other_depth - expected_depth) > 0.05 * max(expected_depth, 0.001))
         return false;
@@ -1389,8 +1391,8 @@ bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough
     vec3 n1 = lt2_unfold(unpackSnorm2x16(other.x));
     if (!(dot(n0, n1) > 0.9))
         return false;
-    vec3 nb0 = lt2_unfold(unpackSnorm4x8(curr.w >> 16u).xy);
-    vec3 nb1 = lt2_unfold(unpackSnorm4x8(other.w >> 16u).xy);
+    vec3 nb0 = lt2_unfold(unpackSnorm4x8(curr.y >> 16u).xy);
+    vec3 nb1 = lt2_unfold(unpackSnorm4x8(other.y >> 16u).xy);
     // Gate ReSTIR-DI domain matching on geometric face normal + depth, with only a loose
     // hemisphere sanity check on per-texel bump normals so subpixel jitter on bump-mapped
     // Forerunner walls doesn't reset M to 1 every frame (p_hat evaluates the exact bump normal).
@@ -1422,24 +1424,24 @@ uvec4 wf_pt_mat_pack(PtVertex v, uvec4 words, uvec4 guide)
 // on matte static BSP pixels where owner == 0, f0 == f90 == 0, motion == 0, and oct8 normal suffices).
 bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uvec4 words, out uvec4 guide)
 {
-    float depth = uintBitsToFloat(surf.y);
-    if (surf.y == 0u || !(depth > 0.0) || isnan(depth) || isinf(depth))
+    float depth = uintBitsToFloat(surf.z);
+    if (surf.z == 0u || !(depth > 0.0) || isnan(depth) || isinf(depth))
     {
         words = uvec4(0u);
         guide = uvec4(0u);
         return false;
     }
     bool two_sided = wf_surf_two_sided(surf);
-    words = uvec4(surf.x, LT2_INPUT_PRESENT | (two_sided ? LT2_INPUT_CARDS : 0u), surf.y, surf.z);
+    words = uvec4(surf.x, LT2_INPUT_PRESENT | (two_sided ? LT2_INPUT_CARDS : 0u), surf.z, surf.w);
     guide = uvec4(0u);
-    v.owner = surf.z;
+    v.owner = surf.w;
     v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
     v.v = normalize(pass.camera[0].xyz - v.p);
     v.face = lt2_unfold(unpackSnorm2x16(surf.x));
     float fv = dot(v.face, v.v);
     if (fv < 0.0)
         v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
-    v.n = wf_unpack_bump16(surf.w >> 16u);
+    v.n = wf_unpack_bump16(surf.y >> 16u);
     float nv = dot(v.n, v.v);
     if (nv <= 0.0)
         v.n = normalize(v.n + v.v * (0.02 - nv));
@@ -1457,17 +1459,17 @@ bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
 }
 
 // Decode primary camera surface vertex directly from the PT-native G-buffer:
-// Wave 30: sky (surf.y == 0) and matte static BSP ((surf.w & WF_SURF_FLAG_HAS_MAT) == 0)
+// Wave 30: sky (surf.z == 0) and matte static BSP ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0)
 // never touch WF_IMG_PT_MAT (16 B/px read saved on ~75% of pixels across every PT pass).
 bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uvec4 words, out uvec4 guide)
 {
-    if (surf.y == 0u)
+    if (surf.z == 0u)
     {
         words = uvec4(0u);
         guide = uvec4(0u);
         return false;
     }
-    if ((surf.w & WF_SURF_FLAG_HAS_MAT) == 0u)
+    if ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u)
         return wf_primary_vertex_surf_only(pixel, surf, v, words, guide);
     uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
     if ((mat.y & (1u << 31u)) == 0u)
@@ -1477,10 +1479,10 @@ bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
         return false;
     }
     bool two_sided = (mat.z & (1u << 30u)) != 0u;
-    words = uvec4(surf.x, LT2_INPUT_PRESENT | (two_sided ? LT2_INPUT_CARDS : 0u), surf.y, surf.z);
+    words = uvec4(surf.x, LT2_INPUT_PRESENT | (two_sided ? LT2_INPUT_CARDS : 0u), surf.z, surf.w);
     guide = uvec4(mat.x, 0u, 0u, mat.w);
-    v.owner = surf.z;
-    float depth = uintBitsToFloat(surf.y);
+    v.owner = surf.w;
+    float depth = uintBitsToFloat(surf.z);
     v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
     v.v = normalize(pass.camera[0].xyz - v.p);
     v.face = lt2_unfold(unpackSnorm2x16(surf.x));

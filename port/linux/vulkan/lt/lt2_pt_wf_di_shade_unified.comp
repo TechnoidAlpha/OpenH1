@@ -275,7 +275,7 @@ void main()
         }
         else
         {
-            skip_pmap = (surf0.z == 0u && (surf0.w & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
+            skip_pmap = (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
             bool gi_defer_px = false;
             uint di_hist_M = 0u;
             // Phase 1 + 2: Unified DI spatial reuse + visibility + shading + flashlight.
@@ -335,7 +335,7 @@ void main()
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial && (!valid0 || target0 > 0.0))
                     {
                         uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
-                        float depth0 = uintBitsToFloat(surf0.y);
+                        float depth0 = uintBitsToFloat(surf0.z);
                         float angle = wf_random(h) * (2.0 * LT2_BAKE_PI) + (wf_random(h) - 0.5) * 0.7;
                         float radius = 1.5 + 8.5 * sqrt(wf_random(h));
                         ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
@@ -348,7 +348,7 @@ void main()
                             if (wf_di_surf_match(surf0, sn, depth0, v.roughness) &&
                                 !(v.roughness < 0.35 && abs(rough_n - v.roughness) > 0.20))
                             {
-                                vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
+                                vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.w) * uintBitsToFloat(sn.z);
                                 if (abs(dot(pq - v.p, v.face)) <= max(0.025, 0.006 * depth0))
                                 {
                                     uvec2 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, wf_di_coord(q)).xy;
@@ -370,7 +370,7 @@ void main()
                                             float fv_n = dot(face_n, view_n);
                                             if (fv_n < 0.0)
                                                 face_n = wf_surf_two_sided(sn) ? -face_n : normalize(face_n + view_n * (0.02 - fv_n));
-                                            vec3 n_n = wf_unpack_bump16(sn.w >> 16u);
+                                            vec3 n_n = wf_unpack_bump16(sn.y >> 16u);
                                             float nv_n = dot(n_n, view_n);
                                             if (nv_n <= 0.0)
                                                 n_n = normalize(n_n + view_n * (0.02 - nv_n));
@@ -471,7 +471,7 @@ void main()
 
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && (!valid0 || target0 > 0.0))
                     {
-                        float depth0 = uintBitsToFloat(surf0.y);
+                        float depth0 = uintBitsToFloat(surf0.z);
                         float base_angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
                         for (int si = 0; si < SPATIAL_TAPS; ++si)
                         {
@@ -487,7 +487,7 @@ void main()
                             float rough_n = wf_surf_roughness(sn);
                             if (v.roughness < 0.35 && abs(rough_n - v.roughness) > 0.20)
                                 continue;
-                            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
+                            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.w) * uintBitsToFloat(sn.z);
                             if (abs(dot(pq - v.p, v.face)) > max(0.025, 0.006 * depth0))
                                 continue;
                             uint Mn = min(wf_di_rg32_M(lt2_fetch_uint(WF_IMG_DI_RES_TEMP, q).xy), 16u);
@@ -522,13 +522,13 @@ void main()
                             float fMi = float(min(wf_di_rg32_M(rn), 16u));
 
                             PtVertex vq = v;
-                            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
+                            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.w) * uintBitsToFloat(sn.z);
                             vec3 view_n = normalize(pass.camera[0].xyz - pq);
                             vec3 face_n = lt2_unfold(unpackSnorm2x16(sn.x));
                             float fv_n = dot(face_n, view_n);
                             if (fv_n < 0.0)
                                 face_n = wf_surf_two_sided(sn) ? -face_n : normalize(face_n + view_n * (0.02 - fv_n));
-                            vec3 n_n = wf_unpack_bump16(sn.w >> 16u);
+                            vec3 n_n = wf_unpack_bump16(sn.y >> 16u);
                             float nv_n = dot(n_n, view_n);
                             if (nv_n <= 0.0)
                                 n_n = normalize(n_n + view_n * (0.02 - nv_n));

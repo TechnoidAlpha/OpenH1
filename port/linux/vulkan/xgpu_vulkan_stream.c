@@ -367,6 +367,8 @@ static struct
 	float material_fog, material_flags;
 	int material_is_model;
 	float material_relief[3];
+	int material_pt_native;
+	float material_pt_curated[4];
 	/* the uniforms uploaded have the VR effects' views (effect_views: 1,
 	the eyes'; 2, a flat screen's one), for
 	the projection as it is; and the views, made for the projection, the
@@ -593,6 +595,9 @@ static struct
 	int32_t prev_world_viewport[4];
 	int world_camera_captured;
 	int prev_world_camera_valid;
+	/* Wave 64: prepass.inputs & prepass.guides aliased onto Wavefront PT's di_surf & wf_mat */
+	int inputs_aliased;
+	int pt_native;
 } prepass;
 
 /* whether a window of this frame was one of the loading screen's hold for
@@ -639,7 +644,7 @@ static struct
 	model's fog, M3: lt/material_draw.frag's fog, which the compose applies,
 	xgpu_vulkan_stream_material_fog) */
 	struct xgpu_vulkan_image *targets[4];
-	struct stream_pipeline *entries;
+	struct stream_pipeline *entries, *matte_entries;
 	struct xgpu_stream_pipeline_define *definitions;
 	struct stream_pipeline *drawing;
 	VkShaderModule fragment;
@@ -665,11 +670,14 @@ static struct
 	/* (a model's fragment shader, M2: lt/material_draw.frag's MODEL; opaque Early-Z variants
 	without discard for non-alpha-tested BSP & model draws; the one the draw being made takes) */
 	VkShaderModule fragment_model, fragment_opaque, fragment_model_opaque, fragment_drawn;
+	VkShaderModule fragment_pt, fragment_model_pt, fragment_opaque_pt, fragment_model_opaque_pt;
 	/* (the two with the check's outputs, lt/material_draw.frag's CHECK:
 	checking, the attachments at 6 and 7 bound; and whether the pipelines
 	made were made checking, check_made) */
 	VkShaderModule fragment_check, fragment_model_check;
-	int check_made;
+	int check_made, pt_native_made;
+	int pt_matte_bsp;
+	float pt_curated[4];
 	/* the light pass's inputs and guides as the material draws write them
 	(lt/material_draw.frag's inputs and guides: RGBA32Uint, the pre-pass's
 	size), beside the twins' (HALO_LT_MATERIAL_CHECK compares them word for
@@ -3592,6 +3600,19 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
 		stream.uniforms_dirty = 1;
 	}
+	{
+		int pt_native_cur = material.making && prepass.pt_native;
+
+		if (pt_native_cur != stream.material_pt_native ||
+			(pt_native_cur && memcmp(material.pt_curated, stream.material_pt_curated, sizeof(material.pt_curated)) != 0))
+		{
+			stream.material_pt_native = pt_native_cur;
+			if (pt_native_cur)
+				memcpy(stream.material_pt_curated, material.pt_curated, sizeof(stream.material_pt_curated));
+			stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_LIGHTS;
+			stream.uniforms_dirty = 1;
+		}
+	}
 	if (!stream.made_valid || stream.made_is_sky_draw != is_sky_draw ||
 		(!is_sky_draw && stream.made_rt_eval_frame_at != rt_eval_frame_at))
 	{
@@ -3733,6 +3754,8 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 			/* the per-pixel lighting's lights: vertex constants (xgpu_backend.h) */
 			for (light = 0; light < XGPU_MODEL_LIGHT_COUNT; light++)
 				memcpy(to->model_lights[light], stream.constants[XGPU_MODEL_LIGHT_REGISTER(light)], sizeof(to->model_lights[0]));
+			if (stream.material_pt_native)
+				memcpy(to->model_lights[0], stream.material_pt_curated, sizeof(to->model_lights[0]));
 		}
 		stream.uniforms_effect = 0;
 		if (effect)
@@ -4613,29 +4636,44 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		{
 			int fog_needed = material_fog_needed();
 
-			/* (an occluder's guides unwritten, as its twin's; when fog MRT is bound
-			under PT, BSP draws leave the unused 6th RGBA16F attachment unwritten via
-			colorWriteMask = 0 while model draws keep writing it for ui.map's
-			no-lattice model_still_light) */
-			pipeline.extra_unwritten = ((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) ? 1u << 2 : 0;
-			if (fog_needed && !material.is_model && xgpu_vulkan_pt_on() && !(material.check > 0) && pt_fast_path_on())
-				pipeline.extra_unwritten |= 1u << 3;
-			pipeline.motion_format = material_specular_format();
-			pipeline.motion_mask = 15;
-			memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
-			pipeline.extra_formats[0] = material_emission_format();
-			/* (the light pass's inputs and guides) */
-			pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-			pipeline.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-			/* (a model's fog: the compose's; omitted in PT gameplay so colorAttachmentCount shrinks from 6 to 5) */
-			if (fog_needed)
-				pipeline.extra_formats[3] = XGPU_VULKAN_FORMAT_RGBA16F;
-			/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too, and the
-			pixel's class) */
-			if (material.check > 0)
+			if (prepass.pt_native)
 			{
-				pipeline.extra_formats[4] = XGPU_VULKAN_FORMAT_RGBA16F;
-				pipeline.extra_formats[5] = XGPU_VULKAN_FORMAT_RGBA16F;
+				/* Wave 64: 4-MRT PT-native layout: loc 0 diffuse_albedo, loc 1 emission,
+				 * loc 2 DI_SURF (channel-aligned with inputs), loc 3 PT_MAT (colorWriteMask = 0
+				 * on matte static BSP draws and occluders -> 24 B/px prepass write BW!). */
+				pipeline.extra_unwritten = (((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) || material.pt_matte_bsp) ? (1u << 1) : 0u;
+				pipeline.motion_format = material_emission_format();
+				pipeline.motion_mask = 15;
+				memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
+				pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+				pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+			}
+			else
+			{
+				/* (an occluder's guides unwritten, as its twin's; when fog MRT is bound
+				under PT, BSP draws leave the unused 6th RGBA16F attachment unwritten via
+				colorWriteMask = 0 while model draws keep writing it for ui.map's
+				no-lattice model_still_light) */
+				pipeline.extra_unwritten = ((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) ? 1u << 2 : 0;
+				if (fog_needed && !material.is_model && xgpu_vulkan_pt_on() && !(material.check > 0) && pt_fast_path_on())
+					pipeline.extra_unwritten |= 1u << 3;
+				pipeline.motion_format = material_specular_format();
+				pipeline.motion_mask = 15;
+				memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
+				pipeline.extra_formats[0] = material_emission_format();
+				/* (the light pass's inputs and guides) */
+				pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+				pipeline.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+				/* (a model's fog: the compose's; omitted in PT gameplay so colorAttachmentCount shrinks from 6 to 5) */
+				if (fog_needed)
+					pipeline.extra_formats[3] = XGPU_VULKAN_FORMAT_RGBA16F;
+				/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too, and the
+				pixel's class) */
+				if (material.check > 0)
+				{
+					pipeline.extra_formats[4] = XGPU_VULKAN_FORMAT_RGBA16F;
+					pipeline.extra_formats[5] = XGPU_VULKAN_FORMAT_RGBA16F;
+				}
 			}
 		}
 	}
@@ -7509,6 +7547,12 @@ static int decal_draw(const struct draw_input *input)
 		stream.bound_base = 0;
 		stream.bound_views = 1;
 	}
+	if (!material.targets[1])
+	{
+		material.targets[1] = prepass_image(material.targets[1], material_specular_format(), prepass.width, prepass.height);
+		if (!material.targets[1])
+			return 0;
+	}
 	extras[0] = material.targets[2];
 	extras[1] = material.targets[1];
 	extras[2] = decal.light;
@@ -8204,8 +8248,15 @@ static void lights_restart(void)
 		if (prepass.guides)
 		{
 			xgpu_vulkan_lt_guides(NULL);
-			xgpu_vulkan_image_destroy(prepass.guides);
+			if (!prepass.inputs_aliased)
+				xgpu_vulkan_image_destroy(prepass.guides);
 			prepass.guides = NULL;
+		}
+		if (prepass.inputs_aliased)
+		{
+			prepass.inputs = NULL;
+			prepass.inputs_aliased = 0;
+			prepass.pt_native = 0;
 		}
 		xgpu_vulkan_rt_textures_again();
 	}
@@ -10110,39 +10161,62 @@ static void material_bind(int into)
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	if (into && !material.cleared)
 	{
-		/* Collapse the material.targets[0..2] (or [0..3] when fog MRT is needed) clear passes
-		 * into a single LOAD_OP_CLEAR multi-attachment pass. */
-		struct xgpu_vulkan_image *clear_extras[3] = {
-			material.targets[1], material.targets[2], material.targets[3]
-		};
-
-		xgpu_vulkan_set_extra_targets(clear_extras, fog_needed ? 3 : 2, material.targets[0]);
-		xgpu_vulkan_set_target_views(material.targets[0], NULL, 0, 1);
-		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
-			XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS | XGPU_VULKAN_CLEAR_EXTRAS, zero, 1.0f, 0);
-		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
-		for (k = 4; k < 6 + (material.check > 0 ? 4 : 0); k++)
+		if (prepass.pt_native)
 		{
-			/* (the pre-pass's own inputs and guides as they are: cleared with
-			it) */
-			if ((k == 4 || k == 5) && material.replaces)
-				continue;
-			xgpu_vulkan_set_target_views(k < 6 ? material.words[k - 4] :
-				material.check_images[k - 6], NULL, 0, 1);
-			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
-				1.0f, 0);
+			struct xgpu_vulkan_image *clear_extras[1] = { material.targets[2] };
+
+			xgpu_vulkan_set_extra_targets(clear_extras, 1, material.targets[0]);
+			xgpu_vulkan_set_target_views(material.targets[0], NULL, 0, 1);
+			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+				XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS | XGPU_VULKAN_CLEAR_EXTRAS, zero, 1.0f, 0);
+			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+		}
+		else
+		{
+			/* Collapse the material.targets[0..2] (or [0..3] when fog MRT is needed) clear passes
+			 * into a single LOAD_OP_CLEAR multi-attachment pass. */
+			struct xgpu_vulkan_image *clear_extras[3] = {
+				material.targets[1], material.targets[2], material.targets[3]
+			};
+
+			xgpu_vulkan_set_extra_targets(clear_extras, fog_needed ? 3 : 2, material.targets[0]);
+			xgpu_vulkan_set_target_views(material.targets[0], NULL, 0, 1);
+			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+				XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS | XGPU_VULKAN_CLEAR_EXTRAS, zero, 1.0f, 0);
+			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+			for (k = 4; k < 6 + (material.check > 0 ? 4 : 0); k++)
+			{
+				/* (the pre-pass's own inputs and guides as they are: cleared with
+				it) */
+				if ((k == 4 || k == 5) && material.replaces)
+					continue;
+				xgpu_vulkan_set_target_views(k < 6 ? material.words[k - 4] :
+					material.check_images[k - 6], NULL, 0, 1);
+				xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, zero,
+					1.0f, 0);
+			}
 		}
 		material.cleared = 1;
 	}
 	material.bound = into;
 	if (into)
 	{
-		struct xgpu_vulkan_image *extras[7] = { material.targets[1], material.targets[2],
-			material.replaces ? prepass.inputs : material.words[0], material.replaces ? prepass.guides : material.words[1],
-			material.targets[3], material.check_images[0], material.check_images[2] };
+		if (prepass.pt_native)
+		{
+			struct xgpu_vulkan_image *extras[3] = { material.targets[2], prepass.inputs, prepass.guides };
 
-		xgpu_vulkan_set_extra_targets(extras, material.check > 0 ? 7 : fog_needed ? 5 : 4, material.targets[0]);
-		xgpu_vulkan_set_target_views(material.targets[0], prepass_depth_image(), 0, 1);
+			xgpu_vulkan_set_extra_targets(extras, 3, material.targets[0]);
+			xgpu_vulkan_set_target_views(material.targets[0], prepass_depth_image(), 0, 1);
+		}
+		else
+		{
+			struct xgpu_vulkan_image *extras[7] = { material.targets[1], material.targets[2],
+				material.replaces ? prepass.inputs : material.words[0], material.replaces ? prepass.guides : material.words[1],
+				material.targets[3], material.check_images[0], material.check_images[2] };
+
+			xgpu_vulkan_set_extra_targets(extras, material.check > 0 ? 7 : fog_needed ? 5 : 4, material.targets[0]);
+			xgpu_vulkan_set_target_views(material.targets[0], prepass_depth_image(), 0, 1);
+		}
 	}
 	else
 	{
@@ -10222,23 +10296,29 @@ static int material_draw(const struct draw_input *input)
 	{
 		material.definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.definitions));
 		material.entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.entries));
+		material.matte_entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.matte_entries));
 		material.check_entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.check_entries));
 		material.check_definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.check_definitions));
 		material.fragment = xgpu_vulkan_lt_kernel("material_draw.frag");
 		material.fragment_model = xgpu_vulkan_lt_kernel("material_draw_model.frag");
 		material.fragment_opaque = xgpu_vulkan_lt_kernel("material_draw_opaque.frag");
 		material.fragment_model_opaque = xgpu_vulkan_lt_kernel("material_draw_model_opaque.frag");
+		material.fragment_pt = xgpu_vulkan_lt_kernel("material_draw_pt.frag");
+		material.fragment_model_pt = xgpu_vulkan_lt_kernel("material_draw_model_pt.frag");
+		material.fragment_opaque_pt = xgpu_vulkan_lt_kernel("material_draw_opaque_pt.frag");
+		material.fragment_model_opaque_pt = xgpu_vulkan_lt_kernel("material_draw_model_opaque_pt.frag");
 		material.fragment_check = xgpu_vulkan_lt_kernel("material_draw_check.frag");
 		material.fragment_model_check = xgpu_vulkan_lt_kernel("material_draw_model_check.frag");
 		material.check_made = material.check > 0;
-		if (!material.definitions || !material.entries || !material.check_entries || !material.check_definitions ||
+		material.pt_native_made = prepass.pt_native;
+		if (!material.definitions || !material.entries || !material.matte_entries || !material.check_entries || !material.check_definitions ||
 			!material.fragment || !material.fragment_model || !material.fragment_check || !material.fragment_model_check)
 		{
 			material.failed = 1;
 			return 1;
 		}
 	}
-	if (!stream.preparing && (!material.targets[0] || !material.targets[1] || !material.targets[2] ||
+	if (!stream.preparing && (!material.targets[0] || (!prepass.pt_native && !material.targets[1]) || !material.targets[2] ||
 		(material_fog_needed() && !material.targets[3]) ||
 		(material.replaces ? !prepass.inputs || !prepass.guides : !material.words[0] || !material.words[1])))
 		return 1;
@@ -10246,19 +10326,45 @@ static int material_draw(const struct draw_input *input)
 	the world's normal, binormal, tangent and position; a model's lit as
 	it is, its light and reflection's tint its vertex colours) */
 	model = MATERIAL_KIND() == MATERIAL_KIND_MODEL || MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON;
-	/* (the check turned on or off: every pipeline made again, with or
-	without the check's outputs) */
-	if (material.check_made != (material.check > 0))
+	/* (the check or PT-native MRT layout toggled: every pipeline made again) */
+	if (material.check_made != (material.check > 0) || material.pt_native_made != prepass.pt_native)
 	{
 		material.check_made = material.check > 0;
+		material.pt_native_made = prepass.pt_native;
 		memset(material.entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.entries));
+		memset(material.matte_entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.matte_entries));
 		memset(material.check_entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.check_entries));
 		memset(material.definitions, 0, XGPU_STREAM_PIPELINES * sizeof(*material.definitions));
 	}
 	gen = stream.pipeline_gen[id];
 	if (!gen)
 		gen = stream.pipeline_gen[id] = 1;
-	entry = &material.entries[id];
+	{
+		uint32_t mat_idx = stream.uniforms.material[0] >= 0.5f ? (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u : UINT32_MAX;
+		uint32_t mat_set = 0u;
+		float cur_r = -1.0f, cur_refl = -1.0f;
+
+		material.pt_matte_bsp = 0;
+		if (prepass.pt_native && !stream.preparing)
+		{
+			uint32_t pt_flags = xgpu_vulkan_lt2_pt_native_flags();
+
+			if (mat_idx != UINT32_MAX)
+				mat_set = xgpu_vulkan_lt2_material_pt_info(mat_idx, &cur_r, &cur_refl);
+			material.pt_curated[0] = cur_r;
+			material.pt_curated[1] = cur_refl;
+			memcpy(&material.pt_curated[2], &mat_set, sizeof(mat_set));
+			memcpy(&material.pt_curated[3], &pt_flags, sizeof(pt_flags));
+			if (!model && mat_idx != UINT32_MAX)
+			{
+				uint32_t cls = xgpu_vulkan_rt_material_class(mat_idx);
+
+				if (!(cls & ((1u << 19) | (1u << 21))) && !(mat_set & ((1u << 4) | (1u << 9))))
+					material.pt_matte_bsp = 1;
+			}
+		}
+	}
+	entry = (prepass.pt_native && material.pt_matte_bsp) ? &material.matte_entries[id] : &material.entries[id];
 	if (entry->defined_gen != gen || entry->defined_model != (uint8_t)model)
 	{
 		struct xgpu_stream_pipeline_define lit = *definition;
@@ -10306,10 +10412,19 @@ static int material_draw(const struct draw_input *input)
 			uint32_t midx = stream.uniforms.material[0] >= 0.5f ? (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u : UINT32_MAX;
 			alpha_tested = midx == UINT32_MAX || xgpu_vulkan_rt_material_alpha_tested(midx);
 		}
-		material.fragment_drawn = material.check > 0 ? (model ? material.fragment_model_check : material.fragment_check) :
-			(!alpha_tested && (model ? material.fragment_model_opaque : material.fragment_opaque)) ?
-				(model ? material.fragment_model_opaque : material.fragment_opaque) :
-				(model ? material.fragment_model : material.fragment);
+		if (prepass.pt_native && !stream.preparing && material.fragment_pt && material.fragment_model_pt)
+		{
+			material.fragment_drawn = (!alpha_tested && (model ? material.fragment_model_opaque_pt : material.fragment_opaque_pt)) ?
+				(model ? material.fragment_model_opaque_pt : material.fragment_opaque_pt) :
+				(model ? material.fragment_model_pt : material.fragment_pt);
+		}
+		else
+		{
+			material.fragment_drawn = material.check > 0 ? (model ? material.fragment_model_check : material.fragment_check) :
+				(!alpha_tested && (model ? material.fragment_model_opaque : material.fragment_opaque)) ?
+					(model ? material.fragment_model_opaque : material.fragment_opaque) :
+					(model ? material.fragment_model : material.fragment);
+		}
 	}
 	if (!stream.preparing)
 		material_bind(1);
@@ -10470,7 +10585,7 @@ int xgpu_vulkan_stream_material_targets(struct xgpu_vulkan_image *out[3])
 	if (!material.drawn)
 		return 0;
 	out[0] = material.targets[0];
-	out[1] = material.targets[1];
+	out[1] = material.targets[1] ? material.targets[1] : material.targets[0];
 	out[2] = material.targets[2];
 	return 1;
 }
@@ -11067,9 +11182,42 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			return;
 		/* (debug.pass_times: the pre-pass's draws and its pass, to the END) */
 		xgpu_vulkan_pass_owner(PASS_OWNER_AO);
-		xgpu_vulkan_image_async_hint(1);
-		prepass.inputs = prepass_image(prepass.inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width, target->height);
-		xgpu_vulkan_image_async_hint(0);
+		{
+			struct xgpu_vulkan_image *pt_surf = NULL, *pt_mat = NULL;
+			int want_pt_native = xgpu_vulkan_lt_mode() && material_replacing() && !(material.check > 0) &&
+				!pt_primary_active() && xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer();
+
+			if (want_pt_native && xgpu_vulkan_lt2_pt_native_targets(target->width, target->height, &pt_surf, &pt_mat))
+			{
+				if (!prepass.inputs_aliased)
+				{
+					prepass_release_image(&prepass.inputs);
+					if (prepass.guides)
+					{
+						xgpu_vulkan_lt_guides(NULL);
+						prepass_release_image(&prepass.guides);
+					}
+				}
+				prepass.inputs = pt_surf;
+				prepass.guides = pt_mat;
+				prepass.inputs_aliased = 1;
+				prepass.pt_native = 1;
+			}
+			else
+			{
+				if (prepass.inputs_aliased)
+				{
+					xgpu_vulkan_lt_guides(NULL);
+					prepass.inputs = NULL;
+					prepass.guides = NULL;
+					prepass.inputs_aliased = 0;
+				}
+				prepass.pt_native = 0;
+				xgpu_vulkan_image_async_hint(1);
+				prepass.inputs = prepass_image(prepass.inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width, target->height);
+				xgpu_vulkan_image_async_hint(0);
+			}
+		}
 		prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, target->width, target->height);
 		/* (the ray-traced lighting: the twins' guides beside their inputs, the second
 		colour attachment: xgpu_spirv.h's C1) */
@@ -11081,15 +11229,19 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			prepass_release_image(&prepass.history);
 			prepass_release_image(&prepass.filtered);
 			prepass.rays_drawn = 0;
-			prepass.guides = prepass_image(prepass.guides, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width,
-				target->height);
+			if (!prepass.pt_native)
+				prepass.guides = prepass_image(prepass.guides, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width,
+					target->height);
 			xgpu_vulkan_lt_guides(prepass.guides);
 			material.replaces = material_replacing();
 			/* (the material pass's targets: material_draw; and the check's) */
 			material.targets[0] = prepass_image(material.targets[0], material_diffuse_format(), target->width,
 				target->height);
-			material.targets[1] = prepass_image(material.targets[1], material_specular_format(), target->width,
-				target->height);
+			if (prepass.pt_native)
+				prepass_release_image(&material.targets[1]);
+			else
+				material.targets[1] = prepass_image(material.targets[1], material_specular_format(), target->width,
+					target->height);
 			material.targets[2] = prepass_image(material.targets[2], material_emission_format(), target->width,
 				target->height);
 			if (material_fog_needed())
@@ -11145,7 +11297,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			float value = 1.0f;
 			int fog_needed = material_fog_needed();
 			int collapsed = xgpu_vulkan_lt_mode() && material.replaces && !(material.check > 0) &&
-				material.targets[0] && material.targets[1] && material.targets[2] &&
+				material.targets[0] && (prepass.pt_native || material.targets[1]) && material.targets[2] &&
 				(!fog_needed || material.targets[3]) && prepass.guides;
 
 			if (collapsed && record->replay && !debug_switch("HALO_WORLD_AO_DEPTH_UNSHARED", &unshared) &&
@@ -11173,19 +11325,40 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			/* Collapse 5- or 6-MRT G-buffer + depth clear into one LOAD_OP_CLEAR pass when replacing twins */
 			if (collapsed)
 			{
-				struct xgpu_vulkan_image *extras[5] = {
-					material.targets[1], material.targets[2], prepass.inputs, prepass.guides, material.targets[3]
-				};
 				struct xgpu_vulkan_image *depth_img = prepass.direct_depth ? depth->image : prepass.depth;
 
 				xgpu_vulkan_set_motion_target(NULL, NULL);
-				xgpu_vulkan_set_extra_targets(extras, fog_needed ? 5 : 4, material.targets[0]);
-				xgpu_vulkan_set_target_views(material.targets[0], depth_img, 0, 1);
-				xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
-					XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS | XGPU_VULKAN_CLEAR_EXTRAS |
-					(prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) |
-					(prepass.direct_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_STENCIL),
-					zero, value, 0);
+				if (prepass.pt_native)
+				{
+					/* Wave 64: 4-MRT PT-native clear — LOAD_OP_CLEAR on diffuse, emission, DI_SURF;
+					 * LOAD_OP_DONT_CARE on PT_MAT (saves 132 MB/frame at 4K!). */
+					struct xgpu_vulkan_image *extras[3] = {
+						material.targets[2], prepass.inputs, prepass.guides
+					};
+
+					xgpu_vulkan_set_extra_targets(extras, 3, material.targets[0]);
+					xgpu_vulkan_set_target_views(material.targets[0], depth_img, 0, 1);
+					xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+						XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
+						XGPU_VULKAN_CLEAR_EXTRAS | XGPU_VULKAN_CLEAR_SKIP_LAST_EXTRA |
+						(prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) |
+						(prepass.direct_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_STENCIL),
+						zero, value, 0);
+				}
+				else
+				{
+					struct xgpu_vulkan_image *extras[5] = {
+						material.targets[1], material.targets[2], prepass.inputs, prepass.guides, material.targets[3]
+					};
+
+					xgpu_vulkan_set_extra_targets(extras, fog_needed ? 5 : 4, material.targets[0]);
+					xgpu_vulkan_set_target_views(material.targets[0], depth_img, 0, 1);
+					xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+						XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS | XGPU_VULKAN_CLEAR_EXTRAS |
+						(prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) |
+						(prepass.direct_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_STENCIL),
+						zero, value, 0);
+				}
 				material.bound = 1;
 				material.cleared = 1;
 			}

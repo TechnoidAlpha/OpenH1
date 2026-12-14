@@ -247,17 +247,17 @@ void main()
     {
         // Fused ReSTIR GI Temporal Reuse (Ouyang et al. 2021 + Bitterli 2022 2-way Pairwise MIS).
         uvec4 surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
-        float depth = uintBitsToFloat(surf0.y);
+        float depth = uintBitsToFloat(surf0.z);
         if (!(depth > 0.0) || isnan(depth) || isinf(depth))
         {
             imageStore(lt2_uint_out[WF_IMG_GI_RES_POS_CURR], pixel, uvec4(0u));
         }
         else
         {
-            uint owner = surf0.z;
+            uint owner = surf0.w;
             cached_owner = owner;
             vec3 x_p = pass.camera[0].xyz + lt2_pixel_ray(pixel, owner) * depth;
-            vec3 n_p_f = lt2_unfold(unpackSnorm4x8(surf0.w >> 16u).xy);
+            vec3 n_p_f = lt2_unfold(unpackSnorm4x8(surf0.y >> 16u).xy);
             vec3 face_p_f = lt2_unfold(unpackSnorm2x16(surf0.x));
             if (dot(face_p_f, n_p_f) < 0.0)
                 face_p_f = -face_p_f;
@@ -300,7 +300,7 @@ void main()
             f16vec3 n_prev = f16vec3(0.0), face_prev = f16vec3(0.0);
             if ((own.seed.w & WF_FLAG_GI_HISTORY) != 0u && pass.size.w == 0)
             {
-                uint motion = ((surf0.w & WF_SURF_FLAG_HAS_MAT) != 0u) ? lt2_fetch_uint(WF_IMG_PT_MAT, pixel).w : 0u;
+                uint motion = ((surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u) ? lt2_fetch_uint(WF_IMG_PT_MAT, pixel).w : 0u;
                 ivec2 prev;
                 cached_prev_ok = true;
                 cached_prev_valid = previous_pixel(pixel, x_p, owner, motion, prev);
@@ -309,22 +309,22 @@ void main()
                     cached_prev_px = prev;
                     uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
                     cached_prev_surf = prev_surf;
-                    float prev_depth = uintBitsToFloat(prev_surf.y);
+                    float prev_depth = uintBitsToFloat(prev_surf.z);
                     bool is_fp_gi = lt2_first_person(owner);
                     float expected = is_fp_gi ? depth : length(x_p - pass.previous[0].xyz);
                     float gi_depth_tol = is_fp_gi ? 0.14 : 0.05;
-                    if (((prev_surf.w ^ surf0.w) & 0x7fu) == 0u && prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
-                        prev_surf.z == owner &&
+                    if (((prev_surf.y ^ surf0.y) & 0x7fu) == 0u && prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
+                        prev_surf.w == owner &&
                         abs(prev_depth - expected) <= gi_depth_tol * max(expected, 0.001))
                     {
-                        vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy);
+                        vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy);
                         vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));
                         if (dot(pf, pn) < 0.0)
                             pf = -pf;
                         float gi_n_thresh = is_fp_gi ? 0.82 : 0.85;
                         if (dot(vec3(n_p), pn) >= gi_n_thresh && dot(vec3(face_p), pf) >= gi_n_thresh)
                         {
-                            vec3 x_prev_cand = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.z) * prev_depth;
+                            vec3 x_prev_cand = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.w) * prev_depth;
                             vec4 tmp_pos;
                             vec3 tmp_ns, tmp_L;
                             uint tmp_M;
@@ -552,10 +552,10 @@ void main()
                 if (!inside(cand, pass.rectangle) || !inside(cand, pass.previous_corners))
                     continue;
                 uvec4 cs = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, cand);
-                float cd = uintBitsToFloat(cs.y);
+                float cd = uintBitsToFloat(cs.z);
                 float dd = abs(cd - exp_p);
                 if (cd > 0.0 && !isnan(cd) && !isinf(cd) &&
-                    cs.z == sv.owner && ((cs.w ^ s_surf.w) & 0x7Fu) == 0u &&
+                    cs.w == sv.owner && ((cs.y ^ s_surf.y) & 0x7Fu) == 0u &&
                     dd <= tol_p && dd < best_d)
                 {
                     best_d = dd;
@@ -571,15 +571,15 @@ void main()
         {
             if (!prev_surf_cached)
                 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, s_prev);
-            float prev_depth = uintBitsToFloat(prev_surf.y);
+            float prev_depth = uintBitsToFloat(prev_surf.z);
             bool is_fp = lt2_first_person(sv.owner);
             float expected = is_fp ? s_depth : length(sv.p - pass.previous[0].xyz);
             float depth_tol = is_fp ? 0.14 : 0.05;
             if (prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
-                prev_surf.z == sv.owner && ((prev_surf.w ^ s_surf.w) & 0x7Fu) == 0u &&
+                prev_surf.w == sv.owner && ((prev_surf.y ^ s_surf.y) & 0x7Fu) == 0u &&
                 abs(prev_depth - expected) <= depth_tol * max(expected, 0.001))
             {
-                vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy);
+                vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy);
                 vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));
                 if (dot(pf, pn) < 0.0)
                     pf = -pf;
@@ -619,7 +619,7 @@ void main()
                         wf_spec_unpack_history(previous_rad, s_prev_L_f, s_prev_W);
                         local_previous = previous_rad.y;
                         s_prev_L = wf_to_f16_rad(s_prev_L_f);
-                        svp.p = pass.previous[0].xyz + wf_prev_pixel_ray(s_prev, prev_surf.z) * prev_depth;
+                        svp.p = pass.previous[0].xyz + wf_prev_pixel_ray(s_prev, prev_surf.w) * prev_depth;
                         svp.v = normalize(pass.previous[0].xyz - svp.p);
                         svp.face = pf;
                         svp.n = wf_spec_source_normal(prev_surf, prev_pos_raw.w);

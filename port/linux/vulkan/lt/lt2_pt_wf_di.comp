@@ -104,7 +104,7 @@ void main()
 
     uvec4 surf = wf_surf_pack(words, guide, v);
     imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
-    if ((surf.w & WF_SURF_FLAG_HAS_MAT) != 0u)
+    if ((surf.y & WF_SURF_FLAG_HAS_MAT) != 0u)
         imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
 
     uint count = wf_lamp_word(0u);

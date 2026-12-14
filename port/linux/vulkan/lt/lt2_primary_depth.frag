@@ -30,7 +30,7 @@ void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     uvec4 words = texelFetch(in_inputs, pixel, 0);
-    if ((words.y & 0x400u) == 0u)
+    if (words.z == 0u)
         discard;
 
     vec2 low = vec2(primary_u.corners.xy);

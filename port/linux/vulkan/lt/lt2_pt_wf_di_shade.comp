@@ -140,7 +140,7 @@ void main()
             if (count > 0u)
             {
                 uvec4 res0 = lt2_fetch_uint(WF_IMG_DI_RES_CURR, pixel);
-                depth0 = uintBitsToFloat(surf0.y);
+                depth0 = uintBitsToFloat(surf0.z);
                 uint M0 = res0.w & 0xFFFFu;
                 float W0 = uintBitsToFloat(res0.z);
                 bool own_verified_clear = (res0.w & 0x40000000u) != 0u;
@@ -210,7 +210,7 @@ void main()
                             continue;
                         // Reject neighbors across parallel wall seams / doorway steps (prevents
                         // light leaking & flickering where two surfaces meet at a corner).
-                        vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
+                        vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.w) * uintBitsToFloat(sn.z);
                         if (abs(dot(pq - v.p, v.face)) > max(0.025, 0.006 * depth0))
                             continue;
                         uint gx = lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x;

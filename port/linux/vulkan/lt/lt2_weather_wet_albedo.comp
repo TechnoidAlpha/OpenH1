@@ -2,15 +2,37 @@
 //
 // Pillar 1 (Rain ONLY): physically darkens and saturates exposed porous outdoor diffuse albedo
 // in LT2_IMAGE_FULL_DIFFUSE_ALBEDO (material.targets[0]) in-place before DI/lighting and compose,
-// using roughness from LT2_IMAGE_FULL_GUIDES to estimate surface porosity (porous soil/rock/wood
-// darkens strongly; smooth bare metal stays bright). Indoor and first-person pixels are untouched.
+// using roughness from LT2_IMAGE_FULL_GUIDES (or DI_SURF in PT-native mode) to estimate surface
+// porosity. In PT-native G-buffer mode (own.flags.x & 1 != 0), also folds lt2_weather_apply_surface
+// directly into DI_SURF (FULL_INPUTS) and PT_MAT (FULL_GUIDES) in-place so Stage 1A needs zero
+// per-pixel weather evaluation on dry or rainy frames.
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#define LT2_OWN ivec4 rect; ivec4 corners;
+#define LT2_OWN ivec4 rect; ivec4 corners; uvec4 flags;
 #include "lt2_common.glsl"
 #include "lt2_weather_surface.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+
+vec2 wet_oct_encode(vec3 n)
+{
+    vec3 a = abs(n);
+    vec2 f = n.xy / max(a.x + a.y + a.z, 1.0e-24);
+    vec2 fl = (vec2(1.0) - abs(f.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(f, vec2(0.0)));
+    return n.z < 0.0 ? fl : f;
+}
+
+uint wet_pack_u10_rgb(vec3 c)
+{
+    uvec3 q = uvec3(clamp(round(sqrt(clamp(c, 0.0, 1.0)) * 1023.0), 0.0, 1023.0));
+    return q.r | (q.g << 10u) | (q.b << 20u);
+}
+
+vec3 wet_unpack_u10_rgb(uint p)
+{
+    vec3 s = vec3(uvec3(p, p >> 10u, p >> 20u) & 1023u) * (1.0 / 1023.0);
+    return s * s;
+}
 
 void main()
 {
@@ -22,7 +44,7 @@ void main()
         return;
 
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-    if ((words.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(words.w))
+    if (words.z == 0u || lt2_first_person(words.w))
         return;
 
     vec4 alb = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
@@ -45,15 +67,61 @@ void main()
     if (wet <= 0.01)
         return;
 
-    // Roughness is packed in guides.z bits 16..23 (255 = none, 0..254 = roughness * 254).
-    uvec4 guide = lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel);
-    uint rough_byte = (guide.z >> 16) & 255u;
-    float roughness = rough_byte < 255u ? (float(rough_byte) / 254.0) : 0.72;
-    float porosity = mix(0.12, 0.95, smoothstep(0.16, 0.70, roughness));
+    bool pt_native = (own.flags.x & 1u) != 0u;
+    float roughness;
+    if (pt_native)
+    {
+        roughness = float((words.y >> 7u) & 0xFFu) * (1.0 / 255.0);
+    }
+    else
+    {
+        uvec4 guide = lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel);
+        uint rough_byte = (guide.z >> 16) & 255u;
+        roughness = rough_byte < 255u ? (float(rough_byte) / 254.0) : 0.72;
+    }
 
+    float porosity = mix(0.12, 0.95, smoothstep(0.16, 0.70, roughness));
     vec3 base = max(alb.rgb, vec3(0.0));
     vec3 darkened = pow(base, vec3(1.28)) * 0.62;
     vec3 out_rgb = mix(base, darkened, clamp(wet * porosity, 0.0, 0.92));
-
     imageStore(lt2_float_out[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, vec4(out_rgb, alb.a));
+
+    if (pt_native)
+    {
+        bool had_mat = (words.y & 0x20u) != 0u;
+        uvec4 mat = had_mat ? lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel) : uvec4(0u);
+        vec3 n_sh = had_mat ? lt2_unfold(unpackSnorm2x16(mat.x)) : lt2_unfold(unpackSnorm4x8(words.y >> 16u).xy);
+        vec3 f0 = had_mat ? wet_unpack_u10_rgb(mat.y) : vec3(0.0);
+        vec3 f90 = had_mat ? wet_unpack_u10_rgb(mat.z) : vec3(0.0);
+        bool foliage = had_mat && (mat.y & (1u << 30u)) != 0u;
+        bool two_sided = (words.y & 0x8000u) != 0u;
+
+        lt2_weather_apply_surface(p, n_geom, words.w, n_sh, roughness, f0, f90);
+        if (dot(n_sh, -ray) <= 0.0)
+            n_sh = n_geom;
+
+        bool playable = (own.flags.x & 2u) != 0u;
+        bool rough_fold_on = (own.flags.x & 4u) != 0u;
+        bool glossy_s = any(greaterThan(max(f0, f90), vec3(0.0)));
+        bool mirror_s = glossy_s && all(equal(min(f0, f90), vec3(1.0)));
+        float f0_peak = max(f0.r, max(f0.g, f0.b));
+        bool rough_fold = glossy_s && !mirror_s && rough_fold_on && playable && roughness >= 0.65 && f0_peak < 0.25;
+        bool spec_el = glossy_s && !mirror_s && !rough_fold && roughness >= 0.045;
+        bool has_mat = (words.w != 0u) || glossy_s || foliage;
+
+        uint rough8 = uint(clamp(round(roughness * 255.0), 0.0, 255.0));
+        uint b16 = packSnorm4x8(vec4(wet_oct_encode(n_sh), 0.0, 0.0)) & 0xFFFFu;
+        words.y = (words.y & 0x801Fu) | (has_mat ? 0x20u : 0u) | (spec_el ? 0x40u : 0u) |
+            (rough8 << 7u) | (b16 << 16u);
+        imageStore(lt2_uint_out[LT2_IMAGE_FULL_INPUTS], pixel, words);
+        if (has_mat)
+        {
+            uvec4 out_mat = uvec4(
+                packSnorm2x16(wet_oct_encode(n_sh)),
+                wet_pack_u10_rgb(f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u),
+                wet_pack_u10_rgb(f90) | (two_sided ? (1u << 30u) : 0u),
+                had_mat ? mat.w : 0u);
+            imageStore(lt2_uint_out[LT2_IMAGE_FULL_GUIDES], pixel, out_mat);
+        }
+    }
 }

@@ -169,7 +169,7 @@ void main()
         return;
 
     // First-person weapon already rasterized into inputs: leave it untouched and emit visbuf=0.
-    if ((texelFetch(in_inputs, pixel, 0).y & PRIMARY_INPUT_PRESENT) != 0u)
+    if (texelFetch(in_inputs, pixel, 0).z != 0u)
     {
         imageStore(out_visbuf, pixel, uvec4(0u));
         return;

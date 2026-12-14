@@ -154,7 +154,7 @@ void main()
             present = wf_primary_vertex_from_surf(pixel, surf0, v, words, guide);
             if (present)
             {
-                depth0 = uintBitsToFloat(surf0.y);
+                depth0 = uintBitsToFloat(surf0.z);
                 if (!(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
                     present = false;
             }
@@ -303,14 +303,14 @@ void main()
             if ((own.seed.w & WF_FLAG_SPEC_HISTORY) != 0u && pass.size.w == 0 && cached_prev_valid)
             {
                 uvec4 prev_surf = cached_prev_surf;
-                float prev_depth = uintBitsToFloat(prev_surf.y);
+                float prev_depth = uintBitsToFloat(prev_surf.z);
                 float expected = first_person ? depth0 : length(v.p - pass.previous[0].xyz);
                 float depth_tol = first_person ? 0.14 : 0.05;
                 if (prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
-                    prev_surf.z == v.owner && ((prev_surf.w ^ surf0.w) & 0x7Fu) == 0u &&
+                    prev_surf.w == v.owner && ((prev_surf.y ^ surf0.y) & 0x7Fu) == 0u &&
                     abs(prev_depth - expected) <= depth_tol * max(expected, 0.001))
                 {
-                    vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy);
+                    vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy);
                     vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));
                     if (dot(pf, pn) < 0.0)
                         pf = -pf;
@@ -340,7 +340,7 @@ void main()
                             wf_spec_unpack_history(previous_rad, s_prev_L_f, s_prev_W);
                             local_previous = previous_rad.y;
                             s_prev_L = wf_to_f16_rad(s_prev_L_f);
-                            svp.p = pass.previous[0].xyz + wf_prev_pixel_ray(cached_prev_px, prev_surf.z) * prev_depth;
+                            svp.p = pass.previous[0].xyz + wf_prev_pixel_ray(cached_prev_px, prev_surf.w) * prev_depth;
                             svp.v = normalize(pass.previous[0].xyz - svp.p);
                             svp.face = pf;
                             svp.n = wf_spec_source_normal(prev_surf, prev_pos_raw.w);
@@ -352,7 +352,7 @@ void main()
                             float pose_tol_s = cam_still_rr ? max(1.0e-4, 2.5e-5 * depth0 * depth0) : 1.0e-6;
                             bool same_px_s = all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0));
                             bool chk_same_s = checker && all(equal(cached_prev_half, half_px)) &&
-                                prev_surf.z == 0u && abs(prev_rough - v.roughness) <= 0.01;
+                                prev_surf.w == 0u && abs(prev_rough - v.roughness) <= 0.01;
                             same_pose_s = s_has_prev && !first_person && v.owner == 0u &&
                                 (same_px_s || chk_same_s) &&
                                 dot(v.p - svp.p, v.p - svp.p) < pose_tol_s &&
@@ -510,18 +510,18 @@ void main()
                     ivec2 q = ivec2(pass.rectangle.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
                     uvec4 sq = s_surf[qid];
                     uvec4 source = s_res_pos[qid];
-                    float dq = uintBitsToFloat(sq.y);
+                    float dq = uintBitsToFloat(sq.z);
                     float rrough = wf_surf_roughness(sq);
                     float n_thresh = mix(0.92, 0.82, v.roughness);
                     float plane_tol = max(0.03 * depth0, 0.03);
-                    if (dq > 0.0 && sq.z == v.owner && ((sq.w ^ surf0.w) & 0x7Fu) == 0u &&
+                    if (dq > 0.0 && sq.w == v.owner && ((sq.y ^ surf0.y) & 0x7Fu) == 0u &&
                         abs(dq - depth0) <= (first_person ? 0.05 : 0.03) * max(depth0, 0.001) &&
                         abs(rrough - v.roughness) <= 0.12)
                     {
-                        vec3 nq = lt2_unfold(unpackSnorm4x8(sq.w >> 16u).xy);
+                        vec3 nq = lt2_unfold(unpackSnorm4x8(sq.y >> 16u).xy);
                         vec3 fq = lt2_unfold(unpackSnorm2x16(sq.x));
                         if (dot(fq, nq) < 0.0) fq = -fq;
-                        vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sq.z) * dq;
+                        vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sq.w) * dq;
                         vec4 rpos; vec3 rns; uint rM; bool relig;
                         wf_spec_unpack_pos(source, rpos, rns, rM, relig);
                         if (relig && rM > 0u && dot(v.n, nq) >= n_thresh && dot(v.face, fq) >= 0.92 &&
@@ -705,19 +705,19 @@ void main()
             if ((own.seed.w & WF_FLAG_GI_HISTORY) != 0u && pass.size.w == 0 && cached_prev_valid)
             {
                 uvec4 prev_surf = cached_prev_surf;
-                float prev_depth = uintBitsToFloat(prev_surf.y);
+                float prev_depth = uintBitsToFloat(prev_surf.z);
                 float expected = first_person ? depth0 : length(v.p - pass.previous[0].xyz);
                 float gi_depth_tol = first_person ? 0.14 : 0.05;
-                if (((prev_surf.w ^ surf0.w) & 0x7fu) == 0u && prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
-                    prev_surf.z == v.owner && abs(prev_depth - expected) <= gi_depth_tol * max(expected, 0.001))
+                if (((prev_surf.y ^ surf0.y) & 0x7fu) == 0u && prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
+                    prev_surf.w == v.owner && abs(prev_depth - expected) <= gi_depth_tol * max(expected, 0.001))
                 {
-                    vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy);
+                    vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy);
                     vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));
                     if (dot(pf, pn) < 0.0) pf = -pf;
                     float gi_n_thresh = first_person ? 0.82 : 0.85;
                     if (dot(v.n, pn) >= gi_n_thresh && dot(v.face, pf) >= gi_n_thresh)
                     {
-                        vec3 x_prev_cand = pass.previous[0].xyz + wf_prev_pixel_ray(cached_prev_px, prev_surf.z) * prev_depth;
+                        vec3 x_prev_cand = pass.previous[0].xyz + wf_prev_pixel_ray(cached_prev_px, prev_surf.w) * prev_depth;
                         vec4 tmp_pos; vec3 tmp_ns, tmp_L; uint tmp_M; float tmp_W; bool prev_elig;
                         uvec4 previous_gi = lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, cached_prev_half);
                         prev_meta = previous_gi.w;
@@ -737,7 +737,7 @@ void main()
                             float pose_tol_g = cam_still_rr ? max(1.0e-4, 2.5e-5 * depth0 * depth0) : 1.0e-6;
                             bool same_px_g = all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0));
                             bool chk_same_g = checker && all(equal(cached_prev_half, half_px)) &&
-                                prev_surf.z == 0u;
+                                prev_surf.w == 0u;
                             same_pose_g = !first_person && v.owner == 0u &&
                                 (same_px_g || chk_same_g) &&
                                 dot(v.p - x_prev, v.p - x_prev) < pose_tol_g &&
@@ -887,15 +887,15 @@ void main()
                     int qy = pass.rectangle.y + nh.y * 2;
                     ivec2 q = ivec2(pass.rectangle.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
                     uvec4 sq = s_surf[qid];
-                    float dq = uintBitsToFloat(sq.y);
-                    if (!(dq > 0.0) || sq.z != v.owner || abs(dq - depth0) > 0.03 * max(depth0, 0.001))
+                    float dq = uintBitsToFloat(sq.z);
+                    if (!(dq > 0.0) || sq.w != v.owner || abs(dq - depth0) > 0.03 * max(depth0, 0.001))
                         continue;
-                    vec3 nq = lt2_unfold(unpackSnorm4x8(sq.w >> 16u).xy);
+                    vec3 nq = lt2_unfold(unpackSnorm4x8(sq.y >> 16u).xy);
                     if (dot(v.n, nq) < 0.90) continue;
                     vec3 fq = lt2_unfold(unpackSnorm2x16(sq.x));
                     if (dot(fq, nq) < 0.0) fq = -fq;
                     if (dot(v.face, fq) < 0.90) continue;
-                    vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sq.z) * dq;
+                    vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sq.w) * dq;
                     if (abs(dot(pq - v.p, v.face)) > plane_tol) continue;
 
                     vec4 rpos; vec3 rns, rL; uint rM; float rW; bool relig;

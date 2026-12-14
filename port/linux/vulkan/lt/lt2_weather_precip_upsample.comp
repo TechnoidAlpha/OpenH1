@@ -67,7 +67,7 @@ float weather_hg(float cos_theta, float g)
 float weather_depth_at(ivec2 in_px)
 {
     uvec4 w = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
-    if ((w.y & LT2_INPUT_PRESENT) == 0u)
+    if (w.z == 0u)
         return 1.0e6;
     if (lt2_first_person(w.w))
         return 0.28;
@@ -524,7 +524,7 @@ void main()
     vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
     ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
-    bool has_surface = (words.y & LT2_INPUT_PRESENT) != 0u;
+    bool has_surface = words.z != 0u;
     bool is_fp = has_surface && lt2_first_person(words.w);
     float t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
     if (isnan(t_surf) || t_surf < 0.0)

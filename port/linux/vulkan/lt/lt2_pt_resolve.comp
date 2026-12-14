@@ -84,14 +84,14 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
     uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, prim_px).xy;
     vec3 d = pt_unpack_rgb9e5(prim_raw.x);
     vec3 s = pt_unpack_rgb9e5(prim_raw.y);
-    float q_rough = float((q_surf.w >> 7u) & 0xFFu) * (1.0 / 255.0);
+    float q_rough = float((q_surf.y >> 7u) & 0xFFu) * (1.0 / 255.0);
 
     ivec2 rel_q = q - pass.rectangle.xy;
     ivec2 hq = rel_q >> 1;
     bool is_anchor = SPEC_WF_CHECKER
         ? ((rel_q.y & 1) == 0 && pt_checker_active(q))
         : (((uint(rel_q.x) | uint(rel_q.y)) & 1u) == 0u);
-    bool fast_matte_bsp = q_surf.z == 0u && (q_surf.w & 0x8060u) == 0u;
+    bool fast_matte_bsp = q_surf.w == 0u && (q_surf.y & 0x8060u) == 0u;
 
     uint first_ray = 0u, ray_count = 0u, samples = 1u;
     bool q_fp = false, gi_el = true, sp_el = false, r_fold = false;
@@ -171,10 +171,10 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
         }
         else
         {
-            float q_depth = uintBitsToFloat(q_surf.y);
+            float q_depth = uintBitsToFloat(q_surf.z);
             vec3 q_face = lt2_unfold(unpackSnorm2x16(q_surf.x));
-            uint q_owner = q_surf.z;
-            uint q_mtag = q_surf.w & 0x7Fu;
+            uint q_owner = q_surf.w;
+            uint q_mtag = q_surf.y & 0x7Fu;
             float depth_tol = max(0.06, 0.08 * q_depth);
             float fb_depth_tol = max(0.14, 0.18 * q_depth);
             int ox_max = (rel_q.x & 1) != 0 ? 1 : 0;
@@ -190,9 +190,9 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
                     int hx = clamp(hq.x + ox - h0.x + 1, 0, 6);
                     int hidx = hy * 7 + hx;
                     uvec4 as = s_half_surf[hidx];
-                    if (as.y == 0u || as.z != q_owner)
+                    if (as.z == 0u || as.w != q_owner)
                         continue;
-                    float a_depth = uintBitsToFloat(as.y);
+                    float a_depth = uintBitsToFloat(as.z);
                     float dd = abs(a_depth - q_depth);
                     if (dd > fb_depth_tol)
                         continue;
@@ -201,7 +201,7 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
                         continue;
                     uvec2 ind = s_half_ind[hidx];
                     float bw = 1.0 / (1.0 + dd * 4.0);
-                    bool strict = ((as.w & 0x7Fu) == q_mtag) && dd <= depth_tol && nd >= 0.90;
+                    bool strict = ((as.y & 0x7Fu) == q_mtag) && dd <= depth_tol && nd >= 0.90;
                     if (gi_el && ind.x != 0xFFFFFFFFu)
                     {
                         vec3 gc = pt_unpack_rgb9e5(ind.x);
@@ -210,7 +210,7 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
                     }
                     if (want_sp && ind.y != 0xFFFFFFFFu)
                     {
-                        float a_rough = float((as.w >> 7u) & 0xFFu) * (1.0 / 255.0);
+                        float a_rough = float((as.y >> 7u) & 0xFFu) * (1.0 / 255.0);
                         float dr = abs(a_rough - q_rough);
                         vec3 sc = pt_unpack_rgb9e5(ind.y);
                         if (strict && dr <= 0.14) { sp_sum += bw * sc; sp_w += bw; }
@@ -323,7 +323,7 @@ void load_tile_border(ivec2 first, ivec2 h0, bool wide, bool load_spec)
         if (SPEC_WF_SURF)
         {
             uvec4 sf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-            if (sf.y == 0u)
+            if (sf.z == 0u)
             {
                 tile_surface[idx] = uvec4(0u);
                 continue;
@@ -334,7 +334,7 @@ void load_tile_border(ivec2 first, ivec2 h0, bool wide, bool load_spec)
                 if (!SPEC_WF_CHECKER || pt_checker_active(q))
                 {
                     vec4 td_b, ts_b;
-                    bool b_has_spec = load_spec && (((sf.w & 0x40u) != 0u) || sf.z != 0u);
+                    bool b_has_spec = load_spec && (((sf.y & 0x40u) != 0u) || sf.w != 0u);
                     pt_eval_half_pixel(q, sf, h0, b_has_spec, td_b, ts_b);
                     tile_diffuse[idx] = f16vec4(td_b);
                     if (load_spec)
@@ -347,7 +347,7 @@ void load_tile_border(ivec2 first, ivec2 h0, bool wide, bool load_spec)
                 tile_diffuse[idx] = f16vec4(td_b);
                 if (load_spec)
                 {
-                    bool b_has_spec = ((sf.w & 0x40u) != 0u) || td_b.a >= 0.5 || sf.z != 0u;
+                    bool b_has_spec = ((sf.y & 0x40u) != 0u) || td_b.a >= 0.5 || sf.w != 0u;
                     tile_specular[idx] = b_has_spec
                         ? f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss))
                         : f16vec4(0.0, 0.0, 0.0, 1.0);
@@ -390,9 +390,9 @@ void main()
     if (SPEC_WF_SURF)
     {
         surf = valid ? lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p) : uvec4(0u);
-        depth = uintBitsToFloat(surf.y);
-        present = valid && surf.y != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
-        words = uvec4(surf.x, present ? LT2_INPUT_PRESENT : 0u, surf.y, surf.z);
+        depth = uintBitsToFloat(surf.z);
+        present = valid && surf.z != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
+        words = uvec4(surf.x, present ? LT2_INPUT_PRESENT : 0u, surf.z, surf.w);
     }
     else
     {
@@ -446,15 +446,15 @@ void main()
             world = words.w == 0u;
             point = pass.camera[0].xyz + lt2_pixel_ray(p, words.w) * depth;
             face = lt2_unfold(unpackSnorm2x16(words.x));
-            roughness = float((surf.w >> 7u) & 0xFFu) * (1.0 / 255.0);
+            roughness = float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0);
             broad = smoothstep(0.02, 0.15, roughness);
-            mat_tag = surf.w & 0x7Fu;
+            mat_tag = surf.y & 0x7Fu;
             uint motion_word = 0u;
             bool glossy_mat;
             if (world)
             {
-                normal = lt2_unfold(unpackSnorm4x8(surf.w >> 16u).xy);
-                glossy_mat = (surf.w & 0x40u) != 0u;
+                normal = lt2_unfold(unpackSnorm4x8(surf.y >> 16u).xy);
+                glossy_mat = (surf.y & 0x40u) != 0u;
             }
             else
             {
@@ -489,11 +489,11 @@ void main()
                 {
                     uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, old);
                     float expected = cam_still_r ? depth : length(point - pass.previous[0].xyz);
-                    if (prev_surf.y != 0u && prev_surf.z == words.w && (prev_surf.w & 0x7Fu) == mat_tag &&
-                        abs(uintBitsToFloat(prev_surf.y) - expected) < max(0.003, 0.012 * expected) &&
+                    if (prev_surf.z != 0u && prev_surf.w == words.w && (prev_surf.y & 0x7Fu) == mat_tag &&
+                        abs(uintBitsToFloat(prev_surf.z) - expected) < max(0.003, 0.012 * expected) &&
                         (prev_surf.x == words.x || dot(face, lt2_unfold(unpackSnorm2x16(prev_surf.x))) > 0.94) &&
-                        ((prev_surf.w >> 16u) == (surf.w >> 16u) ||
-                         dot(normal, lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy)) > 0.85))
+                        ((prev_surf.y >> 16u) == (surf.y >> 16u) ||
+                         dot(normal, lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy)) > 0.85))
                     {
                         have_hist = true;
                         hist_frames = prev_len;
@@ -518,7 +518,7 @@ void main()
     {
         world = words.w == 0u;
         diffuse = lt2_fetch(LT2_IMAGE_FINAL, p);
-        bool fetch_spec_px = !SPEC_WF_SURF || !world || ((surf.w & 0x40u) != 0u) || diffuse.a >= 0.5;
+        bool fetch_spec_px = !SPEC_WF_SURF || !world || ((surf.y & 0x40u) != 0u) || diffuse.a >= 0.5;
         specular = fetch_spec_px ? lt2_fetch(LT2_IMAGE_FINAL, p + gloss) : vec4(0.0, 0.0, 0.0, 1.0);
         point = pass.camera[0].xyz + lt2_pixel_ray(p, words.w) * depth;
         face = lt2_unfold(unpackSnorm2x16(words.x));
@@ -528,15 +528,15 @@ void main()
         broad = smoothstep(0.02, 0.15, roughness);
         if (SPEC_WF_SURF)
         {
-            mat_tag = surf.w & 0x7Fu;
+            mat_tag = surf.y & 0x7Fu;
             uint motion_word = 0u;
             bool glossy_mat;
             if (world)
             {
-                // Static BSP: skip 16 B/px WF_IMG_PT_MAT fetch (motion == 0, normal in surf.w[16..31],
-                // spec_eligible in surf.w bit 6).
-                normal = lt2_unfold(unpackSnorm4x8(surf.w >> 16u).xy);
-                glossy_mat = ((surf.w & 0x40u) != 0u) || any(greaterThan(specular.rgb, vec3(0.0)));
+                // Static BSP: skip 16 B/px WF_IMG_PT_MAT fetch (motion == 0, normal in surf.y[16..31],
+                // spec_eligible in surf.y bit 6).
+                normal = lt2_unfold(unpackSnorm4x8(surf.y >> 16u).xy);
+                glossy_mat = ((surf.y & 0x40u) != 0u) || any(greaterThan(specular.rgb, vec3(0.0)));
             }
             else
             {
@@ -556,10 +556,10 @@ void main()
                 {
                     uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, old);
                     float expected = weapon ? depth : length(point - pass.previous[0].xyz);
-                    if (prev_surf.y != 0u && prev_surf.z == words.w && (prev_surf.w & 0x7Fu) == mat_tag &&
-                        abs(uintBitsToFloat(prev_surf.y) - expected) < max(0.003, 0.012 * expected) &&
+                    if (prev_surf.z != 0u && prev_surf.w == words.w && (prev_surf.y & 0x7Fu) == mat_tag &&
+                        abs(uintBitsToFloat(prev_surf.z) - expected) < max(0.003, 0.012 * expected) &&
                         dot(face, lt2_unfold(unpackSnorm2x16(prev_surf.x))) > 0.94 &&
-                        dot(normal, lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy)) > 0.85)
+                        dot(normal, lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy)) > 0.85)
                     {
                         have_hist = true;
                         hist_frames = prev_len;
@@ -643,7 +643,7 @@ void main()
         barrier();
         if (present && px_active)
         {
-            bool fetch_spec_px = !world || ((surf.w & 0x40u) != 0u);
+            bool fetch_spec_px = !world || ((surf.y & 0x40u) != 0u);
             pt_eval_half_pixel(p, surf, h0, fetch_spec_px, diffuse, specular);
             if (!fetch_spec_px)
                 specular = vec4(0.0, 0.0, 0.0, 1.0);
@@ -741,7 +741,7 @@ void main()
             dy2 = dot(dr_dy, dr_dy);
             dx_dy = dot(dr_dx, dr_dy);
         }
-        uint self_bump_pk = surf.w >> 16u;
+        uint self_bump_pk = surf.y >> 16u;
         int loop_count = world ? count : max(min(count, 8), gloss_count);
         if (SPEC_WF_CHECKER)
             loop_count = min(loop_count, 12);
@@ -762,16 +762,16 @@ void main()
             bool same_depth;
             if (SPEC_WF_SURF)
             {
-                if (surface.y == 0u || surface.z != words.w || (surface.w & 0x7Fu) != mat_tag)
+                if (surface.z == 0u || surface.w != words.w || (surface.y & 0x7Fu) != mat_tag)
                     continue;
-                near_depth = uintBitsToFloat(surface.y);
+                near_depth = uintBitsToFloat(surface.z);
                 same_depth = abs(near_depth - depth) <= depth_tol;
                 if (!world && !same_depth)
                     continue;
                 if (surface.x != words.x && dot(face, lt2_unfold(unpackSnorm2x16(surface.x))) < 0.94)
                     continue;
-                if ((surface.w >> 16u) != self_bump_pk &&
-                    dot(normal, lt2_unfold(unpackSnorm4x8(surface.w >> 16u).xy)) < 0.88)
+                if ((surface.y >> 16u) != self_bump_pk &&
+                    dot(normal, lt2_unfold(unpackSnorm4x8(surface.y >> 16u).xy)) < 0.88)
                     continue;
             }
             else
@@ -876,7 +876,7 @@ void main()
             }
             else if (!have_hist)
             {
-                bool fetch_spec_px = !world || ((surf.w & 0x40u) != 0u);
+                bool fetch_spec_px = !world || ((surf.y & 0x40u) != 0u);
                 pt_eval_half_pixel(p, surf, h0, fetch_spec_px, diffuse, specular);
                 if (!fetch_spec_px)
                     specular = vec4(0.0, 0.0, 0.0, 1.0);

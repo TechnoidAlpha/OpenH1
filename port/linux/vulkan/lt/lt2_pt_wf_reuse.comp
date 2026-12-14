@@ -100,8 +100,8 @@ void main()
         if (compose_out)
         {
             vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
-            uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-            if (albedo.a < 0.5 || (words.y & LT2_INPUT_PRESENT) == 0u)
+            uvec4 words = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+            if (albedo.a < 0.5 || words.z == 0u)
                 wf_compose_sky(pixel, compose_clear, compose_air, rr_target);
             else
             {
@@ -129,8 +129,8 @@ void main()
     if (pixel.x + 1 < pass.rectangle.z)
     {
         uvec4 sx = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(1, 0));
-        float dx_d = uintBitsToFloat(sx.y);
-        if (dx_d > 0.0 && sx.z == v.owner)
+        float dx_d = uintBitsToFloat(sx.z);
+        if (dx_d > 0.0 && sx.w == v.owner)
             max_rel_dz = max(max_rel_dz, abs(dx_d - depth0) / max(depth0, 0.001));
         else
             max_rel_dz = 1.0;
@@ -138,8 +138,8 @@ void main()
     if (pixel.y + 1 < pass.rectangle.w)
     {
         uvec4 sy = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(0, 1));
-        float dy_d = uintBitsToFloat(sy.y);
-        if (dy_d > 0.0 && sy.z == v.owner)
+        float dy_d = uintBitsToFloat(sy.z);
+        if (dy_d > 0.0 && sy.w == v.owner)
             max_rel_dz = max(max_rel_dz, abs(dy_d - depth0) / max(depth0, 0.001));
         else
             max_rel_dz = 1.0;
@@ -219,10 +219,10 @@ void main()
                 continue;
 
             uvec4 sq = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-            float dq = uintBitsToFloat(sq.y);
+            float dq = uintBitsToFloat(sq.z);
             if (!(dq > 0.0) || isnan(dq) || isinf(dq))
                 continue;
-            if (sq.z != v.owner || ((sq.w ^ surf0.w) & 0x7Fu) != 0u)
+            if (sq.w != v.owner || ((sq.y ^ surf0.y) & 0x7Fu) != 0u)
                 continue;
             if (abs(dq - depth0) > (center_fp ? 0.05 : 0.03) * max(depth0, 0.001))
                 continue;
@@ -230,7 +230,7 @@ void main()
             if (abs(rrough - v.roughness) > 0.12)
                 continue;
 
-            vec3 nq = lt2_unfold(unpackSnorm4x8(sq.w >> 16u).xy);
+            vec3 nq = lt2_unfold(unpackSnorm4x8(sq.y >> 16u).xy);
             if (dot(v.n, nq) < n_thresh)
                 continue;
             vec3 fq = lt2_unfold(unpackSnorm2x16(sq.x));
@@ -239,7 +239,7 @@ void main()
             if (dot(v.face, fq) < 0.92)
                 continue;
 
-            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sq.z) * dq;
+            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sq.w) * dq;
             if (abs(dot(pq - v.p, v.face)) > plane_tol)
                 continue;
 
@@ -493,15 +493,15 @@ void main()
                 continue;
 
             uvec4 sq = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-            float dq = uintBitsToFloat(sq.y);
+            float dq = uintBitsToFloat(sq.z);
             if (!(dq > 0.0) || isnan(dq) || isinf(dq))
                 continue;
-            if (sq.z != v.owner)
+            if (sq.w != v.owner)
                 continue;
             if (abs(dq - depth0) > 0.03 * max(depth0, 0.001))
                 continue;
 
-            vec3 nq = lt2_unfold(unpackSnorm4x8(sq.w >> 16u).xy);
+            vec3 nq = lt2_unfold(unpackSnorm4x8(sq.y >> 16u).xy);
             if (dot(v.n, nq) < 0.90)
                 continue;
             vec3 fq = lt2_unfold(unpackSnorm2x16(sq.x));
@@ -510,7 +510,7 @@ void main()
             if (dot(v.face, fq) < 0.90)
                 continue;
 
-            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sq.z) * dq;
+            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sq.w) * dq;
             if (abs(dot(pq - v.p, v.face)) > plane_tol)
                 continue;
 

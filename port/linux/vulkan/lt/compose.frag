@@ -327,7 +327,7 @@ void main()
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     vec4 albedo = texelFetch(diffuse_albedo, pixel, 0);
     uvec4 words = texelFetch(inputs, pixel, 0);
-    if (albedo.a < 0.5 || (words.y & INPUT_PRESENT) == 0u)
+    if (albedo.a < 0.5 || words.z == 0u)
     {
         // (no surface of the compose's: the clear's fog and the fog screen over it, blended, fog_undrawn; not again
         // at the decals' pixels; plus signed volume_sun correction on clears & spotlight beams in the sky)

@@ -59,7 +59,7 @@ void main()
     if (abs(pdepth - depth) <= tol)
     {
         uvec4 inp = texelFetch(prepass_inputs, texel, 0);
-        if ((inp.y & (INPUT_PRESENT | INPUT_LIGHTMAP)) == INPUT_PRESENT)
+        if (inp.z != 0u && inp.w != 0u)
         {
             uint word = texelFetch(prepass_guides, texel, 0).w;
             if (word != 0u)

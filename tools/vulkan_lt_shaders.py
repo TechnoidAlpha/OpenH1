@@ -51,6 +51,11 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_material_draw_model_spirv", "material_draw.frag", ["MODEL"]),
            ("lt_material_draw_opaque_spirv", "material_draw.frag", ["OPAQUE"]),
            ("lt_material_draw_model_opaque_spirv", "material_draw.frag", ["MODEL", "OPAQUE"]),
+           # (Wave 64: direct PT-native 4-MRT G-buffer emission: DI_SURF + PT_MAT)
+           ("lt_material_draw_pt_spirv", "material_draw.frag", ["PT_NATIVE"]),
+           ("lt_material_draw_model_pt_spirv", "material_draw.frag", ["MODEL", "PT_NATIVE"]),
+           ("lt_material_draw_opaque_pt_spirv", "material_draw.frag", ["OPAQUE", "PT_NATIVE"]),
+           ("lt_material_draw_model_opaque_pt_spirv", "material_draw.frag", ["MODEL", "OPAQUE", "PT_NATIVE"]),
            # (and with the check's outputs, HALO_LT_MATERIAL_CHECK: its attachments bound)
            ("lt_material_draw_check_spirv", "material_draw.frag", ["CHECK"]),
            ("lt_material_draw_model_check_spirv", "material_draw.frag", ["MODEL", "CHECK"]),

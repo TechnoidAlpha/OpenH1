@@ -802,7 +802,7 @@ void main()
         pixel = clamp(ivec2(floor(vec2(own.corners.xy) + (screen + 1.0) * 0.5 * vec2(own.corners.zw -
             own.corners.xy))), own.corners.xy, own.corners.zw - 1);
         uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-        surface_present = (words.y & LT2_INPUT_PRESENT) != 0u;
+        surface_present = words.z != 0u;
         first_person = surface_present && lt2_first_person(words.w);
         if (!surface_present)
             seen_for_tile = BEAM_SKY_FAR;

@@ -46,7 +46,7 @@ vec3 wf_compose_fog_ratio(ivec2 pixel, float z)
 
 vec3 wf_compose_air_surface(ivec2 pixel, uvec4 words)
 {
-    if ((words.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(words.w))
+    if (words.z == 0u || lt2_first_person(words.w))
         return vec3(0.0);
     ivec2 air_size = textureSize(lt2_float[WF_COMPOSE_VOL_SUN], 0);
     if (air_size.x <= 1)
