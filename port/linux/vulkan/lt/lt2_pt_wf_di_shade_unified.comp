@@ -260,6 +260,7 @@ void main()
         else
         {
             bool gi_defer_px = false;
+            uint di_hist_M = 0u;
             // Phase 1 + 2: Unified DI spatial reuse + visibility + shading + flashlight.
             // Scoped strictly BEFORE bounce ray generation so all DI temporaries die early.
             {
@@ -284,6 +285,7 @@ void main()
                     uvec2 res0 = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, di_px).xy;
                     uint M0 = min(wf_di_rg32_M(res0), 16u);
                     M_out = M0;
+                    di_hist_M = M0;
                     float W0 = wf_di_rg32_W(res0);
                     own_verified_clear = (res0.y & WF_DI_PACK_VERIFIED) != 0u;
                     gi_defer_px = (res0.y & WF_DI_PACK_GI_DEFER) != 0u;
@@ -1117,7 +1119,15 @@ void main()
                 {
                     bool matte_only = !glossy_surface || rough_spec_fold;
                     if (my_gi_anchor)
-                        checker_skip = false;
+                    {
+                        // Wave 49: Checkerboard half-res bounce raygen (1/8 screen/frame) on
+                        // converged ReSTIR GI/Spec anchors (moving cameras & glossy walls keep
+                        // 12-16 frame ReSTIR history in half_resolve; disoccluded, 1P weapons,
+                        // pure mirrors, and foliage stay 100% full-rate).
+                        bool half_chk_off = half_res_buf && !first_person && !pure_mirror && !v.foliage &&
+                            di_hist_M >= 4u && ((((wf_res_coord(pixel).x ^ wf_res_coord(pixel).y) ^ int(own.seed.x)) & 1) != 0);
+                        checker_skip = half_chk_off;
+                    }
                     else
                         checker_skip = matte_only || !my_spec_anchor ||
                             (samples == 1u && !wf_bounce_checker_on(pixel));

@@ -772,7 +772,7 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 	VkCommandBuffer commands;
 	VkImageBlit blit;
 	int32_t render[2], upscale[2];
-	int hdr = frame->hdr != 0, ok, format;
+	int hdr = frame->hdr != 0, ok, format, direct_out = 0;
 
 	if (!context || fsr4.failed || !frame->color || !frame->depth || !frame->motion || !frame->destination ||
 		!fsr4_begin() || !fsr4_check_read())
@@ -816,6 +816,14 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 	ok = fsr4_inputs(commands, context, frame, &color, &depth, &motion);
 	if (ok)
 	{
+		VkFormat dst_fmt = xgpu_vulkan_image_format(frame->destination);
+		direct_out = !check && !fsr4.no_dispatch && frame->destination != color &&
+			xgpu_vulkan_image_storage(frame->destination) &&
+			frame->destination_rectangle[0] == 0 && frame->destination_rectangle[1] == 0 &&
+			frame->destination_rectangle[2] == (int32_t)destination->width &&
+			frame->destination_rectangle[3] == (int32_t)destination->height &&
+			(dst_fmt == VK_FORMAT_R16G16B16A16_SFLOAT || dst_fmt == VK_FORMAT_R8G8B8A8_UNORM ||
+			 dst_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
 		memset(&dispatch, 0, sizeof(dispatch));
 		dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
 		dispatch.commandList = (void *)commands;
@@ -826,7 +834,7 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 			(xgpu_vulkan_image_format(depth) == VK_FORMAT_D24_UNORM_S8_UINT ||
 			xgpu_vulkan_image_format(depth) == VK_FORMAT_D32_SFLOAT_S8_UINT ? FFX_API_RESOURCE_USAGE_STENCILTARGET : 0));
 		dispatch.motionVectors = fsr4_resource(motion, FFX_API_RESOURCE_USAGE_READ_ONLY);
-		dispatch.output = fsr4_resource(context->output, FFX_API_RESOURCE_USAGE_UAV);
+		dispatch.output = fsr4_resource(direct_out ? frame->destination : context->output, FFX_API_RESOURCE_USAGE_UAV);
 		dispatch.jitterOffset.x = frame->jitter[0];
 		dispatch.jitterOffset.y = frame->jitter[1];
 		/* (the motion a fraction of the view: the render's pixels) */
@@ -848,8 +856,9 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		dispatch.flags = hdr ? 0 : FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
 		ok = fsr4.no_dispatch || fsr4.dispatch(&context->context, &dispatch.header) == FFX_API_RETURN_OK;
 	}
-	/* the output into the destination's rectangle (its format's: a blit) */
-	if (ok)
+	/* the output into the destination's rectangle (its format's: a blit; skipped when
+	FSR 4 wrote directly into the full-rect storage-capable destination image) */
+	if (ok && !direct_out)
 	{
 		int32_t output_rectangle[4] = { 0, 0, 0, 0 };
 
