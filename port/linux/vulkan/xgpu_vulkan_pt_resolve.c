@@ -37,7 +37,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	int written[3] = { PT_LIGHT_NOW, PT_SURFACE_NOW, LT2_IMAGE_COMPOSE_OUT };
 	int written_count = 2;
 	int fuse_compose = 0;
-	const char *kernel = spec_wf >= 15 ? "lt2_pt_resolve.comp@f" :
+	const char *kernel = spec_wf >= 15 ? "lt2_pt_resolve_quad.comp" :
 		(spec_wf >= 7 ? "lt2_pt_resolve.comp@7" :
 		(spec_wf >= 3 ? "lt2_pt_resolve.comp@3" :
 		(spec_wf ? "lt2_pt_resolve.comp@1" : "lt2_pt_resolve.comp@0")));

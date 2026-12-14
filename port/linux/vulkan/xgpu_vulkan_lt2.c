@@ -1115,6 +1115,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		!strcmp(base_name, "lt2_pt_wf_di_fused_decoupled.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
 		!strcmp(base_name, "lt2_pt_resolve.comp") ||
+		!strcmp(base_name, "lt2_pt_resolve_quad.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_resolve.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
@@ -3523,7 +3524,7 @@ void xgpu_vulkan_lt2_prepare(void)
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_native_scatter.comp");
 			}
 		}
-		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@f");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve_quad.comp");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@7");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@3");
 		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_resolve.comp@1");
@@ -3962,7 +3963,7 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	int half_res = pt_wf_use_half_res_buf(frame, rr);
 	int checker_di = half_res && pt.checker_di_on && !pt.fused_di_on;
 	int quad_di = checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
-		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && (uint64_t)frame->width * (uint64_t)frame->height >= 2560u * 1440u));
+		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && (uint64_t)frame->width * (uint64_t)frame->height >= 1600u * 900u));
 	uint32_t res_w = half_res ? (frame->width + 1u) / 2u : frame->width;
 	uint32_t res_h = half_res ? (frame->height + 1u) / 2u : frame->height;
 	uint32_t di_w = (checker_di || quad_di) ? (frame->width + 1u) / 2u : frame->width;
