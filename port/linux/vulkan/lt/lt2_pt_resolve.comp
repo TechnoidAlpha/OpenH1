@@ -144,9 +144,15 @@ void load_tile_border(ivec2 first, bool wide, bool load_spec)
                 continue;
             }
             tile_surface[idx] = sf;
-            tile_diffuse[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q));
+            vec4 td_b = lt2_fetch(LT2_IMAGE_FINAL, q);
+            tile_diffuse[idx] = f16vec4(td_b);
             if (load_spec)
-                tile_specular[idx] = f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss));
+            {
+                bool b_has_spec = ((sf.w & 0x40u) != 0u) || td_b.a >= 0.5 || sf.z != 0u;
+                tile_specular[idx] = b_has_spec
+                    ? f16vec4(lt2_fetch(LT2_IMAGE_FINAL, q + gloss))
+                    : f16vec4(0.0, 0.0, 0.0, 1.0);
+            }
         }
         else
         {
@@ -171,7 +177,7 @@ void main()
 {
     ivec2 p;
     bool valid = lt2_pixel(p);
-    if (valid && all(equal(p, pass.rectangle.xy)))
+    if (!SPEC_WF_SURF && valid && all(equal(p, pass.rectangle.xy)))
         for (int i = 0; i <= min(8, pass.size.x * 2 - 1); ++i)
         {
             ivec2 q = ivec2(i, pass.size.y);
@@ -231,10 +237,11 @@ void main()
     if (present)
     {
         diffuse = lt2_fetch(LT2_IMAGE_FINAL, p);
-        specular = lt2_fetch(LT2_IMAGE_FINAL, p + gloss);
+        world = words.w == 0u;
+        bool fetch_spec_px = !SPEC_WF_SURF || !world || ((surf.w & 0x40u) != 0u) || diffuse.a >= 0.5;
+        specular = fetch_spec_px ? lt2_fetch(LT2_IMAGE_FINAL, p + gloss) : vec4(0.0, 0.0, 0.0, 1.0);
         point = pass.camera[0].xyz + lt2_pixel_ray(p, words.w) * depth;
         face = lt2_unfold(unpackSnorm2x16(words.x));
-        world = words.w == 0u;
         // RR supplies a nonnegative hit distance here when its guide pass falls back to this resolve.
         weapon = lt2_first_person(words.w) && pt_change_valid(diffuse.a);
         roughness = clamp(specular.a, 0.0, 1.0);
@@ -280,8 +287,9 @@ void main()
                 }
             }
             bool converged = have_hist && hist_frames >= 6u;
-            count = converged ? 8 : base_count;
-            gloss_count = !px_has_spec ? 0 : (converged ? 8 : base_gloss);
+            bool deep_conv = have_hist && hist_frames >= 12u;
+            count = deep_conv ? 4 : (converged ? 8 : base_count);
+            gloss_count = !px_has_spec ? 0 : (deep_conv ? 4 : (converged ? 8 : base_gloss));
         }
         else
         {
@@ -312,8 +320,9 @@ void main()
             // Temporally converged pixels (>= 6 frames) need only the inner 3x3 (8-tap)
             // spatial prefilter; fresh/disoccluded pixels keep the full 5x5 (20-tap) filter.
             bool converged = have_hist && hist_frames >= 6u;
-            count = converged ? 8 : base_count;
-            gloss_count = !px_has_spec ? 0 : (converged ? 8 : base_gloss);
+            bool deep_conv = have_hist && hist_frames >= 12u;
+            count = deep_conv ? 4 : (converged ? 8 : base_count);
+            gloss_count = !px_has_spec ? 0 : (deep_conv ? 4 : (converged ? 8 : base_gloss));
         }
     }
 

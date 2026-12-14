@@ -97,12 +97,14 @@ bool wf_needs_visibility(bool neighbor, bool glossy, uint meta, bool playable, u
     float dcam2 = dot(dcam, dcam);
     if (dcam2 > 0.25)
         return true;
-    // Synchronize Glossy + GI 8x8 tile phase so 75% of static tiles skip rayQueryEXT
-    // completely (instead of 50%) while the 25% active tiles share local BVH cache lines.
-    uint phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
+    // Synchronize Glossy + GI 8x8 tile phase so static BSP tiles re-validate carried indirect
+    // reservoirs on an 8-frame cadence (12.5% of static tiles/frame, halving RT traversal inside
+    // this high-VGPR pass while keeping 1-frame immediate on disocclusions/contact/1P and 2-frame
+    // on moving cameras or dynamic objects).
+    uint phase8 = ((uint(pixel.x) >> 3u) & 3u) + (((uint(pixel.y) >> 3u) & 1u) << 2u) + own.seed.x;
     if (dcam2 > 0.015 || owner != 0u)
-        return (phase & 1u) == 0u;
-    return (phase & 3u) == 0u;
+        return (phase8 & 1u) == 0u;
+    return (phase8 & 7u) == 0u;
 }
 
 void main()
@@ -181,12 +183,24 @@ void main()
 
         if (!sky_empty)
         {
-            present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
-            if (present)
+            // Wave 27 Pillar C: matte static BSP pixels skip the 16 B/px WF_IMG_PT_MAT fetch
+            // and unpack directly from WF_IMG_DI_SURF_CURR alone.
+            surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+            if (!spec_eligible && !rough_fold && !first_person && surf0.z == 0u)
             {
-                depth0 = uintBitsToFloat(surf0.y);
-                if (!(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
-                    present = false;
+                present = wf_primary_vertex_surf_only(pixel, surf0, v, words, guide);
+                if (present)
+                    depth0 = uintBitsToFloat(surf0.y);
+            }
+            else
+            {
+                present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
+                if (present)
+                {
+                    depth0 = uintBitsToFloat(surf0.y);
+                    if (!(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
+                        present = false;
+                }
             }
         }
         if (present)
@@ -296,6 +310,8 @@ void main()
     bool tile_has_gi = restir_gi && ((tile_flags & 2u) != 0u);
 
     // Cache temporal reprojection across Glossy and GI so dual-eligible pixels only reproject once.
+    vec3 dcam_rr = pass.camera[0].xyz - pass.previous[0].xyz;
+    bool cam_still_rr = dot(dcam_rr, dcam_rr) < 1.0e-6;
     bool cached_prev_ok = false;
     bool cached_prev_valid = false;
     ivec2 cached_prev_px = ivec2(0);
@@ -475,10 +491,11 @@ void main()
                                     svp.n = normalize(svp.n + svp.v * (0.02 - pnv));
                                 svp.roughness = prev_rough;
                                 s_has_prev = s_M0 > 0u || wf_spec_overlap(v, svp.n, svp.v, prev_rough);
+                                float pose_tol_s = cam_still_rr ? max(1.0e-4, 2.5e-5 * depth0 * depth0) : 1.0e-6;
                                 same_pose_s = s_has_prev && !first_person && v.owner == 0u &&
                                     all(equal(s_prev, pixel)) && all(equal(prev_surf, surf0)) &&
-                                    dot(v.p - svp.p, v.p - svp.p) < 1.0e-6 &&
-                                    dot(v.v, svp.v) > 0.99999 && dot(v.n, svp.n) > 0.99999;
+                                    dot(v.p - svp.p, v.p - svp.p) < pose_tol_s &&
+                                    dot(v.v, svp.v) > 0.9995 && dot(v.n, svp.n) > 0.9995;
                             }
                         }
                     }
@@ -867,10 +884,11 @@ void main()
                             n_prev = wf_to_f16_nrm(pn);
                             face_prev = wf_to_f16_nrm(pf);
                             has_prev = true;
+                            float pose_tol_g = cam_still_rr ? max(1.0e-4, 2.5e-5 * depth0 * depth0) : 1.0e-6;
                             same_pose_g = !first_person && v.owner == 0u &&
                                 all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0)) &&
-                                dot(v.p - x_prev, v.p - x_prev) < 1.0e-6 &&
-                                dot(v.n, pn) > 0.9999 && dot(v.face, pf) > 0.9999;
+                                dot(v.p - x_prev, v.p - x_prev) < pose_tol_g &&
+                                dot(v.n, pn) > 0.998 && dot(v.face, pf) > 0.998;
                         }
                     }
                 }
@@ -1200,10 +1218,12 @@ void main()
     float final_dist = hit_dist > 0.0 ? hit_dist : max(hit_distance, 0.0);
     if (rr_guides)
         imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(final_dist, 0.0, 0.0, 0.0));
-    // Left half = diffuse (for forward transparents & decals). Right half = specular
-    // (only needed when not composing inline, e.g. non-RR lt2_pt_resolve.comp).
-    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
-    if (!compose_out)
+    // Left half = diffuse (for forward transparents & decals; alpha = 1.0 signals non-zero
+    // specular in right half when !compose_out so lt2_pt_resolve skips right-half fetches on matte px).
+    bool has_spec_out = (v.owner != 0u) || ((surf0.w & 0x40u) != 0u) || spec_eligible || rough_fold ||
+        any(greaterThan(specular, vec3(0.0)));
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, (!compose_out && has_spec_out) ? 1.0 : 0.0));
+    if (!compose_out && (has_spec_out || rr_guides))
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(v.roughness, 0.0, 1.0)));
     if (compose_out)
     {

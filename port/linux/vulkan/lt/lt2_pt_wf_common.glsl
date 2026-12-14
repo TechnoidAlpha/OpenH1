@@ -671,7 +671,11 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
         v.triangle = LT2_BAKE_NO_TRIANGLE;
         material = key - 1u;
     }
-    vec4 spec_tex = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel);
+    // Wave 27 Pillar C: matte BSP structure pixels with zero reflection f0 ((guide.z>>24)==0
+    // and guide.y bit 30 set) always have specular_albedo.rgb == 0 and ignore alpha, so skip
+    // the 8 B/px LT2_IMAGE_SPECULAR_ALBEDO fetch.
+    vec4 spec_tex = ((guide.z & 0xFF008000u) == 0x00008000u && (guide.y & (1u << 30u)) != 0u)
+        ? vec4(0.0) : lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel);
     lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
     v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
     pt_cube_tint(material, v.f0, v.f90);
@@ -1260,6 +1264,44 @@ bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out 
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = (mat.y & (1u << 30u)) != 0u;
+    return true;
+}
+
+// Fast PT-native primary unpack from WF_IMG_DI_SURF_CURR alone (skips 16 B/px WF_IMG_PT_MAT
+// on matte static BSP pixels where owner == 0, f0 == f90 == 0, motion == 0, and oct8 normal suffices).
+bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uvec4 words, out uvec4 guide)
+{
+    float depth = uintBitsToFloat(surf.y);
+    if (surf.y == 0u || !(depth > 0.0) || isnan(depth) || isinf(depth))
+    {
+        words = uvec4(0u);
+        guide = uvec4(0u);
+        return false;
+    }
+    bool two_sided = wf_surf_two_sided(surf);
+    words = uvec4(surf.x, LT2_INPUT_PRESENT | (two_sided ? LT2_INPUT_CARDS : 0u), surf.y, surf.z);
+    guide = uvec4(0u);
+    v.owner = surf.z;
+    v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
+    v.v = normalize(pass.camera[0].xyz - v.p);
+    v.face = lt2_unfold(unpackSnorm2x16(surf.x));
+    float fv = dot(v.face, v.v);
+    if (fv < 0.0)
+        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+    v.n = wf_unpack_bump16(surf.w >> 16u);
+    float nv = dot(v.n, v.v);
+    if (nv <= 0.0)
+        v.n = normalize(v.n + v.v * (0.02 - nv));
+    if (dot(v.n, v.face) <= 0.0)
+        v.n = v.face;
+    v.f0 = vec3(0.0);
+    v.f90 = vec3(0.0);
+    v.roughness = wf_surf_roughness(surf);
+    v.instance = 0xffffffffu;
+    v.triangle = LT2_BAKE_NO_TRIANGLE;
+    v.diffuse = vec3(1.0);
+    v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.foliage = false;
     return true;
 }
 #endif

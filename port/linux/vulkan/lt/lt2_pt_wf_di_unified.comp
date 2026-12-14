@@ -227,6 +227,21 @@ void main()
             if (prev_d2 > 1.0e-12 && dot(v.v, prev_to_eye * inversesqrt(prev_d2)) > 0.999)
                 fresh_skip = true;
         }
+        // Wave 27 Pillar C: on stationary camera + identical surface tile, prev_res already holds
+        // the exact verified reservoir and target (tile_phase & 1 != 0 guarantees trace_ray2 == false
+        // and M >= 12 guarantees !will_spatial). Carry forward directly with zero lamp/GGX evals.
+        if (fresh_skip && all(equal(prev, pixel)) && all(equal(prev_surf, surf)))
+        {
+            vec3 dcam_di = pass.camera[0].xyz - pass.previous[0].xyz;
+            if (dot(dcam_di, dcam_di) < 1.0e-6)
+            {
+                uint carry_w = (prev_res.w & ~WF_DI_RES_FLAG_GI_DEFER) |
+                    WF_DI_RES_FLAG_VERIFIED | (gi_defer ? WF_DI_RES_FLAG_GI_DEFER : 0u);
+                imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
+                    uvec4(prev_res.x, prev_res.y, prev_res.z, carry_w));
+                return;
+            }
+        }
     }
 
     // The persistent stream only contains static local lamps. Directional suns and
