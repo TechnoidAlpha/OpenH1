@@ -318,9 +318,9 @@ void main()
                 a = texelFetch(lt2_float[LT2_VOLUME_AIR], texel, 0);
                 b = texelFetch(lt2_float[LT2_VOLUME_AIR], texel + ivec2(LT2_VOLUME_W, 0), 0);
             }
+            imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
+            imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
         }
-        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
-        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
         vec4 illumination;
         if (lit && lt2_volume_light(a, b, v, open, illumination))
             carried = illumination;
@@ -343,14 +343,14 @@ void main()
             before = after;
             fogged_cell = vec4((scattered + vec3(1.0e-6)) / (open_scattered + vec3(1.0e-6)),
                 (1.0 - after.x) * (1.0 - after.y));
+            imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(2 * LT2_VOLUME_W, 0), fogged_cell);
         }
-        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(2 * LT2_VOLUME_W, 0), fogged_cell);
         if (screened)
         {
             float after = fog_screen_ramp(own.screen, z);
             screen_scattered += (after - screen_before) * (screen_colour * step_light.rgb + screen_albedo * step_light.a);
             screen_before = after;
+            imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(screen_before, screen_scattered));
         }
-        imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(screen_before, screen_scattered));
     }
 }

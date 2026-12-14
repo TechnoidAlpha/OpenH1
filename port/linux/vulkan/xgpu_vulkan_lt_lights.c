@@ -77,6 +77,8 @@ static struct
 	int emitter_version_seen[4];
 	uint32_t demoted[LT_DEMOTED][2];
 	uint32_t demoted_count;
+	uint32_t demoted_place[LT_DEMOTED][2];
+	uint32_t demoted_place_count;
 	/* (each window's next list the first of a map: compared with none, its
 	lights all new, none demoted: a list of the map before holds the same
 	ids, a sun's its sky's index, with that map's values) */
@@ -409,6 +411,39 @@ static void lt_demote(const uint32_t id[2])
 	lt_lights.demoted_count++;
 }
 
+static int lt_demoted_place(const uint32_t id[2])
+{
+	uint32_t at;
+
+	if (lt_lights.demoted_place_count >= LT_DEMOTED / 4u * 3u)
+		return 1;
+	for (at = lt_id_hash(id, LT_DEMOTED); lt_lights.demoted_place[at][1]; at = (at + 1u) & (LT_DEMOTED - 1u))
+	{
+		if (lt_lights.demoted_place[at][0] == id[0] && lt_lights.demoted_place[at][1] == id[1])
+			return 1;
+	}
+	return 0;
+}
+
+static void lt_demote_place(const uint32_t id[2])
+{
+	uint32_t at;
+
+	if (!id[1] || lt_demoted_place(id))
+		return;
+	for (at = lt_id_hash(id, LT_DEMOTED); lt_lights.demoted_place[at][1]; at = (at + 1u) & (LT_DEMOTED - 1u))
+		;
+	lt_lights.demoted_place[at][0] = id[0];
+	lt_lights.demoted_place[at][1] = id[1];
+	lt_lights.demoted_place_count++;
+}
+
+static int lt_kind_or_gel_differs(const struct xgpu_stream_lt_light *a, const struct xgpu_stream_lt_light *b)
+{
+	return ((a->flags ^ b->flags) & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) != 0u ||
+		a->kind != b->kind || a->gel_slot != b->gel_slot || a->gel_tag != b->gel_tag;
+}
+
 /* (a power's or colour's words, a place's: the record's members that say
 how much it emits, and where and how it is aimed) */
 static int lt_power_differs(const struct xgpu_stream_lt_light *a, const struct xgpu_stream_lt_light *b)
@@ -502,7 +537,11 @@ static void lt_changes_make(int window, int last_count)
 		{
 			if (bits & (SCENE_LIGHT_POWER | SCENE_LIGHT_PLACE))
 				lt_demote(light->id);
+			if ((bits & SCENE_LIGHT_PLACE) || (was && lt_kind_or_gel_differs(light, was)))
+				lt_demote_place(light->id);
 			bits |= lt_demoted(light->id) ? SCENE_LIGHT_DEMOTED : SCENE_LIGHT_STILL;
+			if (lt_demoted_place(light->id))
+				bits |= SCENE_LIGHT_DEMOTED_PLACE;
 		}
 		lt_lights.changes[window][index] = bits;
 	}
@@ -539,6 +578,8 @@ void xgpu_vulkan_lt_lights_forget(void)
 
 	memset(lt_lights.demoted, 0, sizeof(lt_lights.demoted));
 	lt_lights.demoted_count = 0;
+	memset(lt_lights.demoted_place, 0, sizeof(lt_lights.demoted_place));
+	lt_lights.demoted_place_count = 0;
 	for (window = 0; window < 4; window++)
 		lt_lights.fresh[window] = 1;
 }

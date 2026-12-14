@@ -1221,7 +1221,10 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 	}
 	if (forget || (fresh && input->cut && lights->list_seen))
 		lt2_lights_forget(lights);
-	/* (the list's lights seen to change: out of the set) */
+	/* (the list's lights seen to change: out of the set; in PT mode, stationary
+	lights whose power alone pulses stay in still and update their live RGB row
+	in LT2_IMAGE_LIGHTS directly so ReGIR/ReSTIR DI shades them without demoting
+	them into per-pixel changing-light loops) */
 	for (index = 0; index < input->listed; index++)
 	{
 		const struct xgpu_stream_lt_light *light = &input->list[index];
@@ -1231,7 +1234,44 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 		if (light->kind != XGPU_LT_LIGHT_POINT && light->kind != XGPU_LT_LIGHT_SPOT &&
 			light->kind != XGPU_LT_LIGHT_PANEL)
 			continue;
-		if ((bits & SCENE_LIGHT_DEMOTED) ||
+		if (input->path_traced)
+		{
+			int moved = (bits & (SCENE_LIGHT_DEMOTED_PLACE | SCENE_LIGHT_PLACE)) != 0u;
+
+			if (moved)
+			{
+				lt2_demote(lights, light->id);
+				at = lt2_still_find(lights, light->id);
+				if (at >= 0)
+					lt2_still_remove(lights, at);
+			}
+			else if ((bits & (SCENE_LIGHT_POWER | SCENE_LIGHT_DEMOTED)) != 0u)
+			{
+				at = lt2_still_find(lights, light->id);
+				if (at >= 0)
+				{
+					float (*row)[4] = lights->rows[LT2_LIGHT_ROW_STILL + at];
+
+					if (light->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT)
+					{
+						float r = light->fixture_power_r, g = light->fixture_power_g, b = light->fixture_power_b;
+
+						row[1][0] = r * light->power_scale;
+						row[1][1] = g * light->power_scale;
+						row[1][2] = b * light->power_scale;
+						row[0][3] = lt_fixture_reach(fmaxf(r, fmaxf(g, b)));
+					}
+					else
+					{
+						row[1][0] = light->power[0];
+						row[1][1] = light->power[1];
+						row[1][2] = light->power[2];
+						row[0][3] = light->range > 0.0f ? light->range : 0.0f;
+					}
+				}
+			}
+		}
+		else if ((bits & SCENE_LIGHT_DEMOTED) ||
 			(!(bits & SCENE_LIGHT_STILL) && lt2_lightmap_fixture(light) && (bits & (SCENE_LIGHT_POWER | SCENE_LIGHT_PLACE))))
 		{
 			lt2_demote(lights, light->id);
@@ -1537,10 +1577,11 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 
 			if (matched)
 				matched[record] = 1;
-			/* (still: the bake's, where its still set has it; one it has not,
-			whose gel is not there yet or past the set's room, lit as a
-			changing light meanwhile) */
-			if (input->bits && (input->bits[record] & SCENE_LIGHT_STILL) &&
+			/* (still: the bake's, where its still set has it; in PT mode every
+			light already in still — including stationary pulsing lights and
+			lightmap fixtures — is shaded live via LT2_BAKE_LAMP_STILL / ReGIR
+			and must never be duplicated into changing) */
+			if ((input->path_traced || (input->bits && (input->bits[record] & SCENE_LIGHT_STILL))) &&
 				lt2_still_ht_has(lights, still_ht, still_ht_mask, r->id))
 				continue;
 			if (r->gel_slot >= XGPU_LT_GEL_TEXTURE)
@@ -1613,8 +1654,7 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 				continue;
 			if (!(r->range > 0.0f) || !(r->power[0] > 0.0f || r->power[1] > 0.0f || r->power[2] > 0.0f))
 				continue;
-			if (input->bits && (input->bits[k] & SCENE_LIGHT_STILL) &&
-				lt2_still_ht_has(lights, still_ht, still_ht_mask, r->id))
+			if (lt2_still_ht_has(lights, still_ht, still_ht_mask, r->id))
 				continue;
 			if (r->gel_slot >= XGPU_LT_GEL_TEXTURE)
 				gel = lt2_gel(lights, input, (uint32_t)(r->gel_slot - XGPU_LT_GEL_TEXTURE));

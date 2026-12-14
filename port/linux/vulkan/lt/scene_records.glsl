@@ -156,7 +156,8 @@
 #define SCENE_LIGHT_POWER 2u      // its power or colour differs
 #define SCENE_LIGHT_PLACE 4u      // its position, frame, cone or range differs
 #define SCENE_LIGHT_STILL 8u      // STILL_FLAG given and never seen to change this map
-#define SCENE_LIGHT_DEMOTED 16u   // STILL_FLAG given but seen to change: sticky for the map
+#define SCENE_LIGHT_DEMOTED 16u       // STILL_FLAG given but seen to change: sticky for the map
+#define SCENE_LIGHT_DEMOTED_PLACE 32u // STILL_FLAG given and its place, kind or gel changed: sticky for the map
 
 #if !defined(GL_SPIRV) && !defined(VULKAN)
 // ---------- C alone

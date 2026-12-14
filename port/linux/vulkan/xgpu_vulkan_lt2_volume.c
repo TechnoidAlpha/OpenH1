@@ -527,7 +527,8 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	lit = volume.lit >= 0.0f ? volume.lit : fog[3][1];
 	own.mode[0] = lit;
 	own.mode[1] = fog[3][0];
-	own.sun[0] = fogged && lit > 0.0f && volume.sun_on ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
+	own.sun[0] = (fogged && lit > 0.0f && volume.sun_on && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
+		!xgpu_vulkan_lt2_sky_pvs_culled()) ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
 	reproj = xgpu_vulkan_lt2_lights_air_reprojected();
 	own.sun[3] = reproj ? 1 : 0;
 	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
