@@ -621,6 +621,9 @@ and its killer and their score after it (NONE: none) */
 static boolean damage_replaying_kill;
 static long damage_replaying_killer;
 static long damage_replaying_killer_score;
+/* ... and whether the host dealt it to a player's unit with no statistics:
+a death the host's game made (unit_kill_no_statistics'), no one's kill */
+static boolean damage_replaying_no_statistics;
 
 /* ---------- common */
 
@@ -1322,6 +1325,15 @@ boolean network_damage_replaying_kill(
 	void)
 {
 	return damage_replaying_kill || damage_predicting;
+}
+
+/* (duel.c) a client replaying the host's killing blow of a player's unit
+that the host dealt with no statistics (the death its game made, which
+reaches game_engine_player_killed as the player's own suicide) */
+boolean network_damage_replaying_no_statistics(
+	void)
+{
+	return damage_replaying_kill && damage_replaying_no_statistics;
 }
 
 /* (game_engine.c) a client replaying the host's killing blow: its
@@ -3602,10 +3614,13 @@ void network_damage_handle_events(
 				damage_replaying_killer = event->player_index != NO_PLAYER ?
 					distributed_player_from_byte(event->player_index) : NONE;
 				damage_replaying_killer_score = event->killer_score;
+				damage_replaying_no_statistics = victim_player_index != NONE &&
+					TEST_FLAG(damage.flags, _damage_no_statistics_bit);
 				damage_replay_kill(event->object_index, &damage, event->node_index, event->region_index,
 					event->material_index);
 				damage_replaying_kill = FALSE;
 				damage_replaying_killer = NONE;
+				damage_replaying_no_statistics = FALSE;
 				if (victim_player_index != NONE && TEST_FLAG(event->kill_flags, _damage_event_telefragged_bit))
 					players_show_telefragged(victim_player_index);
 			}
