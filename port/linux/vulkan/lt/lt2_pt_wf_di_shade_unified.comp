@@ -19,7 +19,9 @@
 #include "lt2_lights.glsl"
 #include "lt2_pt_light_change.glsl"
 #include "lt2_pt_reproject.glsl"
+#ifndef WF_DECOUPLED_VIS
 #define WF_NEED_RAY_OPS
+#endif
 #define WF_NEED_LAMPS
 #define WF_NEED_LIGHTS_DIRECT
 #define WF_NO_PRIMARY_VIS
@@ -621,8 +623,11 @@ void main()
 
                 // Compute primary ray origin AFTER spatial reuse so it does not occupy VGPRs during Pass 1/2.
                 origin = wf_primary_origin(v.p, v.face, v.owner);
+#ifndef WF_DI_RETRACE
+#define WF_DI_RETRACE 0
+#endif
 
-                if (SPEC_DECOUPLED_VIS)
+#ifdef WF_DECOUPLED_VIS
                 {
                 // Wave 54B/C: Zero-rayQueryEXT Stage 1B (indoor / no-sun views)!
                 // Evaluate direct-light candidates and stream only rays that actually require RT
@@ -632,9 +637,6 @@ void main()
                 vec3 diffuse = vec3(0.0), specular = vec3(0.0);
                 bool need_di_eval = chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE &&
                     W_final > 0.0 && !isinf(W_final) && !isnan(W_final);
-#ifndef WF_DI_RETRACE
-#define WF_DI_RETRACE 0
-#endif
                 bool di_skip_ray = (WF_DI_RETRACE == 0 && chosen_src == 0 && own_verified_clear);
                 bool has_di_ray = false;
                 bool di_is_sun = false;
@@ -963,7 +965,7 @@ void main()
                     }
                 }
                 }
-                else
+#else
                 {
                 // Wave 54C: Inline coherent sun + DI visibility path for sunlit outdoor views
                 // (SPEC_HAS_SUN == 1) where ~85-95% of pixels trace coherent sun_axis rays:
@@ -1382,6 +1384,7 @@ void main()
                     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), s_alpha));
                 }
                 }
+#endif
             }
 
             // Phase 3: Fused bounce ray generation using PtVertex v and origin already in registers.
@@ -1600,11 +1603,13 @@ void main()
         lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
         lt2_buffers[WF_BUF_COUNTS].words[curr_vis] = 1u;
     }
-    if (!SPEC_DECOUPLED_VIS && any(notEqual(subgroupBallot(saw_sun), uvec4(0u))) && subgroupElect())
+#ifndef WF_DECOUPLED_VIS
+    if (any(notEqual(subgroupBallot(saw_sun), uvec4(0u))) && subgroupElect())
     {
         lt2_buffers[WF_BUF_COUNTS].words[13] = 1u;
         lt2_buffers[WF_BUF_COUNTS].words[curr_vis + 1u] = 1u;
     }
+#endif
 
     uint local_off = 0u;
     if (ray_sort)

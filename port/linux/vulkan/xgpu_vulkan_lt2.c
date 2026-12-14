@@ -1074,6 +1074,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		return;
 	if (!strcmp(base_name, "lt2_pt_wf_di_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_di_shade_unified_decoupled.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_fused.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
@@ -3254,7 +3255,10 @@ void xgpu_vulkan_lt2_prepare(void)
 			xgpu_vulkan_lt2_kernel_prepare(pt.unified_di_on ? "lt2_pt_wf_di_shade_unified.comp" :
 				"lt2_pt_wf_di_shade.comp");
 			if (pt.unified_di_on)
+			{
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_shade_unified_decoupled.comp");
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_vis.comp");
+			}
 			if (pt.fused_di_on)
 			{
 				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_fused.comp@32");
@@ -4666,14 +4670,13 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			if (!lt2_fill(frame, slot_counts, 0, use_ray_sort ? 576u : 64u, 0, NULL))
 				return 0;
 			{
-				char di_shade_key[48];
+				char di_shade_key[64];
 				const char *di_shade_kernel;
 				int has_sun = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
 					!pt.sun_absent_this_frame;
-				/* Wave 54C: Decouple rayQueryEXT into compacted indirect lt2_pt_wf_di_vis.comp on
-				 * indoor / no-sun views (~70% own_verified_clear -> 3x warp compaction, -0.42 ms on
-				 * 8060S & -0.16 ms on 4090); keep inline sun+DI on sunlit outdoor views where ~90%
-				 * of lanes trace coherent sun_axis rays without 72 B/px queue round-trip. */
+				/* Wave 54C: Compile-time zero-rayQueryEXT variant (no GL_EXT_ray_query -> saves
+				 * 4 KB RADV BVH LDS stack per workgroup!) + compacted indirect lt2_pt_wf_di_vis.comp
+				 * on indoor / no-sun views; keep inline sun+DI on sunlit outdoor views. */
 				int use_di_vis = pt.unified_di_on && !use_fused_di && !has_sun;
 
 				if (use_di_vis && !lt2_fill(frame, slot_counts, 276u * 4u, 20u, 0, NULL))
@@ -4696,10 +4699,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 						(use_fused_resolve ? 2u : 0u) |
 						(use_ray_sort ? 4u : 0u) |
 						(rr ? 8u : 0u) |
-						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u) |
-						(use_di_vis ? 32u : 0u);
+						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u);
 
-					snprintf(di_shade_key, sizeof(di_shade_key), "lt2_pt_wf_di_shade_unified.comp@%x", shade_spec);
+					snprintf(di_shade_key, sizeof(di_shade_key), "%s@%x",
+						use_di_vis ? "lt2_pt_wf_di_shade_unified_decoupled.comp" : "lt2_pt_wf_di_shade_unified.comp",
+						shade_spec);
 					di_shade_kernel = di_shade_key;
 				}
 				else

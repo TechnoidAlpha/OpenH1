@@ -90,7 +90,8 @@ LT2_KERNELS.extend([("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]),
                     ("lt2_pt_native_scatter_comp_spirv", "lt2_pt.comp", ["PT_NATIVE_SCATTER"]),
                     ("lt2_pt_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_NATIVE_TRACE"]),
                     ("lt2_pt_rr_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_RR", "PT_NATIVE_TRACE"]),
-                    ("lt2_pt_wf_trace_posfetch_comp_spirv", "lt2_pt_wf_trace.comp", ["LT_POS_FETCH"])])
+                    ("lt2_pt_wf_trace_posfetch_comp_spirv", "lt2_pt_wf_trace.comp", ["LT_POS_FETCH"]),
+                    ("lt2_pt_wf_di_shade_unified_decoupled_comp_spirv", "lt2_pt_wf_di_shade_unified.comp", ["WF_DECOUPLED_VIS"])])
 # (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
 # (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
 # radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are
@@ -122,6 +123,8 @@ def kernel_name(source: str, defines=()) -> str:
         stem += "_secondary"
     if "LT_POS_FETCH" in defines:
         stem += "_posfetch"
+    if "WF_DECOUPLED_VIS" in defines:
+        stem += "_decoupled"
     return stem + dot + suffix
 
 
