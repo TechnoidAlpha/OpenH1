@@ -492,9 +492,10 @@ int xgpu_vulkan_pt_on(void)
 			const char *fused_di = getenv("HALO_PT_FUSED_DI");
 			const char *clean_guides = getenv("HALO_PT_RR_CLEAN_GUIDES");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
-			/* Keep fused DI opt-in (HALO_PT_FUSED_DI=1): RTX 4090 A/B showed split di_unified +
-			 * di_shade_unified beats fused DI by 0.19-0.56 ms due to Ada VGPR occupancy. */
-			pt.fused_di_on = pt.wavefront && pt.unified_di_on && fused_di && !strcmp(fused_di, "1");
+			/* Wave 41: Single-pass fused DI + 0-cycle 8x8 LDS spatial reuse + bounce raygen
+			 * eliminates WF_IMG_DI_RES_TEMP (-133 MB/frame), duplicate G-buffer decode (-203 MB/frame),
+			 * and one full-screen dispatch/barrier (set HALO_PT_FUSED_DI=0 to force split DI). */
+			pt.fused_di_on = pt.wavefront && pt.unified_di_on && !(fused_di && !strcmp(fused_di, "0"));
 			pt.clean_guides_on = !(clean_guides && !strcmp(clean_guides, "0"));
 			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
 		}
@@ -1053,6 +1054,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		return;
 	if (!strcmp(base_name, "lt2_pt_wf_di_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_di_fused.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_resolve.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
@@ -3230,7 +3232,12 @@ void xgpu_vulkan_lt2_prepare(void)
 			xgpu_vulkan_lt2_kernel_prepare(pt.unified_di_on ? "lt2_pt_wf_di_shade_unified.comp" :
 				"lt2_pt_wf_di_shade.comp");
 			if (pt.fused_di_on)
-				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_fused.comp");
+			{
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_fused.comp@32");
+				xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_fused.comp@33");
+				if (pt.rr)
+					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_di_fused.comp@3b");
+			}
 			xgpu_vulkan_lt2_kernel_prepare("lt2_pt_lamp_grid.comp");
 			if (pt.ray_sort_on)
 			{
@@ -3723,7 +3730,7 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 		pt.di_half_res = half_res;
 	}
 
-	uint8_t di_res_fmt = (pt.unified_di_on && !pt.fused_di_on) ?
+	uint8_t di_res_fmt = pt.unified_di_on ?
 		XGPU_VULKAN_FORMAT_RG32_UINT : XGPU_VULKAN_FORMAT_RGBA32_UINT;
 
 	for (k = 0; k < 2; k++)
@@ -4148,7 +4155,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	use_fused_resolve = pt.fused_resolve_on && pt.unified_di_on && stripe_h >= rect_h &&
 		(!rr || (fuse_rr_guides && fuse_compose_ready));
 	use_half_resolve = half_res_buf && use_fused_resolve && (use_restir_gi || use_restir_spec);
-	use_fused_di = pt.fused_di_on && pt.unified_di_on && rr && stripe_h >= rect_h && !pt.probe_xy;
+	use_fused_di = pt.fused_di_on && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy;
 
 	memset(&wf, 0, sizeof(wf));
 	memcpy(wf.seed, base->seed, sizeof(wf.seed));
@@ -4396,7 +4403,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	 * runs once per frame before Stage 1A (131K coherent BVH descents = ~0.08 ms on 4090 / ~0.25 ms
 	 * on 8060S) so Stage 1A does O(1) L2-resident cell reads instead of millions of per-pixel BVH walks. */
 	int use_regir = 0;
-	if (pt.regir_on && pt.unified_di_on && !use_fused_di && use_lamp_bvh && !use_secondary &&
+	if (pt.regir_on && pt.unified_di_on && use_lamp_bvh && !use_secondary &&
 		xgpu_vulkan_lt2_bake_lamp_count() > 64u)
 	{
 		const uint32_t regir_bytes = (16u + 4096u * 32u * 2u) * 4u;
@@ -4509,7 +4516,17 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				const char *di_shade_kernel;
 
 				if (use_fused_di)
-					di_shade_kernel = "lt2_pt_wf_di_fused.comp";
+				{
+					uint32_t fused_spec = ((xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled()) ? 1u : 0u) |
+						(use_fused_resolve ? 2u : 0u) |
+						(use_ray_sort ? 4u : 0u) |
+						(rr ? 8u : 0u) |
+						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u) |
+						(use_regir ? 32u : 0u);
+
+					snprintf(di_shade_key, sizeof(di_shade_key), "lt2_pt_wf_di_fused.comp@%x", fused_spec);
+					di_shade_kernel = di_shade_key;
+				}
 				else if (pt.unified_di_on)
 				{
 					uint32_t shade_spec = ((xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled()) ? 1u : 0u) |
