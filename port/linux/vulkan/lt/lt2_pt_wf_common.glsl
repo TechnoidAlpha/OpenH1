@@ -39,6 +39,7 @@
 #define WF_FLAG_HALF_RES_BUF     2097152u
 #define WF_FLAG_CHECKER_DI       4194304u
 #define WF_FLAG_PT_NATIVE_GBUF   8388608u
+#define WF_FLAG_QUAD_DI          16777216u
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
@@ -351,22 +352,48 @@ int wf_checker_parity(int y, uint frame_idx)
     return (y ^ int(frame_idx)) & 1;
 }
 
+// Wave 65: 2x2 rotating-quad primary DI offset: (0,0) -> (1,1) -> (1,0) -> (0,1).
+ivec2 wf_quad_offset(uint frame_idx)
+{
+    uint p = frame_idx & 3u;
+    return ivec2(int(((p >> 1u) ^ p) & 1u), int(p & 1u));
+}
+
 ivec2 wf_di_coord(ivec2 pixel)
 {
+    if ((own.seed.w & WF_FLAG_QUAD_DI) != 0u)
+        return (pixel - pass.rectangle.xy) >> 1;
     return (own.seed.w & WF_FLAG_CHECKER_DI) != 0u
         ? ivec2((pixel.x - pass.rectangle.x) >> 1, pixel.y - pass.rectangle.y)
         : pixel;
 }
 
-// Wave 32/44: Half-res (W/2 x H/2) diffuse GI anchor relative to pass.rectangle.xy.
+// Wave 32/44/65: Half-res (W/2 x H/2) diffuse GI anchor relative to pass.rectangle.xy.
+// In 2x2 rotating-quad DI mode, every dispatched active pixel IS the W/2 x H/2 anchor.
 // In 2x1 checkerboard DI mode, every even row has exactly one active pixel per 2 columns
 // (alternating between even and odd X each frame), aligning 1:1 with the W/2 x H/2 GI grid.
 bool wf_gi_half_anchor(ivec2 pixel)
 {
+    if ((own.seed.w & WF_FLAG_QUAD_DI) != 0u)
+        return true;
     ivec2 rel = pixel - pass.rectangle.xy;
     if ((own.seed.w & WF_FLAG_CHECKER_DI) != 0u)
         return (rel.y & 1) == 0 && ((rel.x ^ pixel.y ^ int(own.seed.x)) & 1) == 0;
     return ((uint(rel.x) | uint(rel.y)) & 1u) == 0u;
+}
+
+// Wave 65: Pixel-map linear index — compacted to (W/2 x H/2) in 2x2 rotating-quad mode
+// (single-stripe guaranteed by use_half_resolve), full-res stripe index otherwise.
+uint wf_pmap_index(ivec2 pixel)
+{
+    if ((own.seed.w & WF_FLAG_QUAD_DI) != 0u)
+    {
+        uint half_w = uint((pass.rectangle.z - pass.rectangle.x + 1) >> 1);
+        ivec2 hp = (pixel - pass.rectangle.xy) >> 1;
+        return uint(hp.y) * half_w + uint(hp.x);
+    }
+    return uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
+        uint(pixel.x - pass.rectangle.x);
 }
 
 // Wave 38: Half-res (W/2 x H/2) reservoir coordinate when WF_FLAG_HALF_RES_BUF is set
@@ -1397,6 +1424,78 @@ bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough
     // hemisphere sanity check on per-texel bump normals so subpixel jitter on bump-mapped
     // Forerunner walls doesn't reset M to 1 every frame (p_hat evaluates the exact bump normal).
     return dot(nb0, nb1) >= (rough0 < 0.12 ? 0.55 : 0.35);
+}
+
+// Wave 65: 2D half-res previous-surface lookup for 2x2 rotating-quad DI.
+// Reads ONLY L2-hot WF_IMG_HALF_SURF_PREV (33 MB vs 132 MB DI_SURF_PREV) with
+// 2D silhouette fallback (horizontal, vertical, diagonal) on edge pixels.
+bool wf_quad_prev_surf(uvec4 curr_surf, ivec2 prev_full, float exp_d, float curr_rough,
+    uint prev_frame_idx, out ivec2 out_px, out ivec2 out_half, out uvec4 out_surf)
+{
+    ivec2 rect_xy = pass.rectangle.xy;
+    ivec2 rect_max = pass.rectangle.zw - 1;
+    ivec2 half_max = max(((pass.rectangle.zw - rect_xy + 1) >> 1) - 1, ivec2(0));
+    ivec2 prev_off = wf_quad_offset(prev_frame_idx);
+    ivec2 h0 = clamp((prev_full - rect_xy) >> 1, ivec2(0), half_max);
+    ivec2 pa0 = min(rect_xy + (h0 << 1) + prev_off, rect_max);
+    uvec4 s0 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h0);
+    if (s0.z != 0u && wf_di_surf_match(curr_surf, s0, exp_d, curr_rough))
+    {
+        out_px = pa0;
+        out_half = h0;
+        out_surf = s0;
+        return true;
+    }
+    ivec2 d = clamp(prev_full - pa0, ivec2(-1), ivec2(1));
+    if (d.x != 0)
+    {
+        ivec2 h1 = h0 + ivec2(d.x, 0);
+        if (h1.x >= 0 && h1.x <= half_max.x)
+        {
+            uvec4 s1 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h1);
+            if (s1.z != 0u && wf_di_surf_match(curr_surf, s1, exp_d, curr_rough))
+            {
+                out_px = min(rect_xy + (h1 << 1) + prev_off, rect_max);
+                out_half = h1;
+                out_surf = s1;
+                return true;
+            }
+        }
+    }
+    if (d.y != 0)
+    {
+        ivec2 h2 = h0 + ivec2(0, d.y);
+        if (h2.y >= 0 && h2.y <= half_max.y)
+        {
+            uvec4 s2 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h2);
+            if (s2.z != 0u && wf_di_surf_match(curr_surf, s2, exp_d, curr_rough))
+            {
+                out_px = min(rect_xy + (h2 << 1) + prev_off, rect_max);
+                out_half = h2;
+                out_surf = s2;
+                return true;
+            }
+        }
+    }
+    if (d.x != 0 && d.y != 0)
+    {
+        ivec2 h3 = h0 + d;
+        if (h3.x >= 0 && h3.x <= half_max.x && h3.y >= 0 && h3.y <= half_max.y)
+        {
+            uvec4 s3 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h3);
+            if (s3.z != 0u && wf_di_surf_match(curr_surf, s3, exp_d, curr_rough))
+            {
+                out_px = min(rect_xy + (h3 << 1) + prev_off, rect_max);
+                out_half = h3;
+                out_surf = s3;
+                return true;
+            }
+        }
+    }
+    out_px = pa0;
+    out_half = h0;
+    out_surf = s0;
+    return false;
 }
 
 uint wf_pack_u10_rgb(vec3 c)

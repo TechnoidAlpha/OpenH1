@@ -176,13 +176,19 @@ void main()
     uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
 
     bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
+    bool quad_di = (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
+    ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
     int px_y = int(swz_gid.y) + int(own.wf.x);
     int px_par = checker ? wf_checker_parity(px_y, own.seed.x) : 0;
-    ivec2 pixel = checker
-        ? ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + px_par, px_y)
-        : ivec2(int(swz_gid.x) + pass.rectangle.x, px_y);
+    ivec2 pixel = quad_di
+        ? min(pass.rectangle.xy + (ivec2(swz_gid) << 1) + wf_quad_offset(own.seed.x), pass.rectangle.zw - 1)
+        : (checker
+            ? ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + px_par, px_y)
+            : ivec2(int(swz_gid.x) + pass.rectangle.x, px_y));
     ivec2 di_px = wf_di_coord(pixel);
-    bool in_stripe = pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y);
+    bool in_stripe = quad_di
+        ? (int(swz_gid.x) < half_size.x && int(swz_gid.y) < half_size.y)
+        : (pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y));
 
     bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
@@ -237,7 +243,7 @@ void main()
     // Wave 64: In direct PT-native G-buffer mode, prepass already emitted DI_SURF + PT_MAT
     // for every pixel, so skip partner unpacking completely!
     bool pt_native = (own.seed.w & WF_FLAG_PT_NATIVE_GBUF) != 0u;
-    if (checker)
+    if (checker && !quad_di)
     {
         ivec2 partner = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (px_par ^ 1), px_y);
         if (partner.x < pass.rectangle.z && partner.y < int(own.wf.y))
@@ -318,8 +324,10 @@ void main()
     uvec2 res0 = uvec2(WF_DI_PACK_NONE, 0u);
 
     uint tile_phase = ((swz_wg.x & 1u) + ((swz_wg.y & 1u) << 1u)) + own.seed.x;
+    bool ver_cadence = quad_di ? ((tile_phase & 1u) != 0u) : ((tile_phase & 3u) != 0u);
     ivec2 half_px = (pixel - pass.rectangle.xy) >> 1;
-    bool is_half_anchor = ((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0);
+    bool is_half_anchor = quad_di ||
+        (((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0));
     float total = wf_lamp_float(2u);
 
     if (in_stripe && pt_native)
@@ -368,7 +376,7 @@ void main()
 
                 vec3 vp_m = vec3(0.0);
                 bool have_vp_m = false;
-                bool can_fast_skip = ((tile_phase & 3u) != 0u) &&
+                bool can_fast_skip = ver_cadence &&
                     (own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) == (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY) &&
                     pass.size.w == 0 && count > 0u && total > 0.0 && (rough_m >= 0.20);
                 if (can_fast_skip)
@@ -391,7 +399,12 @@ void main()
                     {
                         uvec4 ps = uvec4(0u);
                         bool ok_s = false;
-                        if (checker)
+                        ivec2 prev_hm = ivec2(0);
+                        if (quad_di)
+                        {
+                            ok_s = wf_quad_prev_surf(surf0, prev_m, exp_m, rough_m, own.seed.x - 1u, prev_m, prev_hm, ps);
+                        }
+                        else if (checker)
                         {
                             int pp = wf_checker_parity(prev_m.y, own.seed.x - 1u);
                             ivec2 pa = ivec2(pass.rectangle.x + ((prev_m.x - pass.rectangle.x) & ~1) + pp, prev_m.y);
@@ -421,10 +434,11 @@ void main()
                             ok_s = wf_di_surf_match(surf0, ps, exp_m, rough_m);
                         }
                         if (ok_s && ps.w == 0u && abs(wf_surf_roughness(ps) - rough_m) <= 0.08 &&
+                            (!quad_di || abs(uintBitsToFloat(ps.z) - exp_m) <= 0.01 * max(exp_m, 0.001)) &&
                             (!checker || (ps.y >> 16u) == b16 ||
-                             dot(wf_unpack_bump16(b16), wf_unpack_bump16(ps.y >> 16u)) > 0.96))
+                             dot(wf_unpack_bump16(b16), wf_unpack_bump16(ps.y >> 16u)) > (quad_di ? 0.98 : 0.96)))
                         {
-                            uvec2 pr = lt2_fetch_uint(WF_IMG_DI_RES_PREV, wf_di_coord(prev_m)).xy;
+                            uvec2 pr = lt2_fetch_uint(WF_IMG_DI_RES_PREV, quad_di ? prev_hm : wf_di_coord(prev_m)).xy;
                             uint pm = wf_di_rg32_M(pr);
                             uint pcls = wf_di_rg32_cls(pr);
                             uint pidx = wf_di_rg32_idx(pr);
@@ -595,7 +609,7 @@ void main()
                 // reconstruction and ReGIR/BVH/MIS in Phase 1+2.
                 vec3 vp_m = vec3(0.0);
                 bool have_vp_m = false;
-                bool can_fast_skip = ((tile_phase & 3u) != 0u) &&
+                bool can_fast_skip = ver_cadence &&
                     (own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) == (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY) &&
                     pass.size.w == 0 && count > 0u && total > 0.0 && (rough_m >= 0.20);
                 if (can_fast_skip)
@@ -618,7 +632,12 @@ void main()
                     {
                         uvec4 ps = uvec4(0u);
                         bool ok_s = false;
-                        if (checker)
+                        ivec2 prev_hm = ivec2(0);
+                        if (quad_di)
+                        {
+                            ok_s = wf_quad_prev_surf(surf0, prev_m, exp_m, rough_m, own.seed.x - 1u, prev_m, prev_hm, ps);
+                        }
+                        else if (checker)
                         {
                             int pp = wf_checker_parity(prev_m.y, own.seed.x - 1u);
                             ivec2 pa = ivec2(pass.rectangle.x + ((prev_m.x - pass.rectangle.x) & ~1) + pp, prev_m.y);
@@ -648,10 +667,11 @@ void main()
                             ok_s = wf_di_surf_match(surf0, ps, exp_m, rough_m);
                         }
                         if (ok_s && ps.w == 0u && abs(wf_surf_roughness(ps) - rough_m) <= 0.08 &&
+                            (!quad_di || abs(uintBitsToFloat(ps.z) - exp_m) <= 0.01 * max(exp_m, 0.001)) &&
                             (!checker || (ps.y >> 16u) == b16 ||
-                             dot(wf_unpack_bump16(b16), wf_unpack_bump16(ps.y >> 16u)) > 0.96))
+                             dot(wf_unpack_bump16(b16), wf_unpack_bump16(ps.y >> 16u)) > (quad_di ? 0.98 : 0.96)))
                         {
-                            uvec2 pr = lt2_fetch_uint(WF_IMG_DI_RES_PREV, wf_di_coord(prev_m)).xy;
+                            uvec2 pr = lt2_fetch_uint(WF_IMG_DI_RES_PREV, quad_di ? prev_hm : wf_di_coord(prev_m)).xy;
                             uint pm = wf_di_rg32_M(pr);
                             uint pcls = wf_di_rg32_cls(pr);
                             uint pidx = wf_di_rg32_idx(pr);
@@ -810,12 +830,17 @@ void main()
             else
                 got_prev_p2 = previous_pixel(pixel, v.p, v.owner, guide_w, prev);
         }
+        ivec2 prev_h = ivec2(0);
         if (got_prev_p2)
         {
             float depth = uintBitsToFloat(surf0.z);
             float expected = (cam_still_p2 || lt2_first_person(v.owner)) ? depth : length(v.p - pass.previous[0].xyz);
             bool surf_ok = false;
-            if (checker)
+            if (quad_di)
+            {
+                surf_ok = wf_quad_prev_surf(surf0, prev, expected, v.roughness, own.seed.x - 1u, prev, prev_h, prev_surf);
+            }
+            else if (checker)
             {
                 int prev_par = wf_checker_parity(prev.y, own.seed.x - 1u);
                 ivec2 prev_act = ivec2(pass.rectangle.x + ((prev.x - pass.rectangle.x) & ~1) + prev_par, prev.y);
@@ -849,7 +874,7 @@ void main()
             }
             if (surf_ok)
             {
-                prev_res = lt2_fetch_uint(WF_IMG_DI_RES_PREV, wf_di_coord(prev)).xy;
+                prev_res = lt2_fetch_uint(WF_IMG_DI_RES_PREV, quad_di ? prev_h : wf_di_coord(prev)).xy;
                 uint cls = wf_di_rg32_cls(prev_res);
                 uint index = wf_di_rg32_idx(prev_res);
                 has_prev = wf_di_rg32_M(prev_res) != 0u && (cls == WF_DI_CLASS_NONE ||
@@ -882,10 +907,10 @@ void main()
             (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
             wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC &&
             abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
-            ((tile_phase & 3u) != 0u))
+            ver_cadence)
         {
             bool bump_ok = !checker || (prev_surf.y >> 16u) == (surf0.y >> 16u) ||
-                dot(v.n, wf_unpack_bump16(prev_surf.y >> 16u)) > 0.96;
+                dot(v.n, wf_unpack_bump16(prev_surf.y >> 16u)) > (quad_di ? 0.98 : 0.96);
             if (bump_ok)
             {
                 if (v.roughness >= 0.20)
@@ -1056,7 +1081,7 @@ void main()
                         (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
                         v.owner == 0u && prev_surf.w == 0u &&
                         chosen_cls == wf_di_rg32_cls(prev_res) && chosen_payload == wf_di_rg32_idx(prev_res) &&
-                        ((tile_phase & 3u) != 0u);
+                        ver_cadence;
                 }
             }
 
@@ -1070,8 +1095,14 @@ void main()
                 float prev_W = wf_di_rg32_W(prev_res);
                 uint prev_u_pack = wf_di_rg32_u16(prev_res);
                 vec3 dcam_di = pass.camera[0].xyz - pass.previous[0].xyz;
-                bool same_pose_di = v.owner == 0u && all(equal(prev, pixel)) && all(equal(prev_surf, surf0)) &&
-                    dot(dcam_di, dcam_di) < 1.0e-6;
+                bool same_pose_di = v.owner == 0u && dot(dcam_di, dcam_di) < 1.0e-6 &&
+                    ((all(equal(prev, pixel)) && all(equal(prev_surf, surf0))) ||
+                     ((checker || quad_di) &&
+                      (quad_di ? all(equal(prev_h, half_px)) : (prev.y == pixel.y && abs(prev.x - pixel.x) <= 1)) &&
+                      prev_surf.w == 0u && prev_surf.x == surf0.x &&
+                      ((prev_surf.y & 0xFFFFu) == (surf0.y & 0xFFFFu)) &&
+                      ((prev_surf.y >> 16u) == (surf0.y >> 16u) || dot(v.n, wf_unpack_bump16(prev_surf.y >> 16u)) > 0.995) &&
+                      abs(uintBitsToFloat(prev_surf.z) - uintBitsToFloat(surf0.z)) <= 0.005 * uintBitsToFloat(surf0.z)));
 
                 float fM0 = float(M_curr);
                 float fM1 = float(prev_M);
@@ -1159,7 +1190,7 @@ void main()
                     bool static_bsp = (v.owner == 0u) && (prev_surf.w == 0u) && prev_verified &&
                         ((own.seed.w & WF_FLAG_PLAYABLE) != 0u);
                     bool will_spatial = (M_curr < 4u) || (v.roughness < 0.30 && M_curr < 8u);
-                    verified_clear = static_bsp && !will_spatial && ((tile_phase & 3u) != 0u);
+                    verified_clear = static_bsp && !will_spatial && ver_cadence;
                 }
             }
 
@@ -1255,13 +1286,18 @@ void main()
                     if (dx == 0 && dy == 0)
                         dx = 1;
                     ivec2 nxy = clamp(local_xy + ivec2(dx, dy), ivec2(0), ivec2(7));
-                    int qy = int(swz_wg.y * gl_WorkGroupSize.y) + nxy.y + int(own.wf.x);
+                    ivec2 nh = ivec2(swz_wg * gl_WorkGroupSize.xy) + nxy;
+                    int qy = nh.y + int(own.wf.x);
                     int q_par = checker ? wf_checker_parity(qy, own.seed.x) : 0;
-                    int qx = checker
-                        ? (pass.rectangle.x + ((int(swz_wg.x * gl_WorkGroupSize.x) + nxy.x) << 1) + q_par)
-                        : (pass.rectangle.x + int(swz_wg.x * gl_WorkGroupSize.x) + nxy.x);
-                    ivec2 q = ivec2(qx, qy);
-                    if (!all(equal(nxy, local_xy)) && inside(q, pass.rectangle) && inside(q, pass.corners))
+                    ivec2 q = quad_di
+                        ? min(pass.rectangle.xy + (nh << 1) + wf_quad_offset(own.seed.x), pass.rectangle.zw - 1)
+                        : (checker
+                            ? ivec2(pass.rectangle.x + (nh.x << 1) + q_par, qy)
+                            : ivec2(pass.rectangle.x + nh.x, qy));
+                    bool q_valid = !all(equal(nxy, local_xy)) &&
+                        (!quad_di || (nh.x < half_size.x && nh.y < half_size.y)) &&
+                        inside(q, pass.rectangle) && inside(q, pass.corners);
+                    if (q_valid)
                     {
                         uint qid = uint(nxy.y * 8 + nxy.x);
                         uvec4 sn = s_di_surf[qid];
@@ -1632,8 +1668,9 @@ void main()
                 bool matte_only = !glossy_surface || rough_spec_fold;
                 if (my_gi_anchor)
                 {
+                    uint chk_seed = quad_di ? (own.seed.x ^ (own.seed.x >> 2u)) : own.seed.x;
                     bool half_chk_off = half_res_buf && !first_person && !pure_mirror && !v.foliage &&
-                        di_hist_M >= 4u && ((((wf_res_coord(pixel).x ^ wf_res_coord(pixel).y) ^ int(own.seed.x)) & 1) != 0);
+                        di_hist_M >= 4u && ((((wf_res_coord(pixel).x ^ wf_res_coord(pixel).y) ^ int(chk_seed)) & 1) != 0);
                     checker_skip = half_chk_off;
                 }
                 else
@@ -1823,8 +1860,7 @@ void main()
             (own.seed.w & (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF | WF_FLAG_RR)) == (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF) &&
             skip_pmap && ray_count == 0u))
         {
-            uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
-                uint(pixel.x - pass.rectangle.x);
+            uint local_idx = wf_pmap_index(pixel);
             lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
                 (first_ray & WF_PMAP_FIRST_RAY_MASK) |
                 (zero_spec_draw ? WF_PMAP_FLAG_SPEC_ZERO_DRAW : 0u) |

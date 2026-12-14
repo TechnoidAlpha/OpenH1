@@ -26,7 +26,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	uint64_t number = xgpu_vulkan_frame_number();
 	uint32_t next = parity ^ 1u;
 	int spec_wf = wf_surf & 0xFF;
-	uint32_t checker_odd = (wf_surf & 0x100) ? 1048576u : 0u;
+	uint32_t checker_phase = (uint32_t)((wf_surf >> 8) & 3) << 20u;
 	uint32_t reuse = valid && !frame->cut && number == last + 1 && width == frame->width && height == frame->height &&
 		spec_wf == last_wf_surf && !memcmp(rectangle, frame->rectangle, sizeof(rectangle));
 	struct
@@ -37,9 +37,10 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	int written[3] = { PT_LIGHT_NOW, PT_SURFACE_NOW, LT2_IMAGE_COMPOSE_OUT };
 	int written_count = 2;
 	int fuse_compose = 0;
-	const char *kernel = spec_wf >= 7 ? "lt2_pt_resolve.comp@7" :
+	const char *kernel = spec_wf >= 15 ? "lt2_pt_resolve.comp@f" :
+		(spec_wf >= 7 ? "lt2_pt_resolve.comp@7" :
 		(spec_wf >= 3 ? "lt2_pt_resolve.comp@3" :
-		(spec_wf ? "lt2_pt_resolve.comp@1" : "lt2_pt_resolve.comp@0"));
+		(spec_wf ? "lt2_pt_resolve.comp@1" : "lt2_pt_resolve.comp@0")));
 	uint32_t groups[] = {
 		(uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8,
 		(uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8, 1
@@ -73,7 +74,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 	own.seed[0] = reuse;
 	own.seed[1] = wf_max_rays;
 	own.seed[2] = (uint32_t)frame->rectangle[1];
-	own.seed[3] = checker_odd;
+	own.seed[3] = checker_phase;
 	if (full_corners)
 		memcpy(own.full_corners, full_corners, sizeof(own.full_corners));
 	if (compose_into && xgpu_vulkan_image_storage(compose_into) && frame->scale == 1)

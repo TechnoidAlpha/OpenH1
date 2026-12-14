@@ -94,10 +94,16 @@ void main()
     ivec2 tile_half_origin = ivec2(swz_wg * gl_WorkGroupSize.xy);
     ivec2 half_px = tile_half_origin + local_xy;
     bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
+    bool quad_di = (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
+    ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
     int anchor_y = pass.rectangle.y + half_px.y * 2;
     int anchor_par = checker ? wf_checker_parity(anchor_y, own.seed.x) : 0;
-    ivec2 pixel = ivec2(pass.rectangle.x + half_px.x * 2 + anchor_par, anchor_y);
-    bool in_rect = pixel.x < pass.rectangle.z && pixel.y < pass.rectangle.w;
+    ivec2 pixel = quad_di
+        ? min(pass.rectangle.xy + (half_px << 1) + wf_quad_offset(own.seed.x), pass.rectangle.zw - 1)
+        : ivec2(pass.rectangle.x + half_px.x * 2 + anchor_par, anchor_y);
+    bool in_rect = quad_di
+        ? (half_px.x < half_size.x && half_px.y < half_size.y)
+        : (pixel.x < pass.rectangle.z && pixel.y < pass.rectangle.w);
 
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
     bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
@@ -134,8 +140,7 @@ void main()
 
     if (in_rect)
     {
-        uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
-            uint(pixel.x - pass.rectangle.x);
+        uint local_idx = wf_pmap_index(pixel);
         uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
         uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
         spec_zero_draw = (word & WF_PMAP_FLAG_SPEC_ZERO_DRAW) != 0u;
@@ -211,10 +216,15 @@ void main()
         if (previous_pixel(pixel, v.p, v.owner, guide.w, raw_prev))
         {
             ivec2 rel_p = max(raw_prev - pass.rectangle.xy, ivec2(0));
-            cached_prev_half = rel_p >> 1;
-            int prev_ay = pass.rectangle.y + cached_prev_half.y * 2;
-            int prev_apar = checker ? wf_checker_parity(prev_ay, own.seed.x - 1u) : 0;
-            cached_prev_px = ivec2(pass.rectangle.x + cached_prev_half.x * 2 + prev_apar, prev_ay);
+            cached_prev_half = clamp(rel_p >> 1, ivec2(0), max(half_size - 1, ivec2(0)));
+            if (quad_di)
+                cached_prev_px = min(pass.rectangle.xy + (cached_prev_half << 1) + wf_quad_offset(own.seed.x - 1u), pass.rectangle.zw - 1);
+            else
+            {
+                int prev_ay = pass.rectangle.y + cached_prev_half.y * 2;
+                int prev_apar = checker ? wf_checker_parity(prev_ay, own.seed.x - 1u) : 0;
+                cached_prev_px = ivec2(pass.rectangle.x + cached_prev_half.x * 2 + prev_apar, prev_ay);
+            }
             if (inside(cached_prev_px, pass.rectangle) && inside(cached_prev_px, pass.previous_corners))
             {
                 cached_prev_surf = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, cached_prev_half);
@@ -507,7 +517,9 @@ void main()
                     uint qid = uint(nxy.y * 8 + nxy.x);
                     ivec2 nh = tile_half_origin + nxy;
                     int qy = pass.rectangle.y + nh.y * 2;
-                    ivec2 q = ivec2(pass.rectangle.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
+                    ivec2 q = quad_di
+                        ? min(pass.rectangle.xy + (nh << 1) + wf_quad_offset(own.seed.x), pass.rectangle.zw - 1)
+                        : ivec2(pass.rectangle.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
                     uvec4 sq = s_surf[qid];
                     uvec4 source = s_res_pos[qid];
                     float dq = uintBitsToFloat(sq.z);
@@ -885,7 +897,9 @@ void main()
                     uint qid = uint(nxy.y * 8 + nxy.x);
                     ivec2 nh = tile_half_origin + nxy;
                     int qy = pass.rectangle.y + nh.y * 2;
-                    ivec2 q = ivec2(pass.rectangle.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
+                    ivec2 q = quad_di
+                        ? min(pass.rectangle.xy + (nh << 1) + wf_quad_offset(own.seed.x), pass.rectangle.zw - 1)
+                        : ivec2(pass.rectangle.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
                     uvec4 sq = s_surf[qid];
                     float dq = uintBitsToFloat(sq.z);
                     if (!(dq > 0.0) || sq.w != v.owner || abs(dq - depth0) > 0.03 * max(depth0, 0.001))
