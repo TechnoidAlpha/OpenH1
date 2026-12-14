@@ -203,11 +203,11 @@ void main()
     uint prev_M_hint = has_prev ? (prev_res.w & 0xffffu) : 0u;
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
 
-    // Wave 26 Pillar B: 8x8 tile-coherent 1-in-2 alternating fresh DI refresh on converged
-    // verified static BSP surfaces (prev_M >= 12). When (tile_phase & 1) != 0, skip fresh
-    // ReGIR/BVH draws, Ray 1, and prev-vertex MIS with zero warp divergence and zero bias
-    // (M_fresh = 0 -> W_curr = prev_W); active tiles still refresh every 2nd frame and
-    // re-validate dynamic occluders on the 4-frame Ray 2 cadence.
+    // Wave 26/35 Pillar B: 8x8 tile-coherent 3-of-4 alternating fresh DI skip on converged
+    // verified static BSP surfaces (prev_M >= 12). When (tile_phase & 3) != 0, skip fresh
+    // ReGIR/BVH draws and pass the verified static temporal reservoir directly through with
+    // zero warp divergence and zero bias (M_fresh = 0 -> W_curr = prev_W); active tiles still
+    // refresh every 4th frame (15-40 Hz) and re-validate dynamic occluders on the 4-frame cadence.
     uint tile_phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
     bool fresh_skip = false;
     if (has_prev && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
@@ -215,9 +215,9 @@ void main()
         (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u &&
         (prev_res.x >> 30u) == WF_DI_CLASS_STATIC && uintBitsToFloat(prev_res.z) > 0.0 &&
         abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
-        ((tile_phase & 1u) != 0u))
+        ((tile_phase & 3u) != 0u))
     {
-        if (v.roughness >= 0.35)
+        if (v.roughness >= 0.20)
             fresh_skip = true;
         else
         {
@@ -484,10 +484,11 @@ void main()
         bool same_pose_di = v.owner == 0u && all(equal(prev, pixel)) && all(equal(prev_surf, surf)) &&
             dot(dcam_di, dcam_di) < 1.0e-6;
 
-        // Wave 34: Algebraic zero-eval passthrough on fresh_skip + stationary static BSP.
-        // When M_curr == 0 and w0 == 0, Bitterli MIS gives m1 = 1 and W_curr = (target * prev_W) / target = prev_W,
-        // so wf_eval_persistent() (64B lamp fetch + full GGX/area math) cancels out identically!
-        if (fresh_skip && same_pose_di && prev_cls == WF_DI_CLASS_STATIC &&
+        // Wave 34/35: Universal algebraic zero-eval passthrough on fresh_skip static BSP
+        // (both stationary and moving cameras!). Because M_curr == 0 and w0 == 0, Bitterli MIS
+        // gives m1 = 1 and W_curr = (target * prev_W) / target = prev_W identically, so
+        // wf_eval_persistent() (64B lamp fetch + full GGX/area math) cancels out completely.
+        if (fresh_skip && prev_cls == WF_DI_CLASS_STATIC &&
             prev_W > 0.0 && !isinf(prev_W) && !isnan(prev_W))
         {
             float p1_self = wf_di_source_target(prev_res.w);

@@ -3355,6 +3355,8 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
         if (dot(dl, dl) >= max_r * max_r)
             return false;
     }
+    if (shape != LT2_LIGHT_LINE && dot(v.face, l.position.xyz - v.p) + max(l.extent.x, 0.15) <= 0.0)
+        return false;
     Lt2LightMore m = lt2_light_more(row);
     if ((m.unlit != 0u && m.unlit == v.owner) || (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
         return false;

@@ -167,6 +167,10 @@ void main()
     vec3 diffuse = vec3(0.0);
     vec3 specular = vec3(0.0);
 
+    bool gi_half_mode = playable && pass.size.w == 0;
+    bool spec_half_enabled = playable && pass.size.w == 0 && (own.seed.w & WF_FLAG_RR) == 0u;
+    bool is_even_anchor = wf_gi_half_anchor(pixel);
+
     if (in_rect)
     {
         uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
@@ -185,14 +189,48 @@ void main()
 
         if (!sky_empty)
         {
-            // Wave 30: wf_primary_vertex_cached fetches WF_IMG_DI_SURF_CURR once and skips
-            // the 16 B/px WF_IMG_PT_MAT fetch whenever (surf0.w & WF_SURF_FLAG_HAS_MAT) == 0.
-            present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
-            if (present)
+            // Wave 35: Zero-WF_IMG_PT_MAT fast decode on non-anchor pixels with no bounce rays
+            // (~65-75% of all 4K pixels): reads only WF_IMG_DI_SURF_CURR (16 B/px), skipping
+            // WF_IMG_PT_MAT (16 B/px), lt2_pixel_ray(), normal unpack, and Fresnel setup.
+            bool fast_try = !is_even_anchor && ray_count == 0u && !first_person &&
+                !compose_out && !rr_guides && gi_half_mode && spec_half_enabled;
+            if (fast_try)
             {
+                surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
                 depth0 = uintBitsToFloat(surf0.y);
-                if (!(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
-                    present = false;
+                float fast_r = wf_surf_roughness(surf0);
+                if (surf0.y != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0) &&
+                    !wf_surf_two_sided(surf0) && (!spec_eligible || fast_r >= 0.20))
+                {
+                    v.face = lt2_unfold(unpackSnorm2x16(surf0.x));
+                    v.n = v.face;
+                    v.owner = surf0.z;
+                    v.roughness = fast_r;
+                    v.p = vec3(0.0);
+                    v.v = vec3(0.0);
+                    v.f0 = vec3(0.0);
+                    v.f90 = vec3(0.0);
+                    v.diffuse = vec3(1.0);
+                    v.foliage = false;
+                    words = uvec4(surf0.x, LT2_INPUT_PRESENT, surf0.y, surf0.z);
+                    present = true;
+                }
+                else if (surf0.y != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0))
+                {
+                    present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
+                }
+            }
+            else
+            {
+                // Wave 30: wf_primary_vertex_cached fetches WF_IMG_DI_SURF_CURR once and skips
+                // the 16 B/px WF_IMG_PT_MAT fetch whenever (surf0.w & WF_SURF_FLAG_HAS_MAT) == 0.
+                present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
+                if (present)
+                {
+                    depth0 = uintBitsToFloat(surf0.y);
+                    if (!(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
+                        present = false;
+                }
             }
         }
         if (present)
@@ -301,16 +339,14 @@ void main()
     bool tile_has_spec = restir_spec && ((tile_flags & 1u) != 0u);
     bool tile_has_gi = restir_gi && ((tile_flags & 2u) != 0u);
 
-    // Wave 32/33: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI + Broad-Roughness
-    // Specular (roughness >= 0.35, non-1P, non-RR) — only 16 of 64 threads per 8x8 tile
-    // (even-even pixels, plus full-res 1P weapons and sharp specular < 0.35) run ReSTIR
-    // temporal/spatial/vis. The other 48 threads skip history, reprojection, and rayQueryEXT,
-    // and bilaterally upsample the 4 surrounding even-even LDS anchors in 0-cycle shared memory.
-    bool gi_half_mode = playable && pass.size.w == 0;
-    bool gi_is_anchor = !gi_half_mode || first_person || wf_gi_half_anchor(pixel);
-    bool spec_half_enabled = playable && pass.size.w == 0 && (own.seed.w & WF_FLAG_RR) == 0u;
+    // Wave 32/33/35: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI + Broad-Roughness
+    // Specular (roughness >= 0.20, non-1P, non-RR) — only 16 of 64 threads per 8x8 tile
+    // (even-even pixels, plus full-res 1P weapons and sharp specular < 0.20) run ReSTIR
+    // temporal/spatial/vis. The other 48 threads skip WF_IMG_PT_MAT, history, reprojection,
+    // and rayQueryEXT, and bilaterally upsample the 4 surrounding even-even LDS anchors.
+    bool gi_is_anchor = !gi_half_mode || first_person || is_even_anchor;
     bool spec_half_mode = spec_half_enabled && !first_person && spec_eligible && v.roughness >= 0.20;
-    bool spec_is_anchor = !spec_half_mode || wf_gi_half_anchor(pixel);
+    bool spec_is_anchor = !spec_half_mode || is_even_anchor;
 
     // Cache temporal reprojection across Glossy and GI so dual-eligible pixels only reproject once,
     // and non-anchor matte/rough-spec pixels skip previous_pixel() + 16 B/px WF_IMG_DI_SURF_PREV completely.
@@ -330,7 +366,8 @@ void main()
     }
 
     float hit_dist = 0.0;
-    vec3 vis_origin = present ? wf_primary_origin(v.p, v.face, v.owner) : vec3(0.0);
+    vec3 vis_origin = (present && ((spec_eligible && spec_is_anchor) || (gi_eligible && gi_is_anchor)))
+        ? wf_primary_origin(v.p, v.face, v.owner) : vec3(0.0);
     bool spec_need_vis = false;
     bool spec_has_pend = false;
     bool spec_ran = false;
@@ -1217,15 +1254,28 @@ void main()
         {
             uint aid = uint((local_xy.y >> 1) * 4 + (local_xy.x >> 1));
             s_gi_upsample[aid] = (present && gi_eligible && gi_ran)
-                ? vec4(gi_raw_final, depth0)
+                ? vec4(gi_irrad_final, depth0)
                 : vec4(0.0, 0.0, 0.0, -1.0);
-            s_spec_upsample[aid] = (present && spec_eligible && spec_ran)
-                ? wf_pack_rgb9e5(spec_indirect_final)
-                : 0xFFFFFFFFu;
+            uint sp_store = 0xFFFFFFFFu;
+            if (present && spec_eligible && spec_ran)
+            {
+                sp_store = wf_pack_rgb9e5(spec_indirect_final);
+            }
+            else if (present && !spec_eligible && rough_fold && gi_ran)
+            {
+                vec3 fold_s = any(greaterThan(gi_raw_final, vec3(0.0)))
+                    ? wf_spec_env_albedo(v.f0, v.f90, v.roughness, max(dot(v.n, v.v), 0.0)) * gi_raw_final
+                    : vec3(0.0);
+                if (playable)
+                    fold_s = wf_gi_clamp_radiance(fold_s, 5.0);
+                sp_store = wf_pack_rgb9e5(max(fold_s, vec3(0.0)));
+            }
+            s_spec_upsample[aid] = sp_store;
         }
         barrier();
         bool need_gi_up = present && gi_eligible && !gi_is_anchor;
-        bool need_spec_up = present && spec_eligible && !spec_is_anchor;
+        bool need_spec_up = present && ((spec_eligible && !spec_is_anchor) ||
+            (!spec_eligible && rough_fold && gi_eligible && !gi_is_anchor));
         if (need_gi_up || need_spec_up)
         {
             int ax0 = local_xy.x & ~1;
@@ -1313,8 +1363,8 @@ void main()
             }
             if (need_gi_up)
             {
-                gi_raw_final = (w_sum_gi > 1.0e-6) ? (sum_gi / w_sum_gi) : (fb_err_gi < 1.0e20 ? fb_gi : vec3(0.0));
-                gi_irrad_final = gi_raw_final * pt_diffuse_share(v, v.n);
+                gi_irrad_final = (w_sum_gi > 1.0e-6) ? (sum_gi / w_sum_gi) : (fb_err_gi < 1.0e20 ? fb_gi : vec3(0.0));
+                gi_raw_final = vec3(0.0);
                 apply_gi = true;
             }
             if (need_spec_up)
