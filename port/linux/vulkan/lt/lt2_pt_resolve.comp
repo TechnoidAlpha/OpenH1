@@ -286,8 +286,8 @@ void main()
                     }
                 }
             }
-            bool converged = have_hist && hist_frames >= 6u;
-            bool deep_conv = have_hist && hist_frames >= 12u;
+            bool converged = have_hist && hist_frames >= 4u;
+            bool deep_conv = have_hist && hist_frames >= 8u;
             count = deep_conv ? 4 : (converged ? 8 : base_count);
             gloss_count = !px_has_spec ? 0 : (deep_conv ? 4 : (converged ? 8 : base_gloss));
         }
@@ -319,8 +319,8 @@ void main()
             }
             // Temporally converged pixels (>= 6 frames) need only the inner 3x3 (8-tap)
             // spatial prefilter; fresh/disoccluded pixels keep the full 5x5 (20-tap) filter.
-            bool converged = have_hist && hist_frames >= 6u;
-            bool deep_conv = have_hist && hist_frames >= 12u;
+            bool converged = have_hist && hist_frames >= 4u;
+            bool deep_conv = have_hist && hist_frames >= 8u;
             count = deep_conv ? 4 : (converged ? 8 : base_count);
             gloss_count = !px_has_spec ? 0 : (deep_conv ? 4 : (converged ? 8 : base_gloss));
         }
@@ -443,10 +443,15 @@ void main()
             bool diffuse_neighbor;
             if (world)
             {
-                float fx = float(dxy.x), fy = float(dxy.y);
-                float fd_q = f_dot_r0 + fx * f_dot_dx + fy * f_dot_dy;
-                float r2_q = r02 + fx * (2.0 * r0_dx + fx * dx2) + fy * (2.0 * r0_dy + fy * dy2 + 2.0 * fx * dx_dy);
-                diffuse_neighbor = abs(near_depth * fd_q * inversesqrt(r2_q) - plane) <= plane_tol;
+                if (same_depth)
+                    diffuse_neighbor = true;
+                else
+                {
+                    float fx = float(dxy.x), fy = float(dxy.y);
+                    float fd_q = f_dot_r0 + fx * f_dot_dx + fy * f_dot_dy;
+                    float r2_q = r02 + fx * (2.0 * r0_dx + fx * dx2) + fy * (2.0 * r0_dy + fy * dy2 + 2.0 * fx * dx_dy);
+                    diffuse_neighbor = abs(near_depth * fd_q * inversesqrt(r2_q) - plane) <= plane_tol;
+                }
             }
             else
                 diffuse_neighbor = (i < 8);
@@ -569,7 +574,8 @@ void main()
             specular = lt2_fetch(LT2_IMAGE_FINAL, p + gloss);
         }
         imageStore(lt2_float_out[PT_LIGHT_NOW], p, diffuse);
-        imageStore(lt2_float_out[PT_LIGHT_NOW], p + gloss, vec4(specular.rgb, 1.0));
+        if (!SPEC_WF_SURF || !fuse_compose || px_has_spec)
+            imageStore(lt2_float_out[PT_LIGHT_NOW], p + gloss, vec4(specular.rgb, 1.0));
     }
     if (fuse_compose)
     {
