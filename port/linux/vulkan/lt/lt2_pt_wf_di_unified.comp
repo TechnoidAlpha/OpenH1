@@ -55,23 +55,54 @@ void main()
     bool in_bounds = !any(greaterThanEqual(pixel, pass.rectangle.zw));
     bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
 
-    // Wave 44: In 2x1 checkerboard DI mode (dispatched at W/2 x H), unpack the adjacent
+    // Wave 44/45: In 2x1 checkerboard DI mode (dispatched at W/2 x H), unpack the adjacent
     // off-parity partner's G-buffer surface in the same L1 cache line (zero ReGIR/ReSTIR).
+    // Matte static BSP (~75% of pixels) repacks directly from INPUTS + GUIDES with zero ray
+    // reconstruction, zero normalizations, and zero SPECULAR_ALBEDO / PT_MAT traffic.
     if (checker)
     {
         ivec2 partner = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (px_par ^ 1), px_y);
         if (partner.x < pass.rectangle.z && partner.y < pass.rectangle.w)
         {
-            PtVertex vp_off;
-            uvec4 w_off, g_off;
-            if (!wf_primary_vertex_ex(partner, !use_grid, vp_off, w_off, g_off))
+            uvec4 w_off = lt2_fetch_uint(LT2_IMAGE_INPUTS, partner);
+            if ((w_off.y & LT2_INPUT_PRESENT) == 0u ||
+                any(lessThan(partner, pass.corners.xy)) ||
+                any(greaterThanEqual(partner, pass.corners.zw)))
+            {
                 imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, uvec4(0u));
+            }
             else
             {
-                uvec4 s_off = wf_surf_pack(w_off, g_off, vp_off);
-                imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, s_off);
-                if ((s_off.w & WF_SURF_FLAG_HAS_MAT) != 0u)
-                    imageStore(lt2_uint_out[WF_IMG_PT_MAT], partner, wf_pt_mat_pack(vp_off, w_off, g_off));
+                uvec4 g_off = lt2_fetch_uint(LT2_IMAGE_GUIDES, partner);
+                uint k_off = g_off.z & 0x3fffu;
+                bool hk_off = (g_off.z & 0x8000u) != 0u && k_off != 0u;
+                uint mat_off = hk_off ? (k_off - 1u) : LT2_MATERIALS_MOST;
+                if (w_off.w == 0u && hk_off && (g_off.y & (1u << 30u)) != 0u &&
+                    (g_off.z & 0xFF000000u) == 0u && pass.weather_params.z == 0.0 &&
+                    (mat_off >= LT2_MATERIALS_MOST ||
+                     lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_off * LT2_MATERIALS_WORDS] == 0u))
+                {
+                    uint mtag = (g_off.z ^ (g_off.z >> 7u)) & 0x1Fu;
+                    uint r8 = (g_off.z >> 16u) & 0xFFu;
+                    uint ts = (w_off.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
+                    uint b16 = packSnorm4x8(vec4(unpackSnorm2x16(g_off.x), 0.0, 0.0)) & 0xFFFFu;
+                    imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner,
+                        uvec4(w_off.x, w_off.z, 0u, mtag | (r8 << 7u) | ts | (b16 << 16u)));
+                }
+                else
+                {
+                    PtVertex vp_off;
+                    uvec4 w2, g2;
+                    if (!wf_primary_vertex_ex(partner, !use_grid, vp_off, w2, g2))
+                        imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, uvec4(0u));
+                    else
+                    {
+                        uvec4 s_off = wf_surf_pack(w2, g2, vp_off);
+                        imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, s_off);
+                        if ((s_off.w & WF_SURF_FLAG_HAS_MAT) != 0u)
+                            imageStore(lt2_uint_out[WF_IMG_PT_MAT], partner, wf_pt_mat_pack(vp_off, w2, g2));
+                    }
+                }
             }
         }
     }
@@ -277,6 +308,7 @@ void main()
         (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
         wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC &&
         abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
+        (!checker || dot(v.n, wf_unpack_bump16(prev_surf.w >> 16u)) > 0.96) &&
         ((tile_phase & 3u) != 0u))
     {
         if (v.roughness >= 0.20)

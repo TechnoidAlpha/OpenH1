@@ -94,7 +94,7 @@ vec3 air_jitter_point(vec3 j, vec3 eye, vec3 axis, vec2 screen, float slice, flo
 // camera into AIR_SUN_BEFORE (and AIR_HIST_BEFORE when full_hist), validating each trilinear tap's stamp, falling back
 // to a 7-tap face-neighbor cross on stamp misses, applying a 3x3 same-slice neighborhood clamp on full-update froxels
 // (skipped on checkerboard carry-forward froxels), and adapting alpha smoothly to camera rotation.
-bool air_history_fetch(vec3 p_center, bool full_hist, bool skip_candidate,
+bool air_history_fetch(vec3 p_center, bool full_hist, bool skip4, bool skip8,
     out vec3 prev_sun0, out vec3 prev_e0, out vec3 prev_e1, out float prev_lamps, out float alpha,
     out vec3 nbr_sun_min, out vec3 nbr_sun_max, out float pan_factor, out bool carry_forward)
 {
@@ -133,7 +133,7 @@ bool air_history_fetch(vec3 p_center, bool full_hist, bool skip_candidate,
     bool have_sun0 = lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
     // Wave 28 Pillar D: stationary-camera 1-tap fast-path for checkerboard carry-forward froxels
     // (skips 8-tap trilinear = 24 texelFetches when cell reprojects onto an exact integer froxel).
-    if (full_hist && skip_candidate && rot_sin < 1.0e-5 && move_dist < 1.0e-4)
+    if (full_hist && skip8 && rot_sin < 1.0e-5 && move_dist < 1.0e-4)
     {
         ivec3 nc = clamp(ivec3(round(cell)), ivec3(0), ivec3(AIR_WIDTH - 1, AIR_HEIGHT - 1, AIR_DEPTH - 1));
         vec3 frac_err = abs(cell - vec3(nc));
@@ -248,7 +248,9 @@ bool air_history_fetch(vec3 p_center, bool full_hist, bool skip_candidate,
     }
     // Checkerboard half-rate carry-forward: reuse valid history directly and skip the 3x3 neighborhood clamp
     // (no fresh sample to reject against nbr_sun_min/nbr_sun_max, saving 9-18 texelFetches on 50% of froxels).
-    if (full_hist && skip_candidate && pan_factor < 0.70)
+    // Wave 46: 8-frame temporal supersampling when camera is smooth/still (pan_factor < 0.25)
+    // and 4-frame during moderate pans (pan_factor < 0.70), skipping 3x3 neighborhood clamp.
+    if (full_hist && ((skip4 && pan_factor < 0.70) || (skip8 && pan_factor < 0.25)))
     {
         carry_forward = true;
         return true;
@@ -502,14 +504,14 @@ void main()
     vec3 nbr_sun_min = vec3(0.0), nbr_sun_max = vec3(1.0);
     float prev_lamps = 0.0, alpha = 1.0, pan_factor = 0.0;
     bool have_sun0 = lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
-    // Workgroup-uniform 4-frame temporal super-sampling so 75% of entire GPU warps
-    // take carry_forward together with zero warp divergence (fast pans and disocclusions
-    // fall through to live evaluation via air_history_fetch).
-    int air_phase4 = int((gl_WorkGroupID.x + gl_WorkGroupID.y * 2u + (own.air.x & 3u)) & 3u);
-    bool checker_skip_candidate = AIR_TEMPORAL && (air_phase4 != 0);
+    // Wave 46: Workgroup-uniform 8-frame (smooth/still) / 4-frame (moderate pan) temporal
+    // super-sampling so 75-87.5% of entire GPU warps carry forward with zero divergence.
+    int air_phase8 = int((gl_WorkGroupID.x + gl_WorkGroupID.y * 2u + (own.air.x & 7u)) & 7u);
+    bool checker_skip4 = AIR_TEMPORAL && ((air_phase8 & 3) != 0);
+    bool checker_skip8 = AIR_TEMPORAL && (air_phase8 != 0);
     bool carry_forward = false;
     bool have_hist = (AIR_TEMPORAL || have_sun0) &&
-        air_history_fetch(p, AIR_TEMPORAL, checker_skip_candidate, prev_sun0, prev_e0, prev_e1, prev_lamps, alpha,
+        air_history_fetch(p, AIR_TEMPORAL, checker_skip4, checker_skip8, prev_sun0, prev_e0, prev_e1, prev_lamps, alpha,
             nbr_sun_min, nbr_sun_max, pan_factor, carry_forward);
     if (carry_forward)
     {
@@ -540,7 +542,7 @@ void main()
         // through_filt = mix(prev_sun0, through_raw, alpha), while AIR_TEMPORAL adds sun.colour.rgb * through_raw into
         // e0_still/e1_still so the single unified EMA matches AIR_SUN_NOW with zero double-EMA; legacy !AIR_TEMPORAL adds
         // through_filt directly)
-        int sun_points = AIR_TEMPORAL ? 4 : AIR_SUN_POINTS;
+        int sun_points = AIR_TEMPORAL ? 2 : AIR_SUN_POINTS;
         int sun_opp = sun_points >> 1;
         const bool sun_jitter = false;
         bool wf_have_vis = (own.air.y & 8u) != 0u;
@@ -674,13 +676,14 @@ void main()
                     }
                     else
                     {
-                        // Consistent symmetric 5-ray upper-hemisphere canopy probe across all slices
-                        // (no slice-parity diagonal alternation that strobed canyon cliff fog).
-                        vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.24;
-                        sky_vis += lt2_through(p, vec3(0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                        sky_vis += lt2_through(p, vec3(-0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                        sky_vis += lt2_through(p, vec3(0.4731468, -0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                        sky_vis += lt2_through(p, vec3(-0.4731468, -0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+                        // Wave 46: 3-ray symmetric upper-hemisphere canopy probe (zenith + 2 opposite
+                        // diagonals alternating NE/SW vs NW/SE across 8-frame cycles -> -40% sky rays).
+                        vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.34;
+                        bool alt_diag = ((own.air.x >> 3u) & 1u) != 0u;
+                        vec3 d_a = alt_diag ? vec3(0.4731468, -0.4731468, 0.7431448) : vec3(0.4731468, 0.4731468, 0.7431448);
+                        vec3 d_b = alt_diag ? vec3(-0.4731468, 0.4731468, 0.7431448) : vec3(-0.4731468, -0.4731468, 0.7431448);
+                        sky_vis += lt2_through(p, d_a, 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.33;
+                        sky_vis += lt2_through(p, d_b, 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.33;
                         still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
                     }
                 }

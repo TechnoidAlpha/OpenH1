@@ -873,17 +873,48 @@ void main()
             vec4 previous_d = lt2_fetch(PT_LIGHT_BEFORE, old);
             vec3 d = previous_d.rgb;
             vec3 s = px_has_spec ? lt2_fetch(PT_LIGHT_BEFORE, old + gloss).rgb : vec3(0.0);
-            if (checker_isolated)
+            if (SPEC_WF_CHECKER && !px_active)
             {
-                diffuse.rgb = d;
-                if (px_has_spec)
-                    specular.rgb = s;
+                // Wave 44B: Off-parity pixel was directly shaded 1 frame ago (history in d, s).
+                // Never clamp converged history to 2..4 noisy 1-spp active neighbors (causes
+                // salt-and-pepper speckle on stochastic changing lights). Hold exact history in
+                // steady state and react immediately via the 4-tap cardinal neighbor mean when a
+                // real lighting change (flash / moving shadow) occurs.
+                if (checker_isolated)
+                {
+                    diffuse.rgb = d;
+                    if (px_has_spec)
+                        specular.rgb = s;
+                }
+                else
+                {
+                    float w_off_d = 0.0;
+                    if (taps > 1.0)
+                    {
+                        float y = dot(diffuse.rgb, luma);
+                        float variance = max(0.0, diffuse_square / taps - y * y);
+                        float error = sqrt(variance * weight_square / max(taps * taps - weight_square, 1.0));
+                        float threshold = 2.5 * error + 0.10 * y + 0.005;
+                        float change = smoothstep(threshold, 2.0 * threshold, abs(dot(d, luma) - y));
+                        w_off_d = 0.35 * change;
+                    }
+                    else if (hist_frames < 2u)
+                        w_off_d = 0.25;
+                    diffuse.rgb = mix(d, diffuse.rgb, w_off_d);
+                    if (px_has_spec)
+                    {
+                        float w_off_s = (gloss_taps > 0.0 && hist_frames < 2u) ? 0.25 : 0.0;
+                        specular.rgb = mix(s, specular.rgb, w_off_s);
+                    }
+                }
             }
             else
             {
                 // Expanding the local range slightly retains low-energy
                 // histories, while bounding a shadow or muzzle flash trail.
                 vec3 pad_d = 0.15 * (high_d - low_d) + 0.005;
+                if (SPEC_WF_CHECKER)
+                    pad_d = max(pad_d, 0.35 * diffuse.rgb + 0.015);
                 float diffuse_weight = 1.0 / float(length_frames);
                 if (world && taps > 1.0)
                 {
@@ -898,13 +929,6 @@ void main()
                     diffuse_weight = mix(diffuse_weight, 0.5, change);
                 }
                 float specular_weight = 1.0 / float(min(length_frames, 4u));
-                if (SPEC_WF_CHECKER && !px_active)
-                {
-                    // Off-parity pixel's history was directly shaded 1 frame ago; favor it over
-                    // this frame's 4-tap spatial reconstruction to avoid active/off-parity shimmer.
-                    diffuse_weight = min(diffuse_weight, 0.25);
-                    specular_weight = gloss_taps > 0.0 ? min(specular_weight, 0.25) : 0.0;
-                }
                 if (weapon)
                 {
                     // React to the measured contribution of the changing lamps at this skinned receiver.
@@ -920,9 +944,9 @@ void main()
                 if (px_has_spec)
                 {
                     vec3 pad_s = 0.10 * (high_s - low_s) + 0.002;
-                    specular.rgb = gloss_taps > 0.0
-                        ? mix(clamp(s, low_s - pad_s, high_s + pad_s), specular.rgb, specular_weight)
-                        : s;
+                    if (SPEC_WF_CHECKER)
+                        pad_s = max(pad_s, 0.25 * specular.rgb + 0.008);
+                    specular.rgb = mix(clamp(s, low_s - pad_s, high_s + pad_s), specular.rgb, specular_weight);
                 }
             }
         }
