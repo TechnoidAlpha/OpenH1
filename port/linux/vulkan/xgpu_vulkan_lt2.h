@@ -785,6 +785,7 @@ void xgpu_vulkan_lt2_reflect_water_wakes_shutdown(void);
 void xgpu_vulkan_lt2_weather_set(const struct xgpu_world_rt_weather *weather);
 int xgpu_vulkan_lt2_weather_kind(void);
 int xgpu_vulkan_lt2_sky_pvs_culled(void);
+int xgpu_vulkan_lt2_sun_absent(void);
 /* procedural 3D volumetric explosions & refractive shockwaves (xgpu_stream.h's
 XGPU_WORLD_AO_MESH_BLASTS): up to XGPU_WORLD_RT_BLASTS active blasts */
 void xgpu_vulkan_lt2_blasts_set(const void *data, uint32_t count);

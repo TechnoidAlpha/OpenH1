@@ -330,6 +330,12 @@ static struct
 	int di_scale;
 	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_ray_order, *wf_hits, *wf_model_meta,
 		*wf_results, *sharc, *lamp_grid, *regir;
+	struct xgpu_vulkan_buffer *vis_rb[4];
+	uint64_t vis_rb_serial[4];
+	int vis_rb_probed[4];
+	int sun_absent_frames, sun_absent_this_frame;
+	uint32_t sun_probe_frame;
+	float sun_cam_prev[3], sun_fwd_prev[3];
 	int regir_on;
 	int wf_ran_this_frame, wf_half_resolve_this_frame, wf_checker_this_frame;
 	uint32_t wf_half_max_rays, wf_checker_seed;
@@ -554,7 +560,14 @@ int xgpu_vulkan_pt_on(void)
 				xgpu_vulkan_lt2_buffer_free(pt.probe[k]);
 				pt.probe[k] = NULL;
 				pt.probe_serial[k] = 0;
+				xgpu_vulkan_lt2_buffer_free(pt.vis_rb[k]);
+				pt.vis_rb[k] = NULL;
+				pt.vis_rb_serial[k] = 0;
+				pt.vis_rb_probed[k] = 0;
 			}
+			pt.sun_absent_frames = 0;
+			pt.sun_absent_this_frame = 0;
+			pt.sun_probe_frame = 0;
 			xgpu_vulkan_lt2_buffer_free(pt.wf_counts);
 			xgpu_vulkan_lt2_buffer_free(pt.wf_pixel_map);
 			xgpu_vulkan_lt2_buffer_free(pt.wf_rays);
@@ -708,6 +721,11 @@ int xgpu_vulkan_lt2_weather_kind(void)
 int xgpu_vulkan_lt2_sky_pvs_culled(void)
 {
 	return lt2.sky_pvs_culled;
+}
+
+int xgpu_vulkan_lt2_sun_absent(void)
+{
+	return pt.sun_absent_this_frame;
 }
 
 /* ---------- the layout, made once */
@@ -3933,6 +3951,106 @@ static void pt_probe_read(struct xgpu_vulkan_lt2_frame *frame)
 		pt.probe_serial[available] = xgpu_vulkan_serial();
 }
 
+/* Wave 50: Non-blocking 64-byte ring readback of wf_counts[13] (saw_sun) so indoor views
+ * whose BSP PVS leaks a sky cluster (e.g. c40 hallway) specialize di_shade_unified to
+ * SPEC_HAS_SUN=0 (@12 instead of @13) and skip lt2_volume_sun, probing every 8 moving /
+ * 32 still frames for instant outdoor transition response with zero GPU stalls. */
+static void pt_sun_vis_poll(const struct xgpu_vulkan_lt2_frame *frame, int frame_history, uint32_t stripe_h,
+	uint32_t rect_h, int *out_sun_probe)
+{
+	uint64_t done = xgpu_vulkan_completed();
+	int k, has_sun = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled();
+	int cam_moved = 0;
+
+	for (k = 0; k < 4; ++k)
+	{
+		if (!pt.vis_rb_serial[k] || pt.vis_rb_serial[k] > done)
+			continue;
+		if (pt.vis_rb_probed[k] && pt.vis_rb[k])
+		{
+			const uint32_t *data = xgpu_vulkan_buffer_contents(pt.vis_rb[k]);
+
+			if (data)
+			{
+				if (data[13] != 0u)
+					pt.sun_absent_frames = 0;
+				else if (pt.sun_absent_frames < 100)
+					pt.sun_absent_frames++;
+			}
+		}
+		pt.vis_rb_serial[k] = 0;
+		pt.vis_rb_probed[k] = 0;
+	}
+	if (!has_sun || !frame_history || stripe_h < rect_h)
+	{
+		pt.sun_absent_frames = 0;
+		pt.sun_absent_this_frame = 0;
+		if (out_sun_probe)
+			*out_sun_probe = has_sun && stripe_h >= rect_h;
+		return;
+	}
+	if (frame->pass)
+	{
+		float dx = frame->pass->camera[0][0] - pt.sun_cam_prev[0];
+		float dy = frame->pass->camera[0][1] - pt.sun_cam_prev[1];
+		float dz = frame->pass->camera[0][2] - pt.sun_cam_prev[2];
+		float fwd[3] = {
+			frame->pass->camera[1][0] + 0.5f * frame->pass->camera[2][0] + 0.5f * frame->pass->camera[3][0],
+			frame->pass->camera[1][1] + 0.5f * frame->pass->camera[2][1] + 0.5f * frame->pass->camera[3][1],
+			frame->pass->camera[1][2] + 0.5f * frame->pass->camera[2][2] + 0.5f * frame->pass->camera[3][2]
+		};
+		float flen = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+
+		if (flen > 1.0e-6f)
+		{
+			float inv = 1.0f / flen;
+			float dot_f = (fwd[0] * pt.sun_fwd_prev[0] + fwd[1] * pt.sun_fwd_prev[1] + fwd[2] * pt.sun_fwd_prev[2]) * inv;
+
+			if (dx * dx + dy * dy + dz * dz > 0.04f || dot_f < 0.998f)
+				cam_moved = 1;
+			pt.sun_fwd_prev[0] = fwd[0] * inv;
+			pt.sun_fwd_prev[1] = fwd[1] * inv;
+			pt.sun_fwd_prev[2] = fwd[2] * inv;
+		}
+		pt.sun_cam_prev[0] = frame->pass->camera[0][0];
+		pt.sun_cam_prev[1] = frame->pass->camera[0][1];
+		pt.sun_cam_prev[2] = frame->pass->camera[0][2];
+	}
+	{
+		uint32_t mask = cam_moved ? 7u : 31u;
+		int want_probe = (pt.sun_absent_frames < 3) || ((pt.sun_probe_frame & mask) == 0u);
+
+		pt.sun_probe_frame++;
+		pt.sun_absent_this_frame = !want_probe;
+		if (out_sun_probe)
+			*out_sun_probe = want_probe;
+	}
+}
+
+static void pt_sun_vis_capture(struct xgpu_vulkan_lt2_frame *frame)
+{
+	uint64_t done = xgpu_vulkan_completed();
+	int k, avail = -1;
+
+	for (k = 0; k < 4; ++k)
+	{
+		if (pt.vis_rb_serial[k] == 0 || pt.vis_rb_serial[k] <= done)
+		{
+			avail = k;
+			break;
+		}
+	}
+	if (avail < 0)
+		return;
+	if (!pt.vis_rb[avail])
+		pt.vis_rb[avail] = xgpu_vulkan_buffer_create(64u);
+	if (pt.vis_rb[avail] && xgpu_vulkan_lt2_copy(frame, pt.wf_counts, pt.vis_rb[avail], 64u))
+	{
+		pt.vis_rb_serial[avail] = xgpu_vulkan_serial();
+		pt.vis_rb_probed[avail] = 1;
+	}
+}
+
 /* Evaluate direct candidates across the frame, then process horizontal
 stripes through direct shading and bounce generation, trace, concurrent
 BSP/model shading and temporal combine. Spatial reuse runs once after
@@ -4481,6 +4599,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			if (!frame_history && !lt2_fill(frame, slot_counts, prev_vis_off, 8u, 1u, NULL))
 				return 0;
 		}
+		{
+			int sun_probe_this_frame = 0;
+
+			pt_sun_vis_poll(frame, frame_history, stripe_h, rect_h, &sun_probe_this_frame);
 		for (y0 = (uint32_t)frame->rectangle[1]; y0 < (uint32_t)frame->rectangle[3]; y0 += stripe_h)
 		{
 			uint32_t y1 = y0 + stripe_h;
@@ -4548,7 +4670,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				}
 				else if (pt.unified_di_on)
 				{
-					uint32_t shade_spec = ((xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled()) ? 1u : 0u) |
+					uint32_t shade_spec = ((xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
+							!pt.sun_absent_this_frame) ? 1u : 0u) |
 						(use_fused_resolve ? 2u : 0u) |
 						(use_ray_sort ? 4u : 0u) |
 						(rr ? 8u : 0u) |
@@ -4623,6 +4746,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			if (!use_fused_resolve && !xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_combine.comp", combine_groups, &wf,
 				sizeof(wf), writes_combine, combine_wc))
 				return 0;
+		}
+		if (sun_probe_this_frame && !pt.sun_absent_this_frame)
+			pt_sun_vis_capture(frame);
 		}
 	}
 	if (use_restir_gi || use_restir_spec || use_fused_resolve)

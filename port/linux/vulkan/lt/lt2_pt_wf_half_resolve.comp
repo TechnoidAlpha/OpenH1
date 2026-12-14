@@ -350,8 +350,11 @@ void main()
                             svp.roughness = prev_rough;
                             s_has_prev = s_M0 > 0u || wf_spec_overlap(v, svp.n, svp.v, prev_rough);
                             float pose_tol_s = cam_still_rr ? max(1.0e-4, 2.5e-5 * depth0 * depth0) : 1.0e-6;
+                            bool same_px_s = all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0));
+                            bool chk_same_s = checker && all(equal(cached_prev_half, half_px)) &&
+                                prev_surf.z == 0u && abs(prev_rough - v.roughness) <= 0.01;
                             same_pose_s = s_has_prev && !first_person && v.owner == 0u &&
-                                all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0)) &&
+                                (same_px_s || chk_same_s) &&
                                 dot(v.p - svp.p, v.p - svp.p) < pose_tol_s &&
                                 dot(v.v, svp.v) > 0.9995 && dot(v.n, svp.n) > 0.9995;
                         }
@@ -715,8 +718,11 @@ void main()
                             face_prev = wf_to_f16_nrm(pf);
                             has_prev = true;
                             float pose_tol_g = cam_still_rr ? max(1.0e-4, 2.5e-5 * depth0 * depth0) : 1.0e-6;
+                            bool same_px_g = all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0));
+                            bool chk_same_g = checker && all(equal(cached_prev_half, half_px)) &&
+                                prev_surf.z == 0u;
                             same_pose_g = !first_person && v.owner == 0u &&
-                                all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0)) &&
+                                (same_px_g || chk_same_g) &&
                                 dot(v.p - x_prev, v.p - x_prev) < pose_tol_g &&
                                 dot(v.n, pn) > 0.998 && dot(v.face, pf) > 0.998;
                         }
@@ -744,9 +750,6 @@ void main()
                     {
                         carried = true;
                         c_pos = prev_pos; c_L = prev_L; c_ns = prev_ns;
-                        previous_energy = prev_W * (same_pose_g ? p_hat_p :
-                            wf_gi_target(x_prev, vec3(n_prev), vec3(face_prev),
-                                prev_pos, vec3(prev_ns), vec3(prev_L), prev_wi));
                         c_W = prev_W * J_q_to_p;
                         c_p_hat = p_hat_p;
                         c_M = prev_M;

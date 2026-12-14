@@ -458,7 +458,7 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	groups[2] = 1;
 	{
 		uint32_t vol_spec = ((own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
-			!xgpu_vulkan_lt2_sky_pvs_culled()) ? 1u : 0u) |
+			!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent()) ? 1u : 0u) |
 			(beam_count_u32 > 0u ? 2u : 0u);
 		char key[40];
 
