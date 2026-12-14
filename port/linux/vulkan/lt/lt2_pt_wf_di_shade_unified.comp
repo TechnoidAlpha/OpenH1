@@ -201,6 +201,7 @@ void main()
     bool zero_spec_draw = false;
     bool saw_sky = false;
     bool saw_sun = false;
+    bool skip_pmap = false;
     vec3 origin = vec3(0.0);
     // Uninitialized until Phase 3 (only read up to ray_count) so ACO/ptxas do NOT keep
     // 15 VGPRs live across Phase 1 spatial reuse and Phase 2 RT shadow loops.
@@ -274,12 +275,12 @@ void main()
         }
         else
         {
+            skip_pmap = (surf0.z == 0u && (surf0.w & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
             bool gi_defer_px = false;
             uint di_hist_M = 0u;
             // Phase 1 + 2: Unified DI spatial reuse + visibility + shading + flashlight.
             // Scoped strictly BEFORE bounce ray generation so all DI temporaries die early.
             {
-                uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
                 uint count = wf_lamp_word(0u);
                 bool has_any_di = (count > 0u);
 
@@ -333,6 +334,7 @@ void main()
                     bool di_want_spatial = (M0 < 4u) || (v.roughness < 0.30 && M0 < 8u) || !valid0;
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial && (!valid0 || target0 > 0.0))
                     {
+                        uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
                         float depth0 = uintBitsToFloat(surf0.y);
                         float angle = wf_random(h) * (2.0 * LT2_BAKE_PI) + (wf_random(h) - 0.5) * 0.7;
                         float radius = 1.5 + 8.5 * sqrt(wf_random(h));
@@ -465,6 +467,7 @@ void main()
                     uint valid_mask = 0u;
                     uint nbr_q[SPATIAL_TAPS];
                     uint M_nbr = 0u;
+                    uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
 
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && (!valid0 || target0 > 0.0))
                     {
@@ -1666,15 +1669,20 @@ void main()
         else if (first_ray + ray_count > own.wf.z)
             ray_count = own.wf.z - first_ray;
 
-        uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
-            uint(pixel.x - pass.rectangle.x);
-        lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
-            (first_ray & WF_PMAP_FIRST_RAY_MASK) |
-            (zero_spec_draw ? WF_PMAP_FLAG_SPEC_ZERO_DRAW : 0u) |
-            ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
-            (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
-            (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u) |
-            (rough_spec_fold ? WF_PMAP_FLAG_ROUGH_FOLD : 0u);
+        if (!(SPEC_PRIM_RAD &&
+            (own.seed.w & (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF | WF_FLAG_RR)) == (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF) &&
+            skip_pmap && ray_count == 0u))
+        {
+            uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
+                uint(pixel.x - pass.rectangle.x);
+            lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
+                (first_ray & WF_PMAP_FIRST_RAY_MASK) |
+                (zero_spec_draw ? WF_PMAP_FLAG_SPEC_ZERO_DRAW : 0u) |
+                ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
+                (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
+                (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u) |
+                (rough_spec_fold ? WF_PMAP_FLAG_ROUGH_FOLD : 0u);
+        }
 
         if (ray_count > 0u)
         {

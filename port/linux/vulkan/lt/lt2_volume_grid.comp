@@ -312,7 +312,9 @@ void main()
     // successive increases in the depth ramp where they actually occur.
     float screen_before = screened ? own.screen.z : 0.0;
     vec3 screen_scattered = screen_colour * screen_before;
-    for (int s = 0; s < LT2_VOLUME_D; s++)
+    float z_step = pow(far / near, 1.0 / float(LT2_VOLUME_D));
+    float z = near * sqrt(z_step);
+    for (int s = 0; s < LT2_VOLUME_D; s++, z *= z_step)
     {
         ivec2 texel = ivec2(column.x, s * LT2_VOLUME_H + column.y);
         vec4 a = vec4(0.0), b = vec4(0.0);
@@ -336,7 +338,6 @@ void main()
         vec4 light = mix(vec4(1.0, 1.0, 1.0, 0.0), carried, lit ? min(own.mode.x, 1.0) : 0.0);
         vec4 step_light = s == 0 ? light : 0.5 * (light + light_before);
         light_before = light;
-        float z = lt2_volume_z(float(s) + 0.5, near, far);
         vec4 fogged_cell = vec4(1.0);
         if (fogged)
         {

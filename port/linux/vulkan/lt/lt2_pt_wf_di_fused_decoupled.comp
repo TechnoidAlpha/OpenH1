@@ -1589,15 +1589,21 @@ void main()
         else if (first_ray + ray_count > own.wf.z)
             ray_count = own.wf.z - first_ray;
 
-        uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
-            uint(pixel.x - pass.rectangle.x);
-        lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
-            (first_ray & WF_PMAP_FIRST_RAY_MASK) |
-            (zero_spec_draw ? WF_PMAP_FLAG_SPEC_ZERO_DRAW : 0u) |
-            ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
-            (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
-            (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u) |
-            (rough_spec_fold ? WF_PMAP_FLAG_ROUGH_FOLD : 0u);
+        bool skip_pmap = present && surf0.z == 0u && (surf0.w & 0x8060u) == 0u && !wf_gi_half_anchor(pixel);
+        if (!(SPEC_PRIM_RAD &&
+            (own.seed.w & (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF | WF_FLAG_RR)) == (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF) &&
+            skip_pmap && ray_count == 0u))
+        {
+            uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
+                uint(pixel.x - pass.rectangle.x);
+            lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
+                (first_ray & WF_PMAP_FIRST_RAY_MASK) |
+                (zero_spec_draw ? WF_PMAP_FLAG_SPEC_ZERO_DRAW : 0u) |
+                ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
+                (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
+                (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u) |
+                (rough_spec_fold ? WF_PMAP_FLAG_ROUGH_FOLD : 0u);
+        }
 
         if (ray_count > 0u)
         {

@@ -848,21 +848,34 @@ uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, ui
     uint mat_set = mat_off < LT2_MATERIALS_MOST ? lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base] : 0u;
     float r_raw = float((g_off.z >> 16u) & 255u) * (1.0 / 255.0);
     float rough = r_raw;
-    vec3 f0 = vec3(0.0), f90 = vec3(0.0);
+    bool glossy_s = false, mirror_s = false;
+    float f0_peak = 0.0;
     if (mat_set == 0u)
     {
-        if ((g_off.z & 0xFF000000u) != 0u)
+        uint peak_u8 = g_off.z >> 24u;
+        if (peak_u8 != 0u)
         {
-            f0 = clamp(lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, partner).rgb, 0.0, 1.0);
-            if ((g_off.y & (1u << 31u)) != 0u)
+            // g_off.z[24..31] already encodes share_byte(sqrt(max(f0))) from material_draw.frag!
+            // Skip SPECULAR_ALBEDO fetch for all non-mirror pixels (99.9% of glossy BSP).
+            glossy_s = true;
+            float s_pk = float(peak_u8) * (1.0 / 255.0);
+            f0_peak = s_pk * s_pk;
+            if (peak_u8 == 255u)
             {
-                vec3 gamma = vec3(uvec3(g_off.y, g_off.y >> 10u, g_off.y >> 20u) & 1023u) * (1.0 / 1023.0);
-                f90 = gamma * gamma;
+                vec3 f0 = clamp(lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, partner).rgb, 0.0, 1.0);
+                vec3 f90 = vec3(0.0);
+                if ((g_off.y & (1u << 31u)) != 0u)
+                {
+                    vec3 gamma = vec3(uvec3(g_off.y, g_off.y >> 10u, g_off.y >> 20u) & 1023u) * (1.0 / 1023.0);
+                    f90 = gamma * gamma;
+                }
+                mirror_s = all(equal(min(f0, f90), vec3(1.0)));
             }
         }
     }
     else
     {
+        vec3 f0 = vec3(0.0), f90 = vec3(0.0);
         float reflectance = (mat_set & (1u << LT2_MATERIAL_REFLECTANCE)) != 0u
             ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_REFLECTANCE])
             : -1.0;
@@ -884,6 +897,9 @@ uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, ui
             f0 = clamp(curated_tint * m_f0, vec3(0.0), vec3(1.0));
             f90 = mix(vec3(1.0), curated_tint, 0.30);
         }
+        glossy_s = any(greaterThan(max(f0, f90), vec3(0.0)));
+        mirror_s = glossy_s && all(equal(min(f0, f90), vec3(1.0)));
+        f0_peak = max(f0.r, max(f0.g, f0.b));
     }
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && rough >= 0.08 && rough < 0.72 &&
         (w_off.y & 0x80000000u) != 0u)
@@ -892,10 +908,8 @@ uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, ui
         if (add_a2 > 0.0005)
             rough = sqrt(clamp(rough * rough + min(add_a2, 0.36), 0.0, 1.0));
     }
-    bool glossy_s = any(greaterThan(max(f0, f90), vec3(0.0)));
-    bool mirror_s = glossy_s && all(equal(min(f0, f90), vec3(1.0)));
     bool rough_fold = glossy_s && !mirror_s && ((own.seed.w & WF_FLAG_ROUGH_SPEC_FOLD) != 0u) &&
-        ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) && rough >= 0.65 && max(f0.r, max(f0.g, f0.b)) < 0.25;
+        ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) && rough >= 0.65 && f0_peak < 0.25;
     bool spec_el = glossy_s && !mirror_s && !rough_fold && rough >= 0.045;
     uint mat_tag = ((g_off.z ^ (g_off.z >> 7u)) & 0x1Fu) |
         (glossy_s ? 0x20u : 0u) | (spec_el ? 0x40u : 0u);

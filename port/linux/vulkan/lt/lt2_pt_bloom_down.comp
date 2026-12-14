@@ -34,6 +34,19 @@ float bloom_luma(vec3 c)
 //   (plasma explosions, Needler supercombines, headlights), clamped against fireflies.
 vec3 bloom_prefilter(vec3 encoded, bool linear_target)
 {
+    // Wave 62C: Fast early-exit BEFORE pow(2.2) / pt_unshoulder on the ~95% of pixels below
+    // threshold - knee = 0.70 linear (0.70^(1/2.2) = 0.8503 gamma) which identically return 0.
+    float raw_peak = max(encoded.r, max(encoded.g, encoded.b));
+    if (linear_target)
+    {
+        if (!(raw_peak > 0.70))
+            return vec3(0.0);
+    }
+    else
+    {
+        if (!(raw_peak > 0.850))
+            return vec3(0.0);
+    }
     vec3 lin;
     if (linear_target)
     {
