@@ -13513,6 +13513,21 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 			copied = image != frame_image;
 		}
 	}
+	/* Wave 57: Submit all recorded offscreen frame work (game passes, material pass,
+	 * Wavefront PT, DLSS-RR / FSR 4, tone/encode) BEFORE vkAcquireNextImageKHR so the GPU
+	 * starts executing immediately with zero WSI wait_semaphore stall; only the tiny final
+	 * swapchain blit / direct-encode submission waits on `acquired`. */
+	if (vk.recording)
+	{
+		uint64_t reflex_id = (uint64_t)host_render_stream_frame_playing();
+
+		if (!reflex_id)
+			reflex_id = vk.frame + 1ull;
+		vk.reflex_frame_id = reflex_id;
+		vk.reflex_submit_oob = (how & PRESENT_GENERATED) != 0;
+		submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
+		vk.reflex_submit_oob = 0;
+	}
 	/* (the slot's semaphore free: the recording begun, which waits for the
 	slot's last submission) */
 	if (trace)
@@ -13520,6 +13535,9 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 	commands = main_commands();
 	if (trace)
 		host_load_trace("vulkan.present.slot.end", "");
+	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
 	acquired = vk.acquired[vk.serial % SLOTS];
 	if (trace)
 		host_load_trace("vulkan.acquire.begin", "");
