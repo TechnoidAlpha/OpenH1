@@ -83,13 +83,13 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
     }
     else
     {
-        // Wave 26 Pillar B: world pixels select at most 1 unbiased changing-light candidate via
-        // STBN RIS (exact linear scan for <= 3 lights; 3 stratified O(1) Vose alias draws via
-        // lt2_sample_changing_fast for > 3 lights in playable mode), then apply bounded-variance
+        // Wave 26/34 Pillar B: world pixels select at most 1 unbiased changing-light candidate via
+        // STBN RIS (exact linear scan for <= 2 lights; 2 stratified O(1) Vose alias draws via
+        // lt2_sample_changing_fast for > 2 lights in playable mode), then apply bounded-variance
         // STBN Russian Roulette when changing irradiance is small relative to static ReSTIR DI.
         bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-        bool use_vose = playable && cell.y > 3u;
-        uint loop_count = use_vose ? 3u : cell.y;
+        bool use_vose = playable && cell.y > 2u;
+        uint loop_count = use_vose ? 2u : cell.y;
         float u_pick = wf_blue_scalar(pixel, 2u);
         float u_alias0 = use_vose ? wf_blue_scalar(pixel, 3u) : 0.0;
         uint h_chg = use_vose ? pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x43484752u)).x : 0u;
@@ -101,13 +101,13 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
             float inv_pdf = 1.0;
             if (use_vose)
             {
-                uint r_hi = uint(fract(u_alias0 + float(i) * (1.0 / 3.0)) * 65536.0) & 0xFFFFu;
+                uint r_hi = uint(fract(u_alias0 + float(i) * 0.5) * 65536.0) & 0xFFFFu;
                 uint r_lo = wf_next(h_chg) & 0xFFFFu;
                 float prob = 0.0;
                 row = lt2_sample_changing_fast(cell_ex, (r_hi << 16u) | r_lo, prob);
                 if (row == 0xffffffffu || !(prob > 0.0))
                     continue;
-                inv_pdf = (1.0 / 3.0) / prob;
+                inv_pdf = 0.5 / prob;
             }
             else
             {
@@ -1106,7 +1106,7 @@ void main()
                     gi_eligible && !first_person && !pure_mirror && !v.foliage;
                 bool my_gi_anchor = !gi_half_mode || wf_gi_half_anchor(pixel);
                 bool spec_half_mode = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
-                    (own.seed.w & WF_FLAG_RR) == 0u && !first_person && spec_eligible && v.roughness >= 0.35;
+                    (own.seed.w & WF_FLAG_RR) == 0u && !first_person && spec_eligible && v.roughness >= 0.20;
                 bool my_spec_anchor = !spec_half_mode || wf_gi_half_anchor(pixel);
                 bool checker_skip;
                 if (gi_half_mode)

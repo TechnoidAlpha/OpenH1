@@ -302,7 +302,7 @@ void main()
                     bool bsp_stable = (v.owner == 0u &&
                         abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08);
                     if (use_regir_cell)
-                        draws = (bsp_stable && prev_M_hint >= 12u) ? 1 :
+                        draws = (bsp_stable && prev_M_hint >= 8u) ? 1 :
                             ((bsp_stable && prev_M_hint >= 4u) ? 2 : 4);
                     else
                         draws = (bsp_stable && prev_M_hint >= 12u) ? 2 :
@@ -311,9 +311,8 @@ void main()
                 else if (v.owner == 0u && prev_M_hint >= 8u &&
                     abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08)
                 {
-                    // Compact arenas (<= 512 lamps): 1-2 O(1) ReGIR slots or 2 BVH descents.
-                    draws = (use_regir_cell && prev_M_hint >= 16u && v.roughness >= 0.45) ? 1 :
-                        (use_regir_cell ? 2 : min(draws, 2));
+                    // Compact arenas (<= 512 lamps): 1 O(1) ReGIR slot on converged BSP or 2 BVH descents.
+                    draws = use_regir_cell ? 1 : min(draws, 2);
                 }
                 else if (use_regir_cell)
                 {
@@ -481,6 +480,34 @@ void main()
         uint prev_payload = prev_res.x & 0x3FFFFFFFu;
         float prev_W = uintBitsToFloat(prev_res.z);
         uint prev_u_pack = prev_res.y;
+        vec3 dcam_di = pass.camera[0].xyz - pass.previous[0].xyz;
+        bool same_pose_di = v.owner == 0u && all(equal(prev, pixel)) && all(equal(prev_surf, surf)) &&
+            dot(dcam_di, dcam_di) < 1.0e-6;
+
+        // Wave 34: Algebraic zero-eval passthrough on fresh_skip + stationary static BSP.
+        // When M_curr == 0 and w0 == 0, Bitterli MIS gives m1 = 1 and W_curr = (target * prev_W) / target = prev_W,
+        // so wf_eval_persistent() (64B lamp fetch + full GGX/area math) cancels out identically!
+        if (fresh_skip && same_pose_di && prev_cls == WF_DI_CLASS_STATIC &&
+            prev_W > 0.0 && !isinf(prev_W) && !isnan(prev_W))
+        {
+            float p1_self = wf_di_source_target(prev_res.w);
+            if (p1_self > 0.0)
+            {
+                bool prev_verified = (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
+                bool will_spatial = (prev_M < 4u) || (v.roughness < 0.30 && prev_M < 8u);
+                bool out_verified = prev_verified && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
+                    !will_spatial && ((tile_phase & 3u) != 0u);
+                WF_RECORD(pixel, 2u, vec4(prev_cls, prev_payload, prev_M, prev_W));
+                uint out_x = (prev_cls << 30u) | (prev_payload & 0x3FFFFFFFu);
+                uint out_w = (prev_M & 0xFFFFu)
+                    | wf_di_pack_target(p1_self)
+                    | (out_verified ? WF_DI_RES_FLAG_VERIFIED : 0u)
+                    | (gi_defer ? WF_DI_RES_FLAG_GI_DEFER : 0u);
+                imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], pixel,
+                    uvec4(out_x, prev_u_pack, floatBitsToUint(prev_W), out_w));
+                return;
+            }
+        }
 
         float fM0 = float(M_curr);
         float fM1 = float(prev_M);
@@ -492,9 +519,6 @@ void main()
             // Wave 32: stationary static BSP fast-path — when prev == pixel, prev_surf == surf,
             // and the camera did not move, vp == v so p1_of_0 == chosen_target (skips previous-frame
             // vertex reconstruction + a full persistent lamp evaluation on every active static pixel).
-            vec3 dcam_di = pass.camera[0].xyz - pass.previous[0].xyz;
-            bool same_pose_di = v.owner == 0u && all(equal(prev, pixel)) && all(equal(prev_surf, surf)) &&
-                dot(dcam_di, dcam_di) < 1.0e-6;
             float p1_of_0 = 0.0;
             if (same_pose_di)
             {

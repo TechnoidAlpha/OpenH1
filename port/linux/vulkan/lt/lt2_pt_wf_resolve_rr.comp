@@ -309,7 +309,7 @@ void main()
     bool gi_half_mode = playable && pass.size.w == 0;
     bool gi_is_anchor = !gi_half_mode || first_person || wf_gi_half_anchor(pixel);
     bool spec_half_enabled = playable && pass.size.w == 0 && (own.seed.w & WF_FLAG_RR) == 0u;
-    bool spec_half_mode = spec_half_enabled && !first_person && spec_eligible && v.roughness >= 0.35;
+    bool spec_half_mode = spec_half_enabled && !first_person && spec_eligible && v.roughness >= 0.20;
     bool spec_is_anchor = !spec_half_mode || wf_gi_half_anchor(pixel);
 
     // Cache temporal reprojection across Glossy and GI so dual-eligible pixels only reproject once,
