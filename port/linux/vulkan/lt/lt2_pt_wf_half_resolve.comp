@@ -210,8 +210,13 @@ void main()
     if (present && (spec_eligible || gi_eligible) &&
         ((own.seed.w & (WF_FLAG_GI_HISTORY | WF_FLAG_SPEC_HISTORY)) != 0u) && pass.size.w == 0)
     {
-        ivec2 raw_prev;
-        if (previous_pixel(pixel, v.p, v.owner, guide.w, raw_prev))
+        bool cam_still_h = v.owner == 0u &&
+            all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
+            all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
+            all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
+            all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
+        ivec2 raw_prev = pixel;
+        if (cam_still_h || previous_pixel(pixel, v.p, v.owner, guide.w, raw_prev))
         {
             ivec2 rel_p = max(raw_prev - pass.rectangle.xy, ivec2(0));
             cached_prev_half = clamp(rel_p >> 1, ivec2(0), max(half_size - 1, ivec2(0)));

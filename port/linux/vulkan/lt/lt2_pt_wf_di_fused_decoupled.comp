@@ -324,10 +324,11 @@ void main()
     uvec2 res0 = uvec2(WF_DI_PACK_NONE, 0u);
 
     uint tile_phase = ((swz_wg.x & 1u) + ((swz_wg.y & 1u) << 1u)) + own.seed.x;
-    bool ver_cadence = quad_di ? ((tile_phase & 1u) != 0u) : ((tile_phase & 3u) != 0u);
+    bool ver_cadence = (tile_phase & 3u) != 0u;
     ivec2 half_px = (pixel - pass.rectangle.xy) >> 1;
-    bool is_half_anchor = quad_di ||
-        (((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0));
+    bool half_res_buf = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
+    bool is_half_anchor = half_res_buf && (quad_di ||
+        (((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0)));
     float total = wf_lamp_float(2u);
 
     if (in_stripe && pt_native)

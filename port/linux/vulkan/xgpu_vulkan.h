@@ -384,6 +384,8 @@ enum
 	XGPU_VULKAN_FORMAT_RGBA32F,
 	/* two signed bytes (its distance-field scene's cascades) */
 	XGPU_VULKAN_FORMAT_RG8_SNORM,
+	/* two unsigned normalized bytes (SMAA edges) */
+	XGPU_VULKAN_FORMAT_RG8,
 	/* four 16-bit unsigned normalized channels (display.output_depth's SDR
 	back buffer: clamped and blended as BGRA8, 65535 levels) */
 	XGPU_VULKAN_FORMAT_RGBA16,
@@ -1488,6 +1490,7 @@ int xgpu_vulkan_update_after_bind(void);
 /* dedicated async compute queue + timeline semaphore (clean no-op fallback
 when unavailable, under OpenXR, or disabled via HALO_VK_ASYNC_COMPUTE=0) */
 int xgpu_vulkan_async_compute_available(void);
+int xgpu_vulkan_async_images_available(void);
 int xgpu_vulkan_prefer_wave32(void);
 void xgpu_vulkan_image_async_hint(int async_shared);
 void xgpu_vulkan_buffer_async_hint(int async_shared);

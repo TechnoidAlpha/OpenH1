@@ -6011,7 +6011,7 @@ static int compose_prepare(const struct draw_input *input)
 }
 
 static struct xgpu_vulkan_image *prepass_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
-	uint32_t height);
+	uint32_t height, int storage);
 
 /* forward glass (the struct glass above): whether the draw being drawn
 reflects its own mirror ray, with the light pass on (xgpu_spirv.c's
@@ -6096,7 +6096,7 @@ static struct xgpu_vulkan_image *glass_layer_image(struct xgpu_vulkan_image *ima
 	description.levels = 1;
 	image = xgpu_vulkan_image_create(&description);
 	/* (a device without storage on it: as before, a target alone) */
-	return image ? image : prepass_image(NULL, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height);
+	return image ? image : prepass_image(NULL, XGPU_VULKAN_FORMAT_RGBA32_UINT, width, height, 0);
 }
 
 /* the window's colour's storage copy (traced.screen: its format and size),
@@ -7549,7 +7549,7 @@ static int decal_draw(const struct draw_input *input)
 	}
 	if (!material.targets[1])
 	{
-		material.targets[1] = prepass_image(material.targets[1], material_specular_format(), prepass.width, prepass.height);
+		material.targets[1] = prepass_image(material.targets[1], material_specular_format(), prepass.width, prepass.height, 0);
 		if (!material.targets[1])
 			return 0;
 	}
@@ -9649,6 +9649,7 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		if (!stream.preparing && target && !target->depth && !target->multisampled)
 		{
 			/* Fallback for SDR (when stream_tone_map did not run): apply PT sun flare / RT weather / blasts once. */
+			xgpu_vulkan_lt2_air_async_kick();
 			if ((xgpu_vulkan_pt_on() || (xgpu_vulkan_lt2_on() &&
 				(xgpu_vulkan_lt2_weather_kind() != 0 || xgpu_vulkan_lt2_blasts_get(NULL) > 0u))) &&
 				stream.samples <= 1 && stream.views <= 1)
@@ -10054,20 +10055,22 @@ static void prepass_prepare(void)
 }
 
 static struct xgpu_vulkan_image *prepass_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
-	uint32_t height)
+	uint32_t height, int storage)
 {
 	struct xgpu_vulkan_image_description description;
+	int want_storage = (format != XGPU_VULKAN_FORMAT_D24S8 && storage) ? 1 : 0;
 
 	if (image && xgpu_vulkan_image_description(image)->width == width &&
 		xgpu_vulkan_image_description(image)->height == height &&
-		xgpu_vulkan_image_description(image)->format == format)
+		xgpu_vulkan_image_description(image)->format == format &&
+		(xgpu_vulkan_image_storage(image) != 0) == want_storage)
 		return image;
 	xgpu_vulkan_image_destroy(image);
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
 	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET |
-		(format != XGPU_VULKAN_FORMAT_D24S8 ? XGPU_VULKAN_USAGE_COMPUTE : 0);
+		(want_storage ? XGPU_VULKAN_USAGE_COMPUTE : 0);
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = 1;
@@ -10565,7 +10568,7 @@ static void material_illumination_check(const struct draw_input *input)
 	{
 		int32_t one[1][4] = { { 0, 0, 1, 1 } };
 
-		material.black = prepass_image(NULL, XGPU_VULKAN_FORMAT_RGBA16F, 1, 1);
+		material.black = prepass_image(NULL, XGPU_VULKAN_FORMAT_RGBA16F, 1, 1, 0);
 		if (!material.black)
 			return;
 		coalesced_draw_flush();
@@ -11105,7 +11108,7 @@ static void prepass_draw_occlusion(const struct xgpu_world_ao_pass *given)
 		prepass.pixels = prepass.history;
 		prepass.history = last;
 	}
-	prepass.pixels = prepass_image(prepass.pixels, XGPU_VULKAN_FORMAT_RGBA32F, width, height);
+	prepass.pixels = prepass_image(prepass.pixels, XGPU_VULKAN_FORMAT_RGBA32F, width, height, 1);
 	if (!prepass.history || xgpu_vulkan_image_description(prepass.history)->width != width ||
 		xgpu_vulkan_image_description(prepass.history)->height != height)
 		uniforms.history[0] = 0.0f;
@@ -11147,7 +11150,7 @@ static void prepass_draw_occlusion(const struct xgpu_world_ao_pass *given)
 			/* ("ray_traced": the surfaces read its filter's, where it is
 			made; the pass's texels stay the next one's history) */
 			if (pass == &prepass.rays && !(prepass.filtered = prepass_image(prepass.filtered,
-				XGPU_VULKAN_FORMAT_RGBA32F, width, height)))
+				XGPU_VULKAN_FORMAT_RGBA32F, width, height, 1)))
 				xgpu_vulkan_world_ao_set_pixels(NULL);
 			else if (pass == &prepass.rays)
 			{
@@ -11192,7 +11195,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		/* Cancel any un-kicked air snapshot (e.g. menu/native transition) and wait for prior
 		 * frame's async volumetric air pass before clearing prepass.inputs or rebuilding TLAS. */
 		xgpu_vulkan_lt2_air_async_cancel();
-		xgpu_vulkan_lt2_air_async_wait();
+		xgpu_vulkan_lt2_air_async_wait_prepass();
 
 		material.walk_depth = 0;
 		material.walk_depth_image = NULL;
@@ -11213,7 +11216,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		if (!target || (!xgpu_vulkan_lt_mode() && !prepass_shaders()) || !prepass_tables())
 			return;
 		/* (debug.pass_times: the pre-pass's draws and its pass, to the END) */
-		xgpu_vulkan_pass_owner(PASS_OWNER_AO);
+		xgpu_vulkan_pass_owner(xgpu_vulkan_lt_mode() ? "G-BUFFER" : PASS_OWNER_AO);
 		{
 			struct xgpu_vulkan_image *pt_surf = NULL, *pt_mat = NULL;
 			int want_pt_native = xgpu_vulkan_lt_mode() && material_replacing() && !(material.check > 0) &&
@@ -11246,16 +11249,16 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				}
 				prepass.pt_native = 0;
 				xgpu_vulkan_image_async_hint(1);
-				prepass.inputs = prepass_image(prepass.inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width, target->height);
+				prepass.inputs = prepass_image(prepass.inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width, target->height, 1);
 				xgpu_vulkan_image_async_hint(0);
 			}
 		}
-		prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, target->width, target->height);
+		prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, target->width, target->height, 0);
 		/* (the ray-traced lighting: the twins' guides beside their inputs, the second
 		colour attachment: xgpu_spirv.h's C1) */
 		if (xgpu_vulkan_lt_mode())
 		{
-			int k;
+			int k, rain_storage = xgpu_vulkan_lt2_rain_active();
 
 			prepass_release_image(&prepass.pixels);
 			prepass_release_image(&prepass.history);
@@ -11263,22 +11266,23 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			prepass.rays_drawn = 0;
 			if (!prepass.pt_native)
 				prepass.guides = prepass_image(prepass.guides, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width,
-					target->height);
+					target->height, 1);
 			xgpu_vulkan_lt_guides(prepass.guides);
 			material.replaces = material_replacing();
-			/* (the material pass's targets: material_draw; and the check's) */
+			/* (the material pass's targets: material_draw; and the check's.
+			Wave 67: omit STORAGE_BIT on raster-only MRTs to restore hardware DCC/FBC.) */
 			material.targets[0] = prepass_image(material.targets[0], material_diffuse_format(), target->width,
-				target->height);
+				target->height, rain_storage);
 			if (prepass.pt_native)
 				prepass_release_image(&material.targets[1]);
 			else
 				material.targets[1] = prepass_image(material.targets[1], material_specular_format(), target->width,
-					target->height);
+					target->height, 0);
 			material.targets[2] = prepass_image(material.targets[2], material_emission_format(), target->width,
-				target->height);
+				target->height, 0);
 			if (material_fog_needed())
 				material.targets[3] = prepass_image(material.targets[3], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
-					target->height);
+					target->height, 0);
 			else
 				prepass_release_image(&material.targets[3]);
 			/* The material writer uses prepass.inputs and prepass.guides directly
@@ -11288,7 +11292,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 					prepass_release_image(&material.words[k]);
 				else
 					material.words[k] = prepass_image(material.words[k], XGPU_VULKAN_FORMAT_RGBA32_UINT,
-						target->width, target->height);
+						target->width, target->height, 1);
 			if (material.untagged)
 				memset(material.untagged, 0, XGPU_STREAM_PIPELINES * sizeof(uint32_t));
 			if (material.counted)
@@ -11296,7 +11300,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			for (k = 0; k < 4; k++)
 				if (material.check > 0)
 					material.check_images[k] = prepass_image(material.check_images[k], XGPU_VULKAN_FORMAT_RGBA16F,
-						target->width, target->height);
+						target->width, target->height, 0);
 				else
 					prepass_release_image(&material.check_images[k]);
 		}
@@ -11597,7 +11601,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				 * frames that actually draw deferred decals (compose pass 0 skips sampling it). */
 				struct xgpu_vulkan_image *was_decal = decal.light;
 
-				decal.light = prepass_image(decal.light, XGPU_VULKAN_FORMAT_RGBA16F, prepass.width, prepass.height);
+				decal.light = prepass_image(decal.light, XGPU_VULKAN_FORMAT_RGBA16F, prepass.width, prepass.height, 0);
 				if (decal.light && decal.light != was_decal)
 				{
 					static const float zero[4];
@@ -11859,6 +11863,9 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 			frame.paper_white * (frame.output == XGPU_HDR_OUTPUT_SCRGB ? 80.0f : 10000.0f);
 		int sun_tone_mapped = 0;
 
+		/* Wave 70: On native/non-upscaled frames, kick async sharc_resolve + next-frame regir_build
+		 * here (after transparents/water/glass finished reading frame N-1 SHaRC) to overlap post-FX + prepass. */
+		xgpu_vulkan_lt2_air_async_kick();
 		if ((xgpu_vulkan_pt_on() || (xgpu_vulkan_lt2_on() &&
 			(xgpu_vulkan_lt2_weather_kind() != 0 || xgpu_vulkan_lt2_blasts_get(NULL) > 0u))) &&
 			color_image == target->image && stream.samples <= 1 && stream.views <= 1)

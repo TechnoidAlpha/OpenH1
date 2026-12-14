@@ -602,12 +602,14 @@ static struct
 	VkDescriptorPool hit_pool;
 	VkDescriptorSet hit_sets[RT_HIT_SETS];
 	uint64_t hit_set_versions[RT_HIT_SETS], hit_set_used[RT_HIT_SETS];
-	/* (bindless UPDATE_AFTER_BIND state: active SSBO bindings on hit_current,
-	whether all bindless sets have been seeded with stand-ins, and per-slot
-	dirty lists for 2D textures and cube gels) */
-	VkBuffer hit_bound_table, hit_bound_skinned, hit_bound_skinned_prev;
-	VkDeviceSize hit_bound_table_size, hit_bound_skinned_size, hit_bound_skinned_prev_size;
-	uint64_t hit_ssbo_generation, hit_bound_ssbo_gen;
+	/* (bindless UPDATE_AFTER_BIND state: per-parity cached descriptor sets so
+	toggling rt.outs_parity between 0 and 1 reuses already-populated sets with
+	zero vkUpdateDescriptorSets calls in steady-state gameplay) */
+	VkBuffer hit_set_table[RT_HIT_SETS], hit_set_skinned[RT_HIT_SETS], hit_set_skinned_prev[RT_HIT_SETS];
+	VkDeviceSize hit_set_table_size[RT_HIT_SETS], hit_set_skinned_size[RT_HIT_SETS], hit_set_skinned_prev_size[RT_HIT_SETS];
+	uint64_t hit_set_ssbo_gen[RT_HIT_SETS], hit_set_tex_gen[RT_HIT_SETS];
+	uint64_t hit_ssbo_generation, hit_tex_generation, hit_table_version;
+	int hit_parity_set[2];
 	int hit_bindless_seeded, hit_bindless_sync_all;
 	unsigned char tex_dirty[RT_TEXTURE_SLOTS];
 	uint16_t dirty_tex_slots[RT_TEXTURE_SLOTS];
@@ -1397,6 +1399,7 @@ static void rt_meshes_release(void)
 	rt.hit_used = rt.hit_capacity = 0;
 	memset(rt.hit_materials, 0, sizeof(rt.hit_materials));
 	rt.hit_ssbo_generation++;
+	rt.hit_table_version++;
 	rt.hit_version++;
 	/* (the emitters' list was in it: made again, a new generation, from the
 	next map's) */
@@ -1653,6 +1656,7 @@ static uint32_t rt_hit_room(uint32_t count)
 	rt.hit_buffer = buffer;
 	rt.hit_capacity = capacity;
 	rt.hit_ssbo_generation++;
+	rt.hit_table_version++;
 	rt.hit_version++;
 	/* (the CPU's copy has no entries the GPU made: the current list's made
 	again in the new buffer, before any work recorded from now reads it) */
@@ -2096,6 +2100,7 @@ static void rt_bindless_tex_dirty(uint32_t slot)
 		return;
 	rt.tex_dirty[slot] = 1;
 	rt.dirty_tex_slots[rt.dirty_tex_count++] = (uint16_t)slot;
+	rt.hit_tex_generation++;
 }
 
 static void rt_bindless_gel_dirty(uint32_t slot)
@@ -2104,6 +2109,7 @@ static void rt_bindless_gel_dirty(uint32_t slot)
 		return;
 	rt.gel_dirty[slot] = 1;
 	rt.dirty_gel_slots[rt.dirty_gel_count++] = (uint16_t)slot;
+	rt.hit_tex_generation++;
 }
 
 static void rt_bindless_dirty_clear(void)
@@ -2300,7 +2306,10 @@ static int rt_stand_in_make(void)
 			rt_hit_set_bindless_seed(xgpu_vulkan_image_view(rt.stand_in),
 				xgpu_vulkan_image_view(rt.cube_stand_in));
 			if (rt.hit_current >= 0)
+			{
 				rt.hit_bindless_sync_all = 1;
+				rt.hit_tex_generation++;
+			}
 		}
 		return 1;
 	}
@@ -2537,7 +2546,10 @@ void xgpu_vulkan_rt_textures_again(void)
 	memset(rt.cube_views, 0, sizeof(rt.cube_views));
 	rt_bindless_dirty_clear();
 	if (rt.update_after_bind)
+	{
 		rt.hit_bindless_sync_all = 1;
+		rt.hit_tex_generation++;
+	}
 	memset(rt.textures_unresolved, 0, sizeof(rt.textures_unresolved));
 	rt.textures_unresolved_count = 0;
 	rt.texture_max_slot = 0;
@@ -6177,45 +6189,45 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 	VkDeviceSize skinned_size = rt.outs[p].buffer ? rt.outs[p].size : rt.skin_stand_in.size;
 	VkBuffer skinned_prev_buf = rt.outs[prev_p].buffer ? rt.outs[prev_p].buffer : rt.skin_stand_in.buffer;
 	VkDeviceSize skinned_prev_size = rt.outs[prev_p].buffer ? rt.outs[prev_p].size : rt.skin_stand_in.size;
+	int cached;
 	int ssbo_changed;
 
 	if (!rt.hit_bindless_seeded)
 		rt_hit_set_bindless_seed(stand_in, cube_stand_in);
 
-	ssbo_changed = rt.hit_current < 0 || rt.hit_bound_ssbo_gen != rt.hit_ssbo_generation ||
-		table_buf != rt.hit_bound_table || table_size != rt.hit_bound_table_size ||
-		skinned_buf != rt.hit_bound_skinned || skinned_size != rt.hit_bound_skinned_size ||
-		skinned_prev_buf != rt.hit_bound_skinned_prev || skinned_prev_size != rt.hit_bound_skinned_prev_size;
+	cached = rt.hit_parity_set[p];
+	ssbo_changed = cached < 0 || rt.hit_set_ssbo_gen[cached] != rt.hit_ssbo_generation ||
+		table_buf != rt.hit_set_table[cached] || table_size != rt.hit_set_table_size[cached] ||
+		skinned_buf != rt.hit_set_skinned[cached] || skinned_size != rt.hit_set_skinned_size[cached] ||
+		skinned_prev_buf != rt.hit_set_skinned_prev[cached] || skinned_prev_size != rt.hit_set_skinned_prev_size[cached];
 	if (!ssbo_changed)
 	{
-		int needs_update = rt.hit_bindless_sync_all || rt.dirty_tex_count || rt.dirty_gel_count;
+		int tex_stale = rt.hit_set_tex_gen[cached] != rt.hit_tex_generation;
+		int needs_update = tex_stale || rt.hit_bindless_sync_all || rt.dirty_tex_count || rt.dirty_gel_count;
 
 		if (!needs_update)
 		{
-			rt.hit_set_versions[rt.hit_current] = rt.hit_version;
-			rt.hit_set_used[rt.hit_current] = serial;
-			return rt.hit_sets[rt.hit_current];
+			rt.hit_set_versions[cached] = rt.hit_version;
+			rt.hit_set_used[cached] = serial;
+			rt.hit_current = cached;
+			return rt.hit_sets[cached];
 		}
-		/* Never mutate descriptors in place while the current set is still referenced
-		by an in-flight submission or already recorded in the active command buffer:
-		in-flight PT shaders dynamically sample these slots (including stand-in slots),
-		so overwriting them in place violates Vulkan synchronization and triggers
-		SM Warp MMU faults (Xid 13). Update in place only when completely idle;
-		otherwise rotate to a completed set below. */
-		if (rt.hit_set_used[rt.hit_current] < serial && rt.hit_set_used[rt.hit_current] <= xgpu_vulkan_completed())
+		if (rt.hit_set_used[cached] < serial && rt.hit_set_used[cached] <= xgpu_vulkan_completed())
 		{
-			if (rt.hit_bindless_sync_all)
-				rt_hit_set_bindless_sync_all(rt.hit_sets[rt.hit_current], table_buf, skinned_buf,
+			if (rt.hit_bindless_sync_all || tex_stale)
+				rt_hit_set_bindless_sync_all(rt.hit_sets[cached], table_buf, skinned_buf,
 					skinned_prev_buf, stand_in, cube_stand_in, 0);
 			else
-				rt_hit_set_bindless_flush_dirty(rt.hit_sets[rt.hit_current], stand_in, cube_stand_in);
-			rt.hit_set_versions[rt.hit_current] = rt.hit_version;
-			rt.hit_set_used[rt.hit_current] = serial;
-			return rt.hit_sets[rt.hit_current];
+				rt_hit_set_bindless_flush_dirty(rt.hit_sets[cached], stand_in, cube_stand_in);
+			rt.hit_set_tex_gen[cached] = rt.hit_tex_generation;
+			rt.hit_set_versions[cached] = rt.hit_version;
+			rt.hit_set_used[cached] = serial;
+			rt.hit_current = cached;
+			return rt.hit_sets[cached];
 		}
 	}
 	/* (SSBO handle/size changed, initial bind, or texture/gel slots changed while
-	hit_current is still in flight: rotate to a spare completed set so in-flight
+	cached set is still in flight: rotate to a spare completed set so in-flight
 	GPU warps never read a mutated descriptor table) */
 	{
 		uint64_t done = xgpu_vulkan_completed();
@@ -6223,8 +6235,17 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 
 		for (which = 0; which < RT_BINDLESS_SETS; which++)
 		{
-			if ((int)which != rt.hit_current && rt.hit_set_used[which] < serial && rt.hit_set_used[which] <= done)
+			if ((int)which != cached && (int)which != rt.hit_parity_set[prev_p] &&
+				rt.hit_set_used[which] < serial && rt.hit_set_used[which] <= done)
 				break;
+		}
+		if (which == RT_BINDLESS_SETS)
+		{
+			for (which = 0; which < RT_BINDLESS_SETS; which++)
+			{
+				if ((int)which != cached && rt.hit_set_used[which] < serial && rt.hit_set_used[which] <= done)
+					break;
+			}
 		}
 		if (which == RT_BINDLESS_SETS)
 		{
@@ -6232,7 +6253,7 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 
 			for (which = 0; which < RT_BINDLESS_SETS; which++)
 			{
-				if ((int)which != rt.hit_current && rt.hit_set_used[which] < serial &&
+				if ((int)which != cached && rt.hit_set_used[which] < serial &&
 					(oldest == RT_BINDLESS_SETS || rt.hit_set_used[which] < rt.hit_set_used[oldest]))
 					oldest = which;
 			}
@@ -6248,15 +6269,19 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 		}
 		rt_hit_set_bindless_sync_all(rt.hit_sets[which], table_buf, skinned_buf, skinned_prev_buf,
 			stand_in, cube_stand_in, 1);
-		rt.hit_bound_table = table_buf;
-		rt.hit_bound_table_size = table_size;
-		rt.hit_bound_skinned = skinned_buf;
-		rt.hit_bound_skinned_size = skinned_size;
-		rt.hit_bound_skinned_prev = skinned_prev_buf;
-		rt.hit_bound_skinned_prev_size = skinned_prev_size;
-		rt.hit_bound_ssbo_gen = rt.hit_ssbo_generation;
+		rt.hit_set_table[which] = table_buf;
+		rt.hit_set_table_size[which] = table_size;
+		rt.hit_set_skinned[which] = skinned_buf;
+		rt.hit_set_skinned_size[which] = skinned_size;
+		rt.hit_set_skinned_prev[which] = skinned_prev_buf;
+		rt.hit_set_skinned_prev_size[which] = skinned_prev_size;
+		rt.hit_set_ssbo_gen[which] = rt.hit_ssbo_generation;
+		rt.hit_set_tex_gen[which] = rt.hit_tex_generation;
 		rt.hit_set_versions[which] = rt.hit_version;
 		rt.hit_set_used[which] = serial;
+		if (rt.hit_parity_set[prev_p] == (int)which)
+			rt.hit_parity_set[prev_p] = -1;
+		rt.hit_parity_set[p] = (int)which;
 		rt.hit_current = (int)which;
 		return rt.hit_sets[which];
 	}
@@ -6505,6 +6530,7 @@ static int rt_hit_sets_make(void)
 		return 0;
 	}
 	rt.hit_current = -1;
+	rt.hit_parity_set[0] = rt.hit_parity_set[1] = -1;
 	if (rt.update_after_bind)
 		host_logf(HOST_LOG_INFO, "vulkan: ray-traced hit table using bindless UPDATE_AFTER_BIND descriptors");
 	return 1;
@@ -7404,8 +7430,10 @@ static void rt_skinned_geometry(const struct rt_mesh *mesh, const struct rt_skin
 		geometries[index].geometry.triangles.maxVertex = mesh->vertex_count - 1;
 		geometries[index].geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
 		geometries[index].geometry.triangles.indexData.deviceAddress = mesh->corners.address;
-		geometries[index].flags = VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR |
-			(index == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0);
+		/* Wave 69: Opaque Geometry 0 never invokes any-hit shaders; omitting NO_DUPLICATE_ANY_HIT
+		 * unlocks BVH spatial splits on opaque BSP & models for faster ray traversal. */
+		geometries[index].flags = index == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR :
+			VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
 		/* (its alpha-tested triangles' micromap, once made) */
 		if (index == 1 && mesh->omm == RT_OMM_MADE)
 			geometries[index].geometry.triangles.pNext = &mesh->micromap_link;
@@ -8259,8 +8287,8 @@ static void rt_meshes_build(VkCommandBuffer commands)
 				each->geometry.triangles.maxVertex = mesh->count * 3 - 1;
 				each->geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
 			}
-			each->flags = VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR |
-				(geometry_index == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0);
+			each->flags = geometry_index == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR :
+				VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
 			/* (its alpha-tested triangles' micromap, once made) */
 			if (geometry_index == 1 && mesh->omm == RT_OMM_MADE)
 				each->geometry.triangles.pNext = &mesh->micromap_link;
@@ -10087,7 +10115,8 @@ static VkBuildAccelerationStructureFlagsKHR rt_scene_flags(void)
 	{
 		const char *env = getenv("HALO_RT_TLAS_FAST_TRACE");
 
-		fast_trace = (env && !strcmp(env, "1")) ? 1 : 0;
+		/* Wave 69: Default TLAS to PREFER_FAST_TRACE across 3M-24M rays/frame (HALO_RT_TLAS_FAST_TRACE=0 opts out). */
+		fast_trace = !(env && !strcmp(env, "0")) ? 1 : 0;
 	}
 	return (fast_trace ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR :
 		VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) |
@@ -11184,7 +11213,7 @@ static void rt_scene_colours(const struct rt_scene *scene)
 
 	key[0] = rt.colours_version;
 	key[1] = rt.records_version;
-	key[2] = rt.hit_version;
+	key[2] = rt.hit_table_version;
 	if (!memcmp(rt.scenes[which].colours_key, key, sizeof(key)))
 		return;
 	at = rt_scene_colours_begin(which);
@@ -11454,7 +11483,9 @@ int xgpu_vulkan_rt_build(void)
 		{
 			rt.outs_parity ^= 1u;
 			rt.outs_parity_serial = serial;
-			rt.hit_ssbo_generation++;
+			/* Wave 67: Keep hit_ssbo_generation & hit_table_version untouched on parity flip
+			 * so bindless reuses hit_parity_set[p] (0 vkUpdateDescriptorSets) and rt_scene_colours
+			 * stays cached. Legacy path still tracks hit_version. */
 			rt.hit_version++;
 		}
 	}
@@ -11750,6 +11781,7 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 	that trace bind them) */
 	rt.update_after_bind = xgpu_vulkan_update_after_bind();
 	rt.hit_current = -1;
+	rt.hit_parity_set[0] = rt.hit_parity_set[1] = -1;
 	if (rt.ready && !rt_hit_sets_make())
 		rt.ready = 0;
 	/* (the large meshes' compaction) */

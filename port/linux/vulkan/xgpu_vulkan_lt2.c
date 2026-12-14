@@ -220,6 +220,7 @@ static struct
 	uint64_t weather_roof_async_serial;
 	struct lt2_async_set_ref weather_roof_async_set;
 	uint64_t air_async_serial;
+	int air_async_has_air;
 	struct lt2_async_set_ref air_async_set;
 	int async_logged;
 	int prev_volume_sun;
@@ -1120,7 +1121,6 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		!strcmp(base_name, "lt2_pt_wf_di_fused_decoupled.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
 		!strcmp(base_name, "lt2_pt_resolve.comp") ||
-		!strcmp(base_name, "lt2_pt_resolve_quad.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_resolve.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
@@ -1739,8 +1739,13 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_image(struct xgpu_vulkan_image *image,
 	return xgpu_vulkan_image_create(&description);
 }
 
+int xgpu_vulkan_lt2_rain_active(void)
+{
+	return lt2.weather.kind == 1;
+}
+
 static struct xgpu_vulkan_image *lt2_pt_gbuf_image(struct xgpu_vulkan_image *image, uint32_t width, uint32_t height,
-	int async_hint)
+	int async_hint, int need_storage)
 {
 	struct xgpu_vulkan_image_description description;
 	struct xgpu_vulkan_image *made;
@@ -1749,7 +1754,8 @@ static struct xgpu_vulkan_image *lt2_pt_gbuf_image(struct xgpu_vulkan_image *ima
 	{
 		const struct xgpu_vulkan_image_description *had = xgpu_vulkan_image_description(image);
 
-		if (had->width == width && had->height == height && had->format == XGPU_VULKAN_FORMAT_RGBA32_UINT)
+		if (had->width == width && had->height == height && had->format == XGPU_VULKAN_FORMAT_RGBA32_UINT &&
+			(xgpu_vulkan_image_storage(image) != 0) == (need_storage != 0))
 			return image;
 		lt2_cache_forget();
 		lt2_section_close();
@@ -1758,7 +1764,9 @@ static struct xgpu_vulkan_image *lt2_pt_gbuf_image(struct xgpu_vulkan_image *ima
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE | XGPU_VULKAN_USAGE_TARGET;
+	/* Wave 67: Omit STORAGE_BIT on dry-map PT-native raster G-buffers to restore hardware DCC/FBC. */
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET |
+		(need_storage ? XGPU_VULKAN_USAGE_COMPUTE : 0);
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = description.levels = 1;
@@ -1774,17 +1782,18 @@ int xgpu_vulkan_lt2_pt_native_targets(uint32_t width, uint32_t height,
 	struct xgpu_vulkan_image **out_surf, struct xgpu_vulkan_image **out_mat)
 {
 	int k, curr_idx = pt.di_parity ^ 1;
+	int need_storage = xgpu_vulkan_lt2_rain_active();
 
 	if (!xgpu_vulkan_lt2_pt_native_gbuffer() || !width || !height)
 		return 0;
 	for (k = 0; k < 2; k++)
 	{
-		pt.di_surf[k] = lt2_pt_gbuf_image(pt.di_surf[k], width, height, 1);
-		if (!pt.di_surf[k] || !xgpu_vulkan_image_storage(pt.di_surf[k]))
+		pt.di_surf[k] = lt2_pt_gbuf_image(pt.di_surf[k], width, height, 1, need_storage);
+		if (!pt.di_surf[k] || (need_storage && !xgpu_vulkan_image_storage(pt.di_surf[k])))
 			return 0;
 	}
-	pt.wf_mat = lt2_pt_gbuf_image(pt.wf_mat, width, height, 0);
-	if (!pt.wf_mat || !xgpu_vulkan_image_storage(pt.wf_mat))
+	pt.wf_mat = lt2_pt_gbuf_image(pt.wf_mat, width, height, 0, need_storage);
+	if (!pt.wf_mat || (need_storage && !xgpu_vulkan_image_storage(pt.wf_mat)))
 		return 0;
 	*out_surf = pt.di_surf[curr_idx];
 	*out_mat = pt.wf_mat;
@@ -2652,7 +2661,7 @@ static int lt2_weather_roof_async(struct xgpu_vulkan_lt2_frame *frame)
 	uint64_t g_serial, async_serial;
 	uint32_t dynamic;
 
-	if (!xgpu_vulkan_async_compute_available() || !internal || !lt2_make() || !lt2.weather_roof)
+	if (!xgpu_vulkan_async_images_available() || !internal || !lt2_make() || !lt2.weather_roof)
 		return 0;
 	k = lt2_kernel_index("lt2_weather_roof.comp", 1);
 	if (k < 0)
@@ -2720,6 +2729,19 @@ static void lt2_weather_wet_albedo(struct xgpu_vulkan_lt2_frame *frame, const st
 	if (!pending || !*pending)
 		return;
 	*pending = 0;
+	/* Wave 67: On the 1 transition frame where rain starts after PREPASS_BEGIN allocated
+	 * non-storage dry G-buffers, skip wet_albedo; next frame's PREPASS_BEGIN recreates with STORAGE_BIT. */
+	{
+		struct lt2_internal *in = frame->internal;
+
+		if (!in || !in->images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] ||
+			!xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO]) ||
+			(pt_native_gbuf && (!in->images[LT2_IMAGE_FULL_INPUTS] ||
+				!xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_INPUTS]) ||
+				!in->images[LT2_IMAGE_FULL_GUIDES] ||
+				!xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_GUIDES]))))
+			return;
+	}
 	memset(&wet_own, 0, sizeof(wet_own));
 	memcpy(wet_own.rect, frame->full_rectangle, sizeof(wet_own.rect));
 	memcpy(wet_own.corners, pass->corners, sizeof(wet_own.corners));
@@ -2810,6 +2832,7 @@ static uint64_t lt2_dispatch_pt_async_only(struct xgpu_vulkan_lt2_frame *frame)
 		return 0;
 	}
 	lt2.air_async_serial = async_serial;
+	lt2.air_async_has_air = 0;
 	lt2.air_async_set = set_ref;
 	lt2_async_log_once();
 	return async_serial;
@@ -2831,7 +2854,7 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	uint64_t g_serial, async_serial;
 	uint32_t dynamic;
 
-	if (!xgpu_vulkan_async_compute_available() || !internal || !lt2_make() ||
+	if (!xgpu_vulkan_async_images_available() || !internal || !lt2_make() ||
 		mark_own_bytes > LT2_OWN_BYTES || air_own_bytes > LT2_OWN_BYTES ||
 		buffer_slot < 0 || buffer_slot >= LT2_BUFFERS)
 		return 0;
@@ -2912,6 +2935,7 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 		return 0;
 	}
 	lt2.air_async_serial = async_serial;
+	lt2.air_async_has_air = 1;
 	lt2.air_async_set = set_ref;
 	lt2_async_log_once();
 	return async_serial;
@@ -2933,6 +2957,26 @@ void xgpu_vulkan_lt2_air_async_kick(void)
 	}
 }
 
+void xgpu_vulkan_lt2_air_async_wait_prepass(void)
+{
+	/* Wave 70: Only wait at PREPASS_BEGIN when the async batch touched prepass images
+	 * (lt2_lights_air). Buffer-only batches (sharc_resolve + next-frame regir_build)
+	 * touch zero prepass targets and overlap the entire raster G-buffer prepass + AS build! */
+	if (!lt2.air_async_serial || !lt2.air_async_has_air)
+		return;
+	xgpu_vulkan_async_compute_wait_main(lt2.air_async_serial,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+		VK_PIPELINE_STAGE_TRANSFER_BIT);
+	lt2_async_set_release(&lt2.air_async_set, xgpu_vulkan_serial());
+	lt2.air_async_serial = 0;
+	lt2.air_async_has_air = 0;
+	if (pt.regir_async_in_flight)
+	{
+		pt.regir_async_ready = 1;
+		pt.regir_async_in_flight = 0;
+	}
+}
+
 void xgpu_vulkan_lt2_air_async_wait(void)
 {
 	if (!lt2.air_async_serial)
@@ -2940,9 +2984,11 @@ void xgpu_vulkan_lt2_air_async_wait(void)
 		pt.regir_async_in_flight = 0;
 		return;
 	}
-	xgpu_vulkan_async_compute_wait_main(lt2.air_async_serial, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+	xgpu_vulkan_async_compute_wait_main(lt2.air_async_serial,
+		lt2.air_async_has_air ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	lt2_async_set_release(&lt2.air_async_set, xgpu_vulkan_serial());
 	lt2.air_async_serial = 0;
+	lt2.air_async_has_air = 0;
 	if (pt.regir_async_in_flight)
 	{
 		pt.regir_async_ready = 1;
@@ -3997,28 +4043,33 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 
 	uint32_t half_w = (frame->width + 1u) / 2u;
 	uint32_t half_h = (frame->height + 1u) / 2u;
+	int pt_native_now = (frame->inputs == pt.di_surf[curr_idx] &&
+		xgpu_vulkan_lt_guides_image() == pt.wf_mat && pt.di_surf[curr_idx] != NULL);
+	int need_gbuf_storage = !pt_native_now || xgpu_vulkan_lt2_rain_active();
 	for (k = 0; k < 2; k++)
 	{
 		pt.di_res[k] = xgpu_vulkan_lt2_image(pt.di_res[k], di_res_fmt, di_w, di_h);
-		pt.di_surf[k] = lt2_pt_gbuf_image(pt.di_surf[k], frame->width, frame->height, 1);
-		pt.half_surf[k] = xgpu_vulkan_lt2_image(pt.half_surf[k], XGPU_VULKAN_FORMAT_RGBA32_UINT, half_w, half_h);
-		if (!pt.di_res[k] || !pt.di_surf[k] || !pt.half_surf[k] || !xgpu_vulkan_image_storage(pt.di_res[k]) ||
-			!xgpu_vulkan_image_storage(pt.di_surf[k]) || !xgpu_vulkan_image_storage(pt.half_surf[k]))
+		pt.di_surf[k] = lt2_pt_gbuf_image(pt.di_surf[k], frame->width, frame->height, 1, need_gbuf_storage);
+		if (half_res)
+			pt.half_surf[k] = xgpu_vulkan_lt2_image(pt.half_surf[k], XGPU_VULKAN_FORMAT_RGBA32_UINT, half_w, half_h);
+		if (!pt.di_res[k] || !pt.di_surf[k] || !xgpu_vulkan_image_storage(pt.di_res[k]) ||
+			(need_gbuf_storage && !xgpu_vulkan_image_storage(pt.di_surf[k])) ||
+			(half_res && (!pt.half_surf[k] || !xgpu_vulkan_image_storage(pt.half_surf[k]))))
 			return 0;
 	}
 	pt.di_res_temp = xgpu_vulkan_lt2_image(pt.di_res_temp, di_res_fmt, di_w, di_h);
-	pt.wf_mat = lt2_pt_gbuf_image(pt.wf_mat, frame->width, frame->height, 0);
+	pt.wf_mat = lt2_pt_gbuf_image(pt.wf_mat, frame->width, frame->height, 0, need_gbuf_storage);
 	pt.wf_prim_rad = xgpu_vulkan_lt2_image(pt.wf_prim_rad, XGPU_VULKAN_FORMAT_RG32_UINT, di_w, di_h);
 	if (!pt.di_res_temp || !pt.wf_mat || !pt.wf_prim_rad || !xgpu_vulkan_image_storage(pt.di_res_temp) ||
-		!xgpu_vulkan_image_storage(pt.wf_mat) || !xgpu_vulkan_image_storage(pt.wf_prim_rad))
+		(need_gbuf_storage && !xgpu_vulkan_image_storage(pt.wf_mat)) || !xgpu_vulkan_image_storage(pt.wf_prim_rad))
 		return 0;
 	xgpu_vulkan_lt2_set_image(frame, img_res_prev, pt.di_res[prev_idx]);
 	xgpu_vulkan_lt2_set_image(frame, img_res_curr, pt.di_res[curr_idx]);
 	xgpu_vulkan_lt2_set_image(frame, img_res_temp, pt.di_res_temp);
 	xgpu_vulkan_lt2_set_image(frame, img_surf_prev, pt.di_surf[prev_idx]);
 	xgpu_vulkan_lt2_set_image(frame, img_surf_curr, pt.di_surf[curr_idx]);
-	xgpu_vulkan_lt2_set_image(frame, img_half_surf_prev, pt.half_surf[prev_idx]);
-	xgpu_vulkan_lt2_set_image(frame, img_half_surf_curr, pt.half_surf[curr_idx]);
+	xgpu_vulkan_lt2_set_image(frame, img_half_surf_prev, half_res ? pt.half_surf[prev_idx] : NULL);
+	xgpu_vulkan_lt2_set_image(frame, img_half_surf_curr, half_res ? pt.half_surf[curr_idx] : NULL);
 	xgpu_vulkan_lt2_set_image(frame, img_pt_mat, pt.wf_mat);
 	xgpu_vulkan_lt2_set_image(frame, img_prim_rad, pt.wf_prim_rad);
 
@@ -4032,7 +4083,11 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 
 		for (k = 0; k < 3; ++k)
 		{
-			pt.rr_guides[k] = xgpu_vulkan_lt2_image(pt.rr_guides[k], XGPU_VULKAN_FORMAT_RGBA16F,
+			/* Wave 70: RR_DIFFUSE and RR_SPECULAR store [0,1] albedos -> RGBA8 halves VRAM
+			 * (-63 MiB @ 4K) and saves 16-20 B/px bandwidth across di_unified, rr_transfer, and NGX. */
+			uint8_t rr_fmt = (k == 0) ? XGPU_VULKAN_FORMAT_RGBA16F : XGPU_VULKAN_FORMAT_RGBA8;
+
+			pt.rr_guides[k] = xgpu_vulkan_lt2_image(pt.rr_guides[k], rr_fmt,
 				frame->full_width, frame->full_height);
 			if (!pt.rr_guides[k] || !xgpu_vulkan_image_storage(pt.rr_guides[k]))
 			{
@@ -4369,8 +4424,32 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		pt.wf_stripe_explicit ? pt.wf_stripe_rows : 0u, lt2.max_storage_buffer_range, lt2.local_vram);
 	if (!stripe_h)
 		return 0;
-	stripe_pixels = rect_w * stripe_h;
-	max_rays = stripe_pixels * spp;
+	/* Wave 67: In 2x2 rotating-quad mode (quad_di), wf_pmap_index() compacts PIXEL_MAP to
+	 * (half_w * half_h) and bounce/di_vis/half_vis queues emit at most (half_w * half_h * max(2, spp))
+	 * entries. Sizing transient wavefront SSBOs to the quarter-res anchor grid shrinks 4K VRAM
+	 * from 1.1 GiB -> 277 MiB (1440p: 492 -> 123 MiB) and cuts SoA plane stride 4x for L2/MALL & TLB. */
+	{
+		int will_quad_di = half_res_buf && pt.fused_resolve_on && stripe_h >= rect_h &&
+			(use_restir_gi || use_restir_spec) && pt.checker_di_on && pt.di_checker && pt.di_quad &&
+			!(pt.fused_di_on && pt.unified_di_on && !pt.probe_xy) &&
+			(frame->inputs == pt.di_surf[curr_idx] && xgpu_vulkan_lt_guides_image() == pt.wf_mat &&
+				pt.di_surf[curr_idx] != NULL);
+
+		if (will_quad_di)
+		{
+			uint32_t qw = (rect_w + 1u) / 2u;
+			uint32_t qh = (rect_h + 1u) / 2u;
+			uint32_t qspp = spp < 2u ? 2u : spp;
+
+			stripe_pixels = qw * qh;
+			max_rays = stripe_pixels * qspp;
+		}
+		else
+		{
+			stripe_pixels = rect_w * stripe_h;
+			max_rays = stripe_pixels * spp;
+		}
+	}
 	if (!pt.wf_counts)
 	{
 		/* 16 header words (64 B) + 128 histogram words + 128 scatter offset words = 1088 B (rounded to 1152 B). */
@@ -4380,7 +4459,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		if (!pt.wf_counts)
 			return 0;
 	}
-	if (pt.wf_stripe_pixels < stripe_pixels || pt.wf_stripe_rays < max_rays)
+	if (pt.wf_stripe_pixels < stripe_pixels || pt.wf_stripe_rays < max_rays ||
+		pt.wf_stripe_rays > max_rays * 2u)
 	{
 		struct xgpu_vulkan_buffer *pm = xgpu_vulkan_lt2_buffer((uint64_t)stripe_pixels * 4u);
 		struct xgpu_vulkan_buffer *ry = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_RAY_BYTES);
@@ -4583,7 +4663,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		writes_di[di_wc++] = img_surf_curr;
 		writes_di[di_wc++] = img_pt_mat;
 	}
-	writes_di[di_wc++] = img_half_surf_curr;
+	if (half_res_buf)
+		writes_di[di_wc++] = img_half_surf_curr;
 	if (fuse_rr_guides)
 	{
 		writes_di[di_wc++] = LT2_IMAGE_PT_RR_NORMAL;
@@ -4619,7 +4700,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			writes_di_raygen[di_raygen_wc++] = img_surf_curr;
 			writes_di_raygen[di_raygen_wc++] = img_pt_mat;
 		}
-		writes_di_raygen[di_raygen_wc++] = img_half_surf_curr;
+		if (half_res_buf)
+			writes_di_raygen[di_raygen_wc++] = img_half_surf_curr;
 		if (fuse_rr_guides)
 		{
 			writes_di_raygen[di_raygen_wc++] = LT2_IMAGE_PT_RR_NORMAL;
@@ -4867,7 +4949,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 					writes_regir, 1))
 					use_regir = 1;
 			}
-			if (use_regir && xgpu_vulkan_async_compute_available() && (rr || lt2.upscaler_recent > 0) &&
+			if (use_regir && xgpu_vulkan_async_compute_available() &&
 				xgpu_vulkan_lt2_bake_lamps() && xgpu_vulkan_lt2_bake_lamp_bvh())
 			{
 				struct pt_wf_args next_wf = wf;
@@ -5256,9 +5338,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			sharc_params[1] = 64u;
 			sharc_params[2] = 180u;
 		}
-		/* Wave 63C: Defer steady-state sharc_resolve into the async compute batch kicked
-		 * right before FSR 4 / DLSS-RR (after water/glass draws safely read frame N-1 EMA). */
-		if (xgpu_vulkan_async_compute_available() && (rr || lt2.upscaler_recent > 0))
+		/* Wave 63C/70: Defer steady-state sharc_resolve into the buffer-only async compute batch
+		 * kicked right before DLSS-RR / FSR 4 / sun_flare (after water/glass read frame N-1 EMA). */
+		if (xgpu_vulkan_async_compute_available())
 		{
 			memcpy(pt.sharc_async_params, sharc_params, sizeof(sharc_params));
 			pt.sharc_async_pending = 1;
@@ -5672,13 +5754,31 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 
 		if (async_on)
 			lt2_async_log_once();
+		/* Wave 70: Wait for prior frame's buffer-only async compute (sharc_resolve + regir_build)
+		 * right before PT compute dispatches (with COMPUTE_SHADER_BIT), letting it overlap
+		 * post-FX, HUD, Present, and this frame's entire raster G-buffer prepass + AS build! */
+		xgpu_vulkan_lt2_air_async_wait();
 		/* Pre-allocate and pre-bind known frame images before the first compute dispatch
 		 * opens lt2_section(), eliminating mid-frame ALL_COMMANDS section close/reopen stalls. */
 		{
-			uint8_t final_format = (path_traced && !photo_accum && !pt.reference) ?
-				XGPU_VULKAN_FORMAT_RGBA16F : XGPU_VULKAN_FORMAT_RGBA32F;
+			struct xgpu_vulkan_capabilities caps;
+			int rr_r11_final = 0;
 
-			lt2.final = xgpu_vulkan_lt2_image(lt2.final, final_format, frame.width * 2, frame.height + 1);
+			xgpu_vulkan_capabilities(&caps);
+			rr_r11_final = pt_rr && pt.compose_into && !xgpu_vulkan_lt_has_fog_screen() &&
+				caps.r11g11b10f_material;
+			uint8_t final_format = (path_traced && !photo_accum && !pt.reference) ?
+				(rr_r11_final ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F) :
+				XGPU_VULKAN_FORMAT_RGBA32F;
+			/* Wave 67: When wavefront PT uses fused_resolve + half_res_buf (QUAD_DI=1),
+			 * nothing reads or writes LT2_IMAGE_FINAL; allocate a 1x1 placeholder instead of
+			 * 126.6 MiB (4K) / 56.3 MiB (1440p) of dead RGBA16F VRAM. */
+			int skip_final = path_traced && !photo_accum && !pt.reference && !pt_rr && pt.wavefront &&
+				pt.fused_resolve_on && pt.bounces == 1 && !pt.feedback_mode && !pt.native_width &&
+				pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice() && pt_wf_use_half_res_buf(&frame, 0);
+
+			lt2.final = xgpu_vulkan_lt2_image(lt2.final, final_format,
+				skip_final ? 1u : frame.width * 2u, skip_final ? 1u : frame.height + 1u);
 			lt2.meta = xgpu_vulkan_lt2_image(lt2.meta, XGPU_VULKAN_FORMAT_RGBA32F, 16u, 1u);
 		}
 		if (!lt2.final || !lt2.meta)
@@ -5960,11 +6060,11 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				lt2_air_kept.common = &lt2_air_kept_common;
 				lt2_air_kept.internal = &lt2_air_kept_internal;
 				lt2_air_kept.pass = pass;
+				/* Wave 70: Kick pending air / sharc_resolve / regir_build right before DLSS/FSR/sun_flare
+				 * (after water & glass draws finish reading frame N-1 SHaRC!). */
 				lt2_air_kept_valid = air_kicked == 3 ? xgpu_vulkan_lt2_lights_air_queue_dlss(&lt2_air_kept) : 0;
 				lt2_pt_async_kept_valid = (pt.sharc_async_pending || pt.regir_async_pending) ? 1 : 0;
 				lt2_air_kept.pass = NULL;
-				if ((lt2_air_kept_valid || lt2_pt_async_kept_valid) && !rr && lt2.upscaler_recent == 0)
-					xgpu_vulkan_lt2_air_async_kick();
 			}
 		}
 		else

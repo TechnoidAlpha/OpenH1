@@ -1004,6 +1004,7 @@ static PFN_vkSetLatencyMarkerNV vkSetLatencyMarkerNV;
 /* (VK_EXT_external_memory_host: the command stream's ring wrapped without copying) */
 static PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT;
 #endif
+static PFN_vkGetImageMemoryRequirements2 vkGetImageMemoryRequirements2_fn;
 
 /* display.hdr's half (docs/hdr.md) is the desktop's: Android's displays
 and the VR mode's headsets draw SDR, and their devices are asked for
@@ -1398,6 +1399,7 @@ static struct
 	VkPipelineStageFlags async_wait_stage;
 	/* scoped CONCURRENT sharing hints for resources accessed by the async compute queue */
 	int async_image_hint;
+	int async_images_concurrent;
 	int async_buffer_hint;
 	/* VK_KHR_ray_tracing_pipeline SBT properties when capabilities.ray_tracing_ser */
 	uint32_t ser_handle_size, ser_base_align, ser_handle_align;
@@ -2031,19 +2033,32 @@ static int memory_type(uint32_t bits, VkMemoryPropertyFlags wanted, VkMemoryProp
 	return -1;
 }
 
-static int memory_dedicated(VkDeviceSize size, uint32_t type, struct allocation *allocation)
+static int memory_dedicated_for(VkDeviceSize size, uint32_t type, VkImage dedicated_image, struct allocation *allocation)
 {
 	VkMemoryAllocateInfo info;
+	VkMemoryDedicatedAllocateInfo dedicated;
 
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	info.allocationSize = size;
 	info.memoryTypeIndex = type;
+	if (dedicated_image != VK_NULL_HANDLE)
+	{
+		memset(&dedicated, 0, sizeof(dedicated));
+		dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+		dedicated.image = dedicated_image;
+		info.pNext = &dedicated;
+	}
 	memset(allocation, 0, sizeof(*allocation));
 	if (!check(vkAllocateMemory(vk.device, &info, NULL, &allocation->memory), "vkAllocateMemory"))
 		return 0;
 	allocation->size = size;
 	return 1;
+}
+
+static int memory_dedicated(VkDeviceSize size, uint32_t type, struct allocation *allocation)
+{
+	return memory_dedicated_for(size, type, VK_NULL_HANDLE, allocation);
 }
 
 static void block_free_insert(struct block *block, VkDeviceSize offset, VkDeviceSize size)
@@ -5779,6 +5794,7 @@ static VkFormat vulkan_format(uint8_t format)
 	case XGPU_VULKAN_FORMAT_RG32_UINT: return VK_FORMAT_R32G32_UINT;
 	case XGPU_VULKAN_FORMAT_RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
 	case XGPU_VULKAN_FORMAT_RG8_SNORM: return VK_FORMAT_R8G8_SNORM;
+	case XGPU_VULKAN_FORMAT_RG8: return VK_FORMAT_R8G8_UNORM;
 	case XGPU_VULKAN_FORMAT_RGBA16: return VK_FORMAT_R16G16B16A16_UNORM;
 	default: return VK_FORMAT_UNDEFINED;
 	}
@@ -5861,23 +5877,23 @@ static int memory_own(const struct xgpu_vulkan_image_description *description)
 	return vk.own_memory && (description->usage & (XGPU_VULKAN_USAGE_TARGET | XGPU_VULKAN_USAGE_COPIED)) != 0;
 }
 
-static int memory_of_its_own(const VkMemoryRequirements *requirements, struct allocation *allocation)
+static int memory_of_its_own(const VkMemoryRequirements *requirements, VkImage image, struct allocation *allocation)
 {
 	int type = memory_type(requirements->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
 
-	if (type >= 0 && memory_dedicated(requirements->size, (uint32_t)type, allocation))
+	if (type >= 0 && memory_dedicated_for(requirements->size, (uint32_t)type, image, allocation))
 		return 1;
 	return memory_for(requirements, allocation);
 }
 
 /* With discards: memory for a transient image, lazily allocated and its
 own where the device has such memory (vk.transient 1), else as any image's */
-static int memory_transient(const VkMemoryRequirements *requirements, struct allocation *allocation)
+static int memory_transient(const VkMemoryRequirements *requirements, VkImage image, struct allocation *allocation)
 {
 	int type = vk.transient == 1 ?
 		memory_type(requirements->memoryTypeBits, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, 0) : -1;
 
-	if (type >= 0 && memory_dedicated(requirements->size, (uint32_t)type, allocation))
+	if (type >= 0 && memory_dedicated_for(requirements->size, (uint32_t)type, image, allocation))
 		return 1;
 	return memory_for(requirements, allocation);
 }
@@ -6021,7 +6037,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		info.usage = (info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
 			VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if (async_compute_active() && vk.async_image_hint && !image->transient &&
+	if (async_compute_active() && vk.async_images_concurrent && vk.async_image_hint && !image->transient &&
 		(info.usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)))
 	{
 		queue_families[0] = vk.queue_family;
@@ -6051,18 +6067,43 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		return NULL;
 	}
 	image->storage = (info.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
-	vkGetImageMemoryRequirements(vk.device, image->image, &requirements);
-	if (!(image->transient ? memory_transient(&requirements, &image->memory) :
-		memory_own(description) ? memory_of_its_own(&requirements, &image->memory) :
-		memory_for(&requirements, &image->memory)) ||
-		!check(vkBindImageMemory(vk.device, image->image, image->memory.memory, image->memory.offset), "vkBindImageMemory"))
 	{
-		xgpu_vulkan_fail("no memory for a %ux%u image of format %u (%llu bytes)", description->width,
-			description->height, (unsigned)description->format, (unsigned long long)requirements.size);
-		vkDestroyImage(vk.device, image->image, NULL);
-		memory_release(&image->memory);
-		free(image);
-		return NULL;
+		int want_dedicated = memory_own(description);
+
+		if (vkGetImageMemoryRequirements2_fn)
+		{
+			VkImageMemoryRequirementsInfo2 req_info;
+			VkMemoryRequirements2 req2;
+			VkMemoryDedicatedRequirements ded_req;
+
+			memset(&req_info, 0, sizeof(req_info));
+			req_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+			req_info.image = image->image;
+			memset(&ded_req, 0, sizeof(ded_req));
+			ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+			memset(&req2, 0, sizeof(req2));
+			req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+			req2.pNext = &ded_req;
+			vkGetImageMemoryRequirements2_fn(vk.device, &req_info, &req2);
+			requirements = req2.memoryRequirements;
+			if (ded_req.requiresDedicatedAllocation ||
+				(ded_req.prefersDedicatedAllocation && (description->usage & XGPU_VULKAN_USAGE_TARGET)))
+				want_dedicated = 1;
+		}
+		else
+			vkGetImageMemoryRequirements(vk.device, image->image, &requirements);
+		if (!(image->transient ? memory_transient(&requirements, image->image, &image->memory) :
+			want_dedicated ? memory_of_its_own(&requirements, image->image, &image->memory) :
+			memory_for(&requirements, &image->memory)) ||
+			!check(vkBindImageMemory(vk.device, image->image, image->memory.memory, image->memory.offset), "vkBindImageMemory"))
+		{
+			xgpu_vulkan_fail("no memory for a %ux%u image of format %u (%llu bytes)", description->width,
+				description->height, (unsigned)description->format, (unsigned long long)requirements.size);
+			vkDestroyImage(vk.device, image->image, NULL);
+			memory_release(&image->memory);
+			free(image);
+			return NULL;
+		}
 	}
 	if (description->samples <= 1)
 	{
@@ -6323,7 +6364,8 @@ void xgpu_vulkan_image_upload(struct xgpu_vulkan_image *image, uint32_t level, u
 	uint32_t texel = description->format == XGPU_VULKAN_FORMAT_COVERAGE ||
 		description->format == XGPU_VULKAN_FORMAT_R8_SNORM ||
 		description->format == XGPU_VULKAN_FORMAT_R8_UINT ? 1 :
-		description->format == XGPU_VULKAN_FORMAT_RG8_SNORM || description->format == XGPU_VULKAN_FORMAT_R16F ? 2 :
+		description->format == XGPU_VULKAN_FORMAT_RG8_SNORM || description->format == XGPU_VULKAN_FORMAT_RG8 ||
+		description->format == XGPU_VULKAN_FORMAT_R16F ? 2 :
 		description->format == XGPU_VULKAN_FORMAT_RGBA32_UINT || description->format == XGPU_VULKAN_FORMAT_RGBA32F ? 16 :
 		description->format == XGPU_VULKAN_FORMAT_RGBA16F || description->format == XGPU_VULKAN_FORMAT_RG32_UINT ||
 		description->format == XGPU_VULKAN_FORMAT_RGBA16 ? 8 : 4;
@@ -11900,6 +11942,11 @@ int xgpu_vulkan_async_compute_available(void)
 	return async_compute_active() && vk.async_timeline != VK_NULL_HANDLE;
 }
 
+int xgpu_vulkan_async_images_available(void)
+{
+	return async_compute_active() && vk.async_timeline != VK_NULL_HANDLE && vk.async_images_concurrent;
+}
+
 int xgpu_vulkan_prefer_wave32(void)
 {
 	return vk.prefer_wave32;
@@ -16148,16 +16195,16 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	vk.gpu_count = count;
 	vk.queue_family = families_chosen[chosen];
 	{
-		/* On NVIDIA (Ada), VK_SHARING_MODE_CONCURRENT disables framebuffer compression and
-		   regresses Wavefront PT + DLSS RR (+0.9..2.0 ms), so async compute stays opt-in via
-		   HALO_VK_ASYNC_COMPUTE=1. On AMD RDNA (vendorID 0x1002), live 8060S A/B confirmed
-		   async air-grid overlap with FSR 4 improves frame time, so enable by default unless
-		   HALO_VK_ASYNC_COMPUTE=0 explicitly disables it. */
+		/* Wave 70: Enable buffer-only async compute on NVIDIA Ada (zero CONCURRENT images -> zero FBC
+		   penalty!) so sharc_resolve + next-frame regir_build overlap DLSS-RR, post-FX, and next-frame
+		   G-buffer prepass. Keep CONCURRENT image sharing enabled on AMD RDNA (for async air overlap). */
 		const char *async_env = getenv("HALO_VK_ASYNC_COMPUTE");
 		int is_amd = properties[chosen].vendorID == 0x1002u;
+		int is_nvidia = properties[chosen].vendorID == 0x10deu;
 		int async_enabled = options->create_device == NULL &&
-			(async_env ? (strcmp(async_env, "1") == 0) : is_amd);
+			(async_env ? (strcmp(async_env, "1") == 0) : (is_amd || is_nvidia));
 
+		vk.async_images_concurrent = is_amd || (async_env && strcmp(async_env, "1") == 0);
 		if (async_enabled && async_families[chosen] != UINT32_MAX &&
 			async_families[chosen] != families_chosen[chosen])
 			vk.async_family = async_families[chosen];
@@ -16265,11 +16312,13 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		!getenv("HALO_VULKAN_NO_MICROMAPS");
 	VkPhysicalDeviceOpacityMicromapFeaturesEXT available_micromaps, micromap_features;
 #ifdef VK_KHR_ray_tracing_position_fetch
-	/* RADV's ALLOW_DATA_ACCESS_BIT_KHR expands BLAS leaf memory footprint (+0.06 ms on RDNA 3.5);
-	 * enable on non-RADV (NVIDIA Ada hardware-compressed triangle fetch) where it wins. */
+	/* Wave 67: Wave 63D's 1-load precomputed oct16 face normal replaces position_fetch +
+	 * 2 extra SSBO loads + cross/inversesqrt AND drops ALLOW_DATA_ACCESS_BIT_KHR on all
+	 * BLASes for tighter BVH leaves on both NVIDIA Ada and AMD RDNA; keep opt-in. */
+	const char *pf_env = getenv("HALO_VULKAN_POSITION_FETCH");
 	int position_fetch = ray_queries && driver != VK_DRIVER_ID_MESA_RADV &&
 		device_has_extension(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME) &&
-		!getenv("HALO_VULKAN_NO_POSITION_FETCH");
+		pf_env && strcmp(pf_env, "1") == 0;
 	VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR available_pos_fetch, pos_fetch_features;
 #endif
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
@@ -16956,6 +17005,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			vk.low_latency2 = 0;
 	}
 #endif
+	vkGetImageMemoryRequirements2_fn = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(vk.device,
+		"vkGetImageMemoryRequirements2");
 #ifdef VK_EXT_external_memory_host
 	vkGetMemoryHostPointerPropertiesEXT = NULL;
 	if (external_memory_host)

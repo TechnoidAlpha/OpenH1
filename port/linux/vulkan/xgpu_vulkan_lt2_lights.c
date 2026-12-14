@@ -1381,7 +1381,7 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 	if (++lt2d.air_frames == 0)
 		lt2d.air_frames = 1;
 	now = (int)(lt2d.air_frames & 1u);
-	slot = xgpu_vulkan_async_compute_available() ? now : 0;
+	slot = xgpu_vulkan_async_images_available() ? now : 0;
 
 	was = lt2d.air[slot];
 	xgpu_vulkan_image_async_hint(1);
@@ -1543,7 +1543,7 @@ and lit (lt/lt2_lights_air.comp), bound for the draws as the light grid;
 none bound where it is not made */
 void xgpu_vulkan_lt2_lights_air_prebind(struct xgpu_vulkan_lt2_frame *frame)
 {
-	int slot = xgpu_vulkan_async_compute_available() ? (int)((lt2d.air_frames + 1u) & 1u) : 0;
+	int slot = xgpu_vulkan_async_images_available() ? (int)((lt2d.air_frames + 1u) & 1u) : 0;
 
 	if (!frame || !lt2d.air_on || !xgpu_vulkan_lt2_bake_lattice())
 		return;
@@ -1583,7 +1583,7 @@ int xgpu_vulkan_lt2_lights_air_use_async(struct xgpu_vulkan_lt2_frame *frame)
 	int p, slot;
 
 	lt2d.air_reprojected = 0;
-	if (!xgpu_vulkan_async_compute_available() || !lt2d.air_dlss_valid || !lt2d.air_on ||
+	if (!xgpu_vulkan_async_images_available() || !lt2d.air_dlss_valid || !lt2d.air_on ||
 		!lt2d.made || !lt2_lights.rows || !lt2d.lights || !lt2d.grid ||
 		!xgpu_vulkan_lt2_bake_lattice() || xgpu_vulkan_lt2_bake_holding() ||
 		!frame || !frame->pass || frame->cut || !(frame->pass->history[0] > 0.0f))
@@ -1614,7 +1614,7 @@ int xgpu_vulkan_lt2_lights_air_queue_dlss(struct xgpu_vulkan_lt2_frame *frame)
 	int wcount = 0, parity = 0, slot = 0;
 
 	lt2d.air_dlss_pending = 0;
-	if (!xgpu_vulkan_async_compute_available() || !frame || !frame->pass)
+	if (!xgpu_vulkan_async_images_available() || !frame || !frame->pass)
 		return 0;
 	if (!lt2d_air_prepare(frame, &lt2d.air_dlss_mark, &lt2d.air_dlss_own, lt2d.air_dlss_groups,
 		&wcount, &parity, &slot))
@@ -1635,7 +1635,7 @@ void xgpu_vulkan_lt2_lights_air_kick_dlss(struct xgpu_vulkan_lt2_frame *kept_fra
 	if (!lt2d.air_dlss_pending)
 		return;
 	lt2d.air_dlss_pending = 0;
-	if (!kept_frame || !xgpu_vulkan_async_compute_available())
+	if (!kept_frame || !xgpu_vulkan_async_images_available())
 	{
 		lt2d.air_dlss_valid = 0;
 		return;

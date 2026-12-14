@@ -202,7 +202,8 @@ static int images_fit(int smaa, int copy, uint8_t format, uint32_t width, uint32
 		post.color = image_make(format, XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET, width, height);
 	if (smaa && !post.edges)
 	{
-		post.edges = image_make(XGPU_VULKAN_FORMAT_BGRA8, XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET,
+		/* Wave 68: SMAA edges are 2-channel RG; RG8 halves edge-pass clear/write/read bandwidth. */
+		post.edges = image_make(XGPU_VULKAN_FORMAT_RG8, XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET,
 			width, height);
 		post.weights = image_make(XGPU_VULKAN_FORMAT_BGRA8, XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET,
 			width, height);
@@ -365,7 +366,8 @@ int xgpu_vulkan_post_prepare(int smaa, uint8_t format, int preparing)
 		description->primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
 		/* (every channel: into the target, each pixel's own alpha) */
 		description->color_mask = 15;
-		description->color_format = into_target ? format : XGPU_VULKAN_FORMAT_BGRA8;
+		description->color_format = into_target ? format :
+			(program == XGPU_VULKAN_POST_SMAA_EDGES ? XGPU_VULKAN_FORMAT_RG8 : XGPU_VULKAN_FORMAT_BGRA8);
 		description->samples = 1;
 		marks_describe(program, description);
 		if (preparing ? !xgpu_vulkan_pipeline_prepare(description) : !xgpu_vulkan_pipeline(description))

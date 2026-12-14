@@ -1195,7 +1195,7 @@ void main()
         {
             vec3 to_cam = world_block.grid0.xyz - world_position;
             float cam_dist = length(to_cam);
-            float dist_fade = 1.0 - smoothstep(14.0, 42.0, cam_dist);
+            float dist_fade = 1.0 - smoothstep(10.0, 28.0, cam_dist);
             if (dist_fade > 0.001)
             {
                 vec2 base_sz = vec2(textureSize(stage0, 0));
@@ -1211,7 +1211,7 @@ void main()
                 if (rock_w > 0.001)
                 {
                     float aa1 = 1.0 - smoothstep(0.10, 0.28, wp_px * 3.0);
-                    float aa2 = 1.0 - smoothstep(0.10, 0.28, wp_px * 7.5);
+                    float aa2 = 1.0 - smoothstep(0.08, 0.20, wp_px * 7.5);
                     vec4 n1 = aa1 > 0.001 ? env_rock_noise3(world_position * vec3(2.2, 2.2, 3.6)) : vec4(0.0);
                     vec4 n2 = aa2 > 0.001 ? env_rock_noise3(world_position * 7.5) : vec4(0.0);
                     vec3 g_world = n1.yzw * (0.18 * aa1) + n2.yzw * (0.12 * aa2);

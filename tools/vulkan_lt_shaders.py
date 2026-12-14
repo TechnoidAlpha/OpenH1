@@ -147,6 +147,13 @@ def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
         if made.returncode:
             sys.stderr.write(made.stdout)
             raise subprocess.CalledProcessError(made.returncode, made.args, made.stdout)
+        # Wave 68: Optimize LT2 SPIR-V (SROA on PtVertex/WfUnifiedEval, dead-branch/CSE) when spirv-opt is available.
+        if not os.environ.get("HALO_NO_SPIRV_OPT") and shutil.which("spirv-opt"):
+            opt = subprocess.run(["spirv-opt", "-O", "--target-env=" + target_env, str(output), "-o", str(output)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if opt.returncode:
+                sys.stderr.write(opt.stdout)
+                raise subprocess.CalledProcessError(opt.returncode, opt.args, opt.stdout)
         if validate and shutil.which("spirv-val"):
             subprocess.run(["spirv-val", "--target-env", target_env, str(output)], check=True)
         return output.read_bytes()

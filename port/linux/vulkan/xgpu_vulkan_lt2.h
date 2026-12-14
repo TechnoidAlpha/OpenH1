@@ -718,6 +718,7 @@ kick right before DLSS RR (overlapping RT Cores with Tensor Cores), wait at next
 PREPASS_BEGIN (zero stall), cancel at frame_end if DLSS did not run this frame. */
 void xgpu_vulkan_lt2_air_async_kick(void);
 void xgpu_vulkan_lt2_air_async_wait(void);
+void xgpu_vulkan_lt2_air_async_wait_prepass(void);
 void xgpu_vulkan_lt2_air_async_cancel(void);
 void xgpu_vulkan_lt2_lights_air_mark_used(void);
 void xgpu_vulkan_lt2_upscaler_seen(void);
@@ -726,6 +727,7 @@ void xgpu_vulkan_lt2_upscaler_seen(void);
  * and Stage 1A G-buffer repacking. */
 int xgpu_vulkan_lt2_pt_native_gbuffer_wanted(void);
 int xgpu_vulkan_lt2_pt_native_gbuffer(void);
+int xgpu_vulkan_lt2_rain_active(void);
 int xgpu_vulkan_lt2_pt_native_targets(uint32_t width, uint32_t height,
 	struct xgpu_vulkan_image **out_surf, struct xgpu_vulkan_image **out_mat);
 uint32_t xgpu_vulkan_lt2_pt_native_flags(void);

@@ -675,14 +675,17 @@ vec3 wf_spec_env_albedo(vec3 f0, vec3 f90, float roughness, float nv)
     return clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0);
 }
 
-// Ultra-rough matte dielectric specular fold: never folds on first-person weapons, metals,
-// or glossy surfaces (roughness < 0.86 or F0 > 0.15).
+// Wave 69: Rough-specular fold into GI via Karis analytical GGX split-sum (wf_spec_env_albedo).
+// At r >= 0.50, trace.comp already resolves specular rays from isotropic diffuse SHaRC, so
+// folding r >= 0.55 dielectrics and r >= 0.72 metals gives cleaner noise-free specular while
+// eliminating separate GGX rays, SPEC_RES traffic, and half_vis rays on ~35-55% of pixels.
+// Never folds on first-person weapons, pure mirrors, or crisp glossy surfaces.
 bool wf_is_rough_spec_fold(PtVertex v, bool glossy_surface, bool pure_mirror, bool first_person)
 {
     if ((own.seed.w & WF_FLAG_ROUGH_SPEC_FOLD) == 0u || first_person || !glossy_surface || pure_mirror)
         return false;
     float f0_max = max(v.f0.r, max(v.f0.g, v.f0.b));
-    return v.roughness >= 0.86 && f0_max <= 0.15;
+    return (v.roughness >= 0.55 && f0_max <= 0.15) || v.roughness >= 0.72;
 }
 
 #ifdef LT2_MATERIAL_GLSL
@@ -1831,7 +1834,10 @@ uint wf_ray_sort_bin(uint packed_flags, uint dir_oct)
     uint dir_bin = (v << 2u) | u;
     uint px = packed_flags & 0x3FFFu;
     uint py = (packed_flags >> 14u) & 0x3FFFu;
-    uint spatial_bin = ((px >> 8u) & 1u) | (((py >> 8u) & 1u) << 1u);
+    // Wave 69: True 2x2 screen quadrants (fixes modulo-512 aliasing of ((px >> 8) & 1)).
+    uint mid_x = uint(pass.rectangle.x + pass.rectangle.z) >> 1u;
+    uint mid_y = uint(pass.rectangle.y + pass.rectangle.w) >> 1u;
+    uint spatial_bin = (px >= mid_x ? 1u : 0u) | (py >= mid_y ? 2u : 0u);
     return (type_bit << 6u) | (dir_bin << 2u) | spatial_bin;
 }
 
@@ -4357,34 +4363,19 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
                             bool b_backface = false;
                             if (!b_is_skinned)
                             {
-                                uint bcorners = table.words[rec] + bprim * 3u;
+                                // Wave 67: 1-load precomputed oct16 face normal (replaces 13 scattered SSBO loads).
                                 uint btris = (attrs - table.words[rec]) / 3u;
-                                uint bpos = table.words[rec + 2u] + (btris + 1u) / 2u;
-                                uint bi0 = table.words[bcorners + 0u];
-                                uint w0 = bpos + bi0 * 3u;
-                                uint w1 = bpos + table.words[bcorners + 1u] * 3u;
-                                uint w2 = bpos + table.words[bcorners + 2u] * 3u;
-                                vec3 bp0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
-                                vec3 bp1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
-                                vec3 bp2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
-                                if (!b_is_bsp)
-                                {
-                                    bp0 = b_to_world * vec4(bp0, 1.0);
-                                    bp1 = b_to_world * vec4(bp1, 1.0);
-                                    bp2 = b_to_world * vec4(bp2, 1.0);
-                                }
-                                bface = cross(bp1 - bp0, bp2 - bp0);
-                                float bf2 = dot(bface, bface);
+                                uint bmats = table.words[rec + 2u];
+                                uint bface_at = bmats + (btris + 1u) / 2u + ((bmats - attrs) >> 1u);
+                                bface = lt2_unfold(unpackSnorm2x16(table.words[bface_at + bprim]));
                                 if (b_is_bsp)
                                 {
-                                    vec3 bn0 = lt2_unfold(unpackSnorm2x16(table.words[attrs + bi0 * 6u + 2u]));
-                                    bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : bn0;
-                                    if (dot(bface, bn0) < 0.0)
-                                        bface = -bface;
                                     b_backface = dot(bface, b_ray) > 0.0;
                                 }
                                 else
                                 {
+                                    bface = mat3(b_to_world) * bface;
+                                    float bf2 = dot(bface, bface);
                                     bface = bf2 > 0.0 ? bface * inversesqrt(bf2) : -b_ray;
                                     if (dot(bface, b_ray) > 0.0)
                                         bface = -bface;
