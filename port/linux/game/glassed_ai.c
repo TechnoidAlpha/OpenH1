@@ -12,9 +12,9 @@ every game.
 Tests (a network test's run alone: royale_test_setting, read at the new
 map in a Glassed game only, so a Royale game reads neither):
 HALO_GLASSED_AI_TEST=none|<encounter>[:<delay>] turns the test on (none:
-the gate opens and nothing is placed); HALO_GLASSED_AI_KILL=<seconds> is
-read with it (nothing acts on it yet). A value glassed_ai_rules.c refuses
-logs one line and leaves the test off.
+the gate opens and nothing is placed); HALO_GLASSED_AI_KILL=<seconds> has
+the host kill one placed unit that many seconds after the placement (below).
+A value glassed_ai_rules.c refuses logs one line and leaves the test off.
 
 With an encounter named, the host places it once, <delay> seconds after
 PLAY begins, as a script's ai_place would (encounter_create, which needs
@@ -35,7 +35,16 @@ its tick; the count alive and dead when RESULTS starts. With none, the
 number of actors each second from PLAY's start, so a match with the gate
 open and nothing placed shows it made none. Every line comes from the
 game's ticks and state, nothing from a clock, so two runs of one seed log
-the same. None holds a Royale lane's own prefix, so the lines the Royale
+the same.
+
+The test kill: no bot shoots AI (bots see players only), so a death of an AI
+unit needs a push. From HALO_GLASSED_AI_KILL seconds after the placement,
+once a second, the host calls unit_kill (as the gulag does) on the first
+living followed unit whose actor is awake, until one is; unit_kill only
+marks it, and the death comes in its object's damage update. The kill is
+logged with the actor's state and the weapon held; a second later, whether
+the body is still there and where the weapon is and who holds it; two
+seconds after, once, if the unit has still not died. None holds a Royale lane's own prefix, so the lines the Royale
 logs are compared by stay as they are.
 */
 
@@ -51,6 +60,7 @@ logs are compared by stay as they are.
 #include "objects/objects.h"
 #include "scenario/scenario.h"
 #include "scenario/scenario_definitions.h"
+#include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 #include "units/units.h"
 #include "royale.h"
@@ -85,12 +95,22 @@ static struct
 	short tracked_count;
 	long tracked_unit[GLASSED_AI_MAXIMUM_TRACKED];
 	boolean tracked_ended[GLASSED_AI_MAXIMUM_TRACKED];
+	/* the test kill: made (on kill_time), the unit and the weapon it held,
+	the wait for an awake unit told, the late death told */
+	boolean killed;
+	long kill_time;
+	long kill_unit;
+	long kill_weapon;
+	boolean kill_wait_told;
+	boolean kill_late_told;
 } glassed_ai;
 
 static void glassed_ai_clear(
 	void)
 {
 	csmemset(&glassed_ai, 0, sizeof(glassed_ai));
+	glassed_ai.kill_unit = NONE;
+	glassed_ai.kill_weapon = NONE;
 }
 
 /* a refused value as a log line shows it: letters, digits, _ and : as they
@@ -401,6 +421,82 @@ static void glassed_ai_second(
 	}
 }
 
+/* the test kill, tried once a second from its time: the first living
+followed unit whose actor is awake */
+static void glassed_ai_kill(
+	void)
+{
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		struct unit_datum *unit;
+		struct actor_datum *actor;
+		short weapon_slot;
+
+		if (glassed_ai.tracked_ended[tracked] || (unit = glassed_ai_tracked_unit(tracked)) == NULL ||
+			TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+		{
+			continue;
+		}
+		actor = unit->unit.actor_index != NONE ? actor_try_and_get(unit->unit.actor_index) : NULL;
+		if (!actor || actor->meta.dormant)
+			continue;
+		weapon_slot = unit->unit.current_weapon_index;
+		glassed_ai.killed = TRUE;
+		glassed_ai.kill_time = royale_match_time();
+		glassed_ai.kill_unit = glassed_ai.tracked_unit[tracked];
+		glassed_ai.kill_weapon = weapon_slot >= 0 && weapon_slot < MAXIMUM_WEAPONS_PER_UNIT ?
+			unit->unit.weapon_object_indices[weapon_slot] : NONE;
+		platform_log("glassed ai: test kill of unit %ld at match tick %ld: h%.2f/%.2f, actor %ld active %d dormant %d"
+			" combat %d action %d, weapon %ld %s", glassed_ai_absolute(glassed_ai.kill_unit), glassed_ai.kill_time,
+			unit->object.body_vitality, unit->object.shield_vitality, glassed_ai_absolute(unit->unit.actor_index),
+			(int)actor->meta.active, (int)actor->meta.dormant, (int)actor->state.combat_status,
+			(int)actor->state.action, glassed_ai_absolute(glassed_ai.kill_weapon),
+			glassed_ai.kill_weapon != NONE && object_try_and_get(glassed_ai.kill_weapon) ?
+				tag_get_name(object_try_and_get(glassed_ai.kill_weapon)->definition_index) : "(none held)");
+		unit_kill(glassed_ai.kill_unit);
+		return;
+	}
+	if (!glassed_ai.kill_wait_told)
+	{
+		glassed_ai.kill_wait_told = TRUE;
+		platform_log("glassed ai: test kill due at match tick %ld: no living unit awake, trying each second",
+			royale_match_time());
+	}
+}
+
+/* a second after the test kill: the body and the weapon; two seconds
+after, a unit not yet dead, once */
+static void glassed_ai_kill_after(
+	long time)
+{
+	struct unit_datum *unit = (struct unit_datum *)object_try_and_get_and_verify_type(glassed_ai.kill_unit,
+		_object_mask_biped);
+
+	if (time == glassed_ai.kill_time + TICKS_PER_SECOND)
+	{
+		struct object_datum *weapon = glassed_ai.kill_weapon != NONE ? object_try_and_get(glassed_ai.kill_weapon) : NULL;
+		real_point3d origin = { 0.0f, 0.0f, 0.0f };
+
+		if (weapon)
+			object_get_origin(glassed_ai.kill_weapon, &origin);
+		platform_log("glassed ai: a second after the test kill: unit %ld body %s (dead %d), weapon %ld %s at"
+			" (%.2f %.2f %.2f), held by %ld%s", glassed_ai_absolute(glassed_ai.kill_unit), unit ? "still there" : "gone",
+			unit ? (int)TEST_FLAG(unit->object.damage_flags, _object_dead_bit) : -1,
+			glassed_ai_absolute(glassed_ai.kill_weapon), weapon ? "there" : "gone", origin.x, origin.y, origin.z,
+			weapon ? glassed_ai_absolute(weapon->object.parent_object_index) : NONE,
+			weapon && weapon->object.parent_object_index == NONE ? " (none held)" : "");
+	}
+	if (!glassed_ai.kill_late_told && time >= glassed_ai.kill_time + 2 * TICKS_PER_SECOND && unit &&
+		!TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+	{
+		glassed_ai.kill_late_told = TRUE;
+		platform_log("glassed ai: unit %ld not dead 2 seconds after the test kill (match tick %ld)",
+			glassed_ai_absolute(glassed_ai.kill_unit), time);
+	}
+}
+
 /* with none: the actors in the actor array, once a second from PLAY */
 static void glassed_ai_count_actors(
 	void)
@@ -496,6 +592,14 @@ void glassed_ai_tick(
 	if (!glassed_ai.placed)
 		return;
 	glassed_ai_deaths();
+	if (glassed_ai.kill_seconds && !glassed_ai.killed &&
+		time >= glassed_ai.placed_time + glassed_ai.kill_seconds * TICKS_PER_SECOND &&
+		(time - glassed_ai.placed_time) % TICKS_PER_SECOND == 0)
+	{
+		glassed_ai_kill();
+	}
+	if (glassed_ai.killed)
+		glassed_ai_kill_after(time);
 	if (time > glassed_ai.placed_time && (time - glassed_ai.placed_time) % TICKS_PER_SECOND == 0)
 		glassed_ai_second();
 	if (!glassed_ai.results_logged && royale_phase() >= ROYALE_PHASE_RESULTS)
