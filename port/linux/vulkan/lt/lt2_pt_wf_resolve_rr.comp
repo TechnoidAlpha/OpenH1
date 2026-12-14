@@ -37,6 +37,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 shared uvec4 s_surf[64];
 shared uvec4 s_res_pos[64];
 shared uvec2 s_res_rad[64];
+shared vec4 s_gi_upsample[16];
 shared uint s_sg_flags[4];
 
 uvec4 wf_temporal_pos(uvec4 pos, bool glossy, bool carried)
@@ -299,14 +300,22 @@ void main()
     bool tile_has_spec = restir_spec && ((tile_flags & 1u) != 0u);
     bool tile_has_gi = restir_gi && ((tile_flags & 2u) != 0u);
 
-    // Cache temporal reprojection across Glossy and GI so dual-eligible pixels only reproject once.
+    // Wave 32: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI — only 16 of 64 threads per
+    // 8x8 tile (even-even pixels, plus full-res 1P weapons) run ReSTIR GI temporal/spatial/vis.
+    // The other 48 threads skip GI history, reprojection (when matte), and GI rayQueryEXT, and
+    // bilaterally upsample the 4 surrounding even-even LDS anchors in 0-cycle shared memory.
+    bool gi_half_mode = playable && pass.size.w == 0;
+    bool gi_is_anchor = !gi_half_mode || first_person || wf_gi_half_anchor(pixel);
+
+    // Cache temporal reprojection across Glossy and GI so dual-eligible pixels only reproject once,
+    // and non-anchor matte pixels skip previous_pixel() + 16 B/px WF_IMG_DI_SURF_PREV completely.
     vec3 dcam_rr = pass.camera[0].xyz - pass.previous[0].xyz;
     bool cam_still_rr = dot(dcam_rr, dcam_rr) < 1.0e-6;
     bool cached_prev_ok = false;
     bool cached_prev_valid = false;
     ivec2 cached_prev_px = ivec2(0);
     uvec4 cached_prev_surf = uvec4(0u);
-    if (present && (gi_eligible || spec_eligible) &&
+    if (present && (spec_eligible || (gi_eligible && gi_is_anchor)) &&
         ((own.seed.w & (WF_FLAG_GI_HISTORY | WF_FLAG_SPEC_HISTORY)) != 0u) && pass.size.w == 0)
     {
         cached_prev_ok = true;
@@ -806,7 +815,7 @@ void main()
         float c_W = 0.0, c_p_hat = 0.0;
         uint c_M = 0u;
 
-        if (present && gi_eligible)
+        if (present && gi_eligible && gi_is_anchor)
         {
             vec4 init_pos = vec4(0.0);
             vec3 init_ns_f = v.n, init_L_norm = vec3(0.0);
@@ -844,7 +853,16 @@ void main()
             f16vec3 n_prev = f16vec3(0.0), face_prev = f16vec3(0.0);
             if ((own.seed.w & WF_FLAG_GI_HISTORY) != 0u && pass.size.w == 0 && cached_prev_ok && cached_prev_valid)
             {
+                // Wave 32: snap reprojected previous pixel to valid even-even GI anchor when
+                // half-res GI is active (stationary frames already land on exact even pixel).
+                ivec2 gi_prev_px = cached_prev_px;
                 uvec4 prev_surf = cached_prev_surf;
+                if (gi_half_mode && !first_person && !wf_gi_half_anchor(gi_prev_px))
+                {
+                    ivec2 rel_p = gi_prev_px - pass.rectangle.xy;
+                    gi_prev_px = pass.rectangle.xy + (rel_p & ~1);
+                    prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, gi_prev_px);
+                }
                 float prev_depth = uintBitsToFloat(prev_surf.y);
                 float expected = first_person ? depth0 : length(v.p - pass.previous[0].xyz);
                 float gi_depth_tol = first_person ? 0.14 : 0.05;
@@ -857,9 +875,9 @@ void main()
                     float gi_n_thresh = first_person ? 0.82 : 0.85;
                     if (dot(v.n, pn) >= gi_n_thresh && dot(v.face, pf) >= gi_n_thresh)
                     {
-                        vec3 x_prev_cand = pass.previous[0].xyz + wf_prev_pixel_ray(cached_prev_px, prev_surf.z) * prev_depth;
+                        vec3 x_prev_cand = pass.previous[0].xyz + wf_prev_pixel_ray(gi_prev_px, prev_surf.z) * prev_depth;
                         vec4 tmp_pos; vec3 tmp_ns, tmp_L; uint tmp_M; float tmp_W; bool prev_elig;
-                        uvec4 previous_gi = lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, cached_prev_px);
+                        uvec4 previous_gi = lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, gi_prev_px);
                         prev_meta = previous_gi.w;
                         wf_gi_unpack(previous_gi, x_prev_cand, tmp_pos, tmp_ns, tmp_M, prev_elig, tmp_L, tmp_W);
                         tmp_M = min(tmp_M, 16u);
@@ -876,7 +894,7 @@ void main()
                             has_prev = true;
                             float pose_tol_g = cam_still_rr ? max(1.0e-4, 2.5e-5 * depth0 * depth0) : 1.0e-6;
                             same_pose_g = !first_person && v.owner == 0u &&
-                                all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0)) &&
+                                all(equal(gi_prev_px, pixel)) && all(equal(prev_surf, surf0)) &&
                                 dot(v.p - x_prev, v.p - x_prev) < pose_tol_g &&
                                 dot(v.n, pn) > 0.998 && dot(v.face, pf) > 0.998;
                         }
@@ -987,7 +1005,7 @@ void main()
         s_res_pos[lid] = gi_pos_packed;
         barrier();
 
-        if (present && gi_eligible)
+        if (present && gi_eligible && gi_is_anchor)
         {
             if (!(c_p_hat > 0.0) || !(c_pos.w != 0.0))
                 c_W = 0.0;
@@ -1012,17 +1030,18 @@ void main()
                     ivec2 nxy;
                     if (c_M == 0u)
                     {
-                        // Off-checkerboard disoccluded pixel: both taps hit immediate on-checkerboard
-                        // LDS neighbors (x^1, y) and (x, y^1) for instant 1-frame gapless GI fill.
-                        nxy = (i == 0) ? ivec2(local_xy.x ^ 1, local_xy.y) : ivec2(local_xy.x, local_xy.y ^ 1);
+                        int step = (gi_half_mode && !first_person) ? 2 : 1;
+                        nxy = (i == 0) ? ivec2(local_xy.x ^ step, local_xy.y) : ivec2(local_xy.x, local_xy.y ^ step);
                     }
                     else
                     {
                         uint rbits = wf_next(h);
                         int dx = int(rbits & 7u) - 3;
                         int dy = int((rbits >> 3u) & 7u) - 3;
-                        if (dx == 0 && dy == 0) dx = (i == 0 ? 1 : -1);
+                        if (dx == 0 && dy == 0) dx = (i == 0 ? 2 : -2);
                         nxy = clamp(local_xy + ivec2(dx, dy), ivec2(0), ivec2(7));
+                        if (gi_half_mode && !first_person)
+                            nxy = nxy & ~1;
                     }
                     if (all(equal(nxy, local_xy)))
                         continue;
@@ -1159,10 +1178,87 @@ void main()
             specular = vec3(0.0);
         specular = max(specular, vec3(0.0));
     }
+    // Wave 32: Publish the 16 even-even half-res GI anchors into 0-cycle LDS shared memory
+    // and bilaterally upsample onto the 48 non-anchor pixels with full-res normals, albedo,
+    // diffuse_share, and rough_spec_fold.
+    vec3 gi_raw_final = vec3(0.0);
+    vec3 gi_irrad_final = vec3(0.0);
+    bool apply_gi = false;
     if (gi_ran)
     {
-        vec3 gi_raw = gi_vis_ok ? vec3(gi_raw_pend) : vec3(0.0);
-        vec3 gi_irrad = gi_vis_ok ? vec3(gi_irrad_pend) : vec3(0.0);
+        gi_raw_final = gi_vis_ok ? vec3(gi_raw_pend) : vec3(0.0);
+        gi_irrad_final = gi_vis_ok ? vec3(gi_irrad_pend) : vec3(0.0);
+        apply_gi = true;
+    }
+    if (tile_has_gi && gi_half_mode)
+    {
+        if (((local_xy.x | local_xy.y) & 1) == 0)
+        {
+            uint aid = uint((local_xy.y >> 1) * 4 + (local_xy.x >> 1));
+            s_gi_upsample[aid] = (present && gi_eligible && gi_ran)
+                ? vec4(gi_raw_final, depth0)
+                : vec4(0.0, 0.0, 0.0, -1.0);
+        }
+        barrier();
+        if (present && gi_eligible && !gi_is_anchor)
+        {
+            int ax0 = local_xy.x & ~1;
+            int ax1 = min(ax0 + 2, 6);
+            int ay0 = local_xy.y & ~1;
+            int ay1 = min(ay0 + 2, 6);
+            vec2 wx = (local_xy.x & 1) != 0 ? ((local_xy.x == 7) ? vec2(1.0, 0.0) : vec2(0.5, 0.5)) : vec2(1.0, 0.0);
+            vec2 wy = (local_xy.y & 1) != 0 ? ((local_xy.y == 7) ? vec2(1.0, 0.0) : vec2(0.5, 0.5)) : vec2(1.0, 0.0);
+            vec3 sum_gi = vec3(0.0);
+            float w_sum = 0.0;
+            vec3 fb_gi = vec3(0.0);
+            float fb_err = 1.0e30;
+            float inv_d_sigma = 1.0 / max(0.03 * depth0, 0.015);
+            for (int ty = 0; ty < 2; ++ty)
+            {
+                float w_y = (ty == 0) ? wy.x : wy.y;
+                if (w_y <= 0.0)
+                    continue;
+                int ay = (ty == 0) ? ay0 : ay1;
+                for (int tx = 0; tx < 2; ++tx)
+                {
+                    float w_x = (tx == 0) ? wx.x : wx.y;
+                    if (w_x <= 0.0)
+                        continue;
+                    int ax = (tx == 0) ? ax0 : ax1;
+                    uint aid = uint((ay >> 1) * 4 + (ax >> 1));
+                    vec4 up = s_gi_upsample[aid];
+                    if (up.w < 0.0)
+                        continue;
+                    uvec4 sa = s_surf[uint(ay * 8 + ax)];
+                    float dd = abs(up.w - depth0);
+                    vec3 fa = lt2_unfold(unpackSnorm2x16(sa.x));
+                    float nd = max(dot(v.face, fa), 0.0);
+                    float err = dd * inv_d_sigma + (1.0 - nd) * 4.0 + (sa.z == v.owner ? 0.0 : 2.0);
+                    if (err < fb_err)
+                    {
+                        fb_err = err;
+                        fb_gi = up.rgb;
+                    }
+                    if (dd <= 0.12 * max(depth0, 0.001) && nd > 0.5)
+                    {
+                        float wn = nd * nd;
+                        wn = wn * wn;
+                        float wo = (sa.z == v.owner) ? 1.0 : 0.02;
+                        float w = (w_x * w_y) * exp(-dd * inv_d_sigma) * wn * wn * wo;
+                        sum_gi += up.rgb * w;
+                        w_sum += w;
+                    }
+                }
+            }
+            gi_raw_final = (w_sum > 1.0e-6) ? (sum_gi / w_sum) : (fb_err < 1.0e20 ? fb_gi : vec3(0.0));
+            gi_irrad_final = gi_raw_final * pt_diffuse_share(v, v.n);
+            apply_gi = true;
+        }
+    }
+    if (apply_gi)
+    {
+        vec3 gi_raw = gi_raw_final;
+        vec3 gi_irrad = gi_irrad_final;
         diffuse += gi_irrad;
         if (any(isnan(diffuse)) || any(isinf(diffuse)))
             diffuse = vec3(0.0);

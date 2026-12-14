@@ -172,21 +172,22 @@ void main()
                     atomicOr(s_tile_vis_mask.y, 1u << (sid - 32u));
             }
             // Hoist converged static-BSP GI bounce deferral out of di_shade_unified.comp:
-            // reuse prev / prev_surf / expected already in registers so di_shade_unified
-            // drops previous_pixel(), two RGBA32U fetches, and wf_di_surf_match() (saves
-            // VGPRs and avoids occupancy cliffs on both AMD RDNA 3.5 and NVIDIA).
+            // Wave 32: only half-res diffuse GI anchors (25% of screen) touch WF_IMG_GI_RES_POS_PREV,
+            // saving a 16 B/px texture fetch on 75% of all pixels and aligning the 2x2 Bayer refresh
+            // table to the half-res (2x, 2y) anchor grid.
             if (WF_GI_REFRESH != 0 && v.owner == 0u && prev_surf.z == 0u &&
-                (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY)) ==
-                (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY) &&
-                ((own.seed.w & WF_FLAG_PLAYABLE) == 0u || wf_bounce_checker_on(pixel)) &&
+                (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI)) ==
+                (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI) &&
+                ((own.seed.w & WF_FLAG_PLAYABLE) == 0u || wf_gi_half_anchor(pixel)) &&
                 abs(uintBitsToFloat(prev_surf.y) - expected) <= 0.005 * expected)
             {
-                // Align 2x2 Bayer GI refresh table with wf_bounce_checker_on ((x^y^frame)&1 == 0)
-                // so every converged static pixel's 1-in-4 refresh lands on an active checkerboard frame.
                 const uint b4[4] = uint[4](0u, 3u, 1u, 2u);
-                uint phase = own.seed.x + b4[((uint(pixel.y) & 1u) << 1u) | (uint(pixel.x) & 1u)];
+                ivec2 gi_rel = (pixel - pass.rectangle.xy) >> (((own.seed.w & WF_FLAG_PLAYABLE) != 0u) ? 1 : 0);
+                uint phase = own.seed.x + b4[((uint(gi_rel.y) & 1u) << 1u) | (uint(gi_rel.x) & 1u)];
+                ivec2 gi_prev_px = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+                    ? (pass.rectangle.xy + ((prev - pass.rectangle.xy) & ~1)) : prev;
                 if ((phase & 3u) != 0u &&
-                    wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, prev).w, phase))
+                    wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, gi_prev_px).w, phase))
                 {
                     gi_defer = true;
                 }
@@ -301,9 +302,8 @@ void main()
                     bool bsp_stable = (v.owner == 0u &&
                         abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08);
                     if (use_regir_cell)
-                        draws = (bsp_stable && prev_M_hint >= 16u && v.roughness >= 0.45) ? 1 :
-                            ((bsp_stable && prev_M_hint >= 12u) ? 2 :
-                            ((bsp_stable && prev_M_hint >= 4u) ? 4 : 6));
+                        draws = (bsp_stable && prev_M_hint >= 12u) ? 1 :
+                            ((bsp_stable && prev_M_hint >= 4u) ? 2 : 4);
                     else
                         draws = (bsp_stable && prev_M_hint >= 12u) ? 2 :
                             ((bsp_stable && prev_M_hint >= 6u) ? 4 : 6);
@@ -489,28 +489,37 @@ void main()
         float w0 = 0.0;
         if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0)
         {
-            // Reconstruct previous-frame vertex ONLY when fresh candidate survived Ray 1 / RR
-            // (skips wf_prev_pixel_ray + 2x octahedral unfold + 3x normalize on ~50% of pixels).
-            PtVertex vp = v;
-            float prev_depth = uintBitsToFloat(prev_surf.y);
-            vp.p = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.z) * prev_depth;
-            vp.v = normalize(pass.previous[0].xyz - vp.p);
-            vec3 pface = lt2_unfold(unpackSnorm2x16(prev_surf.x));
-            float pfv = dot(pface, vp.v);
-            if (pfv < 0.0)
-                pface = wf_surf_two_sided(prev_surf) ? -pface : normalize(pface + vp.v * (0.02 - pfv));
-            vec3 pn = wf_unpack_bump16(prev_surf.w >> 16u);
-            float pnv = dot(pn, vp.v);
-            if (pnv <= 0.0)
-                pn = normalize(pn + vp.v * (0.02 - pnv));
-            if (dot(pn, pface) <= 0.0)
-                pn = pface;
-            vp.face = pface;
-            vp.n = pn;
-            vp.roughness = wf_surf_roughness(prev_surf);
-
+            // Wave 32: stationary static BSP fast-path — when prev == pixel, prev_surf == surf,
+            // and the camera did not move, vp == v so p1_of_0 == chosen_target (skips previous-frame
+            // vertex reconstruction + a full persistent lamp evaluation on every active static pixel).
+            vec3 dcam_di = pass.camera[0].xyz - pass.previous[0].xyz;
+            bool same_pose_di = v.owner == 0u && all(equal(prev, pixel)) && all(equal(prev_surf, surf)) &&
+                dot(dcam_di, dcam_di) < 1.0e-6;
             float p1_of_0 = 0.0;
+            if (same_pose_di)
             {
+                p1_of_0 = chosen_target;
+            }
+            else
+            {
+                PtVertex vp = v;
+                float prev_depth = uintBitsToFloat(prev_surf.y);
+                vp.p = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.z) * prev_depth;
+                vp.v = normalize(pass.previous[0].xyz - vp.p);
+                vec3 pface = lt2_unfold(unpackSnorm2x16(prev_surf.x));
+                float pfv = dot(pface, vp.v);
+                if (pfv < 0.0)
+                    pface = wf_surf_two_sided(prev_surf) ? -pface : normalize(pface + vp.v * (0.02 - pfv));
+                vec3 pn = wf_unpack_bump16(prev_surf.w >> 16u);
+                float pnv = dot(pn, vp.v);
+                if (pnv <= 0.0)
+                    pn = normalize(pn + vp.v * (0.02 - pnv));
+                if (dot(pn, pface) <= 0.0)
+                    pn = pface;
+                vp.face = pface;
+                vp.n = pn;
+                vp.roughness = wf_surf_roughness(prev_surf);
+
                 WfUnifiedEval ev_prev_of_0;
                 if (wf_eval_persistent(vp, chosen_cls, chosen_payload, count,
                         unpackUnorm2x16(chosen_u_pack), ev_prev_of_0))

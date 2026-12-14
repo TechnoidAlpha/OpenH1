@@ -1098,18 +1098,37 @@ void main()
                     (first_person ? WF_RAY_FLAG_FIRST_PERSON : 0u);
                 bool had_glossy = false;
                 bool had_diffuse = false;
-                // Wave 25 Pillar A: 2x1 alternating checkerboard indirect bounce (GI + Glossy) on world
-                // surfaces (keeps 1P weapons, pure mirrors, foliage, and reference mode 1x1 full-res).
-                bool checker_eligible = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
-                    samples == 1u && !first_person && !pure_mirror &&
-                    ((!restir_gi && !restir_spec) || gi_eligible || spec_eligible);
-                bool checker_skip = checker_eligible && !wf_bounce_checker_on(pixel);
+                // Wave 32: Decoupled Half-Res (W/2 x H/2) Diffuse Indirect GI on world ReSTIR-GI
+                // surfaces (keeps 1P weapons, pure mirrors, foliage, reference mode, and DLSS-RR
+                // untouched, and preserves 2x1 checkerboard glossy specular bounces).
+                bool gi_half_mode = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
+                    gi_eligible && !first_person && !pure_mirror && !v.foliage;
+                bool my_gi_anchor = !gi_half_mode || wf_gi_half_anchor(pixel);
+                bool checker_skip;
+                if (gi_half_mode)
+                {
+                    bool matte_only = !glossy_surface || rough_spec_fold;
+                    if (my_gi_anchor)
+                        checker_skip = false;
+                    else
+                        checker_skip = matte_only || (samples == 1u && !wf_bounce_checker_on(pixel));
+                }
+                else
+                {
+                    // Wave 25 Pillar A: 2x1 alternating checkerboard indirect bounce (DLSS-RR).
+                    bool checker_eligible = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
+                        samples == 1u && !first_person && !pure_mirror &&
+                        ((!restir_gi && !restir_spec) || gi_eligible || spec_eligible);
+                    checker_skip = checker_eligible && !wf_bounce_checker_on(pixel);
+                }
 
                 for (uint i = 0u; !checker_skip && i < samples; ++i)
                 {
                     uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
                     float chance = base_chance;
                     bool glossy = wf_draw_glossy(pixel, i, samples, primary_paths, gi_eligible, spec_eligible, chance, rh);
+                    if (!glossy && !my_gi_anchor)
+                        continue;
                     if (!glossy && gi_eligible && had_diffuse)
                         continue;
                     bool delta = glossy && pt_mirror(v);
@@ -1223,12 +1242,12 @@ void main()
                 // (mirrors/foliage) won't be overwritten by resolve_rr. Sky, deferred GI (~75%),
                 // matte (!spec_eligible, distinguished via mat_tag bit 6), and interleaved diffuse-turn
                 // glossy pixels (50%) skip the 16B clear completely.
-                if (restir_gi && (!gi_eligible || had_diffuse))
+                if (restir_gi && my_gi_anchor && (!gi_eligible || had_diffuse))
                     imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel, uvec4(0u));
                 if (spec_eligible && had_glossy && !zero_spec_draw)
                     imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel, uvec4(0u));
             }
-            else if (restir_gi)
+            else if (restir_gi && (first_person || wf_gi_half_anchor(pixel)))
                 imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel, uvec4(0u));
         }
     }

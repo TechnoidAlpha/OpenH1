@@ -339,6 +339,15 @@ bool wf_bounce_checker_on(ivec2 pixel)
     return ((uint(pixel.x ^ pixel.y) ^ own.seed.x) & 1u) == 0u;
 }
 
+// Wave 32: Half-res (W/2 x H/2) diffuse GI anchor relative to pass.rectangle.xy (even-even pixels,
+// guaranteed to align with 8x8 tile local_xy even-even threads). Primary albedo, normals, direct
+// shadows, 1P weapons, mirrors, foliage, and sharp glossy reflections remain full-resolution.
+bool wf_gi_half_anchor(ivec2 pixel)
+{
+    ivec2 rel = pixel - pass.rectangle.xy;
+    return ((uint(rel.x) | uint(rel.y)) & 1u) == 0u;
+}
+
 bool wf_interleave(bool single_sample, bool gi, bool spec)
 {
     return single_sample && gi && spec && (own.seed.w & WF_FLAG_RR) != 0u;
