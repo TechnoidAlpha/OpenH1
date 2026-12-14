@@ -124,19 +124,38 @@ void main()
         uint ly = gl_LocalInvocationID.y;
         vec2 uv = (rect_min + ((vec2(p0_c) + 0.5) / vec2(dst0)) * rect_size) * inv_tex;
 
-        vec3 g  = sample_src(src_slot, uv,                        uv_min, uv_max, true);
-        vec3 d0 = sample_src(src_slot, uv + vec2(-1.0, -1.0) * d, uv_min, uv_max, true);
-        vec3 e0 = sample_src(src_slot, uv + vec2( 1.0, -1.0) * d, uv_min, uv_max, true);
-        vec3 i0 = sample_src(src_slot, uv + vec2(-1.0,  1.0) * d, uv_min, uv_max, true);
-        vec3 j0 = sample_src(src_slot, uv + vec2( 1.0,  1.0) * d, uv_min, uv_max, true);
+        vec3 c0;
+        if (rect_size.x > 2.5 * float(dst0.x))
+        {
+            // Quarter-res mip 0 (1440p/4K): 4 bilinear taps at +/-1.0 src texels cover the
+            // exact 4x4 source block with zero overlap (-20% TMU/bandwidth vs 5-tap).
+            vec3 d0 = sample_src(src_slot, uv + vec2(-1.0, -1.0) * inv_tex, uv_min, uv_max, true);
+            vec3 e0 = sample_src(src_slot, uv + vec2( 1.0, -1.0) * inv_tex, uv_min, uv_max, true);
+            vec3 i0 = sample_src(src_slot, uv + vec2(-1.0,  1.0) * inv_tex, uv_min, uv_max, true);
+            vec3 j0 = sample_src(src_slot, uv + vec2( 1.0,  1.0) * inv_tex, uv_min, uv_max, true);
+            float w0 = 0.25 / (1.0 + bloom_luma(d0));
+            float w1 = 0.25 / (1.0 + bloom_luma(e0));
+            float w2 = 0.25 / (1.0 + bloom_luma(i0));
+            float w3 = 0.25 / (1.0 + bloom_luma(j0));
+            c0 = max((d0 * w0 + e0 * w1 + i0 * w2 + j0 * w3) /
+                max(w0 + w1 + w2 + w3, 1.0e-5), vec3(0.0));
+        }
+        else
+        {
+            vec3 g  = sample_src(src_slot, uv,                        uv_min, uv_max, true);
+            vec3 d0 = sample_src(src_slot, uv + vec2(-1.0, -1.0) * d, uv_min, uv_max, true);
+            vec3 e0 = sample_src(src_slot, uv + vec2( 1.0, -1.0) * d, uv_min, uv_max, true);
+            vec3 i0 = sample_src(src_slot, uv + vec2(-1.0,  1.0) * d, uv_min, uv_max, true);
+            vec3 j0 = sample_src(src_slot, uv + vec2( 1.0,  1.0) * d, uv_min, uv_max, true);
 
-        float wg = 0.5   / (1.0 + bloom_luma(g));
-        float w0 = 0.125 / (1.0 + bloom_luma(d0));
-        float w1 = 0.125 / (1.0 + bloom_luma(e0));
-        float w2 = 0.125 / (1.0 + bloom_luma(i0));
-        float w3 = 0.125 / (1.0 + bloom_luma(j0));
-        vec3 c0 = max((g * wg + d0 * w0 + e0 * w1 + i0 * w2 + j0 * w3) /
-            max(wg + w0 + w1 + w2 + w3, 1.0e-5), vec3(0.0));
+            float wg = 0.5   / (1.0 + bloom_luma(g));
+            float w0 = 0.125 / (1.0 + bloom_luma(d0));
+            float w1 = 0.125 / (1.0 + bloom_luma(e0));
+            float w2 = 0.125 / (1.0 + bloom_luma(i0));
+            float w3 = 0.125 / (1.0 + bloom_luma(j0));
+            c0 = max((g * wg + d0 * w0 + e0 * w1 + i0 * w2 + j0 * w3) /
+                max(wg + w0 + w1 + w2 + w3, 1.0e-5), vec3(0.0));
+        }
         s_m0[ly][lx] = c0;
         if (p0.x < dst0.x && p0.y < dst0.y)
             imageStore(lt2_float_out[dst_slot], p0, vec4(c0, 1.0));

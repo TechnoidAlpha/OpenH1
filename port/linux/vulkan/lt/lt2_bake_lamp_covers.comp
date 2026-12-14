@@ -1,0 +1,134 @@
+// Wave 63B: One-time-per-BSP-upload static fixture cover-glass absorption.
+// Many Forerunner/Covenant wall light strips (c40, b40, a10, c10) sit recessed behind a
+// static non-breakable BSP transparent glass cover. Runtime DI shadow rays hitting that
+// cover return 0 < through < 0.999, permanently stripping WF_DI_PACK_VERIFIED and forcing
+// every pixel to re-trace + alpha-evaluate the glass cover every single frame.
+//
+// Probing each static triangle/quad emitter along +normal (0.0005..0.25 wu) against static
+// BSP structure geometry ONLY (mask 0x01, never breakable glass 0x10 or dynamic models):
+// when all 4 probes pass cleanly through a flush static glass cover before any opaque
+// blocker, fold the exact average linear glass transmission into the lamp's radiance and
+// promote c0 flush past the cover's outer face. Leaves lamp power/alias/BVH PDFs unchanged
+// (100% unbiased) and never touches room-dividing windows or breakable panes.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#define WF_NEED_LAMPS
+#define WF_NEED_RAY_OPS
+#define WF_NO_PRIMARY_VIS
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#define LAMP_BUF (LT2_BUFFER_OWN_STILL + 1)
+
+void main()
+{
+    uint k = gl_GlobalInvocationID.x;
+    uint count = own.seed.x;
+    if (k >= count)
+        return;
+
+    uint at = LT2_BAKE_LAMPS_AT + k * 16u;
+    uint kind_word = lt2_buffers[LAMP_BUF].words[at + 3u];
+    uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    if (base_kind != LT2_BAKE_LAMP_TRIANGLE)
+        return;
+
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
+    vec3 c0 = vec3(
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 0u]),
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 1u]),
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 2u]));
+    vec3 e1 = vec3(
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 4u]),
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 5u]),
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 6u]));
+    vec3 e2 = vec3(
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 8u]),
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 9u]),
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 10u]));
+    vec3 rad = vec3(
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 12u]),
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 13u]),
+        uintBitsToFloat(lt2_buffers[LAMP_BUF].words[at + 14u]));
+
+    vec3 facing = cross(e1, e2);
+    float f2 = dot(facing, facing);
+    if (!(f2 > 1.0e-24))
+        return;
+    vec3 n = facing * inversesqrt(f2);
+
+    const vec2 q_uv[4] = vec2[4](
+        vec2(0.25, 0.25), vec2(0.75, 0.25), vec2(0.25, 0.75), vec2(0.75, 0.75));
+    const vec2 t_uv[4] = vec2[4](
+        vec2(0.20, 0.20), vec2(0.60, 0.20), vec2(0.20, 0.60), vec2(0.33, 0.33));
+
+    const float MAX_COVER_DIST = 0.25;
+    vec3 sum_through = vec3(0.0);
+    float max_cover_t = 0.0;
+    float min_opaque_t = MAX_COVER_DIST;
+    int cover_hits = 0;
+
+    for (int i = 0; i < 4; ++i)
+    {
+        vec2 uv = is_quad ? q_uv[i] : t_uv[i];
+        vec3 orig = c0 + e1 * uv.x + e2 * uv.y + n * 0.0002;
+        vec3 through = vec3(1.0);
+        float probe_cover_t = 0.0;
+        bool saw_cover = false;
+
+        rayQueryEXT q;
+        // Mask 0x01u = static BSP structure ONLY (never breakable glass 0x10u or dynamic objects).
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, 0x01u, orig, 0.0, n, MAX_COVER_DIST))
+        {
+            vec3 let_through;
+            if (wf_candidate(q, n, vec2(0.0), let_through))
+            {
+                rayQueryConfirmIntersectionEXT(q);
+            }
+            else if (let_through.r < 0.999 || let_through.g < 0.999 || let_through.b < 0.999)
+            {
+                float ct = rayQueryGetIntersectionTEXT(q, false);
+                through *= let_through;
+                probe_cover_t = max(probe_cover_t, ct);
+                saw_cover = true;
+            }
+        }
+        float hit_opaque_t = MAX_COVER_DIST;
+        if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+            hit_opaque_t = rayQueryGetIntersectionTEXT(q, true);
+        min_opaque_t = min(min_opaque_t, hit_opaque_t);
+
+        if (saw_cover && probe_cover_t < hit_opaque_t)
+        {
+            cover_hits++;
+            max_cover_t = max(max_cover_t, probe_cover_t);
+            sum_through += through;
+        }
+    }
+
+    if (cover_hits != 4)
+        return;
+
+    float advance = max_cover_t + 0.004;
+    if (!(advance < min_opaque_t) || !(advance < MAX_COVER_DIST))
+        return;
+
+    vec3 avg_through = sum_through * 0.25;
+    float pk = max(avg_through.r, max(avg_through.g, avg_through.b));
+    if (pk >= 0.995 || pk < 0.005)
+        return;
+
+    vec3 new_c0 = c0 + n * (advance + 0.0005);
+    vec3 new_rad = rad * avg_through;
+    lt2_buffers[LAMP_BUF].words[at + 0u] = floatBitsToUint(new_c0.x);
+    lt2_buffers[LAMP_BUF].words[at + 1u] = floatBitsToUint(new_c0.y);
+    lt2_buffers[LAMP_BUF].words[at + 2u] = floatBitsToUint(new_c0.z);
+    lt2_buffers[LAMP_BUF].words[at + 12u] = floatBitsToUint(new_rad.x);
+    lt2_buffers[LAMP_BUF].words[at + 13u] = floatBitsToUint(new_rad.y);
+    lt2_buffers[LAMP_BUF].words[at + 14u] = floatBitsToUint(new_rad.z);
+}

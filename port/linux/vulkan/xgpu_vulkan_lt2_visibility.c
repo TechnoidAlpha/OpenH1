@@ -517,9 +517,9 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		uint32_t h = (uint32_t)(rect[3] - rect[1]);
 		int ready = (w >= 4u && h >= 4u);
 
-		/* At 4K output (>= 3200x1800), start mip 0 at quarter-res (960x540) to match
-		 * 1080p's bloom footprint and cut the 13-tap 4K downsample + upsample by 4x. */
-		if (w >= 3200u && h >= 1800u)
+		/* At >= 1440p output (>= 2560x1440), start mip 0 at quarter-res (640x360 at 1440p,
+		 * 960x540 at 4K) to match 1080p's relative bloom footprint and cut downsample + upsample 4x. */
+		if (w >= 2560u && h >= 1440u)
 		{
 			w = (w + 1u) / 2u;
 			h = (h + 1u) / 2u;

@@ -1778,8 +1778,11 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 		return;
 	/* (its positions after its triangles' materials, the mesh's own space:
 	the material evaluation's footprint, lt/material.glsl's material_hit, at
-	materials + (triangles + 1) / 2) */
-	corners_at = rt_hit_room(triangle_count * 3u + vertex_count * 6u + (triangle_count + 1u) / 2u + vertex_count * 3u);
+	materials + (triangles + 1) / 2; followed by Wave 63D precomputed oct16
+	face normals per triangle at positions + vertex_count * 3 so RADV trace.comp
+	reads hit_face in 1 SSBO load instead of 13 scattered loads) */
+	corners_at = rt_hit_room(triangle_count * 3u + vertex_count * 6u + (triangle_count + 1u) / 2u +
+		vertex_count * 3u + triangle_count);
 	if (!corners_at)
 	{
 		free(mesh);
@@ -1803,6 +1806,77 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 		rt_hit_write(materials_at + triangle_count / 2u, &last, 1);
 	}
 	rt_hit_write(materials_at + (triangle_count + 1u) / 2u, positions, vertex_count * 3u);
+	{
+		uint32_t *face_normals = malloc((size_t)triangle_count * sizeof(uint32_t));
+		uint32_t t;
+
+		if (face_normals)
+		{
+			for (t = 0; t < triangle_count; t++)
+			{
+				uint32_t i0 = indices[t * 3u + 0u];
+				uint32_t i1 = indices[t * 3u + 1u];
+				uint32_t i2 = indices[t * 3u + 2u];
+				const float *p0 = positions + i0 * 3u;
+				const float *p1 = positions + i1 * 3u;
+				const float *p2 = positions + i2 * 3u;
+				float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+				float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+				float fx = e1y * e2z - e1z * e2y;
+				float fy = e1z * e2x - e1x * e2z;
+				float fz = e1x * e2y - e1y * e2x;
+				float f2 = fx * fx + fy * fy + fz * fz;
+				uint32_t n0_pk = attributes[i0].normal;
+				uint32_t pk = n0_pk;
+
+				if (f2 > 1.0e-20f)
+				{
+					float inv = 1.0f / sqrtf(f2);
+					float nx, ny, nz, s, ox, oy;
+					int16_t ex = (int16_t)(n0_pk & 0xFFFFu), ey = (int16_t)(n0_pk >> 16);
+					float ux = ex == -32768 ? -1.0f : (float)ex / 32767.0f;
+					float uy = ey == -32768 ? -1.0f : (float)ey / 32767.0f;
+					float uz = 1.0f - fabsf(ux) - fabsf(uy);
+					float ut = uz < 0.0f ? -uz : 0.0f;
+
+					ux += ux >= 0.0f ? -ut : ut;
+					uy += uy >= 0.0f ? -ut : ut;
+					nx = fx * inv;
+					ny = fy * inv;
+					nz = fz * inv;
+					if (nx * ux + ny * uy + nz * uz < 0.0f)
+					{
+						nx = -nx;
+						ny = -ny;
+						nz = -nz;
+					}
+					s = fabsf(nx) + fabsf(ny) + fabsf(nz);
+					if (s > 1.0e-12f)
+					{
+						ox = nx / s;
+						oy = ny / s;
+						if (nz < 0.0f)
+						{
+							float tx = (1.0f - fabsf(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+							float ty = (1.0f - fabsf(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+							ox = tx;
+							oy = ty;
+						}
+						if (ox < -1.0f) ox = -1.0f;
+						if (ox > 1.0f) ox = 1.0f;
+						if (oy < -1.0f) oy = -1.0f;
+						if (oy > 1.0f) oy = 1.0f;
+						pk = ((uint32_t)(uint16_t)(int16_t)lrintf(ox * 32767.0f)) |
+							(((uint32_t)(uint16_t)(int16_t)lrintf(oy * 32767.0f)) << 16);
+					}
+				}
+				face_normals[t] = pk;
+			}
+			rt_hit_write(materials_at + (triangle_count + 1u) / 2u + vertex_count * 3u,
+				face_normals, triangle_count);
+			free(face_normals);
+		}
+	}
 	record[0] = corners_at;
 	record[1] = attributes_at;
 	record[2] = materials_at;

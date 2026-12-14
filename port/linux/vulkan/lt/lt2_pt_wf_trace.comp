@@ -328,8 +328,8 @@ void main()
                 uint prim = h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u);
                 if (is_bsp)
                     h_bsp_prim = prim;
-                vec3 p0, p1, p2;
 #ifdef LT_POS_FETCH
+                vec3 p0, p1, p2;
                 // Hardware BVH position fetch (VK_KHR_ray_tracing_position_fetch): reads hit
                 // triangle vertices directly from the BVH leaf in L0, eliminating 11-15 scattered
                 // SSBO index + vertex loads per bounce ray.
@@ -363,35 +363,22 @@ void main()
                         hit_face = -hit_face;
                 }
 #else
-                uint corners = table.words[record] + prim * 3u;
+                // Wave 63D: Precomputed oct16 face normal per triangle at
+                // materials + (triangles + 1)/2 + vertex_count*3 replaces 13 scattered
+                // LPDDR5X SSBO loads (3 indices + 9 pos floats + n0) with 1 single load on RADV.
                 uint triangles = (attributes - table.words[record]) / 3u;
-                uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
-                uint i0 = table.words[corners + 0u];
-                uint w0 = positions + i0 * 3u;
-                uint w1 = positions + table.words[corners + 1u] * 3u;
-                uint w2 = positions + table.words[corners + 2u] * 3u;
-                p0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
-                p1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
-                p2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
-                if (!is_bsp)
-                {
-                    p0 = h_to_world * vec4(p0, 1.0);
-                    p1 = h_to_world * vec4(p1, 1.0);
-                    p2 = h_to_world * vec4(p2, 1.0);
-                }
-                vec3 hit_face = cross(p1 - p0, p2 - p0);
-                float f2 = dot(hit_face, hit_face);
+                uint materials = table.words[record + 2u];
+                uint face_at = materials + (triangles + 1u) / 2u + ((materials - attributes) >> 1u);
+                vec3 hit_face = lt2_unfold(unpackSnorm2x16(table.words[face_at + prim]));
                 if (is_bsp)
                 {
-                    vec3 n0 = lt2_unfold(unpackSnorm2x16(table.words[attributes + i0 * 6u + 2u]));
-                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : n0;
-                    if (dot(hit_face, n0) < 0.0)
-                        hit_face = -hit_face;
                     if (dot(hit_face, dir) > 0.0)
                         bsp_backface = true;
                 }
                 else
                 {
+                    hit_face = mat3(h_to_world) * hit_face;
+                    float f2 = dot(hit_face, hit_face);
                     hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : -dir;
                     if (dot(hit_face, dir) > 0.0)
                         hit_face = -hit_face;

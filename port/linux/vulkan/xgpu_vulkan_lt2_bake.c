@@ -6016,6 +6016,18 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 		xgpu_vulkan_buffer_write(bake.lamps, 0, lamp_words, bake.lamp_used * (uint32_t)sizeof(uint32_t), 0);
 		bake.lamps_uploaded = 1;
 		bake.near_wanted++;
+		/* Wave 63B: One-time static fixture cover-glass absorption for PT emitters. */
+		if (xgpu_vulkan_pt_on() && bake.lamp_count > 0u)
+		{
+			uint32_t groups[3] = { (bake.lamp_count + 63u) / 64u, 1u, 1u };
+			uint32_t params[4] = { bake.lamp_count, 0u, 0u, 0u };
+			int written[1] = { LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 1) };
+
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, bake.lamps);
+			(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_bake_lamp_covers.comp", groups,
+				params, sizeof(params), written, 1);
+			lt2_bake_bind(frame, 0);
+		}
 	}
 	if (!bake.lamp_bvh_uploaded && bake.lamp_bvh_words && bake.lamp_bvh_used >= LT2_LAMP_BVH_HEADER)
 	{
@@ -6295,6 +6307,7 @@ void xgpu_vulkan_lt2_bake_prepare(void)
 		return;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_still.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_alpha.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_lamp_covers.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_power.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_clear.comp");
