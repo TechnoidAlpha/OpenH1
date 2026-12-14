@@ -4636,7 +4636,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		{
 			int fog_needed = material_fog_needed();
 
-			if (stream.preparing ? (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer() && !(material.check > 0)) : prepass.pt_native)
+			if (stream.preparing ? (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer_wanted() && !(material.check > 0)) : prepass.pt_native)
 			{
 				/* Wave 64: 4-MRT PT-native layout: loc 0 diffuse_albedo, loc 1 emission,
 				 * loc 2 DI_SURF (channel-aligned with inputs), loc 3 PT_MAT (colorWriteMask = 0
@@ -10328,7 +10328,7 @@ static int material_draw(const struct draw_input *input)
 	model = MATERIAL_KIND() == MATERIAL_KIND_MODEL || MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON;
 	/* (the check or PT-native MRT layout toggled: every pipeline made again) */
 	int pt_native_use = stream.preparing
-		? (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer() && !(material.check > 0))
+		? (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer_wanted() && !(material.check > 0))
 		: prepass.pt_native;
 	if (material.check_made != (material.check > 0) || material.pt_native_made != pt_native_use)
 	{

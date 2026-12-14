@@ -626,11 +626,16 @@ int xgpu_vulkan_pt_wavefront(void)
 	return xgpu_vulkan_pt_on() && pt.wavefront;
 }
 
-int xgpu_vulkan_lt2_pt_native_gbuffer(void)
+int xgpu_vulkan_lt2_pt_native_gbuffer_wanted(void)
 {
 	return xgpu_vulkan_pt_wavefront() && pt.native_gbuf_on && !photo_mode.active && !pt.reference &&
 		pt.bounces == 1 && !pt.feedback_mode && !pt.native_width && pt.samples <= 3 &&
-		pt.unified_di_on && xgpu_vulkan_lt2_bake_lattice() != 0;
+		pt.unified_di_on;
+}
+
+int xgpu_vulkan_lt2_pt_native_gbuffer(void)
+{
+	return xgpu_vulkan_lt2_pt_native_gbuffer_wanted() && xgpu_vulkan_lt2_bake_lattice() != 0;
 }
 
 uint32_t xgpu_vulkan_lt2_pt_native_flags(void)
@@ -6090,7 +6095,7 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* Interactive draws can use the game's lighting during preparation.
 	A replay or fixed-step capture cannot skip the first material pass
 	because a compute compiler finished later on this run. */
-	if (!lt2_prepare_batch_finish(xgpu_vulkan_pipelines_must_wait() || xgpu_vulkan_lt2_pt_native_gbuffer()))
+	if (!lt2_prepare_batch_finish(xgpu_vulkan_pipelines_must_wait() || xgpu_vulkan_pt_on()))
 	{
 		if (!lt2_prepare_batch.said_classic)
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: drawn with the game's own lighting until its %d kernels are made",

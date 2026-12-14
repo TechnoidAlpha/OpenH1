@@ -724,6 +724,7 @@ void xgpu_vulkan_lt2_upscaler_seen(void);
 /* Wave 64 (Direct PT-Native G-Buffer): whether prepass should emit channel-aligned
  * DI_SURF + PT_MAT directly into Wavefront PT's own images, dropping specular_albedo
  * and Stage 1A G-buffer repacking. */
+int xgpu_vulkan_lt2_pt_native_gbuffer_wanted(void);
 int xgpu_vulkan_lt2_pt_native_gbuffer(void);
 int xgpu_vulkan_lt2_pt_native_targets(uint32_t width, uint32_t height,
 	struct xgpu_vulkan_image **out_surf, struct xgpu_vulkan_image **out_mat);
