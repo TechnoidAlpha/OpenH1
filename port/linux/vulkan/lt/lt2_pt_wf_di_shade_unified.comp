@@ -1054,8 +1054,14 @@ void main()
                     (first_person ? WF_RAY_FLAG_FIRST_PERSON : 0u);
                 bool had_glossy = false;
                 bool had_diffuse = false;
+                // Wave 25 Pillar A: 2x1 alternating checkerboard indirect bounce (GI + Glossy) on world
+                // surfaces (keeps 1P weapons, pure mirrors, foliage, and reference mode 1x1 full-res).
+                bool checker_eligible = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
+                    samples == 1u && !first_person && !pure_mirror &&
+                    ((!restir_gi && !restir_spec) || gi_eligible || spec_eligible);
+                bool checker_skip = checker_eligible && !wf_bounce_checker_on(pixel);
 
-                for (uint i = 0u; i < samples; ++i)
+                for (uint i = 0u; !checker_skip && i < samples; ++i)
                 {
                     uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
                     float chance = base_chance;

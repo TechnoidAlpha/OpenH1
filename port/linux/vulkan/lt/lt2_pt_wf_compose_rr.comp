@@ -18,12 +18,20 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Wave 25 Pillar A: compact 8x8 tile LDS for bilateral 2x1 checkerboard indirect reconstruction
+// (off-checkerboard pixels borrow demodulated bounce from immediate (x^1,y)/(x,y^1) on-checkerboard
+// neighbors so DLSS-RR receives a spatially complete frame while tracing 50% fewer bounce rays).
+shared uvec4 s_surf[64];
+shared f16vec4 s_bd_hd[64];
+shared f16vec4 s_bs_tr[64];
+
 void main()
 {
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
-    ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy) + pass.rectangle.xy;
-    if (pixel.x >= pass.rectangle.z || pixel.y >= pass.rectangle.w)
-        return;
+    ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
+    uint lid = gl_LocalInvocationIndex;
+    ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy) + local_xy + pass.rectangle.xy;
+    bool in_rect = pixel.x < pass.rectangle.z && pixel.y < pass.rectangle.w;
 
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
     bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
@@ -31,7 +39,7 @@ void main()
     bool compose_clear = (own.seed.w & WF_FLAG_COMPOSE_CLEAR) != 0u;
     bool compose_air = (own.seed.w & WF_FLAG_COMPOSE_AIR) != 0u;
 
-    if (all(equal(pixel, pass.rectangle.xy)))
+    if (in_rect && all(equal(pixel, pass.rectangle.xy)))
     {
         int row = pass.size.y;
         vec4 m0 = vec4(pass.corners);
@@ -55,33 +63,75 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), m8);
     }
 
-    uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
-        uint(pixel.x - pass.rectangle.x);
-    uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
-    uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
-    uint ray_count = (word >> 24u) & 0x3u;
-    uint samples = (word >> 26u) & 0x3u;
-    bool first_person = (word & (1u << 28u)) != 0u;
-    bool rough_fold = (word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
+    uint ray_count = 0u, samples = 0u;
+    bool first_person = false, rough_fold = false, present = false;
+    uvec4 surf0 = uvec4(0u);
+    float depth0 = 0.0, roughness = 0.0;
+    float spec_hit_distance = 0.0, any_hit_distance = 0.0;
+    vec3 bd = vec3(0.0), bs = vec3(0.0);
 
-    ivec2 spec_px = pixel + ivec2(pass.size.x, 0);
-    if (samples == 0u && ray_count == 0u)
+    if (in_rect)
     {
-        if (rr_guides)
-            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DISTANCE], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
-        if (!compose_out)
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(0.0));
-        if (compose_out)
-            wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
-        return;
+        uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
+            uint(pixel.x - pass.rectangle.x);
+        uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
+        uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
+        ray_count = (word >> 24u) & 0x3u;
+        samples = (word >> 26u) & 0x3u;
+        first_person = (word & (1u << 28u)) != 0u;
+        rough_fold = (word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
+
+        if (!(samples == 0u && ray_count == 0u))
+        {
+            surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+            depth0 = uintBitsToFloat(surf0.y);
+            present = surf0.y != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0);
+        }
+        if (present)
+        {
+            roughness = wf_surf_roughness(surf0);
+            vec3 bounce_d = vec3(0.0), bounce_s = vec3(0.0);
+            uint stride = own.wf.z;
+            for (uint k = 0u; k < ray_count; ++k)
+            {
+                uint idx = first_ray + k;
+                if (idx >= stride)
+                    break;
+                vec3 rgb;
+                bool is_spec;
+                float ray_dist;
+                wf_result_read(idx, rgb, is_spec, ray_dist);
+                if (ray_dist > 0.0)
+                {
+                    if (is_spec && spec_hit_distance == 0.0)
+                        spec_hit_distance = ray_dist;
+                    if (any_hit_distance == 0.0)
+                        any_hit_distance = ray_dist;
+                }
+                if (!any(isnan(rgb)) && !any(isinf(rgb)))
+                {
+                    if (is_spec)
+                        bounce_s += rgb;
+                    else
+                        bounce_d += rgb;
+                }
+            }
+            float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
+            bd = bounce_d * inv_samples;
+            bs = bounce_s * inv_samples;
+        }
     }
 
-    // Fetch only WF_IMG_DI_SURF_CURR unconditionally (16 B/px); defer WF_IMG_PT_MAT (16 B/px)
-    // and WF_IMG_DI_SURF_PREV (16 B/px) to pixels that actually need rough-fold or RR distance reprojection.
-    uvec4 surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
-    float depth0 = uintBitsToFloat(surf0.y);
-    bool present = surf0.y != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0);
+    float traced_hd = spec_hit_distance > 0.0 ? spec_hit_distance : any_hit_distance;
+    s_surf[lid] = present ? surf0 : uvec4(0u);
+    s_bd_hd[lid] = f16vec4(clamp(bd, vec3(0.0), vec3(65000.0)), clamp(traced_hd, 0.0, 65000.0));
+    s_bs_tr[lid] = f16vec4(clamp(bs, vec3(0.0), vec3(65000.0)), (present && ray_count > 0u) ? 1.0 : 0.0);
+    barrier();
+
+    if (!in_rect)
+        return;
+
+    ivec2 spec_px = pixel + ivec2(pass.size.x, 0);
     if (!present)
     {
         if (rr_guides)
@@ -96,40 +146,57 @@ void main()
 
     uvec4 words = uvec4(surf0.x, LT2_INPUT_PRESENT, surf0.y, surf0.z);
     uint owner = surf0.z;
-    float roughness = wf_surf_roughness(surf0);
 
-    float spec_hit_distance = 0.0;
-    float any_hit_distance = 0.0;
-    vec3 bounce_d = vec3(0.0), bounce_s = vec3(0.0);
-    uint stride = own.wf.z;
-    for (uint k = 0u; k < ray_count; ++k)
+    if (ray_count == 0u && samples == 1u && !first_person)
     {
-        uint idx = first_ray + k;
-        if (idx >= stride)
-            break;
-        vec3 rgb;
-        bool is_spec;
-        float ray_dist;
-        wf_result_read(idx, rgb, is_spec, ray_dist);
-        if (ray_dist > 0.0)
+        // Bilateral 2-tap reconstruction from immediate on-checkerboard LDS neighbors (x^1,y) and (x,y^1).
+        vec3 n0 = lt2_unfold(unpackSnorm4x8(surf0.w >> 16u).xy);
+        uint qids[2] = uint[2](uint(local_xy.y * 8 + (local_xy.x ^ 1)), uint((local_xy.y ^ 1) * 8 + local_xy.x));
+        vec3 sum_bd = vec3(0.0), sum_bs = vec3(0.0);
+        float sum_hd = 0.0, w_sum = 0.0;
+        vec3 fb_bd = vec3(0.0), fb_bs = vec3(0.0);
+        float fb_hd = 0.0, fb_err = 1.0e30;
+        for (int k = 0; k < 2; ++k)
         {
-            if (is_spec && spec_hit_distance == 0.0)
-                spec_hit_distance = ray_dist;
-            if (any_hit_distance == 0.0)
-                any_hit_distance = ray_dist;
+            uint qid = qids[k];
+            if (float(s_bs_tr[qid].w) < 0.5)
+                continue;
+            uvec4 sq = s_surf[qid];
+            float dq = uintBitsToFloat(sq.y);
+            float derr = abs(dq - depth0);
+            vec3 nbd = vec3(s_bd_hd[qid].xyz);
+            vec3 nbs = vec3(s_bs_tr[qid].xyz);
+            float nhd = float(s_bd_hd[qid].w);
+            if (derr < fb_err)
+            {
+                fb_err = derr;
+                fb_bd = nbd;
+                fb_bs = nbs;
+                fb_hd = nhd;
+            }
+            if (sq.z == owner && derr <= 0.04 * max(depth0, 0.001) &&
+                dot(n0, lt2_unfold(unpackSnorm4x8(sq.w >> 16u).xy)) >= 0.85)
+            {
+                sum_bd += nbd;
+                sum_bs += nbs;
+                sum_hd += nhd;
+                w_sum += 1.0;
+            }
         }
-        if (!any(isnan(rgb)) && !any(isinf(rgb)))
+        if (w_sum > 0.0)
         {
-            if (is_spec)
-                bounce_s += rgb;
-            else
-                bounce_d += rgb;
+            float inv_w = 1.0 / w_sum;
+            bd = sum_bd * inv_w;
+            bs = sum_bs * inv_w;
+            spec_hit_distance = sum_hd * inv_w;
+        }
+        else if (fb_err < 1.0e20)
+        {
+            bd = fb_bd;
+            bs = fb_bs;
+            spec_hit_distance = fb_hd;
         }
     }
-
-    float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
-    vec3 bd = bounce_d * inv_samples;
-    vec3 bs = bounce_s * inv_samples;
 
     float hit_distance = spec_hit_distance;
     bool need_rr_reproj = rr_guides && !(hit_distance > 0.0) && !rough_fold;

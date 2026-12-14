@@ -35,7 +35,9 @@ void main()
     uint px_pack = lt2_buffers[RWF_BUF_RAYS].words[rb + 5u];
     ivec2 pixel = ivec2(int(px_pack & 0xFFFFu), int(px_pack >> 16u));
     vec3 through = rwf_unpack_rgb9e5(lt2_buffers[RWF_BUF_RAYS].words[rb + 6u]);
-    uint custom = lt2_buffers[RWF_BUF_RAYS].words[rb + 7u];
+    uint raw_custom = lt2_buffers[RWF_BUF_RAYS].words[rb + 7u];
+    uint custom = raw_custom & 0xFFFFFFu;
+    uint quad_mask = (raw_custom >> 24u) & 0xFu;
 
     uint sbt_geom = lt2_buffers[RWF_BUF_HITS].words[hb + 2u];
     uint instance = lt2_buffers[RWF_BUF_HITS].words[hb + 1u];
@@ -52,7 +54,7 @@ void main()
     c.to_world = rwf_instance_to_world(instance);
 
     float width = float(own.viewport.z - own.viewport.x);
-    float px_ang = lt2_pixel_angle(width);
+    float px_ang = lt2_pixel_angle(width) * 2.0;
     vec3 to_p = p - pass.camera[0].xyz;
     float glass_dist = length(to_p);
     float wide = px_ang * glass_dist;
@@ -74,5 +76,5 @@ void main()
         ? lt2_effects_along(origin, l, t_hit) : vec4(0.0, 0.0, 0.0, 1.0);
     vec3 seen = effects.rgb + effects.a * (behind + glow);
     vec3 rad = any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
-    rwf_glass_composite_own(pixel, p, l, rad, own.viewport, own.block.w);
+    rwf_glass_composite_quad(pixel, quad_mask, p, l, rad, own.viewport, own.block.w);
 }

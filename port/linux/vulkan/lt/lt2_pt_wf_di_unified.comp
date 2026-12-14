@@ -186,9 +186,10 @@ void main()
                 bool rough_fold = wf_is_rough_spec_fold(v, glossy_surface, pure_mirror, false);
                 bool spec_elig = ((own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u) &&
                     glossy_surface && !pure_mirror && !rough_fold && v.roughness >= 0.045;
-                uint frame = spec_elig ? (own.seed.x >> 1u) : own.seed.x;
-                const uint b4[4] = uint[4](0u, 2u, 3u, 1u);
-                uint phase = frame + b4[((uint(pixel.y) & 1u) << 1u) | (uint(pixel.x) & 1u)];
+                // Align 2x2 Bayer GI refresh table with wf_bounce_checker_on ((x^y^frame)&1 == 0)
+                // so every converged static pixel's 1-in-4 refresh lands on an active checkerboard frame.
+                const uint b4[4] = uint[4](0u, 3u, 1u, 2u);
+                uint phase = own.seed.x + b4[((uint(pixel.y) & 1u) << 1u) | (uint(pixel.x) & 1u)];
                 if ((phase & 3u) != 0u &&
                     wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, prev).w, phase))
                 {

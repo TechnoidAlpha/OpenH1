@@ -624,10 +624,20 @@ void main()
             if (spec_disoccluded)
             {
                 uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53505350u)).x;
-                int dx = int(h & 7u) - 3;
-                int dy = int((h >> 3u) & 7u) - 3;
-                if (dx == 0 && dy == 0) dx = 1;
-                ivec2 nxy = clamp(local_xy + ivec2(dx, dy), ivec2(0), ivec2(7));
+                ivec2 nxy;
+                if (c_M == 0u)
+                {
+                    // Off-checkerboard disoccluded pixel: deterministically pull from the immediate
+                    // on-checkerboard LDS neighbor (guaranteed inside 8x8 tile and opposite parity).
+                    nxy = ivec2(local_xy.x ^ 1, local_xy.y);
+                }
+                else
+                {
+                    int dx = int(h & 7u) - 3;
+                    int dy = int((h >> 3u) & 7u) - 3;
+                    if (dx == 0 && dy == 0) dx = 1;
+                    nxy = clamp(local_xy + ivec2(dx, dy), ivec2(0), ivec2(7));
+                }
                 if (!all(equal(nxy, local_xy)))
                 {
                     uint qid = uint(nxy.y * 8 + nxy.x);
@@ -991,11 +1001,21 @@ void main()
                 float plane_tol = clamp(0.025 * depth0, 0.03, 0.75);
                 for (int i = 0; i < 2; ++i)
                 {
-                    uint rbits = wf_next(h);
-                    int dx = int(rbits & 7u) - 3;
-                    int dy = int((rbits >> 3u) & 7u) - 3;
-                    if (dx == 0 && dy == 0) dx = (i == 0 ? 1 : -1);
-                    ivec2 nxy = clamp(local_xy + ivec2(dx, dy), ivec2(0), ivec2(7));
+                    ivec2 nxy;
+                    if (c_M == 0u)
+                    {
+                        // Off-checkerboard disoccluded pixel: both taps hit immediate on-checkerboard
+                        // LDS neighbors (x^1, y) and (x, y^1) for instant 1-frame gapless GI fill.
+                        nxy = (i == 0) ? ivec2(local_xy.x ^ 1, local_xy.y) : ivec2(local_xy.x, local_xy.y ^ 1);
+                    }
+                    else
+                    {
+                        uint rbits = wf_next(h);
+                        int dx = int(rbits & 7u) - 3;
+                        int dy = int((rbits >> 3u) & 7u) - 3;
+                        if (dx == 0 && dy == 0) dx = (i == 0 ? 1 : -1);
+                        nxy = clamp(local_xy + ivec2(dx, dy), ivec2(0), ivec2(7));
+                    }
                     if (all(equal(nxy, local_xy)))
                         continue;
                     uint qid = uint(nxy.y * 8 + nxy.x);

@@ -424,8 +424,10 @@ vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
     return total;
 }
 
-void rwf_glass_composite_own(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, ivec4 viewport, int own_block_w)
+void rwf_glass_composite_quad(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 radiance, ivec4 viewport, int own_block_w)
 {
+    if (quad_mask == 0u)
+        return;
     if (any(isnan(radiance)) || any(isinf(radiance)))
         radiance = vec3(0.0);
     radiance = max(radiance, vec3(0.0));
@@ -439,7 +441,7 @@ void rwf_glass_composite_own(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, ivec4 v
     vec3 m = l - v;
     vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
     float edge_fade = smoothstep(0.02, 0.08, abs(dot(n, v)));
-    float border_fade = rwf_glass_border_fade(pixel, glass_dist, viewport);
+    float border_fade = rwf_glass_border_fade(base, glass_dist, viewport);
     float fade = edge_fade * border_fade;
     float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
     float pane_f = 2.0 * schlick / (1.0 + schlick);
@@ -452,18 +454,31 @@ void rwf_glass_composite_own(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, ivec4 v
     vec3 refl_rgb = max(radiance * strength + direct_light * fade, vec3(0.0));
     if (any(isnan(refl_rgb)) || any(isinf(refl_rgb)))
         return;
-    vec4 screen = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
-    vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
+
+    float keep_behind = 1.0 - clamp(strength, 0.0, 1.0);
     int pt_mode = own_block_w - 1;
-    if (pt_mode == 2)
-        behind = pt_unshoulder(behind, true);
-    else if (pt_mode == 1)
-        behind = pt_unshoulder(min(behind, vec3(0.979)), false);
-    vec3 seen = max(behind * (1.0 - clamp(strength, 0.0, 1.0)) + refl_rgb, vec3(0.0));
-    if (pt_mode != 0)
-        seen = pt_shoulder(seen, pt_mode == 2);
-    imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
-        vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
+    for (uint qi = 0u; qi < 4u; ++qi)
+    {
+        if (((quad_mask >> qi) & 1u) == 0u)
+            continue;
+        ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
+        vec4 screen = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
+        vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
+        if (pt_mode == 2)
+            behind = pt_unshoulder(behind, true);
+        else if (pt_mode == 1)
+            behind = pt_unshoulder(min(behind, vec3(0.979)), false);
+        vec3 seen = max(behind * keep_behind + refl_rgb, vec3(0.0));
+        if (pt_mode != 0)
+            seen = pt_shoulder(seen, pt_mode == 2);
+        imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
+            vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
+    }
+}
+
+void rwf_glass_composite_own(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, ivec4 viewport, int own_block_w)
+{
+    rwf_glass_composite_quad(pixel, 1u, p, l, radiance, viewport, own_block_w);
 }
 
 #endif // RWF_GLASS

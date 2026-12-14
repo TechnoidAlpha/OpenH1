@@ -330,6 +330,14 @@ float wf_lobe_sample(ivec2 pixel)
 // RR accumulates the reconstructed color. Interleave the two reservoirs
 // at 1 spp so a stationary pixel refreshes each lobe every other frame.
 // Non-reservoir paths still use their actual draw probability.
+// Wave 25 Pillar A: 2x1 alternating checkerboard parity for world indirect bounce rays
+// (50% of world pixels trace fresh GI/Glossy each frame, alternating every frame so every
+// pixel refreshes at half rate while off-checkerboard pixels reuse ReSTIR or bilateral LDS).
+bool wf_bounce_checker_on(ivec2 pixel)
+{
+    return ((uint(pixel.x ^ pixel.y) ^ own.seed.x) & 1u) == 0u;
+}
+
 bool wf_interleave(bool single_sample, bool gi, bool spec)
 {
     return single_sample && gi && spec && (own.seed.w & WF_FLAG_RR) != 0u;
