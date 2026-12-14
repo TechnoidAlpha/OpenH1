@@ -49,13 +49,14 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
 
-// Select changing-light candidates (1P top-3, world dominant + tail RIS, and flashlight)
-// without tracing any rays yet; all visibility rays (ReSTIR DI + Sun + Changing/Flashlight)
-// execute through ONE single lexical wf_path_visible() loop in main() to minimize inlined
-// rayQueryEXT code and VGPR pressure across AMD Wave32 and Ada.
-bool wf_changing_select(PtVertex v, ivec2 pixel, uvec2 cell, uint flashlight,
+// Select changing-light candidates (1P top-3, world 1-ray O(1) Vose-RIS + bounded-variance
+// STBN RR relative to static DI, and deterministic flashlight) without tracing any rays yet;
+// on RADV all visibility rays execute through ONE single lexical wf_path_visible() loop in
+// main() to minimize inlined rayQueryEXT code and VGPR pressure across AMD Wave32.
+bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight, float static_di_est,
     out uvec4 eval_rows, out uint eval_n, out uint ris_slot, out uint fl_slot, out float ris_total)
 {
+    uvec2 cell = cell_ex.xy;
     eval_rows = uvec4(0xffffffffu);
     eval_n = 0u;
     ris_slot = 4u;
@@ -82,69 +83,71 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec2 cell, uint flashlight,
     }
     else
     {
-        // World pixels: track the single strongest changing light deterministically and stream all
-        // remaining lights into 1 unbiased STBN RIS candidate. Single-dominant pixels pay 1 shadow
-        // ray total (folding weak tails into the single RIS ray); genuine multi-light ties trace the
-        // dominant light + 1 tail RIS ray (max 2 shadow rays instead of 3, lower VGPR footprint).
-        bool split = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && cell.y > 8u;
-        uint head = split ? 6u : cell.y;
-        uint tail = split ? (cell.y - 6u) : 0u;
-        uint loop_count = split ? 8u : cell.y;
+        // Wave 26 Pillar B: world pixels select at most 1 unbiased changing-light candidate via
+        // STBN RIS (exact linear scan for <= 3 lights; 3 stratified O(1) Vose alias draws via
+        // lt2_sample_changing_fast for > 3 lights in playable mode), then apply bounded-variance
+        // STBN Russian Roulette when changing irradiance is small relative to static ReSTIR DI.
+        bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+        bool use_vose = playable && cell.y > 3u;
+        uint loop_count = use_vose ? 3u : cell.y;
         float u_pick = wf_blue_scalar(pixel, 2u);
-        uint det_row = 0xffffffffu;
-        float det_t = 0.0;
+        float u_alias0 = use_vose ? wf_blue_scalar(pixel, 3u) : 0.0;
+        uint h_chg = use_vose ? pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x43484752u)).x : 0u;
         uint ris_row = 0xffffffffu;
         float ris_target = 0.0;
         for (uint i = 0u; i < loop_count; ++i)
         {
-            uint idx = i < head ? i : (6u + min(uint(wf_blue_scalar(pixel, 3u + (i - head)) * float(tail)), tail - 1u));
-            float w_scale = i < head ? 1.0 : (float(tail) * 0.5);
-            uint row = lt2_light_row(cell.x + idx);
+            uint row;
+            float inv_pdf = 1.0;
+            if (use_vose)
+            {
+                uint r_hi = uint(fract(u_alias0 + float(i) * (1.0 / 3.0)) * 65536.0) & 0xFFFFu;
+                uint r_lo = wf_next(h_chg) & 0xFFFFu;
+                float prob = 0.0;
+                row = lt2_sample_changing_fast(cell_ex, (r_hi << 16u) | r_lo, prob);
+                if (row == 0xffffffffu || !(prob > 0.0))
+                    continue;
+                inv_pdf = (1.0 / 3.0) / prob;
+            }
+            else
+            {
+                row = lt2_light_row(cell.x + i);
+            }
             WfUnifiedEval light;
             vec3 d, s;
             if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
                 continue;
             transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
-            if (i < head && light.target > det_t)
-            {
-                uint row_out = det_row;
-                float t_out = det_t;
-                det_row = row;
-                det_t = light.target;
-                if (t_out > 0.0 && wf_di_offer_stbn(t_out, u_pick, ris_total))
-                {
-                    ris_row = row_out;
-                    ris_target = t_out;
-                }
-            }
-            else if (wf_di_offer_stbn(light.target * w_scale, u_pick, ris_total))
+            float w = light.target * inv_pdf;
+            if (w > 0.0 && !isinf(w) && !isnan(w) && wf_di_offer_stbn(w, u_pick, ris_total))
             {
                 ris_row = row;
                 ris_target = light.target;
             }
         }
-        bool split_two_rays = det_t > 0.0 && ris_total > max(det_t * 0.15, 0.02);
-        if (det_t > 0.0 && ris_total > 0.0 && !split_two_rays)
-        {
-            if (wf_di_offer_stbn(det_t, u_pick, ris_total))
-            {
-                ris_row = det_row;
-                ris_target = det_t;
-            }
-            det_row = 0xffffffffu;
-            det_t = 0.0;
-        }
-        if (det_t > 0.0 && det_row != 0xffffffffu)
-        {
-            eval_rows.x = det_row;
-            eval_n = 1u;
-        }
         if (ris_target > 0.0 && ris_total > 0.0 && ris_row != 0xffffffffu)
         {
-            ris_slot = eval_n;
-            if (eval_n == 0u) eval_rows.x = ris_row;
-            else eval_rows.y = ris_row;
-            eval_n++;
+            if (playable)
+            {
+                // Bounded-variance unbiased STBN RR: changing lights >= 25% of static DI trace
+                // at p=1.0; dim distant changing lights trace proportionally (min p=0.15) so
+                // boosted impulses never exceed max(0.25 * static_di_est, 0.03).
+                float rr_ref = max(0.25 * static_di_est, 0.03);
+                if (ris_total < rr_ref)
+                {
+                    float p_keep = clamp(ris_total / rr_ref, 0.15, 1.0);
+                    if (wf_blue_scalar(pixel, 5u) < p_keep)
+                        ris_total /= p_keep;
+                    else
+                        ris_row = 0xffffffffu;
+                }
+            }
+            if (ris_row != 0xffffffffu)
+            {
+                ris_slot = 0u;
+                eval_rows.x = ris_row;
+                eval_n = 1u;
+            }
         }
     }
     if (flashlight != 0xffffffffu)
@@ -267,6 +270,7 @@ void main()
                 ivec2 di_source = pixel;
 #endif
                 float W_final = 0.0;
+                float static_di_est = 0.0;
                 bool own_verified_clear = false;
 
                 if (has_any_di)
@@ -304,7 +308,7 @@ void main()
                     W_final = valid0 ? W0 : 0.0;
 
 #if WF_DI_SPATIAL_TAPS == 1
-                    bool di_want_spatial = (M0 < 8u) || (v.roughness < 0.45) || !valid0;
+                    bool di_want_spatial = (M0 < 4u) || (v.roughness < 0.30 && M0 < 8u) || !valid0;
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial && (!valid0 || target0 > 0.0))
                     {
                         float depth0 = uintBitsToFloat(surf0.y);
@@ -589,6 +593,8 @@ void main()
                             ? (w_sum / chosen_target) : 0.0;
                     }
 #endif
+                    if (chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE && W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
+                        static_di_est = min(W_final * chosen_target, 16.0);
                 }
 
                 // Compute primary ray origin AFTER spatial reuse so it does not occupy VGPRs during Pass 1/2.
@@ -636,9 +642,10 @@ void main()
                 vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);
                 if (SPEC_HAS_CHANGING)
                 {
-                    chg_range = lt2_lights_at(v.p);
+                    uvec3 chg_range_ex = lt2_lights_at_ex(v.p);
+                    chg_range = chg_range_ex.xy;
                     my_flashlight = lt2_changing_flashlight(chg_range);
-                    transient = wf_changing_select(v, pixel, chg_range, my_flashlight,
+                    transient = wf_changing_select(v, pixel, chg_range_ex, my_flashlight, static_di_est,
                         eval_rows, eval_n, ris_slot, fl_slot, ris_total);
                 }
 
@@ -933,12 +940,13 @@ void main()
 
                 if (SPEC_HAS_CHANGING)
                 {
-                    chg_range = lt2_lights_at(v.p);
+                    uvec3 chg_range_ex = lt2_lights_at_ex(v.p);
+                    chg_range = chg_range_ex.xy;
                     uint my_flashlight = lt2_changing_flashlight(chg_range);
                     uvec4 eval_rows;
                     uint eval_n, ris_slot, fl_slot;
                     float ris_total;
-                    transient = wf_changing_select(v, pixel, chg_range, my_flashlight,
+                    transient = wf_changing_select(v, pixel, chg_range_ex, my_flashlight, static_di_est,
                         eval_rows, eval_n, ris_slot, fl_slot, ris_total);
                     vec3 changing_d = vec3(0.0), changing_s = vec3(0.0);
                     vec3 fl_d = vec3(0.0), fl_s = vec3(0.0);

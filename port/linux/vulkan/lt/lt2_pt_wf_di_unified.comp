@@ -179,13 +179,9 @@ void main()
             if (WF_GI_REFRESH != 0 && v.owner == 0u && prev_surf.z == 0u &&
                 (own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY)) ==
                 (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY) &&
+                ((own.seed.w & WF_FLAG_PLAYABLE) == 0u || wf_bounce_checker_on(pixel)) &&
                 abs(uintBitsToFloat(prev_surf.y) - expected) <= 0.005 * expected)
             {
-                bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
-                bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
-                bool rough_fold = wf_is_rough_spec_fold(v, glossy_surface, pure_mirror, false);
-                bool spec_elig = ((own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u) &&
-                    glossy_surface && !pure_mirror && !rough_fold && v.roughness >= 0.045;
                 // Align 2x2 Bayer GI refresh table with wf_bounce_checker_on ((x^y^frame)&1 == 0)
                 // so every converged static pixel's 1-in-4 refresh lands on an active checkerboard frame.
                 const uint b4[4] = uint[4](0u, 3u, 1u, 2u);
@@ -208,9 +204,34 @@ void main()
     wf_ray_mask = wf_path_mask(v.owner);
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
 
+    // Wave 26 Pillar B: 8x8 tile-coherent 1-in-2 alternating fresh DI refresh on converged
+    // verified static BSP surfaces (prev_M >= 12). When (tile_phase & 1) != 0, skip fresh
+    // ReGIR/BVH draws, Ray 1, and prev-vertex MIS with zero warp divergence and zero bias
+    // (M_fresh = 0 -> W_curr = prev_W); active tiles still refresh every 2nd frame and
+    // re-validate dynamic occluders on the 4-frame Ray 2 cadence.
+    uint tile_phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
+    bool fresh_skip = false;
+    if (has_prev && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
+        v.owner == 0u && prev_surf.z == 0u && prev_M_hint >= 12u &&
+        (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u &&
+        (prev_res.x >> 30u) == WF_DI_CLASS_STATIC && uintBitsToFloat(prev_res.z) > 0.0 &&
+        abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
+        ((tile_phase & 1u) != 0u))
+    {
+        if (v.roughness >= 0.35)
+            fresh_skip = true;
+        else
+        {
+            vec3 prev_to_eye = pass.previous[0].xyz - v.p;
+            float prev_d2 = dot(prev_to_eye, prev_to_eye);
+            if (prev_d2 > 1.0e-12 && dot(v.v, prev_to_eye * inversesqrt(prev_d2)) > 0.999)
+                fresh_skip = true;
+        }
+    }
+
     // The persistent stream only contains static local lamps. Directional suns and
     // changing lights are evaluated directly at the receiver in the shade pass.
-    uint M_curr = 1u;
+    uint M_curr = fresh_skip ? 0u : 1u;
     float W_curr = 0.0;
     uint chosen_cls = WF_DI_CLASS_NONE;
     uint chosen_payload = 0u;
@@ -224,6 +245,7 @@ void main()
 #endif
     vec3 origin = vec3(0.0);
 
+    if (!fresh_skip)
     {
         float w_sum = 0.0;
         WfUnifiedEval chosen_ev = wf_unified_eval_zero();
@@ -445,12 +467,11 @@ void main()
         origin = wf_primary_origin(v.p, v.face, v.owner);
         if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
-            uint r1_phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
             bool same_verified_static = has_prev && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
                 (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u &&
                 v.owner == 0u && prev_surf.z == 0u &&
                 chosen_cls == (prev_res.x >> 30u) && chosen_payload == (prev_res.x & 0x3FFFFFFFu) &&
-                ((r1_phase & 3u) != 0u);
+                ((tile_phase & 3u) != 0u);
             if (same_verified_static)
                 init_verified_clear = true;
             else
@@ -552,27 +573,31 @@ void main()
         else
         {
             W_curr = 0.0;
+            if (fresh_skip)
+                M_curr = 0u;
         }
         if (isnan(W_curr) || isinf(W_curr))
             W_curr = 0.0;
 
         // Visibility ray 2: validate temporal winner, avoiding wasted double rays on static BSP:
         // - Dynamic objects / unverified history / reference mode always validate immediately.
-        // - Static BSP pixels that will run spatial reuse in Stage 1B (M < 8 or glossy) validate
-        //   on a 1-in-4 cadence here so Stage 1B traces only whichever sample actually wins reuse.
-        // - Converged matte static BSP pixels (which skip spatial reuse) validate on a 1-in-2
-        //   checkerboard cadence and carry forward their prior-frame verified flag on the off beat.
+        // - Static BSP pixels that will run spatial reuse in Stage 1B (disoccluded M < 4, or
+        //   glossy roughness < 0.30 with M < 8) validate on the 1-in-4 cadence here so Stage 1B
+        //   traces only whichever sample wins reuse.
+        // - Converged static BSP pixels (which skip spatial reuse) carry forward their prior-frame
+        //   verified flag on 3 of 4 rotating 8x8 tile phases and re-validate every 4th frame.
         if (picked_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
             bool prev_verified = (prev_res.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
             bool static_bsp = (v.owner == 0u) && (prev_surf.z == 0u) && prev_verified &&
                 ((own.seed.w & WF_FLAG_PLAYABLE) != 0u);
-            uint phase = ((uint(pixel.x) >> 3u) & 1u) + (((uint(pixel.y) >> 3u) & 1u) << 1u) + own.seed.x;
-            bool will_spatial = (M_curr < 8u) || (v.roughness < 0.45);
-            // Wave 16B: unify static-BSP temporal Ray 2 onto 1-in-4 rotating 8x8 tile cadence.
-            bool trace_ray2 = !static_bsp || ((phase & 3u) == 0u);
+            bool will_spatial = (M_curr < 4u) || (v.roughness < 0.30 && M_curr < 8u);
+            // Wave 16B/26: unify static-BSP temporal Ray 2 onto 1-in-4 rotating 8x8 tile cadence.
+            bool trace_ray2 = !static_bsp || ((tile_phase & 3u) == 0u);
             if (trace_ray2)
             {
+                if (fresh_skip)
+                    origin = wf_primary_origin(v.p, v.face, v.owner);
                 vec3 to_l = prev_ev.y_or_dir - origin;
                 float d_l = length(to_l);
                 vec3 through = d_l > 0.0 ? wf_visible(origin, to_l / d_l, d_l, v.cone) : vec3(0.0);
