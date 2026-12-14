@@ -6090,7 +6090,7 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* Interactive draws can use the game's lighting during preparation.
 	A replay or fixed-step capture cannot skip the first material pass
 	because a compute compiler finished later on this run. */
-	if (!lt2_prepare_batch_finish(xgpu_vulkan_pipelines_must_wait()))
+	if (!lt2_prepare_batch_finish(xgpu_vulkan_pipelines_must_wait() || xgpu_vulkan_lt2_pt_native_gbuffer()))
 	{
 		if (!lt2_prepare_batch.said_classic)
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: drawn with the game's own lighting until its %d kernels are made",

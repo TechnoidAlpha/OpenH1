@@ -4636,7 +4636,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		{
 			int fog_needed = material_fog_needed();
 
-			if (prepass.pt_native)
+			if (stream.preparing ? (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer() && !(material.check > 0)) : prepass.pt_native)
 			{
 				/* Wave 64: 4-MRT PT-native layout: loc 0 diffuse_albedo, loc 1 emission,
 				 * loc 2 DI_SURF (channel-aligned with inputs), loc 3 PT_MAT (colorWriteMask = 0
@@ -10327,10 +10327,13 @@ static int material_draw(const struct draw_input *input)
 	it is, its light and reflection's tint its vertex colours) */
 	model = MATERIAL_KIND() == MATERIAL_KIND_MODEL || MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON;
 	/* (the check or PT-native MRT layout toggled: every pipeline made again) */
-	if (material.check_made != (material.check > 0) || material.pt_native_made != prepass.pt_native)
+	int pt_native_use = stream.preparing
+		? (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer() && !(material.check > 0))
+		: prepass.pt_native;
+	if (material.check_made != (material.check > 0) || material.pt_native_made != pt_native_use)
 	{
 		material.check_made = material.check > 0;
-		material.pt_native_made = prepass.pt_native;
+		material.pt_native_made = pt_native_use;
 		memset(material.entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.entries));
 		memset(material.matte_entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.matte_entries));
 		memset(material.check_entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.check_entries));
@@ -10364,7 +10367,7 @@ static int material_draw(const struct draw_input *input)
 			}
 		}
 	}
-	entry = (prepass.pt_native && material.pt_matte_bsp) ? &material.matte_entries[id] : &material.entries[id];
+	entry = (pt_native_use && material.pt_matte_bsp) ? &material.matte_entries[id] : &material.entries[id];
 	if (entry->defined_gen != gen || entry->defined_model != (uint8_t)model)
 	{
 		struct xgpu_stream_pipeline_define lit = *definition;
@@ -10412,7 +10415,7 @@ static int material_draw(const struct draw_input *input)
 			uint32_t midx = stream.uniforms.material[0] >= 0.5f ? (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u : UINT32_MAX;
 			alpha_tested = midx == UINT32_MAX || xgpu_vulkan_rt_material_alpha_tested(midx);
 		}
-		if (prepass.pt_native && !stream.preparing && material.fragment_pt && material.fragment_model_pt)
+		if (pt_native_use && material.fragment_pt && material.fragment_model_pt)
 		{
 			material.fragment_drawn = (!alpha_tested && (model ? material.fragment_model_opaque_pt : material.fragment_opaque_pt)) ?
 				(model ? material.fragment_model_opaque_pt : material.fragment_opaque_pt) :
@@ -10476,6 +10479,35 @@ static int material_draw(const struct draw_input *input)
 	second on b30). Waited for only where frames are fixed: a replay's,
 	exact) */
 	(void)draw_pipeline(input, 0);
+	if (stream.preparing && pt_native_use && !model && material.fragment_pt)
+	{
+		/* Prepare both glossy and matte (colorWriteMask=0 on PT_MAT) + opaque/alpha-tested 4-MRT
+		 * BSP variants during map load so gameplay sees zero missed-preparation hitches. */
+		struct stream_pipeline *matte_entry = &material.matte_entries[id];
+
+		if (matte_entry->defined_gen != gen || matte_entry->defined_model != (uint8_t)model)
+		{
+			memset(matte_entry, 0, sizeof(*matte_entry));
+			matte_entry->defined_gen = gen;
+			matte_entry->defined_model = (uint8_t)model;
+		}
+		material.pt_matte_bsp = 1;
+		material.drawing = matte_entry;
+		if (material.fragment_opaque_pt)
+		{
+			material.fragment_drawn = material.fragment_opaque_pt;
+			(void)draw_pipeline(input, 0);
+		}
+		material.fragment_drawn = material.fragment_pt;
+		(void)draw_pipeline(input, 0);
+		material.pt_matte_bsp = 0;
+		material.drawing = entry;
+		if (material.fragment_opaque_pt && material.fragment_drawn != material.fragment_opaque_pt)
+		{
+			material.fragment_drawn = material.fragment_opaque_pt;
+			(void)draw_pipeline(input, 0);
+		}
+	}
 	material.drawing = NULL;
 	material.making = 0;
 	material.flags = 0.0f;
