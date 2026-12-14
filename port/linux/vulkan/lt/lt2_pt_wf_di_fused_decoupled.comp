@@ -257,15 +257,9 @@ void main()
                 bool hk_off = (g_off.z & 0x8000u) != 0u && k_off != 0u;
                 uint mat_off = hk_off ? (k_off - 1u) : LT2_MATERIALS_MOST;
                 if (w_off.w == 0u && hk_off && (g_off.y & (1u << 30u)) != 0u &&
-                    (g_off.z & 0xFF000000u) == 0u && pass.weather_params.z == 0.0 &&
-                    (mat_off >= LT2_MATERIALS_MOST ||
-                     lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_off * LT2_MATERIALS_WORDS] == 0u))
+                    pass.weather_params.z == 0.0)
                 {
-                    uint mtag = (g_off.z ^ (g_off.z >> 7u)) & 0x1Fu;
-                    uint r8 = (g_off.z >> 16u) & 0xFFu;
-                    uint ts = (w_off.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
-                    uint b16 = packSnorm4x8(vec4(unpackSnorm2x16(g_off.x), 0.0, 0.0)) & 0xFFFFu;
-                    uvec4 s_off = uvec4(w_off.x, w_off.z, 0u, mtag | (r8 << 7u) | ts | (b16 << 16u));
+                    uvec4 s_off = wf_pack_world_bsp_partner_surf(partner, w_off, g_off, mat_off);
                     imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, s_off);
                     if (partner_half)
                         imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, s_off);
@@ -273,8 +267,7 @@ void main()
                 else
                 {
                     PtVertex vp_off;
-                    uvec4 w2, g2;
-                    if (!wf_primary_vertex_ex(partner, !use_grid, vp_off, w2, g2))
+                    if (!wf_primary_vertex_from_words(partner, w_off, g_off, !use_grid, vp_off))
                     {
                         imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, uvec4(0u));
                         if (partner_half)
@@ -282,12 +275,12 @@ void main()
                     }
                     else
                     {
-                        uvec4 s_off = wf_surf_pack(w2, g2, vp_off);
+                        uvec4 s_off = wf_surf_pack(w_off, g_off, vp_off);
                         imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, s_off);
                         if (partner_half)
                             imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, s_off);
-                        if ((s_off.w & WF_SURF_FLAG_HAS_MAT) != 0u)
-                            imageStore(lt2_uint_out[WF_IMG_PT_MAT], partner, wf_pt_mat_pack(vp_off, w2, g2));
+                        if ((s_off.w & WF_SURF_FLAG_HAS_MAT) != 0u && w_off.w != 0u)
+                            imageStore(lt2_uint_out[WF_IMG_PT_MAT], partner, wf_pt_mat_pack(vp_off, w_off, g_off));
                     }
                 }
             }
@@ -485,7 +478,7 @@ void main()
                     guide_w = 0u;
                 }
             }
-            else if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
+            else if (!wf_primary_vertex_from_words(pixel, words, guide, !use_grid, v))
             {
                 saw_sky = true;
                 imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
@@ -572,11 +565,26 @@ void main()
         uvec4 prev_surf = uvec4(0u);
         uvec2 prev_res = uvec2(WF_DI_PACK_NONE, 0u);
 
-        if ((own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0 &&
-            previous_pixel(pixel, v.p, v.owner, guide_w, prev))
+        bool cam_still_p2 = v.owner == 0u &&
+            all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
+            all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
+            all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
+            all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
+        bool got_prev_p2 = false;
+        if ((own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0)
+        {
+            if (cam_still_p2)
+            {
+                prev = pixel;
+                got_prev_p2 = true;
+            }
+            else
+                got_prev_p2 = previous_pixel(pixel, v.p, v.owner, guide_w, prev);
+        }
+        if (got_prev_p2)
         {
             float depth = uintBitsToFloat(surf0.y);
-            float expected = lt2_first_person(v.owner) ? depth : length(v.p - pass.previous[0].xyz);
+            float expected = (cam_still_p2 || lt2_first_person(v.owner)) ? depth : length(v.p - pass.previous[0].xyz);
             bool surf_ok = false;
             if (checker)
             {

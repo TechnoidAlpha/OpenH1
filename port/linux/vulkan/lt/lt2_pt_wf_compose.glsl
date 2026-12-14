@@ -216,7 +216,8 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
         {
             float far = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(1, last), 0).y;
             vec3 sky_air = air_on ? wf_compose_sky_air(pixel, false) : vec3(0.0);
-            vec3 clear_lin = max(fog_colour(fog.planar.z) * wf_compose_fog_ratio(pixel, far) + sky_air, vec3(0.0));
+            vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
+            vec3 clear_lin = max(atm_col * wf_compose_fog_ratio(pixel, far) + sky_air, vec3(0.0));
             clear_lin = pt_shoulder(clear_lin, rr_target);
             vec3 out_rgb = pow(max(clear_lin, vec3(0.0)), vec3(1.0 / 2.2));
             if (!rr_target)
@@ -290,7 +291,9 @@ void wf_compose_opaque_at(ivec2 pixel, uvec4 words, vec3 point_in, bool have_poi
                 float transmittance = (1.0 - cov.x) * (1.0 - cov.y);
                 float dom = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 3, last), 0).w;
                 vec2 shares = fog_shares(cov, fog_eye_share(fog, eye, dom));
-                vec3 scattered = (fog_colour(fog.planar.z) * shares.x + fog_colour(fog.planar.w) * shares.y) *
+                vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
+                vec3 pln_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 6, last), 0).rgb;
+                vec3 scattered = (atm_col * shares.x + pln_col * shares.y) *
                     wf_compose_fog_ratio(pixel, z);
                 seen = transmittance * seen + max(scattered + air, vec3(0.0));
             }

@@ -509,7 +509,9 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		volume.sun_now = volume_pixels(frame, &own);
 		return 0;
 	}
-	volume.grid = xgpu_vulkan_lt2_image(volume.grid, XGPU_VULKAN_FORMAT_RGBA32F, 4 * XGPU_LT_GRID_WIDTH,
+	/* Wave 61B: RGBA16F halves volume.grid VRAM & write bandwidth (59 MB -> 29.5 MB/frame);
+	 * linearized fog colours live in row-last texels 7..9 so no RGB8 uint overflows FP16. */
+	volume.grid = xgpu_vulkan_lt2_image(volume.grid, XGPU_VULKAN_FORMAT_RGBA16F, 4 * XGPU_LT_GRID_WIDTH,
 		XGPU_LT_GRID_ROWS);
 	volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
 		XGPU_LT_GRID_HEIGHT);
@@ -568,16 +570,35 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void)
 	return volume.sun_now ? volume.sun : NULL;
 }
 
+static uint16_t volume_float_to_f16(float value)
+{
+	uint32_t bits, sign, exp, mant;
+
+	memcpy(&bits, &value, sizeof(bits));
+	sign = (bits >> 16) & 0x8000u;
+	exp = (bits >> 23) & 0xFFu;
+	mant = bits & 0x7FFFFFu;
+	if (exp == 0u)
+		return (uint16_t)sign;
+	if (exp == 0xFFu)
+		return (uint16_t)(sign | 0x7C00u | (mant ? 1u : 0u));
+	if (exp > 142u)
+		return (uint16_t)(sign | 0x7BFFu);
+	if (exp < 113u)
+		return (uint16_t)sign;
+	return (uint16_t)(sign | ((exp - 112u) << 10) | ((mant + 0x1000u) >> 13));
+}
+
 void xgpu_vulkan_lt2_volume_set_corners(const int32_t corners[4])
 {
-	float data[4];
+	uint16_t data[4];
 
 	if (!corners || !volume.grid || !xgpu_vulkan_lt_grid_bound(volume.grid))
 		return;
-	data[0] = (float)corners[0];
-	data[1] = (float)corners[1];
-	data[2] = (float)corners[2];
-	data[3] = (float)corners[3];
+	data[0] = volume_float_to_f16((float)corners[0]);
+	data[1] = volume_float_to_f16((float)corners[1]);
+	data[2] = volume_float_to_f16((float)corners[2]);
+	data[3] = volume_float_to_f16((float)corners[3]);
 	xgpu_vulkan_image_upload(volume.grid, 0, 0, 0, XGPU_LT_GRID_ROWS - 1, 0, 1, 1, 1, data, sizeof(data),
 		sizeof(data));
 }

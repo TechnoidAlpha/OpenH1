@@ -4319,7 +4319,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		{
 			const char *v = getenv("HALO_PT_FUSED_DECOUPLED");
 
-			env_fused_dec = (!v || !*v || strcmp(v, "0") != 0) ? 1 : 0;
+			/* Wave 59: Fused zero-RT DI + LDS spatial reuse wins -0.55 ms on AMD RDNA
+			 * (256 VGPRs/lane, 0 spill); NVIDIA Ada prefers split di_unified + di_shade
+			 * to fit its 128 KB L1 I-cache with 0 local-memory spill. */
+			env_fused_dec = (!v || !*v) ? (xgpu_vulkan_prefer_wave32() ? 1 : 0) : (strcmp(v, "0") != 0 ? 1 : 0);
 		}
 		use_fused_resolve = pt.fused_resolve_on && pt.unified_di_on && stripe_h >= rect_h &&
 			(!rr || (fuse_rr_guides && fuse_compose_ready));

@@ -273,15 +273,21 @@ void main()
         return;
     if (column.y == LT2_VOLUME_H)
     {
-        // (the last row: its texel column.x of each quarter)
+        // (the last row: its texel column.x of each quarter; linearized fog colours in texels
+        // LT2_VOLUME_FOG_TEXEL + 5..7 so volume.grid fits cleanly in RGBA16F without overflowing
+        // packed RGB8 ints in planar.zw / screen.w)
         int row = LT2_VOLUME_ROWS - 1;
         for (int q = 0; q < 4; q++)
         {
             int x = q * LT2_VOLUME_W + column.x;
             vec4 value = x == 0 ? vec4(own.corners) : x == 1 ? vec4(near, far, 0.0, 0.0) :
                 x == LT2_VOLUME_FOG_TEXEL ? own.plane : x == LT2_VOLUME_FOG_TEXEL + 1 ? own.atmospheric :
-                x == LT2_VOLUME_FOG_TEXEL + 2 ? own.planar : x == LT2_VOLUME_FOG_TEXEL + 3 ? vec4(open, own.mode.y) :
-                x == LT2_VOLUME_FOG_TEXEL + 4 ? own.screen : vec4(0.0);
+                x == LT2_VOLUME_FOG_TEXEL + 2 ? vec4(own.planar.xy, 0.0, 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL + 3 ? vec4(open, own.mode.y) :
+                x == LT2_VOLUME_FOG_TEXEL + 4 ? vec4(own.screen.xyz, 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL + 5 ? vec4(fog_colour(own.planar.z), 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL + 6 ? vec4(fog_colour(own.planar.w), 0.0) :
+                x == LT2_VOLUME_FOG_TEXEL + 7 ? vec4(fog_colour(own.screen.w), 0.0) : vec4(0.0);
             imageStore(lt2_float_out[LT2_VOLUME_GRID], ivec2(x, row), value);
         }
         return;

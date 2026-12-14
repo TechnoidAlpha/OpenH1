@@ -668,12 +668,10 @@ bool wf_is_foliage_material(uint material)
     return table.words[at + 1u] == 4u && (table.words[at + 2u] & 3u) == 3u;
 }
 
-// Decode primary camera surface vertex and raw G-buffer words.
-// Skips the 16-byte/px LT2_IMAGE_VIS fetch when need_vis is false and guide.z already carries the material key.
-bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 words, out uvec4 guide)
+// Decode primary camera surface vertex from already-fetched INPUTS + GUIDES words
+// (zero duplicate G-buffer texture fetches on glossy/curated/model pixels).
+bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool need_vis, out PtVertex v)
 {
-    words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-    guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
     bool present = (words.y & LT2_INPUT_PRESENT) != 0u &&
         all(greaterThanEqual(pixel, pass.corners.xy)) &&
         all(lessThan(pixel, pass.corners.zw));
@@ -831,6 +829,80 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     return true;
+}
+
+bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 words, out uvec4 guide)
+{
+    words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
+    return wf_primary_vertex_from_words(pixel, words, guide, need_vis, v);
+}
+
+// Wave 58B: Fast-pack DI_SURF for ANY authored world BSP partner pixel (matte, glossy, or
+// curated materials.toml!) with ZERO lt2_pixel_ray(), ZERO normalize(), ZERO WF_IMG_PT_MAT
+// write (no pass ever reads PT_MAT for off-parity world BSP pixels), and skips SPECULAR_ALBEDO
+// whenever matte or curated reflectance/tint already determines glossiness.
+uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, uint mat_off)
+{
+    uint mat_base = mat_off * LT2_MATERIALS_WORDS;
+    uint mat_set = mat_off < LT2_MATERIALS_MOST ? lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base] : 0u;
+    float r_raw = float((g_off.z >> 16u) & 255u) * (1.0 / 255.0);
+    float rough = r_raw;
+    vec3 f0 = vec3(0.0), f90 = vec3(0.0);
+    if (mat_set == 0u)
+    {
+        if ((g_off.z & 0xFF000000u) != 0u)
+        {
+            f0 = clamp(lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, partner).rgb, 0.0, 1.0);
+            if ((g_off.y & (1u << 31u)) != 0u)
+            {
+                vec3 gamma = vec3(uvec3(g_off.y, g_off.y >> 10u, g_off.y >> 20u) & 1023u) * (1.0 / 1023.0);
+                f90 = gamma * gamma;
+            }
+        }
+    }
+    else
+    {
+        float reflectance = (mat_set & (1u << LT2_MATERIAL_REFLECTANCE)) != 0u
+            ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_REFLECTANCE])
+            : -1.0;
+        vec3 spec_rgb = (g_off.z & 0xFF000000u) == 0u
+            ? vec3(0.0) : lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, partner).rgb;
+        vec3 gamma = vec3(uvec3(g_off.y, g_off.y >> 10u, g_off.y >> 20u) & 1023u) * (1.0 / 1023.0);
+        vec3 env_mask = gamma * gamma;
+        vec3 grazing = (g_off.y & (1u << 31u)) != 0u ? env_mask : vec3(0.0);
+        lt2_pt_reflectance(reflectance, spec_rgb, grazing, env_mask, -1.0, f0, f90);
+        float curated_r = (mat_set & (1u << LT2_MATERIAL_ROUGHNESS)) != 0u
+            ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_ROUGHNESS])
+            : -1.0;
+        rough = clamp(curated_r >= 0.0 ? curated_r : r_raw, 0.0, 1.0);
+        if ((mat_set & LT2_MATERIAL_SPECULAR_TINT_BIT) != 0u)
+        {
+            vec3 curated_tint = vec3(float((mat_set >> 10u) & 127u), float((mat_set >> 17u) & 127u),
+                float((mat_set >> 24u) & 127u)) * (1.0 / 127.0);
+            float m_f0 = max(max(f0.r, max(f0.g, f0.b)), max(reflectance, 0.90));
+            f0 = clamp(curated_tint * m_f0, vec3(0.0), vec3(1.0));
+            f90 = mix(vec3(1.0), curated_tint, 0.30);
+        }
+    }
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && rough >= 0.08 && rough < 0.72 &&
+        (w_off.y & 0x80000000u) != 0u)
+    {
+        float add_a2 = float((w_off.y >> 16u) & 255u) * (0.36 / 255.0);
+        if (add_a2 > 0.0005)
+            rough = sqrt(clamp(rough * rough + min(add_a2, 0.36), 0.0, 1.0));
+    }
+    bool glossy_s = any(greaterThan(max(f0, f90), vec3(0.0)));
+    bool mirror_s = glossy_s && all(equal(min(f0, f90), vec3(1.0)));
+    bool rough_fold = glossy_s && !mirror_s && ((own.seed.w & WF_FLAG_ROUGH_SPEC_FOLD) != 0u) &&
+        ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) && rough >= 0.65 && max(f0.r, max(f0.g, f0.b)) < 0.25;
+    bool spec_el = glossy_s && !mirror_s && !rough_fold && rough >= 0.045;
+    uint mat_tag = ((g_off.z ^ (g_off.z >> 7u)) & 0x1Fu) |
+        (glossy_s ? 0x20u : 0u) | (spec_el ? 0x40u : 0u);
+    uint rough8 = uint(clamp(round(rough * 255.0), 0.0, 255.0));
+    uint two_sided = (w_off.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
+    uint b16 = packSnorm4x8(vec4(unpackSnorm2x16(g_off.x), 0.0, 0.0)) & 0xFFFFu;
+    return uvec4(w_off.x, w_off.z, 0u, mat_tag | (rough8 << 7u) | two_sided | (b16 << 16u));
 }
 
 bool wf_primary_vertex(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide)

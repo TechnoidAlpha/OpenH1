@@ -218,7 +218,9 @@ vec3 fogged_linear(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
         // slice, bands across c10's swamp)
         float transmittance = fog_transmittance(fog, eye, p, z);
         vec2 shares = fog_shares(fog_coverage(fog, eye, p, z), fog_eye_share_given(fog, eye));
-        vec3 scattered = (fog_colour(fog.planar.z) * shares.x + fog_colour(fog.planar.w) * shares.y) *
+        vec3 atm_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 5, last), 0).rgb;
+        vec3 pln_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 6, last), 0).rgb;
+        vec3 scattered = (atm_col * shares.x + pln_col * shares.y) *
             fog_light_ratio(z);
         // (lt2, sizes.y 1: lane V's first sun along the lighting texels' own rays about the pixel where the grid's
         // cells do not agree on it, the difference from their blend, and the beams: lt/lt2_volume_sun.comp,
@@ -268,7 +270,8 @@ vec4 fog_undrawn(ivec2 pixel, vec3 sky_air, bool pt_mode, bool rr_target, float 
         clear_applied = true;
         // Apply signed volume_sun correction + sky beams in linear space before gamma so open
         // canyon sky behind cliffs cancels coarse 24px froxel stairsteps cleanly.
-        vec3 clear_lin = max(fog_colour(fog.planar.z) * fog_light_ratio(far) + sky_air, vec3(0.0));
+        vec3 atm_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 5, last), 0).rgb;
+        vec3 clear_lin = max(atm_col * fog_light_ratio(far) + sky_air, vec3(0.0));
         if (pt_mode)
             clear_lin = pt_shoulder(clear_lin * exposure, rr_target);
         over = vec4(pow(max(clear_lin, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
