@@ -1058,7 +1058,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		!strcmp(base_name, "lt2_pt_wf_di_shade_unified.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_fused.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
-		!strcmp(base_name, "lt2_pt_wf_half_resolve.comp") ||
+		!strcmp(base_name, "lt2_pt_wf_half_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace_posfetch.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_shade_bsp.comp") ||
@@ -3267,6 +3267,7 @@ void xgpu_vulkan_lt2_prepare(void)
 				{
 					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_resolve_rr.comp");
 					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_half_resolve.comp");
+					xgpu_vulkan_lt2_kernel_prepare("lt2_pt_wf_half_vis.comp");
 				}
 			}
 			if (pt.sharc_on)
@@ -4669,10 +4670,16 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				((rect_h + 1u) / 2u + 7u) / 8u,
 				1u
 			};
+			int writes_half_vis[1] = { LT2_IMAGE_OWN_MOVERS + 3 };
 
+			if (!lt2_fill(frame, slot_counts, 0, 16u, 0, NULL))
+				return 0;
 			reuse_wc = 0;
 			writes_reuse[reuse_wc++] = LT2_IMAGE_OWN_MOVERS + 3; /* WF_IMG_INDIRECT_HALF */
 			writes_reuse[reuse_wc++] = LT2_IMAGE_META;
+			writes_reuse[reuse_wc++] = LT2_WRITES_BUFFER(slot_counts);
+			writes_reuse[reuse_wc++] = LT2_WRITES_BUFFER(slot_rays);
+			writes_reuse[reuse_wc++] = LT2_WRITES_BUFFER(slot_hits);
 			if (use_restir_gi)
 				writes_reuse[reuse_wc++] = img_gi_res_pos_curr;
 			if (use_restir_spec)
@@ -4682,7 +4689,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			}
 			wf.wf[3] = pt.spec_max_m;
 			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_half_resolve.comp",
-				half_groups, &wf, sizeof(wf), writes_reuse, reuse_wc))
+				half_groups, &wf, sizeof(wf), writes_reuse, reuse_wc) ||
+				!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_half_vis.comp",
+					slot_counts, 0, &wf, sizeof(wf), writes_half_vis, 1))
 			{
 				pt.gi_valid = 0;
 				pt.spec_valid = 0;

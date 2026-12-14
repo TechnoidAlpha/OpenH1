@@ -6,6 +6,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define WF_HAVE_FP16 1
@@ -13,7 +14,6 @@
 #include "lt2_common.glsl"
 #include "lt2_material.glsl"
 #include "lt2_pt_reproject.glsl"
-#define WF_NEED_RAY_OPS
 #include "lt2_pt_wf_common.glsl"
 #include "lt2_pt_wf_budget.glsl"
 
@@ -961,66 +961,93 @@ void main()
         }
     }
 
-    // Unified single-call-site visibility validation for BOTH Glossy and GI
-    bool spec_vis_ok = true;
-    bool gi_vis_ok = true;
-    if (spec_need_vis || gi_need_vis)
-    {
-        wf_ray_mask = wf_path_mask(v.owner);
-        for (int vk = 0; vk < 2; ++vk)
-        {
-            bool do_vis = (vk == 0) ? spec_need_vis : gi_need_vis;
-            if (!do_vis)
-                continue;
-            vec3 rdir = (vk == 0) ? spec_ray_dir : gi_ray_dir;
-            float rtmax = (vk == 0) ? spec_t_max : gi_t_max;
-            bool ok = wf_visible_binary(vis_origin, rdir, rtmax);
-            if (vk == 0)
-                spec_vis_ok = ok;
-            else
-                gi_vis_ok = ok;
-        }
-    }
+    // Wave 48: Zero-rayQueryEXT optimistic output + subgroup-compacted indirect visibility queue
+    // (lt2_pt_wf_half_vis.comp patches only the ~5-10% of checked anchors that are occluded).
+    uint spec_fallback_sp = 0u;
     if (spec_has_pend)
     {
-        vec3 spec_rad = spec_vis_ok ? vec3(spec_rad_pend) : vec3(0.0);
+        vec3 spec_local = vec3(0.0);
 #if WF_DIRECTIONAL
-        spec_rad += wf_unpack_rgb9e5(spec_local_pend);
+        spec_local = wf_unpack_rgb9e5(spec_local_pend);
 #endif
-        if (playable && wf_luminance(spec_rad) > 12.0)
-            spec_rad = wf_gi_clamp_radiance(spec_rad, 12.0);
-        if (any(isnan(spec_rad)) || any(isinf(spec_rad)))
-            spec_rad = vec3(0.0);
-        spec_indirect_final = max(spec_rad, vec3(0.0));
+        vec3 spec_vis = vec3(spec_rad_pend) + spec_local;
+        if (playable && wf_luminance(spec_vis) > 12.0)
+            spec_vis = wf_gi_clamp_radiance(spec_vis, 12.0);
+        if (any(isnan(spec_vis)) || any(isinf(spec_vis)))
+            spec_vis = vec3(0.0);
+        spec_indirect_final = max(spec_vis, vec3(0.0));
         spec_ran = true;
-    }
 
-    if (!in_rect)
-        return;
+        vec3 spec_occ = spec_local;
+        if (playable && wf_luminance(spec_occ) > 12.0)
+            spec_occ = wf_gi_clamp_radiance(spec_occ, 12.0);
+        if (any(isnan(spec_occ)) || any(isinf(spec_occ)))
+            spec_occ = vec3(0.0);
+        spec_fallback_sp = wf_pack_rgb9e5(max(spec_occ, vec3(0.0)));
+    }
 
     uint gi_out = 0xFFFFFFFFu;
     uint sp_out = 0xFFFFFFFFu;
-    if (present && gi_eligible && gi_ran)
+    bool clear_fold = false;
+    if (in_rect)
     {
-        vec3 gi_irrad = gi_vis_ok ? vec3(gi_irrad_pend) : vec3(0.0);
-        if (any(isnan(gi_irrad)) || any(isinf(gi_irrad)))
-            gi_irrad = vec3(0.0);
-        gi_out = wf_pack_rgb9e5(max(gi_irrad, vec3(0.0)));
-        if (!spec_eligible && rough_fold)
+        if (present && gi_eligible && gi_ran)
         {
-            vec3 gi_raw = gi_vis_ok ? vec3(gi_raw_pend) : vec3(0.0);
-            vec3 fold_s = any(greaterThan(gi_raw, vec3(0.0)))
-                ? wf_spec_env_albedo(v.f0, v.f90, v.roughness, max(dot(v.n, v.v), 0.0)) * gi_raw
-                : vec3(0.0);
-            if (playable)
-                fold_s = wf_gi_clamp_radiance(fold_s, 5.0);
-            if (any(isnan(fold_s)) || any(isinf(fold_s)))
-                fold_s = vec3(0.0);
-            sp_out = wf_pack_rgb9e5(max(fold_s, vec3(0.0)));
+            vec3 gi_irrad = vec3(gi_irrad_pend);
+            if (any(isnan(gi_irrad)) || any(isinf(gi_irrad)))
+                gi_irrad = vec3(0.0);
+            gi_out = wf_pack_rgb9e5(max(gi_irrad, vec3(0.0)));
+            if (!spec_eligible && rough_fold)
+            {
+                vec3 gi_raw = vec3(gi_raw_pend);
+                vec3 fold_s = any(greaterThan(gi_raw, vec3(0.0)))
+                    ? wf_spec_env_albedo(v.f0, v.f90, v.roughness, max(dot(v.n, v.v), 0.0)) * gi_raw
+                    : vec3(0.0);
+                if (playable)
+                    fold_s = wf_gi_clamp_radiance(fold_s, 5.0);
+                if (any(isnan(fold_s)) || any(isinf(fold_s)))
+                    fold_s = vec3(0.0);
+                sp_out = wf_pack_rgb9e5(max(fold_s, vec3(0.0)));
+                clear_fold = true;
+            }
+        }
+        if (present && spec_eligible && spec_ran)
+            sp_out = wf_pack_rgb9e5(spec_indirect_final);
+
+        imageStore(lt2_uint_out[WF_IMG_INDIRECT_HALF], half_px, uvec4(gi_out, sp_out, 0u, 0u));
+    }
+
+    bool any_vis = in_rect && (spec_need_vis || gi_need_vis);
+    uvec4 vis_ballot = subgroupBallot(any_vis);
+    uint sg_cnt = subgroupBallotBitCount(vis_ballot);
+    uint sg_base = 0u;
+    if (subgroupElect() && sg_cnt > 0u)
+    {
+        sg_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], sg_cnt);
+        wf_indirect_update(0u, sg_base, min(sg_base + sg_cnt, own.wf.z));
+    }
+    sg_base = subgroupBroadcastFirst(sg_base);
+    if (any_vis)
+    {
+        uint slot = sg_base + subgroupBallotExclusiveBitCount(vis_ballot);
+        if (slot < own.wf.z)
+        {
+            uint base = slot * 8u;
+            uint meta = (uint(half_px.x) & 0x1FFFu) | ((uint(half_px.y) & 0x1FFFu) << 13u) |
+                (spec_need_vis ? (1u << 26u) : 0u) | (gi_need_vis ? (1u << 27u) : 0u) |
+                (clear_fold ? (1u << 28u) : 0u) | (first_person ? (1u << 29u) : 0u);
+            lt2_buffers[WF_BUF_RAYS].words[base + 0u] = floatBitsToUint(vis_origin.x);
+            lt2_buffers[WF_BUF_RAYS].words[base + 1u] = floatBitsToUint(vis_origin.y);
+            lt2_buffers[WF_BUF_RAYS].words[base + 2u] = floatBitsToUint(vis_origin.z);
+            lt2_buffers[WF_BUF_RAYS].words[base + 3u] = meta;
+            lt2_buffers[WF_BUF_RAYS].words[base + 4u] = spec_need_vis ? packSnorm2x16(wf_oct_encode(spec_ray_dir)) : 0u;
+            lt2_buffers[WF_BUF_RAYS].words[base + 5u] = spec_need_vis ? floatBitsToUint(spec_t_max) : 0u;
+            lt2_buffers[WF_BUF_RAYS].words[base + 6u] = gi_need_vis ? packSnorm2x16(wf_oct_encode(gi_ray_dir)) : 0u;
+            lt2_buffers[WF_BUF_RAYS].words[base + 7u] = gi_need_vis ? floatBitsToUint(gi_t_max) : 0u;
+            uint hbase = slot * 3u;
+            lt2_buffers[WF_BUF_HITS].words[hbase + 0u] = gi_out;
+            lt2_buffers[WF_BUF_HITS].words[hbase + 1u] = sp_out;
+            lt2_buffers[WF_BUF_HITS].words[hbase + 2u] = spec_fallback_sp;
         }
     }
-    if (present && spec_eligible && spec_ran)
-        sp_out = wf_pack_rgb9e5(spec_indirect_final);
-
-    imageStore(lt2_uint_out[WF_IMG_INDIRECT_HALF], half_px, uvec4(gi_out, sp_out, 0u, 0u));
 }

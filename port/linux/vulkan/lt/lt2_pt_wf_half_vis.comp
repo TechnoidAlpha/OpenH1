@@ -1,0 +1,80 @@
+// Wavefront PT Stage 4B (Wave 48): Compacted Indirect Visibility Validation for Half-Res ReSTIR.
+// Decouples rayQueryEXT out of lt2_pt_wf_half_resolve.comp so Stage 4A runs at 2-3x higher VGPR
+// occupancy (zero RT state on the 85-90% of half-res anchors that never trace a ray), while
+// Stage 4B executes 100%-warp-packed binary visibility rays and patches only occluded entries.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#endif
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#define WF_NEED_RAY_OPS
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uint total = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
+    uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationIndex;
+    if (task >= total)
+        return;
+
+    uint base = task * 8u;
+    vec3 origin = vec3(
+        uintBitsToFloat(lt2_buffers[WF_BUF_RAYS].words[base + 0u]),
+        uintBitsToFloat(lt2_buffers[WF_BUF_RAYS].words[base + 1u]),
+        uintBitsToFloat(lt2_buffers[WF_BUF_RAYS].words[base + 2u]));
+    uint meta = lt2_buffers[WF_BUF_RAYS].words[base + 3u];
+    bool spec_need = (meta & (1u << 26u)) != 0u;
+    bool gi_need = (meta & (1u << 27u)) != 0u;
+    bool clear_fold = (meta & (1u << 28u)) != 0u;
+    bool first_person = (meta & (1u << 29u)) != 0u;
+
+    uint spec_dir_pk = spec_need ? lt2_buffers[WF_BUF_RAYS].words[base + 4u] : 0u;
+    float spec_tmax = spec_need ? uintBitsToFloat(lt2_buffers[WF_BUF_RAYS].words[base + 5u]) : 0.0;
+    uint gi_dir_pk = gi_need ? lt2_buffers[WF_BUF_RAYS].words[base + 6u] : 0u;
+    float gi_tmax = gi_need ? uintBitsToFloat(lt2_buffers[WF_BUF_RAYS].words[base + 7u]) : 0.0;
+
+    wf_ray_mask = wf_path_mask_fp(first_person);
+
+    bool spec_ok = true;
+    bool gi_ok = true;
+#ifdef LT_RQ_PROCEED_FIRST
+    [[dont_unroll]]
+#endif
+    for (int vk = 0; vk < 2; ++vk)
+    {
+        bool do_vis = (vk == 0) ? spec_need : gi_need;
+        if (!do_vis)
+            continue;
+        vec3 rdir = lt2_unfold(unpackSnorm2x16((vk == 0) ? spec_dir_pk : gi_dir_pk));
+        float rtmax = (vk == 0) ? spec_tmax : gi_tmax;
+        bool ok = wf_visible_binary(origin, rdir, rtmax);
+        if (vk == 0)
+            spec_ok = ok;
+        else
+            gi_ok = ok;
+    }
+
+    if (spec_ok && gi_ok)
+        return;
+
+    ivec2 half_px = ivec2(int(meta & 0x1FFFu), int((meta >> 13u) & 0x1FFFu));
+    uint hbase = task * 3u;
+    uint gi_out = lt2_buffers[WF_BUF_HITS].words[hbase + 0u];
+    uint sp_out = lt2_buffers[WF_BUF_HITS].words[hbase + 1u];
+    uint sp_fallback = lt2_buffers[WF_BUF_HITS].words[hbase + 2u];
+
+    if (!gi_ok)
+    {
+        gi_out = 0u;
+        if (clear_fold)
+            sp_out = 0u;
+    }
+    if (!spec_ok)
+        sp_out = sp_fallback;
+
+    imageStore(lt2_uint_out[WF_IMG_INDIRECT_HALF], half_px, uvec4(gi_out, sp_out, 0u, 0u));
+}
