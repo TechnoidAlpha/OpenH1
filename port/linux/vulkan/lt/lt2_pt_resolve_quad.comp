@@ -90,7 +90,7 @@ bool wg_any0(bool v)
 ivec2 pt_quad_offset(uint phase)
 {
     uint p = phase & 3u;
-    return ivec2(int(((p >> 1u) ^ p) & 1u), int(p & 1u));
+    return ivec2(int(((p >> 1u) ^ p) & 1u), int((p >> 1u) & 1u));
 }
 
 bool pt_quad_active(ivec2 q, ivec2 qoff)
@@ -109,7 +109,7 @@ uvec2 pt_eval_quad_anchor(ivec2 hp, ivec2 half_sz, uvec4 as)
     vec3 d = pt_unpack_rgb9e5(prim_raw.x);
     vec3 s = pt_unpack_rgb9e5(prim_raw.y);
     float a_rough = float((as.y >> 7u) & 0xFFu) * (1.0 / 255.0);
-    bool a_spec = ((as.y & 0x40u) != 0u) || as.w != 0u;
+    bool a_spec = ((as.y & 0x20u) != 0u) || as.w != 0u;
 
     uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[uint(hp.y) * uint(half_sz.x) + uint(hp.x)];
     uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
@@ -263,7 +263,7 @@ void main()
         if (world)
         {
             normal = lt2_unfold(unpackSnorm4x8(surf.y >> 16u).xy);
-            px_has_spec = (surf.y & 0x40u) != 0u;
+            px_has_spec = (surf.y & 0x20u) != 0u;
         }
         else
         {
@@ -496,7 +496,11 @@ void main()
                 ivec2 nh = base_h + aoff[idx];
                 if (nh.x < 0 || nh.y < 0 || nh.x > half_max.x || nh.y > half_max.y)
                     continue;
-                int hslot = (nh.y - h0.y + 1) * 7 + (nh.x - h0.x + 1);
+                ivec2 lxy = nh - h0 + 1;
+                int lmax = odd_rect ? 6 : 5;
+                if (lxy.x < 0 || lxy.y < 0 || lxy.x > lmax || lxy.y > lmax)
+                    continue;
+                int hslot = lxy.y * 7 + lxy.x;
                 uvec4 as = s_half_surf[hslot];
                 if (as.z == 0u || as.w != words.w)
                     continue;

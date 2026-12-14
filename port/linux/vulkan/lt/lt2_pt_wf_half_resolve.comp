@@ -203,8 +203,6 @@ void main()
         return;
     }
 
-    vec3 dcam_rr = pass.camera[0].xyz - pass.previous[0].xyz;
-    bool cam_still_rr = dot(dcam_rr, dcam_rr) < 1.0e-6;
     bool cached_prev_valid = false;
     ivec2 cached_prev_px = ivec2(0);
     ivec2 cached_prev_half = ivec2(0);
@@ -359,13 +357,13 @@ void main()
                                 svp.n = normalize(svp.n + svp.v * (0.02 - pnv));
                             svp.roughness = prev_rough;
                             s_has_prev = s_M0 > 0u || wf_spec_overlap(v, svp.n, svp.v, prev_rough);
-                            float pose_tol_s = cam_still_rr ? max(1.0e-4, 2.5e-5 * depth0 * depth0) : 1.0e-6;
-                            bool same_px_s = all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0));
-                            bool chk_same_s = checker && all(equal(cached_prev_half, half_px)) &&
-                                prev_surf.w == 0u && abs(prev_rough - v.roughness) <= 0.01;
+                            // Only skip the shift Jacobian when pixel and surface are identical (J == 1
+                            // unconditionally). Skipping J on a distance threshold across rotating
+                            // checker/quad offsets breaks closed-loop measure conservation (prod J != 1)
+                            // on grazing slopes and ratchets c_W exponentially to the luminance clamp.
                             same_pose_s = s_has_prev && !first_person && v.owner == 0u &&
-                                (same_px_s || chk_same_s) &&
-                                dot(v.p - svp.p, v.p - svp.p) < pose_tol_s &&
+                                all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0)) &&
+                                dot(v.p - svp.p, v.p - svp.p) < 1.0e-6 &&
                                 dot(v.v, svp.v) > 0.9995 && dot(v.n, svp.n) > 0.9995;
                         }
                     }
@@ -746,13 +744,11 @@ void main()
                             n_prev = wf_to_f16_nrm(pn);
                             face_prev = wf_to_f16_nrm(pf);
                             has_prev = true;
-                            float pose_tol_g = cam_still_rr ? max(1.0e-4, 2.5e-5 * depth0 * depth0) : 1.0e-6;
-                            bool same_px_g = all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0));
-                            bool chk_same_g = checker && all(equal(cached_prev_half, half_px)) &&
-                                prev_surf.w == 0u;
+                            // Exact same-pixel identity only (see Specular note above: skipping J on a
+                            // threshold across rotating quad offsets creates an asymmetric Jacobian pump).
                             same_pose_g = !first_person && v.owner == 0u &&
-                                (same_px_g || chk_same_g) &&
-                                dot(v.p - x_prev, v.p - x_prev) < pose_tol_g &&
+                                all(equal(cached_prev_px, pixel)) && all(equal(prev_surf, surf0)) &&
+                                dot(v.p - x_prev, v.p - x_prev) < 1.0e-6 &&
                                 dot(v.n, pn) > 0.998 && dot(v.face, pf) > 0.998;
                         }
                     }

@@ -352,11 +352,13 @@ int wf_checker_parity(int y, uint frame_idx)
     return (y ^ int(frame_idx)) & 1;
 }
 
-// Wave 65: 2x2 rotating-quad primary DI offset: (0,0) -> (1,1) -> (1,0) -> (0,1).
+// Wave 65: 2x2 Gray-code rotating-quad primary DI offset: (0,0) -> (1,0) -> (1,1) -> (0,1).
+// Every consecutive frame steps by exactly 1 pixel (Manhattan distance 1, zero diagonal jumps)
+// for tight temporal ReSTIR DI/GI/Spec conditioning across grazing surfaces.
 ivec2 wf_quad_offset(uint frame_idx)
 {
     uint p = frame_idx & 3u;
-    return ivec2(int(((p >> 1u) ^ p) & 1u), int(p & 1u));
+    return ivec2(int(((p >> 1u) ^ p) & 1u), int((p >> 1u) & 1u));
 }
 
 ivec2 wf_di_coord(ivec2 pixel)
