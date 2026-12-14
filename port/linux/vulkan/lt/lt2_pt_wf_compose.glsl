@@ -250,8 +250,8 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
     }
 }
 
-void wf_compose_opaque(ivec2 pixel, uvec4 words, vec3 diff_albedo, vec3 diffuse, vec3 specular,
-    bool air_on, bool rr_target)
+void wf_compose_opaque_at(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,
+    vec3 diff_albedo, vec3 diffuse, vec3 specular, bool air_on, bool rr_target)
 {
     vec3 em = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
     float em_peak = max(em.r, max(em.g, em.b));
@@ -272,20 +272,30 @@ void wf_compose_opaque(ivec2 pixel, uvec4 words, vec3 diff_albedo, vec3 diffuse,
             texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 2, last), 0));
         if (fog_present(fog))
         {
-            vec2 low = vec2(own.full_corners.xy), size = max(vec2(own.full_corners.zw) - low, vec2(1.0));
-            vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-            float t_fp = lt2_first_person(words.w) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
             vec3 eye = pass.camera[0].xyz;
-            vec3 p = eye + normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
-                screen, t_fp)) * uintBitsToFloat(words.z);
+            vec3 p = point_in;
+            if (!have_point)
+            {
+                vec2 low = vec2(own.full_corners.xy), size = max(vec2(own.full_corners.zw) - low, vec2(1.0));
+                vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+                float t_fp = lt2_first_person(words.w) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+                p = eye + normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+                    screen, t_fp)) * uintBitsToFloat(words.z);
+            }
             float z;
             camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
-            float transmittance = fog_transmittance(fog, eye, p, z);
-            float dom = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 3, last), 0).w;
-            vec2 shares = fog_shares(fog_coverage(fog, eye, p, z), fog_eye_share(fog, eye, dom));
-            vec3 scattered = (fog_colour(fog.planar.z) * shares.x + fog_colour(fog.planar.w) * shares.y) *
-                wf_compose_fog_ratio(pixel, z);
-            seen = transmittance * seen + max(scattered + air, vec3(0.0));
+            vec2 cov = fog_coverage(fog, eye, p, z);
+            if (cov.x > 1.0e-5 || cov.y > 1.0e-5)
+            {
+                float transmittance = (1.0 - cov.x) * (1.0 - cov.y);
+                float dom = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 3, last), 0).w;
+                vec2 shares = fog_shares(cov, fog_eye_share(fog, eye, dom));
+                vec3 scattered = (fog_colour(fog.planar.z) * shares.x + fog_colour(fog.planar.w) * shares.y) *
+                    wf_compose_fog_ratio(pixel, z);
+                seen = transmittance * seen + max(scattered + air, vec3(0.0));
+            }
+            else
+                seen = max(seen + air, vec3(0.0));
         }
         else
             seen = max(seen + air, vec3(0.0));
@@ -298,6 +308,12 @@ void wf_compose_opaque(ivec2 pixel, uvec4 words, vec3 diff_albedo, vec3 diffuse,
         out_rgb = wf_compose_dither(out_rgb, pixel);
     imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, 1.0));
     wf_compose_store_pre_transp(pixel, out_rgb, em_peak);
+}
+
+void wf_compose_opaque(ivec2 pixel, uvec4 words, vec3 diff_albedo, vec3 diffuse, vec3 specular,
+    bool air_on, bool rr_target)
+{
+    wf_compose_opaque_at(pixel, words, vec3(0.0), false, diff_albedo, diffuse, specular, air_on, rr_target);
 }
 
 #endif

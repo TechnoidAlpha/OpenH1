@@ -5773,6 +5773,7 @@ static VkFormat vulkan_format(uint8_t format)
 	case XGPU_VULKAN_FORMAT_R11G11B10F: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 	case XGPU_VULKAN_FORMAT_ASTC: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
 	case XGPU_VULKAN_FORMAT_R8_SNORM: return VK_FORMAT_R8_SNORM;
+	case XGPU_VULKAN_FORMAT_R8_UINT: return VK_FORMAT_R8_UINT;
 	case XGPU_VULKAN_FORMAT_RG32_UINT: return VK_FORMAT_R32G32_UINT;
 	case XGPU_VULKAN_FORMAT_RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
 	case XGPU_VULKAN_FORMAT_RG8_SNORM: return VK_FORMAT_R8G8_SNORM;
@@ -6318,7 +6319,8 @@ void xgpu_vulkan_image_upload(struct xgpu_vulkan_image *image, uint32_t level, u
 	const struct xgpu_vulkan_image_description *description = &image->description;
 	int blocks = format_blocks(description->format);
 	uint32_t texel = description->format == XGPU_VULKAN_FORMAT_COVERAGE ||
-		description->format == XGPU_VULKAN_FORMAT_R8_SNORM ? 1 :
+		description->format == XGPU_VULKAN_FORMAT_R8_SNORM ||
+		description->format == XGPU_VULKAN_FORMAT_R8_UINT ? 1 :
 		description->format == XGPU_VULKAN_FORMAT_RG8_SNORM || description->format == XGPU_VULKAN_FORMAT_R16F ? 2 :
 		description->format == XGPU_VULKAN_FORMAT_RGBA32_UINT || description->format == XGPU_VULKAN_FORMAT_RGBA32F ? 16 :
 		description->format == XGPU_VULKAN_FORMAT_RGBA16F || description->format == XGPU_VULKAN_FORMAT_RG32_UINT ||
@@ -7088,6 +7090,9 @@ uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image)
 		break;
 	case XGPU_VULKAN_FORMAT_R16F:
 		texel = 2;
+		break;
+	case XGPU_VULKAN_FORMAT_R8_UINT:
+		texel = 1;
 		break;
 	default:
 		return 0;

@@ -295,11 +295,15 @@ void main()
     }
 
     // ---------- Phase 1 & 2: Single Primary Decode + Initial & Temporal ReSTIR DI
+    // Scoped strictly before barrier() so PtVertex v (104 B = 26 regs) dies completely before
+    // LDS spatial exchange, eliminating register spills on Ada and lifting RDNA occupancy.
+    bool saw_sky = false;
+    uint count = wf_lamp_word(0u);
+    {
     PtVertex v;
     uvec4 surf0 = uvec4(0u);
     uint guide_w = 0u;
     bool present = false;
-    bool saw_sky = false;
     bool gi_defer_px = false;
     bool skipped_phase2 = false;
     uvec2 res0 = uvec2(WF_DI_PACK_NONE, 0u);
@@ -307,7 +311,6 @@ void main()
     uint tile_phase = ((swz_wg.x & 1u) + ((swz_wg.y & 1u) << 1u)) + own.seed.x;
     ivec2 half_px = (pixel - pass.rectangle.xy) >> 1;
     bool is_half_anchor = ((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0);
-    uint count = wf_lamp_word(0u);
     float total = wf_lamp_float(2u);
 
     if (in_stripe)
@@ -364,32 +367,12 @@ void main()
 
                 float depth_m = uintBitsToFloat(words.z);
                 float rough_m = float(r8) * (1.0 / 255.0);
-                v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, 0u) * depth_m;
-                v.v = normalize(pass.camera[0].xyz - v.p);
-                v.face = lt2_unfold(unpackSnorm2x16(words.x));
-                v.n = lt2_unfold(unpackSnorm2x16(guide.x));
-                if (dot(v.n, v.n) < 0.5 || dot(v.n, v.face) < 0.0) v.n = v.face;
-                float fv_m = dot(v.face, v.v);
-                if (fv_m < 0.0)
-                    v.face = (ts != 0u) ? -v.face : normalize(v.face + v.v * (0.02 - fv_m));
-                float nv_m = dot(v.n, v.v);
-                if (nv_m <= 0.0)
-                    v.n = normalize(v.n + v.v * (0.02 - nv_m));
-                if (dot(v.n, v.face) <= 0.0)
-                    v.n = v.face;
-                v.cone = vec2(0.0);
-                v.diffuse = vec3(1.0);
-                v.f0 = vec3(0.0);
-                v.f90 = vec3(0.0);
-                v.roughness = rough_m;
-                v.owner = 0u;
-                v.instance = 0xffffffffu;
-                v.triangle = LT2_BAKE_NO_TRIANGLE;
-                v.foliage = false;
-                guide_w = 0u;
                 present = true;
 
-                // Wave 56B: Fast matte static BSP fresh_skip (~75% of screen): skips ReGIR/BVH/MIS.
+                // Wave 56B: Fast matte static BSP fresh_skip (~75% of screen): skips ALL PtVertex
+                // reconstruction and ReGIR/BVH/MIS in Phase 1+2.
+                vec3 vp_m = vec3(0.0);
+                bool have_vp_m = false;
                 bool can_fast_skip = ((tile_phase & 3u) != 0u) &&
                     (own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) == (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY) &&
                     pass.size.w == 0 && count > 0u && total > 0.0 && (rough_m >= 0.20);
@@ -404,8 +387,10 @@ void main()
                     bool got_prev = cam_still_m;
                     if (!cam_still_m)
                     {
-                        exp_m = length(v.p - pass.previous[0].xyz);
-                        got_prev = previous_pixel(pixel, v.p, 0u, 0u, prev_m);
+                        vp_m = pass.camera[0].xyz + lt2_pixel_ray(pixel, 0u) * depth_m;
+                        have_vp_m = true;
+                        exp_m = length(vp_m - pass.previous[0].xyz);
+                        got_prev = previous_pixel(pixel, vp_m, 0u, 0u, prev_m);
                     }
                     if (got_prev)
                     {
@@ -467,11 +452,37 @@ void main()
                                         wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, wf_res_coord(gi_prev_px)).w, phase))
                                         gi_defer_px = true;
                                 }
-                                res0 = uvec2(pr.x, pr.y & ~WF_DI_PACK_GI_DEFER);
+                                res0 = uvec2(pr.x, (pr.y & ~WF_DI_PACK_GI_DEFER) | (gi_defer_px ? WF_DI_PACK_GI_DEFER : 0u));
                                 skipped_phase2 = true;
                             }
                         }
                     }
+                }
+                if (!skipped_phase2)
+                {
+                    v.p = have_vp_m ? vp_m : (pass.camera[0].xyz + lt2_pixel_ray(pixel, 0u) * depth_m);
+                    v.v = normalize(pass.camera[0].xyz - v.p);
+                    v.face = lt2_unfold(unpackSnorm2x16(words.x));
+                    v.n = lt2_unfold(unpackSnorm2x16(guide.x));
+                    if (dot(v.n, v.n) < 0.5 || dot(v.n, v.face) < 0.0) v.n = v.face;
+                    float fv_m = dot(v.face, v.v);
+                    if (fv_m < 0.0)
+                        v.face = (ts != 0u) ? -v.face : normalize(v.face + v.v * (0.02 - fv_m));
+                    float nv_m = dot(v.n, v.v);
+                    if (nv_m <= 0.0)
+                        v.n = normalize(v.n + v.v * (0.02 - nv_m));
+                    if (dot(v.n, v.face) <= 0.0)
+                        v.n = v.face;
+                    v.cone = vec2(0.0);
+                    v.diffuse = vec3(1.0);
+                    v.f0 = vec3(0.0);
+                    v.f90 = vec3(0.0);
+                    v.roughness = rough_m;
+                    v.owner = 0u;
+                    v.instance = 0xffffffffu;
+                    v.triangle = LT2_BAKE_NO_TRIANGLE;
+                    v.foliage = false;
+                    guide_w = 0u;
                 }
             }
             else if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
@@ -658,7 +669,8 @@ void main()
             bool will_spatial = (prev_M_hint < 4u) || (v.roughness < 0.30 && prev_M_hint < 8u);
             bool out_verified = prev_verified && !will_spatial;
             uint out_y = (prev_res.y & ~(WF_DI_PACK_VERIFIED | WF_DI_PACK_GI_DEFER))
-                | (out_verified ? WF_DI_PACK_VERIFIED : 0u);
+                | (out_verified ? WF_DI_PACK_VERIFIED : 0u)
+                | (gi_defer_px ? WF_DI_PACK_GI_DEFER : 0u);
             res0 = uvec2(prev_res.x, out_y);
         }
         else
@@ -922,16 +934,25 @@ void main()
                     W_curr = res_cap / chosen_target;
             }
             res0 = wf_di_pack_rg32(chosen_cls, chosen_payload, chosen_u_pack, W_curr, chosen_target,
-                M_curr, verified_clear, false);
+                M_curr, verified_clear, gi_defer_px);
         }
     }
 
     // ---------- 0-Cycle 8x8 LDS Spatial Exchange (ZERO VRAM DI_RES_TEMP round-trip!)
     s_di_surf[lid] = present ? surf0 : uvec4(0u);
     s_di_res[lid] = res0;
+    }
     barrier();
 
     // ---------- Phase 3 & 4: LDS Spatial Reuse + Decoupled DI Shading + Bounce RayGen
+    uvec4 surf0 = s_di_surf[lid];
+    uvec2 res0 = s_di_res[lid];
+    bool gi_defer_px = (res0.y & WF_DI_PACK_GI_DEFER) != 0u;
+    PtVertex v;
+    uvec4 w_unused, g_unused;
+    bool present = in_stripe && surf0.y != 0u &&
+        wf_primary_vertex_from_surf(pixel, surf0, v, w_unused, g_unused);
+
     uint ray_count = 0u;
     uint samples = 0u;
     uint ray_bucket = WF_RAY_BUCKETS - 1u;

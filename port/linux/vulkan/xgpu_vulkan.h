@@ -375,6 +375,8 @@ enum
 	XGPU_VULKAN_FORMAT_ASTC,
 	/* a signed byte (display.ambient_occlusion "world"'s distance field) */
 	XGPU_VULKAN_FORMAT_R8_SNORM,
+	/* 8-bit unsigned integer storage/sampled image (1 B/px history length) */
+	XGPU_VULKAN_FORMAT_R8_UINT,
 	/* (display.ambient_occlusion "world" found once a pixel: the tiles'
 	masks, two 32-bit unsigned integers; the occlusion and what the surfaces
 	upsample it by, four floats) */

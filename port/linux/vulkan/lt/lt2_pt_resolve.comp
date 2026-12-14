@@ -409,7 +409,7 @@ void main()
         if (!valid)
             return;
         if (SPEC_WF_SURF)
-            imageStore(lt2_float_out[PT_SURFACE_NOW], p, vec4(0.0));
+            imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(0u));
         else
             imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(0u, words.z, words.w, 0u));
         if (fuse_compose)
@@ -466,20 +466,37 @@ void main()
             px_has_spec = glossy_mat;
             int base_gloss = (broad > 0.0 && glossy_mat) ? 20 : (px_has_spec ? 8 : 0);
             int base_count = world ? 20 : max(base_gloss, 8);
-            if (own.seed.x != 0u && previous_pixel(p, point, words.w, motion_word, old))
+            bool cam_still_r = world &&
+                all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
+                all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
+                all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
+                all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
+            bool got_old = false;
+            if (own.seed.x != 0u)
             {
-                float prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).r;
-                if (prev_len_f >= 0.5)
+                if (cam_still_r)
+                {
+                    old = p;
+                    got_old = true;
+                }
+                else
+                    got_old = previous_pixel(p, point, words.w, motion_word, old);
+            }
+            if (got_old)
+            {
+                uint prev_len = lt2_fetch_uint(PT_SURFACE_BEFORE, old).x;
+                if (prev_len != 0u)
                 {
                     uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, old);
-                    float expected = length(point - pass.previous[0].xyz);
+                    float expected = cam_still_r ? depth : length(point - pass.previous[0].xyz);
                     if (prev_surf.y != 0u && prev_surf.z == words.w && (prev_surf.w & 0x7Fu) == mat_tag &&
                         abs(uintBitsToFloat(prev_surf.y) - expected) < max(0.003, 0.012 * expected) &&
-                        dot(face, lt2_unfold(unpackSnorm2x16(prev_surf.x))) > 0.94 &&
-                        dot(normal, lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy)) > 0.85)
+                        (prev_surf.x == words.x || dot(face, lt2_unfold(unpackSnorm2x16(prev_surf.x))) > 0.94) &&
+                        ((prev_surf.w >> 16u) == (surf.w >> 16u) ||
+                         dot(normal, lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy)) > 0.85))
                     {
                         have_hist = true;
-                        hist_frames = uint(round(prev_len_f));
+                        hist_frames = prev_len;
                     }
                 }
             }
@@ -494,7 +511,7 @@ void main()
             // identically 0.0 (exact specular history hold), so skip all specular neighbor taps.
             gloss_count = (!px_has_spec || off_conv)
                 ? 0 : (converged ? 4 : base_gloss);
-            px_need_border = !have_hist || hist_frames < 8u || !world;
+            px_need_border = !have_hist || hist_frames < (SPEC_WF_CHECKER ? 4u : 8u) || !world;
         }
     }
     else if (present)
@@ -533,9 +550,9 @@ void main()
             int base_count = world ? 20 : max(base_gloss, 8);
             if (own.seed.x != 0u && previous_pixel(p, point, words.w, motion_word, old))
             {
-                // Check 2-byte R16F length first; skip 16-byte WF_IMG_DI_SURF_PREV on empty history.
-                float prev_len_f = lt2_fetch(PT_SURFACE_BEFORE, old).r;
-                if (prev_len_f >= 0.5)
+                // Check 1-byte R8_UINT length first; skip 16-byte WF_IMG_DI_SURF_PREV on empty history.
+                uint prev_len = lt2_fetch_uint(PT_SURFACE_BEFORE, old).x;
+                if (prev_len != 0u)
                 {
                     uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, old);
                     float expected = weapon ? depth : length(point - pass.previous[0].xyz);
@@ -545,7 +562,7 @@ void main()
                         dot(normal, lt2_unfold(unpackSnorm4x8(prev_surf.w >> 16u).xy)) > 0.85)
                     {
                         have_hist = true;
-                        hist_frames = uint(round(prev_len_f));
+                        hist_frames = prev_len;
                     }
                 }
             }
@@ -966,7 +983,7 @@ void main()
         }
     }
     if (SPEC_WF_SURF)
-        imageStore(lt2_float_out[PT_SURFACE_NOW], p, vec4(float(length_frames), 0.0, 0.0, 0.0));
+        imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(length_frames, 0u, 0u, 0u));
     else
         imageStore(lt2_uint_out[PT_SURFACE_NOW], p, uvec4(guide.x, words.z, words.w, identity | (length_frames << 24u)));
     if (present || !fuse_compose)
@@ -992,7 +1009,7 @@ void main()
             if (albedo.a < 0.5)
                 wf_compose_sky(p, compose_clear, compose_air, false);
             else
-                wf_compose_opaque(p, words, albedo.rgb, diffuse.rgb, specular.rgb, compose_air, false);
+                wf_compose_opaque_at(p, words, point, true, albedo.rgb, diffuse.rgb, specular.rgb, compose_air, false);
         }
     }
 }

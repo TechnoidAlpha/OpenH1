@@ -987,7 +987,7 @@ static int lt2_uint(const struct xgpu_vulkan_image *image)
 	VkFormat format = xgpu_vulkan_image_format(image);
 
 	return format == VK_FORMAT_R32G32B32A32_UINT || format == VK_FORMAT_R32G32_UINT || format == VK_FORMAT_R32_UINT ||
-		format == VK_FORMAT_R16G16B16A16_UINT || format == VK_FORMAT_R8G8B8A8_UINT;
+		format == VK_FORMAT_R16G16B16A16_UINT || format == VK_FORMAT_R8G8B8A8_UINT || format == VK_FORMAT_R8_UINT;
 }
 
 /* ---------- kernels */
@@ -1080,6 +1080,7 @@ static void lt2_stage_wave32_setup(const char *base_name, VkPipelineShaderStageC
 		!strcmp(base_name, "lt2_pt_wf_di_fused.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_di_fused_decoupled.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_resolve_rr.comp") ||
+		!strcmp(base_name, "lt2_pt_resolve.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_resolve.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_half_vis.comp") ||
 		!strcmp(base_name, "lt2_pt_wf_trace.comp") ||
