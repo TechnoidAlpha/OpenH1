@@ -140,8 +140,9 @@ void main()
             vec3 eye = pass.camera[0].xyz, unit = ray / length_ray, p = eye + ray * z;
             float ray_z = length_ray * z;
 
-            // Surface clamp (only needed when moving or dynamic lights need world p).
-            if (!hist_ok || SPEC_HAS_DYNAMIC)
+            // Surface clamp only when history needs reprojection OR a dynamic light actually reaches
+            // this froxel's cell (saves ~7M scattered G-Buffer fetches/frame on carry-forward froxels).
+            if (!hist_ok || (SPEC_HAS_DYNAMIC && z < 42.0 && lt2_lights_at(p).y > 0u))
             {
                 float farthest = 0.0;
                 bool center_present = false, every = true, any_deeper = false;

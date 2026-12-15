@@ -421,51 +421,60 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	}
 
 	/* Pure PT runs at scale 1 (full render res); trace sun-in-fog / volumetric beams at
-	   half-res (> 720p), third-res (>= 900p / 1440p FSR, 569x320), or quarter-res (>= 4K, 960x540)
-	   and bilateral-upsample in read (lt2_pt_wf_compose.glsl / lt2_light_read.glsl).
+	   half-res (>= 540p), third-res (>= 900p / 1440p FSR, 569x320), or quarter-res (>= 4K, 960x540)
+	   so lower resolutions never dispatch MORE volumetric rays than 1440p/4K.
 	   HALO_LT2_VOLUME_SCALE=1|2|3|4 overrides for A/B comparison. */
-	if (frame->scale == 1)
 	{
-		if (volume.vol_scale >= 1 && volume.vol_scale <= 4)
-			vol_scale = volume.vol_scale;
-		else
+		struct xgpu_vulkan_capabilities vcaps;
+
+		xgpu_vulkan_capabilities(&vcaps);
+		if (frame->scale == 1)
 		{
-			uint64_t px_area = (uint64_t)frame->width * frame->height;
-			vol_scale = (px_area >= 3840u * 2160u) ? 4 :
-				(px_area >= 1600u * 900u) ? 3 :
-				(px_area > 1280u * 720u) ? 2 : 1;
+			if (volume.vol_scale >= 1 && volume.vol_scale <= 4)
+				vol_scale = volume.vol_scale;
+			else
+			{
+				uint64_t px_area = (uint64_t)frame->width * frame->height;
+				vol_scale = (px_area >= 3840u * 2160u) ? 4 :
+					(px_area >= 1600u * 900u) ? 3 :
+					(px_area >= 960u * 540u) ? 2 : 1;
+				if (!vcaps.pt_recommended && vol_scale < 3 && px_area >= 960u * 540u)
+					vol_scale = 3;
+			}
 		}
-	}
-	else
-		vol_scale = 1;
-	vol_w = (frame->width + (uint32_t)vol_scale - 1u) / (uint32_t)vol_scale;
-	vol_h = (frame->height + (uint32_t)vol_scale - 1u) / (uint32_t)vol_scale;
-	rx0 = frame->rectangle[0] / vol_scale;
-	ry0 = frame->rectangle[1] / vol_scale;
-	rx1 = (frame->rectangle[2] + vol_scale - 1) / vol_scale;
-	ry1 = (frame->rectangle[3] + vol_scale - 1) / vol_scale;
-	own->sun[3] = vol_scale;
+		else
+			vol_scale = 1;
+		vol_w = (frame->width + (uint32_t)vol_scale - 1u) / (uint32_t)vol_scale;
+		vol_h = (frame->height + (uint32_t)vol_scale - 1u) / (uint32_t)vol_scale;
+		rx0 = frame->rectangle[0] / vol_scale;
+		ry0 = frame->rectangle[1] / vol_scale;
+		rx1 = (frame->rectangle[2] + vol_scale - 1) / vol_scale;
+		ry1 = (frame->rectangle[3] + vol_scale - 1) / vol_scale;
+		own->sun[3] = vol_scale;
 
-	volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
-		XGPU_LT_GRID_HEIGHT);
-	volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, vol_w, vol_h);
-	if (!volume.edges || !volume.sun)
-		return 0;
-	xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
-	xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
-	groups[0] = (uint32_t)(rx1 - rx0 + 7) / 8;
-	groups[1] = (uint32_t)(ry1 - ry0 + 7) / 8;
-	groups[2] = 1;
-	{
-		uint32_t vol_spec = ((own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
-			!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent()) ? 1u : 0u) |
-			(beam_count_u32 > 0u ? 2u : 0u);
-		char key[40];
+		{
+			const char *sun_env = getenv("HALO_LT2_VOLUME_SUN");
+			int allow_sun_refine = (sun_env && *sun_env) ? (atoi(sun_env) != 0) : vcaps.pt_recommended;
+			uint32_t vol_spec = ((allow_sun_refine && own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
+				!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent()) ? 1u : 0u) |
+				(beam_count_u32 > 0u ? 2u : 0u);
+			char key[40];
 
-		if (!vol_spec)
-			return 0;
-		snprintf(key, sizeof(key), "lt2_volume_sun.comp@%x", vol_spec);
-		return xgpu_vulkan_lt2_dispatch(frame, key, groups, own, sizeof(*own), written, 1);
+			if (!vol_spec)
+				return 0;
+			volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
+				XGPU_LT_GRID_HEIGHT);
+			volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, vol_w, vol_h);
+			if (!volume.edges || !volume.sun)
+				return 0;
+			xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
+			xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
+			groups[0] = (uint32_t)(rx1 - rx0 + 7) / 8;
+			groups[1] = (uint32_t)(ry1 - ry0 + 7) / 8;
+			groups[2] = 1;
+			snprintf(key, sizeof(key), "lt2_volume_sun.comp@%x", vol_spec);
+			return xgpu_vulkan_lt2_dispatch(frame, key, groups, own, sizeof(*own), written, 1);
+		}
 	}
 }
 

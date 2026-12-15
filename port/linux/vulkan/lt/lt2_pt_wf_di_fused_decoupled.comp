@@ -163,6 +163,7 @@ void main()
             float static_di_est = 0.0;
             uint M_out = 0u;
             bool own_verified_clear = false;
+            bool empty_cell = false;
 
             if (count > 0u)
             {
@@ -170,13 +171,14 @@ void main()
                 M_out = M0;
                 di_hist_M = M0;
                 float W0 = wf_di_rg32_W(res0);
-                own_verified_clear = (res0.y & WF_DI_PACK_VERIFIED) != 0u;
 
                 uint cls0 = wf_di_rg32_cls(res0);
                 uint idx0 = wf_di_rg32_idx(res0);
                 uint u0_pack = wf_di_rg32_u16(res0);
                 float target0 = wf_di_rg32_target(res0);
                 bool valid0 = (cls0 == WF_DI_CLASS_STATIC) && M0 > 0u && W0 > 0.0;
+                empty_cell = !valid0 && ((res0.y & WF_DI_PACK_EMPTY_CELL) != 0u);
+                own_verified_clear = valid0 && ((res0.y & WF_DI_PACK_VERIFIED) != 0u);
                 if (!valid0)
                 {
                     W0 = 0.0;
@@ -189,7 +191,7 @@ void main()
                 chosen_src = valid0 ? 0 : -1;
                 W_final = valid0 ? W0 : 0.0;
 
-                if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial(M0, v.roughness) &&
+                if (!empty_cell && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && di_want_spatial(M0, v.roughness) &&
                     (!valid0 || target0 > 0.0))
                 {
                     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
@@ -232,7 +234,7 @@ void main()
             origin = wf_primary_origin(v.p, v.face, v.owner);
             di_emit_decoupled_vis(v, origin, pixel, di_px, swz_wg, count,
                 chosen_cls, chosen_idx, chosen_u_pack, chosen_src, W_final, static_di_est,
-                M_out, di_hist_M, own_verified_clear, SPEC_HAS_SUN, SPEC_PRIM_RAD, SPEC_HAS_CHANGING,
+                M_out, di_hist_M, own_verified_clear, empty_cell, SPEC_HAS_SUN, SPEC_PRIM_RAD, SPEC_HAS_CHANGING,
                 transient);
         }
 

@@ -1573,6 +1573,13 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 	if (lt2_lights.changing > 0)
 		own->air[1] |= 128u;
 	{
+		struct xgpu_vulkan_capabilities acaps;
+
+		xgpu_vulkan_capabilities(&acaps);
+		if (!acaps.pt_recommended)
+			own->air[1] |= 256u;
+	}
+	{
 		uint32_t stride = 1u;
 		int pure_pt = xgpu_vulkan_pt_on() != 0;
 		int have_sun = lt2_lights.suns > 0;

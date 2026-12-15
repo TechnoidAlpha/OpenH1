@@ -637,6 +637,17 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         di_prev_verified_compat(surf, prev_surf, v.p, v.face, v.n, v.roughness,
             expected, prev_p_est, prev_same_pose_px, quad_di);
 
+    bool prev_empty_cell = has_prev && wf_di_rg32_cls(prev_res) == WF_DI_CLASS_NONE &&
+        ((prev_res.y & WF_DI_PACK_EMPTY_CELL) != 0u);
+    if (prev_empty_cell && prev_ver_compat && !glossy_shifted &&
+        (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 && ver_cadence)
+    {
+        uint next_m = min(prev_M_hint + 1u, 16u);
+        res_out = uvec2(WF_DI_PACK_NONE,
+            ((next_m & 0x1Fu) << 25u) | WF_DI_PACK_EMPTY_CELL | (gi_defer ? WF_DI_PACK_GI_DEFER : 0u));
+        return true;
+    }
+
     // 8x8 tile-coherent 3-of-4 alternating fresh DI skip on converged verified static BSP (prev_M >= 12).
     bool fresh_skip = false;
     if (prev_ver_compat && !glossy_shifted && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
@@ -663,6 +674,8 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     uint chosen_u_pack = 0u;
     float chosen_target = 0.0;
     bool init_verified_clear = false;
+    bool empty_static_cell = false;
+    bool outdoor_sun_dom_out = false;
 
 #ifdef WF_PROBE
     int static_draws = 0;
@@ -692,8 +705,13 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         {
             vec2 u_jit = vec2(wf_random(h), wf_random(h));
             use_regir_cell = wf_regir_cell_lookup(v.p, v.face, u_jit, count, regir_base);
+            if (use_regir_cell && ((lt2_buffers[WF_BUF_REGIR].words[regir_base] & 0xFFFFu) == 0xFFFFu))
+            {
+                empty_static_cell = true;
+                draws = 0;
+            }
         }
-        if (use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        if (!empty_static_cell && use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
             // Gate outdoor_sun_dom STRICTLY on spec_has_sun so indoor BSPs whose map happens to
             // contain a sky-culled sun never drop to 1 draw.
@@ -709,6 +727,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                     uint root_meta_unused;
                     float root_imp = wf_bvh_importance(root_idx, v.p, v.face, true, root_meta_unused);
                     outdoor_sun_dom = root_imp < max(sun_floor, 0.02);
+                    outdoor_sun_dom_out = outdoor_sun_dom;
                 }
             }
             if (outdoor_sun_dom)
@@ -1021,6 +1040,8 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     WF_RECORD(pixel, 2u, vec4(chosen_cls, chosen_payload, M_curr, W_curr));
     res_out = wf_di_pack_rg32(chosen_cls, chosen_payload, chosen_u_pack, W_curr, chosen_target,
         M_curr, verified_clear, gi_defer);
+    if (chosen_cls == WF_DI_CLASS_NONE && (empty_static_cell || outdoor_sun_dom_out))
+        res_out.y |= WF_DI_PACK_EMPTY_CELL;
     return true;
 }
 
@@ -1341,7 +1362,7 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
 void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uvec2 swz_wg,
     uint count, uint chosen_cls, uint chosen_idx, uint chosen_u_pack, int chosen_src,
     float W_final, float static_di_est, uint M_out, uint di_hist_M, bool own_verified_clear,
-    bool spec_has_sun, bool spec_prim_rad, bool spec_has_changing, out bool transient)
+    bool empty_cell, bool spec_has_sun, bool spec_prim_rad, bool spec_has_changing, out bool transient)
 {
     transient = false;
     vec3 diffuse = vec3(0.0), specular = vec3(0.0);
@@ -1524,7 +1545,14 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
     }
     else
     {
-        imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
+        if (empty_cell)
+        {
+            uint m_keep = clamp(max(M_out, 1u), 1u, 16u);
+            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px,
+                uvec4(WF_DI_PACK_NONE, ((m_keep & 0x1Fu) << 25u) | WF_DI_PACK_EMPTY_CELL, 0u, 0u));
+        }
+        else
+            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
     }
 
     // 2. Direct sun shadow rays

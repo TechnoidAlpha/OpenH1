@@ -7443,7 +7443,9 @@ static void rt_skinned_geometry(const struct rt_mesh *mesh, const struct rt_skin
 	memset(info, 0, sizeof(*info));
 	info->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 	info->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-	info->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+	/* Animated skinned character BLASes are small (~500-2500 tris) and refit frequently;
+	 * PREFER_FAST_BUILD avoids heavy static-world SAH cost on every update/rebuild. */
+	info->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
 		VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | rt_blas_data_access_flag();
 	info->mode = update ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR :
 		VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
@@ -7526,8 +7528,13 @@ static void rt_skin(VkCommandBuffer commands)
 	uint32_t *words, *interp_words = NULL;
 	uint32_t parity = rt.outs_parity, prev_parity = parity ^ 1u;
 	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
+	struct xgpu_vulkan_capabilities skin_caps;
+	uint32_t rebuild_budget;
 	VkMemoryBarrier barrier;
 	int timed = 0, interp_ready = 0;
+
+	xgpu_vulkan_capabilities(&skin_caps);
+	rebuild_budget = skin_caps.pt_recommended ? RT_SKIN_REBUILD_BUDGET : 1u;
 
 	rt_skin_time_read();
 	if ((!rt.skin_due && !(rt.outs_sync_serial && rt.outs_sync_serial < serial)) || !rt_skin_pipeline_make())
@@ -7657,7 +7664,7 @@ static void rt_skin(VkCommandBuffer commands)
 		{
 			/* (budget sleeping-BLAS full rebuilds per frame; any remaining
 			stay queued via needs_rebuild for the next frame's check) */
-			if (rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
+			if (rt.skin_rebuild_count >= rebuild_budget)
 				goto check_sync_copy;
 			full_rebuild = 1;
 		}
@@ -7666,26 +7673,50 @@ static void rt_skin(VkCommandBuffer commands)
 			rt.skin_due = 1;
 			goto check_sync_copy;
 		}
-		/* Frustum-visible skinned objects always run at cadence = 1 (every frame);
-		distance-adaptive cadence 2/4 applies ONLY to off-screen shadow/GI casters. */
-		if (!object->in_frustum && rt.eye_valid && !object->first_person && object->frame_count > 0u)
+		/* Distance-adaptive skinning & BLAS refit cadence:
+		 * - First-person weapon & close visible actors always run at cadence = 1.
+		 * - Off-screen casters use tighter cadence 2/4.
+		 * - Distant visible actors (small screen footprint, Halo sim ticks at 30 Hz) step down
+		 *   cleanly to cadence 2/4 instead of refitting tiny BLASes at 60-120 Hz. */
+		if (rt.eye_valid && !object->first_person && object->frame_count > 0u)
 		{
 			float dx = object->root_transform[0][3] - rt.eye[0];
 			float dy = object->root_transform[1][3] - rt.eye[1];
 			float dz = object->root_transform[2][3] - rt.eye[2];
 			float d2 = dx * dx + dy * dy + dz * dz;
 
-			if (d2 >= 28.0f * 28.0f)
+			if (!object->in_frustum)
 			{
-				rot_eps = 1.0e-2f;
-				pos_eps = 8.0e-3f;
-				cadence = 4u;
+				float d4 = skin_caps.pt_recommended ? 28.0f : 18.0f;
+				float d2_lim = skin_caps.pt_recommended ? 12.0f : 8.0f;
+
+				if (d2 >= d4 * d4)
+				{
+					rot_eps = 1.0e-2f;
+					pos_eps = 8.0e-3f;
+					cadence = 4u;
+				}
+				else if (d2 >= d2_lim * d2_lim)
+				{
+					rot_eps = 4.0e-3f;
+					pos_eps = 3.0e-3f;
+					cadence = 2u;
+				}
 			}
-			else if (d2 >= 12.0f * 12.0f)
+			else if (object->built)
 			{
-				rot_eps = 4.0e-3f;
-				pos_eps = 3.0e-3f;
-				cadence = 2u;
+				if (!skin_caps.pt_recommended && d2 >= 28.0f * 28.0f)
+				{
+					rot_eps = 6.0e-3f;
+					pos_eps = 5.0e-3f;
+					cadence = 4u;
+				}
+				else if (d2 >= (skin_caps.pt_recommended ? 36.0f * 36.0f : 14.0f * 14.0f))
+				{
+					rot_eps = 3.0e-3f;
+					pos_eps = 2.0e-3f;
+					cadence = 2u;
+				}
 			}
 		}
 		posed++;
@@ -7701,7 +7732,7 @@ static void rt_skin(VkCommandBuffer commands)
 			if (kf_same)
 			{
 				object->due = 0;
-				if (!object->needs_rebuild || rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
+				if (!object->needs_rebuild || rt.skin_rebuild_count >= rebuild_budget)
 					goto check_sync_copy;
 				full_rebuild = 1;
 			}
@@ -7738,7 +7769,7 @@ static void rt_skin(VkCommandBuffer commands)
 				rt_skinning_same(object->last, transforms, object->frame_count, rot_eps, pos_eps))
 			{
 				object->due = 0;
-				if (!object->needs_rebuild || rt.skin_rebuild_count >= RT_SKIN_REBUILD_BUDGET)
+				if (!object->needs_rebuild || rt.skin_rebuild_count >= rebuild_budget)
 					goto check_sync_copy;
 				full_rebuild = 1;
 			}

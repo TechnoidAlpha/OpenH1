@@ -94,6 +94,9 @@ vec3 wf_di_resolve(vec3 lobe, float target, float total, vec3 transmission)
 //        [31]     GI_DEFER
 #define WF_DI_PACK_NONE       0xFFFFu
 #define WF_DI_PACK_VERIFIED   0x40000000u
+// When cls == WF_DI_CLASS_NONE (rx == WF_DI_PACK_NONE), bit 30 is unused by VERIFIED and
+// marks a confirmed empty static-lamp cell (e.g. open sunlit outdoor terrain or PVS-empty ReGIR cell).
+#define WF_DI_PACK_EMPTY_CELL 0x40000000u
 #define WF_DI_PACK_GI_DEFER   0x80000000u
 
 /* wf_pack_e6m10 / wf_unpack_e6m10 live in lt2_pt_wf_common.glsl (shared with ReGIR) */
