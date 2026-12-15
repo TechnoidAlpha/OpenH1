@@ -1245,6 +1245,14 @@ void halo_world_rt_blasts(struct world_rt_blast const *blasts, unsigned int coun
 		xgpu_backend_world_rt_blasts(blasts, count);
 }
 
+void halo_world_rt_cluster_pvs(void const *data, unsigned long size);
+
+void halo_world_rt_cluster_pvs(void const *data, unsigned long size)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_cluster_pvs(data, size);
+}
+
 void halo_world_ao_mesh_release(unsigned long id)
 {
 	if (xgpu_backend_capabilities.ray_queries)

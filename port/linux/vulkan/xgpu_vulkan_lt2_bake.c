@@ -6303,11 +6303,11 @@ void xgpu_vulkan_lt2_bake_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_glow_measure.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_object_glow.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_glow_draw.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_lamp_covers.comp");
 	if (xgpu_vulkan_pt_sources_only() && xgpu_vulkan_pt_wavefront())
 		return;
 	xgpu_vulkan_lt2_kernel_prepare("lt2_still.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_alpha.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_lamp_covers.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_power.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_bake_clear.comp");

@@ -38,4 +38,7 @@ void xgpu_vulkan_exposure_surfaces(struct xgpu_vulkan_image *inputs);
 its frame asks for, at once, not adapted toward it */
 void xgpu_vulkan_exposure_cut(void);
 
+/* prepare the auto-exposure compute pipelines and buffers upfront */
+void xgpu_vulkan_exposure_prepare(void);
+
 #endif

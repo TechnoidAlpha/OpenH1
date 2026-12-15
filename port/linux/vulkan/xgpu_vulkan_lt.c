@@ -688,7 +688,8 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	struct xgpu_vulkan_pipeline_description *pipe = &lt.compose;
 	int use_pt_compose = xgpu_vulkan_pt_on() && lt.fog_screen.layers == 0.0f;
 
-	if (!lt_shaders() || !light || !into || !inputs || !fog || !decals || !xgpu_vulkan_stream_material_targets(materials))
+	if (!lt_shaders() || !light || !into || !inputs || !fog || (decals_alone && !decals) ||
+		!xgpu_vulkan_stream_material_targets(materials))
 		return 0;
 	if (use_pt_compose)
 	{
@@ -717,6 +718,9 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	/* (the lights' highlight in the light's left half's alpha, at the
 	specular pass's albedo, lt/compose.frag) */
 	params.sizes[1] = 1;
+	/* (non-zero when decals were drawn pre-PT and must be folded into the
+	full compose pass by compose_pt.frag) */
+	params.sizes[3] = !decals_alone && decals != NULL ? 1 : 0;
 	/* (HALO_LT2_HIGHLIGHT_VIEW, checking: 1 the lights' highlight
 	times the specular pass's albedo alone, 2 that albedo, 3 the highlight;
 	4 at a model's pixel its R over 2 (red) and the objects' share (green),
@@ -744,6 +748,13 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	fog_undrawn) */
 	params.fog_screen_count[2] = lt.undrawn_clear ? 1.0f : 0.0f;
 	lt_triangle_draw(into, rectangle, pass, &params, pipe, textures, 7, 'C');
+	/* (fog-screen fallback: compose.frag only samples decals when sizes.x == 1;
+	apply pre-PT decal light / wet blood clearcoat over decal pixels alone) */
+	if (!decals_alone && decals != NULL && pipe == &lt.compose)
+	{
+		params.sizes[0] = 1;
+		lt_triangle_draw(into, rectangle, pass, &params, pipe, textures, 7, 'C');
+	}
 	if (!decals_alone)
 		xgpu_vulkan_pt_mean_composed(light);
 	return 1;

@@ -1370,6 +1370,12 @@ void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame)
 	(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_effects_debug.comp", groups, NULL, 0, &written, 1);
 }
 
+void xgpu_vulkan_lt2_effects_prep_prepare(void)
+{
+	if (effects_gpu_prep() && effects_make())
+		(void)effects_prep_make();
+}
+
 void xgpu_vulkan_lt2_effects_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_visibility_rays.comp");
@@ -1382,6 +1388,7 @@ void xgpu_vulkan_lt2_effects_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_weather_precip.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volumetric_blasts.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_effects_atlas.comp");
+	xgpu_vulkan_lt2_effects_prep_prepare();
 	if (effects_debug() > 0)
 		xgpu_vulkan_lt2_kernel_prepare("lt2_effects_debug.comp");
 }

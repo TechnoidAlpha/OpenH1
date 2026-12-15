@@ -1483,6 +1483,38 @@ void xgpu_backend_world_rt_blasts(const void *blasts, unsigned int count)
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
+void xgpu_backend_world_rt_cluster_pvs(const void *data, unsigned long size)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t bytes, words;
+
+	if (!stream.open)
+		return;
+	if (!data || size == 0ul)
+	{
+		bytes = 0u;
+		words = 0u;
+	}
+	else
+	{
+		uint32_t min_bytes = XGPU_WORLD_RT_CLUSTER_PVS_HEADER_WORDS * 4u;
+		uint32_t max_bytes = XGPU_WORLD_RT_CLUSTER_PVS_MAX_WORDS * 4u;
+
+		if (size < min_bytes || size > max_bytes || (size & 3ul) != 0ul)
+			return;
+		bytes = (uint32_t)size;
+		words = bytes / 4u;
+	}
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), bytes ? carried_one(bytes) : 0, &place);
+	record_body->id = 0;
+	record_body->count = words;
+	record_body->size = bytes;
+	record_body->data = bytes ? carry_one(&place, data, bytes) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_CLUSTER_PVS;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
 
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)

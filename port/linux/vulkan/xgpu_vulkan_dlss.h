@@ -216,6 +216,8 @@ struct xgpu_vulkan_dlss_pt_frame
 	int linear_output;
 };
 int xgpu_vulkan_dlss_pt_enabled(const int32_t rectangle[4], uint32_t width, uint32_t height);
+int xgpu_vulkan_dlss_rr_available(void);
+int xgpu_vulkan_dlss_rr_prepare(void);
 void xgpu_vulkan_dlss_pt_frame(const struct xgpu_vulkan_dlss_pt_frame *frame);
 void xgpu_vulkan_dlss_rr_output_size(uint32_t *width, uint32_t *height);
 /* When RR wrote linear HDR into its read-only denoised image (skipping 4K rr_transfer encode),

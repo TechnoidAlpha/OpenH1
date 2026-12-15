@@ -17,10 +17,17 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-#define PT_LIGHT_BEFORE LT2_IMAGE_OWN_VIS
-#define PT_SURFACE_BEFORE (LT2_IMAGE_OWN_VIS + 1)
-#define PT_LIGHT_NOW (LT2_IMAGE_OWN_VIS + 2)
-#define PT_SURFACE_NOW (LT2_IMAGE_OWN_VIS + 3)
+#ifndef PT_IMG_LIGHT_BEFORE
+#define PT_IMG_LIGHT_BEFORE 89
+#define PT_IMG_SURFACE_BEFORE 90
+#define PT_IMG_LIGHT_NOW 91
+#define PT_IMG_SURFACE_NOW 92
+#define PT_IMG_DECAL_LIGHT 93
+#endif
+#define PT_LIGHT_BEFORE PT_IMG_LIGHT_BEFORE
+#define PT_SURFACE_BEFORE PT_IMG_SURFACE_BEFORE
+#define PT_LIGHT_NOW PT_IMG_LIGHT_NOW
+#define PT_SURFACE_NOW PT_IMG_SURFACE_NOW
 #define WF_IMG_DI_SURF_PREV (LT2_IMAGE_OWN_DIRECT + 2)
 #define WF_IMG_DI_SURF_CURR (LT2_IMAGE_OWN_DIRECT + 3)
 #define WF_IMG_PT_MAT (LT2_IMAGE_OWN_DIRECT + 4)
@@ -34,7 +41,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define WF_PMAP_FLAG_SPEC_ELIGIBLE (1u << 30u)
 #define WF_PMAP_FLAG_ROUGH_FOLD (1u << 31u)
 #define WF_FLAG_PRE_TRANSP 524288u
-#define WF_IMG_PRE_TRANSP (LT2_IMAGE_OWN_STILL + 3)
+#ifndef WF_IMG_PRE_TRANSP
+#define WF_IMG_PRE_TRANSP (LT2_IMAGE_OWN_DIRECT + 6)
+#endif
 
 float wf_luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
@@ -638,8 +647,7 @@ void main()
         ivec2 w_d = interleaved_light ? ivec2(p.x << 1, p.y) : p;
         ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + gloss);
         imageStore(lt2_float_out[PT_LIGHT_NOW], w_d, vec4(vec3(diffuse_rgb), 0.0));
-        if (!fuse_compose || px_has_spec)
-            imageStore(lt2_float_out[PT_LIGHT_NOW], w_s, vec4(vec3(specular_rgb), 1.0));
+        imageStore(lt2_float_out[PT_LIGHT_NOW], w_s, vec4(px_has_spec ? vec3(specular_rgb) : vec3(0.0), 1.0));
     }
     if (fuse_compose)
     {

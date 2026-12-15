@@ -24,6 +24,8 @@ textures, made now; queued for the pipelines' compiler instead where
 preparing (a map's preparation, which waits for them); 0 if they cannot be
 made (logged; once 0, it stays so) */
 int xgpu_vulkan_post_prepare(int smaa, uint8_t format, int preparing);
+/* Prepare the tile-culled compute SMAA pipelines upfront (0 if unavailable). */
+int xgpu_vulkan_post_smaa_cs_prepare(void);
 
 /* FXAA, or SMAA, over the corners x0, y0 to x1, y1 (pixels from row 0) of a
 layer of a BGRA8 or RGBA16F target, in the stream's order; the targets

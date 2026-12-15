@@ -660,6 +660,20 @@ static int rr_prepare(void)
 	return 1;
 }
 
+int xgpu_vulkan_dlss_rr_available(void)
+{
+	return dlss.ready && dlss.rr.ready;
+}
+
+int xgpu_vulkan_dlss_rr_prepare(void)
+{
+	if (!dlss.ready || !dlss.rr.ready)
+		return 0;
+	if (dlss.rr.transfer)
+		return 1;
+	return rr_prepare();
+}
+
 static void rr_disable(const char *why)
 {
 	host_logf(HOST_LOG_WARN, "vulkan: PT Ray Reconstruction disabled: %s; returning to PT resolve and DLSS SR", why);

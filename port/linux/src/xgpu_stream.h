@@ -2401,6 +2401,21 @@ struct xgpu_world_rt_blast
 	uint32_t kind;
 	uint32_t seed;
 };
+/* (_CLUSTER_PVS, id 0): active structure BSP's cluster-to-cluster PVS bitset.
+Payload layout (uint32_t words; count = word count, size = count * 4, 0 resets):
+  uint32_t header[4] = { bsp_id, cluster_count, row_words, flags };
+  uint32_t pvs[cluster_count * row_words];
+where cluster_count <= XGPU_WORLD_RT_CLUSTER_PVS_MAX_CLUSTERS (512),
+row_words = (cluster_count + 31) / 32, and row c has bit j set
+(pvs[c * row_words + (j >> 5)] & (1u << (j & 31u))) if cluster j is
+potentially visible from cluster c (self-bit c is always set). */
+#define XGPU_WORLD_AO_MESH_CLUSTER_PVS 16u
+#define XGPU_WORLD_RT_CLUSTER_PVS_MAX_CLUSTERS 512u
+#define XGPU_WORLD_RT_CLUSTER_PVS_MAX_ROW_WORDS 16u
+#define XGPU_WORLD_RT_CLUSTER_PVS_HEADER_WORDS 4u
+#define XGPU_WORLD_RT_CLUSTER_PVS_MAX_WORDS \
+	(XGPU_WORLD_RT_CLUSTER_PVS_HEADER_WORDS + \
+	 XGPU_WORLD_RT_CLUSTER_PVS_MAX_CLUSTERS * XGPU_WORLD_RT_CLUSTER_PVS_MAX_ROW_WORDS)
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
 animation graph, in no device group, not named by the scripts

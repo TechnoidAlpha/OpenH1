@@ -385,6 +385,8 @@ int xgpu_vulkan_post_prepare(int smaa, uint8_t format, int preparing)
 	}
 	if (!sampler_make())
 		return prepare_failed(smaa, "sampler");
+	if (smaa)
+		(void)xgpu_vulkan_post_smaa_cs_prepare();
 	return 1;
 }
 
@@ -660,6 +662,11 @@ static int smaa_cs_make(void)
 	smaa_cs.failed = 0;
 	smaa_cs.made = 1;
 	return 1;
+}
+
+int xgpu_vulkan_post_smaa_cs_prepare(void)
+{
+	return smaa_cs_make();
 }
 
 static int smaa_cs_fit(uint32_t width, uint32_t height)

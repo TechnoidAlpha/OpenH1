@@ -9,6 +9,12 @@
 #define WF_COMPOSE_SKY_ALPHA 24000.0
 #define WF_COMPOSE_VOL_GRID (LT2_IMAGE_OWN_VOLUME + 0)
 #define WF_COMPOSE_VOL_SUN  (LT2_IMAGE_OWN_VOLUME + 2)
+#ifndef PT_IMG_DECAL_LIGHT
+#define PT_IMG_DECAL_LIGHT  93
+#endif
+#ifndef PT_FLAG_DECAL_LIGHT
+#define PT_FLAG_DECAL_LIGHT (1u << 25u)
+#endif
 
 vec4 wf_compose_fog_cells(ivec2 pixel, float z)
 {
@@ -254,14 +260,30 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
 void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,
     vec3 diff_albedo, vec3 diffuse, vec3 specular, bool air_on, bool rr_target, bool has_emission)
 {
-    vec3 em = has_emission ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0)) : vec3(0.0);
+    vec4 dl = vec4(0.0);
+    bool read_em = has_emission;
+    if ((own.seed.w & PT_FLAG_DECAL_LIGHT) != 0u)
+    {
+        dl = lt2_fetch(PT_IMG_DECAL_LIGHT, pixel);
+        if (dl.a > 0.0)
+            read_em = true;
+    }
+    vec3 em = read_em ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0)) : vec3(0.0);
     float em_peak = max(em.r, max(em.g, em.b));
     if (em_peak > 1.2)
     {
         float em_mapped = 1.2 + 1.35 * log(1.0 + (em_peak - 1.2) / 1.35);
         em *= em_mapped / em_peak;
     }
-    vec3 radiance = max(diffuse, vec3(0.0)) * diff_albedo + max(specular, vec3(0.0)) + em;
+    vec3 pt_diff = max(diffuse, vec3(0.0));
+    vec3 pt_refl = max(specular, vec3(0.0));
+    vec3 diff_with_decal = dl.a > 0.0 ? max(diffuse + dl.rgb, vec3(0.0)) : pt_diff;
+    vec3 radiance = diff_with_decal * diff_albedo + pt_refl + em;
+    if (dl.a >= 64.0)
+    {
+        float wet = clamp((dl.a - 64.0) * (1.0 / 64.0), 0.0, 1.0);
+        radiance += pt_refl * (0.48 * wet) + (pt_diff * 0.24 + pt_refl * 0.32) * (wet * wet);
+    }
     vec3 air = air_on ? wf_compose_air_surface(pixel, words) : vec3(0.0);
     vec3 seen = max(radiance, vec3(0.0));
     if (textureSize(lt2_float[WF_COMPOSE_VOL_GRID], 0).x >= 3 * WF_COMPOSE_GRID_W)

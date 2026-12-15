@@ -31,6 +31,7 @@ word a pixel.
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "pt/pt_registry.h"
 #include "host.h"
 
 #include <stddef.h>
@@ -430,19 +431,7 @@ void xgpu_vulkan_lt2_reflect_post_rr(const float jitter[2], uint32_t render_w, u
 
 void xgpu_vulkan_lt2_reflect_prepare_glass(void)
 {
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp@1");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass.comp@0");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_trace.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_shade_bsp.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_shade_model.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_anchor.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_glass.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_glass_trace.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water_trace.comp@1");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water_shade_bsp.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_water_shade_model.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_water_under.comp");
+	pt_registry_prepare_glass();
 }
 
 void xgpu_vulkan_lt2_reflect_prepare(void)
@@ -641,17 +630,15 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	else if (use_wf_water)
 	{
 		const char *spec = strchr(kernel, '@');
+		uint32_t wspec = spec ? (uint32_t)strtoul(spec + 1, NULL, 16) : 1u;
 
-		snprintf(water_trace_key, sizeof(water_trace_key), "lt2_reflect_water_trace.comp%s",
-			spec ? spec : "@1");
-		dispatch_kernel = water_trace_key;
+		dispatch_kernel = pt_kernel_key(PT_K_REFLECT_WATER_TRACE, wspec, water_trace_key, sizeof(water_trace_key));
 	}
 	else if (is_glass_kernel)
 	{
 		uint32_t gspec = (block == 1u ? 1u : 0u) | (own_glass ? 2u : 0u) | (anchored ? 4u : 0u);
 
-		snprintf(glass_key, sizeof(glass_key), "lt2_reflect_glass.comp@%x", gspec);
-		dispatch_kernel = glass_key;
+		dispatch_kernel = pt_kernel_key(PT_K_REFLECT_GLASS, gspec, glass_key, sizeof(glass_key));
 	}
 	else
 		dispatch_kernel = kernel;
@@ -1144,8 +1131,7 @@ static const char *lt2_reflect_water_kernel(uint32_t block, char buf[48])
 		(reflect.water_wake_count > 0u ? 2u : 0u) |
 		(xgpu_vulkan_lt2_weather_kind() == 1 ? 4u : 0u);
 
-	snprintf(buf, 48, "lt2_reflect_water.comp@%x", spec);
-	return buf;
+	return pt_kernel_key(PT_K_REFLECT_WATER, spec, buf, 48u);
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water(struct xgpu_vulkan_image *layer, const int32_t rectangle[4]);

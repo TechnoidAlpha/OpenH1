@@ -34,6 +34,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = ROOT / "port/linux/vulkan/lt"
+PT_FOLDER = ROOT / "port/linux/vulkan/pt"
 # (the build's output, which the tree no longer keeps: a copy left beside the GLSL would be the one
 # xgpu_vulkan_lt.c's quoted include finds first)
 STALE = FOLDER / "xgpu_vulkan_lt_shaders.inc"
@@ -142,9 +143,9 @@ def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
         # (Vulkan 1.2's SPIR-V 1.5 for ray queries; Vulkan 1.3 / SPIR-V 1.6 for NVIDIA SER .rgen)
         stage = []
         target_env = "vulkan1.3" if source.suffix in RT_SUFFIXES else "vulkan1.2"
-        made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", target_env, *[f"-D{d}" for d in defines],
-                               "-o", str(output), str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True)
+        made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", target_env, f"-I{PT_FOLDER}",
+                               *[f"-D{d}" for d in defines], "-o", str(output), str(source)],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if made.returncode:
             sys.stderr.write(made.stdout)
             raise subprocess.CalledProcessError(made.returncode, made.args, made.stdout)
@@ -199,8 +200,14 @@ def depfile_text(output: str) -> str:
         return str(path).replace(os.sep, "/").replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
     sources = sorted(path for path in FOLDER.iterdir()
                      if path.suffix in (".frag", ".vert", ".comp", *RT_SUFFIXES, ".glsl"))
+    pt_deps = []
+    if PT_FOLDER.is_dir():
+        pt_slots = PT_FOLDER / "pt_slots.h"
+        if pt_slots.is_file():
+            pt_deps.append(pt_slots)
+        pt_deps.append(PT_FOLDER)
     # (the output as the build named it; the sources relative to where it runs, the checkout)
-    return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, FOLDER, Path(__file__)]) + \
+    return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, FOLDER, *pt_deps, Path(__file__)]) + \
         "\n"
 
 

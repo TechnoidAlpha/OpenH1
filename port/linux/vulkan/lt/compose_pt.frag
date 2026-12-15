@@ -40,6 +40,7 @@ layout(location = 0) out vec4 result;
 #define LT2_READ_PT 8u
 #define LT2_READ_PT_RR 16u
 #define LT2_READ_PT_DEFAULT_LIGHT 32u
+#define LT2_READ_PT_INTERLEAVED 64u
 #define LT2_READ_SKY_ALPHA 24000.0
 #define MODEL_STILL_BELOW -1.5
 #define GRID_WIDTH 160
@@ -249,8 +250,12 @@ void main()
         return;
     }
 
-    vec3 diffuse_light = texelFetch(lt2_read_light, pixel, 0).rgb;
-    vec3 reflected_light = texelFetch(lt2_read_light, pixel + ivec2(width, 0), 0).rgb;
+    if (pass.sizes.x == 0 && pass.sizes.w != 0)
+        decal = texelFetch(decals, pixel, 0);
+    bool interleaved = (flags & LT2_READ_PT_INTERLEAVED) != 0u;
+    vec3 diffuse_light = texelFetch(lt2_read_light, interleaved ? ivec2(pixel.x << 1, pixel.y) : pixel, 0).rgb;
+    vec3 reflected_light = texelFetch(lt2_read_light,
+        interleaved ? ivec2((pixel.x << 1) | 1, pixel.y) : (pixel + ivec2(width, 0)), 0).rgb;
     vec3 air = vec3(0.0);
     if ((flags & LT2_READ_AIR) != 0u && (words.w & 0xFFFFu) != RECEIVER_FIRST_PERSON)
     {
@@ -262,7 +267,8 @@ void main()
     }
 
     vec3 lit = max(diffuse_light + decal.rgb, vec3(0.0)) * albedo.rgb;
-    vec3 em = (pass.sizes.x == 1 || albedo.a >= 0.9) ? max(texelFetch(emission, pixel, 0).rgb, vec3(0.0)) : vec3(0.0);
+    vec3 em = (pass.sizes.x == 1 || decal.a > 0.0 || albedo.a >= 0.9) ?
+        max(texelFetch(emission, pixel, 0).rgb, vec3(0.0)) : vec3(0.0);
     float em_peak = max(em.r, max(em.g, em.b));
     if (em_peak > 1.2)
     {
@@ -270,7 +276,7 @@ void main()
         em *= em_mapped / em_peak;
     }
     vec3 radiance = lit + max(reflected_light, vec3(0.0)) + em;
-    if (pass.sizes.x == 1 && decal.a >= 64.0)
+    if ((pass.sizes.x == 1 || pass.sizes.w != 0) && decal.a >= 64.0)
     {
         float wet = clamp((decal.a - 64.0) * (1.0 / 64.0), 0.0, 1.0);
         vec3 pt_refl = max(reflected_light, vec3(0.0));

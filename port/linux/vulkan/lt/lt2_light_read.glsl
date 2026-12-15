@@ -84,6 +84,7 @@
 #define LT2_READ_PT_RR 16u // Keep the PT display transfer invertible until Ray Reconstruction.
 #define LT2_READ_PT 8u  // Left RGB is E/pi, right RGB is reflected radiance including the surface BRDF.
 #define LT2_READ_PT_DEFAULT_LIGHT 32u // No BSP lattice (e.g. ui.map skybox): apply model_still_light() fallback.
+#define LT2_READ_PT_INTERLEAVED 64u   // Diffuse at (2*x, y) and specular at (2*x+1, y) in 2*W x H light image.
 #define LT2_READ_PARAMETERS 8
 // (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON)
 #define LT2_READ_PRESENT 0x400u
@@ -583,8 +584,16 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
     // (scale 1: the light is the output's, the texel at the pixel)
     if (r.scale <= 1)
     {
-        left = texelFetch(lt2_read_light, pixel, 0);
-        right = texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0);
+        if ((r.flags & LT2_READ_PT_INTERLEAVED) != 0u)
+        {
+            left = texelFetch(lt2_read_light, ivec2(pixel.x << 1, pixel.y), 0);
+            right = texelFetch(lt2_read_light, ivec2((pixel.x << 1) | 1, pixel.y), 0);
+        }
+        else
+        {
+            left = texelFetch(lt2_read_light, pixel, 0);
+            right = texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0);
+        }
         if ((r.flags & LT2_READ_AIR) != 0u)
         {
             ivec2 air_size = textureSize(lt2_read_air, 0);

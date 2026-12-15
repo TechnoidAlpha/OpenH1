@@ -156,6 +156,8 @@ static int exposure_make(void)
 	exposure.failed = 1;
 	exposure.debug = getenv("HALO_RT_EXPOSURE_DEBUG") && atoi(getenv("HALO_RT_EXPOSURE_DEBUG"));
 	xgpu_vulkan_lt2_device(&device);
+	if (!device.device || !device.get_device_proc_addr)
+		return 0;
 	exposure.device = device.device;
 	exposure.cache = device.cache;
 #define F(name) exposure.name = (PFN_##name)device.get_device_proc_addr(device.device, #name); \
@@ -543,4 +545,9 @@ void xgpu_vulkan_exposure_cut(void)
 
 	for (k = 0; k < EXPOSURE_VIEWS; k++)
 		exposure.views[k].snap = 1;
+}
+
+void xgpu_vulkan_exposure_prepare(void)
+{
+	(void)exposure_make();
 }

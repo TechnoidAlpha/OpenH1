@@ -2334,11 +2334,102 @@ static struct
 
 static void placed_forget(void);
 
+/* ---------- active structure BSP cluster PVS (XGPU_WORLD_AO_MESH_CLUSTER_PVS) */
+
+extern void halo_world_rt_cluster_pvs(void const *data, unsigned long size);
+
+static short last_pvs_bsp_index = NONE;
+static unsigned long last_pvs_map_id = 0ul;
+static struct structure_bsp const *last_pvs_bsp = NULL;
+static int last_pvs_sent = 0;
+
+static void world_rt_cluster_pvs_reset(void)
+{
+	last_pvs_bsp_index = NONE;
+	last_pvs_map_id = 0ul;
+	last_pvs_bsp = NULL;
+}
+
+static void world_rt_cluster_pvs_sync(void)
+{
+#ifndef HARNESS_H
+	static uint32_t payload[XGPU_WORLD_RT_CLUSTER_PVS_MAX_WORDS];
+	short bsp_index = world_rt_source_bsp();
+	unsigned long map_id = cache_files_tags_generation();
+	struct structure_bsp *bsp = bsp_index != NONE ? global_structure_bsp_get() : NULL;
+	uint32_t cluster_count, row_words, flags, total_words, c, w, tail_mask;
+	long raw_count, needed_bytes;
+
+	if (bsp_index == last_pvs_bsp_index && map_id == last_pvs_map_id && bsp == last_pvs_bsp)
+		return;
+	last_pvs_bsp_index = bsp_index;
+	last_pvs_map_id = map_id;
+	last_pvs_bsp = bsp;
+	if (!bsp || bsp_index == NONE || bsp->clusters.count <= 0 || !bsp->cluster_data.address)
+	{
+		if (last_pvs_sent)
+		{
+			halo_world_rt_cluster_pvs(NULL, 0ul);
+			last_pvs_sent = 0;
+		}
+		return;
+	}
+	raw_count = bsp->clusters.count;
+	flags = 0u;
+	if (raw_count > (long)XGPU_WORLD_RT_CLUSTER_PVS_MAX_CLUSTERS)
+	{
+		cluster_count = XGPU_WORLD_RT_CLUSTER_PVS_MAX_CLUSTERS;
+		flags |= 1u;
+	}
+	else
+	{
+		cluster_count = (uint32_t)raw_count;
+	}
+	/* Verify cluster_data holds all rows before calling
+	structure_bsp_get_cluster_pvs (which asserts bounds in debug builds). */
+	needed_bytes = raw_count * (long)BIT_VECTOR_SIZE_IN_BYTES(raw_count);
+	if (raw_count > MAXIMUM_CLUSTERS_PER_STRUCTURE || bsp->cluster_data.size < needed_bytes)
+	{
+		if (last_pvs_sent)
+		{
+			halo_world_rt_cluster_pvs(NULL, 0ul);
+			last_pvs_sent = 0;
+		}
+		return;
+	}
+	row_words = (cluster_count + 31u) / 32u;
+	tail_mask = (cluster_count & 31u) ? ((1u << (cluster_count & 31u)) - 1u) : 0xffffffffu;
+	payload[0] = ((uint32_t)(map_id & 0xfffful) << 16u) | ((uint32_t)(unsigned short)bsp_index & 0xffffu);
+	payload[1] = cluster_count;
+	payload[2] = row_words;
+	payload[3] = flags;
+	for (c = 0u; c < cluster_count; c++)
+	{
+		unsigned long *row = structure_bsp_get_cluster_pvs(bsp, (short)c);
+		uint32_t *dst = &payload[XGPU_WORLD_RT_CLUSTER_PVS_HEADER_WORDS + c * row_words];
+
+		for (w = 0u; w < row_words; w++)
+		{
+			uint32_t word = row ? (uint32_t)row[w] : 0u;
+
+			if (w + 1u == row_words)
+				word &= tail_mask;
+			dst[w] = word;
+		}
+		dst[c >> 5u] |= (1u << (c & 31u));
+	}
+	total_words = XGPU_WORLD_RT_CLUSTER_PVS_HEADER_WORDS + cluster_count * row_words;
+	halo_world_rt_cluster_pvs(payload, (unsigned long)total_words * (unsigned long)sizeof(uint32_t));
+	last_pvs_sent = 1;
+#endif
+}
+
 void world_rt_source_still_forget(void)
 {
 	memset(still_cache, 0, sizeof(still_cache));
 	still_groups.scenario = NULL;
 	placed_forget();
+	world_rt_cluster_pvs_reset();
 }
 
 void world_rt_source_still_check(void)
@@ -2356,6 +2447,7 @@ void world_rt_source_still_check(void)
 	if (last >= 0 && now >= 0 && now < last)
 		world_rt_source_still_forget();
 	last = now;
+	world_rt_cluster_pvs_sync();
 }
 
 int world_rt_source_still(long object_index)

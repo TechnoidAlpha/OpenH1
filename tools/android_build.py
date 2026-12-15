@@ -43,7 +43,7 @@ from .ffmpeg_fetch import fetch_ffmpeg, ffmpeg_sources, ffmpeg_tree
 from .embed_assets import assets_file, hud_assets_build, hud_configure_inputs, server_ui_build
 from .linux_package import ROOT as REPO_ROOT, notices as release_notices
 from .ninja_syntax import Writer
-from .vulkan_build import VULKAN_DIR, fetch_vulkan_headers, host_vulkan_renderer
+from .vulkan_build import VULKAN_DIR, VULKAN_PT_DIR, fetch_vulkan_headers, host_vulkan_renderer
 
 PORT_DIR = Path("port/android")
 GUEST_ARCH_SCRIPT = Path("tools/guest_arch.py")
@@ -341,7 +341,7 @@ def android_configure_inputs() -> List[Path]:
     # (app/src's folders, so that adding or removing a file there re-runs it)
     app_folders = [APP_SOURCES, *sorted(path for path in APP_SOURCES.rglob("*") if path.is_dir())]
     return [Path(__file__), GUEST_ARCH_SCRIPT, GUEST_TOOLCHAIN_SCRIPT, SDL_ANDROID_MOUSE_PATCH, SDL_WAYLAND_REFERENCE_PATCH, SDL_STEAMDECK_WATCHDOG_PATCH, PORT_DIR / "guest" / "runtime", PORT_DIR / "host",
-            LINUX_DIR / "src", Path("tools/vulkan_build.py"), VULKAN_DIR, *app_folders, *hud_configure_inputs()]
+            LINUX_DIR / "src", Path("tools/vulkan_build.py"), VULKAN_DIR, VULKAN_PT_DIR, *app_folders, *hud_configure_inputs()]
 
 
 def generate_guest_image(n: Writer, sln: Any, config: Dict[str, Any], *, arch: GuestArch, prefix: str, label: str,

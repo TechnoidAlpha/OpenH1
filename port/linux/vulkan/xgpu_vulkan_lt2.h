@@ -58,6 +58,7 @@ dispatch by kernel name in the game run (HALO_KERNEL_TIMES).
 #include <stdint.h>
 #include "xgpu_stream.h"
 #include "xgpu_vulkan.h"
+#include "pt/pt_slots.h"
 
 struct xgpu_dynamic_lights_block;
 
@@ -303,7 +304,8 @@ enum
 	LT2_IMAGE_COMPOSE_OUT = LT2_IMAGE_OWN_VOLUME + 5,  /* fused pure-PT compose scene color target (slot 85) */
 	LT2_IMAGE_BLUE_NOISE = LT2_IMAGE_OWN_VOLUME + 6,   /* 64x128 RGBA8 Ulichney Void-and-Cluster blue noise (slot 86) */
 	LT2_IMAGE_SKY_MIP = 88,      /* 1024x1024 RGBA16F octahedral sky radiance with hardware mip chain (11 levels) */
-	LT2_IMAGES = 89
+	/* Dedicated non-colliding PT slots 89..103 live in pt/pt_slots.h (PT_IMG_*). */
+	LT2_IMAGES = 104
 };
 /* the buffer slots: 0 the frame lane's, then each lane's own */
 enum
@@ -320,7 +322,8 @@ enum
 	LT2_BUFFER_OWN_REFLECT = 14, /* 2 */
 	LT2_BUFFER_OWN_EFFECTS = 16, /* 4 */
 	LT2_BUFFER_EXPOSURE = 20,    /* the frame lane's, kept: the eye's exposure (lt/lt2_final.comp) */
-	LT2_BUFFERS = 21
+	/* Dedicated non-colliding PT buffer slots 21..23 live in pt/pt_slots.h (PT_BUF_*). */
+	LT2_BUFFERS = 24
 };
 /* a written slot in a dispatch's list: an image's slot, or a buffer's by
 LT2_WRITES_BUFFER(slot) */
@@ -684,6 +687,7 @@ int xgpu_vulkan_lt2_reflect_used_recently(void);
 called first) */
 void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_effects_prepare(void);
+void xgpu_vulkan_lt2_effects_prep_prepare(void);
 /* (HALO_LT2_EFFECTS_DEBUG=1) the effects along each pixel's eye ray drawn
 into the reflect slot's image, after lane H's draw (nothing where off) */
 void xgpu_vulkan_lt2_effects_debug(struct xgpu_vulkan_lt2_frame *frame);
@@ -714,6 +718,9 @@ void xgpu_vulkan_lt2_volume_set_corners(const int32_t corners[4]);
 /* optional scene color storage target for fused pure-PT compose inside lt2_pt_wf_reuse.comp */
 void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear);
 int xgpu_vulkan_lt2_composed_inline(void);
+/* optional PT decal light storage target (PT_IMG_DECAL_LIGHT / PT_FLAG_DECAL_LIGHT) */
+void xgpu_vulkan_lt2_set_decal_light(struct xgpu_vulkan_image *decal_light);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_decal_light(void);
 /* DLSS-RR async compute overlap for volumetric air (lt2_lights_air_mark + lt2_lights_air):
 kick right before DLSS RR (overlapping RT Cores with Tensor Cores), wait at next frame's
 PREPASS_BEGIN (zero stall), cancel at frame_end if DLSS did not run this frame. */
