@@ -75,14 +75,18 @@ float reblur_decode_len_s(uint e)
     return float((e >> 4u) & 0xFu);
 }
 
-// Fast exact x^32 via 5 squarings (zero SFU pow).
-float pow32(float x)
+// Fast exact x^8 and x^16 via squarings (zero SFU pow).
+float pow8(float x)
 {
     float x2 = x * x;
     float x4 = x2 * x2;
-    float x8 = x4 * x4;
-    float x16 = x8 * x8;
-    return x16 * x16;
+    return x4 * x4;
+}
+
+float pow16(float x)
+{
+    float x8 = pow8(x);
+    return x8 * x8;
 }
 
 void main()
@@ -205,7 +209,7 @@ void main()
     const f16vec3 luma16 = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
     bool world = surf.w == 0u;
     bool is_fp = lt2_first_person(surf.w);
-    uint mat_tag = surf.y & 0x7Fu;
+    uint mat_tag = surf.y & 0x3Fu;
     uint self_bump_pk = surf.y >> 16u;
     float16_t roughness = float16_t(float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0));
     f16vec3 face = f16vec3(lt2_unfold(unpackSnorm2x16(surf.x)));
@@ -231,6 +235,15 @@ void main()
     float len_s = reblur_decode_len_s(len_pk);
     float t_hit_spec = px_has_spec ? max(lt2_fetch(PT_IMG_REBLUR_MOM_CURR, p).w, 0.0) : 0.0;
 
+    f16vec3 center_diff = f16vec3(clamp(max(center_diff_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
+    f16vec3 center_spec = px_has_spec
+        ? f16vec3(clamp(max(center_spec_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)))
+        : f16vec3(0.0hf);
+    float y_p_d = float(dot(center_diff, luma16));
+    float y_p_s = float(dot(center_spec, luma16));
+    float var_d_sqrt = sqrt(max(var_d_filt, 1.0e-6));
+    float var_s_sqrt = sqrt(max(var_s_filt, 1.0e-6));
+
     int step_size = max(int(own.seed.z), 1);
     // When t_hit_spec is unavailable (0.0), default to full spatial filtering (hit_factor = 1.0)
     // so raw specular fireflies on snow/matte-glossy floors are never left unfiltered; only narrow
@@ -238,8 +251,14 @@ void main()
     float hit_factor = (t_hit_spec > 0.0)
         ? clamp(t_hit_spec / max(t_hit_spec + depth * 0.35, 1.0e-3), 0.15, 1.0)
         : 1.0;
-    float rough_factor = mix(0.30, 1.0, smoothstep(0.02, 0.25, float(roughness)));
+    float rough_factor = mix(0.45, 1.0, smoothstep(0.02, 0.22, float(roughness)));
     float spec_scale = px_has_spec ? clamp(hit_factor * rough_factor, 0.0, 1.0) : 0.0;
+    if (px_has_spec)
+    {
+        float spec_noise_thr = 0.20 * y_p_s + 0.02;
+        float spec_noise_boost = smoothstep(spec_noise_thr, 2.0 * spec_noise_thr, sqrt(var_s_filt));
+        spec_scale = mix(spec_scale, max(spec_scale, 0.85), spec_noise_boost);
+    }
     float spec_pass_w = 0.0;
     bool filter_spec = false;
     if (px_has_spec && spec_scale >= 0.02)
@@ -282,6 +301,8 @@ void main()
     float dx_dy = dot(dr_dx, dr_dy);
 
     float inv_plane_sigma = 1.0 / max(0.015 * depth * float(step_size), 1.0e-4);
+    float inv_model_depth_sigma = 1.0 / max(0.04 * depth * float(step_size), 0.015);
+    float min_fdot = world ? 0.70 : 0.55;
     float max_depth_jump = max(0.25 * depth, 0.5);
     // Specular shading-normal sharpness only applies on smooth world surfaces (bump normal lives in
     // surf.y >> 16u ONLY when world == true; models use geometric face normal w_face).
@@ -293,15 +314,6 @@ void main()
     float phi_d = mix(4.8, 2.8, clamp((len_d - 1.0) * (1.0 / 10.0), 0.0, 1.0));
     float phi_s = mix(4.2, 2.4, clamp((len_s - 1.0) * (1.0 / 8.0), 0.0, 1.0)) *
         mix(0.75, 1.35, clamp(float(roughness), 0.0, 1.0));
-
-    f16vec3 center_diff = f16vec3(clamp(max(center_diff_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
-    f16vec3 center_spec = px_has_spec
-        ? f16vec3(clamp(max(center_spec_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)))
-        : f16vec3(0.0hf);
-    float y_p_d = float(dot(center_diff, luma16));
-    float y_p_s = float(dot(center_spec, luma16));
-    float var_d_sqrt = sqrt(max(var_d_filt, 1.0e-6));
-    float var_s_sqrt = sqrt(max(var_s_filt, 1.0e-6));
 
     // Center tap weight (B3-spline 3x3 center = 4/16 = 0.25).
     const float w_center = 0.25;
@@ -329,7 +341,7 @@ void main()
                 continue;
 
             uvec4 qs = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-            if (qs.z == 0u || qs.w != surf.w || (qs.y & 0x7Fu) != mat_tag)
+            if (qs.z == 0u || qs.w != surf.w || (qs.y & 0x3Fu) != mat_tag)
                 continue;
 
             float q_depth = uintBitsToFloat(qs.z);
@@ -338,15 +350,25 @@ void main()
 
             f16vec3 fq = (qs.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(qs.x)));
             float fdot = max(float(dot(face, fq)), 0.0);
-            if (fdot < 0.70)
+            if (fdot < min_fdot)
                 continue;
 
-            float fx = float(ox);
-            float fd_q = f_dot_r0 + fx * f_dot_dx + fy * f_dot_dy;
-            float r2_q = r02 + fx * (2.0 * r0_dx + fx * dx2) + fy * (2.0 * r0_dy + fy * dy2 + 2.0 * fx * dx_dy);
-            float plane_dist = abs(q_depth * fd_q * inversesqrt(max(r2_q, 1.0e-12)) - plane_c);
-            float w_plane = exp(-plane_dist * inv_plane_sigma);
-            float w_face = pow32(fdot);
+            float w_plane;
+            float w_face;
+            if (world)
+            {
+                float fx = float(ox);
+                float fd_q = f_dot_r0 + fx * f_dot_dx + fy * f_dot_dy;
+                float r2_q = r02 + fx * (2.0 * r0_dx + fx * dx2) + fy * (2.0 * r0_dy + fy * dy2 + 2.0 * fx * dx_dy);
+                float plane_dist = abs(q_depth * fd_q * inversesqrt(max(r2_q, 1.0e-12)) - plane_c);
+                w_plane = exp(-plane_dist * inv_plane_sigma);
+                w_face = pow16(fdot);
+            }
+            else
+            {
+                w_plane = exp(-abs(q_depth - depth) * inv_model_depth_sigma);
+                w_face = pow8(fdot);
+            }
 
             float kw = wy * ((dx == 0) ? 0.5 : 0.25);
             float w_geom = kw * w_plane * w_face;

@@ -1394,8 +1394,18 @@ bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough
         return false;
     if (curr.w != other.w || (curr.y & 0x7Fu) != (other.y & 0x7Fu))
         return false;
-    if (abs(other_depth - expected_depth) > 0.05 * max(expected_depth, 0.001))
-        return false;
+    if (curr.w == 0u)
+    {
+        if (abs(other_depth - expected_depth) > 0.05 * max(expected_depth, 0.001))
+            return false;
+    }
+    else
+    {
+        float curr_depth = uintBitsToFloat(curr.z);
+        if (min(abs(other_depth - expected_depth), abs(other_depth - curr_depth)) >
+            max(0.05 * max(expected_depth, curr_depth), 0.04))
+            return false;
+    }
     vec3 n0 = lt2_unfold(unpackSnorm2x16(curr.x));
     vec3 n1 = lt2_unfold(unpackSnorm2x16(other.x));
     if (!(dot(n0, n1) > 0.9))
@@ -2026,10 +2036,10 @@ mat4x3 wf_instance_to_world(uint instance)
     return mat4x3(vec3(r0.x, r1.x, r2.x), vec3(r0.y, r1.y, r2.y), vec3(r0.z, r1.z, r2.z), vec3(r0.w, r1.w, r2.w));
 }
 
-bool wf_path_skip(uint custom, uint instance, uvec3 skip, uint emitter)
+bool wf_emitter_match(uint instance, uint emitter)
 {
-    if (lt2_walk_skipped(custom, skip))
-        return true;
+    if (emitter == 0u)
+        return false;
     if ((emitter & WF_EMITTER_OBJECT) == 0u)
         return instance + 1u == emitter;
     uint em_inst = min(instance, SCENE_INSTANCES_MOST - 1u);
@@ -2041,15 +2051,13 @@ bool wf_path_skip(uint custom, uint instance, uvec3 skip, uint emitter)
 
 // Wave 29: pure hardware-opaque shadow traversal with zero gl_RayFlagsNoOpaqueEXT fallback.
 // - No skip (!has_skip): 1-hop TerminateOnFirstHitEXT.
-// - Emitter-only glow (only_emitter): 1-hop hardware closest-hit; if closest hit is the emitter
-//   itself (or NONE), nothing in front blocked it -> return through in 1 ray!
-// - Skipped owner/carrier (flashlight/carried/projectile): hardware closest-hit proves [t_min, t_hit)
+// - Emitter/carrier self-hit: only treat as unoccluded when hit_t >= t_max - 0.12 (so rays
+//   reaching the emitter surface pass, while intervening opaque hull walls block cleanly).
+// - Skipped owner/carrier (flashlight/FP/projectile): hardware closest-hit proves [t_min, t_hit)
 //   clear, then advances t_min past t_hit in full hardware-opaque mode (never NoOpaqueEXT).
 vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, uint emitter)
 {
     bool has_skip = (skip.x != 0u || skip.y != 0u || skip.z != 0u || emitter != 0u);
-    bool only_emitter = has_skip && skip.x == 0u && skip.y == 0u && skip.z == 0u &&
-        (emitter & WF_EMITTER_OBJECT) == 0u;
     uint rflags = has_skip ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT;
     vec3 through = vec3(1.0);
     float t_min = 0.0;
@@ -2058,9 +2066,15 @@ vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, ui
     {
         LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, rflags, wf_ray_mask, origin, t_min, d, t_max))
         {
-            if (has_skip && wf_path_skip(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
-                uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), skip, emitter))
-                continue;
+            if (has_skip)
+            {
+                uint c_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+                uint c_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+                if (lt2_walk_skipped(c_cust, skip) ||
+                    (wf_emitter_match(c_inst, emitter) &&
+                     rayQueryGetIntersectionTEXT(q, false) >= t_max - 0.12))
+                    continue;
+            }
             vec3 let_through;
             if (wf_candidate(q, d, vec2(0.0), let_through))
                 rayQueryConfirmIntersectionEXT(q);
@@ -2069,15 +2083,21 @@ vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, ui
         }
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
             return through;
-        if (!has_skip || !wf_path_skip(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
-            uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), skip, emitter))
+        if (!has_skip)
             return vec3(0.0);
-        if (only_emitter)
-            return through;
+        uint h_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+        uint h_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
         float t_hit = rayQueryGetIntersectionTEXT(q, true);
-        t_min = t_hit + max(0.002, t_hit * 1.0e-4);
-        if (!(t_min < t_max))
-            return through;
+        if (lt2_walk_skipped(h_cust, skip))
+        {
+            t_min = t_hit + max(0.002, t_hit * 1.0e-4);
+            if (!(t_min < t_max))
+                return through;
+            continue;
+        }
+        if (wf_emitter_match(h_inst, emitter))
+            return (t_hit >= t_max - 0.12) ? through : vec3(0.0);
+        return vec3(0.0);
     }
     return through;
 }
@@ -2503,8 +2523,9 @@ uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r, uvec4 cell_pvs, uvec2 vis_m
                     ir = 0.0;
             }
         }
-        // Online visibility feedback (depths 0..5, handles closed doors & intra-cluster
-        // dividers with 4% defensive exploration so opening doors light up immediately).
+        // Online visibility feedback (depths 0..5): gentle nudge for closed doors &
+        // intra-cluster dividers without multi-level BVH oscillation (BSP Cluster PVS
+        // already prunes behind-wall rooms cleanly at 0.0).
         if (have_fb && depth < 6 && il > 0.0 && ir > 0.0)
         {
             uvec2 ml = wf_bvh_node_mask(left);
@@ -2513,8 +2534,8 @@ uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r, uvec4 cell_pvs, uvec2 vis_m
             bool vr = ((mr.x & vis_mask.x) | (mr.y & vis_mask.y)) != 0u;
             bool ol = !vl && (((ml.x & occ_mask.x) | (ml.y & occ_mask.y)) != 0u);
             bool or_ = !vr && (((mr.x & occ_mask.x) | (mr.y & occ_mask.y)) != 0u);
-            float wl = vl ? 1.0 : (ol ? 0.04 : (has_vis ? 0.25 : 1.0));
-            float wr = vr ? 1.0 : (or_ ? 0.04 : (has_vis ? 0.25 : 1.0));
+            float wl = vl ? 1.0 : (ol ? 0.35 : (has_vis ? 0.65 : 1.0));
+            float wr = vr ? 1.0 : (or_ ? 0.35 : (has_vis ? 0.65 : 1.0));
             il *= wl;
             ir *= wr;
         }
@@ -4052,7 +4073,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         // Bound secondary RIS weight by irradiance in playable mode (never divide by tiny chance,
         // which injected 100x fireflies into SHaRC voxels and flashed walls behind panels).
         float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
-            ? min((bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-4), 512.0)
+            ? min(16.0 * bound, 32.0)
             : (bound * min(brdf_ratio, 8.0)) / max(chance, 1.0e-6);
         float weight = q > 0.0 ? min(target / q, max_w) : 0.0;
         if (!(weight > 0.0) || isinf(weight))

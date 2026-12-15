@@ -768,9 +768,9 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             }
             float q = chance * u_density;
             float brdf_ratio = target / max(wf_luminance(e), 1.0e-12);
-            // Unbiased PDF-aware safety ceiling (protects against Inf/NaN without slicing low-PDF room lamps).
+            // Physically sane playable ceiling (never dividing by tiny chance up to 512.0).
             float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
-                ? min((bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-4), 512.0)
+                ? min(max(24.0 * bound * min(brdf_ratio, 6.0), 12.0 * bound), 48.0)
                 : (bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-6);
             float w = (q > 0.0) ? min(target / q, max_w) * share : 0.0;
             if (!(w > 0.0) || isinf(w) || isnan(w))
@@ -910,7 +910,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             vec2 prev_u = unpackUnorm2x16(prev_u_pack);
             if (wf_eval_persistent(v, prev_cls, prev_payload, count, prev_u, prev_ev))
             {
-                float pcap = min(128.0 * prev_ev.bound, 512.0);
+                float pcap = min(24.0 * prev_ev.bound, 48.0);
                 prev_W = min(prev_W, pcap / max(prev_ev.target, 1.0e-6));
                 float p1_self = wf_di_rg32_target(prev_res);
                 float denom1 = fM0 * prev_ev.target + fM1 * p1_self;
@@ -954,12 +954,12 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         }
     }
 
-    // Safety ceiling only (512.0) — preserves unbiased relative RR and room-lamp energy.
+    // Playable safety ceiling (48.0) — prevents multi-frame outlier spikes without darkening rooms.
     if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0 &&
         (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
     {
-        if (W_curr * chosen_target > 512.0)
-            W_curr = 512.0 / chosen_target;
+        if (W_curr * chosen_target > 48.0)
+            W_curr = 48.0 / chosen_target;
     }
 
     WF_RECORD(pixel, 2u, vec4(chosen_cls, chosen_payload, M_curr, W_curr));
@@ -1100,7 +1100,7 @@ void di_spatial_mis_step(PtVertex v, uint count,
         }
         if (ok_0_of_i)
         {
-            float ncap = min(128.0 * b_0_of_i, 512.0);
+            float ncap = min(24.0 * b_0_of_i, 48.0);
             float Wn_clamped = min(Wn, ncap / max(t_0_of_i, 1.0e-6));
             float p_i_self = wf_di_rg32_target(rn);
             float denom_i = fM0 * t_0_of_i + fMi * p_i_self;
@@ -1211,6 +1211,11 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
                 continue;
             transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
             float w = light.target * inv_pdf;
+            if (use_vose)
+            {
+                float chg_bound = max(wf_luminance(d + s), 0.1);
+                w = min(w, 24.0 * chg_bound);
+            }
             if (w > 0.0 && !isinf(w) && !isnan(w) && wf_di_offer_stbn(w, u_pick, ris_total))
             {
                 ris_row = row;
@@ -1228,7 +1233,7 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
                 float rr_ref = max(rr_scale * static_di_est, (v.owner == 0u && !transient) ? 0.06 : 0.04);
                 if (ris_total < rr_ref)
                 {
-                    float p_keep = clamp(ris_total / rr_ref, 0.04, 1.0);
+                    float p_keep = clamp(ris_total / rr_ref, 0.20, 1.0);
                     if (wf_blue_scalar(pixel, 5u) < p_keep)
                         ris_total /= p_keep;
                     else
@@ -1301,14 +1306,12 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
             if (any_sun_facing)
             {
                 sun_slots = uint(min(sun_count, 2));
-                float prim_lift = lt2_first_person(v.owner)
-                    ? 0.0
-                    : (v.owner == 0u ? max(wf_lift(v.p), 0.0005) : wf_lift(v.p));
+                float prim_lift = dot(origin - v.p, v.face);
                 float cam_dist = length(pass.camera[0].xyz - v.p);
                 float front_lift = lt2_first_person(v.owner)
                     ? prim_lift
                     : max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12));
-                sun_lift_delta = front_lift - prim_lift;
+                sun_lift_delta = max(front_lift - prim_lift, 0.0);
                 back_lift_delta = -wf_lift(v.p) - prim_lift;
             }
         }
@@ -1361,6 +1364,28 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
                 uvec2 packed_curr = wf_di_pack_rg32(chosen_cls, chosen_idx, chosen_u_pack,
                     W_final, ev.target, M_out, true, false);
                 imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(packed_curr, 0u, 0u));
+                if ((own.seed.w & (WF_FLAG_LAMP_GRID | PT_FLAG_REGIR_VIS)) ==
+                    (WF_FLAG_LAMP_GRID | PT_FLAG_REGIR_VIS) &&
+                    chosen_cls == WF_DI_CLASS_STATIC)
+                {
+                    uint lamp_count = lt2_buffers[WF_BUF_LAMP_GRID].words[1u];
+                    if (lt2_buffers[WF_BUF_LAMP_GRID].words[0u] == WF_LAMP_BVH_MAGIC &&
+                        lt2_buffers[WF_BUF_LAMP_GRID].words[5u] != 0u &&
+                        chosen_idx < lamp_count)
+                    {
+                        bool cell_ok;
+                        uint cid = wf_regir_cell_id(origin, v.face, cell_ok);
+                        if (cell_ok)
+                        {
+                            uint sid = wf_lamp_bvh_subtree(chosen_idx);
+                            uint word_off = sid >> 5u;
+                            uint bit = 1u << (sid & 31u);
+                            uint vidx = cid * 4u + word_off;
+                            if ((lt2_buffers[PT_BUF_REGIR_VIS_CURR].words[vidx] & bit) == 0u)
+                                atomicOr(lt2_buffers[PT_BUF_REGIR_VIS_CURR].words[vidx], bit);
+                        }
+                    }
+                }
                 diffuse += ld;
                 specular += ls;
             }
@@ -1372,14 +1397,12 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
                 bool ok_dir = false;
                 if (spec_has_sun && chosen_cls == WF_DI_CLASS_SUN)
                 {
-                    float prim_lift = lt2_first_person(v.owner)
-                        ? 0.0
-                        : (v.owner == 0u ? max(wf_lift(v.p), 0.0005) : wf_lift(v.p));
+                    float prim_lift = dot(origin - v.p, v.face);
                     float cam_dist = length(pass.camera[0].xyz - v.p);
                     float flift = lt2_first_person(v.owner)
                         ? prim_lift
                         : max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12));
-                    dlift = back_foliage ? (-wf_lift(v.p) - prim_lift) : (flift - prim_lift);
+                    dlift = back_foliage ? (-wf_lift(v.p) - prim_lift) : max(flift - prim_lift, 0.0);
                     vdir = ev.y_or_dir;
                     vtmax = ev.reach;
                     di_is_sun = true;
@@ -1571,18 +1594,34 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
     {
         if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
         if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
+        diffuse = max(diffuse, vec3(0.0));
+        specular = max(specular, vec3(0.0));
+        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        {
+            float d_lum = wf_luminance(diffuse);
+            if (d_lum > 16.0)
+            {
+                float d_ex = d_lum - 16.0;
+                diffuse *= (16.0 + d_ex / (1.0 + d_ex * (1.0 / 16.0))) / d_lum;
+            }
+            float s_lum = wf_luminance(specular);
+            if (s_lum > 16.0)
+            {
+                float s_ex = s_lum - 16.0;
+                specular *= (16.0 + s_ex / (1.0 + s_ex * (1.0 / 16.0))) / s_lum;
+            }
+        }
         if (prim_rad)
         {
             imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px,
-                uvec4(wf_pack_rgb9e5(max(diffuse, vec3(0.0))),
-                      wf_pack_rgb9e5(max(specular, vec3(0.0))), 0u, 0u));
+                uvec4(wf_pack_rgb9e5(diffuse), wf_pack_rgb9e5(specular), 0u, 0u));
         }
         else
         {
             float s_alpha = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? v.roughness : 1.0;
             ivec2 offset = ivec2(pass.size.x, 0);
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), 0.0));
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), s_alpha));
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(diffuse, 0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(specular, s_alpha));
         }
     }
 }

@@ -320,10 +320,15 @@ void main()
                 uvec4 prev_surf = cached_prev_surf;
                 float prev_depth = uintBitsToFloat(prev_surf.z);
                 float expected = first_person ? depth0 : length(v.p - pass.previous[0].xyz);
-                float depth_tol = first_person ? 0.14 : 0.05;
+                bool depth_ok = first_person
+                    ? (abs(prev_depth - expected) <= 0.14 * max(expected, 0.001))
+                    : (v.owner == 0u
+                        ? (abs(prev_depth - expected) <= 0.05 * max(expected, 0.001))
+                        : (min(abs(prev_depth - expected), abs(prev_depth - depth0)) <=
+                           max(0.05 * max(expected, depth0), 0.04)));
                 if (prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
                     prev_surf.w == v.owner && ((prev_surf.y ^ surf0.y) & 0x7Fu) == 0u &&
-                    abs(prev_depth - expected) <= depth_tol * max(expected, 0.001))
+                    depth_ok)
                 {
                     vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy);
                     vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));
@@ -738,9 +743,14 @@ void main()
                 uvec4 prev_surf = cached_prev_surf;
                 float prev_depth = uintBitsToFloat(prev_surf.z);
                 float expected = first_person ? depth0 : length(v.p - pass.previous[0].xyz);
-                float gi_depth_tol = first_person ? 0.14 : 0.05;
+                bool gi_depth_ok = first_person
+                    ? (abs(prev_depth - expected) <= 0.14 * max(expected, 0.001))
+                    : (v.owner == 0u
+                        ? (abs(prev_depth - expected) <= 0.05 * max(expected, 0.001))
+                        : (min(abs(prev_depth - expected), abs(prev_depth - depth0)) <=
+                           max(0.05 * max(expected, depth0), 0.04)));
                 if (((prev_surf.y ^ surf0.y) & 0x7fu) == 0u && prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
-                    prev_surf.w == v.owner && abs(prev_depth - expected) <= gi_depth_tol * max(expected, 0.001))
+                    prev_surf.w == v.owner && gi_depth_ok)
                 {
                     vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy);
                     vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));

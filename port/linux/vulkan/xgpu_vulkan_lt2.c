@@ -340,10 +340,10 @@ static struct
 	uint32_t sun_probe_frame;
 	float sun_cam_prev[3], sun_fwd_prev[3];
 	int regir_on;
-	int regir_vis_parity, regir_vis_valid;
-	int32_t regir_vis_c0[3], regir_vis_c1[3];
-	uint32_t regir_vis_mesh, regir_vis_lamps;
-	uint64_t regir_vis_gen;
+	int regir_vis_parity, regir_vis_valid, regir_vis_window_frames;
+	int32_t regir_vis_c0[3], regir_vis_c1[3], regir_vis_curr_c0[3], regir_vis_curr_c1[3];
+	uint32_t regir_vis_mesh, regir_vis_lamps, regir_vis_curr_mesh, regir_vis_curr_lamps;
+	uint64_t regir_vis_gen, regir_vis_curr_gen;
 	int regir_pvs_valid;
 	uint32_t regir_pvs_gen;
 	int32_t regir_pvs_c0[3], regir_pvs_c1[3];
@@ -613,7 +613,7 @@ int xgpu_vulkan_pt_on(void)
 			pt.wf_counts = pt.wf_pixel_map = pt.wf_rays = pt.wf_ray_order = pt.wf_hits = pt.wf_model_meta =
 				pt.wf_results = pt.sharc = pt.lamp_grid = pt.regir = pt.regir_cell_pvs = NULL;
 			pt.regir_vis[0] = pt.regir_vis[1] = pt.regir_async_vis_buf = NULL;
-			pt.regir_vis_parity = pt.regir_vis_valid = pt.regir_pvs_valid = 0;
+			pt.regir_vis_parity = pt.regir_vis_valid = pt.regir_vis_window_frames = pt.regir_pvs_valid = 0;
 			pt.regir_async_has_pvs = 0;
 			pt.regir_async_pvs_gen = pt.regir_pvs_gen = 0;
 			pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_ray_order_rays = 0;
@@ -4290,7 +4290,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	uint32_t sharc_groups[3] = { 262144u / 64u, 1u, 1u };
 	uint32_t sharc_params[4] = { 0u, 64u, 180u, 0u };
 	int writes_di[8];
-	int writes_di_raygen[20];
+	int writes_di_raygen[24];
 	int writes_di_vis[4];
 	int di_vis_wc = 3;
 	int writes_trace[8];
@@ -4910,13 +4910,42 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				}
 			}
 
-			/* 2. Online visibility feedback: clear CURR buffer for di_vis; compute PREV shift for regir_build. */
+			/* 2. Online visibility feedback (4-frame rolling window):
+			 * Accumulate vis_mask + occ_mask over 4 frames (a full ver_cadence cycle) before
+			 * swapping PREV/CURR so converged visible pixels never oscillate out of vis_mask. */
 			if (use_di_vis_early && pt.regir_vis[regir_vis_curr_idx])
 			{
+				int same_scene = !frame->cut && pt.regir_vis_curr_mesh == regir_bsp_mesh &&
+					pt.regir_vis_curr_lamps == regir_lamp_count && pt.regir_vis_curr_gen == generation;
+				int grid_shifted = memcmp(pt.regir_vis_curr_c0, regir_c0_grid, sizeof(regir_c0_grid)) != 0 ||
+					memcmp(pt.regir_vis_curr_c1, regir_c1_grid, sizeof(regir_c1_grid)) != 0;
+				int need_clear = (pt.regir_vis_window_frames <= 0) || !same_scene || grid_shifted;
+
+				/* On a smooth cell-grid shift, promote the accumulated CURR window to PREV
+				 * before clearing the other buffer so moving across a 3 wu cell never drops vis. */
+				if (need_clear && same_scene && grid_shifted && pt.regir_vis_window_frames > 0)
+				{
+					pt.regir_vis_parity = regir_vis_curr_idx;
+					vis_prev_idx = pt.regir_vis_parity;
+					regir_vis_curr_idx = vis_prev_idx ^ 1;
+					pt.regir_vis_valid = 1;
+					memcpy(pt.regir_vis_c0, pt.regir_vis_curr_c0, sizeof(pt.regir_vis_c0));
+					memcpy(pt.regir_vis_c1, pt.regir_vis_curr_c1, sizeof(pt.regir_vis_c1));
+					pt.regir_vis_mesh = pt.regir_vis_curr_mesh;
+					pt.regir_vis_lamps = pt.regir_vis_curr_lamps;
+					pt.regir_vis_gen = pt.regir_vis_curr_gen;
+					pt.regir_vis_window_frames = 0;
+				}
+				else if (need_clear)
+				{
+					pt.regir_vis_window_frames = 0;
+				}
+
 				xgpu_vulkan_lt2_set_buffer(frame, PT_BUF_REGIR_VIS_CURR, pt.regir_vis[regir_vis_curr_idx]);
-				if (lt2_fill(frame, PT_BUF_REGIR_VIS_CURR, 0u, regir_aux_bytes, 0u, NULL))
+				if (!need_clear || lt2_fill(frame, PT_BUF_REGIR_VIS_CURR, 0u, regir_aux_bytes, 0u, NULL))
 				{
 					wf.seed[3] |= PT_FLAG_REGIR_VIS;
+					writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(PT_BUF_REGIR_VIS_CURR);
 					writes_di_vis[di_vis_wc++] = LT2_WRITES_BUFFER(PT_BUF_REGIR_VIS_CURR);
 					regir_vis_recording = 1;
 				}
@@ -4976,11 +5005,14 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				xgpu_vulkan_lt2_bake_lamps() && xgpu_vulkan_lt2_bake_lamp_bvh())
 			{
 				struct pt_wf_args next_wf = wf;
+				int next_use_curr = regir_vis_recording &&
+					(!pt.regir_vis_valid || (pt.regir_vis_window_frames + 1) >= 4);
+				int next_has_vis = next_use_curr || have_vis_prev;
 
 				next_wf.seed[0] = wf.seed[0] + 1u;
-				next_wf.wf[0] = (have_cell_pvs ? 1u : 0u) | (regir_vis_recording ? 2u : 0u);
-				next_wf.wf[1] = 0u;
-				next_wf.wf[2] = 0u;
+				next_wf.wf[0] = (have_cell_pvs ? 1u : 0u) | (next_has_vis ? 2u : 0u);
+				next_wf.wf[1] = (!next_use_curr && have_vis_prev) ? shift0 : 0u;
+				next_wf.wf[2] = (!next_use_curr && have_vis_prev) ? shift1 : 0u;
 				memcpy(pt.regir_async_own, &next_wf, sizeof(pt.regir_async_own));
 				pt.regir_async_eye[0] = eye[0];
 				pt.regir_async_eye[1] = eye[1];
@@ -4990,7 +5022,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				pt.regir_async_gen = generation;
 				pt.regir_async_pvs_gen = pvs_gen;
 				pt.regir_async_has_pvs = have_cell_pvs;
-				pt.regir_async_vis_buf = regir_vis_recording ? pt.regir_vis[regir_vis_curr_idx] : NULL;
+				pt.regir_async_vis_buf = next_use_curr ? pt.regir_vis[regir_vis_curr_idx] :
+					(have_vis_prev ? pt.regir_vis[vis_prev_idx] : NULL);
 				pt.regir_async_pending = 1;
 			}
 		}
@@ -5375,13 +5408,23 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	pt.wf_ran_this_frame = 1;
 	if (regir_vis_recording)
 	{
-		pt.regir_vis_parity = regir_vis_curr_idx;
-		pt.regir_vis_valid = 1;
-		memcpy(pt.regir_vis_c0, regir_c0_grid, sizeof(regir_c0_grid));
-		memcpy(pt.regir_vis_c1, regir_c1_grid, sizeof(regir_c1_grid));
-		pt.regir_vis_mesh = regir_bsp_mesh;
-		pt.regir_vis_lamps = regir_lamp_count;
-		pt.regir_vis_gen = generation;
+		memcpy(pt.regir_vis_curr_c0, regir_c0_grid, sizeof(regir_c0_grid));
+		memcpy(pt.regir_vis_curr_c1, regir_c1_grid, sizeof(regir_c1_grid));
+		pt.regir_vis_curr_mesh = regir_bsp_mesh;
+		pt.regir_vis_curr_lamps = regir_lamp_count;
+		pt.regir_vis_curr_gen = generation;
+		pt.regir_vis_window_frames++;
+		if (!pt.regir_vis_valid || pt.regir_vis_window_frames >= 4)
+		{
+			pt.regir_vis_parity = regir_vis_curr_idx;
+			pt.regir_vis_valid = 1;
+			memcpy(pt.regir_vis_c0, regir_c0_grid, sizeof(regir_c0_grid));
+			memcpy(pt.regir_vis_c1, regir_c1_grid, sizeof(regir_c1_grid));
+			pt.regir_vis_mesh = regir_bsp_mesh;
+			pt.regir_vis_lamps = regir_lamp_count;
+			pt.regir_vis_gen = generation;
+			pt.regir_vis_window_frames = 0;
+		}
 	}
 	pt_di_remember(frame, number, generation);
 	if (use_secondary)

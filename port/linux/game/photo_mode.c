@@ -35,6 +35,8 @@ Features:
 #include "text/font_group.h"
 #include "demo.h"
 #include "lt_lights.h"
+#include "networking/network_game_globals.h"
+#include "networking/network_server_manager.h"
 #include "network_chat.h"
 #include "network_coop.h"
 #include "photo_mode.h"
@@ -286,9 +288,16 @@ int photo_mode_available(void)
 #endif
 	if (demo_playing())
 		return 1;
-	return game_connection() == _game_connection_local &&
-		!network_coop_active() &&
-		local_player_count() == 1;
+	if (game_connection() == _game_connection_local)
+		return !network_coop_active() && local_player_count() == 1;
+	if (game_connection() == _game_connection_network_server && !network_coop_active() &&
+		local_player_count() == 1)
+	{
+		struct network_game_server *server = global_network_game_server_get();
+
+		return server != NULL && network_game_server_port_remote_machine_count(server, FALSE) == 0;
+	}
+	return 0;
 }
 
 int photo_mode_active(void)

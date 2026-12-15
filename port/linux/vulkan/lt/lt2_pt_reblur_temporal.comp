@@ -374,10 +374,12 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, bool ch
             float q_depth = uintBitsToFloat(q_surf.z);
             vec3 q_face = lt2_unfold(unpackSnorm2x16(q_surf.x));
             uint q_owner = q_surf.w;
-            uint q_mtag = q_surf.y & 0x7Fu;
+            uint q_mtag = q_surf.y & 0x3Fu;
             float depth_tol = max(0.06, 0.08 * q_depth);
             float fb_depth_tol = max(0.14, 0.18 * q_depth);
-            int ox_max = (rel_q.x & 1) != 0 ? 1 : 0;
+            bool checker_odd_phase_even_x = checker_di && frame_bit == 1u && (rel_q.x & 1) == 0;
+            int ox_min = checker_odd_phase_even_x ? -1 : 0;
+            int ox_max = checker_odd_phase_even_x ? 0 : ((rel_q.x & 1) != 0 ? 1 : 0);
             int oy_max = (rel_q.y & 1) != 0 ? 1 : 0;
             vec3 gi_sum = vec3(0.0), gi_fb = vec3(0.0);
             vec3 sp_sum = vec3(0.0), sp_fb = vec3(0.0);
@@ -386,7 +388,7 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, bool ch
             for (int oy = 0; oy <= oy_max; ++oy)
             {
                 int hy = clamp(hq.y + oy - h0.y + 1, 0, 6);
-                for (int ox = 0; ox <= ox_max; ++ox)
+                for (int ox = ox_min; ox <= ox_max; ++ox)
                 {
                     int hx = clamp(hq.x + ox - h0.x + 1, 0, 6);
                     int hidx = hy * 7 + hx;
@@ -402,7 +404,7 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, bool ch
                         continue;
                     uvec2 ind = s_half_ind[hidx];
                     float bw = 1.0 / (1.0 + dd * 4.0);
-                    bool strict = ((as.y & 0x7Fu) == q_mtag) && dd <= depth_tol && nd >= 0.90;
+                    bool strict = ((as.y & 0x3Fu) == q_mtag) && dd <= depth_tol && nd >= 0.90;
                     if (gi_el && ind.x != 0xFFFFFFFFu)
                     {
                         vec3 gc = pt_unpack_rgb9e5(ind.x);
@@ -566,7 +568,7 @@ void main()
         point = pass.camera[0].xyz + lt2_pixel_ray(p, surf.w) * depth;
         face = f16vec3(lt2_unfold(unpackSnorm2x16(surf.x)));
         roughness = float16_t(float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0));
-        mat_tag = surf.y & 0x7Fu;
+        mat_tag = surf.y & 0x3Fu;
         uint motion_word = 0u;
         if (world)
         {
@@ -629,7 +631,7 @@ void main()
                     continue;
                 uvec4 ps = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, q);
                 // GEOMETRY-ONLY bilateral gate (NEVER reject on bump normal surf.y >> 16!).
-                if (ps.z == 0u || ps.w != surf.w || (ps.y & 0x7Fu) != mat_tag)
+                if (ps.z == 0u || ps.w != surf.w || (ps.y & 0x3Fu) != mat_tag)
                     continue;
                 f16vec3 pface = (ps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(ps.x)));
                 if (dot(face, pface) <= 0.90hf)
@@ -747,15 +749,7 @@ void main()
             taps = 1.0;
             gloss_taps = px_has_spec ? 1.0 : 0.0;
 
-            float y0 = float(dot(curr_d, luma16));
-            nbr_m1_d = y0; nbr_m2_d = y0 * y0; nbr_w_d = 1.0; nbr_cnt_d = 1;
-            if (px_has_spec)
-            {
-                float ys0 = float(dot(curr_s, luma16));
-                nbr_m1_s = ys0; nbr_m2_s = ys0 * ys0; nbr_w_s = 1.0; nbr_cnt_s = 1;
-            }
-
-            // 3x3 anchor neighborhood stats from LDS (pure LDS, 0 VRAM loads).
+            // Leave-one-out 3x3 anchor neighborhood stats from LDS (excluding center; 0 VRAM loads).
             for (int dy = -1; dy <= 1; ++dy)
             {
                 for (int dx = -1; dx <= 1; ++dx)
@@ -770,7 +764,7 @@ void main()
                         continue;
                     int hslot = lxy.y * 7 + lxy.x;
                     uvec4 as = s_half_surf[hslot];
-                    if (as.z == 0u || as.w != surf.w || (as.y & 0x7Fu) != mat_tag)
+                    if (as.z == 0u || as.w != surf.w || (as.y & 0x3Fu) != mat_tag)
                         continue;
                     f16vec3 af = (as.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(as.x)));
                     if (dot(face, af) < 0.90hf)
@@ -841,7 +835,7 @@ void main()
                     }
                 }
 
-                if ((as.y & 0x7Fu) != mat_tag || fdot < 0.90hf)
+                if ((as.y & 0x3Fu) != mat_tag || fdot < 0.90hf)
                     continue;
                 bool same_depth = dd <= depth_tol;
                 if (!same_depth)
@@ -900,14 +894,7 @@ void main()
             pt_eval_half_pixel(p, surf, h0, px_has_spec, checker_di, frame_bit, curr_d, curr_s, curr_thit);
             taps = 1.0;
             gloss_taps = px_has_spec ? 1.0 : 0.0;
-            float y0 = float(dot(curr_d, luma16));
-            nbr_m1_d = y0; nbr_m2_d = y0 * y0; nbr_w_d = 1.0; nbr_cnt_d = 1;
-            if (px_has_spec)
-            {
-                float ys0 = float(dot(curr_s, luma16));
-                nbr_m1_s = ys0; nbr_m2_s = ys0 * ys0; nbr_w_s = 1.0; nbr_cnt_s = 1;
-            }
-            // Supplement variance estimate from local half-res indirect anchors in LDS.
+            // Leave-one-out 3x3 neighborhood stats from surrounding half-res anchors in LDS.
             ivec2 base_h = (p - pass.rectangle.xy) >> 1;
             for (int dy = -1; dy <= 1; ++dy)
             {
@@ -923,7 +910,13 @@ void main()
                         continue;
                     int hslot = lxy.y * 7 + lxy.x;
                     uvec4 as = s_half_surf[hslot];
-                    if (as.z == 0u || as.w != surf.w || (as.y & 0x7Fu) != mat_tag)
+                    if (as.z == 0u || as.w != surf.w || (as.y & 0x3Fu) != mat_tag)
+                        continue;
+                    f16vec3 af = (as.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(as.x)));
+                    if (dot(face, af) < 0.85hf)
+                        continue;
+                    float ad = uintBitsToFloat(as.z);
+                    if (abs(ad - depth) > max(0.08 * depth, 0.05))
                         continue;
                     ivec2 prim_q = checker_di
                         ? ivec2(nh.x, min(nh.y * 2, rect_sz.y - 1))
@@ -933,6 +926,16 @@ void main()
                     vec3 dq = pt_unpack_rgb9e5(pr.x) + (ind.x != 0xFFFFFFFFu ? pt_unpack_rgb9e5(ind.x) : vec3(0.0));
                     float yd = reblur_luminance(dq);
                     nbr_m1_d += yd; nbr_m2_d += yd * yd; nbr_w_d += 1.0; nbr_cnt_d += 1;
+                    if (px_has_spec)
+                    {
+                        float16_t a_rough = float16_t(float((as.y >> 7u) & 0xFFu) * (1.0 / 255.0));
+                        if (abs(a_rough - roughness) <= 0.16hf)
+                        {
+                            vec3 sq = pt_unpack_rgb9e5(pr.y) + (ind.y != 0xFFFFFFFFu ? pt_unpack_rgb9e5(ind.y) : vec3(0.0));
+                            float ys = reblur_luminance(sq);
+                            nbr_m1_s += ys; nbr_m2_s += ys * ys; nbr_w_s += 1.0; nbr_cnt_s += 1;
+                        }
+                    }
                 }
             }
         }
@@ -942,6 +945,9 @@ void main()
             vec3 sum_d = vec3(0.0), sum_s = vec3(0.0);
             vec3 sum_d_fb = vec3(0.0), sum_s_fb = vec3(0.0);
             float taps_fb = 0.0, gloss_fb = 0.0;
+            float fb_m1_d = 0.0, fb_m2_d = 0.0, fb_w_d = 0.0;
+            float fb_m1_s = 0.0, fb_m2_s = 0.0, fb_w_s = 0.0;
+            int fb_cnt_d = 0, fb_cnt_s = 0;
             float th_sum = 0.0, th_w = 0.0;
             for (int idx = 0; idx < 4; ++idx)
             {
@@ -957,27 +963,49 @@ void main()
                 float dd = abs(qd - depth);
                 f16vec3 qf = (qs.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(qs.x)));
                 float16_t fdot = dot(face, qf);
-                if (fdot < 0.65hf || dd > fb_depth_tol)
+                if (fdot < 0.65hf)
+                    continue;
+                bool valid_fb = !have_hist && dd <= fb_depth_tol;
+                bool valid_strict = ((qs.y & 0x3Fu) == mat_tag) && (fdot >= 0.90hf);
+                if (valid_strict)
+                {
+                    bool same_depth = dd <= max(0.03 * depth, 0.02);
+                    if (!same_depth)
+                    {
+                        if (!world)
+                            valid_strict = false;
+                        else
+                        {
+                            vec3 q_rel = lt2_pixel_ray(q, qs.w) * qd;
+                            if (abs(dot(q_rel, face32) - plane_c) > plane_tol_s)
+                                valid_strict = false;
+                        }
+                    }
+                }
+                if (!valid_fb && !valid_strict)
                     continue;
                 f16vec3 q_diff, q_spec;
                 float q_thit;
                 pt_eval_half_pixel(q, qs, h0, px_has_spec, true, frame_bit, q_diff, q_spec, q_thit);
-                float fbw = 1.0 / (1.0 + dd * 4.0);
-                if (!have_hist)
+                float yd = float(dot(q_diff, luma16));
+                float ys = px_has_spec ? float(dot(q_spec, luma16)) : 0.0;
+                if (valid_fb)
                 {
+                    float fbw = 1.0 / (1.0 + dd * 4.0);
                     sum_d_fb += fbw * vec3(q_diff);
                     taps_fb += fbw;
+                    fb_m1_d += yd; fb_m2_d += yd * yd; fb_w_d += 1.0; fb_cnt_d += 1;
                     if (px_has_spec)
                     {
                         sum_s_fb += fbw * vec3(q_spec);
                         gloss_fb += fbw;
+                        fb_m1_s += ys; fb_m2_s += ys * ys; fb_w_s += 1.0; fb_cnt_s += 1;
                     }
                 }
-                if ((qs.y & 0x7Fu) != mat_tag || fdot < 0.90hf || dd > max(0.03 * depth, 0.02))
+                if (!valid_strict)
                     continue;
                 sum_d += vec3(q_diff);
                 taps += 1.0;
-                float yd = float(dot(q_diff, luma16));
                 nbr_m1_d += yd; nbr_m2_d += yd * yd; nbr_w_d += 1.0; nbr_cnt_d += 1;
                 if (px_has_spec)
                 {
@@ -986,7 +1014,6 @@ void main()
                     {
                         sum_s += vec3(q_spec);
                         gloss_taps += 1.0;
-                        float ys = float(dot(q_spec, luma16));
                         nbr_m1_s += ys; nbr_m2_s += ys * ys; nbr_w_s += 1.0; nbr_cnt_s += 1;
                         if (q_thit > 0.0)
                         {
@@ -999,13 +1026,19 @@ void main()
             if (taps > 0.0)
                 curr_d = f16vec3(clamp(sum_d / taps, vec3(0.0), vec3(65000.0)));
             else if (!have_hist && taps_fb > 0.0)
+            {
                 curr_d = f16vec3(clamp(sum_d_fb / taps_fb, vec3(0.0), vec3(65000.0)));
+                nbr_m1_d = fb_m1_d; nbr_m2_d = fb_m2_d; nbr_w_d = fb_w_d; nbr_cnt_d = fb_cnt_d;
+            }
             if (px_has_spec)
             {
                 if (gloss_taps > 0.0)
                     curr_s = f16vec3(clamp(sum_s / gloss_taps, vec3(0.0), vec3(65000.0)));
                 else if (!have_hist && gloss_fb > 0.0)
+                {
                     curr_s = f16vec3(clamp(sum_s_fb / gloss_fb, vec3(0.0), vec3(65000.0)));
+                    nbr_m1_s = fb_m1_s; nbr_m2_s = fb_m2_s; nbr_w_s = fb_w_s; nbr_cnt_s = fb_cnt_s;
+                }
                 if (th_w > 0.0)
                     curr_thit = th_sum / th_w;
             }
@@ -1027,13 +1060,7 @@ void main()
             ivec2 sp_c = (sp_sz.x < pass.size.x) ? clamp((p - pass.rectangle.xy) >> 1, ivec2(0), sp_sz - 1) : p;
             curr_thit = reblur_extract_spec_res_thit(sp_c, p, surf);
         }
-        float y0 = float(dot(curr_d, luma16));
-        nbr_m1_d = y0; nbr_m2_d = y0 * y0; nbr_w_d = 1.0; nbr_cnt_d = 1;
-        if (px_has_spec)
-        {
-            float ys0 = float(dot(curr_s, luma16));
-            nbr_m1_s = ys0; nbr_m2_s = ys0 * ys0; nbr_w_s = 1.0; nbr_cnt_s = 1;
-        }
+        // Leave-one-out 4-cardinal neighborhood stats (excluding center).
         for (int idx = 0; idx < 4; ++idx)
         {
             int dx = (idx == 0) ? -1 : ((idx == 1) ? 1 : 0);
@@ -1042,7 +1069,7 @@ void main()
             if (!inside(q, pass.rectangle))
                 continue;
             uvec4 qs = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-            if (qs.z == 0u || qs.w != surf.w || (qs.y & 0x7Fu) != mat_tag)
+            if (qs.z == 0u || qs.w != surf.w || (qs.y & 0x3Fu) != mat_tag)
                 continue;
             float yd = reblur_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, q).rgb, vec3(0.0)));
             nbr_m1_d += yd; nbr_m2_d += yd * yd; nbr_w_d += 1.0; nbr_cnt_d += 1;
@@ -1114,7 +1141,7 @@ void main()
                         if (!(vls > 0.0))
                             continue;
                         uvec4 vps = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, qv);
-                        if (vps.z == 0u || vps.w != surf.w || (vps.y & 0x7Fu) != mat_tag)
+                        if (vps.z == 0u || vps.w != surf.w || (vps.y & 0x3Fu) != mat_tag)
                             continue;
                         f16vec3 vface = (vps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(vps.x)));
                         if (dot(face, vface) <= 0.94hf)
@@ -1166,7 +1193,7 @@ void main()
         }
     }
 
-    // ---------- Soft Firefly Clamping (Zero Dark Bias) + 3x3 Spatial Variance ----------
+    // ---------- Leave-One-Out Soft Firefly Clamping + 3x3 Spatial Variance ----------
     float nbr_mean_d = (nbr_w_d > 0.0) ? (nbr_m1_d / nbr_w_d) : float(dot(curr_d, luma16));
     float nbr_var_d = (nbr_w_d > 0.0) ? max(0.0, nbr_m2_d / nbr_w_d - nbr_mean_d * nbr_mean_d) : 0.0;
     float nbr_std_d = sqrt(nbr_var_d);
@@ -1174,9 +1201,10 @@ void main()
     if (nbr_cnt_d >= 2)
     {
         float y_curr_d = float(dot(curr_d, luma16));
-        float ref_d = have_hist ? max(nbr_mean_d, float(dot(d_hist, luma16))) : nbr_mean_d;
-        float ff_cap_d = max(nbr_mean_d + 3.0 * max(nbr_std_d, 0.10 * nbr_mean_d + 0.015),
-            2.2 * ref_d + 0.08);
+        float slow_y_hist_d = float(dot(d_hist, luma16));
+        float ref_d = have_hist ? min(max(nbr_mean_d, slow_y_hist_d), 2.0 * nbr_mean_d + 0.05) : nbr_mean_d;
+        float ff_cap_d = max(nbr_mean_d + 2.5 * max(nbr_std_d, 0.12 * nbr_mean_d + 0.015),
+            2.5 * ref_d + 0.06);
         if (y_curr_d > ff_cap_d && y_curr_d > 1.0e-5)
         {
             float excess = y_curr_d - ff_cap_d;
@@ -1192,9 +1220,10 @@ void main()
     if (px_has_spec && nbr_cnt_s >= 2)
     {
         float y_curr_s = float(dot(curr_s, luma16));
-        float ref_s = have_spec_hist ? max(nbr_mean_s, float(dot(s_hist, luma16))) : nbr_mean_s;
-        float ff_cap_s = max(nbr_mean_s + 2.8 * max(nbr_std_s, 0.12 * nbr_mean_s + 0.02),
-            2.2 * ref_s + 0.10);
+        float slow_y_hist_s = float(dot(s_hist, luma16));
+        float ref_s = have_spec_hist ? min(max(nbr_mean_s, slow_y_hist_s), 2.0 * nbr_mean_s + 0.05) : nbr_mean_s;
+        float ff_cap_s = max(nbr_mean_s + 2.4 * max(nbr_std_s, 0.15 * nbr_mean_s + 0.02),
+            2.5 * ref_s + 0.08);
         if (y_curr_s > ff_cap_s && y_curr_s > 1.0e-5)
         {
             float excess = y_curr_s - ff_cap_s;
@@ -1203,21 +1232,22 @@ void main()
         }
     }
 
-    // ---------- Dual-EMA Antilag & Variance Estimation (Diffuse) ----------
-    float max_len_d = is_fp ? 5.0 : (world ? 16.0 : 8.0);
+    // ---------- Spatially-Stabilized Dual-EMA Antilag & Variance Estimation (Diffuse) ----------
+    float max_len_d = is_fp ? 6.0 : (world ? 20.0 : 12.0);
     float len_d_next = have_hist ? min(len_d_hist + 1.0, max_len_d) : 1.0;
     float alpha_slow_d = 1.0 / max(len_d_next, 1.0);
-    float alpha_fast_d = max(alpha_slow_d, 0.35);
+    float alpha_fast_d = max(alpha_slow_d, 0.28);
 
     float Y_curr_d = float(dot(curr_d, luma16));
+    float Y_inst_d = (nbr_cnt_d >= 2) ? mix(Y_curr_d, nbr_mean_d, 0.65) : Y_curr_d;
     float slow_Y_d = have_hist ? float(dot(d_hist, luma16)) : Y_curr_d;
-    float fast_Y_d = have_hist ? mix(max(mom_hist.x, 0.0), Y_curr_d, alpha_fast_d) : Y_curr_d;
+    float fast_Y_d = have_hist ? mix(max(mom_hist.x, 0.0), Y_inst_d, alpha_fast_d) : Y_inst_d;
     float var_d_prev = have_hist ? max(mom_hist.y, 0.0) : nbr_var_d;
     float peak_Y_d = max(slow_Y_d, fast_Y_d);
-    float sigma_d = min(sqrt(max(var_d_prev, 1.0e-5)), 0.35 * peak_Y_d + 0.04) + 0.06 * peak_Y_d + 0.005;
-    float lag_d = have_hist ? smoothstep(0.60 * sigma_d, 1.55 * sigma_d, abs(fast_Y_d - slow_Y_d)) : 0.0;
-    float alpha_eff_d = mix(alpha_slow_d, max(alpha_fast_d, 0.72), lag_d);
-    len_d_next = mix(len_d_next, min(len_d_next, 1.5), lag_d);
+    float sigma_d = 0.75 * sqrt(max(max(var_d_prev, nbr_var_d), 1.0e-5)) + 0.10 * peak_Y_d + 0.008;
+    float lag_d = have_hist ? smoothstep(1.1 * sigma_d, 2.4 * sigma_d, abs(fast_Y_d - slow_Y_d)) : 0.0;
+    float alpha_eff_d = mix(alpha_slow_d, max(alpha_fast_d, 0.65), lag_d);
+    len_d_next = mix(len_d_next, min(len_d_next, 2.0), lag_d);
 
     if (have_hist && !px_active)
     {
@@ -1228,7 +1258,7 @@ void main()
             fast_Y_d = max(mom_hist.x, 0.0);
         }
         else if (len_d_hist >= 4.0)
-            alpha_eff_d = mix(0.65 * alpha_slow_d, max(alpha_fast_d, 0.72), lag_d);
+            alpha_eff_d = mix(0.65 * alpha_slow_d, max(alpha_fast_d, 0.65), lag_d);
     }
 
     // Softly pull ghosting history toward the 3x3 spatial luminance range on fast shadow/light changes.
@@ -1257,7 +1287,7 @@ void main()
         var_d_out = mix(var_d_prev, max(inst_var_d, 0.35 * nbr_var_d), max(alpha_eff_d, 0.15));
     var_d_out = clamp(max(var_d_out, lag_d * (fast_Y_d - slow_Y_d) * (fast_Y_d - slow_Y_d)), 0.0, 64.0);
 
-    // ---------- Dual-EMA Antilag & Variance Estimation (Specular) ----------
+    // ---------- Spatially-Stabilized Dual-EMA Antilag & Variance Estimation (Specular) ----------
     f16vec3 spec_out = f16vec3(0.0hf);
     float fast_Y_s = 0.0;
     float var_s_out = 0.0;
@@ -1268,16 +1298,17 @@ void main()
         float max_len_s = is_fp ? 4.0 : mix(4.0, 12.0, clamp(float(roughness), 0.0, 1.0));
         len_s_next = have_spec_hist ? min(len_s_hist + 1.0, max_len_s) : 1.0;
         float alpha_slow_s = 1.0 / max(len_s_next, 1.0);
-        float alpha_fast_s = max(alpha_slow_s, 0.35);
+        float alpha_fast_s = max(alpha_slow_s, 0.28);
 
         float Y_curr_s = float(dot(curr_s, luma16));
+        float Y_inst_s = (nbr_cnt_s >= 2) ? mix(Y_curr_s, nbr_mean_s, 0.65) : Y_curr_s;
         float slow_Y_s = have_spec_hist ? float(dot(s_hist, luma16)) : Y_curr_s;
-        fast_Y_s = have_spec_hist ? mix(fast_Ys_hist, Y_curr_s, alpha_fast_s) : Y_curr_s;
+        fast_Y_s = have_spec_hist ? mix(fast_Ys_hist, Y_inst_s, alpha_fast_s) : Y_inst_s;
         float peak_Y_s = max(slow_Y_s, fast_Y_s);
-        float sigma_s = min(sqrt(max(nbr_var_s, 1.0e-5)), 0.40 * peak_Y_s + 0.05) + 0.08 * peak_Y_s + 0.006;
-        float lag_s = have_spec_hist ? smoothstep(0.65 * sigma_s, 1.65 * sigma_s, abs(fast_Y_s - slow_Y_s)) : 0.0;
-        float alpha_eff_s = mix(alpha_slow_s, max(alpha_fast_s, 0.72), lag_s);
-        len_s_next = mix(len_s_next, min(len_s_next, 1.5), lag_s);
+        float sigma_s = 0.75 * sqrt(max(nbr_var_s, 1.0e-5)) + 0.12 * peak_Y_s + 0.010;
+        float lag_s = have_spec_hist ? smoothstep(1.1 * sigma_s, 2.4 * sigma_s, abs(fast_Y_s - slow_Y_s)) : 0.0;
+        float alpha_eff_s = mix(alpha_slow_s, max(alpha_fast_s, 0.65), lag_s);
+        len_s_next = mix(len_s_next, min(len_s_next, 2.0), lag_s);
 
         if (have_spec_hist && !px_active)
         {
@@ -1288,14 +1319,16 @@ void main()
                 fast_Y_s = fast_Ys_hist;
             }
             else if (len_s_hist >= 3.0)
-                alpha_eff_s = mix(0.60 * alpha_slow_s, max(alpha_fast_s, 0.72), lag_s);
+                alpha_eff_s = mix(0.60 * alpha_slow_s, max(alpha_fast_s, 0.65), lag_s);
         }
 
         spec_out = have_spec_hist ? mix(s_hist, curr_s, float16_t(alpha_eff_s)) : curr_s;
         float Y_out_s = float(dot(spec_out, luma16));
         float dev_s = Y_curr_s - Y_out_s;
         float inst_var_s = min(dev_s * dev_s, 64.0);
-        if (len_s_next < 4.0 && nbr_cnt_s >= 2)
+        if (!have_spec_hist)
+            var_s_out = max(nbr_var_s, 0.25 * Y_out_s * Y_out_s + 0.004);
+        else if (len_s_next < 4.0 && nbr_cnt_s >= 2)
             var_s_out = max(nbr_var_s, inst_var_s);
         else
             var_s_out = max(inst_var_s, 0.5 * nbr_var_s);
