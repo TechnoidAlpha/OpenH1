@@ -2042,12 +2042,7 @@ static const struct config_setting config_settings[] =
 		"(the stock game draws it on the body only): it shows as the shield\n"
 		"takes hits and fades after them; a full shield untouched shows none.\n"
 		"An overshield stays lit on the arms with display.overshield_effect.", _scope_player },
-#ifdef HALO_VR
-	/* (the VR build's on: in the headset, your body under you, port/linux/README.md "Your body") */
 	{ "display.first_person_legs", _config_boolean, "true", "HALO_FIRST_PERSON_LEGS", _environment_value, _platform_all,
-#else
-	{ "display.first_person_legs", _config_boolean, "false", "HALO_FIRST_PERSON_LEGS", _environment_value, _platform_all,
-#endif
 		"Your own legs in first person, seen looking down: your body as others\n"
 		"see it, drawn but its head and arms, moving as it moves, with its shadow.", _scope_player },
 	{ "display.overshield_effect", _config_boolean, "true", "HALO_OVERSHIELD_EFFECT", _environment_value, _platform_all,
