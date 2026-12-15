@@ -15,6 +15,8 @@ Who does what:
   remap asks, says TRUE while it is made. The network carries the vehicles to
   the clients, as it carries the Pelicans.
 - The host seats a slot in one at a match second (the switch's second form).
+- The fire takes them (the host's): a made vehicle the fire's front has
+  passed is ended once no living player rides it (royale_vehicles_fire).
 - The host logs each made vehicle each match second, and at once when its
   dead bit, its riders or its side of the fire's front changes; every machine
   logs its count of vehicles by kind at match second 60 and at RESULTS' first
@@ -72,6 +74,8 @@ struct royale_vehicles_watched
 {
 	long object_index; /* NONE: not made */
 	short kind;
+	/* (the host's) the fire has taken it */
+	boolean taken;
 	/* what the last line said: gone (logged once), its dead bit, behind the
 	front, its riders */
 	boolean gone;
@@ -410,6 +414,76 @@ static void royale_vehicles_riders(
 	}
 }
 
+/* ---- the fire (the host's) */
+
+/* whether a player rides the vehicle alive */
+static boolean royale_vehicles_living_rider(
+	long vehicle_index)
+{
+	long child_index;
+
+	for (child_index = object_get(vehicle_index)->object.first_child_object_index; child_index != NONE;
+		child_index = object_get(child_index)->object.next_object_index)
+	{
+		struct object_datum *child = object_get(child_index);
+
+		if (TEST_FLAG(_object_mask_unit, child->object.type) &&
+			((struct unit_datum *)child)->unit.player_index != NONE &&
+			!TEST_FLAG(child->object.damage_flags, _object_dead_bit))
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* each made vehicle whose origin the fire's front has passed, once no player
+rides it alive (the fire's own damage takes a rider first, royale_beam.c, so
+their death is the fire's in the bots' tally): ended as a script's act of god
+ends a unit, out of the scores (unit_kill_no_statistics, as Duel's ends).
+object_damage_update turns it into a kill outright, which depletes even a body
+of no vitality (the Warthog's): the dead bit set, a rider left killed by the
+game's own rule (damage.c's object_deplete_body), the wreck left where it is.
+The network carries the death to the clients. Woken each tick until it is dead:
+an inactive object is not updated */
+static void royale_vehicles_fire(
+	void)
+{
+	short index;
+
+	for (index = 0; index < royale_vehicles.count; index++)
+	{
+		struct royale_vehicles_watched *vehicle = &royale_vehicles.vehicles[index];
+		struct object_datum *object;
+		char riders[ROYALE_VEHICLES_RIDERS_TEXT];
+		real_point3d origin;
+		real depth;
+
+		if (vehicle->object_index == NONE || vehicle->gone)
+			continue;
+		object = object_try_and_get(vehicle->object_index);
+		if (!object || !TEST_FLAG(_object_mask_vehicle, object->object.type) ||
+			TEST_FLAG(object->object.damage_flags, _object_dead_bit))
+		{
+			continue;
+		}
+		if (vehicle->taken)
+		{
+			object_activate(vehicle->object_index);
+			continue;
+		}
+		depth = royale_beam_depth(object_get_origin(vehicle->object_index, &origin));
+		if (depth <= 0.0f || royale_vehicles_living_rider(vehicle->object_index))
+			continue;
+		vehicle->taken = TRUE;
+		royale_vehicles_riders(vehicle->object_index, riders, (short)sizeof(riders));
+		platform_log("royale vehicles: %d taken by the fire at second %ld depth %.1f (act of god), riders [%s]", index,
+			royale_vehicles_second(), depth, riders);
+		unit_kill_no_statistics(vehicle->object_index);
+		object_activate(vehicle->object_index);
+	}
+}
+
 /* each vehicle watched: its line each match second, and at once when its
 dead bit, its riders or its side of the front changes; gone once */
 static void royale_vehicles_watch(
@@ -526,6 +600,8 @@ void royale_vehicles_tick(
 		{
 			royale_vehicles_seat();
 		}
+		if (royale_vehicles.made)
+			royale_vehicles_fire();
 	}
 	else if (phase != ROYALE_PHASE_LOBBY && second != royale_vehicles.last_second)
 	{
@@ -573,6 +649,7 @@ void royale_vehicles_reset(
 
 		vehicle->object_index = NONE;
 		vehicle->kind = NONE;
+		vehicle->taken = FALSE;
 		vehicle->gone = FALSE;
 		vehicle->dead = FALSE;
 		vehicle->behind = FALSE;
