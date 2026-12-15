@@ -1524,6 +1524,18 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
     lt2_reflect_seen[1] = e;
     lt2_reflect_seen[2] = albedo;
     vec3 emission_scaled = emission * lt2_material_emission_scale(material);
+#ifdef LT2_REFLECT_GLASS_FAST
+    // Lift 8-bit SDR model self-illumination (door lock arrows, holopanels, indicators) to
+    // physical HDR emitter radiance and attenuate diffuse wash on lit apertures so
+    // dielectric Fresnel glass reflections preserve vivid red/green indicator chroma.
+    if (m.known && any(greaterThan(emission_scaled, vec3(0.0))) &&
+        (table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
+    {
+        float glow_cov = clamp(max(m.illumination.r, max(m.illumination.g, m.illumination.b)), 0.0, 1.0);
+        albedo *= (1.0 - glow_cov * 0.90);
+        emission_scaled *= 8.0;
+    }
+#endif
     vec3 radiance = (emission_scaled + albedo * max(e, vec3(0.0))) * through;
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }

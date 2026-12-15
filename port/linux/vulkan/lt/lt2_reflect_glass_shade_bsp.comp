@@ -52,7 +52,7 @@ void main()
     c.to_world = mat4x3(1.0);
 
     float width = float(own.viewport.z - own.viewport.x);
-    float px_ang = lt2_pixel_angle(width) * 2.0;
+    float px_ang = lt2_pixel_angle(width);
     vec3 to_p = p - pass.camera[0].xyz;
     float glass_dist = length(to_p);
     float wide = px_ang * glass_dist;

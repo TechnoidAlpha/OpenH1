@@ -564,7 +564,14 @@ Material material_model_at(uint at, uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 c
     m.diffuse = pow(albedo, vec3(2.2));
     m.emission = sign(emission_gamma) * pow(abs(emission_gamma), vec3(2.2));
     if (MATERIAL_PT)
-        m.emission = material_pt_emission(at, m.emission);
+    {
+        // Active self-illuminated model apertures (door locks, holopanels, indicators) use a
+        // bright grey base map only to carry the self-illumination tint; attenuate diffuse
+        // bounce on the lit aperture and lift 8-bit SDR LEDs under HDR PT exposure.
+        float glow_cov = clamp(max(glow.r, max(glow.g, glow.b)), 0.0, 1.0);
+        m.diffuse *= (1.0 - glow_cov * 0.90);
+        m.emission = material_pt_emission(at, m.emission * 2.2);
+    }
     if (MATERIAL_PT)
     {
         // Linearize shader_model reflection intensity at gamma 2.2 while applying a gentler
