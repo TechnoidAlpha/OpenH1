@@ -38,11 +38,13 @@ more than 118 players at once) keep their slot's team, told once.
 The log, each line starting "glassed ai: ": the test at the new map; the
 placement (encounter, BSP, team before and after, the difficulty that sets
 the count, the count, the match and game ticks), each living player's place
-and distance to the encounter's first starting location, and each actor;
-then each second each followed unit (place, body and shield, team, and its
-actor's active, dormant, combat status and action), their sum, and each
-player one of them hit in the second just gone; each unit's death once, on
-its tick; the count alive and dead when RESULTS starts. With none, the
+and distance to the encounter's first starting location, and each actor
+with its unit's tag; then each second each followed unit (place, body and
+shield, team, and its actor's active, dormant, combat status and action),
+their sum, and each player one of them hit in the second just gone; each
+unit's death once, on its tick; each player's death once, with the object
+that did the most damage and the last hit, and whether each is a placed
+unit; the count alive and dead when RESULTS starts. With none, the
 number of actors each second from PLAY's start, so a match with the gate
 open and nothing placed shows it made none. Every line comes from the
 game's ticks and state, nothing from a clock, so two runs of one seed log
@@ -116,14 +118,20 @@ static struct
 	boolean kill_late_told;
 	/* a slot past the test's teams told */
 	boolean team_slots_told;
+	/* each player's living unit, by slot, until its death is logged */
+	long player_unit[ROYALE_MAXIMUM_PLAYERS];
 } glassed_ai;
 
 static void glassed_ai_clear(
 	void)
 {
+	short slot;
+
 	csmemset(&glassed_ai, 0, sizeof(glassed_ai));
 	glassed_ai.kill_unit = NONE;
 	glassed_ai.kill_weapon = NONE;
+	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
+		glassed_ai.player_unit[slot] = NONE;
 }
 
 /* a refused value as a log line shows it: letters, digits, _ and : as they
@@ -318,10 +326,11 @@ static void glassed_ai_place(
 		unit = actor->meta.unit_index != NONE ? unit_try_and_get(actor->meta.unit_index) : NULL;
 		if (unit)
 			object_get_origin(actor->meta.unit_index, &origin);
-		platform_log("glassed ai: actor %ld unit %ld type %d team %d (unit team %d) squad %d at (%.2f %.2f %.2f)",
+		platform_log("glassed ai: actor %ld unit %ld type %d team %d (unit team %d) squad %d at (%.2f %.2f %.2f), %s",
 			glassed_ai_absolute(iterator.datum_index), glassed_ai_absolute(actor->meta.unit_index),
 			(int)actor->meta.type, (int)actor->meta.team_index, unit ? (int)unit->object.owner_team_index : -1,
-			(int)actor->meta.squad_index, origin.x, origin.y, origin.z);
+			(int)actor->meta.squad_index, origin.x, origin.y, origin.z,
+			unit ? tag_get_name(unit->definition_index) : "(no unit)");
 	}
 }
 
@@ -363,6 +372,63 @@ static void glassed_ai_deaths(
 			(long)game_time_get(), most == NONE ? NONE : glassed_ai_absolute(unit->unit.attackers[most].object_index),
 			most == NONE ? NONE : glassed_ai_absolute(unit->unit.attackers[most].player_index),
 			most == NONE ? 0.0f : unit->unit.attackers[most].damage_inflicted);
+	}
+}
+
+/* from the placement, each player's death once, on its tick or the next:
+the object that did that unit the most damage and the one that hit it last,
+each told as a placed unit or not. Royale's own line of a death to no
+player says "to slot -1" and cannot name the unit. */
+static void glassed_ai_player_deaths(
+	void)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+	short slot;
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		long index = glassed_ai_absolute(iterator.datum_index);
+
+		if (index >= 0 && index < ROYALE_MAXIMUM_PLAYERS && glassed_ai_living_player_unit(player))
+			glassed_ai.player_unit[index] = player->unit_index;
+	}
+	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
+	{
+		struct unit_datum *unit;
+		short attacker;
+		short most = NONE;
+		short last = NONE;
+
+		if (glassed_ai.player_unit[slot] == NONE)
+			continue;
+		unit = (struct unit_datum *)object_try_and_get_and_verify_type(glassed_ai.player_unit[slot],
+			_object_mask_biped);
+		if (unit && !TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+			continue;
+		glassed_ai.player_unit[slot] = NONE;
+		if (!unit)
+			continue;
+		for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
+		{
+			struct unit_attacker const *hit = &unit->unit.attackers[attacker];
+
+			if (hit->object_index == NONE || hit->damage_inflicted <= 0.0f)
+				continue;
+			if (most == NONE || hit->damage_inflicted > unit->unit.attackers[most].damage_inflicted)
+				most = attacker;
+			if (last == NONE || hit->game_time_stamp > unit->unit.attackers[last].game_time_stamp)
+				last = attacker;
+		}
+		platform_log("glassed ai: t%ld player %d team %d died: most damage by object %ld (%s, %.2f), last hit by"
+			" object %ld (%s)", royale_match_time(), (int)slot, (int)unit->object.owner_team_index,
+			most == NONE ? NONE : glassed_ai_absolute(unit->unit.attackers[most].object_index),
+			most == NONE ? "none" : glassed_ai_is_tracked(unit->unit.attackers[most].object_index) ? "a placed unit" :
+				"not a placed unit", most == NONE ? 0.0f : unit->unit.attackers[most].damage_inflicted,
+			last == NONE ? NONE : glassed_ai_absolute(unit->unit.attackers[last].object_index),
+			last == NONE ? "none" : glassed_ai_is_tracked(unit->unit.attackers[last].object_index) ? "a placed unit" :
+				"not a placed unit");
 	}
 }
 
@@ -626,6 +692,7 @@ void glassed_ai_tick(
 	if (!glassed_ai.placed)
 		return;
 	glassed_ai_deaths();
+	glassed_ai_player_deaths();
 	if (glassed_ai.kill_seconds && !glassed_ai.killed &&
 		time >= glassed_ai.placed_time + glassed_ai.kill_seconds * TICKS_PER_SECOND &&
 		(time - glassed_ai.placed_time) % TICKS_PER_SECOND == 0)
