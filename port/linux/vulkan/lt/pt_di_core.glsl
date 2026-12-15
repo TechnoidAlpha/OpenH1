@@ -284,31 +284,10 @@ bool di_bvh_imp_below(uint root_idx, vec3 p, vec3 face, float thresh)
 
     uint ml, mr;
     float il = wf_bvh_importance(m0 & 0x7FFFu, p, face, true, ml);
-    float ir = wf_bvh_importance((m0 >> 15u) & 0x7FFFu, p, face, true, mr);
-    if (il + ir < thresh)
-        return true;
-
-    if ((ml & 0x80000000u) == 0u && il >= thresh * 0.25)
-    {
-        float ill = di_bvh_child_imp(ml & 0x7FFFu, p, face, thresh * 0.25);
-        float ilr = di_bvh_child_imp((ml >> 15u) & 0x7FFFu, p, face, thresh * 0.25);
-        il = min(il, ill + ilr);
-        if (il + ir < thresh)
-            return true;
-    }
     if (il >= thresh)
         return false;
-
-    float rem = thresh - il;
-    if ((mr & 0x80000000u) == 0u && ir >= rem)
-    {
-        float irl = di_bvh_child_imp(mr & 0x7FFFu, p, face, rem * 0.25);
-        float irr = di_bvh_child_imp((mr >> 15u) & 0x7FFFu, p, face, rem * 0.25);
-        ir = min(ir, irl + irr);
-        if (il + ir < thresh)
-            return true;
-    }
-    return false;
+    float ir = wf_bvh_importance((m0 >> 15u) & 0x7FFFu, p, face, true, mr);
+    return (il + ir) < thresh;
 }
 
 // 2x1 checkerboard off-parity partner G-buffer transcode + half-res anchor + DLSS-RR guides.
@@ -769,9 +748,13 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         if (!empty_static_cell && use_bvh && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
             // Gate outdoor_sun_dom STRICTLY on spec_has_sun so indoor BSPs whose map happens to
-            // contain a sky-culled sun never drop to 1 draw.
+            // contain a sky-culled sun never drop to 1 draw. Skip the BVH test when converged
+            // ReGIR matte BSP already runs draws == 1.
+            bool bsp_stable = (v.owner == 0u &&
+                abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08);
             bool outdoor_sun_dom = false;
-            if (spec_has_sun && lt2_sun_count() > 0)
+            if (spec_has_sun && lt2_sun_count() > 0 &&
+                !(use_regir_cell && bsp_stable && prev_M_hint >= 8u && v.roughness >= 0.35))
             {
                 Lt2Light s0 = lt2_sun(0);
                 float sn = max(dot(v.face, normalize(s0.axis.xyz)), 0.0);
@@ -790,8 +773,6 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             }
             else
             {
-                bool bsp_stable = (v.owner == 0u &&
-                    abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08);
                 if (use_regir_cell)
                 {
                     // Unified ReGIR draw schedule (NVIDIA & AMD):

@@ -146,14 +146,19 @@ uint reblur_encode_len_s(float len_s)
     return uint(clamp(ceil(len_s * 0.5), 2.0, 15.0));
 }
 
-// 5-bit owner hash for 8 B/px PT_IMG_REBLUR_GUIDE: 0 = world guaranteed distinct from all models (1..31).
+// 5-bit owner hash for 8 B/px PT_IMG_REBLUR_GUIDE:
+//   0  = world (guaranteed distinct from all models)
+//   31 = first-person weapon (lt2_first_person(owner))
+//   1..30 = 3rd-person models/objects
 uint reblur_owner_tag5(uint owner)
 {
     if (owner == 0u)
         return 0u;
+    if (lt2_first_person(owner))
+        return 31u;
     uint h = (owner ^ (owner >> 7u) ^ (owner >> 14u)) * 2654435761u;
     uint m = h >> 27u;
-    return 1u + ((m == 31u) ? 0u : m);
+    return 1u + (m >= 30u ? (m - 30u) : m);
 }
 
 float reblur_extract_spec_res_thit(ivec2 hp, ivec2 anchor_px, uvec4 anchor_surf)

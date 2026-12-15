@@ -123,9 +123,24 @@ void main()
 {
     ivec2 p;
     bool valid = lt2_pixel(p);
-    uvec4 surf = valid ? lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p) : uvec4(0u);
-    float depth = uintBitsToFloat(surf.z);
-    bool present = valid && surf.z != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
+    uvec4 surf = uvec4(0u);
+    uvec2 guide = uvec2(0u);
+    uint depth_bits = 0u;
+    if (valid)
+    {
+        if (SPEC_STEP1_LDS)
+        {
+            surf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p);
+            depth_bits = surf.z;
+        }
+        else
+        {
+            guide = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, p).xy;
+            depth_bits = guide.x;
+        }
+    }
+    float depth = uintBitsToFloat(depth_bits);
+    bool present = valid && depth_bits != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
     bool fuse_compose = SPEC_FINAL_COMPOSE && ((own.seed.w & REBLUR_FLAG_COMPOSE_OUT) != 0u);
     bool interleaved_light = SPEC_FINAL_COMPOSE && ((own.seed.w & REBLUR_FLAG_INTERLEAVED) != 0u);
     ivec2 gloss = ivec2(pass.size.x, 0);
@@ -157,31 +172,56 @@ void main()
     }
 
     // ---------- Center surface decode (early so matte workgroups skip specular fetches) ----------
+    // Wide passes (!SPEC_STEP1_LDS) decode exclusively from 8 B/px PT_IMG_REBLUR_GUIDE so neither
+    // 16 B/px WF_IMG_DI_SURF_CURR nor 16 B/px WF_IMG_PT_MAT pollute L2/MALL on steps 2, 4, 8.
     const f16vec3 luma16 = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
-    bool world = present && (surf.w == 0u);
-    bool is_fp = present && lt2_first_person(surf.w);
-    uint mat_tag = surf.y & 0x3Fu;
-    uint self_bump_pk = surf.y >> 16u;
-    float16_t roughness = float16_t(float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0));
-    f16vec3 face = present ? f16vec3(lt2_unfold(unpackSnorm2x16(surf.x))) : f16vec3(0.0hf);
-    vec3 face32 = vec3(face);
-
-    f16vec3 normal = face;
+    bool world = false;
+    bool is_fp = false;
+    uint mat_tag = 0u;
+    uint self_bump_pk = 0u;
+    uint center_owner = 0u;
+    float16_t roughness = 0.0hf;
+    f16vec3 face = f16vec3(0.0hf);
+    f16vec3 normal = f16vec3(0.0hf);
     bool px_has_spec = false;
-    if (present)
+    if (SPEC_STEP1_LDS)
     {
-        if (world)
+        world = present && (surf.w == 0u);
+        is_fp = present && lt2_first_person(surf.w);
+        center_owner = surf.w;
+        mat_tag = surf.y & 0x3Fu;
+        self_bump_pk = surf.y >> 16u;
+        roughness = float16_t(float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0));
+        face = present ? f16vec3(lt2_unfold(unpackSnorm2x16(surf.x))) : f16vec3(0.0hf);
+        normal = face;
+        if (present)
         {
-            normal = f16vec3(lt2_unfold(unpackSnorm4x8(self_bump_pk).xy));
-            px_has_spec = (surf.y & 0x60u) != 0u;
-        }
-        else
-        {
-            uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
-            normal = f16vec3(lt2_unfold(unpackSnorm2x16(mat.x)));
-            px_has_spec = ((mat.y & 0x3FFFFFFFu) != 0u) || ((mat.z & 0x3FFFFFFFu) != 0u);
+            if (world)
+            {
+                normal = f16vec3(lt2_unfold(unpackSnorm4x8(self_bump_pk).xy));
+                px_has_spec = (surf.y & 0x60u) != 0u;
+            }
+            else
+            {
+                uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
+                normal = f16vec3(lt2_unfold(unpackSnorm2x16(mat.x)));
+                px_has_spec = ((mat.y & 0x3FFFFFFFu) != 0u) || ((mat.z & 0x3FFFFFFFu) != 0u);
+            }
         }
     }
+    else if (present)
+    {
+        uint owner5 = (guide.y >> 22u) & 0x1Fu;
+        world = (owner5 == 0u);
+        is_fp = (owner5 == 31u);
+        center_owner = is_fp ? LT2_RECEIVER_FIRST_PERSON : (world ? 0u : 1u);
+        mat_tag = (guide.y >> 16u) & 0x3Fu;
+        roughness = float16_t(float((guide.y >> 27u) & 0xFu) * (1.0 / 15.0));
+        face = f16vec3(lt2_unfold(unpackSnorm4x8(guide.y).xy));
+        normal = face;
+        px_has_spec = (guide.y & 0x80000000u) != 0u;
+    }
+    vec3 face32 = vec3(face);
 
     // Center pixel radiance + variance fetch (reblur_diff/spec[next] on step 1, atrous_diff/spec on step >= 2).
     vec3 center_diff_rgb = present ? lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb : vec3(0.0);
@@ -326,7 +366,7 @@ void main()
         var_s_filt = max(vs, 0.0);
     }
 
-    vec3 point = pass.camera[0].xyz + lt2_pixel_ray(p, surf.w) * depth;
+    vec3 point = pass.camera[0].xyz + lt2_pixel_ray(p, center_owner) * depth;
 
     uint len_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_CURR, p).x;
     float len_d = reblur_decode_len_d(len_pk);
@@ -524,8 +564,8 @@ void main()
     }
     else
     {
-        uint self_oct_pk16 = packSnorm4x8(vec4(unpackSnorm2x16(surf.x), 0.0, 0.0)) & 0xFFFFu;
-        uint self_id_bits = (mat_tag << 16u) | (reblur_owner_tag5(surf.w) << 22u);
+        uint self_oct_pk16 = guide.y & 0xFFFFu;
+        uint self_id_bits = guide.y & 0x07FF0000u;
 
         for (int ti = 0; ti < 4; ++ti)
         {
@@ -661,7 +701,7 @@ void main()
         }
         if (fuse_compose)
         {
-            uvec4 words = uvec4(surf.x, LT2_INPUT_PRESENT, surf.z, surf.w);
+            uvec4 words = uvec4(0u, LT2_INPUT_PRESENT, depth_bits, center_owner);
             bool compose_clear = (own.seed.w & REBLUR_FLAG_COMPOSE_CLEAR) != 0u;
             bool compose_air = (own.seed.w & REBLUR_FLAG_COMPOSE_AIR) != 0u;
             vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, p);
