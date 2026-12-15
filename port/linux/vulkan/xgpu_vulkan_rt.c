@@ -696,6 +696,7 @@ static struct
 	uint32_t outs_parity;
 	uint64_t outs_parity_serial;
 	uint64_t outs_sync_serial;
+	uint64_t skin_built_serial;
 	uint64_t skin_ver_counter;
 	/* (the hit sets' skinning output until it is made: rt_hit_set) */
 	struct rt_buffer skin_stand_in;
@@ -1415,6 +1416,7 @@ static void rt_meshes_release(void)
 	rt.outs_parity = 0;
 	rt.outs_parity_serial = 0;
 	rt.outs_sync_serial = 0;
+	rt.skin_built_serial = 0;
 	rt.skin_due = 0;
 	rt.root_latch_frame = UINT64_MAX;
 	if (rt.prev_inst[0])
@@ -6823,6 +6825,7 @@ void xgpu_vulkan_rt_poses(const struct xgpu_world_rt_pose *poses, uint32_t count
 		object->gpu_interp = 0;
 		object->due = 1;
 		rt.skin_due = 1;
+		rt.skin_built_serial = 0;
 	}
 }
 
@@ -7041,6 +7044,7 @@ void xgpu_vulkan_rt_keyframes(const struct xgpu_world_rt_keyframe_header *header
 		object->gpu_interp = 1;
 		object->due = 1;
 		rt.skin_due = 1;
+		rt.skin_built_serial = 0;
 	}
 }
 
@@ -9396,6 +9400,7 @@ static void rt_omm_make(VkCommandBuffer commands)
 				each->needs_rebuild = 0;
 				each->due = 1;
 				rt.skin_due = 1;
+				rt.skin_built_serial = 0;
 			}
 			continue;
 		}
@@ -11676,14 +11681,15 @@ int xgpu_vulkan_rt_build(void)
 	/* (nothing moved, no mesh to build, no pose to skin, no double-buffered
 	skinning output sync needed, no micromap to make: the scene as it is) */
 	{
+		int skin_needed = rt.skin_due && rt.skin_built_serial != serial;
 		int sync_needed = rt.outs_sync_serial != 0 && rt.outs_sync_serial < serial;
 
-		if (!rt.given_new && !rt.pending && !rt.skin_due && !sync_needed && !rt_omm_due())
+		if (!rt.given_new && !rt.pending && !skin_needed && !sync_needed && !rt_omm_due())
 			return rt.current >= 0;
 		/* Advance double-buffered skinning output parity at most once per frame serial
 		when skinning or stationary buffer catch-up will run this frame. */
 		if (rt.outs[0].buffer && rt.outs[1].buffer && rt.outs_parity_serial != serial &&
-			(rt.skin_due || sync_needed))
+			(skin_needed || sync_needed))
 		{
 			rt.outs_parity ^= 1u;
 			rt.outs_parity_serial = serial;
@@ -11715,6 +11721,7 @@ int xgpu_vulkan_rt_build(void)
 	xgpu_vulkan_work_timed(commands, NULL, 1);
 	xgpu_vulkan_work_timed(commands, "AS skinning", 0);
 	rt_skin(commands);
+	rt.skin_built_serial = serial;
 	xgpu_vulkan_work_timed(commands, NULL, 1);
 	rt.given_new = 0;
 	rt.current = -1;
