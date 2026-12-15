@@ -589,18 +589,9 @@ static int lt2_glass_temporal_on(void)
 	{
 		const char *v = getenv("HALO_GLASS_TEMPORAL");
 
-		if (v && *v)
-			on = atoi(v) != 0;
-		else
-		{
-			struct xgpu_vulkan_capabilities caps;
-
-			xgpu_vulkan_capabilities(&caps);
-			/* Integrated GPUs (e.g. Radeon 8060S, ~1 ms glass) benefit from 2x1 checkerboard
-			 * temporal glass; discrete GPUs (e.g. RTX 4090, ~0.2 ms glass) win with direct
-			 * tight-AABB 2-BVH/1-shadow shading without the resolve pass overhead. */
-			on = !caps.pt_recommended;
-		}
+		/* Temporal-stabilized 2x1 checkerboard glass wins on both discrete (-0.51 ms
+		 * on RTX 4090 4K Native c40 glass floor) and integrated (-0.30 ms on 8060S). */
+		on = !v || !*v || atoi(v) != 0;
 	}
 	return on;
 }
