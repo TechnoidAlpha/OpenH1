@@ -1,7 +1,8 @@
 """The real glassed_ai_* readers (port/linux/game/glassed_ai_rules.c): the AI test's two settings, strict. none opens
 the gate and places nothing; an encounter's name is 1 to 31 letters, digits and _, its delay whole seconds 0 to 120
 (5 if left out); the kill is whole seconds 1 to 300; a trailing colon, a unit, a sign, a space, an empty or overlong
-name and a value out of range are refused, with nothing filled."""
+name and a value out of range are refused, with nothing filled. While the test is on a player's team is 10 + slot,
+for slots 0 to 117 alone."""
 
 import re
 import sys
@@ -12,10 +13,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
-CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds"]
+CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots"]
 
 # the interface the cases call, and the helpers it calls
-FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse"]
+FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
@@ -34,6 +35,11 @@ NEGATIVE_CONTROLS = {
                      "if (FALSE)"), "none", "none places nothing"),
     # the kill's upper bound of 300 removed
     "kill-unbounded": (("GLASSED_AI_KILL_MAXIMUM, &kill", "2147483647L, &kill"), "kill_bounds", "301 refused"),
+    # a free-for-all's own team, the slot, kept: slot 3 the Covenant's ally
+    "team-is-slot": (("return GLASSED_AI_PLAYER_TEAM_FIRST + slot;", "return slot;"), "teams",
+                     "slot 0 on team 10"),
+    # the slots past 117 let through, so a team passes 127
+    "slots-unbounded": (("slot >= GLASSED_AI_TEAM_SLOTS", "slot >= 128"), "team_slots", "slot 118 refused"),
 }
 
 

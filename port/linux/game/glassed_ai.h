@@ -4,7 +4,8 @@
 A campaign level played as a multiplayer map has no AI (royale_map.h). A
 Glassed game in a network test with HALO_GLASSED_AI_TEST set opens the AI's
 update again on that machine, and its host may place one of the level's
-encounters. Every other game keeps the AI off as before. */
+encounters, and puts its players on teams of their own past the AI's. Every
+other game keeps the AI off and the players' teams as before. */
 #ifndef HALO_GLASSED_AI_H
 #define HALO_GLASSED_AI_H
 
@@ -21,5 +22,10 @@ void glassed_ai_new_map(void);
 void glassed_ai_reset(void);
 /* the end of royale_update, each tick: nothing unless the test is on */
 void glassed_ai_tick(void);
+/* game_engine.c's free-for-all team of a player's slot: the slot, but
+10 + slot in a Glassed game whose test is on, so no player is on the
+Covenant's team (glassed_ai_rules.h); a slot past the test's teams keeps
+its own, told once */
+long glassed_ai_free_for_all_team(long slot);
 
 #endif

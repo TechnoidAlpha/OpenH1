@@ -4,7 +4,8 @@ GLASSED_AI_RULES.C (test)
 The real reading of the AI test's settings (port/linux/game/glassed_ai_rules.c):
 none places nothing; a name of 1 to 31 letters, digits and _, with a delay
 of 0 to 120 whole seconds (5 if left out); a kill of 1 to 300 whole seconds;
-anything else refused, with nothing filled.
+anything else refused, with nothing filled; a player's team while the test
+is on, 10 + slot for slots 0 to 117, none for any other.
 test_glassed_ai_rules.py takes the code (under_test.inc).
 */
 
@@ -111,6 +112,30 @@ int main(int argc, char **argv)
 		CHECK(glassed_ai_kill_parse("300", &seconds) && seconds == 300, "300 taken (%ld)", seconds);
 		CHECK(kill_refused("301"), "301 refused");
 		CHECK(kill_refused("99999999999999999999"), "a kill past any long refused");
+	}
+	else CASE("teams")
+	{
+		long slot;
+
+		CHECK(glassed_ai_player_team(0) == 10, "slot 0 on team 10 (%ld)", glassed_ai_player_team(0));
+		CHECK(glassed_ai_player_team(3) == 13, "slot 3 on team 13, not the Covenant's 3 (%ld)",
+			glassed_ai_player_team(3));
+		CHECK(glassed_ai_player_team(117) == 127, "slot 117 on team 127 (%ld)", glassed_ai_player_team(117));
+		for (slot = 0; slot < 118; slot++)
+		{
+			long team = glassed_ai_player_team(slot);
+
+			CHECK(team >= 10, "no slot on a team of the allegiance table (slot %ld on %ld)", slot, team);
+			CHECK(team <= 127, "no team past 127 (slot %ld on %ld)", slot, team);
+			CHECK(slot == 0 || team > glassed_ai_player_team(slot - 1), "each slot on a team of its own (slot %ld)",
+				slot);
+		}
+	}
+	else CASE("team_slots")
+	{
+		CHECK(glassed_ai_player_team(118) == NONE, "slot 118 refused (%ld)", glassed_ai_player_team(118));
+		CHECK(glassed_ai_player_team(127) == NONE, "slot 127 refused (%ld)", glassed_ai_player_team(127));
+		CHECK(glassed_ai_player_team(-1) == NONE, "no slot refused (%ld)", glassed_ai_player_team(-1));
 	}
 	else
 		return 2;

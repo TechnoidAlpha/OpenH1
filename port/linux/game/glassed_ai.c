@@ -24,6 +24,17 @@ found in the actor array by their encounter, at most
 GLASSED_AI_MAXIMUM_TRACKED units, and only those units are followed. A
 client places nothing.
 
+The players' teams: a free-for-all puts each player on their slot
+(game_engine.c), so the player in slot 3 would be the Covenant's ally.
+While the test is on, game_engine.c takes each player's team from here
+instead: 10 + slot (glassed_ai_rules.h), past the allegiance table's ten
+teams, where a team is every other's enemy and its own friend, so each
+player is still every other player's enemy, and every AI's. The test's
+switch is read at the new map, before the players are added and before
+any of their units exists, so a unit takes the team when it is made and no
+actor's knowledge of a team is left stale. Slots 118 and up (a test of
+more than 118 players at once) keep their slot's team, told once.
+
 The log, each line starting "glassed ai: ": the test at the new map; the
 placement (encounter, BSP, team before and after, the difficulty that sets
 the count, the count, the match and game ticks), each living player's place
@@ -103,6 +114,8 @@ static struct
 	long kill_weapon;
 	boolean kill_wait_told;
 	boolean kill_late_told;
+	/* a slot past the test's teams told */
+	boolean team_slots_told;
 } glassed_ai;
 
 static void glassed_ai_clear(
@@ -284,14 +297,15 @@ static void glassed_ai_place(
 	data_iterator_new(&iterator, player_data);
 	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
 	{
+		struct unit_datum *unit = glassed_ai_living_player_unit(player);
 		real_point3d origin;
 
-		if (!glassed_ai_living_player_unit(player))
+		if (!unit)
 			continue;
 		object_get_origin(player->unit_index, &origin);
-		platform_log("glassed ai: player %ld team %ld at (%.2f %.2f %.2f), %.1f from the encounter's point",
-			glassed_ai_absolute(iterator.datum_index), player->team_index, origin.x, origin.y, origin.z,
-			located ? distance3d(&origin, &point) : -1.0f);
+		platform_log("glassed ai: player %ld team %ld (unit team %d) at (%.2f %.2f %.2f), %.1f from the encounter's"
+			" point", glassed_ai_absolute(iterator.datum_index), player->team_index, (int)unit->object.owner_team_index,
+			origin.x, origin.y, origin.z, located ? distance3d(&origin, &point) : -1.0f);
 	}
 	data_iterator_new(&iterator, actor_data);
 	while ((actor = (struct actor_datum *)data_iterator_next(&iterator)) != NULL)
@@ -514,6 +528,26 @@ boolean royale_map_ai_off(
 	void)
 {
 	return royale_map_mode() && !(royale_glassed() && glassed_ai.on);
+}
+
+long glassed_ai_free_for_all_team(
+	long slot)
+{
+	long team;
+
+	if (!(royale_glassed() && glassed_ai.on))
+		return slot;
+	team = glassed_ai_player_team(slot);
+	if (team != NONE)
+		return team;
+	if (!glassed_ai.team_slots_told)
+	{
+		glassed_ai.team_slots_told = TRUE;
+		platform_log("glassed ai: slot %ld refused a team past the AI's: the test's teams (%d + slot) stop at slot %d,"
+			" so it keeps team %ld, which slot %ld's may be too", slot, GLASSED_AI_PLAYER_TEAM_FIRST,
+			GLASSED_AI_TEAM_SLOTS - 1, slot, slot - GLASSED_AI_PLAYER_TEAM_FIRST);
+	}
+	return slot;
 }
 
 void glassed_ai_new_map(

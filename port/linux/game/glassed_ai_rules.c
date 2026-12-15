@@ -9,6 +9,7 @@ glassed_ai.c:
   up only at the placement) places that encounter, 5 seconds into PLAY or
   ":<delay>" whole seconds, 0 to 120.
 - HALO_GLASSED_AI_KILL: whole seconds, 1 to 300.
+- A player's team while the test is on: 10 + slot, for slots 0 to 117.
 
 Strict, so a slip in a test's start line is told and not guessed at: a
 trailing colon, a delay or kill that is not all digits, out of its range or
@@ -99,4 +100,12 @@ boolean glassed_ai_kill_parse(
 		return FALSE;
 	*seconds = kill;
 	return TRUE;
+}
+
+long glassed_ai_player_team(
+	long slot)
+{
+	if (slot < 0 || slot >= GLASSED_AI_TEAM_SLOTS)
+		return NONE;
+	return GLASSED_AI_PLAYER_TEAM_FIRST + slot;
 }
