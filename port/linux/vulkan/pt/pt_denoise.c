@@ -63,7 +63,9 @@ static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 
 	if (xgpu_vulkan_lt2_settings_fresh(&gen) || env_override < 0)
 	{
-		env = getenv("HALO_PT_REBLUR_PASSES");
+		env = getenv("HALO_REBLUR_PASSES");
+		if (!env || !env[0])
+			env = getenv("HALO_PT_REBLUR_PASSES");
 		if (env && strcmp(env, "2") == 0)
 			env_override = 2;
 		else if (env && strcmp(env, "3") == 0)
@@ -77,7 +79,7 @@ static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 		return env_override;
 	if (!pt_recommended && frame_width <= 1280u)
 		return 2;
-	return (frame_width >= 3000u) ? 4 : 3;
+	return 3;
 }
 
 struct xgpu_vulkan_image *pt_denoise_run(
@@ -126,7 +128,9 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	uint32_t temporal_mode;
 	char temporal_key[48];
 	char atrous_key[48];
-	const uint32_t steps[4] = { 1u, 2u, 4u, 8u };
+	const uint32_t steps_3[3] = { 1u, 3u, 7u };
+	const uint32_t steps_4[4] = { 1u, 2u, 4u, 8u };
+	const uint32_t *steps;
 	const int written_p1[6] = {
 		PT_IMG_REBLUR_DIFF_CURR,
 		PT_IMG_REBLUR_SPEC_CURR,
@@ -265,9 +269,12 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 
 	/* Passes 2..N: Multi-pass A-Trous spatial denoising (+ fused compose on final pass).
-	 * Pass 0 (step 1) reads directly from pristine reblur_diff/spec[next] + atrous_var[0]
-	 * and writes atrous_diff/spec[0] + atrous_var[1], preserving pre-A-Trous history. */
+	 * Default 3-pass wide-radius schedule {1, 3, 7} (Pass 2 uses pentomino-tiled (6,3) cross
+	 * for 100% zero-hole r<=5 disk coverage / 225 unique px); HALO_REBLUR_PASSES=4 restores
+	 * {1, 2, 4, 8} for A/B comparison. Pass 0 reads directly from pristine reblur_diff/spec[next]
+	 * + atrous_var[0] and writes atrous_diff/spec[0] + atrous_var[1], preserving pre-A-Trous history. */
 	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
+	steps = (pass_count == 4) ? steps_4 : steps_3;
 	in_idx = 1;
 	var_in_idx = 0;
 	decal_light = NULL;
