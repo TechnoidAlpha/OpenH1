@@ -273,17 +273,20 @@ vec2 wf_random_pair(inout uint h)
 
 // Spatiotemporal Blue Noise (STBN): 8 independent 64x64 Ulichney Void-and-Cluster
 // spatial blue-noise channels (64x128 RGBA8, L1-resident) combined with exact integer-wrapped
-// Golden Ratio (1D) / R2 (2D) temporal low-discrepancy shifts. Pushes 1-spp Monte Carlo error
-// into Nyquist spatial frequencies where DLSS Ray Reconstruction removes it without crawling.
+// Golden Ratio (1D) / R2 (2D) temporal low-discrepancy shifts plus a per-64x64-tile
+// Cranley-Patterson rotation. Preserves 100% spatial blue-noise anti-correlation inside every
+// 64x64 tile while making distinct tiles statistically independent (zero 64x64 periodic dot grid).
 float wf_blue_scalar(ivec2 pixel, uint dim)
 {
     uint bank = dim >> 3u;
+    uvec2 tile = uvec2(pixel) >> 6u;
+    uint tile_rot = (tile.x * 0x9e3779b1u) ^ (tile.y * 0x85ebca77u) ^ ((tile.x + tile.y * 31u) * 0x27d4eb2du);
     ivec2 p = ivec2(int((uint(pixel.x) + bank * 17u) & 63u),
                     int(((uint(pixel.y) + bank * 31u) & 63u) + ((dim & 4u) << 4u)));
     vec4 bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], p, 0);
     uint c = dim & 3u;
     float v = c == 0u ? bn.r : (c == 1u ? bn.g : (c == 2u ? bn.b : bn.a));
-    uint phase = ((uint(v * 255.0 + 0.5) << 24u) | 0x00800000u) + own.seed.x * 0x9e3779b9u;
+    uint phase = ((uint(v * 255.0 + 0.5) << 24u) | 0x00800000u) + own.seed.x * 0x9e3779b9u + tile_rot;
     return float(phase >> 8u) * (1.0 / 16777216.0);
 }
 
@@ -291,12 +294,16 @@ vec2 wf_sample_pair(ivec2 pixel, uint dimension)
 {
     uint pair = dimension & 3u;
     uint bank = dimension >> 2u;
+    uvec2 tile = uvec2(pixel) >> 6u;
+    uvec2 tile_rot = uvec2(
+        (tile.x * 0x9e3779b1u) ^ (tile.y * 0x85ebca77u),
+        (tile.x * 0xc2b2ae35u) ^ (tile.y * 0x27d4eb2du));
     ivec2 p = ivec2(int((uint(pixel.x) + bank * 23u) & 63u),
                     int(((uint(pixel.y) + bank * 41u) & 63u) + ((pair & 2u) << 5u)));
     vec4 bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], p, 0);
     vec2 v = (pair & 1u) == 0u ? bn.rg : bn.ba;
     uvec2 base = (uvec2(v * 255.0 + 0.5) << 24u) | uvec2(0x00800000u);
-    uvec2 phase = base + own.seed.x * uvec2(0xc13fa9a9u, 0x91e10da5u);
+    uvec2 phase = base + own.seed.x * uvec2(0xc13fa9a9u, 0x91e10da5u) + tile_rot;
     return vec2(phase >> 8u) * (1.0 / 16777216.0);
 }
 
