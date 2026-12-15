@@ -790,9 +790,10 @@ static void render_object_list(
 		boolean first_person_camera = object_is_first_person_camera(object_index);
 		boolean legs = !render.camera.mirrored &&
 			first_person_camera && first_person_legs_wanted(object_index);
-		real_matrix4x3 const *node_matrices = !legs ? object_get_node_matrices(object_index) :
-			data->shadow ? first_person_legs_shadow_node_matrices(object_index, object_get_node_matrices(object_index)) :
-			first_person_legs_node_matrices(object_index, object_get_node_matrices(object_index));
+		real_matrix4x3 const *base_node_matrices = object_get_node_matrices(object_index);
+		real_matrix4x3 const *node_matrices = !legs ? base_node_matrices :
+			data->shadow ? first_person_legs_shadow_node_matrices(object_index, base_node_matrices) :
+			first_person_legs_node_matrices(object_index, base_node_matrices);
 
 #ifdef HALO_VR
 		/* port: the VR mode's dead player's body, seen from where its head
@@ -954,6 +955,11 @@ static void render_object_list(
 					(its own proxies do not shade it; its reference:
 					port/linux/game/world_ao.c) */
 					world_ao_object_begin(object_index);
+					/* port: custom-posed draws (first-person legs, VR death body, menu
+					Spartan) differ from hit_skinned's full 3rd-person pose: keep
+					rays_owner intact but fall back to Xbox VS skinning */
+					if (legs || node_matrices != base_node_matrices)
+						world_ao_object_custom_pose();
 					/* port: display.temporal_aa: its nodes, kept for its motion
 					(port/linux/game/motion_vectors.c) */
 					motion_vectors_object(object_index, 0, node_matrices);

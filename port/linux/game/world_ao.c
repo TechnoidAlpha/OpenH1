@@ -929,6 +929,15 @@ void world_ao_object_begin(long object_index)
 	halo_world_ao_object(owner, reference, rays_owner);
 }
 
+/* port: called after world_ao_object_begin() when the draw uses custom node
+matrices (first_person_legs, vr_death_body_nodes, menu_spartan) that differ
+from the RT skinned pose in hit_skinned, keeping rays_owner intact while
+disabling Mode 0 direct hit_skinned substitution */
+void world_ao_object_custom_pose(void)
+{
+	world_ao.object_key = 0;
+}
+
 void world_ao_rt_frame(void)
 {
 	world_rt_frame(world_ao_scene.frame);

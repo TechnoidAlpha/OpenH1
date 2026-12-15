@@ -147,6 +147,7 @@ int world_ao_prepass_walked(void);
 it; -1 none, the structure); the first-person weapon drawn (TRUE) and done
 (FALSE: none drawn now), which the occlusion leaves as it is */
 void world_ao_object_begin(long object_index);
+void world_ao_object_custom_pose(void);
 void world_ao_first_person(int drawing);
 /* the window's transparent geometry drawn now (TRUE) and done (FALSE): a
 window draws it after its span ends (render_window), and a map's
