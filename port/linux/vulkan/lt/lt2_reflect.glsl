@@ -71,6 +71,7 @@
 #define LT2_REFLECT_ANCHOR 16u
 // pure path-traced mode: SHaRC radiance cache is live in LT2_BUFFER_OWN_STILL + 0 (no bake/probes)
 #define LT2_REFLECT_PT_SHARC 32u
+#define LT2_REFLECT_INTEGRATED 64u
 // the debug views: the selection (green chosen; red a specular lobe below the threshold; blue a specular albedo but no
 // lobe in the guides), the reflection as traced before the compose's product, the hits' kinds (green the structure lit
 // by the bake, red the structure not, cyan an object lit by the probes, magenta an object not, blue the sky, yellow a
@@ -702,7 +703,7 @@ uint lt2_reflect_bvh_draw(uint grid_buf, vec3 p, vec3 n, bool has_normal, float 
 }
 
 vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool is_bsp, float wide,
-    uint shadow_mask, out vec3 indirect_fill)
+    uint shadow_mask, bool integrated_glass, out vec3 indirect_fill)
 {
     indirect_fill = vec3(0.0);
     const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
@@ -730,13 +731,13 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         uint seen_k[6];
         uint seen_n = 0u;
 #ifdef LT2_REFLECT_GLASS_FAST
-        const int BVH_SAMPLES = 4;
+        int bvh_samples = integrated_glass ? 2 : 4;
 #else
-        const int BVH_SAMPLES = 6;
+        int bvh_samples = 6;
 #endif
-        for (int s = 0; s < BVH_SAMPLES; ++s)
+        for (int s = 0; s < bvh_samples; ++s)
         {
-            float u = (float(s) + 0.5) / float(BVH_SAMPLES);
+            float u = (float(s) + 0.5) / float(bvh_samples);
             float pdf = 0.0;
             uint k = lt2_reflect_bvh_draw(GRID_BUF, p, face, true, u, pdf);
             if (k >= count || !(pdf > 0.0))
@@ -760,7 +761,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
                 continue;
             // Dominant lamps (K * pdf >= 1) contribute exact 1.0x once; clustered small lamps
             // scale smoothly up to 2.2x to preserve room brightness without low-pdf fireflies.
-            float weight = clamp(1.0 / max(float(BVH_SAMPLES) * pdf, 1.0e-3), 1.0, 2.2);
+            float weight = clamp(1.0 / max(float(bvh_samples) * pdf, 1.0e-3), 1.0, 2.2);
             lamp_e *= weight;
             float lum = raw_lum * weight;
             indirect_fill += lamp_e;
@@ -802,7 +803,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         if (top1_lum > 0.0)
         {
 #ifdef LT2_REFLECT_GLASS_FAST
-            if (top1_lum < 0.25 * top0_lum)
+            if (integrated_glass || top1_lum < 0.25 * top0_lum)
                 e += top1_e * 0.72;
             else
 #endif
@@ -1393,7 +1394,8 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         // must come from deterministic shadowed Light BVH evaluation (zero voxel quantization, zero
         // LOD-shell snaps, zero disco-ball flicker in dark alcoves). Converged SHaRC (>= 16 samples)
         // is blended smoothly only for the low-frequency indirect bounce residual.
-        lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
+        lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
+            (flags & LT2_REFLECT_INTEGRATED) != 0u, lamp_fill);
         vec3 bounce = min(lamp_fill * 0.16, vec3(0.36));
         vec3 sky_gi = suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0);
         if (sharc_gi_ok)
@@ -1450,7 +1452,8 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         }
         if (!had_gi)
         {
-            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
+            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
+            (flags & LT2_REFLECT_INTEGRATED) != 0u, lamp_fill);
             if (sharc_gi_ok)
             {
                 vec3 cached_rad;
@@ -1480,7 +1483,8 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         }
         if (!had_gi)
         {
-            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
+            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
+            (flags & LT2_REFLECT_INTEGRATED) != 0u, lamp_fill);
             if (sharc_gi_ok)
             {
                 vec3 cached_rad;

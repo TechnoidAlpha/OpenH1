@@ -1726,12 +1726,13 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
 
     f16vec3 fresnel_h = wf_to_f16_rad(glossy_surface ? pt_fresnel(v, dot(v.n, v.v)) : vec3(0.0));
     float f = float(max(fresnel_h.r, max(fresnel_h.g, fresnel_h.b)));
+    bool integrated_tier = (own.seed.w & PT_FLAG_INTEGRATED_TIER) != 0u;
     if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface && !rough_spec_fold)
     {
         if (pure_mirror)
             samples = 1u;
         else if (can_spec || (own.seed.w & WF_FLAG_RR) != 0u)
-            samples = (first_person && ((own.seed.w & WF_FLAG_RR) == 0u || v.roughness < 0.30)) ? 2u : 1u;
+            samples = (!integrated_tier && first_person && ((own.seed.w & WF_FLAG_RR) == 0u || v.roughness < 0.30)) ? 2u : 1u;
         else if (first_person)
             samples = pt_mirror(v) ? 2u : 3u;
         else if (v.roughness < 0.62)
@@ -1770,8 +1771,9 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
                 // Require converged DI history (M >= 12) before checkerboard-skipping half-res
                 // bounce rays so freshly disoccluded pixels during walking get 3 full frames
                 // of fresh GI + Specular rays (spatial DI reuse already pushes M from 1 -> 6 on frame 2).
+                uint half_chk_min_m = integrated_tier ? 6u : 12u;
                 bool half_chk_off = half_res_buf && !first_person && !pure_mirror && !v.foliage &&
-                    di_hist_M >= 12u && ((((wf_res_coord(pixel).x ^ wf_res_coord(pixel).y) ^ int(chk_seed)) & 1) != 0);
+                    di_hist_M >= half_chk_min_m && ((((wf_res_coord(pixel).x ^ wf_res_coord(pixel).y) ^ int(chk_seed)) & 1) != 0);
                 checker_skip = half_chk_off;
             }
             else

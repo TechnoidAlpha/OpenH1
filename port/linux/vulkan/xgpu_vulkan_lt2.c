@@ -4566,6 +4566,16 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		(pt.clean_guides_on ? 1048576u : 0u) | (use_half_resolve ? 2097152u : 0u) |
 		(use_checker_di ? 4194304u : 0u) | (pt_native_gbuf ? 8388608u : 0u) |
 		(use_quad_di ? 16777216u : 0u) | (pt_decal_light ? PT_FLAG_DECAL_LIGHT : 0u);
+	{
+		struct xgpu_vulkan_capabilities tier_caps;
+		const char *tier_env = getenv("HALO_PT_INTEGRATED_TIER");
+		int integrated_tier;
+
+		xgpu_vulkan_capabilities(&tier_caps);
+		integrated_tier = tier_env ? (atoi(tier_env) != 0) : !tier_caps.pt_recommended;
+		if (integrated_tier)
+			wf.seed[3] |= PT_FLAG_INTEGRATED_TIER;
+	}
 	if (fuse_rr_guides)
 		wf.read[1] |= 16; /* LT2_READ_PT_RR */
 	if (use_quad_di && !rr && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&

@@ -656,7 +656,10 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	bit 1 signals LT2_BUFFER_OWN_DIRECT holds wavefront sky/sun visibility counts) */
 	if (use_wf_glass || use_wf_water)
 	{
-		own[5] = clear_layer | 2;
+		struct xgpu_vulkan_capabilities r_caps;
+
+		xgpu_vulkan_capabilities(&r_caps);
+		own[5] = clear_layer | 2 | (!r_caps.pt_recommended ? 4 : 0);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, wf_counts);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 1, wf_rays);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 2, wf_hits);
@@ -961,10 +964,12 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 			LT2_WRITES_BUFFER(LT2_BUFFER_OWN_DIRECT + 2)
 		};
 		int shade_out = LT2_REFLECT_GLASS_RATIO;
+		struct xgpu_vulkan_capabilities r_caps;
 
+		xgpu_vulkan_capabilities(&r_caps);
 		memset(own, 0, sizeof(own));
 		own[4] = (int32_t)wf_max_rays;
-		own[5] = 2;
+		own[5] = 2 | (!r_caps.pt_recommended ? 4 : 0);
 		own[6] = 0;
 		own[7] = -(1 + reflect.kept_pt_mode);
 		memcpy(own + 8, corners, 4 * sizeof(own[0]));

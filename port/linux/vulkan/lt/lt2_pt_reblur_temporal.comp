@@ -43,10 +43,11 @@ layout(constant_id = 0) const uint REBLUR_SPEC_MODE = 0u;
 #define WF_PMAP_FLAG_SPEC_ELIGIBLE (1u << 30u)
 #define WF_PMAP_FLAG_ROUGH_FOLD    (1u << 31u)
 
-// Total LDS: quad_di uses s_half_* (1,780 B); checker_di uses s_half_surf/ind/thit + s_chk_* (2,788 B).
+// Total LDS: quad_di uses s_half_* + s_half_stats (2,564 B); checker_di uses s_half_surf/ind/thit + s_chk_* (2,788 B).
 shared uvec2 s_half_ind[49];
 shared uvec2 s_half_ind_clean[49];
 shared uvec4 s_half_surf[49];
+shared uvec4 s_half_stats[49];
 shared float s_half_thit[49];
 shared uvec4 s_chk_surf[50];
 shared uvec2 s_chk_rad[50];
@@ -621,6 +622,44 @@ void main()
 
         if (got_prev)
         {
+            if (cam_still_r)
+            {
+                if (inside(p, pass.rectangle) && inside(p, pass.previous_corners))
+                {
+                    uint len_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, p).x;
+                    if (len_pk != 0u)
+                    {
+                        uvec4 ps = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, p);
+                        if (ps.z != 0u && ps.w == surf.w && (ps.y & 0x3Fu) == mat_tag)
+                        {
+                            float prev_depth = uintBitsToFloat(ps.z);
+                            float plane_tol = max(0.015, 0.012 * depth);
+                            if (abs(prev_depth - depth) <= plane_tol)
+                            {
+                                f16vec3 pface = (ps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(ps.x)));
+                                if (dot(face, pface) > 0.90hf)
+                                {
+                                    d_hist = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb, vec3(0.0), vec3(65000.0)));
+                                    mom_hist = lt2_fetch(PT_IMG_REBLUR_MOM_PREV, p);
+                                    len_d_hist = reblur_decode_len_d(len_pk);
+                                    if (px_has_spec)
+                                    {
+                                        float ls_q = reblur_decode_len_s(len_pk);
+                                        if (ls_q > 0.0)
+                                        {
+                                            s_hist_surf = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p).rgb, vec3(0.0), vec3(65000.0)));
+                                            len_s_surf = ls_q;
+                                        }
+                                    }
+                                    have_hist = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
             vec2 fpos = prev_at - 0.5;
             ivec2 base = ivec2(floor(fpos));
             vec2 frac = clamp(fpos - vec2(base), vec2(0.0), vec2(1.0));
@@ -750,6 +789,7 @@ void main()
                 }
                 have_hist = true;
             }
+            }
         }
     }
 
@@ -828,6 +868,7 @@ void main()
                     }
                 }
 
+                float st_mean_d = 0.0, st_std_d = 0.0, st_mean_s = 0.0, st_std_s = 0.0;
                 if (cnt_d >= 2)
                 {
                     float rn = float(cnt_d >= 3 ? (cnt_d - 1) : cnt_d);
@@ -835,6 +876,8 @@ void main()
                     float rm2 = (cnt_d >= 3) ? max(0.0, sum2_d - max1_d * max1_d) : sum2_d;
                     float rob_mean = rm1 / rn;
                     float rob_std = sqrt(max(0.0, rm2 / rn - rob_mean * rob_mean));
+                    st_mean_d = rob_mean;
+                    st_std_d = rob_std;
                     float ff_cap = max(rob_mean + 2.5 * max(rob_std, 0.15 * rob_mean + 0.004),
                         2.5 * rob_mean + 0.005);
                     vec3 dc = pt_unpack_rgb9e5(ind.x);
@@ -846,6 +889,8 @@ void main()
                         cleaned.x = pt_pack_rgb9e5(max(dc * (mapped / yd_self), vec3(0.0)));
                     }
                 }
+                else if (cnt_d == 1)
+                    st_mean_d = sum_d;
 
                 if (a_spec && cnt_s >= 2)
                 {
@@ -854,6 +899,8 @@ void main()
                     float rm2 = (cnt_s >= 3) ? max(0.0, sum2_s - max1_s * max1_s) : sum2_s;
                     float rob_mean = rm1 / rn;
                     float rob_std = sqrt(max(0.0, rm2 / rn - rob_mean * rob_mean));
+                    st_mean_s = rob_mean;
+                    st_std_s = rob_std;
                     float ff_cap = max(rob_mean + 2.5 * max(rob_std, 0.15 * rob_mean + 0.004),
                         2.5 * rob_mean + 0.005);
                     vec3 sc = pt_unpack_rgb9e5(ind.y);
@@ -865,7 +912,17 @@ void main()
                         cleaned.y = pt_pack_rgb9e5(max(sc * (mapped / ys_self), vec3(0.0)));
                     }
                 }
+                else if (a_spec && cnt_s == 1)
+                    st_mean_s = sum_s;
+
+                s_half_stats[slot] = uvec4(
+                    packHalf2x16(vec2(clamp(st_mean_d, 0.0, 65000.0), clamp(st_std_d, 0.0, 65000.0))),
+                    packHalf2x16(vec2(clamp(max1_d, 0.0, 65000.0), clamp(st_mean_s, 0.0, 65000.0))),
+                    packHalf2x16(vec2(clamp(st_std_s, 0.0, 65000.0), clamp(max1_s, 0.0, 65000.0))),
+                    (uint(cnt_d) & 0xFFu) | ((uint(cnt_s) & 0xFFu) << 8u));
             }
+            else
+                s_half_stats[slot] = uvec4(0u);
             s_half_ind_clean[slot] = cleaned;
         }
         barrier();
@@ -949,42 +1006,31 @@ void main()
             taps = 1.0;
             gloss_taps = px_has_spec ? 1.0 : 0.0;
 
-            // Leave-one-out 3x3 anchor neighborhood stats from LDS (excluding center; 0 VRAM loads).
-            for (int dy = -1; dy <= 1; ++dy)
+            // Reuse leave-one-out 3x3 anchor neighborhood stats computed cooperatively in s_half_stats (0 extra loops).
+            uvec4 st = s_half_stats[my_slot];
+            int st_cd = int(st.w & 0xFFu);
+            int st_cs = int((st.w >> 8u) & 0xFFu);
+            if (st_cd > 0)
             {
-                for (int dx = -1; dx <= 1; ++dx)
-                {
-                    if (dx == 0 && dy == 0)
-                        continue;
-                    ivec2 nh = base_h + ivec2(dx, dy);
-                    if (nh.x < 0 || nh.y < 0 || nh.x > half_max.x || nh.y > half_max.y)
-                        continue;
-                    ivec2 lxy = nh - h0 + 1;
-                    if (lxy.x < 0 || lxy.y < 0 || lxy.x > lmax || lxy.y > lmax)
-                        continue;
-                    int hslot = lxy.y * 7 + lxy.x;
-                    uvec4 as = s_half_surf[hslot];
-                    if (as.z == 0u || as.w != surf.w || (as.y & 0x3Fu) != mat_tag)
-                        continue;
-                    f16vec3 af = (as.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(as.x)));
-                    if (dot(face, af) < 0.90hf)
-                        continue;
-                    float ad = uintBitsToFloat(as.z);
-                    if (abs(ad - depth) > max(0.08 * depth, 0.05))
-                        continue;
-                    uvec2 ind = s_half_ind_clean[hslot];
-                    float yd = float(dot(f16vec3(pt_unpack_rgb9e5(ind.x)), luma16));
-                    nbr_m1_d += yd; nbr_m2_d += yd * yd; nbr_w_d += 1.0; nbr_max1_d = max(nbr_max1_d, yd); nbr_cnt_d += 1;
-                    if (px_has_spec && ind.y != 0xFFFFFFFFu)
-                    {
-                        float16_t a_rough = float16_t(float((as.y >> 7u) & 0xFFu) * (1.0 / 255.0));
-                        if (abs(a_rough - roughness) <= 0.14hf)
-                        {
-                            float ys = float(dot(f16vec3(pt_unpack_rgb9e5(ind.y)), luma16));
-                            nbr_m1_s += ys; nbr_m2_s += ys * ys; nbr_w_s += 1.0; nbr_max1_s = max(nbr_max1_s, ys); nbr_cnt_s += 1;
-                        }
-                    }
-                }
+                vec2 d_ms = unpackHalf2x16(st.x);
+                vec2 d_max_sm = unpackHalf2x16(st.y);
+                nbr_m1_d = d_ms.x;
+                nbr_m2_d = d_ms.x * d_ms.x + d_ms.y * d_ms.y;
+                nbr_w_d = 1.0;
+                nbr_max1_d = d_max_sm.x;
+                nbr_cnt_d = st_cd;
+                nbr_trimmed_d = true;
+            }
+            if (px_has_spec && st_cs > 0)
+            {
+                vec2 d_max_sm = unpackHalf2x16(st.y);
+                vec2 s_sm = unpackHalf2x16(st.z);
+                nbr_m1_s = d_max_sm.y;
+                nbr_m2_s = d_max_sm.y * d_max_sm.y + s_sm.x * s_sm.x;
+                nbr_w_s = 1.0;
+                nbr_max1_s = s_sm.y;
+                nbr_cnt_s = st_cs;
+                nbr_trimmed_s = true;
             }
         }
         else
@@ -1022,42 +1068,56 @@ void main()
                 uvec2 ind = s_half_ind_clean[hslot];
                 float16_t a_rough = float16_t(float((as.y >> 7u) & 0xFFu) * (1.0 / 255.0));
 
-                if (!have_hist && dd <= fb_depth_tol && fdot >= 0.80hf)
+                bool want_fb = !have_hist && dd <= fb_depth_tol && fdot >= 0.80hf;
+                bool want_strict = ((as.y & 0x3Fu) == mat_tag) && (fdot >= 0.90hf);
+                if (want_strict)
+                {
+                    bool same_depth = dd <= depth_tol;
+                    if (!same_depth)
+                    {
+                        if (!world)
+                            want_strict = false;
+                        else
+                        {
+                            vec3 ap_pt = pass.camera[0].xyz + lt2_pixel_ray(ap, as.w) * ad;
+                            if (abs(dot(ap_pt - pass.camera[0].xyz, face32) - plane_c) > plane_tol_s)
+                                want_strict = false;
+                        }
+                    }
+                }
+                if (!want_fb && !want_strict)
+                    continue;
+
+                vec3 dc = pt_unpack_rgb9e5(ind.x);
+                bool a_has_sp = px_has_spec && ind.y != 0xFFFFFFFFu;
+                float16_t dr = a_has_sp ? abs(a_rough - roughness) : 1.0hf;
+                bool need_sc = a_has_sp && ((want_fb && dr <= 0.25hf) || (want_strict && dr <= 0.14hf));
+                vec3 sc = need_sc ? pt_unpack_rgb9e5(ind.y) : vec3(0.0);
+
+                if (want_fb)
                 {
                     float fbw = w / (1.0 + dd * 4.0);
-                    sum_d_fb += fbw * pt_unpack_rgb9e5(ind.x);
+                    sum_d_fb += fbw * dc;
                     taps_fb += fbw;
-                    if (px_has_spec && ind.y != 0xFFFFFFFFu && abs(a_rough - roughness) <= 0.25hf)
+                    if (a_has_sp && dr <= 0.25hf)
                     {
-                        sum_s_fb += fbw * pt_unpack_rgb9e5(ind.y);
+                        sum_s_fb += fbw * sc;
                         gloss_fb += fbw;
                     }
                 }
-
-                if ((as.y & 0x3Fu) != mat_tag || fdot < 0.90hf)
+                if (!want_strict)
                     continue;
-                bool same_depth = dd <= depth_tol;
-                if (!same_depth)
-                {
-                    if (!world)
-                        continue;
-                    vec3 ap_pt = pass.camera[0].xyz + lt2_pixel_ray(ap, as.w) * ad;
-                    if (abs(dot(ap_pt - pass.camera[0].xyz, face32) - plane_c) > plane_tol_s)
-                        continue;
-                }
+
                 // Geometry-only bilateral weight for quad anchor reconstruction: never drop
                 // anchors on high-frequency bump maps (or unpack garbage bits on !world models).
                 float wb = w * max(float(fdot), 0.0) * max(float(fdot), 0.0);
-
-                vec3 dc = pt_unpack_rgb9e5(ind.x);
                 sum_d += wb * dc;
                 taps += wb;
                 float yd = reblur_luminance(dc);
                 nbr_m1_d += yd; nbr_m2_d += yd * yd; nbr_w_d += 1.0; nbr_max1_d = max(nbr_max1_d, yd); nbr_cnt_d += 1;
 
-                if (px_has_spec && ind.y != 0xFFFFFFFFu && abs(a_rough - roughness) <= 0.14hf)
+                if (a_has_sp && dr <= 0.14hf)
                 {
-                    vec3 sc = pt_unpack_rgb9e5(ind.y);
                     sum_s += wb * sc;
                     gloss_taps += wb;
                     float ys = reblur_luminance(sc);

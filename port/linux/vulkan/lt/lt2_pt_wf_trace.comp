@@ -267,10 +267,13 @@ void main()
         // (Sentinel beams, lightning, light volumes, plasma flashes, contrails, particles) in both
         // mirrors and glossy metal reflections (up to roughness 0.28 on ReSTIR-owned surfaces,
         // matching combine/ReBLUR glow_w roll-off).
+        bool integrated = (own.seed.w & PT_FLAG_INTEGRATED_TIER) != 0u;
         bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.28 * 0.28);
-        if (delta || (first_glossy && cone.y < 0.09 && keep_glow))
+        float glow_cy_max = integrated ? 0.025 : 0.09;
+        float eff_cy_max = integrated ? 0.09 : 0.25;
+        if (delta || (first_glossy && cone.y < glow_cy_max && keep_glow))
             rgb += weight * wf_path_glow(origin, dir, hit_t, cone, nearest_glass);
-        if (pass.lane[LT2_LANE_EFFECTS].x != 0u && (delta || (first_glossy && cone.y < 0.25 && keep_glow)))
+        if (pass.lane[LT2_LANE_EFFECTS].x != 0u && (delta || (first_glossy && cone.y < eff_cy_max && keep_glow)))
         {
             vec4 eff = lt2_effects_along(origin, dir, hit_t);
             vec3 eff_rgb = max(eff.rgb, vec3(0.0));
@@ -332,7 +335,7 @@ void main()
             bool bsp_backface = false;
             bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.25));
             uint refresh_phase = ray_idx ^ own.seed.x;
-            bool refresh = (refresh_phase & 31u) == 0u;
+            bool refresh = (refresh_phase & (integrated ? 63u : 31u)) == 0u;
             bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
                 (!refresh || (!specular_path && (refresh_phase & 127u) != 0u));
             bool try_glossy_sharc = (is_bsp || is_still_scenery) && !sharc_eligible && !delta &&
@@ -432,7 +435,8 @@ void main()
                     vec3 hit_p = origin + dir * hit_t;
                     float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
                     float wide = cone.x + cone.y * hit_t;
-                    if (hit_t > cell_sz && wide >= cell_sz)
+                    float glossy_sharc_min = integrated ? (0.70 * cell_sz) : cell_sz;
+                    if (hit_t > glossy_sharc_min && wide >= glossy_sharc_min)
                     {
                         uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
                         mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;

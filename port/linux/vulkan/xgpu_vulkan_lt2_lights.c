@@ -234,7 +234,7 @@ static struct
 	/* DLSS-RR async compute overlap state: previous frame's completed air grid
 	reprojected 1 frame in lt2_volume_grid.comp while current frame's air runs
 	asynchronously on vk.async_queue during DLSS Ray Reconstruction */
-	int air_dlss_valid, air_dlss_parity, air_dlss_slot, air_reprojected;
+	int air_dlss_valid, air_dlss_parity, air_dlss_slot, air_reprojected, air_half_reused;
 	uint32_t air_dlss_stamp;
 	float air_dlss_camera[4][4];
 	int32_t air_dlss_corners[4];
@@ -1449,6 +1449,7 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 		lt2d.air_dlss_valid = 0;
 		lt2d.air_dlss_pending = 0;
 		lt2d.air_reprojected = 0;
+		lt2d.air_half_reused = 0;
 		/* (turned off while it is drawn, a live setting's: its image let
 		go of, so that the draws do not go on reading the last grid it
 		made where lane V's does not take its place (no fog: the image's
@@ -1723,12 +1724,42 @@ void xgpu_vulkan_lt2_lights_air(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct lt2_air_mark_own mark;
 	struct lt2_air_own own;
+	struct xgpu_vulkan_capabilities caps;
 	uint32_t groups[3];
 	char carry_kernel[64], air_kernel[64];
 	int wcount, parity = 0, slot = 0;
 
 	lt2d.air_stamp = 0;
 	lt2d.air_reprojected = 0;
+	/* On integrated / mobile GPUs (!caps.pt_recommended), alternate inline volumetric
+	 * air updates every 2nd frame under smooth camera motion, reusing the prior frame's
+	 * air grid via lt2_volume_grid.comp's exact 1-frame temporal reprojection path. */
+	xgpu_vulkan_capabilities(&caps);
+	if (!caps.pt_recommended && !lt2d.air_half_reused && lt2d.air_dlss_valid && lt2d.air_on &&
+		lt2d.made && lt2_lights.rows && lt2d.lights && lt2d.grid &&
+		xgpu_vulkan_lt2_bake_lattice() && !xgpu_vulkan_lt2_bake_holding() &&
+		frame && frame->pass && !frame->cut && frame->pass->history[0] > 0.0f &&
+		memcmp(lt2d.air_dlss_camera, frame->pass->previous, sizeof(lt2d.air_dlss_camera)) == 0 &&
+		memcmp(lt2d.air_dlss_corners, frame->pass->previous_corners, sizeof(lt2d.air_dlss_corners)) == 0 &&
+		lt2d_air_camera_smooth(frame->pass->camera, frame->pass->previous) &&
+		lt2d_air_pan_factor(frame->pass->camera, frame->pass->previous) < 0.25f)
+	{
+		int p = lt2d.air_dlss_parity & 1;
+		int s = lt2d.air_dlss_slot & 1;
+
+		if (lt2d.air[s] && lt2d.air_sun[0] && lt2d.air_sun[1])
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_AIR_IMAGE, lt2d.air[s]);
+			xgpu_vulkan_lt2_set_image(frame, LT2_AIR_SUN_BEFORE, lt2d.air_sun[p]);
+			xgpu_vulkan_lt2_set_image(frame, LT2_AIR_SUN_NOW, lt2d.air_sun[p ^ 1]);
+			lt2d.air_stamp = lt2d.air_dlss_stamp;
+			lt2d.air_reprojected = 1;
+			lt2d.air_half_reused = 1;
+			xgpu_vulkan_lt_grid_set(lt2d.air[s]);
+			return;
+		}
+	}
+	lt2d.air_half_reused = 0;
 	if (!lt2d_air_prepare(frame, &mark, &own, groups, &wcount, &parity, &slot, carry_kernel, air_kernel))
 		return;
 	lt2d_air_dispatch_inline(frame, &mark, &own, groups, wcount, parity, slot, carry_kernel, air_kernel);

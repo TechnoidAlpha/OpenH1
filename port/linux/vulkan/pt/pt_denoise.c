@@ -72,7 +72,7 @@ static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 	}
 	if (env_override > 0)
 		return env_override;
-	if (!pt_recommended && frame_width <= 960u)
+	if (!pt_recommended && frame_width <= 1280u)
 		return 2;
 	return (frame_width >= 3000u) ? 4 : 3;
 }
