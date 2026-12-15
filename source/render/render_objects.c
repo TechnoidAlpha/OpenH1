@@ -954,12 +954,12 @@ static void render_object_list(
 					/* port: display.ambient_occlusion "world": the object drawn
 					(its own proxies do not shade it; its reference:
 					port/linux/game/world_ao.c) */
-					world_ao_object_begin(object_index);
 					/* port: custom-posed draws (first-person legs, VR death body, menu
 					Spartan) differ from hit_skinned's full 3rd-person pose: keep
-					rays_owner intact but fall back to Xbox VS skinning */
-					if (legs || node_matrices != base_node_matrices)
-						world_ao_object_custom_pose();
+					rays_owner intact but clear object_key before halo_world_ao_object
+					reads it so Mode 0 falls back to Xbox VS skinning */
+					world_ao_object_begin_posed(object_index,
+						legs || node_matrices != base_node_matrices);
 					/* port: display.temporal_aa: its nodes, kept for its motion
 					(port/linux/game/motion_vectors.c) */
 					motion_vectors_object(object_index, 0, node_matrices);

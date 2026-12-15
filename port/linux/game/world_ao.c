@@ -884,7 +884,7 @@ void world_ao_window_end(void)
 	halo_world_ao_window(NULL, NULL, NULL, -1, NULL, NULL);
 }
 
-void world_ao_object_begin(long object_index)
+void world_ao_object_begin_posed(long object_index, int custom_pose)
 {
 	struct world_scene_instance const *instance;
 	int owner = WORLD_AO_OWNER_NONE, baked;
@@ -894,7 +894,7 @@ void world_ao_object_begin(long object_index)
 
 	if (!world_ao.window)
 		return;
-	world_ao.object_key = object_index != -1 ? (unsigned long)object_index : 0UL;
+	world_ao.object_key = (object_index != -1 && !custom_pose) ? (unsigned long)object_index : 0UL;
 	if (object_index != -1)
 	{
 		/* its slot (its proxies' [1].w, world_proxies_window's: owners[i]
@@ -929,13 +929,9 @@ void world_ao_object_begin(long object_index)
 	halo_world_ao_object(owner, reference, rays_owner);
 }
 
-/* port: called after world_ao_object_begin() when the draw uses custom node
-matrices (first_person_legs, vr_death_body_nodes, menu_spartan) that differ
-from the RT skinned pose in hit_skinned, keeping rays_owner intact while
-disabling Mode 0 direct hit_skinned substitution */
-void world_ao_object_custom_pose(void)
+void world_ao_object_begin(long object_index)
 {
-	world_ao.object_key = 0;
+	world_ao_object_begin_posed(object_index, 0);
 }
 
 void world_ao_rt_frame(void)
