@@ -526,8 +526,10 @@ int xgpu_vulkan_pt_on(void)
 			pt.fused_di_on = pt.wavefront && pt.unified_di_on && fused_di && !strcmp(fused_di, "1");
 			pt.checker_di_on = pt.wavefront && pt.unified_di_on && !pt.fused_di_on &&
 				!(checker_di && !strcmp(checker_di, "0"));
-			/* Wave 65: 2x2 rotating-quad unified (W/2 x H/2) lighting grid:
-			 *   -1 = auto (enabled when internal pixels >= 2560x1440), 1 = force on, 0 = off. */
+			/* Wave 65 / Beta 2: 2x2 rotating-quad unified (W/2 x H/2) lighting grid:
+			 *   -1 = auto (0.50 spp checker_di on discrete RT GPUs for crisp native quality;
+			 *              0.25 spp quad_di on integrated/mobile GPUs when >= 1600x900),
+			 *    1 = force on, 0 = off. */
 			pt.quad_di_on = (!quad_di || !*quad_di) ? -1 : (strcmp(quad_di, "0") != 0 ? 1 : 0);
 			pt.clean_guides_on = !(clean_guides && !strcmp(clean_guides, "0"));
 			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
@@ -3914,14 +3916,20 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	int rr_checker_di = rr && pt.fused_resolve_on && pt.unified_di_on && pt.checker_di_on && !pt.fused_di_on &&
 		!photo_mode.active && !pt.reference && frame->scale == 1 && !pt.probe_xy &&
 		xgpu_vulkan_lt2_pt_native_gbuffer();
+	struct xgpu_vulkan_capabilities caps;
 	int checker_di = (half_res || rr_checker_di) && pt.checker_di_on && !pt.fused_di_on;
-	int quad_di = half_res && checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
-		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && (uint64_t)frame->width * (uint64_t)frame->height >= 1600u * 900u));
-	uint32_t res_w = half_res ? (frame->width + 1u) / 2u : frame->width;
-	uint32_t res_h = half_res ? (frame->height + 1u) / 2u : frame->height;
-	uint32_t di_w = (checker_di || quad_di) ? (frame->width + 1u) / 2u : frame->width;
-	uint32_t di_h = quad_di ? (frame->height + 1u) / 2u : frame->height;
+	int quad_di;
+	uint32_t res_w, res_h, di_w, di_h;
 	int fuse_rr = 0, use_gi = 0, use_spec = 0, k;
+
+	xgpu_vulkan_capabilities(&caps);
+	quad_di = half_res && checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
+		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && !caps.pt_recommended &&
+		 (uint64_t)frame->width * (uint64_t)frame->height >= 1600u * 900u));
+	res_w = half_res ? (frame->width + 1u) / 2u : frame->width;
+	res_h = half_res ? (frame->height + 1u) / 2u : frame->height;
+	di_w = (checker_di || quad_di) ? (frame->width + 1u) / 2u : frame->width;
+	di_h = quad_di ? (frame->height + 1u) / 2u : frame->height;
 
 	if (pt.di_half_res != half_res)
 	{
