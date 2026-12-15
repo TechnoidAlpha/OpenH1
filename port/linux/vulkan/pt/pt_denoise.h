@@ -26,9 +26,17 @@ struct xgpu_vulkan_image;
 #define REBLUR_FLAG_INTERLEAVED    (1u << 18u)  /* 262144u: 2*W x H interleaved diffuse/specular PT_IMG_LIGHT_NOW */
 #define REBLUR_PHASE_SHIFT         20u          /* bits 20..21: quad/checker phase */
 
+/* Specialization constant (constant_id = 0) for lt2_pt_reblur_temporal.comp */
+#define REBLUR_TEMPORAL_MODE_FULL    0u
+#define REBLUR_TEMPORAL_MODE_HALF    1u
+#define REBLUR_TEMPORAL_MODE_CHECKER 2u
+#define REBLUR_TEMPORAL_MODE_QUAD    3u
+
 /* Specialization constant (constant_id = 0) for lt2_pt_reblur_atrous.comp */
 #define REBLUR_SPEC_INTERMEDIATE   0u
 #define REBLUR_SPEC_FINAL_COMPOSE  1u
+#define REBLUR_SPEC_STEP1_LDS      2u
+#define REBLUR_SPEC_WIDE_DIAG      4u
 
 /* Whether the native ReBLUR denoiser is active (default 1; HALO_PT_REBLUR=0 disables). */
 int pt_denoise_enabled(void);

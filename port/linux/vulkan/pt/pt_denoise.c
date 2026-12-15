@@ -10,6 +10,7 @@ Strict C89 (-std=gnu89).
 #include "pt_slots.h"
 #include "xgpu_vulkan_lt2.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -114,6 +115,9 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	int i;
 	struct xgpu_vulkan_image *decal_light;
 	uint32_t groups[3];
+	uint32_t temporal_mode;
+	char temporal_key[48];
+	char atrous_key[48];
 	const uint32_t steps[4] = { 1u, 2u, 4u, 8u };
 	const int written_p1[6] = {
 		PT_IMG_REBLUR_DIFF_CURR,
@@ -145,11 +149,23 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 	mode_flags = REBLUR_FLAG_WF_SURF;
 	if (spec_wf >= 15)
+	{
 		mode_flags |= REBLUR_FLAG_QUAD_DI | REBLUR_FLAG_HALF_UP;
+		temporal_mode = REBLUR_TEMPORAL_MODE_QUAD;
+	}
 	else if (spec_wf >= 7)
+	{
 		mode_flags |= REBLUR_FLAG_CHECKER_DI | REBLUR_FLAG_HALF_UP;
+		temporal_mode = REBLUR_TEMPORAL_MODE_CHECKER;
+	}
 	else if (spec_wf >= 3)
+	{
 		mode_flags |= REBLUR_FLAG_HALF_UP;
+		temporal_mode = REBLUR_TEMPORAL_MODE_HALF;
+	}
+	else
+		temporal_mode = REBLUR_TEMPORAL_MODE_FULL;
+	snprintf(temporal_key, sizeof(temporal_key), "lt2_pt_reblur_temporal.comp@%x", temporal_mode);
 
 	reuse = (uint32_t)(valid && !frame->cut && number == last + 1 &&
 		width == frame->width && height == frame->height &&
@@ -215,7 +231,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, atrous_diff[0]);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, atrous_spec[0]);
 
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_reblur_temporal.comp", groups,
+	if (!xgpu_vulkan_lt2_dispatch(frame, temporal_key, groups,
 		&own, sizeof(own), written_p1, 6))
 	{
 		pt_denoise_unbind_temps(frame, 0, 0);
@@ -248,10 +264,13 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 		if (!is_last)
 		{
+			uint32_t spec = (i == 0) ? REBLUR_SPEC_STEP1_LDS : ((i == 2) ? REBLUR_SPEC_WIDE_DIAG : 0u);
+
+			snprintf(atrous_key, sizeof(atrous_key), "lt2_pt_reblur_atrous.comp@%x", spec);
 			own.seed[3] = mode_flags;
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, atrous_diff[out_idx]);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, atrous_spec[out_idx]);
-			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_reblur_atrous.comp@0", groups,
+			if (!xgpu_vulkan_lt2_dispatch(frame, atrous_key, groups,
 				&own, sizeof(own), written_mid, 2))
 			{
 				pt_denoise_unbind_temps(frame, 0, 0);
@@ -261,6 +280,10 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		}
 		else
 		{
+			uint32_t spec = REBLUR_SPEC_FINAL_COMPOSE |
+				((i == 0) ? REBLUR_SPEC_STEP1_LDS : ((i == 2) ? REBLUR_SPEC_WIDE_DIAG : 0u));
+
+			snprintf(atrous_key, sizeof(atrous_key), "lt2_pt_reblur_atrous.comp@%x", spec);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, NULL);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, NULL);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_LIGHT_NOW, light_out);
@@ -282,7 +305,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 				written_last[written_last_count++] = LT2_IMAGE_COMPOSE_OUT;
 			}
 
-			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_reblur_atrous.comp@1", groups,
+			if (!xgpu_vulkan_lt2_dispatch(frame, atrous_key, groups,
 				&own, sizeof(own), written_last, written_last_count))
 			{
 				pt_denoise_unbind_temps(frame, decal_light != NULL, fuse_compose);

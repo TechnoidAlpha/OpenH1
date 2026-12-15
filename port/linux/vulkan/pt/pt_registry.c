@@ -290,16 +290,16 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_REBLUR_TEMPORAL,
 		"lt2_pt_reblur_temporal.comp",
-		PT_KF_WAVE32,
-		{ 0u },
-		0
+		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		{ 0x0u, 0x1u, 0x2u, 0x3u },
+		4
 	},
 	{
 		PT_K_REBLUR_ATROUS,
 		"lt2_pt_reblur_atrous.comp",
 		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
-		{ 0x0u, 0x1u },
-		2
+		{ 0x0u, 0x1u, 0x2u, 0x3u, 0x4u, 0x5u },
+		6
 	},
 	{
 		PT_K_MEAN,
