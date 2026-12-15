@@ -1594,12 +1594,14 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 			own->air[1] |= 4u;
 			if (cam_smooth)
 			{
+				struct xgpu_vulkan_capabilities caps;
 				float pf = lt2d_air_pan_factor(frame->pass->camera, frame->pass->previous);
 
-				if (pf < 0.25f)
+				xgpu_vulkan_capabilities(&caps);
+				if (!caps.pt_recommended)
 					stride = 8u;
-				else if (pf < 0.70f)
-					stride = 4u;
+				else
+					stride = (pf < 0.35f) ? 8u : 4u;
 			}
 		}
 		own->air[2] = stride;
@@ -1855,6 +1857,7 @@ void xgpu_vulkan_lt2_lights_air_mark_used(void)
 
 int xgpu_vulkan_lt2_lights_air_needed(const struct xgpu_vulkan_lt2_frame *frame)
 {
+	struct xgpu_vulkan_capabilities caps;
 	float fog[4][4];
 	float screen[4];
 	int has_fog = 0;
@@ -1870,7 +1873,8 @@ int xgpu_vulkan_lt2_lights_air_needed(const struct xgpu_vulkan_lt2_frame *frame)
 		xgpu_vulkan_lt_fog_screen_now(screen);
 		has_fog = fogged || (screen[2] > 0.0f) || (screen[1] > screen[0]);
 	}
-	if (has_fog || weather_on || transp)
+	xgpu_vulkan_capabilities(&caps);
+	if (has_fog || weather_on || (transp && caps.pt_recommended))
 		return 1;
 	lt2d.air_stamp = 0;
 	lt2d.air_reprojected = 0;

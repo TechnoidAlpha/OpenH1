@@ -729,7 +729,11 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         vec3 rest_e = vec3(0.0);
         uint seen_k[6];
         uint seen_n = 0u;
+#ifdef LT2_REFLECT_GLASS_FAST
+        const int BVH_SAMPLES = 4;
+#else
         const int BVH_SAMPLES = 6;
+#endif
         for (int s = 0; s < BVH_SAMPLES; ++s)
         {
             float u = (float(s) + 0.5) / float(BVH_SAMPLES);
@@ -797,10 +801,17 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         }
         if (top1_lum > 0.0)
         {
-            vec3 to = top1_y - origin;
-            float d = length(to);
-            if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
-                e += top1_e;
+#ifdef LT2_REFLECT_GLASS_FAST
+            if (top1_lum < 0.25 * top0_lum)
+                e += top1_e * 0.72;
+            else
+#endif
+            {
+                vec3 to = top1_y - origin;
+                float d = length(to);
+                if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
+                    e += top1_e;
+            }
         }
 #endif
         return e;
@@ -1387,10 +1398,10 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         vec3 sky_gi = suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0);
         if (sharc_gi_ok)
         {
-            vec3 rad0, rad1;
+            vec3 rad0 = vec3(0.0), rad1 = vec3(0.0);
             uint n0 = 0u, n1 = 0u;
             bool has0 = sharc_query_lod_n(p, n, pass.camera[0].xyz, 0, 16u, rad0, n0);
-            bool has1 = sharc_query_lod_n(p, n, pass.camera[0].xyz, 1, 16u, rad1, n1);
+            bool has1 = !(has0 && n0 >= 48u) && sharc_query_lod_n(p, n, pass.camera[0].xyz, 1, 16u, rad1, n1);
             if (has0 || has1)
             {
                 float w0 = has0 ? smoothstep(16.0, 48.0, float(n0)) : 0.0;
@@ -1408,10 +1419,10 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         {
             // Skinned characters & dynamic objects: smoothly blend converged coarse SHaRC room bounce
             // so shadow sides pick up surrounding hall lighting without binary threshold pops.
-            vec3 r1, r2;
+            vec3 r1 = vec3(0.0), r2 = vec3(0.0);
             uint rn1 = 0u, rn2 = 0u;
             bool hr1 = sharc_query_lod_n(p, n, pass.camera[0].xyz, 1, 12u, r1, rn1);
-            bool hr2 = sharc_query_lod_n(p, n, pass.camera[0].xyz, 2, 12u, r2, rn2);
+            bool hr2 = !(hr1 && rn1 >= 40u) && sharc_query_lod_n(p, n, pass.camera[0].xyz, 2, 12u, r2, rn2);
             if (hr1 || hr2)
             {
                 float wr1 = hr1 ? smoothstep(12.0, 40.0, float(rn1)) : 0.0;
@@ -1515,7 +1526,13 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
     // SHaRC total radiance already includes changing lights; skip redundant changing-light
     // shadow rays (and avoid double-counting) when sharc_total resolved the hit.
     if ((flags & LT2_REFLECT_LIGHTS) != 0u && !sharc_total)
-        e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u, shadow_mask);
+    {
+        bool dyn_shadows = (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u;
+#ifdef LT2_REFLECT_GLASS_FAST
+        dyn_shadows = dyn_shadows && (c.t < 6.0);
+#endif
+        e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, dyn_shadows, shadow_mask);
+    }
 #else
     if ((flags & LT2_REFLECT_LIGHTS) != 0u && !sharc_total)
         e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, false, shadow_mask);

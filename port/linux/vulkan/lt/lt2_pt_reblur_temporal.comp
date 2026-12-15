@@ -490,10 +490,8 @@ void main()
             return;
         imageStore(lt2_uint_out[PT_IMG_REBLUR_LEN_CURR], p, uvec4(0u));
         imageStore(lt2_float_out[PT_IMG_REBLUR_DIFF_CURR], p, vec4(0.0));
-        imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(0.0));
         imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR], p, vec4(0.0));
         imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
-        imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(0.0));
         return;
     }
 
@@ -913,10 +911,8 @@ void main()
     {
         imageStore(lt2_uint_out[PT_IMG_REBLUR_LEN_CURR], p, uvec4(0u));
         imageStore(lt2_float_out[PT_IMG_REBLUR_DIFF_CURR], p, vec4(0.0));
-        imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(0.0));
         imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR], p, vec4(0.0));
         imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
-        imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(0.0));
         return;
     }
 
@@ -1799,9 +1795,11 @@ void main()
         ((px_has_spec ? reblur_encode_len_s(len_s_next) : 0u) << 4u);
 
     imageStore(lt2_float_out[PT_IMG_REBLUR_DIFF_CURR], p, vec4(d_store, 0.0));
-    imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(s_store, 0.0));
     imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR],  p, vec4(fast_Y_d, var_d_out, fast_Y_s, t_hit_eff));
     imageStore(lt2_uint_out[PT_IMG_REBLUR_LEN_CURR],   p, uvec4(len_pk_out, 0u, 0u, 0u));
     imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT],  p, vec4(d_store, var_d_out));
-    imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT],  p, vec4(s_store, var_s_out));
+    if (px_has_spec)
+        imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(s_store, 0.0));
+    if (px_has_spec || !world)
+        imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT],  p, vec4(s_store, var_s_out));
 }

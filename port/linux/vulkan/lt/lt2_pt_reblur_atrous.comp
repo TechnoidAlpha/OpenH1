@@ -128,7 +128,6 @@ void main()
         if (!SPEC_FINAL_COMPOSE)
         {
             imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
-            imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(0.0));
         }
         else
         {
@@ -272,7 +271,6 @@ void main()
         if (!SPEC_FINAL_COMPOSE)
         {
             imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
-            imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(0.0));
         }
         else
         {
@@ -474,7 +472,7 @@ void main()
                 sum_vd += (wd * wd) * float(q_diff_v.a);
                 sum_wd += wd;
 
-                if (filter_spec)
+                if (filter_spec && (qs.w != 0u || (qs.y & 0x60u) != 0u))
                 {
                     float16_t q_rough = float16_t(float((qs.y >> 7u) & 0xFFu) * (1.0 / 255.0));
                     float dr = abs(float(roughness - q_rough));
@@ -572,7 +570,7 @@ void main()
             sum_vd += (wd * wd) * max(q_diff_v.a, 0.0);
             sum_wd += wd;
 
-            if (filter_spec)
+            if (filter_spec && (qs.w != 0u || (qs.y & 0x60u) != 0u))
             {
                 float16_t q_rough = float16_t(float((qs.y >> 7u) & 0xFFu) * (1.0 / 255.0));
                 float dr = abs(float(roughness - q_rough));
@@ -626,7 +624,8 @@ void main()
     if (!SPEC_FINAL_COMPOSE)
     {
         imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(diff_out, var_d_out));
-        imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(spec_out, var_s_out));
+        if (px_has_spec || !world)
+            imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(spec_out, var_s_out));
     }
     else
     {

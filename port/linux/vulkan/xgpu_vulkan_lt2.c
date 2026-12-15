@@ -350,6 +350,10 @@ static struct
 	int sharc_async_pending;
 	uint32_t sharc_async_params[4];
 	int regir_async_pending, regir_async_in_flight, regir_async_ready;
+	int regir_inline_valid, regir_inline_age;
+	int32_t regir_inline_c0[3];
+	uint32_t regir_inline_mesh, regir_inline_lamps, regir_inline_pvs_gen;
+	uint64_t regir_inline_gen;
 	uint32_t regir_async_own[16];
 	float regir_async_eye[3];
 	uint32_t regir_async_mesh, regir_async_lamps, regir_async_pvs_gen;
@@ -622,6 +626,7 @@ int xgpu_vulkan_pt_on(void)
 			pt.lamp_grid_fast = pt.sharc_adapt_frames = 0;
 			pt.sharc_async_pending = pt.regir_async_pending = 0;
 			pt.regir_async_in_flight = pt.regir_async_ready = 0;
+			pt.regir_inline_valid = pt.regir_inline_age = 0;
 			pt.lamp_grid_c0_center[0] = pt.lamp_grid_c0_center[1] = pt.lamp_grid_c0_center[2] = 0.0f;
 			pt.lamp_grid_c0_build_min[0] = pt.lamp_grid_c0_build_min[1] = pt.lamp_grid_c0_build_min[2] = 0.0f;
 			pt.lamp_grid_generation = 0;
@@ -3924,8 +3929,7 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 
 	xgpu_vulkan_capabilities(&caps);
 	quad_di = half_res && checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
-		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && !caps.pt_recommended &&
-		 (uint64_t)frame->width * (uint64_t)frame->height >= 1600u * 900u));
+		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && !caps.pt_recommended));
 	res_w = half_res ? (frame->width + 1u) / 2u : frame->width;
 	res_h = half_res ? (frame->height + 1u) / 2u : frame->height;
 	di_w = (checker_di || quad_di) ? (frame->width + 1u) / 2u : frame->width;
@@ -4986,6 +4990,17 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 					reuse_async = 1;
 			}
 			pt.regir_async_ready = 0;
+			if (!reuse_async && pt.regir_inline_valid && !frame->cut &&
+				pt.regir_inline_mesh == regir_bsp_mesh && pt.regir_inline_lamps == regir_lamp_count &&
+				pt.regir_inline_gen == generation && pt.regir_inline_pvs_gen == pvs_gen &&
+				pt.regir_inline_c0[0] == regir_c0_grid[0] &&
+				pt.regir_inline_c0[1] == regir_c0_grid[1] &&
+				pt.regir_inline_c0[2] == regir_c0_grid[2] &&
+				pt.regir_inline_age < 3 && pt.regir_vis_window_frames != 0)
+			{
+				reuse_async = 1;
+				pt.regir_inline_age++;
+			}
 			if (reuse_async)
 				use_regir = 1;
 			else
@@ -4999,7 +5014,16 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				wf_regir.wf[2] = have_vis_prev ? shift1 : 0u;
 				if (xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_regir_build.comp", regir_groups, &wf_regir,
 					sizeof(wf_regir), writes_regir, 1))
+				{
 					use_regir = 1;
+					pt.regir_inline_valid = 1;
+					pt.regir_inline_age = 0;
+					memcpy(pt.regir_inline_c0, regir_c0_grid, sizeof(regir_c0_grid));
+					pt.regir_inline_mesh = regir_bsp_mesh;
+					pt.regir_inline_lamps = regir_lamp_count;
+					pt.regir_inline_gen = generation;
+					pt.regir_inline_pvs_gen = pvs_gen;
+				}
 			}
 			if (use_regir && xgpu_vulkan_async_images_available() &&
 				xgpu_vulkan_lt2_bake_lamps() && xgpu_vulkan_lt2_bake_lamp_bvh())

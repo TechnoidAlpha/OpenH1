@@ -52,7 +52,7 @@ int pt_denoise_enabled(void)
 	return cached;
 }
 
-static int pt_denoise_pass_count(uint32_t frame_width)
+static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 {
 	static unsigned gen;
 	static int env_override = -1;
@@ -72,6 +72,8 @@ static int pt_denoise_pass_count(uint32_t frame_width)
 	}
 	if (env_override > 0)
 		return env_override;
+	if (!pt_recommended && frame_width <= 960u)
+		return 2;
 	return (frame_width >= 3000u) ? 4 : 3;
 }
 
@@ -246,7 +248,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_PREV, NULL);
 
 	/* Passes 2..N: Multi-pass A-Trous spatial denoising (+ fused compose on final pass). */
-	pass_count = pt_denoise_pass_count(frame->width);
+	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
 	in_idx = 0;
 	decal_light = NULL;
 
