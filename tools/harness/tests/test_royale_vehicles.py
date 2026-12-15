@@ -1,0 +1,170 @@
+"""Glassed's island file's vehicles (port/linux/game/royale_config.c's [[vehicle]] table): up to eight, each of exactly
+three keys, each once (a kind of "warthog" or "ghost", a place inside the play bounds and outside the gulag's and every
+blocked box, a yaw in radians from -pi to pi), or the whole file is refused; Royale's reader skips them; the hash takes
+them only when a file has some, beacons or not, so Glassed's shipped b30 and a file of beacons alone hash as before.
+The test's switch that makes them (port/linux/game/royale_vehicles.c's royale_vehicles_switch_parse) is read
+strictly: "make" or "make:<second>:<slot>" in whole numbers in range, or nothing."""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness import (CHECK_FAILED, build, constant, enum_with, function, mutated, read, run,  # noqa: E402
+                     skip_without_32_bit_abi, structure)
+
+CASES = ["vehicles-read", "royale-skips", "pinned-hashes", "hash-tiers", "refusals", "switch-parse"]
+
+# a check taken out, the case that must catch it, and the check's message it must fail at
+NEGATIVE_CONTROLS = {
+    # (the vehicles) never read
+    "vehicles-skipped": (('if (array && glassed && !strcmp(name, "vehicle"))', "if (FALSE)"), "vehicles-read",
+                         "two vehicles read as"),
+    # a ninth vehicle taken: the count check kept, the ninth table skipped as one not known (so nothing is written
+    # past the eight, and the case fails at its count check, not by what lies past the array)
+    "ninth-vehicle-read": (("if (glassed->vehicle_count >= ROYALE_GLASSED_MAXIMUM_VEHICLES)\n\t\t\t\t\tgoto fail;",
+                            "if (glassed->vehicle_count >= ROYALE_GLASSED_MAXIMUM_VEHICLES)\n\t\t\t\t{\n"
+                            "\t\t\t\t\tsection = _section_unknown;\n\t\t\t\t\tcontinue;\n\t\t\t\t}"),
+                           "refusals", "a ninth vehicle read"),
+    # a kind it does not know taken as the first
+    "unknown-kind-read": (("if (!strcmp(value->strings[0], names[index]))",
+                           "if (index == 0 || !strcmp(value->strings[0], names[index]))"),
+                          "refusals", "a kind of scorpion read"),
+    # a kind given as a number taken as the kind's number
+    "number-kind-read": (("\tif (!value->is_string)\n\t\treturn FALSE;\n\tif (value->count != 1)\n",
+                          "\tif (!value->is_string)\n\t{\n\t\t*kind = (short)value->numbers[0];\n\t\treturn TRUE;\n\t}\n"
+                          "\tif (value->count != 1)\n"),
+                         "refusals", "a kind given as a number read"),
+    # a kind of two values taken as its first
+    "two-kinds-read": (("\tif (value->count != 1)\n\t\treturn FALSE;\n\tfor (index = 0; index < (short)NUMBEROF(names);",
+                        "\tfor (index = 0; index < (short)NUMBEROF(names);"),
+                       "refusals", "a kind of two values read"),
+    # a key missing let through: the kind, the place, the yaw
+    "no-kind-read": (("\t\tif (!TEST_FLAG(vehicle_keys[index], _vehicle_key_kind))\n\t\t\treturn FALSE;\n", ""),
+                     "refusals", "a vehicle with no kind read"),
+    "no-position-read": (("\t\tif (!TEST_FLAG(vehicle_keys[index], _vehicle_key_position))\n\t\t\treturn FALSE;\n", ""),
+                         "refusals", "a vehicle with no position read"),
+    "no-yaw-read": (("\t\tif (!TEST_FLAG(vehicle_keys[index], _vehicle_key_yaw))\n\t\t\treturn FALSE;\n", ""),
+                    "refusals", "a vehicle with no yaw read"),
+    # a key given twice let through (the second taken)
+    "repeated-key-read": (("\t\t\t\tif (TEST_FLAG(vehicle_keys[vehicle], bit))\n\t\t\t\t\tgoto fail;\n", ""),
+                          "refusals", "a repeated key read"),
+    # an unknown key skipped, as the beacons skip one
+    "unknown-key-read": (("if (bit == NONE)\n\t\t\t\t\tgoto fail;", "if (bit == NONE)\n\t\t\t\t\tcontinue;"),
+                         "refusals", "an unknown key read"),
+    # a yaw of any size taken (one written in degrees)
+    "yaw-unbounded": ((" && vehicle->yaw >= -ROYALE_CONFIG_VEHICLE_YAW_LIMIT &&\n\t\t\tvehicle->yaw <= "
+                       "ROYALE_CONFIG_VEHICLE_YAW_LIMIT;", ";"), "refusals", "a yaw of 3.5 read"),
+    # a vehicle outside the play bounds let through: on x, on y, on z, each alone
+    "outside-x-read": (("\t\tif (vehicle->position.x < config->bounds.minimum.x || vehicle->position.x > "
+                        "config->bounds.maximum.x)\n\t\t\treturn FALSE;\n", ""),
+                       "refusals", "a vehicle past the bounds on x read"),
+    "outside-y-read": (("\t\tif (vehicle->position.y < config->bounds.minimum.y || vehicle->position.y > "
+                        "config->bounds.maximum.y)\n\t\t\treturn FALSE;\n", ""),
+                       "refusals", "a vehicle past the bounds on y read"),
+    "outside-z-read": (("\t\tif (vehicle->position.z < config->bounds.minimum.z || vehicle->position.z > "
+                        "config->bounds.maximum.z)\n\t\t\treturn FALSE;\n", ""),
+                       "refusals", "a vehicle past the bounds on z read"),
+    # a vehicle inside a blocked box, or the gulag's, let through
+    "blocked-read": (("if (royale_config_point_inside(&config->blocked_entrances[box].bounds, &vehicle->position))",
+                      "if (FALSE)"), "refusals", "a vehicle inside a blocked box read"),
+    "gulag-read": (("if (royale_config_point_inside(&config->gulag.bounds, &vehicle->position))", "if (FALSE)"),
+                   "refusals", "a vehicle inside the gulag's box read"),
+    # the vehicles hashed when there are none: every Glassed hash moves
+    "vehicles-hashed-always": (("unsigned long vehicle_size = glassed->vehicle_count > 0 ?",
+                                "unsigned long vehicle_size = TRUE ?"), "pinned-hashes", "Glassed's b30 hashes to"),
+    # the vehicles never hashed
+    "vehicles-unhashed": (("unsigned long vehicle_size = glassed->vehicle_count > 0 ?",
+                           "unsigned long vehicle_size = FALSE ?"), "hash-tiers",
+                          "vehicles with no beacons left out of the hash"),
+    # the vehicles hashed only when the file has beacons
+    "vehicles-hashed-with-beacons": (("unsigned long vehicle_size = glassed->vehicle_count > 0 ?",
+                                      "unsigned long vehicle_size = glassed->beacon_count > 0 ?"), "hash-tiers",
+                                     "vehicles with no beacons left out of the hash"),
+    # with beacons, the first part cut at the struct's end (the vehicles' bytes in it): a file of beacons alone moves
+    "beacons-cut-at-end": (("? (unsigned long)offsetof(struct royale_glassed_config, vehicle_count) :",
+                            "? (unsigned long)sizeof(*glassed) :"), "pinned-hashes",
+                           "a file of one beacon hashes to"),
+}
+
+# (the switch) a fault in its reading, the case that must catch it, and the check's message it must fail at
+SWITCH_CONTROLS = {
+    # a slot past the players' taken
+    "slot-unbounded": (("ROYALE_MAXIMUM_PLAYERS - 1 };", "999999999 };"), "switch-parse", '"make:40:128" read'),
+    # a missing slot read as slot 0 (as atol read one)
+    "missing-slot-read": (("\t\tif (*cursor != ':')\n\t\t\treturn FALSE;\n\t\tcursor++;",
+                           "\t\tif (*cursor == 0)\n\t\t\tbreak;\n\t\tif (*cursor != ':')\n\t\t\treturn FALSE;\n"
+                           "\t\tcursor++;"), "switch-parse", '"make:40" read'),
+    # anything after the slot taken as the end
+    "trailing-text-read": (("\tif (*cursor != 0)\n\t\treturn FALSE;\n\tif (numbers[0] < 1)", "\tif (numbers[0] < 1)"),
+                           "switch-parse", '"make:40:1x" read'),
+    # match second 0 taken
+    "second-zero-read": (("\tif (numbers[0] < 1)\n\t\treturn FALSE;\n", ""), "switch-parse", '"make:0:0" read'),
+}
+
+# the cases (and so their controls) whose results are bytes of the game's 32-bit ABI
+ABI_DEPENDENT = {
+    "pinned-hashes": "the hashes are of the structs' bytes as the game's 32-bit ABI lays them out",
+    "royale-skips": "Royale's b30 hash is of its struct's bytes as the game's 32-bit ABI lays them out",
+}
+
+LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_MAXIMUM_LOOT_SPOTS",
+          "ROYALE_MAXIMUM_POD_SPOTS", "ROYALE_MAXIMUM_BLOCKED_ENTRANCES", "ROYALE_GLASSED_MAXIMUM_BEACONS",
+          "ROYALE_GLASSED_MAXIMUM_VEHICLES"]
+STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royale_loot_spot", "royale_glassed_vehicle",
+              "royale_glassed_config", "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
+
+
+def generated(fault=None, switch_fault=None):
+    royale = read("port/linux/game/royale.h")
+    body = read("port/linux/game/royale_config.c")
+    body = re.sub(r'^#include [<"].*[>"]$', "", body, flags=re.M)
+    body = body.replace('#include "royale_maps.inc"', "")
+    if fault:
+        body = mutated(body, *fault)
+    head = "".join(re.search(r"^#define " + name + r" .*$", royale, re.M).group(0) + "\n" for name in LIMITS)
+    head += enum_with(royale, "ROYALE_SIDE_NORTH = 0") + "\n" + enum_with(royale, "ROYALE_LOOT_COMMON = 0") + "\n"
+    head += enum_with(royale, "ROYALE_BEAM_LINE = 0") + "\n" + enum_with(royale, "ROYALE_GLASSED_VEHICLE_WARTHOG = 0")
+    head += "\n" + "\n".join(structure(royale, name) for name in STRUCTURES) + "\n"
+    # (the built-in configs as the game has them: Royale's and Glassed's, tools/royale_maps.py's)
+    head += "#include <math.h>\n#include <stddef.h>\n" + read("port/linux/game/royale_maps.inc") + "\n"
+    vehicles = read("port/linux/game/royale_vehicles.c")
+    code = function(vehicles, "royale_vehicles_switch_parse")
+    if switch_fault:
+        code = mutated(code, *switch_fault)
+    limits = "".join(f"#define {name} {constant(source, name)}\n" for name, source in (
+        ("ROYALE_VEHICLES_MAXIMUM_SECOND", vehicles),
+        ("ROYALE_MAXIMUM_PLAYERS", royale + read("port/linux/include/halo_port_limits.h"))))
+    return (("royale_config.inc", head + body), ("royale_vehicles_switch.inc", limits + code))
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_case(case):
+    skip_without_32_bit_abi(ABI_DEPENDENT, case)
+    status, output = run(build("royale_vehicles", generated()), case)
+    assert status == 0, output
+
+
+@pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
+def test_negative_control(control):
+    """each fault fails its case at the check its control names, not at another the fault happens to break first"""
+    fault, case, message = NEGATIVE_CONTROLS[control]
+    skip_without_32_bit_abi(ABI_DEPENDENT, control, case)
+    status, output = run(build("royale_vehicles", generated(fault)), case)
+    assert status == CHECK_FAILED, \
+        f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
+    assert message in output, \
+        f"royale_vehicles with a fault ({control}) failed '{case}' at another check, not '{message}': {output}"
+
+
+@pytest.mark.parametrize("control", SWITCH_CONTROLS)
+def test_switch_negative_control(control):
+    """each fault in the switch's reading fails at the check its control names"""
+    fault, case, message = SWITCH_CONTROLS[control]
+    status, output = run(build("royale_vehicles", generated(switch_fault=fault)), case)
+    assert status == CHECK_FAILED, \
+        f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
+    assert message in output, \
+        f"royale_vehicles with a fault ({control}) failed '{case}' at another check, not '{message}': {output}"

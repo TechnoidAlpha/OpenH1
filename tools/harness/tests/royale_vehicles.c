@@ -1,0 +1,251 @@
+/*
+ROYALE_VEHICLES.C (test)
+
+Glassed's island file's vehicles (port/linux/game/royale_config.c's
+[[vehicle]] table): up to eight, each of exactly three keys (a kind it
+knows, a place inside the play bounds and outside the gulag's and every
+blocked box, a yaw in radians), read strictly; Royale's reader skips them;
+the hash takes them only when a file has some, so no hash moved with them.
+And the test's switch that makes them (port/linux/game/royale_vehicles.c's
+royale_vehicles_switch_parse), read strictly. test_royale_vehicles.py takes
+the code (royale_config.inc, royale_vehicles_switch.inc).
+*/
+
+#include "harness.h"
+
+#define csmemset memset
+#define NUMBEROF(array) ((long)(sizeof(array) / sizeof((array)[0])))
+
+void platform_log(char const *format, ...);
+void platform_log(char const *format, ...)
+{
+	(void)format;
+}
+
+/* (royale.c's: a test's file setting, none here) */
+static char const *royale_test_setting(char const *variable)
+{
+	(void)variable;
+	return NULL;
+}
+
+/* (royale.c's: the game a Glassed game) */
+static boolean royale_glassed(void)
+{
+	return TRUE;
+}
+
+#include "royale_config.inc"
+#include "royale_vehicles_switch.inc"
+
+/* Royale's b30 config hashed (royale_map_config_hash) on master, 7552d9e5e */
+#define ROYALE_B30_HASH 0x95C61240UL
+/* Glassed's shipped b30 hashed (royale_glassed_config_hash on from its map
+config's) before beacons were read */
+#define GLASSED_B30_HASH 0x958B1852UL
+/* Glassed's shipped b30 with one beacon (ONE_BEACON) hashed before vehicles
+were read (on 16b78350f): it must hash so still */
+#define GLASSED_B30_ONE_BEACON_HASH 0x086357A2UL
+
+#define ONE_BEACON "\n[[beacon]]\nposition = [-56.5, 42.5, 1.0]\n"
+#define TWO_VEHICLES \
+	"\n[[vehicle]]\nkind = \"warthog\"\nposition = [-60.30, 41.64, 0.69]\nyaw = 0.810\n" \
+	"\n[[vehicle]]\nkind = \"ghost\"\nposition = [8.67, -41.16, 19.89]\nyaw = -0.431\n"
+
+/* the built-in b30, Glassed's or Royale's */
+static char const *b30_text(boolean of_glassed)
+{
+	short index;
+
+	if (of_glassed)
+	{
+		for (index = 0; index < (short)NUMBEROF(glassed_maps); index++)
+		{
+			if (glassed_maps[index].name && !strcmp(glassed_maps[index].name, "b30"))
+				return glassed_maps[index].text;
+		}
+		return NULL;
+	}
+	for (index = 0; index < (short)NUMBEROF(royale_maps); index++)
+	{
+		if (royale_maps[index].name && !strcmp(royale_maps[index].name, "b30"))
+			return royale_maps[index].text;
+	}
+	return NULL;
+}
+
+/* Glassed's shipped b30 with extra appended, read with Glassed's keys (into
+read_config and keys) */
+static struct royale_map_config read_config;
+static struct royale_glassed_config keys;
+static boolean reads(char const *extra)
+{
+	static char text[64 * 1024];
+	char const *base = b30_text(TRUE);
+
+	CHECK(base && strlen(base) + strlen(extra) < sizeof(text), "no Glassed b30");
+	snprintf(text, sizeof(text), "%s%s", base, extra);
+	return royale_map_config_parse_glassed(text, &read_config, &keys);
+}
+
+/* Glassed's shipped b30 with extra appended: its hash (0 if refused) */
+static unsigned long hash_of(char const *extra)
+{
+	if (!reads(extra))
+		return 0;
+	return royale_glassed_config_hash(royale_map_config_hash(&read_config), &keys);
+}
+
+/* one vehicle's table with one line of it changed: whether the file reads */
+static boolean vehicle_reads(char const *kind, char const *position, char const *yaw, char const *more)
+{
+	static char extra[1024];
+
+	snprintf(extra, sizeof(extra), "\n[[vehicle]]\n%s%s%s%s", kind, position, yaw, more);
+	return reads(extra);
+}
+
+#define KIND "kind = \"ghost\"\n"
+#define POSITION "position = [8.67, -41.16, 19.89]\n"
+#define YAW "yaw = -0.431\n"
+
+int main(int argc, char **argv)
+{
+	const char *case_name = argc > 1 ? argv[1] : "";
+
+	/* a file with two vehicles reads both: kind, place and yaw */
+	CASE("vehicles-read")
+	{
+		CHECK(reads("") && keys.vehicle_count == 0, "the shipped file read with %d vehicles", keys.vehicle_count);
+		CHECK(reads(TWO_VEHICLES), "two vehicles refused");
+		CHECK(keys.vehicle_count == 2, "two vehicles read as %d", keys.vehicle_count);
+		CHECK(keys.vehicles[0].kind == ROYALE_GLASSED_VEHICLE_WARTHOG &&
+			keys.vehicles[1].kind == ROYALE_GLASSED_VEHICLE_GHOST, "the kinds read as %d and %d", keys.vehicles[0].kind,
+			keys.vehicles[1].kind);
+		CHECK(keys.vehicles[0].position.x == -60.30f && keys.vehicles[0].position.y == 41.64f &&
+			keys.vehicles[0].position.z == 0.69f && keys.vehicles[1].position.x == 8.67f &&
+			keys.vehicles[1].position.y == -41.16f && keys.vehicles[1].position.z == 19.89f,
+			"the places read otherwise");
+		CHECK(keys.vehicles[0].yaw == 0.810f && keys.vehicles[1].yaw == -0.431f, "the yaws read as %f and %f",
+			keys.vehicles[0].yaw, keys.vehicles[1].yaw);
+		CHECK(keys.beacon_count == 0, "the vehicles read as %d beacons", keys.beacon_count);
+		return 0;
+	}
+	/* Royale's reader skips them: the same map config as without, and
+	Royale's own b30 with them appended still hashes as master's */
+	CASE("royale-skips")
+	{
+		static struct royale_map_config plain;
+		static struct royale_map_config with;
+		static char text[64 * 1024];
+		char const *glassed_text = b30_text(TRUE);
+		char const *royale_text = b30_text(FALSE);
+
+		CHECK(glassed_text && royale_text, "no built-in b30");
+		CHECK(royale_map_config_parse(glassed_text, &plain), "Glassed's b30 refused by Royale's reader");
+		snprintf(text, sizeof(text), "%s%s", glassed_text, TWO_VEHICLES);
+		CHECK(royale_map_config_parse(text, &with), "Glassed's b30 with vehicles refused by Royale's reader");
+		CHECK(!memcmp(&plain, &with, sizeof(plain)), "the vehicles changed the map config Royale's reader makes");
+		snprintf(text, sizeof(text), "%s%s", royale_text, TWO_VEHICLES);
+		CHECK(royale_map_config_parse(text, &with), "Royale's b30 with vehicles refused by Royale's reader");
+		CHECK(royale_map_config_hash(&with) == ROYALE_B30_HASH, "Royale's b30 with vehicles hashes to %08lx, not %08lx",
+			royale_map_config_hash(&with), (unsigned long)ROYALE_B30_HASH);
+		return 0;
+	}
+	/* the hashes pinned: the shipped b30, and a file of beacons alone, as
+	before vehicles were read (bytes of the game's 32-bit ABI) */
+	CASE("pinned-hashes")
+	{
+		unsigned long hash = hash_of("");
+
+		CHECK(hash == GLASSED_B30_HASH, "Glassed's b30 hashes to %08lx, not %08lx", hash, (unsigned long)GLASSED_B30_HASH);
+		hash = hash_of(ONE_BEACON);
+		CHECK(hash == GLASSED_B30_ONE_BEACON_HASH, "a file of one beacon hashes to %08lx, not %08lx as before vehicles",
+			hash, (unsigned long)GLASSED_B30_ONE_BEACON_HASH);
+		return 0;
+	}
+	/* vehicles move the hash, with beacons or without, and where they stand
+	moves it */
+	CASE("hash-tiers")
+	{
+		unsigned long plain = hash_of("");
+		unsigned long beacon = hash_of(ONE_BEACON);
+		unsigned long vehicles = hash_of(TWO_VEHICLES);
+		unsigned long both = hash_of(ONE_BEACON TWO_VEHICLES);
+		unsigned long moved;
+
+		CHECK(plain && beacon && vehicles && both, "a file refused");
+		CHECK(vehicles != plain, "vehicles with no beacons left out of the hash");
+		moved = hash_of("\n[[vehicle]]\nkind = \"warthog\"\nposition = [-60.30, 41.74, 0.69]\nyaw = 0.810\n"
+			"\n[[vehicle]]\nkind = \"ghost\"\nposition = [8.67, -41.16, 19.89]\nyaw = -0.431\n");
+		CHECK(moved && moved != vehicles, "a vehicle moved by 0.1 hashes the same");
+		CHECK(both != beacon, "vehicles beside a beacon left out of the hash");
+		return 0;
+	}
+	/* each refused, one at a time: the file is refused whole */
+	CASE("refusals")
+	{
+		static char eight[4096];
+		static char nine[4096];
+		short index;
+
+		CHECK(vehicle_reads(KIND, POSITION, YAW, ""), "a good vehicle refused");
+		eight[0] = 0;
+		for (index = 0; index < 8; index++)
+		{
+			snprintf(eight + strlen(eight), sizeof(eight) - strlen(eight),
+				"\n[[vehicle]]\nkind = \"ghost\"\nposition = [%d.0, 1.0, 2.0]\nyaw = 0\n", index);
+		}
+		snprintf(nine, sizeof(nine), "%s\n[[vehicle]]\nkind = \"ghost\"\nposition = [9.0, 1.0, 2.0]\nyaw = 0\n", eight);
+		CHECK(reads(eight) && keys.vehicle_count == 8 && keys.vehicles[7].position.x == 7.0f,
+			"eight vehicles refused or read otherwise");
+		CHECK(!reads(nine), "a ninth vehicle read");
+		CHECK(!vehicle_reads("kind = \"scorpion\"\n", POSITION, YAW, ""), "a kind of scorpion read");
+		CHECK(!vehicle_reads("kind = 1\n", POSITION, YAW, ""), "a kind given as a number read");
+		CHECK(!vehicle_reads("kind = [\"ghost\", \"warthog\"]\n", POSITION, YAW, ""), "a kind of two values read");
+		CHECK(!vehicle_reads("", POSITION, YAW, ""), "a vehicle with no kind read");
+		CHECK(!vehicle_reads(KIND, "", YAW, ""), "a vehicle with no position read");
+		CHECK(!vehicle_reads(KIND, POSITION, "", ""), "a vehicle with no yaw read");
+		CHECK(!vehicle_reads(KIND, POSITION, YAW, "yaw = 0.5\n"), "a repeated key read");
+		CHECK(!vehicle_reads(KIND, POSITION, YAW, "colour = \"red\"\n"), "an unknown key read");
+		CHECK(!vehicle_reads(KIND, POSITION, "yaw = 3.5\n", ""), "a yaw of 3.5 read");
+		CHECK(!vehicle_reads(KIND, POSITION, "yaw = -3.5\n", ""), "a yaw of -3.5 read");
+		CHECK(!vehicle_reads(KIND, "position = [109.0, 0.0, 1.0]\n", YAW, ""), "a vehicle past the bounds on x read");
+		CHECK(!vehicle_reads(KIND, "position = [0.0, -91.0, 1.0]\n", YAW, ""), "a vehicle past the bounds on y read");
+		CHECK(!vehicle_reads(KIND, "position = [0.0, 0.0, 121.0]\n", YAW, ""), "a vehicle past the bounds on z read");
+		/* (b30's first blocked box, the north tower's door, and the gulag's) */
+		CHECK(!vehicle_reads(KIND, "position = [-6.0, 28.5, 14.0]\n", YAW, ""), "a vehicle inside a blocked box read");
+		CHECK(!vehicle_reads(KIND, "position = [8.0, 20.0, 12.0]\n", YAW, ""), "a vehicle inside the gulag's box read");
+		return 0;
+	}
+	/* HALO_ROYALE_VEHICLES: "make", or "make:<second>:<slot>" in whole
+	numbers in range; anything else refused with nothing written (the switch
+	stays off) */
+	CASE("switch-parse")
+	{
+		static char const *const refused[] = { "make:", "make:40", "make:40:", "make:abc:0", "make:40:-1", "make:40:128",
+			"make:0:0", "drive", "make:40:1x", "makex", "make ", " make", "make:3601:0", "make:40:1:2", "Make", "",
+			"make:1234567890:0" };
+		long second = -7;
+		long slot = -7;
+		short index;
+
+		CHECK(royale_vehicles_switch_parse("make", &second, &slot) && second == NONE && slot == NONE,
+			"\"make\" read as %ld, %ld", second, slot);
+		CHECK(royale_vehicles_switch_parse("make:40:0", &second, &slot) && second == 40 && slot == 0,
+			"\"make:40:0\" read as %ld, %ld", second, slot);
+		CHECK(royale_vehicles_switch_parse("make:1:127", &second, &slot) && second == 1 && slot == 127,
+			"the first second and the last slot refused");
+		CHECK(royale_vehicles_switch_parse("make:3600:5", &second, &slot) && second == 3600 && slot == 5,
+			"the last second refused");
+		for (index = 0; index < (short)NUMBEROF(refused); index++)
+		{
+			second = slot = -7;
+			CHECK(!royale_vehicles_switch_parse(refused[index], &second, &slot), "\"%s\" read", refused[index]);
+			CHECK(second == -7 && slot == -7, "\"%s\" refused but written", refused[index]);
+		}
+		return 0;
+	}
+	fprintf(stderr, "no case %s\n", case_name);
+	return 2;
+}

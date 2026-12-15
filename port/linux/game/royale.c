@@ -685,6 +685,7 @@ static void royale_start_lanes(
 	royale_audio_start(config);
 	royale_fx_start(config);
 	royale_hud_start(config);
+	royale_vehicles_start(config);
 }
 
 void royale_reset(
@@ -731,6 +732,7 @@ void royale_reset(
 	royale_audio_reset();
 	royale_fx_reset();
 	royale_hud_reset();
+	royale_vehicles_reset();
 }
 
 /* ---- the host's rules each tick */
@@ -1107,6 +1109,7 @@ static void royale_update(
 	royale_audio_tick();
 	royale_fx_tick();
 	royale_hud_tick();
+	royale_vehicles_tick();
 	csmemset(royale.action_held, 0, sizeof(royale.action_held));
 }
 

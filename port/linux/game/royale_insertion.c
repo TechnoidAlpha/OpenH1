@@ -1045,6 +1045,15 @@ static boolean insertion_on_structure(long unit_index)
 		&start, &down, NONE, &collision) && collision.type == _collision_result_structure;
 }
 
+/* a seat that ends a fall: one in a vehicle that is not a Pelican (a rider
+of the drop's or a ride back's Pelican stays as before, on every machine) */
+static boolean insertion_seat_ends_fall(long parent_index)
+{
+	struct object_datum *parent = object_try_and_get(parent_index);
+
+	return parent && parent->object.type == _object_type_vehicle && parent->definition_index != insertion_pelican_tag();
+}
+
 /* every machine's falling players: steering, the immunity, the landing */
 static void insertion_fall(void)
 {
@@ -1086,7 +1095,24 @@ static void insertion_fall(void)
 			continue;
 		}
 		if (biped->object.parent_object_index != NONE)
+		{
+			/* (seated in a vehicle while falling, by their own action or a
+			test's: the fall ends there, as a landing ends it; the fall's
+			tick skips a seated unit, so it would never land) */
+			if (!insertion_seat_ends_fall(biped->object.parent_object_index))
+				continue;
+			insertion_set_falling_immunity(state->unit_index, FALSE);
+			state->falling = FALSE;
+			state->landed_unit = state->unit_index;
+			state->ride_spot_known = FALSE;
+			if (insertion_authority() && royale_player_state(iterator.datum_index) == ROYALE_PLAYER_FALLING)
+			{
+				platform_log("royale insertion: slot %ld takes a seat while falling, the fall ends, match tick %ld",
+					DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index), royale_match_time());
+				royale_set_player_state(iterator.datum_index, ROYALE_PLAYER_ALIVE);
+			}
 			continue;
+		}
 		state->falling_ticks++;
 		SET_FLAG(biped->unit.flags, _unit_no_falling_damage_bit, TRUE);
 		airborne = TEST_FLAG(biped->biped.flags, _biped_airborne_bit) != 0;
@@ -1813,7 +1839,8 @@ boolean royale_insertion_running(void)
 
 boolean royale_insertion_creating(void)
 {
-	return insertion.creating;
+	/* (and Glassed's vehicles: royale_vehicles.c) */
+	return insertion.creating || royale_vehicles_creating();
 }
 
 boolean royale_insertion_jump(long player_index)
