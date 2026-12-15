@@ -65,7 +65,7 @@ static int pt_denoise_pass_count(void)
 		else if (env && strcmp(env, "3") == 0)
 			cached_passes = 3;
 		else
-			cached_passes = xgpu_vulkan_prefer_wave32() ? 2 : 3;
+			cached_passes = 3;
 	}
 	return cached_passes;
 }

@@ -464,6 +464,26 @@ void xgpu_vulkan_lt_prepare(void)
 	xgpu_vulkan_lt2_prepare();
 	xgpu_vulkan_lt_sky_prepare();
 	xgpu_vulkan_rt_prepare();
+	/* Prepare sky_planet_bake.frag unconditionally so maps with older shipped records
+	(like ui.map) never hitch 500+ ms on the first atmospheric planet bake. */
+	{
+		VkShaderModule bake_vs = xgpu_vulkan_lt_kernel("e1.vert");
+		VkShaderModule bake_fs = xgpu_vulkan_lt_kernel("sky_planet_bake.frag");
+
+		if (bake_vs && bake_fs)
+		{
+			struct xgpu_vulkan_pipeline_description bpipe;
+
+			memset(&bpipe, 0, sizeof(bpipe));
+			bpipe.vertex_shader = bake_vs;
+			bpipe.pixel_shader = bake_fs;
+			bpipe.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+			bpipe.color_mask = 15;
+			bpipe.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+			bpipe.samples = 1;
+			(void)xgpu_vulkan_pipeline_prepare(&bpipe);
+		}
+	}
 }
 
 /* ---------- the compose */

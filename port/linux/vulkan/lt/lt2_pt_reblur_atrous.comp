@@ -232,10 +232,14 @@ void main()
     float t_hit_spec = px_has_spec ? max(lt2_fetch(PT_IMG_REBLUR_MOM_CURR, p).w, 0.0) : 0.0;
 
     int step_size = max(int(own.seed.z), 1);
-    float spec_scale = px_has_spec
-        ? clamp(t_hit_spec / max(t_hit_spec + depth * 0.5, 1.0e-3), 0.0, 1.0) *
-          smoothstep(0.03, 0.30, float(roughness))
-        : 0.0;
+    // When t_hit_spec is unavailable (0.0), default to full spatial filtering (hit_factor = 1.0)
+    // so raw specular fireflies on snow/matte-glossy floors are never left unfiltered; only narrow
+    // the kernel on confirmed tight contact reflections (0 < t_hit_spec < depth * 0.5) on smooth mirrors.
+    float hit_factor = (t_hit_spec > 0.0)
+        ? clamp(t_hit_spec / max(t_hit_spec + depth * 0.35, 1.0e-3), 0.15, 1.0)
+        : 1.0;
+    float rough_factor = mix(0.30, 1.0, smoothstep(0.02, 0.25, float(roughness)));
+    float spec_scale = px_has_spec ? clamp(hit_factor * rough_factor, 0.0, 1.0) : 0.0;
     float spec_pass_w = 0.0;
     bool filter_spec = false;
     if (px_has_spec && spec_scale >= 0.02)
@@ -243,17 +247,17 @@ void main()
         if (step_size <= 1)
         {
             filter_spec = true;
-            spec_pass_w = clamp(spec_scale, 0.02, 1.0);
+            spec_pass_w = clamp(max(spec_scale, 0.35), 0.02, 1.0);
         }
-        else if (step_size == 2 && spec_scale >= 0.25)
+        else if (step_size == 2 && spec_scale >= 0.15)
         {
             filter_spec = true;
-            spec_pass_w = smoothstep(0.20, 0.65, spec_scale);
+            spec_pass_w = smoothstep(0.10, 0.55, spec_scale);
         }
-        else if (step_size >= 4 && spec_scale >= 0.50)
+        else if (step_size >= 4 && spec_scale >= 0.35)
         {
             filter_spec = true;
-            spec_pass_w = smoothstep(0.45, 0.90, spec_scale);
+            spec_pass_w = smoothstep(0.30, 0.80, spec_scale);
         }
     }
 
@@ -277,16 +281,18 @@ void main()
     float dy2 = dot(dr_dy, dr_dy);
     float dx_dy = dot(dr_dx, dr_dy);
 
-    float inv_plane_sigma = 1.0 / max(0.012 * depth * float(step_size), 1.0e-4);
+    float inv_plane_sigma = 1.0 / max(0.015 * depth * float(step_size), 1.0e-4);
     float max_depth_jump = max(0.25 * depth, 0.5);
-    float bump_exp_d = mix(3.0, 16.0, 1.0 - min(var_d_filt * 4.0, 1.0));
-    float bump_exp_s = mix(64.0, 8.0, clamp(float(roughness), 0.0, 1.0));
-    float inv_rough_sigma = 1.0 / max(0.04 + 0.15 * float(roughness), 0.02);
+    // Specular shading-normal sharpness only applies on smooth world surfaces (bump normal lives in
+    // surf.y >> 16u ONLY when world == true; models use geometric face normal w_face).
+    float bump_exp_s = mix(16.0, 2.0, clamp(float(roughness) * 2.5, 0.0, 1.0));
+    float inv_rough_sigma = 1.0 / max(0.06 + 0.18 * float(roughness), 0.03);
 
-    // History-length adaptive luma phi (wider on fresh disocclusion/antilag, tighter when converged).
-    float phi_d = mix(4.2, 2.2, clamp((len_d - 1.0) * (1.0 / 8.0), 0.0, 1.0));
-    float phi_s = mix(3.4, 1.8, clamp((len_s - 1.0) * (1.0 / 6.0), 0.0, 1.0)) *
-        mix(0.65, 1.25, clamp(float(roughness), 0.0, 1.0));
+    // History-length adaptive luma phi: generous on low-SPP / fresh frames, tight when converged,
+    // with a relative-luma floor so dark rooms (mean ~0.02) and noisy pixels never self-isolate.
+    float phi_d = mix(4.8, 2.8, clamp((len_d - 1.0) * (1.0 / 10.0), 0.0, 1.0));
+    float phi_s = mix(4.2, 2.4, clamp((len_s - 1.0) * (1.0 / 8.0), 0.0, 1.0)) *
+        mix(0.75, 1.35, clamp(float(roughness), 0.0, 1.0));
 
     f16vec3 center_diff = f16vec3(clamp(max(center_diff_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
     f16vec3 center_spec = px_has_spec
@@ -294,8 +300,10 @@ void main()
         : f16vec3(0.0hf);
     float y_p_d = float(dot(center_diff, luma16));
     float y_p_s = float(dot(center_spec, luma16));
-    float inv_lum_denom_d = 1.0 / (phi_d * sqrt(max(var_d_filt, 1.0e-6)) + 0.02 * y_p_d + 1.0e-4);
-    float inv_lum_denom_s = 1.0 / (phi_s * sqrt(max(var_s_filt, 1.0e-6)) + 0.02 * y_p_s + 1.0e-4);
+    float std_d_eff = max(sqrt(max(var_d_filt, 1.0e-6)), 0.14 * y_p_d + 0.008);
+    float std_s_eff = max(sqrt(max(var_s_filt, 1.0e-6)), 0.18 * y_p_s + 0.012);
+    float inv_lum_denom_d = 1.0 / (phi_d * std_d_eff + 1.0e-4);
+    float inv_lum_denom_s = 1.0 / (phi_s * std_s_eff + 1.0e-4);
 
     // Center tap weight (B3-spline 3x3 center = 4/16 = 0.25).
     const float w_center = 0.25;
@@ -342,19 +350,16 @@ void main()
             float w_plane = exp(-plane_dist * inv_plane_sigma);
             float w_face = pow32(fdot);
 
-            uint q_bump_pk = qs.y >> 16u;
-            f16vec3 nq = (q_bump_pk == self_bump_pk) ? normal : f16vec3(lt2_unfold(unpackSnorm4x8(q_bump_pk).xy));
-            float ndot = max(float(dot(normal, nq)), 0.0);
-            float w_nrm_d = (q_bump_pk == self_bump_pk) ? 1.0 : pow(ndot, bump_exp_d);
-
             float kw = wy * ((dx == 0) ? 0.5 : 0.25);
             float w_geom = kw * w_plane * w_face;
 
+            // Diffuse A-Trous is strictly geometry-guided (plane + geometric face normal, NEVER
+            // high-frequency bump normal — bump detail is preserved at full res by albedo/G-buffer).
             vec4 q_diff_v = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q);
             f16vec3 q_diff = f16vec3(clamp(max(q_diff_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
             float y_q = float(dot(q_diff, luma16));
             float w_lum_d = exp(-abs(y_p_d - y_q) * inv_lum_denom_d);
-            float wd = w_geom * w_nrm_d * w_lum_d;
+            float wd = w_geom * w_lum_d;
             sum_d += float16_t(wd) * q_diff;
             sum_vd += (wd * wd) * max(q_diff_v.a, 0.0);
             sum_wd += wd;
@@ -363,8 +368,16 @@ void main()
             {
                 float16_t q_rough = float16_t(float((qs.y >> 7u) & 0xFFu) * (1.0 / 255.0));
                 float dr = abs(float(roughness - q_rough));
-                float w_nrm_s = ((q_bump_pk == self_bump_pk) ? 1.0 : pow(ndot, bump_exp_s)) *
-                    exp(-dr * inv_rough_sigma);
+                float w_nrm_s = exp(-dr * inv_rough_sigma);
+                if (world && float(roughness) < 0.25)
+                {
+                    uint q_bump_pk = qs.y >> 16u;
+                    if (q_bump_pk != self_bump_pk)
+                    {
+                        f16vec3 nq = f16vec3(lt2_unfold(unpackSnorm4x8(q_bump_pk).xy));
+                        w_nrm_s *= pow(max(float(dot(normal, nq)), 0.0), bump_exp_s);
+                    }
+                }
                 vec4 q_spec_v = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q);
                 f16vec3 q_spec = f16vec3(clamp(max(q_spec_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
                 float ys_q = float(dot(q_spec, luma16));
