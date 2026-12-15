@@ -1432,9 +1432,35 @@ void main()
             if (vw_sum > 1.0e-4)
             {
                 float inv_vw = 1.0 / vw_sum;
-                f16vec3 s_virt = f16vec3(clamp(sv_acc * inv_vw, vec3(0.0), vec3(65000.0)));
+                vec3 s_virt32 = clamp(sv_acc * inv_vw, vec3(0.0), vec3(65000.0));
                 float fast_Ys_virt = max(mv_acc * inv_vw, 0.0);
                 float len_s_virt = lv_acc * inv_vw;
+                // Clamp virtual-reprojected specular luminance against the current local specular
+                // neighborhood envelope so single-pixel crack/bump fireflies can never smear into
+                // diagonal comet streaks during camera motion while continuous reflections stay crisp.
+                float s_virt_lum = reblur_luminance(s_virt32);
+                if (s_virt_lum > 1.0e-5)
+                {
+                    float curr_s_lum = reblur_luminance(vec3(curr_s));
+                    float surf_s_lum = have_spec_hist ? reblur_luminance(vec3(s_hist_surf)) : curr_s_lum;
+                    float nbr_env = max(curr_s_lum, surf_s_lum);
+                    if (nbr_w_s > 0.5)
+                    {
+                        float mean_ns = nbr_m1_s / nbr_w_s;
+                        float var_ns = max(nbr_m2_s / nbr_w_s - mean_ns * mean_ns, 0.0);
+                        float stat_cap = mean_ns + 2.25 * sqrt(var_ns) + 0.02;
+                        nbr_env = max(nbr_env, min(nbr_max1_s * 1.15, stat_cap * 1.35));
+                    }
+                    float virt_cap = max(nbr_env * 1.45, 0.03);
+                    if (s_virt_lum > virt_cap)
+                    {
+                        float k_clamp = virt_cap / s_virt_lum;
+                        s_virt32 *= k_clamp;
+                        fast_Ys_virt *= k_clamp;
+                        len_s_virt = min(len_s_virt, 4.0);
+                    }
+                }
+                f16vec3 s_virt = f16vec3(s_virt32);
                 if (vw_sum < 0.85)
                     len_s_virt = min(len_s_virt, mix(2.0, 14.0, vw_sum));
                 if (have_spec_hist)

@@ -134,6 +134,8 @@ void main()
         float pane_tol2 = pane_tol * pane_tol;
         vec3 nbr_l_sum = l_sum;
         float nbr_count = valid_count;
+        vec3 p_left = vec3(0.0), p_right = vec3(0.0), p_up = vec3(0.0), p_down = vec3(0.0);
+        float w_left = 0.0, w_right = 0.0, w_up = 0.0, w_down = 0.0;
         const ivec2 card[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
         for (int ci = 0; ci < 4; ++ci)
         {
@@ -149,18 +151,47 @@ void main()
             vec4 nd = s_qdir[nc.y][nc.x];
             nbr_l_sum += nd.xyz;
             nbr_count += nd.w;
+            if (ci == 0) { p_left = np.xyz; w_left = 1.0; }
+            else if (ci == 1) { p_right = np.xyz; w_right = 1.0; }
+            else if (ci == 2) { p_up = np.xyz; w_up = 1.0; }
+            else { p_down = np.xyz; w_down = 1.0; }
         }
         float nbr_len = length(nbr_l_sum);
         vec3 nbr_l = nbr_len > 1.0e-6 ? (nbr_l_sum / nbr_len) : l;
         float nbr_res = nbr_count > 1.0 ? clamp(nbr_len / nbr_count, 0.0, 0.9999) : resultant;
         float nbr_spread = nbr_count > 1.0 ? sqrt(max(2.0 * (1.0 - nbr_res), 0.0)) : block_spread;
         float spread = max(block_spread, nbr_spread);
-        float frost = smoothstep(0.02, 0.12, spread);
+        float frost = smoothstep(0.015, 0.10, spread);
         if (frost > 0.005)
         {
-            vec3 blended = mix(l, nbr_l, 0.55 * frost);
+            // Band-limit sub-pixel etched/hex bump grooves toward the exact geometric pane reflection
+            // (stronger at middle/far bay distances where hex grooves alias below Nyquist) while
+            // preserving crisp etched bevels up close and keeping smooth clear glass 100% mirror-sharp.
+            float dist_band = mix(0.45, 0.86, smoothstep(3.0, 14.0, glass_dist));
+            vec3 blended = mix(l, nbr_l, 0.65 * frost);
             if (dot(blended, blended) > 1.0e-8)
                 l = normalize(blended);
+            vec3 dp_x = (w_left > 0.0 && w_right > 0.0) ? (p_right - p_left) :
+                (w_right > 0.0 ? (p_right - p) : (w_left > 0.0 ? (p - p_left) : vec3(0.0)));
+            vec3 dp_y = (w_up > 0.0 && w_down > 0.0) ? (p_down - p_up) :
+                (w_down > 0.0 ? (p_down - p) : (w_up > 0.0 ? (p - p_up) : vec3(0.0)));
+            vec3 n_cross = cross(dp_x, dp_y);
+            float nc2 = dot(n_cross, n_cross);
+            if (nc2 > 1.0e-10)
+            {
+                vec3 n_macro = n_cross * inversesqrt(nc2);
+                if (dot(n_macro, -v) < 0.0)
+                    n_macro = -n_macro;
+                vec3 m_nbr = nbr_l - v;
+                vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v;
+                if (dot(n_macro, n_nbr) > 0.45)
+                {
+                    vec3 l_geom = reflect(v, n_macro);
+                    vec3 mix_geom = mix(l, l_geom, dist_band * frost);
+                    if (dot(mix_geom, mix_geom) > 1.0e-8)
+                        l = normalize(mix_geom);
+                }
+            }
         }
 
         // Stabilize grazing bumped normals so etched grooves never dip into the floor frame.

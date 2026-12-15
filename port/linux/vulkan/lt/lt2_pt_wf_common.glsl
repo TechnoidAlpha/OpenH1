@@ -818,7 +818,7 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
     // Hardware-derivative Toksvig / Kaplanyan-Hill specular AA computed in material_draw.frag
     // via 1-cycle dFdxFine/dFdyFine quad shuffles and packed into words.y[16..23] (bit 31 marker).
     // Replaces 8 neighbor G-buffer texture fetches (128 B/px) with zero memory bandwidth.
-    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness >= 0.08 && v.roughness < 0.72 &&
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness >= 0.015 && v.roughness < 0.72 &&
         (words.y & 0x80000000u) != 0u)
     {
         float add_a2 = float((words.y >> 16u) & 255u) * (0.36 / 255.0);
@@ -910,7 +910,7 @@ uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, ui
         mirror_s = glossy_s && all(equal(min(f0, f90), vec3(1.0)));
         f0_peak = max(f0.r, max(f0.g, f0.b));
     }
-    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && rough >= 0.08 && rough < 0.72 &&
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && rough >= 0.015 && rough < 0.72 &&
         (w_off.y & 0x80000000u) != 0u)
     {
         float add_a2 = float((w_off.y >> 16u) & 255u) * (0.36 / 255.0);

@@ -324,16 +324,17 @@ void pt_native_pack_outputs(vec3 raw_face, vec3 raw_n, float roughness, vec3 f0,
     if (dot(n, face) <= 0.0)
         n = face;
 
-    // Kaplanyan-Hill screen-space normal variance adds to GGX alpha^2 = r^4 (not r^2).
-    if (playable && roughness >= 0.08 && roughness < 0.72 && toksvig_a2 > 1.0e-6)
-    {
-        float r2 = roughness * roughness;
-        float cap = is_fp ? 0.04 : 0.18;
-        roughness = sqrt(sqrt(clamp(r2 * r2 + min(toksvig_a2, cap), 0.0, 1.0)));
-    }
-
     bool glossy_s = any(greaterThan(max(f0, f90), vec3(0.0)));
     bool mirror_s = glossy_s && all(equal(min(f0, f90), vec3(1.0)));
+    // Kaplanyan-Hill screen-space normal variance adds to GGX alpha^2 = r^4 (not r^2).
+    // Apply to all non-mirror glossy surfaces (including smooth bumped ice r = 0.07) so
+    // sub-pixel crack/panel bump gradients broaden instead of producing 1-px fireflies.
+    if (playable && !mirror_s && roughness >= 0.015 && roughness < 0.72 && toksvig_a2 > 1.0e-6)
+    {
+        float r2 = roughness * roughness;
+        float cap = is_fp ? 0.04 : 0.24;
+        roughness = sqrt(sqrt(clamp(r2 * r2 + min(toksvig_a2, cap), 0.0, 1.0)));
+    }
     float f0_peak = max(f0.r, max(f0.g, f0.b));
     bool rough_fold = glossy_s && !mirror_s && !is_fp && rough_spec_fold_on && playable &&
         roughness >= 0.65 && f0_peak < 0.25;
@@ -413,14 +414,14 @@ float pt_toksvig_add_a2(vec3 shaded)
     float dx2 = dot(dnx, dnx);
     float dy2 = dot(dny, dny);
     return (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
-        ? clamp(0.25 * (dx2 + dy2), 0.0, 0.18) : 0.0;
+        ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
 }
 
 // Packs add_a2 (clamped to [0, 0.18], wire range [0, 0.36]) into inputs.y[16..23] (bit 31 marker).
 // Unused by non-PT World AO (which reads inputs.y[16..31] as AO half-float).
 uint pt_toksvig_pack(float add_a2)
 {
-    float clamped = (!isnan(add_a2) && !isinf(add_a2)) ? clamp(add_a2, 0.0, 0.18) : 0.0;
+    float clamped = (!isnan(add_a2) && !isinf(add_a2)) ? clamp(add_a2, 0.0, 0.24) : 0.0;
     return 0x80000000u | (share_byte(clamped * (1.0 / 0.36)) << 16u);
 }
 
