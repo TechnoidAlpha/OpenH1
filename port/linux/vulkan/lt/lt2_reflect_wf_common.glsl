@@ -94,7 +94,7 @@ void rwf_indirect_update(uint hdr, uint new_n)
         uint gy = (new_groups + 65534u) / 65535u;
         atomicMax(lt2_buffers[RWF_BUF_COUNTS].words[hdr + 0u], gx);
         atomicMax(lt2_buffers[RWF_BUF_COUNTS].words[hdr + 1u], gy);
-        lt2_buffers[RWF_BUF_COUNTS].words[hdr + 2u] = 1u;
+        atomicMax(lt2_buffers[RWF_BUF_COUNTS].words[hdr + 2u], 1u);
     }
 }
 
@@ -478,9 +478,8 @@ void rwf_glass_composite_quad(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 r
     vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
     float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
     float pane_f = 2.0 * schlick / (1.0 + schlick);
-    float fade = traced_add ? 1.0 : (smoothstep(0.02, 0.08, abs(dot(n, v))) * rwf_glass_border_fade(base, glass_dist, viewport));
-    float strength = pane_f * fade;
-    if (!(strength > 0.0) || isnan(strength) || isinf(strength))
+    float edge_fade = traced_add ? 1.0 : smoothstep(0.02, 0.08, abs(dot(n, v)));
+    if (!(pane_f * edge_fade > 0.0) || isnan(pane_f) || isinf(pane_f))
         return;
 
     vec3 direct_light = vec3(0.0);
@@ -489,16 +488,20 @@ void rwf_glass_composite_quad(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 r
         uvec2 light_range = lt2_lights_at(p);
         direct_light = rwf_glass_direct_lights(p, n, -v, light_range);
     }
-    vec3 refl_rgb = max(radiance * strength + direct_light * fade, vec3(0.0));
-    if (any(isnan(refl_rgb)) || any(isinf(refl_rgb)))
-        return;
 
-    float keep_behind = traced_add ? 1.0 : (1.0 - clamp(strength, 0.0, 1.0));
     for (uint qi = 0u; qi < 4u; ++qi)
     {
         if (((quad_mask >> qi) & 1u) == 0u)
             continue;
         ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
+        float fade = traced_add ? 1.0 : (edge_fade * rwf_glass_border_fade(pixel, glass_dist, viewport));
+        float strength = pane_f * fade;
+        if (!(strength > 0.0) || isnan(strength) || isinf(strength))
+            continue;
+        vec3 refl_rgb = max(radiance * strength + direct_light * fade, vec3(0.0));
+        if (any(isnan(refl_rgb)) || any(isinf(refl_rgb)))
+            continue;
+        float keep_behind = traced_add ? 1.0 : (1.0 - clamp(strength, 0.0, 1.0));
         vec4 screen = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
         vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
         if (pt_mode == 2)

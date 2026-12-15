@@ -131,7 +131,7 @@ uvec2 pt_eval_quad_anchor(ivec2 hp, ivec2 half_sz, uvec4 as)
 
     // Skip WF_BUF_RESULTS reads on ~95% of anchors where both diffuse & specular come from ReSTIR.
     bool need_raw_results = ray_count > 0u &&
-        (!gi_el || (a_spec && (!sp_el || (!q_fp && a_rough < 0.11))));
+        (!gi_el || (a_spec && (!sp_el || (!q_fp && a_rough < 0.28))));
     if (need_raw_results)
     {
         uint stride = own.seed.y;
@@ -173,7 +173,7 @@ uvec2 pt_eval_quad_anchor(ivec2 hp, ivec2 half_sz, uvec4 as)
                 s += bs;
             else if (!q_fp)
             {
-                float glow_w = 1.0 - smoothstep(0.03, 0.11, a_rough);
+                float glow_w = 1.0 - smoothstep(0.12, 0.28, a_rough);
                 if (glow_w > 0.0)
                     s += bs * glow_w;
             }

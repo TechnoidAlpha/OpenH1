@@ -33,7 +33,9 @@
 #ifndef LT2_EFFECTS_GLSL
 #define LT2_EFFECTS_GLSL
 
+#ifndef LT2_EFFECTS_NO_PROBES
 #include "lt2_movers.glsl"
+#endif
 
 // (xgpu_stream.h's struct xgpu_lt_effect, 16 words a quad: middle 0-2, flags 3, along 4-6, taper 7, across 8-10, the
 // map's coordinates 11-13, the colours 14-15; and its flags)
@@ -236,7 +238,10 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
     // and the rest, after them: their light (the lit ones' apart), the product of their shares let through, the sum
     // of what they absorb; and the nearest lit one of them
     vec3 rest_light = vec3(0.0), rest_lit = vec3(0.0);
-    float rest_through = 1.0, rest_absorbed = 0.0, rest_lit_t = 1.0e30;
+    float rest_through = 1.0, rest_absorbed = 0.0;
+#ifndef LT2_EFFECTS_NO_PROBES
+    float rest_lit_t = 1.0e30;
+#endif
 
     // (an all but opaque layer ends the walk there: the query's candidates past it culled, its own met)
     float limit = distance;
@@ -295,7 +300,9 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
                 if (lit)
                 {
                     rest_lit += vec3(rg, ba.x);
+#ifndef LT2_EFFECTS_NO_PROBES
                     rest_lit_t = min(rest_lit_t, t);
+#endif
                 }
                 else
                     rest_light += vec3(rg, ba.x);
@@ -325,18 +332,24 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
         }
     }
 
+    vec3 light = vec3(1.0);
+#ifndef LT2_EFFECTS_NO_PROBES
     // (the lit ones' light: the probes' still light at the nearest of them, once a ray, toward the ray's origin)
     float lit_t = rest_lit_t;
     for (int k = LT2_EFFECTS_KEPT - 1; k >= 0; k--)
         if (unpackHalf2x16(kept[k].y).y > 1.5)
             lit_t = kept_t[k];
-    vec3 light = vec3(1.0);
     if (lit_t < 1.0e29)
     {
         vec3 e;
         if (lt2_probe_at(origin + direction * lit_t, -direction, e))
             light = e;
     }
+#else
+    // Path tracing does not populate the hybrid probe grid; keep non-emissive lit smoke/dust
+    // grounded while unlit additive/emissive beams and glows remain at full intensity (vec3(1.0)).
+    light = vec3(0.35);
+#endif
 
     vec3 seen = vec3(0.0);
     float through = 1.0;

@@ -53,6 +53,8 @@ vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
 }
 
 #include "lt2_glow_draw.glsl"
+#define LT2_EFFECTS_NO_PROBES
+#include "lt2_effects.glsl"
 #include "lt2_pt_ser_payload.glsl"
 
 layout(location = 0) rayPayloadEXT SerPayload payload;
@@ -203,9 +205,17 @@ void main()
         h_through = wf_transmission(origin, dir, hit_t, cone);
 
     vec3 rgb = vec3(0.0);
-    bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.11 * 0.11);
+    bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.28 * 0.28);
     if (delta || (first_glossy && cone.y < 0.09 && keep_glow))
         rgb += weight_f * wf_path_glow(origin, dir, hit_t, cone, nearest_glass);
+    if ((delta || (first_glossy && cone.y < 0.25 && keep_glow)) && pass.lane[LT2_LANE_EFFECTS].x != 0u)
+    {
+        vec4 eff = lt2_effects_along(origin, dir, hit_t);
+        if (any(greaterThan(eff.rgb, vec3(0.0))) && !any(isnan(eff.rgb)) && !any(isinf(eff.rgb)))
+            rgb += weight_f * max(eff.rgb, vec3(0.0));
+        if (eff.a < 1.0 && !isnan(eff.a) && !isinf(eff.a))
+            h_through *= clamp(eff.a, 0.0, 1.0);
+    }
 
     float dist_clamped = hit ? clamp(hit_t, 0.0, 65000.0) : 65000.0;
 

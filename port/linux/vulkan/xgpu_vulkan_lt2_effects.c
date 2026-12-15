@@ -1170,6 +1170,69 @@ void xgpu_vulkan_lt2_effects_used(VkAccelerationStructureKHR structure)
 			effects.slots[k].serial = serial;
 }
 
+#define EFFECTS_DEDUP_BUCKETS 1024u
+#define EFFECTS_DEDUP_CELL 2.0f
+
+static int32_t effects_dedup_head[EFFECTS_DEDUP_BUCKETS];
+static int32_t effects_dedup_next[EFFECTS_MOST];
+
+static uint32_t effects_dedup_bucket(uint32_t tile, int32_t cx, int32_t cy, int32_t cz)
+{
+	uint32_t h = tile * 2654435761u ^ ((uint32_t)cx * 73856093u) ^
+		((uint32_t)cy * 19349663u) ^ ((uint32_t)cz * 83492791u);
+
+	return (h ^ (h >> 10)) & (EFFECTS_DEDUP_BUCKETS - 1u);
+}
+
+static void effects_dedup_insert(uint32_t index, uint32_t tile, const float middle[3])
+{
+	const float inv = 1.0f / EFFECTS_DEDUP_CELL;
+	int32_t cx = (int32_t)floorf(middle[0] * inv);
+	int32_t cy = (int32_t)floorf(middle[1] * inv);
+	int32_t cz = (int32_t)floorf(middle[2] * inv);
+	uint32_t b = effects_dedup_bucket(tile, cx, cy, cz);
+
+	effects_dedup_next[index] = effects_dedup_head[b];
+	effects_dedup_head[b] = (int32_t)index;
+}
+
+static int effects_dedup_matches(const struct xgpu_lt_effect *quad, uint32_t tile)
+{
+	const float inv = 1.0f / EFFECTS_DEDUP_CELL;
+	int32_t bx = (int32_t)floorf(quad->middle[0] * inv - 0.5f);
+	int32_t by = (int32_t)floorf(quad->middle[1] * inv - 0.5f);
+	int32_t bz = (int32_t)floorf(quad->middle[2] * inv - 0.5f);
+	uint32_t blend = (quad->flags >> XGPU_LT_EFFECT_BLEND_SHIFT) & 7u;
+	uint32_t kind = quad->flags & 3u;
+	int ox, oy, oz;
+
+	for (oz = 0; oz <= 1; oz++)
+		for (oy = 0; oy <= 1; oy++)
+			for (ox = 0; ox <= 1; ox++)
+			{
+				int32_t idx = effects_dedup_head[effects_dedup_bucket(tile, bx + ox, by + oy, bz + oz)];
+
+				while (idx >= 0)
+				{
+					const struct xgpu_lt_effect *d = &effects.frame_quads[idx];
+
+					if ((d->flags >> XGPU_LT_EFFECT_TILE_SHIFT) == tile &&
+						((d->flags >> XGPU_LT_EFFECT_BLEND_SHIFT) & 7u) == blend)
+					{
+						float dx = d->middle[0] - quad->middle[0];
+						float dy = d->middle[1] - quad->middle[1];
+						float dz = d->middle[2] - quad->middle[2];
+						float d2 = dx * dx + dy * dy + dz * dz;
+
+						if (d2 <= 0.25f * 0.25f || ((d->flags & 3u) == kind && d2 <= 1.0f * 1.0f))
+							return 1;
+					}
+					idx = effects_dedup_next[idx];
+				}
+			}
+	return 0;
+}
+
 void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int need_structure)
 {
 	uint32_t *row = frame->common->lane[LT2_LANE_EFFECTS];
@@ -1177,9 +1240,10 @@ void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int 
 	const float *eye = frame->pass->camera[0];
 	float nearest = EFFECTS_EYE_NEAREST * EFFECTS_EYE_NEAREST;
 	uint64_t completed = xgpu_vulkan_completed();
-	const struct effects_set *set = NULL;
+	const struct effects_set *direct_set = NULL, *draw_set = NULL, *chosen_set = NULL;
 	struct effects_slot *slot = NULL;
-	uint32_t g, tiled = 0, box_count;
+	uint32_t g, tiled = 0, box_count, total_count = 0, direct_quads = 0, drawn_quads = 0, total_groups = 0;
+	uint64_t direct_tile_mask[4] = { 0, 0, 0, 0 };
 	int k;
 
 	memset(row, 0, sizeof(frame->common->lane[0]));
@@ -1191,9 +1255,10 @@ void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int 
 	effects.frame_number++;
 	if ((!need_structure && !effects_debug()) || frame->cut || !effects_make())
 		return;
-	/* Prefer current-frame 360-degree pre-pass effects when present (zero 1-frame lag,
-	 * includes behind-camera explosions/contrails); fall back to prior-frame draw capture
-	 * for legacy .hrpl streams or non-particle shader_effect frames. */
+	/* Find current-frame 360-degree pre-pass effects (particles, particle systems, contrails,
+	 * light volumes) AND prior-frame draw-captured shader_effect groups (lightning/elec beams,
+	 * glow/glw!, antennas, weather, legacy .hrpl streams). Merge non-duplicate draw-captured
+	 * quads alongside direct quads so Sentinel beams & glows are never dropped when direct_count > 0. */
 	if (effects.direct_count > 0)
 	{
 		static int direct_on = -1;
@@ -1215,27 +1280,25 @@ void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int 
 				if (effects.direct[k].count && d2 < direct_nearest)
 				{
 					direct_nearest = d2;
-					set = &effects.direct[k];
+					direct_set = &effects.direct[k];
 				}
 			}
 		}
 	}
-	if (!set)
+	/* (the frame before's draw-captured set of this window: its eye's the nearest) */
+	for (k = 0; k < effects.set_counts[effects.current ^ 1]; k++)
 	{
-		/* (the frame before's set of this window: its eye's the nearest) */
-		for (k = 0; k < effects.set_counts[effects.current ^ 1]; k++)
-		{
-			float dx = sets[k].eye[0] - eye[0], dy = sets[k].eye[1] - eye[1], dz = sets[k].eye[2] - eye[2];
+		float dx = sets[k].eye[0] - eye[0], dy = sets[k].eye[1] - eye[1], dz = sets[k].eye[2] - eye[2];
 
-			if (sets[k].count && dx * dx + dy * dy + dz * dz < nearest)
-			{
-				nearest = dx * dx + dy * dy + dz * dz;
-				set = &sets[k];
-			}
+		if (sets[k].count && dx * dx + dy * dy + dz * dz < nearest)
+		{
+			nearest = dx * dx + dy * dy + dz * dz;
+			draw_set = &sets[k];
 		}
 	}
+	chosen_set = direct_set ? direct_set : draw_set;
 	/* (a slot the GPU is done with) */
-	for (k = 0; set && k < EFFECTS_SLOTS && !slot; k++)
+	for (k = 0; chosen_set && k < EFFECTS_SLOTS && !slot; k++)
 		if (effects.slots[k].serial <= completed)
 		{
 			effects.slot = k;
@@ -1250,51 +1313,118 @@ void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int 
 		EFFECTS_ACROSS * EFFECTS_TILE);
 	if (!effects.atlas)
 		return;
-	memcpy(effects.frame_quads, set->quads, set->count * sizeof(struct xgpu_lt_effect));
-	for (g = 0; g < set->group_count; g++)
+	if (direct_set)
 	{
-		const struct effects_group *group = &set->groups[g];
-		uint32_t tile = effects_tile(group), index;
+		if (draw_set)
+			memset(effects_dedup_head, -1, sizeof(effects_dedup_head));
+		direct_quads = direct_set->count;
+		if (direct_quads > EFFECTS_MOST)
+			direct_quads = EFFECTS_MOST;
+		memcpy(effects.frame_quads, direct_set->quads, direct_quads * sizeof(struct xgpu_lt_effect));
+		for (g = 0; g < direct_set->group_count; g++)
+		{
+			const struct effects_group *group = &direct_set->groups[g];
+			uint32_t tile = effects_tile(group), index;
 
-		for (index = group->first; index < group->first + group->count && index < set->count; index++)
-			effects.frame_quads[index].flags = (effects.frame_quads[index].flags & 0xFFFFu) |
-				tile << XGPU_LT_EFFECT_TILE_SHIFT;
-		if (tile != EFFECTS_TILE_NONE)
-			tiled += group->count;
+			if (tile < EFFECTS_TILES)
+				direct_tile_mask[tile >> 6] |= 1ull << (tile & 63u);
+			for (index = group->first; index < group->first + group->count && index < direct_quads; index++)
+			{
+				effects.frame_quads[index].flags = (effects.frame_quads[index].flags & 0xFFFFu) |
+					tile << XGPU_LT_EFFECT_TILE_SHIFT;
+				if (draw_set && tile < EFFECTS_TILES)
+					effects_dedup_insert(index, tile, effects.frame_quads[index].middle);
+			}
+			if (tile != EFFECTS_TILE_NONE)
+				tiled += group->count;
+		}
+		total_count = direct_quads;
+		total_groups += direct_set->group_count;
 	}
+	if (draw_set && !direct_set)
+	{
+		drawn_quads = draw_set->count;
+		if (drawn_quads > EFFECTS_MOST)
+			drawn_quads = EFFECTS_MOST;
+		memcpy(effects.frame_quads, draw_set->quads, drawn_quads * sizeof(struct xgpu_lt_effect));
+		for (g = 0; g < draw_set->group_count; g++)
+		{
+			const struct effects_group *group = &draw_set->groups[g];
+			uint32_t tile = effects_tile(group), index;
+
+			for (index = group->first; index < group->first + group->count && index < drawn_quads; index++)
+				effects.frame_quads[index].flags = (effects.frame_quads[index].flags & 0xFFFFu) |
+					tile << XGPU_LT_EFFECT_TILE_SHIFT;
+			if (tile != EFFECTS_TILE_NONE)
+				tiled += group->count;
+		}
+		total_count = drawn_quads;
+		total_groups += draw_set->group_count;
+	}
+	else if (draw_set && direct_set)
+	{
+		for (g = 0; g < draw_set->group_count && total_count < EFFECTS_MOST; g++)
+		{
+			const struct effects_group *group = &draw_set->groups[g];
+			uint32_t tile = effects_tile(group), index;
+			int tile_in_direct;
+
+			if (tile >= EFFECTS_TILES)
+				continue;
+			tile_in_direct = (direct_tile_mask[tile >> 6] & (1ull << (tile & 63u))) != 0;
+			for (index = group->first;
+				index < group->first + group->count && index < draw_set->count && total_count < EFFECTS_MOST;
+				index++)
+			{
+				const struct xgpu_lt_effect *q = &draw_set->quads[index];
+
+				if (tile_in_direct && effects_dedup_matches(q, tile))
+					continue;
+				effects.frame_quads[total_count] = *q;
+				effects.frame_quads[total_count].flags = (q->flags & 0xFFFFu) |
+					tile << XGPU_LT_EFFECT_TILE_SHIFT;
+				total_count++;
+				drawn_quads++;
+				tiled++;
+			}
+			total_groups++;
+		}
+	}
+	if (!total_count)
+		return;
 	/* their order and boxes; the quads into the slot's buffer (no work reads
 	it now: written at once); the structure */
 	if (effects_gpu_prep() && effects_prep_make())
 	{
-		const uint64_t *sorted = effects_sort(set->count);
+		const uint64_t *sorted = effects_sort(total_count);
 		uint32_t *order_out = slot->order_buf.mapped;
 		uint32_t index;
 
-		memcpy(slot->raw_quads.mapped, effects.frame_quads, set->count * sizeof(struct xgpu_lt_effect));
-		for (index = 0; index < set->count; index++)
+		memcpy(slot->raw_quads.mapped, effects.frame_quads, total_count * sizeof(struct xgpu_lt_effect));
+		for (index = 0; index < total_count; index++)
 			order_out[index] = (uint32_t)sorted[index];
-		box_count = (set->count + EFFECTS_CLUSTER - 1u) / EFFECTS_CLUSTER;
-		effects_build(slot, set->count, box_count, 1);
+		box_count = (total_count + EFFECTS_CLUSTER - 1u) / EFFECTS_CLUSTER;
+		effects_build(slot, total_count, box_count, 1);
 	}
 	else
 	{
-		box_count = effects_cluster(set->count, slot->inputs.mapped);
+		box_count = effects_cluster(total_count, slot->inputs.mapped);
 		xgpu_vulkan_buffer_write(slot->quads, 0, effects.ordered,
-			set->count * (uint32_t)sizeof(struct xgpu_lt_effect), 1);
+			total_count * (uint32_t)sizeof(struct xgpu_lt_effect), 1);
 		xgpu_vulkan_buffer_write(slot->spheres, 0, effects.spheres,
-			set->count * (uint32_t)sizeof(effects.spheres[0]), 1);
-		effects_build(slot, set->count, box_count, 0);
+			total_count * (uint32_t)sizeof(effects.spheres[0]), 1);
+		effects_build(slot, total_count, box_count, 0);
 	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_EFFECTS, effects.atlas);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS, slot->quads);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_EFFECTS + 1, slot->spheres);
 	xgpu_vulkan_lt2_set_effects_structure(frame, slot->top);
-	effects.chosen = set;
-	row[0] = set->count;
-	memcpy(&row[1], set->eye, sizeof(float) * 3);
+	effects.chosen = chosen_set;
+	row[0] = total_count;
+	memcpy(&row[1], chosen_set->eye, sizeof(float) * 3);
 	if (!effects.said || (effects_debug() && effects.frame_number % 600 == 0))
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 effects: %u quads in %u groups (%u with their bitmap's tile), %u boxes, "
-			"%d tiles to make", set->count, set->group_count, tiled, box_count, effects.copy_count);
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 effects: %u quads (%u direct, %u drawn) in %u groups (%u with their bitmap's tile), %u boxes, "
+			"%d tiles to make", total_count, direct_quads, drawn_quads, total_groups, tiled, box_count, effects.copy_count);
 	effects.said = 1;
 }
 

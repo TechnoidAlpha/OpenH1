@@ -5695,7 +5695,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		frame.materials[0] = frame.materials[2] = NULL;
 		frame.materials[1] = lt2.low[3];
 	}
-	xgpu_vulkan_lt2_effects_begin_for(&frame, !path_traced || xgpu_vulkan_lt2_reflect_used_recently());
+	xgpu_vulkan_lt2_effects_begin_for(&frame, 1);
 	xgpu_vulkan_lt2_vis_begin(&frame);
 	/* Static lamp proposals index the current frame's fixture rows. */
 	xgpu_vulkan_lt2_lights_begin(&frame);

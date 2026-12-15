@@ -87,7 +87,7 @@ vec3 wf_compose_air_surface(ivec2 pixel, uvec4 words)
         float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y)) * exp(-apart * apart);
         air_sum += wb * s.rgb;
         w_sum += wb;
-        if (any(greaterThan(s.rgb, vec3(0.0))))
+        if (any(notEqual(s.rgb, vec3(0.0))))
             any_nonzero = true;
     }
     if (w_sum > 1.0e-4)
@@ -320,13 +320,13 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
                 seen = transmittance * seen + max(scattered + air, vec3(0.0));
             }
             else
-                seen = max(seen + air, vec3(0.0));
+                seen = seen + max(air, vec3(0.0));
         }
         else
-            seen = max(seen + air, vec3(0.0));
+            seen = seen + max(air, vec3(0.0));
     }
     else
-        seen = max(seen + air, vec3(0.0));
+        seen = seen + max(air, vec3(0.0));
     seen = pt_shoulder(seen, rr_target);
     vec3 out_rgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
     if (!rr_target)

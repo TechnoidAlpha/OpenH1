@@ -1380,9 +1380,10 @@ bool wf_spec_overlap(PtVertex v, vec3 source_n, vec3 source_v, float source_r)
 {
     float r = max(min(v.roughness, source_r), 0.10);
     vec3 shift = reflect(-v.v, v.n) - reflect(-source_v, source_n);
-    // Additive tolerance absorbs oct8 quantization and 1-px checker/quad bump shifts
-    // on shiny metallic surfaces (r=0.15..0.28) without wiping history every frame.
-    return dot(shift, shift) <= 4.0 * r * r * r * r + 0.05;
+    // Roughness-scaled lobe overlap + bump-shift floor absorbs oct8 quantization
+    // and 2-px half-res camera motion across bumped metal (r=0.14..0.28).
+    float tol = 4.0 * r * r * r * r + 2.5 * r * r + 0.18;
+    return dot(shift, shift) <= tol;
 }
 
 bool wf_surf_two_sided(uvec4 surf)
@@ -2498,8 +2499,8 @@ uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r, uvec4 cell_pvs, uvec2 vis_m
     uint cmasks_at = lt2_buffers[WF_BUF_LAMP_GRID].words[6u];
     bool have_pvs = cmasks_at != 0u && any(notEqual(cell_pvs, uvec4(0xFFFFFFFFu)));
     bool has_vis = (vis_mask.x | vis_mask.y) != 0u;
-    bool has_occ = (occ_mask.x | occ_mask.y) != 0u;
-    bool have_fb = masks_at != 0u && (has_vis || has_occ);
+    bool have_fb = masks_at != 0u && has_vis;
+    bool vis_nudged = false;
     pdf = 1.0;
     for (int depth = 0; depth < 40; ++depth)
     {
@@ -2526,21 +2527,25 @@ uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r, uvec4 cell_pvs, uvec2 vis_m
                     ir = 0.0;
             }
         }
-        // Online visibility feedback (depths 0..5): gentle nudge for closed doors &
-        // intra-cluster dividers without multi-level BVH oscillation (BSP Cluster PVS
-        // already prunes behind-wall rooms cleanly at 0.0).
-        if (have_fb && depth < 6 && il > 0.0 && ir > 0.0)
+        // Online positive visibility preference: apply at most ONCE (at the first split
+        // where visible and non-visible subtrees diverge, depth < 6), bounded to 2x max.
+        // Per-cell occ_mask suppression is intentionally removed (intra-cluster props have
+        // mixed lit+shadowed pixels inside a 3 wu cell and compounding suppression across
+        // BVH depths causes catastrophic limit-cycle oscillations).
+        if (have_fb && !vis_nudged && depth < 6 && il > 0.0 && ir > 0.0)
         {
             uvec2 ml = wf_bvh_node_mask(left);
             uvec2 mr = wf_bvh_node_mask(right);
             bool vl = ((ml.x & vis_mask.x) | (ml.y & vis_mask.y)) != 0u;
             bool vr = ((mr.x & vis_mask.x) | (mr.y & vis_mask.y)) != 0u;
-            bool ol = !vl && (((ml.x & occ_mask.x) | (ml.y & occ_mask.y)) != 0u);
-            bool or_ = !vr && (((mr.x & occ_mask.x) | (mr.y & occ_mask.y)) != 0u);
-            float wl = vl ? 1.0 : (ol ? 0.35 : (has_vis ? 0.65 : 1.0));
-            float wr = vr ? 1.0 : (or_ ? 0.35 : (has_vis ? 0.65 : 1.0));
-            il *= wl;
-            ir *= wr;
+            if (vl != vr)
+            {
+                if (vl)
+                    ir *= 0.5;
+                else
+                    il *= 0.5;
+                vis_nudged = true;
+            }
         }
         float tot = il + ir;
         if (!(tot > 0.0))

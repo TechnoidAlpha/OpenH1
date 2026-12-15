@@ -180,9 +180,9 @@ void main()
     }
     if (write_s)
     {
-        // When spec_eligible, WF_BUF_RESULTS holds only raw 1-spp direct wf_path_glow residual:
-        // restrict it to near-mirror surfaces (roughness < 0.11) so unfiltered glow spikes
-        // don't fight ReSTIR Glossy on rougher floors/ceilings.
+        // When spec_eligible, WF_BUF_RESULTS holds 1-spp direct wf_path_glow + lt2_effects_along
+        // radiance (beams, plasma flashes, glowing combat meshes): preserve it on mirrors and glossy
+        // metal surfaces (up to r = 0.28) while rolling off cleanly on rough floors/ceilings.
         vec3 spec_add = bs;
         if (spec_eligible)
         {
@@ -190,7 +190,7 @@ void main()
                 spec_add = vec3(0.0);
             else
             {
-                float glow_w = 1.0 - smoothstep(0.03, 0.11, primary_s.a);
+                float glow_w = 1.0 - smoothstep(0.12, 0.28, primary_s.a);
                 spec_add = glow_w > 0.0 ? (bs * glow_w) : vec3(0.0);
             }
         }

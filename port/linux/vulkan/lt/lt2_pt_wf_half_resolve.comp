@@ -86,7 +86,8 @@ bool wf_needs_visibility(bool neighbor, bool glossy, uint meta, bool playable, u
     return (phase8 & 7u) == 0u;
 }
 
-bool half_prev_surf_match(uvec4 curr_surf, uvec4 prev_surf, vec3 curr_face, float depth0, float expected, bool first_person)
+bool half_prev_surf_match(uvec4 curr_surf, uvec4 prev_surf, vec3 curr_p, vec3 curr_face,
+    ivec2 prev_px, float depth0, float expected, bool first_person)
 {
     float prev_depth = uintBitsToFloat(prev_surf.z);
     if (!(prev_depth > 0.0) || isnan(prev_depth) || isinf(prev_depth))
@@ -99,6 +100,12 @@ bool half_prev_surf_match(uvec4 curr_surf, uvec4 prev_surf, vec3 curr_face, floa
             ? (abs(prev_depth - expected) <= 0.05 * max(expected, 0.001))
             : (min(abs(prev_depth - expected), abs(prev_depth - depth0)) <=
                max(0.05 * max(expected, depth0), 0.04)));
+    if (!depth_ok && !first_person && curr_surf.w == 0u &&
+        abs(prev_depth - expected) <= 0.25 * max(expected, 0.001))
+    {
+        vec3 prev_p = pass.previous[0].xyz + wf_prev_pixel_ray(prev_px, prev_surf.w) * prev_depth;
+        depth_ok = abs(dot(prev_p - curr_p, curr_face)) <= max(0.025, 0.015 * expected);
+    }
     if (!depth_ok)
         return false;
     vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy);
@@ -262,7 +269,7 @@ void main()
                 cached_prev_px = pa0;
                 cached_prev_surf = s0;
                 cached_prev_valid = true;
-                if (!half_prev_surf_match(surf0, s0, v.face, depth0, exp_d, first_person))
+                if (!half_prev_surf_match(surf0, s0, v.p, v.face, pa0, depth0, exp_d, first_person))
                 {
                     ivec2 d = clamp(raw_prev - pa0, ivec2(-1), ivec2(1));
                     bool found_fb = false;
@@ -275,7 +282,7 @@ void main()
                             if (inside(pa1, pass.rectangle) && inside(pa1, pass.previous_corners))
                             {
                                 uvec4 s1 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h1);
-                                if (half_prev_surf_match(surf0, s1, v.face, depth0, exp_d, first_person))
+                                if (half_prev_surf_match(surf0, s1, v.p, v.face, pa1, depth0, exp_d, first_person))
                                 {
                                     cached_prev_half = h1; cached_prev_px = pa1; cached_prev_surf = s1;
                                     found_fb = true;
@@ -292,7 +299,7 @@ void main()
                             if (inside(pa2, pass.rectangle) && inside(pa2, pass.previous_corners))
                             {
                                 uvec4 s2 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h2);
-                                if (half_prev_surf_match(surf0, s2, v.face, depth0, exp_d, first_person))
+                                if (half_prev_surf_match(surf0, s2, v.p, v.face, pa2, depth0, exp_d, first_person))
                                 {
                                     cached_prev_half = h2; cached_prev_px = pa2; cached_prev_surf = s2;
                                     found_fb = true;
@@ -309,7 +316,7 @@ void main()
                             if (inside(pa3, pass.rectangle) && inside(pa3, pass.previous_corners))
                             {
                                 uvec4 s3 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h3);
-                                if (half_prev_surf_match(surf0, s3, v.face, depth0, exp_d, first_person))
+                                if (half_prev_surf_match(surf0, s3, v.p, v.face, pa3, depth0, exp_d, first_person))
                                 {
                                     cached_prev_half = h3; cached_prev_px = pa3; cached_prev_surf = s3;
                                     found_fb = true;
@@ -455,6 +462,13 @@ void main()
                         ? (abs(prev_depth - expected) <= 0.05 * max(expected, 0.001))
                         : (min(abs(prev_depth - expected), abs(prev_depth - depth0)) <=
                            max(0.05 * max(expected, depth0), 0.04)));
+                if (!depth_ok && !first_person && v.owner == 0u &&
+                    prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
+                    abs(prev_depth - expected) <= 0.25 * max(expected, 0.001))
+                {
+                    vec3 prev_p_chk = pass.previous[0].xyz + wf_prev_pixel_ray(cached_prev_px, prev_surf.w) * prev_depth;
+                    depth_ok = abs(dot(prev_p_chk - v.p, v.face)) <= max(0.025, 0.015 * expected);
+                }
                 if (prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
                     prev_surf.w == v.owner && ((prev_surf.y ^ surf0.y) & 0x7Fu) == 0u &&
                     depth_ok)
@@ -463,7 +477,10 @@ void main()
                     vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));
                     if (dot(pf, pn) < 0.0)
                         pf = -pf;
-                    float n_thresh = first_person ? 0.78 : mix(0.80, 0.60, v.roughness);
+                    // Gate primarily on geometric face normal (f_thresh=0.90) with relaxed
+                    // bump-normal check so 2-px half-res camera motion across bumped metal
+                    // doesn't wipe ReSTIR Specular history (MIS evaluates exact bump normals).
+                    float n_thresh = first_person ? 0.65 : mix(0.55, 0.35, smoothstep(0.08, 0.30, v.roughness));
                     float f_thresh = first_person ? 0.82 : 0.90;
                     if (dot(v.n, pn) >= n_thresh && dot(v.face, pf) >= f_thresh)
                     {
@@ -665,7 +682,7 @@ void main()
                 float center_share = 0.0;
                 float pairs = 0.0;
                 float w_sum = 0.0;
-                float n_thresh = first_person ? 0.78 : mix(0.80, 0.60, v.roughness);
+                float n_thresh = first_person ? 0.65 : mix(0.55, 0.35, smoothstep(0.08, 0.30, v.roughness));
                 float plane_tol = max(0.03 * depth0, 0.03);
                 for (int i = 0; i < 2; ++i)
                 {
@@ -910,13 +927,20 @@ void main()
                         ? (abs(prev_depth - expected) <= 0.05 * max(expected, 0.001))
                         : (min(abs(prev_depth - expected), abs(prev_depth - depth0)) <=
                            max(0.05 * max(expected, depth0), 0.04)));
+                if (!gi_depth_ok && !first_person && v.owner == 0u &&
+                    prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
+                    abs(prev_depth - expected) <= 0.25 * max(expected, 0.001))
+                {
+                    vec3 prev_p_chk = pass.previous[0].xyz + wf_prev_pixel_ray(cached_prev_px, prev_surf.w) * prev_depth;
+                    gi_depth_ok = abs(dot(prev_p_chk - v.p, v.face)) <= max(0.025, 0.015 * expected);
+                }
                 if (((prev_surf.y ^ surf0.y) & 0x7fu) == 0u && prev_depth > 0.0 && !isnan(prev_depth) && !isinf(prev_depth) &&
                     prev_surf.w == v.owner && gi_depth_ok)
                 {
                     vec3 pn = lt2_unfold(unpackSnorm4x8(prev_surf.y >> 16u).xy);
                     vec3 pf = lt2_unfold(unpackSnorm2x16(prev_surf.x));
                     if (dot(pf, pn) < 0.0) pf = -pf;
-                    float gi_n_thresh = first_person ? 0.78 : 0.60;
+                    float gi_n_thresh = first_person ? 0.65 : 0.35;
                     float gi_f_thresh = first_person ? 0.82 : 0.90;
                     if (dot(v.n, pn) >= gi_n_thresh && dot(v.face, pf) >= gi_f_thresh)
                     {

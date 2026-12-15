@@ -150,7 +150,7 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, out vec
                 s += bs;
             else if (!q_fp)
             {
-                float glow_w = 1.0 - smoothstep(0.03, 0.11, q_rough);
+                float glow_w = 1.0 - smoothstep(0.12, 0.28, q_rough);
                 if (glow_w > 0.0)
                     s += bs * glow_w;
             }

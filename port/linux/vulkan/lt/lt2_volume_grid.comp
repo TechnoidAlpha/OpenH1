@@ -73,6 +73,22 @@ vec4 lt2_volume_reproject_sun(ivec2 col, int s, float stamp, vec3 eye, vec3 axis
         sum += v.rgb * w;
         w_sum += w;
     }
+    if (!(w_sum > 1.0e-5))
+    {
+        ivec3 nc = clamp(ivec3(round(pc)), ivec3(0), ivec3(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1, LT2_VOLUME_D - 1));
+        ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 4; k++)
+        {
+            ivec2 q = nc.xy + offs[k];
+            if (q.x < 0 || q.x >= LT2_VOLUME_W || q.y < 0 || q.y >= LT2_VOLUME_H)
+                continue;
+            vec4 v = texelFetch(lt2_float[VOLUME_AIR_SUN_PREV], ivec2(q.x, nc.z * LT2_VOLUME_H + q.y), 0);
+            if (v.a != stamp)
+                continue;
+            sum += v.rgb;
+            w_sum += 1.0;
+        }
+    }
     return w_sum > 1.0e-5 ? vec4(sum / w_sum, stamp) : vec4(0.0);
 }
 
@@ -100,6 +116,25 @@ void lt2_volume_reproject_air(ivec2 col, int s, vec3 eye, vec3 axis, vec3 prev_a
         sum_a += ta.rgb * w;
         sum_b += tb * w;
         w_sum += w;
+    }
+    if (!(w_sum > 1.0e-5))
+    {
+        ivec3 nc = clamp(ivec3(round(pc)), ivec3(0), ivec3(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1, LT2_VOLUME_D - 1));
+        ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 4; k++)
+        {
+            ivec2 q = nc.xy + offs[k];
+            if (q.x < 0 || q.x >= LT2_VOLUME_W || q.y < 0 || q.y >= LT2_VOLUME_H)
+                continue;
+            ivec2 tc = ivec2(q.x, nc.z * LT2_VOLUME_H + q.y);
+            vec4 ta = texelFetch(lt2_float[LT2_VOLUME_AIR], tc, 0);
+            if (!(ta.a > 0.5))
+                continue;
+            vec4 tb = texelFetch(lt2_float[LT2_VOLUME_AIR], tc + ivec2(LT2_VOLUME_W, 0), 0);
+            sum_a += ta.rgb;
+            sum_b += tb;
+            w_sum += 1.0;
+        }
     }
     if (w_sum > 1.0e-5)
     {
@@ -309,7 +344,11 @@ void main()
     vec3 screen_albedo = fog_lamp_albedo(screen_colour, open_luminance);
     vec2 before = vec2(0.0);
     vec3 scattered = vec3(0.0), open_scattered = vec3(0.0);
-    vec4 light_before = vec4(1.0, 1.0, 1.0, 0.0), carried = light_before;
+    // Uncached/disoccluded near cells start from shadowed sky ambient rather than bright 1.0
+    // open sunlight so newly exposed columns behind moving vehicles or camera snaps never flash.
+    vec4 ambient_fallback = vec4(max(own.sky.rgb, vec3(0.0)) / open, 0.0);
+    vec4 light_before = ambient_fallback, carried = ambient_fallback;
+    bool have_carried = false;
     // R(0) is a screen-space overlay in the original draw. There is no path length at the eye
     // over which a lamp can scatter light. Start with the authored tint at R(0), then integrate
     // successive increases in the depth ramp where they actually occur.
@@ -337,7 +376,14 @@ void main()
         }
         vec4 illumination;
         if (lit && lt2_volume_light(a, b, v, open, illumination))
+        {
             carried = illumination;
+            if (!have_carried)
+            {
+                light_before = mix(vec4(1.0, 1.0, 1.0, 0.0), carried, min(own.mode.x, 1.0));
+                have_carried = true;
+            }
+        }
         vec4 light = mix(vec4(1.0, 1.0, 1.0, 0.0), carried, lit ? min(own.mode.x, 1.0) : 0.0);
         vec4 step_light = s == 0 ? light : 0.5 * (light + light_before);
         light_before = light;

@@ -189,7 +189,9 @@ every one every frame (0.58 ms a frame on an RTX 4090 at a50's firefight,
 47 glowing objects) */
 #define LT2_GLOW_KEPT 512
 #define LT2_GLOW_REFRESH 4
-/* settled glows (unchanged across 2+ GPU re-sums) refresh at a slower cadence */
+/* animated/unsettled glows refresh every frame (within LT2_GLOW_REFRESH/frame budget)
+while settled glows (unchanged across 2+ GPU re-sums) refresh at a slower cadence */
+#define LT2_GLOW_ANIM_INTERVAL 1u
 #define LT2_GLOW_SETTLED_INTERVAL 240u
 struct lt2_glow_turn
 {
@@ -501,100 +503,111 @@ mesh's space, its power as drawn (made scene-referred as it is placed:
 its material's glow light) */
 static void lt2d_glows_read(void)
 {
-	uint64_t done = xgpu_vulkan_completed(), newest = 0;
-	const struct lt2_glow_turn *turn;
-	const uint32_t *words;
-	int which = -1, k, axis;
+	uint64_t done = xgpu_vulkan_completed();
+	int order[LT2_GLOW_TURNS], ready = 0, i, j, k, axis;
 
 	for (k = 0; k < LT2_GLOW_TURNS; k++)
 	{
 		const struct lt2_glow_turn *t = &lt2d.glow_turns[k];
 
-		if (t->buffer && t->serial && !t->read && t->serial <= done && t->serial > newest)
+		if (t->buffer && t->serial && !t->read && t->serial <= done)
+			order[ready++] = k;
+	}
+	if (!ready)
+		return;
+	/* Apply all completed turns in ascending submission order so animated glows
+	refreshed every frame never drop an intermediate turn's jobs. */
+	for (i = 0; i < ready; i++)
+	{
+		for (j = i + 1; j < ready; j++)
 		{
-			newest = t->serial;
-			which = k;
+			if (lt2d.glow_turns[order[j]].serial < lt2d.glow_turns[order[i]].serial)
+			{
+				int tmp = order[i];
+				order[i] = order[j];
+				order[j] = tmp;
+			}
 		}
 	}
-	if (which < 0)
-		return;
-	for (k = 0; k < LT2_GLOW_TURNS; k++)
-		if (lt2d.glow_turns[k].serial && lt2d.glow_turns[k].serial <= newest)
-			lt2d.glow_turns[k].read = 1;
-	turn = &lt2d.glow_turns[which];
-	words = turn->count ? xgpu_vulkan_buffer_contents(turn->buffer) : NULL;
-	for (k = 0; words && k < turn->count && k < turn->room; k++)
+	for (i = 0; i < ready; i++)
 	{
-		struct lt2_glow_kept *kept;
-		float v[LT2_GLOW_SUMMARY_WORDS], keep;
+		struct lt2_glow_turn *turn = &lt2d.glow_turns[order[i]];
+		const uint32_t *words = turn->count ? xgpu_vulkan_buffer_contents(turn->buffer) : NULL;
 
-		if (turn->kept[k] < 0 || turn->kept[k] >= lt2d.kept_capacity)
-			continue;
-		kept = &lt2d.kept[turn->kept[k]];
-		if (memcmp(kept->key, turn->keys[k], sizeof(kept->key)))
-			continue;
-		memcpy(v, words + (uint32_t)turn->capacity * XGPU_VULKAN_RT_GLOW_JOB_WORDS +
-			(uint32_t)k * LT2_GLOW_SUMMARY_WORDS, sizeof(v));
-		/* (one that does not glow, or not now: none, kept as such) */
-		if (!(v[7] > 0.0f) || !(v[3] > 0.0f) || !(v[7] < 1.0e12f) || !(v[3] < 1.0e6f))
+		turn->read = 1;
+		for (k = 0; words && k < turn->count && k < turn->room; k++)
 		{
-			kept->has = 0;
-			kept->stable = 0;
-			continue;
-		}
-		if (kept->has)
-		{
-			float max_rel = 0.0f, max_pos = 0.0f, area_rel;
+			struct lt2_glow_kept *kept;
+			float v[LT2_GLOW_SUMMARY_WORDS], keep;
 
-			for (axis = 0; axis < 3; axis++)
+			if (turn->kept[k] < 0 || turn->kept[k] >= lt2d.kept_capacity)
+				continue;
+			kept = &lt2d.kept[turn->kept[k]];
+			if (memcmp(kept->key, turn->keys[k], sizeof(kept->key)))
+				continue;
+			memcpy(v, words + (uint32_t)turn->capacity * XGPU_VULKAN_RT_GLOW_JOB_WORDS +
+				(uint32_t)k * LT2_GLOW_SUMMARY_WORDS, sizeof(v));
+			/* (one that does not glow, or not now: none, kept as such) */
+			if (!(v[7] > 0.0f) || !(v[3] > 0.0f) || !(v[7] < 1.0e12f) || !(v[3] < 1.0e6f))
 			{
-				float ref = fabsf(kept->power[axis]) > 1.0e-4f ? fabsf(kept->power[axis]) : 1.0e-4f;
-				float rel = fabsf(v[axis] - kept->power[axis]) / ref;
-				float pos = fabsf(v[4 + axis] / v[7] - kept->middle[axis]);
-
-				if (rel > max_rel)
-					max_rel = rel;
-				if (pos > max_pos)
-					max_pos = pos;
-			}
-			area_rel = fabsf(v[3] - kept->area) / (kept->area > 1.0e-4f ? kept->area : 1.0e-4f);
-			if (max_rel < 0.005f && max_pos < 0.002f && area_rel < 0.005f)
-			{
-				if (kept->stable < 4u)
-					kept->stable++;
-				/* Pure 1-ULP GPU reduction noise: keep exact bits untouched */
-				if (max_rel < 1.0e-5f && max_pos < 1.0e-5f && area_rel < 1.0e-5f)
-					continue;
-			}
-			else
+				kept->has = 0;
 				kept->stable = 0;
-		}
-		keep = kept->has ? LT2_GLOW_SMOOTHING : 0.0f;
-		for (axis = 0; axis < 3; axis++)
-		{
-			kept->power[axis] = keep * kept->power[axis] + (1.0f - keep) * v[axis];
-			kept->middle[axis] = v[4 + axis] / v[7];
-		}
-		kept->weight = v[7];
-		kept->area = v[3];
-		/* (its shape's middle, words 9 to 11 over its area; the second
-		moments over the area less that middle's: words 12 to 14 xx yy zz,
-		16 to 18 xy xz yz; in double, the two near alike) */
-		{
-			static const int pairs[6][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 1 }, { 0, 2 }, { 1, 2 } };
-			int e;
-
-			for (axis = 0; axis < 3; axis++)
-				kept->shape[axis] = v[9 + axis] / v[3];
-			for (e = 0; e < 6; e++)
-			{
-				double c = (double)v[e < 3 ? 12 + e : 13 + e] / (double)v[3] -
-					(double)kept->shape[pairs[e][0]] * (double)kept->shape[pairs[e][1]];
-
-				kept->spread[e] = isfinite(c) ? (float)c : 0.0f;
+				continue;
 			}
+			if (kept->has)
+			{
+				float max_rel = 0.0f, max_pos = 0.0f, area_rel;
+
+				for (axis = 0; axis < 3; axis++)
+				{
+					float ref = fabsf(kept->power[axis]) > 1.0e-4f ? fabsf(kept->power[axis]) : 1.0e-4f;
+					float rel = fabsf(v[axis] - kept->power[axis]) / ref;
+					float pos = fabsf(v[4 + axis] / v[7] - kept->middle[axis]);
+
+					if (rel > max_rel)
+						max_rel = rel;
+					if (pos > max_pos)
+						max_pos = pos;
+				}
+				area_rel = fabsf(v[3] - kept->area) / (kept->area > 1.0e-4f ? kept->area : 1.0e-4f);
+				if (max_rel < 0.005f && max_pos < 0.002f && area_rel < 0.005f)
+				{
+					if (kept->stable < 4u)
+						kept->stable++;
+					/* Pure 1-ULP GPU reduction noise: keep exact bits untouched */
+					if (max_rel < 1.0e-5f && max_pos < 1.0e-5f && area_rel < 1.0e-5f)
+						continue;
+				}
+				else
+					kept->stable = 0;
+			}
+			keep = kept->has ? LT2_GLOW_SMOOTHING : 0.0f;
+			for (axis = 0; axis < 3; axis++)
+			{
+				kept->power[axis] = keep * kept->power[axis] + (1.0f - keep) * v[axis];
+				kept->middle[axis] = keep * kept->middle[axis] + (1.0f - keep) * (v[4 + axis] / v[7]);
+			}
+			kept->weight = v[7];
+			kept->area = v[3];
+			/* (its shape's middle, words 9 to 11 over its area; the second
+			moments over the area less that middle's: words 12 to 14 xx yy zz,
+			16 to 18 xy xz yz; in double, the two near alike) */
+			{
+				static const int pairs[6][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 1 }, { 0, 2 }, { 1, 2 } };
+				int e;
+
+				for (axis = 0; axis < 3; axis++)
+					kept->shape[axis] = v[9 + axis] / v[3];
+				for (e = 0; e < 6; e++)
+				{
+					double c = (double)v[e < 3 ? 12 + e : 13 + e] / (double)v[3] -
+						(double)kept->shape[pairs[e][0]] * (double)kept->shape[pairs[e][1]];
+
+					kept->spread[e] = isfinite(c) ? (float)c : 0.0f;
+				}
+			}
+			kept->has = 1;
 		}
-		kept->has = 1;
 	}
 }
 
@@ -722,7 +735,7 @@ static int lt2d_glow_ready(int j)
 	kept = &lt2d.kept[lt2d.job_kept[j]];
 	if (kept->asked)
 	{
-		uint32_t min_interval = kept->has && kept->stable >= 2u ? LT2_GLOW_SETTLED_INTERVAL : (uint32_t)LT2_GLOW_TURNS;
+		uint32_t min_interval = kept->has && kept->stable >= 2u ? LT2_GLOW_SETTLED_INTERVAL : LT2_GLOW_ANIM_INTERVAL;
 
 		if (lt2d.glow_frame - kept->asked < min_interval)
 			return 0;
@@ -1311,18 +1324,49 @@ static int lt2d_air_camera_smooth(const float cur[4][4], const float prev[4][4])
 	float dx = cur[0][0] - prev[0][0];
 	float dy = cur[0][1] - prev[0][1];
 	float dz = cur[0][2] - prev[0][2];
-	float c_len2 = cur[1][0] * cur[1][0] + cur[1][1] * cur[1][1] + cur[1][2] * cur[1][2];
-	float p_len2 = prev[1][0] * prev[1][0] + prev[1][1] * prev[1][1] + prev[1][2] * prev[1][2];
-	float dot;
+	float c_r2 = cur[2][0] * cur[2][0] + cur[2][1] * cur[2][1] + cur[2][2] * cur[2][2];
+	float c_d2 = cur[3][0] * cur[3][0] + cur[3][1] * cur[3][1] + cur[3][2] * cur[3][2];
+	float p_r2 = prev[2][0] * prev[2][0] + prev[2][1] * prev[2][1] + prev[2][2] * prev[2][2];
+	float p_d2 = prev[3][0] * prev[3][0] + prev[3][1] * prev[3][1] + prev[3][2] * prev[3][2];
+	float c_mr, c_md, p_mr, p_md, ca[3], pa[3], cl, pl, dot;
+	float tan_h_cur, tan_h_prev, tan_v_cur, tan_v_prev;
+	int i;
 
-	if (dx * dx + dy * dy + dz * dz > 6.25f)
+	/* Reject 1P<->3P vehicle enter/exit camera snaps and teleports (> 0.65 wu/frame). */
+	if (dx * dx + dy * dy + dz * dz > 0.65f * 0.65f)
 		return 0;
-	if (!(c_len2 > 1.0e-8f) || !(p_len2 > 1.0e-8f))
+	if (!(c_r2 > 1.0e-12f && c_d2 > 1.0e-12f && p_r2 > 1.0e-12f && p_d2 > 1.0e-12f))
 		return 0;
 	if (!(cur[0][3] > 0.0f && cur[1][3] > cur[0][3] && prev[0][3] > 0.0f && prev[1][3] > prev[0][3]))
 		return 0;
-	dot = (cur[1][0] * prev[1][0] + cur[1][1] * prev[1][1] + cur[1][2] * prev[1][2]) / sqrtf(c_len2 * p_len2);
-	return dot > 0.96f;
+	/* Reject near/far clip-plane jumps (affecting logarithmic slice mapping). */
+	if (fabsf(cur[0][3] - prev[0][3]) > 0.05f * prev[0][3] ||
+		fabsf(cur[1][3] - prev[1][3]) > 0.05f * prev[1][3])
+		return 0;
+	c_mr = (cur[1][0] * cur[2][0] + cur[1][1] * cur[2][1] + cur[1][2] * cur[2][2]) / c_r2;
+	c_md = (cur[1][0] * cur[3][0] + cur[1][1] * cur[3][1] + cur[1][2] * cur[3][2]) / c_d2;
+	p_mr = (prev[1][0] * prev[2][0] + prev[1][1] * prev[2][1] + prev[1][2] * prev[2][2]) / p_r2;
+	p_md = (prev[1][0] * prev[3][0] + prev[1][1] * prev[3][1] + prev[1][2] * prev[3][2]) / p_d2;
+	for (i = 0; i < 3; i++)
+	{
+		ca[i] = cur[1][i] - cur[2][i] * c_mr - cur[3][i] * c_md;
+		pa[i] = prev[1][i] - prev[2][i] * p_mr - prev[3][i] * p_md;
+	}
+	cl = sqrtf(ca[0] * ca[0] + ca[1] * ca[1] + ca[2] * ca[2]);
+	pl = sqrtf(pa[0] * pa[0] + pa[1] * pa[1] + pa[2] * pa[2]);
+	if (!(cl > 1.0e-8f && pl > 1.0e-8f))
+		return 0;
+	/* Reject FOV / projection snaps (vehicle mount, zoom/scope transitions). */
+	tan_h_cur = sqrtf(c_r2) / cl;
+	tan_h_prev = sqrtf(p_r2) / pl;
+	tan_v_cur = sqrtf(c_d2) / cl;
+	tan_v_prev = sqrtf(p_d2) / pl;
+	if (fabsf(tan_h_cur - tan_h_prev) > 0.03f * tan_h_prev ||
+		fabsf(tan_v_cur - tan_v_prev) > 0.03f * tan_v_prev)
+		return 0;
+	/* Reject sharp angular snaps (> ~9.9 deg/frame). */
+	dot = (ca[0] * pa[0] + ca[1] * pa[1] + ca[2] * pa[2]) / (cl * pl);
+	return dot > 0.985f;
 }
 
 static float lt2d_air_pan_factor(const float cur[4][4], const float prev[4][4])
@@ -1362,7 +1406,7 @@ static float lt2d_air_pan_factor(const float cur[4][4], const float prev[4][4])
 	dy = cur[0][1] - prev[0][1];
 	dz = cur[0][2] - prev[0][2];
 	move_dist = sqrtf(dx * dx + dy * dy + dz * dz);
-	pf = rot_sin * 25.0f + move_dist * 0.12f;
+	pf = rot_sin * 25.0f + move_dist * 1.5f;
 	return pf < 0.0f ? 0.0f : (pf > 1.0f ? 1.0f : pf);
 }
 
@@ -1534,10 +1578,21 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 		int has_dyn = lt2_lights.changing > 0;
 		uint32_t carry_spec, air_spec;
 
+		int cam_smooth = own->air[0] != 0u && !frame->cut && frame->pass->history[0] > 0.0f &&
+			lt2d_air_camera_smooth(frame->pass->camera, frame->pass->previous);
+
+		if (!cam_smooth)
+		{
+			/* Camera snap (1P<->3P vehicle transition, FOV/clip jump, or cut):
+			reset temporal air history, clear stale marked cells, and refresh 100% of froxels. */
+			own->air[1] |= 16u;
+			mark->mode[1] = 1.0f;
+			lt2d.air_dlss_valid = 0;
+		}
 		if (lt2d.air_temporal && lt2d.air_sun[0] && lt2d.air_sun[1] && lt2d.air_hist[0] && lt2d.air_hist[1])
 		{
 			own->air[1] |= 4u;
-			if (own->air[0] != 0u && !frame->cut && frame->pass->history[0] > 0.0f)
+			if (cam_smooth)
 			{
 				float pf = lt2d_air_pan_factor(frame->pass->camera, frame->pass->previous);
 

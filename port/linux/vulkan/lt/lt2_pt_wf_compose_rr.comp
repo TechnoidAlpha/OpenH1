@@ -211,8 +211,10 @@ void main()
     {
         if (!is_active_di)
         {
-            // Bilateral up-to-4-neighbor reconstruction from immediate opposite-parity LDS neighbors.
-            vec3 n0 = lt2_unfold(unpackSnorm4x8(surf0.y >> 16u).xy);
+            // Bilateral up-to-4-neighbor reconstruction from immediate opposite-parity LDS neighbors,
+            // gated on the 16-bit geometric face normal (surf0.x) so bump-mapped armor plates match
+            // cleanly and with an owner-prioritized fallback so silhouettes never borrow background shadows.
+            vec3 n0 = lt2_unfold(unpackSnorm2x16(surf0.x));
             uint nids[4];
             int ncnt = 0;
             if (local_xy.x > 0) nids[ncnt++] = uint(local_xy.y * 8 + (local_xy.x - 1));
@@ -221,6 +223,8 @@ void main()
             if (local_xy.y < 7) nids[ncnt++] = uint((local_xy.y + 1) * 8 + local_xy.x);
             vec3 sum_d = vec3(0.0), sum_s = vec3(0.0);
             float sum_hd = 0.0, w_sum = 0.0;
+            vec3 fb_same_d = vec3(0.0), fb_same_s = vec3(0.0);
+            float fb_same_hd = 0.0, fb_same_err = 1.0e30;
             vec3 fb_d = vec3(0.0), fb_s = vec3(0.0);
             float fb_hd = 0.0, fb_err = 1.0e30;
             for (int k = 0; k < ncnt; ++k)
@@ -234,20 +238,30 @@ void main()
                 vec3 nd = vec3(s_bd_hd[qid].xyz);
                 vec3 ns = vec3(s_bs_tr[qid].xyz);
                 float nhd = float(s_bd_hd[qid].w);
-                if (derr < fb_err)
+                if (sq.w == owner)
+                {
+                    if (derr < fb_same_err)
+                    {
+                        fb_same_err = derr;
+                        fb_same_d = nd;
+                        fb_same_s = ns;
+                        fb_same_hd = nhd;
+                    }
+                    if (derr <= 0.04 * max(depth0, 0.001) &&
+                        dot(n0, lt2_unfold(unpackSnorm2x16(sq.x))) >= 0.85)
+                    {
+                        sum_d += nd;
+                        sum_s += ns;
+                        sum_hd += nhd;
+                        w_sum += 1.0;
+                    }
+                }
+                else if (derr < fb_err)
                 {
                     fb_err = derr;
                     fb_d = nd;
                     fb_s = ns;
                     fb_hd = nhd;
-                }
-                if (sq.w == owner && derr <= 0.04 * max(depth0, 0.001) &&
-                    dot(n0, lt2_unfold(unpackSnorm4x8(sq.y >> 16u).xy)) >= 0.85)
-                {
-                    sum_d += nd;
-                    sum_s += ns;
-                    sum_hd += nhd;
-                    w_sum += 1.0;
                 }
             }
             if (w_sum > 0.0)
@@ -256,6 +270,12 @@ void main()
                 tot_d = sum_d * inv_w;
                 tot_s = sum_s * inv_w;
                 spec_hit_distance = sum_hd * inv_w;
+            }
+            else if (fb_same_err < 1.0e20)
+            {
+                tot_d = fb_same_d;
+                tot_s = fb_same_s;
+                spec_hit_distance = fb_same_hd;
             }
             else if (fb_err < 1.0e20)
             {
@@ -267,11 +287,14 @@ void main()
     }
     else if (ray_count == 0u && samples == 1u && !first_person)
     {
-        // Bilateral 2-tap reconstruction from immediate on-checkerboard LDS neighbors (x^1,y) and (x,y^1).
-        vec3 n0 = lt2_unfold(unpackSnorm4x8(surf0.y >> 16u).xy);
+        // Bilateral 2-tap reconstruction from immediate on-checkerboard LDS neighbors (x^1,y) and (x,y^1),
+        // gated on geometric face normal (surf0.x) and owner-prioritized fallback.
+        vec3 n0 = lt2_unfold(unpackSnorm2x16(surf0.x));
         uint qids[2] = uint[2](uint(local_xy.y * 8 + (local_xy.x ^ 1)), uint((local_xy.y ^ 1) * 8 + local_xy.x));
         vec3 sum_bd = vec3(0.0), sum_bs = vec3(0.0);
         float sum_hd = 0.0, w_sum = 0.0;
+        vec3 fb_same_bd = vec3(0.0), fb_same_bs = vec3(0.0);
+        float fb_same_hd = 0.0, fb_same_err = 1.0e30;
         vec3 fb_bd = vec3(0.0), fb_bs = vec3(0.0);
         float fb_hd = 0.0, fb_err = 1.0e30;
         for (int k = 0; k < 2; ++k)
@@ -285,20 +308,30 @@ void main()
             vec3 nbd = vec3(s_bd_hd[qid].xyz);
             vec3 nbs = vec3(s_bs_tr[qid].xyz);
             float nhd = float(s_bd_hd[qid].w);
-            if (derr < fb_err)
+            if (sq.w == owner)
+            {
+                if (derr < fb_same_err)
+                {
+                    fb_same_err = derr;
+                    fb_same_bd = nbd;
+                    fb_same_bs = nbs;
+                    fb_same_hd = nhd;
+                }
+                if (derr <= 0.04 * max(depth0, 0.001) &&
+                    dot(n0, lt2_unfold(unpackSnorm2x16(sq.x))) >= 0.85)
+                {
+                    sum_bd += nbd;
+                    sum_bs += nbs;
+                    sum_hd += nhd;
+                    w_sum += 1.0;
+                }
+            }
+            else if (derr <= 0.06 * max(depth0, 0.001) && derr < fb_err)
             {
                 fb_err = derr;
                 fb_bd = nbd;
                 fb_bs = nbs;
                 fb_hd = nhd;
-            }
-            if (sq.w == owner && derr <= 0.04 * max(depth0, 0.001) &&
-                dot(n0, lt2_unfold(unpackSnorm4x8(sq.y >> 16u).xy)) >= 0.85)
-            {
-                sum_bd += nbd;
-                sum_bs += nbs;
-                sum_hd += nhd;
-                w_sum += 1.0;
             }
         }
         if (w_sum > 0.0)
@@ -307,6 +340,12 @@ void main()
             bd = sum_bd * inv_w;
             bs = sum_bs * inv_w;
             spec_hit_distance = sum_hd * inv_w;
+        }
+        else if (fb_same_err < 1.0e20)
+        {
+            bd = fb_same_bd;
+            bs = fb_same_bs;
+            spec_hit_distance = fb_same_hd;
         }
         else if (fb_err < 1.0e20)
         {

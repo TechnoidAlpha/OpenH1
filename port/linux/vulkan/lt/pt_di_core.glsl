@@ -166,6 +166,34 @@ bool di_check_gi_defer(ivec2 pixel, ivec2 prev_px, uvec4 prev_surf, float expect
     return wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, wf_res_coord(gi_prev_px)).w, phase);
 }
 
+bool di_prev_verified_compat(uvec4 surf, uvec4 prev_surf, vec3 p_curr, vec3 face_curr,
+    vec3 n_curr, float rough_curr, float exp_d, vec3 p_prev, bool same_px, bool quad_di)
+{
+    if (prev_surf.w != 0u)
+        return false;
+    if (abs(wf_surf_roughness(prev_surf) - rough_curr) > 0.08)
+        return false;
+    float prev_depth = uintBitsToFloat(prev_surf.z);
+    if (abs(prev_depth - exp_d) > 0.01 * max(exp_d, 0.001))
+        return false;
+    vec3 prev_face = (prev_surf.x == surf.x) ? face_curr : lt2_unfold(unpackSnorm2x16(prev_surf.x));
+    if (prev_surf.x != surf.x && dot(face_curr, prev_face) <= 0.99)
+        return false;
+    if ((prev_surf.y >> 16u) != (surf.y >> 16u) &&
+        dot(n_curr, wf_unpack_bump16(prev_surf.y >> 16u)) <= (quad_di ? 0.98 : 0.96))
+        return false;
+    if (!same_px)
+    {
+        vec3 dp = p_prev - p_curr;
+        if (abs(dot(dp, face_curr)) >= 0.002 || abs(dot(dp, prev_face)) >= 0.002)
+            return false;
+        float max_shift = max(0.015 * exp_d, 0.03);
+        if (dot(dp, dp) > max_shift * max_shift)
+            return false;
+    }
+    return true;
+}
+
 bool di_try_matte_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough_m, uint b16,
     uint count, float total, bool ver_cadence, bool checker, bool quad_di,
     inout vec3 vp_m, inout bool have_vp_m, out uvec2 res_out)
@@ -195,23 +223,23 @@ bool di_try_matte_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough_
     ivec2 prev_hm;
     uvec4 ps;
     bool ok_s = di_fetch_prev_surf(surf, prev_m, exp_m, rough_m, checker, quad_di, prev_m, prev_hm, ps);
-    if (!(ok_s && ps.w == 0u && abs(wf_surf_roughness(ps) - rough_m) <= 0.08 &&
-        (!quad_di || abs(uintBitsToFloat(ps.z) - exp_m) <= 0.01 * max(exp_m, 0.001)) &&
-        (!checker || (ps.y >> 16u) == b16 ||
-         dot(wf_unpack_bump16(b16), wf_unpack_bump16(ps.y >> 16u)) > (quad_di ? 0.98 : 0.96))))
+    if (!ok_s)
         return false;
-    if (!all(equal(prev_m, pixel)))
+    bool same_px_m = cam_still_m && all(equal(prev_m, pixel));
+    vec3 prev_pm = vp_m;
+    if (!same_px_m)
     {
         if (!have_vp_m)
         {
             vp_m = pass.camera[0].xyz + lt2_pixel_ray(pixel, 0u) * depth_m;
             have_vp_m = true;
         }
-        vec3 prev_pm = pass.previous[0].xyz + wf_prev_pixel_ray(prev_m, 0u) * uintBitsToFloat(ps.z);
-        vec3 face_m = lt2_unfold(unpackSnorm2x16(surf.x));
-        if (abs(dot(prev_pm - vp_m, face_m)) >= 0.002)
-            return false;
+        prev_pm = pass.previous[0].xyz + wf_prev_pixel_ray(prev_m, 0u) * uintBitsToFloat(ps.z);
     }
+    vec3 face_m = lt2_unfold(unpackSnorm2x16(surf.x));
+    vec3 n_m = wf_unpack_bump16(b16);
+    if (!di_prev_verified_compat(surf, ps, vp_m, face_m, n_m, rough_m, exp_m, prev_pm, same_px_m, quad_di))
+        return false;
     uvec2 pr = lt2_fetch_uint(WF_IMG_DI_RES_PREV, quad_di ? prev_hm : wf_di_coord(prev_m)).xy;
     uint pm = wf_di_rg32_M(pr);
     uint pcls = wf_di_rg32_cls(pr);
@@ -336,7 +364,11 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     surf_out = uvec4(0u);
     res_out = uvec2(0u);
     bool rr_guides = spec_rr_guides && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
-    uint tile_phase = ((swz_wg.x & 1u) + ((swz_wg.y & 1u) << 1u)) + own.seed.x;
+    // Break period-2 (checker_di) and period-4 (quad_di) parity lock with the 4-frame
+    // tile verification cadence so every pixel refreshes on 1-of-4 of its active frames.
+    uint cadence_step = quad_di ? (own.seed.x + (own.seed.x >> 2u))
+        : (checker ? (own.seed.x + (own.seed.x >> 1u)) : own.seed.x);
+    uint tile_phase = ((swz_wg.x & 1u) + ((swz_wg.y & 1u) << 1u)) + cadence_step;
     bool ver_cadence = (tile_phase & 3u) != 0u;
     ivec2 half_px = (pixel - pass.rectangle.xy) >> 1;
     bool half_res_buf = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
@@ -539,6 +571,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     ivec2 prev_h = ivec2(0);
     uvec4 prev_surf = uvec4(0u);
     uvec2 prev_res = uvec2(WF_DI_PACK_NONE, 0u);
+    float expected = 0.0;
 
     bool cam_still_p2 = active_px && v.owner == 0u && di_camera_still();
     bool got_prev_p2 = false;
@@ -555,7 +588,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     if (got_prev_p2)
     {
         float depth = uintBitsToFloat(surf.z);
-        float expected = (cam_still_p2 || lt2_first_person(v.owner)) ? depth : length(v.p - pass.previous[0].xyz);
+        expected = (cam_still_p2 || lt2_first_person(v.owner)) ? depth : length(v.p - pass.previous[0].xyz);
         if (di_fetch_prev_surf(surf, prev, expected, v.roughness, checker, quad_di, prev, prev_h, prev_surf))
         {
             prev_res = lt2_fetch_uint(WF_IMG_DI_RES_PREV, quad_di ? prev_h : wf_di_coord(prev)).xy;
@@ -595,24 +628,21 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
 
     bool prev_same_px = all(equal(prev, pixel));
+    bool prev_same_pose_px = prev_same_px && cam_still_p2;
     bool glossy_shifted = (surf.y & WF_SURF_FLAG_HAS_MAT) != 0u && v.roughness < 0.40 && !prev_same_px;
     vec3 prev_p_est = v.p;
-    bool prev_planar = prev_same_px;
-    if (has_prev && !prev_same_px)
-    {
+    if (has_prev && !prev_same_pose_px)
         prev_p_est = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.w) * uintBitsToFloat(prev_surf.z);
-        prev_planar = abs(dot(prev_p_est - v.p, v.face)) < 0.002;
-    }
+    bool prev_ver_compat = has_prev && (v.owner == 0u) &&
+        di_prev_verified_compat(surf, prev_surf, v.p, v.face, v.n, v.roughness,
+            expected, prev_p_est, prev_same_pose_px, quad_di);
 
     // 8x8 tile-coherent 3-of-4 alternating fresh DI skip on converged verified static BSP (prev_M >= 12).
     bool fresh_skip = false;
-    if (has_prev && !glossy_shifted && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
-        v.owner == 0u && prev_surf.w == 0u && prev_M_hint >= 12u &&
+    if (prev_ver_compat && !glossy_shifted && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
+        prev_M_hint >= 12u &&
         (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
         wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC &&
-        abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08 &&
-        (!checker || (prev_surf.y >> 16u) == (surf.y >> 16u) ||
-         dot(v.n, wf_unpack_bump16(prev_surf.y >> 16u)) > (quad_di ? 0.98 : 0.96)) &&
         ver_cadence)
     {
         if (v.roughness >= 0.20)
@@ -839,9 +869,8 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         }
         if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
-            init_verified_clear = has_prev && prev_planar && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
+            init_verified_clear = prev_ver_compat && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
                 (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
-                v.owner == 0u && prev_surf.w == 0u &&
                 chosen_cls == wf_di_rg32_cls(prev_res) && chosen_payload == wf_di_rg32_idx(prev_res) &&
                 ver_cadence;
         }
@@ -873,7 +902,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         {
             bool prev_verified = (prev_res.y & WF_DI_PACK_VERIFIED) != 0u;
             bool will_spatial = di_want_spatial(prev_M, v.roughness);
-            bool out_verified = prev_verified && prev_planar && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
+            bool out_verified = prev_verified && prev_ver_compat && ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
                 !will_spatial && ver_cadence;
             WF_RECORD(pixel, 2u, vec4(prev_cls, prev_payload, prev_M, prev_W));
             uint out_y = (prev_res.y & ~(WF_DI_PACK_VERIFIED | WF_DI_PACK_GI_DEFER))
@@ -974,7 +1003,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         if (picked_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
         {
             bool prev_verified = (prev_res.y & WF_DI_PACK_VERIFIED) != 0u;
-            bool static_bsp = (v.owner == 0u) && (prev_surf.w == 0u) && prev_verified && prev_planar &&
+            bool static_bsp = prev_verified && prev_ver_compat &&
                 ((own.seed.w & WF_FLAG_PLAYABLE) != 0u);
             bool will_spatial = di_want_spatial(M_curr, v.roughness);
             verified_clear = static_bsp && !will_spatial && ver_cadence;
@@ -1221,8 +1250,8 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
     else
     {
         bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-        bool use_vose = playable && cell.y > 2u;
-        uint loop_count = use_vose ? (v.roughness >= 0.25 ? 1u : 2u) : cell.y;
+        bool use_vose = playable && cell.y > 6u;
+        uint loop_count = use_vose ? (v.roughness >= 0.35 ? 2u : 3u) : cell.y;
         float inv_vose_n = 1.0 / float(loop_count);
         float u_pick = wf_blue_scalar(pixel, 2u);
         float u_alias0 = use_vose ? wf_blue_scalar(pixel, 3u) : 0.0;
@@ -1271,11 +1300,11 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
         {
             if (playable)
             {
-                float rr_scale = (v.owner == 0u && di_hist_M >= 8u && !transient) ? 0.80 : 0.40;
-                float rr_ref = max(rr_scale * static_di_est, (v.owner == 0u && !transient) ? 0.06 : 0.04);
+                float rr_scale = (v.owner == 0u && di_hist_M >= 8u && !transient) ? 0.35 : 0.20;
+                float rr_ref = max(rr_scale * static_di_est, (v.owner == 0u && !transient) ? 0.025 : 0.015);
                 if (ris_total < rr_ref)
                 {
-                    float p_keep = clamp(ris_total / rr_ref, 0.20, 1.0);
+                    float p_keep = clamp(ris_total / rr_ref, 0.35, 1.0);
                     if (wf_blue_scalar(pixel, 5u) < p_keep)
                         ris_total /= p_keep;
                     else
@@ -1738,8 +1767,11 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
             if (my_gi_anchor)
             {
                 uint chk_seed = quad_di ? (own.seed.x ^ (own.seed.x >> 2u)) : own.seed.x;
+                // Require converged DI history (M >= 12) before checkerboard-skipping half-res
+                // bounce rays so freshly disoccluded pixels during walking get 3 full frames
+                // of fresh GI + Specular rays (spatial DI reuse already pushes M from 1 -> 6 on frame 2).
                 bool half_chk_off = half_res_buf && !first_person && !pure_mirror && !v.foliage &&
-                    di_hist_M >= 4u && ((((wf_res_coord(pixel).x ^ wf_res_coord(pixel).y) ^ int(chk_seed)) & 1) != 0);
+                    di_hist_M >= 12u && ((((wf_res_coord(pixel).x ^ wf_res_coord(pixel).y) ^ int(chk_seed)) & 1) != 0);
                 checker_skip = half_chk_off;
             }
             else

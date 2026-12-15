@@ -47,6 +47,8 @@ render-only.
 #include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmap_group_lookup.h"
+#include "bitmaps/bitmaps.h"
+#include "objects/widgets/light_volumes.h"
 #include "cache/texture_cache.h"
 #include "game/game_globals.h"
 #include "items/weapon_definitions.h"
@@ -5096,6 +5098,15 @@ static void world_rt_fx_sprite_quad(float const pos[3], float const dir[3], floa
 	world_rt_fx_push(header, &q);
 }
 
+static real world_rt_fx_pow1(real value, real exponent)
+{
+	if (value <= 0.0f)
+		return 0.0f;
+	if (exponent == 1.0f)
+		return value;
+	return (real)pow((double)value, (double)exponent);
+}
+
 int world_rt_source_effects_extract(float const eye[3], float const forward[3], float const up[3])
 {
 	short local_player_index;
@@ -5337,7 +5348,9 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 			struct shader_effect_definition const *sh;
 			struct world_rt_source_map map;
 			void const *header;
+			real_rgb_color change_color;
 			uint32_t flags;
+			short bmp_idx;
 			int inst;
 
 			if (!ct || ct->definition_index == NONE)
@@ -5348,11 +5361,43 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 			bg = bitmap_group_get(cdef->bitmap.index);
 			if (!bg || bg->bitmaps.count <= 0)
 				continue;
+			bmp_idx = 0;
+			if (VALID_INDEX(ct->sequence_index, bg->sequences.count))
+			{
+				struct bitmap_group_sequence const *cseq = TAG_BLOCK_GET_ELEMENT(
+					&bg->sequences, ct->sequence_index, struct bitmap_group_sequence);
+				if (cseq->bitmap_count > 0)
+				{
+					short fi = ct->frame_index >= 0 ? (short)(ct->frame_index % cseq->bitmap_count) : 0;
+					short cand = (short)(cseq->first_bitmap_index + fi);
+					if (VALID_INDEX(cand, bg->bitmaps.count))
+						bmp_idx = cand;
+				}
+			}
 			map.bitmap = cdef->bitmap.index;
-			map.index = 0;
+			map.index = bmp_idx;
 			header = world_rt_source_texture(&map);
 			if (!header)
 				continue;
+			change_color.red = 1.0f;
+			change_color.green = 1.0f;
+			change_color.blue = 1.0f;
+			if (ct->object_index != NONE)
+			{
+				struct object_datum const *cobj = object_try_and_get(ct->object_index);
+				if (cobj && cobj->definition_index != NONE)
+				{
+					struct object_definition const *codef = object_definition_get(cobj->definition_index);
+					if (codef && VALID_INDEX(ct->attachment_index, codef->object.attachments.count))
+					{
+						struct object_attachment_definition const *att = TAG_BLOCK_GET_ELEMENT(
+							&codef->object.attachments, ct->attachment_index, struct object_attachment_definition);
+						short cc_idx = (short)(att->change_color_reference - 1);
+						if (VALID_INDEX(cc_idx, NUMBER_OF_OBJECT_CHANGE_COLORS))
+							change_color = cobj->object.outgoing_change_colors[cc_idx];
+					}
+				}
+			}
 			sh = (struct shader_effect_definition const *)&cdef->shader;
 			flags = world_rt_fx_shader_flags(sh, 0) | XGPU_LT_EFFECT_AXIAL;
 			for (inst = 0; inst < 4; inst++)
@@ -5377,12 +5422,12 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 						break;
 					st = TAG_BLOCK_GET_ELEMENT(&cdef->states, pt->state_index, struct contrail_point_state);
 					cs = (st->scale_flags & (1u << _contrail_state_color_bit)) ? pt->density : 1.0f;
-					w = st->width * ((st->scale_flags & (1u << _contrail_state_width_bit)) ? pt->density : 1.0f);
+					w = 0.5f * st->width * ((st->scale_flags & (1u << _contrail_state_width_bit)) ? pt->density : 1.0f);
 					col = world_rt_fx_argb(
 						(st->color_upper_bound.alpha - st->color_lower_bound.alpha) * cs + st->color_lower_bound.alpha,
-						(st->color_upper_bound.red - st->color_lower_bound.red) * cs + st->color_lower_bound.red,
-						(st->color_upper_bound.green - st->color_lower_bound.green) * cs + st->color_lower_bound.green,
-						(st->color_upper_bound.blue - st->color_lower_bound.blue) * cs + st->color_lower_bound.blue);
+						((st->color_upper_bound.red - st->color_lower_bound.red) * cs + st->color_lower_bound.red) * change_color.red,
+						((st->color_upper_bound.green - st->color_lower_bound.green) * cs + st->color_lower_bound.green) * change_color.green,
+						((st->color_upper_bound.blue - st->color_lower_bound.blue) * cs + st->color_lower_bound.blue) * change_color.blue);
 					if (prev)
 					{
 						float mid[3], along[3], across[3], to_eye[3], dx, dy, dz, alen, crlen;
@@ -5438,6 +5483,166 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 					pidx = pt->next_contrail_point_index;
 					if (++seg > 256)
 						break;
+				}
+			}
+		}
+	}
+
+	/* 4. Active light volumes (mgs2: Sentinel beam glow, plasma bolts, Needler, teleporters, 360°).
+	 * Light volumes draw via 2D screen-projected rasterizer_widget_draw_sprite3d, so they never
+	 * enter _shader_type_effect draw-capture; extracting them here makes them reflect cleanly. */
+	if (fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS)
+	{
+		struct object_iterator obj_it;
+		struct object_datum const *obj;
+
+		object_iterator_new(&obj_it, 0xFFFFFFFFul, 0);
+		while (fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS &&
+			(obj = (struct object_datum const *)object_iterator_next(&obj_it)) != NULL)
+		{
+			struct object_definition const *odef;
+			float odx, ody, odz;
+			long w_idx;
+
+			if (obj->definition_index == NONE || obj->object.first_widget_index == NONE)
+				continue;
+			if (TEST_FLAG(obj->object.flags, _object_invisible_bit) || obj->object.node_matrices.size <= 0)
+				continue;
+			if (obj->object.parent_object_index != NONE)
+			{
+				long root_idx = object_get_ultimate_parent(obj_it.index);
+				struct object_datum const *root_obj = root_idx != NONE ? object_try_and_get(root_idx) : NULL;
+
+				if (!root_obj || TEST_FLAG(root_obj->object.flags, _object_invisible_bit))
+					continue;
+			}
+			odx = obj->object.bounding_sphere_center.x - eye[0];
+			ody = obj->object.bounding_sphere_center.y - eye[1];
+			odz = obj->object.bounding_sphere_center.z - eye[2];
+			if (!isfinite(odx + ody + odz) || odx * odx + ody * ody + odz * odz > WORLD_RT_EFFECTS_MAX_DIST_SQ * 1.5f)
+				continue;
+			odef = object_definition_get(obj->definition_index);
+			if (!odef || odef->object.widgets.count <= 0)
+				continue;
+			for (w_idx = 0; w_idx < odef->object.widgets.count && fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS; w_idx++)
+			{
+				struct object_definition_widget const *wref = TAG_BLOCK_GET_ELEMENT(
+					&odef->object.widgets, w_idx, struct object_definition_widget);
+				struct light_volume_definition const *lvdef;
+				struct light_volume_frame const *lvframe;
+				struct object_marker marker;
+				struct bitmap_group const *bg;
+				struct bitmap_group_sprite const *spr;
+				struct world_rt_source_map map;
+				void const *header;
+				long bmp_group_idx;
+				short bmp_idx;
+				real brightness;
+				int lv_count, emit_count, s;
+				uint32_t lv_flags;
+
+				if (wref->type.group_tag != 'mgs2' || wref->type.index == NONE)
+					continue;
+				lvdef = light_volume_definition_get(wref->type.index);
+				if (!lvdef || lvdef->count <= 0 || lvdef->frames.count <= 0)
+					continue;
+				brightness = lvdef->perpendicular_brightness_scale > lvdef->parallel_brightness_scale ?
+					lvdef->perpendicular_brightness_scale : lvdef->parallel_brightness_scale;
+				if (brightness > 1.0f)
+					brightness = 1.0f;
+				if (lvdef->brightness_scale_source >= 1 && lvdef->brightness_scale_source <= 4)
+				{
+					real ext = 1.0f;
+					if (object_get_function_value(obj_it.index, (short)(lvdef->brightness_scale_source - 1), &ext))
+						brightness *= ext;
+				}
+				if (!(brightness > 0.005f))
+					continue;
+				lvframe = TAG_BLOCK_GET_ELEMENT(&lvdef->frames, 0, struct light_volume_frame);
+				if (!(lvframe->color_hither.alpha > 0.0f || lvframe->color_yon.alpha > 0.0f) ||
+					!(lvframe->radius_hither > 0.0f || lvframe->radius_yon > 0.0f))
+					continue;
+				if (object_get_marker_by_name(obj_it.index, lvdef->attachment_marker, &marker, 1) <= 0)
+					continue;
+				bmp_group_idx = lvdef->map.index != NONE ? lvdef->map.index :
+					(global_rasterizer_data ? global_rasterizer_data->glow.index : NONE);
+				if (bmp_group_idx == NONE)
+					continue;
+				bg = bitmap_group_get(bmp_group_idx);
+				if (!bg || bg->bitmaps.count <= 0)
+					continue;
+				spr = NULL;
+				bmp_idx = 0;
+				if (bg->type == 3)
+				{
+					if (VALID_INDEX(lvdef->sequence_index, bg->sequences.count))
+					{
+						struct bitmap_group_sequence const *seq = TAG_BLOCK_GET_ELEMENT(
+							&bg->sequences, lvdef->sequence_index, struct bitmap_group_sequence);
+						if (seq->sprites.count > 0)
+						{
+							spr = TAG_BLOCK_GET_ELEMENT(&seq->sprites, 0, struct bitmap_group_sprite);
+							bmp_idx = spr->bitmap_index;
+						}
+					}
+				}
+				else if (VALID_INDEX(lvdef->sequence_index, bg->bitmaps.count))
+				{
+					bmp_idx = lvdef->sequence_index;
+				}
+				if (!VALID_INDEX(bmp_idx, bg->bitmaps.count))
+					continue;
+				map.bitmap = bmp_group_idx;
+				map.index = bmp_idx;
+				header = world_rt_source_texture(&map);
+				if (!header)
+					continue;
+				lv_count = (int)lvdef->count;
+				emit_count = lv_count > 32 ? 32 : lv_count;
+				lv_flags = (3u << XGPU_LT_EFFECT_BLEND_SHIFT) | XGPU_LT_EFFECT_CLAMP_U | XGPU_LT_EFFECT_CLAMP_V;
+				for (s = 0; s < emit_count && fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS; s++)
+				{
+					real frac = emit_count > 1 ? (real)s / (real)(emit_count - 1) : 0.0f;
+					real offset_frac = world_rt_fx_pow1(frac, lvframe->offset_exponent);
+					real rad_frac = world_rt_fx_pow1(offset_frac, lvframe->radius_exponent);
+					real col_frac = world_rt_fx_pow1(offset_frac, lvframe->color_exponent);
+					real bri_frac = world_rt_fx_pow1(offset_frac, lvframe->brightness_exponent);
+					real rad = (1.0f - rad_frac) * lvframe->radius_hither + lvframe->radius_yon * rad_frac;
+					real dist_along = offset_frac * lvframe->length + lvframe->offset_from_marker;
+					real alpha;
+					real_rgb_color rgb;
+					float pos[3], dx, dy, dz;
+					uint32_t col;
+
+					if (!(rad > 1.0e-4f) || rad > 25.0f)
+						continue;
+					pos[0] = marker.matrix.position.x + marker.matrix.forward.i * dist_along;
+					pos[1] = marker.matrix.position.y + marker.matrix.forward.j * dist_along;
+					pos[2] = marker.matrix.position.z + marker.matrix.forward.k * dist_along;
+					if (!isfinite(pos[0] + pos[1] + pos[2]))
+						continue;
+					dx = pos[0] - eye[0]; dy = pos[1] - eye[1]; dz = pos[2] - eye[2];
+					if (dx * dx + dy * dy + dz * dz > WORLD_RT_EFFECTS_MAX_DIST_SQ)
+						continue;
+					rgb_colors_interpolate(
+						&rgb,
+						(unsigned long)(lvdef->flags &
+							(FLAG(_light_volume_color_interpolate_in_hsv_bit) |
+							 FLAG(_light_volume_color_interpolate_along_farthest_hue_path_bit))),
+						&lvframe->color_hither.rgb,
+						&lvframe->color_yon.rgb,
+						col_frac);
+					alpha = ((1.0f - bri_frac) * lvframe->color_hither.alpha +
+						lvframe->color_yon.alpha * bri_frac) * brightness;
+					if (emit_count < lv_count)
+						alpha *= (real)lv_count / (real)emit_count;
+					if (alpha > 1.0f)
+						alpha = 1.0f;
+					if (!(alpha > 0.005f))
+						continue;
+					col = world_rt_fx_argb(alpha, rgb.red, rgb.green, rgb.blue);
+					world_rt_fx_sprite_quad(pos, NULL, left, up, eye, _build_sprite_normal,
+						rad, rad, 0.0f, 0, 0, spr, col, lv_flags, header);
 				}
 			}
 		}

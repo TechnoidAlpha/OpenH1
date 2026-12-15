@@ -1524,7 +1524,9 @@ void sky_planets_tags_loaded(void)
 		sky_fold_path(sky_tag_try_name(sky_ref->index), sky_path, sizeof(sky_path));
 		if (sky_tag->outdoor_ambient_radiosity_power <= 0.05f ||
 			strstr(sky_path, "space") != NULL ||
-			strstr(sky_path, "night") != NULL)
+			strstr(sky_path, "night") != NULL ||
+			strstr(sky_path, "dusk") != NULL ||
+			strstr(sky_path, "twilight") != NULL)
 		{
 			sky_is_space = 1;
 		}
@@ -1635,7 +1637,9 @@ void sky_planets_tags_loaded(void)
 				continue;
 
 			if (!is_space && (strstr(shader_path, "space") != NULL || strstr(shader_path, "night") != NULL ||
-				strstr(bitmap_path, "space") != NULL || strstr(bitmap_path, "night") != NULL))
+				strstr(shader_path, "dusk") != NULL || strstr(shader_path, "twilight") != NULL ||
+				strstr(bitmap_path, "space") != NULL || strstr(bitmap_path, "night") != NULL ||
+				strstr(bitmap_path, "dusk") != NULL || strstr(bitmap_path, "twilight") != NULL))
 			{
 				is_space = 1;
 			}

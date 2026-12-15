@@ -580,10 +580,16 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
     float band_min = clamp(ring_geom.y, 0.0, 0.90);
     float band_max = clamp(ring_geom.z, band_min + 0.08, 1.0);
     float band_span = max(band_max - band_min, 0.08);
-    // Use the bitmap's actual UV aspect (1.0 for square tiled ring textures like b30, up to 8.0
-    // for wide panoramic strips): on tiled ring meshes, 1.0 unit of u_along already maps ~1:1
-    // with v_band, so forcing an artificial 8x scale would blow fwidth() past Nyquist and skip detail.
-    float cyl_aspect = clamp(ring_stats.x, 1.0, 8.0);
+    // Retail Halo ring atlases (ring dusk / clear afternoon / night / doom) pack tapered vertical
+    // wedges side-by-side inside a square 512x512 bitmap (ring_stats.x ~ 1.0), so each wedge spans
+    // only ~0.35 in U while stretching along the entire sky arch in V. Boost effective cyl_aspect
+    // and topography/cloud frequencies for packed square atlases so continents, mountain ranges,
+    // and cloud decks resolve crisply at 4K instead of 5-7 giant blurry blobs, while preserving
+    // natural physical proportions on wide panoramic strips (ring_stats.x >= 3.5).
+    float atlas_pack = 1.0 - smoothstep(1.2, 3.2, ring_stats.x);
+    float cyl_aspect = clamp(max(ring_stats.x, is_vert ? 2.4 : 2.0), 1.5, 8.0);
+    float topo_scale = mix(10.5, 15.5, atlas_pack);
+    float cloud_scale = mix(8.0, 11.5, atlas_pack);
     float mean_lum = clamp(ring_stats.z, 0.06, 0.95);
     float seed = ring_stats.w;
 
@@ -630,15 +636,35 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
                          (1.0 - smoothstep(0.08, 0.22, sat));
     float metal_w = clamp(max(edge_rim * 0.75, is_dark_hull * (is_space ? 0.90 : 0.55)), 0.0, 1.0);
 
-    // Estimate daytime atmospheric sky veil (desaturated blue-white lift across the ring interior)
+    // Estimate daytime atmospheric sky veil (desaturated blue-white lift across the ring interior;
+    // disabled on space, night, and dusk/twilight rings so starlight contrast stays crisp)
     vec3 sky_veil = is_space ? vec3(0.0) : vec3(0.42, 0.54, 0.76) * clamp((1.0 - sat) * orig_lum * 0.65, 0.0, 0.35);
 
-    // Macro terrain/ocean/cloud probability guides from the smoothed bitmap
-    float bright_rel = smoothstep(max(mean_lum * 0.88, 0.36), max(mean_lum * 1.38, 0.68), orig_lum);
+    // Macro terrain/ocean/cloud probability guides from the smoothed bitmap.
+    // Dusk, night, and daytime rings all carry a strong atmospheric blue shift (B > G > R even over
+    // landmasses), so derive land vs ocean from tint-invariant relative luminance, local luminance
+    // contrast, and relative warmth (orig_smooth vs macro_rgb) alongside excess-blue suppression.
+    float local_lum = dot(orig_smooth.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float macro_lum = dot(macro_rgb, vec3(0.2126, 0.7152, 0.0722));
+    float local_cmax = max(orig_smooth.r, max(orig_smooth.g, orig_smooth.b));
+    float macro_cmax = max(macro_rgb.r, max(macro_rgb.g, macro_rgb.b));
+
+    float cloud_lo = max(mean_lum * 0.90, is_space ? 0.16 : 0.36);
+    float cloud_hi = max(mean_lum * 1.40, is_space ? 0.32 : 0.68);
+    float bright_rel = smoothstep(cloud_lo, cloud_hi, orig_lum);
     float macro_cloud = bright_rel * (1.0 - smoothstep(0.14, 0.42, sat)) * (1.0 - edge_rim * 0.85);
+
+    float lum_cue = clamp((orig_lum / max(mean_lum, 0.08) - 0.88) * 0.90, -0.32, 0.34);
+    float local_contrast = clamp((local_lum - macro_lum) / max(macro_lum, 0.08) * 1.65, -0.26, 0.26);
+    float blue_local = (orig_smooth.b - 0.5 * (orig_smooth.r + orig_smooth.g)) / max(local_cmax, 0.08);
+    float blue_macro = (macro_rgb.b - 0.5 * (macro_rgb.r + macro_rgb.g)) / max(macro_cmax, 0.08);
+    float rel_warm = clamp((blue_macro - blue_local) * 2.20, -0.24, 0.24);
     float green_warm = max((base_rgb.g - base_rgb.b), (base_rgb.r - base_rgb.b) * 0.9) / max(cmax, 0.10);
-    float blue_dom = (base_rgb.b - max(base_rgb.r, base_rgb.g * 0.92)) / max(cmax, 0.10);
-    float macro_land = clamp(0.50 + green_warm * 1.60 - blue_dom * 1.45, 0.05, 0.95);
+    float blue_excess = max((base_rgb.b - max(base_rgb.r, base_rgb.g * 0.96)) / max(cmax, 0.10) - 0.16, 0.0);
+    float macro_land = clamp(
+        0.44 + lum_cue + local_contrast + rel_warm +
+        max(green_warm - 0.04, 0.0) * 0.65 - blue_excess * 1.20,
+        0.10, 0.92);
 
     float vis_gate = smoothstep(0.015, 0.10, orig_lum) * smoothstep(0.04, 0.28, orig_smooth.a);
     float haze_atten = smoothstep(0.012, 0.10, edge_dist) * smoothstep(0.05, 0.30, orig_smooth.a);
@@ -648,9 +674,8 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
     if (metal_w < 0.999)
     {
         // Band-limited multi-scale domain-warped 3D cylinder topography (crisp 4K coastlines & ridges)
-        const float TOPO_SCALE = 7.5;
-        vec3 P_topo = P_cyl * TOPO_SCALE + seed_off;
-        float topo_fp = pixel_fp * TOPO_SCALE;
+        vec3 P_topo = P_cyl * topo_scale + seed_off;
+        float topo_fp = pixel_fp * topo_scale;
         vec3 warp = vec3(
             fbm3_aa(P_topo * 0.75, 4, topo_fp * 0.75),
             fbm3_aa(P_topo * 0.75 + vec3(5.3, 2.1, 7.9), 4, topo_fp * 0.75),
@@ -658,40 +683,47 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
         ) - 0.5;
         vec3 P_w = P_topo + warp * 1.05;
 
-        float cont_noise = fbm3_aa(P_w * 1.2, 6, topo_fp * 1.2);
-        float coast_fine = fbm3_aa(P_w * 4.2 + vec3(1.7, 4.3, 8.1), 5, topo_fp * 4.2);
+        float cont_noise = fbm3_aa(P_w * 1.25, 6, topo_fp * 1.25);
+        float coast_fine = fbm3_aa(P_w * 3.8 + vec3(1.7, 4.3, 8.1), 5, topo_fp * 3.8);
 
         // Synthesize crisp 4K fractal coastline threshold anchored to macro_land
-        float land_height = (macro_land - 0.5) * 0.78 + (cont_noise - 0.48) * 0.85 + (coast_fine - 0.5) * 0.34 * detail_fine;
-        float shore_aa = clamp(pixel_fp * 1.4, 0.004, 0.05);
+        float land_height = (macro_land - 0.5) * 0.76 + (cont_noise - 0.48) * 0.86 + (coast_fine - 0.5) * 0.36 * detail_fine;
+        float shore_aa = clamp(pixel_fp * topo_scale * 0.16, 0.003, 0.045);
         float land_mask = smoothstep(-shore_aa, shore_aa, land_height);
+        vec3 map_tint = clamp(base_rgb / max(orig_lum, 0.08), vec3(0.68), vec3(1.38));
 
         // 1. Crisp 4K continents, ridged mountain spines, directional sunlight relief & alpine snowcaps
         // Skip 20 octaves of land FBM/ridged slope entirely on pure ocean pixels.
         vec3 land_synth = vec3(0.0);
         if (land_mask > 1.0e-4)
         {
-            float micro_tex = fbm3_aa(P_w * 14.0 + vec3(3.1, 7.4, 2.2), 4, topo_fp * 14.0);
-            vec3 P_ridge = P_w * 1.85 + vec3(2.7, 4.1, 1.3);
-            float ridge_fp = topo_fp * 1.85;
+            float micro_tex = fbm3_aa(P_w * 9.5 + vec3(3.1, 7.4, 2.2), 4, topo_fp * 9.5);
+            vec3 P_ridge = P_w * 2.15 + vec3(2.7, 4.1, 1.3);
+            float ridge_fp = topo_fp * 2.15;
             float elev = ridged_fbm3_aa(P_ridge, 6, ridge_fp);
-            float slope_eps = max(ridge_fp * 1.2, 0.012);
-            float slope_u = ridged_fbm3_aa(P_ridge + T_u * slope_eps, 5, ridge_fp) - elev;
-            float slope_v = ridged_fbm3_aa(P_ridge + T_v * slope_eps, 5, ridge_fp) - elev;
-            float mtn_light = clamp(1.0 + (slope_u * 2.8 + slope_v * 1.8) * detail_mid, 0.52, 1.54);
+            float micro_ridge = ridged_fbm3_aa(P_w * 6.4 + vec3(5.9, 1.7, 8.3), 4, topo_fp * 6.4);
+            float slope_eps = max(ridge_fp * 1.15, 0.010);
+            float grad_u = (ridged_fbm3_aa(P_ridge + T_u * slope_eps, 5, ridge_fp) - elev) / slope_eps;
+            float grad_v = (ridged_fbm3_aa(P_ridge + T_v * slope_eps, 5, ridge_fp) - elev) / slope_eps;
+            float mtn_light = clamp(1.0 + (grad_u * 0.24 + grad_v * 0.16) * detail_mid, 0.48, 1.62);
 
             // Rich natural Halo ring biome palette (coastal forest -> highlands -> rocky ridges -> snowcaps)
             vec3 forest_col = vec3(0.16, 0.30, 0.19) * mix(0.80, 1.22, micro_tex);
             vec3 plains_col = vec3(0.35, 0.37, 0.24) * mix(0.85, 1.16, micro_tex);
             vec3 rock_col   = vec3(0.37, 0.35, 0.33) * mix(0.78, 1.25, micro_tex);
             vec3 biome_base = mix(forest_col, plains_col, smoothstep(0.28, 0.68, cont_noise));
-            biome_base = mix(biome_base, rock_col, smoothstep(0.42, 0.72, elev));
-            // Harmonize biome hue with Halo's map palette while keeping sharp procedural detail
-            land_synth = mix(biome_base * max(orig_lum * 2.0, 0.32), base_rgb * mix(0.62, 1.40, elev), 0.36);
-            land_synth *= mtn_light * mix(1.0, mix(0.85, 1.18, micro_tex), detail_micro);
-            float snow_cap = smoothstep(0.54, 0.80, elev) * smoothstep(0.03, 0.16, land_height) * detail_fine;
-            vec3 snow_col = mix(vec3(0.88, 0.93, 1.0), base_rgb * 1.35 + vec3(0.22), 0.28) * max(orig_lum * 1.50, 0.52);
-            land_synth = mix(land_synth, max(land_synth, snow_col), snow_cap * (is_space ? 0.72 : 0.60));
+            biome_base = mix(biome_base, rock_col, smoothstep(0.40, 0.70, elev));
+            // Harmonize biome hue with Halo's map palette (cool twilight/starlit on dusk/night, natural on day)
+            biome_base *= mix(vec3(1.0), map_tint, is_space ? 0.65 : 0.35);
+            float land_lum_scale = max(orig_lum * 2.0, is_space ? 0.14 : 0.30);
+            land_synth = mix(biome_base * land_lum_scale, base_rgb * mix(0.58, 1.42, elev), is_space ? 0.32 : 0.36);
+            float crag_mod = mix(1.0, mix(0.86, 1.18, micro_ridge), detail_fine * 0.75);
+            land_synth *= mtn_light * crag_mod * mix(1.0, mix(0.84, 1.18, micro_tex), detail_micro);
+            float snow_cap = smoothstep(0.52, 0.78, elev) * smoothstep(0.02, 0.14, land_height) * detail_fine;
+            vec3 snow_tint = is_space ? vec3(0.80, 0.87, 0.98) : vec3(0.88, 0.93, 1.0);
+            vec3 snow_col = mix(snow_tint, base_rgb * 1.35 + vec3(is_space ? 0.12 : 0.22), 0.28) *
+                            max(orig_lum * 1.48, is_space ? 0.18 : 0.48);
+            land_synth = mix(land_synth, max(land_synth, snow_col), snow_cap * (is_space ? 0.74 : 0.62));
         }
 
         // 2. Crisp 4K oceans with turquoise coastal shelves, deep bathymetry & micro-wave glint
@@ -700,46 +732,51 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
         if (land_mask < 0.999)
         {
             float shelf = smoothstep(-0.20, 0.0, land_height);
-            float bath = fbm3_aa(P_cyl * 8.0 + seed_off + vec3(4.1, 9.2, 1.7), 5, pixel_fp * 8.0);
-            float swell = fbm3_aa(P_cyl * 28.0 + seed_off + vec3(8.3, 2.7, 5.1), 4, pixel_fp * 28.0);
-            vec3 deep_sea = vec3(0.06, 0.15, 0.30) * max(orig_lum * 2.1, 0.32);
-            vec3 shallow_sea = vec3(0.13, 0.38, 0.46) * max(orig_lum * 2.1, 0.38);
+            float bath_sc = topo_scale * 1.1;
+            float swell_sc = topo_scale * 3.2;
+            float bath = fbm3_aa(P_cyl * bath_sc + seed_off + vec3(4.1, 9.2, 1.7), 5, pixel_fp * bath_sc);
+            float swell = fbm3_aa(P_cyl * swell_sc + seed_off + vec3(8.3, 2.7, 5.1), 4, pixel_fp * swell_sc);
+            vec3 deep_tint = is_space ? vec3(0.04, 0.10, 0.24) : vec3(0.06, 0.15, 0.30);
+            vec3 shallow_tint = is_space ? vec3(0.10, 0.26, 0.38) : vec3(0.13, 0.38, 0.46);
+            vec3 deep_sea = deep_tint * max(orig_lum * 2.1, is_space ? 0.12 : 0.30);
+            vec3 shallow_sea = shallow_tint * max(orig_lum * 2.1, is_space ? 0.16 : 0.36);
             ocean_synth = mix(deep_sea, shallow_sea, shelf * 0.75 + bath * 0.25);
-            ocean_synth = mix(ocean_synth, base_rgb * mix(0.72, 1.20, bath), 0.34);
+            ocean_synth = mix(ocean_synth, base_rgb * mix(0.68, 1.18, bath), is_space ? 0.28 : 0.34);
             ocean_synth *= mix(0.90, 1.10, swell);
             if (detail_micro > 1.0e-3)
             {
-                float glint_n = vnoise3(P_cyl * 64.0 + seed_off + vec3(1.9, 6.3, 4.4));
+                float glint_n = vnoise3(P_cyl * (topo_scale * 6.5) + seed_off + vec3(1.9, 6.3, 4.4));
                 float glint = pow(max(clamp(glint_n, 0.0, 1.0), 1.0e-5), 7.0) * smoothstep(0.42, 0.82, swell) * detail_micro;
-                ocean_synth += vec3(0.85, 0.93, 1.0) * glint * max(orig_lum * 1.3, 0.25) * 0.24;
+                ocean_synth += vec3(0.85, 0.93, 1.0) * glint * max(orig_lum * 1.3, is_space ? 0.14 : 0.25) * 0.24;
             }
         }
 
         surface_col = mix(ocean_synth, land_synth, land_mask);
 
         // 3. Crisp multi-octave wispy cloud decks + subtle cast cloud shadow on the ring terrain
-        const float CLOUD_SCALE = 5.5;
-        vec3 P_cloud = vec3(P_cyl.x * CLOUD_SCALE, P_cyl.y * CLOUD_SCALE, P_cyl.z * (CLOUD_SCALE * 1.5)) +
+        vec3 P_cloud = vec3(P_cyl.x * cloud_scale, P_cyl.y * cloud_scale, P_cyl.z * (cloud_scale * 1.35)) +
                        seed_off * 1.3 + vec3(2.9, 6.1, 1.4);
-        float cloud_fp = pixel_fp * CLOUD_SCALE;
+        float cloud_fp = pixel_fp * cloud_scale;
         vec3 cw = vec3(
             fbm3_aa(P_cloud * 0.78, 4, cloud_fp * 0.78),
             fbm3_aa(P_cloud * 0.78 + vec3(4.7, 1.3, 8.1), 4, cloud_fp * 0.78),
             fbm3_aa(P_cloud * 0.78 + vec3(9.2, 5.5, 2.6), 4, cloud_fp * 0.78)
         ) - 0.5;
         float cloud_n = fbm3_aa(P_cloud + cw * 1.25, 6, cloud_fp);
-        float cloud_wisp = fbm3_aa(P_cloud * 3.6 + cw * 0.65 + vec3(3.3, 7.1, 5.2), 5, cloud_fp * 3.6);
-        float cloud_field = mix(cloud_n, cloud_wisp, 0.45 * detail_fine) + (macro_cloud - 0.36) * 0.68;
-        float cloud_cov = smoothstep(0.44, 0.74, cloud_field) * (1.0 - edge_rim * 0.85);
+        float cloud_wisp = fbm3_aa(P_cloud * 3.4 + cw * 0.65 + vec3(3.3, 7.1, 5.2), 5, cloud_fp * 3.4);
+        float cloud_field = mix(cloud_n, cloud_wisp, 0.48 * detail_fine) + (macro_cloud - 0.36) * 0.68;
+        float cloud_cov = smoothstep(0.45, 0.74, cloud_field) * (1.0 - edge_rim * 0.85);
         // Subtle terrain darkening just offset from cloud decks (cloud cast shadow)
-        float shadow_n = fbm3_aa(P_cloud + T_u * 0.08 + T_v * 0.05 + cw * 1.15, 4, cloud_fp) + (macro_cloud - 0.36) * 0.68;
-        float cloud_shadow = smoothstep(0.46, 0.76, shadow_n) * (1.0 - cloud_cov) * 0.30 * detail_fine;
+        float shadow_n = fbm3_aa(P_cloud + T_u * 0.14 + T_v * 0.09 + cw * 1.15, 4, cloud_fp) + (macro_cloud - 0.36) * 0.68;
+        float cloud_shadow = smoothstep(0.46, 0.76, shadow_n) * (1.0 - cloud_cov) * 0.32 * detail_fine;
         surface_col *= (1.0 - cloud_shadow);
 
-        float cloud_lit = clamp(0.84 + 0.32 * smoothstep(0.48, 0.84, cloud_wisp), 0.75, 1.20);
-        vec3 cloud_col = mix(vec3(0.88, 0.92, 0.98), vec3(0.98, 0.99, 1.0), smoothstep(0.54, 0.85, cloud_field)) *
-                         max(orig_lum * 1.45, 0.52) * cloud_lit;
-        surface_col = mix(surface_col, max(surface_col, cloud_col), cloud_cov * (is_space ? 0.88 : 0.84));
+        float cloud_lit = clamp(0.84 + 0.34 * smoothstep(0.48, 0.84, cloud_wisp), 0.75, 1.22);
+        vec3 cloud_hi_tint = is_space ? vec3(0.84, 0.90, 0.99) : vec3(0.98, 0.99, 1.0);
+        vec3 cloud_lo_tint = is_space ? vec3(0.68, 0.76, 0.90) : vec3(0.88, 0.92, 0.98);
+        vec3 cloud_col = mix(cloud_lo_tint, cloud_hi_tint, smoothstep(0.54, 0.85, cloud_field)) *
+                         max(orig_lum * 1.45, is_space ? 0.18 : 0.48) * cloud_lit;
+        surface_col = mix(surface_col, max(surface_col, cloud_col), cloud_cov * (is_space ? 0.82 : 0.84));
 
         // Re-apply subtle daytime atmospheric sky veil so ring sits naturally behind sky haze
         surface_col = mix(surface_col, max(surface_col, sky_veil + surface_col * 0.75), is_space ? 0.0 : 0.25);
@@ -752,17 +789,18 @@ vec3 eval_halo_ring(vec2 uv0, vec3 ring_geom, vec4 ring_stats, bool is_space,
         float brushed = fbm3_aa(vec3(P_cyl.x * 36.0, P_cyl.y * 36.0, P_cyl.z * 56.0) + seed_off + vec3(6.7, 2.3, 9.1), 4, pixel_fp * 40.0);
         float bay_rib = 0.5 + 0.5 * sin(u_along * TWO_PI * cyl_aspect * 18.0);
         float alloy_mod = mix(0.80, 1.24, brushed) * mix(0.90, 1.10, smoothstep(0.3, 0.7, bay_rib) * detail_fine);
-        vec3 alloy_col = mix(vec3(0.14, 0.16, 0.20), vec3(0.34, 0.38, 0.44), brushed) * max(orig_lum * 2.2, 0.28);
+        vec3 alloy_col = mix(vec3(0.14, 0.16, 0.20), vec3(0.34, 0.38, 0.44), brushed) *
+                         max(orig_lum * 2.2, is_space ? 0.12 : 0.28);
         metal_col = mix(base_rgb * alloy_mod, alloy_col * alloy_mod, 0.60);
         float rim_bevel = edge_rim * smoothstep(0.008, 0.024, edge_dist) * (1.0 - smoothstep(0.024, 0.048, edge_dist));
-        metal_col += vec3(0.76, 0.84, 0.96) * rim_bevel * max(orig_lum * 1.15, 0.22) * 0.48 * detail_fine;
+        metal_col += vec3(0.76, 0.84, 0.96) * rim_bevel * max(orig_lum * 1.15, is_space ? 0.14 : 0.22) * 0.48 * detail_fine;
     }
 
     vec3 synthesized = mix(surface_col, metal_col, metal_w);
     // Preserve macro luminance envelope of Halo's sky lighting (e.g. night/terminator fade along the arch)
     float synth_lum = max(dot(synthesized, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
-    float target_lum = mix(synth_lum, orig_lum, 0.44);
-    synthesized *= clamp(target_lum / synth_lum, 0.60, 1.58);
+    float target_lum = mix(synth_lum, orig_lum, is_space ? 0.36 : 0.44);
+    synthesized *= clamp(target_lum / synth_lum, 0.55, 1.65);
 
     vec3 col = mix(orig_smooth.rgb, synthesized, synth_w);
     out_alpha = clamp(orig_smooth.a, 0.0, 1.0);
@@ -830,19 +868,35 @@ void main()
     if (base_kind == 5u)
     {
         vec4 orig_smooth = sample_cubic(stage0, uv0);
-        // Smooth 9-tap 2-ring Gaussian macro biome guide melts away 2001 DXT1 block edges before 4K synthesis
+        // Smooth 9-tap alpha-weighted 2-ring Gaussian macro biome guide melts away 2001 DXT
+        // block edges before 4K synthesis without bleeding black transparent wedge borders
         vec2 inv_sz = 1.0 / max(vec2(textureSize(stage0, 0)), vec2(1.0));
         vec2 r1 = 2.5 * inv_sz;
         vec2 r2 = 5.5 * inv_sz;
-        vec3 macro_rgb = (orig_smooth.rgb * 2.0 +
-            texture(stage0, uv0 + vec2( r1.x,  r1.y)).rgb +
-            texture(stage0, uv0 + vec2(-r1.x,  r1.y)).rgb +
-            texture(stage0, uv0 + vec2( r1.x, -r1.y)).rgb +
-            texture(stage0, uv0 + vec2(-r1.x, -r1.y)).rgb +
-            texture(stage0, uv0 + vec2( r2.x,  0.0 )).rgb +
-            texture(stage0, uv0 + vec2(-r2.x,  0.0 )).rgb +
-            texture(stage0, uv0 + vec2( 0.0 ,  r2.y)).rgb +
-            texture(stage0, uv0 + vec2( 0.0 , -r2.y)).rgb) * (1.0 / 10.0);
+        vec4 s1 = texture(stage0, uv0 + vec2( r1.x,  r1.y));
+        vec4 s2 = texture(stage0, uv0 + vec2(-r1.x,  r1.y));
+        vec4 s3 = texture(stage0, uv0 + vec2( r1.x, -r1.y));
+        vec4 s4 = texture(stage0, uv0 + vec2(-r1.x, -r1.y));
+        vec4 s5 = texture(stage0, uv0 + vec2( r2.x,  0.0 ));
+        vec4 s6 = texture(stage0, uv0 + vec2(-r2.x,  0.0 ));
+        vec4 s7 = texture(stage0, uv0 + vec2( 0.0 ,  r2.y));
+        vec4 s8 = texture(stage0, uv0 + vec2( 0.0 , -r2.y));
+        // Weight each tap by kernel weight and opacity (soft gate near 0 prevents bilinear fringe
+        // texels straddling alpha=0 wedge gaps from dragging dark halos into the ring edge)
+        float w0 = 2.0 * max(orig_smooth.a, 0.0);
+        float w1 = smoothstep(0.05, 0.50, s1.a) * s1.a;
+        float w2 = smoothstep(0.05, 0.50, s2.a) * s2.a;
+        float w3 = smoothstep(0.05, 0.50, s3.a) * s3.a;
+        float w4 = smoothstep(0.05, 0.50, s4.a) * s4.a;
+        float w5 = smoothstep(0.05, 0.50, s5.a) * s5.a * 0.75;
+        float w6 = smoothstep(0.05, 0.50, s6.a) * s6.a * 0.75;
+        float w7 = smoothstep(0.05, 0.50, s7.a) * s7.a * 0.75;
+        float w8 = smoothstep(0.05, 0.50, s8.a) * s8.a * 0.75;
+        float w_sum = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8;
+        vec3 macro_rgb = (w_sum > 1.0e-4) ?
+            (orig_smooth.rgb * w0 + s1.rgb * w1 + s2.rgb * w2 + s3.rgb * w3 + s4.rgb * w4 +
+             s5.rgb * w5 + s6.rgb * w6 + s7.rgb * w7 + s8.rgb * w8) / w_sum :
+            orig_smooth.rgb;
         col = eval_halo_ring(uv0, draw.material.yzw, draw.material_view, is_space, orig_smooth, macro_rgb, alpha);
     }
     else

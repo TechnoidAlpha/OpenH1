@@ -613,6 +613,94 @@ vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
     return lt2_light_unshadowed(light, more, y, p, face, shaded);
 }
 
+#define LT2_LAMP_BVH_MAGIC      0x4C425648u
+#define LT2_LAMP_BVH_HEADER     16u
+#define LT2_LAMP_BVH_NODE_WORDS 8u
+
+float lt2_reflect_bvh_importance(uint grid_buf, uint node_idx, vec3 p, vec3 n, bool has_normal, out uint meta)
+{
+    uint base = LT2_LAMP_BVH_HEADER + node_idx * LT2_LAMP_BVH_NODE_WORDS;
+    vec4 cr = uintBitsToFloat(uvec4(
+        lt2_buffers[grid_buf].words[base + 0u],
+        lt2_buffers[grid_buf].words[base + 1u],
+        lt2_buffers[grid_buf].words[base + 2u],
+        lt2_buffers[grid_buf].words[base + 3u]));
+    float flux = uintBitsToFloat(lt2_buffers[grid_buf].words[base + 4u]);
+    meta = lt2_buffers[grid_buf].words[base + 7u];
+    if (!(flux > 0.0))
+        return 0.0;
+    vec3 v = cr.xyz - p;
+    float d2 = dot(v, v);
+    float inv_d = inversesqrt(max(d2, 1.0e-12));
+    float d = d2 * inv_d;
+    float r = cr.w;
+    float d_min = max(d - r, 0.0);
+    float inv_d2 = 1.0 / max(d_min * d_min, 0.25);
+    float sin_u = min(r * inv_d, 1.0);
+    vec3 dir = v * inv_d;
+    float geo_n = has_normal ? clamp(dot(n, dir) + sin_u, 0.04, 1.0) : 1.0;
+    float emit_att = 1.0;
+    if ((meta & 0x40000000u) == 0u)
+    {
+        vec2 st = unpackSnorm2x16(lt2_buffers[grid_buf].words[base + 6u]);
+        if (st.y > -0.99)
+        {
+            vec3 axis = lt2_unfold(unpackSnorm2x16(lt2_buffers[grid_buf].words[base + 5u]));
+            float cos_max = clamp(dot(axis, -dir) + sin_u + st.x, -1.0, 1.0);
+            emit_att = cos_max <= st.y ? ((d <= r + 0.5) ? 0.01 : 0.0) : max(cos_max, 0.05);
+        }
+    }
+    return flux * inv_d2 * geo_n * emit_att;
+}
+
+uint lt2_reflect_bvh_draw(uint grid_buf, vec3 p, vec3 n, bool has_normal, float u, out float pdf)
+{
+    uint node = lt2_buffers[grid_buf].words[3u];
+    uint meta = lt2_buffers[grid_buf].words[LT2_LAMP_BVH_HEADER + node * LT2_LAMP_BVH_NODE_WORDS + 7u];
+    pdf = 1.0;
+    for (int depth = 0; depth < 40; ++depth)
+    {
+        if ((meta & 0x80000000u) != 0u)
+            return meta & 0x3FFFFFFFu;
+        uint left = meta & 0x7FFFu;
+        uint right = (meta >> 15u) & 0x7FFFu;
+        uint meta_l, meta_r;
+        float il = lt2_reflect_bvh_importance(grid_buf, left, p, n, has_normal, meta_l);
+        float ir = lt2_reflect_bvh_importance(grid_buf, right, p, n, has_normal, meta_r);
+        float tot = il + ir;
+        if (!(tot > 0.0))
+        {
+            il = uintBitsToFloat(lt2_buffers[grid_buf].words[LT2_LAMP_BVH_HEADER + left * LT2_LAMP_BVH_NODE_WORDS + 4u]);
+            ir = uintBitsToFloat(lt2_buffers[grid_buf].words[LT2_LAMP_BVH_HEADER + right * LT2_LAMP_BVH_NODE_WORDS + 4u]);
+            tot = il + ir;
+            if (!(tot > 0.0))
+            {
+                il = 0.5;
+                ir = 0.5;
+                tot = 1.0;
+            }
+        }
+        float pl = il / tot;
+        if (u < pl)
+        {
+            u = clamp(u / max(pl, 1.0e-30), 0.0, 0.99999994);
+            pdf *= pl;
+            node = left;
+            meta = meta_l;
+        }
+        else
+        {
+            float pr = 1.0 - pl;
+            u = clamp((u - pl) / max(pr, 1.0e-30), 0.0, 0.99999994);
+            pdf *= pr;
+            node = right;
+            meta = meta_r;
+        }
+    }
+    pdf = 0.0;
+    return 0xFFFFFFFFu;
+}
+
 vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool is_bsp, float wide,
     uint shadow_mask, out vec3 indirect_fill)
 {
@@ -626,6 +714,97 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
     uint count = lt2_buffers[LAMPS_BUF].words[0u];
     if (count == 0u || count > 65535u)
         return vec3(0.0);
+
+    // Live Conty-Kulla Light BVH path: deterministic 6-sample stratified descent so both
+    // skinned characters/vehicles and SHaRC-missed BSP hits get smooth, noise-free static
+    // lamp lighting without relying on the removed 3D grid or unbuilt per-triangle near lists.
+    if (lt2_buffers[GRID_BUF].words[0u] == LT2_LAMP_BVH_MAGIC &&
+        lt2_buffers[GRID_BUF].words[1u] == count &&
+        lt2_buffers[GRID_BUF].words[2u] > 0u)
+    {
+        vec3 origin = p + face * lt2_ray_lift(wide);
+        vec3 top0_e = vec3(0.0), top0_y = vec3(0.0);
+        vec3 top1_e = vec3(0.0), top1_y = vec3(0.0);
+        float top0_lum = 0.0, top1_lum = 0.0;
+        vec3 rest_e = vec3(0.0);
+        uint seen_k[6];
+        uint seen_n = 0u;
+        const int BVH_SAMPLES = 6;
+        for (int s = 0; s < BVH_SAMPLES; ++s)
+        {
+            float u = (float(s) + 0.5) / float(BVH_SAMPLES);
+            float pdf = 0.0;
+            uint k = lt2_reflect_bvh_draw(GRID_BUF, p, face, true, u, pdf);
+            if (k >= count || !(pdf > 0.0))
+                continue;
+            bool dup = false;
+            for (uint j = 0u; j < seen_n; ++j)
+            {
+                if (seen_k[j] == k)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup)
+                continue;
+            seen_k[seen_n++] = k;
+            vec3 y;
+            vec3 lamp_e = lt2_pt_reflect_lamp_e(k, p, face, shaded, y);
+            float raw_lum = lt2_luminance(lamp_e);
+            if (!(raw_lum > 1.0e-4))
+                continue;
+            // Dominant lamps (K * pdf >= 1) contribute exact 1.0x once; clustered small lamps
+            // scale smoothly up to 2.2x to preserve room brightness without low-pdf fireflies.
+            float weight = clamp(1.0 / max(float(BVH_SAMPLES) * pdf, 1.0e-3), 1.0, 2.2);
+            lamp_e *= weight;
+            float lum = raw_lum * weight;
+            indirect_fill += lamp_e;
+            if (lum > top0_lum)
+            {
+                if (top1_lum > 0.0)
+                    rest_e += top1_e;
+                top1_e = top0_e;
+                top1_y = top0_y;
+                top1_lum = top0_lum;
+                top0_e = lamp_e;
+                top0_y = y;
+                top0_lum = lum;
+            }
+            else if (lum > top1_lum)
+            {
+                if (top1_lum > 0.0)
+                    rest_e += top1_e;
+                top1_e = lamp_e;
+                top1_y = y;
+                top1_lum = lum;
+            }
+            else
+            {
+                rest_e += lamp_e;
+            }
+        }
+        vec3 e = rest_e * 0.72;
+#if defined(LT2_REFLECT_WATER_FAST) || (defined(LT2_REFLECT_GLASS_FAST) && defined(LT2_REFLECT_BSP_ONLY))
+        e += top0_e + top1_e * 0.72;
+#else
+        if (top0_lum > 0.0)
+        {
+            vec3 to = top0_y - origin;
+            float d = length(to);
+            if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
+                e += top0_e;
+        }
+        if (top1_lum > 0.0)
+        {
+            vec3 to = top1_y - origin;
+            float d = length(to);
+            if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
+                e += top1_e;
+        }
+#endif
+        return e;
+    }
     bool from_grid = false;
     bool is_vose = false;
     uint near_at = 0u, near_len = 0u;
@@ -781,7 +960,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
             break;
     }
     vec3 e = rest_e;
-#if defined(LT2_REFLECT_WATER_FAST) || defined(LT2_REFLECT_GLASS_FAST)
+#if defined(LT2_REFLECT_WATER_FAST) || (defined(LT2_REFLECT_GLASS_FAST) && defined(LT2_REFLECT_BSP_ONLY))
     e += top0_e + top1_e * 0.72;
 #else
     if (top0_lum > 0.0)
@@ -1199,14 +1378,16 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         }
 #endif
 #ifdef LT2_REFLECT_GLASS_FAST
-        // Wave 36: O(1) SHaRC-first BSP glass reflection shading with ZERO rayQueryEXT inside
-        // lt2_reflect_shade_committed (keeps full-res crisp anisotropic textures + bump + emission
-        // from material_environment() while eliminating 4 heavy secondary rayQueryEXT call sites).
+        // Wave 36+: O(1) SHaRC-first BSP glass reflection shading (preferring warm converged voxels
+        // >= 4 samples at primary or coarse LOD before falling back to 2-sample SHaRC or live Light BVH
+        // static lamps, preventing 1-sample white sparkles and black LOD-shell/skinned-character dropouts).
         if (sharc_gi_ok)
         {
             vec3 cached_rad;
-            if (sharc_query_min(p, n, pass.camera[0].xyz, 1u, cached_rad) ||
-                sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 1u, cached_rad))
+            if (sharc_query_min(p, n, pass.camera[0].xyz, 4u, cached_rad) ||
+                sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 4u, cached_rad) ||
+                sharc_query_min(p, n, pass.camera[0].xyz, 2u, cached_rad) ||
+                sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 2u, cached_rad))
             {
                 vec3 safe_albedo = max(albedo, vec3(0.18));
                 gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(6.0));
@@ -1218,7 +1399,18 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         if (!had_gi)
         {
             lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
-            gi_e = min(lamp_fill * 0.14, vec3(0.32)) + (suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0));
+            vec3 bounce = min(lamp_fill * 0.16, vec3(0.36));
+#ifndef LT2_REFLECT_BSP_ONLY
+            // Skinned characters & dynamic objects: also probe coarse SHaRC room bounce so shadow
+            // sides pick up surrounding indoor hall lighting instead of dropping dark.
+            vec3 room_rad;
+            if (sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 2u, room_rad) ||
+                sharc_query_lod_min(p, n, pass.camera[0].xyz, 2, 2u, room_rad))
+                bounce = max(bounce, min(max(room_rad, vec3(0.0)) * 0.85, vec3(0.75)));
+            gi_e = bounce + (suns ? lt2_sky_irradiance(shaded) * 0.45 : vec3(0.0));
+#else
+            gi_e = bounce + (suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0));
+#endif
             had_gi = true;
         }
 #elif defined(LT2_REFLECT_WATER_FAST)
@@ -1307,13 +1499,16 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         e += had_gi ? (lamp_e + gi_e) : (lamp_e * 1.15 + min(lamp_fill * 0.08, vec3(0.28)) + gi_e);
         lt2_reflect_kind = had_gi ? vec3(0.0, 1.0, 0.25) : vec3(0.5, 0.5, 0.0);
     }
-#ifndef LT2_REFLECT_GLASS_FAST
+#if !defined(LT2_REFLECT_GLASS_FAST) || !defined(LT2_REFLECT_BSP_ONLY)
     if (suns && !baked)
         e += lt2_suns_at(p, n, shaded, wide, shadow_mask);
     // SHaRC total radiance already includes changing lights; skip redundant changing-light
     // shadow rays (and avoid double-counting) when sharc_total resolved the hit.
     if ((flags & LT2_REFLECT_LIGHTS) != 0u && !sharc_total)
         e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u, shadow_mask);
+#else
+    if ((flags & LT2_REFLECT_LIGHTS) != 0u && !sharc_total)
+        e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, false, shadow_mask);
 #endif
     lt2_reflect_seen[0] = c.t < 32.0 ? vec3(c.t / 32.0) : vec3(1.0, 0.0, 0.0);
     lt2_reflect_seen[1] = e;

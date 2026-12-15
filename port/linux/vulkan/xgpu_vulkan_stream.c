@@ -4446,9 +4446,9 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			}
 			if (!sky_planet_baked && slot >= 0)
 			{
-				uint32_t bw = base_kind == 5u ? 2048u : 1024u;
-				uint32_t bh = 1024u;
-				uint32_t mips = base_kind == 5u ? 12u : 11u;
+				uint32_t bw = base_kind == 5u ? (params[0] > 0.5f ? 1024u : 4096u) : 1024u;
+				uint32_t bh = base_kind == 5u ? (params[0] > 0.5f ? 4096u : 1024u) : 1024u;
+				uint32_t mips = base_kind == 5u ? 13u : 11u;
 				struct xgpu_vulkan_image_description idesc;
 				struct xgpu_vulkan_image *baked_img;
 
@@ -6333,6 +6333,8 @@ static void glass_trace(const struct draw_input *input)
 					int32_t one[1][4];
 
 					memcpy(one[0], rectangle, sizeof(one[0]));
+					if (xgpu_vulkan_dlss_rr_linear_pending())
+						xgpu_vulkan_dlss_rr_flush_linear(color);
 					if (!can_in_place)
 						xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 					light = xgpu_vulkan_lt2_reflect_glass_own_rects(glass.layer, (const int32_t (*)[4])one, 1u,
@@ -6596,7 +6598,8 @@ static void glass_batch_apply(const struct glass_batch_entry *entry, const struc
 		stream.uniforms_dirty = 1;
 		stream.effect_valid = 0;
 	}
-	if (!prev || memcmp(stream.stages, entry->stages, sizeof(stream.stages)) != 0 ||
+	if (!prev || stream.textures_serial != entry->textures_serial ||
+		memcmp(stream.stages, entry->stages, sizeof(stream.stages)) != 0 ||
 		memcmp(stream.border, entry->border, sizeof(stream.border)) != 0)
 	{
 		memcpy(stream.stages, entry->stages, sizeof(stream.stages));
@@ -7124,12 +7127,20 @@ static int glass_batch_interleave(const struct draw_input *input)
 	depth = target_get(stream.depth);
 	if (!color || !depth || color != glass_batch.color_image || depth->image != glass_batch.depth_image)
 		return 0;
-	/* Tint pass (DST_COLOR / ZERO) darkens the background before reflection: draw immediately
-	onto the already-bound color target without flushing glass_batch. */
+	/* Tint pass (DST_COLOR / ZERO or Halo's shader_transparent_glass ZERO / SRC_COLOR)
+	darkens the background before reflection: draw immediately onto the already-bound
+	color target without flushing glass_batch so Phase 3 never multiplies away Phase 2 reflections. */
 	if (key->blend_operation == XGPU_BLEND_ADD &&
-		key->blend_source == XGPU_BLEND_DESTINATION_COLOR &&
-		key->blend_destination == XGPU_BLEND_ZERO)
+		((key->blend_source == XGPU_BLEND_DESTINATION_COLOR && key->blend_destination == XGPU_BLEND_ZERO) ||
+		(key->blend_source == XGPU_BLEND_ZERO && key->blend_destination == XGPU_BLEND_SOURCE_COLOR)))
 		return 2;
+	/* Only queue safe post-reflection alpha/additive passes (e.g. glass diffuse SRC_ALPHA /
+	INV_SRC_ALPHA, premultiplied, or additive) into Phase 3; flush on any other darkening,
+	multiplicative, or subtractive blend so it cannot wipe out Phase 2 reflections. */
+	if (key->blend_operation != XGPU_BLEND_ADD ||
+		(key->blend_destination != XGPU_BLEND_ONE_MINUS_SOURCE_ALPHA &&
+		key->blend_destination != XGPU_BLEND_ONE))
+		return 0;
 	if (glass_batch.count >= GLASS_BATCH_MAX)
 		return 0;
 	textures_bind();

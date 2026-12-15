@@ -186,7 +186,7 @@ uvec2 pt_eval_quad_anchor(ivec2 hp, ivec2 half_sz, uvec4 as, ivec2 qoff, bool ha
     float raw_spec_thit_sum = 0.0;
     float raw_spec_thit_n = 0.0;
     bool need_raw_results = ray_count > 0u &&
-        (!gi_el || (a_spec && (!sp_el || (!q_fp && a_rough < 0.11))));
+        (!gi_el || (a_spec && (!sp_el || (!q_fp && a_rough < 0.28))));
     if (need_raw_results)
     {
         uint stride = own.seed.y;
@@ -235,7 +235,7 @@ uvec2 pt_eval_quad_anchor(ivec2 hp, ivec2 half_sz, uvec4 as, ivec2 qoff, bool ha
                 s += bs;
             else if (!q_fp)
             {
-                float glow_w = 1.0 - smoothstep(0.03, 0.11, a_rough);
+                float glow_w = 1.0 - smoothstep(0.12, 0.28, a_rough);
                 if (glow_w > 0.0)
                     s += bs * glow_w;
             }
@@ -355,7 +355,7 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, bool ch
                 s += bs;
             else if (!q_fp)
             {
-                float glow_w = 1.0 - smoothstep(0.03, 0.11, q_rough);
+                float glow_w = 1.0 - smoothstep(0.12, 0.28, q_rough);
                 if (glow_w > 0.0)
                     s += bs * glow_w;
             }
@@ -621,6 +621,10 @@ void main()
             float plane_tol = max(0.015, 0.012 * expected);
             float fp_depth_tol = max(0.008, 0.025 * expected);
             float mov_depth_tol = max(0.04, 0.035 * max(expected, depth));
+            float world_depth_disc_tol = max(0.08, 0.08 * expected);
+            vec3 prev_vdir = (expected > 1.0e-4) ? ((point - pass.previous[0].xyz) / expected) : vec3(0.0, 0.0, 1.0);
+            float prev_ndotv = max(abs(dot(face32, prev_vdir)), 0.12);
+            float world_grazing_depth_tol = max(0.08, (0.08 / prev_ndotv) * expected);
 
             vec3 d_acc = vec3(0.0), s_acc = vec3(0.0);
             vec4 m_acc = vec4(0.0);
@@ -653,32 +657,54 @@ void main()
                     continue;
                 }
                 float prev_depth = uintBitsToFloat(ps.z);
-                bool depth_disc = is_fp
-                    ? (abs(prev_depth - depth) > fp_depth_tol)
-                    : (world
-                        ? (abs(prev_depth - expected) > max(0.08, 0.08 * expected))
-                        : (min(abs(prev_depth - expected), abs(prev_depth - depth)) > mov_depth_tol));
-                if (depth_disc)
-                {
-                    w_depth_disc += wb;
-                    continue;
-                }
-                // GEOMETRY-ONLY bilateral gate (NEVER reject on bump normal surf.y >> 16!).
-                if (ps.w != surf.w || (ps.y & 0x3Fu) != mat_tag)
-                    continue;
-                f16vec3 pface = (ps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(ps.x)));
-                if (dot(face, pface) <= 0.90hf)
-                    continue;
-
                 if (world)
                 {
+                    // Check world-space plane distance BEFORE flagging w_depth_disc so grazing
+                    // depth gradients along flat walls/floors never trigger false disocclusion resets.
                     if (!cam_still_r)
                     {
                         vec3 p_prev = pass.previous[0].xyz + lt2_prev_pixel_ray(q, ps.w) * prev_depth;
-                        if (abs(dot(p_prev - point, face32)) > plane_tol)
+                        float plane_dist = abs(dot(p_prev - point, face32));
+                        if (plane_dist > plane_tol)
+                        {
+                            if (abs(prev_depth - expected) > world_depth_disc_tol || plane_dist > world_depth_disc_tol)
+                                w_depth_disc += wb;
                             continue;
+                        }
+                        if (abs(prev_depth - expected) > world_grazing_depth_tol)
+                        {
+                            w_depth_disc += wb;
+                            continue;
+                        }
                     }
                     else if (abs(prev_depth - depth) > plane_tol)
+                    {
+                        if (abs(prev_depth - depth) > max(0.08, 0.08 * depth))
+                            w_depth_disc += wb;
+                        continue;
+                    }
+                    // GEOMETRY-ONLY bilateral gate (NEVER reject on bump normal surf.y >> 16!).
+                    if (ps.w != surf.w || (ps.y & 0x3Fu) != mat_tag)
+                        continue;
+                    f16vec3 pface = (ps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(ps.x)));
+                    if (dot(face, pface) <= 0.90hf)
+                        continue;
+                }
+                else
+                {
+                    bool depth_disc = is_fp
+                        ? (abs(prev_depth - depth) > fp_depth_tol)
+                        : (min(abs(prev_depth - expected), abs(prev_depth - depth)) > mov_depth_tol);
+                    if (depth_disc)
+                    {
+                        w_depth_disc += wb;
+                        continue;
+                    }
+                    // GEOMETRY-ONLY bilateral gate (NEVER reject on bump normal surf.y >> 16!).
+                    if (ps.w != surf.w || (ps.y & 0x3Fu) != mat_tag)
+                        continue;
+                    f16vec3 pface = (ps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(ps.x)));
+                    if (dot(face, pface) <= 0.90hf)
                         continue;
                 }
 
@@ -1331,10 +1357,16 @@ void main()
     float fast_Ys_hist = have_hist ? max(mom_hist.z, 0.0) : 0.0;
     float len_s_hist = len_s_surf;
     bool have_spec_hist = have_hist && (len_s_surf > 0.0);
+    float bump_dev = 1.0 - clamp(float(dot(normal, face)), 0.0, 1.0);
 
     if (px_has_spec && world && own.seed.x != 0u && t_hit_eff > 0.0 && !cam_still_r)
     {
-        float virt_w = clamp(1.0 - smoothstep(0.04, 0.40, float(roughness)), 0.0, 1.0);
+        // Blend virtual-motion reprojection smoothly by roughness AND bump flatness so rough/bumped
+        // metal (r >= 0.14 or tilted bump normals) uses stable surface motion vectors instead of
+        // sliding across mismatched bump grooves.
+        float r_virt = 1.0 - smoothstep(0.03, 0.16, float(roughness));
+        float flat_virt = 1.0 - smoothstep(0.003, 0.025, bump_dev);
+        float virt_w = clamp(r_virt * flat_virt, 0.0, 1.0);
         if (virt_w > 0.01)
         {
             vec3 p_virt = point + normalize(point - pass.camera[0].xyz) * min(t_hit_eff, 1024.0);
@@ -1378,6 +1410,9 @@ void main()
                             continue;
                         f16vec3 vface = (vps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(vps.x)));
                         if (dot(face, vface) <= 0.94hf)
+                            continue;
+                        f16vec3 vnorm = f16vec3(lt2_unfold(unpackSnorm4x8(vps.y >> 16u).xy));
+                        if (dot(normal, vnorm) <= 0.85hf)
                             continue;
                         float16_t r_prev = float16_t(float((vps.y >> 7u) & 0xFFu) * (1.0 / 255.0));
                         if (abs(r_prev - roughness) > 0.08hf)
@@ -1526,10 +1561,12 @@ void main()
     float fast_Y_d = have_hist ? mix(max(mom_hist.x, 0.0), Y_inst_d, alpha_fast_d) : Y_inst_d;
     float var_d_prev = have_hist ? max(mom_hist.y, 0.0) : rob_var_d;
     float peak_Y_d = max(slow_Y_d, fast_Y_d);
-    float sigma_d = 0.75 * sqrt(max(max(var_d_prev, rob_var_d), 1.0e-5)) + 0.10 * peak_Y_d + 0.008;
-    float lag_d = have_hist ? smoothstep(1.1 * sigma_d, 2.4 * sigma_d, abs(fast_Y_d - slow_Y_d)) : 0.0;
-    float alpha_eff_d = mix(alpha_slow_d, max(alpha_fast_d, 0.65), lag_d);
-    len_d_next = mix(len_d_next, min(len_d_next, 2.0), lag_d);
+    float bump_fac = smoothstep(0.005, 0.08, bump_dev);
+    float motion_bump_d = (!cam_still_r) ? (0.04 + 0.14 * bump_fac) : 0.0;
+    float sigma_d = sqrt(max(max(var_d_prev, rob_var_d), 1.0e-5)) + (0.12 + motion_bump_d) * peak_Y_d + 0.010;
+    float lag_d = have_hist ? smoothstep(1.4 * sigma_d, 3.0 * sigma_d, abs(fast_Y_d - slow_Y_d)) : 0.0;
+    float alpha_eff_d = mix(alpha_slow_d, max(alpha_fast_d, 0.45), lag_d);
+    len_d_next = mix(len_d_next, min(len_d_next, 4.0), lag_d);
 
     if (have_hist && !px_active)
     {
@@ -1540,7 +1577,7 @@ void main()
             fast_Y_d = max(mom_hist.x, 0.0);
         }
         else if (len_d_hist >= 4.0)
-            alpha_eff_d = mix(0.65 * alpha_slow_d, max(alpha_fast_d, 0.65), lag_d);
+            alpha_eff_d = mix(0.65 * alpha_slow_d, max(alpha_fast_d, 0.45), lag_d);
     }
 
     // Softly pull ghosting history toward the 3x3 spatial luminance range on fast shadow/light changes.
@@ -1587,10 +1624,14 @@ void main()
         float slow_Y_s = have_spec_hist ? float(dot(s_hist, luma16)) : Y_curr_s;
         fast_Y_s = have_spec_hist ? mix(fast_Ys_hist, Y_inst_s, alpha_fast_s) : Y_inst_s;
         float peak_Y_s = max(slow_Y_s, fast_Y_s);
-        float sigma_s = 0.75 * sqrt(max(rob_var_s, 1.0e-5)) + 0.12 * peak_Y_s + 0.010;
-        float lag_s = have_spec_hist ? smoothstep(1.1 * sigma_s, 2.4 * sigma_s, abs(fast_Y_s - slow_Y_s)) : 0.0;
-        float alpha_eff_s = mix(alpha_slow_s, max(alpha_fast_s, 0.65), lag_s);
-        len_s_next = mix(len_s_next, min(len_s_next, 2.0), lag_s);
+        float raw_mean_s = (nbr_w_s > 0.0) ? (nbr_m1_s / nbr_w_s) : Y_curr_s;
+        float raw_var_s = (nbr_w_s > 0.0) ? max(0.0, nbr_m2_s / nbr_w_s - raw_mean_s * raw_mean_s) : 0.0;
+        float est_var_s = max(rob_var_s, min(raw_var_s, 4.0 * max(rob_var_s, 0.04 * peak_Y_s * peak_Y_s + 0.001)));
+        float motion_bump_s = (!cam_still_r) ? (0.08 + 0.22 * bump_fac) : (0.04 * bump_fac);
+        float sigma_s = sqrt(max(est_var_s, 1.0e-5)) + (0.16 + motion_bump_s) * peak_Y_s + 0.012;
+        float lag_s = have_spec_hist ? smoothstep(1.5 * sigma_s, 3.2 * sigma_s, abs(fast_Y_s - slow_Y_s)) : 0.0;
+        float alpha_eff_s = mix(alpha_slow_s, max(alpha_fast_s, 0.45), lag_s);
+        len_s_next = mix(len_s_next, min(len_s_next, 4.0), lag_s);
 
         if (have_spec_hist && !px_active)
         {
@@ -1601,7 +1642,7 @@ void main()
                 fast_Y_s = fast_Ys_hist;
             }
             else if (len_s_hist >= 3.0)
-                alpha_eff_s = mix(0.60 * alpha_slow_s, max(alpha_fast_s, 0.65), lag_s);
+                alpha_eff_s = mix(0.60 * alpha_slow_s, max(alpha_fast_s, 0.45), lag_s);
         }
 
         // Softly pull lingering specular spikes/ghosting toward the 3x3 spatial luminance range.

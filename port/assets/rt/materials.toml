@@ -820,6 +820,11 @@ roughness = 0.2
 reflectance = 0.018
 reason = "b40's frozen falls: ice with a rippled, run-off surface, glossy rather than a mirror"
 
+["levels/test/sidewinder/shaders/sidewinder ice"]
+roughness = 0.07
+reflectance = 0.018
+reason = "sidewinder's frozen canyon lake: smooth clear ice (n 1.31), faint head-on, a crisp mirror at grazing angles"
+
 ["levels/b40/shaders/b40_ctrlmirror"]
 roughness = 0.03
 reflectance = 0.04
