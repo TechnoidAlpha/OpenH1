@@ -260,6 +260,33 @@ void main()
                 n = nn;
             }
         }
+        // Optional opt-in GGX microfacet frosted/etched glass reflections (HALO_GLASS_FROST_GGX=1):
+        // Smooth clear glass (frost == 0) stays 100% mirror-sharp; etched/hex-bumped areas sample a
+        // subtle GGX roughness lobe that converges via lt2_reflect_glass_resolve.comp into contact-
+        // hardening glossy reflections (sharp up close, softly diffused further down the hall).
+        if ((own.block.y & 512) != 0 && frost > 0.005)
+        {
+            uint frame_id = uint(own.block.z) >> 16u;
+            uint h = (uint(quad_coord.x) * 73856093u) ^ (uint(quad_coord.y) * 19349663u) ^ (frame_id * 83492791u);
+            h = (h ^ (h >> 16u)) * 0x45d9f3bu;
+            h = (h ^ (h >> 16u)) * 0x45d9f3bu;
+            h ^= (h >> 16u);
+            float u1 = fract(float(h & 0xFFFFu) * (1.0 / 65536.0) + float(frame_id) * 0.754877666);
+            float u2 = fract(float(h >> 16u) * (1.0 / 65536.0) + float(frame_id) * 0.569840291);
+            // Roughness scaled by etched bump dispersion (0.045..0.115): subtle realistic frost.
+            float rough = mix(0.045, 0.115, frost);
+            float a2 = rough * rough;
+            float cos_theta = sqrt(max((1.0 - u1) / max(1.0 + (a2 - 1.0) * u1, 1.0e-5), 0.0));
+            float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+            float phi = 6.28318530718 * u2;
+            vec3 up = abs(n.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+            vec3 t_ax = normalize(cross(up, n));
+            vec3 b_ax = cross(n, t_ax);
+            vec3 h_vec = normalize(t_ax * (sin_theta * cos(phi)) + b_ax * (sin_theta * sin(phi)) + n * cos_theta);
+            vec3 l_ggx = reflect(v, h_vec);
+            if (dot(l_ggx, n) > 0.02)
+                l = normalize(l_ggx);
+        }
         w_l = packSnorm2x16(rwf_fold(l));
         float bump_alpha = clamp(spread * 0.45, 0.0, 0.12);
         vec3 origin = p + n * rwf_ray_lift(wide);

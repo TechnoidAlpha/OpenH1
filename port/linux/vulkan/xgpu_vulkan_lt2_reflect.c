@@ -675,6 +675,20 @@ static int lt2_glass_temporal_on(void)
 	return on;
 }
 
+static int lt2_glass_frost_ggx_on(void)
+{
+	static int on;
+	static unsigned seen;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	{
+		const char *v = getenv("HALO_GLASS_FROST_GGX");
+
+		on = v && *v && atoi(v) != 0;
+	}
+	return on;
+}
+
 static void lt2_reflect_glass_temporal_free(void)
 {
 	int i;
@@ -919,7 +933,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		xgpu_vulkan_capabilities(&r_caps);
 		own[5] = clear_layer | 2 | (!r_caps.pt_recommended ? 4 : 0) |
 			(use_temporal_glass ? (8 | ((int32_t)glass_parity << 4) | (glass_hist_valid ? 32 : 0)) : 0) |
-			(use_wf_glass && !reflect.kept_glass_direct_lights ? 256 : 0);
+			(use_wf_glass && !reflect.kept_glass_direct_lights ? 256 : 0) |
+			(use_wf_glass && use_temporal_glass && lt2_glass_frost_ggx_on() ? 512 : 0);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, wf_counts);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 1, wf_rays);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 2, wf_hits);
@@ -933,7 +948,9 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		if (counts_only)
 			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT, counts_only);
 	}
-	own[6] = use_wf_water ? (int32_t)wf_max_rays : (anchored ? 1 : 0);
+	own[6] = use_wf_water ? (int32_t)wf_max_rays :
+		(use_wf_glass && use_temporal_glass ? (((int32_t)(xgpu_vulkan_frame_number() & 0xFFFFu) << 16) | (anchored ? 1 : 0)) :
+		(anchored ? 1 : 0));
 	/* (glass's own reflection: 1 + pt_mode so lt2_reflect_glass.comp composites
 	directly onto LT2_REFLECT_GLASS_RATIO without a second glass_add pass) */
 	own[7] = own_glass ? (1 + reflect.kept_pt_mode) : 0;
