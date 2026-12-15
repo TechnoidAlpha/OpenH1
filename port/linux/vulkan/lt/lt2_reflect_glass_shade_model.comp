@@ -75,9 +75,9 @@ void main()
     lt2_reflect_alpha = 0.0;
     vec3 behind = lt2_reflect_shade_committed(origin, l, LT2_MASK_REFLECTIONS_GLASS,
         refl_cone, refl_flags, c, instance, through);
-    vec3 glow = (pass.scene_at.w != 0u && (!integrated || t_hit < 6.0))
+    vec3 glow = (pass.scene_at.w != 0u && !integrated)
         ? lt2_reflect_glow(origin, l, min(t_hit, 64.0), refl_cone) : vec3(0.0);
-    vec4 effects = (pass.lane[LT2_LANE_EFFECTS].x != 0u && (!integrated || t_hit < 12.0))
+    vec4 effects = (pass.lane[LT2_LANE_EFFECTS].x != 0u && (!integrated || t_hit < 8.0))
         ? lt2_effects_along(origin, l, t_hit) : vec4(0.0, 0.0, 0.0, 1.0);
     vec3 seen = effects.rgb + effects.a * (behind + glow);
     vec3 rad = any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
