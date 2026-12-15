@@ -26,6 +26,11 @@
 #define LT2_REFLECT_GLASS_LIGHT (LT2_IMAGE_OWN_REFLECT + 2)
 #define LT2_REFLECT_GLASS_RATIO (LT2_IMAGE_OWN_REFLECT + 6)
 #endif
+#ifndef LT2_REFLECT_GLASS_CURR
+#define LT2_REFLECT_GLASS_CURR      (LT2_IMAGE_OWN_REFLECT + 2)
+#define LT2_REFLECT_GLASS_HIST_PREV (LT2_IMAGE_OWN_REFLECT + 4)
+#define LT2_REFLECT_GLASS_HIST_CURR (LT2_IMAGE_OWN_REFLECT + 5)
+#endif
 
 #ifndef LT2_MASK_REFLECTIONS
 #define LT2_MASK_REFLECTIONS 0x1Bu
@@ -98,7 +103,7 @@ void rwf_indirect_update(uint hdr, uint new_n)
     }
 }
 
-#ifndef RWF_TRACE_ONLY
+#if !defined(RWF_TRACE_ONLY) && !defined(RWF_RESOLVE_ONLY)
 mat4x3 rwf_instance_to_world(uint instance)
 {
     uint at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
@@ -361,6 +366,17 @@ bool rwf_trace_primary(vec3 origin, vec3 d, uint mask, vec2 cone,
 
 #define LT2_GLASS_F0 0.04
 #define LT2_GLASS_OWN_SCREEN LT2_REFLECT_GLASS_RATIO
+
+vec3 rwf_glass_clamp_rad(vec3 radiance)
+{
+    if (any(isnan(radiance)) || any(isinf(radiance)))
+        return vec3(0.0);
+    radiance = max(radiance, vec3(0.0));
+    float rad_lum = rwf_luminance(radiance);
+    if (rad_lum > 3.0)
+        radiance *= 3.0 / rad_lum;
+    return radiance;
+}
 
 float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
 {

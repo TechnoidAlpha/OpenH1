@@ -4297,16 +4297,17 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int writes_di[8];
 	int writes_di_raygen[24];
 	int writes_di_vis[4];
-	int di_vis_wc = 3;
+	int writes_bounce[8];
+	int di_vis_wc = 3, bounce_wc = 0;
 	int writes_trace[8];
 	int writes_shade_bsp[7];
 	int writes_shade_model[6];
 	int writes_combine[7];
 	int writes_reuse[14];
 	int writes_sharc[1];
-	int di_raygen_wc = 5, trace_wc = 4;
+	int di_raygen_wc = 4, trace_wc = 4;
 	int fuse_compose_ready = 0, use_fused_resolve = 0, use_fused_di = 0, use_fused_decoupled_di = 0,
-		half_res_buf = 0, use_half_resolve = 0;
+		split_bounce = 0, half_res_buf = 0, use_half_resolve = 0;
 	int use_checker_di = 0, use_quad_di = 0, pt_native_gbuf = 0, sun_probe_this_frame = 0;
 
 	if (rr_guides_done)
@@ -4541,6 +4542,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int has_sun_early = 0;
 	{
 		static int env_fused_dec = -1;
+		static int env_split_bounce = -1;
 		static unsigned env_fused_dec_seen;
 
 		has_sun_early = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
@@ -4548,14 +4550,17 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		if (xgpu_vulkan_lt2_settings_fresh(&env_fused_dec_seen))
 		{
 			const char *v = getenv("HALO_PT_FUSED_DECOUPLED");
+			const char *vs = getenv("HALO_PT_SPLIT_BOUNCE");
 
 			/* Wave 59: Fused zero-RT DI + LDS spatial reuse wins -0.55 ms on AMD RDNA
 			 * (256 VGPRs/lane, 0 spill); NVIDIA Ada prefers split di_unified + di_shade
 			 * to fit its 128 KB L1 I-cache with 0 local-memory spill. */
 			env_fused_dec = (!v || !*v) ? (xgpu_vulkan_prefer_wave32() ? 1 : 0) : (strcmp(v, "0") != 0 ? 1 : 0);
+			env_split_bounce = (!vs || !*vs || strcmp(vs, "0") != 0) ? 1 : 0;
 		}
 		use_fused_decoupled_di = env_fused_dec && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy &&
 			!use_fused_di && use_lamp_bvh && (base->read[1] & 32) == 0;
+		split_bounce = pt.unified_di_on && !use_fused_di && (use_fused_decoupled_di || env_split_bounce);
 	}
 
 	memset(&wf, 0, sizeof(wf));
@@ -4618,11 +4623,22 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	writes_di_raygen[1] = LT2_IMAGE_META;
 	writes_di_raygen[2] = LT2_WRITES_BUFFER(slot_counts);
 	writes_di_raygen[3] = LT2_WRITES_BUFFER(slot_pixel_map);
-	writes_di_raygen[4] = LT2_WRITES_BUFFER(slot_rays);
+	if (!split_bounce)
+	{
+		writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_rays);
+		if (use_restir_gi)
+			writes_di_raygen[di_raygen_wc++] = img_gi_res_pos_curr;
+		if (use_restir_spec)
+			writes_di_raygen[di_raygen_wc++] = img_spec_res_pos_curr;
+	}
+	writes_bounce[0] = LT2_WRITES_BUFFER(slot_counts);
+	writes_bounce[1] = LT2_WRITES_BUFFER(slot_pixel_map);
+	writes_bounce[2] = LT2_WRITES_BUFFER(slot_rays);
+	bounce_wc = 3;
 	if (use_restir_gi)
-		writes_di_raygen[di_raygen_wc++] = img_gi_res_pos_curr;
+		writes_bounce[bounce_wc++] = img_gi_res_pos_curr;
 	if (use_restir_spec)
-		writes_di_raygen[di_raygen_wc++] = img_spec_res_pos_curr;
+		writes_bounce[bounce_wc++] = img_spec_res_pos_curr;
 	if (pt.unified_di_on && !use_fused_di)
 	{
 		writes_di_raygen[di_raygen_wc++] = img_res_curr;
@@ -5186,7 +5202,6 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				{
 					uint32_t fused_dec_spec = (fuse_rr_guides ? 1u : 0u) |
 						(use_fused_resolve ? 2u : 0u) |
-						(use_ray_sort ? 4u : 0u) |
 						(rr ? 8u : 0u) |
 						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u) |
 						(use_regir ? 32u : 0u) |
@@ -5197,20 +5212,18 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				}
 				else if (pt.unified_di_on)
 				{
-					uint32_t shade_spec = (has_sun ? 1u : 0u) |
-						(use_fused_resolve ? 2u : 0u) |
-						(use_ray_sort ? 4u : 0u) |
-						(rr ? 8u : 0u) |
-						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u);
+					if (use_di_vis && split_bounce)
+					{
+						uint32_t shade_spec = (has_sun ? 1u : 0u) |
+							(use_fused_resolve ? 2u : 0u) |
+							(rr ? 8u : 0u) |
+							(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u);
 
-					if (use_di_vis)
 						di_shade_kernel = pt_kernel_key(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_spec,
 							di_shade_key, sizeof(di_shade_key));
-					else
-					{
-						snprintf(di_shade_key, sizeof(di_shade_key), "lt2_pt_wf_di_shade_unified.comp@%x", shade_spec);
-						di_shade_kernel = di_shade_key;
 					}
+					else
+						di_shade_kernel = "lt2_pt_wf_di_shade_unified.comp";
 				}
 				else
 					di_shade_kernel = "lt2_pt_wf_di_shade.comp";
@@ -5221,6 +5234,39 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 					!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_di_vis.comp",
 						slot_counts, 276u * 4u, &wf, sizeof(wf), writes_di_vis, di_vis_wc))
 					return 0;
+				if (split_bounce)
+				{
+					char bounce_key[64];
+					uint32_t bounce_groups[3];
+					uint32_t bounce_spec = (use_fused_resolve ? 1u : 0u) |
+						(use_ray_sort ? 2u : 0u) |
+						(rr ? 4u : 0u);
+					const char *bounce_kernel = pt_kernel_key(PT_K_WF_BOUNCE_RAYGEN, bounce_spec,
+						bounce_key, sizeof(bounce_key));
+
+					if (!rr && half_res_buf && use_checker_di && !use_quad_di)
+					{
+						uint32_t stripe_rows = y1 - y0;
+						uint32_t even_wg_y = (((stripe_rows + 1u) / 2u) + 7u) / 8u;
+						uint32_t odd_wg_y = ((stripe_rows / 2u) + 7u) / 8u;
+
+						bounce_groups[0] = raygen_groups[0];
+						bounce_groups[1] = even_wg_y + odd_wg_y;
+						bounce_groups[2] = 1u;
+					}
+					else
+					{
+						bounce_groups[0] = raygen_groups[0];
+						bounce_groups[1] = raygen_groups[1];
+						bounce_groups[2] = 1u;
+					}
+					/* Stage 1C (di_vis) and Stage 2A (bounce_raygen) touch strictly disjoint
+					 * buffers, images, and WF_BUF_COUNTS words; overlap RT-core shadow traversal
+					 * concurrently with ALU bounce raygen with zero barrier between them. */
+					if (!xgpu_vulkan_lt2_dispatch_nobarrier(frame, bounce_kernel,
+						bounce_groups, &wf, sizeof(wf), writes_bounce, bounce_wc))
+						return 0;
+				}
 			}
 			if (use_ser)
 			{

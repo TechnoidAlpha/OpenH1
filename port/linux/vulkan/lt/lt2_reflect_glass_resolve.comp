@@ -1,0 +1,399 @@
+// LT2_REFLECT_GLASS_RESOLVE.COMP
+//
+// Wave Next-A Track 2 Stage 3: Dedicated half-res temporal-stabilized glass reflection
+// resolve & exact 1x1 silhouette composite.
+// - Fast clear mode (own.block.y bit 6): zeroes previous-frame dirty quad rect in glass_hist_curr.
+// - Normal mode: reads 2x2 glass_layer (clearing dirty pixels when own.block.y bit 0 is set),
+//   reprojects virtual reflection points (p_virt = p + v * t_hit) via unjittered pass.previous,
+//   applies variance-clamped temporal accumulation on traced parity quads and glass-plane-aware
+//   cardinal spatial + tightly clamped temporal reconstruction on non-traced parity quads,
+//   writes glass_hist_curr, and composites onto full-res screen with exact 1x1 quad_mask.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#define LT2_OWN ivec4 rectangle; ivec4 block; ivec4 viewport;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#include "pt_display.glsl"
+#define RWF_RESOLVE_ONLY
+#define RWF_GLASS
+#include "lt2_reflect_wf_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+shared vec4 s_pos[8][8];
+shared vec4 s_dir[8][8];
+shared vec4 s_curr[8][8];
+shared uint s_warp_any[4];
+
+bool glass_reproject_history(vec3 p, vec3 v, float t_est, bool check_t, ivec2 base, ivec2 half_sz,
+    out vec3 hist_rad, out float hist_t)
+{
+    hist_rad = vec3(0.0);
+    hist_t = 0.0;
+    vec3 p_virt = p + v * clamp(t_est, 0.0, 64.0);
+    vec3 c_axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+    vec3 p_axis = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
+    float c_axis2 = dot(c_axis, c_axis);
+    float p_axis2 = dot(p_axis, p_axis);
+    float c_r2 = dot(pass.camera[2].xyz, pass.camera[2].xyz);
+    float c_d2 = dot(pass.camera[3].xyz, pass.camera[3].xyz);
+    float p_r2 = dot(pass.previous[2].xyz, pass.previous[2].xyz);
+    float p_d2 = dot(pass.previous[3].xyz, pass.previous[3].xyz);
+    if (!(c_axis2 > 1.0e-12) || !(p_axis2 > 1.0e-12) ||
+        !(c_r2 > 1.0e-12) || !(c_d2 > 1.0e-12) ||
+        !(p_r2 > 1.0e-12) || !(p_d2 > 1.0e-12))
+        return false;
+
+    vec3 c_w = p_virt - pass.camera[0].xyz;
+    vec3 p_w = p_virt - pass.previous[0].xyz;
+    float c_along = dot(c_w, c_axis) / c_axis2;
+    float p_along = dot(p_w, p_axis) / p_axis2;
+    if (!(c_along > 1.0e-4) || !(p_along > 1.0e-4))
+        return false;
+
+    vec2 c_scr = vec2(dot(c_w, pass.camera[2].xyz) / c_r2, dot(c_w, pass.camera[3].xyz) / c_d2) / c_along;
+    vec2 p_scr = vec2(dot(p_w, pass.previous[2].xyz) / p_r2, dot(p_w, pass.previous[3].xyz) / p_d2) / p_along;
+    vec2 vp_min = vec2(own.viewport.xy);
+    vec2 vp_sz = max(vec2(own.viewport.zw - own.viewport.xy), vec2(1.0));
+    vec2 curr_uv = (vec2(base) + 1.0 - vp_min) / vp_sz;
+    vec2 prev_uv = curr_uv + 0.5 * (p_scr - c_scr);
+    if (any(isnan(prev_uv)) || any(isinf(prev_uv)) ||
+        any(lessThan(prev_uv, vec2(0.0))) || any(greaterThanEqual(prev_uv, vec2(1.0))))
+        return false;
+
+    vec2 prev_px = vp_min + prev_uv * vp_sz;
+    vec2 prev_q = prev_px * 0.5 - 0.5;
+    ivec2 q0 = ivec2(floor(prev_q));
+    vec2 f = clamp(prev_q - vec2(q0), vec2(0.0), vec2(1.0));
+    ivec2 q_hi = half_sz - 1;
+
+    float w_bilin[4] = float[4](
+        (1.0 - f.x) * (1.0 - f.y),
+        f.x * (1.0 - f.y),
+        (1.0 - f.x) * f.y,
+        f.x * f.y);
+    const ivec2 off[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+    vec3 h_acc = vec3(0.0);
+    float t_acc = 0.0;
+    float w_sum = 0.0;
+    for (int i = 0; i < 4; ++i)
+    {
+        ivec2 tq = q0 + off[i];
+        if (any(lessThan(tq, ivec2(0))) || any(greaterThan(tq, q_hi)))
+            continue;
+        vec4 h = texelFetch(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], tq, 0);
+        if (!(h.a > 0.0) || any(isnan(h)) || any(isinf(h)))
+            continue;
+        if (check_t)
+        {
+            float t_diff = abs(h.a - t_est);
+            if (t_diff > max(0.25 * max(t_est, h.a), 0.35))
+                continue;
+        }
+        float w = w_bilin[i];
+        h_acc += max(h.rgb, vec3(0.0)) * w;
+        t_acc += h.a * w;
+        w_sum += w;
+    }
+    if (!(w_sum > 0.05))
+        return false;
+    hist_rad = h_acc / w_sum;
+    hist_t = t_acc / w_sum;
+    return true;
+}
+
+void main()
+{
+    if ((own.block.y & 64) != 0)
+    {
+        ivec2 q = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy);
+        if (all(lessThan(q, own.rectangle.zw)))
+            imageStore(lt2_float_out[LT2_REFLECT_GLASS_HIST_CURR], q, vec4(0.0));
+        return;
+    }
+
+    bool clear_layer = (own.block.y & 1) != 0;
+    uint frame_parity = uint((own.block.y >> 4) & 1);
+    bool hist_valid = (own.block.y & 32) != 0;
+
+    ivec2 quad_min = own.rectangle.xy >> 1;
+    ivec2 quad_max = (own.rectangle.zw + 1) >> 1;
+    ivec2 quad_coord = quad_min + ivec2(gl_GlobalInvocationID.xy);
+    ivec2 base = quad_coord * 2;
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+
+    uint quad_mask = 0u;
+    vec3 p_sum = vec3(0.0);
+    vec3 l_sum = vec3(0.0);
+    vec3 p_first = vec3(0.0);
+    float valid_count = 0.0;
+    float first_tol2 = 0.0;
+    for (uint qi = 0u; qi < 4u; ++qi)
+    {
+        ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
+        if (any(lessThan(qpx, own.rectangle.xy)) || any(greaterThanEqual(qpx, own.rectangle.zw)))
+            continue;
+        uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], qpx, 0);
+        bool dirty = false;
+        if (w.x != 0u || w.y != 0u || w.z != 0u)
+        {
+            dirty = true;
+            vec3 p_px = uintBitsToFloat(w.xyz);
+            if (!any(isnan(p_px)) && !any(isinf(p_px)))
+            {
+                quad_mask |= (1u << qi);
+                vec3 l_px = lt2_unfold(unpackSnorm2x16(w.w));
+                if (valid_count == 0.0)
+                {
+                    p_first = p_px;
+                    float tol = 0.15 * length(p_px - pass.camera[0].xyz) + 0.10;
+                    first_tol2 = tol * tol;
+                    p_sum = p_px;
+                    l_sum = l_px;
+                    valid_count = 1.0;
+                }
+                else
+                {
+                    vec3 dp = p_px - p_first;
+                    if (dot(dp, dp) <= first_tol2)
+                    {
+                        p_sum += p_px;
+                        l_sum += l_px;
+                        valid_count += 1.0;
+                    }
+                }
+            }
+        }
+        else if (w.w != 0u)
+            dirty = true;
+        if (clear_layer && dirty)
+            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], qpx, uvec4(0u));
+    }
+
+    bool active_px = valid_count > 0.0;
+    bool sg_active = subgroupAny(active_px);
+    if (gl_SubgroupSize >= 64u && !sg_active)
+        return;
+
+    vec3 p = active_px ? (p_sum / valid_count) : vec3(0.0);
+    float l_len = length(l_sum);
+    vec3 l = (active_px && l_len > 1.0e-6) ? (l_sum / l_len) : vec3(0.0, 0.0, 1.0);
+    bool is_traced = ((uint(quad_coord.x) ^ uint(quad_coord.y) ^ frame_parity) & 1u) == 0u;
+    vec4 curr = (active_px && is_traced) ? texelFetch(lt2_float[LT2_REFLECT_GLASS_CURR], quad_coord, 0) : vec4(0.0);
+    if (any(isnan(curr)) || any(isinf(curr)))
+        curr = vec4(0.0);
+
+    s_pos[lid.y][lid.x] = vec4(p, valid_count);
+    s_dir[lid.y][lid.x] = vec4(l, is_traced ? 1.0 : 0.0);
+    s_curr[lid.y][lid.x] = curr;
+    if (gl_SubgroupSize < 64u && gl_SubgroupInvocationID == 0u && gl_SubgroupID < 4u)
+        s_warp_any[gl_SubgroupID] = sg_active ? 1u : 0u;
+    barrier();
+    if (gl_SubgroupSize < 64u)
+    {
+        uint wg_any = s_warp_any[0];
+        if (gl_NumSubgroups > 1u) wg_any |= s_warp_any[1];
+        if (gl_NumSubgroups > 2u) wg_any |= s_warp_any[2];
+        if (gl_NumSubgroups > 3u) wg_any |= s_warp_any[3];
+        if (wg_any == 0u)
+            return;
+    }
+
+    if (!active_px)
+        return;
+
+    vec3 to_p = p - pass.camera[0].xyz;
+    float glass_dist = length(to_p);
+    vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
+    float plane_tol = 0.12 * glass_dist + 0.06;
+    float plane_tol2 = plane_tol * plane_tol;
+
+    // Stabilize grazing bumped normals for Fresnel consistently with glass_trace.comp.
+    vec3 m_f = l - v;
+    vec3 n_f = dot(m_f, m_f) > 1.0e-8 ? normalize(m_f) : -v;
+    if (dot(n_f, -v) < 0.06)
+    {
+        const ivec2 card_n[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        vec3 nl_sum = l;
+        float nl_cnt = 1.0;
+        for (int ci = 0; ci < 4; ++ci)
+        {
+            ivec2 nc = lid + card_n[ci];
+            if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
+                continue;
+            vec4 np = s_pos[nc.y][nc.x];
+            if (!(np.w > 0.0))
+                continue;
+            vec3 dp = np.xyz - p;
+            if (dot(dp, dp) > plane_tol2)
+                continue;
+            nl_sum += s_dir[nc.y][nc.x].xyz;
+            nl_cnt += 1.0;
+        }
+        if (nl_cnt > 1.0 && dot(nl_sum, nl_sum) > 1.0e-8)
+        {
+            vec3 nbr_l = normalize(nl_sum);
+            vec3 mn = nbr_l - v;
+            vec3 nn = dot(mn, mn) > 1.0e-8 ? normalize(mn) : -v;
+            if (dot(nn, -v) > dot(n_f, -v))
+                l = nbr_l;
+        }
+    }
+
+    ivec2 half_sz = textureSize(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], 0);
+    vec3 out_rad = vec3(0.0);
+    float out_t = 0.0;
+
+    if (is_traced && curr.a > 0.0)
+    {
+        vec3 c0 = max(curr.rgb, vec3(0.0));
+        vec3 m1 = c0;
+        vec3 m2 = c0 * c0;
+        float cnt = 1.0;
+
+        // Gather the 4 diagonal traced-parity neighbors in the 3x3 quad neighborhood.
+        const ivec2 diag[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
+        for (int di = 0; di < 4; ++di)
+        {
+            ivec2 nq = quad_coord + diag[di];
+            if (any(lessThan(nq, quad_min)) || any(greaterThanEqual(nq, quad_max)))
+                continue;
+            ivec2 nc = lid + diag[di];
+            vec4 nc_val;
+            if (nc.x >= 0 && nc.x < 8 && nc.y >= 0 && nc.y < 8)
+            {
+                vec4 np = s_pos[nc.y][nc.x];
+                if (!(np.w > 0.0))
+                    continue;
+                vec3 dp = np.xyz - p;
+                if (dot(dp, dp) > 2.25 * plane_tol2)
+                    continue;
+                if (dot(s_dir[nc.y][nc.x].xyz, l) < 0.70)
+                    continue;
+                nc_val = s_curr[nc.y][nc.x];
+                if (!(nc_val.a > 0.0))
+                    continue;
+            }
+            else
+            {
+                nc_val = texelFetch(lt2_float[LT2_REFLECT_GLASS_CURR], nq, 0);
+                if (!(nc_val.a > 0.0) || any(isnan(nc_val)) || any(isinf(nc_val)))
+                    continue;
+                if (abs(nc_val.a - curr.a) > max(0.35 * max(curr.a, nc_val.a), 0.5))
+                    continue;
+            }
+            vec3 c = max(nc_val.rgb, vec3(0.0));
+            m1 += c;
+            m2 += c * c;
+            cnt += 1.0;
+        }
+
+        vec3 mu = m1 / cnt;
+        vec3 sigma = sqrt(max(m2 / cnt - mu * mu, vec3(0.0)));
+        // Guarantee clamp box always includes c0 so sharp 1-quad red/green door arrows never dim.
+        vec3 box_lo = max(min(mu - 1.25 * sigma, c0), vec3(0.0));
+        vec3 box_hi = max(mu + 1.25 * sigma, c0);
+
+        vec3 hist_rad;
+        float hist_t;
+        bool hist_ok = hist_valid && glass_reproject_history(p, v, curr.a, true, base, half_sz, hist_rad, hist_t);
+        if (hist_ok)
+        {
+            vec3 clamped_hist = clamp(hist_rad, box_lo, box_hi);
+            out_rad = mix(c0, clamped_hist, 0.60);
+        }
+        else
+            out_rad = c0;
+        out_t = curr.a;
+    }
+    else
+    {
+        // Non-traced parity quad (or rare ray-buffer overflow): gather 4 cardinal traced neighbors.
+        const ivec2 card[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        vec3 rad_sum = vec3(0.0);
+        float t_sum = 0.0;
+        float w_sum = 0.0;
+        vec3 min_c = vec3(1.0e9);
+        vec3 max_c = vec3(0.0);
+
+        for (int ci = 0; ci < 4; ++ci)
+        {
+            ivec2 nq = quad_coord + card[ci];
+            if (any(lessThan(nq, quad_min)) || any(greaterThanEqual(nq, quad_max)))
+                continue;
+            ivec2 nc = lid + card[ci];
+            vec4 nc_val;
+            float w = 0.0;
+            if (nc.x >= 0 && nc.x < 8 && nc.y >= 0 && nc.y < 8)
+            {
+                vec4 np = s_pos[nc.y][nc.x];
+                if (!(np.w > 0.0))
+                    continue;
+                nc_val = s_curr[nc.y][nc.x];
+                if (!(nc_val.a > 0.0))
+                    continue;
+                vec3 dp = np.xyz - p;
+                float d2 = dot(dp, dp);
+                if (d2 > 4.0 * plane_tol2)
+                    continue;
+                float w_pos = exp(-d2 / max(plane_tol2, 1.0e-6));
+                float w_dir = smoothstep(0.50, 0.96, clamp(dot(s_dir[nc.y][nc.x].xyz, l), 0.0, 1.0));
+                w = max(w_pos * w_dir, 1.0e-3);
+            }
+            else
+            {
+                nc_val = texelFetch(lt2_float[LT2_REFLECT_GLASS_CURR], nq, 0);
+                if (!(nc_val.a > 0.0) || any(isnan(nc_val)) || any(isinf(nc_val)))
+                    continue;
+                w = 0.75;
+            }
+            vec3 c = max(nc_val.rgb, vec3(0.0));
+            rad_sum += c * w;
+            t_sum += nc_val.a * w;
+            w_sum += w;
+            min_c = min(min_c, c);
+            max_c = max(max_c, c);
+        }
+
+        if (w_sum > 0.0)
+        {
+            vec3 spatial_avg = rad_sum / w_sum;
+            float t_est = t_sum / w_sum;
+            vec3 hist_rad;
+            float hist_t;
+            bool hist_ok = hist_valid && glass_reproject_history(p, v, t_est, true, base, half_sz, hist_rad, hist_t);
+            if (hist_ok)
+            {
+                // Tight cardinal neighborhood clamp expanded by 5% to keep thin red/green door arrows sharp.
+                vec3 pad = max((max_c - min_c) * 0.05, vec3(0.01));
+                vec3 clamped_hist = clamp(hist_rad, max(min_c - pad, vec3(0.0)), max_c + pad);
+                out_rad = mix(spatial_avg, clamped_hist, 0.75);
+                out_t = mix(t_est, hist_t, 0.50);
+            }
+            else
+            {
+                out_rad = spatial_avg;
+                out_t = t_est;
+            }
+        }
+        else if (hist_valid)
+        {
+            // Isolated 1-quad glass sliver with no cardinal traced neighbors: recover previous frame history.
+            vec3 hist_rad;
+            float hist_t;
+            if (glass_reproject_history(p, v, 0.0, false, base, half_sz, hist_rad, hist_t))
+            {
+                out_rad = hist_rad;
+                out_t = hist_t;
+            }
+        }
+    }
+
+    out_rad = rwf_glass_clamp_rad(out_rad);
+    imageStore(lt2_float_out[LT2_REFLECT_GLASS_HIST_CURR], quad_coord,
+        vec4(out_rad, out_t > 0.0 ? clamp(out_t, 0.01, 64.0) : 0.0));
+    rwf_glass_composite_quad(base, quad_mask, p, l, out_rad, own.viewport, own.block.w);
+}

@@ -60,11 +60,9 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
 		{
 			0x0u, 0x1u, 0x2u, 0x3u, 0x10u, 0x11u, 0x12u, 0x13u,
-			0x8u, 0x9u, 0xau, 0xbu, 0x18u, 0x19u, 0x1au, 0x1bu,
-			0x4u, 0x5u, 0x6u, 0x7u, 0x14u, 0x15u, 0x16u, 0x17u,
-			0xcu, 0xdu, 0xeu, 0xfu, 0x1cu, 0x1du, 0x1eu, 0x1fu
+			0x8u, 0x9u, 0xau, 0xbu, 0x18u, 0x19u, 0x1au, 0x1bu
 		},
-		32
+		16
 	},
 	{
 		PT_K_WF_DI_VIS,
@@ -72,6 +70,13 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		PT_KF_WAVE32,
 		{ 0u },
 		0
+	},
+	{
+		PT_K_WF_BOUNCE_RAYGEN,
+		"lt2_pt_wf_bounce_raygen.comp",
+		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		{ 0x0u, 0x1u, 0x2u, 0x3u, 0x4u, 0x5u, 0x6u, 0x7u },
+		8
 	},
 	{
 		PT_K_WF_DI_FUSED_DECOUPLED,
@@ -353,6 +358,13 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		0
 	},
 	{
+		PT_K_REFLECT_GLASS_RESOLVE,
+		"lt2_reflect_glass_resolve.comp",
+		PT_KF_WAVE32,
+		{ 0u },
+		0
+	},
+	{
 		PT_K_REFLECT_GLASS_ANCHOR,
 		"lt2_reflect_glass_anchor.comp",
 		PT_KF_NONE,
@@ -573,6 +585,7 @@ void pt_registry_prepare_glass(void)
 	pt_prepare_one(PT_K_REFLECT_GLASS_TRACE);
 	pt_prepare_one(PT_K_REFLECT_GLASS_SHADE_BSP);
 	pt_prepare_one(PT_K_REFLECT_GLASS_SHADE_MODEL);
+	pt_prepare_one(PT_K_REFLECT_GLASS_RESOLVE);
 	pt_prepare_one(PT_K_REFLECT_GLASS_ANCHOR);
 	pt_prepare_one(PT_K_GLASS);
 	pt_prepare_one(PT_K_GLASS_TRACE);
@@ -600,10 +613,13 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 		0xbu, 0x1bu, 0x2bu, 0x3bu,
 		0x4bu, 0x5bu, 0x6bu, 0x7bu
 	};
+	static const uint32_t bounce_base[2] = { 0x0u, 0x1u };
+	static const uint32_t bounce_rr[2] = { 0x4u, 0x5u };
+	static const uint32_t bounce_sort_base[2] = { 0x2u, 0x3u };
+	static const uint32_t bounce_sort_rr[2] = { 0x6u, 0x7u };
 	static const uint32_t fused_di_base[2] = { 0x32u, 0x33u };
 	static const uint32_t air_pt_specs[8] = { 0x1u, 0x3u, 0x5u, 0x7u, 0x9u, 0xbu, 0xdu, 0xfu };
 	static const uint32_t air_hybrid_specs[8] = { 0x0u, 0x2u, 0x4u, 0x6u, 0x8u, 0xau, 0xcu, 0xeu };
-	int i;
 
 	if (!sources_only)
 		pt_prepare_one(PT_K_FINAL);
@@ -632,15 +648,14 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_dec_base, 8);
 				if (rr_capable)
 					pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_dec_rr, 8);
+				pt_prepare_specs(PT_K_WF_BOUNCE_RAYGEN, bounce_base, 2);
+				if (rr_capable)
+					pt_prepare_specs(PT_K_WF_BOUNCE_RAYGEN, bounce_rr, 2);
 				if (ray_sort)
 				{
-					for (i = 0; i < 8; i++)
-						pt_prepare_spec(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_dec_base[i] | 4u);
+					pt_prepare_specs(PT_K_WF_BOUNCE_RAYGEN, bounce_sort_base, 2);
 					if (rr_capable)
-					{
-						for (i = 0; i < 8; i++)
-							pt_prepare_spec(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_dec_rr[i] | 4u);
-					}
+						pt_prepare_specs(PT_K_WF_BOUNCE_RAYGEN, bounce_sort_rr, 2);
 				}
 				if (fused_dec_on)
 				{

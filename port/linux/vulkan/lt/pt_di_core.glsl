@@ -1,7 +1,8 @@
-// Single-source Wavefront Direct Illumination (DI) core shared by:
+// Single-source Wavefront Direct Illumination (DI) & Bounce core shared by:
 //   - lt2_pt_wf_di_unified.comp        (PT_DI_NEED_STAGE1A + PT_DI_HAS_VIS_MASK; Ada Stage 1A)
-//   - lt2_pt_wf_di_shade_unified.comp  (PT_DI_NEED_STAGE1B; Ada Stage 1B, always decoupled)
+//   - lt2_pt_wf_di_shade_unified.comp  (PT_DI_NEED_STAGE1B [+ PT_DI_NEED_BOUNCE when !WF_DECOUPLED_VIS])
 //   - lt2_pt_wf_di_fused_decoupled.comp (PT_DI_NEED_STAGE1A + PT_DI_NEED_STAGE1B; RDNA 3.5 Wave32)
+//   - lt2_pt_wf_bounce_raygen.comp     (PT_DI_NEED_BOUNCE; dedicated Stage 2A overlapped with di_vis)
 //
 // Zero rayQueryEXT instructions anywhere in this file: all shadow visibility rays are
 // compacted into WF_BUF_HITS / WF_BUF_RESULTS / WF_BUF_MODEL_META for lt2_pt_wf_di_vis.comp.
@@ -1866,6 +1867,32 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
     }
 }
 
+void di_record_saw_sky(bool saw_sky)
+{
+    uint curr_vis = 272u + (own.seed.x & 1u) * 2u;
+    if (any(notEqual(subgroupBallot(saw_sky), uvec4(0u))) && subgroupElect())
+    {
+        lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
+        lt2_buffers[WF_BUF_COUNTS].words[curr_vis] = 1u;
+    }
+}
+
+// Pass the 6-bit DI history / GI-defer bounce hint from Stage 1B to Stage 2A via
+// WF_BUF_PIXEL_MAP (unread by Stage 1C di_vis, so di_vis || bounce_raygen overlap safely).
+void di_write_bounce_hint(ivec2 pixel, bool spec_rr, uint di_hist_M, bool gi_defer_px, bool transient)
+{
+    bool half_res_buf = !spec_rr && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
+    if (!half_res_buf || wf_gi_half_anchor(pixel))
+    {
+        uint hint = (di_hist_M & 0x1Fu) | ((gi_defer_px && !transient) ? 0x20u : 0u);
+        lt2_buffers[WF_BUF_PIXEL_MAP].words[wf_pmap_index(pixel)] = hint;
+    }
+}
+
+#endif // PT_DI_NEED_STAGE1B
+
+#ifdef PT_DI_NEED_BOUNCE
+
 // Generate 0..3 primary bounce rays into r0..r2 (leaving them untouched until this phase).
 void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
     bool checker, bool quad_di, bool restir_gi, bool restir_spec, bool ray_sort,
@@ -2079,19 +2106,32 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
         imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], wf_res_coord(pixel), uvec4(0u));
 }
 
+void di_write_pmap_word(ivec2 pixel, bool saw_sky, bool skip_pmap, bool spec_prim_rad,
+    uint first_ray, uint ray_count, uint samples, bool is_fp_pixel,
+    bool gi_eligible, bool spec_eligible, bool rough_spec_fold, bool zero_spec_draw)
+{
+    WF_RECORD(pixel, 15u, vec4(ray_count, samples, gi_eligible, spec_eligible));
+    if (!(spec_prim_rad &&
+        (own.seed.w & (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF | WF_FLAG_RR)) == (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF) &&
+        (skip_pmap || (saw_sky && !wf_gi_half_anchor(pixel))) && ray_count == 0u))
+    {
+        uint local_idx = wf_pmap_index(pixel);
+        lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
+            (first_ray & WF_PMAP_FIRST_RAY_MASK) |
+            (zero_spec_draw ? WF_PMAP_FLAG_SPEC_ZERO_DRAW : 0u) |
+            ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
+            (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
+            (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u) |
+            (rough_spec_fold ? WF_PMAP_FLAG_ROUGH_FOLD : 0u);
+    }
+}
+
 // Workgroup ray compaction, WF_BUF_PIXEL_MAP write, WF_BUF_RAYS SoA store, and ray-sort histogram flush.
 void di_compact_and_write_rays(uint lid, bool in_stripe, ivec2 pixel, bool saw_sky, bool skip_pmap,
     bool ray_sort, bool spec_prim_rad, vec3 origin, uint ray_count, uint samples, uint ray_bucket,
     bool is_fp_pixel, bool gi_eligible, bool spec_eligible, bool rough_spec_fold, bool zero_spec_draw,
     uvec4 r0, uvec4 r1, uvec4 r2, uint r0_w1, uint r1_w1, uint r2_w1)
 {
-    uint curr_vis = 272u + (own.seed.x & 1u) * 2u;
-    if (any(notEqual(subgroupBallot(saw_sky), uvec4(0u))) && subgroupElect())
-    {
-        lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
-        lt2_buffers[WF_BUF_COUNTS].words[curr_vis] = 1u;
-    }
-
     uint local_off = 0u;
     if (ray_sort)
     {
@@ -2134,26 +2174,15 @@ void di_compact_and_write_rays(uint lid, bool in_stripe, ivec2 pixel, bool saw_s
 
     if (in_stripe)
     {
-        WF_RECORD(pixel, 15u, vec4(ray_count, samples, gi_eligible, spec_eligible));
         uint first_ray = ray_count > 0u ? ((ray_sort ? s_bucket_base[0] : s_bucket_base[ray_bucket]) + local_off) : 0u;
         if (first_ray >= own.wf.z)
             ray_count = 0u;
         else if (first_ray + ray_count > own.wf.z)
             ray_count = own.wf.z - first_ray;
 
-        if (!(spec_prim_rad &&
-            (own.seed.w & (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF | WF_FLAG_RR)) == (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF) &&
-            (skip_pmap || (saw_sky && !wf_gi_half_anchor(pixel))) && ray_count == 0u))
-        {
-            uint local_idx = wf_pmap_index(pixel);
-            lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
-                (first_ray & WF_PMAP_FIRST_RAY_MASK) |
-                (zero_spec_draw ? WF_PMAP_FLAG_SPEC_ZERO_DRAW : 0u) |
-                ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
-                (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
-                (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u) |
-                (rough_spec_fold ? WF_PMAP_FLAG_ROUGH_FOLD : 0u);
-        }
+        di_write_pmap_word(pixel, saw_sky, skip_pmap, spec_prim_rad,
+            first_ray, ray_count, samples, is_fp_pixel,
+            gi_eligible, spec_eligible, rough_spec_fold, zero_spec_draw);
 
         if (ray_count > 0u)
         {
@@ -2184,4 +2213,4 @@ void di_compact_and_write_rays(uint lid, bool in_stripe, ivec2 pixel, bool saw_s
     }
 }
 
-#endif // PT_DI_NEED_STAGE1B
+#endif // PT_DI_NEED_BOUNCE

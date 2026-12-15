@@ -72,6 +72,7 @@
 // pure path-traced mode: SHaRC radiance cache is live in LT2_BUFFER_OWN_STILL + 0 (no bake/probes)
 #define LT2_REFLECT_PT_SHARC 32u
 #define LT2_REFLECT_INTEGRATED 64u
+#define LT2_REFLECT_GLASS_TEMPORAL 128u
 // the debug views: the selection (green chosen; red a specular lobe below the threshold; blue a specular albedo but no
 // lobe in the guides), the reflection as traced before the compose's product, the hits' kinds (green the structure lit
 // by the bake, red the structure not, cyan an object lit by the probes, magenta an object not, blue the sky, yellow a
@@ -618,7 +619,7 @@ vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
 #define LT2_LAMP_BVH_HEADER     16u
 #define LT2_LAMP_BVH_NODE_WORDS 8u
 
-float lt2_reflect_bvh_importance(uint grid_buf, uint node_idx, vec3 p, vec3 n, bool has_normal, out uint meta)
+float lt2_reflect_bvh_importance(uint grid_buf, uint node_idx, uint aabb_at, vec3 p, vec3 n, bool has_normal, out uint meta)
 {
     uint base = LT2_LAMP_BVH_HEADER + node_idx * LT2_LAMP_BVH_NODE_WORDS;
     vec4 cr = uintBitsToFloat(uvec4(
@@ -630,25 +631,50 @@ float lt2_reflect_bvh_importance(uint grid_buf, uint node_idx, vec3 p, vec3 n, b
     meta = lt2_buffers[grid_buf].words[base + 7u];
     if (!(flux > 0.0))
         return 0.0;
+    vec3 ext = vec3(cr.w);
+    if (aabb_at != 0u)
+    {
+        uint ebase = aabb_at + node_idx * 2u;
+        vec2 exy = unpackHalf2x16(lt2_buffers[grid_buf].words[ebase + 0u]);
+        vec2 ez0 = unpackHalf2x16(lt2_buffers[grid_buf].words[ebase + 1u]);
+        ext = vec3(exy.x, exy.y, ez0.x);
+    }
     vec3 v = cr.xyz - p;
-    float d2 = dot(v, v);
-    float inv_d = inversesqrt(max(d2, 1.0e-12));
-    float d = d2 * inv_d;
-    float r = cr.w;
-    float d_min = max(d - r, 0.0);
-    float inv_d2 = 1.0 / max(d_min * d_min, 0.25);
-    float sin_u = min(r * inv_d, 1.0);
-    vec3 dir = v * inv_d;
-    float geo_n = has_normal ? clamp(dot(n, dir) + sin_u, 0.04, 1.0) : 1.0;
+    vec3 dv = max(abs(v) - ext, vec3(0.0));
+    float d_box2 = dot(dv, dv);
+    float inv_d2 = 1.0 / max(d_box2, 0.25);
+    bool outside = d_box2 > 1.0e-12;
+    float inv_d_box = outside ? inversesqrt(d_box2) : 0.0;
+
+    // Strictly conservative AABB hyperplane upper bound on max_{x in AABB} dot(n, normalize(x - p)).
+    float geo_n = 1.0;
+    if (has_normal && outside)
+    {
+        float h_n = dot(n, v) + dot(abs(n), ext);
+        float cos_n = h_n > 0.0 ? (h_n * inv_d_box) : 0.0;
+        geo_n = clamp(cos_n, 0.04, 1.0);
+    }
+
     float emit_att = 1.0;
     if ((meta & 0x40000000u) == 0u)
     {
         vec2 st = unpackSnorm2x16(lt2_buffers[grid_buf].words[base + 6u]);
-        if (st.y > -0.99)
+        if (st.y > -0.99 && outside)
         {
             vec3 axis = lt2_unfold(unpackSnorm2x16(lt2_buffers[grid_buf].words[base + 5u]));
-            float cos_max = clamp(dot(axis, -dir) + sin_u + st.x, -1.0, 1.0);
-            emit_att = cos_max <= st.y ? ((d <= r + 0.5) ? 0.01 : 0.0) : max(cos_max, 0.05);
+            float h_e = dot(axis, -v) + dot(abs(axis), ext);
+            float cos_axis;
+            if (h_e >= 0.0)
+                cos_axis = min(h_e * inv_d_box, 1.0);
+            else
+            {
+                vec3 dv_max = abs(v) + ext;
+                cos_axis = max(h_e * inversesqrt(max(dot(dv_max, dv_max), 1.0e-12)), -1.0);
+            }
+            float sin_a = sqrt(max(1.0 - cos_axis * cos_axis, 0.0));
+            float cos_o = sqrt(max(1.0 - st.x * st.x, 0.0));
+            float cos_max = (cos_axis >= cos_o) ? 1.0 : clamp(cos_axis * cos_o + sin_a * st.x, -1.0, 1.0);
+            emit_att = cos_max <= st.y ? ((d_box2 <= 0.25) ? 0.01 : 0.0) : max(cos_max, 0.05);
         }
     }
     return flux * inv_d2 * geo_n * emit_att;
@@ -657,6 +683,7 @@ float lt2_reflect_bvh_importance(uint grid_buf, uint node_idx, vec3 p, vec3 n, b
 uint lt2_reflect_bvh_draw(uint grid_buf, vec3 p, vec3 n, bool has_normal, float u, out float pdf)
 {
     uint node = lt2_buffers[grid_buf].words[3u];
+    uint aabb_at = lt2_buffers[grid_buf].words[7u];
     uint meta = lt2_buffers[grid_buf].words[LT2_LAMP_BVH_HEADER + node * LT2_LAMP_BVH_NODE_WORDS + 7u];
     pdf = 1.0;
     for (int depth = 0; depth < 40; ++depth)
@@ -666,8 +693,8 @@ uint lt2_reflect_bvh_draw(uint grid_buf, vec3 p, vec3 n, bool has_normal, float 
         uint left = meta & 0x7FFFu;
         uint right = (meta >> 15u) & 0x7FFFu;
         uint meta_l, meta_r;
-        float il = lt2_reflect_bvh_importance(grid_buf, left, p, n, has_normal, meta_l);
-        float ir = lt2_reflect_bvh_importance(grid_buf, right, p, n, has_normal, meta_r);
+        float il = lt2_reflect_bvh_importance(grid_buf, left, aabb_at, p, n, has_normal, meta_l);
+        float ir = lt2_reflect_bvh_importance(grid_buf, right, aabb_at, p, n, has_normal, meta_r);
         float tot = il + ir;
         if (!(tot > 0.0))
         {
@@ -1395,7 +1422,7 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         // LOD-shell snaps, zero disco-ball flicker in dark alcoves). Converged SHaRC (>= 16 samples)
         // is blended smoothly only for the low-frequency indirect bounce residual.
         lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
-            (flags & LT2_REFLECT_INTEGRATED) != 0u, lamp_fill);
+            (flags & (LT2_REFLECT_INTEGRATED | LT2_REFLECT_GLASS_TEMPORAL)) != 0u, lamp_fill);
         vec3 bounce = min(lamp_fill * 0.16, vec3(0.36));
         vec3 sky_gi = suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0);
         if (sharc_gi_ok)
@@ -1453,7 +1480,7 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         if (!had_gi)
         {
             lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
-            (flags & LT2_REFLECT_INTEGRATED) != 0u, lamp_fill);
+            (flags & (LT2_REFLECT_INTEGRATED | LT2_REFLECT_GLASS_TEMPORAL)) != 0u, lamp_fill);
             if (sharc_gi_ok)
             {
                 vec3 cached_rad;
@@ -1484,7 +1511,7 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         if (!had_gi)
         {
             lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask,
-            (flags & LT2_REFLECT_INTEGRATED) != 0u, lamp_fill);
+            (flags & (LT2_REFLECT_INTEGRATED | LT2_REFLECT_GLASS_TEMPORAL)) != 0u, lamp_fill);
             if (sharc_gi_ok)
             {
                 vec3 cached_rad;

@@ -1,8 +1,10 @@
 // Single-Pass Zero-rayQueryEXT Fused Primary DI + 0-Cycle 8x8 LDS Spatial Reuse
-// + Decoupled Visibility Compaction + Bounce RayGen (AMD RDNA 3.5 Wave32 Stage 1A+1B).
+// + Decoupled Visibility Compaction (AMD RDNA 3.5 Wave32 Stage 1A+1B, DI-only).
 //
 // Shares 100% of DI math with Ada's split path via pt_di_core.glsl while replacing
 // WF_IMG_DI_RES_TEMP VRAM round-trips with a 1.5 KB 8x8 LDS tile exchange.
+// Bounce raygen & compaction run in dedicated lt2_pt_wf_bounce_raygen.comp (overlapped
+// with Stage 1C lt2_pt_wf_di_vis.comp), keeping only 1.5 KB LDS and zero bounce VGPRs.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -24,7 +26,6 @@
 #define WF_NO_PRIMARY_VIS
 #define WF_NEED_UNIFIED_DI
 #include "lt2_pt_wf_common.glsl"
-#define WF_QUEUE_BUCKETS WF_RAY_BUCKETS
 #include "lt2_pt_wf_budget.glsl"
 #include "lt2_pt_wf_di_helpers.glsl"
 
@@ -47,11 +48,9 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_REGIR        ((LT2_SPEC_FLAGS & 32u) != 0u)
 #define SPEC_HAS_SUN      ((LT2_SPEC_FLAGS & 64u) != 0u)
 
-// 1.5 KB 0-cycle 8x8 LDS tile for spatial reuse (zero VRAM neighbor reads) + ray compaction.
+// 1.5 KB 0-cycle 8x8 LDS tile for spatial reuse (zero VRAM neighbor reads, zero ray-compaction LDS).
 shared uvec4 s_di_surf[64];
 shared uvec2 s_di_res[64];
-shared uint s_bucket_base[WF_RAY_BUCKETS];
-shared uint s_hist[WF_RAY_SORT_BINS];
 
 #define PT_DI_NEED_STAGE1A
 #define PT_DI_NEED_STAGE1B
@@ -81,24 +80,12 @@ void main()
 
     bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
-    bool ray_sort = SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
-    bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
-    bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
     bool pt_native = (own.seed.w & WF_FLAG_PT_NATIVE_GBUF) != 0u;
 
     bool default_light = (own.read.y & 32) != 0;
     di_write_metadata_row(default_light, in_stripe, swz_gid, SPEC_PRIM_RAD);
     if (default_light)
         return;
-
-    // Zero compaction/histogram LDS in parallel with Phase 1 (synchronized by LDS spatial barrier).
-    if (lid < WF_RAY_BUCKETS)
-        s_bucket_count[lid] = 0u;
-    if (ray_sort)
-    {
-        s_hist[lid] = 0u;
-        s_hist[lid + 64u] = 0u;
-    }
 
     di_unpack_checker_partner(swz_gid, px_y, px_par, int(own.wf.y), in_stripe,
         checker, quad_di, pt_native, use_grid, rr_guides);
@@ -119,8 +106,8 @@ void main()
     }
     barrier();
 
-    // Phase 3 & 4: Reload PtVertex v from LDS surf0, run 0-cycle LDS spatial reuse,
-    // decoupled visibility compaction, and bounce raygen.
+    // Phase 3: Reload PtVertex v from LDS surf0, run 0-cycle LDS spatial reuse,
+    // decoupled visibility compaction, and emit 6-bit bounce hint for Stage 2A.
     uvec4 surf0 = s_di_surf[lid];
     uvec2 res0 = s_di_res[lid];
     bool gi_defer_px = (res0.y & WF_DI_PACK_GI_DEFER) != 0u;
@@ -129,20 +116,6 @@ void main()
     bool present = in_stripe && surf0.z != 0u &&
         wf_primary_vertex_from_surf(pixel, surf0, v, w_unused, g_unused);
 
-    uint ray_count = 0u;
-    uint samples = 0u;
-    uint ray_bucket = WF_RAY_BUCKETS - 1u;
-    bool is_fp_pixel = false;
-    bool gi_eligible = false;
-    bool spec_eligible = false;
-    bool rough_spec_fold = false;
-    bool zero_spec_draw = false;
-    bool skip_pmap = false;
-    vec3 origin = vec3(0.0);
-    // Uninitialized until Phase 4 so ACO/ptxas do NOT keep 15 VGPRs live across Phase 3.
-    uvec4 r0, r1, r2;
-    uint r0_w1, r1_w1, r2_w1;
-
     if (in_stripe && !present)
     {
         saw_sky = true;
@@ -150,7 +123,6 @@ void main()
     }
     else if (present)
     {
-        skip_pmap = (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
         bool transient = false;
         uint di_hist_M = 0u;
         {
@@ -231,20 +203,15 @@ void main()
                     static_di_est = min(W_final * chosen_target, 16.0);
             }
 
-            origin = wf_primary_origin(v.p, v.face, v.owner);
+            vec3 origin = wf_primary_origin(v.p, v.face, v.owner);
             di_emit_decoupled_vis(v, origin, pixel, di_px, swz_wg, count,
                 chosen_cls, chosen_idx, chosen_u_pack, chosen_src, W_final, static_di_est,
                 M_out, di_hist_M, own_verified_clear, empty_cell, SPEC_HAS_SUN, SPEC_PRIM_RAD, SPEC_HAS_CHANGING,
                 transient);
         }
 
-        di_emit_bounce_rays(v, origin, pixel, checker, quad_di, restir_gi, restir_spec, ray_sort,
-            transient, gi_defer_px, di_hist_M,
-            ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
-            rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
+        di_write_bounce_hint(pixel, SPEC_RR, di_hist_M, gi_defer_px, transient);
     }
 
-    di_compact_and_write_rays(lid, in_stripe, pixel, saw_sky, skip_pmap, ray_sort, SPEC_PRIM_RAD,
-        origin, ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
-        rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
+    di_record_saw_sky(saw_sky);
 }
