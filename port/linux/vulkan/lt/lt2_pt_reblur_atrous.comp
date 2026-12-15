@@ -95,6 +95,15 @@ float reblur_decode_len_s(uint e)
     return (hi <= 1u) ? float(hi) : float(hi) * 2.0;
 }
 
+// Must match reblur_pack_thit8() in lt2_pt_reblur_temporal.comp.
+float reblur_unpack_thit8(float u)
+{
+    if (!(u > (0.5 / 255.0)))
+        return 0.0;
+    float l = max(u * 255.0 - 1.0, 0.0) * (1.0 / 254.0);
+    return exp2(l * 20.0 - 8.0);
+}
+
 // Must match reblur_owner_tag5() in lt2_pt_reblur_temporal.comp.
 uint reblur_owner_tag5(uint owner)
 {
@@ -371,7 +380,7 @@ void main()
     uint len_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_CURR, p).x;
     float len_d = reblur_decode_len_d(len_pk);
     float len_s = reblur_decode_len_s(len_pk);
-    float t_hit_spec = px_has_spec ? max(lt2_fetch(PT_IMG_REBLUR_MOM_CURR, p).w, 0.0) : 0.0;
+    float t_hit_spec = px_has_spec ? reblur_unpack_thit8(lt2_fetch(PT_IMG_REBLUR_MOM_CURR, p).w) : 0.0;
 
     f16vec3 center_diff = f16vec3(clamp(max(center_diff_rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
     f16vec3 center_spec = px_has_spec

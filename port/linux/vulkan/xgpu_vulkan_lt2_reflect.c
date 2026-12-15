@@ -31,9 +31,12 @@ word a pixel.
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_lt_lights.h"
 #include "pt/pt_registry.h"
 #include "host.h"
+#include "xgpu.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,7 +100,7 @@ static struct
 	struct xgpu_vulkan_lt2_frame kept;
 	struct xgpu_vulkan_lt2_common kept_common;
 	uint64_t kept_serial, kept_frame, last_used_frame;
-	int kept_valid, kept_pt_mode, kept_camera_valid;
+	int kept_valid, kept_pt_mode, kept_camera_valid, kept_glass_direct_lights;
 	float kept_jitter_ndc[2];
 	float kept_camera[4][4];
 	struct xgpu_vulkan_image *glass_light, *glass_ratio, *glass_zero;
@@ -275,6 +278,8 @@ static void lt2_reflect_mirrors(struct xgpu_vulkan_lt2_frame *frame, uint32_t ca
 		LT2_REFLECT_MIRROR_HEADER * 4u, &own, sizeof(own), written, 1);
 }
 
+static int lt2_reflect_has_glass_direct_lights(const struct xgpu_vulkan_lt2_frame *frame);
+
 void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	uint32_t groups[3], capacity = frame->common->lane[LT2_LANE_REFLECT][1];
@@ -403,7 +408,80 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 	reflect.kept_frame = xgpu_vulkan_frame_number();
 	reflect.kept_valid = 1;
 	reflect.kept_pt_mode = 0;
+	reflect.kept_glass_direct_lights = lt2_reflect_has_glass_direct_lights(frame);
 	reflect.kept_jitter_ndc[0] = reflect.kept_jitter_ndc[1] = 0.0f;
+}
+
+static int lt2_reflect_has_glass_direct_lights(const struct xgpu_vulkan_lt2_frame *frame)
+{
+	int window, listed = 0, lamp_count = 0, i;
+	const struct xgpu_stream_lt_light *list;
+
+	if (!frame || !frame->common || frame->common->lane[LT2_LANE_LIGHTS][1] == 0u)
+		return 0;
+	window = xgpu_vulkan_lt_lights_window();
+	if (window < 0)
+		return 1;
+	(void)xgpu_vulkan_lt_object_lamps(window, &lamp_count);
+	if (lamp_count > 0)
+		return 1;
+	list = xgpu_vulkan_lt_lights(window, &listed, NULL);
+	if (list)
+	{
+		for (i = 0; i < listed; i++)
+		{
+			const struct xgpu_stream_lt_light *r = &list[i];
+
+			if (r->kind != XGPU_LT_LIGHT_POINT && r->kind != XGPU_LT_LIGHT_SPOT &&
+				r->kind != XGPU_LT_LIGHT_PANEL)
+				continue;
+			if (!(r->power[0] > 0.0f || r->power[1] > 0.0f || r->power[2] > 0.0f))
+				continue;
+			if ((r->flags & XGPU_LT_LIGHT_NO_SPECULAR) != 0u)
+				continue;
+			if ((r->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_FIXTURE ||
+				(r->flags & XGPU_LT_LIGHT_BAKED) != 0u)
+				continue;
+			if ((r->flags & XGPU_LT_LIGHT_GLOWING_EMITTER) != 0u &&
+				(r->flags & XGPU_LT_LIGHT_PROJECTILE) == 0u)
+				continue;
+			if (!(r->flags & XGPU_LT_LIGHT_UNSTABLE_ID) && xgpu_vulkan_lt_light_still(window, i))
+				continue;
+			return 1;
+		}
+	}
+	if (frame->block)
+	{
+		int row;
+
+		for (row = 0; row < XGPU_DYNAMIC_LIGHTS_MAXIMUM; row++)
+		{
+			const float *pos = frame->block->position[row];
+			const float *col = frame->block->color[row];
+			int matched = 0;
+
+			if (!(fabsf(pos[3]) > 0.0f) || !(col[0] > 0.0f || col[1] > 0.0f || col[2] > 0.0f))
+				continue;
+			if (!list)
+				return 1;
+			for (i = 0; i < listed; i++)
+			{
+				float dx = list[i].position[0] - pos[0];
+				float dy = list[i].position[1] - pos[1];
+				float dz = list[i].position[2] - pos[2];
+
+				if (list[i].kind != XGPU_LT_LIGHT_DIRECTIONAL &&
+					dx * dx + dy * dy + dz * dz < 1.0e-6f)
+				{
+					matched = 1;
+					break;
+				}
+			}
+			if (!matched)
+				return 1;
+		}
+	}
+	return 0;
 }
 
 void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame, int pt_mode)
@@ -420,6 +498,7 @@ void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame, int pt_mo
 	reflect.kept_frame = xgpu_vulkan_frame_number();
 	reflect.kept_valid = 1;
 	reflect.kept_pt_mode = pt_mode;
+	reflect.kept_glass_direct_lights = lt2_reflect_has_glass_direct_lights(frame);
 	reflect.kept_jitter_ndc[0] = reflect.kept_jitter_ndc[1] = 0.0f;
 	if (frame->pass)
 	{
@@ -831,14 +910,16 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	/* (a layer the kernel can write: each texel it takes cleared, so the
 	stream clears the layer whole once a submission, not at each draw;
 	bit 1 signals LT2_BUFFER_OWN_DIRECT holds wavefront sky/sun visibility counts;
-	bit 3 temporal glass checkerboard, bit 4 parity, bit 5 history valid) */
+	bit 3 temporal glass checkerboard, bit 4 parity, bit 5 history valid,
+	bit 8 skips analytic direct-light grid lookups when zero non-geometry lights exist) */
 	if (use_wf_glass || use_wf_water)
 	{
 		struct xgpu_vulkan_capabilities r_caps;
 
 		xgpu_vulkan_capabilities(&r_caps);
 		own[5] = clear_layer | 2 | (!r_caps.pt_recommended ? 4 : 0) |
-			(use_temporal_glass ? (8 | ((int32_t)glass_parity << 4) | (glass_hist_valid ? 32 : 0)) : 0);
+			(use_temporal_glass ? (8 | ((int32_t)glass_parity << 4) | (glass_hist_valid ? 32 : 0)) : 0) |
+			(use_wf_glass && !reflect.kept_glass_direct_lights ? 256 : 0);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, wf_counts);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 1, wf_rays);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 2, wf_hits);

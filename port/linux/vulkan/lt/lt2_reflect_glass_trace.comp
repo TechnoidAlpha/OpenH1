@@ -22,7 +22,7 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 shared vec4 s_qpos[8][8];
-shared vec4 s_qdir[8][8];
+shared vec3 s_qdir[8][8];
 shared uint s_warp_any[4];
 
 void main()
@@ -32,6 +32,7 @@ void main()
     // half-width temporal checkerboard tracing (own.block.y bit 3) feeding lt2_reflect_glass_resolve.comp.
     bool temporal_glass = (own.block.y & 8) != 0;
     uint frame_parity = uint((own.block.y >> 4) & 1);
+    bool allow_direct_lights = ((own.block.y & 256) == 0) && (pass.lane[LT2_LANE_LIGHTS].y != 0u);
     ivec2 quad_min = own.rectangle.xy >> 1;
     ivec2 quad_max = (own.rectangle.zw + 1) >> 1;
     ivec2 quad_coord;
@@ -51,22 +52,42 @@ void main()
     uint max_slots = uint(own.block.x);
     bool in_quad_bounds = !temporal_glass || (quad_coord.x < quad_max.x && quad_coord.y < quad_max.y);
 
+    // Phase 1: Issue all 4 glass_layer fetches BEFORE any imageStore clear to avoid
+    // read-after-write aliasing serialization on LT2_REFLECT_GLASS_LAYER.
+    uvec4 lw[4];
+    uint in_mask = 0u;
+    if (in_quad_bounds)
+    {
+        for (uint qi = 0u; qi < 4u; ++qi)
+        {
+            ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
+            if (all(greaterThanEqual(qpx, own.rectangle.xy)) && all(lessThan(qpx, own.rectangle.zw)))
+            {
+                in_mask |= (1u << qi);
+                lw[qi] = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], qpx, 0);
+            }
+            else
+                lw[qi] = uvec4(0u);
+        }
+    }
+
     uint quad_mask = 0u;
+    uint dirty_mask = 0u;
     vec3 p_sum = vec3(0.0);
     vec3 l_sum = vec3(0.0);
     vec3 p_first = vec3(0.0);
     float valid_count = 0.0;
     float first_tol2 = 0.0;
-    for (uint qi = 0u; in_quad_bounds && qi < 4u; ++qi)
+    for (uint qi = 0u; in_mask != 0u && qi < 4u; ++qi)
     {
-        ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
-        if (any(lessThan(qpx, own.rectangle.xy)) || any(greaterThanEqual(qpx, own.rectangle.zw)))
+        if (((in_mask >> qi) & 1u) == 0u)
             continue;
-        uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], qpx, 0);
-        bool dirty = false;
-        if (w.x != 0u || w.y != 0u || w.z != 0u)
+        uvec4 w = lw[qi];
+        if ((w.x | w.y | w.z | w.w) == 0u)
+            continue;
+        dirty_mask |= (1u << qi);
+        if ((w.x | w.y | w.z) != 0u)
         {
-            dirty = true;
             vec3 p_px = uintBitsToFloat(w.xyz);
             if (!any(isnan(p_px)) && !any(isinf(p_px)))
             {
@@ -93,10 +114,17 @@ void main()
                 }
             }
         }
-        else if (w.w != 0u)
-            dirty = true;
-        if (clear_layer && dirty)
-            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], qpx, uvec4(0u));
+    }
+    if (clear_layer && dirty_mask != 0u)
+    {
+        for (uint qi = 0u; qi < 4u; ++qi)
+        {
+            if (((dirty_mask >> qi) & 1u) != 0u)
+            {
+                ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
+                imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], qpx, uvec4(0u));
+            }
+        }
     }
 
     bool active_px = valid_count > 0.0;
@@ -106,9 +134,17 @@ void main()
     if (gl_SubgroupSize >= 64u && !sg_active)
         return;
 
-    vec3 p = active_px ? (p_sum / valid_count) : vec3(0.0);
-    s_qpos[lid.y][lid.x] = vec4(p, valid_count);
-    s_qdir[lid.y][lid.x] = vec4(l_sum, valid_count);
+    vec3 p = vec3(0.0);
+    if (active_px)
+    {
+        p = p_sum * (1.0 / valid_count);
+        s_qpos[lid.y][lid.x] = vec4(p, valid_count);
+        s_qdir[lid.y][lid.x] = l_sum;
+    }
+    else
+    {
+        s_qpos[lid.y][lid.x].w = 0.0;
+    }
     if (gl_SubgroupSize < 64u && gl_SubgroupInvocationID == 0u && gl_SubgroupID < 4u)
         s_warp_any[gl_SubgroupID] = sg_active ? 1u : 0u;
     barrier();
@@ -166,9 +202,8 @@ void main()
             vec3 dp = np.xyz - p;
             if (dot(dp, dp) > pane_tol2)
                 continue;
-            vec4 nd = s_qdir[nc.y][nc.x];
-            nbr_l_sum += nd.xyz;
-            nbr_count += nd.w;
+            nbr_l_sum += s_qdir[nc.y][nc.x];
+            nbr_count += np.w;
             if (ci == 0) { p_left = np.xyz; w_left = 1.0; }
             else if (ci == 1) { p_right = np.xyz; w_right = 1.0; }
             else if (ci == 2) { p_up = np.xyz; w_up = 1.0; }
@@ -243,7 +278,7 @@ void main()
             if (temporal_glass)
                 imageStore(lt2_float_out[LT2_REFLECT_GLASS_CURR], quad_coord, vec4(rwf_glass_clamp_rad(rad), 64.0));
             else
-                rwf_glass_composite_quad(base, quad_mask, p, l, rad, own.viewport, own.block.w);
+                rwf_glass_composite_quad_ex(base, quad_mask, p, l, rad, own.viewport, own.block.w, allow_direct_lights);
         }
         else
         {

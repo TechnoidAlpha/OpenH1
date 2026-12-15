@@ -22,17 +22,32 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-shared vec4 s_pos[8][8];
-shared vec4 s_dir[8][8];
-shared vec4 s_curr[8][8];
-shared uint s_warp_any[4];
+// Compact LDS layout (1,536 B total, down from 3,088 B = -50.3%):
+// - s_pos_dir: xyz = floatBitsToUint(p), w = octahedral snorm2x16(l) (0x80008000u = inactive).
+// - s_curr: lossless RGBA16F pack (packHalf2x16(curr.rg), packHalf2x16(curr.ba)).
+#define GLASS_LDS_INACTIVE 0x80008000u
+shared uvec4 s_pos_dir[8][8];
+shared uvec2 s_curr[8][8];
 
-bool glass_reproject_history(vec3 p, vec3 v, float t_est, bool check_t, ivec2 base, ivec2 half_sz,
-    out vec3 hist_rad, out float hist_t)
+struct GlassReprojParams
 {
-    hist_rad = vec3(0.0);
-    hist_t = 0.0;
-    vec3 p_virt = p + v * clamp(t_est, 0.0, 64.0);
+    bool ready;
+    vec3 c_axis_inv;
+    vec3 p_axis_inv;
+    vec3 c_r_inv;
+    vec3 c_d_inv;
+    vec3 p_r_inv;
+    vec3 p_d_inv;
+    vec2 vp_min;
+    vec2 vp_sz;
+    vec2 inv_vp_sz;
+    ivec2 q_hi;
+};
+
+GlassReprojParams glass_reproj_params(ivec2 half_sz)
+{
+    GlassReprojParams rp;
+    rp.ready = false;
     vec3 c_axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
     vec3 p_axis = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
     float c_axis2 = dot(c_axis, c_axis);
@@ -44,33 +59,52 @@ bool glass_reproject_history(vec3 p, vec3 v, float t_est, bool check_t, ivec2 ba
     if (!(c_axis2 > 1.0e-12) || !(p_axis2 > 1.0e-12) ||
         !(c_r2 > 1.0e-12) || !(c_d2 > 1.0e-12) ||
         !(p_r2 > 1.0e-12) || !(p_d2 > 1.0e-12))
+        return rp;
+    rp.ready = true;
+    rp.c_axis_inv = c_axis * (1.0 / c_axis2);
+    rp.p_axis_inv = p_axis * (1.0 / p_axis2);
+    rp.c_r_inv = pass.camera[2].xyz * (1.0 / c_r2);
+    rp.c_d_inv = pass.camera[3].xyz * (1.0 / c_d2);
+    rp.p_r_inv = pass.previous[2].xyz * (1.0 / p_r2);
+    rp.p_d_inv = pass.previous[3].xyz * (1.0 / p_d2);
+    rp.vp_min = vec2(own.viewport.xy);
+    rp.vp_sz = max(vec2(own.viewport.zw - own.viewport.xy), vec2(1.0));
+    rp.inv_vp_sz = 1.0 / rp.vp_sz;
+    rp.q_hi = half_sz - 1;
+    return rp;
+}
+
+bool glass_reproject_history(GlassReprojParams rp, vec3 p, vec3 v, float t_est, bool check_t, ivec2 base,
+    out vec3 hist_rad, out float hist_t)
+{
+    hist_rad = vec3(0.0);
+    hist_t = 0.0;
+    if (!rp.ready)
         return false;
 
+    vec3 p_virt = p + v * clamp(t_est, 0.0, 64.0);
     vec3 c_w = p_virt - pass.camera[0].xyz;
     vec3 p_w = p_virt - pass.previous[0].xyz;
-    float c_along = dot(c_w, c_axis) / c_axis2;
-    float p_along = dot(p_w, p_axis) / p_axis2;
+    float c_along = dot(c_w, rp.c_axis_inv);
+    float p_along = dot(p_w, rp.p_axis_inv);
     if (!(c_along > 1.0e-4) || !(p_along > 1.0e-4))
         return false;
 
-    vec2 c_scr = vec2(dot(c_w, pass.camera[2].xyz) / c_r2, dot(c_w, pass.camera[3].xyz) / c_d2) / c_along;
-    vec2 p_scr = vec2(dot(p_w, pass.previous[2].xyz) / p_r2, dot(p_w, pass.previous[3].xyz) / p_d2) / p_along;
-    vec2 vp_min = vec2(own.viewport.xy);
-    vec2 vp_sz = max(vec2(own.viewport.zw - own.viewport.xy), vec2(1.0));
-    vec2 curr_uv = (vec2(base) + 1.0 - vp_min) / vp_sz;
+    vec2 c_scr = vec2(dot(c_w, rp.c_r_inv), dot(c_w, rp.c_d_inv)) * (1.0 / c_along);
+    vec2 p_scr = vec2(dot(p_w, rp.p_r_inv), dot(p_w, rp.p_d_inv)) * (1.0 / p_along);
+    vec2 curr_uv = (vec2(base) + 1.0 - rp.vp_min) * rp.inv_vp_sz;
     vec2 prev_uv = curr_uv + 0.5 * (p_scr - c_scr);
     if (any(isnan(prev_uv)) || any(isinf(prev_uv)) ||
         any(lessThan(prev_uv, vec2(0.0))) || any(greaterThanEqual(prev_uv, vec2(1.0))))
         return false;
 
-    vec2 prev_px = vp_min + prev_uv * vp_sz;
+    vec2 prev_px = rp.vp_min + prev_uv * rp.vp_sz;
     vec2 prev_q = prev_px * 0.5 - 0.5;
-    ivec2 q_hi = half_sz - 1;
     // Fast 1-tap path on stationary/near-aligned reprojection (avoids 3 extra DRAM fetches).
     vec2 prev_r = round(prev_q);
     if (abs(prev_q.x - prev_r.x) < 0.03 && abs(prev_q.y - prev_r.y) < 0.03)
     {
-        ivec2 tq = clamp(ivec2(prev_r), ivec2(0), q_hi);
+        ivec2 tq = clamp(ivec2(prev_r), ivec2(0), rp.q_hi);
         vec4 h = texelFetch(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], tq, 0);
         if (!(h.a > 0.0) || any(isnan(h)) || any(isinf(h)))
             return false;
@@ -96,7 +130,7 @@ bool glass_reproject_history(vec3 p, vec3 v, float t_est, bool check_t, ivec2 ba
     for (int i = 0; i < 4; ++i)
     {
         ivec2 tq = q0 + off[i];
-        if (any(lessThan(tq, ivec2(0))) || any(greaterThan(tq, q_hi)))
+        if (any(lessThan(tq, ivec2(0))) || any(greaterThan(tq, rp.q_hi)))
             continue;
         vec4 h = texelFetch(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], tq, 0);
         if (!(h.a > 0.0) || any(isnan(h)) || any(isinf(h)))
@@ -132,6 +166,8 @@ void main()
     bool clear_layer = (own.block.y & 1) != 0;
     uint frame_parity = uint((own.block.y >> 4) & 1);
     bool hist_valid = (own.block.y & 32) != 0;
+    bool zero_inactive = (own.block.y & 128) != 0;
+    bool allow_direct_lights = ((own.block.y & 256) == 0) && (pass.lane[LT2_LANE_LIGHTS].y != 0u);
 
     ivec2 quad_min = own.rectangle.xy >> 1;
     ivec2 quad_max = (own.rectangle.zw + 1) >> 1;
@@ -139,7 +175,24 @@ void main()
     ivec2 base = quad_coord * 2;
     ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 
+    // Phase 1: Issue all 4 glass_layer fetches BEFORE any imageStore clear to avoid 4x
+    // serialized read-after-write hazards on LT2_REFLECT_GLASS_LAYER.
+    uvec4 lw[4];
+    uint in_mask = 0u;
+    for (uint qi = 0u; qi < 4u; ++qi)
+    {
+        ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
+        if (all(greaterThanEqual(qpx, own.rectangle.xy)) && all(lessThan(qpx, own.rectangle.zw)))
+        {
+            in_mask |= (1u << qi);
+            lw[qi] = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], qpx, 0);
+        }
+        else
+            lw[qi] = uvec4(0u);
+    }
+
     uint quad_mask = 0u;
+    uint dirty_mask = 0u;
     vec3 p_sum = vec3(0.0);
     vec3 l_sum = vec3(0.0);
     vec3 p_first = vec3(0.0);
@@ -147,14 +200,14 @@ void main()
     float first_tol2 = 0.0;
     for (uint qi = 0u; qi < 4u; ++qi)
     {
-        ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
-        if (any(lessThan(qpx, own.rectangle.xy)) || any(greaterThanEqual(qpx, own.rectangle.zw)))
+        if (((in_mask >> qi) & 1u) == 0u)
             continue;
-        uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], qpx, 0);
-        bool dirty = false;
-        if (w.x != 0u || w.y != 0u || w.z != 0u)
+        uvec4 w = lw[qi];
+        if ((w.x | w.y | w.z | w.w) == 0u)
+            continue;
+        dirty_mask |= (1u << qi);
+        if ((w.x | w.y | w.z) != 0u)
         {
-            dirty = true;
             vec3 p_px = uintBitsToFloat(w.xyz);
             if (!any(isnan(p_px)) && !any(isinf(p_px)))
             {
@@ -181,43 +234,55 @@ void main()
                 }
             }
         }
-        else if (w.w != 0u)
-            dirty = true;
-        if (clear_layer && dirty)
-            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], qpx, uvec4(0u));
     }
 
     bool active_px = valid_count > 0.0;
-    bool zero_inactive = (own.block.y & 128) != 0;
+    bool is_traced = ((uint(quad_coord.x) ^ uint(quad_coord.y) ^ frame_parity) & 1u) == 0u;
+    // Issue LT2_REFLECT_GLASS_CURR fetch BEFORE layer clears so read latency overlaps stores.
+    vec4 curr = (active_px && is_traced) ? texelFetch(lt2_float[LT2_REFLECT_GLASS_CURR], quad_coord, 0) : vec4(0.0);
+
+    if (clear_layer && dirty_mask != 0u)
+    {
+        for (uint qi = 0u; qi < 4u; ++qi)
+        {
+            if (((dirty_mask >> qi) & 1u) != 0u)
+            {
+                ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
+                imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], qpx, uvec4(0u));
+            }
+        }
+    }
+
     if (!active_px && zero_inactive && all(lessThan(quad_coord, quad_max)))
         imageStore(lt2_float_out[LT2_REFLECT_GLASS_HIST_CURR], quad_coord, vec4(0.0));
     bool sg_active = subgroupAny(active_px);
     if (gl_SubgroupSize >= 64u && !sg_active)
         return;
 
-    vec3 p = active_px ? (p_sum / valid_count) : vec3(0.0);
-    float l_len = length(l_sum);
-    vec3 l = (active_px && l_len > 1.0e-6) ? (l_sum / l_len) : vec3(0.0, 0.0, 1.0);
-    bool is_traced = ((uint(quad_coord.x) ^ uint(quad_coord.y) ^ frame_parity) & 1u) == 0u;
-    vec4 curr = (active_px && is_traced) ? texelFetch(lt2_float[LT2_REFLECT_GLASS_CURR], quad_coord, 0) : vec4(0.0);
-    if (any(isnan(curr)) || any(isinf(curr)))
-        curr = vec4(0.0);
-
-    s_pos[lid.y][lid.x] = vec4(p, valid_count);
-    s_dir[lid.y][lid.x] = vec4(l, is_traced ? 1.0 : 0.0);
-    s_curr[lid.y][lid.x] = curr;
-    if (gl_SubgroupSize < 64u && gl_SubgroupInvocationID == 0u && gl_SubgroupID < 4u)
-        s_warp_any[gl_SubgroupID] = sg_active ? 1u : 0u;
-    barrier();
-    if (gl_SubgroupSize < 64u)
+    vec3 p = vec3(0.0);
+    vec3 l = vec3(0.0, 0.0, 1.0);
+    if (active_px)
     {
-        uint wg_any = s_warp_any[0];
-        if (gl_NumSubgroups > 1u) wg_any |= s_warp_any[1];
-        if (gl_NumSubgroups > 2u) wg_any |= s_warp_any[2];
-        if (gl_NumSubgroups > 3u) wg_any |= s_warp_any[3];
-        if (wg_any == 0u)
-            return;
+        p = p_sum * (1.0 / valid_count);
+        float l_len2 = dot(l_sum, l_sum);
+        if (l_len2 > 1.0e-12)
+            l = l_sum * inversesqrt(l_len2);
+        if (any(isnan(curr)) || any(isinf(curr)))
+            curr = vec4(0.0);
+        uint w_dir = packSnorm2x16(rwf_fold(l));
+        if (w_dir == GLASS_LDS_INACTIVE)
+            w_dir = 0x80018001u;
+        s_pos_dir[lid.y][lid.x] = uvec4(floatBitsToUint(p), w_dir);
+        s_curr[lid.y][lid.x] = is_traced
+            ? uvec2(packHalf2x16(curr.rg), packHalf2x16(curr.ba))
+            : uvec2(0u);
     }
+    else
+    {
+        // Inactive thread/subgroup writes only 4 B sentinel, skipping all p/l/curr ALU & 44 B of LDS writes.
+        s_pos_dir[lid.y][lid.x].w = GLASS_LDS_INACTIVE;
+    }
+    barrier();
 
     if (!active_px)
         return;
@@ -241,13 +306,13 @@ void main()
             ivec2 nc = lid + card_n[ci];
             if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
                 continue;
-            vec4 np = s_pos[nc.y][nc.x];
-            if (!(np.w > 0.0))
+            uvec4 npd = s_pos_dir[nc.y][nc.x];
+            if (npd.w == GLASS_LDS_INACTIVE)
                 continue;
-            vec3 dp = np.xyz - p;
+            vec3 dp = uintBitsToFloat(npd.xyz) - p;
             if (dot(dp, dp) > plane_tol2)
                 continue;
-            nl_sum += s_dir[nc.y][nc.x].xyz;
+            nl_sum += lt2_unfold(unpackSnorm2x16(npd.w));
             nl_cnt += 1.0;
         }
         if (nl_cnt > 1.0 && dot(nl_sum, nl_sum) > 1.0e-8)
@@ -260,9 +325,13 @@ void main()
         }
     }
 
-    ivec2 half_sz = textureSize(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], 0);
-    vec3 out_rad = vec3(0.0);
-    float out_t = 0.0;
+    vec3 base_rad = vec3(0.0);
+    vec3 clamp_lo = vec3(0.0);
+    vec3 clamp_hi = vec3(1.0e9);
+    float t_est = 0.0;
+    float blend_w = 0.0;
+    float t_blend_w = 0.0;
+    bool check_t = true;
 
     if (is_traced && curr.a > 0.0)
     {
@@ -282,15 +351,16 @@ void main()
             vec4 nc_val;
             if (nc.x >= 0 && nc.x < 8 && nc.y >= 0 && nc.y < 8)
             {
-                vec4 np = s_pos[nc.y][nc.x];
-                if (!(np.w > 0.0))
+                uvec4 npd = s_pos_dir[nc.y][nc.x];
+                if (npd.w == GLASS_LDS_INACTIVE)
                     continue;
-                vec3 dp = np.xyz - p;
+                vec3 dp = uintBitsToFloat(npd.xyz) - p;
                 if (dot(dp, dp) > 2.25 * plane_tol2)
                     continue;
-                if (dot(s_dir[nc.y][nc.x].xyz, l) < 0.70)
+                if (dot(lt2_unfold(unpackSnorm2x16(npd.w)), l) < 0.70)
                     continue;
-                nc_val = s_curr[nc.y][nc.x];
+                uvec2 sc = s_curr[nc.y][nc.x];
+                nc_val = vec4(unpackHalf2x16(sc.x), unpackHalf2x16(sc.y));
                 if (!(nc_val.a > 0.0))
                     continue;
             }
@@ -308,23 +378,17 @@ void main()
             cnt += 1.0;
         }
 
-        vec3 mu = m1 / cnt;
-        vec3 sigma = sqrt(max(m2 / cnt - mu * mu, vec3(0.0)));
+        float inv_cnt = 1.0 / cnt;
+        vec3 mu = m1 * inv_cnt;
+        vec3 sigma = sqrt(max(m2 * inv_cnt - mu * mu, vec3(0.0)));
         // Guarantee clamp box always includes c0 so sharp 1-quad red/green door arrows never dim.
-        vec3 box_lo = max(min(mu - 1.25 * sigma, c0), vec3(0.0));
-        vec3 box_hi = max(mu + 1.25 * sigma, c0);
-
-        vec3 hist_rad;
-        float hist_t;
-        bool hist_ok = hist_valid && glass_reproject_history(p, v, curr.a, true, base, half_sz, hist_rad, hist_t);
-        if (hist_ok)
-        {
-            vec3 clamped_hist = clamp(hist_rad, box_lo, box_hi);
-            out_rad = mix(c0, clamped_hist, 0.60);
-        }
-        else
-            out_rad = c0;
-        out_t = curr.a;
+        base_rad = c0;
+        clamp_lo = max(min(mu - 1.25 * sigma, c0), vec3(0.0));
+        clamp_hi = max(mu + 1.25 * sigma, c0);
+        t_est = curr.a;
+        blend_w = 0.60;
+        t_blend_w = 0.0;
+        check_t = true;
     }
     else
     {
@@ -335,6 +399,7 @@ void main()
         float w_sum = 0.0;
         vec3 min_c = vec3(1.0e9);
         vec3 max_c = vec3(0.0);
+        float neg_inv_plane_tol2 = -1.0 / max(plane_tol2, 1.0e-6);
 
         for (int ci = 0; ci < 4; ++ci)
         {
@@ -346,18 +411,19 @@ void main()
             float w = 0.0;
             if (nc.x >= 0 && nc.x < 8 && nc.y >= 0 && nc.y < 8)
             {
-                vec4 np = s_pos[nc.y][nc.x];
-                if (!(np.w > 0.0))
+                uvec4 npd = s_pos_dir[nc.y][nc.x];
+                if (npd.w == GLASS_LDS_INACTIVE)
                     continue;
-                nc_val = s_curr[nc.y][nc.x];
-                if (!(nc_val.a > 0.0))
-                    continue;
-                vec3 dp = np.xyz - p;
+                vec3 dp = uintBitsToFloat(npd.xyz) - p;
                 float d2 = dot(dp, dp);
                 if (d2 > 4.0 * plane_tol2)
                     continue;
-                float w_pos = exp(-d2 / max(plane_tol2, 1.0e-6));
-                float w_dir = smoothstep(0.50, 0.96, clamp(dot(s_dir[nc.y][nc.x].xyz, l), 0.0, 1.0));
+                uvec2 sc = s_curr[nc.y][nc.x];
+                nc_val = vec4(unpackHalf2x16(sc.x), unpackHalf2x16(sc.y));
+                if (!(nc_val.a > 0.0))
+                    continue;
+                float w_pos = exp(d2 * neg_inv_plane_tol2);
+                float w_dir = smoothstep(0.50, 0.96, clamp(dot(lt2_unfold(unpackSnorm2x16(npd.w)), l), 0.0, 1.0));
                 w = max(w_pos * w_dir, 1.0e-3);
             }
             else
@@ -377,40 +443,49 @@ void main()
 
         if (w_sum > 0.0)
         {
-            vec3 spatial_avg = rad_sum / w_sum;
-            float t_est = t_sum / w_sum;
-            vec3 hist_rad;
-            float hist_t;
-            bool hist_ok = hist_valid && glass_reproject_history(p, v, t_est, true, base, half_sz, hist_rad, hist_t);
-            if (hist_ok)
-            {
-                // Tight cardinal neighborhood clamp expanded by 5% to keep thin red/green door arrows sharp.
-                vec3 pad = max((max_c - min_c) * 0.05, vec3(0.01));
-                vec3 clamped_hist = clamp(hist_rad, max(min_c - pad, vec3(0.0)), max_c + pad);
-                out_rad = mix(spatial_avg, clamped_hist, 0.75);
-                out_t = mix(t_est, hist_t, 0.50);
-            }
-            else
-            {
-                out_rad = spatial_avg;
-                out_t = t_est;
-            }
+            float inv_w = 1.0 / w_sum;
+            vec3 pad = max((max_c - min_c) * 0.05, vec3(0.01));
+            // Tight cardinal neighborhood clamp expanded by 5% to keep thin red/green door arrows sharp.
+            base_rad = rad_sum * inv_w;
+            clamp_lo = max(min_c - pad, vec3(0.0));
+            clamp_hi = max_c + pad;
+            t_est = t_sum * inv_w;
+            blend_w = 0.75;
+            t_blend_w = 0.50;
+            check_t = true;
         }
-        else if (hist_valid)
+        else
         {
             // Isolated 1-quad glass sliver with no cardinal traced neighbors: recover previous frame history.
-            vec3 hist_rad;
-            float hist_t;
-            if (glass_reproject_history(p, v, 0.0, false, base, half_sz, hist_rad, hist_t))
-            {
-                out_rad = hist_rad;
-                out_t = hist_t;
-            }
+            base_rad = vec3(0.0);
+            t_est = 0.0;
+            blend_w = 1.0;
+            t_blend_w = 1.0;
+            check_t = false;
+        }
+    }
+
+    // Unified Wave32-coherent temporal reprojection: traced & non-traced lanes run in lockstep
+    // with hoisted uniform camera constants instead of 3 serialized divergent call sites.
+    vec3 out_rad = base_rad;
+    float out_t = t_est;
+    if (hist_valid)
+    {
+        ivec2 half_sz = textureSize(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], 0);
+        GlassReprojParams rp = glass_reproj_params(half_sz);
+        vec3 hist_rad;
+        float hist_t;
+        if (glass_reproject_history(rp, p, v, t_est, check_t, base, hist_rad, hist_t))
+        {
+            vec3 clamped_hist = check_t ? clamp(hist_rad, clamp_lo, clamp_hi) : hist_rad;
+            out_rad = mix(base_rad, clamped_hist, blend_w);
+            if (t_blend_w > 0.0)
+                out_t = mix(t_est, hist_t, t_blend_w);
         }
     }
 
     out_rad = rwf_glass_clamp_rad(out_rad);
     imageStore(lt2_float_out[LT2_REFLECT_GLASS_HIST_CURR], quad_coord,
         vec4(out_rad, out_t > 0.0 ? clamp(out_t, 0.01, 64.0) : 0.0));
-    rwf_glass_composite_quad(base, quad_mask, p, l, out_rad, own.viewport, own.block.w);
+    rwf_glass_composite_quad_ex(base, quad_mask, p, l, out_rad, own.viewport, own.block.w, allow_direct_lights);
 }

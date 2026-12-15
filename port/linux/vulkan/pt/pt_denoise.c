@@ -98,7 +98,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	static struct xgpu_vulkan_image *atrous_diff[2];
 	static struct xgpu_vulkan_image *atrous_spec[2];
 	static struct xgpu_vulkan_image *atrous_var[2];
-	static struct xgpu_vulkan_image *reblur_geom;
+	static struct xgpu_vulkan_image *reblur_geom[2];
 	static struct xgpu_vulkan_image *light_out;
 	static uint32_t width, height, parity;
 	static int32_t rectangle[4];
@@ -181,7 +181,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		spec_wf == last_wf_surf &&
 		!memcmp(rectangle, frame->rectangle, sizeof(rectangle)) &&
 		reblur_diff[parity] != NULL && reblur_spec[parity] != NULL &&
-		reblur_mom[parity] != NULL && reblur_len[parity] != NULL);
+		reblur_mom[parity] != NULL && reblur_len[parity] != NULL &&
+		reblur_geom[parity] != NULL);
 
 	if (xgpu_vulkan_lt2_settings_fresh(&generation))
 		reuse = 0u;
@@ -202,7 +203,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 	reblur_diff[next] = xgpu_vulkan_lt2_image(reblur_diff[next], r11_fmt, frame->width, frame->height);
 	reblur_spec[next] = xgpu_vulkan_lt2_image(reblur_spec[next], r11_fmt, frame->width, frame->height);
-	reblur_mom[next] = xgpu_vulkan_lt2_image(reblur_mom[next], XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	reblur_mom[next] = xgpu_vulkan_lt2_image(reblur_mom[next], XGPU_VULKAN_FORMAT_RGBA8, frame->width, frame->height);
 	reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], XGPU_VULKAN_FORMAT_R8_UINT, frame->width, frame->height);
 	atrous_diff[0] = xgpu_vulkan_lt2_image(atrous_diff[0], r11_fmt, frame->width, frame->height);
 	atrous_diff[1] = xgpu_vulkan_lt2_image(atrous_diff[1], r11_fmt, frame->width, frame->height);
@@ -210,13 +211,13 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	atrous_spec[1] = xgpu_vulkan_lt2_image(atrous_spec[1], r11_fmt, frame->width, frame->height);
 	atrous_var[0] = xgpu_vulkan_lt2_image(atrous_var[0], r11_fmt, frame->width, frame->height);
 	atrous_var[1] = xgpu_vulkan_lt2_image(atrous_var[1], r11_fmt, frame->width, frame->height);
-	reblur_geom = xgpu_vulkan_lt2_image(reblur_geom, XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
+	reblur_geom[next] = xgpu_vulkan_lt2_image(reblur_geom[next], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
 	light_out = xgpu_vulkan_lt2_image(light_out, r11_fmt,
 		2u * frame->width, frame->height + (interleaved_light ? 0u : 1u));
 
 	if (!reblur_diff[next] || !reblur_spec[next] || !reblur_mom[next] || !reblur_len[next] ||
 		!atrous_diff[0] || !atrous_diff[1] || !atrous_spec[0] || !atrous_spec[1] ||
-		!atrous_var[0] || !atrous_var[1] || !reblur_geom || !light_out)
+		!atrous_var[0] || !atrous_var[1] || !reblur_geom[next] || !light_out)
 		return NULL;
 
 	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8u;
@@ -241,9 +242,9 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, reblur_spec[next]);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_CURR, reblur_mom[next]);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_CURR, reblur_len[next]);
-	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_IN, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, reuse ? reblur_geom[parity] : NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_OUT, atrous_var[0]);
-	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE, reblur_geom);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE, reblur_geom[next]);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, NULL);
 
@@ -254,13 +255,14 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		return NULL;
 	}
 
-	/* Unbind write-only Pass-1 persistent color slots before A-Trous ping-pong; keep
-	 * PT_IMG_REBLUR_MOM_CURR (t_hit_spec), PT_IMG_REBLUR_LEN_CURR (history lengths),
-	 * and PT_IMG_REBLUR_GUIDE (8B/px compact geometry guide) bound. */
+	/* Unbind write-only Pass-1 persistent color slots & Pass-1-only prev guide before A-Trous
+	 * ping-pong; keep PT_IMG_REBLUR_MOM_CURR (t_hit_spec), PT_IMG_REBLUR_LEN_CURR (history
+	 * lengths), and PT_IMG_REBLUR_GUIDE (8B/px compact geometry guide) bound. */
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_CURR, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_PREV, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_PREV, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 
 	/* Passes 2..N: Multi-pass A-Trous spatial denoising (+ fused compose on final pass).
 	 * Pass 0 (step 1) reads directly from pristine reblur_diff/spec[next] + atrous_var[0]

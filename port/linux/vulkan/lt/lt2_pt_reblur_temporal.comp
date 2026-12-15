@@ -146,6 +146,49 @@ uint reblur_encode_len_s(float len_s)
     return uint(clamp(ceil(len_s * 0.5), 2.0, 15.0));
 }
 
+// Compact 4 B/px RGBA8_UNORM moment packing (matches reblur_unpack_thit8 in lt2_pt_reblur_atrous.comp):
+//   .r = fast_Y_d  (log2 [0, 65536], exact 0, +-3.3% rel step, 0.0009 abs near Y=0.01)
+//   .g = var_d     (log2 sqrt(var_d) in [0, 8], exact 0, +-1.4% std-dev step)
+//   .b = fast_Y_s  (log2 [0, 65536], exact 0)
+//   .a = t_hit_eff (0.0 sentinel; log2 [1/256, 4096] wu in 1..255, +-2.8% rel step)
+float reblur_pack_luma8(float y)
+{
+    return clamp(log2(1.0 + max(y, 0.0) * 256.0) * (1.0 / 24.0), 0.0, 1.0);
+}
+
+float reblur_unpack_luma8(float u)
+{
+    return max(exp2(u * 24.0) - 1.0, 0.0) * (1.0 / 256.0);
+}
+
+float reblur_pack_var8(float v)
+{
+    float s = sqrt(clamp(v, 0.0, 64.0));
+    return clamp(log2(1.0 + s * 128.0) * (1.0 / 10.0), 0.0, 1.0);
+}
+
+float reblur_unpack_var8(float u)
+{
+    float s = max(exp2(u * 10.0) - 1.0, 0.0) * (1.0 / 128.0);
+    return s * s;
+}
+
+float reblur_pack_thit8(float t)
+{
+    if (!(t > 0.0))
+        return 0.0;
+    float l = clamp((log2(clamp(t, 1.0 / 256.0, 4096.0)) + 8.0) * (1.0 / 20.0), 0.0, 1.0);
+    return (1.0 + l * 254.0) * (1.0 / 255.0);
+}
+
+float reblur_unpack_thit8(float u)
+{
+    if (!(u > (0.5 / 255.0)))
+        return 0.0;
+    float l = max(u * 255.0 - 1.0, 0.0) * (1.0 / 254.0);
+    return exp2(l * 20.0 - 8.0);
+}
+
 // 5-bit owner hash for 8 B/px PT_IMG_REBLUR_GUIDE:
 //   0  = world (guaranteed distinct from all models)
 //   31 = first-person weapon (lt2_first_person(owner))
@@ -561,6 +604,26 @@ void main()
                 s_half_thit[lid] = thit;
             }
         }
+        else if (!checker_di && !odd_rect)
+        {
+            if (lid < 36u)
+            {
+                int lx = int(lid % 6u);
+                int ly = int(lid / 6u);
+                int slot = ly * 7 + lx;
+                ivec2 hp = clamp(h0 + ivec2(lx - 1, ly - 1), ivec2(0), half_max);
+                uvec4 as = lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, hp);
+                s_half_surf[slot] = as;
+                s_half_ind[slot] = (as.z != 0u) ? lt2_fetch_uint(WF_IMG_INDIRECT_HALF, hp).xy : uvec2(0xFFFFFFFFu);
+                float thit = 0.0;
+                if (has_spec_pos && as.z != 0u && (((as.y & 0x60u) != 0u) || as.w != 0u))
+                {
+                    ivec2 ap = min(pass.rectangle.xy + (hp << 1), pass.rectangle.zw - 1);
+                    thit = reblur_extract_spec_res_thit(hp, ap, as);
+                }
+                s_half_thit[slot] = thit;
+            }
+        }
         else if (lid < 49u)
         {
             int lx = int(lid % 7u);
@@ -568,9 +631,9 @@ void main()
             ivec2 hp = clamp(h0 + ivec2(lx - 1, ly - 1), ivec2(0), half_max);
             uvec4 as = lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, hp);
             s_half_surf[lid] = as;
-            s_half_ind[lid] = lt2_fetch_uint(WF_IMG_INDIRECT_HALF, hp).xy;
+            s_half_ind[lid] = (as.z != 0u) ? lt2_fetch_uint(WF_IMG_INDIRECT_HALF, hp).xy : uvec2(0xFFFFFFFFu);
             float thit = 0.0;
-            if (has_spec_pos && as.z != 0u)
+            if (has_spec_pos && as.z != 0u && (((as.y & 0x60u) != 0u) || as.w != 0u))
             {
                 int ay = pass.rectangle.y + hp.y * 2;
                 int apar = checker_di ? int((ay ^ int(frame_bit)) & 1) : 0;
@@ -581,19 +644,21 @@ void main()
         }
     }
 
-    // Overlap per-pixel geometry decode & 2x2 bilinear surface-motion history fetch with LDS fill.
+    // Overlap per-pixel geometry decode & surface-motion history fetch with LDS fill.
     const f16vec3 luma16 = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
     bool world = false, is_fp = false, px_has_spec = false, cam_still_r = false;
     bool have_hist = false;
     vec3 point = vec3(0.0);
-    f16vec3 face = f16vec3(0.0hf), normal = f16vec3(0.0hf);
+    f16vec3 face = f16vec3(0.0hf);
     float16_t roughness = 0.0hf;
+    float16_t model_bump_dev = 0.0hf;
     uint mat_tag = 0u;
+    uint self_oct_pk16 = 0u;
+    uint self_id_bits = 0u;
     float expected = depth;
-    vec2 prev_at = vec2(p) + 0.5;
 
     f16vec3 d_hist = f16vec3(0.0hf), s_hist_surf = f16vec3(0.0hf);
-    vec4 mom_hist = vec4(0.0);
+    f16vec4 mom_hist = f16vec4(0.0hf);
     float len_d_hist = 0.0, len_s_surf = 0.0;
 
     if (present)
@@ -601,19 +666,20 @@ void main()
         world = surf.w == 0u;
         is_fp = lt2_first_person(surf.w);
         point = pass.camera[0].xyz + lt2_pixel_ray(p, surf.w) * depth;
-        face = f16vec3(lt2_unfold(unpackSnorm2x16(surf.x)));
+        vec2 face_oct = unpackSnorm2x16(surf.x);
+        face = f16vec3(lt2_unfold(face_oct));
         roughness = float16_t(float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0));
         mat_tag = surf.y & 0x3Fu;
+        self_oct_pk16 = packSnorm4x8(vec4(face_oct, 0.0, 0.0)) & 0xFFFFu;
+        self_id_bits = (mat_tag << 16u) | (reblur_owner_tag5(surf.w) << 22u);
         uint motion_word = 0u;
         if (world)
-        {
-            normal = f16vec3(lt2_unfold(unpackSnorm4x8(surf.y >> 16u).xy));
             px_has_spec = (surf.y & 0x60u) != 0u;
-        }
         else
         {
             uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
-            normal = f16vec3(lt2_unfold(unpackSnorm2x16(mat.x)));
+            f16vec3 mnorm = f16vec3(lt2_unfold(unpackSnorm2x16(mat.x)));
+            model_bump_dev = 1.0hf - clamp(dot(mnorm, face), 0.0hf, 1.0hf);
             px_has_spec = ((mat.y & 0x3FFFFFFFu) != 0u) || ((mat.z & 0x3FFFFFFFu) != 0u);
             motion_word = mat.w;
         }
@@ -625,46 +691,83 @@ void main()
             all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
         expected = (cam_still_r || is_fp) ? depth : length(point - pass.previous[0].xyz);
 
+        vec2 prev_at = vec2(p) + 0.5;
         bool got_prev = false;
         if (own.seed.x != 0u)
         {
             if (cam_still_r)
-            {
-                prev_at = vec2(p) + 0.5;
                 got_prev = true;
-            }
             else
                 got_prev = previous_pixel_subpixel(p, point, surf.w, motion_word, prev_at);
         }
 
         if (got_prev)
         {
-            if (cam_still_r)
+            vec2 fpos = prev_at - 0.5;
+            ivec2 q_near = cam_still_r ? p : ivec2(round(fpos));
+            vec2 d_near = cam_still_r ? vec2(0.0) : abs(fpos - vec2(q_near));
+            bool aligned_1tap = cam_still_r || (d_near.x < 0.03 && d_near.y < 0.03);
+
+            if (aligned_1tap)
             {
-                if (inside(p, pass.rectangle) && inside(p, pass.previous_corners))
+                if (inside(q_near, pass.rectangle) && inside(q_near, pass.previous_corners))
                 {
-                    uint len_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, p).x;
+                    uint len_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, q_near).x;
                     if (len_pk != 0u)
                     {
-                        uvec4 ps = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, p);
-                        if (ps.z != 0u && ps.w == surf.w && (ps.y & 0x3Fu) == mat_tag)
+                        uvec2 qg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, q_near).xy;
+                        if (qg.x != 0u && (qg.y & 0x07FF0000u) == self_id_bits)
                         {
-                            float prev_depth = uintBitsToFloat(ps.z);
-                            float plane_tol = max(0.015, 0.012 * depth);
-                            if (abs(prev_depth - depth) <= plane_tol)
+                            float prev_depth = uintBitsToFloat(qg.x);
+                            bool geom_ok = false;
+                            if (cam_still_r)
                             {
-                                f16vec3 pface = (ps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(ps.x)));
+                                float plane_tol = max(0.015, 0.012 * depth);
+                                geom_ok = abs(prev_depth - depth) <= plane_tol;
+                            }
+                            else if (world)
+                            {
+                                vec3 face32 = vec3(face);
+                                float plane_tol = max(0.015, 0.012 * expected);
+                                vec3 prev_vdir = (expected > 1.0e-4) ? ((point - pass.previous[0].xyz) / expected) : vec3(0.0, 0.0, 1.0);
+                                float prev_ndotv = max(abs(dot(face32, prev_vdir)), 0.12);
+                                float world_grazing_depth_tol = max(0.08, (0.08 / prev_ndotv) * expected);
+                                vec2 p_low = vec2(pass.previous_corners.xy);
+                                vec2 p_sz = max(vec2(pass.previous_corners.zw) - p_low, vec2(1.0));
+                                vec2 p_scr = (vec2(q_near) + 0.5 - p_low) * 2.0 / p_sz - 1.0;
+                                vec3 rq = pass.previous[1].xyz + pass.previous[2].xyz * p_scr.x + pass.previous[3].xyz * p_scr.y;
+                                vec3 p_prev = pass.previous[0].xyz + rq * (prev_depth * inversesqrt(max(dot(rq, rq), 1.0e-12)));
+                                float plane_dist = abs(dot(p_prev - point, face32));
+                                geom_ok = (plane_dist <= plane_tol) && (abs(prev_depth - expected) <= world_grazing_depth_tol);
+                            }
+                            else
+                            {
+                                float fp_depth_tol = max(0.008, 0.025 * expected);
+                                float mov_depth_tol = max(0.04, 0.035 * max(expected, depth));
+                                geom_ok = is_fp
+                                    ? (abs(prev_depth - depth) <= fp_depth_tol)
+                                    : (min(abs(prev_depth - expected), abs(prev_depth - depth)) <= mov_depth_tol);
+                            }
+                            if (geom_ok)
+                            {
+                                uint q_oct = qg.y & 0xFFFFu;
+                                f16vec3 pface = (q_oct == self_oct_pk16) ? face : f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy));
                                 if (dot(face, pface) > 0.90hf)
                                 {
-                                    d_hist = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb, vec3(0.0), vec3(65000.0)));
-                                    mom_hist = lt2_fetch(PT_IMG_REBLUR_MOM_PREV, p);
+                                    d_hist = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q_near).rgb, vec3(0.0), vec3(65000.0)));
+                                    vec4 mq_raw = lt2_fetch(PT_IMG_REBLUR_MOM_PREV, q_near);
+                                    mom_hist = f16vec4(
+                                        reblur_unpack_luma8(mq_raw.x),
+                                        reblur_unpack_var8(mq_raw.y),
+                                        px_has_spec ? reblur_unpack_luma8(mq_raw.z) : 0.0,
+                                        px_has_spec ? reblur_unpack_thit8(mq_raw.w) : 0.0);
                                     len_d_hist = reblur_decode_len_d(len_pk);
                                     if (px_has_spec)
                                     {
                                         float ls_q = reblur_decode_len_s(len_pk);
                                         if (ls_q > 0.0)
                                         {
-                                            s_hist_surf = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p).rgb, vec3(0.0), vec3(65000.0)));
+                                            s_hist_surf = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q_near).rgb, vec3(0.0), vec3(65000.0)));
                                             len_s_surf = ls_q;
                                         }
                                     }
@@ -677,57 +780,74 @@ void main()
             }
             else
             {
-            vec2 fpos = prev_at - 0.5;
-            ivec2 base = ivec2(floor(fpos));
-            vec2 frac = clamp(fpos - vec2(base), vec2(0.0), vec2(1.0));
-            vec3 face32 = vec3(face);
-            float plane_tol = max(0.015, 0.012 * expected);
-            float fp_depth_tol = max(0.008, 0.025 * expected);
-            float mov_depth_tol = max(0.04, 0.035 * max(expected, depth));
-            float world_depth_disc_tol = max(0.08, 0.08 * expected);
-            vec3 prev_vdir = (expected > 1.0e-4) ? ((point - pass.previous[0].xyz) / expected) : vec3(0.0, 0.0, 1.0);
-            float prev_ndotv = max(abs(dot(face32, prev_vdir)), 0.12);
-            float world_grazing_depth_tol = max(0.08, (0.08 / prev_ndotv) * expected);
+                ivec2 base = ivec2(floor(fpos));
+                vec2 frac = clamp(fpos - vec2(base), vec2(0.0), vec2(1.0));
+                vec3 face32 = vec3(face);
+                float plane_tol = max(0.015, 0.012 * expected);
+                float fp_depth_tol = max(0.008, 0.025 * expected);
+                float mov_depth_tol = max(0.04, 0.035 * max(expected, depth));
+                float world_depth_disc_tol = max(0.08, 0.08 * expected);
+                vec3 prev_vdir = (expected > 1.0e-4) ? ((point - pass.previous[0].xyz) / expected) : vec3(0.0, 0.0, 1.0);
+                float prev_ndotv = max(abs(dot(face32, prev_vdir)), 0.12);
+                float world_grazing_depth_tol = max(0.08, (0.08 / prev_ndotv) * expected);
 
-            vec3 d_acc = vec3(0.0), s_acc = vec3(0.0);
-            vec4 m_acc = vec4(0.0);
-            float ld_acc = 0.0, ls_acc = 0.0, w_sum = 0.0, ws_sum = 0.0;
-            float w_depth_disc = 0.0;
+                // Linearized previous-camera ray basis at base (t = 1.0 cancels camera_offset completely).
+                vec2 p_low = vec2(pass.previous_corners.xy);
+                vec2 p_sz = max(vec2(pass.previous_corners.zw) - p_low, vec2(1.0));
+                vec2 p_scr0 = (vec2(base) + 0.5 - p_low) * 2.0 / p_sz - 1.0;
+                vec3 p_r0 = pass.previous[1].xyz + pass.previous[2].xyz * p_scr0.x + pass.previous[3].xyz * p_scr0.y;
+                vec3 p_dx = pass.previous[2].xyz * (2.0 / p_sz.x);
+                vec3 p_dy = pass.previous[3].xyz * (2.0 / p_sz.y);
+                float f_dot_p0 = dot(face32, pass.previous[0].xyz - point);
 
-            for (int k = 0; k < 4; ++k)
-            {
-                int ix = k & 1;
-                int iy = k >> 1;
-                float wb = ((ix == 0) ? (1.0 - frac.x) : frac.x) * ((iy == 0) ? (1.0 - frac.y) : frac.y);
-                if (wb < 1.0e-4)
-                    continue;
-                ivec2 q = base + ivec2(ix, iy);
-                if (!inside(q, pass.rectangle) || !inside(q, pass.previous_corners))
+                uint valid_mask = 0u;
+                uint spec_mask = 0u;
+                float ld_acc = 0.0, ls_acc = 0.0, w_sum = 0.0, ws_sum = 0.0;
+                float w_depth_disc = 0.0;
+
+                // Phase 1: Geometry-only bilateral validation on 1 B/px LEN_PREV + 8 B/px GUIDE_PREV.
+                for (int k = 0; k < 4; ++k)
                 {
-                    w_depth_disc += wb;
-                    continue;
-                }
-                uint len_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, q).x;
-                if (len_pk == 0u)
-                {
-                    w_depth_disc += wb;
-                    continue;
-                }
-                uvec4 ps = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, q);
-                if (ps.z == 0u)
-                {
-                    w_depth_disc += wb;
-                    continue;
-                }
-                float prev_depth = uintBitsToFloat(ps.z);
-                if (world)
-                {
-                    // Check world-space plane distance BEFORE flagging w_depth_disc so grazing
-                    // depth gradients along flat walls/floors never trigger false disocclusion resets.
-                    if (!cam_still_r)
+                    int ix = k & 1;
+                    int iy = k >> 1;
+                    float wb = ((ix == 0) ? (1.0 - frac.x) : frac.x) * ((iy == 0) ? (1.0 - frac.y) : frac.y);
+                    if (wb < 0.025)
+                        continue;
+                    ivec2 q = base + ivec2(ix, iy);
+                    if (!inside(q, pass.rectangle) || !inside(q, pass.previous_corners))
                     {
-                        vec3 p_prev = pass.previous[0].xyz + lt2_prev_pixel_ray(q, ps.w) * prev_depth;
-                        float plane_dist = abs(dot(p_prev - point, face32));
+                        w_depth_disc += wb;
+                        continue;
+                    }
+                    uint len_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, q).x;
+                    if (len_pk == 0u)
+                    {
+                        w_depth_disc += wb;
+                        continue;
+                    }
+                    uvec2 qg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, q).xy;
+                    if (qg.x == 0u)
+                    {
+                        w_depth_disc += wb;
+                        continue;
+                    }
+                    float prev_depth = uintBitsToFloat(qg.x);
+                    if (world)
+                    {
+                        // Check world-space plane distance BEFORE flagging w_depth_disc so grazing
+                        // depth gradients along flat walls/floors never trigger false disocclusion resets.
+                        uint q_owner5 = (qg.y >> 22u) & 0x1Fu;
+                        float plane_dist;
+                        if (q_owner5 != 31u)
+                        {
+                            vec3 rq = p_r0 + float(ix) * p_dx + float(iy) * p_dy;
+                            plane_dist = abs(f_dot_p0 + prev_depth * dot(face32, rq) * inversesqrt(max(dot(rq, rq), 1.0e-12)));
+                        }
+                        else
+                        {
+                            vec3 p_prev = pass.previous[0].xyz + lt2_prev_pixel_ray(q, LT2_RECEIVER_FIRST_PERSON) * prev_depth;
+                            plane_dist = abs(dot(p_prev - point, face32));
+                        }
                         if (plane_dist > plane_tol)
                         {
                             if (abs(prev_depth - expected) > world_depth_disc_tol || plane_dist > world_depth_disc_tol)
@@ -739,73 +859,131 @@ void main()
                             w_depth_disc += wb;
                             continue;
                         }
+                        // GEOMETRY-ONLY bilateral gate (NEVER reject on bump normal!).
+                        if ((qg.y & 0x07FF0000u) != self_id_bits)
+                            continue;
+                        uint q_oct = qg.y & 0xFFFFu;
+                        f16vec3 pface = (q_oct == self_oct_pk16) ? face : f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy));
+                        if (dot(face, pface) <= 0.90hf)
+                            continue;
                     }
-                    else if (abs(prev_depth - depth) > plane_tol)
+                    else
                     {
-                        if (abs(prev_depth - depth) > max(0.08, 0.08 * depth))
+                        bool depth_disc = is_fp
+                            ? (abs(prev_depth - depth) > fp_depth_tol)
+                            : (min(abs(prev_depth - expected), abs(prev_depth - depth)) > mov_depth_tol);
+                        if (depth_disc)
+                        {
                             w_depth_disc += wb;
-                        continue;
+                            continue;
+                        }
+                        // GEOMETRY-ONLY bilateral gate (NEVER reject on bump normal!).
+                        if ((qg.y & 0x07FF0000u) != self_id_bits)
+                            continue;
+                        uint q_oct = qg.y & 0xFFFFu;
+                        f16vec3 pface = (q_oct == self_oct_pk16) ? face : f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy));
+                        if (dot(face, pface) <= 0.90hf)
+                            continue;
                     }
-                    // GEOMETRY-ONLY bilateral gate (NEVER reject on bump normal surf.y >> 16!).
-                    if (ps.w != surf.w || (ps.y & 0x3Fu) != mat_tag)
-                        continue;
-                    f16vec3 pface = (ps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(ps.x)));
-                    if (dot(face, pface) <= 0.90hf)
-                        continue;
-                }
-                else
-                {
-                    bool depth_disc = is_fp
-                        ? (abs(prev_depth - depth) > fp_depth_tol)
-                        : (min(abs(prev_depth - expected), abs(prev_depth - depth)) > mov_depth_tol);
-                    if (depth_disc)
+
+                    valid_mask |= (1u << uint(k));
+                    ld_acc += wb * reblur_decode_len_d(len_pk);
+                    w_sum += wb;
+                    if (px_has_spec)
                     {
-                        w_depth_disc += wb;
-                        continue;
+                        float ls_q = reblur_decode_len_s(len_pk);
+                        if (ls_q > 0.0)
+                        {
+                            spec_mask |= (1u << uint(k));
+                            ls_acc += wb * ls_q;
+                            ws_sum += wb;
+                        }
                     }
-                    // GEOMETRY-ONLY bilateral gate (NEVER reject on bump normal surf.y >> 16!).
-                    if (ps.w != surf.w || (ps.y & 0x3Fu) != mat_tag)
-                        continue;
-                    f16vec3 pface = (ps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(ps.x)));
-                    if (dot(face, pface) <= 0.90hf)
-                        continue;
                 }
 
-                d_acc += wb * lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q).rgb;
-                m_acc += wb * lt2_fetch(PT_IMG_REBLUR_MOM_PREV, q);
-                ld_acc += wb * reblur_decode_len_d(len_pk);
-                w_sum += wb;
-                if (px_has_spec)
+                // Phase 2: History color & moments fetch.
+                // Interior surfaces (valid_mask == 0xF, ~85% of moving pixels) collapse 4 texelFetch calls
+                // into 1 HW bilinear textureLod per image (guaranteed same 4 validated texels since wb >= 0.025).
+                if (valid_mask != 0u)
                 {
-                    float ls_q = reblur_decode_len_s(len_pk);
-                    if (ls_q > 0.0)
+                    if (valid_mask == 0xFu)
                     {
-                        s_acc += wb * lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q).rgb;
-                        ls_acc += wb * ls_q;
-                        ws_sum += wb;
+                        vec2 prev_uv = prev_at / vec2(pass.size.xy);
+                        vec3 d_lin = textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_DIFF_PREV], lt2_linear), prev_uv, 0.0).rgb;
+                        vec4 m_raw = textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_MOM_PREV], lt2_linear), prev_uv, 0.0);
+                        d_hist = f16vec3(clamp(d_lin, vec3(0.0), vec3(65000.0)));
+                        mom_hist = f16vec4(
+                            reblur_unpack_luma8(m_raw.x),
+                            reblur_unpack_var8(m_raw.y),
+                            px_has_spec ? reblur_unpack_luma8(m_raw.z) : 0.0,
+                            px_has_spec ? reblur_unpack_thit8(m_raw.w) : 0.0);
+                        len_d_hist = ld_acc;
+                        if (spec_mask == 0xFu)
+                        {
+                            vec3 s_lin = textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_SPEC_PREV], lt2_linear), prev_uv, 0.0).rgb;
+                            s_hist_surf = f16vec3(clamp(s_lin, vec3(0.0), vec3(65000.0)));
+                            len_s_surf = ls_acc;
+                        }
+                        else if (spec_mask != 0u)
+                        {
+                            vec3 s_acc = vec3(0.0);
+                            for (int k = 0; k < 4; ++k)
+                            {
+                                if ((spec_mask & (1u << uint(k))) == 0u)
+                                    continue;
+                                int ix = k & 1;
+                                int iy = k >> 1;
+                                float wb = ((ix == 0) ? (1.0 - frac.x) : frac.x) * ((iy == 0) ? (1.0 - frac.y) : frac.y);
+                                s_acc += wb * lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, base + ivec2(ix, iy)).rgb;
+                            }
+                            float inv_ws = 1.0 / ws_sum;
+                            s_hist_surf = f16vec3(clamp(s_acc * inv_ws, vec3(0.0), vec3(65000.0)));
+                            len_s_surf = ls_acc * inv_ws;
+                        }
                     }
+                    else
+                    {
+                        vec3 d_acc = vec3(0.0), s_acc = vec3(0.0);
+                        vec4 m_acc = vec4(0.0);
+                        for (int k = 0; k < 4; ++k)
+                        {
+                            uint bit = 1u << uint(k);
+                            if ((valid_mask & bit) == 0u)
+                                continue;
+                            int ix = k & 1;
+                            int iy = k >> 1;
+                            float wb = ((ix == 0) ? (1.0 - frac.x) : frac.x) * ((iy == 0) ? (1.0 - frac.y) : frac.y);
+                            ivec2 q = base + ivec2(ix, iy);
+                            d_acc += wb * lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q).rgb;
+                            vec4 mq_raw = lt2_fetch(PT_IMG_REBLUR_MOM_PREV, q);
+                            m_acc.x += wb * reblur_unpack_luma8(mq_raw.x);
+                            m_acc.y += wb * reblur_unpack_var8(mq_raw.y);
+                            if (px_has_spec)
+                            {
+                                m_acc.z += wb * reblur_unpack_luma8(mq_raw.z);
+                                m_acc.w += wb * reblur_unpack_thit8(mq_raw.w);
+                                if ((spec_mask & bit) != 0u)
+                                    s_acc += wb * lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q).rgb;
+                            }
+                        }
+                        float inv_w = 1.0 / w_sum;
+                        d_hist = f16vec3(clamp(d_acc * inv_w, vec3(0.0), vec3(65000.0)));
+                        mom_hist = f16vec4(m_acc * inv_w);
+                        len_d_hist = ld_acc * inv_w;
+                        // Dampen history confidence only on true depth/silhouette disocclusion (not continuous concave creases).
+                        if (w_depth_disc > 0.15 && w_sum < 0.85)
+                            len_d_hist = min(len_d_hist, mix(1.0, 24.0, w_sum));
+                        if (ws_sum > 1.0e-4)
+                        {
+                            float inv_ws = 1.0 / ws_sum;
+                            s_hist_surf = f16vec3(clamp(s_acc * inv_ws, vec3(0.0), vec3(65000.0)));
+                            len_s_surf = ls_acc * inv_ws;
+                            if (w_depth_disc > 0.15 && ws_sum < 0.85)
+                                len_s_surf = min(len_s_surf, mix(1.0, 14.0, ws_sum));
+                        }
+                    }
+                    have_hist = true;
                 }
-            }
-
-            if (w_sum > 1.0e-4)
-            {
-                float inv_w = 1.0 / w_sum;
-                d_hist = f16vec3(clamp(d_acc * inv_w, vec3(0.0), vec3(65000.0)));
-                mom_hist = m_acc * inv_w;
-                len_d_hist = ld_acc * inv_w;
-                // Dampen history confidence only on true depth/silhouette disocclusion (not continuous concave creases).
-                if (w_depth_disc > 0.15 && w_sum < 0.85)
-                    len_d_hist = min(len_d_hist, mix(1.0, 24.0, w_sum));
-                if (ws_sum > 1.0e-4)
-                {
-                    float inv_ws = 1.0 / ws_sum;
-                    s_hist_surf = f16vec3(clamp(s_acc * inv_ws, vec3(0.0), vec3(65000.0)));
-                    len_s_surf = ls_acc * inv_ws;
-                    if (w_depth_disc > 0.15 && ws_sum < 0.85)
-                        len_s_surf = min(len_s_surf, mix(1.0, 14.0, ws_sum));
-                }
-                have_hist = true;
-            }
             }
         }
     }
@@ -1501,7 +1679,7 @@ void main()
     }
 
     // ---------- Temporal t_hit smoothing + Hit-Distance Virtual-Motion Specular Reprojection ----------
-    float t_hit_prev = have_hist ? max(mom_hist.w, 0.0) : 0.0;
+    float t_hit_prev = have_hist ? max(float(mom_hist.w), 0.0) : 0.0;
     float t_hit_eff = 0.0;
     if (px_has_spec)
     {
@@ -1515,12 +1693,21 @@ void main()
     }
 
     f16vec3 s_hist = s_hist_surf;
-    float fast_Ys_hist = have_hist ? max(mom_hist.z, 0.0) : 0.0;
+    float fast_Ys_hist = have_hist ? max(float(mom_hist.z), 0.0) : 0.0;
     float len_s_hist = len_s_surf;
     bool have_spec_hist = have_hist && (len_s_surf > 0.0);
-    float bump_dev = 1.0 - clamp(float(dot(normal, face)), 0.0, 1.0);
+    // Defer world bump-normal decode until here and skip completely on stationary matte world pixels.
+    float bump_dev = float(model_bump_dev);
+    if (world && (!cam_still_r || px_has_spec))
+    {
+        f16vec3 wnorm = f16vec3(lt2_unfold(unpackSnorm4x8(surf.y >> 16u).xy));
+        bump_dev = 1.0 - clamp(float(dot(wnorm, face)), 0.0, 1.0);
+    }
 
-    if (px_has_spec && world && own.seed.x != 0u && t_hit_eff > 0.0 && !cam_still_r)
+    // Pure camera rotation (camera[0] == previous[0]) maps p_virt along the identical ray as point,
+    // making at_virt mathematically identical to prev_at (zero parallax -> skip redundant virtual fetches).
+    bool cam_trans_zero = all(equal(pass.camera[0].xyz, pass.previous[0].xyz));
+    if (px_has_spec && world && own.seed.x != 0u && t_hit_eff > 0.0 && !cam_still_r && !cam_trans_zero && roughness < 0.16hf)
     {
         // Blend virtual-motion reprojection smoothly by roughness AND bump flatness so rough/bumped
         // metal (r >= 0.14 or tilted bump normals) uses stable surface motion vectors instead of
@@ -1534,8 +1721,8 @@ void main()
             float v_along;
             vec2 v_scr = camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz,
                 p_virt - pass.previous[0].xyz, 1.0, v_along);
-            vec3 sv_acc = vec3(0.0);
-            float mv_acc = 0.0, lv_acc = 0.0, vw_sum = 0.0;
+            vec3 s_virt32 = vec3(0.0);
+            float fast_Ys_virt = 0.0, len_s_virt = 0.0, vw_sum = 0.0;
 
             if (v_along > 0.0)
             {
@@ -1548,54 +1735,123 @@ void main()
                     all(lessThan(at_virt, vec2(pass.previous_corners.zw))))
                 {
                     vec2 vfpos = at_virt - 0.5;
-                    ivec2 vbase = ivec2(floor(vfpos));
-                    vec2 vfrac = clamp(vfpos - vec2(vbase), vec2(0.0), vec2(1.0));
+                    ivec2 qv_near = ivec2(round(vfpos));
+                    vec2 vd_near = abs(vfpos - vec2(qv_near));
                     float v_plane_tol = max(0.02, 0.015 * expected);
+                    float f_dot_p0 = dot(face32, pass.previous[0].xyz - point);
+                    vec2 p_low = vec2(pass.previous_corners.xy);
+                    vec2 p_sz = max(vec2(pass.previous_corners.zw) - p_low, vec2(1.0));
 
-                    for (int k = 0; k < 4; ++k)
+                    if (vd_near.x < 0.03 && vd_near.y < 0.03)
                     {
-                        int ix = k & 1;
-                        int iy = k >> 1;
-                        float wb = ((ix == 0) ? (1.0 - vfrac.x) : vfrac.x) * ((iy == 0) ? (1.0 - vfrac.y) : vfrac.y);
-                        if (wb < 1.0e-4)
-                            continue;
-                        ivec2 qv = vbase + ivec2(ix, iy);
-                        if (!inside(qv, pass.rectangle) || !inside(qv, pass.previous_corners))
-                            continue;
-                        uint vlen_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, qv).x;
-                        float vls = reblur_decode_len_s(vlen_pk);
-                        if (!(vls > 0.0))
-                            continue;
-                        uvec4 vps = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, qv);
-                        if (vps.z == 0u || vps.w != surf.w || (vps.y & 0x3Fu) != mat_tag)
-                            continue;
-                        f16vec3 vface = (vps.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(vps.x)));
-                        if (dot(face, vface) <= 0.94hf)
-                            continue;
-                        f16vec3 vnorm = f16vec3(lt2_unfold(unpackSnorm4x8(vps.y >> 16u).xy));
-                        if (dot(normal, vnorm) <= 0.85hf)
-                            continue;
-                        float16_t r_prev = float16_t(float((vps.y >> 7u) & 0xFFu) * (1.0 / 255.0));
-                        if (abs(r_prev - roughness) > 0.08hf)
-                            continue;
-                        vec3 p_vp = pass.previous[0].xyz + lt2_prev_pixel_ray(qv, vps.w) * uintBitsToFloat(vps.z);
-                        if (abs(dot(p_vp - point, face32)) > v_plane_tol)
-                            continue;
+                        if (inside(qv_near, pass.rectangle) && inside(qv_near, pass.previous_corners))
+                        {
+                            uint vlen_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, qv_near).x;
+                            float vls = reblur_decode_len_s(vlen_pk);
+                            if (vls > 0.0)
+                            {
+                                uvec2 vqg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, qv_near).xy;
+                                if (vqg.x != 0u && (vqg.y & 0x80000000u) != 0u && (vqg.y & 0x07FF0000u) == self_id_bits)
+                                {
+                                    uint v_oct = vqg.y & 0xFFFFu;
+                                    f16vec3 vface = (v_oct == self_oct_pk16) ? face : f16vec3(lt2_unfold(unpackSnorm4x8(vqg.y).xy));
+                                    float16_t r_prev = float16_t(float((vqg.y >> 27u) & 0xFu) * (1.0 / 15.0));
+                                    if (dot(face, vface) > 0.94hf && abs(r_prev - roughness) <= 0.09hf)
+                                    {
+                                        vec2 vp_scr = (vec2(qv_near) + 0.5 - p_low) * 2.0 / p_sz - 1.0;
+                                        vec3 vrq = pass.previous[1].xyz + pass.previous[2].xyz * vp_scr.x + pass.previous[3].xyz * vp_scr.y;
+                                        float vp_dist = abs(f_dot_p0 + uintBitsToFloat(vqg.x) * dot(face32, vrq) * inversesqrt(max(dot(vrq, vrq), 1.0e-12)));
+                                        if (vp_dist <= v_plane_tol)
+                                        {
+                                            s_virt32 = clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, qv_near).rgb, vec3(0.0), vec3(65000.0));
+                                            fast_Ys_virt = reblur_unpack_luma8(lt2_fetch(PT_IMG_REBLUR_MOM_PREV, qv_near).z);
+                                            len_s_virt = vls;
+                                            vw_sum = 1.0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        ivec2 vbase = ivec2(floor(vfpos));
+                        vec2 vfrac = clamp(vfpos - vec2(vbase), vec2(0.0), vec2(1.0));
+                        vec2 vp_scr0 = (vec2(vbase) + 0.5 - p_low) * 2.0 / p_sz - 1.0;
+                        vec3 vp_r0 = pass.previous[1].xyz + pass.previous[2].xyz * vp_scr0.x + pass.previous[3].xyz * vp_scr0.y;
+                        vec3 vp_dx = pass.previous[2].xyz * (2.0 / p_sz.x);
+                        vec3 vp_dy = pass.previous[3].xyz * (2.0 / p_sz.y);
 
-                        sv_acc += wb * lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, qv).rgb;
-                        mv_acc += wb * lt2_fetch(PT_IMG_REBLUR_MOM_PREV, qv).z;
-                        lv_acc += wb * vls;
-                        vw_sum += wb;
+                        uint v_valid_mask = 0u;
+                        float lv_acc = 0.0;
+
+                        for (int k = 0; k < 4; ++k)
+                        {
+                            int ix = k & 1;
+                            int iy = k >> 1;
+                            float wb = ((ix == 0) ? (1.0 - vfrac.x) : vfrac.x) * ((iy == 0) ? (1.0 - vfrac.y) : vfrac.y);
+                            if (wb < 0.025)
+                                continue;
+                            ivec2 qv = vbase + ivec2(ix, iy);
+                            if (!inside(qv, pass.rectangle) || !inside(qv, pass.previous_corners))
+                                continue;
+                            uint vlen_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, qv).x;
+                            float vls = reblur_decode_len_s(vlen_pk);
+                            if (!(vls > 0.0))
+                                continue;
+                            uvec2 vqg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, qv).xy;
+                            if (vqg.x == 0u || (vqg.y & 0x80000000u) == 0u || (vqg.y & 0x07FF0000u) != self_id_bits)
+                                continue;
+                            uint v_oct = vqg.y & 0xFFFFu;
+                            f16vec3 vface = (v_oct == self_oct_pk16) ? face : f16vec3(lt2_unfold(unpackSnorm4x8(vqg.y).xy));
+                            if (dot(face, vface) <= 0.94hf)
+                                continue;
+                            float16_t r_prev = float16_t(float((vqg.y >> 27u) & 0xFu) * (1.0 / 15.0));
+                            if (abs(r_prev - roughness) > 0.09hf)
+                                continue;
+                            vec3 vrq = vp_r0 + float(ix) * vp_dx + float(iy) * vp_dy;
+                            float vp_dist = abs(f_dot_p0 + uintBitsToFloat(vqg.x) * dot(face32, vrq) * inversesqrt(max(dot(vrq, vrq), 1.0e-12)));
+                            if (vp_dist > v_plane_tol)
+                                continue;
+
+                            v_valid_mask |= (1u << uint(k));
+                            lv_acc += wb * vls;
+                            vw_sum += wb;
+                        }
+
+                        if (v_valid_mask == 0xFu)
+                        {
+                            vec2 virt_uv = at_virt / vec2(pass.size.xy);
+                            s_virt32 = clamp(textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_SPEC_PREV], lt2_linear), virt_uv, 0.0).rgb, vec3(0.0), vec3(65000.0));
+                            fast_Ys_virt = reblur_unpack_luma8(textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_MOM_PREV], lt2_linear), virt_uv, 0.0).z);
+                            len_s_virt = lv_acc;
+                        }
+                        else if (v_valid_mask != 0u)
+                        {
+                            vec3 sv_acc = vec3(0.0);
+                            float mv_acc = 0.0;
+                            for (int k = 0; k < 4; ++k)
+                            {
+                                if ((v_valid_mask & (1u << uint(k))) == 0u)
+                                    continue;
+                                int ix = k & 1;
+                                int iy = k >> 1;
+                                float wb = ((ix == 0) ? (1.0 - vfrac.x) : vfrac.x) * ((iy == 0) ? (1.0 - vfrac.y) : vfrac.y);
+                                ivec2 qv = vbase + ivec2(ix, iy);
+                                sv_acc += wb * lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, qv).rgb;
+                                mv_acc += wb * reblur_unpack_luma8(lt2_fetch(PT_IMG_REBLUR_MOM_PREV, qv).z);
+                            }
+                            float inv_vw = 1.0 / vw_sum;
+                            s_virt32 = clamp(sv_acc * inv_vw, vec3(0.0), vec3(65000.0));
+                            fast_Ys_virt = max(mv_acc * inv_vw, 0.0);
+                            len_s_virt = lv_acc * inv_vw;
+                        }
                     }
                 }
             }
 
             if (vw_sum > 1.0e-4)
             {
-                float inv_vw = 1.0 / vw_sum;
-                vec3 s_virt32 = clamp(sv_acc * inv_vw, vec3(0.0), vec3(65000.0));
-                float fast_Ys_virt = max(mv_acc * inv_vw, 0.0);
-                float len_s_virt = lv_acc * inv_vw;
                 // Clamp virtual-reprojected specular luminance against the current local specular
                 // neighborhood envelope so single-pixel crack/bump fireflies can never smear into
                 // diagonal comet streaks during camera motion while continuous reflections stay crisp.
@@ -1745,8 +2001,8 @@ void main()
     float Y_curr_d = float(dot(curr_d, luma16));
     float Y_inst_d = (nbr_cnt_d >= 2) ? mix(Y_curr_d, rob_mean_d, 0.65) : Y_curr_d;
     float slow_Y_d = have_hist ? float(dot(d_hist, luma16)) : Y_curr_d;
-    float fast_Y_d = have_hist ? mix(max(mom_hist.x, 0.0), Y_inst_d, alpha_fast_d) : Y_inst_d;
-    float var_d_prev = have_hist ? max(mom_hist.y, 0.0) : rob_var_d;
+    float fast_Y_d = have_hist ? mix(max(float(mom_hist.x), 0.0), Y_inst_d, alpha_fast_d) : Y_inst_d;
+    float var_d_prev = have_hist ? max(float(mom_hist.y), 0.0) : rob_var_d;
     float peak_Y_d = max(slow_Y_d, fast_Y_d);
     float bump_fac = smoothstep(0.005, 0.08, bump_dev);
     float motion_bump_d = (!cam_still_r) ? (0.04 + 0.14 * bump_fac) : 0.0;
@@ -1761,7 +2017,7 @@ void main()
         {
             alpha_eff_d = 0.0;
             len_d_next = len_d_hist;
-            fast_Y_d = max(mom_hist.x, 0.0);
+            fast_Y_d = max(float(mom_hist.x), 0.0);
         }
         else if (len_d_hist >= 4.0)
             alpha_eff_d = mix(0.65 * alpha_slow_d, max(alpha_fast_d, 0.45), lag_d);
@@ -1872,16 +2128,20 @@ void main()
     uint len_pk_out = reblur_encode_len_d(len_d_next) |
         ((px_has_spec ? reblur_encode_len_s(len_s_next) : 0u) << 4u);
 
-    uint oct_pk16 = packSnorm4x8(vec4(unpackSnorm2x16(surf.x), 0.0, 0.0)) & 0xFFFFu;
     uint rough4 = min((((surf.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u);
-    uint guide_key = oct_pk16 |
-        (mat_tag << 16u) |
-        (reblur_owner_tag5(surf.w) << 22u) |
+    uint guide_key = self_oct_pk16 |
+        self_id_bits |
         (rough4 << 27u) |
         (px_has_spec ? 0x80000000u : 0u);
 
+    vec4 mom_pack = vec4(
+        reblur_pack_luma8(fast_Y_d),
+        reblur_pack_var8(var_d_out),
+        px_has_spec ? reblur_pack_luma8(fast_Y_s) : 0.0,
+        px_has_spec ? reblur_pack_thit8(t_hit_eff) : 0.0);
+
     imageStore(lt2_float_out[PT_IMG_REBLUR_DIFF_CURR], p, vec4(d_store, 0.0));
-    imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR],  p, vec4(fast_Y_d, var_d_out, fast_Y_s, t_hit_eff));
+    imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR],  p, mom_pack);
     imageStore(lt2_uint_out[PT_IMG_REBLUR_LEN_CURR],   p, uvec4(len_pk_out, 0u, 0u, 0u));
     imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT],   p, vec4(var_d_out, var_s_out, 0.0, 0.0));
     imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE],      p, uvec4(surf.z, guide_key, 0u, 0u));

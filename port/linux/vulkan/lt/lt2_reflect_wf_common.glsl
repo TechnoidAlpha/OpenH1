@@ -367,6 +367,34 @@ bool rwf_trace_primary(vec3 origin, vec3 d, uint mask, vec2 cone,
 #define LT2_GLASS_F0 0.04
 #define LT2_GLASS_OWN_SCREEN LT2_REFLECT_GLASS_RATIO
 
+vec3 rwf_fast_gamma22(vec3 x)
+{
+    vec3 c = max(x, vec3(0.0));
+    if (any(greaterThan(c, vec3(1.0))))
+        return pow(c, vec3(2.2));
+    // Pure-VALU degree-5 minimax on [0, 1]: 0 SFU ops, max error 0.000317 (0.08/255), exact 0->0 and 1->1.
+    vec3 c2 = c * c;
+    vec3 even = -0.62777650 * c2 + 0.58517456;
+    vec3 odd = 0.21175447 * c2 + 0.83084750;
+    return c2 * (even + c * odd);
+}
+
+vec3 rwf_fast_inv_gamma22(vec3 x)
+{
+    vec3 c = max(x, vec3(0.0));
+    if (any(greaterThan(c, vec3(1.0))))
+        return pow(c, vec3(1.0 / 2.2));
+    // Single-sqrt degree-6 minimax on [0, 1]: 1 SFU op/channel (half of pow), strictly monotonic,
+    // max error 0.001218 (0.31/255), exact 0->0 and 1->1.
+    vec3 s = sqrt(c);
+    vec3 p = -3.03369761 * s + 9.77345848;
+    p = p * s - 12.14253807;
+    p = p * s + 7.37253475;
+    p = p * s - 2.39139104;
+    p = p * s + 1.42163348;
+    return s * p;
+}
+
 vec3 rwf_glass_clamp_rad(vec3 radiance)
 {
     if (any(isnan(radiance)) || any(isinf(radiance)))
@@ -378,6 +406,17 @@ vec3 rwf_glass_clamp_rad(vec3 radiance)
     return radiance;
 }
 
+float rwf_glass_border_fade_from_zw(uvec2 cw_zw, float glass_dist, float inv_glass_dist)
+{
+    if (cw_zw.x == 0u || lt2_first_person(cw_zw.y))
+        return 1.0;
+    float c_d = uintBitsToFloat(cw_zw.x);
+    if (!(c_d > 0.0))
+        return 1.0;
+    float gap = (c_d - glass_dist) * inv_glass_dist;
+    return mix(0.45, 1.0, smoothstep(0.002, 0.025, gap));
+}
+
 float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
 {
     if (!(glass_dist > 0.01) || !all(lessThan(viewport.xy, viewport.zw)))
@@ -387,13 +426,7 @@ float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
         return 1.0;
     ivec2 g_px = clamp(pixel, ivec2(0), full_sz - 1);
     uvec4 cw = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px);
-    if (cw.z == 0u || lt2_first_person(cw.w))
-        return 1.0;
-    float c_d = uintBitsToFloat(cw.z);
-    if (!(c_d > 0.0))
-        return 1.0;
-    float gap = (c_d - glass_dist) / max(glass_dist, 1.0e-3);
-    return mix(0.45, 1.0, smoothstep(0.002, 0.025, gap));
+    return rwf_glass_border_fade_from_zw(cw.zw, glass_dist, 1.0 / max(glass_dist, 1.0e-3));
 }
 
 vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
@@ -409,6 +442,12 @@ vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
     for (uint i = 0u; i < count; ++i)
     {
         uint row = lt2_light_row(range.x + i);
+        // Reject geometry-traced / non-specular lights in 1 texel fetch (16 B) instead of 8 (128 B).
+        uint flags = lt2_light_flags(row);
+        if ((flags & (LT2_LIGHT_FLAG_NO_SPECULAR | LT2_LIGHT_FLAG_STILL | LT2_LIGHT_FLAG_LIGHTMAP |
+            LT2_LIGHT_FLAG_INSTANCES | 4096u)) != 0u ||
+            ((flags & LT2_LIGHT_FLAG_GLOWING) != 0u && (flags & LT2_LIGHT_FLAG_PROJECTILE) == 0u))
+            continue;
         Lt2Light lt = lt2_light_record(row);
         int shape = int(lt.axis.w + 0.5);
         if (shape == LT2_LIGHT_SUN)
@@ -422,16 +461,6 @@ vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
                 continue;
         }
         Lt2LightMore lm = lt2_light_more(row);
-        // Skip lights whose geometry is already traced by the mirror reflection ray
-        // (BSP/still fixtures, glowing object meshes, lightmap lamps) so we never
-        // double-count room lights as an unshadowed glare blob that washes out real
-        // mirror reflections (e.g. door lock indicators). Keep analytic non-geometry
-        // lights (flashlight, headlights, plasma bolts, muzzle flashes).
-        bool has_traced_geom = lm.emitter != 0u ||
-            (lm.flags & (LT2_LIGHT_FLAG_STILL | LT2_LIGHT_FLAG_LIGHTMAP | LT2_LIGHT_FLAG_INSTANCES | 4096u)) != 0u ||
-            ((lm.flags & LT2_LIGHT_FLAG_GLOWING) != 0u && (lm.flags & LT2_LIGHT_FLAG_PROJECTILE) == 0u);
-        if ((lm.flags & LT2_LIGHT_FLAG_NO_SPECULAR) != 0u || has_traced_geom)
-            continue;
         vec3 q = lt2_light_nearest(lt, p);
         vec3 e = lt2_light_unshadowed(lt, lm, q, p, n, n);
         if (!(rwf_luminance(e) > 1.0e-5))
@@ -455,7 +484,9 @@ vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
         float sv = sqrt(a2 + (1.0 - a2) * ndv * ndv);
         float sl = sqrt(a2 + (1.0 - a2) * ndl * ndl);
         float vis = 0.5 / max(ndl * sv + ndv * sl, 1.0e-6);
-        float f_h = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - vdh, 5.0);
+        float fv = 1.0 - vdh;
+        float fv2 = fv * fv;
+        float f_h = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * (fv2 * fv2 * fv);
         float f_pane = 2.0 * f_h / (1.0 + f_h);
         bool is_flashlight = (lm.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u;
         vec3 glint = e * (f_pane * a2 * vis / max(den * den, 1.0e-10));
@@ -481,44 +512,71 @@ vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
     return total;
 }
 
-void rwf_glass_composite_quad(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 radiance, ivec4 viewport, int own_block_w)
+void rwf_glass_composite_quad_ex(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 radiance,
+    ivec4 viewport, int own_block_w, bool allow_direct_lights)
 {
     if (quad_mask == 0u)
         return;
-    if (any(isnan(radiance)) || any(isinf(radiance)))
-        radiance = vec3(0.0);
-    radiance = max(radiance, vec3(0.0));
-    float rad_lum = rwf_luminance(radiance);
-    if (rad_lum > 3.0)
-        radiance *= 3.0 / rad_lum;
+    radiance = rwf_glass_clamp_rad(radiance);
 
     bool traced_add = own_block_w < 0;
     int pt_mode = (traced_add ? -own_block_w : own_block_w) - 1;
+    bool is_intermediate = (pt_mode == 2);
+    bool use_shoulder = (pt_mode != 0);
 
     vec3 to_p = p - pass.camera[0].xyz;
     float glass_dist = length(to_p);
     vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
     vec3 m = l - v;
     vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
-    float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * pow(1.0 - clamp(-dot(v, n), 0.0, 1.0), 5.0);
+    float ndv_abs = abs(dot(n, v));
+    float om = 1.0 - clamp(-dot(v, n), 0.0, 1.0);
+    float om2 = om * om;
+    float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * (om2 * om2 * om);
     float pane_f = 2.0 * schlick / (1.0 + schlick);
-    float edge_fade = traced_add ? 1.0 : smoothstep(0.02, 0.08, abs(dot(n, v)));
+    float edge_fade = traced_add ? 1.0 : smoothstep(0.02, 0.08, ndv_abs);
     if (!(pane_f * edge_fade > 0.0) || isnan(pane_f) || isinf(pane_f))
         return;
 
     vec3 direct_light = vec3(0.0);
-    if (!traced_add)
+    if (!traced_add && allow_direct_lights && pass.lane[LT2_LANE_LIGHTS].y != 0u)
     {
         uvec2 light_range = lt2_lights_at(p);
-        direct_light = rwf_glass_direct_lights(p, n, -v, light_range);
+        if (light_range.y != 0u)
+            direct_light = rwf_glass_direct_lights(p, n, -v, light_range);
     }
 
+    ivec2 full_sz = ivec2(0);
+    bool has_border_fade = !traced_add && (glass_dist > 0.01) && all(lessThan(viewport.xy, viewport.zw));
+    if (has_border_fade)
+    {
+        full_sz = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+        has_border_fade = (full_sz.x > 1 && full_sz.y > 1);
+    }
+    ivec2 full_hi = full_sz - 1;
+    float inv_glass_dist = 1.0 / max(glass_dist, 1.0e-3);
+
+    // Phase 1: Issue all 2x2 screen & depth reads BEFORE any imageStore to eliminate
+    // 4x serialized read-after-write aliasing hazards on LT2_GLASS_OWN_SCREEN.
+    vec4 scr[4];
+    uvec2 cw_zw[4];
     for (uint qi = 0u; qi < 4u; ++qi)
     {
         if (((quad_mask >> qi) & 1u) == 0u)
             continue;
         ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
-        float fade = traced_add ? 1.0 : (edge_fade * rwf_glass_border_fade(pixel, glass_dist, viewport));
+        scr[qi] = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
+        if (has_border_fade)
+            cw_zw[qi] = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, clamp(pixel, ivec2(0), full_hi)).zw;
+    }
+
+    // Phase 2: Shade and write all active pixels in the 2x2 quad.
+    for (uint qi = 0u; qi < 4u; ++qi)
+    {
+        if (((quad_mask >> qi) & 1u) == 0u)
+            continue;
+        float fade = traced_add ? 1.0 :
+            (edge_fade * (has_border_fade ? rwf_glass_border_fade_from_zw(cw_zw[qi], glass_dist, inv_glass_dist) : 1.0));
         float strength = pane_f * fade;
         if (!(strength > 0.0) || isnan(strength) || isinf(strength))
             continue;
@@ -526,18 +584,25 @@ void rwf_glass_composite_quad(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 r
         if (any(isnan(refl_rgb)) || any(isinf(refl_rgb)))
             continue;
         float keep_behind = traced_add ? 1.0 : (1.0 - clamp(strength, 0.0, 1.0));
-        vec4 screen = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
-        vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
-        if (pt_mode == 2)
+        vec4 screen = scr[qi];
+        vec3 behind = rwf_fast_gamma22(screen.rgb);
+        if (is_intermediate)
             behind = pt_unshoulder(behind, true);
         else if (pt_mode == 1)
             behind = pt_unshoulder(min(behind, vec3(0.979)), false);
         vec3 seen = max(behind * keep_behind + refl_rgb, vec3(0.0));
-        if (pt_mode != 0)
-            seen = pt_shoulder(seen, pt_mode == 2);
+        if (use_shoulder)
+            seen = pt_shoulder(seen, is_intermediate);
+        ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
         imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
-            vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
+            vec4(rwf_fast_inv_gamma22(seen), screen.a));
     }
+}
+
+void rwf_glass_composite_quad(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 radiance, ivec4 viewport, int own_block_w)
+{
+    rwf_glass_composite_quad_ex(base, quad_mask, p, l, radiance, viewport, own_block_w,
+        pass.lane[LT2_LANE_LIGHTS].y != 0u);
 }
 
 void rwf_glass_composite_own(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, ivec4 viewport, int own_block_w)

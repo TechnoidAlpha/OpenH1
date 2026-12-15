@@ -8,6 +8,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define WF_HAVE_FP16 1
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -45,6 +46,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
+shared uint s_sg_any[4];
 
 #define PT_DI_NEED_STAGE1B
 #define PT_DI_NEED_BOUNCE
@@ -75,18 +77,11 @@ void main()
         return;
 
     bool saw_sky = false;
+    bool half_res_buf = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
     bool ray_sort = SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
     bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
     uint lid = gl_LocalInvocationIndex;
-    if (lid < WF_RAY_BUCKETS)
-        s_bucket_count[lid] = 0u;
-    if (ray_sort)
-    {
-        s_hist[lid] = 0u;
-        s_hist[lid + 64u] = 0u;
-    }
-    barrier();
 
     uint ray_count = 0u;
     uint samples = 0u;
@@ -105,11 +100,16 @@ void main()
     if (in_stripe)
     {
         PtVertex v;
-        uvec4 surf0 = uvec4(0u);
+        // Read L2-hot 33 MB WF_IMG_HALF_SURF_CURR (just written by Stage 1A) on quad_di and
+        // even-row half-res checker_di instead of thrashing 132 MB WF_IMG_DI_SURF_CURR.
+        bool use_half_surf = quad_di || (half_res_buf && checker && ((pixel.y - pass.rectangle.y) & 1) == 0);
+        uvec4 surf0 = use_half_surf
+            ? lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, (pixel - pass.rectangle.xy) >> 1)
+            : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
         bool present = false;
         {
             uvec4 words, guide;
-            present = wf_primary_vertex_cached(pixel, v, words, guide, surf0);
+            present = (surf0.z != 0u) && wf_primary_vertex_from_surf(pixel, surf0, v, words, guide);
         }
         if (!present)
         {
@@ -179,16 +179,18 @@ void main()
                             q.x = pass.rectangle.x + ((q.x - pass.rectangle.x) & ~1) + wf_checker_parity(q.y, own.seed.x);
                         if (!all(equal(q, pixel)) && inside(q, pass.rectangle) && inside(q, pass.corners))
                         {
-                            uvec4 sn = quad_di
-                                ? lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, qh)
+                            bool q_use_half = quad_di ||
+                                (half_res_buf && checker && ((q.y - pass.rectangle.y) & 1) == 0);
+                            uvec4 sn = q_use_half
+                                ? lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, quad_di ? qh : ((q - pass.rectangle.xy) >> 1))
                                 : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-                            vec3 pq;
+                            vec3 pq, view_n;
                             float rough_n;
-                            if (di_spatial_surf_ok(v, surf0, q, sn, pq, rough_n))
+                            if (di_spatial_surf_ok(v, surf0, q, sn, pq, view_n, rough_n))
                             {
                                 uvec2 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, wf_di_coord(q)).xy;
                                 di_spatial_mis_step(v, count, M0, valid0, cls0, idx0, u0_pack, W0, target0,
-                                    pq, sn, rough_n, rn, h, M_out, chosen_cls, chosen_idx, chosen_u_pack,
+                                    pq, view_n, sn, rough_n, rn, h, M_out, chosen_cls, chosen_idx, chosen_u_pack,
                                     chosen_target, chosen_src, W_final);
                             }
                         }
@@ -198,7 +200,7 @@ void main()
                         static_di_est = min(W_final * chosen_target, 16.0);
                 }
 
-                origin = wf_primary_origin(v.p, v.face, v.owner);
+                origin = wf_primary_origin_from_ray(v.p, v.v, uintBitsToFloat(surf0.z), v.face, v.owner);
                 di_emit_decoupled_vis(v, origin, pixel, di_px, swz_wg, count,
                     chosen_cls, chosen_idx, chosen_u_pack, chosen_src, W_final, static_di_est,
                     M_out, di_hist_M, own_verified_clear, empty_cell, SPEC_HAS_SUN, SPEC_PRIM_RAD, SPEC_HAS_CHANGING,
@@ -213,6 +215,42 @@ void main()
     }
 
     di_record_saw_sky(saw_sky);
+
+    if (lid < WF_RAY_BUCKETS)
+        s_bucket_count[lid] = 0u;
+    if (ray_sort)
+    {
+        s_hist[lid] = 0u;
+        s_hist[lid + 64u] = 0u;
+    }
+    bool sg_rays = subgroupAny(ray_count > 0u);
+    bool wg_rays = sg_rays;
+    if (gl_SubgroupSize < 64u)
+    {
+        if (subgroupElect())
+            s_sg_any[gl_SubgroupID] = sg_rays ? 1u : 0u;
+        barrier();
+        uint any_r = s_sg_any[0] | s_sg_any[1];
+        if (gl_NumSubgroups > 2u)
+            any_r |= s_sg_any[2] | s_sg_any[3];
+        wg_rays = (any_r != 0u);
+    }
+    else
+    {
+        barrier();
+    }
+
+    if (!wg_rays)
+    {
+        if (in_stripe)
+        {
+            di_write_pmap_word(pixel, saw_sky, skip_pmap, SPEC_PRIM_RAD,
+                0u, 0u, samples, is_fp_pixel,
+                gi_eligible, spec_eligible, rough_spec_fold, zero_spec_draw);
+        }
+        return;
+    }
+
     di_compact_and_write_rays(lid, in_stripe, pixel, saw_sky, skip_pmap, ray_sort, SPEC_PRIM_RAD,
         origin, ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
         rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);

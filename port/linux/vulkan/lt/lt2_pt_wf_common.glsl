@@ -291,6 +291,18 @@ float wf_blue_scalar(ivec2 pixel, uint dim)
     return float(phase >> 8u) * (1.0 / 16777216.0);
 }
 
+// Fetch wf_blue_scalar(pixel, 0u) and wf_blue_scalar(pixel, 1u) in a single texelFetch.
+vec2 wf_blue_pair01(ivec2 pixel)
+{
+    uvec2 tile = uvec2(pixel) >> 6u;
+    uint tile_rot = (tile.x * 0x9e3779b1u) ^ (tile.y * 0x85ebca77u) ^ ((tile.x + tile.y * 31u) * 0x27d4eb2du);
+    ivec2 p = ivec2(int(uint(pixel.x) & 63u), int(uint(pixel.y) & 63u));
+    vec2 bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], p, 0).rg;
+    uint shift = own.seed.x * 0x9e3779b9u + tile_rot;
+    uvec2 phase = ((uvec2(bn * 255.0 + 0.5) << 24u) | uvec2(0x00800000u)) + shift;
+    return vec2(phase >> 8u) * (1.0 / 16777216.0);
+}
+
 vec2 wf_sample_pair(ivec2 pixel, uint dimension)
 {
     uint pair = dimension & 3u;
@@ -459,29 +471,34 @@ float wf_lift(vec3 p)
     return 0.004 + 2.0e-6 * max(max(abs(p.x), abs(p.y)), abs(p.z));
 }
 
-vec3 wf_primary_origin(vec3 p, vec3 face, uint owner)
+vec3 wf_primary_origin_from_ray(vec3 p, vec3 view, float dist, vec3 face, uint owner)
 {
     float coord_max = max(max(abs(p.x), abs(p.y)),
         max(abs(p.z), max(abs(pass.camera[0].x), max(abs(pass.camera[0].y), abs(pass.camera[0].z)))));
-    vec3 to_cam = pass.camera[0].xyz - p;
-    float d2 = dot(to_cam, to_cam);
-    float dist = d2 > 1.0e-12 ? sqrt(d2) : 0.0;
     float eps = owner == 0u
         ? clamp(max(0.0006, 2.5e-5 * dist + 3.0e-6 * coord_max), 0.0006, 0.008)
         : (lt2_first_person(owner)
             ? wf_lift(p)
             : clamp(max(0.0028, 2.0e-5 * dist + 3.0e-6 * coord_max), 0.0028, 0.0060));
-    if (d2 > 1.0e-12)
+    if (dist > 1.0e-6)
     {
         // Back off along the guaranteed-clear camera ray first so concave floor-to-wall
         // creases never punch shadow/bounce origins behind overhanging sloped walls.
-        vec3 view = to_cam / dist;
         float fv = max(dot(face, view), 0.0);
         float view_back = min(eps / max(fv, 0.12), min(0.015 * dist, 0.04));
         float rem_face = max(eps - view_back * fv, 0.0);
         return p + view * view_back + face * rem_face;
     }
     return p + face * eps;
+}
+
+vec3 wf_primary_origin(vec3 p, vec3 face, uint owner)
+{
+    vec3 to_cam = pass.camera[0].xyz - p;
+    float d2 = dot(to_cam, to_cam);
+    float dist = d2 > 1.0e-12 ? sqrt(d2) : 0.0;
+    vec3 view = dist > 0.0 ? (to_cam / dist) : vec3(0.0);
+    return wf_primary_origin_from_ray(p, view, dist, face, owner);
 }
 
 float wf_cone_spread(float omega)
@@ -693,8 +710,9 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
         v.n = v.face;
     v.owner = words.w;
     float depth = uintBitsToFloat(words.z);
-    v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
-    v.v = normalize(pass.camera[0].xyz - v.p);
+    vec3 ray_dir = lt2_pixel_ray(pixel, v.owner);
+    v.p = pass.camera[0].xyz + ray_dir * depth;
+    v.v = -ray_dir;
     bool two_sided = (words.y & LT2_INPUT_CARDS) != 0u;
     float fv = dot(v.face, v.v);
     if (fv < 0.0)
@@ -837,7 +855,7 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
             v.n = v.face;
     }
     v.diffuse = vec3(1.0);
-    v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     return true;
 }
 
@@ -1531,8 +1549,9 @@ bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     words = uvec4(surf.x, LT2_INPUT_PRESENT | (two_sided ? LT2_INPUT_CARDS : 0u), surf.z, surf.w);
     guide = uvec4(0u);
     v.owner = surf.w;
-    v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
-    v.v = normalize(pass.camera[0].xyz - v.p);
+    vec3 ray_dir = lt2_pixel_ray(pixel, v.owner);
+    v.p = pass.camera[0].xyz + ray_dir * depth;
+    v.v = -ray_dir;
     v.face = lt2_unfold(unpackSnorm2x16(surf.x));
     float fv = dot(v.face, v.v);
     if (fv < 0.0)
@@ -1549,7 +1568,7 @@ bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.instance = 0xffffffffu;
     v.triangle = LT2_BAKE_NO_TRIANGLE;
     v.diffuse = vec3(1.0);
-    v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = false;
     return true;
 }
@@ -1579,8 +1598,9 @@ bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     guide = uvec4(mat.x, 0u, 0u, mat.w);
     v.owner = surf.w;
     float depth = uintBitsToFloat(surf.z);
-    v.p = pass.camera[0].xyz + lt2_pixel_ray(pixel, v.owner) * depth;
-    v.v = normalize(pass.camera[0].xyz - v.p);
+    vec3 ray_dir = lt2_pixel_ray(pixel, v.owner);
+    v.p = pass.camera[0].xyz + ray_dir * depth;
+    v.v = -ray_dir;
     v.face = lt2_unfold(unpackSnorm2x16(surf.x));
     float fv = dot(v.face, v.v);
     if (fv < 0.0)
@@ -1592,7 +1612,7 @@ bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.instance = 0xffffffffu;
     v.triangle = LT2_BAKE_NO_TRIANGLE;
     v.diffuse = vec3(1.0);
-    v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = (mat.y & (1u << 30u)) != 0u;
     return true;
 }
@@ -2917,27 +2937,31 @@ float wf_quad_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2 xi,
 
 // Fast exact uniform area evaluation for triangle/quad/fixture lamps, exact still local lights.
 // Always maps area-parameterized xi -> y with zero trig so ReSTIR temporal/spatial reuse has
-// an exact unit shift Jacobian (= 1.0). Also outputs the physical hemisphere irradiance bound.
-vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out float density, out float bound)
+// an exact unit shift Jacobian (= 1.0). Defers colour (w3) fetch until after backface/horizon
+// culling and returns is_still + area_scale directly to eliminate duplicate buffer loads and divides.
+vec3 pt_wf_lamp_fast_ex(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi,
+    out vec3 y, out float density, out float bound, out bool is_still, out float area_scale)
 {
     uint at = LT2_BAKE_LAMPS_AT + k * 16u;
-    vec4 w0 = wf_lamp_vec4(at), w1 = wf_lamp_vec4(at + 4u), w2 = wf_lamp_vec4(at + 8u),
-        w3 = wf_lamp_vec4(at + 12u);
+    vec3 p0 = vec3(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u));
     uint kind_word = wf_lamp_word(at + 3u);
     uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
     uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
     bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
     float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
-    y = w0.xyz;
+    y = p0;
     density = 1.0;
     bound = 0.0;
+    is_still = (base_kind == LT2_BAKE_LAMP_STILL);
+    area_scale = 1.0;
     if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
-        bound = wf_luminance(w3.rgb);
-        vec3 e1 = w1.xyz, e2 = w2.xyz;
+        vec4 w1 = wf_lamp_vec4(at + 4u);
+        vec3 e1 = w1.xyz;
         float area = w1.w;
+        vec3 e2 = vec3(wf_lamp_float(at + 8u), wf_lamp_float(at + 9u), wf_lamp_float(at + 10u));
         vec3 facing = cross(e1, e2);
-        vec3 rel = p - w0.xyz;
+        vec3 rel = p - p0;
         if (dot(facing, rel) < -1.0e-5 * (is_quad ? area : 2.0 * area))
             return vec3(0.0);
         float f2 = dot(facing, facing);
@@ -2961,14 +2985,15 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
         }
         if (is_quad)
         {
-            y = w0.xyz + e1 * xi.x + e2 * xi.y;
+            y = p0 + e1 * xi.x + e2 * xi.y;
         }
         else
         {
             float s = sqrt(xi.x);
-            y = w0.xyz + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+            y = p0 + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
         }
-        density = 1.0 / max(area, 1.0e-12);
+        area_scale = max(area, 1.0e-12);
+        density = 1.0 / area_scale;
         vec3 to = y - p;
         float d2 = dot(to, to);
         if (!(d2 > 0.0))
@@ -2986,9 +3011,10 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
         if (lit <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
+        vec3 col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
         float d2_eff = max(d2, max(0.01, area * (1.0 / LT2_BAKE_PI)));
-        bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
-        return w3.rgb * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));
+        bound = wf_luminance(col) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
+        return col * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));
     }
     uint index = wf_lamp_word(at + 4u);
     if (index >= lt2_still_count())
@@ -3005,31 +3031,41 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
     return lt2_light_unshadowed(light, more, y, p, n, n);
 }
 
+vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out float density, out float bound)
+{
+    bool unused_still;
+    float unused_area;
+    return pt_wf_lamp_fast_ex(k, p, n, flat_n, xi, y, density, bound, unused_still, unused_area);
+}
+
 // Initial lamp candidate draw: uses Arvo spherical-triangle/quad solid-angle sampling for near or
 // elongated light panels (writing exact area-parameterized coordinates back to xi so ReSTIR
 // re-evaluation via pt_wf_lamp_fast keeps an exact unit Jacobian) and zero-trig uniform area
-// sampling for distant lamps.
-vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool quantize_unorm16,
-    out vec3 y, out float density, out float bound)
+// sampling for distant lamps. When fast_arvo is true (converged playable pixels, prev_M >= 8),
+// tightens the Arvo solid-angle trigger radius while staying 100% unbiased.
+vec3 pt_wf_lamp_draw_ex(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool quantize_unorm16,
+    bool fast_arvo, out vec3 y, out float density, out float bound, out bool is_still, out float area_scale)
 {
     uint at = LT2_BAKE_LAMPS_AT + k * 16u;
-    vec4 w0 = wf_lamp_vec4(at), w1 = wf_lamp_vec4(at + 4u), w2 = wf_lamp_vec4(at + 8u),
-        w3 = wf_lamp_vec4(at + 12u);
+    vec3 p0 = vec3(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u));
     uint kind_word = wf_lamp_word(at + 3u);
     uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
     uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
     bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
     float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
-    y = w0.xyz;
+    y = p0;
     density = 1.0;
     bound = 0.0;
+    is_still = (base_kind == LT2_BAKE_LAMP_STILL);
+    area_scale = 1.0;
     if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
-        bound = wf_luminance(w3.rgb);
-        vec3 e1 = w1.xyz, e2 = w2.xyz;
+        vec4 w1 = wf_lamp_vec4(at + 4u);
+        vec3 e1 = w1.xyz;
         float area = w1.w;
+        vec3 e2 = vec3(wf_lamp_float(at + 8u), wf_lamp_float(at + 9u), wf_lamp_float(at + 10u));
         vec3 facing = cross(e1, e2);
-        vec3 rel = p - w0.xyz;
+        vec3 rel = p - p0;
         if (dot(facing, rel) < -1.0e-5 * (is_quad ? area : 2.0 * area))
             return vec3(0.0);
         float f2 = dot(facing, facing);
@@ -3051,7 +3087,7 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
             if (!(fixture_fade > 0.0))
                 return vec3(0.0);
         }
-        vec3 mid = w0.xyz + (e1 + e2) * (is_quad ? 0.5 : (1.0 / 3.0));
+        vec3 mid = p0 + (e1 + e2) * (is_quad ? 0.5 : (1.0 / 3.0));
         float d2_mid = dot(mid - p, mid - p);
         float extent2;
         if (is_quad)
@@ -3064,21 +3100,25 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
             vec3 e3 = e2 - e1;
             extent2 = max(dot(e1, e1), max(dot(e2, e2), dot(e3, e3)));
         }
+        float arvo_thresh = fast_arvo
+            ? max(2.0 * max(area, 1.0e-6), 0.5 * extent2)
+            : max(6.0 * max(area, 1.0e-6), 2.0 * extent2);
         float drawn = 1.0;
         if (is_quad)
         {
-            if (d2_mid < max(6.0 * max(area, 1.0e-6), 2.0 * extent2))
-                drawn = wf_quad_draw(w0.xyz, e1, e2, area, p, xi, quantize_unorm16);
-            y = w0.xyz + e1 * xi.x + e2 * xi.y;
+            if (d2_mid < arvo_thresh)
+                drawn = wf_quad_draw(p0, e1, e2, area, p, xi, quantize_unorm16);
+            y = p0 + e1 * xi.x + e2 * xi.y;
         }
         else
         {
-            if (d2_mid < max(6.0 * max(area, 1.0e-6), 2.0 * extent2))
-                drawn = wf_triangle_draw(w0.xyz, e1, e2, area, p, xi, quantize_unorm16);
+            if (d2_mid < arvo_thresh)
+                drawn = wf_triangle_draw(p0, e1, e2, area, p, xi, quantize_unorm16);
             float s = sqrt(xi.x);
-            y = w0.xyz + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+            y = p0 + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
         }
-        density = drawn / max(area, 1.0e-12);
+        area_scale = max(area, 1.0e-12);
+        density = drawn / area_scale;
         vec3 to = y - p;
         float d2 = dot(to, to);
         if (!(d2 > 0.0))
@@ -3096,9 +3136,10 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
         if (lit <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
+        vec3 col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
         float d2_eff = max(d2, max(0.01, area * (1.0 / LT2_BAKE_PI)));
-        bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
-        return w3.rgb * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));
+        bound = wf_luminance(col) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
+        return col * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));
     }
     uint index = wf_lamp_word(at + 4u);
     if (index >= lt2_still_count())
@@ -3113,6 +3154,15 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
         return vec3(0.0);
     bound = wf_luminance(light.colour.rgb) / max(d2, max(light.extent.x * light.extent.x, LT2_BAKE_LAMP_NEAREST2));
     return lt2_light_unshadowed(light, more, y, p, n, n);
+}
+
+vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool quantize_unorm16,
+    out vec3 y, out float density, out float bound)
+{
+    bool unused_still;
+    float unused_area;
+    return pt_wf_lamp_draw_ex(k, p, n, flat_n, xi, quantize_unorm16, false,
+        y, density, bound, unused_still, unused_area);
 }
 
 float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp)
@@ -3738,6 +3788,8 @@ WfUnifiedEval wf_unified_eval_zero()
 // A stochastic reservoir weight crossing 1 must never change the material.
 vec3 wf_unified_specular(PtVertex v, vec3 l_dir, uint cls, bool still_lamp, bool has_emitter)
 {
+    if (all(equal(max(v.f0, v.f90), vec3(0.0))))
+        return vec3(0.0);
     float scale = (cls == WF_DI_CLASS_CHANGING && has_emitter) ? smoothstep(0.08, 0.30, v.roughness)
         : (cls == WF_DI_CLASS_STATIC && !still_lamp) ? smoothstep(0.03, 0.12, v.roughness) : 1.0;
     if (scale == 0.0)
@@ -3766,41 +3818,50 @@ vec3 wf_unified_specular(PtVertex v, vec3 l_dir, uint cls, bool still_lamp, bool
 float wf_unified_target(PtVertex v, vec3 e, vec3 l_dir, bool allow_spec, bool back_foliage,
     uint cls, bool still_lamp, bool has_emitter)
 {
+    if (all(equal(max(v.f0, v.f90), vec3(0.0))))
+        return wf_luminance(e * v.diffuse);
     vec3 response = v.diffuse * pt_diffuse_share(v, back_foliage ? -l_dir : l_dir);
     if (allow_spec && !back_foliage)
         response += wf_unified_specular(v, l_dir, cls, still_lamp, has_emitter);
     return wf_luminance(e * response);
 }
 
-// Evaluate a static lamp k in exact E/pi units (area-integrated so shift Jacobian in u_uv is 1.0).
-bool wf_unified_eval_static(PtVertex v, uint k, uint lamp_count, vec2 u_uv, out WfUnifiedEval ev)
+// Evaluate a static lamp k in exact E/pi units (area-integrated so shift Jacobian in u_uv is 1.0),
+// also returning pre-evaluated diff_share and spec_brdf so Stage 1B shades without computing GGX twice.
+bool wf_unified_eval_static_shaded(PtVertex v, uint k, uint lamp_count, vec2 u_uv,
+    out WfUnifiedEval ev, out vec3 diff_share, out vec3 spec_brdf)
 {
-    ev.e = vec3(0.0);
-    ev.l_dir = vec3(0.0);
-    ev.y_or_dir = vec3(0.0);
-    ev.target = 0.0;
-    ev.bound = 0.0;
-    ev.reach = 0.0;
-    ev.skip = uvec3(0u);
-    ev.emitter = 0u;
-    ev.flags = 0u;
+    ev = wf_unified_eval_zero();
+    diff_share = vec3(0.0);
+    spec_brdf = vec3(0.0);
     if (k >= lamp_count)
         return false;
     vec3 y;
-    float density, bound;
-    vec3 f = pt_wf_lamp_fast(k, v.p, v.n, v.face, u_uv, y, density, bound);
+    float density, bound, area_scale;
+    bool is_still;
+    vec3 f = pt_wf_lamp_fast_ex(k, v.p, v.n, v.face, u_uv, y, density, bound, is_still, area_scale);
     if (!(density > 0.0) || !(wf_luminance(f) > 0.0))
         return false;
     vec3 to_l = y - v.p;
     float d2 = dot(to_l, to_l);
     if (!(d2 > 1.0e-12))
         return false;
-    vec3 e = f / density;
+    vec3 e = f * area_scale;
     vec3 l_dir = to_l * inversesqrt(d2);
-    uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + k * 16u + 3u) & 255u;
-    bool is_still = (kind & LT2_BAKE_LAMP_BASE_MASK) == LT2_BAKE_LAMP_STILL;
     bool allow_spec = !pt_mirror(v) || is_still;
-    float t = wf_unified_target(v, e, l_dir, allow_spec, false, WF_DI_CLASS_STATIC, is_still, false);
+    float t;
+    if (all(equal(max(v.f0, v.f90), vec3(0.0))))
+    {
+        diff_share = vec3(1.0);
+        spec_brdf = vec3(0.0);
+        t = wf_luminance(e * v.diffuse);
+    }
+    else
+    {
+        diff_share = pt_diffuse_share(v, l_dir);
+        spec_brdf = allow_spec ? wf_unified_specular(v, l_dir, WF_DI_CLASS_STATIC, is_still, false) : vec3(0.0);
+        t = wf_luminance(e * (v.diffuse * diff_share + spec_brdf));
+    }
     if (!(t > 0.0) || isnan(t) || isinf(t))
         return false;
     ev.e = e;
@@ -3812,6 +3873,12 @@ bool wf_unified_eval_static(PtVertex v, uint k, uint lamp_count, vec2 u_uv, out 
     return true;
 }
 
+bool wf_unified_eval_static(PtVertex v, uint k, uint lamp_count, vec2 u_uv, out WfUnifiedEval ev)
+{
+    vec3 unused_d, unused_s;
+    return wf_unified_eval_static_shaded(v, k, lamp_count, u_uv, ev, unused_d, unused_s);
+}
+
 #ifdef WF_NEED_LIGHTS_DIRECT
 // Keep the two contributions that define the sampling density. Re-evaluating
 // either lobe after selection could give the winner a different response.
@@ -3821,19 +3888,22 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
     ev = wf_unified_eval_zero();
     if (row == 0xffffffffu || row == exclude_flashlight)
         return false;
-    Lt2Light l = lt2_light_record(row);
-    int shape = int(l.axis.w + 0.5);
+    int r = int(row);
+    vec4 t0 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(0, r), 0);
+    vec4 t2 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(2, r), 0);
+    int shape = int(t2.w + 0.5);
     if (shape == LT2_LIGHT_SUN)
         return false;
-    if (l.position.w > 0.0)
+    vec4 t3 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(3, r), 0);
+    if (t0.w > 0.0)
     {
-        vec3 dl = v.p - l.position.xyz;
-        float max_r = l.position.w + max(l.extent.x, 0.0) +
-            (shape == LT2_LIGHT_LINE ? max(l.extent.z, 0.0) : 0.0);
+        vec3 dl = v.p - t0.xyz;
+        float max_r = t0.w + max(t3.x, 0.0) +
+            (shape == LT2_LIGHT_LINE ? max(t3.z, 0.0) : 0.0);
         if (dot(dl, dl) >= max_r * max_r)
             return false;
     }
-    if (shape != LT2_LIGHT_LINE && dot(v.face, l.position.xyz - v.p) + max(l.extent.x, 0.15) <= 0.0)
+    if (shape != LT2_LIGHT_LINE && dot(v.face, t0.xyz - v.p) + max(t3.x, 0.15) <= 0.0)
         return false;
     Lt2LightMore m = lt2_light_more(row);
     if ((m.unlit != 0u && m.unlit == v.owner) || (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
@@ -3854,6 +3924,8 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
     if (m.emitter != 0u && m.emitter == v.instance + 1u)
         return false;
 #endif
+    vec4 t1 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(1, r), 0);
+    Lt2Light l = Lt2Light(t0, t1, t2, t3);
     vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, u_uv);
     bool glowing = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u;
     if (glowing)
