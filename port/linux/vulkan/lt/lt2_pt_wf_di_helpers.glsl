@@ -123,8 +123,10 @@ uvec2 wf_di_pack_rg32(uint cls, uint idx, uint u_unorm16_pack, float W, float ta
     bool verified, bool gi_defer)
 {
     bool valid = (cls == WF_DI_CLASS_STATIC) && (idx < WF_DI_PACK_NONE) && (W > 0.0) && !isnan(W) && !isinf(W);
-    uint u8 = min(((u_unorm16_pack & 0xFFFFu) + 128u) >> 8u, 255u);
-    uint v8 = min(((u_unorm16_pack >> 16u) + 128u) >> 8u, 255u);
+    uint u16 = u_unorm16_pack & 0xFFFFu;
+    uint v16 = u_unorm16_pack >> 16u;
+    uint u8 = min((u16 + 128u - (u16 >> 8u)) >> 8u, 255u);
+    uint v8 = min((v16 + 128u - (v16 >> 8u)) >> 8u, 255u);
     uint rx = valid ? ((idx & 0xFFFFu) | (u8 << 16u) | (v8 << 24u)) : WF_DI_PACK_NONE;
     uint ry = (valid ? wf_pack_e6m10(W) : 0u)
         | ((valid ? wf_pack_e6m3(target) : 0u) << 16u)

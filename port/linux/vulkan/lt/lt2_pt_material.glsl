@@ -3,8 +3,23 @@
 #ifndef HIT_EVALS
 #define HIT_EVALS (4096u * 4u + 4096u * 16u)
 #endif
+#ifndef EVAL_CLASS_ENVIRONMENT
+#define EVAL_CLASS_ENVIRONMENT 1u
+#endif
 #ifndef EVAL_CLASS_MODEL
 #define EVAL_CLASS_MODEL 2u
+#endif
+#ifndef EVAL_BUMP_IS_SPECULAR_MASK
+#define EVAL_BUMP_IS_SPECULAR_MASK (1u << 11)
+#endif
+#ifndef EVAL_SPECULAR_EXTRA_SHINY
+#define EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
+#endif
+#ifndef EVAL_REFLECTION
+#define EVAL_REFLECTION (1u << 19)
+#endif
+#ifndef EVAL_DYNAMIC_MIRROR
+#define EVAL_DYNAMIC_MIRROR (1u << 21)
 #endif
 
 float pt_roughness(uint material, float roughness, bool authored)
@@ -12,16 +27,38 @@ float pt_roughness(uint material, float roughness, bool authored)
     bool is_model = false;
     bool has_refl = false;
     float cube_r = 0.0;
+    float env_extra_a2 = 0.0;
     if (material < LT2_MATERIALS_MOST)
     {
         uint at = HIT_EVALS + material * 32u;
-        if ((table.words[at + 1u] & 15u) == EVAL_CLASS_MODEL)
+        uint bits = table.words[at + 1u];
+        uint cls = bits & 15u;
+        if (cls == EVAL_CLASS_MODEL)
         {
             is_model = true;
             has_refl = max(uintBitsToFloat(table.words[at + 24u]), uintBitsToFloat(table.words[at + 25u])) > 0.0;
             uint cube = table.words[at + 8u];
             if (cube > 0u && cube < HIT_TEXTURES)
                 cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
+        }
+        else if (cls == EVAL_CLASS_ENVIRONMENT && (bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
+        {
+            // Recover mipmap Toksvig bump variance (2 * bump_variance in GGX alpha^2 = r^4 space)
+            // embedded in environment_roughness() so curated materials.toml roughness preserves
+            // mipmap normal filtering on distant/minified bump maps while staying crisp up close.
+            bool has_spec_hi = uintBitsToFloat(table.words[at + 24u]) > 0.0;
+            if (has_spec_hi || (bits & EVAL_REFLECTION) != 0u)
+            {
+                float base_a2 = has_spec_hi
+                    ? ((bits & EVAL_SPECULAR_EXTRA_SHINY) != 0u ? (2.0 / 130.0) : (2.0 / 34.0))
+                    : 0.0;
+                // Account for 8-bit G-buffer quantization of base_r so un-minified surfaces keep exact curated r.
+                float base_rq = base_a2 > 0.0 ? floor(sqrt(sqrt(base_a2)) * 255.0 + 0.5) * (1.0 / 255.0) : 0.0;
+                float base_a2_q = max(base_a2, (base_rq * base_rq) * (base_rq * base_rq));
+                float r2 = clamp(roughness, 0.0, 1.0);
+                r2 *= r2;
+                env_extra_a2 = max(r2 * r2 - base_a2_q, 0.0);
+            }
         }
     }
     float curated = lt2_material_value(material, LT2_MATERIAL_ROUGHNESS, -1.0);
@@ -55,7 +92,17 @@ float pt_roughness(uint material, float roughness, bool authored)
     }
     if (roughness == 0.0 && cube_r > 0.0)
         roughness = cube_r;
-    return clamp(curated >= 0.0 ? curated : roughness, 0.0, 1.0);
+    if (curated >= 0.0)
+    {
+        float c = clamp(curated, 0.0, 1.0);
+        if (env_extra_a2 > 0.0)
+        {
+            float c2 = c * c;
+            return clamp(sqrt(sqrt(c2 * c2 + env_extra_a2)), 0.0, 1.0);
+        }
+        return c;
+    }
+    return clamp(roughness, 0.0, 1.0);
 }
 
 void pt_cube_tint(uint material, inout vec3 f0, inout vec3 f90)

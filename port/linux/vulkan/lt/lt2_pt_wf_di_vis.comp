@@ -217,8 +217,8 @@ void main()
             if (d_lum > 16.0)
                 chg_d *= 16.0 / d_lum;
             float s_lum = wf_luminance(chg_s);
-            if (s_lum > 16.0)
-                chg_s *= 16.0 / s_lum;
+            if (s_lum > 4.0)
+                chg_s *= 4.0 / s_lum;
         }
         chg_d += fl_d;
         chg_s += fl_s;
@@ -240,11 +240,12 @@ void main()
                 float d_ex = d_lum - 16.0;
                 diffuse *= (16.0 + d_ex / (1.0 + d_ex * (1.0 / 16.0))) / d_lum;
             }
+            float s_knee = mix(12.0, 4.0, smoothstep(0.10, 0.35, roughness));
             float s_lum = wf_luminance(specular);
-            if (s_lum > 16.0)
+            if (s_lum > s_knee)
             {
-                float s_ex = s_lum - 16.0;
-                specular *= (16.0 + s_ex / (1.0 + s_ex * (1.0 / 16.0))) / s_lum;
+                float s_ex = s_lum - s_knee;
+                specular *= (s_knee + s_ex / (1.0 + s_ex / s_knee)) / s_lum;
             }
         }
 

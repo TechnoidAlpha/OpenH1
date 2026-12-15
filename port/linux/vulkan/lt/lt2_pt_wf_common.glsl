@@ -465,24 +465,22 @@ vec3 wf_primary_origin(vec3 p, vec3 face, uint owner)
     vec3 to_cam = pass.camera[0].xyz - p;
     float d2 = dot(to_cam, to_cam);
     float dist = d2 > 1.0e-12 ? sqrt(d2) : 0.0;
-    float face_bias = owner == 0u
-        ? clamp(max(0.0006, 2.5e-5 * dist + 3.0e-6 * coord_max), 0.0006, 0.015)
+    float eps = owner == 0u
+        ? clamp(max(0.0006, 2.5e-5 * dist + 3.0e-6 * coord_max), 0.0006, 0.008)
         : (lt2_first_person(owner)
             ? wf_lift(p)
             : clamp(max(0.0028, 2.0e-5 * dist + 3.0e-6 * coord_max), 0.0028, 0.0060));
     if (d2 > 1.0e-12)
     {
+        // Back off along the guaranteed-clear camera ray first so concave floor-to-wall
+        // creases never punch shadow/bounce origins behind overhanging sloped walls.
         vec3 view = to_cam / dist;
-        float grazing = (1.0 - smoothstep(0.02, 0.08, dot(face, view)));
-        if (grazing > 0.0)
-        {
-            // Keep grazing view-direction lift tiny so 90-degree wall/corner seams never
-            // punch through the perpendicular wall into bright backfaces or sky.
-            float view_lift = min(face_bias * grazing, 0.00025 * max(1.0, dist * 0.02));
-            return p + face * face_bias + view * view_lift;
-        }
+        float fv = max(dot(face, view), 0.0);
+        float view_back = min(eps / max(fv, 0.12), min(0.015 * dist, 0.04));
+        float rem_face = max(eps - view_back * fv, 0.0);
+        return p + view * view_back + face * rem_face;
     }
-    return p + face * face_bias;
+    return p + face * eps;
 }
 
 float wf_cone_spread(float omega)
@@ -607,10 +605,11 @@ vec3 pt_specular(PtVertex v, vec3 l)
     float nv = max(dot(v.n, v.v), 0.0), nl = max(dot(v.n, l), 0.0);
     if (nl <= 0.0 || nv <= 0.0 || all(equal(max(v.f0, v.f90), vec3(0.0))))
         return vec3(0.0);
+    float nv_eff = max(nv, 0.05);
     vec3 h = normalize(v.v + l);
     float nh = max(dot(v.n, h), 0.0), alpha = max(v.roughness * v.roughness, 0.001);
     float alpha2 = alpha * alpha, den = (1.0 - nh * nh) + nh * nh * alpha2;
-    float vis = 0.5 / max(nl * pt_smith(nv, alpha2) + nv * pt_smith(nl, alpha2), 1.0e-8);
+    float vis = 0.5 / max(nl * pt_smith(nv_eff, alpha2) + nv_eff * pt_smith(nl, alpha2), 1.0e-8);
     return pt_fresnel(v, dot(v.v, h)) * (alpha2 * vis / max(den * den, 1.0e-14));
 }
 
@@ -825,9 +824,9 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
         float add_a2 = float((words.y >> 16u) & 255u) * (0.36 / 255.0);
         if (add_a2 > 0.0005)
         {
-            float alpha2 = v.roughness * v.roughness;
+            float r2 = v.roughness * v.roughness;
             float cap = lt2_first_person(v.owner) ? 0.06 : 0.36;
-            v.roughness = sqrt(clamp(alpha2 + min(add_a2, cap), 0.0, 1.0));
+            v.roughness = pow(clamp(r2 * r2 + min(add_a2, cap), 0.0, 1.0), 0.25);
         }
     }
     if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
@@ -916,7 +915,10 @@ uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, ui
     {
         float add_a2 = float((w_off.y >> 16u) & 255u) * (0.36 / 255.0);
         if (add_a2 > 0.0005)
-            rough = sqrt(clamp(rough * rough + min(add_a2, 0.36), 0.0, 1.0));
+        {
+            float r2 = rough * rough;
+            rough = pow(clamp(r2 * r2 + min(add_a2, 0.36), 0.0, 1.0), 0.25);
+        }
     }
     bool rough_fold = glossy_s && !mirror_s && ((own.seed.w & WF_FLAG_ROUGH_SPEC_FOLD) != 0u) &&
         ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) && rough >= 0.65 && f0_peak < 0.25;
@@ -1194,7 +1196,8 @@ float wf_reconnect_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s, float li
     vec3 to_dst = pos.xyz - x_dst;
     float d_src2 = dot(to_src, to_src);
     float d_dst2 = dot(to_dst, to_dst);
-    if (!(d_src2 > 1.0e-6) || !(d_dst2 > 1.0e-6))
+    // Reject ultra-close floor-to-wall crease hits (min(d_src, d_dst) < 0.04) symmetrically.
+    if (!(d_src2 >= 1.6e-3) || !(d_dst2 >= 1.6e-3))
         return 0.0;
     float cos_src = dot(n_s, -to_src * inversesqrt(d_src2));
     float cos_dst = dot(n_s, -to_dst * inversesqrt(d_dst2));
@@ -1377,9 +1380,9 @@ bool wf_spec_overlap(PtVertex v, vec3 source_n, vec3 source_v, float source_r)
 {
     float r = max(min(v.roughness, source_r), 0.10);
     vec3 shift = reflect(-v.v, v.n) - reflect(-source_v, source_n);
-    // Small additive tolerance (~1.4 deg normal shift) absorbs oct8 quantization and 1-px
-    // micro-bump variation on shiny metallic surfaces without allowing lobe cross-bleed.
-    return dot(shift, shift) <= 4.0 * r * r * r * r + 0.0025;
+    // Additive tolerance absorbs oct8 quantization and 1-px checker/quad bump shifts
+    // on shiny metallic surfaces (r=0.15..0.28) without wiping history every frame.
+    return dot(shift, shift) <= 4.0 * r * r * r * r + 0.05;
 }
 
 bool wf_surf_two_sided(uvec4 surf)
@@ -2745,7 +2748,7 @@ float wf_triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2
     vec2 xi_area = vec2(sum * sum, sum > 0.0 ? b2 / sum : 0.0);
     if (quantize_unorm16)
     {
-        xi_area = unpackUnorm2x16(packUnorm2x16(xi_area));
+        xi_area = floor(xi_area * 255.0 + 0.5) * (1.0 / 255.0);
         float sq = sqrt(xi_area.x);
         b1 = sq * (1.0 - xi_area.y);
         b2 = sq * xi_area.y;
@@ -2824,7 +2827,7 @@ float wf_quad_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2 xi,
     }
     vec2 uv = pick_t1 ? vec2(1.0 - b1, 1.0 - b2) : vec2(b1, b2);
     if (quantize_unorm16)
-        uv = unpackUnorm2x16(packUnorm2x16(uv));
+        uv = floor(uv * 255.0 + 0.5) * (1.0 / 255.0);
     xi = uv;
     vec3 point = c0 + e1 * uv.x + e2 * uv.y, to = point - p;
     float d2 = max(dot(to, to), 1.0e-12);
@@ -2903,8 +2906,9 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
         if (lit <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
-        bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));
-        return w3.rgb * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2));
+        float d2_eff = max(d2, max(0.01, area * (1.0 / LT2_BAKE_PI)));
+        bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
+        return w3.rgb * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));
     }
     uint index = wf_lamp_word(at + 4u);
     if (index >= lt2_still_count())
@@ -3012,8 +3016,9 @@ vec3 pt_wf_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool qu
         if (lit <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
-        bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * max(d2, 0.01)));
-        return w3.rgb * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2));
+        float d2_eff = max(d2, max(0.01, area * (1.0 / LT2_BAKE_PI)));
+        bound = wf_luminance(w3.rgb) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
+        return w3.rgb * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));
     }
     uint index = wf_lamp_word(at + 4u);
     if (index >= lt2_still_count())
@@ -3037,9 +3042,17 @@ float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp)
     uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 3u) & 255u;
     if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
     {
+        float nl_ratio = 1.0;
+        if ((kind & LT2_BAKE_LAMP_BASE_MASK) != LT2_BAKE_LAMP_STILL)
+        {
+            float fl = max(dot(v.face, l), 0.0);
+            float nl = max(dot(v.n, l), 0.0);
+            float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
+            nl_ratio = min(nl / max(lit, 1.0e-6), 1.0);
+        }
         PtVertex vs = v;
         vs.roughness = max(v.roughness, 0.25);
-        response += pt_specular(vs, l);
+        response += pt_specular(vs, l) * nl_ratio;
     }
     return wf_luminance(f * response);
 }
@@ -3168,12 +3181,17 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
         float emitter_spec = (primary && m.emitter != 0u) ? smoothstep(0.08, 0.30, v.roughness) : 1.0;
         if (emitter_spec > 0.0)
         {
+            vec3 l_dir = to / d;
+            float fl = max(dot(v.face, l_dir), 0.0);
+            float nl = max(dot(v.n, l_dir), 0.0);
+            float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
+            float nl_ratio = min(nl / max(lit, 1.0e-6), 1.0);
             PtVertex vs = v;
             if (!primary)
                 vs.roughness = max(v.roughness, 0.25);
             else if (sampled && sample_weight > 1.0 && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
                 vs.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.18);
-            dynamic_s = e * pt_specular(vs, to / d) * emitter_spec;
+            dynamic_s = e * pt_specular(vs, l_dir) * (emitter_spec * nl_ratio);
         }
     }
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
@@ -3641,9 +3659,20 @@ WfUnifiedEval wf_unified_eval_zero()
 vec3 wf_unified_specular(PtVertex v, vec3 l_dir, uint cls, bool still_lamp, bool has_emitter)
 {
     float scale = (cls == WF_DI_CLASS_CHANGING && has_emitter) ? smoothstep(0.08, 0.30, v.roughness)
-        : (cls == WF_DI_CLASS_STATIC && !still_lamp) ? smoothstep(0.04, 0.20, v.roughness) : 1.0;
+        : (cls == WF_DI_CLASS_STATIC && !still_lamp) ? smoothstep(0.03, 0.12, v.roughness) : 1.0;
     if (scale == 0.0)
         return vec3(0.0);
+    // Decouple diffuse bump-terminator wrap (lit) from GGX specular so bump ridges with tiny
+    // nl = dot(v.n, l_dir) never amplify GGX by lit / nl (~20x).
+    if ((cls == WF_DI_CLASS_STATIC && !still_lamp) || cls == WF_DI_CLASS_CHANGING)
+    {
+        float fl = max(dot(v.face, l_dir), 0.0);
+        float nl = max(dot(v.n, l_dir), 0.0);
+        float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
+        scale *= min(nl / max(lit, 1.0e-6), 1.0);
+        if (scale == 0.0)
+            return vec3(0.0);
+    }
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
     {
         if (cls == WF_DI_CLASS_STATIC)
@@ -3884,7 +3913,7 @@ vec3 wf_persistent_visible(PtVertex v, vec3 origin, uint cls, WfUnifiedEval ev)
             ? (v.p - v.face * wf_lift(v.p))
             : (lt2_first_person(v.owner)
                 ? origin
-                : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12))));
+                : (origin + v.face * min(v.owner == 0u ? (0.0005 + 1.0e-4 * cam_dist) : 0.002, 0.004)));
         vis_dir = ev.y_or_dir;
         vis_reach = ev.reach;
     }
@@ -4119,9 +4148,17 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
                 ? smoothstep(0.0, 0.08, v.roughness) : 1.0;
             if (lamp_spec > 0.0)
             {
+                float nl_ratio = 1.0;
+                if ((kind & LT2_BAKE_LAMP_BASE_MASK) != LT2_BAKE_LAMP_STILL)
+                {
+                    float fl = max(dot(v.face, l), 0.0);
+                    float nl = max(dot(v.n, l), 0.0);
+                    float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
+                    nl_ratio = min(nl / max(lit, 1.0e-6), 1.0);
+                }
                 PtVertex vs = v;
                 vs.roughness = max(v.roughness, 0.25);
-                specular = e * pt_specular(vs, l) * lamp_spec;
+                specular = e * pt_specular(vs, l) * (lamp_spec * nl_ratio);
             }
         }
         if (any(isnan(diffuse)) || any(isinf(diffuse)))
@@ -4130,6 +4167,9 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
             specular = vec3(0.0);
         if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
+            float spec_lum = wf_luminance(specular);
+            if (spec_lum > 2.0)
+                specular *= 2.0 / spec_lum;
             float rad_lum = wf_luminance(v.diffuse * diffuse + specular);
             if (rad_lum > 4.5)
             {
@@ -4218,7 +4258,7 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     float ray_cone_y)
 {
     bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
-    float em_w = delta ? 1.0 : (specular_path ? (1.0 - smoothstep(0.04, 0.20, sqrt(max(ray_cone_y, 0.0)))) : 0.0);
+    float em_w = delta ? 1.0 : (specular_path ? (1.0 - smoothstep(0.03, 0.12, sqrt(max(ray_cone_y, 0.0)))) : 0.0);
 #ifdef WF_HAVE_FP16
     f16vec3 pw_h = wf_to_f16_rad(primary_weight);
     f16vec3 rt_h = wf_to_f16_rad(ray_through);
@@ -4229,11 +4269,11 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     uint winner;
 #ifdef WF_HAVE_FP16
     bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.owner == 0u && specular_path && !sharc_eligible &&
-        v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
+        v.roughness < 0.15 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
         wf_luminance(vec3(pw_h) * vec3(rt_h) * max(v.f0, v.f90)) >= 0.008;
 #else
     bool want_glossy_b2 = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.owner == 0u && specular_path && !sharc_eligible &&
-        v.roughness < 0.25 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
+        v.roughness < 0.15 && any(greaterThan(max(v.f0, v.f90), vec3(0.05))) &&
         wf_luminance(primary_weight * ray_through * max(v.f0, v.f90)) >= 0.008;
 #endif
     bool playable_bounce = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && !delta;

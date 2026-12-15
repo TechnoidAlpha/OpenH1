@@ -301,7 +301,7 @@ void pt_apply_reflectance(float reflectance, vec3 specular, vec3 grazing, vec3 e
 }
 
 void pt_native_pack_outputs(vec3 raw_face, vec3 raw_n, float roughness, vec3 f0, vec3 f90,
-    uint owner, uint gz_key, bool two_sided, bool foliage, uint toksvig_word, uint motion_w)
+    uint owner, uint gz_key, bool two_sided, bool foliage, float toksvig_a2, uint motion_w)
 {
     uint pt_flags = floatBitsToUint(draw.model_lights[0].w);
     bool playable = (pt_flags & 1u) != 0u;
@@ -319,19 +319,17 @@ void pt_native_pack_outputs(vec3 raw_face, vec3 raw_n, float roughness, vec3 f0,
     if (dot(n, n) < 0.5 || dot(n, face) < 0.0)
         n = face;
     float nv = dot(n, V);
-    if (nv <= 0.0)
-        n = normalize(n + V * (0.02 - nv));
+    if (nv < 0.04)
+        n = normalize(n + V * (0.04 - nv));
     if (dot(n, face) <= 0.0)
         n = face;
 
-    if (playable && roughness >= 0.08 && roughness < 0.72 && (toksvig_word & 0x80000000u) != 0u)
+    // Kaplanyan-Hill screen-space normal variance adds to GGX alpha^2 = r^4 (not r^2).
+    if (playable && roughness >= 0.08 && roughness < 0.72 && toksvig_a2 > 1.0e-6)
     {
-        float add_a2 = float((toksvig_word >> 16u) & 255u) * (0.36 / 255.0);
-        if (add_a2 > 0.0005)
-        {
-            float cap = is_fp ? 0.06 : 0.36;
-            roughness = sqrt(clamp(roughness * roughness + min(add_a2, cap), 0.0, 1.0));
-        }
+        float r2 = roughness * roughness;
+        float cap = is_fp ? 0.04 : 0.18;
+        roughness = sqrt(sqrt(clamp(r2 * r2 + min(toksvig_a2, cap), 0.0, 1.0)));
     }
 
     bool glossy_s = any(greaterThan(max(f0, f90), vec3(0.0)));
@@ -406,17 +404,29 @@ uint share_byte(float x)
 }
 
 // Hardware quad-derivative specular AA (Kaplanyan-Hill / Toksvig): computes screen-space normal
-// variance in 1 cycle with zero memory traffic and packs add_a2 in [0, 0.36] into inputs.y[16..23]
-// (bit 31 marker). Unused by non-PT World AO (which reads inputs.y[16..31] as AO half-float).
-uint pt_toksvig_word(vec3 shaded)
+// variance (0.25 * (|dFdxFine(n)|^2 + |dFdyFine(n)|^2)) in 1 cycle with zero memory traffic.
+// Adds directly to GGX alpha^2 = r^4, capped at 0.18 (max widened r ~= 0.65).
+float pt_toksvig_add_a2(vec3 shaded)
 {
     vec3 dnx = dFdxFine(shaded);
     vec3 dny = dFdyFine(shaded);
     float dx2 = dot(dnx, dnx);
     float dy2 = dot(dny, dny);
-    float add_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
-        ? clamp(0.55 * (dx2 + dy2) + 0.35 * max(dx2, dy2), 0.0, 0.36) : 0.0;
-    return 0x80000000u | (share_byte(add_a2 * (1.0 / 0.36)) << 16u);
+    return (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
+        ? clamp(0.25 * (dx2 + dy2), 0.0, 0.18) : 0.0;
+}
+
+// Packs add_a2 (clamped to [0, 0.18], wire range [0, 0.36]) into inputs.y[16..23] (bit 31 marker).
+// Unused by non-PT World AO (which reads inputs.y[16..31] as AO half-float).
+uint pt_toksvig_pack(float add_a2)
+{
+    float clamped = (!isnan(add_a2) && !isinf(add_a2)) ? clamp(add_a2, 0.0, 0.18) : 0.0;
+    return 0x80000000u | (share_byte(clamped * (1.0 / 0.36)) << 16u);
+}
+
+uint pt_toksvig_word(vec3 shaded)
+{
+    return pt_toksvig_pack(pt_toksvig_add_a2(shaded));
 }
 
 // the guides (lt_e1_guides): shaded the shaded normal, or none (the interpolated one's), roughness < 0 none,
@@ -585,7 +595,7 @@ void main()
     vec3 pt_mdl_face = interpolated_normal();
     vec3 pt_mdl_shaded = pt_mdl_face;
     float pt_mdl_rough_raw = 1.0;
-    uint pt_mdl_toksvig = 0u;
+    float pt_mdl_toksvig_a2 = 0.0;
     uint pt_mdl_gz_key = 0u;
     bool pt_mdl_authored = false;
     bool pt_mdl_has_key = false;
@@ -753,7 +763,7 @@ void main()
                 inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(shaded);
 #else
             pt_mdl_shaded = shaded;
-            pt_mdl_toksvig = pt_toksvig_word(shaded);
+            pt_mdl_toksvig_a2 = pt_toksvig_add_a2(shaded);
 #endif
             float roughness;
             bool tire_split = rubber_metal || pom_depth >= 0.015;
@@ -832,7 +842,7 @@ void main()
                 inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(shaded);
 #else
             pt_mdl_shaded = (flags & MATERIAL_FLAG_PER_PIXEL) != 0u ? shaded : pt_mdl_face;
-            pt_mdl_toksvig = pt_toksvig_word(shaded);
+            pt_mdl_toksvig_a2 = pt_toksvig_add_a2(shaded);
 #endif
             if (has_orm)
                 roughness = orm_tex.g;
@@ -857,7 +867,7 @@ void main()
 #ifdef PT_NATIVE
             if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
                 pt_native_pack_outputs(pt_mdl_face, pt_mdl_shaded, pt_mdl_rough_raw, vec3(0.0), vec3(0.0),
-                    uint(int(draw.world_ao.z)), pt_mdl_gz_key, draw.world_ao.w != 0.0, false, pt_mdl_toksvig, motion_word());
+                    uint(int(draw.world_ao.z)), pt_mdl_gz_key, draw.world_ao.w != 0.0, false, pt_mdl_toksvig_a2, motion_word());
 #endif
             return;
         }
@@ -1013,7 +1023,7 @@ void main()
         bool is_foliage = mat_idx < 4096u && table.words[mat_at + 1u] == 4u && (table.words[mat_at + 2u] & 3u) == 3u;
         pt_native_pack_outputs(pt_mdl_face, pt_mdl_shaded, final_r, f0, f90,
             uint(int(draw.world_ao.z)), pt_mdl_gz_key, draw.world_ao.w != 0.0, is_foliage,
-            pt_mdl_toksvig, motion_word());
+            pt_mdl_toksvig_a2, motion_word());
     }
 #else
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
@@ -1123,11 +1133,13 @@ void main()
     vec4 bump_texel;
     vec3 env_surface = normalize(world_normal.xyz);
     vec3 env_shaded = env_surface;
+    uint env_bits = table.words[at + 1u];
+    float env_bump_var = 0.0;
 #ifndef PT_NATIVE
     inputs = input_words(true);
 #else
     float pt_env_rough_raw = 1.0;
-    uint pt_env_toksvig = 0u;
+    float pt_env_toksvig_a2 = 0.0;
 #endif
     klass = vec4(0.25, 0.0, 0.0, 0.0);
     {
@@ -1136,24 +1148,32 @@ void main()
 #ifndef OPAQUE
         // (the lightmap pass's alpha test, as its twin's: the bump map's alpha, its final combiner's G, greater
         // than its reference 0x7F: rasterizer_xbox_environment.c)
-        if ((table.words[at + 1u] & EVAL_ALPHA_TESTED) != 0u && !alpha_passes(5u, bump_texel.a, 127.0))
+        if ((env_bits & EVAL_ALPHA_TESTED) != 0u && !alpha_passes(5u, bump_texel.a, 127.0))
             discard;
 #endif
         // (a filtered mean of length 0 has no direction: by symmetry the surface's own)
         vec3 mean = world_tangent * bump.x + world_binormal * bump.y + env_surface * bump.z;
         env_shaded = dot(mean, mean) > 0.0 ? normalize(mean) : env_surface;
-        if (MATERIAL_PT && ((table.words[at + 1u] & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(mean, mean) < 1.0e-8))
+        if (MATERIAL_PT && ((env_bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(mean, mean) < 1.0e-8))
             env_shaded = env_surface;
+        env_bump_var = (env_bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) != 0u
+            ? 0.0 : bump_variance(bump_texel);
         // (its roughness from its shader's own data, the bump's spread in: lt/material.glsl's environment_roughness,
         // the value a ray's hit of it takes too)
-        float env_r = environment_roughness(at, table.words[at + 1u], bump_texel);
+        float env_r = environment_roughness(at, env_bits, bump_texel);
 #ifdef PT_NATIVE
         pt_env_rough_raw = float(share_byte(env_r)) * (1.0 / 255.0);
-        pt_env_toksvig = pt_toksvig_word(env_shaded);
+        pt_env_toksvig_a2 = pt_toksvig_add_a2(env_shaded);
 #else
         guides = guide_words(env_shaded, true, env_r, -1.0);
         if (MATERIAL_PT)
-            inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(env_shaded);
+        {
+            float env_add_a2 = pt_toksvig_add_a2(env_shaded);
+            if ((env_bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u &&
+                !(uintBitsToFloat(table.words[at + 24u]) > 0.0))
+                env_add_a2 += 2.0 * env_bump_var;
+            inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_pack(env_add_a2);
+        }
 #endif
     }
     mat3 tbn = mat3(normalize(world_tangent), normalize(world_binormal), env_surface);
@@ -1250,7 +1270,17 @@ void main()
         if (mat_set != 0u)
         {
             pt_apply_reflectance(curated_refl, f0, f90, env_mask, -1.0, f0, f90);
-            final_r = clamp(curated_r >= 0.0 ? curated_r : pt_env_rough_raw, 0.0, 1.0);
+            if (curated_r >= 0.0)
+            {
+                // Preserve mipmap Toksvig variance (bump_variance) in alpha^2 = r^4 space
+                // so curated low-roughness metals stay crisp up close and filter smoothly at distance.
+                float cr = clamp(curated_r, 0.0, 1.0);
+                final_r = roughness_of(cr * cr, env_bump_var);
+            }
+            else
+            {
+                final_r = pt_env_rough_raw;
+            }
             if ((mat_set & PT_MAT_SPECULAR_TINT_BIT) != 0u)
             {
                 vec3 curated_tint = vec3(float((mat_set >> 10u) & 127u), float((mat_set >> 17u) & 127u),
@@ -1267,7 +1297,7 @@ void main()
         }
         uint gz_key = (index != 0u && index < GUIDES_MATERIAL_AUTHORED) ? (GUIDES_MATERIAL_MARK | index) : 0u;
         pt_native_pack_outputs(env_surface, env_shaded, final_r, f0, f90,
-            0u, gz_key, draw.world_ao.w != 0.0, false, pt_env_toksvig, 0u);
+            0u, gz_key, draw.world_ao.w != 0.0, false, pt_env_toksvig_a2, 0u);
     }
 #else
     pt_material_guide(index, m.specular, m.environment_mask);

@@ -51,23 +51,27 @@ int pt_denoise_enabled(void)
 	return cached;
 }
 
-static int pt_denoise_pass_count(void)
+static int pt_denoise_pass_count(uint32_t frame_width)
 {
 	static unsigned gen;
-	static int cached_passes;
+	static int env_override = -1;
 	const char *env;
 
-	if (xgpu_vulkan_lt2_settings_fresh(&gen) || cached_passes == 0)
+	if (xgpu_vulkan_lt2_settings_fresh(&gen) || env_override < 0)
 	{
 		env = getenv("HALO_PT_REBLUR_PASSES");
 		if (env && strcmp(env, "2") == 0)
-			cached_passes = 2;
+			env_override = 2;
 		else if (env && strcmp(env, "3") == 0)
-			cached_passes = 3;
+			env_override = 3;
+		else if (env && strcmp(env, "4") == 0)
+			env_override = 4;
 		else
-			cached_passes = 3;
+			env_override = 0;
 	}
-	return cached_passes;
+	if (env_override > 0)
+		return env_override;
+	return (frame_width >= 3000u) ? 4 : 3;
 }
 
 struct xgpu_vulkan_image *pt_denoise_run(
@@ -110,7 +114,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	int i;
 	struct xgpu_vulkan_image *decal_light;
 	uint32_t groups[3];
-	const uint32_t steps[3] = { 1u, 2u, 4u };
+	const uint32_t steps[4] = { 1u, 2u, 4u, 8u };
 	const int written_p1[6] = {
 		PT_IMG_REBLUR_DIFF_CURR,
 		PT_IMG_REBLUR_SPEC_CURR,
@@ -226,7 +230,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_PREV, NULL);
 
 	/* Passes 2..N: Multi-pass A-Trous spatial denoising (+ fused compose on final pass). */
-	pass_count = pt_denoise_pass_count();
+	pass_count = pt_denoise_pass_count(frame->width);
 	in_idx = 0;
 	decal_light = NULL;
 

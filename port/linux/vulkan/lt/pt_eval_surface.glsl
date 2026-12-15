@@ -59,6 +59,14 @@ uint primary_share_byte(float x)
     return uint(int(floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5)));
 }
 
+// Packs Kaplanyan-Hill screen-space normal variance add_a2 (clamped to [0, 0.18], wire range [0, 0.36])
+// into inputs.y[16..23] with bit 31 marker, matching lt/material_draw.frag's pt_toksvig_word.
+uint primary_toksvig_word(float add_a2)
+{
+    float clamped = (!isnan(add_a2) && !isinf(add_a2)) ? clamp(add_a2, 0.0, 0.18) : 0.0;
+    return 0x80000000u | (primary_share_byte(clamped * (1.0 / 0.36)) << 16u);
+}
+
 vec3 primary_pixel_ray(vec2 px)
 {
     vec2 low = vec2(primary_u.corners.xy);
@@ -200,6 +208,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
     float hit_t = length(p_curr - eye);
     vec2 st = (uv[0] + uv[1] + uv[2]) * (1.0 / 3.0);
     vec3 dpx = vec3(0.0), dpy = vec3(0.0);
+    vec3 dw_dx = vec3(0.0), dw_dy = vec3(0.0);
     vec2 duv_dx = vec2(0.0), duv_dy = vec2(0.0);
 
     if (abs(denom) > 1.0e-12 && area > 1.0e-24)
@@ -229,13 +238,16 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
             vec3 rel_x = px_hit - world_pos[0];
             float wy = dot(cross(rel_x, e2), plane) / area;
             float wz = dot(cross(e1, rel_x), plane) / area;
+            vec3 wx = vec3(1.0 - wy - wz, wy, wz);
             dpx = px_hit - p_curr;
-            duv_dx = (1.0 - wy - wz) * uv[0] + wy * uv[1] + wz * uv[2] - st;
+            dw_dx = wx - w;
+            duv_dx = wx.x * uv[0] + wx.y * uv[1] + wx.z * uv[2] - st;
             float dpx2 = dot(dpx, dpx);
             if (dpx2 > max_dp2)
             {
                 float s = max_dp * inversesqrt(dpx2);
                 dpx *= s;
+                dw_dx *= s;
                 duv_dx *= s;
             }
         }
@@ -246,13 +258,16 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
             vec3 rel_y = py_hit - world_pos[0];
             float wy = dot(cross(rel_y, e2), plane) / area;
             float wz = dot(cross(e1, rel_y), plane) / area;
+            vec3 wy_b = vec3(1.0 - wy - wz, wy, wz);
             dpy = py_hit - p_curr;
-            duv_dy = (1.0 - wy - wz) * uv[0] + wy * uv[1] + wz * uv[2] - st;
+            dw_dy = wy_b - w;
+            duv_dy = wy_b.x * uv[0] + wy_b.y * uv[1] + wy_b.z * uv[2] - st;
             float dpy2 = dot(dpy, dpy);
             if (dpy2 > max_dp2)
             {
                 float s = max_dp * inversesqrt(dpy2);
                 dpy *= s;
+                dw_dy *= s;
                 duv_dy *= s;
             }
         }
@@ -260,14 +275,28 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
 
     vec3 p_prev = w.x * prev_world_pos[0] + w.y * prev_world_pos[1] + w.z * prev_world_pos[2];
 
-    // Interpolated surface frame (TBN) in world space
+    // Interpolated surface frame (TBN) in world space + analytical screen-space normal differentials
     mat3 normal_to_world = mat3(to_world);
     vec3 n0 = dot(local_n[0], local_n[0]) > 1.0e-12 ? normalize(local_n[0]) : vec3(0.0, 0.0, 1.0);
     vec3 n1 = dot(local_n[1], local_n[1]) > 1.0e-12 ? normalize(local_n[1]) : vec3(0.0, 0.0, 1.0);
     vec3 n2 = dot(local_n[2], local_n[2]) > 1.0e-12 ? normalize(local_n[2]) : vec3(0.0, 0.0, 1.0);
     vec3 raw_n = normal_to_world * (w.x * n0 + w.y * n1 + w.z * n2);
-    vec3 geo_n = dot(raw_n, raw_n) > 1.0e-24 ? normalize(raw_n) :
-        (area > 1.0e-24 ? normalize(plane) : -ray_dir);
+    float raw_n2 = dot(raw_n, raw_n);
+    vec3 geo_n;
+    vec3 dgeo_dx = vec3(0.0), dgeo_dy = vec3(0.0);
+    if (raw_n2 > 1.0e-24)
+    {
+        float inv_rn = inversesqrt(raw_n2);
+        geo_n = raw_n * inv_rn;
+        vec3 raw_dx = normal_to_world * (dw_dx.x * n0 + dw_dx.y * n1 + dw_dx.z * n2);
+        vec3 raw_dy = normal_to_world * (dw_dy.x * n0 + dw_dy.y * n1 + dw_dy.z * n2);
+        dgeo_dx = (raw_dx - geo_n * dot(geo_n, raw_dx)) * inv_rn;
+        dgeo_dy = (raw_dy - geo_n * dot(geo_n, raw_dy)) * inv_rn;
+    }
+    else
+    {
+        geo_n = area > 1.0e-24 ? normalize(plane) : -ray_dir;
+    }
     vec3 raw_t = normal_to_world * (w.x * local_t[0] + w.y * local_t[1] + w.z * local_t[2]);
     raw_t = raw_t - geo_n * dot(geo_n, raw_t);
     vec3 T;
@@ -352,6 +381,35 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
             // Nyquist-filtered close-range micro-rock detail on matte stretched BSP surfaces
             env_apply_micro_rock(ev_bits, ev_at, table.words[ev_at + 2u], p_curr, eye, geo_n,
                 dpx, dpy, c.dx[COORD_BASE], c.dy[COORD_BASE], m.roughness, env_shaded, m.diffuse);
+
+            // Screen-space normal variance (Kaplanyan-Hill) from geometric curvature + neighbor bump taps,
+            // matching lt/material_draw.frag's pt_toksvig_word into inputs.y (bit 31 marker).
+            vec3 dnx = dgeo_dx;
+            vec3 dny = dgeo_dy;
+            float bump_extra_a2 = 0.0;
+            if ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
+            {
+                uint bump_slot = table.words[ev_at + 6u];
+                vec2 bst = c.st[COORD_BUMP], bdx = c.dx[COORD_BUMP], bdy = c.dy[COORD_BUMP];
+                if (dot(bdx, bdx) + dot(bdy, bdy) > 0.0)
+                {
+                    vec4 bx_t = eval_texel(bump_slot, bst + bdx, bdx, bdy, false);
+                    vec4 by_t = eval_texel(bump_slot, bst + bdy, bdx, bdy, false);
+                    vec3 bx_v = tbn * (2.0 * bx_t.rgb - 1.0);
+                    vec3 by_v = tbn * (2.0 * by_t.rgb - 1.0);
+                    vec3 nx = dot(bx_v, bx_v) > 1.0e-8 ? normalize(bx_v) : geo_n;
+                    vec3 ny = dot(by_v, by_v) > 1.0e-8 ? normalize(by_v) : geo_n;
+                    dnx += (nx - m.normal);
+                    dny += (ny - m.normal);
+                    if ((ev_bits & EVAL_REFLECTION) == 0u && !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))
+                    {
+                        vec4 bc_t = eval_texel(bump_slot, bst, bdx, bdy, false);
+                        bump_extra_a2 = 2.0 * bump_variance(bc_t);
+                    }
+                }
+            }
+            float add_a2 = 0.25 * (dot(dnx, dnx) + dot(dny, dny)) + bump_extra_a2;
+            inputs.y = input_flags | primary_toksvig_word(add_a2);
         }
 
         uint mat_z = primary_share_byte(m.roughness) << 16u;
@@ -426,6 +484,37 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
             float peak = max(m.specular.r, max(m.specular.g, m.specular.b));
             guides.z = (guides.z & 0x00ff4000u) | PRIMARY_GUIDES_MATERIAL_MARK | index |
                 (primary_share_byte(sqrt(clamp(peak, 0.0, 1.0))) << 24u);
+        }
+
+        if (pt_mode)
+        {
+            // Screen-space normal variance (Kaplanyan-Hill) from curved model vertex normals + normal map taps.
+            vec3 dnx = dgeo_dx;
+            vec3 dny = dgeo_dy;
+            if (mr.has_normal)
+            {
+                uint normal_slot = table.words[mat_rec + 12u];
+                vec2 base_scale = vec2(uintBitsToFloat(table.words[ev_at + 10u]),
+                    uintBitsToFloat(table.words[ev_at + 11u]));
+                vec2 uv0 = st * base_scale;
+                vec2 dux0 = duv_dx * base_scale, duy0 = duv_dy * base_scale;
+                if (dot(dux0, dux0) + dot(duy0, duy0) > 0.0)
+                {
+                    vec3 nc = (eval_texel(normal_slot, uv0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+                    vec3 nx_t = (eval_texel(normal_slot, uv0 + dux0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+                    vec3 ny_t = (eval_texel(normal_slot, uv0 + duy0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+                    vec3 vc = tbn[0] * nc.x - tbn[1] * nc.y + tbn[2] * max(nc.z, 0.001);
+                    vec3 vx = tbn[0] * nx_t.x - tbn[1] * nx_t.y + tbn[2] * max(nx_t.z, 0.001);
+                    vec3 vy = tbn[0] * ny_t.x - tbn[1] * ny_t.y + tbn[2] * max(ny_t.z, 0.001);
+                    vec3 n_c = dot(vc, vc) > 1.0e-8 ? normalize(vc) : geo_n;
+                    vec3 n_x = dot(vx, vx) > 1.0e-8 ? normalize(vx) : geo_n;
+                    vec3 n_y = dot(vy, vy) > 1.0e-8 ? normalize(vy) : geo_n;
+                    dnx += (n_x - n_c);
+                    dny += (n_y - n_c);
+                }
+            }
+            float add_a2 = 0.25 * (dot(dnx, dnx) + dot(dny, dny));
+            inputs.y = input_flags | primary_toksvig_word(add_a2);
         }
 
         imageStore(out_inputs, pixel, inputs);
