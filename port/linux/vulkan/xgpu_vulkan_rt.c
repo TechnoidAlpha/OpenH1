@@ -3980,6 +3980,45 @@ int xgpu_vulkan_rt_material_alpha_tested(uint32_t material)
 	return (rt.hit_words[RT_HIT_EVAL + material * 32u + 1u] & (1u << 10)) != 0u;
 }
 
+uint64_t xgpu_vulkan_rt_material_evals_serial(void)
+{
+	if (!rt.ready || !rt.hit_words)
+		return 0;
+	return rt.evals_serial;
+}
+
+int xgpu_vulkan_rt_material_eval_pbr(uint32_t material, uint32_t *out_bits, uint32_t *out_cube,
+	float *out_perp_a, float *out_para_a)
+{
+	const uint32_t *eval;
+	float perp_a = 0.0f, para_a = 0.0f;
+
+	if (!rt.ready || !rt.hit_words || material >= XGPU_WORLD_RT_MATERIALS)
+	{
+		if (out_bits)
+			*out_bits = 0u;
+		if (out_cube)
+			*out_cube = 0u;
+		if (out_perp_a)
+			*out_perp_a = 0.0f;
+		if (out_para_a)
+			*out_para_a = 0.0f;
+		return 0;
+	}
+	eval = rt.hit_words + RT_HIT_EVAL + material * 32u;
+	memcpy(&perp_a, &eval[24u], sizeof(perp_a));
+	memcpy(&para_a, &eval[25u], sizeof(para_a));
+	if (out_bits)
+		*out_bits = eval[1u];
+	if (out_cube)
+		*out_cube = eval[8u];
+	if (out_perp_a)
+		*out_perp_a = perp_a;
+	if (out_para_a)
+		*out_para_a = para_a;
+	return 1;
+}
+
 /* room for a list of count words that no frame the GPU has still to
 finish reads (0 none). A list that outgrows its room takes new room in the
 hit table, which never gives words back: room twice its last, or a quarter

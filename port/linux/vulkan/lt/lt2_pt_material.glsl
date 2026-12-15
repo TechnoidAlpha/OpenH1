@@ -28,40 +28,64 @@ float pt_roughness(uint material, float roughness, bool authored)
     bool has_refl = false;
     float cube_r = 0.0;
     float env_extra_a2 = 0.0;
+    float curated = -1.0;
     if (material < LT2_MATERIALS_MOST)
     {
-        uint at = HIT_EVALS + material * 32u;
-        uint bits = table.words[at + 1u];
-        uint cls = bits & 15u;
-        if (cls == EVAL_CLASS_MODEL)
+        uint mat_base = material * LT2_MATERIALS_WORDS;
+        uint flags = lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_FLAGS];
+        if ((flags & PT_MAT_FLAG_VALID) != 0u)
         {
-            is_model = true;
-            has_refl = max(uintBitsToFloat(table.words[at + 24u]), uintBitsToFloat(table.words[at + 25u])) > 0.0;
-            uint cube = table.words[at + 8u];
-            if (cube > 0u && cube < HIT_TEXTURES)
-                cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
-        }
-        else if (cls == EVAL_CLASS_ENVIRONMENT && (bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
-        {
-            // Recover mipmap Toksvig bump variance (2 * bump_variance in GGX alpha^2 = r^4 space)
-            // embedded in environment_roughness() so curated materials.toml roughness preserves
-            // mipmap normal filtering on distant/minified bump maps while staying crisp up close.
-            bool has_spec_hi = uintBitsToFloat(table.words[at + 24u]) > 0.0;
-            if (has_spec_hi || (bits & EVAL_REFLECTION) != 0u)
+            is_model = (flags & PT_MAT_FLAG_IS_MODEL) != 0u;
+            has_refl = (flags & PT_MAT_FLAG_HAS_REFL) != 0u;
+            if (is_model)
+                cube_r = uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_CUBE_R]);
+            if ((flags & PT_MAT_FLAG_HAS_CURATED_ROUGH) != 0u)
             {
-                float base_a2 = has_spec_hi
-                    ? ((bits & EVAL_SPECULAR_EXTRA_SHINY) != 0u ? (2.0 / 130.0) : (2.0 / 34.0))
-                    : 0.0;
-                // Account for 8-bit G-buffer quantization of base_r so un-minified surfaces keep exact curated r.
-                float base_rq = base_a2 > 0.0 ? floor(sqrt(sqrt(base_a2)) * 255.0 + 0.5) * (1.0 / 255.0) : 0.0;
-                float base_a2_q = max(base_a2, (base_rq * base_rq) * (base_rq * base_rq));
-                float r2 = clamp(roughness, 0.0, 1.0);
-                r2 *= r2;
-                env_extra_a2 = max(r2 * r2 - base_a2_q, 0.0);
+                curated = uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_CURATED_ROUGH]);
+                if (!authored && !is_model && (flags & PT_MAT_FLAG_ENV_TOKSVIG) != 0u)
+                {
+                    float base_a2_q = uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_ENV_BASE_A2_Q]);
+                    float r2 = clamp(roughness, 0.0, 1.0);
+                    r2 *= r2;
+                    env_extra_a2 = max(r2 * r2 - base_a2_q, 0.0);
+                }
             }
         }
+        else
+        {
+            uint at = HIT_EVALS + material * 32u;
+            uint bits = table.words[at + 1u];
+            uint cls = bits & 15u;
+            if (cls == EVAL_CLASS_MODEL)
+            {
+                is_model = true;
+                has_refl = max(uintBitsToFloat(table.words[at + 24u]), uintBitsToFloat(table.words[at + 25u])) > 0.0;
+                uint cube = table.words[at + 8u];
+                if (cube > 0u && cube < HIT_TEXTURES)
+                    cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
+            }
+            else if (cls == EVAL_CLASS_ENVIRONMENT && (bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
+            {
+                // Recover mipmap Toksvig bump variance (2 * bump_variance in GGX alpha^2 = r^4 space)
+                // embedded in environment_roughness() so curated materials.toml roughness preserves
+                // mipmap normal filtering on distant/minified bump maps while staying crisp up close.
+                bool has_spec_hi = uintBitsToFloat(table.words[at + 24u]) > 0.0;
+                if (has_spec_hi || (bits & EVAL_REFLECTION) != 0u)
+                {
+                    float base_a2 = has_spec_hi
+                        ? ((bits & EVAL_SPECULAR_EXTRA_SHINY) != 0u ? (2.0 / 130.0) : (2.0 / 34.0))
+                        : 0.0;
+                    // Account for 8-bit G-buffer quantization of base_r so un-minified surfaces keep exact curated r.
+                    float base_rq = base_a2 > 0.0 ? floor(sqrt(sqrt(base_a2)) * 255.0 + 0.5) * (1.0 / 255.0) : 0.0;
+                    float base_a2_q = max(base_a2, (base_rq * base_rq) * (base_rq * base_rq));
+                    float r2 = clamp(roughness, 0.0, 1.0);
+                    r2 *= r2;
+                    env_extra_a2 = max(r2 * r2 - base_a2_q, 0.0);
+                }
+            }
+            curated = lt2_material_value(material, LT2_MATERIAL_ROUGHNESS, -1.0);
+        }
     }
-    float curated = lt2_material_value(material, LT2_MATERIAL_ROUGHNESS, -1.0);
     if (authored)
     {
         float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
@@ -107,23 +131,34 @@ float pt_roughness(uint material, float roughness, bool authored)
 
 void pt_cube_tint(uint material, inout vec3 f0, inout vec3 f90)
 {
-    if (material < LT2_MATERIALS_MOST)
+    if (material >= LT2_MATERIALS_MOST)
+        return;
+    uint mat_base = material * LT2_MATERIALS_WORDS;
+    uint flags = lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_FLAGS];
+    uint packed_ct = 0u;
+    if ((flags & PT_MAT_FLAG_VALID) != 0u)
+    {
+        if ((flags & PT_MAT_FLAG_HAS_CUBE_TINT) == 0u)
+            return;
+        packed_ct = lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_CUBE_TINT];
+    }
+    else
     {
         uint ev_at = HIT_EVALS + material * 32u;
         uint cube = table.words[ev_at + 8u];
-        if ((table.words[ev_at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
-        {
-            vec4 ct = unpackUnorm4x8(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[HIT_TEXTURES + cube]);
-            if (ct.a > 0.0)
-            {
-                vec3 refl = max(f0, f90);
-                float r_mx = max(refl.r, max(refl.g, refl.b));
-                float r_mn = min(refl.r, min(refl.g, refl.b));
-                float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
-                float tint_w = ct.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
-                f0 *= mix(vec3(1.0), ct.rgb, tint_w * 0.65);
-                f90 *= mix(vec3(1.0), ct.rgb, tint_w * 0.50);
-            }
-        }
+        if ((table.words[ev_at + 1u] & 15u) != EVAL_CLASS_MODEL || cube == 0u || cube >= HIT_TEXTURES)
+            return;
+        packed_ct = lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[HIT_TEXTURES + cube];
+    }
+    vec4 ct = unpackUnorm4x8(packed_ct);
+    if (ct.a > 0.0)
+    {
+        vec3 refl = max(f0, f90);
+        float r_mx = max(refl.r, max(refl.g, refl.b));
+        float r_mn = min(refl.r, min(refl.g, refl.b));
+        float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
+        float tint_w = ct.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
+        f0 *= mix(vec3(1.0), ct.rgb, tint_w * 0.65);
+        f90 *= mix(vec3(1.0), ct.rgb, tint_w * 0.50);
     }
 }

@@ -13,12 +13,16 @@ lanes read through lt/lt2_material.glsl. On the render thread.
 #include <stdint.h>
 
 struct xgpu_stream_lt_material_names;
+struct xgpu_vulkan_buffer;
 struct xgpu_vulkan_lt2_frame;
 
 /* the stream's names (count 0: every name forgotten, the map let go of) */
 void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names *record, const void *data);
 /* a material's shader's tag path, for a lane's logs ("" none known) */
 const char *xgpu_vulkan_lt2_material_name(uint32_t material);
+/* Returns the up-to-date 64-byte/material LT2_MATERIALS_BUFFER (4096 * 16 * 4 = 262,144 bytes),
+ * refreshing its pre-baked PBR block (words 8..15) if material names, RT evals, or cube stats changed. */
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_buffer(void);
 /* the overrides' buffer in its slot (lt2_material.glsl's
 LT2_MATERIALS_BUFFER) for the frame's dispatches: called by lane I's begin
 entry, before any of them */

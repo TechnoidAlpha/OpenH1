@@ -65,4 +65,13 @@ uint32_t xgpu_vulkan_rt_built_instance_count(void);
 /* 1 if the BSP/model eval record has EVAL_ALPHA_TESTED (bit 10) set (or RT not ready). */
 int xgpu_vulkan_rt_material_alpha_tested(uint32_t material);
 
+/* Monotonic serial incremented whenever any HIT_EVALS material record changes (0 if RT not ready). */
+uint64_t xgpu_vulkan_rt_material_evals_serial(void);
+
+/* Read-only snapshot of a material's HIT_EVALS PBR fields (class/bits, cube texture slot,
+ * specular_brightness/perp_a, lightmap_brightness_scale/para_a). Returns 1 if RT is ready and
+ * material is in range, else 0 (writing zeros). */
+int xgpu_vulkan_rt_material_eval_pbr(uint32_t material, uint32_t *out_bits, uint32_t *out_cube,
+	float *out_perp_a, float *out_para_a);
+
 #endif

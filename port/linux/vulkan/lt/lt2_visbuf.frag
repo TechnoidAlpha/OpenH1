@@ -8,8 +8,6 @@
 #extension GL_EXT_nonuniform_qualifier : require
 
 #define HIT_MATERIALS (4096u * 4u)
-#define HIT_EVALS (4096u * 4u + 4096u * 16u)
-#define EVAL_CLASS_ENVIRONMENT 1u
 #define HIT_TEXTURES 512u
 #define VISBUF_MAT_ALPHA_TESTED 1u
 #define VISBUF_MAT_TWO_SIDED 2u
@@ -33,14 +31,15 @@ void main()
 {
     uint mat_id = v_mat_kind & 0xFFFFu;
     uint kind = v_mat_kind >> 16u;
+    if (mat_id >= 4096u)
+        discard;
     uint m_at = HIT_MATERIALS + (mat_id << 4u);
     uint m_flags = table.words[m_at + 2u];
 
     if ((m_flags & VISBUF_MAT_TRANSPARENT) != 0u)
         discard;
-    uint ev_class = table.words[HIT_EVALS + mat_id * 32u + 1u] & 15u;
-    bool is_bsp = (kind == 0u && ev_class == EVAL_CLASS_ENVIRONMENT);
-    bool front_facing = is_bsp ? !gl_FrontFacing : gl_FrontFacing;
+    // kind == 0u is exclusively XGPU_WORLD_AO_INSTANCE_STRUCTURE (world BSP).
+    bool front_facing = (kind == 0u) ? !gl_FrontFacing : gl_FrontFacing;
     if (!front_facing && (m_flags & VISBUF_MAT_TWO_SIDED) == 0u)
         discard;
 

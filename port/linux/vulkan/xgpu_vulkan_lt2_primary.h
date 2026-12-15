@@ -27,6 +27,7 @@ struct xgpu_vulkan_lt2_primary_params
 	float viewport[4];
 	int32_t rectangle[4];
 	int prev_valid;
+	int pt_native;
 };
 
 int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *params);

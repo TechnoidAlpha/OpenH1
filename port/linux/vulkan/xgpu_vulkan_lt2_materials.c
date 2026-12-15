@@ -28,14 +28,18 @@ the first names; the matching is by path, case and the slashes' direction
 aside.
 */
 
+#include "xgpu.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_materials.h"
+#include "xgpu_vulkan_rt.h"
 #include "host.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "xgpu_vulkan_lt2_materials_table.inc"
 
@@ -60,12 +64,44 @@ decorations each lit as a lamp */
 
 /* (lt2_material.glsl's) */
 #define MATERIALS_BUFFER (LT2_BUFFER_OWN_EFFECTS + 2)
-#define MATERIALS_WORDS 8u
+#define MATERIALS_WORDS 16u
 #define MATERIALS_FIELDS 7
 #define MATERIALS_PT_TAG_POWER (1u << MATERIALS_FIELDS)
 #define MATERIALS_RUBBER_METAL (1u << (MATERIALS_FIELDS + 1))
 #define MATERIALS_SPECULAR_TINT (1u << (MATERIALS_FIELDS + 2))
 #define MATERIALS_MOST XGPU_WORLD_RT_MATERIALS
+
+/* Pre-baked unified PBR block (words 8..15 of each 64-byte material entry;
+must match lt/lt2_material.glsl's PT_MAT_WORD_* and PT_MAT_FLAG_* exactly) */
+#define PT_MAT_WORD_FLAGS           8u
+#define PT_MAT_WORD_CUBE_R          9u
+#define PT_MAT_WORD_CUBE_TINT       10u
+#define PT_MAT_WORD_ENV_BASE_A2_Q   11u
+#define PT_MAT_WORD_CURATED_ROUGH   12u
+#define PT_MAT_WORD_CURATED_REFL    13u
+#define PT_MAT_WORD_EMISSION_SCALE  14u
+#define PT_MAT_WORD_SPEC_TINT       15u
+
+#define PT_MAT_FLAG_VALID               (1u << 0u)
+#define PT_MAT_FLAG_IS_MODEL            (1u << 1u)
+#define PT_MAT_FLAG_IS_ENV              (1u << 2u)
+#define PT_MAT_FLAG_HAS_REFL            (1u << 3u)
+#define PT_MAT_FLAG_ENV_TOKSVIG         (1u << 4u)
+#define PT_MAT_FLAG_HAS_CURATED_ROUGH   (1u << 5u)
+#define PT_MAT_FLAG_HAS_CURATED_REFL    (1u << 6u)
+#define PT_MAT_FLAG_HAS_CUBE_TINT       (1u << 7u)
+#define PT_MAT_FLAG_HAS_SPEC_TINT       (1u << 8u)
+#define PT_MAT_FLAG_IS_CONDUCTOR        (1u << 9u)
+
+/* (HIT_EVALS class/flag bits, matching lt/lt2_pt_material.glsl) */
+#define PT_MAT_EVAL_CLASS_ENVIRONMENT    1u
+#define PT_MAT_EVAL_CLASS_MODEL          2u
+#define PT_MAT_EVAL_BUMP_IS_SPECULAR_MASK (1u << 11)
+#define PT_MAT_EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
+#define PT_MAT_EVAL_REFLECTION           (1u << 19)
+#define PT_MAT_EVAL_DYNAMIC_MIRROR       (1u << 21)
+#define PT_MAT_CONDUCTOR_THRESHOLD       0.2f
+#define PT_MAT_FORMAT_PALETTIZED         0x0bu
 
 static const char *const materials_fields[MATERIALS_FIELDS] = {
 	"roughness", "reflection_scale", "highlight_scale", "emission_scale", "reflectance", "body",
@@ -77,6 +113,8 @@ struct materials_entry
 	char *path;
 	uint32_t set;
 	float values[MATERIALS_FIELDS];
+	/* packed RGBA8 specular_tint (r | g<<8 | b<<16 | 255<<24), 0 when unset */
+	uint32_t spec_tint_rgba8;
 	/* its glow_light (host side alone: lane D's objects' glows and the
 	bake's still objects'), negative none */
 	float glow_light;
@@ -92,6 +130,7 @@ static struct
 	int entry_count;
 	char *names[MATERIALS_MOST];
 	uint32_t words[MATERIALS_MOST * MATERIALS_WORDS];
+	uint32_t spec_tint[MATERIALS_MOST];
 	/* each material's object glow light (its entry's glow_light, else the
 	default) and the default (HALO_LT2_OBJECT_GLOW_LIGHT in its place) */
 	float glow_light[MATERIALS_MOST], glow_light_default;
@@ -100,6 +139,12 @@ static struct
 	/* GPU relief table (4096 x float[4]): { pom_depth, relief_bump, relief_ao, uintBitsToFloat(flags) }
 	where flags bit 0 = rubber_metal, bit 1 = body */
 	uint32_t relief_words[MATERIALS_MOST * 4u];
+	/* CPU-measured model cubemap blur & tint cache (matching lt2_reflect_cube_mean.comp) */
+	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
+	float cube_r[XGPU_WORLD_RT_TEXTURES];
+	uint32_t cube_tint[XGPU_WORLD_RT_TEXTURES];
+	uint64_t evals_serial;
+	int pbr_dirty, buffer_dirty;
 	struct xgpu_vulkan_buffer *buffer;
 	struct xgpu_vulkan_buffer *relief_buffer;
 } materials;
@@ -234,9 +279,13 @@ static int materials_parse(const char *text, const char *source)
 					uint32_t r7 = (uint32_t)(rgb[0] * 127.0f + 0.5f) & 127u;
 					uint32_t g7 = (uint32_t)(rgb[1] * 127.0f + 0.5f) & 127u;
 					uint32_t b7 = (uint32_t)(rgb[2] * 127.0f + 0.5f) & 127u;
+					uint32_t r8 = (uint32_t)(rgb[0] * 255.0f + 0.5f) & 255u;
+					uint32_t g8 = (uint32_t)(rgb[1] * 255.0f + 0.5f) & 255u;
+					uint32_t b8 = (uint32_t)(rgb[2] * 255.0f + 0.5f) & 255u;
 
 					entry->set = (entry->set & ~(0x1FFFFFu << 10u)) | MATERIALS_SPECULAR_TINT |
 						(r7 << 10u) | (g7 << 17u) | (b7 << 24u);
+					entry->spec_tint_rgba8 = r8 | (g8 << 8u) | (b8 << 16u) | (255u << 24u);
 				}
 				else
 				{
@@ -364,6 +413,504 @@ static int materials_glob_match(const char *pattern, const char *text)
 	return *pattern == 0;
 }
 
+static float materials_clampf(float x, float lo, float hi)
+{
+	return x < lo ? lo : x > hi ? hi : x;
+}
+
+static float materials_smoothstep(float edge0, float edge1, float x)
+{
+	float t = materials_clampf((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+
+	return t * t * (3.0f - 2.0f * t);
+}
+
+static int materials_readable(uint32_t address, uint32_t size)
+{
+	uint64_t page = host_page_size();
+	uint64_t first = address & ~(page - 1u), last = ((uint64_t)address + size + page - 1u) & ~(page - 1u);
+
+	if (!address || last > 0xffffffffu)
+		return 0;
+#ifdef HALO_GUEST_BASE
+	{
+		uint32_t start, end;
+
+		return host_memory_readable_extent(address, size, (uint32_t)first, (uint32_t)last, &start, &end) != 0;
+	}
+#else
+	if ((uint64_t)address >= HALO_GUEST_WINDOW_BASE &&
+		(uint64_t)address + size <= (uint64_t)HALO_GUEST_WINDOW_BASE + HALO_GUEST_WINDOW_SIZE)
+		return 1;
+	if (host_low_owns(host_address((uint32_t)first), (size_t)(last - first)))
+		return 1;
+	{
+		unsigned char residency[64];
+		uint64_t at;
+
+		for (at = first; at < last; at += page * sizeof(residency))
+		{
+			uint64_t length = last - at < page * sizeof(residency) ? last - at : page * sizeof(residency);
+
+			if (mincore(host_pointer((uint32_t)at), (size_t)length, residency) != 0)
+				return 0;
+		}
+		return 1;
+	}
+#endif
+}
+
+static void materials_texel_rgb(DWORD argb, uint32_t channels, float out[3])
+{
+	float rgba[4];
+
+	rgba[0] = (float)((argb >> 16u) & 255u) * (1.0f / 255.0f);
+	rgba[1] = (float)((argb >> 8u) & 255u) * (1.0f / 255.0f);
+	rgba[2] = (float)(argb & 255u) * (1.0f / 255.0f);
+	rgba[3] = (float)((argb >> 24u) & 255u) * (1.0f / 255.0f);
+	if (channels & 0x100u)
+	{
+		out[0] = rgba[channels & 3u];
+		out[1] = rgba[(channels >> 2u) & 3u];
+		out[2] = rgba[(channels >> 4u) & 3u];
+	}
+	else
+	{
+		out[0] = rgba[0];
+		out[1] = rgba[1];
+		out[2] = rgba[2];
+	}
+}
+
+static void materials_sample_cube(const DWORD *faces_argb, uint32_t width, uint32_t height, uint32_t channels,
+	float dx, float dy, float dz, float out[3])
+{
+	float ax = fabsf(dx), ay = fabsf(dy), az = fabsf(dz);
+	float sc, tc, ma, inv_ma, u, v, fx, fy, tx, ty;
+	int face, x0, y0, x1, y1, c;
+	const DWORD *pixels;
+	float c00[3], c10[3], c01[3], c11[3];
+
+	if (ax >= ay && ax >= az)
+	{
+		face = dx >= 0.0f ? 0 : 1;
+		ma = ax;
+		sc = dx >= 0.0f ? -dz : dz;
+		tc = -dy;
+	}
+	else if (ay >= az)
+	{
+		face = dy >= 0.0f ? 2 : 3;
+		ma = ay;
+		sc = dx;
+		tc = dy >= 0.0f ? dz : -dz;
+	}
+	else
+	{
+		face = dz >= 0.0f ? 4 : 5;
+		ma = az;
+		sc = dz >= 0.0f ? dx : -dx;
+		tc = -dy;
+	}
+	inv_ma = 1.0f / (ma > 1.0e-6f ? ma : 1.0e-6f);
+	u = 0.5f * (sc * inv_ma + 1.0f);
+	v = 0.5f * (tc * inv_ma + 1.0f);
+	fx = u * (float)width - 0.5f;
+	fy = v * (float)height - 0.5f;
+	x0 = (int)floorf(fx);
+	y0 = (int)floorf(fy);
+	tx = fx - (float)x0;
+	ty = fy - (float)y0;
+	x1 = x0 + 1;
+	y1 = y0 + 1;
+	if (x0 < 0)
+		x0 = 0;
+	else if (x0 >= (int)width)
+		x0 = (int)width - 1;
+	if (x1 < 0)
+		x1 = 0;
+	else if (x1 >= (int)width)
+		x1 = (int)width - 1;
+	if (y0 < 0)
+		y0 = 0;
+	else if (y0 >= (int)height)
+		y0 = (int)height - 1;
+	if (y1 < 0)
+		y1 = 0;
+	else if (y1 >= (int)height)
+		y1 = (int)height - 1;
+	pixels = faces_argb + (size_t)face * (size_t)width * (size_t)height;
+	materials_texel_rgb(pixels[(size_t)y0 * width + (size_t)x0], channels, c00);
+	materials_texel_rgb(pixels[(size_t)y0 * width + (size_t)x1], channels, c10);
+	materials_texel_rgb(pixels[(size_t)y1 * width + (size_t)x0], channels, c01);
+	materials_texel_rgb(pixels[(size_t)y1 * width + (size_t)x1], channels, c11);
+	for (c = 0; c < 3; c++)
+	{
+		float top = c00[c] + (c10[c] - c00[c]) * tx;
+		float bot = c01[c] + (c11[c] - c01[c]) * tx;
+
+		out[c] = materials_clampf(top + (bot - top) * ty, 0.0f, 1.0f);
+	}
+}
+
+/* Measure a model cubemap's angular blur (cube_r) and perceptual hue/weight tint (cube_tint)
+on CPU, matching lt/lt2_reflect_cube_mean.comp (own.cube.y == 1u) with zero GPU stalls. */
+static int materials_measure_cube_cpu(uint32_t slot, float *out_r, uint32_t *out_tint)
+{
+	const struct xgpu_stream_texture_stage *stage = xgpu_vulkan_rt_texture_stage(slot);
+	const uint32_t *header;
+	uint32_t data, format_word, size_word, address, width, height;
+	int palettized;
+	const D3DCOLOR *palette;
+	struct xgpu_texture_description desc;
+	unsigned long face_size, level, mip_offset, mip_bytes, face;
+	uint64_t total_size;
+	const unsigned char *base;
+	size_t face_texels;
+	DWORD *faces_argb;
+	float first = 0.0f, second = 0.0f, rgb_sum[3] = { 0.0f, 0.0f, 0.0f };
+	float differences[8];
+	uint32_t k;
+	int a;
+	float mean, variance, angle, alpha, roughness;
+	float mean_rgb[3], mx, mn, sat, hue[3], weight;
+	uint32_t r8, g8, b8, a8;
+
+	*out_r = 0.0f;
+	*out_tint = 0u;
+	if (!stage || stage->source != XGPU_STREAM_SOURCE_TEXTURE || !stage->resource ||
+		!materials_readable(stage->resource, 5u * sizeof(uint32_t)))
+		return 0;
+	header = host_pointer(stage->resource);
+	if (!header || !header[1])
+		return 0;
+	data = header[1];
+	format_word = stage->resource_format;
+	size_word = stage->resource_size;
+	xgpu_texture_describe(format_word, size_word, &desc);
+	if (!desc.cube_map || !xgpu_texture_size_supported(&desc) || !desc.width || !desc.height || !desc.levels)
+		return 0;
+	face_size = xgpu_texture_face_size(&desc);
+	total_size = (uint64_t)face_size * 6u;
+	address = HALO_GUEST_WINDOW_BASE | data;
+	if (!total_size || address < HALO_GUEST_WINDOW_BASE ||
+		(uint64_t)address + total_size > (uint64_t)HALO_GUEST_WINDOW_BASE + HALO_GUEST_WINDOW_SIZE ||
+		!materials_readable(address, (uint32_t)total_size))
+		return 0;
+	base = host_pointer(address);
+	if (!base)
+		return 0;
+	palettized = ((format_word & D3DFORMAT_FORMAT_MASK) >> D3DFORMAT_FORMAT_SHIFT) == PT_MAT_FORMAT_PALETTIZED;
+	palette = palettized && materials_readable(stage->palette, 256u * sizeof(D3DCOLOR)) ?
+		host_pointer(stage->palette) : NULL;
+	level = 0;
+	while (level + 1u < desc.levels && xgpu_texture_level_dimension(desc.width, level) > 64ul)
+		level++;
+	width = (uint32_t)xgpu_texture_level_dimension(desc.width, level);
+	height = (uint32_t)xgpu_texture_level_dimension(desc.height, level);
+	mip_offset = xgpu_texture_level_offset(&desc, level);
+	mip_bytes = xgpu_texture_level_size(&desc, level);
+	if (!width || !height || !mip_bytes || mip_offset + mip_bytes > face_size)
+		return 0;
+	face_texels = (size_t)width * (size_t)height;
+	faces_argb = malloc(6u * face_texels * sizeof(DWORD));
+	if (!faces_argb)
+		return 0;
+	for (face = 0; face < 6u; face++)
+	{
+		const unsigned char *face_src = base + face * face_size + mip_offset;
+		DWORD *face_dst = faces_argb + face * face_texels;
+
+		if (desc.compressed)
+			xgpu_texture_decode_dxt(&desc, level, face_src, face_dst);
+		else if (!xgpu_texture_decode_level(&desc, level, face_src, palette, face_dst))
+		{
+			free(faces_argb);
+			return 0;
+		}
+	}
+	memset(differences, 0, sizeof(differences));
+	for (k = 0; k < 1024u; k++)
+	{
+		float z = 1.0f - (2.0f * (float)k + 1.0f) * (1.0f / 1024.0f);
+		float r = sqrtf(fmaxf(1.0f - z * z, 0.0f));
+		float phi = 2.39996323f * (float)k;
+		float dx = r * cosf(phi), dy = r * sinf(phi), dz = z;
+		float col[3], seen;
+		float a0x, a0y, a0z, a0_inv, b0x, b0y, b0z;
+		float turn, ct, st, acx, acy, acz;
+
+		materials_sample_cube(faces_argb, width, height, stage->target, dx, dy, dz, col);
+		rgb_sum[0] += col[0];
+		rgb_sum[1] += col[1];
+		rgb_sum[2] += col[2];
+		seen = 0.2126f * col[0] + 0.7152f * col[1] + 0.0722f * col[2];
+		first += seen;
+		second += seen * seen;
+		if (fabsf(dz) < 0.9f)
+		{
+			a0x = dy;
+			a0y = -dx;
+			a0z = 0.0f;
+		}
+		else
+		{
+			a0x = 0.0f;
+			a0y = dz;
+			a0z = -dy;
+		}
+		a0_inv = 1.0f / sqrtf(fmaxf(a0x * a0x + a0y * a0y + a0z * a0z, 1.0e-24f));
+		a0x *= a0_inv;
+		a0y *= a0_inv;
+		a0z *= a0_inv;
+		b0x = dy * a0z - dz * a0y;
+		b0y = dz * a0x - dx * a0z;
+		b0z = dx * a0y - dy * a0x;
+		turn = 0.7548777f * (float)k * 6.2831853f;
+		ct = cosf(turn);
+		st = sinf(turn);
+		acx = a0x * ct + b0x * st;
+		acy = a0y * ct + b0y * st;
+		acz = a0z * ct + b0z * st;
+		for (a = 0; a < 8; a++)
+		{
+			float t = 0.01f * (float)(1u << (unsigned)a);
+			float c_ang = cosf(t), s_ang = sinf(t);
+			float there_col[3], there, diff;
+
+			materials_sample_cube(faces_argb, width, height, stage->target,
+				dx * c_ang + acx * s_ang, dy * c_ang + acy * s_ang, dz * c_ang + acz * s_ang, there_col);
+			there = 0.2126f * there_col[0] + 0.7152f * there_col[1] + 0.0722f * there_col[2];
+			diff = seen - there;
+			differences[a] += diff * diff;
+		}
+	}
+	free(faces_argb);
+	mean = first * (1.0f / 1024.0f);
+	variance = fmaxf(second * (1.0f / 1024.0f) - mean * mean, 0.0f);
+	angle = 0.01f * 128.0f;
+	if (variance > 1.0e-6f)
+	{
+		float before = 0.0f, before_t = 0.0f;
+
+		for (a = 0; a < 8; a++)
+		{
+			float s = differences[a] * (1.0f / 1024.0f);
+			float t = 0.01f * (float)(1u << (unsigned)a);
+
+			if (s >= variance)
+			{
+				if (a == 0)
+					angle = t;
+				else
+				{
+					float frac = materials_clampf((variance - before) / fmaxf(s - before, 1.0e-12f), 0.0f, 1.0f);
+
+					angle = exp2f(log2f(before_t) + (log2f(t) - log2f(before_t)) * frac);
+				}
+				break;
+			}
+			before = s;
+			before_t = t;
+		}
+	}
+	alpha = angle / 1.665f / 1.41421356f;
+	roughness = variance > 1.0e-6f ? materials_clampf(sqrtf(alpha), 0.0f, 1.0f) : 1.0f;
+	if (variance > 1.0e-6f)
+	{
+		float ss = materials_smoothstep(0.14f, 0.50f, roughness);
+
+		roughness = roughness * 0.55f * (1.0f - ss) + roughness * ss;
+	}
+	*out_r = fmaxf(roughness, 1.0e-3f);
+	mean_rgb[0] = fmaxf(rgb_sum[0] * (1.0f / 1024.0f), 0.0f);
+	mean_rgb[1] = fmaxf(rgb_sum[1] * (1.0f / 1024.0f), 0.0f);
+	mean_rgb[2] = fmaxf(rgb_sum[2] * (1.0f / 1024.0f), 0.0f);
+	mx = fmaxf(mean_rgb[0], fmaxf(mean_rgb[1], mean_rgb[2]));
+	mn = fminf(mean_rgb[0], fminf(mean_rgb[1], mean_rgb[2]));
+	sat = mx > 1.0e-4f ? (mx - mn) / mx : 0.0f;
+	if (mx > 1.0e-4f)
+	{
+		hue[0] = fmaxf(materials_clampf(mean_rgb[0] / mx, 0.0f, 1.0f), 0.25f);
+		hue[1] = fmaxf(materials_clampf(mean_rgb[1] / mx, 0.0f, 1.0f), 0.25f);
+		hue[2] = fmaxf(materials_clampf(mean_rgb[2] / mx, 0.0f, 1.0f), 0.25f);
+	}
+	else
+	{
+		hue[0] = hue[1] = hue[2] = 1.0f;
+	}
+	weight = materials_smoothstep(0.42f, 0.72f, sat);
+	r8 = (uint32_t)floorf(materials_clampf(hue[0], 0.0f, 1.0f) * 255.0f + 0.5f) & 255u;
+	g8 = (uint32_t)floorf(materials_clampf(hue[1], 0.0f, 1.0f) * 255.0f + 0.5f) & 255u;
+	b8 = (uint32_t)floorf(materials_clampf(hue[2], 0.0f, 1.0f) * 255.0f + 0.5f) & 255u;
+	a8 = (uint32_t)floorf(materials_clampf(weight, 0.0f, 1.0f) * 255.0f + 0.5f) & 255u;
+	*out_tint = r8 | (g8 << 8u) | (b8 << 16u) | (a8 << 24u);
+	return 1;
+}
+
+static int materials_update_cubes(void)
+{
+	uint32_t slot;
+	int changed = 0;
+
+	for (slot = 1u; slot < XGPU_WORLD_RT_TEXTURES; slot++)
+	{
+		uint64_t version = xgpu_vulkan_rt_cube_version(slot);
+
+		if (version == materials.cube_version[slot])
+			continue;
+		materials.cube_version[slot] = version;
+		if (!version)
+		{
+			if (materials.cube_r[slot] != 0.0f || materials.cube_tint[slot] != 0u)
+			{
+				materials.cube_r[slot] = 0.0f;
+				materials.cube_tint[slot] = 0u;
+				changed = 1;
+			}
+		}
+		else
+		{
+			float r = 0.0f;
+			uint32_t tint = 0u;
+
+			(void)materials_measure_cube_cpu(slot, &r, &tint);
+			if (r != materials.cube_r[slot] || tint != materials.cube_tint[slot])
+			{
+				materials.cube_r[slot] = r;
+				materials.cube_tint[slot] = tint;
+				changed = 1;
+			}
+		}
+	}
+	return changed;
+}
+
+/* Bake words 8..15 (the unified PBR block) for one material from its curated words[0..7],
+its HIT_EVALS record, and the CPU-measured cubemap stats. */
+static void materials_bake_pbr_one(uint32_t material)
+{
+	uint32_t *words = &materials.words[material * MATERIALS_WORDS];
+	uint32_t set = words[0];
+	uint32_t bits = 0u, cube = 0u, flags = 0u, cube_tint = 0u, spec_tint = 0u;
+	float perp_a = 0.0f, para_a = 0.0f;
+	float cube_r = 0.0f, base_a2_q = 0.0f;
+	float curated_rough = -1.0f, curated_refl = -1.0f, emission_scale = 1.0f;
+
+	if ((set & (1u << 0u)) != 0u)
+	{
+		flags |= PT_MAT_FLAG_HAS_CURATED_ROUGH;
+		memcpy(&curated_rough, &words[1u + 0u], sizeof(curated_rough));
+		curated_rough = materials_clampf(curated_rough, 0.0f, 1.0f);
+	}
+	if ((set & (1u << 4u)) != 0u)
+	{
+		flags |= PT_MAT_FLAG_HAS_CURATED_REFL;
+		memcpy(&curated_refl, &words[1u + 4u], sizeof(curated_refl));
+		curated_refl = materials_clampf(curated_refl, 0.0f, 1.0f);
+		if (curated_refl >= PT_MAT_CONDUCTOR_THRESHOLD)
+			flags |= PT_MAT_FLAG_IS_CONDUCTOR;
+	}
+	if ((set & (1u << 3u)) != 0u)
+	{
+		float em = 1.0f;
+
+		memcpy(&em, &words[1u + 3u], sizeof(em));
+		emission_scale = em >= 0.0f ? em : 1.0f;
+	}
+	if ((set & MATERIALS_SPECULAR_TINT) != 0u)
+	{
+		flags |= PT_MAT_FLAG_HAS_SPEC_TINT;
+		spec_tint = materials.spec_tint[material];
+	}
+	if (xgpu_vulkan_rt_material_eval_pbr(material, &bits, &cube, &perp_a, &para_a))
+	{
+		uint32_t cls = bits & 15u;
+
+		flags |= PT_MAT_FLAG_VALID;
+		if (cls == PT_MAT_EVAL_CLASS_MODEL)
+		{
+			flags |= PT_MAT_FLAG_IS_MODEL;
+			if (fmaxf(perp_a, para_a) > 0.0f)
+				flags |= PT_MAT_FLAG_HAS_REFL;
+			if (cube > 0u && cube < XGPU_WORLD_RT_TEXTURES)
+			{
+				cube_r = materials.cube_r[cube];
+				cube_tint = materials.cube_tint[cube];
+				if ((cube_tint >> 24u) != 0u)
+					flags |= PT_MAT_FLAG_HAS_CUBE_TINT;
+			}
+		}
+		else if (cls == PT_MAT_EVAL_CLASS_ENVIRONMENT)
+		{
+			flags |= PT_MAT_FLAG_IS_ENV;
+			if ((bits & (PT_MAT_EVAL_DYNAMIC_MIRROR | PT_MAT_EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
+			{
+				int has_spec_hi = perp_a > 0.0f;
+
+				if (has_spec_hi || (bits & PT_MAT_EVAL_REFLECTION) != 0u)
+				{
+					float base_a2 = has_spec_hi
+						? ((bits & PT_MAT_EVAL_SPECULAR_EXTRA_SHINY) != 0u ? (2.0f / 130.0f) : (2.0f / 34.0f))
+						: 0.0f;
+					float base_rq = base_a2 > 0.0f
+						? floorf(sqrtf(sqrtf(base_a2)) * 255.0f + 0.5f) * (1.0f / 255.0f)
+						: 0.0f;
+					float base_rq2 = base_rq * base_rq;
+
+					flags |= PT_MAT_FLAG_ENV_TOKSVIG;
+					base_a2_q = fmaxf(base_a2, base_rq2 * base_rq2);
+				}
+			}
+		}
+	}
+	words[PT_MAT_WORD_FLAGS] = flags;
+	memcpy(&words[PT_MAT_WORD_CUBE_R], &cube_r, sizeof(cube_r));
+	words[PT_MAT_WORD_CUBE_TINT] = cube_tint;
+	memcpy(&words[PT_MAT_WORD_ENV_BASE_A2_Q], &base_a2_q, sizeof(base_a2_q));
+	memcpy(&words[PT_MAT_WORD_CURATED_ROUGH], &curated_rough, sizeof(curated_rough));
+	memcpy(&words[PT_MAT_WORD_CURATED_REFL], &curated_refl, sizeof(curated_refl));
+	memcpy(&words[PT_MAT_WORD_EMISSION_SCALE], &emission_scale, sizeof(emission_scale));
+	words[PT_MAT_WORD_SPEC_TINT] = spec_tint;
+}
+
+static void materials_sync_pbr(void)
+{
+	uint64_t evals_serial;
+	uint32_t material;
+
+	materials_read();
+	if (materials_update_cubes())
+		materials.pbr_dirty = 1;
+	evals_serial = xgpu_vulkan_rt_material_evals_serial();
+	if (evals_serial != materials.evals_serial)
+	{
+		materials.evals_serial = evals_serial;
+		materials.pbr_dirty = 1;
+	}
+	if (!materials.buffer)
+	{
+		materials.buffer = xgpu_vulkan_lt2_buffer(sizeof(materials.words));
+		if (materials.buffer)
+		{
+			materials.pbr_dirty = 1;
+			materials.buffer_dirty = 1;
+		}
+	}
+	if (materials.pbr_dirty)
+	{
+		for (material = 0u; material < MATERIALS_MOST; material++)
+			materials_bake_pbr_one(material);
+		materials.pbr_dirty = 0;
+		materials.buffer_dirty = 1;
+	}
+	if (materials.buffer && materials.buffer_dirty)
+	{
+		xgpu_vulkan_buffer_write(materials.buffer, 0, materials.words, sizeof(materials.words), 0);
+		materials.buffer_dirty = 0;
+	}
+}
+
 /* the material's words from its name's entry (none: zeros); whether it has
 one. Exact path matches take precedence over '*' wildcard entries; among
 wildcards, the entry with the most literal characters wins. */
@@ -374,13 +921,17 @@ static int materials_match(uint32_t material)
 	int k, field, best = -1, best_score = -1;
 
 	memset(words, 0, MATERIALS_WORDS * sizeof(words[0]));
+	materials.spec_tint[material] = 0u;
 	memset(&materials.relief_words[material * 4u], 0, 4u * sizeof(materials.relief_words[0]));
 	materials.glow_light[material] = materials.glow_light_default;
 	materials.relief[material][0] = 0.0f;
 	materials.relief[material][1] = 0.0f;
 	materials.relief[material][2] = 0.0f;
 	if (!materials.names[material] || !materials.entry_count || !(folded = strdup(materials.names[material])))
+	{
+		materials_bake_pbr_one(material);
 		return 0;
+	}
 	materials_fold(folded);
 	for (k = 0; k < materials.entry_count; k++)
 	{
@@ -414,6 +965,7 @@ static int materials_match(uint32_t material)
 	if (best >= 0)
 	{
 		words[0] = materials.entries[best].set;
+		materials.spec_tint[material] = materials.entries[best].spec_tint_rgba8;
 		for (field = 0; field < MATERIALS_FIELDS; field++)
 			memcpy(&words[1 + field], &materials.entries[best].values[field], sizeof(float));
 		if (materials.entries[best].glow_light >= 0.0f)
@@ -435,6 +987,7 @@ static int materials_match(uint32_t material)
 			rwords[3] = rflags;
 		}
 	}
+	materials_bake_pbr_one(material);
 	free(folded);
 	return words[0] != 0 || materials.glow_light[material] != materials.glow_light_default ||
 		materials.relief[material][0] > 0.0f || materials.relief[material][1] > 0.0f ||
@@ -453,7 +1006,14 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		return;
 	materials_read();
 	if (!materials.buffer)
+	{
 		materials.buffer = xgpu_vulkan_lt2_buffer(sizeof(materials.words));
+		if (materials.buffer)
+		{
+			materials.pbr_dirty = 1;
+			materials.buffer_dirty = 1;
+		}
+	}
 	/* (none: the map's names let go of, and their overrides) */
 	if (!record->count)
 	{
@@ -463,8 +1023,14 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 			materials.names[k] = NULL;
 		}
 		memset(materials.words, 0, sizeof(materials.words));
+		memset(materials.spec_tint, 0, sizeof(materials.spec_tint));
 		memset(materials.relief, 0, sizeof(materials.relief));
 		memset(materials.relief_words, 0, sizeof(materials.relief_words));
+		memset(materials.cube_version, 0, sizeof(materials.cube_version));
+		memset(materials.cube_r, 0, sizeof(materials.cube_r));
+		memset(materials.cube_tint, 0, sizeof(materials.cube_tint));
+		materials.pbr_dirty = 1;
+		materials.buffer_dirty = 0;
 		if (materials.buffer)
 			xgpu_vulkan_buffer_write(materials.buffer, 0, materials.words, sizeof(materials.words), 0);
 		if (materials.relief_buffer)
@@ -531,8 +1097,15 @@ const char *xgpu_vulkan_lt2_material_name(uint32_t material)
 	return material < MATERIALS_MOST && materials.names[material] ? materials.names[material] : "";
 }
 
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_buffer(void)
+{
+	materials_sync_pbr();
+	return materials.buffer;
+}
+
 void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame)
 {
+	materials_sync_pbr();
 	if (materials.buffer)
 		xgpu_vulkan_lt2_set_buffer(frame, MATERIALS_BUFFER, materials.buffer);
 }
@@ -645,4 +1218,10 @@ void xgpu_vulkan_lt2_materials_shutdown(void)
 		xgpu_vulkan_lt2_buffer_free(materials.buffer);
 		materials.buffer = NULL;
 	}
+	memset(materials.cube_version, 0, sizeof(materials.cube_version));
+	memset(materials.cube_r, 0, sizeof(materials.cube_r));
+	memset(materials.cube_tint, 0, sizeof(materials.cube_tint));
+	materials.evals_serial = 0;
+	materials.pbr_dirty = 1;
+	materials.buffer_dirty = 0;
 }

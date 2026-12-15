@@ -11476,10 +11476,13 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		xgpu_vulkan_pass_owner(xgpu_vulkan_lt_mode() ? "G-BUFFER" : PASS_OWNER_AO);
 		{
 			struct xgpu_vulkan_image *pt_surf = NULL, *pt_mat = NULL;
+			int prim_needs_storage = xgpu_vulkan_lt2_primary_mode() > 0 && xgpu_vulkan_pt_on() &&
+				pt_fast_path_on();
 			int want_pt_native = xgpu_vulkan_lt_mode() && material_replacing() && !(material.check > 0) &&
-				!pt_primary_active() && xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer();
+				xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer();
 
-			if (want_pt_native && xgpu_vulkan_lt2_pt_native_targets(target->width, target->height, &pt_surf, &pt_mat))
+			if (want_pt_native && xgpu_vulkan_lt2_pt_native_targets(target->width, target->height, &pt_surf, &pt_mat) &&
+				(!prim_needs_storage || (xgpu_vulkan_image_storage(pt_surf) && xgpu_vulkan_image_storage(pt_mat))))
 			{
 				if (!prepass.inputs_aliased)
 				{
@@ -11515,7 +11518,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		colour attachment: xgpu_spirv.h's C1) */
 		if (xgpu_vulkan_lt_mode())
 		{
-			int k, rain_storage = xgpu_vulkan_lt2_rain_active();
+			int k, rain_storage = xgpu_vulkan_lt2_rain_active(), prim_storage;
 
 			prepass_release_image(&prepass.pixels);
 			prepass_release_image(&prepass.history);
@@ -11526,17 +11529,18 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 					target->height, 1);
 			xgpu_vulkan_lt_guides(prepass.guides);
 			material.replaces = material_replacing();
+			prim_storage = pt_primary_active();
 			/* (the material pass's targets: material_draw; and the check's.
 			Wave 67: omit STORAGE_BIT on raster-only MRTs to restore hardware DCC/FBC.) */
 			material.targets[0] = prepass_image(material.targets[0], material_diffuse_format(), target->width,
-				target->height, rain_storage);
+				target->height, rain_storage || prim_storage);
 			if (prepass.pt_native)
 				prepass_release_image(&material.targets[1]);
 			else
 				material.targets[1] = prepass_image(material.targets[1], material_specular_format(), target->width,
-					target->height, 0);
+					target->height, prim_storage);
 			material.targets[2] = prepass_image(material.targets[2], material_emission_format(), target->width,
-				target->height, 0);
+				target->height, prim_storage);
 			if (material_fog_needed())
 				material.targets[3] = prepass_image(material.targets[3], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
 					target->height, 0);
@@ -11711,7 +11715,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			struct xgpu_vulkan_image *depth_img = prepass_depth_image();
 
 			targets_bind();
-			if (depth_img && material.targets[0] && material.targets[1] && material.targets[2] &&
+			if (depth_img && material.targets[0] && (prepass.pt_native || material.targets[1]) && material.targets[2] &&
 				prepass.inputs && prepass.guides && xgpu_vulkan_rt_build())
 			{
 				struct xgpu_vulkan_lt2_primary_params p;
@@ -11735,6 +11739,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 					p.viewport[axis] = (float)prepass.drawn_viewport[axis];
 				memcpy(p.rectangle, lt_pass.corners, sizeof(p.rectangle));
 				p.prev_valid = prev_same_viewport;
+				p.pt_native = prepass.pt_native;
 				if (xgpu_vulkan_lt2_primary_draw(&p))
 					material.drawn = 1;
 				memcpy(prepass.prev_world_to_clip, prepass.world_to_clip, sizeof(prepass.prev_world_to_clip));

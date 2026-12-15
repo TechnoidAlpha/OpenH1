@@ -37,6 +37,34 @@
 #define PRIMARY_GUIDES_MATERIAL_AUTHORED 0x4000u
 #define PRIMARY_GUIDES_MOTION_FLIP 0x80008000u
 
+// Shared 64-byte (16 uint32) PtMaterial table contract (set 0 binding 13, 4096 entries)
+#define PT_MAT_STRIDE 16u
+#define PT_MAT_WORD_FLAGS 8u
+#define PT_MAT_WORD_CUBE_R 9u
+#define PT_MAT_WORD_CUBE_TINT 10u
+#define PT_MAT_WORD_ENV_BASE_A2_Q 11u
+#define PT_MAT_WORD_CURATED_ROUGH 12u
+#define PT_MAT_WORD_CURATED_REFL 13u
+#define PT_MAT_WORD_EMISSION_SCALE 14u
+#define PT_MAT_WORD_SPEC_TINT 15u
+
+#define PT_MAT_FLAG_VALID (1u << 0u)
+#define PT_MAT_FLAG_IS_MODEL (1u << 1u)
+#define PT_MAT_FLAG_IS_ENV (1u << 2u)
+#define PT_MAT_FLAG_HAS_REFL (1u << 3u)
+#define PT_MAT_FLAG_ENV_TOKSVIG (1u << 4u)
+#define PT_MAT_FLAG_HAS_CURATED_ROUGH (1u << 5u)
+#define PT_MAT_FLAG_HAS_CURATED_REFL (1u << 6u)
+#define PT_MAT_FLAG_HAS_CUBE_TINT (1u << 7u)
+#define PT_MAT_FLAG_HAS_SPEC_TINT (1u << 8u)
+#define PT_MAT_FLAG_IS_CONDUCTOR (1u << 9u)
+
+// Exact PT-native G-buffer constants from lt/material_draw.frag (#ifdef PT_NATIVE)
+#define PRIMARY_PT_MAT_REFLECT_CONDUCTOR 0.2
+#define PRIMARY_PT_MAT_SPECULAR_TINT_BIT (1u << 9u)
+#define PRIMARY_PT_SURF_FLAG_HAS_MAT 0x20u
+#define PRIMARY_PT_SURF_FLAG_SPEC 0x40u
+
 vec3 primary_unfold(vec2 e)
 {
     vec2 a = abs(e);
@@ -46,12 +74,17 @@ vec3 primary_unfold(vec2 e)
     return normalize(vec3(f, z));
 }
 
-uint primary_octahedral(vec3 n)
+vec2 primary_octahedral_vec2(vec3 n)
 {
     vec3 a = abs(n);
     vec2 folded = n.xy / max(a.x + a.y + a.z, 1.0e-24);
     vec2 flipped = (vec2(1.0) - abs(folded.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(folded, vec2(0.0)));
-    return packSnorm2x16(n.z < 0.0 ? flipped : folded);
+    return n.z < 0.0 ? flipped : folded;
+}
+
+uint primary_octahedral(vec3 n)
+{
+    return packSnorm2x16(primary_octahedral_vec2(n));
 }
 
 uint primary_share_byte(float x)
@@ -59,12 +92,183 @@ uint primary_share_byte(float x)
     return uint(int(floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5)));
 }
 
-// Packs Kaplanyan-Hill screen-space normal variance add_a2 (clamped to [0, 0.18], wire range [0, 0.36])
-// into inputs.y[16..23] with bit 31 marker, matching lt/material_draw.frag's pt_toksvig_word.
+// Packs Kaplanyan-Hill screen-space normal variance add_a2 (clamped to [0, 0.24], wire range [0, 0.36])
+// into inputs.y[16..23] with bit 31 marker, matching lt/material_draw.frag's pt_toksvig_pack.
 uint primary_toksvig_word(float add_a2)
 {
-    float clamped = (!isnan(add_a2) && !isinf(add_a2)) ? clamp(add_a2, 0.0, 0.18) : 0.0;
+    float clamped = (!isnan(add_a2) && !isinf(add_a2)) ? clamp(add_a2, 0.0, 0.24) : 0.0;
     return 0x80000000u | (primary_share_byte(clamped * (1.0 / 0.36)) << 16u);
+}
+
+uint primary_pt_pack_u10_rgb(vec3 c)
+{
+    uvec3 q = uvec3(clamp(round(sqrt(clamp(c, 0.0, 1.0)) * 1023.0), 0.0, 1023.0));
+    return q.r | (q.g << 10u) | (q.b << 20u);
+}
+
+vec3 primary_pt_default_grazing(vec3 f0)
+{
+    return any(greaterThan(f0, vec3(0.0))) ? vec3(1.0) : vec3(0.0);
+}
+
+void primary_pt_apply_reflectance(float reflectance, vec3 specular, vec3 grazing, vec3 env_mask,
+    float model_mask, out vec3 f0, out vec3 f90)
+{
+    f0 = clamp(specular, 0.0, 1.0);
+    f90 = grazing;
+    if (reflectance >= 0.0)
+    {
+        f0 = vec3(clamp(reflectance, 0.0, 1.0));
+        f90 = primary_pt_default_grazing(f0);
+        if (reflectance >= PRIMARY_PT_MAT_REFLECT_CONDUCTOR && env_mask.r >= 0.0)
+        {
+            f0 *= env_mask;
+            f90 = env_mask;
+        }
+        else if (reflectance >= PRIMARY_PT_MAT_REFLECT_CONDUCTOR && model_mask >= 0.0)
+        {
+            float m = clamp(model_mask, 0.0, 1.0);
+            vec3 authored = clamp(specular, 0.0, 1.0);
+            vec3 authored_g = clamp(grazing, 0.0, 1.0);
+            vec3 hue_src = max(authored, authored_g);
+            float hue_mx = max(hue_src.r, max(hue_src.g, hue_src.b));
+            vec3 tint = hue_mx > 1.0e-4 ? (hue_src / hue_mx) : vec3(1.0);
+            vec3 metal_f0 = max(vec3(clamp(reflectance, 0.0, 1.0)) * tint, authored);
+            f0 = mix(vec3(0.04), metal_f0, m);
+            f90 = max(primary_pt_default_grazing(f0), authored_g);
+        }
+    }
+}
+
+struct PrimaryPtMat
+{
+    uint mat_set;
+    uint flags;
+    bool valid;
+    float cube_r;
+    vec4 cube_tint;
+    float curated_r;
+    float curated_refl;
+    bool has_spec_tint;
+    vec3 spec_tint;
+};
+
+PrimaryPtMat primary_pt_load_mat(uint material)
+{
+    PrimaryPtMat pm;
+    pm.mat_set = 0u;
+    pm.flags = 0u;
+    pm.valid = false;
+    pm.cube_r = 0.0;
+    pm.cube_tint = vec4(0.0);
+    pm.curated_r = -1.0;
+    pm.curated_refl = -1.0;
+    pm.has_spec_tint = false;
+    pm.spec_tint = vec3(1.0);
+    if (material >= 4096u)
+        return pm;
+
+    uint base = material * PT_MAT_STRIDE;
+    pm.mat_set = pt_mat_buf.words[base + 0u];
+    pm.flags = pt_mat_buf.words[base + PT_MAT_WORD_FLAGS];
+    pm.valid = (pm.flags & PT_MAT_FLAG_VALID) != 0u;
+    if (pm.valid)
+    {
+        pm.cube_r = uintBitsToFloat(pt_mat_buf.words[base + PT_MAT_WORD_CUBE_R]);
+        if ((pm.flags & PT_MAT_FLAG_HAS_CUBE_TINT) != 0u)
+            pm.cube_tint = unpackUnorm4x8(pt_mat_buf.words[base + PT_MAT_WORD_CUBE_TINT]);
+        if ((pm.flags & PT_MAT_FLAG_HAS_CURATED_ROUGH) != 0u)
+            pm.curated_r = uintBitsToFloat(pt_mat_buf.words[base + PT_MAT_WORD_CURATED_ROUGH]);
+        if ((pm.flags & PT_MAT_FLAG_HAS_CURATED_REFL) != 0u)
+            pm.curated_refl = uintBitsToFloat(pt_mat_buf.words[base + PT_MAT_WORD_CURATED_REFL]);
+        if ((pm.flags & PT_MAT_FLAG_HAS_SPEC_TINT) != 0u)
+        {
+            vec4 st_p = unpackUnorm4x8(pt_mat_buf.words[base + PT_MAT_WORD_SPEC_TINT]);
+            if (st_p.a > 0.0)
+            {
+                pm.has_spec_tint = true;
+                pm.spec_tint = st_p.rgb;
+            }
+        }
+    }
+    else if (pm.mat_set != 0u)
+    {
+        if ((pm.mat_set & (1u << 0u)) != 0u)
+            pm.curated_r = uintBitsToFloat(pt_mat_buf.words[base + 1u]);
+        if ((pm.mat_set & (1u << 4u)) != 0u)
+            pm.curated_refl = uintBitsToFloat(pt_mat_buf.words[base + 5u]);
+        if ((pm.mat_set & PRIMARY_PT_MAT_SPECULAR_TINT_BIT) != 0u)
+        {
+            pm.has_spec_tint = true;
+            pm.spec_tint = vec3(float((pm.mat_set >> 10u) & 127u), float((pm.mat_set >> 17u) & 127u),
+                float((pm.mat_set >> 24u) & 127u)) * (1.0 / 127.0);
+        }
+    }
+    return pm;
+}
+
+// Exact bit-for-bit match to material_draw.frag's pt_native_pack_outputs + diffuse/emission stores.
+void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float roughness, vec3 f0, vec3 f90,
+    vec3 diffuse, vec3 emission, uint owner, uint gz_key, bool two_sided, bool foliage,
+    float toksvig_a2, uint motion_w, vec3 p_curr, vec3 eye, bool playable, bool rough_spec_fold_on)
+{
+    bool is_fp = (owner & 0xFFFFu) == 65535u;
+    vec3 to_cam = eye - p_curr;
+    float depth = length(to_cam);
+    vec3 V = to_cam / max(depth, 1.0e-6);
+
+    vec3 face = raw_face;
+    float fv = dot(face, V);
+    if (fv < 0.0)
+        face = two_sided ? -face : normalize(face + V * (0.02 - fv));
+    vec3 n = raw_n;
+    if (dot(n, n) < 0.5 || dot(n, face) < 0.0)
+        n = face;
+    float nv = dot(n, V);
+    if (nv < 0.04)
+        n = normalize(n + V * (0.04 - nv));
+    if (dot(n, face) <= 0.0)
+        n = face;
+
+    bool glossy_s = any(greaterThan(max(f0, f90), vec3(0.0)));
+    bool mirror_s = glossy_s && all(equal(min(f0, f90), vec3(1.0)));
+    if (playable && !mirror_s && roughness >= 0.015 && roughness < 0.72 && toksvig_a2 > 1.0e-6)
+    {
+        float r2 = roughness * roughness;
+        float cap = is_fp ? 0.04 : 0.24;
+        roughness = sqrt(sqrt(clamp(r2 * r2 + min(toksvig_a2, cap), 0.0, 1.0)));
+    }
+    float f0_peak = max(f0.r, max(f0.g, f0.b));
+    bool rough_fold = glossy_s && !mirror_s && !is_fp && rough_spec_fold_on && playable &&
+        roughness >= 0.65 && f0_peak < 0.25;
+    bool spec_el = glossy_s && !mirror_s && !rough_fold && roughness >= 0.045;
+    bool has_mat = (owner != 0u) || glossy_s || foliage;
+
+    uint mat_tag = ((gz_key ^ (gz_key >> 7u)) & 0x1Fu) |
+        (has_mat ? PRIMARY_PT_SURF_FLAG_HAS_MAT : 0u) |
+        (spec_el ? PRIMARY_PT_SURF_FLAG_SPEC : 0u);
+    uint rough8 = uint(clamp(round(roughness * 255.0), 0.0, 255.0));
+    uint ts_bit = two_sided ? 0x8000u : 0u;
+    uint b16 = packSnorm4x8(vec4(primary_octahedral_vec2(n), 0.0, 0.0)) & 0xFFFFu;
+
+    // Channel-aligned DI_SURF: (face_oct16, meta|bump8, depth, owner)
+    imageStore(out_inputs, pixel, uvec4(
+        primary_octahedral(raw_face),
+        mat_tag | (rough8 << 7u) | ts_bit | (b16 << 16u),
+        floatBitsToUint(depth),
+        owner));
+    if (has_mat)
+    {
+        uint nx = primary_octahedral(n);
+        uint f0_w = primary_pt_pack_u10_rgb(f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u);
+        uint f90_w = primary_pt_pack_u10_rgb(f90) | (two_sided ? (1u << 30u) : 0u);
+        imageStore(out_guides, pixel, uvec4(nx, f0_w, f90_w, motion_w));
+    }
+
+    bool has_em = any(greaterThan(emission, vec3(0.0)));
+    imageStore(out_diffuse, pixel, vec4(diffuse, has_em ? 1.0 : 0.75));
+    if (has_em)
+        imageStore(out_emission, pixel, vec4(emission, 1.0));
 }
 
 vec3 primary_pixel_ray(vec2 px)
@@ -318,11 +522,14 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
     uint ev_at = HIT_EVALS + material * 32u;
     uint ev_bits = table.words[ev_at + 1u];
     uint ev_class = ev_bits & 15u;
-    bool pt_mode = (primary_u.counts.z != 0u);
+    bool pt_mode = (primary_u.counts.z & 1u) != 0u;
+    bool pt_native = (primary_u.counts.z & 2u) != 0u;
+    bool pt_playable = (primary_u.counts.z & 4u) != 0u;
+    bool pt_rough_spec_fold = (primary_u.counts.z & 8u) != 0u;
     uint structure_mesh = primary_u.counts.w;
     bool is_bsp = (structure_mesh != 0u) ? (mesh == structure_mesh) : (kind == 0u && ev_class == EVAL_CLASS_ENVIRONMENT);
 
-    // Build inputs (EXACT match to material_draw.frag:241-254)
+    // Build legacy inputs (EXACT match to material_draw.frag non-PT_NATIVE path)
     uint input_flags = (2u & 0xFFu) | PRIMARY_INPUT_PRESENT;
     if (is_bsp)
         input_flags |= PRIMARY_INPUT_LIGHTMAP | PRIMARY_INPUT_ALL_SHAPES;
@@ -346,18 +553,32 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
         Material m = material_environment_at(material, c, tbn, view_axis, frame_at);
         if (!m.known)
         {
-            imageStore(out_inputs, pixel, inputs);
-            imageStore(out_guides, pixel, uvec4(primary_octahedral(geo_n), primary_octahedral(geo_n),
-                PRIMARY_GUIDES_ROUGHNESS_NONE << 16u, motion_w));
-            imageStore(out_diffuse, pixel, vec4(0.0, 0.0, 0.0, 1.0));
-            imageStore(out_specular, pixel, vec4(0.0));
-            imageStore(out_emission, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+            if (pt_native)
+            {
+                primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
+                    vec3(0.0), vec3(0.0), out_owner, 0u, two_sided, false, 0.0,
+                    is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+            }
+            else
+            {
+                imageStore(out_inputs, pixel, inputs);
+                imageStore(out_guides, pixel, uvec4(primary_octahedral(geo_n), primary_octahedral(geo_n),
+                    PRIMARY_GUIDES_ROUGHNESS_NONE << 16u, motion_w));
+                imageStore(out_diffuse, pixel, vec4(0.0, 0.0, 0.0, 0.75));
+                imageStore(out_specular, pixel, vec4(0.0));
+                imageStore(out_emission, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+            }
             return;
         }
         vec3 env_shaded = m.normal;
+        float env_toksvig_a2 = 0.0;
+        float env_bump_var = 0.0;
+        PrimaryPtMat pm;
+        if (pt_native)
+            pm = primary_pt_load_mat(material);
         if (pt_mode)
         {
-            // Preserve authored internal lamp texture & self-illumination pattern (material_draw.frag:837-856)
+            // Preserve authored internal lamp texture & self-illumination pattern (material_draw.frag:1188-1210)
             vec3 rad = uintBitsToFloat(uvec3(table.words[ev_at + 28u], table.words[ev_at + 29u], table.words[ev_at + 30u]));
             if (any(greaterThan(rad, vec3(0.0))))
             {
@@ -383,10 +604,9 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                 dpx, dpy, c.dx[COORD_BASE], c.dy[COORD_BASE], m.roughness, env_shaded, m.diffuse);
 
             // Screen-space normal variance (Kaplanyan-Hill) from geometric curvature + neighbor bump taps,
-            // matching lt/material_draw.frag's pt_toksvig_word into inputs.y (bit 31 marker).
+            // matching lt/material_draw.frag's pt_toksvig_add_a2 / pt_toksvig_word.
             vec3 dnx = dgeo_dx;
             vec3 dny = dgeo_dy;
-            float bump_extra_a2 = 0.0;
             if ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
             {
                 uint bump_slot = table.words[ev_at + 6u];
@@ -401,15 +621,65 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                     vec3 ny = dot(by_v, by_v) > 1.0e-8 ? normalize(by_v) : geo_n;
                     dnx += (nx - m.normal);
                     dny += (ny - m.normal);
-                    if ((ev_bits & EVAL_REFLECTION) == 0u && !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))
-                    {
-                        vec4 bc_t = eval_texel(bump_slot, bst, bdx, bdy, false);
-                        bump_extra_a2 = 2.0 * bump_variance(bc_t);
-                    }
+                }
+                bool need_bvar = pt_native
+                    ? (pm.curated_r >= 0.0)
+                    : ((ev_bits & EVAL_REFLECTION) == 0u && !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0));
+                if (need_bvar)
+                {
+                    vec4 bc_t = eval_texel(bump_slot, bst, bdx, bdy, false);
+                    env_bump_var = bump_variance(bc_t);
                 }
             }
-            float add_a2 = 0.25 * (dot(dnx, dnx) + dot(dny, dny)) + bump_extra_a2;
-            inputs.y = input_flags | primary_toksvig_word(add_a2);
+            float dx2 = dot(dnx, dnx);
+            float dy2 = dot(dny, dny);
+            env_toksvig_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
+                ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
+            if (!pt_native)
+            {
+                float add_a2 = env_toksvig_a2 + 2.0 * env_bump_var;
+                inputs.y = input_flags | primary_toksvig_word(add_a2);
+            }
+        }
+
+        if (pt_native)
+        {
+            float pt_env_rough_raw = float(primary_share_byte(m.roughness)) * (1.0 / 255.0);
+            vec3 f0 = clamp(m.specular, 0.0, 1.0);
+            vec3 env_mask = clamp(m.environment_mask, 0.0, 1.0);
+            bool has_f0 = any(greaterThan(f0, vec3(0.0)));
+            vec3 f90 = has_f0 ? env_mask : vec3(0.0);
+            float final_r = pt_env_rough_raw;
+            if (pm.mat_set != 0u || pm.curated_r >= 0.0 || pm.curated_refl >= 0.0 || pm.has_spec_tint)
+            {
+                primary_pt_apply_reflectance(pm.curated_refl, f0, f90, env_mask, -1.0, f0, f90);
+                if (pm.curated_r >= 0.0)
+                {
+                    float cr = clamp(pm.curated_r, 0.0, 1.0);
+                    final_r = roughness_of(cr * cr, env_bump_var);
+                }
+                else
+                {
+                    final_r = pt_env_rough_raw;
+                }
+                if (pm.has_spec_tint)
+                {
+                    float m_f0 = max(max(f0.r, max(f0.g, f0.b)), max(pm.curated_refl, 0.90));
+                    f0 = clamp(pm.spec_tint * m_f0, vec3(0.0), vec3(1.0));
+                    f90 = mix(vec3(1.0), pm.spec_tint, 0.30);
+                }
+            }
+            else if (!has_f0)
+            {
+                f0 = vec3(0.0);
+                f90 = vec3(0.0);
+            }
+            uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
+                ? (PRIMARY_GUIDES_MATERIAL_MARK | index) : 0u;
+            primary_pt_native_store(pixel, geo_n, normalize(env_shaded), final_r, f0, f90,
+                m.diffuse, m.emission, out_owner, gz_key, two_sided, false, env_toksvig_a2,
+                is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+            return;
         }
 
         uint mat_z = primary_share_byte(m.roughness) << 16u;
@@ -427,7 +697,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
 
         imageStore(out_inputs, pixel, inputs);
         imageStore(out_guides, pixel, guides);
-        imageStore(out_diffuse, pixel, vec4(m.diffuse, 1.0));
+        imageStore(out_diffuse, pixel, vec4(m.diffuse, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75));
         imageStore(out_specular, pixel, vec4(m.specular, m.mask));
         imageStore(out_emission, pixel, vec4(m.emission, 1.0));
         return;
@@ -454,11 +724,14 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
         float spec_mask = m.mask;
         if (mr.has_relief)
         {
-            m.diffuse *= mr.cavity;
-            m.specular *= mix(1.0, mr.cavity, 0.65);
-            m.grazing *= mix(1.0, mr.cavity, 0.65);
+            float mirror_keep = smoothstep(0.84, 0.96, mr.b2.r);
+            float cav = mix(mr.cavity, 1.0, mirror_keep);
+            m.diffuse *= cav;
+            m.specular *= mix(1.0, cav, 0.65);
+            m.grazing *= mix(1.0, cav, 0.65);
             float d_luma = dot(max(mr.b1.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-            spec_mask *= mix(1.0, mr.cavity, 0.70) * clamp(0.84 + 0.32 * d_luma, 0.72, 1.16);
+            float detail_mod = mix(clamp(0.84 + 0.32 * d_luma, 0.72, 1.16), 1.0, mirror_keep);
+            spec_mask *= mix(1.0, cav, 0.70) * detail_mod;
             if (mr.pom_depth >= 0.015)
             {
                 m.specular = max(m.specular, vec3(0.028 * mr.cavity));
@@ -471,21 +744,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                 mix(1.0, clamp(mr.orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
         }
 
-        bool has_cube = table.words[ev_at + 8u] != 0u;
-        uint mat_z = (primary_share_byte(mr.roughness) << 16u) | (has_cube ? (255u << 24u) : 0u);
-        if (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-            mat_z |= PRIMARY_GUIDES_MATERIAL_MARK | index |
-                (mr.authored_roughness ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u);
-        uvec4 guides = uvec4(primary_octahedral(normalize(mr.shaded)), primary_octahedral(geo_n), mat_z, motion_w);
-        if (pt_mode && index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-        {
-            uvec3 q = uvec3(round(sqrt(clamp(m.grazing, 0.0, 1.0)) * 1023.0));
-            guides.y = q.r | (q.g << 10u) | (q.b << 20u);
-            float peak = max(m.specular.r, max(m.specular.g, m.specular.b));
-            guides.z = (guides.z & 0x00ff4000u) | PRIMARY_GUIDES_MATERIAL_MARK | index |
-                (primary_share_byte(sqrt(clamp(peak, 0.0, 1.0))) << 24u);
-        }
-
+        float model_toksvig_a2 = 0.0;
         if (pt_mode)
         {
             // Screen-space normal variance (Kaplanyan-Hill) from curved model vertex normals + normal map taps.
@@ -513,25 +772,154 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                     dny += (n_y - n_c);
                 }
             }
-            float add_a2 = 0.25 * (dot(dnx, dnx) + dot(dny, dny));
-            inputs.y = input_flags | primary_toksvig_word(add_a2);
+            float dx2 = dot(dnx, dnx);
+            float dy2 = dot(dny, dny);
+            model_toksvig_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
+                ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
+            if (!pt_native)
+                inputs.y = input_flags | primary_toksvig_word(model_toksvig_a2);
+        }
+
+        if (pt_native)
+        {
+            PrimaryPtMat pm = primary_pt_load_mat(material);
+            bool pt_mdl_has_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED);
+            bool pt_mdl_authored = mr.has_orm;
+            uint pt_mdl_gz_key = pt_mdl_has_key
+                ? (PRIMARY_GUIDES_MATERIAL_MARK | index | (pt_mdl_authored ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u))
+                : 0u;
+            float pt_mdl_rough_raw = float(primary_share_byte(mr.roughness)) * (1.0 / 255.0);
+
+            float smask = clamp(spec_mask, 0.0, 1.0);
+            vec3 f0, f90;
+            primary_pt_apply_reflectance(pm.curated_refl, m.specular,
+                pt_mdl_has_key ? m.grazing : primary_pt_default_grazing(m.specular),
+                vec3(-1.0), pt_mdl_has_key ? smask : -1.0, f0, f90);
+
+            float cube_r = pm.cube_r;
+            bool has_refl = pm.valid
+                ? ((pm.flags & PT_MAT_FLAG_HAS_REFL) != 0u)
+                : (max(uintBitsToFloat(table.words[ev_at + 24u]), uintBitsToFloat(table.words[ev_at + 25u])) > 0.0);
+
+            float final_r = pt_mdl_rough_raw;
+            if (pt_mdl_authored && pt_mdl_has_key)
+            {
+                float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
+                float r_orm = min(final_r * 2.0, 1.0);
+                final_r = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
+                if (pm.curated_r >= 0.0)
+                    final_r = clamp(pm.curated_r + (final_r - 0.42) * 0.45, max(pm.curated_r * 0.72, 0.06), 0.95);
+            }
+            else if (final_r > 0.002 && final_r < 0.998)
+            {
+                if (pm.curated_r >= 0.0)
+                {
+                    if (has_refl)
+                    {
+                        float delta = final_r - 0.28;
+                        float scale = mix(1.0, 0.45, smoothstep(0.45, 0.80, pm.curated_r));
+                        float satin_r = clamp(pm.curated_r + delta * scale, max(pm.curated_r * 0.78, 0.08), 0.92);
+                        float mirror_w = smoothstep(0.22, 0.10, final_r);
+                        final_r = mix(satin_r, clamp(final_r, 0.04, satin_r), mirror_w);
+                    }
+                    else
+                        final_r = clamp(pm.curated_r + (final_r - 0.76), max(pm.curated_r * 0.82, 0.08), 0.96);
+                }
+            }
+            else
+            {
+                if (final_r == 0.0 && cube_r > 0.0)
+                    final_r = cube_r;
+                final_r = clamp(pm.curated_r >= 0.0 ? pm.curated_r : final_r, 0.0, 1.0);
+            }
+
+            if (pm.cube_tint.a > 0.0)
+            {
+                vec3 refl = max(f0, f90);
+                float r_mx = max(refl.r, max(refl.g, refl.b));
+                float r_mn = min(refl.r, min(refl.g, refl.b));
+                float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
+                float tint_w = pm.cube_tint.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
+                f0 *= mix(vec3(1.0), pm.cube_tint.rgb, tint_w * 0.65);
+                f90 *= mix(vec3(1.0), pm.cube_tint.rgb, tint_w * 0.50);
+            }
+
+            if (pm.has_spec_tint)
+            {
+                float m_f0 = max(max(f0.r, max(f0.g, f0.b)), max(pm.curated_refl, 0.90));
+                f0 = clamp(pm.spec_tint * m_f0, vec3(0.0), vec3(1.0));
+                f90 = mix(vec3(1.0), pm.spec_tint, 0.30);
+            }
+
+            if (pt_mdl_has_key && smask > 0.80)
+            {
+                float f0_mx = max(f0.r, max(f0.g, f0.b));
+                float f0_mn = min(f0.r, min(f0.g, f0.b));
+                float f0_sat = f0_mx > 1.0e-4 ? (f0_mx - f0_mn) / f0_mx : 0.0;
+                if (f0_sat < 0.20)
+                {
+                    vec3 base_albedo = m.diffuse;
+                    float a_mx = max(base_albedo.r, max(base_albedo.g, base_albedo.b));
+                    float a_mn = min(base_albedo.r, min(base_albedo.g, base_albedo.b));
+                    float a_sat = a_mx > 1.0e-4 ? (a_mx - a_mn) / a_mx : 0.0;
+                    if (a_sat > 0.12)
+                    {
+                        float w_metal = smoothstep(0.80, 0.92, smask) * smoothstep(0.12, 0.35, a_sat) *
+                            (1.0 - smoothstep(0.08, 0.20, f0_sat));
+                        vec3 hue = base_albedo / a_mx;
+                        float f0_mag = max(f0_mx, mix(f0_mx, 0.86, smoothstep(0.14, 0.06, final_r) * w_metal));
+                        f0 = mix(f0, hue * f0_mag, w_metal);
+                        f90 = mix(f90, mix(vec3(1.0), hue, 0.35), w_metal);
+                    }
+                }
+            }
+
+            bool is_foliage = material < 4096u && table.words[mat_rec + 1u] == 4u && (mat_flags & 3u) == 3u;
+            primary_pt_native_store(pixel, geo_n, normalize(mr.shaded), final_r, f0, f90,
+                m.diffuse, m.emission, out_owner, pt_mdl_gz_key, two_sided, is_foliage,
+                model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+            return;
+        }
+
+        bool has_cube = table.words[ev_at + 8u] != 0u;
+        uint mat_z = (primary_share_byte(mr.roughness) << 16u) | (has_cube ? (255u << 24u) : 0u);
+        if (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
+            mat_z |= PRIMARY_GUIDES_MATERIAL_MARK | index |
+                (mr.authored_roughness ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u);
+        uvec4 guides = uvec4(primary_octahedral(normalize(mr.shaded)), primary_octahedral(geo_n), mat_z, motion_w);
+        if (pt_mode && index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
+        {
+            uvec3 q = uvec3(round(sqrt(clamp(m.grazing, 0.0, 1.0)) * 1023.0));
+            guides.y = q.r | (q.g << 10u) | (q.b << 20u);
+            float peak = max(m.specular.r, max(m.specular.g, m.specular.b));
+            guides.z = (guides.z & 0x00ff4000u) | PRIMARY_GUIDES_MATERIAL_MARK | index |
+                (primary_share_byte(sqrt(clamp(peak, 0.0, 1.0))) << 24u);
         }
 
         imageStore(out_inputs, pixel, inputs);
         imageStore(out_guides, pixel, guides);
-        imageStore(out_diffuse, pixel, vec4(m.diffuse, 1.0));
+        imageStore(out_diffuse, pixel, vec4(m.diffuse, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75));
         imageStore(out_specular, pixel, vec4(m.specular, clamp(spec_mask, 0.0, 1.0)));
         imageStore(out_emission, pixel, vec4(m.emission, 1.0));
         return;
     }
 
     // Fallback for any untagged/unknown material class
-    imageStore(out_inputs, pixel, inputs);
-    imageStore(out_guides, pixel, uvec4(primary_octahedral(geo_n), primary_octahedral(geo_n),
-        PRIMARY_GUIDES_ROUGHNESS_NONE << 16u, motion_w));
-    imageStore(out_diffuse, pixel, vec4(0.0, 0.0, 0.0, 1.0));
-    imageStore(out_specular, pixel, vec4(0.0));
-    imageStore(out_emission, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+    if (pt_native)
+    {
+        primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
+            vec3(0.0), vec3(0.0), out_owner, 0u, two_sided, false, 0.0,
+            is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+    }
+    else
+    {
+        imageStore(out_inputs, pixel, inputs);
+        imageStore(out_guides, pixel, uvec4(primary_octahedral(geo_n), primary_octahedral(geo_n),
+            PRIMARY_GUIDES_ROUGHNESS_NONE << 16u, motion_w));
+        imageStore(out_diffuse, pixel, vec4(0.0, 0.0, 0.0, 0.75));
+        imageStore(out_specular, pixel, vec4(0.0));
+        imageStore(out_emission, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+    }
 }
 
 #endif

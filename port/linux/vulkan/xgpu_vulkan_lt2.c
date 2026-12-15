@@ -1635,6 +1635,7 @@ static int lt2_prepare_batch_finish(int wait)
 }
 
 void xgpu_vulkan_lt2_primary_shutdown(void);
+int xgpu_vulkan_lt2_primary_mode(void);
 void xgpu_vulkan_lt2_materials_shutdown(void);
 
 void xgpu_vulkan_lt2_kernels_stop(void)
@@ -1797,7 +1798,7 @@ int xgpu_vulkan_lt2_pt_native_targets(uint32_t width, uint32_t height,
 	struct xgpu_vulkan_image **out_surf, struct xgpu_vulkan_image **out_mat)
 {
 	int k, curr_idx = pt.di_parity ^ 1;
-	int need_storage = xgpu_vulkan_lt2_rain_active();
+	int need_storage = xgpu_vulkan_lt2_rain_active() || xgpu_vulkan_lt2_primary_mode() > 0;
 
 	if (!xgpu_vulkan_lt2_pt_native_gbuffer() || !width || !height)
 		return 0;
@@ -3955,7 +3956,7 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	uint32_t half_h = (frame->height + 1u) / 2u;
 	int pt_native_now = (frame->inputs == pt.di_surf[curr_idx] &&
 		xgpu_vulkan_lt_guides_image() == pt.wf_mat && pt.di_surf[curr_idx] != NULL);
-	int need_gbuf_storage = !pt_native_now || xgpu_vulkan_lt2_rain_active();
+	int need_gbuf_storage = !pt_native_now || xgpu_vulkan_lt2_rain_active() || xgpu_vulkan_lt2_primary_mode() > 0;
 	for (k = 0; k < 2; k++)
 	{
 		pt.di_res[k] = xgpu_vulkan_lt2_image(pt.di_res[k], di_res_fmt, di_w, di_h);

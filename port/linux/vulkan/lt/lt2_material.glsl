@@ -20,10 +20,12 @@
 #ifndef LT2_MATERIAL_GLSL
 #define LT2_MATERIAL_GLSL
 
-// eight words a material: 0 a bit for each value set, 1 to 7 the values (floats)
+// 16 words (64 bytes, 1 cache line) a material:
+//   words 0..7   curated table (0: bitmask + spec tint bits 9..30, 1..7: curated floats)
+//   words 8..15  pre-baked unified PBR block (PT_MAT_WORD_*, PT_MAT_FLAG_*)
 #define LT2_MATERIALS_BUFFER (LT2_BUFFER_OWN_EFFECTS + 2)
 #define LT2_MATERIALS_MOST 4096u
-#define LT2_MATERIALS_WORDS 8u
+#define LT2_MATERIALS_WORDS 16u
 #define LT2_MATERIAL_ROUGHNESS 0u
 #define LT2_MATERIAL_REFLECTION_SCALE 1u
 #define LT2_MATERIAL_HIGHLIGHT_SCALE 2u
@@ -34,6 +36,27 @@
 #define LT2_MATERIAL_SPECULAR_TINT_BIT (1u << 9u)
 // Clear materials range from water (0.02) through diamond (0.17); higher table F0 denotes a conductor.
 #define LT2_REFLECT_CONDUCTOR 0.2
+
+// Pre-baked unified PBR block (words 8..15 of each 64-byte material entry)
+#define PT_MAT_WORD_FLAGS           8u
+#define PT_MAT_WORD_CUBE_R          9u
+#define PT_MAT_WORD_CUBE_TINT       10u
+#define PT_MAT_WORD_ENV_BASE_A2_Q   11u
+#define PT_MAT_WORD_CURATED_ROUGH   12u
+#define PT_MAT_WORD_CURATED_REFL    13u
+#define PT_MAT_WORD_EMISSION_SCALE  14u
+#define PT_MAT_WORD_SPEC_TINT       15u
+
+#define PT_MAT_FLAG_VALID               (1u << 0u)
+#define PT_MAT_FLAG_IS_MODEL            (1u << 1u)
+#define PT_MAT_FLAG_IS_ENV              (1u << 2u)
+#define PT_MAT_FLAG_HAS_REFL            (1u << 3u)
+#define PT_MAT_FLAG_ENV_TOKSVIG         (1u << 4u)
+#define PT_MAT_FLAG_HAS_CURATED_ROUGH   (1u << 5u)
+#define PT_MAT_FLAG_HAS_CURATED_REFL    (1u << 6u)
+#define PT_MAT_FLAG_HAS_CUBE_TINT       (1u << 7u)
+#define PT_MAT_FLAG_HAS_SPEC_TINT       (1u << 8u)
+#define PT_MAT_FLAG_IS_CONDUCTOR        (1u << 9u)
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {

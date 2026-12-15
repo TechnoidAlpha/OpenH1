@@ -114,9 +114,11 @@ static struct
 
 	struct xgpu_vulkan_image *visbuf;
 	uint32_t visbuf_w, visbuf_h;
+	struct xgpu_vulkan_image *dummy_spec;
 	struct xgpu_vulkan_buffer *indirect_buf;
 	struct xgpu_vulkan_buffer *count_buf;
 	struct xgpu_vulkan_buffer *blank_relief_buf;
+	struct xgpu_vulkan_buffer *blank_pt_mat_buf;
 	int logged_mode;
 } prim;
 
@@ -176,7 +178,8 @@ static void prim_reap_dropped(void)
 static int prim_init(void)
 {
 	struct xgpu_vulkan_fsr_device dev;
-	VkDescriptorSetLayoutBinding bindings[13];
+	struct xgpu_vulkan_image_description dummy_desc;
+	VkDescriptorSetLayoutBinding bindings[14];
 	VkDescriptorSetLayoutCreateInfo set_info;
 	VkDescriptorSetLayout layouts[2];
 	VkPushConstantRange push_range;
@@ -231,8 +234,8 @@ static int prim_init(void)
 	bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 	bindings[9].descriptorCount = 1;
 	bindings[9].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-	/* 10..12: storage buffers (relief_buf, indirect_buf, count_buf) */
-	for (k = 10; k <= 12; k++)
+	/* 10..13: storage buffers (relief_buf, indirect_buf, count_buf, pt_mat_buf) */
+	for (k = 10; k <= 13; k++)
 	{
 		bindings[k].binding = (uint32_t)k;
 		bindings[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -242,7 +245,7 @@ static int prim_init(void)
 
 	memset(&set_info, 0, sizeof(set_info));
 	set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	set_info.bindingCount = 13;
+	set_info.bindingCount = 14;
 	set_info.pBindings = bindings;
 	if (prim.vkCreateDescriptorSetLayout(prim.device, &set_info, NULL, &prim.set_layout) != VK_SUCCESS)
 		return 0;
@@ -272,7 +275,7 @@ static int prim_init(void)
 	pool_sizes[3].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 	pool_sizes[3].descriptorCount = PRIM_POOL_SETS * 2u;
 	pool_sizes[4].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	pool_sizes[4].descriptorCount = PRIM_POOL_SETS * 3u;
+	pool_sizes[4].descriptorCount = PRIM_POOL_SETS * 4u;
 	memset(&pool_info, 0, sizeof(pool_info));
 	pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	pool_info.maxSets = PRIM_POOL_SETS;
@@ -287,7 +290,18 @@ static int prim_init(void)
 	prim.indirect_buf = xgpu_vulkan_buffer_create_device(SCENE_INSTANCES_MOST * 16u);
 	prim.count_buf = xgpu_vulkan_buffer_create_device(16u);
 	prim.blank_relief_buf = xgpu_vulkan_buffer_create_device(4096u * 16u);
-	if (!prim.indirect_buf || !prim.count_buf || !prim.blank_relief_buf)
+	prim.blank_pt_mat_buf = xgpu_vulkan_buffer_create_device(4096u * 16u * 4u);
+	memset(&dummy_desc, 0, sizeof(dummy_desc));
+	dummy_desc.type = XGPU_VULKAN_IMAGE_2D;
+	dummy_desc.format = XGPU_VULKAN_FORMAT_RGBA8;
+	dummy_desc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
+	dummy_desc.width = 1;
+	dummy_desc.height = 1;
+	dummy_desc.depth_or_layers = 1;
+	dummy_desc.levels = 1;
+	prim.dummy_spec = xgpu_vulkan_image_create(&dummy_desc);
+	if (!prim.indirect_buf || !prim.count_buf || !prim.blank_relief_buf ||
+		!prim.blank_pt_mat_buf || !prim.dummy_spec)
 		return 0;
 
 	prim.reloads_seen = xgpu_vulkan_lt_shaders_reloads();
@@ -787,6 +801,11 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 		xgpu_vulkan_image_destroy(prim.visbuf);
 		prim.visbuf = NULL;
 	}
+	if (prim.dummy_spec)
+	{
+		xgpu_vulkan_image_destroy(prim.dummy_spec);
+		prim.dummy_spec = NULL;
+	}
 	prim.visbuf_w = prim.visbuf_h = 0;
 	if (prim.indirect_buf)
 	{
@@ -802,6 +821,11 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 	{
 		xgpu_vulkan_lt2_buffer_free(prim.blank_relief_buf);
 		prim.blank_relief_buf = NULL;
+	}
+	if (prim.blank_pt_mat_buf)
+	{
+		xgpu_vulkan_lt2_buffer_free(prim.blank_pt_mat_buf);
+		prim.blank_pt_mat_buf = NULL;
 	}
 	if (prim.device)
 	{
@@ -845,7 +869,9 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	VkFormat depth_fmt;
 	VkImageView ds_view;
 	struct xgpu_vulkan_image *visbuf;
+	struct xgpu_vulkan_image *spec_img;
 	struct xgpu_vulkan_buffer *relief_buf;
+	struct xgpu_vulkan_buffer *pt_mat_buf;
 	struct xgpu_vulkan_range u_range;
 	struct primary_uniforms *u;
 	struct primary_visbuf_push push;
@@ -853,19 +879,26 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	float near_z, far_z, vp_min_z, vp_max_z;
 	uint32_t built_count, width, height, rect_w, rect_h;
 	uint32_t scene_at, scene_copy, scene_inst_base, scene_prev_base;
+	uint32_t pt_flags;
 	int32_t x0, y0, x1, y1;
-	struct xgpu_vulkan_image *read_imgs[2];
+	struct xgpu_vulkan_image *read_imgs[3];
 	struct xgpu_vulkan_image *written_imgs[7];
+	uint32_t read_count, written_count;
 	VkCommandBuffer cmd;
-	VkDescriptorBufferInfo buf_info[4];
+	VkDescriptorBufferInfo buf_info[5];
 	VkDescriptorImageInfo img_info[8];
 	VkWriteDescriptorSetAccelerationStructureKHR as_write;
-	VkWriteDescriptorSet writes[13];
+	VkWriteDescriptorSet writes[14];
 	VkDescriptorSet sets[2];
-	int c;
+	int c, log_tag;
 
-	if (!mode || !params || !params->pass || !params->depth || !params->diffuse || !params->specular ||
+	if (!mode || !params || !params->pass || !params->depth || !params->diffuse ||
+		(!params->pt_native && !params->specular) ||
 		!params->emission || !params->inputs || !params->guides)
+		return 0;
+	if (!xgpu_vulkan_image_storage(params->inputs) || !xgpu_vulkan_image_storage(params->guides) ||
+		!xgpu_vulkan_image_storage(params->diffuse) || !xgpu_vulkan_image_storage(params->emission) ||
+		(!params->pt_native && !xgpu_vulkan_image_storage(params->specular)))
 		return 0;
 	if (!xgpu_vulkan_rt_has_structure())
 		return 0;
@@ -936,11 +969,13 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			return 0;
 	}
 
-	if (prim.logged_mode != mode)
+	log_tag = mode | (params->pt_native ? 4 : 0);
+	if (prim.logged_mode != log_tag)
 	{
-		prim.logged_mode = mode;
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s active (%ux%u, %u instances)",
+		prim.logged_mode = log_tag;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s%s active (%ux%u, %u instances)",
 			mode == 2 ? "GPU-driven VisBuf (HALO_PT_VISBUF=1)" : "Primary-Ray PT (HALO_PT_PRIMARY_RAYS=1)",
+			params->pt_native ? " [PT-native]" : "",
 			rect_w, rect_h, built_count);
 	}
 
@@ -1023,9 +1058,13 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	/* 0.5 / GUIDES_MOTION_RANGE (0.25) with D3D8 Y-up flip, matching material_draw.frag:260 */
 	u->depth_motion[2] = 2.0f;
 	u->depth_motion[3] = -2.0f;
+	pt_flags = params->pt_native ? xgpu_vulkan_lt2_pt_native_flags() : 0u;
 	u->counts[0] = built_count;
 	u->counts[1] = params->prev_valid ? 1u : 0u;
-	u->counts[2] = xgpu_vulkan_pt_on() ? 1u : 0u;
+	u->counts[2] = (xgpu_vulkan_pt_on() ? 1u : 0u) |
+		(params->pt_native ? 2u : 0u) |
+		((pt_flags & 1u) ? 4u : 0u) |
+		((pt_flags & 2u) ? 8u : 0u);
 	u->counts[3] = 0u;
 
 	set0 = prim_alloc_set();
@@ -1035,6 +1074,10 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	relief_buf = xgpu_vulkan_lt2_materials_relief_buffer();
 	if (!relief_buf)
 		relief_buf = prim.blank_relief_buf;
+	pt_mat_buf = xgpu_vulkan_lt2_materials_buffer();
+	if (!pt_mat_buf)
+		pt_mat_buf = prim.blank_pt_mat_buf;
+	spec_img = params->specular ? params->specular : prim.dummy_spec;
 
 	buf_info[0].buffer = u_range.buffer;
 	buf_info[0].offset = u_range.offset;
@@ -1048,6 +1091,9 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	buf_info[3].buffer = xgpu_vulkan_buffer_handle(prim.count_buf);
 	buf_info[3].offset = 0;
 	buf_info[3].range = VK_WHOLE_SIZE;
+	buf_info[4].buffer = xgpu_vulkan_buffer_handle(pt_mat_buf);
+	buf_info[4].offset = 0;
+	buf_info[4].range = VK_WHOLE_SIZE;
 
 	memset(img_info, 0, sizeof(img_info));
 	for (c = 0; c < 8; c++)
@@ -1055,7 +1101,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	img_info[0].imageView = xgpu_vulkan_image_view(params->inputs);
 	img_info[1].imageView = xgpu_vulkan_image_view(params->guides);
 	img_info[2].imageView = xgpu_vulkan_image_view(params->diffuse);
-	img_info[3].imageView = xgpu_vulkan_image_view(params->specular);
+	img_info[3].imageView = xgpu_vulkan_image_view(spec_img);
 	img_info[4].imageView = xgpu_vulkan_image_view(params->emission);
 	img_info[5].imageView = xgpu_vulkan_image_view(visbuf);
 	img_info[6].imageView = xgpu_vulkan_image_view(params->inputs);
@@ -1067,7 +1113,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	as_write.pAccelerationStructures = &tlas;
 
 	memset(writes, 0, sizeof(writes));
-	for (c = 0; c < 13; c++)
+	for (c = 0; c < 14; c++)
 	{
 		writes[c].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[c].dstSet = set0;
@@ -1093,20 +1139,28 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	writes[11].pBufferInfo = &buf_info[2];
 	writes[12].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	writes[12].pBufferInfo = &buf_info[3];
-	prim.vkUpdateDescriptorSets(prim.device, 13, writes, 0, NULL);
+	writes[13].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[13].pBufferInfo = &buf_info[4];
+	prim.vkUpdateDescriptorSets(prim.device, 14, writes, 0, NULL);
 
 	read_imgs[0] = params->inputs;
 	read_imgs[1] = params->depth;
+	read_count = 2u;
+	if (!params->specular)
+		read_imgs[read_count++] = prim.dummy_spec;
+
 	written_imgs[0] = params->inputs;
 	written_imgs[1] = params->guides;
 	written_imgs[2] = params->diffuse;
-	written_imgs[3] = params->specular;
-	written_imgs[4] = params->emission;
-	written_imgs[5] = params->depth;
-	written_imgs[6] = visbuf;
+	written_imgs[3] = params->emission;
+	written_imgs[4] = params->depth;
+	written_imgs[5] = visbuf;
+	written_count = 6u;
+	if (params->specular)
+		written_imgs[written_count++] = params->specular;
 
 	xgpu_vulkan_outside_kernel(mode == 2 ? "lt2_visbuf" : "lt2_pt_primary");
-	cmd = xgpu_vulkan_outside_begin(read_imgs, 2, written_imgs, 7);
+	cmd = xgpu_vulkan_outside_begin(read_imgs, read_count, written_imgs, written_count);
 	if (!cmd)
 		return 0;
 

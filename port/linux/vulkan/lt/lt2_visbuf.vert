@@ -59,9 +59,15 @@ void main()
     uint materials_at = table.words[record + 2u];
     uint tri_count = (attributes_at - corners_at) / 3u;
 
-    uint mat_word = table.words[materials_at + (prim_id >> 1u)];
-    uint mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
-    uint m_flags = table.words[HIT_MATERIALS + (mat_id << 4u) + 2u];
+    uint mat_id = 0u;
+    uint m_flags = VISBUF_MAT_TRANSPARENT;
+    if (prim_id < tri_count)
+    {
+        uint mat_word = table.words[materials_at + (prim_id >> 1u)];
+        mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
+        if (mat_id < 4096u)
+            m_flags = table.words[HIT_MATERIALS + (mat_id << 4u) + 2u];
+    }
 
     v_instance = built_id;
     v_prim_id = prim_id;
