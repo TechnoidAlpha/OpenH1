@@ -26,6 +26,11 @@ shaders can #include "pt_slots.h" directly.
 #define PT_IMG_REBLUR_LEN_CURR    101
 #define PT_IMG_ATROUS_DIFF_OUT    102
 #define PT_IMG_ATROUS_SPEC_OUT    103
+/* ReBLUR-only aliases over legacy resolve slots (89, 90, 92): mutually exclusive
+ * with xgpu_vulkan_pt_resolve()'s fallback path, unbound in pt_denoise_unbind_temps(). */
+#define PT_IMG_ATROUS_VAR_IN      PT_IMG_LIGHT_BEFORE     /* 89: R11G11B10F (r=var_d, g=var_s) */
+#define PT_IMG_ATROUS_VAR_OUT     PT_IMG_SURFACE_BEFORE   /* 90: R11G11B10F (r=var_d, g=var_s) */
+#define PT_IMG_REBLUR_GUIDE       PT_IMG_SURFACE_NOW      /* 92: RG32_UINT (x=depth bits, y=packed geom key) */
 
 /* ---------- dedicated non-colliding PT buffer slots (21..23; LT2_BUFFERS = 24) */
 #define PT_BUF_REGIR_CELL_PVS     21

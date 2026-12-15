@@ -4,9 +4,10 @@ PT_CLUSTER_PVS.H
 Host-side BSP cluster PVS and world-tree query library for Path Tracing
 (ReGIR cell-PVS culling and static lamp cluster tagging).
 
-Maps up to 128 clusters are represented with exact 128-bit (4 x uint32_t)
-visibility masks; rare custom maps with 129..512 clusters fold cleanly via
-(cluster & 127u), keeping every PVS query 100% conservative and unbiased.
+Maps up to 512 clusters (Halo CE's MAXIMUM_CLUSTERS_PER_STRUCTURE) are
+represented with exact, non-aliased 512-bit (16 x uint32_t = 64 bytes/cell)
+visibility masks, keeping every PVS query 100% conservative and unbiased
+with zero cluster-ID folding on large campaign BSPs.
 */
 
 #ifndef __PT_CLUSTER_PVS_H
@@ -15,7 +16,7 @@ visibility masks; rare custom maps with 129..512 clusters fold cleanly via
 #include <stdint.h>
 
 #define PT_PVS_MAX_CLUSTERS 512u
-#define PT_PVS_MASK_WORDS 4u
+#define PT_PVS_MASK_WORDS 16u
 
 /* ReGIR 2-cascade camera clipmap dimensions (lt/lt2_pt_regir_build.comp) */
 #define PT_PVS_REGIR_CASCADES 2u
@@ -33,9 +34,9 @@ void pt_cluster_pvs_reset(void);
 /* Parses an XGPU_WORLD_AO_MESH_CLUSTER_PVS payload:
      uint32_t header[4] = { bsp_id, cluster_count, row_words, flags };
      uint32_t bits[cluster_count * row_words];
-   Pre-packs folded 128-bit PVS rows with self-bits forced on, and increments
-   the PVS generation. Passing NULL or size 0 clears the PVS (conservative
-   all-visible fallback) and increments the generation. */
+   Stores exact non-aliased 512-bit PVS rows with self-bits forced on, and
+   increments the PVS generation. Passing NULL or size 0 clears the PVS
+   (conservative all-visible fallback) and increments the generation. */
 void pt_cluster_pvs_receive(const void *data, uint32_t size);
 
 /* Monotonically increasing counter bumped whenever PVS data is received or reset. */
@@ -68,18 +69,18 @@ int pt_cluster_at_point(const float p[3]);
    probes land in solid/outside. */
 int pt_cluster_at_lamp(const float centroid[3], const float normal[3]);
 
-/* Writes the folded 128-bit PVS mask for cluster into out_mask[4].
+/* Writes the exact 512-bit PVS mask for cluster into out_mask[PT_PVS_MASK_WORDS].
    Writes all-0xFFFFFFFFu (conservative fallback) when cluster < 0 or PVS
    is not ready. */
-void pt_cluster_pvs_mask_for_cluster(int cluster, uint32_t out_mask[4]);
+void pt_cluster_pvs_mask_for_cluster(int cluster, uint32_t out_mask[PT_PVS_MASK_WORDS]);
 
-/* Populates out_4096x4 (4096 * 4 uint32_t words = 64 KB) with per-cell
-   folded 128-bit PVS masks for Cascade 0 (cells 0..2047, 16x16x8 @ c0_cell)
+/* Populates out_cells (4096 * 16 uint32_t words = 256 KB) with per-cell
+   exact 512-bit PVS masks for Cascade 0 (cells 0..2047, 16x16x8 @ c0_cell)
    and Cascade 1 (cells 2048..4095, 16x16x8 @ c1_cell), matching ReGIR cell
    index (cascade << 11) | x | (y << 4) | (z << 8).
    Any cell with no overlapping/probed cluster (or when PVS is not ready)
    receives all-0xFFFFFFFFu so lighting never goes spuriously black. */
 void pt_cluster_pvs_build_regir_cells(const float c0_origin[3], float c0_cell, const float c1_origin[3],
-	float c1_cell, uint32_t *out_4096x4);
+	float c1_cell, uint32_t *out_cells);
 
 #endif

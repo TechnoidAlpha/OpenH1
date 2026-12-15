@@ -256,6 +256,61 @@ bool di_try_matte_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough_
     return true;
 }
 
+// Conservative top-3-level Light BVH upper bound on static-lamp irradiance at (p, face).
+// Expanding past the root prevents canyon maps (e.g. Blood Gulch, where Red Base and
+// Blue Base sit at opposite ends of the root bounding volume) from collapsing d_min to 0
+// across sunlit open terrain, while remaining a strict conservative upper bound (never
+// true near any real lamp cluster or inside bases).
+float di_bvh_child_imp(uint node_idx, vec3 p, vec3 face, float thresh)
+{
+    uint m;
+    float imp = wf_bvh_importance(node_idx, p, face, true, m);
+    if (imp < thresh || (m & 0x80000000u) != 0u)
+        return imp;
+    uint ml, mr;
+    float il = wf_bvh_importance(m & 0x7FFFu, p, face, true, ml);
+    float ir = wf_bvh_importance((m >> 15u) & 0x7FFFu, p, face, true, mr);
+    return min(imp, il + ir);
+}
+
+bool di_bvh_imp_below(uint root_idx, vec3 p, vec3 face, float thresh)
+{
+    uint m0;
+    float imp0 = wf_bvh_importance(root_idx, p, face, true, m0);
+    if (imp0 < thresh)
+        return true;
+    if ((m0 & 0x80000000u) != 0u)
+        return false;
+
+    uint ml, mr;
+    float il = wf_bvh_importance(m0 & 0x7FFFu, p, face, true, ml);
+    float ir = wf_bvh_importance((m0 >> 15u) & 0x7FFFu, p, face, true, mr);
+    if (il + ir < thresh)
+        return true;
+
+    if ((ml & 0x80000000u) == 0u && il >= thresh * 0.25)
+    {
+        float ill = di_bvh_child_imp(ml & 0x7FFFu, p, face, thresh * 0.25);
+        float ilr = di_bvh_child_imp((ml >> 15u) & 0x7FFFu, p, face, thresh * 0.25);
+        il = min(il, ill + ilr);
+        if (il + ir < thresh)
+            return true;
+    }
+    if (il >= thresh)
+        return false;
+
+    float rem = thresh - il;
+    if ((mr & 0x80000000u) == 0u && ir >= rem)
+    {
+        float irl = di_bvh_child_imp(mr & 0x7FFFu, p, face, rem * 0.25);
+        float irr = di_bvh_child_imp((mr >> 15u) & 0x7FFFu, p, face, rem * 0.25);
+        ir = min(ir, irl + irr);
+        if (il + ir < thresh)
+            return true;
+    }
+    return false;
+}
+
 // 2x1 checkerboard off-parity partner G-buffer transcode + half-res anchor + DLSS-RR guides.
 void di_unpack_checker_partner(uvec2 swz_gid, int px_y, int px_par, int y_limit,
     bool active_in_bounds, bool checker, bool quad_di, bool pt_native, bool use_grid, bool rr_guides)
@@ -724,9 +779,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 if (sun_floor > 0.01)
                 {
                     uint root_idx = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
-                    uint root_meta_unused;
-                    float root_imp = wf_bvh_importance(root_idx, v.p, v.face, true, root_meta_unused);
-                    outdoor_sun_dom = root_imp < max(sun_floor, 0.02);
+                    outdoor_sun_dom = di_bvh_imp_below(root_idx, v.p, v.face, max(sun_floor, 0.02));
                     outdoor_sun_dom_out = outdoor_sun_dom;
                 }
             }
@@ -1373,6 +1426,39 @@ bool wf_changing_select(PtVertex v, ivec2 pixel, uvec3 cell_ex, uint flashlight,
 #define WF_DI_RETRACE 0
 #endif
 
+// Evaluate sun s at primary vertex v. Returns true iff the sun contributes non-zero
+// rgb9e5 radiance with positive reach, outputting packed direction, diffuse/specular,
+// reach, and front-facing flag.
+bool di_eval_sun_ray(PtVertex v, ivec2 pixel, uint s,
+    out uint dir_pk, out float vtmax, out uint sd_pk, out uint ss_pk, out bool front_sun)
+{
+    Lt2Light sun = lt2_sun(int(s));
+    vec3 sun_axis = normalize(sun.axis.xyz);
+    vec3 l_raw = lt2_sun_direction_from(int(s), sun, wf_sample_pair(pixel, 3u + s));
+    float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
+    float disk_w = smoothstep(0.02, 0.22, grazing_sun);
+    vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
+    float nl = dot(v.n, l_dir);
+    float fl = dot(v.face, l_dir);
+    front_sun = nl > 0.0 && fl > 0.0;
+    bool back_sun = !front_sun && v.foliage && nl < 0.0 && fl < 0.0;
+    if (!(front_sun || back_sun))
+        return false;
+    vtmax = lt2_sun_reach(sun);
+    if (!(vtmax > 0.0))
+        return false;
+    vec3 sd = front_sun
+        ? (sun.colour.rgb * nl * pt_diffuse_share(v, l_dir))
+        : (sun.colour.rgb * (-nl * 0.35) * pt_diffuse_share(v, -l_dir));
+    vec3 ss = front_sun ? (sun.colour.rgb * nl * pt_specular(v, l_dir)) : vec3(0.0);
+    sd_pk = wf_pack_rgb9e5(max(sd, vec3(0.0)));
+    ss_pk = wf_pack_rgb9e5(max(ss, vec3(0.0)));
+    if (sd_pk == 0u && ss_pk == 0u)
+        return false;
+    dir_pk = packSnorm2x16(wf_oct_encode(l_dir));
+    return true;
+}
+
 // Stream unverified shadow rays (DI winner, sun, changing lights, flashlight) to
 // lt2_pt_wf_di_vis.comp (Stage 1C) or write already-verified radiance directly.
 // Stores the true unbiased W_final into WF_IMG_DI_RES_CURR (no 4*bound chop).
@@ -1441,6 +1527,38 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
         my_flashlight = lt2_changing_flashlight(chg_range_ex.xy);
         transient = wf_changing_select(v, pixel, chg_range_ex, my_flashlight, static_di_est, di_hist_M,
             eval_rows, eval_n, ris_slot, fl_slot, ris_total, cached_ris_ev, cached_ris_d, cached_ris_s);
+    }
+
+    bool prim_rad = spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u;
+    // Fast path for sunlit outdoor matte pixels (empty_cell / no DI winner, no changing lights,
+    // single sun, PRIM_RAD output): pre-lift origin and pack sun dir + diffuse rgb9e5 inline
+    // into WF_BUF_RESULTS + WF_BUF_MODEL_META with n_vis == 0 sentinel, eliminating 100% of
+    // WF_BUF_HITS writes/reads, words[280] atomics, and v.face oct encode/decode (48 B -> 24 B/px).
+    bool inline_sun_job = false;
+    bool cached_glossy_sun = false;
+    uint sun0_dir_pk = 0u, sun0_sd_pk = 0u, sun0_ss_pk = 0u;
+    float sun0_vtmax = 0.0;
+    bool sun0_front = true;
+    vec3 inline_sun_orig = origin;
+    if (spec_has_sun && prim_rad && !need_di_eval && eval_n == 0u && sun_slots == 1u)
+    {
+        if (di_eval_sun_ray(v, pixel, 0u, sun0_dir_pk, sun0_vtmax, sun0_sd_pk, sun0_ss_pk, sun0_front))
+        {
+            if (sun0_ss_pk == 0u)
+            {
+                inline_sun_job = true;
+                inline_sun_orig = origin + v.face * (sun0_front ? sun_lift_delta : back_lift_delta);
+                sun_slots = 0u;
+            }
+            else
+            {
+                cached_glossy_sun = true;
+            }
+        }
+        else
+        {
+            sun_slots = 0u;
+        }
     }
 
     bool need_di_cand = need_di_eval && !di_skip_ray;
@@ -1575,35 +1693,40 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
     // 2. Direct sun shadow rays
     if (spec_has_sun && sun_slots > 0u)
     {
-        for (uint s = 0u; s < sun_slots; ++s)
+        if (cached_glossy_sun)
         {
-            Lt2Light sun = lt2_sun(int(s));
-            vec3 sun_axis = normalize(sun.axis.xyz);
-            vec3 l_raw = lt2_sun_direction_from(int(s), sun, wf_sample_pair(pixel, 3u + s));
-            float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
-            float disk_w = smoothstep(0.02, 0.22, grazing_sun);
-            vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
-            float nl = dot(v.n, l_dir);
-            float fl = dot(v.face, l_dir);
-            bool front_sun = nl > 0.0 && fl > 0.0;
-            bool back_sun = !front_sun && v.foliage && nl < 0.0 && fl < 0.0;
-            if (!(front_sun || back_sun))
-                continue;
-            vec3 sd = front_sun
-                ? (sun.colour.rgb * nl * pt_diffuse_share(v, l_dir))
-                : (sun.colour.rgb * (-nl * 0.35) * pt_diffuse_share(v, -l_dir));
-            vec3 ss = front_sun ? (sun.colour.rgb * nl * pt_specular(v, l_dir)) : vec3(0.0);
-            float vtmax = lt2_sun_reach(sun);
-            if (vtmax > 0.0 && (my_ray_base + n_vis < own.wf.z) && n_vis < alloc_rays)
+            if ((my_ray_base + n_vis < own.wf.z) && n_vis < alloc_rays)
             {
                 uint hb = (my_ray_base + n_vis) * 6u;
-                lt2_buffers[WF_BUF_HITS].words[hb + 0u] = packSnorm2x16(wf_oct_encode(l_dir));
-                lt2_buffers[WF_BUF_HITS].words[hb + 1u] = floatBitsToUint(vtmax);
-                lt2_buffers[WF_BUF_HITS].words[hb + 2u] = wf_pack_rgb9e5(max(sd, vec3(0.0)));
-                lt2_buffers[WF_BUF_HITS].words[hb + 3u] = wf_pack_rgb9e5(max(ss, vec3(0.0)));
-                lt2_buffers[WF_BUF_HITS].words[hb + 4u] = floatBitsToUint(front_sun ? sun_lift_delta : back_lift_delta);
+                lt2_buffers[WF_BUF_HITS].words[hb + 0u] = sun0_dir_pk;
+                lt2_buffers[WF_BUF_HITS].words[hb + 1u] = floatBitsToUint(sun0_vtmax);
+                lt2_buffers[WF_BUF_HITS].words[hb + 2u] = sun0_sd_pk;
+                lt2_buffers[WF_BUF_HITS].words[hb + 3u] = sun0_ss_pk;
+                lt2_buffers[WF_BUF_HITS].words[hb + 4u] = floatBitsToUint(sun0_front ? sun_lift_delta : back_lift_delta);
                 lt2_buffers[WF_BUF_HITS].words[hb + 5u] = 1u;
                 n_vis++;
+            }
+        }
+        else
+        {
+            for (uint s = 0u; s < sun_slots; ++s)
+            {
+                uint s_dir_pk, s_sd_pk, s_ss_pk;
+                float s_vtmax;
+                bool s_front;
+                if (!di_eval_sun_ray(v, pixel, s, s_dir_pk, s_vtmax, s_sd_pk, s_ss_pk, s_front))
+                    continue;
+                if ((my_ray_base + n_vis < own.wf.z) && n_vis < alloc_rays)
+                {
+                    uint hb = (my_ray_base + n_vis) * 6u;
+                    lt2_buffers[WF_BUF_HITS].words[hb + 0u] = s_dir_pk;
+                    lt2_buffers[WF_BUF_HITS].words[hb + 1u] = floatBitsToUint(s_vtmax);
+                    lt2_buffers[WF_BUF_HITS].words[hb + 2u] = s_sd_pk;
+                    lt2_buffers[WF_BUF_HITS].words[hb + 3u] = s_ss_pk;
+                    lt2_buffers[WF_BUF_HITS].words[hb + 4u] = floatBitsToUint(s_front ? sun_lift_delta : back_lift_delta);
+                    lt2_buffers[WF_BUF_HITS].words[hb + 5u] = 1u;
+                    n_vis++;
+                }
             }
         }
     }
@@ -1677,8 +1800,7 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
         n_vis++;
     }
 
-    bool prim_rad = spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u;
-    bool emit_vis_job = (n_vis > 0u);
+    bool emit_vis_job = inline_sun_job || (n_vis > 0u);
     uvec4 vis_ballot = subgroupBallot(emit_vis_job);
     uint sg_jobs = subgroupBallotBitCount(vis_ballot);
     uint sg_job_base = 0u;
@@ -1698,17 +1820,32 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
             uint mbase = job_id * 2u;
             bool fp_px = lt2_first_person(v.owner);
             ivec2 out_px = prim_rad ? di_px : pixel;
-            uint px_meta = (uint(out_px.x) & 0x1FFFu) | ((uint(out_px.y) & 0x1FFFu) << 13u) |
-                (fp_px ? (1u << 26u) : 0u) | (prim_rad ? (1u << 27u) : 0u) |
-                (has_di_ray ? (1u << 28u) : 0u) | ((n_vis & 0x7u) << 29u);
-            uint r_u7 = uint(clamp(v.roughness, 0.0, 1.0) * 127.0 + 0.5) & 0x7Fu;
-            lt2_buffers[WF_BUF_RESULTS].words[rbase + 0u] = floatBitsToUint(origin.x);
-            lt2_buffers[WF_BUF_RESULTS].words[rbase + 1u] = floatBitsToUint(origin.y);
-            lt2_buffers[WF_BUF_RESULTS].words[rbase + 2u] = floatBitsToUint(origin.z);
-            lt2_buffers[WF_BUF_RESULTS].words[rbase + 3u] = px_meta;
-            lt2_buffers[WF_BUF_MODEL_META].words[mbase + 0u] =
-                (my_ray_base & 0x00FFFFFFu) | (r_u7 << 24u) | (di_is_sun ? 0x80000000u : 0u);
-            lt2_buffers[WF_BUF_MODEL_META].words[mbase + 1u] = packSnorm2x16(wf_oct_encode(v.face));
+            if (inline_sun_job)
+            {
+                // n_vis == 0 sentinel: inline single-sun matte job (pre-lifted origin, 0 WF_BUF_HITS traffic).
+                uint px_meta = (uint(out_px.x) & 0x1FFFu) | ((uint(out_px.y) & 0x1FFFu) << 13u) |
+                    (fp_px ? (1u << 26u) : 0u) | (1u << 27u);
+                lt2_buffers[WF_BUF_RESULTS].words[rbase + 0u] = floatBitsToUint(inline_sun_orig.x);
+                lt2_buffers[WF_BUF_RESULTS].words[rbase + 1u] = floatBitsToUint(inline_sun_orig.y);
+                lt2_buffers[WF_BUF_RESULTS].words[rbase + 2u] = floatBitsToUint(inline_sun_orig.z);
+                lt2_buffers[WF_BUF_RESULTS].words[rbase + 3u] = px_meta;
+                lt2_buffers[WF_BUF_MODEL_META].words[mbase + 0u] = sun0_dir_pk;
+                lt2_buffers[WF_BUF_MODEL_META].words[mbase + 1u] = sun0_sd_pk;
+            }
+            else
+            {
+                uint px_meta = (uint(out_px.x) & 0x1FFFu) | ((uint(out_px.y) & 0x1FFFu) << 13u) |
+                    (fp_px ? (1u << 26u) : 0u) | (prim_rad ? (1u << 27u) : 0u) |
+                    (has_di_ray ? (1u << 28u) : 0u) | ((n_vis & 0x7u) << 29u);
+                uint r_u7 = uint(clamp(v.roughness, 0.0, 1.0) * 127.0 + 0.5) & 0x7Fu;
+                lt2_buffers[WF_BUF_RESULTS].words[rbase + 0u] = floatBitsToUint(origin.x);
+                lt2_buffers[WF_BUF_RESULTS].words[rbase + 1u] = floatBitsToUint(origin.y);
+                lt2_buffers[WF_BUF_RESULTS].words[rbase + 2u] = floatBitsToUint(origin.z);
+                lt2_buffers[WF_BUF_RESULTS].words[rbase + 3u] = px_meta;
+                lt2_buffers[WF_BUF_MODEL_META].words[mbase + 0u] =
+                    (my_ray_base & 0x00FFFFFFu) | (r_u7 << 24u) | (di_is_sun ? 0x80000000u : 0u);
+                lt2_buffers[WF_BUF_MODEL_META].words[mbase + 1u] = packSnorm2x16(wf_oct_encode(v.face));
+            }
         }
     }
     else
@@ -1769,6 +1906,20 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
     spec_eligible = false;
     zero_spec_draw = false;
 
+    // Fast-exit for non-anchor pixels in half-res ReSTIR mode (e.g. every odd row under 2x1
+    // checker_di): matte, rough-fold, and ReSTIR-spec surfaces never emit bounce rays or touch
+    // half-res INIT images, so skip Schlick Fresnel, auto-SPP, and ray-loop setup completely.
+    bool half_res_buf = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
+    bool is_even_anchor = wf_gi_half_anchor(pixel);
+    if (half_res_buf && !is_even_anchor && (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
+        pass.size.w == 0 && own.seed.y > 0u && restir_gi && !pure_mirror && !v.foliage &&
+        (!glossy_surface || rough_spec_fold || (can_spec && (own.seed.w & WF_FLAG_RR) == 0u)))
+    {
+        gi_eligible = true;
+        spec_eligible = can_spec;
+        return;
+    }
+
     f16vec3 fresnel_h = wf_to_f16_rad(glossy_surface ? pt_fresnel(v, dot(v.n, v.v)) : vec3(0.0));
     float f = float(max(fresnel_h.r, max(fresnel_h.g, fresnel_h.b)));
     bool integrated_tier = (own.seed.w & PT_FLAG_INTEGRATED_TIER) != 0u;
@@ -1797,8 +1948,6 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
             (first_person ? WF_RAY_FLAG_FIRST_PERSON : 0u);
         bool had_glossy = false;
         bool had_diffuse = false;
-        bool half_res_buf = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
-        bool is_even_anchor = wf_gi_half_anchor(pixel);
         bool gi_half_mode = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
             gi_eligible && (half_res_buf || !first_person) && !pure_mirror && !v.foliage;
         bool my_gi_anchor = !gi_half_mode || is_even_anchor;
@@ -2013,7 +2162,7 @@ void di_compact_and_write_rays(uint lid, bool in_stripe, ivec2 pixel, bool saw_s
 
         if (!(spec_prim_rad &&
             (own.seed.w & (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF | WF_FLAG_RR)) == (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF) &&
-            skip_pmap && ray_count == 0u))
+            (skip_pmap || (saw_sky && !wf_gi_half_anchor(pixel))) && ray_count == 0u))
         {
             uint local_idx = wf_pmap_index(pixel);
             lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =

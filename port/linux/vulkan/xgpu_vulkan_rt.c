@@ -182,6 +182,8 @@ cannot be had (rt_emitter_statics)) */
 #define RT_NOT_BUILT 0xFFFFFFFFu
 /* a built instance's record (rt_instances_records, lt/instances.comp's) */
 #define RT_RECORD_WORDS 5u
+/* a moved instance's upload entry (given, built or RT_NOT_BUILT, 12 transform words) */
+#define RT_MOVE_WORDS 14u
 /* the instances' pass's buffers (lt/instances.comp's bindings) */
 #define RT_INSTANCES_BUFFERS 3u
 /* (legacy fallback hit descriptor sets when UPDATE_AFTER_BIND is unavailable
@@ -432,6 +434,9 @@ struct rt_scene
 	records' version it holds */
 	struct rt_buffer upload;
 	uint64_t records_version;
+	/* (cached buffers last written to rt.instances_sets[which]: skips per-frame
+	vkUpdateDescriptorSets when buffer handles are unchanged) */
+	VkBuffer instances_bound[RT_INSTANCES_BUFFERS];
 	/* (a scene's) its copy of the instances' colours in the hit table as
 	last written: the colours', the records' and the hit table's versions
 	(rt_scene_colours) */
@@ -766,8 +771,8 @@ static struct
 	VkDescriptorPool instances_pool;
 	VkDescriptorSet instances_sets[RT_SCENES];
 	int instances_made, instances_failed;
-	struct rt_buffer transforms;
-	int transforms_whole, instances_kept;
+	struct rt_buffer transforms, gpu_instances;
+	int transforms_whole, instances_kept, gpu_instances_valid;
 	uint32_t moved[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM], moved_count;
 	unsigned char moved_flags[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
 	/* the scene's facts (#1699, lt/scene_records.glsl, ~/dev/rt2-scene-records.md):
@@ -835,9 +840,23 @@ static uint32_t rt_half(float value);
 
 static int rt_memory_type(uint32_t bits, VkMemoryPropertyFlags wanted)
 {
-	/* Prefer cached memory types (avoid VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD = 0x80). */
+	/* Prefer cached memory types (avoid VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD = 0x80).
+	When pure device-local memory is requested (not host-visible), prefer non-host-visible
+	VRAM first so discrete GPUs do not place device-only buffers in BAR/WC memory; UMA
+	devices fall through to the host-visible device-local type. */
 	uint32_t index;
 
+	if ((wanted & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(wanted & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+	{
+		for (index = 0; index < rt.memory.memoryTypeCount; index++)
+		{
+			VkMemoryPropertyFlags flags = rt.memory.memoryTypes[index].propertyFlags;
+
+			if ((bits & (1u << index)) && (flags & wanted) == wanted &&
+				!(flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | 0x00000080u)))
+				return (int)index;
+		}
+	}
 	for (index = 0; index < rt.memory.memoryTypeCount; index++)
 	{
 		VkMemoryPropertyFlags flags = rt.memory.memoryTypes[index].propertyFlags;
@@ -1312,6 +1331,7 @@ static void rt_memory_log(const char *when)
 
 	for (which = 0; which < RT_SCENES; which++)
 		scenes += rt.scenes[which].storage.size + rt.scenes[which].instances.size;
+	scenes += rt.gpu_instances.size;
 	for (index = 0; index < rt.chunk_count; index++)
 		chunks += rt.chunks[index].size;
 	host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's memory %s: bottom levels at most %.2f MB (%.2f MB now, "
@@ -1332,6 +1352,7 @@ static void rt_meshes_release(void)
 	/* (the next scene a new tree: its meshes are new) */
 	rt.refit_scene = 0;
 	rt.refit_streak = 0;
+	rt.gpu_instances_valid = 0;
 
 	for (id = 0; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
 	{
@@ -10080,6 +10101,7 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 	rt.instances_serial++;
 	rt.instances_kept = 0;
 	rt.transforms_whole = 1;
+	rt.gpu_instances_valid = 0;
 	rt_moved_clear();
 	/* (the skinned objects the list no longer names let go of: the game
 	sends an object's pose again as it is named again) */
@@ -10146,8 +10168,8 @@ static VkBuildAccelerationStructureFlagsKHR rt_scene_flags(void)
 	{
 		const char *env = getenv("HALO_RT_TLAS_FAST_TRACE");
 
-		/* Wave 69: Default TLAS to PREFER_FAST_TRACE across 3M-24M rays/frame (HALO_RT_TLAS_FAST_TRACE=0 opts out). */
-		fast_trace = !(env && !strcmp(env, "0")) ? 1 : 0;
+		/* Default dynamic TLAS to PREFER_FAST_BUILD (HALO_RT_TLAS_FAST_TRACE=1 opts into PREFER_FAST_TRACE). */
+		fast_trace = (env && !strcmp(env, "1")) ? 1 : 0;
 	}
 	return (fast_trace ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR :
 		VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) |
@@ -10162,7 +10184,7 @@ static uint32_t rt_scene_refit_max(void)
 	{
 		const char *env = getenv("HALO_RT_TLAS_REFIT_MAX");
 
-		limit = (env && env[0]) ? atoi(env) : 16;
+		limit = (env && env[0]) ? atoi(env) : 32;
 		if (limit < 0)
 			limit = 0;
 	}
@@ -10234,14 +10256,6 @@ static int rt_scene_room(struct rt_scene *scene, uint32_t count, int again)
 	if (!rt_buffer_make(scene->scratch_offset + scratch_bytes + rt.scratch_alignment,
 		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &scene->storage))
 		return 0;
-	/* (written by the CPU or by the GPU's pass: rt_instances_write) */
-	if (!rt_buffer_make((VkDeviceSize)capacity * sizeof(VkAccelerationStructureInstanceKHR),
-		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-		RT_HOST_NEAR, &scene->instances))
-	{
-		rt_buffer_free(&scene->storage);
-		return 0;
-	}
 	memset(&create, 0, sizeof(create));
 	create.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
 	create.buffer = scene->storage.buffer;
@@ -10250,12 +10264,28 @@ static int rt_scene_room(struct rt_scene *scene, uint32_t count, int again)
 	if (rt.create(rt.device, &create, NULL, &scene->structure) != VK_SUCCESS)
 	{
 		rt_buffer_free(&scene->storage);
-		rt_buffer_free(&scene->instances);
 		scene->structure = VK_NULL_HANDLE;
 		return 0;
 	}
 	scene->capacity = capacity;
 	return 1;
+}
+
+/* a scene's own instance buffer, allocated lazily only for CPU fallback
+(!gpu: RT_HOST_NEAR) or the empty scene (host == 0: pure DEVICE_LOCAL); the
+normal GPU path writes the single persistent device-local rt.gpu_instances */
+static int rt_scene_instances_room(struct rt_scene *scene, uint32_t capacity, int host)
+{
+	VkDeviceSize bytes = (VkDeviceSize)capacity * sizeof(VkAccelerationStructureInstanceKHR);
+
+	if (scene->instances.buffer && scene->instances.size >= bytes && (!host || scene->instances.mapped))
+		return 1;
+	if (scene->instances.buffer)
+		rt_garbage_add(&scene->instances, VK_NULL_HANDLE);
+	memset(&scene->instances, 0, sizeof(scene->instances));
+	return rt_buffer_make(bytes,
+		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		host ? RT_HOST_NEAR : 0, &scene->instances);
 }
 
 /* how many of the instances given are traced glass (XGPU_WORLD_AO_INSTANCE_
@@ -10722,7 +10752,8 @@ static int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelera
 from (not NULL), its structure refit from from's, whose instances were
 the same but for their transforms (and their structures' contents: a
 skinned object's refit), as rt_scene_refits found */
-static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count, const struct rt_scene *from)
+static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count, const struct rt_scene *from,
+	VkDeviceAddress instances_address)
 {
 	VkAccelerationStructureGeometryKHR geometry;
 	VkAccelerationStructureBuildGeometryInfoKHR info;
@@ -10734,7 +10765,7 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 	geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
 	geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
 	geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-	geometry.geometry.instances.data.deviceAddress = scene->instances.address;
+	geometry.geometry.instances.data.deviceAddress = instances_address;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
 	info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
@@ -11003,12 +11034,19 @@ static int rt_instances_pipeline_make(void)
 	if (!rt_buffer_make((VkDeviceSize)XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM * 48u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0,
 		&rt.transforms))
 		goto failed;
+	if (!rt_buffer_make((VkDeviceSize)XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM * sizeof(VkAccelerationStructureInstanceKHR),
+		VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0,
+		&rt.gpu_instances))
+		goto failed;
 	rt.instances_made = 1;
 	rt.transforms_whole = 1;
+	rt.gpu_instances_valid = 0;
 	return 1;
 failed:
 	rt.instances_failed = 1;
 	host_logf(HOST_LOG_WARN, "vulkan: the ray-traced scene's instances cannot be written on the GPU: written on the CPU");
+	rt_buffer_free(&rt.transforms);
+	rt_buffer_free(&rt.gpu_instances);
 	for (mode = 0; mode < 2; mode++)
 	{
 		if (rt.instances_pipelines[mode])
@@ -11077,19 +11115,28 @@ into the kept transforms, then each built instance from its record and its
 given instance's transform. The scene's upload (no work not yet done reads
 it: its scene's) holds the pass's words, the records (written again only
 where it holds others) and the moves. 0: none written (no room) */
-static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count)
+static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count, int moved_only)
 {
-	uint32_t which = (uint32_t)(scene - rt.scenes), moves = rt.transforms_whole ? rt.given_count : rt.moved_count;
+	uint32_t which = (uint32_t)(scene - rt.scenes);
+	int patch_only = moved_only && !rt.transforms_whole && rt.gpu_instances_valid;
+	uint32_t moves = rt.transforms_whole ? rt.given_count : rt.moved_count;
 	uint32_t moves_at = 4u + scene->capacity * RT_RECORD_WORDS, index, *words;
-	VkDeviceSize bytes = ((VkDeviceSize)moves_at + (VkDeviceSize)scene->capacity * 13u) * 4u;
+	VkDeviceSize bytes = ((VkDeviceSize)moves_at + (VkDeviceSize)scene->capacity * RT_MOVE_WORDS) * 4u;
 	VkDescriptorBufferInfo buffers[RT_INSTANCES_BUFFERS];
 	VkWriteDescriptorSet write;
 	VkMemoryBarrier barrier;
 
+	/* (steady-state frame with no moved transforms and persistent device-local
+	rt.gpu_instances already populated—or empty build with nothing to write:
+	zero upload, zero compute dispatch, zero compute barriers needed) */
+	if (!moves && (patch_only || !count))
+		return 1;
 	if (scene->upload.size < bytes)
 	{
 		if (scene->upload.buffer)
 			rt_garbage_add(&scene->upload, VK_NULL_HANDLE);
+		memset(&scene->upload, 0, sizeof(scene->upload));
+		scene->instances_bound[0] = VK_NULL_HANDLE;
 		scene->records_version = 0;
 		if (!rt_buffer_make(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &scene->upload))
 			return 0;
@@ -11101,7 +11148,7 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 	/* (word 2 reserved: once the twin's) */
 	words[2] = 0;
 	words[3] = moves_at;
-	if (scene->records_version != rt.records_version)
+	if (!patch_only && scene->records_version != rt.records_version)
 	{
 		memcpy(&words[4], rt.records, (size_t)count * RT_RECORD_WORDS * 4u);
 		scene->records_version = rt.records_version;
@@ -11109,26 +11156,38 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 	for (index = 0; index < moves; index++)
 	{
 		uint32_t given = rt.transforms_whole ? index : rt.moved[index];
+		uint32_t built = RT_NOT_BUILT;
 
-		words[moves_at + index * 13u] = given;
-		memcpy(&words[moves_at + index * 13u + 1u], rt.given[given].transform, 48);
+		if (patch_only && rt.built_of[given] < count)
+			built = rt.built_of[given];
+		words[moves_at + index * RT_MOVE_WORDS] = given;
+		words[moves_at + index * RT_MOVE_WORDS + 1u] = built;
+		memcpy(&words[moves_at + index * RT_MOVE_WORDS + 2u], rt.given[given].transform, 48);
 	}
-	memset(buffers, 0, sizeof(buffers));
-	buffers[0].buffer = scene->upload.buffer;
-	buffers[1].buffer = rt.transforms.buffer;
-	buffers[2].buffer = scene->instances.buffer;
-	for (index = 0; index < RT_INSTANCES_BUFFERS; index++)
-		buffers[index].range = VK_WHOLE_SIZE;
-	memset(&write, 0, sizeof(write));
-	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	write.dstSet = rt.instances_sets[which];
-	write.dstBinding = 0;
-	write.descriptorCount = RT_INSTANCES_BUFFERS;
-	write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	write.pBufferInfo = buffers;
-	rt.update_sets(rt.device, 1, &write, 0, NULL);
-	/* (the kept transforms and these instance buffers no earlier pass or
-	build reads or writes still) */
+	if (scene->instances_bound[0] != scene->upload.buffer ||
+		scene->instances_bound[1] != rt.transforms.buffer ||
+		scene->instances_bound[2] != rt.gpu_instances.buffer)
+	{
+		memset(buffers, 0, sizeof(buffers));
+		buffers[0].buffer = scene->upload.buffer;
+		buffers[1].buffer = rt.transforms.buffer;
+		buffers[2].buffer = rt.gpu_instances.buffer;
+		for (index = 0; index < RT_INSTANCES_BUFFERS; index++)
+			buffers[index].range = VK_WHOLE_SIZE;
+		memset(&write, 0, sizeof(write));
+		write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write.dstSet = rt.instances_sets[which];
+		write.dstBinding = 0;
+		write.descriptorCount = RT_INSTANCES_BUFFERS;
+		write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		write.pBufferInfo = buffers;
+		rt.update_sets(rt.device, 1, &write, 0, NULL);
+		scene->instances_bound[0] = scene->upload.buffer;
+		scene->instances_bound[1] = rt.transforms.buffer;
+		scene->instances_bound[2] = rt.gpu_instances.buffer;
+	}
+	/* (the kept transforms and persistent device-local instance buffer: no
+	earlier compute pass writes or TLAS build reads still in flight) */
 	memset(&barrier, 0, sizeof(barrier));
 	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -11141,13 +11200,16 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 	{
 		rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.instances_pipelines[1]);
 		rt.dispatch(commands, (moves + 63u) / 64u, 1, 1);
-		/* (moved before the instances read them) */
-		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-		rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
-			NULL, 0, NULL);
+		/* (in full mode, moved transforms must be visible before MODE 0 reads them) */
+		if (!patch_only && count)
+		{
+			barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
+				NULL, 0, NULL);
+		}
 	}
-	if (count)
+	if (!patch_only && count)
 	{
 		rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.instances_pipelines[0]);
 		rt.dispatch(commands, (count + 63u) / 64u, 1, 1);
@@ -11167,6 +11229,7 @@ static void rt_instances_lost(void)
 {
 	rt.instances_kept = 0;
 	rt.transforms_whole = 1;
+	rt.gpu_instances_valid = 0;
 	rt_moved_clear();
 }
 
@@ -11177,7 +11240,9 @@ static int rt_empty_scene(void)
 		return 1;
 	if (!rt.empty.structure && !rt_scene_room(&rt.empty, 0, 0))
 		return 0;
-	rt_scene_build(xgpu_vulkan_early_commands(), &rt.empty, 0, NULL);
+	if (!rt_scene_instances_room(&rt.empty, rt.empty.capacity, 0))
+		return 0;
+	rt_scene_build(xgpu_vulkan_early_commands(), &rt.empty, 0, NULL, rt.empty.instances.address);
 	return 1;
 }
 
@@ -11264,6 +11329,7 @@ static int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t cou
 {
 	struct rt_scene *scene = NULL;
 	VkAccelerationStructureInstanceKHR *swap;
+	VkDeviceAddress instances_address;
 	uint64_t done;
 	uint32_t index;
 	int which;
@@ -11301,20 +11367,25 @@ static int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t cou
 	unless it was made again, or another as large) */
 	if (from && (scene == from ? !scene->built : scene->capacity < from->capacity))
 		from = NULL;
-	/* the instances: the GPU's, or written here */
+	/* the instances: the persistent device-local buffer written on the GPU, or
+	a host-visible fallback buffer written here */
 	if (gpu)
 	{
-		if (!rt_instances_write(commands, scene, count))
+		if (!rt_instances_write(commands, scene, count, moved_only))
 			return 0;
+		instances_address = rt.gpu_instances.address;
 	}
 	else
 	{
+		if (!rt_scene_instances_room(scene, scene->capacity, 1))
+			return 0;
 		memcpy(scene->instances.mapped, rt.instances_now, (size_t)count * sizeof(*rt.instances_now));
+		instances_address = scene->instances.address;
 	}
 	rt_scene_colours(scene);
 	if (rt.objects_opaque)
 		rt_scene_records(scene);
-	rt_scene_build(commands, scene, count, from);
+	rt_scene_build(commands, scene, count, from, instances_address);
 	scene->used = serial;
 	/* (a refit's source is read by this submission's build too: not made
 	again before it is done, as a scene the passes read is not. Its last
@@ -11626,6 +11697,7 @@ int xgpu_vulkan_rt_build(void)
 	rt_moved_clear();
 	rt.instances_kept = gpu;
 	rt.transforms_whole = !gpu;
+	rt.gpu_instances_valid = gpu;
 	return 1;
 }
 
@@ -11941,6 +12013,7 @@ void xgpu_vulkan_rt_destroy(void)
 	if (rt.instances_layout)
 		rt.destroy_layout(rt.device, rt.instances_layout, NULL);
 	rt_buffer_free(&rt.transforms);
+	rt_buffer_free(&rt.gpu_instances);
 	if (rt.stand_in)
 		xgpu_vulkan_image_destroy(rt.stand_in);
 	if (rt.cube_stand_in)

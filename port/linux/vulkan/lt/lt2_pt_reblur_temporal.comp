@@ -13,7 +13,8 @@
 //   and parallax-velocity fallback cap.
 // - Dual-EMA antilag (slow + fast luminance EMAs), soft firefly clamping relative to
 //   3x3 anchor neighborhood (zero dark bias), and variance estimation for A-Trous.
-// - Writes PRE-A-Trous persistent history (REBLUR_*_CURR) and Pass-2 inputs (ATROUS_*_OUT).
+// - Writes PRE-A-Trous persistent history (REBLUR_*_CURR), initial variance
+//   (PT_IMG_ATROUS_VAR_OUT), and 8 B/px compact geometry guide (PT_IMG_REBLUR_GUIDE).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
@@ -143,6 +144,16 @@ uint reblur_encode_len_s(float len_s)
     if (len_s <= 1.5)
         return 1u;
     return uint(clamp(ceil(len_s * 0.5), 2.0, 15.0));
+}
+
+// 5-bit owner hash for 8 B/px PT_IMG_REBLUR_GUIDE: 0 = world guaranteed distinct from all models (1..31).
+uint reblur_owner_tag5(uint owner)
+{
+    if (owner == 0u)
+        return 0u;
+    uint h = (owner ^ (owner >> 7u) ^ (owner >> 14u)) * 2654435761u;
+    uint m = h >> 27u;
+    return 1u + ((m == 31u) ? 0u : m);
 }
 
 float reblur_extract_spec_res_thit(ivec2 hp, ivec2 anchor_px, uvec4 anchor_surf)
@@ -484,7 +495,7 @@ void main()
     float depth = uintBitsToFloat(surf.z);
     bool present = valid && surf.z != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
 
-    // Pure-sky workgroup fast-skip: zero history + zero A-Trous input, skip LDS/barrier/history.
+    // Pure-sky workgroup fast-skip: zero history + zero guide/variance, skip LDS/barrier/history.
     if (!wg_any0(present))
     {
         if (!valid)
@@ -492,7 +503,8 @@ void main()
         imageStore(lt2_uint_out[PT_IMG_REBLUR_LEN_CURR], p, uvec4(0u));
         imageStore(lt2_float_out[PT_IMG_REBLUR_DIFF_CURR], p, vec4(0.0));
         imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR], p, vec4(0.0));
-        imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
+        imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(0.0));
+        imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE], p, uvec4(0u));
         return;
     }
 
@@ -969,7 +981,8 @@ void main()
         imageStore(lt2_uint_out[PT_IMG_REBLUR_LEN_CURR], p, uvec4(0u));
         imageStore(lt2_float_out[PT_IMG_REBLUR_DIFF_CURR], p, vec4(0.0));
         imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR], p, vec4(0.0));
-        imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
+        imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(0.0));
+        imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE], p, uvec4(0u));
         return;
     }
 
@@ -1854,12 +1867,19 @@ void main()
     uint len_pk_out = reblur_encode_len_d(len_d_next) |
         ((px_has_spec ? reblur_encode_len_s(len_s_next) : 0u) << 4u);
 
+    uint oct_pk16 = packSnorm4x8(vec4(unpackSnorm2x16(surf.x), 0.0, 0.0)) & 0xFFFFu;
+    uint rough4 = min((((surf.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u);
+    uint guide_key = oct_pk16 |
+        (mat_tag << 16u) |
+        (reblur_owner_tag5(surf.w) << 22u) |
+        (rough4 << 27u) |
+        (px_has_spec ? 0x80000000u : 0u);
+
     imageStore(lt2_float_out[PT_IMG_REBLUR_DIFF_CURR], p, vec4(d_store, 0.0));
     imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR],  p, vec4(fast_Y_d, var_d_out, fast_Y_s, t_hit_eff));
     imageStore(lt2_uint_out[PT_IMG_REBLUR_LEN_CURR],   p, uvec4(len_pk_out, 0u, 0u, 0u));
-    imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT],  p, vec4(d_store, var_d_out));
-    if (px_has_spec)
-        imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(s_store, 0.0));
+    imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT],   p, vec4(var_d_out, var_s_out, 0.0, 0.0));
+    imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE],      p, uvec4(surf.z, guide_key, 0u, 0u));
     if (px_has_spec || !world)
-        imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT],  p, vec4(s_store, var_s_out));
+        imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(s_store, 0.0));
 }

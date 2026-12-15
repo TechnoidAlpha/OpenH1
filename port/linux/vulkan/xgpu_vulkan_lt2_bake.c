@@ -3913,32 +3913,87 @@ static uint32_t lt2_bvh_oct_encode(const float a[3])
 	return lt2_bvh_pack_snorm2x16(x, y);
 }
 
+static uint16_t lt2_bvh_f32_to_f16_ceil(float x)
+{
+	uint32_t bits, mant;
+	int exp;
+
+	if (!(x > 0.0f))
+		return 0u;
+	if (x >= 65504.0f)
+		return 0x7BFFu;
+	memcpy(&bits, &x, sizeof(bits));
+	exp = (int)((bits >> 23u) & 0xFFu) - 127;
+	mant = bits & 0x7FFFFFu;
+	if (exp >= -14)
+	{
+		uint32_t h_exp = (uint32_t)(exp + 15);
+		uint32_t h_mant = mant >> 13u;
+
+		if ((mant & 0x1FFFu) != 0u)
+		{
+			h_mant++;
+			if (h_mant >= 0x400u)
+			{
+				h_mant = 0u;
+				h_exp++;
+			}
+		}
+		if (h_exp >= 31u)
+			return 0x7BFFu;
+		return (uint16_t)((h_exp << 10u) | h_mant);
+	}
+	if (exp < -24)
+		return 0x0001u;
+	{
+		uint32_t rshift = (uint32_t)(-1 - exp);
+		uint32_t full_mant = 0x800000u | mant;
+		uint32_t h_mant = full_mant >> rshift;
+		uint32_t rem_mask = (1u << rshift) - 1u;
+
+		if ((full_mant & rem_mask) != 0u)
+			h_mant++;
+		return (uint16_t)h_mant;
+	}
+}
+
 static uint32_t lt2_bvh_build_recursive(const struct lt2_bvh_leaf *leaves, uint32_t *order,
-	uint32_t start, uint32_t end, uint32_t *out_words, uint32_t *node_cursor)
+	uint32_t start, uint32_t end, uint32_t *out_words, uint32_t *out_extents, uint32_t *node_cursor)
 {
 	struct lt2_bvh_bounds whole;
 	uint32_t node_idx = (*node_cursor)++;
 	uint32_t base = LT2_LAMP_BVH_HEADER + node_idx * LT2_LAMP_BVH_NODE_WORDS;
 	uint32_t n = end - start, i;
 	float cx, cy, cz, ex, ey, ez, radius;
+	int is_omni;
 
 	lt2_bvh_bounds_empty(&whole);
 	for (i = start; i < end; i++)
 		lt2_bvh_bounds_add(&whole, &leaves[order[i]]);
 
-	/* Compact 32-byte (8-word) L1-friendly node layout:
-	   w0..w3: bounding sphere (center.xyz, radius) — zero per-step AABB center/length sqrt on GPU
+	/* Compact 32-byte (8-word) L1-friendly node layout (kept ABI-compatible with lt2_reflect.glsl):
+	   w0..w3: bounding sphere (center.xyz, radius)
 	   w4:     total flux
 	   w5:     octahedral-encoded emission cone axis (snorm2x16)
 	   w6:     packed (sin(theta_o), cos(theta_e)) (snorm2x16)
-	   w7:     bit 31 = is_leaf, bit 30 = omni; leaf: lamp index [0..29]; internal: left [0..14] | right [15..29] */
+	   w7:     bit 31 = is_leaf, bit 30 = omni; leaf: lamp index [0..29]; internal: left [0..14] | right [15..29]
+	   Tight AABB half-extents (conservative fp16 round-up) are stored in a parallel 2-word/node table at header[7]. */
 	cx = 0.5f * (whole.bmin[0] + whole.bmax[0]);
 	cy = 0.5f * (whole.bmin[1] + whole.bmax[1]);
 	cz = 0.5f * (whole.bmin[2] + whole.bmax[2]);
-	ex = 0.5f * (whole.bmax[0] - whole.bmin[0]);
-	ey = 0.5f * (whole.bmax[1] - whole.bmin[1]);
-	ez = 0.5f * (whole.bmax[2] - whole.bmin[2]);
+	ex = fmaxf(whole.bmax[0] - cx, cx - whole.bmin[0]);
+	ey = fmaxf(whole.bmax[1] - cy, cy - whole.bmin[1]);
+	ez = fmaxf(whole.bmax[2] - cz, cz - whole.bmin[2]);
+	if (!(ex > 0.0f))
+		ex = 0.0f;
+	if (!(ey > 0.0f))
+		ey = 0.0f;
+	if (!(ez > 0.0f))
+		ez = 0.0f;
 	radius = sqrtf(ex * ex + ey * ey + ez * ez);
+	is_omni = whole.cone.omni ||
+		whole.cone.theta_o >= 0.5f * LT2_LAMP_BVH_PI - 1.0e-4f ||
+		whole.cone.theta_o + whole.cone.theta_e >= LT2_LAMP_BVH_PI - 1.0e-4f;
 	lt2_bvh_put_f(out_words, base + 0u, cx);
 	lt2_bvh_put_f(out_words, base + 1u, cy);
 	lt2_bvh_put_f(out_words, base + 2u, cz);
@@ -3946,12 +4001,21 @@ static uint32_t lt2_bvh_build_recursive(const struct lt2_bvh_leaf *leaves, uint3
 	lt2_bvh_put_f(out_words, base + 4u, whole.flux);
 	out_words[base + 5u] = lt2_bvh_oct_encode(whole.cone.axis);
 	out_words[base + 6u] = lt2_bvh_pack_snorm2x16(
-		whole.cone.omni ? 1.0f : sinf(whole.cone.theta_o),
-		whole.cone.omni ? -1.0f : cosf(whole.cone.theta_e));
+		is_omni ? 1.0f : sinf(whole.cone.theta_o),
+		is_omni ? -1.0f : cosf(whole.cone.theta_e));
+	if (out_extents)
+	{
+		uint32_t hx = (uint32_t)lt2_bvh_f32_to_f16_ceil(ex);
+		uint32_t hy = (uint32_t)lt2_bvh_f32_to_f16_ceil(ey);
+		uint32_t hz = (uint32_t)lt2_bvh_f32_to_f16_ceil(ez);
+
+		out_extents[node_idx * 2u + 0u] = hx | (hy << 16u);
+		out_extents[node_idx * 2u + 1u] = hz;
+	}
 
 	if (n == 1u)
 	{
-		out_words[base + 7u] = 0x80000000u | (whole.cone.omni ? 0x40000000u : 0u) |
+		out_words[base + 7u] = 0x80000000u | (is_omni ? 0x40000000u : 0u) |
 			(leaves[order[start]].lamp & 0x3FFFFFFFu);
 		return node_idx;
 	}
@@ -4056,10 +4120,10 @@ static uint32_t lt2_bvh_build_recursive(const struct lt2_bvh_leaf *leaves, uint3
 				mid = lo;
 		}
 		{
-			uint32_t left = lt2_bvh_build_recursive(leaves, order, start, mid, out_words, node_cursor);
-			uint32_t right = lt2_bvh_build_recursive(leaves, order, mid, end, out_words, node_cursor);
+			uint32_t left = lt2_bvh_build_recursive(leaves, order, start, mid, out_words, out_extents, node_cursor);
+			uint32_t right = lt2_bvh_build_recursive(leaves, order, mid, end, out_words, out_extents, node_cursor);
 
-			out_words[base + 7u] = (whole.cone.omni ? 0x40000000u : 0u) |
+			out_words[base + 7u] = (is_omni ? 0x40000000u : 0u) |
 				(left & 0x7FFFu) | ((right & 0x7FFFu) << 15u);
 		}
 	}
@@ -4150,9 +4214,10 @@ static void lt2_bake_lamp_bvh_build(void)
 	uint32_t max_nodes = count > 0u ? (2u * count - 1u) : 0u;
 	uint32_t lamp_sub_words = (count + 3u) / 4u;
 	uint32_t need_words = LT2_LAMP_BVH_HEADER + max_nodes * LT2_LAMP_BVH_NODE_WORDS +
-		max_nodes * 2u + lamp_sub_words + max_nodes * PT_PVS_MASK_WORDS;
+		max_nodes * 2u + lamp_sub_words + max_nodes * 2u + max_nodes * PT_PVS_MASK_WORDS;
 	struct lt2_bvh_leaf *leaves = NULL;
 	uint32_t *order = NULL;
+	uint32_t *node_extents = NULL;
 	uint32_t (*lamp_cmasks)[PT_PVS_MASK_WORDS] = NULL;
 	int pvs_ready = pt_cluster_pvs_ready();
 	uint32_t active = 0u, k, node_cursor = 0u, pvs_matched = 0u;
@@ -4188,8 +4253,10 @@ static void lt2_bake_lamp_bvh_build(void)
 		return;
 	leaves = malloc((size_t)count * sizeof(*leaves));
 	order = malloc((size_t)count * sizeof(*order));
+	node_extents = malloc((size_t)max_nodes * 2u * sizeof(uint32_t));
 	if (!leaves || !order)
 	{
+		free(node_extents);
 		free(leaves);
 		free(order);
 		return;
@@ -4349,23 +4416,17 @@ static void lt2_bake_lamp_bvh_build(void)
 		{
 			int cid = pt_cluster_at_lamp(probe_pos, leaf.cone.omni ? NULL : leaf.cone.axis);
 
-			if (cid >= 0)
+			if (cid >= 0 && (uint32_t)cid < PT_PVS_MAX_CLUSTERS)
 			{
-				uint32_t bit = (uint32_t)cid & 127u;
+				uint32_t bit = (uint32_t)cid;
 
-				lamp_cmasks[k][0] = 0u;
-				lamp_cmasks[k][1] = 0u;
-				lamp_cmasks[k][2] = 0u;
-				lamp_cmasks[k][3] = 0u;
+				memset(lamp_cmasks[k], 0, sizeof(lamp_cmasks[k]));
 				lamp_cmasks[k][bit >> 5u] = 1u << (bit & 31u);
 				pvs_matched++;
 			}
 			else
 			{
-				lamp_cmasks[k][0] = 0xFFFFFFFFu;
-				lamp_cmasks[k][1] = 0xFFFFFFFFu;
-				lamp_cmasks[k][2] = 0xFFFFFFFFu;
-				lamp_cmasks[k][3] = 0xFFFFFFFFu;
+				memset(lamp_cmasks[k], 0xFF, sizeof(lamp_cmasks[k]));
 			}
 		}
 		order[active] = active;
@@ -4374,7 +4435,8 @@ static void lt2_bake_lamp_bvh_build(void)
 	}
 	if (active > 0u)
 	{
-		uint32_t root = lt2_bvh_build_recursive(leaves, order, 0u, active, bake.lamp_bvh_words, &node_cursor);
+		uint32_t root = lt2_bvh_build_recursive(leaves, order, 0u, active, bake.lamp_bvh_words,
+			node_extents, &node_cursor);
 		uint32_t node_masks_at = LT2_LAMP_BVH_HEADER + node_cursor * LT2_LAMP_BVH_NODE_WORDS;
 		uint32_t lamp_sub_at = node_masks_at + node_cursor * 2u;
 		uint8_t *lamp_sids = calloc(count, sizeof(uint8_t));
@@ -4384,6 +4446,8 @@ static void lt2_bake_lamp_bvh_build(void)
 		bake.lamp_bvh_words[4] = 0u;
 		bake.lamp_bvh_words[5] = 0u;
 		bake.lamp_bvh_words[6] = 0u;
+		bake.lamp_bvh_words[7] = 0u;
+		bake.lamp_bvh_words[8] = 0u;
 		bake.lamp_bvh_nodes = node_cursor;
 		if (lamp_sids)
 		{
@@ -4408,19 +4472,35 @@ static void lt2_bake_lamp_bvh_build(void)
 		{
 			bake.lamp_bvh_used = node_masks_at;
 		}
+		if (node_extents)
+		{
+			uint32_t node_extents_at = bake.lamp_bvh_used;
+
+			memcpy(bake.lamp_bvh_words + node_extents_at, node_extents,
+				(size_t)node_cursor * 2u * sizeof(uint32_t));
+			bake.lamp_bvh_words[7] = node_extents_at;
+			bake.lamp_bvh_used = node_extents_at + node_cursor * 2u;
+		}
 		if (lamp_cmasks && pvs_matched > 0u)
 		{
 			uint32_t cluster_masks_at = bake.lamp_bvh_used;
 			uint32_t root_cmask[PT_PVS_MASK_WORDS];
+			uint32_t active_pvs_words = (pt_cluster_pvs_count() + 31u) / 32u;
 
+			if (active_pvs_words == 0u)
+				active_pvs_words = 1u;
+			else if (active_pvs_words > PT_PVS_MASK_WORDS)
+				active_pvs_words = PT_PVS_MASK_WORDS;
 			lt2_bvh_assign_cluster_masks(bake.lamp_bvh_words, root, cluster_masks_at,
 				(const uint32_t (*)[PT_PVS_MASK_WORDS])lamp_cmasks, count, root_cmask);
 			bake.lamp_bvh_words[6] = cluster_masks_at;
+			bake.lamp_bvh_words[8] = active_pvs_words;
 			bake.lamp_bvh_used = cluster_masks_at + node_cursor * PT_PVS_MASK_WORDS;
 			bake.lamp_bvh_pvs_matched = 1;
 		}
 	}
 	free(lamp_cmasks);
+	free(node_extents);
 	free(leaves);
 	free(order);
 }

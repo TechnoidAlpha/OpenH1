@@ -52,10 +52,15 @@ void main()
 
         uint mbase = job_id * 2u;
         uint m0 = lt2_buffers[WF_BUF_MODEL_META].words[mbase + 0u];
-        uint ray_base = m0 & 0x00FFFFFFu;
-        float roughness = float((m0 >> 24u) & 0x7Fu) * (1.0 / 127.0);
-        bool di_is_sun = (m0 & 0x80000000u) != 0u;
-        vec3 face = lt2_unfold(unpackSnorm2x16(lt2_buffers[WF_BUF_MODEL_META].words[mbase + 1u]));
+        uint m1 = lt2_buffers[WF_BUF_MODEL_META].words[mbase + 1u];
+        // n_vis == 0 sentinel: inline single-sun matte outdoor job (pre-lifted origin in
+        // WF_BUF_RESULTS, oct sun dir in m0, diffuse rgb9e5 in m1; zero WF_BUF_HITS traffic).
+        bool inline_sun = (n_vis == 0u);
+        uint loop_n = inline_sun ? 1u : n_vis;
+        uint ray_base = inline_sun ? 0u : (m0 & 0x00FFFFFFu);
+        float roughness = inline_sun ? 1.0 : (float((m0 >> 24u) & 0x7Fu) * (1.0 / 127.0));
+        bool di_is_sun = !inline_sun && ((m0 & 0x80000000u) != 0u);
+        vec3 face = inline_sun ? vec3(0.0) : lt2_unfold(unpackSnorm2x16(m1));
 
         wf_ray_mask = wf_path_mask_fp(first_person);
 
@@ -72,25 +77,46 @@ void main()
 #ifdef LT_RQ_PROCEED_FIRST
         [[dont_unroll]]
 #endif
-        for (uint i = 0u; i < n_vis; ++i)
+        for (uint i = 0u; i < loop_n; ++i)
         {
-            uint hb = (ray_base + i) * 6u;
-            uint dir_pk = lt2_buffers[WF_BUF_HITS].words[hb + 0u];
-            float tmax = uintBitsToFloat(lt2_buffers[WF_BUF_HITS].words[hb + 1u]);
-            vec3 ld = wf_unpack_rgb9e5(lt2_buffers[WF_BUF_HITS].words[hb + 2u]);
-            vec3 ls = wf_unpack_rgb9e5(lt2_buffers[WF_BUF_HITS].words[hb + 3u]);
-            uint w4 = lt2_buffers[WF_BUF_HITS].words[hb + 4u];
-            uint w5 = lt2_buffers[WF_BUF_HITS].words[hb + 5u];
+            uint dir_pk;
+            float tmax;
+            vec3 ld;
+            vec3 ls;
+            uint w4 = 0u;
+            uint w5 = 1u;
+            bool is_di;
+            uint kind;
 
-            bool is_di = has_di_ray && (i == 0u);
-            uint kind = is_di ? 0u : (w5 & 3u);
-
-            // Base carry slot (already-verified own_verified_clear DI radiance): zero ray trace.
-            if (!is_di && kind == 0u)
+            if (inline_sun)
             {
-                diffuse += ld;
-                specular += ls;
-                continue;
+                dir_pk = m0;
+                tmax = lt2_sun_reach(lt2_sun(0));
+                ld = wf_unpack_rgb9e5(m1);
+                ls = vec3(0.0);
+                is_di = false;
+                kind = 1u;
+            }
+            else
+            {
+                uint hb = (ray_base + i) * 6u;
+                dir_pk = lt2_buffers[WF_BUF_HITS].words[hb + 0u];
+                tmax = uintBitsToFloat(lt2_buffers[WF_BUF_HITS].words[hb + 1u]);
+                ld = wf_unpack_rgb9e5(lt2_buffers[WF_BUF_HITS].words[hb + 2u]);
+                ls = wf_unpack_rgb9e5(lt2_buffers[WF_BUF_HITS].words[hb + 3u]);
+                w4 = lt2_buffers[WF_BUF_HITS].words[hb + 4u];
+                w5 = lt2_buffers[WF_BUF_HITS].words[hb + 5u];
+
+                is_di = has_di_ray && (i == 0u);
+                kind = is_di ? 0u : (w5 & 3u);
+
+                // Base carry slot (already-verified own_verified_clear DI radiance): zero ray trace.
+                if (!is_di && kind == 0u)
+                {
+                    diffuse += ld;
+                    specular += ls;
+                    continue;
+                }
             }
 
             vec3 through = vec3(0.0);
@@ -98,7 +124,7 @@ void main()
             {
                 vec3 rdir = lt2_unfold(unpackSnorm2x16(dir_pk));
                 vec3 rorig = origin;
-                if ((is_di && di_is_sun) || (!is_di && kind == 1u))
+                if (!inline_sun && ((is_di && di_is_sun) || (!is_di && kind == 1u)))
                     rorig += face * uintBitsToFloat(w4);
 
 #ifdef LT_RQ_PROCEED_FIRST
@@ -211,60 +237,79 @@ void main()
             }
         }
 
-        if (had_chg && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        if (inline_sun)
         {
-            float d_lum = wf_luminance(chg_d);
-            if (d_lum > 16.0)
-                chg_d *= 16.0 / d_lum;
-            float s_lum = wf_luminance(chg_s);
-            if (s_lum > 4.0)
-                chg_s *= 4.0 / s_lum;
-        }
-        chg_d += fl_d;
-        chg_s += fl_s;
-        diffuse += chg_d;
-        specular += chg_s;
-
-        if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
-        if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
-        diffuse = max(diffuse, vec3(0.0));
-        specular = max(specular, vec3(0.0));
-
-        // Gentle C1-smooth Reinhard luminance knee above 16.0 on final primary radiance
-        // output — never clamping WF_IMG_DI_RES_CURR.
-        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
-        {
-            float d_lum = wf_luminance(diffuse);
-            if (d_lum > 16.0)
+            if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
+            diffuse = max(diffuse, vec3(0.0));
+            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
             {
-                float d_ex = d_lum - 16.0;
-                diffuse *= (16.0 + d_ex / (1.0 + d_ex * (1.0 / 16.0))) / d_lum;
+                float d_lum = wf_luminance(diffuse);
+                if (d_lum > 16.0)
+                {
+                    float d_ex = d_lum - 16.0;
+                    diffuse *= (16.0 + d_ex / (1.0 + d_ex * (1.0 / 16.0))) / d_lum;
+                }
             }
-            float s_knee = mix(12.0, 4.0, smoothstep(0.10, 0.35, roughness));
-            float s_lum = wf_luminance(specular);
-            if (s_lum > s_knee)
-            {
-                float s_ex = s_lum - s_knee;
-                specular *= (s_knee + s_ex / (1.0 + s_ex / s_knee)) / s_lum;
-            }
-        }
-
-        if (prim_rad)
-        {
             imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px,
-                uvec4(wf_pack_rgb9e5(diffuse), wf_pack_rgb9e5(specular), 0u, 0u));
+                uvec4(wf_pack_rgb9e5(diffuse), 0u, 0u, 0u));
         }
         else
         {
-            bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-            bool rr = (own.seed.w & WF_FLAG_RR) != 0u;
-            bool weapon_history = !rr && first_person && playable;
-            vec2 weapon_light = vec2(wf_luminance(chg_d), wf_luminance(chg_s));
-            float d_alpha = weapon_history ? pt_change_pack(weapon_light) : 0.0;
-            float s_alpha = playable ? roughness : 1.0;
-            ivec2 offset = ivec2(pass.size.x, 0);
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], di_px, vec4(diffuse, d_alpha));
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], di_px + offset, vec4(specular, s_alpha));
+            if (had_chg && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+            {
+                float d_lum = wf_luminance(chg_d);
+                if (d_lum > 16.0)
+                    chg_d *= 16.0 / d_lum;
+                float s_lum = wf_luminance(chg_s);
+                if (s_lum > 4.0)
+                    chg_s *= 4.0 / s_lum;
+            }
+            chg_d += fl_d;
+            chg_s += fl_s;
+            diffuse += chg_d;
+            specular += chg_s;
+
+            if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
+            if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
+            diffuse = max(diffuse, vec3(0.0));
+            specular = max(specular, vec3(0.0));
+
+            // Gentle C1-smooth Reinhard luminance knee above 16.0 on final primary radiance
+            // output — never clamping WF_IMG_DI_RES_CURR.
+            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+            {
+                float d_lum = wf_luminance(diffuse);
+                if (d_lum > 16.0)
+                {
+                    float d_ex = d_lum - 16.0;
+                    diffuse *= (16.0 + d_ex / (1.0 + d_ex * (1.0 / 16.0))) / d_lum;
+                }
+                float s_knee = mix(12.0, 4.0, smoothstep(0.10, 0.35, roughness));
+                float s_lum = wf_luminance(specular);
+                if (s_lum > s_knee)
+                {
+                    float s_ex = s_lum - s_knee;
+                    specular *= (s_knee + s_ex / (1.0 + s_ex / s_knee)) / s_lum;
+                }
+            }
+
+            if (prim_rad)
+            {
+                imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px,
+                    uvec4(wf_pack_rgb9e5(diffuse), wf_pack_rgb9e5(specular), 0u, 0u));
+            }
+            else
+            {
+                bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+                bool rr = (own.seed.w & WF_FLAG_RR) != 0u;
+                bool weapon_history = !rr && first_person && playable;
+                vec2 weapon_light = vec2(wf_luminance(chg_d), wf_luminance(chg_s));
+                float d_alpha = weapon_history ? pt_change_pack(weapon_light) : 0.0;
+                float s_alpha = playable ? roughness : 1.0;
+                ivec2 offset = ivec2(pass.size.x, 0);
+                imageStore(lt2_float_out[LT2_IMAGE_FINAL], di_px, vec4(diffuse, d_alpha));
+                imageStore(lt2_float_out[LT2_IMAGE_FINAL], di_px + offset, vec4(specular, s_alpha));
+            }
         }
     }
 

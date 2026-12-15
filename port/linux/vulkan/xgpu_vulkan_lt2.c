@@ -4306,7 +4306,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int di_raygen_wc = 5, trace_wc = 4;
 	int fuse_compose_ready = 0, use_fused_resolve = 0, use_fused_di = 0, use_fused_decoupled_di = 0,
 		half_res_buf = 0, use_half_resolve = 0;
-	int use_checker_di = 0, use_quad_di = 0, sun_probe_this_frame = 0;
+	int use_checker_di = 0, use_quad_di = 0, pt_native_gbuf = 0, sun_probe_this_frame = 0;
 
 	if (rr_guides_done)
 		*rr_guides_done = 0;
@@ -4336,31 +4336,66 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		pt.wf_stripe_explicit ? pt.wf_stripe_rows : 0u, lt2.max_storage_buffer_range, lt2.local_vram);
 	if (!stripe_h)
 		return 0;
-	/* Wave 67: In 2x2 rotating-quad mode (quad_di), wf_pmap_index() compacts PIXEL_MAP to
-	 * (half_w * half_h) and bounce/di_vis/half_vis queues emit at most (half_w * half_h * max(2, spp))
-	 * entries. Sizing transient wavefront SSBOs to the quarter-res anchor grid shrinks 4K VRAM
-	 * from 1.1 GiB -> 277 MiB (1440p: 492 -> 123 MiB) and cuts SoA plane stride 4x for L2/MALL & TLB. */
 	{
-		int will_quad_di = half_res_buf && pt.fused_resolve_on && stripe_h >= rect_h &&
-			(use_restir_gi || use_restir_spec) && pt.checker_di_on && pt.di_checker && pt.di_quad &&
-			!(pt.fused_di_on && pt.unified_di_on && !pt.probe_xy) &&
-			(frame->inputs == pt.di_surf[curr_idx] && xgpu_vulkan_lt_guides_image() == pt.wf_mat &&
-				pt.di_surf[curr_idx] != NULL);
+		static int env_fused = -1;
+		static unsigned env_seen;
+		const char *hl = getenv("HALO_LT2_HIGHLIGHT_VIEW");
+		int hl_view = hl ? atoi(hl) : 0;
 
-		if (will_quad_di)
+		if (xgpu_vulkan_lt2_settings_fresh(&env_seen))
 		{
-			uint32_t qw = (rect_w + 1u) / 2u;
-			uint32_t qh = (rect_h + 1u) / 2u;
-			uint32_t qspp = spp < 2u ? 2u : spp;
+			const char *v = getenv("HALO_PT_FUSED_COMPOSE");
 
-			stripe_pixels = qw * qh;
-			max_rays = stripe_pixels * qspp;
+			env_fused = (!v || !*v || strcmp(v, "0") != 0) ? 1 : 0;
 		}
-		else
+		if (env_fused && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
+			frame->scale == 1 && !hl_view && !xgpu_vulkan_lt_has_fog_screen())
 		{
-			stripe_pixels = rect_w * stripe_h;
-			max_rays = stripe_pixels * spp;
+			const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(pt.compose_into);
+
+			if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
+				fuse_compose_ready = 1;
 		}
+	}
+	use_fused_resolve = pt.fused_resolve_on && pt.unified_di_on && stripe_h >= rect_h &&
+		(!rr || (fuse_rr_guides && fuse_compose_ready));
+	use_half_resolve = half_res_buf && use_fused_resolve && (use_restir_gi || use_restir_spec);
+	use_fused_di = pt.fused_di_on && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy;
+	pt_native_gbuf = (frame->inputs == pt.di_surf[curr_idx] &&
+		xgpu_vulkan_lt_guides_image() == pt.wf_mat && pt.di_surf[curr_idx] != NULL);
+	use_checker_di = (use_half_resolve || (rr && use_fused_resolve && !use_restir_gi && !use_restir_spec)) &&
+		pt.checker_di_on && !use_fused_di && pt.di_checker && (!rr || pt_native_gbuf);
+	use_quad_di = use_half_resolve && use_checker_di && pt_native_gbuf && pt.di_quad;
+	/* Wave 67 / Beta 2: Size transient wavefront SSBOs tightly to the active DI/raygen grid.
+	 * - 2x2 rotating-quad mode (quad_di): wf_pmap_index() compacts PIXEL_MAP to (half_w * half_h)
+	 *   and bounce/di_vis/half_vis queues need at most (half_w * half_h * max(2, spp)) entries
+	 *   (4K: 1.11 GiB -> 277 MiB, SoA plane stride 4x smaller).
+	 * - 2x1 checkerboard mode (checker_di, non-quad): wf_pmap_index() stays full-res (rect_w * stripe_h),
+	 *   but only di_w * stripe_h = ((rect_w + 1) / 2) * stripe_h active threads run Stage 1B/2A,
+	 *   so bounce rays <= di_pixels * spp, di_vis jobs = max_rays >> 1 >= di_pixels, and di_vis rays
+	 *   <= di_pixels * max(2, spp). Shrinking max_rays 2x cuts 4K scratch from 1.11 GiB -> 570 MiB
+	 *   (with ray_sort: 1.17 GiB -> 601 MiB) and halves SoA plane stride (66.4 MB -> 33.2 MB) for L2/TLB. */
+	if (use_quad_di)
+	{
+		uint32_t qw = (rect_w + 1u) / 2u;
+		uint32_t qh = (rect_h + 1u) / 2u;
+		uint32_t qspp = spp < 2u ? 2u : spp;
+
+		stripe_pixels = qw * qh;
+		max_rays = stripe_pixels * qspp;
+	}
+	else if (use_checker_di)
+	{
+		uint32_t cw = (rect_w + 1u) / 2u;
+		uint32_t cspp = spp < 2u ? 2u : spp;
+
+		stripe_pixels = rect_w * stripe_h;
+		max_rays = cw * stripe_h * cspp;
+	}
+	else
+	{
+		stripe_pixels = rect_w * stripe_h;
+		max_rays = stripe_pixels * spp;
 	}
 	if (!pt.wf_counts)
 	{
@@ -4372,7 +4407,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			return 0;
 	}
 	if (pt.wf_stripe_pixels < stripe_pixels || pt.wf_stripe_rays < max_rays ||
-		pt.wf_stripe_rays > max_rays * 2u)
+		pt.wf_stripe_rays >= max_rays * 2u)
 	{
 		struct xgpu_vulkan_buffer *pm = xgpu_vulkan_lt2_buffer((uint64_t)stripe_pixels * 4u);
 		struct xgpu_vulkan_buffer *ry = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_RAY_BYTES);
@@ -4405,7 +4440,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int use_ser = lt2_ser_ensure();
 	if (!use_ser && pt.ray_sort_on)
 	{
-		if (!pt.wf_ray_order || pt.wf_ray_order_rays < max_rays)
+		if (!pt.wf_ray_order || pt.wf_ray_order_rays < max_rays ||
+			pt.wf_ray_order_rays >= max_rays * 2u)
 		{
 			struct xgpu_vulkan_buffer *ro = xgpu_vulkan_lt2_buffer(max_rays * 4u);
 
@@ -4500,27 +4536,6 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	xgpu_vulkan_lt2_set_buffer(frame, slot_model_meta, pt.wf_model_meta);
 	xgpu_vulkan_lt2_set_buffer(frame, slot_results, pt.wf_results);
 
-	{
-		static int env_fused = -1;
-		static unsigned env_seen;
-		const char *hl = getenv("HALO_LT2_HIGHLIGHT_VIEW");
-		int hl_view = hl ? atoi(hl) : 0;
-
-		if (xgpu_vulkan_lt2_settings_fresh(&env_seen))
-		{
-			const char *v = getenv("HALO_PT_FUSED_COMPOSE");
-
-			env_fused = (!v || !*v || strcmp(v, "0") != 0) ? 1 : 0;
-		}
-		if (env_fused && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
-			frame->scale == 1 && !hl_view && !xgpu_vulkan_lt_has_fog_screen())
-		{
-			const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(pt.compose_into);
-
-			if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
-				fuse_compose_ready = 1;
-		}
-	}
 	pt_sun_vis_poll(frame, frame_history, stripe_h, rect_h, &sun_probe_this_frame);
 	int has_sun_early = 0;
 	{
@@ -4538,25 +4553,14 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			 * to fit its 128 KB L1 I-cache with 0 local-memory spill. */
 			env_fused_dec = (!v || !*v) ? (xgpu_vulkan_prefer_wave32() ? 1 : 0) : (strcmp(v, "0") != 0 ? 1 : 0);
 		}
-		use_fused_resolve = pt.fused_resolve_on && pt.unified_di_on && stripe_h >= rect_h &&
-			(!rr || (fuse_rr_guides && fuse_compose_ready));
-		use_half_resolve = half_res_buf && use_fused_resolve && (use_restir_gi || use_restir_spec);
-		use_fused_di = pt.fused_di_on && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy;
 		use_fused_decoupled_di = env_fused_dec && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy &&
 			!use_fused_di && use_lamp_bvh && (base->read[1] & 32) == 0;
-		use_checker_di = (use_half_resolve || (rr && use_fused_resolve && !use_restir_gi && !use_restir_spec)) &&
-			pt.checker_di_on && !use_fused_di && pt.di_checker;
 	}
 
 	memset(&wf, 0, sizeof(wf));
 	memcpy(wf.seed, base->seed, sizeof(wf.seed));
 	memcpy(wf.full_corners, base->full_corners, sizeof(wf.full_corners));
 	memcpy(wf.read, base->read, sizeof(wf.read));
-	int pt_native_gbuf = (frame->inputs == pt.di_surf[curr_idx] &&
-		xgpu_vulkan_lt_guides_image() == pt.wf_mat && pt.di_surf[curr_idx] != NULL);
-	if (rr && !pt_native_gbuf)
-		use_checker_di = 0;
-	use_quad_di = use_half_resolve && use_checker_di && pt_native_gbuf && pt.di_quad;
 	wf.seed[3] |= (rr ? 4u : 0u) | (di_history ? 8u : 0u) | (use_secondary ? 16u : 0u) |
 		(use_sharc ? 32u : 0u) | (fuse_rr_guides ? 64u : 0u) | (use_lamp_grid ? 128u : 0u) |
 		(use_restir_gi ? 256u : 0u) | (gi_history ? 512u : 0u) |

@@ -23,7 +23,7 @@ struct pt_cluster_pvs_state
 	uint32_t cluster_count;
 	uint32_t flags;
 	int pvs_ready;
-	uint32_t pvs_folded[PT_PVS_MAX_CLUSTERS][PT_PVS_MASK_WORDS];
+	uint32_t pvs_rows[PT_PVS_MAX_CLUSTERS][PT_PVS_MASK_WORDS];
 
 	uint32_t (*tree_texels)[4];
 	uint32_t tree_texel_count;
@@ -46,10 +46,10 @@ static int finite_coord(float v)
 
 static void fill_all_visible(uint32_t out_mask[PT_PVS_MASK_WORDS])
 {
-	out_mask[0] = 0xffffffffu;
-	out_mask[1] = 0xffffffffu;
-	out_mask[2] = 0xffffffffu;
-	out_mask[3] = 0xffffffffu;
+	uint32_t w;
+
+	for (w = 0u; w < PT_PVS_MASK_WORDS; w++)
+		out_mask[w] = 0xffffffffu;
 }
 
 static int validate_cluster_id(uint32_t cid)
@@ -85,7 +85,7 @@ void pt_cluster_pvs_receive(const void *data, uint32_t size)
 	g_pvs.cluster_count = 0u;
 	g_pvs.bsp_id = 0u;
 	g_pvs.flags = 0u;
-	memset(g_pvs.pvs_folded, 0, sizeof(g_pvs.pvs_folded));
+	memset(g_pvs.pvs_rows, 0, sizeof(g_pvs.pvs_rows));
 
 	if (!data || size < PT_PVS_HEADER_WORDS * 4u)
 	{
@@ -125,8 +125,7 @@ void pt_cluster_pvs_receive(const void *data, uint32_t size)
 	for (c = 0u; c < cluster_count; c++)
 	{
 		const uint8_t *row_ptr = bytes + (PT_PVS_HEADER_WORDS + c * row_words) * 4u;
-		uint32_t *dst = g_pvs.pvs_folded[c];
-		uint32_t self_bit = c & 127u;
+		uint32_t *dst = g_pvs.pvs_rows[c];
 
 		for (w = 0u; w < expected_row_words; w++)
 		{
@@ -135,11 +134,10 @@ void pt_cluster_pvs_receive(const void *data, uint32_t size)
 			memcpy(&word, row_ptr + w * 4u, sizeof(word));
 			if (w + 1u == expected_row_words)
 				word &= tail_mask;
-			/* Bit b of word w is cluster j = (w << 5) | b;
-			   (j & 127u) maps to folded word (w & 3u), bit b. */
-			dst[w & 3u] |= word;
+			/* Exact 512-bit row: bit b of word w is cluster j = (w << 5) | b. */
+			dst[w] = word;
 		}
-		dst[self_bit >> 5u] |= (1u << (self_bit & 31u));
+		dst[c >> 5u] |= (1u << (c & 31u));
 	}
 
 	g_pvs.bsp_id = bsp_id;
@@ -325,7 +323,7 @@ int pt_cluster_at_lamp(const float centroid[3], const float normal[3])
 	return -1;
 }
 
-void pt_cluster_pvs_mask_for_cluster(int cluster, uint32_t out_mask[4])
+void pt_cluster_pvs_mask_for_cluster(int cluster, uint32_t out_mask[PT_PVS_MASK_WORDS])
 {
 	if (!out_mask)
 		return;
@@ -334,29 +332,30 @@ void pt_cluster_pvs_mask_for_cluster(int cluster, uint32_t out_mask[4])
 		fill_all_visible(out_mask);
 		return;
 	}
-	out_mask[0] = g_pvs.pvs_folded[cluster][0];
-	out_mask[1] = g_pvs.pvs_folded[cluster][1];
-	out_mask[2] = g_pvs.pvs_folded[cluster][2];
-	out_mask[3] = g_pvs.pvs_folded[cluster][3];
+	memcpy(out_mask, g_pvs.pvs_rows[cluster], PT_PVS_MASK_WORDS * sizeof(uint32_t));
 }
 
 void pt_cluster_pvs_build_regir_cells(const float c0_origin[3], float c0_cell, const float c1_origin[3],
-	float c1_cell, uint32_t *out_4096x4)
+	float c1_cell, uint32_t *out_cells)
 {
 	uint16_t active_clusters[PT_PVS_MAX_CLUSTERS];
 	uint16_t z_clusters[PT_PVS_MAX_CLUSTERS];
 	uint16_t zy_clusters[PT_PVS_MAX_CLUSTERS];
-	uint32_t active_count, box_limit, c, cascade, x, y, z, i;
+	uint32_t active_count, active_words, box_limit, c, cascade, x, y, z, i, w;
 
-	if (!out_4096x4)
+	if (!out_cells)
 		return;
 
 	if (!g_pvs.pvs_ready || g_pvs.cluster_count == 0u)
 	{
 		for (i = 0u; i < PT_PVS_REGIR_TOTAL_CELLS; i++)
-			fill_all_visible(out_4096x4 + i * PT_PVS_MASK_WORDS);
+			fill_all_visible(out_cells + i * PT_PVS_MASK_WORDS);
 		return;
 	}
+
+	active_words = (g_pvs.cluster_count + 31u) / 32u;
+	if (active_words > PT_PVS_MASK_WORDS)
+		active_words = PT_PVS_MASK_WORDS;
 
 	active_count = 0u;
 	if (g_pvs.boxes_valid)
@@ -380,7 +379,7 @@ void pt_cluster_pvs_build_regir_cells(const float c0_origin[3], float c0_cell, c
 			!finite_coord(origin[0]) || !finite_coord(origin[1]) || !finite_coord(origin[2]))
 		{
 			for (i = 0u; i < PT_PVS_REGIR_CELLS_PER_CASCADE; i++)
-				fill_all_visible(out_4096x4 + (base_cell + i) * PT_PVS_MASK_WORDS);
+				fill_all_visible(out_cells + (base_cell + i) * PT_PVS_MASK_WORDS);
 			continue;
 		}
 
@@ -426,10 +425,7 @@ void pt_cluster_pvs_build_regir_cells(const float c0_origin[3], float c0_cell, c
 					uint32_t *dst;
 					int hit, cid;
 
-					mask[0] = 0u;
-					mask[1] = 0u;
-					mask[2] = 0u;
-					mask[3] = 0u;
+					memset(mask, 0, sizeof(mask));
 					hit = 0;
 
 					for (i = 0u; i < zy_count; i++)
@@ -439,10 +435,10 @@ void pt_cluster_pvs_build_regir_cells(const float c0_origin[3], float c0_cell, c
 
 						if (cb[0] <= bmax_x && cb[3] >= bmin_x)
 						{
-							mask[0] |= g_pvs.pvs_folded[cl][0];
-							mask[1] |= g_pvs.pvs_folded[cl][1];
-							mask[2] |= g_pvs.pvs_folded[cl][2];
-							mask[3] |= g_pvs.pvs_folded[cl][3];
+							const uint32_t *row = g_pvs.pvs_rows[cl];
+
+							for (w = 0u; w < active_words; w++)
+								mask[w] |= row[w];
 							hit = 1;
 						}
 					}
@@ -453,10 +449,10 @@ void pt_cluster_pvs_build_regir_cells(const float c0_origin[3], float c0_cell, c
 					cid = pt_cluster_at_point(center);
 					if (cid >= 0 && (uint32_t)cid < g_pvs.cluster_count)
 					{
-						mask[0] |= g_pvs.pvs_folded[cid][0];
-						mask[1] |= g_pvs.pvs_folded[cid][1];
-						mask[2] |= g_pvs.pvs_folded[cid][2];
-						mask[3] |= g_pvs.pvs_folded[cid][3];
+						const uint32_t *row = g_pvs.pvs_rows[cid];
+
+						for (w = 0u; w < active_words; w++)
+							mask[w] |= row[w];
 						hit = 1;
 					}
 
@@ -478,28 +474,21 @@ void pt_cluster_pvs_build_regir_cells(const float c0_origin[3], float c0_cell, c
 							cid = pt_cluster_at_point(probe);
 							if (cid >= 0 && (uint32_t)cid < g_pvs.cluster_count)
 							{
-								mask[0] |= g_pvs.pvs_folded[cid][0];
-								mask[1] |= g_pvs.pvs_folded[cid][1];
-								mask[2] |= g_pvs.pvs_folded[cid][2];
-								mask[3] |= g_pvs.pvs_folded[cid][3];
+								const uint32_t *row = g_pvs.pvs_rows[cid];
+
+								for (w = 0u; w < active_words; w++)
+									mask[w] |= row[w];
 								hit = 1;
 							}
 						}
 					}
 
 					cell_id = base_cell + (x | (y << 4u) | (z << 8u));
-					dst = out_4096x4 + cell_id * PT_PVS_MASK_WORDS;
+					dst = out_cells + cell_id * PT_PVS_MASK_WORDS;
 					if (!hit)
-					{
 						fill_all_visible(dst);
-					}
 					else
-					{
-						dst[0] = mask[0];
-						dst[1] = mask[1];
-						dst[2] = mask[2];
-						dst[3] = mask[3];
-					}
+						memcpy(dst, mask, sizeof(mask));
 				}
 			}
 		}

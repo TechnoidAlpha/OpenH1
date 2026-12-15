@@ -5,7 +5,7 @@
 // BVH reads broadcast from L0/L1 scalar cache, replacing millions of per-pixel 12-level BVH
 // descents in Stage 1A (lt2_pt_wf_di_unified.comp) with O(1) L2-resident cell reads.
 // Push-constant contract (own.wf):
-//   own.wf.x bit 0: use_cell_pvs (PT_BUF_REGIR_CELL_PVS holds 4096 * 4 folded 128-bit PVS masks)
+//   own.wf.x bit 0: use_cell_pvs (PT_BUF_REGIR_CELL_PVS holds 4096 * 16 exact 512-bit PVS masks)
 //   own.wf.x bit 1: use_vis_prev (PT_BUF_REGIR_VIS_PREV holds prior-frame 4096 * 4 {vis_lo,vis_hi,occ_lo,occ_hi})
 //   own.wf.y:       packed int8_t Cascade-0 shift (dx0 | (dy0<<8) | (dz0<<16)) = floor(eye/C0) - floor(prev_eye/C0)
 //   own.wf.z:       packed int8_t Cascade-1 shift (dx1 | (dy1<<8) | (dz1<<16)) = floor(eye/C1) - floor(prev_eye/C1)
@@ -60,18 +60,44 @@ void main()
     vec3 cell_center = origin + (vec3(ixyz) + 0.5) * cell_size;
     float cell_r = 0.8660254 * cell_size;
 
-    bool use_cell_pvs = (own.wf.x & 1u) != 0u;
+    bool use_cell_pvs = (own.wf.x & 1u) != 0u && lt2_buffers[WF_BUF_LAMP_GRID].words[6u] != 0u;
     bool use_vis_prev = (own.wf.x & 2u) != 0u;
 
-    uvec4 cell_pvs = uvec4(0xFFFFFFFFu);
+    uint pvs_words = lt2_buffers[WF_BUF_LAMP_GRID].words[8u];
+    uint active_pvs_vecs = (pvs_words > 0u && pvs_words <= WF_LAMP_BVH_PVS_WORDS)
+        ? ((pvs_words + 3u) >> 2u)
+        : 4u;
+
+    uvec4 cell_pvs0 = uvec4(0xFFFFFFFFu);
+    uvec4 cell_pvs1 = uvec4(0xFFFFFFFFu);
+    uvec4 cell_pvs2 = uvec4(0xFFFFFFFFu);
+    uvec4 cell_pvs3 = uvec4(0xFFFFFFFFu);
     if (use_cell_pvs)
     {
-        uint pbase = cell_id * 4u;
-        cell_pvs = uvec4(
+        uint pbase = cell_id * WF_LAMP_BVH_PVS_WORDS;
+        cell_pvs0 = uvec4(
             lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 0u],
             lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 1u],
             lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 2u],
             lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 3u]);
+        if (active_pvs_vecs >= 2u)
+            cell_pvs1 = uvec4(
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 4u],
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 5u],
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 6u],
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 7u]);
+        if (active_pvs_vecs >= 3u)
+            cell_pvs2 = uvec4(
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 8u],
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 9u],
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 10u],
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 11u]);
+        if (active_pvs_vecs >= 4u)
+            cell_pvs3 = uvec4(
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 12u],
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 13u],
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 14u],
+                lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 15u]);
     }
 
     uvec2 vis_mask = uvec2(0u);
@@ -100,7 +126,9 @@ void main()
     uint h = pcg4d(uvec4(cell_id, slot, own.seed.x, 0x52454731u)).x;
     float u = (float(slot) + wf_random(h)) * (1.0 / float(WF_REGIR_SLOTS));
     float pdf = 0.0;
-    uint k = wf_lamp_bvh_draw_cell_vis(cell_center, cell_r, cell_pvs, vis_mask, occ_mask, u, pdf);
+    uint k = wf_lamp_bvh_draw_cell_vis(cell_center, cell_r,
+        cell_pvs0, cell_pvs1, cell_pvs2, cell_pvs3, active_pvs_vecs,
+        vis_mask, occ_mask, u, pdf);
     if (k >= count || k >= 0xFFFFu || !(pdf > 0.0) || isnan(pdf) || isinf(pdf))
     {
         k = 0xFFFFu;

@@ -113,6 +113,7 @@ void wf_probe(ivec2 pixel, uint row, uvec4 value)
 #define WF_LAMP_BVH_MAGIC       0x4C425648u
 #define WF_LAMP_BVH_HEADER      16u
 #define WF_LAMP_BVH_NODE_WORDS  8u
+#define WF_LAMP_BVH_PVS_WORDS   16u
 
 // ---------- shared constants (matching lt2_bake.glsl / lt2_path_hit.glsl / material.glsl)
 #ifndef LT2_INPUT_CARDS
@@ -2315,6 +2316,17 @@ float wf_bvh_node_flux(uint node_idx)
     return uintBitsToFloat(lt2_buffers[WF_BUF_LAMP_GRID].words[WF_LAMP_BVH_HEADER + node_idx * WF_LAMP_BVH_NODE_WORDS + 4u]);
 }
 
+vec3 wf_bvh_node_extents(uint node_idx, float fallback_r)
+{
+    uint at = lt2_buffers[WF_BUF_LAMP_GRID].words[7u];
+    if (at == 0u)
+        return vec3(fallback_r);
+    uint ebase = at + node_idx * 2u;
+    vec2 exy = unpackHalf2x16(lt2_buffers[WF_BUF_LAMP_GRID].words[ebase + 0u]);
+    vec2 ez0 = unpackHalf2x16(lt2_buffers[WF_BUF_LAMP_GRID].words[ebase + 1u]);
+    return vec3(exy.x, exy.y, ez0.x);
+}
+
 float wf_bvh_importance(uint node_idx, vec3 p, vec3 n, bool has_normal, out uint meta)
 {
     uint base = WF_LAMP_BVH_HEADER + node_idx * WF_LAMP_BVH_NODE_WORDS;
@@ -2327,28 +2339,43 @@ float wf_bvh_importance(uint node_idx, vec3 p, vec3 n, bool has_normal, out uint
     meta = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 7u];
     if (!(flux > 0.0))
         return 0.0;
+    vec3 ext = wf_bvh_node_extents(node_idx, cr.w);
     vec3 v = cr.xyz - p;
-    float d2 = dot(v, v);
-    float inv_d = inversesqrt(max(d2, 1.0e-12));
-    float d = d2 * inv_d;
-    float r = cr.w;
-    float d_min = max(d - r, 0.0);
-    float inv_d2 = 1.0 / max(d_min * d_min, 0.25);
-    float sin_u = min(r * inv_d, 1.0);
-    vec3 dir = v * inv_d;
+    vec3 dv = max(abs(v) - ext, vec3(0.0));
+    float d_box2 = dot(dv, dv);
+    float inv_d2 = 1.0 / max(d_box2, 0.25);
+    bool outside = d_box2 > 1.0e-12;
+    float inv_d_box = outside ? inversesqrt(d_box2) : 0.0;
 
-    // Conservative C1-continuous upper bound on cos(max(theta_i - theta_u, 0)) with zero extra sqrts.
-    float geo_n = has_normal ? clamp(dot(n, dir) + sin_u, 0.04, 1.0) : 1.0;
+    // Strictly conservative AABB hyperplane upper bound on max_{x in AABB} dot(n, normalize(x - p)).
+    float geo_n = 1.0;
+    if (has_normal && outside)
+    {
+        float h_n = dot(n, v) + dot(abs(n), ext);
+        float cos_n = h_n > 0.0 ? (h_n * inv_d_box) : 0.0;
+        geo_n = clamp(cos_n, 0.04, 1.0);
+    }
 
     float emit_att = 1.0;
     if ((meta & 0x40000000u) == 0u)
     {
         vec2 st = unpackSnorm2x16(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 6u]);
-        if (st.y > -0.99)
+        if (st.y > -0.99 && outside)
         {
             vec3 axis = wf_bvh_oct_decode(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 5u]);
-            float cos_max = clamp(dot(axis, -dir) + sin_u + st.x, -1.0, 1.0);
-            emit_att = cos_max <= st.y ? ((d <= r + 0.5) ? 0.01 : 0.0) : max(cos_max, 0.05);
+            float h_e = dot(axis, -v) + dot(abs(axis), ext);
+            float cos_axis;
+            if (h_e >= 0.0)
+                cos_axis = min(h_e * inv_d_box, 1.0);
+            else
+            {
+                vec3 dv_max = abs(v) + ext;
+                cos_axis = max(h_e * inversesqrt(max(dot(dv_max, dv_max), 1.0e-12)), -1.0);
+            }
+            float sin_a = sqrt(max(1.0 - cos_axis * cos_axis, 0.0));
+            float cos_o = sqrt(max(1.0 - st.x * st.x, 0.0));
+            float cos_max = (cos_axis >= cos_o) ? 1.0 : clamp(cos_axis * cos_o + sin_a * st.x, -1.0, 1.0);
+            emit_att = cos_max <= st.y ? ((d_box2 <= 0.25) ? 0.01 : 0.0) : max(cos_max, 0.05);
         }
     }
     return flux * inv_d2 * geo_n * emit_att;
@@ -2365,17 +2392,43 @@ uvec2 wf_bvh_node_mask(uint node_idx)
         lt2_buffers[WF_BUF_LAMP_GRID].words[base + 1u]);
 }
 
-uvec4 wf_bvh_node_cluster_mask(uint node_idx)
+bool wf_bvh_node_cluster_visible(uint node_idx, uvec4 pvs0, uvec4 pvs1, uvec4 pvs2, uvec4 pvs3,
+    uint cmasks_at, uint active_vecs)
 {
-    uint at = lt2_buffers[WF_BUF_LAMP_GRID].words[6u];
-    if (at == 0u)
-        return uvec4(0xFFFFFFFFu);
-    uint base = at + node_idx * 4u;
-    return uvec4(
+    uint base = cmasks_at + node_idx * WF_LAMP_BVH_PVS_WORDS;
+    uvec4 m0 = uvec4(
         lt2_buffers[WF_BUF_LAMP_GRID].words[base + 0u],
         lt2_buffers[WF_BUF_LAMP_GRID].words[base + 1u],
         lt2_buffers[WF_BUF_LAMP_GRID].words[base + 2u],
         lt2_buffers[WF_BUF_LAMP_GRID].words[base + 3u]);
+    if (any(notEqual(m0 & pvs0, uvec4(0u))))
+        return true;
+    if (active_vecs <= 1u)
+        return false;
+    uvec4 m1 = uvec4(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 4u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 5u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 6u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 7u]);
+    if (any(notEqual(m1 & pvs1, uvec4(0u))))
+        return true;
+    if (active_vecs <= 2u)
+        return false;
+    uvec4 m2 = uvec4(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 8u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 9u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 10u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 11u]);
+    if (any(notEqual(m2 & pvs2, uvec4(0u))))
+        return true;
+    if (active_vecs <= 3u)
+        return false;
+    uvec4 m3 = uvec4(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 12u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 13u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 14u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 15u]);
+    return any(notEqual(m3 & pvs3, uvec4(0u)));
 }
 
 uint wf_lamp_bvh_draw_vis(vec3 p, vec3 n, bool has_normal, uvec2 vis_mask, float u, out float pdf)
@@ -2453,7 +2506,7 @@ uint wf_lamp_bvh_draw(vec3 p, vec3 n, bool has_normal, float u, out float pdf)
     return wf_lamp_bvh_draw_vis(p, n, has_normal, uvec2(0u), u, pdf);
 }
 
-// Conservative Minkowski-sum bounding-sphere importance over a world-space ReGIR cell
+// Conservative Minkowski-sum tight-AABB importance over a world-space ReGIR cell
 // (center c, half-diagonal radius cell_r) for 100% unbiased omnidirectional cell pre-sampling.
 float wf_bvh_importance_cell(uint node_idx, vec3 c, float cell_r, out uint meta)
 {
@@ -2467,37 +2520,55 @@ float wf_bvh_importance_cell(uint node_idx, vec3 c, float cell_r, out uint meta)
     meta = lt2_buffers[WF_BUF_LAMP_GRID].words[base + 7u];
     if (!(flux > 0.0))
         return 0.0;
+    vec3 ext = wf_bvh_node_extents(node_idx, cr.w);
     vec3 v = cr.xyz - c;
-    float d2 = dot(v, v);
-    float inv_d = inversesqrt(max(d2, 1.0e-12));
-    float d = d2 * inv_d;
-    float r = cr.w + cell_r;
-    float d_min = max(d - r, 0.0);
+    vec3 dv = max(abs(v) - ext, vec3(0.0));
+    float d_box = sqrt(dot(dv, dv));
+    float d_min = max(d_box - cell_r, 0.0);
     float inv_d2 = 1.0 / max(d_min * d_min, 0.25);
-    float sin_u = min(r * inv_d, 1.0);
-    vec3 dir = v * inv_d;
 
     float emit_att = 1.0;
     if ((meta & 0x40000000u) == 0u)
     {
         vec2 st = unpackSnorm2x16(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 6u]);
-        if (st.y > -0.99)
+        if (st.y > -0.99 && d_min > 1.0e-6)
         {
             vec3 axis = wf_bvh_oct_decode(lt2_buffers[WF_BUF_LAMP_GRID].words[base + 5u]);
-            float cos_max = clamp(dot(axis, -dir) + sin_u + st.x, -1.0, 1.0);
-            emit_att = cos_max <= st.y ? ((d <= r + 0.5) ? 0.02 : 0.0) : max(cos_max, 0.05);
+            float h_e = dot(axis, -v) + dot(abs(axis), ext) + cell_r;
+            float cos_axis;
+            if (h_e >= 0.0)
+                cos_axis = min(h_e / d_min, 1.0);
+            else
+            {
+                vec3 dv_max = abs(v) + ext;
+                float d_max = sqrt(max(dot(dv_max, dv_max), 1.0e-12)) + cell_r;
+                cos_axis = max(h_e / d_max, -1.0);
+            }
+            float sin_a = sqrt(max(1.0 - cos_axis * cos_axis, 0.0));
+            float cos_o = sqrt(max(1.0 - st.x * st.x, 0.0));
+            float cos_max = (cos_axis >= cos_o) ? 1.0 : clamp(cos_axis * cos_o + sin_a * st.x, -1.0, 1.0);
+            emit_att = cos_max <= st.y ? ((d_min <= 0.5) ? 0.02 : 0.0) : max(cos_max, 0.05);
         }
     }
     return flux * inv_d2 * emit_att;
 }
 
-uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r, uvec4 cell_pvs, uvec2 vis_mask, uvec2 occ_mask, float u, out float pdf)
+uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r,
+    uvec4 cell_pvs0, uvec4 cell_pvs1, uvec4 cell_pvs2, uvec4 cell_pvs3, uint active_pvs_vecs,
+    uvec2 vis_mask, uvec2 occ_mask, float u, out float pdf)
 {
     uint node = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
     uint meta = lt2_buffers[WF_BUF_LAMP_GRID].words[WF_LAMP_BVH_HEADER + node * WF_LAMP_BVH_NODE_WORDS + 7u];
     uint masks_at = lt2_buffers[WF_BUF_LAMP_GRID].words[4u];
     uint cmasks_at = lt2_buffers[WF_BUF_LAMP_GRID].words[6u];
-    bool have_pvs = cmasks_at != 0u && any(notEqual(cell_pvs, uvec4(0xFFFFFFFFu)));
+    uvec4 pvs_and = cell_pvs0;
+    if (active_pvs_vecs >= 2u)
+        pvs_and &= cell_pvs1;
+    if (active_pvs_vecs >= 3u)
+        pvs_and &= cell_pvs2;
+    if (active_pvs_vecs >= 4u)
+        pvs_and &= cell_pvs3;
+    bool have_pvs = cmasks_at != 0u && any(notEqual(pvs_and, uvec4(0xFFFFFFFFu)));
     bool has_vis = (vis_mask.x | vis_mask.y) != 0u;
     bool have_fb = masks_at != 0u && has_vis;
     bool vis_nudged = false;
@@ -2511,14 +2582,16 @@ uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r, uvec4 cell_pvs, uvec2 vis_m
         uint meta_l, meta_r;
         float il = wf_bvh_importance_cell(left, c, cell_r, meta_l);
         float ir = wf_bvh_importance_cell(right, c, cell_r, meta_r);
-        // Frame-0 exact structural PVS culling (100% unbiased: cell_pvs is the
+        // Frame-0 exact structural 512-bit PVS culling (100% unbiased: cell_pvs is the
         // conservative union of PVS of all clusters overlapping the cell AABB).
         bool pvs_l = true;
         bool pvs_r = true;
         if (have_pvs)
         {
-            pvs_l = any(notEqual(wf_bvh_node_cluster_mask(left) & cell_pvs, uvec4(0u)));
-            pvs_r = any(notEqual(wf_bvh_node_cluster_mask(right) & cell_pvs, uvec4(0u)));
+            pvs_l = wf_bvh_node_cluster_visible(left, cell_pvs0, cell_pvs1, cell_pvs2, cell_pvs3,
+                cmasks_at, active_pvs_vecs);
+            pvs_r = wf_bvh_node_cluster_visible(right, cell_pvs0, cell_pvs1, cell_pvs2, cell_pvs3,
+                cmasks_at, active_pvs_vecs);
             if (pvs_l != pvs_r)
             {
                 if (!pvs_l)
@@ -2596,7 +2669,9 @@ uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r, uvec4 cell_pvs, uvec2 vis_m
 
 uint wf_lamp_bvh_draw_cell(vec3 c, float cell_r, float u, out float pdf)
 {
-    return wf_lamp_bvh_draw_cell_vis(c, cell_r, uvec4(0xFFFFFFFFu), uvec2(0u), uvec2(0u), u, pdf);
+    return wf_lamp_bvh_draw_cell_vis(c, cell_r,
+        uvec4(0xFFFFFFFFu), uvec4(0xFFFFFFFFu), uvec4(0xFFFFFFFFu), uvec4(0xFFFFFFFFu), 1u,
+        uvec2(0u), uvec2(0u), u, pdf);
 }
 
 uint wf_pack_e6m10(float v)

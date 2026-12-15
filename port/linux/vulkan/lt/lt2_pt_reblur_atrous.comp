@@ -2,8 +2,8 @@
 //
 // Passes 2..4 of the native FP16 ReBLUR denoiser for Wavefront Path Tracing:
 // - Specialization constant (constant_id = 0):
-//     0 = intermediate A-Trous pass writing PT_IMG_ATROUS_DIFF_OUT & PT_IMG_ATROUS_SPEC_OUT
-//         (dead-strips albedo, emission, fog, decal, and compose code).
+//     0 = intermediate A-Trous pass writing PT_IMG_ATROUS_DIFF_OUT, PT_IMG_ATROUS_SPEC_OUT,
+//         and PT_IMG_ATROUS_VAR_OUT (dead-strips albedo, emission, fog, decal, and compose code).
 //     1 = final A-Trous pass writing PT_IMG_LIGHT_NOW (interleaved or split-half) AND
 //         optionally fusing opaque/sky compose into LT2_IMAGE_COMPOSE_OUT (honoring
 //         PT_FLAG_DECAL_LIGHT via lt2_pt_wf_compose.glsl).
@@ -95,6 +95,16 @@ float reblur_decode_len_s(uint e)
     return (hi <= 1u) ? float(hi) : float(hi) * 2.0;
 }
 
+// Must match reblur_owner_tag5() in lt2_pt_reblur_temporal.comp.
+uint reblur_owner_tag5(uint owner)
+{
+    if (owner == 0u)
+        return 0u;
+    uint h = (owner ^ (owner >> 7u) ^ (owner >> 14u)) * 2654435761u;
+    uint m = h >> 27u;
+    return 1u + ((m == 31u) ? 0u : m);
+}
+
 // Fast exact x^8 and x^16 via squarings (zero SFU pow).
 float pow8(float x)
 {
@@ -128,13 +138,17 @@ void main()
         if (!SPEC_FINAL_COMPOSE)
         {
             imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
+            imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(0.0));
         }
         else
         {
             ivec2 w_d = interleaved_light ? ivec2(p.x << 1, p.y) : p;
-            ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + gloss);
             imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_d, vec4(0.0));
-            imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(0.0, 0.0, 0.0, 1.0));
+            if (!fuse_compose)
+            {
+                ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + gloss);
+                imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(0.0, 0.0, 0.0, 1.0));
+            }
             if (fuse_compose)
                 wf_compose_sky(p, (own.seed.w & REBLUR_FLAG_COMPOSE_CLEAR) != 0u,
                     (own.seed.w & REBLUR_FLAG_COMPOSE_AIR) != 0u, false);
@@ -169,11 +183,12 @@ void main()
         }
     }
 
-    // Center pixel radiance + variance fetch (rebound to ping-pong atrous_diff/spec[in_idx]).
-    vec4 center_diff_v = present ? lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p) : vec4(0.0);
-    vec4 center_spec_v = (present && px_has_spec) ? lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p) : vec4(0.0);
-    float center_var_d = present ? max(center_diff_v.a, 0.0) : 0.0;
-    float center_var_s = (present && px_has_spec) ? max(center_spec_v.a, 0.0) : 0.0;
+    // Center pixel radiance + variance fetch (reblur_diff/spec[next] on step 1, atrous_diff/spec on step >= 2).
+    vec3 center_diff_rgb = present ? lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb : vec3(0.0);
+    vec3 center_spec_rgb = (present && px_has_spec) ? lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p).rgb : vec3(0.0);
+    vec2 center_var = present ? lt2_fetch(PT_IMG_ATROUS_VAR_IN, p).rg : vec2(0.0);
+    float center_var_d = present ? max(center_var.x, 0.0) : 0.0;
+    float center_var_s = (present && px_has_spec) ? max(center_var.y, 0.0) : 0.0;
 
     int lx = int(gl_LocalInvocationID.x);
     int ly = int(gl_LocalInvocationID.y);
@@ -186,12 +201,12 @@ void main()
         int self_idx = (ly + 1) * 10 + (lx + 1);
         s_surf[self_idx] = present ? surf : uvec4(0u);
         s_diff[self_idx] = present
-            ? f16vec4(clamp(max(center_diff_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)), min(center_var_d, 65000.0))
+            ? f16vec4(clamp(max(center_diff_rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)), min(center_var_d, 65000.0))
             : f16vec4(0.0hf);
         if (wg_spec)
         {
             s_spec[self_idx] = (present && px_has_spec)
-                ? f16vec4(clamp(max(center_spec_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)), min(center_var_s, 65000.0))
+                ? f16vec4(clamp(max(center_spec_rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)), min(center_var_s, 65000.0))
                 : f16vec4(0.0hf);
         }
 
@@ -228,17 +243,18 @@ void main()
                 s_surf[bidx] = bs;
                 if (bs.z != 0u)
                 {
-                    vec4 bd = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, bq);
-                    s_diff[bidx] = f16vec4(clamp(max(bd.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)),
-                        min(max(bd.a, 0.0), 65000.0));
+                    vec3 bd = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, bq).rgb;
+                    vec2 bv = lt2_fetch(PT_IMG_ATROUS_VAR_IN, bq).rg;
+                    s_diff[bidx] = f16vec4(clamp(max(bd, vec3(0.0)), vec3(0.0), vec3(65000.0)),
+                        min(max(bv.x, 0.0), 65000.0));
                     if (wg_spec)
                     {
                         bool b_has_spec = (bs.w != 0u) || ((bs.y & 0x60u) != 0u);
                         if (b_has_spec)
                         {
-                            vec4 bsp = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, bq);
-                            s_spec[bidx] = f16vec4(clamp(max(bsp.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)),
-                                min(max(bsp.a, 0.0), 65000.0));
+                            vec3 bsp = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, bq).rgb;
+                            s_spec[bidx] = f16vec4(clamp(max(bsp, vec3(0.0)), vec3(0.0), vec3(65000.0)),
+                                min(max(bv.y, 0.0), 65000.0));
                         }
                         else
                             s_spec[bidx] = f16vec4(0.0hf);
@@ -271,13 +287,17 @@ void main()
         if (!SPEC_FINAL_COMPOSE)
         {
             imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
+            imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(0.0));
         }
         else
         {
             ivec2 w_d = interleaved_light ? ivec2(p.x << 1, p.y) : p;
-            ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + gloss);
             imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_d, vec4(0.0));
-            imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(0.0, 0.0, 0.0, 1.0));
+            if (!fuse_compose)
+            {
+                ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + gloss);
+                imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(0.0, 0.0, 0.0, 1.0));
+            }
             if (fuse_compose)
                 wf_compose_sky(p, (own.seed.w & REBLUR_FLAG_COMPOSE_CLEAR) != 0u,
                     (own.seed.w & REBLUR_FLAG_COMPOSE_AIR) != 0u, false);
@@ -313,9 +333,9 @@ void main()
     float len_s = reblur_decode_len_s(len_pk);
     float t_hit_spec = px_has_spec ? max(lt2_fetch(PT_IMG_REBLUR_MOM_CURR, p).w, 0.0) : 0.0;
 
-    f16vec3 center_diff = f16vec3(clamp(max(center_diff_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
+    f16vec3 center_diff = f16vec3(clamp(max(center_diff_rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
     f16vec3 center_spec = px_has_spec
-        ? f16vec3(clamp(max(center_spec_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)))
+        ? f16vec3(clamp(max(center_spec_rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)))
         : f16vec3(0.0hf);
     float y_p_d = float(dot(center_diff, luma16));
     float y_p_s = float(dot(center_spec, luma16));
@@ -504,6 +524,9 @@ void main()
     }
     else
     {
+        uint self_oct_pk16 = packSnorm4x8(vec4(unpackSnorm2x16(surf.x), 0.0, 0.0)) & 0xFFFFu;
+        uint self_id_bits = (mat_tag << 16u) | (reblur_owner_tag5(surf.w) << 22u);
+
         for (int ti = 0; ti < 4; ++ti)
         {
             int dx, dy;
@@ -523,15 +546,16 @@ void main()
             if (!reblur_inside(q, pass.rectangle))
                 continue;
 
-            uvec4 qs = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-            if (qs.z == 0u || qs.w != surf.w || (qs.y & 0x3Fu) != mat_tag)
+            uvec2 qg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, q).xy;
+            if (qg.x == 0u || (qg.y & 0x07FF0000u) != self_id_bits)
                 continue;
 
-            float q_depth = uintBitsToFloat(qs.z);
+            float q_depth = uintBitsToFloat(qg.x);
             if (abs(q_depth - depth) > max_depth_jump)
                 continue;
 
-            f16vec3 fq = (qs.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(qs.x)));
+            uint q_oct_pk16 = qg.y & 0xFFFFu;
+            f16vec3 fq = (q_oct_pk16 == self_oct_pk16) ? face : f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy));
             float fdot = max(float(dot(face, fq)), 0.0);
             if (fdot < min_fdot)
                 continue;
@@ -557,8 +581,8 @@ void main()
             const float kw = 0.1875;
             float w_geom = kw * w_plane * w_face;
 
-            vec4 q_diff_v = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q);
-            f16vec3 q_diff = f16vec3(clamp(max(q_diff_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
+            vec3 q_diff_rgb = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q).rgb;
+            f16vec3 q_diff = f16vec3(clamp(max(q_diff_rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
             float y_q = float(dot(q_diff, luma16));
             float rel_d = (y_p_d >= y_q)
                 ? (0.22 * y_p_d + 0.0015)
@@ -567,25 +591,22 @@ void main()
             float w_lum_d = exp(-abs(y_p_d - y_q) / (phi_d * std_d_pair + 1.0e-4));
             float wd = w_geom * w_lum_d;
             sum_d += float16_t(wd) * q_diff;
-            sum_vd += (wd * wd) * max(q_diff_v.a, 0.0);
             sum_wd += wd;
 
-            if (filter_spec && (qs.w != 0u || (qs.y & 0x60u) != 0u))
+            vec2 q_var = vec2(0.0);
+            if (!SPEC_FINAL_COMPOSE)
             {
-                float16_t q_rough = float16_t(float((qs.y >> 7u) & 0xFFu) * (1.0 / 255.0));
+                q_var = lt2_fetch(PT_IMG_ATROUS_VAR_IN, q).rg;
+                sum_vd += (wd * wd) * max(q_var.x, 0.0);
+            }
+
+            if (filter_spec && (qg.y & 0x80000000u) != 0u)
+            {
+                float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
                 float dr = abs(float(roughness - q_rough));
                 float w_nrm_s = exp(-dr * inv_rough_sigma);
-                if (world && bump_exp_s > 0.05)
-                {
-                    uint q_bump_pk = qs.y >> 16u;
-                    if (q_bump_pk != self_bump_pk)
-                    {
-                        f16vec3 nq = f16vec3(lt2_unfold(unpackSnorm4x8(q_bump_pk).xy));
-                        w_nrm_s *= pow(max(float(dot(normal, nq)), 0.0), bump_exp_s);
-                    }
-                }
-                vec4 q_spec_v = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q);
-                f16vec3 q_spec = f16vec3(clamp(max(q_spec_v.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
+                vec3 q_spec_rgb = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q).rgb;
+                f16vec3 q_spec = f16vec3(clamp(max(q_spec_rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
                 float ys_q = float(dot(q_spec, luma16));
                 float rel_s = (y_p_s >= ys_q)
                     ? (0.22 * y_p_s + 0.002)
@@ -594,7 +615,8 @@ void main()
                 float w_lum_s = exp(-abs(y_p_s - ys_q) / (phi_s * std_s_pair + 1.0e-4));
                 float ws = w_geom * w_nrm_s * w_lum_s;
                 sum_s += float16_t(ws) * q_spec;
-                sum_vs += (ws * ws) * max(q_spec_v.a, 0.0);
+                if (!SPEC_FINAL_COMPOSE)
+                    sum_vs += (ws * ws) * max(q_var.y, 0.0);
                 sum_ws += ws;
             }
         }
@@ -623,16 +645,20 @@ void main()
 
     if (!SPEC_FINAL_COMPOSE)
     {
-        imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(diff_out, var_d_out));
-        if (px_has_spec || !world)
-            imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(spec_out, var_s_out));
+        imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(diff_out, 0.0));
+        if (px_has_spec)
+            imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(spec_out, 0.0));
+        imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(var_d_out, var_s_out, 0.0, 0.0));
     }
     else
     {
         ivec2 w_d = interleaved_light ? ivec2(p.x << 1, p.y) : p;
-        ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + gloss);
         imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_d, vec4(diff_out, 0.0));
-        imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(spec_out, 1.0));
+        if (!fuse_compose)
+        {
+            ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + gloss);
+            imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(spec_out, 1.0));
+        }
         if (fuse_compose)
         {
             uvec4 words = uvec4(surf.x, LT2_INPUT_PRESENT, surf.z, surf.w);
