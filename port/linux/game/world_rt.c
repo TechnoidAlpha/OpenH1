@@ -1710,7 +1710,9 @@ static int world_rt_source_mesh_make(struct world_rt_source_mesh *mesh)
 	mesh->triangles = malloc(sizeof(*mesh->triangles) * (size_t)mesh->triangle_count);
 	mesh->triangle_materials = malloc(sizeof(*mesh->triangle_materials) * (size_t)mesh->triangle_count);
 	mesh->materials = malloc(sizeof(*mesh->materials) * (size_t)(mesh->material_count > 0 ? mesh->material_count : 1));
-	return mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
+	mesh->parts = mesh->part_count > 0 ? calloc((size_t)mesh->part_count, sizeof(*mesh->parts)) : NULL;
+	return mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials &&
+		(mesh->part_count <= 0 || mesh->parts != NULL);
 }
 
 static void world_rt_source_mesh_free(struct world_rt_source_mesh *mesh)
@@ -1719,6 +1721,7 @@ static void world_rt_source_mesh_free(struct world_rt_source_mesh *mesh)
 	free(mesh->triangles);
 	free(mesh->triangle_materials);
 	free(mesh->materials);
+	free(mesh->parts);
 	memset(mesh, 0, sizeof(*mesh));
 }
 
@@ -2256,6 +2259,10 @@ static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float
 	if (!id)
 		return 0;
 	halo_world_rt_skinned_mesh(id, world_rt.blob, size + skin_size);
+#ifndef HARNESS_H
+	if (mesh->parts && mesh->part_count > 0)
+		halo_world_rt_skinned_parts(id, mesh->parts, (unsigned long)mesh->part_count);
+#endif
 	world_rt.count_triangles += mesh->triangle_count;
 	entry->meshes[0] = (unsigned short)id;
 	entry->skinned = 1;

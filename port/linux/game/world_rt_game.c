@@ -85,6 +85,8 @@ boolean tag_index_is_group(long tag_index, long group_tag);
 void mod_materials_maps(long base_map_tag_index, unsigned int *normal_map, unsigned int *orm_map);
 /* (port/linux/src/xgpu_images.c) */
 unsigned long xgpu_image_serial(unsigned int image);
+/* (port/linux/src/d3d8_device.c) */
+unsigned long halo_world_rt_vb_id(void const *vb_data);
 
 /* ---------- constants */
 
@@ -1529,7 +1531,7 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, i
 material the mesh's next (FALSE: it cannot be read, the mesh not used) */
 static int model_part_add(struct world_rt_source_mesh *mesh, struct model const *model,
 	struct world_rt_model_part const *part, short region, int surfaces, short node_count, int filled, long vertex_room,
-	long triangle_room, long material_room)
+	long triangle_room, long material_room, long part_room)
 {
 	struct vertex_buffer const *vertex_buffer = &part->vertex_buffer;
 	struct triangle_buffer const *triangle_buffer = &part->triangle_buffer;
@@ -1737,9 +1739,18 @@ what it adds) */
 			mesh->triangle_count++;
 		}
 	}
+	if (filled && mesh->parts && mesh->part_count < part_room)
+	{
+		struct world_rt_source_part *sp = &mesh->parts[mesh->part_count];
+
+		sp->vb_id = (unsigned int)halo_world_rt_vb_id(vertices);
+		sp->first_vertex = (unsigned int)first_vertex;
+		sp->vertex_count = (unsigned int)vertex_buffer->count;
+	}
 	IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)vertex_buffer->hardware_format);
 	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)triangle_buffer->hardware_format);
 	mesh->material_count++;
+	mesh->part_count++;
 	return TRUE;
 }
 
@@ -2098,10 +2109,12 @@ static long model_mesh(long definition, short detail, struct world_rt_source_mes
 	struct model const *model;
 	int filled = mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
 	long vertex_room = mesh->vertex_count, triangle_room = mesh->triangle_count, material_room = mesh->material_count;
+	long part_room = mesh->part_count;
 	short region_index, node_index, node_count;
 	int surfaces;
 
 	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
+	mesh->part_count = 0;
 	if (definition == NONE)
 		return 0;
 	/* (a model itself: the first-person weapon's and hands') */
@@ -2162,12 +2175,12 @@ static long model_mesh(long definition, short detail, struct world_rt_source_mes
 						struct world_rt_source_mesh counted;
 
 						memset(&counted, 0, sizeof(counted));
-						model_part_add(&counted, model, part, region_index, surfaces, node_count, FALSE, 0, 0, 0);
+						model_part_add(&counted, model, part, region_index, surfaces, node_count, FALSE, 0, 0, 0, 0);
 						mesh->left_out += counted.triangle_count;
 						continue;
 					}
 					if (!model_part_add(mesh, model, part, region_index, surfaces, node_count, filled, vertex_room,
-						triangle_room, material_room))
+						triangle_room, material_room, part_room))
 						return 0;
 				}
 			}

@@ -81,6 +81,11 @@ static struct
 	/* the distance-field scene's cascades as the window has them (each the
 	first voxel's centre and the voxel, 0 not ready) */
 	float cascades[WORLD_CASCADES][4];
+	/* the currently drawn object's 32-bit datum handle (0 none/FP/structure)
+	for Mode 0 hardware raster single-skinning, and the prepass begin camera */
+	unsigned long object_key;
+	float prepass_camera[4][4];
+	int prepass_camera_valid;
 } world_ao;
 
 /* (read again as the front end takes the settings up between frames,
@@ -783,6 +788,32 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	world_ao_counts_window();
 }
 
+void world_ao_prepass_camera(float const camera[4][4])
+{
+	if (camera)
+	{
+		memcpy(world_ao.prepass_camera, camera, sizeof(world_ao.prepass_camera));
+		world_ao.prepass_camera_valid = 1;
+	}
+	else
+	{
+		world_ao.prepass_camera_valid = 0;
+	}
+}
+
+int world_ao_prepass_begin_camera_get(float camera[4][4])
+{
+	if (!world_ao.prepass_camera_valid || !camera)
+		return 0;
+	memcpy(camera, world_ao.prepass_camera, sizeof(world_ao.prepass_camera));
+	return 1;
+}
+
+unsigned long world_ao_object_key(void)
+{
+	return world_ao.object_key;
+}
+
 int world_ao_prepass_begin(void)
 {
 	/* (its span, whatever the setting and while a map's pipelines are
@@ -844,6 +875,8 @@ int world_ao_prepass_walked(void)
 void world_ao_window_end(void)
 {
 	world_ao.span = WORLD_AO_SPAN_NONE;
+	world_ao.object_key = 0;
+	world_ao.prepass_camera_valid = 0;
 	halo_world_ao_span(WORLD_AO_SPAN_NONE);
 	if (!world_ao.window)
 		return;
@@ -861,6 +894,7 @@ void world_ao_object_begin(long object_index)
 
 	if (!world_ao.window)
 		return;
+	world_ao.object_key = object_index != -1 ? (unsigned long)object_index : 0UL;
 	if (object_index != -1)
 	{
 		/* its slot (its proxies' [1].w, world_proxies_window's: owners[i]
@@ -925,6 +959,7 @@ void world_ao_lightmap_begin(void const *lightmap_bitmap)
 		world_ao_counts.paged++;
 	else
 		world_ao_counts.unpaged++;
+	world_ao.object_key = 0;
 	halo_world_ao_object(WORLD_AO_OWNER_NONE, (float)layer, 0);
 }
 
@@ -943,6 +978,7 @@ void world_ao_first_person(int drawing)
 		WORLD_AO_SPAN_FOUND_FIRST_PERSON : WORLD_AO_SPAN_FIRST_PERSON);
 	if (!world_ao.window)
 		return;
+	world_ao.object_key = 0;
 	halo_world_ao_object(drawing ? WORLD_AO_OWNER_UNLIT : WORLD_AO_OWNER_NONE, 1.0f, drawing ? WORLD_RT_OWNER_FIRST_PERSON : 0);
 }
 

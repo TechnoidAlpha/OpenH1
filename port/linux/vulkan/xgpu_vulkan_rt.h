@@ -16,6 +16,16 @@ Stage 2 / Stage 3 Vulkan ray-tracing interfaces exported by xgpu_vulkan_rt.c:
 
 struct xgpu_world_rt_keyframe_header;
 struct xgpu_world_rt_trs;
+struct xgpu_world_rt_skinned_part;
+
+/* Register a skinned mesh's D3D8 vertex buffer -> concatenated vertex slice
+part table (XGPU_WORLD_AO_MESH_SKINNED_PARTS). */
+void xgpu_vulkan_rt_skinned_parts(uint32_t id, const struct xgpu_world_rt_skinned_part *parts, uint32_t count);
+
+/* Latch previous-frame root transforms for all skinned objects once per game
+frame before xgpu_vulkan_rt_build() so Mode 0 single-skinning emits exact
+motion vectors for both moving and newly stopped actors. */
+void xgpu_vulkan_rt_latch_roots(uint64_t frame_id);
 
 /* Ingest 30 Hz TRS keyframes + per-frame interpolation headers from the stream. */
 void xgpu_vulkan_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, uint32_t count,
@@ -54,6 +64,20 @@ struct xgpu_vulkan_rt_skinned_object
 	float root_transform[3][4];
 };
 int xgpu_vulkan_rt_skinned_object(uint32_t key, struct xgpu_vulkan_rt_skinned_object *out);
+
+/* Query a skinned object's part slice in hit_skinned / hit_skinned_prev by its
+32-bit object key and D3D8 vertex buffer mirror ID (vb_id). Returns 1 if ready
+and matched, 0 otherwise (falling back cleanly to the Xbox vertex shader). */
+struct xgpu_vulkan_rt_skinned_part_info
+{
+	uint32_t skin_base_word;
+	uint32_t vertex_count;
+	int prev_valid;
+	float curr_root_transform[3][4];
+	float prev_root_transform[3][4];
+};
+int xgpu_vulkan_rt_skinned_part_offset(uint32_t key, uint32_t vb_id,
+	struct xgpu_vulkan_rt_skinned_part_info *out);
 
 /* 1 if RT is ready and the active scene contains a structure BSP mesh (same
 check as xgpu_vulkan_rt_store_metadata_only), 0 otherwise (e.g. ui.map). */

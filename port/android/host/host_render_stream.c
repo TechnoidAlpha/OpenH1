@@ -1282,7 +1282,9 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_blast) != mesh->size)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_CLUSTER_PVS && (mesh->count > XGPU_WORLD_RT_CLUSTER_PVS_MAX_WORDS ||
 				(uint64_t)mesh->count * 4u != mesh->size)) ||
-			mesh->kind > XGPU_WORLD_AO_MESH_CLUSTER_PVS ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_SKINNED_PARTS && (mesh->count > XGPU_WORLD_RT_SKINNED_PARTS_MAX ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_skinned_part) != mesh->size)) ||
+			mesh->kind > XGPU_WORLD_AO_MESH_SKINNED_PARTS ||
 			(mesh->size && !data_inside(decoder, start, size, mesh->data, mesh->size)))
 			return XGPU_STREAM_ERROR_BOUNDS;
 		CALL(world_ao_mesh, mesh);

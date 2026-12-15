@@ -821,15 +821,16 @@ static struct
 	(world_ao_twins) */
 	BOOL preparing, twins;
 	/* "ray_traced": the draw's object's owner among the ray-traced scene's
-	instances (0 none: halo_world_ao_object) */
+	instances (0 none: halo_world_ao_object), and its 32-bit object datum handle */
 	unsigned long rays_owner;
+	unsigned long object_key;
 	/* the draws are a two-sided model shader's cards (halo_world_ao_cards) */
 	BOOL cards;
 	/* the pre-pass begun is the window's own walk of its surfaces, played
 	twice (xgpu_backend_world_ao_walk); once it is ended, whether it is
 	played again (halo_world_ao_prepass_walked) */
 	BOOL walk;
-} world_ao = { FALSE, FALSE, WORLD_AO_OWNER_NONE, 1.0f, FALSE, FALSE, FALSE, 2.0f, FALSE, FALSE, 0, FALSE, FALSE };
+} world_ao = { FALSE, FALSE, WORLD_AO_OWNER_NONE, 1.0f, FALSE, FALSE, FALSE, 2.0f, FALSE, FALSE, 0, 0, FALSE, FALSE };
 
 /* display.temporal_aa's motion (port/linux/game/motion_vectors.c,
 halo_motion_*): a window's draws jittered (on) by so many of the game's
@@ -1003,8 +1004,9 @@ void halo_world_ao_window(float const field[2][4], float const parameters[2][4],
 	world_ao.owner = WORLD_AO_OWNER_NONE;
 	world_ao.reference = 1.0f;
 	world_ao.rays_owner = 0;
+	world_ao.object_key = 0;
 	world_ao.cards = FALSE;
-	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO;
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO | DRAW_UNIFORM_DIRTY_MATERIAL;
 	/* (found once a pixel: no more) */
 	if (world_ao.sampled || world_ao.prepass)
 		xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_NONE, 0, NULL);
@@ -1038,7 +1040,8 @@ void halo_world_ao_object(int owner, float reference, unsigned long rays_owner)
 	world_ao.owner = owner;
 	world_ao.reference = reference;
 	world_ao.rays_owner = rays_owner < XGPU_WORLD_AO_INSTANCE_OWNERS ? rays_owner : 0;
-	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO;
+	world_ao.object_key = world_ao_object_key();
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO | DRAW_UNIFORM_DIRTY_MATERIAL;
 }
 
 void halo_world_ao_cards(int cards)
@@ -1134,6 +1137,27 @@ void halo_world_rt_skinned_mesh(unsigned long id, void const *data, unsigned lon
 {
 	if (xgpu_backend_capabilities.ray_queries)
 		xgpu_backend_world_rt_skinned_mesh(id, data, size);
+}
+
+_Static_assert(sizeof(struct world_rt_source_part) == sizeof(struct xgpu_world_rt_skinned_part) &&
+	offsetof(struct world_rt_source_part, vb_id) == offsetof(struct xgpu_world_rt_skinned_part, vb_id) &&
+	offsetof(struct world_rt_source_part, first_vertex) == offsetof(struct xgpu_world_rt_skinned_part, first_vertex) &&
+	offsetof(struct world_rt_source_part, vertex_count) == offsetof(struct xgpu_world_rt_skinned_part, vertex_count),
+	"the ray-traced scene's skinned mesh part table");
+
+void halo_world_rt_skinned_parts(unsigned long id, void const *parts, unsigned long count)
+{
+	if (xgpu_backend_capabilities.ray_queries && parts && count)
+		xgpu_backend_world_rt_skinned_parts(id, (struct xgpu_world_rt_skinned_part const *)parts, count);
+}
+
+unsigned long halo_world_rt_vb_id(void const *vb_data)
+{
+	unsigned long address = (unsigned long)vb_data;
+
+	if (address >= PLATFORM_CONTIGUOUS_BASE && address - PLATFORM_CONTIGUOUS_BASE < PLATFORM_CONTIGUOUS_SIZE)
+		return (address - PLATFORM_CONTIGUOUS_BASE) + 1UL;
+	return 0UL;
 }
 
 _Static_assert(sizeof(struct world_rt_pose) == sizeof(struct xgpu_world_rt_pose) && WORLD_RT_POSES == XGPU_WORLD_RT_POSES &&
@@ -5868,9 +5892,19 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 	}
 	if (!draw_uniforms_serial || (draw_uniform_own_dirty & DRAW_UNIFORM_DIRTY_MATERIAL))
 	{
-		if (!draw_uniforms_serial || !words_equal(draw_material, converted->material, sizeof(converted->material)))
+		float mat[8];
+
+		memcpy(mat, draw_material, sizeof(mat));
+		if (!sky_planet_active)
 		{
-			memcpy(converted->material, draw_material, sizeof(converted->material));
+			unsigned long object_key = world_ao.active ? world_ao.object_key : 0UL;
+
+			mat[3] = (float)(object_key & 0xFFFFUL);
+			mat[7] = (float)((object_key >> 16) & 0xFFFFUL);
+		}
+		if (!draw_uniforms_serial || !words_equal(mat, converted->material, sizeof(converted->material)))
+		{
+			memcpy(converted->material, mat, sizeof(converted->material));
 			changed = TRUE;
 		}
 	}
@@ -10174,10 +10208,20 @@ int halo_world_ao_prepass_begin(void)
 			replay = getenv("HALO_WORLD_AO_NO_REPLAY") == NULL;
 		world_ao.walk = replay;
 	}
-	if (world_ao.walk)
-		(void)xgpu_backend_world_ao_walk(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, NULL);
-	else
-		xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, NULL);
+	{
+		struct xgpu_world_ao_pass begin_pass;
+		const struct xgpu_world_ao_pass *pass_ptr = NULL;
+
+		if (world_ao_prepass_begin_camera_get(begin_pass.camera))
+		{
+			memset(&begin_pass.corners, 0, sizeof(begin_pass) - sizeof(begin_pass.camera));
+			pass_ptr = &begin_pass;
+		}
+		if (world_ao.walk)
+			(void)xgpu_backend_world_ao_walk(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, pass_ptr);
+		else
+			xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, pass_ptr);
+	}
 	return TRUE;
 }
 

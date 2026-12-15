@@ -379,6 +379,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 			sizeof(lt_material_draw_opaque_pt_spirv) / sizeof(uint32_t) },
 		{ "material_draw_model_opaque_pt.frag", lt_material_draw_model_opaque_pt_spirv,
 			sizeof(lt_material_draw_model_opaque_pt_spirv) / sizeof(uint32_t) },
+		{ "material_skinned.vert", lt_material_skinned_vert_spirv,
+			sizeof(lt_material_skinned_vert_spirv) / sizeof(uint32_t) },
 		/* (the same with the check's outputs: HALO_LT_MATERIAL_CHECK) */
 		{ "material_draw_check.frag", lt_material_draw_check_spirv,
 			sizeof(lt_material_draw_check_spirv) / sizeof(uint32_t) },

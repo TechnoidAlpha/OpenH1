@@ -727,6 +727,10 @@ int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation);
 structure_render_lightmaps() BSP walk because the material pass replaces
 all BSP lightmap draws (port/linux/game/world_rt.c) */
 int world_rt_skip_prepass_lightmaps(void);
+/* passes the window's camera basis into world_ao before world_ao_prepass_begin
+so the backend can run frustum-aware RT skinning ahead of Mode 0 G-buffer
+rasterization (port/linux/game/world_ao.c) */
+void world_ao_prepass_camera(float const camera[4][4]);
 /* whether the current fog-screen pass needs the environment BSP walk
 (source/rasterizer/xbox/rasterizer_xbox_environment_fog.c): 0 skip (no active
 fog screen, environment multipass off, or compose already received its ramp

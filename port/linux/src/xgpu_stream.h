@@ -2416,6 +2416,18 @@ potentially visible from cluster c (self-bit c is always set). */
 #define XGPU_WORLD_RT_CLUSTER_PVS_MAX_WORDS \
 	(XGPU_WORLD_RT_CLUSTER_PVS_HEADER_WORDS + \
 	 XGPU_WORLD_RT_CLUSTER_PVS_MAX_CLUSTERS * XGPU_WORLD_RT_CLUSTER_PVS_MAX_ROW_WORDS)
+/* (_SKINNED_PARTS, id = skinned mesh id): part table mapping each D3D8 vertex
+buffer mirror ID (vb_id) to its concatenated vertex slice in the skinned mesh's
+output buffer (hit_skinned / hit_skinned_prev) for Mode 0 hardware raster
+single-skinning (struct xgpu_world_rt_skinned_part, count of them). */
+#define XGPU_WORLD_AO_MESH_SKINNED_PARTS 17u
+#define XGPU_WORLD_RT_SKINNED_PARTS_MAX 256u
+struct xgpu_world_rt_skinned_part
+{
+	uint32_t vb_id;
+	uint32_t first_vertex;
+	uint32_t vertex_count;
+};
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
 animation graph, in no device group, not named by the scripts
@@ -2857,6 +2869,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_frame, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_trs, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_keyframe_header, 40);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_skinned_part, 12);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_rt_keyframes, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_photo_mode, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);

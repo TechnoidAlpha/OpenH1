@@ -211,6 +211,16 @@ struct world_rt_source_material
 	unsigned int transmission;
 };
 
+/* a part of a model's render mesh (world_rt_source_model_mesh): its vertex
+buffer's mirror ID (halo_world_rt_vb_id: 0 none), its first vertex in the
+concatenated mesh, and its vertex count */
+struct world_rt_source_part
+{
+	unsigned int vb_id;
+	unsigned int first_vertex;
+	unsigned int vertex_count;
+};
+
 /* a render mesh as the game has it: its counts (the first opaque_count
 triangles opaque, the rest alpha-tested; left_out the transparent ones not
 in it), and where the arrays are given (room for the counts a call without
@@ -223,6 +233,8 @@ struct world_rt_source_mesh
 	unsigned long (*triangles)[3];
 	unsigned short *triangle_materials;
 	struct world_rt_source_material *materials;
+	long part_count;
+	struct world_rt_source_part *parts;
 };
 
 /* a mesh as drawn as the renderer takes it (halo_world_rt_mesh; as

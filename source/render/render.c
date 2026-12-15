@@ -662,6 +662,7 @@ static void render_window(
 					&parameters.camera.position.x,
 					&parameters.camera.forward.i,
 					&parameters.camera.up.i);
+			world_ao_prepass_camera((float const (*)[4])pass_camera);
 			world_ao_prepassed = world_ao_prepass_begin();
 			world_ao_walked = world_ao_prepassed && world_ao_prepass_walked();
 			if (world_ao_prepassed && !world_ao_walked)

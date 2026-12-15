@@ -1557,6 +1557,27 @@ void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsi
 	world_rt_mesh_kind(id, data, size, XGPU_WORLD_AO_MESH_SKINNED);
 }
 
+void xgpu_backend_world_rt_skinned_parts(unsigned long id, const struct xgpu_world_rt_skinned_part *parts,
+	unsigned long count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open || !id || id >= XGPU_STREAM_WORLD_AO_MESHES || !parts || !count)
+		return;
+	if (count > XGPU_WORLD_RT_SKINNED_PARTS_MAX)
+		count = XGPU_WORLD_RT_SKINNED_PARTS_MAX;
+	size = (uint32_t)(count * sizeof(*parts));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), carried_one(size), &place);
+	record_body->id = (uint32_t)id;
+	record_body->count = (uint32_t)count;
+	record_body->size = size;
+	record_body->data = carry_one(&place, parts, size);
+	record_body->kind = XGPU_WORLD_AO_MESH_SKINNED_PARTS;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count)
 {
 	struct xgpu_stream_world_ao_mesh *record_body;

@@ -328,7 +328,10 @@ default inverses after it), and the poses that changed this frame
 struct xgpu_world_rt_pose;
 struct xgpu_world_rt_keyframe_header;
 struct xgpu_world_rt_trs;
+struct xgpu_world_rt_skinned_part;
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size);
+void xgpu_backend_world_rt_skinned_parts(unsigned long id, const struct xgpu_world_rt_skinned_part *parts,
+	unsigned long count);
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count);
 void xgpu_backend_world_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, unsigned long count,
 	const struct xgpu_world_rt_trs *trs, unsigned long trs_count);

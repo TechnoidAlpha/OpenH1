@@ -57,6 +57,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_material_draw_model_pt_spirv", "material_draw.frag", ["MODEL", "PT_NATIVE"]),
            ("lt_material_draw_opaque_pt_spirv", "material_draw.frag", ["OPAQUE", "PT_NATIVE"]),
            ("lt_material_draw_model_opaque_pt_spirv", "material_draw.frag", ["MODEL", "OPAQUE", "PT_NATIVE"]),
+           # (Wave Next-B: Mode 0 hardware raster single-skinning straight from hit_skinned / hit_skinned_prev)
+           ("lt_material_skinned_vert_spirv", "material_skinned.vert", []),
            # (and with the check's outputs, HALO_LT_MATERIAL_CHECK: its attachments bound)
            ("lt_material_draw_check_spirv", "material_draw.frag", ["CHECK"]),
            ("lt_material_draw_model_check_spirv", "material_draw.frag", ["MODEL", "CHECK"]),

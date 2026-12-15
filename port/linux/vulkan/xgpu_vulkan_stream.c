@@ -116,6 +116,28 @@ _Static_assert(XGPU_SPIRV_RT_HIT_MATERIALS == XGPU_STREAM_WORLD_AO_MESHES * 4u &
 	"the hit table as the shaders read it");
 _Static_assert(XGPU_SPIRV_RT_SKIN_GROUP == XGPU_VULKAN_RT_SKIN_GROUP, "the skinning's groups");
 
+/* (Wave Next-B: Mode 0 hardware raster single-skinning constants block, lt/material_skinned.vert) */
+struct material_skinned_constants
+{
+	float proj[4][4];
+	float prev_proj[4][4];
+	float sc_scale[4];
+	float sc_offset[4];
+	float uv_u[4];
+	float uv_v[4];
+	float uv_detail_flip[4];
+	float curr_root[3][4];
+	float prev_root[3][4];
+	uint32_t skin_meta[4];
+};
+
+_Static_assert(sizeof(struct material_skinned_constants) == 320, "material_skinned.vert std140 constants size");
+_Static_assert(offsetof(struct xgpu_spirv_uniforms, viewport_scale) == 0 &&
+	offsetof(struct xgpu_spirv_uniforms, viewport_offset) == 16 &&
+	offsetof(struct xgpu_spirv_uniforms, screen_offset) == 36 &&
+	offsetof(struct xgpu_spirv_uniforms, depth_bias) == 1156,
+	"material_skinned.vert Draw uniform block offsets");
+
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 {
 	struct xgpu_spirv_module module;
@@ -318,6 +340,7 @@ range it was copied to, for the submission uploaded) */
 struct vertex_source
 {
 	struct xgpu_vulkan_buffer *segment;
+	int32_t segment_id;
 	uint32_t offset;
 	const void *data;
 	uint32_t bytes;
@@ -783,10 +806,15 @@ static struct
 	lighting and occlusion's light, the report's list of the surfaces the
 	material pass does not evaluate) */
 	uint32_t *untagged;
+	/* (Wave Next-B: Mode 0 hardware raster single-skinning straight from hit_skinned / hit_skinned_prev) */
+	VkShaderModule vertex_skinned;
+	int single_skin, single_skin_logged, skinned_active;
+	struct xgpu_vulkan_rt_skinned_part_info skinned_part;
+	uint32_t skinned_minimum;
 	/* (and each structure material's draws this frame: its lightmap
 	passes' twins with inputs, as occluders, none; its material draws) */
 	uint32_t (*counted)[4];
-} material = { .check = -1, .masking_drawn = -1 };
+} material = { .check = -1, .masking_drawn = -1, .single_skin = -1 };
 static int fog_screen_depth_cleared;
 
 /* Forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_GLASS), with
@@ -3960,12 +3988,14 @@ static void stream_set_vertices(void *context, const struct host_render_vertex_i
 		struct vertex_source *to = &stream.streams[index];
 
 		memset(to, 0, sizeof(*to));
+		to->segment_id = -1;
 		if (!(input->present & (1u << index)))
 			continue;
 		stream.strides[index] = (uint16_t)source->stride;
 		if (source->segment >= 0)
 		{
 			to->segment = segment_buffer(source->segment);
+			to->segment_id = source->segment;
 			to->offset = source->offset;
 		}
 		else
@@ -4589,32 +4619,36 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		entry->pixel_shader = decal.blood_fragment;
 	else if (sky_planet)
 		entry->pixel_shader = sky_planet_baked ? sky.planet_sample_fragment : sky.planet_fragment;
-	pipeline.vertex_shader = entry->vertex_shader;
+	pipeline.vertex_shader = material.skinned_active ? material.vertex_skinned : entry->vertex_shader;
 	pipeline.pixel_shader = entry->pixel_shader;
 	pipeline.primitive_class = primitive_class(input->primitive);
 	memset(&draw, 0, sizeof(draw));
-	for (index = 0; index < 16; index++)
 	{
-		const struct xgpu_vulkan_attribute *attribute = &input->attributes[index];
+		uint16_t inputs_mask = material.skinned_active ? (uint16_t)(1u << 4) : entry->inputs;
 
-		if (!(entry->inputs & (1u << index)))
-			continue;
-		if (attribute->format != VK_FORMAT_UNDEFINED)
+		for (index = 0; index < 16; index++)
 		{
-			pipeline.attributes[index] = *attribute;
-			pipeline.strides[attribute->binding] = input->strides[attribute->binding];
-			draw.bindings |= 1u << attribute->binding;
-		}
-		else
-		{
-			/* (the input's value, every vertex the same: a NORMPACKED3
-			input's, its value's bits) */
-			pipeline.attributes[index].format = (stream.definition->key.packed_attributes & (1u << index)) &&
-				!stream.definition->key.immediate ? VK_FORMAT_R32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
-			pipeline.attributes[index].binding = XGPU_VULKAN_BINDING_CONSTANT;
-			pipeline.attributes[index].offset = (uint16_t)(index * 16);
-			pipeline.strides[XGPU_VULKAN_BINDING_CONSTANT] = 0;
-			draw.bindings |= 1u << XGPU_VULKAN_BINDING_CONSTANT;
+			const struct xgpu_vulkan_attribute *attribute = &input->attributes[index];
+
+			if (!(inputs_mask & (1u << index)))
+				continue;
+			if (attribute->format != VK_FORMAT_UNDEFINED)
+			{
+				pipeline.attributes[index] = *attribute;
+				pipeline.strides[attribute->binding] = input->strides[attribute->binding];
+				draw.bindings |= 1u << attribute->binding;
+			}
+			else
+			{
+				/* (the input's value, every vertex the same: a NORMPACKED3
+				input's, its value's bits) */
+				pipeline.attributes[index].format = (stream.definition->key.packed_attributes & (1u << index)) &&
+					!stream.definition->key.immediate ? VK_FORMAT_R32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
+				pipeline.attributes[index].binding = XGPU_VULKAN_BINDING_CONSTANT;
+				pipeline.attributes[index].offset = (uint16_t)(index * 16);
+				pipeline.strides[XGPU_VULKAN_BINDING_CONSTANT] = 0;
+				draw.bindings |= 1u << XGPU_VULKAN_BINDING_CONSTANT;
+			}
 		}
 	}
 	/* (a binding the pipeline reads that has no stream: not drawn) */
@@ -4929,15 +4963,46 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			return 1;
 		}
 		/* (display.temporal_aa: a writer's registers, this frame's and the
-		frame before's, 384: its own upload, never the others') */
+		frame before's, 384: its own upload, never the others'; Wave Next-B:
+		single-skinned models upload only 320 bytes instead of 6,144 bytes) */
 		if (previous_constants)
 		{
-			if (!constants_both_update(entry, serial))
+			if (material.skinned_active)
 			{
-				preparation_end(2, traced);
-				return 1;
+				struct material_skinned_constants *sc = (struct material_skinned_constants *)
+					stream_upload((uint32_t)sizeof(*sc), 256, &previous_range);
+
+				if (!sc)
+				{
+					preparation_end(2, traced);
+					return 1;
+				}
+				memcpy(sc->proj, stream.constants[0], sizeof(sc->proj));
+				memcpy(sc->prev_proj,
+					motion.on ? stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS] : stream.constants[0],
+					sizeof(sc->prev_proj));
+				memcpy(sc->sc_scale, stream.constants[SCREEN_CONVERSION], sizeof(sc->sc_scale));
+				memcpy(sc->sc_offset, stream.constants[SCREEN_CONVERSION + 1], sizeof(sc->sc_offset));
+				memcpy(sc->uv_u, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 83], sizeof(sc->uv_u));
+				memcpy(sc->uv_v, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 82], sizeof(sc->uv_v));
+				memcpy(sc->uv_detail_flip, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 84], sizeof(sc->uv_detail_flip));
+				memcpy(sc->curr_root, material.skinned_part.curr_root_transform, sizeof(sc->curr_root));
+				memcpy(sc->prev_root, material.skinned_part.prev_root_transform, sizeof(sc->prev_root));
+				sc->skin_meta[0] = material.skinned_part.skin_base_word +
+					material.skinned_minimum * XGPU_SPIRV_RT_SKIN_OUT_WORDS;
+				sc->skin_meta[1] = material.skinned_part.vertex_count - material.skinned_minimum - 1u;
+				sc->skin_meta[2] = material.skinned_part.prev_valid ? 1u : 0u;
+				sc->skin_meta[3] = 0u;
 			}
-			previous_range = stream.constants_both_range;
+			else
+			{
+				if (!constants_both_update(entry, serial))
+				{
+					preparation_end(2, traced);
+					return 1;
+				}
+				previous_range = stream.constants_both_range;
+			}
 		}
 		preparation_end(2, traced);
 		if (serial == xgpu_vulkan_serial())
@@ -5633,6 +5698,17 @@ static int pt_primary_active(void)
 {
 	return xgpu_vulkan_lt2_primary_mode() > 0 && xgpu_vulkan_pt_on() && pt_fast_path_on() &&
 		xgpu_vulkan_rt_has_structure() && material.replaces && !(material.check > 0);
+}
+
+static int material_single_skin_on(void)
+{
+	if (material.single_skin < 0)
+	{
+		const char *env = getenv("HALO_PT_SINGLE_SKIN");
+
+		material.single_skin = !(env && *env && atoi(env) == 0);
+	}
+	return material.single_skin;
 }
 
 /* (M7) a map prepared with the material pass in the twins' place: a draw
@@ -9472,6 +9548,9 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 	else if (record->kind == XGPU_WORLD_AO_MESH_INDEXED || record->kind == XGPU_WORLD_AO_MESH_SKINNED)
 		xgpu_vulkan_rt_mesh_indexed(record->id, record->size ? host_pointer(record->data) : NULL, record->size,
 			record->kind == XGPU_WORLD_AO_MESH_SKINNED);
+	else if (record->kind == XGPU_WORLD_AO_MESH_SKINNED_PARTS)
+		xgpu_vulkan_rt_skinned_parts(record->id, record->size ?
+			(const struct xgpu_world_rt_skinned_part *)host_pointer(record->data) : NULL, record->count);
 	else if (record->kind == XGPU_WORLD_AO_MESH_POSES)
 		xgpu_vulkan_rt_poses(record->size ? host_pointer(record->data) : NULL, record->count);
 	else if (record->kind == XGPU_WORLD_AO_MESH_TEXTURES)
@@ -10504,6 +10583,7 @@ static int material_draw(const struct draw_input *input)
 		material.fragment_model_pt = xgpu_vulkan_lt_kernel("material_draw_model_pt.frag");
 		material.fragment_opaque_pt = xgpu_vulkan_lt_kernel("material_draw_opaque_pt.frag");
 		material.fragment_model_opaque_pt = xgpu_vulkan_lt_kernel("material_draw_model_opaque_pt.frag");
+		material.vertex_skinned = xgpu_vulkan_lt_kernel("material_skinned.vert");
 		material.fragment_check = xgpu_vulkan_lt_kernel("material_draw_check.frag");
 		material.fragment_model_check = xgpu_vulkan_lt_kernel("material_draw_model_check.frag");
 		material.check_made = material.check > 0;
@@ -10668,6 +10748,54 @@ static int material_draw(const struct draw_input *input)
 	if (!stream.preparing)
 		material.drawn = 1;
 	stream.definition = &material.definitions[id];
+	/* Wave Next-B: Mode 0 hardware raster single-skinning straight from hit_skinned / hit_skinned_prev */
+	material.skinned_active = 0;
+	material.skinned_minimum = 0;
+	if (!stream.preparing && material_single_skin_on() && material.vertex_skinned &&
+		model && MATERIAL_KIND() == MATERIAL_KIND_MODEL && prepass.pt_native &&
+		material.replaces && !pt_primary_active() && !(material.check > 0) &&
+		!material_fog_needed() && !definition->key.immediate &&
+		(input->present & 1u) && input->sources[0].segment != NULL &&
+		input->sources[0].segment_id >= 0 && input->vertex_offset <= 0 &&
+		input->strides[0] > 0 &&
+		input->attributes[4].format != VK_FORMAT_UNDEFINED &&
+		input->attributes[4].binding == 0 &&
+		!(input->integers & (1u << 4)) &&
+		!(definition->key.packed_attributes & (1u << 4)))
+	{
+		uint32_t key_lo = stream.uniforms.material[3] >= 0.5f ?
+			((uint32_t)(stream.uniforms.material[3] + 0.5f) & 0xFFFFu) : 0u;
+		uint32_t key_hi = stream.uniforms.material[7] >= 0.5f ?
+			((uint32_t)(stream.uniforms.material[7] + 0.5f) & 0xFFFFu) : 0u;
+		uint32_t skin_object_key = key_lo | (key_hi << 16);
+
+		if (skin_object_key != 0u)
+		{
+			uint32_t minimum = (uint32_t)(-input->vertex_offset);
+			uint64_t draw_byte = (uint64_t)(uint32_t)input->sources[0].segment_id * (uint64_t)MIRROR_SEGMENT_SIZE +
+				(uint64_t)input->sources[0].offset;
+			uint64_t min_bytes = (uint64_t)minimum * (uint64_t)input->strides[0];
+
+			if (draw_byte >= min_bytes && (draw_byte - min_bytes) < (uint64_t)UINT32_MAX)
+			{
+				uint32_t vb_id = (uint32_t)(draw_byte - min_bytes) + 1u;
+
+				if (xgpu_vulkan_rt_skinned_part_offset(skin_object_key, vb_id, &material.skinned_part) &&
+					minimum < material.skinned_part.vertex_count)
+				{
+					material.skinned_active = 1;
+					material.skinned_minimum = minimum;
+					if (!material.single_skin_logged)
+					{
+						material.single_skin_logged = 1;
+						host_logf(HOST_LOG_INFO,
+							"vulkan: pt mode 0 single-skinning active (object 0x%08x, vb %u, %u verts, min %u)",
+							skin_object_key, vb_id, material.skinned_part.vertex_count, minimum);
+					}
+				}
+			}
+		}
+	}
 	/* (the map's preparation makes its pipeline first, as the rest; one it
 	did not (a model first lit by a variant of the dynamic lights in play)
 	made on the compilers and the draw left out until it is, a frame or
@@ -10676,6 +10804,29 @@ static int material_draw(const struct draw_input *input)
 	second on b30). Waited for only where frames are fixed: a replay's,
 	exact) */
 	(void)draw_pipeline(input, 0);
+	material.skinned_active = 0;
+	if (stream.preparing && pt_native_use && model && MATERIAL_KIND() == MATERIAL_KIND_MODEL &&
+		material.vertex_skinned && material_single_skin_on() && !definition->key.immediate &&
+		(input->present & 1u) && input->attributes[4].format != VK_FORMAT_UNDEFINED &&
+		input->attributes[4].binding == 0 && !(input->integers & (1u << 4)) &&
+		!(definition->key.packed_attributes & (1u << 4)))
+	{
+		VkShaderModule saved_frag = material.fragment_drawn;
+
+		material.skinned_active = 1;
+		if (material.fragment_model_opaque_pt)
+		{
+			material.fragment_drawn = material.fragment_model_opaque_pt;
+			(void)draw_pipeline(input, 0);
+		}
+		if (material.fragment_model_pt)
+		{
+			material.fragment_drawn = material.fragment_model_pt;
+			(void)draw_pipeline(input, 0);
+		}
+		material.skinned_active = 0;
+		material.fragment_drawn = saved_frag;
+	}
 	if (stream.preparing && pt_native_use && !model && material.fragment_pt)
 	{
 		/* Prepare both glossy and matte (colorWriteMask=0 on PT_MAT) + opaque/alpha-tested 4-MRT
@@ -11538,6 +11689,18 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			xgpu_vulkan_lt_guides(prepass.guides);
 			material.replaces = material_replacing();
 			prim_storage = pt_primary_active();
+			/* Wave Next-B: Build RT skinning + TLAS before Mode 0 G-buffer draws so
+			 * material_skinned.vert reads this frame's hit_skinned / hit_skinned_prev directly. */
+			if (material.replaces && !prim_storage && material_single_skin_on())
+			{
+				if (record->pass.camera[1][0] != 0.0f || record->pass.camera[1][1] != 0.0f ||
+					record->pass.camera[1][2] != 0.0f)
+					xgpu_vulkan_rt_set_camera(record->pass.camera);
+				xgpu_vulkan_rt_latch_roots(sky.frame);
+				xgpu_vulkan_pass_owner("RT BUILD");
+				(void)xgpu_vulkan_rt_build();
+				xgpu_vulkan_pass_owner("G-BUFFER");
+			}
 			/* (the material pass's targets: material_draw; and the check's.
 			Wave 67: omit STORAGE_BIT on raster-only MRTs to restore hardware DCC/FBC.) */
 			material.targets[0] = prepass_image(material.targets[0], material_diffuse_format(), target->width,
