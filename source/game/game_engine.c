@@ -615,6 +615,7 @@ struct network_game *network_game_server_get_game(struct network_game_server *se
 #include "royale.h" /* port: port/linux/game/royale.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
 #include "duel.h" /* port: port/linux/game/duel.c */
+#include "glassed_ai.h" /* port: port/linux/game/glassed_ai.c */
 
 /* network_game_globals.c's */
 boolean network_game_distributed_client(void);
@@ -9560,8 +9561,10 @@ void game_engine_player_added(
 		else
 		{
 			/* port: a free-for-all team is the player's own slot, which stays
-			below the player limit and is the same on every machine */
-			long team_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+			below the player limit and is the same on every machine; in a
+			Glassed game's AI test, 10 + slot, so no player is on the
+			Covenant's team (glassed_ai.c) */
+			long team_index = glassed_ai_free_for_all_team(DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index));
 
 			player->network_player_data.team_index =
 				(char)team_index;

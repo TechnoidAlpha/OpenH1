@@ -59,6 +59,7 @@ and HALO_ROYALE_RETURN_NO_UNIT withholds that player's unit.
 #include "units/units.h"
 #include "units/unit_control_data.h"
 #include "game_modes.h"
+#include "glassed_ai.h"
 #include "network_distributed.h"
 #include "network_standard.h"
 #include "royale.h"
@@ -620,6 +621,8 @@ static boolean royale_initialize_for_new_map(
 
 	royale_rules_reset(&royale.rules);
 	royale_settings_build();
+	/* (Glassed's AI test, its switches read with the settings) */
+	glassed_ai_new_map();
 	csmemset(royale.action_held, 0, sizeof(royale.action_held));
 	csmemset(royale.spawn_requested, 0, sizeof(royale.spawn_requested));
 	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
@@ -733,6 +736,7 @@ void royale_reset(
 	royale_fx_reset();
 	royale_hud_reset();
 	royale_vehicles_reset();
+	glassed_ai_reset();
 }
 
 /* ---- the host's rules each tick */
@@ -1110,6 +1114,7 @@ static void royale_update(
 	royale_fx_tick();
 	royale_hud_tick();
 	royale_vehicles_tick();
+	glassed_ai_tick();
 	csmemset(royale.action_held, 0, sizeof(royale.action_held));
 }
 

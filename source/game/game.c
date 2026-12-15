@@ -122,6 +122,7 @@ struct game_options;
 #include "game/game.h"
 #include "game_modes.h" /* port: port/linux/game/game_modes.c */
 #include "royale_map.h" /* port: port/linux/game/royale_map.c */
+#include "glassed_ai.h" /* port: port/linux/game/glassed_ai.c */
 #include "ai/ai.h"
 #include "bink/bink_playback.h"
 #include "bungie_net/network/transport.h"
@@ -394,8 +395,8 @@ static void game_tick_macro_step(
 	distributed netcode has from the host: its own would fight the host's
 	positions, and could place objects of their own) */
 	/* port: a campaign level played as a multiplayer map has no AI
-	(royale_map.c) */
-	if (royale_map_mode())
+	(royale_map.c), but for a Glassed game's AI test (glassed_ai.c) */
+	if (royale_map_ai_off())
 		;
 	else if (!network_game_distributed_client())
 		profile_scope(game_tick_ai_section, ai_update();)
