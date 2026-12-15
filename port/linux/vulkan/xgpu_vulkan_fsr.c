@@ -952,9 +952,10 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 	const struct xgpu_vulkan_image_description *source, *destination;
 	VkCommandBuffer commands;
 	VkImageBlit blit;
-	int32_t render[2], upscale[2];
-	uint32_t groups_x, groups_y, largest, mips, phases;
-	int staged, direct_output, reset, hdr = frame->hdr != 0, ok = 1;
+	int32_t render[2], upscale[2], dest_rect[2];
+	uint32_t groups_x, groups_y, largest, mips, phases, ctx_dst_w, ctx_dst_h;
+	int staged, direct_output, capped_upscale = 0, reset, hdr = frame->hdr != 0, ok = 1;
+	struct xgpu_vulkan_capabilities fsr_caps;
 	/* (RCAS: only with a sharpness) */
 	int sharpen = frame->sharpness > 0.0f;
 	void *bytes;
@@ -966,8 +967,10 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 	destination = xgpu_vulkan_image_description(frame->destination);
 	render[0] = frame->source[2] - frame->source[0];
 	render[1] = frame->source[3] - frame->source[1];
-	upscale[0] = frame->destination_rectangle[2] - frame->destination_rectangle[0];
-	upscale[1] = frame->destination_rectangle[3] - frame->destination_rectangle[1];
+	dest_rect[0] = frame->destination_rectangle[2] - frame->destination_rectangle[0];
+	dest_rect[1] = frame->destination_rectangle[3] - frame->destination_rectangle[1];
+	upscale[0] = dest_rect[0];
+	upscale[1] = dest_rect[1];
 	if (render[0] < 8 || render[1] < 8 || upscale[0] < 8 || upscale[1] < 8 || frame->source[0] < 0 ||
 		frame->source[1] < 0 || frame->source[2] > (int32_t)source->width || frame->source[3] > (int32_t)source->height ||
 		frame->destination_rectangle[0] < 0 || frame->destination_rectangle[1] < 0 ||
@@ -978,6 +981,46 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 		xgpu_vulkan_image_description(frame->depth)->width != source->width ||
 		xgpu_vulkan_image_description(frame->depth)->height != source->height)
 		return 0;
+	/* Decouple FSR 3.1's internal upscale target from HiDPI swapchains (> 1920x1200) on
+	 * integrated/mobile GPUs when upscaling > 2.5x pixel area (e.g. 1267x792 -> 2880x1800 OLED):
+	 * run FSR 3.1 to an aspect-preserving ~1600x1000 intermediate and linearly blit to the
+	 * native HiDPI swapchain so the HUD stays razor-sharp without burning 16 ms in 5M-px passes. */
+	xgpu_vulkan_capabilities(&fsr_caps);
+	{
+		const char *cap_env = getenv("HALO_FSR_MAX_PIXELS");
+		uint64_t dest_px = (uint64_t)dest_rect[0] * (uint64_t)dest_rect[1];
+		uint64_t render_px = (uint64_t)render[0] * (uint64_t)render[1];
+		uint64_t cap_px = 0;
+
+		if (cap_env && *cap_env)
+			cap_px = (uint64_t)strtoull(cap_env, NULL, 10);
+		else if (!fsr_caps.pt_recommended && dest_px > 1920ull * 1200ull && dest_px * 10ull > render_px * 25ull)
+			cap_px = 1600ull * 1000ull;
+
+		if (cap_px > 0 && dest_px > cap_px)
+		{
+			double sc = sqrt((double)cap_px / (double)dest_px);
+			int32_t cw = ((int32_t)((double)dest_rect[0] * sc + 0.5)) & ~1;
+			int32_t ch = ((int32_t)((double)dest_rect[1] * sc + 0.5)) & ~1;
+
+			if (cw < render[0])
+				cw = (render[0] + 1) & ~1;
+			if (ch < render[1])
+				ch = (render[1] + 1) & ~1;
+			if (cw > dest_rect[0])
+				cw = dest_rect[0];
+			if (ch > dest_rect[1])
+				ch = dest_rect[1];
+			if (cw >= 8 && ch >= 8 && (cw < dest_rect[0] || ch < dest_rect[1]))
+			{
+				upscale[0] = cw;
+				upscale[1] = ch;
+				capped_upscale = 1;
+			}
+		}
+	}
+	ctx_dst_w = capped_upscale ? (uint32_t)upscale[0] : destination->width;
+	ctx_dst_h = capped_upscale ? (uint32_t)upscale[1] : destination->height;
 	garbage_collect();
 	if (!pipelines_make(hdr))
 	{
@@ -993,11 +1036,11 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 	written[0] = frame->destination;
 	commands = xgpu_vulkan_outside_begin(read, 3, written, 1);
 	if (!context->made || context->source_width != source->width || context->source_height != source->height ||
-		context->destination_width != destination->width || context->destination_height != destination->height ||
+		context->destination_width != ctx_dst_w || context->destination_height != ctx_dst_h ||
 		context->color_format != xgpu_vulkan_image_format(frame->color) ||
 		context->depth_format != xgpu_vulkan_image_format(frame->depth))
 	{
-		if (!context_make(commands, context, source->width, source->height, destination->width, destination->height,
+		if (!context_make(commands, context, source->width, source->height, ctx_dst_w, ctx_dst_h,
 			xgpu_vulkan_image_format(frame->color), xgpu_vulkan_image_format(frame->depth)))
 		{
 			if (!fsr.failed_said)
@@ -1015,7 +1058,7 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 	state.odd = (int)(context->frame & 1);
 	/* (the inputs: from the top left corner, where the passes read them) */
 	staged = frame->source[0] != 0 || frame->source[1] != 0;
-	direct_output = fsr_output_direct(frame, destination, sharpen, staged);
+	direct_output = !capped_upscale && fsr_output_direct(frame, destination, sharpen, staged);
 	if (staged)
 	{
 		int made = 0;
@@ -1204,7 +1247,7 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 		if (!direct_output)
 		{
 			memory_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-			if (xgpu_vulkan_image_format(frame->destination) == context->images[IMAGE_OUTPUT].format)
+			if (!capped_upscale && xgpu_vulkan_image_format(frame->destination) == context->images[IMAGE_OUTPUT].format)
 			{
 				VkImageCopy copy;
 
@@ -1233,7 +1276,8 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 				blit.dstOffsets[1].y = frame->destination_rectangle[3];
 				blit.dstOffsets[1].z = 1;
 				fsr.vkCmdBlitImage(commands, context->images[IMAGE_OUTPUT].image, VK_IMAGE_LAYOUT_GENERAL,
-					xgpu_vulkan_image_handle(frame->destination), VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+					xgpu_vulkan_image_handle(frame->destination), VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+					capped_upscale ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 			}
 		}
 		context->frame++;

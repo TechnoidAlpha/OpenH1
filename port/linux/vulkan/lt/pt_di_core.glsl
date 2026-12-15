@@ -865,6 +865,23 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             ? (w_sum / chosen_target) : 0.0;
         if (isnan(W_curr) || isinf(W_curr))
             W_curr = 0.0;
+        // Outdoor sunlit sub-LSB static-lamp culling: on sunlit outdoor terrain (outdoor_sun_dom),
+        // discard distant lamps whose unshadowed radiance is strictly sub-LSB (< 0.0015) so open
+        // canyons never burn temporal/spatial ReSTIR DI + 100m shadow rays on invisible base lights.
+        if (outdoor_sun_dom_out && chosen_cls != WF_DI_CLASS_NONE && (W_curr * chosen_target) < 0.0015)
+        {
+            chosen_cls = WF_DI_CLASS_NONE;
+            W_curr = 0.0;
+            chosen_target = 0.0;
+            empty_static_cell = true;
+        }
+        if (empty_static_cell && (!has_prev || wf_di_rg32_cls(prev_res) == WF_DI_CLASS_NONE))
+        {
+            uint next_m = min(prev_M_hint + 1u, 16u);
+            res_out = uvec2(WF_DI_PACK_NONE,
+                ((next_m & 0x1Fu) << 25u) | WF_DI_PACK_EMPTY_CELL | (gi_defer ? WF_DI_PACK_GI_DEFER : 0u));
+            return true;
+        }
         if (has_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE &&
             (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
         {
