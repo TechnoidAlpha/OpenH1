@@ -183,9 +183,10 @@ uint sharc_load_key(uint word)
 }
 
 // The trace pass also uses the resolve's confidence to schedule live shading.
-bool sharc_query_key(uvec3 key, uint min_samples, uint max_age, out vec3 radiance, out bool stable)
+bool sharc_query_key_n(uvec3 key, uint min_samples, uint max_age, out vec3 radiance, out uint out_n, out bool stable)
 {
     radiance = vec3(0.0);
+    out_n = 0u;
     stable = false;
     for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
     {
@@ -201,6 +202,7 @@ bool sharc_query_key(uvec3 key, uint min_samples, uint max_age, out vec3 radianc
         if (history_n < min_samples || age > max_age)
             return false;
         uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
+        out_n = history_n;
         stable = age <= 1u && history_n >= 24u && sharc_state(resolved_rg) == SHARC_STABLE;
         radiance = max(sharc_unpack_radiance(resolved_rg, resolved_bn), vec3(0.0));
         return true;
@@ -208,13 +210,26 @@ bool sharc_query_key(uvec3 key, uint min_samples, uint max_age, out vec3 radianc
     return false;
 }
 
-bool sharc_query_lod_min(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min_samples, out vec3 radiance)
+bool sharc_query_key(uvec3 key, uint min_samples, uint max_age, out vec3 radiance, out bool stable)
+{
+    uint unused_n;
+    return sharc_query_key_n(key, min_samples, max_age, radiance, unused_n, stable);
+}
+
+bool sharc_query_lod_n(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min_samples, out vec3 radiance, out uint out_n)
 {
     radiance = vec3(0.0);
+    out_n = 0u;
     if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
         return false;
     bool unused;
-    return sharc_query_key(sharc_hash_key_lod(p, face, cam_pos, lod_bias), min_samples, 255u, radiance, unused);
+    return sharc_query_key_n(sharc_hash_key_lod(p, face, cam_pos, lod_bias), min_samples, 255u, radiance, out_n, unused);
+}
+
+bool sharc_query_lod_min(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min_samples, out vec3 radiance)
+{
+    uint unused_n;
+    return sharc_query_lod_n(p, face, cam_pos, lod_bias, min_samples, radiance, unused_n);
 }
 
 bool sharc_query_min(vec3 p, vec3 face, vec3 cam_pos, uint min_samples, out vec3 radiance)

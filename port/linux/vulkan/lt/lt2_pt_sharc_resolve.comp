@@ -75,7 +75,7 @@ void main()
             vec3 scale = max(rad_new, rad_old);
             if (all(lessThanEqual(delta, 0.015 + 0.25 * scale)))
                 state = (previous == SHARC_MATCH || previous == SHARC_STABLE) ? SHARC_STABLE : SHARC_MATCH;
-            else if (n_new >= 8u && any(greaterThan(delta, 0.08 + 0.55 * scale)))
+            else if (n_new >= 12u && any(greaterThan(delta, 0.12 + 0.65 * scale)))
             {
                 // A sustained large change should replace old lighting promptly.
                 // One noisy frame alone keeps the full history weight.
@@ -85,19 +85,21 @@ void main()
             }
         }
 
-        // Soft-clamp per-frame outlier spikes against converged cell history so a single noisy
-        // secondary ray can never flash an entire wall voxel while real lighting changes still adapt.
-        if (hist_n >= 8u)
+        // Soft-clamp per-frame outlier spikes against existing cell history (starting at hist_n >= 2
+        // so sparse dark-alcove cells cannot flash wildly on a single noisy bounce ray) while
+        // confirmed sustained lighting changes (history_limit == 8) still adapt promptly.
+        if (hist_n >= 2u && history_limit > 8u)
         {
             float old_lum = dot(rad_old, vec3(0.2126, 0.7152, 0.0722));
             float new_lum = dot(rad_new, vec3(0.2126, 0.7152, 0.0722));
-            float max_lum = max(old_lum * 3.0, 0.35);
+            float max_lum = hist_n >= 8u ? max(old_lum * 2.2, 0.20) : max(old_lum * 2.8, 0.35);
             if (new_lum > max_lum)
                 rad_new *= max_lum / new_lum;
         }
 
         float prev_w = float(min(hist_n, history_limit));
-        float new_w = float(hist_n >= 8u ? min(n_new, 4u) : min(n_new, max_h));
+        uint max_new_w = history_limit == 8u ? 8u : (hist_n >= 8u ? 2u : 4u);
+        float new_w = float(min(n_new, max_new_w));
         float total_w = prev_w + new_w;
         vec3 rad_out = (rad_old * prev_w + rad_new * new_w) / max(total_w, 1.0);
         uint next_h = min(uint(round(total_w)), max_h);

@@ -785,7 +785,7 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
             }
         }
         vec3 e = rest_e * 0.72;
-#if defined(LT2_REFLECT_WATER_FAST) || (defined(LT2_REFLECT_GLASS_FAST) && defined(LT2_REFLECT_BSP_ONLY))
+#ifdef LT2_REFLECT_WATER_FAST
         e += top0_e + top1_e * 0.72;
 #else
         if (top0_lum > 0.0)
@@ -1264,8 +1264,8 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
                 {
                     vec3 cached_rad;
 #ifdef LT2_REFLECT_WATER_FAST
-                    bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, 1u, cached_rad) ||
-                        (c.t >= 4.0 && sharc_query_lod(p, n, pass.camera[0].xyz, 1, cached_rad));
+                    bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, 8u, cached_rad) ||
+                        (c.t >= 4.0 && sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 8u, cached_rad));
 #else
                     uint min_samples = lt2_reflect_alpha >= 0.06 ? 4u : 8u;
                     bool sharc_hit = sharc_query_min(p, n, pass.camera[0].xyz, min_samples, cached_rad) ||
@@ -1378,41 +1378,51 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         }
 #endif
 #ifdef LT2_REFLECT_GLASS_FAST
-        // Wave 36+: O(1) SHaRC-first BSP glass reflection shading (preferring warm converged voxels
-        // >= 4 samples at primary or coarse LOD before falling back to 2-sample SHaRC or live Light BVH
-        // static lamps, preventing 1-sample white sparkles and black LOD-shell/skinned-character dropouts).
+        // Mirror glass reflections are displayed undenoised at 1x1 sharpness, so direct lighting
+        // must come from deterministic shadowed Light BVH evaluation (zero voxel quantization, zero
+        // LOD-shell snaps, zero disco-ball flicker in dark alcoves). Converged SHaRC (>= 16 samples)
+        // is blended smoothly only for the low-frequency indirect bounce residual.
+        lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
+        vec3 bounce = min(lamp_fill * 0.16, vec3(0.36));
+        vec3 sky_gi = suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0);
         if (sharc_gi_ok)
         {
-            vec3 cached_rad;
-            if (sharc_query_min(p, n, pass.camera[0].xyz, 4u, cached_rad) ||
-                sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 4u, cached_rad) ||
-                sharc_query_min(p, n, pass.camera[0].xyz, 2u, cached_rad) ||
-                sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 2u, cached_rad))
+            vec3 rad0, rad1;
+            uint n0 = 0u, n1 = 0u;
+            bool has0 = sharc_query_lod_n(p, n, pass.camera[0].xyz, 0, 16u, rad0, n0);
+            bool has1 = sharc_query_lod_n(p, n, pass.camera[0].xyz, 1, 16u, rad1, n1);
+            if (has0 || has1)
             {
-                vec3 safe_albedo = max(albedo, vec3(0.18));
-                gi_e = min(max(cached_rad, vec3(0.0)) / safe_albedo, vec3(6.0));
-                had_gi = true;
-                baked = true;
-                sharc_total = true;
+                float w0 = has0 ? smoothstep(16.0, 48.0, float(n0)) : 0.0;
+                vec3 cached_rad = has1 ? mix(rad1, rad0, w0) : rad0;
+                uint eff_n = max(n0, n1);
+                float w_sharc = smoothstep(16.0, 48.0, float(eff_n));
+                vec3 sharc_ind = max(cached_rad - albedo * lamp_e, vec3(0.0)) / max(albedo, vec3(0.22));
+                sharc_ind = min(sharc_ind, vec3(1.5));
+                gi_e = mix(bounce + sky_gi, max(sharc_ind, (bounce + sky_gi) * 0.35), w_sharc);
             }
+            else
+                gi_e = bounce + sky_gi;
         }
-        if (!had_gi)
+        else
         {
-            lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
-            vec3 bounce = min(lamp_fill * 0.16, vec3(0.36));
-#ifndef LT2_REFLECT_BSP_ONLY
-            // Skinned characters & dynamic objects: also probe coarse SHaRC room bounce so shadow
-            // sides pick up surrounding indoor hall lighting instead of dropping dark.
-            vec3 room_rad;
-            if (sharc_query_lod_min(p, n, pass.camera[0].xyz, 1, 2u, room_rad) ||
-                sharc_query_lod_min(p, n, pass.camera[0].xyz, 2, 2u, room_rad))
-                bounce = max(bounce, min(max(room_rad, vec3(0.0)) * 0.85, vec3(0.75)));
+            // Skinned characters & dynamic objects: smoothly blend converged coarse SHaRC room bounce
+            // so shadow sides pick up surrounding hall lighting without binary threshold pops.
+            vec3 r1, r2;
+            uint rn1 = 0u, rn2 = 0u;
+            bool hr1 = sharc_query_lod_n(p, n, pass.camera[0].xyz, 1, 12u, r1, rn1);
+            bool hr2 = sharc_query_lod_n(p, n, pass.camera[0].xyz, 2, 12u, r2, rn2);
+            if (hr1 || hr2)
+            {
+                float wr1 = hr1 ? smoothstep(12.0, 40.0, float(rn1)) : 0.0;
+                vec3 room_rad = hr2 ? mix(r2, r1, wr1) : r1;
+                float w_room = smoothstep(12.0, 40.0, float(max(rn1, rn2)));
+                vec3 room_fill = min(max(room_rad, vec3(0.0)) * 0.85, vec3(0.75));
+                bounce = mix(bounce, max(bounce, room_fill), w_room);
+            }
             gi_e = bounce + (suns ? lt2_sky_irradiance(shaded) * 0.45 : vec3(0.0));
-#else
-            gi_e = bounce + (suns ? lt2_sky_irradiance(shaded) * 0.35 : vec3(0.0));
-#endif
-            had_gi = true;
         }
+        had_gi = true;
 #elif defined(LT2_REFLECT_WATER_FAST)
         if (sharc_gi_ok && c.t >= 3.0)
         {
@@ -1499,9 +1509,9 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
         e += had_gi ? (lamp_e + gi_e) : (lamp_e * 1.15 + min(lamp_fill * 0.08, vec3(0.28)) + gi_e);
         lt2_reflect_kind = had_gi ? vec3(0.0, 1.0, 0.25) : vec3(0.5, 0.5, 0.0);
     }
-#if !defined(LT2_REFLECT_GLASS_FAST) || !defined(LT2_REFLECT_BSP_ONLY)
     if (suns && !baked)
         e += lt2_suns_at(p, n, shaded, wide, shadow_mask);
+#if !defined(LT2_REFLECT_GLASS_FAST) || !defined(LT2_REFLECT_BSP_ONLY)
     // SHaRC total radiance already includes changing lights; skip redundant changing-light
     // shadow rays (and avoid double-counting) when sharc_total resolved the hit.
     if ((flags & LT2_REFLECT_LIGHTS) != 0u && !sharc_total)
