@@ -133,8 +133,8 @@ void main()
                     if (playable)
                     {
                         float bd_lum = wf_luminance(bd);
-                        if (bd_lum > 5.0)
-                            bd *= 5.0 / bd_lum;
+                        if (bd_lum > 14.0)
+                            bd *= 14.0 / bd_lum;
                         float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, roughness));
                         float bs_lum = wf_luminance(bs);
                         if (bs_lum > bs_cap)
@@ -359,12 +359,13 @@ void main()
     {
         if (playable)
         {
-            // NVIDIA DLSS-RR indirect firefly clamping: cap 1-spp diffuse bounce at 5.0 and
+            // NVIDIA DLSS-RR indirect firefly clamping: cap 1-spp diffuse bounce at 14.0 and
             // rough/mid-rough specular at 4.5 while keeping full 14.0 HDR peaks for sharp mirrors
-            // (Master Chief gold visor, chrome) — eliminates dark-corridor single-pixel starfield dots.
+            // (Master Chief gold visor, chrome) — eliminates dark-corridor single-pixel starfield dots
+            // without crushing indirect bounce light in enclosed rooms.
             float bd_lum = wf_luminance(bd);
-            if (bd_lum > 5.0)
-                bd *= 5.0 / bd_lum;
+            if (bd_lum > 14.0)
+                bd *= 14.0 / bd_lum;
             float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, roughness));
             float bs_lum = wf_luminance(bs);
             if (bs_lum > bs_cap)

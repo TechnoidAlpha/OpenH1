@@ -66,6 +66,8 @@ void main()
         vec3 fl_d = vec3(0.0);
         vec3 fl_s = vec3(0.0);
         bool had_chg = false;
+        bool regir_vis_out = (own.seed.w & (WF_FLAG_LAMP_GRID | PT_FLAG_REGIR_VIS)) ==
+            (WF_FLAG_LAMP_GRID | PT_FLAG_REGIR_VIS);
 
 #ifdef LT_RQ_PROCEED_FIRST
         [[dont_unroll]]
@@ -145,7 +147,29 @@ void main()
 
             if (is_di)
             {
-                if (wf_luminance(through) > 0.0)
+                bool vis_hit = wf_luminance(through) > 0.0;
+                if (regir_vis_out && !di_is_sun && tmax > 0.0)
+                {
+                    uint lamp_idx = w4 & 0xFFFFu;
+                    uint lamp_count = lt2_buffers[WF_BUF_LAMP_GRID].words[1u];
+                    if (lt2_buffers[WF_BUF_LAMP_GRID].words[0u] == WF_LAMP_BVH_MAGIC &&
+                        lt2_buffers[WF_BUF_LAMP_GRID].words[5u] != 0u &&
+                        lamp_idx < lamp_count)
+                    {
+                        bool cell_ok;
+                        uint cid = wf_regir_cell_id(origin, face, cell_ok);
+                        if (cell_ok)
+                        {
+                            uint sid = wf_lamp_bvh_subtree(lamp_idx);
+                            uint word_off = (vis_hit ? 0u : 2u) + (sid >> 5u);
+                            uint bit = 1u << (sid & 31u);
+                            uint vidx = cid * 4u + word_off;
+                            if ((lt2_buffers[PT_BUF_REGIR_VIS_CURR].words[vidx] & bit) == 0u)
+                                atomicOr(lt2_buffers[PT_BUF_REGIR_VIS_CURR].words[vidx], bit);
+                        }
+                    }
+                }
+                if (vis_hit)
                 {
                     if (di_is_sun)
                     {
@@ -205,6 +229,24 @@ void main()
         if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
         diffuse = max(diffuse, vec3(0.0));
         specular = max(specular, vec3(0.0));
+
+        // Gentle soft luminance knee ONLY on extreme outlier spikes (lum > 24.0) on
+        // final primary radiance output — never clamping WF_IMG_DI_RES_CURR.
+        if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        {
+            float d_lum = wf_luminance(diffuse);
+            if (d_lum > 24.0)
+            {
+                float d_ex = d_lum - 24.0;
+                diffuse *= (24.0 + d_ex / (1.0 + d_ex * (1.0 / 16.0))) / d_lum;
+            }
+            float s_lum = wf_luminance(specular);
+            if (s_lum > 24.0)
+            {
+                float s_ex = s_lum - 24.0;
+                specular *= (24.0 + s_ex / (1.0 + s_ex * (1.0 / 16.0))) / s_lum;
+            }
+        }
 
         if (prim_rad)
         {

@@ -10,6 +10,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 
 #include "xgpu_vulkan_lt2.h"
 #include "pt/pt_registry.h"
+#include "pt/pt_cluster_pvs.h"
 #include "xgpu_vulkan_lt2_visibility.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_exposure.h"
@@ -61,7 +62,7 @@ _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES + 4)
 once the GPU is done with the submission that last used it */
 #define LT2_POOLS 8
 #define LT2_POOL_SETS 256
-#define LT2_KERNELS_MOST 256
+#define LT2_KERNELS_MOST 320
 /* the sets kept by their slots (a frame's dispatches find the frame
 before's): each made once, reused in place once the GPU is done with it */
 #define LT2_CACHE 2048
@@ -331,7 +332,7 @@ static struct
 	uint32_t di_width, di_height;
 	int di_scale;
 	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_ray_order, *wf_hits, *wf_model_meta,
-		*wf_results, *sharc, *lamp_grid, *regir;
+		*wf_results, *sharc, *lamp_grid, *regir, *regir_cell_pvs, *regir_vis[2];
 	struct xgpu_vulkan_buffer *vis_rb[4];
 	uint64_t vis_rb_serial[4];
 	int vis_rb_probed[4];
@@ -339,13 +340,22 @@ static struct
 	uint32_t sun_probe_frame;
 	float sun_cam_prev[3], sun_fwd_prev[3];
 	int regir_on;
+	int regir_vis_parity, regir_vis_valid;
+	int32_t regir_vis_c0[3], regir_vis_c1[3];
+	uint32_t regir_vis_mesh, regir_vis_lamps;
+	uint64_t regir_vis_gen;
+	int regir_pvs_valid;
+	uint32_t regir_pvs_gen;
+	int32_t regir_pvs_c0[3], regir_pvs_c1[3];
 	int sharc_async_pending;
 	uint32_t sharc_async_params[4];
 	int regir_async_pending, regir_async_in_flight, regir_async_ready;
 	uint32_t regir_async_own[16];
 	float regir_async_eye[3];
-	uint32_t regir_async_mesh, regir_async_lamps;
+	uint32_t regir_async_mesh, regir_async_lamps, regir_async_pvs_gen;
 	uint64_t regir_async_gen;
+	struct xgpu_vulkan_buffer *regir_async_vis_buf;
+	int regir_async_has_pvs;
 	int native_gbuf_on;
 	int wf_ran_this_frame, wf_half_resolve_this_frame, wf_checker_this_frame, wf_quad_this_frame,
 		wf_interleaved_this_frame;
@@ -595,8 +605,15 @@ int xgpu_vulkan_pt_on(void)
 			xgpu_vulkan_lt2_buffer_free(pt.sharc);
 			xgpu_vulkan_lt2_buffer_free(pt.lamp_grid);
 			xgpu_vulkan_lt2_buffer_free(pt.regir);
+			xgpu_vulkan_lt2_buffer_free(pt.regir_cell_pvs);
+			xgpu_vulkan_lt2_buffer_free(pt.regir_vis[0]);
+			xgpu_vulkan_lt2_buffer_free(pt.regir_vis[1]);
 			pt.wf_counts = pt.wf_pixel_map = pt.wf_rays = pt.wf_ray_order = pt.wf_hits = pt.wf_model_meta =
-				pt.wf_results = pt.sharc = pt.lamp_grid = pt.regir = NULL;
+				pt.wf_results = pt.sharc = pt.lamp_grid = pt.regir = pt.regir_cell_pvs = NULL;
+			pt.regir_vis[0] = pt.regir_vis[1] = pt.regir_async_vis_buf = NULL;
+			pt.regir_vis_parity = pt.regir_vis_valid = pt.regir_pvs_valid = 0;
+			pt.regir_async_has_pvs = 0;
+			pt.regir_async_pvs_gen = pt.regir_pvs_gen = 0;
 			pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_ray_order_rays = 0;
 			pt.di_valid = pt.sharc_valid = pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
 			pt.lamp_grid_c0_valid = pt.lamp_grid_c0_building = pt.lamp_grid_c0_slice = pt.lamp_grid_c0_slot = 0;
@@ -4266,7 +4283,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	uint32_t sharc_params[4] = { 0u, 64u, 180u, 0u };
 	int writes_di[8];
 	int writes_di_raygen[20];
-	int writes_di_vis[3];
+	int writes_di_vis[4];
+	int di_vis_wc = 3;
 	int writes_trace[8];
 	int writes_shade_bsp[7];
 	int writes_shade_model[6];
@@ -4492,12 +4510,13 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		}
 	}
 	pt_sun_vis_poll(frame, frame_history, stripe_h, rect_h, &sun_probe_this_frame);
+	int has_sun_early = 0;
 	{
 		static int env_fused_dec = -1;
 		static unsigned env_fused_dec_seen;
-		int has_sun_early = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
-			!pt.sun_absent_this_frame;
 
+		has_sun_early = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
+			!pt.sun_absent_this_frame;
 		if (xgpu_vulkan_lt2_settings_fresh(&env_fused_dec_seen))
 		{
 			const char *v = getenv("HALO_PT_FUSED_DECOUPLED");
@@ -4512,7 +4531,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		use_half_resolve = half_res_buf && use_fused_resolve && (use_restir_gi || use_restir_spec);
 		use_fused_di = pt.fused_di_on && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy;
 		use_fused_decoupled_di = env_fused_dec && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy &&
-			!use_fused_di && !has_sun_early && use_lamp_bvh && (base->read[1] & 32) == 0;
+			!use_fused_di && use_lamp_bvh && (base->read[1] & 32) == 0;
 		use_checker_di = (use_half_resolve || (rr && use_fused_resolve && !use_restir_gi && !use_restir_spec)) &&
 			pt.checker_di_on && !use_fused_di && pt.di_checker;
 	}
@@ -4802,33 +4821,129 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	/* World-Space ReGIR 2-cascade clipmap (4,096 cells x 32 slots x 8 B + 64 B header = 1.00 MiB):
 	 * runs once per frame before Stage 1A (or overlapped on async compute behind the prior frame's
-	 * FSR 4 / DLSS-RR when camera stayed within Cascade 0's 12 wu inner margin). */
+	 * FSR 4 / DLSS-RR when camera stayed within Cascade 0's 12 wu inner margin).
+	 * Fed by exact BSP Cluster PVS masks (PT_BUF_REGIR_CELL_PVS, 64 KB) + 1-frame online
+	 * visibility feedback recorded by lt2_pt_wf_di_vis.comp (PT_BUF_REGIR_VIS_PREV/CURR, 64 KB). */
 	int use_regir = 0;
+	int regir_vis_recording = 0;
+	int regir_vis_curr_idx = pt.regir_vis_parity ^ 1;
+	int32_t regir_c0_grid[3] = { 0, 0, 0 };
+	int32_t regir_c1_grid[3] = { 0, 0, 0 };
+	uint32_t regir_bsp_mesh = frame->common->lane[LT2_LANE_STILL][2];
+	uint32_t regir_lamp_count = xgpu_vulkan_lt2_bake_lamp_count();
 	pt.regir_async_pending = 0;
 	if (pt.regir_on && pt.unified_di_on && use_lamp_bvh && !use_secondary &&
-		xgpu_vulkan_lt2_bake_lamp_count() > 64u)
+		regir_lamp_count > 64u)
 	{
 		const uint32_t regir_bytes = (16u + 4096u * 32u) * 4u;
-		uint32_t bsp_mesh = frame->common->lane[LT2_LANE_STILL][2];
-		uint32_t lamp_count = xgpu_vulkan_lt2_bake_lamp_count();
+		const uint32_t regir_aux_bytes = PT_PVS_REGIR_TOTAL_CELLS * PT_PVS_MASK_WORDS * 4u;
+		const float c0_cell = 3.0f, c1_cell = 12.0f;
+		const float *eye = frame->pass->camera[0];
+		float c0_origin[3], c1_origin[3];
+		uint32_t pvs_gen = pt_cluster_pvs_generation();
+		int have_cell_pvs = 0, have_vis_prev = 0;
+		int vis_prev_idx = pt.regir_vis_parity;
+		uint32_t shift0 = 0u, shift1 = 0u;
+		int use_di_vis_early = pt.unified_di_on && !use_fused_di;
 
-		if (!pt.regir)
+		regir_c0_grid[0] = (int32_t)floorf(eye[0] / c0_cell);
+		regir_c0_grid[1] = (int32_t)floorf(eye[1] / c0_cell);
+		regir_c0_grid[2] = (int32_t)floorf(eye[2] / c0_cell);
+		regir_c1_grid[0] = (int32_t)floorf(eye[0] / c1_cell);
+		regir_c1_grid[1] = (int32_t)floorf(eye[1] / c1_cell);
+		regir_c1_grid[2] = (int32_t)floorf(eye[2] / c1_cell);
+		c0_origin[0] = (float)regir_c0_grid[0] * c0_cell - 8.0f * c0_cell;
+		c0_origin[1] = (float)regir_c0_grid[1] * c0_cell - 8.0f * c0_cell;
+		c0_origin[2] = (float)regir_c0_grid[2] * c0_cell - 4.0f * c0_cell;
+		c1_origin[0] = (float)regir_c1_grid[0] * c1_cell - 8.0f * c1_cell;
+		c1_origin[1] = (float)regir_c1_grid[1] * c1_cell - 8.0f * c1_cell;
+		c1_origin[2] = (float)regir_c1_grid[2] * c1_cell - 4.0f * c1_cell;
+
+		if (!pt.regir || !pt.regir_cell_pvs || !pt.regir_vis[0] || !pt.regir_vis[1])
 		{
 			xgpu_vulkan_buffer_async_hint(1);
-			pt.regir = xgpu_vulkan_lt2_buffer(regir_bytes);
+			if (!pt.regir)
+				pt.regir = xgpu_vulkan_lt2_buffer(regir_bytes);
+			if (!pt.regir_cell_pvs)
+				pt.regir_cell_pvs = xgpu_vulkan_lt2_buffer(regir_aux_bytes);
+			if (!pt.regir_vis[0])
+				pt.regir_vis[0] = xgpu_vulkan_lt2_buffer(regir_aux_bytes);
+			if (!pt.regir_vis[1])
+				pt.regir_vis[1] = xgpu_vulkan_lt2_buffer(regir_aux_bytes);
 			xgpu_vulkan_buffer_async_hint(0);
 		}
 		if (pt.regir)
 		{
 			int reuse_async = 0;
 
-			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_READ, pt.regir);
-			if (pt.regir_async_ready && !frame->cut && pt.regir_async_mesh == bsp_mesh &&
-				pt.regir_async_lamps == lamp_count && pt.regir_async_gen == generation)
+			/* 1. Per-cell BSP Cluster PVS table (64 KB, rebuilt only on cell shift or BSP change). */
+			if (pt_cluster_pvs_ready() && pt.regir_cell_pvs)
 			{
-				float dx = frame->pass->camera[0][0] - pt.regir_async_eye[0];
-				float dy = frame->pass->camera[0][1] - pt.regir_async_eye[1];
-				float dz = frame->pass->camera[0][2] - pt.regir_async_eye[2];
+				if (!pt.regir_pvs_valid || pt.regir_pvs_gen != pvs_gen ||
+					memcmp(pt.regir_pvs_c0, regir_c0_grid, sizeof(regir_c0_grid)) != 0 ||
+					memcmp(pt.regir_pvs_c1, regir_c1_grid, sizeof(regir_c1_grid)) != 0)
+				{
+					static uint32_t regir_pvs_scratch[PT_PVS_REGIR_TOTAL_CELLS * PT_PVS_MASK_WORDS];
+
+					pt_cluster_pvs_build_regir_cells(c0_origin, c0_cell, c1_origin, c1_cell, regir_pvs_scratch);
+					if (xgpu_vulkan_lt2_buffer_write(frame, pt.regir_cell_pvs, 0u,
+						regir_pvs_scratch, regir_aux_bytes))
+					{
+						memcpy(pt.regir_pvs_c0, regir_c0_grid, sizeof(regir_c0_grid));
+						memcpy(pt.regir_pvs_c1, regir_c1_grid, sizeof(regir_c1_grid));
+						pt.regir_pvs_gen = pvs_gen;
+						pt.regir_pvs_valid = 1;
+					}
+				}
+				if (pt.regir_pvs_valid)
+				{
+					xgpu_vulkan_lt2_set_buffer(frame, PT_BUF_REGIR_CELL_PVS, pt.regir_cell_pvs);
+					have_cell_pvs = 1;
+				}
+			}
+
+			/* 2. Online visibility feedback: clear CURR buffer for di_vis; compute PREV shift for regir_build. */
+			if (use_di_vis_early && pt.regir_vis[regir_vis_curr_idx])
+			{
+				xgpu_vulkan_lt2_set_buffer(frame, PT_BUF_REGIR_VIS_CURR, pt.regir_vis[regir_vis_curr_idx]);
+				if (lt2_fill(frame, PT_BUF_REGIR_VIS_CURR, 0u, regir_aux_bytes, 0u, NULL))
+				{
+					wf.seed[3] |= PT_FLAG_REGIR_VIS;
+					writes_di_vis[di_vis_wc++] = LT2_WRITES_BUFFER(PT_BUF_REGIR_VIS_CURR);
+					regir_vis_recording = 1;
+				}
+			}
+			if (pt.regir_vis_valid && !frame->cut && pt.regir_vis[vis_prev_idx] &&
+				pt.regir_vis_mesh == regir_bsp_mesh && pt.regir_vis_lamps == regir_lamp_count &&
+				pt.regir_vis_gen == generation)
+			{
+				int32_t dx0 = regir_c0_grid[0] - pt.regir_vis_c0[0];
+				int32_t dy0 = regir_c0_grid[1] - pt.regir_vis_c0[1];
+				int32_t dz0 = regir_c0_grid[2] - pt.regir_vis_c0[2];
+				int32_t dx1 = regir_c1_grid[0] - pt.regir_vis_c1[0];
+				int32_t dy1 = regir_c1_grid[1] - pt.regir_vis_c1[1];
+				int32_t dz1 = regir_c1_grid[2] - pt.regir_vis_c1[2];
+
+				if (dx0 > -16 && dx0 < 16 && dy0 > -16 && dy0 < 16 && dz0 > -8 && dz0 < 8 &&
+					dx1 > -16 && dx1 < 16 && dy1 > -16 && dy1 < 16 && dz1 > -8 && dz1 < 8)
+				{
+					shift0 = ((uint32_t)(dx0 & 0xFF)) | (((uint32_t)(dy0 & 0xFF)) << 8u) |
+						(((uint32_t)(dz0 & 0xFF)) << 16u);
+					shift1 = ((uint32_t)(dx1 & 0xFF)) | (((uint32_t)(dy1 & 0xFF)) << 8u) |
+						(((uint32_t)(dz1 & 0xFF)) << 16u);
+					xgpu_vulkan_lt2_set_buffer(frame, PT_BUF_REGIR_VIS_PREV, pt.regir_vis[vis_prev_idx]);
+					have_vis_prev = 1;
+				}
+			}
+
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_READ, pt.regir);
+			if (pt.regir_async_ready && !frame->cut && pt.regir_async_mesh == regir_bsp_mesh &&
+				pt.regir_async_lamps == regir_lamp_count && pt.regir_async_gen == generation &&
+				pt.regir_async_pvs_gen == pvs_gen)
+			{
+				float dx = eye[0] - pt.regir_async_eye[0];
+				float dy = eye[1] - pt.regir_async_eye[1];
+				float dz = eye[2] - pt.regir_async_eye[2];
 
 				if (dx * dx + dy * dy + dz * dz <= 144.0f)
 					reuse_async = 1;
@@ -4840,9 +4955,13 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			{
 				uint32_t regir_groups[3] = { (4096u * 32u) / 64u, 1u, 1u };
 				int writes_regir[1] = { LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_READ) };
+				struct pt_wf_args wf_regir = wf;
 
-				if (xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_regir_build.comp", regir_groups, &wf, sizeof(wf),
-					writes_regir, 1))
+				wf_regir.wf[0] = (have_cell_pvs ? 1u : 0u) | (have_vis_prev ? 2u : 0u);
+				wf_regir.wf[1] = have_vis_prev ? shift0 : 0u;
+				wf_regir.wf[2] = have_vis_prev ? shift1 : 0u;
+				if (xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_regir_build.comp", regir_groups, &wf_regir,
+					sizeof(wf_regir), writes_regir, 1))
 					use_regir = 1;
 			}
 			if (use_regir && xgpu_vulkan_async_images_available() &&
@@ -4851,13 +4970,19 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				struct pt_wf_args next_wf = wf;
 
 				next_wf.seed[0] = wf.seed[0] + 1u;
+				next_wf.wf[0] = (have_cell_pvs ? 1u : 0u) | (regir_vis_recording ? 2u : 0u);
+				next_wf.wf[1] = 0u;
+				next_wf.wf[2] = 0u;
 				memcpy(pt.regir_async_own, &next_wf, sizeof(pt.regir_async_own));
-				pt.regir_async_eye[0] = frame->pass->camera[0][0];
-				pt.regir_async_eye[1] = frame->pass->camera[0][1];
-				pt.regir_async_eye[2] = frame->pass->camera[0][2];
-				pt.regir_async_mesh = bsp_mesh;
-				pt.regir_async_lamps = lamp_count;
+				pt.regir_async_eye[0] = eye[0];
+				pt.regir_async_eye[1] = eye[1];
+				pt.regir_async_eye[2] = eye[2];
+				pt.regir_async_mesh = regir_bsp_mesh;
+				pt.regir_async_lamps = regir_lamp_count;
 				pt.regir_async_gen = generation;
+				pt.regir_async_pvs_gen = pvs_gen;
+				pt.regir_async_has_pvs = have_cell_pvs;
+				pt.regir_async_vis_buf = regir_vis_recording ? pt.regir_vis[regir_vis_curr_idx] : NULL;
 				pt.regir_async_pending = 1;
 			}
 		}
@@ -4874,13 +4999,15 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			return 0;
 
 		/* Select one producer/consumer pair. Specialize lt2_pt_wf_di_unified.comp on
-		 * (rr_guides | (use_vis_mask << 1) | (use_regir << 2)) so AMD/non-RR drops dead DLSS-RR
-		 * VGPRs and ReGIR compiles out the 8x8 tile visibility barrier & node_masks loads. */
+		 * (rr_guides | (use_vis_mask << 1) | (use_regir << 2) | (has_sun << 3)) so AMD/non-RR drops
+		 * dead DLSS-RR VGPRs, ReGIR compiles out the 8x8 tile visibility barrier, and indoor scenes
+		 * compile out outdoor_sun_dom completely. */
 		{
 			char di_key[64];
 			uint32_t di_spec = (fuse_rr_guides ? 1u : 0u) |
-				((!use_regir && use_lamp_bvh && xgpu_vulkan_lt2_bake_lamp_count() > 512u) ? 2u : 0u) |
-				(use_regir ? 4u : 0u);
+				((!use_regir && use_lamp_bvh && regir_lamp_count > 512u) ? 2u : 0u) |
+				(use_regir ? 4u : 0u) |
+				(has_sun_early ? 8u : 0u);
 			uint32_t di_groups[3] = {
 				use_checker_di ? (((rect_w + 1u) / 2u + 7u) / 8u) : groups[0],
 				use_quad_di ? (((rect_h + 1u) / 2u + 7u) / 8u) : groups[1], 1u
@@ -4982,7 +5109,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 						(use_ray_sort ? 4u : 0u) |
 						(rr ? 8u : 0u) |
 						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u) |
-						(use_regir ? 32u : 0u);
+						(use_regir ? 32u : 0u) |
+						(has_sun ? 64u : 0u);
 
 					di_shade_kernel = pt_kernel_key(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_spec,
 						di_shade_key, sizeof(di_shade_key));
@@ -5011,7 +5139,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 					return 0;
 				if (use_di_vis &&
 					!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_di_vis.comp",
-						slot_counts, 276u * 4u, &wf, sizeof(wf), writes_di_vis, 3))
+						slot_counts, 276u * 4u, &wf, sizeof(wf), writes_di_vis, di_vis_wc))
 					return 0;
 			}
 			if (use_ser)
@@ -5237,6 +5365,16 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	pt.di_parity = curr_idx;
 	pt.di_valid = 1;
 	pt.wf_ran_this_frame = 1;
+	if (regir_vis_recording)
+	{
+		pt.regir_vis_parity = regir_vis_curr_idx;
+		pt.regir_vis_valid = 1;
+		memcpy(pt.regir_vis_c0, regir_c0_grid, sizeof(regir_c0_grid));
+		memcpy(pt.regir_vis_c1, regir_c1_grid, sizeof(regir_c1_grid));
+		pt.regir_vis_mesh = regir_bsp_mesh;
+		pt.regir_vis_lamps = regir_lamp_count;
+		pt.regir_vis_gen = generation;
+	}
 	pt_di_remember(frame, number, generation);
 	if (use_secondary)
 	{
@@ -5938,6 +6076,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				{
 					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_STILL + 1] = xgpu_vulkan_lt2_bake_lamps();
 					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_MOVERS + 0] = xgpu_vulkan_lt2_bake_lamp_bvh();
+					if (pt.regir_async_has_pvs && pt.regir_cell_pvs)
+						lt2_air_kept_internal.buffers[PT_BUF_REGIR_CELL_PVS] = pt.regir_cell_pvs;
+					if (pt.regir_async_vis_buf)
+						lt2_air_kept_internal.buffers[PT_BUF_REGIR_VIS_PREV] = pt.regir_async_vis_buf;
 				}
 				lt2_air_kept_internal.uniforms = internal.uniforms;
 				lt2_air_kept_internal.uniforms_serial = internal.uniforms_serial;

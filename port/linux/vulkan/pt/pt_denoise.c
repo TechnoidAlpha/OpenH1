@@ -1,0 +1,302 @@
+/*
+PT_DENOISE.C
+
+Host driver for the native FP16 ReBLUR temporal + multi-pass A-Trous denoiser
+(lt2_pt_reblur_temporal.comp + lt2_pt_reblur_atrous.comp@0/@1).
+Strict C89 (-std=gnu89).
+*/
+
+#include "pt_denoise.h"
+#include "pt_slots.h"
+#include "xgpu_vulkan_lt2.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+struct pt_reblur_own
+{
+	uint32_t seed[4];
+	int32_t full_corners[4];
+};
+
+static void pt_denoise_unbind_temps(struct xgpu_vulkan_lt2_frame *frame, int unbind_decal, int unbind_compose)
+{
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_PREV, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_PREV, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_PREV, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_PREV, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_CURR, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_CURR, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_CURR, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, NULL);
+	if (unbind_decal)
+		xgpu_vulkan_lt2_set_image(frame, PT_IMG_DECAL_LIGHT, NULL);
+	if (unbind_compose)
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, NULL);
+}
+
+int pt_denoise_enabled(void)
+{
+	static unsigned gen;
+	static int cached = 1;
+	const char *env;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&gen))
+	{
+		env = getenv("HALO_PT_REBLUR");
+		cached = (env && strcmp(env, "0") == 0) ? 0 : 1;
+	}
+	return cached;
+}
+
+static int pt_denoise_pass_count(void)
+{
+	static unsigned gen;
+	static int cached_passes;
+	const char *env;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&gen) || cached_passes == 0)
+	{
+		env = getenv("HALO_PT_REBLUR_PASSES");
+		if (env && strcmp(env, "2") == 0)
+			cached_passes = 2;
+		else if (env && strcmp(env, "3") == 0)
+			cached_passes = 3;
+		else
+			cached_passes = xgpu_vulkan_prefer_wave32() ? 2 : 3;
+	}
+	return cached_passes;
+}
+
+struct xgpu_vulkan_image *pt_denoise_run(
+	struct xgpu_vulkan_lt2_frame *frame,
+	struct xgpu_vulkan_image *raw,
+	struct xgpu_vulkan_image *compose_into,
+	int compose_clear,
+	int compose_air,
+	const int32_t full_corners[4],
+	int wf_surf,
+	uint32_t wf_max_rays,
+	int *composed_out)
+{
+	static struct xgpu_vulkan_image *reblur_diff[2];
+	static struct xgpu_vulkan_image *reblur_spec[2];
+	static struct xgpu_vulkan_image *reblur_mom[2];
+	static struct xgpu_vulkan_image *reblur_len[2];
+	static struct xgpu_vulkan_image *atrous_diff[2];
+	static struct xgpu_vulkan_image *atrous_spec[2];
+	static struct xgpu_vulkan_image *light_out;
+	static uint32_t width, height, parity;
+	static int32_t rectangle[4];
+	static unsigned generation;
+	static uint64_t last;
+	static int valid, last_wf_surf;
+
+	uint64_t number;
+	uint32_t next;
+	int spec_wf;
+	uint32_t checker_phase;
+	uint32_t mode_flags;
+	uint32_t reuse;
+	struct pt_reblur_own own;
+	struct xgpu_vulkan_capabilities caps;
+	uint8_t r11_fmt;
+	int fuse_compose;
+	int interleaved_light;
+	int pass_count;
+	int in_idx;
+	int i;
+	struct xgpu_vulkan_image *decal_light;
+	uint32_t groups[3];
+	const uint32_t steps[3] = { 1u, 2u, 4u };
+	const int written_p1[6] = {
+		PT_IMG_REBLUR_DIFF_CURR,
+		PT_IMG_REBLUR_SPEC_CURR,
+		PT_IMG_REBLUR_MOM_CURR,
+		PT_IMG_REBLUR_LEN_CURR,
+		PT_IMG_ATROUS_DIFF_OUT,
+		PT_IMG_ATROUS_SPEC_OUT
+	};
+	const int written_mid[2] = {
+		PT_IMG_ATROUS_DIFF_OUT,
+		PT_IMG_ATROUS_SPEC_OUT
+	};
+	int written_last[2];
+	int written_last_count;
+
+	if (composed_out)
+		*composed_out = 0;
+	if (!frame)
+		return NULL;
+
+	spec_wf = wf_surf & 0xFF;
+	if (spec_wf == 0)
+		return NULL;
+
+	number = xgpu_vulkan_frame_number();
+	next = parity ^ 1u;
+	checker_phase = (uint32_t)((wf_surf >> 8) & 3) << REBLUR_PHASE_SHIFT;
+
+	mode_flags = REBLUR_FLAG_WF_SURF;
+	if (spec_wf >= 15)
+		mode_flags |= REBLUR_FLAG_QUAD_DI | REBLUR_FLAG_HALF_UP;
+	else if (spec_wf >= 7)
+		mode_flags |= REBLUR_FLAG_CHECKER_DI | REBLUR_FLAG_HALF_UP;
+	else if (spec_wf >= 3)
+		mode_flags |= REBLUR_FLAG_HALF_UP;
+
+	reuse = (uint32_t)(valid && !frame->cut && number == last + 1 &&
+		width == frame->width && height == frame->height &&
+		spec_wf == last_wf_surf &&
+		!memcmp(rectangle, frame->rectangle, sizeof(rectangle)) &&
+		reblur_diff[parity] != NULL && reblur_spec[parity] != NULL &&
+		reblur_mom[parity] != NULL && reblur_len[parity] != NULL);
+
+	if (xgpu_vulkan_lt2_settings_fresh(&generation))
+		reuse = 0u;
+	valid = 0;
+
+	xgpu_vulkan_capabilities(&caps);
+	r11_fmt = caps.r11g11b10f_material ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F;
+
+	fuse_compose = 0;
+	if (compose_into && xgpu_vulkan_image_storage(compose_into) && frame->scale == 1)
+	{
+		const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(compose_into);
+
+		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
+			fuse_compose = 1;
+	}
+	interleaved_light = (spec_wf >= 15 && fuse_compose);
+
+	reblur_diff[next] = xgpu_vulkan_lt2_image(reblur_diff[next], r11_fmt, frame->width, frame->height);
+	reblur_spec[next] = xgpu_vulkan_lt2_image(reblur_spec[next], r11_fmt, frame->width, frame->height);
+	reblur_mom[next] = xgpu_vulkan_lt2_image(reblur_mom[next], XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], XGPU_VULKAN_FORMAT_R8_UINT, frame->width, frame->height);
+	atrous_diff[0] = xgpu_vulkan_lt2_image(atrous_diff[0], XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	atrous_diff[1] = xgpu_vulkan_lt2_image(atrous_diff[1], XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	atrous_spec[0] = xgpu_vulkan_lt2_image(atrous_spec[0], XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	atrous_spec[1] = xgpu_vulkan_lt2_image(atrous_spec[1], XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	light_out = xgpu_vulkan_lt2_image(light_out, r11_fmt,
+		2u * frame->width, frame->height + (interleaved_light ? 0u : 1u));
+
+	if (!reblur_diff[next] || !reblur_spec[next] || !reblur_mom[next] || !reblur_len[next] ||
+		!atrous_diff[0] || !atrous_diff[1] || !atrous_spec[0] || !atrous_spec[1] || !light_out)
+		return NULL;
+
+	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8u;
+	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8u;
+	groups[2] = 1u;
+
+	memset(&own, 0, sizeof(own));
+	own.seed[0] = reuse;
+	own.seed[1] = wf_max_rays;
+	own.seed[2] = (uint32_t)frame->rectangle[1];
+	own.seed[3] = mode_flags | checker_phase;
+	if (full_corners)
+		memcpy(own.full_corners, full_corners, sizeof(own.full_corners));
+
+	/* Pass 1: Temporal accumulation, virtual specular reprojection, antilag & variance. */
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FINAL, raw);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_PREV, reuse ? reblur_diff[parity] : NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_PREV, reuse ? reblur_spec[parity] : NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_PREV, reuse ? reblur_mom[parity] : NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_PREV, reuse ? reblur_len[parity] : NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_CURR, reblur_diff[next]);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, reblur_spec[next]);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_CURR, reblur_mom[next]);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_CURR, reblur_len[next]);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, atrous_diff[0]);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, atrous_spec[0]);
+
+	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_reblur_temporal.comp", groups,
+		&own, sizeof(own), written_p1, 6))
+	{
+		pt_denoise_unbind_temps(frame, 0, 0);
+		return NULL;
+	}
+
+	/* Unbind write-only Pass-1 persistent color slots before A-Trous ping-pong; keep
+	 * PT_IMG_REBLUR_MOM_CURR (t_hit_spec) and PT_IMG_REBLUR_LEN_CURR (history lengths) bound. */
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_CURR, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_PREV, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_PREV, NULL);
+
+	/* Passes 2..N: Multi-pass A-Trous spatial denoising (+ fused compose on final pass). */
+	pass_count = pt_denoise_pass_count();
+	in_idx = 0;
+	decal_light = NULL;
+
+	for (i = 0; i < pass_count; ++i)
+	{
+		int is_last = (i == pass_count - 1);
+		int out_idx = in_idx ^ 1;
+
+		xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_PREV, atrous_diff[in_idx]);
+		xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_PREV, atrous_spec[in_idx]);
+
+		own.seed[0] = (uint32_t)i;
+		own.seed[1] = (uint32_t)pass_count;
+		own.seed[2] = steps[i];
+
+		if (!is_last)
+		{
+			own.seed[3] = mode_flags;
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, atrous_diff[out_idx]);
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, atrous_spec[out_idx]);
+			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_reblur_atrous.comp@0", groups,
+				&own, sizeof(own), written_mid, 2))
+			{
+				pt_denoise_unbind_temps(frame, 0, 0);
+				return NULL;
+			}
+			in_idx = out_idx;
+		}
+		else
+		{
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, NULL);
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, NULL);
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_LIGHT_NOW, light_out);
+
+			own.seed[3] = mode_flags | (interleaved_light ? REBLUR_FLAG_INTERLEAVED : 0u);
+			written_last[0] = PT_IMG_LIGHT_NOW;
+			written_last_count = 1;
+
+			if (fuse_compose)
+			{
+				decal_light = xgpu_vulkan_lt2_decal_light();
+				own.seed[3] |= REBLUR_FLAG_COMPOSE_OUT |
+					(compose_clear ? REBLUR_FLAG_COMPOSE_CLEAR : 0u) |
+					(compose_air ? REBLUR_FLAG_COMPOSE_AIR : 0u) |
+					(decal_light ? PT_FLAG_DECAL_LIGHT : 0u);
+				if (decal_light)
+					xgpu_vulkan_lt2_set_image(frame, PT_IMG_DECAL_LIGHT, decal_light);
+				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, compose_into);
+				written_last[written_last_count++] = LT2_IMAGE_COMPOSE_OUT;
+			}
+
+			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_reblur_atrous.comp@1", groups,
+				&own, sizeof(own), written_last, written_last_count))
+			{
+				pt_denoise_unbind_temps(frame, decal_light != NULL, fuse_compose);
+				return NULL;
+			}
+		}
+	}
+
+	pt_denoise_unbind_temps(frame, decal_light != NULL, fuse_compose);
+	if (fuse_compose && composed_out)
+		*composed_out = 1;
+
+	parity = next;
+	width = frame->width;
+	height = frame->height;
+	memcpy(rectangle, frame->rectangle, sizeof(rectangle));
+	last = number;
+	last_wf_surf = spec_wf;
+	valid = 1;
+	return light_out;
+}

@@ -20,8 +20,11 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		PT_K_WF_DI_UNIFIED,
 		"lt2_pt_wf_di_unified.comp",
 		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
-		{ 0x0u, 0x2u, 0x4u, 0x1u, 0x3u, 0x5u },
-		6
+		{
+			0x0u, 0x2u, 0x4u, 0x8u, 0xau, 0xcu,
+			0x1u, 0x3u, 0x5u, 0x9u, 0xbu, 0xdu
+		},
+		12
 	},
 	{
 		PT_K_WF_REGIR_BUILD,
@@ -77,9 +80,12 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		{
 			0x0u, 0x2u, 0x3u, 0x10u, 0x12u, 0x13u,
 			0x20u, 0x22u, 0x23u, 0x30u, 0x32u, 0x33u,
-			0xbu, 0x1bu, 0x2bu, 0x3bu
+			0x40u, 0x42u, 0x43u, 0x50u, 0x52u, 0x53u,
+			0x60u, 0x62u, 0x63u, 0x70u, 0x72u, 0x73u,
+			0xbu, 0x1bu, 0x2bu, 0x3bu,
+			0x4bu, 0x5bu, 0x6bu, 0x7bu
 		},
-		16
+		32
 	},
 	{
 		PT_K_WF_DI_FUSED,
@@ -266,7 +272,7 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		0
 	},
 
-	/* PT resolve & guides */
+	/* PT resolve, ReBLUR denoiser & guides */
 	{
 		PT_K_RESOLVE_QUAD,
 		"lt2_pt_resolve_quad.comp",
@@ -280,6 +286,20 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
 		{ 0x7u, 0x3u, 0x1u, 0x0u },
 		4
+	},
+	{
+		PT_K_REBLUR_TEMPORAL,
+		"lt2_pt_reblur_temporal.comp",
+		PT_KF_WAVE32,
+		{ 0u },
+		0
+	},
+	{
+		PT_K_REBLUR_ATROUS,
+		"lt2_pt_reblur_atrous.comp",
+		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		{ 0x0u, 0x1u },
+		2
 	},
 	{
 		PT_K_MEAN,
@@ -566,15 +586,20 @@ void pt_registry_prepare_glass(void)
 void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wave32,
 	int ray_sort, int fused_di, int restir_gi_or_spec, int sharc, int sources_only)
 {
-	static const uint32_t di_unified_base[3] = { 0x0u, 0x2u, 0x4u };
-	static const uint32_t di_unified_rr[3] = { 0x1u, 0x3u, 0x5u };
+	static const uint32_t di_unified_base[6] = { 0x0u, 0x2u, 0x4u, 0x8u, 0xau, 0xcu };
+	static const uint32_t di_unified_rr[6] = { 0x1u, 0x3u, 0x5u, 0x9u, 0xbu, 0xdu };
 	static const uint32_t shade_dec_base[8] = { 0x0u, 0x1u, 0x2u, 0x3u, 0x10u, 0x11u, 0x12u, 0x13u };
 	static const uint32_t shade_dec_rr[8] = { 0x8u, 0x9u, 0xau, 0xbu, 0x18u, 0x19u, 0x1au, 0x1bu };
-	static const uint32_t fused_dec_base[12] = {
+	static const uint32_t fused_dec_base[24] = {
 		0x0u, 0x2u, 0x3u, 0x10u, 0x12u, 0x13u,
-		0x20u, 0x22u, 0x23u, 0x30u, 0x32u, 0x33u
+		0x20u, 0x22u, 0x23u, 0x30u, 0x32u, 0x33u,
+		0x40u, 0x42u, 0x43u, 0x50u, 0x52u, 0x53u,
+		0x60u, 0x62u, 0x63u, 0x70u, 0x72u, 0x73u
 	};
-	static const uint32_t fused_dec_rr[4] = { 0xbu, 0x1bu, 0x2bu, 0x3bu };
+	static const uint32_t fused_dec_rr[8] = {
+		0xbu, 0x1bu, 0x2bu, 0x3bu,
+		0x4bu, 0x5bu, 0x6bu, 0x7bu
+	};
 	static const uint32_t fused_di_base[2] = { 0x32u, 0x33u };
 	static const uint32_t air_pt_specs[8] = { 0x1u, 0x3u, 0x5u, 0x7u, 0x9u, 0xbu, 0xdu, 0xfu };
 	static const uint32_t air_hybrid_specs[8] = { 0x0u, 0x2u, 0x4u, 0x6u, 0x8u, 0xau, 0xcu, 0xeu };
@@ -599,9 +624,9 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			if (unified_di_on)
 			{
 				/* Always prepare non-RR variants so DLSS <-> SMAA toggles never stall. */
-				pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_base, 3);
+				pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_base, 6);
 				if (rr_capable)
-					pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_rr, 3);
+					pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_rr, 6);
 				pt_prepare_one(PT_K_WF_REGIR_BUILD);
 				pt_prepare_one(PT_K_WF_DI_SHADE_UNIFIED);
 				pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_dec_base, 8);
@@ -619,9 +644,9 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				}
 				if (fused_dec_on)
 				{
-					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 12);
+					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 24);
 					if (rr_capable)
-						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr, 4);
+						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr, 8);
 				}
 				pt_prepare_one(PT_K_WF_DI_VIS);
 			}
@@ -670,6 +695,8 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 		}
 		pt_prepare_one(PT_K_RESOLVE_QUAD);
 		pt_prepare_all_specs(PT_K_RESOLVE);
+		pt_prepare_one(PT_K_REBLUR_TEMPORAL);
+		pt_prepare_all_specs(PT_K_REBLUR_ATROUS);
 		pt_prepare_one(PT_K_MEAN);
 		if (rr_capable)
 			pt_prepare_one(PT_K_GUIDES);

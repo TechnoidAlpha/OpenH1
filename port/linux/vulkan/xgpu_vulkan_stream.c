@@ -76,6 +76,7 @@ its swapchain.
 #include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_stream.h"
 #include "xgpu_vulkan_textures.h"
+#include "pt/pt_cluster_pvs.h"
 #ifdef HALO_VR
 #include "host_vulkan_vr.h"
 #endif
@@ -8177,17 +8178,39 @@ static struct xgpu_dynamic_lights_block lights_block;
 /* when the world last came (seconds of the monotonic clock) */
 static double lights_world_given;
 
+static void lights_world_publish_pvs_boxes(void)
+{
+	float boxes[XGPU_DYNAMIC_LIGHTS_CLUSTERS][6];
+	uint32_t c;
+
+	if (!lights_world.bounded || !lights_world.box)
+		return;
+	for (c = 0u; c < XGPU_DYNAMIC_LIGHTS_CLUSTERS; c++)
+	{
+		boxes[c][0] = lights_world.box[c].lower[0];
+		boxes[c][1] = lights_world.box[c].lower[1];
+		boxes[c][2] = lights_world.box[c].lower[2];
+		boxes[c][3] = lights_world.box[c].upper[0];
+		boxes[c][4] = lights_world.box[c].upper[1];
+		boxes[c][5] = lights_world.box[c].upper[2];
+	}
+	pt_cluster_pvs_set_world_tree(NULL, 0u, XGPU_DYNAMIC_LIGHTS_CLUSTERS, (const float (*)[6])boxes);
+}
+
 /* the world's boxes and groups, once their thread has made them
 (stream_dynamic_lights_world's convert_later): until then every light is
 walked */
 static void lights_world_take(void)
 {
 	if (xgpu_dynamic_lights_world_take(&lights_world) && lights_world.bounded)
+	{
 		host_logf(HOST_LOG_INFO, "vulkan: the dynamic lights' world: %u boxes in %u groups (%u bytes), taken %.3f ms "
 			"after it came %s", lights_world.first[XGPU_DYNAMIC_LIGHTS_CLUSTERS],
 			lights_world.group_count, lights_world.group_bytes,
 			(host_load_trace_clock(CLOCK_MONOTONIC) - lights_world_given) * 1000.0,
 			lights_world.from_cache ? "(loaded from disk cache)" : "(made on a thread of their own)");
+		lights_world_publish_pvs_boxes();
+	}
 }
 
 /* HALO_LIGHTS_WORLD_VERIFY: each frame's walk mask found again by testing
@@ -8348,6 +8371,7 @@ static void lights_restart(void)
 			xgpu_vulkan_dynamic_lights_upload(&lights_block, sizeof(lights_block), zero, 0, DYNAMIC_LIGHTS_CELLS_SIZE);
 		free(zero);
 		xgpu_dynamic_lights_world_free(&lights_world);
+		pt_cluster_pvs_set_world_tree(NULL, 0u, 0u, NULL);
 		lights_world_given = 0.0;
 		if (prepass.guides)
 		{
@@ -8420,6 +8444,18 @@ static void stream_dynamic_lights_world(void *context, const struct xgpu_stream_
 			lights_world.nodes, lights_world.depth, lights_world.game_nodes, lights_world.game_depth);
 	if (lights_world.count)
 		xgpu_vulkan_dynamic_lights_world(lights_world.texels, lights_world.count);
+	if (lights_world.texels && lights_world.count > 0u &&
+		!(lights_world.texels[0][0] == 0u && lights_world.texels[0][1] == XGPU_DYNAMIC_LIGHTS_WORLD_NONE))
+	{
+		pt_cluster_pvs_set_world_tree((const float *)lights_world.texels, lights_world.count,
+			XGPU_DYNAMIC_LIGHTS_CLUSTERS, NULL);
+		if (lights_world.bounded)
+			lights_world_publish_pvs_boxes();
+	}
+	else
+	{
+		pt_cluster_pvs_set_world_tree(NULL, 0u, 0u, NULL);
+	}
 }
 
 /* a glow's shaders for its layers' slot (0: the screen's target, 1: the VR
@@ -9440,6 +9476,8 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 		xgpu_vulkan_lt2_weather_set(record->size ? host_pointer(record->data) : NULL);
 	else if (record->kind == XGPU_WORLD_AO_MESH_BLASTS)
 		xgpu_vulkan_lt2_blasts_set(record->size ? host_pointer(record->data) : NULL, record->count);
+	else if (record->kind == XGPU_WORLD_AO_MESH_CLUSTER_PVS)
+		pt_cluster_pvs_receive(record->size ? host_pointer(record->data) : NULL, record->size);
 	else
 	{
 		if (record->id == 0 && record->count == 0)
@@ -9448,6 +9486,8 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 			xgpu_vulkan_lt2_reflect_water_wakes(NULL, 0);
 			xgpu_vulkan_lt2_weather_set(NULL);
 			xgpu_vulkan_lt2_blasts_set(NULL, 0);
+			if (record->kind == XGPU_WORLD_AO_MESH_TRIANGLES)
+				pt_cluster_pvs_reset();
 		}
 		xgpu_vulkan_rt_mesh(record->id, record->count, record->size ? host_pointer(record->data) : NULL);
 	}

@@ -1,5 +1,6 @@
 #include "xgpu_vulkan_pt_resolve.h"
 #include "xgpu_vulkan_lt2.h"
+#include "pt/pt_denoise.h"
 
 #include <string.h>
 
@@ -53,6 +54,14 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 		(uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8, 1
 	};
 
+	if (pt_denoise_enabled() && spec_wf > 0)
+	{
+		struct xgpu_vulkan_image *denoised = pt_denoise_run(frame, raw, compose_into, compose_clear, compose_air,
+			full_corners, wf_surf, wf_max_rays, composed_out);
+
+		if (denoised)
+			return denoised;
+	}
 	{
 		struct xgpu_vulkan_capabilities caps;
 

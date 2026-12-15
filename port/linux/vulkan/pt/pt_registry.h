@@ -60,9 +60,11 @@ enum pt_kernel_id
 	PT_K_PT_RR_NATIVE_TRACE,
 	PT_K_PT_NATIVE_SCATTER,
 
-	/* PT resolve & guides */
+	/* PT resolve, ReBLUR denoiser & guides */
 	PT_K_RESOLVE_QUAD,
 	PT_K_RESOLVE,
+	PT_K_REBLUR_TEMPORAL,
+	PT_K_REBLUR_ATROUS,
 	PT_K_MEAN,
 	PT_K_GUIDES,
 	PT_K_REFLECT_CUBE_MEAN,

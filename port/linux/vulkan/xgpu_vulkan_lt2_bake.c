@@ -148,6 +148,7 @@ meanwhile; a full bake when there are too many.
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt_lights.h"
 #include "xgpu_vulkan_lt2_materials.h"
+#include "pt/pt_cluster_pvs.h"
 #include "host.h"
 #include "../game/lt_sky_fill.h"
 
@@ -503,7 +504,10 @@ static struct
 	struct xgpu_vulkan_buffer *lamp_bvh;
 	uint32_t *lamp_bvh_words;
 	uint32_t lamp_bvh_used, lamp_bvh_room, lamp_bvh_nodes, lamp_bvh_bytes;
-	int lamp_bvh_uploaded;
+	uint32_t lamp_bvh_pvs_gen;
+	int lamp_bvh_uploaded, lamp_bvh_pvs_matched;
+	float lamp_bvh_probes[8][6];
+	uint32_t lamp_bvh_probe_count;
 	/* static volumetric spotlight cones clustered from emissive lamp lenses and still spot fixtures */
 	struct xgpu_vulkan_lt2_volume_spot volume_spots[256];
 	int volume_spot_count;
@@ -4099,6 +4103,45 @@ static uint64_t lt2_bvh_assign_subtrees(uint32_t *out_words, uint32_t node_idx, 
 	return mask;
 }
 
+static void lt2_bvh_assign_cluster_masks(uint32_t *out_words, uint32_t node_idx,
+	uint32_t cluster_masks_at, const uint32_t (*lamp_cmasks)[PT_PVS_MASK_WORDS],
+	uint32_t lamp_count, uint32_t out_mask[PT_PVS_MASK_WORDS])
+{
+	uint32_t base = LT2_LAMP_BVH_HEADER + node_idx * LT2_LAMP_BVH_NODE_WORDS;
+	uint32_t meta = out_words[base + 7u];
+	int is_leaf = (meta & 0x80000000u) != 0u;
+	uint32_t w;
+
+	if (is_leaf)
+	{
+		uint32_t lamp = meta & 0x3FFFFFFFu;
+
+		if (lamp < lamp_count)
+		{
+			for (w = 0u; w < PT_PVS_MASK_WORDS; w++)
+				out_mask[w] = lamp_cmasks[lamp][w];
+		}
+		else
+		{
+			for (w = 0u; w < PT_PVS_MASK_WORDS; w++)
+				out_mask[w] = 0xFFFFFFFFu;
+		}
+	}
+	else
+	{
+		uint32_t left = meta & 0x7FFFu;
+		uint32_t right = (meta >> 15u) & 0x7FFFu;
+		uint32_t ml[PT_PVS_MASK_WORDS], mr[PT_PVS_MASK_WORDS];
+
+		lt2_bvh_assign_cluster_masks(out_words, left, cluster_masks_at, lamp_cmasks, lamp_count, ml);
+		lt2_bvh_assign_cluster_masks(out_words, right, cluster_masks_at, lamp_cmasks, lamp_count, mr);
+		for (w = 0u; w < PT_PVS_MASK_WORDS; w++)
+			out_mask[w] = ml[w] | mr[w];
+	}
+	for (w = 0u; w < PT_PVS_MASK_WORDS; w++)
+		out_words[cluster_masks_at + node_idx * PT_PVS_MASK_WORDS + w] = out_mask[w];
+}
+
 static void lt2_bake_lamp_bvh_build(void)
 {
 	const struct xgpu_vulkan_lt2_light *still_lights = NULL;
@@ -4107,10 +4150,13 @@ static void lt2_bake_lamp_bvh_build(void)
 	uint32_t max_nodes = count > 0u ? (2u * count - 1u) : 0u;
 	uint32_t lamp_sub_words = (count + 3u) / 4u;
 	uint32_t need_words = LT2_LAMP_BVH_HEADER + max_nodes * LT2_LAMP_BVH_NODE_WORDS +
-		max_nodes * 2u + lamp_sub_words;
+		max_nodes * 2u + lamp_sub_words + max_nodes * PT_PVS_MASK_WORDS;
 	struct lt2_bvh_leaf *leaves = NULL;
 	uint32_t *order = NULL;
-	uint32_t active = 0u, k, node_cursor = 0u;
+	uint32_t (*lamp_cmasks)[PT_PVS_MASK_WORDS] = NULL;
+	int pvs_ready = pt_cluster_pvs_ready();
+	uint32_t active = 0u, k, node_cursor = 0u, pvs_matched = 0u;
+	uint32_t probe_stride = count > 8u ? (count / 8u) : 1u;
 
 	while (still_count > 0 && still_lights->axis[3] == LT2_LIGHT_SUN)
 	{
@@ -4134,6 +4180,9 @@ static void lt2_bake_lamp_bvh_build(void)
 	bake.lamp_bvh_nodes = 0u;
 	bake.lamp_bvh_used = LT2_LAMP_BVH_HEADER;
 	bake.lamp_bvh_uploaded = 0;
+	bake.lamp_bvh_pvs_gen = pt_cluster_pvs_generation();
+	bake.lamp_bvh_pvs_matched = 0;
+	bake.lamp_bvh_probe_count = 0u;
 
 	if (!count || max_nodes > 32767u)
 		return;
@@ -4145,6 +4194,12 @@ static void lt2_bake_lamp_bvh_build(void)
 		free(order);
 		return;
 	}
+	if (pvs_ready)
+	{
+		lamp_cmasks = malloc((size_t)count * sizeof(*lamp_cmasks));
+		if (lamp_cmasks)
+			memset(lamp_cmasks, 0xFF, (size_t)count * sizeof(*lamp_cmasks));
+	}
 	for (k = 0u; k < count; k++)
 	{
 		uint32_t at = LT2_BAKE_LAMPS_AT + k * 16u;
@@ -4154,6 +4209,7 @@ static void lt2_bake_lamp_bvh_build(void)
 		int is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
 		float power = lt2_bake_get(at + 15u);
 		struct lt2_bvh_leaf leaf;
+		float probe_pos[3];
 		int c;
 
 		if (!(power > 0.0f) || !isfinite(power))
@@ -4164,6 +4220,7 @@ static void lt2_bake_lamp_bvh_build(void)
 		if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
 		{
 			float p0[3], e1[3], e2[3], p1[3], p2[3], p3[3], lit[3], nlen;
+			float center_scale = is_quad ? 0.5f : (1.0f / 3.0f);
 
 			for (c = 0; c < 3; c++)
 			{
@@ -4173,6 +4230,7 @@ static void lt2_bake_lamp_bvh_build(void)
 				p1[c] = p0[c] + e1[c];
 				p2[c] = p0[c] + e2[c];
 				p3[c] = p0[c] + e1[c] + e2[c];
+				probe_pos[c] = p0[c] + center_scale * (e1[c] + e2[c]);
 				leaf.bmin[c] = fminf(p0[c], fminf(p1[c], p2[c]));
 				leaf.bmax[c] = fmaxf(p0[c], fmaxf(p1[c], p2[c]));
 				if (is_quad)
@@ -4240,6 +4298,7 @@ static void lt2_bake_lamp_bvh_build(void)
 					pad += fabsf(l->axis[c]) * fmaxf(l->extent[2], 0.0f);
 				else if (shape == LT2_LIGHT_PANEL)
 					pad += fmaxf(l->extent[0], l->extent[1]);
+				probe_pos[c] = l->position[c];
 				leaf.bmin[c] = l->position[c] - pad;
 				leaf.bmax[c] = l->position[c] + pad;
 			}
@@ -4275,6 +4334,40 @@ static void lt2_bake_lamp_bvh_build(void)
 		}
 		for (c = 0; c < 3; c++)
 			leaf.centroid[c] = 0.5f * (leaf.bmin[c] + leaf.bmax[c]);
+		if (bake.lamp_bvh_probe_count < 8u && (k % probe_stride) == 0u)
+		{
+			float *dst = bake.lamp_bvh_probes[bake.lamp_bvh_probe_count++];
+
+			dst[0] = probe_pos[0];
+			dst[1] = probe_pos[1];
+			dst[2] = probe_pos[2];
+			dst[3] = leaf.cone.omni ? 0.0f : leaf.cone.axis[0];
+			dst[4] = leaf.cone.omni ? 0.0f : leaf.cone.axis[1];
+			dst[5] = leaf.cone.omni ? 0.0f : leaf.cone.axis[2];
+		}
+		if (lamp_cmasks)
+		{
+			int cid = pt_cluster_at_lamp(probe_pos, leaf.cone.omni ? NULL : leaf.cone.axis);
+
+			if (cid >= 0)
+			{
+				uint32_t bit = (uint32_t)cid & 127u;
+
+				lamp_cmasks[k][0] = 0u;
+				lamp_cmasks[k][1] = 0u;
+				lamp_cmasks[k][2] = 0u;
+				lamp_cmasks[k][3] = 0u;
+				lamp_cmasks[k][bit >> 5u] = 1u << (bit & 31u);
+				pvs_matched++;
+			}
+			else
+			{
+				lamp_cmasks[k][0] = 0xFFFFFFFFu;
+				lamp_cmasks[k][1] = 0xFFFFFFFFu;
+				lamp_cmasks[k][2] = 0xFFFFFFFFu;
+				lamp_cmasks[k][3] = 0xFFFFFFFFu;
+			}
+		}
 		order[active] = active;
 		leaves[active] = leaf;
 		active++;
@@ -4290,6 +4383,7 @@ static void lt2_bake_lamp_bvh_build(void)
 		bake.lamp_bvh_words[3] = root;
 		bake.lamp_bvh_words[4] = 0u;
 		bake.lamp_bvh_words[5] = 0u;
+		bake.lamp_bvh_words[6] = 0u;
 		bake.lamp_bvh_nodes = node_cursor;
 		if (lamp_sids)
 		{
@@ -4314,7 +4408,19 @@ static void lt2_bake_lamp_bvh_build(void)
 		{
 			bake.lamp_bvh_used = node_masks_at;
 		}
+		if (lamp_cmasks && pvs_matched > 0u)
+		{
+			uint32_t cluster_masks_at = bake.lamp_bvh_used;
+			uint32_t root_cmask[PT_PVS_MASK_WORDS];
+
+			lt2_bvh_assign_cluster_masks(bake.lamp_bvh_words, root, cluster_masks_at,
+				(const uint32_t (*)[PT_PVS_MASK_WORDS])lamp_cmasks, count, root_cmask);
+			bake.lamp_bvh_words[6] = cluster_masks_at;
+			bake.lamp_bvh_used = cluster_masks_at + node_cursor * PT_PVS_MASK_WORDS;
+			bake.lamp_bvh_pvs_matched = 1;
+		}
 	}
+	free(lamp_cmasks);
 	free(leaves);
 	free(order);
 }
@@ -4339,7 +4445,8 @@ static void lt2_bake_grid_update(void)
 	lt2_bake_hash(key, lamp_words + LT2_BAKE_LAMPS_AT, sizeof(uint32_t) * 16u * bake.lamp_count);
 	if (count > 0)
 		lt2_bake_hash(key, lights, sizeof(*lights) * (size_t)count);
-	if (memcmp(key, bake.grid_key, sizeof(key)) || !bake.lamp_bvh_words)
+	if (memcmp(key, bake.grid_key, sizeof(key)) || !bake.lamp_bvh_words ||
+		bake.lamp_bvh_pvs_gen != pt_cluster_pvs_generation())
 	{
 		memcpy(bake.grid_key, key, sizeof(key));
 		bake.grid_generation++;
@@ -6027,6 +6134,32 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 			(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_bake_lamp_covers.comp", groups,
 				params, sizeof(params), written, 1);
 			lt2_bake_bind(frame, 0);
+		}
+	}
+	if (xgpu_vulkan_pt_wavefront() && bake.lamp_count > 0u && bake.lamp_bvh_words)
+	{
+		int need_bvh_pvs = bake.lamp_bvh_pvs_gen != pt_cluster_pvs_generation();
+
+		if (!need_bvh_pvs && !bake.lamp_bvh_pvs_matched && pt_cluster_pvs_ready())
+		{
+			uint32_t pi;
+
+			for (pi = 0u; pi < bake.lamp_bvh_probe_count; pi++)
+			{
+				const float *pp = bake.lamp_bvh_probes[pi];
+				const float *pn = (pp[3] != 0.0f || pp[4] != 0.0f || pp[5] != 0.0f) ? (pp + 3) : NULL;
+
+				if (pt_cluster_at_lamp(pp, pn) >= 0)
+				{
+					need_bvh_pvs = 1;
+					break;
+				}
+			}
+		}
+		if (need_bvh_pvs)
+		{
+			bake.grid_generation++;
+			lt2_bake_lamp_bvh_build();
 		}
 	}
 	if (!bake.lamp_bvh_uploaded && bake.lamp_bvh_words && bake.lamp_bvh_used >= LT2_LAMP_BVH_HEADER)

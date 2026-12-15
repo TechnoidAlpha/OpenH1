@@ -4,6 +4,11 @@
 // resident). Every 32-thread warp/Wave32 builds all 32 slots of ONE cell so top-level Light
 // BVH reads broadcast from L0/L1 scalar cache, replacing millions of per-pixel 12-level BVH
 // descents in Stage 1A (lt2_pt_wf_di_unified.comp) with O(1) L2-resident cell reads.
+// Push-constant contract (own.wf):
+//   own.wf.x bit 0: use_cell_pvs (PT_BUF_REGIR_CELL_PVS holds 4096 * 4 folded 128-bit PVS masks)
+//   own.wf.x bit 1: use_vis_prev (PT_BUF_REGIR_VIS_PREV holds prior-frame 4096 * 4 {vis_lo,vis_hi,occ_lo,occ_hi})
+//   own.wf.y:       packed int8_t Cascade-0 shift (dx0 | (dy0<<8) | (dz0<<16)) = floor(eye/C0) - floor(prev_eye/C0)
+//   own.wf.z:       packed int8_t Cascade-1 shift (dx1 | (dy1<<8) | (dz1<<16)) = floor(eye/C1) - floor(prev_eye/C1)
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -55,10 +60,47 @@ void main()
     vec3 cell_center = origin + (vec3(ixyz) + 0.5) * cell_size;
     float cell_r = 0.8660254 * cell_size;
 
+    bool use_cell_pvs = (own.wf.x & 1u) != 0u;
+    bool use_vis_prev = (own.wf.x & 2u) != 0u;
+
+    uvec4 cell_pvs = uvec4(0xFFFFFFFFu);
+    if (use_cell_pvs)
+    {
+        uint pbase = cell_id * 4u;
+        cell_pvs = uvec4(
+            lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 0u],
+            lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 1u],
+            lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 2u],
+            lt2_buffers[PT_BUF_REGIR_CELL_PVS].words[pbase + 3u]);
+    }
+
+    uvec2 vis_mask = uvec2(0u);
+    uvec2 occ_mask = uvec2(0u);
+    if (use_vis_prev)
+    {
+        uint packed_shift = cascade == 0u ? own.wf.y : own.wf.z;
+        ivec3 shift = ivec3(
+            bitfieldExtract(int(packed_shift), 0, 8),
+            bitfieldExtract(int(packed_shift), 8, 8),
+            bitfieldExtract(int(packed_shift), 16, 8));
+        ivec3 prev_xyz = ivec3(ixyz) + shift;
+        if (all(greaterThanEqual(prev_xyz, ivec3(0))) && all(lessThan(prev_xyz, ivec3(16, 16, 8))))
+        {
+            uint prev_cid = (cascade << 11u) | uint(prev_xyz.x) | (uint(prev_xyz.y) << 4u) | (uint(prev_xyz.z) << 8u);
+            uint vbase = prev_cid * 4u;
+            vis_mask = uvec2(
+                lt2_buffers[PT_BUF_REGIR_VIS_PREV].words[vbase + 0u],
+                lt2_buffers[PT_BUF_REGIR_VIS_PREV].words[vbase + 1u]);
+            occ_mask = uvec2(
+                lt2_buffers[PT_BUF_REGIR_VIS_PREV].words[vbase + 2u],
+                lt2_buffers[PT_BUF_REGIR_VIS_PREV].words[vbase + 3u]);
+        }
+    }
+
     uint h = pcg4d(uvec4(cell_id, slot, own.seed.x, 0x52454731u)).x;
     float u = (float(slot) + wf_random(h)) * (1.0 / float(WF_REGIR_SLOTS));
     float pdf = 0.0;
-    uint k = wf_lamp_bvh_draw_cell(cell_center, cell_r, u, pdf);
+    uint k = wf_lamp_bvh_draw_cell_vis(cell_center, cell_r, cell_pvs, vis_mask, occ_mask, u, pdf);
     if (k >= count || k >= 0xFFFFu || !(pdf > 0.0) || isnan(pdf) || isinf(pdf))
     {
         k = 0xFFFFu;

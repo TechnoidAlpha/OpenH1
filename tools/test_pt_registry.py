@@ -173,6 +173,7 @@ def test_pt_slots_polyglot_and_bounds():
     assert set(pt_bufs.values()) == {21, 22, 23}
     assert re.search(r"#define\s+WF_IMG_PRE_TRANSP\s+46\b", text)
     assert re.search(r"#define\s+PT_FLAG_DECAL_LIGHT\s+\(1u\s*<<\s*25u\)", text)
+    assert re.search(r"#define\s+PT_FLAG_REGIR_VIS\s+\(1u\s*<<\s*26u\)", text)
     assert re.search(r"#define\s+PT_READ_FLAG_INTERLEAVED\s+64u\b", text)
 
 
@@ -282,10 +283,17 @@ def test_pt_registry_c89_compile_and_runtime(tmp_path):
             /* Key fixes verified present */
             assert(has_key("lt2_pt_wf_di_unified.comp@0"));
             assert(has_key("lt2_pt_wf_di_unified.comp@1"));
+            assert(has_key("lt2_pt_wf_di_unified.comp@c"));
+            assert(has_key("lt2_pt_wf_di_unified.comp@d"));
             assert(has_key("lt2_pt_wf_di_shade_unified_decoupled.comp@0"));
             assert(has_key("lt2_pt_wf_di_shade_unified_decoupled.comp@1b"));
             assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@33"));
+            assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@73"));
             assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@3b"));
+            assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@7b"));
+            assert(has_key("lt2_pt_reblur_temporal.comp"));
+            assert(has_key("lt2_pt_reblur_atrous.comp@0"));
+            assert(has_key("lt2_pt_reblur_atrous.comp@1"));
             assert(has_key("lt2_pt_wf_shade_bsp.comp@0"));
             assert(has_key("lt2_pt_wf_shade_model.comp@1"));
             assert(has_key("lt2_pt_wf_resolve_rr.comp@0"));

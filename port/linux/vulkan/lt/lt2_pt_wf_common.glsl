@@ -13,6 +13,7 @@
 #endif
 
 #include "lt2_weather_surface.glsl"
+#include "pt_slots.h"
 
 // ---------- flags (own.seed.w)
 #define WF_FLAG_PLAYABLE         1u
@@ -40,6 +41,9 @@
 #define WF_FLAG_CHECKER_DI       4194304u
 #define WF_FLAG_PT_NATIVE_GBUF   8388608u
 #define WF_FLAG_QUAD_DI          16777216u
+#ifndef PT_FLAG_REGIR_VIS
+#define PT_FLAG_REGIR_VIS        (1u << 26u)
+#endif
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u
@@ -49,31 +53,7 @@
 #define WF_DI_RES_FLAG_VERIFIED  0x40000000u
 #define WF_DI_RES_FLAG_GI_DEFER  0x20000000u
 
-// ---------- image slots (unused in PT)
-#define WF_IMG_DI_RES_PREV       (LT2_IMAGE_OWN_DIRECT + 0)
-#define WF_IMG_DI_RES_CURR       (LT2_IMAGE_OWN_DIRECT + 1)
-#define WF_IMG_DI_SURF_PREV      (LT2_IMAGE_OWN_DIRECT + 2)
-#define WF_IMG_DI_SURF_CURR      (LT2_IMAGE_OWN_DIRECT + 3)
-#define WF_IMG_PT_MAT            (LT2_IMAGE_OWN_DIRECT + 4)
-#define WF_IMG_PRIM_RAD          (LT2_IMAGE_OWN_DIRECT + 5)
-#define WF_IMG_PRE_TRANSP        (LT2_IMAGE_OWN_DIRECT + 6)
-#define WF_IMG_DI_RES_TEMP       (LT2_IMAGE_OWN_DIRECT + 7)
-#define WF_IMG_HALF_SURF_PREV    (LT2_IMAGE_OWN_MOVERS + 0)
-#define WF_IMG_HALF_SURF_CURR    (LT2_IMAGE_OWN_MOVERS + 1)
-#define WF_IMG_GI_RES_POS_PREV   (LT2_IMAGE_OWN_MOVERS + 2)
-#define WF_IMG_INDIRECT_HALF     (LT2_IMAGE_OWN_MOVERS + 3)
-#define WF_IMG_GI_RES_POS_CURR   (LT2_IMAGE_OWN_MOVERS + 4)
-#define WF_IMG_SPEC_RES_POS_PREV (LT2_IMAGE_OWN_STILL + 4)
-#define WF_IMG_RR_DIST_PREV      WF_IMG_SPEC_RES_POS_PREV
-#define WF_IMG_SPEC_RES_RAD_PREV (LT2_IMAGE_OWN_STILL + 5)
-#define WF_IMG_SPEC_RES_POS_CURR (LT2_IMAGE_OWN_STILL + 6)
-#define WF_IMG_SPEC_RES_RAD_CURR (LT2_IMAGE_OWN_STILL + 7)
-
-// Trace and shade seed the current reservoir in place. Combine reads only its own
-// seed before replacing it. Spatial reuse runs after all stripes have finished.
-#define WF_IMG_GI_INIT_POS       WF_IMG_GI_RES_POS_CURR
-#define WF_IMG_SPEC_INIT_POS     WF_IMG_SPEC_RES_POS_CURR
-#define WF_IMG_SPEC_INIT_RAD     WF_IMG_SPEC_RES_RAD_CURR
+// Image slots (WF_IMG_*) and buffer slots (WF_BUF_*, PT_BUF_*) are centralized in pt/pt_slots.h.
 
 // ---------- ray packed_flags & pixel-map bits
 #define WF_RAY_FLAG_SPECULAR      (1u << 28u)
@@ -87,17 +67,7 @@
 #define WF_PMAP_FLAG_SPEC_ELIGIBLE (1u << 30u)
 #define WF_PMAP_FLAG_ROUGH_FOLD    (1u << 31u)
 
-// ---------- buffer slots (unused in PT)
-#define WF_BUF_COUNTS        (LT2_BUFFER_OWN_DIRECT + 0)
-#define WF_BUF_PIXEL_MAP     (LT2_BUFFER_OWN_DIRECT + 1)
-#define WF_BUF_RAYS          (LT2_BUFFER_OWN_DIRECT + 2)
-#define WF_BUF_LAMP_GRID     (LT2_BUFFER_OWN_MOVERS + 0)
-#define WF_BUF_HITS      (LT2_BUFFER_OWN_MOVERS + 1)
-#define WF_BUF_MODEL_META    (LT2_BUFFER_OWN_REFLECT + 0)
-#define WF_BUF_RESULTS       (LT2_BUFFER_OWN_EFFECTS + 3)
-#define WF_BUF_RAY_ORDER     (LT2_BUFFER_OWN_STILL + 2)
-// World-Space ReGIR 2-cascade clipmap (reuses LT2_BUFFER_OWN_VIS when legacy secondary table is bypassed)
-#define WF_BUF_REGIR         (LT2_BUFFER_OWN_VIS + 0)
+// World-Space ReGIR 2-cascade clipmap geometry (stored in WF_BUF_REGIR)
 #define WF_REGIR_MAGIC       0x52454731u
 #define WF_REGIR_HEADER      16u
 #define WF_REGIR_SLOTS       32u
@@ -2106,6 +2076,48 @@ vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, ui
 }
 #endif
 
+// Lightweight ReGIR cell ID & Light BVH subtree helpers (available without WF_NEED_LAMPS
+// so Stage 1C visibility feedback in lt2_pt_wf_di_vis.comp stays lean).
+uint wf_lamp_bvh_subtree(uint lamp_idx)
+{
+    uint table_at = lt2_buffers[WF_BUF_LAMP_GRID].words[5u];
+    if (table_at == 0u)
+        return 0u;
+    uint word = lt2_buffers[WF_BUF_LAMP_GRID].words[table_at + (lamp_idx >> 2u)];
+    return (word >> ((lamp_idx & 3u) * 8u)) & 63u;
+}
+
+uint wf_regir_cell_id(vec3 p, vec3 face, out bool ok)
+{
+    ok = false;
+    if (lt2_buffers[WF_BUF_REGIR].words[3u] != WF_REGIR_MAGIC)
+        return 0u;
+    vec3 p_safe = p + face * 0.20;
+    vec3 c0_origin = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_REGIR].words[0u],
+        lt2_buffers[WF_BUF_REGIR].words[1u],
+        lt2_buffers[WF_BUF_REGIR].words[2u]));
+    vec3 f0 = (p_safe - c0_origin) * (1.0 / WF_REGIR_C0_CELL);
+    if (all(greaterThanEqual(f0, vec3(0.0))) && all(lessThan(f0, vec3(16.0, 16.0, 8.0))))
+    {
+        uvec3 c = uvec3(f0);
+        ok = true;
+        return c.x | (c.y << 4u) | (c.z << 8u);
+    }
+    vec3 c1_origin = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_REGIR].words[4u],
+        lt2_buffers[WF_BUF_REGIR].words[5u],
+        lt2_buffers[WF_BUF_REGIR].words[6u]));
+    vec3 f1 = (p_safe - c1_origin) * (1.0 / WF_REGIR_C1_CELL);
+    if (all(greaterThanEqual(f1, vec3(0.0))) && all(lessThan(f1, vec3(16.0, 16.0, 8.0))))
+    {
+        uvec3 c = uvec3(f1);
+        ok = true;
+        return WF_REGIR_CELLS_PER_CASCADE + (c.x | (c.y << 4u) | (c.z << 8u));
+    }
+    return 0u;
+}
+
 // ---------- static lamps (exact uniform area re-evaluation + near-triangle Arvo solid-angle draw)
 #ifdef WF_NEED_LAMPS
 uint wf_lamp_word(uint at)
@@ -2311,13 +2323,28 @@ float wf_bvh_importance(uint node_idx, vec3 p, vec3 n, bool has_normal, out uint
     return flux * inv_d2 * geo_n * emit_att;
 }
 
-uint wf_lamp_bvh_subtree(uint lamp_idx)
+uvec2 wf_bvh_node_mask(uint node_idx)
 {
-    uint table_at = lt2_buffers[WF_BUF_LAMP_GRID].words[5u];
-    if (table_at == 0u)
-        return 0u;
-    uint word = lt2_buffers[WF_BUF_LAMP_GRID].words[table_at + (lamp_idx >> 2u)];
-    return (word >> ((lamp_idx & 3u) * 8u)) & 63u;
+    uint at = lt2_buffers[WF_BUF_LAMP_GRID].words[4u];
+    if (at == 0u)
+        return uvec2(0u);
+    uint base = at + node_idx * 2u;
+    return uvec2(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 0u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 1u]);
+}
+
+uvec4 wf_bvh_node_cluster_mask(uint node_idx)
+{
+    uint at = lt2_buffers[WF_BUF_LAMP_GRID].words[6u];
+    if (at == 0u)
+        return uvec4(0xFFFFFFFFu);
+    uint base = at + node_idx * 4u;
+    return uvec4(
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 0u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 1u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 2u],
+        lt2_buffers[WF_BUF_LAMP_GRID].words[base + 3u]);
 }
 
 uint wf_lamp_bvh_draw_vis(vec3 p, vec3 n, bool has_normal, uvec2 vis_mask, float u, out float pdf)
@@ -2433,10 +2460,16 @@ float wf_bvh_importance_cell(uint node_idx, vec3 c, float cell_r, out uint meta)
     return flux * inv_d2 * emit_att;
 }
 
-uint wf_lamp_bvh_draw_cell(vec3 c, float cell_r, float u, out float pdf)
+uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r, uvec4 cell_pvs, uvec2 vis_mask, uvec2 occ_mask, float u, out float pdf)
 {
     uint node = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
     uint meta = lt2_buffers[WF_BUF_LAMP_GRID].words[WF_LAMP_BVH_HEADER + node * WF_LAMP_BVH_NODE_WORDS + 7u];
+    uint masks_at = lt2_buffers[WF_BUF_LAMP_GRID].words[4u];
+    uint cmasks_at = lt2_buffers[WF_BUF_LAMP_GRID].words[6u];
+    bool have_pvs = cmasks_at != 0u && any(notEqual(cell_pvs, uvec4(0xFFFFFFFFu)));
+    bool has_vis = (vis_mask.x | vis_mask.y) != 0u;
+    bool has_occ = (occ_mask.x | occ_mask.y) != 0u;
+    bool have_fb = masks_at != 0u && (has_vis || has_occ);
     pdf = 1.0;
     for (int depth = 0; depth < 40; ++depth)
     {
@@ -2447,21 +2480,65 @@ uint wf_lamp_bvh_draw_cell(vec3 c, float cell_r, float u, out float pdf)
         uint meta_l, meta_r;
         float il = wf_bvh_importance_cell(left, c, cell_r, meta_l);
         float ir = wf_bvh_importance_cell(right, c, cell_r, meta_r);
+        // Frame-0 exact structural PVS culling (100% unbiased: cell_pvs is the
+        // conservative union of PVS of all clusters overlapping the cell AABB).
+        bool pvs_l = true;
+        bool pvs_r = true;
+        if (have_pvs)
+        {
+            pvs_l = any(notEqual(wf_bvh_node_cluster_mask(left) & cell_pvs, uvec4(0u)));
+            pvs_r = any(notEqual(wf_bvh_node_cluster_mask(right) & cell_pvs, uvec4(0u)));
+            if (pvs_l != pvs_r)
+            {
+                if (!pvs_l)
+                    il = 0.0;
+                else
+                    ir = 0.0;
+            }
+        }
+        // Online visibility feedback (depths 0..5, handles closed doors & intra-cluster
+        // dividers with 4% defensive exploration so opening doors light up immediately).
+        if (have_fb && depth < 6 && il > 0.0 && ir > 0.0)
+        {
+            uvec2 ml = wf_bvh_node_mask(left);
+            uvec2 mr = wf_bvh_node_mask(right);
+            bool vl = ((ml.x & vis_mask.x) | (ml.y & vis_mask.y)) != 0u;
+            bool vr = ((mr.x & vis_mask.x) | (mr.y & vis_mask.y)) != 0u;
+            bool ol = !vl && (((ml.x & occ_mask.x) | (ml.y & occ_mask.y)) != 0u);
+            bool or_ = !vr && (((mr.x & occ_mask.x) | (mr.y & occ_mask.y)) != 0u);
+            float wl = vl ? 1.0 : (ol ? 0.04 : (has_vis ? 0.25 : 1.0));
+            float wr = vr ? 1.0 : (or_ ? 0.04 : (has_vis ? 0.25 : 1.0));
+            il *= wl;
+            ir *= wr;
+        }
         float tot = il + ir;
         if (!(tot > 0.0))
         {
             il = wf_bvh_node_flux(left);
             ir = wf_bvh_node_flux(right);
+            if (have_pvs && pvs_l != pvs_r)
+            {
+                if (!pvs_l)
+                    il = 0.0;
+                else
+                    ir = 0.0;
+            }
             tot = il + ir;
             if (!(tot > 0.0))
             {
-                il = 0.5;
-                ir = 0.5;
-                tot = 1.0;
+                il = (have_pvs && !pvs_l && pvs_r) ? 0.0 : 0.5;
+                ir = (have_pvs && !pvs_r && pvs_l) ? 0.0 : 0.5;
+                tot = il + ir;
+                if (!(tot > 0.0))
+                {
+                    il = 0.5;
+                    ir = 0.5;
+                    tot = 1.0;
+                }
             }
         }
         float pl = il / tot;
-        if (u < pl)
+        if (ir == 0.0 || (il > 0.0 && u < pl))
         {
             u = clamp(u / max(pl, 1.0e-30), 0.0, 0.99999994);
             pdf *= pl;
@@ -2479,6 +2556,11 @@ uint wf_lamp_bvh_draw_cell(vec3 c, float cell_r, float u, out float pdf)
     }
     pdf = 0.0;
     return LT2_BAKE_NO_LAMP;
+}
+
+uint wf_lamp_bvh_draw_cell(vec3 c, float cell_r, float u, out float pdf)
+{
+    return wf_lamp_bvh_draw_cell_vis(c, cell_r, uvec4(0xFFFFFFFFu), uvec2(0u), uvec2(0u), u, pdf);
 }
 
 uint wf_pack_e6m10(float v)
@@ -3884,7 +3966,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     uint regir_base = 0u;
     bool use_regir_bounce = use_bvh && wf_regir_cell_lookup(v.p, v.face, wf_random_pair(h), count, regir_base);
     uint regir_stride = use_regir_bounce ? max(WF_REGIR_SLOTS / uint(max(candidates, 1)), 1u) : 1u;
-    uint regir_start = use_regir_bounce ? (uint(u0_bvh * float(regir_stride)) & (regir_stride - 1u)) : 0u;
+    uint regir_start = use_regir_bounce ? (uint(u0_bvh * float(regir_stride)) % regir_stride) : 0u;
     for (int m = 0; m < candidates; ++m)
     {
         uint k;
@@ -3963,7 +4045,7 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         // Bound secondary RIS weight by irradiance in playable mode (never divide by tiny chance,
         // which injected 100x fireflies into SHaRC voxels and flashed walls behind panels).
         float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
-            ? min(12.0 * bound * min(brdf_ratio, 6.0), 64.0)
+            ? min((bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-4), 512.0)
             : (bound * min(brdf_ratio, 8.0)) / max(chance, 1.0e-6);
         float weight = q > 0.0 ? min(target / q, max_w) : 0.0;
         if (!(weight > 0.0) || isinf(weight))

@@ -35,6 +35,8 @@ shaders can #include "pt_slots.h" directly.
 /* ---------- cross-pass PT flags */
 /* Set in wf.seed[3] / resolve seed[3] when PT_IMG_DECAL_LIGHT is bound & active. */
 #define PT_FLAG_DECAL_LIGHT       (1u << 25u)
+/* Set in wf.seed[3] when PT_BUF_REGIR_VIS_CURR is bound & cleared for online vis feedback. */
+#define PT_FLAG_REGIR_VIS         (1u << 26u)
 /* Set in LT2_IMAGE_META texel (2,0).z (own.read[1]) when PT_LIGHT_NOW is interleaved. */
 #define PT_READ_FLAG_INTERLEAVED  64u
 
