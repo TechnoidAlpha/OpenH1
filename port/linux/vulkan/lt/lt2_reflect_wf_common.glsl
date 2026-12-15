@@ -406,7 +406,15 @@ vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
                 continue;
         }
         Lt2LightMore lm = lt2_light_more(row);
-        if ((lm.flags & LT2_LIGHT_FLAG_NO_SPECULAR) != 0u)
+        // Skip lights whose geometry is already traced by the mirror reflection ray
+        // (BSP/still fixtures, glowing object meshes, lightmap lamps) so we never
+        // double-count room lights as an unshadowed glare blob that washes out real
+        // mirror reflections (e.g. door lock indicators). Keep analytic non-geometry
+        // lights (flashlight, headlights, plasma bolts, muzzle flashes).
+        bool has_traced_geom = lm.emitter != 0u ||
+            (lm.flags & (LT2_LIGHT_FLAG_STILL | LT2_LIGHT_FLAG_LIGHTMAP | LT2_LIGHT_FLAG_INSTANCES | 4096u)) != 0u ||
+            ((lm.flags & LT2_LIGHT_FLAG_GLOWING) != 0u && (lm.flags & LT2_LIGHT_FLAG_PROJECTILE) == 0u);
+        if ((lm.flags & LT2_LIGHT_FLAG_NO_SPECULAR) != 0u || has_traced_geom)
             continue;
         vec3 q = lt2_light_nearest(lt, p);
         vec3 e = lt2_light_unshadowed(lt, lm, q, p, n, n);

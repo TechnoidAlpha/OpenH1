@@ -738,10 +738,12 @@ reason = "Sentinel energy shields glow softly onto nearby walls like Jackal shie
 
 ["levels/b40/devices/b40_outerdoor/shaders/b40_doorlock"]
 glow_light = 28
-reason = "b40/c40 Forerunner door green/red lock arrows are bright emissive indicators: x28 casts a visible colored glow on the doorframe and floor"
+emission_scale = 2.6
+reason = "b40/c40 Forerunner door green/red lock arrows are bright emissive indicators: x28 casts a visible colored glow on the doorframe and floor, emission_scale = 2.6 keeps red/green lock arrows clearly legible in mirror reflections"
 
 ["levels/b30/devices/doors/door small/shaders/door lock light"]
 glow_light = 28
+emission_scale = 2.6
 parallax = 0.008
 relief_bump = 0.85
 relief_ao = 0.45

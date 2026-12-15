@@ -1523,7 +1523,8 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
     lt2_reflect_seen[0] = c.t < 32.0 ? vec3(c.t / 32.0) : vec3(1.0, 0.0, 0.0);
     lt2_reflect_seen[1] = e;
     lt2_reflect_seen[2] = albedo;
-    vec3 radiance = (emission + albedo * max(e, vec3(0.0))) * through;
+    vec3 emission_scaled = emission * lt2_material_emission_scale(material);
+    vec3 radiance = (emission_scaled + albedo * max(e, vec3(0.0))) * through;
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
 }
 
