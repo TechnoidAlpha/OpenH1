@@ -68,6 +68,7 @@ struct motion_object
 	where it has them */
 	unsigned long frame;
 	boolean history;
+	boolean moved;
 	motion_node *current, *previous;
 };
 
@@ -377,6 +378,8 @@ void motion_vectors_projection(real const (*constants)[4])
 			previous[column][row] = (float)sum;
 		}
 	}
+	if (!memcmp(previous, constants, sizeof(previous)))
+		return;
 	halo_motion_previous_constants(-96, (float const (*)[4])previous, 4);
 }
 
@@ -614,6 +617,7 @@ void motion_vectors_model_nodes_packed(real_matrix4x3 const *nodes, short count,
 	{
 		entry->history = FALSE;
 	}
+	entry->moved = FALSE;
 	entry->id = id;
 	entry->kind = motion_vectors.named_kind;
 	entry->count = count;
@@ -633,6 +637,8 @@ void motion_vectors_model_nodes_packed(real_matrix4x3 const *nodes, short count,
 
 		if (dx * dx + dy * dy + dz * dz > MOTION_TELEPORT_DISTANCE * MOTION_TELEPORT_DISTANCE)
 			entry->history = FALSE;
+		else
+			entry->moved = memcmp(entry->current, entry->previous, (size_t)count * sizeof(motion_node)) != 0;
 	}
 	motion_vectors.drawing = entry;
 	motion_vectors.drawing_nodes = nodes;
@@ -645,17 +651,34 @@ void motion_vectors_skinning(real_matrix4x3 const *nodes, unsigned char const *p
 	float previous[MOTION_NODES * 3][4];
 	short node;
 
-	/* (an object of no history moves with the camera: its registers this
-	frame's, as the front end keeps them) */
-	if (!motion_vectors.active || !entry || !entry->history || nodes != motion_vectors.drawing_nodes || count <= 0)
+	/* (an object of no history or whose nodes did not change since the frame
+	before moves with the camera: its previous registers already match this
+	frame's, mirrored by the backend on SetVertexShaderConstant) */
+	if (!motion_vectors.active || !entry || !entry->history || !entry->moved ||
+		nodes != motion_vectors.drawing_nodes || count <= 0)
 		return;
 	if (count > MOTION_NODES)
 		count = MOTION_NODES;
+	if (!palette)
+	{
+		short first = 0, last = count;
+
+		if (count > entry->count)
+			return;
+		while (first < last && !memcmp(entry->current[first], entry->previous[first], sizeof(motion_node)))
+			first++;
+		while (last > first && !memcmp(entry->current[last - 1], entry->previous[last - 1], sizeof(motion_node)))
+			last--;
+		if (first < last)
+			halo_motion_previous_constants(-36 + first * 3, (float const (*)[4])entry->previous[first],
+				(unsigned long)(last - first) * 3);
+		return;
+	}
 	for (node = 0; node < count; node++)
 	{
-		short index = palette ? (short)palette[node] : node;
+		short index = (short)palette[node];
 
-		if (palette && index > palette_most)
+		if (index > palette_most)
 			index = palette_most;
 		if (index < 0 || index >= entry->count)
 			return;

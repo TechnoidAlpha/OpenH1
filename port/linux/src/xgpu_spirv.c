@@ -2028,53 +2028,266 @@ static unsigned int motion_screen(struct module *m, BOOL clip_captured, unsigned
 	return construct(m, 3, parts);
 }
 
+/* backward liveness for motion_previous: marks the pre-swizzle lanes of a
+temporary operand (mask: bit 3 x ... bit 0 w) and a0 (for relative constants)
+needed to compute post-swizzle lanes read_mask */
+static void motion_operand_live(const struct xgpu_vertex_operand *operand, BOOL relative,
+	unsigned char read_mask, unsigned char *live, BOOL *live_a0)
+{
+	int component;
+
+	if (!read_mask)
+		return;
+	if (operand->file == XGPU_VERTEX_TEMPORARY && operand->index <= XGPU_VERTEX_POSITION)
+	{
+		unsigned char source = 0;
+
+		for (component = 0; component < 4; component++)
+		{
+			if (read_mask & (8 >> component))
+				source |= (unsigned char)(8 >> (operand->swizzle[component] & 3));
+		}
+		live[operand->index] |= source;
+	}
+	else if (operand->file == XGPU_VERTEX_CONSTANT && relative)
+	{
+		*live_a0 = TRUE;
+	}
+}
+
+static void motion_mac_live(const struct xgpu_vertex_instruction *instruction, unsigned char mac_needed,
+	unsigned char *live, BOOL *live_a0)
+{
+	unsigned char a_mask = 0, b_mask = 0, c_mask = 0;
+
+	switch (instruction->mac)
+	{
+	case XGPU_MAC_MOV:
+	case XGPU_MAC_ARL:
+		a_mask = mac_needed;
+		break;
+	case XGPU_MAC_MUL:
+	case XGPU_MAC_MIN:
+	case XGPU_MAC_MAX:
+	case XGPU_MAC_SLT:
+	case XGPU_MAC_SGE:
+		a_mask = mac_needed;
+		b_mask = mac_needed;
+		break;
+	case XGPU_MAC_ADD:
+		a_mask = mac_needed;
+		c_mask = mac_needed;
+		break;
+	case XGPU_MAC_MAD:
+		a_mask = mac_needed;
+		b_mask = mac_needed;
+		c_mask = mac_needed;
+		break;
+	case XGPU_MAC_DP3:
+		a_mask = 0xe;
+		b_mask = 0xe;
+		break;
+	case XGPU_MAC_DPH:
+		a_mask = 0xe;
+		b_mask = 0xf;
+		break;
+	case XGPU_MAC_DP4:
+		a_mask = 0xf;
+		b_mask = 0xf;
+		break;
+	case XGPU_MAC_DST:
+		a_mask = (unsigned char)(mac_needed & 6);
+		b_mask = (unsigned char)(mac_needed & 5);
+		break;
+	default:
+		break;
+	}
+	motion_operand_live(&instruction->a, instruction->relative, a_mask, live, live_a0);
+	motion_operand_live(&instruction->b, instruction->relative, b_mask, live, live_a0);
+	motion_operand_live(&instruction->c, instruction->relative, c_mask, live, live_a0);
+}
+
+static void motion_ilu_live(const struct xgpu_vertex_instruction *instruction, unsigned char ilu_needed,
+	unsigned char *live, BOOL *live_a0)
+{
+	unsigned char c_mask = 0;
+
+	switch (instruction->ilu)
+	{
+	case XGPU_ILU_MOV:
+		c_mask = ilu_needed;
+		break;
+	case XGPU_ILU_RCP:
+	case XGPU_ILU_RCC:
+	case XGPU_ILU_RSQ:
+	case XGPU_ILU_EXP:
+	case XGPU_ILU_LOG:
+		c_mask = 8;
+		break;
+	case XGPU_ILU_LIT:
+		if (ilu_needed & 4)
+			c_mask |= 8;
+		if (ilu_needed & 2)
+			c_mask |= 0xd;
+		break;
+	default:
+		break;
+	}
+	motion_operand_live(&instruction->c, instruction->relative, c_mask, live, live_a0);
+}
+
 /* the program run on the previous frame's registers, from its state before
-its first instruction: its position as motion_screen has it */
+its first instruction: its position as motion_screen has it.
+
+Backward-slice invariant: motion_screen only reads x, y and w (mask 0xd) of
+clip_position (if any instruction has captures_clip, captured from
+state.position before the last such instruction writes) or of the final
+state.position (otherwise). Walking backward from that boundary over per-lane
+liveness of r0..r11, position (r12) and a0—killing each unit's written lanes
+in reverse write order (output, ILU, MAC) before adding its read source lanes—
+marks the exact subset of MAC (bit 0) and ILU (bit 1) operations that can
+affect any live lane, leaving every live operand bit-exact with the unsliced
+program while skipping lighting, colours, normals, texcoords, fog and z. */
 static unsigned int motion_previous(struct module *m, const struct xgpu_vertex_program *program,
 	const struct vertex_state *initial)
 {
 	struct vertex_state state = *initial;
+	unsigned char needed[XGPU_VERTEX_PROGRAM_MAXIMUM];
+	unsigned char live[XGPU_VERTEX_POSITION + 1];
+	BOOL live_a0 = FALSE, sliced;
 	unsigned int clip_position = 0;
 	BOOL clip_captured = FALSE;
-	unsigned long index;
+	long last_capture = -1;
+	unsigned long index, limit = program->instruction_count;
 
-	m->previous = TRUE;
-	for (index = 0; index < program->instruction_count; index++)
+	sliced = program->instruction_count <= XGPU_VERTEX_PROGRAM_MAXIMUM;
+	for (index = 0; sliced && index < program->instruction_count; index++)
 	{
 		const struct xgpu_vertex_instruction *instruction = &program->instructions[index];
-		unsigned int operands = mac_operands(instruction->mac) |
-			(instruction->ilu != XGPU_ILU_NOP && instruction->ilu <= XGPU_ILU_LIT ? 4 : 0);
-		unsigned int a = 0, b = 0, c = 0;
 
+		if (instruction->captures_clip)
+			last_capture = (long)index;
+		if (instruction->writes_output && output_slot(instruction->output) == OUT_POSITION &&
+			(instruction->output_mask & 0xf) &&
+			(instruction->output_from_ilu ? instruction->ilu == XGPU_ILU_NOP : instruction->mac == XGPU_MAC_NOP))
+		{
+			sliced = FALSE;
+		}
+	}
+	if (sliced)
+	{
+		if (last_capture >= 0)
+			limit = (unsigned long)last_capture;
+		memset(needed, 0, limit);
+		memset(live, 0, sizeof(live));
+		live[XGPU_VERTEX_POSITION] = 0xd;
+		for (index = limit; index > 0; index--)
+		{
+			const struct xgpu_vertex_instruction *instruction = &program->instructions[index - 1];
+			unsigned char mac_needed = 0, ilu_needed = 0;
+
+			if (instruction->writes_output && output_slot(instruction->output) == OUT_POSITION)
+			{
+				unsigned char mask = (unsigned char)(instruction->output_mask & 0xf);
+				unsigned char used = (unsigned char)(live[XGPU_VERTEX_POSITION] & mask);
+
+				if (used)
+				{
+					if (instruction->output_from_ilu)
+						ilu_needed |= used;
+					else
+						mac_needed |= used;
+					live[XGPU_VERTEX_POSITION] &= (unsigned char)~mask;
+				}
+			}
+			if (instruction->ilu != XGPU_ILU_NOP && instruction->ilu_mask &&
+				instruction->ilu_temporary <= XGPU_VERTEX_POSITION)
+			{
+				unsigned char mask = (unsigned char)(instruction->ilu_mask & 0xf);
+				unsigned char used = (unsigned char)(live[instruction->ilu_temporary] & mask);
+
+				if (used)
+				{
+					ilu_needed |= used;
+					live[instruction->ilu_temporary] &= (unsigned char)~mask;
+				}
+			}
+			if (instruction->mac == XGPU_MAC_ARL)
+			{
+				if (live_a0)
+				{
+					mac_needed |= 8;
+					live_a0 = FALSE;
+				}
+			}
+			else if (instruction->mac != XGPU_MAC_NOP && instruction->mac_mask &&
+				instruction->mac_temporary <= XGPU_VERTEX_POSITION)
+			{
+				unsigned char mask = (unsigned char)(instruction->mac_mask & 0xf);
+				unsigned char used = (unsigned char)(live[instruction->mac_temporary] & mask);
+
+				if (used)
+				{
+					mac_needed |= used;
+					live[instruction->mac_temporary] &= (unsigned char)~mask;
+				}
+			}
+			if (mac_needed)
+			{
+				needed[index - 1] |= 1;
+				motion_mac_live(instruction, mac_needed, live, &live_a0);
+			}
+			if (ilu_needed)
+			{
+				needed[index - 1] |= 2;
+				motion_ilu_live(instruction, ilu_needed, live, &live_a0);
+			}
+		}
+	}
+
+	m->previous = TRUE;
+	for (index = 0; index < limit; index++)
+	{
+		const struct xgpu_vertex_instruction *instruction = &program->instructions[index];
+		unsigned char run = sliced ? needed[index] : 3;
+		unsigned int operands, a = 0, b = 0, c = 0;
+
+		if (!run)
+			continue;
+		operands = ((run & 1) ? mac_operands(instruction->mac) : 0) |
+			((run & 2) && instruction->ilu != XGPU_ILU_NOP && instruction->ilu <= XGPU_ILU_LIT ? 4 : 0);
 		if (operands & 1)
 			a = vertex_operand(m, &state, &instruction->a, instruction->relative);
 		if (operands & 2)
 			b = vertex_operand(m, &state, &instruction->b, instruction->relative);
 		if (operands & 4)
 			c = vertex_operand(m, &state, &instruction->c, instruction->relative);
-		if (instruction->mac != XGPU_MAC_NOP)
+		if ((run & 1) && instruction->mac != XGPU_MAC_NOP)
 			state.mac = mac_operation(m, &state, instruction->mac, a, b, c);
-		if (instruction->ilu != XGPU_ILU_NOP)
+		if ((run & 2) && instruction->ilu != XGPU_ILU_NOP)
 			state.ilu = ilu_operation(m, &state, instruction->ilu, c);
-		if (instruction->captures_clip)
+		if (!sliced && instruction->captures_clip)
 		{
 			clip_position = state.position;
 			clip_captured = TRUE;
 		}
-		if (instruction->mac == XGPU_MAC_ARL)
+		if (run & 1)
 		{
-			state.a0 = op1(m, OP_CONVERT_F_TO_S, m->t_int, ext1(m, GLSL_FLOOR, m->t_float,
-				fadd(m, 1, extract(m, state.mac, 0), constant_float(m, (float)0.001))));
+			if (instruction->mac == XGPU_MAC_ARL)
+			{
+				state.a0 = op1(m, OP_CONVERT_F_TO_S, m->t_int, ext1(m, GLSL_FLOOR, m->t_float,
+					fadd(m, 1, extract(m, state.mac, 0), constant_float(m, (float)0.001))));
+			}
+			else if (instruction->mac != XGPU_MAC_NOP && instruction->mac_mask)
+			{
+				if (instruction->mac_temporary == XGPU_VERTEX_POSITION)
+					state.position = write_masked(m, state.position, state.mac, instruction->mac_mask);
+				else if (instruction->mac_temporary < XGPU_VERTEX_POSITION)
+					state.r[instruction->mac_temporary] = write_masked(m, state.r[instruction->mac_temporary], state.mac,
+						instruction->mac_mask);
+			}
 		}
-		else if (instruction->mac != XGPU_MAC_NOP && instruction->mac_mask)
-		{
-			if (instruction->mac_temporary == XGPU_VERTEX_POSITION)
-				state.position = write_masked(m, state.position, state.mac, instruction->mac_mask);
-			else if (instruction->mac_temporary < XGPU_VERTEX_POSITION)
-				state.r[instruction->mac_temporary] = write_masked(m, state.r[instruction->mac_temporary], state.mac,
-					instruction->mac_mask);
-		}
-		if (instruction->ilu != XGPU_ILU_NOP && instruction->ilu_mask)
+		if ((run & 2) && instruction->ilu != XGPU_ILU_NOP && instruction->ilu_mask)
 		{
 			if (instruction->ilu_temporary == XGPU_VERTEX_POSITION)
 				state.position = write_masked(m, state.position, state.ilu, instruction->ilu_mask);
@@ -2082,9 +2295,17 @@ static unsigned int motion_previous(struct module *m, const struct xgpu_vertex_p
 				state.r[instruction->ilu_temporary] = write_masked(m, state.r[instruction->ilu_temporary], state.ilu,
 					instruction->ilu_mask);
 		}
-		if (instruction->writes_output && output_slot(instruction->output) == OUT_POSITION)
+		if (instruction->writes_output && output_slot(instruction->output) == OUT_POSITION &&
+			(run & (instruction->output_from_ilu ? 2 : 1)))
+		{
 			state.position = write_masked(m, state.position, instruction->output_from_ilu ? state.ilu : state.mac,
 				instruction->output_mask);
+		}
+	}
+	if (sliced && last_capture >= 0)
+	{
+		clip_position = state.position;
+		clip_captured = TRUE;
 	}
 	m->previous = FALSE;
 	return motion_screen(m, clip_captured, clip_position, state.position);

@@ -73,6 +73,7 @@ symbols in this file:
 #include "render_enumerate.h" /* port: port/linux/game/render_enumerate.c */
 #include "rasterizer.h"
 #include "rasterizer/rasterizer_lights.h"
+#include "rasterizer/rasterizer_console_vars.h"
 #include "profile.h"
 #include "progress_bar.h"
 #include "ui_widget.h"
@@ -693,7 +694,16 @@ static void render_window(
 		{
 			profile_scope(render_window_structure_render_preprocess_section, structure_render_preprocess();)
 		}
-		profile_scope(render_window_structure_render_lightmaps_section, structure_render_lightmaps();)
+		/* port: during the single-walk pre-pass when the material pass replaces
+		BSP lightmaps, skip the redundant structure_render_lightmaps() BSP walk
+		(never skipped in classic, check mode, debug drawing modes, render
+		marks, or render_world_ao_again replay below) */
+		if (!world_ao_walked || render_world_ao_again || render_marks_on ||
+			rasterizer_debug_options.drawing_mode != 0 /* _rasterizer_drawing_mode_normal */ ||
+			!world_rt_skip_prepass_lightmaps())
+		{
+			profile_scope(render_window_structure_render_lightmaps_section, structure_render_lightmaps();)
+		}
 		/* port: the material pass (structure_render.h) where the walk is
 		the pre-pass's too (the backend draws its draws in the pre-pass
 		alone, never as the surfaces') */

@@ -386,6 +386,7 @@ static struct
 this map, world_rt_material_of) */
 	struct { void const *shader; short permutation; int as_model; } unevaluated[WORLD_RT_UNEVALUATED];
 	int unevaluated_count;
+	int bsp_eval_failed;
 	/* each evaluated material's class as a draw evaluates it (a model's:
 	the record's XGPU_WORLD_RT_EVAL_CLASS_MODEL, 1; else 0), by index; the
 	frame's instances' objects and definitions (-1 none: the structure,
@@ -1121,9 +1122,15 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 		lt2_material_names_forget();
 	}
 	if (index < 0 || index >= WORLD_RT_MATERIALS || world_rt.eval_count >= WORLD_RT_MATERIALS)
+	{
+		if (source->kind == 3 /* _world_rt_shader_type_environment */ && !source->as_model)
+			world_rt.bsp_eval_failed = 1;
 		return;
+	}
 	if (!world_rt_source_material_eval(source->shader, source->permutation, source->as_model, &eval))
 	{
+		if (source->kind == 3 /* _world_rt_shader_type_environment */ && !source->as_model)
+			world_rt.bsp_eval_failed = 1;
 		/* (named all the same: a glow's material, a transparent shader's
 		with no evaluation, is the material table's too, its emission_scale
 		read by the bake's and the objects' glows) */
@@ -1196,6 +1203,42 @@ ray-traced lighting's pass where the scene has evaluated materials */
 int world_rt_material_pass_on(void)
 {
 	return world_rt.eval_shaders && lt_lights_pass_on();
+}
+
+/* whether the single-walk world_ao pre-pass can skip the classic
+structure_render_lightmaps() BSP walk entirely: on when the material pass
+replaces lightmaps (xgpu_vulkan_stream.c's material_replacing()), no check or
+override env disables replacement, every BSP environment shader evaluated,
+and the single-walk pre-pass is active */
+int world_rt_skip_prepass_lightmaps(void)
+{
+	static int env_allowed = -1;
+
+	if (!world_rt_material_pass_on() || world_rt.bsp_eval_failed)
+		return 0;
+	if (env_allowed < 0)
+	{
+		char const *check = getenv("HALO_LT_MATERIAL_CHECK");
+		char const *replace = getenv("HALO_LT_MATERIAL_REPLACE");
+		char const *lights = getenv("HALO_LT_LIGHTS");
+		char const *fast = getenv("HALO_PT_FAST_PATH");
+		char const *skip = getenv("HALO_LT2_SKIP_CLASSIC_PASSES");
+		char const *send = getenv("HALO_LT_SEND_COMPOSED");
+
+		env_allowed = !(check && atoi(check) == 1) &&
+			!(replace && *replace && atoi(replace) == 0) &&
+			!(lights && *lights) &&
+			!(fast && *fast && atoi(fast) == 0) &&
+			!(skip && *skip && atoi(skip) == 0) &&
+			!(send && atoi(send) == 1);
+	}
+	if (!env_allowed)
+		return 0;
+#ifndef HARNESS_H
+	return world_ao_prepass_walked() != 0;
+#else
+	return 0;
+#endif
 }
 
 static long world_rt_material(struct world_rt_source_material const *source, struct world_rt_source_map const *lightmap,
@@ -4897,6 +4940,7 @@ void world_rt_map_unloaded(void)
 	free(world_rt.eval_model);
 	world_rt.eval_model = NULL;
 	world_rt.unevaluated_count = 0;
+	world_rt.bsp_eval_failed = 0;
 	free(world_rt.slots);
 	world_rt.slots = NULL;
 	world_rt.slot_count = 0;

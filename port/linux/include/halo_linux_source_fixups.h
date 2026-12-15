@@ -723,6 +723,15 @@ inputs instead), so the lightmap draw's D3D8/shader setup can be skipped
 early while keeping untagged shaders' twins intact
 (port/linux/src/d3d8_device.c) */
 int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation);
+/* whether the single-walk world_ao pre-pass can skip the entire guest
+structure_render_lightmaps() BSP walk because the material pass replaces
+all BSP lightmap draws (port/linux/game/world_rt.c) */
+int world_rt_skip_prepass_lightmaps(void);
+/* whether the current fog-screen pass needs the environment BSP walk
+(source/rasterizer/xbox/rasterizer_xbox_environment_fog.c): 0 skip (no active
+fog screen, environment multipass off, or compose already received its ramp
+draw), 1 full pass, 2 single-chunk probe for RT/PT compose */
+int rasterizer_environment_fog_screen_draws_environment(void);
 /* injects a circular expanding water impact ripple into the live RT water wake
 ring buffer for projectile splashes and explosions near/in water
 (port/linux/game/world_rt_game.c); render-only, no-op when RT wakes are off */

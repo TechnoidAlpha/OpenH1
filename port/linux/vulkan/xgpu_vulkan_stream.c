@@ -1357,18 +1357,28 @@ static struct xgpu_vulkan_image *prepass_depth_image(void)
 	return prepass.depth;
 }
 
+static struct xgpu_vulkan_image *prepass_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
+	uint32_t height, int storage);
+
 /* lazy depth snapshot for lt2_motion_resolve.frag when prepass.direct_depth is
 active: before any post-prepass draw or depth clear mutates material.walk_depth,
 copy depth->image into prepass.depth once so prepass_depth stays intact */
 static void prepass_motion_depth_snapshot(void)
 {
 	struct stream_target *depth;
+	const struct xgpu_vulkan_image_description *desc;
 
 	if (!prepass.direct_depth || prepass.motion_depth_snapshotted || !motion.on ||
 		stream.preparing || !material.walk_depth || stream.depth != material.walk_depth)
 		return;
 	depth = target_get(stream.depth);
-	if (!depth || !depth->image || depth->image != material.walk_depth_image || !prepass.depth)
+	if (!depth || !depth->image || depth->image != material.walk_depth_image)
+		return;
+	desc = xgpu_vulkan_image_description(depth->image);
+	if (!desc)
+		return;
+	prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, desc->width, desc->height, 0);
+	if (!prepass.depth)
 		return;
 	if (depth_copy_make(depth->image, prepass.depth))
 		prepass.motion_depth_snapshotted = 1;
@@ -2677,18 +2687,20 @@ static void registers_mask(uint32_t first, uint32_t end, uint64_t mask[3])
 }
 
 /* (count registers from first about to be written with values: mark the
-corresponding bits in constants_both_changed where any differs) */
-static void constants_both_changed(uint32_t first, const void *values, uint32_t count)
+corresponding bits in constants_both_changed where any differs; returns 1 if
+any bytes changed, 0 if already identical) */
+static int constants_both_changed(uint32_t first, const void *values, uint32_t count)
 {
 	uint32_t local = first >= XGPU_STREAM_PREVIOUS_CONSTANTS ? first - XGPU_STREAM_PREVIOUS_CONSTANTS : first;
 	uint64_t changed[3];
 
 	if (!memcmp(stream.constants[first], values, (size_t)count * sizeof(stream.constants[0])))
-		return;
+		return 0;
 	registers_mask(local, local + count, changed);
 	stream.constants_both_changed[0] |= changed[0];
 	stream.constants_both_changed[1] |= changed[1];
 	stream.constants_both_changed[2] |= changed[2];
+	return 1;
 }
 
 static void stream_set_constants(void *context, const struct xgpu_stream_constants *record)
@@ -2704,20 +2716,17 @@ static void stream_set_constants(void *context, const struct xgpu_stream_constan
 		{
 			if (count > 2 * XGPU_STREAM_PREVIOUS_CONSTANTS - record->first)
 				count = 2 * XGPU_STREAM_PREVIOUS_CONSTANTS - record->first;
-			constants_both_changed(record->first, record->values, count);
-			memcpy(stream.constants[record->first], record->values, (size_t)count * sizeof(stream.constants[0]));
+			if (constants_both_changed(record->first, record->values, count))
+				memcpy(stream.constants[record->first], record->values, (size_t)count * sizeof(stream.constants[0]));
 		}
 		return;
 	}
 	if (count > 192 - record->first)
 		count = 192 - record->first;
 	/* (and the previous frame's the same, until a record sets them apart) */
-	if (motion.on)
-	{
-		constants_both_changed(XGPU_STREAM_PREVIOUS_CONSTANTS + record->first, record->values, count);
+	if (motion.on && constants_both_changed(XGPU_STREAM_PREVIOUS_CONSTANTS + record->first, record->values, count))
 		memcpy(stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS + record->first], record->values,
 			(size_t)count * sizeof(stream.constants[0]));
-	}
 	if (!memcmp(stream.constants[record->first], record->values, (size_t)count * sizeof(stream.constants[0])))
 		return;
 	memcpy(stream.constants[record->first], record->values, (size_t)count * sizeof(stream.constants[0]));
@@ -11050,7 +11059,7 @@ static void prepass_prime_end(uint32_t replay)
 {
 	struct stream_target *depth = target_get(prepass.primed_depth);
 
-	if (replay && depth && depth->image && depth == target_get(stream.depth) &&
+	if (replay && prepass.depth && depth && depth->image && depth == target_get(stream.depth) &&
 		depth_copy_make(prepass.depth, depth->image))
 	{
 		depth->written++;
@@ -11513,7 +11522,6 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				xgpu_vulkan_image_async_hint(0);
 			}
 		}
-		prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, target->width, target->height, 0);
 		/* (the ray-traced lighting: the twins' guides beside their inputs, the second
 		colour attachment: xgpu_spirv.h's C1) */
 		if (xgpu_vulkan_lt_mode())
@@ -11566,23 +11574,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 					prepass_release_image(&material.check_images[k]);
 		}
 		material.drawn = material.bound = material.cleared = 0;
-		if (!prepass.inputs || !prepass.depth)
+		if (!prepass.inputs)
 			return;
-		if (prepass.width != target->width || prepass.height != target->height || !pt_primary_active())
-			prepass.prev_world_camera_valid = 0;
-		prepass.world_camera_captured = 0;
-		prepass.width = target->width;
-		prepass.height = target->height;
-		prepass.begin_color = stream.color;
-		prepass.begin_depth = stream.depth;
-		prepass.begin_samples = stream.samples;
-		prepass.begin_views = stream.views;
-		prepass.begin_base = stream.base;
-		prepass.begin_hud_group = stream.hud_group;
-		prepass.active = 1;
-		prepass.drawn_set = 0;
-		material.composed = material.owned = 0;
-		material.away = 0;
 		/* (a walk played twice: the pre-pass begun from the window's depth,
 		its own handed to the surfaces' walk at the END; when replacing twins
 		under LT/PT, bind the window's depth+stencil directly in Pass 1 to
@@ -11596,13 +11589,46 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			int collapsed = xgpu_vulkan_lt_mode() && material.replaces && !(material.check > 0) &&
 				material.targets[0] && (prepass.pt_native || material.targets[1]) && material.targets[2] &&
 				(!fog_needed || material.targets[3]) && prepass.guides;
-
-			if (collapsed && record->replay && !debug_switch("HALO_WORLD_AO_DEPTH_UNSHARED", &unshared) &&
+			int want_direct_depth = collapsed && record->replay &&
+				!debug_switch("HALO_WORLD_AO_DEPTH_UNSHARED", &unshared) &&
 				depth && depth->depth && !depth->multisampled && depth->layers <= 1 && depth->image &&
 				stream.views <= 1 && stream.samples <= 1 &&
 				depth->width == target->width && depth->height == target->height &&
 				xgpu_vulkan_image_description(depth->image)->format == XGPU_VULKAN_FORMAT_D24S8 &&
-				xgpu_vulkan_image_description(depth->image)->samples <= 1)
+				xgpu_vulkan_image_description(depth->image)->samples <= 1;
+
+			if (want_direct_depth)
+			{
+				/* Direct window depth: prepass.depth is unused unless a post-prepass
+				 * depth write snapshots it under motion.on (allocated lazily in
+				 * prepass_motion_depth_snapshot). Release any stale/unused copy. */
+				if (prepass.depth && (!motion.on ||
+					xgpu_vulkan_image_description(prepass.depth)->width != target->width ||
+					xgpu_vulkan_image_description(prepass.depth)->height != target->height))
+					prepass_release_image(&prepass.depth);
+			}
+			else
+			{
+				prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, target->width, target->height, 0);
+				if (!prepass.depth)
+					return;
+			}
+			if (prepass.width != target->width || prepass.height != target->height || !pt_primary_active())
+				prepass.prev_world_camera_valid = 0;
+			prepass.world_camera_captured = 0;
+			prepass.width = target->width;
+			prepass.height = target->height;
+			prepass.begin_color = stream.color;
+			prepass.begin_depth = stream.depth;
+			prepass.begin_samples = stream.samples;
+			prepass.begin_views = stream.views;
+			prepass.begin_base = stream.base;
+			prepass.begin_hud_group = stream.hud_group;
+			prepass.active = 1;
+			prepass.drawn_set = 0;
+			material.composed = material.owned = 0;
+			material.away = 0;
+			if (want_direct_depth)
 			{
 				prepass.direct_depth = 1;
 				prepass.primed_depth = stream.depth;

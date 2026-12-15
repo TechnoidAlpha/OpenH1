@@ -1230,34 +1230,156 @@ void structure_render_fog(
 	return;
 }
 
+/* port: when RT/PT compose owns the fog screen, xgpu_vulkan_stream.c's
+fog_screen_take() only needs one depth-ramp draw to read the ramp uniforms;
+emit the first visible opaque BSP chunk without walking the whole BSP */
+static void structure_render_fog_screen_probe(
+	long *surface_indices,
+	long surface_count,
+	long dynamic_triangles_index)
+{
+	struct structure_bsp *structure_bsp = global_structure_bsp_get();
+	long *surface_index_cursor = surface_indices;
+	long *surface_index_end = surface_indices + surface_count;
+	long first_triangle_index = 0;
+	short lightmap_index;
+
+	for (lightmap_index = 0;
+		lightmap_index < structure_bsp->lightmaps.count;
+		lightmap_index++)
+	{
+		struct structure_lightmap *lightmap;
+		struct structure_material *last_material;
+		short material_index;
+
+		if (surface_index_cursor >= surface_index_end)
+		{
+			break;
+		}
+
+		lightmap = TAG_BLOCK_GET_ELEMENT(
+			&structure_bsp->lightmaps,
+			lightmap_index,
+			struct structure_lightmap);
+		last_material = TAG_BLOCK_GET_ELEMENT(
+			&lightmap->materials,
+			lightmap->materials.count - 1,
+			struct structure_material);
+
+		if (*surface_index_cursor >= last_material->first_surface_index + last_material->surface_count)
+		{
+			continue;
+		}
+
+		for (material_index = 0;
+			material_index < lightmap->materials.count;
+			material_index++)
+		{
+			struct structure_material *material;
+			struct shader *shader;
+			long *chunk_start;
+			long chunk_count;
+
+			if (surface_index_cursor >= surface_index_end)
+			{
+				break;
+			}
+
+			material = TAG_BLOCK_GET_ELEMENT(
+				&lightmap->materials,
+				material_index,
+				struct structure_material);
+
+			if (*surface_index_cursor >= material->first_surface_index + material->surface_count)
+			{
+				continue;
+			}
+
+			chunk_start = surface_index_cursor;
+			shader = shader_definition_get(material->shader.index);
+
+			do
+			{
+				surface_index_cursor++;
+			}
+			while (surface_index_cursor < surface_index_end
+				&& *surface_index_cursor < material->first_surface_index + material->surface_count);
+
+			chunk_count = surface_index_cursor - chunk_start;
+
+			if (chunk_count > 0 &&
+				breakable_surface_extant(material->breakable_surface_index) &&
+				!shader_type_is_transparent(shader->base.type))
+			{
+				rasterizer_environment_fog_screen_draw(
+					shader,
+					material->permutation_index,
+					dynamic_triangles_index,
+					first_triangle_index,
+					chunk_count,
+					&material->vertices);
+				return;
+			}
+
+			first_triangle_index += chunk_count;
+		}
+	}
+
+	return;
+}
+
 void structure_render_fog_screen(
 	void)
 {
 	if (structure_render_globals.environment_geometry_valid)
 	{
+		int draw_mode;
+
 		rasterizer_environment_fog_screen_begin(FALSE);
 
-		structure_render_pass(
-			render.environment_surface_indices,
-			render.environment_surface_count,
-			structure_render_globals.environment_triangles_index,
-			NULL,
-			rasterizer_environment_fog_screen_draw,
-			NULL,
-			NULL);
+		draw_mode = rasterizer_environment_fog_screen_draws_environment();
+		if (draw_mode == 2)
+		{
+			structure_render_fog_screen_probe(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index);
+		}
+		else if (draw_mode)
+		{
+			structure_render_pass(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index,
+				NULL,
+				rasterizer_environment_fog_screen_draw,
+				NULL,
+				NULL);
+		}
 
 		rasterizer_environment_fog_screen_end();
 
 		rasterizer_environment_fog_screen_begin(TRUE);
 
-		structure_render_pass(
-			render.environment_surface_indices,
-			render.environment_surface_count,
-			structure_render_globals.environment_triangles_index,
-			NULL,
-			rasterizer_environment_fog_screen_draw,
-			NULL,
-			NULL);
+		draw_mode = rasterizer_environment_fog_screen_draws_environment();
+		if (draw_mode == 2)
+		{
+			structure_render_fog_screen_probe(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index);
+		}
+		else if (draw_mode)
+		{
+			structure_render_pass(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index,
+				NULL,
+				rasterizer_environment_fog_screen_draw,
+				NULL,
+				NULL);
+		}
 
 		rasterizer_environment_fog_screen_end();
 	}

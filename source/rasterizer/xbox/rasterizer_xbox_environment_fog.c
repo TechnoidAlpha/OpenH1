@@ -375,6 +375,7 @@ static real_matrix4x3 *previous_camera_matrix_for_window(
 }
 static boolean local_environment_fog_screen_model_flag = FALSE;
 static boolean local_environment_fog_screen_flag = FALSE;
+static boolean local_fog_screen_ramp_sent = FALSE;
 static word local_fog_screen_layer_bitmap_indices[MAXIMUM_ENVIRONMENT_FOG_SCREEN_LAYERS] = {0};
 static real_rgb_color local_fog_screen_layer_colors[MAXIMUM_ENVIRONMENT_FOG_SCREEN_LAYERS] = {0};
 static real local_fog_eye_density = 0.0f;
@@ -990,6 +991,30 @@ static void rasterizer_environment_fog_screen_wind_update(
 	return;
 }
 
+static boolean rasterizer_environment_fog_screen_compose_fast(
+	void)
+{
+	return halo_world_rt_compose_owned() != 0 &&
+		rasterizer_debug_options.statistics_mode != _rasterizer_statistics_mode_enabled &&
+		!render_marks_on;
+}
+
+/* port: whether the current fog-screen pass needs the environment BSP walk:
+0 skip, 1 full pass, 2 single-chunk ramp probe when RT/PT compose owns fog */
+int rasterizer_environment_fog_screen_draws_environment(
+	void)
+{
+	if (!rasterizer_environment_fog_screen_is_active() || !local_environment_fog_screen_flag)
+	{
+		return 0;
+	}
+	if (rasterizer_environment_fog_screen_compose_fast())
+	{
+		return local_fog_screen_ramp_sent ? 0 : 2;
+	}
+	return 1;
+}
+
 void _rasterizer_environment_fog_screen_begin(
 	short pass)
 {
@@ -1033,6 +1058,8 @@ void _rasterizer_environment_fog_screen_begin(
 			real cosine;
 			real sine;
 			short layer;
+
+			local_fog_screen_ramp_sent = FALSE;
 
 			{
 			if (local_fog_screen_first_time)
@@ -1359,7 +1386,14 @@ void _rasterizer_environment_fog_screen_begin(
 			boolean success;
 			boolean clear_z_buffer;
 			boolean stick_to_drawn_surface;
+			boolean compose_fast;
 			real vsh_constants__texscale[VSH_CONSTANTS__TEXSCALE_COUNT][4];
+
+			compose_fast = rasterizer_environment_fog_screen_compose_fast();
+			if (compose_fast && local_fog_screen_ramp_sent)
+			{
+				return;
+			}
 
 			/* port: at the stock field of view the redrawn canopy lands on the
 			canopy. At any other angle, less or equal still accepts that
@@ -1392,14 +1426,23 @@ void _rasterizer_environment_fog_screen_begin(
 			if (stick_to_drawn_surface)
 				clear_z_buffer = FALSE;
 
-			success = IDirect3DDevice8_Clear(
-				global_d3d_device,
-				0,
-				NULL,
-				D3DCLEAR_TARGET_A | (clear_z_buffer ? D3DCLEAR_ZBUFFER : 0),
-				0,
-				1.0f,
-				0) >= 0;
+			if (compose_fast)
+			{
+				/* port: RT/PT compose owns the fog screen and drops alpha-only
+				ramp writes; skip clearing alpha or wiping the window Z-buffer */
+				success = TRUE;
+			}
+			else
+			{
+				success = IDirect3DDevice8_Clear(
+					global_d3d_device,
+					0,
+					NULL,
+					D3DCLEAR_TARGET_A | (clear_z_buffer ? D3DCLEAR_ZBUFFER : 0),
+					0,
+					1.0f,
+					0) >= 0;
+			}
 			IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_CULLMODE, D3DCULL_CCW);
 			IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_COLORWRITEENABLE,
 				D3DCOLORWRITEENABLE_ALPHA);
@@ -1580,6 +1623,11 @@ void _rasterizer_environment_fog_screen_begin(
 										group->triangle_buffer,
 										group->vertex_buffer);
 						}
+						if (compose_fast && group->triangle_count > 0)
+						{
+							local_fog_screen_ramp_sent = TRUE;
+							break;
+						}
 					}
 				}
 			}
@@ -1616,6 +1664,8 @@ void _rasterizer_environment_fog_screen_draw(
 			local_fog_pass==0 || local_fog_pass==1);
 		if (local_environment_fog_screen_flag)
 		{
+			boolean compose_fast = rasterizer_environment_fog_screen_compose_fast();
+
 			match_assert(
 				"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment_fog.c",
 				996,
@@ -1626,6 +1676,11 @@ void _rasterizer_environment_fog_screen_draw(
 				global_window_parameters.window_index>=0 &&
 					global_window_parameters.window_index<MAXIMUM_WINDOWS);
 
+			if (compose_fast && local_fog_screen_ramp_sent)
+			{
+				return;
+			}
+
 			rasterizer_set_vertex_shader_permutation(
 				_rasterizer_vertex_shader_environment_fog_screen,
 				vertex_buffer->type,
@@ -1635,6 +1690,10 @@ void _rasterizer_environment_fog_screen_draw(
 				first_triangle_index,
 				triangle_count,
 				vertex_buffer);
+			if (compose_fast && triangle_count > 0)
+			{
+				local_fog_screen_ramp_sent = TRUE;
+			}
 			if (rasterizer_debug_options.statistics_mode ==
 				_rasterizer_statistics_mode_enabled)
 			{
