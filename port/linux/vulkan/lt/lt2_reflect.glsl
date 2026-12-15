@@ -758,7 +758,9 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         uint seen_k[6];
         uint seen_n = 0u;
 #ifdef LT2_REFLECT_GLASS_FAST
-        int bvh_samples = integrated_glass ? 2 : 4;
+        // Tight conservative AABB Light-BVH (header[7]) gives accurate importance selection with
+        // 2 deterministic stratified samples + 1 shadow ray (top0_y) on both discrete and integrated GPUs.
+        int bvh_samples = 2;
 #else
         int bvh_samples = 6;
 #endif
@@ -830,16 +832,15 @@ vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool 
         if (top1_lum > 0.0)
         {
 #ifdef LT2_REFLECT_GLASS_FAST
-            if (integrated_glass || top1_lum < 0.25 * top0_lum)
-                e += top1_e * 0.72;
-            else
-#endif
+            e += top1_e * 0.72;
+#else
             {
                 vec3 to = top1_y - origin;
                 float d = length(to);
                 if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
                     e += top1_e;
             }
+#endif
         }
 #endif
         return e;

@@ -29,20 +29,27 @@ void main()
 {
     // Wave 25 Pillar A + Wave Next-A Track 2: 2x2 half-resolution glass trace with exact 4-bit
     // per-pixel silhouette mask, workgroup-local etched-bump stabilization, and optional 2x1
-    // temporal checkerboard tracing (own.block.y bit 3) feeding lt2_reflect_glass_resolve.comp.
+    // half-width temporal checkerboard tracing (own.block.y bit 3) feeding lt2_reflect_glass_resolve.comp.
     bool temporal_glass = (own.block.y & 8) != 0;
     uint frame_parity = uint((own.block.y >> 4) & 1);
     ivec2 quad_min = own.rectangle.xy >> 1;
     ivec2 quad_max = (own.rectangle.zw + 1) >> 1;
-    ivec2 quad_coord = temporal_glass
-        ? (quad_min + ivec2(gl_GlobalInvocationID.xy))
-        : ((own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * 2) >> 1);
+    ivec2 quad_coord;
+    if (temporal_glass)
+    {
+        int qy = quad_min.y + int(gl_GlobalInvocationID.y);
+        int parity_off = int((uint(quad_min.x) ^ uint(qy) ^ frame_parity) & 1u);
+        quad_coord = ivec2(quad_min.x + int(gl_GlobalInvocationID.x) * 2 + parity_off, qy);
+    }
+    else
+        quad_coord = (own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * 2) >> 1;
     ivec2 base = temporal_glass
         ? (quad_coord * 2)
         : (own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * 2);
     ivec2 lid = ivec2(gl_LocalInvocationID.xy);
     bool clear_layer = ((own.block.y & 1) != 0) && !temporal_glass;
     uint max_slots = uint(own.block.x);
+    bool in_quad_bounds = !temporal_glass || (quad_coord.x < quad_max.x && quad_coord.y < quad_max.y);
 
     uint quad_mask = 0u;
     vec3 p_sum = vec3(0.0);
@@ -50,7 +57,7 @@ void main()
     vec3 p_first = vec3(0.0);
     float valid_count = 0.0;
     float first_tol2 = 0.0;
-    for (uint qi = 0u; qi < 4u; ++qi)
+    for (uint qi = 0u; in_quad_bounds && qi < 4u; ++qi)
     {
         ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
         if (any(lessThan(qpx, own.rectangle.xy)) || any(greaterThanEqual(qpx, own.rectangle.zw)))
@@ -93,8 +100,7 @@ void main()
     }
 
     bool active_px = valid_count > 0.0;
-    bool is_traced_parity = ((uint(quad_coord.x) ^ uint(quad_coord.y) ^ frame_parity) & 1u) == 0u;
-    if (temporal_glass && !active_px && all(lessThan(quad_coord, quad_max)) && is_traced_parity)
+    if (temporal_glass && !active_px && in_quad_bounds)
         imageStore(lt2_float_out[LT2_REFLECT_GLASS_CURR], quad_coord, vec4(0.0));
     bool sg_active = subgroupAny(active_px);
     if (gl_SubgroupSize >= 64u && !sg_active)
@@ -125,7 +131,7 @@ void main()
     vec3 l = vec3(0.0, 0.0, 1.0);
     uint w_l = 0u;
 
-    bool trace_this = active_px && (!temporal_glass || is_traced_parity);
+    bool trace_this = active_px;
     if (trace_this)
     {
         float l_len = length(l_sum);
@@ -142,7 +148,7 @@ void main()
         // glass grooves stabilize smoothly across adjacent quads to eliminate walking shimmer.
         float resultant = clamp(l_len / valid_count, 0.0, 0.9999);
         float block_spread = valid_count > 1.0 ? sqrt(max(2.0 * (1.0 - resultant), 0.0)) : 0.0;
-        float pane_tol = 0.10 * glass_dist + 0.05;
+        float pane_tol = (temporal_glass ? 0.14 : 0.10) * glass_dist + (temporal_glass ? 0.07 : 0.05);
         float pane_tol2 = pane_tol * pane_tol;
         vec3 nbr_l_sum = l_sum;
         float nbr_count = valid_count;

@@ -65,9 +65,23 @@ bool glass_reproject_history(vec3 p, vec3 v, float t_est, bool check_t, ivec2 ba
 
     vec2 prev_px = vp_min + prev_uv * vp_sz;
     vec2 prev_q = prev_px * 0.5 - 0.5;
+    ivec2 q_hi = half_sz - 1;
+    // Fast 1-tap path on stationary/near-aligned reprojection (avoids 3 extra DRAM fetches).
+    vec2 prev_r = round(prev_q);
+    if (abs(prev_q.x - prev_r.x) < 0.03 && abs(prev_q.y - prev_r.y) < 0.03)
+    {
+        ivec2 tq = clamp(ivec2(prev_r), ivec2(0), q_hi);
+        vec4 h = texelFetch(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], tq, 0);
+        if (!(h.a > 0.0) || any(isnan(h)) || any(isinf(h)))
+            return false;
+        if (check_t && abs(h.a - t_est) > max(0.25 * max(t_est, h.a), 0.35))
+            return false;
+        hist_rad = max(h.rgb, vec3(0.0));
+        hist_t = h.a;
+        return true;
+    }
     ivec2 q0 = ivec2(floor(prev_q));
     vec2 f = clamp(prev_q - vec2(q0), vec2(0.0), vec2(1.0));
-    ivec2 q_hi = half_sz - 1;
 
     float w_bilin[4] = float[4](
         (1.0 - f.x) * (1.0 - f.y),
@@ -174,6 +188,9 @@ void main()
     }
 
     bool active_px = valid_count > 0.0;
+    bool zero_inactive = (own.block.y & 128) != 0;
+    if (!active_px && zero_inactive && all(lessThan(quad_coord, quad_max)))
+        imageStore(lt2_float_out[LT2_REFLECT_GLASS_HIST_CURR], quad_coord, vec4(0.0));
     bool sg_active = subgroupAny(active_px);
     if (gl_SubgroupSize >= 64u && !sg_active)
         return;

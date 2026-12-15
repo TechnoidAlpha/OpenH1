@@ -4542,7 +4542,6 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int has_sun_early = 0;
 	{
 		static int env_fused_dec = -1;
-		static int env_split_bounce = -1;
 		static unsigned env_fused_dec_seen;
 
 		has_sun_early = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
@@ -4550,17 +4549,18 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		if (xgpu_vulkan_lt2_settings_fresh(&env_fused_dec_seen))
 		{
 			const char *v = getenv("HALO_PT_FUSED_DECOUPLED");
-			const char *vs = getenv("HALO_PT_SPLIT_BOUNCE");
 
 			/* Wave 59: Fused zero-RT DI + LDS spatial reuse wins -0.55 ms on AMD RDNA
 			 * (256 VGPRs/lane, 0 spill); NVIDIA Ada prefers split di_unified + di_shade
 			 * to fit its 128 KB L1 I-cache with 0 local-memory spill. */
 			env_fused_dec = (!v || !*v) ? (xgpu_vulkan_prefer_wave32() ? 1 : 0) : (strcmp(v, "0") != 0 ? 1 : 0);
-			env_split_bounce = (!vs || !*vs || strcmp(vs, "0") != 0) ? 1 : 0;
 		}
 		use_fused_decoupled_di = env_fused_dec && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy &&
 			!use_fused_di && use_lamp_bvh && (base->read[1] & 32) == 0;
-		split_bounce = pt.unified_di_on && !use_fused_di && (use_fused_decoupled_di || env_split_bounce);
+		/* Wave Next-A: Split bounce raygen + di_vis overlap wins -0.12 ms on RDNA fused
+		 * decoupled DI (half-res quad_di fits in 32 MB MALL), while Ada keeps bounce raygen
+		 * fused in di_shade_unified_decoupled to avoid a second 4K G-buffer read. */
+		split_bounce = pt.unified_di_on && !use_fused_di && use_fused_decoupled_di;
 	}
 
 	memset(&wf, 0, sizeof(wf));
@@ -5212,10 +5212,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				}
 				else if (pt.unified_di_on)
 				{
-					if (use_di_vis && split_bounce)
+					if (use_di_vis)
 					{
 						uint32_t shade_spec = (has_sun ? 1u : 0u) |
 							(use_fused_resolve ? 2u : 0u) |
+							(use_ray_sort ? 4u : 0u) |
 							(rr ? 8u : 0u) |
 							(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u);
 

@@ -589,7 +589,18 @@ static int lt2_glass_temporal_on(void)
 	{
 		const char *v = getenv("HALO_GLASS_TEMPORAL");
 
-		on = !v || atoi(v) != 0;
+		if (v && *v)
+			on = atoi(v) != 0;
+		else
+		{
+			struct xgpu_vulkan_capabilities caps;
+
+			xgpu_vulkan_capabilities(&caps);
+			/* Integrated GPUs (e.g. Radeon 8060S, ~1 ms glass) benefit from 2x1 checkerboard
+			 * temporal glass; discrete GPUs (e.g. RTX 4090, ~0.2 ms glass) win with direct
+			 * tight-AABB 2-BVH/1-shadow shading without the resolve pass overhead. */
+			on = !caps.pt_recommended;
+		}
 	}
 	return on;
 }
@@ -883,6 +894,24 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	{
 		int trace_wc = 0;
 		int clear_dispatched = 0;
+		int resolve_zero_inactive = 0;
+
+		if (use_temporal_glass && need_clear_hist && rectangle_count == 1u &&
+			rectangles[0][2] > rectangles[0][0] && rectangles[0][3] > rectangles[0][1])
+		{
+			int32_t rq0 = rectangles[0][0] >> 1;
+			int32_t rq1 = rectangles[0][1] >> 1;
+			int32_t rq2 = (rectangles[0][2] + 1) >> 1;
+			int32_t rq3 = (rectangles[0][3] + 1) >> 1;
+
+			if (rq0 <= glass_clear_rect[0] && rq1 <= glass_clear_rect[1] &&
+				rq2 >= glass_clear_rect[2] && rq3 >= glass_clear_rect[3])
+			{
+				/* Current resolve rect covers previous dirty rect: zero inactive quads inline. */
+				need_clear_hist = 0;
+				resolve_zero_inactive = 1;
+			}
+		}
 
 		/* Words 276..283 (bytes 1104..1135) of wf_counts: strictly clear of words 272..275 (prev_vis/curr_vis). */
 		xgpu_vulkan_lt2_fill(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, 1104u, 32u, 0u);
@@ -922,8 +951,9 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 				int32_t qmin_y = rect[1] >> 1;
 				int32_t qmax_x = (rect[2] + 1) >> 1;
 				int32_t qmax_y = (rect[3] + 1) >> 1;
+				uint32_t half_qx = ((uint32_t)(qmax_x - qmin_x) + 1u) >> 1;
 
-				groups[0] = ((uint32_t)(qmax_x - qmin_x) + 7u) / 8u;
+				groups[0] = (half_qx + 7u) / 8u;
 				groups[1] = ((uint32_t)(qmax_y - qmin_y) + 7u) / 8u;
 				groups[2] = 1;
 			}
@@ -960,6 +990,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 					resolve_written[resolve_wc++] = LT2_REFLECT_GLASS_HIST_CURR;
 					if (clear_layer)
 						resolve_written[resolve_wc++] = LT2_REFLECT_GLASS_LAYER;
+					if (resolve_zero_inactive)
+						own[5] |= 128;
 					for (r = 0; r < rectangle_count && ok; r++)
 					{
 						const int32_t *rect = rectangles[r];

@@ -1,8 +1,8 @@
-// Wavefront PT Stage 1B (Unified DI, Ada split path):
-//   - WF_DECOUPLED_VIS defined (default): Pure DI-only pass (ZERO rayQueryEXT, ZERO shared
-//     memory, ZERO bounce VGPRs); compacts shadow rays to lt2_pt_wf_di_vis.comp (Stage 1C)
-//     and emits the 6-bit DI/GI-defer bounce hint for lt2_pt_wf_bounce_raygen.comp (Stage 2A).
-//   - WF_DECOUPLED_VIS undefined (fallback / probe): Combined Stage 1B + 2A in place.
+// Wavefront PT Stage 1B + 2A (Unified DI, Ada split path — Always Decoupled):
+// Pure high-occupancy compute pass with ZERO rayQueryEXT instructions.
+// Runs VRAM spatial reuse via pt_di_core.glsl, compacts unverified shadow rays to
+// lt2_pt_wf_di_vis.comp (Stage 1C), and emits/compacts 0..3 primary bounce rays in place
+// (avoids a second 4K G-buffer read on Ada; RDNA uses fused_decoupled + split bounce_raygen).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -24,10 +24,8 @@
 #define WF_NO_PRIMARY_VIS
 #define WF_NEED_UNIFIED_DI
 #include "lt2_pt_wf_common.glsl"
-#ifndef WF_DECOUPLED_VIS
 #define WF_QUEUE_BUCKETS WF_RAY_BUCKETS
 #include "lt2_pt_wf_budget.glsl"
-#endif
 #include "lt2_pt_wf_di_helpers.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -45,15 +43,11 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_RR           ((LT2_SPEC_FLAGS & 8u) != 0u)
 #define SPEC_HAS_CHANGING ((LT2_SPEC_FLAGS & 16u) != 0u)
 
-#ifndef WF_DECOUPLED_VIS
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
-#endif
 
 #define PT_DI_NEED_STAGE1B
-#ifndef WF_DECOUPLED_VIS
 #define PT_DI_NEED_BOUNCE
-#endif
 #include "pt_di_core.glsl"
 
 void main()
@@ -81,7 +75,6 @@ void main()
         return;
 
     bool saw_sky = false;
-#ifndef WF_DECOUPLED_VIS
     bool ray_sort = SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
     bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
@@ -108,7 +101,6 @@ void main()
     // Uninitialized until bounce raygen so compiler does NOT keep 15 VGPRs live across DI.
     uvec4 r0, r1, r2;
     uint r0_w1, r1_w1, r2_w1;
-#endif
 
     if (in_stripe)
     {
@@ -126,9 +118,7 @@ void main()
         }
         else
         {
-#ifndef WF_DECOUPLED_VIS
             skip_pmap = (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
-#endif
             bool transient = false;
             bool gi_defer_px = false;
             uint di_hist_M = 0u;
@@ -208,32 +198,22 @@ void main()
                         static_di_est = min(W_final * chosen_target, 16.0);
                 }
 
-#ifdef WF_DECOUPLED_VIS
-                vec3 origin = wf_primary_origin(v.p, v.face, v.owner);
-#else
                 origin = wf_primary_origin(v.p, v.face, v.owner);
-#endif
                 di_emit_decoupled_vis(v, origin, pixel, di_px, swz_wg, count,
                     chosen_cls, chosen_idx, chosen_u_pack, chosen_src, W_final, static_di_est,
                     M_out, di_hist_M, own_verified_clear, empty_cell, SPEC_HAS_SUN, SPEC_PRIM_RAD, SPEC_HAS_CHANGING,
                     transient);
             }
 
-#ifdef WF_DECOUPLED_VIS
-            di_write_bounce_hint(pixel, SPEC_RR, di_hist_M, gi_defer_px, transient);
-#else
             di_emit_bounce_rays(v, origin, pixel, checker, quad_di, restir_gi, restir_spec, ray_sort,
                 transient, gi_defer_px, di_hist_M,
                 ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
                 rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
-#endif
         }
     }
 
     di_record_saw_sky(saw_sky);
-#ifndef WF_DECOUPLED_VIS
     di_compact_and_write_rays(lid, in_stripe, pixel, saw_sky, skip_pmap, ray_sort, SPEC_PRIM_RAD,
         origin, ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
         rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
-#endif
 }
