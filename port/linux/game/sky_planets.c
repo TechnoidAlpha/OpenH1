@@ -294,6 +294,7 @@ struct sky_atmo_summary
 	int is_dusk_hint;
 	int is_overcast_hint;
 	int is_wispy_hint;
+	unsigned int archetype;
 };
 
 static struct sky_planet_entry sky_planet_entries[SKY_PLANETS_MAX];
@@ -1778,6 +1779,30 @@ void sky_planets_tags_loaded(void)
 			if (strstr(sky_path, "wispy") != NULL || strstr(sky_path, "desert") != NULL ||
 				strstr(sky_path, "arid") != NULL)
 				atmo_sum->is_wispy_hint = 1;
+
+			/* Curated Halo 'sky ' tag archetype classification (with programmatic fallback for CE/mods) */
+			atmo_sum->archetype = WORLD_RT_SKY_ATMO_ARCH_TEMPERATE;
+			if (strstr(sky_path, "a50") != NULL || strstr(sky_path, "dusk") != NULL ||
+				strstr(sky_path, "twilight") != NULL || strstr(sky_path, "sunset") != NULL ||
+				strstr(sky_path, "dawn") != NULL || strstr(sky_path, "evening") != NULL)
+				atmo_sum->archetype = WORLD_RT_SKY_ATMO_ARCH_TWILIGHT;
+			else if (strstr(sky_path, "c20") != NULL || strstr(sky_path, "c10") != NULL ||
+				strstr(sky_path, "swamp") != NULL || strstr(sky_path, "overcast") != NULL ||
+				strstr(sky_path, "storm") != NULL || strstr(sky_path, "mist") != NULL)
+				atmo_sum->archetype = WORLD_RT_SKY_ATMO_ARCH_SWAMP;
+			else if (strstr(sky_path, "b40") != NULL || strstr(sky_path, "c40") != NULL ||
+				strstr(sky_path, "snow") != NULL || strstr(sky_path, "ice") != NULL ||
+				strstr(sky_path, "sidewinder") != NULL || strstr(sky_path, "night") != NULL ||
+				strstr(sky_path, "midnight") != NULL)
+				atmo_sum->archetype = WORLD_RT_SKY_ATMO_ARCH_ALPINE;
+			else if (strstr(sky_path, "desert") != NULL || strstr(sky_path, "blood") != NULL ||
+				strstr(sky_path, "canyon") != NULL || strstr(sky_path, "arid") != NULL ||
+				strstr(sky_path, "gephy") != NULL)
+				atmo_sum->archetype = WORLD_RT_SKY_ATMO_ARCH_DESERT;
+			else if (strstr(sky_path, "clear afternoon") != NULL || strstr(sky_path, "b30") != NULL ||
+				strstr(sky_path, "a30") != NULL || strstr(sky_path, "deathisland") != NULL ||
+				strstr(sky_path, "sky_halo") != NULL)
+				atmo_sum->archetype = WORLD_RT_SKY_ATMO_ARCH_TROPICAL;
 		}
 
 		for (shader_i = 0; shader_i < model->shaders.count && sky_planet_count < SKY_PLANETS_MAX; shader_i++)
@@ -2117,6 +2142,7 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 	int overcast = 0;
 	int clouds_on = 0;
 	unsigned int flags = 0u;
+	unsigned int archetype = WORLD_RT_SKY_ATMO_ARCH_TEMPERATE;
 
 	if (!out)
 		return 0;
@@ -2245,7 +2271,22 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 		sky_atmo_active_gen++;
 	}
 
-	flags = WORLD_RT_SKY_ATMO_FLAG_ON;
+	archetype = sum->archetype;
+	/* Programmatic archetype fallback for CE/mod maps whose sky tag path has no stock keyword */
+	if (archetype == WORLD_RT_SKY_ATMO_ARCH_TEMPERATE)
+	{
+		if (overcast)
+			archetype = WORLD_RT_SKY_ATMO_ARCH_SWAMP;
+		else if (night_factor >= 0.72f)
+			archetype = WORLD_RT_SKY_ATMO_ARCH_ALPINE;
+		else if (night_factor >= 0.36f)
+			archetype = WORLD_RT_SKY_ATMO_ARCH_TWILIGHT;
+		else if (sum->is_wispy_hint || (has_sun && fog_lin[0] > fog_lin[2] * 1.15f && fog_density < 0.45f))
+			archetype = WORLD_RT_SKY_ATMO_ARCH_DESERT;
+	}
+
+	flags = WORLD_RT_SKY_ATMO_FLAG_ON |
+		((archetype & WORLD_RT_SKY_ATMO_ARCHETYPE_MASK) << WORLD_RT_SKY_ATMO_ARCHETYPE_SHIFT);
 	if (clouds_on)
 		flags |= WORLD_RT_SKY_ATMO_FLAG_CLOUDS;
 	if (night_factor >= 0.35f)
@@ -2276,30 +2317,76 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 	out->horizon_fog_color[2] = fog_lin[2];
 	out->fog_density = fog_density;
 
-	/* Physical Hillaire scattering scales tailored to rich cerulean sky contrast & haze */
-	out->rayleigh_scale = overcast ? 0.85f : 1.15f;
-	out->mie_scale = overcast ? 2.40f : sky_clampf(0.82f + 1.15f * fog_density, 0.75f, 2.2f);
-	out->ozone_scale = (has_sun && sun_dir[2] < 0.28f) ? 1.45f : 1.25f;
-	out->mie_g = overcast ? 0.64f : sky_clampf(0.78f - 0.10f * fog_density, 0.65f, 0.82f);
+	/* Physical Hillaire scattering scales + curated Halo archetype cloud decks */
+	out->rayleigh_scale = overcast ? 0.85f : 1.18f;
+	out->mie_scale = overcast ? 2.40f : sky_clampf(0.84f + 1.15f * fog_density, 0.76f, 2.2f);
+	out->ozone_scale = (has_sun && sun_dir[2] < 0.28f) ? 1.50f : 1.30f;
+	out->mie_g = overcast ? 0.64f : sky_clampf(0.79f - 0.10f * fog_density, 0.66f, 0.83f);
 
-	/* Volumetric cloud deck parameters: physically grounded optical extinction (sigma_t in 1/km)
-	   giving tau ~ 1.5..4.5 so cumulus billows have crisp sunlit tops & cool blue shadowed bases. */
-	if (overcast)
-		out->cloud_coverage = 0.72f;
-	else if (night_factor > 0.65f)
-		out->cloud_coverage = sum->cloud_count > 0 ? 0.36f : 0.24f;
-	else if (sum->is_wispy_hint)
-		out->cloud_coverage = 0.36f;
-	else if (sum->cloud_count >= 2)
-		out->cloud_coverage = 0.52f;
-	else if (sum->cloud_count == 1)
-		out->cloud_coverage = 0.48f;
-	else
-		out->cloud_coverage = 0.30f;
-
-	out->cloud_density = overcast ? 0.58f : (night_factor > 0.55f ? 0.28f : 0.44f);
-	out->cloud_altitude = 1.6f;
-	out->cloud_thickness = overcast ? 2.8f : 2.6f;
+	switch (archetype)
+	{
+	case WORLD_RT_SKY_ATMO_ARCH_TROPICAL:
+		/* Silent Cartographer (b30) / Halo (a30): sweeping tropical stratocumulus streaks,
+		   wide cobalt sky windows for the Halo Ring, warm sunlit cream-gold horizon. */
+		out->rayleigh_scale = 1.24f;
+		out->mie_scale = sky_clampf(0.92f + 0.90f * fog_density, 0.85f, 1.85f);
+		out->ozone_scale = 1.35f;
+		out->cloud_coverage = 0.42f;
+		out->cloud_density = 0.46f;
+		out->cloud_altitude = 1.9f;
+		out->cloud_thickness = 2.4f;
+		break;
+	case WORLD_RT_SKY_ATMO_ARCH_DESERT:
+		/* Blood Gulch / arid canyons: dry, high, airy windswept altocumulus & cirrus bands,
+		   warm dusty horizon & stark desert zenith. */
+		out->rayleigh_scale = 1.16f;
+		out->mie_scale = sky_clampf(1.05f + 1.10f * fog_density, 0.95f, 2.25f);
+		out->ozone_scale = 1.28f;
+		out->cloud_coverage = 0.33f;
+		out->cloud_density = 0.34f;
+		out->cloud_altitude = 2.8f;
+		out->cloud_thickness = 2.1f;
+		break;
+	case WORLD_RT_SKY_ATMO_ARCH_TWILIGHT:
+		/* Truth and Reconciliation (a50) & dusk skies: dramatic violet-indigo backlit
+		   twilight stratocumulus with glowing magenta-lavender rims near horizon. */
+		out->rayleigh_scale = 1.12f;
+		out->mie_scale = 1.35f;
+		out->ozone_scale = 1.65f;
+		out->cloud_coverage = 0.46f;
+		out->cloud_density = 0.36f;
+		out->cloud_altitude = 1.9f;
+		out->cloud_thickness = 2.0f;
+		break;
+	case WORLD_RT_SKY_ATMO_ARCH_ALPINE:
+		/* Assault on the Control Room (b40) / Two Betrayals (c40) / Sidewinder:
+		   crisp freezing indigo night with thin high frost-wisps, clear stars & Ring. */
+		out->rayleigh_scale = 1.05f;
+		out->mie_scale = 0.90f;
+		out->ozone_scale = 1.35f;
+		out->cloud_coverage = sum->cloud_count > 0 ? 0.26f : 0.18f;
+		out->cloud_density = 0.22f;
+		out->cloud_altitude = 3.2f;
+		out->cloud_thickness = 1.7f;
+		break;
+	case WORLD_RT_SKY_ATMO_ARCH_SWAMP:
+		/* 343 Guilty Spark (c20) / overcast skies: brooding low murky swamp mist deck. */
+		out->rayleigh_scale = 0.82f;
+		out->mie_scale = 2.45f;
+		out->ozone_scale = 1.10f;
+		out->cloud_coverage = 0.78f;
+		out->cloud_density = 0.56f;
+		out->cloud_altitude = 1.25f;
+		out->cloud_thickness = 2.7f;
+		break;
+	default:
+		/* Temperate fallback for Timberland, Beaver Creek, Wizard, CE maps & mods. */
+		out->cloud_coverage = (sum->cloud_count >= 2) ? 0.48f : (sum->cloud_count == 1 ? 0.44f : 0.30f);
+		out->cloud_density = 0.42f;
+		out->cloud_altitude = 1.8f;
+		out->cloud_thickness = 2.5f;
+		break;
+	}
 	/* Neutral luminous clouds by day; richer sky-ambient harmony at dusk/night (e.g. a50 violet twilight) */
 	{
 		float amb_max = amb_lin[0] > amb_lin[1] ? amb_lin[0] : amb_lin[1];

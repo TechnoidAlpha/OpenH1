@@ -50,6 +50,10 @@ static struct
 	int lut_valid;
 	int view_valid;
 	int cloud_noise_valid;
+	int clouds_parity;
+	int clouds_hist_valid;
+	uint32_t clouds_w;
+	uint32_t clouds_h;
 	uint64_t env_capture_gen;
 	uint32_t env_sky_gen;
 	uint64_t env_last_frame;
@@ -61,7 +65,7 @@ static struct
 	struct xgpu_vulkan_image *transmittance;
 	struct xgpu_vulkan_image *multiscatter;
 	struct xgpu_vulkan_image *sky_view;
-	struct xgpu_vulkan_image *clouds;
+	struct xgpu_vulkan_image *clouds[2];
 	struct xgpu_vulkan_image *cloud_noise;
 
 	/* Frame-scoped pointers owned by xgpu_vulkan_stream.c (not freed here) */
@@ -86,17 +90,23 @@ static void sky_atmo_reset_gpu(void)
 	xgpu_vulkan_lt2_image_free(atmo.transmittance);
 	xgpu_vulkan_lt2_image_free(atmo.multiscatter);
 	xgpu_vulkan_lt2_image_free(atmo.sky_view);
-	xgpu_vulkan_lt2_image_free(atmo.clouds);
+	xgpu_vulkan_lt2_image_free(atmo.clouds[0]);
+	xgpu_vulkan_lt2_image_free(atmo.clouds[1]);
 	xgpu_vulkan_lt2_image_free(atmo.cloud_noise);
 	atmo.buf = NULL;
 	atmo.transmittance = NULL;
 	atmo.multiscatter = NULL;
 	atmo.sky_view = NULL;
-	atmo.clouds = NULL;
+	atmo.clouds[0] = NULL;
+	atmo.clouds[1] = NULL;
 	atmo.cloud_noise = NULL;
 	atmo.lut_valid = 0;
 	atmo.view_valid = 0;
 	atmo.cloud_noise_valid = 0;
+	atmo.clouds_parity = 0;
+	atmo.clouds_hist_valid = 0;
+	atmo.clouds_w = 0;
+	atmo.clouds_h = 0;
 	atmo.env_tables_valid = 0;
 	atmo.env_capture_gen = 0;
 	atmo.env_sky_gen = 0;
@@ -151,11 +161,13 @@ void xgpu_vulkan_lt_sky_atmo_set(const struct xgpu_world_rt_sky_atmo *params)
 		atmo.lut_valid = 0;
 		atmo.view_valid = 0;
 		atmo.env_tables_valid = 0;
+		atmo.clouds_hist_valid = 0;
 	}
 	else if (sky_atmo_view_changed(params, &atmo.baked_params))
 	{
 		atmo.view_valid = 0;
 		atmo.env_tables_valid = 0;
+		atmo.clouds_hist_valid = 0;
 	}
 	atmo.params = *params;
 	atmo.active = 1;
@@ -221,6 +233,7 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 		atmo.lut_valid = 0;
 		atmo.view_valid = 0;
 		atmo.cloud_noise_valid = 0;
+		atmo.clouds_hist_valid = 0;
 		atmo.env_tables_valid = 0;
 	}
 	if (!xgpu_vulkan_lt_sky_atmo_active())
@@ -375,8 +388,13 @@ void xgpu_vulkan_lt_sky_atmo_compose(struct xgpu_vulkan_lt2_frame *frame,
 
 	if (clouds_on)
 	{
-		atmo.clouds = xgpu_vulkan_lt2_image(atmo.clouds, XGPU_VULKAN_FORMAT_RGBA16F, cw, ch);
-		if (atmo.clouds)
+		int cur = atmo.clouds_parity & 1;
+		int prev = cur ^ 1;
+		int hist_ok = atmo.clouds_hist_valid && !frame->cut && atmo.clouds_w == cw && atmo.clouds_h == ch;
+
+		atmo.clouds[0] = xgpu_vulkan_lt2_image(atmo.clouds[0], XGPU_VULKAN_FORMAT_RGBA16F, cw, ch);
+		atmo.clouds[1] = xgpu_vulkan_lt2_image(atmo.clouds[1], XGPU_VULKAN_FORMAT_RGBA16F, cw, ch);
+		if (atmo.clouds[0] && atmo.clouds[1])
 		{
 			struct
 			{
@@ -386,18 +404,32 @@ void xgpu_vulkan_lt_sky_atmo_compose(struct xgpu_vulkan_lt2_frame *frame,
 			uint32_t c_groups[3] = { (cw + 7u) / 8u, (ch + 7u) / 8u, 1u };
 			int w_cloud = LT2_IMAGE_SKY_CLOUDS;
 
-			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY_CLOUDS, atmo.clouds);
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY_CLOUDS, atmo.clouds[cur]);
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY_CLOUDS_HIST, hist_ok ? atmo.clouds[prev] : NULL);
 			memcpy(cloud_own.full_corners, full_corners, sizeof(cloud_own.full_corners));
 			cloud_own.cloud_size[0] = (int32_t)cw;
 			cloud_own.cloud_size[1] = (int32_t)ch;
-			cloud_own.cloud_size[2] = 0;
-			cloud_own.cloud_size[3] = 0;
-			(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_sky_clouds.comp", c_groups,
-				&cloud_own, sizeof(cloud_own), &w_cloud, 1);
+			cloud_own.cloud_size[2] = (int32_t)(atmo.frame_counter & 0x7fffffffu);
+			cloud_own.cloud_size[3] = hist_ok ? 1 : 0;
+			if (xgpu_vulkan_lt2_dispatch(frame, "lt2_sky_clouds.comp", c_groups,
+				&cloud_own, sizeof(cloud_own), &w_cloud, 1))
+			{
+				atmo.clouds_parity = prev;
+				atmo.clouds_w = cw;
+				atmo.clouds_h = ch;
+				atmo.clouds_hist_valid = 1;
+			}
+			else
+				atmo.clouds_hist_valid = 0;
 		}
 		else
+		{
 			clouds_on = 0;
+			atmo.clouds_hist_valid = 0;
+		}
 	}
+	else
+		atmo.clouds_hist_valid = 0;
 
 	{
 		struct

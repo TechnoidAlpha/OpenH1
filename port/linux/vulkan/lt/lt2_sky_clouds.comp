@@ -66,13 +66,66 @@ void main()
         return;
     }
 
-    // Exact center ray of the 2x2 full-resolution block
+    // 4-frame sub-pixel quad cycle + spatio-temporal blue-noise raymarch start jitter
+    // (Horizon Nubis / RDR2 architecture): combined with camera-rotation temporal reprojection
+    // across ~8-12 frames, turns 36 LUT steps into ~300+ effective samples at razor-sharp 4K detail!
+    uint frame_idx = uint(own.cloud_size.z);
+    bool hist_ok = own.cloud_size.w != 0 && pass.size.w == 0;
+    const vec2 k_sub[4] = vec2[4](
+        vec2(0.25, 0.25), vec2(0.75, 0.75), vec2(0.75, 0.25), vec2(0.25, 0.75));
+    vec2 sub_off = hist_ok ? k_sub[frame_idx & 3u] : vec2(0.5, 0.5);
+
     vec2 low = vec2(own.full_corners.xy);
     vec2 sz = max(vec2(own.full_corners.zw) - low, vec2(1.0));
-    vec2 fcenter = low + (vec2(hp) + 0.5) * 2.0;
-    vec2 screen = (fcenter - low) * 2.0 / sz - 1.0;
+    vec2 fpos = low + (vec2(hp) + sub_off) * 2.0;
+    vec2 screen = (fpos - low) * 2.0 / sz - 1.0;
     vec3 view_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
 
-    vec4 cloud = sky_atmo_eval_clouds(view_dir, atmo, 44, 5);
-    imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, cloud);
+    float bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE],
+        (hp + ivec2(int((frame_idx * 23u) & 63u), int((frame_idx * 41u) & 127u))) & ivec2(63, 127), 0).r;
+    float jitter = hist_ok ? bn : 0.5;
+
+    vec4 cur = sky_atmo_eval_clouds_jitter(view_dir, atmo, 36, 5, jitter);
+
+    // Exact camera-rotation temporal reprojection using infinite sky direction & previous camera basis.
+    // Strict disocclusion rejection: if any of the 4 previous bilinear taps was behind foreground
+    // geometry (sentinel a < 0.0) or off-screen, accept `cur` cleanly with zero silhouette ghosting.
+    vec4 out_cloud = cur;
+    if (hist_ok)
+    {
+        // Reproject the center of this half-res texel through the previous frame's camera
+        vec2 fcenter = low + (vec2(hp) + 0.5) * 2.0;
+        vec2 cscreen = (fcenter - low) * 2.0 / sz - 1.0;
+        vec3 cdir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, cscreen, 1.0));
+        float prev_along;
+        vec2 prev_scr = camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz,
+            cdir, 1.0, prev_along);
+        if (prev_along > 0.0 && all(greaterThanEqual(prev_scr, vec2(-1.0))) && all(lessThanEqual(prev_scr, vec2(1.0))))
+        {
+            vec2 p_low = vec2(pass.previous_corners.xy);
+            vec2 p_sz = max(vec2(pass.previous_corners.zw) - p_low, vec2(1.0));
+            vec2 prev_fp = p_low + (prev_scr * 0.5 + 0.5) * p_sz;
+            vec2 prev_hp = (prev_fp - p_low) * 0.5 - 0.5;
+            ivec2 p0 = ivec2(floor(prev_hp));
+            vec2 f = prev_hp - vec2(p0);
+            ivec2 cmax = own.cloud_size.xy - ivec2(1);
+            if (p0.x >= 0 && p0.y >= 0 && p0.x < cmax.x && p0.y < cmax.y)
+            {
+                vec4 h00 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(0, 0), 0);
+                vec4 h10 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(1, 0), 0);
+                vec4 h01 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(0, 1), 0);
+                vec4 h11 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(1, 1), 0);
+                if (h00.a >= 0.0 && h10.a >= 0.0 && h01.a >= 0.0 && h11.a >= 0.0)
+                {
+                    vec4 hist = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+                    // Slightly higher response on fast camera whip; smooth 7-frame blend when steady
+                    float disp = length(prev_hp - vec2(hp));
+                    float alpha = clamp(0.14 + disp * 0.015, 0.14, 0.35);
+                    out_cloud = mix(hist, cur, alpha);
+                }
+            }
+        }
+    }
+
+    imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, out_cloud);
 }

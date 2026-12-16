@@ -1563,6 +1563,41 @@ bool wf_changing_select(PtVertex v, vec3 origin, ivec2 pixel, uvec3 cell_ex, uin
 #define WF_DI_RETRACE 0
 #endif
 
+// Cloud-to-world coupling: soft drifting volumetric cloud shadows projected onto outdoor
+// direct sunlight using the pre-baked 64^3 Nubis cloud noise atlas (2 hardware fetches, ~0.02 ms).
+float di_cloud_sun_transmittance(vec3 world_pos_wu, vec3 sun_dir)
+{
+    uint flags = lt2_buffers[LT2_BUFFER_SKY_ATMO].words[0];
+    if ((flags & 3u) != 3u || (flags & 8u) != 0u || sun_dir.z < 0.08)
+        return 1.0;
+    float night_factor = uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[3]);
+    if (night_factor > 0.72)
+        return 1.0;
+    float cov = clamp(uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[24]), 0.0, 0.90);
+    if (cov <= 0.05)
+        return 1.0;
+    float time_sec = uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[2]);
+    float wind_speed = uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[31]);
+    uint arch = (flags >> 8u) & 15u;
+
+    float h_proj = 180.0;
+    vec2 proj_wu = world_pos_wu.xy + sun_dir.xy * (h_proj / max(sun_dir.z, 0.18));
+    vec2 xy_km = proj_wu * 0.028 + vec2(0.84, 0.54) * (time_sec * wind_speed * 5.5);
+    vec2 flow = vec2(xy_km.x * 0.84 + xy_km.y * 0.54, -xy_km.x * 0.54 + xy_km.y * 0.84);
+    vec2 stretch = (arch == 2u) ? vec2(0.45, 1.35) : ((arch == 1u) ? vec2(0.58, 1.22) : vec2(0.85, 1.0));
+    vec2 axy = flow * stretch;
+
+    vec2 uv0 = (vec2(1.0, 1.0) + (fract(axy * 0.045 + vec2(0.27, 0.61)) * 62.0 + 1.0) * (1.0 / 64.0)) * 0.125;
+    vec2 uv1 = (vec2(3.0, 3.0) + (fract(axy * 0.092 + vec2(0.53, 0.17)) * 62.0 + 1.0) * (1.0 / 64.0)) * 0.125;
+    float w_macro = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), uv0, 0.0).g;
+    float w_shape = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), uv1, 0.0).r;
+
+    float local_cov = clamp(cov + (w_macro - 0.52) * 1.45, 0.0, 1.0);
+    float cloud_d = clamp((w_shape - (1.0 - local_cov) * 0.86) / max(1.0 - (1.0 - local_cov) * 0.86, 0.12), 0.0, 1.0);
+    float day_w = 1.0 - smoothstep(0.30, 0.72, night_factor);
+    return mix(1.0, mix(1.0, 0.62, cloud_d * cloud_d), day_w * 0.92);
+}
+
 // Evaluate sun s at primary vertex v. Returns true iff the sun contributes non-zero
 // rgb9e5 radiance with positive reach, outputting packed direction, diffuse/specular,
 // reach, and front-facing flag.
@@ -1584,10 +1619,12 @@ bool di_eval_sun_ray(PtVertex v, ivec2 pixel, uint s,
     vtmax = lt2_sun_reach(sun);
     if (!(vtmax > 0.0))
         return false;
+    float cloud_sun_t = (s == 0u) ? di_cloud_sun_transmittance(v.p, sun_axis) : 1.0;
+    vec3 sun_col = sun.colour.rgb * cloud_sun_t;
     vec3 sd = front_sun
-        ? (sun.colour.rgb * nl * pt_diffuse_share(v, l_dir))
-        : (sun.colour.rgb * (-nl * 0.35) * pt_diffuse_share(v, -l_dir));
-    vec3 ss = front_sun ? (sun.colour.rgb * nl * pt_specular(v, l_dir)) : vec3(0.0);
+        ? (sun_col * nl * pt_diffuse_share(v, l_dir))
+        : (sun_col * (-nl * 0.35) * pt_diffuse_share(v, -l_dir));
+    vec3 ss = front_sun ? (sun_col * nl * pt_specular(v, l_dir)) : vec3(0.0);
     sd_pk = wf_pack_rgb9e5(max(sd, vec3(0.0)));
     ss_pk = wf_pack_rgb9e5(max(ss, vec3(0.0)));
     if (sd_pk == 0u && ss_pk == 0u)

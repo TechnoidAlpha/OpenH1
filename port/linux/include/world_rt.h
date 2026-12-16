@@ -744,6 +744,14 @@ void world_rt_source_vol_effects_reset(void);
 #define WORLD_RT_SKY_ATMO_FLAG_NIGHT 4u
 #define WORLD_RT_SKY_ATMO_FLAG_OVERCAST 8u
 #define WORLD_RT_SKY_ATMO_FLAG_HAS_SUN 16u
+#define WORLD_RT_SKY_ATMO_ARCHETYPE_SHIFT 8u
+#define WORLD_RT_SKY_ATMO_ARCHETYPE_MASK 15u
+#define WORLD_RT_SKY_ATMO_ARCH_TEMPERATE 0u
+#define WORLD_RT_SKY_ATMO_ARCH_TROPICAL 1u
+#define WORLD_RT_SKY_ATMO_ARCH_DESERT 2u
+#define WORLD_RT_SKY_ATMO_ARCH_TWILIGHT 3u
+#define WORLD_RT_SKY_ATMO_ARCH_ALPINE 4u
+#define WORLD_RT_SKY_ATMO_ARCH_SWAMP 5u
 struct world_rt_sky_atmo
 {
 	unsigned int enabled_flags;

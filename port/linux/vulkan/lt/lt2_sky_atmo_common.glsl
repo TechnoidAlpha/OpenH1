@@ -19,6 +19,12 @@
 #define SKY_ATMO_FLAG_NIGHT    4u
 #define SKY_ATMO_FLAG_OVERCAST 8u
 #define SKY_ATMO_FLAG_HAS_SUN  16u
+#define SKY_ATMO_ARCH_TEMPERATE 0u
+#define SKY_ATMO_ARCH_TROPICAL  1u
+#define SKY_ATMO_ARCH_DESERT    2u
+#define SKY_ATMO_ARCH_TWILIGHT  3u
+#define SKY_ATMO_ARCH_ALPINE    4u
+#define SKY_ATMO_ARCH_SWAMP     5u
 
 // Planetary & atmospheric geometry (kilometers, Z-up matching Halo world space)
 #define SKY_ATMO_R_PLANET    6360.0
@@ -54,6 +60,11 @@ struct SkyAtmoParams
 bool sky_atmo_enabled()
 {
     return (lt2_buffers[LT2_BUFFER_SKY_ATMO].words[0] & SKY_ATMO_FLAG_ON) != 0u;
+}
+
+uint sky_atmo_archetype(SkyAtmoParams p)
+{
+    return (p.enabled_flags >> 8u) & 15u;
 }
 
 SkyAtmoParams sky_atmo_load()
@@ -351,7 +362,13 @@ vec4 sky_cloud_sample_2d(vec2 uv, float slice_idx)
     return textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), (t + tile_uv) * 0.125, 0.0);
 }
 
-// Fast LUT-backed Nubis volumetric cloud density (exact Guerrilla Horizon Perlin-Worley recipe)
+// Fast LUT-backed Nubis volumetric cloud density with per-sky Halo archetypes:
+//   TROPICAL (b30/a30) : sweeping anisotropic stratocumulus streaks + dramatic clearings
+//   DESERT (bloodgulch): high, dry, wispy desert altocumulus & windswept streaks
+//   TWILIGHT (a50)     : flat brooding backlit dusk stratocumulus silhouettes
+//   ALPINE (b40/c40)   : delicate high translucent frost-wisps
+//   SWAMP (c20)        : dense brooding low mist ceiling
+//   TEMPERATE (default): sculpted Nubis cumulus billows
 float sky_cloud_density_at(vec3 pos_km, SkyAtmoParams p, bool detail, out float out_h_frac)
 {
     float alt = length(pos_km) - SKY_ATMO_R_PLANET;
@@ -360,39 +377,100 @@ float sky_cloud_density_at(vec3 pos_km, SkyAtmoParams p, bool detail, out float 
     if (h_frac <= 0.0 || h_frac >= 1.0)
         return 0.0;
 
-    // Gentle prevailing trade-wind drift + altitude wind shear for tilted cumulus tops
+    uint arch = sky_atmo_archetype(p);
+    // Gentle prevailing trade-wind drift + altitude wind shear for tilted cloud tops
     vec2 wind = vec2(0.84, 0.54) * (p.time_sec * p.wind_speed);
-    vec2 shear = vec2(0.32, 0.21) * (h_frac * p.cloud_thickness);
+    vec2 shear = vec2(0.34, 0.22) * (h_frac * p.cloud_thickness);
     vec2 xy_km = pos_km.xy + wind * 7.5 + shear;
 
-    // Macro weather fronts & broken cloud streets (2 hardware 2D fetches)
-    vec4 w_coarse = sky_cloud_sample_2d(xy_km * 0.017 + vec2(0.11, 0.37), 5.0);
-    vec2 w_warp = (w_coarse.gb - 0.5) * 3.8;
-    vec4 w_fine = sky_cloud_sample_2d((xy_km + w_warp) * 0.023 + vec2(0.41, 0.19), 23.0);
-    float weather = w_coarse.g * 0.52 + w_fine.g * 0.34 + w_fine.r * 0.14;
-    float cloud_type = clamp((w_coarse.g * 0.62 + w_fine.g * 0.38) * 1.45 - 0.15, 0.0, 1.0);
+    // Rotate into wind-aligned frame & apply archetype-specific anisotropic stretching
+    vec2 flow = vec2(xy_km.x * 0.84 + xy_km.y * 0.54, -xy_km.x * 0.54 + xy_km.y * 0.84);
+    vec2 stretch = vec2(1.0, 1.0);
+    float macro_scale = 0.020;
+    float shape_scale = 0.072;
+    float detail_scale = 0.25;
+    float flat_top = 0.0;
+    float clearing_contrast = 1.25;
+    if (arch == SKY_ATMO_ARCH_TROPICAL)
+    {
+        // Sweeping tropical Pacific stratocumulus bands with crisp wide blue clearings
+        stretch = vec2(0.58, 1.22);
+        macro_scale = 0.024;
+        shape_scale = 0.088;
+        detail_scale = 0.30;
+        flat_top = 0.22;
+        clearing_contrast = 1.55;
+    }
+    else if (arch == SKY_ATMO_ARCH_DESERT)
+    {
+        // Dry, high, stretched desert altocumulus bands — never puffy humid ocean cumulus
+        stretch = vec2(0.45, 1.35);
+        macro_scale = 0.022;
+        shape_scale = 0.095;
+        detail_scale = 0.34;
+        flat_top = 0.45;
+        clearing_contrast = 1.65;
+    }
+    else if (arch == SKY_ATMO_ARCH_TWILIGHT)
+    {
+        // Flat moody backlit dusk stratocumulus layers
+        stretch = vec2(0.55, 1.18);
+        macro_scale = 0.020;
+        shape_scale = 0.080;
+        detail_scale = 0.26;
+        flat_top = 0.48;
+        clearing_contrast = 1.42;
+    }
+    else if (arch == SKY_ATMO_ARCH_ALPINE)
+    {
+        // Thin, high, icy frost-wisps
+        stretch = vec2(0.48, 1.25);
+        macro_scale = 0.025;
+        shape_scale = 0.105;
+        detail_scale = 0.32;
+        flat_top = 0.58;
+        clearing_contrast = 1.50;
+    }
+    else if (arch == SKY_ATMO_ARCH_SWAMP)
+    {
+        stretch = vec2(0.85, 1.05);
+        macro_scale = 0.016;
+        shape_scale = 0.062;
+        detail_scale = 0.20;
+        flat_top = 0.35;
+        clearing_contrast = 0.90;
+    }
 
-    // High-contrast broken coverage with organic ragged banks
-    float local_cov = clamp(p.cloud_coverage + (weather - 0.50) * 1.18, 0.0, 1.0);
-    if (local_cov < 0.08)
+    vec2 axy = flow * stretch;
+
+    // Macro weather fronts & dramatic cloud streets (2 hardware 2D fetches)
+    vec4 w_coarse = sky_cloud_sample_2d(axy * macro_scale + vec2(0.27, 0.61), 9.0);
+    vec2 w_warp = (w_coarse.gb - 0.5) * 3.4;
+    vec4 w_fine = sky_cloud_sample_2d((axy + w_warp) * (macro_scale * 1.45) + vec2(0.53, 0.17), 27.0);
+    float weather = w_coarse.g * 0.54 + w_fine.g * 0.30 + w_fine.r * 0.16;
+    float cloud_type = clamp((w_coarse.g * 0.62 + w_fine.g * 0.38) * 1.45 - 0.15, 0.0, 1.0);
+    cloud_type *= (1.0 - flat_top);
+
+    // High-contrast broken coverage with wide clearings so sky & Halo Ring breathe
+    float local_cov = clamp(p.cloud_coverage + (weather - 0.52) * clearing_contrast, 0.0, 1.0);
+    if (local_cov < 0.09)
         return 0.0;
 
-    // Cumulus vertical profile: flat crisp base, towering sculpted domes
-    float h_bottom = smoothstep(0.0, 0.11, h_frac);
-    float h_top_end = mix(0.46, 0.98, cloud_type);
-    float h_top = smoothstep(h_top_end, h_top_end * 0.44, h_frac);
+    // Vertical profile: flat crisp base, archetype-driven top silhouette
+    float h_bottom = smoothstep(0.0, 0.12, h_frac);
+    float h_top_end = mix(0.42, 0.96, cloud_type);
+    float h_top = smoothstep(h_top_end, h_top_end * 0.42, h_frac);
     float height_grad = h_bottom * h_top;
     if (height_grad <= 1.0e-4)
         return 0.0;
 
     // 1 hardware trilinear 3D lookup -> exact 4-octave Perlin-Worley cumulus base shape (R)
-    // + medium cauliflower billow FBM (B)
-    vec3 q_uvw = vec3(xy_km * 0.068, h_frac * 0.42 + 0.13);
+    vec3 q_uvw = vec3(axy * shape_scale, h_frac * 0.46 + 0.19);
     vec4 base_tex = sky_cloud_sample_3d(q_uvw);
     float base_shape = base_tex.r * height_grad;
 
     float threshold = 1.0 - local_cov;
-    float dens = sky_cloud_remap(base_shape, threshold * 0.85, 1.0);
+    float dens = sky_cloud_remap(base_shape, threshold * 0.86, 1.0);
     if (dens <= 1.0e-4)
         return 0.0;
 
@@ -400,19 +478,21 @@ float sky_cloud_density_at(vec3 pos_km, SkyAtmoParams p, bool detail, out float 
     if (detail)
     {
         vec3 curl = vec3(base_tex.b - 0.5, base_tex.a - 0.5, 0.0) * (0.095 * (1.0 - 0.55 * h_frac));
-        vec3 eq_uvw = vec3(xy_km * 0.24, h_frac * 0.92) + curl;
+        vec3 eq_uvw = vec3(axy * detail_scale, h_frac * 0.98) + curl;
         vec4 det_tex = sky_cloud_sample_3d(eq_uvw);
-        float hf = base_tex.b * 0.34 + det_tex.b * 0.38 + det_tex.a * 0.28;
+        float hf = base_tex.b * 0.30 + det_tex.b * 0.40 + det_tex.a * 0.30;
         // Nubis height-dependent billow inversion: torn wispy bases, crisp cauliflower upper lobes
-        float erode_mod = mix(hf, 1.0 - hf, clamp(h_frac * 4.5, 0.0, 1.0));
-        erode_mod = pow(clamp(erode_mod, 0.0, 1.0), 0.80);
-        float erode_amt = mix(0.58, 0.20, dens) * mix(0.85, 1.18, h_frac);
+        float erode_mod = mix(hf, 1.0 - hf, clamp(h_frac * 4.2, 0.0, 1.0));
+        erode_mod = pow(clamp(erode_mod, 0.0, 1.0), 0.78);
+        float erode_amt = mix(0.62, 0.22, dens) * mix(0.85, 1.20, h_frac);
+        if (arch == SKY_ATMO_ARCH_DESERT || arch == SKY_ATMO_ARCH_ALPINE)
+            erode_amt *= 1.18;
         dens = sky_cloud_remap(dens - erode_mod * erode_amt, 0.0, 1.0);
-        dens = pow(clamp(dens, 0.0, 1.0), 0.78);
+        dens = pow(clamp(dens, 0.0, 1.0), 0.76);
     }
 
     // Crisp vertical density ramp
-    dens *= smoothstep(0.0, 0.14, h_frac) * 1.58;
+    dens *= smoothstep(0.0, 0.14, h_frac) * 1.60;
     return max(dens, 0.0) * p.cloud_density;
 }
 
@@ -422,26 +502,28 @@ float sky_cloud_hg(float cos_theta, float g)
     return (1.0 / (4.0 * SKY_ATMO_PI)) * (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-4), 1.5);
 }
 
-// Dual-lobe Henyey-Greenstein + Wrenninge multi-scattering + Schneider Beer-Powder sculpting
+// Dual-lobe Henyey-Greenstein + dramatic silver-lining + Wrenninge multi-scattering + Beer-Powder
 float sky_cloud_multi_scatter(float tau_sun, float cos_theta)
 {
-    float p_fwd0 = sky_cloud_hg(cos_theta, 0.78);
-    float p_bck0 = sky_cloud_hg(cos_theta, -0.26);
-    float ph0 = mix(p_fwd0, p_bck0, 0.26);
+    // Sharp forward Mie silver-lining peak around the sun + soft back-scatter halo
+    float p_silver = sky_cloud_hg(cos_theta, 0.86);
+    float p_fwd0 = sky_cloud_hg(cos_theta, 0.72);
+    float p_bck0 = sky_cloud_hg(cos_theta, -0.28);
+    float ph0 = mix(max(p_fwd0, p_silver * 0.72), p_bck0, 0.24);
 
-    float p_fwd1 = sky_cloud_hg(cos_theta, 0.34);
+    float p_fwd1 = sky_cloud_hg(cos_theta, 0.36);
     float p_bck1 = sky_cloud_hg(cos_theta, -0.10);
-    float ph1 = mix(p_fwd1, p_bck1, 0.32);
+    float ph1 = mix(p_fwd1, p_bck1, 0.30);
 
     float iso = 1.0 / (4.0 * SKY_ATMO_PI);
     float ms = exp(-tau_sun) * ph0 +
-               0.38 * exp(-tau_sun * 0.26) * ph1 +
-               0.14 * exp(-tau_sun * 0.07) * iso;
+               0.42 * exp(-tau_sun * 0.25) * ph1 +
+               0.15 * exp(-tau_sun * 0.065) * iso;
 
     // Schneider Beer-Powder dark-crevice sculpting gives dramatic 3D billow volume away from sun
-    float powder = 1.0 - 0.68 * exp(-tau_sun * 2.3);
+    float powder = 1.0 - 0.70 * exp(-tau_sun * 2.4);
     float sun_fac = clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0);
-    return ms * mix(powder, 1.0, sun_fac * 0.80);
+    return ms * mix(powder, 1.0, sun_fac * 0.82);
 }
 
 // High-altitude windswept fibrous cirrus layer (~9.2 km, 2 hardware 2D atlas fetches)
@@ -473,16 +555,17 @@ vec4 sky_atmo_eval_cirrus(vec3 view_dir, SkyAtmoParams p, vec3 sun_L, float cos_
     return vec4(cir_col * (alpha * aerial), 1.0 - alpha * aerial);
 }
 
-// Deterministic adaptive volumetric cloud raymarch along world `view_dir`.
+// Adaptive volumetric cloud raymarch along world `view_dir` with blue-noise start jitter.
 // Coarse empty-space skipping + fine high-detail Perlin-Worley cauliflower steps inside clouds.
 // Returns vec4(in_scattered_radiance.rgb, cloud_transmittance).
-vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int shadow_steps)
+vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, int shadow_steps, float jitter_01)
 {
     if ((p.enabled_flags & SKY_ATMO_FLAG_CLOUDS) == 0u || p.cloud_coverage <= 0.01)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
+    uint arch = sky_atmo_archetype(p);
     // Clouds occupy upward sky hemisphere; fade smoothly near horizon to merge seamlessly with haze
-    float horizon_mask = smoothstep(0.024, 0.135, view_dir.z);
+    float horizon_mask = smoothstep(0.022, 0.130, view_dir.z);
     if (horizon_mask <= 1.0e-4)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -495,7 +578,7 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
     if (t_enter < 0.0 || t_exit <= t_enter)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
-    float t_max = min(t_exit, 36.0);
+    float t_max = min(t_exit, 38.0);
     if (t_max <= t_enter + 0.05)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -513,7 +596,7 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
     vec3 sun_L = vec3(0.0);
     if (has_sun)
     {
-        float direct_scale = mix(2.25, 0.24, p.night_factor);
+        float direct_scale = mix(2.35, 0.26, p.night_factor);
         if ((p.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
             direct_scale *= 0.52;
         sun_L = sky_atmo_effective_sun_color(p) * T_sun_cloud * (direct_scale * sun_above);
@@ -528,11 +611,11 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
     float span = t_max - t_enter;
     float fine_dt = span / float(max(num_steps, 8));
     float coarse_dt = fine_dt * 2.0;
-    float t = t_enter + 0.5 * fine_dt;
+    float t = t_enter + clamp(jitter_01, 0.05, 0.95) * fine_dt;
     bool in_cloud = false;
     int zero_streak = 0;
 
-    // Adaptive deterministic march: coarse skip in clear sky, fine sculpted detail inside clouds
+    // Adaptive march: coarse skip in clear sky, fine sculpted detail inside clouds
     int max_iters = num_steps + (num_steps / 2);
     for (int i = 0; i < max_iters && t < t_max; i++)
     {
@@ -551,7 +634,7 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
                 // Entered a cloud bank: step back half a coarse stride and switch to fine detail
                 in_cloud = true;
                 zero_streak = 0;
-                t = max(t - 0.5 * coarse_dt, t_enter + 0.25 * fine_dt);
+                t = max(t - 0.5 * coarse_dt, t_enter + 0.15 * fine_dt);
                 continue;
             }
             t += coarse_dt;
@@ -568,7 +651,7 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
         }
         zero_streak = 0;
 
-        // 6-step exponential sun shadow march through cloud volume for deep sculptural self-shadowing
+        // Exponential sun shadow march through cloud volume for deep sculptural self-shadowing
         float tau_sun = 0.0;
         if (has_sun && sun_above > 0.001)
         {
@@ -582,19 +665,27 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
                 s_dist += s_step;
                 s_step *= 1.72;
             }
-            tau_sun *= mix(2.80, 2.25, clamp(sun_elev * 2.0, 0.0, 1.0));
+            tau_sun *= mix(2.85, 2.25, clamp(sun_elev * 2.0, 0.0, 1.0));
         }
 
-        // Direct sunlight (Wrenninge multi-scatter + Beer-Powder) + cool blue shadowed undersides
+        // Direct sunlight (Wrenninge multi-scatter + silver-lining + Beer-Powder) + sky ambient
         vec3 direct_s = sun_L * (4.0 * SKY_ATMO_PI * sky_cloud_multi_scatter(tau_sun, cos_theta));
-        // Strong vertical + internal ambient occlusion creates rich slate-blue cumulus bellies
         float amb_height = mix(0.18, 0.86, pow(h_frac, 1.15));
-        float amb_occ = mix(0.32, 1.0, exp(-tau_sun * 0.72));
-        vec3 amb_col = mix(sky_zenith * 0.38 + sky_horiz * 0.12, sky_zenith * 0.72 + sky_horiz * 0.22, h_frac);
+        float amb_occ = mix(0.30, 1.0, exp(-tau_sun * 0.72));
+        vec3 amb_col = mix(sky_zenith * 0.36 + sky_horiz * 0.14, sky_zenith * 0.72 + sky_horiz * 0.24, h_frac);
         vec3 ambient_s = amb_col * (amb_height * amb_occ);
-        vec3 step_L = (direct_s + ambient_s) * p.cloud_tint;
 
-        float step_T = exp(-sigma_t * dt * 4.20);
+        // Alien twilight backlit violet-magenta rim glow on lower cloud edges (e.g. a50)
+        vec3 twilight_rim = vec3(0.0);
+        if (arch == SKY_ATMO_ARCH_TWILIGHT)
+        {
+            float rim_edge = exp(-tau_sun * 1.4) * (1.0 - h_frac) * smoothstep(0.55, 0.05, view_dir.z);
+            twilight_rim = sky_horiz * vec3(1.45, 0.78, 1.25) * (rim_edge * 0.65);
+        }
+
+        vec3 step_L = (direct_s + ambient_s) * p.cloud_tint + twilight_rim;
+
+        float step_T = exp(-sigma_t * dt * 4.25);
         float contrib = T_accum * (1.0 - step_T);
         L_accum += contrib * step_L;
         dist_weighted += contrib * t;
@@ -611,8 +702,7 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
     if (dist_weight_sum > 1.0e-5)
     {
         float avg_t = dist_weighted / dist_weight_sum;
-        // Aerial perspective: distant horizon clouds softly dissolve into physical Hillaire haze
-        float aerial_k = 0.020 + 0.026 * p.fog_density;
+        float aerial_k = 0.018 + 0.024 * p.fog_density;
         float aerial_T = exp(-avg_t * aerial_k);
         float cloud_cov = (1.0 - T_accum) * horizon_mask;
         vec3 sky_bg = sky_atmo_sample_view(view_dir);
@@ -625,15 +715,26 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
         T_accum = 1.0;
     }
 
-    // Composite delicate high-altitude windswept cirrus behind the cumulus deck
-    if (T_accum > 0.02 && num_steps >= 20)
+    // Composite delicate high-altitude windswept cirrus behind the main cloud deck
+    if (T_accum > 0.02 && num_steps >= 20 && arch != SKY_ATMO_ARCH_SWAMP)
     {
         vec4 cir = sky_atmo_eval_cirrus(view_dir, p, sun_L, cos_theta);
+        if (arch == SKY_ATMO_ARCH_DESERT)
+        {
+            // Desert skies (Blood Gulch) feature crisp high-altitude windswept cirrus streaks
+            float ca = clamp((1.0 - cir.a) * 1.45, 0.0, 0.72);
+            cir = vec4(cir.rgb * 1.45, 1.0 - ca);
+        }
         L_accum += T_accum * cir.rgb;
         T_accum *= cir.a;
     }
 
     return vec4(max(L_accum, vec3(0.0)), clamp(T_accum, 0.0, 1.0));
+}
+
+vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int shadow_steps)
+{
+    return sky_atmo_eval_clouds_jitter(view_dir, p, num_steps, shadow_steps, 0.5);
 }
 
 #endif

@@ -110,11 +110,13 @@ void main()
         sky_L += L_night * nf;
     }
 
-    // Preserve Halo's signature per-level mood palette:
-    // - Clear daytime skies (b30, bloodgulch, a30): keep pure physical Hillaire cerulean blue (14%).
-    // - Stylized twilight/night/alien-hue & overcast skies (a50 violet twilight, b40/c40 indigo night,
-    //   c20 swamp overcast): harmonize strongly toward Halo's ambient_tint so each level retains
-    //   its unmistakable art-directed atmosphere while gaining real physical gradients & clouds.
+    // Preserve Halo's signature per-level mood palette + archetype horizon drama:
+    // - TROPICAL (b30/a30): rich cobalt-cerulean zenith + warm sunlit cream-gold low horizon.
+    // - DESERT (bloodgulch): crisp arid sky + warm terracotta-amber dust horizon.
+    // - TWILIGHT (a50): deep royal indigo zenith + moody violet-magenta twilight horizon.
+    // - ALPINE (b40/c40): freezing steel-blue/midnight indigo night.
+    // - SWAMP (c20): wet green-grey overcast mist.
+    uint arch = sky_atmo_archetype(atmo);
     if (amb_lum > 1.0e-4)
     {
         float sky_lum = sky_atmo_luma(sky_L);
@@ -128,6 +130,30 @@ void main()
             harmony = max(harmony, 0.52);
         vec3 harmonized = mix(sky_L, amb_chroma * sky_lum, harmony);
         sky_L = max(harmonized, vec3(0.0));
+    }
+
+    // Subtle archetype horizon color-story accent (keeps physical Rayleigh gradient intact)
+    float low_band = (1.0 - smoothstep(0.01, 0.24, dir.z)) * smoothstep(-0.08, 0.02, dir.z);
+    if (arch == SKY_ATMO_ARCH_TROPICAL)
+    {
+        // Classic Silent Cartographer / Halo warm sunlit horizon tint + rich cobalt zenith
+        float sl = sky_atmo_luma(sky_L);
+        vec3 warm_h = vec3(1.16, 1.04, 0.86) * sl;
+        sky_L = mix(sky_L, warm_h, low_band * 0.28 * (1.0 - atmo.night_factor));
+    }
+    else if (arch == SKY_ATMO_ARCH_DESERT)
+    {
+        // Blood Gulch warm sunlit desert dust horizon
+        float sl = sky_atmo_luma(sky_L);
+        vec3 dust_h = vec3(1.24, 0.98, 0.76) * sl;
+        sky_L = mix(sky_L, dust_h, low_band * 0.34 * (1.0 - atmo.night_factor));
+    }
+    else if (arch == SKY_ATMO_ARCH_TWILIGHT)
+    {
+        // Truth and Reconciliation violet-magenta twilight horizon band
+        float sl = max(sky_atmo_luma(sky_L), 0.015);
+        vec3 dusk_h = vec3(1.32, 0.76, 1.24) * sl;
+        sky_L = mix(sky_L, dusk_h, low_band * 0.42);
     }
 
     // Softly roll off extreme grazing-angle Mie/Rayleigh buildup near dir.z == 0 so sea-level
