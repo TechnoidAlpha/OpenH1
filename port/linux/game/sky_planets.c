@@ -2326,26 +2326,26 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 	switch (archetype)
 	{
 	case WORLD_RT_SKY_ATMO_ARCH_TROPICAL:
-		/* Silent Cartographer (b30) / Halo (a30): sweeping tropical stratocumulus streaks,
+		/* Silent Cartographer (b30) / Halo (a30): airy sweeping tropical stratocumulus streaks,
 		   wide cobalt sky windows for the Halo Ring, warm sunlit cream-gold horizon. */
-		out->rayleigh_scale = 1.24f;
-		out->mie_scale = sky_clampf(0.92f + 0.90f * fog_density, 0.85f, 1.85f);
-		out->ozone_scale = 1.35f;
-		out->cloud_coverage = 0.42f;
-		out->cloud_density = 0.46f;
-		out->cloud_altitude = 1.9f;
-		out->cloud_thickness = 2.4f;
+		out->rayleigh_scale = 1.28f;
+		out->mie_scale = sky_clampf(0.68f + 0.72f * fog_density, 0.62f, 1.50f);
+		out->ozone_scale = 1.40f;
+		out->cloud_coverage = 0.32f;
+		out->cloud_density = 0.34f;
+		out->cloud_altitude = 2.0f;
+		out->cloud_thickness = 2.2f;
 		break;
 	case WORLD_RT_SKY_ATMO_ARCH_DESERT:
 		/* Blood Gulch / arid canyons: dry, high, airy windswept altocumulus & cirrus bands,
 		   warm dusty horizon & stark desert zenith. */
-		out->rayleigh_scale = 1.16f;
-		out->mie_scale = sky_clampf(1.05f + 1.10f * fog_density, 0.95f, 2.25f);
-		out->ozone_scale = 1.28f;
-		out->cloud_coverage = 0.33f;
-		out->cloud_density = 0.34f;
-		out->cloud_altitude = 2.8f;
-		out->cloud_thickness = 2.1f;
+		out->rayleigh_scale = 1.20f;
+		out->mie_scale = sky_clampf(0.82f + 0.85f * fog_density, 0.72f, 1.85f);
+		out->ozone_scale = 1.32f;
+		out->cloud_coverage = 0.28f;
+		out->cloud_density = 0.30f;
+		out->cloud_altitude = 2.9f;
+		out->cloud_thickness = 2.0f;
 		break;
 	case WORLD_RT_SKY_ATMO_ARCH_TWILIGHT:
 		/* Truth and Reconciliation (a50) & dusk skies: dramatic violet-indigo backlit

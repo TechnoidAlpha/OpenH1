@@ -505,25 +505,28 @@ float sky_cloud_hg(float cos_theta, float g)
 // Dual-lobe Henyey-Greenstein + dramatic silver-lining + Wrenninge multi-scattering + Beer-Powder
 float sky_cloud_multi_scatter(float tau_sun, float cos_theta)
 {
-    // Sharp forward Mie silver-lining peak around the sun + soft back-scatter halo
-    float p_silver = sky_cloud_hg(cos_theta, 0.86);
-    float p_fwd0 = sky_cloud_hg(cos_theta, 0.72);
+    // Sharp forward Mie silver-lining peak around the sun + soft back-scatter halo,
+    // softly capped so looking directly into sun-lit clouds produces a crisp golden-white
+    // silver lining without nuclear HDR whiteout or bloom flood.
+    float p_silver = min(sky_cloud_hg(cos_theta, 0.80), 1.35 / (4.0 * SKY_ATMO_PI));
+    float p_fwd0 = min(sky_cloud_hg(cos_theta, 0.68), 1.15 / (4.0 * SKY_ATMO_PI));
     float p_bck0 = sky_cloud_hg(cos_theta, -0.28);
-    float ph0 = mix(max(p_fwd0, p_silver * 0.72), p_bck0, 0.24);
+    float ph0 = mix(max(p_fwd0, p_silver * 0.72), p_bck0, 0.28);
 
-    float p_fwd1 = sky_cloud_hg(cos_theta, 0.36);
+    float p_fwd1 = sky_cloud_hg(cos_theta, 0.34);
     float p_bck1 = sky_cloud_hg(cos_theta, -0.10);
     float ph1 = mix(p_fwd1, p_bck1, 0.30);
 
     float iso = 1.0 / (4.0 * SKY_ATMO_PI);
     float ms = exp(-tau_sun) * ph0 +
-               0.42 * exp(-tau_sun * 0.25) * ph1 +
-               0.15 * exp(-tau_sun * 0.065) * iso;
+               0.38 * exp(-tau_sun * 0.26) * ph1 +
+               0.14 * exp(-tau_sun * 0.065) * iso;
+    ms = min(ms, 2.25 / (4.0 * SKY_ATMO_PI));
 
     // Schneider Beer-Powder dark-crevice sculpting gives dramatic 3D billow volume away from sun
     float powder = 1.0 - 0.70 * exp(-tau_sun * 2.4);
     float sun_fac = clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0);
-    return ms * mix(powder, 1.0, sun_fac * 0.82);
+    return ms * mix(powder, 1.0, sun_fac * 0.78);
 }
 
 // High-altitude windswept fibrous cirrus layer (~9.2 km, 2 hardware 2D atlas fetches)
@@ -596,7 +599,7 @@ vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, 
     vec3 sun_L = vec3(0.0);
     if (has_sun)
     {
-        float direct_scale = mix(2.35, 0.26, p.night_factor);
+        float direct_scale = mix(1.55, 0.24, p.night_factor);
         if ((p.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
             direct_scale *= 0.52;
         sun_L = sky_atmo_effective_sun_color(p) * T_sun_cloud * (direct_scale * sun_above);
@@ -684,8 +687,12 @@ vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, 
         }
 
         vec3 step_L = (direct_s + ambient_s) * p.cloud_tint + twilight_rim;
+        // Soft highlight shoulder keeps sun-lit cloud crests luminous ivory without clipping/bloom blowout
+        float sl_step = sky_atmo_luma(step_L);
+        if (sl_step > 0.95)
+            step_L *= (0.95 + (sl_step - 0.95) / (1.0 + (sl_step - 0.95) * 1.45)) / sl_step;
 
-        float step_T = exp(-sigma_t * dt * 4.25);
+        float step_T = exp(-sigma_t * dt * 3.40);
         float contrib = T_accum * (1.0 - step_T);
         L_accum += contrib * step_L;
         dist_weighted += contrib * t;

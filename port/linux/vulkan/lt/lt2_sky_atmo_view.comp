@@ -156,6 +156,15 @@ void main()
         sky_L = mix(sky_L, dusk_h, low_band * 0.42);
     }
 
+    // Soft photographic shoulder on wide sun-side Mie glow so looking toward the sun's hemisphere
+    // keeps rich cerulean-azure sky color & Halo Ring visibility instead of blowing out to solid white.
+    float sl_all = sky_atmo_luma(sky_L);
+    if (sl_all > 0.85)
+    {
+        float comp_all = 0.85 + (sl_all - 0.85) / (1.0 + (sl_all - 0.85) * 1.35);
+        sky_L *= comp_all / sl_all;
+    }
+
     // Softly roll off extreme grazing-angle Mie/Rayleigh buildup near dir.z == 0 so sea-level
     // horizons never overshoot Halo's distant ocean/terrain fog into a bright white stripe.
     float graze = 1.0 - smoothstep(-0.01, 0.10, dir.z);
