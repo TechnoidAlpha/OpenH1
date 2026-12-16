@@ -454,7 +454,11 @@ plays a broken game, which the hidden setting keeps from players for now.
 Glassed (a mode of its own played with Royale's parts and Royale's state,
 hidden behind `game.glassed`) takes one more the same way, `glassed_squad`
 (1 for squads of one; 0, the byte earlier builds send, for two; the struct
-is still 0x2C bytes). Its mode's own value (`_game_mode_glassed`) is new on
+is still 0x2C bytes), and the last reserved byte the same way,
+`glassed_no_vehicles` (1 for none; 0, the byte earlier builds send, for the
+host's three Warthogs and three Ghosts, which reach clients as any object
+the host makes). No reserved byte is left: an option after it changes
+what is sent. Its mode's own value (`_game_mode_glassed`) is new on
 the wire too: a client learns the mode from the variant's options. A build
 without Glassed takes that value for none while its host plays Glassed and
 sends Royale's state, so it plays a broken game, which the hidden setting

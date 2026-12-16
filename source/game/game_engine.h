@@ -309,7 +309,10 @@ struct game_variant_options
 	/* port: Glassed (royale.c): 1 for squads of one, 0 for two (the byte
 	older builds send). Taken from reserved, which they zero and ignore */
 	byte glassed_squad;
-	byte reserved[1];
+	/* port: Glassed (royale_vehicles.c): 1 for no vehicles, 0 for its
+	vehicles (the byte older builds send). The last reserved byte, which they
+	zero and ignore */
+	boolean glassed_no_vehicles;
 };
 
 typedef char verify_game_variant_options_size[sizeof(struct game_variant_options) == 0x2C ? 1 : -1];

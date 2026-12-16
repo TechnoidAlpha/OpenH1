@@ -81,7 +81,6 @@ def test_case(case):
 
 
 @pytest.mark.parametrize('fault,case', [
-    (('!= FALSE;\n\tcsmemset(options->reserved, 0,', '!= FALSE;\n\tcsmemset(options->reserved, 1,'), 'sanitize_range'),
     (('unit->object.shield_vitality < 1.0f', 'TRUE'), 'hardcore_restore'),
     (('friendly_fire ||\n', ''), 'hardcore_no_restore'),
     (('return variant->universal_variant.teams ? _game_mode_infection', 'return 1 ? _game_mode_infection'),
@@ -97,6 +96,11 @@ def test_case(case):
     (('options->glassed_squad == 1 ? 1 : 0;', 'options->glassed_squad == 1 ? 0 : 0;'),
      'sanitize_keeps'),
     (('options->glassed_squad == 1 ? 1 : 0;', 'options->glassed_squad >= 1 && options->glassed_squad <= 2 ? options->glassed_squad : 0;'),
+     'sanitize_keeps'),
+    # (Glassed's vehicles: off by default, a byte of 255 left as given, no vehicles lost)
+    (('options->glassed_no_vehicles = FALSE;', 'options->glassed_no_vehicles = TRUE;'), 'options_default'),
+    (('options->glassed_no_vehicles = options->glassed_no_vehicles == 1 ? TRUE : FALSE;', ''), 'sanitize_range'),
+    (('options->glassed_no_vehicles == 1 ? TRUE : FALSE;', 'options->glassed_no_vehicles == 1 ? FALSE : FALSE;'),
      'sanitize_keeps'),
     # (Glassed offered without game.glassed; a hidden gametype counted, or listed, all the same)
     (('return royale_glassed_enabled();', 'return TRUE;'), 'gametype_list'),

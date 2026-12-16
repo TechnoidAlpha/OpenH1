@@ -1,7 +1,7 @@
 """The new host screens keep what the gametype editor keeps (gametype_editor_keep): on Host Server Setup
 (host_server_setup_menu.inc) a Glassed or Duel gametype's SPECIAL MODE row shows its mode's name, and its left, right
 and A leave the mode as it is (menu_functions.c's gametype_option_kept_name), while an offered mode still steps;
-Glassed's rules tab has its SQUADS and GULAG rows; and Host Gametype Select (host_gametype_select_menu.inc) says
+Glassed's rules tab has its SQUADS, GULAG and VEHICLES rows (VEHICLES ON on its byte's 0); and Host Gametype Select (host_gametype_select_menu.inc) says
 Glassed's squads as the gametype's rules do."""
 
 import re
@@ -17,7 +17,7 @@ FUNCTIONS = "port/linux/game/menu_functions.c"
 SETUP = "port/linux/game/host_server_setup_menu.inc"
 SELECT = "port/linux/game/host_gametype_select_menu.inc"
 
-CASES = ["glassed-mode", "duel-mode", "glassed-rows", "offered", "select"]
+CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "offered", "select"]
 
 # a fault in the code, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -39,6 +39,20 @@ NEGATIVE_CONTROLS = {
     # solos said as squads
     "solos-as-squads": (FUNCTIONS, ('glassed_squad == 1 ? "SOLOS" : "SQUADS OF TWO"', '"SQUADS OF TWO"'),
                         "glassed-rows"),
+    # Glassed's rules tab without its VEHICLES row
+    "no-vehicles-row": (SETUP, ('\t\t\thost_setup_row_add(HOST_SETUP_ROW_OPTION, "VEHICLES", "gl_vehicles_spinner",\n'
+                                '\t\t\t\t"Put three Warthogs and three Ghosts on the island, at spots drawn for each match.", '
+                                '0, 0);\n', ""), "glassed-vehicles"),
+    # the vehicles' byte said as the gulag's: 0, the default, shown OFF
+    "vehicles-said-backwards": (SETUP, ('!strcmp(s, "vehicle_riding_spinner"))\n\t\tsnprintf(out, size, "%s", val ? '
+                                        '"ON" : "OFF");\n\telse if (!strcmp(s, "shields_spinner") || '
+                                        '!strcmp(s, "gl_vehicles_spinner"))',
+                                        '!strcmp(s, "vehicle_riding_spinner") || !strcmp(s, "gl_vehicles_spinner"))\n'
+                                        '\t\tsnprintf(out, size, "%s", val ? "ON" : "OFF");\n'
+                                        '\telse if (!strcmp(s, "shields_spinner"))'), "glassed-vehicles"),
+    # the row's values the wrong way round: a press leaves the byte as it is
+    "vehicles-stuck": (FUNCTIONS, ('OPTIONS_FIELD(glassed_no_vehicles), 0, 2, { TRUE, FALSE }',
+                                   'OPTIONS_FIELD(glassed_no_vehicles), 0, 2, { FALSE, FALSE }'), "glassed-vehicles"),
     # the gametype list's Glassed read as free for all
     "select-free-for-all": (SELECT, ("\t\t\telse if (game_modes_variant_mode(&variant, &options) == _game_mode_glassed)\n"
                                      "\t\t\t\tteam_text = gametype_glassed_squads_text(options.glassed_squad);\n", ""),
@@ -46,7 +60,7 @@ NEGATIVE_CONTROLS = {
 }
 
 # the options the rows read: the game's own entries of menu_functions.c's gametype_options
-OPTIONS = ("oce_mode", "oce_hardcore", "br_bleed", "br_revive", "br_gulag", "gl_squad")
+OPTIONS = ("oce_mode", "oce_hardcore", "br_bleed", "br_revive", "br_gulag", "gl_squad", "gl_vehicles")
 
 
 def source(relative):

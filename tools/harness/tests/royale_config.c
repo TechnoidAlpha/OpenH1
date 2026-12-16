@@ -111,17 +111,20 @@ on glassed/dome-gulag, 9625022f4, before beacons were read: a file with none
 must hash so still */
 #define GLASSED_B30_HASH 0x958B1852UL
 
-/* Glassed's shipped b30 with extra appended: whether it reads with
-Glassed's keys (into beacon_config and beacon_keys) */
+/* Glassed's shipped b30 up to its vehicles' spots (test_royale_vehicles.py
+reads them), with extra appended: whether it reads with Glassed's keys
+(into beacon_config and beacon_keys) */
 static struct royale_map_config beacon_config;
 static struct royale_glassed_config beacon_keys;
 static boolean glassed_reads_beacons(char const *extra)
 {
 	static char text[64 * 1024];
 	char const *base = b30_text(TRUE);
+	char const *spots = base ? strstr(base, "\n[[vehicle]]") : NULL;
+	int length = spots ? (int)(spots - base + 1) : 0;
 
-	CHECK(base && strlen(base) + strlen(extra) < sizeof(text), "no Glassed b30");
-	snprintf(text, sizeof(text), "%s%s", base, extra);
+	CHECK(spots && (size_t)length + strlen(extra) < sizeof(text), "no Glassed b30, or no spots in it");
+	snprintf(text, sizeof(text), "%.*s%s", length, base, extra);
 	return royale_map_config_parse_glassed(text, &beacon_config, &beacon_keys);
 }
 
@@ -271,8 +274,14 @@ int main(int argc, char **argv)
 		struct royale_glassed_config keys;
 		char const *royale_text = b30_text(FALSE);
 		char const *glassed_text = b30_text(TRUE);
+		/* (its keys alone: the vehicles' spots, hashed after them, would
+		move the hash with the keys left out) */
+		static char keys_text[64 * 1024];
+		char const *spots = glassed_text ? strstr(glassed_text, "\n[[vehicle]]") : NULL;
 		unsigned long hash;
 
+		CHECK(spots && spots - glassed_text + 1 < (long)sizeof(keys_text), "no Glassed b30, or no spots in it");
+		snprintf(keys_text, sizeof(keys_text), "%.*s", (int)(spots - glassed_text + 1), glassed_text);
 		CHECK(royale_text && royale_map_config_parse(royale_text, &config), "Royale's b30 refused");
 		hash = royale_map_config_hash(&config);
 		CHECK(hash == ROYALE_B30_HASH, "Royale's b30 hashes to %08lx, not master's %08lx", hash,
@@ -282,7 +291,7 @@ int main(int argc, char **argv)
 			keys.surge_stages == 0 && keys.gulag_closes_at_surge == 0 && keys.ring_distance == 0.0f &&
 			keys.land_maximum[0] == 0.0f && keys.land_corners[0] == 0.0f && keys.surge_warning_seconds == 0.0f,
 			"Royale's b30 read otherwise with Glassed's keys looked for");
-		CHECK(glassed_text && royale_map_config_parse_glassed(glassed_text, &config, &keys), "Glassed's b30 refused");
+		CHECK(royale_map_config_parse_glassed(keys_text, &config, &keys), "Glassed's b30 refused");
 		CHECK(royale_glassed_config_hash(royale_map_config_hash(&config), &keys) != royale_map_config_hash(&config),
 			"Glassed's keys left out of a Glassed game's hash");
 		return 0;
@@ -340,8 +349,9 @@ int main(int argc, char **argv)
 		CHECK(!glassed_reads_beacons("\n[[beacon]]\nposition = [1.0, 2.0, inf]\n"), "a beacon's place of an infinity read");
 		return 0;
 	}
-	/* Glassed's shipped b30, with no beacon, hashes as before beacons were
-	read; a file's beacons, and where they stand, move its hash */
+	/* Glassed's shipped b30 before its vehicles' spots, with no beacon,
+	hashes as before beacons were read; a file's beacons, and where they
+	stand, move its hash */
 	CASE("glassed-hash")
 	{
 		unsigned long plain;

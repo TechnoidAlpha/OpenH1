@@ -1,9 +1,12 @@
-"""Glassed's island file's vehicles (port/linux/game/royale_config.c's [[vehicle]] table): up to eight, each of exactly
-three keys, each once (a kind of "warthog" or "ghost", a place inside the play bounds and outside the gulag's and every
-blocked box, a yaw in radians from -pi to pi), or the whole file is refused; Royale's reader skips them; the hash takes
-them only when a file has some, beacons or not, so Glassed's shipped b30 and a file of beacons alone hash as before.
-The test's switch that makes them (port/linux/game/royale_vehicles.c's royale_vehicles_switch_parse) is read
-strictly: "make" or "make:<second>:<slot>" in whole numbers in range, or nothing. The fire's count of a vehicle
+"""Glassed's island file's vehicles' spots (port/linux/game/royale_config.c's [[vehicle]] table): up to sixteen, each of
+exactly three keys, each once (the kinds it may hold, "warthog", "ghost" or a list of them each once; a place inside
+the play bounds and outside the gulag's and every blocked box; a yaw in radians from -pi to pi), or the whole file is
+refused; Royale's reader skips them; the hash takes them only when a file has some, beacons or not, so Glassed's b30
+before its spots and a file of beacons alone hash as before. The shipped spots stand clear of the loot, the pods and
+each other. The draw (port/linux/game/royale_vehicles.c's royale_vehicles_draw): three Warthogs and three Ghosts on
+spots that may hold them, none twice, every spot in its turn, the same for a seed, from a seed of its own and never
+the game's shared one, fewer when the spots run out. The test's switch (royale_vehicles_switch_parse) is read
+strictly: "off", "make" or "make:<second>:<slot>" in whole numbers in range, or nothing. The fire's count of a vehicle
 (royale_vehicles_fire_step): taken only after a grace with no living rider behind the front, a taking not yet done
 called off when a living rider is in it, and a vehicle that does not die tried again a few times, then left. What
 every machine draws burnt (royale_vehicles_drawn_burnt): a Warthog of its list, by its whole handle, dead; and a
@@ -20,32 +23,35 @@ from harness import (CHECK_FAILED, build, constant, enum_with, function, mutated
                      skip_without_32_bit_abi, structure)
 
 CASES = ["vehicles-read", "royale-skips", "pinned-hashes", "hash-tiers", "refusals", "switch-parse", "fire-grace",
-         "fire-call-off", "fire-retry", "burnt-which", "burnt-color"]
+         "fire-call-off", "fire-retry", "burnt-which", "burnt-color", "spots-apart", "draw-shipped", "draw-same-seed",
+         "draw-own-seed", "draw-short"]
 
 # a check taken out, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
     # (the vehicles) never read
     "vehicles-skipped": (('if (array && glassed && !strcmp(name, "vehicle"))', "if (FALSE)"), "vehicles-read",
                          "two vehicles read as"),
-    # a ninth vehicle taken: the count check kept, the ninth table skipped as one not known (so nothing is written
-    # past the eight, and the case fails at its count check, not by what lies past the array)
-    "ninth-vehicle-read": (("if (glassed->vehicle_count >= ROYALE_GLASSED_MAXIMUM_VEHICLES)\n\t\t\t\t\tgoto fail;",
-                            "if (glassed->vehicle_count >= ROYALE_GLASSED_MAXIMUM_VEHICLES)\n\t\t\t\t{\n"
-                            "\t\t\t\t\tsection = _section_unknown;\n\t\t\t\t\tcontinue;\n\t\t\t\t}"),
-                           "refusals", "a ninth vehicle read"),
-    # a kind it does not know taken as the first
-    "unknown-kind-read": (("if (!strcmp(value->strings[0], names[index]))",
-                           "if (index == 0 || !strcmp(value->strings[0], names[index]))"),
+    # a seventeenth spot taken: the count check kept, the table skipped as one not known (so nothing is written
+    # past the sixteen, and the case fails at its count check, not by what lies past the array)
+    "seventeenth-spot-read": (("if (glassed->vehicle_count >= ROYALE_GLASSED_MAXIMUM_VEHICLES)\n\t\t\t\t\tgoto fail;",
+                               "if (glassed->vehicle_count >= ROYALE_GLASSED_MAXIMUM_VEHICLES)\n\t\t\t\t{\n"
+                               "\t\t\t\t\tsection = _section_unknown;\n\t\t\t\t\tcontinue;\n\t\t\t\t}"),
+                              "refusals", "a seventeenth spot read"),
+    # a kind it does not know taken (as a flag past the known kinds)
+    "unknown-kind-read": (("\t\tif (kind == (short)NUMBEROF(names))\n\t\t\treturn FALSE;\n", ""),
                           "refusals", "a kind of scorpion read"),
     # a kind given as a number taken as the kind's number
-    "number-kind-read": (("\tif (!value->is_string)\n\t\treturn FALSE;\n\tif (value->count != 1)\n",
-                          "\tif (!value->is_string)\n\t{\n\t\t*kind = (short)value->numbers[0];\n\t\treturn TRUE;\n\t}\n"
-                          "\tif (value->count != 1)\n"),
+    "number-kind-read": (("\tif (!value->is_string)\n\t\treturn FALSE;\n",
+                          "\tif (!value->is_string)\n\t{\n\t\t*kinds = (short)FLAG((short)value->numbers[0]);\n"
+                          "\t\treturn TRUE;\n\t}\n"),
                          "refusals", "a kind given as a number read"),
-    # a kind of two values taken as its first
-    "two-kinds-read": (("\tif (value->count != 1)\n\t\treturn FALSE;\n\tfor (index = 0; index < (short)NUMBEROF(names);",
-                        "\tfor (index = 0; index < (short)NUMBEROF(names);"),
-                       "refusals", "a kind of two values read"),
+    # a kind given twice taken as once
+    "repeated-kind-read": (("\t\tif (TEST_FLAG(flags, kind))\n\t\t\treturn FALSE;\n", ""),
+                           "refusals", "a kind given twice read"),
+    # a list of kinds taken as its first
+    "first-kind-only": (("\tfor (index = 0; index < value->count; index++)\n\t{\n\t\tshort kind;",
+                         "\tfor (index = 0; index < 1; index++)\n\t{\n\t\tshort kind;"),
+                        "vehicles-read", "the two kinds read as"),
     # a key missing let through: the kind, the place, the yaw
     "no-kind-read": (("\t\tif (!TEST_FLAG(vehicle_keys[index], _vehicle_key_kind))\n\t\t\treturn FALSE;\n", ""),
                      "refusals", "a vehicle with no kind read"),
@@ -79,7 +85,8 @@ NEGATIVE_CONTROLS = {
                    "refusals", "a vehicle inside the gulag's box read"),
     # the vehicles hashed when there are none: every Glassed hash moves
     "vehicles-hashed-always": (("unsigned long vehicle_size = glassed->vehicle_count > 0 ?",
-                                "unsigned long vehicle_size = TRUE ?"), "pinned-hashes", "Glassed's b30 hashes to"),
+                                "unsigned long vehicle_size = TRUE ?"), "pinned-hashes",
+                               "Glassed's b30 before its spots hashes to"),
     # the vehicles never hashed
     "vehicles-unhashed": (("unsigned long vehicle_size = glassed->vehicle_count > 0 ?",
                            "unsigned long vehicle_size = FALSE ?"), "hash-tiers",
@@ -99,14 +106,43 @@ SWITCH_CONTROLS = {
     # a slot past the players' taken
     "slot-unbounded": (("ROYALE_MAXIMUM_PLAYERS - 1 };", "999999999 };"), "switch-parse", '"make:40:128" read'),
     # a missing slot read as slot 0 (as atol read one)
-    "missing-slot-read": (("\t\tif (*cursor != ':')\n\t\t\treturn FALSE;\n\t\tcursor++;",
-                           "\t\tif (*cursor == 0)\n\t\t\tbreak;\n\t\tif (*cursor != ':')\n\t\t\treturn FALSE;\n"
+    "missing-slot-read": (("\t\tif (*cursor != ':')\n\t\t\treturn _vehicles_switch_refused;\n\t\tcursor++;",
+                           "\t\tif (*cursor == 0)\n\t\t\tbreak;\n\t\tif (*cursor != ':')\n\t\t\treturn _vehicles_switch_refused;\n"
                            "\t\tcursor++;"), "switch-parse", '"make:40" read'),
     # anything after the slot taken as the end
-    "trailing-text-read": (("\tif (*cursor != 0)\n\t\treturn FALSE;\n\tif (numbers[0] < 1)", "\tif (numbers[0] < 1)"),
+    "trailing-text-read": (("\tif (*cursor != 0)\n\t\treturn _vehicles_switch_refused;\n\tif (numbers[0] < 1)", "\tif (numbers[0] < 1)"),
                            "switch-parse", '"make:40:1x" read'),
     # match second 0 taken
-    "second-zero-read": (("\tif (numbers[0] < 1)\n\t\treturn FALSE;\n", ""), "switch-parse", '"make:0:0" read'),
+    "second-zero-read": (("\tif (numbers[0] < 1)\n\t\treturn _vehicles_switch_refused;\n", ""), "switch-parse",
+                         '"make:0:0" read'),
+    # "off" not known: refused, the gametype deciding
+    "off-unread": (('if (!strcmp(value, "off"))', "if (FALSE)"), "switch-parse", '"off" read as'),
+    # anything starting "off" taken as it
+    "off-prefix-read": (('if (!strcmp(value, "off"))', 'if (!strncmp(value, "off", 3))'), "switch-parse",
+                        '"off:1" read'),
+}
+
+# (the draw) a fault in it, the case that must catch it, and the check's message it must fail at
+DRAW_CONTROLS = {
+    # a spot's kinds not looked at: a Ghost on a Warthog's spot
+    "draw-kinds-ignored": (("if (!drawn[index] && TEST_FLAG(spots[index].kinds, kind))", "if (!drawn[index])"),
+                           "draw-shipped", "which may not hold it"),
+    # a spot drawn not taken out: drawn twice
+    "draw-spot-twice": (("\t\t\tdrawn[index] = TRUE;\n", ""), "draw-shipped", "drawn twice"),
+    # the last open spot never drawn (a range one short)
+    "draw-last-never": (("seed_random_range(&vehicles_seed, 0, open_count)",
+                         "seed_random_range(&vehicles_seed, 0, open_count - 1)"), "draw-shipped", "never drawn as"),
+    # one vehicle too many of each kind
+    "draw-too-many": (("made < wanted[kind] &&", "made <= wanted[kind] &&"), "draw-shipped", "drew 8"),
+    # the match's seed not taken: every match draws the same spots
+    "draw-unseeded": (("unsigned long vehicles_seed = seed ^ 0x76656869UL;",
+                       "unsigned long vehicles_seed = 0x76656869UL;"), "draw-same-seed", "every seed draws alike"),
+    # drawn from the game's shared random numbers: every later draw of the game's moves
+    "draw-shared-random": (("seed_random_range(&vehicles_seed,", "seed_random_range(get_global_random_seed_address(),"),
+                           "draw-own-seed", "the game's shared random moved"),
+    # a kind with no spot left ends the draw: no Ghosts when no Warthog spot is left
+    "draw-stops-all": (("if (open_count == 0)\n\t\t\t\tbreak;", "if (open_count == 0)\n\t\t\t\treturn count;"),
+                       "draw-short", "the two spots drew"),
 }
 
 # (the fire) a fault in its count, the case that must catch it, and the check's message it must fail at
@@ -190,7 +226,7 @@ STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royal
               "royale_glassed_config", "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
 
 
-def generated(fault=None, switch_fault=None, fire_fault=None, burnt_fault=None):
+def generated(fault=None, switch_fault=None, fire_fault=None, burnt_fault=None, draw_fault=None):
     royale = read("port/linux/game/royale.h")
     body = read("port/linux/game/royale_config.c")
     body = re.sub(r'^#include [<"].*[>"]$', "", body, flags=re.M)
@@ -204,7 +240,7 @@ def generated(fault=None, switch_fault=None, fire_fault=None, burnt_fault=None):
     # (the built-in configs as the game has them: Royale's and Glassed's, tools/royale_maps.py's)
     head += "#include <math.h>\n#include <stddef.h>\n" + read("port/linux/game/royale_maps.inc") + "\n"
     vehicles = read("port/linux/game/royale_vehicles.c")
-    code = function(vehicles, "royale_vehicles_switch_parse")
+    code = enum_with(vehicles, "_vehicles_switch_refused = 0") + "\n" + function(vehicles, "royale_vehicles_switch_parse")
     if switch_fault:
         code = mutated(code, *switch_fault)
     limits = "".join(f"#define {name} {constant(source, name)}\n" for name, source in (
@@ -224,8 +260,17 @@ def generated(fault=None, switch_fault=None, fire_fault=None, burnt_fault=None):
                      ("ROYALE_VEHICLES_BURNT_RED", "ROYALE_VEHICLES_BURNT_GREEN", "ROYALE_VEHICLES_BURNT_BLUE"))
     riders = f"#define ROYALE_VEHICLES_RIDERS_TEXT {constant(vehicles, 'ROYALE_VEHICLES_RIDERS_TEXT')}"
     burnt = "\n".join((shares + riders, structure(vehicles, "royale_vehicles_watched"), burnt))
+    # (the draw: the game's seeded random, as the loot's plan takes it (test_royale_loot.py checks its constants), and
+    # the lane's wanted counts)
+    random = read("source/math/random_math.c")
+    wanted = re.search(r"^static short const royale_vehicles_wanted\[.*$", vehicles, re.M).group(0)
+    draw = function(vehicles, "royale_vehicles_draw")
+    if draw_fault:
+        draw = mutated(draw, *draw_fault)
+    draw = "\n".join(("enum { RANDOM_A = 1664525L, RANDOM_C = 1013904223L };", function(random, "seed_random"),
+                      function(random, "seed_random_range"), wanted, draw))
     return (("royale_config.inc", head + body), ("royale_vehicles_switch.inc", limits + code),
-            ("royale_vehicles_fire.inc", fire), ("royale_vehicles_burnt.inc", burnt))
+            ("royale_vehicles_fire.inc", fire), ("royale_vehicles_burnt.inc", burnt), ("royale_vehicles_draw.inc", draw))
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -274,6 +319,17 @@ def test_burnt_negative_control(control):
     """each fault in what is drawn burnt, or in its light, fails at the check its control names"""
     fault, case, message = BURNT_CONTROLS[control]
     status, output = run(build("royale_vehicles", generated(burnt_fault=fault)), case)
+    assert status == CHECK_FAILED, \
+        f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
+    assert message in output, \
+        f"royale_vehicles with a fault ({control}) failed '{case}' at another check, not '{message}': {output}"
+
+
+@pytest.mark.parametrize("control", DRAW_CONTROLS)
+def test_draw_negative_control(control):
+    """each fault in the draw fails at the check its control names"""
+    fault, case, message = DRAW_CONTROLS[control]
+    status, output = run(build("royale_vehicles", generated(draw_fault=fault)), case)
     assert status == CHECK_FAILED, \
         f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
     assert message in output, \

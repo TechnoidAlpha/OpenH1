@@ -8528,9 +8528,11 @@ static void gametype_rules_text(long profile_index, wchar_t *text, short size)
 		break;
 	case _game_mode_glassed:
 		if (options.glassed_squad == 1)
-			usnprintf(text, size - 1, L"%s\r\nSolos\r\nThe last player alive wins", kind);
+			usnprintf(text, size - 1, L"%s\r\nSolos%s\r\nThe last player alive wins", kind,
+				options.glassed_no_vehicles ? L", no vehicles" : L"");
 		else
-			usnprintf(text, size - 1, L"%s\r\nSquads of two\r\nThe last squad alive wins", kind);
+			usnprintf(text, size - 1, L"%s\r\nSquads of two%s\r\nThe last squad alive wins", kind,
+				options.glassed_no_vehicles ? L", no vehicles" : L"");
 		break;
 	case _game_mode_duel:
 		usnprintf(text, size - 1, L"%s\r\nFree for all\r\nWinner stays on", kind);
@@ -16040,6 +16042,9 @@ static struct gametype_option const gametype_options[] =
 	/* (Glassed's squads, two or solos: the new host screens' alone,
 	host_server_setup_menu.inc) */
 	{ "gl_squad_spinner", _option_option_byte, OPTIONS_FIELD(glassed_squad), 0, 2, { 0, 1 } },
+	/* (Glassed's vehicles, OFF or ON: ON is the byte's 0; the new host
+	screens' alone too) */
+	{ "gl_vehicles_spinner", _option_option_byte, OPTIONS_FIELD(glassed_no_vehicles), 0, 2, { TRUE, FALSE } },
 	/* player options */
 	{ "number_of_lives_spinner", _option_long, VARIANT_FIELD(universal_variant.lives), 0, 4, { 0, 1, 3, 5 } },
 	{ "maximum_health_spinner", _option_health, 0, 0, 6, { 5, 10, 15, 20, 30, 40 } },

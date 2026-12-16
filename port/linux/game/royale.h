@@ -141,8 +141,9 @@ boolean royale_squad_drew(short squad);
 #define ROYALE_MAXIMUM_BLOCKED_ENTRANCES 64
 /* (Glassed's) the beacons a file may place */
 #define ROYALE_GLASSED_MAXIMUM_BEACONS 8
-/* (Glassed's) the vehicles a file may place (a limit of the reader's only) */
-#define ROYALE_GLASSED_MAXIMUM_VEHICLES 8
+/* (Glassed's) the vehicles' spots a file may give, and so the most vehicles
+a match has (a limit of the reader's and the lane's only) */
+#define ROYALE_GLASSED_MAXIMUM_VEHICLES 16
 
 enum royale_side
 {
@@ -253,11 +254,12 @@ enum royale_glassed_vehicle_kind
 	NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS
 };
 
-/* (Glassed's) a vehicle the island file places: the host makes it at
-INSERTION's start, in a test's run alone (royale_vehicles.c) */
+/* (Glassed's) a spot the island file gives a vehicle: the host draws the
+match's vehicles' spots from them and makes each at INSERTION's start
+(royale_vehicles.c) */
 struct royale_glassed_vehicle
 {
-	short kind; /* enum royale_glassed_vehicle_kind */
+	short kinds; /* the kinds it may hold, a flag per enum royale_glassed_vehicle_kind */
 	real_point3d position;
 	real yaw; /* radians, -pi to pi */
 };
@@ -270,8 +272,8 @@ stages that are surges, the surge whose start closes the gulag, the land
 (a box round the island's shore with its corners cut: the ring's reach is
 measured over it, and its safe points kept on it), and how long before a
 surge its warning starts; the beacons, the places a squadmate out of the
-fight may be called back to (none yet: nothing calls one); and the vehicles
-the host makes (none yet: a test's alone) */
+fight may be called back to (none yet: nothing calls one); and the
+vehicles' spots, from which the host draws each match's (royale_vehicles.c) */
 struct royale_glassed_config
 {
 	short beam_shape; /* enum royale_beam_shape */
@@ -376,8 +378,9 @@ void royale_bots_tick(void);
 void royale_scale_start(struct royale_map_config const *config);
 void royale_scale_tick(void);
 
-/* (Glassed's, a test's alone: HALO_ROYALE_VEHICLES) the island file's
-vehicles (royale_vehicles.c) */
+/* (Glassed's) its vehicles, drawn from the island file's spots, unless the
+gametype's option (glassed_no_vehicles) or a test's switch
+(HALO_ROYALE_VEHICLES) says none (royale_vehicles.c) */
 void royale_vehicles_start(struct royale_map_config const *config);
 void royale_vehicles_tick(void);
 

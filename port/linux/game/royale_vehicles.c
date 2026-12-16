@@ -1,20 +1,26 @@
 /*
 ROYALE_VEHICLES.C
 
-Glassed's vehicles, a lane of their own (royale.h): in a test's run alone
-(royale_test_setting), a Glassed game's island file's [[vehicle]] tables
-(royale_config.c). Nothing here acts without the test's switch, and nothing
-in a Royale game.
+Glassed's vehicles, a lane of their own (royale.h): in every Glassed game
+whose gametype has them (its option glassed_no_vehicles 0, the default and
+the byte older gametypes hold), never in a Royale game or another of goat's.
+The island file's [[vehicle]] tables are the spots they may stand on, each
+with the kinds it may hold (royale_config.c).
 
 Who does what:
-- The host (or a game of one machine) makes each listed vehicle once a match,
-  at INSERTION's first tick (as the Pelicans are made), as the game's own
-  respawn makes a vehicle: nothing about it changed (it takes damage, can be
-  entered, and deactivates as any vehicle). The vehicle set "none" of Royale's
-  modes would refuse it: royale_insertion_creating, which the game engine's
-  remap asks, says TRUE while it is made. The network carries the vehicles to
-  the clients, as it carries the Pelicans.
-- The host seats a slot in one at a match second (the switch's second form).
+- The host (or a game of one machine) draws the match's vehicles' spots at
+  INSERTION's first tick (royale_vehicles_draw: its Warthogs, then its
+  Ghosts, each on a spot not yet drawn that may hold it) from the match's
+  seed on a seed of the lane's own, so the game's shared random numbers are
+  not drawn from, and makes each once a match (as the Pelicans are made), as
+  the game's own respawn makes a vehicle: nothing about it changed (it takes
+  damage, can be entered, and deactivates as any vehicle). The vehicle set
+  "none" of Royale's modes would refuse it: royale_insertion_creating, which
+  the game engine's remap asks, says TRUE while it is made. The network
+  carries the vehicles to the clients, as it carries the Pelicans; a client
+  knows the lane is on from the gametype's option, which the host sends.
+- The host seats a slot in one at a match second (a test's switch's second
+  form).
 - The fire takes them (the host's): a made vehicle the fire's front has
   passed is ended once no living player has ridden it for a second, and
   tried again each second, a few times, if it does not die
@@ -30,12 +36,16 @@ Who does what:
   Warthog (its body has no vitality), so a dead one is the fire's on every
   machine; a Ghost, which a player can also shoot apart, keeps its own wreck.
 
-Tests: HALO_ROYALE_VEHICLES=make, or make:<second>:<slot> (read strictly,
-royale_vehicles_switch_parse; anything else is refused with one line and the
-switch stays off).
+Tests: HALO_ROYALE_VEHICLES=off makes none whatever the gametype says, and
+logs nothing (a seeded match plays as before the lane); make, or
+make:<second>:<slot>, makes them whatever it says, the second form seating
+that slot (read strictly, royale_vehicles_switch_parse; anything else is
+refused with one line and the gametype decides).
 */
 
 #include "cseries.h"
+#include "game/game.h"
+#include "game/game_engine.h"
 #include "game/players.h"
 #include "math/real_math.h"
 #include "networking/network_game_globals.h"
@@ -84,6 +94,9 @@ enum
 	_vehicles_takes_body_damage_for_children_bit = 1
 };
 
+/* the vehicles a match has, by kind (enum royale_glassed_vehicle_kind) */
+static short const royale_vehicles_wanted[NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS] = { 3, 3 };
+
 /* the tags of enum royale_glassed_vehicle_kind, and their names */
 static char const *const royale_vehicles_tags[NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS] = { "vehicles\\warthog\\warthog",
 	"vehicles\\ghost\\ghost" };
@@ -101,6 +114,15 @@ struct royale_vehicles_fire_clock
 	short since_try;
 };
 
+/* what a test's switch asks (royale_vehicles_switch_parse) */
+enum
+{
+	/* nothing, or a value refused: the gametype decides */
+	_vehicles_switch_refused = 0,
+	_vehicles_switch_make,
+	_vehicles_switch_off
+};
+
 /* what the fire does to a vehicle on a tick (royale_vehicles_fire_step) */
 enum
 {
@@ -116,7 +138,7 @@ enum
 };
 
 /* a vehicle the lane watches: the host's, one it made (its number the
-island file's); a client's, one it found */
+draw's); a client's, one it found */
 struct royale_vehicles_watched
 {
 	long object_index; /* NONE: not made */
@@ -133,10 +155,10 @@ struct royale_vehicles_watched
 
 static struct
 {
-	/* the test's switch, read at the lane's start: on (a good value in a
-	Glassed game), the match second a slot is seated at and the slot (NONE:
-	none asked) */
-	boolean switch_on;
+	/* read at the lane's start: on (a Glassed game whose gametype has
+	vehicles, or a test's make), the match second a slot is seated at and the
+	slot (NONE: none asked) */
+	boolean on;
 	long seat_second;
 	long seat_slot;
 	/* the host's: made (once a match), the seat asked (once), and TRUE while
@@ -159,12 +181,14 @@ static boolean royale_vehicles_authority(
 	return !network_game_distributed_client();
 }
 
-/* (a test's: HALO_ROYALE_VEHICLES) "make", or "make:<second>:<slot>", read
-strictly: the second whole digits from 1 to ROYALE_VEHICLES_MAXIMUM_SECOND,
-the slot whole digits below ROYALE_MAXIMUM_PLAYERS (both NONE for "make"
-alone). FALSE, nothing written, for anything else ("make:", "make:40",
-"make:40:", "make:abc:0", "make:40:-1", "make:0:0", "drive", trailing text) */
-static boolean royale_vehicles_switch_parse(
+/* (a test's: HALO_ROYALE_VEHICLES) "off"; or "make", or
+"make:<second>:<slot>", read strictly: the second whole digits from 1 to
+ROYALE_VEHICLES_MAXIMUM_SECOND, the slot whole digits below
+ROYALE_MAXIMUM_PLAYERS (both NONE for "make" or "off" alone).
+_vehicles_switch_refused, nothing written, for anything else ("make:",
+"make:40", "make:40:", "make:abc:0", "make:40:-1", "make:0:0", "drive",
+"off:1", trailing text) */
+static short royale_vehicles_switch_parse(
 	char const *value,
 	long *second,
 	long *slot)
@@ -174,21 +198,27 @@ static boolean royale_vehicles_switch_parse(
 	char const *cursor;
 	short index;
 
+	if (!strcmp(value, "off"))
+	{
+		*second = NONE;
+		*slot = NONE;
+		return _vehicles_switch_off;
+	}
 	if (strncmp(value, "make", 4) != 0)
-		return FALSE;
+		return _vehicles_switch_refused;
 	cursor = value + 4;
 	if (*cursor == 0)
 	{
 		*second = NONE;
 		*slot = NONE;
-		return TRUE;
+		return _vehicles_switch_make;
 	}
 	for (index = 0; index < 2; index++)
 	{
 		short digits = 0;
 
 		if (*cursor != ':')
-			return FALSE;
+			return _vehicles_switch_refused;
 		cursor++;
 		while (*cursor >= '0' && *cursor <= '9' && digits < 9)
 		{
@@ -197,15 +227,15 @@ static boolean royale_vehicles_switch_parse(
 			digits++;
 		}
 		if (digits == 0 || numbers[index] > limits[index])
-			return FALSE;
+			return _vehicles_switch_refused;
 	}
 	if (*cursor != 0)
-		return FALSE;
+		return _vehicles_switch_refused;
 	if (numbers[0] < 1)
-		return FALSE;
+		return _vehicles_switch_refused;
 	*second = numbers[0];
 	*slot = numbers[1];
-	return TRUE;
+	return _vehicles_switch_make;
 }
 
 /* the match's whole seconds */
@@ -217,12 +247,71 @@ static long royale_vehicles_second(
 
 /* ---- making them (the host's) */
 
-/* the island file's vehicles made, as the game's respawn makes one
-(game_engine.c's vehicle respawn): placed, facing its yaw, upright */
+/* (the host's, at the drop) the match's vehicles' spots, drawn from the
+island file's: for each kind in turn (the Warthogs, then the Ghosts), its
+wanted count of spots, each from those not yet drawn that may hold it, all
+as likely; fewer when they run out. From the match's seed on a seed of the
+lane's own (seed_random_range, as the loot's plan draws), which takes
+nothing of the game's shared random numbers: every machine would draw the
+same, and no other event of the match moves by it. Each vehicle's spot and
+kind written in the order drawn; returns how many. Plain data, so the
+harness takes it (tools/harness/tests/test_royale_vehicles.py) */
+static short royale_vehicles_draw(
+	unsigned long seed,
+	struct royale_glassed_vehicle const *spots,
+	short spot_count,
+	short const *wanted,
+	short *drawn_spots,
+	short *drawn_kinds)
+{
+	/* (the vehicles' own seed, from the match's: "vehi") */
+	unsigned long vehicles_seed = seed ^ 0x76656869UL;
+	boolean drawn[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+	short count = 0;
+	short kind;
+	short index;
+
+	spot_count = (short)PIN(spot_count, 0, ROYALE_GLASSED_MAXIMUM_VEHICLES);
+	for (index = 0; index < spot_count; index++)
+		drawn[index] = FALSE;
+	for (kind = 0; kind < NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS; kind++)
+	{
+		short made;
+
+		for (made = 0; made < wanted[kind] && count < ROYALE_GLASSED_MAXIMUM_VEHICLES; made++)
+		{
+			short open[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+			short open_count = 0;
+
+			for (index = 0; index < spot_count; index++)
+			{
+				if (!drawn[index] && TEST_FLAG(spots[index].kinds, kind))
+					open[open_count++] = index;
+			}
+			if (open_count == 0)
+				break;
+			index = open[seed_random_range(&vehicles_seed, 0, open_count)];
+			drawn[index] = TRUE;
+			drawn_spots[count] = index;
+			drawn_kinds[count] = kind;
+			count++;
+		}
+	}
+	return count;
+}
+
+/* the match's vehicles made at the spots drawn (royale_vehicles_draw), as
+the game's respawn makes one (game_engine.c's vehicle respawn): placed,
+facing its spot's yaw, upright */
 static void royale_vehicles_make(
 	void)
 {
 	struct royale_glassed_config const *glassed = royale_glassed_config_get();
+	short spots[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+	short kinds[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+	char text[ROYALE_GLASSED_MAXIMUM_VEHICLES * 12];
+	short length = 0;
+	short count;
 	short index;
 
 	royale_vehicles.made = TRUE;
@@ -231,19 +320,28 @@ static void royale_vehicles_make(
 		platform_log("royale vehicles: the island file lists none");
 		return;
 	}
-	for (index = 0; index < glassed->vehicle_count && index < ROYALE_GLASSED_MAXIMUM_VEHICLES; index++)
+	count = royale_vehicles_draw(royale_match_seed(), glassed->vehicles, glassed->vehicle_count,
+		royale_vehicles_wanted, spots, kinds);
+	text[0] = 0;
+	for (index = 0; index < count; index++)
 	{
-		struct royale_glassed_vehicle const *listed = &glassed->vehicles[index];
+		snprintf(text + length, sizeof(text) - (size_t)length, " %s:%d", royale_vehicles_names[kinds[index]],
+			spots[index]);
+		length = (short)strlen(text);
+	}
+	platform_log("royale vehicles: drew %d of %d spots by the match's seed %08lx:%s", count, glassed->vehicle_count,
+		royale_match_seed(), text);
+	for (index = 0; index < count; index++)
+	{
+		struct royale_glassed_vehicle const *listed = &glassed->vehicles[spots[index]];
 		struct royale_vehicles_watched *vehicle = &royale_vehicles.vehicles[index];
-		short kind = listed->kind;
+		short kind = kinds[index];
 		struct object_placement_data placement;
 		long tag_index;
 
 		vehicle->object_index = NONE;
 		vehicle->kind = kind;
 		royale_vehicles.count = index + 1;
-		if (kind < 0 || kind >= NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS)
-			continue;
 		tag_index = tag_loaded(VEHICLE_DEFINITION_TAG, royale_vehicles_tags[kind]);
 		if (tag_index == NONE)
 		{
@@ -275,18 +373,19 @@ static void royale_vehicles_make(
 			destroyed threshold, object_cause_damage's flag) */
 			if (collision_model)
 			{
-				platform_log("royale vehicles: made %d %s at (%.2f, %.2f, %.2f) yaw %.3f, object %lx, body vitality %.1f, "
-					"takes body damage for children %s, destroyed below %.3f", index, royale_vehicles_names[kind],
-					listed->position.x, listed->position.y, listed->position.z, listed->yaw, vehicle->object_index,
+				platform_log("royale vehicles: made %d %s at spot %d (%.2f, %.2f, %.2f) yaw %.3f, object %lx, body "
+					"vitality %.1f, takes body damage for children %s, destroyed below %.3f", index,
+					royale_vehicles_names[kind], spots[index], listed->position.x, listed->position.y,
+					listed->position.z, listed->yaw, vehicle->object_index,
 					object_get_maximum_body_vitality(vehicle->object_index, TRUE),
 					TEST_FLAG(collision_model->resistance.flags, _vehicles_takes_body_damage_for_children_bit) ? "yes" :
 					"no", collision_model->resistance.body_destroyed_threshold);
 			}
 			else
 			{
-				platform_log("royale vehicles: made %d %s at (%.2f, %.2f, %.2f) yaw %.3f, object %lx, body vitality %.1f, "
-					"no collision model", index, royale_vehicles_names[kind], listed->position.x, listed->position.y,
-					listed->position.z, listed->yaw, vehicle->object_index,
+				platform_log("royale vehicles: made %d %s at spot %d (%.2f, %.2f, %.2f) yaw %.3f, object %lx, body "
+					"vitality %.1f, no collision model", index, royale_vehicles_names[kind], spots[index],
+					listed->position.x, listed->position.y, listed->position.z, listed->yaw, vehicle->object_index,
 					object_get_maximum_body_vitality(vehicle->object_index, TRUE));
 			}
 		}
@@ -715,23 +814,34 @@ void royale_vehicles_start(
 	struct royale_map_config const *config)
 {
 	char const *value = royale_test_setting("HALO_ROYALE_VEHICLES");
+	short asked = _vehicles_switch_refused;
 
 	(void)config;
-	if (!value)
-		return;
 	if (!royale_glassed())
 	{
-		platform_log("royale vehicles: HALO_ROYALE_VEHICLES=%s ignored: a Glassed game's alone", value);
+		if (value)
+			platform_log("royale vehicles: HALO_ROYALE_VEHICLES=%s ignored: a Glassed game's alone", value);
 		return;
 	}
-	if (!royale_vehicles_switch_parse(value, &royale_vehicles.seat_second, &royale_vehicles.seat_slot))
+	if (value)
 	{
-		platform_log("royale vehicles: HALO_ROYALE_VEHICLES=%s refused: not make or make:<second>:<slot> in whole "
-			"numbers (a second from 1 to %d, a slot below %d); nothing is made", value, ROYALE_VEHICLES_MAXIMUM_SECOND,
-			ROYALE_MAXIMUM_PLAYERS);
+		asked = royale_vehicles_switch_parse(value, &royale_vehicles.seat_second, &royale_vehicles.seat_slot);
+		if (asked == _vehicles_switch_refused)
+		{
+			platform_log("royale vehicles: HALO_ROYALE_VEHICLES=%s refused: not off, make or make:<second>:<slot> in "
+				"whole numbers (a second from 1 to %d, a slot below %d); the gametype decides", value,
+				ROYALE_VEHICLES_MAXIMUM_SECOND, ROYALE_MAXIMUM_PLAYERS);
+		}
+	}
+	/* (a test's off: nothing, not even a line) */
+	if (asked == _vehicles_switch_off)
+		return;
+	if (asked != _vehicles_switch_make && game_variant_options_get()->glassed_no_vehicles)
+	{
+		platform_log("royale vehicles: none: the gametype's VEHICLES is off");
 		return;
 	}
-	royale_vehicles.switch_on = TRUE;
+	royale_vehicles.on = TRUE;
 }
 
 void royale_vehicles_tick(
@@ -740,7 +850,7 @@ void royale_vehicles_tick(
 	enum royale_phase phase = royale_phase();
 	long second;
 
-	if (!royale_vehicles.switch_on || !royale_glassed())
+	if (!royale_vehicles.on || !royale_glassed())
 		return;
 	second = royale_vehicles_second();
 	if (royale_vehicles_authority())
@@ -789,7 +899,7 @@ void royale_vehicles_object_lighting(
 	struct object_datum *object;
 	short index;
 
-	if (!royale_vehicles.switch_on || !royale_glassed() || !lighting)
+	if (!royale_vehicles.on || !royale_glassed() || !lighting)
 		return;
 	object = object_try_and_get(object_index);
 	if (!object || !royale_vehicles_drawn_burnt(royale_vehicles.vehicles, royale_vehicles.count, object_index,
@@ -815,7 +925,7 @@ void royale_vehicles_reset(
 {
 	short index;
 
-	royale_vehicles.switch_on = FALSE;
+	royale_vehicles.on = FALSE;
 	royale_vehicles.seat_second = NONE;
 	royale_vehicles.seat_slot = NONE;
 	royale_vehicles.made = FALSE;
