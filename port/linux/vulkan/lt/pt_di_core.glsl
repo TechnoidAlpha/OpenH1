@@ -14,16 +14,16 @@ bool di_want_spatial(uint M, float roughness)
 
 bool di_camera_still()
 {
-    vec3 cur_axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
-    vec3 prev_axis = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
-    vec3 dpos = pass.camera[0].xyz - pass.previous[0].xyz;
-    vec3 dax = cur_axis - prev_axis;
-    vec3 drx = pass.camera[2].xyz - pass.previous[2].xyz;
-    vec3 dry = pass.camera[3].xyz - pass.previous[3].xyz;
-    return dot(dpos, dpos) < 1.0e-10 &&
-        dot(dax, dax) < 1.0e-10 &&
-        dot(drx, drx) < 1.0e-10 &&
-        dot(dry, dry) < 1.0e-10;
+    // Under DLSS-RR (Halton-jittered camera), never freeze ReSTIR DI reservoirs across
+    // frames (di_try_static_fast_skip / fresh_skip) or bypass sub-pixel reprojection:
+    // temporally frozen 1-spp noise tricks DLSS 4.5's Transformer into treating salt-and-pepper
+    // Monte Carlo noise as real high-frequency surface texture.
+    if ((own.seed.w & WF_FLAG_RR) != 0u)
+        return false;
+    return all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
+        all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
+        all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
+        all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
 }
 
 #ifdef PT_DI_NEED_STAGE1A

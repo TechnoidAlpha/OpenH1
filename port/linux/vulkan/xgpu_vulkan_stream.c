@@ -2621,9 +2621,16 @@ static void textures_bind(void)
 		const struct host_render_texture_stage *source = &stream.stages[index];
 		const struct xgpu_stream_texture_stage *stage = &source->stage;
 		struct xgpu_vulkan_texture *texture = &stream.textures[index];
+		struct xgpu_stream_sampler effective;
 
 		if (!(dirty & (1u << index)))
 			continue;
+		effective = stage->sampler;
+		/* Never apply DLSS/FSR negative MIP LOD bias to model normal/ORM maps:
+		 * sampling normals past Nyquist causes severe GGX/RR_NORMAL aliasing. */
+		if ((index == XGPU_SPIRV_BINDING_NORMAL_MAP || index == XGPU_SPIRV_BINDING_ORM_MAP) &&
+			effective.lod_bias < 0.0f)
+			effective.lod_bias = 0.0f;
 		texture->image = NULL;
 		texture->kind = stage->sampler_type == _xgpu_sampler_3d ? XGPU_VULKAN_IMAGE_3D :
 			stage->sampler_type == _xgpu_sampler_cube ? XGPU_VULKAN_IMAGE_CUBE :
@@ -2635,14 +2642,14 @@ static void textures_bind(void)
 			texture->sampler = VK_NULL_HANDLE;
 		}
 		else if (stream.sampler_valid[index] && stream.sampler_axes[index] == stream.border[index] &&
-			!memcmp(&stream.sampler_from[index], &stage->sampler, sizeof(stage->sampler)))
+			!memcmp(&stream.sampler_from[index], &effective, sizeof(effective)))
 		{
 			texture->sampler = stream.sampler_made[index];
 		}
 		else
 		{
-			texture->sampler = sampler_get(&stage->sampler, stream.border[index]);
-			memcpy(&stream.sampler_from[index], &stage->sampler, sizeof(stage->sampler));
+			texture->sampler = sampler_get(&effective, stream.border[index]);
+			memcpy(&stream.sampler_from[index], &effective, sizeof(effective));
 			stream.sampler_axes[index] = stream.border[index];
 			stream.sampler_made[index] = texture->sampler;
 			stream.sampler_valid[index] = 1;
@@ -5026,9 +5033,16 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		draw.textures[2].image = material.black;
 	if (material.drawing && material.bump)
 	{
+		struct xgpu_stream_sampler bump_s = stream.stages[0].stage.sampler;
+
+		/* Decouple BSP bump-map sampling from diffuse albedo's DLSS/FSR negative MIP
+		 * LOD bias (-1.58..-2.0): sampling 2001 bump maps 3-4x past Nyquist causes
+		 * severe grazing moire/glitter in GGX & DLSS-RR and defeats mipmap Toksvig. */
+		if (bump_s.lod_bias < 0.0f)
+			bump_s.lod_bias = 0.0f;
 		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].image = material.bump;
 		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].kind = XGPU_VULKAN_IMAGE_2D;
-		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].sampler = draw.textures[0].sampler;
+		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].sampler = sampler_get(&bump_s, border_axes(&bump_s));
 	}
 	if (material.drawing && material.illumination)
 	{
