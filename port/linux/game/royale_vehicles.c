@@ -16,7 +16,8 @@ Who does what:
   the clients, as it carries the Pelicans.
 - The host seats a slot in one at a match second (the switch's second form).
 - The fire takes them (the host's): a made vehicle the fire's front has
-  passed is ended once no living player has ridden it for a second
+  passed is ended once no living player has ridden it for a second, and
+  tried again each second, a few times, if it does not die
   (royale_vehicles_fire).
 - The host logs each made vehicle each match second, and at once when its
   dead bit, its riders or its side of the fire's front changes; every machine
@@ -60,6 +61,10 @@ void platform_log(char const *format, ...);
 /* (the host's) the fire's grace: the seconds a vehicle behind the front
 goes with no living rider, in a row, before the fire takes it */
 #define ROYALE_VEHICLES_FIRE_GRACE_SECONDS 1.0f
+/* (the host's) a taken vehicle not dead: tried again each this many
+seconds, at most this many tries in all, then left alive (told once) */
+#define ROYALE_VEHICLES_FIRE_RETRY_SECONDS 1.0f
+#define ROYALE_VEHICLES_FIRE_TRIES 5
 
 /* (damage.c's struct damage_resistance flags) */
 enum
@@ -73,12 +78,15 @@ static char const *const royale_vehicles_tags[NUMBER_OF_ROYALE_GLASSED_VEHICLE_K
 static char const *const royale_vehicles_names[NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS] = { "warthog", "ghost" };
 
 /* (the host's) the fire's count of a vehicle: the ticks in a row it has
-gone behind the front with no living rider, and whether the fire has
-taken it */
+gone behind the front with no living rider, whether the fire has taken it,
+its tries to end it (past ROYALE_VEHICLES_FIRE_TRIES: left alive) and the
+ticks since the last */
 struct royale_vehicles_fire_clock
 {
 	short riderless_ticks;
 	boolean taken;
+	short tries;
+	short since_try;
 };
 
 /* what the fire does to a vehicle on a tick (royale_vehicles_fire_step) */
@@ -86,6 +94,10 @@ enum
 {
 	_vehicles_fire_wait,
 	_vehicles_fire_take,
+	/* a taken vehicle still not dead: tried again */
+	_vehicles_fire_again,
+	/* the last try gone by and the vehicle still not dead: left alive */
+	_vehicles_fire_left,
 	/* a living rider found in a vehicle taken but not yet dead: the taking
 	called off */
 	_vehicles_fire_call_off
@@ -467,21 +479,30 @@ the front with no living rider: so a client hears that the rider got out
 before it hears that the vehicle died, and never kills the rider on its own.
 A taking not yet done (the kill lands in the vehicle's damage update) is
 called off if a living rider is in it: a player who got in after the take
-is not killed with it. Plain data, so the harness takes it
-(tools/harness/tests/test_royale_vehicles.py) */
+is not killed with it. A taken vehicle that does not die (a kind whose
+damage update cannot end it) is tried again each retry_ticks, at most
+ROYALE_VEHICLES_FIRE_TRIES tries in all, then left alive. Plain data, so
+the harness takes it (tools/harness/tests/test_royale_vehicles.py) */
 static short royale_vehicles_fire_step(
 	struct royale_vehicles_fire_clock *clock,
 	boolean behind,
 	boolean living_rider,
-	short grace_ticks)
+	short grace_ticks,
+	short retry_ticks)
 {
 	if (clock->taken)
 	{
-		if (!living_rider)
+		if (living_rider)
+		{
+			clock->taken = FALSE;
+			clock->riderless_ticks = 0;
+			return _vehicles_fire_call_off;
+		}
+		if (clock->tries > ROYALE_VEHICLES_FIRE_TRIES || ++clock->since_try < retry_ticks)
 			return _vehicles_fire_wait;
-		clock->taken = FALSE;
-		clock->riderless_ticks = 0;
-		return _vehicles_fire_call_off;
+		clock->since_try = 0;
+		clock->tries++;
+		return clock->tries > ROYALE_VEHICLES_FIRE_TRIES ? _vehicles_fire_left : _vehicles_fire_again;
 	}
 	if (!behind || living_rider)
 	{
@@ -491,6 +512,8 @@ static short royale_vehicles_fire_step(
 	if (++clock->riderless_ticks <= grace_ticks)
 		return _vehicles_fire_wait;
 	clock->taken = TRUE;
+	clock->tries = 1;
+	clock->since_try = 0;
 	return _vehicles_fire_take;
 }
 
@@ -502,7 +525,7 @@ of the scores (unit_kill_no_statistics, as Duel's ends). object_damage_update
 turns it into a kill outright, which depletes even a body of no vitality (the
 Warthog's): the dead bit set, a rider left killed by the game's own rule
 (damage.c's object_deplete_body), the wreck left where it is. The network
-carries the death to the clients. Woken each tick until it is dead: an
+carries the death to the clients. Woken each tick until it is dead or left: an
 inactive object is not updated. A player gets in during game.c's
 players_update_before_game, before this (the game engine's update) and before
 the objects' update that lands the kill, so one who got in is seen here first */
@@ -510,6 +533,7 @@ static void royale_vehicles_fire(
 	void)
 {
 	short grace_ticks = (short)royale_seconds_to_ticks(ROYALE_VEHICLES_FIRE_GRACE_SECONDS);
+	short retry_ticks = (short)royale_seconds_to_ticks(ROYALE_VEHICLES_FIRE_RETRY_SECONDS);
 	short index;
 
 	for (index = 0; index < royale_vehicles.count; index++)
@@ -530,7 +554,7 @@ static void royale_vehicles_fire(
 		}
 		depth = royale_beam_depth(object_get_origin(vehicle->object_index, &origin));
 		switch (royale_vehicles_fire_step(&vehicle->fire, depth > 0.0f,
-			royale_vehicles_living_rider(vehicle->object_index), grace_ticks))
+			royale_vehicles_living_rider(vehicle->object_index), grace_ticks, retry_ticks))
 		{
 		case _vehicles_fire_take:
 			royale_vehicles_riders(vehicle->object_index, riders, (short)sizeof(riders));
@@ -539,6 +563,16 @@ static void royale_vehicles_fire(
 			unit_kill_no_statistics(vehicle->object_index);
 			object_activate(vehicle->object_index);
 			break;
+		case _vehicles_fire_again:
+			platform_log("royale vehicles: %d not dead after the fire took it: tried again at second %ld (try %d of %d)",
+				index, royale_vehicles_second(), (int)vehicle->fire.tries, ROYALE_VEHICLES_FIRE_TRIES);
+			unit_kill_no_statistics(vehicle->object_index);
+			object_activate(vehicle->object_index);
+			break;
+		case _vehicles_fire_left:
+			platform_log("royale vehicles: %d still not dead after %d tries at second %ld: the fire leaves it", index,
+				ROYALE_VEHICLES_FIRE_TRIES, royale_vehicles_second());
+			break;
 		case _vehicles_fire_call_off:
 			SET_FLAG(object->object.damage_flags, _object_die_act_of_god_no_statistics_bit, FALSE);
 			royale_vehicles_riders(vehicle->object_index, riders, (short)sizeof(riders));
@@ -546,7 +580,7 @@ static void royale_vehicles_fire(
 				royale_vehicles_second(), riders);
 			break;
 		default:
-			if (vehicle->fire.taken)
+			if (vehicle->fire.taken && vehicle->fire.tries <= ROYALE_VEHICLES_FIRE_TRIES)
 				object_activate(vehicle->object_index);
 			break;
 		}
@@ -720,6 +754,8 @@ void royale_vehicles_reset(
 		vehicle->kind = NONE;
 		vehicle->fire.riderless_ticks = 0;
 		vehicle->fire.taken = FALSE;
+		vehicle->fire.tries = 0;
+		vehicle->fire.since_try = 0;
 		vehicle->gone = FALSE;
 		vehicle->dead = FALSE;
 		vehicle->behind = FALSE;

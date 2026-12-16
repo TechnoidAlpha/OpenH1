@@ -4,8 +4,8 @@ blocked box, a yaw in radians from -pi to pi), or the whole file is refused; Roy
 them only when a file has some, beacons or not, so Glassed's shipped b30 and a file of beacons alone hash as before.
 The test's switch that makes them (port/linux/game/royale_vehicles.c's royale_vehicles_switch_parse) is read
 strictly: "make" or "make:<second>:<slot>" in whole numbers in range, or nothing. The fire's count of a vehicle
-(royale_vehicles_fire_step): taken only after a grace with no living rider behind the front, and a taking not yet done
-called off when a living rider is in it."""
+(royale_vehicles_fire_step): taken only after a grace with no living rider behind the front, a taking not yet done
+called off when a living rider is in it, and a vehicle that does not die tried again a few times, then left."""
 
 import re
 import sys
@@ -18,7 +18,7 @@ from harness import (CHECK_FAILED, build, constant, enum_with, function, mutated
                      skip_without_32_bit_abi, structure)
 
 CASES = ["vehicles-read", "royale-skips", "pinned-hashes", "hash-tiers", "refusals", "switch-parse", "fire-grace",
-         "fire-call-off"]
+         "fire-call-off", "fire-retry"]
 
 # a check taken out, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -123,13 +123,28 @@ FIRE_CONTROLS = {
                            "{\n\t\tclock->riderless_ticks *= !living_rider;\n\t\treturn _vehicles_fire_wait;"),
                           "fire-grace", "the count kept across a tick ahead of the front"),
     # a taking never called off
-    "no-call-off": (("\t\tif (!living_rider)\n\t\t\treturn _vehicles_fire_wait;\n\t\tclock->taken = FALSE;",
-                     "\t\treturn _vehicles_fire_wait;\n\t\tclock->taken = FALSE;"),
+    "no-call-off": (("\t\tif (living_rider)\n", "\t\tif (FALSE)\n"),
                     "fire-call-off", "a rider's getting in not called off"),
     # a taking called off but the count kept: taken again at once when the rider goes
-    "call-off-keeps-count": (("\t\tclock->riderless_ticks = 0;\n\t\treturn _vehicles_fire_call_off;",
-                              "\t\tclock->riderless_ticks = grace_ticks;\n\t\treturn _vehicles_fire_call_off;"),
+    "call-off-keeps-count": (("\t\t\tclock->riderless_ticks = 0;\n\t\t\treturn _vehicles_fire_call_off;",
+                              "\t\t\tclock->riderless_ticks = grace_ticks;\n\t\t\treturn _vehicles_fire_call_off;"),
                              "fire-call-off", "taken again within a grace of the rider's going"),
+    # never tried again
+    "no-retry": (("return clock->tries > ROYALE_VEHICLES_FIRE_TRIES ? _vehicles_fire_left : _vehicles_fire_again;",
+                  "return clock->tries > ROYALE_VEHICLES_FIRE_TRIES ? _vehicles_fire_left : _vehicles_fire_wait;"),
+                 "fire-retry", "tried again 0 times"),
+    # tried without end: past the last try, left again and again
+    "retry-unbounded": (("if (clock->tries > ROYALE_VEHICLES_FIRE_TRIES || ++clock->since_try < retry_ticks)",
+                         "if (++clock->since_try < retry_ticks)"), "fire-retry", "left 26 times"),
+    # tried again each tick
+    "retry-each-tick": (("++clock->since_try < retry_ticks", "++clock->since_try < 1"), "fire-retry",
+                        "try 2 again at tick 1"),
+    # the take not counted as a try: one try too many
+    "take-not-counted": (("\tclock->taken = TRUE;\n\tclock->tries = 1;", "\tclock->taken = TRUE;\n\tclock->tries = 0;"),
+                         "fire-retry", "tried again 5 times"),
+    # a left vehicle never taken again: the take no longer starts the tries over
+    "take-keeps-tries": (("\tclock->taken = TRUE;\n\tclock->tries = 1;", "\tclock->taken = TRUE;\n\tclock->tries += 1;"),
+                         "fire-retry", "after the rider, tried again 0 times"),
 }
 
 # the cases (and so their controls) whose results are bytes of the game's 32-bit ABI
@@ -168,8 +183,9 @@ def generated(fault=None, switch_fault=None, fire_fault=None):
     fire = function(vehicles, "royale_vehicles_fire_step")
     if fire_fault:
         fire = mutated(fire, *fire_fault)
-    fire = "\n".join((structure(vehicles, "royale_vehicles_fire_clock"), enum_with(vehicles, "_vehicles_fire_wait"),
-                      fire))
+    tries = f"#define ROYALE_VEHICLES_FIRE_TRIES {constant(vehicles, 'ROYALE_VEHICLES_FIRE_TRIES')}"
+    fire = "\n".join((tries, structure(vehicles, "royale_vehicles_fire_clock"),
+                      enum_with(vehicles, "_vehicles_fire_wait"), fire))
     return (("royale_config.inc", head + body), ("royale_vehicles_switch.inc", limits + code),
             ("royale_vehicles_fire.inc", fire))
 
