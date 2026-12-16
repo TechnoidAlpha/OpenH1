@@ -487,7 +487,7 @@ void xgpu_vulkan_lt_prepare(void)
 			(void)xgpu_vulkan_pipeline_prepare(&bpipe);
 		}
 	}
-	/* Prepare Track 4 GPU PBR surface synthesizer pipeline up-front (2-MRT RGBA8). */
+	/* Prepare Track 4 GPU PBR surface synthesizer pipeline up-front (2-MRT RGBA16F normal + RGBA8 ORM). */
 	{
 		VkShaderModule synth_vs = xgpu_vulkan_lt_kernel("e1.vert");
 		VkShaderModule synth_fs = xgpu_vulkan_lt_kernel("surface_bake.frag");
@@ -500,7 +500,7 @@ void xgpu_vulkan_lt_prepare(void)
 			spipe.vertex_shader = synth_vs;
 			spipe.pixel_shader = synth_fs;
 			spipe.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
-			spipe.color_format = XGPU_VULKAN_FORMAT_RGBA8;
+			spipe.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
 			spipe.color_mask = 15;
 			spipe.motion_format = XGPU_VULKAN_FORMAT_RGBA8;
 			spipe.motion_mask = 15;

@@ -67,6 +67,103 @@ static const struct surface_recipe_desc surface_recipes[] = {
 		XGPU_SURFACE_SYNTH_AR_DISPLAY,
 		1024u, 1024u, 0u, 0u, 512u, 0
 	},
+	/* M6D Pistol (UNSC) */
+	{
+		"weapons/pistol/fp/shaders/silver",
+		XGPU_SURFACE_SYNTH_PISTOL_SILVER,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/pistol/fp/shaders/black",
+		XGPU_SURFACE_SYNTH_PISTOL_BLACK,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	/* M90 Shotgun (UNSC) */
+	{
+		"weapons/shotgun/shaders/shotgun gun",
+		XGPU_SURFACE_SYNTH_SHOTGUN_GUN,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/shotgun/shaders/shotgun shell",
+		XGPU_SURFACE_SYNTH_SHOTGUN_SHELL,
+		1024u, 512u, 0u, 0u, 512u, 0
+	},
+	/* S2 AM Sniper Rifle (UNSC) */
+	{
+		"weapons/sniper rifle/shaders/sniper rifle metal",
+		XGPU_SURFACE_SYNTH_SNIPER_METAL,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/sniper rifle/shaders/sniper rifle grip",
+		XGPU_SURFACE_SYNTH_SNIPER_GRIP,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	/* M19 Rocket Launcher (UNSC) */
+	{
+		"weapons/rocket launcher/shaders/rocket launcher tubes",
+		XGPU_SURFACE_SYNTH_ROCKET_TUBES,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/rocket launcher/shaders/rocket launcher body",
+		XGPU_SURFACE_SYNTH_ROCKET_BODY,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/rocket launcher/shaders/rocket launcher grip",
+		XGPU_SURFACE_SYNTH_ROCKET_GRIP,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	/* Covenant Plasma Rifle */
+	{
+		"weapons/plasma rifle/fp/shaders/gun",
+		XGPU_SURFACE_SYNTH_COVENANT_CARAPACE,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/plasma rifle/fp/shaders/dull",
+		XGPU_SURFACE_SYNTH_COVENANT_ALLOY,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/plasma rifle/fp/shaders/amber",
+		XGPU_SURFACE_SYNTH_COVENANT_ALLOY,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/plasma rifle/fp/shaders/luminous",
+		XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS,
+		1024u, 1024u, 512u, 512u, 512u, 0
+	},
+	/* Covenant Plasma Pistol */
+	{
+		"weapons/plasma pistol/shaders/pp shiney",
+		XGPU_SURFACE_SYNTH_COVENANT_CARAPACE,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/plasma pistol/shaders/pp dull",
+		XGPU_SURFACE_SYNTH_COVENANT_ALLOY,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/plasma pistol/shaders/pp luminous",
+		XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS,
+		1024u, 1024u, 512u, 512u, 512u, 0
+	},
+	/* Covenant Needler */
+	{
+		"weapons/needler/shaders/needler gun",
+		XGPU_SURFACE_SYNTH_COVENANT_CARAPACE,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
+	{
+		"weapons/needler/shaders/needler dull",
+		XGPU_SURFACE_SYNTH_COVENANT_ALLOY,
+		2048u, 2048u, 512u, 512u, 512u, 1
+	},
 };
 
 struct surface_cache_entry
@@ -774,16 +871,17 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	if (slot < 0)
 		return 0;
 
-	/* Cache miss: allocate mipmapped normal & ORM images and optional dihedral edge mask */
+	/* Cache miss: allocate mipmapped RGBA16F HDR normal & RGBA8 ORM images and optional dihedral edge mask */
 	memset(&idesc, 0, sizeof(idesc));
 	idesc.type = XGPU_VULKAN_IMAGE_2D;
-	idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA16F;
 	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
 	idesc.width = recipe->bake_width;
 	idesc.height = recipe->bake_height;
 	idesc.depth_or_layers = 1;
 	idesc.levels = mip_count(recipe->bake_width, recipe->bake_height);
 	normal_img = xgpu_vulkan_image_create(&idesc);
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
 	orm_img = normal_img ? xgpu_vulkan_image_create(&idesc) : NULL;
 	if (!normal_img || !orm_img)
 	{
@@ -801,7 +899,7 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	bpipe.vertex_shader = synth.vertex_shader;
 	bpipe.pixel_shader = synth.fragment_shader;
 	bpipe.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
-	bpipe.color_format = XGPU_VULKAN_FORMAT_RGBA8;
+	bpipe.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
 	bpipe.color_mask = 15;
 	bpipe.motion_format = XGPU_VULKAN_FORMAT_RGBA8;
 	bpipe.motion_mask = 15;
@@ -829,6 +927,7 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	bu->material[3] = (float)recipe->bake_width;
 	bu->material[4] = (float)recipe->bake_height;
 	bu->material[5] = edge_mask_img ? 1.0f : 0.0f;
+	bu->material[6] = (stage2 && stage2->image) ? 1.0f : 0.0f;
 
 	bdraw.constants = bdraw.uniforms;
 	bdraw.textures[0] = *stage0;
@@ -882,7 +981,7 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	synth.cache[slot].orm_map = orm_img;
 	synth.cache[slot].used_frame = synth.frame;
 
-	host_logf(HOST_LOG_INFO, "vulkan: surface synth baked '%s' (%ux%u, %u mips, recipe %u, edge_mask=%d)",
+	host_logf(HOST_LOG_INFO, "vulkan: surface synth baked '%s' (%ux%u RGBA16F+ORM, %u mips, recipe %u, edge_mask=%d)",
 		recipe->material_name, recipe->bake_width, recipe->bake_height, idesc.levels, recipe->recipe_id,
 		edge_mask_img ? 1 : 0);
 

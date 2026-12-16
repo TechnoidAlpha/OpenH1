@@ -500,12 +500,20 @@ void material_pt_apply_synth_pbr(vec4 orm, inout Material m)
     float smooth_diel = 1.0 - smoothstep(0.16, 0.50, rough);
     vec3 diel_f0 = mix(vec3(0.020, 0.022, 0.025), vec3(0.036, 0.040, 0.044), smooth_diel);
     vec3 diel_f90 = mix(vec3(0.14, 0.15, 0.17), vec3(0.92, 0.94, 0.96), smooth_diel);
-    // Brushed/worn neutral-tinted conductor F0 + painted/metallic armor Fresnel
-    vec3 metal_f0 = mix(vec3(0.36, 0.38, 0.42), clamp(base_col * 1.45 + vec3(0.18), vec3(0.24), vec3(0.88)), 0.30);
+    // Conductor F0: dark low-chroma military gunmetal stays neutral steel, while high-purity bright
+    // conductors (M6D chrome slide) and colored metals (Covenant metallic pearl, brass) tint F0 physically.
+    float base_max = max(base_col.r, max(base_col.g, base_col.b));
+    float base_min = min(base_col.r, min(base_col.g, base_col.b));
+    float chroma = base_max - base_min;
+    float f0_tint = clamp(0.32 + 0.50 * smoothstep(0.45, 0.90, metal) *
+        max(smoothstep(0.38, 0.72, base_max), smoothstep(0.06, 0.22, chroma)), 0.32, 0.86);
+    vec3 tinted_f0 = clamp(base_col * 1.25 + vec3(0.14), vec3(0.24), vec3(0.92));
+    vec3 metal_f0 = mix(vec3(0.36, 0.38, 0.42), tinted_f0, f0_tint);
+    vec3 metal_graz = mix(vec3(0.82, 0.85, 0.88), mix(vec3(0.94), tinted_f0, 0.30), smoothstep(0.55, 0.92, metal));
     float metal_w = smoothstep(0.02, 0.22, metal);
     m.specular = mix(diel_f0, metal_f0, metal * metal) * spec_ao;
-    m.grazing = mix(diel_f90, vec3(0.82, 0.85, 0.88), metal_w) * graz_ao;
-    m.diffuse = base_col * (1.0 - metal * 0.62) * ao;
+    m.grazing = mix(diel_f90, metal_graz, metal_w) * graz_ao;
+    m.diffuse = base_col * (1.0 - metal * 0.65) * ao;
     // On backlit emissive synth surfaces (e.g. AR LCD glass), let baked phosphor matrix/aperture shape emission
     if (any(greaterThan(m.emission, vec3(0.0))))
         m.emission *= mix(0.45, 1.25, ao);

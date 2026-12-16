@@ -42,6 +42,18 @@ layout(location = 1) out vec4 out_orm;
 #define RECIPE_AR_GUN              3u
 #define RECIPE_AR_GRIP             4u
 #define RECIPE_AR_DISPLAY          5u
+#define RECIPE_PISTOL_SILVER       6u
+#define RECIPE_PISTOL_BLACK        7u
+#define RECIPE_SHOTGUN_GUN         8u
+#define RECIPE_SHOTGUN_SHELL       9u
+#define RECIPE_SNIPER_METAL        10u
+#define RECIPE_SNIPER_GRIP         11u
+#define RECIPE_ROCKET_TUBES        12u
+#define RECIPE_ROCKET_BODY         13u
+#define RECIPE_ROCKET_GRIP         14u
+#define RECIPE_COVENANT_CARAPACE   15u
+#define RECIPE_COVENANT_ALLOY      16u
+#define RECIPE_COVENANT_LUMINOUS   17u
 
 // ---------- Precision-safe integer hash & analytical-gradient micro-surface primitives
 
@@ -89,6 +101,24 @@ vec3 brushed_metal_grad(vec2 uv)
     return vec3(val, gr);
 }
 
+// Fine military powder-coat / bead-blasted alloy orange-peel micro-texture
+vec3 powder_coat_grad(vec2 uv)
+{
+    vec3 g1 = value_noise_grad(uv * 280.0);
+    vec3 g2 = value_noise_grad(uv * 540.0 + vec2(17.3, 41.9));
+    return vec3(0.62 * g1.x + 0.38 * g2.x, 0.62 * g1.yz + 0.38 * g2.yz);
+}
+
+// Fine iridescent pearlescent metallic micro-flake for Covenant weapon carapaces
+vec3 metallic_flake_grad(vec2 uv)
+{
+    vec3 f1 = value_noise_grad(uv * 520.0 + vec2(7.1, 29.3));
+    vec3 flow = value_noise_grad(vec2(uv.x * 96.0, uv.y * 240.0));
+    float val = 0.70 * f1.x + 0.30 * flow.x;
+    vec2 gr = 0.70 * f1.yz + vec2(0.12 * flow.y, 0.30 * flow.z);
+    return vec3(val, gr);
+}
+
 // Rotated 45-degree ballistic nylon / tactical rubber twill weave with exact analytical gradient.
 vec3 diagonal_weave_grad(vec2 uv, vec2 freq)
 {
@@ -121,8 +151,8 @@ float sd_rbox(vec2 p, float x0, float y0, float x1, float y1, float r)
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
-// Encode signed tangent-space normal into RGBA8 matching material_draw.frag's
-// (rgb * 255.0 - 128.0) / 127.0 decoding.
+// Encode signed tangent-space normal into RGBA16F matching material_draw.frag's
+// (rgb * 255.0 - 128.0) / 127.0 decoding (16x finer angular precision than RGBA8!).
 vec4 pack_normal_height(vec3 n, float height01)
 {
     vec3 nn = normalize(n);
@@ -152,6 +182,38 @@ vec3 normal_from_slope(vec2 dh_duv, float max_slope)
 float luma_xbox(vec3 rgb)
 {
     return dot(rgb, vec3(0.25, 0.60, 0.15));
+}
+
+// 3x3 Sobel luminance slope on Xbox base map (clean diagonal-free macro relief)
+vec2 sobel_luma_slope(vec2 uv, vec2 st)
+{
+    float tl = luma_xbox(textureLod(stage0, uv + vec2(-st.x,  st.y), 0.0).rgb);
+    float tc = luma_xbox(textureLod(stage0, uv + vec2(  0.0,  st.y), 0.0).rgb);
+    float tr = luma_xbox(textureLod(stage0, uv + vec2( st.x,  st.y), 0.0).rgb);
+    float ml = luma_xbox(textureLod(stage0, uv + vec2(-st.x,   0.0), 0.0).rgb);
+    float mr = luma_xbox(textureLod(stage0, uv + vec2( st.x,   0.0), 0.0).rgb);
+    float bl = luma_xbox(textureLod(stage0, uv + vec2(-st.x, -st.y), 0.0).rgb);
+    float bc = luma_xbox(textureLod(stage0, uv + vec2(  0.0, -st.y), 0.0).rgb);
+    float br = luma_xbox(textureLod(stage0, uv + vec2( st.x, -st.y), 0.0).rgb);
+    float dx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+    float dy = (tl + 2.0 * tc + tr) - (bl + 2.0 * bc + br);
+    return vec2(dx, dy) * 0.25;
+}
+
+// 3x3 Sobel slope on Xbox multipurpose map R (recovers sharp metal/paint & slot boundaries)
+vec2 sobel_spec_slope(vec2 uv, vec2 st)
+{
+    float tl = textureLod(stage2, uv + vec2(-st.x,  st.y), 0.0).r;
+    float tc = textureLod(stage2, uv + vec2(  0.0,  st.y), 0.0).r;
+    float tr = textureLod(stage2, uv + vec2( st.x,  st.y), 0.0).r;
+    float ml = textureLod(stage2, uv + vec2(-st.x,   0.0), 0.0).r;
+    float mr = textureLod(stage2, uv + vec2( st.x,   0.0), 0.0).r;
+    float bl = textureLod(stage2, uv + vec2(-st.x, -st.y), 0.0).r;
+    float bc = textureLod(stage2, uv + vec2(  0.0, -st.y), 0.0).r;
+    float br = textureLod(stage2, uv + vec2( st.x, -st.y), 0.0).r;
+    float dx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+    float dy = (tl + 2.0 * tc + tr) - (bl + 2.0 * bc + br);
+    return vec2(dx, dy) * 0.25;
 }
 
 vec3 sample_xbox_soft(vec2 uv, vec2 src_texel)
@@ -422,6 +484,7 @@ void main()
     uint recipe = uint(draw.material.x + 0.5);
     vec2 src_texel = vec2(1.0 / max(draw.material.y, 1.0), 1.0 / max(draw.material.z, 1.0));
     bool has_edge_mask = draw.material_view.y > 0.5;
+    bool has_multi = draw.material_view.z > 0.5;
 
     if (recipe == RECIPE_CYBORG_ARMOR_HANDS)
     {
@@ -662,6 +725,394 @@ void main()
         vec3 n = normal_from_slope(bezel_slope, 0.75);
         out_normal = pack_normal_height(n, clamp(0.5 - 0.35 * inner, 0.0, 1.0));
         out_orm = vec4(lcd_matrix, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_PISTOL_SILVER)
+    {
+        // M6D Magnum brushed stainless / nickel-chrome slide & machined sight channel
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float luma = luma_xbox(base_rgb);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        float spec = has_multi ? textureLod(stage2, uv, 0.0).r : smoothstep(0.18, 0.65, luma);
+        float soft_spec = has_multi ? sample_spec_soft(uv, src_texel) : spec;
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        vec3 brush_g = brushed_metal_grad(uv);
+        vec3 grain_g = micro_grain_grad(uv, 360.0);
+        float var_low = value_noise_grad(uv * 56.0).x;
+
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 2.15;
+        vec2 spec_slope = has_multi ? sobel_spec_slope(uv, src_texel) * 1.15 : vec2(0.0);
+        float valley = smoothstep(-0.015, -0.14, seam);
+        float ridge = smoothstep(0.015, 0.13, seam);
+        float scratch = smoothstep(0.03, 0.22, spec - soft_spec);
+        float chrome_w = smoothstep(0.14, 0.58, max(spec, luma * 0.85));
+        float wear = clamp((convex * 0.82 + scratch * 0.70 + ridge * 0.35) * (0.85 + 0.25 * var_low), 0.0, 1.0);
+
+        // Preserve any green tritium sight paint cleanly
+        float tritium = smoothstep(0.05, 0.14, base_rgb.g - max(base_rgb.r, base_rgb.b));
+
+        float ao = clamp(1.0 - 0.46 * cavity - 0.56 * valley, 0.20, 1.0);
+        float metal = clamp(mix(0.32, 0.94, chrome_w) + 0.16 * wear - 0.50 * valley, 0.12, 0.97);
+        float roughness = clamp(mix(0.42, 0.17, chrome_w) - 0.05 * wear + 0.20 * valley + 0.12 * cavity +
+            0.032 * brush_g.x + 0.020 * var_low, 0.12, 0.72);
+        float albedo_mod = clamp(0.98 * (1.0 + 0.045 * brush_g.x + 0.03 * grain_g.x + 0.14 * wear - 0.34 * valley),
+            0.30, 1.45);
+
+        metal = mix(metal, 0.0, tritium);
+        roughness = mix(roughness, 0.20, tritium);
+        albedo_mod = mix(albedo_mod, 1.25, tritium);
+
+        vec2 micro_slope = (brush_g.yz * 0.068 + grain_g.yz * 0.035) * (1.0 - tritium);
+        vec3 n = normal_from_slope(luma_slope + spec_slope + micro_slope, 0.88);
+        float h01 = clamp(0.5 + 0.55 * seam + 0.06 * brush_g.x, 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_PISTOL_BLACK)
+    {
+        // M6D matte pebbled polymer grip, trigger guard & dark anodized frame (no multi map)
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float luma = luma_xbox(base_rgb);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        vec3 pebble_g = micro_grain_grad(uv, 430.0);
+        vec3 brush_g = brushed_metal_grad(uv);
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 2.40;
+        float valley = smoothstep(-0.012, -0.11, seam);
+        float ridge = smoothstep(0.015, 0.12, seam);
+        // Lighter grey areas (trigger, hammer, safety, machined frame flats) read as satin dark steel
+        float steel_w = smoothstep(0.24, 0.50, luma);
+
+        float ao = clamp(1.0 - 0.48 * cavity - 0.52 * valley, 0.20, 1.0);
+        float metal = clamp(mix(0.0, 0.58, steel_w) + 0.24 * convex * (0.35 + 0.65 * steel_w) - 0.30 * valley, 0.0, 0.78);
+        float roughness = clamp(mix(0.76, 0.38, steel_w) + 0.07 * pebble_g.x * (1.0 - steel_w) +
+            0.12 * cavity + 0.12 * valley - 0.08 * convex - 0.06 * ridge, 0.26, 0.90);
+        float albedo_mod = clamp(mix(0.74, 0.96, steel_w) * (1.0 + 0.22 * pebble_g.x * (1.0 - steel_w) +
+            0.18 * ridge + 0.12 * convex - 0.34 * valley), 0.28, 1.38);
+
+        vec2 micro_slope = mix(pebble_g.yz * 0.22, brush_g.yz * 0.085, steel_w);
+        vec3 n = normal_from_slope(luma_slope + micro_slope, 0.90);
+        float h01 = clamp(0.5 + 0.60 * seam + 0.10 * pebble_g.x * (1.0 - steel_w), 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_SHOTGUN_GUN)
+    {
+        // M90 Shotgun: parkerized blued steel receiver/heat-shield + matte ribbed polymer pump & stock
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float luma = luma_xbox(base_rgb);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        float spec = has_multi ? textureLod(stage2, uv, 0.0).r : smoothstep(0.14, 0.48, luma);
+        float soft_spec = has_multi ? sample_spec_soft(uv, src_texel) : spec;
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        vec3 brush_g = brushed_metal_grad(uv);
+        vec3 pebble_g = micro_grain_grad(uv, 420.0);
+        float var_low = value_noise_grad(uv * 52.0).x;
+
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 2.35;
+        vec2 spec_slope = has_multi ? sobel_spec_slope(uv, src_texel) * 1.20 : vec2(0.0);
+        float valley = smoothstep(-0.015, -0.14, seam);
+        float ridge = smoothstep(0.015, 0.13, seam);
+        float scratch = smoothstep(0.03, 0.22, spec - soft_spec);
+        float steel_w = smoothstep(0.08, 0.48, spec);
+        float wear = clamp((convex * 0.85 + scratch * 0.78) * (0.82 + 0.30 * var_low), 0.0, 1.0);
+
+        float ao = clamp(1.0 - 0.50 * cavity - 0.62 * valley, 0.18, 1.0);
+        float metal = clamp(mix(0.0, 0.62, steel_w) + 0.42 * wear * (0.30 + 0.70 * steel_w) - 0.40 * valley, 0.0, 0.94);
+        float roughness = clamp(mix(0.75, 0.34, steel_w) - 0.12 * wear * steel_w + 0.14 * valley + 0.12 * cavity +
+            mix(0.08 * pebble_g.x, 0.035 * brush_g.x, steel_w) + 0.02 * var_low, 0.18, 0.90);
+        float albedo_mod = clamp(mix(0.76, 0.95, steel_w) * (1.0 + mix(0.24 * pebble_g.x, 0.05 * brush_g.x, steel_w) +
+            0.16 * ridge - 0.34 * valley) + 0.22 * wear * steel_w, 0.28, 1.50);
+
+        vec2 micro_slope = mix(pebble_g.yz * 0.22, brush_g.yz * 0.095 + pebble_g.yz * 0.045, steel_w);
+        vec3 n = normal_from_slope(luma_slope + spec_slope + micro_slope, 0.92);
+        float h01 = clamp(0.5 + 0.62 * seam + 0.08 * pebble_g.x * (1.0 - steel_w), 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_SHOTGUN_SHELL)
+    {
+        // 8-gauge shotshell: polished machined brass head + semi-matte crimson ribbed polymer hull
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        float spec = has_multi ? textureLod(stage2, uv, 0.0).r : 0.0;
+        float brass_w = clamp(smoothstep(0.10, 0.45, spec) +
+            smoothstep(0.04, 0.16, base_rgb.g - base_rgb.b) * smoothstep(0.25, 0.55, base_rgb.r), 0.0, 1.0);
+
+        vec3 brush_g = brushed_metal_grad(uv);
+        vec3 grain_g = micro_grain_grad(uv, 260.0);
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 1.80;
+        float valley = smoothstep(-0.015, -0.12, seam);
+
+        float ao = clamp(1.0 - 0.42 * valley, 0.30, 1.0);
+        float metal = mix(0.0, 0.92, brass_w);
+        float roughness = clamp(mix(0.46, 0.21, brass_w) + 0.04 * grain_g.x + 0.12 * valley, 0.14, 0.72);
+        float albedo_mod = clamp(1.0 + 0.06 * brush_g.x * brass_w + 0.14 * seam, 0.45, 1.35);
+
+        vec2 micro_slope = mix(grain_g.yz * 0.08, brush_g.yz * 0.06, brass_w);
+        vec3 n = normal_from_slope(luma_slope + micro_slope, 0.80);
+        out_normal = pack_normal_height(n, clamp(0.5 + 0.45 * seam, 0.0, 1.0));
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_SNIPER_METAL)
+    {
+        // S2 AM Sniper Rifle: bead-blasted titanium/gunmetal receiver, fluted barrel & optic mount
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float luma = luma_xbox(base_rgb);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        float spec = has_multi ? textureLod(stage2, uv, 0.0).r : smoothstep(0.15, 0.55, luma);
+        float soft_spec = has_multi ? sample_spec_soft(uv, src_texel) : spec;
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        vec3 brush_g = brushed_metal_grad(uv);
+        vec3 bead_g = powder_coat_grad(uv);
+        float var_low = value_noise_grad(uv * 58.0).x;
+
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 2.20;
+        vec2 spec_slope = has_multi ? sobel_spec_slope(uv, src_texel) * 1.25 : vec2(0.0);
+        float valley = smoothstep(-0.015, -0.14, seam);
+        float ridge = smoothstep(0.015, 0.13, seam);
+        float scratch = smoothstep(0.03, 0.20, spec - soft_spec);
+        float polish = smoothstep(0.06, 0.62, spec);
+        float wear = clamp((convex * 0.85 + scratch * 0.72 + ridge * 0.30) * (0.85 + 0.25 * var_low), 0.0, 1.0);
+
+        float ao = clamp(1.0 - 0.50 * cavity - 0.58 * valley, 0.18, 1.0);
+        float metal = clamp(0.28 + 0.48 * polish + 0.36 * wear - 0.42 * valley, 0.12, 0.95);
+        float roughness = clamp(0.42 - 0.16 * polish - 0.12 * wear + 0.14 * cavity + 0.16 * valley +
+            0.032 * bead_g.x + 0.025 * var_low, 0.16, 0.74);
+        float albedo_mod = clamp(0.95 * (1.0 + 0.04 * brush_g.x + 0.04 * bead_g.x + 0.16 * ridge - 0.32 * valley) +
+            0.20 * wear, 0.30, 1.52);
+
+        vec2 micro_slope = brush_g.yz * 0.075 + bead_g.yz * 0.065;
+        vec3 n = normal_from_slope(luma_slope + spec_slope + micro_slope, 0.90);
+        float h01 = clamp(0.5 + 0.55 * seam + 0.06 * bead_g.x, 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_SNIPER_GRIP || recipe == RECIPE_ROCKET_GRIP)
+    {
+        // Tactical rubberized grip, cheek rest & shoulder pad (matte elastomer + subtle worn steel hardware)
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        float spec = has_multi ? textureLod(stage2, uv, 0.0).r : 0.0;
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        float freq = (recipe == RECIPE_ROCKET_GRIP) ? 360.0 : 410.0;
+        vec3 pebble_g = micro_grain_grad(uv, freq);
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 2.25;
+        float valley = smoothstep(-0.015, -0.12, seam);
+        float ridge = smoothstep(0.015, 0.12, seam);
+        float hw_w = smoothstep(0.28, 0.65, spec);
+
+        float ao = clamp(1.0 - 0.50 * cavity - 0.54 * valley, 0.20, 1.0);
+        float metal = clamp(mix(0.0, 0.45, hw_w) + 0.15 * convex * hw_w, 0.0, 0.68);
+        float roughness = clamp(mix(0.76, 0.42, hw_w) + 0.08 * pebble_g.x * (1.0 - hw_w) +
+            0.12 * cavity + 0.10 * valley - 0.07 * convex, 0.30, 0.90);
+        float albedo_mod = clamp(mix(0.74, 0.92, hw_w) * (1.0 + 0.26 * pebble_g.x * (1.0 - hw_w) +
+            0.16 * ridge - 0.32 * valley), 0.28, 1.35);
+
+        vec2 micro_slope = pebble_g.yz * mix(0.23, 0.09, hw_w);
+        vec3 n = normal_from_slope(luma_slope + micro_slope, 0.90);
+        float h01 = clamp(0.5 + 0.52 * seam + 0.10 * pebble_g.x, 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_ROCKET_TUBES)
+    {
+        // M19 SPNKr heavy machined/anodized twin launch tubes
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float luma = luma_xbox(base_rgb);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        float spec = has_multi ? textureLod(stage2, uv, 0.0).r : smoothstep(0.15, 0.55, luma);
+        float soft_spec = has_multi ? sample_spec_soft(uv, src_texel) : spec;
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        vec3 brush_g = brushed_metal_grad(uv);
+        vec3 grain_g = micro_grain_grad(uv, 300.0);
+        float var_low = value_noise_grad(uv * 48.0).x;
+
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 2.15;
+        vec2 spec_slope = has_multi ? sobel_spec_slope(uv, src_texel) * 1.15 : vec2(0.0);
+        float valley = smoothstep(-0.015, -0.14, seam);
+        float scratch = smoothstep(0.03, 0.20, spec - soft_spec);
+        float polish = smoothstep(0.08, 0.58, spec);
+        float wear = clamp((convex * 0.85 + scratch * 0.72) * (0.85 + 0.28 * var_low), 0.0, 1.0);
+
+        float ao = clamp(1.0 - 0.48 * cavity - 0.56 * valley, 0.20, 1.0);
+        float metal = clamp(0.46 + 0.38 * polish + 0.24 * wear - 0.44 * valley, 0.16, 0.95);
+        float roughness = clamp(0.36 - 0.14 * polish - 0.10 * wear + 0.14 * cavity + 0.18 * valley +
+            0.038 * brush_g.x + 0.030 * var_low, 0.16, 0.72);
+        float albedo_mod = clamp(0.96 * (1.0 + 0.05 * brush_g.x + 0.04 * grain_g.x - 0.30 * valley) +
+            0.20 * wear, 0.30, 1.50);
+
+        vec2 micro_slope = brush_g.yz * 0.090 + grain_g.yz * 0.050;
+        vec3 n = normal_from_slope(luma_slope + spec_slope + micro_slope, 0.90);
+        float h01 = clamp(0.5 + 0.55 * seam + 0.06 * brush_g.x, 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_ROCKET_BODY)
+    {
+        // M19 SPNKr olive-drab military powder-coated housing with chipped bare-steel edge wear
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        float spec = has_multi ? textureLod(stage2, uv, 0.0).r : 0.15;
+        float soft_spec = has_multi ? sample_spec_soft(uv, src_texel) : spec;
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        vec3 coat_g = powder_coat_grad(uv);
+        vec3 brush_g = brushed_metal_grad(uv);
+        float var_low = value_noise_grad(uv * 52.0).x;
+
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 2.25;
+        vec2 spec_slope = has_multi ? sobel_spec_slope(uv, src_texel) * 1.10 : vec2(0.0);
+        float valley = smoothstep(-0.015, -0.14, seam);
+        float scratch = smoothstep(0.03, 0.20, spec - soft_spec);
+        float bare_mask = smoothstep(0.32, 0.72, spec);
+        float chip = clamp((convex * 0.88 + scratch * 0.80) * (0.78 + 0.38 * var_low), 0.0, 1.0);
+        float metal_exp = clamp(max(bare_mask, chip * 0.92), 0.0, 1.0);
+
+        float ao = clamp(1.0 - 0.50 * cavity - 0.58 * valley, 0.18, 1.0);
+        float metal = clamp(mix(0.12, 0.90, metal_exp) - 0.35 * valley, 0.04, 0.94);
+        float roughness = clamp(mix(0.54, 0.24, metal_exp) + 0.14 * cavity + 0.16 * valley +
+            0.045 * coat_g.x * (1.0 - metal_exp) + 0.025 * var_low, 0.18, 0.80);
+        float albedo_mod = clamp(0.95 * (1.0 + 0.07 * coat_g.x - 0.32 * valley) + 0.24 * chip, 0.30, 1.52);
+
+        vec2 micro_slope = mix(coat_g.yz * 0.11, brush_g.yz * 0.075, metal_exp);
+        vec3 n = normal_from_slope(luma_slope + spec_slope + micro_slope, 0.90);
+        float h01 = clamp(0.5 + 0.55 * seam + 0.07 * coat_g.x - 0.06 * chip, 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_COVENANT_CARAPACE)
+    {
+        // Glossy iridescent Covenant metallic-pearl carapace (Plasma Rifle, Plasma Pistol, Needler)
+        // Smooth clearcoated alien alloy + ultra-fine pearlescent flake (16-bit HDR normal precision!)
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float luma = luma_xbox(base_rgb);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        float spec = has_multi ? textureLod(stage2, uv, 0.0).r : smoothstep(0.10, 0.55, luma);
+        float soft_spec = has_multi ? sample_spec_soft(uv, src_texel) : spec;
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        vec3 flake_g = metallic_flake_grad(uv);
+        float var_low = value_noise_grad(uv * 42.0).x;
+
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 1.65;
+        vec2 spec_slope = has_multi ? sobel_spec_slope(uv, src_texel) * 1.10 : vec2(0.0);
+        float valley = smoothstep(-0.015, -0.14, seam);
+        float ridge = smoothstep(0.018, 0.14, seam);
+        float scuff = smoothstep(0.04, 0.24, spec - soft_spec);
+        float shell_w = smoothstep(0.08, 0.50, max(spec, luma * 0.70));
+
+        float ao = clamp(1.0 - 0.44 * cavity - 0.58 * valley, 0.22, 1.0);
+        float metal = clamp(mix(0.36, 0.90, shell_w) + 0.10 * convex + 0.10 * ridge - 0.52 * valley, 0.12, 0.95);
+        // Silky clearcoated alien carapace (0.12..0.24) roughening cleanly inside dark seams/scuffs
+        float roughness = clamp(mix(0.38, 0.14, shell_w) + 0.24 * valley + 0.14 * cavity +
+            0.06 * scuff + 0.022 * flake_g.x + 0.018 * var_low - 0.03 * convex, 0.11, 0.68);
+        float albedo_mod = clamp(1.00 * (1.0 + 0.04 * flake_g.x + 0.14 * ridge + 0.10 * convex - 0.36 * valley),
+            0.30, 1.42);
+
+        // Whisper-subtle pearlescent flake micro-normal so curved HDR reflections stay liquid-smooth
+        vec2 micro_slope = flake_g.yz * 0.032;
+        vec3 n = normal_from_slope(luma_slope + spec_slope + micro_slope, 0.85);
+        float h01 = clamp(0.5 + 0.50 * seam + 0.04 * flake_g.x, 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_COVENANT_ALLOY)
+    {
+        // Satin dark Covenant sub-frame alloy & warm bronze/amber heat-sink cowling
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float luma = luma_xbox(base_rgb);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        float spec = has_multi ? textureLod(stage2, uv, 0.0).r : smoothstep(0.12, 0.52, luma);
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        vec3 brush_g = brushed_metal_grad(uv);
+        vec3 grain_g = micro_grain_grad(uv, 340.0);
+        float var_low = value_noise_grad(uv * 54.0).x;
+
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 2.15;
+        vec2 spec_slope = has_multi ? sobel_spec_slope(uv, src_texel) * 1.15 : vec2(0.0);
+        float valley = smoothstep(-0.015, -0.14, seam);
+        float ridge = smoothstep(0.015, 0.13, seam);
+        float alloy_w = smoothstep(0.08, 0.55, spec);
+
+        float ao = clamp(1.0 - 0.50 * cavity - 0.60 * valley, 0.18, 1.0);
+        float metal = clamp(mix(0.26, 0.80, alloy_w) + 0.18 * convex + 0.12 * ridge - 0.44 * valley, 0.10, 0.92);
+        float roughness = clamp(mix(0.48, 0.25, alloy_w) + 0.18 * valley + 0.14 * cavity +
+            0.035 * grain_g.x + 0.025 * var_low - 0.06 * convex, 0.18, 0.78);
+        float albedo_mod = clamp(0.95 * (1.0 + 0.05 * brush_g.x + 0.04 * grain_g.x + 0.16 * ridge +
+            0.12 * convex - 0.34 * valley), 0.30, 1.45);
+
+        vec2 micro_slope = brush_g.yz * 0.070 + grain_g.yz * 0.055;
+        vec3 n = normal_from_slope(luma_slope + spec_slope + micro_slope, 0.90);
+        float h01 = clamp(0.5 + 0.56 * seam + 0.05 * grain_g.x, 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_COVENANT_LUMINOUS)
+    {
+        // Backlit Covenant plasma emitter vents & crystal channels (preserves full HDR plasma emission!)
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float seam = luma_xbox(base_rgb - soft_rgb);
+        vec4 multi = has_multi ? textureLod(stage2, uv, 0.0) : vec4(0.3, 0.5, 0.0, 0.0);
+        float glow_w = clamp(max(multi.g, smoothstep(0.30, 0.72, max(base_rgb.g, base_rgb.b))), 0.0, 1.0);
+
+        vec3 flake_g = metallic_flake_grad(uv);
+        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 1.40;
+        float valley = smoothstep(-0.015, -0.14, seam);
+
+        // Keep AO high (0.94..1.0) on glowing plasma cores so material_draw.frag boosts/preserves HDR emission
+        float ao = mix(clamp(1.0 - 0.45 * valley, 0.28, 1.0), 0.98, glow_w);
+        float metal = mix(0.56, 0.0, glow_w);
+        float roughness = mix(0.28 + 0.14 * valley, 0.14, glow_w);
+        float albedo_mod = mix(0.92 * (1.0 - 0.25 * valley), 1.08, glow_w);
+
+        vec3 n = normal_from_slope(luma_slope * (1.0 - 0.65 * glow_w) + flake_g.yz * 0.025, 0.78);
+        out_normal = pack_normal_height(n, clamp(0.5 + 0.40 * seam, 0.0, 1.0));
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
     }
     else
     {
