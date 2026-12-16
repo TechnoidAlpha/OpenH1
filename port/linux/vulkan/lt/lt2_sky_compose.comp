@@ -1,0 +1,148 @@
+// LT2_SKY_COMPOSE.COMP
+//
+// Full-resolution layered physical skybox composite into LT2_IMAGE_COMPOSE_OUT:
+//   1. Hillaire (EGSR 2020) physical atmosphere (LT2_IMAGE_SKY_VIEW + subtle solar disk)
+//   2. Preserved celestial bodies & stars (LT2_IMAGE_SKY_CELESTIAL: Halo Ring, Threshold,
+//      Basis, starfields) composited BEHIND atmosphere & attenuated by real T_atmo
+//   3. Volumetric clouds (LT2_IMAGE_SKY_CLOUDS, geometry-aware bilinear upsample)
+//      composited IN FRONT OF atmosphere, Threshold, Basis, stars & upper Halo Ring
+//   4. Preserved foreground skybox scenery (LT2_IMAGE_SKY_SCENERY: Covenant cruisers,
+//      Pillar of Autumn, distant islands/mountains) composited IN FRONT OF everything
+// Runs ONLY on sky pixels (words.y & LT2_INPUT_PRESENT == 0) right before PT/LT2 compose.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 full_corners; ivec4 cloud_size; uvec4 flags;
+#include "lt2_common.glsl"
+#include "lt2_sky_atmo_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+vec3 sky_compose_dither(vec3 rgb, ivec2 pixel)
+{
+    float n = fract(52.9829189 * fract(dot(vec2(pixel) + 0.5, vec2(0.06711056, 0.00583715))));
+    float tri = n * 2.0 - 1.0;
+    tri = sign(tri) * (1.0 - sqrt(max(1.0 - abs(tri), 0.0)));
+    float d = tri * (1.0 / 255.0);
+    return max(rgb + d * min(rgb * 255.0, vec3(1.0)), vec3(0.0));
+}
+
+// Geometry-aware bilinear upsample of half-res clouds: rejects sentinel (a < 0) non-sky texels
+// so volumetric clouds never bleed across mountain, building, or weapon silhouettes.
+vec4 sky_sample_clouds_upsampled(ivec2 pixel)
+{
+    ivec2 csz = own.cloud_size.xy;
+    if (csz.x <= 0 || csz.y <= 0)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+
+    vec2 hpos = (vec2(pixel - own.full_corners.xy) + 0.5) * 0.5 - 0.5;
+    ivec2 h0 = ivec2(floor(hpos));
+    vec2 f = clamp(hpos - vec2(h0), vec2(0.0), vec2(1.0));
+    ivec2 cmax = csz - ivec2(1);
+
+    ivec2 p00 = clamp(h0,              ivec2(0), cmax);
+    ivec2 p10 = clamp(h0 + ivec2(1, 0), ivec2(0), cmax);
+    ivec2 p01 = clamp(h0 + ivec2(0, 1), ivec2(0), cmax);
+    ivec2 p11 = clamp(h0 + ivec2(1, 1), ivec2(0), cmax);
+
+    vec4 s00 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS], p00, 0);
+    vec4 s10 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS], p10, 0);
+    vec4 s01 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS], p01, 0);
+    vec4 s11 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS], p11, 0);
+
+    float w00 = (s00.a >= 0.0) ? ((1.0 - f.x) * (1.0 - f.y)) : 0.0;
+    float w10 = (s10.a >= 0.0) ? (f.x * (1.0 - f.y)) : 0.0;
+    float w01 = (s01.a >= 0.0) ? ((1.0 - f.x) * f.y) : 0.0;
+    float w11 = (s11.a >= 0.0) ? (f.x * f.y) : 0.0;
+    float wsum = w00 + w10 + w01 + w11;
+    if (wsum <= 1.0e-5)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    return (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) / wsum;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.full_corners.xy;
+    if (pixel.x >= own.full_corners.z || pixel.y >= own.full_corners.w)
+        return;
+
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+    if ((words.y & LT2_INPUT_PRESENT) != 0u)
+        return;
+
+    SkyAtmoParams atmo = sky_atmo_load();
+    if ((atmo.enabled_flags & SKY_ATMO_FLAG_ON) == 0u)
+        return;
+
+    vec2 low = vec2(own.full_corners.xy);
+    vec2 sz = max(vec2(own.full_corners.zw) - low, vec2(1.0));
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / sz - 1.0;
+    vec3 view_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+
+    // 1. Hillaire (EGSR 2020) physical atmosphere + analytical transmittance
+    vec3 L_atmo = sky_atmo_sample_view(view_dir);
+    vec3 T_atmo = sky_atmo_sample_transmittance(SKY_ATMO_R_PLANET + SKY_ATMO_CAMERA_ALT, view_dir.z);
+    vec3 L = L_atmo;
+
+    // Energy-coordinated solar disk (blends seamlessly with post-DLSS lt2_pt_sun_flare.comp corona)
+    if ((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u &&
+        (atmo.enabled_flags & SKY_ATMO_FLAG_OVERCAST) == 0u &&
+        atmo.night_factor < 0.85 && atmo.sun_dir.z > -0.02)
+    {
+        float cos_sun = dot(view_dir, atmo.sun_dir);
+        float sr = clamp(atmo.sun_angular_radius, 0.008, 0.045);
+        float disk = smoothstep(cos(sr * 1.45), cos(sr * 0.65), cos_sun);
+        if (disk > 1.0e-5)
+        {
+            vec3 sun_col = sky_atmo_effective_sun_color(atmo);
+            float disk_gain = mix(2.2, 0.25, atmo.night_factor);
+            L += disk * T_atmo * sun_col * disk_gain;
+        }
+    }
+
+    // 2. Preserved celestial bodies & stars (Halo Ring, Threshold, Basis, Stars) BEHIND atmosphere
+    if ((own.flags.x & 1u) != 0u)
+    {
+        vec4 cel_raw = texelFetch(lt2_float[LT2_IMAGE_SKY_CELESTIAL], pixel, 0);
+        vec3 cel_alpha_lin, cel_add_lin;
+        float cel_cov;
+        sky_atmo_decode_layer(cel_raw, cel_alpha_lin, cel_add_lin, cel_cov);
+        if (cel_cov > 1.0e-4)
+        {
+            // Subtract residual daytime blue veil baked into 2001 celestial textures so the
+            // real Hillaire atmosphere provides the shadow-side sky blue naturally.
+            vec3 veil_sub = L_atmo * (0.35 * (1.0 - atmo.night_factor) * cel_cov);
+            vec3 cel_clean = max(cel_alpha_lin - veil_sub, vec3(0.0));
+            vec3 cel_t = mix(vec3(1.0), T_atmo, 0.72);
+            vec3 L_behind = L_atmo * mix(0.86, 0.18, atmo.night_factor) + cel_clean * cel_t;
+            L = mix(L, L_behind, cel_cov);
+        }
+        if (any(greaterThan(cel_add_lin, vec3(1.0e-6))))
+            L += cel_add_lin * mix(vec3(1.0), T_atmo, 0.80);
+    }
+
+    // 3. Volumetric clouds IN FRONT OF atmosphere, Threshold, Basis, stars & upper Halo Ring
+    if ((atmo.enabled_flags & SKY_ATMO_FLAG_CLOUDS) != 0u && (own.flags.x & 4u) != 0u)
+    {
+        vec4 cloud = sky_sample_clouds_upsampled(pixel);
+        L = L * clamp(cloud.a, 0.0, 1.0) + max(cloud.rgb, vec3(0.0));
+    }
+
+    // 4. Preserved foreground skybox scenery (Covenant cruisers, Pillar of Autumn, distant islands/cliffs)
+    if ((own.flags.x & 2u) != 0u)
+    {
+        vec4 scn_raw = texelFetch(lt2_float[LT2_IMAGE_SKY_SCENERY], pixel, 0);
+        vec3 scn_alpha_lin, scn_add_lin;
+        float scn_cov;
+        sky_atmo_decode_layer(scn_raw, scn_alpha_lin, scn_add_lin, scn_cov);
+        if (scn_cov > 1.0e-4)
+            L = L * (1.0 - scn_cov) + scn_alpha_lin;
+        if (any(greaterThan(scn_add_lin, vec3(1.0e-6))))
+            L += scn_add_lin;
+    }
+
+    // 5. Encode to Halo gamma-2.2 framebuffer (LT2_IMAGE_COMPOSE_OUT)
+    vec3 out_rgb = pow(max(L, vec3(0.0)), vec3(1.0 / 2.2));
+    if ((own.flags.x & 8u) == 0u)
+        out_rgb = sky_compose_dither(out_rgb, pixel);
+    imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(min(out_rgb, vec3(65504.0)), 1.0));
+}

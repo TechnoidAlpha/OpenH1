@@ -1,0 +1,144 @@
+// LT2_SKY_ATMO_VIEW.COMP
+//
+// Hillaire (EGSR 2020) Sky-View LUT (256x128 RGBA16F -> LT2_IMAGE_SKY_VIEW).
+// 32-step exponential integration of Rayleigh + Cornette-Shanks Mie + isotropic
+// multi-scattering from camera altitude, softly harmonized with Halo's active
+// 'sky ' tag mood (ambient_tint, horizon_fog_color, night_factor).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lt2_common.glsl"
+#include "lt2_sky_atmo_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(lt2_float_out[LT2_IMAGE_SKY_VIEW]);
+    if (p.x >= sz.x || p.y >= sz.y)
+        return;
+
+    SkyAtmoParams atmo = sky_atmo_load();
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    vec3 dir = sky_atmo_uv_to_view_dir(uv);
+
+    vec3 cam_pos = vec3(0.0, 0.0, SKY_ATMO_R_PLANET + SKY_ATMO_CAMERA_ALT);
+    // Clamp slightly below horizon so lower-hemisphere rays march cleanly to planet limb
+    vec3 march_dir = dir;
+    bool below_horizon = dir.z < -0.02;
+    if (below_horizon)
+        march_dir = normalize(vec3(dir.x, dir.y, -0.02));
+
+    float t_ground = sky_atmo_ray_sphere_nearest(cam_pos, march_dir, SKY_ATMO_R_PLANET);
+    float t_top = sky_atmo_ray_sphere_nearest(cam_pos, march_dir, SKY_ATMO_R_TOP);
+    float t_max = (t_ground > 0.0) ? min(t_ground, t_top) : t_top;
+    t_max = max(t_max, 0.01);
+
+    vec3 sun_dir = atmo.sun_dir;
+    bool has_sun = (atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u;
+    float cos_theta = dot(march_dir, sun_dir);
+    float phase_r = sky_atmo_phase_rayleigh(cos_theta);
+    float phase_m = sky_atmo_phase_mie(cos_theta, atmo.mie_g);
+
+    const int STEPS = 32;
+    vec3 L_sun = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    float prev_t = 0.0;
+
+    for (int i = 0; i < STEPS; i++)
+    {
+        // Quadratic step distribution concentrates precision near the dense lower atmosphere
+        float u1 = float(i + 1) / float(STEPS);
+        float next_t = t_max * (u1 * u1);
+        float mid_t = 0.5 * (prev_t + next_t);
+        float dt = next_t - prev_t;
+        prev_t = next_t;
+
+        vec3 sp = cam_pos + march_dir * mid_t;
+        float sr = length(sp);
+        vec3 up = sp / max(sr, 1.0e-5);
+        float mu_sun = dot(up, sun_dir);
+
+        vec3 rayleigh_s, ext;
+        float mie_s;
+        sky_atmo_medium(sr - SKY_ATMO_R_PLANET, atmo, rayleigh_s, mie_s, ext);
+
+        vec3 step_T = exp(-ext * dt);
+        vec3 s_int = (vec3(1.0) - step_T) / max(ext, vec3(1.0e-7));
+
+        vec3 in_scatter = vec3(0.0);
+        if (has_sun)
+        {
+            vec3 psi_ms = sky_atmo_sample_multiscatter(sr, mu_sun);
+            in_scatter += (rayleigh_s + vec3(mie_s)) * psi_ms;
+            if (!sky_atmo_hits_ground(sr, mu_sun))
+            {
+                vec3 T_sun = sky_atmo_sample_transmittance(sr, mu_sun);
+                in_scatter += (rayleigh_s * phase_r + vec3(mie_s * phase_m)) * T_sun;
+            }
+        }
+        L_sun += throughput * in_scatter * s_int;
+        throughput *= step_T;
+    }
+
+    vec3 sun_col = sky_atmo_effective_sun_color(atmo);
+    float exposure = sky_atmo_sun_exposure(atmo);
+    vec3 sky_L = L_sun * sun_col * exposure;
+
+    // Physical twilight / starlit night airglow + Rayleigh night-horizon gradient
+    // Anchored to Halo's outdoor_ambient_radiosity so night levels (a50, b40, c40, d20)
+    // keep their exact iconic indigo/cyan/twilight mood without going pitch black.
+    float airmass = 1.0 / (max(dir.z, 0.0) + 0.16);
+    float horizon_glow = clamp((airmass - 0.85) / 5.4, 0.0, 1.0);
+    vec3 amb = max(atmo.ambient_tint, vec3(0.0));
+    float amb_lum = sky_atmo_luma(amb);
+    vec3 amb_chroma = amb_lum > 1.0e-4 ? (amb / amb_lum) : vec3(0.45, 0.65, 1.0);
+
+    if (atmo.night_factor > 0.01 || !has_sun)
+    {
+        float nf = has_sun ? atmo.night_factor : max(atmo.night_factor, 0.45);
+        float night_base = clamp(atmo.ambient_power * 0.22, 0.012, 0.22);
+        vec3 zenith_night = amb_chroma * (night_base * 0.30);
+        vec3 horiz_night = mix(amb_chroma * night_base * 1.15, atmo.horizon_fog_color, 0.45);
+        vec3 L_night = mix(zenith_night, horiz_night, pow(horizon_glow, 0.85));
+        // Subtle moonlight Rayleigh/Mie halo if a moon directional light is present at night
+        if (has_sun && sun_dir.z > -0.05)
+        {
+            float moon_glow = pow(max(cos_theta, 0.0), 8.0) * 0.14 + pow(max(cos_theta, 0.0), 64.0) * 0.35;
+            L_night += sun_col * (night_base * moon_glow * smoothstep(-0.05, 0.15, sun_dir.z));
+        }
+        sky_L += L_night * nf;
+    }
+
+    // Subtle per-map palette harmony (18% chromatic nudge toward Halo's ambient tint in daytime,
+    // stronger on overcast swamp/snowy skies so every level retains its unmistakable Halo mood).
+    if (amb_lum > 1.0e-4)
+    {
+        float sky_lum = sky_atmo_luma(sky_L);
+        float harmony = (atmo.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u ? 0.48 : 0.18;
+        vec3 harmonized = mix(sky_L, amb_chroma * sky_lum, harmony);
+        sky_L = max(harmonized, vec3(0.0));
+    }
+
+    // Smooth horizon fog integration right at the horizon band (sin_el < 0.14)
+    float fog_lum = sky_atmo_luma(atmo.horizon_fog_color);
+    if (atmo.fog_density > 0.01 && fog_lum > 1.0e-4)
+    {
+        float h_band = 1.0 - smoothstep(-0.02, 0.14 + 0.12 * atmo.fog_density, dir.z);
+        float fog_w = h_band * clamp(atmo.fog_density * 0.65, 0.0, 0.72);
+        // Preserve sun-side warm Mie glow even through horizon haze
+        float sun_side = pow(max(cos_theta, 0.0), 4.0) * (1.0 - atmo.night_factor);
+        vec3 fog_target = mix(atmo.horizon_fog_color, sky_L, 0.30 * sun_side);
+        sky_L = mix(sky_L, fog_target, fog_w);
+    }
+
+    // Smooth ground/lower-hemisphere bounce so downward reflection rays never sample black void
+    if (dir.z < 0.0)
+    {
+        float down = clamp(-dir.z * 2.5, 0.0, 1.0);
+        vec3 ground_col = fog_lum > 1.0e-4 ? atmo.horizon_fog_color * 0.58 : sky_L * 0.42;
+        sky_L = mix(sky_L, ground_col, smoothstep(0.0, 1.0, down));
+    }
+
+    imageStore(lt2_float_out[LT2_IMAGE_SKY_VIEW], p, vec4(max(sky_L, vec3(0.0)), 1.0));
+}

@@ -27,13 +27,16 @@ its legacy CPU planet bake whenever sky_planets is enabled).
 #include "models/model_definitions.h"
 #include "rasterizer/rasterizer_geometry.h"
 #include "rasterizer/rasterizer_model_types.h"
+#include "scenario/scenario.h"
 #include "scenario/scenario_definitions.h"
 #include "scenario/sky_definitions.h"
 #include "shaders/shader_definitions.h"
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 
+#include "lt_light_colour.h"
 #include "sky_planets.h"
+#include "world_rt.h"
 
 #include <xtl.h>
 #include <math.h>
@@ -72,12 +75,19 @@ void xgpu_texture_decode_dxt(const struct xgpu_texture_description *description,
 
 enum
 {
-	SKY_PLANETS_MAX = 32,
+	SKY_PLANETS_MAX = 128,
+	SKY_ATMO_MAX_SKIES = 32,
 	SKY_PLANETS_PATH_MAX = 256,
 
 	_sky_planet_shader_model = 4,
 	_sky_planet_shader_generic = 5,
 	_sky_planet_shader_chicago = 6,
+
+	SKY_REGION_HINT_RING = 1,
+	SKY_REGION_HINT_CLOUD = 2,
+	SKY_REGION_HINT_DOME = 4,
+	SKY_REGION_HINT_STAR = 8,
+	SKY_REGION_HINT_SCENERY = 16,
 
 	SKY_PLANET_KIND_NONE = 0,
 	SKY_PLANET_KIND_GAS_GIANT = 1,
@@ -95,7 +105,8 @@ enum
 	/* Sentinel bit so world_rt material indices in material[0] can never trigger sky_planet.frag */
 	SKY_PLANET_FLAG_MAGIC = 16384,
 	/* Bits 15..21 (7 bits, 1..127): quantized disc_rv / disc_ru in [0.375, 2.34375]
-	   (0 = default 1.0, 41 = exact 1.0). Keeps kind_code < 2^22 so float32 + 0.5f is exact. */
+	   (0 = default 1.0, 41 = exact 1.0). Combined with SKY_PART_ROLE_MAGIC (bit 22)
+	   and SKY_PART_ROLE_* (bits 11..13), kind_code < 2^23 so float32 + 0.5f is exact. */
 	SKY_PLANET_ASPECT_SHIFT = 15,
 	SKY_PLANET_ASPECT_MASK = 127,
 };
@@ -109,12 +120,39 @@ struct sky_planet_sky_tag
 {
 	struct tag_reference model;             /* 0x00 */
 	struct tag_reference animation_graph;   /* 0x10 */
-	byte reserved20[0x34];                  /* 0x20 */
+	byte reserved20[0x28];                  /* 0x20 */
+	real_rgb_color outdoor_ambient_color;   /* 0x48 */
 	real outdoor_ambient_radiosity_power;   /* 0x54 */
+	struct sky_atmospheric_fog outdoor_fog; /* 0x58 */
+	byte reserved78[0x4C];                  /* 0x78 */
+	struct tag_block lights;                /* 0xC4 */
 };
 
+typedef char sky_planet_sky_ambient_assert[
+	offsetof(struct sky_planet_sky_tag, outdoor_ambient_color) == 0x48 ? 1 : -1];
 typedef char sky_planet_sky_power_assert[
 	offsetof(struct sky_planet_sky_tag, outdoor_ambient_radiosity_power) == 0x54 ? 1 : -1];
+typedef char sky_planet_sky_fog_assert[
+	offsetof(struct sky_planet_sky_tag, outdoor_fog) == 0x58 ? 1 : -1];
+typedef char sky_planet_sky_lights_assert[
+	offsetof(struct sky_planet_sky_tag, lights) == 0xC4 ? 1 : -1];
+
+struct sky_atmo_tag_light
+{
+	struct tag_reference lens_flare;
+	char lens_flare_marker_name[32];
+	byte unused30[0x4C - 0x30];
+	unsigned long flags;
+	real_rgb_color color;
+	real power;
+	real test_distance;
+	byte unused64[4];
+	real_euler_angles2d direction;
+	real diameter;
+};
+
+typedef char sky_atmo_tag_light_size_assert[
+	sizeof(struct sky_atmo_tag_light) == 0x74 ? 1 : -1];
 
 struct sky_planet_model_shader_ref
 {
@@ -243,8 +281,27 @@ struct sky_planet_entry
 	float params[8];
 };
 
+struct sky_atmo_summary
+{
+	int valid;
+	int dome_count;
+	int cloud_count;
+	int star_count;
+	int celestial_count;
+	int scenery_count;
+	int is_space_sky;
+	int is_night_hint;
+	int is_dusk_hint;
+	int is_overcast_hint;
+	int is_wispy_hint;
+};
+
 static struct sky_planet_entry sky_planet_entries[SKY_PLANETS_MAX];
 static int sky_planet_count = 0;
+static struct sky_atmo_summary sky_atmo_summaries[SKY_ATMO_MAX_SKIES];
+static unsigned int sky_atmo_map_gen = 0u;
+static short sky_atmo_last_sky_index = NONE;
+static unsigned int sky_atmo_active_gen = 0u;
 
 /* ---------- helpers */
 
@@ -420,16 +477,123 @@ static int sky_is_ring_excluded(char const *shader_path, char const *bitmap_path
 		sky_contains_any(bitmap_path, ring_exclude, (int)(sizeof(ring_exclude) / sizeof(ring_exclude[0])))) ? 1 : 0;
 }
 
-/* Collect shader indices referenced by sky model regions named "*ring*"
-   (e.g. Halo CE retail's "20.ring" region on a30, a50, b30, d20, d40). */
-static void sky_collect_ring_region_shaders(
+static int sky_contains_token(char const *text, char const *token)
+{
+	size_t len;
+	char const *p;
+
+	if (!text || !text[0] || !token || !token[0])
+		return 0;
+	len = strlen(token);
+	p = text;
+	while ((p = strstr(p, token)) != NULL)
+	{
+		int left_ok = (p == text || !sky_is_lower_alpha(p[-1]));
+		int right_ok = (!sky_is_lower_alpha(p[len]));
+
+		if (left_ok && right_ok)
+			return 1;
+		p += len;
+	}
+	return 0;
+}
+
+static int sky_is_scenery_name(char const *text)
+{
+	static char const *const scenery_words[] = {
+		"cruiser", "ship", "pillar", "autumn", "carrier", "corvette", "frigate",
+		"dropship", "pelican", "banshee", "spirit", "wreck", "hull", "tower",
+		"bridge", "building", "structure", "forerunner", "spire", "mountain",
+		"mtn", "cliff", "mesa", "butte", "rock", "peak", "ridge", "hill",
+		"terrain", "ground", "water", "ocean", "sea", "lake", "river", "wave",
+		"beach", "shore", "tree", "pine", "forest", "foliage", "city", "wall",
+		"pipe", "antenna", "crane", "ruin", "canyon_wall", "flare", "corona",
+		"lens", "glare", "lightning", "flash", "explosion", "smoke", "fire",
+		"debris", "asteroid", "lifepod", "beam", "control", "portal", "teleporter"
+	};
+	char const *base;
+
+	if (!text || !text[0])
+		return 0;
+	if (sky_contains_any(text, scenery_words, (int)(sizeof(scenery_words) / sizeof(scenery_words[0]))))
+		return 1;
+	if (sky_contains_token(text, "sun") || sky_contains_token(text, "cov") ||
+		sky_contains_token(text, "pod") || sky_contains_token(text, "island") ||
+		sky_contains_token(text, "islands"))
+	{
+		/* Allow "sky/island_sky/..." folder names when basename is a sky dome/cloud */
+		base = sky_path_basename(text);
+		if (sky_contains_token(base, "sun") || sky_contains_token(base, "cov") ||
+			sky_contains_token(base, "pod") || sky_contains_token(base, "island") ||
+			sky_contains_token(base, "islands"))
+			return 1;
+	}
+	return 0;
+}
+
+static int sky_is_star_name(char const *text)
+{
+	static char const *const star_words[] = {
+		"star", "space", "nebula", "galaxy", "aurora", "milky", "cosmos", "constellation"
+	};
+
+	return sky_contains_any(text, star_words, (int)(sizeof(star_words) / sizeof(star_words[0])));
+}
+
+static int sky_is_cloud_name(char const *text)
+{
+	static char const *const cloud_words[] = {
+		"cloud", "overcast", "storm", "wispy", "cumulus", "cirrus", "stratus",
+		"nimbus", "thunderhead"
+	};
+
+	return sky_contains_any(text, cloud_words, (int)(sizeof(cloud_words) / sizeof(cloud_words[0])));
+}
+
+static int sky_is_dome_name(char const *shader_path, char const *bitmap_path, unsigned char region_hints)
+{
+	static char const *const dome_words[] = {
+		"dome", "skydome", "skybox", "sky_box", "atmosphere", "atmo",
+		"backdrop", "background", "horizon", "gradient", "zenith",
+		"clear", "afternoon", "morning", "daytime", "dusk", "twilight",
+		"sunset", "sunrise", "dawn", "evening", "haze", "ambient",
+		"hemisphere", "sphere", "overcast", "fog", "mist"
+	};
+	static char const *const folder_biome_words[] = {
+		"sky_a", "sky_b", "sky_c", "sky_d", "canyon", "island",
+		"snow", "swamp", "desert", "night", "day", "blue", "bloodgulch",
+		"beavercreek", "sidewinder", "timberland", "icefields", "infinity"
+	};
+	int in_sky_folder;
+	char const *sbase;
+	char const *bbase;
+
+	if (region_hints & SKY_REGION_HINT_DOME)
+		return 1;
+	in_sky_folder = (strstr(shader_path, "sky/") != NULL || strstr(shader_path, "skies/") != NULL ||
+		strstr(bitmap_path, "sky/") != NULL || strstr(bitmap_path, "skies/") != NULL);
+	sbase = sky_path_basename(shader_path);
+	bbase = sky_path_basename(bitmap_path);
+	if (sky_contains_any(sbase, dome_words, (int)(sizeof(dome_words) / sizeof(dome_words[0]))) ||
+		sky_contains_any(bbase, dome_words, (int)(sizeof(dome_words) / sizeof(dome_words[0]))))
+		return 1;
+	if (in_sky_folder &&
+		(sky_contains_token(sbase, "sky") || sky_contains_token(bbase, "sky") ||
+		 sky_contains_any(sbase, folder_biome_words, (int)(sizeof(folder_biome_words) / sizeof(folder_biome_words[0]))) ||
+		 sky_contains_any(bbase, folder_biome_words, (int)(sizeof(folder_biome_words) / sizeof(folder_biome_words[0])))))
+		return 1;
+	return 0;
+}
+
+/* Collect per-shader region hints across all sky model regions (ring, cloud, dome, stars, scenery). */
+static void sky_collect_region_hints(
 	struct model const *model,
-	unsigned char out_flags[MAXIMUM_SHADERS_PER_MODEL])
+	unsigned char out_hints[MAXIMUM_SHADERS_PER_MODEL])
 {
 	long region_count;
 	long region_i;
 
-	memset(out_flags, 0, MAXIMUM_SHADERS_PER_MODEL);
+	memset(out_hints, 0, MAXIMUM_SHADERS_PER_MODEL);
 	if (!model || !model->regions.address || model->regions.count <= 0 ||
 		!model->geometries.address || model->geometries.count <= 0)
 		return;
@@ -443,13 +607,26 @@ static void sky_collect_ring_region_shaders(
 		struct model_region const *region = TAG_BLOCK_GET_ELEMENT(
 			&model->regions, region_i, struct model_region);
 		char region_name[TAG_STRING_LENGTH + 1];
+		unsigned char hint = 0;
 		long perm_count;
 		long perm_i;
 
 		if (!region || !region->permutations.address || region->permutations.count <= 0)
 			continue;
 		sky_fold_path(region->name, region_name, sizeof(region_name));
-		if (!sky_contains_ring_token(region_name))
+		if (sky_contains_ring_token(region_name))
+			hint |= SKY_REGION_HINT_RING;
+		if (sky_is_scenery_name(region_name))
+			hint |= SKY_REGION_HINT_SCENERY;
+		if (sky_is_star_name(region_name))
+			hint |= SKY_REGION_HINT_STAR;
+		if (sky_is_cloud_name(region_name))
+			hint |= SKY_REGION_HINT_CLOUD;
+		if (strstr(region_name, "dome") != NULL || strstr(region_name, "skybox") != NULL ||
+			strstr(region_name, "backdrop") != NULL || strstr(region_name, "atmosphere") != NULL ||
+			strstr(region_name, "horizon") != NULL)
+			hint |= SKY_REGION_HINT_DOME;
+		if (!hint)
 			continue;
 
 		perm_count = region->permutations.count;
@@ -489,11 +666,39 @@ static void sky_collect_ring_region_shaders(
 						&geom->parts, part_i, struct sky_planet_model_geometry_part);
 
 					if (part && part->shader_index >= 0 && part->shader_index < MAXIMUM_SHADERS_PER_MODEL)
-						out_flags[part->shader_index] = 1;
+						out_hints[part->shader_index] |= hint;
 				}
 			}
 		}
 	}
+}
+
+static int sky_classify_part_role(
+	int body_kind,
+	char const *shader_path,
+	char const *bitmap_path,
+	unsigned char region_hints,
+	int sky_is_pure_space)
+{
+	if (body_kind != SKY_PLANET_KIND_NONE)
+		return SKY_PART_ROLE_CELESTIAL;
+	if ((region_hints & SKY_REGION_HINT_SCENERY) ||
+		sky_is_scenery_name(shader_path) ||
+		sky_is_scenery_name(bitmap_path))
+		return SKY_PART_ROLE_SCENERY;
+	if (((region_hints & SKY_REGION_HINT_STAR) ||
+		 sky_is_star_name(shader_path) ||
+		 sky_is_star_name(bitmap_path)) &&
+		!sky_is_cloud_name(shader_path) &&
+		!sky_is_cloud_name(bitmap_path))
+		return SKY_PART_ROLE_STARS;
+	if ((region_hints & SKY_REGION_HINT_CLOUD) ||
+		sky_is_cloud_name(shader_path) ||
+		sky_is_cloud_name(bitmap_path))
+		return SKY_PART_ROLE_CLOUD;
+	if (!sky_is_pure_space && sky_is_dome_name(shader_path, bitmap_path, region_hints))
+		return SKY_PART_ROLE_DOME;
+	return SKY_PART_ROLE_SCENERY;
 }
 
 /* Classify shader + stage-0 bitmap path:
@@ -1467,20 +1672,23 @@ void sky_planets_tags_unloaded(void)
 {
 	sky_planet_count = 0;
 	memset(sky_planet_entries, 0, sizeof(sky_planet_entries));
+	memset(sky_atmo_summaries, 0, sizeof(sky_atmo_summaries));
+	sky_atmo_last_sky_index = NONE;
 }
 
 void sky_planets_tags_loaded(void)
 {
 	char const *sp_env = getenv("HALO_SKY_PLANETS");
+	int enhance_planets = !(sp_env && sp_env[0] == '0');
 	struct scenario const *scenario = NULL;
 	long tag_i;
 	long sky_i;
 	char summary[512];
 	size_t summary_len = 0;
+	int planet_enhanced_count = 0;
 
 	sky_planets_tags_unloaded();
-	if (sp_env && sp_env[0] == '0')
-		return;
+	sky_atmo_map_gen++;
 	if (!global_tag_instances || global_tag_count <= 0)
 		return;
 
@@ -1506,8 +1714,10 @@ void sky_planets_tags_loaded(void)
 		struct sky_planet_sky_tag const *sky_tag;
 		struct model const *model;
 		char sky_path[SKY_PLANETS_PATH_MAX];
-		unsigned char ring_region_shaders[MAXIMUM_SHADERS_PER_MODEL];
+		unsigned char region_hints[MAXIMUM_SHADERS_PER_MODEL];
 		int sky_is_space = 0;
+		int sky_is_pure_space = 0;
+		struct sky_atmo_summary *atmo_sum = (sky_i < SKY_ATMO_MAX_SKIES) ? &sky_atmo_summaries[sky_i] : NULL;
 		long shader_i;
 
 		if (!sky_ref || sky_ref->index == NONE)
@@ -1519,16 +1729,44 @@ void sky_planets_tags_loaded(void)
 		if (!model || model->shaders.count <= 0 || !model->shaders.address)
 			continue;
 
-		sky_collect_ring_region_shaders(model, ring_region_shaders);
+		sky_collect_region_hints(model, region_hints);
 
 		sky_fold_path(sky_tag_try_name(sky_ref->index), sky_path, sizeof(sky_path));
-		if (sky_tag->outdoor_ambient_radiosity_power <= 0.05f ||
-			strstr(sky_path, "space") != NULL ||
+		if (strstr(sky_path, "space") != NULL ||
+			strstr(sky_path, "galaxy") != NULL ||
+			strstr(sky_path, "orbit") != NULL ||
+			strstr(sky_path, "void") != NULL ||
+			strstr(sky_path, "boarding") != NULL)
+		{
+			sky_is_pure_space = (sky_tag->outdoor_ambient_radiosity_power <= 0.08f) ? 1 : 0;
+		}
+		if (sky_is_pure_space ||
+			sky_tag->outdoor_ambient_radiosity_power <= 0.05f ||
 			strstr(sky_path, "night") != NULL ||
 			strstr(sky_path, "dusk") != NULL ||
 			strstr(sky_path, "twilight") != NULL)
 		{
 			sky_is_space = 1;
+		}
+
+		if (atmo_sum)
+		{
+			atmo_sum->valid = 1;
+			atmo_sum->is_space_sky = sky_is_pure_space;
+			if (strstr(sky_path, "night") != NULL || strstr(sky_path, "midnight") != NULL ||
+				strstr(sky_path, "moon") != NULL)
+				atmo_sum->is_night_hint = 1;
+			if (strstr(sky_path, "dusk") != NULL || strstr(sky_path, "twilight") != NULL ||
+				strstr(sky_path, "sunset") != NULL || strstr(sky_path, "sunrise") != NULL ||
+				strstr(sky_path, "dawn") != NULL || strstr(sky_path, "evening") != NULL)
+				atmo_sum->is_dusk_hint = 1;
+			if (strstr(sky_path, "overcast") != NULL || strstr(sky_path, "storm") != NULL ||
+				strstr(sky_path, "swamp") != NULL || strstr(sky_path, "rain") != NULL ||
+				strstr(sky_path, "mist") != NULL)
+				atmo_sum->is_overcast_hint = 1;
+			if (strstr(sky_path, "wispy") != NULL || strstr(sky_path, "desert") != NULL ||
+				strstr(sky_path, "arid") != NULL)
+				atmo_sum->is_wispy_hint = 1;
 		}
 
 		for (shader_i = 0; shader_i < model->shaders.count && sky_planet_count < SKY_PLANETS_MAX; shader_i++)
@@ -1543,10 +1781,12 @@ void sky_planets_tags_loaded(void)
 			float stage0_v_scale = 1.0f;
 			int has_stage1_mask = 0;
 			int chicago_alpha_uses_s1 = 1;
+			unsigned char r_hints = (shader_i < MAXIMUM_SHADERS_PER_MODEL) ? region_hints[shader_i] : 0;
 			int body_kind;
+			int part_role;
 			int is_sphere = 0;
 			int is_space = sky_is_space;
-			int kind_code;
+			unsigned int kind_code;
 			float disc_cx, disc_cy, disc_ru, disc_rv;
 			float sun_dir[3];
 			float band_angle;
@@ -1559,7 +1799,7 @@ void sky_planets_tags_loaded(void)
 			if (!sref || sref->shader.index == NONE)
 				continue;
 			shader = (struct shader const *)sky_tag_try_get(SHADER_DEFINITION_TAG, sref->shader.index);
-			if (!shader || sky_shader_already_registered(shader))
+			if (!shader)
 				continue;
 
 			if (shader->base.type == _sky_planet_shader_model)
@@ -1615,26 +1855,54 @@ void sky_planets_tags_loaded(void)
 					}
 				}
 			}
-			else
-			{
-				continue;
-			}
-
-			if (stage0_bitmap == NONE)
-				continue;
 
 			sky_fold_path(sky_tag_try_name(sref->shader.index), shader_path, sizeof(shader_path));
-			sky_fold_path(sky_tag_try_name(stage0_bitmap), bitmap_path, sizeof(bitmap_path));
+			sky_fold_path(stage0_bitmap != NONE ? sky_tag_try_name(stage0_bitmap) : "", bitmap_path, sizeof(bitmap_path));
+
 			body_kind = sky_classify_body(shader_path, bitmap_path);
 			if (body_kind == SKY_PLANET_KIND_NONE &&
-				shader_i < MAXIMUM_SHADERS_PER_MODEL &&
-				ring_region_shaders[shader_i] &&
+				(r_hints & SKY_REGION_HINT_RING) != 0 &&
 				!sky_is_ring_excluded(shader_path, bitmap_path))
 			{
 				body_kind = SKY_PLANET_KIND_HALO_RING;
 			}
-			if (body_kind == SKY_PLANET_KIND_NONE)
+			part_role = sky_classify_part_role(body_kind, shader_path, bitmap_path, r_hints, sky_is_pure_space);
+
+			if (atmo_sum)
+			{
+				if (part_role == SKY_PART_ROLE_DOME)
+					atmo_sum->dome_count++;
+				else if (part_role == SKY_PART_ROLE_CLOUD)
+				{
+					atmo_sum->cloud_count++;
+					if (strstr(shader_path, "overcast") != NULL || strstr(shader_path, "storm") != NULL ||
+						strstr(bitmap_path, "overcast") != NULL || strstr(bitmap_path, "storm") != NULL)
+						atmo_sum->is_overcast_hint = 1;
+					if (strstr(shader_path, "wispy") != NULL || strstr(bitmap_path, "wispy") != NULL)
+						atmo_sum->is_wispy_hint = 1;
+				}
+				else if (part_role == SKY_PART_ROLE_STARS)
+					atmo_sum->star_count++;
+				else if (part_role == SKY_PART_ROLE_CELESTIAL)
+					atmo_sum->celestial_count++;
+				else
+					atmo_sum->scenery_count++;
+			}
+
+			if (sky_shader_already_registered(shader))
 				continue;
+
+			if (!enhance_planets || body_kind == SKY_PLANET_KIND_NONE || stage0_bitmap == NONE)
+			{
+				/* Register non-planet sky shader with its 3-bit part role alone
+				   (bit 14 SKY_PLANET_FLAG_MAGIC is 0 so sky_planet.frag is never invoked). */
+				entry = &sky_planet_entries[sky_planet_count++];
+				memset(entry, 0, sizeof(*entry));
+				entry->shader = shader;
+				entry->params[0] = (float)((unsigned int)SKY_PART_ROLE_MAGIC |
+					(((unsigned int)part_role & (unsigned int)SKY_PART_ROLE_MASK) << SKY_PART_ROLE_SHIFT));
+				continue;
+			}
 
 			if (!is_space && (strstr(shader_path, "space") != NULL || strstr(shader_path, "night") != NULL ||
 				strstr(shader_path, "dusk") != NULL || strstr(shader_path, "twilight") != NULL ||
@@ -1651,7 +1919,14 @@ void sky_planets_tags_loaded(void)
 				char const *ring_env = getenv("HALO_SKY_RING");
 
 				if (ring_env && ring_env[0] == '0')
+				{
+					entry = &sky_planet_entries[sky_planet_count++];
+					memset(entry, 0, sizeof(*entry));
+					entry->shader = shader;
+					entry->params[0] = (float)((unsigned int)SKY_PART_ROLE_MAGIC |
+						((unsigned int)SKY_PART_ROLE_CELESTIAL << SKY_PART_ROLE_SHIFT));
 					continue;
+				}
 				if (shader->base.type == _sky_planet_shader_chicago && !chicago_alpha_uses_s1)
 					has_stage1_mask = 0;
 
@@ -1666,11 +1941,12 @@ void sky_planets_tags_loaded(void)
 					&ring_mean_lum,
 					&ring_seed);
 
-				kind_code = SKY_PLANET_CODE_HALO_RING | SKY_PLANET_FLAG_MAGIC;
+				kind_code = (unsigned int)SKY_PLANET_CODE_HALO_RING | (unsigned int)SKY_PLANET_FLAG_MAGIC |
+					(unsigned int)SKY_PART_ROLE_MAGIC | ((unsigned int)SKY_PART_ROLE_CELESTIAL << SKY_PART_ROLE_SHIFT);
 				if (is_space)
-					kind_code |= SKY_PLANET_FLAG_SPACE;
+					kind_code |= (unsigned int)SKY_PLANET_FLAG_SPACE;
 				if (has_stage1_mask)
-					kind_code |= SKY_PLANET_FLAG_STAGE1_MASK;
+					kind_code |= (unsigned int)SKY_PLANET_FLAG_STAGE1_MASK;
 
 				entry = &sky_planet_entries[sky_planet_count++];
 				entry->shader = shader;
@@ -1682,11 +1958,12 @@ void sky_planets_tags_loaded(void)
 				entry->params[5] = ring_has_alpha_edge;
 				entry->params[6] = ring_mean_lum;
 				entry->params[7] = ring_seed;
+				planet_enhanced_count++;
 			}
 			else
 			{
 				float aspect_vu;
-				int aspect_q;
+				unsigned int aspect_q;
 
 				sky_analyze_bitmap(
 					stage0_bitmap,
@@ -1701,14 +1978,18 @@ void sky_planets_tags_loaded(void)
 					&band_angle);
 
 				if (body_kind == SKY_PLANET_KIND_GAS_GIANT)
-					kind_code = (is_sphere ? SKY_PLANET_CODE_GAS_SPHERE : SKY_PLANET_CODE_GAS_DISC) | SKY_PLANET_FLAG_MAGIC;
+					kind_code = (unsigned int)(is_sphere ? SKY_PLANET_CODE_GAS_SPHERE : SKY_PLANET_CODE_GAS_DISC) |
+						(unsigned int)SKY_PLANET_FLAG_MAGIC | (unsigned int)SKY_PART_ROLE_MAGIC |
+						((unsigned int)SKY_PART_ROLE_CELESTIAL << SKY_PART_ROLE_SHIFT);
 				else
-					kind_code = (is_sphere ? SKY_PLANET_CODE_MOON_SPHERE : SKY_PLANET_CODE_MOON_DISC) | SKY_PLANET_FLAG_MAGIC;
+					kind_code = (unsigned int)(is_sphere ? SKY_PLANET_CODE_MOON_SPHERE : SKY_PLANET_CODE_MOON_DISC) |
+						(unsigned int)SKY_PLANET_FLAG_MAGIC | (unsigned int)SKY_PART_ROLE_MAGIC |
+						((unsigned int)SKY_PART_ROLE_CELESTIAL << SKY_PART_ROLE_SHIFT);
 
 				if (is_space)
-					kind_code |= SKY_PLANET_FLAG_SPACE;
+					kind_code |= (unsigned int)SKY_PLANET_FLAG_SPACE;
 				if (has_stage1_mask)
-					kind_code |= SKY_PLANET_FLAG_STAGE1_MASK;
+					kind_code |= (unsigned int)SKY_PLANET_FLAG_STAGE1_MASK;
 
 				if (!is_sphere)
 				{
@@ -1726,11 +2007,11 @@ void sky_planets_tags_loaded(void)
 				}
 
 				aspect_vu = sky_clampf(disc_rv / (disc_ru > 0.05f ? disc_ru : 0.05f), 0.375f, 2.34375f);
-				aspect_q = (int)((aspect_vu - 0.375f) * 64.0f + 0.5f) + 1;
-				if (aspect_q < 1)
-					aspect_q = 1;
-				if (aspect_q > SKY_PLANET_ASPECT_MASK)
-					aspect_q = SKY_PLANET_ASPECT_MASK;
+				aspect_q = (unsigned int)((int)((aspect_vu - 0.375f) * 64.0f + 0.5f) + 1);
+				if (aspect_q < 1u)
+					aspect_q = 1u;
+				if (aspect_q > (unsigned int)SKY_PLANET_ASPECT_MASK)
+					aspect_q = (unsigned int)SKY_PLANET_ASPECT_MASK;
 				kind_code |= (aspect_q << SKY_PLANET_ASPECT_SHIFT);
 
 				entry = &sky_planet_entries[sky_planet_count++];
@@ -1743,6 +2024,7 @@ void sky_planets_tags_loaded(void)
 				entry->params[5] = sun_dir[1];
 				entry->params[6] = sun_dir[2];
 				entry->params[7] = band_angle;
+				planet_enhanced_count++;
 			}
 
 			if (summary_len < sizeof(summary) - 1)
@@ -1786,8 +2068,9 @@ void sky_planets_tags_loaded(void)
 		}
 	}
 
-	if (sky_planet_count > 0)
-		platform_log("sky_planets: enhanced %d sky bodies (%s)", sky_planet_count, summary);
+	if (planet_enhanced_count > 0)
+		platform_log("sky_planets: enhanced %d sky bodies, classified %d total sky shaders (%s)",
+			planet_enhanced_count, sky_planet_count, summary);
 }
 
 int sky_planets_shader_params(const void *shader, float out_params[8])
@@ -1805,4 +2088,225 @@ int sky_planets_shader_params(const void *shader, float out_params[8])
 		}
 	}
 	return 0;
+}
+
+int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
+{
+	char const *env = getenv("HALO_RT_PHYSICAL_SKY");
+	short sky_index;
+	struct sky_planet_sky_tag const *sky;
+	struct sky_atmo_summary const *sum;
+	struct sky_atmo_tag_light const *sun = NULL;
+	long light_i;
+	float amb_raw[3], amb_lin[3], amb_power, amb_lum;
+	float fog_lin[3], fog_density, fog_opaque;
+	float sun_raw[3], sun_lin[3], sun_dir[3], sun_power, sun_radius, sun_lum;
+	float night_factor;
+	int has_sun = 0;
+	int overcast = 0;
+	int clouds_on = 0;
+	unsigned int flags = 0u;
+
+	if (!out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	if (env && env[0] == '0')
+		return 0;
+
+	sky_index = lt_lights_sky_for_light();
+	if (sky_index == NONE || sky_index < 0 || sky_index >= SKY_ATMO_MAX_SKIES)
+		return 0;
+	sum = &sky_atmo_summaries[sky_index];
+	if (!sum->valid || sum->is_space_sky)
+		return 0;
+	if (sum->dome_count == 0 && sum->cloud_count == 0)
+		return 0;
+
+	sky = (struct sky_planet_sky_tag const *)scenario_get_sky(sky_index);
+	if (!sky)
+		return 0;
+
+	/* Select primary outdoor sun (narrowest exterior light with positive power). */
+	if (sky->lights.address && sky->lights.count > 0)
+	{
+		for (light_i = 0; light_i < sky->lights.count; light_i++)
+		{
+			struct sky_atmo_tag_light const *l =
+				((struct sky_atmo_tag_light const *)sky->lights.address) + light_i;
+
+			if (l->power <= 0.0f || !(l->flags & 1UL))
+				continue;
+			if (!sun)
+				sun = l;
+			else if ((l->diameter < 0.35f) != (sun->diameter < 0.35f))
+			{
+				if (l->diameter < 0.35f)
+					sun = l;
+			}
+			else if (l->diameter < sun->diameter)
+				sun = l;
+		}
+	}
+
+	amb_raw[0] = sky_clampf(sky->outdoor_ambient_color.red, 0.0f, 4.0f);
+	amb_raw[1] = sky_clampf(sky->outdoor_ambient_color.green, 0.0f, 4.0f);
+	amb_raw[2] = sky_clampf(sky->outdoor_ambient_color.blue, 0.0f, 4.0f);
+	lt_light_colour_tool(amb_raw, amb_lin);
+	amb_power = (sky->outdoor_ambient_radiosity_power > 0.0f && sky->outdoor_ambient_radiosity_power < 1.0e5f) ?
+		sky->outdoor_ambient_radiosity_power : 0.0f;
+	amb_lum = (0.2126f * amb_lin[0] + 0.7152f * amb_lin[1] + 0.0722f * amb_lin[2]) * amb_power;
+
+	/* Disable on indoor-only skies with zero outdoor lighting and no dome. */
+	if (amb_power <= 0.001f && !sun && sum->dome_count == 0)
+		return 0;
+
+	fog_lin[0] = powf(sky_clampf(sky->outdoor_fog.color.red, 0.0f, 1.0f), 2.2f);
+	fog_lin[1] = powf(sky_clampf(sky->outdoor_fog.color.green, 0.0f, 1.0f), 2.2f);
+	fog_lin[2] = powf(sky_clampf(sky->outdoor_fog.color.blue, 0.0f, 1.0f), 2.2f);
+	fog_density = sky_clampf(sky->outdoor_fog.maximum_density, 0.0f, 1.0f);
+	fog_opaque = sky->outdoor_fog.opaque_distance > 1.0f ? sky->outdoor_fog.opaque_distance : 1000.0f;
+
+	sun_dir[0] = 0.35f;
+	sun_dir[1] = 0.25f;
+	sun_dir[2] = 0.90f;
+	sun_lin[0] = 1.0f;
+	sun_lin[1] = 0.96f;
+	sun_lin[2] = 0.90f;
+	sun_power = 0.0f;
+	sun_radius = 0.012f;
+	sun_lum = 0.0f;
+	if (sun)
+	{
+		real_vector3d d;
+		float len;
+
+		vector3d_from_euler_angles2d(&d, &sun->direction);
+		len = sqrtf(d.i * d.i + d.j * d.j + d.k * d.k);
+		if (len > 1.0e-5f)
+		{
+			sun_dir[0] = d.i / len;
+			sun_dir[1] = d.j / len;
+			sun_dir[2] = d.k / len;
+		}
+		sun_raw[0] = sky_clampf(sun->color.red, 0.0f, 4.0f);
+		sun_raw[1] = sky_clampf(sun->color.green, 0.0f, 4.0f);
+		sun_raw[2] = sky_clampf(sun->color.blue, 0.0f, 4.0f);
+		lt_light_colour_tool(sun_raw, sun_lin);
+		sun_power = sun->power;
+		sun_radius = sky_clampf(0.5f * sun->diameter, 0.006f, 0.055f);
+		sun_lum = (0.2126f * sun_lin[0] + 0.7152f * sun_lin[1] + 0.0722f * sun_lin[2]) * sun_power;
+		has_sun = 1;
+	}
+
+	/* Derive night_factor [0 = bright day, 1 = starlit night] from sky tag lighting & mood. */
+	night_factor = 0.0f;
+	if (amb_lum < 0.08f)
+		night_factor = sky_clampf((0.08f - amb_lum) / 0.075f, 0.0f, 1.0f);
+	if (has_sun && sun_dir[2] < 0.25f)
+	{
+		float elev_t = sky_clampf((0.25f - sun_dir[2]) / 0.35f, 0.0f, 1.0f);
+
+		if (elev_t * 0.65f > night_factor)
+			night_factor = elev_t * 0.65f;
+	}
+	if (sum->is_dusk_hint && night_factor < 0.42f)
+		night_factor = 0.42f;
+	if (sum->star_count > 0 && amb_lum < 0.16f && night_factor < 0.55f)
+		night_factor = 0.55f;
+	if (sum->is_night_hint && night_factor < 0.80f)
+		night_factor = 0.80f;
+	if (!has_sun && amb_lum < 0.05f && night_factor < 0.85f)
+		night_factor = 0.85f;
+	/* Strong high daytime sun overrides mild ambient dimness unless tagged night. */
+	if (has_sun && sun_dir[2] > 0.30f && sun_lum > 1.0f && !sum->is_night_hint && !sum->is_dusk_hint)
+		night_factor *= 0.35f;
+	night_factor = sky_clampf(night_factor, 0.0f, 1.0f);
+
+	overcast = (sum->is_overcast_hint ||
+		(fog_density >= 0.72f && fog_opaque < 180.0f) ||
+		(!has_sun && sum->cloud_count > 0 && amb_lum > 0.04f)) ? 1 : 0;
+
+	clouds_on = (sum->cloud_count > 0 || (sum->dome_count > 0 && night_factor < 0.85f)) ? 1 : 0;
+
+	if (sky_index != sky_atmo_last_sky_index)
+	{
+		sky_atmo_last_sky_index = sky_index;
+		sky_atmo_active_gen++;
+	}
+
+	flags = WORLD_RT_SKY_ATMO_FLAG_ON;
+	if (clouds_on)
+		flags |= WORLD_RT_SKY_ATMO_FLAG_CLOUDS;
+	if (night_factor >= 0.35f)
+		flags |= WORLD_RT_SKY_ATMO_FLAG_NIGHT;
+	if (overcast)
+		flags |= WORLD_RT_SKY_ATMO_FLAG_OVERCAST;
+	if (has_sun)
+		flags |= WORLD_RT_SKY_ATMO_FLAG_HAS_SUN;
+
+	out->enabled_flags = flags;
+	out->sky_gen = (sky_atmo_map_gen << 16) ^ sky_atmo_active_gen;
+	out->time_sec = 0.0f; /* Host fills monotonic frame.seconds for smooth display-rate drift */
+	out->night_factor = night_factor;
+	out->sun_dir[0] = sun_dir[0];
+	out->sun_dir[1] = sun_dir[1];
+	out->sun_dir[2] = sun_dir[2];
+	out->sun_angular_radius = sun_radius;
+	out->sun_color[0] = sun_lin[0];
+	out->sun_color[1] = sun_lin[1];
+	out->sun_color[2] = sun_lin[2];
+	out->sun_power = sun_power;
+	out->ambient_tint[0] = amb_lin[0];
+	out->ambient_tint[1] = amb_lin[1];
+	out->ambient_tint[2] = amb_lin[2];
+	out->ambient_power = amb_power;
+	out->horizon_fog_color[0] = fog_lin[0];
+	out->horizon_fog_color[1] = fog_lin[1];
+	out->horizon_fog_color[2] = fog_lin[2];
+	out->fog_density = fog_density;
+
+	/* Physical Hillaire scattering scales tailored to mood & haze */
+	out->rayleigh_scale = overcast ? 0.85f : 1.0f;
+	out->mie_scale = overcast ? 2.40f : sky_clampf(1.0f + 1.6f * fog_density, 0.85f, 2.8f);
+	out->ozone_scale = (has_sun && sun_dir[2] < 0.28f) ? 1.35f : 1.0f;
+	out->mie_g = overcast ? 0.64f : sky_clampf(0.78f - 0.10f * fog_density, 0.65f, 0.82f);
+
+	/* Volumetric cloud deck parameters */
+	if (overcast)
+		out->cloud_coverage = 0.72f;
+	else if (night_factor > 0.65f)
+		out->cloud_coverage = sum->cloud_count > 0 ? 0.34f : 0.22f;
+	else if (sum->is_wispy_hint)
+		out->cloud_coverage = 0.30f;
+	else if (sum->cloud_count >= 2)
+		out->cloud_coverage = 0.48f;
+	else if (sum->cloud_count == 1)
+		out->cloud_coverage = 0.40f;
+	else
+		out->cloud_coverage = 0.24f;
+
+	out->cloud_density = overcast ? 0.055f : (night_factor > 0.55f ? 0.036f : 0.045f);
+	out->cloud_altitude = 1.8f;
+	out->cloud_thickness = overcast ? 2.8f : 2.3f;
+	/* Neutral luminous clouds with subtle sky-ambient harmony */
+	{
+		float amb_max = amb_lin[0] > amb_lin[1] ? amb_lin[0] : amb_lin[1];
+
+		if (amb_lin[2] > amb_max)
+			amb_max = amb_lin[2];
+		if (amb_max > 0.05f)
+		{
+			out->cloud_tint[0] = 0.78f + 0.22f * (amb_lin[0] / amb_max);
+			out->cloud_tint[1] = 0.78f + 0.22f * (amb_lin[1] / amb_max);
+			out->cloud_tint[2] = 0.78f + 0.22f * (amb_lin[2] / amb_max);
+		}
+		else
+		{
+			out->cloud_tint[0] = 0.92f;
+			out->cloud_tint[1] = 0.95f;
+			out->cloud_tint[2] = 1.00f;
+		}
+	}
+	out->wind_speed = overcast ? 0.045f : 0.024f;
+	return 1;
 }

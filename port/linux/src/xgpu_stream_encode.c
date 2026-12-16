@@ -1505,6 +1505,26 @@ void xgpu_backend_world_rt_vol_effects(const void *effects, unsigned int count)
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
+void xgpu_backend_world_rt_sky_atmo(const void *atmo);
+
+void xgpu_backend_world_rt_sky_atmo(const void *atmo)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	size = atmo ? (uint32_t)sizeof(struct xgpu_world_rt_sky_atmo) : 0u;
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = atmo ? 1u : 0u;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, atmo, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_SKY_ATMO;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
 void xgpu_backend_world_rt_cluster_pvs(const void *data, unsigned long size)
 {
 	struct xgpu_stream_world_ao_mesh *record_body;

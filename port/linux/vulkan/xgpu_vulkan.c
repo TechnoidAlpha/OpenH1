@@ -8806,13 +8806,41 @@ static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_descri
 	memset(&blend_attachments[0], 0, sizeof(blend_attachments[0]));
 	/* (display.hdr: a pixel shader that reads the pixel it draws over
 	blends with it itself) */
-	blend_attachments[0].blendEnable = description->blend && !description->color_read ? VK_TRUE : VK_FALSE;
-	blend_attachments[0].srcColorBlendFactor = blend_attachments[0].srcAlphaBlendFactor =
-		blend_factor(description->blend_source);
-	blend_attachments[0].dstColorBlendFactor = blend_attachments[0].dstAlphaBlendFactor =
-		blend_factor(description->blend_destination);
-	blend_attachments[0].colorBlendOp = blend_attachments[0].alphaBlendOp = blend_op(description->blend_operation);
-	blend_attachments[0].colorWriteMask = description->color_store ? 0 : description->color_mask & 15;
+	if (description->sky_layer_alpha && !description->color_read)
+	{
+		/* Track exact background transmittance T_bg (initial dst.a = 1.0) in alpha:
+		   opaque -> dst.a = 0; alpha-blend -> dst.a *= (1 - src.a); additive -> dst.a *= 1. */
+		blend_attachments[0].blendEnable = VK_TRUE;
+		if (description->blend)
+		{
+			blend_attachments[0].srcColorBlendFactor = blend_factor(description->blend_source);
+			blend_attachments[0].dstColorBlendFactor = blend_factor(description->blend_destination);
+			blend_attachments[0].colorBlendOp = blend_op(description->blend_operation);
+			blend_attachments[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+			blend_attachments[0].dstAlphaBlendFactor = blend_factor(description->blend_destination);
+			blend_attachments[0].alphaBlendOp = VK_BLEND_OP_ADD;
+		}
+		else
+		{
+			blend_attachments[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+			blend_attachments[0].dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+			blend_attachments[0].colorBlendOp = VK_BLEND_OP_ADD;
+			blend_attachments[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+			blend_attachments[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+			blend_attachments[0].alphaBlendOp = VK_BLEND_OP_ADD;
+		}
+		blend_attachments[0].colorWriteMask = description->color_store ? 0 : 15;
+	}
+	else
+	{
+		blend_attachments[0].blendEnable = description->blend && !description->color_read ? VK_TRUE : VK_FALSE;
+		blend_attachments[0].srcColorBlendFactor = blend_attachments[0].srcAlphaBlendFactor =
+			blend_factor(description->blend_source);
+		blend_attachments[0].dstColorBlendFactor = blend_attachments[0].dstAlphaBlendFactor =
+			blend_factor(description->blend_destination);
+		blend_attachments[0].colorBlendOp = blend_attachments[0].alphaBlendOp = blend_op(description->blend_operation);
+		blend_attachments[0].colorWriteMask = description->color_store ? 0 : description->color_mask & 15;
+	}
 	memset(&blend, 0, sizeof(blend));
 	blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 	blend.attachmentCount = color_formats[0] != VK_FORMAT_UNDEFINED ? 1 : 0;

@@ -1,0 +1,78 @@
+// LT2_SKY_CLOUDS.COMP
+//
+// Half-resolution deterministic volumetric cloud raymarch (-> LT2_IMAGE_SKY_CLOUDS, RGBA16F).
+//   - Zero-cost indoor skip: 8x8 workgroup checks LT2_IMAGE_FULL_INPUTS in shared memory;
+//     if zero pixels in the tile are sky (words.y & LT2_INPUT_PRESENT == 0), early-returns!
+//   - 28-step deterministic midpoint raymarch + 5-step exponential sun shadow march +
+//     Wrenninge 3-octave multi-scattering (ZERO post-AA spatial IGN cross-hatching!).
+//   - Writes vec4(0, 0, 0, -1.0) sentinel for opaque-only half-res texels so bilinear
+//     upsampling in lt2_sky_compose.comp never bleeds clouds across geometry silhouettes.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 full_corners; ivec4 cloud_size;
+#include "lt2_common.glsl"
+#include "lt2_sky_atmo_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+shared uint s_tile_has_sky;
+
+void main()
+{
+    if (gl_LocalInvocationIndex == 0u)
+        s_tile_has_sky = 0u;
+    barrier();
+
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    bool in_bounds = hp.x < own.cloud_size.x && hp.y < own.cloud_size.y;
+
+    bool pixel_has_sky = false;
+    if (in_bounds)
+    {
+        ivec2 fmin = own.full_corners.xy;
+        ivec2 fmax = own.full_corners.zw - ivec2(1);
+        ivec2 base = fmin + hp * 2;
+        // Check 2x2 footprint plus 1-pixel halo (3x3 / 4x4 coverage) so every bilinear tap
+        // sampled by a sky pixel near a geometry edge has valid cloud radiance.
+        for (int dy = -1; dy <= 2 && !pixel_has_sky; dy++)
+        {
+            for (int dx = -1; dx <= 2 && !pixel_has_sky; dx++)
+            {
+                ivec2 fp = clamp(base + ivec2(dx, dy), fmin, fmax);
+                uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, fp);
+                if ((words.y & LT2_INPUT_PRESENT) == 0u)
+                    pixel_has_sky = true;
+            }
+        }
+        if (pixel_has_sky)
+            atomicOr(s_tile_has_sky, 1u);
+    }
+
+    barrier();
+    if (s_tile_has_sky == 0u || !in_bounds)
+        return;
+
+    if (!pixel_has_sky)
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, vec4(0.0, 0.0, 0.0, -1.0));
+        return;
+    }
+
+    SkyAtmoParams atmo = sky_atmo_load();
+    if ((atmo.enabled_flags & (SKY_ATMO_FLAG_ON | SKY_ATMO_FLAG_CLOUDS)) !=
+        (SKY_ATMO_FLAG_ON | SKY_ATMO_FLAG_CLOUDS))
+    {
+        imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    // Exact center ray of the 2x2 full-resolution block
+    vec2 low = vec2(own.full_corners.xy);
+    vec2 sz = max(vec2(own.full_corners.zw) - low, vec2(1.0));
+    vec2 fcenter = low + (vec2(hp) + 0.5) * 2.0;
+    vec2 screen = (fcenter - low) * 2.0 / sz - 1.0;
+    vec3 view_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+
+    vec4 cloud = sky_atmo_eval_clouds(view_dir, atmo, 28, 5);
+    imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, cloud);
+}

@@ -1246,7 +1246,8 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 			mesh->kind == XGPU_WORLD_AO_MESH_GLOWS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_FACTS ||
 			mesh->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS || mesh->kind == XGPU_WORLD_AO_MESH_WATER_WAKES ||
 			mesh->kind == XGPU_WORLD_AO_MESH_WEATHER || mesh->kind == XGPU_WORLD_AO_MESH_BLASTS ||
-			mesh->kind == XGPU_WORLD_AO_MESH_CLUSTER_PVS || mesh->kind == XGPU_WORLD_AO_MESH_VOL_EFFECTS;
+			mesh->kind == XGPU_WORLD_AO_MESH_CLUSTER_PVS || mesh->kind == XGPU_WORLD_AO_MESH_VOL_EFFECTS ||
+			mesh->kind == XGPU_WORLD_AO_MESH_SKY_ATMO;
 
 		if (mesh->id >= XGPU_STREAM_WORLD_AO_MESHES || mesh->count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES ||
 			(!mesh->id && !whole_map && (mesh->count || mesh->kind != XGPU_WORLD_AO_MESH_TRIANGLES)) ||
@@ -1286,7 +1287,9 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_skinned_part) != mesh->size)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_VOL_EFFECTS && (mesh->count > XGPU_WORLD_RT_VOL_EFFECTS ||
 				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_vol_effect) != mesh->size)) ||
-			mesh->kind > XGPU_WORLD_AO_MESH_VOL_EFFECTS ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_SKY_ATMO && (mesh->count > 1u ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_sky_atmo) != mesh->size)) ||
+			mesh->kind > XGPU_WORLD_AO_MESH_SKY_ATMO ||
 			(mesh->size && !data_inside(decoder, start, size, mesh->data, mesh->size)))
 			return XGPU_STREAM_ERROR_BOUNDS;
 		CALL(world_ao_mesh, mesh);

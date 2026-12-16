@@ -16,6 +16,7 @@
 #include "lt2_common.glsl"
 #include "lt2_volume.glsl"
 #include "lt2_lights.glsl"
+#include "lt2_sky_atmo_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -339,6 +340,23 @@ void main()
     // z is the eye's plus it by z)
     vec3 ray = axis + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
+    // Directional horizon aerial perspective: when physical sky is active, gently infuse
+    // Hillaire Rayleigh/Mie horizon chromaticity along view ray v while preserving Halo's
+    // calibrated atmospheric fog luminance so distant cliffs dissolve seamlessly into the horizon.
+    if (sky_atmo_enabled() && textureSize(lt2_float[LT2_IMAGE_SKY_VIEW], 0).x >= 64)
+    {
+        SkyAtmoParams atmo = sky_atmo_load();
+        vec3 phys_h = sky_atmo_sample_view(normalize(vec3(v.x, v.y, max(v.z, 0.015))));
+        float atm_lum = dot(atmospheric, vec3(0.2126, 0.7152, 0.0722));
+        float phys_lum = dot(phys_h, vec3(0.2126, 0.7152, 0.0722));
+        if (atm_lum > 1.0e-4 && phys_lum > 1.0e-4)
+        {
+            vec3 phys_matched = phys_h * (atm_lum / phys_lum);
+            float sun_align = clamp(dot(v, atmo.sun_dir) * 0.5 + 0.5, 0.0, 1.0);
+            float blend_w = mix(0.32, 0.55, sun_align * sun_align) * (1.0 - 0.5 * atmo.night_factor);
+            atmospheric = mix(atmospheric, phys_matched, blend_w);
+        }
+    }
     bool fogged = fog_present(fog), screened = fog_screen_present(own.screen);
     float open_luminance = dot(open, vec3(0.2126, 0.7152, 0.0722));
     vec3 atmospheric_albedo = fog_lamp_albedo(atmospheric, open_luminance);

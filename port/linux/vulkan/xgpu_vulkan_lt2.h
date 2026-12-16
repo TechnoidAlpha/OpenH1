@@ -305,7 +305,15 @@ enum
 	LT2_IMAGE_BLUE_NOISE = LT2_IMAGE_OWN_VOLUME + 6,   /* 64x128 RGBA8 Ulichney Void-and-Cluster blue noise (slot 86) */
 	LT2_IMAGE_SKY_MIP = 88,      /* 1024x1024 RGBA16F octahedral sky radiance with hardware mip chain (11 levels) */
 	/* Dedicated non-colliding PT slots 89..103 live in pt/pt_slots.h (PT_IMG_*). */
-	LT2_IMAGES = 104
+	/* Track 2: Hillaire physical atmosphere & volumetric cloud skybox (104..110) */
+	LT2_IMAGE_SKY_TRANSMITTANCE = 104, /* 256x64 RGBA16F Hillaire transmittance LUT */
+	LT2_IMAGE_SKY_MULTISCATTER = 105,  /* 32x32 RGBA16F Hillaire multi-scattering LUT */
+	LT2_IMAGE_SKY_VIEW = 106,          /* 256x128 RGBA16F Hillaire sky-view LUT */
+	LT2_IMAGE_SKY_CLOUDS = 107,        /* half-res RGBA16F volumetric clouds (rgb radiance, a transmittance) */
+	LT2_IMAGE_SKY_CELESTIAL = 108,     /* full-res RGBA16F preserved Halo Ring / Threshold / Basis / Stars */
+	LT2_IMAGE_SKY_SCENERY = 109,       /* full-res RGBA16F preserved foreground cruisers / islands / mountains */
+	LT2_IMAGE_SKY_ENV_RAW = 110,       /* 1024x1024 RGBA16F raw captured celestials+scenery octahedral map */
+	LT2_IMAGES = 112
 };
 /* the buffer slots: 0 the frame lane's, then each lane's own */
 enum
@@ -324,7 +332,7 @@ enum
 	LT2_BUFFER_EXPOSURE = 20,    /* the frame lane's, kept: the eye's exposure (lt/lt2_final.comp) */
 	/* Dedicated non-colliding PT buffer slots 21..23 live in pt/pt_slots.h (PT_BUF_*). */
 	LT2_BUFFER_VOL_EFFECTS = 24, /* unified 3D emissive & volumetric effect primitives */
-	/* Slot 25 reserved. */
+	LT2_BUFFER_SKY_ATMO = 25,    /* 128-byte std430 struct xgpu_world_rt_sky_atmo */
 	LT2_BUFFERS = 26
 };
 /* a written slot in a dispatch's list: an image's slot, or a buffer's by

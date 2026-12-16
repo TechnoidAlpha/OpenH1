@@ -1290,6 +1290,23 @@ void halo_world_rt_vol_effects(struct world_rt_vol_effect const *effects, unsign
 		xgpu_backend_world_rt_vol_effects(effects, count);
 }
 
+_Static_assert(sizeof(struct world_rt_sky_atmo) == sizeof(struct xgpu_world_rt_sky_atmo) &&
+	offsetof(struct world_rt_sky_atmo, wind_speed) == offsetof(struct xgpu_world_rt_sky_atmo, wind_speed) &&
+	WORLD_RT_SKY_ATMO_FLAG_ON == XGPU_WORLD_RT_SKY_ATMO_FLAG_ON &&
+	WORLD_RT_SKY_ATMO_FLAG_CLOUDS == XGPU_WORLD_RT_SKY_ATMO_FLAG_CLOUDS &&
+	WORLD_RT_SKY_ATMO_FLAG_NIGHT == XGPU_WORLD_RT_SKY_ATMO_FLAG_NIGHT &&
+	WORLD_RT_SKY_ATMO_FLAG_OVERCAST == XGPU_WORLD_RT_SKY_ATMO_FLAG_OVERCAST &&
+	WORLD_RT_SKY_ATMO_FLAG_HAS_SUN == XGPU_WORLD_RT_SKY_ATMO_FLAG_HAS_SUN,
+	"the renderer's physical sky atmosphere");
+
+extern void xgpu_backend_world_rt_sky_atmo(const void *atmo);
+
+void halo_world_rt_sky_atmo(struct world_rt_sky_atmo const *atmo)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_sky_atmo(atmo);
+}
+
 void halo_world_rt_cluster_pvs(void const *data, unsigned long size);
 
 void halo_world_rt_cluster_pvs(void const *data, unsigned long size)

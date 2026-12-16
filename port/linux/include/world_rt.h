@@ -737,6 +737,39 @@ struct world_rt_vol_effect
 void halo_world_rt_vol_effects(struct world_rt_vol_effect const *effects, unsigned int count);
 unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, unsigned int maximum);
 void world_rt_source_vol_effects_reset(void);
+/* Hillaire (EGSR 2020) physical atmosphere & volumetric cloud skybox parameters
+(xgpu_stream.h's XGPU_WORLD_AO_MESH_SKY_ATMO, struct xgpu_world_rt_sky_atmo) */
+#define WORLD_RT_SKY_ATMO_FLAG_ON 1u
+#define WORLD_RT_SKY_ATMO_FLAG_CLOUDS 2u
+#define WORLD_RT_SKY_ATMO_FLAG_NIGHT 4u
+#define WORLD_RT_SKY_ATMO_FLAG_OVERCAST 8u
+#define WORLD_RT_SKY_ATMO_FLAG_HAS_SUN 16u
+struct world_rt_sky_atmo
+{
+	unsigned int enabled_flags;
+	unsigned int sky_gen;
+	float time_sec;
+	float night_factor;
+	float sun_dir[3];
+	float sun_angular_radius;
+	float sun_color[3];
+	float sun_power;
+	float ambient_tint[3];
+	float ambient_power;
+	float horizon_fog_color[3];
+	float fog_density;
+	float rayleigh_scale;
+	float mie_scale;
+	float ozone_scale;
+	float mie_g;
+	float cloud_coverage;
+	float cloud_density;
+	float cloud_altitude;
+	float cloud_thickness;
+	float cloud_tint[3];
+	float wind_speed;
+};
+void halo_world_rt_sky_atmo(struct world_rt_sky_atmo const *atmo);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

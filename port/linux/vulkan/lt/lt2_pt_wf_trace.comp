@@ -295,6 +295,8 @@ void main()
             // lt2_sky_tag(dir) for undrawn lower-hemisphere rays.
             if (first_glossy)
                 sky_col = wf_sample_captured_sky(dir, delta, cone.y, sky_col);
+            else
+                sky_col = wf_diffuse_sky(dir, sky_col);
             if (gi_capture)
             {
                 wf_gi_store_init(ray_pixel, dir, -1.0, h_through * sky_col, -dir);

@@ -503,6 +503,9 @@ this map, world_rt_material_of) */
 	unsigned int sent_weather_flags;
 	unsigned int sent_blast_count;
 	unsigned int sent_vol_effect_count;
+	int sent_sky_atmo;
+	unsigned int sent_sky_atmo_gen;
+	unsigned int sent_sky_atmo_flags;
 	/* persistent stable-slot TLAS remapping (tombstones preserve slot indices
 	across spawns and despawns so Vulkan can refit instead of rebuilding) */
 	struct world_ao_instance *stable_instances;
@@ -4885,6 +4888,31 @@ void world_rt_frame(unsigned long frame)
 			world_rt.sent_vol_effect_count = vol_count;
 		}
 	}
+	{
+		extern int sky_planets_build_atmo(struct world_rt_sky_atmo *out);
+		struct world_rt_sky_atmo sky_atmo;
+		int sky_atmo_ok = sky_planets_build_atmo(&sky_atmo);
+
+		if (sky_atmo_ok)
+		{
+			if (!world_rt.sent_sky_atmo ||
+				world_rt.sent_sky_atmo_gen != sky_atmo.sky_gen ||
+				world_rt.sent_sky_atmo_flags != sky_atmo.enabled_flags)
+			{
+				halo_world_rt_sky_atmo(&sky_atmo);
+				world_rt.sent_sky_atmo = 1;
+				world_rt.sent_sky_atmo_gen = sky_atmo.sky_gen;
+				world_rt.sent_sky_atmo_flags = sky_atmo.enabled_flags;
+			}
+		}
+		else if (world_rt.sent_sky_atmo)
+		{
+			halo_world_rt_sky_atmo(NULL);
+			world_rt.sent_sky_atmo = 0;
+			world_rt.sent_sky_atmo_gen = 0u;
+			world_rt.sent_sky_atmo_flags = 0u;
+		}
+	}
 #endif
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
@@ -5030,6 +5058,13 @@ void world_rt_map_unloaded(void)
 	{
 		halo_world_rt_vol_effects(NULL, 0);
 		world_rt.sent_vol_effect_count = 0;
+	}
+	if (world_rt.sent_sky_atmo)
+	{
+		halo_world_rt_sky_atmo(NULL);
+		world_rt.sent_sky_atmo = 0;
+		world_rt.sent_sky_atmo_gen = 0u;
+		world_rt.sent_sky_atmo_flags = 0u;
 	}
 #endif
 }

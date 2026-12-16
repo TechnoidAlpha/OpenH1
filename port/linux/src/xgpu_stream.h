@@ -2460,6 +2460,40 @@ struct xgpu_world_rt_vol_effect
 	float phase;
 	float param;
 };
+/* (_SKY_ATMO, id 0): Hillaire (EGSR 2020) physical atmosphere & volumetric cloud
+parameters extracted from Halo's active 'sky ' tag (struct xgpu_world_rt_sky_atmo,
+128 bytes = 8 * vec4, std430; count 0 or 1) */
+#define XGPU_WORLD_AO_MESH_SKY_ATMO 19u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_ON 1u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_CLOUDS 2u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_NIGHT 4u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_OVERCAST 8u
+#define XGPU_WORLD_RT_SKY_ATMO_FLAG_HAS_SUN 16u
+struct xgpu_world_rt_sky_atmo
+{
+	uint32_t enabled_flags;
+	uint32_t sky_gen;
+	float time_sec;
+	float night_factor;
+	float sun_dir[3];
+	float sun_angular_radius;
+	float sun_color[3];
+	float sun_power;
+	float ambient_tint[3];
+	float ambient_power;
+	float horizon_fog_color[3];
+	float fog_density;
+	float rayleigh_scale;
+	float mie_scale;
+	float ozone_scale;
+	float mie_g;
+	float cloud_coverage;
+	float cloud_density;
+	float cloud_altitude;
+	float cloud_thickness;
+	float cloud_tint[3];
+	float wind_speed;
+};
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
 animation graph, in no device group, not named by the scripts
@@ -2907,6 +2941,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_photo_mode, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_blast, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_vol_effect, 80);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_sky_atmo, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance_move, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);

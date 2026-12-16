@@ -66,6 +66,7 @@ its swapchain.
 #include "xgpu_vulkan_lt2_visibility.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt_sky_atmo.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_primary.h"
 #include "xgpu_vulkan_dev.h"
@@ -899,9 +900,23 @@ looks a direction up by them) */
 the light alone, where the view sees none; captured, never drawn to the
 screen: draw_input) */
 #define SKY_LIGHT_CATEGORY 30u
+/* Track 2 sky part role bits in draw_material[0] (matching sky_planets.h) */
+#define SKY_PART_ROLE_SCENERY   0u
+#define SKY_PART_ROLE_CELESTIAL 1u
+#define SKY_PART_ROLE_STARS     2u
+#define SKY_PART_ROLE_DOME      3u
+#define SKY_PART_ROLE_CLOUD     4u
+#define SKY_PART_ROLE_SHIFT     11u
+#define SKY_PART_ROLE_MAGIC     (1u << 22u)
 static struct
 {
 	struct xgpu_vulkan_image *atlas, *depth;
+	/* Track 2 preserved sky layers (RGBA16F, cleared to (0,0,0,1) transmittance T_bg=1):
+	   celestial = Halo Ring / Threshold / Basis / Stars (behind atmosphere & clouds),
+	   scenery   = Covenant cruisers / Pillar of Autumn / distant islands/mountains (in front) */
+	struct xgpu_vulkan_image *celestial, *scenery, *layer_target;
+	unsigned long layer_cleared_frame;
+	int layer_has_celestial, layer_has_scenery, layer_preparing;
 	int capturing, said, deferred, early_z;
 	uint32_t category;
 	unsigned long frame, cleared_frame;
@@ -2011,6 +2026,22 @@ static void targets_bind(void)
 			stream.bound_views = 1;
 		}
 		xgpu_vulkan_set_target_views(sky.atlas, sky.depth, 0, 1);
+		return;
+	}
+	/* (Track 2 preserved celestial & foreground scenery layers during deferred Early-Z sky) */
+	if (sky.deferred && sky.layer_target && !stream.preparing)
+	{
+		if (stream.bound_mode != 6 || stream.bound_color != sky.layer_target ||
+			stream.bound_depth != depth_image || stream.bound_base != 0 || stream.bound_views != 1)
+		{
+			coalesced_draw_flush();
+			stream.bound_mode = 6;
+			stream.bound_color = sky.layer_target;
+			stream.bound_depth = depth_image;
+			stream.bound_base = 0;
+			stream.bound_views = 1;
+		}
+		xgpu_vulkan_set_target_views(sky.layer_target, depth_image, 0, 1);
 		return;
 	}
 
@@ -3617,7 +3648,7 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 		(((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x4000u) != 0u)
 	{
 		struct xgpu_vulkan_image *color_img = target_image(stream.color);
-		int linear_out = color_img &&
+		int linear_out = !sky.layer_target && color_img &&
 			xgpu_vulkan_image_description(color_img)->format == XGPU_VULKAN_FORMAT_RGBA16F;
 		unsigned alpha_fn = stream.definition &&
 			stream.definition->pixel_program.alpha_test >= D3DCMP_NEVER &&
@@ -4420,6 +4451,9 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	{
 		sky.early_z = 1;
 		(void)draw_pipeline(input, apart);
+		sky.layer_preparing = 1;
+		(void)draw_pipeline(input, apart);
+		sky.layer_preparing = 0;
 		sky.early_z = 0;
 	}
 	/* (F8 #8: 4K procedural atmospheric sky planets, moons & Halo ring on both screen & sky_capture;
@@ -4672,6 +4706,15 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	{
 		pipeline.view_mask = 0;
 		pipeline.samples = 1;
+		if (xgpu_vulkan_lt_sky_atmo_active())
+			pipeline.sky_layer_alpha = 1;
+	}
+	if ((sky.deferred && sky.layer_target && !sky.capturing) || sky.layer_preparing)
+	{
+		pipeline.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+		pipeline.view_mask = 0;
+		pipeline.samples = 1;
+		pipeline.sky_layer_alpha = 1;
 	}
 	/* (display.hdr: the target's half floats read where it is drawn) */
 	pipeline.color_read = pipeline.color_format == XGPU_VULKAN_FORMAT_RGBA16F && stream.capabilities.color_read &&
@@ -5913,11 +5956,97 @@ static void sky_deferred_begin(void)
 	targets_bind();
 }
 
+static uint32_t sky_part_role_now(void)
+{
+	uint32_t code;
+
+	if (stream.uniforms.material[0] < 16384.0f)
+		return SKY_PART_ROLE_SCENERY;
+	code = (uint32_t)(stream.uniforms.material[0] + 0.5f);
+	if ((code & SKY_PART_ROLE_MAGIC) != 0u)
+		return (code >> SKY_PART_ROLE_SHIFT) & 7u;
+	if ((code & 0x4000u) != 0u)
+		return SKY_PART_ROLE_CELESTIAL;
+	return SKY_PART_ROLE_SCENERY;
+}
+
+static int sky_atmo_layering_on(void)
+{
+	struct stream_target *color = target_get(stream.color);
+
+	return prepass.active && !stream.preparing && xgpu_vulkan_lt2_on() &&
+		xgpu_vulkan_lt_sky_atmo_active() && !xgpu_vulkan_lt2_bake_holding() &&
+		xgpu_vulkan_lt2_bake_lattice() && color && color->image &&
+		xgpu_vulkan_image_storage(color->image) && stream.samples <= 1 && stream.views <= 1;
+}
+
+static int sky_ensure_layers(void)
+{
+	struct stream_target *color = target_get(stream.color);
+	const struct xgpu_vulkan_image_description *cdesc;
+	uint32_t w, h;
+
+	if (!color || !color->image)
+		return 0;
+	cdesc = xgpu_vulkan_image_description(color->image);
+	w = cdesc->width;
+	h = cdesc->height;
+	if (!sky.celestial || xgpu_vulkan_image_description(sky.celestial)->width != w ||
+		xgpu_vulkan_image_description(sky.celestial)->height != h ||
+		!sky.scenery || xgpu_vulkan_image_description(sky.scenery)->width != w ||
+		xgpu_vulkan_image_description(sky.scenery)->height != h)
+	{
+		struct xgpu_vulkan_image_description idesc;
+
+		xgpu_vulkan_lt_sky_atmo_set_layers(NULL, NULL, 0, 0);
+		xgpu_vulkan_image_destroy(sky.celestial);
+		xgpu_vulkan_image_destroy(sky.scenery);
+		memset(&idesc, 0, sizeof(idesc));
+		idesc.type = XGPU_VULKAN_IMAGE_2D;
+		idesc.format = XGPU_VULKAN_FORMAT_RGBA16F;
+		idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET | XGPU_VULKAN_USAGE_INPUT;
+		idesc.width = w;
+		idesc.height = h;
+		idesc.depth_or_layers = 1;
+		idesc.levels = 1;
+		sky.celestial = xgpu_vulkan_image_create(&idesc);
+		sky.scenery = xgpu_vulkan_image_create(&idesc);
+		sky.layer_cleared_frame = 0;
+	}
+	if (!sky.celestial || !sky.scenery)
+		return 0;
+	if (sky.layer_cleared_frame != sky.frame + 1)
+	{
+		static const float clear_trans[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		int32_t whole[1][4] = { { 0, 0, (int32_t)w, (int32_t)h } };
+
+		coalesced_draw_flush();
+		stream.bound_mode = -1;
+		xgpu_vulkan_set_target_views(sky.celestial, NULL, 0, 1);
+		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+			XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, clear_trans, 1.0f, 0);
+		xgpu_vulkan_set_target_views(sky.scenery, NULL, 0, 1);
+		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+			XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, clear_trans, 1.0f, 0);
+		sky.layer_cleared_frame = sky.frame + 1;
+		sky.layer_has_celestial = 0;
+		sky.layer_has_scenery = 0;
+	}
+	return 1;
+}
+
 static void sky_deferred_end(void)
 {
 	if (!sky.deferred)
 		return;
 	coalesced_draw_flush();
+	if (sky.layer_target)
+	{
+		xgpu_vulkan_lt_sky_atmo_set_layers(sky.celestial, sky.scenery,
+			sky.layer_has_celestial, sky.layer_has_scenery);
+		sky.layer_target = NULL;
+		stream.bound_mode = -1;
+	}
 	sky.early_z = 0;
 	sky.deferred = 0;
 	if (prepass.active)
@@ -5937,6 +6066,13 @@ static void draw_input(const struct draw_input *input)
 	else; with the pass off, nothing) */
 	if (sky.category == SKY_LIGHT_CATEGORY)
 	{
+		if (xgpu_vulkan_lt_sky_atmo_active() && !stream.preparing)
+		{
+			uint32_t role = sky_part_role_now();
+
+			if (role == SKY_PART_ROLE_DOME || role == SKY_PART_ROLE_CLOUD)
+				return;
+		}
 		glass_batch_flush();
 		decal_run_end();
 		sky_capture(input);
@@ -5947,6 +6083,31 @@ static void draw_input(const struct draw_input *input)
 	with Hardware Early-Z (depth == 1.0) via sky_deferred_begin/end. */
 	if (sky.category == SKY_CATEGORY && prepass.active)
 	{
+		if (sky_atmo_layering_on())
+		{
+			uint32_t role = sky_part_role_now();
+
+			sky.window_drawn = 1;
+			sky.window_color = stream.color;
+			if (role == SKY_PART_ROLE_DOME || role == SKY_PART_ROLE_CLOUD)
+				return;
+			if (sky_ensure_layers())
+			{
+				sky.layer_target = (role == SKY_PART_ROLE_CELESTIAL || role == SKY_PART_ROLE_STARS) ?
+					sky.celestial : sky.scenery;
+				if (!sky.deferred)
+					sky_deferred_begin();
+				else
+					targets_bind();
+				(void)draw_pipeline(input, 0);
+				if (sky.layer_target == sky.celestial)
+					sky.layer_has_celestial = 1;
+				else
+					sky.layer_has_scenery = 1;
+				sky_capture(input);
+				return;
+			}
+		}
 		if (!sky.deferred)
 			sky_deferred_begin();
 		sky.window_drawn = 1;
@@ -7953,7 +8114,7 @@ static void sky_capture(const struct draw_input *input)
 			pt_sky_gen = gen;
 			pt_sky_frame = sky.frame;
 		}
-		else if (sky.frame != pt_sky_frame && (sky.frame & 127u) != 0u)
+		else if (sky.frame != pt_sky_frame && (sky.frame & 15u) != 0u)
 			return;
 	}
 	if (stream.samples > 1 || stream.views > 1 || color->multisampled || depth->multisampled)
@@ -8003,11 +8164,13 @@ static void sky_capture(const struct draw_input *input)
 		targets_bind();
 		if (sky.cleared_frame != sky.frame + 1)
 		{
-			static const float black[4];
+			static const float black[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			static const float trans[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 			int32_t whole[1][4] = { { 0, 0, 3 * SKY_FACE, 2 * SKY_FACE } };
 
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
-				XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL, black, 1.0f, 0);
+				XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL,
+				xgpu_vulkan_lt_sky_atmo_active() ? trans : black, 1.0f, 0);
 			sky.cleared_frame = sky.frame + 1;
 		}
 	}
@@ -9593,6 +9756,8 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 		xgpu_vulkan_lt2_vol_effects_set(record->size ? host_pointer(record->data) : NULL, record->count);
 	else if (record->kind == XGPU_WORLD_AO_MESH_CLUSTER_PVS)
 		pt_cluster_pvs_receive(record->size ? host_pointer(record->data) : NULL, record->size);
+	else if (record->kind == XGPU_WORLD_AO_MESH_SKY_ATMO)
+		xgpu_vulkan_lt_sky_atmo_set(record->size ? host_pointer(record->data) : NULL);
 	else
 	{
 		if (record->id == 0 && record->count == 0)
@@ -9602,6 +9767,7 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 			xgpu_vulkan_lt2_weather_set(NULL);
 			xgpu_vulkan_lt2_blasts_set(NULL, 0);
 			xgpu_vulkan_lt2_vol_effects_set(NULL, 0);
+			xgpu_vulkan_lt_sky_atmo_set(NULL);
 			if (record->kind == XGPU_WORLD_AO_MESH_TRIANGLES)
 				pt_cluster_pvs_reset();
 		}
@@ -12628,6 +12794,10 @@ static void stream_frame_end(void *context)
 	sky, its frame's) */
 	material.away = 0;
 	sky.window_drawn = 0;
+	sky.layer_has_celestial = 0;
+	sky.layer_has_scenery = 0;
+	sky.layer_target = NULL;
+	xgpu_vulkan_lt_sky_atmo_set_layers(NULL, NULL, 0, 0);
 	stream.back_buffer = 0;
 	xgpu_vulkan_textures_frame_end();
 	/* (the GPU's time so far, for the guest: a report's) */

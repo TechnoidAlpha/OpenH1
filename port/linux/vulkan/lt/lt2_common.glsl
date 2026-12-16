@@ -138,7 +138,14 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_IMAGE_COMPOSE_OUT (LT2_IMAGE_OWN_VOLUME + 5)
 #define LT2_IMAGE_BLUE_NOISE (LT2_IMAGE_OWN_VOLUME + 6)
 #define LT2_IMAGE_SKY_MIP 88
-#define LT2_IMAGES 104
+#define LT2_IMAGE_SKY_TRANSMITTANCE 104
+#define LT2_IMAGE_SKY_MULTISCATTER 105
+#define LT2_IMAGE_SKY_VIEW 106
+#define LT2_IMAGE_SKY_CLOUDS 107
+#define LT2_IMAGE_SKY_CELESTIAL 108
+#define LT2_IMAGE_SKY_SCENERY 109
+#define LT2_IMAGE_SKY_ENV_RAW 110
+#define LT2_IMAGES 112
 #define LT2_BUFFER_FRAME 0
 #define LT2_BUFFER_OWN_VIS 1
 #define LT2_BUFFER_OWN_STILL 3
@@ -149,6 +156,7 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_BUFFER_OWN_EFFECTS 16
 #define LT2_BUFFER_EXPOSURE 20
 #define LT2_BUFFER_VOL_EFFECTS 24
+#define LT2_BUFFER_SKY_ATMO 25
 #define LT2_BUFFERS 26
 
 // (xgpu_vulkan_lt2.h's LT2_VIEW_*, LT2_VIS_*, LT2_LANE_*)

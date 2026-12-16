@@ -17,6 +17,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include "xgpu_vulkan_pt_resolve.h"
 #include "xgpu_vulkan_pt_mean.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt_sky_atmo.h"
 #include "host.h"
 #include "host_render_stream.h"
 
@@ -1651,6 +1652,7 @@ void xgpu_vulkan_lt2_kernels_stop(void)
 	xgpu_vulkan_pt_mean_photo_free();
 	xgpu_vulkan_lt2_blasts_shutdown();
 	xgpu_vulkan_lt2_vol_effects_shutdown();
+	xgpu_vulkan_lt_sky_atmo_shutdown();
 	xgpu_vulkan_acoustic_shutdown();
 	xgpu_vulkan_lt2_primary_shutdown();
 	xgpu_vulkan_lt2_materials_shutdown();
@@ -3514,6 +3516,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	xgpu_vulkan_lt2_lights_prepare();
 	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_effects_prepare();
+	xgpu_vulkan_lt_sky_atmo_prepare();
 	xgpu_vulkan_lt2_vis_prepare();
 	xgpu_vulkan_lt2_bake_prepare();
 	if (!sources_only)
@@ -6035,6 +6038,13 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		/* Refresh visibility.kept now that LT2_IMAGE_LIGHTS is bound, so post-DLSS
 		 * procedural PT sun flare visibility queries read the live sun records. */
 		xgpu_vulkan_lt2_visibility_keep(&frame);
+		/* Track 2 Phase 1: upload LT2_BUFFER_SKY_ATMO, update Hillaire LUTs when dirty,
+		 * and refresh unified LT2_IMAGE_SKY_MIP + LT2_IMAGE_SKY before PT / reflections / volume. */
+		xgpu_vulkan_lt_sky_atmo_prepare_luts(&frame);
+		/* Track 2 Phase 2: raymarch volumetric clouds (indoor-skipped) and composite
+		 * layered physical sky into LT2_IMAGE_COMPOSE_OUT before PT/LT2 compose & sky beams. */
+		if (xgpu_vulkan_lt2_bake_lattice())
+			xgpu_vulkan_lt_sky_atmo_compose(&frame, pt.compose_into, pt.compose_clear, pass->corners, pt_rr);
 		xgpu_vulkan_lt2_still_draw(&frame, !path_traced || pt.replay_views);
 		if (path_traced)
 		{

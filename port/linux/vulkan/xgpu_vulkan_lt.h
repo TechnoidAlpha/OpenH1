@@ -50,6 +50,12 @@ none (no map, or one not whole: a draw of it not drawn) */
 struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_image(void);
 /* 1024x1024 RGBA16F octahedral sky radiance map with hardware mip chain (LT2_IMAGE_SKY_MIP), NULL none */
 struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_mip_image(void);
+/* Track 2 physical sky env integration: raw captured celestials+scenery octahedral map,
+capture counter, image allocation, and table/SH rebuild from physical sky level 0 */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_env_raw_image(void);
+uint64_t xgpu_vulkan_lt_sky_capture_generation(void);
+int xgpu_vulkan_lt_sky_ensure_images(void);
+void xgpu_vulkan_lt_sky_rebuild_tables(int light);
 /* the lighting's pipelines (lt2's, the sky map's, the scene's own kernels')
 asked for as the map's are made, so that the compilers make them while it
 loads, not at its first lit frame; nothing with the lighting off */

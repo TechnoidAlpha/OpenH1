@@ -578,6 +578,30 @@ vec3 wf_sample_captured_sky(vec3 dir, bool delta, float cone_y, vec3 tag_sky)
     }
     return tag_sky;
 }
+
+// Unified diffuse PT GI sky radiance: when Hillaire physical sky is active, modulates Halo's
+// exposure-calibrated lt2_sky_tag(dir) by the directional chromaticity & zenith-to-horizon
+// gradient of LT2_IMAGE_SKY_MIP (low mip), giving diffuse GI bounce authentic physical sky
+// color & cloud bounce with zero exposure drift on bright or night levels.
+vec3 wf_diffuse_sky(vec3 dir, vec3 tag_sky)
+{
+    if ((lt2_buffers[LT2_BUFFER_SKY_ATMO].words[0] & 1u) == 0u ||
+        textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x < 256)
+        return tag_sky;
+    float tag_l = wf_luminance(tag_sky);
+    if (tag_l <= 1.0e-5)
+        return tag_sky;
+    vec3 env_dir = max(textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+        sky_square(normalize(dir)), 5.0).rgb, vec3(0.0));
+    // Equal-area octahedral center (0.5, 0.5) at mip 7 averages the upper sky hemisphere
+    vec3 env_mean = max(textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+        vec2(0.5, 0.5), 7.0).rgb, vec3(0.0));
+    float mean_l = wf_luminance(env_mean);
+    if (mean_l <= 1.0e-4)
+        return tag_sky;
+    vec3 dir_ratio = clamp(env_dir / mean_l, vec3(0.30), vec3(2.60));
+    return mix(tag_sky, dir_ratio * tag_l, 0.72);
+}
 #endif
 
 // ---------- vertex & BRDF (matching lt2_pt.comp)
@@ -4609,6 +4633,8 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
 #ifdef LT_SKY_GLSL
                         if (need_glossy_b2_ray && want_sky)
                             miss_sky = wf_sample_captured_sky(b_ray, term_delta, b_cone.y, miss_sky);
+                        else if (want_sky)
+                            miss_sky = wf_diffuse_sky(b_ray, miss_sky);
 #endif
                         vec3 through = nearest_glass <= LT2_BAKE_REACH ?
                             wf_transmission(origin, b_ray, LT2_BAKE_REACH, b_cone) : vec3(1.0);

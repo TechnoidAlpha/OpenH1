@@ -659,6 +659,9 @@ struct xgpu_vulkan_pipeline_description
 	/* (each bit an extra target past the second its draws leave as it is:
 	bit 0 the third attachment's) */
 	uint8_t extra_unwritten;
+	/* Track 2 layered sky capture: track exact background transmittance T_bg in
+	alpha (cleared to 1.0) across opaque, alpha-blended, and additive sky draws */
+	uint8_t sky_layer_alpha;
 	/* the attachments past the first blended too (a decal drawn into the
 	material pass's targets, xgpu_vulkan_stream.c's decal_draw): the second
 	(motion_blended) and each extra target of extra_blended's bits (bit 0
