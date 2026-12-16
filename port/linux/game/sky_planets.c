@@ -557,7 +557,8 @@ static int sky_is_dome_name(char const *shader_path, char const *bitmap_path, un
 		"backdrop", "background", "horizon", "gradient", "zenith",
 		"clear", "afternoon", "morning", "daytime", "dusk", "twilight",
 		"sunset", "sunrise", "dawn", "evening", "haze", "ambient",
-		"hemisphere", "sphere", "overcast", "fog", "mist"
+		"hemisphere", "sphere", "overcast", "fog", "mist", "water simple",
+		"crap water"
 	};
 	static char const *const folder_biome_words[] = {
 		"sky_a", "sky_b", "sky_c", "sky_d", "canyon", "island",
@@ -680,15 +681,25 @@ static int sky_classify_part_role(
 	unsigned char region_hints,
 	int sky_is_pure_space)
 {
+	char const *sbase = sky_path_basename(shader_path);
+
 	if (body_kind != SKY_PLANET_KIND_NONE)
 		return SKY_PART_ROLE_CELESTIAL;
+	/* Horizon fog skirts / skybox fake water skirts (e.g. b30's "water simple" / "fog band")
+	   must be replaced by physical horizon haze so they don't leave a white stripe across the ocean. */
+	if (!sky_is_pure_space &&
+		(strstr(shader_path, "water simple") != NULL || strstr(bitmap_path, "crap water") != NULL ||
+		 strstr(sbase, "fog band") != NULL))
+		return SKY_PART_ROLE_DOME;
 	if ((region_hints & SKY_REGION_HINT_SCENERY) ||
 		sky_is_scenery_name(shader_path) ||
 		sky_is_scenery_name(bitmap_path))
 		return SKY_PART_ROLE_SCENERY;
+	/* Explicit star/space/nebula shader layers (but NOT daytime sky domes like "sky clear blue"
+	   whose detail/secondary bitmap happens to reference a star twinkle texture). */
 	if (((region_hints & SKY_REGION_HINT_STAR) ||
-		 sky_is_star_name(shader_path) ||
-		 sky_is_star_name(bitmap_path)) &&
+		 sky_is_star_name(sbase) ||
+		 (sky_is_star_name(bitmap_path) && !sky_is_dome_name(shader_path, "", region_hints))) &&
 		!sky_is_cloud_name(shader_path) &&
 		!sky_is_cloud_name(bitmap_path))
 		return SKY_PART_ROLE_STARS;
@@ -2278,17 +2289,17 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 	else if (night_factor > 0.65f)
 		out->cloud_coverage = sum->cloud_count > 0 ? 0.36f : 0.24f;
 	else if (sum->is_wispy_hint)
-		out->cloud_coverage = 0.34f;
+		out->cloud_coverage = 0.36f;
 	else if (sum->cloud_count >= 2)
-		out->cloud_coverage = 0.50f;
+		out->cloud_coverage = 0.52f;
 	else if (sum->cloud_count == 1)
-		out->cloud_coverage = 0.44f;
+		out->cloud_coverage = 0.48f;
 	else
-		out->cloud_coverage = 0.28f;
+		out->cloud_coverage = 0.30f;
 
-	out->cloud_density = overcast ? 0.68f : (night_factor > 0.55f ? 0.36f : 0.55f);
-	out->cloud_altitude = 1.8f;
-	out->cloud_thickness = overcast ? 2.8f : 2.4f;
+	out->cloud_density = overcast ? 0.58f : (night_factor > 0.55f ? 0.28f : 0.44f);
+	out->cloud_altitude = 1.6f;
+	out->cloud_thickness = overcast ? 2.8f : 2.6f;
 	/* Neutral luminous clouds with subtle sky-ambient harmony */
 	{
 		float amb_max = amb_lin[0] > amb_lin[1] ? amb_lin[0] : amb_lin[1];

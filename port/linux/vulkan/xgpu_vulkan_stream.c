@@ -6070,7 +6070,8 @@ static void draw_input(const struct draw_input *input)
 		{
 			uint32_t role = sky_part_role_now();
 
-			if (role == SKY_PART_ROLE_DOME || role == SKY_PART_ROLE_CLOUD)
+			if (role == SKY_PART_ROLE_DOME || role == SKY_PART_ROLE_CLOUD ||
+				(role == SKY_PART_ROLE_STARS && xgpu_vulkan_lt_sky_atmo_night_factor() < 0.22f))
 				return;
 		}
 		glass_batch_flush();
@@ -6089,7 +6090,8 @@ static void draw_input(const struct draw_input *input)
 
 			sky.window_drawn = 1;
 			sky.window_color = stream.color;
-			if (role == SKY_PART_ROLE_DOME || role == SKY_PART_ROLE_CLOUD)
+			if (role == SKY_PART_ROLE_DOME || role == SKY_PART_ROLE_CLOUD ||
+				(role == SKY_PART_ROLE_STARS && xgpu_vulkan_lt_sky_atmo_night_factor() < 0.22f))
 				return;
 			if (sky_ensure_layers())
 			{

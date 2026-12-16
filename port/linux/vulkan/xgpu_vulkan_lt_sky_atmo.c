@@ -169,6 +169,11 @@ int xgpu_vulkan_lt_sky_atmo_active(void)
 	return atmo.active && atmo.env_override > 0;
 }
 
+float xgpu_vulkan_lt_sky_atmo_night_factor(void)
+{
+	return xgpu_vulkan_lt_sky_atmo_active() ? atmo.params.night_factor : 1.0f;
+}
+
 void xgpu_vulkan_lt_sky_atmo_set_layers(struct xgpu_vulkan_image *celestial,
 	struct xgpu_vulkan_image *scenery, int has_celestial, int has_scenery)
 {

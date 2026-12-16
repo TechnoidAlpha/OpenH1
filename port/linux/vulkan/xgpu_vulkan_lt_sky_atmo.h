@@ -20,6 +20,7 @@ void xgpu_vulkan_lt_sky_atmo_set(const struct xgpu_world_rt_sky_atmo *atmo);
 
 /* Nonzero when Hillaire physical sky atmosphere is active for the current map/sky. */
 int xgpu_vulkan_lt_sky_atmo_active(void);
+float xgpu_vulkan_lt_sky_atmo_night_factor(void);
 
 /* Register this frame's preserved celestial & foreground scenery layers from xgpu_vulkan_stream.c. */
 void xgpu_vulkan_lt_sky_atmo_set_layers(struct xgpu_vulkan_image *celestial,
