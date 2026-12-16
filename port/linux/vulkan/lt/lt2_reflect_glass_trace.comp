@@ -196,51 +196,99 @@ void main()
         float wide = px_ang * glass_dist;
         vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
 
-        // Measure local + cardinal-neighbor bump dispersion on the same glass plane using
-        // true plane-distance tolerance (never rejecting UP/DOWN neighbors on grazing glass floors).
+        // Measure local + neighborhood bump dispersion on the same glass plane using true
+        // plane-distance tolerance (never rejecting UP/DOWN neighbors on grazing glass floors).
+        // In native 1x1 mode, scan a 5x5 LDS footprint (zero extra DRAM reads) to match the
+        // angular support of etched/hex bump grooves and estimate n_macro across +-2 px.
         vec3 m_plane = l - v;
         vec3 n_plane = dot(m_plane, m_plane) > 1.0e-8 ? normalize(m_plane) : -v;
         float resultant = clamp(l_len / valid_count, 0.0, 0.9999);
         float block_spread = valid_count > 1.0 ? sqrt(max(2.0 * (1.0 - resultant), 0.0)) : 0.0;
         float plane_n_tol = (temporal_glass ? 0.05 : 0.035) * glass_dist + 0.025;
-        float max_3d = (full_1x1 ? 0.35 : 0.55) * glass_dist + 0.25;
+        float max_3d = (full_1x1 ? 0.45 : 0.55) * glass_dist + 0.25;
         float max_3d2 = max_3d * max_3d;
         vec3 nbr_l_sum = l_sum;
         float nbr_count = valid_count;
         vec3 p_left = vec3(0.0), p_right = vec3(0.0), p_up = vec3(0.0), p_down = vec3(0.0);
         float w_left = 0.0, w_right = 0.0, w_up = 0.0, w_down = 0.0;
-        const ivec2 card[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-        for (int ci = 0; ci < 4; ++ci)
+        vec3 p_left2 = vec3(0.0), p_right2 = vec3(0.0), p_up2 = vec3(0.0), p_down2 = vec3(0.0);
+        float w_left2 = 0.0, w_right2 = 0.0, w_up2 = 0.0, w_down2 = 0.0;
+        if (full_1x1)
         {
-            ivec2 nc = lid + card[ci];
-            if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
-                continue;
-            vec4 np = s_qpos[nc.y][nc.x];
-            if (!(np.w > 0.0))
-                continue;
-            vec3 dp = np.xyz - p;
-            if (abs(dot(dp, n_plane)) > plane_n_tol || dot(dp, dp) > max_3d2)
-                continue;
-            nbr_l_sum += s_qdir[nc.y][nc.x];
-            nbr_count += np.w;
-            if (ci == 0) { p_left = np.xyz; w_left = 1.0; }
-            else if (ci == 1) { p_right = np.xyz; w_right = 1.0; }
-            else if (ci == 2) { p_up = np.xyz; w_up = 1.0; }
-            else { p_down = np.xyz; w_down = 1.0; }
+            for (int dy = -2; dy <= 2; ++dy)
+            {
+                int ny = lid.y + dy;
+                if (ny < 0 || ny >= 8)
+                    continue;
+                for (int dx = -2; dx <= 2; ++dx)
+                {
+                    if (dx == 0 && dy == 0)
+                        continue;
+                    int nx = lid.x + dx;
+                    if (nx < 0 || nx >= 8)
+                        continue;
+                    vec4 np = s_qpos[ny][nx];
+                    if (!(np.w > 0.0))
+                        continue;
+                    vec3 dp = np.xyz - p;
+                    if (abs(dot(dp, n_plane)) > plane_n_tol || dot(dp, dp) > max_3d2)
+                        continue;
+                    nbr_l_sum += s_qdir[ny][nx];
+                    nbr_count += np.w;
+                    if (dy == 0)
+                    {
+                        if (dx == -1) { p_left = np.xyz; w_left = 1.0; }
+                        else if (dx == 1) { p_right = np.xyz; w_right = 1.0; }
+                        else if (dx == -2) { p_left2 = np.xyz; w_left2 = 1.0; }
+                        else if (dx == 2) { p_right2 = np.xyz; w_right2 = 1.0; }
+                    }
+                    else if (dx == 0)
+                    {
+                        if (dy == -1) { p_up = np.xyz; w_up = 1.0; }
+                        else if (dy == 1) { p_down = np.xyz; w_down = 1.0; }
+                        else if (dy == -2) { p_up2 = np.xyz; w_up2 = 1.0; }
+                        else if (dy == 2) { p_down2 = np.xyz; w_down2 = 1.0; }
+                    }
+                }
+            }
+        }
+        else
+        {
+            const ivec2 card[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+            for (int ci = 0; ci < 4; ++ci)
+            {
+                ivec2 nc = lid + card[ci];
+                if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
+                    continue;
+                vec4 np = s_qpos[nc.y][nc.x];
+                if (!(np.w > 0.0))
+                    continue;
+                vec3 dp = np.xyz - p;
+                if (abs(dot(dp, n_plane)) > plane_n_tol || dot(dp, dp) > max_3d2)
+                    continue;
+                nbr_l_sum += s_qdir[nc.y][nc.x];
+                nbr_count += np.w;
+                if (ci == 0) { p_left = np.xyz; w_left = 1.0; }
+                else if (ci == 1) { p_right = np.xyz; w_right = 1.0; }
+                else if (ci == 2) { p_up = np.xyz; w_up = 1.0; }
+                else { p_down = np.xyz; w_down = 1.0; }
+            }
         }
         float nbr_len = length(nbr_l_sum);
         vec3 nbr_l = nbr_len > 1.0e-6 ? (nbr_l_sum / nbr_len) : l;
         float nbr_res = nbr_count > 1.0 ? clamp(nbr_len / nbr_count, 0.0, 0.9999) : resultant;
         float nbr_spread = nbr_count > 1.0 ? sqrt(max(2.0 * (1.0 - nbr_res), 0.0)) : block_spread;
         float spread = max(block_spread, nbr_spread);
-        float frost = smoothstep(0.015, 0.10, spread);
+        float frost = smoothstep(0.015, full_1x1 ? 0.085 : 0.10, spread);
         if (frost > 0.005)
         {
             // Band-limit sub-pixel etched/hex bump grooves toward the exact geometric pane reflection
             // (stronger at middle/far bay distances where hex grooves alias below Nyquist) while
             // preserving crisp etched bevels up close and keeping smooth clear glass 100% mirror-sharp.
-            float dist_band = mix(0.45, 0.86, smoothstep(3.0, 14.0, glass_dist));
-            vec3 blended = mix(l, nbr_l, 0.65 * frost);
+            float dist_band = full_1x1
+                ? mix(0.60, 0.94, smoothstep(2.5, 11.0, glass_dist))
+                : mix(0.45, 0.86, smoothstep(3.0, 14.0, glass_dist));
+            vec3 blended = mix(l, nbr_l, (full_1x1 ? 0.85 : 0.65) * frost);
             if (dot(blended, blended) > 1.0e-8)
                 l = normalize(blended);
             vec3 dp_x = vec3(0.0), dp_y = vec3(0.0);
@@ -250,6 +298,17 @@ void main()
             {
                 dp_x = (sub_valid & 3u) == 3u ? (p_sub[1] - p_sub[0]) : (p_sub[3] - p_sub[2]);
                 dp_y = (sub_valid & 5u) == 5u ? (p_sub[2] - p_sub[0]) : (p_sub[3] - p_sub[1]);
+            }
+            else if (full_1x1)
+            {
+                dp_x = (w_left2 > 0.0 && w_right2 > 0.0) ? (p_right2 - p_left2) :
+                    ((w_left > 0.0 && w_right > 0.0) ? (p_right - p_left) :
+                    (w_right2 > 0.0 ? (p_right2 - p) : (w_left2 > 0.0 ? (p - p_left2) :
+                    (w_right > 0.0 ? (p_right - p) : (w_left > 0.0 ? (p - p_left) : vec3(0.0))))));
+                dp_y = (w_up2 > 0.0 && w_down2 > 0.0) ? (p_down2 - p_up2) :
+                    ((w_up > 0.0 && w_down > 0.0) ? (p_down - p_up) :
+                    (w_down2 > 0.0 ? (p_down2 - p) : (w_up2 > 0.0 ? (p - p_up2) :
+                    (w_down > 0.0 ? (p_down - p) : (w_up > 0.0 ? (p - p_up) : vec3(0.0))))));
             }
             else
             {

@@ -1618,12 +1618,16 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 		own->air[1] |= 32u;
 	if (lt2_lights.changing > 0)
 		own->air[1] |= 128u;
+	int is_integrated = 0;
 	{
 		struct xgpu_vulkan_capabilities acaps;
 
 		xgpu_vulkan_capabilities(&acaps);
 		if (!acaps.pt_recommended)
+		{
 			own->air[1] |= 256u;
+			is_integrated = 1;
+		}
 	}
 	{
 		uint32_t stride = 1u;
@@ -1643,23 +1647,45 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 			mark->mode[1] = 1.0f;
 			lt2d.air_dlss_valid = 0;
 		}
+		else if ((own->air[0] & 1023u) <= 1u)
+		{
+			/* On 1024-frame stamp wrap, flush unmarked cells in both ping-pong history buffers
+			so dead froxels can never collide with a wrapped prev_stamp. */
+			mark->mode[1] = 1.0f;
+		}
 		if (lt2d.air_temporal && lt2d.air_sun[0] && lt2d.air_sun[1] && lt2d.air_hist[0] && lt2d.air_hist[1])
 		{
 			own->air[1] |= 4u;
+			mark->mode[0] = 1.0f;
 			if (cam_smooth)
 			{
 				float pf = lt2d_air_pan_factor(frame->pass->camera, frame->pass->previous);
 
-				if (pf < 0.15f)
-					stride = 8u;
-				else if (pf < 0.45f)
-					stride = 4u;
+				if (is_integrated)
+				{
+					if (pf < 0.15f)
+						stride = 8u;
+					else if (pf < 0.45f)
+						stride = 4u;
+					else
+						stride = 1u;
+				}
 				else
-					stride = 1u;
+				{
+					/* Discrete RT GPUs: cap temporal cadence at 4 frames (2 frames during moderate pan)
+					for crisp moving-vehicle and shadow-boundary response. */
+					if (pf < 0.25f)
+						stride = 4u;
+					else if (pf < 0.45f)
+						stride = 2u;
+					else
+						stride = 1u;
+				}
 			}
 		}
 		own->air[2] = stride;
 		mark->mode[2] = (float)stride;
+		mark->mode[3] = (float)(own->air[0] & (stride - 1u));
 		carry_spec = (have_sun ? 2u : 0u) | (has_dyn ? 8u : 0u);
 		air_spec = (pure_pt ? 1u : 0u) | (have_sun ? 2u : 0u) | (stride > 1u ? 4u : 0u) | (has_dyn ? 8u : 0u);
 		if (carry_kernel)
@@ -1717,7 +1743,13 @@ static void lt2d_air_dispatch_inline(struct xgpu_vulkan_lt2_frame *frame, const 
 	xgpu_vulkan_lt2_fill(frame, LT2_BUFFER_OWN_LIGHTS, 36, 12, 0);
 	written[0] = LT2_AIR_IMAGE;
 	written[1] = LT2_WRITES_BUFFER(LT2_BUFFER_OWN_LIGHTS);
-	if (!xgpu_vulkan_lt2_dispatch(frame, LT2_AIR_MARK_KERNEL, groups, mark, sizeof(*mark), written, 2))
+	if (mark->mode[0] > 0.5f)
+	{
+		written[2] = LT2_AIR_SUN_NOW;
+		written[3] = LT2_AIR_HIST_NOW;
+	}
+	if (!xgpu_vulkan_lt2_dispatch(frame, LT2_AIR_MARK_KERNEL, groups, mark, sizeof(*mark), written,
+		mark->mode[0] > 0.5f ? 4 : 2))
 	{
 		xgpu_vulkan_lt_grid_set(NULL);
 		lt2d.air_dlss_valid = 0;

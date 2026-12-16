@@ -72,14 +72,10 @@ void main()
     uint stride = own.air.z;
     if (stride <= 1u)
         return;
-    uint mask = stride - 1u;
-    uint phase = own.air.x & mask;
-    uint wg = gl_WorkGroupID.x;
-    // Active workgroups (12.5% or 25%) are processed by specialized lt2_lights_air.comp.
-    if (((wg + phase) & mask) == 0u)
-        return;
 
-    uint index = wg * 64u + gl_LocalInvocationIndex;
+    // AIR_LIST contains only the deterministically partitioned carry-forward froxels
+    // (100% packed by lt2_lights_air_mark.comp with zero skipped workgroups).
+    uint index = gl_GlobalInvocationID.x;
     bool in_range = index < AIR_WORDS[3];
     uint cell = in_range ? AIR_WORDS[AIR_LIST + index] : 0u;
     bool need_active = false;
@@ -164,7 +160,8 @@ void main()
             if (!hist_ok || (SPEC_HAS_DYNAMIC && z < 42.0 && lt2_lights_at(p).y > 0u))
             {
                 float farthest = 0.0;
-                bool center_present = false, every = true, any_deeper = false;
+                int present_cnt = 0;
+                bool every = true, any_deeper = false;
                 // Packed 9-tap offsets {(0,0),(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(1,-1),(-1,1),(1,1)}
                 // with zero local const arrays (avoids per-fiber pvtmem spill on Adreno Turnip).
                 for (int k = 0; k < 9; k++)
@@ -174,15 +171,15 @@ void main()
                     ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
                     uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
                     bool present = words.z != 0u && !lt2_first_person(words.w);
-                    if (k == 0)
-                        center_present = present;
                     if (!present)
                     {
                         every = false;
-                        if (k == 0)
+                        // Cannot reach majority (>= 5 of 9) once 5 taps are sky/1P.
+                        if (present_cnt + (8 - k) < 5)
                             break;
                         continue;
                     }
+                    present_cnt++;
                     float d = uintBitsToFloat(words.z);
                     if (d >= ray_z)
                     {
@@ -192,7 +189,7 @@ void main()
                     }
                     farthest = max(farthest, d);
                 }
-                if ((every || (center_present && !any_deeper)) && farthest > 0.0 && ray_z > farthest)
+                if ((every || (present_cnt >= 5 && !any_deeper)) && farthest > 0.0 && ray_z > farthest)
                     p = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
             }
 
@@ -209,48 +206,8 @@ void main()
                     {
                         ivec3 base = ivec3(floor(fc));
                         vec3 f = fc - vec3(base);
-                        // Wave 75: Exact 2-slice hardware bilinear fast path (4-6 textureLod fetches vs 24 texelFetches).
-                        // Because prev_stamp is the strict maximum stamp in AIR_HIST_BEFORE / AIR_SUN_BEFORE on non-wrap
-                        // frames (own.air.x % 1024 != 0), bilinear alpha == prev_stamp iff all 4 corners have prev_stamp.
-                        if ((own.air.x & 1023u) != 0u &&
-                            all(greaterThanEqual(fc, vec3(0.0))) &&
-                            all(lessThanEqual(fc, vec3(AIR_WIDTH - 1, AIR_HEIGHT - 1, AIR_DEPTH - 1))))
-                        {
-                            int s0 = clamp(base.z, 0, AIR_DEPTH - 1);
-                            int s1 = min(s0 + 1, AIR_DEPTH - 1);
-                            float cx = fc.x + 0.5;
-                            float cy = fc.y + 0.5;
-                            float inv_h = 1.0 / float(AIR_HEIGHT * AIR_DEPTH);
-                            float u0 = cx * (1.0 / float(2 * AIR_WIDTH));
-                            float v0 = (float(s0 * AIR_HEIGHT) + cy) * inv_h;
-                            float v1 = (float(s1 * AIR_HEIGHT) + cy) * inv_h;
-                            vec4 h0_0 = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear), vec2(u0, v0), 0.0);
-                            vec4 h0_1 = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear), vec2(u0, v1), 0.0);
-                            bool h_ok = abs(h0_0.a - prev_stamp) < 0.01 && abs(h0_1.a - prev_stamp) < 0.01;
-                            vec4 ts_0 = vec4(1.0), ts_1 = vec4(1.0);
-                            if (h_ok && have_sun0)
-                            {
-                                float us = cx * (1.0 / float(AIR_WIDTH));
-                                ts_0 = textureLod(sampler2D(lt2_float[AIR_SUN_BEFORE], lt2_linear), vec2(us, v0), 0.0);
-                                ts_1 = textureLod(sampler2D(lt2_float[AIR_SUN_BEFORE], lt2_linear), vec2(us, v1), 0.0);
-                                h_ok = abs(ts_0.a - prev_stamp) < 0.01 && abs(ts_1.a - prev_stamp) < 0.01;
-                            }
-                            if (h_ok)
-                            {
-                                float u1 = u0 + 0.5;
-                                vec4 h1_0 = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear), vec2(u1, v0), 0.0);
-                                vec4 h1_1 = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear), vec2(u1, v1), 0.0);
-                                if (have_sun0)
-                                    prev_sun0 = clamp(mix(ts_0.rgb, ts_1.rgb, f.z), vec3(0.0), vec3(1.0));
-                                prev_e0 = air_sanitize_pos(mix(h0_0.rgb, h0_1.rgb, f.z));
-                                vec4 h1 = mix(h1_0, h1_1, f.z);
-                                prev_e1 = air_sanitize_signed(h1.rgb);
-                                prev_lamps = (isnan(h1.a) || isinf(h1.a)) ? 0.0 : clamp(h1.a, 0.0, 65000.0);
-                                hist_ok = true;
-                            }
-                        }
-                        if (!hist_ok)
-                        {
+                        // Exact 8-tap stamped trilinear reprojection (never leaks stale stamps across
+                        // silhouette boundaries or 1024-frame stamp wrap).
                         float total = 0.0, sum_lamps = 0.0;
                         vec3 sum_sun0 = vec3(0.0), sum_e0 = vec3(0.0), sum_e1 = vec3(0.0);
                         for (int k = 0; k < 8; k++)
@@ -322,7 +279,6 @@ void main()
                             prev_e1 = air_sanitize_signed(sum_e1 * inv_total);
                             prev_lamps = (isnan(sum_lamps) || isinf(sum_lamps)) ? 0.0 : clamp(sum_lamps * inv_total, 0.0, 65000.0);
                             hist_ok = true;
-                        }
                         }
                     }
                 }
@@ -421,7 +377,7 @@ void main()
         {
             sg_base = atomicAdd(AIR_WORDS[4], sg_ovf);
             uint new_end = min(sg_base + sg_ovf, AIR_CAPACITY);
-            atomicMax(AIR_WORDS[6], AIR_WORDS[5] + (new_end + 63u) / 64u);
+            atomicMax(AIR_WORDS[6], (new_end + 63u) / 64u);
         }
         uint slot = subgroupBroadcastFirst(sg_base) + subgroupBallotExclusiveBitCount(mask_ovf);
         if (need_active && slot < AIR_CAPACITY)
@@ -434,7 +390,7 @@ void main()
         if (slot < AIR_CAPACITY)
         {
             AIR_WORDS[AIR_OVERFLOW + slot] = cell;
-            atomicMax(AIR_WORDS[6], AIR_WORDS[5] + (slot + 64u) / 64u);
+            atomicMax(AIR_WORDS[6], (slot + 64u) / 64u);
         }
     }
 #endif

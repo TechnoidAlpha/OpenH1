@@ -178,54 +178,7 @@ bool air_history_fetch(vec3 p_center, bool full_hist, bool skip4, bool skip8,
     }
     float total = 0.0, sum_lamps = 0.0, trilin_total = 0.0;
     vec3 sum_sun0 = vec3(0.0), sum_e0 = vec3(0.0), sum_e1 = vec3(0.0);
-    // Wave 75: Exact 2-slice hardware bilinear fast path (4-6 textureLod fetches vs 24 texelFetches).
-    if ((own.air.x & 1023u) != 0u &&
-        all(greaterThanEqual(cell, vec3(0.0))) &&
-        all(lessThanEqual(cell, vec3(AIR_WIDTH - 1, AIR_HEIGHT - 1, AIR_DEPTH - 1))))
-    {
-        int s0 = clamp(base.z, 0, AIR_DEPTH - 1);
-        int s1 = min(s0 + 1, AIR_DEPTH - 1);
-        float cx = cell.x + 0.5;
-        float cy = cell.y + 0.5;
-        float inv_h = 1.0 / float(AIR_HEIGHT * AIR_DEPTH);
-        float v0 = (float(s0 * AIR_HEIGHT) + cy) * inv_h;
-        float v1 = (float(s1 * AIR_HEIGHT) + cy) * inv_h;
-        bool h_ok = true;
-        vec4 ts_0 = vec4(1.0), ts_1 = vec4(1.0);
-        if (!full_hist || have_sun0)
-        {
-            float us = cx * (1.0 / float(AIR_WIDTH));
-            ts_0 = textureLod(sampler2D(lt2_float[AIR_SUN_BEFORE], lt2_linear), vec2(us, v0), 0.0);
-            ts_1 = textureLod(sampler2D(lt2_float[AIR_SUN_BEFORE], lt2_linear), vec2(us, v1), 0.0);
-            h_ok = abs(ts_0.a - prev_stamp) < 0.01 && abs(ts_1.a - prev_stamp) < 0.01;
-        }
-        vec4 h0_0 = vec4(0.0), h0_1 = vec4(0.0);
-        if (h_ok && full_hist)
-        {
-            float u0 = cx * (1.0 / float(2 * AIR_WIDTH));
-            h0_0 = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear), vec2(u0, v0), 0.0);
-            h0_1 = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear), vec2(u0, v1), 0.0);
-            h_ok = abs(h0_0.a - prev_stamp) < 0.01 && abs(h0_1.a - prev_stamp) < 0.01;
-        }
-        if (h_ok)
-        {
-            if (!full_hist || have_sun0)
-                sum_sun0 = mix(ts_0.rgb, ts_1.rgb, f.z);
-            if (full_hist)
-            {
-                float u1 = cx * (1.0 / float(2 * AIR_WIDTH)) + 0.5;
-                vec4 h1_0 = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear), vec2(u1, v0), 0.0);
-                vec4 h1_1 = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear), vec2(u1, v1), 0.0);
-                sum_e0 = mix(h0_0.rgb, h0_1.rgb, f.z);
-                vec4 h1 = mix(h1_0, h1_1, f.z);
-                sum_e1 = h1.rgb;
-                sum_lamps = h1.a;
-            }
-            total = 1.0;
-            trilin_total = 1.0;
-        }
-    }
-    if (!(total > 0.0))
+    // Exact 8-tap stamped trilinear reprojection (immune to stale-stamp wrap leaks).
     {
         for (int k = 0; k < 8; k++)
         {
@@ -503,25 +456,12 @@ void main()
     uint cell;
     if (SPEC_SPLIT_ACTIVE)
     {
-        uint base_act_g = AIR_WORDS[5];
-        if (gl_WorkGroupID.x < base_act_g)
-        {
-            uint stride = max(own.air.z, 1u);
-            uint mask = stride - 1u;
-            uint phase = own.air.x & mask;
-            uint target_wg = gl_WorkGroupID.x * stride + ((stride - phase) & mask);
-            uint index = target_wg * 64u + gl_LocalInvocationIndex;
-            if (index >= AIR_WORDS[3])
-                return;
-            cell = AIR_WORDS[AIR_LIST + index];
-        }
-        else
-        {
-            uint ovf_idx = (gl_WorkGroupID.x - base_act_g) * 64u + gl_LocalInvocationIndex;
-            if (ovf_idx >= AIR_WORDS[4])
-                return;
-            cell = AIR_WORDS[AIR_OVERFLOW + ovf_idx];
-        }
+        // AIR_OVERFLOW holds all deterministically scheduled active froxels (written by
+        // lt2_lights_air_mark.comp) plus any carry-forward history-miss/FP-shadow overflows.
+        uint act_idx = gl_GlobalInvocationID.x;
+        if (act_idx >= AIR_WORDS[4])
+            return;
+        cell = AIR_WORDS[AIR_OVERFLOW + act_idx];
     }
     else
     {
@@ -550,7 +490,7 @@ void main()
     // as any tap is sky/1P or farther than ray_z, which is mathematically identical and skips 8 fetches on ~95% of cells.)
     float ray_z = length_ray * z;
     float farthest = 0.0;
-    bool center_present = false;
+    int present_cnt = 0;
     bool every = true;
     bool any_deeper_surface = false;
     // Packed 9-tap offsets {(0,0),(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(1,-1),(-1,1),(1,1)}
@@ -562,15 +502,14 @@ void main()
         ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
         uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
         bool present = words.z != 0u && !lt2_first_person(words.w);
-        if (k == 0)
-            center_present = present;
         if (!present)
         {
             every = false;
-            if (k == 0)
+            if (present_cnt + (8 - k) < 5)
                 break;
             continue;
         }
+        present_cnt++;
         float d = uintBitsToFloat(words.z);
         if (d >= ray_z)
         {
@@ -580,10 +519,10 @@ void main()
         }
         farthest = max(farthest, d);
     }
-    // Clamp in front of solid geometry when all 9 taps are closer OR when the froxel straddles a
-    // cliff-vs-sky silhouette (center on cliff, no deeper solid surface behind it). Prevents p from
-    // jumping inside cliff rock during camera pans and collapsing the 9-ray sky_vis probe from 1 to 0.
-    if ((every || (center_present && !any_deeper_surface)) && farthest > 0.0 && ray_z > farthest)
+    // Clamp in front of solid geometry when all 9 taps are closer OR a majority (>= 5 of 9)
+    // hit foreground geometry with no deeper solid surface behind it (avoids single-pixel
+    // jitter strobing on thin tank barrels / cliff silhouettes).
+    if ((every || (present_cnt >= 5 && !any_deeper_surface)) && farthest > 0.0 && ray_z > farthest)
         p = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
     vec3 e0_still = vec3(0.0), e1_still = vec3(0.0);
     float lamps_still = 0.0;
@@ -592,9 +531,8 @@ void main()
     vec3 nbr_sun_min = vec3(0.0), nbr_sun_max = vec3(1.0);
     float prev_lamps = 0.0, alpha = 1.0, pan_factor = 0.0;
     bool have_sun0 = SPEC_HAVE_SUN && lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
-    // Wave 46: Workgroup-uniform 8-frame (smooth/still) / 4-frame (moderate pan) temporal
-    // super-sampling so 75-87.5% of entire GPU warps carry forward with zero divergence.
-    int air_phase8 = int((gl_WorkGroupID.x + gl_WorkGroupID.y * 2u + (own.air.x & 7u)) & 7u);
+    // Spatial-temporal deterministic phase (never depends on atomicAdd workgroup index).
+    int air_phase8 = int((uint(column) + uint(row) * 2u + uint(slice) * 3u + (own.air.x & 7u)) & 7u);
     bool checker_skip4 = !SPEC_SPLIT_ACTIVE && AIR_TEMPORAL && ((air_phase8 & 3) != 0);
     bool checker_skip8 = !SPEC_SPLIT_ACTIVE && AIR_TEMPORAL && (air_phase8 != 0);
     bool carry_forward = false;
@@ -843,62 +781,10 @@ void main()
                         vec3 p_lamp = p;
                         uint k0 = 0xFFFFu, k1 = 0xFFFFu;
                         uint m0 = 0u, m1 = 0u;
-                        bool regir_hit = false;
-                        // Wave 75: O(1) World-Space ReGIR static lamp lookup (2 L2-cached uint reads vs
-                        // 2x 40-deep Light BVH descents) when PT's ReGIR clipmap is bound.
-                        if ((own.air.y & 64u) != 0u)
-                        {
-                            const uint REGIR_BUF = LT2_BUFFER_OWN_VIS + 0;
-                            if (lt2_buffers[REGIR_BUF].words[3u] == 0x52454731u &&
-                                lt2_buffers[REGIR_BUF].words[7u] == count)
-                            {
-                                uint rbase = 0u;
-                                vec3 c0_org = uintBitsToFloat(uvec3(
-                                    lt2_buffers[REGIR_BUF].words[0u],
-                                    lt2_buffers[REGIR_BUF].words[1u],
-                                    lt2_buffers[REGIR_BUF].words[2u]));
-                                vec3 f0 = (p_lamp - c0_org) * (1.0 / 3.0);
-                                if (all(greaterThanEqual(f0, vec3(0.0))) && all(lessThan(f0, vec3(16.0, 16.0, 8.0))))
-                                {
-                                    uvec3 rc = uvec3(f0);
-                                    rbase = 16u + (rc.x | (rc.y << 4u) | (rc.z << 8u)) * 32u;
-                                    regir_hit = true;
-                                }
-                                else
-                                {
-                                    vec3 c1_org = uintBitsToFloat(uvec3(
-                                        lt2_buffers[REGIR_BUF].words[4u],
-                                        lt2_buffers[REGIR_BUF].words[5u],
-                                        lt2_buffers[REGIR_BUF].words[6u]));
-                                    vec3 f1 = (p_lamp - c1_org) * (1.0 / 12.0);
-                                    if (all(greaterThanEqual(f1, vec3(0.0))) && all(lessThan(f1, vec3(16.0, 16.0, 8.0))))
-                                    {
-                                        uvec3 rc = uvec3(f1);
-                                        rbase = 16u + (2048u + (rc.x | (rc.y << 4u) | (rc.z << 8u))) * 32u;
-                                        regir_hit = true;
-                                    }
-                                }
-                                if (regir_hit)
-                                {
-                                    uint rs0 = (uint(column) * 7u + uint(row) * 13u + uint(slice) * 19u) & 31u;
-                                    uint rs1 = (rs0 + 16u) & 31u;
-                                    uint rk0 = lt2_buffers[REGIR_BUF].words[rbase + rs0] & 0xFFFFu;
-                                    uint rk1 = lt2_buffers[REGIR_BUF].words[rbase + rs1] & 0xFFFFu;
-                                    if (rk0 < count)
-                                    {
-                                        k0 = rk0;
-                                        m0 = 1u;
-                                    }
-                                    if (rk1 < count && rk1 != k0)
-                                    {
-                                        k1 = rk1;
-                                        m1 = 1u;
-                                    }
-                                }
-                            }
-                        }
-                        if (!regir_hit &&
-                            lt2_buffers[GRID_BUF].words[0u] == 0x4C425648u &&
+                        // Pillar 4: Always use deterministic 2-sample Conty-Kulla Light BVH descent
+                        // (u = 0.25, 0.75) instead of stochastic per-frame ReGIR slots so active
+                        // air froxels never pulse with random lamp flicker.
+                        if (lt2_buffers[GRID_BUF].words[0u] == 0x4C425648u &&
                             lt2_buffers[GRID_BUF].words[1u] == count &&
                             lt2_buffers[GRID_BUF].words[2u] > 0u)
                         {
@@ -972,7 +858,7 @@ void main()
                                 }
                             }
                         }
-                        else if (!regir_hit && !SPEC_PURE_PT)
+                        else if (!SPEC_PURE_PT)
                         {
                             uint gat = 0u;
                             bool have_grid = false;

@@ -31,10 +31,13 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define AIR_DEPTH 64
 #define AIR_ROWS (AIR_HEIGHT * AIR_DEPTH + 1)
 #define AIR_IMAGE (LT2_IMAGE_OWN_LIGHTS + 1)
+#define AIR_SUN_NOW (LT2_IMAGE_OWN_LIGHTS + 3)
+#define AIR_HIST_NOW (LT2_IMAGE_OWN_LIGHTS + 5)
 #define AIR_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS].words
 #define AIR_MASKS 12u
 #define AIR_LIST (AIR_MASKS + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
 #define AIR_CAPACITY uint(AIR_WIDTH * AIR_HEIGHT * AIR_DEPTH)
+#define AIR_OVERFLOW (AIR_LIST + AIR_CAPACITY)
 // Wave 61A: Each column samples its own 1x1 cell (3x3 taps) into a shared 10x10 LDS tile
 // and takes the exact 3x3 column neighborhood max from LDS (~40x fewer 4K DRAM fetches).
 #define AIR_COL_TAPS 3
@@ -146,7 +149,9 @@ void main()
     uvec2 marked = air_bits_prefix(marked_high);
     AIR_WORDS[at] = marked.x;
     AIR_WORDS[at + 1u] = marked.y;
-    // (the cells marked before and not now: emptied)
+    // (the cells marked before and not now: emptied in AIR_IMAGE and history buffers so dead
+    // froxels never carry stale stamps across a 1024-frame wrap)
+    bool clear_hist = own.mode.x > 0.5;
     uvec2 gone = before & ~marked;
     uint g0 = gone.x;
     while (g0 != 0u)
@@ -156,6 +161,12 @@ void main()
         ivec2 texel = ivec2(column.x, s * AIR_HEIGHT + column.y);
         imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(0.0));
         imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(0.0));
+        if (clear_hist)
+        {
+            imageStore(lt2_float_out[AIR_SUN_NOW], texel, vec4(0.0));
+            imageStore(lt2_float_out[AIR_HIST_NOW], texel, vec4(0.0));
+            imageStore(lt2_float_out[AIR_HIST_NOW], texel + ivec2(AIR_WIDTH, 0), vec4(0.0));
+        }
     }
     uint g1 = gone.y;
     while (g1 != 0u)
@@ -165,42 +176,90 @@ void main()
         ivec2 texel = ivec2(column.x, s * AIR_HEIGHT + column.y);
         imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(0.0));
         imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(0.0));
+        if (clear_hist)
+        {
+            imageStore(lt2_float_out[AIR_SUN_NOW], texel, vec4(0.0));
+            imageStore(lt2_float_out[AIR_HIST_NOW], texel, vec4(0.0));
+            imageStore(lt2_float_out[AIR_HIST_NOW], texel + ivec2(AIR_WIDTH, 0), vec4(0.0));
+        }
     }
-    // (the marked cells into the list; the lit kernel's groups, 64 cells each)
+    // (the marked cells into the list; when split, deterministically partition by spatial-temporal
+    // froxel coordinate into carry cells in AIR_LIST and active cells in AIR_OVERFLOW so no cell
+    // is ever starved or double-updated by nondeterministic atomicAdd workgroup ordering)
     uint count = marked_high >= 0 ? uint(marked_high + 1) : 0u;
     if (count == 0u)
         return;
     uint col_x = uint(column.x);
     uint col_y = uint(column.y);
     uint stride = own.mode.z > 1.5 ? uint(own.mode.z + 0.5) : 1u;
-#if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_arithmetic) && defined(GL_KHR_shader_subgroup_ballot)
-    uint sg_total = subgroupAdd(count);
-    uint sg_off = subgroupExclusiveAdd(count);
-    uint sg_base = 0u;
-    if (subgroupElect() && sg_total > 0u)
+    if (stride <= 1u)
     {
-        sg_base = atomicAdd(AIR_WORDS[3], sg_total);
-        uint tot_g = (sg_base + sg_total + 63u) / 64u;
-        atomicMax(AIR_WORDS[0], tot_g);
-        if (stride > 1u)
+#if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_arithmetic) && defined(GL_KHR_shader_subgroup_ballot)
+        uint sg_total = subgroupAdd(count);
+        uint sg_off = subgroupExclusiveAdd(count);
+        uint sg_base = 0u;
+        if (subgroupElect() && sg_total > 0u)
         {
-            uint act_g = (tot_g + stride - 1u) / stride;
-            atomicMax(AIR_WORDS[5], act_g);
-            atomicMax(AIR_WORDS[6], act_g);
+            sg_base = atomicAdd(AIR_WORDS[3], sg_total);
+            uint tot_g = (sg_base + sg_total + 63u) / 64u;
+            atomicMax(AIR_WORDS[0], tot_g);
+        }
+        uint first = subgroupBroadcastFirst(sg_base) + sg_off;
+#else
+        uint first = atomicAdd(AIR_WORDS[3], count);
+        uint tot_g = (first + count + 63u) / 64u;
+        atomicMax(AIR_WORDS[0], tot_g);
+#endif
+        for (uint s = 0u; s < count; s++)
+            AIR_WORDS[AIR_LIST + first + s] = col_x | ((s * uint(AIR_HEIGHT) + col_y) << 8);
+    }
+    else
+    {
+        uint mask = stride - 1u;
+        uint phase = uint(own.mode.w + 0.5) & mask;
+        uint base_h = col_x + col_y * 2u + phase;
+        uint act_count = 0u;
+        for (uint s = 0u; s < count; s++)
+        {
+            if (((base_h + s * 3u) & mask) == 0u)
+                act_count++;
+        }
+        uint carry_count = count - act_count;
+#if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_arithmetic) && defined(GL_KHR_shader_subgroup_ballot)
+        uint sg_carry_tot = subgroupAdd(carry_count);
+        uint sg_carry_off = subgroupExclusiveAdd(carry_count);
+        uint sg_carry_base = 0u;
+        if (subgroupElect() && sg_carry_tot > 0u)
+        {
+            sg_carry_base = atomicAdd(AIR_WORDS[3], sg_carry_tot);
+            atomicMax(AIR_WORDS[0], (sg_carry_base + sg_carry_tot + 63u) / 64u);
+        }
+        uint carry_dst = subgroupBroadcastFirst(sg_carry_base) + sg_carry_off;
+
+        uint sg_act_tot = subgroupAdd(act_count);
+        uint sg_act_off = subgroupExclusiveAdd(act_count);
+        uint sg_act_base = 0u;
+        if (subgroupElect() && sg_act_tot > 0u)
+        {
+            sg_act_base = atomicAdd(AIR_WORDS[4], sg_act_tot);
+            atomicMax(AIR_WORDS[6], (sg_act_base + sg_act_tot + 63u) / 64u);
+        }
+        uint act_dst = subgroupBroadcastFirst(sg_act_base) + sg_act_off;
+#else
+        uint carry_dst = carry_count > 0u ? atomicAdd(AIR_WORDS[3], carry_count) : 0u;
+        if (carry_count > 0u)
+            atomicMax(AIR_WORDS[0], (carry_dst + carry_count + 63u) / 64u);
+        uint act_dst = act_count > 0u ? atomicAdd(AIR_WORDS[4], act_count) : 0u;
+        if (act_count > 0u)
+            atomicMax(AIR_WORDS[6], (act_dst + act_count + 63u) / 64u);
+#endif
+        for (uint s = 0u; s < count; s++)
+        {
+            uint packed = col_x | ((s * uint(AIR_HEIGHT) + col_y) << 8);
+            if (((base_h + s * 3u) & mask) == 0u)
+                AIR_WORDS[AIR_OVERFLOW + act_dst++] = packed;
+            else
+                AIR_WORDS[AIR_LIST + carry_dst++] = packed;
         }
     }
-    uint first = subgroupBroadcastFirst(sg_base) + sg_off;
-#else
-    uint first = atomicAdd(AIR_WORDS[3], count);
-    uint tot_g = (first + count + 63u) / 64u;
-    atomicMax(AIR_WORDS[0], tot_g);
-    if (stride > 1u)
-    {
-        uint act_g = (tot_g + stride - 1u) / stride;
-        atomicMax(AIR_WORDS[5], act_g);
-        atomicMax(AIR_WORDS[6], act_g);
-    }
-#endif
-    for (uint s = 0u; s < count; s++)
-        AIR_WORDS[AIR_LIST + first + s] = col_x | ((s * uint(AIR_HEIGHT) + col_y) << 8);
 }
