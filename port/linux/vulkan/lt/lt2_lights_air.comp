@@ -120,28 +120,41 @@ bool air_history_fetch(vec3 p_center, bool full_hist, bool skip4, bool skip8,
     float along;
     vec3 cur_axis = normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz));
     vec3 prev_axis_raw = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
+    float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
+    float rot_sin = length(cross(cur_axis, normalize(prev_axis_raw)));
+    float move_dist = length(pass.camera[0].xyz - pass.previous[0].xyz);
+    float cur_rx = length(pass.camera[2].xyz);
+    float prev_rx = max(length(pass.previous[2].xyz), 1.0e-5);
+    float cur_ry = length(pass.camera[3].xyz);
+    float prev_ry = max(length(pass.previous[3].xyz), 1.0e-5);
+    float fov_delta = max(abs(cur_rx - prev_rx) / prev_rx, abs(cur_ry - prev_ry) / prev_ry);
+    float cur_near = max(pass.camera[0].w, 1.0e-4);
+    float cur_far = max(pass.camera[1].w, 2.0 * cur_near);
+    float depth_range_delta = max(abs(cur_near - pnear) / pnear, abs(cur_far - pfar) / pfar);
+    // Reject abrupt camera transitions (vehicle boarding/exiting, respawn, teleport, zoom snap)
+    // so fog resets cleanly to fresh 1-frame evaluation with zero stale checkerboard carry-forward.
+    if (fov_delta > 0.03 || depth_range_delta > 0.05 || move_dist > 0.5 || rot_sin > 0.20)
+        return false;
     // (the previous camera's cells were found along its rays without the view's jitter, as this frame's: its axis)
     vec2 was = camera_screen(prev_axis_raw,
         pass.previous[2].xyz, pass.previous[3].xyz, p_center - pass.previous[0].xyz, 1.0, along);
-    float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
     if (!(along > pnear))
         return false;
     vec3 cell = vec3((was + 1.0) * 0.5 * vec2(AIR_WIDTH, AIR_HEIGHT),
         log(along / pnear) / log(pfar / pnear) * float(AIR_DEPTH)) - 0.5;
     if (any(lessThan(cell, vec3(-0.5))) || any(greaterThan(cell, vec3(AIR_WIDTH, AIR_HEIGHT, AIR_DEPTH) - 0.5)))
         return false;
-    float rot_sin = length(cross(cur_axis, normalize(prev_axis_raw)));
-    float move_dist = length(pass.camera[0].xyz - pass.previous[0].xyz);
-    // Scale move_dist so walking stays below 0.25 (stride = 8, walk_alpha <= 0.18) while
-    // brisk vehicle driving lowers stride to 4 and sharpens shadow-edge responsiveness.
-    pan_factor = clamp(rot_sin * 25.0 + move_dist * 1.5, 0.0, 1.0);
+    // Scale move_dist so gentle walking stays below 0.15 (stride = 8, walk_alpha <= 0.18) while
+    // brisk vehicle driving / FOV transitions update all froxels smoothly without macro-tile pulsing.
+    pan_factor = clamp(rot_sin * 25.0 + move_dist * 1.5 + fov_delta * 20.0 + depth_range_delta * 10.0, 0.0, 1.0);
     ivec3 base = ivec3(floor(cell));
     vec3 f = cell - vec3(base);
     float prev_stamp = float((own.air.x + 1023u) % 1024u + 1u);
     bool have_sun0 = SPEC_HAVE_SUN && lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
     // Wave 28 Pillar D: stationary-camera 1-tap fast-path for checkerboard carry-forward froxels
     // (skips 8-tap trilinear = 24 texelFetches when cell reprojects onto an exact integer froxel).
-    if (!SPEC_SPLIT_ACTIVE && full_hist && skip8 && rot_sin < 1.0e-5 && move_dist < 1.0e-4)
+    if (!SPEC_SPLIT_ACTIVE && full_hist && skip8 && rot_sin < 1.0e-5 && move_dist < 1.0e-4 &&
+        fov_delta < 1.0e-4 && depth_range_delta < 1.0e-4)
     {
         ivec3 nc = clamp(ivec3(round(cell)), ivec3(0), ivec3(AIR_WIDTH - 1, AIR_HEIGHT - 1, AIR_DEPTH - 1));
         vec3 frac_err = abs(cell - vec3(nc));
@@ -306,9 +319,9 @@ bool air_history_fetch(vec3 p_center, bool full_hist, bool skip4, bool skip8,
     }
     // Checkerboard half-rate carry-forward: reuse valid history directly and skip the 3x3 neighborhood clamp
     // (no fresh sample to reject against nbr_sun_min/nbr_sun_max, saving 9-18 texelFetches on 50% of froxels).
-    // Wave 46: 8-frame temporal supersampling when camera is smooth/still (pan_factor < 0.25)
-    // and 4-frame during moderate pans (pan_factor < 0.70), skipping 3x3 neighborhood clamp.
-    if (!SPEC_SPLIT_ACTIVE && full_hist && ((skip4 && pan_factor < 0.70) || (skip8 && pan_factor < 0.25)))
+    // Wave 46: 8-frame temporal supersampling when camera is smooth/still (pan_factor < 0.15)
+    // and 4-frame during moderate pans (pan_factor < 0.45), skipping 3x3 neighborhood clamp.
+    if (!SPEC_SPLIT_ACTIVE && full_hist && ((skip4 && pan_factor < 0.45) || (skip8 && pan_factor < 0.15)))
     {
         carry_forward = true;
         return true;
@@ -360,7 +373,7 @@ bool air_history_fetch(vec3 p_center, bool full_hist, bool skip4, bool skip8,
     float fresh = mix(AIR_FRESH_STILL, AIR_FRESH_PAN, pan_factor);
     // Cap gentle-walking blend alpha at 0.18 when camera rotation is small so grass tufts stay smooth
     // across near-camera logarithmic froxel slices; allow faster convergence during sharp camera turns.
-    float rot_pan = clamp(rot_sin * 25.0, 0.0, 1.0);
+    float rot_pan = clamp(rot_sin * 25.0 + fov_delta * 20.0, 0.0, 1.0);
     float walk_alpha = min(fresh, mix(0.18, AIR_FRESH_PAN, rot_pan));
     alpha = mix(0.32, walk_alpha, clamp(trilin_total, 0.0, 1.0));
     return true;
@@ -609,7 +622,7 @@ void main()
         // On 4-frame temporally super-sampled froxels, lift alpha so quarter-rate EMA
         // matches full-rate responsiveness while keeping AIR_SUN_NOW and AIR_HIST_NOW locked
         // to the exact same alpha for lt2_volume_sun.comp cancellation.
-        if (AIR_TEMPORAL && have_hist && pan_factor < 0.70)
+        if (AIR_TEMPORAL && have_hist && (SPEC_SPLIT_ACTIVE || pan_factor < 0.45))
             alpha = min(alpha * 2.0, 0.55);
         // (the suns: deterministic stratified rays so shadow-edge froxels never collapse to a single binary
         // ray on vehicle silhouettes or toggle VOLUME_EDGES when walking, while keeping smooth AIR_SUN_BEFORE /

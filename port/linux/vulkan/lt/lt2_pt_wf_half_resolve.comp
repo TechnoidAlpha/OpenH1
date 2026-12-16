@@ -193,7 +193,7 @@ float wf_pair_resolve(float w_sum, float pairs, float selected_target)
 }
 
 bool wf_needs_visibility(bool neighbor, bool glossy, uint meta, bool playable, uint owner,
-    ivec2 pixel, float t_max, bool is_sky, float dcam2)
+    ivec2 half_px, float t_max, bool is_sky, uint vis_stride)
 {
     if (neighbor)
         return true;
@@ -201,14 +201,16 @@ bool wf_needs_visibility(bool neighbor, bool glossy, uint meta, bool playable, u
         return false;
     if (!playable || lt2_first_person(owner) || (!is_sky && t_max < 0.12))
         return true;
-    if (dcam2 > 0.25)
+    if (vis_stride <= 1u)
         return true;
-    // Align visibility phase to the 8x8 half-res workgroup (16x16 full-res pixels) so
-    // 7/8 of static-BSP workgroups take the zero-ray path with 100% warp coherence.
-    uint phase8 = ((uint(pixel.x) >> 4u) & 3u) + (((uint(pixel.y) >> 4u) & 1u) << 2u) + own.seed.x;
-    if (dcam2 > 0.015 || owner != 0u)
-        return (phase8 & 1u) == 0u;
-    return (phase8 & 7u) == 0u;
+    // Fine 4x2 Bayer interleaving on half-res anchors (no 16x16 macro-block waves):
+    // bit 0 is a 1x1 half-res checkerboard (50%/frame when moving or on dynamic objects);
+    // modulo-8 refreshes every anchor once per 8 frames when truly stationary.
+    const uint b8[8] = uint[8](0u, 5u, 2u, 7u, 3u, 6u, 1u, 4u);
+    uint phase = b8[((uint(half_px.y) & 1u) << 2u) | (uint(half_px.x) & 3u)] + own.seed.x;
+    if (vis_stride <= 2u || owner != 0u)
+        return (phase & 1u) == 0u;
+    return (phase & 7u) == 0u;
 }
 
 // Single-pass previous-surface validation returning unpacked normals, depth, and optional ray
@@ -421,10 +423,16 @@ void main()
     HalfCam prev_cam = half_make_cam(pass.previous, pass.previous_corners);
     vec3 dcam_global = cur_cam.eye - prev_cam.eye;
     float dcam2_global = dot(dcam_global, dcam_global);
+    vec3 cur_fwd = cur_cam.axis * inversesqrt(max(dot(cur_cam.axis, cur_cam.axis), 1.0e-12));
+    vec3 prev_fwd = prev_cam.axis * inversesqrt(max(dot(prev_cam.axis, prev_cam.axis), 1.0e-12));
+    vec3 dfwd_global = cur_fwd - prev_fwd;
+    float rot2_global = dot(dfwd_global, dfwd_global);
     bool cam_still_global = all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
         all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
         all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
         all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
+    uint vis_stride_global = (dcam2_global > 0.04 || rot2_global > 0.0025) ? 1u
+        : ((dcam2_global > 1.0e-4 || rot2_global > 2.5e-5) ? 2u : 8u);
 
     bool want_spec_hist = spec_eligible && ((own.seed.w & WF_FLAG_SPEC_HISTORY) != 0u);
     bool want_gi_hist = gi_eligible && ((own.seed.w & WF_FLAG_GI_HISTORY) != 0u);
@@ -894,8 +902,9 @@ void main()
                 float n_thresh = first_person ? 0.65 : mix(0.55, 0.35, smoothstep(0.08, 0.30, v.roughness));
                 float plane_tol = max(0.03 * depth0, 0.03);
                 float depth_tol = (first_person ? 0.05 : 0.03) * max(depth0, 0.001);
-                // Keep full 2 taps on disoccluded/low-M pixels; trim to 1 tap on converged zero-W dark pixels.
-                int spec_taps = (c_M < 8u) ? 2 : 1;
+                // Keep full 2 taps on disoccluded/low-M, zero-W dark, or moving pixels;
+                // only trim to 1 tap when truly converged with valid radiance under a stationary camera.
+                int spec_taps = (c_M >= 8u && c_W > 0.0 && cam_still_global) ? 1 : 2;
                 for (int i = 0; i < spec_taps; ++i)
                 {
                     ivec2 nxy;
@@ -1035,7 +1044,7 @@ void main()
                     vec3 cand_rad = vec3(sel_L) * pt_specular(vs, wi) * ndl * sel_W;
                     float est_tmax = is_sky ? LT2_BAKE_REACH : max(dist_v - min(0.015, 0.02 * dist_v), 0.002);
                     if (wf_needs_visibility(picked_neighbor, true, spec_pos_packed.w,
-                        playable, v.owner, pixel, est_tmax, is_sky, dcam2_global))
+                        playable, v.owner, half_px, est_tmax, is_sky, vis_stride_global))
                     {
                         vec3 ray_dir = wi;
                         float t_max = LT2_BAKE_REACH;
@@ -1315,8 +1324,9 @@ void main()
                 float gi_sp_n_thresh = first_person ? 0.78 : 0.60;
                 float plane_tol = clamp(0.025 * depth0, 0.03, 0.75);
                 float depth_tol = 0.03 * max(depth0, 0.001);
-                // Keep full 2 taps on disoccluded/low-M pixels; trim to 1 tap on converged zero-W dark pixels.
-                int gi_taps = (c_M < 8u) ? 2 : 1;
+                // Keep full 2 taps on disoccluded/low-M, zero-W dark, or moving pixels;
+                // only trim to 1 tap when truly converged with valid radiance under a stationary camera.
+                int gi_taps = (c_M >= 8u && c_W > 0.0 && cam_still_global) ? 1 : 2;
                 for (int i = 0; i < gi_taps; ++i)
                 {
                     ivec2 nxy;
@@ -1447,7 +1457,7 @@ void main()
                     }
                     float est_tmax = is_sky ? LT2_BAKE_REACH : max(dist_v - min(0.015, 0.02 * dist_v), 0.002);
                     if (wf_needs_visibility(picked_neighbor, false, gi_pos_packed.w,
-                        playable, v.owner, pixel, est_tmax, is_sky, dcam2_global))
+                        playable, v.owner, half_px, est_tmax, is_sky, vis_stride_global))
                     {
                         vec3 ray_dir = wi;
                         float t_max = LT2_BAKE_REACH;

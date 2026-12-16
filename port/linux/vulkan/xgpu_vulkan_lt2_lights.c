@@ -1328,20 +1328,37 @@ static int lt2d_air_camera_smooth(const float cur[4][4], const float prev[4][4])
 	float c_d2 = cur[3][0] * cur[3][0] + cur[3][1] * cur[3][1] + cur[3][2] * cur[3][2];
 	float p_r2 = prev[2][0] * prev[2][0] + prev[2][1] * prev[2][1] + prev[2][2] * prev[2][2];
 	float p_d2 = prev[3][0] * prev[3][0] + prev[3][1] * prev[3][1] + prev[3][2] * prev[3][2];
-	float c_mr, c_md, p_mr, p_md, ca[3], pa[3], cl, pl, dot;
+	float c_mr, c_md, p_mr, p_md, ca[3], pa[3], cl, pl, cx, cy, cz, dot, rot_sin;
+	float cur_rx, prev_rx, cur_ry, prev_ry, fov_dx, fov_dy, fov_delta;
+	float cur_near, cur_far, prev_near, prev_far, dn, df, depth_range_delta;
 	float tan_h_cur, tan_h_prev, tan_v_cur, tan_v_prev;
 	int i;
 
-	/* Reject 1P<->3P vehicle enter/exit camera snaps and teleports (> 0.65 wu/frame). */
-	if (dx * dx + dy * dy + dz * dz > 0.65f * 0.65f)
+	/* Reject 1P<->3P vehicle enter/exit camera snaps and teleports (> 0.50 wu/frame). */
+	if (dx * dx + dy * dy + dz * dz > 0.50f * 0.50f)
 		return 0;
 	if (!(c_r2 > 1.0e-12f && c_d2 > 1.0e-12f && p_r2 > 1.0e-12f && p_d2 > 1.0e-12f))
 		return 0;
 	if (!(cur[0][3] > 0.0f && cur[1][3] > cur[0][3] && prev[0][3] > 0.0f && prev[1][3] > prev[0][3]))
 		return 0;
 	/* Reject near/far clip-plane jumps (affecting logarithmic slice mapping). */
-	if (fabsf(cur[0][3] - prev[0][3]) > 0.05f * prev[0][3] ||
-		fabsf(cur[1][3] - prev[1][3]) > 0.05f * prev[1][3])
+	cur_near = cur[0][3] > 1.0e-4f ? cur[0][3] : 1.0e-4f;
+	cur_far = cur[1][3] > 2.0f * cur_near ? cur[1][3] : 2.0f * cur_near;
+	prev_near = prev[0][3] > 1.0e-4f ? prev[0][3] : 1.0e-4f;
+	prev_far = prev[1][3] > 2.0f * prev_near ? prev[1][3] : 2.0f * prev_near;
+	dn = fabsf(cur_near - prev_near) / prev_near;
+	df = fabsf(cur_far - prev_far) / prev_far;
+	depth_range_delta = dn > df ? dn : df;
+	if (depth_range_delta > 0.05f)
+		return 0;
+	cur_rx = sqrtf(c_r2);
+	prev_rx = sqrtf(p_r2);
+	cur_ry = sqrtf(c_d2);
+	prev_ry = sqrtf(p_d2);
+	fov_dx = fabsf(cur_rx - prev_rx) / (prev_rx > 1.0e-5f ? prev_rx : 1.0e-5f);
+	fov_dy = fabsf(cur_ry - prev_ry) / (prev_ry > 1.0e-5f ? prev_ry : 1.0e-5f);
+	fov_delta = fov_dx > fov_dy ? fov_dx : fov_dy;
+	if (fov_delta > 0.03f)
 		return 0;
 	c_mr = (cur[1][0] * cur[2][0] + cur[1][1] * cur[2][1] + cur[1][2] * cur[2][2]) / c_r2;
 	c_md = (cur[1][0] * cur[3][0] + cur[1][1] * cur[3][1] + cur[1][2] * cur[3][2]) / c_d2;
@@ -1357,16 +1374,25 @@ static int lt2d_air_camera_smooth(const float cur[4][4], const float prev[4][4])
 	if (!(cl > 1.0e-8f && pl > 1.0e-8f))
 		return 0;
 	/* Reject FOV / projection snaps (vehicle mount, zoom/scope transitions). */
-	tan_h_cur = sqrtf(c_r2) / cl;
-	tan_h_prev = sqrtf(p_r2) / pl;
-	tan_v_cur = sqrtf(c_d2) / cl;
-	tan_v_prev = sqrtf(p_d2) / pl;
+	tan_h_cur = cur_rx / cl;
+	tan_h_prev = prev_rx / pl;
+	tan_v_cur = cur_ry / cl;
+	tan_v_prev = prev_ry / pl;
 	if (fabsf(tan_h_cur - tan_h_prev) > 0.03f * tan_h_prev ||
 		fabsf(tan_v_cur - tan_v_prev) > 0.03f * tan_v_prev)
 		return 0;
-	/* Reject sharp angular snaps (> ~9.9 deg/frame). */
-	dot = (ca[0] * pa[0] + ca[1] * pa[1] + ca[2] * pa[2]) / (cl * pl);
-	return dot > 0.985f;
+	/* Reject sharp angular snaps (rot_sin > 0.20, ~11.5 deg/frame, or > 90 deg flip). */
+	for (i = 0; i < 3; i++)
+	{
+		ca[i] /= cl;
+		pa[i] /= pl;
+	}
+	dot = ca[0] * pa[0] + ca[1] * pa[1] + ca[2] * pa[2];
+	cx = ca[1] * pa[2] - ca[2] * pa[1];
+	cy = ca[2] * pa[0] - ca[0] * pa[2];
+	cz = ca[0] * pa[1] - ca[1] * pa[0];
+	rot_sin = sqrtf(cx * cx + cy * cy + cz * cz);
+	return dot > 0.0f && rot_sin <= 0.20f;
 }
 
 static float lt2d_air_pan_factor(const float cur[4][4], const float prev[4][4])
@@ -1375,7 +1401,9 @@ static float lt2d_air_pan_factor(const float cur[4][4], const float prev[4][4])
 	float c_d2 = cur[3][0] * cur[3][0] + cur[3][1] * cur[3][1] + cur[3][2] * cur[3][2];
 	float p_r2 = prev[2][0] * prev[2][0] + prev[2][1] * prev[2][1] + prev[2][2] * prev[2][2];
 	float p_d2 = prev[3][0] * prev[3][0] + prev[3][1] * prev[3][1] + prev[3][2] * prev[3][2];
-	float c_mr, c_md, p_mr, p_md, ca[3], pa[3], cl, pl, cx, cy, cz, rot_sin, dx, dy, dz, move_dist, pf;
+	float c_mr, c_md, p_mr, p_md, ca[3], pa[3], cl, pl, cx, cy, cz, rot_sin, dx, dy, dz, move_dist;
+	float cur_rx, prev_rx, cur_ry, prev_ry, fov_dx, fov_dy, fov_delta;
+	float cur_near, cur_far, prev_near, prev_far, dn, df, depth_range_delta, pf;
 	int i;
 
 	if (!(c_r2 > 1.0e-12f && c_d2 > 1.0e-12f && p_r2 > 1.0e-12f && p_d2 > 1.0e-12f))
@@ -1406,7 +1434,25 @@ static float lt2d_air_pan_factor(const float cur[4][4], const float prev[4][4])
 	dy = cur[0][1] - prev[0][1];
 	dz = cur[0][2] - prev[0][2];
 	move_dist = sqrtf(dx * dx + dy * dy + dz * dz);
-	pf = rot_sin * 25.0f + move_dist * 1.5f;
+	cur_rx = sqrtf(c_r2);
+	prev_rx = sqrtf(p_r2);
+	if (prev_rx < 1.0e-5f)
+		prev_rx = 1.0e-5f;
+	cur_ry = sqrtf(c_d2);
+	prev_ry = sqrtf(p_d2);
+	if (prev_ry < 1.0e-5f)
+		prev_ry = 1.0e-5f;
+	fov_dx = fabsf(cur_rx - prev_rx) / prev_rx;
+	fov_dy = fabsf(cur_ry - prev_ry) / prev_ry;
+	fov_delta = fov_dx > fov_dy ? fov_dx : fov_dy;
+	cur_near = cur[0][3] > 1.0e-4f ? cur[0][3] : 1.0e-4f;
+	cur_far = cur[1][3] > 2.0f * cur_near ? cur[1][3] : 2.0f * cur_near;
+	prev_near = prev[0][3] > 1.0e-4f ? prev[0][3] : 1.0e-4f;
+	prev_far = prev[1][3] > 2.0f * prev_near ? prev[1][3] : 2.0f * prev_near;
+	dn = fabsf(cur_near - prev_near) / prev_near;
+	df = fabsf(cur_far - prev_far) / prev_far;
+	depth_range_delta = dn > df ? dn : df;
+	pf = rot_sin * 25.0f + move_dist * 1.5f + fov_delta * 20.0f + depth_range_delta * 10.0f;
 	return pf < 0.0f ? 0.0f : (pf > 1.0f ? 1.0f : pf);
 }
 
@@ -1602,14 +1648,14 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 			own->air[1] |= 4u;
 			if (cam_smooth)
 			{
-				struct xgpu_vulkan_capabilities caps;
 				float pf = lt2d_air_pan_factor(frame->pass->camera, frame->pass->previous);
 
-				xgpu_vulkan_capabilities(&caps);
-				if (!caps.pt_recommended)
+				if (pf < 0.15f)
 					stride = 8u;
+				else if (pf < 0.45f)
+					stride = 4u;
 				else
-					stride = (pf < 0.35f) ? 8u : 4u;
+					stride = 1u;
 			}
 		}
 		own->air[2] = stride;

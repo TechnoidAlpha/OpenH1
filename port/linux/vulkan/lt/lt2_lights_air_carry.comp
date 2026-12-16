@@ -95,14 +95,33 @@ void main()
         vec3 prev_axis_raw = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
         float rot_sin = length(cross(normalize(cur_axis_raw), normalize(prev_axis_raw)));
         float move_dist = length(pass.camera[0].xyz - pass.previous[0].xyz);
-        bool cam_still = rot_sin < 1.0e-5 && move_dist < 1.0e-4;
+        float cur_rx = length(pass.camera[2].xyz);
+        float prev_rx = max(length(pass.previous[2].xyz), 1.0e-5);
+        float cur_ry = length(pass.camera[3].xyz);
+        float prev_ry = max(length(pass.previous[3].xyz), 1.0e-5);
+        float fov_delta = max(abs(cur_rx - prev_rx) / prev_rx, abs(cur_ry - prev_ry) / prev_ry);
+        float cur_near = max(pass.camera[0].w, 1.0e-4);
+        float cur_far = max(pass.camera[1].w, 2.0 * cur_near);
+        float pnear = max(pass.previous[0].w, 1.0e-4);
+        float pfar = max(pass.previous[1].w, 2.0 * pnear);
+        float depth_range_delta = max(abs(cur_near - pnear) / pnear, abs(cur_far - pfar) / pfar);
+        bool cam_cut = pass.size.w != 0 || pass.history.x == 0.0 || own.air.x == 0u || (own.air.y & 16u) != 0u ||
+            fov_delta > 0.03 || depth_range_delta > 0.05 || move_dist > 0.5 || rot_sin > 0.20;
+        bool cam_still = !cam_cut && rot_sin < 1.0e-5 && move_dist < 1.0e-4 &&
+            fov_delta < 1.0e-4 && depth_range_delta < 1.0e-4;
 
         vec3 prev_sun0 = vec3(1.0), prev_e0 = vec3(0.0), prev_e1 = vec3(0.0);
         float prev_lamps = 0.0;
         bool hist_ok = false;
 
+        if (cam_cut)
+        {
+            need_active = true;
+            in_range = false;
+        }
+
         // Ultra-fast stationary path: 2-3 direct texelFetches, ZERO surface-clamp / trilinear reads!
-        if (cam_still)
+        if (in_range && cam_still)
         {
             vec4 h0 = texelFetch(lt2_float[AIR_HIST_BEFORE], texel, 0);
             vec4 ts = have_sun0 ? texelFetch(lt2_float[AIR_SUN_BEFORE], texel, 0) : vec4(1.0, 1.0, 1.0, prev_stamp);
@@ -130,7 +149,7 @@ void main()
 
         if (in_range)
         {
-            float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
+            float near = cur_near, far = cur_far;
             float log2_step = log2(far / near) / float(AIR_DEPTH);
             int column = texel.x, slice = texel.y / AIR_HEIGHT, row = texel.y - slice * AIR_HEIGHT;
             vec2 screen = (vec2(column, row) + 0.5) / vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
@@ -182,7 +201,6 @@ void main()
                 float along;
                 vec2 was = camera_screen(prev_axis_raw, pass.previous[2].xyz, pass.previous[3].xyz,
                     p - pass.previous[0].xyz, 1.0, along);
-                float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
                 if (along > pnear)
                 {
                     vec3 fc = vec3((was + 1.0) * 0.5 * vec2(AIR_WIDTH, AIR_HEIGHT),

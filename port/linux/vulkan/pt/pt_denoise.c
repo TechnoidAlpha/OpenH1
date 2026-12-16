@@ -79,7 +79,7 @@ static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 		return env_override;
 	if (!pt_recommended && frame_width <= 1280u)
 		return 2;
-	return 3;
+	return 4;
 }
 
 struct xgpu_vulkan_image *pt_denoise_run(
@@ -107,6 +107,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	static unsigned generation;
 	static uint64_t last;
 	static int valid, last_wf_surf;
+	static uint8_t len_fmt = XGPU_VULKAN_FORMAT_RG8;
 
 	uint64_t number;
 	uint32_t next;
@@ -207,8 +208,13 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 	reblur_diff[next] = xgpu_vulkan_lt2_image(reblur_diff[next], r11_fmt, frame->width, frame->height);
 	reblur_spec[next] = xgpu_vulkan_lt2_image(reblur_spec[next], r11_fmt, frame->width, frame->height);
-	reblur_mom[next] = xgpu_vulkan_lt2_image(reblur_mom[next], XGPU_VULKAN_FORMAT_RGBA8, frame->width, frame->height);
-	reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], XGPU_VULKAN_FORMAT_R8_UINT, frame->width, frame->height);
+	reblur_mom[next] = xgpu_vulkan_lt2_image(reblur_mom[next], XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], len_fmt, frame->width, frame->height);
+	if (len_fmt == XGPU_VULKAN_FORMAT_RG8 && reblur_len[next] && !xgpu_vulkan_image_storage(reblur_len[next]))
+	{
+		len_fmt = XGPU_VULKAN_FORMAT_RGBA8;
+		reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], len_fmt, frame->width, frame->height);
+	}
 	atrous_diff[0] = xgpu_vulkan_lt2_image(atrous_diff[0], r11_fmt, frame->width, frame->height);
 	atrous_diff[1] = xgpu_vulkan_lt2_image(atrous_diff[1], r11_fmt, frame->width, frame->height);
 	atrous_spec[0] = xgpu_vulkan_lt2_image(atrous_spec[0], r11_fmt, frame->width, frame->height);
@@ -259,20 +265,23 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		return NULL;
 	}
 
-	/* Unbind write-only Pass-1 persistent color slots & Pass-1-only prev guide before A-Trous
-	 * ping-pong; keep PT_IMG_REBLUR_MOM_CURR (t_hit_spec), PT_IMG_REBLUR_LEN_CURR (history
-	 * lengths), and PT_IMG_REBLUR_GUIDE (8B/px compact geometry guide) bound. */
+	/* Unbind write-only Pass-1 persistent color/moment slots & Pass-1-only prev guide before
+	 * A-Trous ping-pong; keep PT_IMG_REBLUR_LEN_CURR (RG8 history lengths + t_hit8) and
+	 * PT_IMG_REBLUR_GUIDE (8B/px compact geometry guide) bound. */
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_CURR, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_CURR, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_PREV, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_PREV, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 
 	/* Passes 2..N: Multi-pass A-Trous spatial denoising (+ fused compose on final pass).
-	 * Default 3-pass wide-radius schedule {1, 3, 7} (Pass 2 uses pentomino-tiled (6,3) cross
-	 * for 100% zero-hole r<=5 disk coverage / 225 unique px); HALO_REBLUR_PASSES=4 restores
-	 * {1, 2, 4, 8} for A/B comparison. Pass 0 reads directly from pristine reblur_diff/spec[next]
-	 * + atrous_var[0] and writes atrous_diff/spec[0] + atrous_var[1], preserving pre-A-Trous history. */
+	 * Default smooth overlapping 4-pass schedule {1, 2, 4, 8} (Pass 0 reads full 16B/px
+	 * WF_IMG_DI_SURF_CURR into LDS for exact 16-bit face normal, 8-bit roughness, and world
+	 * bump-normal specular edge-stopping; Pass 2 uses (+-4,+-4) diagonal cross);
+	 * HALO_REBLUR_PASSES=3 selects 3-pass {1, 3, 7} for A/B comparison. Pass 0 reads directly
+	 * from pristine reblur_diff/spec[next] + atrous_var[0] and writes atrous_diff/spec[0] +
+	 * atrous_var[1], preserving pre-A-Trous history. */
 	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
 	steps = (pass_count == 4) ? steps_4 : steps_3;
 	in_idx = 1;

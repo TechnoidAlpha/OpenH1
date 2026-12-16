@@ -5,15 +5,16 @@
 //     bit 0 (1): SPEC_FINAL_COMPOSE — final pass writing PT_IMG_LIGHT_NOW (interleaved or
 //                split-half) and optionally fusing opaque/sky compose into LT2_IMAGE_COMPOSE_OUT.
 //     bit 1 (2): SPEC_STEP1_LDS — Pass 0 (step 1) 9-tap 3x3 B3-spline + 3x3 Gaussian variance
-//                prefilter from a 2.4 KB 10x10 LDS tile (0 extra VRAM reads).
-//     bit 2 (4): SPEC_WIDE_DIAG — Pass 2 rotated cross (pentomino-tiled (6,3) cross for 3-pass
-//                {1,3,7} with 100% r<=5 zero-hole disk coverage / 225 unique px; (+-4,+-4) for
-//                4-pass {1,2,4,8} A/B mode).
-// - Push constant own.seed.z = integer A-Trous step_size (1, 3, 7 default; or 1, 2, 4, 8).
-// - Unified 8 B/px L2-hot PT_IMG_REBLUR_GUIDE across ALL passes (zero WF_IMG_DI_SURF_CURR
-//   or WF_IMG_PT_MAT cold G-buffer fetches).
-// - Matte-workgroup & matte-pixel specular skip (zero specular fetches/math/writes; rough
-//   glossy wide passes also skip PT_IMG_REBLUR_MOM_CURR).
+//                prefilter from a 3.2 KB 10x10 LDS tile using full 16 B/px WF_IMG_DI_SURF_CURR
+//                (exact 16-bit geometric face normal, 8-bit roughness, and world bump-normal
+//                specular edge-stopping).
+//     bit 2 (4): SPEC_WIDE_DIAG — Pass 2 rotated cross ((+-4,+-4) for default 4-pass {1,2,4,8};
+//                pentomino-tiled (6,3) cross for 3-pass {1,3,7} A/B override).
+// - Push constant own.seed.z = integer A-Trous step_size (1, 2, 4, 8 default; or 1, 3, 7).
+// - Wide passes (!SPEC_STEP1_LDS) decode from L2-hot 8 B/px PT_IMG_REBLUR_GUIDE; all passes read
+//   both history lengths and t_hit8 from a single 2 B/px RG8 PT_IMG_REBLUR_LEN_CURR fetch.
+// - Final pass (SPEC_FINAL_COMPOSE) re-modulates glossy specular by wf_spec_env_albedo() right
+//   before writing PT_IMG_LIGHT_NOW / fused compose (matte pixels skip WF_IMG_PT_MAT completely).
 // - Zero dynamically-indexed local const arrays (0 private-memory spills on RADV & NVIDIA).
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -45,8 +46,8 @@ float wf_luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 #include "lt2_pt_wf_compose.glsl"
 
-// 10x10 LDS tile used only in SPEC_STEP1_LDS (step == 1): 2,400 B total (dead-stripped on step >= 2).
-shared uvec2 s_guide[100];
+// 10x10 LDS tile used only in SPEC_STEP1_LDS (step == 1): 3,200 B total (dead-stripped on step >= 2).
+shared uvec4 s_surf[100];
 shared f16vec4 s_diff[100];
 shared f16vec4 s_spec[100];
 shared uint s_sg_flags[4];
@@ -83,6 +84,11 @@ float reblur_decode_len_s(uint e)
     return (hi <= 1u) ? float(hi) : float(hi) * 2.0;
 }
 
+uint reblur_unpack_len_pk(float u)
+{
+    return uint(clamp(round(u * 255.0), 0.0, 255.0));
+}
+
 // Must match reblur_pack_thit8() in lt2_pt_reblur_temporal.comp.
 float reblur_unpack_thit8(float u)
 {
@@ -90,6 +96,32 @@ float reblur_unpack_thit8(float u)
         return 0.0;
     float l = max(u * 255.0 - 1.0, 0.0) * (1.0 / 254.0);
     return exp2(l * 20.0 - 8.0);
+}
+
+// Bit-exact match with reblur_spec_env_albedo() in lt2_pt_reblur_temporal.comp and
+// wf_spec_env_albedo() in lt2_pt_wf_common.glsl. Re-modulates denoised specular irradiance
+// on final pass exit (only invoked on glossy pixels).
+vec3 reblur_spec_env_albedo(ivec2 px, uvec4 surf)
+{
+    if ((surf.y & 0x20u) == 0u)
+        return vec3(1.0);
+    uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, px);
+    if ((mat.y & (1u << 31u)) == 0u)
+        return vec3(1.0);
+    vec3 s0 = vec3(uvec3(mat.y, mat.y >> 10u, mat.y >> 20u) & 1023u) * (1.0 / 1023.0);
+    vec3 f0 = s0 * s0;
+    vec3 s90 = vec3(uvec3(mat.z, mat.z >> 10u, mat.z >> 20u) & 1023u) * (1.0 / 1023.0);
+    vec3 f90 = s90 * s90;
+    if (all(equal(max(f0, f90), vec3(0.0))))
+        return vec3(1.0);
+    vec3 n = lt2_unfold(unpackSnorm2x16(mat.x));
+    vec3 v = -lt2_pixel_ray(px, surf.w);
+    float nv = max(dot(n, v), 0.0);
+    float rough = float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0);
+    vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a + r.zw;
+    return max(clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0), vec3(0.04));
 }
 
 // Fast exact x^8 and x^16 via squarings (zero SFU pow).
@@ -124,12 +156,27 @@ void main()
 {
     ivec2 p;
     bool valid = lt2_pixel(p);
-    // All passes decode exclusively from L2-hot 8 B/px PT_IMG_REBLUR_GUIDE written by temporal pass.
-    uvec2 guide = valid ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, p).xy : uvec2(0u);
-    uint depth_bits = guide.x;
+    // Pass 0 (SPEC_STEP1_LDS) uses full 16 B/px WF_IMG_DI_SURF_CURR for exact 16-bit geometric
+    // face normal, 8-bit roughness, and world bump-normal specular edge-stopping; wide passes
+    // (!SPEC_STEP1_LDS) read L2-hot 8 B/px PT_IMG_REBLUR_GUIDE.
+    uvec4 surf = uvec4(0u);
+    uvec2 guide = uvec2(0u);
+    uint depth_bits = 0u;
+    if (SPEC_STEP1_LDS)
+    {
+        surf = valid ? lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p) : uvec4(0u);
+        depth_bits = surf.z;
+    }
+    else
+    {
+        guide = valid ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, p).xy : uvec2(0u);
+        depth_bits = guide.x;
+    }
     float depth = uintBitsToFloat(depth_bits);
     bool present = valid && depth_bits != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
-    bool px_has_spec = present && ((guide.y & 0x80000000u) != 0u);
+    bool px_has_spec = present && (SPEC_STEP1_LDS
+        ? (((surf.y & 0x60u) != 0u) || surf.w != 0u)
+        : ((guide.y & 0x80000000u) != 0u));
     bool fuse_compose = SPEC_FINAL_COMPOSE && ((own.seed.w & REBLUR_FLAG_COMPOSE_OUT) != 0u);
     bool interleaved_light = SPEC_FINAL_COMPOSE && ((own.seed.w & REBLUR_FLAG_INTERLEAVED) != 0u);
     ivec2 gloss = ivec2(pass.size.x, 0);
@@ -178,7 +225,7 @@ void main()
     if (SPEC_STEP1_LDS)
     {
         int self_idx = (ly + 1) * 10 + (lx + 1);
-        s_guide[self_idx] = present ? guide : uvec2(0u);
+        s_surf[self_idx] = present ? surf : uvec4(0u);
         s_diff[self_idx] = present
             ? f16vec4(clamp(center_diff_rgb, vec3(0.0), vec3(65000.0)), min(center_var_d, 65000.0))
             : f16vec4(0.0hf);
@@ -218,9 +265,9 @@ void main()
             int bidx = by * 10 + bx;
             if (reblur_inside(bq, pass.rectangle))
             {
-                uvec2 bg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, bq).xy;
-                s_guide[bidx] = bg;
-                if (bg.x != 0u)
+                uvec4 bs = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, bq);
+                s_surf[bidx] = bs;
+                if (bs.z != 0u)
                 {
                     vec3 bd = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, bq).rgb;
                     vec2 bv = lt2_fetch(PT_IMG_ATROUS_VAR_IN, bq).rg;
@@ -228,7 +275,7 @@ void main()
                         min(max(bv.x, 0.0), 65000.0));
                     if (wg_spec)
                     {
-                        if ((bg.y & 0x80000000u) != 0u)
+                        if (((bs.y & 0x60u) != 0u) || bs.w != 0u)
                         {
                             vec3 bsp = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, bq).rgb;
                             s_spec[bidx] = f16vec4(clamp(bsp, vec3(0.0), vec3(65000.0)),
@@ -247,7 +294,7 @@ void main()
             }
             else
             {
-                s_guide[bidx] = uvec2(0u);
+                s_surf[bidx] = uvec4(0u);
                 s_diff[bidx] = f16vec4(0.0hf);
                 if (wg_spec)
                     s_spec[bidx] = f16vec4(0.0hf);
@@ -283,23 +330,49 @@ void main()
         return;
     }
 
-    // ---------- Center surface decode from 8 B/px PT_IMG_REBLUR_GUIDE ----------
+    // ---------- Center surface decode ----------
     const f16vec3 luma16 = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
-    uint self_oct_pk16 = guide.y & 0xFFFFu;
-    uint self_id_bits = guide.y & 0x07FF0000u;
-    uint owner5 = (guide.y >> 22u) & 0x1Fu;
-    bool world = (owner5 == 0u);
-    bool is_fp = (owner5 == 31u);
-    uint center_owner = is_fp ? LT2_RECEIVER_FIRST_PERSON : (world ? 0u : 1u);
-    float16_t roughness = float16_t(float((guide.y >> 27u) & 0xFu) * (1.0 / 15.0));
-    f16vec3 face = f16vec3(lt2_unfold(unpackSnorm4x8(guide.y).xy));
+    uint self_oct_pk16 = 0u;
+    uint self_id_bits = 0u;
+    uint self_mat_tag = 0u;
+    uint self_bump16 = 0u;
+    bool world;
+    bool is_fp;
+    uint center_owner;
+    float16_t roughness;
+    f16vec3 face;
+    if (SPEC_STEP1_LDS)
+    {
+        world = (surf.w == 0u);
+        is_fp = lt2_first_person(surf.w);
+        center_owner = surf.w;
+        self_mat_tag = surf.y & 0x3Fu;
+        self_bump16 = surf.y >> 16u;
+        roughness = float16_t(float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0));
+        face = f16vec3(lt2_unfold(unpackSnorm2x16(surf.x)));
+    }
+    else
+    {
+        self_oct_pk16 = guide.y & 0xFFFFu;
+        self_id_bits = guide.y & 0x07FF0000u;
+        uint owner5 = (guide.y >> 22u) & 0x1Fu;
+        world = (owner5 == 0u);
+        is_fp = (owner5 == 31u);
+        center_owner = is_fp ? LT2_RECEIVER_FIRST_PERSON : (world ? 0u : 1u);
+        roughness = float16_t(float((guide.y >> 27u) & 0xFu) * (1.0 / 15.0));
+        face = f16vec3(lt2_unfold(unpackSnorm4x8(guide.y).xy));
+    }
 
-    // Issue len_pk & (only when needed) mom_w early so they overlap with LDS variance prefilter / basis ALU.
-    // Matte pixels skip PT_IMG_REBLUR_MOM_CURR on ALL passes; rough glossy pixels (r >= 0.22 => min_hf == 0.85,
-    // rough_factor == 1.0 => spec_pass_w == 1.0) also skip it on all wide passes (!SPEC_STEP1_LDS).
-    uint len_pk = lt2_fetch_uint(PT_IMG_REBLUR_LEN_CURR, p).x;
-    bool need_thit = px_has_spec && (SPEC_STEP1_LDS || roughness < 0.22hf);
-    float mom_thit_u = need_thit ? lt2_fetch(PT_IMG_REBLUR_MOM_CURR, p).w : 0.0;
+    // Single 2 B/px RG8 fetch provides BOTH packed history lengths (.r) and t_hit8 (.g),
+    // eliminating the PT_IMG_REBLUR_MOM_CURR fetch on every glossy pixel across all passes.
+    vec2 len_th = lt2_fetch(PT_IMG_REBLUR_LEN_CURR, p).rg;
+    uint len_pk = reblur_unpack_len_pk(len_th.x);
+    float mom_thit_u = len_th.y;
+    if (SPEC_STEP1_LDS && !world && ((len_pk >> 4u) == 0u))
+        px_has_spec = false;
+    f16vec3 wbump = (SPEC_STEP1_LDS && world && px_has_spec)
+        ? f16vec3(lt2_unfold(unpackSnorm4x8(self_bump16).xy))
+        : face;
 
     int step_size = max(int(own.seed.z), 1);
 
@@ -498,11 +571,15 @@ void main()
     float sum_vs = (w_center * w_center) * center_var_s;
 
     // ---------- A-Trous bilateral filter ----------
-    // Pass 0 (SPEC_STEP1_LDS): full 9-tap 3x3 B3-spline 100% from 10x10 LDS tile.
-    // Wide passes (!SPEC_STEP1_LDS): 5-tap sparse cross (cardinal on step 2/3/8; pentomino-tiled
-    // (6,3) cross on step 7 or (+-4,+-4) diagonal on step 4) with prefetched guides & overlapped fetches.
+    // Pass 0 (SPEC_STEP1_LDS): full 9-tap 3x3 B3-spline 100% from 10x10 LDS tile with exact
+    // 16-bit face normal, 8-bit roughness, and world bump-normal specular edge-stopping.
+    // Wide passes (!SPEC_STEP1_LDS): 5-tap sparse cross (cardinal on step 2/3/8; (+-4,+-4) diagonal
+    // on step 4 or pentomino-tiled (6,3) cross on step 7) with prefetched 8B/px guides.
     if (SPEC_STEP1_LDS)
     {
+        float bump_exp_s = (world && filter_spec)
+            ? mix(24.0, 2.0, smoothstep(0.05, 0.45, float(roughness)))
+            : 0.0;
         for (int dy = -1; dy <= 1; ++dy)
         {
             float wy = (dy == 0) ? 0.5 : 0.25;
@@ -513,16 +590,15 @@ void main()
                 if (dx == 0 && dy == 0)
                     continue;
                 int nidx = row + (lx + 1 + dx);
-                uvec2 qg = s_guide[nidx];
-                if (qg.x == 0u || (qg.y & 0x07FF0000u) != self_id_bits)
+                uvec4 qs = s_surf[nidx];
+                if (qs.z == 0u || qs.w != surf.w || (qs.y & 0x3Fu) != self_mat_tag)
                     continue;
 
-                float q_depth = uintBitsToFloat(qg.x);
+                float q_depth = uintBitsToFloat(qs.z);
                 if (abs(q_depth - depth) > max_depth_jump)
                     continue;
 
-                uint q_oct_pk16 = qg.y & 0xFFFFu;
-                f16vec3 fq = (q_oct_pk16 == self_oct_pk16) ? face : f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy));
+                f16vec3 fq = (qs.x == surf.x) ? face : f16vec3(lt2_unfold(unpackSnorm2x16(qs.x)));
                 float fdot = max(float(dot(face, fq)), 0.0);
                 if (fdot < min_fdot)
                     continue;
@@ -556,15 +632,26 @@ void main()
                     sum_vd += (wd * wd) * float(q_diff_v.a);
                 sum_wd += wd;
 
-                if (filter_spec && (qg.y & 0x80000000u) != 0u)
+                if (filter_spec && (((qs.y & 0x60u) != 0u) || qs.w != 0u))
                 {
-                    float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
+                    float16_t q_rough = float16_t(float((qs.y >> 7u) & 0xFFu) * (1.0 / 255.0));
                     float log_rough = -abs(float(roughness - q_rough)) * inv_rough_sigma_ln2;
+                    float log_bump_s = 0.0;
+                    if (world)
+                    {
+                        uint q_bump16 = qs.y >> 16u;
+                        if (q_bump16 != self_bump16)
+                        {
+                            f16vec3 qbump = f16vec3(lt2_unfold(unpackSnorm4x8(q_bump16).xy));
+                            float bdot = max(float(dot(wbump, qbump)), 1.0e-4);
+                            log_bump_s = bump_exp_s * log2(bdot);
+                        }
+                    }
                     f16vec4 q_spec_v = s_spec[nidx];
                     f16vec3 q_spec = q_spec_v.rgb;
                     float ys_q = float(dot(q_spec, luma16));
                     float log_lum_s = reblur_log_lum_w(y_p_s, ys_q, rel_s_lo, std_s_base, phi_s, inv_phi_s_base);
-                    float ws = kw_face * exp2(log_plane + log_rough + log_lum_s);
+                    float ws = kw_face * exp2(log_plane + log_rough + log_bump_s + log_lum_s);
                     sum_s += float16_t(ws) * q_spec;
                     if (!SPEC_FINAL_COMPOSE)
                         sum_vs += (ws * ws) * float(q_spec_v.a);
@@ -694,6 +781,16 @@ void main()
     }
     else
     {
+        // Re-modulate denoised specular irradiance by Karis EnvBRDF albedo (wf_spec_env_albedo)
+        // on glossy pixels BEFORE writing PT_IMG_LIGHT_NOW and before fused compose; matte pixels
+        // skip WF_IMG_DI_SURF_CURR and WF_IMG_PT_MAT completely.
+        if (px_has_spec)
+        {
+            uvec4 surf_m = SPEC_STEP1_LDS ? surf : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p);
+            spec_out *= reblur_spec_env_albedo(p, surf_m);
+            if (any(isnan(spec_out)) || any(isinf(spec_out))) spec_out = vec3(0.0);
+            spec_out = clamp(spec_out, vec3(0.0), vec3(65000.0));
+        }
         ivec2 w_d = interleaved_light ? ivec2(p.x << 1, p.y) : p;
         imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_d, vec4(diff_out, 0.0));
         if (!fuse_compose)
