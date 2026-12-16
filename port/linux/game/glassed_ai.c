@@ -171,8 +171,8 @@ static struct unit_datum *glassed_ai_tracked_unit(
 		_object_mask_biped);
 }
 
-/* the object one of the followed units (by absolute index: an attacker's
-record is compared whatever form it keeps) */
+/* the object one of the followed units (whole handles, salt and all: an
+object made later in a followed unit's freed slot is not one) */
 static boolean glassed_ai_is_tracked(
 	long object_index)
 {
@@ -180,7 +180,7 @@ static boolean glassed_ai_is_tracked(
 
 	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
 	{
-		if (glassed_ai_absolute(glassed_ai.tracked_unit[tracked]) == glassed_ai_absolute(object_index))
+		if (glassed_ai.tracked_unit[tracked] == object_index)
 			return TRUE;
 	}
 	return FALSE;
