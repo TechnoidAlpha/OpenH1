@@ -7,12 +7,14 @@ update again on that machine, and its host may place one of the level's
 encounters, and puts its players on teams of their own past the AI's. Every
 other game keeps the AI off and the players' teams as before.
 
-The rule: the test is the host's. A client of a distributed game refuses its
-own HALO_GLASSED_AI_TEST (one log line) and plays as with the test off, so a
-client's switch never sets a team the host did not. A client cannot learn
-the host's switch (nothing on the wire carries it), so with the test on the
-host, a client still keeps the AI's gate shut and each player on its slot's
-team: the test is for one machine. */
+The rule: the test is one machine's, so host and client never disagree on a
+player's team. A client of a distributed game refuses its own
+HALO_GLASSED_AI_TEST (one log line): its switch never sets a team the host
+did not. Nothing on the wire carries the host's switch to a client, so a
+host with another machine in its game at the new map refuses the test too
+(one line), and every machine keeps the AI's gate shut and each player on
+its slot's team. A machine that joins after the new map is not looked
+for: the test's runs have no such join. */
 #ifndef HALO_GLASSED_AI_H
 #define HALO_GLASSED_AI_H
 

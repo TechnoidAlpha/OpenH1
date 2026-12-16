@@ -15,8 +15,9 @@ HALO_GLASSED_AI_TEST=none|<encounter>[:<delay>] turns the test on (none:
 the gate opens and nothing is placed); HALO_GLASSED_AI_KILL=<seconds> has
 the host kill one placed unit that many seconds after the placement (below).
 A value glassed_ai_rules.c refuses logs one line and leaves the test off.
-The test is the host's: a client of a distributed game refuses its own
-switch with one line and plays as with the test off (glassed_ai.h).
+The test is one machine's: a client of a distributed game refuses its own
+switch, and so does a host with another machine in its game, each with one
+line, and plays as with the test off (glassed_ai.h).
 
 With an encounter named, the host places it once, <delay> seconds after
 PLAY begins, as a script's ai_place would (encounter_create, which needs
@@ -72,6 +73,7 @@ logs are compared by stay as they are.
 #include "math/real_math.h"
 #include "memory/data.h"
 #include "networking/network_game_globals.h"
+#include "networking/network_server_manager.h"
 #include "objects/objects.h"
 #include "scenario/scenario.h"
 #include "scenario/scenario_definitions.h"
@@ -627,6 +629,8 @@ void glassed_ai_new_map(
 	long kill_seconds = 0;
 	char shown[GLASSED_AI_SHOWN_MAXIMUM + 1];
 	boolean cut;
+	struct network_game_server *server;
+	long remote;
 
 	glassed_ai_clear();
 	if (!royale_glassed())
@@ -639,6 +643,17 @@ void glassed_ai_new_map(
 	{
 		platform_log("glassed ai: HALO_GLASSED_AI_TEST ignored on a client of a distributed game: the test is the host's"
 			" alone; this machine keeps the AI off and each player on its slot's team");
+		return;
+	}
+	/* (and a host with a client: a client cannot learn the host's switch, so
+	the host keeps the teams the client puts its players on) */
+	server = global_network_game_server_get();
+	remote = server ? network_game_server_port_remote_machine_count(server, FALSE) : 0;
+	if (remote > 0)
+	{
+		platform_log("glassed ai: HALO_GLASSED_AI_TEST ignored: %ld other machine%s in this game, and the test is one"
+			" machine's; the AI stays off and each player on its slot's team, as on the other machines", remote,
+			remote == 1 ? "" : "s");
 		return;
 	}
 	if (!glassed_ai_test_parse(test_value, &test))
