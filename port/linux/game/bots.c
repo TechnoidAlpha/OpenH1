@@ -152,6 +152,8 @@ and each bot's kills and deaths; debug.bot_trace logs each bot's state.
 #include "duel.h"
 #include "bots_royale.h"
 #include "bots_command.h"
+#include "glassed_ai.h"
+#include "glassed_ai_rules.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -701,6 +703,15 @@ struct bots_bot
 	shot it last took the way of, and where it put the shooter then */
 	long shots_heard_tick;
 	real_point3d shots_point;
+
+	/* (a Glassed game with its Covenant) the Covenant's unit it fights
+	(bots_bot_fight_covenant), NONE for none: when it last saw it and when
+	it first did, its reaction to it, and its next look for one */
+	long covenant_unit_index;
+	long covenant_seen_tick;
+	long covenant_first_seen_tick;
+	long covenant_reaction_ticks;
+	long covenant_look_tick;
 };
 
 /* ---------- globals */
@@ -4817,6 +4828,7 @@ static void bots_bot_reset(struct bots_bot *bot, long player_index, long bot_ind
 	bot->tally_camo_state = NONE;
 	bot->tally_band = NONE;
 	bot->shots_heard_tick = NONE;
+	bot->covenant_unit_index = NONE;
 	bot->throw_tick = bot->blow_tick = -TICKS_PER_SECOND * 10;
 	bot->form = 1.0f + bots_random_signed(bot) * 0.2f;
 	bot->vehicle_shunned_index = NONE;
@@ -6370,6 +6382,147 @@ static boolean bots_bot_fire_back(struct bots_bot *bot, struct bots_tick *tick)
 		{
 			bot->burst_until_tick = now + skill->burst_ticks;
 			bot->pause_until_tick = bot->burst_until_tick + skill->pause_ticks * 2;
+			tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
+		}
+	}
+	bots_strafe(bot, skill, FALSE, now);
+	tick->fighting = TRUE;
+	tick->target_distance = distance;
+	tick->moving = TRUE;
+	tick->move_direction = (real)atan2(dy, dx) + BOTS_PI * 0.5f * bot->strafe_sign;
+	tick->throttle_scale = 1.0f;
+	return TRUE;
+}
+
+/* (a Glassed game with its Covenant on, glassed_ai.c) with no player in
+sight: the Covenant's unit it sees as it sees a player (within its skill's
+sight, in its view unless close by or it was hurt, a line of sight to it;
+the one it fights a little further and kept before others), on foot with a
+weapon to fire, fought as a player fights one it sees: taken in after its
+reaction, its aim's error from the first look settling (bots_aim_settle),
+fired at in bursts while the aim is on it, strafing. Looked for every
+sixth tick. Nothing here takes a random number while no unit is in sight,
+so a game without the Covenant plays as before. TRUE while it fights */
+static boolean bots_bot_fight_covenant(struct bots_bot *bot, struct bots_tick *tick)
+{
+	struct bots_skill_definition const *skill = tick->skill;
+	long const *units;
+	short count = glassed_ai_covenant_units(&units);
+	long now = tick->now;
+	struct object_datum *target;
+	real dx, dy, dz, horizontal, distance, yaw_off, pitch_off, cone;
+	real_point3d const *eye;
+
+	if (count == 0 || bot->smooth || tick->weapon_index == NONE || tick->vehicle_index != NONE ||
+		bots_weapon_empty(tick->weapon_index) || bots_objectives_carrying(bot->player_index) ||
+		(bot->target_player_index != NONE && now - bot->target_seen_tick <= TICKS_PER_SECOND / 2))
+	{
+		bot->covenant_unit_index = NONE;
+		return FALSE;
+	}
+	eye = bots_tick_eye(tick);
+	if (now >= bot->covenant_look_tick)
+	{
+		boolean hurt = now - bot->hurt_tick < TICKS_PER_SECOND * 2;
+		real half_view = 0.5f * skill->field_of_view_degrees * BOTS_DEGREES;
+		long best = NONE;
+		real best_score = 0.0f;
+		short index;
+
+		bot->covenant_look_tick = now + 6;
+		for (index = 0; index < count; index++)
+		{
+			struct unit_datum *unit = (struct unit_datum *)object_try_and_get_and_verify_type(units[index],
+				_object_mask_biped);
+			boolean fought = units[index] == bot->covenant_unit_index;
+			real_point3d point;
+			real bearing, score;
+
+			if (!unit || !glassed_ai_bot_may_fight(TRUE, TEST_FLAG(unit->object.damage_flags, _object_dead_bit),
+				unit->unit.player_index, unit->object.owner_team_index))
+			{
+				continue;
+			}
+			point = unit->object.bounding_sphere_center;
+			distance = bots_distance3d(eye, &point);
+			if (distance > skill->sight_distance * (fought ? 1.25f : 1.0f))
+				continue;
+			bearing = (real)fabs(bots_angle_difference((real)atan2(point.y - eye->y, point.x - eye->x), bot->yaw));
+			if (bearing > half_view && distance > 3.0f && !hurt && !fought)
+				continue;
+			score = distance + bearing * 4.0f - (fought ? 6.0f : 0.0f);
+			if ((best != NONE && score >= best_score) ||
+				!bots_line_of_sight(tick->player->unit_index, eye, &point, units[index]))
+			{
+				continue;
+			}
+			best = units[index];
+			best_score = score;
+		}
+		if (best != NONE)
+		{
+			/* (a new one: the aim's error as it first turns to it) */
+			if (best != bot->covenant_unit_index || now - bot->covenant_seen_tick > TICKS_PER_SECOND * 2)
+			{
+				real error = skill->aim_error_degrees * BOTS_DEGREES;
+
+				bot->covenant_first_seen_tick = now;
+				bot->covenant_reaction_ticks = bots_reaction_ticks(bot, skill);
+				bot->aim_error_yaw = bots_random_signed(bot) * error;
+				bot->aim_error_pitch = bots_random_signed(bot) * error * 0.6f;
+			}
+			bot->covenant_unit_index = best;
+			bot->covenant_seen_tick = now;
+		}
+	}
+	if (bot->covenant_unit_index == NONE || now - bot->covenant_seen_tick > TICKS_PER_SECOND / 2 ||
+		now - bot->covenant_first_seen_tick < bot->covenant_reaction_ticks)
+	{
+		return FALSE;
+	}
+	target = object_try_and_get_and_verify_type(bot->covenant_unit_index, _object_mask_biped);
+	if (!target || TEST_FLAG(target->object.damage_flags, _object_dead_bit))
+	{
+		bot->covenant_unit_index = NONE;
+		return FALSE;
+	}
+	dx = target->object.bounding_sphere_center.x - eye->x;
+	dy = target->object.bounding_sphere_center.y - eye->y;
+	dz = target->object.bounding_sphere_center.z - eye->z;
+	horizontal = (real)sqrt(dx * dx + dy * dy);
+	distance = (real)sqrt(dx * dx + dy * dy + dz * dz);
+	bots_aim_settle(bot, skill, 1.0f, 1.0f, 0.0f);
+	yaw_off = bots_angle_difference((real)atan2(dy, dx) + bot->aim_error_yaw + bot->wander_yaw, bot->yaw);
+	pitch_off = (real)atan2(dz, horizontal) + bot->aim_error_pitch + bot->wander_pitch - bot->pitch;
+	bots_turn(bot, yaw_off, pitch_off, skill->turn_degrees_per_tick * BOTS_DEGREES, skill->aim_frequency,
+		skill->aim_damping, 0.0f, 0.0f);
+	/* (fired while the aim is on it: its body's width either side) */
+	yaw_off = (real)fabs(bots_angle_difference((real)atan2(dy, dx), bot->yaw));
+	pitch_off = (real)fabs((real)atan2(dz, horizontal) - bot->pitch);
+	cone = (real)atan(MAX(target->object.bounding_sphere_radius, 0.3f) / MAX(distance, 0.5f)) * skill->fire_cone + 0.01f;
+	if (yaw_off < cone && pitch_off < cone * 1.5f &&
+		(bots_weapon_kind(weapon_get(tick->weapon_index)->definition_index)->family != _bots_family_explosive ||
+			(distance >= 4.5f && bots_explosive_clear(tick->player->unit_index, eye, bot->yaw, bot->pitch, 4.5f))))
+	{
+		short tap_ticks = bots_weapon_tap_ticks(tick->weapon_index);
+
+		if (tap_ticks > 0)
+		{
+			if (now >= bot->burst_until_tick)
+			{
+				tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
+				bot->burst_until_tick = now + tap_ticks + skill->pause_ticks;
+				bot->tap_release_tick = now + MIN(BOTS_PRESS_TICKS, tap_ticks - 1);
+			}
+			else if (now < bot->tap_release_tick)
+				tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
+		}
+		else if (now < bot->burst_until_tick)
+			tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
+		else if (now >= bot->pause_until_tick)
+		{
+			bot->burst_until_tick = now + skill->burst_ticks;
+			bot->pause_until_tick = bot->burst_until_tick + skill->pause_ticks;
 			tick->flags |= FLAG(_unit_control_weapon_primary_trigger_bit);
 		}
 	}
@@ -8360,9 +8513,10 @@ static void bots_bot_update(struct bots_bot *bot, long bot_index, struct player_
 				FLAG(_unit_control_weapon_secondary_trigger_bit));
 		}
 	}
-	/* (a camouflaged enemy it lost firing at it: fired back at) */
-	else
-		bots_bot_fire_back(bot, &tick);
+	/* (a camouflaged enemy it lost firing at it: fired back at; else, in a
+	Glassed game with its Covenant, a Covenant unit in sight fought) */
+	else if (!bots_bot_fire_back(bot, &tick))
+		bots_bot_fight_covenant(bot, &tick);
 	/* (in a vehicle, bots.vehicles: driving or riding) */
 	if (!bot->smooth && tick.vehicle_index != NONE)
 		bots_bot_vehicle(bot, &tick);
