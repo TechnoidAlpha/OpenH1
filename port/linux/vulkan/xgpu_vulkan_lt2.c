@@ -315,7 +315,7 @@ static struct
 	uint32_t probe_xy;
 	struct xgpu_vulkan_buffer *probe[4];
 	uint64_t probe_serial[4];
-	uint32_t wf_stripe_rows, wf_stripe_pixels, wf_stripe_rays, wf_ray_order_rays;
+	uint32_t wf_stripe_rows, wf_stripe_pixels, wf_stripe_rays, wf_stripe_hits, wf_ray_order_rays;
 	int wf_stripe_explicit;
 	uint32_t logged_width, logged_height, logged_full_width, logged_full_height;
 	uint32_t number;
@@ -620,7 +620,7 @@ int xgpu_vulkan_pt_on(void)
 			pt.regir_vis_parity = pt.regir_vis_valid = pt.regir_vis_window_frames = pt.regir_pvs_valid = 0;
 			pt.regir_async_has_pvs = 0;
 			pt.regir_async_pvs_gen = pt.regir_pvs_gen = 0;
-			pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_ray_order_rays = 0;
+			pt.wf_stripe_pixels = pt.wf_stripe_rays = pt.wf_stripe_hits = pt.wf_ray_order_rays = 0;
 			pt.di_valid = pt.sharc_valid = pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
 			pt.lamp_grid_c0_valid = pt.lamp_grid_c0_building = pt.lamp_grid_c0_slice = pt.lamp_grid_c0_slot = 0;
 			pt.lamp_grid_fast = pt.sharc_adapt_frames = 0;
@@ -4283,7 +4283,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	const int img_spec_res_rad_curr = LT2_IMAGE_OWN_STILL + 7;
 	uint32_t rect_w = (uint32_t)(frame->rectangle[2] - frame->rectangle[0]);
 	uint32_t rect_h = (uint32_t)(frame->rectangle[3] - frame->rectangle[1]);
-	uint32_t stripe_h, stripe_pixels, max_rays, y0;
+	uint32_t stripe_h, stripe_pixels, di_pixels, max_rays, hits_cap, y0;
 	uint32_t spp;
 	uint64_t number = xgpu_vulkan_frame_number(), generation = xgpu_vulkan_lt2_bake_lamps_generation();
 	int frame_history = pt_di_continues(frame, number, generation);
@@ -4370,34 +4370,52 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	use_quad_di = use_half_resolve && use_checker_di && pt_native_gbuf && pt.di_quad;
 	/* Wave 67 / Beta 2: Size transient wavefront SSBOs tightly to the active DI/raygen grid.
 	 * - 2x2 rotating-quad mode (quad_di): wf_pmap_index() compacts PIXEL_MAP to (half_w * half_h)
-	 *   and bounce/di_vis/half_vis queues need at most (half_w * half_h * max(2, spp)) entries
-	 *   (4K: 1.11 GiB -> 277 MiB, SoA plane stride 4x smaller).
+	 *   and bounce/di_vis/half_vis job queues need at most (half_w * half_h * max(2, spp)) entries.
 	 * - 2x1 checkerboard mode (checker_di, non-quad): wf_pmap_index() stays full-res (rect_w * stripe_h),
-	 *   but only di_w * stripe_h = ((rect_w + 1) / 2) * stripe_h active threads run Stage 1B/2A,
-	 *   so bounce rays <= di_pixels * spp, di_vis jobs = max_rays >> 1 >= di_pixels, and di_vis rays
-	 *   <= di_pixels * max(2, spp). Shrinking max_rays 2x cuts 4K scratch from 1.11 GiB -> 570 MiB
-	 *   (with ray_sort: 1.17 GiB -> 601 MiB) and halves SoA plane stride (66.4 MB -> 33.2 MB) for L2/TLB. */
+	 *   while active threads are di_pixels = ((rect_w + 1) / 2) * stripe_h.
+	 * - WF_BUF_HITS (24 B/ray) carries compacted DI visibility rays (sun + static lamp + up to 4
+	 *   changing lights = up to 7 rays/px in 25-player outdoor firefights), so size hits_cap
+	 *   independently to 4-5x di_pixels (25-bit ray_base up to 33.5M rays) while keeping WF_BUF_RAYS,
+	 *   WF_BUF_RESULTS, WF_BUF_MODEL_META, and SoA plane strides at compact max_rays. */
 	if (use_quad_di)
 	{
 		uint32_t qw = (rect_w + 1u) / 2u;
 		uint32_t qh = (rect_h + 1u) / 2u;
 		uint32_t qspp = spp < 2u ? 2u : spp;
 
-		stripe_pixels = qw * qh;
-		max_rays = stripe_pixels * qspp;
+		di_pixels = qw * qh;
+		stripe_pixels = di_pixels;
+		max_rays = di_pixels * qspp;
 	}
 	else if (use_checker_di)
 	{
 		uint32_t cw = (rect_w + 1u) / 2u;
 		uint32_t cspp = spp < 2u ? 2u : spp;
 
+		di_pixels = cw * stripe_h;
 		stripe_pixels = rect_w * stripe_h;
-		max_rays = cw * stripe_h * cspp;
+		max_rays = di_pixels * cspp;
 	}
 	else
 	{
-		stripe_pixels = rect_w * stripe_h;
-		max_rays = stripe_pixels * spp;
+		uint32_t fspp = (pt.unified_di_on && !use_fused_di && spp < 2u) ? 2u : spp;
+
+		di_pixels = rect_w * stripe_h;
+		stripe_pixels = di_pixels;
+		max_rays = di_pixels * fspp;
+	}
+	{
+		uint32_t di_vis_mult = (lt2.local_vram >= (12ull << 30)) ? 5u : 4u;
+		uint64_t hits_cap64 = (uint64_t)di_pixels * di_vis_mult;
+		uint64_t max_hit_cap = lt2.max_storage_buffer_range / PT_WF_HIT_BYTES;
+
+		if (hits_cap64 < max_rays)
+			hits_cap64 = max_rays;
+		if (hits_cap64 > 0x01FFFFFFull)
+			hits_cap64 = 0x01FFFFFFull;
+		if (max_hit_cap > 0u && hits_cap64 > max_hit_cap)
+			hits_cap64 = max_hit_cap;
+		hits_cap = (uint32_t)hits_cap64;
 	}
 	if (!pt.wf_counts)
 	{
@@ -4409,11 +4427,12 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			return 0;
 	}
 	if (pt.wf_stripe_pixels < stripe_pixels || pt.wf_stripe_rays < max_rays ||
-		pt.wf_stripe_rays >= max_rays * 2u)
+		pt.wf_stripe_rays >= max_rays * 2u || pt.wf_stripe_hits < hits_cap ||
+		pt.wf_stripe_hits >= hits_cap * 2u)
 	{
 		struct xgpu_vulkan_buffer *pm = xgpu_vulkan_lt2_buffer((uint64_t)stripe_pixels * 4u);
 		struct xgpu_vulkan_buffer *ry = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_RAY_BYTES);
-		struct xgpu_vulkan_buffer *hb = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_HIT_BYTES);
+		struct xgpu_vulkan_buffer *hb = xgpu_vulkan_lt2_buffer((uint64_t)hits_cap * PT_WF_HIT_BYTES);
 		struct xgpu_vulkan_buffer *hm = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_MODEL_BYTES);
 		struct xgpu_vulkan_buffer *rs = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_RESULT_BYTES);
 
@@ -4438,6 +4457,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		pt.wf_results = rs;
 		pt.wf_stripe_pixels = stripe_pixels;
 		pt.wf_stripe_rays = max_rays;
+		pt.wf_stripe_hits = hits_cap;
 	}
 	int use_ser = lt2_ser_ensure();
 	if (!use_ser && pt.ray_sort_on)
@@ -5089,8 +5109,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	 * air runs either via 1-frame reprojected DLSS-RR async compute (overlapped with Tensor
 	 * Cores) or inline right before lt2_pt_wf_reuse.comp. */
 	{
-		/* Older shader overrides also read the ray capacity from w. */
-		wf.wf[3] = pt.probe_xy ? pt.probe_xy : max_rays;
+		/* Pass WF_BUF_HITS DI-visibility ray capacity in w (bit 31 clear) when not probing. */
+		wf.wf[3] = pt.probe_xy ? pt.probe_xy : hits_cap;
 		if (pt.probe_xy && !lt2_fill(frame, slot_counts, PT_WF_COUNT_BYTES, PT_WF_PROBE_BYTES, 0, NULL))
 			return 0;
 
@@ -5548,7 +5568,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	if (!pt.wavefront_logged)
 	{
-		uint64_t wf_bytes = pt_wf_queue_bytes(pt.wf_stripe_pixels, pt.wf_stripe_rays, use_ray_sort);
+		uint64_t wf_bytes = pt_wf_queue_bytes(pt.wf_stripe_pixels, pt.wf_stripe_rays, use_ray_sort) +
+			(pt.wf_stripe_hits > pt.wf_stripe_rays ?
+				(uint64_t)(pt.wf_stripe_hits - pt.wf_stripe_rays) * PT_WF_HIT_BYTES : 0u);
 		host_logf(HOST_LOG_INFO, "vulkan: PT wavefront pipeline active (%s%s%s + %s%u-row%s, %.1f MiB queues, %s, %s%s%s)",
 			pt.unified_di_on ? "Unified ReSTIR DI" : "ReSTIR DI",
 			use_restir_gi ? " + ReSTIR GI" : "", use_restir_spec ? " + ReSTIR Glossy" : "",

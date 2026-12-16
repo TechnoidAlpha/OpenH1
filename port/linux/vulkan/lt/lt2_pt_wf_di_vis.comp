@@ -57,8 +57,8 @@ void main()
         // WF_BUF_RESULTS, oct sun dir in m0, diffuse rgb9e5 in m1; zero WF_BUF_HITS traffic).
         bool inline_sun = (n_vis == 0u);
         uint loop_n = inline_sun ? 1u : n_vis;
-        uint ray_base = inline_sun ? 0u : (m0 & 0x00FFFFFFu);
-        float roughness = inline_sun ? 1.0 : (float((m0 >> 24u) & 0x7Fu) * (1.0 / 127.0));
+        uint ray_base = inline_sun ? 0u : (m0 & 0x01FFFFFFu);
+        float roughness = inline_sun ? 1.0 : (float((m0 >> 25u) & 0x3Fu) * (1.0 / 63.0));
         bool di_is_sun = !inline_sun && ((m0 & 0x80000000u) != 0u);
         vec3 face = inline_sun ? vec3(0.0) : lt2_unfold(unpackSnorm2x16(m1));
 

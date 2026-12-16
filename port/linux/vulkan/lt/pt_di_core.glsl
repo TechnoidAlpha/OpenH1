@@ -1701,6 +1701,7 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
     bool need_di_cand = need_di_eval && !di_skip_ray;
     bool may_have_base_carry = ((need_di_eval && di_skip_ray) || has_instant_chg) &&
         (need_di_cand || sun_slots > 0u || eval_n > 0u);
+    uint di_vis_ray_cap = ((own.wf.w & 0x80000000u) == 0u && own.wf.w > 0u) ? own.wf.w : own.wf.z;
     uint alloc_rays = min((need_di_cand ? 1u : 0u) + (may_have_base_carry ? 1u : 0u) + sun_slots + eval_n, 7u);
     uint sg_rays = subgroupAdd(alloc_rays);
     uint sg_ray_off = subgroupExclusiveAdd(alloc_rays);
@@ -1761,7 +1762,7 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
             {
                 vec3 to = ev.y_or_dir - origin;
                 float d = length(to);
-                if (d > 0.0 && (my_ray_base + n_vis < own.wf.z) && n_vis < alloc_rays)
+                if (d > 0.0 && (my_ray_base + n_vis < di_vis_ray_cap) && n_vis < alloc_rays)
                 {
                     uvec2 packed_curr = wf_di_pack_rg32(chosen_cls, chosen_idx, chosen_u_pack,
                         W_final, ev.target, M_out, true, false);
@@ -1803,7 +1804,7 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
     {
         if (cached_glossy_sun)
         {
-            if ((my_ray_base + n_vis < own.wf.z) && n_vis < alloc_rays)
+            if ((my_ray_base + n_vis < di_vis_ray_cap) && n_vis < alloc_rays)
             {
                 uint hb = (my_ray_base + n_vis) * 6u;
                 lt2_buffers[WF_BUF_HITS].words[hb + 0u] = sun0_dir_pk;
@@ -1824,7 +1825,7 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
                 bool s_front;
                 if (!di_eval_sun_ray(v, pixel, s, s_dir_pk, s_vtmax, s_sd_pk, s_ss_pk, s_front))
                     continue;
-                if ((my_ray_base + n_vis < own.wf.z) && n_vis < alloc_rays)
+                if ((my_ray_base + n_vis < di_vis_ray_cap) && n_vis < alloc_rays)
                 {
                     uint hb = (my_ray_base + n_vis) * 6u;
                     lt2_buffers[WF_BUF_HITS].words[hb + 0u] = s_dir_pk;
@@ -1848,7 +1849,7 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
             bool is_fl = (k == fl_slot);
             if (k == ris_slot)
             {
-                if ((my_ray_base + n_vis < own.wf.z) && n_vis < alloc_rays)
+                if ((my_ray_base + n_vis < di_vis_ray_cap) && n_vis < alloc_rays)
                 {
                     uint hb = (my_ray_base + n_vis) * 6u;
                     lt2_buffers[WF_BUF_HITS].words[hb + 0u] = ris_pack.x;
@@ -1879,7 +1880,7 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
                 specular += cs;
                 continue;
             }
-            if ((my_ray_base + n_vis < own.wf.z) && n_vis < alloc_rays)
+            if ((my_ray_base + n_vis < di_vis_ray_cap) && n_vis < alloc_rays)
             {
                 uint hb = (my_ray_base + n_vis) * 6u;
                 bool fp_self = (light.flags & WF_UEV_FLAG_FP_SELF) != 0u;
@@ -1896,7 +1897,7 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
 
     // Carry already-verified base radiance when sun/changing rays are queued so di_vis does 1 store.
     if (n_vis > 0u && any(greaterThan(diffuse + specular, vec3(0.0))) &&
-        (my_ray_base + n_vis < own.wf.z) && n_vis < alloc_rays)
+        (my_ray_base + n_vis < di_vis_ray_cap) && n_vis < alloc_rays)
     {
         uint hb = (my_ray_base + n_vis) * 6u;
         lt2_buffers[WF_BUF_HITS].words[hb + 0u] = 0u;
@@ -1945,13 +1946,13 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
                 uint px_meta = (uint(out_px.x) & 0x1FFFu) | ((uint(out_px.y) & 0x1FFFu) << 13u) |
                     (fp_px ? (1u << 26u) : 0u) | (prim_rad ? (1u << 27u) : 0u) |
                     (has_di_ray ? (1u << 28u) : 0u) | ((n_vis & 0x7u) << 29u);
-                uint r_u7 = uint(clamp(v.roughness, 0.0, 1.0) * 127.0 + 0.5) & 0x7Fu;
+                uint r_u6 = uint(clamp(v.roughness, 0.0, 1.0) * 63.0 + 0.5) & 0x3Fu;
                 lt2_buffers[WF_BUF_RESULTS].words[rbase + 0u] = floatBitsToUint(origin.x);
                 lt2_buffers[WF_BUF_RESULTS].words[rbase + 1u] = floatBitsToUint(origin.y);
                 lt2_buffers[WF_BUF_RESULTS].words[rbase + 2u] = floatBitsToUint(origin.z);
                 lt2_buffers[WF_BUF_RESULTS].words[rbase + 3u] = px_meta;
                 lt2_buffers[WF_BUF_MODEL_META].words[mbase + 0u] =
-                    (my_ray_base & 0x00FFFFFFu) | (r_u7 << 24u);
+                    (my_ray_base & 0x01FFFFFFu) | (r_u6 << 25u);
                 lt2_buffers[WF_BUF_MODEL_META].words[mbase + 1u] = packSnorm2x16(wf_oct_encode(v.face));
             }
         }
