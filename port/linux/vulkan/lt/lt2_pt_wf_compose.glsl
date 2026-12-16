@@ -279,10 +279,10 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
     vec3 pt_refl = max(specular, vec3(0.0));
     vec3 diff_with_decal = dl.a > 0.0 ? max(diffuse + dl.rgb, vec3(0.0)) : pt_diff;
     vec3 radiance = diff_with_decal * diff_albedo + pt_refl + em;
-    if (dl.a >= 64.0)
+    if (dl.a > 16.0)
     {
-        float wet = clamp((dl.a - 64.0) * (1.0 / 64.0), 0.0, 1.0);
-        radiance += pt_refl * (0.48 * wet) + (pt_diff * 0.24 + pt_refl * 0.32) * (wet * wet);
+        float wet = clamp((dl.a - 16.0) * (1.0 / 240.0), 0.0, 1.0);
+        radiance += pt_refl * (0.20 * wet + 0.16 * wet * wet);
     }
     vec3 air = air_on ? wf_compose_air_surface(pixel, words) : vec3(0.0);
     vec3 seen = max(radiance, vec3(0.0));

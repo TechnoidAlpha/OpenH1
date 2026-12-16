@@ -276,12 +276,11 @@ void main()
         em *= em_mapped / em_peak;
     }
     vec3 radiance = lit + max(reflected_light, vec3(0.0)) + em;
-    if ((pass.sizes.x == 1 || pass.sizes.w != 0) && decal.a >= 64.0)
+    if ((pass.sizes.x == 1 || pass.sizes.w != 0) && decal.a > 16.0)
     {
-        float wet = clamp((decal.a - 64.0) * (1.0 / 64.0), 0.0, 1.0);
+        float wet = clamp((decal.a - 16.0) * (1.0 / 240.0), 0.0, 1.0);
         vec3 pt_refl = max(reflected_light, vec3(0.0));
-        vec3 pt_diff = max(diffuse_light, vec3(0.0));
-        radiance += pt_refl * (0.48 * wet) + (pt_diff * 0.24 + pt_refl * 0.32) * (wet * wet);
+        radiance += pt_refl * (0.20 * wet + 0.16 * wet * wet);
     }
     vec3 seen = pt_shoulder(pt_fogged_linear(pixel, words, radiance, air) * exposure, rr_target);
     vec3 out_rgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
