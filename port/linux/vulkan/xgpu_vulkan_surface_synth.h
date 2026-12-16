@@ -2,10 +2,11 @@
 XGPU_VULKAN_SURFACE_SYNTH.H
 
 Track 4 — Unified GPU PBR Surface Derivation Layer:
-Data-driven registry and GPU bake cache that synthesizes mipmapped tangent-space
-normal (+ micro-height) and physical PBR ORM (+ tint-safe albedo modulation) maps
-from verified retail Xbox bitmaps, bound directly into material_draw.frag's
-existing NORMAL_MAP (binding 4) and ORM_MAP (binding 5) slots in PT mode.
+Data-driven registry, generic mesh dihedral convex/cavity edge-mask extractor,
+and GPU bake cache that synthesizes mipmapped tangent-space normal (+ micro-height)
+and physical PBR ORM (+ tint-safe albedo modulation) maps from verified retail
+Xbox bitmaps, bound directly into material_draw.frag's existing NORMAL_MAP
+(binding 4) and ORM_MAP (binding 5) slots in PT mode.
 */
 
 #ifndef __HALO_LINUX_XGPU_VULKAN_SURFACE_SYNTH_H
@@ -14,6 +15,7 @@ existing NORMAL_MAP (binding 4) and ORM_MAP (binding 5) slots in PT mode.
 #include <stdint.h>
 #include "xgpu_vulkan.h"
 
+struct xgpu_vulkan_buffer;
 struct xgpu_vulkan_image;
 struct xgpu_vulkan_texture;
 
@@ -22,6 +24,39 @@ enum xgpu_surface_synth_recipe
 	XGPU_SURFACE_SYNTH_NONE = 0,
 	XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS = 1,
 	XGPU_SURFACE_SYNTH_CYBORG_RUBBER_HANDS = 2,
+	XGPU_SURFACE_SYNTH_AR_GUN = 3,
+	XGPU_SURFACE_SYNTH_AR_GRIP = 4,
+	XGPU_SURFACE_SYNTH_AR_DISPLAY = 5,
+};
+
+enum xgpu_surface_synth_primitive
+{
+	XGPU_SURFACE_SYNTH_PRIM_TRI_LIST = 0,
+	XGPU_SURFACE_SYNTH_PRIM_TRI_STRIP = 1,
+};
+
+/* Lightweight view of a draw's vertex & index buffers for lazy one-time
+ * dihedral convex/cavity edge-mask extraction (read ONLY on cache miss). */
+struct xgpu_surface_synth_mesh
+{
+	const struct xgpu_vulkan_buffer *vertex_buffer; /* non-NULL for mirror segment */
+	const void *vertex_data;                        /* non-NULL for host pointer */
+	uint32_t vertex_offset_bytes;
+	uint32_t vertex_limit_bytes;
+	uint32_t vertex_stride;
+	VkFormat pos_format;
+	uint32_t pos_offset;
+	VkFormat uv_format;
+	uint32_t uv_offset;
+	const struct xgpu_vulkan_buffer *index_buffer;  /* non-NULL for mirror segment */
+	const uint16_t *indices;                        /* non-NULL for host pointer */
+	uint32_t index_offset_bytes;
+	uint32_t index_count;
+	uint32_t primitive;                             /* enum xgpu_surface_synth_primitive */
+	int32_t vertex_offset;                          /* added to each 16-bit index */
+	float uv_u[4];                                  /* Halo c[-83] UV row U */
+	float uv_v[4];                                  /* Halo c[-82] UV row V */
+	int valid;
 };
 
 struct xgpu_surface_synth_result
@@ -41,13 +76,14 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	const struct xgpu_vulkan_texture *stage0,
 	const struct xgpu_vulkan_texture *stage1,
 	const struct xgpu_vulkan_texture *stage2,
+	const struct xgpu_surface_synth_mesh *mesh,
 	void (*before_bake)(void),
 	struct xgpu_surface_synth_result *out);
 
 /* Advance the LRU frame counter (called once per frame). */
 void xgpu_vulkan_surface_synth_frame(uint64_t frame);
 
-/* Free all cached synthesized textures (called on device reset / shader reload / shutdown). */
+/* Free all cached synthesized textures (called on map unload / device reset / shader reload). */
 void xgpu_vulkan_surface_synth_reset(void);
 
 #endif

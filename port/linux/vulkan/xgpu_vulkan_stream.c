@@ -4111,6 +4111,8 @@ struct draw_input
 	uint16_t integers;
 	uint32_t primitive, count;
 	const uint16_t *indices;
+	struct xgpu_vulkan_buffer *index_buffer;
+	uint32_t index_offset;
 	struct xgpu_vulkan_range index_range;
 	int32_t vertex_offset;
 };
@@ -4986,11 +4988,39 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			stream.uniforms.material[0] >= 0.5f && stream.textures[0].image)
 		{
 			uint32_t synth_mat_idx = (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u;
+			struct xgpu_surface_synth_mesh synth_mesh;
 			struct xgpu_surface_synth_result synth_res;
 
+			memset(&synth_mesh, 0, sizeof(synth_mesh));
+			if ((input->present & 1u) && input->strides[0] > 0 &&
+				(input->primitive == _primitive_triangles || input->primitive == _primitive_triangle_strip) &&
+				input->attributes[0].format != VK_FORMAT_UNDEFINED && input->attributes[0].binding == 0 &&
+				input->attributes[4].format != VK_FORMAT_UNDEFINED && input->attributes[4].binding == 0 &&
+				(input->sources[0].segment != NULL || input->sources[0].data != NULL))
+			{
+				synth_mesh.vertex_buffer = input->sources[0].segment;
+				synth_mesh.vertex_data = input->sources[0].data;
+				synth_mesh.vertex_offset_bytes = input->sources[0].segment ? input->sources[0].offset : 0u;
+				synth_mesh.vertex_limit_bytes = input->sources[0].segment ? MIRROR_SEGMENT_SIZE : input->sources[0].bytes;
+				synth_mesh.vertex_stride = input->strides[0];
+				synth_mesh.pos_format = input->attributes[0].format;
+				synth_mesh.pos_offset = input->attributes[0].offset;
+				synth_mesh.uv_format = input->attributes[4].format;
+				synth_mesh.uv_offset = input->attributes[4].offset;
+				synth_mesh.index_buffer = input->index_buffer;
+				synth_mesh.indices = input->indices;
+				synth_mesh.index_offset_bytes = input->index_offset;
+				synth_mesh.index_count = input->count;
+				synth_mesh.primitive = (input->primitive == _primitive_triangle_strip) ?
+					XGPU_SURFACE_SYNTH_PRIM_TRI_STRIP : XGPU_SURFACE_SYNTH_PRIM_TRI_LIST;
+				synth_mesh.vertex_offset = input->vertex_offset;
+				memcpy(synth_mesh.uv_u, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 83], sizeof(synth_mesh.uv_u));
+				memcpy(synth_mesh.uv_v, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 82], sizeof(synth_mesh.uv_v));
+				synth_mesh.valid = 1;
+			}
 			if (xgpu_vulkan_surface_synth_resolve(xgpu_vulkan_lt2_material_name(synth_mat_idx),
 				&stream.textures[0], &stream.textures[1], &stream.textures[2],
-				surface_synth_before_bake, &synth_res))
+				&synth_mesh, surface_synth_before_bake, &synth_res))
 			{
 				if (synth_res.baked_now)
 				{
@@ -8384,6 +8414,8 @@ static void stream_draw_indexed(void *context, const struct xgpu_stream_draw_ind
 
 		if ((uint64_t)record->offset + record->count * 2 > MIRROR_SEGMENT_SIZE || !buffer || (record->offset & 1))
 			return;
+		input.index_buffer = buffer;
+		input.index_offset = record->offset;
 		input.index_range.buffer = xgpu_vulkan_buffer_handle(buffer);
 		input.index_range.offset = record->offset;
 		/* (a loop's indices, made into a list, are read from the mirror's

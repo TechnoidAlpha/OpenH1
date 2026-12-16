@@ -484,22 +484,31 @@ vec4 model_fog()
     return vec4(draw.fog_color.rgb, clamp(factor, 0.0, 1.0));
 }
 
-// Apply Track 4 GPU-synthesized physical PBR maps (R=AO, G=linear roughness, B=metallic,
+// Apply Track 4 GPU-synthesized physical PBR maps (R=AO/matrix, G=linear roughness, B=metallic,
 // A=player-tint-safe albedo modulation centered at 0.5 -> [0.25, 1.75]).
 void material_pt_apply_synth_pbr(vec4 orm, inout Material m)
 {
     float ao = clamp(orm.r, 0.08, 1.0);
+    float rough = clamp(orm.g, 0.06, 0.95);
     float metal = clamp(orm.b, 0.0, 1.0);
     float albedo_mod = mix(0.25, 1.75, clamp(orm.a, 0.0, 1.0));
     vec3 base_col = max(m.diffuse, vec3(0.0)) * albedo_mod;
     float spec_ao = mix(1.0, ao, 0.55);
     float graz_ao = mix(1.0, ao, 0.45);
-    // Physical dielectric F0 (~0.028 for rubber/paint) vs brushed/worn neutral-tinted metal F0
-    vec3 metal_f0 = mix(vec3(0.36, 0.38, 0.40), clamp(base_col * 1.45 + vec3(0.18), vec3(0.24), vec3(0.85)), 0.30);
-    m.specular = mix(vec3(0.026, 0.028, 0.032), metal_f0, metal * metal) * spec_ao;
-    // Matte elastomer rubber keeps restrained grazing Fresnel (~0.16); painted/metallic armor reaches ~0.82
-    m.grazing = mix(vec3(0.16, 0.17, 0.19), vec3(0.80, 0.83, 0.85), smoothstep(0.02, 0.22, metal)) * graz_ao;
+    // Physical Schlick dielectric Fresnel: smooth dielectrics (glass, glossy enamel) reach F90 ~0.92;
+    // rough dielectrics (matte rubber, pebbled polymer) suppress grazing to F90 ~0.14..0.18.
+    float smooth_diel = 1.0 - smoothstep(0.16, 0.50, rough);
+    vec3 diel_f0 = mix(vec3(0.020, 0.022, 0.025), vec3(0.036, 0.040, 0.044), smooth_diel);
+    vec3 diel_f90 = mix(vec3(0.14, 0.15, 0.17), vec3(0.92, 0.94, 0.96), smooth_diel);
+    // Brushed/worn neutral-tinted conductor F0 + painted/metallic armor Fresnel
+    vec3 metal_f0 = mix(vec3(0.36, 0.38, 0.42), clamp(base_col * 1.45 + vec3(0.18), vec3(0.24), vec3(0.88)), 0.30);
+    float metal_w = smoothstep(0.02, 0.22, metal);
+    m.specular = mix(diel_f0, metal_f0, metal * metal) * spec_ao;
+    m.grazing = mix(diel_f90, vec3(0.82, 0.85, 0.88), metal_w) * graz_ao;
     m.diffuse = base_col * (1.0 - metal * 0.62) * ao;
+    // On backlit emissive synth surfaces (e.g. AR LCD glass), let baked phosphor matrix/aperture shape emission
+    if (any(greaterThan(m.emission, vec3(0.0))))
+        m.emission *= mix(0.45, 1.25, ao);
 }
 
 // a model's shaded normal from its normal map (xgpu_spirv.c's material_read): the map's tangent frame from the

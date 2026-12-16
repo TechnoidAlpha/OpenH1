@@ -3,7 +3,8 @@
 // Track 4 — Unified GPU PBR Surface Derivation Layer:
 // Synthesizes mipmapped tangent-space normal (+ micro-height in A) and physical PBR
 // ORM (+ player-tint-safe albedo modulation in A) textures once on the GPU from verified
-// original Xbox source bitmaps, cached in VRAM for the session.
+// original Xbox source bitmaps + optional generic mesh dihedral convex/cavity edge mask,
+// cached in VRAM for the session.
 //
 // MRT Outputs (RGBA8):
 //   location 0 (out_normal): tangent-space normal encoded as (n * 127 + 128) / 255,
@@ -11,7 +12,7 @@
 //                              n_world = normalize(T * t.x - B * t.y + N * t.z)
 //                            so for a height field h(u,v): t.x = -dh/du, t.y = +dh/dv.
 //                            Alpha stores normalized micro-height [0, 1].
-//   location 1 (out_orm):    R = cavity/crevice AO [0, 1]
+//   location 1 (out_orm):    R = cavity/crevice AO [0, 1] (or LCD matrix aperture on emissive displays)
 //                            G = true linear GGX roughness [0, 1]
 //                            B = metallic / conductor weight [0, 1]
 //                            A = player-tint-safe albedo modulation centered at 0.5
@@ -27,9 +28,10 @@ layout(set = 0, binding = 1, std140) uniform Draw
     vec4 material_view;
 } draw;
 
-layout(set = 1, binding = 0) uniform sampler2D stage0;
-layout(set = 1, binding = 1) uniform sampler2D stage1;
-layout(set = 1, binding = 2) uniform sampler2D stage2;
+layout(set = 1, binding = 0) uniform sampler2D stage0; // Xbox base map
+layout(set = 1, binding = 1) uniform sampler2D stage1; // Xbox detail map
+layout(set = 1, binding = 2) uniform sampler2D stage2; // Xbox multipurpose map (R = spec/refl mask)
+layout(set = 1, binding = 3) uniform sampler2D stage3; // Generic mesh dihedral edge mask (R = convex, G = cavity)
 
 layout(location = 0) out vec4 out_normal;
 layout(location = 1) out vec4 out_orm;
@@ -37,6 +39,9 @@ layout(location = 1) out vec4 out_orm;
 // Recipe IDs (matching enum xgpu_surface_synth_recipe in xgpu_vulkan_surface_synth.h)
 #define RECIPE_CYBORG_ARMOR_HANDS  1u
 #define RECIPE_CYBORG_RUBBER_HANDS 2u
+#define RECIPE_AR_GUN              3u
+#define RECIPE_AR_GRIP             4u
+#define RECIPE_AR_DISPLAY          5u
 
 // ---------- Precision-safe integer hash & analytical-gradient micro-surface primitives
 
@@ -66,7 +71,7 @@ vec3 value_noise_grad(vec2 p)
     return vec3(val, gx, gy);
 }
 
-// 2-octave Nyquist-safe micro-grain: returns vec3(val in [-0.5, 0.5], normalized gradient in cell units)
+// 2-octave Nyquist-safe isotropic micro-grain: returns vec3(val in [-0.5, 0.5], gradient in cell units)
 vec3 micro_grain_grad(vec2 uv, float freq)
 {
     vec3 g1 = value_noise_grad(uv * freq);
@@ -74,26 +79,28 @@ vec3 micro_grain_grad(vec2 uv, float freq)
     return vec3(0.68 * g1.x + 0.32 * g2.x, 0.68 * g1.yz + 0.32 * g2.yz);
 }
 
+// Anisotropic brushed-steel grain (stretched horizontally along X, sharp across Y)
+vec3 brushed_metal_grad(vec2 uv)
+{
+    vec3 g1 = value_noise_grad(vec2(uv.x * 46.0, uv.y * 460.0));
+    vec3 g2 = value_noise_grad(vec2(uv.x * 110.0 + 13.7, uv.y * 740.0 + 5.3));
+    float val = 0.65 * g1.x + 0.35 * g2.x;
+    vec2 gr = vec2(0.08 * g1.y + 0.05 * g2.y, 0.65 * g1.z + 0.35 * g2.z);
+    return vec3(val, gr);
+}
+
 // Rotated 45-degree ballistic nylon / tactical rubber twill weave with exact analytical gradient.
-// Returns vec3(val in [-1, 1], dh/du_norm, dh/dv_norm).
-// Frequency ~360 cycles across [0,1] UV = ~5.7 texels/thread at 2048x2048 -> crisp at 4K & 1080p,
-// smoothly mip-filtered via hardware box downsample with zero central-difference cancellation.
 vec3 diagonal_weave_grad(vec2 uv, vec2 freq)
 {
-    // Rotate 45 degrees: rx = (u + v) * 0.7071, ry = (u - v) * 0.7071
     const float k = 0.70710678;
     vec2 r = vec2(uv.x + uv.y, uv.x - uv.y) * k;
     vec2 phase = 6.2831853 * r * freq;
     vec2 s = sin(phase);
     vec2 c = cos(phase);
-    // Subtle twill cross-over height (woven warp + weft)
     float val = 0.5 * (s.x + s.y) + 0.14 * (s.x * s.y);
-    // Analytical partial derivatives in normalized phase units (unit-amplitude slope per cycle)
     float drx = 0.5 * c.x + 0.14 * c.x * s.y;
     float dry = 0.5 * c.y + 0.14 * s.x * c.y;
-    float du = (drx + dry) * k;
-    float dv = (drx - dry) * k;
-    return vec3(val, du, dv);
+    return vec3(val, (drx + dry) * k, (drx - dry) * k);
 }
 
 // Unsigned distance to 2D line segment [a, b]
@@ -103,6 +110,15 @@ float sd_segment(vec2 p, vec2 a, vec2 b)
     vec2 ba = b - a;
     float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-8), 0.0, 1.0);
     return length(pa - ba * h);
+}
+
+// Signed distance to rounded box [x0,y0]..[x1,y1] with corner radius r
+float sd_rbox(vec2 p, float x0, float y0, float x1, float y1, float r)
+{
+    vec2 center = vec2((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+    vec2 half_sz = vec2((x1 - x0) * 0.5 - r, (y1 - y0) * 0.5 - r);
+    vec2 q = abs(p - center) - half_sz;
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
 // Encode signed tangent-space normal into RGBA8 matching material_draw.frag's
@@ -120,14 +136,24 @@ float pack_albedo_mod(float mul)
     return clamp((mul - 0.25) / 1.50, 0.0, 1.0);
 }
 
-// ---------- Deterministic 9-tap local contrast extractor on the 512x512 Xbox base map
+// Convert tangent-space height slope (dh/du, dh/dv) to normal matching material_draw.frag:
+//   n_world = normalize(T * t.x - B * t.y + N * t.z) -> t.x = -dh/du, t.y = +dh/dv.
+vec3 normal_from_slope(vec2 dh_duv, float max_slope)
+{
+    vec2 slope = vec2(-dh_duv.x, dh_duv.y);
+    float sl = length(slope);
+    if (sl > max_slope)
+        slope *= max_slope / sl;
+    return normalize(vec3(slope.x, slope.y, 1.0));
+}
+
+// ---------- Deterministic 9-tap local contrast extractors on Xbox base/multi bitmaps
 
 float luma_xbox(vec3 rgb)
 {
     return dot(rgb, vec3(0.25, 0.60, 0.15));
 }
 
-// Deterministic Gaussian blur at ~2.5 Xbox texels (independent of source mip chain quality)
 vec3 sample_xbox_soft(vec2 uv, vec2 src_texel)
 {
     vec2 o = src_texel * 2.25;
@@ -140,6 +166,21 @@ vec3 sample_xbox_soft(vec2 uv, vec2 src_texel)
           textureLod(stage0, uv + vec2(-o.x,  o.y), 0.0).rgb +
           textureLod(stage0, uv + vec2( o.x, -o.y), 0.0).rgb +
           textureLod(stage0, uv + vec2(-o.x, -o.y), 0.0).rgb) * 0.0625;
+    return s;
+}
+
+float sample_spec_soft(vec2 uv, vec2 src_texel)
+{
+    vec2 o = src_texel * 4.5;
+    float s = textureLod(stage2, uv, 0.0).r * 0.25;
+    s += (textureLod(stage2, uv + vec2( o.x, 0.0), 0.0).r +
+          textureLod(stage2, uv + vec2(-o.x, 0.0), 0.0).r +
+          textureLod(stage2, uv + vec2(0.0,  o.y), 0.0).r +
+          textureLod(stage2, uv + vec2(0.0, -o.y), 0.0).r) * 0.125;
+    s += (textureLod(stage2, uv + vec2( o.x,  o.y), 0.0).r +
+          textureLod(stage2, uv + vec2(-o.x,  o.y), 0.0).r +
+          textureLod(stage2, uv + vec2( o.x, -o.y), 0.0).r +
+          textureLod(stage2, uv + vec2(-o.x, -o.y), 0.0).r) * 0.0625;
     return s;
 }
 
@@ -157,17 +198,14 @@ float cyborg_hands_joint_sdf(vec2 uv)
     );
     for (int i = 1; i < 10; i++)
         d = min(d, sd_segment(p, plate[i - 1], plate[i]));
-    // Wrist cuff seam
     d = min(d, sd_segment(p, vec2(316.0, 126.0), vec2(403.0, 82.0)));
     d = min(d, sd_segment(p, vec2(403.0, 82.0),  vec2(429.0, 75.0)));
     d = min(d, sd_segment(p, vec2(429.0, 75.0),  vec2(429.0, 49.0)));
     d = min(d, sd_segment(p, vec2(429.0, 49.0),  vec2(389.0, 38.0)));
-    // Recessed circular forearm fastener
     d = min(d, abs(length(p - vec2(313.0, 64.0)) - 6.1));
     return d;
 }
 
-// Beveled armor plate joint height profile: deep carved channel + crisp raised bevel lip
 float plate_joint_height(float d)
 {
     float inset = 1.0 - smoothstep(0.25, 1.35, d);
@@ -175,15 +213,206 @@ float plate_joint_height(float d)
     return -0.78 * inset + 0.24 * glint;
 }
 
-// Convert tangent-space height slope (dh/du, dh/dv) to normal matching material_draw.frag:
-//   n_world = normalize(T * t.x - B * t.y + N * t.z) -> t.x = -dh/du, t.y = +dh/dv.
-vec3 normal_from_slope(vec2 dh_duv, float max_slope)
+// ---------- MA5B Assault Rifle 512x512 retail atlas machined-geometry evaluator
+
+struct ArAtlasFeat
 {
-    vec2 slope = vec2(-dh_duv.x, dh_duv.y);
-    float sl = length(slope);
-    if (sl > max_slope)
-        slope *= max_slope / sl;
-    return normalize(vec3(slope.x, slope.y, 1.0));
+    float height;
+    float panel;
+    float lip;
+    float scuffs;
+    float green_dot;
+};
+
+void ar_groove(float d, float width, float depth, inout float height, inout float panel, inout float lip)
+{
+    float profile = 1.0 - smoothstep(width * 0.24, width + 0.22, d);
+    height -= depth * profile;
+    panel = max(panel, profile);
+    lip = max(lip, 1.0 - smoothstep(0.06, 0.55, abs(d - width)));
+}
+
+void ar_hairline(vec2 p, vec2 a, vec2 b, float r, float raise_lip,
+    inout float height, inout float panel, inout float lip)
+{
+    float d = sd_segment(p, a, b);
+    ar_groove(d, r, r * 0.66, height, panel, lip);
+    height += raise_lip * (1.0 - smoothstep(0.0, 0.60, abs(d - r)));
+}
+
+float ar_scuff_line(vec2 p, vec2 a, vec2 b, float strength, float w)
+{
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float t = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-6), 0.0, 1.0);
+    float span = length(pa - ba * t);
+    if (span > w + 0.25)
+        return 0.0;
+    float taper = pow(clamp(sin(3.14159265 * t), 0.0, 1.0), 0.68);
+    return strength * taper * (1.0 - smoothstep(0.0, w + 0.18, span));
+}
+
+// Procedural hash-based localized micro-scuffs (replaces 530 random CPU segments in O(1) on GPU)
+float ar_micro_scuffs(vec2 p)
+{
+    // 28x28 cell grid (~18px per cell in 512 atlas); each cell holds one deterministic micro-scratch
+    vec2 cell_sz = vec2(18.0);
+    vec2 cp = p / cell_sz;
+    ivec2 ci = ivec2(floor(cp));
+    float best = 0.0;
+    for (int oy = -1; oy <= 1; oy++)
+    {
+        for (int ox = -1; ox <= 1; ox++)
+        {
+            ivec2 c = ci + ivec2(ox, oy);
+            float h0 = hash21(c * 3 + ivec2(11, 29));
+            if (h0 < 0.34)
+                continue;
+            float h1 = hash21(c * 5 + ivec2(71, 13));
+            float h2 = hash21(c * 7 + ivec2(19, 83));
+            float h3 = hash21(c * 11 + ivec2(43, 59));
+            float h4 = hash21(c * 13 + ivec2(97, 37));
+            vec2 a = (vec2(c) + vec2(h1, h2)) * cell_sz;
+            float len = mix(2.5, 16.0, h3);
+            // Bias half of scratches roughly horizontal (handling/holster wear), half varied
+            float ang = (h4 < 0.5) ? (h4 * 2.0 - 0.5) * 0.78 : (h4 * 3.14159265);
+            vec2 b = a + vec2(cos(ang), sin(ang)) * len;
+            float str = mix(0.22, 0.72, fract(h0 * 7.31));
+            float w = mix(0.10, 0.24, fract(h3 * 5.17));
+            best = max(best, ar_scuff_line(p, a, b, str, w));
+        }
+    }
+    return best;
+}
+
+ArAtlasFeat eval_ar_atlas(vec2 uv)
+{
+    vec2 p = fract(uv) * 512.0;
+    ArAtlasFeat f;
+    f.height = 0.0;
+    f.panel = 0.0;
+    f.lip = 0.0;
+    f.scuffs = 0.0;
+    f.green_dot = 0.0;
+
+    // 5 machined recessed hatches, latches & cooling slots on the Xbox AR atlas
+    {
+        float d0 = sd_rbox(p, 106.5, 196.3, 164.2, 211.6, 6.7);
+        ar_groove(abs(d0), 0.90, 0.53, f.height, f.panel, f.lip);
+        f.height -= 0.31 * (1.0 - smoothstep(-0.52, 0.65, d0));
+        f.height += (1.0 - smoothstep(-2.0, -0.5, d0)) * cos(6.2831853 * p.x / 3.35) * 0.16;
+
+        float d1 = sd_rbox(p, 435.0, 136.0, 457.0, 166.0, 9.0);
+        ar_groove(abs(d1), 0.90, 0.53, f.height, f.panel, f.lip);
+        f.height -= 0.31 * (1.0 - smoothstep(-0.52, 0.65, d1));
+
+        float d2 = sd_rbox(p, 46.0, 311.0, 141.0, 329.0, 3.0);
+        ar_groove(abs(d2), 0.90, 0.53, f.height, f.panel, f.lip);
+        f.height -= 0.31 * (1.0 - smoothstep(-0.52, 0.65, d2));
+
+        float d3 = sd_rbox(p, 190.0, 242.0, 276.0, 247.0, 2.0);
+        ar_groove(abs(d3), 0.90, 0.53, f.height, f.panel, f.lip);
+        f.height -= 0.31 * (1.0 - smoothstep(-0.52, 0.65, d3));
+
+        float d4 = sd_rbox(p, 300.0, 242.0, 386.0, 247.0, 2.0);
+        ar_groove(abs(d4), 0.90, 0.53, f.height, f.panel, f.lip);
+        f.height -= 0.31 * (1.0 - smoothstep(-0.52, 0.65, d4));
+    }
+
+    // 6 recessed slotted fasteners
+    const vec3 screws[6] = vec3[6](
+        vec3(278.9, 202.6, 4.05),
+        vec3(305.6, 220.2, 3.32),
+        vec3(363.1, 220.0, 3.18),
+        vec3(409.0, 293.0, 3.40),
+        vec3(446.4, 151.5, 5.20),
+        vec3(496.0, 126.0, 3.80)
+    );
+    for (int i = 0; i < 6; i++)
+    {
+        vec2 sc = screws[i].xy;
+        float r = screws[i].z;
+        float d = length(p - sc);
+        ar_groove(abs(d - r), 0.79, 0.50, f.height, f.panel, f.lip);
+        ar_groove(max(abs(p.y - sc.y), abs(p.x - sc.x) - r * 0.63), 0.48, 0.24, f.height, f.panel, f.lip);
+        f.height += 0.37 * (1.0 - smoothstep(r - 1.6, r, d));
+    }
+
+    // 4 vertical structural casting panel seams
+    const vec3 vjoints[4] = vec3[4](
+        vec3(210.9, 110.0, 218.0),
+        vec3(356.6, 186.0, 224.0),
+        vec3(25.4,  253.0, 375.0),
+        vec3(455.0, 422.0, 471.0)
+    );
+    for (int i = 0; i < 4; i++)
+    {
+        float d = max(abs(p.x - vjoints[i].x), max(vjoints[i].y - p.y, p.y - vjoints[i].z));
+        ar_groove(d, 1.16, 0.69, f.height, f.panel, f.lip);
+    }
+
+    // 6-segment rolled arch around rear display housing
+    ar_hairline(p, vec2(295.2, 139.8), vec2(305.0, 115.0), 0.51, 0.042, f.height, f.panel, f.lip);
+    ar_hairline(p, vec2(305.0, 115.0), vec2(351.0, 124.0), 0.51, 0.042, f.height, f.panel, f.lip);
+    ar_hairline(p, vec2(351.0, 124.0), vec2(370.0, 139.0), 0.51, 0.042, f.height, f.panel, f.lip);
+    ar_hairline(p, vec2(370.0, 139.0), vec2(363.0, 150.0), 0.51, 0.042, f.height, f.panel, f.lip);
+    ar_hairline(p, vec2(363.0, 150.0), vec2(313.0, 163.0), 0.51, 0.042, f.height, f.panel, f.lip);
+    ar_hairline(p, vec2(313.0, 163.0), vec2(296.0, 151.0), 0.51, 0.042, f.height, f.panel, f.lip);
+
+    // Longitudinal upper-casting seams
+    ar_hairline(p, vec2(292.0,   5.4), vec2(503.0,   5.4), 0.57, 0.040, f.height, f.panel, f.lip);
+    ar_hairline(p, vec2(292.0,  43.8), vec2(503.0,  43.8), 0.57, 0.040, f.height, f.panel, f.lip);
+    ar_hairline(p, vec2(120.0, 208.7), vec2(289.0, 208.7), 0.57, 0.050, f.height, f.panel, f.lip);
+    ar_hairline(p, vec2(163.0, 202.9), vec2(188.0, 202.9), 0.36, 0.008, f.height, f.panel, f.lip);
+    ar_hairline(p, vec2(189.0, 256.4), vec2(396.0, 256.4), 0.42, 0.040, f.height, f.panel, f.lip);
+
+    // Ribbed hatch ridges inside the oval inset
+    float hatch = 1.0 - smoothstep(-0.65, 0.30, sd_rbox(p, 107.3, 197.1, 163.7, 211.4, 6.4));
+    f.panel = max(f.panel, hatch * 0.42);
+    float teeth = (0.5 + 0.5 * cos((p.x - 131.0) * 1.86)) * hatch * smoothstep(124.0, 130.0, p.x);
+    f.height += 0.21 * teeth;
+    f.lip = clamp(f.lip + teeth * 0.44, 0.0, 1.0);
+
+    // Iconic green enamel indicator dot & its machined circular surround
+    float gdist = length(p - vec2(452.39, 411.5));
+    f.green_dot = 1.0 - smoothstep(8.2, 10.35, gdist);
+    ar_groove(abs(gdist - 10.55), 0.92, 0.50, f.height, f.panel, f.lip);
+    f.height += 0.70 * f.green_dot;
+
+    // 9 authored hero diagonal receiver scrapes + deterministic procedural micro-scuffs
+    float sc = 0.0;
+    sc = max(sc, ar_scuff_line(p, vec2(299.0,  94.0), vec2(352.0,  72.0), 1.0, 0.23));
+    sc = max(sc, ar_scuff_line(p, vec2(316.0,  82.0), vec2(433.0,  64.0), 1.0, 0.23));
+    sc = max(sc, ar_scuff_line(p, vec2(405.0,  65.0), vec2(421.0,  78.0), 1.0, 0.23));
+    sc = max(sc, ar_scuff_line(p, vec2(129.0,  12.0), vec2(152.0,  24.0), 1.0, 0.23));
+    sc = max(sc, ar_scuff_line(p, vec2(127.0, 145.0), vec2(168.0, 178.0), 1.0, 0.23));
+    sc = max(sc, ar_scuff_line(p, vec2(152.0, 174.0), vec2(194.0, 168.0), 1.0, 0.23));
+    sc = max(sc, ar_scuff_line(p, vec2(198.0, 182.0), vec2(218.0, 163.0), 1.0, 0.23));
+    sc = max(sc, ar_scuff_line(p, vec2(318.0, 209.0), vec2(334.0, 207.0), 1.0, 0.23));
+    sc = max(sc, ar_scuff_line(p, vec2(404.0,  19.0), vec2(437.0,  16.0), 1.0, 0.23));
+    sc = max(sc, ar_micro_scuffs(p));
+    f.scuffs = sc;
+    f.height -= sc * 0.14;
+    return f;
+}
+
+// Fast height-only wrapper for central-difference machined bevel gradients at 2048px
+float ar_machined_height(vec2 uv)
+{
+    return eval_ar_atlas(uv).height;
+}
+
+// ---------- MA5B Assault Rifle Display Aperture SDF (normalized [0,1] UV space)
+
+float ar_display_edge_sdf(vec2 uv)
+{
+    vec2 fuv = fract(uv);
+    vec2 q = vec2(abs(fuv.x - 0.154), fuv.y);
+    return min(
+        min(0.974 - q.y, 0.124 - q.x - 0.205 * max(q.y - 0.814, 0.0)),
+        min(0.124 - q.x - 0.248 * max(0.814 - q.y, 0.0),
+            min(0.086 - q.x - 0.234 * (0.663 - q.y),
+                0.05185 - length(vec2(q.x, max(0.537 - q.y, 0.0))) + max(q.y - 0.537, 0.0))));
 }
 
 void main()
@@ -192,6 +421,7 @@ void main()
     vec2 uv = gl_FragCoord.xy * inv_size;
     uint recipe = uint(draw.material.x + 0.5);
     vec2 src_texel = vec2(1.0 / max(draw.material.y, 1.0), 1.0 / max(draw.material.z, 1.0));
+    bool has_edge_mask = draw.material_view.y > 0.5;
 
     if (recipe == RECIPE_CYBORG_ARMOR_HANDS)
     {
@@ -201,14 +431,12 @@ void main()
         float luma = luma_xbox(clean_rgb);
         float seam = luma_xbox(base_rgb - soft_rgb);
 
-        // Macro Xbox texture sculptural relief gradient at 1 source-texel step (512px scale)
         float y_l = luma_xbox(textureLod(stage0, uv - vec2(src_texel.x, 0.0), 0.0).rgb);
         float y_r = luma_xbox(textureLod(stage0, uv + vec2(src_texel.x, 0.0), 0.0).rgb);
         float y_d = luma_xbox(textureLod(stage0, uv - vec2(0.0, src_texel.y), 0.0).rgb);
         float y_u = luma_xbox(textureLod(stage0, uv + vec2(0.0, src_texel.y), 0.0).rgb);
         vec2 macro_slope = vec2(y_r - y_l, y_u - y_d) * 2.6;
 
-        // Analytical 2048px SDF plate-joint bevel gradient (razor-sharp ~40 deg machined bevels)
         float jd = cyborg_hands_joint_sdf(uv);
         float inset = 1.0 - smoothstep(0.25, 1.35, jd);
         float glint = 1.0 - smoothstep(0.18, 0.92, abs(jd - 1.55));
@@ -218,7 +446,6 @@ void main()
         float jh_u = plate_joint_height(cyborg_hands_joint_sdf(uv + vec2(0.0, inv_size.y)));
         vec2 joint_slope = vec2(jh_r - jh_l, jh_u - jh_d) * 2.8;
 
-        // Bead-blasted / powder-coated MJOLNIR armor micro-grain (Nyquist-safe 260/520 freq)
         vec3 grain_g = micro_grain_grad(uv, 260.0);
         float grain = grain_g.x;
         vec2 grain_slope = grain_g.yz * 0.14;
@@ -227,7 +454,6 @@ void main()
         float metal = clamp(0.16 + 0.62 * damage + 0.24 * luma + 0.38 * glint - 0.58 * inset, 0.04, 0.94);
         float ao = clamp(1.0 - 0.68 * inset - 0.16 * (1.0 - smoothstep(-0.08, 0.04, seam)), 0.18, 1.0);
         float roughness = clamp(0.45 - 0.21 * metal + 0.05 * grain + 0.18 * inset - 0.07 * glint, 0.18, 0.74);
-        // Player-tint-safe albedo modulation: preserves Campaign olive & MP team colors 100%
         float albedo_mod = clamp(1.0 + 0.15 * grain - 0.60 * inset + 0.28 * glint + 0.22 * seam, 0.28, 1.50);
 
         vec3 n = normal_from_slope(macro_slope + joint_slope + grain_slope, 0.95);
@@ -246,34 +472,28 @@ void main()
         float ridge = smoothstep(0.015, 0.14, seam);
         float valley = smoothstep(-0.01, -0.11, seam);
 
-        // Sculptural glove fold/knuckle/grip normal from the 512px Xbox base map (strong tactile relief!)
         float y_l = luma_xbox(textureLod(stage0, uv - vec2(src_texel.x, 0.0), 0.0).rgb);
         float y_r = luma_xbox(textureLod(stage0, uv + vec2(src_texel.x, 0.0), 0.0).rgb);
         float y_d = luma_xbox(textureLod(stage0, uv - vec2(0.0, src_texel.y), 0.0).rgb);
         float y_u = luma_xbox(textureLod(stage0, uv + vec2(0.0, src_texel.y), 0.0).rgb);
         vec2 macro_slope = vec2(y_r - y_l, y_u - y_d) * 4.6;
 
-        // Fine military Kevlar / ballistic nylon diagonal micro-weave (~3.6 texels/thread at 2048px)
         vec3 weave_g = diagonal_weave_grad(uv, vec2(580.0, 540.0));
         float weave = weave_g.x;
         vec2 weave_slope = weave_g.yz * 0.24;
 
-        // Fine tactile elastomer pebble grain (340/680 freq, Nyquist-safe at 2048px)
         vec3 grain_g = micro_grain_grad(uv, 340.0);
         float grain = grain_g.x;
         vec2 grain_slope = grain_g.yz * 0.18;
 
-        // Subtle molded ergonomic wrist/palm flexion ribs
         vec2 p = fract(uv) * 512.0;
         float band_mask = smoothstep(0.03, 0.10, luma);
         float band_arg = p.x * 2.2 + p.y * 0.34;
         float bands = sin(band_arg) * band_mask;
         vec2 band_slope = vec2(2.2, 0.34) * (cos(band_arg) * band_mask * 0.035);
 
-        // Deep charcoal creases + refined tactile weave & knuckle ridges
         float ao = clamp(0.84 - 0.38 * valley + 0.15 * ridge + 0.07 * weave, 0.34, 1.0);
         float roughness = clamp(0.58 - 0.17 * ridge + 0.12 * valley + 0.045 * grain - 0.035 * weave, 0.34, 0.78);
-        // Pure dielectric tactical rubber/ballistic fabric: metallic = 0.0
         float metal = 0.0;
         float albedo_mod = clamp(0.76 * (1.0 + 0.14 * weave + 0.13 * grain + 0.05 * bands + 0.44 * ridge - 0.36 * valley),
             0.26, 1.48);
@@ -283,6 +503,165 @@ void main()
 
         out_normal = pack_normal_height(n, h01);
         out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_AR_GUN)
+    {
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec3 soft_rgb = sample_xbox_soft(uv, src_texel);
+        float spec = textureLod(stage2, uv, 0.0).r;
+        float soft_spec = sample_spec_soft(uv, src_texel);
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+
+        // Brushed tactical gunmetal streaks + subtle bead-blast variation
+        vec3 brush_g = brushed_metal_grad(uv);
+        vec3 grain_g = micro_grain_grad(uv, 320.0);
+        float var_low = value_noise_grad(uv * 64.0).x;
+
+        // High-pass recovery of Bungie's original specular scratches + mesh convex edge wear
+        float scratch = smoothstep(0.03, 0.22, spec - soft_spec);
+        float polish = smoothstep(0.045, 0.60, spec);
+
+        ArAtlasFeat feat = eval_ar_atlas(uv);
+        float wear = clamp((convex * 0.86 + scratch * 0.75) * clamp(0.82 + 0.35 * var_low + 0.22 * brush_g.x, 0.2, 1.4), 0.0, 1.0);
+        wear = clamp(wear * 0.77 + feat.scuffs * 0.92, 0.0, 1.0);
+
+        // Multi-scale tangent slopes:
+        // 1) Macro Xbox base-map texture relief (512px scale)
+        float y_l = luma_xbox(textureLod(stage0, uv - vec2(src_texel.x, 0.0), 0.0).rgb);
+        float y_r = luma_xbox(textureLod(stage0, uv + vec2(src_texel.x, 0.0), 0.0).rgb);
+        float y_d = luma_xbox(textureLod(stage0, uv - vec2(0.0, src_texel.y), 0.0).rgb);
+        float y_u = luma_xbox(textureLod(stage0, uv + vec2(0.0, src_texel.y), 0.0).rgb);
+        vec2 macro_slope = vec2(y_r - y_l, y_u - y_d) * 1.45;
+
+        // 2) Crisp 2048px machined panel seams, screws, ribs, scuffs & green enamel bezel
+        float mh_l = ar_machined_height(uv - vec2(inv_size.x, 0.0));
+        float mh_r = ar_machined_height(uv + vec2(inv_size.x, 0.0));
+        float mh_d = ar_machined_height(uv - vec2(0.0, inv_size.y));
+        float mh_u = ar_machined_height(uv + vec2(0.0, inv_size.y));
+        vec2 machined_slope = vec2(mh_r - mh_l, mh_u - mh_d) * 2.35;
+
+        // 3) Subtle brushed steel & bead-blasted alloy micro-normal (suppressed over glossy green enamel dot)
+        vec2 micro_slope = (brush_g.yz * 0.085 + grain_g.yz * 0.065) * (1.0 - feat.green_dot);
+
+        // Preserve glossy dielectric green enamel dot cleanly
+        float dot_mask = max(feat.green_dot, smoothstep(0.03, 0.09, base_rgb.g - max(base_rgb.r, base_rgb.b)));
+        float ao = clamp(1.0 - 0.48 * cavity - 0.64 * feat.panel, 0.18, 1.0);
+        float metal = clamp(0.16 + 0.44 * polish + 0.84 * wear + 0.62 * feat.lip, 0.10, 0.96);
+        float roughness = clamp(0.45 - 0.13 * polish - 0.15 * wear + 0.12 * cavity + 0.11 * feat.panel +
+            0.035 * brush_g.x + 0.025 * var_low, 0.18, 0.72);
+        float albedo_mod = clamp(0.92 * (1.0 + 0.04 * grain_g.x + 0.05 * brush_g.x + 0.22 * feat.lip - 0.26 * feat.panel) +
+            0.22 * wear + 0.28 * feat.scuffs, 0.30, 1.65);
+
+        // Blend over the iconic green enamel indicator dot (glossy dielectric, smooth dome)
+        metal = mix(metal, 0.0, dot_mask);
+        roughness = mix(roughness, 0.24, dot_mask);
+        albedo_mod = mix(albedo_mod, 1.24, dot_mask);
+
+        vec3 n = normal_from_slope(macro_slope + machined_slope + micro_slope, 0.92);
+        float h01 = clamp(0.5 + 0.40 * feat.height + 0.20 * luma_xbox(base_rgb - soft_rgb), 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_AR_GRIP)
+    {
+        vec3 base_rgb = textureLod(stage0, uv, 0.0).rgb;
+        vec2 edge_rg = has_edge_mask ? textureLod(stage3, uv, 0.0).rg : vec2(0.0);
+        float convex = edge_rg.r;
+        float cavity = edge_rg.g;
+        ArAtlasFeat feat = eval_ar_atlas(uv);
+        vec2 p = fract(uv) * 512.0;
+
+        // Shared machined panel seams & fasteners (softened slightly on matte polymer)
+        float mh_l = ar_machined_height(uv - vec2(inv_size.x, 0.0));
+        float mh_r = ar_machined_height(uv + vec2(inv_size.x, 0.0));
+        float mh_d = ar_machined_height(uv - vec2(0.0, inv_size.y));
+        float mh_u = ar_machined_height(uv + vec2(0.0, inv_size.y));
+        vec2 machined_slope = vec2(mh_r - mh_l, mh_u - mh_d) * 1.55;
+
+        // Fine pebbled tactical polymer micro-stippling (Nyquist-safe 440/880 freq)
+        vec3 pebble_g = micro_grain_grad(uv, 440.0);
+        float pebble = pebble_g.x;
+        vec2 pebble_slope = pebble_g.yz * 0.24;
+
+        float ao = clamp(1.0 - 0.50 * cavity - 0.60 * feat.panel, 0.20, 1.0);
+        float metal = 0.0;
+        float roughness = clamp(0.75 + 0.09 * pebble + 0.10 * cavity + 0.08 * feat.panel - 0.06 * convex, 0.54, 0.90);
+        float albedo_mod = clamp(0.62 * (1.0 + 0.36 * pebble - 0.26 * feat.panel), 0.26, 1.25);
+        vec2 total_slope = machined_slope + pebble_slope;
+
+        // Charging handle island on the grip atlas (x < 97, 137 < y < 201): machined dark steel + knurled serrations
+        if (p.x < 97.0 && p.y > 137.0 && p.y < 201.0)
+        {
+            vec3 ch_grain = micro_grain_grad(uv, 240.0);
+            float v = p.y + 0.10 * p.x;
+            float tooth_arg = v * 1.48;
+            float tooth = smoothstep(0.15, 0.68, sin(tooth_arg));
+            float band = smoothstep(146.0, 149.0, v) * (1.0 - smoothstep(180.0, 183.0, v));
+            float rail = smoothstep(0.21, 0.34, abs(p.x - 24.0) / 40.0);
+            float groove_mask = band * (1.0 - rail);
+            float groove = tooth * groove_mask;
+            // Analytical slope for charging handle knurling teeth
+            vec2 tooth_slope = vec2(0.10, 1.0) * (-cos(tooth_arg) * groove_mask * 0.42);
+            float ch_wear = clamp(convex * 0.85 + feat.lip * 0.60, 0.0, 1.0);
+
+            metal = clamp(0.24 + 0.52 * ch_wear - 0.16 * groove, 0.12, 0.82);
+            roughness = clamp(0.44 - 0.13 * ch_wear + 0.06 * ch_grain.x + 0.10 * groove, 0.24, 0.68);
+            albedo_mod = clamp(0.84 * (1.0 + 0.24 * ch_grain.x - 0.44 * groove + 0.18 * ch_wear), 0.28, 1.40);
+            total_slope = machined_slope * 0.8 + tooth_slope + ch_grain.yz * 0.12;
+        }
+
+        // Preserve glossy green enamel dot if present on grip UVs
+        float dot_mask = max(feat.green_dot, smoothstep(0.03, 0.09, base_rgb.g - max(base_rgb.r, base_rgb.b)));
+        metal = mix(metal, 0.0, dot_mask);
+        roughness = mix(roughness, 0.24, dot_mask);
+        albedo_mod = mix(albedo_mod, 1.24, dot_mask);
+        total_slope *= (1.0 - 0.85 * dot_mask);
+
+        vec3 n = normal_from_slope(total_slope, 0.90);
+        float h01 = clamp(0.5 + 0.35 * feat.height + 0.10 * pebble, 0.0, 1.0);
+
+        out_normal = pack_normal_height(n, h01);
+        out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
+    }
+    else if (recipe == RECIPE_AR_DISPLAY)
+    {
+        float edge = ar_display_edge_sdf(uv);
+        float d = max(0.0, edge);
+        float inner = smoothstep(0.007, 0.012, d);
+        float rim = exp(-pow((d - 0.005) / 0.0017, 2.0));
+
+        // Subtle LCD sub-pixel phosphor lattice (240 cycles across [0,1] = ~4.2 texels/cell at 1024px)
+        vec2 lattice = fract(uv) * 240.0;
+        vec2 phosphor = 0.5 + 0.5 * cos(6.2831853 * lattice);
+        vec2 grid = smoothstep(0.06, 0.46, phosphor);
+        float row = 0.62 + 0.38 * grid.x * grid.y;
+        float light_leak = exp(-d / 0.020);
+
+        // Chamfered recessed glass bezel normal around the trapezoidal display aperture
+        float e_l = ar_display_edge_sdf(uv - vec2(inv_size.x, 0.0));
+        float e_r = ar_display_edge_sdf(uv + vec2(inv_size.x, 0.0));
+        float e_d = ar_display_edge_sdf(uv - vec2(0.0, inv_size.y));
+        float e_u = ar_display_edge_sdf(uv + vec2(0.0, inv_size.y));
+        vec2 e_grad = vec2(e_r - e_l, e_u - e_d);
+        float eg_len = length(e_grad);
+        vec2 bezel_slope = (eg_len > 1.0e-7) ?
+            (e_grad / eg_len) * (0.58 * (1.0 - smoothstep(0.001, 0.008, d)) * step(-0.004, edge)) :
+            vec2(0.0);
+
+        // R carries clean backlit LCD phosphor matrix + inner bezel catchlight (modulates display emission)
+        float lcd_matrix = clamp(inner * (0.64 * row + 0.34 * light_leak) + rim * 0.52, 0.15, 1.0);
+        // Glossy sapphire/polycarbonate cover glass inside screen (0.09), dark satin bezel around edge (0.20)
+        float roughness = mix(0.20, 0.09, inner);
+        float metal = 0.0;
+        // Deep obsidian tinted glass albedo so cyan ammo/compass digits pop cleanly even in direct sun
+        float albedo_mod = mix(0.45, 0.25, inner);
+
+        vec3 n = normal_from_slope(bezel_slope, 0.75);
+        out_normal = pack_normal_height(n, clamp(0.5 - 0.35 * inner, 0.0, 1.0));
+        out_orm = vec4(lcd_matrix, roughness, metal, pack_albedo_mod(albedo_mod));
     }
     else
     {
