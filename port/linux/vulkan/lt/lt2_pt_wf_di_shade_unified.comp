@@ -166,33 +166,50 @@ void main()
                         (!valid0 || target0 > 0.0))
                     {
                         uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
-                        float angle = wf_random(h) * (2.0 * LT2_BAKE_PI) + (wf_random(h) - 0.5) * 0.7;
-                        float radius = 1.5 + 8.5 * sqrt(wf_random(h));
-                        ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
-                        ivec2 qh = ivec2(0);
-                        if (quad_di)
+                        float base_angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
+                        int n_valid = 0;
+                        vec3 n_pq[2], n_vn[2];
+                        uvec4 n_sn[2];
+                        float n_rn_r[2];
+                        uvec2 n_res[2];
+                        for (int tap = 0; tap < 2; ++tap)
                         {
-                            qh = clamp((q - pass.rectangle.xy) >> 1, ivec2(0), max(half_size - 1, ivec2(0)));
-                            q = min(pass.rectangle.xy + (qh << 1) + wf_quad_offset(own.seed.x), pass.rectangle.zw - 1);
-                        }
-                        else if (checker)
-                            q.x = pass.rectangle.x + ((q.x - pass.rectangle.x) & ~1) + wf_checker_parity(q.y, own.seed.x);
-                        if (!all(equal(q, pixel)) && inside(q, pass.rectangle) && inside(q, pass.corners))
-                        {
-                            bool q_use_half = quad_di ||
-                                (half_res_buf && checker && ((q.y - pass.rectangle.y) & 1) == 0);
-                            uvec4 sn = q_use_half
-                                ? lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, quad_di ? qh : ((q - pass.rectangle.xy) >> 1))
-                                : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-                            vec3 pq, view_n;
-                            float rough_n;
-                            if (di_spatial_surf_ok(v, surf0, q, sn, pq, view_n, rough_n))
+                            float angle = base_angle + float(tap) * LT2_BAKE_PI + (wf_random(h) - 0.5) * 0.9;
+                            float radius = 1.5 + 8.5 * sqrt(wf_random(h));
+                            ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
+                            ivec2 qh = ivec2(0);
+                            if (quad_di)
                             {
-                                uvec2 rn = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, wf_di_coord(q)).xy;
-                                di_spatial_mis_step(v, count, M0, valid0, cls0, idx0, u0_pack, W0, target0,
-                                    pq, view_n, sn, rough_n, rn, h, M_out, chosen_cls, chosen_idx, chosen_u_pack,
-                                    chosen_target, chosen_src, W_final);
+                                qh = clamp((q - pass.rectangle.xy) >> 1, ivec2(0), max(half_size - 1, ivec2(0)));
+                                q = min(pass.rectangle.xy + (qh << 1) + wf_quad_offset(own.seed.x), pass.rectangle.zw - 1);
                             }
+                            else if (checker)
+                                q.x = pass.rectangle.x + ((q.x - pass.rectangle.x) & ~1) + wf_checker_parity(q.y, own.seed.x);
+                            if (!all(equal(q, pixel)) && inside(q, pass.rectangle) && inside(q, pass.corners))
+                            {
+                                bool q_use_half = quad_di ||
+                                    (half_res_buf && checker && ((q.y - pass.rectangle.y) & 1) == 0);
+                                uvec4 sn = q_use_half
+                                    ? lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, quad_di ? qh : ((q - pass.rectangle.xy) >> 1))
+                                    : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
+                                vec3 pq, view_n;
+                                float rough_n;
+                                if (di_spatial_surf_ok(v, surf0, q, sn, pq, view_n, rough_n))
+                                {
+                                    n_pq[n_valid] = pq;
+                                    n_vn[n_valid] = view_n;
+                                    n_sn[n_valid] = sn;
+                                    n_rn_r[n_valid] = rough_n;
+                                    n_res[n_valid] = lt2_fetch_uint(WF_IMG_DI_RES_TEMP, wf_di_coord(q)).xy;
+                                    n_valid++;
+                                }
+                            }
+                        }
+                        if (n_valid > 0)
+                        {
+                            di_spatial_mis_2tap(v, count, M0, valid0, cls0, idx0, u0_pack, W0, target0,
+                                n_valid, n_pq, n_vn, n_sn, n_rn_r, n_res, h, M_out, chosen_cls, chosen_idx,
+                                chosen_u_pack, chosen_target, chosen_src, W_final);
                         }
                     }
                     if (chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE && W_final > 0.0 &&

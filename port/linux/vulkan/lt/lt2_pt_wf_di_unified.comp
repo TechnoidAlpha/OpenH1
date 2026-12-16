@@ -12,6 +12,7 @@
 #include "lt2_lights.glsl"
 #include "lt2_pt_reproject.glsl"
 #define WF_NEED_LAMPS
+#define WF_NEED_RAY_OPS
 #define WF_NO_PRIMARY_VIS
 #define WF_NEED_UNIFIED_DI
 #include "lt2_pt_wf_common.glsl"

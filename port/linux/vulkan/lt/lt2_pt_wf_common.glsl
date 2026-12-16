@@ -3808,7 +3808,7 @@ vec3 wf_unified_specular(PtVertex v, vec3 l_dir, uint cls, bool still_lamp, bool
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
     {
         if (cls == WF_DI_CLASS_STATIC)
-            v.roughness = max(v.roughness, 0.10);
+            v.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.16);
         else if (cls == WF_DI_CLASS_CHANGING)
             v.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.18);
     }
