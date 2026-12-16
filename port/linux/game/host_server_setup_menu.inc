@@ -345,6 +345,13 @@ static void host_setup_rows_build(void)
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "GULAG", "br_gulag_spinner",
 				"Give eliminated players a 1v1 second chance in the Gulag.", 0, 0);
 		}
+		else if (options->mode == _game_mode_glassed)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "SQUADS", "gl_squad_spinner",
+				"Play in squads of two, or solos: every player on their own.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "GULAG", "br_gulag_spinner",
+				"Give eliminated players a 1v1 second chance in the Gulag.", 0, 0);
+		}
 		break;
 
 	case HOST_SETUP_TAB_PLAYER:
@@ -902,7 +909,8 @@ static void host_setup_cell(short index, char const *column, int focused, struct
 
 			if (!strcmp(option->spinner, "oce_mode_spinner") && !royale_enabled() && idx >= option->count - 1)
 				idx = 0;
-			host_setup_option_text(option, idx, text, sizeof(text));
+			if (!gametype_option_text_ours(option, gametype_option_value(option, variant, options), text, sizeof(text)))
+				host_setup_option_text(option, idx, text, sizeof(text));
 		}
 		break;
 	}
@@ -1183,6 +1191,8 @@ static boolean host_setup_step_row(struct widget_instance *widget, short index, 
 		short count, idx, next;
 
 		if (!option || !variant || !options || option->count <= 0)
+			return FALSE;
+		if (gametype_option_kept_name(option, gametype_option_value(option, variant, options)))
 			return FALSE;
 		count = option->count;
 		if (!strcmp(option->spinner, "oce_mode_spinner") && !royale_enabled())

@@ -16037,6 +16037,9 @@ static struct gametype_option const gametype_options[] =
 	{ "br_bleed_spinner", _option_option_byte, OPTIONS_FIELD(royale_bleed_out), 0, 5, { 10, 20, 30, 45, 60 } },
 	{ "br_revive_spinner", _option_option_byte, OPTIONS_FIELD(royale_revive), 0, 4, { 1, 2, 3, 5 } },
 	{ "br_gulag_spinner", _option_option_byte, OPTIONS_FIELD(royale_gulag), 0, 2, { FALSE, TRUE } },
+	/* (Glassed's squads, two or solos: the new host screens' alone,
+	host_server_setup_menu.inc) */
+	{ "gl_squad_spinner", _option_option_byte, OPTIONS_FIELD(glassed_squad), 0, 2, { 0, 1 } },
 	/* player options */
 	{ "number_of_lives_spinner", _option_long, VARIANT_FIELD(universal_variant.lives), 0, 4, { 0, 1, 3, 5 } },
 	{ "maximum_health_spinner", _option_health, 0, 0, 6, { 5, 10, 15, 20, 30, 40 } },
@@ -16325,6 +16328,44 @@ static boolean gametype_option_kept(struct gametype_option const *option, short 
 			return FALSE;
 	}
 	return selected == gametype_option_shown(option, offered, value);
+}
+
+/* the name of a MODE no spinner offers, Glassed's or Duel's (only their own
+gametypes give them), NULL for another option or value: the new host
+screens (host_server_setup_menu.inc) show it, and their left and right
+leave it, as the editor's OK keeps it (gametype_option_kept) */
+static char const *gametype_option_kept_name(struct gametype_option const *option, long value)
+{
+	if (strncmp(option->spinner, "oce_mode_spinner", WIDGET_NAME_LENGTH))
+		return NULL;
+	switch (value)
+	{
+	case _game_mode_glassed: return "GLASSED";
+	case _game_mode_duel: return "DUEL";
+	}
+	return NULL;
+}
+
+/* Glassed's squads as the host screens say them (its options'
+glassed_squad: 1 solos, else two) */
+static char const *gametype_glassed_squads_text(long glassed_squad)
+{
+	return glassed_squad == 1 ? "SOLOS" : "SQUADS OF TWO";
+}
+
+/* a host screen row's text for an option of Glassed's or Duel's (a kept
+MODE's name, Glassed's squads), FALSE for the screen's own */
+static boolean gametype_option_text_ours(struct gametype_option const *option, long value, char *text,
+	unsigned long size)
+{
+	char const *ours = gametype_option_kept_name(option, value);
+
+	if (!ours && !strncmp(option->spinner, "gl_squad_spinner", WIDGET_NAME_LENGTH))
+		ours = gametype_glassed_squads_text(value);
+	if (!ours)
+		return FALSE;
+	snprintf(text, size, "%s", ours);
+	return TRUE;
 }
 
 /* each of the screen's option rows' spinner, with the option */
