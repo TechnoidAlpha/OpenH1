@@ -523,7 +523,7 @@ static const struct config_setting config_settings[] =
 		"kept in the data folder's hd_effects (port/linux/src/hd_effects.h).\n"
 		"A mod's bitmap of the same effect is drawn instead; a map's own or\n"
 		"modded effect is left as it is. false draws the maps' own bitmaps." },
-	{ "display.mcc_import", _config_boolean, "true", "HALO_MCC_IMPORT_ON", _environment_value, _platform_desktop,
+	{ "display.mcc_import", _config_boolean, "false", "HALO_MCC_IMPORT_ON", _environment_value, _platform_desktop,
 		"Draw and play what Import from MCC built from your own MCC install\n"
 		"(sharper weapon and vehicle textures, their material maps, MCC's\n"
 		"clearer English dialogue), kept in the data folder's mcc_import. A\n"
