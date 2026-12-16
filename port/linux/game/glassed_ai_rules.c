@@ -1,15 +1,21 @@
 /*
 GLASSED_AI_RULES.C
 
-The AI test's two settings read as plain data (glassed_ai_rules.h), for
-glassed_ai.c:
+The AI's settings and rules as plain data (glassed_ai_rules.h), for
+glassed_ai.c and bots.c:
 
-- HALO_GLASSED_AI_TEST: "none" opens the AI's gate and places nothing; a
+- HALO_GLASSED_AI_TEST: "off" keeps the AI off whatever the gametype says;
+  "none" opens the AI's gate and places nothing; a
   name of 1 to 31 letters, digits and _ (an encounter of the level, looked
   up only at the placement) places that encounter, 5 seconds into PLAY or
   ":<delay>" whole seconds, 0 to 120.
 - HALO_GLASSED_AI_KILL: whole seconds, 1 to 300.
-- A player's team while the test is on: 10 + slot, for slots 0 to 117.
+- A player's team while the AI is on: 10 + slot, for slots 0 to 117.
+- The match's squads of the Covenant: three of the island file's, drawn by
+  the match's seed on the Covenant's own (as royale_vehicles.c draws its
+  spots), so the game's shared random numbers do not move.
+- A bot fights a living unit no player has on the Covenant's team, and
+  only in a Glassed game whose Covenant is on.
 
 Strict, so a slip in a test's start line is told and not guessed at: a
 trailing colon, a delay or kill that is not all digits, out of its range or
@@ -19,6 +25,7 @@ game read a value alike.
 */
 
 #include "cseries.h"
+#include "math/real_math.h"
 #include "glassed_ai_rules.h"
 
 static boolean glassed_ai_rules_name_character(
@@ -65,8 +72,15 @@ boolean glassed_ai_test_parse(
 	test.place = FALSE;
 	test.encounter[0] = 0;
 	test.delay_seconds = 0;
+	test.off = FALSE;
 	if (value[0] == 'n' && value[1] == 'o' && value[2] == 'n' && value[3] == 'e' && !value[4])
 	{
+		*out = test;
+		return TRUE;
+	}
+	if (value[0] == 'o' && value[1] == 'f' && value[2] == 'f' && !value[3])
+	{
+		test.off = TRUE;
 		*out = test;
 		return TRUE;
 	}
@@ -108,4 +122,37 @@ long glassed_ai_player_team(
 	if (slot < 0 || slot >= GLASSED_AI_TEAM_SLOTS)
 		return NONE;
 	return GLASSED_AI_PLAYER_TEAM_FIRST + slot;
+}
+
+short glassed_ai_squads_draw(
+	unsigned long seed,
+	short listed,
+	short wanted,
+	short *drawn)
+{
+	/* (the Covenant's own seed, from the match's: "covn") */
+	unsigned long squads_seed = seed ^ 0x636F766EUL;
+	short open[GLASSED_AI_SQUADS_LISTED_MAXIMUM];
+	short open_count = 0;
+	short count;
+
+	for (; open_count < listed && open_count < GLASSED_AI_SQUADS_LISTED_MAXIMUM; open_count++)
+		open[open_count] = open_count;
+	for (count = 0; count < wanted && open_count > 0; count++)
+	{
+		short pick = seed_random_range(&squads_seed, 0, open_count);
+
+		drawn[count] = open[pick];
+		open[pick] = open[--open_count];
+	}
+	return count;
+}
+
+boolean glassed_ai_bot_may_fight(
+	boolean covenant,
+	boolean dead,
+	long player_index,
+	long team)
+{
+	return covenant && !dead && player_index == NONE && team == GLASSED_AI_TEAM_COVENANT;
 }

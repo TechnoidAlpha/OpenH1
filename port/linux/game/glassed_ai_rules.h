@@ -1,11 +1,12 @@
-/* glassed_ai_rules.h: the AI test's settings read as plain data
+/* glassed_ai_rules.h: the AI's settings and rules as plain data
 (port/linux/game/glassed_ai_rules.c)
 
 What glassed_ai.c's two test settings may hold, and what they mean:
-HALO_GLASSED_AI_TEST (none, <encounter> or <encounter>:<delay>) and
+HALO_GLASSED_AI_TEST (off, none, <encounter> or <encounter>:<delay>) and
 HALO_GLASSED_AI_KILL (<seconds>). Strict: a value is taken whole or not at
-all. And the players' teams while the test is on. Only basic types
-(boolean, char, long, NONE), so the asset-free harness compiles it
+all. The players' teams while the AI is on; the match's draw of the
+Covenant's squads; and which units a bot may fight. Only basic types
+(boolean, char, short, long, NONE), so the asset-free harness compiles it
 (tools/harness/tests/test_glassed_ai_rules.py). */
 #ifndef HALO_GLASSED_AI_RULES_H
 #define HALO_GLASSED_AI_RULES_H
@@ -26,6 +27,12 @@ at most (a player's team is a signed char, Slayer's team_score has 128, and
 a client takes an object's owner team in 0 to 127 alone) */
 #define GLASSED_AI_PLAYER_TEAM_FIRST 10
 #define GLASSED_AI_TEAM_SLOTS 118
+/* game.h's Covenant team */
+#define GLASSED_AI_TEAM_COVENANT 3
+/* the Covenant's squads: the most the island file lists (royale.h's
+ROYALE_GLASSED_MAXIMUM_COVENANT), and how many a match draws of them */
+#define GLASSED_AI_SQUADS_LISTED_MAXIMUM 16
+#define GLASSED_AI_SQUADS_DRAWN 3
 
 struct glassed_ai_test
 {
@@ -35,9 +42,11 @@ struct glassed_ai_test
 	char encounter[GLASSED_AI_TEST_NAME_MAXIMUM + 1];
 	/* seconds after PLAY begins, when placing */
 	long delay_seconds;
+	/* off: no AI at all, whatever the gametype says (then place is FALSE) */
+	boolean off;
 };
 
-/* HALO_GLASSED_AI_TEST's value: TRUE, out filled, only for none,
+/* HALO_GLASSED_AI_TEST's value: TRUE, out filled, only for off, none,
 <encounter> or <encounter>:<delay> (the name 1 to 31 letters, digits and _,
 the delay whole seconds 0 to 120, 5 if left out); FALSE, out untouched, for
 anything else */
@@ -48,5 +57,14 @@ boolean glassed_ai_kill_parse(char const *value, long *seconds);
 /* a player's team while the test is on: 10 + slot for slots 0 to 117, NONE
 for any other slot */
 long glassed_ai_player_team(long slot);
+/* (the host's, at the drop) the match's squads of the Covenant: wanted of
+the listed ones (fewer when fewer are listed), each from those not yet
+drawn, all as likely, written to drawn in the order drawn; returns how
+many. From the match's seed on a seed of the Covenant's own, which takes
+nothing of the game's shared random numbers */
+short glassed_ai_squads_draw(unsigned long seed, short listed, short wanted, short *drawn);
+/* whether a bot may fight a unit: only with a Glassed game's Covenant on,
+and only a living unit no player has, on the Covenant's team */
+boolean glassed_ai_bot_may_fight(boolean covenant, boolean dead, long player_index, long team);
 
 #endif
