@@ -822,9 +822,19 @@ void main()
         vec3 pebble_g = micro_grain_grad(uv, 420.0);
         float var_low = value_noise_grad(uv * 52.0).x;
 
-        vec2 luma_slope = sobel_luma_slope(uv, src_texel) * 2.35;
-        vec2 spec_slope = has_multi ? sobel_spec_slope(uv, src_texel) * 1.20 : vec2(0.0);
-        float valley = smoothstep(-0.015, -0.14, seam);
+        // Both Xbox maps contain painted highlights across the curved panels.
+        // Only the ribbed islands of the 512 atlas encode relief in luminance.
+        // Keep reflectivity out of height, even inside those islands.
+        vec2 p = fract(uv) * 512.0;
+        float ribs = min(sd_rbox(p, 394.0, 40.0, 509.0, 68.0, 3.0),
+                         sd_rbox(p, 65.0, 169.0, 113.0, 233.0, 7.0));
+        ribs = min(ribs, sd_rbox(p, 138.0, 331.0, 508.0, 386.0, 3.0));
+        ribs = min(ribs, sd_rbox(p, 328.0, 408.0, 502.0, 506.0, 9.0));
+        float relief = 1.0 - smoothstep(-1.0, 1.0, ribs);
+        vec2 relief_slope = vec2(0.0);
+        if (relief > 0.0)
+            relief_slope = sobel_luma_slope(uv, src_texel) * (2.35 * relief);
+        float valley = smoothstep(0.015, 0.14, -seam);
         float ridge = smoothstep(0.015, 0.13, seam);
         float scratch = smoothstep(0.03, 0.22, spec - soft_spec);
         float steel_w = smoothstep(0.08, 0.48, spec);
@@ -838,8 +848,8 @@ void main()
             0.16 * ridge - 0.34 * valley) + 0.22 * wear * steel_w, 0.28, 1.50);
 
         vec2 micro_slope = mix(pebble_g.yz * 0.22, brush_g.yz * 0.095 + pebble_g.yz * 0.045, steel_w);
-        vec3 n = normal_from_slope(luma_slope + spec_slope + micro_slope, 0.92);
-        float h01 = clamp(0.5 + 0.62 * seam + 0.08 * pebble_g.x * (1.0 - steel_w), 0.0, 1.0);
+        vec3 n = normal_from_slope(relief_slope + micro_slope, 0.92);
+        float h01 = clamp(0.5 + 0.62 * relief * seam + 0.08 * pebble_g.x * (1.0 - steel_w), 0.0, 1.0);
 
         out_normal = pack_normal_height(n, h01);
         out_orm = vec4(ao, roughness, metal, pack_albedo_mod(albedo_mod));
