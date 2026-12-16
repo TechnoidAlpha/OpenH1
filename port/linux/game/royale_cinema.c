@@ -558,6 +558,8 @@ void royale_cinema_object_lighting(
 	long vehicle_index;
 	real const lamp = 0.55f;
 
+	/* (and Glassed's vehicles: a dead Warthog drawn burnt) */
+	royale_vehicles_object_lighting(object_index, lighting);
 	if (!royale_active() || royale_phase() != ROYALE_PHASE_INSERTION || !lighting)
 		return;
 	if (cinema.pelican_definition == -2)

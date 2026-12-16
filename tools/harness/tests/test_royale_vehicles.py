@@ -5,7 +5,9 @@ them only when a file has some, beacons or not, so Glassed's shipped b30 and a f
 The test's switch that makes them (port/linux/game/royale_vehicles.c's royale_vehicles_switch_parse) is read
 strictly: "make" or "make:<second>:<slot>" in whole numbers in range, or nothing. The fire's count of a vehicle
 (royale_vehicles_fire_step): taken only after a grace with no living rider behind the front, a taking not yet done
-called off when a living rider is in it, and a vehicle that does not die tried again a few times, then left."""
+called off when a living rider is in it, and a vehicle that does not die tried again a few times, then left. What
+every machine draws burnt (royale_vehicles_drawn_burnt): a Warthog of its list, by its whole handle, dead; and a
+burnt Warthog's light (royale_vehicles_burnt_color): soot's share of it, a little warm."""
 
 import re
 import sys
@@ -18,7 +20,7 @@ from harness import (CHECK_FAILED, build, constant, enum_with, function, mutated
                      skip_without_32_bit_abi, structure)
 
 CASES = ["vehicles-read", "royale-skips", "pinned-hashes", "hash-tiers", "refusals", "switch-parse", "fire-grace",
-         "fire-call-off", "fire-retry"]
+         "fire-call-off", "fire-retry", "burnt-which", "burnt-color"]
 
 # a check taken out, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -147,6 +149,34 @@ FIRE_CONTROLS = {
                          "fire-retry", "after the rider, tried again 0 times"),
 }
 
+# (drawn burnt) a fault in which object is drawn burnt or in its light, the case that must catch it, and the check's
+# message it must fail at
+BURNT_CONTROLS = {
+    # a living Warthog of the list drawn burnt
+    "burnt-alive": (("if (!dead || object_index == NONE)", "if (object_index == NONE)"), "burnt-which",
+                    "a living Warthog drawn burnt"),
+    # a dead Ghost of the list drawn burnt too
+    "burnt-any-kind": (("return vehicles[index].kind == ROYALE_GLASSED_VEHICLE_WARTHOG;", "return TRUE;"),
+                       "burnt-which", "a dead Ghost drawn burnt"),
+    # matched by the slot alone: another object in a listed Warthog's slot (another salt) drawn burnt
+    "burnt-by-slot": (("if (vehicles[index].object_index == object_index)",
+                       "if (DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicles[index].object_index) == "
+                       "DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index))"),
+                      "burnt-which", "another object in a listed Warthog's slot drawn burnt"),
+    # any dead object drawn burnt, the list's or not
+    "burnt-unlisted": (("\t}\n\treturn FALSE;\n}", "\t}\n\treturn TRUE;\n}"), "burnt-which",
+                       "a dead object not of the list drawn burnt"),
+    # the list read past its count (a slot left from before)
+    "burnt-past-count": (("index < count;", "index < ROYALE_GLASSED_MAXIMUM_VEHICLES;"), "burnt-which",
+                         "a dead Warthog past the list's count drawn burnt"),
+    # a channel of the light left as it was
+    "burnt-green-kept": (("\tcolor->green *= ROYALE_VEHICLES_BURNT_GREEN;\n", ""), "burnt-color",
+                         "green kept at"),
+    # the light brightened, not darkened
+    "burnt-brighter": (("color->red *= ROYALE_VEHICLES_BURNT_RED;", "color->red /= ROYALE_VEHICLES_BURNT_RED;"),
+                       "burnt-color", "red kept at"),
+}
+
 # the cases (and so their controls) whose results are bytes of the game's 32-bit ABI
 ABI_DEPENDENT = {
     "pinned-hashes": "the hashes are of the structs' bytes as the game's 32-bit ABI lays them out",
@@ -160,7 +190,7 @@ STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royal
               "royale_glassed_config", "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
 
 
-def generated(fault=None, switch_fault=None, fire_fault=None):
+def generated(fault=None, switch_fault=None, fire_fault=None, burnt_fault=None):
     royale = read("port/linux/game/royale.h")
     body = read("port/linux/game/royale_config.c")
     body = re.sub(r'^#include [<"].*[>"]$', "", body, flags=re.M)
@@ -186,8 +216,16 @@ def generated(fault=None, switch_fault=None, fire_fault=None):
     tries = f"#define ROYALE_VEHICLES_FIRE_TRIES {constant(vehicles, 'ROYALE_VEHICLES_FIRE_TRIES')}"
     fire = "\n".join((tries, structure(vehicles, "royale_vehicles_fire_clock"),
                       enum_with(vehicles, "_vehicles_fire_wait"), fire))
+    burnt = function(vehicles, "royale_vehicles_drawn_burnt") + "\n" + function(vehicles, "royale_vehicles_burnt_color")
+    if burnt_fault:
+        burnt = mutated(burnt, *burnt_fault)
+    # (the shares of the light, fractions: constant() reads whole numbers alone)
+    shares = "".join(re.search(r"^#define " + name + r" .*$", vehicles, re.M).group(0) + "\n" for name in
+                     ("ROYALE_VEHICLES_BURNT_RED", "ROYALE_VEHICLES_BURNT_GREEN", "ROYALE_VEHICLES_BURNT_BLUE"))
+    riders = f"#define ROYALE_VEHICLES_RIDERS_TEXT {constant(vehicles, 'ROYALE_VEHICLES_RIDERS_TEXT')}"
+    burnt = "\n".join((shares + riders, structure(vehicles, "royale_vehicles_watched"), burnt))
     return (("royale_config.inc", head + body), ("royale_vehicles_switch.inc", limits + code),
-            ("royale_vehicles_fire.inc", fire))
+            ("royale_vehicles_fire.inc", fire), ("royale_vehicles_burnt.inc", burnt))
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -225,6 +263,17 @@ def test_fire_negative_control(control):
     """each fault in the fire's count fails at the check its control names"""
     fault, case, message = FIRE_CONTROLS[control]
     status, output = run(build("royale_vehicles", generated(fire_fault=fault)), case)
+    assert status == CHECK_FAILED, \
+        f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
+    assert message in output, \
+        f"royale_vehicles with a fault ({control}) failed '{case}' at another check, not '{message}': {output}"
+
+
+@pytest.mark.parametrize("control", BURNT_CONTROLS)
+def test_burnt_negative_control(control):
+    """each fault in what is drawn burnt, or in its light, fails at the check its control names"""
+    fault, case, message = BURNT_CONTROLS[control]
+    status, output = run(build("royale_vehicles", generated(burnt_fault=fault)), case)
     assert status == CHECK_FAILED, \
         f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
     assert message in output, \
