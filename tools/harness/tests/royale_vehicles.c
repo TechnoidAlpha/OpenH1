@@ -7,8 +7,10 @@ knows, a place inside the play bounds and outside the gulag's and every
 blocked box, a yaw in radians), read strictly; Royale's reader skips them;
 the hash takes them only when a file has some, so no hash moved with them.
 And the test's switch that makes them (port/linux/game/royale_vehicles.c's
-royale_vehicles_switch_parse), read strictly. test_royale_vehicles.py takes
-the code (royale_config.inc, royale_vehicles_switch.inc).
+royale_vehicles_switch_parse), read strictly; and the fire's count of a
+vehicle (royale_vehicles_fire_step): its grace, and a taking called off.
+test_royale_vehicles.py takes the code (royale_config.inc,
+royale_vehicles_switch.inc, royale_vehicles_fire.inc).
 */
 
 #include "harness.h"
@@ -37,6 +39,25 @@ static boolean royale_glassed(void)
 
 #include "royale_config.inc"
 #include "royale_vehicles_switch.inc"
+#include "royale_vehicles_fire.inc"
+
+/* the fire's grace in ticks, as the game has it (a second at 30 ticks) */
+#define GRACE 30
+
+/* n ticks of one kind given to a vehicle's fire clock: how many of them it
+took on, and the step of the last */
+static short fire_ticks(struct royale_vehicles_fire_clock *clock, short n, boolean behind, boolean rider, short *takes)
+{
+	short step = _vehicles_fire_wait;
+
+	*takes = 0;
+	while (n-- > 0)
+	{
+		step = royale_vehicles_fire_step(clock, behind, rider, GRACE);
+		*takes += step == _vehicles_fire_take;
+	}
+	return step;
+}
 
 /* Royale's b30 config hashed (royale_map_config_hash) on master, 7552d9e5e */
 #define ROYALE_B30_HASH 0x95C61240UL
@@ -244,6 +265,73 @@ int main(int argc, char **argv)
 			CHECK(!royale_vehicles_switch_parse(refused[index], &second, &slot), "\"%s\" read", refused[index]);
 			CHECK(second == -7 && slot == -7, "\"%s\" refused but written", refused[index]);
 		}
+		return 0;
+	}
+	/* the fire takes a vehicle behind its front only after GRACE ticks in a
+	row with no living rider, on the tick after them; a tick ahead of the
+	front or with a living rider starts the count again */
+	CASE("fire-grace")
+	{
+		struct royale_vehicles_fire_clock clock = { 0, FALSE };
+		short takes;
+		short step;
+
+		step = fire_ticks(&clock, GRACE, TRUE, FALSE, &takes);
+		CHECK(takes == 0 && step == _vehicles_fire_wait, "taken within the grace (%d takes)", takes);
+		step = fire_ticks(&clock, 1, TRUE, FALSE, &takes);
+		CHECK(step == _vehicles_fire_take && clock.taken, "not taken on the tick after the grace (step %d)", step);
+		step = fire_ticks(&clock, 3 * GRACE, TRUE, FALSE, &takes);
+		CHECK(takes == 0, "taken %d times more", takes);
+		/* a living rider all the while: never taken */
+		memset(&clock, 0, sizeof(clock));
+		step = fire_ticks(&clock, 5 * GRACE, TRUE, TRUE, &takes);
+		CHECK(takes == 0 && !clock.taken, "taken with a living rider (%d takes)", takes);
+		/* a living rider for a tick near the grace's end: the count starts again */
+		memset(&clock, 0, sizeof(clock));
+		fire_ticks(&clock, GRACE - 1, TRUE, FALSE, &takes);
+		fire_ticks(&clock, 1, TRUE, TRUE, &takes);
+		step = fire_ticks(&clock, GRACE, TRUE, FALSE, &takes);
+		CHECK(takes == 0, "the count kept across a tick with a living rider");
+		step = fire_ticks(&clock, 1, TRUE, FALSE, &takes);
+		CHECK(step == _vehicles_fire_take, "not taken a whole grace after the rider (step %d)", step);
+		/* a tick ahead of the front: the count starts again */
+		memset(&clock, 0, sizeof(clock));
+		fire_ticks(&clock, GRACE - 1, TRUE, FALSE, &takes);
+		fire_ticks(&clock, 1, FALSE, FALSE, &takes);
+		step = fire_ticks(&clock, GRACE, TRUE, FALSE, &takes);
+		CHECK(takes == 0, "the count kept across a tick ahead of the front");
+		step = fire_ticks(&clock, 1, TRUE, FALSE, &takes);
+		CHECK(step == _vehicles_fire_take, "not taken a whole grace after the tick ahead (step %d)", step);
+		/* ahead of the front with no rider: never taken */
+		memset(&clock, 0, sizeof(clock));
+		fire_ticks(&clock, 5 * GRACE, FALSE, FALSE, &takes);
+		CHECK(takes == 0 && !clock.taken, "taken ahead of the front (%d takes)", takes);
+		return 0;
+	}
+	/* a vehicle taken but not yet dead with a living rider in it: the taking
+	called off at once, and the fire waits a whole grace again once the rider
+	is gone */
+	CASE("fire-call-off")
+	{
+		struct royale_vehicles_fire_clock clock = { 0, FALSE };
+		short takes;
+		short step;
+
+		fire_ticks(&clock, GRACE + 1, TRUE, FALSE, &takes);
+		CHECK(takes == 1 && clock.taken, "not taken after the grace (%d takes)", takes);
+		step = fire_ticks(&clock, 1, TRUE, TRUE, &takes);
+		CHECK(step == _vehicles_fire_call_off && !clock.taken, "a rider's getting in not called off (step %d)", step);
+		/* the rider out on the next tick */
+		step = fire_ticks(&clock, GRACE, TRUE, FALSE, &takes);
+		CHECK(takes == 0, "taken again within a grace of the rider's going");
+		step = fire_ticks(&clock, 1, TRUE, FALSE, &takes);
+		CHECK(step == _vehicles_fire_take, "not taken a grace after the rider's going (step %d)", step);
+		/* called off again; the rider stays: never taken, never called off twice */
+		step = fire_ticks(&clock, 1, TRUE, TRUE, &takes);
+		CHECK(step == _vehicles_fire_call_off, "a second rider's getting in not called off (step %d)", step);
+		step = fire_ticks(&clock, 3 * GRACE, TRUE, TRUE, &takes);
+		CHECK(step == _vehicles_fire_wait && takes == 0 && !clock.taken, "the rider's vehicle taken again (step %d)",
+			step);
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

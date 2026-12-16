@@ -3,7 +3,9 @@ three keys, each once (a kind of "warthog" or "ghost", a place inside the play b
 blocked box, a yaw in radians from -pi to pi), or the whole file is refused; Royale's reader skips them; the hash takes
 them only when a file has some, beacons or not, so Glassed's shipped b30 and a file of beacons alone hash as before.
 The test's switch that makes them (port/linux/game/royale_vehicles.c's royale_vehicles_switch_parse) is read
-strictly: "make" or "make:<second>:<slot>" in whole numbers in range, or nothing."""
+strictly: "make" or "make:<second>:<slot>" in whole numbers in range, or nothing. The fire's count of a vehicle
+(royale_vehicles_fire_step): taken only after a grace with no living rider behind the front, and a taking not yet done
+called off when a living rider is in it."""
 
 import re
 import sys
@@ -15,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import (CHECK_FAILED, build, constant, enum_with, function, mutated, read, run,  # noqa: E402
                      skip_without_32_bit_abi, structure)
 
-CASES = ["vehicles-read", "royale-skips", "pinned-hashes", "hash-tiers", "refusals", "switch-parse"]
+CASES = ["vehicles-read", "royale-skips", "pinned-hashes", "hash-tiers", "refusals", "switch-parse", "fire-grace",
+         "fire-call-off"]
 
 # a check taken out, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -104,6 +107,31 @@ SWITCH_CONTROLS = {
     "second-zero-read": (("\tif (numbers[0] < 1)\n\t\treturn FALSE;\n", ""), "switch-parse", '"make:0:0" read'),
 }
 
+# (the fire) a fault in its count, the case that must catch it, and the check's message it must fail at
+FIRE_CONTROLS = {
+    # no grace: taken on the first tick with no living rider
+    "no-grace": (("if (++clock->riderless_ticks <= grace_ticks)", "if (++clock->riderless_ticks <= 0)"), "fire-grace",
+                 "taken within the grace"),
+    # a living rider not seen: the count goes on with one in it
+    "rider-unseen": (("if (!behind || living_rider)\n", "if (!behind)\n"), "fire-grace", "taken with a living rider"),
+    # the count kept across a tick with a living rider (the rider seen, the count not started again)
+    "rider-keeps-count": (("{\n\t\tclock->riderless_ticks = 0;\n\t\treturn _vehicles_fire_wait;",
+                           "{\n\t\tclock->riderless_ticks *= behind;\n\t\treturn _vehicles_fire_wait;"),
+                          "fire-grace", "the count kept across a tick with a living rider"),
+    # the count kept across a tick ahead of the front
+    "ahead-keeps-count": (("{\n\t\tclock->riderless_ticks = 0;\n\t\treturn _vehicles_fire_wait;",
+                           "{\n\t\tclock->riderless_ticks *= !living_rider;\n\t\treturn _vehicles_fire_wait;"),
+                          "fire-grace", "the count kept across a tick ahead of the front"),
+    # a taking never called off
+    "no-call-off": (("\t\tif (!living_rider)\n\t\t\treturn _vehicles_fire_wait;\n\t\tclock->taken = FALSE;",
+                     "\t\treturn _vehicles_fire_wait;\n\t\tclock->taken = FALSE;"),
+                    "fire-call-off", "a rider's getting in not called off"),
+    # a taking called off but the count kept: taken again at once when the rider goes
+    "call-off-keeps-count": (("\t\tclock->riderless_ticks = 0;\n\t\treturn _vehicles_fire_call_off;",
+                              "\t\tclock->riderless_ticks = grace_ticks;\n\t\treturn _vehicles_fire_call_off;"),
+                             "fire-call-off", "taken again within a grace of the rider's going"),
+}
+
 # the cases (and so their controls) whose results are bytes of the game's 32-bit ABI
 ABI_DEPENDENT = {
     "pinned-hashes": "the hashes are of the structs' bytes as the game's 32-bit ABI lays them out",
@@ -117,7 +145,7 @@ STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royal
               "royale_glassed_config", "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
 
 
-def generated(fault=None, switch_fault=None):
+def generated(fault=None, switch_fault=None, fire_fault=None):
     royale = read("port/linux/game/royale.h")
     body = read("port/linux/game/royale_config.c")
     body = re.sub(r'^#include [<"].*[>"]$', "", body, flags=re.M)
@@ -137,7 +165,13 @@ def generated(fault=None, switch_fault=None):
     limits = "".join(f"#define {name} {constant(source, name)}\n" for name, source in (
         ("ROYALE_VEHICLES_MAXIMUM_SECOND", vehicles),
         ("ROYALE_MAXIMUM_PLAYERS", royale + read("port/linux/include/halo_port_limits.h"))))
-    return (("royale_config.inc", head + body), ("royale_vehicles_switch.inc", limits + code))
+    fire = function(vehicles, "royale_vehicles_fire_step")
+    if fire_fault:
+        fire = mutated(fire, *fire_fault)
+    fire = "\n".join((structure(vehicles, "royale_vehicles_fire_clock"), enum_with(vehicles, "_vehicles_fire_wait"),
+                      fire))
+    return (("royale_config.inc", head + body), ("royale_vehicles_switch.inc", limits + code),
+            ("royale_vehicles_fire.inc", fire))
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -164,6 +198,17 @@ def test_switch_negative_control(control):
     """each fault in the switch's reading fails at the check its control names"""
     fault, case, message = SWITCH_CONTROLS[control]
     status, output = run(build("royale_vehicles", generated(switch_fault=fault)), case)
+    assert status == CHECK_FAILED, \
+        f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
+    assert message in output, \
+        f"royale_vehicles with a fault ({control}) failed '{case}' at another check, not '{message}': {output}"
+
+
+@pytest.mark.parametrize("control", FIRE_CONTROLS)
+def test_fire_negative_control(control):
+    """each fault in the fire's count fails at the check its control names"""
+    fault, case, message = FIRE_CONTROLS[control]
+    status, output = run(build("royale_vehicles", generated(fire_fault=fault)), case)
     assert status == CHECK_FAILED, \
         f"royale_vehicles with a fault ({control}) passed '{case}': the test cannot see it"
     assert message in output, \
