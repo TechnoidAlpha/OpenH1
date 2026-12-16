@@ -516,6 +516,8 @@ int pc_menu_host_gt_value(char const *name, char *value, unsigned long size)
 				game_variant_options_default(&variant, &options);
 			if (game_modes_variant_mode(&variant, &options) == _game_mode_royale)
 				team_text = "SQUADS OF TWO";
+			else if (game_modes_variant_mode(&variant, &options) == _game_mode_glassed)
+				team_text = gametype_glassed_squads_text(options.glassed_squad);
 			else if (variant.universal_variant.teams)
 				team_text = "TEAMS";
 		}
