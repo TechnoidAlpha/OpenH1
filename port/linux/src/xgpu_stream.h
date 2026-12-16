@@ -2428,6 +2428,38 @@ struct xgpu_world_rt_skinned_part
 	uint32_t first_vertex;
 	uint32_t vertex_count;
 };
+/* (_VOL_EFFECTS, id 0): unified 3D emissive & volumetric effect primitives
+(plasma orbs/bolts from light volumes, emissive beam/tracer contrails,
+volumetric smoke contrail tubes, and procedural 3D electric lightning arcs:
+struct xgpu_world_rt_vol_effect, count of them, at most
+XGPU_WORLD_RT_VOL_EFFECTS) */
+#define XGPU_WORLD_AO_MESH_VOL_EFFECTS 18u
+#define XGPU_WORLD_RT_VOL_EFFECTS 512u
+enum
+{
+	XGPU_WORLD_RT_VOL_EFFECT_CAPSULE = 0u,
+	XGPU_WORLD_RT_VOL_EFFECT_BEAM = 1u,
+	XGPU_WORLD_RT_VOL_EFFECT_SMOKE_TUBE = 2u,
+	XGPU_WORLD_RT_VOL_EFFECT_ARC = 3u,
+};
+#define XGPU_WORLD_RT_VOL_EFFECT_FLAG_FIRST_PERSON (1u << 8)
+#define XGPU_WORLD_RT_VOL_EFFECT_FLAG_TURBULENT    (1u << 9)
+#define XGPU_WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE     (1u << 10)
+struct xgpu_world_rt_vol_effect
+{
+	float p0[3];
+	float r0;
+	float p1[3];
+	float r1;
+	float color0[3];
+	float alpha0;
+	float color1[3];
+	float alpha1;
+	uint32_t kind_flags;
+	uint32_t seed;
+	float phase;
+	float param;
+};
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
 animation graph, in no device group, not named by the scripts
@@ -2874,6 +2906,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_rt_keyframes, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_photo_mode, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_blast, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_vol_effect, 80);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance_move, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);

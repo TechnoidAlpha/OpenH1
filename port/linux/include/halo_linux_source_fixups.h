@@ -745,6 +745,27 @@ blasts ring buffer for AOE detonations on land, air, and water
 (port/linux/game/world_rt_game.c); render-only */
 void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
 	char const *effect_name, char const *damage_name);
+/* unified GPU 3D emissive & volumetric effects (port/linux/game/world_rt_game.c):
+returns 1 when the given active light volume, contrail instance, or lightning widget
+was cleanly emitted into LT2_BUFFER_VOL_EFFECTS this frame so its classic 2D billboard
+/ ribbon / strip draw is skipped without double-drawing */
+int halo_world_rt_vol_light_volume_replaced(long object_index, long light_volume_index);
+int halo_world_rt_vol_contrail_replaced(long contrail_index, short instance_index);
+int halo_world_rt_vol_lightning_replaced(long object_index, long widget_index);
+/* read-only accessors for world_rt_game.c (source/objects/widgets/light_volumes.c, lightning.c) */
+long light_volume_port_definition_index(long light_volume_index);
+int lightning_port_extract_arcs(
+	long object_index,
+	long widget_index,
+	float (*out_p0)[3],
+	float (*out_p1)[3],
+	float *out_r0,
+	float *out_r1,
+	float (*out_color0)[4],
+	float (*out_color1)[4],
+	float *out_jitter,
+	unsigned int *out_seed,
+	int max_segments);
 /* render-only ray/segment and area-of-effect impulses against settled or awake
 ragdoll limbs (port/linux/game/ragdolls.c): wakes and kicks visible ragdolls
 whose simulated pose has drifted from Halo's frozen death-animation hitboxes

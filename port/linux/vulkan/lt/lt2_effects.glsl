@@ -221,11 +221,216 @@ bool lt2_effects_hit(uint quad, vec3 origin, vec3 direction, float t_min, float 
     return met;
 }
 
+// Unified GPU 3D emissive & volumetric effects along a ray (LT2_BUFFER_VOL_EFFECTS, slot 24).
+// Fast per-primitive sphere reject + exact analytical CAPSULE/BEAM/ARC/SMOKE_TUBE evaluation
+// so water, glass, and glossy armor reflections see the exact same 3D plasma bolts, Sentinel
+// beams, contrails, and electric arcs with zero 1-frame lag.
+#define LT2_VOL_EFFECTS_MAX 512u
+#define LT2_VOL_KIND_CAPSULE 0u
+#define LT2_VOL_KIND_BEAM 1u
+#define LT2_VOL_KIND_SMOKE_TUBE 2u
+#define LT2_VOL_KIND_ARC 3u
+#define LT2_VOL_FLAG_ADDITIVE 0x400u
+
+void lt2_vol_ray_segment(vec3 ro, vec3 rd, vec3 p0, vec3 p1, out float t, out float s, out float dist2)
+{
+    vec3 u = p1 - p0;
+    vec3 w0 = ro - p0;
+    float c = dot(u, u);
+    float d = dot(rd, w0);
+    if (c < 1.0e-8)
+    {
+        s = 0.0;
+        t = max(-d, 0.0);
+    }
+    else
+    {
+        float b = dot(rd, u);
+        float e = dot(u, w0);
+        float denom = c - b * b;
+        s = denom > 1.0e-7 ? clamp((e - b * d) / denom, 0.0, 1.0) : clamp(e / c, 0.0, 1.0);
+        t = max(b * s - d, 0.0);
+        if (t <= 0.0)
+            s = clamp(e / c, 0.0, 1.0);
+    }
+    vec3 diff = (ro + rd * t) - (p0 + u * s);
+    dist2 = dot(diff, diff);
+}
+
+vec3 lt2_vol_arc_pt(vec3 p0, vec3 p1, vec3 bu, vec3 bv, float s, uint seed, float phase, float amp)
+{
+    vec3 base = mix(p0, p1, s);
+    float env = sin(s * 3.14159265);
+    if (env <= 1.0e-4 || amp <= 1.0e-5)
+        return base;
+    float k0 = fract(float(seed & 0xFFFFu) * 0.007919) * 6.2831853;
+    float k1 = fract(float((seed >> 8u) & 0xFFFFu) * 0.011317) * 6.2831853;
+    float hum = phase * 18.0;
+    float du = 0.62 * sin(s * 9.424778 + k0 + hum * 0.12) + 0.38 * sin(s * 21.99115 + k1 - hum * 0.25);
+    float dv = 0.62 * cos(s * 10.68142 + k1 - hum * 0.14) + 0.38 * cos(s * 24.50442 + k0 + hum * 0.28);
+    return base + (bu * du + bv * dv) * (amp * env);
+}
+
+void lt2_vol_effects_along(vec3 origin, vec3 dir, float dist, inout vec3 add_rad, inout float trans)
+{
+    uint vol_count = min(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[0], LT2_VOL_EFFECTS_MAX);
+    if (vol_count == 0u || !(dist > 0.0))
+        return;
+
+    vec3 vol_rgb = vec3(0.0);
+    float vol_T = 1.0;
+
+    for (uint i = 0u; i < vol_count; ++i)
+    {
+        uint b = 4u + i * 20u;
+        vec3 p0 = vec3(
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 0u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 1u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 2u]));
+        float r0 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 3u]);
+        vec3 p1 = vec3(
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 4u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 5u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 6u]));
+        float r1 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 7u]);
+
+        vec3 mid = 0.5 * (p0 + p1);
+        float half_len = 0.5 * length(p1 - p0);
+        float r_max = max(r0, r1);
+        float r_bound = half_len * 1.35 + r_max * 3.6 + 0.18;
+
+        vec3 to_c = mid - origin;
+        float proj = dot(to_c, dir);
+        if (proj + r_bound < 0.0 || proj - r_bound > dist)
+            continue;
+        float perp2 = dot(to_c, to_c) - proj * proj;
+        if (perp2 > r_bound * r_bound)
+            continue;
+
+        uint kf = lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 16u];
+        uint kind = kf & 0xFu;
+        vec3 color0 = vec3(
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 8u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 9u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 10u]));
+        float alpha0 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 11u]);
+        vec3 color1 = vec3(
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 12u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 13u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 14u]));
+        float alpha1 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 15u]);
+
+        if (kind == LT2_VOL_KIND_CAPSULE || kind == LT2_VOL_KIND_BEAM)
+        {
+            float t, s, dist2;
+            lt2_vol_ray_segment(origin, dir, p0, p1, t, s, dist2);
+            float r = max(mix(r0, r1, s), 0.008);
+            float r_halo = r * 3.4;
+            if (dist2 >= r_halo * r_halo || t <= 0.01 || t - r_halo >= dist)
+                continue;
+            float alpha = mix(alpha0, alpha1, s);
+            if (alpha <= 1.0e-4)
+                continue;
+
+            float depth_vis = smoothstep(-r * 0.8, r * 0.9, dist - t);
+            float q2 = dist2 / (r * r);
+            float core = exp(-q2 * 2.1);
+            float halo = (0.40 * exp(-q2 * 0.42) + 0.10 / (1.0 + q2 * 0.85)) * smoothstep(11.56, 3.6, q2);
+            vec3 col = max(mix(color0, color1, s), vec3(0.0));
+            float peak_c = max(col.r, max(col.g, col.b));
+            vec3 core_col = mix(col, vec3(peak_c * 1.12 + 0.08), core * 0.42);
+            vol_rgb += vol_T * (core_col * (core * 1.30) + col * halo) * (alpha * depth_vis);
+            if ((kf & LT2_VOL_FLAG_ADDITIVE) == 0u)
+                vol_T *= (1.0 - clamp(core * alpha * 0.40, 0.0, 0.60));
+        }
+        else if (kind == LT2_VOL_KIND_SMOKE_TUBE)
+        {
+            float t, s, dist2;
+            lt2_vol_ray_segment(origin, dir, p0, p1, t, s, dist2);
+            float r = max(mix(r0, r1, s), 0.015);
+            if (dist2 >= r * r * 1.96 || t <= 0.02 || t >= dist)
+                continue;
+            float alpha = mix(alpha0, alpha1, s);
+            if (alpha <= 1.0e-4)
+                continue;
+            float q2 = dist2 / (r * r);
+            float cov = exp(-q2 * 1.35) * alpha * 0.62 * smoothstep(0.0, r * 0.8, dist - t);
+            vec3 alb = max(mix(color0, color1, s), vec3(0.04));
+            vol_rgb += vol_T * (alb * vec3(0.32, 0.34, 0.38)) * cov;
+            vol_T *= (1.0 - clamp(cov, 0.0, 0.85));
+        }
+        else if (kind == LT2_VOL_KIND_ARC)
+        {
+            vec3 seg = p1 - p0;
+            float seg_len = length(seg);
+            if (seg_len < 1.0e-4)
+                continue;
+            uint seed = lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 17u];
+            float phase = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 18u]);
+            float amp = max(uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 19u]), 0.01);
+            vec3 u_dir = seg / seg_len;
+            vec3 up_ref = abs(u_dir.z) < 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+            vec3 bu = normalize(cross(u_dir, up_ref));
+            vec3 bv = cross(u_dir, bu);
+
+            float best_d2 = 1.0e30, best_t = 1.0e30, best_s = 0.0;
+            vec3 prev_v = p0;
+            for (int k = 1; k <= 4; ++k)
+            {
+                float s1 = float(k) * 0.25;
+                vec3 cur_v = (k == 4) ? p1 : lt2_vol_arc_pt(p0, p1, bu, bv, s1, seed, phase, amp);
+                float tk, sk, d2k;
+                lt2_vol_ray_segment(origin, dir, prev_v, cur_v, tk, sk, d2k);
+                if (d2k < best_d2)
+                {
+                    best_d2 = d2k;
+                    best_t = tk;
+                    best_s = (float(k - 1) + sk) * 0.25;
+                }
+                prev_v = cur_v;
+            }
+            if (best_t <= 0.02 || best_t >= dist)
+                continue;
+            float r = max(mix(r0, r1, best_s), 0.012);
+            if (best_d2 >= r * r * 14.0)
+                continue;
+            float alpha = mix(alpha0, alpha1, best_s);
+            if (alpha <= 1.0e-4)
+                continue;
+            float q2 = best_d2 / (r * r);
+            float core = exp(-q2 * 2.4);
+            float aura = 0.40 * exp(-q2 * 0.30) * smoothstep(14.0, 3.5, q2);
+            vec3 col = max(mix(color0, color1, best_s), vec3(0.0));
+            float peak_c = max(col.r, max(col.g, col.b));
+            vec3 core_col = mix(col, vec3(peak_c * 1.30 + 0.20), 0.68);
+            vol_rgb += vol_T * (core_col * (core * 1.75) + col * aura) * alpha;
+        }
+        if (vol_T <= 0.02)
+            break;
+    }
+
+    if (!any(isnan(vol_rgb)) && !any(isinf(vol_rgb)))
+    {
+        add_rad += trans * max(vol_rgb, vec3(0.0));
+        trans *= clamp(vol_T, 0.0, 1.0);
+    }
+}
+
 vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
 {
-    uint count = pass.lane[LT2_LANE_EFFECTS].x;
-    if (count == 0u || !(distance > 0.0))
+    if (!(distance > 0.0))
         return vec4(0.0, 0.0, 0.0, 1.0);
+    uint raw_lane_x = pass.lane[LT2_LANE_EFFECTS].x;
+    uint count = raw_lane_x & 0x00FFFFFFu;
+    bool has_vol = (raw_lane_x & 0x80000000u) != 0u;
+    if (count == 0u && !has_vol)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+
+    vec3 seen = vec3(0.0);
+    float through = 1.0;
+
+    if (count > 0u)
+    {
 
     // the nearest layers in order (t; the layer's rgb and a as halves, a past 2 a lit one's), empty at an infinite t
     float kept_t[LT2_EFFECTS_KEPT];
@@ -351,20 +556,26 @@ vec4 lt2_effects_along(vec3 origin, vec3 direction, float distance)
     light = vec3(0.35);
 #endif
 
-    vec3 seen = vec3(0.0);
-    float through = 1.0;
+    vec3 quad_seen = vec3(0.0);
+    float quad_through = 1.0;
     for (int k = 0; k < LT2_EFFECTS_KEPT; k++)
     {
         vec2 rg = unpackHalf2x16(kept[k].x), ba = unpackHalf2x16(kept[k].y);
         bool lit = ba.y > 1.5;
-        seen += through * vec3(rg, ba.x) * (lit ? light : vec3(1.0));
-        through *= clamp(lit ? ba.y - 2.0 : ba.y, 0.0, 1.0);
+        quad_seen += quad_through * vec3(rg, ba.x) * (lit ? light : vec3(1.0));
+        quad_through *= clamp(lit ? ba.y - 2.0 : ba.y, 0.0, 1.0);
     }
     rest_light += rest_lit * light;
     if (rest_absorbed > 1.0e-4)
         rest_light *= (1.0 - rest_through) / rest_absorbed;
-    seen += through * rest_light;
-    through *= rest_through;
+    quad_seen += quad_through * rest_light;
+    quad_through *= rest_through;
+    seen = quad_seen;
+    through = quad_through;
+    }
+
+    if (has_vol)
+        lt2_vol_effects_along(origin, direction, distance, seen, through);
     return vec4(seen, through);
 }
 

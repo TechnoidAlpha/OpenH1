@@ -1,0 +1,638 @@
+// LT2_VOLUMETRIC_EFFECTS.COMP
+//
+// Unified GPU 3D Emissive & Volumetric Effect Primitive Renderer (Track 1).
+//
+// Renders four analytical & volumetric 3D effect classes at native output resolution
+// right AFTER lt2_volumetric_blasts.comp and BEFORE lt2_pt_bloom_down.comp in linear HDR
+// so glowing plasma cores, Sentinel beams, tracers, and lightning arcs feed directly into
+// the 5-mip optical Jimenez HDR bloom pyramid with zero DLSS-RR/FSR4 smearing:
+//   0 = CAPSULE    : 3D glowing plasma orb / bolt core / Sentinel beam / teleporter orb (mgs2)
+//   1 = BEAM       : Tapered 3D emissive tube/ribbon (glowing/additive contrails)
+//   2 = SMOKE_TUBE : 3D FBM-modulated lit volumetric smoke contrail tube (alpha contrails)
+//   3 = ARC        : Procedural 3D jagged plasma/electric lightning filament (elec)
+//
+// Input buffer bound at LT2_BUFFER_VOL_EFFECTS (slot 24, max 40,976 bytes):
+//   words[0..3]               uvec4(count, flags, 0, 0)
+//   words[4 + i*20 .. +19]    struct xgpu_world_rt_vol_effect (80 bytes, std430):
+//                               p0.xyz, r0
+//                               p1.xyz, r1
+//                               color0.rgb, alpha0
+//                               color1.rgb, alpha1
+//                               kind_flags, seed, phase, param
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 corners; ivec4 inputs_rect; uvec4 params;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define VOL_TARGET              (LT2_IMAGE_OWN_EFFECTS + 1)
+#define VOL_EFFECTS_MAX         512u
+#define VOL_TILE_MAX            64u
+
+#define VOL_KIND_CAPSULE        0u
+#define VOL_KIND_BEAM           1u
+#define VOL_KIND_SMOKE_TUBE     2u
+#define VOL_KIND_ARC            3u
+
+#define VOL_FLAG_FIRST_PERSON   0x100u
+#define VOL_FLAG_TURBULENT      0x200u
+#define VOL_FLAG_ADDITIVE       0x400u
+
+shared vec3  s_tile_dir;
+shared float s_tile_sin;
+shared uint  s_tile_ids[VOL_TILE_MAX];
+shared float s_tile_dists[VOL_TILE_MAX];
+shared uint  s_tile_count;
+
+struct VolEffect
+{
+    vec3  p0;
+    float r0;
+    vec3  p1;
+    float r1;
+    vec3  color0;
+    float alpha0;
+    vec3  color1;
+    float alpha1;
+    uint  kind_flags;
+    uint  seed;
+    float phase;
+    float param;
+};
+
+VolEffect vol_load(uint idx)
+{
+    uint b = 4u + idx * 20u;
+    VolEffect e;
+    e.p0 = vec3(
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 0u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 1u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 2u]));
+    e.r0 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 3u]);
+    e.p1 = vec3(
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 4u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 5u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 6u]));
+    e.r1 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 7u]);
+    e.color0 = vec3(
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 8u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 9u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 10u]));
+    e.alpha0 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 11u]);
+    e.color1 = vec3(
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 12u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 13u]),
+        uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 14u]));
+    e.alpha1 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 15u]);
+    e.kind_flags = lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 16u];
+    e.seed       = lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 17u];
+    e.phase      = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 18u]);
+    e.param      = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 19u]);
+    return e;
+}
+
+float vol_hash31(vec3 p)
+{
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float vol_noise3(vec3 p)
+{
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+
+    float n000 = vol_hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = vol_hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = vol_hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = vol_hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = vol_hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = vol_hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = vol_hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = vol_hash31(i + vec3(1.0, 1.0, 1.0));
+
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+float vol_fbm2(vec3 p)
+{
+    const mat3 rot = mat3(
+         0.00,  0.80,  0.60,
+        -0.80,  0.36, -0.48,
+        -0.60, -0.48,  0.64);
+    float v = 0.62 * vol_noise3(p);
+    p = rot * p * 2.07 + vec3(11.3, 5.7, 8.9);
+    v += 0.38 * vol_noise3(p);
+    return v;
+}
+
+float vol_fbm3(vec3 p)
+{
+    const mat3 rot = mat3(
+         0.00,  0.80,  0.60,
+        -0.80,  0.36, -0.48,
+        -0.60, -0.48,  0.64);
+    float v = 0.54 * vol_noise3(p);
+    p = rot * p * 2.04 + vec3(13.7, 7.3, 5.1);
+    v += 0.27 * vol_noise3(p);
+    p = rot * p * 2.07 + vec3(4.9, 11.2, 17.6);
+    v += 0.19 * vol_noise3(p);
+    return v;
+}
+
+vec3 vol_seed_offset(uint seed)
+{
+    return vec3(
+        fract(float(seed & 0xFFFFu) * 0.01317),
+        fract(float((seed >> 8u) & 0xFFFFu) * 0.01731),
+        fract(float((seed >> 16u) & 0xFFFFu) * 0.02113)) * 53.0;
+}
+
+// Exact analytical closest approach between ray (ro + rd*t, t >= 0, |rd| = 1)
+// and segment (p0 -> p1, s in [0, 1]).
+void vol_ray_segment(vec3 ro, vec3 rd, vec3 p0, vec3 p1, out float t, out float s, out float dist2)
+{
+    vec3 u = p1 - p0;
+    vec3 w0 = ro - p0;
+    float c = dot(u, u);
+    float d = dot(rd, w0);
+    if (c < 1.0e-8)
+    {
+        s = 0.0;
+        t = max(-d, 0.0);
+    }
+    else
+    {
+        float b = dot(rd, u);
+        float e = dot(u, w0);
+        float denom = c - b * b;
+        if (denom > 1.0e-7)
+            s = clamp((e - b * d) / denom, 0.0, 1.0);
+        else
+            s = clamp(e / c, 0.0, 1.0);
+        t = max(b * s - d, 0.0);
+        if (t <= 0.0)
+            s = clamp(e / c, 0.0, 1.0);
+    }
+    vec3 diff = (ro + rd * t) - (p0 + u * s);
+    dist2 = dot(diff, diff);
+}
+
+// Henyey-Greenstein phase function (normalized around 1.0 for smoke scattering).
+float vol_hg_phase(float cos_theta, float g)
+{
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.08);
+    return (1.0 - g2) / (denom * sqrt(denom));
+}
+
+// Live scene lighting for volumetric smoke contrail tubes (sun with HG forward scattering + dynamic lights).
+vec3 vol_smoke_light(vec3 center, vec3 ray_dir)
+{
+    vec3 lit = vec3(0.14, 0.16, 0.20);
+    if (lt2_sun_count() > 0)
+    {
+        Lt2Light sun = lt2_sun(0);
+        vec3 sdir = normalize(sun.position.xyz);
+        float hg = vol_hg_phase(dot(ray_dir, sdir), 0.42);
+        lit += max(sun.colour.rgb, vec3(0.0)) * (0.24 + 0.22 * hg);
+    }
+
+    vec3 dyn = vec3(0.0);
+    uvec2 lr = lt2_lights_at(center);
+    uint cnt = min(lr.y, 4u);
+    for (uint i = 0u; i < cnt; ++i)
+    {
+        uint row = lt2_light_row(lr.x + i);
+        Lt2Light l = lt2_light_record(row);
+        Lt2LightMore m = lt2_light_more(row);
+        vec3 lp = lt2_light_nearest(l, center);
+        vec3 to_l = lp - center;
+        float d2 = dot(to_l, to_l);
+        if (d2 < 1.0e-4)
+            continue;
+        float d = sqrt(d2);
+        float win = lt2_range_window(d, l.position.w);
+        if (win <= 0.001)
+            continue;
+        float cone = 1.0;
+        int shape = int(l.axis.w + 0.5);
+        if (shape == LT2_LIGHT_SPOT)
+        {
+            vec3 ldir = to_l / d;
+            float e = dot(l.axis.xyz, -ldir);
+            if (e <= 0.0)
+                continue;
+            cone = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e;
+            if (cone <= 0.001)
+                continue;
+        }
+        float gain = (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? (LT2_FLASHLIGHT_GAIN * 0.50) :
+            (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? (LT2_HEADLIGHT_GAIN * 0.35) :
+            (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ? (LT2_GLOWING_GAIN * 0.45) : 1.0;
+        float hg = vol_hg_phase(dot(ray_dir, to_l / d), 0.32);
+        dyn += max(l.colour.rgb, vec3(0.0)) * (win * cone * gain * (0.65 + 0.35 * hg) / max(d2, 0.35));
+    }
+
+    vec3 total = lit + min(dyn * 0.45, vec3(5.0));
+    return any(isnan(total)) || any(isinf(total)) ? vec3(0.16) : total;
+}
+
+// 3-octave analytical 3D electric arc displacement pinned cleanly to 0 at s = 0 and s = 1.
+vec3 vol_arc_point(vec3 p0, vec3 p1, vec3 bu, vec3 bv, float s, uint seed, float phase, float amp)
+{
+    vec3 base = mix(p0, p1, s);
+    float env = sin(s * 3.14159265);
+    if (env <= 1.0e-4 || amp <= 1.0e-5)
+        return base;
+
+    float k0 = fract(float(seed & 0xFFFFu) * 0.007919) * 6.2831853;
+    float k1 = fract(float((seed >> 8u) & 0xFFFFu) * 0.011317) * 6.2831853;
+    float k2 = fract(float((seed >> 16u) & 0xFFFFu) * 0.015731) * 6.2831853;
+    float hum = phase * 18.0;
+
+    // Sharp triangular/jagged waveform harmonics for crisp lightning kinks
+    float du = 0.55 * sin(s * 6.2831853 * 1.5 + k0 + hum * 0.12)
+             + 0.30 * sin(s * 6.2831853 * 3.5 + k1 - hum * 0.25)
+             + 0.15 * sin(s * 6.2831853 * 7.5 + k2 + hum * 0.45);
+    float dv = 0.55 * cos(s * 6.2831853 * 1.7 + k1 - hum * 0.14)
+             + 0.30 * cos(s * 6.2831853 * 3.9 + k2 + hum * 0.28)
+             + 0.15 * cos(s * 6.2831853 * 8.1 + k0 - hum * 0.40);
+
+    return base + (bu * du + bv * dv) * (amp * env);
+}
+
+void main()
+{
+    uint total_count = min(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[0], VOL_EFFECTS_MAX);
+    if (total_count == 0u)
+        return;
+
+    ivec2 vp_origin = own.corners.xy;
+    vec2 vp_size = vec2(max(own.corners.zw - own.corners.xy, ivec2(1)));
+    ivec2 group_origin = vp_origin + ivec2(gl_WorkGroupID.xy) * 8;
+    uint tid = gl_LocalInvocationIndex;
+    vec3 cam_pos = pass.camera[0].xyz;
+
+    // =========================================================================
+    // STAGE 0: 8x8 Tile Frustum Cone Culling in Shared Memory
+    // =========================================================================
+    if (tid == 0u)
+    {
+        s_tile_count = 0u;
+        vec2 uv00 = (vec2(group_origin - vp_origin) - 1.0) / vp_size;
+        vec2 uv10 = (vec2(group_origin - vp_origin) + vec2(9.0, -1.0)) / vp_size;
+        vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-1.0, 9.0)) / vp_size;
+        vec2 uv11 = (vec2(group_origin - vp_origin) + vec2(9.0, 9.0)) / vp_size;
+
+        vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0, 1.0));
+        vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0, 1.0));
+        vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0, 1.0));
+        vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
+
+        vec3 tdir = normalize(r00 + r10 + r01 + r11);
+        float min_dot = min(min(dot(tdir, r00), dot(tdir, r10)),
+                            min(dot(tdir, r01), dot(tdir, r11)));
+        s_tile_dir = tdir;
+        s_tile_sin = sqrt(max(1.0 - min_dot * min_dot, 0.0)) + 0.015;
+    }
+    barrier();
+
+    vec3 tile_dir = s_tile_dir;
+    float tile_sin = s_tile_sin;
+
+    for (uint idx = tid; idx < total_count; idx += 64u)
+    {
+        uint b = 4u + idx * 20u;
+        vec3 p0 = vec3(
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 0u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 1u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 2u]));
+        float r0 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 3u]);
+        vec3 p1 = vec3(
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 4u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 5u]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 6u]));
+        float r1 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 7u]);
+        uint kf = lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 16u];
+        uint kind = kf & 0xFu;
+
+        vec3 center = 0.5 * (p0 + p1);
+        float half_len = 0.5 * length(p1 - p0);
+        float r_max = max(r0, r1);
+        float halo_mul = (kind == VOL_KIND_SMOKE_TUBE) ? 1.70 : 3.80;
+        float extra = (kind == VOL_KIND_ARC)
+            ? max(uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 19u]), 0.0) * 1.15 + 0.05
+            : 0.02;
+        float r_bound = half_len + r_max * halo_mul + extra;
+
+        vec3 to_c = center - cam_pos;
+        float dist2 = dot(to_c, to_c);
+        float proj = dot(to_c, tile_dir);
+        bool hit = dist2 <= r_bound * r_bound;
+        if (!hit && proj + r_bound > 0.0)
+        {
+            float perp2 = max(dist2 - proj * proj, 0.0);
+            float max_r = max(proj, 0.0) * tile_sin + r_bound * 1.04;
+            hit = perp2 <= max_r * max_r;
+        }
+        if (hit)
+        {
+            uint slot = atomicAdd(s_tile_count, 1u);
+            if (slot < VOL_TILE_MAX)
+            {
+                s_tile_ids[slot] = idx;
+                s_tile_dists[slot] = proj;
+            }
+        }
+    }
+    barrier();
+
+    uint tile_n = min(s_tile_count, VOL_TILE_MAX);
+    if (tile_n == 0u)
+        return;
+
+    // Sort front-to-back for physically accurate Beer-Lambert smoke occlusion of behind-smoke beams/orbs.
+    if (tid == 0u && tile_n > 1u)
+    {
+        for (uint i = 1u; i < tile_n; ++i)
+        {
+            uint key_id = s_tile_ids[i];
+            float key_d = s_tile_dists[i];
+            int j = int(i) - 1;
+            while (j >= 0 && s_tile_dists[j] > key_d)
+            {
+                s_tile_ids[j + 1] = s_tile_ids[j];
+                s_tile_dists[j + 1] = s_tile_dists[j];
+                j--;
+            }
+            s_tile_ids[j + 1] = key_id;
+            s_tile_dists[j + 1] = key_d;
+        }
+    }
+    barrier();
+
+    // =========================================================================
+    // STAGE 1: Native-Res Camera Ray, Exact Scene Depth & Analytical 3D Eval
+    // =========================================================================
+    ivec2 pixel = vp_origin + ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= own.corners.z || pixel.y >= own.corners.w)
+        return;
+
+    vec2 uv = (vec2(pixel - vp_origin) + 0.5) / vp_size;
+    vec2 screen = uv * 2.0 - 1.0;
+    vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+
+    ivec2 in_min = own.inputs_rect.xy;
+    ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
+    vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
+    ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
+    bool has_surface = words.z != 0u;
+    bool is_fp = has_surface && lt2_first_person(words.w);
+    float t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
+    if (isnan(t_surf) || t_surf < 0.0)
+        t_surf = 1.0e6;
+
+    float inv_res_y = 1.25 / max(vp_size.y, 720.0);
+    vec3 accum_rgb = vec3(0.0);
+    float T = 1.0;
+
+    for (uint ei = 0u; ei < tile_n; ++ei)
+    {
+        if (T <= 0.01)
+            break;
+
+        VolEffect e = vol_load(s_tile_ids[ei]);
+        uint kind = e.kind_flags & 0xFu;
+        bool turbulent = (e.kind_flags & VOL_FLAG_TURBULENT) != 0u;
+        bool additive = (e.kind_flags & VOL_FLAG_ADDITIVE) != 0u;
+
+        if (kind == VOL_KIND_CAPSULE || kind == VOL_KIND_BEAM)
+        {
+            float t, s, dist2;
+            vol_ray_segment(cam_pos, ray_dir, e.p0, e.p1, t, s, dist2);
+            float r_raw = max(mix(e.r0, e.r1, s), 0.004);
+            // Sub-pixel anti-aliasing floor so distant plasma bolts & tracers stay razor-crisp without shimmer
+            float r_aa = max(r_raw, t * inv_res_y);
+            float aa_energy = r_raw / r_aa;
+            float r_halo = r_aa * 3.5;
+
+            if (dist2 >= r_halo * r_halo || t <= 0.02 || t - r_halo >= t_surf)
+                continue;
+
+            float alpha = mix(e.alpha0, e.alpha1, s);
+            if (alpha <= 1.0e-4)
+                continue;
+
+            // Exact ray-chord depth clamping for smooth soft intersection into walls/floors/armor
+            vec3 seg = e.p1 - e.p0;
+            float seg_len = length(seg);
+            float view_chord = 1.0;
+            if (seg_len > 1.0e-4)
+            {
+                float ca = abs(dot(ray_dir, seg / seg_len));
+                float sa = sqrt(max(1.0 - ca * ca, 0.16));
+                view_chord = clamp(1.0 / sa, 1.0, 2.2);
+            }
+            float half_chord = sqrt(max(r_halo * r_halo - dist2, 0.0));
+            float t0 = max(t - half_chord, 0.02);
+            float t1 = min(t + half_chord, t_surf);
+            if (t1 <= t0)
+                continue;
+
+            float depth_vis = clamp((t1 - t0) / max(2.0 * half_chord, 1.0e-4), 0.0, 1.0);
+            float core_depth = smoothstep(-r_aa * 0.65, r_aa * 0.85, t_surf - t);
+
+            float q2 = dist2 / (r_aa * r_aa);
+            float core = exp(-q2 * 2.15) * core_depth;
+            float halo = (0.42 * exp(-q2 * 0.42) + 0.12 / (1.0 + q2 * 0.85))
+                       * smoothstep(12.25, 3.6, q2) * depth_vis;
+
+            float turb_mul = 1.0;
+            if (turbulent)
+            {
+                vec3 p_hit = cam_pos + ray_dir * t;
+                vec3 seed_off = vol_seed_offset(e.seed);
+                float inv_scale = 1.65 / max(r_raw, 0.05);
+                float n = vol_fbm2(p_hit * inv_scale - vec3(0.0, 0.0, e.phase * 2.6) + seed_off);
+                turb_mul = 0.78 + 0.44 * n;
+            }
+
+            vec3 col = max(mix(e.color0, e.color1, s), vec3(0.0));
+            float peak_c = max(col.r, max(col.g, col.b));
+            vec3 core_col = mix(col, vec3(peak_c * 1.15 + 0.10), core * 0.46);
+            float chord_boost = (kind == VOL_KIND_CAPSULE) ? (0.85 + 0.25 * view_chord) : (0.75 + 0.25 * view_chord);
+            vec3 rad = (core_col * (core * 1.35) + col * halo) * (alpha * turb_mul * aa_energy * chord_boost);
+
+            accum_rgb += T * rad;
+            if (!additive || (kind == VOL_KIND_BEAM && e.param < 0.75))
+            {
+                float atten = clamp(core * alpha * 0.40, 0.0, 0.60);
+                T *= (1.0 - atten);
+            }
+        }
+        else if (kind == VOL_KIND_SMOKE_TUBE)
+        {
+            float t_c, s_c, dist2;
+            vol_ray_segment(cam_pos, ray_dir, e.p0, e.p1, t_c, s_c, dist2);
+            float r_mid = max(mix(e.r0, e.r1, s_c), 0.01);
+            float r_outer = r_mid * 1.55;
+            if (dist2 >= r_outer * r_outer)
+                continue;
+
+            vec3 seg = e.p1 - e.p0;
+            float seg_len = length(seg);
+            float sin_a = 1.0;
+            if (seg_len > 1.0e-5)
+            {
+                float ca = abs(dot(ray_dir, seg / seg_len));
+                sin_a = sqrt(max(1.0 - ca * ca, 0.10));
+            }
+            float half_cyl = sqrt(max(r_outer * r_outer - dist2, 0.0)) / sin_a;
+            float t0 = max(t_c - half_cyl, 0.04);
+            float t1 = min(t_c + half_cyl, t_surf);
+
+            // Clamp interval to primitive bounding sphere so near-axial rays never overshoot endpoints
+            vec3 mid = 0.5 * (e.p0 + e.p1);
+            float r_sph = 0.5 * seg_len + r_outer;
+            vec3 oc = cam_pos - mid;
+            float b_dot = dot(oc, ray_dir);
+            float disc = b_dot * b_dot - (dot(oc, oc) - r_sph * r_sph);
+            if (disc <= 0.0)
+                continue;
+            float sdisc = sqrt(disc);
+            t0 = max(t0, -b_dot - sdisc);
+            t1 = min(t1, -b_dot + sdisc);
+            if (t1 <= t0 + 1.0e-4)
+                continue;
+
+            vec3 smoke_lit = vol_smoke_light(mid, ray_dir);
+            vec3 seed_off = vol_seed_offset(e.seed);
+            float seg_len2 = max(dot(seg, seg), 1.0e-6);
+            float dt = (t1 - t0) * 0.25;
+
+            // Deterministic 4-step midpoint 3D FBM march (zero spatial jitter)
+            for (int step = 0; step < 4; ++step)
+            {
+                float tm = t0 + (float(step) + 0.5) * dt;
+                vec3 p = cam_pos + ray_dir * tm;
+                float ps = seg_len > 1.0e-5 ? clamp(dot(p - e.p0, seg) / seg_len2, 0.0, 1.0) : 0.0;
+                float r_loc = max(mix(e.r0, e.r1, ps), 0.01);
+                float a_loc = mix(e.alpha0, e.alpha1, ps);
+                if (a_loc <= 1.0e-4)
+                    continue;
+
+                float d_axis = length(p - (e.p0 + seg * ps)) / r_loc;
+                float inv_freq = 1.55 / max(r_loc, 0.14);
+                float fbm = vol_fbm3(p * inv_freq - vec3(0.0, 0.0, e.phase * 0.75) + seed_off);
+                float shell = 1.0 - smoothstep(0.32, 1.45, d_axis - (fbm - 0.46) * 0.65);
+                if (shell <= 1.0e-4)
+                    continue;
+
+                float dfade = smoothstep(0.0, max(r_loc * 0.85, 0.12), t_surf - tm);
+                float density = shell * a_loc * (0.48 + 1.10 * fbm) * dfade;
+                float sigma_t = density * 1.95;
+                float step_T = exp(-sigma_t * dt / max(r_loc, 0.14));
+                float step_a = 1.0 - step_T;
+                vec3 alb = max(mix(e.color0, e.color1, ps), vec3(0.04));
+
+                accum_rgb += T * (alb * smoke_lit) * step_a;
+                T *= step_T;
+                if (T <= 0.015)
+                    break;
+            }
+        }
+        else if (kind == VOL_KIND_ARC)
+        {
+            vec3 seg = e.p1 - e.p0;
+            float seg_len = length(seg);
+            if (seg_len < 1.0e-4)
+                continue;
+            vec3 u_dir = seg / seg_len;
+            vec3 up_ref = abs(u_dir.z) < 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+            vec3 bu = normalize(cross(u_dir, up_ref));
+            vec3 bv = cross(u_dir, bu);
+            float amp = max(e.param, 0.01);
+
+            // Fast 6-segment analytical 3D jagged lightning polyline closest approach
+            float best_d2 = 1.0e30;
+            float best_t = 1.0e30;
+            float best_s = 0.0;
+            vec3 prev_v = e.p0;
+            const int ARC_SEGS = 6;
+            const float inv_segs = 1.0 / float(ARC_SEGS);
+            for (int k = 1; k <= ARC_SEGS; ++k)
+            {
+                float s1 = float(k) * inv_segs;
+                vec3 cur_v = (k == ARC_SEGS) ? e.p1 : vol_arc_point(e.p0, e.p1, bu, bv, s1, e.seed, e.phase, amp);
+                float tk, sk, d2k;
+                vol_ray_segment(cam_pos, ray_dir, prev_v, cur_v, tk, sk, d2k);
+                if (d2k < best_d2)
+                {
+                    best_d2 = d2k;
+                    best_t = tk;
+                    best_s = (float(k - 1) + sk) * inv_segs;
+                }
+                prev_v = cur_v;
+            }
+
+            if (best_t <= 0.02 || best_t >= t_surf + 0.5)
+                continue;
+
+            float r_raw = max(mix(e.r0, e.r1, best_s), 0.005);
+            float r_aa = max(r_raw, best_t * inv_res_y);
+            float aa_energy = r_raw / r_aa;
+            float r_aura = r_aa * 4.2;
+            if (best_d2 >= r_aura * r_aura)
+                continue;
+
+            float alpha = mix(e.alpha0, e.alpha1, best_s);
+            if (alpha <= 1.0e-4)
+                continue;
+
+            float depth_fade = smoothstep(-r_aa * 1.5, r_aa * 1.5, t_surf - best_t);
+            if (depth_fade <= 1.0e-4)
+                continue;
+
+            float q2 = best_d2 / (r_aa * r_aa);
+            float core = exp(-q2 * 2.8);
+            float aura = 0.45 * exp(-q2 * 0.28) * smoothstep(17.64, 4.0, q2);
+            // Subtle high-frequency electric crackle along arc length
+            float flicker = 0.85 + 0.25 * sin(best_s * 31.4159 + e.phase * 42.0 + float(e.seed & 255u));
+            vec3 col = max(mix(e.color0, e.color1, best_s), vec3(0.0));
+            float peak_c = max(col.r, max(col.g, col.b));
+            vec3 core_col = mix(col, vec3(peak_c * 1.35 + 0.25), 0.72);
+            vec3 rad = (core_col * (core * 1.85) + col * aura) * (alpha * depth_fade * aa_energy * flicker);
+
+            accum_rgb += T * rad;
+        }
+    }
+
+    // =========================================================================
+    // STAGE 2: Composite onto Linear-HDR (or Gamma-2.2) Scene Target
+    // =========================================================================
+    if (T > 0.9999 && !any(greaterThan(accum_rgb, vec3(1.0e-5))))
+        return;
+
+    bool linear_target = (own.params.x & 1u) != 0u;
+    vec4 orig = texelFetch(lt2_float[VOL_TARGET], pixel, 0);
+    vec3 bg_lin = linear_target ? max(orig.rgb, vec3(0.0)) : pow(max(orig.rgb, vec3(0.0)), vec3(2.2));
+    if (any(isnan(bg_lin)) || any(isinf(bg_lin)))
+        bg_lin = vec3(0.0);
+
+    vec3 out_lin = max(bg_lin * T + max(accum_rgb, vec3(0.0)), vec3(0.0));
+    if (any(isnan(out_lin)) || any(isinf(out_lin)))
+        out_lin = bg_lin;
+
+    vec3 out_enc = linear_target ? out_lin : pow(out_lin, vec3(1.0 / 2.2));
+    imageStore(lt2_float_out[VOL_TARGET], pixel, vec4(min(out_enc, vec3(65504.0)), orig.a));
+}

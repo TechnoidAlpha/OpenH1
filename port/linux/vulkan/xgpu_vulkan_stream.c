@@ -9589,6 +9589,8 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 		xgpu_vulkan_lt2_weather_set(record->size ? host_pointer(record->data) : NULL);
 	else if (record->kind == XGPU_WORLD_AO_MESH_BLASTS)
 		xgpu_vulkan_lt2_blasts_set(record->size ? host_pointer(record->data) : NULL, record->count);
+	else if (record->kind == XGPU_WORLD_AO_MESH_VOL_EFFECTS)
+		xgpu_vulkan_lt2_vol_effects_set(record->size ? host_pointer(record->data) : NULL, record->count);
 	else if (record->kind == XGPU_WORLD_AO_MESH_CLUSTER_PVS)
 		pt_cluster_pvs_receive(record->size ? host_pointer(record->data) : NULL, record->size);
 	else
@@ -9599,6 +9601,7 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 			xgpu_vulkan_lt2_reflect_water_wakes(NULL, 0);
 			xgpu_vulkan_lt2_weather_set(NULL);
 			xgpu_vulkan_lt2_blasts_set(NULL, 0);
+			xgpu_vulkan_lt2_vol_effects_set(NULL, 0);
 			if (record->kind == XGPU_WORLD_AO_MESH_TRIANGLES)
 				pt_cluster_pvs_reset();
 		}

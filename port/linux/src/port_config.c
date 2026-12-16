@@ -5469,6 +5469,7 @@ static const struct
 	{ "display.rt_reflections", "true" },
 	{ "display.rt_bounce", "true" },
 	{ "display.model_detail", "\"highest\"" },
+	{ "display.soft_particles", "true" },
 };
 
 #define NUMBER_OF_CONFIG_RAY_TRACING (sizeof(config_ray_tracing) / sizeof(config_ray_tracing[0]))

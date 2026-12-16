@@ -357,6 +357,9 @@ void xgpu_backend_world_rt_facts(unsigned int kind, const unsigned int *pairs, u
 WORLD_AO_MESH _CLUSTER_PVS: header[4] + cluster_count * row_words uint32_t
 words; NULL or size 0 resets) */
 void xgpu_backend_world_rt_cluster_pvs(const void *data, unsigned long size);
+/* unified 3D emissive & volumetric effect primitives (xgpu_stream.h's
+WORLD_AO_MESH _VOL_EFFECTS: up to XGPU_WORLD_RT_VOL_EFFECTS records) */
+void xgpu_backend_world_rt_vol_effects(const void *effects, unsigned int count);
 /* (palette: the device's palette, which a palettized texture's texels
 index (the game's one, the vector palette of its P8 bump maps:
 rasterizer_xbox.c sets it on every stage); NULL none) */

@@ -705,6 +705,38 @@ unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int 
 void world_rt_source_blasts_reset(void);
 void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
 	char const *effect_name, char const *damage_name);
+/* unified 3D emissive & volumetric effect primitives (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_VOL_EFFECTS, struct xgpu_world_rt_vol_effect): up to
+WORLD_RT_VOL_EFFECTS active capsules, beams, smoke tubes, and arcs per frame */
+#define WORLD_RT_VOL_EFFECTS 512u
+enum
+{
+	WORLD_RT_VOL_EFFECT_CAPSULE = 0u,
+	WORLD_RT_VOL_EFFECT_BEAM = 1u,
+	WORLD_RT_VOL_EFFECT_SMOKE_TUBE = 2u,
+	WORLD_RT_VOL_EFFECT_ARC = 3u,
+};
+#define WORLD_RT_VOL_EFFECT_FLAG_FIRST_PERSON (1u << 8)
+#define WORLD_RT_VOL_EFFECT_FLAG_TURBULENT    (1u << 9)
+#define WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE     (1u << 10)
+struct world_rt_vol_effect
+{
+	float p0[3];
+	float r0;
+	float p1[3];
+	float r1;
+	float color0[3];
+	float alpha0;
+	float color1[3];
+	float alpha1;
+	unsigned int kind_flags;
+	unsigned int seed;
+	float phase;
+	float param;
+};
+void halo_world_rt_vol_effects(struct world_rt_vol_effect const *effects, unsigned int count);
+unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, unsigned int maximum);
+void world_rt_source_vol_effects_reset(void);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

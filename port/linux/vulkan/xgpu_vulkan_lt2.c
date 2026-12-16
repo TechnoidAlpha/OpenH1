@@ -1650,6 +1650,7 @@ void xgpu_vulkan_lt2_kernels_stop(void)
 {
 	xgpu_vulkan_pt_mean_photo_free();
 	xgpu_vulkan_lt2_blasts_shutdown();
+	xgpu_vulkan_lt2_vol_effects_shutdown();
 	xgpu_vulkan_acoustic_shutdown();
 	xgpu_vulkan_lt2_primary_shutdown();
 	xgpu_vulkan_lt2_materials_shutdown();
@@ -5804,6 +5805,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		frame.materials[1] = lt2.low[3];
 	}
 	xgpu_vulkan_lt2_effects_begin_for(&frame, 1);
+	if (xgpu_vulkan_lt2_vol_effects_bind(&frame) > 0u)
+		common.lane[LT2_LANE_EFFECTS][0] |= 0x80000000u;
 	xgpu_vulkan_lt2_vis_begin(&frame);
 	/* Static lamp proposals index the current frame's fixture rows. */
 	xgpu_vulkan_lt2_lights_begin(&frame);

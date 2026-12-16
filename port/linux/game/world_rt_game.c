@@ -49,6 +49,9 @@ render-only.
 #include "bitmaps/bitmap_group_lookup.h"
 #include "bitmaps/bitmaps.h"
 #include "objects/widgets/light_volumes.h"
+#include "objects/widgets/lightning.h"
+#include "objects/widgets/widgets.h"
+#include "camera/director.h"
 #include "cache/texture_cache.h"
 #include "game/game_globals.h"
 #include "items/weapon_definitions.h"
@@ -4860,6 +4863,575 @@ unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int 
 	return copy_count;
 }
 
+/* ---------- unified GPU 3D emissive & volumetric effects (Track 1)
+ * Extracts active world-space light volumes (mgs2 -> CAPSULE), emissive & smoke
+ * contrails (cont -> BEAM / SMOKE_TUBE), and lightning bolts (elec -> ARC) into
+ * LT2_BUFFER_VOL_EFFECTS (up to WORLD_RT_VOL_EFFECTS = 512 primitives per frame).
+ * Records per-datum replaced bitsets so classic 2D billboard / ribbon / strip
+ * draws skip ONLY instances cleanly emitted into the 3D buffer (if budget fills,
+ * remaining instances fall back to classic draw seamlessly). */
+
+#define VOL_EFFECTS_MAX_DIST_SQ (130.0f * 130.0f)
+#define VOL_LV_BITSET_WORDS ((HALO_PORT_MAXIMUM_LIGHT_VOLUMES + 31) / 32)
+#define VOL_CONTRAIL_BITSET_WORDS (((HALO_PORT_MAXIMUM_CONTRAILS * 4) + 31) / 32)
+#define VOL_LIGHTNING_BITSET_WORDS ((256 + 31) / 32)
+
+extern boolean render_contrails_enabled;
+extern int lt_lights_pass_on(void);
+
+static uint32_t vol_lv_replaced[VOL_LV_BITSET_WORDS];
+static uint32_t vol_contrail_replaced[VOL_CONTRAIL_BITSET_WORDS];
+static uint32_t vol_lightning_replaced[VOL_LIGHTNING_BITSET_WORDS];
+static int vol_effects_active_frame;
+static int vol_effects_env_checked;
+static int vol_effects_env_on;
+
+static int vol_effects_enabled(void)
+{
+	if (!vol_effects_env_checked)
+	{
+		char const *env = getenv("HALO_RT_VOL_EFFECTS");
+
+		vol_effects_env_on = (!env || env[0] != '0') ? 1 : 0;
+		vol_effects_env_checked = 1;
+	}
+	return vol_effects_env_on;
+}
+
+static float vol_srgb_to_linear(float c)
+{
+	if (!(c > 0.0f))
+		return 0.0f;
+	if (c > 4.0f)
+		c = 4.0f;
+	return powf(c, 2.2f);
+}
+
+static float vol_clampf(float v, float lo, float hi)
+{
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void vol_bitset_set(uint32_t *bits, unsigned int max_bits, unsigned int index)
+{
+	if (index < max_bits)
+		bits[index >> 5] |= 1u << (index & 31u);
+}
+
+static int vol_bitset_test(uint32_t const *bits, unsigned int max_bits, unsigned int index)
+{
+	if (index >= max_bits)
+		return 0;
+	return (bits[index >> 5] & (1u << (index & 31u))) != 0u ? 1 : 0;
+}
+
+void world_rt_source_vol_effects_reset(void)
+{
+	memset(vol_lv_replaced, 0, sizeof(vol_lv_replaced));
+	memset(vol_contrail_replaced, 0, sizeof(vol_contrail_replaced));
+	memset(vol_lightning_replaced, 0, sizeof(vol_lightning_replaced));
+	vol_effects_active_frame = 0;
+}
+
+int halo_world_rt_vol_light_volume_replaced(long object_index, long light_volume_index)
+{
+	unsigned int abs_idx;
+
+	(void)object_index;
+	if (!vol_effects_active_frame || light_volume_index == NONE)
+		return 0;
+	abs_idx = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(light_volume_index);
+	return vol_bitset_test(vol_lv_replaced, HALO_PORT_MAXIMUM_LIGHT_VOLUMES, abs_idx);
+}
+
+int halo_world_rt_vol_contrail_replaced(long contrail_index, short instance_index)
+{
+	unsigned int abs_idx;
+
+	if (!vol_effects_active_frame || contrail_index == NONE || instance_index < 0 || instance_index >= 4)
+		return 0;
+	abs_idx = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(contrail_index);
+	if (abs_idx >= HALO_PORT_MAXIMUM_CONTRAILS)
+		return 0;
+	return vol_bitset_test(vol_contrail_replaced, HALO_PORT_MAXIMUM_CONTRAILS * 4u,
+		abs_idx * 4u + (unsigned int)instance_index);
+}
+
+int halo_world_rt_vol_lightning_replaced(long object_index, long widget_index)
+{
+	unsigned int abs_idx;
+
+	(void)object_index;
+	if (!vol_effects_active_frame || widget_index == NONE)
+		return 0;
+	abs_idx = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(widget_index);
+	return vol_bitset_test(vol_lightning_replaced, 256u, abs_idx);
+}
+
+static long vol_local_first_person_unit(void)
+{
+	long player_index;
+	struct player_datum const *player;
+
+	if (director_get_perspective(0) != _director_perspective_first_person)
+		return NONE;
+	player_index = local_player_get_player_index(0);
+	if (player_index == NONE)
+		return NONE;
+	player = player_try_and_get(player_index);
+	return player ? player->unit_index : NONE;
+}
+
+unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, unsigned int maximum)
+{
+	float eye[3];
+	float phase;
+	long fp_unit;
+	unsigned int out_count;
+
+	world_rt_source_vol_effects_reset();
+	if (!effects || maximum == 0u || !vol_effects_enabled() || !lt_lights_pass_on())
+		return 0u;
+	if (!global_structure_bsp_get() || !object_header_data || !object_header_data->valid)
+		return 0u;
+	if (maximum > WORLD_RT_VOL_EFFECTS)
+		maximum = WORLD_RT_VOL_EFFECTS;
+
+	vol_effects_active_frame = 1;
+	eye[0] = render.camera.position.x;
+	eye[1] = render.camera.position.y;
+	eye[2] = render.camera.position.z;
+	phase = (float)fmod(world_rt_source_game_time(), 1000.0);
+	if (!isfinite(phase))
+		phase = 0.0f;
+	fp_unit = vol_local_first_person_unit();
+	out_count = 0u;
+
+	/* 1. Active world-space Light Volumes (mgs2 -> CAPSULE) and Lightning (elec -> ARC). */
+	if (widget_data && widget_data->valid)
+	{
+		struct object_iterator obj_it;
+		struct object_datum const *obj;
+
+		object_iterator_new(&obj_it, 0xFFFFFFFFul, 0);
+		while (out_count < maximum &&
+			(obj = (struct object_datum const *)object_iterator_next(&obj_it)) != NULL)
+		{
+			long root_idx;
+			float odx, ody, odz;
+			long widx;
+
+			if (obj->definition_index == NONE || obj->object.first_widget_index == NONE)
+				continue;
+			if (TEST_FLAG(obj->object.flags, _object_invisible_bit) || obj->object.node_matrices.size <= 0)
+				continue;
+			root_idx = obj->object.parent_object_index != NONE ?
+				object_get_ultimate_parent(obj_it.index) : obj_it.index;
+			if (root_idx != NONE)
+			{
+				struct object_datum const *root_obj;
+
+				/* Never replace/emit the local player's hidden 3P first-person biped widgets */
+				if (fp_unit != NONE && root_idx == fp_unit)
+					continue;
+				if (root_idx != obj_it.index)
+				{
+					root_obj = object_try_and_get(root_idx);
+					if (!root_obj || TEST_FLAG(root_obj->object.flags, _object_invisible_bit))
+						continue;
+				}
+			}
+
+			odx = obj->object.bounding_sphere_center.x - eye[0];
+			ody = obj->object.bounding_sphere_center.y - eye[1];
+			odz = obj->object.bounding_sphere_center.z - eye[2];
+			if (!isfinite(odx + ody + odz) || odx * odx + ody * ody + odz * odz > VOL_EFFECTS_MAX_DIST_SQ)
+				continue;
+
+			widx = obj->object.first_widget_index;
+			while (widx != NONE && out_count < maximum)
+			{
+				struct widget_datum const *w = (struct widget_datum const *)datum_try_and_get(widget_data, widx);
+
+				if (!w)
+					break;
+				if (w->type == _widget_type_light_volume && w->type_datum_index != NONE)
+				{
+					long lv_def_idx = light_volume_port_definition_index(w->type_datum_index);
+					struct light_volume_definition const *lvdef;
+					struct light_volume_frame const *lvframe;
+					struct object_marker marker;
+					float brightness;
+					float r0, r1, a0, a1, len_v, avg_r, overlap, hdr_gain;
+					float p0[3], p1[3];
+					unsigned int abs_lv;
+					struct world_rt_vol_effect *dst;
+
+					if (lv_def_idx != NONE)
+					{
+						lvdef = light_volume_definition_get(lv_def_idx);
+						if (lvdef && lvdef->count > 0 && lvdef->frames.count > 0 &&
+							object_get_marker_by_name(obj_it.index, lvdef->attachment_marker, &marker, 1) > 0)
+						{
+							lvframe = TAG_BLOCK_GET_ELEMENT(&lvdef->frames, 0, struct light_volume_frame);
+							brightness = lvdef->perpendicular_brightness_scale > lvdef->parallel_brightness_scale ?
+								lvdef->perpendicular_brightness_scale : lvdef->parallel_brightness_scale;
+							brightness = vol_clampf(brightness, 0.0f, 1.0f);
+							if (lvdef->brightness_scale_source >= 1 && lvdef->brightness_scale_source <= 4)
+							{
+								real ext = 1.0f;
+								if (object_get_function_value(obj_it.index, (short)(lvdef->brightness_scale_source - 1), &ext))
+									brightness *= ext;
+							}
+							if (lvdef->far_fade_distance > 0.0f)
+							{
+								float mdx = marker.matrix.position.x - eye[0];
+								float mdy = marker.matrix.position.y - eye[1];
+								float mdz = marker.matrix.position.z - eye[2];
+								float dist = sqrtf(mdx * mdx + mdy * mdy + mdz * mdz);
+								float span = lvdef->far_fade_distance - lvdef->near_fade_distance;
+
+								if (dist >= lvdef->far_fade_distance)
+									brightness = 0.0f;
+								else if (span > 1.0e-3f && dist > lvdef->near_fade_distance)
+									brightness *= vol_clampf((lvdef->far_fade_distance - dist) / span, 0.0f, 1.0f);
+							}
+
+							a0 = vol_clampf(lvframe->color_hither.alpha * brightness, 0.0f, 1.0f);
+							a1 = vol_clampf(lvframe->color_yon.alpha * brightness, 0.0f, 1.0f);
+							r0 = lvframe->radius_hither;
+							r1 = lvframe->radius_yon;
+
+							if ((a0 > 0.003f || a1 > 0.003f) &&
+								(r0 > 1.0e-4f || r1 > 1.0e-4f) &&
+								r0 <= 25.0f && r1 <= 25.0f)
+							{
+								float d0 = lvframe->offset_from_marker;
+								float d1 = lvframe->offset_from_marker + lvframe->length;
+
+								p0[0] = marker.matrix.position.x + marker.matrix.forward.i * d0;
+								p0[1] = marker.matrix.position.y + marker.matrix.forward.j * d0;
+								p0[2] = marker.matrix.position.z + marker.matrix.forward.k * d0;
+								p1[0] = marker.matrix.position.x + marker.matrix.forward.i * d1;
+								p1[1] = marker.matrix.position.y + marker.matrix.forward.j * d1;
+								p1[2] = marker.matrix.position.z + marker.matrix.forward.k * d1;
+
+								if (isfinite(p0[0] + p0[1] + p0[2] + p1[0] + p1[1] + p1[2]))
+								{
+									r0 = vol_clampf(r0, 0.008f, 25.0f);
+									r1 = vol_clampf(r1, 0.008f, 25.0f);
+									avg_r = 0.5f * (r0 + r1);
+									len_v = fabsf(lvframe->length);
+									overlap = ((float)lvdef->count * avg_r) / (len_v + avg_r > 0.05f ? len_v + avg_r : 0.05f);
+									overlap = vol_clampf(overlap, 0.75f, 4.0f);
+									hdr_gain = 1.15f + 0.55f * sqrtf(overlap);
+
+									dst = &effects[out_count++];
+									dst->p0[0] = p0[0]; dst->p0[1] = p0[1]; dst->p0[2] = p0[2];
+									dst->r0 = r0;
+									dst->p1[0] = p1[0]; dst->p1[1] = p1[1]; dst->p1[2] = p1[2];
+									dst->r1 = r1;
+									dst->color0[0] = vol_srgb_to_linear(lvframe->color_hither.red) * hdr_gain;
+									dst->color0[1] = vol_srgb_to_linear(lvframe->color_hither.green) * hdr_gain;
+									dst->color0[2] = vol_srgb_to_linear(lvframe->color_hither.blue) * hdr_gain;
+									dst->alpha0 = a0;
+									dst->color1[0] = vol_srgb_to_linear(lvframe->color_yon.red) * hdr_gain;
+									dst->color1[1] = vol_srgb_to_linear(lvframe->color_yon.green) * hdr_gain;
+									dst->color1[2] = vol_srgb_to_linear(lvframe->color_yon.blue) * hdr_gain;
+									dst->alpha1 = a1;
+									dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE |
+										WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE |
+										WORLD_RT_VOL_EFFECT_FLAG_TURBULENT;
+									abs_lv = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(w->type_datum_index);
+									dst->seed = (abs_lv * 2654435761u) ^ ((unsigned int)lv_def_idx * 2246822519u) ^ 1u;
+									dst->phase = phase;
+									dst->param = overlap;
+									vol_bitset_set(vol_lv_replaced, HALO_PORT_MAXIMUM_LIGHT_VOLUMES, abs_lv);
+								}
+							}
+						}
+					}
+				}
+				else if (w->type == _widget_type_lightning && w->type_datum_index != NONE)
+				{
+					float arc_p0[32][3], arc_p1[32][3];
+					float arc_r0[32], arc_r1[32];
+					float arc_c0[32][4], arc_c1[32][4];
+					float arc_jit[32];
+					unsigned int arc_seed[32];
+					int remain = (int)(maximum - out_count);
+					int cap = remain > 32 ? 32 : remain;
+					int seg_n;
+
+					if (cap > 0)
+					{
+						seg_n = lightning_port_extract_arcs(
+							obj_it.index, w->type_datum_index,
+							arc_p0, arc_p1, arc_r0, arc_r1, arc_c0, arc_c1, arc_jit, arc_seed, cap);
+						if (seg_n > 0)
+						{
+							int s;
+							unsigned int abs_ln = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(w->type_datum_index);
+
+							for (s = 0; s < seg_n; s++)
+							{
+								struct world_rt_vol_effect *dst = &effects[out_count++];
+								float dx = arc_p1[s][0] - arc_p0[s][0];
+								float dy = arc_p1[s][1] - arc_p0[s][1];
+								float dz = arc_p1[s][2] - arc_p0[s][2];
+								float slen = sqrtf(dx * dx + dy * dy + dz * dz);
+								float jit = vol_clampf(fabsf(arc_jit[s]), 0.01f, slen * 0.45f + 0.05f);
+
+								dst->p0[0] = arc_p0[s][0]; dst->p0[1] = arc_p0[s][1]; dst->p0[2] = arc_p0[s][2];
+								dst->r0 = vol_clampf(arc_r0[s], 0.006f, 1.5f);
+								dst->p1[0] = arc_p1[s][0]; dst->p1[1] = arc_p1[s][1]; dst->p1[2] = arc_p1[s][2];
+								dst->r1 = vol_clampf(arc_r1[s], 0.006f, 1.5f);
+								dst->color0[0] = vol_srgb_to_linear(arc_c0[s][0]) * 2.4f;
+								dst->color0[1] = vol_srgb_to_linear(arc_c0[s][1]) * 2.4f;
+								dst->color0[2] = vol_srgb_to_linear(arc_c0[s][2]) * 2.4f;
+								dst->alpha0 = vol_clampf(arc_c0[s][3], 0.0f, 1.0f);
+								dst->color1[0] = vol_srgb_to_linear(arc_c1[s][0]) * 2.4f;
+								dst->color1[1] = vol_srgb_to_linear(arc_c1[s][1]) * 2.4f;
+								dst->color1[2] = vol_srgb_to_linear(arc_c1[s][2]) * 2.4f;
+								dst->alpha1 = vol_clampf(arc_c1[s][3], 0.0f, 1.0f);
+								dst->kind_flags = WORLD_RT_VOL_EFFECT_ARC |
+									WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE |
+									WORLD_RT_VOL_EFFECT_FLAG_TURBULENT;
+								dst->seed = arc_seed[s];
+								dst->phase = phase;
+								dst->param = jit;
+							}
+							vol_bitset_set(vol_lightning_replaced, 256u, abs_ln);
+						}
+					}
+				}
+				widx = w->next_widget_index;
+			}
+		}
+	}
+
+	/* 2. Active world-space Contrails (cont -> BEAM for additive/emissive, SMOKE_TUBE for alpha-blended). */
+	if (contrail_data && contrail_data->valid && contrail_point_data && contrail_point_data->valid &&
+		render_contrails_enabled && out_count < maximum)
+	{
+		long idx;
+
+		for (idx = data_next_index(contrail_data, NONE);
+			idx != NONE && out_count < maximum;
+			idx = data_next_index(contrail_data, idx))
+		{
+			struct contrail_datum const *ct = (struct contrail_datum const *)datum_get(contrail_data, idx);
+			struct contrail_definition const *cdef;
+			struct shader_effect_definition const *sh;
+			short blend;
+			int is_beam;
+			real_rgb_color change_color;
+			unsigned int abs_ct;
+			int inst;
+
+			if (!ct || ct->definition_index == NONE)
+				continue;
+			cdef = contrail_definition_get(ct->definition_index);
+			if (!cdef || cdef->states.count <= 0)
+				continue;
+			/* Leave water-surface media contrails and unsupported ground contrails on classic path */
+			if (cdef->render_type != _contrail_render_type_viewer &&
+				cdef->render_type != _contrail_render_type_vertical &&
+				cdef->render_type != _contrail_render_type_horizontal)
+				continue;
+
+			sh = (struct shader_effect_definition const *)&cdef->shader;
+			blend = sh->framebuffer_blend_function;
+			if (blend == 3 || blend == 6 || blend == 7)
+				is_beam = 1;
+			else if (blend == 0)
+				is_beam = 0;
+			else
+				continue;
+
+			change_color.red = 1.0f;
+			change_color.green = 1.0f;
+			change_color.blue = 1.0f;
+			if (ct->object_index != NONE)
+			{
+				struct object_datum const *cobj = object_try_and_get(ct->object_index);
+				if (cobj && cobj->definition_index != NONE)
+				{
+					struct object_definition const *codef = object_definition_get(cobj->definition_index);
+					if (codef && VALID_INDEX(ct->attachment_index, codef->object.attachments.count))
+					{
+						struct object_attachment_definition const *att = TAG_BLOCK_GET_ELEMENT(
+							&codef->object.attachments, ct->attachment_index, struct object_attachment_definition);
+						short cc_idx = (short)(att->change_color_reference - 1);
+						if (VALID_INDEX(cc_idx, NUMBER_OF_OBJECT_CHANGE_COLORS))
+							change_color = cobj->object.outgoing_change_colors[cc_idx];
+					}
+				}
+			}
+
+			abs_ct = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(idx);
+			for (inst = 0; inst < 4 && out_count < maximum; inst++)
+			{
+				short pt_total = ct->contrail_point_counts[inst];
+				unsigned int start_out = out_count;
+				int overflow = 0;
+				long pidx = ct->first_contrail_point_indices[inst];
+				float prev_pos[3];
+				float prev_r = 0.0f;
+				float prev_rgb[3];
+				float prev_a = 0.0f;
+				int have_prev = 0;
+				int pt_i = 0;
+
+				if (pt_total < 2)
+					continue;
+
+				while (pidx != NONE && pt_i < 256)
+				{
+					struct contrail_point_datum const *pt = (struct contrail_point_datum const *)datum_get(
+						contrail_point_data, pidx);
+					struct contrail_point_state const *st;
+					real cs, width;
+					real_argb_color col;
+					float cur_pos[3], cur_r, cur_rgb[3], cur_a;
+					long next_pidx;
+
+					if (!pt || !VALID_INDEX((long)pt->state_index, cdef->states.count))
+						break;
+					next_pidx = pt->next_contrail_point_index;
+					st = TAG_BLOCK_GET_ELEMENT(&cdef->states, pt->state_index, struct contrail_point_state);
+					cs = (st->scale_flags & (1u << _contrail_state_color_bit)) ? pt->density : 1.0f;
+					width = st->width * ((st->scale_flags & (1u << _contrail_state_width_bit)) ? pt->density : 1.0f);
+					col.alpha = (st->color_upper_bound.alpha - st->color_lower_bound.alpha) * cs + st->color_lower_bound.alpha;
+					col.red = (st->color_upper_bound.red - st->color_lower_bound.red) * cs + st->color_lower_bound.red;
+					col.green = (st->color_upper_bound.green - st->color_lower_bound.green) * cs + st->color_lower_bound.green;
+					col.blue = (st->color_upper_bound.blue - st->color_lower_bound.blue) * cs + st->color_lower_bound.blue;
+
+					if ((pt->flags & (1u << 1)) && VALID_INDEX((long)pt->state_index + 1, cdef->states.count))
+					{
+						struct contrail_point_state const *nst = TAG_BLOCK_GET_ELEMENT(
+							&cdef->states, pt->state_index + 1, struct contrail_point_state);
+						real tr = pt->time;
+						real ncs = (nst->scale_flags & (1u << _contrail_state_color_bit)) ? pt->density : 1.0f;
+						real nw = nst->width * ((nst->scale_flags & (1u << _contrail_state_width_bit)) ? pt->density : 1.0f);
+						real na = (nst->color_upper_bound.alpha - nst->color_lower_bound.alpha) * ncs + nst->color_lower_bound.alpha;
+						real nr = (nst->color_upper_bound.red - nst->color_lower_bound.red) * ncs + nst->color_lower_bound.red;
+						real ng = (nst->color_upper_bound.green - nst->color_lower_bound.green) * ncs + nst->color_lower_bound.green;
+						real nb = (nst->color_upper_bound.blue - nst->color_lower_bound.blue) * ncs + nst->color_lower_bound.blue;
+
+						width = (nw - width) * tr + width;
+						col.alpha = (na - col.alpha) * tr + col.alpha;
+						col.red = (nr - col.red) * tr + col.red;
+						col.green = (ng - col.green) * tr + col.green;
+						col.blue = (nb - col.blue) * tr + col.blue;
+					}
+
+					col.red *= change_color.red;
+					col.green *= change_color.green;
+					col.blue *= change_color.blue;
+					cur_a = vol_clampf(col.alpha, 0.0f, 1.0f);
+					if (pt_i == 0 && !(cdef->flags & (1u << _contrail_first_point_unfaded_bit)))
+						cur_a = 0.0f;
+					if (next_pidx == NONE && !(cdef->flags & (1u << _contrail_last_point_unfaded_bit)))
+						cur_a = 0.0f;
+
+					cur_pos[0] = pt->position.x;
+					cur_pos[1] = pt->position.y;
+					cur_pos[2] = pt->position.z;
+					cur_r = 0.5f * width;
+					if (is_beam)
+					{
+						cur_rgb[0] = vol_srgb_to_linear(col.red) * 1.65f;
+						cur_rgb[1] = vol_srgb_to_linear(col.green) * 1.65f;
+						cur_rgb[2] = vol_srgb_to_linear(col.blue) * 1.65f;
+					}
+					else
+					{
+						cur_rgb[0] = vol_srgb_to_linear(col.red);
+						cur_rgb[1] = vol_srgb_to_linear(col.green);
+						cur_rgb[2] = vol_srgb_to_linear(col.blue);
+					}
+
+					if (have_prev)
+					{
+						float mx = 0.5f * (prev_pos[0] + cur_pos[0]) - eye[0];
+						float my = 0.5f * (prev_pos[1] + cur_pos[1]) - eye[1];
+						float mz = 0.5f * (prev_pos[2] + cur_pos[2]) - eye[2];
+						float sx = cur_pos[0] - prev_pos[0];
+						float sy = cur_pos[1] - prev_pos[1];
+						float sz = cur_pos[2] - prev_pos[2];
+						float slen_sq = sx * sx + sy * sy + sz * sz;
+						float avg_r = 0.5f * (prev_r + cur_r);
+
+						if (isfinite(mx + my + mz + sx + sy + sz) &&
+							mx * mx + my * my + mz * mz <= VOL_EFFECTS_MAX_DIST_SQ &&
+							slen_sq > 1.0e-7f && avg_r > 1.0e-4f &&
+							(prev_a > 0.002f || cur_a > 0.002f))
+						{
+							if (out_count >= maximum)
+							{
+								overflow = 1;
+								break;
+							}
+							{
+								struct world_rt_vol_effect *dst = &effects[out_count++];
+								unsigned int kf;
+
+								dst->p0[0] = prev_pos[0]; dst->p0[1] = prev_pos[1]; dst->p0[2] = prev_pos[2];
+								dst->r0 = vol_clampf(prev_r, 0.005f, 12.0f);
+								dst->p1[0] = cur_pos[0]; dst->p1[1] = cur_pos[1]; dst->p1[2] = cur_pos[2];
+								dst->r1 = vol_clampf(cur_r, 0.005f, 12.0f);
+								dst->color0[0] = prev_rgb[0]; dst->color0[1] = prev_rgb[1]; dst->color0[2] = prev_rgb[2];
+								dst->alpha0 = prev_a;
+								dst->color1[0] = cur_rgb[0]; dst->color1[1] = cur_rgb[1]; dst->color1[2] = cur_rgb[2];
+								dst->alpha1 = cur_a;
+								if (is_beam)
+								{
+									kf = WORLD_RT_VOL_EFFECT_BEAM | WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE;
+									if (avg_r >= 0.03f)
+										kf |= WORLD_RT_VOL_EFFECT_FLAG_TURBULENT;
+									dst->param = (blend == 7) ? 0.5f : 1.0f;
+								}
+								else
+								{
+									kf = WORLD_RT_VOL_EFFECT_SMOKE_TUBE;
+									dst->param = pt_total > 1 ? (float)pt_i / (float)(pt_total - 1) : 0.0f;
+								}
+								dst->kind_flags = kf;
+								dst->seed = (abs_ct * 2654435761u) ^ ((unsigned int)inst * 2246822519u) ^
+									((unsigned int)ct->definition_index * 668265263u) ^ 1u;
+								dst->phase = phase;
+							}
+						}
+					}
+
+					prev_pos[0] = cur_pos[0]; prev_pos[1] = cur_pos[1]; prev_pos[2] = cur_pos[2];
+					prev_r = cur_r;
+					prev_rgb[0] = cur_rgb[0]; prev_rgb[1] = cur_rgb[1]; prev_rgb[2] = cur_rgb[2];
+					prev_a = cur_a;
+					have_prev = 1;
+					pidx = next_pidx;
+					pt_i++;
+				}
+
+				if (overflow)
+				{
+					/* Roll back partial contrail instance so it cleanly falls back to classic draw */
+					out_count = start_out;
+					break;
+				}
+				else if (out_count > start_out && abs_ct < HALO_PORT_MAXIMUM_CONTRAILS)
+				{
+					vol_bitset_set(vol_contrail_replaced, HALO_PORT_MAXIMUM_CONTRAILS * 4u,
+						abs_ct * 4u + (unsigned int)inst);
+				}
+			}
+		}
+	}
+
+	return out_count;
+}
+
 /* ---------- direct current-frame 360-degree particle/effect extraction (Item 1)
  * Extracts active particles, particle systems, and contrails straight from Halo's
  * simulation tables BEFORE WORLD_AO_PREPASS_BEGIN with zero frustum culling (360°
@@ -5423,6 +5995,9 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 
 				if (ct->contrail_point_counts[inst] < 2)
 					continue;
+				/* Skip contrail instances already emitted into LT2_BUFFER_VOL_EFFECTS */
+				if (halo_world_rt_vol_contrail_replaced(idx, (short)inst))
+					continue;
 				while (pidx != NONE && fx_col.total < WORLD_RT_EFFECTS_MAX_QUADS)
 				{
 					struct contrail_point_datum const *pt = (struct contrail_point_datum const *)datum_get(
@@ -5556,6 +6131,29 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 
 				if (wref->type.group_tag != 'mgs2' || wref->type.index == NONE)
 					continue;
+				/* Skip light volumes already emitted into LT2_BUFFER_VOL_EFFECTS */
+				if (vol_effects_active_frame && widget_data && widget_data->valid)
+				{
+					long wchk = obj->object.first_widget_index;
+					int lv_skip = 0;
+
+					while (wchk != NONE)
+					{
+						struct widget_datum const *wd = (struct widget_datum const *)datum_try_and_get(widget_data, wchk);
+						if (!wd)
+							break;
+						if (wd->type == _widget_type_light_volume && wd->type_datum_index != NONE &&
+							light_volume_port_definition_index(wd->type_datum_index) == wref->type.index &&
+							halo_world_rt_vol_light_volume_replaced(obj_it.index, wd->type_datum_index))
+						{
+							lv_skip = 1;
+							break;
+						}
+						wchk = wd->next_widget_index;
+					}
+					if (lv_skip)
+						continue;
+				}
 				lvdef = light_volume_definition_get(wref->type.index);
 				if (!lvdef || lvdef->count <= 0 || lvdef->frames.count <= 0)
 					continue;

@@ -1269,6 +1269,27 @@ void halo_world_rt_blasts(struct world_rt_blast const *blasts, unsigned int coun
 		xgpu_backend_world_rt_blasts(blasts, count);
 }
 
+_Static_assert(sizeof(struct world_rt_vol_effect) == sizeof(struct xgpu_world_rt_vol_effect) &&
+	offsetof(struct world_rt_vol_effect, p1) == offsetof(struct xgpu_world_rt_vol_effect, p1) &&
+	offsetof(struct world_rt_vol_effect, color0) == offsetof(struct xgpu_world_rt_vol_effect, color0) &&
+	offsetof(struct world_rt_vol_effect, kind_flags) == offsetof(struct xgpu_world_rt_vol_effect, kind_flags) &&
+	offsetof(struct world_rt_vol_effect, param) == offsetof(struct xgpu_world_rt_vol_effect, param) &&
+	WORLD_RT_VOL_EFFECTS == XGPU_WORLD_RT_VOL_EFFECTS &&
+	WORLD_RT_VOL_EFFECT_CAPSULE == XGPU_WORLD_RT_VOL_EFFECT_CAPSULE &&
+	WORLD_RT_VOL_EFFECT_BEAM == XGPU_WORLD_RT_VOL_EFFECT_BEAM &&
+	WORLD_RT_VOL_EFFECT_SMOKE_TUBE == XGPU_WORLD_RT_VOL_EFFECT_SMOKE_TUBE &&
+	WORLD_RT_VOL_EFFECT_ARC == XGPU_WORLD_RT_VOL_EFFECT_ARC &&
+	WORLD_RT_VOL_EFFECT_FLAG_FIRST_PERSON == XGPU_WORLD_RT_VOL_EFFECT_FLAG_FIRST_PERSON &&
+	WORLD_RT_VOL_EFFECT_FLAG_TURBULENT == XGPU_WORLD_RT_VOL_EFFECT_FLAG_TURBULENT &&
+	WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE == XGPU_WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE,
+	"the renderer's volumetric effects");
+
+void halo_world_rt_vol_effects(struct world_rt_vol_effect const *effects, unsigned int count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_vol_effects(effects, count);
+}
+
 void halo_world_rt_cluster_pvs(void const *data, unsigned long size);
 
 void halo_world_rt_cluster_pvs(void const *data, unsigned long size)

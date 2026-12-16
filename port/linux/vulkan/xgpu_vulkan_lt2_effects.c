@@ -1518,6 +1518,7 @@ void xgpu_vulkan_lt2_effects_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_weather_precip.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volumetric_blasts.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volumetric_blasts_upsample.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_volumetric_effects.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_effects_atlas.comp");
 	xgpu_vulkan_lt2_effects_prep_prepare();
 	if (effects_debug() > 0)

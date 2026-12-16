@@ -49,6 +49,7 @@ and the buffers of them in turn */
 #define PT_BLOOM_SLOT_BASE (LT2_IMAGE_OWN_EFFECTS + 2)
 #define LT2_WEATHER_HALF_SLOT (LT2_IMAGE_OWN_VOLUME + 4)
 #define LT2_BLASTS_BYTES (16u + XGPU_WORLD_RT_BLASTS * (uint32_t)sizeof(struct xgpu_world_rt_blast))
+#define LT2_VOL_EFFECTS_BYTES (16u + XGPU_WORLD_RT_VOL_EFFECTS * (uint32_t)sizeof(struct xgpu_world_rt_vol_effect))
 
 /* a test as lt2_visibility_rays.comp reads it: the eye and the rectangle's
 width, its first point and the counts' word, a pixel's step across and the
@@ -92,6 +93,13 @@ static struct
 	uint32_t blast_count;
 	struct xgpu_vulkan_buffer *blasts_buffer;
 	int blasts_enabled, blasts_said;
+	/* unified GPU 3D emissive & volumetric effect primitives (LT2_BUFFER_VOL_EFFECTS, slot 24) */
+	struct xgpu_world_rt_vol_effect vol_effects[XGPU_WORLD_RT_VOL_EFFECTS];
+	uint32_t vol_effect_count;
+	struct xgpu_vulkan_buffer *vol_effects_buffer;
+	uint64_t vol_effects_uploaded_frame;
+	int vol_effects_dirty;
+	int vol_effects_enabled, vol_effects_said;
 	/* half-res volumetric weather Pillar 2 scratch (RGBA16F, slot LT2_WEATHER_HALF_SLOT) */
 	struct xgpu_vulkan_image *weather_half;
 	unsigned weather_half_seen;
@@ -133,6 +141,77 @@ void xgpu_vulkan_lt2_blasts_shutdown(void)
 		visibility.weather_half = NULL;
 	}
 	visibility.blast_count = 0;
+}
+
+static int vol_effects_host_enabled(void)
+{
+	if (!visibility.vol_effects_enabled)
+	{
+		const char *env = getenv("HALO_RT_VOL_EFFECTS");
+
+		visibility.vol_effects_enabled = (!env || env[0] != '0') ? 1 : -1;
+	}
+	return visibility.vol_effects_enabled > 0;
+}
+
+void xgpu_vulkan_lt2_vol_effects_set(const void *data, uint32_t count)
+{
+	if (count > XGPU_WORLD_RT_VOL_EFFECTS)
+		count = XGPU_WORLD_RT_VOL_EFFECTS;
+	if (!data)
+		count = 0;
+	if (count)
+		memcpy(visibility.vol_effects, data, count * (uint32_t)sizeof(struct xgpu_world_rt_vol_effect));
+	visibility.vol_effect_count = count;
+	visibility.vol_effects_dirty = 1;
+}
+
+uint32_t xgpu_vulkan_lt2_vol_effects_bind(struct xgpu_vulkan_lt2_frame *frame)
+{
+	static uint8_t packed[LT2_VOL_EFFECTS_BYTES];
+	uint32_t count;
+
+	if (!frame)
+		return 0u;
+	if (!vol_effects_host_enabled() || visibility.vol_effect_count == 0u)
+	{
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_VOL_EFFECTS, NULL);
+		return 0u;
+	}
+	count = visibility.vol_effect_count;
+	if (count > XGPU_WORLD_RT_VOL_EFFECTS)
+		count = XGPU_WORLD_RT_VOL_EFFECTS;
+	if (!visibility.vol_effects_buffer)
+		visibility.vol_effects_buffer = xgpu_vulkan_buffer_create(LT2_VOL_EFFECTS_BYTES);
+	if (!visibility.vol_effects_buffer)
+	{
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_VOL_EFFECTS, NULL);
+		return 0u;
+	}
+	if (visibility.vol_effects_dirty || visibility.vol_effects_uploaded_frame != xgpu_vulkan_frame_number())
+	{
+		uint32_t header[4] = { count, 0u, 0u, 0u };
+		uint32_t bytes = 16u + count * (uint32_t)sizeof(struct xgpu_world_rt_vol_effect);
+
+		memcpy(packed, header, sizeof(header));
+		memcpy(packed + 16u, visibility.vol_effects, count * (uint32_t)sizeof(struct xgpu_world_rt_vol_effect));
+		xgpu_vulkan_buffer_write(visibility.vol_effects_buffer, 0, packed, bytes, 1);
+		visibility.vol_effects_dirty = 0;
+		visibility.vol_effects_uploaded_frame = xgpu_vulkan_frame_number();
+	}
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_VOL_EFFECTS, visibility.vol_effects_buffer);
+	return count;
+}
+
+void xgpu_vulkan_lt2_vol_effects_shutdown(void)
+{
+	if (visibility.vol_effects_buffer)
+	{
+		xgpu_vulkan_lt2_buffer_free(visibility.vol_effects_buffer);
+		visibility.vol_effects_buffer = NULL;
+	}
+	visibility.vol_effect_count = 0;
+	visibility.vol_effects_dirty = 0;
 }
 
 void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)
@@ -434,6 +513,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	int weather_half_ready = 0;
 	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
 	int blasts_on = 0, blasts_ready = 0, blasts_half_ready = 0, blasts_ok = 0;
+	int vol_effects_on = 0, vol_effects_ready = 0, vol_effects_ok = 0;
 	int32_t blasts_half_rect[4] = { 0, 0, 0, 0 };
 	int sun_ok = 0, bloom_ok = 0, weather_ok = 0, ok = 0, k;
 	int linear_target = 0, src_is_rr = 0, tone_map_on = 0;
@@ -456,6 +536,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		visibility.blasts_enabled = (!env || env[0] != '0') ? 1 : -1;
 	}
 	blasts_on = visibility.blasts_enabled > 0 && visibility.blast_count > 0u;
+	vol_effects_on = vol_effects_host_enabled() && visibility.vol_effect_count > 0u;
 	if (pt_mode)
 	{
 		if (!visibility.sun_enabled)
@@ -485,7 +566,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		tone_map_on = !(tm_env && tm_env[0] == '0');
 	}
 	linear_target = xgpu_vulkan_dlss_rr_take_linear(target, &linear_source, &linear_albedo);
-	if (!linear_target && !tone_map_on && !weather_on && !blasts_on &&
+	if (!linear_target && !tone_map_on && !weather_on && !blasts_on && !vol_effects_on &&
 		(!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
 		return 0;
 	src_is_rr = linear_target && linear_source != NULL;
@@ -628,9 +709,12 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		}
 	}
 
-	/* If volumetric blasts run without a full-screen weather pass first, copy the untouched
-	 * linear RR image into target so blasts can composite on blasts_rect in linear HDR. */
-	if (blasts_ready && src_is_rr && !weather_on)
+	if (vol_effects_on && xgpu_vulkan_lt2_vol_effects_bind(&visibility.kept) > 0u)
+		vol_effects_ready = 1;
+
+	/* If volumetric blasts or vol effects run without a full-screen weather pass first, copy the untouched
+	 * linear RR image into target so they can composite in linear HDR. */
+	if ((blasts_ready || vol_effects_ready) && src_is_rr && !weather_on)
 	{
 		xgpu_vulkan_image_copy_rectangle(linear_source, 0, target, rect);
 		src_is_rr = 0;
@@ -764,6 +848,33 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 				&blasts_own, sizeof(blasts_own), &blasts_written, 1);
 		}
 		if (blasts_ok)
+			ok = 1;
+	}
+	/* Unified GPU 3D emissive & volumetric effects (plasma orbs/bolts, beams/tracers,
+	 * volumetric smoke contrails, and procedural 3D electric arcs): runs at native resolution
+	 * right after blasts and BEFORE bloom so incandescent cores feed directly into optical HDR
+	 * bloom with zero DLSS-RR/FSR4 smearing (0 GPU cost when vol_effect_count == 0). */
+	if (vol_effects_ready)
+	{
+		struct
+		{
+			int32_t corners[4];
+			int32_t inputs_rect[4];
+			uint32_t params[4];
+		} vol_own;
+		uint32_t vol_groups[3];
+		int vol_written = LT2_IMAGE_OWN_EFFECTS + 1;
+
+		memcpy(vol_own.corners, rect, sizeof(rect));
+		memcpy(vol_own.inputs_rect, visibility.kept.full_rectangle, sizeof(vol_own.inputs_rect));
+		memset(vol_own.params, 0, sizeof(vol_own.params));
+		vol_own.params[0] = linear_target ? 1u : 0u;
+		vol_groups[0] = (vp_w + 7u) / 8u;
+		vol_groups[1] = (vp_h + 7u) / 8u;
+		vol_groups[2] = 1u;
+		vol_effects_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_volumetric_effects.comp", vol_groups,
+			&vol_own, sizeof(vol_own), &vol_written, 1);
+		if (vol_effects_ok)
 			ok = 1;
 	}
 	if (pt_mode && visibility.sun_enabled > 0 && visibility.sun_buffer)
@@ -928,6 +1039,11 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		{
 			visibility.blasts_said = 1;
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: procedural 3D volumetric explosions & refractive shockwaves active");
+		}
+		if (vol_effects_ok && !visibility.vol_effects_said)
+		{
+			visibility.vol_effects_said = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: unified GPU 3D emissive & volumetric effects active");
 		}
 	}
 	return ok;

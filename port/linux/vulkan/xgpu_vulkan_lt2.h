@@ -323,7 +323,9 @@ enum
 	LT2_BUFFER_OWN_EFFECTS = 16, /* 4 */
 	LT2_BUFFER_EXPOSURE = 20,    /* the frame lane's, kept: the eye's exposure (lt/lt2_final.comp) */
 	/* Dedicated non-colliding PT buffer slots 21..23 live in pt/pt_slots.h (PT_BUF_*). */
-	LT2_BUFFERS = 24
+	LT2_BUFFER_VOL_EFFECTS = 24, /* unified 3D emissive & volumetric effect primitives */
+	/* Slot 25 reserved. */
+	LT2_BUFFERS = 26
 };
 /* a written slot in a dispatch's list: an image's slot, or a buffer's by
 LT2_WRITES_BUFFER(slot) */
@@ -808,6 +810,12 @@ XGPU_WORLD_AO_MESH_BLASTS): up to XGPU_WORLD_RT_BLASTS active blasts */
 void xgpu_vulkan_lt2_blasts_set(const void *data, uint32_t count);
 uint32_t xgpu_vulkan_lt2_blasts_get(struct xgpu_world_rt_blast *out);
 void xgpu_vulkan_lt2_blasts_shutdown(void);
+/* unified 3D emissive & volumetric effect primitives (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_VOL_EFFECTS): up to XGPU_WORLD_RT_VOL_EFFECTS primitives
+bound at LT2_BUFFER_VOL_EFFECTS (slot 24) */
+void xgpu_vulkan_lt2_vol_effects_set(const void *data, uint32_t count);
+uint32_t xgpu_vulkan_lt2_vol_effects_bind(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_vol_effects_shutdown(void);
 /* destroy the persistently cached acoustic bake compute pipeline (xgpu_vulkan_acoustic.c) */
 void xgpu_vulkan_acoustic_shutdown(void);
 /* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and
