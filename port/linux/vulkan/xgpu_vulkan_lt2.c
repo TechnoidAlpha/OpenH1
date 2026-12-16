@@ -2816,31 +2816,44 @@ static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struc
 		return;
 	have_em = in->images[LT2_IMAGE_FULL_EMISSION] &&
 		xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_EMISSION]);
-	memset(&blood_own, 0, sizeof(blood_own));
-	memcpy(blood_own.rect, frame->full_rectangle, sizeof(blood_own.rect));
-	memcpy(blood_own.corners, pass->corners, sizeof(blood_own.corners));
-	blood_own.flags[0] = (pt_native_gbuf ? (1u | (xgpu_vulkan_lt2_pt_native_flags() << 1)) : 0u) |
-		(have_em ? 16u : 0u);
-	blood_own.flags[1] = count;
-	blood_groups[0] = (uint32_t)(frame->full_rectangle[2] - frame->full_rectangle[0] + 7) / 8u;
-	blood_groups[1] = (uint32_t)(frame->full_rectangle[3] - frame->full_rectangle[1] + 7) / 8u;
-	blood_groups[2] = 1u;
-	if (pt_native_gbuf)
 	{
-		if (have_em)
-			(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
-				sizeof(blood_own), blood_written, 4);
+		int have_guides = !pt_native_gbuf && in->images[LT2_IMAGE_FULL_GUIDES] &&
+			xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_GUIDES]);
+
+		memset(&blood_own, 0, sizeof(blood_own));
+		memcpy(blood_own.rect, frame->full_rectangle, sizeof(blood_own.rect));
+		memcpy(blood_own.corners, pass->corners, sizeof(blood_own.corners));
+		blood_own.flags[0] = (pt_native_gbuf ? (1u | (xgpu_vulkan_lt2_pt_native_flags() << 1)) : 0u) |
+			(have_em ? 16u : 0u) | (have_guides ? 32u : 0u);
+		blood_own.flags[1] = count;
+		blood_groups[0] = (uint32_t)(frame->full_rectangle[2] - frame->full_rectangle[0] + 7) / 8u;
+		blood_groups[1] = (uint32_t)(frame->full_rectangle[3] - frame->full_rectangle[1] + 7) / 8u;
+		blood_groups[2] = 1u;
+		if (pt_native_gbuf)
+		{
+			if (have_em)
+				(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
+					sizeof(blood_own), blood_written, 4);
+			else
+			{
+				int w3[3] = { LT2_IMAGE_FULL_DIFFUSE_ALBEDO, LT2_IMAGE_FULL_INPUTS, LT2_IMAGE_FULL_GUIDES };
+				(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
+					sizeof(blood_own), w3, 3);
+			}
+		}
 		else
 		{
-			int w3[3] = { LT2_IMAGE_FULL_DIFFUSE_ALBEDO, LT2_IMAGE_FULL_INPUTS, LT2_IMAGE_FULL_GUIDES };
+			int w_non[3];
+			int wc = 0;
+
+			w_non[wc++] = LT2_IMAGE_FULL_DIFFUSE_ALBEDO;
+			if (have_em)
+				w_non[wc++] = LT2_IMAGE_FULL_EMISSION;
+			if (have_guides)
+				w_non[wc++] = LT2_IMAGE_FULL_GUIDES;
 			(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
-				sizeof(blood_own), w3, 3);
+				sizeof(blood_own), w_non, wc);
 		}
-	}
-	else
-	{
-		(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
-			sizeof(blood_own), blood_written, have_em ? 2 : 1);
 	}
 }
 

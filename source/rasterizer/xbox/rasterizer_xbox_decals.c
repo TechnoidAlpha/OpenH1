@@ -1220,6 +1220,8 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 	};
 	struct pbr_blood_record *dst = (struct pbr_blood_record *)out_decals;
 	unsigned int count = 0u;
+	unsigned int oldest_slot = 0u;
+	float oldest_age = -1.0f;
 	long decal_index;
 	long now_ticks;
 	extern long game_time_get(void);
@@ -1233,7 +1235,7 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 	now_ticks = game_time_get();
 
 	for (decal_index = data_next_index(global_decal_data, NONE);
-		decal_index != NONE && count < maximum;
+		decal_index != NONE;
 		decal_index = data_next_index(global_decal_data, decal_index))
 	{
 		struct decal_datum *decal = DECAL_GET(decal_index);
@@ -1242,12 +1244,13 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 		char const *dname;
 		unsigned int species = 0u;
 		unsigned int flags = 0u;
+		unsigned int slot;
 		unsigned long alpha_byte;
 		float intensity_f;
 		float nx = 0.0f, ny = 0.0f, nz = 0.0f;
 		float tx = 1.0f, ty = 0.0f, tz = 0.0f;
 		float nlen, tlen, dot_tn;
-		float dx, dy, dz, span, radius, aspect;
+		float dx, dy, dz, span, radius, aspect, slab_depth;
 		float cx, cy, cz, age_sec;
 		long q, vbase;
 
@@ -1261,6 +1264,12 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 		alpha_byte = (decal->intensity * (decal->color >> 24) + 127ul) >> 8;
 		intensity_f = (float)alpha_byte * (1.0f / 255.0f);
 		if (intensity_f <= 0.01f)
+			continue;
+
+		age_sec = (float)(now_ticks - decal->creation_time) * (1.0f / 30.0f);
+		if (age_sec < 0.0f)
+			age_sec = 0.0f;
+		if (count >= maximum && age_sec >= oldest_age)
 			continue;
 
 		bname = tag_get_name(kept->map_index);
@@ -1287,7 +1296,7 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 		if (rasterizer_decal_name_has_ci(bname, "smear") || rasterizer_decal_name_has_ci(dname, "smear"))
 		{
 			flags |= (1u << 8); /* WORLD_RT_BLOOD_FLAG_SMEAR */
-			aspect = 1.95f;
+			aspect = 1.80f;
 		}
 
 		/* Area-weighted world-space surface normal & UV-aligned smear tangent from clipped quads */
@@ -1357,38 +1366,70 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 		dy = kept->bounds[3] - kept->bounds[2];
 		dz = kept->bounds[5] - kept->bounds[4];
 		span = dx > dy ? (dx > dz ? dx : dz) : (dy > dz ? dy : dz);
-		radius = 0.50f * span;
-		if (radius < 0.07f)
-			radius = 0.07f;
-		if (radius > 0.44f)
-			radius = 0.44f;
+		radius = (0.50f * span) / aspect;
+		if (radius < 0.06f)
+			radius = 0.06f;
+		if (radius > 0.36f)
+			radius = 0.36f;
+		slab_depth = radius * 0.34f;
+		if (slab_depth < 0.045f)
+			slab_depth = 0.045f;
+		if (slab_depth > 0.13f)
+			slab_depth = 0.13f;
 
 		cx = decal->position.x;
 		cy = decal->position.y;
 		cz = decal->position.z;
-		age_sec = (float)(now_ticks - decal->creation_time) * (1.0f / 30.0f);
-		if (age_sec < 0.0f)
-			age_sec = 0.0f;
 
-		dst[count].pos[0] = cx;
-		dst[count].pos[1] = cy;
-		dst[count].pos[2] = cz;
-		dst[count].radius = radius;
-		dst[count].normal[0] = nx;
-		dst[count].normal[1] = ny;
-		dst[count].normal[2] = nz;
-		dst[count].age_sec = age_sec;
-		dst[count].tangent[0] = tx;
-		dst[count].tangent[1] = ty;
-		dst[count].tangent[2] = tz;
-		dst[count].aspect = aspect;
-		dst[count].species_flags = species | flags;
-		dst[count].seed = ((unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(decal_index) * 2654435761u) ^
+		if (count < maximum)
+		{
+			slot = count;
+			count++;
+			if (age_sec > oldest_age)
+			{
+				oldest_age = age_sec;
+				oldest_slot = slot;
+			}
+		}
+		else
+		{
+			slot = oldest_slot;
+		}
+
+		dst[slot].pos[0] = cx;
+		dst[slot].pos[1] = cy;
+		dst[slot].pos[2] = cz;
+		dst[slot].radius = radius;
+		dst[slot].normal[0] = nx;
+		dst[slot].normal[1] = ny;
+		dst[slot].normal[2] = nz;
+		dst[slot].age_sec = age_sec;
+		dst[slot].tangent[0] = tx;
+		dst[slot].tangent[1] = ty;
+		dst[slot].tangent[2] = tz;
+		dst[slot].aspect = aspect;
+		dst[slot].species_flags = species | flags;
+		dst[slot].seed = ((unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(decal_index) * 2654435761u) ^
 			((unsigned int)decal->creation_time * 2246822519u) ^
 			((unsigned int)decal->sprite_index * 3266489917u) ^ 1u;
-		dst[count].intensity = intensity_f;
-		dst[count].slab_depth = radius * 0.34f < 0.045f ? 0.045f : (radius * 0.34f > 0.14f ? 0.14f : radius * 0.34f);
-		count++;
+		dst[slot].intensity = intensity_f;
+		dst[slot].slab_depth = slab_depth;
+
+		if (slot == oldest_slot && count >= maximum)
+		{
+			unsigned int i;
+
+			oldest_slot = 0u;
+			oldest_age = dst[0].age_sec;
+			for (i = 1u; i < count; i++)
+			{
+				if (dst[i].age_sec > oldest_age)
+				{
+					oldest_age = dst[i].age_sec;
+					oldest_slot = i;
+				}
+			}
+		}
 	}
 
 	return count;
