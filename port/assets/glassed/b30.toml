@@ -784,3 +784,38 @@ yaw = 3.054
 kind = "warthog"
 position = [53.35, 63.28, 1.00]
 yaw = 3.013
+
+# the Covenant's squads: at the drop the host draws 3 of these by the match's seed and places each as the campaign's
+# ai_place would, at its own starting spots, on the Covenant's team (glassed_ai.c), unless the gametype's COVENANT
+# is off. Each is one of b30's own encounters of Grunts, Jackals and an Elite on the island's outside: every
+# starting spot on the exterior BSP, none inside or within 3 units of the gulag's box or a blocked box, none
+# within 3 of a vehicle's spot. loot is the loot spot it guards (one of the [[loot]] spots above: a rare one
+# within 10 units of its spots' middle, else the nearest). Left out: the Hunters (valley_lid, shaftA_entrance_again,
+# shaftB_wide), the stealth Elites and Jackals by the gulag and the south facility (shaftA_entrance_inv,
+# valley_lid_inv, shaftB_wide_inv), valley_mouth (1.6 from the gulag's box), shaftB_entrance and shaftA_entrance
+# (at and behind the closed doors), beach_pass (a Grunt's spot 1.6 from a Ghost's spot), beach_lz (20 at once),
+# beach_ghost and beach_banshee (pilots), unlock_elite (the sword Elite, under a roof) and the Marines
+# north-east beach, the crack: an Elite, 2 Grunts and 5 Jackals (8 at normal), by a rare spot
+[[covenant]]
+encounter = "beach_crack"
+loot = [52.50, 47.50, 6.03]
+
+# east valley, the crack's bends: 2 Elites and 7 Grunts (9), by a rare spot above them
+[[covenant]]
+encounter = "valley_crack"
+loot = [32.00, 31.00, 18.44]
+
+# west valley, the canyon: an Elite, 4 Grunts and 2 Jackals (7), by a common spot
+[[covenant]]
+encounter = "valley_canyon"
+loot = [-5.00, 6.00, 16.81]
+
+# north beach, the crashed Pelican: 3 Grunts and 4 Jackals (7), by a common spot
+[[covenant]]
+encounter = "downed"
+loot = [-32.00, 47.00, 6.89]
+
+# south-west beach, the slab: 2 Jackals, by a common spot
+[[covenant]]
+encounter = "beach_slab"
+loot = [-31.50, -56.00, 2.26]
