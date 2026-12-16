@@ -2276,10 +2276,10 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 	out->horizon_fog_color[2] = fog_lin[2];
 	out->fog_density = fog_density;
 
-	/* Physical Hillaire scattering scales tailored to mood & haze */
-	out->rayleigh_scale = overcast ? 0.85f : 1.0f;
-	out->mie_scale = overcast ? 2.40f : sky_clampf(1.0f + 1.6f * fog_density, 0.85f, 2.8f);
-	out->ozone_scale = (has_sun && sun_dir[2] < 0.28f) ? 1.35f : 1.0f;
+	/* Physical Hillaire scattering scales tailored to rich cerulean sky contrast & haze */
+	out->rayleigh_scale = overcast ? 0.85f : 1.15f;
+	out->mie_scale = overcast ? 2.40f : sky_clampf(0.82f + 1.15f * fog_density, 0.75f, 2.2f);
+	out->ozone_scale = (has_sun && sun_dir[2] < 0.28f) ? 1.45f : 1.25f;
 	out->mie_g = overcast ? 0.64f : sky_clampf(0.78f - 0.10f * fog_density, 0.65f, 0.82f);
 
 	/* Volumetric cloud deck parameters: physically grounded optical extinction (sigma_t in 1/km)

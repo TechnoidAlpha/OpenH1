@@ -135,17 +135,17 @@ void main()
         }
     }
 
-    // Seamless horizon fog integration at low elevation (sin_el < 0.14): converges cleanly
-    // into Halo's outdoor_fog color at dir.z <= 0.01 so oceans & distant cliffs melt smoothly
-    // into the physical sky with zero bright horizon seam.
+    // Seamless horizon fog integration confined tightly near sea-level horizon (sin_el < 0.09)
+    // so oceans & distant cliffs melt smoothly into the horizon while mid/upper sky stays
+    // crisp, deep cerulean-azure Rayleigh blue (high contrast behind sunlit cumulus clouds).
     float fog_lum = sky_atmo_luma(atmo.horizon_fog_color);
     if (atmo.fog_density > 0.01 && fog_lum > 1.0e-4)
     {
-        float h_band = 1.0 - smoothstep(-0.01, 0.12 + 0.10 * atmo.fog_density, dir.z);
-        float h_seam = 1.0 - smoothstep(-0.005, 0.045, dir.z);
-        float fog_w = clamp(h_band * clamp(atmo.fog_density * 0.72, 0.0, 0.80) + h_seam * 0.45, 0.0, 0.96);
+        float h_band = 1.0 - smoothstep(-0.01, 0.085 + 0.045 * atmo.fog_density, dir.z);
+        float h_seam = 1.0 - smoothstep(-0.005, 0.032, dir.z);
+        float fog_w = clamp(h_band * clamp(atmo.fog_density * 0.68, 0.0, 0.78) + h_seam * 0.45, 0.0, 0.96);
         float sun_side = pow(max(cos_theta, 0.0), 4.0) * (1.0 - atmo.night_factor);
-        vec3 fog_target = mix(atmo.horizon_fog_color, sky_L, 0.16 * sun_side * (1.0 - h_seam));
+        vec3 fog_target = mix(atmo.horizon_fog_color, sky_L, 0.18 * sun_side * (1.0 - h_seam));
         sky_L = mix(sky_L, fog_target, fog_w);
     }
 

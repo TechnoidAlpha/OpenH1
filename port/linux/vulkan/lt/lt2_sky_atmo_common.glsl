@@ -278,9 +278,11 @@ vec3 sky_atmo_effective_sun_color(SkyAtmoParams p)
 
 float sky_atmo_sun_exposure(SkyAtmoParams p)
 {
-    float day_e = mix(15.5, 11.5, clamp(p.fog_density * 0.6, 0.0, 1.0));
-    float amb_boost = clamp(sqrt(max(p.ambient_power, 0.02)) * 1.15, 0.55, 1.45);
-    float e = day_e * mix(1.0, amb_boost, 0.35);
+    // Calibrated for rich, photographic cerulean-azure Rayleigh sky so sunlit ivory cumulus
+    // clouds pop with crisp contrast instead of washing into pale baby-blue.
+    float day_e = mix(11.4, 8.8, clamp(p.fog_density * 0.6, 0.0, 1.0));
+    float amb_boost = clamp(sqrt(max(p.ambient_power, 0.02)) * 1.08, 0.55, 1.35);
+    float e = day_e * mix(1.0, amb_boost, 0.30);
     if ((p.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
         e *= 0.62;
     // Smoothly attenuate primary solar scattering into twilight & starlit night
@@ -436,25 +438,31 @@ float sky_cloud_density_at(vec3 pos_km, SkyAtmoParams p, bool detail, out float 
     if (dens <= 1.0e-4)
         return 0.0;
 
-    // High-frequency curly Worley billow erosion carves crisp cauliflower ridges & wispy bottoms
+    // High-frequency curly Worley billow erosion (down to ~75-160 m cauliflower tufts)
+    // carves razor-crisp sunlit cumulus domes & wispy wind-torn edges instead of blurry blobs.
     if (detail)
     {
         vec3 curl = vec3(
-            sky_cloud_noise3(q * 1.9 + vec3(4.3, 1.7, 9.1)) - 0.5,
-            sky_cloud_noise3(q * 1.9 + vec3(11.2, 8.4, 3.6)) - 0.5,
-            0.0) * (0.48 * (1.0 - 0.65 * h_frac));
-        vec3 eq = vec3(xy_km * 0.88, h_frac * 2.8) + curl;
+            sky_cloud_noise3(q * 2.1 + vec3(4.3, 1.7, 9.1)) - 0.5,
+            sky_cloud_noise3(q * 2.1 + vec3(11.2, 8.4, 3.6)) - 0.5,
+            0.0) * (0.42 * (1.0 - 0.55 * h_frac));
+        vec3 eq = vec3(xy_km * 1.15, h_frac * 3.0) + curl;
         float hf_w = sky_cloud_worley_fbm(eq);
-        float hf_n = sky_cloud_noise3(eq * 2.95 + vec3(7.3, 13.1, 5.9));
-        float hf = hf_w * 0.72 + hf_n * 0.28;
-        // Nubis height-dependent billow inversion: wispy underside tendrils, cauliflower upper ridges
+        float hf_n1 = sky_cloud_noise3(eq * 2.45 + vec3(7.3, 13.1, 5.9));
+        float hf_n2 = sky_cloud_noise3(eq * 5.60 + vec3(19.7, 3.4, 11.2));
+        float hf_n3 = sky_cloud_noise3(eq * 11.8 + vec3(2.9, 17.6, 6.1));
+        float hf = hf_w * 0.52 + hf_n1 * 0.24 + hf_n2 * 0.15 + hf_n3 * 0.09;
+        // Nubis height-dependent billow inversion: torn wispy bases, crisp cauliflower upper lobes
         float erode_mod = mix(hf, 1.0 - hf, clamp(h_frac * 4.5, 0.0, 1.0));
-        float erode_amt = mix(0.46, 0.16, dens) * mix(0.85, 1.15, h_frac);
+        erode_mod = pow(clamp(erode_mod, 0.0, 1.0), 0.80);
+        float erode_amt = mix(0.60, 0.22, dens) * mix(0.85, 1.18, h_frac);
         dens = sky_cloud_remap(dens - erode_mod * erode_amt, 0.0, 1.0);
+        // Steep core-to-edge optical transition gives sharp photographic cotton silhouettes
+        dens = pow(clamp(dens, 0.0, 1.0), 0.78);
     }
 
     // Crisp vertical density ramp
-    dens *= smoothstep(0.0, 0.16, h_frac) * 1.40;
+    dens *= smoothstep(0.0, 0.14, h_frac) * 1.55;
     return max(dens, 0.0) * p.cloud_density;
 }
 
@@ -504,12 +512,13 @@ vec4 sky_atmo_eval_cirrus(vec3 view_dir, SkyAtmoParams p, vec3 sun_L, float cos_
         sky_cloud_noise3(vec3(jet * vec2(0.025, 0.08), 3.1)) - 0.5,
         sky_cloud_noise3(vec3(jet * vec2(0.025, 0.08) + vec2(9.2, 4.7), 6.4)) - 0.5) * 4.5;
     vec2 jw = jet + cwarp;
-    float s0 = sky_cloud_noise3(vec3(jw * vec2(0.028, 0.14), 1.2));
-    float s1 = sky_cloud_noise3(vec3(jw * vec2(0.075, 0.36) + vec2(5.1, 12.7), 4.9));
-    float s2 = sky_cloud_noise3(vec3(jw * vec2(0.18, 0.82) + vec2(17.3, 2.1), 8.3));
-    float streak = s0 * 0.50 + s1 * 0.33 + s2 * 0.17;
-    float mask = smoothstep(0.56, 0.86, streak) * smoothstep(0.055, 0.24, view_dir.z);
-    float alpha = mask * mix(0.28, 0.10, p.night_factor);
+    float s0 = sky_cloud_noise3(vec3(jw * vec2(0.030, 0.15), 1.2));
+    float s1 = sky_cloud_noise3(vec3(jw * vec2(0.082, 0.40) + vec2(5.1, 12.7), 4.9));
+    float s2 = sky_cloud_noise3(vec3(jw * vec2(0.22, 0.96) + vec2(17.3, 2.1), 8.3));
+    float s3 = sky_cloud_noise3(vec3(jw * vec2(0.52, 2.10) + vec2(3.7, 9.4), 12.1));
+    float streak = s0 * 0.44 + s1 * 0.28 + s2 * 0.18 + s3 * 0.10;
+    float mask = smoothstep(0.58, 0.84, streak) * smoothstep(0.055, 0.22, view_dir.z);
+    float alpha = mask * mix(0.32, 0.10, p.night_factor);
     if (alpha <= 1.0e-4)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -541,7 +550,7 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
     if (t_enter < 0.0 || t_exit <= t_enter)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
-    float t_max = min(t_exit, 44.0);
+    float t_max = min(t_exit, 36.0);
     if (t_max <= t_enter + 0.05)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -552,13 +561,14 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
     bool has_sun = (p.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u;
     float sun_elev = sun_dir.z;
 
-    // Calibrated physical sunlight reaching cloud deck (prevents flat white clipping!)
+    // Calibrated photographic sunlight: gleams crisp warm ivory on sunlit tops while letting
+    // deep shadowed bellies fall into cool atmospheric slate-blue against cerulean sky.
     vec3 T_sun_cloud = sky_atmo_sample_transmittance(r_bot + 0.55 * p.cloud_thickness, max(sun_elev, -0.05));
     float sun_above = smoothstep(-0.06, 0.12, sun_elev);
     vec3 sun_L = vec3(0.0);
     if (has_sun)
     {
-        float direct_scale = mix(1.55, 0.22, p.night_factor);
+        float direct_scale = mix(2.25, 0.24, p.night_factor);
         if ((p.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
             direct_scale *= 0.52;
         sun_L = sky_atmo_effective_sun_color(p) * T_sun_cloud * (direct_scale * sun_above);
@@ -633,13 +643,13 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
         // Direct sunlight (Wrenninge multi-scatter + Beer-Powder) + cool blue shadowed undersides
         vec3 direct_s = sun_L * (4.0 * SKY_ATMO_PI * sky_cloud_multi_scatter(tau_sun, cos_theta));
         // Strong vertical + internal ambient occlusion creates rich slate-blue cumulus bellies
-        float amb_height = mix(0.16, 0.88, pow(h_frac, 1.15));
-        float amb_occ = mix(0.36, 1.0, exp(-tau_sun * 0.65));
-        vec3 amb_col = mix(sky_zenith * 0.34 + sky_horiz * 0.15, sky_zenith * 0.68 + sky_horiz * 0.28, h_frac);
+        float amb_height = mix(0.18, 0.86, pow(h_frac, 1.15));
+        float amb_occ = mix(0.32, 1.0, exp(-tau_sun * 0.72));
+        vec3 amb_col = mix(sky_zenith * 0.38 + sky_horiz * 0.12, sky_zenith * 0.72 + sky_horiz * 0.22, h_frac);
         vec3 ambient_s = amb_col * (amb_height * amb_occ);
         vec3 step_L = (direct_s + ambient_s) * p.cloud_tint;
 
-        float step_T = exp(-sigma_t * dt * 2.85);
+        float step_T = exp(-sigma_t * dt * 4.20);
         float contrib = T_accum * (1.0 - step_T);
         L_accum += contrib * step_L;
         dist_weighted += contrib * t;
