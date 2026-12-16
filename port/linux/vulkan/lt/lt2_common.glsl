@@ -145,6 +145,7 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_IMAGE_SKY_CELESTIAL 108
 #define LT2_IMAGE_SKY_SCENERY 109
 #define LT2_IMAGE_SKY_ENV_RAW 110
+#define LT2_IMAGE_SKY_CLOUD_NOISE 111
 #define LT2_IMAGES 112
 #define LT2_BUFFER_FRAME 0
 #define LT2_BUFFER_OWN_VIS 1

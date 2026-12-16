@@ -37,6 +37,7 @@ Pipeline per frame when active:
 #define SKY_ATMO_VIEW_W 256u
 #define SKY_ATMO_VIEW_H 128u
 #define SKY_ATMO_ENV_SIZE 1024u
+#define SKY_ATMO_CLOUD_NOISE_SIZE 512u
 
 static struct
 {
@@ -48,6 +49,7 @@ static struct
 	unsigned reloads;
 	int lut_valid;
 	int view_valid;
+	int cloud_noise_valid;
 	uint64_t env_capture_gen;
 	uint32_t env_sky_gen;
 	uint64_t env_last_frame;
@@ -60,6 +62,7 @@ static struct
 	struct xgpu_vulkan_image *multiscatter;
 	struct xgpu_vulkan_image *sky_view;
 	struct xgpu_vulkan_image *clouds;
+	struct xgpu_vulkan_image *cloud_noise;
 
 	/* Frame-scoped pointers owned by xgpu_vulkan_stream.c (not freed here) */
 	struct xgpu_vulkan_image *celestial;
@@ -84,13 +87,16 @@ static void sky_atmo_reset_gpu(void)
 	xgpu_vulkan_lt2_image_free(atmo.multiscatter);
 	xgpu_vulkan_lt2_image_free(atmo.sky_view);
 	xgpu_vulkan_lt2_image_free(atmo.clouds);
+	xgpu_vulkan_lt2_image_free(atmo.cloud_noise);
 	atmo.buf = NULL;
 	atmo.transmittance = NULL;
 	atmo.multiscatter = NULL;
 	atmo.sky_view = NULL;
 	atmo.clouds = NULL;
+	atmo.cloud_noise = NULL;
 	atmo.lut_valid = 0;
 	atmo.view_valid = 0;
+	atmo.cloud_noise_valid = 0;
 	atmo.env_tables_valid = 0;
 	atmo.env_capture_gen = 0;
 	atmo.env_sky_gen = 0;
@@ -187,6 +193,7 @@ void xgpu_vulkan_lt_sky_atmo_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_sky_atmo_transmittance.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_sky_atmo_multiscatter.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_sky_atmo_cloud_noise.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_sky_atmo_view.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_sky_clouds.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_sky_compose.comp");
@@ -213,6 +220,7 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 		atmo.reloads = reloads;
 		atmo.lut_valid = 0;
 		atmo.view_valid = 0;
+		atmo.cloud_noise_valid = 0;
 		atmo.env_tables_valid = 0;
 	}
 	if (!xgpu_vulkan_lt_sky_atmo_active())
@@ -230,7 +238,9 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 		SKY_ATMO_MS_W, SKY_ATMO_MS_H);
 	atmo.sky_view = xgpu_vulkan_lt2_image(atmo.sky_view, XGPU_VULKAN_FORMAT_RGBA16F,
 		SKY_ATMO_VIEW_W, SKY_ATMO_VIEW_H);
-	if (!atmo.buf || !atmo.transmittance || !atmo.multiscatter || !atmo.sky_view)
+	atmo.cloud_noise = xgpu_vulkan_lt2_image(atmo.cloud_noise, XGPU_VULKAN_FORMAT_RGBA8,
+		SKY_ATMO_CLOUD_NOISE_SIZE, SKY_ATMO_CLOUD_NOISE_SIZE);
+	if (!atmo.buf || !atmo.transmittance || !atmo.multiscatter || !atmo.sky_view || !atmo.cloud_noise)
 	{
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_SKY_ATMO, NULL);
 		return;
@@ -249,6 +259,19 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY_TRANSMITTANCE, atmo.transmittance);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY_MULTISCATTER, atmo.multiscatter);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY_VIEW, atmo.sky_view);
+	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SKY_CLOUD_NOISE, atmo.cloud_noise);
+
+	if (!atmo.cloud_noise_valid)
+	{
+		uint32_t cn_groups[3] = {
+			(SKY_ATMO_CLOUD_NOISE_SIZE + 7u) / 8u,
+			(SKY_ATMO_CLOUD_NOISE_SIZE + 7u) / 8u, 1u
+		};
+		int w_cn = LT2_IMAGE_SKY_CLOUD_NOISE;
+
+		if (xgpu_vulkan_lt2_dispatch(frame, "lt2_sky_atmo_cloud_noise.comp", cn_groups, NULL, 0, &w_cn, 1))
+			atmo.cloud_noise_valid = 1;
+	}
 
 	need_lut = !atmo.lut_valid || sky_atmo_medium_changed(&atmo.params, &atmo.baked_params);
 	need_view = need_lut || !atmo.view_valid || sky_atmo_view_changed(&atmo.params, &atmo.baked_params);

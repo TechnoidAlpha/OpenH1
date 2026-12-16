@@ -313,6 +313,7 @@ enum
 	LT2_IMAGE_SKY_CELESTIAL = 108,     /* full-res RGBA16F preserved Halo Ring / Threshold / Basis / Stars */
 	LT2_IMAGE_SKY_SCENERY = 109,       /* full-res RGBA16F preserved foreground cruisers / islands / mountains */
 	LT2_IMAGE_SKY_ENV_RAW = 110,       /* 1024x1024 RGBA16F raw captured celestials+scenery octahedral map */
+	LT2_IMAGE_SKY_CLOUD_NOISE = 111,   /* 512x512 RGBA8 64^3 Nubis Perlin-Worley 3D noise slice atlas */
 	LT2_IMAGES = 112
 };
 /* the buffer slots: 0 the frame lane's, then each lane's own */

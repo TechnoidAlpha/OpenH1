@@ -2300,17 +2300,18 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 	out->cloud_density = overcast ? 0.58f : (night_factor > 0.55f ? 0.28f : 0.44f);
 	out->cloud_altitude = 1.6f;
 	out->cloud_thickness = overcast ? 2.8f : 2.6f;
-	/* Neutral luminous clouds with subtle sky-ambient harmony */
+	/* Neutral luminous clouds by day; richer sky-ambient harmony at dusk/night (e.g. a50 violet twilight) */
 	{
 		float amb_max = amb_lin[0] > amb_lin[1] ? amb_lin[0] : amb_lin[1];
+		float tint_w = 0.22f + 0.56f * night_factor;
 
 		if (amb_lin[2] > amb_max)
 			amb_max = amb_lin[2];
 		if (amb_max > 0.05f)
 		{
-			out->cloud_tint[0] = 0.78f + 0.22f * (amb_lin[0] / amb_max);
-			out->cloud_tint[1] = 0.78f + 0.22f * (amb_lin[1] / amb_max);
-			out->cloud_tint[2] = 0.78f + 0.22f * (amb_lin[2] / amb_max);
+			out->cloud_tint[0] = (1.0f - tint_w) + tint_w * (amb_lin[0] / amb_max);
+			out->cloud_tint[1] = (1.0f - tint_w) + tint_w * (amb_lin[1] / amb_max);
+			out->cloud_tint[2] = (1.0f - tint_w) + tint_w * (amb_lin[2] / amb_max);
 		}
 		else
 		{

@@ -313,82 +313,45 @@ float sky_cloud_hash31(vec3 p)
     return fract((p.x + p.y) * p.z);
 }
 
-vec3 sky_cloud_hash33(vec3 p)
-{
-    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
-    p += dot(p, p.yxz + 33.33);
-    return fract((p.xxy + p.yxx) * p.zyx);
-}
-
-float sky_cloud_noise3(vec3 p)
-{
-    vec3 i = floor(p);
-    vec3 f = fract(p);
-    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-
-    float n000 = sky_cloud_hash31(i + vec3(0.0, 0.0, 0.0));
-    float n100 = sky_cloud_hash31(i + vec3(1.0, 0.0, 0.0));
-    float n010 = sky_cloud_hash31(i + vec3(0.0, 1.0, 0.0));
-    float n110 = sky_cloud_hash31(i + vec3(1.0, 1.0, 0.0));
-    float n001 = sky_cloud_hash31(i + vec3(0.0, 0.0, 1.0));
-    float n101 = sky_cloud_hash31(i + vec3(1.0, 0.0, 1.0));
-    float n011 = sky_cloud_hash31(i + vec3(0.0, 1.0, 1.0));
-    float n111 = sky_cloud_hash31(i + vec3(1.0, 1.0, 1.0));
-
-    float nx00 = mix(n000, n100, u.x);
-    float nx10 = mix(n010, n110, u.x);
-    float nx01 = mix(n001, n101, u.x);
-    float nx11 = mix(n011, n111, u.x);
-    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
-}
-
-// Smooth cellular billow (1 - Worley distance): produces rounded cumulus lobes
-float sky_cloud_worley3(vec3 p)
-{
-    vec3 i = floor(p);
-    vec3 f = fract(p);
-    float min_d2 = 4.0;
-    for (int z = -1; z <= 1; z++)
-    {
-        for (int y = -1; y <= 1; y++)
-        {
-            for (int x = -1; x <= 1; x++)
-            {
-                vec3 cell = vec3(float(x), float(y), float(z));
-                vec3 rnd = sky_cloud_hash33(i + cell);
-                vec3 d = cell + rnd - f;
-                min_d2 = min(min_d2, dot(d, d));
-            }
-        }
-    }
-    return clamp(1.0 - sqrt(min_d2) * 0.85, 0.0, 1.0);
-}
-
-float sky_cloud_fbm3(vec3 p)
-{
-    float v = 0.0;
-    float a = 0.5;
-    v += a * sky_cloud_noise3(p); p = p * 2.03 + vec3(17.1, 31.7, 11.3); a *= 0.5;
-    v += a * sky_cloud_noise3(p); p = p * 2.02 + vec3(9.4, 23.2, 41.8); a *= 0.5;
-    v += a * sky_cloud_noise3(p); p = p * 2.01 + vec3(29.3, 7.9, 19.6); a *= 0.5;
-    v += a * sky_cloud_noise3(p);
-    return v;
-}
-
 float sky_cloud_remap(float v, float lo, float hi)
 {
     return clamp((v - lo) / max(hi - lo, 1.0e-4), 0.0, 1.0);
 }
 
-// Multi-octave 3D inverted Worley cellular FBM (Nubis puffed cauliflower billow lobes)
-float sky_cloud_worley_fbm(vec3 p)
+// Seamless hardware-trilinear 3D lookup into the pre-baked 64^3 Nubis cloud noise atlas
+// (512x512 RGBA8 = 8x8 tiles of 64x64 with 62x62 active periodic grid + 1-texel wrap gutter).
+// 2 hardware bilinear texture fetches replace ~108 triple-nested 3x3x3 Worley loops!
+vec4 sky_cloud_sample_3d(vec3 uvw)
 {
-    float w0 = sky_cloud_worley3(p);
-    float w1 = sky_cloud_worley3(p * 2.07 + vec3(3.1, 7.4, 1.9));
-    return w0 * 0.68 + w1 * 0.32;
+    vec3 w = fract(uvw);
+    float zf = w.z * 64.0;
+    float z0 = floor(zf);
+    float z1 = mod(z0 + 1.0, 64.0);
+    float fz = zf - z0;
+
+    // 62x62 active interior + 1-texel periodic border inside each 64x64 tile -> [1/64, 63/64]
+    vec2 tile_uv = (w.xy * 62.0 + 1.0) * (1.0 / 64.0);
+
+    vec2 t0 = vec2(mod(z0, 8.0), floor(z0 * 0.125));
+    vec2 t1 = vec2(mod(z1, 8.0), floor(z1 * 0.125));
+    vec2 uv0 = (t0 + tile_uv) * 0.125;
+    vec2 uv1 = (t1 + tile_uv) * 0.125;
+
+    vec4 s0 = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), uv0, 0.0);
+    vec4 s1 = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), uv1, 0.0);
+    return mix(s0, s1, fz);
 }
 
-// Fast coarse envelope check (used for adaptive empty-space skipping & sun shadow march)
+// Fast 1-fetch 2D slice lookup into the pre-baked atlas (for macro weather & high-alt cirrus)
+vec4 sky_cloud_sample_2d(vec2 uv, float slice_idx)
+{
+    vec2 w = fract(uv);
+    vec2 tile_uv = (w * 62.0 + 1.0) * (1.0 / 64.0);
+    vec2 t = vec2(mod(slice_idx, 8.0), floor(slice_idx * 0.125));
+    return textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), (t + tile_uv) * 0.125, 0.0);
+}
+
+// Fast LUT-backed Nubis volumetric cloud density (exact Guerrilla Horizon Perlin-Worley recipe)
 float sky_cloud_density_at(vec3 pos_km, SkyAtmoParams p, bool detail, out float out_h_frac)
 {
     float alt = length(pos_km) - SKY_ATMO_R_PLANET;
@@ -402,19 +365,15 @@ float sky_cloud_density_at(vec3 pos_km, SkyAtmoParams p, bool detail, out float 
     vec2 shear = vec2(0.32, 0.21) * (h_frac * p.cloud_thickness);
     vec2 xy_km = pos_km.xy + wind * 7.5 + shear;
 
-    // Domain-warped macro weather fronts: sweeping broken cloud streets & wide blue clearings
-    vec2 w_warp = vec2(
-        sky_cloud_noise3(vec3(xy_km * 0.034 + vec2(1.7, 8.3), 0.5)) - 0.5,
-        sky_cloud_noise3(vec3(xy_km * 0.034 + vec2(14.1, 2.9), 2.3)) - 0.5) * 4.2;
-    vec2 wxy = xy_km + w_warp;
-    float w0 = sky_cloud_noise3(vec3(wxy * 0.036 + vec2(3.7, 11.2), 1.5));
-    float w1 = sky_cloud_noise3(vec3(wxy * 0.088 + vec2(19.3, 5.1), 4.2));
-    float w2 = sky_cloud_noise3(vec3(wxy * 0.195 + vec2(7.1, 23.4), 7.8));
-    float weather = w0 * 0.52 + w1 * 0.32 + w2 * 0.16;
-    float cloud_type = clamp((w0 * 0.6 + w1 * 0.4) * 1.45 - 0.15, 0.0, 1.0);
+    // Macro weather fronts & broken cloud streets (2 hardware 2D fetches)
+    vec4 w_coarse = sky_cloud_sample_2d(xy_km * 0.017 + vec2(0.11, 0.37), 5.0);
+    vec2 w_warp = (w_coarse.gb - 0.5) * 3.8;
+    vec4 w_fine = sky_cloud_sample_2d((xy_km + w_warp) * 0.023 + vec2(0.41, 0.19), 23.0);
+    float weather = w_coarse.g * 0.52 + w_fine.g * 0.34 + w_fine.r * 0.14;
+    float cloud_type = clamp((w_coarse.g * 0.62 + w_fine.g * 0.38) * 1.45 - 0.15, 0.0, 1.0);
 
     // High-contrast broken coverage with organic ragged banks
-    float local_cov = clamp(p.cloud_coverage + (weather - 0.50) * 1.15, 0.0, 1.0);
+    float local_cov = clamp(p.cloud_coverage + (weather - 0.50) * 1.18, 0.0, 1.0);
     if (local_cov < 0.08)
         return 0.0;
 
@@ -426,43 +385,34 @@ float sky_cloud_density_at(vec3 pos_km, SkyAtmoParams p, bool detail, out float 
     if (height_grad <= 1.0e-4)
         return 0.0;
 
-    // Nubis Perlin-Worley cauliflower base shape (overlapping puffed domes, zero smooth eggs)
-    vec3 q = vec3(xy_km * 0.22, h_frac * 1.40 + 0.4);
-    float fbm = sky_cloud_fbm3(q);
-    float w_base = sky_cloud_worley_fbm(q * 1.35 + vec3(2.1, 5.4, 0.7));
-    float pw = sky_cloud_remap(fbm, -(1.0 - w_base) * 0.62, 1.0);
-    float base_shape = pw * height_grad;
+    // 1 hardware trilinear 3D lookup -> exact 4-octave Perlin-Worley cumulus base shape (R)
+    // + medium cauliflower billow FBM (B)
+    vec3 q_uvw = vec3(xy_km * 0.068, h_frac * 0.42 + 0.13);
+    vec4 base_tex = sky_cloud_sample_3d(q_uvw);
+    float base_shape = base_tex.r * height_grad;
 
     float threshold = 1.0 - local_cov;
-    float dens = sky_cloud_remap(base_shape, threshold * 0.86, 1.0);
+    float dens = sky_cloud_remap(base_shape, threshold * 0.85, 1.0);
     if (dens <= 1.0e-4)
         return 0.0;
 
-    // High-frequency curly Worley billow erosion (down to ~75-160 m cauliflower tufts)
-    // carves razor-crisp sunlit cumulus domes & wispy wind-torn edges instead of blurry blobs.
+    // High-frequency curly Worley billow erosion (1 extra 3D lookup, 5 combined octaves!)
     if (detail)
     {
-        vec3 curl = vec3(
-            sky_cloud_noise3(q * 2.1 + vec3(4.3, 1.7, 9.1)) - 0.5,
-            sky_cloud_noise3(q * 2.1 + vec3(11.2, 8.4, 3.6)) - 0.5,
-            0.0) * (0.42 * (1.0 - 0.55 * h_frac));
-        vec3 eq = vec3(xy_km * 1.15, h_frac * 3.0) + curl;
-        float hf_w = sky_cloud_worley_fbm(eq);
-        float hf_n1 = sky_cloud_noise3(eq * 2.45 + vec3(7.3, 13.1, 5.9));
-        float hf_n2 = sky_cloud_noise3(eq * 5.60 + vec3(19.7, 3.4, 11.2));
-        float hf_n3 = sky_cloud_noise3(eq * 11.8 + vec3(2.9, 17.6, 6.1));
-        float hf = hf_w * 0.52 + hf_n1 * 0.24 + hf_n2 * 0.15 + hf_n3 * 0.09;
+        vec3 curl = vec3(base_tex.b - 0.5, base_tex.a - 0.5, 0.0) * (0.095 * (1.0 - 0.55 * h_frac));
+        vec3 eq_uvw = vec3(xy_km * 0.24, h_frac * 0.92) + curl;
+        vec4 det_tex = sky_cloud_sample_3d(eq_uvw);
+        float hf = base_tex.b * 0.34 + det_tex.b * 0.38 + det_tex.a * 0.28;
         // Nubis height-dependent billow inversion: torn wispy bases, crisp cauliflower upper lobes
         float erode_mod = mix(hf, 1.0 - hf, clamp(h_frac * 4.5, 0.0, 1.0));
         erode_mod = pow(clamp(erode_mod, 0.0, 1.0), 0.80);
-        float erode_amt = mix(0.60, 0.22, dens) * mix(0.85, 1.18, h_frac);
+        float erode_amt = mix(0.58, 0.20, dens) * mix(0.85, 1.18, h_frac);
         dens = sky_cloud_remap(dens - erode_mod * erode_amt, 0.0, 1.0);
-        // Steep core-to-edge optical transition gives sharp photographic cotton silhouettes
         dens = pow(clamp(dens, 0.0, 1.0), 0.78);
     }
 
     // Crisp vertical density ramp
-    dens *= smoothstep(0.0, 0.14, h_frac) * 1.55;
+    dens *= smoothstep(0.0, 0.14, h_frac) * 1.58;
     return max(dens, 0.0) * p.cloud_density;
 }
 
@@ -494,7 +444,7 @@ float sky_cloud_multi_scatter(float tau_sun, float cos_theta)
     return ms * mix(powder, 1.0, sun_fac * 0.80);
 }
 
-// High-altitude windswept fibrous cirrus layer (~9.2 km, 1 analytic ray-sphere intersection)
+// High-altitude windswept fibrous cirrus layer (~9.2 km, 2 hardware 2D atlas fetches)
 vec4 sky_atmo_eval_cirrus(vec3 view_dir, SkyAtmoParams p, vec3 sun_L, float cos_theta)
 {
     if (view_dir.z <= 0.05 || (p.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
@@ -506,18 +456,13 @@ vec4 sky_atmo_eval_cirrus(vec3 view_dir, SkyAtmoParams p, vec3 sun_L, float cos_
         return vec4(0.0, 0.0, 0.0, 1.0);
 
     vec2 cxy = (cam_pos + view_dir * t_cir).xy + vec2(0.84, 0.54) * (p.time_sec * p.wind_speed * 14.0);
-    // Rotate & stretch along jet-stream direction for authentic feathery cirrus filaments
     vec2 jet = vec2(cxy.x * 0.84 + cxy.y * 0.54, -cxy.x * 0.54 + cxy.y * 0.84);
-    vec2 cwarp = vec2(
-        sky_cloud_noise3(vec3(jet * vec2(0.025, 0.08), 3.1)) - 0.5,
-        sky_cloud_noise3(vec3(jet * vec2(0.025, 0.08) + vec2(9.2, 4.7), 6.4)) - 0.5) * 4.5;
-    vec2 jw = jet + cwarp;
-    float s0 = sky_cloud_noise3(vec3(jw * vec2(0.030, 0.15), 1.2));
-    float s1 = sky_cloud_noise3(vec3(jw * vec2(0.082, 0.40) + vec2(5.1, 12.7), 4.9));
-    float s2 = sky_cloud_noise3(vec3(jw * vec2(0.22, 0.96) + vec2(17.3, 2.1), 8.3));
-    float s3 = sky_cloud_noise3(vec3(jw * vec2(0.52, 2.10) + vec2(3.7, 9.4), 12.1));
-    float streak = s0 * 0.44 + s1 * 0.28 + s2 * 0.18 + s3 * 0.10;
-    float mask = smoothstep(0.58, 0.84, streak) * smoothstep(0.055, 0.22, view_dir.z);
+    vec4 cw = sky_cloud_sample_2d(jet * vec2(0.012, 0.042), 17.0);
+    vec2 jw = jet + (cw.gb - 0.5) * 4.5;
+    vec4 cs0 = sky_cloud_sample_2d(jw * vec2(0.016, 0.085), 31.0);
+    vec4 cs1 = sky_cloud_sample_2d(jw * vec2(0.055, 0.28) + vec2(0.37, 0.13), 47.0);
+    float streak = cs0.g * 0.46 + cs0.a * 0.28 + cs1.a * 0.26;
+    float mask = smoothstep(0.56, 0.82, streak) * smoothstep(0.055, 0.22, view_dir.z);
     float alpha = mask * mix(0.32, 0.10, p.night_factor);
     if (alpha <= 1.0e-4)
         return vec4(0.0, 0.0, 0.0, 1.0);

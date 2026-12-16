@@ -110,12 +110,22 @@ void main()
         sky_L += L_night * nf;
     }
 
-    // Subtle per-map palette harmony (18% chromatic nudge toward Halo's ambient tint in daytime,
-    // stronger on overcast swamp/snowy skies so every level retains its unmistakable Halo mood).
+    // Preserve Halo's signature per-level mood palette:
+    // - Clear daytime skies (b30, bloodgulch, a30): keep pure physical Hillaire cerulean blue (14%).
+    // - Stylized twilight/night/alien-hue & overcast skies (a50 violet twilight, b40/c40 indigo night,
+    //   c20 swamp overcast): harmonize strongly toward Halo's ambient_tint so each level retains
+    //   its unmistakable art-directed atmosphere while gaining real physical gradients & clouds.
     if (amb_lum > 1.0e-4)
     {
         float sky_lum = sky_atmo_luma(sky_L);
-        float harmony = (atmo.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u ? 0.48 : 0.18;
+        float c_max = max(amb_chroma.r, max(amb_chroma.g, amb_chroma.b));
+        float c_min = min(amb_chroma.r, min(amb_chroma.g, amb_chroma.b));
+        float amb_sat = (c_max > 1.0e-4) ? ((c_max - c_min) / c_max) : 0.0;
+        float harmony = 0.14;
+        harmony = max(harmony, smoothstep(0.18, 0.72, atmo.night_factor) * 0.68);
+        harmony = max(harmony, smoothstep(0.35, 0.75, amb_sat) * smoothstep(0.10, 0.55, atmo.night_factor) * 0.78);
+        if ((atmo.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
+            harmony = max(harmony, 0.52);
         vec3 harmonized = mix(sky_L, amb_chroma * sky_lum, harmony);
         sky_L = max(harmonized, vec3(0.0));
     }

@@ -599,8 +599,13 @@ vec3 wf_diffuse_sky(vec3 dir, vec3 tag_sky)
     float mean_l = wf_luminance(env_mean);
     if (mean_l <= 1.0e-4)
         return tag_sky;
-    vec3 dir_ratio = clamp(env_dir / mean_l, vec3(0.30), vec3(2.60));
-    return mix(tag_sky, dir_ratio * tag_l, 0.72);
+    // Preserve directional sky luminance variation from the physical skybox while keeping
+    // Halo's per-level sky tag color grading intact (e.g. a50's violet-indigo twilight canyon).
+    float dir_l = wf_luminance(env_dir);
+    float l_ratio = clamp(dir_l / mean_l, 0.35, 2.40);
+    vec3 dir_tinted = clamp(env_dir / mean_l, vec3(0.35), vec3(2.40)) * tag_l;
+    vec3 tag_modulated = tag_sky * l_ratio;
+    return mix(tag_modulated, dir_tinted, 0.35);
 }
 #endif
 
