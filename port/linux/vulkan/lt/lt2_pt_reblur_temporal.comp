@@ -200,7 +200,7 @@ vec3 reblur_spec_env_albedo(ivec2 px, uvec4 surf)
     vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
     float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
     vec2 ab = vec2(-1.04, 1.04) * a + r.zw;
-    return max(clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0), vec3(0.04));
+    return max(clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0), vec3(0.10));
 }
 
 // 5-bit owner hash for 8 B/px PT_IMG_REBLUR_GUIDE:

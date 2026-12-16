@@ -130,7 +130,10 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	char temporal_key[48];
 	char atrous_key[48];
 	const uint32_t steps_3[3] = { 1u, 3u, 7u };
-	const uint32_t steps_4[4] = { 1u, 2u, 4u, 8u };
+	/* Pillar 5: All-odd 4-pass schedule {1, 3, 5, 7} (Pass 2 uses exact radius-5 rotated
+	 * cross (+-4,+-3)/(+-3,+-4) where |dx|+|dy|=7 is odd) so EVERY A-Trous pass couples
+	 * across 2x1 checkerboard parity instead of 0% cross-parity coupling on {2, 4, 8}. */
+	const uint32_t steps_4[4] = { 1u, 3u, 5u, 7u };
 	const uint32_t *steps;
 	const int written_p1[6] = {
 		PT_IMG_REBLUR_DIFF_CURR,
