@@ -2805,7 +2805,7 @@ static void lt2_record_pt_async_post(VkCommandBuffer acmd, VkDescriptorSet sets[
 			lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
 			lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
 				(uint32_t)sizeof(pt.regir_async_own), pt.regir_async_own);
-			lt2.vkCmdDispatch(acmd, (4096u * 32u) / 64u, 1u, 1u);
+			lt2.vkCmdDispatch(acmd, (4096u * 64u) / 64u, 1u, 1u);
 			pt.regir_async_in_flight = 1;
 		}
 		pt.regir_async_pending = 0;
@@ -4907,9 +4907,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (pt.regir_on && pt.unified_di_on && use_lamp_bvh && !use_secondary &&
 		regir_lamp_count > 64u)
 	{
-		const uint32_t regir_bytes = (16u + 4096u * 32u) * 4u;
+		const uint32_t regir_bytes = (16u + 4096u * 64u) * 4u;
 		const uint32_t regir_aux_bytes = PT_PVS_REGIR_TOTAL_CELLS * PT_PVS_MASK_WORDS * 4u;
-		const float c0_cell = 3.0f, c1_cell = 12.0f;
+		const float c0_cell = 2.0f, c1_cell = 8.0f;
 		const float *eye = frame->pass->camera[0];
 		float c0_origin[3], c1_origin[3];
 		uint32_t pvs_gen = pt_cluster_pvs_generation();
@@ -5050,22 +5050,13 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 					reuse_async = 1;
 			}
 			pt.regir_async_ready = 0;
-			if (!reuse_async && pt.regir_inline_valid && !frame->cut &&
-				pt.regir_inline_mesh == regir_bsp_mesh && pt.regir_inline_lamps == regir_lamp_count &&
-				pt.regir_inline_gen == generation && pt.regir_inline_pvs_gen == pvs_gen &&
-				pt.regir_inline_c0[0] == regir_c0_grid[0] &&
-				pt.regir_inline_c0[1] == regir_c0_grid[1] &&
-				pt.regir_inline_c0[2] == regir_c0_grid[2] &&
-				pt.regir_inline_age < 3 && pt.regir_vis_window_frames != 0)
-			{
-				reuse_async = 1;
-				pt.regir_inline_age++;
-			}
+			/* Rebuild ReGIR fresh every frame when async isn't reused (never freeze the
+			 * 64-slot draw table across 4 frames, which created a 15 Hz beat on near lights). */
 			if (reuse_async)
 				use_regir = 1;
 			else
 			{
-				uint32_t regir_groups[3] = { (4096u * 32u) / 64u, 1u, 1u };
+				uint32_t regir_groups[3] = { (4096u * 64u) / 64u, 1u, 1u };
 				int writes_regir[1] = { LT2_WRITES_BUFFER(LT2_BUFFER_PT_SECONDARY_READ) };
 				struct pt_wf_args wf_regir = wf;
 

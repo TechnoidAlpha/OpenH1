@@ -48,7 +48,7 @@ void main()
     }
 
     uint slot = tid & (WF_REGIR_SLOTS - 1u);
-    uint cell_id = tid >> 5u;
+    uint cell_id = tid >> 6u;
     if (cell_id >= WF_REGIR_TOTAL_CELLS)
         return;
 

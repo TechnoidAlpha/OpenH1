@@ -70,11 +70,11 @@
 // World-Space ReGIR 2-cascade clipmap geometry (stored in WF_BUF_REGIR)
 #define WF_REGIR_MAGIC       0x52454731u
 #define WF_REGIR_HEADER      16u
-#define WF_REGIR_SLOTS       32u
+#define WF_REGIR_SLOTS       64u
 #define WF_REGIR_CELLS_PER_CASCADE 2048u
 #define WF_REGIR_TOTAL_CELLS 4096u
-#define WF_REGIR_C0_CELL     3.0
-#define WF_REGIR_C1_CELL     12.0
+#define WF_REGIR_C0_CELL     2.0
+#define WF_REGIR_C1_CELL     8.0
 
 // See tools/pt_probe.py. Keep all diagnostic branches out of shipped kernels.
 #ifdef WF_PROBE
@@ -2543,9 +2543,16 @@ float wf_bvh_importance_cell(uint node_idx, vec3 c, float cell_r, out uint meta)
     vec3 ext = wf_bvh_node_extents(node_idx, cr.w);
     vec3 v = cr.xyz - c;
     vec3 dv = max(abs(v) - ext, vec3(0.0));
-    float d_box = sqrt(dot(dv, dv));
-    float d_min = max(d_box - cell_r, 0.0);
-    float inv_d2 = 1.0 / max(d_min * d_min, 0.25);
+    float d_box2 = dot(dv, dv);
+    // Preserve near-field 1/d^2 contrast for lights inside or touching the cell:
+    // subtracting the full cell half-diagonal collapsed every light within cell_r to the
+    // same floor so large corridor lights starved close-range ceiling fixtures.
+    float half_cell = cell_r * 0.57735027;
+    vec3 dv_cell = max(abs(v) - ext - vec3(half_cell), vec3(0.0));
+    float d_cell2 = dot(dv_cell, dv_cell);
+    float d_min = sqrt(d_cell2);
+    float d2_eff = max(d_cell2, 0.25 * d_box2);
+    float inv_d2 = 1.0 / max(d2_eff, 0.0625);
 
     float emit_att = 1.0;
     if ((meta & 0x40000000u) == 0u)
@@ -2591,7 +2598,7 @@ uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r,
     bool have_pvs = cmasks_at != 0u && any(notEqual(pvs_and, uvec4(0xFFFFFFFFu)));
     bool has_vis = (vis_mask.x | vis_mask.y) != 0u;
     bool have_fb = masks_at != 0u && has_vis;
-    bool vis_nudged = false;
+    int vis_nudges = 0;
     pdf = 1.0;
     for (int depth = 0; depth < 40; ++depth)
     {
@@ -2620,12 +2627,10 @@ uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r,
                     ir = 0.0;
             }
         }
-        // Online positive visibility preference: apply at most ONCE (at the first split
-        // where visible and non-visible subtrees diverge, depth < 6), bounded to 2x max.
-        // Per-cell occ_mask suppression is intentionally removed (intra-cluster props have
-        // mixed lit+shadowed pixels inside a 3 wu cell and compounding suppression across
-        // BVH depths causes catastrophic limit-cycle oscillations).
-        if (have_fb && !vis_nudged && depth < 6 && il > 0.0 && ir > 0.0)
+        // Online positive visibility preference: up to 2 splits (depth < 6, 0.35x each -> ~8x
+        // preference for verified-visible subtrees with 12% defensive exploration).
+        // Per-cell occ_mask suppression stays removed to prevent limit-cycle oscillation.
+        if (have_fb && vis_nudges < 2 && depth < 6 && il > 0.0 && ir > 0.0)
         {
             uvec2 ml = wf_bvh_node_mask(left);
             uvec2 mr = wf_bvh_node_mask(right);
@@ -2634,10 +2639,10 @@ uint wf_lamp_bvh_draw_cell_vis(vec3 c, float cell_r,
             if (vl != vr)
             {
                 if (vl)
-                    ir *= 0.5;
+                    ir *= 0.35;
                 else
-                    il *= 0.5;
-                vis_nudged = true;
+                    il *= 0.35;
+                vis_nudges++;
             }
         }
         float tot = il + ir;
@@ -2733,7 +2738,7 @@ bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint ce
         vec3 t1 = abs(face.z) < 0.9 ? normalize(cross(face, vec3(0.0, 0.0, 1.0)))
                                     : normalize(cross(face, vec3(1.0, 0.0, 0.0)));
         vec3 t2 = cross(face, t1);
-        vec3 j = (t1 * (u_jit.x - 0.5) + t2 * (u_jit.y - 0.5)) * (0.45 * WF_REGIR_C0_CELL);
+        vec3 j = (t1 * (u_jit.x - 0.5) + t2 * (u_jit.y - 0.5)) * (0.35 * WF_REGIR_C0_CELL);
         vec3 fj = clamp((p_safe + j - c0_origin) * (1.0 / WF_REGIR_C0_CELL), vec3(0.0), vec3(15.999, 15.999, 7.999));
         uvec3 c = uvec3(fj);
         uint cid = c.x | (c.y << 4u) | (c.z << 8u);
@@ -2750,7 +2755,7 @@ bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint ce
         vec3 t1 = abs(face.z) < 0.9 ? normalize(cross(face, vec3(0.0, 0.0, 1.0)))
                                     : normalize(cross(face, vec3(1.0, 0.0, 0.0)));
         vec3 t2 = cross(face, t1);
-        vec3 j = (t1 * (u_jit.x - 0.5) + t2 * (u_jit.y - 0.5)) * (0.45 * WF_REGIR_C1_CELL);
+        vec3 j = (t1 * (u_jit.x - 0.5) + t2 * (u_jit.y - 0.5)) * (0.35 * WF_REGIR_C1_CELL);
         vec3 fj = clamp((p_safe + j - c1_origin) * (1.0 / WF_REGIR_C1_CELL), vec3(0.0), vec3(15.999, 15.999, 7.999));
         uvec3 c = uvec3(fj);
         uint cid = WF_REGIR_CELLS_PER_CASCADE + (c.x | (c.y << 4u) | (c.z << 8u));

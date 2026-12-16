@@ -849,9 +849,9 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 if (use_regir_cell)
                 {
                     // Unified ReGIR draw schedule: each ReGIR slot is an O(1) L2 scalar read,
-                    // so keep >= 2 stratified draws even when converged (eliminating 1-slot
-                    // light dropout/pulsing in multi-light corridors and shafts) and 4 when cold.
-                    draws = (bsp_stable && prev_M_hint >= 8u) ? 2 : 4;
+                    // so draw 4 stratified slots out of 64 when converged (8 when cold) to
+                    // eliminate near-fixture light dropout & fireflies while staying BVH-free.
+                    draws = (bsp_stable && prev_M_hint >= 8u) ? 4 : 8;
                 }
                 else if (count > 512u)
                 {
