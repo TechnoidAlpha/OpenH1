@@ -335,7 +335,20 @@ static void server_gametype_rule(
 	else if (!strcmp(key, "royale_revive")) options->royale_revive = (byte)value;
 	else if (!strcmp(key, "royale_gulag")) options->royale_gulag = (boolean)(value != 0);
 	else if (!strcmp(key, "glassed_squad")) options->glassed_squad = (byte)(value == 1 ? 1 : 0);
-	else if (!strcmp(key, "glassed_no_vehicles")) options->glassed_no_vehicles = (boolean)(value != 0);
+	else if (!strcmp(key, "glassed_no_vehicles"))
+	{
+		if (value)
+			options->glassed_left_out |= FLAG(_glassed_left_out_vehicles_bit);
+		else
+			options->glassed_left_out &= ~FLAG(_glassed_left_out_vehicles_bit);
+	}
+	else if (!strcmp(key, "glassed_no_covenant"))
+	{
+		if (value)
+			options->glassed_left_out |= FLAG(_glassed_left_out_covenant_bit);
+		else
+			options->glassed_left_out &= ~FLAG(_glassed_left_out_covenant_bit);
+	}
 	else if (!strcmp(key, "team_vehicles"))
 	{
 		byte set = value == 1 ? VARIANT_VEHICLE_SET_PC : value == 2 ? VARIANT_VEHICLE_SET_CUSTOM :

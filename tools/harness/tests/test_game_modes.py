@@ -19,6 +19,7 @@ def generated(fault=None):
         enum_with(engine, 'game_engine_none = 0'), enum_with(engine, '_loadout_weapon_none = 0'),
         enum_with(engine, '_variant_vehicle_warthog = 0'), enum_with(engine, '_game_mode_none = 0'),
         enum_with(engine, '_gun_game_order_strongest_first = 0'),
+        enum_with(engine, '_glassed_left_out_vehicles_bit = 0'),
         enum_with(network, '_distributed_infection_waiting = 0'),
         enum_with(network, '_distributed_infection_role_none = 0'),
         enum_with(engine, '_game_variant_draw_object_in_motion_sensor_bit = 0'),
@@ -97,11 +98,12 @@ def test_case(case):
      'sanitize_keeps'),
     (('options->glassed_squad == 1 ? 1 : 0;', 'options->glassed_squad >= 1 && options->glassed_squad <= 2 ? options->glassed_squad : 0;'),
      'sanitize_keeps'),
-    # (Glassed's vehicles: off by default, a byte of 255 left as given, no vehicles lost)
-    (('options->glassed_no_vehicles = FALSE;', 'options->glassed_no_vehicles = TRUE;'), 'options_default'),
-    (('options->glassed_no_vehicles = options->glassed_no_vehicles == 1 ? TRUE : FALSE;', ''), 'sanitize_range'),
-    (('options->glassed_no_vehicles == 1 ? TRUE : FALSE;', 'options->glassed_no_vehicles == 1 ? FALSE : FALSE;'),
-     'sanitize_keeps'),
+    # (what Glassed leaves out: nothing by default, a byte of 255 cut to its flags, its flags kept)
+    (('options->glassed_left_out = 0;', 'options->glassed_left_out = FLAG(_glassed_left_out_covenant_bit);'),
+     'options_default'),
+    (('options->glassed_left_out &= (byte)(FLAG(NUMBER_OF_GLASSED_LEFT_OUT_BITS) - 1);', ''), 'sanitize_range'),
+    (('options->glassed_left_out &= (byte)(FLAG(NUMBER_OF_GLASSED_LEFT_OUT_BITS) - 1);',
+      'options->glassed_left_out &= (byte)FLAG(_glassed_left_out_vehicles_bit);'), 'sanitize_keeps'),
     # (Glassed offered without game.glassed; a hidden gametype counted, or listed, all the same)
     (('return royale_glassed_enabled();', 'return TRUE;'), 'gametype_list'),
     # (Duel offered without game.duel)

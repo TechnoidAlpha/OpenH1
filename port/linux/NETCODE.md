@@ -455,14 +455,20 @@ Glassed (a mode of its own played with Royale's parts and Royale's state,
 hidden behind `game.glassed`) takes one more the same way, `glassed_squad`
 (1 for squads of one; 0, the byte earlier builds send, for two; the struct
 is still 0x2C bytes), and the last reserved byte the same way,
-`glassed_no_vehicles` (1 for none; 0, the byte earlier builds send, for the
+`glassed_left_out`, a flag for each part of a Glassed game the host leaves
+out (0, the byte earlier builds send, leaves out none): its vehicles (the
 host's three Warthogs and three Ghosts, which reach clients as any object
-the host makes). No reserved byte is left: an option after it changes
-what is sent. Its mode's own value (`_game_mode_glassed`) is new on
-the wire too: a client learns the mode from the variant's options. A build
-without Glassed takes that value for none while its host plays Glassed and
-sends Royale's state, so it plays a broken game, which the hidden setting
-keeps from players for now.
+the host makes) and its Covenant (the host's squads of b30's own AI, whose
+units and actors reach clients as in any network game). A client reads the
+Covenant's flag as the host does: with it clear, every machine opens the
+AI's gate and puts each player on team 10 + slot (glassed_ai.c), so the
+network version was raised with it; a build from before it would keep the
+gate shut and the slot teams. No reserved byte is left, and six bits of
+this one: an option after them changes what is sent. Its mode's own value
+(`_game_mode_glassed`) is new on the wire too: a client learns the mode
+from the variant's options. A build without Glassed takes that value for
+none while its host plays Glassed and sends Royale's state, so it plays a
+broken game, which the hidden setting keeps from players for now.
 Duel (`port/linux/game/duel.c`, hidden behind `game.duel`) is a mode of
 free for all Slayer with a value of its own after Glassed's
 (`_game_mode_duel`), new on the wire as Glassed's is: a client learns the

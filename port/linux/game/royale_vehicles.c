@@ -2,8 +2,8 @@
 ROYALE_VEHICLES.C
 
 Glassed's vehicles, a lane of their own (royale.h): in every Glassed game
-whose gametype has them (its option glassed_no_vehicles 0, the default and
-the byte older gametypes hold), never in a Royale game or another of goat's.
+whose gametype has them (its option glassed_left_out without its vehicles'
+flag, the default and the byte older gametypes hold), never in a Royale game or another of goat's.
 The island file's [[vehicle]] tables are the spots they may stand on, each
 with the kinds it may hold (royale_config.c).
 
@@ -836,7 +836,8 @@ void royale_vehicles_start(
 	/* (a test's off: nothing, not even a line) */
 	if (asked == _vehicles_switch_off)
 		return;
-	if (asked != _vehicles_switch_make && game_variant_options_get()->glassed_no_vehicles)
+	if (asked != _vehicles_switch_make &&
+		TEST_FLAG(game_variant_options_get()->glassed_left_out, _glassed_left_out_vehicles_bit))
 	{
 		platform_log("royale vehicles: none: the gametype's VEHICLES is off");
 		return;
