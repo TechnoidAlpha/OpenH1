@@ -2348,15 +2348,15 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 		out->cloud_thickness = 2.0f;
 		break;
 	case WORLD_RT_SKY_ATMO_ARCH_TWILIGHT:
-		/* Truth and Reconciliation (a50) & dusk skies: dramatic violet-indigo backlit
-		   twilight stratocumulus with glowing magenta-lavender rims near horizon. */
-		out->rayleigh_scale = 1.12f;
-		out->mie_scale = 1.35f;
-		out->ozone_scale = 1.65f;
-		out->cloud_coverage = 0.46f;
-		out->cloud_density = 0.36f;
-		out->cloud_altitude = 1.9f;
-		out->cloud_thickness = 2.0f;
+		/* Truth and Reconciliation (a50) & dusk skies: deep starlit violet-indigo night
+		   (when night_factor >= 0.65) or moody backlit dusk stratocumulus. */
+		out->rayleigh_scale = 1.05f;
+		out->mie_scale = (night_factor >= 0.65f) ? 0.85f : 1.25f;
+		out->ozone_scale = 1.55f;
+		out->cloud_coverage = (night_factor >= 0.65f) ? 0.28f : 0.42f;
+		out->cloud_density = (night_factor >= 0.65f) ? 0.22f : 0.34f;
+		out->cloud_altitude = 2.4f;
+		out->cloud_thickness = 1.9f;
 		break;
 	case WORLD_RT_SKY_ATMO_ARCH_ALPINE:
 		/* Assault on the Control Room (b40) / Two Betrayals (c40) / Sidewinder:

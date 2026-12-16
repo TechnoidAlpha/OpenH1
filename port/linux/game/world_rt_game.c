@@ -1892,10 +1892,13 @@ void world_rt_source_permutations_gather(void)
 	}
 }
 
+static void vol_bitmap_tint_cache_reset(void);
+
 void world_rt_source_permutations_forget(void)
 {
 	memset(world_rt_permutations, 0, sizeof(world_rt_permutations));
 	world_rt_permutations_said = 0;
+	vol_bitmap_tint_cache_reset();
 }
 
 /* the geometry a model's region draws at a detail's code: its permutation
@@ -4886,6 +4889,115 @@ static int vol_effects_active_frame;
 static int vol_effects_env_checked;
 static int vol_effects_env_on;
 
+#define VOL_BMP_TINT_CACHE_SIZE 128
+static struct
+{
+	long bitmap_tag;
+	short bmp_idx;
+	int valid;
+	float rgb[3];
+} vol_bmp_tint_cache[VOL_BMP_TINT_CACHE_SIZE];
+
+static void vol_bitmap_tint_cache_reset(void)
+{
+	memset(vol_bmp_tint_cache, 0, sizeof(vol_bmp_tint_cache));
+}
+
+static float vol_clampf(float v, float lo, float hi);
+
+/* Sample bright-pixel chromaticity of an mgs2/cont bitmap once and cache it, so effects whose
+ * hue lives in the bitmap texture (Shade turret purple plasma, Plasma Pistol green, Needler pink)
+ * keep their exact authentic Halo color while white glow textures remain neutral (1, 1, 1). */
+static void vol_bitmap_chromatic_tint(long bitmap_tag, short bmp_idx, float out_rgb[3])
+{
+	unsigned int slot, probe;
+	struct world_rt_source_map map;
+	unsigned long *texels;
+	unsigned long w = 0, h = 0, i, n;
+	double sr = 0.0, sg = 0.0, sb = 0.0, sw = 0.0;
+	float r = 1.0f, g = 1.0f, b = 1.0f;
+
+	out_rgb[0] = 1.0f;
+	out_rgb[1] = 1.0f;
+	out_rgb[2] = 1.0f;
+	if (bitmap_tag == NONE || bmp_idx < 0)
+		return;
+
+	slot = (((unsigned int)bitmap_tag * 2654435761u) ^ ((unsigned int)bmp_idx * 40503u)) & (VOL_BMP_TINT_CACHE_SIZE - 1u);
+	for (probe = 0; probe < VOL_BMP_TINT_CACHE_SIZE; probe++)
+	{
+		unsigned int idx = (slot + probe) & (VOL_BMP_TINT_CACHE_SIZE - 1u);
+		if (!vol_bmp_tint_cache[idx].valid)
+		{
+			slot = idx;
+			break;
+		}
+		if (vol_bmp_tint_cache[idx].bitmap_tag == bitmap_tag &&
+			vol_bmp_tint_cache[idx].bmp_idx == bmp_idx)
+		{
+			out_rgb[0] = vol_bmp_tint_cache[idx].rgb[0];
+			out_rgb[1] = vol_bmp_tint_cache[idx].rgb[1];
+			out_rgb[2] = vol_bmp_tint_cache[idx].rgb[2];
+			return;
+		}
+	}
+
+	map.bitmap = bitmap_tag;
+	map.index = bmp_idx;
+	texels = world_rt_source_texels(&map, 32, &w, &h);
+	if (texels && w > 0 && h > 0)
+	{
+		n = w * h;
+		for (i = 0; i < n; i++)
+		{
+			unsigned long px = texels[i];
+			float a = (float)((px >> 24) & 0xFFul) * (1.0f / 255.0f);
+			float pr = (float)((px >> 16) & 0xFFul) * (1.0f / 255.0f);
+			float pg = (float)((px >> 8) & 0xFFul) * (1.0f / 255.0f);
+			float pb = (float)(px & 0xFFul) * (1.0f / 255.0f);
+			float pmax = pr > pg ? (pr > pb ? pr : pb) : (pg > pb ? pg : pb);
+			float pmin = pr < pg ? (pr < pb ? pr : pb) : (pg < pb ? pg : pb);
+			float sat = pmax > 0.05f ? (pmax - pmin) / pmax : 0.0f;
+			float wt = pmax * (a > 0.05f ? a : 1.0f) * (0.25f + 2.5f * sat);
+
+			if (pmax > 0.08f)
+			{
+				sr += (double)(pr * wt);
+				sg += (double)(pg * wt);
+				sb += (double)(pb * wt);
+				sw += (double)wt;
+			}
+		}
+		world_rt_source_texels_free(texels);
+		if (sw > 1.0e-4)
+		{
+			float mr = (float)(sr / sw);
+			float mg = (float)(sg / sw);
+			float mb = (float)(sb / sw);
+			float mmax = mr > mg ? (mr > mb ? mr : mb) : (mg > mb ? mg : mb);
+			if (mmax > 0.05f)
+			{
+				r = vol_clampf(mr / mmax, 0.0f, 1.0f);
+				g = vol_clampf(mg / mmax, 0.0f, 1.0f);
+				b = vol_clampf(mb / mmax, 0.0f, 1.0f);
+			}
+		}
+	}
+
+	if (!vol_bmp_tint_cache[slot].valid)
+	{
+		vol_bmp_tint_cache[slot].bitmap_tag = bitmap_tag;
+		vol_bmp_tint_cache[slot].bmp_idx = bmp_idx;
+		vol_bmp_tint_cache[slot].rgb[0] = r;
+		vol_bmp_tint_cache[slot].rgb[1] = g;
+		vol_bmp_tint_cache[slot].rgb[2] = b;
+		vol_bmp_tint_cache[slot].valid = 1;
+	}
+	out_rgb[0] = r;
+	out_rgb[1] = g;
+	out_rgb[2] = b;
+}
+
 static int vol_effects_enabled(void)
 {
 	if (!vol_effects_env_checked)
@@ -5074,8 +5186,26 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 							object_get_marker_by_name(obj_it.index, lvdef->attachment_marker, &marker, 1) > 0)
 						{
 							lvframe = TAG_BLOCK_GET_ELEMENT(&lvdef->frames, 0, struct light_volume_frame);
-							brightness = lvdef->perpendicular_brightness_scale > lvdef->parallel_brightness_scale ?
-								lvdef->perpendicular_brightness_scale : lvdef->parallel_brightness_scale;
+							{
+								float vdx = marker.matrix.position.x - eye[0];
+								float vdy = marker.matrix.position.y - eye[1];
+								float vdz = marker.matrix.position.z - eye[2];
+								float vlen = sqrtf(vdx * vdx + vdy * vdy + vdz * vdz);
+								float par_dot = 0.0f;
+								float par_t;
+
+								if (vlen > 1.0e-4f)
+								{
+									par_dot = fabsf((vdx * marker.matrix.forward.i +
+										vdy * marker.matrix.forward.j +
+										vdz * marker.matrix.forward.k) / vlen);
+									if (par_dot > 1.0f)
+										par_dot = 1.0f;
+								}
+								par_t = par_dot * par_dot;
+								brightness = lvdef->perpendicular_brightness_scale * (1.0f - par_t) +
+									lvdef->parallel_brightness_scale * par_t;
+							}
 							brightness = vol_clampf(brightness, 0.0f, 1.0f);
 							if (lvdef->brightness_scale_source >= 1 && lvdef->brightness_scale_source <= 4)
 							{
@@ -5118,6 +5248,13 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 
 								if (isfinite(p0[0] + p0[1] + p0[2] + p1[0] + p1[1] + p1[2]))
 								{
+									float bmp_tint[3] = { 1.0f, 1.0f, 1.0f };
+									long bmp_group_idx = lvdef->map.index != NONE ? lvdef->map.index :
+										(global_rasterizer_data ? global_rasterizer_data->glow.index : NONE);
+
+									if (bmp_group_idx != NONE)
+										vol_bitmap_chromatic_tint(bmp_group_idx, 0, bmp_tint);
+
 									r0 = vol_clampf(r0, 0.008f, 25.0f);
 									r1 = vol_clampf(r1, 0.008f, 25.0f);
 									avg_r = 0.5f * (r0 + r1);
@@ -5131,13 +5268,13 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 									dst->r0 = r0;
 									dst->p1[0] = p1[0]; dst->p1[1] = p1[1]; dst->p1[2] = p1[2];
 									dst->r1 = r1;
-									dst->color0[0] = vol_srgb_to_linear(lvframe->color_hither.red) * hdr_gain;
-									dst->color0[1] = vol_srgb_to_linear(lvframe->color_hither.green) * hdr_gain;
-									dst->color0[2] = vol_srgb_to_linear(lvframe->color_hither.blue) * hdr_gain;
+									dst->color0[0] = vol_srgb_to_linear(lvframe->color_hither.red * bmp_tint[0]) * hdr_gain;
+									dst->color0[1] = vol_srgb_to_linear(lvframe->color_hither.green * bmp_tint[1]) * hdr_gain;
+									dst->color0[2] = vol_srgb_to_linear(lvframe->color_hither.blue * bmp_tint[2]) * hdr_gain;
 									dst->alpha0 = a0;
-									dst->color1[0] = vol_srgb_to_linear(lvframe->color_yon.red) * hdr_gain;
-									dst->color1[1] = vol_srgb_to_linear(lvframe->color_yon.green) * hdr_gain;
-									dst->color1[2] = vol_srgb_to_linear(lvframe->color_yon.blue) * hdr_gain;
+									dst->color1[0] = vol_srgb_to_linear(lvframe->color_yon.red * bmp_tint[0]) * hdr_gain;
+									dst->color1[1] = vol_srgb_to_linear(lvframe->color_yon.green * bmp_tint[1]) * hdr_gain;
+									dst->color1[2] = vol_srgb_to_linear(lvframe->color_yon.blue * bmp_tint[2]) * hdr_gain;
 									dst->alpha1 = a1;
 									dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE |
 										WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE |
@@ -5226,6 +5363,7 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 			short blend;
 			int is_beam;
 			real_rgb_color change_color;
+			float ct_bmp_tint[3] = { 1.0f, 1.0f, 1.0f };
 			unsigned int abs_ct;
 			int inst;
 
@@ -5268,6 +5406,9 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 					}
 				}
 			}
+
+			if (cdef->bitmap.index != NONE)
+				vol_bitmap_chromatic_tint(cdef->bitmap.index, 0, ct_bmp_tint);
 
 			abs_ct = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(idx);
 			for (inst = 0; inst < 4 && out_count < maximum; inst++)
@@ -5326,9 +5467,9 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 						col.blue = (nb - col.blue) * tr + col.blue;
 					}
 
-					col.red *= change_color.red;
-					col.green *= change_color.green;
-					col.blue *= change_color.blue;
+					col.red *= change_color.red * ct_bmp_tint[0];
+					col.green *= change_color.green * ct_bmp_tint[1];
+					col.blue *= change_color.blue * ct_bmp_tint[2];
 					cur_a = vol_clampf(col.alpha, 0.0f, 1.0f);
 					if (pt_i == 0 && !(cdef->flags & (1u << _contrail_first_point_unfaded_bit)))
 						cur_a = 0.0f;

@@ -296,8 +296,8 @@ float sky_atmo_sun_exposure(SkyAtmoParams p)
     float e = day_e * mix(1.0, amb_boost, 0.30);
     if ((p.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
         e *= 0.62;
-    // Smoothly attenuate primary solar scattering into twilight & starlit night
-    float day_weight = mix(1.0, 0.06, smoothstep(0.0, 1.0, p.night_factor));
+    // Smoothly attenuate primary solar scattering into twilight & deep starlit night
+    float day_weight = mix(1.0, 0.006, smoothstep(0.08, 0.82, p.night_factor));
     return e * day_weight;
 }
 
@@ -599,7 +599,7 @@ vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, 
     vec3 sun_L = vec3(0.0);
     if (has_sun)
     {
-        float direct_scale = mix(1.55, 0.24, p.night_factor);
+        float direct_scale = mix(1.55, 0.045, smoothstep(0.10, 0.82, p.night_factor));
         if ((p.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
             direct_scale *= 0.52;
         sun_L = sky_atmo_effective_sun_color(p) * T_sun_cloud * (direct_scale * sun_above);
@@ -678,12 +678,13 @@ vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, 
         vec3 amb_col = mix(sky_zenith * 0.36 + sky_horiz * 0.14, sky_zenith * 0.72 + sky_horiz * 0.24, h_frac);
         vec3 ambient_s = amb_col * (amb_height * amb_occ);
 
-        // Alien twilight backlit violet-magenta rim glow on lower cloud edges (e.g. a50)
+        // Alien dusk backlit violet-magenta rim glow on lower cloud edges (fades out into deep night)
         vec3 twilight_rim = vec3(0.0);
-        if (arch == SKY_ATMO_ARCH_TWILIGHT)
+        if (arch == SKY_ATMO_ARCH_TWILIGHT && p.night_factor < 0.82)
         {
+            float dusk_w = 1.0 - smoothstep(0.50, 0.82, p.night_factor);
             float rim_edge = exp(-tau_sun * 1.4) * (1.0 - h_frac) * smoothstep(0.55, 0.05, view_dir.z);
-            twilight_rim = sky_horiz * vec3(1.45, 0.78, 1.25) * (rim_edge * 0.65);
+            twilight_rim = sky_horiz * vec3(1.35, 0.78, 1.25) * (rim_edge * 0.45 * dusk_w);
         }
 
         vec3 step_L = (direct_s + ambient_s) * p.cloud_tint + twilight_rim;

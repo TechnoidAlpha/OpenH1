@@ -97,14 +97,18 @@ void main()
     if (atmo.night_factor > 0.01 || !has_sun)
     {
         float nf = has_sun ? atmo.night_factor : max(atmo.night_factor, 0.45);
-        float night_base = clamp(atmo.ambient_power * 0.22, 0.012, 0.22);
-        vec3 zenith_night = amb_chroma * (night_base * 0.30);
-        vec3 horiz_night = mix(amb_chroma * night_base * 1.15, atmo.horizon_fog_color, 0.45);
-        vec3 L_night = mix(zenith_night, horiz_night, pow(horizon_glow, 0.85));
-        // Subtle moonlight Rayleigh/Mie halo if a moon directional light is present at night
+        // Deep starlit midnight dome (a50, b40, c40): dark indigo zenith (~0.005) with subtle
+        // moody horizon glow (~0.025) so night maps unmistakably read as nighttime with bright stars.
+        float deep_night = smoothstep(0.55, 0.88, nf);
+        float night_base = mix(clamp(atmo.ambient_power * 0.14, 0.010, 0.11),
+                               clamp(atmo.ambient_power * 0.055, 0.004, 0.028), deep_night);
+        vec3 zenith_night = amb_chroma * (night_base * 0.22);
+        vec3 horiz_night = mix(amb_chroma * night_base * 1.05, atmo.horizon_fog_color * mix(0.65, 0.35, deep_night), 0.40);
+        vec3 L_night = mix(zenith_night, horiz_night, pow(horizon_glow, 1.15));
+        // Subtle moonlight halo if a moon directional light is present at night (never blinding!)
         if (has_sun && sun_dir.z > -0.05)
         {
-            float moon_glow = pow(max(cos_theta, 0.0), 8.0) * 0.14 + pow(max(cos_theta, 0.0), 64.0) * 0.35;
+            float moon_glow = pow(max(cos_theta, 0.0), 10.0) * 0.09 + pow(max(cos_theta, 0.0), 72.0) * 0.24;
             L_night += sun_col * (night_base * moon_glow * smoothstep(-0.05, 0.15, sun_dir.z));
         }
         sky_L += L_night * nf;
@@ -150,10 +154,10 @@ void main()
     }
     else if (arch == SKY_ATMO_ARCH_TWILIGHT)
     {
-        // Truth and Reconciliation violet-magenta twilight horizon band
-        float sl = max(sky_atmo_luma(sky_L), 0.015);
-        vec3 dusk_h = vec3(1.32, 0.76, 1.24) * sl;
-        sky_L = mix(sky_L, dusk_h, low_band * 0.42);
+        // Subtle violet-magenta dusk horizon glow (kept restrained on deep starlit nights like a50)
+        float sl = sky_atmo_luma(sky_L);
+        vec3 dusk_h = vec3(1.25, 0.72, 1.22) * sl;
+        sky_L = mix(sky_L, dusk_h, low_band * mix(0.36, 0.18, smoothstep(0.55, 0.90, atmo.night_factor)));
     }
 
     // Soft photographic shoulder on wide sun-side Mie glow so looking toward the sun's hemisphere
