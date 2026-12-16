@@ -31,6 +31,7 @@ aside.
 #include "xgpu.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_materials.h"
+#include "xgpu_vulkan_surface_synth.h"
 #include "xgpu_vulkan_rt.h"
 #include "host.h"
 
@@ -1017,6 +1018,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 	/* (none: the map's names let go of, and their overrides) */
 	if (!record->count)
 	{
+		xgpu_vulkan_surface_synth_reset();
 		for (k = 0; k < MATERIALS_MOST; k++)
 		{
 			free(materials.names[k]);

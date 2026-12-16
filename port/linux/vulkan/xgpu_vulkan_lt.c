@@ -397,6 +397,7 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "sky_planet_sample.frag", lt_sky_planet_sample_spirv, sizeof(lt_sky_planet_sample_spirv) / sizeof(uint32_t) },
 		/* (4K procedural path-traced wet blood puddles: xgpu_vulkan_stream.c) */
 		{ "decal_blood.frag", lt_decal_blood_spirv, sizeof(lt_decal_blood_spirv) / sizeof(uint32_t) },
+		{ "surface_bake.frag", lt_surface_bake_spirv, sizeof(lt_surface_bake_spirv) / sizeof(uint32_t) },
 		/* (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*) */
 		{ "omm.comp", lt_omm_spirv, sizeof(lt_omm_spirv) / sizeof(uint32_t) },
 		{ "omm_windows.comp", lt_omm_windows_spirv, sizeof(lt_omm_windows_spirv) / sizeof(uint32_t) },
@@ -484,6 +485,27 @@ void xgpu_vulkan_lt_prepare(void)
 			bpipe.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
 			bpipe.samples = 1;
 			(void)xgpu_vulkan_pipeline_prepare(&bpipe);
+		}
+	}
+	/* Prepare Track 4 GPU PBR surface synthesizer pipeline up-front (2-MRT RGBA8). */
+	{
+		VkShaderModule synth_vs = xgpu_vulkan_lt_kernel("e1.vert");
+		VkShaderModule synth_fs = xgpu_vulkan_lt_kernel("surface_bake.frag");
+
+		if (synth_vs && synth_fs)
+		{
+			struct xgpu_vulkan_pipeline_description spipe;
+
+			memset(&spipe, 0, sizeof(spipe));
+			spipe.vertex_shader = synth_vs;
+			spipe.pixel_shader = synth_fs;
+			spipe.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+			spipe.color_format = XGPU_VULKAN_FORMAT_RGBA8;
+			spipe.color_mask = 15;
+			spipe.motion_format = XGPU_VULKAN_FORMAT_RGBA8;
+			spipe.motion_mask = 15;
+			spipe.samples = 1;
+			(void)xgpu_vulkan_pipeline_prepare(&spipe);
 		}
 	}
 }

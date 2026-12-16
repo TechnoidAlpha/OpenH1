@@ -198,6 +198,8 @@ vec4 klass;
 #define MATERIAL_FLAG_INPUTS 16u
 #define MATERIAL_FLAG_OCCLUDER 32u
 #define MATERIAL_ALPHA_SHIFT 8u
+// Track 4: GPU-synthesized physical PBR normal + ORM maps (true linear roughness, metallic, tint-safe albedo mod)
+#define MATERIAL_FLAG_SYNTH_PBR 4096u
 // (xgpu_vulkan_lt2_materials.h's XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS)
 #define MATERIAL_RELIEF_RUBBER_METAL_BIAS 2.0
 // (xgpu.h's XGPU_WORLD_AO_INPUT_*, xgpu_spirv.h's XGPU_SPIRV_GUIDES_*)
@@ -482,6 +484,24 @@ vec4 model_fog()
     return vec4(draw.fog_color.rgb, clamp(factor, 0.0, 1.0));
 }
 
+// Apply Track 4 GPU-synthesized physical PBR maps (R=AO, G=linear roughness, B=metallic,
+// A=player-tint-safe albedo modulation centered at 0.5 -> [0.25, 1.75]).
+void material_pt_apply_synth_pbr(vec4 orm, inout Material m)
+{
+    float ao = clamp(orm.r, 0.08, 1.0);
+    float metal = clamp(orm.b, 0.0, 1.0);
+    float albedo_mod = mix(0.25, 1.75, clamp(orm.a, 0.0, 1.0));
+    vec3 base_col = max(m.diffuse, vec3(0.0)) * albedo_mod;
+    float spec_ao = mix(1.0, ao, 0.55);
+    float graz_ao = mix(1.0, ao, 0.45);
+    // Physical dielectric F0 (~0.028 for rubber/paint) vs brushed/worn neutral-tinted metal F0
+    vec3 metal_f0 = mix(vec3(0.36, 0.38, 0.40), clamp(base_col * 1.45 + vec3(0.18), vec3(0.24), vec3(0.85)), 0.30);
+    m.specular = mix(vec3(0.026, 0.028, 0.032), metal_f0, metal * metal) * spec_ao;
+    // Matte elastomer rubber keeps restrained grazing Fresnel (~0.16); painted/metallic armor reaches ~0.82
+    m.grazing = mix(vec3(0.16, 0.17, 0.19), vec3(0.80, 0.83, 0.85), smoothstep(0.02, 0.22, metal)) * graz_ao;
+    m.diffuse = base_col * (1.0 - metal * 0.62) * ao;
+}
+
 // a model's shaded normal from its normal map (xgpu_spirv.c's material_read): the map's tangent frame from the
 // position's and coordinates' derivatives
 vec3 model_mapped_normal(vec3 n, vec2 uv)
@@ -580,6 +600,7 @@ void main()
     // (its inputs and guides as its twin's: an occluder's none, the first-person weapon's)
     bool has_orm = (flags & MATERIAL_FLAG_ORM_MAP) != 0u;
     bool has_normal = (flags & MATERIAL_FLAG_NORMAL_MAP) != 0u;
+    bool has_synth_pbr = (flags & MATERIAL_FLAG_SYNTH_PBR) != 0u;
     float pom_depth = draw.material_view.x;
     float relief_bump = draw.material_view.y;
     float raw_relief_ao = draw.material_view.z;
@@ -837,7 +858,19 @@ void main()
             float roughness = index != 0u && (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) == EVAL_CLASS_MODEL ?
                 model_roughness(HIT_EVALS + (index - 1u) * 32u) : -1.0;
             if (has_normal)
+            {
                 shaded = model_mapped_normal(shaded, uv);
+                if (has_synth_pbr)
+                {
+                    vec3 to_cam = world_block.grid0.xyz - world_position;
+                    vec3 V = to_cam * inversesqrt(max(dot(to_cam, to_cam), 1.0e-12));
+                    vec3 face_n = interpolated_normal();
+                    float ndv = dot(face_n, V);
+                    float sdv = dot(shaded, V);
+                    if (sdv < 0.08 && ndv > 0.0)
+                        shaded = normalize(shaded + V * (0.08 - sdv) + face_n * 0.05);
+                }
+            }
 #ifndef PT_NATIVE
             if (MATERIAL_PT)
                 inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(shaded);
@@ -891,7 +924,9 @@ void main()
     Material m = material_model_at(HIT_EVALS + (index - 1u) * 32u, bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0),
         clamp(d1, 0.0, 1.0), draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb,
         draw.ps_final_c0, m_fog, classic, fogged);
-    if (MATERIAL_PT && has_orm)
+    if (MATERIAL_PT && has_synth_pbr)
+        material_pt_apply_synth_pbr(orm_tex, m);
+    else if (MATERIAL_PT && has_orm)
         material_pt_apply_orm(orm_tex, m);
     float spec_mask = m.mask;
     if (has_relief)
@@ -910,7 +945,10 @@ void main()
             m.grazing = max(m.grazing, vec3(0.35 * cavity));
         }
     }
-    if (MATERIAL_PT && has_orm)
+    if (MATERIAL_PT && has_synth_pbr)
+        spec_mask = clamp(mix(0.20, 1.0, smoothstep(0.0, 0.35, orm_tex.b)) *
+            mix(1.0, clamp(orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
+    else if (MATERIAL_PT && has_orm)
         spec_mask = clamp(max(spec_mask, clamp(orm_tex.b * 2.0, 0.0, 1.0)) *
             mix(1.0, clamp(orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
     // (the specular albedo the draw's own v1, classic's exactly: its vertex program's lerp(parallel, perpendicular,
@@ -932,7 +970,8 @@ void main()
         uint mat_set = floatBitsToUint(draw.model_lights[0].z);
         float smask = clamp(spec_mask, 0.0, 1.0);
         vec3 f0, f90;
-        pt_apply_reflectance(curated_refl, m.specular, pt_mdl_has_key ? m.grazing : pt_default_grazing(m.specular),
+        pt_apply_reflectance(has_synth_pbr ? -1.0 : curated_refl, m.specular,
+            pt_mdl_has_key ? m.grazing : pt_default_grazing(m.specular),
             vec3(-1.0), pt_mdl_has_key ? smask : -1.0, f0, f90);
 
         float cube_r = 0.0;
@@ -942,7 +981,11 @@ void main()
             cube_r = uintBitsToFloat(pt_cubes.words[cube]);
 
         float final_r = pt_mdl_rough_raw;
-        if (pt_mdl_authored && pt_mdl_has_key)
+        if (has_synth_pbr)
+        {
+            final_r = clamp(orm_tex.g, 0.06, 0.95);
+        }
+        else if (pt_mdl_authored && pt_mdl_has_key)
         {
             float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
             float r_orm = min(final_r * 2.0, 1.0);
@@ -973,7 +1016,7 @@ void main()
             final_r = clamp(curated_r >= 0.0 ? curated_r : final_r, 0.0, 1.0);
         }
 
-        if (cube > 0u && cube < HIT_TEXTURES)
+        if (!has_synth_pbr && cube > 0u && cube < HIT_TEXTURES)
         {
             vec4 ct = unpackUnorm4x8(pt_cubes.words[HIT_TEXTURES + cube]);
             if (ct.a > 0.0)
@@ -997,7 +1040,7 @@ void main()
             f90 = mix(vec3(1.0), curated_tint, 0.30);
         }
 
-        if (pt_mdl_has_key && smask > 0.80)
+        if (!has_synth_pbr && pt_mdl_has_key && smask > 0.80)
         {
             float f0_mx = max(f0.r, max(f0.g, f0.b));
             float f0_mn = min(f0.r, min(f0.g, f0.b));

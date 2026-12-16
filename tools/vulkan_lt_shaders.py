@@ -73,6 +73,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_sky_planet_sample_spirv", "sky_planet.frag", ["SKY_PLANET_SAMPLE"]),
            # (4K procedural path-traced wet blood puddles: xgpu_vulkan_stream.c)
            ("lt_decal_blood_spirv", "decal_blood.frag", []),
+           # (Track 4 unified GPU PBR surface derivation baker: xgpu_vulkan_surface_synth.c)
+           ("lt_surface_bake_spirv", "surface_bake.frag", []),
            # (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*)
            ("lt_omm_spirv", "omm.comp", []),
            # (its windows, found once for each map and alpha reference: lt/omm_windows.comp)

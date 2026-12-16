@@ -76,6 +76,7 @@ its swapchain.
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_stream.h"
+#include "xgpu_vulkan_surface_synth.h"
 #include "xgpu_vulkan_textures.h"
 #include "pt/pt_cluster_pvs.h"
 #ifdef HALO_VR
@@ -650,6 +651,8 @@ enum { MATERIAL_KIND_STRUCTURE, MATERIAL_KIND_MODEL, MATERIAL_KIND_FIRST_PERSON,
 #define MATERIAL_FLAG_NO_FOG 128u
 /* (a model's alpha test, its program's D3DCMP_* function, in bits 8-11) */
 #define MATERIAL_ALPHA_SHIFT 8
+/* Track 4: GPU-synthesized physical PBR normal + ORM maps */
+#define MATERIAL_FLAG_SYNTH_PBR 4096u
 
 /* the engine's material pass (~/dev/rt2-material-pass.md, M1b), with the
 light-transport pass: the structure's texture pass drawn again in the
@@ -802,6 +805,7 @@ static struct
 	_lightmap_draw), at lt/material_draw.frag's illumination_map) */
 	struct xgpu_vulkan_image *illumination;
 	int illumination_point;
+	VkSampler synth_sampler;
 	/* (HALO_LT_MATERIAL_CHECK_REPORT: this frame's twins with inputs of
 	draws without a material, by pipeline: draws, and the pipeline's
 	lighting and occlusion's light, the report's list of the surfaces the
@@ -4418,6 +4422,12 @@ static int world_waited(void)
 }
 
 static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline);
+static void material_bind(int into);
+
+static void surface_synth_before_bake(void)
+{
+	coalesced_draw_flush();
+}
 
 static int draw_pipeline(const struct draw_input *input, int apart)
 {
@@ -4971,6 +4981,31 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 
 		traced = preparation_start();
 		textures_bind();
+		if (!stream.preparing && material.drawing && material.is_model && xgpu_vulkan_pt_on() &&
+			!((unsigned)material.flags & (MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ORM_MAP)) &&
+			stream.uniforms.material[0] >= 0.5f && stream.textures[0].image)
+		{
+			uint32_t synth_mat_idx = (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u;
+			struct xgpu_surface_synth_result synth_res;
+
+			if (xgpu_vulkan_surface_synth_resolve(xgpu_vulkan_lt2_material_name(synth_mat_idx),
+				&stream.textures[0], &stream.textures[1], &stream.textures[2],
+				surface_synth_before_bake, &synth_res))
+			{
+				if (synth_res.baked_now)
+				{
+					material.bound = 0;
+					material_bind(1);
+				}
+				material.bump = synth_res.normal_map;
+				material.illumination = synth_res.orm_map;
+				material.synth_sampler = synth_res.sampler;
+				material.flags = (float)((unsigned)material.flags |
+					MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ORM_MAP |
+					MATERIAL_FLAG_PER_PIXEL | MATERIAL_FLAG_SYNTH_PBR);
+				material.relief[0] = material.relief[1] = material.relief[2] = 0.0f;
+			}
+		}
 		if (entry->effect)
 			draw.reads_depth = (uint8_t)effect_textures(effect_draw_textures);
 		else if (refraction_drawn(entry) && !refraction_textures(effect_draw_textures))
@@ -5085,7 +5120,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			bump_s.lod_bias = 0.0f;
 		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].image = material.bump;
 		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].kind = XGPU_VULKAN_IMAGE_2D;
-		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].sampler = sampler_get(&bump_s, border_axes(&bump_s));
+		draw.textures[XGPU_SPIRV_BINDING_NORMAL_MAP].sampler = material.synth_sampler ?
+			material.synth_sampler : sampler_get(&bump_s, border_axes(&bump_s));
 	}
 	if (material.drawing && material.illumination)
 	{
@@ -5095,8 +5131,10 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			point.minify = point.magnify = point.mip = _filter_point;
 		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].image = material.illumination;
 		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].kind = XGPU_VULKAN_IMAGE_2D;
-		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].sampler = material.illumination_point ?
-			sampler_get(&point, border_axes(&point)) : draw.textures[0].sampler;
+		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].sampler = material.synth_sampler ?
+			material.synth_sampler :
+			(material.illumination_point ?
+				sampler_get(&point, border_axes(&point)) : draw.textures[0].sampler);
 	}
 	draw.constants = previous_constants ? previous_range : stream.constants_range;
 	draw.uniforms = stream.uniforms_range;
@@ -11054,6 +11092,7 @@ static int material_draw(const struct draw_input *input)
 	material.relief[0] = material.relief[1] = material.relief[2] = 0.0f;
 	material.bump = NULL;
 	material.illumination = NULL;
+	material.synth_sampler = VK_NULL_HANDLE;
 	stream.definition = definition;
 	stream.pipeline = pipeline;
 	stream.pipeline_id = id;
@@ -12760,6 +12799,7 @@ static void stream_frame_end(void *context)
 	world_make_some();
 	prepass.twins_made = 0;
 	sky.frame++;
+	xgpu_vulkan_surface_synth_frame(sky.frame);
 	xgpu_vulkan_pass_owner(PASS_OWNER_MSAA_RESOLVE);
 	target_resolve(back_buffer);
 	/* (debug.pass_times: the frame's composition, encoding and present) */
