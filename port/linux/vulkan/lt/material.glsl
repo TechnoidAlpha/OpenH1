@@ -44,6 +44,7 @@ bool material_secondary_diffuse = false;
 // same mask). The game's record sets it (world_rt_game.c, xgpu_stream.h's XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR), and
 // the game then draws no mirror's view (render.c))
 #define EVAL_DYNAMIC_MIRROR (1u << 21)
+#define EVAL_SELF_ILLUMINATION_ANIMATED (1u << 22)
 
 struct Material
 {
@@ -449,7 +450,33 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     m.diffuse = pow(clamp(material_color * m.texture_result, 0.0, 1.0), vec3(2.2));
     m.emission = pow(m.illumination * m.texture_result, vec3(2.2));
     if (MATERIAL_PT)
-        m.emission = material_pt_emission(at, m.emission);
+    {
+        vec3 rad = uintBitsToFloat(uvec3(table.words[at + 28u], table.words[at + 29u], table.words[at + 30u]));
+#ifndef MATERIAL_STILL_FRAME
+        if (any(greaterThan(rad, vec3(0.0))) && (bits & EVAL_SELF_ILLUMINATION) != 0u)
+        {
+            float tex_g = clamp(dot(m.texture_result, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            float si_peak = max(m.illumination.r, max(m.illumination.g, m.illumination.b));
+            bool has_si = any(greaterThan(
+                eval_color(table.words[frame + 3u]).rgb +
+                eval_color(table.words[frame + 4u]).rgb +
+                eval_color(table.words[at + 20u]).rgb +
+                eval_color(table.words[at + 21u]).rgb, vec3(1.0e-3)));
+            if (has_si)
+            {
+                float pat = pow(clamp(si_peak * mix(0.25, 1.18, tex_g), 0.0, 1.25), 1.45);
+                vec3 tex_tint = tex_g > 1.0e-3
+                    ? mix(vec3(1.0), clamp(m.texture_result / tex_g, 0.55, 1.35), 0.35)
+                    : vec3(1.0);
+                m.emission = max(rad, vec3(0.0)) * pat * tex_tint;
+            }
+            else
+                m.emission = max(rad, vec3(0.0));
+        }
+        else
+#endif
+            m.emission = material_pt_emission(at, m.emission);
+    }
     return m;
 }
 

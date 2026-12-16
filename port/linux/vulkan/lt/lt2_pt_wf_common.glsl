@@ -155,6 +155,12 @@ void wf_probe(ivec2 pixel, uint row, uvec4 value)
 #ifndef LT2_BAKE_LAMP_QUAD
 #define LT2_BAKE_LAMP_QUAD 4u
 #endif
+#ifndef LT2_BAKE_LAMP_ANIMATED
+#define LT2_BAKE_LAMP_ANIMATED 8u
+#endif
+#ifndef LT2_BAKE_LAMP_SWAPPED
+#define LT2_BAKE_LAMP_SWAPPED 16u
+#endif
 #ifndef LT2_BAKE_LAMP_KIND_BITS
 #define LT2_BAKE_LAMP_KIND_BITS 8u
 #endif
@@ -2973,6 +2979,79 @@ float wf_quad_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2 xi,
 // Always maps area-parameterized xi -> y with zero trig so ReSTIR temporal/spatial reuse has
 // an exact unit shift Jacobian (= 1.0). Defers colour (w3) fetch until after backface/horizon
 // culling and returns is_still + area_scale directly to eliminate duplicate buffer loads and divides.
+// Evaluate spatially and temporally varying L_e(u, v, t) for an animated BSP shader_environment
+// area emitter triangle at barycentrics (b1, b2) along (e1, e2). Zero cost for static lamps
+// (guarded by (kind_word & LT2_BAKE_LAMP_ANIMATED) != 0u before calling).
+vec3 pt_wf_lamp_animated_radiance(uint kind_word, float b1, float b2, vec3 col)
+{
+    uint prim_plus1 = kind_word >> LT2_BAKE_LAMP_KIND_BITS;
+    if (prim_plus1 == 0u)
+        return col;
+    uint primitive = prim_plus1 - 1u;
+    uint mesh = table.words[LT2_BAKE_HEADER + 1u] & (HIT_MESHES - 1u);
+    uint record = mesh << 2u;
+    uint attributes = table.words[record + 1u];
+    if (attributes == 0u)
+        return col;
+    uint corners = table.words[record] + primitive * 3u;
+    uint mat_word = table.words[table.words[record + 2u] + (primitive >> 1u)];
+    uint material = (mat_word >> ((primitive & 1u) << 4u)) & 0xFFFFu;
+    uint eat = HIT_EVALS + material * 32u;
+    uint bits = table.words[eat + 1u];
+    if ((bits & 15u) != 1u || (bits & (1u << 12u)) == 0u)
+        return col;
+    uint i0 = table.words[corners];
+    uint i1_v = table.words[corners + 1u];
+    uint i2_v = table.words[corners + 2u];
+    vec2 uv0 = vec2(uintBitsToFloat(table.words[attributes + i0 * 6u]),
+        uintBitsToFloat(table.words[attributes + i0 * 6u + 1u]));
+    vec2 uv1 = vec2(uintBitsToFloat(table.words[attributes + i1_v * 6u]),
+        uintBitsToFloat(table.words[attributes + i1_v * 6u + 1u]));
+    vec2 uv2 = vec2(uintBitsToFloat(table.words[attributes + i2_v * 6u]),
+        uintBitsToFloat(table.words[attributes + i2_v * 6u + 1u]));
+    bool swapped = (kind_word & LT2_BAKE_LAMP_SWAPPED) != 0u;
+    float w0 = max(1.0 - b1 - b2, 0.0);
+    vec2 uv = swapped ? (w0 * uv0 + b2 * uv1 + b1 * uv2) : (w0 * uv0 + b1 * uv1 + b2 * uv2);
+    uint frame = pass.owners.y + material * 8u;
+    vec2 base_uv = uv + vec2(uintBitsToFloat(table.words[frame + 1u]),
+        uintBitsToFloat(table.words[frame + 2u]));
+    vec2 si_uv = base_uv * uintBitsToFloat(table.words[eat + 18u]);
+    uint slot = min(table.words[eat + 7u], HIT_TEXTURES - 1u);
+    vec4 i1 = textureLod(hit_textures[nonuniformEXT(slot)], si_uv, 0.0);
+    vec3 primary = unpackUnorm4x8(table.words[frame + 3u]).zyx;
+    vec3 secondary = unpackUnorm4x8(table.words[frame + 4u]).zyx;
+    float plasma = unpackUnorm4x8(table.words[frame + 5u]).w;
+    vec3 plasma_on = unpackUnorm4x8(table.words[eat + 20u]).zyx;
+    vec3 plasma_off = unpackUnorm4x8(table.words[eat + 21u]).zyx;
+    // Halo's exact self-illumination plasma band combiner (material.glsl lines 390-402)
+    float a0 = clamp(plasma + 0.5 - i1.a, -1.0, 1.0);
+    float b0 = clamp(i1.a + 0.5 - plasma, -1.0, 1.0);
+    float a1 = clamp(4.0 * (a0 >= 0.5 ? b0 * b0 : a0 * a0), -1.0, 1.0);
+    float a2 = clamp(a1 * a1, -1.0, 1.0);
+    float band = a2 >= 0.5 ? clamp((2.0 * a2 - 1.0) * (2.0 * a2 - 1.0), -1.0, 1.0) : 0.0;
+    vec3 r1 = clamp(i1.r * primary + i1.g * secondary, -1.0, 1.0);
+    vec3 plasma_color = clamp(plasma_on * band + plasma_off, -1.0, 1.0);
+    vec3 live_s = clamp(plasma_color * i1.b + r1, 0.0, 1.0);
+    vec3 live_lin = pow(live_s, vec3(2.2));
+    float live_luma = wf_luminance(live_lin);
+    if (!(live_luma > 1.0e-5))
+        return vec3(0.0);
+    // Normalize by analytical cycle-mean emission (still primary/secondary + plasma cycle average)
+    // so time-averaged room illumination stays energy-conserving while waves/pulses move vividly.
+    vec3 still_p = (table.words[frame + 6u] >> 24u) == 0xFFu
+        ? unpackUnorm4x8(table.words[frame + 6u]).zyx : primary;
+    vec3 still_s2 = (table.words[frame + 6u] >> 24u) == 0xFFu
+        ? unpackUnorm4x8(table.words[frame + 7u]).zyx : secondary;
+    vec3 base_lin = pow(clamp(still_p + still_s2 + plasma_off, 0.0, 1.0), vec3(2.2));
+    vec3 peak_lin = pow(clamp(still_p + still_s2 + plasma_off + plasma_on, 0.0, 1.0), vec3(2.2));
+    float pl_weight = any(greaterThan(plasma_on, vec3(1.0e-3))) ? 0.085 : 0.0;
+    float mean_luma = max(wf_luminance(mix(base_lin, peak_lin, pl_weight)) * 0.55, 1.0e-3);
+    float scale = clamp(live_luma / mean_luma, 0.0, 6.0);
+    vec3 live_chroma = live_lin / live_luma;
+    vec3 col_luma_v = vec3(wf_luminance(col));
+    return mix(col * scale, col_luma_v * live_chroma * scale, 0.65);
+}
+
 vec3 pt_wf_lamp_fast_ex(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi,
     out vec3 y, out float density, out float bound, out bool is_still, out float area_scale)
 {
@@ -3017,6 +3096,7 @@ vec3 pt_wf_lamp_fast_ex(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi,
             if (!(fixture_fade > 0.0))
                 return vec3(0.0);
         }
+        float b1_tri = 0.0, b2_tri = 0.0;
         if (is_quad)
         {
             y = p0 + e1 * xi.x + e2 * xi.y;
@@ -3024,7 +3104,9 @@ vec3 pt_wf_lamp_fast_ex(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi,
         else
         {
             float s = sqrt(xi.x);
-            y = p0 + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+            b1_tri = s * (1.0 - xi.y);
+            b2_tri = s * xi.y;
+            y = p0 + e1 * b1_tri + e2 * b2_tri;
         }
         area_scale = max(area, 1.0e-12);
         density = 1.0 / area_scale;
@@ -3046,6 +3128,12 @@ vec3 pt_wf_lamp_fast_ex(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi,
             return vec3(0.0);
         y = wf_offset(y, normal);
         vec3 col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
+        if ((kind & LT2_BAKE_LAMP_ANIMATED) != 0u)
+        {
+            col = pt_wf_lamp_animated_radiance(kind_word, b1_tri, b2_tri, col);
+            if (!(wf_luminance(col) > 0.0))
+                return vec3(0.0);
+        }
         float d2_eff = max(d2, max(0.01, area * (1.0 / LT2_BAKE_PI)));
         bound = wf_luminance(col) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
         return col * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));
@@ -3138,6 +3226,7 @@ vec3 pt_wf_lamp_draw_ex(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool
             ? max(2.0 * max(area, 1.0e-6), 0.5 * extent2)
             : max(6.0 * max(area, 1.0e-6), 2.0 * extent2);
         float drawn = 1.0;
+        float b1_tri = 0.0, b2_tri = 0.0;
         if (is_quad)
         {
             if (d2_mid < arvo_thresh)
@@ -3149,7 +3238,9 @@ vec3 pt_wf_lamp_draw_ex(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool
             if (d2_mid < arvo_thresh)
                 drawn = wf_triangle_draw(p0, e1, e2, area, p, xi, quantize_unorm16);
             float s = sqrt(xi.x);
-            y = p0 + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+            b1_tri = s * (1.0 - xi.y);
+            b2_tri = s * xi.y;
+            y = p0 + e1 * b1_tri + e2 * b2_tri;
         }
         area_scale = max(area, 1.0e-12);
         density = drawn / area_scale;
@@ -3171,6 +3262,12 @@ vec3 pt_wf_lamp_draw_ex(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool
             return vec3(0.0);
         y = wf_offset(y, normal);
         vec3 col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
+        if ((kind & LT2_BAKE_LAMP_ANIMATED) != 0u)
+        {
+            col = pt_wf_lamp_animated_radiance(kind_word, b1_tri, b2_tri, col);
+            if (!(wf_luminance(col) > 0.0))
+                return vec3(0.0);
+        }
         float d2_eff = max(d2, max(0.01, area * (1.0 / LT2_BAKE_PI)));
         bound = wf_luminance(col) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
         return col * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));

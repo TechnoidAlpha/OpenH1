@@ -2699,6 +2699,10 @@ the ray-traced lighting a perfect specular surface whose reflection is the
 traced one, in the place of the mirror's second view, which the game then
 does not draw (render.c); its strength the reflection pass's constants) */
 #define XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR (1u << 21)
+/* (environment: self-illumination genuinely varies over time — pulsing/blinking
+primary/secondary, sweeping/flickering plasma band, or UV texture scroll — so
+DI area lamps evaluate L_e(u, v, t) live per sample) */
+#define XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_ANIMATED (1u << 22)
 #define XGPU_WORLD_RT_EVAL_MAP_BASE 0u
 #define XGPU_WORLD_RT_EVAL_MAP_PRIMARY_DETAIL 1u
 #define XGPU_WORLD_RT_EVAL_MAP_SECONDARY_DETAIL 2u

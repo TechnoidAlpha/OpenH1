@@ -588,11 +588,15 @@ struct ragdoll
 	/* impact thud audio throttle and previous pelvis velocity (wu/tick) */
 	short impact_sound_cooldown;
 	real_vector3d root_velocity;
-	/* last tick kicked by Halo's damage system (deduplicates AoE/melee) and
-	same-tick multi-pellet attenuation for render-only ray hits */
+	/* last tick kicked by Halo's damage system (deduplicates AoE/melee),
+	same-tick multi-pellet attenuation for render-only ray hits, and a sliding
+	blast impulse budget (m/s) so rapid stacked detonations (e.g. Needler
+	supercombine + stuck needles) never compound into unphysical launches */
 	unsigned long last_damage_hit_tick;
 	unsigned long last_ray_tick;
 	short ray_hits_this_tick;
+	unsigned long last_blast_tick;
+	real recent_blast_ms;
 };
 
 /* why a ragdoll takes over from the body (the log's words) */
@@ -3625,6 +3629,8 @@ static boolean ragdoll_start(
 	ragdoll->last_damage_hit_tick = 0;
 	ragdoll->last_ray_tick = 0;
 	ragdoll->ray_hits_this_tick = 0;
+	ragdoll->last_blast_tick = 0;
+	ragdoll->recent_blast_ms = 0.f;
 	ragdoll->drawn_frame = ragdoll_frames;
 	ragdoll_pose_make(ragdoll);
 	ragdoll_slot_by_object[absolute_index] = (unsigned char)(slot + 1);
@@ -4369,14 +4375,26 @@ static void ragdoll_follow(
 
 	if (ragdoll->jolt == NONE || ragdoll->jolt_generation != physics_jolt_generation() || !ragdoll_finite(body))
 		return;
-	/* (a blow: the body's velocity as the game changed it) */
+	/* (a blow: the body's velocity as the game changed it — capped to a physical
+	single-tick impulse ceiling so rapid multi-detonations never launch corpses) */
 	if (ragdoll->blow)
 	{
+		real change_len;
+
 		change.i = object->object.translational_velocity.i - ragdoll->game_velocity.i;
 		change.j = object->object.translational_velocity.j - ragdoll->game_velocity.j;
 		change.k = object->object.translational_velocity.k - ragdoll->game_velocity.k;
-		if (!ragdoll_finite((real_point3d const *)&change) || ragdoll_length(&change) > RAGDOLL_FOLLOW_JUMP)
+		change_len = ragdoll_length(&change);
+		if (!ragdoll_finite((real_point3d const *)&change) || change_len > RAGDOLL_FOLLOW_JUMP)
 			change = *global_zero_vector3d;
+		else if (change_len > RAGDOLL_MELEE_MAXIMUM)
+		{
+			real scale = RAGDOLL_MELEE_MAXIMUM / change_len;
+
+			change.i *= scale;
+			change.j *= scale;
+			change.k *= scale;
+		}
 	}
 	/* (the body's motion this tick, and the ragdoll's: its parts' by mass) */
 	ragdoll_between(&ragdoll->game_root, body, &moved);
@@ -4999,7 +5017,9 @@ static void ragdoll_ray_hit_internal(
 		headshot = best_body < rig->body_count && ragdoll_name_has(rig->bodies[best_body].node_name, "head");
 		if (headshot)
 			kick_ms *= 1.25f;
-		kick_ms = PIN(kick_ms, 2.8f, 11.5f);
+		/* (respect authored projectile impulse down to small needles/pellets;
+		don't inflate tiny projectiles up to a heavy shotgun kick) */
+		kick_ms = PIN(kick_ms, 0.75f, 11.5f);
 
 		dir = *delta;
 		if (ragdoll_normalize(&dir) < 1e-5f)
@@ -5104,8 +5124,10 @@ void ragdolls_note_area_blast(
 		{
 			continue;
 		}
-		/* (skip if Halo's own AoE damage already kicked this corpse on this tick) */
-		if (ragdoll->last_damage_hit_tick == ragdoll_ticks)
+		/* (skip if Halo's own AoE damage already kicked this corpse on this tick,
+		or if the detonation authored zero physical blast acceleration — e.g.
+		individual stuck Needler pops) */
+		if (ragdoll->last_damage_hit_tick == ragdoll_ticks || !(acceleration > 0.f))
 			continue;
 		ragdoll_between(origin, &ragdoll->center, &to_center);
 		dist = ragdoll_length(&to_center);
@@ -5121,10 +5143,32 @@ void ragdolls_note_area_blast(
 			scale = 1.f;
 		if (!(scale > 0.05f))
 			continue;
-		blast_ms = PIN(MAX(acceleration * RAGDOLL_JOLT_METRES, 5.5f) * scale, 2.5f, 13.5f);
+		blast_ms = MIN(acceleration * RAGDOLL_JOLT_METRES * scale, 12.0f);
+		if (blast_ms < 0.35f)
+			continue;
+		/* (sliding multi-detonation budget: decays over ~0.5 s so rapid stacked
+		detonations like Needler supercombines stay punchy without stacking past
+		a single physical blast ceiling) */
+		{
+			unsigned long elapsed = ragdoll_ticks >= ragdoll->last_blast_tick ?
+				(ragdoll_ticks - ragdoll->last_blast_tick) : 0UL;
+			real decayed = elapsed > 0UL ?
+				MAX(0.f, ragdoll->recent_blast_ms - (real)elapsed * (24.0f / TICKS_PER_SECOND)) :
+				ragdoll->recent_blast_ms;
+			real room = MAX(0.f, 12.5f - decayed);
+
+			if (room < 0.35f)
+				continue;
+			if (blast_ms > room)
+				blast_ms = room;
+			ragdoll->recent_blast_ms = decayed + blast_ms;
+			ragdoll->last_blast_tick = ragdoll_ticks;
+		}
+		ragdoll->last_damage_hit_tick = ragdoll_ticks;
 
 		ragdoll_make_room_for_wake(slot);
-		ragdoll->blow = TRUE;
+		/* (render-only blast already applies full translational velocity to Jolt;
+		do not set ragdoll->blow which would double-apply Halo's game velocity delta) */
 		if (ragdoll->state == _ragdoll_asleep)
 		{
 			ragdoll->state = _ragdoll_awake;

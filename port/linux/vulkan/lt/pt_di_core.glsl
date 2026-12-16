@@ -764,10 +764,18 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         return true;
     }
 
+    // Animated BSP emitters change L_e(u, v, t) every frame even on a stationary camera:
+    // never skip fresh candidate sampling or target re-evaluation when carrying one.
+    uint prev_payload_hint = wf_di_rg32_idx(prev_res);
+    bool prev_lamp_animated = has_prev &&
+        wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC &&
+        prev_payload_hint < count &&
+        (wf_lamp_word(LT2_BAKE_LAMPS_AT + prev_payload_hint * 16u + 3u) & LT2_BAKE_LAMP_ANIMATED) != 0u;
+
     // 8x8 tile-coherent 3-of-4 alternating fresh DI skip on converged verified static BSP
     // (prev_M >= 12), restricted to stationary camera so moving pixels always resample lamps
     // and re-evaluate W for their exact bump normal.
-    bool fresh_skip = cam_still_p2 && prev_ver_compat && !glossy_shifted &&
+    bool fresh_skip = cam_still_p2 && prev_ver_compat && !glossy_shifted && !prev_lamp_animated &&
         (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
         prev_M_hint >= 12u &&
         (prev_res.y & WF_DI_PACK_VERIFIED) != 0u &&
@@ -1046,13 +1054,13 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     bool verified_clear = init_verified_clear;
     if (has_prev)
     {
-        uint prev_M = min(wf_di_rg32_M(prev_res), 16u);
+        uint prev_M = min(wf_di_rg32_M(prev_res), prev_lamp_animated ? 4u : 16u);
         uint prev_cls = wf_di_rg32_cls(prev_res);
         uint prev_payload = wf_di_rg32_idx(prev_res);
         float prev_W = wf_di_rg32_W(prev_res);
         uint prev_u_pack = wf_di_rg32_u16(prev_res);
         vec3 dcam_di = pass.camera[0].xyz - pass.previous[0].xyz;
-        bool same_pose_di = !glossy_shifted && v.owner == 0u && dot(dcam_di, dcam_di) < 1.0e-6 &&
+        bool same_pose_di = !glossy_shifted && !prev_lamp_animated && v.owner == 0u && dot(dcam_di, dcam_di) < 1.0e-6 &&
             ((prev_same_px && all(equal(prev_surf, surf))) ||
              ((checker || quad_di) &&
               (quad_di ? all(equal(prev_h, half_px)) : (prev.y == pixel.y && abs(prev.x - pixel.x) <= 1)) &&

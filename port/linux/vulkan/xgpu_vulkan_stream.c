@@ -5155,16 +5155,39 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	}
 	if (material.drawing && material.illumination)
 	{
-		struct xgpu_stream_sampler point = stream.stages[0].stage.sampler;
+		struct xgpu_stream_sampler orm_s = stream.stages[0].stage.sampler;
 
-		if (material.illumination_point)
-			point.minify = point.magnify = point.mip = _filter_point;
 		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].image = material.illumination;
 		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].kind = XGPU_VULKAN_IMAGE_2D;
-		draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].sampler = material.synth_sampler ?
-			material.synth_sampler :
-			(material.illumination_point ?
-				sampler_get(&point, border_axes(&point)) : draw.textures[0].sampler);
+		if (material.synth_sampler)
+		{
+			/* Synthesized PBR ORM maps carry micro-roughness/AO/albedo-mod detail:
+			 * follow the upscaler's negative MIP LOD bias (gently clamped to [-0.65, 0.0]
+			 * with 8x aniso) while NORMAL_MAP stays pinned at lod_bias = 0.0 to prevent
+			 * grazing GGX moire and preserve Toksvig mipmap filtering. */
+			orm_s.minify = _filter_anisotropic;
+			orm_s.magnify = _filter_linear;
+			orm_s.mip = _filter_linear;
+			orm_s.anisotropy = 8;
+			orm_s.address[0] = XGPU_VULKAN_ADDRESS_WRAP;
+			orm_s.address[1] = XGPU_VULKAN_ADDRESS_WRAP;
+			orm_s.address[2] = XGPU_VULKAN_ADDRESS_WRAP;
+			orm_s.first_level = 0;
+			if (orm_s.lod_bias < -0.65f)
+				orm_s.lod_bias = -0.65f;
+			else if (orm_s.lod_bias > 0.0f)
+				orm_s.lod_bias = 0.0f;
+			draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].sampler = sampler_get(&orm_s, 0u);
+		}
+		else if (material.illumination_point)
+		{
+			orm_s.minify = orm_s.magnify = orm_s.mip = _filter_point;
+			draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].sampler = sampler_get(&orm_s, border_axes(&orm_s));
+		}
+		else
+		{
+			draw.textures[XGPU_SPIRV_BINDING_ORM_MAP].sampler = draw.textures[0].sampler;
+		}
 	}
 	draw.constants = previous_constants ? previous_range : stream.constants_range;
 	draw.uniforms = stream.uniforms_range;

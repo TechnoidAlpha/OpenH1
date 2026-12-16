@@ -136,12 +136,13 @@ vec3 blood_unpack_u10_rgb(uint p)
 // crevice: underlying surface bump-groove bias in [-0.12, +0.18] so liquid settles into
 //          Forerunner panel seams, grates, and rock cracks.
 float blood_eval_field(vec2 q, vec2 q_iso, vec2 grav_iso, float wall_factor, float age_sec,
-    bool is_smear, float seed_f, float crevice)
+    bool is_smear, float seed_f, float crevice, float radius_wu)
 {
     float r = length(q);
     if (r > 1.32)
         return -1.0;
 
+    float small_w = 1.0 - smoothstep(0.08, 0.22, radius_wu);
     vec2 off = vec2(sin(seed_f * 13.7), cos(seed_f * 9.3)) * 6.5;
 
     // Asymmetric multi-lobe organic silhouette (Halo CE's clean graphic ink-splatter feel)
@@ -172,12 +173,13 @@ float blood_eval_field(vec2 q, vec2 q_iso, vec2 grav_iso, float wall_factor, flo
     }
     else
     {
-        // Painterly organic splatter: offset secondary lobe breaks circular symmetry cleanly
-        vec2 lobe_off = vec2(cos(seed_f * 2.1), sin(seed_f * 2.1)) * 0.26;
-        float r1 = length(q + warp * 0.26) - (ang_lobe - 0.48) * 0.36 * ang_fade;
-        float r2 = length((q - lobe_off) * vec2(1.25, 0.95) + warp * 0.22) - (fine_n - 0.48) * 0.22;
+        // Painterly organic splatter: offset secondary lobe breaks circular symmetry cleanly;
+        // small impacts (radius < 0.16 wu) stay coherent glossy liquid puddles instead of crumbling
+        vec2 lobe_off = vec2(cos(seed_f * 2.1), sin(seed_f * 2.1)) * mix(0.26, 0.16, small_w);
+        float r1 = length(q + warp * mix(0.26, 0.18, small_w)) - (ang_lobe - 0.48) * mix(0.36, 0.24, small_w) * ang_fade;
+        float r2 = length((q - lobe_off) * vec2(1.25, 0.95) + warp * 0.20) - (fine_n - 0.48) * 0.18;
         float base_r = min(r1, r2 + 0.14);
-        field = (0.54 - base_r) + (fine_n - 0.5) * 0.15;
+        field = (mix(0.54, 0.64, small_w) - base_r) + (fine_n - 0.5) * mix(0.15, 0.08, small_w);
     }
 
     // Subtle surface crevice pooling (collects in Forerunner panel seams & rock cracks)
@@ -210,9 +212,11 @@ float blood_eval_field(vec2 q, vec2 q_iso, vec2 grav_iso, float wall_factor, flo
     }
 
     // Delicate organic satellite droplets & fine spray flecks in isotropic space (never stretched!)
-    if (r > 0.26 && r < 1.15)
+    // Suppressed on small-radius splatters (radius < 0.16 wu) so tiny impacts don't dissolve into pebbles.
+    float sat_scale = smoothstep(0.09, 0.24, radius_wu);
+    if (sat_scale > 0.05 && r > 0.26 && r < 1.15)
     {
-        float zone = smoothstep(1.15, 0.45, r);
+        float zone = smoothstep(1.15, 0.45, r) * sat_scale;
         // Coarse splash droplets (sparse, natural size variation — not uniform polka dots)
         vec2 cell_uv = q_iso * 5.6 + off * 0.3;
         vec2 ci = floor(cell_uv);
@@ -249,56 +253,64 @@ void blood_species_pbr(uint species, float age_sec,
 {
     float dry = clamp(age_sec * (1.0 / 160.0), 0.0, 1.0);
     emit_col = vec3(0.0);
-    f0_col = vec3(0.034);
-    base_rough = mix(0.052, 0.160, dry);
+    // Viscous biological fluid IOR ~1.52 -> F0 ~0.044 gives unmistakable liquid specular glints
+    // even under dim Forerunner interior lighting.
+    f0_col = vec3(0.044);
+    base_rough = mix(0.048, 0.150, dry);
 
     if (species == 1u)
     {
         // ELITE (Sangheili): iconic Halo 1 royal sapphire-violet (clearly readable on dark metal & snow)
-        edge_alb = vec3(0.115, 0.032, 0.285);
-        core_alb = vec3(0.042, 0.012, 0.145);
-        f0_col = vec3(0.038, 0.030, 0.050);
+        edge_alb = vec3(0.145, 0.042, 0.340);
+        core_alb = vec3(0.058, 0.018, 0.195);
+        f0_col = vec3(0.046, 0.038, 0.058);
     }
     else if (species == 2u)
     {
         // GRUNT (Unggoy): vivid sci-fi turquoise-cyan with clean bioluminescent glow
-        edge_alb = vec3(0.022, 0.210, 0.300);
-        core_alb = vec3(0.010, 0.110, 0.185);
-        emit_col = vec3(0.024, 0.240, 0.360) * mix(1.0, 0.40, dry);
-        f0_col = vec3(0.032, 0.042, 0.048);
+        edge_alb = vec3(0.026, 0.235, 0.330);
+        core_alb = vec3(0.012, 0.125, 0.205);
+        emit_col = vec3(0.026, 0.255, 0.380) * mix(1.0, 0.40, dry);
+        f0_col = vec3(0.038, 0.050, 0.056);
     }
     else if (species == 3u)
     {
-        // HUNTER (Mgalekgolo): rich amber-orange / olive combat residue
-        edge_alb = vec3(0.200, 0.095, 0.016);
-        core_alb = vec3(0.085, 0.038, 0.006);
-        emit_col = vec3(0.070, 0.026, 0.003) * mix(1.0, 0.30, dry);
+        // HUNTER (Mgalekgolo) & Flood combat form blood splats: luminous golden-amber alien fluid
+        // (clearly reads as glossy wet alien ichor on dark Forerunner floors, never dark dirt)
+        edge_alb = vec3(0.310, 0.165, 0.024);
+        core_alb = vec3(0.155, 0.072, 0.010);
+        emit_col = vec3(0.105, 0.044, 0.005) * mix(1.0, 0.35, dry);
+        f0_col = vec3(0.050, 0.044, 0.036);
     }
     else if (species == 4u)
     {
         // HUNTER_GLOW / glowingdrip: warm molten bioluminescent orange
-        edge_alb = vec3(0.280, 0.082, 0.008);
-        core_alb = vec3(0.145, 0.036, 0.003);
-        emit_col = vec3(0.420, 0.125, 0.012) * mix(1.0, 0.35, dry);
+        edge_alb = vec3(0.320, 0.105, 0.012);
+        core_alb = vec3(0.175, 0.048, 0.005);
+        emit_col = vec3(0.450, 0.145, 0.015) * mix(1.0, 0.35, dry);
+        f0_col = vec3(0.052, 0.044, 0.036);
     }
     else if (species == 5u)
     {
-        // FLOOD: organic viscous olive-ochre ichor (slightly thicker, higher roughness)
-        edge_alb = vec3(0.115, 0.128, 0.020);
-        core_alb = vec3(0.048, 0.056, 0.008);
-        base_rough = mix(0.082, 0.21, dry);
+        // FLOOD: viscous olive-chartreuse bio-ichor with glossy wet sheen
+        edge_alb = vec3(0.195, 0.225, 0.034);
+        core_alb = vec3(0.092, 0.112, 0.015);
+        emit_col = vec3(0.032, 0.040, 0.005) * mix(1.0, 0.35, dry);
+        base_rough = mix(0.062, 0.175, dry);
+        f0_col = vec3(0.046, 0.050, 0.038);
     }
     else if (species == 6u)
     {
         // JACKAL / ENGINEER: deep Covenant plum-magenta
-        edge_alb = vec3(0.185, 0.022, 0.115);
-        core_alb = vec3(0.072, 0.008, 0.045);
+        edge_alb = vec3(0.225, 0.030, 0.145);
+        core_alb = vec3(0.095, 0.012, 0.062);
+        f0_col = vec3(0.048, 0.038, 0.046);
     }
     else
     {
         // HUMAN (Marines / Cyborg): clean, restrained arterial crimson
-        edge_alb = vec3(0.240, 0.012, 0.010);
-        core_alb = vec3(0.082, 0.004, 0.004);
+        edge_alb = vec3(0.255, 0.014, 0.012);
+        core_alb = vec3(0.092, 0.005, 0.005);
     }
 }
 
@@ -331,15 +343,15 @@ void main()
         vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
 
         vec3 tdir = normalize(r00 + r10 + r01 + r11);
-        float min_dot = min(min(dot(tdir, r00), dot(tdir, r10)),
-                            min(dot(tdir, r01), dot(tdir, r11)));
+        float cos_t = max(min(min(dot(tdir, r00), dot(tdir, r10)),
+                              min(dot(tdir, r01), dot(tdir, r11))), 0.05);
         s_tile_dir = tdir;
-        s_tile_sin = sqrt(max(1.0 - min_dot * min_dot, 0.0)) + 0.015;
+        s_tile_sin = sqrt(max(1.0 - cos_t * cos_t, 0.0)) / cos_t + 0.015;
     }
     barrier();
 
     vec3 tile_dir = s_tile_dir;
-    float tile_sin = s_tile_sin;
+    float tile_tan = s_tile_sin;
 
     for (uint idx = tid; idx < total_count; idx += 64u)
     {
@@ -359,7 +371,7 @@ void main()
         if (!hit && proj + r_bound > 0.0)
         {
             float perp2 = max(dist2 - proj * proj, 0.0);
-            float max_r = max(proj, 0.0) * tile_sin + r_bound * 1.04;
+            float max_r = max(proj, 0.0) * tile_tan + r_bound * 1.15;
             hit = perp2 <= max_r * max_r;
         }
         if (hit)
@@ -508,7 +520,7 @@ void main()
         bool is_smear = (d.species_flags & 256u) != 0u;
         float seed_f = float(d.seed & 1023u) * 0.137 + 1.0;
 
-        float f0 = blood_eval_field(q, q_iso, grav_iso, wall_factor, d.age_sec, is_smear, seed_f, seam_groove);
+        float f0 = blood_eval_field(q, q_iso, grav_iso, wall_factor, d.age_sec, is_smear, seed_f, seam_groove, d.radius);
         float aa = clamp(px_world * inv_r * 1.35, 0.007, 0.060);
         float soak_band = mix(0.04, 0.14, porosity);
         if (f0 <= -(aa + soak_band))
@@ -537,15 +549,15 @@ void main()
 
         // Forward-difference meniscus normal in isotropic tangent space
         float eps = max(px_world * inv_r * 0.9, 0.011);
-        float fx = blood_eval_field(q + vec2(eps / aspect, 0.0), q_iso + vec2(eps, 0.0), grav_iso, wall_factor, d.age_sec, is_smear, seed_f, seam_groove);
-        float fy = blood_eval_field(q + vec2(0.0, eps), q_iso + vec2(0.0, eps), grav_iso, wall_factor, d.age_sec, is_smear, seed_f, seam_groove);
+        float fx = blood_eval_field(q + vec2(eps / aspect, 0.0), q_iso + vec2(eps, 0.0), grav_iso, wall_factor, d.age_sec, is_smear, seed_f, seam_groove, d.radius);
+        float fy = blood_eval_field(q + vec2(0.0, eps), q_iso + vec2(0.0, eps), grav_iso, wall_factor, d.age_sec, is_smear, seed_f, seam_groove, d.radius);
         float hx = fx > 0.0 ? pow(min(fx * 2.7, 1.0), 0.46) : 0.0;
         float hy = fy > 0.0 ? pow(min(fy * 2.7, 1.0), 0.46) : 0.0;
         vec2 grad = vec2(hx - h0, hy - h0) / eps;
         float grad_mag = length(grad);
         if (grad_mag > 1.25)
             grad *= (1.25 / grad_mag);
-        float meniscus_w = mix(0.26, 0.06, smoothstep(0.14, 0.82, h0)) * cov;
+        float meniscus_w = mix(0.22, 0.05, smoothstep(0.14, 0.82, h0)) * cov;
         vec3 n_delta = (-t_d * grad.x - b_d * grad.y) * meniscus_w;
 
         vec3 fluid_alb = mix(edge_alb, core_alb, smoothstep(0.14, 0.82, thick));

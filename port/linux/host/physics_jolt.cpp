@@ -1713,6 +1713,10 @@ void physics_jolt_rig_add_velocities(int ragdoll, float const *velocities, int c
 		count = body_count;
 	BodyInterface &bodies = the_world->system.GetBodyInterfaceNoLock();
 	bool any = false;
+	/* Physical velocity ceiling (~16 m/s) prevents stacked rapid multi-detonations
+	(e.g. Needler supercombine + stuck needles or chain grenades) from accelerating
+	ragdoll bodies to unphysical orbit velocities while preserving strong blast throws. */
+	const float kMaxAddSpeed = 16.0f;
 	if (uniform)
 	{
 		Vec3 add = vec(velocities);
@@ -1722,7 +1726,12 @@ void physics_jolt_rig_add_velocities(int ragdoll, float const *velocities, int c
 		for (int body = 0; body < count; body++)
 		{
 			BodyID id = r->GetBodyID(body);
-			Vec3 next = bodies.GetLinearVelocity(id) + add;
+			Vec3 cur = bodies.GetLinearVelocity(id);
+			Vec3 next = cur + add;
+			float limit = std::max(cur.Length(), kMaxAddSpeed);
+			float nlen = next.Length();
+			if (nlen > limit && nlen > 1e-5f)
+				next *= (limit / nlen);
 			bodies.SetLinearVelocity(id, next);
 			if (next.LengthSq() > 3.5f * 3.5f)
 				bodies.SetMotionQuality(id, EMotionQuality::LinearCast);
@@ -1737,7 +1746,12 @@ void physics_jolt_rig_add_velocities(int ragdoll, float const *velocities, int c
 				continue;
 			any = true;
 			BodyID id = r->GetBodyID(body);
-			Vec3 next = bodies.GetLinearVelocity(id) + vec(v);
+			Vec3 cur = bodies.GetLinearVelocity(id);
+			Vec3 next = cur + vec(v);
+			float limit = std::max(cur.Length(), kMaxAddSpeed);
+			float nlen = next.Length();
+			if (nlen > limit && nlen > 1e-5f)
+				next *= (limit / nlen);
 			bodies.SetLinearVelocity(id, next);
 			if (next.LengthSq() > 3.5f * 3.5f)
 				bodies.SetMotionQuality(id, EMotionQuality::LinearCast);

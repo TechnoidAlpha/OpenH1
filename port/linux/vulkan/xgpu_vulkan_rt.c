@@ -3640,9 +3640,9 @@ static int rt_store_self_lit(float (*out)[16], int most, int glows)
 			out[found][7] = area;
 			memcpy(out[found] + 8, e2, sizeof(e2));
 			memcpy(out[found] + 12, radiance, sizeof(radiance));
+			memcpy(out[found] + 3, &t, sizeof(t));
 			if (glows)
 			{
-				memcpy(out[found] + 3, &t, sizeof(t));
 				memcpy(out[found] + 11, &material, sizeof(material));
 				out[found][15] = power;
 			}
@@ -3650,6 +3650,170 @@ static int rt_store_self_lit(float (*out)[16], int most, int glows)
 		found++;
 	}
 	return found;
+}
+
+/* Return extra kind_word bits (LT2_BAKE_LAMP_ANIMATED | optional SWAPPED | ((t + 1) << 8))
+for a BSP emitter triangle whose shader_environment self-illumination genuinely animates
+over time; returns 0 for static emitters so they quad-merge and pay zero per-sample cost. */
+uint32_t xgpu_vulkan_rt_animated_emitter_kind(uint32_t t, const float e1[3], const float e2[3])
+{
+	const uint32_t *record, *eval;
+	uint32_t count, corners, materials, positions, material;
+	float p[3][3], orig_e1[3], orig_e2[3], d_same, d_swap;
+	int c, k, swapped;
+
+	if (!rt.hit_words || !rt.store_mesh || !rt.meshes[rt.store_mesh])
+		return 0u;
+	record = rt.hit_words + RT_HIT_MESH + rt.store_mesh * 4u;
+	count = rt.meshes[rt.store_mesh]->count;
+	if (t >= count || (t + 1u) >= 0x00FFFFFFu || !record[1])
+		return 0u;
+	corners = record[0];
+	materials = record[2];
+	positions = materials + (count + 1u) / 2u;
+	material = (rt.hit_words[materials + (t >> 1)] >> ((t & 1u) << 4)) & 0xFFFFu;
+	if (material >= XGPU_WORLD_RT_MATERIALS)
+		return 0u;
+	eval = rt.hit_words + RT_HIT_EVAL + material * 32u;
+	if ((eval[1] & XGPU_WORLD_RT_EVAL_CLASS_MASK) != XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT ||
+		!(eval[1] & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) ||
+		!(eval[1] & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_ANIMATED))
+		return 0u;
+	for (c = 0; c < 3; c++)
+	{
+		uint32_t v = rt.hit_words[corners + t * 3u + (uint32_t)c];
+
+		memcpy(p[c], rt.hit_words + positions + v * 3u, sizeof(p[c]));
+	}
+	for (k = 0; k < 3; k++)
+	{
+		orig_e1[k] = p[1][k] - p[0][k];
+		orig_e2[k] = p[2][k] - p[0][k];
+	}
+	d_same = e1[0] * orig_e1[0] + e1[1] * orig_e1[1] + e1[2] * orig_e1[2] +
+		e2[0] * orig_e2[0] + e2[1] * orig_e2[1] + e2[2] * orig_e2[2];
+	d_swap = e1[0] * orig_e2[0] + e1[1] * orig_e2[1] + e1[2] * orig_e2[2] +
+		e2[0] * orig_e1[0] + e2[1] * orig_e1[1] + e2[2] * orig_e1[2];
+	swapped = d_swap > d_same;
+	return 8u /* LT2_BAKE_LAMP_ANIMATED */ | (swapped ? 16u /* LT2_BAKE_LAMP_SWAPPED */ : 0u) | ((t + 1u) << 8);
+}
+
+/* Match a radiosity lt_emitter triangle (corners[9]) against the active BSP's animated
+shader_environment triangles. When matched, writes the BSP triangle's canonical (p0, e1, e2)
+oriented to match the emitter's emission normal and returns its animated kind_word bits. */
+struct rt_anim_tri_cache
+{
+	uint32_t t;
+	float mid[3];
+	float p0[3], e1[3], e2[3];
+};
+
+uint32_t xgpu_vulkan_rt_match_animated_emitter(const float corners_in[9], float out_c0[3], float out_e1[3],
+	float out_e2[3])
+{
+	static struct rt_anim_tri_cache *cache;
+	static uint32_t cache_cap, cache_count, cache_mesh, cache_tris;
+	const uint32_t *record;
+	uint32_t count, i;
+	float mid[3], in_e1[3], in_e2[3], in_n[3];
+	int k;
+
+	if (!rt.hit_words || !rt.store_mesh || !rt.meshes[rt.store_mesh])
+		return 0u;
+	record = rt.hit_words + RT_HIT_MESH + rt.store_mesh * 4u;
+	count = rt.meshes[rt.store_mesh]->count;
+	if (!record[1])
+		return 0u;
+	if (cache_mesh != rt.store_mesh || cache_tris != count)
+	{
+		uint32_t corners = record[0], materials = record[2], positions = materials + (count + 1u) / 2u, t;
+
+		cache_count = 0;
+		cache_mesh = rt.store_mesh;
+		cache_tris = count;
+		for (t = 0; t < count; t++)
+		{
+			uint32_t material = (rt.hit_words[materials + (t >> 1)] >> ((t & 1u) << 4)) & 0xFFFFu;
+			const uint32_t *eval;
+			float p[3][3];
+			int c;
+
+			if (material >= XGPU_WORLD_RT_MATERIALS || (t + 1u) >= 0x00FFFFFFu)
+				continue;
+			eval = rt.hit_words + RT_HIT_EVAL + material * 32u;
+			if ((eval[1] & XGPU_WORLD_RT_EVAL_CLASS_MASK) != XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT ||
+				!(eval[1] & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) ||
+				!(eval[1] & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_ANIMATED))
+				continue;
+			if (cache_count >= cache_cap)
+			{
+				uint32_t next_cap = cache_cap ? cache_cap * 2u : 256u;
+				struct rt_anim_tri_cache *grown = realloc(cache, sizeof(*cache) * next_cap);
+
+				if (!grown)
+					break;
+				cache = grown;
+				cache_cap = next_cap;
+			}
+			for (c = 0; c < 3; c++)
+			{
+				uint32_t v = rt.hit_words[corners + t * 3u + (uint32_t)c];
+
+				memcpy(p[c], rt.hit_words + positions + v * 3u, sizeof(p[c]));
+			}
+			cache[cache_count].t = t;
+			for (k = 0; k < 3; k++)
+			{
+				cache[cache_count].p0[k] = p[0][k];
+				cache[cache_count].e1[k] = p[1][k] - p[0][k];
+				cache[cache_count].e2[k] = p[2][k] - p[0][k];
+				cache[cache_count].mid[k] = (p[0][k] + p[1][k] + p[2][k]) * (1.0f / 3.0f);
+			}
+			cache_count++;
+		}
+	}
+	if (!cache_count)
+		return 0u;
+	for (k = 0; k < 3; k++)
+	{
+		mid[k] = (corners_in[k] + corners_in[3 + k] + corners_in[6 + k]) * (1.0f / 3.0f);
+		in_e1[k] = corners_in[3 + k] - corners_in[k];
+		in_e2[k] = corners_in[6 + k] - corners_in[k];
+	}
+	in_n[0] = in_e1[1] * in_e2[2] - in_e1[2] * in_e2[1];
+	in_n[1] = in_e1[2] * in_e2[0] - in_e1[0] * in_e2[2];
+	in_n[2] = in_e1[0] * in_e2[1] - in_e1[1] * in_e2[0];
+	for (i = 0; i < cache_count; i++)
+	{
+		float dx = cache[i].mid[0] - mid[0];
+		float dy = cache[i].mid[1] - mid[1];
+		float dz = cache[i].mid[2] - mid[2];
+
+		if (dx * dx + dy * dy + dz * dz < 1.0e-3f)
+		{
+			float cn[3];
+			int swapped;
+
+			cn[0] = cache[i].e1[1] * cache[i].e2[2] - cache[i].e1[2] * cache[i].e2[1];
+			cn[1] = cache[i].e1[2] * cache[i].e2[0] - cache[i].e1[0] * cache[i].e2[2];
+			cn[2] = cache[i].e1[0] * cache[i].e2[1] - cache[i].e1[1] * cache[i].e2[0];
+			swapped = (cn[0] * in_n[0] + cn[1] * in_n[1] + cn[2] * in_n[2]) < 0.0f;
+			memcpy(out_c0, cache[i].p0, sizeof(cache[i].p0));
+			if (swapped)
+			{
+				memcpy(out_e1, cache[i].e2, sizeof(cache[i].e2));
+				memcpy(out_e2, cache[i].e1, sizeof(cache[i].e1));
+			}
+			else
+			{
+				memcpy(out_e1, cache[i].e1, sizeof(cache[i].e1));
+				memcpy(out_e2, cache[i].e2, sizeof(cache[i].e2));
+			}
+			return 8u /* LT2_BAKE_LAMP_ANIMATED */ | (swapped ? 16u /* LT2_BAKE_LAMP_SWAPPED */ : 0u) |
+				((cache[i].t + 1u) << 8);
+		}
+	}
+	return 0u;
 }
 
 /* the lattice's texels on the triangles that meet any of the boxes (low,

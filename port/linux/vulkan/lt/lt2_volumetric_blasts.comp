@@ -387,9 +387,10 @@ void main()
             vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
 
             vec3 tile_dir = normalize(r00 + r10 + r01 + r11);
-            float min_dot = min(min(dot(tile_dir, r00), dot(tile_dir, r10)),
-                                min(dot(tile_dir, r01), dot(tile_dir, r11)));
-            float sin_tile = sqrt(max(1.0 - min_dot * min_dot, 0.0)) + 0.015;
+            float cos_tile = max(min(min(dot(tile_dir, r00), dot(tile_dir, r10)),
+                                     min(dot(tile_dir, r01), dot(tile_dir, r11))), 0.05);
+            float tan_tile = sqrt(max(1.0 - cos_tile * cos_tile, 0.0)) / cos_tile + 0.015;
+            float sec_tile = 1.0 / cos_tile;
 
             vec3 to_c = center - cam_pos;
             float dist2 = dot(to_c, to_c);
@@ -398,7 +399,7 @@ void main()
             if (!hit && proj + r_bound > 0.0)
             {
                 float perp2 = max(dist2 - proj * proj, 0.0);
-                float max_r = max(proj, 0.0) * sin_tile + r_bound * 1.04;
+                float max_r = max(proj, 0.0) * tan_tile + r_bound * sec_tile;
                 hit = perp2 <= max_r * max_r;
             }
             if (hit)

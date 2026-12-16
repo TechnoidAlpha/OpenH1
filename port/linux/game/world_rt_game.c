@@ -3480,10 +3480,39 @@ int world_rt_source_material_eval(long shader_index, short permutation, int as_m
 		&eval->maps[4], unused);
 	if (environment->self_illumination.map.index != NONE)
 	{
+		struct world_rt_eval_environment_self_illumination const *si = &environment->self_illumination;
+		int si_anim = 0;
+
 		record->class_bits |= 1u << 12;
-		if (TEST_FLAG(environment->self_illumination.flags, _world_rt_eval_self_illumination_unfiltered_bit))
+		if (TEST_FLAG(si->flags, _world_rt_eval_self_illumination_unfiltered_bit))
 			record->class_bits |= 1u << 13;
-		world_rt_eval_map(environment->self_illumination.map.index, _world_rt_eval_bitmap_2d,
+		if (si->primary_animation_function > 1 && si->primary_animation_period != 0.0f &&
+			(si->primary_on_color.red != si->primary_off_color.red ||
+			si->primary_on_color.green != si->primary_off_color.green ||
+			si->primary_on_color.blue != si->primary_off_color.blue))
+			si_anim = 1;
+		if (si->secondary_animation_function > 1 && si->secondary_animation_period != 0.0f &&
+			(si->secondary_on_color.red != si->secondary_off_color.red ||
+			si->secondary_on_color.green != si->secondary_off_color.green ||
+			si->secondary_on_color.blue != si->secondary_off_color.blue))
+			si_anim = 1;
+		if (si->plasma_animation_function > 1 && si->plasma_animation_period != 0.0f &&
+			(si->plasma_on_color.red > 0.0f || si->plasma_on_color.green > 0.0f ||
+			si->plasma_on_color.blue > 0.0f))
+			si_anim = 1;
+		if (!si_anim)
+		{
+			real u0 = 0.0f, v0 = 0.0f, u1 = 0.0f, v1 = 0.0f, u2 = 0.0f, v2 = 0.0f;
+
+			shader_environment_texture_animation_evaluate(shader, 0.0f, &u0, &v0);
+			shader_environment_texture_animation_evaluate(shader, 0.173f, &u1, &v1);
+			shader_environment_texture_animation_evaluate(shader, 0.419f, &u2, &v2);
+			if (u0 != u1 || v0 != v1 || u0 != u2 || v0 != v2)
+				si_anim = 1;
+		}
+		if (si_anim)
+			record->class_bits |= 1u << 22; /* XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_ANIMATED */
+		world_rt_eval_map(si->map.index, _world_rt_eval_bitmap_2d,
 			_world_rt_eval_usage_additive, permutation, &eval->maps[5], unused);
 	}
 	/* (the reflection pass, where it draws: its brightnesses and type; its
@@ -3641,15 +3670,23 @@ int world_rt_source_material_frame(long shader_index, double game_time, struct w
 	/* (the self-illumination's colours and plasma value, as the lightmap
 	pass makes them: _lightmap_draw, where it has a map) */
 	illumination = &((struct world_rt_eval_environment const *)shader)->self_illumination;
-	if (illumination->map.index != NONE && illumination->primary_animation_period != 0.0f &&
-		illumination->secondary_animation_period != 0.0f && illumination->plasma_animation_period != 0.0f)
+	if (illumination->map.index != NONE && (illumination->primary_animation_period != 0.0f ||
+		illumination->secondary_animation_period != 0.0f || illumination->plasma_animation_period != 0.0f))
 	{
-		primary_value = periodic_function_evaluate(illumination->primary_animation_function,
-			(time + illumination->primary_animation_phase) / illumination->primary_animation_period);
-		secondary_value = periodic_function_evaluate(illumination->secondary_animation_function,
-			(time + illumination->secondary_animation_phase) / illumination->secondary_animation_period);
-		plasma_value = periodic_function_evaluate(illumination->plasma_animation_function,
-			(time + illumination->plasma_animation_phase) / illumination->plasma_animation_period);
+		real primary_still, secondary_still, plasma_still;
+
+		primary_value = illumination->primary_animation_period != 0.0f ?
+			periodic_function_evaluate(illumination->primary_animation_function,
+				(time + illumination->primary_animation_phase) / illumination->primary_animation_period) :
+			(illumination->primary_animation_function == 0 ? 1.0f : 0.0f);
+		secondary_value = illumination->secondary_animation_period != 0.0f ?
+			periodic_function_evaluate(illumination->secondary_animation_function,
+				(time + illumination->secondary_animation_phase) / illumination->secondary_animation_period) :
+			(illumination->secondary_animation_function == 0 ? 1.0f : 0.0f);
+		plasma_value = illumination->plasma_animation_period != 0.0f ?
+			periodic_function_evaluate(illumination->plasma_animation_function,
+				(time + illumination->plasma_animation_phase) / illumination->plasma_animation_period) :
+			(illumination->plasma_animation_function == 0 ? 1.0f : 0.0f);
 		world_rt_illumination_colours(illumination, primary_value, secondary_value, &frame->primary,
 			&frame->secondary);
 		frame->plasma = (unsigned int)((long)__builtin_rint((double)plasma_value * 255.0)) << 24;
@@ -3657,11 +3694,19 @@ int world_rt_source_material_frame(long shader_index, double game_time, struct w
 		at every moment, for what the bake measures of a glow, lt/lt2_glow_measure.comp:
 		a glow measured at the moment its lightmap's pages came in gave a bake
 		of that moment's phase, a key that differed from load to load) */
-		world_rt_illumination_colours(illumination, world_rt_periodic_mean(illumination->primary_animation_function),
-			world_rt_periodic_mean(illumination->secondary_animation_function), &frame->pad[0], &frame->pad[1]);
+		primary_still = illumination->primary_animation_period != 0.0f ?
+			world_rt_periodic_mean(illumination->primary_animation_function) :
+			(illumination->primary_animation_function == 0 ? 1.0f : 0.0f);
+		secondary_still = illumination->secondary_animation_period != 0.0f ?
+			world_rt_periodic_mean(illumination->secondary_animation_function) :
+			(illumination->secondary_animation_function == 0 ? 1.0f : 0.0f);
+		plasma_still = illumination->plasma_animation_period != 0.0f ?
+			world_rt_periodic_mean(illumination->plasma_animation_function) :
+			(illumination->plasma_animation_function == 0 ? 1.0f : 0.0f);
+		world_rt_illumination_colours(illumination, primary_still, secondary_still, &frame->pad[0], &frame->pad[1]);
 		frame->pad[0] |= WORLD_RT_FRAME_STILL;
 		frame->pad[1] |= (unsigned int)((long)__builtin_rint(
-			(double)world_rt_periodic_mean(illumination->plasma_animation_function) * 255.0) & 0xff) << 24;
+			(double)plasma_still * 255.0) & 0xff) << 24;
 	}
 	return 1;
 }

@@ -169,6 +169,9 @@ uint32_t xgpu_vulkan_rt_store_metadata_only(uint64_t *made);
 int xgpu_vulkan_rt_store_dump(const char *path, const uint32_t *lamps, uint32_t lamp_count_words);
 int xgpu_vulkan_rt_store_info(uint32_t *mesh, uint32_t *triangles, uint64_t hash[2]);
 int xgpu_vulkan_rt_store_emitters(float (*out)[16], int most);
+uint32_t xgpu_vulkan_rt_animated_emitter_kind(uint32_t t, const float e1[3], const float e2[3]);
+uint32_t xgpu_vulkan_rt_match_animated_emitter(const float corners_in[9], float out_c0[3], float out_e1[3],
+	float out_e2[3]);
 int xgpu_vulkan_rt_store_glows(float (*out)[16], int most);
 int xgpu_vulkan_rt_store_still_glows(float (*out)[16], uint32_t (*jobs)[4], int most);
 int xgpu_vulkan_rt_store_glow_maps_found(uint32_t at, uint32_t count);
@@ -279,6 +282,8 @@ back onto what it is mounted on, and from how far off it, world units */
 #define LT2_BAKE_LAMP_STILL 3u
 #define LT2_BAKE_LAMP_BASE_MASK 3u
 #define LT2_BAKE_LAMP_QUAD 4u
+#define LT2_BAKE_LAMP_ANIMATED 8u
+#define LT2_BAKE_LAMP_SWAPPED 16u
 #define LT2_BAKE_QUAD_MAX_EDGE 12.0f
 #define LT2_BAKE_ROW_GROUPS 16384u
 #define LT2_BAKE_FROM_LIST 1u
@@ -887,6 +892,18 @@ static int lt2_bake_triangle(const float c0[3], const float e1[3], const float e
 	lt2_bake_put(at + 15u, power);
 	bake.lamp_count++;
 	return 1;
+}
+
+static void lt2_bake_tag_animated_triangle(const float g[16])
+{
+	uint32_t t = 0u, extra;
+
+	if (!bake.lamp_count)
+		return;
+	memcpy(&t, g + 3, sizeof(t));
+	extra = xgpu_vulkan_rt_animated_emitter_kind(t, g + 4, g + 8);
+	if (extra)
+		lamp_words[LT2_BAKE_LAMPS_AT + (bake.lamp_count - 1u) * 16u + 3u] |= extra;
 }
 
 /* a sun (its unit direction toward it, its disk's angular diameter, its
@@ -3341,7 +3358,7 @@ static void lt2_bake_lamps_merge_range(uint32_t first, uint32_t *count_io, float
 		float v[3][3];
 		int e, k;
 
-		if ((items[i].kind_word & LT2_BAKE_LAMP_QUAD) != 0u)
+		if ((items[i].kind_word & (LT2_BAKE_LAMP_QUAD | LT2_BAKE_LAMP_ANIMATED)) != 0u)
 			continue;
 		if (base_kind != LT2_BAKE_LAMP_TRIANGLE && base_kind != LT2_BAKE_LAMP_FIXTURE)
 			continue;
@@ -3381,7 +3398,8 @@ static void lt2_bake_lamps_merge_range(uint32_t first, uint32_t *count_io, float
 		float v[3][3];
 		int e, k;
 
-		if (!items[i].alive || touched[i] || (items[i].kind_word & LT2_BAKE_LAMP_QUAD) != 0u)
+		if (!items[i].alive || touched[i] ||
+			(items[i].kind_word & (LT2_BAKE_LAMP_QUAD | LT2_BAKE_LAMP_ANIMATED)) != 0u)
 			continue;
 		if (base_kind != LT2_BAKE_LAMP_TRIANGLE && base_kind != LT2_BAKE_LAMP_FIXTURE)
 			continue;
@@ -4557,12 +4575,24 @@ static void lt2_bake_lamps_make(void)
 		if (index < emitter_room && emitter_outshone[index])
 			continue;
 
+		float ac0[3], ae1[3], ae2[3];
+		uint32_t anim_extra;
+
 		for (k = 0; k < 3; k++)
 		{
 			e1[k] = emitter->corners[3 + k] - emitter->corners[k];
 			e2[k] = emitter->corners[6 + k] - emitter->corners[k];
 		}
-		(void)lt2_bake_triangle(emitter->corners, e1, e2, emitter->radiance);
+		anim_extra = xgpu_vulkan_rt_match_animated_emitter(emitter->corners, ac0, ae1, ae2);
+		if (anim_extra)
+		{
+			if (lt2_bake_triangle(ac0, ae1, ae2, emitter->radiance))
+				lamp_words[LT2_BAKE_LAMPS_AT + (bake.lamp_count - 1u) * 16u + 3u] |= anim_extra;
+		}
+		else
+		{
+			(void)lt2_bake_triangle(emitter->corners, e1, e2, emitter->radiance);
+		}
 	}
 	sec_count = bake.lamp_count;
 	orig_area += sec_count;
@@ -4575,8 +4605,9 @@ static void lt2_bake_lamps_make(void)
 	{
 		for (index = 0; index < bake.glow_senv; index++)
 			if (glow_list[index][15] > 0.0f && !glow_lit[index])
-				(void)lt2_bake_triangle(glow_list[index], glow_list[index] + 4, glow_list[index] + 8,
-					glow_list[index] + 12);
+				if (lt2_bake_triangle(glow_list[index], glow_list[index] + 4, glow_list[index] + 8,
+					glow_list[index] + 12))
+					lt2_bake_tag_animated_triangle(glow_list[index]);
 		lit_count = 0;
 	}
 	else if (bake.remaster && bake.glow_list_made == bake.made && bake.glow_senv > 0)
@@ -4614,12 +4645,14 @@ static void lt2_bake_lamps_make(void)
 				{
 					rad[0] = rad[1] = rad[2] = prov_lum;
 				}
-				(void)lt2_bake_triangle(g, g + 4, g + 8, rad);
+				if (lt2_bake_triangle(g, g + 4, g + 8, rad))
+					lt2_bake_tag_animated_triangle(g);
 				lt2_bake_glow_fixture(g, rad);
 			}
 			else if (g[15] > 0.0f && tag_lum > 0.0f)
 			{
-				(void)lt2_bake_triangle(g, g + 4, g + 8, g + 12);
+				if (lt2_bake_triangle(g, g + 4, g + 8, g + 12))
+					lt2_bake_tag_animated_triangle(g);
 			}
 		}
 		lit_count = 0;
@@ -4647,7 +4680,8 @@ static void lt2_bake_lamps_make(void)
 		}
 	}
 	for (index = 0; index < lit_count; index++)
-		(void)lt2_bake_triangle(self_lit[index], self_lit[index] + 4, self_lit[index] + 8, self_lit[index] + 12);
+		if (lt2_bake_triangle(self_lit[index], self_lit[index] + 4, self_lit[index] + 8, self_lit[index] + 12))
+			lt2_bake_tag_animated_triangle(self_lit[index]);
 	sec_count = bake.lamp_count - marks[0];
 	orig_area += sec_count;
 	lt2_bake_lamps_merge_range(marks[0], &sec_count, NULL);
@@ -4662,7 +4696,11 @@ static void lt2_bake_lamps_make(void)
 		if (glow_lit[index])
 		{
 			if (lt2_bake_triangle(glow_list[index], glow_list[index] + 4, glow_list[index] + 8, glow_light[index]))
+			{
 				lamp_replaced[bake.lamp_count - 1u - glows_from] = glow_replaced[index];
+				if (index < bake.glow_senv)
+					lt2_bake_tag_animated_triangle(glow_list[index]);
+			}
 			lt2_bake_glow_fixture(glow_list[index], glow_light[index]);
 		}
 	sec_count = bake.lamp_count - glows_from;
