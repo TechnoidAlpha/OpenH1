@@ -176,6 +176,7 @@ struct lt_falloff_cache
 	int valid;
 	float falloff[LT_INPUTS_FALLOFF], energy;
 };
+int lt_lights_build_most(struct lt_inputs const *in, struct lt_input_light const *lights);
 int lt_lights_build_cached(struct lt_inputs const *in, struct lt_input_light const *lights,
 	struct xgpu_stream_lt_light *records, int maximum, struct lt_falloff_cache *cache);
 int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const *lights,

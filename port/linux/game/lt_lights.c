@@ -3074,9 +3074,13 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 	in->has_falloff = halo_dynamic_lights_falloff(in->falloff, LT_INPUTS_FALLOFF);
 	lt_gather_default(in);
 	in->bytes = (unsigned int)(sizeof(*in) + in->light_count * sizeof(*in_lights) + in->lamp_count * sizeof(*in_lamps));
-	if (!lt_records_room(LT_LIGHTS_BUILD_MOST(in)))
-		return;
-	written = lt_lights_build_cached(in, in_lights, lt.lights, LT_LIGHTS_BUILD_MOST(in), &lt.falloff_cache);
+	{
+		int build_most = lt_lights_build_most(in, in_lights);
+
+		if (!lt_records_room(build_most))
+			return;
+		written = lt_lights_build_cached(in, in_lights, lt.lights, build_most, &lt.falloff_cache);
+	}
 	lt.frame++;
 	if (lt_inputs_sent())
 		xgpu_backend_lt_inputs(in, in->bytes, window, lt.frame);
