@@ -778,10 +778,10 @@ static int rr_camera(const struct xgpu_vulkan_fsr_frame *view, struct openh1_dls
 {
 	const float (*camera)[4] = dlss.rr.pt.camera;
 	float axes[3][3], offset[2], length[3];
-	float near = view->near_plane, far = view->far_plane;
+	float near_z = view->near_plane, far_z = view->far_plane;
 	int axis, k;
 
-	if (!(far > near && near > 0.0f))
+	if (!(far_z > near_z && near_z > 0.0f))
 		return 0;
 	/* The raster's middle ray includes the viewport offset and the current
 	   jitter. Remove its components along right and down to find forward. */
@@ -818,9 +818,9 @@ static int rr_camera(const struct xgpu_vulkan_fsr_frame *view, struct openh1_dls
 	frame->view_to_clip[5] = length[2] / length[1];
 	frame->view_to_clip[8] = -offset[0] - 2.0f * view->jitter[0] / frame->render[0];
 	frame->view_to_clip[9] = -offset[1] - 2.0f * view->jitter[1] / frame->render[1];
-	frame->view_to_clip[10] = -near / (far - near);
+	frame->view_to_clip[10] = -near_z / (far_z - near_z);
 	frame->view_to_clip[11] = 1.0f;
-	frame->view_to_clip[14] = near * far / (far - near);
+	frame->view_to_clip[14] = near_z * far_z / (far_z - near_z);
 	return 1;
 }
 
