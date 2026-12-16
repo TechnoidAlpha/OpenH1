@@ -1,0 +1,121 @@
+// LT2_VOLUMETRIC_BLASTS_UPSAMPLE.COMP
+//
+// Pass 2 of Half-Resolution Volumetric Explosions (dispatched at native resolution
+// over blasts_rect right after lt2_volumetric_blasts.comp in half-res mode):
+//   - Performs a crisp 2x2 depth-aware bilateral upsample of LT2_BLAST_HALF
+//     (RGBA16F: rgb = tone-shaped linear-HDR blast emission+smoke, a = transmittance T)
+//     using exact scene linear depth from LT2_IMAGE_FULL_INPUTS.
+//   - Strictly separates first-person weapon pixels (t_surf == 0.28) from world geometry
+//     so foreground rocket launchers / rifles never pick up explosion halo bleed.
+//   - Composites onto LT2_BLAST_TARGET (LT2_IMAGE_OWN_EFFECTS + 1) in linear HDR.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 corners; ivec4 inputs_rect; ivec4 dispatch_rect;
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_BLAST_TARGET (LT2_IMAGE_OWN_EFFECTS + 1)
+#define LT2_BLAST_HALF   (LT2_IMAGE_OWN_VOLUME + 4)
+
+float blast_depth_at(ivec2 in_px, out bool is_fp)
+{
+    uvec4 w = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
+    if (w.z == 0u)
+    {
+        is_fp = false;
+        return 1.0e6;
+    }
+    is_fp = lt2_first_person(w.w);
+    if (is_fp)
+        return 0.28;
+    float d = uintBitsToFloat(w.z);
+    return (isnan(d) || d < 0.0) ? 1.0e6 : d;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.dispatch_rect.xy;
+    if (pixel.x >= own.dispatch_rect.z || pixel.y >= own.dispatch_rect.w)
+        return;
+
+    vec2 vp_size = vec2(max(own.corners.zw - own.corners.xy, ivec2(1)));
+    vec2 uv = (vec2(pixel - own.corners.xy) + 0.5) / vp_size;
+
+    ivec2 half_size = ivec2(
+        max(int(lt2_buffers[LT2_BUFFER_FRAME].words[2]), 1),
+        max(int(lt2_buffers[LT2_BUFFER_FRAME].words[3]), 1));
+    ivec2 half_max = half_size - ivec2(1);
+
+    vec2 h_pos = uv * vec2(half_size) - vec2(0.5);
+    ivec2 h0 = ivec2(floor(h_pos));
+    vec2 f = clamp(h_pos - vec2(h0), vec2(0.0), vec2(1.0));
+
+    ivec2 in_min = own.inputs_rect.xy;
+    ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
+    vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
+    ivec2 in_hi = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
+    bool fp_hi;
+    float d_hi = blast_depth_at(in_hi, fp_hi);
+
+    vec4 sum_bilat = vec4(0.0);
+    float w_bilat = 0.0;
+    vec4 sum_bilin = vec4(0.0);
+
+    float denom = 0.08 * min(d_hi, 50.0) + 0.08;
+    float inv_denom = 1.0 / denom;
+
+    for (int dy = 0; dy <= 1; ++dy)
+    {
+        float wy = dy == 0 ? (1.0 - f.y) : f.y;
+        for (int dx = 0; dx <= 1; ++dx)
+        {
+            float wx = dx == 0 ? (1.0 - f.x) : f.x;
+            float wb = wx * wy;
+            ivec2 hc = clamp(h0 + ivec2(dx, dy), ivec2(0), half_max);
+            vec4 sample_v = texelFetch(lt2_float[LT2_BLAST_HALF], hc, 0);
+            if (any(isnan(sample_v)) || any(isinf(sample_v)))
+                sample_v = vec4(0.0, 0.0, 0.0, 1.0);
+            sum_bilin += sample_v * wb;
+
+            vec2 huv = (vec2(hc) + 0.5) / vec2(half_size);
+            ivec2 in_lo = clamp(ivec2(vec2(in_min) + huv * in_size), in_min, in_max);
+            bool fp_lo;
+            float d_lo = blast_depth_at(in_lo, fp_lo);
+
+            float wd;
+            if (fp_hi != fp_lo)
+                wd = 0.0;
+            else if (d_hi > 1.0e5 && d_lo > 1.0e5)
+                wd = 1.0;
+            else
+            {
+                float rel = (d_hi - d_lo) * inv_denom;
+                wd = exp(-min(rel * rel, 32.0));
+            }
+            float w = wb * wd;
+            sum_bilat += sample_v * w;
+            w_bilat += w;
+        }
+    }
+
+    vec4 up = w_bilat > 1.0e-4 ? (sum_bilat / w_bilat) : (fp_hi ? vec4(0.0, 0.0, 0.0, 1.0) : sum_bilin);
+    vec3 blast_hdr = max(up.rgb, vec3(0.0));
+    float T = clamp(up.a, 0.0, 1.0);
+
+    if (T > 0.9999 && !any(greaterThan(blast_hdr, vec3(1.0e-5))))
+        return;
+
+    bool linear_target = (lt2_buffers[LT2_BUFFER_FRAME].words[1] & 1u) != 0u;
+    vec4 orig = texelFetch(lt2_float[LT2_BLAST_TARGET], pixel, 0);
+    vec3 bg_lin = linear_target ? max(orig.rgb, vec3(0.0)) : pow(max(orig.rgb, vec3(0.0)), vec3(2.2));
+    if (any(isnan(bg_lin)) || any(isinf(bg_lin)))
+        bg_lin = vec3(0.0);
+
+    vec3 out_lin = max(bg_lin * T + blast_hdr, vec3(0.0));
+    if (any(isnan(out_lin)) || any(isinf(out_lin)))
+        out_lin = bg_lin;
+
+    vec3 out_enc = linear_target ? out_lin : pow(out_lin, vec3(1.0 / 2.2));
+    imageStore(lt2_float_out[LT2_BLAST_TARGET], pixel, vec4(min(out_enc, vec3(65504.0)), orig.a));
+}

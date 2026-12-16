@@ -433,7 +433,8 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0;
 	int weather_half_ready = 0;
 	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
-	int blasts_on = 0, blasts_ready = 0, blasts_ok = 0;
+	int blasts_on = 0, blasts_ready = 0, blasts_half_ready = 0, blasts_ok = 0;
+	int32_t blasts_half_rect[4] = { 0, 0, 0, 0 };
 	int sun_ok = 0, bloom_ok = 0, weather_ok = 0, ok = 0, k;
 	int linear_target = 0, src_is_rr = 0, tone_map_on = 0;
 	struct xgpu_vulkan_image *linear_source = NULL, *linear_albedo = NULL;
@@ -491,22 +492,35 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	vp_w = (uint32_t)(rect[2] - rect[0]);
 	vp_h = (uint32_t)(rect[3] - rect[1]);
 
-	/* Half-res Pillar 2 volumetric precipitation (default ON above 720p; HALO_LT2_WEATHER_HALF_RES=0 disables). */
-	if (weather_on)
+	/* Half-res Pillar 2 volumetric precipitation (default ON above 720p; HALO_LT2_WEATHER_HALF_RES=0 disables),
+	 * also shared sequentially with half-res volumetric blasts (zero extra VRAM). */
+	if (weather_on || blasts_on)
 	{
-		if (xgpu_vulkan_lt2_settings_fresh(&visibility.weather_half_seen))
+		if (weather_on && xgpu_vulkan_lt2_settings_fresh(&visibility.weather_half_seen))
 		{
 			const char *env = getenv("HALO_LT2_WEATHER_HALF_RES");
 			visibility.weather_half_enabled = (!env || env[0] != '0') ? 1 : -1;
 		}
-		if (visibility.weather_half_enabled > 0 && (uint64_t)vp_w * vp_h > 1280u * 720u && vp_w >= 2u && vp_h >= 2u)
+		if ((uint64_t)vp_w * vp_h > 1280u * 720u && vp_w >= 2u && vp_h >= 2u)
 		{
-			weather_half_w = (vp_w + 1u) / 2u;
-			weather_half_h = (vp_h + 1u) / 2u;
-			visibility.weather_half = xgpu_vulkan_lt2_image(visibility.weather_half,
-				XGPU_VULKAN_FORMAT_RGBA16F, weather_half_w, weather_half_h);
-			if (visibility.weather_half)
-				weather_half_ready = 1;
+			const char *blast_half_env = getenv("HALO_LT2_BLASTS_HALF_RES");
+			int want_weather_half = weather_on && visibility.weather_half_enabled > 0;
+			int want_blasts_half = blasts_on && (!blast_half_env || blast_half_env[0] != '0');
+
+			if (want_weather_half || want_blasts_half)
+			{
+				weather_half_w = (vp_w + 1u) / 2u;
+				weather_half_h = (vp_h + 1u) / 2u;
+				visibility.weather_half = xgpu_vulkan_lt2_image(visibility.weather_half,
+					XGPU_VULKAN_FORMAT_RGBA16F, weather_half_w, weather_half_h);
+				if (visibility.weather_half)
+				{
+					if (want_weather_half)
+						weather_half_ready = 1;
+					if (want_blasts_half)
+						blasts_half_ready = 1;
+				}
+			}
 		}
 	}
 
@@ -588,9 +602,24 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			if (count > XGPU_WORLD_RT_BLASTS)
 				count = XGPU_WORLD_RT_BLASTS;
 			header[0] = count;
-			header[1] = linear_target ? 1u : 0u;
-			header[2] = 0u;
-			header[3] = 0u;
+			header[1] = (linear_target ? 1u : 0u) | (blasts_half_ready ? 2u : 0u);
+			header[2] = blasts_half_ready ? weather_half_w : 0u;
+			header[3] = blasts_half_ready ? weather_half_h : 0u;
+			if (blasts_half_ready)
+			{
+				blasts_half_rect[0] = (blasts_rect[0] - rect[0]) / 2;
+				if (blasts_half_rect[0] > 0)
+					blasts_half_rect[0]--;
+				blasts_half_rect[1] = (blasts_rect[1] - rect[1]) / 2;
+				if (blasts_half_rect[1] > 0)
+					blasts_half_rect[1]--;
+				blasts_half_rect[2] = (blasts_rect[2] - rect[0] + 1) / 2 + 1;
+				if (blasts_half_rect[2] > (int32_t)weather_half_w)
+					blasts_half_rect[2] = (int32_t)weather_half_w;
+				blasts_half_rect[3] = (blasts_rect[3] - rect[1] + 1) / 2 + 1;
+				if (blasts_half_rect[3] > (int32_t)weather_half_h)
+					blasts_half_rect[3] = (int32_t)weather_half_h;
+			}
 			memcpy(packed, header, sizeof(header));
 			memcpy(packed + 16u, visibility.blasts, count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
 			bytes = 16u + count * (uint32_t)sizeof(struct xgpu_world_rt_blast);
@@ -614,7 +643,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 7, linear_source);
 	if (linear_target && linear_albedo)
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_PT_RR_DIFFUSE, linear_albedo);
-	if (weather_half_ready)
+	if (weather_half_ready || blasts_half_ready)
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, visibility.weather_half);
 	if (blasts_ready)
 		xgpu_vulkan_lt2_set_buffer(&visibility.kept, LT2_BUFFER_FRAME, visibility.blasts_buffer);
@@ -698,16 +727,42 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			int32_t dispatch_rect[4];
 		} blasts_own;
 		uint32_t blasts_groups[3];
-		int blasts_written = LT2_IMAGE_OWN_EFFECTS + 1;
 
 		memcpy(blasts_own.corners, rect, sizeof(rect));
 		memcpy(blasts_own.inputs_rect, visibility.kept.full_rectangle, sizeof(blasts_own.inputs_rect));
-		memcpy(blasts_own.dispatch_rect, blasts_rect, sizeof(blasts_rect));
-		blasts_groups[0] = (uint32_t)(blasts_rect[2] - blasts_rect[0] + 7) / 8u;
-		blasts_groups[1] = (uint32_t)(blasts_rect[3] - blasts_rect[1] + 7) / 8u;
-		blasts_groups[2] = 1u;
-		blasts_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_volumetric_blasts.comp", blasts_groups,
-			&blasts_own, sizeof(blasts_own), &blasts_written, 1);
+		if (blasts_half_ready && blasts_half_rect[2] > blasts_half_rect[0] && blasts_half_rect[3] > blasts_half_rect[1])
+		{
+			int half_written = LT2_WEATHER_HALF_SLOT;
+			int target_written = LT2_IMAGE_OWN_EFFECTS + 1;
+			int half_ok;
+
+			memcpy(blasts_own.dispatch_rect, blasts_half_rect, sizeof(blasts_half_rect));
+			blasts_groups[0] = (uint32_t)(blasts_half_rect[2] - blasts_half_rect[0] + 7) / 8u;
+			blasts_groups[1] = (uint32_t)(blasts_half_rect[3] - blasts_half_rect[1] + 7) / 8u;
+			blasts_groups[2] = 1u;
+			half_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_volumetric_blasts.comp", blasts_groups,
+				&blasts_own, sizeof(blasts_own), &half_written, 1);
+			if (half_ok)
+			{
+				memcpy(blasts_own.dispatch_rect, blasts_rect, sizeof(blasts_rect));
+				blasts_groups[0] = (uint32_t)(blasts_rect[2] - blasts_rect[0] + 7) / 8u;
+				blasts_groups[1] = (uint32_t)(blasts_rect[3] - blasts_rect[1] + 7) / 8u;
+				blasts_groups[2] = 1u;
+				blasts_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_volumetric_blasts_upsample.comp",
+					blasts_groups, &blasts_own, sizeof(blasts_own), &target_written, 1);
+			}
+		}
+		else
+		{
+			int blasts_written = LT2_IMAGE_OWN_EFFECTS + 1;
+
+			memcpy(blasts_own.dispatch_rect, blasts_rect, sizeof(blasts_rect));
+			blasts_groups[0] = (uint32_t)(blasts_rect[2] - blasts_rect[0] + 7) / 8u;
+			blasts_groups[1] = (uint32_t)(blasts_rect[3] - blasts_rect[1] + 7) / 8u;
+			blasts_groups[2] = 1u;
+			blasts_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_volumetric_blasts.comp", blasts_groups,
+				&blasts_own, sizeof(blasts_own), &blasts_written, 1);
+		}
 		if (blasts_ok)
 			ok = 1;
 	}
