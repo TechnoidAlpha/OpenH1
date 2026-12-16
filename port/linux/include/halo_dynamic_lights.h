@@ -106,6 +106,7 @@ int halo_dynamic_lights_falloff(float *out, int count);
 world: count texels of four words, count at most
 HALO_DYNAMIC_LIGHTS_WORLD_TEXELS), when it changes; copied */
 void halo_dynamic_lights_world(const unsigned int (*texels)[4], int count);
+void halo_dynamic_lights_world_projection(void);
 void halo_dynamic_lights_environment(int drawing);
 void halo_dynamic_lights_halos_draw(void);
 

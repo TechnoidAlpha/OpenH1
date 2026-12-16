@@ -6872,21 +6872,28 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	inputs.lights_count = count;
 }
 
+/* latch the 3D window's world projection & viewport for dynamic-light halos
+and ray-traced/contact shadows (called at _rasterizer_window_begin /
+rasterizer_view_end so halos never read a stale projection when LT2/PT skips
+the classic BSP lightmap pass, and idempotently in halo_dynamic_lights_environment) */
+void halo_dynamic_lights_world_projection(void)
+{
+	struct xgpu_dynamic_lights_halos *halos = &dynamic_lights.halos;
+
+	memcpy(halos->projection[0], device.constants[0], 4 * sizeof(halos->projection[0]));
+	memcpy(halos->projection[4], device.constants[XGPU_VERTEX_CONSTANT_BIAS - 38], sizeof(halos->projection[0]));
+	memcpy(halos->projection[5], device.constants[XGPU_VERTEX_CONSTANT_BIAS - 37], sizeof(halos->projection[0]));
+	memcpy(halos->viewport_scale, device.viewport_scale, sizeof(halos->viewport_scale));
+	memcpy(halos->viewport_offset, device.viewport_offset, sizeof(halos->viewport_offset));
+}
+
 /* the game draws the structure's lightmap pass (rasterizer_xbox_environment.c);
 as it begins, the world's projection is the 3D view's (the glows' then) */
 void halo_dynamic_lights_environment(int drawing)
 {
-	struct xgpu_dynamic_lights_halos *halos = &dynamic_lights.halos;
-
 	inputs.lights_environment = drawing != 0;
 	if (drawing)
-	{
-		memcpy(halos->projection[0], device.constants[0], 4 * sizeof(halos->projection[0]));
-		memcpy(halos->projection[4], device.constants[XGPU_VERTEX_CONSTANT_BIAS - 38], sizeof(halos->projection[0]));
-		memcpy(halos->projection[5], device.constants[XGPU_VERTEX_CONSTANT_BIAS - 37], sizeof(halos->projection[0]));
-		memcpy(halos->viewport_scale, device.viewport_scale, sizeof(halos->viewport_scale));
-		memcpy(halos->viewport_offset, device.viewport_offset, sizeof(halos->viewport_offset));
-	}
+		halo_dynamic_lights_world_projection();
 }
 
 /* (the register the game gives a model's own lights in is the one the
