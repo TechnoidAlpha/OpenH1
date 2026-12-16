@@ -424,7 +424,8 @@ float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
     ivec2 full_sz = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
     if (full_sz.x <= 1 || full_sz.y <= 1)
         return 1.0;
-    ivec2 g_px = clamp(pixel, ivec2(0), full_sz - 1);
+    vec2 vp_scale = vec2(full_sz) / max(vec2(viewport.zw - viewport.xy), vec2(1.0));
+    ivec2 g_px = clamp(ivec2((vec2(pixel) + 0.5 - vec2(viewport.xy)) * vp_scale), ivec2(0), full_sz - 1);
     uvec4 cw = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px);
     return rwf_glass_border_fade_from_zw(cw.zw, glass_dist, 1.0 / max(glass_dist, 1.0e-3));
 }
@@ -554,6 +555,8 @@ void rwf_glass_composite_quad_ex(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec
         has_border_fade = (full_sz.x > 1 && full_sz.y > 1);
     }
     ivec2 full_hi = full_sz - 1;
+    vec2 vp_min = vec2(viewport.xy);
+    vec2 vp_scale = has_border_fade ? (vec2(full_sz) / max(vec2(viewport.zw - viewport.xy), vec2(1.0))) : vec2(1.0);
     float inv_glass_dist = 1.0 / max(glass_dist, 1.0e-3);
 
     // Phase 1: Issue all 2x2 screen & depth reads BEFORE any imageStore to eliminate
@@ -567,7 +570,10 @@ void rwf_glass_composite_quad_ex(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec
         ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
         scr[qi] = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
         if (has_border_fade)
-            cw_zw[qi] = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, clamp(pixel, ivec2(0), full_hi)).zw;
+        {
+            ivec2 g_px = clamp(ivec2((vec2(pixel) + 0.5 - vp_min) * vp_scale), ivec2(0), full_hi);
+            cw_zw[qi] = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px).zw;
+        }
     }
 
     // Phase 2: Shade and write all active pixels in the 2x2 quad.

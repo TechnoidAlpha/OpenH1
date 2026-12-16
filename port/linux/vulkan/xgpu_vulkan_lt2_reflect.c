@@ -668,9 +668,19 @@ static int lt2_glass_temporal_on(void)
 	{
 		const char *v = getenv("HALO_GLASS_TEMPORAL");
 
-		/* Temporal-stabilized 2x1 checkerboard glass wins on both discrete (-0.51 ms
-		 * on RTX 4090 4K Native c40 glass floor) and integrated (-0.30 ms on 8060S). */
-		on = !v || !*v || atoi(v) != 0;
+		if (v && *v)
+			on = atoi(v) != 0;
+		else
+		{
+			/* Pillar 3 quality-first glass architecture: on discrete RT GPUs
+			 * (caps.pt_recommended), run full 1x1 native wavefront glass with zero
+			 * 1/8-res temporal checkerboarding; keep temporal 2x1 auto-ON on
+			 * integrated GPUs (e.g. Radeon 8060S). */
+			struct xgpu_vulkan_capabilities caps;
+
+			xgpu_vulkan_capabilities(&caps);
+			on = !caps.pt_recommended;
+		}
 	}
 	return on;
 }
@@ -929,12 +939,17 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	if (use_wf_glass || use_wf_water)
 	{
 		struct xgpu_vulkan_capabilities r_caps;
+		int glass_full_1x1 = 0;
 
 		xgpu_vulkan_capabilities(&r_caps);
+		if (use_wf_glass && !use_temporal_glass && r_caps.pt_recommended &&
+			total_rect_pixels <= (uint64_t)wf_max_rays)
+			glass_full_1x1 = 1;
 		own[5] = clear_layer | 2 | (!r_caps.pt_recommended ? 4 : 0) |
 			(use_temporal_glass ? (8 | ((int32_t)glass_parity << 4) | (glass_hist_valid ? 32 : 0)) : 0) |
 			(use_wf_glass && !reflect.kept_glass_direct_lights ? 256 : 0) |
-			(use_wf_glass && use_temporal_glass && lt2_glass_frost_ggx_on() ? 512 : 0);
+			(use_wf_glass && use_temporal_glass && lt2_glass_frost_ggx_on() ? 512 : 0) |
+			(glass_full_1x1 ? 1024 : 0);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, wf_counts);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 1, wf_rays);
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 2, wf_hits);
@@ -1029,7 +1044,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		for (r = 0; r < rectangle_count && ok; r++)
 		{
 			const int32_t *rect = rectangles[r];
-			uint32_t tblock = use_wf_glass ? 2u : block;
+			uint32_t tblock = use_wf_glass ? ((own[5] & 1024) ? 1u : 2u) : block;
 
 			if (rect[2] <= rect[0] || rect[3] <= rect[1])
 				continue;
@@ -1146,7 +1161,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		for (r = 0; r < rectangle_count && ok; r++)
 		{
 			const int32_t *rect = rectangles[r];
-			uint32_t tblock = use_wf_glass ? 2u : block;
+			uint32_t tblock = use_wf_glass ? ((own[5] & 1024) ? 1u : 2u) : block;
 
 			if (rect[2] <= rect[0] || rect[3] <= rect[1])
 				continue;

@@ -108,7 +108,7 @@ bool glass_reproject_history(GlassReprojParams rp, vec3 p, vec3 v, float t_est, 
         vec4 h = texelFetch(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], tq, 0);
         if (!(h.a > 0.0) || any(isnan(h)) || any(isinf(h)))
             return false;
-        if (check_t && abs(h.a - t_est) > max(0.25 * max(t_est, h.a), 0.35))
+        if (check_t && abs(h.a - t_est) > max(0.45 * max(t_est, h.a), 0.65))
             return false;
         hist_rad = max(h.rgb, vec3(0.0));
         hist_t = h.a;
@@ -138,7 +138,7 @@ bool glass_reproject_history(GlassReprojParams rp, vec3 p, vec3 v, float t_est, 
         if (check_t)
         {
             float t_diff = abs(h.a - t_est);
-            if (t_diff > max(0.25 * max(t_est, h.a), 0.35))
+            if (t_diff > max(0.45 * max(t_est, h.a), 0.65))
                 continue;
         }
         float w = w_bilin[i];
@@ -290,8 +290,9 @@ void main()
     vec3 to_p = p - pass.camera[0].xyz;
     float glass_dist = length(to_p);
     vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
-    float plane_tol = 0.12 * glass_dist + 0.06;
-    float plane_tol2 = plane_tol * plane_tol;
+    float plane_n_tol = 0.045 * glass_dist + 0.025;
+    float max_3d = 0.50 * glass_dist + 0.25;
+    float max_3d2 = max_3d * max_3d;
 
     // Stabilize grazing bumped normals for Fresnel consistently with glass_trace.comp.
     vec3 m_f = l - v;
@@ -310,7 +311,7 @@ void main()
             if (npd.w == GLASS_LDS_INACTIVE)
                 continue;
             vec3 dp = uintBitsToFloat(npd.xyz) - p;
-            if (dot(dp, dp) > plane_tol2)
+            if (abs(dot(dp, n_f)) > plane_n_tol || dot(dp, dp) > max_3d2)
                 continue;
             nl_sum += lt2_unfold(unpackSnorm2x16(npd.w));
             nl_cnt += 1.0;
@@ -355,7 +356,7 @@ void main()
                 if (npd.w == GLASS_LDS_INACTIVE)
                     continue;
                 vec3 dp = uintBitsToFloat(npd.xyz) - p;
-                if (dot(dp, dp) > 2.25 * plane_tol2)
+                if (abs(dot(dp, n_f)) > 1.5 * plane_n_tol || dot(dp, dp) > 2.25 * max_3d2)
                     continue;
                 if (dot(lt2_unfold(unpackSnorm2x16(npd.w)), l) < 0.70)
                     continue;
@@ -401,7 +402,7 @@ void main()
         float w_sum = 0.0;
         vec3 min_c = vec3(1.0e9);
         vec3 max_c = vec3(0.0);
-        float neg_inv_plane_tol2 = -1.0 / max(plane_tol2, 1.0e-6);
+        float neg_inv_plane_n2 = -1.0 / max(plane_n_tol * plane_n_tol, 1.0e-6);
 
         for (int ci = 0; ci < 4; ++ci)
         {
@@ -417,14 +418,14 @@ void main()
                 if (npd.w == GLASS_LDS_INACTIVE)
                     continue;
                 vec3 dp = uintBitsToFloat(npd.xyz) - p;
-                float d2 = dot(dp, dp);
-                if (d2 > 4.0 * plane_tol2)
+                float dn = abs(dot(dp, n_f));
+                if (dn > 2.0 * plane_n_tol || dot(dp, dp) > 2.0 * max_3d2)
                     continue;
                 uvec2 sc = s_curr[nc.y][nc.x];
                 nc_val = vec4(unpackHalf2x16(sc.x), unpackHalf2x16(sc.y));
                 if (!(nc_val.a > 0.0))
                     continue;
-                float w_pos = exp(d2 * neg_inv_plane_tol2);
+                float w_pos = exp((dn * dn) * neg_inv_plane_n2);
                 float w_dir = smoothstep(0.50, 0.96, clamp(dot(lt2_unfold(unpackSnorm2x16(npd.w)), l), 0.0, 1.0));
                 w = max(w_pos * w_dir, 1.0e-3);
             }

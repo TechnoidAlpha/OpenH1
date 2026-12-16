@@ -59,7 +59,8 @@ float glass_border_fade(ivec2 pixel, float glass_dist)
     ivec2 full_sz = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
     if (full_sz.x <= 1 || full_sz.y <= 1)
         return 1.0;
-    ivec2 g_px = clamp(pixel, ivec2(0), full_sz - 1);
+    vec2 vp_scale = vec2(full_sz) / max(vec2(own.viewport.zw - own.viewport.xy), vec2(1.0));
+    ivec2 g_px = clamp(ivec2((vec2(pixel) + 0.5 - vec2(own.viewport.xy)) * vp_scale), ivec2(0), full_sz - 1);
     uvec4 cw = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px);
     if (cw.z == 0u || lt2_first_person(cw.w))
         return 1.0;

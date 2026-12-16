@@ -27,38 +27,49 @@ shared uint s_warp_any[4];
 
 void main()
 {
-    // Wave 25 Pillar A + Wave Next-A Track 2: 2x2 half-resolution glass trace with exact 4-bit
-    // per-pixel silhouette mask, workgroup-local etched-bump stabilization, and optional 2x1
-    // half-width temporal checkerboard tracing (own.block.y bit 3) feeding lt2_reflect_glass_resolve.comp.
-    bool temporal_glass = (own.block.y & 8) != 0;
+    // Pillar 3: supports native 1x1 wavefront glass (own.block.y bit 10, discrete RT GPUs),
+    // clean 2x2 half-res wavefront glass, and optional 2x1 temporal checkerboard (bit 3, iGPU).
+    bool full_1x1 = (own.block.y & 1024) != 0;
+    bool temporal_glass = !full_1x1 && ((own.block.y & 8) != 0);
     uint frame_parity = uint((own.block.y >> 4) & 1);
     bool allow_direct_lights = ((own.block.y & 256) == 0) && (pass.lane[LT2_LANE_LIGHTS].y != 0u);
     ivec2 quad_min = own.rectangle.xy >> 1;
     ivec2 quad_max = (own.rectangle.zw + 1) >> 1;
     ivec2 quad_coord;
-    if (temporal_glass)
+    ivec2 base;
+    bool in_quad_bounds;
+    if (full_1x1)
+    {
+        base = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy);
+        quad_coord = base;
+        in_quad_bounds = all(lessThan(base, own.rectangle.zw));
+    }
+    else if (temporal_glass)
     {
         int qy = quad_min.y + int(gl_GlobalInvocationID.y);
         int parity_off = int((uint(quad_min.x) ^ uint(qy) ^ frame_parity) & 1u);
         quad_coord = ivec2(quad_min.x + int(gl_GlobalInvocationID.x) * 2 + parity_off, qy);
+        base = quad_coord * 2;
+        in_quad_bounds = quad_coord.x < quad_max.x && quad_coord.y < quad_max.y;
     }
     else
+    {
         quad_coord = (own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * 2) >> 1;
-    ivec2 base = temporal_glass
-        ? (quad_coord * 2)
-        : (own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * 2);
+        base = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * 2;
+        in_quad_bounds = true;
+    }
     ivec2 lid = ivec2(gl_LocalInvocationID.xy);
     bool clear_layer = ((own.block.y & 1) != 0) && !temporal_glass;
     uint max_slots = uint(own.block.x);
-    bool in_quad_bounds = !temporal_glass || (quad_coord.x < quad_max.x && quad_coord.y < quad_max.y);
 
-    // Phase 1: Issue all 4 glass_layer fetches BEFORE any imageStore clear to avoid
+    // Phase 1: Issue glass_layer fetches BEFORE any imageStore clear to avoid
     // read-after-write aliasing serialization on LT2_REFLECT_GLASS_LAYER.
     uvec4 lw[4];
     uint in_mask = 0u;
+    uint q_lim = full_1x1 ? 1u : 4u;
     if (in_quad_bounds)
     {
-        for (uint qi = 0u; qi < 4u; ++qi)
+        for (uint qi = 0u; qi < q_lim; ++qi)
         {
             ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
             if (all(greaterThanEqual(qpx, own.rectangle.xy)) && all(lessThan(qpx, own.rectangle.zw)))
@@ -76,9 +87,11 @@ void main()
     vec3 p_sum = vec3(0.0);
     vec3 l_sum = vec3(0.0);
     vec3 p_first = vec3(0.0);
+    vec3 p_sub[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    uint sub_valid = 0u;
     float valid_count = 0.0;
     float first_tol2 = 0.0;
-    for (uint qi = 0u; in_mask != 0u && qi < 4u; ++qi)
+    for (uint qi = 0u; in_mask != 0u && qi < q_lim; ++qi)
     {
         if (((in_mask >> qi) & 1u) == 0u)
             continue;
@@ -100,6 +113,8 @@ void main()
                     first_tol2 = tol * tol;
                     p_sum = p_px;
                     l_sum = l_px;
+                    p_sub[qi] = p_px;
+                    sub_valid |= (1u << qi);
                     valid_count = 1.0;
                 }
                 else
@@ -109,6 +124,8 @@ void main()
                     {
                         p_sum += p_px;
                         l_sum += l_px;
+                        p_sub[qi] = p_px;
+                        sub_valid |= (1u << qi);
                         valid_count += 1.0;
                     }
                 }
@@ -117,7 +134,7 @@ void main()
     }
     if (clear_layer && dirty_mask != 0u)
     {
-        for (uint qi = 0u; qi < 4u; ++qi)
+        for (uint qi = 0u; qi < q_lim; ++qi)
         {
             if (((dirty_mask >> qi) & 1u) != 0u)
             {
@@ -173,19 +190,21 @@ void main()
         float l_len = length(l_sum);
         l = l_len > 1.0e-6 ? (l_sum / l_len) : vec3(0.0, 0.0, 1.0);
         float width = float(own.viewport.z - own.viewport.x);
-        float px_ang = rwf_pixel_angle(width) * 2.0;
+        float px_ang = rwf_pixel_angle(width) * (full_1x1 ? 1.0 : 2.0);
         vec3 to_p = p - pass.camera[0].xyz;
         float glass_dist = length(to_p);
         float wide = px_ang * glass_dist;
         vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
 
-        // Measure 2x2 + cardinal-neighbor bump dispersion on the same glass pane:
-        // smooth clear glass keeps spread ~ 0 (0% blur, mirror-sharp), while etched/hex-bumped
-        // glass grooves stabilize smoothly across adjacent quads to eliminate walking shimmer.
+        // Measure local + cardinal-neighbor bump dispersion on the same glass plane using
+        // true plane-distance tolerance (never rejecting UP/DOWN neighbors on grazing glass floors).
+        vec3 m_plane = l - v;
+        vec3 n_plane = dot(m_plane, m_plane) > 1.0e-8 ? normalize(m_plane) : -v;
         float resultant = clamp(l_len / valid_count, 0.0, 0.9999);
         float block_spread = valid_count > 1.0 ? sqrt(max(2.0 * (1.0 - resultant), 0.0)) : 0.0;
-        float pane_tol = (temporal_glass ? 0.14 : 0.10) * glass_dist + (temporal_glass ? 0.07 : 0.05);
-        float pane_tol2 = pane_tol * pane_tol;
+        float plane_n_tol = (temporal_glass ? 0.05 : 0.035) * glass_dist + 0.025;
+        float max_3d = (full_1x1 ? 0.35 : 0.55) * glass_dist + 0.25;
+        float max_3d2 = max_3d * max_3d;
         vec3 nbr_l_sum = l_sum;
         float nbr_count = valid_count;
         vec3 p_left = vec3(0.0), p_right = vec3(0.0), p_up = vec3(0.0), p_down = vec3(0.0);
@@ -200,7 +219,7 @@ void main()
             if (!(np.w > 0.0))
                 continue;
             vec3 dp = np.xyz - p;
-            if (dot(dp, dp) > pane_tol2)
+            if (abs(dot(dp, n_plane)) > plane_n_tol || dot(dp, dp) > max_3d2)
                 continue;
             nbr_l_sum += s_qdir[nc.y][nc.x];
             nbr_count += np.w;
@@ -224,10 +243,21 @@ void main()
             vec3 blended = mix(l, nbr_l, 0.65 * frost);
             if (dot(blended, blended) > 1.0e-8)
                 l = normalize(blended);
-            vec3 dp_x = (w_left > 0.0 && w_right > 0.0) ? (p_right - p_left) :
-                (w_right > 0.0 ? (p_right - p) : (w_left > 0.0 ? (p - p_left) : vec3(0.0)));
-            vec3 dp_y = (w_up > 0.0 && w_down > 0.0) ? (p_down - p_up) :
-                (w_down > 0.0 ? (p_down - p) : (w_up > 0.0 ? (p - p_up) : vec3(0.0)));
+            vec3 dp_x = vec3(0.0), dp_y = vec3(0.0);
+            // In temporal checkerboard mode, prefer the 2x2 quad's own sub-pixels (zero parity skew).
+            if (temporal_glass && ((sub_valid & 3u) == 3u || (sub_valid & 12u) == 12u) &&
+                ((sub_valid & 5u) == 5u || (sub_valid & 10u) == 10u))
+            {
+                dp_x = (sub_valid & 3u) == 3u ? (p_sub[1] - p_sub[0]) : (p_sub[3] - p_sub[2]);
+                dp_y = (sub_valid & 5u) == 5u ? (p_sub[2] - p_sub[0]) : (p_sub[3] - p_sub[1]);
+            }
+            else
+            {
+                dp_x = (w_left > 0.0 && w_right > 0.0) ? (p_right - p_left) :
+                    (w_right > 0.0 ? (p_right - p) : (w_left > 0.0 ? (p - p_left) : vec3(0.0)));
+                dp_y = (w_up > 0.0 && w_down > 0.0) ? (p_down - p_up) :
+                    (w_down > 0.0 ? (p_down - p) : (w_up > 0.0 ? (p - p_up) : vec3(0.0)));
+            }
             vec3 n_cross = cross(dp_x, dp_y);
             float nc2 = dot(n_cross, n_cross);
             if (nc2 > 1.0e-10)
