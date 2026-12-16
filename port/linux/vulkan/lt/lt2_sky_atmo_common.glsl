@@ -393,47 +393,47 @@ float sky_cloud_density_at(vec3 pos_km, SkyAtmoParams p, bool detail, out float 
     vec2 shear = vec2(0.28, 0.19) * (h_frac * p.cloud_thickness);
     vec2 xy_km = pos_km.xy + wind * 8.0 + shear;
 
-    // Macro weather map: organic clusters & clear blue lanes across the sky
-    float w0 = sky_cloud_noise3(vec3(xy_km * 0.048 + vec2(3.7, 11.2), 1.5));
-    float w1 = sky_cloud_noise3(vec3(xy_km * 0.115 + vec2(19.3, 5.1), 4.2));
-    float weather = w0 * 0.68 + w1 * 0.32;
-    float cloud_type = clamp(w1 * 1.25, 0.0, 1.0); // 0 = wispy stratus, 1 = tall cumulus
+    // Macro weather map: organic cumulus banks & clear deep-blue sky lanes
+    float w0 = sky_cloud_noise3(vec3(xy_km * 0.055 + vec2(3.7, 11.2), 1.5));
+    float w1 = sky_cloud_noise3(vec3(xy_km * 0.135 + vec2(19.3, 5.1), 4.2));
+    float weather = w0 * 0.65 + w1 * 0.35;
+    float cloud_type = clamp(w1 * 1.30, 0.0, 1.0); // 0 = stratocumulus, 1 = towering cumulus
 
-    // Local coverage centered on p.cloud_coverage
-    float local_cov = clamp(p.cloud_coverage + (weather - 0.5) * 0.62, 0.0, 1.0);
-    if (local_cov < 0.04)
+    // High-contrast local coverage so clouds form distinct sculpted banks rather than a milky veil
+    float local_cov = clamp(p.cloud_coverage + (weather - 0.50) * 0.88, 0.0, 1.0);
+    if (local_cov < 0.08)
         return 0.0;
 
-    // Vertical cumulus profile: flat crisp base, billowing dome tops
-    float h_bottom = smoothstep(0.0, 0.16, h_frac);
-    float h_top_end = mix(0.58, 1.0, cloud_type);
-    float h_top = smoothstep(h_top_end, h_top_end * 0.42, h_frac);
+    // Vertical cumulus profile: flat crisp base, rounded towering dome tops
+    float h_bottom = smoothstep(0.0, 0.14, h_frac);
+    float h_top_end = mix(0.60, 1.0, cloud_type);
+    float h_top = smoothstep(h_top_end, h_top_end * 0.38, h_frac);
     float height_grad = h_bottom * h_top;
     if (height_grad <= 1.0e-4)
         return 0.0;
 
-    // Base Perlin-Worley shape
-    vec3 q = vec3(xy_km * 0.24, h_frac * 1.45 + 0.5);
+    // Sculpted Perlin-Worley cumulus billows (strong Worley dome cells for crisp cauliflower structure)
+    vec3 q = vec3(xy_km * 0.28, h_frac * 1.35 + 0.5);
     float fbm = sky_cloud_fbm3(q);
-    float billow = detail ? sky_cloud_worley3(q * 1.35 + vec3(2.1, 5.4, 0.7)) : fbm;
-    float base_shape = mix(fbm, billow, 0.38) * height_grad;
+    float billow = detail ? sky_cloud_worley3(q * 1.45 + vec3(2.1, 5.4, 0.7)) : fbm;
+    float base_shape = mix(fbm, billow, 0.55) * height_grad;
 
     float threshold = 1.0 - local_cov;
-    float dens = sky_cloud_remap(base_shape, threshold * 0.72, 1.0);
+    float dens = sky_cloud_remap(base_shape, threshold * 0.84, 1.0);
     if (dens <= 1.0e-4)
         return 0.0;
 
-    // Fine 3D erosion detail carves wispy edges & sunlit cumulus ridges
+    // Multi-octave 3D edge erosion carves crisp backlit cumulus wisps & sunlit ridges
     if (detail)
     {
-        vec3 eq = vec3(xy_km * 0.92 + vec2(h_frac * 0.9, -h_frac * 0.6), h_frac * 3.2);
-        float erode_n = sky_cloud_noise3(eq) * 0.65 + sky_cloud_noise3(eq * 2.15 + vec3(7.3, 13.1, 5.9)) * 0.35;
-        float erode_w = mix(0.28, 0.08, dens) * mix(0.7, 1.15, h_frac);
+        vec3 eq = vec3(xy_km * 1.08 + vec2(h_frac * 0.9, -h_frac * 0.6), h_frac * 3.4);
+        float erode_n = sky_cloud_noise3(eq) * 0.62 + sky_cloud_noise3(eq * 2.25 + vec3(7.3, 13.1, 5.9)) * 0.38;
+        float erode_w = mix(0.42, 0.13, dens) * mix(0.75, 1.20, h_frac);
         dens = sky_cloud_remap(dens - (1.0 - erode_n) * erode_w, 0.0, 1.0);
     }
 
     // Smooth vertical density taper toward cloud base
-    dens *= smoothstep(0.0, 0.22, h_frac) * 1.35;
+    dens *= smoothstep(0.0, 0.20, h_frac) * 1.45;
     return max(dens, 0.0) * p.cloud_density;
 }
 
@@ -473,8 +473,8 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
     if ((p.enabled_flags & SKY_ATMO_FLAG_CLOUDS) == 0u || p.cloud_coverage <= 0.01)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
-    // Clouds occupy upward sky hemisphere; fade smoothly near horizon to merge with Hillaire haze
-    float horizon_mask = smoothstep(0.012, 0.095, view_dir.z);
+    // Clouds occupy upward sky hemisphere; fade smoothly into horizon haze so ocean/cliff edges are seamless
+    float horizon_mask = smoothstep(0.024, 0.135, view_dir.z);
     if (horizon_mask <= 1.0e-4)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -504,7 +504,7 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
     vec3 sun_L = vec3(0.0);
     if (has_sun)
     {
-        float direct_scale = mix(4.8, 0.35, p.night_factor);
+        float direct_scale = mix(3.6, 0.30, p.night_factor);
         if ((p.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
             direct_scale *= 0.55;
         sun_L = sky_atmo_effective_sun_color(p) * T_sun_cloud * (direct_scale * sun_above);
@@ -534,12 +534,12 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
         if (sigma_t <= 1.0e-5)
             continue;
 
-        // Short exponential sun shadow march through cloud volume
+        // Short exponential sun shadow march through cloud volume (strong sculptural self-shadowing)
         float tau_sun = 0.0;
         if (has_sun && sun_above > 0.001)
         {
-            float s_step = 0.12;
-            float s_dist = 0.06;
+            float s_step = 0.16;
+            float s_dist = 0.08;
             for (int si = 0; si < shadow_steps; si++)
             {
                 float sh_frac;
@@ -548,20 +548,19 @@ vec4 sky_atmo_eval_clouds(vec3 view_dir, SkyAtmoParams p, int num_steps, int sha
                 s_dist += s_step;
                 s_step *= 1.85;
             }
-            // Extra gentle optical depth for long slant near horizon
-            tau_sun *= mix(1.25, 1.0, clamp(sun_elev * 2.0, 0.0, 1.0));
+            tau_sun *= mix(2.10, 1.65, clamp(sun_elev * 2.0, 0.0, 1.0));
         }
 
         // Wrenninge 3-octave direct sunlight + height-graded physical sky ambient
         vec3 direct_s = sun_L * (4.0 * SKY_ATMO_PI * sky_cloud_multi_scatter(tau_sun, cos_theta));
-        // Cloud undersides receive darker horizon/sky ambient; cloud tops catch bright zenith + bounce
-        float amb_height = mix(0.32, 1.05, pow(h_frac, 0.65));
-        float amb_occ = mix(0.68, 1.0, exp(-tau_sun * 0.35));
-        vec3 amb_col = mix(sky_horiz * 0.72, sky_zenith * 1.15 + sky_horiz * 0.35, h_frac);
-        vec3 ambient_s = amb_col * (amb_height * amb_occ * 0.95);
+        // Cloud undersides receive cool shadowed blue sky ambient; tops catch bright sunlit radiance
+        float amb_height = mix(0.20, 0.98, pow(h_frac, 0.85));
+        float amb_occ = mix(0.50, 1.0, exp(-tau_sun * 0.45));
+        vec3 amb_col = mix(sky_zenith * 0.62 + sky_horiz * 0.25, sky_zenith * 0.95 + sky_horiz * 0.35, h_frac);
+        vec3 ambient_s = amb_col * (amb_height * amb_occ * 0.82);
         vec3 step_L = (direct_s + ambient_s) * p.cloud_tint;
 
-        float step_T = exp(-sigma_t * dt * 1.65);
+        float step_T = exp(-sigma_t * dt * 2.25);
         float contrib = T_accum * (1.0 - step_T);
         L_accum += contrib * step_L;
         dist_weighted += contrib * mid_t;

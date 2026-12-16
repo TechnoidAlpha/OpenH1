@@ -8102,8 +8102,10 @@ static void sky_capture(const struct draw_input *input)
 		!stream.pipeline_id || !stream.definition || !color || !color->image || !depth || !depth->image)
 		return;
 	/* In pure PT, only water/glass reflections read LT2_IMAGE_SKY (PT uses lt2_sky_tag).
-	Capture on map load / first frame and refresh every 16 frames instead of re-rendering 6
-	cubemap faces + 5 sky map stages every single frame. */
+	When physical sky atmosphere is active, sky_capture() captures only static preserved
+	celestials/scenery (clouds drift live in lt2_sky_atmo_env.comp), so capture once per
+	map/BSP load (gen != pt_sky_gen) and avoid redundant 16-frame 6-face cubemap re-captures
+	and table rebuilds mid-playback. */
 	if (xgpu_vulkan_pt_sources_only() && xgpu_vulkan_lt_sky_image())
 	{
 		static uint64_t pt_sky_gen, pt_sky_frame = UINT64_MAX;
@@ -8114,7 +8116,8 @@ static void sky_capture(const struct draw_input *input)
 			pt_sky_gen = gen;
 			pt_sky_frame = sky.frame;
 		}
-		else if (sky.frame != pt_sky_frame && (sky.frame & 15u) != 0u)
+		else if (sky.frame != pt_sky_frame &&
+			(xgpu_vulkan_lt_sky_atmo_active() || (sky.frame & 127u) != 0u))
 			return;
 	}
 	if (stream.samples > 1 || stream.views > 1 || color->multisampled || depth->multisampled)

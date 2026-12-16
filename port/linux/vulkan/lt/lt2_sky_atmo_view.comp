@@ -120,15 +120,32 @@ void main()
         sky_L = max(harmonized, vec3(0.0));
     }
 
-    // Smooth horizon fog integration right at the horizon band (sin_el < 0.14)
+    // Softly roll off extreme grazing-angle Mie/Rayleigh buildup near dir.z == 0 so sea-level
+    // horizons never overshoot Halo's distant ocean/terrain fog into a bright white stripe.
+    float graze = 1.0 - smoothstep(-0.01, 0.10, dir.z);
+    if (graze > 1.0e-4)
+    {
+        float sl = sky_atmo_luma(sky_L);
+        float max_hl = (sky_atmo_luma(atmo.horizon_fog_color) > 1.0e-4) ?
+            max(sky_atmo_luma(atmo.horizon_fog_color) * 1.18, 0.35) : 0.85;
+        if (sl > max_hl)
+        {
+            float compressed = max_hl + (sl - max_hl) / (1.0 + (sl - max_hl) / max(max_hl, 0.15));
+            sky_L *= mix(1.0, compressed / sl, graze);
+        }
+    }
+
+    // Seamless horizon fog integration at low elevation (sin_el < 0.14): converges cleanly
+    // into Halo's outdoor_fog color at dir.z <= 0.01 so oceans & distant cliffs melt smoothly
+    // into the physical sky with zero bright horizon seam.
     float fog_lum = sky_atmo_luma(atmo.horizon_fog_color);
     if (atmo.fog_density > 0.01 && fog_lum > 1.0e-4)
     {
-        float h_band = 1.0 - smoothstep(-0.02, 0.14 + 0.12 * atmo.fog_density, dir.z);
-        float fog_w = h_band * clamp(atmo.fog_density * 0.65, 0.0, 0.72);
-        // Preserve sun-side warm Mie glow even through horizon haze
+        float h_band = 1.0 - smoothstep(-0.01, 0.12 + 0.10 * atmo.fog_density, dir.z);
+        float h_seam = 1.0 - smoothstep(-0.005, 0.045, dir.z);
+        float fog_w = clamp(h_band * clamp(atmo.fog_density * 0.72, 0.0, 0.80) + h_seam * 0.45, 0.0, 0.96);
         float sun_side = pow(max(cos_theta, 0.0), 4.0) * (1.0 - atmo.night_factor);
-        vec3 fog_target = mix(atmo.horizon_fog_color, sky_L, 0.30 * sun_side);
+        vec3 fog_target = mix(atmo.horizon_fog_color, sky_L, 0.16 * sun_side * (1.0 - h_seam));
         sky_L = mix(sky_L, fog_target, fog_w);
     }
 

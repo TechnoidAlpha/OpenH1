@@ -2217,9 +2217,9 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 		night_factor = 0.80f;
 	if (!has_sun && amb_lum < 0.05f && night_factor < 0.85f)
 		night_factor = 0.85f;
-	/* Strong high daytime sun overrides mild ambient dimness unless tagged night. */
+	/* Strong high daytime sun overrides mild ambient dimness & daytime starfield tags unless explicitly night/dusk. */
 	if (has_sun && sun_dir[2] > 0.30f && sun_lum > 1.0f && !sum->is_night_hint && !sum->is_dusk_hint)
-		night_factor *= 0.35f;
+		night_factor = 0.0f;
 	night_factor = sky_clampf(night_factor, 0.0f, 1.0f);
 
 	overcast = (sum->is_overcast_hint ||
@@ -2271,23 +2271,24 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 	out->ozone_scale = (has_sun && sun_dir[2] < 0.28f) ? 1.35f : 1.0f;
 	out->mie_g = overcast ? 0.64f : sky_clampf(0.78f - 0.10f * fog_density, 0.65f, 0.82f);
 
-	/* Volumetric cloud deck parameters */
+	/* Volumetric cloud deck parameters: physically grounded optical extinction (sigma_t in 1/km)
+	   giving tau ~ 1.5..4.5 so cumulus billows have crisp sunlit tops & cool blue shadowed bases. */
 	if (overcast)
 		out->cloud_coverage = 0.72f;
 	else if (night_factor > 0.65f)
-		out->cloud_coverage = sum->cloud_count > 0 ? 0.34f : 0.22f;
+		out->cloud_coverage = sum->cloud_count > 0 ? 0.36f : 0.24f;
 	else if (sum->is_wispy_hint)
-		out->cloud_coverage = 0.30f;
+		out->cloud_coverage = 0.34f;
 	else if (sum->cloud_count >= 2)
-		out->cloud_coverage = 0.48f;
+		out->cloud_coverage = 0.50f;
 	else if (sum->cloud_count == 1)
-		out->cloud_coverage = 0.40f;
+		out->cloud_coverage = 0.44f;
 	else
-		out->cloud_coverage = 0.24f;
+		out->cloud_coverage = 0.28f;
 
-	out->cloud_density = overcast ? 0.055f : (night_factor > 0.55f ? 0.036f : 0.045f);
+	out->cloud_density = overcast ? 0.68f : (night_factor > 0.55f ? 0.36f : 0.55f);
 	out->cloud_altitude = 1.8f;
-	out->cloud_thickness = overcast ? 2.8f : 2.3f;
+	out->cloud_thickness = overcast ? 2.8f : 2.4f;
 	/* Neutral luminous clouds with subtle sky-ambient harmony */
 	{
 		float amb_max = amb_lin[0] > amb_lin[1] ? amb_lin[0] : amb_lin[1];

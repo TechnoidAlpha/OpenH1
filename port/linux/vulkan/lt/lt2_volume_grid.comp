@@ -353,7 +353,7 @@ void main()
         {
             vec3 phys_matched = phys_h * (atm_lum / phys_lum);
             float sun_align = clamp(dot(v, atmo.sun_dir) * 0.5 + 0.5, 0.0, 1.0);
-            float blend_w = mix(0.32, 0.55, sun_align * sun_align) * (1.0 - 0.5 * atmo.night_factor);
+            float blend_w = mix(0.18, 0.34, sun_align * sun_align) * (1.0 - 0.5 * atmo.night_factor);
             atmospheric = mix(atmospheric, phys_matched, blend_w);
         }
     }

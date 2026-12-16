@@ -117,7 +117,12 @@ void main()
             L = mix(L, L_behind, cel_cov);
         }
         if (any(greaterThan(cel_add_lin, vec3(1.0e-6))))
-            L += cel_add_lin * mix(vec3(1.0), T_atmo, 0.80);
+        {
+            // Real stars & faint deep-space glow drown out in bright sunlit Rayleigh skies
+            // and emerge naturally as twilight deepens into starlit night.
+            float star_vis = smoothstep(0.22, 0.62, atmo.night_factor);
+            L += cel_add_lin * mix(vec3(1.0), T_atmo, 0.80) * star_vis;
+        }
     }
 
     // 3. Volumetric clouds IN FRONT OF atmosphere, Threshold, Basis, stars & upper Halo Ring
