@@ -943,7 +943,6 @@ void glassed_ai_new_map(
 	char const *kill_value;
 	struct glassed_ai_test test;
 	boolean covenant;
-	struct royale_glassed_config const *glassed;
 
 	glassed_ai_clear();
 	if (!royale_glassed())
@@ -960,13 +959,14 @@ void glassed_ai_new_map(
 		return;
 	if (!covenant)
 		return;
-	glassed = royale_glassed_config_get();
 	glassed_ai.on = TRUE;
 	glassed_ai.covenant = TRUE;
+	/* (royale.c reads the island file just after this: the squads it lists
+	are counted at the drop) */
 	platform_log("glassed ai: the Covenant on (the gametype's COVENANT): the AI's gate open, each player on team %d +"
-		" slot; %s %d of the island file's %d squads at the drop", GLASSED_AI_PLAYER_TEAM_FIRST,
+		" slot; %s %d of the island file's squads at the drop", GLASSED_AI_PLAYER_TEAM_FIRST,
 		network_game_distributed_client() ? "the host draws and places" : "this machine draws and places",
-		GLASSED_AI_SQUADS_DRAWN, glassed ? (int)glassed->covenant_count : 0);
+		GLASSED_AI_SQUADS_DRAWN);
 }
 
 void glassed_ai_reset(
