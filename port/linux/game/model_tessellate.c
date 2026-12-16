@@ -73,6 +73,7 @@ enum
 	_mtess_target_none = 0,
 	_mtess_target_fp_weapon = 1,
 	_mtess_target_vehicle = 2,
+	_mtess_target_fp_hard_surface = 3,
 	MTESS_MAX_BACKUPS = 512,
 	MTESS_K3_MAX_TRIS = 650,
 	MTESS_MAX_ORIG_TRIS = 4000,
@@ -295,16 +296,35 @@ static boolean model_tessellation_enabled(void)
 	return TRUE;
 }
 
+static boolean fp_bevel_enabled(void)
+{
+	char const *env = getenv("HALO_FP_BEVEL");
+
+	if (env && strcmp(env, "0") == 0)
+		return FALSE;
+	return TRUE;
+}
+
 static int classify_target_model(char const *name)
 {
-	/* Keep PN-tessellation strictly for smooth organic/curved Covenant 1P
-	weapons; hard-surface angular UNSC weapons (assault rifle, pistol, sniper
-	rifle, shotgun, rocket launcher — 1P and 3P) keep crisp machined silhouettes. */
+	/* Organic/curved Covenant 1P weapons get PN-triangle subdivision;
+	hard-surface UNSC 1P weapons & FP hands get topology-driven selective
+	silhouette beveling (flat panels stay dead-flat, sharp convex edges
+	get smooth circular fillets shared identically by raster & RT BLAS). */
 	static char const *const fp_weapons[] =
 	{
 		"weapons/plasma rifle/fp/fp",
 		"weapons/plasma pistol/fp/fp",
 		"weapons/needler/fp/fp",
+	};
+	static char const *const fp_hard_surface[] =
+	{
+		"weapons/assault rifle/fp/fp",
+		"weapons/pistol/fp/fp",
+		"weapons/shotgun/fp/fp",
+		"weapons/sniper rifle/fp/fp",
+		"weapons/rocket launcher/fp/fp",
+		"characters/cyborg/fp/fp",
 	};
 	static char const *const vehicle_prefixes[] =
 	{
@@ -329,6 +349,15 @@ static int classify_target_model(char const *name)
 	{
 		if (strcmp(folded, fp_weapons[i]) == 0)
 			return _mtess_target_fp_weapon;
+	}
+
+	if (fp_bevel_enabled())
+	{
+		for (i = 0; i < sizeof(fp_hard_surface) / sizeof(fp_hard_surface[0]); i++)
+		{
+			if (strcmp(folded, fp_hard_surface[i]) == 0)
+				return _mtess_target_fp_hard_surface;
+		}
 	}
 
 	if (strstr(folded, "/effects/") != NULL || strstr(folded, "/projectiles/") != NULL)
@@ -654,6 +683,109 @@ static long build_position_welds(
 	safe_free(head);
 	safe_free(next);
 	safe_free(weld_nrm);
+	return weld_count;
+}
+
+/* Spatial weld strictly by (position, dominant_bone) ignoring normal & UV splits,
+so hard-surface faces meeting at sharp 30..120 deg creases share undirected edges. */
+static long build_position_bone_welds(
+	struct model_vertex_uncompressed const *verts,
+	long vcount,
+	real eps,
+	real cell_size,
+	long *vert_weld,
+	real_point3d *weld_pos,
+	short *weld_node)
+{
+	unsigned long hash_size = 64;
+	unsigned long mask;
+	long *head = NULL;
+	long *next = NULL;
+	long weld_count = 0;
+	real inv_cell = 1.0f / cell_size;
+	real tol2 = eps * eps;
+	long v;
+
+	while (hash_size < (unsigned long)vcount * 2UL)
+		hash_size <<= 1;
+	mask = hash_size - 1;
+
+	head = (long *)malloc(hash_size * sizeof(long));
+	next = (long *)malloc((size_t)vcount * sizeof(long));
+	if (!head || !next)
+	{
+		safe_free(head);
+		safe_free(next);
+		for (v = 0; v < vcount; v++)
+		{
+			vert_weld[v] = v;
+			weld_pos[v] = verts[v].position;
+			weld_node[v] = vertex_dominant_node(&verts[v]);
+		}
+		return vcount;
+	}
+
+	for (v = 0; v < (long)hash_size; v++)
+		head[v] = NONE;
+
+	for (v = 0; v < vcount; v++)
+	{
+		real_point3d p = verts[v].position;
+		short dom_node = vertex_dominant_node(&verts[v]);
+		long ix = (long)floor((double)(p.x * inv_cell));
+		long iy = (long)floor((double)(p.y * inv_cell));
+		long iz = (long)floor((double)(p.z * inv_cell));
+		long found = NONE;
+		int dx, dy, dz;
+
+		for (dx = -1; dx <= 1 && found == NONE; dx++)
+		{
+			for (dy = -1; dy <= 1 && found == NONE; dy++)
+			{
+				for (dz = -1; dz <= 1 && found == NONE; dz++)
+				{
+					unsigned long slot = weld_cell_hash(ix + dx, iy + dy, iz + dz, dom_node) & mask;
+					long w = head[slot];
+
+					while (w != NONE)
+					{
+						if (weld_node[w] == dom_node)
+						{
+							real ex = p.x - weld_pos[w].x;
+							real ey = p.y - weld_pos[w].y;
+							real ez = p.z - weld_pos[w].z;
+
+							if (ex * ex + ey * ey + ez * ez <= tol2)
+							{
+								found = w;
+								break;
+							}
+						}
+						w = next[w];
+					}
+				}
+			}
+		}
+
+		if (found != NONE)
+		{
+			vert_weld[v] = found;
+		}
+		else
+		{
+			unsigned long slot = weld_cell_hash(ix, iy, iz, dom_node) & mask;
+			long w = weld_count++;
+
+			weld_pos[w] = p;
+			weld_node[w] = dom_node;
+			next[w] = head[slot];
+			head[slot] = w;
+			vert_weld[v] = w;
+		}
+	}
+
+	safe_free(head);
+	safe_free(next);
 	return weld_count;
 }
 
@@ -1910,12 +2042,1207 @@ cleanup:
 	return ok;
 }
 
+/* ---------- Track 4 Phase 3: Unified Selective Silhouette Beveling ---------- */
+
+struct mtess_bevel_edge
+{
+	long w_lo;
+	long w_hi;
+	long adj_count;
+	long tri[2];
+	long opp_weld[2];
+	boolean is_beveled;
+	real_vector3d shift;
+	real_vector3d middle;
+	real band;
+};
+
+static unsigned long bevel_edge_hash(long a, long b)
+{
+	unsigned long h = (unsigned long)a * 2654435761UL ^ (unsigned long)b * 2246822519UL;
+
+	h ^= h >> 16;
+	h *= 2246822519UL;
+	h ^= h >> 13;
+	return h;
+}
+
+static void bevel_edge_insert(
+	struct mtess_bevel_edge *table,
+	unsigned long mask,
+	long wa,
+	long wb,
+	long w_opp,
+	long tri_idx)
+{
+	long lo = (wa < wb) ? wa : wb;
+	long hi = (wa < wb) ? wb : wa;
+	unsigned long slot = bevel_edge_hash(lo, hi) & mask;
+
+	for (;;)
+	{
+		struct mtess_bevel_edge *e = &table[slot];
+
+		if (e->adj_count == 0)
+		{
+			e->w_lo = lo;
+			e->w_hi = hi;
+			e->adj_count = 1;
+			e->tri[0] = tri_idx;
+			e->opp_weld[0] = w_opp;
+			e->tri[1] = NONE;
+			e->opp_weld[1] = NONE;
+			return;
+		}
+		if (e->w_lo == lo && e->w_hi == hi)
+		{
+			if (e->adj_count == 1)
+			{
+				e->tri[1] = tri_idx;
+				e->opp_weld[1] = w_opp;
+			}
+			e->adj_count++;
+			return;
+		}
+		slot = (slot + 1UL) & mask;
+	}
+}
+
+static struct mtess_bevel_edge const *bevel_edge_find(
+	struct mtess_bevel_edge const *table,
+	unsigned long mask,
+	long wa,
+	long wb)
+{
+	long lo = (wa < wb) ? wa : wb;
+	long hi = (wa < wb) ? wb : wa;
+	unsigned long slot = bevel_edge_hash(lo, hi) & mask;
+
+	for (;;)
+	{
+		struct mtess_bevel_edge const *e = &table[slot];
+
+		if (e->adj_count == 0)
+			return NULL;
+		if (e->w_lo == lo && e->w_hi == hi)
+			return e;
+		slot = (slot + 1UL) & mask;
+	}
+}
+
+static real point_to_line_altitude(
+	real_point3d const *p_opp,
+	real_point3d const *p_a,
+	real_point3d const *p_b)
+{
+	real_vector3d ab, ap, cr;
+	real ab_len;
+
+	ab.i = p_b->x - p_a->x;
+	ab.j = p_b->y - p_a->y;
+	ab.k = p_b->z - p_a->z;
+	ab_len = vec3_normalize(&ab);
+	if (ab_len <= 1e-8f)
+		return 0.0f;
+	ap.i = p_opp->x - p_a->x;
+	ap.j = p_opp->y - p_a->y;
+	ap.k = p_opp->z - p_a->z;
+	vec3_cross(&ab, &ap, &cr);
+	return (real)sqrt((double)(cr.i * cr.i + cr.j * cr.j + cr.k * cr.k));
+}
+
+/* Canonical 1D edge parameter in [0, 1] from endpoint a to endpoint b.
+Symmetric when both endpoints are beveled; clustered near whichever endpoint is beveled. */
+static real bevel_edge_param(long k, long step_k, boolean bev_a, boolean bev_b)
+{
+	real t;
+
+	if (k <= 0)
+		return 0.0f;
+	if (k >= step_k)
+		return 1.0f;
+	t = (real)k / (real)step_k;
+	if (bev_a && bev_b)
+	{
+		if (t <= 0.5f)
+			return 0.5f * (real)pow((double)(2.0f * t), 2.1);
+		return 1.0f - 0.5f * (real)pow((double)(2.0f * (1.0f - t)), 2.1);
+	}
+	if (bev_a)
+		return (real)pow((double)t, 2.2);
+	if (bev_b)
+		return 1.0f - (real)pow((double)(1.0f - t), 2.2);
+	return t;
+}
+
+static void reorthogonalize_tbn(struct model_vertex_uncompressed *v)
+{
+	real_vector3d n = v->normal;
+	real_vector3d t = v->tangent;
+	real_vector3d b = v->binormal;
+	real_vector3d cross_nt, ortho_t, ortho_b;
+	real dot_nt, hand;
+
+	vec3_ensure_unit(&n, 0.0f, 0.0f, 1.0f);
+	vec3_cross(&n, &t, &cross_nt);
+	hand = (vec3_dot(&cross_nt, &b) < 0.0f) ? -1.0f : 1.0f;
+
+	dot_nt = vec3_dot(&n, &t);
+	ortho_t.i = t.i - n.i * dot_nt;
+	ortho_t.j = t.j - n.j * dot_nt;
+	ortho_t.k = t.k - n.k * dot_nt;
+	if (vec3_normalize(&ortho_t) <= 1e-6f)
+	{
+		real_vector3d ref;
+
+		ref.i = (fabs((double)n.i) < 0.9) ? 1.0f : 0.0f;
+		ref.j = (fabs((double)n.i) < 0.9) ? 0.0f : 1.0f;
+		ref.k = 0.0f;
+		vec3_cross(&n, &ref, &ortho_t);
+		vec3_ensure_unit(&ortho_t, 1.0f, 0.0f, 0.0f);
+	}
+
+	vec3_cross(&n, &ortho_t, &ortho_b);
+	ortho_b.i *= hand;
+	ortho_b.j *= hand;
+	ortho_b.k *= hand;
+	vec3_ensure_unit(&ortho_b, 0.0f, 1.0f, 0.0f);
+
+	v->normal = n;
+	v->tangent = ortho_t;
+	v->binormal = ortho_b;
+}
+
+/* Evaluate one watertight beveled sub-vertex on original triangle (va, vb, vc) at
+barycentric weights (w0, w1, w2). Stores un-displaced base_pos into *out_base_pos. */
+static void eval_bevel_subvertex(
+	struct model_vertex_uncompressed const *va,
+	struct model_vertex_uncompressed const *vb,
+	struct model_vertex_uncompressed const *vc,
+	long const tri_w[3],
+	struct mtess_bevel_edge const *const tri_edges[3],
+	real const tri_alts[3],
+	long const *v_bev_count,
+	real_vector3d const *v_corner_shift,
+	real_vector3d const *v_corner_mid,
+	real const *v_band_min,
+	real w0,
+	real w1,
+	real w2,
+	struct model_vertex_uncompressed *out_v,
+	real_point3d *out_base_pos)
+{
+	real weights[3];
+	struct model_vertex_uncompressed const *corners[3];
+	real_point3d base_p;
+	real_vector3d disp, nrm, tan_v, bin_v;
+	int corner_idx = -1;
+	int zero_idx = -1;
+	int zero_count = 0;
+	int k;
+
+	weights[0] = w0;
+	weights[1] = w1;
+	weights[2] = w2;
+	corners[0] = va;
+	corners[1] = vb;
+	corners[2] = vc;
+
+	base_p.x = w0 * va->position.x + w1 * vb->position.x + w2 * vc->position.x;
+	base_p.y = w0 * va->position.y + w1 * vb->position.y + w2 * vc->position.y;
+	base_p.z = w0 * va->position.z + w1 * vb->position.z + w2 * vc->position.z;
+	*out_base_pos = base_p;
+
+	nrm.i = w0 * va->normal.i + w1 * vb->normal.i + w2 * vc->normal.i;
+	nrm.j = w0 * va->normal.j + w1 * vb->normal.j + w2 * vc->normal.j;
+	nrm.k = w0 * va->normal.k + w1 * vb->normal.k + w2 * vc->normal.k;
+	vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+
+	tan_v.i = w0 * va->tangent.i + w1 * vb->tangent.i + w2 * vc->tangent.i;
+	tan_v.j = w0 * va->tangent.j + w1 * vb->tangent.j + w2 * vc->tangent.j;
+	tan_v.k = w0 * va->tangent.k + w1 * vb->tangent.k + w2 * vc->tangent.k;
+	bin_v.i = w0 * va->binormal.i + w1 * vb->binormal.i + w2 * vc->binormal.i;
+	bin_v.j = w0 * va->binormal.j + w1 * vb->binormal.j + w2 * vc->binormal.j;
+	bin_v.k = w0 * va->binormal.k + w1 * vb->binormal.k + w2 * vc->binormal.k;
+
+	disp.i = 0.0f;
+	disp.j = 0.0f;
+	disp.k = 0.0f;
+
+	for (k = 0; k < 3; k++)
+	{
+		if (weights[k] >= 1.0f - 1e-6f)
+			corner_idx = k;
+		if (weights[k] <= 1e-6f)
+		{
+			zero_idx = k;
+			zero_count++;
+		}
+	}
+
+	if (corner_idx >= 0)
+	{
+		/* Case A: Triangle corner (bit-identical across all incident faces) */
+		long wc = tri_w[corner_idx];
+
+		if (v_bev_count[wc] > 0)
+		{
+			disp = v_corner_shift[wc];
+			nrm = v_corner_mid[wc];
+			vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+		}
+	}
+	else if (zero_count == 1)
+	{
+		/* Case B: Boundary edge interior opposite zero_idx (strictly symmetric in endpoints) */
+		int i0 = (zero_idx + 1) % 3;
+		int i1 = (zero_idx + 2) % 3;
+		long wa = tri_w[i0];
+		long wb = tri_w[i1];
+		real t = clamp01(weights[i1]);
+		struct mtess_bevel_edge const *e = tri_edges[i0];
+
+		if (e && e->is_beveled)
+		{
+			real ea = (real)pow((double)(1.0f - t), 3.0);
+			real eb = (real)pow((double)t, 3.0);
+			real em = 1.0f - ea - eb;
+
+			if (em < 0.0f)
+				em = 0.0f;
+			disp.i = ea * v_corner_shift[wa].i + eb * v_corner_shift[wb].i + em * e->shift.i;
+			disp.j = ea * v_corner_shift[wa].j + eb * v_corner_shift[wb].j + em * e->shift.j;
+			disp.k = ea * v_corner_shift[wa].k + eb * v_corner_shift[wb].k + em * e->shift.k;
+
+			nrm.i = ea * v_corner_mid[wa].i + eb * v_corner_mid[wb].i + em * e->middle.i;
+			nrm.j = ea * v_corner_mid[wa].j + eb * v_corner_mid[wb].j + em * e->middle.j;
+			nrm.k = ea * v_corner_mid[wa].k + eb * v_corner_mid[wb].k + em * e->middle.k;
+			vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+		}
+		else
+		{
+			/* Un-beveled edge touching 1 or 2 beveled corners: falloff uses ONLY edge_len */
+			real dx = corners[i1]->position.x - corners[i0]->position.x;
+			real dy = corners[i1]->position.y - corners[i0]->position.y;
+			real dz = corners[i1]->position.z - corners[i0]->position.z;
+			real elen = (real)sqrt((double)(dx * dx + dy * dy + dz * dz));
+
+			if (v_bev_count[wa] > 0 && v_band_min[wa] > 1e-7f)
+			{
+				real u = clamp01(1.0f - (t * elen) / v_band_min[wa]);
+				real fa = (real)pow((double)u, 1.6);
+				real fa2 = fa * fa;
+
+				disp.i += v_corner_shift[wa].i * fa2;
+				disp.j += v_corner_shift[wa].j * fa2;
+				disp.k += v_corner_shift[wa].k * fa2;
+				nrm.i += (v_corner_mid[wa].i - nrm.i) * fa;
+				nrm.j += (v_corner_mid[wa].j - nrm.j) * fa;
+				nrm.k += (v_corner_mid[wa].k - nrm.k) * fa;
+				vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+			}
+			if (v_bev_count[wb] > 0 && v_band_min[wb] > 1e-7f)
+			{
+				real u = clamp01(1.0f - ((1.0f - t) * elen) / v_band_min[wb]);
+				real fb = (real)pow((double)u, 1.6);
+				real fb2 = fb * fb;
+
+				disp.i += v_corner_shift[wb].i * fb2;
+				disp.j += v_corner_shift[wb].j * fb2;
+				disp.k += v_corner_shift[wb].k * fb2;
+				nrm.i += (v_corner_mid[wb].i - nrm.i) * fb;
+				nrm.j += (v_corner_mid[wb].j - nrm.j) * fb;
+				nrm.k += (v_corner_mid[wb].k - nrm.k) * fb;
+				vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+			}
+		}
+	}
+	else
+	{
+		/* Case C: Strictly interior sub-vertex */
+		for (k = 0; k < 3; k++)
+		{
+			struct mtess_bevel_edge const *e = tri_edges[k];
+			int opp = (k + 2) % 3;
+
+			if (e && e->is_beveled && e->band > 1e-7f)
+			{
+				real dist = weights[opp] * tri_alts[k];
+				real u = clamp01(1.0f - dist / e->band);
+				real fade = (real)pow((double)u, 1.6);
+				real fade2 = fade * fade;
+
+				disp.i += e->shift.i * fade2;
+				disp.j += e->shift.j * fade2;
+				disp.k += e->shift.k * fade2;
+				nrm.i += (e->middle.i - nrm.i) * fade;
+				nrm.j += (e->middle.j - nrm.j) * fade;
+				nrm.k += (e->middle.k - nrm.k) * fade;
+				vec3_ensure_unit(&nrm, 0.0f, 0.0f, 1.0f);
+			}
+		}
+	}
+
+	out_v->position.x = base_p.x + disp.i;
+	out_v->position.y = base_p.y + disp.j;
+	out_v->position.z = base_p.z + disp.k;
+	out_v->normal = nrm;
+	out_v->tangent = tan_v;
+	out_v->binormal = bin_v;
+	out_v->texcoord.x = w0 * va->texcoord.x + w1 * vb->texcoord.x + w2 * vc->texcoord.x;
+	out_v->texcoord.y = w0 * va->texcoord.y + w1 * vb->texcoord.y + w2 * vc->texcoord.y;
+	blend_skinning_weights(va, vb, vc, w0, w1, w2, out_v->nodes, out_v->node_weights);
+	reorthogonalize_tbn(out_v);
+}
+
+static boolean process_hard_surface_bevel_part(
+	struct mtess_model_geometry_part *part,
+	long *out_old_tris,
+	long *out_new_tris,
+	long *out_beveled_edges)
+{
+	short orig_vtype = part->vertex_buffer.type;
+	long orig_vcount = part->vertex_buffer.count;
+	long index_count;
+	byte *locked_vb = NULL;
+	byte *locked_ib = NULL;
+	struct model_vertex_uncompressed *orig_verts = NULL;
+	unsigned short *orig_tris = NULL;
+	long orig_tcount = 0;
+	long *orig_vert_weld = NULL;
+	real_point3d *orig_weld_pos = NULL;
+	short *orig_weld_node = NULL;
+	long orig_weld_count = 0;
+	real_vector3d *face_unit_n = NULL;
+	struct mtess_tri_bones *tri_bones = NULL;
+	struct mtess_bevel_edge *bevel_edges = NULL;
+	unsigned long edge_table_size = 64;
+	unsigned long edge_table_mask;
+	long *v_bev_count = NULL;
+	real_vector3d *v_corner_shift = NULL;
+	real_vector3d *v_corner_mid = NULL;
+	real *v_band_min = NULL;
+	long beveled_edge_count = 0;
+	long step_k = 4;
+	long sub_vcount = 0, sub_tcount = 0;
+	struct model_vertex_uncompressed *sub_verts = NULL;
+	real_point3d *sub_base_pos = NULL;
+	real_vector3d *sub_delta = NULL;
+	unsigned short *sub_tris = NULL;
+	long *sub_tri_orig = NULL;
+	long *sub_vert_group = NULL;
+	real_point3d *sub_group_pos = NULL;
+	short *sub_group_node = NULL;
+	real *group_scale = NULL;
+	long sub_group_count = 0;
+	real winding_accum = 0.0f;
+	real winding_sign = 1.0f;
+	unsigned long vb_bytes = 0, ib_bytes = 0;
+	void *vb_mem = NULL;
+	void *ib_mem = NULL;
+	boolean vb_contiguous = FALSE;
+	boolean ib_contiguous = FALSE;
+	struct vertex_buffer new_vb;
+	struct triangle_buffer new_ib;
+	char geo_name[64];
+	long i, t, w, v_cur, t_cur, step;
+	unsigned long slot;
+	boolean ok = FALSE;
+
+	memset(&new_vb, 0, sizeof(new_vb));
+	memset(&new_ib, 0, sizeof(new_ib));
+
+	if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+		index_count = part->triangle_buffer.count * 3;
+	else if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+		index_count = part->triangle_buffer.count + 2;
+	else
+		return FALSE;
+
+	if (orig_vcount < 3 || orig_vcount >= UNSIGNED_SHORT_MAX || index_count < 3)
+		return FALSE;
+
+	IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+		0, 0, &locked_vb, D3DLOCK_READONLY);
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_vb || !locked_ib)
+	{
+		if (locked_vb)
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		if (locked_ib)
+			IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		return FALSE;
+	}
+
+	orig_verts = (struct model_vertex_uncompressed *)malloc((size_t)orig_vcount * sizeof(*orig_verts));
+	orig_tris = (unsigned short *)malloc((size_t)part->triangle_buffer.count * 3UL * sizeof(unsigned short));
+	if (!orig_verts || !orig_tris)
+	{
+		IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		goto cleanup;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		struct model_vertex_compressed const *src = (struct model_vertex_compressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			dst->position = src[i].position;
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			dst->normal = uncompress_int32_to_real_vector3d(src[i].normal);
+			dst->binormal = uncompress_int32_to_real_vector3d(src[i].binormal);
+			dst->tangent = uncompress_int32_to_real_vector3d(src[i].tangent);
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
+			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
+			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
+			dst->node_weights[1] = 1.0f - dst->node_weights[0];
+		}
+	}
+	else
+	{
+		struct model_vertex_uncompressed const *src = (struct model_vertex_uncompressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+			real w0, w1, wsum;
+
+			*dst = src[i];
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			if (!is_finite_real(dst->texcoord.x)) dst->texcoord.x = 0.0f;
+			if (!is_finite_real(dst->texcoord.y)) dst->texcoord.y = 0.0f;
+			w0 = is_finite_real(dst->node_weights[0]) ? clamp01(dst->node_weights[0]) : 1.0f;
+			w1 = is_finite_real(dst->node_weights[1]) ? clamp01(dst->node_weights[1]) : (1.0f - w0);
+			wsum = w0 + w1;
+			if (wsum > 1e-6f)
+			{
+				dst->node_weights[0] = w0 / wsum;
+				dst->node_weights[1] = w1 / wsum;
+			}
+			else
+			{
+				dst->node_weights[0] = 1.0f;
+				dst->node_weights[1] = 0.0f;
+			}
+		}
+	}
+
+	{
+		unsigned short const *indices = (unsigned short const *)locked_ib;
+		long step_i = (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip) ? 1 : 3;
+
+		for (i = 0; i + 2 < index_count; i += step_i)
+		{
+			unsigned short a = indices[i];
+			unsigned short b = indices[i + 1];
+			unsigned short c = indices[i + 2];
+
+			if (a == b || b == c || a == c ||
+				a >= (unsigned short)orig_vcount ||
+				b >= (unsigned short)orig_vcount ||
+				c >= (unsigned short)orig_vcount)
+			{
+				continue;
+			}
+			if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip && (i & 1))
+			{
+				unsigned short swap = b;
+
+				b = c;
+				c = swap;
+			}
+			orig_tris[orig_tcount * 3 + 0] = a;
+			orig_tris[orig_tcount * 3 + 1] = b;
+			orig_tris[orig_tcount * 3 + 2] = c;
+			orig_tcount++;
+		}
+	}
+
+	IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+
+	if (orig_tcount <= 0 || orig_tcount > MTESS_MAX_ORIG_TRIS)
+		goto cleanup;
+
+	/* Self-calibrate winding sign against authored vertex normals */
+	for (t = 0; t < orig_tcount; t++)
+	{
+		unsigned short ia = orig_tris[t * 3 + 0];
+		unsigned short ib = orig_tris[t * 3 + 1];
+		unsigned short ic = orig_tris[t * 3 + 2];
+		real_vector3d e1, e2, fn, avg_n;
+
+		e1.i = orig_verts[ib].position.x - orig_verts[ia].position.x;
+		e1.j = orig_verts[ib].position.y - orig_verts[ia].position.y;
+		e1.k = orig_verts[ib].position.z - orig_verts[ia].position.z;
+		e2.i = orig_verts[ic].position.x - orig_verts[ia].position.x;
+		e2.j = orig_verts[ic].position.y - orig_verts[ia].position.y;
+		e2.k = orig_verts[ic].position.z - orig_verts[ia].position.z;
+		vec3_cross(&e1, &e2, &fn);
+		avg_n.i = orig_verts[ia].normal.i + orig_verts[ib].normal.i + orig_verts[ic].normal.i;
+		avg_n.j = orig_verts[ia].normal.j + orig_verts[ib].normal.j + orig_verts[ic].normal.j;
+		avg_n.k = orig_verts[ia].normal.k + orig_verts[ib].normal.k + orig_verts[ic].normal.k;
+		winding_accum += vec3_dot(&fn, &avg_n);
+	}
+	winding_sign = (winding_accum < 0.0f) ? -1.0f : 1.0f;
+
+	/* Weld strictly by (position, dominant_bone) across sharp normal & UV splits */
+	orig_vert_weld = (long *)malloc((size_t)orig_vcount * sizeof(long));
+	orig_weld_pos = (real_point3d *)malloc((size_t)orig_vcount * sizeof(*orig_weld_pos));
+	orig_weld_node = (short *)malloc((size_t)orig_vcount * sizeof(short));
+	if (!orig_vert_weld || !orig_weld_pos || !orig_weld_node)
+		goto cleanup;
+
+	orig_weld_count = build_position_bone_welds(orig_verts, orig_vcount,
+		MTESS_WELD_EPS, MTESS_WELD_CELL, orig_vert_weld, orig_weld_pos, orig_weld_node);
+	if (orig_weld_count <= 0)
+		goto cleanup;
+
+	while (edge_table_size < (unsigned long)orig_tcount * 8UL)
+		edge_table_size <<= 1;
+	edge_table_mask = edge_table_size - 1;
+
+	face_unit_n = (real_vector3d *)malloc((size_t)orig_tcount * sizeof(*face_unit_n));
+	tri_bones = (struct mtess_tri_bones *)malloc((size_t)orig_tcount * sizeof(*tri_bones));
+	bevel_edges = (struct mtess_bevel_edge *)calloc(edge_table_size, sizeof(*bevel_edges));
+	v_bev_count = (long *)calloc((size_t)orig_weld_count, sizeof(long));
+	v_corner_shift = (real_vector3d *)calloc((size_t)orig_weld_count, sizeof(*v_corner_shift));
+	v_corner_mid = (real_vector3d *)calloc((size_t)orig_weld_count, sizeof(*v_corner_mid));
+	v_band_min = (real *)malloc((size_t)orig_weld_count * sizeof(real));
+	if (!face_unit_n || !tri_bones || !bevel_edges || !v_bev_count ||
+		!v_corner_shift || !v_corner_mid || !v_band_min)
+	{
+		goto cleanup;
+	}
+	for (w = 0; w < orig_weld_count; w++)
+		v_band_min[w] = 1.0f;
+
+	for (t = 0; t < orig_tcount; t++)
+	{
+		long wa = orig_vert_weld[orig_tris[t * 3 + 0]];
+		long wb = orig_vert_weld[orig_tris[t * 3 + 1]];
+		long wc = orig_vert_weld[orig_tris[t * 3 + 2]];
+		real_vector3d e1, e2, fn;
+
+		compute_tri_bone_set(orig_weld_node[wa], orig_weld_node[wb], orig_weld_node[wc], &tri_bones[t]);
+		if (wa == wb || wb == wc || wa == wc)
+		{
+			face_unit_n[t].i = 0.0f;
+			face_unit_n[t].j = 0.0f;
+			face_unit_n[t].k = 0.0f;
+			continue;
+		}
+		e1.i = orig_weld_pos[wb].x - orig_weld_pos[wa].x;
+		e1.j = orig_weld_pos[wb].y - orig_weld_pos[wa].y;
+		e1.k = orig_weld_pos[wb].z - orig_weld_pos[wa].z;
+		e2.i = orig_weld_pos[wc].x - orig_weld_pos[wa].x;
+		e2.j = orig_weld_pos[wc].y - orig_weld_pos[wa].y;
+		e2.k = orig_weld_pos[wc].z - orig_weld_pos[wa].z;
+		vec3_cross(&e1, &e2, &fn);
+		fn.i *= winding_sign;
+		fn.j *= winding_sign;
+		fn.k *= winding_sign;
+		if (vec3_normalize(&fn) <= 1e-8f)
+		{
+			fn.i = 0.0f;
+			fn.j = 0.0f;
+			fn.k = 0.0f;
+		}
+		face_unit_n[t] = fn;
+
+		bevel_edge_insert(bevel_edges, edge_table_mask, wa, wb, wc, t);
+		bevel_edge_insert(bevel_edges, edge_table_mask, wb, wc, wa, t);
+		bevel_edge_insert(bevel_edges, edge_table_mask, wc, wa, wb, t);
+	}
+
+	/* Detect sharp convex silhouette edges and compute circular-arc fillet parameters */
+	for (slot = 0; slot < edge_table_size; slot++)
+	{
+		struct mtess_bevel_edge *e = &bevel_edges[slot];
+		real_vector3d const *fn0;
+		real_vector3d const *fn1;
+		real_point3d const *pa;
+		real_point3d const *pb;
+		real_point3d const *pc0;
+		real_point3d const *pc1;
+		real_vector3d dc0, dc1, middle;
+		real dot_fn, alt0, alt1, alt, elen, rad, half_cos, sagitta, shift_mag, band;
+
+		if (e->adj_count != 2 || e->tri[0] == NONE || e->tri[1] == NONE)
+			continue;
+		if (tri_bone_sets_differ(&tri_bones[e->tri[0]], &tri_bones[e->tri[1]]))
+			continue;
+
+		fn0 = &face_unit_n[e->tri[0]];
+		fn1 = &face_unit_n[e->tri[1]];
+		if (vec3_dot(fn0, fn0) < 0.5f || vec3_dot(fn1, fn1) < 0.5f)
+			continue;
+
+		dot_fn = vec3_dot(fn0, fn1);
+		if (dot_fn < -0.49f || dot_fn > 0.974f)
+			continue;
+
+		pa = &orig_weld_pos[e->w_lo];
+		pb = &orig_weld_pos[e->w_hi];
+		pc0 = &orig_weld_pos[e->opp_weld[0]];
+		pc1 = &orig_weld_pos[e->opp_weld[1]];
+
+		/* Strict convexity test on both adjacent faces (never bevel concave inner creases) */
+		dc0.i = pc0->x - pa->x; dc0.j = pc0->y - pa->y; dc0.k = pc0->z - pa->z;
+		dc1.i = pc1->x - pa->x; dc1.j = pc1->y - pa->y; dc1.k = pc1->z - pa->z;
+		if (vec3_dot(fn1, &dc0) >= -1e-6f || vec3_dot(fn0, &dc1) >= -1e-6f)
+			continue;
+
+		alt0 = point_to_line_altitude(pc0, pa, pb);
+		alt1 = point_to_line_altitude(pc1, pa, pb);
+		alt = (alt0 < alt1) ? alt0 : alt1;
+		if (alt < 0.00018f)
+			continue;
+
+		elen = (real)sqrt((double)((pb->x - pa->x) * (pb->x - pa->x) +
+			(pb->y - pa->y) * (pb->y - pa->y) + (pb->z - pa->z) * (pb->z - pa->z)));
+		if (elen < 1e-6f)
+			continue;
+
+		middle.i = fn0->i + fn1->i;
+		middle.j = fn0->j + fn1->j;
+		middle.k = fn0->k + fn1->k;
+		if (vec3_normalize(&middle) <= 1e-6f)
+			continue;
+
+		rad = 0.00135f;
+		if (0.18f * alt < rad) rad = 0.18f * alt;
+		if (0.11f * elen < rad) rad = 0.11f * elen;
+
+		half_cos = (real)sqrt((double)(0.5f * (1.0f + dot_fn)));
+		if (half_cos < 0.15f)
+			half_cos = 0.15f;
+		sagitta = rad * (1.0f / half_cos - 1.0f);
+		shift_mag = (sagitta < 0.00072f) ? sagitta : 0.00072f;
+
+		band = 0.00175f;
+		if (0.36f * alt < band)
+			band = 0.36f * alt;
+		if (band < 0.00014f)
+			band = 0.00014f;
+
+		e->is_beveled = TRUE;
+		e->middle = middle;
+		e->shift.i = -middle.i * shift_mag;
+		e->shift.j = -middle.j * shift_mag;
+		e->shift.k = -middle.k * shift_mag;
+		e->band = band;
+		beveled_edge_count++;
+
+		v_bev_count[e->w_lo]++;
+		v_corner_shift[e->w_lo].i += e->shift.i;
+		v_corner_shift[e->w_lo].j += e->shift.j;
+		v_corner_shift[e->w_lo].k += e->shift.k;
+		v_corner_mid[e->w_lo].i += middle.i;
+		v_corner_mid[e->w_lo].j += middle.j;
+		v_corner_mid[e->w_lo].k += middle.k;
+		if (band < v_band_min[e->w_lo])
+			v_band_min[e->w_lo] = band;
+
+		v_bev_count[e->w_hi]++;
+		v_corner_shift[e->w_hi].i += e->shift.i;
+		v_corner_shift[e->w_hi].j += e->shift.j;
+		v_corner_shift[e->w_hi].k += e->shift.k;
+		v_corner_mid[e->w_hi].i += middle.i;
+		v_corner_mid[e->w_hi].j += middle.j;
+		v_corner_mid[e->w_hi].k += middle.k;
+		if (band < v_band_min[e->w_hi])
+			v_band_min[e->w_hi] = band;
+	}
+
+	if (beveled_edge_count == 0)
+		goto cleanup;
+
+	for (w = 0; w < orig_weld_count; w++)
+	{
+		if (v_bev_count[w] > 0)
+		{
+			real inv_c = 1.0f / (real)v_bev_count[w];
+
+			v_corner_shift[w].i *= inv_c;
+			v_corner_shift[w].j *= inv_c;
+			v_corner_shift[w].k *= inv_c;
+			vec3_ensure_unit(&v_corner_mid[w], 0.0f, 0.0f, 1.0f);
+		}
+	}
+
+	/* Choose adaptive selective K respecting strict vertex/triangle budgets */
+	step_k = (orig_tcount <= 1300) ? 4 : ((orig_tcount <= 2500) ? 3 : 2);
+	while (step_k >= 2)
+	{
+		long est_v = 0, est_t = 0;
+
+		for (t = 0; t < orig_tcount; t++)
+		{
+			int bc = (v_bev_count[orig_vert_weld[orig_tris[t * 3 + 0]]] > 0 ? 1 : 0) +
+				(v_bev_count[orig_vert_weld[orig_tris[t * 3 + 1]]] > 0 ? 1 : 0) +
+				(v_bev_count[orig_vert_weld[orig_tris[t * 3 + 2]]] > 0 ? 1 : 0);
+
+			if (bc == 0)
+			{
+				est_v += 3;
+				est_t += 1;
+			}
+			else if (bc == 1)
+			{
+				est_v += 2 * step_k + 1;
+				est_t += 2 * step_k - 1;
+			}
+			else
+			{
+				est_v += ((step_k + 1) * (step_k + 2)) / 2;
+				est_t += step_k * step_k;
+			}
+		}
+		if (est_v <= MTESS_MAX_SUBDIV_VERTS && est_t <= MTESS_MAX_SUBDIV_TRIS)
+		{
+			sub_vcount = est_v;
+			sub_tcount = est_t;
+			break;
+		}
+		step_k--;
+	}
+	if (step_k < 2 || sub_vcount <= 0 || sub_tcount <= 0)
+		goto cleanup;
+
+	sub_verts = (struct model_vertex_uncompressed *)malloc((size_t)sub_vcount * sizeof(*sub_verts));
+	sub_base_pos = (real_point3d *)malloc((size_t)sub_vcount * sizeof(*sub_base_pos));
+	sub_delta = (real_vector3d *)malloc((size_t)sub_vcount * sizeof(*sub_delta));
+	sub_tris = (unsigned short *)malloc((size_t)sub_tcount * 3UL * sizeof(unsigned short));
+	sub_tri_orig = (long *)malloc((size_t)sub_tcount * sizeof(long));
+	if (!sub_verts || !sub_base_pos || !sub_delta || !sub_tris || !sub_tri_orig)
+		goto cleanup;
+
+	/* Selective watertight triangulation & fillet evaluation */
+	v_cur = 0;
+	t_cur = 0;
+	for (t = 0; t < orig_tcount; t++)
+	{
+		unsigned short raw_idx[3];
+		int bc, rot = 0, k;
+		unsigned short ia, ib, ic;
+		long tri_w[3];
+		boolean bev[3];
+		struct mtess_bevel_edge const *tri_edges[3];
+		real tri_alts[3];
+		struct model_vertex_uncompressed const *va;
+		struct model_vertex_uncompressed const *vb;
+		struct model_vertex_uncompressed const *vc;
+
+		raw_idx[0] = orig_tris[t * 3 + 0];
+		raw_idx[1] = orig_tris[t * 3 + 1];
+		raw_idx[2] = orig_tris[t * 3 + 2];
+		bc = (v_bev_count[orig_vert_weld[raw_idx[0]]] > 0 ? 1 : 0) +
+			(v_bev_count[orig_vert_weld[raw_idx[1]]] > 0 ? 1 : 0) +
+			(v_bev_count[orig_vert_weld[raw_idx[2]]] > 0 ? 1 : 0);
+
+		/* For Case 1, rotate so the single beveled vertex sits at local slot 0 (preserving winding) */
+		if (bc == 1)
+		{
+			if (v_bev_count[orig_vert_weld[raw_idx[1]]] > 0)
+				rot = 1;
+			else if (v_bev_count[orig_vert_weld[raw_idx[2]]] > 0)
+				rot = 2;
+		}
+		ia = raw_idx[rot];
+		ib = raw_idx[(rot + 1) % 3];
+		ic = raw_idx[(rot + 2) % 3];
+		va = &orig_verts[ia];
+		vb = &orig_verts[ib];
+		vc = &orig_verts[ic];
+		tri_w[0] = orig_vert_weld[ia];
+		tri_w[1] = orig_vert_weld[ib];
+		tri_w[2] = orig_vert_weld[ic];
+		bev[0] = (v_bev_count[tri_w[0]] > 0);
+		bev[1] = (v_bev_count[tri_w[1]] > 0);
+		bev[2] = (v_bev_count[tri_w[2]] > 0);
+
+		if (bc == 0)
+		{
+			/* Case 0: Un-beveled interior/flat triangle -> kept as 1 untouched triangle */
+			unsigned short base_v = (unsigned short)v_cur;
+
+			sub_verts[v_cur] = *va;
+			sub_base_pos[v_cur] = va->position;
+			v_cur++;
+			sub_verts[v_cur] = *vb;
+			sub_base_pos[v_cur] = vb->position;
+			v_cur++;
+			sub_verts[v_cur] = *vc;
+			sub_base_pos[v_cur] = vc->position;
+			v_cur++;
+
+			sub_tris[t_cur * 3 + 0] = base_v;
+			sub_tris[t_cur * 3 + 1] = (unsigned short)(base_v + 1);
+			sub_tris[t_cur * 3 + 2] = (unsigned short)(base_v + 2);
+			sub_tri_orig[t_cur++] = t;
+			continue;
+		}
+
+		tri_edges[0] = bevel_edge_find(bevel_edges, edge_table_mask, tri_w[0], tri_w[1]);
+		tri_edges[1] = bevel_edge_find(bevel_edges, edge_table_mask, tri_w[1], tri_w[2]);
+		tri_edges[2] = bevel_edge_find(bevel_edges, edge_table_mask, tri_w[2], tri_w[0]);
+		tri_alts[0] = point_to_line_altitude(&vc->position, &va->position, &vb->position);
+		tri_alts[1] = point_to_line_altitude(&va->position, &vb->position, &vc->position);
+		tri_alts[2] = point_to_line_altitude(&vb->position, &vc->position, &va->position);
+
+		if (bc == 1)
+		{
+			/* Case 1: Only vertex A (slot 0) is beveled; edge BC stays unsplit (0 T-junctions) */
+			unsigned short v_apex = (unsigned short)v_cur;
+			unsigned short ab_v[8], ac_v[8];
+
+			eval_bevel_subvertex(va, vb, vc, tri_w, tri_edges, tri_alts,
+				v_bev_count, v_corner_shift, v_corner_mid, v_band_min,
+				1.0f, 0.0f, 0.0f, &sub_verts[v_cur], &sub_base_pos[v_cur]);
+			v_cur++;
+
+			for (k = 1; k <= step_k; k++)
+			{
+				real s = bevel_edge_param(k, step_k, TRUE, FALSE);
+
+				ab_v[k] = (unsigned short)v_cur;
+				eval_bevel_subvertex(va, vb, vc, tri_w, tri_edges, tri_alts,
+					v_bev_count, v_corner_shift, v_corner_mid, v_band_min,
+					1.0f - s, s, 0.0f, &sub_verts[v_cur], &sub_base_pos[v_cur]);
+				v_cur++;
+
+				ac_v[k] = (unsigned short)v_cur;
+				eval_bevel_subvertex(va, vb, vc, tri_w, tri_edges, tri_alts,
+					v_bev_count, v_corner_shift, v_corner_mid, v_band_min,
+					1.0f - s, 0.0f, s, &sub_verts[v_cur], &sub_base_pos[v_cur]);
+				v_cur++;
+			}
+
+			sub_tris[t_cur * 3 + 0] = v_apex;
+			sub_tris[t_cur * 3 + 1] = ab_v[1];
+			sub_tris[t_cur * 3 + 2] = ac_v[1];
+			sub_tri_orig[t_cur++] = t;
+
+			for (k = 1; k < step_k; k++)
+			{
+				sub_tris[t_cur * 3 + 0] = ab_v[k];
+				sub_tris[t_cur * 3 + 1] = ab_v[k + 1];
+				sub_tris[t_cur * 3 + 2] = ac_v[k + 1];
+				sub_tri_orig[t_cur++] = t;
+
+				sub_tris[t_cur * 3 + 0] = ab_v[k];
+				sub_tris[t_cur * 3 + 1] = ac_v[k + 1];
+				sub_tris[t_cur * 3 + 2] = ac_v[k];
+				sub_tri_orig[t_cur++] = t;
+			}
+		}
+		else
+		{
+			/* Case 2 & Case 3: K x K grid with exact boundary-matched edge_param spacing */
+			unsigned short grid[6][6];
+			long iy, ix;
+
+			for (iy = 0; iy <= step_k; iy++)
+			{
+				for (ix = 0; ix <= step_k - iy; ix++)
+				{
+					long iz = step_k - ix - iy;
+					real w0, w1, w2;
+
+					if (iz == 0)
+					{
+						/* Edge AB: ix goes step_k..0, iy goes 0..step_k */
+						real s = bevel_edge_param(iy, step_k, bev[0], bev[1]);
+
+						w0 = 1.0f - s;
+						w1 = s;
+						w2 = 0.0f;
+					}
+					else if (iy == 0)
+					{
+						/* Edge AC: ix goes step_k..0, iz goes 0..step_k */
+						real s = bevel_edge_param(iz, step_k, bev[0], bev[2]);
+
+						w0 = 1.0f - s;
+						w1 = 0.0f;
+						w2 = s;
+					}
+					else if (ix == 0)
+					{
+						/* Edge BC: iy goes step_k..0, iz goes 0..step_k */
+						real s = bevel_edge_param(iz, step_k, bev[1], bev[2]);
+
+						w0 = 0.0f;
+						w1 = 1.0f - s;
+						w2 = s;
+					}
+					else
+					{
+						/* Strictly interior grid point: smooth bevel-biased barycentrics */
+						real q0 = (real)pow((double)((real)ix / (real)step_k), 1.6);
+						real q1 = (real)pow((double)((real)iy / (real)step_k), 1.6);
+						real q2 = (real)pow((double)((real)iz / (real)step_k), 1.6);
+						real qs = q0 + q1 + q2;
+
+						w0 = q0 / qs;
+						w1 = q1 / qs;
+						w2 = q2 / qs;
+					}
+
+					grid[iy][ix] = (unsigned short)v_cur;
+					eval_bevel_subvertex(va, vb, vc, tri_w, tri_edges, tri_alts,
+						v_bev_count, v_corner_shift, v_corner_mid, v_band_min,
+						w0, w1, w2, &sub_verts[v_cur], &sub_base_pos[v_cur]);
+					v_cur++;
+				}
+			}
+
+			for (iy = 0; iy < step_k; iy++)
+			{
+				for (ix = 0; ix < step_k - iy; ix++)
+				{
+					/* Preserve original CCW/CW orientation: (ix,iy) -> (ix-1,iy+1) along AB, (ix,iy) -> (ix-1,iy) along AC */
+					/* Note: vertex A=(step_k,0), B=(0,step_k), C=(0,0) -> (ix+1,iy), (ix,iy+1), (ix,iy) matches (A,B,C)! */
+					sub_tris[t_cur * 3 + 0] = grid[iy][ix + 1];
+					sub_tris[t_cur * 3 + 1] = grid[iy + 1][ix];
+					sub_tris[t_cur * 3 + 2] = grid[iy][ix];
+					sub_tri_orig[t_cur++] = t;
+
+					if (ix + iy + 1 < step_k)
+					{
+						sub_tris[t_cur * 3 + 0] = grid[iy][ix + 1];
+						sub_tris[t_cur * 3 + 1] = grid[iy + 1][ix + 1];
+						sub_tris[t_cur * 3 + 2] = grid[iy + 1][ix];
+						sub_tri_orig[t_cur++] = t;
+					}
+				}
+			}
+		}
+	}
+
+	sub_vcount = v_cur;
+	sub_tcount = t_cur;
+
+	/* Group sub-vertices by (base_pos, dominant_bone) for watertight anti-fold back-off */
+	for (i = 0; i < sub_vcount; i++)
+	{
+		sub_delta[i].i = sub_verts[i].position.x - sub_base_pos[i].x;
+		sub_delta[i].j = sub_verts[i].position.y - sub_base_pos[i].y;
+		sub_delta[i].k = sub_verts[i].position.z - sub_base_pos[i].z;
+		/* Temporarily restore base_pos so build_position_bone_welds groups coincident seam verts */
+		sub_verts[i].position = sub_base_pos[i];
+	}
+
+	sub_vert_group = (long *)malloc((size_t)sub_vcount * sizeof(long));
+	sub_group_pos = (real_point3d *)malloc((size_t)sub_vcount * sizeof(*sub_group_pos));
+	sub_group_node = (short *)malloc((size_t)sub_vcount * sizeof(short));
+	if (!sub_vert_group || !sub_group_pos || !sub_group_node)
+		goto cleanup;
+
+	sub_group_count = build_position_bone_welds(sub_verts, sub_vcount,
+		MTESS_WELD_EPS, MTESS_WELD_CELL, sub_vert_group, sub_group_pos, sub_group_node);
+	if (sub_group_count <= 0)
+		goto cleanup;
+
+	group_scale = (real *)malloc((size_t)sub_group_count * sizeof(real));
+	if (!group_scale)
+		goto cleanup;
+	for (i = 0; i < sub_group_count; i++)
+		group_scale[i] = 1.0f;
+
+	for (i = 0; i < sub_vcount; i++)
+	{
+		sub_verts[i].position.x = sub_base_pos[i].x + sub_delta[i].i;
+		sub_verts[i].position.y = sub_base_pos[i].y + sub_delta[i].j;
+		sub_verts[i].position.z = sub_base_pos[i].z + sub_delta[i].k;
+	}
+
+	/* Watertight group back-off guaranteeing ZERO inverted or folded triangles */
+	for (step = 0; step < 16; step++)
+	{
+		boolean any_bad = FALSE;
+
+		for (t = 0; t < sub_tcount; t++)
+		{
+			unsigned short i0 = sub_tris[t * 3 + 0];
+			unsigned short i1 = sub_tris[t * 3 + 1];
+			unsigned short i2 = sub_tris[t * 3 + 2];
+			real_vector3d const *fn = &face_unit_n[sub_tri_orig[t]];
+			real_vector3d be1, be2, bcr, e1, e2, cr;
+			real base_area, cur_area;
+
+			be1.i = sub_base_pos[i1].x - sub_base_pos[i0].x;
+			be1.j = sub_base_pos[i1].y - sub_base_pos[i0].y;
+			be1.k = sub_base_pos[i1].z - sub_base_pos[i0].z;
+			be2.i = sub_base_pos[i2].x - sub_base_pos[i0].x;
+			be2.j = sub_base_pos[i2].y - sub_base_pos[i0].y;
+			be2.k = sub_base_pos[i2].z - sub_base_pos[i0].z;
+			vec3_cross(&be1, &be2, &bcr);
+			base_area = vec3_dot(&bcr, fn) * winding_sign;
+
+			e1.i = sub_verts[i1].position.x - sub_verts[i0].position.x;
+			e1.j = sub_verts[i1].position.y - sub_verts[i0].position.y;
+			e1.k = sub_verts[i1].position.z - sub_verts[i0].position.z;
+			e2.i = sub_verts[i2].position.x - sub_verts[i0].position.x;
+			e2.j = sub_verts[i2].position.y - sub_verts[i0].position.y;
+			e2.k = sub_verts[i2].position.z - sub_verts[i0].position.z;
+			vec3_cross(&e1, &e2, &cr);
+			cur_area = vec3_dot(&cr, fn) * winding_sign;
+
+			if (base_area > 1e-12f && cur_area < base_area * 0.24f)
+			{
+				group_scale[sub_vert_group[i0]] *= 0.45f;
+				group_scale[sub_vert_group[i1]] *= 0.45f;
+				group_scale[sub_vert_group[i2]] *= 0.45f;
+				any_bad = TRUE;
+			}
+		}
+
+		if (!any_bad)
+			break;
+
+		for (i = 0; i < sub_vcount; i++)
+		{
+			real sc = group_scale[sub_vert_group[i]];
+
+			sub_verts[i].position.x = sub_base_pos[i].x + sub_delta[i].i * sc;
+			sub_verts[i].position.y = sub_base_pos[i].y + sub_delta[i].j * sc;
+			sub_verts[i].position.z = sub_base_pos[i].z + sub_delta[i].k * sc;
+		}
+	}
+
+	/* Repack in original vertex format and swap buffers (shared by primary raster & RT BLAS!) */
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+		vb_bytes = (unsigned long)sub_vcount * (unsigned long)sizeof(struct model_vertex_compressed);
+	else
+		vb_bytes = (unsigned long)sub_vcount * (unsigned long)sizeof(struct model_vertex_uncompressed);
+	ib_bytes = (unsigned long)sub_tcount * 3UL * (unsigned long)sizeof(unsigned short);
+
+	vb_mem = geometry_mem_alloc(vb_bytes, &vb_contiguous);
+	ib_mem = geometry_mem_alloc(ib_bytes, &ib_contiguous);
+	if (!vb_mem || !ib_mem)
+		goto cleanup;
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			sub_vcount,
+			vb_mem,
+			(long)vb_bytes,
+			sub_verts,
+			sub_vcount * (long)sizeof(struct model_vertex_uncompressed));
+	}
+	else
+	{
+		memcpy(vb_mem, sub_verts, (size_t)vb_bytes);
+	}
+	memcpy(ib_mem, sub_tris, (size_t)ib_bytes);
+
+	snprintf(geo_name, sizeof(geo_name), "fp_bevel vb %ld", g_backup_count);
+	d3d8_geometry_named(vb_mem, vb_bytes, geo_name);
+	snprintf(geo_name, sizeof(geo_name), "fp_bevel ib %ld", g_backup_count);
+	d3d8_geometry_named(ib_mem, ib_bytes, geo_name);
+
+	if (!rasterizer_vertex_buffer_new(&new_vb, orig_vtype, sub_vcount, vb_mem, (long)vb_bytes) ||
+		!rasterizer_triangle_buffer_new(&new_ib, _triangle_buffer_type_triangles, sub_tcount, ib_mem))
+	{
+		if (new_ib.hardware_format)
+			rasterizer_triangle_buffer_delete(&new_ib);
+		if (new_vb.hardware_format)
+			rasterizer_vertex_buffer_delete(&new_vb);
+		goto cleanup;
+	}
+
+	{
+		struct mtess_backup *b = &g_backups[g_backup_count++];
+
+		b->part = part;
+		b->orig_vertex_buffer = part->vertex_buffer;
+		b->orig_triangle_buffer = part->triangle_buffer;
+		b->vb_mem = vb_mem;
+		b->vb_contiguous = vb_contiguous;
+		b->ib_mem = ib_mem;
+		b->ib_contiguous = ib_contiguous;
+
+		part->vertex_buffer = new_vb;
+		part->triangle_buffer = new_ib;
+	}
+
+	vb_mem = NULL;
+	ib_mem = NULL;
+	*out_old_tris = orig_tcount;
+	*out_new_tris = sub_tcount;
+	*out_beveled_edges = beveled_edge_count;
+	ok = TRUE;
+
+cleanup:
+	if (vb_mem)
+	{
+		d3d8_geometry_unnamed(vb_mem);
+		geometry_mem_free(vb_mem, vb_contiguous);
+	}
+	if (ib_mem)
+	{
+		d3d8_geometry_unnamed(ib_mem);
+		geometry_mem_free(ib_mem, ib_contiguous);
+	}
+	safe_free(group_scale);
+	safe_free(sub_group_node);
+	safe_free(sub_group_pos);
+	safe_free(sub_vert_group);
+	safe_free(sub_tri_orig);
+	safe_free(sub_tris);
+	safe_free(sub_delta);
+	safe_free(sub_base_pos);
+	safe_free(sub_verts);
+	safe_free(v_band_min);
+	safe_free(v_corner_mid);
+	safe_free(v_corner_shift);
+	safe_free(v_bev_count);
+	safe_free(bevel_edges);
+	safe_free(tri_bones);
+	safe_free(face_unit_n);
+	safe_free(orig_weld_node);
+	safe_free(orig_weld_pos);
+	safe_free(orig_vert_weld);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
 /* ---------- public code */
 
 void model_tessellate_tags_loaded(void)
 {
 	long tag_idx;
 	long smoothed_parts = 0;
+	long beveled_parts = 0;
+	long total_beveled_edges = 0;
 	long smoothed_models = 0;
 	long total_old_tris = 0;
 	long total_new_tris = 0;
@@ -1930,6 +3257,7 @@ void model_tessellate_tags_loaded(void)
 		struct cache_file_tag_instance const *inst = &global_tag_instances[tag_idx];
 		struct model *model;
 		boolean shader_skip[MAXIMUM_SHADERS_PER_MODEL];
+		boolean shader_organic[MAXIMUM_SHADERS_PER_MODEL];
 		boolean model_had_smoothed = FALSE;
 		int target_kind;
 		long s_idx, r_idx;
@@ -1958,6 +3286,7 @@ void model_tessellate_tags_loaded(void)
 			char const *sname = NULL;
 
 			shader_skip[s_idx] = FALSE;
+			shader_organic[s_idx] = FALSE;
 			if (!sref)
 			{
 				shader_skip[s_idx] = TRUE;
@@ -1978,6 +3307,15 @@ void model_tessellate_tags_loaded(void)
 
 			if (!shader_skip[s_idx] && sname && shader_name_should_skip(sname))
 				shader_skip[s_idx] = TRUE;
+
+			if (!shader_skip[s_idx] && sname && target_kind == _mtess_target_fp_hard_surface)
+			{
+				char folded_s[256];
+
+				fold_tag_name(sname, folded_s, sizeof(folded_s));
+				if (strstr(folded_s, "rubber") != NULL)
+					shader_organic[s_idx] = TRUE;
+			}
 		}
 
 		/* Inspect high-detail geometries (super-high [4] and high [3]) */
@@ -2044,7 +3382,20 @@ void model_tessellate_tags_loaded(void)
 							continue;
 						}
 
-						if (process_model_part(part, &old_tris, &new_tris))
+						if (target_kind == _mtess_target_fp_hard_surface && !shader_organic[part->shader_index])
+						{
+							long part_bevel_edges = 0;
+
+							if (process_hard_surface_bevel_part(part, &old_tris, &new_tris, &part_bevel_edges))
+							{
+								beveled_parts++;
+								total_beveled_edges += part_bevel_edges;
+								total_old_tris += old_tris;
+								total_new_tris += new_tris;
+								model_had_smoothed = TRUE;
+							}
+						}
+						else if (process_model_part(part, &old_tris, &new_tris))
 						{
 							smoothed_parts++;
 							total_old_tris += old_tris;
@@ -2060,10 +3411,10 @@ void model_tessellate_tags_loaded(void)
 			smoothed_models++;
 	}
 
-	if (smoothed_parts > 0)
+	if (smoothed_parts > 0 || beveled_parts > 0)
 	{
-		platform_log("model_tessellate: smoothed %ld parts across %ld models (%ld -> %ld tris)",
-			smoothed_parts, smoothed_models, total_old_tris, total_new_tris);
+		platform_log("model_tessellate: smoothed %ld parts, beveled %ld FP hard-surface parts (%ld convex edges) across %ld models (%ld -> %ld tris)",
+			smoothed_parts, beveled_parts, total_beveled_edges, smoothed_models, total_old_tris, total_new_tris);
 	}
 }
 

@@ -640,7 +640,9 @@ static struct xgpu_vulkan_image *surface_synth_build_edge_mask(const struct xgpu
 			s->links[0].fn[1] * s->links[1].fn[1] +
 			s->links[0].fn[2] * s->links[1].fn[2];
 		angle = sqrtf(fmaxf(0.0f, (1.0f - ndot) * 0.5f));
-		if (angle < 0.26f)
+		/* Threshold 0.13 captures both raw 90-deg creases AND Phase 3 multi-strip beveled fillets
+		 * (~16..26 deg per strip) while keeping flat panels (angle ~ 0) completely clean. */
+		if (angle < 0.13f)
 			continue;
 		sharp_edges++;
 
@@ -655,9 +657,10 @@ static struct xgpu_vulkan_image *surface_synth_build_edge_mask(const struct xgpu
 			};
 			/* mode 0 = convex sharp edge (wear), mode 1 = concave inner crease (cavity AO) */
 			int mode = (dc[0] * other->fn[0] + dc[1] * other->fn[1] + dc[2] * other->fn[2]) > 0.0f ? 1 : 0;
-			float radius = mode ? 1.7f : 1.1f;
+			float radius = mode ? 1.7f : 1.15f;
+			float w = smoothstep_f(0.11f, 0.32f, angle) * fmaxf(angle, 0.48f);
 
-			rasterize_edge_segment(mask_rg, SURFACE_EDGE_MASK_SIZE, mode, cur->uva, cur->uvb, angle, radius);
+			rasterize_edge_segment(mask_rg, SURFACE_EDGE_MASK_SIZE, mode, cur->uva, cur->uvb, w, radius);
 		}
 	}
 	free(table);
