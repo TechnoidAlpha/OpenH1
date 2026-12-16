@@ -503,6 +503,7 @@ this map, world_rt_material_of) */
 	unsigned int sent_weather_flags;
 	unsigned int sent_blast_count;
 	unsigned int sent_vol_effect_count;
+	unsigned int sent_blood_decal_count;
 	int sent_sky_atmo;
 	unsigned int sent_sky_atmo_gen;
 	unsigned int sent_sky_atmo_flags;
@@ -4889,6 +4890,20 @@ void world_rt_frame(unsigned long frame)
 		}
 	}
 	{
+		extern unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned int maximum, int enable);
+		static struct world_rt_blood_decal blood_decals[WORLD_RT_BLOOD_DECALS];
+		char const *blood_env = getenv("HALO_PBR_BLOOD");
+		int blood_on = lt_lights_pass_on() && (!blood_env || !*blood_env || atoi(blood_env) != 0);
+		unsigned int blood_count = rasterizer_decals_port_collect_blood_pbr(
+			blood_decals, WORLD_RT_BLOOD_DECALS, blood_on);
+
+		if (blood_count > 0 || world_rt.sent_blood_decal_count > 0)
+		{
+			halo_world_rt_blood_decals(blood_count ? blood_decals : NULL, blood_count);
+			world_rt.sent_blood_decal_count = blood_count;
+		}
+	}
+	{
 		extern int sky_planets_build_atmo(struct world_rt_sky_atmo *out);
 		struct world_rt_sky_atmo sky_atmo;
 		int sky_atmo_ok = sky_planets_build_atmo(&sky_atmo);
@@ -5058,6 +5073,16 @@ void world_rt_map_unloaded(void)
 	{
 		halo_world_rt_vol_effects(NULL, 0);
 		world_rt.sent_vol_effect_count = 0;
+	}
+	{
+		extern unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned int maximum, int enable);
+
+		rasterizer_decals_port_collect_blood_pbr(NULL, 0u, 0);
+	}
+	if (world_rt.sent_blood_decal_count > 0)
+	{
+		halo_world_rt_blood_decals(NULL, 0);
+		world_rt.sent_blood_decal_count = 0;
 	}
 	if (world_rt.sent_sky_atmo)
 	{

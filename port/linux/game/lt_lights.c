@@ -1047,10 +1047,12 @@ static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light 
 		}
 		out->carrier_exists = object != NULL;
 		out->carrier_projectile = object && object->object.type == _object_type_projectile;
-		out->carrier_vehicle = object && object->object.type == _object_type_vehicle;
+		/* bit 0: vehicle (headlight), bit 1: weapon/biped (third-person / AI handheld flashlight) */
+		out->carrier_vehicle = (object && object->object.type == _object_type_vehicle ? 1u : 0u) |
+			(object && (object->object.type == _object_type_weapon || object->object.type == _object_type_biped) ? 2u : 0u);
 		/* (a vehicle's headlight: a spot through a gel on it, not a
 		flashlight; lt_lights_build.c's XGPU_LT_LIGHT_HEADLIGHT) */
-		if (out->carrier_vehicle && out->has_gel && out->gel_index != NONE && !(light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT))
+		if ((out->carrier_vehicle & 1u) && out->has_gel && out->gel_index != NONE && !(light->flags & HALO_DYNAMIC_LIGHT_FLASHLIGHT))
 			out->lamp_count = lt_headlight_lamps(carrier, light->position, out->gel_forward, out->lamps);
 		/* (the carrier's own instances, dynamic_lights_owner's) */
 		out->carrier_owner = object ? (unsigned int)world_rt_owner(world_proxies_source_rays_object(carrier)) : 0;

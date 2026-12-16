@@ -247,6 +247,11 @@ vec3 vol_smoke_light(vec3 center, vec3 ray_dir)
 }
 
 // 3-octave analytical 3D electric arc displacement pinned cleanly to 0 at s = 0 and s = 1.
+float vol_tri_wave(float x)
+{
+    return abs(fract(x) * 2.0 - 1.0) * 2.0 - 1.0;
+}
+
 vec3 vol_arc_point(vec3 p0, vec3 p1, vec3 bu, vec3 bv, float s, uint seed, float phase, float amp)
 {
     vec3 base = mix(p0, p1, s);
@@ -254,18 +259,18 @@ vec3 vol_arc_point(vec3 p0, vec3 p1, vec3 bu, vec3 bv, float s, uint seed, float
     if (env <= 1.0e-4 || amp <= 1.0e-5)
         return base;
 
-    float k0 = fract(float(seed & 0xFFFFu) * 0.007919) * 6.2831853;
-    float k1 = fract(float((seed >> 8u) & 0xFFFFu) * 0.011317) * 6.2831853;
-    float k2 = fract(float((seed >> 16u) & 0xFFFFu) * 0.015731) * 6.2831853;
-    float hum = phase * 18.0;
+    float k0 = fract(float(seed & 0xFFFFu) * 0.007919);
+    float k1 = fract(float((seed >> 8u) & 0xFFFFu) * 0.011317);
+    float k2 = fract(float((seed >> 16u) & 0xFFFFu) * 0.015731);
+    float hum = floor(phase * 14.0) * 0.37 + fract(phase * 14.0) * 0.08;
 
-    // Sharp triangular/jagged waveform harmonics for crisp lightning kinks
-    float du = 0.55 * sin(s * 6.2831853 * 1.5 + k0 + hum * 0.12)
-             + 0.30 * sin(s * 6.2831853 * 3.5 + k1 - hum * 0.25)
-             + 0.15 * sin(s * 6.2831853 * 7.5 + k2 + hum * 0.45);
-    float dv = 0.55 * cos(s * 6.2831853 * 1.7 + k1 - hum * 0.14)
-             + 0.30 * cos(s * 6.2831853 * 3.9 + k2 + hum * 0.28)
-             + 0.15 * cos(s * 6.2831853 * 8.1 + k0 - hum * 0.40);
+    // Sharp jagged electric kinks (triangle-wave harmonics) instead of smooth sine noodles
+    float du = 0.50 * vol_tri_wave(s * 2.3 + k0 + hum * 0.31)
+             + 0.32 * vol_tri_wave(s * 5.7 + k1 - hum * 0.67)
+             + 0.18 * vol_tri_wave(s * 11.3 + k2 + hum * 1.13);
+    float dv = 0.50 * vol_tri_wave(s * 2.7 + k1 - hum * 0.41)
+             + 0.32 * vol_tri_wave(s * 6.1 + k2 + hum * 0.79)
+             + 0.18 * vol_tri_wave(s * 12.7 + k0 - hum * 1.27);
 
     return base + (bu * du + bv * dv) * (amp * env);
 }
@@ -585,12 +590,12 @@ void main()
             vec3 bv = cross(u_dir, bu);
             float amp = max(e.param, 0.01);
 
-            // Fast 6-segment analytical 3D jagged lightning polyline closest approach
+            // Crisp 10-segment analytical 3D jagged lightning polyline closest approach
             float best_d2 = 1.0e30;
             float best_t = 1.0e30;
             float best_s = 0.0;
             vec3 prev_v = e.p0;
-            const int ARC_SEGS = 6;
+            const int ARC_SEGS = 10;
             const float inv_segs = 1.0 / float(ARC_SEGS);
             for (int k = 1; k <= ARC_SEGS; ++k)
             {
@@ -610,10 +615,10 @@ void main()
             if (best_t <= 0.02 || best_t >= t_surf + 0.5)
                 continue;
 
-            float r_raw = max(mix(e.r0, e.r1, best_s), 0.005);
-            float r_aa = max(r_raw, best_t * inv_res_y);
+            float r_raw = max(mix(e.r0, e.r1, best_s), 0.004);
+            float r_aa = max(r_raw, best_t * inv_res_y * 0.9);
             float aa_energy = r_raw / r_aa;
-            float r_aura = r_aa * 4.2;
+            float r_aura = r_aa * 2.8;
             if (best_d2 >= r_aura * r_aura)
                 continue;
 
@@ -626,14 +631,14 @@ void main()
                 continue;
 
             float q2 = best_d2 / (r_aa * r_aa);
-            float core = exp(-q2 * 2.8);
-            float aura = 0.45 * exp(-q2 * 0.28) * smoothstep(17.64, 4.0, q2);
-            // Subtle high-frequency electric crackle along arc length
-            float flicker = 0.85 + 0.25 * sin(best_s * 31.4159 + e.phase * 42.0 + float(e.seed & 255u));
+            float core = exp(-q2 * 3.4);
+            float aura = 0.22 * exp(-q2 * 0.45) * smoothstep(7.84, 2.2, q2);
+            // High-frequency electric crackle along arc length
+            float flicker = 0.78 + 0.34 * sin(best_s * 43.98 + e.phase * 52.0 + float(e.seed & 255u));
             vec3 col = max(mix(e.color0, e.color1, best_s), vec3(0.0));
             float peak_c = max(col.r, max(col.g, col.b));
-            vec3 core_col = mix(col, vec3(peak_c * 1.35 + 0.25), 0.72);
-            vec3 rad = (core_col * (core * 1.85) + col * aura) * (alpha * depth_fade * aa_energy * flicker);
+            vec3 core_col = mix(col, vec3(peak_c * 1.15 + 0.20), 0.76);
+            vec3 rad = (core_col * (core * 1.45) + col * aura) * (alpha * depth_fade * aa_energy * flicker);
 
             accum_rgb += T * rad;
         }

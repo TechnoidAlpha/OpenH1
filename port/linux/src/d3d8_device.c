@@ -1307,6 +1307,17 @@ void halo_world_rt_sky_atmo(struct world_rt_sky_atmo const *atmo)
 		xgpu_backend_world_rt_sky_atmo(atmo);
 }
 
+_Static_assert(sizeof(struct world_rt_blood_decal) == sizeof(struct xgpu_world_rt_blood_decal) &&
+	offsetof(struct world_rt_blood_decal, slab_depth) == offsetof(struct xgpu_world_rt_blood_decal, slab_depth) &&
+	WORLD_RT_BLOOD_DECALS == XGPU_WORLD_RT_BLOOD_DECALS,
+	"the renderer's world-space PBR blood decals");
+
+void halo_world_rt_blood_decals(struct world_rt_blood_decal const *decals, unsigned int count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_blood_decals(decals, count);
+}
+
 void halo_world_rt_cluster_pvs(void const *data, unsigned long size);
 
 void halo_world_rt_cluster_pvs(void const *data, unsigned long size)

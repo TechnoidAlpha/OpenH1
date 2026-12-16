@@ -754,6 +754,10 @@ int halo_world_rt_vol_contrail_replaced(long contrail_index, short instance_inde
 int halo_world_rt_vol_lightning_replaced(long object_index, long widget_index);
 /* read-only accessors for world_rt_game.c (source/objects/widgets/light_volumes.c, lightning.c) */
 long light_volume_port_definition_index(long light_volume_index);
+/* world-space path-traced PBR blood collector (source/rasterizer/xbox/rasterizer_xbox_decals.c):
+reads live blood decals from global_decal_data + cached quad geometry into out_decals
+(struct world_rt_blood_decal[maximum]) and marks classic 2D blood quads suppressed for this frame */
+unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned int maximum, int enable);
 int lightning_port_extract_arcs(
 	long object_index,
 	long widget_index,

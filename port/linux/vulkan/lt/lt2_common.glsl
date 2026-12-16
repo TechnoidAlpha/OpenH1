@@ -159,7 +159,8 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_BUFFER_EXPOSURE 20
 #define LT2_BUFFER_VOL_EFFECTS 24
 #define LT2_BUFFER_SKY_ATMO 25
-#define LT2_BUFFERS 26
+#define LT2_BUFFER_BLOOD_DECALS 26
+#define LT2_BUFFERS 27
 
 // (xgpu_vulkan_lt2.h's LT2_VIEW_*, LT2_VIS_*, LT2_LANE_*)
 #define LT2_VIEW_NONE 0

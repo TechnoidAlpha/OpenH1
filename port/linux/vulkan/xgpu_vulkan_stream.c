@@ -9763,6 +9763,8 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 		pt_cluster_pvs_receive(record->size ? host_pointer(record->data) : NULL, record->size);
 	else if (record->kind == XGPU_WORLD_AO_MESH_SKY_ATMO)
 		xgpu_vulkan_lt_sky_atmo_set(record->size ? host_pointer(record->data) : NULL);
+	else if (record->kind == XGPU_WORLD_AO_MESH_BLOOD_DECALS)
+		xgpu_vulkan_lt2_blood_decals_set(record->size ? host_pointer(record->data) : NULL, record->count);
 	else
 	{
 		if (record->id == 0 && record->count == 0)
@@ -9773,6 +9775,7 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 			xgpu_vulkan_lt2_blasts_set(NULL, 0);
 			xgpu_vulkan_lt2_vol_effects_set(NULL, 0);
 			xgpu_vulkan_lt_sky_atmo_set(NULL);
+			xgpu_vulkan_lt2_blood_decals_set(NULL, 0);
 			if (record->kind == XGPU_WORLD_AO_MESH_TRIANGLES)
 				pt_cluster_pvs_reset();
 		}
@@ -11865,7 +11868,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		colour attachment: xgpu_spirv.h's C1) */
 		if (xgpu_vulkan_lt_mode())
 		{
-			int k, rain_storage = xgpu_vulkan_lt2_rain_active(), prim_storage;
+			int k, rain_storage = xgpu_vulkan_lt2_rain_active(), blood_storage = xgpu_vulkan_lt2_blood_active(), prim_storage;
 
 			prepass_release_image(&prepass.pixels);
 			prepass_release_image(&prepass.history);
@@ -11892,14 +11895,14 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			/* (the material pass's targets: material_draw; and the check's.
 			Wave 67: omit STORAGE_BIT on raster-only MRTs to restore hardware DCC/FBC.) */
 			material.targets[0] = prepass_image(material.targets[0], material_diffuse_format(), target->width,
-				target->height, rain_storage || prim_storage);
+				target->height, rain_storage || blood_storage || prim_storage);
 			if (prepass.pt_native)
 				prepass_release_image(&material.targets[1]);
 			else
 				material.targets[1] = prepass_image(material.targets[1], material_specular_format(), target->width,
 					target->height, prim_storage);
 			material.targets[2] = prepass_image(material.targets[2], material_emission_format(), target->width,
-				target->height, prim_storage);
+				target->height, blood_storage || prim_storage);
 			if (material_fog_needed())
 				material.targets[3] = prepass_image(material.targets[3], XGPU_VULKAN_FORMAT_RGBA16F, target->width,
 					target->height, 0);

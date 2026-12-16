@@ -1131,6 +1131,8 @@ static void rasterizer_decals_blend_function_set(
 	return;
 }
 
+static int rasterizer_decal_pbr_blood_active = 0;
+
 static boolean rasterizer_decal_is_blood_bitmap(long bitmap_group_index)
 {
 	char const *name;
@@ -1149,8 +1151,247 @@ static boolean rasterizer_decal_is_blood_bitmap(long bitmap_group_index)
 			(p[3] == 'o' || p[3] == 'O') &&
 			(p[4] == 'd' || p[4] == 'D'))
 			return TRUE;
+		if ((p[0] == 'g' || p[0] == 'G') &&
+			(p[1] == 'l' || p[1] == 'L') &&
+			(p[2] == 'o' || p[2] == 'O') &&
+			(p[3] == 'w' || p[3] == 'W') &&
+			(p[4] == 'i' || p[4] == 'I') &&
+			(p[5] == 'n' || p[5] == 'N') &&
+			(p[6] == 'g' || p[6] == 'G') &&
+			(p[7] == 'd' || p[7] == 'D') &&
+			(p[8] == 'r' || p[8] == 'R') &&
+			(p[9] == 'i' || p[9] == 'I') &&
+			(p[10] == 'p' || p[10] == 'P'))
+			return TRUE;
 	}
 	return FALSE;
+}
+
+static boolean rasterizer_decal_name_has_ci(char const *hay, char const *needle)
+{
+	char const *p;
+	size_t nlen;
+
+	if (!hay || !needle)
+		return FALSE;
+	nlen = strlen(needle);
+	if (!nlen)
+		return FALSE;
+	for (p = hay; *p; p++)
+	{
+		size_t i;
+		for (i = 0; i < nlen; i++)
+		{
+			char a = p[i];
+			char b = needle[i];
+			if (!a)
+				return FALSE;
+			if (a >= 'A' && a <= 'Z')
+				a = (char)(a + ('a' - 'A'));
+			if (b >= 'A' && b <= 'Z')
+				b = (char)(b + ('a' - 'A'));
+			if (a != b)
+				break;
+		}
+		if (i == nlen)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* port: world-space path-traced PBR blood collector (Track 3).
+Reads live blood decals from global_decal_data + cached quad geometry into out_decals
+(struct world_rt_blood_decal: 16 floats/uint32s = 64 bytes each) and enables suppression
+of Halo's 2001 2D sprite-sheet blood quads in _rasterizer_decals_draw(). */
+unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned int maximum, int enable)
+{
+	struct pbr_blood_record
+	{
+		float pos[3];
+		float radius;
+		float normal[3];
+		float age_sec;
+		float tangent[3];
+		float aspect;
+		unsigned int species_flags;
+		unsigned int seed;
+		float intensity;
+		float slab_depth;
+	};
+	struct pbr_blood_record *dst = (struct pbr_blood_record *)out_decals;
+	unsigned int count = 0u;
+	long decal_index;
+	long now_ticks;
+	extern long game_time_get(void);
+
+	rasterizer_decal_pbr_blood_active = 0;
+	if (!enable || !dst || !maximum || !global_decal_data || !global_decal_data->valid ||
+		!local_vertex_cache || !local_d3d_vertex_buffer)
+		return 0u;
+
+	rasterizer_decal_pbr_blood_active = 1;
+	now_ticks = game_time_get();
+
+	for (decal_index = data_next_index(global_decal_data, NONE);
+		decal_index != NONE && count < maximum;
+		decal_index = data_next_index(global_decal_data, decal_index))
+	{
+		struct decal_datum *decal = DECAL_GET(decal_index);
+		struct decal_draw_kept *kept;
+		char const *bname;
+		char const *dname;
+		unsigned int species = 0u;
+		unsigned int flags = 0u;
+		unsigned long alpha_byte;
+		float intensity_f;
+		float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+		float tx = 1.0f, ty = 0.0f, tz = 0.0f;
+		float nlen, tlen, dot_tn;
+		float dx, dy, dz, span, radius, aspect;
+		float cx, cy, cz, age_sec;
+		long q, vbase;
+
+		if (!decal || decal->cluster_index == NONE || decal->quad_count <= 0 ||
+			decal->definition_index == NONE)
+			continue;
+		kept = rasterizer_decal_draw_kept(decal_index);
+		if (!kept || kept->vertex_slot == NONE || !rasterizer_decal_is_blood_bitmap(kept->map_index))
+			continue;
+
+		alpha_byte = (decal->intensity * (decal->color >> 24) + 127ul) >> 8;
+		intensity_f = (float)alpha_byte * (1.0f / 255.0f);
+		if (intensity_f <= 0.01f)
+			continue;
+
+		bname = tag_get_name(kept->map_index);
+		dname = tag_get_name(decal->definition_index);
+
+		if (rasterizer_decal_name_has_ci(bname, "elite") || rasterizer_decal_name_has_ci(dname, "elite"))
+			species = 1u; /* ELITE */
+		else if (rasterizer_decal_name_has_ci(bname, "grunt") || rasterizer_decal_name_has_ci(dname, "grunt"))
+			species = 2u; /* GRUNT */
+		else if (rasterizer_decal_name_has_ci(bname, "hunter glow") || rasterizer_decal_name_has_ci(dname, "hunter glow") ||
+			rasterizer_decal_name_has_ci(bname, "glowingdrip") || rasterizer_decal_name_has_ci(dname, "glowingdrip"))
+			species = 4u; /* HUNTER_GLOW */
+		else if (rasterizer_decal_name_has_ci(bname, "hunter") || rasterizer_decal_name_has_ci(dname, "hunter"))
+			species = 3u; /* HUNTER */
+		else if (rasterizer_decal_name_has_ci(bname, "flood") || rasterizer_decal_name_has_ci(dname, "flood"))
+			species = 5u; /* FLOOD */
+		else if (rasterizer_decal_name_has_ci(bname, "engineer") || rasterizer_decal_name_has_ci(bname, "jackal") ||
+			rasterizer_decal_name_has_ci(dname, "engineer") || rasterizer_decal_name_has_ci(dname, "jackal"))
+			species = 6u; /* JACKAL / ENGINEER */
+		else
+			species = 0u; /* HUMAN */
+
+		aspect = 1.0f;
+		if (rasterizer_decal_name_has_ci(bname, "smear") || rasterizer_decal_name_has_ci(dname, "smear"))
+		{
+			flags |= (1u << 8); /* WORLD_RT_BLOOD_FLAG_SMEAR */
+			aspect = 1.95f;
+		}
+
+		/* Area-weighted world-space surface normal & UV-aligned smear tangent from clipped quads */
+		vbase = kept->vertex_slot;
+		for (q = 0; q < (long)decal->quad_count && q < 16; q++)
+		{
+			float const *v0 = decal_vertex_floats[vbase + q * 4 + 0];
+			float const *v1 = decal_vertex_floats[vbase + q * 4 + 1];
+			float const *v2 = decal_vertex_floats[vbase + q * 4 + 2];
+			float e1x = v1[0] - v0[0], e1y = v1[1] - v0[1], e1z = v1[2] - v0[2];
+			float e2x = v2[0] - v0[0], e2y = v2[1] - v0[1], e2z = v2[2] - v0[2];
+			float qnx = e1y * e2z - e1z * e2y;
+			float qny = e1z * e2x - e1x * e2z;
+			float qnz = e1x * e2y - e1y * e2x;
+
+			nx += qnx;
+			ny += qny;
+			nz += qnz;
+			if (q == 0)
+			{
+				tx = e1x;
+				ty = e1y;
+				tz = e1z;
+			}
+		}
+		nlen = sqrtf(nx * nx + ny * ny + nz * nz);
+		if (nlen > 1.0e-6f)
+		{
+			nx /= nlen;
+			ny /= nlen;
+			nz /= nlen;
+		}
+		else
+		{
+			nx = 0.0f;
+			ny = 0.0f;
+			nz = 1.0f;
+		}
+		/* Orthogonalize tangent against surface normal */
+		dot_tn = tx * nx + ty * ny + tz * nz;
+		tx -= nx * dot_tn;
+		ty -= ny * dot_tn;
+		tz -= nz * dot_tn;
+		tlen = sqrtf(tx * tx + ty * ty + tz * tz);
+		if (tlen > 1.0e-5f)
+		{
+			tx /= tlen;
+			ty /= tlen;
+			tz /= tlen;
+		}
+		else if (fabsf(nz) < 0.9f)
+		{
+			/* fallback horizontal tangent */
+			float il = 1.0f / sqrtf(nx * nx + ny * ny);
+			tx = -ny * il;
+			ty = nx * il;
+			tz = 0.0f;
+		}
+		else
+		{
+			tx = 1.0f;
+			ty = 0.0f;
+			tz = 0.0f;
+		}
+
+		dx = kept->bounds[1] - kept->bounds[0];
+		dy = kept->bounds[3] - kept->bounds[2];
+		dz = kept->bounds[5] - kept->bounds[4];
+		span = dx > dy ? (dx > dz ? dx : dz) : (dy > dz ? dy : dz);
+		radius = 0.50f * span;
+		if (radius < 0.07f)
+			radius = 0.07f;
+		if (radius > 0.44f)
+			radius = 0.44f;
+
+		cx = decal->position.x;
+		cy = decal->position.y;
+		cz = decal->position.z;
+		age_sec = (float)(now_ticks - decal->creation_time) * (1.0f / 30.0f);
+		if (age_sec < 0.0f)
+			age_sec = 0.0f;
+
+		dst[count].pos[0] = cx;
+		dst[count].pos[1] = cy;
+		dst[count].pos[2] = cz;
+		dst[count].radius = radius;
+		dst[count].normal[0] = nx;
+		dst[count].normal[1] = ny;
+		dst[count].normal[2] = nz;
+		dst[count].age_sec = age_sec;
+		dst[count].tangent[0] = tx;
+		dst[count].tangent[1] = ty;
+		dst[count].tangent[2] = tz;
+		dst[count].aspect = aspect;
+		dst[count].species_flags = species | flags;
+		dst[count].seed = ((unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(decal_index) * 2654435761u) ^
+			((unsigned int)decal->creation_time * 2246822519u) ^
+			((unsigned int)decal->sprite_index * 3266489917u) ^ 1u;
+		dst[count].intensity = intensity_f;
+		dst[count].slab_depth = radius * 0.34f < 0.045f ? 0.045f : (radius * 0.34f > 0.14f ? 0.14f : radius * 0.34f);
+		count++;
+	}
+
+	return count;
 }
 
 void _rasterizer_decals_draw(
@@ -1180,6 +1421,9 @@ void _rasterizer_decals_draw(
 		unsigned long vertex_data_offset;
 		pixel32 color;
 		unsigned long intensity;
+
+		if (rasterizer_decal_pbr_blood_active && rasterizer_decal_is_blood_bitmap(kept->map_index))
+			continue;
 
 		if (local_framebuffer_blend_function != framebuffer_blend_function)
 		{

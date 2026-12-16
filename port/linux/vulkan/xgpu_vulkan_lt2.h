@@ -335,7 +335,8 @@ enum
 	/* Dedicated non-colliding PT buffer slots 21..23 live in pt/pt_slots.h (PT_BUF_*). */
 	LT2_BUFFER_VOL_EFFECTS = 24, /* unified 3D emissive & volumetric effect primitives */
 	LT2_BUFFER_SKY_ATMO = 25,    /* 128-byte std430 struct xgpu_world_rt_sky_atmo */
-	LT2_BUFFERS = 26
+	LT2_BUFFER_BLOOD_DECALS = 26,/* world-space path-traced PBR fluid blood decals */
+	LT2_BUFFERS = 27
 };
 /* a written slot in a dispatch's list: an image's slot, or a buffer's by
 LT2_WRITES_BUFFER(slot) */
@@ -826,6 +827,13 @@ bound at LT2_BUFFER_VOL_EFFECTS (slot 24) */
 void xgpu_vulkan_lt2_vol_effects_set(const void *data, uint32_t count);
 uint32_t xgpu_vulkan_lt2_vol_effects_bind(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_vol_effects_shutdown(void);
+/* world-space path-traced PBR fluid blood decals (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_BLOOD_DECALS): up to XGPU_WORLD_RT_BLOOD_DECALS records
+bound at LT2_BUFFER_BLOOD_DECALS (slot 26) */
+void xgpu_vulkan_lt2_blood_decals_set(const void *data, uint32_t count);
+int xgpu_vulkan_lt2_blood_active(void);
+uint32_t xgpu_vulkan_lt2_blood_decals_bind(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_blood_decals_shutdown(void);
 /* destroy the persistently cached acoustic bake compute pipeline (xgpu_vulkan_acoustic.c) */
 void xgpu_vulkan_acoustic_shutdown(void);
 /* the traced glass (lt/lt2_glass.comp): the structure's breakable panes and

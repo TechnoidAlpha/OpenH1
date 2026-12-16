@@ -1652,6 +1652,7 @@ void xgpu_vulkan_lt2_kernels_stop(void)
 	xgpu_vulkan_pt_mean_photo_free();
 	xgpu_vulkan_lt2_blasts_shutdown();
 	xgpu_vulkan_lt2_vol_effects_shutdown();
+	xgpu_vulkan_lt2_blood_decals_shutdown();
 	xgpu_vulkan_lt_sky_atmo_shutdown();
 	xgpu_vulkan_acoustic_shutdown();
 	xgpu_vulkan_lt2_primary_shutdown();
@@ -2780,6 +2781,67 @@ static void lt2_weather_wet_albedo(struct xgpu_vulkan_lt2_frame *frame, const st
 	wet_groups[2] = 1u;
 	(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_weather_wet_albedo.comp", wet_groups, &wet_own,
 		sizeof(wet_own), wet_written, pt_native_gbuf ? 3 : 1);
+}
+
+static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struct xgpu_world_ao_pass *pass,
+	int pt_native_gbuf)
+{
+	struct
+	{
+		int32_t rect[4];
+		int32_t corners[4];
+		uint32_t flags[4];
+	} blood_own;
+	uint32_t blood_groups[3];
+	int blood_written[4] = {
+		LT2_IMAGE_FULL_DIFFUSE_ALBEDO,
+		LT2_IMAGE_FULL_EMISSION,
+		LT2_IMAGE_FULL_INPUTS,
+		LT2_IMAGE_FULL_GUIDES
+	};
+	uint32_t count;
+	struct lt2_internal *in;
+	int have_em;
+
+	count = xgpu_vulkan_lt2_blood_decals_bind(frame);
+	if (count == 0u)
+		return;
+	in = frame->internal;
+	if (!in || !in->images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] ||
+		!xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO]) ||
+		(pt_native_gbuf && (!in->images[LT2_IMAGE_FULL_INPUTS] ||
+			!xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_INPUTS]) ||
+			!in->images[LT2_IMAGE_FULL_GUIDES] ||
+			!xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_GUIDES]))))
+		return;
+	have_em = in->images[LT2_IMAGE_FULL_EMISSION] &&
+		xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_EMISSION]);
+	memset(&blood_own, 0, sizeof(blood_own));
+	memcpy(blood_own.rect, frame->full_rectangle, sizeof(blood_own.rect));
+	memcpy(blood_own.corners, pass->corners, sizeof(blood_own.corners));
+	blood_own.flags[0] = (pt_native_gbuf ? (1u | (xgpu_vulkan_lt2_pt_native_flags() << 1)) : 0u) |
+		(have_em ? 16u : 0u);
+	blood_own.flags[1] = count;
+	blood_groups[0] = (uint32_t)(frame->full_rectangle[2] - frame->full_rectangle[0] + 7) / 8u;
+	blood_groups[1] = (uint32_t)(frame->full_rectangle[3] - frame->full_rectangle[1] + 7) / 8u;
+	blood_groups[2] = 1u;
+	if (pt_native_gbuf)
+	{
+		if (have_em)
+			(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
+				sizeof(blood_own), blood_written, 4);
+		else
+		{
+			int w3[3] = { LT2_IMAGE_FULL_DIFFUSE_ALBEDO, LT2_IMAGE_FULL_INPUTS, LT2_IMAGE_FULL_GUIDES };
+			(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
+				sizeof(blood_own), w3, 3);
+		}
+	}
+	else
+	{
+		(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
+			sizeof(blood_own), blood_written, have_em ? 2 : 1);
+	}
 }
 
 static void lt2_record_pt_async_post(VkCommandBuffer acmd, VkDescriptorSet sets[2], uint32_t dynamic)
@@ -6068,6 +6130,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			lt2_weather_roof_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 			lt2_weather_wet_albedo(&frame, pass, &weather_wet_pending,
 				inputs && inputs == pt.di_surf[pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == pt.wf_mat);
+			lt2_pbr_blood_apply(&frame, pass,
+				inputs && inputs == pt.di_surf[pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == pt.wf_mat);
 			xgpu_vulkan_lt2_reflect_draw(&frame);
 			xgpu_vulkan_lt2_effects_debug(&frame);
 		}
@@ -6133,6 +6197,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			/* Wait for async weather roof before wet albedo and PT shaders sample it. */
 			lt2_weather_roof_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 			lt2_weather_wet_albedo(&frame, pass, &weather_wet_pending,
+				inputs && inputs == pt.di_surf[pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == pt.wf_mat);
+			lt2_pbr_blood_apply(&frame, pass,
 				inputs && inputs == pt.di_surf[pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == pt.wf_mat);
 			memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
 			args.read[0] = frame.scale;

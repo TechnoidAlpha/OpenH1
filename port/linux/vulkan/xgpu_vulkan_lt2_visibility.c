@@ -50,6 +50,7 @@ and the buffers of them in turn */
 #define LT2_WEATHER_HALF_SLOT (LT2_IMAGE_OWN_VOLUME + 4)
 #define LT2_BLASTS_BYTES (16u + XGPU_WORLD_RT_BLASTS * (uint32_t)sizeof(struct xgpu_world_rt_blast))
 #define LT2_VOL_EFFECTS_BYTES (16u + XGPU_WORLD_RT_VOL_EFFECTS * (uint32_t)sizeof(struct xgpu_world_rt_vol_effect))
+#define LT2_BLOOD_DECALS_BYTES (16u + XGPU_WORLD_RT_BLOOD_DECALS * (uint32_t)sizeof(struct xgpu_world_rt_blood_decal))
 
 /* a test as lt2_visibility_rays.comp reads it: the eye and the rectangle's
 width, its first point and the counts' word, a pixel's step across and the
@@ -100,6 +101,13 @@ static struct
 	uint64_t vol_effects_uploaded_frame;
 	int vol_effects_dirty;
 	int vol_effects_enabled, vol_effects_said;
+	/* world-space path-traced PBR fluid blood decals (LT2_BUFFER_BLOOD_DECALS, slot 26) */
+	struct xgpu_world_rt_blood_decal blood_decals[XGPU_WORLD_RT_BLOOD_DECALS];
+	uint32_t blood_decal_count;
+	struct xgpu_vulkan_buffer *blood_decals_buffer;
+	uint64_t blood_decals_uploaded_frame;
+	int blood_decals_dirty;
+	int blood_decals_enabled;
 	/* half-res volumetric weather Pillar 2 scratch (RGBA16F, slot LT2_WEATHER_HALF_SLOT) */
 	struct xgpu_vulkan_image *weather_half;
 	unsigned weather_half_seen;
@@ -212,6 +220,82 @@ void xgpu_vulkan_lt2_vol_effects_shutdown(void)
 	}
 	visibility.vol_effect_count = 0;
 	visibility.vol_effects_dirty = 0;
+}
+
+static int blood_decals_host_enabled(void)
+{
+	if (!visibility.blood_decals_enabled)
+	{
+		const char *env = getenv("HALO_PBR_BLOOD");
+
+		visibility.blood_decals_enabled = (!env || env[0] != '0') ? 1 : -1;
+	}
+	return visibility.blood_decals_enabled > 0;
+}
+
+void xgpu_vulkan_lt2_blood_decals_set(const void *data, uint32_t count)
+{
+	if (count > XGPU_WORLD_RT_BLOOD_DECALS)
+		count = XGPU_WORLD_RT_BLOOD_DECALS;
+	if (!data)
+		count = 0;
+	if (count)
+		memcpy(visibility.blood_decals, data, count * (uint32_t)sizeof(struct xgpu_world_rt_blood_decal));
+	visibility.blood_decal_count = count;
+	visibility.blood_decals_dirty = 1;
+}
+
+int xgpu_vulkan_lt2_blood_active(void)
+{
+	return blood_decals_host_enabled() && visibility.blood_decal_count > 0u;
+}
+
+uint32_t xgpu_vulkan_lt2_blood_decals_bind(struct xgpu_vulkan_lt2_frame *frame)
+{
+	static uint8_t packed[LT2_BLOOD_DECALS_BYTES];
+	uint32_t count;
+
+	if (!frame)
+		return 0u;
+	if (!blood_decals_host_enabled() || visibility.blood_decal_count == 0u)
+	{
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_BLOOD_DECALS, NULL);
+		return 0u;
+	}
+	count = visibility.blood_decal_count;
+	if (count > XGPU_WORLD_RT_BLOOD_DECALS)
+		count = XGPU_WORLD_RT_BLOOD_DECALS;
+	if (!visibility.blood_decals_buffer)
+		visibility.blood_decals_buffer = xgpu_vulkan_buffer_create(LT2_BLOOD_DECALS_BYTES);
+	if (!visibility.blood_decals_buffer)
+	{
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_BLOOD_DECALS, NULL);
+		return 0u;
+	}
+	if (visibility.blood_decals_dirty || visibility.blood_decals_uploaded_frame != xgpu_vulkan_frame_number())
+	{
+		uint32_t header[4] = { count, 0u, 0u, 0u };
+		uint32_t bytes = 16u + count * (uint32_t)sizeof(struct xgpu_world_rt_blood_decal);
+
+		memcpy(packed, header, sizeof(header));
+		memcpy(packed + 16u, visibility.blood_decals, count * (uint32_t)sizeof(struct xgpu_world_rt_blood_decal));
+		xgpu_vulkan_buffer_write(visibility.blood_decals_buffer, 0, packed, bytes, 1);
+		visibility.blood_decals_dirty = 0;
+		visibility.blood_decals_uploaded_frame = xgpu_vulkan_frame_number();
+	}
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_BLOOD_DECALS, visibility.blood_decals_buffer);
+	return count;
+}
+
+void xgpu_vulkan_lt2_blood_decals_shutdown(void)
+{
+	if (visibility.blood_decals_buffer)
+	{
+		xgpu_vulkan_lt2_buffer_free(visibility.blood_decals_buffer);
+		visibility.blood_decals_buffer = NULL;
+	}
+	visibility.blood_decal_count = 0;
+	visibility.blood_decals_dirty = 0;
 }
 
 void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)

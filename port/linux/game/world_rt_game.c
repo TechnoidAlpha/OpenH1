@@ -5320,23 +5320,25 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 								float jit = vol_clampf(fabsf(arc_jit[s]), 0.01f, slen * 0.45f + 0.05f);
 
 								dst->p0[0] = arc_p0[s][0]; dst->p0[1] = arc_p0[s][1]; dst->p0[2] = arc_p0[s][2];
-								dst->r0 = vol_clampf(arc_r0[s], 0.006f, 1.5f);
+								/* Halo's lightning thickness is full billboard quad width; the
+								crackle filament inside lightning_noisy spans ~22% of the quad. */
+								dst->r0 = vol_clampf(arc_r0[s] * 0.22f, 0.004f, 0.35f);
 								dst->p1[0] = arc_p1[s][0]; dst->p1[1] = arc_p1[s][1]; dst->p1[2] = arc_p1[s][2];
-								dst->r1 = vol_clampf(arc_r1[s], 0.006f, 1.5f);
-								dst->color0[0] = vol_srgb_to_linear(arc_c0[s][0]) * 2.4f;
-								dst->color0[1] = vol_srgb_to_linear(arc_c0[s][1]) * 2.4f;
-								dst->color0[2] = vol_srgb_to_linear(arc_c0[s][2]) * 2.4f;
+								dst->r1 = vol_clampf(arc_r1[s] * 0.22f, 0.004f, 0.35f);
+								dst->color0[0] = vol_srgb_to_linear(arc_c0[s][0]) * 1.45f;
+								dst->color0[1] = vol_srgb_to_linear(arc_c0[s][1]) * 1.45f;
+								dst->color0[2] = vol_srgb_to_linear(arc_c0[s][2]) * 1.45f;
 								dst->alpha0 = vol_clampf(arc_c0[s][3], 0.0f, 1.0f);
-								dst->color1[0] = vol_srgb_to_linear(arc_c1[s][0]) * 2.4f;
-								dst->color1[1] = vol_srgb_to_linear(arc_c1[s][1]) * 2.4f;
-								dst->color1[2] = vol_srgb_to_linear(arc_c1[s][2]) * 2.4f;
+								dst->color1[0] = vol_srgb_to_linear(arc_c1[s][0]) * 1.45f;
+								dst->color1[1] = vol_srgb_to_linear(arc_c1[s][1]) * 1.45f;
+								dst->color1[2] = vol_srgb_to_linear(arc_c1[s][2]) * 1.45f;
 								dst->alpha1 = vol_clampf(arc_c1[s][3], 0.0f, 1.0f);
 								dst->kind_flags = WORLD_RT_VOL_EFFECT_ARC |
 									WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE |
 									WORLD_RT_VOL_EFFECT_FLAG_TURBULENT;
 								dst->seed = arc_seed[s];
 								dst->phase = phase;
-								dst->param = jit;
+								dst->param = jit * 1.65f;
 							}
 							vol_bitset_set(vol_lightning_replaced, 256u, abs_ln);
 						}

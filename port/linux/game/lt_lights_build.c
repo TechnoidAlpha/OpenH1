@@ -639,8 +639,21 @@ int lt_lights_build_cached(struct lt_inputs const *in, struct lt_input_light con
 		ray-traced lighting gives it a gain of its own, lt/lt2_lights.glsl's
 		LT2_HEADLIGHT_GAIN) */
 		if (out->kind == XGPU_LT_LIGHT_SPOT && (out->flags & XGPU_LT_LIGHT_GEL) &&
-			!(out->flags & XGPU_LT_LIGHT_FLASHLIGHT) && light->carrier_exists && light->carrier_vehicle)
-			out->flags |= XGPU_LT_LIGHT_HEADLIGHT;
+			!(out->flags & XGPU_LT_LIGHT_FLASHLIGHT) && light->carrier_exists)
+		{
+			if (light->carrier_vehicle & 1u)
+				out->flags |= XGPU_LT_LIGHT_HEADLIGHT;
+			else if (light->carrier_vehicle & 2u)
+			{
+				/* Third-person / AI handheld flashlights (e.g. Marine Assault Rifle
+				flashlight_marine, co-op players): promote to full path-traced
+				shadow-casting gel spotlights with specular & physical reach. */
+				out->flags |= XGPU_LT_LIGHT_FLASHLIGHT;
+				out->flags &= ~(XGPU_LT_LIGHT_NO_SPECULAR | XGPU_LT_LIGHT_MODELS_ONLY);
+				if (out->range < 5.2f)
+					out->range = 5.2f;
+			}
+		}
 		/* (the emitter's size: what is seen to glow there, lt_lights_inputs.h's
 		visible_radius; a panel's its own area (light_sources.c: radius
 		squared in its cone offset); nothing seen, a point) */

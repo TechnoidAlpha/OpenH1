@@ -737,6 +737,34 @@ struct world_rt_vol_effect
 void halo_world_rt_vol_effects(struct world_rt_vol_effect const *effects, unsigned int count);
 unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, unsigned int maximum);
 void world_rt_source_vol_effects_reset(void);
+/* world-space path-traced PBR fluid blood decals (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_BLOOD_DECALS, struct xgpu_world_rt_blood_decal) */
+#define WORLD_RT_BLOOD_DECALS 256u
+enum
+{
+	WORLD_RT_BLOOD_HUMAN = 0u,
+	WORLD_RT_BLOOD_ELITE = 1u,
+	WORLD_RT_BLOOD_GRUNT = 2u,
+	WORLD_RT_BLOOD_HUNTER = 3u,
+	WORLD_RT_BLOOD_HUNTER_GLOW = 4u,
+	WORLD_RT_BLOOD_FLOOD = 5u,
+	WORLD_RT_BLOOD_JACKAL = 6u
+};
+#define WORLD_RT_BLOOD_FLAG_SMEAR (1u << 8)
+struct world_rt_blood_decal
+{
+	float pos[3];
+	float radius;
+	float normal[3];
+	float age_sec;
+	float tangent[3];
+	float aspect;
+	unsigned int species_flags;
+	unsigned int seed;
+	float intensity;
+	float slab_depth;
+};
+void halo_world_rt_blood_decals(struct world_rt_blood_decal const *decals, unsigned int count);
 /* Hillaire (EGSR 2020) physical atmosphere & volumetric cloud skybox parameters
 (xgpu_stream.h's XGPU_WORLD_AO_MESH_SKY_ATMO, struct xgpu_world_rt_sky_atmo) */
 #define WORLD_RT_SKY_ATMO_FLAG_ON 1u
