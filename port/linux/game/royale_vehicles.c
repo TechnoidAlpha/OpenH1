@@ -23,6 +23,12 @@ Who does what:
   dead bit, its riders or its side of the fire's front changes; every machine
   logs its count of vehicles by kind at match second 60 and at RESULTS' first
   tick, and a client its own view of the vehicles each second.
+- Every machine draws a dead Warthog of its list burnt: the light it is drawn
+  with darkened to soot's (royale_vehicles_object_lighting, through the
+  objects' lighting hook royale_cinema.c has). Drawing alone: nothing the
+  ticks read, no random number, nothing sent. Nothing but the fire ends a
+  Warthog (its body has no vitality), so a dead one is the fire's on every
+  machine; a Ghost, which a player can also shoot apart, keeps its own wreck.
 
 Tests: HALO_ROYALE_VEHICLES=make, or make:<second>:<slot> (read strictly,
 royale_vehicles_switch_parse; anything else is refused with one line and the
@@ -38,6 +44,7 @@ switch stays off).
 #include "objects/object_definitions.h"
 #include "objects/objects.h"
 #include "physics/collision_model_definitions.h"
+#include "render/render.h"
 #include "tag_files/tag_groups.h"
 #include "units/unit_definitions.h"
 #include "units/units.h"
@@ -65,6 +72,11 @@ goes with no living rider, in a row, before the fire takes it */
 seconds, at most this many tries in all, then left alive (told once) */
 #define ROYALE_VEHICLES_FIRE_RETRY_SECONDS 1.0f
 #define ROYALE_VEHICLES_FIRE_TRIES 5
+/* (every machine's, drawing alone) the share of its light a burnt Warthog
+is drawn with, by channel: soot's, a little warm */
+#define ROYALE_VEHICLES_BURNT_RED 0.24f
+#define ROYALE_VEHICLES_BURNT_GREEN 0.2f
+#define ROYALE_VEHICLES_BURNT_BLUE 0.17f
 
 /* (damage.c's struct damage_resistance flags) */
 enum
@@ -587,6 +599,38 @@ static void royale_vehicles_fire(
 	}
 }
 
+/* ---- drawn burnt (every machine's) */
+
+/* whether an object is drawn burnt: a Warthog of this machine's list (the
+same handle, salt and all), dead. Plain data, so the harness takes it
+(tools/harness/tests/test_royale_vehicles.py) */
+static boolean royale_vehicles_drawn_burnt(
+	struct royale_vehicles_watched const *vehicles,
+	short count,
+	long object_index,
+	boolean dead)
+{
+	short index;
+
+	if (!dead || object_index == NONE)
+		return FALSE;
+	for (index = 0; index < count; index++)
+	{
+		if (vehicles[index].object_index == object_index)
+			return vehicles[index].kind == ROYALE_GLASSED_VEHICLE_WARTHOG;
+	}
+	return FALSE;
+}
+
+/* a light's color on a burnt Warthog: soot's share of it */
+static void royale_vehicles_burnt_color(
+	real_rgb_color *color)
+{
+	color->red *= ROYALE_VEHICLES_BURNT_RED;
+	color->green *= ROYALE_VEHICLES_BURNT_GREEN;
+	color->blue *= ROYALE_VEHICLES_BURNT_BLUE;
+}
+
 /* each vehicle watched: its line each match second, and at once when its
 dead bit, its riders or its side of the front changes; gone once */
 static void royale_vehicles_watch(
@@ -628,6 +672,11 @@ static void royale_vehicles_watch(
 				object->object.position.z, depth, object->object.body_vitality, dead,
 				TEST_FLAG(header->flags, _object_header_active_bit) != 0, riders, vehicle->object_index,
 				second_line ? "" : " (change)");
+		}
+		if (dead && !vehicle->dead &&
+			royale_vehicles_drawn_burnt(royale_vehicles.vehicles, royale_vehicles.count, vehicle->object_index, dead))
+		{
+			platform_log("royale vehicles: %d drawn burnt from second %ld", index, second);
 		}
 		vehicle->dead = dead;
 		vehicle->behind = behind;
@@ -725,6 +774,33 @@ void royale_vehicles_tick(
 		royale_vehicles.counted_results = TRUE;
 		royale_vehicles_count_line();
 	}
+}
+
+/* (royale_cinema.c's royale_cinema_object_lighting, from the objects'
+lighting: render_objects.c) a dead Warthog of this machine's list drawn
+burnt (royale_vehicles_drawn_burnt): its ambient light, its sun's and its
+reflections' cut to soot's share, the dynamic lights left to light it as
+they find it. The renderer's own copy of its lighting alone: the ticks never
+read it (a machine with no renderer plays the same) */
+void royale_vehicles_object_lighting(
+	long object_index,
+	struct render_lighting *lighting)
+{
+	struct object_datum *object;
+	short index;
+
+	if (!royale_vehicles.switch_on || !royale_glassed() || !lighting)
+		return;
+	object = object_try_and_get(object_index);
+	if (!object || !royale_vehicles_drawn_burnt(royale_vehicles.vehicles, royale_vehicles.count, object_index,
+		TEST_FLAG(object->object.damage_flags, _object_dead_bit) != 0))
+	{
+		return;
+	}
+	royale_vehicles_burnt_color(&lighting->ambient_color);
+	for (index = 0; index < MAXIMUM_RENDERED_DISTANT_LIGHTS; index++)
+		royale_vehicles_burnt_color(&lighting->distant_lights[index].color);
+	royale_vehicles_burnt_color(&lighting->reflection_tint_color.rgb);
 }
 
 /* (core: game_engine.c's remap, through royale_insertion_creating) */

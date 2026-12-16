@@ -36,7 +36,8 @@ void royale_cinema_camera_new(void *data, short local_player_index);
 void royale_cinema_camera_update(void *data, void *controls, void *result);
 
 /* (render_objects.c) an object's lighting, once the level's is found: the
-Pelicans' bay and their riders lit as by the bay's own lamps */
+Pelicans' bay and their riders lit as by the bay's own lamps, and Glassed's
+burnt Warthogs drawn dark (royale_vehicles_object_lighting) */
 void royale_cinema_object_lighting(long object_index, struct render_lighting *lighting);
 
 #endif

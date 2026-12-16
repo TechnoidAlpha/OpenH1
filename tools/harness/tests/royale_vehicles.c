@@ -9,9 +9,12 @@ the hash takes them only when a file has some, so no hash moved with them.
 And the test's switch that makes them (port/linux/game/royale_vehicles.c's
 royale_vehicles_switch_parse), read strictly; and the fire's count of a
 vehicle (royale_vehicles_fire_step): its grace, a taking called off, and a
-vehicle that does not die tried again a few times.
+vehicle that does not die tried again a few times. And what every machine
+draws burnt (royale_vehicles_drawn_burnt): a Warthog of its list, by its
+whole handle, dead; and its light (royale_vehicles_burnt_color): soot's.
 test_royale_vehicles.py takes the code (royale_config.inc,
-royale_vehicles_switch.inc, royale_vehicles_fire.inc).
+royale_vehicles_switch.inc, royale_vehicles_fire.inc,
+royale_vehicles_burnt.inc).
 */
 
 #include "harness.h"
@@ -41,6 +44,11 @@ static boolean royale_glassed(void)
 #include "royale_config.inc"
 #include "royale_vehicles_switch.inc"
 #include "royale_vehicles_fire.inc"
+
+/* (real_math.h's, the fields the light's code reads) */
+typedef struct { real red, green, blue; } real_rgb_color;
+
+#include "royale_vehicles_burnt.inc"
 
 /* the fire's grace and its wait between tries in ticks, as the game has
 them (a second each at 30 ticks) */
@@ -399,6 +407,55 @@ int main(int argc, char **argv)
 		fire_retries(&clock, 2 * RETRY, again, &again_count, &left, &left_count);
 		CHECK(again_count == 2 && left_count == 0, "after the rider, tried again %d times in two retries' time",
 			again_count);
+		return 0;
+	}
+	CASE("burnt-which")
+	{
+		/* the list: a Warthog, a Ghost, a Warthog not made (NONE); past its
+		count, a Warthog left from before */
+		struct royale_vehicles_watched list[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+		long const warthog = 0xE1230007L;
+		long const ghost = 0xE1240008L;
+		long const stale = 0xE1250009L;
+
+		memset(list, 0, sizeof(list));
+		list[0].object_index = warthog;
+		list[0].kind = ROYALE_GLASSED_VEHICLE_WARTHOG;
+		list[1].object_index = ghost;
+		list[1].kind = ROYALE_GLASSED_VEHICLE_GHOST;
+		list[2].object_index = NONE;
+		list[2].kind = ROYALE_GLASSED_VEHICLE_WARTHOG;
+		list[3].object_index = stale;
+		list[3].kind = ROYALE_GLASSED_VEHICLE_WARTHOG;
+		CHECK(royale_vehicles_drawn_burnt(list, 3, warthog, TRUE), "the list's dead Warthog not drawn burnt");
+		CHECK(!royale_vehicles_drawn_burnt(list, 3, warthog, FALSE), "a living Warthog drawn burnt");
+		CHECK(!royale_vehicles_drawn_burnt(list, 3, ghost, TRUE), "a dead Ghost drawn burnt");
+		CHECK(!royale_vehicles_drawn_burnt(list, 3, 0xE126000AL, TRUE), "a dead object not of the list drawn burnt");
+		CHECK(!royale_vehicles_drawn_burnt(list, 3, 0xE9990007L, TRUE),
+			"another object in a listed Warthog's slot drawn burnt");
+		CHECK(!royale_vehicles_drawn_burnt(list, 3, NONE, TRUE), "no object (NONE) drawn burnt");
+		CHECK(!royale_vehicles_drawn_burnt(list, 3, stale, TRUE), "a dead Warthog past the list's count drawn burnt");
+		CHECK(!royale_vehicles_drawn_burnt(list, 0, warthog, TRUE), "a dead Warthog of an empty list drawn burnt");
+		return 0;
+	}
+	CASE("burnt-color")
+	{
+		/* a light of each channel's full strength, and one of a level's
+		dim ambient: each darkened to between a tenth and a third, never
+		below zero, warm (red kept most, blue least) */
+		real_rgb_color full = { 1.0f, 1.0f, 1.0f };
+		real_rgb_color dim = { 0.3f, 0.32f, 0.36f };
+
+		royale_vehicles_burnt_color(&full);
+		CHECK(full.red >= 0.1f && full.red <= 0.34f, "red kept at %.3f of full", full.red);
+		CHECK(full.green >= 0.1f && full.green <= 0.34f, "green kept at %.3f of full", full.green);
+		CHECK(full.blue >= 0.1f && full.blue <= 0.34f, "blue kept at %.3f of full", full.blue);
+		CHECK(full.red >= full.green && full.green >= full.blue, "not warm: %.3f %.3f %.3f", full.red, full.green,
+			full.blue);
+		royale_vehicles_burnt_color(&dim);
+		CHECK(dim.red > 0.0f && dim.red < 0.3f * 0.34f && dim.green > 0.0f && dim.green < 0.32f * 0.34f &&
+			dim.blue > 0.0f && dim.blue < 0.36f * 0.34f, "a dim light kept at %.3f %.3f %.3f", dim.red, dim.green,
+			dim.blue);
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

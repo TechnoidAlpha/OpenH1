@@ -497,6 +497,11 @@ Pelicans), or Glassed's vehicles lane makes its vehicles
 boolean royale_insertion_creating(void);
 /* (vehicles) TRUE while the vehicles lane makes the island file's vehicles */
 boolean royale_vehicles_creating(void);
+/* (vehicles, for the cinema's hook on the objects' lighting) a dead Warthog
+of the lane drawn burnt, every machine's: its lighting darkened, drawing
+alone */
+struct render_lighting;
+void royale_vehicles_object_lighting(long object_index, struct render_lighting *lighting);
 
 /* (the game's scoreboard and carnage report, game_engine.c) a player's
 place by their squad's, from 0 (the squads tie), NONE while their squad is
