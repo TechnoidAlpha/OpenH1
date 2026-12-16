@@ -15,6 +15,8 @@ HALO_GLASSED_AI_TEST=none|<encounter>[:<delay>] turns the test on (none:
 the gate opens and nothing is placed); HALO_GLASSED_AI_KILL=<seconds> has
 the host kill one placed unit that many seconds after the placement (below).
 A value glassed_ai_rules.c refuses logs one line and leaves the test off.
+The test is the host's: a client of a distributed game refuses its own
+switch with one line and plays as with the test off (glassed_ai.h).
 
 With an encounter named, the host places it once, <delay> seconds after
 PLAY begins, as a script's ai_place would (encounter_create, which needs
@@ -633,6 +635,12 @@ void glassed_ai_new_map(
 	kill_value = royale_test_setting("HALO_GLASSED_AI_KILL");
 	if (!test_value)
 		return;
+	if (network_game_distributed_client())
+	{
+		platform_log("glassed ai: HALO_GLASSED_AI_TEST ignored on a client of a distributed game: the test is the host's"
+			" alone; this machine keeps the AI off and each player on its slot's team");
+		return;
+	}
 	if (!glassed_ai_test_parse(test_value, &test))
 	{
 		cut = glassed_ai_shown(test_value, shown);

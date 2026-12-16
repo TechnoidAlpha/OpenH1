@@ -5,7 +5,14 @@ A campaign level played as a multiplayer map has no AI (royale_map.h). A
 Glassed game in a network test with HALO_GLASSED_AI_TEST set opens the AI's
 update again on that machine, and its host may place one of the level's
 encounters, and puts its players on teams of their own past the AI's. Every
-other game keeps the AI off and the players' teams as before. */
+other game keeps the AI off and the players' teams as before.
+
+The rule: the test is the host's. A client of a distributed game refuses its
+own HALO_GLASSED_AI_TEST (one log line) and plays as with the test off, so a
+client's switch never sets a team the host did not. A client cannot learn
+the host's switch (nothing on the wire carries it), so with the test on the
+host, a client still keeps the AI's gate shut and each player on its slot's
+team: the test is for one machine. */
 #ifndef HALO_GLASSED_AI_H
 #define HALO_GLASSED_AI_H
 
