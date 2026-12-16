@@ -186,6 +186,10 @@ vec4 klass;
 #define MATERIAL_PT ((uint(draw.material_view.w + 0.5) & MATERIAL_FLAG_PT) != 0u)
 #define MATERIAL_NO_FOG ((uint(draw.material_view.w + 0.5) & MATERIAL_FLAG_NO_FOG) != 0u)
 #include "material.glsl"
+#if defined(MODEL) && defined(PT_NATIVE)
+#include "scenery_rock.glsl"
+#include "fp_weapon_finish.glsl"
+#endif
 
 // ---------- the inputs' and guides' words (xgpu_spirv.c's world_ao_inputs, lt_octahedral, lt_e1_guides,
 // lt_guides_motion), each operation as the twin's
@@ -941,6 +945,9 @@ void main()
     Material m = material_model_at(HIT_EVALS + (index - 1u) * 32u, bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0),
         clamp(d1, 0.0, 1.0), draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb,
         draw.ps_final_c0, m_fog, classic, fogged);
+#ifdef PT_NATIVE
+    vec3 raw_model_diffuse = m.diffuse;
+#endif
     if (MATERIAL_PT && has_synth_pbr)
         material_pt_apply_synth_pbr(orm_tex, m);
     else if (MATERIAL_PT && has_orm)
@@ -980,6 +987,66 @@ void main()
 #ifdef PT_NATIVE
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
     {
+        uint pt_flags = floatBitsToUint(draw.model_lights[0].w);
+        uint sc_fam = (pt_flags >> 16u) & 7u;
+        int sc_prof = int((pt_flags >> 20u) & 7u);
+        uint owner_u = uint(int(draw.world_ao.z));
+        bool is_fp = (owner_u & 0xFFFFu) == 65535u;
+        if (sc_fam == 1u)
+        {
+            float px = max(length(dFdx(world_position)), length(dFdy(world_position)));
+            vec4 gplane = draw.model_lights[1];
+            float ground_h = world_position.z - (dot(gplane.xy, world_position.xy) + gplane.z);
+            vec3 rock_diff, rock_n, rock_f0, rock_f90;
+            float rock_r;
+            scenery_rock_eval(2, world_position, pt_mdl_face, world_block.grid0.xyz,
+                max(raw_model_diffuse, vec3(0.0)), px, ground_h, sc_prof,
+                rock_diff, rock_n, rock_r, rock_f0, rock_f90);
+            diffuse_albedo = vec4(rock_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
+            pt_native_pack_outputs(pt_mdl_face, rock_n, rock_r, rock_f0, rock_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false, 0.0, motion_word());
+        }
+        else if (sc_fam == 2u)
+        {
+            vec4 sg_orm = has_orm ? orm_tex : vec4(1.0, 0.47, 0.0, 0.0);
+            vec3 fp_diff, fp_em, fp_n, fp_f0, fp_f90;
+            float fp_r;
+            fpw_apply_shotgun(uv, b0, b2, sg_orm, pt_mdl_face, pt_mdl_shaded, world_position,
+                fp_diff, fp_em, fp_n, fp_r, fp_f0, fp_f90);
+            diffuse_albedo = vec4(fp_diff, any(greaterThan(fp_em, vec3(0.0))) ? 1.0 : 0.75);
+            emission = vec4(fp_em, 1.0);
+            pt_native_pack_outputs(pt_mdl_face, fp_n, fp_r, fp_f0, fp_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(fp_n), motion_word());
+        }
+        else if (sc_fam == 3u && is_fp)
+        {
+            vec3 soft_b0 = textureLod(stage0, uv, 2.35).rgb;
+            vec4 pi_orm = has_orm ? orm_tex : vec4(1.0, 0.52, 0.0, 0.0);
+            vec3 fp_diff, fp_em, fp_n, fp_f0, fp_f90;
+            float fp_r;
+            fpw_apply_pistol(sc_prof == 1, uv, b0, soft_b0, pi_orm, pt_mdl_face, pt_mdl_shaded, world_position,
+                fp_diff, fp_em, fp_n, fp_r, fp_f0, fp_f90);
+            diffuse_albedo = vec4(fp_diff, any(greaterThan(fp_em, vec3(0.0))) ? 1.0 : 0.75);
+            emission = vec4(fp_em, 1.0);
+            pt_native_pack_outputs(pt_mdl_face, fp_n, fp_r, fp_f0, fp_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(fp_n), motion_word());
+        }
+        else if (sc_fam == 4u && is_fp)
+        {
+            vec3 soft_b0 = textureLod(stage0, uv, 2.0).rgb;
+            vec3 fp_diff, fp_n, fp_f0, fp_f90;
+            float fp_r;
+            fpw_apply_glove_rubber(uv, b0, soft_b0, raw_model_diffuse, pt_mdl_face, world_position,
+                fp_diff, fp_n, fp_r, fp_f0, fp_f90);
+            diffuse_albedo = vec4(fp_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
+            pt_native_pack_outputs(pt_mdl_face, fp_n, fp_r, fp_f0, fp_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(fp_n), motion_word());
+        }
+        else
+        {
         uint mat_idx = index - 1u;
         uint ev_at = HIT_EVALS + mat_idx * 32u;
         float curated_r = draw.model_lights[0].x;
@@ -1083,8 +1150,9 @@ void main()
         uint mat_at = HIT_MATERIALS + (mat_idx << 4);
         bool is_foliage = mat_idx < 4096u && table.words[mat_at + 1u] == 4u && (table.words[mat_at + 2u] & 3u) == 3u;
         pt_native_pack_outputs(pt_mdl_face, pt_mdl_shaded, final_r, f0, f90,
-            uint(int(draw.world_ao.z)), pt_mdl_gz_key, draw.world_ao.w != 0.0, is_foliage,
+            owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, is_foliage,
             pt_mdl_toksvig_a2, motion_word());
+        }
     }
 #else
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u)

@@ -76,6 +76,7 @@ its swapchain.
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_stream.h"
+#include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_surface_synth.h"
 #include "xgpu_vulkan_textures.h"
 #include "pt/pt_cluster_pvs.h"
@@ -395,6 +396,7 @@ static struct
 	float material_relief[3];
 	int material_pt_native;
 	float material_pt_curated[4];
+	float material_pt_scenery_ground[4];
 	/* the uniforms uploaded have the VR effects' views (effect_views: 1,
 	the eyes'; 2, a flat screen's one), for
 	the projection as it is; and the views, made for the projection, the
@@ -706,6 +708,7 @@ static struct
 	int check_made, pt_native_made;
 	int pt_matte_bsp;
 	float pt_curated[4];
+	float pt_scenery_ground[4];
 	/* the light pass's inputs and guides as the material draws write them
 	(lt/material_draw.frag's inputs and guides: RGBA32Uint, the pre-pass's
 	size), beside the twins' (HALO_LT_MATERIAL_CHECK compares them word for
@@ -3720,11 +3723,15 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 		int pt_native_cur = material.making && prepass.pt_native;
 
 		if (pt_native_cur != stream.material_pt_native ||
-			(pt_native_cur && memcmp(material.pt_curated, stream.material_pt_curated, sizeof(material.pt_curated)) != 0))
+			(pt_native_cur && (memcmp(material.pt_curated, stream.material_pt_curated, sizeof(material.pt_curated)) != 0 ||
+				memcmp(material.pt_scenery_ground, stream.material_pt_scenery_ground, sizeof(material.pt_scenery_ground)) != 0)))
 		{
 			stream.material_pt_native = pt_native_cur;
 			if (pt_native_cur)
+			{
 				memcpy(stream.material_pt_curated, material.pt_curated, sizeof(stream.material_pt_curated));
+				memcpy(stream.material_pt_scenery_ground, material.pt_scenery_ground, sizeof(stream.material_pt_scenery_ground));
+			}
 			stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_LIGHTS;
 			stream.uniforms_dirty = 1;
 		}
@@ -3871,7 +3878,10 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 			for (light = 0; light < XGPU_MODEL_LIGHT_COUNT; light++)
 				memcpy(to->model_lights[light], stream.constants[XGPU_MODEL_LIGHT_REGISTER(light)], sizeof(to->model_lights[0]));
 			if (stream.material_pt_native)
+			{
 				memcpy(to->model_lights[0], stream.material_pt_curated, sizeof(to->model_lights[0]));
+				memcpy(to->model_lights[1], stream.material_pt_scenery_ground, sizeof(to->model_lights[1]));
+			}
 		}
 		stream.uniforms_effect = 0;
 		if (effect)
@@ -5018,7 +5028,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 				memcpy(synth_mesh.uv_v, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 82], sizeof(synth_mesh.uv_v));
 				synth_mesh.valid = 1;
 			}
-			if (xgpu_vulkan_surface_synth_resolve(xgpu_vulkan_lt2_material_name(synth_mat_idx),
+			if (xgpu_vulkan_lt2_material_scenery(synth_mat_idx, NULL) != XGPU_SCENERY_FAMILY_ROCK &&
+				xgpu_vulkan_surface_synth_resolve(xgpu_vulkan_lt2_material_name(synth_mat_idx),
 				&stream.textures[0], &stream.textures[1], &stream.textures[2],
 				&synth_mesh, surface_synth_before_bake, &synth_res))
 			{
@@ -10912,13 +10923,33 @@ static int material_draw(const struct draw_input *input)
 		if (prepass.pt_native && !stream.preparing)
 		{
 			uint32_t pt_flags = xgpu_vulkan_lt2_pt_native_flags();
+			uint32_t sc_prof = 0u;
+			uint32_t sc_fam = (mat_idx != UINT32_MAX) ? xgpu_vulkan_lt2_material_scenery(mat_idx, &sc_prof) : 0u;
 
 			if (mat_idx != UINT32_MAX)
 				mat_set = xgpu_vulkan_lt2_material_pt_info(mat_idx, &cur_r, &cur_refl);
+			pt_flags |= ((sc_fam & 7u) << 16u) | ((sc_prof & 7u) << 20u);
 			material.pt_curated[0] = cur_r;
 			material.pt_curated[1] = cur_refl;
 			memcpy(&material.pt_curated[2], &mat_set, sizeof(mat_set));
 			memcpy(&material.pt_curated[3], &pt_flags, sizeof(pt_flags));
+			if (sc_fam == XGPU_SCENERY_FAMILY_ROCK)
+			{
+				uint32_t key_lo = stream.uniforms.material[3] >= 0.5f ?
+					((uint32_t)(stream.uniforms.material[3] + 0.5f) & 0xFFFFu) : 0u;
+				uint32_t key_hi = stream.uniforms.material[7] >= 0.5f ?
+					((uint32_t)(stream.uniforms.material[7] + 0.5f) & 0xFFFFu) : 0u;
+				uint32_t obj_key = key_lo | (key_hi << 16u);
+
+				xgpu_vulkan_scenery_ground_plane(obj_key, material.pt_scenery_ground);
+			}
+			else
+			{
+				material.pt_scenery_ground[0] = 0.0f;
+				material.pt_scenery_ground[1] = 0.0f;
+				material.pt_scenery_ground[2] = -1.0e6f;
+				material.pt_scenery_ground[3] = 0.0f;
+			}
 			if (!model && mat_idx != UINT32_MAX)
 			{
 				uint32_t cls = xgpu_vulkan_rt_material_class(mat_idx);

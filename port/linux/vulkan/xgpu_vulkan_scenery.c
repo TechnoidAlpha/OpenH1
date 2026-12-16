@@ -1,0 +1,1340 @@
+/*
+XGPU_VULKAN_SCENERY.C
+
+Host-side scenery shader classification, walkable BSP spatial grid, and
+double-precision rock ground-contact plane solver (faithful port of
+tools/rock_study/contact.py).
+*/
+
+#include "xgpu_vulkan_scenery.h"
+
+#include <ctype.h>
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef XGPU_SCENERY_STANDALONE
+#include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_lt2_materials.h"
+#include "host.h"
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define SCENERY_SLICES 48
+#define SCENERY_GRID_N 64u
+#define SCENERY_GRID_CELLS (SCENERY_GRID_N * SCENERY_GRID_N)
+#define SCENERY_CACHE_SLOTS 4096u
+#define SCENERY_CACHE_MASK (SCENERY_CACHE_SLOTS - 1u)
+#define SCENERY_MESH_SLOTS 4096u
+
+static void scenery_plane_miss(float out_plane[4])
+{
+	out_plane[0] = 0.0f;
+	out_plane[1] = 0.0f;
+	out_plane[2] = -1.0e6f;
+	out_plane[3] = 0.0f;
+}
+
+static void scenery_fold_copy(const char *src, char *dst, size_t dst_size)
+{
+	size_t i = 0;
+
+	if (!dst || !dst_size)
+		return;
+	if (src)
+	{
+		for (; src[i] && i + 1u < dst_size; i++)
+		{
+			char c = src[i];
+			dst[i] = (c == '\\') ? '/' : (char)tolower((unsigned char)c);
+		}
+	}
+	dst[i] = '\0';
+}
+
+static int scenery_env_enabled(const char *var_name)
+{
+	const char *val = getenv(var_name);
+
+	return !(val && strcmp(val, "0") == 0);
+}
+
+/* ---------- Biome detection & shader classification */
+
+uint32_t xgpu_vulkan_scenery_detect_map_biome(const char *const *names, uint32_t count)
+{
+	static const struct
+	{
+		const char *prefix;
+		uint32_t biome;
+	} rules[] = {
+		{ "levels/d20/",              XGPU_SCENERY_ROCK_VOLCANIC },
+		{ "levels/test/bloodgulch/",  XGPU_SCENERY_ROCK_DESERT   },
+		{ "levels/test/sidewinder/",  XGPU_SCENERY_ROCK_SNOW     },
+		{ "levels/c10/",              XGPU_SCENERY_ROCK_FOREST   },
+		{ "levels/c40/",              XGPU_SCENERY_ROCK_SNOW     },
+		{ "levels/b40/",              XGPU_SCENERY_ROCK_SNOW     },
+		{ "levels/a30/",              XGPU_SCENERY_ROCK_FOREST   },
+		{ "levels/a50/",              XGPU_SCENERY_ROCK_DESERT   },
+		{ "levels/test/beavercreek/", XGPU_SCENERY_ROCK_FOREST   },
+		{ "levels/test/ratrace/",     XGPU_SCENERY_ROCK_DESERT   },
+		{ "levels/b30/",              XGPU_SCENERY_ROCK_BEACH    },
+	};
+	const size_t rule_count = sizeof(rules) / sizeof(rules[0]);
+	size_t best_rule = rule_count;
+	uint32_t i;
+	char folded[256];
+
+	if (!names || !count)
+		return UINT32_MAX;
+	for (i = 0; i < count; i++)
+	{
+		size_t r;
+
+		if (!names[i] || !names[i][0])
+			continue;
+		scenery_fold_copy(names[i], folded, sizeof(folded));
+		for (r = 0; r < best_rule; r++)
+		{
+			if (strstr(folded, rules[r].prefix) != NULL)
+			{
+				best_rule = r;
+				break;
+			}
+		}
+		if (best_rule == 0)
+			break;
+	}
+	return best_rule < rule_count ? rules[best_rule].biome : UINT32_MAX;
+}
+
+static uint32_t scenery_infer_rock_profile(const char *folded)
+{
+	if (strstr(folded, "snow") || strstr(folded, "ice"))
+		return XGPU_SCENERY_ROCK_SNOW;
+	if (strstr(folded, "moss") || strstr(folded, "swamp"))
+		return XGPU_SCENERY_ROCK_FOREST;
+	if (strstr(folded, "a50") || strstr(folded, "desert") || strstr(folded, "sand"))
+		return XGPU_SCENERY_ROCK_DESERT;
+	if (strstr(folded, "beach"))
+		return XGPU_SCENERY_ROCK_BEACH;
+	if (strstr(folded, "volcanic"))
+		return XGPU_SCENERY_ROCK_VOLCANIC;
+	return XGPU_SCENERY_ROCK_FOREST;
+}
+
+uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biome, uint32_t *out_profile)
+{
+	char folded[256];
+
+	if (out_profile)
+		*out_profile = 0u;
+	if (!name || !name[0])
+		return XGPU_SCENERY_FAMILY_NONE;
+	scenery_fold_copy(name, folded, sizeof(folded));
+
+	if (strncmp(folded, "scenery/rocks/", 14) == 0)
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_ROCKS"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = (map_biome != UINT32_MAX) ? map_biome : scenery_infer_rock_profile(folded);
+		return XGPU_SCENERY_FAMILY_ROCK;
+	}
+	if (strcmp(folded, "weapons/shotgun/shaders/shotgun gun") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FP_FINISH"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		return XGPU_SCENERY_FAMILY_FP_SHOTGUN;
+	}
+	if (strcmp(folded, "weapons/pistol/fp/shaders/silver") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FP_FINISH"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_PISTOL_SILVER;
+		return XGPU_SCENERY_FAMILY_FP_PISTOL;
+	}
+	if (strcmp(folded, "weapons/pistol/fp/shaders/black") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FP_FINISH"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_PISTOL_BLACK;
+		return XGPU_SCENERY_FAMILY_FP_PISTOL;
+	}
+	if (strcmp(folded, "characters/cyborg/fp/shaders/rubber hands") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FP_FINISH"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		return XGPU_SCENERY_FAMILY_FP_GLOVE;
+	}
+	return XGPU_SCENERY_FAMILY_NONE;
+}
+
+int xgpu_vulkan_scenery_is_ground_shader(const char *name)
+{
+	static const char *const words[] = {
+		/* tools/pt_rocks.py::ground_material() */
+		"ground", "riverbed", "beach", "swamp_", "cliff_snow",
+		"cliff_ice", "b40_cliff_cmap", "b40_cliff_wall",
+		"sidewinder ice", "c10 moss", "a50 cell01_top",
+		/* generic Custom Edition terrain words */
+		"sand", "dirt", "grass", "mud", "soil", "snow",
+	};
+	char folded[256];
+	const char *leaf, *slash;
+	size_t i;
+
+	if (!name || !name[0])
+		return 0;
+	scenery_fold_copy(name, folded, sizeof(folded));
+	slash = strrchr(folded, '/');
+	leaf = slash ? (slash + 1) : folded;
+	for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+	{
+		if (strstr(leaf, words[i]) != NULL)
+			return 1;
+	}
+	return 0;
+}
+
+/* ---------- Double-precision rock ground-contact solver (contact.py port) */
+
+struct scenery_seg
+{
+	double p0[3];
+	double p1[3];
+};
+
+struct scenery_ground_tri
+{
+	double v[3][3];
+	double lo[3];
+	double hi[3];
+	double n[3];      /* normalized by nz: (nx/nz, ny/nz, 1.0) */
+	double edge[3][2];
+	double scale[3];
+};
+
+struct scenery_rock_tri
+{
+	double v[3][3];
+	double lo[3];
+	double hi[3];
+};
+
+static double scenery_cross2(double ax, double ay, double bx, double by)
+{
+	return ax * by - ay * bx;
+}
+
+static int scenery_cmp_double(const void *a, const void *b)
+{
+	double da = *(const double *)a;
+	double db = *(const double *)b;
+
+	return (da > db) - (da < db);
+}
+
+/* Symmetric 3x3 Jacobi eigendecomposition: A = V * diag(evals) * V^T.
+ * Returns 1 if rank == 3 under numpy lstsq rcond tolerance, solving A * x = rhs. */
+static int scenery_solve_plane_3x3(double A[3][3], const double rhs[3], size_t row_count, double out_x[3])
+{
+	double M[3][3];
+	double V[3][3] = {
+		{ 1.0, 0.0, 0.0 },
+		{ 0.0, 1.0, 0.0 },
+		{ 0.0, 0.0, 1.0 },
+	};
+	double evals[3];
+	double s_max, s_min, rcond;
+	int iter, i, j, k;
+
+	memcpy(M, A, sizeof(M));
+	for (iter = 0; iter < 50; iter++)
+	{
+		int p = 0, q = 1;
+		double max_off = fabs(M[0][1]);
+		double app, aqq, apq, tau, t, c, s;
+
+		if (fabs(M[0][2]) > max_off)
+		{
+			max_off = fabs(M[0][2]);
+			p = 0;
+			q = 2;
+		}
+		if (fabs(M[1][2]) > max_off)
+		{
+			max_off = fabs(M[1][2]);
+			p = 1;
+			q = 2;
+		}
+		if (max_off <= 1.0e-15 * (fabs(M[0][0]) + fabs(M[1][1]) + fabs(M[2][2]) + 1.0e-30))
+			break;
+		app = M[p][p];
+		aqq = M[q][q];
+		apq = M[p][q];
+		tau = (aqq - app) / (2.0 * apq);
+		t = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+		                 : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+		c = 1.0 / sqrt(1.0 + t * t);
+		s = t * c;
+
+		M[p][p] = app - t * apq;
+		M[q][q] = aqq + t * apq;
+		M[p][q] = M[q][p] = 0.0;
+		for (k = 0; k < 3; k++)
+		{
+			if (k != p && k != q)
+			{
+				double mkp = M[k][p], mkq = M[k][q];
+
+				M[k][p] = M[p][k] = c * mkp - s * mkq;
+				M[k][q] = M[q][k] = s * mkp + c * mkq;
+			}
+		}
+		for (k = 0; k < 3; k++)
+		{
+			double vkp = V[k][p], vkq = V[k][q];
+
+			V[k][p] = c * vkp - s * vkq;
+			V[k][q] = s * vkp + c * vkq;
+		}
+	}
+
+	s_max = 0.0;
+	s_min = DBL_MAX;
+	for (i = 0; i < 3; i++)
+	{
+		double lam = M[i][i] > 0.0 ? M[i][i] : 0.0;
+		double sig = sqrt(lam);
+
+		evals[i] = lam;
+		if (sig > s_max)
+			s_max = sig;
+		if (sig < s_min)
+			s_min = sig;
+	}
+	rcond = (double)(row_count > 3u ? row_count : 3u) * DBL_EPSILON;
+	if (s_max <= 0.0 || s_min <= rcond * s_max)
+		return 0;
+
+	out_x[0] = out_x[1] = out_x[2] = 0.0;
+	for (i = 0; i < 3; i++)
+	{
+		double dot_vr = V[0][i] * rhs[0] + V[1][i] * rhs[1] + V[2][i] * rhs[2];
+		double coeff = dot_vr / evals[i];
+
+		for (j = 0; j < 3; j++)
+			out_x[j] += coeff * V[j][i];
+	}
+	return isfinite(out_x[0]) && isfinite(out_x[1]) && isfinite(out_x[2]);
+}
+
+static int scenery_fit_contour(const struct scenery_seg *segs, size_t seg_count, double eps, float out_plane[4])
+{
+	static int dirs_init = 0;
+	static double dirs[SCENERY_SLICES][2];
+	double *lengths = NULL;
+	double len_sum = 0.0;
+	double cx = 0.0, cy = 0.0;
+	double far_r[SCENERY_SLICES], far_sorted[SCENERY_SLICES];
+	double max_spread = 0.0, width;
+	double A[3][3] = { { 0 } };
+	double rhs[3] = { 0.0, 0.0, 0.0 };
+	double plane[3];
+	size_t i;
+	int s;
+
+	if (!seg_count)
+		return 0;
+	if (!dirs_init)
+	{
+		for (s = 0; s < SCENERY_SLICES; s++)
+		{
+			double ang = (double)s * (2.0 * M_PI / (double)SCENERY_SLICES);
+
+			dirs[s][0] = cos(ang);
+			dirs[s][1] = sin(ang);
+		}
+		dirs_init = 1;
+	}
+
+	lengths = (double *)malloc(seg_count * sizeof(*lengths));
+	if (!lengths)
+		return 0;
+	for (i = 0; i < seg_count; i++)
+	{
+		double dx = segs[i].p1[0] - segs[i].p0[0];
+		double dy = segs[i].p1[1] - segs[i].p0[1];
+		double l = hypot(dx, dy);
+
+		lengths[i] = l;
+		len_sum += l;
+		cx += 0.5 * (segs[i].p0[0] + segs[i].p1[0]) * l;
+		cy += 0.5 * (segs[i].p0[1] + segs[i].p1[1]) * l;
+	}
+	if (len_sum <= eps)
+	{
+		free(lengths);
+		return 0;
+	}
+	cx /= len_sum;
+	cy /= len_sum;
+
+	for (s = 0; s < SCENERY_SLICES; s++)
+	{
+		double dx_dir = dirs[s][0], dy_dir = dirs[s][1];
+		double best_far = -DBL_MAX, best_near = DBL_MAX;
+		int any_hit = 0;
+
+		for (i = 0; i < seg_count; i++)
+		{
+			double ax = segs[i].p0[0] - cx;
+			double ay = segs[i].p0[1] - cy;
+			double delx = segs[i].p1[0] - segs[i].p0[0];
+			double dely = segs[i].p1[1] - segs[i].p0[1];
+			double det = scenery_cross2(dx_dir, dy_dir, delx, dely);
+
+			if (fabs(det) > eps)
+			{
+				double r = scenery_cross2(ax, ay, delx, dely) / det;
+				double t = scenery_cross2(ax, ay, dx_dir, dy_dir) / det;
+
+				if (r > eps && t >= -1.0e-6 && t <= 1.0 + 1.0e-6)
+				{
+					any_hit = 1;
+					if (r > best_far)
+						best_far = r;
+					if (r < best_near)
+						best_near = r;
+				}
+			}
+		}
+		if (!any_hit)
+		{
+			free(lengths);
+			return 0;
+		}
+		far_r[s] = best_far;
+		if (best_far - best_near > max_spread)
+			max_spread = best_far - best_near;
+	}
+
+	memcpy(far_sorted, far_r, sizeof(far_sorted));
+	qsort(far_sorted, SCENERY_SLICES, sizeof(double), scenery_cmp_double);
+	width = 0.5 * (far_sorted[SCENERY_SLICES / 2 - 1] + far_sorted[SCENERY_SLICES / 2]);
+	if (max_spread > 0.25 * width)
+	{
+		free(lengths);
+		return 0;
+	}
+
+	for (i = 0; i < seg_count; i++)
+	{
+		double w2 = lengths[i];
+		int end;
+
+		for (end = 0; end < 2; end++)
+		{
+			const double *pt = end == 0 ? segs[i].p0 : segs[i].p1;
+			double d0 = pt[0] - cx;
+			double d1 = pt[1] - cy;
+			double z = pt[2];
+
+			A[0][0] += w2 * d0 * d0;
+			A[0][1] += w2 * d0 * d1;
+			A[0][2] += w2 * d0;
+			A[1][1] += w2 * d1 * d1;
+			A[1][2] += w2 * d1;
+			A[2][2] += w2;
+
+			rhs[0] += w2 * d0 * z;
+			rhs[1] += w2 * d1 * z;
+			rhs[2] += w2 * z;
+		}
+	}
+	A[1][0] = A[0][1];
+	A[2][0] = A[0][2];
+	A[2][1] = A[1][2];
+
+	if (!scenery_solve_plane_3x3(A, rhs, seg_count * 2u, plane))
+	{
+		free(lengths);
+		return 0;
+	}
+
+	for (i = 0; i < seg_count; i++)
+	{
+		int end;
+
+		for (end = 0; end < 2; end++)
+		{
+			const double *pt = end == 0 ? segs[i].p0 : segs[i].p1;
+			double pred = plane[0] * (pt[0] - cx) + plane[1] * (pt[1] - cy) + plane[2];
+
+			if (fabs(pred - pt[2]) > 0.15 * width)
+			{
+				free(lengths);
+				return 0;
+			}
+		}
+	}
+
+	free(lengths);
+	out_plane[0] = (float)plane[0];
+	out_plane[1] = (float)plane[1];
+	out_plane[2] = (float)(plane[2] - plane[0] * cx - plane[1] * cy);
+	out_plane[3] = 1.0f;
+	return 1;
+}
+
+int xgpu_vulkan_scenery_fit_rock_contact(
+	const float *rock_tris_xyz, uint32_t rock_tri_count,
+	const float *ground_tris_xyz, uint32_t ground_tri_count,
+	float out_plane[4])
+{
+	struct scenery_rock_tri *rocks = NULL;
+	struct scenery_ground_tri *grounds = NULL;
+	struct scenery_seg *cuts = NULL;
+	size_t ground_kept = 0, cut_count = 0, cut_cap = 0;
+	double bounds_lo[3] = { DBL_MAX, DBL_MAX, DBL_MAX };
+	double bounds_hi[3] = { -DBL_MAX, -DBL_MAX, -DBL_MAX };
+	double max_span, eps;
+	uint32_t r, g, c, a;
+	int has_pos = 0, has_neg = 0, ok = 0;
+
+	scenery_plane_miss(out_plane);
+	if (!rock_tris_xyz || !rock_tri_count || !ground_tris_xyz || !ground_tri_count)
+		return 0;
+
+	rocks = (struct scenery_rock_tri *)malloc((size_t)rock_tri_count * sizeof(*rocks));
+	if (!rocks)
+		return 0;
+
+	for (r = 0; r < rock_tri_count; r++)
+	{
+		const float *src = rock_tris_xyz + (size_t)r * 9u;
+		struct scenery_rock_tri *rtri = &rocks[r];
+
+		for (a = 0; a < 3; a++)
+		{
+			rtri->lo[a] = DBL_MAX;
+			rtri->hi[a] = -DBL_MAX;
+		}
+		for (c = 0; c < 3; c++)
+		{
+			for (a = 0; a < 3; a++)
+			{
+				double val = (double)src[c * 3u + a];
+
+				if (!isfinite(val))
+				{
+					free(rocks);
+					return 0;
+				}
+				rtri->v[c][a] = val;
+				if (val < rtri->lo[a])
+					rtri->lo[a] = val;
+				if (val > rtri->hi[a])
+					rtri->hi[a] = val;
+			}
+		}
+		for (a = 0; a < 3; a++)
+		{
+			if (rtri->lo[a] < bounds_lo[a])
+				bounds_lo[a] = rtri->lo[a];
+			if (rtri->hi[a] > bounds_hi[a])
+				bounds_hi[a] = rtri->hi[a];
+		}
+	}
+
+	max_span = bounds_hi[0] - bounds_lo[0];
+	if (bounds_hi[1] - bounds_lo[1] > max_span)
+		max_span = bounds_hi[1] - bounds_lo[1];
+	if (bounds_hi[2] - bounds_lo[2] > max_span)
+		max_span = bounds_hi[2] - bounds_lo[2];
+	eps = fmax(1.0e-10, max_span * 1.0e-8);
+
+	grounds = (struct scenery_ground_tri *)malloc((size_t)ground_tri_count * sizeof(*grounds));
+	if (!grounds)
+	{
+		free(rocks);
+		return 0;
+	}
+
+	for (g = 0; g < ground_tri_count; g++)
+	{
+		const float *src = ground_tris_xyz + (size_t)g * 9u;
+		struct scenery_ground_tri gt;
+		double e1[3], e2[3], nx, ny, nz, nlen, orient;
+
+		for (a = 0; a < 3; a++)
+		{
+			gt.lo[a] = DBL_MAX;
+			gt.hi[a] = -DBL_MAX;
+		}
+		for (c = 0; c < 3; c++)
+		{
+			for (a = 0; a < 3; a++)
+			{
+				double val = (double)src[c * 3u + a];
+
+				if (!isfinite(val))
+				{
+					free(grounds);
+					free(rocks);
+					return 0;
+				}
+				gt.v[c][a] = val;
+				if (val < gt.lo[a])
+					gt.lo[a] = val;
+				if (val > gt.hi[a])
+					gt.hi[a] = val;
+			}
+		}
+		if (gt.hi[0] < bounds_lo[0] - eps || gt.lo[0] > bounds_hi[0] + eps ||
+			gt.hi[1] < bounds_lo[1] - eps || gt.lo[1] > bounds_hi[1] + eps ||
+			gt.hi[2] < bounds_lo[2] - eps || gt.lo[2] > bounds_hi[2] + eps)
+			continue;
+
+		for (a = 0; a < 3; a++)
+		{
+			e1[a] = gt.v[1][a] - gt.v[0][a];
+			e2[a] = gt.v[2][a] - gt.v[0][a];
+		}
+		nx = e1[1] * e2[2] - e1[2] * e2[1];
+		ny = e1[2] * e2[0] - e1[0] * e2[2];
+		nz = e1[0] * e2[1] - e1[1] * e2[0];
+		nlen = sqrt(nx * nx + ny * ny + nz * nz);
+		if (!(fabs(nz) > 0.5 * nlen))
+			continue;
+
+		gt.n[0] = nx / nz;
+		gt.n[1] = ny / nz;
+		gt.n[2] = 1.0;
+
+		for (c = 0; c < 3; c++)
+		{
+			uint32_t next = (c + 1u) % 3u;
+
+			gt.edge[c][0] = gt.v[next][0] - gt.v[c][0];
+			gt.edge[c][1] = gt.v[next][1] - gt.v[c][1];
+		}
+		orient = scenery_cross2(gt.edge[0][0], gt.edge[0][1], gt.edge[1][0], gt.edge[1][1]);
+		orient = (orient > 0.0) ? 1.0 : (orient < 0.0 ? -1.0 : 0.0);
+		for (c = 0; c < 3; c++)
+		{
+			double elen = hypot(gt.edge[c][0], gt.edge[c][1]);
+
+			gt.scale[c] = elen > 0.0 ? (orient / elen) : 0.0;
+		}
+		grounds[ground_kept++] = gt;
+	}
+
+	if (!ground_kept)
+	{
+		free(grounds);
+		free(rocks);
+		return 0;
+	}
+
+	cut_cap = 256u;
+	cuts = (struct scenery_seg *)malloc(cut_cap * sizeof(*cuts));
+	if (!cuts)
+	{
+		free(grounds);
+		free(rocks);
+		return 0;
+	}
+
+	for (g = 0; g < (uint32_t)ground_kept; g++)
+	{
+		const struct scenery_ground_tri *gt = &grounds[g];
+
+		for (r = 0; r < rock_tri_count; r++)
+		{
+			const struct scenery_rock_tri *rtri = &rocks[r];
+			double d[3], ends[2][3];
+			int n_below = 0, n_above = 0, below, anchor, k;
+			double height, enter = 0.0, leave = 1.0;
+			int rejected = 0;
+
+			if (rtri->lo[0] > gt->hi[0] + eps || rtri->hi[0] < gt->lo[0] - eps ||
+				rtri->lo[1] > gt->hi[1] + eps || rtri->hi[1] < gt->lo[1] - eps ||
+				rtri->lo[2] > gt->hi[2] + eps || rtri->hi[2] < gt->lo[2] - eps)
+				continue;
+
+			for (c = 0; c < 3; c++)
+			{
+				double dv = (rtri->v[c][0] - gt->v[0][0]) * gt->n[0] +
+				            (rtri->v[c][1] - gt->v[0][1]) * gt->n[1] +
+				            (rtri->v[c][2] - gt->v[0][2]) * gt->n[2];
+
+				if (fabs(dv) <= eps)
+					dv = 0.0;
+				d[c] = dv;
+				if (dv < 0.0)
+					n_below++;
+				else if (dv > 0.0)
+					n_above++;
+			}
+			below = (n_below == 1);
+			if (!below && n_above != 1)
+				continue;
+
+			if (below)
+			{
+				anchor = 0;
+				if (d[1] < d[anchor])
+					anchor = 1;
+				if (d[2] < d[anchor])
+					anchor = 2;
+			}
+			else
+			{
+				anchor = 0;
+				if (d[1] > d[anchor])
+					anchor = 1;
+				if (d[2] > d[anchor])
+					anchor = 2;
+			}
+			height = d[anchor];
+			for (k = 1; k <= 2; k++)
+			{
+				int j = (anchor + k) % 3;
+				double t = height / (height - d[j]);
+
+				for (a = 0; a < 3; a++)
+					ends[k - 1][a] = rtri->v[anchor][a] + t * (rtri->v[j][a] - rtri->v[anchor][a]);
+			}
+
+			for (c = 0; c < 3; c++)
+			{
+				double s_val = scenery_cross2(gt->edge[c][0], gt->edge[c][1],
+					ends[0][0] - gt->v[c][0], ends[0][1] - gt->v[c][1]) * gt->scale[c];
+				double e_val = scenery_cross2(gt->edge[c][0], gt->edge[c][1],
+					ends[1][0] - gt->v[c][0], ends[1][1] - gt->v[c][1]) * gt->scale[c];
+				double t_clip;
+
+				if (fabs(s_val) < eps)
+					s_val = 0.0;
+				if (fabs(e_val) < eps)
+					e_val = 0.0;
+				if (s_val < 0.0 && e_val < 0.0)
+				{
+					rejected = 1;
+					break;
+				}
+				t_clip = (s_val != e_val) ? (s_val / (s_val - e_val)) : 0.0;
+				if (s_val < 0.0 && t_clip > enter)
+					enter = t_clip;
+				if (e_val < 0.0 && t_clip < leave)
+					leave = t_clip;
+			}
+			if (rejected || !(leave > enter))
+				continue;
+
+			if (cut_count == cut_cap)
+			{
+				size_t next_cap = cut_cap * 2u;
+				struct scenery_seg *grown = (struct scenery_seg *)realloc(cuts, next_cap * sizeof(*cuts));
+
+				if (!grown)
+				{
+					free(cuts);
+					free(grounds);
+					free(rocks);
+					return 0;
+				}
+				cuts = grown;
+				cut_cap = next_cap;
+			}
+			for (a = 0; a < 3; a++)
+			{
+				double span = ends[1][a] - ends[0][a];
+
+				cuts[cut_count].p0[a] = ends[0][a] + enter * span;
+				cuts[cut_count].p1[a] = ends[0][a] + leave * span;
+			}
+			cut_count++;
+			if (d[0] > 0.0 || d[1] > 0.0 || d[2] > 0.0)
+				has_pos = 1;
+			if (d[0] < 0.0 || d[1] < 0.0 || d[2] < 0.0)
+				has_neg = 1;
+		}
+	}
+
+	if (has_pos && has_neg && cut_count > 0)
+		ok = scenery_fit_contour(cuts, cut_count, eps, out_plane);
+
+	free(cuts);
+	free(grounds);
+	free(rocks);
+	return ok;
+}
+
+#ifndef XGPU_SCENERY_STANDALONE
+
+/* ---------- Host BSP 2D XY spatial grid + rock ground-contact cache */
+
+struct scenery_cache_slot
+{
+	uint32_t object_key;
+	uint32_t mesh_id;
+	uint64_t transform_hash;
+	uint32_t bsp_gen;
+	uint8_t used;
+	uint8_t solved;
+	float plane[4];
+};
+
+static struct
+{
+	/* Active BSP walkable ground triangle soup + 2D XY spatial grid */
+	uint32_t bsp_mesh_id;
+	uint32_t bsp_tri_count;
+	uint32_t mat_gen;
+	uint32_t bsp_gen;
+	float *ground_tris;       /* ground_count * 9 floats */
+	float *ground_z_minmax;   /* ground_count * 2 floats (min_z, max_z) */
+	uint32_t ground_count;
+	float grid_min[2];
+	float grid_inv_cell[2];
+	uint32_t cell_offsets[SCENERY_GRID_CELLS + 1u];
+	uint32_t *cell_indices;
+	uint32_t *seen_stamp;
+	uint32_t current_stamp;
+
+	/* Reusable scratch buffers for rock solve */
+	float *scratch_rock;
+	uint32_t scratch_rock_cap;
+	float *scratch_ground;
+	uint32_t scratch_ground_cap;
+
+	/* Per-mesh flag cache: 0 = unknown, 1 = non-rock, 2 = rock */
+	uint8_t mesh_rock_state[SCENERY_MESH_SLOTS];
+	uint32_t mesh_rock_count[SCENERY_MESH_SLOTS];
+
+	/* Open-addressing instance cache keyed by object_key */
+	struct scenery_cache_slot cache[SCENERY_CACHE_SLOTS];
+
+	/* One-time per-BSP summary logging */
+	int bsp_logged;
+	uint32_t bsp_rocks_seen;
+	uint32_t bsp_rocks_grounded;
+} scenery;
+
+static uint64_t scenery_hash_transform(const float t[3][4])
+{
+	uint64_t h = 14695981039346656037ULL;
+	uint32_t words[12];
+	int i;
+
+	memcpy(words, t, sizeof(words));
+	for (i = 0; i < 12; i++)
+	{
+		uint32_t w = words[i];
+		/* Normalize -0.0f to +0.0f */
+		if (w == 0x80000000u)
+			w = 0u;
+		h ^= (uint64_t)w;
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static uint32_t scenery_key_hash(uint32_t key)
+{
+	key ^= key >> 16;
+	key *= 0x7feb352du;
+	key ^= key >> 15;
+	key *= 0x846ca68bu;
+	key ^= key >> 16;
+	return key;
+}
+
+static void scenery_bsp_free(void)
+{
+	free(scenery.ground_tris);
+	free(scenery.ground_z_minmax);
+	free(scenery.cell_indices);
+	free(scenery.seen_stamp);
+	scenery.ground_tris = NULL;
+	scenery.ground_z_minmax = NULL;
+	scenery.cell_indices = NULL;
+	scenery.seen_stamp = NULL;
+	scenery.ground_count = 0;
+	scenery.current_stamp = 0;
+	memset(scenery.cell_offsets, 0, sizeof(scenery.cell_offsets));
+}
+
+void xgpu_vulkan_scenery_reset(void)
+{
+	scenery_bsp_free();
+	free(scenery.scratch_rock);
+	free(scenery.scratch_ground);
+	scenery.scratch_rock = NULL;
+	scenery.scratch_rock_cap = 0;
+	scenery.scratch_ground = NULL;
+	scenery.scratch_ground_cap = 0;
+	scenery.bsp_mesh_id = 0;
+	scenery.bsp_tri_count = 0;
+	scenery.mat_gen = 0;
+	scenery.bsp_gen++;
+	memset(scenery.mesh_rock_state, 0, sizeof(scenery.mesh_rock_state));
+	memset(scenery.mesh_rock_count, 0, sizeof(scenery.mesh_rock_count));
+	memset(scenery.cache, 0, sizeof(scenery.cache));
+	scenery.bsp_logged = 0;
+	scenery.bsp_rocks_seen = 0;
+	scenery.bsp_rocks_grounded = 0;
+}
+
+static void scenery_build_bsp_grid(const uint32_t *hit_words, uint32_t hit_words_count,
+	uint32_t hit_mesh_base, uint32_t bsp_mesh_id, uint32_t bsp_tri_count)
+{
+	const uint32_t *record;
+	uint32_t corners, attributes, materials, positions, t;
+	int8_t mat_ground[4096];
+	uint32_t cap = 0, kept = 0;
+	float min_x = FLT_MAX, min_y = FLT_MAX, max_x = -FLT_MAX, max_y = -FLT_MAX;
+	uint32_t cell_counts[SCENERY_GRID_CELLS];
+	uint32_t total_refs = 0, cell;
+
+	scenery_bsp_free();
+	if (!hit_words || !bsp_mesh_id || !bsp_tri_count ||
+		hit_mesh_base + bsp_mesh_id * 4u + 4u > hit_words_count)
+		return;
+	record = hit_words + hit_mesh_base + bsp_mesh_id * 4u;
+	corners = record[0];
+	attributes = record[1];
+	materials = record[2];
+	if (!corners || !attributes || !materials)
+		return;
+	positions = materials + (bsp_tri_count + 1u) / 2u;
+	if (corners + bsp_tri_count * 3u > hit_words_count || positions > hit_words_count)
+		return;
+
+	memset(mat_ground, -1, sizeof(mat_ground));
+
+	for (t = 0; t < bsp_tri_count; t++)
+	{
+		uint32_t mat = (hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu;
+		float v[3][3];
+		double e1x, e1y, e1z, e2x, e2y, e2z, nx, ny, nz, nlen;
+		uint32_t c;
+
+		if (mat >= 4096u)
+			continue;
+		if (mat_ground[mat] < 0)
+			mat_ground[mat] = (int8_t)xgpu_vulkan_scenery_is_ground_shader(xgpu_vulkan_lt2_material_name(mat));
+		if (!mat_ground[mat])
+			continue;
+
+		for (c = 0; c < 3u; c++)
+		{
+			uint32_t vi = hit_words[corners + t * 3u + c];
+			uint32_t p_at = positions + vi * 3u;
+
+			if (p_at + 3u > hit_words_count)
+				break;
+			memcpy(v[c], hit_words + p_at, 3u * sizeof(float));
+		}
+		if (c < 3u)
+			continue;
+
+		e1x = (double)v[1][0] - (double)v[0][0];
+		e1y = (double)v[1][1] - (double)v[0][1];
+		e1z = (double)v[1][2] - (double)v[0][2];
+		e2x = (double)v[2][0] - (double)v[0][0];
+		e2y = (double)v[2][1] - (double)v[0][1];
+		e2z = (double)v[2][2] - (double)v[0][2];
+		nx = e1y * e2z - e1z * e2y;
+		ny = e1z * e2x - e1x * e2z;
+		nz = e1x * e2y - e1y * e2x;
+		nlen = sqrt(nx * nx + ny * ny + nz * nz);
+		if (!(fabs(nz) > 0.5 * nlen))
+			continue;
+
+		if (kept == cap)
+		{
+			uint32_t next_cap = cap ? cap * 2u : 1024u;
+			float *new_tris = (float *)realloc(scenery.ground_tris, (size_t)next_cap * 9u * sizeof(float));
+			float *new_z = (float *)realloc(scenery.ground_z_minmax, (size_t)next_cap * 2u * sizeof(float));
+
+			if (!new_tris || !new_z)
+			{
+				if (new_tris)
+					scenery.ground_tris = new_tris;
+				if (new_z)
+					scenery.ground_z_minmax = new_z;
+				scenery_bsp_free();
+				return;
+			}
+			scenery.ground_tris = new_tris;
+			scenery.ground_z_minmax = new_z;
+			cap = next_cap;
+		}
+		memcpy(scenery.ground_tris + (size_t)kept * 9u, v, 9u * sizeof(float));
+		{
+			float zmin = fminf(v[0][2], fminf(v[1][2], v[2][2]));
+			float zmax = fmaxf(v[0][2], fmaxf(v[1][2], v[2][2]));
+
+			scenery.ground_z_minmax[kept * 2u + 0u] = zmin;
+			scenery.ground_z_minmax[kept * 2u + 1u] = zmax;
+		}
+		for (c = 0; c < 3u; c++)
+		{
+			if (v[c][0] < min_x) min_x = v[c][0];
+			if (v[c][0] > max_x) max_x = v[c][0];
+			if (v[c][1] < min_y) min_y = v[c][1];
+			if (v[c][1] > max_y) max_y = v[c][1];
+		}
+		kept++;
+	}
+
+	scenery.ground_count = kept;
+	if (!kept)
+		return;
+
+	{
+		float span_x = fmaxf(max_x - min_x, 1.0f);
+		float span_y = fmaxf(max_y - min_y, 1.0f);
+
+		scenery.grid_min[0] = min_x;
+		scenery.grid_min[1] = min_y;
+		scenery.grid_inv_cell[0] = (float)SCENERY_GRID_N / span_x;
+		scenery.grid_inv_cell[1] = (float)SCENERY_GRID_N / span_y;
+	}
+
+	memset(cell_counts, 0, sizeof(cell_counts));
+	for (t = 0; t < kept; t++)
+	{
+		const float *tri = scenery.ground_tris + (size_t)t * 9u;
+		float tx0 = fminf(tri[0], fminf(tri[3], tri[6]));
+		float tx1 = fmaxf(tri[0], fmaxf(tri[3], tri[6]));
+		float ty0 = fminf(tri[1], fminf(tri[4], tri[7]));
+		float ty1 = fmaxf(tri[1], fmaxf(tri[4], tri[7]));
+		int cx0 = (int)floorf((tx0 - scenery.grid_min[0]) * scenery.grid_inv_cell[0]);
+		int cx1 = (int)floorf((tx1 - scenery.grid_min[0]) * scenery.grid_inv_cell[0]);
+		int cy0 = (int)floorf((ty0 - scenery.grid_min[1]) * scenery.grid_inv_cell[1]);
+		int cy1 = (int)floorf((ty1 - scenery.grid_min[1]) * scenery.grid_inv_cell[1]);
+		int cx, cy;
+
+		if (cx0 < 0) cx0 = 0;
+		if (cy0 < 0) cy0 = 0;
+		if (cx1 >= (int)SCENERY_GRID_N) cx1 = (int)SCENERY_GRID_N - 1;
+		if (cy1 >= (int)SCENERY_GRID_N) cy1 = (int)SCENERY_GRID_N - 1;
+		for (cy = cy0; cy <= cy1; cy++)
+			for (cx = cx0; cx <= cx1; cx++)
+				cell_counts[(uint32_t)cy * SCENERY_GRID_N + (uint32_t)cx]++;
+	}
+
+	for (cell = 0; cell < SCENERY_GRID_CELLS; cell++)
+	{
+		scenery.cell_offsets[cell] = total_refs;
+		total_refs += cell_counts[cell];
+	}
+	scenery.cell_offsets[SCENERY_GRID_CELLS] = total_refs;
+
+	scenery.cell_indices = (uint32_t *)malloc((size_t)(total_refs ? total_refs : 1u) * sizeof(uint32_t));
+	scenery.seen_stamp = (uint32_t *)calloc((size_t)kept, sizeof(uint32_t));
+	if (!scenery.cell_indices || !scenery.seen_stamp)
+	{
+		scenery_bsp_free();
+		return;
+	}
+
+	memset(cell_counts, 0, sizeof(cell_counts));
+	for (t = 0; t < kept; t++)
+	{
+		const float *tri = scenery.ground_tris + (size_t)t * 9u;
+		float tx0 = fminf(tri[0], fminf(tri[3], tri[6]));
+		float tx1 = fmaxf(tri[0], fmaxf(tri[3], tri[6]));
+		float ty0 = fminf(tri[1], fminf(tri[4], tri[7]));
+		float ty1 = fmaxf(tri[1], fmaxf(tri[4], tri[7]));
+		int cx0 = (int)floorf((tx0 - scenery.grid_min[0]) * scenery.grid_inv_cell[0]);
+		int cx1 = (int)floorf((tx1 - scenery.grid_min[0]) * scenery.grid_inv_cell[0]);
+		int cy0 = (int)floorf((ty0 - scenery.grid_min[1]) * scenery.grid_inv_cell[1]);
+		int cy1 = (int)floorf((ty1 - scenery.grid_min[1]) * scenery.grid_inv_cell[1]);
+		int cx, cy;
+
+		if (cx0 < 0) cx0 = 0;
+		if (cy0 < 0) cy0 = 0;
+		if (cx1 >= (int)SCENERY_GRID_N) cx1 = (int)SCENERY_GRID_N - 1;
+		if (cy1 >= (int)SCENERY_GRID_N) cy1 = (int)SCENERY_GRID_N - 1;
+		for (cy = cy0; cy <= cy1; cy++)
+			for (cx = cx0; cx <= cx1; cx++)
+			{
+				uint32_t idx = (uint32_t)cy * SCENERY_GRID_N + (uint32_t)cx;
+				uint32_t pos = scenery.cell_offsets[idx] + cell_counts[idx]++;
+
+				scenery.cell_indices[pos] = t;
+			}
+	}
+}
+
+void xgpu_vulkan_scenery_scene_begin(const uint32_t *hit_words, uint32_t hit_words_count,
+	uint32_t hit_mesh_base, uint32_t bsp_mesh_id, uint32_t bsp_tri_count, uint32_t mat_gen)
+{
+	if (bsp_mesh_id == scenery.bsp_mesh_id && bsp_tri_count == scenery.bsp_tri_count &&
+		mat_gen == scenery.mat_gen)
+		return;
+
+	scenery.bsp_mesh_id = bsp_mesh_id;
+	scenery.bsp_tri_count = bsp_tri_count;
+	scenery.mat_gen = mat_gen;
+	scenery.bsp_gen++;
+	memset(scenery.mesh_rock_state, 0, sizeof(scenery.mesh_rock_state));
+	memset(scenery.mesh_rock_count, 0, sizeof(scenery.mesh_rock_count));
+	memset(scenery.cache, 0, sizeof(scenery.cache));
+	scenery.bsp_logged = 0;
+	scenery.bsp_rocks_seen = 0;
+	scenery.bsp_rocks_grounded = 0;
+
+	if (bsp_mesh_id && bsp_tri_count)
+		scenery_build_bsp_grid(hit_words, hit_words_count, hit_mesh_base, bsp_mesh_id, bsp_tri_count);
+	else
+		scenery_bsp_free();
+}
+
+static int scenery_mesh_is_rock(const uint32_t *hit_words, uint32_t hit_words_count,
+	uint32_t hit_mesh_base, uint32_t mesh_id, uint32_t tri_count)
+{
+	const uint32_t *record;
+	uint32_t materials, t;
+
+	if (!mesh_id || mesh_id >= SCENERY_MESH_SLOTS || !tri_count)
+		return 0;
+	if (scenery.mesh_rock_state[mesh_id] != 0u && scenery.mesh_rock_count[mesh_id] == tri_count)
+		return scenery.mesh_rock_state[mesh_id] == 2u;
+
+	scenery.mesh_rock_state[mesh_id] = 1u;
+	scenery.mesh_rock_count[mesh_id] = tri_count;
+	if (!hit_words || hit_mesh_base + mesh_id * 4u + 4u > hit_words_count)
+		return 0;
+	record = hit_words + hit_mesh_base + mesh_id * 4u;
+	materials = record[2];
+	if (!record[0] || !record[1] || !materials || materials + (tri_count + 1u) / 2u > hit_words_count)
+		return 0;
+
+	for (t = 0; t < tri_count; t++)
+	{
+		uint32_t mat = (hit_words[materials + t / 2u] >> ((t & 1u) * 16u)) & 0xFFFFu;
+
+		if (xgpu_vulkan_lt2_material_scenery(mat, NULL) == XGPU_SCENERY_FAMILY_ROCK)
+		{
+			scenery.mesh_rock_state[mesh_id] = 2u;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static struct scenery_cache_slot *scenery_cache_find(uint32_t object_key, int create)
+{
+	uint32_t slot = scenery_key_hash(object_key) & SCENERY_CACHE_MASK;
+	uint32_t probe;
+
+	for (probe = 0; probe < SCENERY_CACHE_SLOTS; probe++)
+	{
+		struct scenery_cache_slot *e = &scenery.cache[(slot + probe) & SCENERY_CACHE_MASK];
+
+		if (!e->used)
+		{
+			if (!create)
+				return NULL;
+			e->used = 1;
+			e->object_key = object_key;
+			e->bsp_gen = 0;
+			e->solved = 0;
+			scenery_plane_miss(e->plane);
+			return e;
+		}
+		if (e->object_key == object_key)
+			return e;
+	}
+	return NULL;
+}
+
+void xgpu_vulkan_scenery_instance(const uint32_t *hit_words, uint32_t hit_words_count,
+	uint32_t hit_mesh_base, uint32_t object_key, uint32_t mesh_id, uint32_t mesh_tri_count,
+	const float transform[3][4])
+{
+	struct scenery_cache_slot *slot;
+	uint64_t t_hash;
+	const uint32_t *record;
+	uint32_t corners, materials, positions, t, c, valid_rock_tris = 0, cand_count = 0;
+	float rmin[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+	float rmax[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+	float plane[4];
+	int solved = 0;
+
+	if (!scenery.ground_count || !hit_words || !object_key || object_key == 0xFFFFFFFFu ||
+		!mesh_id || mesh_id == scenery.bsp_mesh_id || !mesh_tri_count)
+		return;
+	if (!scenery_mesh_is_rock(hit_words, hit_words_count, hit_mesh_base, mesh_id, mesh_tri_count))
+		return;
+
+	t_hash = scenery_hash_transform(transform);
+	slot = scenery_cache_find(object_key, 1);
+	if (!slot)
+		return;
+	if (slot->bsp_gen == scenery.bsp_gen && slot->mesh_id == mesh_id && slot->transform_hash == t_hash)
+		return;
+
+	if (mesh_tri_count > scenery.scratch_rock_cap)
+	{
+		float *grown = (float *)realloc(scenery.scratch_rock, (size_t)mesh_tri_count * 9u * sizeof(float));
+
+		if (!grown)
+			return;
+		scenery.scratch_rock = grown;
+		scenery.scratch_rock_cap = mesh_tri_count;
+	}
+
+	record = hit_words + hit_mesh_base + mesh_id * 4u;
+	corners = record[0];
+	materials = record[2];
+	positions = materials + (mesh_tri_count + 1u) / 2u;
+	if (corners + mesh_tri_count * 3u > hit_words_count || positions > hit_words_count)
+		return;
+
+	for (t = 0; t < mesh_tri_count; t++)
+	{
+		float *dst = scenery.scratch_rock + (size_t)valid_rock_tris * 9u;
+
+		for (c = 0; c < 3u; c++)
+		{
+			uint32_t vi = hit_words[corners + t * 3u + c];
+			uint32_t p_at = positions + vi * 3u;
+			float lv[3], wx, wy, wz;
+
+			if (p_at + 3u > hit_words_count)
+				break;
+			memcpy(lv, hit_words + p_at, sizeof(lv));
+			wx = transform[0][0] * lv[0] + transform[0][1] * lv[1] + transform[0][2] * lv[2] + transform[0][3];
+			wy = transform[1][0] * lv[0] + transform[1][1] * lv[1] + transform[1][2] * lv[2] + transform[1][3];
+			wz = transform[2][0] * lv[0] + transform[2][1] * lv[1] + transform[2][2] * lv[2] + transform[2][3];
+			dst[c * 3u + 0u] = wx;
+			dst[c * 3u + 1u] = wy;
+			dst[c * 3u + 2u] = wz;
+			if (wx < rmin[0]) rmin[0] = wx;
+			if (wx > rmax[0]) rmax[0] = wx;
+			if (wy < rmin[1]) rmin[1] = wy;
+			if (wy > rmax[1]) rmax[1] = wy;
+			if (wz < rmin[2]) rmin[2] = wz;
+			if (wz > rmax[2]) rmax[2] = wz;
+		}
+		if (c == 3u)
+			valid_rock_tris++;
+	}
+
+	if (valid_rock_tris > 0)
+	{
+		int cx0 = (int)floorf((rmin[0] - scenery.grid_min[0]) * scenery.grid_inv_cell[0]);
+		int cx1 = (int)floorf((rmax[0] - scenery.grid_min[0]) * scenery.grid_inv_cell[0]);
+		int cy0 = (int)floorf((rmin[1] - scenery.grid_min[1]) * scenery.grid_inv_cell[1]);
+		int cy1 = (int)floorf((rmax[1] - scenery.grid_min[1]) * scenery.grid_inv_cell[1]);
+		int cx, cy;
+
+		if (cx1 >= 0 && cy1 >= 0 && cx0 < (int)SCENERY_GRID_N && cy0 < (int)SCENERY_GRID_N)
+		{
+			uint32_t stamp;
+
+			if (cx0 < 0) cx0 = 0;
+			if (cy0 < 0) cy0 = 0;
+			if (cx1 >= (int)SCENERY_GRID_N) cx1 = (int)SCENERY_GRID_N - 1;
+			if (cy1 >= (int)SCENERY_GRID_N) cy1 = (int)SCENERY_GRID_N - 1;
+
+			scenery.current_stamp++;
+			if (!scenery.current_stamp)
+			{
+				memset(scenery.seen_stamp, 0, (size_t)scenery.ground_count * sizeof(uint32_t));
+				scenery.current_stamp = 1u;
+			}
+			stamp = scenery.current_stamp;
+
+			for (cy = cy0; cy <= cy1; cy++)
+			{
+				for (cx = cx0; cx <= cx1; cx++)
+				{
+					uint32_t cell = (uint32_t)cy * SCENERY_GRID_N + (uint32_t)cx;
+					uint32_t start = scenery.cell_offsets[cell];
+					uint32_t end = scenery.cell_offsets[cell + 1u];
+					uint32_t k;
+
+					for (k = start; k < end; k++)
+					{
+						uint32_t gidx = scenery.cell_indices[k];
+
+						if (scenery.seen_stamp[gidx] == stamp)
+							continue;
+						scenery.seen_stamp[gidx] = stamp;
+						if (scenery.ground_z_minmax[gidx * 2u + 1u] < rmin[2] - 0.1f ||
+							scenery.ground_z_minmax[gidx * 2u + 0u] > rmax[2] + 0.1f)
+							continue;
+						if (cand_count == scenery.scratch_ground_cap)
+						{
+							uint32_t next_cap = scenery.scratch_ground_cap ? scenery.scratch_ground_cap * 2u : 256u;
+							float *grown = (float *)realloc(scenery.scratch_ground, (size_t)next_cap * 9u * sizeof(float));
+
+							if (!grown)
+								break;
+							scenery.scratch_ground = grown;
+							scenery.scratch_ground_cap = next_cap;
+						}
+						memcpy(scenery.scratch_ground + (size_t)cand_count * 9u,
+							scenery.ground_tris + (size_t)gidx * 9u, 9u * sizeof(float));
+						cand_count++;
+					}
+				}
+			}
+		}
+	}
+
+	scenery_plane_miss(plane);
+	if (valid_rock_tris > 0 && cand_count > 0)
+		solved = xgpu_vulkan_scenery_fit_rock_contact(scenery.scratch_rock, valid_rock_tris,
+			scenery.scratch_ground, cand_count, plane);
+
+	slot->mesh_id = mesh_id;
+	slot->transform_hash = t_hash;
+	slot->bsp_gen = scenery.bsp_gen;
+	slot->solved = (uint8_t)(solved ? 1u : 0u);
+	memcpy(slot->plane, plane, sizeof(plane));
+	scenery.bsp_rocks_seen++;
+	if (solved)
+		scenery.bsp_rocks_grounded++;
+}
+
+void xgpu_vulkan_scenery_scene_end(void)
+{
+	if (scenery.bsp_logged || !scenery.bsp_mesh_id)
+		return;
+	scenery.bsp_logged = 1;
+	host_logf(HOST_LOG_INFO, "vulkan: scenery: BSP mesh %u (%u walkable ground tris), %u rocks (%u grounded)",
+		scenery.bsp_mesh_id, scenery.ground_count, scenery.bsp_rocks_seen, scenery.bsp_rocks_grounded);
+}
+
+int xgpu_vulkan_scenery_ground_plane(uint32_t object_key, float out_plane[4])
+{
+	const struct scenery_cache_slot *slot;
+
+	scenery_plane_miss(out_plane);
+	if (!object_key || object_key == 0xFFFFFFFFu || !scenery.bsp_gen)
+		return 0;
+	slot = scenery_cache_find(object_key, 0);
+	if (!slot || slot->bsp_gen != scenery.bsp_gen || !slot->solved)
+		return 0;
+	memcpy(out_plane, slot->plane, sizeof(slot->plane));
+	return 1;
+}
+
+#endif

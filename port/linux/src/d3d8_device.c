@@ -11816,7 +11816,7 @@ buffers are not there while another structure is loaded: its draws, in a
 record's later structure's segment, read their few vertices elsewhere
 (halo_gpu_journal_elsewhere). */
 
-#define GEOMETRY_NAMES 256
+#define GEOMETRY_NAMES 1024
 
 static struct
 {

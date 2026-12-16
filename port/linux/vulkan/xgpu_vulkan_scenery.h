@@ -1,0 +1,80 @@
+/*
+XGPU_VULKAN_SCENERY.H
+
+Host-side scenery classification helpers and BSP ground-contact solver for
+procedural rock PBR (lt/scenery_rock.glsl) and first-person weapon/glove
+finishes (lt/fp_weapon_finish.glsl).
+*/
+
+#ifndef __HALO_LINUX_XGPU_VULKAN_SCENERY_H
+#define __HALO_LINUX_XGPU_VULKAN_SCENERY_H
+
+#include <stdint.h>
+
+/* Shared bit contract in PT_MAT_WORD_FLAGS (bits 10..15) and material_draw.frag pt_flags (bits 16..23) */
+#define XGPU_SCENERY_FAMILY_NONE         0u
+#define XGPU_SCENERY_FAMILY_ROCK         1u
+#define XGPU_SCENERY_FAMILY_FP_SHOTGUN   2u
+#define XGPU_SCENERY_FAMILY_FP_PISTOL    3u
+#define XGPU_SCENERY_FAMILY_FP_GLOVE     4u
+
+/* Rock biome profiles (matching lt/scenery_rock.glsl) */
+#define XGPU_SCENERY_ROCK_BEACH          0u
+#define XGPU_SCENERY_ROCK_DESERT         1u
+#define XGPU_SCENERY_ROCK_FOREST         2u
+#define XGPU_SCENERY_ROCK_SNOW           3u
+#define XGPU_SCENERY_ROCK_VOLCANIC       4u
+
+/* Pistol profiles */
+#define XGPU_SCENERY_PISTOL_SILVER       0u
+#define XGPU_SCENERY_PISTOL_BLACK        1u
+
+/* Standalone double-precision port of tools/rock_study/contact.py::contact().
+ * rock_tris_xyz:   rock_tri_count * 9 floats (world-space triangles)
+ * ground_tris_xyz: ground_tri_count * 9 floats (nearby terrain triangles)
+ * out_plane[4]:    { dz/dx, dz/dy, z_intercept, 1.0f } on hit,
+ *                  { 0.0f, 0.0f, -1.0e6f, 0.0f } on rejection/miss.
+ * Returns 1 if a valid closed contact contour & plane was fit, 0 otherwise. */
+int xgpu_vulkan_scenery_fit_rock_contact(
+	const float *rock_tris_xyz, uint32_t rock_tri_count,
+	const float *ground_tris_xyz, uint32_t ground_tri_count,
+	float out_plane[4]);
+
+/* Biome detection & shader classification helpers (pure C, also standalone-safe).
+ * names[0..count-1]: raw shader tag paths (NULL entries skipped).
+ * Returns biome profile 0..4, or UINT32_MAX if unknown / Custom Edition. */
+uint32_t xgpu_vulkan_scenery_detect_map_biome(const char *const *names, uint32_t count);
+
+/* Classify a single shader tag path given detected map_biome (0..4 or UINT32_MAX).
+ * Returns XGPU_SCENERY_FAMILY_* and writes profile to *out_profile if non-NULL. */
+uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biome, uint32_t *out_profile);
+
+/* Return 1 if shader name is a walkable ground/terrain shader for rock contact. */
+int xgpu_vulkan_scenery_is_ground_shader(const char *name);
+
+#ifndef XGPU_SCENERY_STANDALONE
+/* Begin/refresh BSP walkable ground spatial grid for the active scene build.
+ * hit_words: RT hit table CPU mirror (rt.hit_words), hit_words_count: rt.hit_used.
+ * hit_mesh_base: RT_HIT_MESH offset in hit_words.
+ * bsp_mesh_id / bsp_tri_count: active structure BSP mesh (0 if none).
+ * mat_gen: monotonic generation from xgpu_vulkan_lt2_materials_scenery_gen(). */
+void xgpu_vulkan_scenery_scene_begin(const uint32_t *hit_words, uint32_t hit_words_count,
+	uint32_t hit_mesh_base, uint32_t bsp_mesh_id, uint32_t bsp_tri_count, uint32_t mat_gen);
+
+/* Evaluate/cache ground-contact plane for one rigid non-skinned instance during RT scene build. */
+void xgpu_vulkan_scenery_instance(const uint32_t *hit_words, uint32_t hit_words_count,
+	uint32_t hit_mesh_base, uint32_t object_key, uint32_t mesh_id, uint32_t mesh_tri_count,
+	const float transform[3][4]);
+
+/* Finalize one scene build (emits one-time summary log per BSP generation). */
+void xgpu_vulkan_scenery_scene_end(void);
+
+/* Query cached ground-contact plane for a rock object_key.
+ * Writes { 0.0f, 0.0f, -1.0e6f, 0.0f } and returns 0 on miss. */
+int xgpu_vulkan_scenery_ground_plane(uint32_t object_key, float out_plane[4]);
+
+/* Reset BSP grid, rock mesh flags, and instance plane cache on map/mesh clear. */
+void xgpu_vulkan_scenery_reset(void);
+#endif
+
+#endif

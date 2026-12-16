@@ -31,6 +31,7 @@ aside.
 #include "xgpu.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_materials.h"
+#include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_surface_synth.h"
 #include "xgpu_vulkan_rt.h"
 #include "host.h"
@@ -93,6 +94,10 @@ must match lt/lt2_material.glsl's PT_MAT_WORD_* and PT_MAT_FLAG_* exactly) */
 #define PT_MAT_FLAG_HAS_CUBE_TINT       (1u << 7u)
 #define PT_MAT_FLAG_HAS_SPEC_TINT       (1u << 8u)
 #define PT_MAT_FLAG_IS_CONDUCTOR        (1u << 9u)
+#define PT_MAT_SCENERY_FAMILY_SHIFT     10u
+#define PT_MAT_SCENERY_FAMILY_MASK      7u
+#define PT_MAT_SCENERY_PROFILE_SHIFT    13u
+#define PT_MAT_SCENERY_PROFILE_MASK     7u
 
 /* (HIT_EVALS class/flag bits, matching lt/lt2_pt_material.glsl) */
 #define PT_MAT_EVAL_CLASS_ENVIRONMENT    1u
@@ -144,6 +149,11 @@ static struct
 	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
 	float cube_r[XGPU_WORLD_RT_TEXTURES];
 	uint32_t cube_tint[XGPU_WORLD_RT_TEXTURES];
+	/* Scenery / FP weapon family & profile classification (bits 10..15 of PT_MAT_WORD_FLAGS) */
+	uint8_t scenery_family[MATERIALS_MOST];
+	uint8_t scenery_profile[MATERIALS_MOST];
+	uint32_t map_biome;
+	uint32_t scenery_gen;
 	uint64_t evals_serial;
 	int pbr_dirty, buffer_dirty;
 	struct xgpu_vulkan_buffer *buffer;
@@ -352,6 +362,7 @@ static void materials_read(void)
 	if (materials.read)
 		return;
 	materials.read = 1;
+	materials.map_biome = UINT32_MAX;
 	{
 		const char *light = getenv("HALO_LT2_OBJECT_GLOW_LIGHT");
 
@@ -865,6 +876,11 @@ static void materials_bake_pbr_one(uint32_t material)
 			}
 		}
 	}
+	if (materials.scenery_family[material] != 0u)
+	{
+		flags |= (((uint32_t)materials.scenery_family[material] & PT_MAT_SCENERY_FAMILY_MASK) << PT_MAT_SCENERY_FAMILY_SHIFT) |
+			(((uint32_t)materials.scenery_profile[material] & PT_MAT_SCENERY_PROFILE_MASK) << PT_MAT_SCENERY_PROFILE_SHIFT);
+	}
 	words[PT_MAT_WORD_FLAGS] = flags;
 	memcpy(&words[PT_MAT_WORD_CUBE_R], &cube_r, sizeof(cube_r));
 	words[PT_MAT_WORD_CUBE_TINT] = cube_tint;
@@ -1019,6 +1035,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 	if (!record->count)
 	{
 		xgpu_vulkan_surface_synth_reset();
+		xgpu_vulkan_scenery_reset();
 		for (k = 0; k < MATERIALS_MOST; k++)
 		{
 			free(materials.names[k]);
@@ -1031,6 +1048,10 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		memset(materials.cube_version, 0, sizeof(materials.cube_version));
 		memset(materials.cube_r, 0, sizeof(materials.cube_r));
 		memset(materials.cube_tint, 0, sizeof(materials.cube_tint));
+		memset(materials.scenery_family, 0, sizeof(materials.scenery_family));
+		memset(materials.scenery_profile, 0, sizeof(materials.scenery_profile));
+		materials.map_biome = UINT32_MAX;
+		materials.scenery_gen++;
 		materials.pbr_dirty = 1;
 		materials.buffer_dirty = 0;
 		if (materials.buffer)
@@ -1084,6 +1105,48 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		low = material < low ? material : low;
 		high = material > high ? material : high;
 	}
+	/* Re-detect map biome across all loaded names (multiple batches may arrive)
+	and refresh PT_MAT_WORD_FLAGS on all classified materials. */
+	{
+		uint32_t new_biome = xgpu_vulkan_scenery_detect_map_biome((const char *const *)materials.names, MATERIALS_MOST);
+		int scenery_changed = (new_biome != materials.map_biome);
+
+		materials.map_biome = new_biome;
+		for (k = 0; k < MATERIALS_MOST; k++)
+		{
+			uint32_t prof = 0u;
+			uint32_t fam = materials.names[k] ? xgpu_vulkan_scenery_classify_shader(materials.names[k], new_biome, &prof) : 0u;
+
+			if (materials.scenery_family[k] != (uint8_t)fam || materials.scenery_profile[k] != (uint8_t)prof)
+			{
+				materials.scenery_family[k] = (uint8_t)fam;
+				materials.scenery_profile[k] = (uint8_t)prof;
+				scenery_changed = 1;
+			}
+		}
+		if (scenery_changed)
+		{
+			for (k = 0; k < MATERIALS_MOST; k++)
+			{
+				if (materials.names[k] || materials.scenery_family[k])
+					materials_bake_pbr_one(k);
+			}
+			materials.scenery_gen++;
+			materials.pbr_dirty = 1;
+			materials.buffer_dirty = 1;
+			low = 0u;
+			high = MATERIALS_MOST - 1u;
+		}
+		else if (low <= high)
+		{
+			for (k = low; k <= high; k++)
+			{
+				if (materials.scenery_family[k])
+					materials_bake_pbr_one(k);
+			}
+			materials.scenery_gen++;
+		}
+	}
 	/* (the named run's words, in the stream's order: lt2's frames from now
 	read them) */
 	if (materials.buffer && low <= high)
@@ -1097,6 +1160,24 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 const char *xgpu_vulkan_lt2_material_name(uint32_t material)
 {
 	return material < MATERIALS_MOST && materials.names[material] ? materials.names[material] : "";
+}
+
+uint32_t xgpu_vulkan_lt2_material_scenery(uint32_t material, uint32_t *out_profile)
+{
+	if (material >= MATERIALS_MOST)
+	{
+		if (out_profile)
+			*out_profile = 0u;
+		return 0u;
+	}
+	if (out_profile)
+		*out_profile = (uint32_t)materials.scenery_profile[material];
+	return (uint32_t)materials.scenery_family[material];
+}
+
+uint32_t xgpu_vulkan_lt2_materials_scenery_gen(void)
+{
+	return materials.scenery_gen;
 }
 
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_buffer(void)

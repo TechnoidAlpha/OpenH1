@@ -13,6 +13,7 @@
 #define PT_EVAL_SURFACE_GLSL
 
 #include "scene_records.glsl"
+#include "scenery_rock.glsl"
 
 #ifndef SCENE_MESH_TRI_COUNT
 #define SCENE_MESH_TRI_COUNT 1u
@@ -58,6 +59,11 @@
 #define PT_MAT_FLAG_HAS_CUBE_TINT (1u << 7u)
 #define PT_MAT_FLAG_HAS_SPEC_TINT (1u << 8u)
 #define PT_MAT_FLAG_IS_CONDUCTOR (1u << 9u)
+#define PT_MAT_SCENERY_FAMILY_SHIFT 10u
+#define PT_MAT_SCENERY_FAMILY_MASK 7u
+#define PT_MAT_SCENERY_PROFILE_SHIFT 13u
+#define PT_MAT_SCENERY_PROFILE_MASK 7u
+#define PT_MAT_SCENERY_FAMILY_ROCK 1u
 
 // Exact PT-native G-buffer constants from lt/material_draw.frag (#ifdef PT_NATIVE)
 #define PRIMARY_PT_MAT_REFLECT_CONDUCTOR 0.2
@@ -788,6 +794,20 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
             uint pt_mdl_gz_key = pt_mdl_has_key
                 ? (PRIMARY_GUIDES_MATERIAL_MARK | index | (pt_mdl_authored ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u))
                 : 0u;
+            uint sc_fam = (pm.flags >> PT_MAT_SCENERY_FAMILY_SHIFT) & PT_MAT_SCENERY_FAMILY_MASK;
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_ROCK)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float px = max(length(dpx), length(dpy));
+                vec3 rock_diff, rock_n, rock_f0, rock_f90;
+                float rock_r;
+                scenery_rock_eval(2, p_curr, geo_n, eye, max(m.diffuse, vec3(0.0)), px, 1.0e6, sc_prof,
+                    rock_diff, rock_n, rock_r, rock_f0, rock_f90);
+                primary_pt_native_store(pixel, geo_n, rock_n, rock_r, rock_f0, rock_f90,
+                    rock_diff, m.emission, out_owner, pt_mdl_gz_key, two_sided, false,
+                    0.0, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
             float pt_mdl_rough_raw = float(primary_share_byte(mr.roughness)) * (1.0 / 255.0);
 
             float smask = clamp(spec_mask, 0.0, 1.0);

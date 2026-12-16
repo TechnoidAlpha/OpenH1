@@ -85,6 +85,8 @@ Render thread alone, as the core.
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_rt.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
 #include "host_load_trace.h"
@@ -1425,6 +1427,7 @@ static void rt_meshes_release(void)
 		memset(rt.prev_inst[1], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[1]));
 	rt.prev_inst_serial = 0;
 	rt_store_forget();
+	xgpu_vulkan_scenery_reset();
 	/* (a new hit table: the GPU may still read the old) */
 	if (rt.hit_buffer.buffer)
 		rt_garbage_add(&rt.hit_buffer, VK_NULL_HANDLE);
@@ -2667,6 +2670,7 @@ static void rt_store_forget(void)
 		rt_store_header_write(0u, none, 4u);
 	rt.store_mesh = rt.store_texels = rt.store_most = 0;
 	rt.hit_version++;
+	xgpu_vulkan_scenery_reset();
 }
 
 /* a lattice of r subdivisions' texels */
@@ -10168,6 +10172,14 @@ static void rt_scene_records(const struct rt_scene *scene)
 	}
 	curr_table = rt.prev_inst[rt.prev_inst_cur];
 	prev_table = rt.prev_inst[rt.prev_inst_cur ^ 1u];
+	{
+		uint32_t bsp_mesh = rt.store_mesh ? rt.store_mesh : rt_store_structure();
+		uint32_t bsp_tris = (bsp_mesh && bsp_mesh < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[bsp_mesh]) ?
+			rt.meshes[bsp_mesh]->count : 0u;
+
+		xgpu_vulkan_scenery_scene_begin(rt.hit_words, rt.hit_used, RT_HIT_MESH,
+			bsp_mesh, bsp_tris, xgpu_vulkan_lt2_materials_scenery_gen());
+	}
 	for (index = 0; index < rt.given_count && index < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; index++)
 	{
 		uint32_t built = rt.built_of[index], obj_key, ordinal = 0u;
@@ -10290,7 +10302,15 @@ static void rt_scene_records(const struct rt_scene *scene)
 		}
 		if (memcmp(rt.hit_words + prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, sizeof(prev_record)))
 			rt_hit_write(prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, SCENE_INSTANCE_PREV_WORDS);
+		if (record[SCENE_INSTANCE_SKINNED] == 0u && mesh && mesh->indexed && !mesh->skinned &&
+			record[SCENE_INSTANCE_OBJECT] != 0xFFFFFFFFu && record[SCENE_INSTANCE_OBJECT] != 0u)
+		{
+			xgpu_vulkan_scenery_instance(rt.hit_words, rt.hit_used, RT_HIT_MESH,
+				record[SCENE_INSTANCE_OBJECT], rt.given[index].mesh, mesh->count,
+				rt.given[index].transform);
+		}
 	}
+	xgpu_vulkan_scenery_scene_end();
 }
 
 void xgpu_vulkan_rt_texture_facts(const uint32_t *pairs, uint32_t count)

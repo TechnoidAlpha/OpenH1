@@ -38,6 +38,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 }
 
 #include "material.glsl"
+#include "scenery_rock.glsl"
 
 layout(location = 0) rayPayloadInEXT SerPayload payload;
 hitAttributeEXT vec2 attribs;
@@ -138,6 +139,21 @@ void main()
     pt_cube_tint(material, v.f0, v.f90);
     v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
     v.foliage = wf_is_foliage_material(material);
+
+    int rock_prof;
+    if (lt2_material_scenery_family(material, rock_prof) == PT_MAT_SCENERY_FAMILY_ROCK)
+    {
+        int rock_q = (specular_path && wide < 0.035) ? 2 : 1;
+        vec3 rock_diff, rock_n, rock_f0, rock_f90;
+        float rock_r;
+        scenery_rock_eval(rock_q, v.p, v.face, gl_WorldRayOriginEXT, v.diffuse, max(wide, 1.0e-5), 1.0e6, rock_prof,
+            rock_diff, rock_n, rock_r, rock_f0, rock_f90);
+        v.diffuse = rock_diff;
+        v.n = dot(rock_n, v.v) <= 0.0 ? v.face : rock_n;
+        v.f0 = rock_f0;
+        v.f90 = rock_f90;
+        v.roughness = rock_r;
+    }
 
     if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
         (own.seed.w & WF_FLAG_SHARC) != 0u)

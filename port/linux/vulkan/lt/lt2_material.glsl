@@ -57,6 +57,11 @@
 #define PT_MAT_FLAG_HAS_CUBE_TINT       (1u << 7u)
 #define PT_MAT_FLAG_HAS_SPEC_TINT       (1u << 8u)
 #define PT_MAT_FLAG_IS_CONDUCTOR        (1u << 9u)
+#define PT_MAT_SCENERY_FAMILY_SHIFT     10u
+#define PT_MAT_SCENERY_FAMILY_MASK      7u
+#define PT_MAT_SCENERY_PROFILE_SHIFT    13u
+#define PT_MAT_SCENERY_PROFILE_MASK     7u
+#define PT_MAT_SCENERY_FAMILY_ROCK      1u
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {
@@ -194,6 +199,16 @@ float lt2_material_body(uint material)
 float lt2_material_bump_scale(uint material)
 {
     return lt2_material_value(material, LT2_MATERIAL_BUMP_SCALE, 1.0);
+}
+
+uint lt2_material_scenery_family(uint material, out int profile)
+{
+    profile = 0;
+    if (material >= LT2_MATERIALS_MOST)
+        return 0u;
+    uint flags = lt2_buffers[LT2_MATERIALS_BUFFER].words[material * LT2_MATERIALS_WORDS + PT_MAT_WORD_FLAGS];
+    profile = int((flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+    return (flags >> PT_MAT_SCENERY_FAMILY_SHIFT) & PT_MAT_SCENERY_FAMILY_MASK;
 }
 
 #endif
