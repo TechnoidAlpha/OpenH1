@@ -305,7 +305,7 @@ static struct
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, restir_gi_explicit, gi_valid,
 		restir_spec_on, restir_spec_explicit, spec_valid,
 		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, fused_resolve_on, fused_di_on,
-		checker_di_on, quad_di_on, clean_guides_on, lamp_grid_valid, lamp_grid_slice;
+		checker_di_on, rr_checker_di_on, quad_di_on, clean_guides_on, lamp_grid_valid, lamp_grid_slice;
 	uint32_t spec_max_m;
 	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice, lamp_grid_c0_slot, lamp_grid_fast;
 	int sharc_adapt_frames;
@@ -522,6 +522,7 @@ int xgpu_vulkan_pt_on(void)
 			const char *fused_resolve = getenv("HALO_PT_FUSED_RESOLVE");
 			const char *fused_di = getenv("HALO_PT_FUSED_DI");
 			const char *checker_di = getenv("HALO_PT_CHECKER_DI");
+			const char *rr_checker_di = getenv("HALO_PT_RR_CHECKER_DI");
 			const char *quad_di = getenv("HALO_PT_QUAD_DI");
 			const char *clean_guides = getenv("HALO_PT_RR_CLEAN_GUIDES");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
@@ -530,6 +531,13 @@ int xgpu_vulkan_pt_on(void)
 			pt.fused_di_on = pt.wavefront && pt.unified_di_on && fused_di && !strcmp(fused_di, "1");
 			pt.checker_di_on = pt.wavefront && pt.unified_di_on && !pt.fused_di_on &&
 				!(checker_di && !strcmp(checker_di, "0"));
+			/* DLSS-RR 2x1 checkerboard DI:
+			 *   -1 = auto (OFF on discrete RT GPUs so DLSS 4.5 RR receives clean full-res
+			 *              per-pixel DI/sun/bounce without 2x1 correlated bars or shadow-edge
+			 *              neighbor averaging; ON on integrated GPUs where render budget is tight),
+			 *    1 = force on (for A/B comparison), 0 = force off. */
+			pt.rr_checker_di_on = (!rr_checker_di || !*rr_checker_di) ? -1 :
+				(strcmp(rr_checker_di, "0") != 0 ? 1 : 0);
 			/* Wave 65 / Beta 2: 2x2 rotating-quad unified (W/2 x H/2) lighting grid:
 			 *   -1 = auto (0.50 spp checker_di on discrete RT GPUs for crisp native quality;
 			 *              0.25 spp quad_di on integrated/mobile GPUs when >= 1600x900),
@@ -3916,19 +3924,20 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	const int img_spec_res_rad_curr = LT2_IMAGE_OWN_STILL + 7;
 	int prev_idx = pt.di_parity, curr_idx = pt.di_parity ^ 1;
 	int half_res = pt_wf_use_half_res_buf(frame, rr);
-	/* Wave 72/73: Under DLSS-RR (rr == 1), ReSTIR GI/Spec are always disabled in
-	 * pt_wavefront_ensure_images regardless of pt.restir_gi_on/spec_on, so enable 2x1
-	 * checkerboard DI directly (matching DLSS-RR's existing 2x1 bounce checkerboard). */
-	int rr_checker_di = rr && pt.fused_resolve_on && pt.unified_di_on && pt.checker_di_on && !pt.fused_di_on &&
-		!photo_mode.active && !pt.reference && frame->scale == 1 && !pt.probe_xy &&
-		xgpu_vulkan_lt2_pt_native_gbuffer();
 	struct xgpu_vulkan_capabilities caps;
-	int checker_di = (half_res || rr_checker_di) && pt.checker_di_on && !pt.fused_di_on;
-	int quad_di;
+	int rr_checker_di, checker_di, quad_di;
 	uint32_t res_w, res_h, di_w, di_h;
 	int fuse_rr = 0, use_gi = 0, use_spec = 0, k;
 
 	xgpu_vulkan_capabilities(&caps);
+	/* Step 1 quality-first DLSS-RR contract: disable 2x1 checkerboard DI by default on
+	 * discrete RT GPUs (caps.pt_recommended) so DLSS 4.5 Transformer receives spatially
+	 * independent full-res DI, sun shadows, and bounce rays matching full-res RR guides. */
+	rr_checker_di = rr && pt.fused_resolve_on && pt.unified_di_on && pt.checker_di_on && !pt.fused_di_on &&
+		!photo_mode.active && !pt.reference && frame->scale == 1 && !pt.probe_xy &&
+		xgpu_vulkan_lt2_pt_native_gbuffer() &&
+		(pt.rr_checker_di_on > 0 || (pt.rr_checker_di_on < 0 && !caps.pt_recommended));
+	checker_di = (half_res || rr_checker_di) && pt.checker_di_on && !pt.fused_di_on;
 	quad_di = half_res && checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
 		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && !caps.pt_recommended));
 	res_w = half_res ? (frame->width + 1u) / 2u : frame->width;

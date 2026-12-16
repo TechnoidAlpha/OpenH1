@@ -14,10 +14,16 @@ bool di_want_spatial(uint M, float roughness)
 
 bool di_camera_still()
 {
-    return all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
-        all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
-        all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
-        all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
+    vec3 cur_axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+    vec3 prev_axis = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
+    vec3 dpos = pass.camera[0].xyz - pass.previous[0].xyz;
+    vec3 dax = cur_axis - prev_axis;
+    vec3 drx = pass.camera[2].xyz - pass.previous[2].xyz;
+    vec3 dry = pass.camera[3].xyz - pass.previous[3].xyz;
+    return dot(dpos, dpos) < 1.0e-10 &&
+        dot(dax, dax) < 1.0e-10 &&
+        dot(drx, drx) < 1.0e-10 &&
+        dot(dry, dry) < 1.0e-10;
 }
 
 #ifdef PT_DI_NEED_STAGE1A
@@ -2090,9 +2096,11 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
         }
         else
         {
-            // Guard with !checker so RR 2x1 checkerboard DI never double-skips active pixels.
+            // On discrete RT GPUs under DLSS-RR, disable 2x1 bounce checkerboard so every pixel
+            // emits an independent 1-spp bounce ray (no 2x1 horizontal firefly bars fed into DLSS 4.5).
             bool checker_eligible = !checker && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
                 samples == 1u && !first_person && !pure_mirror &&
+                ((own.seed.w & WF_FLAG_RR) == 0u || integrated_tier) &&
                 ((!restir_gi && !restir_spec) || gi_eligible || spec_eligible);
             checker_skip = (!my_spec_anchor && !gi_eligible) ||
                 (checker_eligible && !wf_bounce_checker_on(pixel));

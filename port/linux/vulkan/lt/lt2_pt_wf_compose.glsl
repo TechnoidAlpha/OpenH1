@@ -332,7 +332,10 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
     if (!rr_target)
         out_rgb = wf_compose_dither(out_rgb, pixel);
     imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, 1.0));
-    wf_compose_store_pre_transp(pixel, out_rgb, em_peak);
+    // Static BSP emissives (owner == 0) have exact analytical motion vectors; only dynamic
+    // emissive objects need reactive bias_mask so static lights (e.g. c40 ramp emblem) don't
+    // discard 65% of DLSS-RR temporal history and crawl with Halton jitter.
+    wf_compose_store_pre_transp(pixel, out_rgb, words.w != 0u ? em_peak : 0.0);
 }
 
 void wf_compose_opaque_at(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,
