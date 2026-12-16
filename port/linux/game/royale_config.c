@@ -71,10 +71,12 @@ are):
 	[[beacon]]                    # up to eight, each inside the play bounds
 	position = [x, y, z]          #   (Royale's reader skips them too)
 
-	[[vehicle]]                   # up to eight, each inside the play bounds and
-	kind = "warthog"              #   outside the gulag's and every blocked box:
-	position = [x, y, z]          #   "warthog" or "ghost"; exactly these three
-	yaw = 2.50                    #   keys, each once (radians, -pi to pi)
+	[[vehicle]]                   # a vehicle's spot: up to sixteen, each inside
+	kind = "warthog"              #   the play bounds and outside the gulag's and
+	position = [x, y, z]          #   every blocked box; the kinds it may hold,
+	yaw = 2.50                    #   "warthog", "ghost" or ["warthog", "ghost"];
+	                              #   exactly these three keys, each once (the
+	                              #   yaw in radians, -pi to pi)
 */
 
 #include "cseries.h"
@@ -488,28 +490,36 @@ static short royale_config_vehicle_key(
 	return NONE;
 }
 
-/* (Glassed's) a vehicle's kind by name (enum royale_glassed_vehicle_kind's
-order): one string it knows, never a number or two */
-static boolean royale_config_vehicle_kind(
+/* (Glassed's) a spot's kinds by name, a flag each (enum
+royale_glassed_vehicle_kind's order): a name it knows, or a list of them,
+each once; never a number */
+static boolean royale_config_vehicle_kinds(
 	struct royale_config_value const *value,
-	short *kind)
+	short *kinds)
 {
 	static char const *const names[] = { "warthog", "ghost" };
+	short flags = 0;
 	short index;
 
 	if (!value->is_string)
 		return FALSE;
-	if (value->count != 1)
-		return FALSE;
-	for (index = 0; index < (short)NUMBEROF(names); index++)
+	for (index = 0; index < value->count; index++)
 	{
-		if (!strcmp(value->strings[0], names[index]))
+		short kind;
+
+		for (kind = 0; kind < (short)NUMBEROF(names); kind++)
 		{
-			*kind = index;
-			return TRUE;
+			if (!strcmp(value->strings[index], names[kind]))
+				break;
 		}
+		if (kind == (short)NUMBEROF(names))
+			return FALSE;
+		if (TEST_FLAG(flags, kind))
+			return FALSE;
+		flags |= FLAG(kind);
 	}
-	return FALSE;
+	*kinds = flags;
+	return TRUE;
 }
 
 /* (Glassed's) a vehicle's key's value: FALSE if it is the wrong kind */
@@ -521,7 +531,7 @@ static boolean royale_config_set_vehicle(
 	switch (key)
 	{
 	case _vehicle_key_kind:
-		return royale_config_vehicle_kind(value, &vehicle->kind);
+		return royale_config_vehicle_kinds(value, &vehicle->kinds);
 	case _vehicle_key_position:
 		return royale_config_point(value, &vehicle->position);
 	case _vehicle_key_yaw:

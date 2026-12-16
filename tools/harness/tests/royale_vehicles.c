@@ -1,26 +1,33 @@
 /*
 ROYALE_VEHICLES.C (test)
 
-Glassed's island file's vehicles (port/linux/game/royale_config.c's
-[[vehicle]] table): up to eight, each of exactly three keys (a kind it
-knows, a place inside the play bounds and outside the gulag's and every
-blocked box, a yaw in radians), read strictly; Royale's reader skips them;
-the hash takes them only when a file has some, so no hash moved with them.
-And the test's switch that makes them (port/linux/game/royale_vehicles.c's
-royale_vehicles_switch_parse), read strictly; and the fire's count of a
+Glassed's island file's vehicles' spots (port/linux/game/royale_config.c's
+[[vehicle]] table): up to sixteen, each of exactly three keys (the kinds it
+may hold, a name or a list of names it knows, each once; a place inside the
+play bounds and outside the gulag's and every blocked box; a yaw in
+radians), read strictly; Royale's reader skips them; the hash takes them
+only when a file has some, so a file without them hashes as before. The
+shipped b30's spots: on open ground clear of the loot and the pods, apart.
+The draw (port/linux/game/royale_vehicles.c's royale_vehicles_draw): three
+Warthogs and three Ghosts, each on a spot that may hold it, none twice,
+every spot in its turn, the same for a seed and on from a seed of its own,
+never the game's shared one; fewer when the spots run out.
+And the test's switch (royale_vehicles_switch_parse), "off", "make" or
+"make:<second>:<slot>", read strictly; and the fire's count of a
 vehicle (royale_vehicles_fire_step): its grace, a taking called off, and a
 vehicle that does not die tried again a few times. And what every machine
 draws burnt (royale_vehicles_drawn_burnt): a Warthog of its list, by its
 whole handle, dead; and its light (royale_vehicles_burnt_color): soot's.
 test_royale_vehicles.py takes the code (royale_config.inc,
 royale_vehicles_switch.inc, royale_vehicles_fire.inc,
-royale_vehicles_burnt.inc).
+royale_vehicles_burnt.inc, royale_vehicles_draw.inc).
 */
 
 #include "harness.h"
 
 #define csmemset memset
 #define NUMBEROF(array) ((long)(sizeof(array) / sizeof((array)[0])))
+#define PIN(x, lo, hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
 
 void platform_log(char const *format, ...);
 void platform_log(char const *format, ...)
@@ -49,6 +56,17 @@ static boolean royale_glassed(void)
 typedef struct { real red, green, blue; } real_rgb_color;
 
 #include "royale_vehicles_burnt.inc"
+
+/* (real_math.h's: the game's shared random seed, which the draw must never
+take from) */
+static unsigned long game_random_seed = 0x5EED5EEDUL;
+unsigned long *get_global_random_seed_address(void);
+unsigned long *get_global_random_seed_address(void)
+{
+	return &game_random_seed;
+}
+
+#include "royale_vehicles_draw.inc"
 
 /* the fire's grace and its wait between tries in ticks, as the game has
 them (a second each at 30 ticks) */
@@ -134,14 +152,27 @@ static char const *b30_text(boolean of_glassed)
 	return NULL;
 }
 
-/* Glassed's shipped b30 with extra appended, read with Glassed's keys (into
-read_config and keys) */
+/* Glassed's shipped b30 up to its vehicles' spots: the file as it was
+before them */
+static char const *b30_before_spots(void)
+{
+	static char text[64 * 1024];
+	char const *base = b30_text(TRUE);
+	char const *spots = base ? strstr(base, "\n[[vehicle]]") : NULL;
+
+	CHECK(base && spots && strlen(base) < sizeof(text), "no Glassed b30, or no spots in it");
+	snprintf(text, sizeof(text), "%.*s", (int)(spots - base + 1), base);
+	return text;
+}
+
+/* Glassed's shipped b30 before its spots, with extra appended, read with
+Glassed's keys (into read_config and keys) */
 static struct royale_map_config read_config;
 static struct royale_glassed_config keys;
 static boolean reads(char const *extra)
 {
 	static char text[64 * 1024];
-	char const *base = b30_text(TRUE);
+	char const *base = b30_before_spots();
 
 	CHECK(base && strlen(base) + strlen(extra) < sizeof(text), "no Glassed b30");
 	snprintf(text, sizeof(text), "%s%s", base, extra);
@@ -173,15 +204,16 @@ int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
 
-	/* a file with two vehicles reads both: kind, place and yaw */
+	/* a file with two spots reads both: kinds, place and yaw; a spot of
+	both kinds reads them both */
 	CASE("vehicles-read")
 	{
-		CHECK(reads("") && keys.vehicle_count == 0, "the shipped file read with %d vehicles", keys.vehicle_count);
+		CHECK(reads("") && keys.vehicle_count == 0, "the file before its spots read with %d", keys.vehicle_count);
 		CHECK(reads(TWO_VEHICLES), "two vehicles refused");
 		CHECK(keys.vehicle_count == 2, "two vehicles read as %d", keys.vehicle_count);
-		CHECK(keys.vehicles[0].kind == ROYALE_GLASSED_VEHICLE_WARTHOG &&
-			keys.vehicles[1].kind == ROYALE_GLASSED_VEHICLE_GHOST, "the kinds read as %d and %d", keys.vehicles[0].kind,
-			keys.vehicles[1].kind);
+		CHECK(keys.vehicles[0].kinds == FLAG(ROYALE_GLASSED_VEHICLE_WARTHOG) &&
+			keys.vehicles[1].kinds == FLAG(ROYALE_GLASSED_VEHICLE_GHOST), "the kinds read as %x and %x",
+			keys.vehicles[0].kinds, keys.vehicles[1].kinds);
 		CHECK(keys.vehicles[0].position.x == -60.30f && keys.vehicles[0].position.y == 41.64f &&
 			keys.vehicles[0].position.z == 0.69f && keys.vehicles[1].position.x == 8.67f &&
 			keys.vehicles[1].position.y == -41.16f && keys.vehicles[1].position.z == 19.89f,
@@ -189,6 +221,9 @@ int main(int argc, char **argv)
 		CHECK(keys.vehicles[0].yaw == 0.810f && keys.vehicles[1].yaw == -0.431f, "the yaws read as %f and %f",
 			keys.vehicles[0].yaw, keys.vehicles[1].yaw);
 		CHECK(keys.beacon_count == 0, "the vehicles read as %d beacons", keys.beacon_count);
+		CHECK(vehicle_reads("kind = [\"ghost\", \"warthog\"]\n", POSITION, YAW, "") &&
+			keys.vehicles[0].kinds == (FLAG(ROYALE_GLASSED_VEHICLE_WARTHOG) | FLAG(ROYALE_GLASSED_VEHICLE_GHOST)),
+			"the two kinds read as %x", keys.vehicles[0].kinds);
 		return 0;
 	}
 	/* Royale's reader skips them: the same map config as without, and
@@ -206,19 +241,23 @@ int main(int argc, char **argv)
 		snprintf(text, sizeof(text), "%s%s", glassed_text, TWO_VEHICLES);
 		CHECK(royale_map_config_parse(text, &with), "Glassed's b30 with vehicles refused by Royale's reader");
 		CHECK(!memcmp(&plain, &with, sizeof(plain)), "the vehicles changed the map config Royale's reader makes");
+		CHECK(royale_map_config_parse(b30_before_spots(), &with) && !memcmp(&plain, &with, sizeof(plain)),
+			"the shipped spots changed the map config Royale's reader makes");
 		snprintf(text, sizeof(text), "%s%s", royale_text, TWO_VEHICLES);
 		CHECK(royale_map_config_parse(text, &with), "Royale's b30 with vehicles refused by Royale's reader");
 		CHECK(royale_map_config_hash(&with) == ROYALE_B30_HASH, "Royale's b30 with vehicles hashes to %08lx, not %08lx",
 			royale_map_config_hash(&with), (unsigned long)ROYALE_B30_HASH);
 		return 0;
 	}
-	/* the hashes pinned: the shipped b30, and a file of beacons alone, as
-	before vehicles were read (bytes of the game's 32-bit ABI) */
+	/* the hashes pinned: the shipped b30 before its spots, and a file of
+	beacons alone, as before vehicles were read (bytes of the game's 32-bit
+	ABI) */
 	CASE("pinned-hashes")
 	{
 		unsigned long hash = hash_of("");
 
-		CHECK(hash == GLASSED_B30_HASH, "Glassed's b30 hashes to %08lx, not %08lx", hash, (unsigned long)GLASSED_B30_HASH);
+		CHECK(hash == GLASSED_B30_HASH, "Glassed's b30 before its spots hashes to %08lx, not %08lx", hash,
+			(unsigned long)GLASSED_B30_HASH);
 		hash = hash_of(ONE_BEACON);
 		CHECK(hash == GLASSED_B30_ONE_BEACON_HASH, "a file of one beacon hashes to %08lx, not %08lx as before vehicles",
 			hash, (unsigned long)GLASSED_B30_ONE_BEACON_HASH);
@@ -245,24 +284,28 @@ int main(int argc, char **argv)
 	/* each refused, one at a time: the file is refused whole */
 	CASE("refusals")
 	{
-		static char eight[4096];
-		static char nine[4096];
+		static char sixteen[8192];
+		static char seventeen[8192];
 		short index;
 
 		CHECK(vehicle_reads(KIND, POSITION, YAW, ""), "a good vehicle refused");
-		eight[0] = 0;
-		for (index = 0; index < 8; index++)
+		sixteen[0] = 0;
+		for (index = 0; index < 16; index++)
 		{
-			snprintf(eight + strlen(eight), sizeof(eight) - strlen(eight),
+			snprintf(sixteen + strlen(sixteen), sizeof(sixteen) - strlen(sixteen),
 				"\n[[vehicle]]\nkind = \"ghost\"\nposition = [%d.0, 1.0, 2.0]\nyaw = 0\n", index);
 		}
-		snprintf(nine, sizeof(nine), "%s\n[[vehicle]]\nkind = \"ghost\"\nposition = [9.0, 1.0, 2.0]\nyaw = 0\n", eight);
-		CHECK(reads(eight) && keys.vehicle_count == 8 && keys.vehicles[7].position.x == 7.0f,
-			"eight vehicles refused or read otherwise");
-		CHECK(!reads(nine), "a ninth vehicle read");
+		snprintf(seventeen, sizeof(seventeen),
+			"%s\n[[vehicle]]\nkind = \"ghost\"\nposition = [17.0, 1.0, 2.0]\nyaw = 0\n", sixteen);
+		CHECK(reads(sixteen) && keys.vehicle_count == 16 && keys.vehicles[15].position.x == 15.0f,
+			"sixteen spots refused or read otherwise");
+		CHECK(!reads(seventeen), "a seventeenth spot read");
 		CHECK(!vehicle_reads("kind = \"scorpion\"\n", POSITION, YAW, ""), "a kind of scorpion read");
+		CHECK(!vehicle_reads("kind = [\"ghost\", \"scorpion\"]\n", POSITION, YAW, ""), "a list with a scorpion read");
 		CHECK(!vehicle_reads("kind = 1\n", POSITION, YAW, ""), "a kind given as a number read");
-		CHECK(!vehicle_reads("kind = [\"ghost\", \"warthog\"]\n", POSITION, YAW, ""), "a kind of two values read");
+		CHECK(!vehicle_reads("kind = [\"ghost\", 1]\n", POSITION, YAW, ""), "a list with a number read");
+		CHECK(!vehicle_reads("kind = [\"ghost\", \"ghost\"]\n", POSITION, YAW, ""), "a kind given twice read");
+		CHECK(!vehicle_reads("kind = []\n", POSITION, YAW, ""), "no kind in a list read");
 		CHECK(!vehicle_reads("", POSITION, YAW, ""), "a vehicle with no kind read");
 		CHECK(!vehicle_reads(KIND, "", YAW, ""), "a vehicle with no position read");
 		CHECK(!vehicle_reads(KIND, POSITION, "", ""), "a vehicle with no yaw read");
@@ -278,22 +321,24 @@ int main(int argc, char **argv)
 		CHECK(!vehicle_reads(KIND, "position = [8.0, 20.0, 12.0]\n", YAW, ""), "a vehicle inside the gulag's box read");
 		return 0;
 	}
-	/* HALO_ROYALE_VEHICLES: "make", or "make:<second>:<slot>" in whole
-	numbers in range; anything else refused with nothing written (the switch
-	stays off) */
+	/* HALO_ROYALE_VEHICLES: "off"; "make", or "make:<second>:<slot>" in
+	whole numbers in range; anything else refused with nothing written (the
+	gametype decides) */
 	CASE("switch-parse")
 	{
 		static char const *const refused[] = { "make:", "make:40", "make:40:", "make:abc:0", "make:40:-1", "make:40:128",
 			"make:0:0", "drive", "make:40:1x", "makex", "make ", " make", "make:3601:0", "make:40:1:2", "Make", "",
-			"make:1234567890:0" };
+			"make:1234567890:0", "off:1", "Off", "offx", "of", " off", "off " };
 		long second = -7;
 		long slot = -7;
 		short index;
 
-		CHECK(royale_vehicles_switch_parse("make", &second, &slot) && second == NONE && slot == NONE,
-			"\"make\" read as %ld, %ld", second, slot);
-		CHECK(royale_vehicles_switch_parse("make:40:0", &second, &slot) && second == 40 && slot == 0,
-			"\"make:40:0\" read as %ld, %ld", second, slot);
+		CHECK(royale_vehicles_switch_parse("off", &second, &slot) == _vehicles_switch_off && second == NONE &&
+			slot == NONE, "\"off\" read as %ld, %ld", second, slot);
+		CHECK(royale_vehicles_switch_parse("make", &second, &slot) == _vehicles_switch_make && second == NONE &&
+			slot == NONE, "\"make\" read as %ld, %ld", second, slot);
+		CHECK(royale_vehicles_switch_parse("make:40:0", &second, &slot) == _vehicles_switch_make && second == 40 &&
+			slot == 0, "\"make:40:0\" read as %ld, %ld", second, slot);
 		CHECK(royale_vehicles_switch_parse("make:1:127", &second, &slot) && second == 1 && slot == 127,
 			"the first second and the last slot refused");
 		CHECK(royale_vehicles_switch_parse("make:3600:5", &second, &slot) && second == 3600 && slot == 5,
@@ -301,7 +346,8 @@ int main(int argc, char **argv)
 		for (index = 0; index < (short)NUMBEROF(refused); index++)
 		{
 			second = slot = -7;
-			CHECK(!royale_vehicles_switch_parse(refused[index], &second, &slot), "\"%s\" read", refused[index]);
+			CHECK(royale_vehicles_switch_parse(refused[index], &second, &slot) == _vehicles_switch_refused,
+				"\"%s\" read", refused[index]);
 			CHECK(second == -7 && slot == -7, "\"%s\" refused but written", refused[index]);
 		}
 		return 0;
@@ -456,6 +502,185 @@ int main(int argc, char **argv)
 		CHECK(dim.red > 0.0f && dim.red < 0.3f * 0.34f && dim.green > 0.0f && dim.green < 0.32f * 0.34f &&
 			dim.blue > 0.0f && dim.blue < 0.36f * 0.34f, "a dim light kept at %.3f %.3f %.3f", dim.red, dim.green,
 			dim.blue);
+		return 0;
+	}
+	/* the shipped spots: on the land, at least 3 from every loot spot and pod
+	(a vehicle on an item jumps, an item under one is hard to take), at
+	least 8 from each other, and enough of each kind for the draw */
+	CASE("spots-apart")
+	{
+		short counts[NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS] = { 0, 0 };
+		short index;
+		short other;
+
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &read_config, &keys), "the shipped b30 refused");
+		CHECK(keys.vehicle_count >= 10 && keys.vehicle_count <= 14, "%d spots, not about a dozen", keys.vehicle_count);
+		for (index = 0; index < keys.vehicle_count; index++)
+		{
+			real_point3d const *spot = &keys.vehicles[index].position;
+
+			CHECK(spot->x > keys.land_minimum[0] && spot->x < keys.land_maximum[0] && spot->y > keys.land_minimum[1] &&
+				spot->y < keys.land_maximum[1] && spot->z > 0.0f, "spot %d off the land", index);
+			for (other = 0; other < read_config.loot_spot_count; other++)
+			{
+				real_point3d const *loot = &read_config.loot_spots[other].position;
+
+				CHECK(hypotf(spot->x - loot->x, spot->y - loot->y) >= 3.0f, "spot %d %.2f from loot spot %d", index,
+					hypotf(spot->x - loot->x, spot->y - loot->y), other);
+			}
+			for (other = 0; other < read_config.pod_spot_count; other++)
+			{
+				real_point3d const *pod = &read_config.pod_spots[other];
+
+				CHECK(hypotf(spot->x - pod->x, spot->y - pod->y) >= 3.0f, "spot %d %.2f from pod %d", index,
+					hypotf(spot->x - pod->x, spot->y - pod->y), other);
+			}
+			for (other = 0; other < index; other++)
+			{
+				real_point3d const *near = &keys.vehicles[other].position;
+
+				CHECK(hypotf(spot->x - near->x, spot->y - near->y) >= 8.0f, "spots %d and %d %.2f apart", other, index,
+					hypotf(spot->x - near->x, spot->y - near->y));
+			}
+			for (other = 0; other < NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS; other++)
+				counts[other] += TEST_FLAG(keys.vehicles[index].kinds, other);
+		}
+		CHECK(counts[ROYALE_GLASSED_VEHICLE_WARTHOG] >= 2 * royale_vehicles_wanted[ROYALE_GLASSED_VEHICLE_WARTHOG] &&
+			counts[ROYALE_GLASSED_VEHICLE_GHOST] >= 2 * royale_vehicles_wanted[ROYALE_GLASSED_VEHICLE_GHOST],
+			"%d Warthog spots and %d Ghost spots: not twice the draw's", counts[0], counts[1]);
+		return 0;
+	}
+	/* the draw on the shipped spots, a seed after another: the lane's three
+	Warthogs and three Ghosts, the Warthogs first, each on a spot that may
+	hold it, no spot twice; every spot drawn, as each kind it may hold */
+	CASE("draw-shipped")
+	{
+		short drawn_as[ROYALE_GLASSED_MAXIMUM_VEHICLES][NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS];
+		unsigned long seed;
+		short index;
+		short kind;
+
+		CHECK(royale_vehicles_wanted[ROYALE_GLASSED_VEHICLE_WARTHOG] == 3 &&
+			royale_vehicles_wanted[ROYALE_GLASSED_VEHICLE_GHOST] == 3, "the lane wants %d Warthogs and %d Ghosts",
+			royale_vehicles_wanted[0], royale_vehicles_wanted[1]);
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &read_config, &keys), "the shipped b30 refused");
+		memset(drawn_as, 0, sizeof(drawn_as));
+		for (seed = 0; seed < 4000; seed++)
+		{
+			short spots[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+			short kinds[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+			short count = royale_vehicles_draw(seed * 2654435761UL, keys.vehicles, keys.vehicle_count,
+				royale_vehicles_wanted, spots, kinds);
+
+			CHECK(count == 6, "seed %lu drew %d", seed, count);
+			for (index = 0; index < count; index++)
+			{
+				short other;
+
+				CHECK(kinds[index] == (index < 3 ? ROYALE_GLASSED_VEHICLE_WARTHOG : ROYALE_GLASSED_VEHICLE_GHOST),
+					"seed %lu: vehicle %d a %d", seed, index, kinds[index]);
+				CHECK(spots[index] >= 0 && spots[index] < keys.vehicle_count, "seed %lu: spot %d", seed, spots[index]);
+				CHECK(TEST_FLAG(keys.vehicles[spots[index]].kinds, kinds[index]),
+					"seed %lu: a %d on spot %d, which may not hold it", seed, kinds[index], spots[index]);
+				for (other = 0; other < index; other++)
+					CHECK(spots[other] != spots[index], "seed %lu: spot %d drawn twice", seed, spots[index]);
+				drawn_as[spots[index]][kinds[index]]++;
+			}
+		}
+		for (index = 0; index < keys.vehicle_count; index++)
+		{
+			for (kind = 0; kind < NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS; kind++)
+			{
+				if (TEST_FLAG(keys.vehicles[index].kinds, kind))
+					CHECK(drawn_as[index][kind] > 0, "spot %d never drawn as a %d", index, kind);
+			}
+		}
+		return 0;
+	}
+	/* the same seed draws the same (every machine's draw would match); the
+	seeds draw otherwise */
+	CASE("draw-same-seed")
+	{
+		short first_spots[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+		short first_kinds[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+		short spots[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+		short kinds[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+		unsigned long seed;
+		short differ = 0;
+
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &read_config, &keys), "the shipped b30 refused");
+		for (seed = 1; seed <= 50; seed++)
+		{
+			short count = royale_vehicles_draw(seed, keys.vehicles, keys.vehicle_count, royale_vehicles_wanted,
+				first_spots, first_kinds);
+
+			CHECK(royale_vehicles_draw(seed, keys.vehicles, keys.vehicle_count, royale_vehicles_wanted, spots,
+				kinds) == count && !memcmp(spots, first_spots, (size_t)count * sizeof(short)) &&
+				!memcmp(kinds, first_kinds, (size_t)count * sizeof(short)), "seed %lu drew otherwise the second time",
+				seed);
+			royale_vehicles_draw(seed + 1, keys.vehicles, keys.vehicle_count, royale_vehicles_wanted, spots, kinds);
+			differ += memcmp(spots, first_spots, (size_t)count * sizeof(short)) != 0;
+		}
+		CHECK(differ >= 40, "every seed draws alike (%d of 50 differ from the next)", differ);
+		return 0;
+	}
+	/* the draw takes nothing of the game's shared random numbers */
+	CASE("draw-own-seed")
+	{
+		short spots[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+		short kinds[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+		unsigned long seed;
+
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &read_config, &keys), "the shipped b30 refused");
+		game_random_seed = 0x5EED5EEDUL;
+		for (seed = 0; seed < 100; seed++)
+			royale_vehicles_draw(seed, keys.vehicles, keys.vehicle_count, royale_vehicles_wanted, spots, kinds);
+		CHECK(game_random_seed == 0x5EED5EEDUL, "the game's shared random moved, to %08lx", game_random_seed);
+		return 0;
+	}
+	/* too few spots: as many as they hold, a kind's want not taken from
+	another's. The test file's two spots (a Warthog's, a Ghost's) give the
+	same two vehicles whatever the seed, the Warthog first */
+	CASE("draw-short")
+	{
+		static char three_ghosts[1024];
+		static char five_either[2048];
+		short spots[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+		short kinds[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+		unsigned long seed;
+		short count;
+		short index;
+
+		CHECK(reads(TWO_VEHICLES), "the test file's two spots refused");
+		for (seed = 0; seed < 50; seed++)
+		{
+			count = royale_vehicles_draw(seed * 7919UL, keys.vehicles, keys.vehicle_count, royale_vehicles_wanted,
+				spots, kinds);
+			CHECK(count == 2 && spots[0] == 0 && kinds[0] == ROYALE_GLASSED_VEHICLE_WARTHOG && spots[1] == 1 &&
+				kinds[1] == ROYALE_GLASSED_VEHICLE_GHOST, "seed %lu: the two spots drew %d otherwise", seed, count);
+		}
+		three_ghosts[0] = 0;
+		for (index = 0; index < 3; index++)
+		{
+			snprintf(three_ghosts + strlen(three_ghosts), sizeof(three_ghosts) - strlen(three_ghosts),
+				"\n[[vehicle]]\nkind = \"ghost\"\nposition = [%d.0, 1.0, 2.0]\nyaw = 0\n", 10 * index);
+		}
+		CHECK(reads(three_ghosts), "three Ghost spots refused");
+		count = royale_vehicles_draw(5, keys.vehicles, keys.vehicle_count, royale_vehicles_wanted, spots, kinds);
+		CHECK(count == 3 && kinds[0] == ROYALE_GLASSED_VEHICLE_GHOST && kinds[2] == ROYALE_GLASSED_VEHICLE_GHOST,
+			"Ghost spots alone drew %d", count);
+		five_either[0] = 0;
+		for (index = 0; index < 5; index++)
+		{
+			snprintf(five_either + strlen(five_either), sizeof(five_either) - strlen(five_either),
+				"\n[[vehicle]]\nkind = [\"warthog\", \"ghost\"]\nposition = [%d.0, 1.0, 2.0]\nyaw = 0\n",
+				10 * index);
+		}
+		CHECK(reads(five_either), "five spots of either refused");
+		count = royale_vehicles_draw(5, keys.vehicles, keys.vehicle_count, royale_vehicles_wanted, spots, kinds);
+		CHECK(count == 5 && kinds[2] == ROYALE_GLASSED_VEHICLE_WARTHOG && kinds[3] == ROYALE_GLASSED_VEHICLE_GHOST &&
+			kinds[4] == ROYALE_GLASSED_VEHICLE_GHOST, "five spots of either drew %d otherwise", count);
+		CHECK(royale_vehicles_draw(5, keys.vehicles, 0, royale_vehicles_wanted, spots, kinds) == 0, "no spots drew some");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

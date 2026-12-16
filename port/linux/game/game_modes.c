@@ -390,7 +390,7 @@ void game_modes_options_default(
 	options->royale_revive = ROYALE_DEFAULT_REVIVE;
 	options->royale_gulag = TRUE;
 	options->glassed_squad = 0;
-	csmemset(options->reserved, 0, sizeof(options->reserved));
+	options->glassed_no_vehicles = FALSE;
 }
 
 /* a byte option within its range, else its default */
@@ -433,8 +433,10 @@ void game_modes_options_sanitize(
 	/* (Glassed's squads: 1 solos, anything else two, kept as 0 so that the
 	byte is the empty one older builds send) */
 	options->glassed_squad = options->glassed_squad == 1 ? 1 : 0;
+	/* (Glassed's vehicles: 1 none, anything else its vehicles, kept as 0,
+	the same) */
+	options->glassed_no_vehicles = options->glassed_no_vehicles == 1 ? TRUE : FALSE;
 	options->royale_gulag = options->royale_gulag != FALSE;
-	csmemset(options->reserved, 0, sizeof(options->reserved));
 }
 
 short game_modes_variant_mode(

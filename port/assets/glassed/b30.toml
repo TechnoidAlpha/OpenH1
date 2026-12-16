@@ -703,3 +703,84 @@ tier = "rare"
 [[loot]]
 position = [2.50, 51.50, 0.78]
 tier = "legendary"
+
+# the vehicles' spots: at the drop the host draws 3 Warthogs' and 3 Ghosts' spots from these by the match's seed
+# (royale_vehicles.c), unless the gametype's VEHICLES is off. Each is a campaign vehicle placement of b30's
+# scenario, on open ground outside the structures, at least 3 units from every loot spot and pod. kind is what a
+# spot may hold: the campaign's Warthog and Ghost spots hold their own kind, the rest (where its Pelicans,
+# dropships and Banshees set down) either. A spot whose placement hovers, or sat on loot, is on the floor below
+# it or moved a few units clear, as its line says. The campaign's other spots are left out: inside a structure or
+# under a roof, in the round platform's walled bowl, a second spot within a few units of one listed, or deep
+# under the island
+# north beach: the campaign's upturned Warthog (downed_hog), upright
+[[vehicle]]
+kind = "warthog"
+position = [-21.11, 42.75, 2.54]
+yaw = 0.323
+
+# the cliff top west of the north tower: the campaign's Warthog (jeep), 3.6 units south-west, off a loot spot
+[[vehicle]]
+kind = "warthog"
+position = [-26.00, 28.00, 17.91]
+yaw = 2.499
+
+# north-west beach: the campaign's Ghost (beach_ghost_4)
+[[vehicle]]
+kind = "ghost"
+position = [-60.30, 41.64, 0.69]
+yaw = 0.810
+
+# west beach: where the campaign's first Pelican lands (insertion_pelican_2)
+[[vehicle]]
+kind = ["warthog", "ghost"]
+position = [-70.96, 28.01, 0.41]
+yaw = 2.242
+
+# west beach by the landing zone's building: the campaign's Banshee (beach_lz_banshee), 3.8 units north,
+# off a loot spot
+[[vehicle]]
+kind = ["warthog", "ghost"]
+position = [-60.00, 2.50, 3.19]
+yaw = -2.443
+
+# south beach: where the campaign's dropship brings its Ghosts (ghost_cship), on the floor, 1.7 units north-east
+[[vehicle]]
+kind = "ghost"
+position = [4.00, -60.50, 3.10]
+yaw = 3.140
+
+# the south cliff top: the campaign's Ghost (beach_ghost_2)
+[[vehicle]]
+kind = "ghost"
+position = [8.67, -41.16, 19.89]
+yaw = -0.431
+
+# the south high ground: the campaign's second Banshee (shafta_banshee_2)
+[[vehicle]]
+kind = ["warthog", "ghost"]
+position = [21.09, -36.42, 21.87]
+yaw = 0.000
+
+# the middle high ground: where the campaign's falling boxes land (falling_box_7)
+[[vehicle]]
+kind = ["warthog", "ghost"]
+position = [10.23, -21.14, 24.08]
+yaw = -2.128
+
+# the middle high ground, east: the campaign's first Banshee (shafta_banshee_1)
+[[vehicle]]
+kind = ["warthog", "ghost"]
+position = [25.17, -6.49, 24.04]
+yaw = 0.000
+
+# east beach: on the floor under the campaign's Shaft A dropship (shafta_cship)
+[[vehicle]]
+kind = ["warthog", "ghost"]
+position = [55.00, -22.00, 1.93]
+yaw = 3.054
+
+# north-east beach: the campaign's wrecked Warthog, upright
+[[vehicle]]
+kind = "warthog"
+position = [53.35, 63.28, 1.00]
+yaw = 3.013

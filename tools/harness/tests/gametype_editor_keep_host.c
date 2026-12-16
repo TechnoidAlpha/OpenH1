@@ -5,7 +5,7 @@ The new host screens keep what the gametype editor keeps
 (gametype_editor_keep.c): Host Server Setup's rows (host_server_setup_menu.inc's
 host_setup_rows_build, host_setup_cell and host_setup_step_row) on a Glassed
 or Duel gametype show its mode's name and leave it as it is, an offered mode
-still steps, and Glassed's rules tab has its SQUADS and GULAG rows; Host
+still steps, and Glassed's rules tab has its SQUADS, GULAG and VEHICLES rows; Host
 Gametype Select's detail (host_gametype_select_menu.inc's
 pc_menu_host_gt_value) says Glassed's squads. test_gametype_editor_keep_host.py
 takes the code (under_test_types.inc, under_test.inc).
@@ -56,6 +56,7 @@ struct game_variant_options
 	byte royale_revive;
 	byte royale_gulag;
 	byte glassed_squad;
+	byte glassed_no_vehicles;
 };
 
 #define OPTIONS_FIELD(field) (short)offsetof(struct game_variant_options, field)
@@ -336,6 +337,32 @@ int main(int argc, char **argv)
 		host_setup_step_row(NULL, gulag, 1, FALSE);
 		CHECK(!test_options.royale_gulag && !strcmp(value_of(gulag), "OFF"), "the gulag not turned off");
 		CHECK(test_options.mode == _game_mode_glassed, "Glassed's rows changed its mode");
+		return 0;
+	}
+	/* Glassed's VEHICLES row, below GULAG: ON on the byte's 0 (an older
+	gametype's), a press turns it OFF (1) and another ON again */
+	CASE("glassed-vehicles")
+	{
+		short vehicles;
+
+		royale_on = FALSE;
+		gametype(_game_mode_glassed, 0);
+		vehicles = row_labelled("VEHICLES");
+		CHECK(vehicles != NONE, "Glassed's rules tab without VEHICLES");
+		CHECK(vehicles == row_labelled("GULAG") + 1, "VEHICLES not below GULAG");
+		CHECK(!strcmp(value_of(vehicles), "ON"), "vehicles on shown as %s", value_of(vehicles));
+		host_setup_step_row(NULL, vehicles, 1, FALSE);
+		CHECK(test_options.glassed_no_vehicles == 1, "right did not turn vehicles off (%d)",
+			test_options.glassed_no_vehicles);
+		CHECK(!strcmp(value_of(vehicles), "OFF"), "vehicles off shown as %s", value_of(vehicles));
+		host_setup_step_row(NULL, vehicles, 1, FALSE);
+		CHECK(test_options.glassed_no_vehicles == 0, "right again did not turn vehicles on (%d)",
+			test_options.glassed_no_vehicles);
+		CHECK(!strcmp(value_of(vehicles), "ON"), "vehicles on again shown as %s", value_of(vehicles));
+		CHECK(test_options.mode == _game_mode_glassed && test_options.glassed_squad == 0 && test_options.royale_gulag,
+			"the VEHICLES row changed another option");
+		gametype(_game_mode_royale, 0);
+		CHECK(row_labelled("VEHICLES") == NONE, "Royale given Glassed's VEHICLES row");
 		return 0;
 	}
 	CASE("offered")

@@ -273,6 +273,8 @@ SCHEMA = [
            "spawn points"),
     _field("options", "glassed_squad", "integer", "Glassed: a squad's players, 1 (solos) or 2; 0 for the default, 2",
            engine="slayer", low=0, high=2),
+    _field("options", "glassed_no_vehicles", "boolean", "Glassed: no Warthogs or Ghosts on the island (they are there "
+           "by default)", engine="slayer"),
     _field("ctf", "assault", "boolean", "One team defends the flag, the other attacks", engine="ctf"),
     _field("ctf", "reset_on_capture", "boolean", "Both flags go home at a capture", engine="ctf"),
     _field("ctf", "flag_must_reset", "boolean", "A dropped flag goes home only by its timer", engine="ctf"),
