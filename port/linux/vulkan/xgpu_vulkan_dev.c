@@ -43,7 +43,8 @@ static int dev_name_allowed(const char *name)
 {
 	const char *at;
 
-	if (strncmp(name, "HALO_LT_", 8) && strncmp(name, "HALO_LT2_", 9))
+	if (strncmp(name, "HALO_LT_", 8) && strncmp(name, "HALO_LT2_", 9) &&
+		strncmp(name, "HALO_PT_", 8) && strncmp(name, "HALO_GLASS_", 11))
 		return 0;
 	for (at = name; *at; at++)
 		if (!((*at >= 'A' && *at <= 'Z') || (*at >= '0' && *at <= '9') || *at == '_'))
@@ -71,8 +72,8 @@ static int dev_set_word(char *word, char *said, size_t size)
 		*equals = 0;
 	if ((word[0] == '-') == (equals != NULL) || !dev_name_allowed(name))
 	{
-		host_logf(HOST_LOG_WARN, "vulkan: agent link: set: %s%s%s left out (NAME=value or -NAME, a HALO_LT_* or "
-			"HALO_LT2_* setting)", word, equals ? "=" : "", equals ? equals + 1 : "");
+		host_logf(HOST_LOG_WARN, "vulkan: agent link: set: %s%s%s left out (NAME=value or -NAME, a HALO_LT_*, "
+			"HALO_LT2_*, HALO_PT_* or HALO_GLASS_* setting)", word, equals ? "=" : "", equals ? equals + 1 : "");
 		return 0;
 	}
 	if (!dev_setenv(name, equals ? equals + 1 : NULL))
