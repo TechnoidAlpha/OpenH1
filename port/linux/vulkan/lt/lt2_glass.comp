@@ -17,9 +17,10 @@
 // own: the rectangle to work (the window's pixels), the pre-pass's window corners (the pixels' rays).
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#define LT2_OWN ivec4 rectangle; ivec4 corners;
+#define LT2_OWN ivec4 rectangle; ivec4 corners; ivec4 flags;
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
+#include "pt_display.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -36,12 +37,15 @@ void main()
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rectangle.xy;
     if (any(greaterThanEqual(pixel, own.rectangle.zw)))
         return;
-    // (the opaque surface behind: the pre-pass's inputs, at the window's size; mapped where they are another)
+    // (the opaque surface behind: the pre-pass's inputs, at the window's size; mapped where they are another,
+    // shifted by the opaque frame's jitter so t_max and lt2_first_person align with the unjittered output)
+    vec2 jitter_ndc = intBitsToFloat(own.flags.yz);
     ivec2 screen_size = textureSize(lt2_float[LT2_GLASS_SCREEN], 0);
     ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
-    ivec2 at = inputs_size == screen_size ? pixel :
-        clamp(ivec2((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1)))), ivec2(0),
-            inputs_size - 1);
+    vec2 jitter_px = 0.5 * jitter_ndc * vec2(inputs_size);
+    ivec2 at = (inputs_size == screen_size && jitter_ndc == vec2(0.0)) ? pixel :
+        clamp(ivec2(floor((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px)),
+            ivec2(0), inputs_size - 1);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, at);
     bool present = (words.y & LT2_INPUT_PRESENT) != 0u;
     // (the weapon in hand is in front of every pane)
@@ -52,7 +56,7 @@ void main()
         return;
     vec3 eye = pass.camera[0].xyz;
     vec2 screen_at = (vec2(pixel) + 0.5 - vec2(own.corners.xy)) * 2.0 / vec2(max(own.corners.zw - own.corners.xy,
-        ivec2(1))) - 1.0;
+        ivec2(1))) - 1.0 + jitter_ndc;
     vec3 d = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen_at, 1.0));
     float angle = lt2_pixel_angle(float(own.corners.z - own.corners.x));
 
@@ -110,11 +114,20 @@ void main()
             vec3 p = eye + d * c.t;
             float wide = angle * c.t;
             float met;
+            // Planar glass mirror: sharp reflection lobe with JCGT 2021 principal-axis 16x AF
+            // cone differentials and SHaRC multi-bounce GI (when LT2_REFLECT_PT_SHARC is set).
+            lt2_reflect_alpha = 0.0;
             vec3 radiance = lt2_reflect_ray(p + n * lt2_ray_lift(wide), reflect(d, n), LT2_MASK_REFLECTIONS,
                 vec2(wide, angle), pass.lane[LT2_LANE_REFLECT].z, met);
             // (the ray's radiance as traced: the level's reflection scale matches a cube map's art, not light)
             if (!any(isnan(radiance)) && !any(isinf(radiance)))
-                added += through * max(radiance, vec3(0.0)) * strength;
+            {
+                radiance = max(radiance, vec3(0.0));
+                float rad_lum = lt2_luminance(radiance);
+                if (rad_lum > 3.0)
+                    radiance *= 3.0 / rad_lum;
+                added += through * radiance * strength;
+            }
         }
         // (what it reflects does not pass it)
         through *= tint * (1.0 - strength);
@@ -126,6 +139,14 @@ void main()
         return;
     vec4 screen = texelFetch(lt2_float[LT2_GLASS_SCREEN], pixel, 0);
     vec3 behind = pow(max(screen.rgb, vec3(0.0)), vec3(2.2));
-    vec3 seen = pow(max(behind * through + added, vec3(0.0)), vec3(1.0 / 2.2));
+    int pt_mode = own.flags.x;
+    if (pt_mode == 2)
+        behind = pt_unshoulder(behind);
+    else if (pt_mode == 1)
+        behind = pt_unshoulder(min(behind, vec3(0.979)));
+    vec3 linear = max(behind * through + added, vec3(0.0));
+    if (pt_mode != 0)
+        linear = pt_shoulder(linear, pt_mode == 2);
+    vec3 seen = pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
     imageStore(lt2_float_out[LT2_GLASS_SCREEN], pixel, vec4(seen, screen.a));
 }

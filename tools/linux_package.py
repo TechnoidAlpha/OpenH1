@@ -52,9 +52,6 @@ import zipfile
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import dlss_addon  # noqa: E402
-
 ROOT = Path(__file__).resolve().parent.parent
 NAME = "openh1"  # install_layout.h's INSTALL_NAME
 
@@ -74,6 +71,36 @@ INSTALLER = ROOT / "tools/linux_install.sh"  # the tree's install.sh (and the St
 STEAM_ART = ROOT / "port/assets/steam"  # <variant>/<kind>.png (tools/steam_art.py)
 DOCUMENTS = [(ROOT / "README.md", "README.md"), (ROOT / "port/linux/README.md", "README.linux.md")]
 PROJECT_LICENSE = ROOT / "LICENSE"  # the AGPL (earlier releases were CC0: LICENSES/)
+DLSS_MODULE_LICENSE = "OPENH1-DLSS-LICENSE.txt"
+DLSS_MODULE_LICENSE_TEXT = """\
+OpenH1's DLSS module (libopenh1_dlss.so, openh1_dlss.dll), built from
+port/linux/vulkan/dlss/openh1_dlss.c of https://github.com/OpenH1/goath1
+
+MIT License
+
+Copyright (c) 2026 the GOAT H1 project
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The module links NVIDIA's NGX library, and the package carries NVIDIA's DLSS
+runtime: those are NVIDIA's, under NVIDIA-DLSS-LICENSE.txt, not this license.
+"""
 
 
 def notices(platform: str) -> List[Tuple[Path, str]]:
@@ -184,6 +211,22 @@ def stage_tree(dist: Path, executable: Path, library: Optional[Path], notices: I
     _copy(COMMAND, dist / "bin" / COMMAND.name)
     if library:
         _copy(library, dist / "lib" / NAME / library.name)
+    # (NVIDIA DLSS: the MIT module and NVIDIA's redistributable runtimes, where
+    # the build has them beside the executable: xgpu_vulkan_dlss.c loads
+    # libopenh1_dlss.so via $ORIGIN/../lib/openh1 and openh1_dlss.c locates the
+    # runtimes beside itself)
+    dlss_mod = executable.parent / "libopenh1_dlss.so"
+    if not vr and dlss_mod.is_file():
+        _copy(dlss_mod, dist / "lib" / NAME / dlss_mod.name)
+        for runtime in sorted(executable.parent.glob("libnvidia-ngx-dlss*.so.*")):
+            if runtime.is_file():
+                _copy(runtime, dist / "lib" / NAME / runtime.name)
+        dlss_license = executable.parent / "NVIDIA-DLSS-LICENSE.txt"
+        if dlss_license.is_file():
+            _copy(dlss_license, dist / "share/licenses" / NAME / dlss_license.name)
+        mit_license = dist / "share/licenses" / NAME / DLSS_MODULE_LICENSE
+        mit_license.parent.mkdir(parents=True, exist_ok=True)
+        mit_license.write_text(DLSS_MODULE_LICENSE_TEXT, encoding="utf-8")
     # (AMD FSR 4: ffx-vk-linux and AMD's DLLs, where the build has them beside
     # the executable: xgpu_vulkan_fsr4.c finds them in lib/openh1)
     bridge = executable.parent / "libffx_vk_linux.so"
@@ -218,10 +261,6 @@ def stage_tree(dist: Path, executable: Path, library: Optional[Path], notices: I
     _copy(PROJECT_LICENSE, dist / "share/licenses" / NAME / PROJECT_LICENSE.name)
     for source, name in notices:
         _copy(source, dist / "share/licenses" / NAME / name)
-    # (none of NVIDIA's files, nor the DLSS module: the add-on's, downloaded apart, tools/dlss_addon.py)
-    found = dlss_addon.check_package(dist)
-    if found:
-        raise RuntimeError(f"the package would hold NVIDIA's or the DLSS add-on's files: {found}")
 
 
 def mode(name: str) -> int:

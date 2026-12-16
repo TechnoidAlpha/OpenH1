@@ -49,6 +49,9 @@ nothing here is read by the simulation.
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 #include "world_scene.h"
+#ifdef HALO_PORT_RAGDOLLS
+#include "ragdolls.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -523,6 +526,13 @@ static void world_scene_objects(void)
 		if (!instance)
 			continue;
 		object_get_render_bounding_sphere(object_index, &center, &radius);
+#ifdef HALO_PORT_RAGDOLLS
+		/* ragdolls_frame_begin() swaps bounding_sphere_center/radius to the
+		ragdoll's bounds; keep the ragdoll's radius when splayed limbs exceed
+		the definition's render_bounding_radius. */
+		if (ragdolls_drawn_pose(object_index) != NULL && object->object.bounding_sphere_radius > radius)
+			radius = object->object.bounding_sphere_radius;
+#endif
 		world_scene_lighting_point(&world_scene.history[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index)], &center,
 			instance->lighting_point);
 		render_interpolation_object_point(object_index, &center);

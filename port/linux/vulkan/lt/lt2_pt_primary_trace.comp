@@ -1,0 +1,227 @@
+// LT2_PT_PRIMARY_TRACE.COMP
+//
+// #6 Primary-Ray PT: traces 1 primary camera ray per pixel (skipping already-rasterized
+// first-person weapon pixels) and writes compact uvec2(built_instance_id + 1, prim_id)
+// into the RG32_UINT visibility buffer for lt/lt2_pt_primary_shade.comp.
+
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "camera.glsl"
+#include "scene_records.glsl"
+
+#ifndef SCENE_INSTANCE_PREV_MESH_KIND
+#define SCENE_INSTANCE_PREV_MESH_KIND 14u
+#define SCENE_INSTANCE_PREV_OWNER 15u
+#endif
+
+#ifdef LT_RQ_PROCEED_FIRST
+#define PRIMARY_RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
+    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
+#else
+#define PRIMARY_RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
+#endif
+
+#define HIT_MESHES 4096u
+#define HIT_MATERIALS (4096u * 4u)
+#define HIT_TEXTURES 512u
+#define PRIMARY_INPUT_PRESENT 0x400u
+// Physical scene minus first-person viewmodel (0x04) and 1P player body (0x08)
+#define PRIMARY_RAY_MASK 0x13u
+#define PRIMARY_MAT_TWO_SIDED 2u
+#define PRIMARY_MAT_TRANSPARENT 4u
+#define PRIMARY_T_MAX 4096.0
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
+{
+    vec4 camera[4];
+    ivec4 corners;
+    ivec4 rectangle;
+    uvec4 scene_at;
+    vec4 world_to_clip[4];
+    vec4 prev_world_to_clip[4];
+    vec4 frustum[6];
+    vec4 depth_motion;
+    uvec4 counts;
+} primary_u;
+
+layout(set = 0, binding = 1) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 7, rg32ui) uniform writeonly uimage2D out_visbuf;
+layout(set = 0, binding = 8) uniform utexture2D in_inputs;
+
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+layout(set = 1, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+layout(set = 1, binding = 2, std430) readonly buffer HitSkinned
+{
+    uint words[];
+} hit_skinned;
+
+uvec2 primary_swizzle_wg(uvec2 wg, uvec2 num_wg)
+{
+    uint linear = wg.y * num_wg.x + wg.x;
+    const uint TILE_W = 8u;
+    uint full_strips = num_wg.x / TILE_W;
+    uint full_wgs = full_strips * TILE_W * num_wg.y;
+    if (linear < full_wgs)
+    {
+        uint strip_size = TILE_W * num_wg.y;
+        uint strip = linear / strip_size;
+        uint rem = linear - strip * strip_size;
+        uint y = rem / TILE_W;
+        uint x = strip * TILE_W + (rem - y * TILE_W);
+        return uvec2(x, y);
+    }
+    uint rem = linear - full_wgs;
+    uint tail_w = max(num_wg.x - full_strips * TILE_W, 1u);
+    uint y = rem / tail_w;
+    uint x = full_strips * TILE_W + (rem - y * tail_w);
+    return uvec2(x, y);
+}
+
+vec3 primary_unfold(vec2 e)
+{
+    vec2 a = abs(e);
+    float z = 1.0 - a.x - a.y;
+    float t = max(-z, 0.0);
+    vec2 f = e + vec2(e.x >= 0.0 ? -t : t, e.y >= 0.0 ? -t : t);
+    return normalize(vec3(f, z));
+}
+
+vec3 primary_pixel_ray(ivec2 pixel)
+{
+    vec2 low = vec2(primary_u.corners.xy);
+    vec2 sz = max(vec2(primary_u.corners.zw) - low, vec2(1.0));
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / sz - 1.0;
+    return normalize(camera_ray(primary_u.camera[1].xyz, primary_u.camera[2].xyz, primary_u.camera[3].xyz, screen, 1.0));
+}
+
+bool primary_bsp_is_backface(uint mesh, uint prim, uint instance, vec2 bary, vec3 d, uint mat_flags)
+{
+    if ((mat_flags & PRIMARY_MAT_TWO_SIDED) != 0u)
+        return false;
+    uint prev_at = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY +
+        SCENE_INSTANCE_PREV_LOCAL_OFFSET + min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_PREV_WORDS;
+    uint kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND] >> 16u;
+    if (kind != 0u)
+        return false;
+    uint record = mesh << 2u;
+    uint corners = table.words[record + 0u];
+    uint attributes = table.words[record + 1u];
+    if (corners == 0u || attributes == 0u)
+        return false;
+    uint c_at = corners + prim * 3u;
+    vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+    vec3 n = vec3(0.0);
+    for (int k = 0; k < 3; k++)
+    {
+        uint idx = table.words[c_at + uint(k)];
+        n += w[k] * primary_unfold(unpackSnorm2x16(table.words[attributes + idx * 6u + 2u]));
+    }
+    return dot(n, d) > 0.0;
+}
+
+bool primary_candidate_passes(rayQueryEXT q, vec3 d, bool cull_bsp_backface)
+{
+    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint record = mesh << 2u;
+    uint geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, false));
+    uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + (geom == 1u ? table.words[record + 3u] : 0u);
+    uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
+    uint mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
+    uint m_at = HIT_MATERIALS + (mat_id << 4u);
+    uint m_flags = table.words[m_at + 2u];
+    if ((m_flags & PRIMARY_MAT_TRANSPARENT) != 0u)
+        return false;
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, false);
+    if (cull_bsp_backface && primary_bsp_is_backface(mesh, prim,
+        uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), bary, d, m_flags))
+        return false;
+    if (geom != 1u)
+        return true;
+    uint corners = table.words[record + 0u] + prim * 3u;
+    uint attributes = table.words[record + 1u];
+    vec2 uv[3];
+    for (int k = 0; k < 3; k++)
+    {
+        uint idx = table.words[corners + uint(k)];
+        uint first = attributes + idx * 6u;
+        uv[k] = vec2(uintBitsToFloat(table.words[first + 0u]), uintBitsToFloat(table.words[first + 1u]));
+    }
+    vec2 scale = vec2(uintBitsToFloat(table.words[m_at + 5u]), uintBitsToFloat(table.words[m_at + 6u]));
+    vec2 st = (uv[0] + (uv[1] - uv[0]) * bary.x + (uv[2] - uv[0]) * bary.y) * scale;
+    uint slot = min(table.words[m_at + 4u], HIT_TEXTURES - 1u);
+    return textureLod(hit_textures[nonuniformEXT(slot)], st, 0.0).a > uintBitsToFloat(table.words[m_at + 3u]);
+}
+
+void main()
+{
+    uvec2 wg = primary_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    ivec2 pixel = ivec2(wg * 8u + gl_LocalInvocationID.xy) + primary_u.rectangle.xy;
+    if (any(greaterThanEqual(pixel, primary_u.rectangle.zw)))
+        return;
+
+    // First-person weapon already rasterized into inputs: leave it untouched and emit visbuf=0.
+    if ((texelFetch(in_inputs, pixel, 0).y & PRIMARY_INPUT_PRESENT) != 0u)
+    {
+        imageStore(out_visbuf, pixel, uvec4(0u));
+        return;
+    }
+
+    vec3 eye = primary_u.camera[0].xyz;
+    vec3 ray_dir = primary_pixel_ray(pixel);
+
+    rayQueryEXT q;
+    PRIMARY_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, PRIMARY_RAY_MASK, eye, 0.0, ray_dir, PRIMARY_T_MAX))
+    {
+        if (primary_candidate_passes(q, ray_dir, true))
+            rayQueryConfirmIntersectionEXT(q);
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+        uint record = mesh << 2u;
+        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
+            (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
+        uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+        uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
+        uint mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
+        uint m_flags = table.words[HIT_MATERIALS + (mat_id << 4u) + 2u];
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+
+        if (primary_bsp_is_backface(mesh, prim, instance, bary, ray_dir, m_flags))
+        {
+            rayQueryEXT q2;
+            PRIMARY_RAY_WALK(q2, rayQueryInitializeEXT(q2, scene, gl_RayFlagsNoOpaqueEXT, PRIMARY_RAY_MASK,
+                eye, 0.0, ray_dir, PRIMARY_T_MAX))
+            {
+                if (primary_candidate_passes(q2, ray_dir, true))
+                    rayQueryConfirmIntersectionEXT(q2);
+            }
+            if (rayQueryGetIntersectionTypeEXT(q2, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+            {
+                mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q2, true)) & (HIT_MESHES - 1u);
+                record = mesh << 2u;
+                prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q2, true)) +
+                    (rayQueryGetIntersectionGeometryIndexEXT(q2, true) == 1 ? table.words[record + 3u] : 0u);
+                instance = uint(rayQueryGetIntersectionInstanceIdEXT(q2, true));
+                imageStore(out_visbuf, pixel, uvec4(instance + 1u, prim, 0u, 0u));
+                return;
+            }
+            imageStore(out_visbuf, pixel, uvec4(0u));
+            return;
+        }
+        imageStore(out_visbuf, pixel, uvec4(instance + 1u, prim, 0u, 0u));
+        return;
+    }
+
+    imageStore(out_visbuf, pixel, uvec4(0u));
+}

@@ -59,8 +59,11 @@ LT2_GRID_X x _Y x _Z cells about the camera (256 x 256 x 128 world units: the
 dynamic lights' block's reach), each cell at its coordinates modulo the
 window, so a cell's entry stays where it is as the window moves. An entry is
 one RGBA32_UINT texel: x its cell's key (0 none), y the count, z its list's
-first word in the lists' buffer (LT2_BUFFER_OWN_LIGHTS + 2: a word a light,
-its slot), w the room its list has there (the CPU's). A point whose cell's
+first word in the lists' buffer (LT2_BUFFER_OWN_LIGHTS + 2), w the room its
+list has there (the CPU's). The first count words are light slots. In PT
+these are followed by count cumulative masses in [0, 2^31] for the changing
+light sampler, then its explicitly lit flashlight's slot (UINT32_MAX if
+absent). A point whose cell's
 key is not the entry's has no light (the window moved past it, or nothing
 reaches it). A light is listed in a cell where its sphere (range) meets the
 cell's box and its cone (a spot's outer cone, a panel's front, a gel's
@@ -72,8 +75,8 @@ words at least), a list that outgrows its room moved to a larger one, the
 room let go of reused; the buffer grows (doubling) when it is full. Only the
 cells a light's
 change touches are made again: a light new, gone, or moved (its place, range,
-cone, gel); a change of its power alone keeps its cells (their order past the
-cap a frame old until it moves). The window moves (by a quarter) where the
+cone, gel), and in PT a change of its power so the proposals track it.
+The window moves (by a quarter) where the
 camera leaves its middle half: then every light's cells in it are made again.
 After the grid, LT2_COOKIE_ROWS rows hold the flashlight's cookie (80 x 80
 bytes, the dynamic lights' cells' XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE), and
@@ -104,9 +107,10 @@ lt/lt2_direct_classic.glsl).
 #define LT2_LIST_PAGE 256u
 
 #define LT2_CELL 4.0f
-#define LT2_GRID_X 64
-#define LT2_GRID_Y 64
-#define LT2_GRID_Z 32
+#define LT2_GRID_X 128
+#define LT2_GRID_Y 128
+#define LT2_GRID_Z 64
+#define LT2_GRID_CELLS (LT2_GRID_X * LT2_GRID_Y * LT2_GRID_Z)
 #define LT2_CELL_TEXELS 1
 #define LT2_GRID_WIDTH (LT2_GRID_X * LT2_CELL_TEXELS)
 #define LT2_GRID_ROWS (LT2_GRID_Y * LT2_GRID_Z)
@@ -125,7 +129,12 @@ start) and its values */
 #define LT2_CELL_HIGH_Z 510
 /* a light listed no farther than this (world units): a light of no range, or
 a longer one, is listed to it alone (its light past it not reached) */
-#define LT2_RANGE_MOST 48.0f
+#define LT2_RANGE_MOST 64.0f
+/* PT dynamic non-flashlight/headlight lights and object glows bin up to this
+reach (32 wu = 17x17x17 cells vs 33x33x32 at 64 wu = 7x smaller grid footprint,
+while still lighting an entire Halo room/corridor without cutoff) */
+#define LT2_DYNAMIC_RANGE_MOST 32.0f
+#define LT2_GLOW_RANGE_MOST 32.0f
 /* the boxes of changes a frame (more: one box of them all) */
 #define LT2_CHANGED_MOST 128
 
@@ -148,6 +157,7 @@ enum
 	                                standing where the lightmap lights): none where the still light is anchored */
 	LT2_LIGHT_HEADLIGHT = 2048,  /* a vehicle's headlight, the list's XGPU_LT_LIGHT_HEADLIGHT (its gain:
 	                                lt/lt2_lights.glsl's LT2_HEADLIGHT_GAIN) */
+	LT2_LIGHT_STILL_COPY = 4096, /* a fixture also present in the still source list */
 	LT2_LIGHT_INSTANCES = 1024   /* an object's glow named by its emitter: texel 5's w its glowing instance's id
 	                                plus one (the ray-traced scene's; 0 none, its emitters a GLOW instance's no
 	                                ray meets), which its shadow rays pass and it leaves unlit, not its owner's
@@ -228,6 +238,7 @@ struct lt2_lights_input
 	objects' glows no pixel can show are left out: lt2_lamps) */
 	float view[3][3];
 	int view_on;
+	int path_traced; /* use a fixture's scenario placement power where present */
 	/* the effects' and contrails' glows (XGPU_LT_LIGHT_SOURCE_EFFECT records)
 	left out (HALO_LT2_EFFECT_GLOWS=0: checking) */
 	int effect_glows_off;
@@ -255,6 +266,8 @@ struct lt2_lights_input
 	/* the objects' glows summed on the GPU (count of them; NULL none) */
 	const struct lt2_glow_in *glows;
 	int glow_count;
+	/* skip CPU grid binning (GPU compute builds the grid instead) */
+	int skip_grid;
 };
 
 /* an upload: texels x to x + width of rows y to y + height */
@@ -270,6 +283,9 @@ struct lt2_lights_slot
 	uint32_t id[2];
 	/* its cells (inclusive, kept to the keys' range) and whether it has any */
 	int box[2][3], boxed;
+	/* exact light record, reach and luminance as last binned into the grid
+	(for deadband checks and exact sphere/cone dirty-region culling) */
+	float grid_t[8][4], grid_reach, grid_lum;
 };
 
 /* a list's run of the lists' buffer to upload: words first to first + count */
@@ -302,10 +318,13 @@ struct lt2_lights
 	int changed_count, changed_read;
 	/* the grid */
 	uint32_t grid[LT2_GRID_HEIGHT][LT2_GRID_WIDTH][4];
-	uint32_t stamps[LT2_GRID_ROWS * LT2_GRID_X];
+	/* deduplication bitset for cells rebuilt this frame */
+	uint64_t cell_done[LT2_GRID_CELLS / 64];
 	int origin[3], origin_set;
+	/* 1 if the changing-light grid needs a rebuild this frame (for GPU grid) */
+	int grid_dirty;
 	uint32_t serial, list_frame;
-	int list_seen;
+	int list_seen, path_traced;
 	/* the BSP's still set's number the still set was last made from */
 	int still_set_version;
 	/* the last list's still lights not in the set yet for want of their gel
@@ -334,9 +353,10 @@ struct lt2_lights
 	struct lt2_frame_light *frame;
 	int frame_capacity;
 	int *gone;
-	int (*regions)[2][3];
+	void *regions;
 	int regions_capacity;
-	int *cell_slots, *box_slots;
+	int *cell_slots, *box_slots, *z_slots, *y_slots;
+	void *fast_lights, *fast_z, *fast_y, *cell_entries;
 	float *cell_strengths;
 	unsigned char *taken;
 	/* (this frame's counts: lights listed, cells made, the longest list; and
@@ -357,6 +377,9 @@ struct lt2_lights
 	void *lamp_groups;
 	float *lamp_rank;
 	int *lamp_chosen;
+	/* scratch flags for matching input->list entries in PT mode */
+	unsigned char *list_matched;
+	uint32_t list_matched_cap;
 	/* the whole grid uploaded (the image made again) */
 	int all_dirty;
 };
@@ -367,6 +390,8 @@ void lt2_lights_reset(struct lt2_lights *lights);
 void lt2_lights_free(struct lt2_lights *lights);
 /* the frame's lights from its inputs: rows, still set, changes, grid */
 void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *input);
+/* rebuild the CPU grid from current active slots (used when falling back from GPU grid) */
+void lt2_lights_rebuild_cpu(struct lt2_lights *lights);
 /* the grid's uploads this frame (count; at most most), then the dirty marks
 cleared */
 int lt2_lights_regions(struct lt2_lights *lights, struct lt2_lights_region *regions, int most);

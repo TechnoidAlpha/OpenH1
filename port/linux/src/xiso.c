@@ -59,6 +59,9 @@ into a data root that has none (xiso_extract_movies).
 
 #include <errno.h>
 #include <fcntl.h>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +92,8 @@ into a data root that has none (xiso_extract_movies).
 #define XISO_MAXIMUM_ENTRIES 256
 #define XISO_MAXIMUM_PATH 4096
 #define XISO_COPY_CHUNK (1024 * 1024)
+#define XISO_PARALLEL_CHUNK (2 * 1024 * 1024)
+#define XISO_PARALLEL_WORKERS_MAX 4
 
 #define XISO_PARTIAL_DIRECTORY "maps.partial"
 #define XISO_MOVIES_PARTIAL_DIRECTORY "bink.partial"
@@ -407,16 +412,35 @@ static int xiso_copy_file(struct xiso_image *image, const struct xiso_entry *ent
 		xiso_error(error, error_size, "Could not write %s.", path);
 		return 0;
 	}
-	while (remaining)
 	{
-		unsigned long count = remaining < XISO_COPY_CHUNK ? remaining : XISO_COPY_CHUNK;
-		unsigned long written = 0;
+		posix_ulong pos_low, pos_high;
 
-		if (!xiso_read(image, offset, buffer, count))
+		if (posix_seek(image->descriptor, (posix_long)(offset & 0xFFFFFFFFUL), (posix_long)(offset >> 32), SEEK_SET,
+			&pos_low, &pos_high) != 0)
 		{
 			close(output);
 			xiso_error(error, error_size, "Could not read %s from the disc image (is it complete?).", entry->name);
 			return 0;
+		}
+	}
+	while (remaining)
+	{
+		unsigned long count = remaining < XISO_COPY_CHUNK ? remaining : XISO_COPY_CHUNK;
+		unsigned long got = 0, written = 0;
+
+		while (got < count)
+		{
+			int result = (int)read(image->descriptor, buffer + got, (unsigned int)(count - got));
+
+			if (result < 0 && errno == EINTR)
+				continue;
+			if (result <= 0)
+			{
+				close(output);
+				xiso_error(error, error_size, "Could not read %s from the disc image (is it complete?).", entry->name);
+				return 0;
+			}
+			got += (unsigned long)result;
 		}
 		while (written < count)
 		{
@@ -442,6 +466,237 @@ static int xiso_copy_file(struct xiso_image *image, const struct xiso_entry *ent
 	{
 		xiso_error(error, error_size, "Could not write %s (is the disk full?).", path);
 		return 0;
+	}
+	return 1;
+}
+
+#if !defined(HALO_ANDROID) && !defined(_WIN32)
+struct xiso_parallel_context
+{
+	struct xiso_image *image;
+	const struct xiso_entry *entries;
+	int count;
+	const char *partial_path;
+	const char *log_prefix;
+	unsigned long long *done;
+	unsigned long long total;
+	xiso_progress_proc progress;
+	void *context;
+	char *error;
+	int error_size;
+	pthread_mutex_t lock;
+	int next;
+	int failed;
+};
+
+static void xiso_parallel_fail(struct xiso_parallel_context *ctx, const char *format, ...)
+	__attribute__((format(printf, 2, 3)));
+
+static void xiso_parallel_fail(struct xiso_parallel_context *ctx, const char *format, ...)
+{
+	va_list arguments;
+
+	pthread_mutex_lock(&ctx->lock);
+	if (!__atomic_load_n(&ctx->failed, __ATOMIC_RELAXED))
+	{
+		if (ctx->error && ctx->error_size > 0)
+		{
+			va_start(arguments, format);
+			vsnprintf(ctx->error, (size_t)ctx->error_size, format, arguments);
+			va_end(arguments);
+			ctx->error[ctx->error_size - 1] = 0;
+		}
+		__atomic_store_n(&ctx->failed, 1, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&ctx->lock);
+}
+
+static int xiso_copy_file_pread(struct xiso_image *image, const struct xiso_entry *entry, const char *path,
+	unsigned char *buffer, unsigned long chunk_size, struct xiso_parallel_context *ctx)
+{
+	unsigned long long offset = xiso_sector_offset(image, entry->sector);
+	unsigned long remaining = entry->size;
+	int output = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+
+	if (output < 0)
+	{
+		xiso_parallel_fail(ctx, "Could not write %s.", path);
+		return 0;
+	}
+	while (remaining)
+	{
+		unsigned long count = remaining < chunk_size ? remaining : chunk_size;
+		unsigned long got = 0, written = 0;
+
+		if (__atomic_load_n(&ctx->failed, __ATOMIC_ACQUIRE))
+		{
+			close(output);
+			return 0;
+		}
+		while (got < count)
+		{
+			ssize_t result = pread(image->descriptor, buffer + got, (size_t)(count - got),
+				(off_t)(offset + got));
+
+			if (result < 0 && errno == EINTR)
+				continue;
+			if (result <= 0)
+			{
+				close(output);
+				xiso_parallel_fail(ctx, "Could not read %s from the disc image (is it complete?).", entry->name);
+				return 0;
+			}
+			got += (unsigned long)result;
+		}
+		while (written < count)
+		{
+			ssize_t result = write(output, buffer + written, (size_t)(count - written));
+
+			if (result < 0 && errno == EINTR)
+				continue;
+			if (result <= 0)
+			{
+				close(output);
+				xiso_parallel_fail(ctx, "Could not write %s (is the disk full?).", path);
+				return 0;
+			}
+			written += (unsigned long)result;
+		}
+		offset += count;
+		remaining -= count;
+		pthread_mutex_lock(&ctx->lock);
+		*ctx->done += count;
+		if (ctx->progress)
+			ctx->progress(ctx->context, entry->name, *ctx->done, ctx->total);
+		pthread_mutex_unlock(&ctx->lock);
+	}
+	if (close(output) != 0)
+	{
+		xiso_parallel_fail(ctx, "Could not write %s (is the disk full?).", path);
+		return 0;
+	}
+	return 1;
+}
+
+static void *xiso_parallel_worker(void *argument)
+{
+	struct xiso_parallel_context *ctx = argument;
+	unsigned long chunk_size = XISO_PARALLEL_CHUNK;
+	unsigned char *buffer = malloc(chunk_size);
+	char *path = malloc(XISO_MAXIMUM_PATH);
+
+	if (!buffer)
+	{
+		chunk_size = XISO_COPY_CHUNK;
+		buffer = malloc(chunk_size);
+	}
+	if (!buffer || !path)
+	{
+		xiso_parallel_fail(ctx, "Out of memory.");
+		free(path);
+		free(buffer);
+		return NULL;
+	}
+	while (!__atomic_load_n(&ctx->failed, __ATOMIC_ACQUIRE))
+	{
+		int index = __atomic_fetch_add(&ctx->next, 1, __ATOMIC_RELAXED);
+
+		if (index >= ctx->count)
+			break;
+		pthread_mutex_lock(&ctx->lock);
+		platform_log("extracting %s/%s (%lu bytes)", ctx->log_prefix, ctx->entries[index].name,
+			ctx->entries[index].size);
+		pthread_mutex_unlock(&ctx->lock);
+		if (snprintf(path, XISO_MAXIMUM_PATH, "%s/%s", ctx->partial_path, ctx->entries[index].name) >=
+			XISO_MAXIMUM_PATH)
+		{
+			xiso_parallel_fail(ctx, "Could not write %s/%s.", ctx->partial_path, ctx->entries[index].name);
+			break;
+		}
+		if (!xiso_copy_file_pread(ctx->image, &ctx->entries[index], path, buffer, chunk_size, ctx))
+			break;
+	}
+	free(path);
+	free(buffer);
+	return NULL;
+}
+#endif
+
+/* copies count entries into partial_path; uses concurrent pread workers on
+multi-file desktop/POSIX extractions, falling back to serial xiso_copy_file */
+static int xiso_copy_entries(struct xiso_image *image, const struct xiso_entry *entries, int count,
+	const char *partial_path, const char *log_prefix, char *file_path, unsigned char *buffer,
+	unsigned long long *done, unsigned long long total, xiso_progress_proc progress, void *context,
+	char *error, int error_size)
+{
+	int index;
+
+#if !defined(HALO_ANDROID) && !defined(_WIN32)
+	{
+		int large_offsets_ok = (int)(sizeof(off_t) >= 8);
+
+		if (count >= 2 && large_offsets_ok)
+		{
+#ifdef _SC_NPROCESSORS_ONLN
+			long cores = sysconf(_SC_NPROCESSORS_ONLN);
+#else
+			long cores = 2;
+#endif
+			int total_threads = cores >= 4 ? XISO_PARALLEL_WORKERS_MAX : cores >= 2 ? (int)cores : 1;
+
+			if (total_threads > count)
+				total_threads = count;
+			if (total_threads >= 2)
+			{
+				struct xiso_parallel_context ctx;
+				pthread_t threads[XISO_PARALLEL_WORKERS_MAX];
+				int wanted = total_threads - 1;
+				int started = 0;
+				int i;
+
+				memset(&ctx, 0, sizeof(ctx));
+				ctx.image = image;
+				ctx.entries = entries;
+				ctx.count = count;
+				ctx.partial_path = partial_path;
+				ctx.log_prefix = log_prefix;
+				ctx.done = done;
+				ctx.total = total;
+				ctx.progress = progress;
+				ctx.context = context;
+				ctx.error = error;
+				ctx.error_size = error_size;
+				if (pthread_mutex_init(&ctx.lock, NULL) == 0)
+				{
+					for (i = 0; i < wanted; i++)
+					{
+						if (pthread_create(&threads[started], NULL, xiso_parallel_worker, &ctx) != 0)
+							break;
+						started++;
+					}
+					xiso_parallel_worker(&ctx);
+					for (i = 0; i < started; i++)
+						pthread_join(threads[i], NULL);
+					pthread_mutex_destroy(&ctx.lock);
+					return !ctx.failed;
+				}
+			}
+		}
+	}
+#endif
+	for (index = 0; index < count; index++)
+	{
+		platform_log("extracting %s/%s (%lu bytes)", log_prefix, entries[index].name, entries[index].size);
+		if (snprintf(file_path, XISO_MAXIMUM_PATH, "%s/%s", partial_path, entries[index].name) >= XISO_MAXIMUM_PATH)
+		{
+			xiso_error(error, error_size, "Could not write %s/%s.", partial_path, entries[index].name);
+			return 0;
+		}
+		if (!xiso_copy_file(image, &entries[index], file_path, buffer, done, total, progress, context, error,
+			error_size))
+		{
+			return 0;
+		}
 	}
 	return 1;
 }
@@ -689,7 +944,7 @@ static int xiso_copy_movies(struct xiso_image *image, const struct xiso_entry *m
 	char *partial_path = malloc(XISO_MAXIMUM_PATH);
 	char *bink_path = malloc(XISO_MAXIMUM_PATH);
 	char *file_path = malloc(XISO_MAXIMUM_PATH);
-	int index, succeeded = 0;
+	int succeeded = 0;
 
 	if (!partial_path || !bink_path || !file_path)
 	{
@@ -710,19 +965,10 @@ static int xiso_copy_movies(struct xiso_image *image, const struct xiso_entry *m
 	}
 	posix_make_directory(partial_path);
 	xiso_empty_directory(partial_path, file_path, XISO_MAXIMUM_PATH);
-	for (index = 0; index < count; index++)
+	if (!xiso_copy_entries(image, movies, count, partial_path, "bink", file_path, buffer, done, total,
+		progress, context, error, error_size))
 	{
-		platform_log("extracting bink/%s (%lu bytes)", movies[index].name, movies[index].size);
-		if (snprintf(file_path, XISO_MAXIMUM_PATH, "%s/%s", partial_path, movies[index].name) >= XISO_MAXIMUM_PATH)
-		{
-			xiso_error(error, error_size, "Could not write %s/%s.", partial_path, movies[index].name);
-			goto done;
-		}
-		if (!xiso_copy_file(image, &movies[index], file_path, buffer, done, total, progress, context, error,
-			error_size))
-		{
-			goto done;
-		}
+		goto done;
 	}
 	/* (an empty bink folder, the player's, is replaced; one with other
 	files in it stays, and the rename fails) */
@@ -950,19 +1196,10 @@ int xiso_extract_maps(const char *image_path, const char *destination, xiso_prog
 	failure to write the first file) */
 	posix_make_directory(partial_path);
 	xiso_empty_directory(partial_path, file_path, XISO_MAXIMUM_PATH);
-	for (index = 0; index < count; index++)
+	if (!xiso_copy_entries(&image, entries, count, partial_path, "maps", file_path, buffer, &done, total,
+		progress, context, error, error_size))
 	{
-		platform_log("extracting maps/%s (%lu bytes)", entries[index].name, entries[index].size);
-		if (snprintf(file_path, XISO_MAXIMUM_PATH, "%s/%s", partial_path, entries[index].name) >= XISO_MAXIMUM_PATH)
-		{
-			xiso_error(error, error_size, "Could not write %s/%s.", partial_path, entries[index].name);
-			goto done;
-		}
-		if (!xiso_copy_file(&image, &entries[index], file_path, buffer, &done, total, progress, context,
-			error, error_size))
-		{
-			goto done;
-		}
+		goto done;
 	}
 	if (!has_loading)
 		xiso_write_loading_picture(&image, &xbe, partial_path, file_path, XISO_MAXIMUM_PATH);

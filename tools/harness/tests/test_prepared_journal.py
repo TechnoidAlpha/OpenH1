@@ -153,6 +153,8 @@ KEPT_ELSEWHERE = {
     'halo_world_rt_material_draw': "the material pass's view axis: a uniform (draw_material), no key; the draw's "
                                    "material, kind and pass are struct draw_inputs' (material_*), which a record's "
                                    "playback names again as the pass is now",
+    'halo_sky_planet_draw': "the main menu's planet-draw toggle and uniform: menu-only sky draw, no map preparation key",
+    'd3d8_stream_buffer_rebound': "invalidates the cached dynamic vertex stream binding on rebind: dynamic state, no pipeline key",
     'halo_shadow_map_scale':"display.shadow_resolution's scale: the shadow maps' size, made as a record plays",
     'halo_screen_ui_offset': "the menus' centring: the viewport, dynamic state",
     'halo_screen_ui_offset_to': "the menus' centring: the viewport, dynamic state",

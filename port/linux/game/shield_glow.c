@@ -67,6 +67,8 @@ boolean light_port_glow_set(long light_index, long object_index, real_rgb_color 
 /* port/linux/game/overshield_effect.c */
 real overshield_effect_flare(long unit_index);
 real_rgb_color const *overshield_effect_glow_color(long unit_index);
+/* port/linux/game/lt_lights.c */
+int lt_lights_pass_on(void);
 
 enum
 {
@@ -79,6 +81,7 @@ enum
 /* how far the glow reaches, world units: at the flare's least and its most */
 #define SHIELD_GLOW_RADIUS_MINIMUM 0.5f
 #define SHIELD_GLOW_RADIUS_MAXIMUM 1.4f
+#define SHIELD_GLOW_RADIUS_MAXIMUM_RT 2.6f
 /* a flare fainter than this lights nothing */
 #define SHIELD_GLOW_THRESHOLD 0.03f
 /* a model's shield region's steady glow: its strength, and how far it
@@ -86,7 +89,9 @@ reaches (world units; a standing shield's at least its own bounding radius,
 to SHIELD_GLOW_HELD_RADIUS_MAXIMUM) */
 #define SHIELD_GLOW_HELD_STRENGTH 0.55f
 #define SHIELD_GLOW_HELD_RADIUS 1.0f
+#define SHIELD_GLOW_HELD_RADIUS_RT 1.8f
 #define SHIELD_GLOW_HELD_RADIUS_MAXIMUM 3.0f
+#define SHIELD_GLOW_HELD_RADIUS_MAXIMUM_RT 4.5f
 /* the candidates looked at each frame: past SHIELD_GLOW_MAXIMUM, the
 nearest glow */
 #define SHIELD_GLOW_CANDIDATES (2 * SHIELD_GLOW_MAXIMUM)
@@ -295,10 +300,14 @@ static boolean shield_glow_held(
 	candidate->strength = SHIELD_GLOW_HELD_STRENGTH;
 	if (TEST_FLAG(_object_mask_unit, object_get_type(object_index)) && unit_get(object_index)->unit.active_camouflage > 0.f)
 		candidate->strength *= 1.f - unit_get(object_index)->unit.active_camouflage;
-	candidate->radius = SHIELD_GLOW_HELD_RADIUS;
-	if (object_get_type(object_index) == _object_type_scenery)
-		candidate->radius = PIN(object->object.bounding_sphere_radius, SHIELD_GLOW_HELD_RADIUS,
-			SHIELD_GLOW_HELD_RADIUS_MAXIMUM);
+	{
+		real held_radius = lt_lights_pass_on() ? SHIELD_GLOW_HELD_RADIUS_RT : SHIELD_GLOW_HELD_RADIUS;
+		real held_maximum = lt_lights_pass_on() ? SHIELD_GLOW_HELD_RADIUS_MAXIMUM_RT : SHIELD_GLOW_HELD_RADIUS_MAXIMUM;
+
+		candidate->radius = held_radius;
+		if (object_get_type(object_index) == _object_type_scenery)
+			candidate->radius = PIN(object->object.bounding_sphere_radius, held_radius, held_maximum);
+	}
 	/* (its "shield light" marker, the region's own where it has one: else the
 	root node) */
 	candidate->node_index = 0;
@@ -386,8 +395,10 @@ void shield_glow_update(
 				shield_glow_flare(iterator.index, &candidate->color) : 0.f;
 			if (flare > SHIELD_GLOW_THRESHOLD)
 			{
+				real radius_maximum = lt_lights_pass_on() ? SHIELD_GLOW_RADIUS_MAXIMUM_RT : SHIELD_GLOW_RADIUS_MAXIMUM;
+
 				candidate->strength = flare;
-				candidate->radius = SHIELD_GLOW_RADIUS_MINIMUM + (SHIELD_GLOW_RADIUS_MAXIMUM - SHIELD_GLOW_RADIUS_MINIMUM) * flare;
+				candidate->radius = SHIELD_GLOW_RADIUS_MINIMUM + (radius_maximum - SHIELD_GLOW_RADIUS_MINIMUM) * flare;
 				candidate->node_index = 0;
 				candidate->offset = *(real_point3d const *)global_zero_vector3d;
 			}

@@ -50,18 +50,31 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define VOLUME_AIR_SUN (LT2_IMAGE_OWN_LIGHTS + 3)
 // this kernel's output (RGBA16F at the lighting's size)
 #define VOLUME_SUN (LT2_IMAGE_OWN_VOLUME + 2)
-// the halvings that find a shadow's edge in each half of a slice along the pixel's ray (to a 32nd of the slice)
-#define SUN_HALVINGS 4
+// the halvings that find a shadow's edge in each half of a slice along the pixel's ray (to a 16th of the slice)
+#define SUN_HALVINGS 3
 
-// the cells' blend of the first sun's visibility at slice s (the four columns about the pixel, their weights f)
-vec3 volume_sun_cells(ivec2 base, vec2 f, int s)
+// First sun's visibility at column col, slice s: stamped value where lit this frame, else the column's
+// carried sun visibility stored by lt2_volume_grid.comp in VOLUME_EDGES.zw (matching LT2_VOLUME_GRID).
+vec3 volume_sun_corner(ivec2 col, int s, float stamp)
+{
+    vec4 v = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(col.x, s * LT2_VOLUME_H + col.y), 0);
+    if (v.a == stamp)
+        return v.rgb;
+    uvec4 e = lt2_fetch_uint(VOLUME_EDGES, col);
+    vec2 rg = unpackHalf2x16(e.z);
+    vec2 b0 = unpackHalf2x16(e.w);
+    return vec3(rg, b0.x);
+}
+
+// Exact 4-corner bilinear blend of the first sun's visibility matching compose.frag:fog_cells
+// (never dropping unstamped corners behind cliffs, so coarse 24x24 px froxel ramps cancel exactly).
+vec3 volume_sun_cells(ivec2 base, vec2 f, int s, float stamp)
 {
     ivec2 high = min(base + 1, ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-    int row = s * LT2_VOLUME_H;
-    vec3 a = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(base.x, row + base.y), 0).rgb;
-    vec3 b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(high.x, row + base.y), 0).rgb;
-    vec3 c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(base.x, row + high.y), 0).rgb;
-    vec3 d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(high.x, row + high.y), 0).rgb;
+    vec3 a = volume_sun_corner(ivec2(base.x, base.y), s, stamp);
+    vec3 b = volume_sun_corner(ivec2(high.x, base.y), s, stamp);
+    vec3 c = volume_sun_corner(ivec2(base.x, high.y), s, stamp);
+    vec3 d = volume_sun_corner(ivec2(high.x, high.y), s, stamp);
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
@@ -97,15 +110,22 @@ vec3 volume_sun_span(vec3 eye, vec3 ray, vec3 unit, float seen, float a, float b
     return at_a * (edge - a) + at_b * (b - edge);
 }
 
-// the fog's shares of its coverage (lt/fog.glsl's fog_shares) along the ray at slice s's middle
-vec2 volume_sun_shares(Fog fog, vec3 eye, vec3 ray, int s, float share, float near, float far)
+// the fog's coverage (atmospheric, planar) along the ray at slice s's middle
+vec2 volume_sun_coverage(Fog fog, vec3 eye, vec3 ray, int s, float near, float far)
 {
     float z = lt2_volume_z(float(s) + 0.5, near, far);
-    return fog_shares(fog_coverage(fog, eye, eye + ray * z, z), share);
+    return fog_coverage(fog, eye, eye + ray * z, z);
+}
+
+// Deterministic static spatial Interleaved Gradient Noise locked to texel coordinates (no frame_idx):
+// VOLUME_SUN has no temporal filter, so static IGN eliminates frame-to-frame shimmer on camera pan.
+float volume_hash(ivec2 texel)
+{
+    return fract(52.9829189 * fract(dot(vec2(texel) + 0.5, vec2(0.06711056, 0.00583715))));
 }
 
 // the difference at the output pixel (its distance seen along its own ray, from the pre-pass)
-vec3 volume_sun(ivec2 pixel, float seen)
+vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen)
 {
     if (own.sun.x <= 0 || own.mode.x <= 0.0 || lt2_sun_count() < 1)
         return vec3(0.0);
@@ -132,19 +152,60 @@ vec3 volume_sun(ivec2 pixel, float seen)
     ivec3 base = ivec3(floor(cell));
     vec3 f = cell - vec3(base);
     int last = min(base.z + 1, LT2_VOLUME_D - 1);
+    // Skip sun-edge tracing cleanly when fog coverage along the entire pixel ray (0..seen) is negligible (< 0.002).
+    {
+        float z_end = lt2_volume_z(float(last) + 0.5, near, far);
+        vec3 p_end = eye + ray * z_end;
+        vec2 cov_end = fog_coverage(fog, eye, p_end, z_end);
+        float max_cov = cov_end.x + cov_end.y;
+        if (fog.planar.y > 0.0 && max_cov < 0.002)
+        {
+            float depth = max(fog.atmospheric.w, 1.0e-6);
+            float h0 = (fog.plane.w - dot(fog.plane.xyz, eye)) / depth;
+            float h1 = (fog.plane.w - dot(fog.plane.xyz, p_end)) / depth;
+            float e = clamp(h0, 0.0, 1.0);
+            float max_planar = fog.planar.y * fog_planar_ramp(z_end / max(fog.planar.x, 1.0e-6)) *
+                (e + (1.0 - e) * fog_planar_ramp(max(h0, h1)));
+            max_cov = cov_end.x + max_planar;
+        }
+        if (max_cov < 0.002)
+            return vec3(0.0);
+    }
     // (the slices of an edge up to the last the read takes: the edges of the four cells the read blends and of those
     // about them, since an edge can cut the corner of the four's square with each of them whole on one side of it)
     uvec2 edges = uvec2(0u);
+    uvec2 edge_nbr[9];
     for (int k = 0; k < 9; k++)
-        edges |= lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(k % 3, k / 3) - 1, ivec2(0),
+    {
+        edge_nbr[k] = lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(k % 3, k / 3) - 1, ivec2(0),
             ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1))).xy;
+        edges |= edge_nbr[k];
+    }
     if (last < 32)
         edges = uvec2(edges.x & (last == 31 ? 0xffffffffu : (2u << uint(last)) - 1u), 0u);
     else if (last < 63)
         edges.y &= (2u << uint(last - 32)) - 1u;
+    // In purely atmospheric fog, mask out edge slices strictly in front of fog.atmospheric.x so clear near air
+    // never drags the slice loop through zero-weight slices.
+    if (fog.planar.y <= 0.0 && fog.atmospheric.x > near)
+    {
+        float t_fog = log2(fog.atmospheric.x / near) / log2(far / near) * float(LT2_VOLUME_D);
+        int fog_first = max(int(floor(t_fog)) - 2, 0);
+        if (fog_first >= 64)
+            edges = uvec2(0u);
+        else if (fog_first >= 32)
+        {
+            edges.x = 0u;
+            edges.y &= ~((1u << uint(fog_first - 32)) - 1u);
+        }
+        else if (fog_first > 0)
+            edges.x &= ~((1u << uint(fog_first)) - 1u);
+    }
     if (edges.x == 0u && edges.y == 0u)
         return vec3(0.0);
     int first = edges.x != 0u ? findLSB(edges.x) : 32 + findLSB(edges.y);
+    int edge_last = edges.y != 0u ? 32 + findMSB(edges.y) : findMSB(edges.x);
+    int stop = min(edge_last + 1, last);
     // (the sun's light over the open air's along v, per unit of its visibility: lane V's, of the sun alone)
     vec3 open = max(own.sky.rgb, vec3(0.0));
     for (int i = 0; i < lt2_sun_count(); i++)
@@ -155,34 +216,50 @@ vec3 volume_sun(ivec2 pixel, float seen)
     // (a sun's light is the sky's: by channel over the open air's, as lane V's lt2_volume_light takes it)
     // (by the share of the fog lit, as the grid's light is: lt/lt2_volume_grid.comp)
     vec3 relative = min(own.mode.x, 1.0) * 0.25 * power * max(1.0 + 3.0 * own.mode.z * dot(d, unit), 0.0) / open;
-    float share = fog_eye_share(fog, eye, own.mode.y);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w);
-    // (where in its last halving an edge is put: interleaved gradient noise, Jimenez 2014, the same every frame)
-    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    float offset = volume_hash(texel);
+    float stamp = float(own.sun.x);
     vec3 difference_before = vec3(0.0), sum = vec3(0.0), at_base = vec3(0.0), at_last = vec3(0.0);
-    // (the fog's shares of its coverage before the steps' ends, slice middle to slice middle: the step into slice s
-    // takes its light by after less before, the step out of it by next less after)
-    vec2 before = first > 0 ? volume_sun_shares(fog, eye, ray, first - 1, share, near, far) : vec2(0.0);
-    vec2 after = volume_sun_shares(fog, eye, ray, first, share, near, far);
+    // (the fog's coverage before the steps' ends, slice middle to slice middle: exact non-negative weights
+    // da, dp matching lt2_volume_grid.comp so horizontal planar-fog crossings never produce pink overshoot)
+    vec2 before = first > 0 ? volume_sun_coverage(fog, eye, ray, first - 1, near, far) : vec2(0.0);
+    vec2 after = volume_sun_coverage(fog, eye, ray, first, near, far);
     // (the visibility at the slice's start, kept from the slice before's end where it was traced)
     vec3 start = vec3(0.0);
     int start_at = -1;
     // (the subgroup's texels go through the same slices together, so that their marked slices' rays are traced at
-    // once: their marks are their columns', alike across a group, but their first and last slices are not)
-    int lowest = subgroupMin(first), highest = subgroupMax(last);
+    // once: their marks are their columns', alike across a group, but their first and stop slices are not)
+    int lowest = subgroupMin(first), highest = subgroupMax(stop);
     for (int s = lowest; s <= highest; s++)
     {
-        if (s < first || s > last)
+        if (s < first || s > stop)
             continue;
-        vec2 next = s < last ? volume_sun_shares(fog, eye, ray, s + 1, share, near, far) : after;
-        vec2 change = after - before;
+        vec2 next = s < stop ? volume_sun_coverage(fog, eye, ray, s + 1, near, far) : after;
+        vec2 change = vec2(max(after.x - before.x, 0.0) * (1.0 - before.y),
+            max(after.y - before.y, 0.0) * (1.0 - after.x));
+        vec2 next_change = vec2(max(next.x - after.x, 0.0) * (1.0 - after.y),
+            max(next.y - after.y, 0.0) * (1.0 - next.x));
         // (a slice's light is taken by the step into it and the one out of it (the last's by the step into it alone):
         // where the fog adds nothing over both, none of the slice's light is seen, where the fog is not yet begun or
         // is already whole in front of it, and it is not traced)
-        bool weighed = any(notEqual(change, vec2(0.0))) || any(notEqual(next - after, vec2(0.0)));
+        bool weighed = any(greaterThan(change, vec2(0.0))) || any(greaterThan(next_change, vec2(0.0)));
         vec3 difference = vec3(0.0);
-        if (weighed && (edges[s >> 5] & (1u << uint(s & 31))) != 0u)
+        uint bit = 1u << uint(s & 31);
+        if (weighed && (edges[s >> 5] & bit) != 0u)
         {
+            // Continuous C0 feather across the outer ring of the 3x3 VOLUME_EDGES footprint so temporal lag
+            // residual never creates 24px block steps at the boundary during camera pans.
+            float edge_w = 0.0;
+            if ((edge_nbr[4][s >> 5] & bit) != 0u)
+                edge_w = 1.0;
+            else
+            {
+                float wx[3] = float[3](1.0 - f.x, 1.0, f.x);
+                float wy[3] = float[3](1.0 - f.y, 1.0, f.y);
+                for (int k = 0; k < 9; k++)
+                    if ((edge_nbr[k][s >> 5] & bit) != 0u)
+                        edge_w = max(edge_w, wx[k % 3] * wy[k / 3]);
+            }
             float t = float(s), o = fract(offset + 0.618034 * t);
             if (start_at != s)
                 start = volume_sun_at(eye, ray, unit, seen, t, near, far, d, reach);
@@ -193,7 +270,13 @@ vec3 volume_sun(ivec2 pixel, float seen)
                 volume_sun_span(eye, ray, unit, seen, t + 0.5, t + 1.0, middle, end, o, near, far, d, reach);
             start = end;
             start_at = s + 1;
-            difference = relative * (pixel_light - volume_sun_cells(base.xy, f.xy, s));
+            if (edge_w > 0.0)
+            {
+                vec3 cell_light = volume_sun_cells(base.xy, f.xy, s, stamp);
+                difference = relative * (pixel_light - cell_light) * edge_w;
+                if (any(isnan(difference)) || any(isinf(difference)))
+                    difference = vec3(0.0);
+            }
         }
         before = after;
         after = next;
@@ -205,6 +288,10 @@ vec3 volume_sun(ivec2 pixel, float seen)
         if (s == last)
             at_last = sum;
     }
+    if (base.z > stop)
+        at_base = sum;
+    if (last > stop)
+        at_last = sum;
     return mix(at_base, at_last, f.z);
 }
 
@@ -232,14 +319,149 @@ vec3 volume_sun(ivec2 pixel, float seen)
 // sigma: 2.5e-3 a world unit)
 #define LT2_BEAM_AIR 0.0025
 #endif
-#define BEAM_STEPS 12
+#define BEAM_STEPS 6
+#define BEAM_FLASHLIGHT_STEPS 4
 // (a light listed with no range reaches as far as the lights' lists take it: xgpu_vulkan_lt2_lights_grid.h's
 // LT2_RANGE_MOST)
-#define BEAM_RANGE_MOST 48.0
+#define BEAM_RANGE_MOST 64.0
 // the step either side of a point over which the fog's extinction there is taken (world units)
 #define BEAM_FOG_STEP 0.25
+#define BEAM_SKY_FAR  256.0
+// Exact FP16 sentinel alpha values for sky texels (surface seen is clamped to <= 16000.0):
+// +32768.0 stores PURE volumetric beams (never sun_diff) so drawn skyboxes never get froxel halos;
+// -32768.0 stores signed sun_diff (for fog_undrawn clears only).
+#define VOLUME_SKY_BEAM_ALPHA   32768.0
+#define VOLUME_SKY_CLEAR_ALPHA -32768.0
+#define VOLUME_SURF_MAX_DIST    16000.0
 
-// the fog's transmittance from the eye to its ray's point at t
+shared uint s_beam_mask[2];
+shared uint s_tile_max_seen_u;
+shared vec3 s_tile_dir;
+shared float s_inv_tile_cos;
+shared float s_tile_tan;
+
+// Read one 64-byte unified volumetric spotlight beam from LT2_BUFFER_FRAME (slot 0).
+void beam_load(uint idx, out vec4 p_range, out vec4 c_outer, out vec4 a_inner, out vec4 r_dens_near_meta)
+{
+    uint at = idx * 16u;
+    p_range = uintBitsToFloat(uvec4(
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 0u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 1u],
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 2u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 3u]));
+    c_outer = uintBitsToFloat(uvec4(
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 4u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 5u],
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 6u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 7u]));
+    a_inner = uintBitsToFloat(uvec4(
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 8u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 9u],
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 10u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 11u]));
+    r_dens_near_meta = uintBitsToFloat(uvec4(
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 12u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 13u],
+        lt2_buffers[LT2_BUFFER_FRAME].words[at + 14u], lt2_buffers[LT2_BUFFER_FRAME].words[at + 15u]));
+}
+
+// Exact analytic ray-cone intersection clipped to [0, seen], forward half-space >= t_near,
+// and bounding sphere of radius `reach`. Rays outside the cone exit with 0 shadow rays.
+bool beam_ray_cone_intersect(vec3 eye, vec3 unit, vec3 apex, vec3 axis, float outer_cos,
+    float reach, float t_near, float seen, out float t0, out float t1)
+{
+    vec3 co = eye - apex;
+    float b_sph = dot(co, unit);
+    float c_sph = dot(co, co) - reach * reach;
+    float disc_sph = b_sph * b_sph - c_sph;
+    if (!(disc_sph > 0.0))
+        return false;
+    float root_sph = sqrt(disc_sph);
+    t0 = max(-b_sph - root_sph, 0.0);
+    t1 = min(-b_sph + root_sph, seen);
+    if (!(t1 > t0))
+        return false;
+
+    // Clip to forward half-space: dot(eye + t*unit - apex, axis) >= t_near.
+    float s0 = dot(co, axis) - t_near;
+    float sd = dot(unit, axis);
+    if (abs(sd) < 1.0e-6)
+    {
+        if (!(s0 > 0.0))
+            return false;
+    }
+    else if (sd > 0.0)
+        t0 = max(t0, -s0 / sd);
+    else
+        t1 = min(t1, -s0 / sd);
+    if (!(t1 > t0))
+        return false;
+
+    // Exact cone clip when outer_cos > 0.08: (dot(x - apex, axis))^2 >= outer_cos^2 * |x - apex|^2
+    // (slightly padded by 1.5% on outer_cos so soft cone edges never hard-clip).
+    float oc = max(outer_cos - 0.015, 0.0);
+    if (oc > 0.08)
+    {
+        float c2 = oc * oc;
+        float dv = dot(unit, axis);
+        float cov = dot(co, axis);
+        float A = dv * dv - c2;
+        float B = dv * cov - c2 * dot(co, unit);
+        float C = cov * cov - c2 * dot(co, co);
+        float disc = B * B - A * C;
+        if (abs(A) < 1.0e-6)
+        {
+            if (abs(B) < 1.0e-6)
+            {
+                if (C < 0.0)
+                    return false;
+            }
+            else
+            {
+                float tr = -C / (2.0 * B);
+                if (B > 0.0)
+                    t0 = max(t0, tr);
+                else
+                    t1 = min(t1, tr);
+            }
+        }
+        else if (disc < 0.0)
+        {
+            // Entire ray is either inside (A > 0) or outside (A < 0) the double cone.
+            if (A < 0.0)
+                return false;
+        }
+        else
+        {
+            float sq = sqrt(max(disc, 0.0));
+            float r0 = (-B - sq) / A;
+            float r1 = (-B + sq) / A;
+            if (r0 > r1) { float tmp = r0; r0 = r1; r1 = tmp; }
+            if (A < 0.0)
+            {
+                // Finite interval [r0, r1] inside cone.
+                t0 = max(t0, r0);
+                t1 = min(t1, r1);
+            }
+            else
+            {
+                // Outside [r0, r1] is inside the double cone; pick the sub-interval in the forward half-space.
+                float mid = 0.5 * (t0 + t1);
+                bool left_ok = r0 > t0 && (dot(co + unit * min(r0, t1), axis) >= t_near);
+                bool right_ok = r1 < t1 && (dot(co + unit * max(r1, t0), axis) >= t_near);
+                if (left_ok && !right_ok)
+                    t1 = min(t1, r0);
+                else if (right_ok && !left_ok)
+                    t0 = max(t0, r1);
+                else if (left_ok && right_ok)
+                {
+                    if (mid < 0.5 * (r0 + r1))
+                        t1 = min(t1, r0);
+                    else
+                        t0 = max(t0, r1);
+                }
+                else
+                    return false;
+            }
+        }
+    }
+    return t1 > t0;
+}
+
+// the fog's transmittance from the eye to its ray's point at t (full: atmospheric + planar)
 float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
 {
     vec3 x = eye + unit * max(t, 0.0);
@@ -248,103 +470,381 @@ float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
     return fog_transmittance(fog, eye, x, max(z, 0.0));
 }
 
-vec3 volume_beams(ivec2 pixel, float seen)
+// atmospheric-only transmittance (excludes underwater/pit planar fog sheets when both eye & lamp are in open air)
+float beam_atm_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
 {
-    uint count = pass.lane[LT2_LANE_LIGHTS].y;
-    if (count == 0u)
+    vec3 x = eye + unit * max(t, 0.0);
+    float z;
+    camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, x - eye, 1.0, z);
+    return 1.0 - fog_coverage(fog, eye, x, max(z, 0.0)).x;
+}
+
+// Local fog scattering density sigma_fog along unit at t, capped to avoid IGN aliasing across sharp planar sheets.
+// Planar fog only contributes scattering when the eye or lamp is inside the planar fog medium (e.g. c10 swamp mist);
+// when both are in open air above a water/chasm fog plane (e.g. b30 beach headlights over ocean), planar fog is
+// underwater murk, not air aerosol, and must not explode dry-air headlight beams into bright dotted sheets.
+float beam_fog_sigma(Fog fog, vec3 eye, vec3 unit, float t, float t_lo, float t_hi, bool use_planar)
+{
+    float dt = min(BEAM_FOG_STEP, 0.5 * max(t_hi - t_lo, 0.02));
+    float a = max(t - dt, t_lo);
+    float b = min(t + dt, t_hi);
+    if (!(b > a + 1.0e-4))
+    {
+        a = t_lo;
+        b = max(t_hi, t_lo + 1.0e-3);
+    }
+    float t_before = use_planar ? beam_fog_transmittance(fog, eye, unit, a) : beam_atm_transmittance(fog, eye, unit, a);
+    float t_after = use_planar ? beam_fog_transmittance(fog, eye, unit, b) : beam_atm_transmittance(fog, eye, unit, b);
+    float sigma_fog = max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / max(b - a, 1.0e-3);
+    return min(sigma_fog, 0.08);
+}
+
+// Workgroup 8x8 tile culling: lock-free 64-bit bitmask against the tile's conservative ray cone
+// and per-tile maximum visible depth (eliminates warp-race beam eviction and skips occluded beams).
+void volume_cull_tile(ivec4 vol_corners, ivec2 group_origin, uint beam_count, float seen_for_tile)
+{
+    uint tid = gl_LocalInvocationIndex;
+    if (tid == 0u)
+    {
+        s_beam_mask[0] = 0u;
+        s_beam_mask[1] = 0u;
+        s_tile_max_seen_u = 0u;
+        if (beam_count > 0u)
+        {
+            vec2 inv_vp = 2.0 / max(vec2(vol_corners.zw - vol_corners.xy), vec2(1.0));
+            vec2 base_sc = (vec2(group_origin) - vec2(vol_corners.xy)) * inv_vp - 1.0;
+            vec2 step_sc = 8.0 * inv_vp;
+            vec2 mid_sc = base_sc + 0.5 * step_sc;
+            vec3 tile_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, mid_sc, 1.0));
+            vec3 c00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, base_sc, 1.0));
+            vec3 c10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+                base_sc + vec2(step_sc.x, 0.0), 1.0));
+            vec3 c01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+                base_sc + vec2(0.0, step_sc.y), 1.0));
+            vec3 c11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+                base_sc + step_sc, 1.0));
+            float tile_cos = min(min(dot(tile_dir, c00), dot(tile_dir, c10)),
+                min(dot(tile_dir, c01), dot(tile_dir, c11)));
+            float inv_tile_cos = 1.0 / max(tile_cos, 0.1);
+            s_tile_dir = tile_dir;
+            s_inv_tile_cos = inv_tile_cos;
+            s_tile_tan = sqrt(max(1.0 - tile_cos * tile_cos, 0.0)) * inv_tile_cos + 0.02;
+        }
+    }
+    barrier();
+    if (beam_count == 0u)
+        return;
+
+    if (seen_for_tile > 0.0)
+        atomicMax(s_tile_max_seen_u, floatBitsToUint(max(seen_for_tile, 0.0)));
+    barrier();
+
+    float tile_max_seen = uintBitsToFloat(s_tile_max_seen_u);
+    if (tid < beam_count && tile_max_seen > 0.0)
+    {
+        vec4 p_range, c_outer, a_inner, r_meta;
+        beam_load(tid, p_range, c_outer, a_inner, r_meta);
+        vec3 eye = pass.camera[0].xyz;
+        vec3 tile_dir = s_tile_dir;
+        float inv_tile_cos = s_inv_tile_cos;
+        float tile_tan = s_tile_tan;
+
+        // Conservative bounding sphere: emitter-centered for point glows, cone-midpoint-centered for spots.
+        bool is_point = (floatBitsToUint(r_meta.w) & 0x40000u) != 0u;
+        float half_r = p_range.w * 0.5;
+        vec3 center = is_point ? p_range.xyz : (p_range.xyz + a_inner.xyz * half_r);
+        float bound_r;
+        if (is_point)
+            bound_r = min(p_range.w, BEAM_RANGE_MOST) + 0.5;
+        else
+        {
+            float oc = max(c_outer.w - 0.015, 0.0);
+            bound_r = p_range.w * sqrt(max(1.25 - oc, 0.25)) + 0.5;
+        }
+        vec3 to_c = center - eye;
+        float along = dot(to_c, tile_dir);
+        float d2 = dot(to_c, to_c);
+        float perp2 = max(d2 - along * along, 0.0);
+        float max_r = bound_r * inv_tile_cos + max(along, 0.0) * tile_tan;
+        if (along + bound_r > 0.0 && along - bound_r <= tile_max_seen && perp2 <= max_r * max_r)
+            atomicOr(s_beam_mask[tid >> 5u], 1u << (tid & 31u));
+    }
+    barrier();
+}
+
+vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
+{
+    if ((s_beam_mask[0] | s_beam_mask[1]) == 0u || !(seen > 0.0))
         return vec3(0.0);
     vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
     vec3 eye = pass.camera[0].xyz;
     vec3 unit = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
-    float offset = fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+    float offset = volume_hash(texel);
     Fog fog = lt2_volume_fog();
     bool fogged = fog_present(fog);
     vec3 sum = vec3(0.0);
-    uint first = LT2_LIGHT_ROW_CHANGING;
-    for (uint row = first; row < first + count; row++)
+
+    for (uint w = 0u; w < 2u; ++w)
     {
-        Lt2Light l = lt2_light_record(row);
-        if (int(l.axis.w + 0.5) != LT2_LIGHT_SPOT || l.extent.y == 0.0 || !(lt2_luminance(l.colour.rgb) > 0.0))
-            continue;
-        Lt2LightMore m = lt2_light_more(row);
-        if ((m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u)
-            continue;
-        vec3 lamp = l.position.xyz, axis = l.axis.xyz;
-        float reach = l.position.w > 0.0 ? min(l.position.w, BEAM_RANGE_MOST) : BEAM_RANGE_MOST;
-        // (the ray's part inside the reach's sphere, before the surface)
-        vec3 from_lamp = eye - lamp;
-        float b = dot(from_lamp, unit), c = dot(from_lamp, from_lamp) - reach * reach, disc = b * b - c;
-        if (!(disc > 0.0))
-            continue;
-        float root = sqrt(disc), t0 = max(-b - root, 0.0), t1 = min(-b + root, seen);
-        // (and in front of the lamp, where its spot shines: dot(x - lamp, axis) > 0)
-        float s0 = dot(from_lamp, axis), sd = dot(unit, axis);
-        if (abs(sd) < 1.0e-6)
+        uint mask = s_beam_mask[w];
+        while (mask != 0u)
         {
-            if (!(s0 > 0.0))
+            uint b = uint(findLSB(mask));
+            mask &= mask - 1u;
+            uint bi = (w << 5u) | b;
+            vec4 p_range, c_outer, a_inner, r_meta;
+            beam_load(bi, p_range, c_outer, a_inner, r_meta);
+        vec3 lamp = p_range.xyz, axis = a_inner.xyz;
+        float reach = min(p_range.w, BEAM_RANGE_MOST);
+        float outer_cos = c_outer.w, inner_cos = a_inner.w;
+        float radius = r_meta.x, dens_scale = r_meta.y, t_near = r_meta.z;
+        uint meta = floatBitsToUint(r_meta.w);
+        bool has_gel = (meta & 0x10000u) != 0u;
+        bool is_flashlight = (meta & 0x20000u) != 0u;
+        bool is_point = (meta & 0x40000u) != 0u;
+        bool is_proj = (meta & 0x80000u) != 0u;
+        uint row = meta & 0xFFFFu;
+
+        // Analytical closed-form equiangular point-light air glow (plasma bolts, explosions,
+        // grenades, Needler bursts, muzzle flashes): 0 marching bands + 1 midpoint visibility ray.
+        if (is_point)
+        {
+            vec3 from_lamp = eye - lamp;
+            float b_sph = dot(from_lamp, unit);
+            float c_sph = dot(from_lamp, from_lamp) - reach * reach;
+            float disc_sph = b_sph * b_sph - c_sph;
+            if (!(disc_sph > 0.0))
                 continue;
-        }
-        else if (sd > 0.0)
-            t0 = max(t0, -s0 / sd);
-        else
-            t1 = min(t1, -s0 / sd);
-        if (!(t1 > t0))
+            float root_sph = sqrt(disc_sph);
+            float pt0 = max(-b_sph - root_sph, t_near);
+            float pt1 = min(-b_sph + root_sph, seen);
+            if (!(pt1 > pt0))
+                continue;
+            float tc = -b_sph;
+            float h2 = max(dot(from_lamp, from_lamp) - tc * tc, 0.0);
+            float r_core = clamp(radius * 1.25, 0.24, 0.75);
+            float h_eff = sqrt(h2 + r_core * r_core);
+            float integral = (atan((pt1 - tc) / h_eff) - atan((pt0 - tc) / h_eff)) / h_eff;
+            if (!(integral > 1.0e-5))
+                continue;
+            float t_mid = clamp(tc, pt0, pt1);
+            // Pull slightly in front of a close surface so midpoint shadow ray never self-hits the wall.
+            float t_vis = min(t_mid, max(seen - (0.04 + 0.002 * seen), 0.0));
+            vec3 x_mid = eye + unit * t_vis;
+            vec3 to_lamp = lamp - x_mid;
+            float d_mid = length(to_lamp);
+            float win = lt2_range_window(d_mid, reach);
+            // Smooth radial sphere-boundary rolloff eliminates any hard circular orb edge in dark fog.
+            float sphere_edge = clamp(1.0 - h2 / max(reach * reach, 1.0e-4), 0.0, 1.0);
+            win *= sphere_edge * sphere_edge;
+            if (!(win > 1.0e-4))
+                continue;
+            if (is_flashlight)
+                win *= smoothstep(0.55, 1.8, t_mid);
+            else
+            {
+                // Taper distant combat point-light air glows across open outdoor valleys so 24
+                // simultaneous firefights (e.g. 53-player Blood Gulch) do not flash distant fogged cliffs.
+                win *= 1.0 - smoothstep(28.0, 78.0, t_mid);
+                if (!(win > 1.0e-4))
+                    continue;
+            }
+            float sigma = LT2_BEAM_AIR * 2.4 * dens_scale;
+            float transmittance = 1.0;
+            if (fogged)
+            {
+                bool use_planar = (fog.planar.y > 0.0) &&
+                    ((fog.plane.w - dot(fog.plane.xyz, eye)) > 0.0 || (fog.plane.w - dot(fog.plane.xyz, lamp)) > 0.0);
+                transmittance = use_planar ? beam_fog_transmittance(fog, eye, unit, t_mid) :
+                    beam_atm_transmittance(fog, eye, unit, t_mid);
+                sigma += beam_fog_sigma(fog, eye, unit, t_mid, pt0, pt1, use_planar) * (0.55 * dens_scale);
+            }
+            vec3 through = vec3(1.0);
+            float shadow_d = max(d_mid - max(radius * 1.25, 0.12), 0.0);
+            if (shadow_d > 0.04 && row < 65535u)
+            {
+                Lt2LightMore m = lt2_light_more(row);
+                // Keep projectiles/close emitters self-skipped, but allow large vehicle/scenery hulls
+                // to shadow their own point lights at distance so lights cannot bleed through solid hulls.
+                uvec3 skip = (is_proj || d_mid <= max(radius * 2.0, 0.6)) ?
+                    uvec3(m.owner, m.carrier, LT2_SKIP_NONE) : uvec3(LT2_SKIP_NONE);
+                through = lt2_through(x_mid, to_lamp / max(d_mid, 1.0e-5), shadow_d, LT2_MASK_SHADOW, skip, m.emitter);
+            }
+            // Soft highlight knee keeps huge explosions colorful without clipping to flat white.
+            vec3 glow_col = c_outer.rgb / (1.0 + 0.04 * lt2_luminance(c_outer.rgb));
+            sum += glow_col * through * (0.25 * sigma * transmittance * win * integral);
             continue;
-        // (equiangular: the angle at the lamp from the ray's nearest point)
-        float tc = -b, h = max(length(from_lamp + unit * tc), 1.0e-3);
+        }
+
+        float t0, t1;
+        if (!beam_ray_cone_intersect(eye, unit, lamp, axis, outer_cos, reach, t_near, seen, t0, t1))
+            continue;
+
+        // Equiangular sampling inside the exact ray-cone segment [t0, t1].
+        vec3 from_lamp = eye - lamp;
+        float tc = -dot(from_lamp, unit);
+        float h = max(length(from_lamp + unit * tc), 0.15);
         float a0 = atan((t0 - tc) / h), a1 = atan((t1 - tc) / h);
         if (!(a1 > a0))
             continue;
-        vec3 light_sum = vec3(0.0);
-        for (int k = 0; k < BEAM_STEPS; k++)
+
+        Lt2Light l;
+        Lt2LightMore m;
+        uvec3 skip = uvec3(LT2_SKIP_NONE);
+        uint emitter = 0u;
+        if (has_gel && row < 65535u)
         {
-            float angle = mix(a0, a1, (float(k) + fract(offset + 0.618034 * float(k))) / float(BEAM_STEPS));
+            l = lt2_light_record(row);
+            m = lt2_light_more(row);
+            skip = uvec3(m.owner, m.carrier, LT2_SKIP_NONE);
+            emitter = m.emitter;
+        }
+
+        vec3 light_sum = vec3(0.0);
+        int steps = is_flashlight ? BEAM_FLASHLIGHT_STEPS : (has_gel ? 8 : BEAM_STEPS);
+        bool use_planar = fogged && (fog.planar.y > 0.0) &&
+            ((fog.plane.w - dot(fog.plane.xyz, eye)) > 0.0 || (fog.plane.w - dot(fog.plane.xyz, lamp)) > 0.0);
+        for (int k = 0; k < steps; k++)
+        {
+            float angle = mix(a0, a1, (float(k) + fract(offset + 0.618034 * float(k))) / float(steps));
             float along = tan(angle), t = tc + h * along;
             vec3 x = eye + unit * t, to = lamp - x;
             float d = length(to);
-            if (!(d > 1.0e-4))
+            if (!(d > max(radius * 0.5, 0.05)))
                 continue;
             vec3 dir = to / d;
-            vec3 e = lt2_light_unshadowed(l, m, lamp, x, dir, dir);
-            if (!(lt2_luminance(e) > 0.0))
+            vec3 e;
+            if (has_gel && row < 65535u)
+                e = lt2_light_unshadowed(l, m, lamp, x, dir, dir);
+            else
+            {
+                float cos_a = dot(axis, -dir);
+                if (cos_a <= outer_cos)
+                    continue;
+                float cone = lt2_cone_ramp(cos_a, inner_cos, outer_cos);
+                // Smooth quadratic cone roll-off for silky natural volumetric spotlight edges.
+                cone *= cone;
+                float win = lt2_range_window(d, reach);
+                e = c_outer.rgb * (cone * cos_a * win / max(d * d, radius * radius + 0.35));
+            }
+            if (!(lt2_luminance(e) > 1.0e-5))
                 continue;
-            // (the air's scattering at x and the fog's transmittance to it)
-            float sigma = LT2_BEAM_AIR, transmittance = 1.0;
+            // Soft near-lens ramp prevents discrete marching bands right at vehicle headlights,
+            // and keeps the player's own flashlight beam unobtrusive near the camera/weapon.
+            if (is_flashlight)
+                e *= smoothstep(0.65, 2.8, d) * 0.42;
+            else if (has_gel)
+                e *= smoothstep(0.06, 0.42, d);
+
+            float sigma = LT2_BEAM_AIR * dens_scale, transmittance = 1.0;
             if (fogged)
             {
-                float before = max(t - BEAM_FOG_STEP, 0.0), after = t + BEAM_FOG_STEP;
-                float t_before = beam_fog_transmittance(fog, eye, unit, before);
-                float t_after = beam_fog_transmittance(fog, eye, unit, after);
-                transmittance = beam_fog_transmittance(fog, eye, unit, t);
-                sigma += max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / (after - before);
+                float ang_lo = mix(a0, a1, float(k) / float(steps));
+                float ang_hi = mix(a0, a1, float(k + 1) / float(steps));
+                float t_lo = clamp(tc + h * tan(ang_lo), t0, t1);
+                float t_hi = clamp(tc + h * tan(ang_hi), t0, t1);
+                transmittance = use_planar ? beam_fog_transmittance(fog, eye, unit, t) :
+                    beam_atm_transmittance(fog, eye, unit, t);
+                float sigma_fog = beam_fog_sigma(fog, eye, unit, t, t_lo, t_hi, use_planar);
+                sigma += sigma_fog * (is_flashlight ? 0.65 : (has_gel ? 1.0 : 0.45 * dens_scale));
             }
-            float phase = max(1.0 + 3.0 * own.mode.z * dot(dir, unit), 0.0);
-            vec3 through = lt2_through(x, dir, d - max(l.extent.x, 0.0), LT2_MASK_SHADOW,
-                uvec3(m.owner, m.carrier, LT2_SKIP_NONE), m.emitter);
-            // (over the density h / ((a1 - a0) (h^2 + (t - tc)^2)): times (a1 - a0) (1 + along^2) h)
+            // Forward-biased aerosol scattering with gentle isotropic floor so side-viewed beams read cleanly.
+            float g = is_flashlight ? 0.25 : (has_gel ? own.mode.z : 0.45);
+            float cos_v = dot(dir, unit);
+            float phase = is_flashlight ? max(0.55 + 0.85 * g * max(-cos_v, 0.0), 0.35) :
+                has_gel ? max(1.0 + 3.0 * g * cos_v, 0.0) :
+                (0.65 + 0.55 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cos_v, 0.12), 1.5));
+            float shadow_d = max(d - max(radius, 0.08), 0.0);
+            // A first-person flashlight sits beside the camera eye; when the shadow ray back
+            // to the lamp is collinear with the already-unoccluded primary ray, visibility is 1.
+            bool skip_collinear = is_flashlight && (-cos_v > 0.9985);
+            vec3 through = (!skip_collinear && shadow_d > 0.02) ?
+                lt2_through(x, dir, shadow_d, LT2_MASK_SHADOW, skip, emitter) : vec3(1.0);
             light_sum += e * through * (sigma * transmittance * phase * h * (1.0 + along * along));
         }
-        sum += 0.25 * light_sum * ((a1 - a0) / float(BEAM_STEPS));
+            sum += 0.25 * light_sum * ((a1 - a0) / float(steps));
+        }
     }
     return sum;
 }
 
 void main()
 {
-    ivec2 texel;
-    if (!lt2_pixel(texel))
+    int vol_scale = max(own.sun.w, 1);
+    ivec4 vol_rect = ivec4(
+        pass.rectangle.xy / vol_scale,
+        (pass.rectangle.zw + vol_scale - 1) / vol_scale);
+    ivec4 vol_corners = ivec4(
+        pass.corners.xy / vol_scale,
+        (pass.corners.zw + vol_scale - 1) / vol_scale);
+    ivec2 group_origin = ivec2(gl_WorkGroupID.xy * 8u) + vol_rect.xy;
+    uint beam_count = min(floatBitsToUint(own.mode.w), 64u);
+
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy) + vol_rect.xy;
+    bool in_bounds = all(lessThan(texel, vol_rect.zw));
+    ivec2 pixel = own.corners.xy;
+    bool surface_present = false;
+    bool first_person = false;
+    float seen = 0.0;
+    float seen_for_tile = 0.0;
+    if (in_bounds)
+    {
+        vec2 screen = (vec2(texel) + 0.5 - vec2(vol_corners.xy)) * 2.0 /
+            max(vec2(vol_corners.zw - vol_corners.xy), vec2(1.0)) - 1.0;
+        pixel = clamp(ivec2(floor(vec2(own.corners.xy) + (screen + 1.0) * 0.5 * vec2(own.corners.zw -
+            own.corners.xy))), own.corners.xy, own.corners.zw - 1);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+        surface_present = (words.y & LT2_INPUT_PRESENT) != 0u;
+        first_person = surface_present && lt2_first_person(words.w);
+        if (!surface_present)
+            seen_for_tile = BEAM_SKY_FAR;
+        else if (!first_person)
+        {
+            seen = uintBitsToFloat(words.z);
+            seen_for_tile = seen > 0.0 ? seen : 0.0;
+        }
+    }
+
+    // Runs before any out-of-bounds or first-person early return so all 64 threads participate in barrier().
+    volume_cull_tile(vol_corners, group_origin, beam_count, seen_for_tile);
+
+    if (!in_bounds)
         return;
-    // (the output pixel under the texel's middle, lt/lt2_scale_down.comp's, and its own distance along its own ray: not
-    // the lighting inputs', which scale_down measures again along the texel's ray to that pixel's plane, a point far
-    // off the surface where the ray grazes it at a silhouette, and its air a long reach of fog the pixel's stops short
-    // of: bright ticks along b40's rock edges)
-    vec2 screen = (vec2(texel) + 0.5 - vec2(pass.corners.xy)) * 2.0 / vec2(pass.corners.zw - pass.corners.xy) - 1.0;
-    ivec2 pixel = clamp(ivec2(floor(vec2(own.corners.xy) + (screen + 1.0) * 0.5 * vec2(own.corners.zw -
-        own.corners.xy))), own.corners.xy, own.corners.zw - 1);
-    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-    bool present = (words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w);
-    float seen = present ? uintBitsToFloat(words.z) : 0.0;
-    imageStore(lt2_float_out[VOLUME_SUN], texel,
-        vec4(present ? volume_sun(pixel, seen) + volume_beams(pixel, seen) : vec3(0.0), seen));
+    if (first_person)
+    {
+        imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(0.0));
+        return;
+    }
+    // Evaluate volume_sun() for BOTH surface and sky/undrawn pixels in one warp-coherent pass so
+    // subgroupMin/subgroupMax stay converged across cliff/sky silhouettes and open canyon sky behind
+    // cliffs cancels 24px froxel stairsteps cleanly.
+    float sun_seen = seen;
+    if (!surface_present)
+    {
+        float near = max(pass.camera[0].w, 1.0e-4);
+        float far = max(pass.camera[1].w, 2.0 * near);
+        vec2 low = vec2(own.corners.xy), size = max(vec2(own.corners.zw) - low, vec2(1.0));
+        vec2 scr_sky = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+        float sky_ray_len = length(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, scr_sky, 1.0));
+        sun_seen = far * sky_ray_len;
+    }
+    vec3 sun_diff = volume_sun(pixel, texel, sun_seen);
+    vec3 beams = beam_count > 0u ? volume_beams(pixel, texel, surface_present ? seen : BEAM_SKY_FAR) : vec3(0.0);
+    if (surface_present)
+    {
+        imageStore(lt2_float_out[VOLUME_SUN], texel,
+            vec4(sun_diff + beams, clamp(seen, 1.0e-4, VOLUME_SURF_MAX_DIST)));
+    }
+    else
+    {
+        // Store PURE volumetric beams with +VOLUME_SKY_BEAM_ALPHA (never mixing sun_diff into drawn
+        // skyboxes, which do not read LT2_VOLUME_GRID), and signed sun_diff with VOLUME_SKY_CLEAR_ALPHA
+        // so compose.frag:fog_undrawn clears still cancel coarse 24px froxel stairsteps cleanly.
+        bool has_beams = any(greaterThan(beams, vec3(1.0e-5)));
+        if (has_beams)
+            imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(beams, VOLUME_SKY_BEAM_ALPHA));
+        else
+            imageStore(lt2_float_out[VOLUME_SUN], texel, vec4(sun_diff, VOLUME_SKY_CLEAR_ALPHA));
+    }
 }

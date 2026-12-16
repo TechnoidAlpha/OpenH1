@@ -130,6 +130,7 @@ the frame takes its view.
 #include "units/units.h"
 #include "units/unit_definitions.h"
 #include "units/bipeds.h"
+#include "items/weapons.h"
 #include "devices/devices.h"
 #include "devices/device_machines.h"
 #include "devices/device_definitions.h"
@@ -141,6 +142,13 @@ the frame takes its view.
 #include "vehicle_riding.h" /* port: port/linux/game/vehicle_riding.c */
 #include "projectile_muzzle.h" /* port/linux/game/projectile_muzzle.c */
 #include "ragdolls.h" /* (a dead body's ragdoll's pose: ragdolls.c) */
+#include "render_interpolation.h"
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+#include "render_workers.h"
+#endif
+
+static void render_interpolation_hud_meters_tick(void);
+static void render_interpolation_hud_meters_reset(void);
 
 /* port/linux/src/port_config.c */
 int config_boolean(const char *name);
@@ -322,6 +330,8 @@ struct interpolated_object
 	(render_interpolation_object_node_matrices) */
 	real *node_moves;
 	long node_moves_tick[2];
+	boolean node_snap;
+	boolean node_unchanged;
 };
 
 /* an object of the micro lane, by itself (not carried): where it was after
@@ -627,6 +637,11 @@ static struct interpolated_shape interpolated_shapes[MAXIMUM_INTERPOLATED_SHAPES
 
 void render_interpolation_shape_forget(unsigned long owner, long index);
 
+#if defined(__clang__) || defined(__GNUC__)
+typedef float interp_v4f __attribute__((vector_size(16)));
+#define INTERP_SIMD 1
+#endif
+
 /* ---------- blending */
 
 static real lerp(real a, real b, real t)
@@ -643,7 +658,7 @@ static void point_lerp(real_point3d const *a, real_point3d const *b, real t, rea
 
 static real vector_length(real_vector3d const *v)
 {
-	return (real)sqrt(v->i * v->i + v->j * v->j + v->k * v->k);
+	return sqrtf(v->i * v->i + v->j * v->j + v->k * v->k);
 }
 
 static void vector_nlerp(real_vector3d const *a, real_vector3d const *b, real t, real_vector3d *result)
@@ -696,7 +711,7 @@ static void quaternion_from_basis(real_matrix4x3 const *matrix, struct interpola
 
 	if (trace > 0.0f)
 	{
-		s = 0.5f / (real)sqrt(trace + 1.0f);
+		s = 0.5f / sqrtf(trace + 1.0f);
 		q->w = 0.25f / s;
 		q->i = (m21 - m12) * s;
 		q->j = (m02 - m20) * s;
@@ -704,7 +719,7 @@ static void quaternion_from_basis(real_matrix4x3 const *matrix, struct interpola
 	}
 	else if (m00 > m11 && m00 > m22)
 	{
-		s = 2.0f * (real)sqrt(1.0f + m00 - m11 - m22);
+		s = 2.0f * sqrtf(1.0f + m00 - m11 - m22);
 		q->w = (m21 - m12) / s;
 		q->i = 0.25f * s;
 		q->j = (m01 + m10) / s;
@@ -712,7 +727,7 @@ static void quaternion_from_basis(real_matrix4x3 const *matrix, struct interpola
 	}
 	else if (m11 > m22)
 	{
-		s = 2.0f * (real)sqrt(1.0f + m11 - m00 - m22);
+		s = 2.0f * sqrtf(1.0f + m11 - m00 - m22);
 		q->w = (m02 - m20) / s;
 		q->i = (m01 + m10) / s;
 		q->j = 0.25f * s;
@@ -720,7 +735,7 @@ static void quaternion_from_basis(real_matrix4x3 const *matrix, struct interpola
 	}
 	else
 	{
-		s = 2.0f * (real)sqrt(1.0f + m22 - m00 - m11);
+		s = 2.0f * sqrtf(1.0f + m22 - m00 - m11);
 		q->w = (m10 - m01) / s;
 		q->i = (m02 + m20) / s;
 		q->j = (m12 + m21) / s;
@@ -730,6 +745,33 @@ static void quaternion_from_basis(real_matrix4x3 const *matrix, struct interpola
 
 static void basis_from_quaternion(struct interpolation_quaternion const *q, real_matrix4x3 *matrix)
 {
+#ifdef INTERP_SIMD
+	interp_v4f q2 = { 2.0f * q->i, 2.0f * q->j, 2.0f * q->k, 2.0f * q->w };
+	interp_v4f qi = { q->i, q->i, q->i, q->i };
+	interp_v4f qj = { q->j, q->j, q->j, q->j };
+	interp_v4f qk = { q->k, q->k, q->k, q->k };
+	interp_v4f pi = q2 * qi;
+	interp_v4f pj = q2 * qj;
+	interp_v4f pk = q2 * qk;
+	interp_v4f diag_a = { pj[1], pi[0], pi[0], 0.0f };
+	interp_v4f diag_b = { pk[2], pk[2], pj[1], 0.0f };
+	interp_v4f one = { 1.0f, 1.0f, 1.0f, 0.0f };
+	interp_v4f diag = one - (diag_a + diag_b);
+	interp_v4f off_a = { pi[1], pi[2], pj[2], 0.0f };
+	interp_v4f off_b = { pk[3], pj[3], pi[3], 0.0f };
+	interp_v4f off_add = off_a + off_b;
+	interp_v4f off_sub = off_a - off_b;
+
+	matrix->forward.i = diag[0];
+	matrix->forward.j = off_add[0];
+	matrix->forward.k = off_sub[1];
+	matrix->left.i = off_sub[0];
+	matrix->left.j = diag[1];
+	matrix->left.k = off_add[2];
+	matrix->up.i = off_add[1];
+	matrix->up.j = off_sub[2];
+	matrix->up.k = diag[2];
+#else
 	real ii = q->i * q->i, jj = q->j * q->j, kk = q->k * q->k;
 	real ij = q->i * q->j, ik = q->i * q->k, jk = q->j * q->k;
 	real wi = q->w * q->i, wj = q->w * q->j, wk = q->w * q->k;
@@ -743,6 +785,7 @@ static void basis_from_quaternion(struct interpolation_quaternion const *q, real
 	matrix->up.i = 2.0f * (ik + wj);
 	matrix->up.j = 2.0f * (jk - wi);
 	matrix->up.k = 1.0f - 2.0f * (ii + jj);
+#endif
 }
 
 static void rotation_from_matrix(real_matrix4x3 const *matrix, struct interpolation_rotation *rotation)
@@ -775,6 +818,35 @@ static void quaternion_nlerp(
 	real t,
 	struct interpolation_quaternion *result)
 {
+#ifdef INTERP_SIMD
+	interp_v4f qa = { a->i, a->j, a->k, a->w };
+	interp_v4f qb = { b->i, b->j, b->k, b->w };
+	interp_v4f vt = { t, t, t, t };
+	interp_v4f prod = qa * qb;
+	interp_v4f q, q2;
+	real dot = prod[0] + prod[1] + prod[2] + prod[3];
+	real length;
+
+	if (dot < 0.0f)
+		qb = -qb;
+	q = qa + (qb - qa) * vt;
+	q2 = q * q;
+	length = sqrtf(q2[0] + q2[1] + q2[2] + q2[3]);
+	if (length > 1e-6f)
+	{
+		interp_v4f vlen = { length, length, length, length };
+		interp_v4f rn = q / vlen;
+
+		result->i = rn[0];
+		result->j = rn[1];
+		result->k = rn[2];
+		result->w = rn[3];
+	}
+	else
+	{
+		*result = *b;
+	}
+#else
 	struct interpolation_quaternion qb = *b, q;
 	real length;
 
@@ -789,7 +861,7 @@ static void quaternion_nlerp(
 	q.j = lerp(a->j, qb.j, t);
 	q.k = lerp(a->k, qb.k, t);
 	q.w = lerp(a->w, qb.w, t);
-	length = (real)sqrt(q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w);
+	length = sqrtf(q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w);
 	if (length > 1e-6f)
 	{
 		result->i = q.i / length;
@@ -801,16 +873,31 @@ static void quaternion_nlerp(
 	{
 		*result = *b;
 	}
+#endif
 }
 
 /* the vector turned by a rotation's basis (basis_from_quaternion's) */
 static void vector_turned_by(real_matrix4x3 const *basis, real_vector3d const *vector, real_vector3d *result)
 {
+#ifdef INTERP_SIMD
+	interp_v4f fwd = { basis->forward.i, basis->forward.j, basis->forward.k, 0.0f };
+	interp_v4f left = { basis->left.i, basis->left.j, basis->left.k, 0.0f };
+	interp_v4f up = { basis->up.i, basis->up.j, basis->up.k, 0.0f };
+	interp_v4f vi = { vector->i, vector->i, vector->i, 0.0f };
+	interp_v4f vj = { vector->j, vector->j, vector->j, 0.0f };
+	interp_v4f vk = { vector->k, vector->k, vector->k, 0.0f };
+	interp_v4f out = fwd * vi + left * vj + up * vk;
+
+	result->i = out[0];
+	result->j = out[1];
+	result->k = out[2];
+#else
 	real_vector3d v = *vector;
 
 	result->i = basis->forward.i * v.i + basis->left.i * v.j + basis->up.i * v.k;
 	result->j = basis->forward.j * v.i + basis->left.j * v.j + basis->up.j * v.k;
 	result->k = basis->forward.k * v.i + basis->left.k * v.j + basis->up.k * v.k;
+#endif
 }
 
 /* a matrix a fraction t of the way from a to b, their rotations found */
@@ -831,6 +918,76 @@ static void matrix_blend_rotations(
 		*result = *b;
 		return;
 	}
+#ifdef INTERP_SIMD
+	{
+		interp_v4f sp_a = { a->scale, a->position.x, a->position.y, a->position.z };
+		interp_v4f sp_b = { b->scale, b->position.x, b->position.y, b->position.z };
+		interp_v4f vt = { t, t, t, t };
+		interp_v4f sp = sp_a + (sp_b - sp_a) * vt;
+
+		result->scale = sp[0];
+		result->position.x = sp[1];
+		result->position.y = sp[2];
+		result->position.z = sp[3];
+		if (rotation_a->is_rotation && rotation_b->is_rotation)
+		{
+			interp_v4f qa = {
+				rotation_a->quaternion.i, rotation_a->quaternion.j,
+				rotation_a->quaternion.k, rotation_a->quaternion.w
+			};
+			interp_v4f qb = {
+				rotation_b->quaternion.i, rotation_b->quaternion.j,
+				rotation_b->quaternion.k, rotation_b->quaternion.w
+			};
+			interp_v4f prod = qa * qb;
+			interp_v4f qv, q2;
+			real dot = prod[0] + prod[1] + prod[2] + prod[3];
+			real length;
+
+			/* q and -q are the same rotation: take the shorter way round */
+			if (dot < 0.0f)
+				qb = -qb;
+			qv = qa + (qb - qa) * vt;
+			q2 = qv * qv;
+			length = sqrtf(q2[0] + q2[1] + q2[2] + q2[3]);
+			if (length > 1e-6f)
+			{
+				interp_v4f vlen = { length, length, length, length };
+				interp_v4f rn = qv / vlen;
+				struct interpolation_quaternion q;
+
+				q.i = rn[0];
+				q.j = rn[1];
+				q.k = rn[2];
+				q.w = rn[3];
+				basis_from_quaternion(&q, result);
+				return;
+			}
+		}
+		/* a basis a quaternion cannot hold (scaled or mirrored): blend it as is */
+		{
+			interp_v4f fa = { a->forward.i, a->forward.j, a->forward.k, 0.0f };
+			interp_v4f fb = { b->forward.i, b->forward.j, b->forward.k, 0.0f };
+			interp_v4f la = { a->left.i, a->left.j, a->left.k, 0.0f };
+			interp_v4f lb = { b->left.i, b->left.j, b->left.k, 0.0f };
+			interp_v4f ua = { a->up.i, a->up.j, a->up.k, 0.0f };
+			interp_v4f ub = { b->up.i, b->up.j, b->up.k, 0.0f };
+			interp_v4f fr = fa + (fb - fa) * vt;
+			interp_v4f lr = la + (lb - la) * vt;
+			interp_v4f ur = ua + (ub - ua) * vt;
+
+			result->forward.i = fr[0];
+			result->forward.j = fr[1];
+			result->forward.k = fr[2];
+			result->left.i = lr[0];
+			result->left.j = lr[1];
+			result->left.k = lr[2];
+			result->up.i = ur[0];
+			result->up.j = ur[1];
+			result->up.k = ur[2];
+		}
+	}
+#else
 	result->scale = lerp(a->scale, b->scale, t);
 	point_lerp(&a->position, &b->position, t, &result->position);
 	if (rotation_a->is_rotation && rotation_b->is_rotation)
@@ -850,7 +1007,7 @@ static void matrix_blend_rotations(
 		q.j = lerp(qa.j, qb.j, t);
 		q.k = lerp(qa.k, qb.k, t);
 		q.w = lerp(qa.w, qb.w, t);
-		length = (real)sqrt(q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w);
+		length = sqrtf(q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w);
 		if (length > 1e-6f)
 		{
 			q.i /= length;
@@ -871,6 +1028,7 @@ static void matrix_blend_rotations(
 	result->up.i = lerp(a->up.i, b->up.i, t);
 	result->up.j = lerp(a->up.j, b->up.j, t);
 	result->up.k = lerp(a->up.k, b->up.k, t);
+#endif
 }
 
 /* the vector's parts' sum, large enough to be a correction (so written that
@@ -946,11 +1104,25 @@ static void vector_in_frame(real_matrix4x3 const *frame, real_vector3d const *ve
 /* ... and one seen from it, in the world */
 static void vector_from_frame(real_matrix4x3 const *frame, real_vector3d const *vector, real_vector3d *result)
 {
+#ifdef INTERP_SIMD
+	interp_v4f fwd = { frame->forward.i, frame->forward.j, frame->forward.k, 0.0f };
+	interp_v4f left = { frame->left.i, frame->left.j, frame->left.k, 0.0f };
+	interp_v4f up = { frame->up.i, frame->up.j, frame->up.k, 0.0f };
+	interp_v4f vi = { vector->i, vector->i, vector->i, 0.0f };
+	interp_v4f vj = { vector->j, vector->j, vector->j, 0.0f };
+	interp_v4f vk = { vector->k, vector->k, vector->k, 0.0f };
+	interp_v4f out = fwd * vi + left * vj + up * vk;
+
+	result->i = out[0];
+	result->j = out[1];
+	result->k = out[2];
+#else
 	real_vector3d v = *vector;
 
 	result->i = frame->forward.i * v.i + frame->left.i * v.j + frame->up.i * v.k;
 	result->j = frame->forward.j * v.i + frame->left.j * v.j + frame->up.j * v.k;
 	result->k = frame->forward.k * v.i + frame->left.k * v.j + frame->up.k * v.k;
+#endif
 }
 
 static void point_in_frame(real_matrix4x3 const *frame, real_point3d const *point, real_point3d *result)
@@ -1044,6 +1216,8 @@ already placed): the latest's rotations, values and camouflage */
 static void render_interpolation_previous_values(struct interpolated_object *record)
 {
 	record->rotations_valid[record->latest ^ 1] = FALSE;
+	record->node_moves_tick[0] = NONE;
+	record->node_moves_tick[1] = NONE;
 	memcpy(record->function_values[record->latest ^ 1], record->function_values[record->latest],
 		sizeof(record->function_values[0]));
 	memcpy(record->change_colors[record->latest ^ 1], record->change_colors[record->latest],
@@ -1153,28 +1327,45 @@ void render_interpolation_tick(void)
 		continuing = record->object_index == iterator.index &&
 			record->node_count == node_count &&
 			record->tick == previous_tick;
-		if (continuing)
 		{
-			record->latest ^= 1;
-			correction_advance(&record->correction, &record->correction_pending);
-		}
-		else
-		{
-			record->correction = *global_zero_vector3d;
-			record->correction_pending = *global_zero_vector3d;
-			record->node_moves_tick[0] = NONE;
-			record->node_moves_tick[1] = NONE;
-		}
-		memcpy(
-			record->nodes + record->latest * record->node_capacity,
-			object_get_node_matrices(iterator.index),
-			node_count * sizeof(real_matrix4x3));
+			real_matrix4x3 *latest_nodes = record->nodes + record->latest * record->node_capacity;
+			real_matrix4x3 *next_nodes = record->nodes + (record->latest ^ 1) * record->node_capacity;
+			real_matrix4x3 const *src = object_get_node_matrices(iterator.index);
+			size_t pose_bytes = (size_t)node_count * sizeof(real_matrix4x3);
+			boolean pose_unchanged = FALSE;
+
+			if (continuing)
+			{
+				record->latest ^= 1;
+				correction_advance(&record->correction, &record->correction_pending);
+			}
+			else
+			{
+				record->correction = *global_zero_vector3d;
+				record->correction_pending = *global_zero_vector3d;
+				record->node_moves_tick[0] = NONE;
+				record->node_moves_tick[1] = NONE;
+			}
 #ifdef HALO_PORT_RAGDOLLS
-		/* (a dead body's ragdoll: its pose drawn, blended as any, the
-		game's kept: ragdolls.c) */
-		ragdolls_pose(iterator.index, record->nodes + record->latest * record->node_capacity, node_count);
+			/* (a dead body's ragdoll: its pose drawn, blended as any, the
+			game's kept: ragdolls.c) */
+			if (ragdolls_pose(iterator.index, record->nodes + 2 * record->node_capacity, node_count))
+				src = record->nodes + 2 * record->node_capacity;
 #endif
-		record->rotations_valid[record->latest] = FALSE;
+			if (continuing && record->has_previous &&
+				!memcmp(src, latest_nodes, pose_bytes) &&
+				!memcmp(next_nodes, latest_nodes, pose_bytes))
+			{
+				/* Pose is bit-identical to both latest and previous snapshots:
+				next_nodes already holds it and its cached quaternions stay valid. */
+				pose_unchanged = TRUE;
+			}
+			if (!pose_unchanged)
+			{
+				memcpy(record->nodes + record->latest * record->node_capacity, src, pose_bytes);
+				record->rotations_valid[record->latest] = FALSE;
+			}
+		}
 		record->object_index = iterator.index;
 		record->node_count = node_count;
 		record->tick = interpolation_tick;
@@ -1284,6 +1475,9 @@ void render_interpolation_tick(void)
 	}
 	interpolation_from.object_index = NONE;
 	render_interpolation_camera_anchors();
+#ifdef RENDER_INTERPOLATION_H
+	render_interpolation_hud_meters_tick();
+#endif
 }
 
 /* the object, put somewhere this tick, drawn from there to where the tick
@@ -1332,6 +1526,9 @@ void render_interpolation_reset(void)
 		interpolated_first_person[index].node_count = 0;
 		interpolated_first_person[index].has_previous = FALSE;
 	}
+#ifdef RENDER_INTERPOLATION_H
+	render_interpolation_hud_meters_reset();
+#endif
 }
 
 /* ---------- sub-steps */
@@ -2262,6 +2459,9 @@ static boolean render_interpolation_newest_frame(
 	real_matrix4x3 const **frames,
 	real_matrix4x3 const **drawn,
 	real_vector3d *correction);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+static void render_interpolation_frame_prepass(void);
+#endif
 
 void render_interpolation_frame_begin(void)
 {
@@ -2306,6 +2506,10 @@ void render_interpolation_frame_begin(void)
 	interpolation_rendering = rendering;
 	interpolation_drawing = TRUE;
 	interpolation_drawing_between = rendering;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	if (rendering)
+		render_interpolation_frame_prepass();
+#endif
 }
 
 void render_interpolation_frame_end(void)
@@ -2452,20 +2656,42 @@ static real_matrix4x3 *render_interpolation_object_between(long object_index)
 		real const *moves_before = record->node_moves + ((interpolation_tick - 1) & 1) * record->node_capacity;
 		boolean steady = record->node_moves_tick[(interpolation_tick - 1) & 1] == interpolation_tick - 1;
 
-		for (node_index = 1; node_index < record->node_count; node_index++)
+		if (record->node_moves_tick[interpolation_tick & 1] == interpolation_tick)
+		{
+			if (record->node_snap)
+				snap = TRUE;
+		}
+		else
+		{
+			record->node_unchanged = memcmp(previous, latest,
+				(size_t)record->node_count * sizeof(real_matrix4x3)) == 0;
+			if (record->node_unchanged)
+			{
+				if (record->node_count > 1)
+					memset(moves + 1, 0, (size_t)(record->node_count - 1) * sizeof(real));
+				record->node_snap = FALSE;
+				record->node_moves_tick[interpolation_tick & 1] = interpolation_tick;
+			}
+		}
+		for (node_index = 1; record->node_moves_tick[interpolation_tick & 1] != interpolation_tick &&
+			node_index < record->node_count; node_index++)
 		{
 			real_point3d previous_local, latest_local;
 			real moved;
 
 			matrix4x3_inverse_transform_point(&previous[0], &previous[node_index].position, &previous_local);
 			matrix4x3_inverse_transform_point(&latest[0], &latest[node_index].position, &latest_local);
-			moved = (real)sqrt(distance_squared(&previous_local, &latest_local));
+			moved = sqrtf(distance_squared(&previous_local, &latest_local));
 			if (!(moved <= NODE_SNAP_DISTANCE + (steady ? NODE_STEADY_GROWTH * moves_before[node_index] : 0.0f)))
 				snap = TRUE;
 			/* (no further than an object may move in a tick) */
 			moves[node_index] = moved < OBJECT_SNAP_DISTANCE ? moved : OBJECT_SNAP_DISTANCE;
 		}
-		record->node_moves_tick[interpolation_tick & 1] = interpolation_tick;
+		if (record->node_moves_tick[interpolation_tick & 1] != interpolation_tick)
+		{
+			record->node_snap = snap;
+			record->node_moves_tick[interpolation_tick & 1] = interpolation_tick;
+		}
 		newest = !jumped && render_interpolation_newest_frame(object_index, frames, &frame, &newest_correction);
 		/* a local player's vehicle, or what it carries, with their view
 		from its seat drawn from its newest step: posed in its frame as
@@ -2482,7 +2708,11 @@ static real_matrix4x3 *render_interpolation_object_between(long object_index)
 		}
 		else
 		{
-			if (!snap)
+			if (snap || record->node_unchanged)
+			{
+				memcpy(blended, latest, record->node_count * sizeof(real_matrix4x3));
+			}
+			else
 			{
 				struct interpolation_rotation *previous_rotations =
 					record->rotations + (record->latest ^ 1) * record->node_capacity;
@@ -2511,8 +2741,6 @@ static real_matrix4x3 *render_interpolation_object_between(long object_index)
 						&latest_rotations[node_index], interpolation_fraction, &blended[node_index]);
 				}
 			}
-			if (snap)
-				memcpy(blended, latest, record->node_count * sizeof(real_matrix4x3));
 			/* the micro lane's: moved onto the sub-steps' path */
 			if (!jumped && render_interpolation_substep_offset(object_index, snap, &offset))
 			{
@@ -2623,6 +2851,416 @@ static struct interpolated_object *render_interpolation_object_values(long objec
 	return record;
 }
 
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+static long render_interpolation_prepass_ids[MAXIMUM_INTERPOLATED_OBJECTS];
+
+static void render_interpolation_prepass_worker(void *context, long begin, long end, int worker_index)
+{
+	long const *work_indices = (long const *)context;
+	long i;
+
+	(void)worker_index;
+	for (i = begin; i < end; i++)
+	{
+		long id = work_indices[i];
+
+		render_interpolation_object_between(id);
+		render_interpolation_object_values(id);
+	}
+}
+
+static void render_interpolation_frame_prepass(void)
+{
+	long index;
+	long work_count = 0;
+	long total_bones = 0;
+
+	if (!interpolation_rendering || !interpolated_objects || render_workers_count() <= 1)
+		return;
+
+	for (index = 0; index < MAXIMUM_INTERPOLATED_OBJECTS; index++)
+	{
+		struct interpolated_object const *record = &interpolated_objects[index];
+		struct object_datum const *object;
+
+		if (record->object_index == NONE || record->tick != interpolation_tick ||
+			!record->has_previous || record->blended_frame == interpolation_frame)
+		{
+			continue;
+		}
+		if (record->object_index == interpolation_from.object_index)
+			continue;
+		object = (struct object_datum const *)object_try_and_get(record->object_index);
+		if (!object)
+			continue;
+		if (interpolation_substep_count > 1 && object->object.type == _object_type_projectile)
+			continue;
+		render_interpolation_prepass_ids[work_count++] = record->object_index;
+		total_bones += record->node_count;
+	}
+
+	if (total_bones < 256 || work_count <= 0)
+		return;
+
+	if (interpolation_substep_count > 1 && interpolated_substeps)
+	{
+		short buffer = (short)(interpolation_tick & 1);
+
+		for (index = 0; index < MAXIMUM_INTERPOLATED_OBJECTS; index++)
+		{
+			struct interpolated_substeps const *substeps = &interpolated_substeps[index];
+
+			if (substeps->object_index != NONE && substeps->tick[buffer] == interpolation_tick &&
+				object_try_and_get(substeps->object_index))
+			{
+				real_matrix4x3 const *frames[2];
+				real_matrix4x3 const *frame;
+				real_vector3d offset;
+
+				render_interpolation_substep_frame(substeps->object_index, frames, &frame);
+				render_interpolation_substep_offset(substeps->object_index, FALSE, &offset);
+			}
+		}
+	}
+
+	render_workers_parallel_for(work_count, 8, render_interpolation_prepass_worker,
+		render_interpolation_prepass_ids);
+}
+#endif
+
+boolean render_interpolation_object_node_matrices_ro(
+	long object_index,
+	real_matrix4x3 const **out_matrices)
+{
+	struct object_datum const *object;
+	struct interpolated_object const *record;
+	long absolute_index;
+
+	*out_matrices = NULL;
+	if (object_index == NONE)
+		return TRUE;
+	object = (struct object_datum const *)object_try_and_get(object_index);
+	if (!object)
+		return TRUE;
+	if (object->object.type == _object_type_projectile)
+		return FALSE;
+#ifdef HALO_PORT_RAGDOLLS
+	if (frame_ragdolls)
+	{
+		real_point3d center;
+
+		if (ragdolls_body_center(object_index, &center))
+			return FALSE;
+	}
+#endif
+	if (!interpolation_rendering || !interpolated_objects)
+		return TRUE;
+	if (object_index == interpolation_from.object_index)
+		return FALSE;
+	absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+		return TRUE;
+	record = &interpolated_objects[absolute_index];
+	if (record->object_index != object_index || record->tick != interpolation_tick || !record->has_previous)
+		return TRUE;
+	if (record->blended_frame != interpolation_frame)
+		return FALSE;
+	*out_matrices = record->nodes + 2 * record->node_capacity;
+	return TRUE;
+}
+
+/* Blend a single node's TRS between two tick snapshots into a row-major 3x4
+affine transform (matching world_proxies_source_node_transforms_ro and
+rt_bone_interp.comp identically). */
+static void render_interpolation_trs_mat3x4(
+	real_matrix4x3 const *a,
+	real_matrix4x3 const *b,
+	struct interpolation_quaternion const *qa,
+	struct interpolation_quaternion const *qb_in,
+	real t,
+	boolean use_latest,
+	real const pos_offset[3],
+	float out[3][4])
+{
+	struct interpolation_quaternion q;
+	real s, px, py, pz;
+	real ii, jj, kk, ij, ik, jk, wi, wj, wk;
+
+	if (use_latest)
+	{
+		q = *qb_in;
+		s = b->scale;
+		px = b->position.x + pos_offset[0];
+		py = b->position.y + pos_offset[1];
+		pz = b->position.z + pos_offset[2];
+	}
+	else
+	{
+		struct interpolation_quaternion qb = *qb_in;
+		real len;
+
+		if (qa->i * qb.i + qa->j * qb.j + qa->k * qb.k + qa->w * qb.w < 0.0f)
+		{
+			qb.i = -qb.i;
+			qb.j = -qb.j;
+			qb.k = -qb.k;
+			qb.w = -qb.w;
+		}
+		q.i = lerp(qa->i, qb.i, t);
+		q.j = lerp(qa->j, qb.j, t);
+		q.k = lerp(qa->k, qb.k, t);
+		q.w = lerp(qa->w, qb.w, t);
+		len = sqrtf(q.i * q.i + q.j * q.j + q.k * q.k + q.w * q.w);
+		if (len > 1e-6f)
+		{
+			q.i /= len;
+			q.j /= len;
+			q.k /= len;
+			q.w /= len;
+		}
+		else
+		{
+			q = *qb_in;
+		}
+		s = lerp(a->scale, b->scale, t);
+		px = lerp(a->position.x, b->position.x, t) + pos_offset[0];
+		py = lerp(a->position.y, b->position.y, t) + pos_offset[1];
+		pz = lerp(a->position.z, b->position.z, t) + pos_offset[2];
+	}
+	ii = q.i * q.i;
+	jj = q.j * q.j;
+	kk = q.k * q.k;
+	ij = q.i * q.j;
+	ik = q.i * q.k;
+	jk = q.j * q.k;
+	wi = q.w * q.i;
+	wj = q.w * q.j;
+	wk = q.w * q.k;
+	out[0][0] = (float)(s * (1.0f - 2.0f * (jj + kk)));
+	out[0][1] = (float)(s * (2.0f * (ij - wk)));
+	out[0][2] = (float)(s * (2.0f * (ik + wj)));
+	out[0][3] = (float)px;
+	out[1][0] = (float)(s * (2.0f * (ij + wk)));
+	out[1][1] = (float)(s * (1.0f - 2.0f * (ii + kk)));
+	out[1][2] = (float)(s * (2.0f * (jk - wi)));
+	out[1][3] = (float)py;
+	out[2][0] = (float)(s * (2.0f * (ik - wj)));
+	out[2][1] = (float)(s * (2.0f * (jk + wi)));
+	out[2][2] = (float)(s * (1.0f - 2.0f * (ii + jj)));
+	out[2][3] = (float)pz;
+}
+
+/* Extract 30 Hz TRS keyframes and per-frame interpolation parameters for GPU
+bone interpolation (world_rt.c, XGPU_STREAM_WORLD_RT_KEYFRAMES). Returns TRUE
+when the object can be evaluated identically on the GPU; returns FALSE to fall
+back cleanly to CPU-posed XGPU_STREAM_WORLD_RT_POSES (ragdolls, projectiles,
+framed vehicle sub-steps, non-rotation bases, or inactive interpolation).
+When force_upload is non-zero or record->tick != last_sent_tick, fills
+out_prev_trs and out_curr_trs (each 8 floats: q.i,q.j,q.k,q.w,pos.x,y,z,scale)
+and sets *out_uploaded = 1. */
+int render_interpolation_object_rt_keyframes(
+	long object_index,
+	short expected_nodes,
+	unsigned long last_sent_tick,
+	int force_upload,
+	unsigned long *out_tick,
+	float *out_t_frac,
+	unsigned int *out_flags,
+	float out_pos_offset[3],
+	float out_root_transform[3][4],
+	int *out_uploaded,
+	float (*out_prev_trs)[8],
+	float (*out_curr_trs)[8],
+	unsigned char const *extra_nodes,
+	int extra_count,
+	float (*extra_out)[3][4])
+{
+	struct object_datum const *object;
+	struct interpolated_object *record;
+	real_matrix4x3 const *previous;
+	real_matrix4x3 const *latest;
+	struct interpolation_rotation *previous_rotations;
+	struct interpolation_rotation *latest_rotations;
+	real_matrix4x3 const *frames[2];
+	real_matrix4x3 const *frame;
+	real_vector3d newest_correction;
+	real_vector3d offset;
+	real *moves;
+	real const *moves_before;
+	real pos_offset[3];
+	long absolute_index;
+	short node_index, snapshot;
+	boolean jumped, snap, steady, use_latest;
+	int do_upload, extra_index;
+
+	if (out_uploaded)
+		*out_uploaded = 0;
+	if (!interpolation_rendering || !interpolated_objects || object_index == NONE ||
+		expected_nodes <= 0 || expected_nodes > MAXIMUM_INTERPOLATED_NODES)
+		return 0;
+	object = (struct object_datum const *)object_try_and_get(object_index);
+	if (!object || object->object.type == _object_type_projectile)
+		return 0;
+#ifdef HALO_PORT_RAGDOLLS
+	if (frame_ragdolls && ragdolls_drawn_pose(object_index))
+		return 0;
+#endif
+	if (object_index == interpolation_from.object_index)
+		return 0;
+	absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+		return 0;
+	record = &interpolated_objects[absolute_index];
+	if (record->object_index != object_index || record->tick != interpolation_tick || !record->has_previous ||
+		record->node_count < expected_nodes)
+		return 0;
+
+	previous = record->nodes + (record->latest ^ 1) * record->node_capacity;
+	latest = record->nodes + record->latest * record->node_capacity;
+	jumped = !(distance_squared(&previous[0].position, &latest[0].position) <=
+		OBJECT_SNAP_DISTANCE * OBJECT_SNAP_DISTANCE);
+	snap = jumped;
+	moves = record->node_moves + (interpolation_tick & 1) * record->node_capacity;
+	moves_before = record->node_moves + ((interpolation_tick - 1) & 1) * record->node_capacity;
+	steady = record->node_moves_tick[(interpolation_tick - 1) & 1] == interpolation_tick - 1;
+	if (record->node_moves_tick[interpolation_tick & 1] == interpolation_tick)
+	{
+		if (record->node_snap)
+			snap = TRUE;
+	}
+	else
+	{
+		record->node_unchanged = memcmp(previous, latest,
+			(size_t)record->node_count * sizeof(real_matrix4x3)) == 0;
+		if (record->node_unchanged)
+		{
+			if (record->node_count > 1)
+				memset(moves + 1, 0, (size_t)(record->node_count - 1) * sizeof(real));
+			record->node_snap = FALSE;
+			record->node_moves_tick[interpolation_tick & 1] = interpolation_tick;
+		}
+		else
+		{
+			for (node_index = 1; node_index < record->node_count; node_index++)
+			{
+				real_point3d previous_local, latest_local;
+				real moved;
+
+				matrix4x3_inverse_transform_point(&previous[0], &previous[node_index].position, &previous_local);
+				matrix4x3_inverse_transform_point(&latest[0], &latest[node_index].position, &latest_local);
+				moved = sqrtf(distance_squared(&previous_local, &latest_local));
+				if (!(moved <= NODE_SNAP_DISTANCE + (steady ? NODE_STEADY_GROWTH * moves_before[node_index] : 0.0f)))
+					snap = TRUE;
+				moves[node_index] = moved < OBJECT_SNAP_DISTANCE ? moved : OBJECT_SNAP_DISTANCE;
+			}
+			record->node_snap = snap;
+			record->node_moves_tick[interpolation_tick & 1] = interpolation_tick;
+		}
+	}
+
+	/* Vehicles with rotating sub-step frames or newest-step prediction blend in
+	the vehicle frame rather than linear world TRS: fall back to CPU poses. */
+	if (!jumped && (render_interpolation_newest_frame(object_index, frames, &frame, &newest_correction) ||
+		render_interpolation_substep_frame(object_index, frames, &frame)))
+		return 0;
+
+	/* Lazily cache snapshot quaternions once per tick (same as render_interpolation_object_between). */
+	for (snapshot = 0; snapshot < 2; snapshot++)
+	{
+		if (!record->rotations_valid[snapshot])
+		{
+			real_matrix4x3 const *nodes = record->nodes + snapshot * record->node_capacity;
+			struct interpolation_rotation *rotations = record->rotations + snapshot * record->node_capacity;
+
+			for (node_index = 0; node_index < record->node_count; node_index++)
+				rotation_from_matrix(&nodes[node_index], &rotations[node_index]);
+			record->rotations_valid[snapshot] = TRUE;
+		}
+	}
+	previous_rotations = record->rotations + (record->latest ^ 1) * record->node_capacity;
+	latest_rotations = record->rotations + record->latest * record->node_capacity;
+	for (node_index = 0; node_index < expected_nodes; node_index++)
+	{
+		if (!previous_rotations[node_index].is_rotation || !latest_rotations[node_index].is_rotation)
+			return 0;
+	}
+
+	pos_offset[0] = pos_offset[1] = pos_offset[2] = 0.0f;
+	if (!jumped && render_interpolation_substep_offset(object_index, snap, &offset))
+	{
+		pos_offset[0] += offset.i;
+		pos_offset[1] += offset.j;
+		pos_offset[2] += offset.k;
+	}
+	if (correction_significant(&record->correction) || correction_significant(&record->correction_pending))
+	{
+		real_vector3d drawn;
+
+		correction_drawn(&record->correction, &record->correction_pending, &drawn);
+		pos_offset[0] += drawn.i;
+		pos_offset[1] += drawn.j;
+		pos_offset[2] += drawn.k;
+	}
+
+	use_latest = snap || record->node_unchanged;
+	*out_tick = (unsigned long)record->tick;
+	*out_flags = (snap ? 2u : 0u) | (record->node_unchanged ? 4u : 0u);
+	*out_t_frac = use_latest ? 1.0f : (float)interpolation_fraction;
+	out_pos_offset[0] = (float)pos_offset[0];
+	out_pos_offset[1] = (float)pos_offset[1];
+	out_pos_offset[2] = (float)pos_offset[2];
+
+	/* Blend root bone (node 0) for CPU instance transform so TLAS and GPU root_transform match identically. */
+	render_interpolation_trs_mat3x4(&previous[0], &latest[0],
+		&previous_rotations[0].quaternion, &latest_rotations[0].quaternion,
+		interpolation_fraction, use_latest, pos_offset, out_root_transform);
+
+	/* Blend any extra glow-attachment nodes requested by world_rt.c. */
+	for (extra_index = 0; extra_index < extra_count; extra_index++)
+	{
+		unsigned char node = extra_nodes[extra_index];
+
+		if ((short)node < expected_nodes)
+		{
+			render_interpolation_trs_mat3x4(&previous[node], &latest[node],
+				&previous_rotations[node].quaternion, &latest_rotations[node].quaternion,
+				interpolation_fraction, use_latest, pos_offset, extra_out[extra_index]);
+		}
+		else
+		{
+			memcpy(extra_out[extra_index], out_root_transform, sizeof(extra_out[extra_index]));
+		}
+	}
+
+	do_upload = force_upload || (unsigned long)record->tick != last_sent_tick;
+	if (do_upload && out_prev_trs && out_curr_trs)
+	{
+		for (node_index = 0; node_index < expected_nodes; node_index++)
+		{
+			out_prev_trs[node_index][0] = (float)previous_rotations[node_index].quaternion.i;
+			out_prev_trs[node_index][1] = (float)previous_rotations[node_index].quaternion.j;
+			out_prev_trs[node_index][2] = (float)previous_rotations[node_index].quaternion.k;
+			out_prev_trs[node_index][3] = (float)previous_rotations[node_index].quaternion.w;
+			out_prev_trs[node_index][4] = (float)previous[node_index].position.x;
+			out_prev_trs[node_index][5] = (float)previous[node_index].position.y;
+			out_prev_trs[node_index][6] = (float)previous[node_index].position.z;
+			out_prev_trs[node_index][7] = (float)previous[node_index].scale;
+
+			out_curr_trs[node_index][0] = (float)latest_rotations[node_index].quaternion.i;
+			out_curr_trs[node_index][1] = (float)latest_rotations[node_index].quaternion.j;
+			out_curr_trs[node_index][2] = (float)latest_rotations[node_index].quaternion.k;
+			out_curr_trs[node_index][3] = (float)latest_rotations[node_index].quaternion.w;
+			out_curr_trs[node_index][4] = (float)latest[node_index].position.x;
+			out_curr_trs[node_index][5] = (float)latest[node_index].position.y;
+			out_curr_trs[node_index][6] = (float)latest[node_index].position.z;
+			out_curr_trs[node_index][7] = (float)latest[node_index].scale;
+		}
+		if (out_uploaded)
+			*out_uploaded = 1;
+	}
+	return 1;
+}
+
 real const *render_interpolation_object_function_values(long object_index)
 {
 	struct interpolated_object *record = render_interpolation_object_values(object_index);
@@ -2668,6 +3306,31 @@ void render_interpolation_object_point(long object_index, real_point3d *point)
 
 	if (!drawn)
 		return;
+#ifdef HALO_PORT_RAGDOLLS
+	/* ragdolls_frame_begin() swaps object->object.bounding_sphere_center to
+	ragdoll->center, which is already in the ragdoll's pose space rather than
+	the raw tick's node_matrices[0]. Do not inverse-transform by raw nodes[0];
+	interpolate from ragdoll[0] to drawn[0] (a no-op when static or unblended). */
+	if (frame_ragdolls && object_index != NONE)
+	{
+		real_matrix4x3 const *ragdoll = ragdolls_drawn_pose(object_index);
+
+		if (ragdoll)
+		{
+			struct object_datum const *object = object_try_and_get(object_index);
+
+			if (object && !csmemcmp(&object->object.bounding_sphere_center, point, sizeof(*point)))
+			{
+				if (drawn != ragdoll && csmemcmp(&drawn[0], &ragdoll[0], sizeof(drawn[0])))
+				{
+					matrix4x3_inverse_transform_point(&ragdoll[0], point, &local);
+					matrix4x3_transform_point(&drawn[0], &local, point);
+				}
+				return;
+			}
+		}
+	}
+#endif
 	/* (as of the last tick: object_get_node_matrices gives the drawn pose
 	while a frame is drawn) */
 	nodes = (real_matrix4x3 const *)object_header_block_get(object_index, &object_get(object_index)->object.node_matrices);
@@ -5591,4 +6254,208 @@ real render_interpolation_ticks_left(long ticks_left)
 	if (sim_substep_next())
 		ticks_left++;
 	return (real)ticks_left - interpolation_fraction;
+}
+
+/* ---------- HUD continuous meters */
+
+/* Render-only per-local-player tick snapshots of continuous HUD meters
+(shield vitality, flashlight battery, weapon heat and plasma age): read-only
+at draw time so game state stays untouched. Instant jumps (damage, overheat,
+weapon/unit swap: delta >= 0.35) snap immediately, while continuous recharge,
+drain and cooling interpolate smoothly at the display's refresh rate. */
+#define HUD_METER_SNAP_DELTA 0.35f
+
+struct interpolated_hud_meters
+{
+	long tick;
+	long unit_index;
+	long weapon_index;
+	boolean unit_valid;
+	boolean weapon_valid;
+	real shield_prev;
+	real shield_latest;
+	real flashlight_prev;
+	real flashlight_latest;
+	real weapon_heat_prev;
+	real weapon_heat_latest;
+	real weapon_age_prev;
+	real weapon_age_latest;
+};
+
+static struct interpolated_hud_meters interpolated_hud_meters[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
+
+static void render_interpolation_hud_meters_reset(void)
+{
+	short local_player_index;
+
+	memset(interpolated_hud_meters, 0, sizeof(interpolated_hud_meters));
+	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
+	{
+		interpolated_hud_meters[local_player_index].tick = NONE;
+		interpolated_hud_meters[local_player_index].unit_index = NONE;
+		interpolated_hud_meters[local_player_index].weapon_index = NONE;
+	}
+}
+
+static void render_interpolation_hud_meters_tick(void)
+{
+	short local_player_index;
+
+	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
+	{
+		struct interpolated_hud_meters *meters = &interpolated_hud_meters[local_player_index];
+		long unit_index = player_control_get_unit_index(local_player_index);
+		struct unit_datum *unit = unit_index != NONE ?
+			(struct unit_datum *)object_try_and_get_and_verify_type(unit_index, _object_mask_unit) :
+			NULL;
+		long weapon_index = NONE;
+		struct weapon_datum *weapon = NULL;
+
+		boolean continuing = meters->tick == interpolation_tick - 1;
+
+		if (!unit)
+		{
+			meters->tick = interpolation_tick;
+			meters->unit_index = NONE;
+			meters->weapon_index = NONE;
+			meters->unit_valid = FALSE;
+			meters->weapon_valid = FALSE;
+			continue;
+		}
+
+		if (continuing && meters->unit_valid && meters->unit_index == unit_index)
+		{
+			meters->shield_prev = meters->shield_latest;
+			meters->flashlight_prev = meters->flashlight_latest;
+		}
+		else
+		{
+			meters->shield_prev = unit->object.shield_vitality;
+			meters->flashlight_prev = unit->unit.integrated_light_battery;
+		}
+		meters->tick = interpolation_tick;
+		meters->shield_latest = unit->object.shield_vitality;
+		meters->flashlight_latest = unit->unit.integrated_light_battery;
+		meters->unit_index = unit_index;
+		meters->unit_valid = TRUE;
+
+		weapon_index = unit_inventory_get_weapon(unit_index, unit->unit.current_weapon_index);
+		if (weapon_index == NONE &&
+			unit->object.parent_object_index != NONE &&
+			unit->unit.parent_seat_index != NONE)
+		{
+			struct unit_datum *parent = (struct unit_datum *)object_try_and_get_and_verify_type(
+				unit->object.parent_object_index, _object_mask_unit);
+
+			if (parent)
+			{
+				struct unit_definition *parent_definition = unit_definition_get(parent->definition_index);
+
+				if (parent_definition &&
+					unit->unit.parent_seat_index >= 0 &&
+					unit->unit.parent_seat_index < parent_definition->unit.seats.count)
+				{
+					struct unit_seat *seat = TAG_BLOCK_GET_ELEMENT(
+						&parent_definition->unit.seats,
+						unit->unit.parent_seat_index,
+						struct unit_seat);
+
+					if (TEST_FLAG(seat->flags, _unit_seat_gunner_bit))
+					{
+						weapon_index = unit_inventory_get_weapon(
+							unit->object.parent_object_index,
+							parent->unit.current_weapon_index);
+					}
+				}
+			}
+		}
+
+		weapon = weapon_index != NONE ? weapon_try_and_get(weapon_index) : NULL;
+		if (!weapon)
+		{
+			meters->weapon_index = NONE;
+			meters->weapon_valid = FALSE;
+			continue;
+		}
+
+		if (continuing && meters->weapon_valid && meters->weapon_index == weapon_index)
+		{
+			meters->weapon_heat_prev = meters->weapon_heat_latest;
+			meters->weapon_age_prev = meters->weapon_age_latest;
+		}
+		else
+		{
+			meters->weapon_heat_prev = weapon->weapon.heat;
+			meters->weapon_age_prev = weapon->weapon.age;
+		}
+		meters->weapon_heat_latest = weapon->weapon.heat;
+		meters->weapon_age_latest = weapon->weapon.age;
+		meters->weapon_index = weapon_index;
+		meters->weapon_valid = TRUE;
+	}
+}
+
+real render_interpolation_hud_meter(
+	short local_player_index,
+	short kind,
+	real latest_value)
+{
+	struct interpolated_hud_meters const *meters;
+	real prev;
+	real latest;
+	real diff;
+
+	if (!interpolation_rendering ||
+		local_player_index < 0 ||
+		local_player_index >= MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
+	{
+		return latest_value;
+	}
+
+	meters = &interpolated_hud_meters[local_player_index];
+	if (meters->tick != interpolation_tick)
+		return latest_value;
+	switch (kind)
+	{
+	case RENDER_INTERPOLATION_METER_SHIELD:
+		if (!meters->unit_valid)
+			return latest_value;
+		prev = meters->shield_prev;
+		latest = meters->shield_latest;
+		break;
+	case RENDER_INTERPOLATION_METER_FLASHLIGHT:
+		if (!meters->unit_valid)
+			return latest_value;
+		prev = meters->flashlight_prev;
+		latest = meters->flashlight_latest;
+		break;
+	case RENDER_INTERPOLATION_METER_WEAPON_HEAT:
+		if (!meters->weapon_valid)
+			return latest_value;
+		prev = meters->weapon_heat_prev;
+		latest = meters->weapon_heat_latest;
+		break;
+	case RENDER_INTERPOLATION_METER_WEAPON_AGE:
+		if (!meters->weapon_valid)
+			return latest_value;
+		prev = meters->weapon_age_prev;
+		latest = meters->weapon_age_latest;
+		break;
+	default:
+		return latest_value;
+	}
+
+	diff = latest - prev;
+	if (diff < 0.0f)
+		diff = -diff;
+	if (!(diff < HUD_METER_SNAP_DELTA))
+		return latest_value;
+
+	diff = latest_value - latest;
+	if (diff < 0.0f)
+		diff = -diff;
+	if (!(diff < HUD_METER_SNAP_DELTA))
+		return latest_value;
+
+	return lerp(prev, latest_value, interpolation_fraction);
 }

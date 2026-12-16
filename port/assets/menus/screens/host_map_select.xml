@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Host map select (docs/menu_screens.md): in place of the PC version's
+connected_map_select_wrapper in the new menu engine. The tall layout with
+smooth pixel scrolling, folder tabs by map category (Multiplayer, Custom, MCC,
+Campaign, Custom Co-op, MCC Co-op), band search, map preview panel (picture,
+name, category/player info and description), and framed OK / BACK buttons.
+Its rows, bindings and actions are menu_functions.c's host_map_select_menu.inc
+(row source host_map.rows, host_map.* bindings and host_map actions). -->
+<screen name="host_map_select" back="host_map back" background="tall" keys="extended" band="40">
+	<header title="{host_map.title}" detail="{host_map.count}" glow="ce" indent="14"/>
+	<search value="host_map.search" label="SEARCH" if="host_map.searchable"/>
+	<tabs current="host_map.tab" style="folder" keys="parts/arrow_sm" if="host_map.tabs">
+		<tab id="multiplayer" label="MULTIPLAYER" do="host_map tab multiplayer"/>
+		<tab id="custom_mp" label="CUSTOM" if="host_map.has_custom_mp" do="host_map tab custom_mp"/>
+		<tab id="mcc_mp" label="MCC" if="host_map.has_mcc_mp" do="host_map tab mcc_mp"/>
+		<tab id="campaign" label="CAMPAIGN" if="host_map.hosting" do="host_map tab campaign"/>
+		<tab id="custom_sp" label="CUSTOM CO-OP" if="host_map.has_custom_sp" do="host_map tab custom_sp"/>
+		<tab id="mcc_sp" label="MCC CO-OP" if="host_map.has_mcc_sp" do="host_map tab mcc_sp"/>
+	</tabs>
+	<table source="host_map.rows" style="plate" scroll="pixel" badge="capsule" rest="none" fill="plasma" join="panel" do="host_map select" empty="{host_map.empty}" wheel="goat.menu.wheel">
+		<column id="name" label="MAP" kind="strong" width="260" grow="104" touch="12 7 240 0 104"/>
+		<column id="info" width="108" gap="8" grow="40" align="right" touch="256 7 110 104 40"/>
+		<button key="accept" label="CLEAR SEARCH" if="host_map.searched" do="search clear"/>
+	</table>
+	<panel style="plate" fill="plasma" scale="0.875">
+		<picture set="maps" frame="host_map.picture.map" height="120" touch-height="80"/>
+		<picture set="missions" frame="host_map.picture.mission" height="120" touch-height="80"/>
+		<heading text="{host_map.panel.name}" lines="2"/>
+		<text text="{host_map.panel.meta}" lines="1" if="host_map.panel.meta"/>
+		<text text="{host_map.panel.description}" lines="8" touch-lines="4"/>
+	</panel>
+	<buttons style="frame">
+		<button key="lt" label="SEARCH" side="right" if="host_map.searchable" do="search next" key-only="true"/>
+		<button key="accept" label="{host_map.accept}" side="right" if="host_map.can_select" do="host_map select"/>
+		<button key="back" label="BACK" side="right" do="host_map back"/>
+	</buttons>
+</screen>

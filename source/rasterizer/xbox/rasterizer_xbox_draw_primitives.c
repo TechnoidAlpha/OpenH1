@@ -781,7 +781,12 @@ long _rasterizer_dynamic_vertices_new(
 
 	if (count>0)
 	{
-		if (group->vertex_count<group->maximum_vertex_count-count &&
+		/* port: align dynamic_unlit allocations to 4-vertex quad boundaries so odd-point
+		 * contrails/lightning never misalign subsequent sprite quads against texcoord_stream */
+		long start_index = type == _rasterizer_vertex_type_dynamic_unlit ?
+			((group->vertex_count + 3) & ~3) : group->vertex_count;
+
+		if (start_index<group->maximum_vertex_count-count &&
 			dynamic_vertices.buffer_count<RASTERIZER_MAXIMUM_DYNAMIC_VERTEX_BUFFERS-1)
 		{
 			struct dynamic_vertex_buffer *dynamic_vertex_buffer;
@@ -790,9 +795,9 @@ long _rasterizer_dynamic_vertices_new(
 			dynamic_vertex_buffer_index = dynamic_vertices.buffer_count;
 			dynamic_vertex_buffer = &dynamic_vertices.buffers[dynamic_vertices.buffer_count];
 			dynamic_vertex_buffer->type = type;
-			dynamic_vertex_buffer->vertex_start_index = group->vertex_count;
+			dynamic_vertex_buffer->vertex_start_index = start_index;
 			dynamic_vertex_buffer->vertex_count = count;
-			group->vertex_count += count;
+			group->vertex_count = start_index + count;
 			dynamic_vertices.buffer_count++;
 
 			if (rasterizer_debug_options.statistics_mode==_rasterizer_stats_geometry)

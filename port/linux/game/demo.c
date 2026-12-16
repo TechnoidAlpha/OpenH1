@@ -109,6 +109,7 @@ the code, and another's may part from it at the first tick.
 #include "halo_keyboard.h"
 #include "sim_rate.h"
 #include "practice.h"
+#include "photo_mode.h"
 #include "../src/demo_files.h"
 
 #include <pthread.h>
@@ -4082,8 +4083,13 @@ faster and crouching slower, jumping pauses */
 static void demo_playback_controls(
 	void)
 {
-	unsigned long held = halo_keyboard_actions(0);
-	unsigned long pressed = held & ~demo_player.controls_held;
+	unsigned long held;
+	unsigned long pressed;
+
+	if (photo_mode_active())
+		return;
+	held = halo_keyboard_actions(0);
+	pressed = held & ~demo_player.controls_held;
 
 	demo_player.controls_held = held;
 	if (!pressed || !demo_player.started)

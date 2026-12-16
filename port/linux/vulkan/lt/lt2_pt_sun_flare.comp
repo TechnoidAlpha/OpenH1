@@ -1,0 +1,155 @@
+// LT2_PT_SUN_FLARE.COMP
+//
+// Native-resolution procedural HDR optical sun corona, 6-blade aperture starburst, subtle
+// anamorphic streak, and multi-coated chromatic lens ghosts for pure PT mode. Runs post-DLSS
+// and pre-tone-map in linear HDR so highlights roll off cleanly on both SDR and HDR displays
+// without temporal smearing or 2001 low-res BMP banding.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 corners; uvec4 flags;
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_SUN_FLARE_BUF    lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
+#define LT2_SUN_FLARE_TARGET (LT2_IMAGE_OWN_EFFECTS + 1)
+#define LT2_SUN_FLARE_BLOOM  (LT2_IMAGE_OWN_EFFECTS + 2)
+
+// Soft anti-aliased hexagonal bokeh disc (aspect-corrected delta in NDC).
+float hex_disc(vec2 d, float radius, float soft)
+{
+    vec2 p = abs(d);
+    float hex = max(p.x * 0.8660254 + p.y * 0.5, p.y);
+    return 1.0 - smoothstep(radius - soft, radius + soft, hex);
+}
+
+// Thin anti-aliased circular optical ghost ring.
+float ghost_ring(vec2 d, float radius, float width)
+{
+    float r = length(d);
+    float x = abs(r - radius) / max(width, 1.0e-4);
+    return exp(-x * x);
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.corners.xy;
+    if (any(greaterThanEqual(pixel, own.corners.zw)))
+        return;
+
+    vec2 vp_size = vec2(max(own.corners.zw - own.corners.xy, ivec2(1)));
+    vec2 uv = (vec2(pixel - own.corners.xy) + 0.5) / vp_size;
+    vec3 add = vec3(0.0);
+
+    // Native-resolution linear-HDR optical emissive bloom (from 5-mip Jimenez pyramid).
+    if (own.flags.x != 0u)
+    {
+        vec3 bloom = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv, 0.0).rgb;
+        if (!any(isnan(bloom)) && !any(isinf(bloom)))
+            add += max(bloom, vec3(0.0)) * 0.048;
+    }
+
+    float vis = own.flags.y != 0u ? uintBitsToFloat(LT2_SUN_FLARE_BUF[3]) : 0.0;
+    float on_screen = own.flags.y != 0u ? uintBitsToFloat(LT2_SUN_FLARE_BUF[10]) : 0.0;
+    if (vis > 1.0e-4 && on_screen > 1.0e-4)
+    {
+        vec3 flare_col = uintBitsToFloat(uvec3(
+            LT2_SUN_FLARE_BUF[4], LT2_SUN_FLARE_BUF[5], LT2_SUN_FLARE_BUF[6]));
+        vec2 sun_ndc = uintBitsToFloat(uvec2(LT2_SUN_FLARE_BUF[8], LT2_SUN_FLARE_BUF[9]));
+        if (!any(isnan(flare_col)) && !any(isnan(sun_ndc)))
+        {
+            float aspect = vp_size.x / vp_size.y;
+            vec2 ndc = uv * 2.0 - 1.0;
+
+            // Aspect-corrected vector from sun center (vertical height = 2.0 NDC units).
+            vec2 d_sun = (ndc - sun_ndc) * vec2(aspect, 1.0);
+            float r = length(d_sun);
+            vec3 sun_add = vec3(0.0);
+
+            // 1. Intense HDR solar core + physical Mie atmospheric aureole + subtle chromatic corona ring.
+            float core = exp(-r * r / (0.017 * 0.017)) * 4.2;
+            float inner_glow = 1.15 / pow(1.0 + r / 0.028, 2.35);
+            float mie_halo = 0.28 / pow(1.0 + r / 0.14, 2.0);
+            // Warm-core to slightly cool outer atmospheric scattering tint.
+            vec3 core_tint = mix(vec3(1.08, 1.02, 0.94), vec3(0.92, 0.98, 1.08), clamp(r * 2.8, 0.0, 1.0));
+            sun_add += flare_col * core_tint * (core + inner_glow + mie_halo);
+
+            // Faint prismatic atmospheric corona ring around the sun.
+            vec3 corona_ring = vec3(
+                ghost_ring(d_sun, 0.118, 0.026),
+                ghost_ring(d_sun, 0.112, 0.024),
+                ghost_ring(d_sun, 0.106, 0.023)) * 0.055;
+            sun_add += flare_col * corona_ring;
+
+            // 2. Crisp 6-blade optical aperture starburst (with gentle 12-blade harmonic & radial falloff).
+            float theta = atan(d_sun.y, d_sun.x);
+            float sun_spin = 0.22 + (sun_ndc.x * 0.12 - sun_ndc.y * 0.08);
+            float blades6 = pow(abs(cos(3.0 * (theta + sun_spin))), 96.0);
+            float blades12 = pow(abs(cos(6.0 * (theta + sun_spin + 0.26))), 64.0);
+            float star_env = exp(-r * 14.5) * (1.0 - exp(-r * 45.0));
+            vec3 star_chroma = vec3(
+                0.95 + 0.15 * sin(r * 26.0),
+                1.0,
+                0.95 + 0.15 * sin(r * 26.0 + 2.1));
+            sun_add += flare_col * star_chroma * (blades6 * 0.22 + blades12 * 0.06) * star_env;
+
+            // 3. Tasteful, thin optical anamorphic horizontal streak (anchored at sun).
+            float streak_y = exp(-abs(d_sun.y) * 78.0);
+            float streak_x = exp(-abs(d_sun.x) * 3.2);
+            float streak_y2 = exp(-abs(d_sun.y) * 24.0) * exp(-abs(d_sun.x) * 6.5);
+            vec3 streak_col = mix(flare_col, flare_col * vec3(0.82, 0.94, 1.18), 0.35);
+            sun_add += streak_col * (streak_y * streak_x * 0.32 + streak_y2 * 0.09);
+
+            // 4. Multi-coated chromatic lens ghosts along the optical axis (sun -> center -> opposite).
+            // Gently attenuated when the sun is dead-center or off-frame so ghosts stay clean and never
+            // obscure the aiming reticle.
+            float sun_rad = length(sun_ndc);
+            float ghost_fade = on_screen * smoothstep(0.05, 0.30, sun_rad) * smoothstep(1.65, 0.95, sun_rad);
+            if (ghost_fade > 1.0e-4)
+            {
+                vec3 ghosts = vec3(0.0);
+
+                // Ghost 1: subtle warm-amber soft hex between sun and center (t = 0.45)
+                vec2 g1 = (ndc - sun_ndc * 0.45) * vec2(aspect, 1.0);
+                ghosts += vec3(1.10, 0.85, 0.62) * hex_disc(g1, 0.048, 0.018) * 0.030;
+
+                // Ghost 2: crisp small teal-emerald hex near opposite side of center (t = -0.32)
+                vec2 g2 = (ndc + sun_ndc * 0.32) * vec2(aspect, 1.0);
+                ghosts += vec3(0.42, 1.05, 0.88) * hex_disc(g2, 0.034, 0.009) * 0.048;
+
+                // Ghost 3: multi-coated chromatic ring (t = -0.68) with subtle RGB radial dispersion
+                vec2 g3_r = (ndc + sun_ndc * 0.66) * vec2(aspect, 1.0);
+                vec2 g3_g = (ndc + sun_ndc * 0.69) * vec2(aspect, 1.0);
+                vec2 g3_b = (ndc + sun_ndc * 0.72) * vec2(aspect, 1.0);
+                ghosts += vec3(
+                    ghost_ring(g3_r, 0.092, 0.011) * 0.95,
+                    ghost_ring(g3_g, 0.088, 0.010) * 1.00,
+                    ghost_ring(g3_b, 0.084, 0.010) * 1.15) * 0.045;
+                ghosts += vec3(0.55, 0.85, 1.15) * hex_disc(g3_g, 0.084, 0.025) * 0.014;
+
+                // Ghost 4: tiny sharp magenta-violet secondary lens bounce (t = -1.08)
+                vec2 g4 = (ndc + sun_ndc * 1.08) * vec2(aspect, 1.0);
+                ghosts += vec3(0.92, 0.58, 1.15) * hex_disc(g4, 0.024, 0.007) * 0.042;
+
+                // Ghost 5: large faint outer chromatic halo ring (t = -1.35)
+                vec2 g5 = (ndc + sun_ndc * 1.35) * vec2(aspect, 1.0);
+                ghosts += vec3(
+                    ghost_ring(g5, 0.145, 0.016) * 1.05,
+                    ghost_ring(g5, 0.138, 0.015) * 0.88,
+                    ghost_ring(g5, 0.131, 0.015) * 0.72) * 0.032;
+
+                sun_add += flare_col * ghosts * ghost_fade;
+            }
+
+            add += sun_add * on_screen;
+        }
+    }
+
+    if (!any(greaterThan(add, vec3(1.0e-5))))
+        return;
+
+    vec4 screen = texelFetch(lt2_float[LT2_SUN_FLARE_TARGET], pixel, 0);
+    vec3 linear = pow(max(screen.rgb, vec3(0.0)), vec3(2.2)) + max(add, vec3(0.0));
+    vec3 out_rgb = pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2));
+    imageStore(lt2_float_out[LT2_SUN_FLARE_TARGET], pixel, vec4(out_rgb, screen.a));
+}

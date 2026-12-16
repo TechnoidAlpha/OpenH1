@@ -281,18 +281,15 @@
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_label"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_spinner" x="188"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_seg0" x="188" y="1"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_seg1" x="298" y="1"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_seg2" x="408" y="1"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_seg1" x="258" y="1"/>
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/labels" string_index="19" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_seg0" type="text" controller="1" width="106" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="OFF" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_seg0" type="text" controller="1" width="66" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="OFF" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_seg1" type="text" controller="1" width="106" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="WORLD" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_seg1" type="text" controller="1" width="66" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="WORLD" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_seg2" type="text" controller="1" width="106" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="RAY TRACED" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
-	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="OFF|WORLD|RAY TRACED" setting="display.ambient_occlusion" values="off|world|ray_traced" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/ambient_occlusion_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="OFF|WORLD" setting="display.ambient_occlusion" values="off|world" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
 		<on event="created" run="port setting load"/>
 		<on event="a" run="port setting segment"/>
 	</widget>
@@ -356,7 +353,7 @@
 		<string text=""/>
 		<string text="Full draws at your screen's resolution. Below 100% draws fewer pixels, scaled up sharply: a steadier frame rate. Above 100% draws more, scaled down: smoother, for over twice the work at 150%. Xbox draws 640x480."/>
 		<string text="Auto draws 67% while Apple MetalFX upscales, and Full without it. Full draws at your screen's resolution. Below 100% draws fewer pixels, scaled up: a steadier frame rate. Above 100% draws more, scaled down. Xbox draws 640x480. The HUD and menus are always sharp."/>
-		<string text="Auto: with DLSS and ray-traced lighting, NVIDIA's pick for your screen (Quality to 1440p, Performance to 4K), else Full. Full draws at your screen's resolution. Xbox draws 640x480."/>
+		<string text="Auto: with FSR or DLSS, Quality (67%), or with Path Tracing scaled for your screen (Quality to 1440p, Performance to 4K); without an upscaler, Full. Full draws at your screen's resolution (DLAA / Native AA with an upscaler). Xbox draws 640x480."/>
 		<string text="Smooths jagged edges. On a computer SMAA looks as good as MSAA for much less of the graphics card, and an Upscaler (Frame Rate &amp; Sync) can look better still. MSAA is best on phones and in VR."/>
 		<string text="Smooths jagged edges. On a computer SMAA looks as good as MSAA for much less of the graphics card, and an Upscaler (Frame Rate &amp; Sync) can look better still. MSAA is best on phones and in VR."/>
 		<string text="Smooths jagged edges. On a computer SMAA looks as good as MSAA for much less of the graphics card, and an Upscaler (Frame Rate &amp; Sync) can look better still. MSAA is best on phones and in VR."/>
@@ -369,11 +366,11 @@
 		<string text="Makes a map's shaders while it loads, so that none is made in play and the game never stops to make one.|Off makes each the first time it is drawn, which that frame waits for."/>
 		<string text=""/>
 		<string text="How sharp the shadows of characters, vehicles and weapons are. Xbox is the original's soft, blocky shadow; each step up is crisper, and costs a little more of the graphics card."/>
-		<string text="Adds fine shadows where characters and vehicles touch the ground and walls. Does nothing where Ray Traced Shadows are on, which already trace them."/>
+		<string text="Adds fine shadows where characters and vehicles touch the ground and walls."/>
 		<string text="Lights characters and weapons smoothly, without the flat facets of the Xbox's lighting, at a small cost."/>
 		<string text="Filters the level's baked lighting smoothly, so that its coarse texels don't show as stair steps on walls and floors at high resolutions.|Off filters it as the Xbox did."/>
 		<string text="Enhanced: plasma bolts, muzzle flashes and blasts light their surroundings smoothly, with a glow. Classic lights them as the Xbox did.|Classic for everyone in a Pro 2v2 game; yours again after it."/>
-		<string text="World: soft shade where characters, vehicles and scenery meet the level and each other, from the level's shape; the levels keep their own lighting. Ray Traced: the shade of characters and vehicles traced by the graphics card, where it can (else World).|Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion."/>
+		<string text="World: soft shade where characters, vehicles and scenery meet the level and each other, from the level's shape; the levels keep their own lighting.|Off while Path Tracing is on: it traces its own shadows and occlusion."/>
 		<string text="Shields light their surroundings as they flare, in the shield's own color. Online: the host's choice.|Off in Pro 2v2 games, for everyone."/>
 		<string text="Light Show: the shields' glow reaches three times as far, and is brighter. Online: the host's choice.|Default in Pro 2v2 games, for everyone."/>
 	</strings>

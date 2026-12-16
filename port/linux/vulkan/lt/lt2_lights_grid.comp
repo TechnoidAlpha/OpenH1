@@ -1,0 +1,507 @@
+// LT2_LIGHTS_GRID.COMP
+//
+// lt2, lane D: GPU-computed 128x128x64 changing-light world grid (xgpu_vulkan_lt2_lights.c,
+// xgpu_vulkan_lt2_lights_grid.h). Each 4x4x4 workgroup (64 threads) processes one 16x16x16 wu
+// brick: cooperatively culls up to 512 active changing lights against the brick's cell AABB and
+// world-space bounding box into shared memory, fast-exits empty bricks, then computes exact
+// per-cell reach, top-32 strongest lights (preserving highest-priority explicit flashlight),
+// 31-bit integer PT importance-sampling CDF, and writes LT2_IMAGE_OWN_LIGHTS strictly for
+// y < LT2_COOKIE_ROW (8192), never touching the cookie/falloff rows at y >= 8192.
+//
+// Input buffer LT2_BUFFER_OWN_LIGHTS + 0: active_count compact 64-byte (16-word) light descriptors:
+//   words  0..3 : pos.xyz, reach
+//   words  4..7 : axis.xyz, meta (bits 0..9 slot, 10..12 shape, 13..14 prop_kind, 15 has_gel, 16 is_flashlight)
+//   words  8..11: lum, floor2, inv_range2, rad
+//   word  12    : aux (line_h for LINE, gel_cos for has_gel, cone_cos for SPOT without gel, else 0)
+//   words 13..15: packed int16 cell AABB (min | (max << 16)) for x, y, z
+// Output buffer LT2_LISTS_BUFFER (LT2_BUFFER_OWN_LIGHTS + 2): words[0] is the bump allocator cursor
+// (reset to 1u before dispatch); per-cell lists written starting at allocated offset `first`.
+
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define LT2_OWN ivec4 origin_count; uvec4 flags_cap;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+#define LT2_GRID_META_BUFFER (LT2_BUFFER_OWN_LIGHTS + 0)
+#define MAX_ACTIVE_LIGHTS 1024u
+#define MAX_CELL_LIGHTS 32u
+#define LT2_CELL_MARGIN 0.06
+#define CELL_RADIUS (0.8660254037844386 * (LT2_CELL + 2.0 * LT2_CELL_MARGIN))
+
+shared uint s_brick_count;
+shared uint s_brick_idx[MAX_ACTIVE_LIGHTS];
+shared uint s_brick_submask[MAX_ACTIVE_LIGHTS];
+shared uint s_slot[64][MAX_CELL_LIGHTS];
+shared float s_str[64][MAX_CELL_LIGHTS];
+
+bool grid_sphere_cone(vec3 s, float r, vec3 a, vec3 f, float cosine)
+{
+    if (cosine <= -1.0)
+        return true;
+    vec3 v = s - a;
+    float d2 = dot(v, v);
+    if (d2 <= r * r)
+        return true;
+    float d = sqrt(d2);
+    float ct = clamp(dot(v, f) / d, -1.0, 1.0);
+    float st = sqrt(max(1.0 - ct * ct, 0.0));
+    float sb = r / d;
+    float cb = sqrt(max(1.0 - sb * sb, 0.0));
+    return ct >= cb || ct * cb + st * sb >= cosine;
+}
+
+void grid_insert_candidate(uint tid, inout uint count, uint packed, float strength)
+{
+    if (count < MAX_CELL_LIGHTS)
+    {
+        s_slot[tid][count] = packed;
+        s_str[tid][count] = strength;
+        count++;
+        return;
+    }
+    uint worst = 0u;
+    float worst_s = s_str[tid][0];
+    uint worst_slot = s_slot[tid][0] & 0xffffu;
+    for (uint k = 1u; k < MAX_CELL_LIGHTS; k++)
+    {
+        float ks = s_str[tid][k];
+        uint kslot = s_slot[tid][k] & 0xffffu;
+        if (ks < worst_s || (ks == worst_s && kslot > worst_slot))
+        {
+            worst = k;
+            worst_s = ks;
+            worst_slot = kslot;
+        }
+    }
+    uint slot = packed & 0xffffu;
+    if (strength > worst_s || (strength == worst_s && slot < worst_slot))
+    {
+        s_slot[tid][worst] = packed;
+        s_str[tid][worst] = strength;
+    }
+}
+
+void main()
+{
+    uint tid = gl_LocalInvocationIndex;
+    if (tid == 0u)
+        s_brick_count = 0u;
+    barrier();
+
+    ivec3 brick_min_c = own.origin_count.xyz + ivec3(gl_WorkGroupID.xyz) * 4;
+    ivec3 brick_max_c = brick_min_c + ivec3(3);
+    vec3 brick_low = vec3(brick_min_c) * LT2_CELL - LT2_CELL_MARGIN;
+    vec3 brick_high = vec3(brick_max_c + 1) * LT2_CELL + LT2_CELL_MARGIN;
+    uint active_count = min(uint(max(own.origin_count.w, 0)), MAX_ACTIVE_LIGHTS);
+
+    for (uint i = tid; i < active_count; i += 64u)
+    {
+        uint base = i * 16u;
+        uint bx = lt2_buffers[LT2_GRID_META_BUFFER].words[base + 13u];
+        uint by = lt2_buffers[LT2_GRID_META_BUFFER].words[base + 14u];
+        uint bz = lt2_buffers[LT2_GRID_META_BUFFER].words[base + 15u];
+        ivec3 bmin = ivec3(bitfieldExtract(int(bx), 0, 16), bitfieldExtract(int(by), 0, 16),
+            bitfieldExtract(int(bz), 0, 16));
+        ivec3 bmax = ivec3(bitfieldExtract(int(bx), 16, 16), bitfieldExtract(int(by), 16, 16),
+            bitfieldExtract(int(bz), 16, 16));
+        if (any(lessThan(brick_max_c, bmin)) || any(greaterThan(brick_min_c, bmax)))
+            continue;
+
+        vec4 pos_reach = uintBitsToFloat(uvec4(
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 0u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 1u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 2u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 3u]));
+        uint meta = lt2_buffers[LT2_GRID_META_BUFFER].words[base + 7u];
+        uint shape = (meta >> 10u) & 7u;
+        if (shape != uint(LT2_LIGHT_LINE))
+        {
+            vec3 q = clamp(pos_reach.xyz, brick_low, brick_high);
+            vec3 dv = pos_reach.xyz - q;
+            if (dot(dv, dv) >= pos_reach.w * pos_reach.w)
+                continue;
+        }
+        // Compute 8-bit 2x2x2 octant overlap mask so per-cell loops skip non-overlapping lights
+        // before fetching pos_reach/axis/meta from global memory.
+        uint submask = 0u;
+        for (uint oct = 0u; oct < 8u; oct++)
+        {
+            ivec3 smin_c = brick_min_c + ivec3(int(oct & 1u) * 2, int((oct >> 1u) & 1u) * 2, int(oct >> 2u) * 2);
+            ivec3 smax_c = smin_c + ivec3(1);
+            if (any(lessThan(smax_c, bmin)) || any(greaterThan(smin_c, bmax)))
+                continue;
+            if (shape != uint(LT2_LIGHT_LINE))
+            {
+                vec3 slow = vec3(smin_c) * LT2_CELL - LT2_CELL_MARGIN;
+                vec3 shigh = vec3(smax_c + 1) * LT2_CELL + LT2_CELL_MARGIN;
+                vec3 sq = clamp(pos_reach.xyz, slow, shigh);
+                vec3 sdv = pos_reach.xyz - sq;
+                if (dot(sdv, sdv) >= pos_reach.w * pos_reach.w)
+                    continue;
+            }
+            submask |= (1u << oct);
+        }
+        if (submask == 0u)
+            continue;
+        uint at = atomicAdd(s_brick_count, 1u);
+        if (at < MAX_ACTIVE_LIGHTS)
+        {
+            s_brick_idx[at] = i;
+            s_brick_submask[at] = submask;
+        }
+    }
+    barrier();
+
+    ivec3 c = own.origin_count.xyz + ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 m = c & ivec3(127, 127, 63);
+    ivec2 coord = ivec2(m.x, m.z * 128 + m.y);
+    uint brick_n = min(s_brick_count, MAX_ACTIVE_LIGHTS);
+    if (brick_n == 0u || any(lessThan(c, ivec3(-1023, -1023, -511))) || any(greaterThan(c, ivec3(1022, 1022, 510))))
+    {
+        imageStore(lt2_uint_out[LT2_IMAGE_OWN_LIGHTS], coord, uvec4(0u));
+        return;
+    }
+
+    vec3 low = vec3(c) * LT2_CELL - LT2_CELL_MARGIN;
+    vec3 high = vec3(c + 1) * LT2_CELL + LT2_CELL_MARGIN;
+    vec3 middle = 0.5 * (low + high);
+    uvec3 lid3 = gl_LocalInvocationID.xyz;
+    uint my_oct_bit = 1u << ((lid3.x >> 1u) | ((lid3.y >> 1u) << 1u) | ((lid3.z >> 1u) << 2u));
+
+    uint count = 0u;
+    bool has_flash = false;
+    uint flash_slot = 0u;
+    uint flash_prop = 0u;
+    float flash_str = -1.0;
+
+    for (uint bi = 0u; bi < brick_n; bi++)
+    {
+        if ((s_brick_submask[bi] & my_oct_bit) == 0u)
+            continue;
+        uint base = s_brick_idx[bi] * 16u;
+        uint bx = lt2_buffers[LT2_GRID_META_BUFFER].words[base + 13u];
+        uint by = lt2_buffers[LT2_GRID_META_BUFFER].words[base + 14u];
+        uint bz = lt2_buffers[LT2_GRID_META_BUFFER].words[base + 15u];
+        ivec3 bmin = ivec3(bitfieldExtract(int(bx), 0, 16), bitfieldExtract(int(by), 0, 16),
+            bitfieldExtract(int(bz), 0, 16));
+        ivec3 bmax = ivec3(bitfieldExtract(int(bx), 16, 16), bitfieldExtract(int(by), 16, 16),
+            bitfieldExtract(int(bz), 16, 16));
+        if (any(lessThan(c, bmin)) || any(greaterThan(c, bmax)))
+            continue;
+
+        vec4 pos_reach = uintBitsToFloat(uvec4(
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 0u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 1u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 2u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 3u]));
+        vec3 axis = uintBitsToFloat(uvec3(
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 4u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 5u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 6u]));
+        uint meta = lt2_buffers[LT2_GRID_META_BUFFER].words[base + 7u];
+        uint slot = meta & 0x3ffu;
+        uint shape = (meta >> 10u) & 7u;
+        uint prop_kind = (meta >> 13u) & 3u;
+        bool has_gel = ((meta >> 15u) & 1u) != 0u;
+        bool is_flashlight = ((meta >> 16u) & 1u) != 0u;
+        float aux = uintBitsToFloat(lt2_buffers[LT2_GRID_META_BUFFER].words[base + 12u]);
+
+        float d2;
+        if (shape != uint(LT2_LIGHT_LINE))
+        {
+            vec3 q = clamp(pos_reach.xyz, low, high);
+            vec3 dv = pos_reach.xyz - q;
+            d2 = dot(dv, dv);
+        }
+        else
+        {
+            vec3 b = middle;
+            vec3 q = pos_reach.xyz;
+            for (int turn = 0; turn < 4; turn++)
+            {
+                float along = clamp(dot(b - pos_reach.xyz, axis), -aux, aux);
+                q = pos_reach.xyz + axis * along;
+                b = clamp(q, low, high);
+            }
+            vec3 dv = q - b;
+            d2 = dot(dv, dv);
+        }
+        if (d2 >= pos_reach.w * pos_reach.w)
+            continue;
+
+        vec4 lfir = uintBitsToFloat(uvec4(
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 8u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 9u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 10u],
+            lt2_buffers[LT2_GRID_META_BUFFER].words[base + 11u]));
+
+        if (shape == uint(LT2_LIGHT_SPOT) || shape == uint(LT2_LIGHT_PANEL) || has_gel)
+        {
+            vec3 gel_origin = pos_reach.xyz;
+            if (has_gel || is_flashlight)
+                gel_origin = texelFetch(lt2_float[LT2_IMAGE_LIGHTS],
+                    ivec2(6, int(LT2_LIGHT_ROW_CHANGING + slot)), 0).xyz;
+            if ((shape == uint(LT2_LIGHT_SPOT) && !has_gel) || shape == uint(LT2_LIGHT_PANEL))
+            {
+                float cosine = (shape == uint(LT2_LIGHT_SPOT)) ? aux : 0.0;
+                if (!grid_sphere_cone(middle, CELL_RADIUS + lfir.w, pos_reach.xyz, axis, cosine) &&
+                    !(is_flashlight && grid_sphere_cone(middle, CELL_RADIUS, gel_origin, axis, cosine)))
+                    continue;
+            }
+            if (has_gel && !grid_sphere_cone(middle, CELL_RADIUS, gel_origin, axis, aux))
+                continue;
+        }
+
+        float profile = 1.0 / max(d2, lfir.y);
+        float x2 = d2 * lfir.z;
+        float win = 1.0 - x2 * x2;
+        win = win > 0.0 ? win * win : 0.0;
+        float strength = lfir.x * profile * win;
+        if (!(strength > 0.0))
+            strength = 0.0;
+
+        if (prop_kind >= 2u)
+        {
+            bool better = !has_flash || prop_kind > flash_prop ||
+                (prop_kind == flash_prop && (strength > flash_str || (strength == flash_str && slot < flash_slot)));
+            if (better)
+            {
+                if (has_flash)
+                    grid_insert_candidate(tid, count, flash_slot | (flash_prop << 16u), flash_str);
+                has_flash = true;
+                flash_slot = slot;
+                flash_prop = prop_kind;
+                flash_str = strength;
+            }
+            else
+                grid_insert_candidate(tid, count, slot | (prop_kind << 16u), strength);
+        }
+        else
+            grid_insert_candidate(tid, count, slot | (prop_kind << 16u), strength);
+    }
+
+    if (has_flash)
+    {
+        uint fpacked = flash_slot | (flash_prop << 16u);
+        if (count < MAX_CELL_LIGHTS)
+        {
+            s_slot[tid][count] = fpacked;
+            s_str[tid][count] = flash_str;
+            count++;
+        }
+        else
+        {
+            uint worst = 0u;
+            float worst_s = s_str[tid][0];
+            uint worst_slot = s_slot[tid][0] & 0xffffu;
+            for (uint k = 1u; k < MAX_CELL_LIGHTS; k++)
+            {
+                float ks = s_str[tid][k];
+                uint kslot = s_slot[tid][k] & 0xffffu;
+                if (ks < worst_s || (ks == worst_s && kslot > worst_slot))
+                {
+                    worst = k;
+                    worst_s = ks;
+                    worst_slot = kslot;
+                }
+            }
+            s_slot[tid][worst] = fpacked;
+            s_str[tid][worst] = flash_str;
+        }
+    }
+
+    if (count == 0u)
+    {
+        imageStore(lt2_uint_out[LT2_IMAGE_OWN_LIGHTS], coord, uvec4(0u));
+        return;
+    }
+
+    // Sort strongest-first, tie-break lower slot first (matches CPU lt2_sort_cell_entries)
+    for (uint i = 1u; i < count; i++)
+    {
+        uint cur_p = s_slot[tid][i];
+        float cur_s = s_str[tid][i];
+        uint cur_slot = cur_p & 0xffffu;
+        uint j = i;
+        while (j > 0u)
+        {
+            uint prev_p = s_slot[tid][j - 1u];
+            float prev_s = s_str[tid][j - 1u];
+            uint prev_slot = prev_p & 0xffffu;
+            if (prev_s > cur_s || (prev_s == cur_s && prev_slot < cur_slot))
+                break;
+            s_slot[tid][j] = prev_p;
+            s_str[tid][j] = prev_s;
+            j--;
+        }
+        s_slot[tid][j] = cur_p;
+        s_str[tid][j] = cur_s;
+    }
+
+    bool path_traced = own.flags_cap.x != 0u;
+    bool build_alias = path_traced && own.flags_cap.z != 0u;
+    uint words = path_traced ? (build_alias ? (3u * count + 1u) : (2u * count + 1u)) : count;
+    uint first = atomicAdd(lt2_buffers[LT2_LISTS_BUFFER].words[0], words);
+    if (first + words > own.flags_cap.y)
+    {
+        imageStore(lt2_uint_out[LT2_IMAGE_OWN_LIGHTS], coord, uvec4(0u));
+        return;
+    }
+
+    for (uint k = 0u; k < count; k++)
+        lt2_buffers[LT2_LISTS_BUFFER].words[first + k] = s_slot[tid][k] & 0xffffu;
+
+    uint head_w = 0u;
+    if (path_traced)
+    {
+        uint flashlight = 0xffffffffu;
+        uint priority = 0u;
+        int flash_idx = -1;
+        for (uint k = 0u; k < count; k++)
+        {
+            uint pk = s_slot[tid][k] >> 16u;
+            if (pk == 1u)
+                s_str[tid][k] = -1.0;
+            else if (pk >= 2u)
+            {
+                uint rank = pk - 1u;
+                if (rank > priority)
+                {
+                    priority = rank;
+                    flashlight = s_slot[tid][k] & 0xffffu;
+                    flash_idx = int(k);
+                }
+            }
+        }
+        if (flash_idx >= 0)
+            s_str[tid][flash_idx] = -1.0;
+
+        float total = 0.0;
+        uint eligible = 0u;
+        for (uint k = 0u; k < count; k++)
+        {
+            float st = s_str[tid][k];
+            if (st >= 0.0)
+            {
+                total += st;
+                eligible++;
+            }
+        }
+        lt2_buffers[LT2_LISTS_BUFFER].words[first + 2u * count] = flashlight;
+
+        float inv_total = 0.0;
+        float inv_elig = 0.0;
+        if (eligible > 0u && total > 0.0 && !isinf(total) && !isnan(total))
+        {
+            inv_total = 0.875 / total;
+            inv_elig = 0.125 / float(eligible);
+        }
+        else if (eligible > 0u)
+        {
+            inv_elig = 1.0 / float(eligible);
+        }
+
+        const uint SCALE = 0x80000000u;
+        uint avail = SCALE - eligible;
+        float prefix = 0.0;
+        uint seen = 0u;
+        uint end_val = 0u;
+        for (uint k = 0u; k < count; k++)
+        {
+            float st = s_str[tid][k];
+            if (st >= 0.0)
+            {
+                seen++;
+                prefix += st;
+                if (seen == eligible)
+                    end_val = SCALE;
+                else
+                {
+                    float frac = clamp(prefix * inv_total + float(seen) * inv_elig, 0.0, 1.0);
+                    uint next_val = seen + uint(float(avail) * frac);
+                    uint min_val = end_val + 1u;
+                    uint max_val = SCALE - (eligible - seen);
+                    end_val = clamp(next_val, min_val, max_val);
+                }
+            }
+            lt2_buffers[LT2_LISTS_BUFFER].words[first + count + k] = end_val;
+        }
+
+        if (build_alias && eligible > 0u)
+        {
+            float sc[MAX_CELL_LIGHTS];
+            float prob[MAX_CELL_LIGHTS];
+            uint alias_idx[MAX_CELL_LIGHTS];
+            uint v_small[MAX_CELL_LIGHTS];
+            uint v_large[MAX_CELL_LIGHTS];
+            uint ns = 0u, nl = 0u;
+            uint prev_end = 0u;
+            uint first_elig = 0u;
+            bool found_elig = false;
+            float fcount_over_scale = float(count) * (1.0 / 2147483648.0);
+            for (uint k = 0u; k < count; k++)
+            {
+                uint cur_end = lt2_buffers[LT2_LISTS_BUFFER].words[first + count + k];
+                uint mass = cur_end - prev_end;
+                prev_end = cur_end;
+                if (mass > 0u && !found_elig)
+                {
+                    first_elig = k;
+                    found_elig = true;
+                }
+                float s = float(mass) * fcount_over_scale;
+                sc[k] = s;
+                if (s < 1.0)
+                    v_small[ns++] = k;
+                else
+                    v_large[nl++] = k;
+            }
+            while (ns > 0u && nl > 0u)
+            {
+                uint l = v_small[--ns];
+                uint g = v_large[--nl];
+                prob[l] = sc[l];
+                alias_idx[l] = g;
+                sc[g] = (sc[g] + sc[l]) - 1.0;
+                if (sc[g] < 1.0)
+                    v_small[ns++] = g;
+                else
+                    v_large[nl++] = g;
+            }
+            while (nl > 0u)
+            {
+                uint g = v_large[--nl];
+                prob[g] = 1.0;
+                alias_idx[g] = g;
+            }
+            while (ns > 0u)
+            {
+                uint l = v_small[--ns];
+                if (sc[l] > 0.0)
+                {
+                    prob[l] = 1.0;
+                    alias_idx[l] = l;
+                }
+                else
+                {
+                    prob[l] = 0.0;
+                    alias_idx[l] = first_elig;
+                }
+            }
+            uint alias_base = first + 2u * count + 1u;
+            for (uint k = 0u; k < count; k++)
+            {
+                uint pq = uint(clamp(round(prob[k] * 65535.0), 0.0, 65535.0));
+                lt2_buffers[LT2_LISTS_BUFFER].words[alias_base + k] = (pq << 16u) | (alias_idx[k] & 0xFFFFu);
+            }
+            head_w = 0x80000000u;
+        }
+    }
+
+    uint key = uint(c.x + 1024) | (uint(c.y + 1024) << 11u) | (uint(c.z + 512) << 22u);
+    imageStore(lt2_uint_out[LT2_IMAGE_OWN_LIGHTS], coord, uvec4(key, count, first, head_w));
+}

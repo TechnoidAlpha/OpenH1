@@ -46,6 +46,8 @@ long benchmark_map_choices(int values, char const **pieces, long count, long mos
 /* each frame (main.c): begun when asked (or by halo --benchmark), measured,
 and its results written and shown */
 void benchmark_frame(int main_menu_loaded);
+/* nonzero while a benchmark or stress test is queued, running or awaiting results */
+int benchmark_active(void);
 /* the results screen's (port/assets/menus/screens/benchmark.xml, the new
 menus'): its table's rows, the source "benchmark.results" (menu_table.h),
 and its bindings' values ("benchmark.<name>", UTF-8: nonzero if it has one) */

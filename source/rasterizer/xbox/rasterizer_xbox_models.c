@@ -127,6 +127,7 @@ symbols in this file:
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
 #include "mod_materials.h" /* port: port/linux/game/mod_materials.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting */
+#include "render_enumerate.h" /* port: port/linux/game/render_enumerate.c */
 
 /* (GOAT H1: rt_export.c's, when it is linked) */
 extern void rt_export_note_self_illumination(long unique_identifier, void const *shader,
@@ -544,6 +545,7 @@ static boolean local_do_not_change_z_stencil_states = FALSE;
 static boolean local_reported_too_many_transparent_geometry_groups = FALSE;
 static boolean local_pixel_shader_dirty_flag = TRUE;
 extern boolean rasterizer_model_cortana_hack;
+extern boolean rasterizer_active_camouflage_model_pass;
 
 /* ---------- public code */
 
@@ -1790,8 +1792,11 @@ void _rasterizer_model_draw(
 				combiners (a model's, below), its draw its material's as a
 				model's is (named whatever the setting, so that a map's
 				preparation's record carries it: d3d8_device.c) */
-				halo_world_rt_material_draw(shader, shader_permutation_index, TRUE, NULL,
-					TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
+				if (!rasterizer_active_camouflage_model_pass && !local_sky_flag)
+				{
+					halo_world_rt_material_draw(shader, shader_permutation_index, TRUE, NULL,
+						TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
+				}
 				rasterizer_model_draw_environment_shader(
 					shader,
 					shader_permutation_index,
@@ -1800,7 +1805,8 @@ void _rasterizer_model_draw(
 					triangle_count,
 					vertex_buffer,
 					dynamic_vertex_buffer_index);
-				halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0); /* port: (drawn) */
+				if (!rasterizer_active_camouflage_model_pass && !local_sky_flag)
+					halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0); /* port: (drawn) */
 			}
 			else
 			{
@@ -2001,6 +2007,8 @@ void _rasterizer_model_draw(
 					shader_model->model.self_illumination_animation_period!=0.0f);
 
 				self_illumination_animation_fraction =
+					(render_enumerating && local_parameters->animation.colors) ?
+						(local_parameters->animation.colors[0].red > 0.0f ? 1.0f : 0.0f) :
 					periodic_function_evaluate(
 						shader_model->model.
 							self_illumination_animation_function,
@@ -2457,8 +2465,19 @@ void _rasterizer_model_draw(
 				drawn under render_world_ao_prepass; ~/dev/rt2-material-
 				pass.md, M2), named whatever the setting (a map's
 				preparation's record carries it: d3d8_device.c) */
-				halo_world_rt_material_draw(shader, shader_permutation_index, FALSE, NULL,
-					TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
+				if (!rasterizer_active_camouflage_model_pass && !local_sky_flag)
+				{
+					halo_world_rt_material_draw(shader, shader_permutation_index, FALSE, NULL,
+						TEST_FLAG(local_parameters->geometry_flags, _rasterizer_geometry_first_person_bit) ? 2 : 1);
+				}
+				/* port: F8 #8 4K procedural atmospheric sky planets & moons */
+				if (local_sky_flag)
+				{
+					float planet_params[8];
+
+					if (sky_planets_shader_params(shader, planet_params))
+						halo_sky_planet_draw(planet_params);
+				}
 
 				rasterizer_draw(
 					triangle_buffer,
@@ -2543,10 +2562,13 @@ void _rasterizer_model_draw(
 								vertex_buffer);
 					}
 				}
+				if (local_sky_flag)
+					halo_sky_planet_draw(NULL); /* port: (drawn) */
 				halo_hdr_draw_kind(HALO_HDR_KIND_NONE); /* port: (drawn) */
 				world_ao_cards(FALSE); /* port: (drawn) */
 				halo_rt_reflection(HALO_RT_REFLECTION_NONE); /* port: (drawn) */
-				halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0); /* port: (drawn) */
+				if (!rasterizer_active_camouflage_model_pass && !local_sky_flag)
+					halo_world_rt_material_draw(NULL, 0, FALSE, NULL, 0); /* port: (drawn) */
 			}
 
 			if (local_environment_fog_screen_flag)

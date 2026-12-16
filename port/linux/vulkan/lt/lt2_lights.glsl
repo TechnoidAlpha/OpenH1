@@ -73,6 +73,14 @@ struct Lt2LightMore
 #define LT2_LIGHT_FLAG_BLOCK_ONLY 64u
 #define LT2_LIGHT_FLAG_SKY 128u
 #define LT2_LIGHT_FLAG_LIGHTMAP 256u
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_GLOWING: its emitter glows whole, e.g. explosions,
+// fireballs, plasma bolts/grenades: XGPU_LT_LIGHT_GLOWING_EMITTER)
+#ifndef LT2_LIGHT_FLAG_GLOWING
+#define LT2_LIGHT_FLAG_GLOWING 512u
+#endif
+#ifndef LT2_GLOWING_GAIN
+#define LT2_GLOWING_GAIN 4.5
+#endif
 // (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_INSTANCES: an object's glow named by its emitter, texel 5's w its
 // glowing instance's id plus one (0 none: its emitter one no ray meets), not its owner: its holder, a held weapon's
 // owner, is lit by it and shadows it, a vehicle's legs about its glowing ring shadow it. Its rays end at its middle)
@@ -80,6 +88,9 @@ struct Lt2LightMore
 // (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_HEADLIGHT: a vehicle's lamp, a spot with a gel on a vehicle, the list's
 // XGPU_LT_LIGHT_HEADLIGHT)
 #define LT2_LIGHT_FLAG_HEADLIGHT 2048u
+// (bit 4096u is LT2_LIGHT_FLAG_STILL_COPY in lt2_pt.comp / lt2_pt_wf_common.glsl)
+// (sky directional light with a lens_flare tag in Halo's .sky: XGPU_LT_LIGHT_SUN_FLARE)
+#define LT2_LIGHT_FLAG_SUN_FLARE 8192u
 // a vehicle's headlight over its derived power (lt2_light_unshadowed) and over the game's term (lt/lt2_direct_classic.
 // glsl's lt2_light_classic): the game's lamp, classic's, is a fortieth of b30's sun on the ground ahead, as real
 // headlights are by day, and its beam and the spot it lights did not read at all where the eye is adapted to the sun;
@@ -96,8 +107,8 @@ struct Lt2LightMore
 // (the lane's w's low bit: the frame has the cookie and the falloff)
 #define LT2_LIGHTS_COOKIE_ON ((pass.lane[LT2_LANE_LIGHTS].w & 1u) != 0u)
 #define LT2_CELL 4.0
-#define LT2_GRID_WIDTH 64
-#define LT2_COOKIE_ROW 2048
+#define LT2_GRID_WIDTH 128
+#define LT2_COOKIE_ROW 8192
 #define LT2_LISTS_BUFFER (LT2_BUFFER_OWN_LIGHTS + 2)
 #define LT2_COOKIE_SIZE 80
 
@@ -198,18 +209,93 @@ uvec2 lt2_lights_at(vec3 p)
         return uvec2(0u);
     ivec3 c = clamp(ivec3(floor(p / LT2_CELL)), ivec3(-1023, -1023, -511), ivec3(1022, 1022, 510));
     uint key = uint(c.x + 1024) | uint(c.y + 1024) << 11 | uint(c.z + 512) << 22;
-    ivec3 m = c & ivec3(63, 63, 31);
-    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(m.x, m.z * 64 + m.y), 0);
+    ivec3 m = c & ivec3(127, 127, 63);
+    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(m.x, m.z * 128 + m.y), 0);
     if (head.x != key)
         return uvec2(0u);
     // (the list's first word in the lists' buffer, its count)
     return uvec2(head.z, head.y);
 }
 
+// Extended cell query returning (first, count, head_w) where head_w bit 31 indicates an O(1) Vose alias table.
+uvec3 lt2_lights_at_ex(vec3 p)
+{
+    if (pass.lane[LT2_LANE_LIGHTS].y == 0u)
+        return uvec3(0u);
+    ivec3 c = clamp(ivec3(floor(p / LT2_CELL)), ivec3(-1023, -1023, -511), ivec3(1022, 1022, 510));
+    uint key = uint(c.x + 1024) | uint(c.y + 1024) << 11 | uint(c.z + 512) << 22;
+    ivec3 m = c & ivec3(127, 127, 63);
+    uvec4 head = texelFetch(lt2_uint[LT2_IMAGE_OWN_LIGHTS], ivec2(m.x, m.z * 128 + m.y), 0);
+    if (head.x != key)
+        return uvec3(0u);
+    return uvec3(head.z, head.y, head.w);
+}
+
 // the list's index-th light's row in the lights' image (an index of lt2_lights_at's range)
 uint lt2_light_row(uint index)
 {
     return LT2_LIGHT_ROW_CHANGING + lt2_buffers[LT2_LISTS_BUFFER].words[index];
+}
+
+// PT cell lists append integer CDF endpoints and the explicitly lit flashlight's slot.
+uint lt2_changing_flashlight(uvec2 range)
+{
+    if (range.y == 0u)
+        return 0xffffffffu;
+    uint slot = lt2_buffers[LT2_LISTS_BUFFER].words[range.x + 2u * range.y];
+    return slot == 0xffffffffu ? slot : LT2_LIGHT_ROW_CHANGING + slot;
+}
+
+// Draw a further light. Each interval contains exactly its mass in the 31-bit draw.
+uint lt2_sample_changing(uvec2 range, uint random_word, out float probability)
+{
+    uint cdf = range.x + range.y;
+    uint sample_value = random_word >> 1;
+    uint low = 0u, high = range.y;
+    while (low < high)
+    {
+        uint mid = low + (high - low) / 2u;
+        if (sample_value < lt2_buffers[LT2_LISTS_BUFFER].words[cdf + mid])
+            high = mid;
+        else
+            low = mid + 1u;
+    }
+    probability = 0.0;
+    if (low == range.y)
+        return 0xffffffffu;
+    uint before = low == 0u ? 0u : lt2_buffers[LT2_LISTS_BUFFER].words[cdf + low - 1u];
+    uint mass = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + low] - before;
+    probability = float(mass) * (1.0 / 2147483648.0);
+    return lt2_light_row(range.x + low);
+}
+
+// O(1) Vose alias changing-light draw when head.w bit 31 is set; falls back cleanly to binary search otherwise.
+uint lt2_sample_changing_fast(uvec3 range_ex, uint random_word, out float probability)
+{
+    uvec2 range = range_ex.xy;
+    if (range.y == 0u)
+    {
+        probability = 0.0;
+        return 0xffffffffu;
+    }
+    if ((range_ex.z & 0x80000000u) == 0u)
+        return lt2_sample_changing(range, random_word, probability);
+    uint r_hi = random_word >> 16u;
+    uint r_lo = random_word & 0xFFFFu;
+    uint bucket = min((r_hi * range.y) >> 16u, range.y - 1u);
+    uint aword = lt2_buffers[LT2_LISTS_BUFFER].words[range.x + 2u * range.y + 1u + bucket];
+    uint pq = aword >> 16u;
+    uint chosen = (pq == 65535u || r_lo < pq) ? bucket : (aword & 0xFFFFu);
+    if (chosen >= range.y)
+    {
+        probability = 0.0;
+        return 0xffffffffu;
+    }
+    uint cdf = range.x + range.y;
+    uint before = chosen == 0u ? 0u : lt2_buffers[LT2_LISTS_BUFFER].words[cdf + chosen - 1u];
+    uint mass = lt2_buffers[LT2_LISTS_BUFFER].words[cdf + chosen] - before;
+    probability = float(mass) * (1.0 / 2147483648.0);
+    return lt2_light_row(range.x + chosen);
 }
 
 // the list's index-th light (an index of lt2_lights_at's range)
@@ -436,14 +522,22 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
         profile = e * r2 / (r2 + d2);
     }
     else
-        profile = 1.0 / max(d2, r2);
+    {
+        // Cap softening radius on expanding explosion/fireball emitters so large fireballs
+        // don't crush near-field irradiance by 4-10x.
+        float r2_soft = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ? min(r2, 0.25) : r2;
+        profile = 1.0 / max(d2, r2_soft);
+    }
     float lit = profile * max(dot(shaded, dir), 0.0) * window;
     if (lit <= 0.0)
         return vec3(0.0);
     // (the flashlight LT2_FLASHLIGHT_GAIN times its derived power: the game's light reads dim beside a torch
-    // ray-traced, and the view's eye adaptation (lt2_final.comp's exposure) takes the hot spot close up)
+    // ray-traced, and the view's eye adaptation (lt2_final.comp's exposure) takes the hot spot close up;
+    // effect/explosion glowing emitters get LT2_GLOWING_GAIN so plasma detonations light walls & valleys)
     float gain = (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_GAIN :
-        (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_GAIN : 1.0;
+        (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_GAIN :
+        ((m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u && (m.flags & LT2_LIGHT_FLAG_PROJECTILE) == 0u) ? LT2_GLOWING_GAIN :
+        1.0;
     return l.colour.rgb * (lit * gain) * lt2_light_gel(l, m, p);
 }
 

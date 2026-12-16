@@ -113,6 +113,7 @@ symbols in this file:
 #include "touch_cinematic.h" /* port: port/linux/game/touch_cinematic.c */
 #include "subtitles.h" /* port: port/linux/game/subtitles.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
+#include "photo_mode.h" /* port: photo mode */
 
 /* ---------- constants */
 
@@ -397,6 +398,13 @@ union argb_color *interface_get_rgb_color(
 void interface_draw_fullscreen_overlays(
 	void)
 {
+	/* port: photo mode */
+	if (photo_mode_active())
+	{
+		stats_log_tick();
+		photo_mode_draw_overlay();
+		return;
+	}
 	cinematic_render();
 	/* port: the touchscreen's skip button, in the letterbox's bar
 	(port/linux/game/touch_cinematic.c) */
@@ -754,7 +762,7 @@ static void interface_draw_weapon_screen_effect(
 void interface_draw_screen(
 	void)
 {
-	if (render.local_player_index == NONE)
+	if (render.local_player_index == NONE || photo_mode_active()) /* port: photo mode */
 		return;
 
 	interface_draw_weapon_screen_effect(); /* port: (above) */

@@ -56,14 +56,23 @@
 // first low, as the triangles' materials), 0xFFFF unknown; 0 none (gpu-feed lane: the structure is one instance
 // spanning every cluster)
 #define SCENE_MESH_CLUSTERS 0u
-// words 1-3: reserved
-#define SCENE_MESH_RESERVED 1u
+// word 1: total triangles in mesh (opaque + alpha)
+#define SCENE_MESH_TRI_COUNT 1u
+// word 2: object-space bounding sphere centre xy packed as packHalf2x16(vec2(centre.x, centre.y))
+#define SCENE_MESH_BOUNDS_XY 2u
+// word 3: object-space bounding sphere centre z and conservative radius packed as packHalf2x16(vec2(centre.z, radius))
+#define SCENE_MESH_BOUNDS_ZR 3u
 
 // ---------- SCENE_INSTANCE: one a built instance (rayQueryGet...InstanceIdEXT, the scene's built order), 16 words
 // at SCENE_INSTANCE_OFFSET + copy * SCENE_INSTANCE_COPY + id * SCENE_INSTANCE_WORDS; the current copy's start a
-// pass's uniform, as the colours' is.
+// pass's uniform, as the colours' is. Immediately following the SCENE_INSTANCES_MOST current records inside each copy
+// is SCENE_INSTANCE_PREV (16 words per built instance) holding previous-frame transform + skinned offset for motion
+// vectors (offsets 0..15 of SCENE_INSTANCE are unchanged for 100% backwards compatibility).
 #define SCENE_INSTANCE_WORDS 16u
-#define SCENE_INSTANCE_COPY (SCENE_INSTANCES_MOST * SCENE_INSTANCE_WORDS)
+#define SCENE_INSTANCE_PREV_WORDS 16u
+#define SCENE_INSTANCE_CURR_WORDS (SCENE_INSTANCES_MOST * SCENE_INSTANCE_WORDS)
+#define SCENE_INSTANCE_PREV_LOCAL_OFFSET SCENE_INSTANCE_CURR_WORDS
+#define SCENE_INSTANCE_COPY (SCENE_INSTANCE_CURR_WORDS + SCENE_INSTANCES_MOST * SCENE_INSTANCE_PREV_WORDS)
 #define SCENE_INSTANCE_OFFSET (SCENE_MESH_OFFSET + SCENE_MESHES * SCENE_MESH_WORDS)
 // words 0-11: its object-to-world transform this frame, row-major 3x4, as given (bindless lane: the bounce's
 // reorder carries an instance id instead of to_world)
@@ -82,6 +91,25 @@
 // positions, normals and tangents in the hit table, which a skinned mesh's are at rest)
 #define SCENE_INSTANCE_SKINNED 15u
 
+// ---------- SCENE_INSTANCE_PREV: per-built-instance previous-frame motion history inside each scene copy at
+// SCENE_INSTANCE_OFFSET + copy * SCENE_INSTANCE_COPY + SCENE_INSTANCE_PREV_LOCAL_OFFSET + id * SCENE_INSTANCE_PREV_WORDS.
+// Previous-frame skinned vertices live in the double-buffered hit set SSBO at set 1, binding 3 (hit_skinned_prev)
+// at offset (SCENE_INSTANCE_PREV_SKINNED - 1u).
+// words 0-11: previous-frame object-to-world transform, row-major 3x4 (equals current transform on first frame)
+#define SCENE_INSTANCE_PREV_TRANSFORM 0u
+// word 12: previous-frame skinned output word offset plus 1 in hit_skinned_prev (set 1, binding 3), or 0 if rigid
+#define SCENE_INSTANCE_PREV_SKINNED 12u
+// word 13: previous-frame flags (SCENE_INSTANCE_PREV_*_BIT)
+#define SCENE_INSTANCE_PREV_FLAGS 13u
+// word 14: mesh id | (kind << 16), where kind is 0=structure, 1=model, 2=first_person, 3=glow/non-primary
+#define SCENE_INSTANCE_PREV_MESH_KIND 14u
+// word 15: owner custom index, matching inputs.w
+#define SCENE_INSTANCE_PREV_OWNER 15u
+#define SCENE_INSTANCE_PREV_RESERVED0 SCENE_INSTANCE_PREV_MESH_KIND
+#define SCENE_INSTANCE_PREV_RESERVED1 SCENE_INSTANCE_PREV_OWNER
+// bit 0: instance matched a previous-frame entry by SCENE_INSTANCE_OBJECT (0 on first frame, where prev == curr)
+#define SCENE_INSTANCE_PREV_VALID_BIT 1u
+
 // its flags:
 // (engine-still) its nodes can never move, from the tags: structure; scenery, sound scenery or a light fixture with
 // no animation graph, not named by the scripts, attached to nothing, its device groups (if any) changed by nothing.
@@ -96,7 +124,10 @@
 // (gpu-feed) every triangle of its mesh is opaque (no alpha-tested or transparent material): committed by the RT
 // cores in hardware, no candidate goes back to the shader
 #define SCENE_INSTANCE_OPAQUE_BIT 8u
-// (bits 4-15 free; 16-31 reserved for the owners above in this order: engine-still 16-19, gpu-feed 20-23,
+// Bits 4-15 of a GLOW mesh hold its original submitted instance index, the key to its current draw records.
+#define SCENE_INSTANCE_GLOW_INDEX_SHIFT 4u
+#define SCENE_INSTANCE_GLOW_INDEX_MASK 0xfffu
+// (16-31 reserved for the owners above in this order: engine-still 16-19, gpu-feed 20-23,
 // bindless 24-27)
 
 // the words the records take for a number of scenes' copies (xgpu_vulkan_rt.c's RT_HIT_DATA after them)

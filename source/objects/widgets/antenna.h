@@ -113,6 +113,10 @@ void antenna_render(
 	long antenna_index,
 	struct render_lighting const *lighting,
 	struct render_animation const *animation);
+/* port: (port/linux/game/render_enumerate.c) */
+struct shader_effect_definition;
+void antenna_port_enumerate(
+	void (*draw)(long bitmap_group_index, struct shader_effect_definition const *shader));
 
 /* ---------- globals */
 

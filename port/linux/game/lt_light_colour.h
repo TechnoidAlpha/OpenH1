@@ -56,6 +56,13 @@ includes it too (with its powf, the game's own).
 /* the radiosity tool's powers in the pass's units: 1 / pi (above) */
 #define LT_TOOL_K 0.31830989f
 
+/* The distance where a baked fixture at peak power falls to 0.0005, in world units. */
+static inline float lt_fixture_reach(float strongest)
+{
+	float reach = sqrtf(strongest / 0.0005f);
+	return reach < 2.0f ? 2.0f : reach > 60.0f ? 60.0f : reach;
+}
+
 /* the linear light's luminance (Rec. 709) */
 static inline float lt_light_luminance(float const c[3])
 {

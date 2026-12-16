@@ -13,6 +13,7 @@ as its rows, about the middle of the Xbox's. -->
 	<box x="206" y="243" width="226" align="middle">
 		<list focus="resume">
 			<item id="resume" label="RESUME GAME" do="close"/>
+			<item id="photo_mode" label="PHOTO MODE" if="photo.available" do="pause photo mode"/>
 			<item id="settings" label="SETTINGS" do="open settings"/>
 			<item id="chapters" label="CHAPTERS" if="pause.chapters" do="pause chapters"/>
 			<item id="host" label="HOST CONTROLS" if="pause.host_controls" do="open host controls"/>

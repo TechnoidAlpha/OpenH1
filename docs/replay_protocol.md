@@ -254,6 +254,13 @@ as `frame`'s seek. With `"hold": H` instead, frame `n` played exactly and then h
 reset unless `"reset": true`) for H plays in all. The last play's picture is kept (and every `"every"`th), as
 `dir/rt_<n>_<k>.png` (`.qoi` with `"image": "qoi"`) or inline (`"compress"`).
 
+With the Vulkan `pt_mean` capability, `HALO_PT=1` and `HALO_PT_REFERENCE=1`, a fixed single-view hold accepts
+`"pt_mean": true`. The GPU averages each pixel's diffuse and specular light separately in RGBA32F before the
+usual material composition and display mapping. Seeking and warmup finish before sampling. The mean covers
+the last `last` plays, or the entire hold if omitted. The reply reports `pt_mean_plays`, the number actually
+composited in the last picture. Each measured play resets the display's temporal antialiasing and upscaler
+history. `rt_view` can also accumulate the individual raw light samples in that request.
+
 `stats` measures the last `last` plays (default 20), as `tools/rt2_stability.py` does: the presented picture's
 sRGB decoded to linear light, Rec. 709 luminance. `mean`: the plays' and pixels' mean luminance; `rgb`: the linear
 colour's means; `temporal_std`: each pixel's standard deviation over the plays, its p50 and p99, absolute and

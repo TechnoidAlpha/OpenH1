@@ -1,0 +1,96 @@
+// LT2_PT_PRIMARY_SHADE.COMP
+//
+// Unified VisBuf decoder shared by BOTH #6 Primary-Ray PT and #4 GPU-Driven VisBuf:
+// reads uvec2(built_instance_id + 1, prim_id) from RG32_UINT visbuf (skipping sky and
+// already-rasterized FP weapon where vis.x == 0) and evaluates the full surface via
+// lt/pt_eval_surface.glsl into all 5 G-buffer targets.
+
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+#define HIT_TEXTURES 512u
+#define MATERIAL_NO_HITS
+#define MATERIAL_PT (primary_u.counts.z != 0u)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
+{
+    vec4 camera[4];
+    ivec4 corners;
+    ivec4 rectangle;
+    uvec4 scene_at;
+    vec4 world_to_clip[4];
+    vec4 prev_world_to_clip[4];
+    vec4 frustum[6];
+    vec4 depth_motion;
+    uvec4 counts;
+} primary_u;
+
+layout(set = 0, binding = 2, rgba32ui) uniform writeonly uimage2D out_inputs;
+layout(set = 0, binding = 3, rgba32ui) uniform writeonly uimage2D out_guides;
+layout(set = 0, binding = 4) uniform writeonly image2D out_diffuse;
+layout(set = 0, binding = 5) uniform writeonly image2D out_specular;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D out_emission;
+layout(set = 0, binding = 9) uniform utexture2D in_visbuf;
+layout(set = 0, binding = 10, std430) readonly buffer ReliefBuffer
+{
+    vec4 entries[];
+} relief_buf;
+
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+layout(set = 1, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+layout(set = 1, binding = 2, std430) readonly buffer HitSkinned
+{
+    uint words[];
+} hit_skinned;
+layout(set = 1, binding = 3, std430) readonly buffer HitSkinnedPrev
+{
+    uint words[];
+} hit_skinned_prev;
+
+#include "camera.glsl"
+#include "material.glsl"
+#include "material_relief.glsl"
+#include "pt_eval_surface.glsl"
+
+uvec2 shade_swizzle_wg(uvec2 wg, uvec2 num_wg)
+{
+    uint linear = wg.y * num_wg.x + wg.x;
+    const uint TILE_W = 8u;
+    uint full_strips = num_wg.x / TILE_W;
+    uint full_wgs = full_strips * TILE_W * num_wg.y;
+    if (linear < full_wgs)
+    {
+        uint strip_size = TILE_W * num_wg.y;
+        uint strip = linear / strip_size;
+        uint rem = linear - strip * strip_size;
+        uint y = rem / TILE_W;
+        uint x = strip * TILE_W + (rem - y * TILE_W);
+        return uvec2(x, y);
+    }
+    uint rem = linear - full_wgs;
+    uint tail_w = max(num_wg.x - full_strips * TILE_W, 1u);
+    uint y = rem / tail_w;
+    uint x = full_strips * TILE_W + (rem - y * tail_w);
+    return uvec2(x, y);
+}
+
+void main()
+{
+    uvec2 wg = shade_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    ivec2 pixel = ivec2(wg * 8u + gl_LocalInvocationID.xy) + primary_u.rectangle.xy;
+    if (any(greaterThanEqual(pixel, primary_u.rectangle.zw)))
+        return;
+
+    uvec2 vis = texelFetch(in_visbuf, pixel, 0).xy;
+    if (vis.x == 0u)
+        return;
+
+    pt_eval_surface(pixel, vis.x - 1u, vis.y);
+}

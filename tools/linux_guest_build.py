@@ -52,7 +52,7 @@ from .build_common import (JOLT_CXX_FLAGS, JOLT_GUEST_DEFINES, JOLT_HOST_SOURCES
 from .guest_arch import ARM64_32, X32, GuestArch
 from .guest_toolchain import LLVM_VERSION, guest_toolchain
 from .ninja_syntax import Writer, escape
-from .vulkan_build import (VULKAN_DIR, dlss_addon, dlss_module, fetch_dlss_sdk, fetch_vulkan_headers,
+from .vulkan_build import (VULKAN_DIR, dlss_module, fetch_dlss_sdk, fetch_vulkan_headers,
                            fetch_ffx_bridge_files, ffx_bridge, ffx_bridge_packages, fetch_fsr4_dlls, fsr4_stage,
                            host_vulkan_renderer)
 
@@ -429,10 +429,6 @@ def _generate(n: Writer, sln: Any, target: LinuxGuest, config_path: Path, third_
     # (configure.py --dlss: the DLSS module, its runtime and license beside the game)
     dlss_outputs = (dlss_module(n, prefix, label, build, host_cc, host_cflags, vulkan_headers, third_party / "dlss")
                     if dlss else [])
-    # (... and the DLSS add-on that the game downloads, built from them: ninja dlss_addon, tools/dlss_addon.py;
-    # never in the game's package)
-    if dlss:
-        dlss_addon(n, prefix, "linux-x86_64", dlss_outputs, Path("build") / "dlss-addon")
     # (AMD FSR 4's bridge, beside the game: xgpu_vulkan_fsr4.c loads it)
     ffx_outputs = ([ffx_bridge(n, prefix, label, build, vulkan_headers, third_party / "ffx-vk-linux", ffx_packages,
                                cc)] if ffx_packages is not None else [])

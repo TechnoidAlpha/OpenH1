@@ -13,6 +13,7 @@ of the old pass's (xgpu_vulkan_lt_indirect_rays). On the render thread.
 #include <stdint.h>
 
 struct xgpu_stream_visibility_rays;
+struct xgpu_vulkan_image;
 struct xgpu_vulkan_lt2_frame;
 
 /* the lt2 frame just drawn kept (its slots, uniforms and scene), for the
@@ -28,5 +29,8 @@ int xgpu_vulkan_lt2_visibility_rays(const struct xgpu_stream_visibility_rays *ra
 /* the tests waiting traced (the frame's end: the stream's); nonzero where
 that work was recorded */
 int xgpu_vulkan_lt2_visibility_flush(void);
+/* Pure-PT procedural HDR optical sun corona & lens flare composited at native
+resolution onto target (must be storage-capable) inside corners [x0,y0,x1,y1]. */
+int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t corners[4]);
 
 #endif

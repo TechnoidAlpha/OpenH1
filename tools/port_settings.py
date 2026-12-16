@@ -819,9 +819,6 @@ FRAME_RATE = ("video_settings/frame_rate", "frame_rate_screen")
 # developers' timings and logs and the benchmark, their own page as Frame
 # Rate's is full)
 PERFORMANCE_TOOLS = ("video_settings/frame_rate/performance_tools", "performance_tools_screen")
-# (Video's EXPERIMENTAL: the features still in progress, off by default
-# (display.ray_traced_lighting); shown where one of them can be)
-EXPERIMENTAL = ("video_settings/frame_rate/experimental", "experimental_screen")
 # (display.gamma, and display.hdr's settings and the display's peak on the
 # renderers that draw it)
 BRIGHTNESS_PAGE = ("video_settings/brightness", "brightness_screen")
@@ -845,9 +842,6 @@ GYRO = ("gamepad_setup/gyro", "gyro_screen")
 # (opened from Advanced Stick Settings: each stick's reading and its circle,
 # a hand-written screen's, port/assets/menus/screens/stick_test.xml)
 STICK_TEST = "screens/stick_test"
-# the NVIDIA DLSS add-on's screen (a hand-written screen's,
-# port/assets/menus/screens/dlss_addon.xml), which Frame Rate & Sync opens
-DLSS_ADDON = "screens/dlss_addon"
 # Mods' GAME DATA (#1216: port/linux/src/game_data_page.c, port/assets/menus/
 # screens/game_data.xml): the maps' sources, each its state, ADD and OPEN
 # FOLDER, the copies run in the game
@@ -958,9 +952,9 @@ SETTINGS_NAMED_VALUE_WIDTH = 110
 # profile made and edited, menu_functions.c's settings_profile_new)
 # display.movies's help: where the movies come from (xiso.c's
 # xiso_extract_bink, with the maps; bink_import.c's, for a data root without)
-# (the note of the older ray-traced rows the ray-traced lighting supersedes,
+# (the note of the rasterizer lighting rows Path Tracing supersedes,
 # dimmed while it is on: SETTINGS_ROW_ENABLED's rt_lighting_on)
-RT_LIGHTING_SUPERSEDES = "Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion."
+RT_LIGHTING_SUPERSEDES = "Off while Path Tracing is on: it traces its own shadows and occlusion."
 MOVIES_HELP = ("Plays the Xbox's intro movie as the game starts, and its attract movies on an idle main menu. Any "
                "button skips the intro.|They are the bink folder of your Xbox disc image, copied with the maps. "
                "Without them, put the disc's bink folder beside your maps folder.")
@@ -1175,6 +1169,12 @@ PAGES = {
             ("QUALITY", "display.graphics", [("ENHANCED", "enhanced"), ("CLASSIC", "classic"), ("CUSTOM", "custom")],
              "Enhanced: smoother edges, sharper textures and shadows, smoother lighting. Classic looks as the "
              "Xbox did.|Changing one shows CUSTOM.", None),
+            # (display.ray_traced_lighting: Pure Wavefront Path Tracing, where
+            # the graphics card has ray queries: SETTINGS_ROW_WHEN)
+            ("PATH TRACING", "display.ray_traced_lighting", ON_OFF,
+             "Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS "
+             "Ray Reconstruction or AMD FSR.",
+             "desktop android"),
             # (display.battery_saver: port/linux/src/battery_saver.c)
             # (from Interface: port/linux/game/spartan_link.c's row took its place)
             ("HIGH-RES TEXT", "display.high_res_text", ON_OFF,
@@ -1190,11 +1190,6 @@ PAGES = {
             ("ADVANCED GRAPHICS ›", None, _page_screen(*ADVANCED),
              "Render resolution, anti-aliasing, texture filtering, model detail, shadows, the lighting and the "
              "shields' glow, and smooth motion.", None),
-            # (the features still in progress, their own page, EXPERIMENTAL;
-            # shown while one of them can be: SETTINGS_ROW_WHEN)
-            ("EXPERIMENTAL ›", None, _page_screen(*EXPERIMENTAL),
-             "Features still in progress, off by default: expect visual bugs and a lower frame rate.",
-             "desktop android", "experimental"),
         ],
     },
     "audio_settings": {
@@ -1643,14 +1638,6 @@ PAGES = {
             ("MCC PACKAGES ›", None, _page_screen(*MCC_PACKAGES),
              "The Master Chief Collection's maps: finding them, their campaign missions and collections, and "
              "the copies downloaded from hosts.", None),
-            # (NVIDIA DLSS's add-on, once it is installed (port/linux/src/
-            # dlss_addon.c, downloaded from Frame Rate & Sync's Upscaler): its
-            # screen, screens/dlss_addon.xml, which removes it:
-            # SETTINGS_ROW_WHEN)
-            (SECTION, "ADD-ONS"),
-            ("NVIDIA DLSS ADD-ON ›", None, DLSS_ADDON,
-             "NVIDIA DLSS, installed from its own download under NVIDIA's license, in your own folder. Open it to "
-             "see whether it runs, or to remove it.", "desktop", "dlss_addon"),
         ],
     },
     # ---- the pages the rows open
@@ -1676,11 +1663,13 @@ PAGES = {
              "resolution. Below 100% draws fewer pixels, scaled up: a steadier frame rate. Above 100% draws more, "
              "scaled down. Xbox draws 640x480. The HUD and menus are always sharp.",
              "computer", "render_resolution_metalfx"),
-            # (Vulkan with NVIDIA DLSS: its own row in the same place, AUTO
-            # first and NVIDIA's modes named: RENDER_RESOLUTIONS_DLSS)
+            # (Vulkan with AMD FSR or NVIDIA DLSS: its own row in the same
+            # place, AUTO first and standard upscaling modes named:
+            # RENDER_RESOLUTIONS_DLSS)
             ("RENDER RESOLUTION", "display.render_resolution", RENDER_RESOLUTIONS_DLSS,
-             "Auto: with DLSS and ray-traced lighting, NVIDIA's pick for your screen (Quality to 1440p, "
-             "Performance to 4K), else Full. Full draws at your screen's resolution. Xbox draws 640x480.",
+             "Auto: with FSR or DLSS, Quality (67%), or with Path Tracing scaled for your screen (Quality to "
+             "1440p, Performance to 4K); without an upscaler, Full. Full draws at your screen's resolution "
+             "(DLAA / Native AA with an upscaler). Xbox draws 640x480.",
              "computer", "render_resolution_dlss"),
             # (the best choice marked: a computer's SMAA; MSAA 2x on the
             # phones and in the headset, a row of its own in the same place:
@@ -1738,8 +1727,7 @@ PAGES = {
             # not in the headset: SETTINGS_ROW_WHEN, settings_condition_term's
             # contact_drawn)
             ("CONTACT SHADOWS", "display.contact_shadows", ON_OFF,
-             "Adds fine shadows where characters and vehicles touch the ground and walls. Does nothing where "
-             "Ray Traced Shadows are on, which already trace them.", "desktop android"),
+             "Adds fine shadows where characters and vehicles touch the ground and walls.", "desktop android"),
             ("SMOOTH LIGHTING", "display.per_pixel_lighting", ON_OFF,
              "Lights characters and weapons smoothly, without the flat facets of the Xbox's lighting, at a small "
              "cost.", None),
@@ -1752,10 +1740,9 @@ PAGES = {
              "Classic lights them as the Xbox did.|Classic for everyone in a Pro 2v2 game; yours again after it.",
              "desktop android"),
             ("AMBIENT OCCLUSION", "display.ambient_occlusion",
-             [("OFF", "off"), ("WORLD", "world"), ("RAY TRACED", "ray_traced")],
+             [("OFF", "off"), ("WORLD", "world")],
              "World: soft shade where characters, vehicles and scenery meet the level and each other, from the "
-             "level's shape; the levels keep their own lighting. Ray Traced: the shade of characters and vehicles "
-             "traced by the graphics card, where it can (else World).|" + RT_LIGHTING_SUPERSEDES, "desktop android"),
+             "level's shape; the levels keep their own lighting.|" + RT_LIGHTING_SUPERSEDES, "desktop android"),
             ("SHIELD GLOW", "display.shield_glow", ON_OFF,
              "Shields light their surroundings as they flare, in the shield's own color. Online: the host's "
              "choice.|Off in Pro 2v2 games, for everyone.", None),
@@ -1887,16 +1874,6 @@ PAGES = {
              "Apple MetalFX builds each frame from the frames before it: smooth edges, and a sharp picture at a "
              "Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop",
              "temporal_aa_metalfx"),
-            # (on an NVIDIA GPU with Vulkan while NVIDIA DLSS's add-on is not
-            # installed (port/linux/src/dlss_addon.c): its choice opens
-            # screens/dlss_addon.xml, NVIDIA's license and the download, as
-            # it is selected (menu_functions.c's dlss_addon_segment); its own
-            # row in the same place: SETTINGS_ROW_WHEN)
-            ("UPSCALER", "display.temporal_aa",
-             [("OFF", "off"), ("AMD FSR", "fsr"), ("GET DLSS", "dlss")],
-             "AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render "
-             "Resolution below 100%. Get DLSS is NVIDIA DLSS, NVIDIA's own download (about 30 MB): select it to "
-             "read its license and install it, for the next start.", "desktop", "temporal_aa_dlss_get"),
             # (display.temporal_aa_sharpness: FSR's RCAS, after FSR's and
             # MetalFX's upscale; where either is, as the Upscaler rows:
             # SETTINGS_ROW_WHEN; DLSS sharpens its own)
@@ -1917,32 +1894,10 @@ PAGES = {
              "Lowers the Render Resolution for a moment when the graphics card cannot keep up with the display, "
              "down to 50%, instead of dropping frames, and raises it again as it can. Best with an Upscaler.",
              "desktop"),
-            (SECTION, "RAY TRACING"),
-            # (display.shadows: where the graphics card has ray queries alone,
-            # SETTINGS_ROW_WHEN; Advanced Graphics and Brightness
-            # have no room: the processor's shadows' work taken off it)
-            ("RAY TRACED SHADOWS", "display.shadows", [("OFF", "classic"), ("ON", "ray_traced")],
-             "The shadows of characters and vehicles traced by the graphics card from their own shapes, soft at "
-             "the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off "
-             "draws them as the Xbox did.|" + RT_LIGHTING_SUPERSEDES,
-             "desktop android"),
+            (SECTION, "STARTUP"),
             # (port/linux/src/bink_movie.c; the help says where the movies go:
-            # MOVIES_HELP. Here, not on Video's list, which EXPERIMENTAL took
-            # the room of)
+            # MOVIES_HELP)
             ("STARTUP MOVIES", "display.movies", ON_OFF, MOVIES_HELP, None),
-        ],
-    },
-    EXPERIMENTAL[0]: {
-        "screen": EXPERIMENTAL[1], "title": "EXPERIMENTAL",
-        "rows": [
-            (SECTION, "STILL IN PROGRESS"),
-            # (display.ray_traced_lighting: the light-transport pass, off by
-            # default; where the graphics card has ray queries alone,
-            # SETTINGS_ROW_WHEN: port/linux/game/lt_lights.h)
-            ("RAY-TRACED LIGHTING", "display.ray_traced_lighting", ON_OFF,
-             "Experimental: lighting traced from the level's own lights, the flashlight and the sun. Still in "
-             "progress: expect visual bugs and a lower frame rate.",
-             "desktop android"),
         ],
     },
     PERFORMANCE_TOOLS[0]: {
@@ -2806,7 +2761,8 @@ SETTINGS_SEARCH_WORDS = {
     "nvidia": ["gpu"], "radeon": ["gpu"], "vulkan": ["gpu"], "card": ["gpu"], "graphics": ["gpu"],
     "gsync": ["vrr", "vrr_cap_margin"], "freesync": ["vrr", "vrr_cap_margin"], "vrr": ["vrr"],
     "aa": ["anti_aliasing", "anti_aliasing_msaa", "anti_aliasing_android"],
-    "shadows": ["shadow_resolution", "shadows", "contact_shadows"],
+    "shadows": ["shadow_resolution", "contact_shadows"],
+    "pathtracing": ["ray_traced_lighting"], "raytracing": ["ray_traced_lighting"],
     "ao": ["ambient_occlusion"], "ssao": ["ambient_occlusion"],
     "anisotropic": ["anisotropic_filtering"], "af": ["anisotropic_filtering"],
     "lod": ["model_detail"],
@@ -3320,7 +3276,7 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "render_resolution_dlss", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx", "temporal_aa_dlss_get",
+SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "render_resolution_dlss", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx",
 "touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
@@ -3396,9 +3352,9 @@ SETTINGS_ROW_WHEN = {
     # those the mode does not use dimmed: GOAT_ROW_ENABLED)
     "resolution": "!mode=windowed goat_menus", "window_size": "mode=windowed goat_menus",
     # (Render Resolution's AUTO where Metal has MetalFX: settings_condition_term's temporal_metalfx)
-    # (... and AUTO with NVIDIA's modes where Vulkan has DLSS: temporal_dlss)
-    "render_resolution": "!temporal_metalfx+!temporal_dlss", "render_resolution_metalfx": "temporal_metalfx",
-    "render_resolution_dlss": "temporal_dlss+!temporal_metalfx",
+    # (... and AUTO with standard upscaling modes where Vulkan has FSR or DLSS: temporal_upscale)
+    "render_resolution": "!temporal_metalfx+!temporal_upscale", "render_resolution_metalfx": "temporal_metalfx",
+    "render_resolution_dlss": "temporal_upscale+!temporal_metalfx",
     "refresh_rate": "mode=fullscreen+refresh_rates goat_menus+refresh_rates",
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)
@@ -3424,22 +3380,17 @@ SETTINGS_ROW_WHEN = {
     # with NVIDIA DLSS too where the renderer has it, its own row:
     # settings_condition_term's temporal_upscale and temporal_dlss; Metal's
     # MetalFX, temporal_metalfx; not in the headset)
-    "temporal_aa": "temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr", "temporal_aa_dlss": "temporal_dlss+!vr",
+    "temporal_aa": "temporal_upscale+!temporal_dlss+!vr", "temporal_aa_dlss": "temporal_dlss+!vr",
     "temporal_aa_metalfx": "temporal_metalfx+!vr",
     # (display.anti_aliasing's best choice marked: a computer's SMAA, the
     # phone's (iOS's) and the headset's MSAA 2x; Android's row its own)
     "anti_aliasing": "computer+!vr", "anti_aliasing_msaa": "!computer vr",
-    # (the DLSS add-on's download offered in the Upscaler row, and the add-on
-    # on Mods' page once it is installed: settings_condition_term's
-    # dlss_addon_offer and dlss_addon_installed)
-    "temporal_aa_dlss_get": "temporal_upscale+dlss_addon_offer+!temporal_dlss+!vr",
-    "dlss_addon": "dlss_addon_installed+!vr",
     "temporal_aa_sharpness": "temporal_upscale+!vr temporal_metalfx+!vr",
     # (display.frame_generation: where DLSS Frame Generation can run,
     # settings_condition_term's frame_generation_dlss; not in the headset)
     "frame_generation": "frame_generation_dlss+!vr",
     # (the renderer has ray queries: settings_condition_term's ray_queries)
-    "shadows": "ray_queries", "ray_traced_lighting": "ray_queries", "experimental": "ray_queries",
+    "ray_traced_lighting": "ray_queries",
     # (the renderer draws display.contact_shadows: settings_condition_term's contact_drawn)
     "contact_shadows": "contact_drawn+!vr",
     # (the Mac's display paces its frames already)
@@ -3463,12 +3414,11 @@ SETTINGS_ROW_WHEN = {
     "layout_bindings": "layout_bindings",
 }
 SETTINGS_ROW_ENABLED = {
-    # (display.shadows "ray_traced" and display.ambient_occlusion's: dimmed
-    # while the ray-traced lighting is on, which traces its own shadows and
-    # occlusion and draws them as "classic" and "off", their values kept:
-    # settings_condition_term's rt_lighting_on, lt_lights.c's
+    # (display.ambient_occlusion's: dimmed while Path Tracing is on, which
+    # traces its own shadows and occlusion and draws it as "off", its value
+    # kept: settings_condition_term's rt_lighting_on, lt_lights.c's
     # lt_lights_pass_chosen)
-    "shadows": "!rt_lighting_on", "ambient_occlusion": "!rt_lighting_on",
+    "ambient_occlusion": "!rt_lighting_on",
     # (the flick's time while the flick stick is on)
     "flick_stick_time": "flick_stick=true",
     # (the color filter's strength while a filter is chosen)
@@ -10444,18 +10394,17 @@ GOAT_TABS = [
                                  ("video_settings/frame_rate", "menu_max_fps", "MENU FRAME LIMIT"),
                                  ("video_settings/frame_rate", "low_latency")])], []),
     ("GRAPHICS", [("QUALITY", [("video_settings", "graphics", "GRAPHICS PRESET"),
-                               ("video_settings/advanced", "render_resolution"),
-                               ("video_settings/advanced", "render_resolution_metalfx"),
-                               ("video_settings/advanced", "render_resolution_dlss"),
+                               ("video_settings", "ray_traced_lighting"),
                                ("video_settings/frame_rate", "temporal_aa"),
                                ("video_settings/frame_rate", "temporal_aa_dlss"),
                                ("video_settings/frame_rate", "temporal_aa_metalfx"),
-                               ("video_settings/frame_rate", "temporal_aa_dlss_get"),
+                               ("video_settings/advanced", "render_resolution"),
+                               ("video_settings/advanced", "render_resolution_metalfx"),
+                               ("video_settings/advanced", "render_resolution_dlss"),
                                ("video_settings/frame_rate", "temporal_aa_sharpness", "UPSCALER SHARPNESS"),
                                ("video_settings/frame_rate", "frame_generation"),
                                ("video_settings/frame_rate", "dynamic_resolution"),
-                               ("video_settings", "battery_saver"), ("video_settings/advanced", "gpu"),
-                               ("video_settings", "experimental")]),
+                               ("video_settings", "battery_saver"), ("video_settings/advanced", "gpu")]),
                   ("DETAIL", [("video_settings/advanced", "anti_aliasing"),
                               ("video_settings/advanced", "anti_aliasing_android"),
                               ("video_settings/advanced", "anti_aliasing_msaa"),
@@ -10466,7 +10415,6 @@ GOAT_TABS = [
                               ("video_settings/advanced", "hd_effects"),
                               ("video_settings/advanced", "alpha_coverage")]),
                   ("LIGHTING", [("video_settings/advanced", "shadow_resolution"),
-                                ("video_settings/frame_rate", "shadows"),
                                 ("video_settings/advanced", "contact_shadows"),
                                 ("video_settings/advanced", "per_pixel_lighting", "PER-PIXEL LIGHTING"),
                                 ("video_settings/advanced", "smooth_lightmaps"),

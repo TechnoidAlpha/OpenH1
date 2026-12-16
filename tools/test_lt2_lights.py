@@ -25,7 +25,8 @@ def test_lt2_lights_core(tmp_path):
     binary = tmp_path / "lt2_lights"
     subprocess.run([
         cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'port/linux/src'}", f"-I{VULKAN}",
-        str(VULKAN / "tests/lt2_lights_test.c"), str(VULKAN / "xgpu_vulkan_lt2_lights_grid.c"), "-o", str(binary),
+        str(VULKAN / "tests/lt2_lights_test.c"), str(VULKAN / "xgpu_vulkan_lt2_lights_grid.c"),
+        str(ROOT / "port/linux/game/lt_lights_build.c"), "-o", str(binary),
         "-lm",
     ], check=True)
     run = subprocess.run([str(binary)], capture_output=True, text=True)

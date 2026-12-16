@@ -79,6 +79,7 @@ struct xgpu_vulkan_framegen_device
 	VkDevice device;
 	PFN_vkGetDeviceProcAddr get_device_proc_addr;
 	VkSemaphore timeline;
+	int low_latency2;
 };
 void xgpu_vulkan_framegen_start(const struct xgpu_vulkan_framegen_device *device);
 /* (the device idle) */
@@ -133,7 +134,7 @@ image's index and the semaphore its submission signals; serial that
 submission), made by the thread once the generated frame is done and half
 a drawn frame's interval has gone; the backend's present call, its queue */
 void xgpu_vulkan_framegen_present_later(PFN_vkQueuePresentKHR queue_present, VkQueue queue,
-	const VkPresentInfoKHR *info, uint64_t serial);
+	const VkPresentInfoKHR *info, uint64_t serial, uint64_t reflex_id);
 /* (render thread) waits until the thread has no present held (before the
 next present, a swapchain made again, the device idle); its last present's
 result, VK_SUCCESS where there was none since */

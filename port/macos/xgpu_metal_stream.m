@@ -1399,8 +1399,9 @@ static void dynamic_lights_cells(const struct xgpu_stream_dynamic_lights_block *
 		/* (the world's boxes and groups, once their thread has made them:
 		until then every light is walked) */
 		if (xgpu_dynamic_lights_world_take(&stream.lights_world_made) && stream.lights_world_made.bounded)
-			host_logf(HOST_LOG_INFO, "metal: the dynamic lights' world: its boxes in %u groups (made on a thread of "
-				"their own)", stream.lights_world_made.group_count);
+			host_logf(HOST_LOG_INFO, "metal: the dynamic lights' world: its boxes in %u groups %s",
+				stream.lights_world_made.group_count,
+				stream.lights_world_made.from_cache ? "(loaded from disk cache)" : "(made on a thread of their own)");
 		xgpu_dynamic_lights_world_walked(&stream.lights_world_made, (const float (*)[4])record_block, count,
 			stream.lights_cells, (uint32_t *)(stream.lights_cells + XGPU_DYNAMIC_LIGHTS_WORLD_WALK_TEXEL * 16));
 		cells = stream.lights_cells;

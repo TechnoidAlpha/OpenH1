@@ -336,6 +336,11 @@ int xgpu_vulkan_world_ao_block(uint64_t serial, VkDescriptorBufferInfo *info)
 	return 1;
 }
 
+const struct xgpu_world_ao_block *xgpu_vulkan_world_ao_current(void)
+{
+	return &world_ao.block;
+}
+
 uint64_t xgpu_vulkan_world_ao_number(void)
 {
 	return world_ao.number;

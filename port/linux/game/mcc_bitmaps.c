@@ -15,6 +15,10 @@
 #include "../src/port_config.h"
 #include <stdlib.h>
 #include <string.h>
+#if !defined(HALO_ANDROID) && !defined(HALO_WINDOWS)
+#include <pthread.h>
+#include <unistd.h>
+#endif
 /* Unmodified iOrange/bcdec, MIT option (see third_party/bcdec/LICENSE).
  * Revision 80859ed3b7afb1c527a2a99d70c61457bea72d0c.
  * https://github.com/iOrange/bcdec
@@ -302,9 +306,11 @@ static uint32_t mcc_channels(uint32_t color,unsigned usage)
     return color;
 }
 
-/* Decode one slice to BGRA. Compressed blocks remain 4x4 even for tiny mips. */
+/* Decode one slice to BGRA. Compressed blocks remain 4x4 even for tiny mips.
+ * Pure CPU when allow_pulse is zero (safe on worker threads); only the main
+ * thread may pulse the loading screen. */
 static void mcc_bitmap_decode(unsigned char const *input,uint32_t *output,
-    unsigned width,unsigned height,short format,unsigned usage)
+    unsigned width,unsigned height,short format,unsigned usage,int allow_pulse)
 {
     unsigned x,y;
     if (format>=14 && format!=17) {
@@ -312,7 +318,7 @@ static void mcc_bitmap_decode(unsigned char const *input,uint32_t *output,
         for (y=0;y<height;y+=4) for (x=0;x<width;x+=4) {
             unsigned char rgba[64];
             unsigned dx,dy;
-            if (!x && !(y & 63u)) mcc_loading_pulse();
+            if (allow_pulse && !x && !(y & 63u)) mcc_loading_pulse();
             if (format==14) bcdec_bc1(input,rgba,16);
             else if (format==15) bcdec_bc2(input,rgba,16);
             else if (format==16) bcdec_bc3(input,rgba,16);
@@ -381,9 +387,35 @@ static int mcc_bitmap_pack(struct bitmap_data *bitmap,unsigned char const *sourc
                     for (x=0;x<width;x++) x_address[x]=mcc_morton_axis(x,width,height,depth,0);
                     for (y=0;y<height;y++) y_address[y]=mcc_morton_axis(y,width,height,depth,1);
                     for (z=0;z<depth;z++) z_address[z]=mcc_morton_axis(z,width,height,depth,2);
-                    for (z=0;z<depth;z++) for (y=0;y<height;y++) for (x=0;x<width;x++) {
-                        uint32_t address=x_address[x]|y_address[y]|z_address[z];
-                        memcpy(target+out+address*bytes,source+at+((z*height+y)*width+x)*bytes,bytes);
+                    if (bytes==4) {
+                        uint32_t *dst=(uint32_t *)(target+out);
+                        uint32_t const *src=(uint32_t const *)(source+at);
+                        for (z=0;z<depth;z++) for (y=0;y<height;y++) {
+                            uint32_t yz=y_address[y]|z_address[z];
+                            uint32_t const *row=src+(z*height+y)*width;
+                            for (x=0;x<width;x++) dst[x_address[x]|yz]=row[x];
+                        }
+                    } else if (bytes==2) {
+                        uint16_t *dst=(uint16_t *)(target+out);
+                        uint16_t const *src=(uint16_t const *)(source+at);
+                        for (z=0;z<depth;z++) for (y=0;y<height;y++) {
+                            uint32_t yz=y_address[y]|z_address[z];
+                            uint16_t const *row=src+(z*height+y)*width;
+                            for (x=0;x<width;x++) dst[x_address[x]|yz]=row[x];
+                        }
+                    } else if (bytes==1) {
+                        unsigned char *dst=target+out;
+                        unsigned char const *src=source+at;
+                        for (z=0;z<depth;z++) for (y=0;y<height;y++) {
+                            uint32_t yz=y_address[y]|z_address[z];
+                            unsigned char const *row=src+(z*height+y)*width;
+                            for (x=0;x<width;x++) dst[x_address[x]|yz]=row[x];
+                        }
+                    } else {
+                        for (z=0;z<depth;z++) for (y=0;y<height;y++) for (x=0;x<width;x++) {
+                            uint32_t address=x_address[x]|y_address[y]|z_address[z];
+                            memcpy(target+out+address*bytes,source+at+((z*height+y)*width+x)*bytes,bytes);
+                        }
                     }
                 }
                 out+=size;
@@ -431,18 +463,47 @@ static void mcc_bitmap_complete_mips(struct bitmap_data *bitmap)
     if (packed==(uint32_t)bitmap->pixels_size) bitmap->mipmap_count=(short)complete;
 }
 
-static int mcc_texture_prepare(struct mcc_runtime *runtime,struct mcc_textures *textures,struct mcc_texture *texture,
-    uint32_t stream_offset)
+/* Bounded batch size for 32-bit ILP32 guest memory hygiene: Phase A reads raw
+ * bytes serially up to 64 MiB, Phase B decodes + Morton-packs in parallel on
+ * pure-CPU worker threads, Phase C commits descriptors in deterministic order. */
+#define MCC_BITMAP_BATCH_BYTES (64u << 20)
+#define MCC_BITMAP_BATCH_MAX_ITEMS 64u
+#define MCC_BITMAP_MAX_WORKERS 4
+#define MCC_BITMAP_WORKER_STACK (512u << 10)
+
+struct mcc_bitmap_job {
+    struct mcc_texture *texture;
+    uint32_t texture_index;
+    struct bitmap_data normalized;
+    short source_format;
+    unsigned width, height, depth, faces;
+    unsigned channels;
+    int convert, bytes_per_pixel, non_power_two;
+    uint32_t raw_size, decoded_size, hardware_size, allocation;
+    uint32_t stream_offset, end_before;
+    unsigned char *raw;
+    unsigned char *pixels;
+    int status; /* 1=ok, 0=failed, -1=out_of_memory */
+};
+
+/* Phase A (serial): validate metadata, enforce storage limits, and read raw
+ * bytes. Returns 1 on success, 2 if deferring to the next batch to stay within
+ * MCC_BITMAP_BATCH_BYTES, or 0 on validation/read failure. */
+static int mcc_texture_stage(struct mcc_runtime *runtime,struct mcc_texture *texture,uint32_t texture_index,
+    uint32_t stream_offset,uint32_t pending_end,uint64_t batch_raw_bytes,int has_batch_items,
+    struct mcc_bitmap_job *job)
 {
     struct bitmap_data *bitmap=texture->bitmap, normalized=*bitmap;
     unsigned level,faces=bitmap->type==2 ? 6 : 1;
     uint64_t raw_size=0,decoded_size=0;
-    unsigned char *raw=NULL,*pixels=NULL,*hardware=NULL;
+    unsigned char *raw=NULL;
     int convert=bitmap->format==18 || texture->channels==2 || texture->channels==4 ||
         ((bitmap->flags&16) && bitmap->format>=14 && bitmap->format<=17);
     int bytes_per_pixel=mcc_bitmap_bytes(bitmap->format);
     int non_power_two=bitmap->type==0 && ((bitmap->width&(bitmap->width-1)) || (bitmap->height&(bitmap->height-1)));
-    uint32_t input_offset=0,output_offset=0,hardware_size,allocation;
+    uint32_t hardware_size,allocation;
+
+    memset(job,0,sizeof(*job));
     if (bitmap->width<=0 || bitmap->height<=0 || bitmap->depth<=0 || bitmap->type<0 || bitmap->type>2 ||
         bitmap->width>16384 || bitmap->height>16384 || bitmap->depth>512 || bitmap->mipmap_count<0 || bitmap->mipmap_count>13 ||
         bitmap->pixels_size<=0 || (!bytes_per_pixel && (bitmap->format<14 || bitmap->format>18))) return 0;
@@ -504,77 +565,188 @@ static int mcc_texture_prepare(struct mcc_runtime *runtime,struct mcc_textures *
      * exceed the old 512 MiB offset window without signed offsets or aliases
      * between descriptors within one tag. Reads still require exact handles. */
     if (!hardware_size || allocation>MCC_BITMAP_ALLOCATION_LIMIT ||
-        stream_offset>MCC_BITMAP_LIMIT || textures->end>MCC_BITMAP_STORAGE_LIMIT ||
-        allocation>MCC_BITMAP_LIMIT-stream_offset || allocation>MCC_BITMAP_STORAGE_LIMIT-textures->end) {
-        error(_error_silent,"mcc bitmap: storage limit (used %lu, requested %lu)",textures->end,allocation);
+        stream_offset>MCC_BITMAP_LIMIT || pending_end>MCC_BITMAP_STORAGE_LIMIT ||
+        allocation>MCC_BITMAP_LIMIT-stream_offset || allocation>MCC_BITMAP_STORAGE_LIMIT-pending_end) {
+        error(_error_silent,"mcc bitmap: storage limit (used %lu, requested %lu)",pending_end,allocation);
         return 0;
     }
+    if (has_batch_items && batch_raw_bytes+raw_size>MCC_BITMAP_BATCH_BYTES) return 2;
     raw=malloc((size_t)raw_size);
-    if (!raw) goto out_of_memory;
+    if (!raw) {
+        error(_error_silent,"mcc bitmap: out of memory for tag %08lx (stored %lu, texture %lu bytes)",
+            texture->handle,pending_end,allocation);
+        return 0;
+    }
     if (bitmap->flags&0x100) {
         uint32_t *entry=(uint32_t *)(runtime->tag_index+(texture->resource_handle&0xFFFF)*32);
         char const *name=mcc_runtime_pointer(runtime,entry[4],256);
         char resource_name[272],group_name[272];
-        if (!name || !memchr(name,0,256)) goto failed;
+        if (!name || !memchr(name,0,256)) {free(raw);return 0;}
         snprintf(resource_name,sizeof(resource_name),"%s_%lu",name,(unsigned long)texture->resource_index);
         snprintf(group_name,sizeof(group_name),"%s__pixels",name);
         if (!mcc_resources_read(runtime,1,resource_name,bitmap->pixels_offset,(uint32_t)raw_size,raw,group_name)) {
             error(_error_silent,"mcc bitmap: external '%s' does not match the selected MCC bitmaps.map",resource_name);
-            goto failed;
+            free(raw);
+            return 0;
         }
-    } else if (!mcc_runtime_read(runtime,bitmap->pixels_offset,(uint32_t)raw_size,raw)) goto failed;
-    if (convert) {
-        pixels=malloc(allocation);
-        if (!pixels) goto out_of_memory;
-        memset(pixels,0,allocation);
-        for (level=0;level<=(unsigned)normalized.mipmap_count;level++) {
-            unsigned w=MAX(bitmap->width>>level,1),h=MAX(bitmap->height>>level,1),d=MAX(bitmap->depth>>level,1),slice;
-            unsigned source_bytes=bytes_per_pixel ? w*h*bytes_per_pixel : ((w+3)/4)*((h+3)/4)*(bitmap->format==14 ? 8 : 16);
-            for (slice=0;slice<faces*d;slice++) {
-                mcc_bitmap_decode(raw+input_offset,(uint32_t *)(pixels+output_offset),w,h,bitmap->format,texture->channels);
+    } else if (!mcc_runtime_read(runtime,bitmap->pixels_offset,(uint32_t)raw_size,raw)) {
+        free(raw);
+        return 0;
+    }
+    job->texture=texture;
+    job->texture_index=texture_index;
+    job->normalized=normalized;
+    job->source_format=bitmap->format;
+    job->width=(unsigned)bitmap->width;
+    job->height=(unsigned)bitmap->height;
+    job->depth=(unsigned)bitmap->depth;
+    job->faces=faces;
+    job->channels=texture->channels;
+    job->convert=convert;
+    job->bytes_per_pixel=bytes_per_pixel;
+    job->non_power_two=non_power_two;
+    job->raw_size=(uint32_t)raw_size;
+    job->decoded_size=(uint32_t)decoded_size;
+    job->hardware_size=hardware_size;
+    job->allocation=allocation;
+    job->stream_offset=stream_offset;
+    job->end_before=pending_end;
+    job->raw=raw;
+    return 1;
+}
+
+/* Phase B (parallel-safe): pure CPU decode + Morton pack; frees raw immediately. */
+static void mcc_bitmap_job_run(struct mcc_bitmap_job *job,int allow_pulse)
+{
+    unsigned char *raw=job->raw;
+    unsigned char *pixels=NULL,*hardware=NULL;
+    uint32_t input_offset=0,output_offset=0;
+    unsigned level;
+
+    job->raw=NULL;
+    if (job->convert) {
+        pixels=malloc(job->allocation);
+        if (!pixels) {
+            free(raw);
+            job->status=-1;
+            return;
+        }
+        memset(pixels,0,job->allocation);
+        for (level=0;level<=(unsigned)job->normalized.mipmap_count;level++) {
+            unsigned w=MAX(job->width>>level,1),h=MAX(job->height>>level,1),d=MAX(job->depth>>level,1),slice;
+            unsigned source_bytes=job->bytes_per_pixel ? w*h*(unsigned)job->bytes_per_pixel :
+                ((w+3)/4)*((h+3)/4)*(job->source_format==14 ? 8u : 16u);
+            for (slice=0;slice<job->faces*d;slice++) {
+                mcc_bitmap_decode(raw+input_offset,(uint32_t *)(pixels+output_offset),w,h,
+                    job->source_format,job->channels,allow_pulse);
                 input_offset+=source_bytes;output_offset+=w*h*4;
             }
         }
-    } else {pixels=raw;raw=NULL;}
-    if (raw) free(raw);
-    raw=NULL;
-    hardware=malloc(allocation);
-    if (!hardware) goto out_of_memory;
-    memset(hardware,0,allocation);
-    if (!mcc_bitmap_pack(&normalized,pixels,(uint32_t)(convert ? decoded_size : raw_size),hardware,
-        normalized.type==0 && (normalized.flags&2) ? allocation : hardware_size)) goto failed;
-    free(pixels);pixels=hardware;hardware=NULL;
-    if (bitmap->mipmap_count!=normalized.mipmap_count)
-        error(_error_silent,non_power_two ? "mcc bitmap: tag %08lx retained linear base level (omitted levels %d through %d)" :
-            "mcc bitmap: tag %08lx omitted incomplete DXT1 mip tail (levels %d through %d)",
-            texture->handle,normalized.mipmap_count+1,bitmap->mipmap_count);
-    bitmap->format=normalized.format;
-    bitmap->flags=normalized.flags;
-    bitmap->mipmap_count=normalized.mipmap_count;
-    bitmap->pixels_offset=MCC_BITMAP_BASE+stream_offset;
-    bitmap->pixels_size=allocation;
-    bitmap->tag_index=texture->handle;
-    bitmap->cache_block_index=NONE;
-    bitmap->hardware_format=NULL;
-    bitmap->base_address=NULL;
-    texture->offset=bitmap->pixels_offset;texture->size=allocation;texture->pixels=pixels;
-    textures->end+=allocation;
-    textures->stream_end=MAX(textures->stream_end,stream_offset+allocation);
-    return 1;
-out_of_memory:
-    error(_error_silent,"mcc bitmap: out of memory for tag %08lx (stored %lu, texture %lu bytes)",
-        texture->handle,textures->end,allocation);
-failed:
-    if (raw) free(raw);
-    if (pixels) free(pixels);
-    if (hardware) free(hardware);
-    return 0;
+        free(raw);
+        raw=NULL;
+    } else {
+        pixels=raw;
+        raw=NULL;
+    }
+    if (!job->convert && job->normalized.type==0 && (job->normalized.flags&2) && !(job->normalized.flags&16) &&
+        job->raw_size==job->allocation) {
+        /* 2D DXT chain is already in exact hardware layout: skip second alloc + double-zero + copy. */
+    } else {
+        hardware=malloc(job->allocation);
+        if (!hardware) {
+            free(pixels);
+            job->status=-1;
+            return;
+        }
+        if (!mcc_bitmap_pack(&job->normalized,pixels,job->convert ? job->decoded_size : job->raw_size,hardware,
+            job->normalized.type==0 && (job->normalized.flags&2) ? job->allocation : job->hardware_size)) {
+            free(pixels);
+            free(hardware);
+            job->status=0;
+            return;
+        }
+        free(pixels);pixels=hardware;hardware=NULL;
+    }
+    job->pixels=pixels;
+    job->status=1;
+}
+
+#if !defined(HALO_ANDROID) && !defined(HALO_WINDOWS)
+struct mcc_bitmap_batch {
+    struct mcc_bitmap_job *jobs;
+    uint32_t count;
+    uint32_t next;
+};
+
+static void *mcc_bitmap_worker(void *context)
+{
+    struct mcc_bitmap_batch *batch=context;
+    uint32_t item;
+
+    while ((item=__atomic_fetch_add(&batch->next,1u,__ATOMIC_RELAXED))<batch->count)
+        mcc_bitmap_job_run(&batch->jobs[item],0);
+    return NULL;
+}
+
+static void mcc_bitmap_batch_run(struct mcc_bitmap_job *jobs,uint32_t count)
+{
+    struct mcc_bitmap_batch batch;
+    pthread_t workers[MCC_BITMAP_MAX_WORKERS];
+    long cores;
+    int total,wanted,started=0,w;
+    uint32_t item;
+
+    if (count<=1) {
+        if (count==1) mcc_bitmap_job_run(&jobs[0],1);
+        return;
+    }
+    cores=sysconf(_SC_NPROCESSORS_ONLN);
+    total=cores>1 ? (int)MIN(cores,(long)MCC_BITMAP_MAX_WORKERS) : 1;
+    wanted=MIN(total,(int)count)-1;
+    batch.jobs=jobs;
+    batch.count=count;
+    batch.next=0;
+    for (w=0;w<wanted;w++) {
+        pthread_attr_t attr;
+        int ok;
+
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr,MCC_BITMAP_WORKER_STACK);
+        ok=pthread_create(&workers[started],&attr,mcc_bitmap_worker,&batch)==0;
+        pthread_attr_destroy(&attr);
+        if (!ok) break;
+        started++;
+    }
+    while ((item=__atomic_fetch_add(&batch.next,1u,__ATOMIC_RELAXED))<batch.count)
+        mcc_bitmap_job_run(&batch.jobs[item],1);
+    for (w=0;w<started;w++)
+        pthread_join(workers[w],NULL);
+}
+#else
+static void mcc_bitmap_batch_run(struct mcc_bitmap_job *jobs,uint32_t count)
+{
+    uint32_t item;
+
+    for (item=0;item<count;item++)
+        mcc_bitmap_job_run(&jobs[item],1);
+}
+#endif
+
+static void mcc_bitmap_batch_cleanup(struct mcc_bitmap_job *jobs,uint32_t start,uint32_t count)
+{
+    uint32_t i;
+
+    for (i=start;i<count;i++) {
+        if (jobs[i].raw) {free(jobs[i].raw);jobs[i].raw=NULL;}
+        if (jobs[i].pixels) {free(jobs[i].pixels);jobs[i].pixels=NULL;}
+    }
 }
 
 int mcc_bitmaps_prepare(struct mcc_runtime *runtime)
 {
     struct mcc_textures *textures;
-    uint32_t index,original_count=runtime->report.tag_count,stream_offset=0;
+    struct mcc_bitmap_job *jobs=NULL;
+    uint32_t index,original_count=runtime->report.tag_count,stream_offset=0,pending_end=0;
     unsigned char *new_index;
     textures=malloc(sizeof(*textures));
     if (!textures) return 0;
@@ -613,18 +785,77 @@ int mcc_bitmaps_prepare(struct mcc_runtime *runtime)
     if (!mcc_bitmap_usages(runtime,textures)) {
         error(_error_silent,"mcc bitmaps: invalid bitmap reference in shader or HUD"); return 0;
     }
+    if (textures->count) {
+        jobs=malloc(MCC_BITMAP_BATCH_MAX_ITEMS*sizeof(*jobs));
+        if (!jobs) return 0;
+    }
     /* Original groups and fresh-handle clones are appended as complete runs.
      * Each runtime handle has its own stream, including clones that share a
-     * resource handle. Only successful conversions advance its cursor. */
-    for (index=0;index<textures->count;index++) {
-        if (!index || textures->items[index].handle!=textures->items[index-1].handle) stream_offset=0;
-        if (!mcc_texture_prepare(runtime,textures,&textures->items[index],stream_offset)) {
-            error(_error_silent,"mcc bitmaps: cannot convert texture %lu of tag %08lx; map refused",index,textures->items[index].handle);
-            return 0;
+     * resource handle. Process in bounded memory batches and commit in exact
+     * index order for bit-identical layout. */
+    index=0;
+    while (index<textures->count) {
+        uint32_t batch_count=0,j;
+        uint64_t batch_raw_bytes=0;
+        /* Phase A: serial metadata validation and raw pixel read */
+        while (index<textures->count && batch_count<MCC_BITMAP_BATCH_MAX_ITEMS) {
+            uint32_t item_stream_offset=(!index || textures->items[index].handle!=textures->items[index-1].handle) ?
+                0u : stream_offset;
+            int staged=mcc_texture_stage(runtime,&textures->items[index],index,item_stream_offset,pending_end,
+                batch_raw_bytes,batch_count>0,&jobs[batch_count]);
+            if (staged==2) break;
+            if (!staged) {
+                error(_error_silent,"mcc bitmaps: cannot convert texture %lu of tag %08lx; map refused",
+                    index,textures->items[index].handle);
+                mcc_bitmap_batch_cleanup(jobs,0,batch_count);
+                free(jobs);
+                return 0;
+            }
+            stream_offset=item_stream_offset+jobs[batch_count].allocation;
+            pending_end+=jobs[batch_count].allocation;
+            batch_raw_bytes+=jobs[batch_count].raw_size;
+            batch_count++;
+            index++;
         }
-        stream_offset+=textures->items[index].size;
-        mcc_loading_update(MCC_LOADING_BITMAPS, index + 1, textures->count);
+        /* Phase B: parallel decode + Morton pack */
+        mcc_bitmap_batch_run(jobs,batch_count);
+        /* Phase C: deterministic serial commit */
+        for (j=0;j<batch_count;j++) {
+            struct mcc_bitmap_job *job=&jobs[j];
+            struct mcc_texture *texture=job->texture;
+            struct bitmap_data *bitmap=texture->bitmap;
+            if (job->status<=0) {
+                if (job->status<0)
+                    error(_error_silent,"mcc bitmap: out of memory for tag %08lx (stored %lu, texture %lu bytes)",
+                        texture->handle,job->end_before,job->allocation);
+                error(_error_silent,"mcc bitmaps: cannot convert texture %lu of tag %08lx; map refused",
+                    job->texture_index,texture->handle);
+                mcc_bitmap_batch_cleanup(jobs,j,batch_count);
+                free(jobs);
+                return 0;
+            }
+            if (bitmap->mipmap_count!=job->normalized.mipmap_count)
+                error(_error_silent,job->non_power_two ?
+                    "mcc bitmap: tag %08lx retained linear base level (omitted levels %d through %d)" :
+                    "mcc bitmap: tag %08lx omitted incomplete DXT1 mip tail (levels %d through %d)",
+                    texture->handle,job->normalized.mipmap_count+1,bitmap->mipmap_count);
+            bitmap->format=job->normalized.format;
+            bitmap->flags=job->normalized.flags;
+            bitmap->mipmap_count=job->normalized.mipmap_count;
+            bitmap->pixels_offset=MCC_BITMAP_BASE+job->stream_offset;
+            bitmap->pixels_size=job->allocation;
+            bitmap->tag_index=texture->handle;
+            bitmap->cache_block_index=NONE;
+            bitmap->hardware_format=NULL;
+            bitmap->base_address=NULL;
+            texture->offset=bitmap->pixels_offset;texture->size=job->allocation;texture->pixels=job->pixels;
+            job->pixels=NULL;
+            textures->end+=job->allocation;
+            textures->stream_end=MAX(textures->stream_end,job->stream_offset+job->allocation);
+            mcc_loading_update(MCC_LOADING_BITMAPS,job->texture_index+1,textures->count);
+        }
     }
+    free(jobs);
     error(_error_silent,"mcc bitmaps: %lu textures converted to %lu bytes",textures->count,textures->end);
     return 1;
 }

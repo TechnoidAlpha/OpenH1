@@ -304,6 +304,24 @@ struct model_port_marker_entry
 
 static struct model_port_marker_entry model_port_marker_cache[MODEL_PORT_MARKER_CACHE_SIZE];
 static unsigned long model_port_marker_generation = 1;
+
+/* port: per-model cache of whether any shader on the model reads classic
+struct render_lighting under pure PT (transparent shaders, alpha-blended model
+decals, Cortana, or any non-opaque shader type); invalidated alongside
+model_port_marker_cache by model_port_markers_forget on map load/unload */
+enum
+{
+	MODEL_PORT_LIGHTING_CACHE_SIZE = 256,
+};
+
+struct model_port_lighting_entry
+{
+	unsigned long generation;
+	long model_index;
+	boolean needs_classic_lighting;
+};
+
+static struct model_port_lighting_entry model_port_lighting_cache[MODEL_PORT_LIGHTING_CACHE_SIZE];
 #ifdef HALO_PORT_CACHE_CHECK
 static unsigned long model_port_marker_checked;
 static unsigned long model_port_marker_asked;
@@ -1021,6 +1039,81 @@ void model_port_markers_forget(
 		model_port_marker_generation = 1;
 }
 
+/* port: whether any shader on model_index can read classic render_lighting
+when pure PT owns opaque model shading (source/render/render_objects.c) */
+boolean model_needs_classic_lighting(
+	long model_index)
+{
+	struct model_port_lighting_entry *entry;
+	struct model *model;
+	short shader_index;
+	boolean needs = FALSE;
+
+	if (model_index == NONE)
+		return FALSE;
+	entry = &model_port_lighting_cache[
+		((unsigned long)model_index) & (MODEL_PORT_LIGHTING_CACHE_SIZE - 1)];
+	if (entry->generation == model_port_marker_generation &&
+		entry->model_index == model_index)
+	{
+		return entry->needs_classic_lighting;
+	}
+	model = model_definition_get(model_index);
+	if (!model)
+		return TRUE;
+	if (model->node_list_checksum == CORTANA_MODEL_NODE_LIST_CHECKSUM)
+	{
+		needs = TRUE;
+	}
+	else
+	{
+		for (shader_index = 0;
+			model->shaders.address && shader_index < model->shaders.count;
+			shader_index++)
+		{
+			struct model_shader_reference const *shader_reference = TAG_BLOCK_GET_ELEMENT(
+				&model->shaders,
+				shader_index,
+				struct model_shader_reference);
+			struct shader *shader;
+
+			if (shader_reference->shader.index == NONE)
+				continue;
+			shader = shader_definition_get(shader_reference->shader.index);
+			if (!shader)
+				continue;
+			if (shader_type_is_transparent(shader->base.type))
+			{
+				needs = TRUE;
+				break;
+			}
+			if (shader->base.type == _shader_type_model)
+			{
+				struct shader_model_definition const *shader_model =
+					(struct shader_model_definition const *)shader_get_and_verify_type(
+						shader,
+						_shader_type_model);
+
+				if (TEST_FLAG(shader_model->flags, _shader_model_alpha_blended_decal_bit))
+				{
+					needs = TRUE;
+					break;
+				}
+			}
+			else if (shader->base.type != _shader_type_environment)
+			{
+				needs = TRUE;
+				break;
+			}
+		}
+	}
+	entry->generation = model_port_marker_generation;
+	entry->model_index = model_index;
+	entry->needs_classic_lighting = needs;
+
+	return needs;
+}
+
 short model_find_marker(
 	long model_index,
 	char const *name)
@@ -1266,6 +1359,7 @@ void render_model(
 	unsigned long flags)
 {
 	struct model *model = model_definition_get(model_index);
+	real effective_cutoff;
 
 	profile_enter(render_model_section);
 
@@ -1287,8 +1381,13 @@ void render_model(
 
 	/* port: the model measured as display.model_detail says
 	(halo_model_detail_scale, port/linux/src/d3d8_device.c): stock, in the lines
-	of the 480-line screen */
-	if (level_of_detail_pixels*halo_model_detail_scale(FALSE)>=model->detail_cutoff_pixels[0] ||
+	of the 480-line screen; non-stock clamps the visibility cutoff to 0.75 px so
+	scenery, trees, and props stay drawn until sub-pixel instead of popping out
+	before display.draw_distance */
+	effective_cutoff = halo_model_detail_stock() ?
+		model->detail_cutoff_pixels[0] :
+		MIN(model->detail_cutoff_pixels[0], 0.75f);
+	if (level_of_detail_pixels*halo_model_detail_scale(FALSE)>=effective_cutoff ||
 		TEST_FLAG(flags, _render_model_shadow_bit))
 	{
 		real_matrix4x3 relative_node_matrices[MAXIMUM_NODES_PER_MODEL];

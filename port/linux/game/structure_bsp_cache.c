@@ -189,6 +189,51 @@ static void const *structure_bsp_cache_at(
 	return (byte const *)entry->bytes + offset;
 }
 
+boolean structure_bsp_cache_view_get(
+	struct scenario_structure_bsp_reference const *reference,
+	struct structure_bsp_cache_view *out)
+{
+	struct structure_bsp_cache_entry const *entry;
+	void *const *header;
+	struct structure_bsp const *structure_bsp;
+
+	if (!out)
+		return FALSE;
+	memset(out, 0, sizeof(*out));
+	if (!reference)
+		return FALSE;
+	entry = structure_bsp_cache_find(reference);
+	if (!entry || !entry->bytes || entry->file_size <= 0)
+		return FALSE;
+	header = structure_bsp_cache_at(entry, entry->base_address, 1, sizeof(void *));
+	structure_bsp = header ? structure_bsp_cache_at(entry, *header, 1, sizeof(struct structure_bsp)) : NULL;
+	if (!structure_bsp)
+		return FALSE;
+	out->bsp = structure_bsp;
+	out->base_address = entry->base_address;
+	out->bytes = (byte const *)entry->bytes;
+	out->size = (unsigned long)entry->file_size;
+	return TRUE;
+}
+
+void const *structure_bsp_cache_view_at(
+	struct structure_bsp_cache_view const *view,
+	void const *address,
+	long count,
+	unsigned long element_size)
+{
+	unsigned long offset;
+
+	if (!view || !view->bytes || !address || count < 0)
+		return NULL;
+	if ((unsigned long)address < (unsigned long)view->base_address)
+		return NULL;
+	offset = (unsigned long)address - (unsigned long)view->base_address;
+	if (offset > view->size || (count > 0 && element_size > (view->size - offset) / (unsigned long)count))
+		return NULL;
+	return view->bytes + offset;
+}
+
 boolean structure_bsp_cache_has_mirrors(
 	void)
 {

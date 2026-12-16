@@ -61,6 +61,9 @@ void report_crash_answer(int report);
 1, and "port safe restore", 0; safe_graphics.c): the safe graphics saved as
 the player's settings, or the player's own given back; not asked again */
 void report_safe_graphics_answer(int keep);
+/* nonzero while a crash report or safe graphics question is waiting to open
+over the main menu */
+int report_question_pending(void);
 
 /* ---------- report.c's parts (tools/harness/tests/test_report.py) */
 

@@ -98,6 +98,9 @@ struct xgpu_backend_capabilities
 	/* display.ambient_occlusion "ray_traced": the occlusion's rays traced
 	by the GPU's ray queries (xgpu_backend_world_ao_mesh, _instances) */
 	BOOL ray_queries;
+	/* Path Tracing recommended by default in first-run setup (discrete
+	NVIDIA RTX or select newer discrete AMD RDNA 3/4 GPUs) */
+	BOOL pt_recommended;
 	/* ... and the render geometry's budget there (MB; 0 none given:
 	port/linux/game/world_rt.c's default), by the GPU's class */
 	unsigned long rt_budget;
@@ -161,6 +164,13 @@ its timestamps read late (frame_gpu.h, report.c's rows) */
 struct xgpu_stream_gpu_frames;
 unsigned long xgpu_backend_frame_number(void);
 const volatile struct xgpu_stream_gpu_frames *xgpu_backend_gpu_frames(void);
+/* the command stream's state for guest buffers whose lifetime is tied to
+the stream's release cursor (d3d8_resources.c's dynamic vertex buffer slots):
+whether the stream is open, the current write position, and the position the
+host and GPU have finished reading and released (acquire load) */
+BOOL xgpu_backend_stream_open(void);
+unsigned long xgpu_backend_stream_position(void);
+unsigned long xgpu_backend_stream_released(void);
 
 /* ---------- the backend's life
 
@@ -307,12 +317,21 @@ struct xgpu_backend_rt_texture
 	unsigned int image;
 };
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size);
+/* ... zero-copy handoff for large indexed meshes: allocate with the stream's
+aside allocator and transfer ownership directly without copying into the ring
+(id 0 frees data without recording) */
+void *xgpu_backend_world_ao_mesh_alloc(unsigned long size);
+void xgpu_backend_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsigned long size);
 /* ... a skinned mesh (the same, its vertices' skinning and its nodes'
 default inverses after it), and the poses that changed this frame
 (xgpu_stream.h's struct xgpu_world_rt_pose) */
 struct xgpu_world_rt_pose;
+struct xgpu_world_rt_keyframe_header;
+struct xgpu_world_rt_trs;
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size);
 void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigned long count);
+void xgpu_backend_world_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, unsigned long count,
+	const struct xgpu_world_rt_trs *trs, unsigned long trs_count);
 struct xgpu_world_rt_material_eval;
 struct xgpu_world_rt_material_frame;
 /* the materials' evaluations, and the frame's animated values (xgpu_stream.h's
@@ -801,11 +820,19 @@ by the page from guest memory (unused: no draw yet has read the pages) */
 void xgpu_backend_mirror_write(unsigned long segment, unsigned long offset, unsigned long size, const void *data,
 	BOOL unused);
 
+/* a stream's segment value: 0 or more is a mirror segment; -1 is streamed
+guest memory copied into the command stream; XGPU_VERTEX_SEGMENT_PINNED is
+guest memory in a frame-cycled immutable slot that remains valid until the
+stream releases past the draw, passed on the wire by guest address without
+copying into the command stream ring */
+#define XGPU_VERTEX_SEGMENT_PINNED (-2L)
+
 /* the vertices a draw reads: its declaration (a number the backend may
 cache its layout by: the vertex shader's, the front end's; its elements and
 the inputs fed NORMPACKED3), each stream's vertices (from the draw's first:
 in the mirror's segment at offset, or segment -1 and streamed from guest
-memory at data, bytes of them), and the values of the inputs no stream
+memory at data, bytes of them, or XGPU_VERTEX_SEGMENT_PINNED when already
+pinned in a retired-safe guest slot), and the values of the inputs no stream
 feeds */
 struct xgpu_vertex_input
 {
@@ -1030,6 +1057,11 @@ void xgpu_backend_lt_lights(const void *lights, int count, int window, unsigned 
 /* whether the level's first tick has run, before the frame's lists
 (xgpu_stream.h's LT_LEVEL_STARTED) */
 void xgpu_backend_lt_level_started(BOOL started);
+/* Path Tracing Photo Mode (port/linux/game/photo_mode.c; xgpu_stream.h's
+PHOTO_MODE): active (1 while in Photo Mode, 0 otherwise), sample_index (0
+interactive preview, 1..N progressive unbiased PT accumulation), bounces (1..4
+bounce depth), flags (reserved, 0) */
+void xgpu_backend_photo_mode(unsigned int active, unsigned int sample_index, unsigned int bounces, unsigned int flags);
 /* a window's fog for the light pass's medium (xgpu_stream.h's FOG: its
 plane, atmospheric, planar and colours rows), before the window's draws,
 and the share of it lit physically on the level (lt_fog_levels.c: 0

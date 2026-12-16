@@ -1769,6 +1769,24 @@ void halo_menus_art_set_pixels(void const *texture, unsigned char *rgba, unsigne
 	xgpu_texture_replacements_changed();
 }
 
+/* game-side safe variant of halo_menus_art_set_pixels: copies rgba into a
+libc-allocated buffer so callers compiled with cseries.h's match_malloc can
+update a menu bitmap safely */
+void halo_menus_art_copy_pixels(void const *texture, unsigned char const *rgba, unsigned long width, unsigned long height)
+{
+	unsigned long bytes;
+	unsigned char *copy;
+
+	if (!texture || !rgba || !width || !height)
+		return;
+	bytes = width * height * 4UL;
+	copy = (unsigned char *)malloc(bytes);
+	if (!copy)
+		return;
+	memcpy(copy, rgba, bytes);
+	halo_menus_art_set_pixels(texture, copy, width, height);
+}
+
 unsigned int menu_art_texture(unsigned long data, unsigned long *levels)
 {
 	unsigned long slot;

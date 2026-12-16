@@ -1,0 +1,243 @@
+// LT2_PT_SHARC.GLSL
+//
+// Secondary-Hit World-Space Spatial Hash Radiance Cache (SHaRC) for the wavefront Vulkan path tracer.
+// Included after lt2_common.glsl by wavefront shading kernels (lt2_pt_wf_shade_bsp.comp,
+// lt2_pt_wf_shade_model.comp) and the per-frame resolve/evict pass (lt2_pt_sharc_resolve.comp).
+//
+// Storage layout in lt2_buffers[SHARC_BUF] (LT2_BUFFER_OWN_STILL + 0 = slot 3, unused during PT):
+//   262,144 buckets * 8 uint32 words (32 bytes/bucket) = 8,388,608 bytes (8.0 MiB, L2-resident).
+//   Word [0] key_lo      : non-zero packed spatial key low (0u = empty bucket)
+//   Word [1] key_hi      : non-zero packed spatial key high (exact cell coords + normal bin + LOD)
+//   Word [2] accum_r     : atomic fixed-point accumulated linear R (scale = SHARC_SCALE)
+//   Word [3] accum_g     : atomic fixed-point accumulated linear G
+//   Word [4] accum_b     : atomic fixed-point accumulated linear B
+//   Word [5] accum_n     : atomic sample count added this frame (capped at SHARC_MAX_ACCUM_SAMPLES)
+//   Word [6] resolved_rg : packHalf2x16(vec2(rad.r, rad.g))
+//   Word [7] resolved_bn : (packHalf2x16(vec2(rad.b, 0.0)) & 0xFFFFu)
+//                          | ((frame_age & 0xFFu) << 16u)
+//                          | ((history_n & 0xFFu) << 24u)
+
+#ifndef LT2_PT_SHARC_GLSL
+#define LT2_PT_SHARC_GLSL
+
+#define SHARC_BUF                 (LT2_BUFFER_OWN_STILL + 0)
+#define SHARC_BUCKETS             262144u
+#define SHARC_BUCKET_MASK         (SHARC_BUCKETS - 1u)
+#define SHARC_WORDS_PER_BUCKET    8u
+#define SHARC_BUFFER_BYTES        (SHARC_BUCKETS * SHARC_WORDS_PER_BUCKET * 4u)
+
+#define SHARC_SCALE               1024.0
+#define SHARC_MIN_SAMPLES         6u
+#define SHARC_PROBE_LIMIT         4u
+#define SHARC_MAX_RADIANCE        16.0
+#define SHARC_MAX_ACCUM_SAMPLES   4096u
+
+#define SHARC_BASE_CELL           0.30
+#define SHARC_DIST_SCALE          0.025
+#define SHARC_MAX_LOD             7
+
+#define SHARC_DEFAULT_MAX_HISTORY 64u
+#define SHARC_DEFAULT_MAX_AGE     180u
+
+// Quantize geometric face normal into 6 axis-aligned directions (0..5: +X, -X, +Y, -Y, +Z, -Z)
+// so opposing walls and orthogonal floor/wall corners never share a cache cell.
+uint sharc_normal_bin(vec3 face)
+{
+    vec3 a = abs(face);
+    if (a.x >= a.y && a.x >= a.z)
+        return face.x >= 0.0 ? 0u : 1u;
+    if (a.y >= a.z)
+        return face.y >= 0.0 ? 2u : 3u;
+    return face.z >= 0.0 ? 4u : 5u;
+}
+
+// Compute adaptive distance-based 64-bit collision-free spatial key and initial bucket index.
+// lod_bias shifts the spatial cell size by 2^lod_bias (0 = primary LOD, 1 = coarser fallback).
+// Returns uvec3(key_lo, key_hi, base_idx):
+//   .x = key_lo (always non-zero; 0u denotes an empty bucket)
+//   .y = key_hi (always non-zero; exact cell coordinates + normal bin + LOD)
+//   .z = base_idx in [0, SHARC_BUCKETS - 1]
+uvec3 sharc_hash_key_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias)
+{
+    float dist = length(p - cam_pos);
+    float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
+    int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))) + lod_bias, 0, SHARC_MAX_LOD);
+    float cell = SHARC_BASE_CELL * exp2(float(lod));
+
+    ivec3 grid = clamp(ivec3(floor(p / cell)), ivec3(-131072), ivec3(131071));
+    uint norm_bin = sharc_normal_bin(face);
+    uint ulod = uint(lod) & 0x7u;
+
+    uint ux = uint(grid.x) & 0x3FFFFu;
+    uint uy = uint(grid.y) & 0x3FFFFu;
+    uint uz = uint(grid.z) & 0x3FFFFu;
+
+    // Exact 62-bit bijective packing of (grid.xyz in [-131072, 131071], norm_bin in 0..5, lod in 0..7).
+    // Bit 0 is forced to 1u in both words so neither key_lo nor key_hi can ever be 0u.
+    uint key_lo = 1u | (norm_bin << 1u) | (ulod << 4u) | (ux << 7u) | ((uy & 0x7Fu) << 25u);
+    uint key_hi = 1u | ((uy >> 7u) << 1u) | (uz << 12u);
+
+    uint base_idx = pcg4d(uvec4(key_lo, key_hi, 0x53484152u, 0x43414348u)).x & SHARC_BUCKET_MASK;
+    return uvec3(key_lo, key_hi, base_idx);
+}
+
+float sharc_cell_size(vec3 p, vec3 cam_pos)
+{
+    float dist = length(p - cam_pos);
+    float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
+    int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
+    return SHARC_BASE_CELL * exp2(float(lod));
+}
+
+// Stochastic tangent-plane jitter within +-0.22 cell to soften axis-aligned voxel grid
+// boundaries without leaking bright adjacent-room light through angled panel seams.
+vec3 sharc_jitter_pos(vec3 p, vec3 face, vec3 cam_pos, vec2 xi)
+{
+    float cell = sharc_cell_size(p, cam_pos);
+    vec3 up = abs(face.z) < 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t = normalize(cross(up, face));
+    vec3 b = cross(face, t);
+    vec2 off = clamp(xi - 0.5, vec2(-0.5), vec2(0.5)) * (0.44 * cell);
+    return p + t * off.x + b * off.y;
+}
+
+uvec3 sharc_hash_key(vec3 p, vec3 face, vec3 cam_pos)
+{
+    return sharc_hash_key_lod(p, face, cam_pos, 0);
+}
+
+vec3 sharc_unpack_radiance(uint resolved_rg, uint resolved_bn)
+{
+    vec2 rg = unpackHalf2x16(resolved_rg);
+    float b = unpackHalf2x16(resolved_bn & 0xFFFFu).x;
+    return vec3(rg, b);
+}
+
+uint sharc_pack_bn(float b, uint frame_age, uint history_n)
+{
+    uint b16 = packHalf2x16(vec2(b, 0.0)) & 0xFFFFu;
+    return b16 | ((frame_age & 0xFFu) << 16u) | ((history_n & 0xFFu) << 24u);
+}
+
+void sharc_add_sample(uint at, vec3 rad)
+{
+    if (lt2_buffers[SHARC_BUF].words[at + 5u] >= SHARC_MAX_ACCUM_SAMPLES)
+        return;
+    uvec3 q = uvec3(round(rad * SHARC_SCALE));
+    if (q.r != 0u)
+        atomicAdd(lt2_buffers[SHARC_BUF].words[at + 2u], q.r);
+    if (q.g != 0u)
+        atomicAdd(lt2_buffers[SHARC_BUF].words[at + 3u], q.g);
+    if (q.b != 0u)
+        atomicAdd(lt2_buffers[SHARC_BUF].words[at + 4u], q.b);
+    atomicAdd(lt2_buffers[SHARC_BUF].words[at + 5u], 1u);
+}
+
+// Pure read-only cache lookup (zero atomics). Returns true with resolved linear radiance when the
+// matching cell has accumulated at least min_samples samples in prior resolved frames.
+bool sharc_query_lod_min(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, uint min_samples, out vec3 radiance)
+{
+    radiance = vec3(0.0);
+    if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
+        return false;
+
+    uvec3 key = sharc_hash_key_lod(p, face, cam_pos, lod_bias);
+    for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
+    {
+        uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
+        uint at = bucket * SHARC_WORDS_PER_BUCKET;
+        if (lt2_buffers[SHARC_BUF].words[at + 0u] != key.x)
+            continue;
+        if (lt2_buffers[SHARC_BUF].words[at + 1u] != key.y)
+            continue;
+        uint resolved_bn = lt2_buffers[SHARC_BUF].words[at + 7u];
+        uint history_n = (resolved_bn >> 24u) & 0xFFu;
+        if (history_n < min_samples)
+            return false;
+        uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
+        radiance = max(sharc_unpack_radiance(resolved_rg, resolved_bn), vec3(0.0));
+        return true;
+    }
+    return false;
+}
+
+bool sharc_query_min(vec3 p, vec3 face, vec3 cam_pos, uint min_samples, out vec3 radiance)
+{
+    return sharc_query_lod_min(p, face, cam_pos, 0, min_samples, radiance);
+}
+
+bool sharc_query_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias, out vec3 radiance)
+{
+    return sharc_query_lod_min(p, face, cam_pos, lod_bias, SHARC_MIN_SAMPLES, radiance);
+}
+
+bool sharc_query(vec3 p, vec3 face, vec3 cam_pos, out vec3 radiance)
+{
+    return sharc_query_lod_min(p, face, cam_pos, 0, SHARC_MIN_SAMPLES, radiance);
+}
+
+// Lock-free atomic accumulation of a shaded secondary-hit radiance sample into the spatial hash.
+void sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
+{
+    if (any(isnan(radiance)) || any(isinf(radiance)) || any(lessThan(radiance, vec3(0.0))))
+        return;
+    if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
+        return;
+
+    vec3 rad = min(radiance, vec3(SHARC_MAX_RADIANCE));
+    uvec3 key = sharc_hash_key(p, face, cam_pos);
+
+    // Pass 1: read-only scan of the 4-bucket probe window so existing entries are always found
+    // even if an earlier neighbor slot was evicted.
+    uint first_empty = SHARC_PROBE_LIMIT;
+    for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
+    {
+        uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
+        uint at = bucket * SHARC_WORDS_PER_BUCKET;
+        uint k0 = lt2_buffers[SHARC_BUF].words[at + 0u];
+        if (k0 == 0u)
+        {
+            if (first_empty == SHARC_PROBE_LIMIT)
+                first_empty = probe;
+            continue;
+        }
+        if (k0 == key.x)
+        {
+            uint k1 = lt2_buffers[SHARC_BUF].words[at + 1u];
+            if (k1 == key.y)
+            {
+                sharc_add_sample(at, rad);
+                return;
+            }
+            if (k1 == 0u)
+                return;
+        }
+    }
+
+    // Pass 2: claim an empty bucket atomically if no existing entry matched.
+    for (uint probe = first_empty; probe < SHARC_PROBE_LIMIT; ++probe)
+    {
+        uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
+        uint at = bucket * SHARC_WORDS_PER_BUCKET;
+        uint prev = atomicCompSwap(lt2_buffers[SHARC_BUF].words[at + 0u], 0u, key.x);
+        if (prev == 0u)
+        {
+            atomicExchange(lt2_buffers[SHARC_BUF].words[at + 1u], key.y);
+            sharc_add_sample(at, rad);
+            return;
+        }
+        if (prev == key.x)
+        {
+            uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 1u], 0u);
+            if (k1 == key.y)
+            {
+                sharc_add_sample(at, rad);
+                return;
+            }
+            if (k1 == 0u)
+                return;
+        }
+    }
+}
+
+#endif

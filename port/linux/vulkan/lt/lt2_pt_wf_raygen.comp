@@ -1,0 +1,157 @@
+// Wavefront PT Stage 2A: Striped bounce ray generation.
+// Zero rayQueryEXT, zero lights, zero materials — generates 0..3 primary bounce rays per pixel,
+// compacts them into WF_BUF_RAYS, records pixel mapping in WF_BUF_PIXEL_MAP, and zeroes WF_BUF_RESULTS.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
+                        int(gl_GlobalInvocationID.y) + int(own.wf.x));
+    bool in_stripe = pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y);
+
+    uint ray_count = 0u;
+    uint samples = 0u;
+    bool is_fp_pixel = false;
+    vec3 origin = vec3(0.0);
+
+    // Pre-packed scalar rays (zero dynamically-indexed local arrays -> zero local-memory spills).
+    uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
+    uint r0_w1 = 0u, r1_w1 = 0u, r2_w1 = 0u;
+
+    if (in_stripe)
+    {
+        PtVertex v;
+        uvec4 words, guide;
+        if (wf_primary_vertex_ex(pixel, false, v, words, guide))
+        {
+            samples = clamp(own.seed.z, 1u, 3u);
+            bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+            bool first_person = lt2_first_person(v.owner);
+            is_fp_pixel = first_person;
+            vec3 fresnel = glossy_surface ? pt_fresnel(v, dot(v.n, v.v)) : vec3(0.0);
+            if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface)
+            {
+                if (first_person)
+                    samples = 3u;
+                else if (v.roughness < 0.62)
+                {
+                    if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2 || v.roughness < 0.25)
+                        samples = 2u;
+                }
+            }
+
+            origin = v.p + v.face * wf_lift(v.p);
+
+            if (own.seed.y > 0u)
+            {
+                uint primary_paths = (own.seed.w & WF_FLAG_AUTO_SPP) != 0u ? samples : 1u;
+                float f = max(fresnel.r, max(fresnel.g, fresnel.b));
+                float base_chance = !glossy_surface ? 0.0 :
+                    all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
+                uint pixel_bits = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |
+                    (first_person ? (1u << 31u) : 0u);
+                bool had_glossy = false;
+
+                for (uint i = 0u; i < samples; ++i)
+                {
+                    uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
+                    float chance = base_chance;
+                    bool glossy = wf_random(h) < chance;
+                    if (primary_paths > 1u && chance > 0.0 && chance < 1.0)
+                    {
+                        uint specular_paths = clamp(uint(float(primary_paths) * chance + 0.5), 1u, primary_paths - 1u);
+                        chance = float(specular_paths) / float(primary_paths);
+                        glossy = i < specular_paths;
+                    }
+                    bool delta = glossy && pt_mirror(v);
+                    vec3 ray;
+                    vec3 weight = vec3(1.0);
+                    bool valid = true;
+                    if (glossy)
+                    {
+                        float alpha = max(v.roughness * v.roughness, 0.001);
+                        vec3 hv = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, wf_random_pair(h));
+                        ray = reflect(-v.v, hv);
+                        float nv = max(dot(v.n, v.v), 0.0), nl = dot(v.n, ray);
+                        if (!(nl > 0.0))
+                            valid = false;
+                        else
+                        {
+                            float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);
+                            float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
+                            weight = pt_fresnel(v, dot(v.v, hv)) * (ratio / chance);
+                        }
+                    }
+                    else
+                    {
+                        ray = wf_cosine(v.n, wf_random_pair(h));
+                        weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);
+                    }
+                    if (!valid || dot(v.face, ray) <= 0.0 || all(lessThanEqual(weight, vec3(0.0))) ||
+                        any(isnan(weight)) || any(isinf(weight)))
+                        continue;
+
+                    bool first_glossy = glossy && !had_glossy;
+                    if (glossy)
+                        had_glossy = true;
+
+                    vec3 w_clamped = clamp(weight, vec3(0.0), vec3(65504.0));
+                    float cy_clamped = clamp(glossy ? v.roughness * v.roughness : wf_cone_spread(1.0 / LT2_BAKE_PI),
+                        0.0, 65504.0);
+                    uint p_flags = pixel_bits |
+                        (glossy ? (1u << 28u) : 0u) |
+                        (delta ? (1u << 29u) : 0u) |
+                        (first_glossy ? (1u << 30u) : 0u);
+                    uvec4 packed_r = uvec4(p_flags, packSnorm2x16(wf_oct_encode(ray)), h, packHalf2x16(w_clamped.rg));
+                    uint packed_w1 = packHalf2x16(vec2(w_clamped.b, cy_clamped));
+                    if (ray_count == 0u) { r0 = packed_r; r0_w1 = packed_w1; }
+                    else if (ray_count == 1u) { r1 = packed_r; r1_w1 = packed_w1; }
+                    else { r2 = packed_r; r2_w1 = packed_w1; }
+                    ray_count++;
+                }
+            }
+        }
+    }
+
+    uint sg_sum = subgroupAdd(ray_count);
+    uint sg_off = subgroupExclusiveAdd(ray_count);
+    uint sg_base = 0u;
+    if (subgroupElect() && sg_sum > 0u)
+        sg_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], sg_sum);
+    sg_base = subgroupBroadcastFirst(sg_base);
+
+    if (!in_stripe)
+        return;
+
+    uint first_ray = sg_base + sg_off;
+    if (first_ray >= own.wf.z)
+        ray_count = 0u;
+    else if (first_ray + ray_count > own.wf.z)
+        ray_count = own.wf.z - first_ray;
+
+    uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
+        uint(pixel.x - pass.rectangle.x);
+    lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
+        (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
+        (is_fp_pixel ? (1u << 28u) : 0u);
+
+    if (ray_count > 0u)
+    {
+        uint ox = floatBitsToUint(origin.x);
+        uint oy = floatBitsToUint(origin.y);
+        uint oz = floatBitsToUint(origin.z);
+        wf_ray_write_packed(first_ray + 0u, ox, oy, oz, r0, r0_w1);
+        if (ray_count >= 2u) wf_ray_write_packed(first_ray + 1u, ox, oy, oz, r1, r1_w1);
+        if (ray_count >= 3u) wf_ray_write_packed(first_ray + 2u, ox, oy, oz, r2, r2_w1);
+    }
+}

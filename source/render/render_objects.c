@@ -105,12 +105,16 @@ symbols in this file:
 #include "models/models.h"
 #include "shaders/shader_definitions.h"
 #include "shaders/shaders.h"
+#include "game/game.h"
 #include "game/players.h"
+#include "main/main.h"
 #include "interface/first_person_weapons.h"
 #include "camera/director.h"
 #include "cutscene/cinematics.h"
 #include "tag_files/tag_files.h"
 #include "saved games/game_state.h"
+#include "scenario/scenario.h" /* port: global_structure_bsp_get for PT opaque lighting skip */
+#include "structures/structure_bsp_definitions.h" /* port: struct structure_bsp lightmaps check */
 #include "rasterizer/rasterizer_console_vars.h"
 #include "rasterizer/rasterizer_model_types.h"
 #include "panini.h" /* port: port/linux/game/panini.c */
@@ -281,6 +285,8 @@ short structure_visibility_find_objects(
 	boolean (*mark_function)(long object_index));
 
 extern boolean debug_objects;
+extern boolean debug_object_lights; /* port: object_lights.c */
+extern struct render_lighting const default_object_lighting; /* port: object_lights.c */
 extern short debug_rasterizer_light_count;
 
 #ifdef HALO_VR
@@ -311,6 +317,52 @@ static boolean reported_rendered_object_overflow = FALSE;
 objects (render_world_ao_prepass): its draw of them, below, finds them no
 second time */
 static boolean rendered_objects_found_early = FALSE;
+/* port: TRUE while process_rendered_objects draws opaque objects under pure
+PT (HALO_PT=1) on a lit-live map whose compose ignores model_still_light */
+static boolean render_objects_pt_opaque_lit = FALSE;
+
+/* port: whether an object hierarchy can read classic struct render_lighting
+when pure PT owns opaque model shading: projectiles (and their deletion ghosts
+in render_interpolation.c), widgets needing lighting (flags), modifier shaders
+(shields/effects), self-occluding transparency (Cortana), active camouflage, or
+any model with transparent / alpha-blended decal / Cortana / non-opaque shaders */
+static boolean object_tree_needs_classic_lighting(
+	long object_index)
+{
+	while (object_index != NONE)
+	{
+		struct object_datum *object = object_get(object_index);
+		struct object_definition *definition = object_definition_get(object->definition_index);
+
+		if (object->object.type == _object_type_projectile)
+			return TRUE;
+		if (widgets_need_lighting(object->object.first_widget_index))
+			return TRUE;
+		if (!TEST_FLAG(object->object.flags, _object_invisible_bit))
+		{
+			if (definition->object.modifier_shader.index != NONE)
+				return TRUE;
+			if (TEST_FLAG(definition->object.flags, _object_transparency_self_occludes_bit))
+				return TRUE;
+			if (TEST_FLAG(_object_mask_unit, object->object.type))
+			{
+				real super_amount;
+
+				if (render_interpolation_unit_camouflage(object_index, &super_amount) > 0.f)
+					return TRUE;
+			}
+			if (definition->object.model.index != NONE &&
+				model_needs_classic_lighting(definition->object.model.index))
+				return TRUE;
+		}
+		if (object->object.first_child_object_index != NONE &&
+			object_tree_needs_classic_lighting(object->object.first_child_object_index))
+			return TRUE;
+		object_index = object->object.next_object_index;
+	}
+
+	return FALSE;
+}
 
 /* ---------- public code */
 
@@ -501,6 +553,16 @@ void render_object_shadows(
 {
 	profile_enter(render_object_shadows_section);
 	rt_shadows_measure(TRUE); /* port: (HALO_SHADOW_TIMES: rt_shadows.c) */
+
+	/* port: with ray-traced lighting lit live (lt2 / PT), every light's
+	shadows are traced directly; skip the classic shadow atlas, convolve,
+	and receiver pass entirely (port/linux/game/lt_lights.c) */
+	if (halo_world_rt_compose_owned() || (lt_lights_pass_on() && lt_lights_real_sky()))
+	{
+		rt_shadows_measure(FALSE);
+		profile_exit(render_object_shadows_section);
+		return;
+	}
 
 	/* port: display.shadows "ray_traced": the casters' shadows found by the
 	GPU's ray queries, none of the below (no atlas, blur, receivers' walk
@@ -1276,14 +1338,21 @@ static void object_render_state_refresh(
 		scene_age = 1;
 		refresh_age = 1;
 	}
+	if (render_age < 0)
+	{
+		render_age = 1;
+	}
 
 	if (TEST_FLAG(object_get(object_index)->object.flags, _object_static_lighting_recompute_bit))
 	{
-		if (level_of_detail_pixels > OBJECT_RENDER_STATE_LARGE_PIXELS)
+		/* port: scale 480p lighting refresh cutoffs to display resolution (display.model_detail) */
+		real scaled_pixels = level_of_detail_pixels * halo_model_detail_scale(FALSE);
+
+		if (scaled_pixels > OBJECT_RENDER_STATE_LARGE_PIXELS)
 		{
 			refresh = refresh_age > 0;
 		}
-		else if (level_of_detail_pixels > OBJECT_RENDER_STATE_SMALL_PIXELS)
+		else if (scaled_pixels > OBJECT_RENDER_STATE_SMALL_PIXELS)
 		{
 			refresh = refresh_age > OBJECT_RENDER_STATE_LARGE_INTERVAL;
 		}
@@ -1317,9 +1386,91 @@ static void object_render_state_refresh(
 		lights_prepare_for_object_dynamic(object_index, &state->desired_lighting);
 	}
 
-	if (!rebuild && !refresh)
+	if (rebuild || (refresh && !object_light_interpolate))
 	{
-		if (scene_age > 0)
+		state->lighting = state->desired_lighting;
+	}
+	else
+	{
+		/* port: keep static lighting queries gated on tick-rate refresh above,
+		but advance the smooth blend toward desired_lighting every render frame
+		scaled by frame elapsed time so transitions are silky at 120-240 Hz
+		while matching Xbox's 30 Hz rate per second. */
+		if (object_light_interpolate && (render_age > 0 || refresh))
+		{
+			real color_delta = 0.0f;
+			real shadow_delta = 0.0f;
+
+			if (!game_time_get_paused())
+			{
+				real frame_ticks = main_get_seconds_elapsed() * (real)TICKS_PER_SECOND;
+
+				if (frame_ticks > 0.0f)
+				{
+					color_delta = MIN(1.0f, OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA * frame_ticks);
+					shadow_delta = MIN(1.0f, OBJECT_LIGHTING_MAXIMUM_SHADOW_VECTOR_DELTA * frame_ticks);
+				}
+				else if (refresh)
+				{
+					color_delta = OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA;
+					shadow_delta = OBJECT_LIGHTING_MAXIMUM_SHADOW_VECTOR_DELTA;
+				}
+			}
+
+			if (color_delta > 0.0f)
+			{
+				real_vector3d velocity;
+				struct render_lighting *lighting = &state->lighting;
+				struct render_lighting *desired_lighting = &state->desired_lighting;
+
+				match_assert(
+					"c:\\halo\\SOURCE\\render\\render_objects.c",
+					635,
+					state->desired_lighting.distant_light_count==2);
+
+				object_get_velocities(object_index, &velocity, NULL);
+				if (velocity.i != 0.f ||
+					velocity.j != 0.f ||
+					velocity.k != 0.f ||
+					object_try_and_get_and_verify_type(object_index, _object_mask_machine))
+				{
+					interpolate_real_rgb_color(
+						&lighting->ambient_color,
+						&desired_lighting->ambient_color,
+						color_delta);
+					interpolate_real_argb_color(
+						&lighting->reflection_tint_color,
+						&desired_lighting->reflection_tint_color,
+						color_delta);
+					interpolate_real_rgb_color(
+						&lighting->distant_lights[0].color,
+						&desired_lighting->distant_lights[0].color,
+						color_delta);
+					interpolate_normal(
+						&lighting->distant_lights[0].direction,
+						&desired_lighting->distant_lights[0].direction,
+						color_delta);
+					interpolate_real_rgb_color(
+						&lighting->distant_lights[1].color,
+						&desired_lighting->distant_lights[1].color,
+						color_delta);
+					interpolate_normal(
+						&lighting->distant_lights[1].direction,
+						&desired_lighting->distant_lights[1].direction,
+						color_delta);
+					interpolate_normal(
+						&lighting->shadow_vector,
+						&desired_lighting->shadow_vector,
+						shadow_delta);
+					interpolate_real_rgb_color(
+						&lighting->shadow_color,
+						&desired_lighting->shadow_color,
+						color_delta);
+				}
+			}
+		}
+
+		if (refresh || scene_age > 0)
 		{
 			state->lighting.point_light_count = state->desired_lighting.point_light_count;
 			state->lighting.point_light_indices[0] =
@@ -1330,70 +1481,6 @@ static void object_render_state_refresh(
 			state->lighting.own_lights_low = state->desired_lighting.own_lights_low;
 			state->lighting.own_lights_high = state->desired_lighting.own_lights_high;
 		}
-	}
-	else if (!rebuild && object_light_interpolate)
-	{
-		real_vector3d velocity;
-		struct render_lighting *lighting = &state->lighting;
-		struct render_lighting *desired_lighting = &state->desired_lighting;
-
-		match_assert(
-			"c:\\halo\\SOURCE\\render\\render_objects.c",
-			635,
-			state->desired_lighting.distant_light_count==2);
-
-		object_get_velocities(object_index, &velocity, NULL);
-		if (velocity.i != 0.f ||
-			velocity.j != 0.f ||
-			velocity.k != 0.f ||
-			object_try_and_get_and_verify_type(object_index, _object_mask_machine))
-		{
-			interpolate_real_rgb_color(
-				&lighting->ambient_color,
-				&desired_lighting->ambient_color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_real_argb_color(
-				&lighting->reflection_tint_color,
-				&desired_lighting->reflection_tint_color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_real_rgb_color(
-				&lighting->distant_lights[0].color,
-				&desired_lighting->distant_lights[0].color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_normal(
-				&lighting->distant_lights[0].direction,
-				&desired_lighting->distant_lights[0].direction,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_real_rgb_color(
-				&lighting->distant_lights[1].color,
-				&desired_lighting->distant_lights[1].color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_normal(
-				&lighting->distant_lights[1].direction,
-				&desired_lighting->distant_lights[1].direction,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-			interpolate_normal(
-				&lighting->shadow_vector,
-				&desired_lighting->shadow_vector,
-				OBJECT_LIGHTING_MAXIMUM_SHADOW_VECTOR_DELTA);
-			interpolate_real_rgb_color(
-				&lighting->shadow_color,
-				&desired_lighting->shadow_color,
-				OBJECT_LIGHTING_MAXIMUM_COLOR_DELTA);
-		}
-
-		state->lighting.point_light_count = state->desired_lighting.point_light_count;
-		state->lighting.point_light_indices[0] =
-			state->desired_lighting.point_light_indices[0];
-		state->lighting.point_light_indices[1] =
-			state->desired_lighting.point_light_indices[1];
-		/* port: (and its own lights: render.h, RENDER_LIGHTING_OWN_LIGHT) */
-		state->lighting.own_lights_low = state->desired_lighting.own_lights_low;
-		state->lighting.own_lights_high = state->desired_lighting.own_lights_high;
-	}
-	else
-	{
-		state->lighting = state->desired_lighting;
 	}
 
 	{
@@ -1499,6 +1586,11 @@ static void render_object(
 		{
 			/* port: its size in pixels once, for its lighting and its shadow */
 			real level_of_detail_pixels = object_get_level_of_detail_pixels(data->object_index);
+			/* port: scale 480p shadow pixel cutoff & fade to display resolution (display.model_detail) */
+			real shadow_pixels = level_of_detail_pixels * halo_model_detail_scale(FALSE);
+			int stock_detail = halo_model_detail_stock();
+			real shadow_min_pixels = stock_detail ? OBJECT_SHADOW_MINIMUM_PIXELS : 10.0f;
+			real shadow_fade_scale = stock_detail ? 0.06666667f : (1.0f / 24.0f);
 			real shadow_darkness;
 
 			data->lighting = object_get_cached_render_lighting(
@@ -1507,11 +1599,11 @@ static void render_object(
 
 			shadow_darkness = 1.f - real_rgb_color_brightness(&data->lighting->shadow_color);
 
-			if (level_of_detail_pixels > OBJECT_SHADOW_MINIMUM_PIXELS &&
+			if (shadow_pixels > shadow_min_pixels &&
 				shadow_darkness > OBJECT_SHADOW_MINIMUM_DARKNESS)
 			{
 				real size_fraction =
-					(level_of_detail_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f;
+					(shadow_pixels - shadow_min_pixels) * shadow_fade_scale;
 				real darkness_fraction =
 					(shadow_darkness - OBJECT_SHADOW_MINIMUM_DARKNESS) * 9.0909081f;
 
@@ -1575,9 +1667,30 @@ static void render_object(
 
 			if (needs_lighting)
 			{
-				data->lighting = object_get_cached_render_lighting(
-					data->object_index,
-					object_get_level_of_detail_pixels(data->object_index));
+				/* port: under pure PT (HALO_PT=1) on a lit-live map, opaque-only
+				object hierarchies never read classic render_lighting (material_draw.frag
+				overwrites v1 from the hit table and compose.frag ignores model_still_light).
+				Skip lights_prepare_for_object_static/dynamic and per-frame lighting
+				interpolation, supplying a clean neutral default lighting struct instead. */
+				if (render_objects_pt_opaque_lit &&
+					!object_tree_needs_classic_lighting(data->object_index))
+				{
+					static struct render_lighting pt_neutral_lighting;
+					static boolean pt_neutral_initialized = FALSE;
+
+					if (!pt_neutral_initialized)
+					{
+						pt_neutral_lighting = default_object_lighting;
+						pt_neutral_initialized = TRUE;
+					}
+					data->lighting = &pt_neutral_lighting;
+				}
+				else
+				{
+					data->lighting = object_get_cached_render_lighting(
+						data->object_index,
+						object_get_level_of_detail_pixels(data->object_index));
+				}
 			}
 			else
 			{
@@ -1613,6 +1726,25 @@ static void process_rendered_objects(
 {
 	short rendered_object_index;
 
+	/* port: decide once per window whether opaque-only objects can skip
+	classic 2001 Xbox CPU lighting under pure PT (excluding no-lattice
+	skybox maps such as ui.map where compose.frag uses model_still_light,
+	VR builds where vr_grab_highlight/vr_cabin read data->lighting, and
+	debug_object_lights visualization) */
+	render_objects_pt_opaque_lit = FALSE;
+#ifndef HALO_VR
+	if (!data->shadow &&
+		!debug_object_lights &&
+		!main_menu_is_loaded() &&
+		halo_world_rt_pt_opaque_lit())
+	{
+		struct structure_bsp const *bsp = global_structure_bsp_get();
+
+		if (bsp && bsp->lightmaps.count > 0)
+			render_objects_pt_opaque_lit = TRUE;
+	}
+#endif
+
 	for (rendered_object_index = 0;
 		rendered_object_index < render_object_globals.rendered_object_count;
 		rendered_object_index++)
@@ -1621,6 +1753,8 @@ static void process_rendered_objects(
 			render_object_globals.rendered_object_indices[rendered_object_index];
 		render_object(data);
 	}
+
+	render_objects_pt_opaque_lit = FALSE;
 
 	return;
 }
@@ -1664,13 +1798,18 @@ static void render_object_rt_shadows(
 				object->object.first_child_object_index != NONE))
 		{
 			real level_of_detail_pixels = object_get_level_of_detail_pixels(object_index);
+			/* port: scale 480p shadow pixel cutoff & fade to display resolution (display.model_detail) */
+			real shadow_pixels = level_of_detail_pixels * halo_model_detail_scale(FALSE);
+			int stock_detail = halo_model_detail_stock();
+			real shadow_min_pixels = stock_detail ? OBJECT_SHADOW_MINIMUM_PIXELS : 10.0f;
+			real shadow_fade_scale = stock_detail ? 0.06666667f : (1.0f / 24.0f);
 			struct render_lighting *lighting = object_get_cached_render_lighting(object_index, level_of_detail_pixels);
 			real shadow_darkness = 1.f - real_rgb_color_brightness(&lighting->shadow_color);
 
-			if (level_of_detail_pixels > OBJECT_SHADOW_MINIMUM_PIXELS &&
+			if (shadow_pixels > shadow_min_pixels &&
 				shadow_darkness > OBJECT_SHADOW_MINIMUM_DARKNESS)
 			{
-				real size_fraction = (level_of_detail_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f;
+				real size_fraction = (shadow_pixels - shadow_min_pixels) * shadow_fade_scale;
 				real darkness_fraction = (shadow_darkness - OBJECT_SHADOW_MINIMUM_DARKNESS) * 9.0909081f;
 				real strength;
 				real_point3d center;

@@ -4,3 +4,4 @@
 host_vulkan_window_open
 host_vulkan_vrr
 host_vulkan_gpu
+host_vulkan_acoustic_bake

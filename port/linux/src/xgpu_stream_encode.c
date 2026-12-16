@@ -186,9 +186,9 @@ static struct
 	that draw is played): its submit, its size, and what it holds */
 	struct
 	{
-		BOOL streamed, inline_data;
+		BOOL streamed, inline_data, sent_mirrored;
 		uint32_t batch, position, fixed, size;
-		uint32_t layout, present;
+		uint32_t layout, present, pinned;
 		struct xgpu_stream_vertex_stream streams[16];
 	} vertices;
 	volatile uint32_t *visibility;
@@ -538,6 +538,7 @@ static void forget_sent(void)
 	memset(stream.stages_sent, 0, sizeof(stream.stages_sent));
 	stream.vertex_attributes.sent = 0;
 	stream.immediate_attributes.sent = 0;
+	stream.vertices.sent_mirrored = FALSE;
 	memset(stream.constants_known, 0, sizeof(stream.constants_known));
 }
 
@@ -638,7 +639,7 @@ void xgpu_backend_initialize(void)
 		stream.ring_size = RING_SIZE_DEFAULT;
 	if (!stream.frames_in_flight)
 		stream.frames_in_flight = XGPU_STREAM_FRAMES_IN_FLIGHT;
-	ring = stream_allocate(64, sizeof(*ring));
+	ring = stream_allocate(XGPU_STREAM_RING_HEADER_ALIGNMENT, sizeof(*ring));
 	stream.buffer = stream_allocate(XGPU_STREAM_RING_ALIGNMENT, stream.ring_size);
 	/* (the counts, then the numbers of the tests they are of) */
 	stream.visibility = stream_allocate(64, XGPU_STREAM_VISIBILITY_SLOTS * 2 * sizeof(uint32_t));
@@ -707,7 +708,8 @@ void xgpu_backend_initialize(void)
 	xgpu_backend_capabilities.dynamic_lights = stream.capabilities.dynamic_lights;
 	xgpu_backend_capabilities.hdr = stream.capabilities.hdr;
 	xgpu_backend_capabilities.deep_sdr = stream.capabilities.deep_sdr;
-	xgpu_backend_capabilities.ray_queries = stream.capabilities.ray_queries;
+	xgpu_backend_capabilities.ray_queries = (stream.capabilities.ray_queries & 1u) != 0;
+	xgpu_backend_capabilities.pt_recommended = (stream.capabilities.ray_queries & 2u) != 0;
 	xgpu_backend_capabilities.rt_budget = (unsigned long)stream.capabilities.rt_budget * 8u;
 	xgpu_backend_capabilities.soft_effects = stream.capabilities.soft_effects;
 	xgpu_backend_capabilities.temporal_upscale = stream.capabilities.temporal_upscale;
@@ -791,6 +793,21 @@ const volatile struct xgpu_stream_gpu_frames *xgpu_backend_gpu_frames(void)
 		NULL;
 }
 
+BOOL xgpu_backend_stream_open(void)
+{
+	return stream.open;
+}
+
+unsigned long xgpu_backend_stream_position(void)
+{
+	return stream.open ? (unsigned long)stream.position : 0;
+}
+
+unsigned long xgpu_backend_stream_released(void)
+{
+	return stream.open ? (unsigned long)load_acquire(&stream.ring->released) : 0;
+}
+
 #ifndef XGPU_STREAM_TEST
 static uint64_t monotonic_nanoseconds(void)
 {
@@ -807,6 +824,8 @@ void xgpu_stream_encode_close(void)
 	if (!stream.open)
 		return;
 	commit(XGPU_STREAM_SUBMIT_SYNC);
+	if (stream.aside_count)
+		asides_free();
 	host_render_stream_close();
 	stream.open = FALSE;
 }
@@ -1396,11 +1415,109 @@ void xgpu_backend_world_rt_facts(unsigned int kind, const unsigned int *pairs, u
 		world_rt_records(pairs, count, 8u, kind, XGPU_WORLD_RT_TEXTURES);
 }
 
+void xgpu_backend_world_rt_water_wakes(const void *wakes, unsigned int count);
+
+void xgpu_backend_world_rt_water_wakes(const void *wakes, unsigned int count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	if (count > XGPU_WORLD_RT_WATER_WAKES)
+		count = XGPU_WORLD_RT_WATER_WAKES;
+	if (count && !wakes)
+		count = 0;
+	size = (uint32_t)(count * sizeof(struct xgpu_world_rt_water_wake));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, wakes, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_WATER_WAKES;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_weather(const void *weather);
+
+void xgpu_backend_world_rt_weather(const void *weather)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	size = weather ? (uint32_t)sizeof(struct xgpu_world_rt_weather) : 0u;
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = weather ? 1u : 0u;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, weather, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_WEATHER;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_blasts(const void *blasts, unsigned int count);
+
+void xgpu_backend_world_rt_blasts(const void *blasts, unsigned int count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	if (count > XGPU_WORLD_RT_BLASTS)
+		count = XGPU_WORLD_RT_BLASTS;
+	if (count && !blasts)
+		count = 0;
+	size = (uint32_t)(count * sizeof(struct xgpu_world_rt_blast));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, blasts, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_BLASTS;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind);
 
 void xgpu_backend_world_ao_mesh_indexed(unsigned long id, const void *data, unsigned long size)
 {
 	world_rt_mesh_kind(id, data, size, XGPU_WORLD_AO_MESH_INDEXED);
+}
+
+void *xgpu_backend_world_ao_mesh_alloc(unsigned long size)
+{
+	if (!stream.open || !size || size > 0x7fffffffUL - XGPU_STREAM_DATA_ALIGNMENT)
+		return NULL;
+	return stream_allocate(XGPU_STREAM_DATA_ALIGNMENT, align_up((uint32_t)size, XGPU_STREAM_DATA_ALIGNMENT));
+}
+
+void xgpu_backend_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsigned long size)
+{
+	const struct xgpu_world_rt_mesh *mesh = data;
+	struct xgpu_stream_world_ao_mesh *record_body;
+
+	if (!data)
+		return;
+	if (!stream.open || !id || id >= XGPU_STREAM_WORLD_AO_MESHES || size < sizeof(*mesh) ||
+		size > 0x7fffffffUL || mesh->triangle_count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES)
+	{
+		stream_free(data);
+		return;
+	}
+	asides_reserve(1);
+	record_body = record(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body));
+	record_body->id = (uint32_t)id;
+	record_body->count = mesh->triangle_count;
+	record_body->size = (uint32_t)size;
+	record_body->data = aside(data);
+	record_body->kind = XGPU_WORLD_AO_MESH_INDEXED;
+	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
 void xgpu_backend_world_rt_skinned_mesh(unsigned long id, const void *data, unsigned long size)
@@ -1426,6 +1543,68 @@ void xgpu_backend_world_rt_poses(const struct xgpu_world_rt_pose *poses, unsigne
 	record_body->data = carry_one(&place, poses, size);
 	record_body->kind = XGPU_WORLD_AO_MESH_POSES;
 	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
+void xgpu_backend_world_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, unsigned long count,
+	const struct xgpu_world_rt_trs *trs, unsigned long trs_count)
+{
+	struct xgpu_stream_world_rt_keyframes *record_body;
+	unsigned char *place;
+	uint32_t header_bytes, trs_bytes, total_bytes;
+	uint32_t data_address;
+
+	if (!stream.open || !headers || !count)
+		return;
+	if (count > XGPU_WORLD_RT_POSES)
+		count = XGPU_WORLD_RT_POSES;
+	if (!trs)
+		trs_count = 0;
+	if (trs_count > XGPU_WORLD_RT_POSES * XGPU_WORLD_RT_POSE_NODES * 2u)
+		trs_count = XGPU_WORLD_RT_POSES * XGPU_WORLD_RT_POSE_NODES * 2u;
+	header_bytes = (uint32_t)(count * sizeof(*headers));
+	trs_bytes = (uint32_t)(trs_count * sizeof(*trs));
+	total_bytes = header_bytes + trs_bytes;
+	if (total_bytes <= stream.inline_limit)
+	{
+		record_body = record_data(XGPU_STREAM_WORLD_RT_KEYFRAMES, sizeof(*record_body), total_bytes, &place);
+		memcpy(place, headers, header_bytes);
+		if (trs_bytes)
+			memcpy(place + header_bytes, trs, trs_bytes);
+		data_address = STREAM_ADDRESS(place);
+	}
+	else
+	{
+		unsigned char *copy;
+
+		asides_reserve(1);
+		copy = stream_allocate(XGPU_STREAM_DATA_ALIGNMENT, align_up(total_bytes, XGPU_STREAM_DATA_ALIGNMENT));
+		if (!copy)
+			return;
+		memcpy(copy, headers, header_bytes);
+		if (trs_bytes)
+			memcpy(copy + header_bytes, trs, trs_bytes);
+		record_body = record_data(XGPU_STREAM_WORLD_RT_KEYFRAMES, sizeof(*record_body), 0, &place);
+		data_address = aside(copy);
+	}
+	record_body->count = (uint32_t)count;
+	record_body->trs_count = (uint32_t)trs_count;
+	record_body->data = data_address;
+	record_body->size = total_bytes;
+	record_body->pad = 0;
+}
+
+void xgpu_backend_photo_mode(unsigned int active, unsigned int sample_index, unsigned int bounces, unsigned int flags)
+{
+	struct xgpu_stream_photo_mode *record_body;
+
+	if (!stream.open)
+		return;
+	record_body = record(XGPU_STREAM_PHOTO_MODE, sizeof(*record_body));
+	record_body->active = active ? 1u : 0u;
+	record_body->sample_index = (uint32_t)sample_index;
+	record_body->bounces = (uint32_t)bounces;
+	record_body->flags = (uint32_t)flags;
+	record_body->pad = 0u;
 }
 
 static void world_rt_mesh_kind(unsigned long id, const void *data, unsigned long size, uint32_t kind)
@@ -1475,16 +1654,39 @@ void xgpu_backend_world_rt_textures(const struct xgpu_backend_rt_texture *textur
 		if (textures[index].header)
 		{
 			/* (an Xbox texture's header: its format and size words, as
-			the backend reads them: D3D's Common, Data, Lock, Format, Size) */
+			the backend reads them: D3D's Common, Data, Lock, Format, Size;
+			also resolve high-res / MCC texture replacements so 2D MCC
+			textures bind as XGPU_STREAM_SOURCE_IMAGE instead of invalid
+			0xFFFFFFFF Xbox addresses in RT/PT) */
 			const uint32_t *words = textures[index].header;
+			struct xgpu_texture_description description;
+			const struct xgpu_image *image;
+			unsigned int number;
 
-			stage->source = XGPU_SOURCE_TEXTURE;
-			stage->resource = STREAM_ADDRESS(textures[index].header);
-			stage->resource_format = words[3];
-			stage->resource_size = words[4];
-			/* (a palettized one's texels the palette's indices: the
-			device's, as a draw's stage has it) */
-			stage->palette = palette ? STREAM_ADDRESS(palette) : 0;
+			xgpu_texture_describe(words[3], words[4], &description);
+			number = xgpu_texture_replacement(STREAM_ADDRESS(textures[index].header), &description);
+			if ((image = xgpu_image_get(number)) != NULL)
+			{
+				stage->source = XGPU_STREAM_SOURCE_IMAGE;
+				stage->resource = number;
+				stage->resource_format = (uint32_t)image->format;
+				stage->resource_size = (uint32_t)image->serial;
+				stage->data = STREAM_ADDRESS(image->pixels);
+				stage->width = (uint32_t)image->width;
+				stage->height = (uint32_t)image->height;
+				stage->levels = (uint32_t)image->levels;
+				stage->palette = 0;
+			}
+			else
+			{
+				stage->source = XGPU_SOURCE_TEXTURE;
+				stage->resource = STREAM_ADDRESS(textures[index].header);
+				stage->resource_format = words[3];
+				stage->resource_size = words[4];
+				/* (a palettized one's texels the palette's indices: the
+				device's, as a draw's stage has it) */
+				stage->palette = palette ? STREAM_ADDRESS(palette) : 0;
+			}
 		}
 		else if (textures[index].image)
 		{
@@ -2096,6 +2298,19 @@ static void stream_finite(float *values, unsigned long count, const char *what, 
 	}
 }
 
+/* (a 16-byte vec4/uniform piece compared in place as 64-bit words rather
+than by a memcmp call for each) */
+static BOOL piece_equal(const unsigned char *now, const unsigned char *had, uint32_t bytes)
+{
+	uint64_t a[2], b[2];
+
+	if (bytes != 16)
+		return !memcmp(now, had, bytes);
+	__builtin_memcpy(a, now, 16);
+	__builtin_memcpy(b, had, 16);
+	return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0;
+}
+
 /* the registers first to end (not included) known to the host, or not */
 static void constants_mark(unsigned long first, unsigned long end, BOOL known)
 {
@@ -2108,14 +2323,9 @@ static void constants_mark(unsigned long first, unsigned long end, BOOL known)
 	}
 }
 
-static BOOL constants_all_known(unsigned long first, unsigned long end)
+static BOOL constant_known(unsigned long reg)
 {
-	for (; first < end; first++)
-	{
-		if (!(stream.constants_known[first >> 6] & (1ull << (first & 63))))
-			return FALSE;
-	}
-	return TRUE;
+	return (stream.constants_known[reg >> 6] & (1ull << (reg & 63))) != 0;
 }
 
 void xgpu_backend_set_constants(unsigned long first, const float (*values)[4], unsigned long count)
@@ -2126,12 +2336,28 @@ void xgpu_backend_set_constants(unsigned long first, const float (*values)[4], u
 		return;
 	if (first < XGPU_STREAM_PREVIOUS_CONSTANTS)
 	{
-		unsigned long end = first + count > XGPU_STREAM_PREVIOUS_CONSTANTS ? XGPU_STREAM_PREVIOUS_CONSTANTS : first + count;
+		unsigned long end;
 
-		/* (the host has them all, the same: nothing to send) */
-		if (first + count <= XGPU_STREAM_PREVIOUS_CONSTANTS && constants_all_known(first, end) &&
-			!memcmp(stream.constants_sent[first], values, count * sizeof(stream.constants_sent[0])))
-			return;
+		/* (trim leading and trailing registers the host already holds unchanged) */
+		if (first + count <= XGPU_STREAM_PREVIOUS_CONSTANTS)
+		{
+			while (count && constant_known(first) &&
+				piece_equal((const unsigned char *)values[0], (const unsigned char *)stream.constants_sent[first], 16))
+			{
+				first++;
+				values++;
+				count--;
+			}
+			if (!count)
+				return;
+			while (count > 1 && constant_known(first + count - 1) &&
+				piece_equal((const unsigned char *)values[count - 1],
+					(const unsigned char *)stream.constants_sent[first + count - 1], 16))
+			{
+				count--;
+			}
+		}
+		end = first + count > XGPU_STREAM_PREVIOUS_CONSTANTS ? XGPU_STREAM_PREVIOUS_CONSTANTS : first + count;
 		memcpy(stream.constants_sent[first], values, (end - first) * sizeof(stream.constants_sent[0]));
 		constants_mark(first, end, TRUE);
 	}
@@ -2308,19 +2534,6 @@ static void dynamic_state_describe(const struct xgpu_dynamic_state *dynamic, str
 	wire->depth_bias[1] = dynamic->depth_bias[1];
 }
 
-/* (a piece of the uniforms: 16 bytes but the last, compared in place
-rather than by a call for each) */
-static BOOL piece_equal(const unsigned char *now, const unsigned char *had, uint32_t bytes)
-{
-	uint64_t a[2], b[2];
-
-	if (bytes != 16)
-		return !memcmp(now, had, bytes);
-	__builtin_memcpy(a, now, 16);
-	__builtin_memcpy(b, had, 16);
-	return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0;
-}
-
 void xgpu_backend_draw_state(const struct xgpu_dynamic_state *dynamic, const struct xgpu_draw_uniforms *uniforms,
 	unsigned long uniforms_serial)
 {
@@ -2335,7 +2548,7 @@ void xgpu_backend_draw_state(const struct xgpu_dynamic_state *dynamic, const str
 
 	if (!stream.open)
 		return;
-	memset(&wire, 0, sizeof(wire));
+	/* (dynamic_state_describe writes every field of wire; 68 bytes, no padding) */
 	dynamic_state_describe(dynamic, &wire);
 	if (!stream.dynamic_sent || memcmp(&wire, &stream.dynamic, sizeof(wire)))
 	{
@@ -2374,17 +2587,29 @@ void xgpu_backend_draw_state(const struct xgpu_dynamic_state *dynamic, const str
 		stream.dynamic = wire;
 		stream.dynamic_sent = TRUE;
 	}
-	for (piece = 0; piece < XGPU_STREAM_UNIFORM_PIECES; piece++)
+	if (pieces[0] | pieces[1])
 	{
-		uint32_t offset = piece * 16;
-		uint32_t bytes = sizeof(stream.uniforms) - offset < 16 ? sizeof(stream.uniforms) - offset : 16;
+		uint32_t word;
 
-		if (!(pieces[piece / 32] & (1u << (piece % 32))))
-			continue;
-		memcpy(place, now + offset, bytes);
-		memcpy(had + offset, now + offset, bytes);
-		stream_finite((float *)place, bytes / 4, "draw uniform", piece * 4);
-		place += 16;
+		for (word = 0; word < 2; word++)
+		{
+			uint32_t mask = pieces[word];
+
+			while (mask)
+			{
+				uint32_t bit = (uint32_t)__builtin_ctz(mask);
+				uint32_t offset, bytes;
+
+				mask &= mask - 1u;
+				piece = word * 32u + bit;
+				offset = piece * 16u;
+				bytes = sizeof(stream.uniforms) - offset < 16u ? (uint32_t)(sizeof(stream.uniforms) - offset) : 16u;
+				memcpy(place, now + offset, bytes);
+				memcpy(had + offset, now + offset, bytes);
+				stream_finite((float *)place, bytes / 4u, "draw uniform", piece * 4u);
+				place += 16;
+			}
+		}
 	}
 	if (parts & XGPU_STREAM_DRAW_UNIFORMS)
 	{
@@ -2415,17 +2640,20 @@ void xgpu_backend_mirror_write(unsigned long segment, unsigned long offset, unsi
 values now its */
 static uint32_t attributes_changed(struct attributes *host, const float (*values)[4], uint32_t registers)
 {
+	uint32_t mask = registers & ((1u << XGPU_VERTEX_ATTRIBUTE_COUNT) - 1u);
 	uint32_t changed = 0;
-	int reg;
 
-	for (reg = 0; reg < XGPU_VERTEX_ATTRIBUTE_COUNT; reg++)
+	while (mask)
 	{
-		if (!(registers & (1u << reg)))
-			continue;
-		if (!(host->sent & (1u << reg)) || memcmp(host->values[reg], values[reg], sizeof(values[reg])))
+		uint32_t reg = (uint32_t)__builtin_ctz(mask);
+		uint32_t bit = 1u << reg;
+
+		mask &= mask - 1u;
+		if (!(host->sent & bit) ||
+			!piece_equal((const unsigned char *)host->values[reg], (const unsigned char *)values[reg], 16))
 		{
 			memcpy(host->values[reg], values[reg], sizeof(values[reg]));
-			changed |= 1u << reg;
+			changed |= bit;
 		}
 	}
 	host->sent |= changed;
@@ -2434,15 +2662,15 @@ static uint32_t attributes_changed(struct attributes *host, const float (*values
 
 static void attributes_write(unsigned char *place, const struct attributes *host, uint32_t changed)
 {
-	int reg;
+	uint32_t mask = changed & ((1u << XGPU_VERTEX_ATTRIBUTE_COUNT) - 1u);
 
-	for (reg = 0; reg < XGPU_VERTEX_ATTRIBUTE_COUNT; reg++)
+	while (mask)
 	{
-		if (changed & (1u << reg))
-		{
-			memcpy(place, host->values[reg], sizeof(host->values[reg]));
-			place += sizeof(host->values[reg]);
-		}
+		uint32_t reg = (uint32_t)__builtin_ctz(mask);
+
+		mask &= mask - 1u;
+		memcpy(place, host->values[reg], sizeof(host->values[reg]));
+		place += sizeof(host->values[reg]);
 	}
 }
 
@@ -2452,7 +2680,7 @@ static int bits(uint32_t value)
 }
 
 static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_stream_vertex_stream wire[16],
-	const void *const sources[16], uint32_t changed);
+	const void *const sources[16], uint32_t changed, uint32_t pinned);
 
 void xgpu_backend_set_vertices(const struct xgpu_vertex_input *input)
 {
@@ -2460,7 +2688,7 @@ void xgpu_backend_set_vertices(const struct xgpu_vertex_input *input)
 	struct xgpu_stream_vertex_stream wire[16];
 	const void *sources[16];
 	uint32_t element_count = (uint32_t)input->element_count;
-	uint32_t present = 0, fed = 0, changed;
+	uint32_t present = 0, fed = 0, pinned = 0, changed;
 	uint32_t id, index;
 	BOOL made;
 	int s;
@@ -2483,6 +2711,7 @@ void xgpu_backend_set_vertices(const struct xgpu_vertex_input *input)
 		struct xgpu_stream_layout_define *define = record(XGPU_STREAM_LAYOUT_DEFINE,
 			align_up(sizeof(*define) + element_count * sizeof(define->elements[0]), XGPU_STREAM_RECORD_ALIGNMENT));
 
+		stream.vertices.sent_mirrored = FALSE;
 		define->id = id;
 		define->declaration = layout->declaration;
 		define->element_count = element_count;
@@ -2497,22 +2726,31 @@ void xgpu_backend_set_vertices(const struct xgpu_vertex_input *input)
 		if (!input->streams[s].present)
 			continue;
 		present |= 1u << s;
-		wire[s].segment = (int32_t)input->streams[s].segment;
+		if (input->streams[s].segment == XGPU_VERTEX_SEGMENT_PINNED)
+		{
+			pinned |= 1u << s;
+			wire[s].segment = -1;
+		}
+		else
+		{
+			wire[s].segment = (int32_t)input->streams[s].segment;
+		}
 		wire[s].offset = (uint32_t)input->streams[s].offset;
 		wire[s].bytes = (uint32_t)input->streams[s].bytes;
 		wire[s].stride = (uint32_t)input->streams[s].stride;
 		sources[s] = wire[s].segment < 0 ? INTERFACE_POINTER(input->streams[s].data) : NULL;
 	}
 	changed = attributes_changed(&stream.vertex_attributes, input->attributes, ~fed & 0xffff);
-	vertices_write(id, present, wire, sources, changed);
+	vertices_write(id, present, wire, sources, changed, pinned);
 }
 
 /* the VERTICES record: the layout's id, the streams present (their
 streamed data at sources, copied into the record, or aside if too large;
+pinned streams stay in their frame-cycled guest slots without copying;
 sent again, sources NULL: as the last record had them), the inputs' values
 that changed */
 static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_stream_vertex_stream wire[16],
-	const void *const sources[16], uint32_t changed)
+	const void *const sources[16], uint32_t changed, uint32_t pinned)
 {
 	BOOL again = sources == NULL;
 	struct xgpu_stream_vertices *record_body;
@@ -2524,8 +2762,29 @@ static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_
 
 	for (s = 0; s < 16; s++)
 	{
-		if ((present & (1u << s)) && wire[s].segment < 0)
+		if ((present & (1u << s)) && wire[s].segment < 0 && !(pinned & (1u << s)))
 			streamed += align_up(wire[s].bytes, XGPU_STREAM_DATA_ALIGNMENT);
+	}
+	if (!again && !streamed && !pinned && !changed && stream.vertices.sent_mirrored &&
+		stream.vertices.layout == layout && stream.vertices.present == present)
+	{
+		BOOL same = TRUE;
+
+		for (s = 0; s < 16; s++)
+		{
+			if (!(present & (1u << s)))
+				continue;
+			if (wire[s].segment != stream.vertices.streams[s].segment ||
+				wire[s].offset != stream.vertices.streams[s].offset ||
+				wire[s].bytes != stream.vertices.streams[s].bytes ||
+				wire[s].stride != stream.vertices.streams[s].stride)
+			{
+				same = FALSE;
+				break;
+			}
+		}
+		if (same)
+			return;
 	}
 	if (again)
 	{
@@ -2538,7 +2797,7 @@ static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_
 		data_size = carried(streamed);
 		inline_data = data_size != 0;
 		if (!inline_data)
-			asides_reserve((uint32_t)bits(present));
+			asides_reserve((uint32_t)bits(present & ~pinned));
 	}
 	fixed = sizeof(*record_body) + bits(present) * sizeof(*streams) +
 		bits(changed) * sizeof(stream.vertex_attributes.values[0]);
@@ -2560,18 +2819,27 @@ static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_
 		*streams = wire[s];
 		if (wire[s].segment < 0)
 		{
-			const void *source = again ? STREAM_POINTER(wire[s].data) : sources[s];
+			if (pinned & (1u << s))
+			{
+				if (!again)
+					streams->data = wire[s].bytes ? STREAM_ADDRESS(sources[s]) : 0;
+			}
+			else
+			{
+				const void *source = again ? STREAM_POINTER(wire[s].data) : sources[s];
 
-			if (inline_data)
-				streams->data = carry(&place, source, wire[s].bytes);
-			else if (!again)
-				streams->data = carry_pinned(NULL, source, wire[s].bytes, TRUE);
+				if (inline_data)
+					streams->data = carry(&place, source, wire[s].bytes);
+				else if (!again)
+					streams->data = carry_pinned(NULL, source, wire[s].bytes, TRUE);
+			}
 		}
 		stream.vertices.streams[s] = *streams;
 		streams++;
 	}
 	attributes_write((unsigned char *)streams, &stream.vertex_attributes, changed);
 	stream.vertices.streamed = streamed != 0;
+	stream.vertices.sent_mirrored = streamed == 0 && pinned == 0 && !stream.preparing;
 	stream.vertices.inline_data = inline_data;
 	stream.vertices.batch = stream.batch;
 	stream.vertices.position = stream.position - record_size(record_body);
@@ -2579,6 +2847,7 @@ static void vertices_write(uint32_t layout, uint32_t present, const struct xgpu_
 	stream.vertices.size = fixed + (inline_data ? streamed + XGPU_STREAM_DATA_ALIGNMENT : 0);
 	stream.vertices.layout = layout;
 	stream.vertices.present = present;
+	stream.vertices.pinned = pinned;
 }
 
 /* before size bytes are written from position: if they would reach the
@@ -2597,7 +2866,7 @@ static void vertices_keep(uint32_t size)
 		struct xgpu_stream_vertex_stream *kept = &stream.vertices.streams[s];
 		void *copy;
 
-		if (!(stream.vertices.present & (1u << s)) || kept->segment >= 0)
+		if (!(stream.vertices.present & (1u << s)) || kept->segment >= 0 || (stream.vertices.pinned & (1u << s)))
 			continue;
 		copy = stream_allocate(XGPU_STREAM_DATA_ALIGNMENT, align_up(kept->bytes, XGPU_STREAM_DATA_ALIGNMENT));
 		if (!copy)
@@ -2635,7 +2904,7 @@ static void vertices_ensure(uint32_t size)
 
 		memcpy(last, stream.vertices.streams, sizeof(last));
 		stream.ring->vertices_again++;
-		vertices_write(stream.vertices.layout, stream.vertices.present, last, NULL, 0);
+		vertices_write(stream.vertices.layout, stream.vertices.present, last, NULL, 0, stream.vertices.pinned);
 	}
 }
 
@@ -2964,6 +3233,8 @@ void xgpu_backend_frame_end(void)
 	xgpu_backend_frame_woken_for_step) */
 	frame_step_tell();
 	commit(XGPU_STREAM_SUBMIT_FRAME);
+	if (stream.aside_count)
+		asides_free();
 	frame_step_woken = host_render_stream_step_woken() != 0;
 #ifndef XGPU_STREAM_TEST
 	/* (the deleted images' pixels freed once no frame in flight reads them) */
@@ -3276,6 +3547,7 @@ void xgpu_backend_prepare(void)
 		return;
 	record(XGPU_STREAM_PREPARE, sizeof(struct xgpu_stream_record));
 	stream.preparing = TRUE;
+	stream.vertices.sent_mirrored = FALSE;
 }
 
 unsigned long xgpu_backend_frame_extra_pending(void)
@@ -3445,6 +3717,7 @@ double xgpu_backend_prepared(void)
 	if (!stream.open)
 		return 0.0;
 	stream.preparing = FALSE;
+	stream.vertices.sent_mirrored = FALSE;
 	record_body = record(XGPU_STREAM_PREPARED, sizeof(*record_body));
 	record_body->reply = STREAM_ADDRESS(&stream.replies->value);
 	stream.replies->value = 0;

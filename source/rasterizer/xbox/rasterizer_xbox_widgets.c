@@ -178,7 +178,7 @@ of hundred of them) as one list of quads, instead of a draw each: each
 draw is work for the command stream and the driver; the Xbox drew them from
 its push buffer. Only the sprites' own registers differ between them
 (rasterizer_widget_batch_sprites). */
-#define WIDGET_SPRITE_BATCH_MAXIMUM 256
+#define WIDGET_SPRITE_BATCH_MAXIMUM 1024
 
 struct widget_sprite_batch_vertex
 {

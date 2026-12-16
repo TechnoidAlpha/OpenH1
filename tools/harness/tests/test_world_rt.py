@@ -68,7 +68,7 @@ CONTROLS = [
     ("\t\tif (slot->sent && header == slot->header && serial == slot->serial)",
      "\t\tif (header == slot->header && serial == slot->serial)", "render"),
     # ... or the alpha-tested material's alpha map not its slot
-    ("\t\tworld_rt_slot(&source->maps[source->alpha_map], 0) : 0;", "\t\t0 : 0;", "render"),
+    ("\t\tworld_rt_slot_ex(&source->maps[source->alpha_map], 0, 1) : 0;", "\t\t0 : 0;", "render"),
     # a model's triangles left in its model's space (not each node's), or not turned to face out
     ("world_rt_transformed(inverses[node_index], mesh.vertices[vertex].position, 1, out->position);", "", "model"),
     ("\tif (facing < 0.0f)\n", "\tif (0)\n", "model"),

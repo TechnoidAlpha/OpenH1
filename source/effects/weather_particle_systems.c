@@ -69,10 +69,14 @@ symbols in this file:
 #include "effects/weather_particle_systems.h"
 
 #include <math.h>
+#include <stdlib.h> /* port: (weather_particle_systems_port_state) */
+#include <string.h> /* port: (weather_particle_systems_port_state) */
 
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmaps.h"
+#include "camera/director.h" /* port: (weather_particle_systems_port_state) */
 #include "cseries/errors.h"
+#include "cutscene/cinematics.h" /* port: (weather_particle_systems_port_state) */
 #include "effects/weather_particle_definitions.h"
 #include "math/real_math.h"
 #include "networking/network_connection.h"
@@ -82,8 +86,10 @@ symbols in this file:
 #include "render/render_cameras_internal.h"
 #include "render/render_sprite.h"
 #include "scenario/scenario.h"
+#include "scenario/scenario_definitions.h" /* port: (weather_particle_systems_port_state) */
 #include "shaders/shader_definitions.h"
 #include "structures/structure_bsp_definitions.h"
+#include "tag_files/tag_files.h" /* port: (weather_particle_systems_port_state) */
 #include "tag_files/tag_groups.h"
 #include "cache/cache_files.h" /* port: (weather_particle_systems_port_enumerate) */
 
@@ -91,10 +97,25 @@ symbols in this file:
 
 enum
 {
+#ifdef HALO_PORT_MAXIMUM_WEATHER_PARTICLES
+	/* port: raised from the Xbox's 512 (halo_port_capacity.h) */
+	MAXIMUM_NUMBER_OF_WEATHER_PARTICLES = HALO_PORT_MAXIMUM_WEATHER_PARTICLES,
+#else
 	MAXIMUM_NUMBER_OF_WEATHER_PARTICLES = 512,
+#endif
 	MAXIMUM_NUMBER_OF_WEATHER_PARTICLE_TYPES = 8,
+#ifdef HALO_PORT_MAXIMUM_VISIBLE_WEATHER_POLYHEDRA
+	/* port: raised from the Xbox's 8 (halo_port_capacity.h) */
+	MAXIMUM_NUMBER_OF_VISIBLE_WEATHER_POLYHEDRA = HALO_PORT_MAXIMUM_VISIBLE_WEATHER_POLYHEDRA,
+#else
 	MAXIMUM_NUMBER_OF_VISIBLE_WEATHER_POLYHEDRA = 8,
+#endif
+#ifdef HALO_PORT_MAXIMUM_VISIBLE_WEATHER_PARTICLE_BOXES
+	/* port: raised from the Xbox's 26 (halo_port_capacity.h) */
+	MAXIMUM_NUMBER_OF_VISIBLE_WEATHER_PARTICLE_BOXES = HALO_PORT_MAXIMUM_VISIBLE_WEATHER_PARTICLE_BOXES,
+#else
 	MAXIMUM_NUMBER_OF_VISIBLE_WEATHER_PARTICLE_BOXES = 26,
+#endif
 	NUMBER_OF_WEATHER_PARTICLE_CLIPPING_PLANES = 5,
 };
 
@@ -322,6 +343,18 @@ boolean weather = TRUE;
 static struct weather_particle_system_globals weather_particle_system_globals = { 0 };
 struct data_array *weather_particle_data;
 
+/* port: cached BSP baseline outdoor weather (for open doorways) */
+static struct structure_bsp const *weather_rt_cached_bsp = NULL;
+static short weather_rt_cached_palette = NONE;
+static long weather_rt_cached_definition = NONE;
+static unsigned int weather_rt_cached_kind = _weather_particle_port_none;
+
+static int weather_rt_enabled(void);
+static unsigned int weather_rt_classify_type(
+	struct weather_particle_type_definition const *type_def,
+	char const *system_name,
+	char const *palette_name);
+
 /* ---------- public code */
 
 void weather_particle_systems_initialize(
@@ -347,6 +380,10 @@ void weather_particle_systems_initialize_for_new_map(
 
 	weather_particle_system_globals.active_system_count = 0;
 	data_make_valid(weather_particle_data);
+	weather_rt_cached_bsp = NULL;
+	weather_rt_cached_palette = NONE;
+	weather_rt_cached_definition = NONE;
+	weather_rt_cached_kind = _weather_particle_port_none;
 
 	return;
 }
@@ -354,6 +391,10 @@ void weather_particle_systems_initialize_for_new_map(
 void weather_particle_systems_dispose_from_old_map(
 	void)
 {
+	weather_rt_cached_bsp = NULL;
+	weather_rt_cached_palette = NONE;
+	weather_rt_cached_definition = NONE;
+	weather_rt_cached_kind = _weather_particle_port_none;
 	if (weather_particle_data->valid)
 		data_make_invalid(weather_particle_data);
 
@@ -565,7 +606,24 @@ static void weather_particle_system_render(
 	struct weather_particle_system *system = weather_particle_system_get(local_player_index);
 	struct weather_particle_system_definition *definition = weather_particle_system_definition_get(system->definition_index);
 	struct structure_bsp *structure = global_structure_bsp_get();
+	int suppress_rt = lt_lights_pass_on() && weather_rt_enabled();
+	char const *sys_name = NULL;
+	char const *pal_name = NULL;
 	short type_index;
+
+	if (suppress_rt)
+	{
+		sys_name = tag_get_name(system->definition_index);
+		if (system->weather_palette_index != NONE && structure &&
+			system->weather_palette_index < structure->weather_palette.count)
+		{
+			struct structure_weather_palette_entry const *entry = TAG_BLOCK_GET_ELEMENT(
+				&structure->weather_palette,
+				system->weather_palette_index,
+				struct structure_weather_palette_entry);
+			pal_name = entry->name;
+		}
+	}
 
 	weather_particle_system_update(local_player_index);
 
@@ -576,6 +634,13 @@ static void weather_particle_system_render(
 			&definition->particle_types,
 			type_index,
 			struct weather_particle_type_definition);
+
+		/* port: suppress classic flat BMP sprites only for types handled by RT rain/snow */
+		if (suppress_rt &&
+			weather_rt_classify_type(type_definition, sys_name, pal_name) != _weather_particle_port_none)
+		{
+			continue;
+		}
 
 		if (type->particle_count)
 		{
@@ -1108,4 +1173,626 @@ real weather_particle_system_port_streaks(
 	}
 
 	return all > 0.f ? streaks / all : 0.f;
+}
+
+/* ---------- port: unified RT weather classification & state */
+
+static int weather_rt_str_contains_ci(
+	char const *haystack,
+	char const *needle)
+{
+	size_t nlen;
+	char const *p;
+
+	if (!haystack || !needle || !*needle)
+		return 0;
+	nlen = strlen(needle);
+	for (p = haystack; *p; p++)
+	{
+		size_t i;
+
+		for (i = 0; i < nlen; i++)
+		{
+			unsigned char a = (unsigned char)p[i];
+			unsigned char b = (unsigned char)needle[i];
+
+			if (!a)
+				return 0;
+			if (a >= 'A' && a <= 'Z')
+				a = (unsigned char)(a + ('a' - 'A'));
+			if (b >= 'A' && b <= 'Z')
+				b = (unsigned char)(b + ('a' - 'A'));
+			if (a != b)
+				break;
+		}
+		if (i == nlen)
+			return 1;
+	}
+	return 0;
+}
+
+static int weather_rt_match_list(
+	char const *text,
+	char const *const *keywords,
+	int count)
+{
+	int i;
+
+	if (!text || !*text)
+		return 0;
+	for (i = 0; i < count; i++)
+	{
+		if (weather_rt_str_contains_ci(text, keywords[i]))
+			return 1;
+	}
+	return 0;
+}
+
+static int weather_rt_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0)
+	{
+		char const *env = getenv("HALO_RT_WEATHER");
+		cached = (env && env[0] == '0') ? 0 : 1;
+	}
+	return cached;
+}
+
+static unsigned int weather_rt_force_kind(void)
+{
+	static int cached = -1;
+
+	if (cached < 0)
+	{
+		char const *env = getenv("HALO_RT_WEATHER_FORCE");
+
+		cached = _weather_particle_port_none;
+		if (env && *env)
+		{
+			if (weather_rt_str_contains_ci(env, "rain"))
+				cached = _weather_particle_port_rain;
+			else if (weather_rt_str_contains_ci(env, "snow"))
+				cached = _weather_particle_port_snow;
+		}
+	}
+	return (unsigned int)cached;
+}
+
+/* 3-tier weather particle classifier:
+   Tier 1: exclusions (ash, ember, spark, dust, sand, spore, pollen, leaf, bug, mist, bubble, underwater) -> none
+   Tier 2: explicit rain/snow name match
+   Tier 3: structural fallback (render_mode + gravity + air_friction / cool tint + radius) */
+static unsigned int weather_rt_classify_type(
+	struct weather_particle_type_definition const *type_def,
+	char const *system_name,
+	char const *palette_name)
+{
+	static char const *const exclusions[] = {
+		"ash", "ember", "spark", "dust", "sand", "spore", "pollen",
+		"leaf", "leaves", "bug", "firefly", "mist", "bubble", "underwater"
+	};
+	static char const *const snow_words[] = {
+		"snow", "blizzard", "sleet", "flurr", "frost", "ice"
+	};
+	static char const *const rain_words[] = {
+		"rain", "storm", "drizzle", "downpour", "shower"
+	};
+	int const excl_count = (int)(sizeof(exclusions) / sizeof(exclusions[0]));
+	int const snow_count = (int)(sizeof(snow_words) / sizeof(snow_words[0]));
+	int const rain_count = (int)(sizeof(rain_words) / sizeof(rain_words[0]));
+	struct point_physics_definition const *physics = NULL;
+	int has_gravity = 0;
+	real air_friction = 0.f;
+
+	if (!type_def)
+		return _weather_particle_port_none;
+
+	/* Tier 1: exclusions on particle type name take absolute priority */
+	if (weather_rt_match_list(type_def->name, exclusions, excl_count))
+		return _weather_particle_port_none;
+
+	/* Tier 2a: direct particle type name match */
+	if (weather_rt_match_list(type_def->name, snow_words, snow_count))
+		return _weather_particle_port_snow;
+	if (weather_rt_match_list(type_def->name, rain_words, rain_count))
+		return _weather_particle_port_rain;
+
+	/* Tier 1b / 2b: tag & palette name exclusions then match */
+	if (weather_rt_match_list(system_name, exclusions, excl_count) ||
+		weather_rt_match_list(palette_name, exclusions, excl_count))
+		return _weather_particle_port_none;
+	if (weather_rt_match_list(system_name, snow_words, snow_count) ||
+		weather_rt_match_list(palette_name, snow_words, snow_count))
+		return _weather_particle_port_snow;
+	if (weather_rt_match_list(system_name, rain_words, rain_count) ||
+		weather_rt_match_list(palette_name, rain_words, rain_count))
+		return _weather_particle_port_rain;
+
+	/* Tier 3: structural fallback */
+	if (type_def->physics.index != NONE)
+		physics = point_physics_definition_get(type_def->physics.index);
+	if (physics)
+	{
+		has_gravity = !TEST_FLAG(physics->flags, _point_physics_no_gravity_bit);
+		air_friction = physics->air_friction;
+	}
+	if (type_def->render_mode == _build_sprite_parallel && has_gravity && air_friction < 2.0f)
+		return _weather_particle_port_rain;
+	if (type_def->render_mode == _build_sprite_normal && has_gravity &&
+		type_def->radius_upper_bound > 0.f && type_def->radius_upper_bound < 0.15f)
+	{
+		real r = 0.5f * (type_def->color_lower_bound.rgb.red + type_def->color_upper_bound.rgb.red);
+		real g = 0.5f * (type_def->color_lower_bound.rgb.green + type_def->color_upper_bound.rgb.green);
+		real b = 0.5f * (type_def->color_lower_bound.rgb.blue + type_def->color_upper_bound.rgb.blue);
+		real min_c = MIN(r, MIN(g, b));
+
+		if (min_c > 0.65f)
+			return _weather_particle_port_snow;
+	}
+	return _weather_particle_port_none;
+}
+
+static unsigned int weather_rt_classify_definition(
+	long definition_index,
+	char const *palette_name,
+	real *weight_out)
+{
+	struct weather_particle_system_definition *definition;
+	char const *sys_name;
+	real rain_weight = 0.f, snow_weight = 0.f;
+	short type_index, count;
+
+	if (weight_out)
+		*weight_out = 0.f;
+	if (definition_index == NONE)
+		return _weather_particle_port_none;
+	definition = weather_particle_system_definition_get(definition_index);
+	if (!definition)
+		return _weather_particle_port_none;
+	sys_name = tag_get_name(definition_index);
+	count = weather_particle_system_type_count(definition);
+	for (type_index = 0; type_index < count; type_index++)
+	{
+		struct weather_particle_type_definition const *type_def = TAG_BLOCK_GET_ELEMENT(
+			&definition->particle_types,
+			type_index,
+			struct weather_particle_type_definition);
+		unsigned int k = weather_rt_classify_type(type_def, sys_name, palette_name);
+		real w = type_def->particle_count_upper_bound > 0.f ? type_def->particle_count_upper_bound : 1.f;
+
+		if (k == _weather_particle_port_rain)
+			rain_weight += w;
+		else if (k == _weather_particle_port_snow)
+			snow_weight += w;
+	}
+	if (rain_weight > 0.f && rain_weight >= snow_weight)
+	{
+		if (weight_out)
+			*weight_out = rain_weight;
+		return _weather_particle_port_rain;
+	}
+	if (snow_weight > 0.f)
+	{
+		if (weight_out)
+			*weight_out = snow_weight;
+		return _weather_particle_port_snow;
+	}
+	return _weather_particle_port_none;
+}
+
+static void weather_rt_scan_bsp_baseline(
+	struct structure_bsp const *bsp)
+{
+	short index;
+	real best_weight = 0.f;
+
+	weather_rt_cached_bsp = bsp;
+	weather_rt_cached_palette = NONE;
+	weather_rt_cached_definition = NONE;
+	weather_rt_cached_kind = _weather_particle_port_none;
+	if (!bsp || bsp->weather_palette.count <= 0)
+		return;
+	for (index = 0; index < bsp->weather_palette.count; index++)
+	{
+		struct structure_weather_palette_entry const *entry = TAG_BLOCK_GET_ELEMENT(
+			&bsp->weather_palette,
+			index,
+			struct structure_weather_palette_entry);
+		real weight = 0.f;
+		unsigned int kind = weather_rt_classify_definition(entry->particle_system.index, entry->name, &weight);
+
+		if (kind != _weather_particle_port_none && weight > best_weight)
+		{
+			best_weight = weight;
+			weather_rt_cached_palette = index;
+			weather_rt_cached_definition = entry->particle_system.index;
+			weather_rt_cached_kind = kind;
+		}
+	}
+}
+
+static boolean weather_rt_camera_in_polyhedron(
+	struct structure_bsp *bsp)
+{
+	short indices[MAXIMUM_NUMBER_OF_VISIBLE_WEATHER_POLYHEDRA];
+	short count;
+	short i;
+
+	if (!bsp || bsp->weather_polyhedra.count <= 0)
+		return FALSE;
+	count = weather_polyhedra_find(indices, 0.25f);
+	for (i = 0; i < count; i++)
+	{
+		struct structure_weather_polyhedron *polyhedron = TAG_BLOCK_GET_ELEMENT(
+			&bsp->weather_polyhedra,
+			indices[i],
+			struct structure_weather_polyhedron);
+		short plane_index;
+
+		if (polyhedron->planes.count <= 0)
+			continue;
+		for (plane_index = 0; plane_index < polyhedron->planes.count; plane_index++)
+		{
+			real_plane3d *plane = TAG_BLOCK_GET_ELEMENT(
+				&polyhedron->planes,
+				plane_index,
+				real_plane3d);
+
+			if (plane3d_distance_to_point(plane, &render.camera.position) < 0.f)
+				break;
+		}
+		if (plane_index == polyhedron->planes.count)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean weather_rt_pvs_has_exterior_weather(
+	struct structure_bsp *bsp,
+	short *palette_out,
+	long *definition_out,
+	unsigned int *kind_out)
+{
+	unsigned long *cluster_pvs;
+	short cluster_index;
+	boolean saw_sky_cluster = FALSE;
+
+	if (!bsp || render.cluster_index == NONE ||
+		render.cluster_index < 0 || render.cluster_index >= bsp->clusters.count ||
+		bsp->cluster_data.size <= 0)
+	{
+		return FALSE;
+	}
+	cluster_pvs = structure_bsp_get_cluster_pvs(bsp, (short)render.cluster_index);
+	if (!cluster_pvs)
+		return FALSE;
+
+	for (cluster_index = 0; cluster_index < bsp->clusters.count; cluster_index++)
+	{
+		struct structure_cluster const *cluster;
+		short pal;
+
+		if (!BIT_VECTOR_TEST_FLAG(cluster_pvs, cluster_index))
+			continue;
+		cluster = TAG_BLOCK_GET_ELEMENT(
+			&bsp->clusters,
+			cluster_index,
+			struct structure_cluster);
+		pal = cluster->weather_palette_index;
+		if (pal != NONE && pal < bsp->weather_palette.count)
+		{
+			struct structure_weather_palette_entry const *entry = TAG_BLOCK_GET_ELEMENT(
+				&bsp->weather_palette,
+				pal,
+				struct structure_weather_palette_entry);
+			unsigned int k = weather_rt_classify_definition(entry->particle_system.index, entry->name, NULL);
+
+			if (k != _weather_particle_port_none && entry->particle_system.index != NONE)
+			{
+				if (palette_out)
+					*palette_out = pal;
+				if (definition_out)
+					*definition_out = entry->particle_system.index;
+				if (kind_out)
+					*kind_out = k;
+				return TRUE;
+			}
+		}
+		if (cluster->sky_index != NONE)
+			saw_sky_cluster = TRUE;
+	}
+
+	if (saw_sky_cluster &&
+		weather_rt_cached_kind != _weather_particle_port_none &&
+		weather_rt_cached_definition != NONE)
+	{
+		if (palette_out)
+			*palette_out = weather_rt_cached_palette;
+		if (definition_out)
+			*definition_out = weather_rt_cached_definition;
+		if (kind_out)
+			*kind_out = weather_rt_cached_kind;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+int weather_particle_systems_port_state(
+	struct weather_particle_port_state *out)
+{
+	struct structure_bsp *bsp;
+	unsigned int force_kind;
+	unsigned int kind = _weather_particle_port_none;
+	short palette_index = NONE;
+	long definition_index = NONE;
+	boolean under_water = FALSE;
+	boolean camera_in_polyhedron = FALSE;
+	boolean camera_cluster_has_weather = FALSE;
+	boolean camera_cluster_indoors = FALSE;
+	boolean bsp_has_weather = FALSE;
+	int visor_active = 0;
+	real wind_x = 0.f, wind_y = 0.f;
+
+	if (!out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	if (!lt_lights_pass_on() || !weather_rt_enabled())
+		return 0;
+
+	if (global_structure_bsp_index == NONE)
+		return 0;
+	bsp = global_structure_bsp_get();
+	if (!bsp)
+		return 0;
+	if (bsp != weather_rt_cached_bsp)
+		weather_rt_scan_bsp_baseline(bsp);
+	bsp_has_weather = (weather_rt_cached_kind != _weather_particle_port_none &&
+		weather_rt_cached_definition != NONE) ? TRUE : FALSE;
+
+	/* Determine underwater + active cluster weather palette (read-only) */
+	if (render.cluster_index != NONE)
+	{
+		struct location loc;
+
+		loc.cluster_index = (short)render.cluster_index;
+		loc.leaf_index = (short)render.leaf_index;
+		under_water = scenario_location_underwater(&loc, &render.camera.position, &palette_index);
+	}
+	else if (render.local_player_index != NONE)
+	{
+		struct weather_particle_system *sys = weather_particle_system_get(render.local_player_index);
+
+		palette_index = sys->weather_palette_index;
+		under_water = sys->under_water;
+	}
+	camera_in_polyhedron = weather_rt_camera_in_polyhedron(bsp);
+
+	/* First-person visor gate: 1st-person gameplay only (no 3P/vehicles, cinematics, UI map, or underwater) */
+	if (!under_water &&
+		(!cinematic_globals || !cinematic_in_progress()) &&
+		global_scenario && global_scenario->type != _scenario_type_main_menu &&
+		render.local_player_index != NONE &&
+		director_get_perspective(render.local_player_index) == _director_perspective_first_person)
+	{
+		visor_active = 1;
+	}
+
+	force_kind = weather_rt_force_kind();
+	if (force_kind != _weather_particle_port_none)
+	{
+		if (camera_in_polyhedron)
+			visor_active = 0;
+		out->kind = force_kind;
+		out->precip_intensity = under_water ? 0.f : (force_kind == _weather_particle_port_rain ? 0.85f : 0.80f);
+		out->surface_intensity = force_kind == _weather_particle_port_rain ? 0.85f : 0.80f;
+		out->fall_speed = force_kind == _weather_particle_port_rain ? 16.0f : 2.5f;
+		out->wind[0] = force_kind == _weather_particle_port_rain ? 1.8f : 1.6f;
+		out->wind[1] = force_kind == _weather_particle_port_rain ? -0.8f : -0.7f;
+		/* Encode indoor-camera hint in wind[2] (< -0.5 indoors, >= 0 outdoors) without changing C ABI */
+		out->wind[2] = camera_in_polyhedron ? -1.0f : 1.0f;
+		out->flake_size = force_kind == _weather_particle_port_rain ? 0.025f : 0.013f;
+		if (force_kind == _weather_particle_port_rain)
+		{
+			out->tint[0] = 0.82f;
+			out->tint[1] = 0.88f;
+			out->tint[2] = 0.96f;
+			out->ripple_rate = 1.1f;
+		}
+		else
+		{
+			out->tint[0] = 0.94f;
+			out->tint[1] = 0.97f;
+			out->tint[2] = 1.0f;
+			out->ripple_rate = 0.f;
+		}
+		out->flags = visor_active ? _weather_particle_port_flag_visor : 0u;
+		return 1;
+	}
+
+	if (!render_particle_systems_enabled || !weather)
+		return 0;
+
+	/* Check whether the camera's own cluster has an active rain/snow palette */
+	if (palette_index != NONE && palette_index < bsp->weather_palette.count)
+	{
+		struct structure_weather_palette_entry const *entry = TAG_BLOCK_GET_ELEMENT(
+			&bsp->weather_palette,
+			palette_index,
+			struct structure_weather_palette_entry);
+		unsigned int k = weather_rt_classify_definition(entry->particle_system.index, entry->name, NULL);
+
+		if (k != _weather_particle_port_none && entry->particle_system.index != NONE)
+		{
+			kind = k;
+			definition_index = entry->particle_system.index;
+			camera_cluster_has_weather = TRUE;
+		}
+	}
+
+	/* Distinguish camera_cluster_indoors vs bsp_has_weather:
+	 * If the camera's own cluster has no weather (palette_index == NONE) OR is inside a
+	 * weather-blocking polyhedron, NEVER allow visor weather. Only allow exterior weather
+	 * to remain active when looking out through open doorways/windows into a visible outdoor
+	 * weather cluster (with strict GPU roof occlusion blocking everything indoors). */
+	camera_cluster_indoors = (!camera_cluster_has_weather || camera_in_polyhedron) ? TRUE : FALSE;
+	if (camera_cluster_indoors)
+		visor_active = 0;
+
+	if (!camera_cluster_has_weather)
+	{
+		short pvs_palette = NONE;
+		long pvs_definition = NONE;
+		unsigned int pvs_kind = _weather_particle_port_none;
+
+		if (!bsp_has_weather)
+			return 0;
+		if (render.cluster_index != NONE)
+		{
+			if (!weather_rt_pvs_has_exterior_weather(bsp, &pvs_palette, &pvs_definition, &pvs_kind))
+				return 0;
+			kind = pvs_kind;
+			palette_index = pvs_palette;
+			definition_index = pvs_definition;
+		}
+		else
+		{
+			kind = weather_rt_cached_kind;
+			palette_index = weather_rt_cached_palette;
+			definition_index = weather_rt_cached_definition;
+		}
+	}
+	if (kind == _weather_particle_port_none || definition_index == NONE)
+		return 0;
+
+	/* Fetch live wind from weather palette */
+	if (palette_index != NONE)
+	{
+		real_vector3d current;
+
+		scenario_get_current_from_weather_palette(&render.camera.position, &current, 0, palette_index);
+		wind_x = current.i;
+		wind_y = current.j;
+	}
+
+	/* Extract physical parameters from classified particle types */
+	{
+		struct weather_particle_system_definition *definition = weather_particle_system_definition_get(definition_index);
+		char const *sys_name = tag_get_name(definition_index);
+		char const *pal_name = NULL;
+		real density_sum = 0.f, radius_sum = 0.f, weight_sum = 0.f;
+		real tint_r = 0.f, tint_g = 0.f, tint_b = 0.f;
+		real friction_sum = 0.f, friction_weight = 0.f;
+		real intensity, speed, w_horiz;
+		short type_index, count;
+
+		if (palette_index != NONE && palette_index < bsp->weather_palette.count)
+		{
+			struct structure_weather_palette_entry const *entry = TAG_BLOCK_GET_ELEMENT(
+				&bsp->weather_palette,
+				palette_index,
+				struct structure_weather_palette_entry);
+			pal_name = entry->name;
+		}
+		count = definition ? weather_particle_system_type_count(definition) : 0;
+		for (type_index = 0; type_index < count; type_index++)
+		{
+			struct weather_particle_type_definition const *type_def = TAG_BLOCK_GET_ELEMENT(
+				&definition->particle_types,
+				type_index,
+				struct weather_particle_type_definition);
+			real w, rad, cr, cg, cb;
+
+			if (weather_rt_classify_type(type_def, sys_name, pal_name) != kind)
+				continue;
+			w = 0.5f * (type_def->particle_count_lower_bound + type_def->particle_count_upper_bound);
+			if (w < 0.05f)
+				w = 0.25f;
+			density_sum += w;
+			rad = 0.5f * (type_def->radius_lower_bound + type_def->radius_upper_bound);
+			radius_sum += rad * w;
+			cr = 0.5f * (type_def->color_lower_bound.rgb.red + type_def->color_upper_bound.rgb.red);
+			cg = 0.5f * (type_def->color_lower_bound.rgb.green + type_def->color_upper_bound.rgb.green);
+			cb = 0.5f * (type_def->color_lower_bound.rgb.blue + type_def->color_upper_bound.rgb.blue);
+			tint_r += cr * w;
+			tint_g += cg * w;
+			tint_b += cb * w;
+			weight_sum += w;
+			if (type_def->physics.index != NONE)
+			{
+				struct point_physics_definition const *phys = point_physics_definition_get(type_def->physics.index);
+				if (phys && phys->air_friction > 0.001f)
+				{
+					friction_sum += phys->air_friction * w;
+					friction_weight += w;
+				}
+			}
+		}
+
+		intensity = kind == _weather_particle_port_rain ?
+			PIN(0.45f + density_sum * 0.25f, 0.40f, 1.0f) :
+			PIN(0.45f + density_sum * 0.20f, 0.40f, 1.0f);
+
+		if (kind == _weather_particle_port_rain)
+		{
+			speed = friction_weight > 0.f ?
+				PIN(16.0f / (0.6f + 0.4f * (friction_sum / friction_weight)), 12.0f, 22.0f) : 16.0f;
+			out->flake_size = weight_sum > 0.f ? PIN(radius_sum / weight_sum, 0.015f, 0.045f) : 0.025f;
+		}
+		else
+		{
+			speed = friction_weight > 0.f ?
+				PIN(3.2f / (0.6f + 0.35f * (friction_sum / friction_weight)), 1.6f, 3.8f) : 2.5f;
+			out->flake_size = weight_sum > 0.f ?
+				PIN((radius_sum / weight_sum) * 0.25f, 0.008f, 0.022f) : 0.013f;
+		}
+
+		/* Clamp horizontal wind speed to keep streaks/flakes natural; add subtle breeze if zero */
+		w_horiz = (real)sqrt((double)(wind_x * wind_x + wind_y * wind_y));
+		if (w_horiz < 0.15f)
+		{
+			wind_x = kind == _weather_particle_port_rain ? 1.2f : 1.0f;
+			wind_y = -0.5f;
+		}
+		else
+		{
+			real max_w = kind == _weather_particle_port_rain ? 7.5f : 5.5f;
+			if (w_horiz > max_w)
+			{
+				real s = max_w / w_horiz;
+				wind_x *= s;
+				wind_y *= s;
+			}
+		}
+
+		if (weight_sum > 0.f)
+		{
+			real r = PIN(tint_r / weight_sum, 0.55f, 1.0f);
+			real g = PIN(tint_g / weight_sum, 0.55f, 1.0f);
+			real b = PIN(tint_b / weight_sum, 0.55f, 1.0f);
+			/* sRGB tag tint -> linear */
+			out->tint[0] = (real)pow((double)r, 2.2);
+			out->tint[1] = (real)pow((double)g, 2.2);
+			out->tint[2] = (real)pow((double)b, 2.2);
+		}
+		else
+		{
+			out->tint[0] = kind == _weather_particle_port_rain ? 0.82f : 0.94f;
+			out->tint[1] = kind == _weather_particle_port_rain ? 0.88f : 0.97f;
+			out->tint[2] = kind == _weather_particle_port_rain ? 0.96f : 1.0f;
+		}
+
+		out->kind = kind;
+		out->precip_intensity = under_water ? 0.f : intensity;
+		out->surface_intensity = intensity;
+		out->fall_speed = speed;
+		out->wind[0] = wind_x;
+		out->wind[1] = wind_y;
+		/* Encode indoor-camera hint in wind[2] (< -0.5 indoors, >= 0 outdoors) without changing C ABI */
+		out->wind[2] = camera_cluster_indoors ? -1.0f : 1.0f;
+		out->ripple_rate = kind == _weather_particle_port_rain ? (0.65f + 0.75f * intensity) : 0.f;
+		out->flags = visor_active ? _weather_particle_port_flag_visor : 0u;
+	}
+	return 1;
 }

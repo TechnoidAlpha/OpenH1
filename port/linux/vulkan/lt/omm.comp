@@ -139,7 +139,7 @@ void main()
         uv[corner] = vec2(uintBitsToFloat(table.words[first_word]), uintBitsToFloat(table.words[first_word + 1u])) *
             scale;
     }
-    int levels = textureQueryLevels(hit_textures[nonuniformEXT(slot)]);
+    ivec2 size = textureSize(hit_textures[nonuniformEXT(slot)], 0);
     uint micro_count = 1u << (2u * level);
     for (uint micro = gl_LocalInvocationID.x; micro < micro_count; micro += 64u)
     {
@@ -151,30 +151,27 @@ void main()
             st[k] = uv[0] + (uv[1] - uv[0]) * c[k].x + (uv[2] - uv[0]) * c[k].y;
         vec2 low = min(st[0], min(st[1], st[2])), high = max(st[0], max(st[1], st[2]));
         bool passes = false, fails = false;
-        uint level_first = windows_first;
-        for (int lod = 0; lod < levels && !(passes && fails); lod++)
+        // Classify strictly at mip 0 (matching wf_blocks, lt2_direct, lt2_bake, lt2_reflect, lt2_vis cutout tests).
+        // Exact bilinear footprint with 2/256 texel rounding margin keeps thin pine needles, swamp ferns, and
+        // Covenant grates tightly classified as hardware OPAQUE/TRANSPARENT instead of over-padded UNKNOWN halos.
+        ivec2 from = ivec2(floor(low * vec2(size) - 0.508));
+        ivec2 to = ivec2(floor(high * vec2(size) - 0.492)) + 1;
+        // (a box wider than the map: every texel)
+        to = min(to, from + size - 1);
+        // (the windows from its first texel every 4, then from its last but 3; a map narrower than 4: the
+        // one window from its first, which is the whole map that way, as the box is)
+        for (int y = from.y; !(passes && fails); y += 4)
         {
-            ivec2 size = textureSize(hit_textures[nonuniformEXT(slot)], lod);
-            // (the bilinear reads' texels about the box, floor(p - 0.5) and the next, one more each way)
-            ivec2 from = ivec2(floor(low * vec2(size) - 0.5)) - 1, to = ivec2(floor(high * vec2(size) - 0.5)) + 2;
-            // (a box wider than the map: every texel)
-            to = min(to, from + size - 1);
-            // (the windows from its first texel every 4, then from its last but 3; a map narrower than 4: the
-            // one window from its first, which is the whole map that way, as the box is)
-            for (int y = from.y; !(passes && fails); y += 4)
+            int wy = size.y < 4 ? from.y : min(y, to.y - 3);
+            for (int x = from.x; !(passes && fails); x += 4)
             {
-                int wy = size.y < 4 ? from.y : min(y, to.y - 3);
-                for (int x = from.x; !(passes && fails); x += 4)
-                {
-                    int wx = size.x < 4 ? from.x : min(x, to.x - 3);
-                    window_read(level_first, size, wx, wy, passes, fails);
-                    if (size.x < 4 || wx == to.x - 3)
-                        break;
-                }
-                if (size.y < 4 || wy == to.y - 3)
+                int wx = size.x < 4 ? from.x : min(x, to.x - 3);
+                window_read(windows_first, size, wx, wy, passes, fails);
+                if (size.x < 4 || wx == to.x - 3)
                     break;
             }
-            level_first += (uint(size.x) * uint(size.y) + 15u) >> 4;
+            if (size.y < 4 || wy == to.y - 3)
+                break;
         }
         uint state = passes && fails ? 3u : passes ? 1u : 0u;
         uint bit = micro * 2u;

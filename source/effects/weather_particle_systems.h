@@ -32,6 +32,28 @@ void weather_particle_systems_port_enumerate(
 /* port: (acoustic_game.c, survey #21) */
 real weather_particle_system_port_streaks(
 	short weather_palette_index);
+/* port: (world_rt_game.c) unified RT weather state (0=none, 1=rain, 2=snow) */
+struct weather_particle_port_state
+{
+	unsigned int kind;
+	real precip_intensity;
+	real surface_intensity;
+	real fall_speed;
+	real wind[3];
+	real flake_size;
+	real tint[3];
+	real ripple_rate;
+	unsigned int flags;
+};
+enum
+{
+	_weather_particle_port_none = 0,
+	_weather_particle_port_rain = 1,
+	_weather_particle_port_snow = 2,
+	_weather_particle_port_flag_visor = 1
+};
+int weather_particle_systems_port_state(
+	struct weather_particle_port_state *out);
 void weather_particle_systems_render(
 	void);
 

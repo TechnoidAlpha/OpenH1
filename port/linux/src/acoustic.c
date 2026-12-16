@@ -7,6 +7,13 @@ audio.propagation "enhanced" (prototype): acoustic.h says what it is.
 #include <math.h>
 #if defined(__SSE2__)
 #include <emmintrin.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#define ACOUSTIC_HAVE_AVX2_DISPATCH 1
+#endif
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define ACOUSTIC_HAVE_NEON 1
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -195,8 +202,11 @@ static int compare_centres(const void *a, const void *b)
 	return first < second ? -1 : first > second;
 }
 
+#define ACOUSTIC_LEAF_MAX 8
+#define ACOUSTIC_PACK_PAD 8
+
 /* a node over order[first, first + count), split at the median of the
-longest axis of its triangles' centres down to four */
+longest axis of its triangles' centres down to ACOUSTIC_LEAF_MAX */
 static int build_node(struct acoustic_scene *scene, int first, int count)
 {
 	int index = scene->node_count++, n, axis;
@@ -224,7 +234,7 @@ static int build_node(struct acoustic_scene *scene, int first, int count)
 			centre_maximum[axis] = fmaxf(centre_maximum[axis], centre);
 		}
 	}
-	if (count <= 4)
+	if (count <= ACOUSTIC_LEAF_MAX)
 	{
 		node->first = first;
 		node->count = count;
@@ -425,6 +435,595 @@ static int segment_box(const struct acoustic_node *node, const float *from, cons
 	return 1;
 }
 
+int acoustic_nearest_simd = 1;
+
+/* where along from + t direction (t in (SEGMENT_EPSILON, 1 - SEGMENT_EPSILON))
+the segment enters an oriented bounding box's front face, or -1;
+when skip_end_inside is set (occlusion rays), an endpoint inside the OBB
+skips it so a player or sound inside a vehicle does not self-occlude */
+static float segment_obb(const struct acoustic_obb *obb, const float from[3], const float direction[3],
+	int skip_end_inside, float normal_out[3])
+{
+	float rel[3], o[3], d[3], t_near = 0.0f, t_far = 1.0f;
+	int axis, hit_axis = -1, hit_sign = 0, from_inside = 1, to_inside = 1;
+
+	subtract(from, obb->centre, rel);
+	if (obb->radius_sq > 0.0f)
+	{
+		float dir_sq = dot(direction, direction);
+		float closest[3], t_cl;
+		int k;
+
+		if (dir_sq <= 1e-12f)
+			return -1.0f;
+		t_cl = -dot(rel, direction) / dir_sq;
+		t_cl = t_cl < 0.0f ? 0.0f : t_cl > 1.0f ? 1.0f : t_cl;
+		for (k = 0; k < 3; k++)
+			closest[k] = rel[k] + t_cl * direction[k];
+		if (dot(closest, closest) > obb->radius_sq * 1.001f + 1e-5f)
+			return -1.0f;
+	}
+	for (axis = 0; axis < 3; axis++)
+	{
+		if (obb->half[axis] <= 0.0f)
+			return -1.0f;
+		o[axis] = dot(rel, obb->axes[axis]);
+		d[axis] = dot(direction, obb->axes[axis]);
+		if (fabsf(o[axis]) > obb->half[axis])
+			from_inside = 0;
+		if (fabsf(o[axis] + d[axis]) > obb->half[axis])
+			to_inside = 0;
+	}
+	if (from_inside || (skip_end_inside && to_inside))
+		return -1.0f;
+	for (axis = 0; axis < 3; axis++)
+	{
+		if (fabsf(d[axis]) < 1e-12f)
+		{
+			if (o[axis] < -obb->half[axis] || o[axis] > obb->half[axis])
+				return -1.0f;
+		}
+		else
+		{
+			float t0 = (-obb->half[axis] - o[axis]) / d[axis];
+			float t1 = (obb->half[axis] - o[axis]) / d[axis];
+			int sign = -1;
+
+			if (t0 > t1)
+			{
+				float swap = t0;
+
+				t0 = t1;
+				t1 = swap;
+				sign = 1;
+			}
+			if (t0 > t_near)
+			{
+				t_near = t0;
+				hit_axis = axis;
+				hit_sign = sign;
+			}
+			if (t1 < t_far)
+				t_far = t1;
+			if (t_near > t_far)
+				return -1.0f;
+		}
+	}
+	if (hit_axis < 0 || t_near <= SEGMENT_EPSILON || t_near >= 1.0f - SEGMENT_EPSILON)
+		return -1.0f;
+	if (normal_out)
+	{
+		float s = (float)hit_sign;
+
+		normal_out[0] = s * obb->axes[hit_axis][0];
+		normal_out[1] = s * obb->axes[hit_axis][1];
+		normal_out[2] = s * obb->axes[hit_axis][2];
+	}
+	return t_near;
+}
+
+static int segment_dynamic_obbs(const struct acoustic_scene *scene, const float from[3], const float direction[3],
+	int first_only, float *transmission, int hits)
+{
+	int n, band;
+
+	if (!scene->dynamic_obbs || scene->dynamic_obb_count <= 0)
+		return hits;
+	for (n = 0; n < scene->dynamic_obb_count; n++)
+	{
+		const struct acoustic_obb *obb = &scene->dynamic_obbs[n];
+
+		if (segment_obb(obb, from, direction, 1, NULL) < 0.0f)
+			continue;
+		hits++;
+		if (transmission)
+		{
+			int material = obb->material >= 0 && obb->material < ACOUSTIC_MATERIALS ?
+				obb->material : ACOUSTIC_METAL_THICK;
+
+			for (band = 0; band < ACOUSTIC_BANDS; band++)
+				transmission[band] *= acoustic_materials[material].transmission[band];
+		}
+		if (first_only)
+			return hits;
+	}
+	return hits;
+}
+
+#if defined(__SSE2__)
+/* (segment_box for a ray set up once: lanes x, y, z, the fourth neutral;
+an axis the ray hardly moves along (zero) tested by the point alone; the
+same answer as segment_box's, its divisions the same IEEE ones) */
+struct nearest_ray
+{
+	__m128 from, direction, zero, moving;
+};
+
+static void nearest_ray_init(struct nearest_ray *ray, const float *from, const float *direction)
+{
+	unsigned int zero[4] = { 0, 0, 0, 0 }, moving[4] = { 0, 0, 0, 0 };
+	float safe_dir[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		if (fabsf(direction[axis]) < 1e-12f)
+			zero[axis] = 0xFFFFFFFFu;
+		else
+		{
+			moving[axis] = 0xFFFFFFFFu;
+			safe_dir[axis] = direction[axis];
+		}
+	}
+	ray->from = _mm_setr_ps(from[0], from[1], from[2], 0.0f);
+	ray->direction = _mm_loadu_ps(safe_dir);
+	ray->zero = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)zero));
+	ray->moving = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)moving));
+}
+
+static int nearest_box(const struct acoustic_node *node, const struct nearest_ray *ray, float limit)
+{
+	__m128 minimum = _mm_setr_ps(node->minimum[0], node->minimum[1], node->minimum[2], 0.0f);
+	__m128 maximum = _mm_setr_ps(node->maximum[0], node->maximum[1], node->maximum[2], 0.0f);
+	__m128 outside = _mm_and_ps(_mm_or_ps(_mm_cmplt_ps(ray->from, minimum), _mm_cmpgt_ps(ray->from, maximum)), ray->zero);
+	__m128 t0, t1, low, high, cap;
+	float near_far[8];
+
+	if (_mm_movemask_ps(outside))
+		return 0;
+	t0 = _mm_div_ps(_mm_sub_ps(minimum, ray->from), ray->direction);
+	t1 = _mm_div_ps(_mm_sub_ps(maximum, ray->from), ray->direction);
+	low = _mm_min_ps(t0, t1);
+	high = _mm_max_ps(t0, t1);
+	cap = _mm_set1_ps(limit);
+	/* (an axis not moved along, and the fourth lane: 0 to limit, no limit) */
+	low = _mm_max_ps(_mm_and_ps(low, ray->moving), _mm_setzero_ps());
+	high = _mm_min_ps(_mm_or_ps(_mm_and_ps(high, ray->moving), _mm_andnot_ps(ray->moving, cap)), cap);
+	_mm_storeu_ps(near_far, low);
+	_mm_storeu_ps(near_far + 4, high);
+	return fmaxf(fmaxf(near_far[0], near_far[1]), near_far[2]) <= fminf(fminf(near_far[4], near_far[5]), near_far[6]);
+}
+
+/* (segment_triangle for up to 4 triangles at once, each lane in its order
+of operations (-ffp-contract=off) and its tests as its own, NaN passing
+where it passes: returns hit bitmask, and writes t[0..count-1] when t is
+non-NULL and at least one lane hit) */
+static int nearest_leaf(const struct acoustic_scene *scene, int first, int count, const float *from,
+	const float *direction, float *t)
+{
+	const float *packed = scene->packed + first;
+	int stride = scene->packed_stride;
+#define NEAREST_FIELD(k) _mm_loadu_ps(packed + (k) * stride)
+	__m128 d0 = _mm_set1_ps(direction[0]), d1 = _mm_set1_ps(direction[1]), d2 = _mm_set1_ps(direction[2]);
+	__m128 a0 = NEAREST_FIELD(0), a1 = NEAREST_FIELD(1), a2 = NEAREST_FIELD(2);
+	__m128 e10 = NEAREST_FIELD(3), e11 = NEAREST_FIELD(4), e12 = NEAREST_FIELD(5);
+	__m128 e20 = NEAREST_FIELD(6), e21 = NEAREST_FIELD(7), e22 = NEAREST_FIELD(8);
+	__m128 n0 = NEAREST_FIELD(9), n1 = NEAREST_FIELD(10), n2 = NEAREST_FIELD(11);
+#undef NEAREST_FIELD
+	__m128 facing = _mm_add_ps(_mm_add_ps(_mm_mul_ps(d0, n0), _mm_mul_ps(d1, n1)), _mm_mul_ps(d2, n2));
+	__m128 p0 = _mm_sub_ps(_mm_mul_ps(d1, e22), _mm_mul_ps(d2, e21));
+	__m128 p1 = _mm_sub_ps(_mm_mul_ps(d2, e20), _mm_mul_ps(d0, e22));
+	__m128 p2 = _mm_sub_ps(_mm_mul_ps(d0, e21), _mm_mul_ps(d1, e20));
+	__m128 determinant = _mm_add_ps(_mm_add_ps(_mm_mul_ps(e10, p0), _mm_mul_ps(e11, p1)), _mm_mul_ps(e12, p2));
+	__m128 s0 = _mm_sub_ps(_mm_set1_ps(from[0]), a0);
+	__m128 s1 = _mm_sub_ps(_mm_set1_ps(from[1]), a1);
+	__m128 s2 = _mm_sub_ps(_mm_set1_ps(from[2]), a2);
+	__m128 u = _mm_div_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(s0, p0), _mm_mul_ps(s1, p1)), _mm_mul_ps(s2, p2)),
+		determinant);
+	__m128 q0 = _mm_sub_ps(_mm_mul_ps(s1, e12), _mm_mul_ps(s2, e11));
+	__m128 q1 = _mm_sub_ps(_mm_mul_ps(s2, e10), _mm_mul_ps(s0, e12));
+	__m128 q2 = _mm_sub_ps(_mm_mul_ps(s0, e11), _mm_mul_ps(s1, e10));
+	__m128 v = _mm_div_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(d0, q0), _mm_mul_ps(d1, q1)), _mm_mul_ps(d2, q2)),
+		determinant);
+	__m128 hit = _mm_div_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(e20, q0), _mm_mul_ps(e21, q1)), _mm_mul_ps(e22, q2)),
+		determinant);
+	__m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), determinant);
+	__m128 missed = _mm_or_ps(_mm_cmpge_ps(facing, _mm_setzero_ps()), _mm_cmplt_ps(magnitude, _mm_set1_ps(1e-12f)));
+	__m128 kept;
+	int mask, k;
+
+	missed = _mm_or_ps(missed, _mm_or_ps(_mm_cmplt_ps(u, _mm_setzero_ps()), _mm_cmpgt_ps(u, _mm_set1_ps(1.0f))));
+	missed = _mm_or_ps(missed, _mm_or_ps(_mm_cmplt_ps(v, _mm_setzero_ps()),
+		_mm_cmpgt_ps(_mm_add_ps(u, v), _mm_set1_ps(1.0f))));
+	kept = _mm_and_ps(_mm_cmpgt_ps(hit, _mm_set1_ps(SEGMENT_EPSILON)), _mm_cmplt_ps(hit, _mm_set1_ps(1.0f - SEGMENT_EPSILON)));
+	kept = _mm_andnot_ps(missed, kept);
+	mask = _mm_movemask_ps(kept) & ((1 << count) - 1);
+	if (!mask)
+		return 0;
+	if (t)
+	{
+		float lanes[4];
+
+		hit = _mm_or_ps(_mm_and_ps(kept, hit), _mm_andnot_ps(kept, _mm_set1_ps(-1.0f)));
+		_mm_storeu_ps(lanes, hit);
+		for (k = 0; k < count; k++)
+			t[k] = lanes[k];
+	}
+	return mask;
+}
+
+#if defined(ACOUSTIC_HAVE_AVX2_DISPATCH)
+/* inline cpuid + xgetbv check (no libgcc __builtin_cpu_supports on X32) */
+static int acoustic_cpu_avx2(void)
+{
+	static int cached = -1;
+	int state = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+	unsigned int eax, ebx, ecx, edx;
+	int result = 0;
+
+	if (state >= 0)
+		return state;
+	__asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+	if (eax >= 7u)
+	{
+		__asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+		if ((ecx & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))
+		{
+			__asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
+			if ((eax & 6u) == 6u)
+			{
+				__asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+				result = (ebx & (1u << 5)) != 0u;
+			}
+		}
+	}
+	__atomic_store_n(&cached, result, __ATOMIC_RELAXED);
+	return result;
+}
+
+__attribute__((target("avx2")))
+static void nearest_ray_init_avx2(struct nearest_ray *ray, const float *from, const float *direction)
+{
+	unsigned int zero[4] = { 0, 0, 0, 0 }, moving[4] = { 0, 0, 0, 0 };
+	float safe_dir[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		if (fabsf(direction[axis]) < 1e-12f)
+			zero[axis] = 0xFFFFFFFFu;
+		else
+		{
+			moving[axis] = 0xFFFFFFFFu;
+			safe_dir[axis] = direction[axis];
+		}
+	}
+	ray->from = _mm_setr_ps(from[0], from[1], from[2], 0.0f);
+	ray->direction = _mm_loadu_ps(safe_dir);
+	ray->zero = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)zero));
+	ray->moving = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)moving));
+}
+
+__attribute__((target("avx2")))
+static int nearest_box_avx2(const struct acoustic_node *node, const struct nearest_ray *ray, float limit)
+{
+	__m128 minimum = _mm_setr_ps(node->minimum[0], node->minimum[1], node->minimum[2], 0.0f);
+	__m128 maximum = _mm_setr_ps(node->maximum[0], node->maximum[1], node->maximum[2], 0.0f);
+	__m128 outside = _mm_and_ps(_mm_or_ps(_mm_cmplt_ps(ray->from, minimum), _mm_cmpgt_ps(ray->from, maximum)), ray->zero);
+	__m128 t0, t1, low, high, cap;
+	float near_far[8];
+
+	if (_mm_movemask_ps(outside))
+		return 0;
+	t0 = _mm_div_ps(_mm_sub_ps(minimum, ray->from), ray->direction);
+	t1 = _mm_div_ps(_mm_sub_ps(maximum, ray->from), ray->direction);
+	low = _mm_min_ps(t0, t1);
+	high = _mm_max_ps(t0, t1);
+	cap = _mm_set1_ps(limit);
+	low = _mm_max_ps(_mm_and_ps(low, ray->moving), _mm_setzero_ps());
+	high = _mm_min_ps(_mm_or_ps(_mm_and_ps(high, ray->moving), _mm_andnot_ps(ray->moving, cap)), cap);
+	_mm_storeu_ps(near_far, low);
+	_mm_storeu_ps(near_far + 4, high);
+	return fmaxf(fmaxf(near_far[0], near_far[1]), near_far[2]) <= fminf(fminf(near_far[4], near_far[5]), near_far[6]);
+}
+
+__attribute__((target("avx2")))
+static int nearest_leaf_avx2(const struct acoustic_scene *scene, int first, int count, const float *from,
+	const float *direction, float *t)
+{
+	const float *packed = scene->packed + first;
+	int stride = scene->packed_stride;
+#define NEAREST_FIELD8(k) _mm256_loadu_ps(packed + (k) * stride)
+	__m256 d0 = _mm256_set1_ps(direction[0]), d1 = _mm256_set1_ps(direction[1]), d2 = _mm256_set1_ps(direction[2]);
+	__m256 a0 = NEAREST_FIELD8(0), a1 = NEAREST_FIELD8(1), a2 = NEAREST_FIELD8(2);
+	__m256 e10 = NEAREST_FIELD8(3), e11 = NEAREST_FIELD8(4), e12 = NEAREST_FIELD8(5);
+	__m256 e20 = NEAREST_FIELD8(6), e21 = NEAREST_FIELD8(7), e22 = NEAREST_FIELD8(8);
+	__m256 n0 = NEAREST_FIELD8(9), n1 = NEAREST_FIELD8(10), n2 = NEAREST_FIELD8(11);
+#undef NEAREST_FIELD8
+	__m256 facing = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(d0, n0), _mm256_mul_ps(d1, n1)), _mm256_mul_ps(d2, n2));
+	__m256 p0 = _mm256_sub_ps(_mm256_mul_ps(d1, e22), _mm256_mul_ps(d2, e21));
+	__m256 p1 = _mm256_sub_ps(_mm256_mul_ps(d2, e20), _mm256_mul_ps(d0, e22));
+	__m256 p2 = _mm256_sub_ps(_mm256_mul_ps(d0, e21), _mm256_mul_ps(d1, e20));
+	__m256 determinant = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(e10, p0), _mm256_mul_ps(e11, p1)),
+		_mm256_mul_ps(e12, p2));
+	__m256 s0 = _mm256_sub_ps(_mm256_set1_ps(from[0]), a0);
+	__m256 s1 = _mm256_sub_ps(_mm256_set1_ps(from[1]), a1);
+	__m256 s2 = _mm256_sub_ps(_mm256_set1_ps(from[2]), a2);
+	__m256 u = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(s0, p0), _mm256_mul_ps(s1, p1)),
+		_mm256_mul_ps(s2, p2)), determinant);
+	__m256 q0 = _mm256_sub_ps(_mm256_mul_ps(s1, e12), _mm256_mul_ps(s2, e11));
+	__m256 q1 = _mm256_sub_ps(_mm256_mul_ps(s2, e10), _mm256_mul_ps(s0, e12));
+	__m256 q2 = _mm256_sub_ps(_mm256_mul_ps(s0, e11), _mm256_mul_ps(s1, e10));
+	__m256 v = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(d0, q0), _mm256_mul_ps(d1, q1)),
+		_mm256_mul_ps(d2, q2)), determinant);
+	__m256 hit = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(e20, q0), _mm256_mul_ps(e21, q1)),
+		_mm256_mul_ps(e22, q2)), determinant);
+	__m256 magnitude = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), determinant);
+	__m256 missed = _mm256_or_ps(_mm256_cmp_ps(facing, _mm256_setzero_ps(), _CMP_GE_OQ),
+		_mm256_cmp_ps(magnitude, _mm256_set1_ps(1e-12f), _CMP_LT_OQ));
+	__m256 kept;
+	int mask, k;
+
+	missed = _mm256_or_ps(missed, _mm256_or_ps(_mm256_cmp_ps(u, _mm256_setzero_ps(), _CMP_LT_OQ),
+		_mm256_cmp_ps(u, _mm256_set1_ps(1.0f), _CMP_GT_OQ)));
+	missed = _mm256_or_ps(missed, _mm256_or_ps(_mm256_cmp_ps(v, _mm256_setzero_ps(), _CMP_LT_OQ),
+		_mm256_cmp_ps(_mm256_add_ps(u, v), _mm256_set1_ps(1.0f), _CMP_GT_OQ)));
+	kept = _mm256_and_ps(_mm256_cmp_ps(hit, _mm256_set1_ps(SEGMENT_EPSILON), _CMP_GT_OQ),
+		_mm256_cmp_ps(hit, _mm256_set1_ps(1.0f - SEGMENT_EPSILON), _CMP_LT_OQ));
+	kept = _mm256_andnot_ps(missed, kept);
+	mask = _mm256_movemask_ps(kept) & ((1 << count) - 1);
+	if (!mask)
+		return 0;
+	if (t)
+	{
+		float lanes[8];
+
+		hit = _mm256_or_ps(_mm256_and_ps(kept, hit), _mm256_andnot_ps(kept, _mm256_set1_ps(-1.0f)));
+		_mm256_storeu_ps(lanes, hit);
+		for (k = 0; k < count; k++)
+			t[k] = lanes[k];
+	}
+	return mask;
+}
+
+__attribute__((target("avx2")))
+static int acoustic_segment_avx2(const struct acoustic_scene *scene, const float from[3], const float direction[3],
+	int first_only, float *transmission)
+{
+	int stack[64], depth = 0, hits = 0, band, n;
+	struct nearest_ray ray;
+
+	nearest_ray_init_avx2(&ray, from, direction);
+	stack[depth++] = 0;
+	while (depth)
+	{
+		const struct acoustic_node *node = &scene->nodes[stack[--depth]];
+
+		if (!nearest_box_avx2(node, &ray, 1.0f))
+			continue;
+		if (!node->count)
+		{
+			stack[depth++] = node->children[0];
+			stack[depth++] = node->children[1];
+			continue;
+		}
+		for (n = node->first; n < node->first + node->count; n += 8)
+		{
+			int lanes = node->first + node->count - n < 8 ? node->first + node->count - n : 8;
+			int mask = nearest_leaf_avx2(scene, n, lanes, from, direction, NULL);
+			int k;
+
+			if (!mask)
+				continue;
+			for (k = 0; k < lanes; k++)
+			{
+				const struct acoustic_triangle *triangle;
+
+				if (!(mask & (1 << k)))
+					continue;
+				triangle = &scene->triangles[scene->order[n + k]];
+				if (triangle->material == ACOUSTIC_OPEN && acoustic_inhouse)
+					continue;
+				hits++;
+				if (transmission)
+				{
+					int material = triangle->material == ACOUSTIC_OPEN ? ACOUSTIC_STONE : triangle->material;
+					float thickness = acoustic_inhouse && acoustic_thickness_on && scene->thickness ?
+						scene->thickness[scene->order[n + k]] : 0.0f;
+
+					for (band = 0; band < ACOUSTIC_BANDS; band++)
+					{
+						transmission[band] *= acoustic_materials[material].transmission[band];
+						if (thickness > 0.0f)
+							transmission[band] *= acoustic_thickness_factor(material, thickness,
+								scene->thickness_median[material], band);
+					}
+				}
+				if (first_only)
+					return hits;
+			}
+		}
+	}
+	return hits;
+}
+
+__attribute__((target("avx2")))
+static int acoustic_nearest_avx2(const struct acoustic_scene *scene, const float from[3], const float direction[3],
+	float *fraction)
+{
+	int stack[64], depth = 0, nearest = -1, n;
+	float best = 2.0f, limit = 1.0f, t[8];
+	struct nearest_ray ray;
+
+	nearest_ray_init_avx2(&ray, from, direction);
+	stack[depth++] = 0;
+	while (depth)
+	{
+		const struct acoustic_node *node = &scene->nodes[stack[--depth]];
+
+		if (!nearest_box_avx2(node, &ray, limit))
+			continue;
+		if (!node->count)
+		{
+			stack[depth++] = node->children[0];
+			stack[depth++] = node->children[1];
+			continue;
+		}
+		for (n = node->first; n < node->first + node->count; n += 8)
+		{
+			int lanes = node->first + node->count - n < 8 ? node->first + node->count - n : 8;
+			int mask = nearest_leaf_avx2(scene, n, lanes, from, direction, t);
+			int k;
+
+			if (!mask)
+				continue;
+			for (k = 0; k < lanes; k++)
+			{
+				if ((mask & (1 << k)) && t[k] < best)
+				{
+					best = t[k];
+					nearest = scene->order[n + k];
+					limit = best + 1e-4f < 1.0f ? best + 1e-4f : 1.0f;
+				}
+			}
+		}
+	}
+	if (fraction)
+		*fraction = nearest >= 0 ? best : 1.0f;
+	return nearest;
+}
+#endif
+#elif defined(ACOUSTIC_HAVE_NEON)
+/* (ARM64 NEON 4-wide box and leaf tests: exact non-fused arithmetic
+matching scalar -ffp-contract=off bit for bit) */
+struct nearest_ray
+{
+	float32x4_t from, direction;
+	uint32x4_t zero, moving;
+};
+
+static void nearest_ray_init(struct nearest_ray *ray, const float *from, const float *direction)
+{
+	float f[4], d[4];
+	uint32_t zero[4] = { 0, 0, 0, 0 }, moving[4] = { 0, 0, 0, 0 };
+	int axis;
+
+	f[0] = from[0];
+	f[1] = from[1];
+	f[2] = from[2];
+	f[3] = 0.0f;
+	d[0] = 1.0f;
+	d[1] = 1.0f;
+	d[2] = 1.0f;
+	d[3] = 1.0f;
+	for (axis = 0; axis < 3; axis++)
+	{
+		if (fabsf(direction[axis]) < 1e-12f)
+			zero[axis] = 0xFFFFFFFFu;
+		else
+		{
+			moving[axis] = 0xFFFFFFFFu;
+			d[axis] = direction[axis];
+		}
+	}
+	ray->from = vld1q_f32(f);
+	ray->direction = vld1q_f32(d);
+	ray->zero = vld1q_u32(zero);
+	ray->moving = vld1q_u32(moving);
+}
+
+static int nearest_box(const struct acoustic_node *node, const struct nearest_ray *ray, float limit)
+{
+	float mn[4], mx[4];
+	float32x4_t minimum, maximum, t0, t1, low, high, zero_f, cap;
+	uint32x4_t outside;
+
+	mn[0] = node->minimum[0];
+	mn[1] = node->minimum[1];
+	mn[2] = node->minimum[2];
+	mn[3] = 0.0f;
+	mx[0] = node->maximum[0];
+	mx[1] = node->maximum[1];
+	mx[2] = node->maximum[2];
+	mx[3] = 0.0f;
+	minimum = vld1q_f32(mn);
+	maximum = vld1q_f32(mx);
+	outside = vandq_u32(vorrq_u32(vcltq_f32(ray->from, minimum), vcgtq_f32(ray->from, maximum)), ray->zero);
+	if (vmaxvq_u32(outside))
+		return 0;
+	t0 = vdivq_f32(vsubq_f32(minimum, ray->from), ray->direction);
+	t1 = vdivq_f32(vsubq_f32(maximum, ray->from), ray->direction);
+	low = vminq_f32(t0, t1);
+	high = vmaxq_f32(t0, t1);
+	zero_f = vdupq_n_f32(0.0f);
+	cap = vdupq_n_f32(limit);
+	/* (an axis not moved along, and the fourth lane: 0 to limit, no limit) */
+	low = vmaxq_f32(vbslq_f32(ray->moving, low, zero_f), zero_f);
+	high = vminq_f32(vbslq_f32(ray->moving, high, cap), cap);
+	return vmaxvq_f32(low) <= vminvq_f32(high);
+}
+
+static int nearest_leaf(const struct acoustic_scene *scene, int first, int count, const float *from,
+	const float *direction, float *t)
+{
+	const float *packed = scene->packed + first;
+	int stride = scene->packed_stride;
+	float32x4_t d0 = vdupq_n_f32(direction[0]), d1 = vdupq_n_f32(direction[1]), d2 = vdupq_n_f32(direction[2]);
+	float32x4_t a0 = vld1q_f32(packed + 0 * stride), a1 = vld1q_f32(packed + 1 * stride), a2 = vld1q_f32(packed + 2 * stride);
+	float32x4_t e10 = vld1q_f32(packed + 3 * stride), e11 = vld1q_f32(packed + 4 * stride), e12 = vld1q_f32(packed + 5 * stride);
+	float32x4_t e20 = vld1q_f32(packed + 6 * stride), e21 = vld1q_f32(packed + 7 * stride), e22 = vld1q_f32(packed + 8 * stride);
+	float32x4_t n0 = vld1q_f32(packed + 9 * stride), n1 = vld1q_f32(packed + 10 * stride), n2 = vld1q_f32(packed + 11 * stride);
+	float32x4_t facing, p0, p1, p2, determinant, s0, s1, s2, u, q0, q1, q2, v, hit, magnitude;
+	uint32x4_t missed, kept;
+	static const uint32_t lane_bits[4] = { 1u, 2u, 4u, 8u };
+	int mask, k;
+
+	facing = vaddq_f32(vaddq_f32(vmulq_f32(d0, n0), vmulq_f32(d1, n1)), vmulq_f32(d2, n2));
+	p0 = vsubq_f32(vmulq_f32(d1, e22), vmulq_f32(d2, e21));
+	p1 = vsubq_f32(vmulq_f32(d2, e20), vmulq_f32(d0, e22));
+	p2 = vsubq_f32(vmulq_f32(d0, e21), vmulq_f32(d1, e20));
+	determinant = vaddq_f32(vaddq_f32(vmulq_f32(e10, p0), vmulq_f32(e11, p1)), vmulq_f32(e12, p2));
+	s0 = vsubq_f32(vdupq_n_f32(from[0]), a0);
+	s1 = vsubq_f32(vdupq_n_f32(from[1]), a1);
+	s2 = vsubq_f32(vdupq_n_f32(from[2]), a2);
+	u = vdivq_f32(vaddq_f32(vaddq_f32(vmulq_f32(s0, p0), vmulq_f32(s1, p1)), vmulq_f32(s2, p2)), determinant);
+	q0 = vsubq_f32(vmulq_f32(s1, e12), vmulq_f32(s2, e11));
+	q1 = vsubq_f32(vmulq_f32(s2, e10), vmulq_f32(s0, e12));
+	q2 = vsubq_f32(vmulq_f32(s0, e11), vmulq_f32(s1, e10));
+	v = vdivq_f32(vaddq_f32(vaddq_f32(vmulq_f32(d0, q0), vmulq_f32(d1, q1)), vmulq_f32(d2, q2)), determinant);
+	hit = vdivq_f32(vaddq_f32(vaddq_f32(vmulq_f32(e20, q0), vmulq_f32(e21, q1)), vmulq_f32(e22, q2)), determinant);
+	magnitude = vabsq_f32(determinant);
+	missed = vorrq_u32(vcgeq_f32(facing, vdupq_n_f32(0.0f)), vcltq_f32(magnitude, vdupq_n_f32(1e-12f)));
+	missed = vorrq_u32(missed, vorrq_u32(vcltq_f32(u, vdupq_n_f32(0.0f)), vcgtq_f32(u, vdupq_n_f32(1.0f))));
+	missed = vorrq_u32(missed, vorrq_u32(vcltq_f32(v, vdupq_n_f32(0.0f)), vcgtq_f32(vaddq_f32(u, v), vdupq_n_f32(1.0f))));
+	kept = vandq_u32(vcgtq_f32(hit, vdupq_n_f32(SEGMENT_EPSILON)), vcltq_f32(hit, vdupq_n_f32(1.0f - SEGMENT_EPSILON)));
+	kept = vbicq_u32(kept, missed);
+	mask = (int)vaddvq_u32(vandq_u32(kept, vld1q_u32(lane_bits))) & ((1 << count) - 1);
+	if (!mask)
+		return 0;
+	if (t)
+	{
+		float lanes[4];
+
+		hit = vbslq_f32(kept, hit, vdupq_n_f32(-1.0f));
+		vst1q_f32(lanes, hit);
+		for (k = 0; k < count; k++)
+			t[k] = lanes[k];
+	}
+	return mask;
+}
+#endif
+
 int acoustic_segment(const struct acoustic_scene *scene, const float from[3], const float to[3], int first_only,
 	float *transmission)
 {
@@ -436,51 +1035,124 @@ int acoustic_segment(const struct acoustic_scene *scene, const float from[3], co
 		for (band = 0; band < ACOUSTIC_BANDS; band++)
 			transmission[band] = 1.0f;
 	}
-	if (!scene->node_count)
+	if (!scene->node_count && (!scene->dynamic_obbs || scene->dynamic_obb_count <= 0))
 		return 0;
 	subtract(to, from, direction);
-	stack[depth++] = 0;
-	while (depth)
+	if (scene->node_count)
 	{
-		const struct acoustic_node *node = &scene->nodes[stack[--depth]];
-
-		if (!segment_box(node, from, direction))
-			continue;
-		if (!node->count)
+#if defined(__SSE2__) || defined(ACOUSTIC_HAVE_NEON)
+		if (acoustic_nearest_simd && scene->packed && scene->packed_stride == scene->triangle_count + ACOUSTIC_PACK_PAD)
 		{
-			stack[depth++] = node->children[0];
-			stack[depth++] = node->children[1];
-			continue;
-		}
-		for (n = node->first; n < node->first + node->count; n++)
-		{
-			const struct acoustic_triangle *triangle = &scene->triangles[scene->order[n]];
-
-			if (segment_triangle(triangle, from, direction) < 0.0f)
-				continue;
-			/* (an opening blocks nothing in "inhouse") */
-			if (triangle->material == ACOUSTIC_OPEN && acoustic_inhouse)
-				continue;
-			hits++;
-			if (transmission)
+#if defined(ACOUSTIC_HAVE_AVX2_DISPATCH)
+			if (acoustic_cpu_avx2())
 			{
-				int material = triangle->material == ACOUSTIC_OPEN ? ACOUSTIC_STONE : triangle->material;
-				float thickness = acoustic_inhouse && acoustic_thickness_on && scene->thickness ?
-					scene->thickness[scene->order[n]] : 0.0f;
-
-				for (band = 0; band < ACOUSTIC_BANDS; band++)
-				{
-					transmission[band] *= acoustic_materials[material].transmission[band];
-					if (thickness > 0.0f)
-						transmission[band] *= acoustic_thickness_factor(material, thickness,
-							scene->thickness_median[material], band);
-				}
+				hits = acoustic_segment_avx2(scene, from, direction, first_only, transmission);
+				if (first_only && hits)
+					return hits;
+				return segment_dynamic_obbs(scene, from, direction, first_only, transmission, hits);
 			}
-			if (first_only)
-				return hits;
+#endif
+			{
+				struct nearest_ray ray;
+
+				nearest_ray_init(&ray, from, direction);
+				stack[depth++] = 0;
+				while (depth)
+				{
+					const struct acoustic_node *node = &scene->nodes[stack[--depth]];
+
+					if (!nearest_box(node, &ray, 1.0f))
+						continue;
+					if (!node->count)
+					{
+						stack[depth++] = node->children[0];
+						stack[depth++] = node->children[1];
+						continue;
+					}
+					for (n = node->first; n < node->first + node->count; n += 4)
+					{
+						int lanes = node->first + node->count - n < 4 ? node->first + node->count - n : 4;
+						int mask = nearest_leaf(scene, n, lanes, from, direction, NULL);
+						int k;
+
+						if (!mask)
+							continue;
+						for (k = 0; k < lanes; k++)
+						{
+							const struct acoustic_triangle *triangle;
+
+							if (!(mask & (1 << k)))
+								continue;
+							triangle = &scene->triangles[scene->order[n + k]];
+							if (triangle->material == ACOUSTIC_OPEN && acoustic_inhouse)
+								continue;
+							hits++;
+							if (transmission)
+							{
+								int material = triangle->material == ACOUSTIC_OPEN ? ACOUSTIC_STONE : triangle->material;
+								float thickness = acoustic_inhouse && acoustic_thickness_on && scene->thickness ?
+									scene->thickness[scene->order[n + k]] : 0.0f;
+
+								for (band = 0; band < ACOUSTIC_BANDS; band++)
+								{
+									transmission[band] *= acoustic_materials[material].transmission[band];
+									if (thickness > 0.0f)
+										transmission[band] *= acoustic_thickness_factor(material, thickness,
+											scene->thickness_median[material], band);
+								}
+							}
+							if (first_only)
+								return hits;
+						}
+					}
+				}
+				return segment_dynamic_obbs(scene, from, direction, first_only, transmission, hits);
+			}
+		}
+#endif
+		stack[depth++] = 0;
+		while (depth)
+		{
+			const struct acoustic_node *node = &scene->nodes[stack[--depth]];
+
+			if (!segment_box(node, from, direction))
+				continue;
+			if (!node->count)
+			{
+				stack[depth++] = node->children[0];
+				stack[depth++] = node->children[1];
+				continue;
+			}
+			for (n = node->first; n < node->first + node->count; n++)
+			{
+				const struct acoustic_triangle *triangle = &scene->triangles[scene->order[n]];
+
+				if (segment_triangle(triangle, from, direction) < 0.0f)
+					continue;
+				/* (an opening blocks nothing in "inhouse") */
+				if (triangle->material == ACOUSTIC_OPEN && acoustic_inhouse)
+					continue;
+				hits++;
+				if (transmission)
+				{
+					int material = triangle->material == ACOUSTIC_OPEN ? ACOUSTIC_STONE : triangle->material;
+					float thickness = acoustic_inhouse && acoustic_thickness_on && scene->thickness ?
+						scene->thickness[scene->order[n]] : 0.0f;
+
+					for (band = 0; band < ACOUSTIC_BANDS; band++)
+					{
+						transmission[band] *= acoustic_materials[material].transmission[band];
+						if (thickness > 0.0f)
+							transmission[band] *= acoustic_thickness_factor(material, thickness,
+								scene->thickness_median[material], band);
+					}
+				}
+				if (first_only)
+					return hits;
+			}
 		}
 	}
-	return hits;
+	return segment_dynamic_obbs(scene, from, direction, first_only, transmission, hits);
 }
 
 /* ---------- walls' thickness (inhouse, survey #13) */
@@ -644,93 +1316,11 @@ void acoustic_thickness_medians(const struct acoustic_scene *scene, float median
 	free(values);
 }
 
-int acoustic_nearest_simd = 1;
-
-#if defined(__SSE2__)
-/* (segment_box for a ray set up once: lanes x, y, z, the fourth neutral;
-an axis the ray hardly moves along (zero) tested by the point alone; the
-same answer as segment_box's, its divisions the same IEEE ones) */
-struct nearest_ray
-{
-	__m128 from, direction, zero, moving;
-};
-
-static int nearest_box(const struct acoustic_node *node, const struct nearest_ray *ray)
-{
-	__m128 minimum = _mm_setr_ps(node->minimum[0], node->minimum[1], node->minimum[2], 0.0f);
-	__m128 maximum = _mm_setr_ps(node->maximum[0], node->maximum[1], node->maximum[2], 0.0f);
-	__m128 t0 = _mm_div_ps(_mm_sub_ps(minimum, ray->from), ray->direction);
-	__m128 t1 = _mm_div_ps(_mm_sub_ps(maximum, ray->from), ray->direction);
-	__m128 low = _mm_min_ps(t0, t1), high = _mm_max_ps(t0, t1), outside;
-	float near_far[8];
-
-	/* (an axis not moved along, and the fourth lane: 0 to 1, no limit) */
-	low = _mm_max_ps(_mm_and_ps(low, ray->moving), _mm_setzero_ps());
-	high = _mm_min_ps(_mm_or_ps(_mm_and_ps(high, ray->moving), _mm_andnot_ps(ray->moving, _mm_set1_ps(1.0f))),
-		_mm_set1_ps(1.0f));
-	outside = _mm_and_ps(_mm_or_ps(_mm_cmplt_ps(ray->from, minimum), _mm_cmpgt_ps(ray->from, maximum)), ray->zero);
-	if (_mm_movemask_ps(outside))
-		return 0;
-	_mm_storeu_ps(near_far, low);
-	_mm_storeu_ps(near_far + 4, high);
-	return fmaxf(fmaxf(near_far[0], near_far[1]), near_far[2]) <= fminf(fminf(near_far[4], near_far[5]), near_far[6]);
-}
-
-/* (segment_triangle for a leaf's triangles at once, each lane in its
-order of operations (-ffp-contract=off) and its tests as its own, NaN
-passing where it passes: t, or -1, for each of count) */
-static void nearest_leaf(const struct acoustic_scene *scene, int first, int count, const float *from,
-	const float *direction, float *t)
-{
-	const float *packed = scene->packed + first;
-	int stride = scene->packed_stride;
-#define NEAREST_FIELD(k) _mm_loadu_ps(packed + (k) * stride)
-	__m128 d0 = _mm_set1_ps(direction[0]), d1 = _mm_set1_ps(direction[1]), d2 = _mm_set1_ps(direction[2]);
-	__m128 a0 = NEAREST_FIELD(0), a1 = NEAREST_FIELD(1), a2 = NEAREST_FIELD(2);
-	__m128 e10 = NEAREST_FIELD(3), e11 = NEAREST_FIELD(4), e12 = NEAREST_FIELD(5);
-	__m128 e20 = NEAREST_FIELD(6), e21 = NEAREST_FIELD(7), e22 = NEAREST_FIELD(8);
-	__m128 n0 = NEAREST_FIELD(9), n1 = NEAREST_FIELD(10), n2 = NEAREST_FIELD(11);
-#undef NEAREST_FIELD
-	__m128 facing = _mm_add_ps(_mm_add_ps(_mm_mul_ps(d0, n0), _mm_mul_ps(d1, n1)), _mm_mul_ps(d2, n2));
-	__m128 p0 = _mm_sub_ps(_mm_mul_ps(d1, e22), _mm_mul_ps(d2, e21));
-	__m128 p1 = _mm_sub_ps(_mm_mul_ps(d2, e20), _mm_mul_ps(d0, e22));
-	__m128 p2 = _mm_sub_ps(_mm_mul_ps(d0, e21), _mm_mul_ps(d1, e20));
-	__m128 determinant = _mm_add_ps(_mm_add_ps(_mm_mul_ps(e10, p0), _mm_mul_ps(e11, p1)), _mm_mul_ps(e12, p2));
-	__m128 s0 = _mm_sub_ps(_mm_set1_ps(from[0]), a0);
-	__m128 s1 = _mm_sub_ps(_mm_set1_ps(from[1]), a1);
-	__m128 s2 = _mm_sub_ps(_mm_set1_ps(from[2]), a2);
-	__m128 u = _mm_div_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(s0, p0), _mm_mul_ps(s1, p1)), _mm_mul_ps(s2, p2)),
-		determinant);
-	__m128 q0 = _mm_sub_ps(_mm_mul_ps(s1, e12), _mm_mul_ps(s2, e11));
-	__m128 q1 = _mm_sub_ps(_mm_mul_ps(s2, e10), _mm_mul_ps(s0, e12));
-	__m128 q2 = _mm_sub_ps(_mm_mul_ps(s0, e11), _mm_mul_ps(s1, e10));
-	__m128 v = _mm_div_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(d0, q0), _mm_mul_ps(d1, q1)), _mm_mul_ps(d2, q2)),
-		determinant);
-	__m128 hit = _mm_div_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(e20, q0), _mm_mul_ps(e21, q1)), _mm_mul_ps(e22, q2)),
-		determinant);
-	__m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), determinant);
-	__m128 missed = _mm_or_ps(_mm_cmpge_ps(facing, _mm_setzero_ps()), _mm_cmplt_ps(magnitude, _mm_set1_ps(1e-12f)));
-	__m128 kept;
-	float lanes[4];
-	int k;
-
-	missed = _mm_or_ps(missed, _mm_or_ps(_mm_cmplt_ps(u, _mm_setzero_ps()), _mm_cmpgt_ps(u, _mm_set1_ps(1.0f))));
-	missed = _mm_or_ps(missed, _mm_or_ps(_mm_cmplt_ps(v, _mm_setzero_ps()),
-		_mm_cmpgt_ps(_mm_add_ps(u, v), _mm_set1_ps(1.0f))));
-	kept = _mm_and_ps(_mm_cmpgt_ps(hit, _mm_set1_ps(SEGMENT_EPSILON)), _mm_cmplt_ps(hit, _mm_set1_ps(1.0f - SEGMENT_EPSILON)));
-	kept = _mm_andnot_ps(missed, kept);
-	hit = _mm_or_ps(_mm_and_ps(kept, hit), _mm_andnot_ps(kept, _mm_set1_ps(-1.0f)));
-	_mm_storeu_ps(lanes, hit);
-	for (k = 0; k < count; k++)
-		t[k] = lanes[k];
-}
-#endif
-
 /* (inhouse, survey #22: the triangles in the tree's order, packed for
-nearest_leaf; none, acoustic_nearest goes one by one) */
+nearest_leaf; none, acoustic_nearest and acoustic_segment go one by one) */
 static void scene_pack(struct acoustic_scene *scene)
 {
-	int n, stride = scene->triangle_count + 4, axis;
+	int n, stride = scene->triangle_count + ACOUSTIC_PACK_PAD, axis;
 
 	free(scene->packed);
 	scene->packed = calloc((size_t)stride * ACOUSTIC_PACKED_FIELDS, sizeof(float));
@@ -757,61 +1347,54 @@ int acoustic_nearest(const struct acoustic_scene *scene, const float from[3], co
 	if (!scene->node_count)
 		return -1;
 	subtract(to, from, direction);
-#if defined(__SSE2__)
-	if (acoustic_nearest_simd && scene->packed && scene->packed_stride == scene->triangle_count + 4)
+#if defined(__SSE2__) || defined(ACOUSTIC_HAVE_NEON)
+	if (acoustic_nearest_simd && scene->packed && scene->packed_stride == scene->triangle_count + ACOUSTIC_PACK_PAD)
 	{
-		struct nearest_ray ray;
-		int axis;
-		float t[4];
-
-		ray.from = _mm_setr_ps(from[0], from[1], from[2], 0.0f);
-		ray.direction = _mm_setr_ps(direction[0], direction[1], direction[2], 1.0f);
-		ray.zero = _mm_setzero_ps();
-		ray.moving = _mm_setzero_ps();
+#if defined(ACOUSTIC_HAVE_AVX2_DISPATCH)
+		if (acoustic_cpu_avx2())
+			return acoustic_nearest_avx2(scene, from, direction, fraction);
+#endif
 		{
-			unsigned int zero[4] = { 0, 0, 0, 0 }, moving[4] = { 0, 0, 0, 0 };
+			struct nearest_ray ray;
+			float t[4], limit = 1.0f;
 
-			for (axis = 0; axis < 3; axis++)
+			nearest_ray_init(&ray, from, direction);
+			stack[depth++] = 0;
+			while (depth)
 			{
-				if (fabsf(direction[axis]) < 1e-12f)
-					zero[axis] = 0xFFFFFFFFu;
-				else
-					moving[axis] = 0xFFFFFFFFu;
-			}
-			ray.zero = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)zero));
-			ray.moving = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)moving));
-		}
-		stack[depth++] = 0;
-		while (depth)
-		{
-			const struct acoustic_node *node = &scene->nodes[stack[--depth]];
+				const struct acoustic_node *node = &scene->nodes[stack[--depth]];
 
-			if (!nearest_box(node, &ray))
-				continue;
-			if (!node->count)
-			{
-				stack[depth++] = node->children[0];
-				stack[depth++] = node->children[1];
-				continue;
-			}
-			for (n = node->first; n < node->first + node->count; n += 4)
-			{
-				int k, lanes = node->first + node->count - n < 4 ? node->first + node->count - n : 4;
-
-				nearest_leaf(scene, n, lanes, from, direction, t);
-				for (k = 0; k < lanes; k++)
+				if (!nearest_box(node, &ray, limit))
+					continue;
+				if (!node->count)
 				{
-					if (t[k] >= 0.0f && t[k] < best)
+					stack[depth++] = node->children[0];
+					stack[depth++] = node->children[1];
+					continue;
+				}
+				for (n = node->first; n < node->first + node->count; n += 4)
+				{
+					int lanes = node->first + node->count - n < 4 ? node->first + node->count - n : 4;
+					int mask = nearest_leaf(scene, n, lanes, from, direction, t);
+					int k;
+
+					if (!mask)
+						continue;
+					for (k = 0; k < lanes; k++)
 					{
-						best = t[k];
-						nearest = scene->order[n + k];
+						if ((mask & (1 << k)) && t[k] < best)
+						{
+							best = t[k];
+							nearest = scene->order[n + k];
+							limit = best + 1e-4f < 1.0f ? best + 1e-4f : 1.0f;
+						}
 					}
 				}
 			}
+			if (fraction)
+				*fraction = nearest >= 0 ? best : 1.0f;
+			return nearest;
 		}
-		if (fraction)
-			*fraction = nearest >= 0 ? best : 1.0f;
-		return nearest;
 	}
 #endif
 	stack[depth++] = 0;
@@ -841,6 +1424,61 @@ int acoustic_nearest(const struct acoustic_scene *scene, const float from[3], co
 	if (fraction)
 		*fraction = nearest >= 0 ? best : 1.0f;
 	return nearest;
+}
+
+int acoustic_nearest_surface(const struct acoustic_scene *scene, const float from[3], const float to[3],
+	float *fraction, float normal_out[3], float point_out[3], int *material_out)
+{
+	float best = 2.0f, tri_fraction = 1.0f, direction[3], best_normal[3];
+	int tri, hit = 0, best_material = ACOUSTIC_STONE, n, axis;
+
+	if (!scene)
+		return 0;
+	subtract(to, from, direction);
+	tri = acoustic_nearest(scene, from, to, &tri_fraction);
+	if (tri >= 0)
+	{
+		hit = 1;
+		best = tri_fraction;
+		memcpy(best_normal, scene->triangles[tri].normal, sizeof(best_normal));
+		best_material = scene->triangles[tri].material;
+	}
+	if (scene->dynamic_obbs && scene->dynamic_obb_count > 0)
+	{
+		for (n = 0; n < scene->dynamic_obb_count; n++)
+		{
+			const struct acoustic_obb *obb = &scene->dynamic_obbs[n];
+			float obb_normal[3];
+			float t = segment_obb(obb, from, direction, 0, obb_normal);
+
+			if (t >= 0.0f && t < best)
+			{
+				hit = 1;
+				best = t;
+				memcpy(best_normal, obb_normal, sizeof(best_normal));
+				best_material = obb->material >= 0 && obb->material < ACOUSTIC_MATERIALS ?
+					obb->material : ACOUSTIC_METAL_THICK;
+			}
+		}
+	}
+	if (!hit)
+	{
+		if (fraction)
+			*fraction = 1.0f;
+		return 0;
+	}
+	if (fraction)
+		*fraction = best;
+	if (normal_out)
+		memcpy(normal_out, best_normal, sizeof(best_normal));
+	if (point_out)
+	{
+		for (axis = 0; axis < 3; axis++)
+			point_out[axis] = from[axis] + direction[axis] * best;
+	}
+	if (material_out)
+		*material_out = best_material;
+	return 1;
 }
 
 /* ---------- the ground (inhouse, survey #12) */
@@ -1184,27 +1822,26 @@ static int reflection_planes(const struct acoustic_scene *scene, const float lis
 	for (n = 0; n < REFLECTION_PROBES; n++)
 	{
 		float z = 1.0f - (2.0f * n + 1.0f) / REFLECTION_PROBES, r = sqrtf(fmaxf(0.0f, 1.0f - z * z));
-		float angle = 2.39996323f * n, to[3], fraction;
-		const struct acoustic_triangle *triangle;
-		int index, same = 0;
+		float angle = 2.39996323f * n, to[3], fraction, normal[3], point[3];
+		int material, same = 0;
 
 		to[0] = listener[0] + range * r * cosf(angle);
 		to[1] = listener[1] + range * r * sinf(angle);
 		to[2] = listener[2] + range * z;
-		index = acoustic_nearest(scene, listener, to, &fraction);
-		if (index < 0 || material_open(scene->triangles[index].material))
+		if (!acoustic_nearest_surface(scene, listener, to, &fraction, normal, point, &material) ||
+			material_open(material))
 			continue;
-		triangle = &scene->triangles[index];
 		for (m = 0; m < count && !same; m++)
 		{
-			same = dot(planes[m].normal, triangle->normal) > 0.999f &&
-				fabsf(dot(planes[m].normal, triangle->a) - planes[m].offset) < 0.05f;
+			same = dot(planes[m].normal, normal) > 0.999f &&
+				fabsf(dot(planes[m].normal, point) - planes[m].offset) < 0.05f;
 		}
 		if (same)
 			continue;
-		memcpy(planes[count].normal, triangle->normal, sizeof(planes[count].normal));
-		planes[count].offset = dot(triangle->normal, triangle->a);
-		planes[count].triangle = index;
+		memcpy(planes[count].normal, normal, sizeof(planes[count].normal));
+		planes[count].offset = dot(normal, point);
+		planes[count].triangle = -1;
+		planes[count].material = material;
 		count++;
 	}
 	return count;
@@ -1220,7 +1857,7 @@ void acoustic_listener_walls(const struct acoustic_scene *scene, const float lis
 	left out), each probe its ring's share of the band's solid angle */
 	if (acoustic_inhouse && acoustic_echo_range > acoustic_reflection_range)
 	{
-		int ring, k, axis;
+		int ring, k;
 
 		for (ring = 0; ring < ACOUSTIC_FAR_RINGS; ring++)
 		{
@@ -1231,23 +1868,21 @@ void acoustic_listener_walls(const struct acoustic_scene *scene, const float lis
 			{
 				/* (each ring turned half a step from the last) */
 				float angle = 6.28318531f * (k + 0.5f * ring) / ACOUSTIC_FAR_AZIMUTHS, to[3], fraction;
+				float normal[3], point[3];
 				struct acoustic_far_wall *wall;
-				int index;
-
+				int material;
 				int vertical = acoustic_up_axis == 1 ? 1 : 2, across = vertical == 1 ? 2 : 1;
 
 				to[0] = listener[0] + acoustic_echo_range * cosf(up) * cosf(angle);
 				to[across] = listener[across] + acoustic_echo_range * cosf(up) * sinf(angle);
 				to[vertical] = listener[vertical] + acoustic_echo_range * sinf(up);
-				index = acoustic_nearest(scene, listener, to, &fraction);
-				if (index < 0 || fraction * acoustic_echo_range <= acoustic_reflection_range ||
-					material_open(scene->triangles[index].material))
+				if (!acoustic_nearest_surface(scene, listener, to, &fraction, normal, point, &material) ||
+					fraction * acoustic_echo_range <= acoustic_reflection_range || material_open(material))
 					continue;
 				wall = &walls->far[walls->far_count++];
-				for (axis = 0; axis < 3; axis++)
-					wall->point[axis] = listener[axis] + (to[axis] - listener[axis]) * fraction;
-				memcpy(wall->normal, scene->triangles[index].normal, sizeof(wall->normal));
-				wall->material = scene->triangles[index].material;
+				memcpy(wall->point, point, sizeof(wall->point));
+				memcpy(wall->normal, normal, sizeof(wall->normal));
+				wall->material = material;
 				wall->solid_angle = solid;
 			}
 		}
@@ -1266,7 +1901,7 @@ static int reflection_chain(const struct acoustic_scene *scene, const struct aco
 {
 	const float *listener = walls->listener;
 	float images[ACOUSTIC_IMAGE_ORDER + 1][3], from[3], way;
-	int k, axis, band, triangles[ACOUSTIC_IMAGE_ORDER];
+	int k, axis, band, materials[ACOUSTIC_IMAGE_ORDER];
 
 	memcpy(images[0], source, sizeof(images[0]));
 	for (k = 0; k < length; k++)
@@ -1286,20 +1921,21 @@ static int reflection_chain(const struct acoustic_scene *scene, const struct aco
 		const struct acoustic_wall *plane = &walls->walls[chain[k]];
 		float side_from = dot(plane->normal, from) - plane->offset;
 		float side_image = dot(plane->normal, images[k + 1]) - plane->offset, t, fraction, point[3];
-		int hit;
+		float hit_normal[3];
+		int hit_material;
 
 		if (side_from <= 0.01f || side_image >= -0.01f)
 			return 0;
 		t = side_from / (side_from - side_image);
 		for (axis = 0; axis < 3; axis++)
 			point[axis] = from[axis] + (images[k + 1][axis] - from[axis]) * t;
-		hit = acoustic_nearest(scene, from, images[k + 1], &fraction);
-		if (hit < 0 || material_open(scene->triangles[hit].material) ||
-			fabsf(dot(scene->triangles[hit].normal, plane->normal) - 1.0f) > 0.001f || fabsf(fraction - t) > 0.01f)
+		if (!acoustic_nearest_surface(scene, from, images[k + 1], &fraction, hit_normal, NULL, &hit_material) ||
+			material_open(hit_material) ||
+			fabsf(dot(hit_normal, plane->normal) - 1.0f) > 0.001f || fabsf(fraction - t) > 0.01f)
 		{
 			return 0;
 		}
-		triangles[k] = hit;
+		materials[k] = hit_material;
 		if (k == length - 1)
 		{
 			subtract(point, listener, found->arrival);
@@ -1315,7 +1951,7 @@ static int reflection_chain(const struct acoustic_scene *scene, const struct aco
 	{
 		found->gain[band] = direct / way;
 		for (k = 0; k < length; k++)
-			found->gain[band] *= material_amplitude(scene->triangles[triangles[k]].material, band);
+			found->gain[band] *= material_amplitude(materials[k], band);
 	}
 	return 1;
 }
@@ -1341,7 +1977,7 @@ static void second_order_reflections(const struct acoustic_scene *scene, const s
 	{
 		const struct acoustic_wall *first = &walls->walls[a];
 		float side_a = dot(first->normal, source) - first->offset, image_a[3];
-		float keep_a = material_amplitude(scene->triangles[first->triangle].material, 1);
+		float keep_a = material_amplitude(first->material, 1);
 		int axis;
 
 		if (side_a <= 0.01f || keep_a <= 0.0f)
@@ -1352,7 +1988,7 @@ static void second_order_reflections(const struct acoustic_scene *scene, const s
 		{
 			const struct acoustic_wall *second = &walls->walls[b];
 			float side_b = dot(second->normal, image_a) - second->offset, image_b[3], guess;
-			float keep_b = material_amplitude(scene->triangles[second->triangle].material, 1);
+			float keep_b = material_amplitude(second->material, 1);
 			int length = 2, slot;
 
 			if (b == a || side_b <= 0.01f || keep_b <= 0.0f ||
@@ -1442,9 +2078,9 @@ int acoustic_early_reflections_from(const struct acoustic_scene *scene, const st
 		const struct acoustic_wall *plane = &walls->walls[n];
 		float side_source = dot(plane->normal, source) - plane->offset;
 		float side_listener = dot(plane->normal, listener) - plane->offset;
-		float image[3], point[3], along[3], fraction, length, t;
+		float image[3], point[3], along[3], hit_normal[3], fraction, length, t;
 		struct acoustic_reflection found;
-		int hit, slot;
+		int hit_material, slot;
 
 		/* (both in front of the wall) */
 		if (side_source <= 0.01f || side_listener <= 0.01f)
@@ -1456,9 +2092,9 @@ int acoustic_early_reflections_from(const struct acoustic_scene *scene, const st
 		t = side_listener / (side_listener + side_source);
 		for (band = 0; band < 3; band++)
 			point[band] = listener[band] + (image[band] - listener[band]) * t;
-		hit = acoustic_nearest(scene, listener, image, &fraction);
-		if (hit < 0 || material_open(scene->triangles[hit].material) ||
-			fabsf(dot(scene->triangles[hit].normal, plane->normal) - 1.0f) > 0.001f ||
+		if (!acoustic_nearest_surface(scene, listener, image, &fraction, hit_normal, NULL, &hit_material) ||
+			material_open(hit_material) ||
+			fabsf(dot(hit_normal, plane->normal) - 1.0f) > 0.001f ||
 			fabsf(fraction - t) > 0.01f)
 		{
 			continue;
@@ -1473,7 +2109,7 @@ int acoustic_early_reflections_from(const struct acoustic_scene *scene, const st
 		normalize(found.arrival);
 		found.delay = (length - direct) / acoustic_speed_of_sound;
 		for (band = 0; band < ACOUSTIC_BANDS; band++)
-			found.gain[band] = direct / length * material_amplitude(scene->triangles[hit].material, band);
+			found.gain[band] = direct / length * material_amplitude(hit_material, band);
 		/* (the strongest kept) */
 		if (count < maximum)
 			slot = count++;
@@ -4565,7 +5201,7 @@ void acoustic_propagate_clusters_lod(const struct acoustic_scene *scene, const f
 				if (acoustic_inhouse && acoustic_segment(scene, source, point, 1, NULL))
 					memcpy(point, source, sizeof(point));
 				blocked = acoustic_segment(scene, point, listener, 0, through);
-				if (acoustic_inhouse && !same && source_cluster >= 0 && listener_cluster >= 0)
+				if (acoustic_inhouse && !blocked && !same && source_cluster >= 0 && listener_cluster >= 0)
 					blocked += shut_doors_crossed(scene, point, listener, through);
 				traced++;
 				if (!blocked)
@@ -4617,7 +5253,7 @@ void acoustic_propagate_clusters_lod(const struct acoustic_scene *scene, const f
 				if (acoustic_segment(scene, source, point, 1, NULL))
 					memcpy(point, source, sizeof(point));
 				blocked = acoustic_segment(scene, point, listener, 0, through);
-				if (!same && source_cluster >= 0 && listener_cluster >= 0)
+				if (!blocked && !same && source_cluster >= 0 && listener_cluster >= 0)
 					blocked += shut_doors_crossed(scene, point, listener, through);
 				traced++;
 				if (!blocked)

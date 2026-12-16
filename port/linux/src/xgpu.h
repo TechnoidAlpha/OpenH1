@@ -760,9 +760,17 @@ rows from the first; FALSE when out of memory. palette: a P8 texture's 256
 D3DCOLORs (NULL: grey) */
 BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *description, unsigned long level,
 	const unsigned char *source, const D3DCOLOR *palette, DWORD *destination);
+/* a range of rows [y0, y1) of a level (for every slice of a volume), safe to
+call concurrently for disjoint row ranges */
+BOOL xgpu_texture_decode_level_rows(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, const D3DCOLOR *palette, DWORD *destination, unsigned long y0, unsigned long y1);
 /* a level of a DXT texture, as xgpu_texture_decode_level */
 void xgpu_texture_decode_dxt(const struct xgpu_texture_description *description, unsigned long level,
 	const unsigned char *source, DWORD *destination);
+/* a range of 4x4 block rows [block_y0, block_y1) of a DXT level (for every
+slice of a volume), safe to call concurrently for disjoint block-row ranges */
+void xgpu_texture_decode_dxt_rows(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, DWORD *destination, unsigned long block_y0, unsigned long block_y1);
 /* an MCC texture drawn as an image of its texels (xgpu_stream.h's
 XGPU_STREAM_IMAGE_TEXELS): its description, from its format (D3DFMT_*),
 sides, pitch (a linear one's) and stored levels, and how many of those

@@ -1,0 +1,443 @@
+// Wavefront PT Stage 2B: Pure bounce geometry trace + hit classification (BSP vs Model).
+// Zero material_environment, zero material_model, zero RIS, zero lights.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "lt2_sky_tag.glsl"
+#include "sky.glsl"
+#include "hit_skinned.glsl"
+#include "lt2_pt_sharc.glsl"
+#define WF_NEED_RAY_OPS
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Compute-SER: per-workgroup LDS material-ID hit bucketing before flushing to WF_BUF_HITS_BSP /
+// WF_BUF_HITS_MODEL so shade_bsp (8 buckets) and shade_model (4 buckets) get coherent material
+// warps and slash nonuniformEXT texture descriptor waterfalls.
+shared uint s_bsp_count[WF_BSP_MAT_BUCKETS];
+shared uint s_bsp_base[WF_BSP_MAT_BUCKETS];
+shared uint s_model_count[WF_MODEL_MAT_BUCKETS];
+shared uint s_model_base[WF_MODEL_MAT_BUCKETS];
+
+// Minimal helpers needed by lt2_glow_draw.glsl (avoids pulling material.glsl).
+vec4 eval_color(uint word)
+{
+    return unpackUnorm4x8(word).zyxw;
+}
+
+vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    slot = min(slot, HIT_TEXTURES - 1u);
+    if (!point)
+        return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx, dy);
+    vec2 size = vec2(textureSize(hit_textures[nonuniformEXT(slot)], 0));
+    float rho = max(length(dx * size), length(dy * size));
+    int levels = textureQueryLevels(hit_textures[nonuniformEXT(slot)]);
+    int level = clamp(int(floor(log2(max(rho, 1.0e-8)) + 0.5)), 0, levels - 1);
+    ivec2 at = ivec2(floor(fract(st) * vec2(textureSize(hit_textures[nonuniformEXT(slot)], level))));
+    return texelFetch(hit_textures[nonuniformEXT(slot)], at, level);
+}
+
+#include "lt2_glow_draw.glsl"
+
+uint wf_glow_draw(uint instance, uint material)
+{
+    uint at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        instance * SCENE_INSTANCE_WORDS;
+    uint submitted = (table.words[at + SCENE_INSTANCE_FLAGS] >> SCENE_INSTANCE_GLOW_INDEX_SHIFT) &
+        SCENE_INSTANCE_GLOW_INDEX_MASK;
+    uint lo = 0u, hi = pass.scene_at.w;
+    while (lo < hi)
+    {
+        uint mid = (lo + hi) >> 1;
+        if (table.words[pass.scene_at.z + mid * 96u] < submitted)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    for (uint i = lo; i < pass.scene_at.w; i++)
+    {
+        uint draw = pass.scene_at.z + i * 96u;
+        if (table.words[draw] != submitted)
+            break;
+        if (table.words[draw + 1u] == material)
+            return draw;
+    }
+    return 0u;
+}
+
+vec3 wf_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_glass)
+{
+    vec3 sum = vec3(0.0);
+    if (pass.scene_at.w == 0u)
+        return sum;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_PATH_MASK_GLOW, origin, 0.0, d, t_max))
+    {
+        float ct = rayQueryGetIntersectionTEXT(q, false);
+        int geom = rayQueryGetIntersectionGeometryIndexEXT(q, false);
+        uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+        uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, false);
+        mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+
+        uint mesh = sbt & (HIT_MESHES - 1u);
+        uint record = mesh << 2, attributes = table.words[record + 1u];
+        if (attributes == 0u)
+            continue;
+        uint primitive = prim + (geom == 1 ? table.words[record + 3u] : 0u);
+        uint corners = table.words[record] + primitive * 3u;
+        uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
+        uint material = (material_word >> ((primitive & 1u) << 4)) & 0xFFFFu;
+        uint draw = wf_glow_draw(instance, material);
+        if (draw == 0u)
+            continue;
+
+        uint triangles = (attributes - table.words[record]) / 3u;
+        uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+        uint skinned = hit_skinned_at(instance);
+        vec2 uv[3];
+        vec3 p[3];
+        for (int corner = 0; corner < 3; corner++)
+        {
+            uint index = table.words[corners + uint(corner)];
+            uint first = attributes + index * 6u;
+            uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
+            p[corner] = to_world * vec4(hit_skinned_position(skinned, positions, index), 1.0);
+        }
+        vec3 e1 = p[1] - p[0], e2 = p[2] - p[0];
+        if (dot(cross(e1, e2), d) >= 0.0)
+            continue;
+        vec3 w = vec3(1.0 - bary.x - bary.y, bary);
+        vec2 st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
+        vec2 dx, dy;
+        wf_cone_footprint(d, cone.x + cone.y * ct, e1, e2, uv, dx, dy);
+        vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material) * 1.35;
+        if (any(greaterThan(emission, vec3(0.0))))
+        {
+            if (nearest_glass <= ct)
+                emission *= wf_transmission(origin, d, ct, cone);
+            sum += emission;
+        }
+    }
+    return sum;
+}
+
+void main()
+{
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < WF_BSP_MAT_BUCKETS)
+        s_bsp_count[lane] = 0u;
+    if (lane < WF_MODEL_MAT_BUCKETS)
+        s_model_count[lane] = 0u;
+    barrier();
+
+    uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
+    uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + lane;
+    bool active_ray = task < total_rays;
+    uint ray_idx = 0u;
+
+    bool push_bsp = false;
+    bool push_model = false;
+    uint bsp_bucket = 0u;
+    uint model_bucket = 0u;
+    float hit_t = LT2_BAKE_REACH;
+    uint h_primitive = 0u, h_bsp_prim = 0u, h_sbt = 0u, h_instance = 0u, h_custom = 0u, h_geom = 0u;
+    vec2 h_bary = vec2(0.0);
+    vec3 h_through = vec3(1.0);
+
+    if (active_ray)
+    {
+        ray_idx = ((own.seed.w & WF_FLAG_RAY_SORT) != 0u) ? lt2_buffers[WF_BUF_RAY_ORDER].words[task] : task;
+        float nearest_glass = uintBitsToFloat(0x7f800000u);
+        mat4x3 h_to_world = mat4x3(1.0);
+        vec3 origin, dir, weight;
+        vec2 cone;
+        uint packed_flags, seed_h;
+        wf_ray_read(ray_idx, origin, packed_flags, dir, seed_h, weight, cone);
+
+        bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
+        bool delta = specular_path && (packed_flags & WF_RAY_FLAG_DELTA) != 0u;
+        bool first_glossy = specular_path && (packed_flags & WF_RAY_FLAG_FIRST_GLOSSY) != 0u;
+        bool first_diffuse = !specular_path && (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
+        bool gi_capture = first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
+        bool spec_capture = first_glossy && !delta && (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u && cone.y >= 0.0064;
+        ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
+        wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
+
+        rayQueryEXT q;
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, wf_ray_mask, origin, 0.0, dir, LT2_BAKE_REACH))
+        {
+            uint glass;
+            if (wf_blocks(q, dir, glass))
+                rayQueryConfirmIntersectionEXT(q);
+            else if (glass != 0u)
+                nearest_glass = min(nearest_glass, rayQueryGetIntersectionTEXT(q, false));
+        }
+
+        bool hit = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+        if (hit)
+        {
+            hit_t = rayQueryGetIntersectionTEXT(q, true);
+            h_primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+            h_sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
+            h_instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+            h_custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+            h_geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, true));
+            h_bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
+            h_to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+        }
+
+        if (nearest_glass <= hit_t)
+            h_through = wf_transmission(origin, dir, hit_t, cone);
+
+        vec3 rgb = vec3(0.0);
+        // Trace exact 3D glowing combat meshes (Elite/Spartan energy shields, Jackal shields,
+        // stuck plasma grenades, overcharged plasma orbs) in both mirrors and crisp glossy metal
+        // reflections (roughness < ~0.30, cone.y = roughness^2 < 0.09).
+        if (delta || (first_glossy && cone.y < 0.09))
+            rgb += weight * wf_path_glow(origin, dir, hit_t, cone, nearest_glass);
+
+        float dist_clamped = first_glossy ? (hit ? clamp(hit_t, 0.0, 65000.0) : 65000.0) : 0.0;
+
+        if (!hit)
+        {
+            vec3 sky_col = lt2_sky_tag(dir);
+            // First-glossy reflection rays sample the 1024x1024 captured sky mip chain (LT2_IMAGE_SKY_MIP)
+            // with cone-driven LOD (falling back to LT2_IMAGE_SKY) so shiny metal/armor/vehicle hulls
+            // reflect the real 3D Halo ring, clouds, and planet without aliasing, falling back to
+            // lt2_sky_tag(dir) for undrawn lower-hemisphere rays.
+            if (first_glossy)
+                sky_col = wf_sample_captured_sky(dir, delta, cone.y, sky_col);
+            if (gi_capture)
+            {
+                wf_gi_store_init(ray_pixel, dir, -1.0, h_through * sky_col, -dir);
+                wf_result_write(ray_idx, vec3(0.0), false, 0.0);
+            }
+            else if (spec_capture)
+            {
+                wf_spec_store_init(ray_pixel, dir, -1.0, h_through * sky_col, -dir);
+                // Preserve direct wf_path_glow residual in rgb (zero otherwise) and dist_clamped for DLSS-RR.
+                wf_result_write(ray_idx, rgb, true, dist_clamped);
+            }
+            else
+            {
+                rgb += weight * h_through * sky_col;
+                wf_result_write(ray_idx, rgb, specular_path, dist_clamped);
+            }
+        }
+        else
+        {
+            uint mesh = h_sbt & (HIT_MESHES - 1u);
+            bool is_identity =
+                all(equal(h_to_world[0], vec3(1.0, 0.0, 0.0))) &&
+                all(equal(h_to_world[1], vec3(0.0, 1.0, 0.0))) &&
+                all(equal(h_to_world[2], vec3(0.0, 0.0, 1.0))) &&
+                all(equal(h_to_world[3], vec3(0.0, 0.0, 0.0)));
+            bool is_bsp = mesh == table.words[LT2_BAKE_HEADER + 1u] && is_identity && h_custom == 0u;
+
+            // Secondary-hit SHaRC query: diffuse and very-rough (cone footprint >= SHaRC cell size)
+            // hits on static BSP and static STILL scenery (trees, rocks, boulders, ferns) check the
+            // world-space cache (31/32 rays) with stochastic tangent-plane jitter. Glossy reflections
+            // (<0.50) and dynamic models (characters, vehicles, doors, weapons) always shade live.
+            uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+                min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+            bool is_still_scenery = !is_bsp &&
+                (table.words[inst_at + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u &&
+                table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
+            bool cached_hit = false;
+            bool bsp_backface = false;
+            bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.25));
+            bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u && ((ray_idx ^ own.seed.x) & 31u) != 0u;
+            bool need_spec_pre = spec_capture && (is_bsp || is_still_scenery) &&
+                cone.y >= 0.09 && cone.y < 0.25 && (own.seed.w & WF_FLAG_SHARC) != 0u;
+            uint record = mesh << 2;
+            uint attributes = table.words[record + 1u];
+            if ((is_bsp || try_sharc || need_spec_pre) && attributes != 0u)
+            {
+                uint prim = h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u);
+                if (is_bsp)
+                    h_bsp_prim = prim;
+                uint corners = table.words[record] + prim * 3u;
+                uint triangles = (attributes - table.words[record]) / 3u;
+                uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
+                uint i0 = table.words[corners + 0u];
+                vec3 p0, p1, p2;
+                uint w0 = positions + i0 * 3u;
+                uint w1 = positions + table.words[corners + 1u] * 3u;
+                uint w2 = positions + table.words[corners + 2u] * 3u;
+                p0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
+                p1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
+                p2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
+                if (!is_bsp)
+                {
+                    p0 = h_to_world * vec4(p0, 1.0);
+                    p1 = h_to_world * vec4(p1, 1.0);
+                    p2 = h_to_world * vec4(p2, 1.0);
+                }
+                vec3 hit_face = cross(p1 - p0, p2 - p0);
+                float f2 = dot(hit_face, hit_face);
+                if (is_bsp)
+                {
+                    vec3 n0 = lt2_unfold(unpackSnorm2x16(table.words[attributes + i0 * 6u + 2u]));
+                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : n0;
+                    if (dot(hit_face, n0) < 0.0)
+                        hit_face = -hit_face;
+                    if (dot(hit_face, dir) > 0.0)
+                        bsp_backface = true;
+                }
+                else
+                {
+                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : -dir;
+                    if (dot(hit_face, dir) > 0.0)
+                        hit_face = -hit_face;
+                }
+                if (!bsp_backface && try_sharc)
+                {
+                    vec3 hit_p = origin + dir * hit_t;
+                    float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
+                    bool footprint_ok = hit_t >= 0.06 && (!specular_path || (cone.x + cone.y * hit_t) >= cell_sz);
+                    if (footprint_ok)
+                    {
+                        uint jseed = seed_h ^ 0x53484A54u;
+                        float jscale = clamp(hit_t / max(cell_sz, 1.0e-4), 0.0, 1.0);
+                        vec2 jxi = mix(vec2(0.5), wf_random_pair(jseed), jscale);
+                        vec3 query_p = sharc_jitter_pos(hit_p, hit_face, pass.camera[0].xyz, jxi);
+                        vec3 cached_rad;
+                        bool sharc_hit = sharc_query(query_p, hit_face, pass.camera[0].xyz, cached_rad);
+                        if (!sharc_hit && !specular_path && hit_t >= 2.0 * cell_sz)
+                            sharc_hit = sharc_query_lod_min(query_p, hit_face, pass.camera[0].xyz, 1, 8u, cached_rad);
+                        if (sharc_hit)
+                        {
+                            if (gi_capture)
+                                wf_gi_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
+                            else if (spec_capture)
+                                wf_spec_store_init(ray_pixel, hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
+                            else
+                                rgb += weight * h_through * cached_rad;
+                            cached_hit = true;
+                        }
+                    }
+                }
+                if (!bsp_backface && !cached_hit && need_spec_pre)
+                {
+                    // Pre-record hit geometry (M = 0, elig = false) in case shade_bsp/shade_model
+                    // takes its early SHaRC fast-path and completes WF_IMG_SPEC_INIT_{POS,RAD} in wf_result_add.
+                    vec3 hit_p = origin + dir * hit_t;
+                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], ray_pixel,
+                        wf_res_pack_pos(vec4(hit_p, max(hit_t, 1.0e-4)), hit_face, 0u, 0.0, false));
+                    imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], ray_pixel, uvec4(0u));
+                }
+            }
+
+            wf_result_write(ray_idx, rgb, specular_path, dist_clamped);
+            if (!cached_hit && !bsp_backface && attributes != 0u)
+            {
+                uint mat_prim = is_bsp ? h_bsp_prim : (h_primitive + (h_geom == 1u ? table.words[record + 3u] : 0u));
+                uint mat_word = table.words[table.words[record + 2u] + (mat_prim >> 1u)];
+                uint mat_id = (mat_word >> ((mat_prim & 1u) << 4u)) & 0xFFFFu;
+                if (is_bsp)
+                {
+                    bsp_bucket = mat_id & (WF_BSP_MAT_BUCKETS - 1u);
+                    push_bsp = true;
+                }
+                else
+                {
+                    model_bucket = mat_id & (WF_MODEL_MAT_BUCKETS - 1u);
+                    push_model = true;
+                }
+            }
+        }
+    }
+
+    // Compute-SER: workgroup-local LDS histogram + prefix sum by material ID before flushing.
+    uint bsp_local_off = 0u;
+#ifdef GL_KHR_shader_subgroup_ballot
+    for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
+    {
+        uvec4 ballot = subgroupBallot(push_bsp && bsp_bucket == b);
+        uint sg_sum = subgroupBallotBitCount(ballot);
+        uint sg_off = subgroupBallotExclusiveBitCount(ballot);
+        uint sg_base = 0u;
+        if (subgroupElect() && sg_sum > 0u)
+            sg_base = atomicAdd(s_bsp_count[b], sg_sum);
+        sg_base = subgroupBroadcastFirst(sg_base);
+        if (push_bsp && bsp_bucket == b)
+            bsp_local_off = sg_base + sg_off;
+    }
+#else
+    if (push_bsp)
+        bsp_local_off = atomicAdd(s_bsp_count[bsp_bucket], 1u);
+#endif
+
+    uint model_local_off = 0u;
+#ifdef GL_KHR_shader_subgroup_ballot
+    for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
+    {
+        uvec4 ballot = subgroupBallot(push_model && model_bucket == b);
+        uint sg_sum = subgroupBallotBitCount(ballot);
+        uint sg_off = subgroupBallotExclusiveBitCount(ballot);
+        uint sg_base = 0u;
+        if (subgroupElect() && sg_sum > 0u)
+            sg_base = atomicAdd(s_model_count[b], sg_sum);
+        sg_base = subgroupBroadcastFirst(sg_base);
+        if (push_model && model_bucket == b)
+            model_local_off = sg_base + sg_off;
+    }
+#else
+    if (push_model)
+        model_local_off = atomicAdd(s_model_count[model_bucket], 1u);
+#endif
+    barrier();
+
+    if (lane == 0u)
+    {
+        uint bsp_total = 0u;
+        for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
+            bsp_total += s_bsp_count[b];
+        uint wg_bsp_base = bsp_total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[7], bsp_total) : 0u;
+        if (bsp_total > 0u)
+            wf_indirect_update(4u, min(wg_bsp_base + bsp_total, own.wf.z));
+        uint run = wg_bsp_base;
+        for (uint b = 0u; b < WF_BSP_MAT_BUCKETS; ++b)
+        {
+            s_bsp_base[b] = run;
+            run += s_bsp_count[b];
+        }
+    }
+    else if (lane == 1u)
+    {
+        uint model_total = 0u;
+        for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
+            model_total += s_model_count[b];
+        uint wg_model_base = model_total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[11], model_total) : 0u;
+        if (model_total > 0u)
+            wf_indirect_update(8u, min(wg_model_base + model_total, own.wf.w));
+        uint run = wg_model_base;
+        for (uint b = 0u; b < WF_MODEL_MAT_BUCKETS; ++b)
+        {
+            s_model_base[b] = run;
+            run += s_model_count[b];
+        }
+    }
+    barrier();
+
+    if (push_bsp)
+    {
+        uint dst = s_bsp_base[bsp_bucket] + bsp_local_off;
+        if (dst < own.wf.z)
+            wf_hit_bsp_write(dst, ray_idx, hit_t, h_bsp_prim, h_bary, h_through, h_instance);
+    }
+    else if (push_model)
+    {
+        uint dst = s_model_base[model_bucket] + model_local_off;
+        if (dst < own.wf.w)
+            wf_hit_model_write(dst, ray_idx, hit_t, h_primitive, h_instance, h_sbt, h_custom, h_geom, h_bary, h_through);
+    }
+}

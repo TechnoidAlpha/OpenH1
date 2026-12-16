@@ -1,0 +1,59 @@
+// LT2_WEATHER_WET_ALBEDO.COMP
+//
+// Pillar 1 (Rain ONLY): physically darkens and saturates exposed porous outdoor diffuse albedo
+// in LT2_IMAGE_FULL_DIFFUSE_ALBEDO (material.targets[0]) in-place before DI/lighting and compose,
+// using roughness from LT2_IMAGE_FULL_GUIDES to estimate surface porosity (porous soil/rock/wood
+// darkens strongly; smooth bare metal stays bright). Indoor and first-person pixels are untouched.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 rect; ivec4 corners;
+#include "lt2_common.glsl"
+#include "lt2_weather_surface.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rect.xy;
+    if (any(greaterThanEqual(pixel, own.rect.zw)))
+        return;
+
+    if (pass.weather_params.x < 0.5 || pass.weather_params.x > 1.5)
+        return;
+
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+    if ((words.y & LT2_INPUT_PRESENT) == 0u || lt2_first_person(words.w))
+        return;
+
+    vec4 alb = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+    if (alb.a < 0.5)
+        return;
+
+    vec2 low = vec2(own.corners.xy);
+    vec2 size = max(vec2(own.corners.zw - own.corners.xy), vec2(1.0));
+    vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+    vec3 ray = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+    vec3 p = pass.camera[0].xyz + ray * uintBitsToFloat(words.z);
+    vec3 n_geom = lt2_unfold(unpackSnorm2x16(words.x));
+    if (dot(n_geom, -ray) < 0.0)
+        n_geom = -n_geom;
+
+    float sky_vis = lt2_weather_sky_exposure(p);
+    float inten = clamp(pass.weather_params.z, 0.0, 1.0);
+    float up_wet = smoothstep(-0.08, 0.55, n_geom.z);
+    float wet = sky_vis * inten * mix(0.32, 1.0, up_wet);
+    if (wet <= 0.01)
+        return;
+
+    // Roughness is packed in guides.z bits 16..23 (255 = none, 0..254 = roughness * 254).
+    uvec4 guide = lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel);
+    uint rough_byte = (guide.z >> 16) & 255u;
+    float roughness = rough_byte < 255u ? (float(rough_byte) / 254.0) : 0.72;
+    float porosity = mix(0.12, 0.95, smoothstep(0.16, 0.70, roughness));
+
+    vec3 base = max(alb.rgb, vec3(0.0));
+    vec3 darkened = pow(base, vec3(1.28)) * 0.62;
+    vec3 out_rgb = mix(base, darkened, clamp(wet * porosity, 0.0, 0.92));
+
+    imageStore(lt2_float_out[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, vec4(out_rgb, alb.a));
+}

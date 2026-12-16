@@ -54,7 +54,7 @@ static struct
 	int said_mode;
 	const char *said_reason;
 	/* the view this frame: windows upscaled, and the one's copies */
-	int views;
+	int views, hudless_valid;
 	struct xgpu_vulkan_image *depth, *motion, *hudless, *hudless_of, *output;
 	/* (display.hdr) the frame and the frame before its HUD encoded */
 	struct xgpu_vulkan_image *encoded, *encoded_hudless;
@@ -69,6 +69,9 @@ static struct
 	uint64_t generated_serial;
 	PFN_vkCmdCopyImage copy_image;
 	PFN_vkWaitSemaphores wait_semaphores;
+#ifdef VK_NV_low_latency2
+	PFN_vkSetLatencyMarkerNV set_latency_marker;
+#endif
 	VkDevice device;
 	VkSemaphore timeline;
 	/* the thread, its lock and the queue's */
@@ -82,7 +85,7 @@ static struct
 	VkSwapchainKHR swapchain;
 	uint32_t index;
 	VkSemaphore semaphore;
-	uint64_t serial, held_generated;
+	uint64_t serial, held_generated, reflex_id;
 	PFN_vkQueuePresentKHR queue_present;
 	VkQueue queue_handle;
 	VkResult result;
@@ -143,7 +146,7 @@ static void *framegen_presenting_thread(void *unused)
 		VkSwapchainKHR swapchain;
 		uint32_t index;
 		VkSemaphore semaphore;
-		uint64_t serial, generated, done, at, now;
+		uint64_t serial, generated, reflex_id, done, at, now;
 		VkResult result = VK_SUCCESS;
 
 		while (!framegen.held && !framegen.stopping)
@@ -155,6 +158,7 @@ static void *framegen_presenting_thread(void *unused)
 		semaphore = framegen.semaphore;
 		serial = framegen.serial;
 		generated = framegen.held_generated;
+		reflex_id = framegen.reflex_id;
 		pthread_mutex_unlock(&framegen.lock);
 		/* (the generated frame done: on screen then, with no vsync) */
 		at = 0;
@@ -181,7 +185,31 @@ static void *framegen_presenting_thread(void *unused)
 		info.pSwapchains = &swapchain;
 		info.pImageIndices = &index;
 		pthread_mutex_lock(&framegen.queue);
+#ifdef VK_NV_low_latency2
+		if (framegen.set_latency_marker && reflex_id && swapchain)
+		{
+			VkSetLatencyMarkerInfoNV marker;
+
+			memset(&marker, 0, sizeof(marker));
+			marker.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+			marker.presentID = reflex_id;
+			marker.marker = VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV;
+			framegen.set_latency_marker(framegen.device, swapchain, &marker);
+		}
+#endif
 		result = xgpu_vulkan_pacing_present(framegen.queue_present, framegen.queue_handle, &info, 0, serial);
+#ifdef VK_NV_low_latency2
+		if (framegen.set_latency_marker && reflex_id && swapchain)
+		{
+			VkSetLatencyMarkerInfoNV marker;
+
+			memset(&marker, 0, sizeof(marker));
+			marker.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+			marker.presentID = reflex_id;
+			marker.marker = VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV;
+			framegen.set_latency_marker(framegen.device, swapchain, &marker);
+		}
+#endif
 		pthread_mutex_unlock(&framegen.queue);
 		pthread_mutex_lock(&framegen.lock);
 		if (framegen.result == VK_SUCCESS || result < 0)
@@ -204,6 +232,11 @@ void xgpu_vulkan_framegen_start(const struct xgpu_vulkan_framegen_device *device
 	framegen.timeline = device->timeline;
 	framegen.copy_image = (PFN_vkCmdCopyImage)device->get_device_proc_addr(device->device, "vkCmdCopyImage");
 	framegen.wait_semaphores = (PFN_vkWaitSemaphores)device->get_device_proc_addr(device->device, "vkWaitSemaphores");
+#ifdef VK_NV_low_latency2
+	if (device->low_latency2)
+		framegen.set_latency_marker = (PFN_vkSetLatencyMarkerNV)device->get_device_proc_addr(device->device,
+			"vkSetLatencyMarkerNV");
+#endif
 	pthread_mutex_init(&framegen.lock, NULL);
 	pthread_mutex_init(&framegen.queue, NULL);
 	pthread_cond_init(&framegen.work, NULL);
@@ -232,6 +265,7 @@ static void framegen_images_free(void)
 		*images[index] = NULL;
 	}
 	framegen.hudless_of = NULL;
+	framegen.hudless_valid = 0;
 }
 
 void xgpu_vulkan_framegen_stop(void)
@@ -283,19 +317,21 @@ int xgpu_vulkan_framegen_active(void)
 /* (render thread) image made again where it is not of format, width by
 height: the copy of a target of that description */
 static struct xgpu_vulkan_image *framegen_image_like(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
-	uint32_t height)
+	uint32_t height, uint32_t extra_usage)
 {
 	struct xgpu_vulkan_image_description description;
+	uint32_t usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET | extra_usage;
 
 	if (image && xgpu_vulkan_image_description(image)->format == format &&
-		xgpu_vulkan_image_description(image)->width == width && xgpu_vulkan_image_description(image)->height == height)
+		xgpu_vulkan_image_description(image)->width == width && xgpu_vulkan_image_description(image)->height == height &&
+		(xgpu_vulkan_image_description(image)->usage & usage) == usage)
 		return image;
 	if (image)
 		xgpu_vulkan_image_destroy(image);
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	description.usage = usage;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = 1;
@@ -312,7 +348,7 @@ static struct xgpu_vulkan_image *framegen_copy(struct xgpu_vulkan_image *from, s
 	VkCommandBuffer commands;
 	VkImageCopy region;
 
-	to = framegen_image_like(to, source->format, source->width, source->height);
+	to = framegen_image_like(to, source->format, source->width, source->height, 0);
 	if (!to)
 		return NULL;
 	read[0] = from;
@@ -333,16 +369,32 @@ static struct xgpu_vulkan_image *framegen_copy(struct xgpu_vulkan_image *from, s
 
 void xgpu_vulkan_framegen_view(const struct xgpu_vulkan_framegen_view *view)
 {
+	int defer_hudless;
+
 	if (!framegen.started || !__atomic_load_n(&framegen.mode, __ATOMIC_ACQUIRE))
 		return;
 	/* (split screen: none generated this frame) */
 	if (++framegen.views > 1)
 		return;
+	/* HDR / RT / PT views always run tone-map + bloom + sun flare and then call
+	 * xgpu_vulkan_framegen_view_redrawn() right before the HUD; skip the redundant
+	 * 33 MB 4K pre-tone-map copy here so hudless is copied only once per frame. */
+	defer_hudless = view->destination &&
+		xgpu_vulkan_image_description(view->destination)->format == XGPU_VULKAN_FORMAT_RGBA16F;
 	xgpu_vulkan_pass_owner("FRAME GENERATION");
 	framegen.depth = framegen_copy(view->depth, framegen.depth, 1);
 	framegen.motion = framegen_copy(view->motion, framegen.motion, 0);
-	framegen.hudless = framegen_copy(view->destination, framegen.hudless, 0);
-	framegen.hudless_of = framegen.hudless ? view->destination : NULL;
+	if (defer_hudless)
+	{
+		framegen.hudless_of = view->destination;
+		framegen.hudless_valid = 0;
+	}
+	else
+	{
+		framegen.hudless = framegen_copy(view->destination, framegen.hudless, 0);
+		framegen.hudless_of = framegen.hudless ? view->destination : NULL;
+		framegen.hudless_valid = framegen.hudless != NULL;
+	}
 	xgpu_vulkan_pass_owner(NULL);
 	memcpy(framegen.rectangle, view->source, sizeof(framegen.rectangle));
 	framegen.near_plane = view->near_plane;
@@ -359,6 +411,7 @@ void xgpu_vulkan_framegen_view_redrawn(struct xgpu_vulkan_image *target)
 	xgpu_vulkan_pass_owner("FRAME GENERATION");
 	framegen.hudless = framegen_copy(target, framegen.hudless, 0);
 	framegen.hudless_of = framegen.hudless ? target : NULL;
+	framegen.hudless_valid = framegen.hudless != NULL;
 	xgpu_vulkan_pass_owner(NULL);
 }
 
@@ -588,7 +641,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 	/* (the frame before its HUD only where it is this frame's back buffer's:
 	else none, the HUD then found by the generator itself) */
 	if (!reason)
-		hudless = framegen.hudless_of == image ? framegen.hudless : NULL;
+		hudless = framegen.hudless_valid && framegen.hudless_of == image ? framegen.hudless : NULL;
 	/* (display.hdr: the frame and the frame before its HUD through the
 	frame's last pass, each copied out of the pass's own image) */
 	if (!reason && hdr)
@@ -616,7 +669,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 			(uint32_t)(framegen.rectangle[3] - framegen.rectangle[1])))
 			reason = "the view's camera is not one it can take";
 		else if (!(framegen.output = framegen_image_like(framegen.output, description->format, description->width,
-			description->height)))
+			description->height, XGPU_VULKAN_USAGE_COMPUTE)))
 			reason = "its frame's image cannot be made";
 	}
 	if (reason)
@@ -677,7 +730,7 @@ void xgpu_vulkan_framegen_generated(uint64_t serial)
 /* ---------- the presenting */
 
 void xgpu_vulkan_framegen_present_later(PFN_vkQueuePresentKHR queue_present, VkQueue queue,
-	const VkPresentInfoKHR *info, uint64_t serial)
+	const VkPresentInfoKHR *info, uint64_t serial, uint64_t reflex_id)
 {
 	if (!framegen.started)
 		return;
@@ -690,6 +743,7 @@ void xgpu_vulkan_framegen_present_later(PFN_vkQueuePresentKHR queue_present, VkQ
 	framegen.semaphore = info->waitSemaphoreCount ? info->pWaitSemaphores[0] : VK_NULL_HANDLE;
 	framegen.serial = serial;
 	framegen.held_generated = framegen.generated_serial ? framegen.generated_serial : serial;
+	framegen.reflex_id = reflex_id;
 	framegen.queue_present = queue_present;
 	framegen.queue_handle = queue;
 	pthread_cond_broadcast(&framegen.work);

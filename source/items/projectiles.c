@@ -131,6 +131,7 @@ symbols in this file:
 #include "game/players.h"
 #include "math/periodic_functions.h"
 #include "objects/damage.h"
+#include "objects/damage_effect_definitions.h" /* port: water impact ripple scaling */
 #include "objects/objects.h"
 #include "physics/breakable_surfaces.h"
 #include "physics/collision_usage.h"
@@ -1174,6 +1175,11 @@ static boolean projectile_step(
 		whether its speed is set under its final velocity at a strike */
 		real now_ticks;
 		boolean speed_set_at_strike = FALSE;
+#ifdef HALO_PORT_RAGDOLLS
+		real_point3d previous_position = projectile->object.position;
+		long hit_object_index = NONE;
+		boolean segment_traveled = FALSE;
+#endif
 
 		/* port: the time this pass covers, in ticks (time_remaining is the
 		update's) */
@@ -1445,6 +1451,11 @@ static boolean projectile_step(
 
 			if (TEST_FLAG(projectile->projectile.flags, _projectile_attached_bit))
 				moved = FALSE;
+#ifdef HALO_PORT_RAGDOLLS
+			segment_traveled = TRUE;
+			if (collision.type == _collision_result_object)
+				hit_object_index = collision.object_index;
+#endif
 		}
 		else
 		{
@@ -1577,7 +1588,39 @@ static boolean projectile_step(
 					FALSE,
 					(1.0f - time_remaining) * projectile_update_seconds);
 			}
+#ifdef HALO_PORT_RAGDOLLS
+			segment_traveled = TRUE;
+#endif
 		}
+
+#ifdef HALO_PORT_RAGDOLLS
+		/* port: render-only ray test against visible ragdoll limb capsules so
+		bullets hitting a settled/slumped corpse whose pose drifted from Halo's
+		frozen death hitboxes still wake and kick the exact limb struck without
+		altering projectile collision or network determinism (ragdolls.c) */
+		if (segment_traveled && definition->projectile.impact_damage.index != NONE)
+		{
+			real_vector3d ragdoll_delta;
+			struct damage_effect_definition const *impact =
+				damage_effect_definition_get(definition->projectile.impact_damage.index);
+			real impulse_ms = 3.6f;
+			long skip_object_index = hit_object_index != NONE ?
+				hit_object_index : projectile->object.owner_object_index;
+
+			vector_from_points3d(&previous_position, &new_position, &ragdoll_delta);
+			if (impact)
+			{
+				real accel_ms = MAX(0.f, impact->damage.instantaneous_acceleration) * 3.048f;
+				real dmg_ms = 3.2f + impact->damage.damage_upper_bound * 0.06f;
+
+				impulse_ms = MAX(accel_ms, dmg_ms);
+				if (impact->damage.category == 12 /* _damage_category_shotgun */)
+					impulse_ms *= 0.65f;
+			}
+			impulse_ms = PIN(impulse_ms, 3.2f, 10.5f);
+			ragdolls_note_ray_hit(&previous_position, &ragdoll_delta, impulse_ms, skip_object_index);
+		}
+#endif
 
 		match_assert_valid_real_vector3d(
 			"c:\\halo\\SOURCE\\items\\projectiles.c",
@@ -1843,6 +1886,123 @@ static boolean projectile_collision_test_line(
 	}
 }
 
+/* port: (world_rt_game.c) live RT water impact ripples for projectile splashes
+and explosive detonations in/near water; render-only */
+static void projectile_water_collision_ripple(
+	struct projectile_definition const *definition,
+	real_point3d const *point,
+	real impact_velocity,
+	short response)
+{
+	real danger_radius = definition->projectile.danger_radius;
+	real impact_dmg = 0.0f;
+	real impact_aoe = 0.0f;
+	real strength;
+	real radius;
+
+	if (definition->projectile.impact_damage.index != NONE)
+	{
+		struct damage_effect_definition const *damage_def =
+			damage_effect_definition_get(definition->projectile.impact_damage.index);
+
+		if (damage_def)
+		{
+			impact_dmg = MAX(damage_def->damage.damage_lower_bound,
+				damage_def->damage.damage_upper_bound);
+			impact_aoe = damage_def->cutoff_radius;
+		}
+	}
+
+	if (danger_radius > 0.25f || impact_aoe > 0.35f)
+	{
+		real blast = MAX(danger_radius, impact_aoe);
+
+		if (response == _projectile_material_response_detonate)
+		{
+			radius = PIN(1.15f + 0.38f * blast, 1.80f, 2.50f);
+			strength = PIN(0.95f + 0.16f * blast, 1.00f, 1.50f);
+		}
+		else
+		{
+			real vel_scale = PIN(impact_velocity / 0.15f, 0.45f, 1.0f);
+
+			radius = PIN(0.75f + 0.10f * blast, 0.75f, 1.10f);
+			strength = PIN(0.65f + 0.10f * blast, 0.65f, 0.95f) * vel_scale;
+		}
+	}
+	else if (impact_dmg > 0.0f && impact_dmg <= 25.0f &&
+		((definition->projectile.maximum_range > 0.0f &&
+			definition->projectile.maximum_range <= 20.0f) ||
+			(definition->projectile.air_damage_range_upper_bound > 0.0f &&
+				definition->projectile.air_damage_range_upper_bound <= 15.0f)))
+	{
+		/* shotgun pellets / short-range scatter: softer per-pellet ripple */
+		strength = 0.25f;
+		radius = 0.42f;
+	}
+	else
+	{
+		real dmg = impact_dmg > 0.0f ? impact_dmg : 12.0f;
+		real t = PIN((dmg - 6.0f) / 34.0f, 0.0f, 1.0f);
+
+		strength = 0.35f + 0.17f * t;
+		radius = 0.45f + 0.23f * t;
+		if (dmg > 60.0f)
+		{
+			strength = 0.58f;
+			radius = 0.70f;
+		}
+		if (definition->projectile.collision_radius > 0.04f)
+		{
+			radius += 0.05f;
+			if (radius > 0.75f)
+				radius = 0.75f;
+		}
+	}
+
+	halo_world_rt_water_impact(point->x, point->y, point->z, strength, radius);
+}
+
+static void projectile_water_detonation_ripple(
+	struct projectile_datum const *projectile,
+	struct projectile_definition const *definition,
+	real_point3d const *origin)
+{
+	real danger_radius = definition->projectile.danger_radius;
+	real reach;
+	real water_depth;
+	real water_z;
+	real abs_depth;
+	real atten;
+	real strength;
+	real radius;
+
+	if (danger_radius <= 0.25f)
+		return;
+
+	reach = PIN(danger_radius * 0.85f, 1.0f, 3.5f);
+	water_depth = scenario_location_water_depth(&projectile->object.location, origin);
+	if (water_depth > -reach && water_depth < reach)
+	{
+		water_z = origin->z + water_depth;
+		abs_depth = water_depth < 0.0f ? -water_depth : water_depth;
+		atten = 1.0f - abs_depth / reach;
+	}
+	else if (projectile->projectile.hit_material_type == _material_water)
+	{
+		water_z = origin->z;
+		atten = 1.0f;
+	}
+	else
+	{
+		return;
+	}
+
+	radius = PIN(1.15f + 0.38f * danger_radius, 1.80f, 2.50f);
+	strength = PIN(0.95f + 0.16f * danger_radius, 1.00f, 1.50f) * (0.35f + 0.65f * atten);
+	halo_world_rt_water_impact(origin->x, origin->y, water_z, strength, radius);
+}
+
 static void projectile_detonate(
 	long projectile_index,
 	boolean first_collision,
@@ -1939,6 +2099,9 @@ static void projectile_detonate(
 
 	object_get_origin(projectile_index, &marker_points[0]);
 	object_get_orientation(projectile_index, &marker_forwards[0], &up);
+	/* port: explosive projectile detonations in/over water emit a shockwave ring
+	(world_rt_game.c; render-only) */
+	projectile_water_detonation_ripple(projectile, definition, &marker_points[0]);
 	marker_points[1] = marker_points[0];
 	marker_forwards[1] = *global_down3d;
 	effect_new_unattached_from_markers(
@@ -2302,6 +2465,18 @@ static void projectile_collision(
 				marker_forwards,
 				effect_scale,
 				material_effect_scale);
+
+			/* port: projectile water surface impacts emit expanding RT ripples
+			(world_rt_game.c; render-only) */
+			if (collision->type != _collision_result_object &&
+				material_type == _material_water)
+			{
+				projectile_water_collision_ripple(
+					definition,
+					&collision->point,
+					impact_velocity,
+					response);
+			}
 		}
 
 		if (!TEST_FLAG(projectile->projectile.flags, _projectile_counting_down_bit) &&

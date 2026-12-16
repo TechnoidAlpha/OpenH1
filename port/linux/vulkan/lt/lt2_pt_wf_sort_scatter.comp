@@ -1,0 +1,53 @@
+// Wavefront PT Stage 2A-sort2: 128-bin counting-sort scatter into WF_BUF_RAY_ORDER.
+// Dispatched indirectly via WF_BUF_COUNTS[0..2] (64 threads/WG, shared with trace.comp).
+// Coalesces per-bin atomics in 1 KiB of LDS before bumping WF_BUF_COUNTS[144..271],
+// producing an exact bijection 0..total_rays-1 with zero subgroup extension requirements.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+shared uint s_bin_count[WF_RAY_SORT_BINS];
+shared uint s_bin_base[WF_RAY_SORT_BINS];
+
+void main()
+{
+    uint lid = gl_LocalInvocationIndex;
+    s_bin_count[lid] = 0u;
+    s_bin_count[lid + 64u] = 0u;
+    barrier();
+
+    uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
+    uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + lid;
+    bool active_ray = task < total_rays;
+
+    uint bin = 0u;
+    uint local_off = 0u;
+    if (active_ray)
+    {
+        uint s = own.wf.z;
+        uint packed_flags = lt2_buffers[WF_BUF_RAYS].words[3u * s + task];
+        uint dir_oct = lt2_buffers[WF_BUF_RAYS].words[4u * s + task];
+        bin = wf_ray_sort_bin(packed_flags, dir_oct);
+        local_off = atomicAdd(s_bin_count[bin], 1u);
+    }
+    barrier();
+
+    uint c0 = s_bin_count[lid];
+    if (c0 > 0u)
+        s_bin_base[lid] = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_SORT_OFF_BASE + lid], c0);
+    uint c1 = s_bin_count[lid + 64u];
+    if (c1 > 0u)
+        s_bin_base[lid + 64u] = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_SORT_OFF_BASE + lid + 64u], c1);
+    barrier();
+
+    if (active_ray)
+    {
+        uint dst = s_bin_base[bin] + local_off;
+        if (dst < total_rays)
+            lt2_buffers[WF_BUF_RAY_ORDER].words[dst] = task;
+    }
+}

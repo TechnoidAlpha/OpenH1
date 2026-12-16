@@ -105,7 +105,8 @@ NEGATIVE_CONTROLS = {
                           "moves_before[node_index] : 0.0f)))",
                           "\t\t\tif (0)"), "steady_part"),
     # an object that never moved blended between its two equal snapshots: its pose a last bit off each frame (#1699)
-    "still-blended": (("\tif (!memcmp(a, b, sizeof(*a)))", "\tif (0)"), "still"),
+    "still-blended": ((("\tif (!memcmp(a, b, sizeof(*a)))", "\tif (0)"),
+                       ("\t\t\tif (snap || record->node_unchanged)", "\t\t\tif (snap)")), "still"),
     # another's player drawn from the tick drawn's sub-steps, a tick behind, not its newest
     "lead-a-tick-behind": (("\treturn (short)(interpolation_substep_index + interpolation_substep_count - 1);",
                             "\treturn interpolation_substep_index;"), "lead"),
@@ -233,7 +234,11 @@ def generated(fault=None, newest=False):
         for name in NEWEST:
             text += function(code, name) + "\n"
     if fault:
-        text = mutated(text, *fault)
+        if isinstance(fault[0], tuple):
+            for old, new in fault:
+                text = mutated(text, old, new)
+        else:
+            text = mutated(text, *fault)
     return (("decls.inc", decls), ("under_test.inc", text))
 
 

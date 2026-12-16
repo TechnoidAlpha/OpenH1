@@ -75,6 +75,8 @@ extern unsigned char console_is_active(void);
 /* port/linux/game/network_chat.c: a chat line is typed, which takes the
 keyboard as the console does */
 extern unsigned char network_chat_typing(void);
+/* port/linux/game/photo_mode.c: Path Tracing Photo Mode active */
+extern int photo_mode_active(void);
 /* ... and its on-screen keyboard is up, which takes the first controller
 and the touch controls' stick and look */
 extern unsigned char network_chat_keyboard_open(void);
@@ -1017,6 +1019,14 @@ the view later */
 static void mouse_poll(const struct platform_input_state *input)
 {
 	pthread_mutex_lock(&mouse_lock);
+	if (photo_mode_active())
+	{
+		mouse_pending_x = 0.0f;
+		mouse_pending_y = 0.0f;
+		mouse_wheel_accumulated = 0.0f;
+		pthread_mutex_unlock(&mouse_lock);
+		return;
+	}
 	if (++mouse_polls_unconsumed > 4)
 	{
 		mouse_pending_x = 0.0f;
@@ -1296,7 +1306,7 @@ static void keys_held_over_switch(struct platform_input_state *input, BOOL score
 	static BOOL back_held;
 	static int context = -1;
 	int next_context = (input->menus != FALSE) | (text_typing ? 2 : 0) | (console_is_active() ? 4 : 0) |
-		(network_chat_typing() ? 8 : 0) | (scoreboard_holds ? 16 : 0);
+		(network_chat_typing() ? 8 : 0) | (scoreboard_holds ? 16 : 0) | (photo_mode_active() ? 32 : 0);
 	int scancode;
 
 	if (context != next_context)
@@ -1595,9 +1605,13 @@ the same. */
 static void keyboard_screenshot(unsigned long held)
 {
 	static BOOL was_down, report_was_down, clip_was_down;
-	BOOL down = (held & (1UL << HALO_KEYBOARD_SCREENSHOT)) != 0;
+	BOOL down;
 	BOOL report_down = (held & (1UL << HALO_KEYBOARD_REPORT)) != 0;
 	BOOL clip_down = (held & (1UL << HALO_KEYBOARD_CLIP)) != 0;
+
+	if (photo_mode_active())
+		held &= ~(1UL << HALO_KEYBOARD_SCREENSHOT);
+	down = (held & (1UL << HALO_KEYBOARD_SCREENSHOT)) != 0;
 
 	if (down && !was_down)
 		platform_screenshot_request();
@@ -1666,17 +1680,13 @@ int halo_named_binding_held(const char *setting)
 }
 
 /* whether keys named as a binding setting names them ("F5, Mouse 4") are
-held now, read at each call: the raw keyboard's, which the game's own key
-state (input_key_is_down) does not have outside a typed line or the console
-(XInputDebugGetKeystroke passes only those keystrokes) */
-int halo_named_keys_held(const char *text)
+held in an already-read platform_input_state */
+static int named_keys_held_state(const struct platform_input_state *input, const char *text)
 {
-	struct platform_input_state input;
 	int slot;
 
-	if (!text || !*text)
+	if (!input || !text || !*text)
 		return 0;
-	platform_input_read(&input, FALSE);
 	for (slot = 0; slot < MAXIMUM_BINDINGS && *text; slot++)
 	{
 		char name[64];
@@ -1690,11 +1700,25 @@ int halo_named_keys_held(const char *text)
 		snprintf(name, sizeof(name), "%.*s", (int)length, text);
 		while (*name && name[strlen(name) - 1] == ' ')
 			name[strlen(name) - 1] = 0;
-		if (input_held(&input, halo_input_from_name(name)))
+		if (input_held(input, halo_input_from_name(name)))
 			return 1;
 		text += length;
 	}
 	return 0;
+}
+
+/* whether keys named as a binding setting names them ("F5, Mouse 4") are
+held now, read at each call: the raw keyboard's, which the game's own key
+state (input_key_is_down) does not have outside a typed line or the console
+(XInputDebugGetKeystroke passes only those keystrokes) */
+int halo_named_keys_held(const char *text)
+{
+	struct platform_input_state input;
+
+	if (!text || !*text)
+		return 0;
+	platform_input_read(&input, FALSE);
+	return named_keys_held_state(&input, text);
 }
 
 /* ---------- a Discord friend's ask to join (p2p_discord.c) */
@@ -4225,6 +4249,144 @@ int halo_linux_debug_camera_input(int *middle, int *up, int *down, float *wheel)
 	return TRUE;
 }
 
+/* Path Tracing Photo Mode input snapshot (halo_photo_mode_input) and gamepad
+hold-over so exiting Photo Mode with B does not melee on the first frame back. */
+static struct halo_photo_mode_input photo_mode_in;
+static unsigned int photo_mode_pad_held_analog = 0;
+static WORD photo_mode_pad_held_buttons = 0;
+
+static float photo_mode_stick(SHORT raw)
+{
+	float value = (float)raw / 32767.0f;
+	const float dead = 0.12f;
+
+	if (value > dead)
+		return (value - dead) / (1.0f - dead);
+	if (value < -dead)
+		return (value + dead) / (1.0f - dead);
+	return 0.0f;
+}
+
+static float photo_mode_clamp_unit(float value)
+{
+	return value < -1.0f ? -1.0f : value > 1.0f ? 1.0f : value;
+}
+
+static void photo_mode_input_update(const struct platform_input_state *input, const XINPUT_GAMEPAD *pad,
+	unsigned long held, BOOL blocked)
+{
+	int toggle = !blocked && !text_typing &&
+		named_keys_held_state(input, config_player_string(0, "controls.photo_mode"));
+	int active = photo_mode_active();
+
+	pthread_mutex_lock(&mouse_lock);
+	photo_mode_in.toggle = toggle;
+	if (active && !blocked)
+	{
+		float fwd = (input->keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (input->keys[SDL_SCANCODE_S] ? 1.0f : 0.0f);
+		float right = (input->keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (input->keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
+		float up = ((input->keys[SDL_SCANCODE_SPACE] || input->keys[SDL_SCANCODE_R]) ? 1.0f : 0.0f) -
+			((input->keys[SDL_SCANCODE_LCTRL] || input->keys[SDL_SCANCODE_RCTRL] || input->keys[SDL_SCANCODE_F]) ? 1.0f : 0.0f);
+		float roll = (input->keys[SDL_SCANCODE_E] ? 1.0f : 0.0f) - (input->keys[SDL_SCANCODE_Q] ? 1.0f : 0.0f);
+
+		if (pad)
+		{
+			fwd += photo_mode_stick(pad->sThumbLY);
+			right += photo_mode_stick(pad->sThumbLX);
+			up += ((float)pad->bAnalogButtons[XINPUT_GAMEPAD_RIGHT_TRIGGER] -
+				(float)pad->bAnalogButtons[XINPUT_GAMEPAD_LEFT_TRIGGER]) / 255.0f;
+			if (pad->bAnalogButtons[XINPUT_GAMEPAD_BLACK] >= 128)
+				roll += 1.0f;
+			if (pad->bAnalogButtons[XINPUT_GAMEPAD_WHITE] >= 128)
+				roll -= 1.0f;
+			photo_mode_in.stick_rx = photo_mode_stick(pad->sThumbRX);
+			photo_mode_in.stick_ry = photo_mode_stick(pad->sThumbRY);
+		}
+		else
+		{
+			photo_mode_in.stick_rx = 0.0f;
+			photo_mode_in.stick_ry = 0.0f;
+		}
+		photo_mode_in.move_forward = photo_mode_clamp_unit(fwd);
+		photo_mode_in.move_right = photo_mode_clamp_unit(right);
+		photo_mode_in.move_up = photo_mode_clamp_unit(up);
+		photo_mode_in.roll = photo_mode_clamp_unit(roll);
+		if (!input->mouse_released)
+		{
+			photo_mode_in.mouse_dx += input->mouse_dx;
+			photo_mode_in.mouse_dy += input->mouse_dy;
+			photo_mode_in.wheel += input->mouse_wheel;
+		}
+		photo_mode_in.fast = (input->keys[SDL_SCANCODE_LSHIFT] || input->keys[SDL_SCANCODE_RSHIFT]) ? 1 : 0;
+		photo_mode_in.slow = (input->keys[SDL_SCANCODE_LALT] || input->keys[SDL_SCANCODE_RALT]) ? 1 : 0;
+		photo_mode_in.fov_in = (input->keys[SDL_SCANCODE_Z] || (pad && (pad->wButtons & XINPUT_GAMEPAD_DPAD_UP))) ? 1 : 0;
+		photo_mode_in.fov_out = (input->keys[SDL_SCANCODE_X] || (pad && (pad->wButtons & XINPUT_GAMEPAD_DPAD_DOWN))) ? 1 : 0;
+		photo_mode_in.exit_key = (input->keys[SDL_SCANCODE_ESCAPE] ||
+			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_B] >= 128)) ? 1 : 0;
+		photo_mode_in.capture = (input->keys[SDL_SCANCODE_RETURN] || input->keys[SDL_SCANCODE_KP_ENTER] ||
+			input->keys[SDL_SCANCODE_F10] || (held & (1UL << HALO_KEYBOARD_SCREENSHOT)) != 0 ||
+			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_A] >= 128)) ? 1 : 0;
+		photo_mode_in.hide_hud = (input->keys[SDL_SCANCODE_H] ||
+			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_Y] >= 128)) ? 1 : 0;
+		photo_mode_in.reset_view = (input->keys[SDL_SCANCODE_R] || input->keys[SDL_SCANCODE_BACKSPACE] ||
+			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_X] >= 128)) ? 1 : 0;
+		photo_mode_in.cycle_bounces = input->keys[SDL_SCANCODE_B] ? 1 : 0;
+		photo_mode_in.toggle_mode = (input->keys[SDL_SCANCODE_M] ||
+			(pad && (pad->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT))) ? 1 : 0;
+		photo_mode_in.gamepad_used = halo_gamepad_last_used();
+	}
+	else
+	{
+		memset(&photo_mode_in, 0, sizeof(photo_mode_in));
+		photo_mode_in.toggle = toggle;
+	}
+	pthread_mutex_unlock(&mouse_lock);
+}
+
+void halo_photo_mode_input(struct halo_photo_mode_input *out)
+{
+	if (!out)
+		return;
+	pthread_mutex_lock(&mouse_lock);
+	*out = photo_mode_in;
+	photo_mode_in.mouse_dx = 0.0f;
+	photo_mode_in.mouse_dy = 0.0f;
+	photo_mode_in.wheel = 0.0f;
+	pthread_mutex_unlock(&mouse_lock);
+}
+
+static void photo_mode_pad_suppress(XINPUT_GAMEPAD *pad)
+{
+	int index;
+
+	if (photo_mode_active())
+	{
+		photo_mode_pad_held_buttons = pad->wButtons;
+		photo_mode_pad_held_analog = 0;
+		for (index = 0; index < 8; index++)
+		{
+			if (pad->bAnalogButtons[index] >= 32)
+				photo_mode_pad_held_analog |= 1u << index;
+		}
+		memset(pad, 0, sizeof(*pad));
+		keyboard_actions_held = 0;
+		keyboard_seat_actions_held = 0;
+		return;
+	}
+	if (photo_mode_pad_held_buttons || photo_mode_pad_held_analog)
+	{
+		photo_mode_pad_held_buttons &= pad->wButtons;
+		pad->wButtons &= (WORD)~photo_mode_pad_held_buttons;
+		for (index = 0; index < 8; index++)
+		{
+			if (pad->bAnalogButtons[index] < 32)
+				photo_mode_pad_held_analog &= ~(1u << index);
+			else if (photo_mode_pad_held_analog & (1u << index))
+				pad->bAnalogButtons[index] = 0;
+		}
+	}
+}
+
 /* a split screen player's controller (a port past the first): physical, a
 connected one's reading, or with none the test script's (p<n>), read the
 same way, its presses the controller's own; and what reads it on the way,
@@ -4489,6 +4651,7 @@ DWORD WINAPI XInputGetState(HANDLE device, PXINPUT_STATE state)
 		console_active = console_is_active() || network_chat_typing();
 		debug_camera_update(&input, console_active);
 		held = console_active ? 0 : keyboard_bound_actions(&input);
+		photo_mode_input_update(&input, port_gamepad(gamepads, count, 0) ? &physical : NULL, held, console_active);
 		keyboard_screenshot(held);
 		if (!console_active)
 		{
@@ -4584,6 +4747,9 @@ DWORD WINAPI XInputGetState(HANDLE device, PXINPUT_STATE state)
 		/* (and the Spartan link, the stock layouts' D-pad Down:
 		spartan_link.c) */
 		spartan_link_pad_read(0, &state->Gamepad, reserved);
+		/* (Path Tracing Photo Mode: suppress all gameplay/menu inputs while
+		active, and hold over gamepad buttons across exit until released) */
+		photo_mode_pad_suppress(&state->Gamepad);
 		/* (the input trace: what the first controller reads in all) */
 		input_trace_pad(0, state->Gamepad.wButtons, state->Gamepad.sThumbLX, state->Gamepad.sThumbLY,
 			state->Gamepad.sThumbRX, state->Gamepad.sThumbRY,

@@ -279,6 +279,7 @@ static void msdf_made_reset(void)
 		if (pixels)
 			memcpy(pixels, msdf.pixels, (size_t)msdf.baked_height * MSDF_ATLAS_WIDTH * 4);
 		xgpu_image_delete(msdf.image);
+		xgpu_texture_replacements_changed();
 		msdf.image = 0;
 		msdf.pixels = pixels;
 	}
@@ -286,10 +287,12 @@ static void msdf_made_reset(void)
 	{
 		memset(msdf.pixels + (size_t)msdf.baked_height * MSDF_ATLAS_WIDTH * 4, 0,
 			(size_t)(MSDF_ATLAS_HEIGHT - msdf.baked_height) * MSDF_ATLAS_WIDTH * 4);
+		if (msdf.image)
+			xgpu_image_changed(msdf.image);
 	}
 	msdf.pack_x = msdf.pack_row_height = 0;
 	msdf.pack_y = msdf.baked_height;
-	msdf.changed = 1;
+	msdf.changed = msdf.image == 0;
 }
 
 static unsigned int read16(const unsigned char *at)
@@ -498,7 +501,15 @@ static struct msdf_glyph *msdf_make(struct font_face *face, int file, unsigned l
 		if (height > msdf.pack_row_height)
 			msdf.pack_row_height = height;
 		msdf_table_add(msdf.count++);
-		msdf.changed = 1;
+		if (msdf.image)
+		{
+			xgpu_image_changed(msdf.image);
+			msdf.changed = 0;
+		}
+		else
+		{
+			msdf.changed = 1;
+		}
 	}
 	stbtt_FreeShape(&face->info, vertices);
 	free(shape);
@@ -733,6 +744,11 @@ const void *text_hires_atlas_object(void)
 int text_hires_atlas_placeholder(unsigned long data)
 {
 	return data && data == placeholder_data;
+}
+
+int text_hires_atlas_ready(void)
+{
+	return msdf.image != 0;
 }
 
 unsigned int text_hires_atlas_texture(unsigned long data)

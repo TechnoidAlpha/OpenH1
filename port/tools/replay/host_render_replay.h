@@ -250,6 +250,10 @@ struct host_render_replay_platform
 	its reason into why (why_size bytes): the frames from then on would be
 	wrong pictures, so the replay fails rather than serve them (NULL: never) */
 	int (*failed)(char *why, uint32_t why_size);
+	/* Held PT reference: collect this measured play before composition. End returns its one-based
+	number only when exactly one render of the requested reference contributed to its picture. */
+	void (*pt_mean_begin)(uint32_t play);
+	uint32_t (*pt_mean_end)(void);
 };
 
 int host_render_replay_main(int argc, char *argv[], const struct host_render_replay_platform *platform);

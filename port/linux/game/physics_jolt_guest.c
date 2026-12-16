@@ -135,15 +135,31 @@ void physics_jolt_rig_get_body(int ragdoll, int body, float position[3], float r
 	host_jolt_rig_get_body(ragdoll, body, position, rotation);
 }
 
+void physics_jolt_rig_get_poses(int ragdoll, float *positions, float *rotations, int count)
+{
+	host_jolt_rig_get_poses(ragdoll, positions, rotations, count);
+}
+
 void physics_jolt_rig_add_velocity(int ragdoll, int body, float const velocity[3])
 {
 	host_jolt_rig_add_velocity(ragdoll, body, velocity);
+}
+
+void physics_jolt_rig_add_velocities(int ragdoll, float const *velocities, int count, int uniform)
+{
+	host_jolt_rig_add_velocities(ragdoll, velocities, count, uniform);
 }
 
 void physics_jolt_rig_drive(int ragdoll, int body, float const position[3], float const rotation[4], float dt,
 	float weight)
 {
 	host_jolt_rig_drive(ragdoll, body, position, rotation, dt, weight);
+}
+
+void physics_jolt_rig_drive_batch(int ragdoll, float const *positions, float const *rotations,
+	float const *weights, int count, float dt)
+{
+	host_jolt_rig_drive_batch(ragdoll, positions, rotations, weights, count, dt);
 }
 
 int physics_jolt_rig_active(int ragdoll)

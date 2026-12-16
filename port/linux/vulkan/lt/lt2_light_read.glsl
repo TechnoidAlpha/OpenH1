@@ -81,10 +81,15 @@
 #define LT2_READ_MIRRORS 1u
 #define LT2_READ_SUNS 2u
 #define LT2_READ_AIR 4u
+#define LT2_READ_PT_RR 16u // Keep the PT display transfer invertible until Ray Reconstruction.
+#define LT2_READ_PT 8u  // Left RGB is E/pi, right RGB is reflected radiance including the surface BRDF.
+#define LT2_READ_PT_DEFAULT_LIGHT 32u // No BSP lattice (e.g. ui.map skybox): apply model_still_light() fallback.
 #define LT2_READ_PARAMETERS 8
 // (xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT; world_rt.h's WORLD_RT_OWNER_FIRST_PERSON)
 #define LT2_READ_PRESENT 0x400u
 #define LT2_READ_FIRST_PERSON 65535u
+// Sentinel threshold separating sky texels (+/-32768.0) from surface distances (<= 16000.0) in lt2_read_air.
+#define LT2_READ_SKY_ALPHA 24000.0
 // (lt2_common.glsl's LT2_VIEW_UPSAMPLE: the parameters' texel 2's w, the pixels tinted by their class)
 #define LT2_READ_VIEW_UPSAMPLE 8
 // how a pixel's light was found (lt2_read_class, the view's tint)
@@ -107,6 +112,7 @@ layout(set = LT2_LIGHT_READ_SET, binding = 20) uniform sampler2D lt2_read_reflec
 layout(set = LT2_LIGHT_READ_SET, binding = 21) uniform sampler2D lt2_read_mirrors;
 layout(set = LT2_LIGHT_READ_SET, binding = 22) uniform sampler2D lt2_read_suns;
 layout(set = LT2_LIGHT_READ_SET, binding = 23) uniform sampler2D lt2_read_air;
+layout(set = LT2_LIGHT_READ_SET, binding = 24) uniform sampler2D lt2_read_meta;
 #endif
 
 // ---------- the parameters, read once a pixel
@@ -124,6 +130,23 @@ struct Lt2Read
 Lt2Read lt2_read_parameters()
 {
     Lt2Read r;
+    if (textureSize(lt2_read_meta, 0).x >= 9)
+    {
+        r.corners = ivec4(texelFetch(lt2_read_meta, ivec2(0, 0), 0));
+        r.rectangle = ivec4(texelFetch(lt2_read_meta, ivec2(1, 0), 0));
+        vec4 sizes = texelFetch(lt2_read_meta, ivec2(2, 0), 0);
+        r.width = int(sizes.x);
+        r.scale = int(sizes.y);
+        r.flags = uint(sizes.z);
+        r.view = int(sizes.w);
+        r.full_corners = ivec4(texelFetch(lt2_read_meta, ivec2(3, 0), 0));
+        for (int k = 0; k < 4; k++)
+            r.camera[k] = texelFetch(lt2_read_meta, ivec2(4 + k, 0), 0);
+        vec4 preview = texelFetch(lt2_read_meta, ivec2(8, 0), 0);
+        r.preview = preview.x;
+        r.exposure = preview.y > 0.0 ? min(preview.y, 1.0) : 1.0;
+        return r;
+    }
     int row = textureSize(lt2_read_light, 0).y - 1;
     r.corners = ivec4(texelFetch(lt2_read_light, ivec2(0, row), 0));
     r.rectangle = ivec4(texelFetch(lt2_read_light, ivec2(1, row), 0));
@@ -194,7 +217,7 @@ float lt2_read_luminance(vec3 c)
 // the pixel's surface
 struct Lt2ReadPixel
 {
-    uint owner;
+    uint owner, material;
     vec3 n, s, p;
     float tolerance, distance;
     bool mirror;
@@ -205,14 +228,14 @@ struct Lt2ReadPixel
 struct Lt2ReadSum
 {
     vec3 left, right, highlight, reflection, air, air_nearest;
-    float weight, air_weight, air_apart;
+    float weight, specular_weight, air_weight, air_apart;
 };
 
 Lt2ReadSum lt2_read_none()
 {
     Lt2ReadSum a;
     a.left = a.right = a.highlight = a.reflection = a.air = a.air_nearest = vec3(0.0);
-    a.weight = a.air_weight = 0.0;
+    a.weight = a.specular_weight = a.air_weight = 0.0;
     a.air_apart = 1.0e30;
     return a;
 }
@@ -223,7 +246,21 @@ void lt2_read_add(Lt2Read r, Lt2ReadPixel g, ivec2 texel, float w, inout Lt2Read
     vec4 left = texelFetch(lt2_read_light, texel, 0);
     a.left += w * left.rgb;
     a.highlight += w * lt2_highlight_unpack(left.a);
-    a.right += w * texelFetch(lt2_read_light, texel + ivec2(r.width, 0), 0).rgb;
+    float ws = w;
+    if ((r.flags & LT2_READ_PT) != 0u)
+    {
+        uint other = texelFetch(lt2_read_guides, texel, 0).z;
+        uint mask = g.material >> 24, other_mask = other >> 24;
+        if (((g.material ^ other) & 0x3fffu) != 0u || (mask == 0u) != (other_mask == 0u))
+            ws = 0.0;
+        else
+        {
+            vec2 apart = vec2(int(mask) - int(other_mask), int((g.material >> 16) & 255u) - int((other >> 16) & 255u));
+            ws *= exp(-dot(apart, apart) / (32.0 * 32.0));
+        }
+    }
+    a.right += ws * texelFetch(lt2_read_light, texel + ivec2(r.width, 0), 0).rgb;
+    a.specular_weight += ws;
     if (g.mirror)
     {
         vec4 reflected = texelFetch(lt2_read_reflect, texel, 0);
@@ -232,14 +269,18 @@ void lt2_read_add(Lt2Read r, Lt2ReadPixel g, ivec2 texel, float w, inout Lt2Read
     if ((r.flags & LT2_READ_AIR) != 0u && w > 0.0)
     {
         vec4 air = texelFetch(lt2_read_air, texel, 0);
-        float apart = abs(air.a - g.distance) / (0.05 * g.distance + 1.0e-4);
+        float tap_dist = abs(air.a) > LT2_READ_SKY_ALPHA ? 1.0e6 : air.a;
+        float apart = abs(tap_dist - g.distance) / (0.05 * g.distance + 1.0e-4);
         float wa = w * exp(-apart * apart);
         a.air += wa * air.rgb;
         a.air_weight += wa;
         if (apart < a.air_apart)
         {
             a.air_apart = apart;
-            a.air_nearest = air.rgb;
+            float ratio = tap_dist / max(g.distance, 1.0e-4);
+            float keep = (air.a == 0.0 || abs(air.a) > LT2_READ_SKY_ALPHA) ? 0.0 :
+                (ratio > 1.0 ? (1.0 - smoothstep(1.15, 1.8, ratio)) : smoothstep(0.35, 0.90, ratio));
+            a.air_nearest = air.rgb * keep;
         }
     }
     a.weight += w;
@@ -324,7 +365,7 @@ Lt2ReadSum lt2_read_normalized(Lt2ReadSum a)
 {
     float k = 1.0 / a.weight;
     a.left *= k;
-    a.right *= k;
+    a.right *= 1.0 / max(a.specular_weight, 0.01 * a.weight);
     a.highlight *= k;
     a.reflection *= k;
     return a;
@@ -440,11 +481,99 @@ Lt2ReadSum lt2_read_fallback(Lt2Read r, Lt2ReadPixel g, ivec2 base, vec2 f, floa
     return one;
 }
 
-// both halves of lt2's light at the output's pixel (gl_FragCoord's), as the old full light image held them; and air,
-// lane V's sun in the fog at the pixel (what the compose adds to the grid's fog; 0 where it drew none)
-void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
+// Read signed sky sun-in-fog correction + volumetric spotlight beams for undrawn fog-clear pixels
+// (abs(s.a) > LT2_READ_SKY_ALPHA identifies sky texels; signed rgb preserves exact froxel cancellation).
+vec3 lt2_read_sky_air(Lt2Read r, ivec2 pixel)
 {
-    Lt2Read r = lt2_read_parameters();
+    if ((r.flags & LT2_READ_AIR) == 0u)
+        return vec3(0.0);
+    ivec2 air_size = textureSize(lt2_read_air, 0);
+    if (r.scale <= 1 && air_size.x >= r.width)
+    {
+        vec4 s = texelFetch(lt2_read_air, pixel, 0);
+        return abs(s.a) > LT2_READ_SKY_ALPHA ? s.rgb : vec3(0.0);
+    }
+    vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
+    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
+    vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
+    vec3 air_sum = vec3(0.0);
+    float w_sum = 0.0;
+    for (int k = 0; k < 4; ++k)
+    {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
+        vec4 s = texelFetch(lt2_read_air, tc, 0);
+        if (abs(s.a) > LT2_READ_SKY_ALPHA)
+        {
+            vec2 d = vec2(o) - f;
+            float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+            air_sum += wb * s.rgb;
+            w_sum += wb;
+        }
+    }
+    if (w_sum > 1.0e-5)
+        return air_sum / w_sum;
+    // 3x3 fallback for sky pixels straddling a sharp foreground cliff edge (never copy foreground taps).
+    ivec2 center = clamp(ivec2(floor(at + 0.5)), air_corners.xy, air_corners.zw - 1);
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            ivec2 tc = clamp(center + ivec2(dx, dy), air_corners.xy, air_corners.zw - 1);
+            vec4 s = texelFetch(lt2_read_air, tc, 0);
+            if (abs(s.a) > LT2_READ_SKY_ALPHA)
+            {
+                vec2 d = vec2(tc) - at;
+                float wt = exp(-dot(d, d) * 0.5);
+                air_sum += wt * s.rgb;
+                w_sum += wt;
+            }
+        }
+    }
+    return w_sum > 1.0e-5 ? air_sum / w_sum : vec3(0.0);
+}
+
+// Read PURE positive volumetric spotlight beams over drawn skybox pixels (s.a > LT2_READ_SKY_ALPHA);
+// skips negative-alpha sky-sun-only texels and all surface texels (<= 16000.0) so drawn skyboxes
+// never receive sun_diff halos.
+vec3 lt2_read_sky_beams(Lt2Read r, ivec2 pixel)
+{
+    if ((r.flags & LT2_READ_AIR) == 0u)
+        return vec3(0.0);
+    ivec2 air_size = textureSize(lt2_read_air, 0);
+    if (r.scale <= 1 && air_size.x >= r.width)
+    {
+        vec4 s = texelFetch(lt2_read_air, pixel, 0);
+        return s.a > LT2_READ_SKY_ALPHA ? max(s.rgb, vec3(0.0)) : vec3(0.0);
+    }
+    vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
+    ivec4 air_corners = r.scale <= 1 ? ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2) : r.corners;
+    vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
+    vec3 air_sum = vec3(0.0);
+    float w_sum = 0.0;
+    for (int k = 0; k < 4; ++k)
+    {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
+        vec4 s = texelFetch(lt2_read_air, tc, 0);
+        if (abs(s.a) > LT2_READ_SKY_ALPHA)
+        {
+            vec2 d = vec2(o) - f;
+            float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+            if (s.a > LT2_READ_SKY_ALPHA)
+                air_sum += wb * max(s.rgb, vec3(0.0));
+            w_sum += wb;
+        }
+    }
+    return w_sum > 1.0e-5 ? air_sum / w_sum : vec3(0.0);
+}
+
+void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
+{
     left = vec4(0.0, 0.0, 0.0, lt2_highlight_pack(vec3(0.0)));
     right = vec4(0.0, 0.0, 0.0, 1.0);
     air = vec3(0.0);
@@ -456,7 +585,87 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
         left = texelFetch(lt2_read_light, pixel, 0);
         right = texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0);
         if ((r.flags & LT2_READ_AIR) != 0u)
-            air = texelFetch(lt2_read_air, pixel, 0).rgb;
+        {
+            ivec2 air_size = textureSize(lt2_read_air, 0);
+            if (air_size.x < r.width)
+            {
+                uvec4 w = texelFetch(lt2_read_full_inputs, pixel, 0);
+                if ((w.y & LT2_READ_PRESENT) != 0u && (w.w & 0xFFFFu) != LT2_READ_FIRST_PERSON)
+                {
+                    float dist = uintBitsToFloat(w.z);
+                    vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);
+                    ivec4 air_corners = ivec4(r.corners.xy / 2, (r.corners.zw + 1) / 2);
+                    vec2 at = lt2_read_from_screen(screen, air_corners) - 0.5;
+                    ivec2 base = ivec2(floor(at));
+                    vec2 f = clamp(at - vec2(base), vec2(0.0), vec2(1.0));
+                    vec3 air_sum = vec3(0.0);
+                    float w_sum = 0.0;
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        ivec2 o = ivec2(k & 1, k >> 1);
+                        ivec2 tc = clamp(base + o, air_corners.xy, air_corners.zw - 1);
+                        vec4 sample_air = texelFetch(lt2_read_air, tc, 0);
+                        if (sample_air.a == 0.0 || abs(sample_air.a) > LT2_READ_SKY_ALPHA)
+                            continue;
+                        float tap_dist = sample_air.a;
+                        float apart = abs(tap_dist - dist) / (0.05 * dist + 1.0e-4);
+                        vec2 d = vec2(o) - f;
+                        float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y)) * exp(-apart * apart);
+                        air_sum += wb * sample_air.rgb;
+                        w_sum += wb;
+                    }
+                    if (w_sum > 1.0e-4)
+                    {
+                        air = air_sum / w_sum;
+                    }
+                    else
+                    {
+                        // Silhouette fallback: search 3x3 half-res neighborhood with depth weighting,
+                        // and attenuate smoothly if all taps lie far behind a foreground cliff
+                        // (tap_dist > dist * 1.8) instead of leaking bright canyon fog onto dark rock.
+                        ivec2 center = clamp(ivec2(floor(at + 0.5)), air_corners.xy, air_corners.zw - 1);
+                        vec3 sum3 = vec3(0.0), best3_air = vec3(0.0);
+                        float w3 = 0.0, best3_apart = 1.0e30, best3_dist = 1.0e6;
+                        for (int dy = -1; dy <= 1; ++dy)
+                        {
+                            for (int dx = -1; dx <= 1; ++dx)
+                            {
+                                ivec2 tc = clamp(center + ivec2(dx, dy), air_corners.xy, air_corners.zw - 1);
+                                vec4 s = texelFetch(lt2_read_air, tc, 0);
+                                if (s.a == 0.0 || abs(s.a) > LT2_READ_SKY_ALPHA)
+                                    continue;
+                                float td = s.a;
+                                float apart = abs(td - dist) / (0.10 * dist + 1.0e-4);
+                                vec2 d = vec2(tc) - at;
+                                float wt = exp(-dot(d, d) * 0.5) * exp(-apart * apart);
+                                sum3 += wt * s.rgb;
+                                w3 += wt;
+                                if (apart < best3_apart)
+                                {
+                                    best3_apart = apart;
+                                    best3_air = s.rgb;
+                                    best3_dist = td;
+                                }
+                            }
+                        }
+                        if (w3 > 1.0e-4)
+                            air = sum3 / w3;
+                        else if (best3_apart < 1.0e20)
+                        {
+                            float ratio = best3_dist / max(dist, 1.0e-4);
+                            float keep = (ratio > 1.0) ? (1.0 - smoothstep(1.15, 1.8, ratio)) :
+                                smoothstep(0.35, 0.90, ratio);
+                            air = best3_air * keep;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                vec4 s = texelFetch(lt2_read_air, pixel, 0);
+                air = abs(s.a) > LT2_READ_SKY_ALPHA ? vec3(0.0) : s.rgb;
+            }
+        }
         return;
     }
     uvec4 words = texelFetch(lt2_read_full_inputs, pixel, 0);
@@ -475,7 +684,9 @@ void lt2_light_both(ivec2 pixel, out vec4 left, out vec4 right, out vec3 air)
     g.tolerance = 0.01 * distance + 1.0e-4;
     g.distance = distance;
     g.n = lt2_read_unfold(unpackSnorm2x16(words.x));
-    g.s = lt2_read_shaded(texelFetch(lt2_read_full_guides, pixel, 0).x, g.n);
+    uvec4 guides = texelFetch(lt2_read_full_guides, pixel, 0);
+    g.s = lt2_read_shaded(guides.x, g.n);
+    g.material = guides.z;
     g.p = lt2_read_ray(r, screen, g.owner) * distance;
     vec4 mirror = (r.flags & LT2_READ_MIRRORS) != 0u ? texelFetch(lt2_read_mirrors, pixel, 0) : vec4(0.0);
     g.mirror = mirror.a > 0.0;
@@ -517,7 +728,7 @@ vec4 lt2_light_at(ivec2 pixel, bool reflection_half)
 {
     vec4 left, right;
     vec3 air;
-    lt2_light_both(pixel, left, right, air);
+    lt2_light_both(lt2_read_parameters(), pixel, left, right, air);
     return reflection_half ? right : left;
 }
 

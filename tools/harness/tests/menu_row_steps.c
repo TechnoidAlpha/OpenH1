@@ -42,7 +42,7 @@ int main(int argc, char **argv)
 	CASE("steps")
 	{
 		struct menu_table_file both = { "goat left", "goat right" };
-		struct menu_table_file right = { NULL, "dlss page down" };
+		struct menu_table_file right = { NULL, "licenses page down" };
 		struct menu_table_file none = { NULL, NULL };
 		struct screen_tall tall = { &both };
 		struct screen_tall bare = { NULL };

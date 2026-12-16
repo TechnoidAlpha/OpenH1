@@ -118,13 +118,13 @@ float host_app_render_scale(void);
 	F(vkCreateDebugUtilsMessengerEXT) F(vkDestroyDebugUtilsMessengerEXT)
 
 #define DEVICE_FUNCTIONS(F) \
-	F(vkGetDeviceQueue) F(vkDeviceWaitIdle) F(vkQueueSubmit) F(vkDestroyDevice) \
-	F(vkCreateCommandPool) F(vkResetCommandPool) F(vkAllocateCommandBuffers) \
+	F(vkGetDeviceQueue) F(vkDeviceWaitIdle) F(vkQueueWaitIdle) F(vkQueueSubmit) F(vkDestroyDevice) \
+	F(vkCreateCommandPool) F(vkDestroyCommandPool) F(vkResetCommandPool) F(vkAllocateCommandBuffers) \
 	F(vkBeginCommandBuffer) F(vkEndCommandBuffer) F(vkAllocateMemory) F(vkFreeMemory) F(vkMapMemory) \
 	F(vkCreateBuffer) F(vkDestroyBuffer) F(vkGetBufferMemoryRequirements) F(vkBindBufferMemory) \
 	F(vkCreateImage) F(vkDestroyImage) F(vkGetImageMemoryRequirements) F(vkBindImageMemory) \
 	F(vkCreateImageView) F(vkDestroyImageView) F(vkCreateSampler) \
-	F(vkCreateShaderModule) F(vkCreatePipelineCache) \
+	F(vkCreateShaderModule) F(vkCreatePipelineCache) F(vkDestroyPipelineCache) F(vkMergePipelineCaches) \
 	F(vkGetPipelineCacheData) F(vkCreateGraphicsPipelines) F(vkCreatePipelineLayout) \
 	F(vkCreateDescriptorSetLayout) \
 	F(vkCreateDescriptorPool) F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) \
@@ -994,6 +994,16 @@ by these) */
 
 /* (VK_EXT_hdr_metadata's, where the device has it) */
 static PFN_vkSetHdrMetadataEXT vkSetHdrMetadataEXT;
+#ifdef VK_NV_low_latency2
+/* (NVIDIA Reflex / VK_NV_low_latency2, where the device has it) */
+static PFN_vkSetLatencySleepModeNV vkSetLatencySleepModeNV;
+static PFN_vkLatencySleepNV vkLatencySleepNV;
+static PFN_vkSetLatencyMarkerNV vkSetLatencyMarkerNV;
+#endif
+#ifdef VK_EXT_external_memory_host
+/* (VK_EXT_external_memory_host: the command stream's ring wrapped without copying) */
+static PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT;
+#endif
 
 /* display.hdr's half (docs/hdr.md) is the desktop's: Android's displays
 and the VR mode's headsets draw SDR, and their devices are asked for
@@ -1007,7 +1017,7 @@ nothing more */
 /* ---------- sizes */
 
 /* submissions whose resources are kept until the GPU is done with them */
-#define SLOTS 8
+#define SLOTS 16
 /* vkAcquireNextImageKHR's wait, in parts; the wait after which the stall is
 noted */
 #define ACQUIRE_PART_NS 100000000ull
@@ -1018,8 +1028,10 @@ what the submission it waits for held, still waited for */
 /* the named work a submission's report lists (serial_stalled) */
 #define SLOT_WORKS 48
 #define SLOT_WORK_NAME 40
-/* the upload ring */
-#define RING_SIZE (128u * 1024 * 1024)
+/* the upload ring (runtime vk.ring_size: 128 MB default, 256 MB on >= 4 GB ReBAR) */
+#define RING_SIZE_DEFAULT (128u << 20)
+#define RING_SIZE_REBAR (256u << 20)
+#define RING_REBAR_HEAP_LEAST ((VkDeviceSize)4u << 30)
 /* (bytes past the ring's end, read by none, so that every range of the
 ring is inside the buffer through the constants' descriptor: draw_set_make) */
 #define RING_TAIL (384u * 16)
@@ -1142,6 +1154,8 @@ struct xgpu_vulkan_buffer
 	last whose main commands wrote into it (which an early copy would
 	come before: not renamed in it) */
 	uint64_t renamed, ordered;
+	/* serial of the last vkCmdCopyBuffer targeting this buffer */
+	uint64_t written;
 	/* a descriptor set made once names it (the draws' set: the enhanced
 	dynamic lights' block, the visibility counts): never renamed, which
 	would leave the set naming the buffer it took the place of, a spare
@@ -1150,6 +1164,7 @@ struct xgpu_vulkan_buffer
 	/* the memory it is made in, buffer_make's host: BUFFER_HOST, or
 	BUFFER_MIRROR for the mirror's segments, BUFFER_DEVICE for lt2's */
 	uint8_t host;
+	uint8_t host_coherent, host_cached;
 	/* what it was made for (a buffer that takes its place, buffer_rename,
 	is made for the same: lt2's indirect dispatches read its device
 	buffers) */
@@ -1369,6 +1384,22 @@ static struct
 	VkDevice device;
 	VkQueue queue;
 	uint32_t queue_family, timestamp_bits;
+	/* dedicated async compute queue (async_family == UINT32_MAX if unavailable) */
+	VkQueue async_queue;
+	uint32_t async_family;
+	VkSemaphore async_timeline;
+	uint64_t async_serial, async_completed;
+	VkCommandPool async_pools[SLOTS];
+	VkCommandBuffer async_cmds[SLOTS];
+	uint64_t async_serials[SLOTS];
+	uint32_t async_slot;
+	/* pending async timeline wait attached to the next graphics queue submit */
+	uint64_t async_wait_serial;
+	VkPipelineStageFlags async_wait_stage;
+	/* scoped CONCURRENT sharing hint for images accessed by the async compute queue */
+	int async_image_hint;
+	/* Vulkan 1.2 descriptor indexing bindless UPDATE_AFTER_BIND enabled */
+	int update_after_bind;
 	/* the chosen device's place among those the loader lists (physical_choose) */
 	uint32_t gpu_index, gpu_count;
 	/* an NVIDIA or AMD adapter Windows lists that Vulkan does not (#1283;
@@ -1434,6 +1465,12 @@ static struct
 	the two it takes (BAR_RING, BAR_MIRROR; HALO_VULKAN_BAR_UPLOADS) */
 	int bar_type;
 	int bar_uploads;
+	/* integrated GPU (unified memory architecture): device-local memory
+	that is also host-visible and coherent is mapped best-effort so idle
+	buffer writes can bypass the staging ring */
+	int uma;
+	/* HALO_VK_DIRECT_BUFFER_WRITE=0: disable direct CPU writes to idle mapped buffers */
+	int no_direct_buffer_write;
 	/* (VK_EXT_memory_budget on the device: the heaps' budgets told, so a
 	buffer that would take bar memory past its heap's budget is in the
 	host's memory instead: xgpu_vulkan_bar_type) */
@@ -1450,12 +1487,24 @@ static struct
 	int vertex_barrier_unused, transfer_unnumbered, barrier_carried;
 	uint32_t passes_recorded;
 
-	/* the upload ring: its buffer, mapped, and the running count of bytes
-	given out (its position: modulo its size) */
+	/* the upload ring: its buffer, mapped, its runtime size, and the running
+	count of bytes given out (its position: modulo its size) */
 	VkBuffer ring;
 	struct allocation ring_memory;
 	unsigned char *ring_mapped;
+	uint32_t ring_size;
 	uint64_t ring_head, ring_free_from;
+
+	/* zero-copy guest command stream ring (VK_EXT_external_memory_host):
+	inline dynamic vertices, immediate draws, and indices are bound directly
+	from the guest ring without copying into vk.ring; safe because the host
+	advances ring->released only after the frame's GPU fence completes */
+	int external_memory_host;
+	VkDeviceSize host_pointer_alignment;
+	VkBuffer stream_ring;
+	VkDeviceMemory stream_ring_memory;
+	const unsigned char *stream_ring_ptr;
+	uint32_t stream_ring_size;
 
 	struct garbage *garbage;
 	uint32_t garbage_count, garbage_capacity;
@@ -1501,6 +1550,12 @@ static struct
 	int loading_stereo_drawn;
 
 	VkPipelineCache pipeline_cache;
+	/* (Vulkan 1.3 pipelineCreationCacheControl enabled: externally synchronized
+	per-worker caches and FAIL_ON_PIPELINE_COMPILE_REQUIRED probes) */
+	int pipeline_cache_control;
+	/* (nonzero once vk.pipeline_cache holds valid data from disk or compiled
+	pipelines; read atomically by worker threads before probing) */
+	int pipeline_cache_has_data;
 	/* (display.temporal_aa "fsr": the device has what AMD FSR's passes need) */
 	int fsr_features;
 	uint64_t pipeline_count;
@@ -1508,8 +1563,8 @@ static struct
 	when the cache was last written */
 	uint64_t pipelines_made, pipelines_saved;
 	/* pipelines made in the pipeline cache besides the compilers' (lt2's
-	kernels: xgpu_vulkan_pipeline_cache_grew), unsaved */
-	uint64_t pipelines_other;
+	kernels: xgpu_vulkan_pipeline_cache_grew), monotonically counted */
+	uint64_t pipelines_other, pipelines_other_saved;
 	char cache_path[1024];
 	struct pipeline_entry *pipelines[PIPELINE_BUCKETS];
 	/* the pipelines last found, as the render owner looks them up
@@ -1582,6 +1637,8 @@ static struct
 	struct
 	{
 		int dynamic;
+		struct xgpu_vulkan_dynamic_state last_dynamic;
+		uint32_t last_pass_width, last_pass_height;
 		VkViewport viewport;
 		VkRect2D scissor;
 		float depth_bias[2];
@@ -1707,6 +1764,17 @@ static struct
 	VK_GOOGLE_display_timing */
 	uint32_t low_latency;
 	int paced, present_wait, display_timing;
+	/* NVIDIA Reflex (VK_NV_low_latency2): device support, active sleep mode
+	(-1 unset, 0 off, 1 on), sleep timeline semaphore, monotonic sleep value,
+	active frame's Reflex presentID (render thread), and lock guarding
+	reflex_swapchain across guest sleep/marker calls and swapchain teardown */
+	int low_latency2, reflex_mode, reflex_fg, reflex_submit_oob;
+	VkSemaphore reflex_semaphore;
+	uint64_t reflex_sleep_value, reflex_frame_id;
+	pthread_mutex_t reflex_lock;
+	pthread_cond_t reflex_idle;
+	int reflex_lock_init, reflex_in_flight;
+	VkSwapchainKHR reflex_swapchain;
 	/* the frames ahead of the GPU the stream is told, and one
 	(frames_ahead_update; 0: none told) */
 	int frames_ahead;
@@ -2089,11 +2157,16 @@ enum
 
 #define BAR_RING 1
 #define BAR_MIRROR 2
-/* (a heap no larger than 2 GB is not used: the old 256 MB window, which
-the driver keeps for its own use, or a small card's, where the ring and the
-mirror at their largest, 128 + 256 MB and the rename spares' 64 MB, would
-take a share the textures need) */
-#define BAR_HEAP_LEAST ((VkDeviceSize)2048 * 1024 * 1024)
+/* (a heap no larger than 384 MB is not used: excludes the legacy 256 MB BAR
+window while unlocking ReBAR on 8 GB+ discrete GPUs) */
+#define BAR_HEAP_LEAST ((VkDeviceSize)384 * 1024 * 1024)
+
+static int async_compute_active(void)
+{
+	return vk.async_queue != VK_NULL_HANDLE &&
+		vk.async_family != UINT32_MAX &&
+		vk.async_family != vk.queue_family;
+}
 
 /* the bar memory's type for a buffer of these memory type bits made for
 host, or -1 */
@@ -2132,17 +2205,32 @@ int xgpu_vulkan_bar_type(VkDeviceSize bytes)
 }
 
 static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, VkBuffer *buffer,
-	struct allocation *memory, void **mapped)
+	struct allocation *memory, void **mapped, VkMemoryPropertyFlags *out_flags)
 {
 	VkBufferCreateInfo info;
 	VkMemoryRequirements requirements;
-	int type, bar_mapped = 0;
+	VkMemoryPropertyFlags flags = 0;
+	uint32_t queue_families[2];
+	int type, chosen_type = -1, bar_mapped = 0;
 
+	if (mapped)
+		*mapped = NULL;
+	if (out_flags)
+		*out_flags = 0;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	info.size = size;
 	info.usage = usage;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (async_compute_active() && (usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)))
+	{
+		queue_families[0] = vk.queue_family;
+		queue_families[1] = vk.async_family;
+		info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+		info.queueFamilyIndexCount = 2;
+		info.pQueueFamilyIndices = queue_families;
+	}
 	if (!check(vkCreateBuffer(vk.device, &info, NULL, buffer), "vkCreateBuffer"))
 		return 0;
 	vkGetBufferMemoryRequirements(vk.device, *buffer, &requirements);
@@ -2169,7 +2257,10 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 		{
 			memory->size = requirements.size;
 			if (vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped) == VK_SUCCESS)
+			{
 				bar_mapped = 1;
+				chosen_type = type;
+			}
 			else
 				memory_release(memory);
 		}
@@ -2181,21 +2272,40 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 		type = host ? memory_type(requirements.memoryTypeBits,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0) :
 			memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-	if (!memory->memory && (type < 0 || !memory_dedicated(requirements.size, (uint32_t)type, memory)))
+	if (!memory->memory)
 	{
-		xgpu_vulkan_fail("no memory for a buffer of %llu bytes", (unsigned long long)requirements.size);
-		vkDestroyBuffer(vk.device, *buffer, NULL);
-		*buffer = VK_NULL_HANDLE;
-		return 0;
+		if (type < 0 || !memory_dedicated(requirements.size, (uint32_t)type, memory))
+		{
+			xgpu_vulkan_fail("no memory for a buffer of %llu bytes", (unsigned long long)requirements.size);
+			vkDestroyBuffer(vk.device, *buffer, NULL);
+			*buffer = VK_NULL_HANDLE;
+			return 0;
+		}
+		chosen_type = type;
 	}
+	if (chosen_type >= 0 && (uint32_t)chosen_type < vk.memory_properties.memoryTypeCount)
+		flags = vk.memory_properties.memoryTypes[chosen_type].propertyFlags;
 	if (!check(vkBindBufferMemory(vk.device, *buffer, memory->memory, 0), "vkBindBufferMemory") ||
 		(host && !bar_mapped && !check(vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped), "vkMapMemory")))
 	{
 		vkDestroyBuffer(vk.device, *buffer, NULL);
 		memory_release(memory);
 		*buffer = VK_NULL_HANDLE;
+		if (mapped)
+			*mapped = NULL;
 		return 0;
 	}
+	/* (UMA: device-local memory that is also host-visible and coherent is
+	mapped best-effort so idle CPU writes skip the staging ring) */
+	if (host == BUFFER_DEVICE && vk.uma && mapped &&
+		(flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+		(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+	{
+		if (vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped) != VK_SUCCESS)
+			*mapped = NULL;
+	}
+	if (out_flags)
+		*out_flags = flags;
 	return 1;
 }
 
@@ -5101,28 +5211,42 @@ int xgpu_vulkan_timing_wait(double seconds, struct xgpu_vulkan_timing *result)
 
 /* ---------- the upload ring */
 
+static uint32_t ring_size_get(void)
+{
+	return vk.ring_size ? vk.ring_size : RING_SIZE_DEFAULT;
+}
+
 /* the start of size bytes at the ring's head, aligned, wrapped to the
 ring's beginning rather than across its end */
 static uint64_t ring_start(uint32_t size, uint32_t alignment)
 {
+	uint64_t ring_size = ring_size_get();
 	uint64_t start = (vk.ring_head + alignment - 1) & ~(uint64_t)(alignment - 1);
 
-	if (start / RING_SIZE != (start + size - 1) / RING_SIZE)
-		start = (start + size - 1) / RING_SIZE * RING_SIZE;
+	if (start / ring_size != (start + size - 1) / ring_size)
+		start = (start + size - 1) / ring_size * ring_size;
 	return start;
 }
 
 void *xgpu_vulkan_upload(uint32_t size, uint32_t alignment, struct xgpu_vulkan_range *range)
 {
+	uint64_t ring_size = ring_size_get();
 	uint64_t start;
 
-	if (!size || size > RING_SIZE / 4)
+	if (!size || size > ring_size / 4)
 		return NULL;
 	recording_begin();
 	start = ring_start(size, alignment);
-	/* the bytes the GPU may still read: wait for the submissions that read
-	them, or (all of them are this recording's) submit it first */
-	while (start + size - vk.ring_free_from > RING_SIZE)
+	/* the bytes the GPU may still read: reclaim completed slots first so a
+	stale ring_free_from never stalls the GPU, then wait for the oldest
+	in-flight submission one step at a time, or (all of them are this
+	recording's) submit it first */
+	if (start + size - vk.ring_free_from > ring_size)
+	{
+		(void)completed_serial();
+		ring_reclaim();
+	}
+	while (start + size - vk.ring_free_from > ring_size)
 	{
 		uint32_t index;
 		uint64_t oldest = 0;
@@ -5138,19 +5262,152 @@ void *xgpu_vulkan_upload(uint32_t size, uint32_t alignment, struct xgpu_vulkan_r
 		if (oldest)
 		{
 			serial_wait(oldest);
+			ring_reclaim();
 			continue;
 		}
 		xgpu_vulkan_wait(xgpu_vulkan_fence());
 		recording_begin();
 		start = ring_start(size, alignment);
-		if (start + size - vk.ring_free_from > RING_SIZE)
+		if (start + size - vk.ring_free_from > ring_size)
 			return NULL;
 	}
 	vk.ring_head = start + size;
 	vk.statistics.ring_bytes += size;
 	range->buffer = vk.ring;
-	range->offset = start % RING_SIZE;
+	range->offset = start % ring_size;
 	return vk.ring_mapped + range->offset;
+}
+
+static void stream_ring_destroy(void)
+{
+	if (vk.stream_ring && vk.device && vkDestroyBuffer)
+		vkDestroyBuffer(vk.device, vk.stream_ring, NULL);
+	if (vk.stream_ring_memory && vk.device && vkFreeMemory)
+		vkFreeMemory(vk.device, vk.stream_ring_memory, NULL);
+	vk.stream_ring = VK_NULL_HANDLE;
+	vk.stream_ring_memory = VK_NULL_HANDLE;
+	vk.stream_ring_ptr = NULL;
+	vk.stream_ring_size = 0;
+}
+
+int xgpu_vulkan_set_stream_ring(void *ring, uint32_t size)
+{
+#ifndef VK_EXT_external_memory_host
+	(void)ring;
+	(void)size;
+	return 0;
+#else
+	VkExternalMemoryBufferCreateInfo external_info;
+	VkBufferCreateInfo buffer_info;
+	VkMemoryRequirements requirements;
+	VkMemoryHostPointerPropertiesEXT host_properties;
+	VkImportMemoryHostPointerInfoEXT import_info;
+	VkMemoryAllocateInfo allocate_info;
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	uint32_t type_bits;
+	int type;
+
+	if (!vk.device)
+		return 0;
+	if (vk.stream_ring)
+	{
+		if (vk.recording)
+			xgpu_vulkan_fence();
+		if (vkDeviceWaitIdle)
+			vkDeviceWaitIdle(vk.device);
+		stream_ring_destroy();
+	}
+	if (!ring || !size || !vk.external_memory_host || !vkGetMemoryHostPointerPropertiesEXT)
+		return 0;
+	if (((uintptr_t)ring & (uintptr_t)(vk.host_pointer_alignment - 1)) != 0 ||
+		((VkDeviceSize)size & (vk.host_pointer_alignment - 1)) != 0)
+		return 0;
+	memset(&external_info, 0, sizeof(external_info));
+	external_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+	external_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+	memset(&buffer_info, 0, sizeof(buffer_info));
+	buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	buffer_info.pNext = &external_info;
+	buffer_info.size = size;
+	buffer_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+	buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(vk.device, &buffer_info, NULL, &buffer) != VK_SUCCESS)
+		return 0;
+	vkGetBufferMemoryRequirements(vk.device, buffer, &requirements);
+	if (requirements.size > size ||
+		(requirements.alignment && ((uintptr_t)ring % (uintptr_t)requirements.alignment) != 0))
+	{
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	memset(&host_properties, 0, sizeof(host_properties));
+	host_properties.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+	if (vkGetMemoryHostPointerPropertiesEXT(vk.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+		ring, &host_properties) != VK_SUCCESS)
+	{
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	type_bits = requirements.memoryTypeBits & host_properties.memoryTypeBits;
+	type = memory_type(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+		VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+	if (type < 0)
+		type = memory_type(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+	if (type < 0)
+	{
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	memset(&import_info, 0, sizeof(import_info));
+	import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+	import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+	import_info.pHostPointer = ring;
+	memset(&allocate_info, 0, sizeof(allocate_info));
+	allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocate_info.pNext = &import_info;
+	allocate_info.allocationSize = size;
+	allocate_info.memoryTypeIndex = (uint32_t)type;
+	if (vkAllocateMemory(vk.device, &allocate_info, NULL, &memory) != VK_SUCCESS)
+	{
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	if (vkBindBufferMemory(vk.device, buffer, memory, 0) != VK_SUCCESS)
+	{
+		vkFreeMemory(vk.device, memory, NULL);
+		vkDestroyBuffer(vk.device, buffer, NULL);
+		return 0;
+	}
+	vk.stream_ring = buffer;
+	vk.stream_ring_memory = memory;
+	vk.stream_ring_ptr = (const unsigned char *)ring;
+	vk.stream_ring_size = size;
+	host_logf(HOST_LOG_INFO, "vulkan: zero-copy stream ring (%u MB, memory type %d, alignment %llu)",
+		size >> 20, type, (unsigned long long)vk.host_pointer_alignment);
+	return 1;
+#endif
+}
+
+int xgpu_vulkan_stream_ring_range(const void *data, uint32_t bytes, uint32_t alignment,
+	struct xgpu_vulkan_range *range)
+{
+	uintptr_t ptr, base, offset;
+
+	if (!vk.stream_ring || !data || !bytes || !range)
+		return 0;
+	ptr = (uintptr_t)data;
+	base = (uintptr_t)vk.stream_ring_ptr;
+	if (ptr < base)
+		return 0;
+	offset = ptr - base;
+	if (offset > (uintptr_t)vk.stream_ring_size || bytes > vk.stream_ring_size - (uint32_t)offset)
+		return 0;
+	if (alignment > 1 && (offset & (uintptr_t)(alignment - 1)) != 0)
+		return 0;
+	range->buffer = vk.stream_ring;
+	range->offset = (VkDeviceSize)offset;
+	return 1;
 }
 
 /* ---------- queries */
@@ -5163,7 +5420,7 @@ game's slots at the end of frame k (the frame's queries waited for, which
 they have long been): with the guest waiting for each frame's GPU work (as
 a test of the same frames does), the game has the same counts in the same
 frames as it had with OpenGL. */
-static void queries_publish(uint64_t last)
+static void queries_publish(uint64_t last, int wait)
 {
 	/* the latest test of each slot, and its count so far */
 	static uint64_t sums[XGPU_VULKAN_VISIBILITY_SLOTS];
@@ -5191,7 +5448,10 @@ static void queries_publish(uint64_t last)
 		}
 		if (!frame)
 			return;
-		serial_wait(frame->serial);
+		if (!wait && !serial_passed(frame->serial))
+			return;
+		if (wait)
+			serial_wait(frame->serial);
 		memset(seen, 0, sizeof(seen));
 		/* (in the order the tests were made: a slot tested twice in a frame
 		has the later's count, a test of several queries their sum) */
@@ -5313,7 +5573,7 @@ static struct query_frame *queries_current(void)
 			}
 			if (!found)
 				return NULL;
-			queries_publish(oldest);
+			queries_publish(oldest, 1);
 		}
 	}
 }
@@ -5466,6 +5726,7 @@ static VkFormat vulkan_format(uint8_t format)
 	case XGPU_VULKAN_FORMAT_COVERAGE: return VK_FORMAT_R8_UNORM;
 	case XGPU_VULKAN_FORMAT_RGBA32_UINT: return VK_FORMAT_R32G32B32A32_UINT;
 	case XGPU_VULKAN_FORMAT_RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+	case XGPU_VULKAN_FORMAT_R16F: return VK_FORMAT_R16_SFLOAT;
 	case XGPU_VULKAN_FORMAT_RGB10A2: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 	case XGPU_VULKAN_FORMAT_ASTC: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
 	case XGPU_VULKAN_FORMAT_R8_SNORM: return VK_FORMAT_R8_SNORM;
@@ -5651,6 +5912,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	VkImageCreateInfo info;
 	VkImageCompressionControlEXT uncompressed;
 	VkMemoryRequirements requirements;
+	uint32_t queue_families[2];
 	uint32_t layers = 1;
 	int interlocked;
 
@@ -5713,6 +5975,15 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 		info.usage = (info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
 			VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (async_compute_active() && vk.async_image_hint && !image->transient &&
+		(info.usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)))
+	{
+		queue_families[0] = vk.queue_family;
+		queue_families[1] = vk.async_family;
+		info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+		info.queueFamilyIndexCount = 2;
+		info.pQueueFamilyIndices = queue_families;
+	}
 	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	/* (a target the interlocked draws write as a storage image while the
 	pass draws into it, uncompressed where the device can say so: RADV's
@@ -5805,6 +6076,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	return image;
 }
 
+void xgpu_vulkan_lt2_cache_forget(void);
+void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image);
+
 void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 {
 	struct garbage item;
@@ -5812,6 +6086,7 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 
 	if (!image)
 		return;
+	xgpu_vulkan_lt2_image_destroyed(image);
 	for (index = 0; index < vk.extra_count && vk.extras[index] != image; index++)
 		;
 	if (vk.color == image || vk.depth == image || index < vk.extra_count || vk.extras_of == image)
@@ -6001,7 +6276,7 @@ void xgpu_vulkan_image_upload(struct xgpu_vulkan_image *image, uint32_t level, u
 	int blocks = format_blocks(description->format);
 	uint32_t texel = description->format == XGPU_VULKAN_FORMAT_COVERAGE ||
 		description->format == XGPU_VULKAN_FORMAT_R8_SNORM ? 1 :
-		description->format == XGPU_VULKAN_FORMAT_RG8_SNORM ? 2 :
+		description->format == XGPU_VULKAN_FORMAT_RG8_SNORM || description->format == XGPU_VULKAN_FORMAT_R16F ? 2 :
 		description->format == XGPU_VULKAN_FORMAT_RGBA32_UINT || description->format == XGPU_VULKAN_FORMAT_RGBA32F ? 16 :
 		description->format == XGPU_VULKAN_FORMAT_RGBA16F || description->format == XGPU_VULKAN_FORMAT_RG32_UINT ||
 		description->format == XGPU_VULKAN_FORMAT_RGBA16 ? 8 : 4;
@@ -6069,7 +6344,8 @@ void xgpu_vulkan_image_upload(struct xgpu_vulkan_image *image, uint32_t level, u
 void xgpu_vulkan_image_make_levels(struct xgpu_vulkan_image *image, uint32_t from)
 {
 	const struct xgpu_vulkan_image_description *description = &image->description;
-	VkCommandBuffer commands = upload_commands(image->used, 1);
+	int is_target = (description->usage & XGPU_VULKAN_USAGE_TARGET) != 0;
+	VkCommandBuffer commands = is_target ? main_commands() : upload_commands(image->used, 1);
 	uint32_t level, layers = description->type == XGPU_VULKAN_IMAGE_CUBE ? 6 :
 		description->type == XGPU_VULKAN_IMAGE_2D_ARRAY ? description->depth_or_layers : 1;
 
@@ -6083,8 +6359,13 @@ void xgpu_vulkan_image_make_levels(struct xgpu_vulkan_image *image, uint32_t fro
 		int32_t width = (int32_t)(description->width >> (level - 1)), height = (int32_t)(description->height >> (level - 1));
 		int32_t depth = description->type == XGPU_VULKAN_IMAGE_3D ? (int32_t)(description->depth_or_layers >> (level - 1)) : 1;
 
-		barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			VK_ACCESS_TRANSFER_READ_BIT);
+		if (level == from && is_target)
+			barrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		else
+			barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 		memset(&blit, 0, sizeof(blit));
 		blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = image->aspect;
 		blit.srcSubresource.mipLevel = level - 1;
@@ -6662,7 +6943,7 @@ static int readback(struct xgpu_vulkan_image *image, uint32_t layer, VkDeviceSiz
 			vk.readback = VK_NULL_HANDLE;
 		}
 		if (!buffer_make(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_READBACK, &vk.readback, &vk.readback_memory,
-			(void **)&vk.readback_mapped))
+			(void **)&vk.readback_mapped, NULL))
 		{
 			vk.readback_size = 0;
 			return 0;
@@ -6708,7 +6989,11 @@ uint64_t xgpu_vulkan_image_digest(struct xgpu_vulkan_image *image)
 		texel = 8;
 		break;
 	case XGPU_VULKAN_FORMAT_RGBA8:
+	case XGPU_VULKAN_FORMAT_RGB10A2:
 		texel = 4;
+		break;
+	case XGPU_VULKAN_FORMAT_R16F:
+		texel = 2;
 		break;
 	default:
 		return 0;
@@ -6901,7 +7186,7 @@ struct xgpu_vulkan_readback *xgpu_vulkan_readback_begin(struct xgpu_vulkan_image
 			readback->size = 0;
 		}
 		if (!buffer_make(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_READBACK, &readback->buffer, &readback->memory,
-			(void **)&readback->mapped))
+			(void **)&readback->mapped, NULL))
 		{
 			readback->buffer = VK_NULL_HANDLE;
 			xgpu_vulkan_readback_release(readback);
@@ -7013,15 +7298,18 @@ static void readbacks_stop(void)
 static struct xgpu_vulkan_buffer *buffer_create(uint32_t size, int host)
 {
 	struct xgpu_vulkan_buffer *buffer = calloc(1, sizeof(*buffer));
+	VkMemoryPropertyFlags flags = 0;
 
 	if (!buffer)
 		return NULL;
-	if (!buffer_make(size, BUFFER_USAGE, host, &buffer->buffer, &buffer->memory, &buffer->mapped))
+	if (!buffer_make(size, BUFFER_USAGE, host, &buffer->buffer, &buffer->memory, &buffer->mapped, &flags))
 	{
 		free(buffer);
 		return NULL;
 	}
 	buffer->host = (uint8_t)host;
+	buffer->host_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	buffer->host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 	buffer->usage = BUFFER_USAGE;
 	buffer->size = size;
 	memset(buffer->mapped, 0, size);
@@ -7034,21 +7322,28 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create(uint32_t size)
 }
 
 /* (lt2's, xgpu_vulkan_lt2.c) a buffer in the device's memory alone, which
-kernels write and indirect dispatches read; not mapped, its words as the GPU
-left them (lt2 clears it before its first read) */
+kernels write and indirect dispatches read; not mapped except best-effort on
+UMA, its words as the GPU left them (lt2 clears it before its first read) */
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
 {
-	struct xgpu_vulkan_buffer *buffer = calloc(1, sizeof(*buffer));
+	struct xgpu_vulkan_buffer *buffer;
+	VkMemoryPropertyFlags flags = 0;
 
+	/* LT2 binds the entire allocation as one storage-buffer descriptor. */
+	if (size > vk.properties.limits.maxStorageBufferRange)
+		return NULL;
+	buffer = calloc(1, sizeof(*buffer));
 	if (!buffer)
 		return NULL;
 	if (!buffer_make(size, BUFFER_USAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, BUFFER_DEVICE, &buffer->buffer,
-		&buffer->memory, &buffer->mapped))
+		&buffer->memory, &buffer->mapped, &flags))
 	{
 		free(buffer);
 		return NULL;
 	}
 	buffer->host = BUFFER_DEVICE;
+	buffer->host_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	buffer->host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 	buffer->usage = BUFFER_USAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 	buffer->size = size;
 	return buffer;
@@ -7060,6 +7355,7 @@ void xgpu_vulkan_buffer_destroy(struct xgpu_vulkan_buffer *buffer)
 
 	if (!buffer)
 		return;
+	xgpu_vulkan_lt2_cache_forget();
 	/* (freed once the GPU has passed the submission being recorded: every
 	one that named it is that one or before; a renamed buffer's earlier
 	ones are its spares', let go of as spares are) */
@@ -7077,6 +7373,13 @@ reads back of them, xgpu_vulkan_buffer_contents, it reads slowly there) */
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror(uint32_t size)
 {
 	return buffer_create(size, BUFFER_MIRROR);
+}
+
+/* (small dynamic buffers in ReBAR where available, falling back cleanly to
+BUFFER_HOST on non-ReBAR GPUs) */
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_bar_dynamic(uint32_t size)
+{
+	return buffer_create(size, vk.bar_type >= 0 && (vk.bar_uploads & BAR_MIRROR) ? BUFFER_MIRROR : BUFFER_HOST);
 }
 
 VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer)
@@ -7109,7 +7412,7 @@ after the earlier early writes into the old one; the write that follows
 goes in the early commands too, after the copy. What was recorded
 before keeps reading the old buffer, which is a spare from this
 submission on. 1 if it was renamed. */
-#define BUFFER_SPARES 16
+#define BUFFER_SPARES 32
 
 struct buffer_spare
 {
@@ -7118,6 +7421,7 @@ struct buffer_spare
 	void *mapped;
 	uint32_t size;
 	uint8_t host;
+	uint8_t host_coherent, host_cached;
 	VkBufferUsageFlags usage;
 	/* the last submission that may read it */
 	uint64_t serial;
@@ -7142,9 +7446,16 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 			break;
 		}
 	}
-	if (!fresh.buffer && !buffer_make(buffer->size, buffer->usage, buffer->host, &fresh.buffer, &fresh.memory,
-		&fresh.mapped))
-		return 0;
+	if (!fresh.buffer)
+	{
+		VkMemoryPropertyFlags flags = 0;
+
+		if (!buffer_make(buffer->size, buffer->usage, buffer->host, &fresh.buffer, &fresh.memory,
+			&fresh.mapped, &flags))
+			return 0;
+		fresh.host_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+		fresh.host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+	}
 	if (vk.spare_count == vk.spare_capacity)
 	{
 		uint32_t capacity = vk.spare_capacity ? vk.spare_capacity * 2 : 8;
@@ -7170,6 +7481,8 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	old.mapped = buffer->mapped;
 	old.size = buffer->size;
 	old.host = buffer->host;
+	old.host_coherent = buffer->host_coherent;
+	old.host_cached = buffer->host_cached;
 	old.usage = buffer->usage;
 	old.serial = vk.serial;
 	commands = early_commands();
@@ -7180,7 +7493,10 @@ static int buffer_rename(struct xgpu_vulkan_buffer *buffer)
 	buffer->buffer = fresh.buffer;
 	buffer->memory = fresh.memory;
 	buffer->mapped = fresh.mapped;
+	buffer->host_coherent = fresh.host_coherent;
+	buffer->host_cached = fresh.host_cached;
 	buffer->used = 0;
+	buffer->written = 0;
 	buffer->renamed = vk.serial;
 	/* (the spares beyond BUFFER_SPARES let go of, the oldest first, once
 	the GPU has passed them) */
@@ -7212,36 +7528,131 @@ has the work after it wait for its copy (lt2's own barriers between its
 dispatches name transfer writes too). Not mapped: nothing to write on the
 CPU's side, "unused" or not */
 #define BUFFER_WRITE_PIECE (16u * 1024 * 1024)
+#define BUFFER_WRITE_BATCH_COPIES 256u
 
-static void buffer_write_ordered(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size)
+/* whether the CPU may write directly into buffer->mapped without a staging
+copy: the buffer must be mapped, host-coherent, and completely idle with no
+in-flight reads, renames, staging writes, or async compute work */
+static int buffer_cpu_direct_safe(const struct xgpu_vulkan_buffer *buffer)
 {
-	while (size)
+	if (vk.no_direct_buffer_write || !buffer->mapped || !buffer->host_coherent)
+		return 0;
+	if (buffer->host == BUFFER_DEVICE && buffer->host_cached && buffer->used)
+		return 0;
+	if (!serial_passed(buffer->used) || !serial_passed(buffer->renamed) || !serial_passed(buffer->written))
+		return 0;
+	if (vk.async_queue && vk.async_serial > vk.async_completed)
 	{
-		uint32_t piece = size < BUFFER_WRITE_PIECE ? size : BUFFER_WRITE_PIECE;
-		struct xgpu_vulkan_range range;
-		VkBufferCopy copy;
-		VkCommandBuffer commands;
-		void *staging = xgpu_vulkan_upload(piece, 16, &range);
+		uint64_t value = vk.async_completed;
 
+		if (vk.async_timeline && vkGetSemaphoreCounterValue &&
+			vkGetSemaphoreCounterValue(vk.device, vk.async_timeline, &value) == VK_SUCCESS &&
+			value > vk.async_completed)
+			vk.async_completed = value;
+		if (vk.async_serial > vk.async_completed)
+			return 0;
+	}
+	return 1;
+}
+
+int xgpu_vulkan_buffer_write_ordered_batch(struct xgpu_vulkan_buffer *buffer,
+	const struct xgpu_vulkan_buffer_region *regions, uint32_t count)
+{
+	uint32_t i, region_done = 0;
+
+	if (!buffer)
+		return 0;
+	if (!count)
+		return 1;
+	if (!regions)
+		return 0;
+	for (i = 0; i < count; i++)
+	{
+		if (!regions[i].size)
+			continue;
+		if (!regions[i].bytes || (uint64_t)regions[i].offset + regions[i].size > buffer->size)
+			return 0;
+	}
+	if (buffer_cpu_direct_safe(buffer))
+	{
+		for (i = 0; i < count; i++)
+		{
+			if (!regions[i].size)
+				continue;
+			memcpy((unsigned char *)buffer->mapped + regions[i].offset, regions[i].bytes, regions[i].size);
+		}
+		return 1;
+	}
+	i = 0;
+	while (i < count)
+	{
+		VkBufferCopy copies[BUFFER_WRITE_BATCH_COPIES];
+		const unsigned char *srcs[BUFFER_WRITE_BATCH_COPIES];
+		struct xgpu_vulkan_range range;
+		VkCommandBuffer commands;
+		void *staging;
+		uint32_t copy_count = 0, chunk_bytes = 0, j = i, done = region_done, k;
+
+		while (j < count && copy_count < BUFFER_WRITE_BATCH_COPIES && chunk_bytes < BUFFER_WRITE_PIECE)
+		{
+			uint32_t remain, room, take;
+
+			if (!regions[j].size)
+			{
+				j++;
+				done = 0;
+				continue;
+			}
+			remain = regions[j].size - done;
+			room = BUFFER_WRITE_PIECE - chunk_bytes;
+			take = remain < room ? remain : room;
+			copies[copy_count].srcOffset = chunk_bytes;
+			copies[copy_count].dstOffset = regions[j].offset + done;
+			copies[copy_count].size = take;
+			srcs[copy_count] = (const unsigned char *)regions[j].bytes + done;
+			chunk_bytes += take;
+			copy_count++;
+			done += take;
+			if (done == regions[j].size)
+			{
+				j++;
+				done = 0;
+			}
+		}
+		if (!copy_count)
+			break;
+		staging = xgpu_vulkan_upload(chunk_bytes, 16, &range);
 		/* (the commands after the upload's room: making room may submit) */
 		if (!staging)
-			return;
-		memcpy(staging, data, piece);
+			return 0;
+		for (k = 0; k < copy_count; k++)
+		{
+			memcpy((unsigned char *)staging + copies[k].srcOffset, srcs[k], (size_t)copies[k].size);
+			copies[k].srcOffset += range.offset;
+		}
 		commands = main_commands();
 		barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-		memset(&copy, 0, sizeof(copy));
-		copy.srcOffset = range.offset;
-		copy.dstOffset = offset;
-		copy.size = piece;
-		vkCmdCopyBuffer(commands, range.buffer, buffer->buffer, 1, &copy);
+		vkCmdCopyBuffer(commands, range.buffer, buffer->buffer, copy_count, copies);
 		barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		buffer->used = vk.serial;
-		data = (const unsigned char *)data + piece;
-		offset += piece;
-		size -= piece;
+		buffer->ordered = vk.serial;
+		buffer->written = vk.serial;
+		i = j;
+		region_done = done;
 	}
+	return 1;
+}
+
+static void buffer_write_ordered(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size)
+{
+	struct xgpu_vulkan_buffer_region region;
+
+	region.offset = offset;
+	region.bytes = data;
+	region.size = size;
+	(void)xgpu_vulkan_buffer_write_ordered_batch(buffer, &region, 1);
 }
 
 void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data, uint32_t size,
@@ -7254,8 +7665,43 @@ void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset
 
 	if (!buffer || !size || (uint64_t)offset + size > buffer->size)
 		return;
+	if (buffer_cpu_direct_safe(buffer))
+	{
+		memcpy((unsigned char *)buffer->mapped + offset, data, size);
+		return;
+	}
 	if (buffer->host == BUFFER_DEVICE)
 	{
+		if (size <= (256u << 10) && vk.bar_type >= 0 && vk.bar_uploads && !vk.pass_active && vk.ring_mapped)
+		{
+			staging = xgpu_vulkan_upload(size, 16, &range);
+			if (staging)
+			{
+				memcpy(staging, data, size);
+				commands = main_commands();
+				barrier(commands,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+					VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+					VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_ACCESS_TRANSFER_WRITE_BIT);
+				memset(&copy, 0, sizeof(copy));
+				copy.srcOffset = range.offset;
+				copy.dstOffset = offset;
+				copy.size = size;
+				vkCmdCopyBuffer(commands, range.buffer, buffer->buffer, 1, &copy);
+				barrier(commands,
+					VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_ACCESS_TRANSFER_WRITE_BIT,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+					VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+					VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+				buffer->used = vk.serial;
+				buffer->ordered = vk.serial;
+				buffer->written = vk.serial;
+				return;
+			}
+		}
 		buffer_write_ordered(buffer, offset, data, size);
 		return;
 	}
@@ -7287,6 +7733,7 @@ void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset
 	copy.dstOffset = offset;
 	copy.size = size;
 	vkCmdCopyBuffer(commands, range.buffer, buffer->buffer, 1, &copy);
+	buffer->written = vk.serial;
 	transfer_done(commands, 1);
 }
 
@@ -7656,12 +8103,16 @@ static void pipeline_stats_log(VkPipeline pipeline, const char *name)
 
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
 	VkResult *result, double *elapsed);
+static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_description *description,
+	VkPipelineCache cache, int probe_shared, VkResult *result, double *elapsed, int *used_cache);
 static struct
 {
 	pthread_t threads[PIPELINE_WORKERS_MOST];
+	VkPipelineCache worker_caches[PIPELINE_WORKERS_MOST];
+	int worker_dirty[PIPELINE_WORKERS_MOST];
 	pthread_mutex_t mutex;
 	pthread_cond_t changed;
-	int started, stop;
+	int started, stop, active;
 	uint64_t submitted, claimed, published;
 	/* the jobs the compilers have finished (written under the mutex, read
 	without it), and their count at the render owner's last publish from
@@ -7680,24 +8131,98 @@ static struct
 	void (*service)(void);
 } pipeline_compiler = { .mutex = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
 
-static void *pipeline_compile_worker(void *unused)
+static VkPipelineCache pipeline_worker_cache_make(void)
 {
-	(void)unused;
+	VkPipelineCacheCreateInfo info;
+	VkPipelineCache cache = VK_NULL_HANDLE;
+
+	if (!vk.device || !vkCreatePipelineCache)
+		return VK_NULL_HANDLE;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+	info.flags = vk.pipeline_cache_control ? VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT : 0;
+	if (vkCreatePipelineCache(vk.device, &info, NULL, &cache) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	return cache;
+}
+
+/* Merge dirty per-worker pipeline caches into vk.pipeline_cache when every
+worker is idle (active == 0 && claimed == submitted). Render thread alone. */
+static void pipeline_worker_caches_merge(int reset_caches)
+{
+	VkPipelineCache sources[PIPELINE_WORKERS_MOST];
+	int indices[PIPELINE_WORKERS_MOST];
+	uint32_t count = 0;
+	int index;
+
+	pthread_mutex_lock(&pipeline_compiler.mutex);
+	if (pipeline_compiler.active != 0 || pipeline_compiler.claimed != pipeline_compiler.submitted)
+	{
+		pthread_mutex_unlock(&pipeline_compiler.mutex);
+		return;
+	}
+	for (index = 0; index < PIPELINE_WORKERS_MOST; index++)
+	{
+		if (pipeline_compiler.worker_dirty[index] && pipeline_compiler.worker_caches[index])
+		{
+			sources[count] = pipeline_compiler.worker_caches[index];
+			indices[count] = index;
+			count++;
+			pipeline_compiler.worker_dirty[index] = 0;
+		}
+	}
+	pthread_mutex_unlock(&pipeline_compiler.mutex);
+	if (!count || !vk.device || !vk.pipeline_cache || !vkMergePipelineCaches)
+		return;
+	if (vkMergePipelineCaches(vk.device, vk.pipeline_cache, count, sources) == VK_SUCCESS)
+	{
+		__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
+		if (reset_caches && vkDestroyPipelineCache && vkCreatePipelineCache)
+		{
+			uint32_t i;
+
+			for (i = 0; i < count; i++)
+			{
+				VkPipelineCache fresh;
+
+				vkDestroyPipelineCache(vk.device, sources[i], NULL);
+				fresh = pipeline_worker_cache_make();
+				pthread_mutex_lock(&pipeline_compiler.mutex);
+				pipeline_compiler.worker_caches[indices[i]] = fresh;
+				pthread_mutex_unlock(&pipeline_compiler.mutex);
+			}
+		}
+	}
+}
+
+static void *pipeline_compile_worker(void *argument)
+{
+	int worker = (int)(intptr_t)argument;
+
 	pipeline_compiler_thread_lower();
 	pthread_mutex_lock(&pipeline_compiler.mutex);
 	for (;;)
 	{
 		uint32_t index;
+		VkPipelineCache cache;
+		int used_cache = 0;
 
 		while (pipeline_compiler.claimed == pipeline_compiler.submitted && !pipeline_compiler.stop)
 			pthread_cond_wait(&pipeline_compiler.changed, &pipeline_compiler.mutex);
 		if (pipeline_compiler.stop)
 			break;
 		index = (uint32_t)(pipeline_compiler.claimed++ % PIPELINE_JOBS);
+		cache = pipeline_compiler.worker_caches[worker];
+		pipeline_compiler.active++;
 		pthread_mutex_unlock(&pipeline_compiler.mutex);
-		pipeline_compiler.jobs[index].pipeline = pipeline_build(&pipeline_compiler.jobs[index].description,
-			&pipeline_compiler.jobs[index].result, &pipeline_compiler.jobs[index].elapsed);
+		pipeline_compiler.jobs[index].pipeline = pipeline_build_cached(
+			&pipeline_compiler.jobs[index].description, cache, 1,
+			&pipeline_compiler.jobs[index].result, &pipeline_compiler.jobs[index].elapsed,
+			&used_cache);
 		pthread_mutex_lock(&pipeline_compiler.mutex);
+		if (used_cache)
+			pipeline_compiler.worker_dirty[worker] = 1;
+		pipeline_compiler.active--;
 		pipeline_compiler.jobs[index].done = 1;
 		__atomic_store_n(&pipeline_compiler.finished, pipeline_compiler.finished + 1, __ATOMIC_RELEASE);
 		pthread_cond_broadcast(&pipeline_compiler.changed);
@@ -7767,6 +8292,8 @@ static void pipeline_wait(struct pipeline_entry *entry, int room)
 		}
 	}
 	pthread_mutex_unlock(&pipeline_compiler.mutex);
+	if (!entry && !room)
+		pipeline_worker_caches_merge(1);
 }
 
 /* the preparation's service (the loading screen's frames) called now, where
@@ -7849,15 +8376,27 @@ static void pipeline_compilers_start(void)
 	if (!pipeline_compiler.started)
 	{
 		long processors = sysconf(_SC_NPROCESSORS_ONLN);
-		int workers = processors > 4 ? (int)processors - 4 : 1;
+		int workers = processors > 2 ? (int)processors - 2 : 1;
 
 		if (workers > PIPELINE_WORKERS_MOST)
 			workers = PIPELINE_WORKERS_MOST;
 		pipeline_compiler.stop = 0;
-		while (pipeline_compiler.started < workers &&
-			pthread_create(&pipeline_compiler.threads[pipeline_compiler.started], NULL, pipeline_compile_worker,
-				NULL) == 0)
+		while (pipeline_compiler.started < workers)
+		{
+			int slot = pipeline_compiler.started;
+
+			pipeline_compiler.worker_caches[slot] = pipeline_worker_cache_make();
+			pipeline_compiler.worker_dirty[slot] = 0;
+			if (pthread_create(&pipeline_compiler.threads[slot], NULL, pipeline_compile_worker,
+				(void *)(intptr_t)slot) != 0)
+			{
+				if (pipeline_compiler.worker_caches[slot] && vk.device && vkDestroyPipelineCache)
+					vkDestroyPipelineCache(vk.device, pipeline_compiler.worker_caches[slot], NULL);
+				pipeline_compiler.worker_caches[slot] = VK_NULL_HANDLE;
+				break;
+			}
 			pipeline_compiler.started++;
+		}
 		host_logf(HOST_LOG_INFO, "vulkan: %d pipeline compilers", pipeline_compiler.started);
 	}
 }
@@ -7918,6 +8457,8 @@ static int pipeline_request_apart(struct pipeline_entry *entry)
 
 static void pipeline_compiler_stop(void)
 {
+	int index;
+
 	if (!pipeline_compiler.started)
 		return;
 	pipeline_wait(NULL, 0);
@@ -7927,6 +8468,14 @@ static void pipeline_compiler_stop(void)
 	pthread_mutex_unlock(&pipeline_compiler.mutex);
 	while (pipeline_compiler.started)
 		pthread_join(pipeline_compiler.threads[--pipeline_compiler.started], NULL);
+	pipeline_worker_caches_merge(0);
+	for (index = 0; index < PIPELINE_WORKERS_MOST; index++)
+	{
+		if (pipeline_compiler.worker_caches[index] && vk.device && vkDestroyPipelineCache)
+			vkDestroyPipelineCache(vk.device, pipeline_compiler.worker_caches[index], NULL);
+		pipeline_compiler.worker_caches[index] = VK_NULL_HANDLE;
+		pipeline_compiler.worker_dirty[index] = 0;
+	}
 }
 
 /* The stream has 16 vertex sources plus constant attributes, but at most
@@ -7946,8 +8495,8 @@ static uint32_t vertex_binding(uint32_t used, uint32_t source)
 	return binding;
 }
 
-static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
-	VkResult *result, double *elapsed)
+static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_description *description,
+	VkPipelineCache cache, int probe_shared, VkResult *result, double *elapsed, int *used_cache)
 {
 	VkPipelineShaderStageCreateInfo stages[2];
 	VkVertexInputBindingDescription bindings[XGPU_VULKAN_BINDINGS];
@@ -8142,16 +8691,49 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 	info.pColorBlendState = &blend;
 	info.pDynamicState = &dynamic;
 	info.layout = vk.pipeline_layout;
+	if (used_cache)
+		*used_cache = 0;
 	if (description->vertex_shader && description->pixel_shader)
 	{
+		VkPipelineCache compile_cache;
+		int capture_stats = pipeline_stats.on && xgpu_vulkan_lt_kernel_name(description->pixel_shader) != NULL;
+		int shared_has_data = __atomic_load_n(&vk.pipeline_cache_has_data, __ATOMIC_ACQUIRE);
+
 		host_load_trace("vulkan.pipeline.driver.begin", "hash=%08x", description_hash(description));
 		started = seconds_now();
-		if (pipeline_stats.on && xgpu_vulkan_lt_kernel_name(description->pixel_shader))
+		if (capture_stats)
 			info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-		*result = vkCreateGraphicsPipelines(vk.device, vk.pipeline_cache, 1, &info, NULL, &pipeline);
+		if (probe_shared && cache && vk.pipeline_cache && vk.pipeline_cache_control &&
+			shared_has_data && !capture_stats)
+		{
+			VkGraphicsPipelineCreateInfo probe = info;
+			VkResult probe_result;
+
+			probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+			probe_result = vkCreateGraphicsPipelines(vk.device, vk.pipeline_cache, 1, &probe, NULL, &pipeline);
+			if (probe_result == VK_SUCCESS && pipeline != VK_NULL_HANDLE)
+			{
+				*result = VK_SUCCESS;
+				*elapsed = seconds_now() - started;
+				host_load_trace("vulkan.pipeline.driver.end", "hash=%08x result=%d",
+					description_hash(description), *result);
+				return pipeline;
+			}
+			pipeline = VK_NULL_HANDLE;
+		}
+		/* Without pipelineCreationCacheControl, a warm shared cache must be
+		used directly so disk-cached pipelines are not recompiled. */
+		compile_cache = cache && (vk.pipeline_cache_control || !shared_has_data) ? cache : vk.pipeline_cache;
+		*result = vkCreateGraphicsPipelines(vk.device, compile_cache, 1, &info, NULL, &pipeline);
 		*elapsed = seconds_now() - started;
 		if (*result == VK_SUCCESS)
+		{
+			if (compile_cache == cache && cache && used_cache)
+				*used_cache = 1;
+			else if (compile_cache == vk.pipeline_cache && vk.pipeline_cache)
+				__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
 			pipeline_stats_log(pipeline, xgpu_vulkan_lt_kernel_name(description->pixel_shader));
+		}
 		host_load_trace("vulkan.pipeline.driver.end", "hash=%08x result=%d", description_hash(description), *result);
 	}
 	else
@@ -8160,6 +8742,12 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
 		*elapsed = 0.0;
 	}
 	return pipeline;
+}
+
+static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
+	VkResult *result, double *elapsed)
+{
+	return pipeline_build_cached(description, VK_NULL_HANDLE, 0, result, elapsed, NULL);
 }
 
 static struct pipeline_entry *pipeline_find_apart(const struct xgpu_vulkan_pipeline_description *description,
@@ -8608,7 +9196,9 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 				info->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 				info->imageView = attachment_view(vk.extras[extra], 0, 1);
 				info->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-				info->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+				info->loadOp = (clear_parts & XGPU_VULKAN_CLEAR_EXTRAS) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+				if (clear_parts & XGPU_VULKAN_CLEAR_EXTRAS)
+					memcpy(info->clearValue.color.float32, clear_color, sizeof(info->clearValue.color.float32));
 				info->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 				if (!info->imageView)
 					break;
@@ -8938,7 +9528,11 @@ void xgpu_vulkan_clear(const int32_t (*rectangles)[4], uint32_t count, uint32_t 
 			{
 				if (vk.color && (parts & XGPU_VULKAN_CLEAR_COLOR) &&
 					(parts & XGPU_VULKAN_CLEAR_CHANNELS) == XGPU_VULKAN_CLEAR_CHANNELS)
+				{
 					clear_parts |= XGPU_VULKAN_CLEAR_COLOR;
+					if (parts & XGPU_VULKAN_CLEAR_EXTRAS)
+						clear_parts |= XGPU_VULKAN_CLEAR_EXTRAS;
+				}
 				if (vk.depth)
 					clear_parts |= parts & (XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL);
 				break;
@@ -10016,9 +10610,10 @@ static int inspect_pass_make(void)
 	pipeline_info.stage.pName = "main";
 	pipeline_info.layout = inspect.layout;
 	/* (the module is kept: a pass made once) */
-	if (!check(vkCreateComputePipelines(vk.device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &inspect.pipeline),
+	if (!check(vkCreateComputePipelines(vk.device, vk.pipeline_cache, 1, &pipeline_info, NULL, &inspect.pipeline),
 		"vkCreateComputePipelines (inspect)"))
 		return 0;
+	xgpu_vulkan_pipeline_cache_grew(1);
 	sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	sizes[0].descriptorCount = INSPECT_SETS * 2;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -10356,7 +10951,7 @@ uint32_t *xgpu_vulkan_inspect_read(struct xgpu_vulkan_image *image, uint32_t *wi
 			vk.readback = VK_NULL_HANDLE;
 		}
 		if (!buffer_make(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_READBACK, &vk.readback, &vk.readback_memory,
-			(void **)&vk.readback_mapped))
+			(void **)&vk.readback_mapped, NULL))
 		{
 			vk.readback_size = 0;
 			free(ids);
@@ -10479,79 +11074,106 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	}
 	if (vk.push_textures && !texture_push(commands, draw->textures))
 		return;
-	viewport.x = (float)dynamic->viewport[0];
-	viewport.y = (float)dynamic->viewport[1];
-	viewport.width = (float)dynamic->viewport[2];
-	viewport.height = (float)dynamic->viewport[3];
-	viewport.minDepth = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - dynamic->depth_range[1] : dynamic->depth_range[0];
-	viewport.maxDepth = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - dynamic->depth_range[0] : dynamic->depth_range[1];
-	/* (the scissor rectangle where it is one, else the whole target, as
-	OpenGL's scissor test is enabled; inside the targets) */
-	if (dynamic->scissor[2] > 0 && dynamic->scissor[3] > 0)
 	{
-		left = dynamic->scissor[0];
-		top = dynamic->scissor[1];
-		right = left + dynamic->scissor[2];
-		bottom = top + dynamic->scissor[3];
-	}
-	else
-	{
-		left = top = 0;
-		right = (int32_t)vk.pass_width;
-		bottom = (int32_t)vk.pass_height;
-	}
-	if (left < 0)
-		left = 0;
-	if (top < 0)
-		top = 0;
-	if (right > (int32_t)vk.pass_width)
-		right = (int32_t)vk.pass_width;
-	if (bottom > (int32_t)vk.pass_height)
-		bottom = (int32_t)vk.pass_height;
-	if (right <= left || bottom <= top)
-		return;
-	pass_clear_drawn(left, top, right, bottom);
-	scissor.offset.x = left;
-	scissor.offset.y = top;
-	scissor.extent.width = (uint32_t)(right - left);
-	scissor.extent.height = (uint32_t)(bottom - top);
-	/* (each only where it differs from what the command buffer has: the
-	game's draws mostly repeat their neighbours' state) */
-	if (!vk.bound.dynamic || memcmp(&vk.bound.viewport, &viewport, sizeof(viewport)))
-	{
-		vkCmdSetViewport(commands, 0, 1, &viewport);
-		vk.bound.viewport = viewport;
-	}
-	if (!vk.bound.dynamic || memcmp(&vk.bound.scissor, &scissor, sizeof(scissor)))
-	{
-		vkCmdSetScissor(commands, 0, 1, &scissor);
-		vk.bound.scissor = scissor;
-	}
-	if (!vk.bound.dynamic || memcmp(vk.bound.depth_bias, dynamic->depth_bias, sizeof(vk.bound.depth_bias)))
-	{
-		/* (reversed: the constant bias the shaders', the slope's turned) */
-		if (XGPU_VULKAN_REVERSED_DEPTH)
-			vkCmdSetDepthBias(commands, 0.0f, 0.0f, -dynamic->depth_bias[0]);
+		VkPrimitiveTopology topology = topology_of(draw->topology);
+
+		/* fast path: skip viewport/scissor recomputation and individual dynamic-state
+		memcmp calls when the incoming dynamic state and pass dimensions match the last
+		bound draw */
+		if (vk.bound.dynamic && vk.bound.last_pass_width == vk.pass_width &&
+			vk.bound.last_pass_height == vk.pass_height &&
+			!memcmp(&vk.bound.last_dynamic, dynamic, sizeof(*dynamic)))
+		{
+			if (vk.pass_clear.active)
+				pass_clear_drawn(vk.bound.scissor.offset.x, vk.bound.scissor.offset.y,
+					vk.bound.scissor.offset.x + (int32_t)vk.bound.scissor.extent.width,
+					vk.bound.scissor.offset.y + (int32_t)vk.bound.scissor.extent.height);
+			if (vk.bound.topology != topology)
+			{
+				vkCmdSetPrimitiveTopology(commands, topology);
+				vk.bound.topology = topology;
+			}
+		}
 		else
-			vkCmdSetDepthBias(commands, dynamic->depth_bias[1], 0.0f, dynamic->depth_bias[0]);
-		memcpy(vk.bound.depth_bias, dynamic->depth_bias, sizeof(vk.bound.depth_bias));
+		{
+			viewport.x = (float)dynamic->viewport[0];
+			viewport.y = (float)dynamic->viewport[1];
+			viewport.width = (float)dynamic->viewport[2];
+			viewport.height = (float)dynamic->viewport[3];
+			viewport.minDepth = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - dynamic->depth_range[1] : dynamic->depth_range[0];
+			viewport.maxDepth = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - dynamic->depth_range[0] : dynamic->depth_range[1];
+			/* (the scissor rectangle where it is one, else the whole target, as
+			OpenGL's scissor test is enabled; inside the targets) */
+			if (dynamic->scissor[2] > 0 && dynamic->scissor[3] > 0)
+			{
+				left = dynamic->scissor[0];
+				top = dynamic->scissor[1];
+				right = left + dynamic->scissor[2];
+				bottom = top + dynamic->scissor[3];
+			}
+			else
+			{
+				left = top = 0;
+				right = (int32_t)vk.pass_width;
+				bottom = (int32_t)vk.pass_height;
+			}
+			if (left < 0)
+				left = 0;
+			if (top < 0)
+				top = 0;
+			if (right > (int32_t)vk.pass_width)
+				right = (int32_t)vk.pass_width;
+			if (bottom > (int32_t)vk.pass_height)
+				bottom = (int32_t)vk.pass_height;
+			if (right <= left || bottom <= top)
+				return;
+			pass_clear_drawn(left, top, right, bottom);
+			scissor.offset.x = left;
+			scissor.offset.y = top;
+			scissor.extent.width = (uint32_t)(right - left);
+			scissor.extent.height = (uint32_t)(bottom - top);
+			/* (each only where it differs from what the command buffer has: the
+			game's draws mostly repeat their neighbours' state) */
+			if (!vk.bound.dynamic || memcmp(&vk.bound.viewport, &viewport, sizeof(viewport)))
+			{
+				vkCmdSetViewport(commands, 0, 1, &viewport);
+				vk.bound.viewport = viewport;
+			}
+			if (!vk.bound.dynamic || memcmp(&vk.bound.scissor, &scissor, sizeof(scissor)))
+			{
+				vkCmdSetScissor(commands, 0, 1, &scissor);
+				vk.bound.scissor = scissor;
+			}
+			if (!vk.bound.dynamic || memcmp(vk.bound.depth_bias, dynamic->depth_bias, sizeof(vk.bound.depth_bias)))
+			{
+				/* (reversed: the constant bias the shaders', the slope's turned) */
+				if (XGPU_VULKAN_REVERSED_DEPTH)
+					vkCmdSetDepthBias(commands, 0.0f, 0.0f, -dynamic->depth_bias[0]);
+				else
+					vkCmdSetDepthBias(commands, dynamic->depth_bias[1], 0.0f, dynamic->depth_bias[0]);
+				memcpy(vk.bound.depth_bias, dynamic->depth_bias, sizeof(vk.bound.depth_bias));
+			}
+			if (!vk.bound.dynamic || memcmp(vk.bound.blend, dynamic->blend_color, sizeof(vk.bound.blend)))
+			{
+				vkCmdSetBlendConstants(commands, dynamic->blend_color);
+				memcpy(vk.bound.blend, dynamic->blend_color, sizeof(vk.bound.blend));
+			}
+			if (!vk.bound.dynamic || vk.bound.stencil_reference != (dynamic->stencil_reference & 0xff))
+			{
+				vkCmdSetStencilReference(commands, VK_STENCIL_FACE_FRONT_AND_BACK, dynamic->stencil_reference & 0xff);
+				vk.bound.stencil_reference = dynamic->stencil_reference & 0xff;
+			}
+			if (!vk.bound.dynamic || vk.bound.topology != topology)
+			{
+				vkCmdSetPrimitiveTopology(commands, topology);
+				vk.bound.topology = topology;
+			}
+			vk.bound.last_dynamic = *dynamic;
+			vk.bound.last_pass_width = vk.pass_width;
+			vk.bound.last_pass_height = vk.pass_height;
+			vk.bound.dynamic = 1;
+		}
 	}
-	if (!vk.bound.dynamic || memcmp(vk.bound.blend, dynamic->blend_color, sizeof(vk.bound.blend)))
-	{
-		vkCmdSetBlendConstants(commands, dynamic->blend_color);
-		memcpy(vk.bound.blend, dynamic->blend_color, sizeof(vk.bound.blend));
-	}
-	if (!vk.bound.dynamic || vk.bound.stencil_reference != (dynamic->stencil_reference & 0xff))
-	{
-		vkCmdSetStencilReference(commands, VK_STENCIL_FACE_FRONT_AND_BACK, dynamic->stencil_reference & 0xff);
-		vk.bound.stencil_reference = dynamic->stencil_reference & 0xff;
-	}
-	if (!vk.bound.dynamic || vk.bound.topology != topology_of(draw->topology))
-	{
-		vkCmdSetPrimitiveTopology(commands, topology_of(draw->topology));
-		vk.bound.topology = topology_of(draw->topology);
-	}
-	vk.bound.dynamic = 1;
 	/* display.hdr: a draw that reads its colour attachment binds it as its
 	input, and, unless the device orders the reads in rasterization order,
 	sees the pass's draws before it through a framebuffer-local barrier
@@ -10632,25 +11254,31 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	offsets[1] = (uint32_t)draw->uniforms.offset;
 	if (vk.push_textures)
 	{
-		if (vk.bound.sets[0] != sets[0] || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
+		if (vk.bound.sets[0] != sets[0] || vk.bound.offsets[0] != offsets[0] || vk.bound.offsets[1] != offsets[1])
 		{
 			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 1, sets, 2, offsets);
 			vk.bound.sets[0] = sets[0];
-			memcpy(vk.bound.offsets, offsets, sizeof(offsets));
+			vk.bound.offsets[0] = offsets[0];
+			vk.bound.offsets[1] = offsets[1];
 		}
 	}
-	else if (memcmp(vk.bound.sets, sets, sizeof(sets)) || memcmp(vk.bound.offsets, offsets, sizeof(offsets)))
+	else if (vk.bound.sets[0] != sets[0] || vk.bound.sets[1] != sets[1] ||
+		vk.bound.offsets[0] != offsets[0] || vk.bound.offsets[1] != offsets[1])
 	{
 		vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 2, sets, 2, offsets);
-		memcpy(vk.bound.sets, sets, sizeof(sets));
-		memcpy(vk.bound.offsets, offsets, sizeof(offsets));
+		vk.bound.sets[0] = sets[0];
+		vk.bound.sets[1] = sets[1];
+		vk.bound.offsets[0] = offsets[0];
+		vk.bound.offsets[1] = offsets[1];
 	}
-	for (index = 0; index < XGPU_VULKAN_BINDINGS; index++)
 	{
-		if ((draw->bindings & (1u << index)) && draw->vertices[index].buffer)
-		{
-			uint32_t binding = vertex_binding(draw->bindings, index);
+		uint32_t mask, binding = 0;
 
+		for (mask = draw->bindings & ((1u << XGPU_VULKAN_BINDINGS) - 1u); mask; mask &= mask - 1u, binding++)
+		{
+			index = (uint32_t)__builtin_ctz(mask);
+			if (!draw->vertices[index].buffer)
+				continue;
 			if (vk.bound.vertices[binding] == draw->vertices[index].buffer &&
 				vk.bound.vertex_offsets[binding] == draw->vertices[index].offset)
 				continue;
@@ -10714,17 +11342,165 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 
 /* ---------- submissions */
 
+/* ---------- NVIDIA Reflex (VK_NV_low_latency2) */
+
+#ifdef VK_NV_low_latency2
+static void reflex_marker(VkSwapchainKHR swapchain, uint64_t id, VkLatencyMarkerNV which)
+{
+	VkSetLatencyMarkerInfoNV info;
+
+	if (!vk.low_latency2 || !vkSetLatencyMarkerNV || !swapchain || !id)
+		return;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+	info.presentID = id;
+	info.marker = which;
+	vkSetLatencyMarkerNV(vk.device, swapchain, &info);
+}
+
+static void reflex_swapchain_set(VkSwapchainKHR swapchain)
+{
+	if (!vk.reflex_lock_init)
+		return;
+	pthread_mutex_lock(&vk.reflex_lock);
+	vk.reflex_swapchain = swapchain;
+	if (!swapchain)
+	{
+		while (vk.reflex_in_flight > 0)
+			pthread_cond_wait(&vk.reflex_idle, &vk.reflex_lock);
+		vk.reflex_mode = -1;
+	}
+	pthread_mutex_unlock(&vk.reflex_lock);
+}
+
+static void reflex_mode_update(int force)
+{
+	uint32_t mode;
+	int fg, enable;
+	VkLatencySleepModeInfoNV info;
+
+	if (!vk.low_latency2 || !vkSetLatencySleepModeNV || !vk.swapchain)
+		return;
+	mode = __atomic_load_n(&vk.low_latency, __ATOMIC_ACQUIRE);
+	fg = xgpu_vulkan_framegen_active();
+	/* Enable Reflex only when DLSS Frame Generation is active, or when
+	display.low_latency is on/auto/VRR and software display pacing
+	(display_wait) is NOT already pacing the game. */
+	enable = fg || ((mode != 2u && mode != 4u) && !vk.paced);
+	if (!force && vk.reflex_mode == enable && vk.reflex_fg == fg)
+		return;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+	info.lowLatencyMode = enable ? VK_TRUE : VK_FALSE;
+	info.lowLatencyBoost = enable ? VK_TRUE : VK_FALSE;
+	info.minimumIntervalUs = 0;
+	if (vkSetLatencySleepModeNV(vk.device, vk.swapchain, &info) != VK_SUCCESS)
+		return;
+	if (vk.reflex_lock_init)
+	{
+		pthread_mutex_lock(&vk.reflex_lock);
+		vk.reflex_mode = enable;
+		vk.reflex_fg = fg;
+		pthread_mutex_unlock(&vk.reflex_lock);
+	}
+	else
+	{
+		vk.reflex_mode = enable;
+		vk.reflex_fg = fg;
+	}
+	host_logf(HOST_LOG_INFO, "vulkan: NVIDIA Reflex (VK_NV_low_latency2) %s%s",
+		enable ? "on (boost)" : "off", fg ? " [Frame Generation]" : "");
+}
+
+static void reflex_guest_sim_end(uint64_t frame_id)
+{
+	VkSwapchainKHR swapchain;
+
+	if (!vk.low_latency2 || !vk.reflex_lock_init || !frame_id)
+		return;
+	pthread_mutex_lock(&vk.reflex_lock);
+	swapchain = vk.reflex_swapchain;
+	if (!swapchain)
+	{
+		pthread_mutex_unlock(&vk.reflex_lock);
+		return;
+	}
+	vk.reflex_in_flight++;
+	pthread_mutex_unlock(&vk.reflex_lock);
+	reflex_marker(swapchain, frame_id, VK_LATENCY_MARKER_SIMULATION_END_NV);
+	pthread_mutex_lock(&vk.reflex_lock);
+	if (--vk.reflex_in_flight == 0)
+		pthread_cond_broadcast(&vk.reflex_idle);
+	pthread_mutex_unlock(&vk.reflex_lock);
+}
+
+static void reflex_guest_sleep(uint64_t next_frame_id, int do_sleep)
+{
+	VkSwapchainKHR swapchain;
+	int enabled;
+	uint64_t sleep_val = 0;
+
+	if (!vk.low_latency2 || !vk.reflex_lock_init || !next_frame_id)
+		return;
+	pthread_mutex_lock(&vk.reflex_lock);
+	swapchain = vk.reflex_swapchain;
+	enabled = vk.reflex_mode > 0;
+	if (!swapchain)
+	{
+		pthread_mutex_unlock(&vk.reflex_lock);
+		return;
+	}
+	if (do_sleep && enabled && vk.reflex_semaphore)
+		sleep_val = ++vk.reflex_sleep_value;
+	vk.reflex_in_flight++;
+	pthread_mutex_unlock(&vk.reflex_lock);
+	if (sleep_val && vkLatencySleepNV && vkWaitSemaphores)
+	{
+		VkLatencySleepInfoNV sleep_info;
+
+		memset(&sleep_info, 0, sizeof(sleep_info));
+		sleep_info.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV;
+		sleep_info.signalSemaphore = vk.reflex_semaphore;
+		sleep_info.value = sleep_val;
+		if (vkLatencySleepNV(vk.device, swapchain, &sleep_info) == VK_SUCCESS)
+		{
+			VkSemaphoreWaitInfo wait_info;
+
+			memset(&wait_info, 0, sizeof(wait_info));
+			wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+			wait_info.semaphoreCount = 1;
+			wait_info.pSemaphores = &vk.reflex_semaphore;
+			wait_info.pValues = &sleep_val;
+			/* Bounded wait (100 ms) so a stalled driver can never hang the game thread. */
+			(void)vkWaitSemaphores(vk.device, &wait_info, 100000000ull);
+		}
+	}
+	reflex_marker(swapchain, next_frame_id, VK_LATENCY_MARKER_SIMULATION_START_NV);
+	reflex_marker(swapchain, next_frame_id, VK_LATENCY_MARKER_INPUT_SAMPLE_NV);
+	pthread_mutex_lock(&vk.reflex_lock);
+	if (--vk.reflex_in_flight == 0)
+		pthread_cond_broadcast(&vk.reflex_idle);
+	pthread_mutex_unlock(&vk.reflex_lock);
+}
+#else
+static void reflex_swapchain_set(VkSwapchainKHR swapchain) { (void)swapchain; }
+static void reflex_mode_update(int force) { (void)force; }
+#endif
+
 /* the recording submitted, with the semaphores of a present (VK_NULL_HANDLE:
 none); returns its number */
 static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 {
 	VkSubmitInfo info;
 	VkTimelineSemaphoreSubmitInfo timeline;
+#ifdef VK_NV_low_latency2
+	VkLatencySubmissionPresentIdNV latency_present_id;
+#endif
 	VkCommandBuffer buffers[2];
-	VkSemaphore signals[2];
-	uint64_t values[2] = { 0, 0 }, wait_values[1] = { 0 };
-	VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-	uint32_t count = 0;
+	VkSemaphore waits[2], signals[2];
+	uint64_t values[2] = { 0, 0 }, wait_values[2] = { 0, 0 };
+	VkPipelineStageFlags wait_stages[2];
+	uint32_t count = 0, wait_count = 0;
 	uint64_t serial;
 
 	if (!vk.recording)
@@ -10757,6 +11533,22 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	vk.barrier_carried = vk.vertex_barrier_unused || vk.transfer_unnumbered;
 	vk.transfer_unnumbered = 0;
 	serial = vk.serial;
+	if (wait_semaphore)
+	{
+		waits[wait_count] = wait_semaphore;
+		wait_values[wait_count] = 0;
+		wait_stages[wait_count] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		wait_count++;
+	}
+	if (vk.async_wait_serial && vk.async_timeline)
+	{
+		waits[wait_count] = vk.async_timeline;
+		wait_values[wait_count] = vk.async_wait_serial;
+		wait_stages[wait_count] = vk.async_wait_stage ? vk.async_wait_stage : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		wait_count++;
+		vk.async_wait_serial = 0;
+		vk.async_wait_stage = 0;
+	}
 	signals[0] = vk.timeline;
 	values[0] = serial;
 	signals[1] = signal_semaphore;
@@ -10764,14 +11556,23 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
 	timeline.signalSemaphoreValueCount = signal_semaphore ? 2 : 1;
 	timeline.pSignalSemaphoreValues = values;
-	timeline.waitSemaphoreValueCount = wait_semaphore ? 1 : 0;
-	timeline.pWaitSemaphoreValues = wait_values;
+	timeline.waitSemaphoreValueCount = wait_count;
+	timeline.pWaitSemaphoreValues = wait_count ? wait_values : NULL;
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+	{
+		memset(&latency_present_id, 0, sizeof(latency_present_id));
+		latency_present_id.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV;
+		latency_present_id.presentID = vk.reflex_frame_id;
+		timeline.pNext = &latency_present_id;
+	}
+#endif
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	info.pNext = &timeline;
-	info.waitSemaphoreCount = wait_semaphore ? 1 : 0;
-	info.pWaitSemaphores = &wait_semaphore;
-	info.pWaitDstStageMask = &wait_stage;
+	info.waitSemaphoreCount = wait_count;
+	info.pWaitSemaphores = wait_count ? waits : NULL;
+	info.pWaitDstStageMask = wait_count ? wait_stages : NULL;
 	info.commandBufferCount = count;
 	info.pCommandBuffers = buffers;
 	info.signalSemaphoreCount = signal_semaphore ? 2 : 1;
@@ -10781,7 +11582,17 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	vk.slot->signalled = signal_semaphore;
 	vk.slot->buffers = count;
 	xgpu_vulkan_framegen_queue_lock();
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+		reflex_marker(vk.swapchain, vk.reflex_frame_id, vk.reflex_submit_oob ?
+			VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_START_NV : VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+#endif
 	check(vkQueueSubmit(vk.queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit");
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+		reflex_marker(vk.swapchain, vk.reflex_frame_id, vk.reflex_submit_oob ?
+			VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_END_NV : VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
+#endif
 	xgpu_vulkan_framegen_queue_unlock();
 	vk.slot->ring_end = vk.ring_head;
 	vk.recording = 0;
@@ -10823,9 +11634,165 @@ static void ring_reclaim(void)
 	}
 }
 
+static void async_compute_destroy(void)
+{
+	uint32_t index;
+
+	if (vk.device)
+	{
+		for (index = 0; index < SLOTS; index++)
+		{
+			if (vk.async_pools[index] && vkDestroyCommandPool)
+				vkDestroyCommandPool(vk.device, vk.async_pools[index], NULL);
+			vk.async_pools[index] = VK_NULL_HANDLE;
+			vk.async_cmds[index] = VK_NULL_HANDLE;
+			vk.async_serials[index] = 0;
+		}
+		if (vk.async_timeline && vkDestroySemaphore)
+			vkDestroySemaphore(vk.device, vk.async_timeline, NULL);
+	}
+	vk.async_timeline = VK_NULL_HANDLE;
+	vk.async_queue = VK_NULL_HANDLE;
+	vk.async_family = UINT32_MAX;
+	vk.async_serial = 0;
+	vk.async_completed = 0;
+	vk.async_slot = 0;
+	vk.async_wait_serial = 0;
+	vk.async_wait_stage = 0;
+}
+
+static void async_serial_wait(uint64_t serial)
+{
+	VkSemaphoreWaitInfo info;
+	uint64_t value = vk.async_completed;
+	VkResult result;
+
+	if (!serial || serial <= vk.async_completed || !vk.async_timeline)
+		return;
+	if (vkGetSemaphoreCounterValue(vk.device, vk.async_timeline, &value) == VK_SUCCESS && value > vk.async_completed)
+		vk.async_completed = value;
+	if (serial <= vk.async_completed)
+		return;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+	info.semaphoreCount = 1;
+	info.pSemaphores = &vk.async_timeline;
+	info.pValues = &serial;
+	result = vkWaitSemaphores(vk.device, &info, SERIAL_STALL_NS);
+	if (result == VK_TIMEOUT)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: async compute has not passed serial %llu in %llu s",
+			(unsigned long long)serial, (unsigned long long)(SERIAL_STALL_NS / 1000000000ull));
+		while ((result = vkWaitSemaphores(vk.device, &info, SERIAL_STALL_NS)) == VK_TIMEOUT)
+			;
+	}
+	check(result, "vkWaitSemaphores(async)");
+	if (vkGetSemaphoreCounterValue(vk.device, vk.async_timeline, &value) == VK_SUCCESS && value > vk.async_completed)
+		vk.async_completed = value;
+}
+
+int xgpu_vulkan_update_after_bind(void)
+{
+	return vk.update_after_bind;
+}
+
+int xgpu_vulkan_async_compute_available(void)
+{
+	return async_compute_active() && vk.async_timeline != VK_NULL_HANDLE;
+}
+
+void xgpu_vulkan_image_async_hint(int async_shared)
+{
+	vk.async_image_hint = async_shared != 0;
+}
+
+VkCommandBuffer xgpu_vulkan_async_compute_begin(void)
+{
+	uint32_t slot;
+	VkCommandBufferBeginInfo begin;
+
+	if (!xgpu_vulkan_async_compute_available())
+		return VK_NULL_HANDLE;
+	slot = vk.async_slot % SLOTS;
+	if (vk.async_serials[slot])
+		async_serial_wait(vk.async_serials[slot]);
+	if (!check(vkResetCommandPool(vk.device, vk.async_pools[slot], 0), "vkResetCommandPool(async)"))
+		return VK_NULL_HANDLE;
+	memset(&begin, 0, sizeof(begin));
+	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (!check(vkBeginCommandBuffer(vk.async_cmds[slot], &begin), "vkBeginCommandBuffer(async)"))
+		return VK_NULL_HANDLE;
+	vk.async_slot = (slot + 1) % SLOTS;
+	return vk.async_cmds[slot];
+}
+
+uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_graphics_serial)
+{
+	VkSubmitInfo info;
+	VkTimelineSemaphoreSubmitInfo timeline;
+	VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	uint64_t serial;
+	uint32_t index;
+
+	if (!cmd || !xgpu_vulkan_async_compute_available())
+		return 0;
+	if (!check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(async)"))
+		return 0;
+	serial = ++vk.async_serial;
+	memset(&timeline, 0, sizeof(timeline));
+	timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+	if (wait_graphics_serial > 0)
+	{
+		timeline.waitSemaphoreValueCount = 1;
+		timeline.pWaitSemaphoreValues = &wait_graphics_serial;
+	}
+	timeline.signalSemaphoreValueCount = 1;
+	timeline.pSignalSemaphoreValues = &serial;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	info.pNext = &timeline;
+	if (wait_graphics_serial > 0)
+	{
+		info.waitSemaphoreCount = 1;
+		info.pWaitSemaphores = &vk.timeline;
+		info.pWaitDstStageMask = &wait_stage;
+	}
+	info.commandBufferCount = 1;
+	info.pCommandBuffers = &cmd;
+	info.signalSemaphoreCount = 1;
+	info.pSignalSemaphores = &vk.async_timeline;
+	check(vkQueueSubmit(vk.async_queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit(async)");
+	for (index = 0; index < SLOTS; index++)
+	{
+		if (vk.async_cmds[index] == cmd)
+		{
+			vk.async_serials[index] = serial;
+			break;
+		}
+	}
+	return serial;
+}
+
+void xgpu_vulkan_async_compute_wait_main(uint64_t async_serial, VkPipelineStageFlags dst_stage)
+{
+	if (!async_serial || !xgpu_vulkan_async_compute_available())
+		return;
+	if (!dst_stage)
+		dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	if (async_serial > vk.async_wait_serial)
+		vk.async_wait_serial = async_serial;
+	vk.async_wait_stage |= dst_stage;
+}
+
 void xgpu_vulkan_wait(uint64_t fence)
 {
 	serial_wait(fence);
+	if (vk.async_queue && vk.async_serial > vk.async_completed && vkQueueWaitIdle)
+	{
+		check(vkQueueWaitIdle(vk.async_queue), "vkQueueWaitIdle(async)");
+		vk.async_completed = vk.async_serial;
+	}
 	ring_reclaim();
 }
 
@@ -10859,6 +11826,7 @@ static void swapchain_forget(void)
 			vkDestroySemaphore(vk.device, vk.presentable[index], NULL);
 		vk.presentable[index] = VK_NULL_HANDLE;
 	}
+	reflex_swapchain_set(VK_NULL_HANDLE);
 	xgpu_vulkan_pacing_swapchain(VK_NULL_HANDLE);
 	vkDestroySwapchainKHR(vk.device, vk.swapchain, NULL);
 	vk.swapchain = VK_NULL_HANDLE;
@@ -11032,7 +12000,7 @@ static int hdr_output_choose(void)
 	if (!vk.hdr_active || !display_shows_hdr())
 		return XGPU_HDR_OUTPUT_SDR;
 #ifdef _WIN32
-	first = XGPU_HDR_OUTPUT_SCRGB;
+	first = xgpu_vulkan_framegen_active() ? XGPU_HDR_OUTPUT_PQ : XGPU_HDR_OUTPUT_SCRGB;
 #else
 	first = XGPU_HDR_OUTPUT_PQ;
 #endif
@@ -11436,6 +12404,9 @@ static int swapchain_make(void)
 	VkSurfaceFormatKHR formats[64];
 	VkPresentModeKHR modes[16];
 	VkSwapchainCreateInfoKHR info;
+#ifdef VK_NV_low_latency2
+	VkSwapchainLatencyCreateInfoNV latency_create;
+#endif
 	VkSemaphoreCreateInfo semaphore;
 	uint32_t format_count = 64, mode_count = 16, index;
 	VkSwapchainKHR old = vk.swapchain;
@@ -11580,11 +12551,20 @@ static int swapchain_make(void)
 	}
 	else if (!vk.paced && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR)
 		info.minImageCount = capabilities.minImageCount > 2 ? capabilities.minImageCount : 2;
+	/* (MAILBOX / IMMEDIATE: request at least 4 swapchain images so
+	vkAcquireNextImageKHR never blocks waiting on an in-flight GPU frame) */
+	if ((vk.present_mode == VK_PRESENT_MODE_MAILBOX_KHR || vk.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) &&
+		info.minImageCount < 4)
+		info.minImageCount = 4;
 	/* (display.frame_generation: one more, the drawn frame's, held for the
 	presenting thread while the next frame's generated one is acquired) */
 	vk.framegen_images = xgpu_vulkan_framegen_active();
 	if (vk.framegen_images)
+	{
+		if (info.minImageCount < 4)
+			info.minImageCount = 4;
 		info.minImageCount++;
+	}
 	if (capabilities.maxImageCount && info.minImageCount > capabilities.maxImageCount)
 		info.minImageCount = capabilities.maxImageCount;
 	if (info.minImageCount > 8)
@@ -11604,6 +12584,16 @@ static int swapchain_make(void)
 	info.presentMode = vk.present_mode;
 	info.clipped = VK_TRUE;
 	info.oldSwapchain = old;
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2)
+	{
+		memset(&latency_create, 0, sizeof(latency_create));
+		latency_create.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV;
+		latency_create.pNext = info.pNext;
+		latency_create.latencyModeEnable = VK_TRUE;
+		info.pNext = &latency_create;
+	}
+#endif
 	if (old)
 	{
 		/* (display.low_latency's thread let go of the one before first: a
@@ -11611,6 +12601,7 @@ static int swapchain_make(void)
 		calls on it, display timing's, crashed gamescope's layer on the Steam
 		Deck as the new one was made) */
 		(void)xgpu_vulkan_framegen_presented();
+		reflex_swapchain_set(VK_NULL_HANDLE);
 		xgpu_vulkan_pacing_swapchain(VK_NULL_HANDLE);
 		vkDeviceWaitIdle(vk.device);
 		for (index = 0; index < vk.swapchain_image_count; index++)
@@ -11625,6 +12616,7 @@ static int swapchain_make(void)
 	{
 		vk.swapchain = VK_NULL_HANDLE;
 		vk.swapchain_image_count = 0;
+		reflex_swapchain_set(VK_NULL_HANDLE);
 		xgpu_vulkan_pacing_swapchain(VK_NULL_HANDLE);
 		if (old)
 			vkDestroySwapchainKHR(vk.device, old, NULL);
@@ -11636,6 +12628,8 @@ static int swapchain_make(void)
 	}
 	/* (the presents to the one before no longer waited for) */
 	xgpu_vulkan_pacing_swapchain(vk.swapchain);
+	reflex_swapchain_set(vk.swapchain);
+	reflex_mode_update(1);
 	if (old)
 		vkDestroySwapchainKHR(vk.device, old, NULL);
 	vk.swapchain_image_count = 8;
@@ -12298,9 +13292,20 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 		vk.gpu_time_present = 0;
 		gpu_time_end_into(main_commands());
 	}
+	{
+		uint64_t reflex_id = (uint64_t)host_render_stream_frame_playing();
+
+		if (!reflex_id)
+			reflex_id = vk.frame + 1ull;
+		vk.reflex_frame_id = reflex_id;
+		vk.reflex_submit_oob = (how & PRESENT_GENERATED) != 0;
+	}
 	if (trace)
 		host_load_trace("vulkan.present.submit.begin", "");
 	serial = submit(acquired, vk.presentable[index]);
+	if (frame)
+		host_render_stream_frame_ready();
+	vk.reflex_submit_oob = 0;
 	if (trace)
 		host_load_trace("vulkan.present.submit.end", "");
 	memset(&info, 0, sizeof(info));
@@ -12315,17 +13320,29 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 	the thread's last) */
 	if (later)
 	{
-		xgpu_vulkan_framegen_present_later(vkQueuePresentKHR, vk.queue, &info, serial);
+		xgpu_vulkan_framegen_present_later(vkQueuePresentKHR, vk.queue, &info, serial, vk.reflex_frame_id);
 		host_load_trace("vulkan.present.return", "result=held image=%d", image != NULL);
 		return serial;
 	}
+	xgpu_vulkan_pacing_display_blocking(1);
 	framegen_presented();
+	xgpu_vulkan_pacing_display_blocking(0);
 	if (trace)
 		host_load_trace("vulkan.queue_present.begin", "");
 	if (fifo)
 		xgpu_vulkan_pacing_display_blocking(1);
 	xgpu_vulkan_framegen_queue_lock();
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+		reflex_marker(vk.swapchain, vk.reflex_frame_id, (how & PRESENT_GENERATED) ?
+			VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV : VK_LATENCY_MARKER_PRESENT_START_NV);
+#endif
 	result = xgpu_vulkan_pacing_present(vkQueuePresentKHR, vk.queue, &info, frame, serial);
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+		reflex_marker(vk.swapchain, vk.reflex_frame_id, (how & PRESENT_GENERATED) ?
+			VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV : VK_LATENCY_MARKER_PRESENT_END_NV);
+#endif
 	xgpu_vulkan_framegen_queue_unlock();
 	if (fifo)
 		xgpu_vulkan_pacing_display_blocking(0);
@@ -12950,17 +13967,23 @@ void xgpu_vulkan_loading_present(struct xgpu_vulkan_image *image)
 frame on (xgpu_vulkan_pacing.c); the swapchain made again for its images */
 static void frame_pacing_update(void)
 {
-	int fifo, paced;
+	int fifo, paced, reflex_fg = 0;
 
 	window_changes();
-	/* (FIFO: vsync's, or the only mode a surface has) */
-	fifo = vk.swapchain ? vk.present_mode == VK_PRESENT_MODE_FIFO_KHR : vk.interval > 0;
+#ifdef VK_NV_low_latency2
+	reflex_fg = xgpu_vulkan_framegen_active() && vk.low_latency2 && vkSetLatencySleepModeNV && vk.swapchain;
+#endif
+	/* (FIFO: vsync's, or the only mode a surface has; when DLSS Frame
+	Generation + Reflex are active, Reflex's vkLatencySleepNV paces the game
+	alone so software display_wait() never double-sleeps beside it) */
+	fifo = !reflex_fg && (vk.swapchain ? vk.present_mode == VK_PRESENT_MODE_FIFO_KHR : vk.interval > 0);
 	paced = xgpu_vulkan_pacing_mode((int)__atomic_load_n(&vk.low_latency, __ATOMIC_ACQUIRE), vk.interval, fifo,
 		vk.frame % 120 ? 0 : host_vulkan_display_period());
 	if ((!paced != !vk.paced || (paced == XGPU_VULKAN_PACING_VARIABLE) != (vk.paced == XGPU_VULKAN_PACING_VARIABLE)) &&
 		vk.swapchain && vk.interval <= 1)
 		vk.swapchain_stale = 1;
 	vk.paced = paced;
+	reflex_mode_update(0);
 }
 
 /* the frames ahead of the GPU bounded (xgpu_vulkan_pacing_frames_ahead):
@@ -12996,7 +14019,7 @@ static void frames_ahead_update(int present_window)
 		fifo_ahead = !asked || !*asked ? -1 : atoi(asked) > 0 ? 1 : 0;
 	}
 	ahead = present_window && vk.swapchain && vk.present_mode == VK_PRESENT_MODE_FIFO_KHR ?
-		(fifo_ahead >= 0 ? fifo_ahead : vk.paced ? 1 : 0) : -1;
+		(fifo_ahead >= 0 ? fifo_ahead : (vk.paced || vk.reflex_mode > 0) ? 1 : 0) : -1;
 	if (ahead + 2 == vk.frames_ahead)
 		return;
 	vk.frames_ahead = ahead + 2;
@@ -13040,8 +14063,10 @@ static uint64_t frame_present(struct xgpu_vulkan_image *image)
 	int active = xgpu_vulkan_framegen_active();
 
 	/* (the swapchain's images, one more with it: made again as it comes
-	and goes) */
-	if (active != vk.framegen_images && vk.swapchain)
+	and goes; also switch scRGB -> HDR10 PQ when Frame Generation turns on) */
+	if ((active != vk.framegen_images ||
+		(active && vk.hdr_output == XGPU_HDR_OUTPUT_SCRGB && (vk.surface_hdr & (1u << XGPU_HDR_OUTPUT_PQ)))) &&
+		vk.swapchain)
 		vk.swapchain_stale = 1;
 	/* (not with battery saver's frames shown for several refreshes, nor a
 	turned window's) */
@@ -13137,9 +14162,11 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 		vk.queries->serial = serial;
 		vk.queries = NULL;
 	}
-	/* (frame k - 2's counts, at frame k's end) */
+	/* (frame k - 2's counts, at frame k's end: non-blocking so slow frames
+	never stall RENDER; queries_current waits only if all QUERY_FRAMES slots
+	are occupied) */
 	if (vk.frame >= 2)
-		queries_publish(vk.frame - 2);
+		queries_publish(vk.frame - 2, 0);
 	vk.frame++;
 	vk.statistics.frames++;
 	completed_serial();
@@ -14505,7 +15532,7 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	VkPhysicalDevice devices[MOST];
 	VkPhysicalDeviceProperties properties[MOST];
 	struct xgpu_gpu gpus[MOST];
-	uint32_t families_chosen[MOST], timestamp_bits[MOST];
+	uint32_t families_chosen[MOST], async_families[MOST], timestamp_bits[MOST];
 	const char *skipped[MOST];
 	unsigned char luids[MOST][8];
 	int luid_valid[MOST];
@@ -14513,6 +15540,8 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	uint32_t count = 0, index;
 	char why[256];
 	int chosen;
+
+	vk.async_family = UINT32_MAX;
 
 	if (options->choose_physical)
 	{
@@ -14560,6 +15589,7 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 		gpus[index].type = (int)properties[index].deviceType;
 		skipped[index] = NULL;
 		families_chosen[index] = timestamp_bits[index] = 0;
+		async_families[index] = UINT32_MAX;
 		/* (vkGetPhysicalDeviceProperties2 is the device's own 1.1's: not
 		asked of an older one) */
 		if (properties[index].apiVersion >= VK_API_VERSION_1_1)
@@ -14610,6 +15640,16 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 		gpus[index].usable = 1;
 		families_chosen[index] = (uint32_t)graphics;
 		timestamp_bits[index] = families[graphics].timestampValidBits;
+		for (family = 0; family < family_count; family++)
+		{
+			if ((families[family].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+				!(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+				families[family].queueCount > 0)
+			{
+				async_families[index] = family;
+				break;
+			}
+		}
 	}
 	if (options->choose_physical)
 	{
@@ -14664,6 +15704,19 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	vk.gpu_index = (uint32_t)chosen;
 	vk.gpu_count = count;
 	vk.queue_family = families_chosen[chosen];
+	{
+		/* Opt-in via HALO_VK_ASYNC_COMPUTE=1: live RTX 4090 A/B showed
+		   VK_SHARING_MODE_CONCURRENT + extra queue submits cost ~2.2 ms on c10. */
+		const char *async_env = getenv("HALO_VK_ASYNC_COMPUTE");
+		int async_enabled = options->create_device == NULL &&
+			(async_env && strcmp(async_env, "1") == 0);
+
+		if (async_enabled && async_families[chosen] != UINT32_MAX &&
+			async_families[chosen] != families_chosen[chosen])
+			vk.async_family = async_families[chosen];
+		else
+			vk.async_family = UINT32_MAX;
+	}
 	vk.timestamp_bits = timestamp_bits[chosen];
 	vk.physical = devices[chosen];
 	vkGetPhysicalDeviceProperties(vk.physical, &vk.properties);
@@ -14691,13 +15744,16 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkPhysicalDeviceTimelineSemaphoreFeatures timeline;
 	VkPhysicalDeviceHostQueryResetFeatures query_reset;
 	VkPhysicalDeviceDynamicRenderingFeatures rendering;
+	VkPhysicalDeviceSynchronization2Features sync2;
+	VkPhysicalDevicePipelineCreationCacheControlFeatures cache_control;
 	VkPhysicalDeviceCustomBorderColorFeaturesEXT border;
 	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR available_local_read, local_read;
 	VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT available_order, order;
 	VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT available_interlock, interlock;
 	VkPhysicalDeviceImageCompressionControlFeaturesEXT available_compression, compression;
 	VkDriverId driver = driver_id();
-	VkDeviceQueueCreateInfo queue;
+	VkDeviceQueueCreateInfo queues[2];
+	uint32_t queue_count = 1;
 	VkDeviceCreateInfo info;
 	const char *extensions[48];
 	uint32_t extension_count = 0;
@@ -14723,14 +15779,24 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		!getenv("HALO_VULKAN_NO_INTERLOCK");
 	int compression_control = interlocks && device_has_extension(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
 	int metadata = HDR_POSSIBLE && vk.colorspaces && device_has_extension(VK_EXT_HDR_METADATA_EXTENSION_NAME);
-	/* (display.low_latency: when each present reaches the screen) */
+	/* (display.low_latency: when each present reaches the screen, and NVIDIA Reflex) */
 	int present_ids = device_has_extension(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
 		device_has_extension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
 	int display_timing = device_has_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+#ifdef VK_NV_low_latency2
+	int low_latency2 = (vk.surface || vk.surface_create) &&
+		device_has_extension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) &&
+		!getenv("HALO_VULKAN_NO_REFLEX");
+#endif
 	/* (debug.vulkan_push_textures: the per-draw texture set pushed into the
 	command buffer, where the device offers it: its images need no descriptor
 	set or descriptor-pool space) */
 	int push_descriptors = options->push_textures && device_has_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+#ifdef VK_EXT_external_memory_host
+	const char *no_zero_copy_ring = getenv("HALO_VULKAN_NO_ZERO_COPY_RING");
+	int external_memory_host = !(no_zero_copy_ring && *no_zero_copy_ring && strcmp(no_zero_copy_ring, "0")) &&
+		device_has_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#endif
 	VkPhysicalDevicePresentIdFeaturesKHR available_id, present_id;
 	VkPhysicalDevicePresentWaitFeaturesKHR available_wait, present_wait;
 	/* (display.ambient_occlusion "ray_traced": ray queries through
@@ -14786,6 +15852,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures fsr4_layouts;
 	VkPhysicalDeviceBufferDeviceAddressFeatures addresses;
 	VkPhysicalDeviceDescriptorIndexingFeatures indexing;
+	int indexing_chained = 0;
 	void **chain;
 
 	memset(&available, 0, sizeof(available));
@@ -14953,6 +16020,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	features.features.shaderStorageImageExtendedFormats = available.features.shaderStorageImageExtendedFormats;
 	features.features.shaderStorageImageReadWithoutFormat = available.features.shaderStorageImageReadWithoutFormat;
 	features.features.shaderStorageImageWriteWithoutFormat = available.features.shaderStorageImageWriteWithoutFormat;
+	features.features.multiDrawIndirect = available.features.multiDrawIndirect;
+	features.features.drawIndirectFirstInstance = available.features.drawIndirectFirstInstance;
 	timeline.timelineSemaphore = VK_TRUE;
 	query_reset.hostQueryReset = VK_TRUE;
 	rendering.dynamicRendering = VK_TRUE;
@@ -14962,7 +16031,26 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 	if (push_descriptors)
 		extensions[extension_count++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+	if (available12.drawIndirectCount && device_has_extension(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME))
+		extensions[extension_count++] = VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME;
 	chain = &rendering.pNext;
+	if (available13.synchronization2)
+	{
+		memset(&sync2, 0, sizeof(sync2));
+		sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+		sync2.synchronization2 = VK_TRUE;
+		*chain = &sync2;
+		chain = &sync2.pNext;
+	}
+	if (vk.properties.apiVersion >= VK_API_VERSION_1_3 && available13.pipelineCreationCacheControl)
+	{
+		memset(&cache_control, 0, sizeof(cache_control));
+		cache_control.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+		cache_control.pipelineCreationCacheControl = VK_TRUE;
+		*chain = &cache_control;
+		chain = &cache_control.pNext;
+		vk.pipeline_cache_control = 1;
+	}
 	if (custom_border && available_border.customBorderColors && available_border.customBorderColorWithoutFormat)
 	{
 		extensions[extension_count++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
@@ -15067,6 +16155,14 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
 		vk.display_timing = 1;
 	}
+	vk.low_latency2 = 0;
+#ifdef VK_NV_low_latency2
+	if (low_latency2)
+	{
+		extensions[extension_count++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
+		vk.low_latency2 = 1;
+	}
+#endif
 	vk.capabilities.float_atomics = 0;
 	if (float_atomics && available_floats.shaderBufferFloat32AtomicAdd)
 	{
@@ -15078,6 +16174,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME;
 		vk.capabilities.float_atomics = 1;
 	}
+	memset(&indexing, 0, sizeof(indexing));
+	indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
 	vk.capabilities.ray_queries = 0;
 	/* (and the hit set's textures indexed per pixel: xgpu_vulkan_rt.c) */
 	if (ray_queries && available_structures.accelerationStructure && available_queries.rayQuery &&
@@ -15092,14 +16190,13 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		memset(&addresses, 0, sizeof(addresses));
 		addresses.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
 		addresses.bufferDeviceAddress = VK_TRUE;
-		memset(&indexing, 0, sizeof(indexing));
-		indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
 		indexing.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
 		structures.pNext = &queries;
 		queries.pNext = &addresses;
 		addresses.pNext = &indexing;
 		*chain = &structures;
 		chain = &indexing.pNext;
+		indexing_chained = 1;
 		extensions[extension_count++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
 		extensions[extension_count++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
 		extensions[extension_count++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
@@ -15116,15 +16213,45 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			vk.micromaps = 1;
 		}
 	}
+	/* (bindless UPDATE_AFTER_BIND descriptor indexing for RT hit textures: DX8-3) */
+	vk.update_after_bind = 0;
+	{
+		const char *bindless_env = getenv("HALO_VK_BINDLESS");
+
+		if (available12.descriptorBindingSampledImageUpdateAfterBind &&
+			available12.descriptorBindingPartiallyBound &&
+			available12.runtimeDescriptorArray &&
+			(!bindless_env || strcmp(bindless_env, "0") != 0))
+		{
+			indexing.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+			indexing.descriptorBindingPartiallyBound = VK_TRUE;
+			indexing.runtimeDescriptorArray = VK_TRUE;
+			if (!indexing_chained)
+			{
+				*chain = &indexing;
+				chain = &indexing.pNext;
+				indexing_chained = 1;
+			}
+			vk.update_after_bind = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: bindless update-after-bind descriptors enabled");
+		}
+	}
+	/* Enable Vulkan 1.2 shaderFloat16 on all devices that support it (used by wavefront PT
+	kernels for reduced VGPR pressure; FSR 4 also requests shaderInt8 in the same struct). */
+	memset(&fsr4_float16, 0, sizeof(fsr4_float16));
+	fsr4_float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+	fsr4_float16.shaderFloat16 = available12.shaderFloat16;
+	fsr4_float16.shaderInt8 = fsr4 ? available12.shaderInt8 : VK_FALSE;
+	if (fsr4_float16.shaderFloat16 || fsr4_float16.shaderInt8)
+	{
+		*chain = &fsr4_float16;
+		chain = &fsr4_float16.pNext;
+	}
 	/* (display.temporal_aa "fsr" by AMD's FSR 4: above, "fsr4") */
 	if (fsr4)
 	{
 		features.features.shaderInt16 = available.features.shaderInt16;
 		features.features.shaderInt64 = available.features.shaderInt64;
-		memset(&fsr4_float16, 0, sizeof(fsr4_float16));
-		fsr4_float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
-		fsr4_float16.shaderFloat16 = available12.shaderFloat16;
-		fsr4_float16.shaderInt8 = available12.shaderInt8;
 		memset(&fsr4_storage16, 0, sizeof(fsr4_storage16));
 		fsr4_storage16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
 		fsr4_storage16.storageBuffer16BitAccess = available11.storageBuffer16BitAccess;
@@ -15155,25 +16282,26 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		fsr4_layouts.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
 		fsr4_layouts.separateDepthStencilLayouts = available12.separateDepthStencilLayouts;
 		fsr4_subgroup_types.pNext = &fsr4_layouts;
-		fsr4_float16.pNext = &fsr4_storage16;
 		fsr4_storage16.pNext = &fsr4_storage8;
 		fsr4_storage8.pNext = &fsr4_dot;
 		fsr4_dot.pNext = &fsr4_subgroups;
 		fsr4_subgroups.pNext = &fsr4_memory_model;
 		fsr4_memory_model.pNext = &fsr4_subgroup_types;
-		*chain = &fsr4_float16;
+		*chain = &fsr4_storage16;
 		chain = &fsr4_layouts.pNext;
 		/* (the descriptor indexing the ray queries' hit set asks for, where
 		they are on, and partial binding with it; else that alone) */
-		if (vk.capabilities.ray_queries)
-			indexing.descriptorBindingPartiallyBound = available12.descriptorBindingPartiallyBound;
+		if (indexing_chained)
+		{
+			if (available12.descriptorBindingPartiallyBound)
+				indexing.descriptorBindingPartiallyBound = VK_TRUE;
+		}
 		else
 		{
-			memset(&indexing, 0, sizeof(indexing));
-			indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
 			indexing.descriptorBindingPartiallyBound = available12.descriptorBindingPartiallyBound;
 			*chain = &indexing;
 			chain = &indexing.pNext;
+			indexing_chained = 1;
 		}
 		if (fsr4_derivatives_have)
 		{
@@ -15231,6 +16359,12 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
 		pipeline_stats.on = 1;
 	}
+#ifdef VK_EXT_external_memory_host
+	if (external_memory_host && extension_count < 48)
+		extensions[extension_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+	else
+		external_memory_host = 0;
+#endif
 	/* (display.temporal_aa "dlss": the device's extensions NGX asks for, and
 	buffer addresses, which it uses; nothing of it without its module) */
 	if (dlss)
@@ -15247,16 +16381,24 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		}
 	}
 
-	memset(&queue, 0, sizeof(queue));
-	queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-	queue.queueFamilyIndex = vk.queue_family;
-	queue.queueCount = 1;
-	queue.pQueuePriorities = &priority;
+	memset(queues, 0, sizeof(queues));
+	queues[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+	queues[0].queueFamilyIndex = vk.queue_family;
+	queues[0].queueCount = 1;
+	queues[0].pQueuePriorities = &priority;
+	if (vk.async_family != UINT32_MAX && vk.async_family != vk.queue_family)
+	{
+		queues[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+		queues[1].queueFamilyIndex = vk.async_family;
+		queues[1].queueCount = 1;
+		queues[1].pQueuePriorities = &priority;
+		queue_count = 2;
+	}
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	info.pNext = &features;
-	info.queueCreateInfoCount = 1;
-	info.pQueueCreateInfos = &queue;
+	info.queueCreateInfoCount = queue_count;
+	info.pQueueCreateInfos = queues;
 	info.enabledExtensionCount = extension_count;
 	info.ppEnabledExtensionNames = extensions;
 	if (!check(options->create_device ?
@@ -15271,6 +16413,41 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	}
 	if (vk.hdr_metadata)
 		LOAD(vkSetHdrMetadataEXT)
+#ifdef VK_NV_low_latency2
+	if (vk.low_latency2)
+	{
+		LOAD(vkSetLatencySleepModeNV)
+		LOAD(vkLatencySleepNV)
+		LOAD(vkSetLatencyMarkerNV)
+		if (!vkSetLatencySleepModeNV || !vkLatencySleepNV || !vkSetLatencyMarkerNV)
+			vk.low_latency2 = 0;
+	}
+#endif
+#ifdef VK_EXT_external_memory_host
+	vkGetMemoryHostPointerPropertiesEXT = NULL;
+	if (external_memory_host)
+	{
+		LOAD(vkGetMemoryHostPointerPropertiesEXT)
+		if (vkGetMemoryHostPointerPropertiesEXT)
+		{
+			VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props;
+			VkPhysicalDeviceProperties2 props2;
+
+			memset(&host_props, 0, sizeof(host_props));
+			memset(&props2, 0, sizeof(props2));
+			host_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+			props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			props2.pNext = &host_props;
+			vkGetPhysicalDeviceProperties2(vk.physical, &props2);
+			if (host_props.minImportedHostPointerAlignment &&
+				(host_props.minImportedHostPointerAlignment & (host_props.minImportedHostPointerAlignment - 1)) == 0)
+			{
+				vk.external_memory_host = 1;
+				vk.host_pointer_alignment = host_props.minImportedHostPointerAlignment;
+			}
+		}
+	}
+#endif
 #undef LOAD
 	if (pipeline_stats.on)
 	{
@@ -15282,6 +16459,67 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	}
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
 	vkGetDeviceQueue(vk.device, vk.queue_family, 0, &vk.queue);
+	vk.async_queue = VK_NULL_HANDLE;
+	if (queue_count == 2)
+	{
+		VkSemaphoreTypeCreateInfo async_sem_type;
+		VkSemaphoreCreateInfo async_sem;
+		VkCommandPoolCreateInfo async_pool;
+		VkCommandBufferAllocateInfo async_alloc;
+		uint32_t async_idx;
+		int async_ok = 1;
+
+		vkGetDeviceQueue(vk.device, vk.async_family, 0, &vk.async_queue);
+		memset(&async_sem_type, 0, sizeof(async_sem_type));
+		async_sem_type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+		async_sem_type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+		async_sem_type.initialValue = 0;
+		memset(&async_sem, 0, sizeof(async_sem));
+		async_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		async_sem.pNext = &async_sem_type;
+		if (!check(vkCreateSemaphore(vk.device, &async_sem, NULL, &vk.async_timeline), "vkCreateSemaphore(async)"))
+			async_ok = 0;
+		memset(&async_pool, 0, sizeof(async_pool));
+		async_pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+		async_pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+		async_pool.queueFamilyIndex = vk.async_family;
+		for (async_idx = 0; async_ok && async_idx < SLOTS; async_idx++)
+		{
+			if (!check(vkCreateCommandPool(vk.device, &async_pool, NULL, &vk.async_pools[async_idx]),
+				"vkCreateCommandPool(async)"))
+			{
+				async_ok = 0;
+				break;
+			}
+			memset(&async_alloc, 0, sizeof(async_alloc));
+			async_alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+			async_alloc.commandPool = vk.async_pools[async_idx];
+			async_alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+			async_alloc.commandBufferCount = 1;
+			if (!check(vkAllocateCommandBuffers(vk.device, &async_alloc, &vk.async_cmds[async_idx]),
+				"vkAllocateCommandBuffers(async)"))
+			{
+				async_ok = 0;
+				break;
+			}
+			vk.async_serials[async_idx] = 0;
+		}
+		if (async_ok)
+		{
+			vk.async_serial = 0;
+			vk.async_completed = 0;
+			vk.async_slot = 0;
+			vk.async_wait_serial = 0;
+			vk.async_wait_stage = 0;
+			host_logf(HOST_LOG_INFO, "vulkan: async compute queue ready (family %u, %u slots)",
+				vk.async_family, (unsigned)SLOTS);
+		}
+		else
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: async compute setup failed; falling back to graphics queue");
+			async_compute_destroy();
+		}
+	}
 	if (vk.capabilities.ray_queries)
 	{
 		VkPhysicalDeviceAccelerationStructurePropertiesKHR structure_properties;
@@ -15329,8 +16567,39 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			else
 				vk.capabilities.rt_budget = local >= ((VkDeviceSize)8 << 30) ? 256 : local >= ((VkDeviceSize)2 << 30) ?
 					128 : 64;
-			host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's budget %d MB (%s, %.1f GB device-local)",
-				vk.capabilities.rt_budget, discrete ? "discrete" : "integrated", (double)local / 1073741824.0);
+			/* Recommend Path Tracing by default only on discrete NVIDIA RTX
+			(>= 8 GB VRAM, 7 GiB threshold for driver carveout) and select newer
+			discrete AMD RDNA 3/4 cards (RX 7700/7800/7900, RX 9000, W7700+, >= 12 GB).
+			Integrated GPUs (Steam Deck, Snapdragon/Adreno, laptop iGPUs) and older
+			cards default to Enhanced while keeping Path Tracing selectable. */
+			vk.capabilities.pt_recommended = 0;
+			if (discrete)
+			{
+				char upper[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+				size_t i;
+
+				for (i = 0; i + 1 < sizeof(upper) && vk.properties.deviceName[i]; i++)
+				{
+					unsigned char c = (unsigned char)vk.properties.deviceName[i];
+
+					upper[i] = (char)(c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c);
+				}
+				upper[i] = 0;
+				if (vk.properties.vendorID == 0x10DE && local >= ((VkDeviceSize)7 << 30) && strstr(upper, "RTX"))
+					vk.capabilities.pt_recommended = 1;
+				else if (vk.properties.vendorID == 0x1002 && local >= ((VkDeviceSize)10 << 30) &&
+					(strstr(upper, "RX 90") || strstr(upper, "RX 79") || strstr(upper, "RX 78") ||
+					 strstr(upper, "RX 77") || strstr(upper, "W79") || strstr(upper, "W78") ||
+					 strstr(upper, "W77") || strstr(upper, "NAVI31") || strstr(upper, "NAVI32") ||
+					 strstr(upper, "NAVI4") || strstr(upper, "GFX1100") || strstr(upper, "GFX1101") ||
+					 strstr(upper, "GFX12")))
+				{
+					vk.capabilities.pt_recommended = 1;
+				}
+			}
+			host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's budget %d MB (%s, %.1f GB device-local, pt_recommended=%d)",
+				vk.capabilities.rt_budget, discrete ? "discrete" : "integrated", (double)local / 1073741824.0,
+				vk.capabilities.pt_recommended);
 		}
 	}
 
@@ -15370,6 +16639,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
 		VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
 		VK_FORMAT_FEATURE_BLIT_DST_BIT);
+	vk.capabilities.rgb10a2_material = available.features.shaderStorageImageExtendedFormats &&
+		available.features.shaderStorageImageWriteWithoutFormat &&
+		format_has(VK_FORMAT_A2B10G10R10_UNORM_PACK32, 0,
+			VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+			VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+	vk.capabilities.rgba8_material = available.features.shaderStorageImageWriteWithoutFormat &&
+		format_has(VK_FORMAT_R8G8B8A8_UNORM, 0,
+			VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+			VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
 	/* (Broadcom's v3dv marks each occlusion query available with a compute
 	job, and the kernel cleans the GPU's caches after each: a view of lens
 	flares had seventeen of each a frame. Mesa 26.2 crashes ending a pass of
@@ -15420,6 +16698,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		const char *alone = getenv("HALO_VULKAN_CLEAR_ALONE"), *bounds = getenv("HALO_VULKAN_DRAW_BOUNDS");
 		const char *narrow = getenv("HALO_VULKAN_NARROW_BARRIERS"), *pass_transfers = getenv("HALO_VULKAN_PASS_TRANSFERS");
 		const char *own_memory = getenv("HALO_VULKAN_OWN_MEMORY"), *fence_wait = getenv("HALO_VULKAN_FENCE_WAIT");
+		const char *direct_write = getenv("HALO_VK_DIRECT_BUFFER_WRITE");
 		int v3d = vk.properties.vendorID == 0x14e4;
 
 		vk.capabilities.clear_alone = alone && *alone ? atoi(alone) != 0 : v3d;
@@ -15429,6 +16708,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		vk.pass_transfers = !(pass_transfers && *pass_transfers) || atoi(pass_transfers) != 0;
 		vk.own_memory = own_memory && *own_memory ? atoi(own_memory) != 0 : v3d;
 		vk.capabilities.completion_told = !(fence_wait && *fence_wait) || atoi(fence_wait) == 0;
+		vk.no_direct_buffer_write = direct_write && *direct_write && !atoi(direct_write);
 	}
 	/* (bar memory: the ring and the mirror's segments, which the CPU writes
 and the GPU reads every frame (and the ray-traced scene's such buffers,
@@ -15437,6 +16717,8 @@ write all of it, a heap larger than the old 256 MB window, and where the
 host's memory isn't the device's already (not an integrated GPU).
 debug.vulkan_bar_uploads, on by default; off, neither) */
 	vk.bar_type = -1;
+	vk.ring_size = RING_SIZE_DEFAULT;
+	vk.uma = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 	if (options->bar_uploads)
 	{
 		int host = memory_type(~0u, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
@@ -15447,7 +16729,7 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 		(1% low 122 against 131 fps), and the Steam Deck's is a small carve-out
 		the textures need; RADV lists the host's GTT type first, so the test
 		below on the first host type does not catch it) */
-		int integrated = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+		int integrated = vk.uma;
 
 		vk.bar_uploads = integrated ? 0 : BAR_RING | BAR_MIRROR;
 		for (index = 0; vk.bar_uploads && host >= 0 && index < vk.memory_properties.memoryTypeCount; index++)
@@ -15468,15 +16750,21 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 		vk.memory_budget = vk.bar_type >= 0 && vkGetPhysicalDeviceMemoryProperties2 &&
 			device_has_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 		if (vk.bar_type >= 0)
-			host_logf(HOST_LOG_INFO, "vulkan: bar memory (type %d, heap of %llu MB) for the%s%s%s",
-				vk.bar_type, (unsigned long long)(vk.memory_properties.memoryHeaps[
-				vk.memory_properties.memoryTypes[vk.bar_type].heapIndex].size >> 20),
+		{
+			VkDeviceSize bar_heap_size = vk.memory_properties.memoryHeaps[
+				vk.memory_properties.memoryTypes[vk.bar_type].heapIndex].size;
+
+			if ((vk.bar_uploads & BAR_RING) && bar_heap_size >= RING_REBAR_HEAP_LEAST)
+				vk.ring_size = RING_SIZE_REBAR;
+			host_logf(HOST_LOG_INFO, "vulkan: bar memory (type %d, heap of %llu MB, ring %u MB) for the%s%s%s",
+				vk.bar_type, (unsigned long long)(bar_heap_size >> 20), vk.ring_size >> 20,
 				vk.bar_uploads & BAR_RING ? " ring" : "", vk.bar_uploads == (BAR_RING | BAR_MIRROR) ? " and the" : "",
 				vk.bar_uploads & BAR_MIRROR ? " mirror" : "");
+		}
 		else
 			host_logf(HOST_LOG_INFO, "vulkan: no bar memory used (%s)", integrated ? "an integrated GPU" :
 				host >= 0 && (vk.memory_properties.memoryTypes[host].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ?
-				"the host's memory is the device's" : "none larger than 2 GB");
+				"the host's memory is the device's" : "none larger than 384 MB");
 	}
 	vk.capabilities.scaled_shorts = format_has(VK_FORMAT_R16G16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
 		format_has(VK_FORMAT_R16G16B16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
@@ -15501,10 +16789,15 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 			(properties11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
 			!getenv("HALO_VULKAN_NO_SUBGROUPS");
 		vk.nvidia = properties12.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
-		/* (RADV's lowering of ray queries, Mesa 26.3.1 and its main:
-		radv_nir_lower_ray_queries.c's lower_rq_proceed reads the query's
-		initialize it freed; xgpu_vulkan.h's ray_query_proceed_first) */
-		vk.capabilities.ray_query_proceed_first = properties12.driverID == VK_DRIVER_ID_MESA_RADV;
+		/* (Mesa's ray-query lowering: RADV 26.3.1 radv_nir_lower_ray_queries.c
+		reads a freed initialize in lower_rq_proceed; Turnip 26.3.1's IR3 CSE
+		pass dereferences a NULL dsts on the plain initialize-before-while walk
+		in lt2_pt.comp, lt2_glass.comp, lt2_reflect_water.comp and
+		lt2_reference.comp. Both compile cleanly with the proceed-first walk;
+		other drivers keep the plain walk (NVIDIA faults on proceed-first).) */
+		vk.capabilities.ray_query_proceed_first =
+			properties12.driverID == VK_DRIVER_ID_MESA_RADV ||
+			properties12.driverID == VK_DRIVER_ID_MESA_TURNIP;
 		xgpu_vulkan_spirv_ray_query_proceed_first(vk.capabilities.ray_query_proceed_first);
 		/* (the problem report's GPU line: which of the GPUs listed was
 		chosen first, where the driver's long text cannot cut it off) */
@@ -15944,6 +17237,53 @@ static int stand_ins_make(void)
 	return 1;
 }
 
+/* Key the default vulkan_pipelines.bin path by vendorID, deviceID,
+driverVersion, and pipelineCacheUUID so multi-GPU systems and driver updates
+never clobber or load incompatible cache blobs. Explicit overrides are kept. */
+static void pipeline_cache_keyed_path(const char *path, char *out, size_t out_size)
+{
+	const char *default_name = "vulkan_pipelines.bin";
+	size_t path_len = strlen(path), name_len = strlen(default_name);
+
+	if (path_len >= name_len && !strcmp(path + path_len - name_len, default_name) &&
+		(path_len == name_len || path[path_len - name_len - 1] == '/' || path[path_len - name_len - 1] == '\\'))
+	{
+		char uuid_hex[VK_UUID_SIZE * 2 + 1];
+		size_t prefix_len = path_len - name_len;
+		unsigned i;
+
+		for (i = 0; i < VK_UUID_SIZE; i++)
+			snprintf(uuid_hex + i * 2, 3, "%02x", (unsigned)vk.properties.pipelineCacheUUID[i]);
+		uuid_hex[VK_UUID_SIZE * 2] = 0;
+		snprintf(out, out_size, "%.*svulkan_pipelines_%04x_%04x_%08x_%s.bin",
+			(int)prefix_len, path,
+			(unsigned)vk.properties.vendorID,
+			(unsigned)vk.properties.deviceID,
+			(unsigned)vk.properties.driverVersion,
+			uuid_hex);
+		return;
+	}
+	snprintf(out, out_size, "%s", path);
+}
+
+static int pipeline_cache_header_valid(const void *data, size_t size)
+{
+	VkPipelineCacheHeaderVersionOne header;
+
+	if (!data || size < sizeof(header))
+		return 0;
+	memcpy(&header, data, sizeof(header));
+	if (header.headerSize < sizeof(header) || header.headerSize > size)
+		return 0;
+	if (header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE)
+		return 0;
+	if (header.vendorID != vk.properties.vendorID || header.deviceID != vk.properties.deviceID)
+		return 0;
+	if (memcmp(header.pipelineCacheUUID, vk.properties.pipelineCacheUUID, VK_UUID_SIZE) != 0)
+		return 0;
+	return 1;
+}
+
 static void pipeline_cache_make(const char *path)
 {
 	VkPipelineCacheCreateInfo info;
@@ -15953,8 +17293,8 @@ static void pipeline_cache_make(const char *path)
 
 	if (path && *path)
 	{
-		snprintf(vk.cache_path, sizeof(vk.cache_path), "%s", path);
-		file = fopen(path, "rb");
+		pipeline_cache_keyed_path(path, vk.cache_path, sizeof(vk.cache_path));
+		file = fopen(vk.cache_path, "rb");
 		if (file)
 		{
 			if (!fseek(file, 0, SEEK_END))
@@ -15968,6 +17308,14 @@ static void pipeline_cache_make(const char *path)
 				}
 			}
 			fclose(file);
+		}
+		if (size && !pipeline_cache_header_valid(data, size))
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: discarding stale or corrupt pipeline cache %s (%lu bytes)",
+				vk.cache_path, (unsigned long)size);
+			free(data);
+			data = NULL;
+			size = 0;
 		}
 	}
 	memset(&info, 0, sizeof(info));
@@ -15983,29 +17331,224 @@ static void pipeline_cache_make(const char *path)
 	}
 	else if (size)
 	{
-		host_logf(HOST_LOG_INFO, "vulkan: the pipeline cache's %lu bytes read from %s", (unsigned long)size, path);
+		__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
+		host_logf(HOST_LOG_INFO, "vulkan: the pipeline cache's %lu bytes read from %s",
+			(unsigned long)size, vk.cache_path);
 	}
 	free(data);
+}
+
+VkPipelineCache xgpu_vulkan_pipeline_cache(void)
+{
+	return vk.pipeline_cache;
 }
 
 void xgpu_vulkan_pipeline_cache_grew(unsigned made)
 {
 	vk.pipelines_other += made;
+	if (made && vk.pipeline_cache)
+		__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
+}
+
+static struct
+{
+	pthread_mutex_t lock;
+	pthread_cond_t changed;
+	pthread_t thread;
+	int started, stop, writing;
+	void *data;
+	size_t size;
+	char path[1024];
+	uint64_t pending_made, pending_other;
+	uint64_t saved_made, saved_other;
+} cache_saver = { .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
+
+static int pipeline_cache_write_file(const char *path, const void *data, size_t size)
+{
+	char temporary[1100];
+	FILE *file;
+	int saved = 0;
+
+	/* (written whole under another name, then renamed over the old
+	one: a process killed while it writes leaves the old file) */
+	snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+	file = fopen(temporary, "wb");
+	if (file)
+	{
+		int written = fwrite(data, 1, size, file) == size;
+
+		if (!fclose(file) && written)
+		{
+#ifdef _WIN32
+			remove(path);
+#endif
+			if (!rename(temporary, path))
+				saved = 1;
+		}
+		if (!saved)
+			remove(temporary);
+	}
+	if (saved)
+		host_logf(HOST_LOG_INFO, "vulkan: the pipeline cache's %lu bytes written to %s", (unsigned long)size, path);
+	return saved;
+}
+
+static void *pipeline_cache_writer_main(void *unused)
+{
+	(void)unused;
+	for (;;)
+	{
+		void *data;
+		size_t size;
+		char path[1024];
+		uint64_t made, other;
+		int ok;
+
+		pthread_mutex_lock(&cache_saver.lock);
+		while (!cache_saver.data && !cache_saver.stop)
+			pthread_cond_wait(&cache_saver.changed, &cache_saver.lock);
+		if (!cache_saver.data && cache_saver.stop)
+		{
+			pthread_mutex_unlock(&cache_saver.lock);
+			return NULL;
+		}
+		data = cache_saver.data;
+		size = cache_saver.size;
+		memcpy(path, cache_saver.path, sizeof(path));
+		made = cache_saver.pending_made;
+		other = cache_saver.pending_other;
+		cache_saver.data = NULL;
+		cache_saver.size = 0;
+		cache_saver.writing = 1;
+		pthread_mutex_unlock(&cache_saver.lock);
+
+		ok = pipeline_cache_write_file(path, data, size);
+		free(data);
+
+		pthread_mutex_lock(&cache_saver.lock);
+		cache_saver.writing = 0;
+		if (ok)
+		{
+			if (made > cache_saver.saved_made)
+				cache_saver.saved_made = made;
+			if (other > cache_saver.saved_other)
+				cache_saver.saved_other = other;
+		}
+		pthread_cond_broadcast(&cache_saver.changed);
+		pthread_mutex_unlock(&cache_saver.lock);
+	}
+}
+
+static void pipeline_cache_save_flush(void)
+{
+	pthread_mutex_lock(&cache_saver.lock);
+	while (cache_saver.data || cache_saver.writing)
+		pthread_cond_wait(&cache_saver.changed, &cache_saver.lock);
+	if (cache_saver.saved_made > vk.pipelines_saved)
+		vk.pipelines_saved = cache_saver.saved_made;
+	if (cache_saver.saved_other > vk.pipelines_other_saved)
+		vk.pipelines_other_saved = cache_saver.saved_other;
+	pthread_mutex_unlock(&cache_saver.lock);
+}
+
+static void pipeline_cache_save_stop(void)
+{
+	int started;
+
+	pthread_mutex_lock(&cache_saver.lock);
+	started = cache_saver.started;
+	if (started)
+	{
+		cache_saver.stop = 1;
+		pthread_cond_broadcast(&cache_saver.changed);
+	}
+	pthread_mutex_unlock(&cache_saver.lock);
+	if (started)
+	{
+		pthread_join(cache_saver.thread, NULL);
+		pthread_mutex_lock(&cache_saver.lock);
+		cache_saver.started = 0;
+		cache_saver.stop = 0;
+		cache_saver.saved_made = 0;
+		cache_saver.saved_other = 0;
+		cache_saver.pending_made = 0;
+		cache_saver.pending_other = 0;
+		pthread_mutex_unlock(&cache_saver.lock);
+	}
+}
+
+void xgpu_vulkan_pipeline_cache_save_async(void)
+{
+	size_t size = 0;
+	void *data;
+	uint64_t known_made, known_other;
+	int queued = 0;
+
+	if (!vk.pipeline_cache || !vk.cache_path[0])
+		return;
+	pipeline_worker_caches_merge(1);
+	pthread_mutex_lock(&cache_saver.lock);
+	if (cache_saver.saved_made > vk.pipelines_saved)
+		vk.pipelines_saved = cache_saver.saved_made;
+	if (cache_saver.saved_other > vk.pipelines_other_saved)
+		vk.pipelines_other_saved = cache_saver.saved_other;
+	known_made = cache_saver.pending_made > vk.pipelines_saved ? cache_saver.pending_made : vk.pipelines_saved;
+	known_other = cache_saver.pending_other > vk.pipelines_other_saved ? cache_saver.pending_other : vk.pipelines_other_saved;
+	pthread_mutex_unlock(&cache_saver.lock);
+	if (vk.pipelines_made <= known_made && vk.pipelines_other <= known_other)
+		return;
+	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, NULL) != VK_SUCCESS || !size)
+		return;
+	data = malloc(size);
+	if (!data)
+		return;
+	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, data) != VK_SUCCESS)
+	{
+		free(data);
+		return;
+	}
+	pthread_mutex_lock(&cache_saver.lock);
+	if (!cache_saver.started)
+	{
+		cache_saver.stop = 0;
+		if (pthread_create(&cache_saver.thread, NULL, pipeline_cache_writer_main, NULL) == 0)
+			cache_saver.started = 1;
+	}
+	if (cache_saver.started)
+	{
+		free(cache_saver.data);
+		cache_saver.data = data;
+		cache_saver.size = size;
+		snprintf(cache_saver.path, sizeof(cache_saver.path), "%s", vk.cache_path);
+		cache_saver.pending_made = vk.pipelines_made;
+		cache_saver.pending_other = vk.pipelines_other;
+		pthread_cond_signal(&cache_saver.changed);
+		queued = 1;
+	}
+	pthread_mutex_unlock(&cache_saver.lock);
+	if (!queued)
+	{
+		if (pipeline_cache_write_file(vk.cache_path, data, size))
+		{
+			vk.pipelines_saved = vk.pipelines_made;
+			vk.pipelines_other_saved = vk.pipelines_other;
+		}
+		free(data);
+	}
 }
 
 void xgpu_vulkan_pipeline_cache_save(void)
 {
 	size_t size = 0;
 	void *data;
-	char temporary[1100];
-	FILE *file;
 	int saved = 0;
 
 	if (!vk.pipeline_cache || !vk.cache_path[0])
 		return;
+	pipeline_cache_save_flush();
 	/* (with the compilers' pipelines in it: those a draw in play asked for) */
 	pipeline_wait(NULL, 0);
-	if (vk.pipelines_saved == vk.pipelines_made && !vk.pipelines_other)
+	if (vk.pipelines_saved == vk.pipelines_made && vk.pipelines_other_saved == vk.pipelines_other)
 		return;
 	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, NULL) != VK_SUCCESS || !size)
 		return;
@@ -16013,28 +17556,12 @@ void xgpu_vulkan_pipeline_cache_save(void)
 	if (!data)
 		return;
 	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, data) == VK_SUCCESS)
-	{
-		/* (written whole under another name, then renamed over the old
-		one: a process killed while it writes leaves the old file) */
-		snprintf(temporary, sizeof(temporary), "%s.tmp", vk.cache_path);
-		file = fopen(temporary, "wb");
-		if (file)
-		{
-			int written = fwrite(data, 1, size, file) == size;
-
-			if (!fclose(file) && written && !rename(temporary, vk.cache_path))
-				saved = 1;
-			else
-				remove(temporary);
-		}
-	}
+		saved = pipeline_cache_write_file(vk.cache_path, data, size);
 	free(data);
 	if (saved)
 	{
 		vk.pipelines_saved = vk.pipelines_made;
-		vk.pipelines_other = 0;
-		host_logf(HOST_LOG_INFO, "vulkan: the pipeline cache's %lu bytes written to %s", (unsigned long)size,
-			vk.cache_path);
+		vk.pipelines_other_saved = vk.pipelines_other;
 	}
 }
 
@@ -16194,6 +17721,31 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		return 0;
 	semaphore.pNext = NULL;
 	vk.low_latency = (uint32_t)(options->low_latency >= 0 && options->low_latency <= 4 ? options->low_latency : 0);
+#ifdef VK_NV_low_latency2
+	vk.reflex_mode = -1;
+	if (vk.low_latency2)
+	{
+		VkSemaphoreTypeCreateInfo reflex_type;
+		VkSemaphoreCreateInfo reflex_sem;
+
+		memset(&reflex_type, 0, sizeof(reflex_type));
+		reflex_type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+		reflex_type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+		reflex_type.initialValue = 0;
+		memset(&reflex_sem, 0, sizeof(reflex_sem));
+		reflex_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		reflex_sem.pNext = &reflex_type;
+		if (vkCreateSemaphore(vk.device, &reflex_sem, NULL, &vk.reflex_semaphore) == VK_SUCCESS)
+		{
+			pthread_mutex_init(&vk.reflex_lock, NULL);
+			pthread_cond_init(&vk.reflex_idle, NULL);
+			vk.reflex_lock_init = 1;
+			host_render_stream_latency_hooks(reflex_guest_sleep, reflex_guest_sim_end);
+		}
+		else
+			vk.low_latency2 = 0;
+	}
+#endif
 	if (vk.present_wait || vk.display_timing)
 	{
 		struct xgpu_vulkan_pacing_device pacing;
@@ -16217,6 +17769,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		framegen.device = vk.device;
 		framegen.get_device_proc_addr = vkGetDeviceProcAddr;
 		framegen.timeline = vk.timeline;
+		framegen.low_latency2 = vk.low_latency2;
 		xgpu_vulkan_framegen_mode(options->frame_generation);
 		xgpu_vulkan_framegen_start(&framegen);
 	}
@@ -16253,12 +17806,14 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	}
 	/* (past its end, the constants' range's tail: a range of 192 registers
 	at the ring's end is read through the descriptor's 384: draw_set_make) */
-	if (!buffer_make(RING_SIZE + RING_TAIL, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+	if (!vk.ring_size)
+		vk.ring_size = RING_SIZE_DEFAULT;
+	if (!buffer_make((VkDeviceSize)vk.ring_size + RING_TAIL, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
 		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
 		/* (the auto exposure's exposure, HALO_RT_AUTO_EXPOSURE=1's, copied by
 		the GPU into the tone map's uniforms: xgpu_vulkan_exposure.c) */
 		VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_RING, &vk.ring, &vk.ring_memory,
-		(void **)&vk.ring_mapped))
+		(void **)&vk.ring_mapped, NULL))
 		return 0;
 	memset(&queries, 0, sizeof(queries));
 	queries.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -16389,14 +17944,26 @@ void xgpu_vulkan_shutdown(void)
 	loading_art_hd_free(&vk.loading_art);
 	if (vk.recording)
 		xgpu_vulkan_fence();
+	host_render_stream_latency_hooks(NULL, NULL);
+	reflex_swapchain_set(VK_NULL_HANDLE);
 	xgpu_vulkan_framegen_stop();
+	if (vk.async_queue && vkQueueWaitIdle)
+		vkQueueWaitIdle(vk.async_queue);
 	vkDeviceWaitIdle(vk.device);
+	stream_ring_destroy();
+	async_compute_destroy();
 	/* (the pictures' threads done with what they read back; FSR 4's check
 	of its picture lets go of its own: xgpu_vulkan_fsr4.c) */
 	xgpu_vulkan_fsr4_stop();
 	readbacks_stop();
 	xgpu_vulkan_pacing_stop();
 	xgpu_vulkan_pipeline_cache_save();
+	pipeline_cache_save_stop();
+	if (vk.pipeline_cache && vkDestroyPipelineCache)
+	{
+		vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
+		vk.pipeline_cache = VK_NULL_HANDLE;
+	}
 	if (vk.validation)
 		host_logf(HOST_LOG_INFO, "vulkan: %u validation messages", vk.validation_messages);
 }
@@ -16410,13 +17977,34 @@ void xgpu_vulkan_initialize_undo(void)
 	it) */
 	if (vk.device)
 	{
+		host_render_stream_latency_hooks(NULL, NULL);
+		reflex_swapchain_set(VK_NULL_HANDLE);
 		xgpu_vulkan_framegen_stop();
+		if (vk.async_queue && vkQueueWaitIdle)
+			vkQueueWaitIdle(vk.async_queue);
 		vkDeviceWaitIdle(vk.device);
+		stream_ring_destroy();
+		async_compute_destroy();
+		if (vk.reflex_semaphore && vkDestroySemaphore)
+			vkDestroySemaphore(vk.device, vk.reflex_semaphore, NULL);
+		vk.reflex_semaphore = VK_NULL_HANDLE;
+		if (vk.reflex_lock_init)
+		{
+			pthread_mutex_destroy(&vk.reflex_lock);
+			pthread_cond_destroy(&vk.reflex_idle);
+			vk.reflex_lock_init = 0;
+		}
 		xgpu_vulkan_pacing_stop();
 		xgpu_vulkan_rt_destroy();
 		xgpu_vulkan_fsr_destroy();
 		xgpu_vulkan_galaxy_destroy();
 		xgpu_vulkan_dlss_destroy();
+		pipeline_compiler_stop();
+		if (vk.pipeline_cache && vkDestroyPipelineCache)
+		{
+			vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
+			vk.pipeline_cache = VK_NULL_HANDLE;
+		}
 		if (vkDestroyDevice)
 			vkDestroyDevice(vk.device, NULL);
 	}

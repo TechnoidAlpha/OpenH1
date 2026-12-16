@@ -101,6 +101,7 @@ symbols in this file:
 #include "projectile_muzzle.h" /* port: port/linux/game/projectile_muzzle.c */
 #include "galaxy_sky.h" /* port: port/linux/game/galaxy_sky.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting on */
+#include "photo_mode.h" /* port: photo mode */
 #include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
 
 #ifdef HALO_VR
@@ -916,6 +917,8 @@ static void render_window(
 				rasterizer_camera->viewport_bounds.x1,
 				rasterizer_camera->viewport_bounds.y1);
 		}
+		if (!photo_mode_active()) /* port: photo mode */
+		{
 		profile_scope(render_window_interface_draw_screen_section, interface_draw_screen();)
 		/* port: the HUD's Spartan link: the teammates' feeds in its top line
 		(port/linux/game/spartan_link.c) */
@@ -929,6 +932,7 @@ static void render_window(
 		profile_scope(render_window_render_enumerate_interface_section, render_enumerate_interface();)
 		render_enumerate_screen_flashes();
 		rasterizer_screen_flash();
+		}
 		halo_screen_ui_offset(TRUE);
 		profile_scope(render_window_render_ui_widgets_section, render_ui_widgets(local_player_index, &rasterizer_camera->viewport_bounds);)
 		halo_screen_ui_offset(FALSE);
@@ -1333,6 +1337,8 @@ void render_frame(
 	/* port: the ray-traced lighting decided once for the frame's drawing
 	(port/linux/game/lt_lights.c) */
 	lt_lights_pass_frame(TRUE);
+	/* port: photo mode (emits xgpu_backend_photo_mode once per frame) */
+	photo_mode_emit_stream();
 	rasterizer_windows_begin();
 	/* port: debug.render_marks: the frame's map and tick
 	(port/linux/game/render_marks.c) */

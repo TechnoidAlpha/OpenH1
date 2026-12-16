@@ -82,6 +82,18 @@ struct acoustic_wedge
 	int found;
 };
 
+/* dynamic bodies (vehicles, doors, elevators) represented as oriented
+bounding boxes for direct-path occlusion and early reflections */
+#define ACOUSTIC_DYNAMIC_OBBS 64
+struct acoustic_obb
+{
+	float centre[3];
+	float axes[3][3]; /* orthonormal rows: forward, left, up */
+	float half[3];    /* world-unit half-extents */
+	float radius_sq;  /* hx^2 + hy^2 + hz^2 for quick sphere reject */
+	int material;     /* ACOUSTIC_METAL_THICK, etc. */
+};
+
 struct acoustic_scene
 {
 	struct acoustic_triangle *triangles;
@@ -126,10 +138,13 @@ struct acoustic_scene
 	int current_ground;
 	/* inhouse (survey #22): the triangles in the tree's order, a field to
 	an array (ACOUSTIC_PACKED_* times packed_stride floats: a, b - a, c - a
-	and the normal, each axis its own), for acoustic_nearest to test a
-	leaf's (at most four) at once; acoustic_scene_build */
+	and the normal, each axis its own), for acoustic_nearest and
+	acoustic_segment to test a leaf's (at most eight) at once;
+	acoustic_scene_build */
 	float *packed;
 	int packed_stride;
+	const struct acoustic_obb *dynamic_obbs;
+	int dynamic_obb_count;
 };
 /* (acoustic_nearest four triangles at a time where SSE2 is; 0: one by one,
 for the harness's same-bits check) */
@@ -371,6 +386,11 @@ int acoustic_segment(const struct acoustic_scene *scene, const float from[3], co
 /* the nearest front face from one point towards another: its triangle (-1
 none) and how far along (fraction, 0 to 1) */
 int acoustic_nearest(const struct acoustic_scene *scene, const float from[3], const float to[3], float *fraction);
+/* the nearest front face or dynamic OBB from one point towards another:
+1 hit, 0 none; fills any non-NULL output (fraction, outward normal, hit
+point, material) */
+int acoustic_nearest_surface(const struct acoustic_scene *scene, const float from[3], const float to[3],
+	float *fraction, float normal_out[3], float point_out[3], int *material_out);
 
 /* S4: a first order reflection off a wall near the listener (an image
 source checked both ways), as heard after the direct sound */
@@ -392,6 +412,7 @@ struct acoustic_wall
 {
 	float normal[3], offset; /* normal . p = offset */
 	int triangle;
+	int material;
 };
 /* (inhouse: a distant wall, a cliff, a far probe met past
 acoustic_reflection_range out to acoustic_echo_range: its point, normal and

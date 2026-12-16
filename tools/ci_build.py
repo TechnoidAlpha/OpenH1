@@ -250,6 +250,10 @@ def main() -> int:
         configure.append("--profile")
     if args.vr:
         configure.append("--vr")
+    # Bundle NVIDIA DLSS (Super Resolution, Ray Reconstruction, Frame Generation)
+    # directly into the Linux x86-64 (non-VR) and Windows release/debug builds.
+    if (args.platform == "linux_x86_64" and not args.vr) or args.platform == "windows":
+        configure.append("--dlss")
     launcher = os.environ.get("CI_COMPILER_LAUNCHER")
     if launcher:
         configure += ["--compiler-launcher", launcher]
@@ -351,6 +355,19 @@ def main() -> int:
         # halo.exe (port/linux/src/cli_install.c)
         shutil.copy2(WINDOWS_COMMAND, dist)
         print(f"{WINDOWS_COMMAND.relative_to(ROOT)} -> {dist.relative_to(ROOT)}", flush=True)
+        # NVIDIA DLSS module, runtimes, and licences beside halo.exe, where the
+        # --dlss build staged them (tools/vulkan_build.py's dlss_module_windows)
+        win_build = ROOT / "build/windows"
+        dlss_dll = win_build / "openh1_dlss.dll"
+        if dlss_dll.is_file():
+            for name in ("openh1_dlss.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll",
+                         "NVIDIA-DLSS-LICENSE.txt"):
+                src = win_build / name
+                if src.is_file():
+                    shutil.copy2(src, dist / name)
+                    print(f"{src.relative_to(ROOT)} -> {dist.relative_to(ROOT)}/{name}", flush=True)
+            (dist / linux_package.DLSS_MODULE_LICENSE).write_text(
+                linux_package.DLSS_MODULE_LICENSE_TEXT, encoding="utf-8")
         # AMD's FSR 4 DLLs and their licence in fsr4\ beside it, where the
         # build staged them (tools/vulkan_build.py's fsr4_stage)
         fsr4 = ROOT / "build/windows/fsr4"
@@ -396,12 +413,6 @@ def main() -> int:
     shutil.copy2(ROOT / "port/assets/prepared/prepared.records", dist / "prepared.records")
     # ... and the textures', fonts' and menus' bytes (port/linux/src/embedded_assets.h)
     shutil.copy2(ROOT / "build/windows/openh1.assets", dist / "openh1.assets")
-    # (none of NVIDIA's files: DLSS is the add-on's, downloaded apart, tools/dlss_addon.py)
-    from dlss_addon import check_package
-    found = check_package(dist)
-    if found:
-        print(f"the package holds NVIDIA's or the DLSS add-on's files: {found}", file=sys.stderr)
-        return 1
     return 0
 
 

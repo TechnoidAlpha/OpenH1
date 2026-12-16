@@ -7,6 +7,15 @@
         [--lt2-last 16] [--warm 30] [--set VAR=value ...] [--lt2-set VAR=value ...] [--reference-set VAR=value ...]
         [--out DIR]
 
+    python3 tools/lt2_reference.py flashlight-bounce <recording.hrpl> --replay <halo_replay> --frame N
+        [--plays 256] [--out DIR]
+
+The local flashlight-bounce command needs a recording made with ray-traced lighting. It saves the tagged
+flashlights' light after exactly one diffuse bounce, before the receiver's albedo, in linear E / pi. The
+rt_view file lt2.f32 has 13 floats per pixel: mean RGB, mean luminance, luminance standard deviation,
+and eight batch mean luminances. reference.json records the dimensions and sample count.
+This command uses the replay binary's embedded shaders.
+
 The build is pinned to the commit its ref names when the run starts (goat-rig's sha-<commit> tree): another lane's
 push or build cannot change it under the run. Each phase's time is printed. Replays of the recording (rt2_scorecard's
 service, the GPU's shared lock), each playing every frame to --frame exactly, then holding it:
@@ -46,12 +55,11 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import rt2_bench  # noqa: E402
-import rt2_scorecard  # noqa: E402
 
 # (the reference's plays before those accumulated: the exposure's adaptation and the lists' first frames)
 REFERENCE_WARM = 20
@@ -136,6 +144,7 @@ print(json.dumps(out))
 
 
 def ssh(host, script):
+    import rt2_scorecard
     return subprocess.run(rt2_scorecard.ssh(host, script), capture_output=True, text=True).stdout
 
 
@@ -199,6 +208,8 @@ def job(args, replay, env, steps, clock=None):
     """the recording replayed by one service, a step a play: (folder, request, settings, what) each, its views
     accumulated into folder (under $HOME) after rt_set's settings when given (lt2 reads them again), the step's time
     printed as what when given; the replies"""
+    import rt2_bench
+    import rt2_scorecard
     ssh(args.host, " && ".join(f"rm -rf ~/{folder} && mkdir -p ~/{folder}" for folder, _, _, _ in steps))
     service = rt2_scorecard.Service(args.host, replay, f"{rt2_bench.REMOTE}/{args.name}/moment.hrpl", env, "shared")
     replies = []
@@ -236,7 +247,85 @@ def bake_held(args, folder):
     return float(out[-1]) if out else 0.0
 
 
+def flashlight_bounce(argv):
+    parser = argparse.ArgumentParser(prog="lt2_reference.py flashlight-bounce",
+                                     description="Measure a flashlight's first diffuse bounce on a local held frame.")
+    parser.add_argument("recording", type=Path)
+    parser.add_argument("--replay", type=Path, required=True)
+    parser.add_argument("--frame", type=int, required=True)
+    parser.add_argument("--plays", type=int, default=256)
+    parser.add_argument("--out", type=Path, default=Path("build/lt2_flashlight_reference"))
+    args = parser.parse_args(argv)
+    if args.frame < 0 or not 1 <= args.plays <= 100000 - REFERENCE_WARM:
+        parser.error(f"--frame must be nonnegative and --plays between 1 and {100000 - REFERENCE_WARM}")
+    args.out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.out.resolve()) as tmp:
+        stage = Path(tmp)
+        log = stage / "replay.log"
+        request = {"cmd": "rt_view", "view": "lt2", "n": args.frame, "warm": -1, "hold": args.plays + REFERENCE_WARM,
+                   "last": args.plays, "accumulate": "lt2", "save": tmp}
+        env = dict(os.environ, HALO_LT2_REFERENCE="1", HALO_LT2_REFERENCE_FLASHLIGHT_BOUNCE="1", HALO_LT_SHADER_DIR="")
+
+        def fail(reason):
+            failure_log = args.out / "last-failure.log"
+            log.replace(failure_log)
+            prior = "; the existing lt2.f32 is from a previous run" if (args.out / "lt2.f32").exists() else ""
+            raise SystemExit(f"flashlight-bounce: {reason}{prior}, see {failure_log}")
+
+        with log.open("w") as stream:
+            try:
+                run = subprocess.run([str(args.replay.resolve()), str(args.recording), "--serve", "--verbose"],
+                                     env=env, input=json.dumps(request) + "\n", stdout=subprocess.PIPE,
+                                     stderr=stream, text=True)
+            except OSError as exc:
+                stream.write(f"{exc}\n")
+                run = None
+        if run is None or run.returncode or not run.stdout.strip():
+            fail("replay failed")
+        try:
+            reply = json.loads(run.stdout)
+        except ValueError:
+            fail("invalid reply from the replay")
+        if not reply.get("ok"):
+            fail(reply.get("error", "failed to measure the frame"))
+        if reply.get("n") != args.frame:
+            fail("replay returned a different frame")
+        enabled = dispatch_failed = False
+        with log.open(errors="replace") as stream:
+            for line in stream:
+                if "reference dispatch failed" in line:
+                    dispatch_failed = True
+                if "(flashlight diffuse alone)" in line:
+                    enabled = True
+        if not enabled:
+            fail("replay did not enable the flashlight reference")
+        if dispatch_failed:
+            fail("the reference kernel failed")
+        sums = reply.get("accumulated", [])
+        if len(sums) != 1 or sums[0].get("view") != "lt2":
+            fail("missing accumulated diffuse light")
+        result = sums[0]
+        image = stage / "lt2.f32"
+        if result["plays"] != args.plays or not image.is_file() or (
+                image.stat().st_size != 13 * 4 * result["width"] * result["height"]):
+            fail("incomplete accumulated image")
+        result.update(f32="lt2.f32", recording=str(args.recording.resolve()), frame=args.frame,
+                      term="flashlight diffuse bounce", units="linear E / pi")
+        metadata = stage / "reference.json"
+        metadata.write_text(json.dumps(result, indent=2) + "\n")
+        image.replace(args.out / image.name)
+        log.replace(args.out / log.name)
+        metadata.replace(args.out / metadata.name)
+    print(f"flashlight-bounce: {result['width']}x{result['height']}, {result['plays']} samples in {args.out}")
+    return 0
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["flashlight-bounce"]:
+        return flashlight_bounce(argv[1:])
+    import rt2_bench
+    import rt2_scorecard
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="5900x", help="the rig holding the recording")
     parser.add_argument("--build", required=True, help="a ref or commit (pinned to its commit; its replay built)")

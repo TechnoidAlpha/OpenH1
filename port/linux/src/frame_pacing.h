@@ -278,12 +278,20 @@ static FRAME_PACING_UNUSED uint64_t frame_pacing_start_time(uint64_t latch, uint
 
 /* (VRR) a frame's time on the GPU: from when it was handed to the GPU, or
 the GPU finished the frame before if that was later, to when the GPU
-finished it */
+finished it. Conservative asymmetric EWMA: drops quickly (3/4 weight) when
+GPU time falls so drops from heavy to light frames do not make display_wait
+oversleep and leave the GPU idle, while rising smoothly (1/4 weight) on
+single-frame spikes. */
 static FRAME_PACING_UNUSED void frame_pacing_gpu_add(struct frame_pacing_gpu *gpu, uint64_t nanoseconds)
 {
 	if (!nanoseconds || nanoseconds > 1000000000ull)
 		return;
-	gpu->nanoseconds = nanoseconds;
+	if (!gpu->nanoseconds)
+		gpu->nanoseconds = nanoseconds;
+	else if (nanoseconds < gpu->nanoseconds)
+		gpu->nanoseconds = (gpu->nanoseconds + 3ull * nanoseconds) / 4ull;
+	else
+		gpu->nanoseconds = (3ull * gpu->nanoseconds + nanoseconds) / 4ull;
 }
 
 /* (VRR) the time a frame is predicted to take on the GPU: the last one's
@@ -353,6 +361,29 @@ static FRAME_PACING_UNUSED int frame_pacing_lead(const struct frame_pacing_leads
 	{
 		if (leads->nanoseconds[index] > *lead)
 			*lead = leads->nanoseconds[index];
+	}
+	return 1;
+}
+
+/* (VRR) the most of the last window measured leads (1..FRAME_PACING_LEADS;
+0: none yet, *lead not written) */
+static FRAME_PACING_UNUSED int frame_pacing_lead_recent(const struct frame_pacing_leads *leads, uint32_t window,
+	int64_t *lead)
+{
+	uint32_t count, index;
+
+	if (!leads->count || !window)
+		return 0;
+	count = leads->count < window ? leads->count : window;
+	if (count > FRAME_PACING_LEADS)
+		count = FRAME_PACING_LEADS;
+	*lead = leads->nanoseconds[(leads->next - 1u) % FRAME_PACING_LEADS];
+	for (index = 1; index < count; index++)
+	{
+		int64_t value = leads->nanoseconds[(leads->next - 1u - index) % FRAME_PACING_LEADS];
+
+		if (value > *lead)
+			*lead = value;
 	}
 	return 1;
 }

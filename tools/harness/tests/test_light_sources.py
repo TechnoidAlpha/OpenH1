@@ -20,8 +20,10 @@ CONTROLS = {
                      "object->object.type == _object_type_weapon || object->object.type == _object_type_equipment ||\n"
                      "\t\tobject->object.type == _object_type_machine;"), "flare-units-items"),
     "copies-each-whole": (("/ (real)MAX(copies, 1);", "/ (real)MAX(copies - copies, 1);"), "weapon-glow"),
-    "room-ignored": (("return MIN(light_sources.candidate_count, MIN(room, LIGHT_SOURCES_MAXIMUM));",
-                      "return MIN(light_sources.candidate_count, LIGHT_SOURCES_MAXIMUM);"), "room-kept"),
+    "room-ignored": (("return MIN(light_sources.candidate_count, MIN(room,\n"
+                      "\t\tlt_lights_pass_on() ? LIGHT_SOURCES_MAXIMUM : LIGHT_SOURCES_CLASSIC_MAXIMUM));",
+                      "return MIN(light_sources.candidate_count,\n"
+                      "\t\tlt_lights_pass_on() ? LIGHT_SOURCES_MAXIMUM : LIGHT_SOURCES_CLASSIC_MAXIMUM);"), "room-kept"),
     "farthest-first": (("return left->score > right->score ? -1 : 1;", "return left->score > right->score ? 1 : -1;"),
                        "room-kept"),
     "flash-gone-with-effect": (("\t\t\tflash->position = position;\n\t\t\tcontinue;",

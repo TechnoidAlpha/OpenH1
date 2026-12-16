@@ -735,6 +735,7 @@ static void update_channels(
 /* port: audio.propagation "enhanced" (port/linux/game/acoustic_game.c) */
 void acoustic_game_channel(short channel_index, long sound_index, struct sound_location const *location,
 	real_matrix4x3 const *listener);
+void acoustic_game_frame_end(void);
 /* (HALO_ACOUSTIC_TRACE: each sound as a channel takes it, for the audit of
 which sounds the engine hears) */
 void acoustic_game_voice_started(short channel_index, long sound_index, char const *name, short sound_class,
@@ -4389,6 +4390,9 @@ static void update_channels(
 			differently from run to run.) */
 		}
 	}
+
+	/* port: audio.propagation: submit staged frame to async ray worker (port/linux/game/acoustic_game.c) */
+	acoustic_game_frame_end();
 
 	return;
 }

@@ -445,8 +445,10 @@ static long campaign_score_player_kill(
 	total += points;
 
 	/* (one bonus for the way of it: the head, a melee (an assassination's
-	from behind), a grenade, a splatter) */
-	if (head && (category == _campaign_score_damage_bullet || category == _campaign_score_damage_sniper ||
+	from behind), a grenade, a splatter; a Hunter's exposed back weakspot is
+	tagged head by the engine for one-shot kills, not a headshot) */
+	if (head && victim_class != _campaign_score_class_hunter &&
+		(category == _campaign_score_damage_bullet || category == _campaign_score_damage_sniper ||
 		category == _campaign_score_damage_plasma || category == _campaign_score_damage_needle ||
 		category == _campaign_score_damage_shotgun || category == _campaign_score_damage_mounted_weapon))
 	{

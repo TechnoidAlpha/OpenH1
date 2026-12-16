@@ -46,6 +46,61 @@ nodes move; the instances' colours only as they change.
 #include "world_ao.h"
 #include "world_proxies_source.h"
 #include "world_rt.h"
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+#include "render_workers.h"
+#endif
+
+#ifndef HARNESS_H
+#define XGPU_WORLD_RT_KEYFRAME_UPLOAD 1u
+#define XGPU_WORLD_RT_KEYFRAME_SNAP 2u
+#define XGPU_WORLD_RT_KEYFRAME_STILL 4u
+struct xgpu_world_rt_trs
+{
+	float q[4];
+	float pos[3];
+	float scale;
+};
+struct xgpu_world_rt_keyframe_header
+{
+	unsigned int key;
+	unsigned int mesh;
+	unsigned int owner;
+	unsigned int node_count;
+	float t_frac;
+	unsigned int flags;
+	float pos_offset[3];
+	unsigned int trs_offset;
+};
+void xgpu_backend_world_rt_keyframes(struct xgpu_world_rt_keyframe_header const *headers, unsigned long count,
+	struct xgpu_world_rt_trs const *trs, unsigned long trs_count);
+int render_interpolation_object_rt_keyframes(
+	long object_index,
+	short expected_nodes,
+	unsigned long last_sent_tick,
+	int force_upload,
+	unsigned long *out_tick,
+	float *out_t_frac,
+	unsigned int *out_flags,
+	float out_pos_offset[3],
+	float out_root_transform[3][4],
+	int *out_uploaded,
+	float (*out_prev_trs)[8],
+	float (*out_curr_trs)[8],
+	unsigned char const *extra_nodes,
+	int extra_count,
+	float (*extra_out)[3][4]);
+
+struct world_rt_kf_sent
+{
+	unsigned int key;
+	unsigned int mesh;
+	unsigned int node_count;
+	unsigned long tick;
+	float last_t_frac;
+	unsigned int last_flags;
+	float last_pos_offset[3];
+};
+#endif
 
 /* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
 int lt_lights_pass_on(void);
@@ -82,7 +137,7 @@ enum
 	WORLD_RT_DEFINITIONS = 2048,
 	/* the most objects of a frame read (world_scene.h's
 	WORLD_SCENE_MAXIMUM_INSTANCES) */
-	WORLD_RT_OBJECTS = 2048,
+	WORLD_RT_OBJECTS = 4096,
 	/* the objects the last frame's scene held with their own meshes, by
 	their datum's absolute index (world_rt_object_traced) */
 	WORLD_RT_TRACED = 8192,
@@ -102,6 +157,14 @@ enum
 	sphere's radius past this: b30's ring overhead), whose glows light
 	nothing (world_rt_frame) */
 	WORLD_RT_SKY_RADIUS = 512,
+	/* open-addressed hash table mapping shader tag -> model_materials list */
+	WORLD_RT_SHADER_HT_SIZE = 4096,
+	/* per-frame object deduplication table for parallel instance colours */
+	WORLD_RT_COLOUR_OBJ_HT_SIZE = 8192,
+	/* parallel node transform job kinds */
+	WORLD_RT_JOB_BOX = 0,
+	WORLD_RT_JOB_RIGID = 1,
+	WORLD_RT_JOB_SKINNED = 2
 };
 
 /* an object's glow (display.ray_traced_lighting) is the backend's light
@@ -120,6 +183,10 @@ made here (world_rt_lamps: none) */
 rigid object's) ray-traced glass, lt2's traced glass's alone to draw
 (world_rt_panes_add, the fragments), no raster glass drawn for it */
 #define WORLD_RT_INSTANCE_GLASS (1u << 30)
+/* (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_INACTIVE: tombstone slot, mask 0) */
+#define WORLD_RT_INACTIVE 0u
+/* open-addressed hash table capacity for stable-slot remapping (power of two) */
+#define WORLD_RT_STABLE_HT (WORLD_RT_INSTANCES * 2)
 
 /* the least volume a mesh is turned by: a closed node's is far more */
 #define WORLD_RT_ORIENT_LEAST 1.0e-6f
@@ -159,6 +226,9 @@ struct world_rt_slot
 	/* a material's lightmap page, and whether its size went to the renderer
 	(world_rt_lightmap_sizes) */
 	int lightmap, size_sent;
+	/* a glow or self-illuminated/model eval map: loaded blocking once at
+	load time so off-camera emitters never starve glow measurements */
+	unsigned char eager:1, tried:1;
 };
 /* (a map's slot whose texture was found loaded is found again only after
 the texture cache lets a texture go: world_rt_textures_frame) */
@@ -216,6 +286,47 @@ struct world_rt_structure_glow
 	unsigned long mesh;
 	struct world_rt_glow glow;
 };
+
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+struct world_rt_node_job
+{
+	long object_id;
+	struct world_rt_definition const *definition;
+	long first_inst;
+	long inst_count;
+	long pose_idx;
+	short node_count;
+	unsigned char kind;
+	unsigned char fallback;
+};
+
+struct world_rt_colour_shader_out
+{
+	long head;
+	unsigned int si;
+	unsigned int cc;
+};
+
+struct world_rt_colour_unique
+{
+	long object;
+	long definition;
+	long first_instance;
+	unsigned char has_glow;
+	short pair_count;
+	struct world_rt_colour_shader_out pairs[64];
+};
+#endif
+
+struct world_rt_eval_find_entry
+{
+	void const *shader;
+	short permutation;
+	short as_model;
+	unsigned long material;
+};
+
+#define WORLD_RT_EVAL_FIND_BUCKETS 8192u
 
 /* ---------- globals */
 
@@ -287,7 +398,22 @@ this map, world_rt_material_of) */
 	unsigned int *colour_words;
 	int colours_full_logged;
 	long *model_materials, model_material_count;
+	long *shader_ht_key, *shader_ht_head, *shader_ht_tail, *shader_mat_next;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	struct world_rt_material_frame *eval_tmp;
+	unsigned char *eval_valid;
+	struct world_rt_node_job *node_jobs;
+	unsigned char *inst_node;
+	unsigned char *pose_diff_state;
+	int pose_diff_ready;
+	struct world_rt_colour_unique *colour_unique;
+	long colour_unique_capacity;
+	short *colour_inst_unique;
+	long *colour_obj_ht_key;
+	short *colour_obj_ht_val;
+#endif
 	long *eval_shaders;
+	struct world_rt_eval_find_entry *eval_find_hash;
 	struct world_rt_material_frame *eval_frames;
 	struct world_rt_slot *slots;
 	long slot_count;
@@ -358,10 +484,36 @@ this map, world_rt_material_of) */
 	struct world_ao_instance_move *moves;
 	struct world_rt_pose *sent_poses, *pose_changes;
 	long sent_pose_count;
+#ifndef HARNESS_H
+	int gpu_bone_interp;
+	struct xgpu_world_rt_keyframe_header *kf_headers;
+	struct xgpu_world_rt_trs *kf_trs;
+	struct world_rt_kf_sent *kf_sent, *kf_next;
+	unsigned char *kf_inst_node;
+	long kf_sent_count;
+#endif
 	unsigned int *sent_colours;
 	unsigned long sent_colour_count;
 	int colours_sent;
 	unsigned long texture_evictions;
+	unsigned int sent_water_wake_count;
+	int sent_weather;
+	unsigned int sent_blast_count;
+	/* persistent stable-slot TLAS remapping (tombstones preserve slot indices
+	across spawns and despawns so Vulkan can refit instead of rebuilding) */
+	struct world_ao_instance *stable_instances;
+	long (*stable_objects)[2];
+	unsigned char *stable_glows;
+	uint64_t *stable_keys;
+	float (*stable_pos)[3];
+	uint64_t *stable_raw_keys;
+	uint32_t *stable_remap;
+	uint64_t *stable_ht_keys;
+	uint32_t *stable_ht_slots;
+	unsigned char *stable_slot_used;
+	uint32_t *stable_unmatched;
+	long stable_count, stable_static_end, stable_age;
+	unsigned int stable_tomb_mesh;
 } world_rt = { 1, 0, 0, 0, -1 };
 
 /* ---------- the arithmetic (world_rt.h) */
@@ -686,6 +838,10 @@ static void world_rt_structure(void)
 	world_rt.structure = 0;
 	world_rt.collision_count = 0;
 	world_rt.render_due = 0;
+	world_rt.stable_count = 0;
+	world_rt.stable_static_end = 0;
+	world_rt.stable_age = 0;
+	world_rt.stable_tomb_mesh = 0;
 	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS)
 		return;
 	/* (its render mesh, made before; else made now, as the BSP loads, so
@@ -722,10 +878,12 @@ static void world_rt_structure(void)
 
 /* ---------- the meshes as drawn */
 
-/* a map's or an image's texture slot (0: none, or none is left) */
-static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigned int image)
+/* a map's or an image's texture slot (0: none, or none is left); critical
+(alpha cutouts like tree leaves) may use the final 32 reserved slots so
+multi-BSP lightmaps/detail/eval maps can never starve cutout alpha masks */
+static unsigned int world_rt_slot_ex(struct world_rt_source_map const *map, unsigned int image, int critical)
 {
-	long index;
+	long index, limit = critical ? WORLD_RT_TEXTURES : (WORLD_RT_TEXTURES - 32);
 
 	if ((!map || map->bitmap == -1) && !image)
 		return 0;
@@ -744,7 +902,7 @@ static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigne
 			!slot->cube && slot->map.bitmap == map->bitmap && slot->map.index == map->index)
 			return (unsigned int)index;
 	}
-	if (world_rt.slot_count >= WORLD_RT_TEXTURES)
+	if (world_rt.slot_count >= limit)
 		return 0;
 	memset(&world_rt.slots[index], 0, sizeof(world_rt.slots[index]));
 	world_rt.slots[index].map.bitmap = -1;
@@ -754,6 +912,11 @@ static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigne
 		world_rt.slots[index].map = *map;
 	world_rt.slot_count++;
 	return (unsigned int)index;
+}
+
+static unsigned int world_rt_slot(struct world_rt_source_map const *map, unsigned int image)
+{
+	return world_rt_slot_ex(map, image, 0);
 }
 
 /* the textures' slots whose headers changed (or were never sent) sent, each
@@ -770,7 +933,7 @@ static void world_rt_textures_frame(void)
 {
 	struct world_rt_texture changed[WORLD_RT_TEXTURES];
 	unsigned long count = 0, evictions = world_rt_source_texture_evictions();
-	int evicted = evictions != world_rt.texture_evictions;
+	int evicted = evictions != world_rt.texture_evictions, eager_now = 0;
 	long index;
 
 	world_rt.texture_evictions = evictions;
@@ -782,9 +945,33 @@ static void world_rt_textures_frame(void)
 
 		if (slot->gone || (!slot->image && slot->sent && slot->header && !evicted))
 			continue;
-		header = slot->image ? NULL : slot->cube ? world_rt_source_cube_texture(&slot->map) :
-			world_rt.preloading && slot->alpha ? world_rt_source_texture_now(&slot->map) :
-			world_rt_source_texture(&slot->map);
+		if (slot->image)
+			header = NULL;
+		else if (slot->cube)
+			header = world_rt_source_cube_texture(&slot->map);
+		else if (slot->alpha && !slot->header && !slot->tried)
+		{
+			/* Always load alpha maps synchronously so host OMM builds run before
+			the mesh's first BLAS build (avoids double-building BSP BLAS). */
+			slot->tried = 1;
+			header = world_rt_source_texture_now(&slot->map);
+		}
+		else if (slot->eager && !slot->header && !slot->tried)
+		{
+			/* Under the loading screen preload all eager glow/model textures;
+			during live play (e.g. mid-level BSP switch) budget blocking loads
+			so a BSP switch does not stall on dozens of synchronous reads. */
+			if (world_rt.preloading || eager_now < 4)
+			{
+				slot->tried = 1;
+				eager_now++;
+				header = world_rt_source_texture_now(&slot->map);
+			}
+			else
+				header = world_rt_source_texture(&slot->map);
+		}
+		else
+			header = world_rt_source_texture(&slot->map);
 		serial = slot->image ? world_rt_source_image(slot->image) : 0;
 		if (slot->sent && header == slot->header && serial == slot->serial)
 			continue;
@@ -802,6 +989,39 @@ static void world_rt_textures_frame(void)
 	if (count)
 		halo_world_rt_textures(changed, count);
 	world_rt_lightmap_sizes();
+}
+
+/* flush newly added alpha-tested texture slots after the object loop so newly
+spawned meshes deliver their alpha cutout map on Frame N before the host's
+first BLAS build (avoiding a throwaway non-OMM BLAS + destroy + rebuild on
+Frame N+1) */
+static void world_rt_alpha_textures_flush(void)
+{
+	struct world_rt_texture changed[WORLD_RT_TEXTURES];
+	unsigned long count = 0;
+	long index;
+
+	for (index = 1; world_rt.slots && index < world_rt.slot_count; index++)
+	{
+		struct world_rt_slot *slot = &world_rt.slots[index];
+		void const *header;
+
+		if (slot->gone || slot->image || slot->cube || !slot->alpha || slot->header || slot->tried)
+			continue;
+		slot->tried = 1;
+		header = world_rt_source_texture_now(&slot->map);
+		if (slot->sent && header == slot->header && slot->serial == 0)
+			continue;
+		slot->sent = 1;
+		slot->header = header;
+		slot->serial = 0;
+		changed[count].slot = (unsigned long)index;
+		changed[count].header = header;
+		changed[count].image = 0;
+		count++;
+	}
+	if (count)
+		halo_world_rt_textures(changed, count);
 }
 
 /* (world_rt_textures_frame) with the ray-traced lighting, the lightmap
@@ -877,14 +1097,17 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 	if (!world_rt.eval_shaders)
 	{
 		world_rt.eval_shaders = malloc(sizeof(*world_rt.eval_shaders) * WORLD_RT_MATERIALS);
+		world_rt.eval_find_hash = calloc(WORLD_RT_EVAL_FIND_BUCKETS, sizeof(*world_rt.eval_find_hash));
 		world_rt.evals = malloc(sizeof(*world_rt.evals) * WORLD_RT_MATERIALS);
 		world_rt.eval_frames = malloc(sizeof(*world_rt.eval_frames) * WORLD_RT_MATERIALS);
 		if (!world_rt.eval_shaders || !world_rt.evals || !world_rt.eval_frames)
 		{
 			free(world_rt.eval_shaders);
+			free(world_rt.eval_find_hash);
 			free(world_rt.evals);
 			free(world_rt.eval_frames);
 			world_rt.eval_shaders = NULL;
+			world_rt.eval_find_hash = NULL;
 			world_rt.evals = NULL;
 			world_rt.eval_frames = NULL;
 			return;
@@ -909,10 +1132,56 @@ static void world_rt_material_eval_made(long index, struct world_rt_source_mater
 	/* (the cube map's, XGPU_WORLD_RT_EVAL_MAP_CUBE: a cube's slot, as a
 	gel's) */
 	for (map = 0; map < WORLD_RT_EVAL_MAPS; map++)
-		eval.record.slots[map] = eval.maps[map].bitmap == -1 ? 0 : map == 6 ? world_rt_gel_slot(eval.maps[map].bitmap) :
+	{
+		unsigned int slot = eval.maps[map].bitmap == -1 ? 0 : map == 6 ? world_rt_gel_slot(eval.maps[map].bitmap) :
 			world_rt_slot(&eval.maps[map], 0);
+
+		eval.record.slots[map] = slot;
+		if (slot && world_rt.slots)
+		{
+			if (((eval.record.class_bits & 15u) == 2u /* XGPU_WORLD_RT_EVAL_CLASS_MODEL */ && map < 3) ||
+				((eval.record.class_bits & (1u << 12) /* XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION */) && map < 6))
+				world_rt.slots[slot].eager = 1;
+		}
+	}
 	world_rt.evals[world_rt.eval_count++] = eval.record;
 	world_rt.eval_shaders[index] = source->shader;
+	if (world_rt.eval_find_hash)
+	{
+		void const *shader_addr = world_rt_source_shader_address(source->shader);
+
+		if (shader_addr)
+		{
+			unsigned int slot = (unsigned int)((((uintptr_t)shader_addr >> 4) ^
+				((uintptr_t)(unsigned short)source->permutation << 17) ^
+				((uintptr_t)(source->as_model ? 1u : 0u) << 31)) * 2654435761u) &
+				(WORLD_RT_EVAL_FIND_BUCKETS - 1u);
+			unsigned int step;
+
+			for (step = 0; step < WORLD_RT_EVAL_FIND_BUCKETS; step++)
+			{
+				struct world_rt_eval_find_entry *entry = &world_rt.eval_find_hash[slot];
+
+				if (!entry->shader)
+				{
+					entry->shader = shader_addr;
+					entry->permutation = source->permutation;
+					entry->as_model = source->as_model;
+					entry->material = (unsigned long)index + 1;
+					break;
+				}
+				if (entry->shader == shader_addr && entry->permutation == source->permutation &&
+					entry->as_model == source->as_model)
+				{
+					/* Preserve lowest index matching the original linear scan */
+					if ((unsigned long)index + 1 < entry->material)
+						entry->material = (unsigned long)index + 1;
+					break;
+				}
+				slot = (slot + 1u) & (WORLD_RT_EVAL_FIND_BUCKETS - 1u);
+			}
+		}
+	}
 	lt2_material_named(index, source->shader);
 	if (!world_rt.eval_model)
 		world_rt.eval_model = calloc(WORLD_RT_MATERIALS, 1);
@@ -980,12 +1249,35 @@ static unsigned long world_rt_material_found(void const *shader, short permutati
 
 	if (!world_rt.eval_shaders || !shader)
 		return 0;
-	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+	if (world_rt.eval_find_hash)
 	{
-		if (world_rt.eval_shaders[index] != -1 && world_rt.materials[index].permutation == permutation &&
-			world_rt.materials[index].as_model == as_model &&
-			world_rt_source_shader_address(world_rt.eval_shaders[index]) == shader)
-			return (unsigned long)index + 1;
+		unsigned int slot = (unsigned int)((((uintptr_t)shader >> 4) ^
+			((uintptr_t)(unsigned short)permutation << 17) ^
+			((uintptr_t)(as_model ? 1u : 0u) << 31)) * 2654435761u) &
+			(WORLD_RT_EVAL_FIND_BUCKETS - 1u);
+		unsigned int step;
+
+		for (step = 0; step < WORLD_RT_EVAL_FIND_BUCKETS; step++)
+		{
+			struct world_rt_eval_find_entry const *entry = &world_rt.eval_find_hash[slot];
+
+			if (!entry->shader)
+				break;
+			if (entry->shader == shader && entry->permutation == permutation &&
+				entry->as_model == as_model)
+				return entry->material;
+			slot = (slot + 1u) & (WORLD_RT_EVAL_FIND_BUCKETS - 1u);
+		}
+	}
+	else
+	{
+		for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+		{
+			if (world_rt.eval_shaders[index] != -1 && world_rt.materials[index].permutation == permutation &&
+				world_rt.materials[index].as_model == as_model &&
+				world_rt_source_shader_address(world_rt.eval_shaders[index]) == shader)
+				return (unsigned long)index + 1;
+		}
 	}
 	for (tried = 0; tried < world_rt.unevaluated_count; tried++)
 	{
@@ -1090,22 +1382,75 @@ unsigned long world_rt_material_named(long shader, short permutation, int as_mod
 	return address ? world_rt_material_find(address, permutation, as_model) : 0;
 }
 
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+struct world_rt_material_eval_ctx
+{
+	double game_time;
+};
+
+static void world_rt_material_eval_worker(void *context, long begin, long end, int worker_index)
+{
+	struct world_rt_material_eval_ctx const *ctx = (struct world_rt_material_eval_ctx const *)context;
+	long index;
+
+	(void)worker_index;
+	for (index = begin; index < end; index++)
+	{
+		if (world_rt.eval_shaders[index] == -1)
+		{
+			world_rt.eval_valid[index] = 0;
+			continue;
+		}
+		world_rt.eval_tmp[index].index = (unsigned int)index;
+		world_rt.eval_valid[index] = (unsigned char)(world_rt_source_material_frame(
+			world_rt.eval_shaders[index], ctx->game_time, &world_rt.eval_tmp[index]) ? 1 : 0);
+	}
+}
+#endif
+
 /* the evaluations made since last sent, and every evaluated material's
 animated values at the frame's game time (the draws' own:
 world_rt_source_game_time) */
 static void world_rt_material_evals_frame(void)
 {
 	long index, count = 0;
+	long limit;
+	double game_time;
 
 	if (!world_rt.eval_shaders)
 		return;
 	world_rt_material_evals_send();
-	for (index = 0; index < world_rt.material_count && index < WORLD_RT_MATERIALS; index++)
+	limit = world_rt.material_count < WORLD_RT_MATERIALS ? world_rt.material_count : WORLD_RT_MATERIALS;
+	game_time = world_rt_source_game_time();
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	if (limit >= 128 && render_workers_count() > 1)
+	{
+		if (!world_rt.eval_tmp)
+			world_rt.eval_tmp = malloc(sizeof(*world_rt.eval_tmp) * WORLD_RT_MATERIALS);
+		if (!world_rt.eval_valid)
+			world_rt.eval_valid = malloc(WORLD_RT_MATERIALS);
+		if (world_rt.eval_tmp && world_rt.eval_valid)
+		{
+			struct world_rt_material_eval_ctx ctx;
+
+			ctx.game_time = game_time;
+			render_workers_parallel_for(limit, 32, world_rt_material_eval_worker, &ctx);
+			for (index = 0; index < limit; index++)
+			{
+				if (world_rt.eval_valid[index])
+					world_rt.eval_frames[count++] = world_rt.eval_tmp[index];
+			}
+			halo_world_rt_material_frame(world_rt.eval_frames, (unsigned long)count);
+			return;
+		}
+	}
+#endif
+	for (index = 0; index < limit; index++)
 	{
 		if (world_rt.eval_shaders[index] == -1)
 			continue;
 		world_rt.eval_frames[count].index = (unsigned int)index;
-		if (world_rt_source_material_frame(world_rt.eval_shaders[index], world_rt_source_game_time(),
+		if (world_rt_source_material_frame(world_rt.eval_shaders[index], game_time,
 			&world_rt.eval_frames[count]))
 			count++;
 	}
@@ -1149,7 +1494,7 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	made->flags = (unsigned int)source->flags;
 	made->alpha_cutoff = source->alpha_cutoff;
 	made->alpha_map = source->alpha_map >= 0 && source->alpha_map < WORLD_RT_MAPS ?
-		world_rt_slot(&source->maps[source->alpha_map], 0) : 0;
+		world_rt_slot_ex(&source->maps[source->alpha_map], 0, 1) : 0;
 	if (made->alpha_map && world_rt.slots)
 		world_rt.slots[made->alpha_map].alpha = 1;
 	made->alpha_scale[0] = source->alpha_scale[0];
@@ -1173,17 +1518,51 @@ static long world_rt_material(struct world_rt_source_material const *source, str
 	return index;
 }
 
-/* a mesh as drawn laid out as the renderer takes it (world_rt.blob), its
-materials the map's; its size (0: none, no room) */
-static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
+/* (zero-copy handoff threshold: blobs at or above 64 KB allocate directly
+through the command stream's aside allocator and transfer ownership without
+copying into the 32 MB ring) */
+#define WORLD_RT_OWNED_THRESHOLD (64UL * 1024UL)
+
+static void world_rt_mesh_discard(unsigned char *owned)
+{
+#ifndef HARNESS_H
+	if (owned)
+		halo_world_ao_mesh_indexed_owned(0, owned, 0);
+#else
+	(void)owned;
+#endif
+}
+
+static void world_rt_mesh_submit(unsigned long id, unsigned char *owned, unsigned long size)
+{
+#ifndef HARNESS_H
+	if (owned)
+	{
+		halo_world_ao_mesh_indexed_owned(id, owned, size);
+		return;
+	}
+#else
+	(void)owned;
+#endif
+	halo_world_rt_mesh(id, world_rt.blob, size);
+}
+
+/* a mesh as drawn laid out as the renderer takes it (into an owned aside
+buffer when owned_out is non-NULL and size >= WORLD_RT_OWNED_THRESHOLD, else
+world_rt.blob), its materials the map's; its size (0: none, no room) */
+static unsigned long world_rt_blob_build(struct world_rt_source_mesh const *mesh, unsigned char **owned_out)
 {
 	unsigned long size, corners_at, vertices_at, materials_at, made_at;
 	struct world_rt_mesh_header *header;
 	unsigned short *triangle_materials;
 	struct world_rt_material *made;
+	unsigned char *buffer = NULL;
+	unsigned char *owned = NULL;
 	long *indices = NULL, index;
 	long count = 0;
 
+	if (owned_out)
+		*owned_out = NULL;
 	if (mesh->vertex_count <= 0 || mesh->triangle_count <= 0)
 		return 0;
 	corners_at = sizeof(*header) + (unsigned long)mesh->vertex_count * 12;
@@ -1191,22 +1570,37 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 	materials_at = vertices_at + (unsigned long)mesh->vertex_count * sizeof(struct world_rt_vertex);
 	made_at = materials_at + (((unsigned long)mesh->triangle_count * 2 + 3) & ~3UL);
 	size = made_at + (unsigned long)mesh->material_count * sizeof(struct world_rt_material);
-	if (size > world_rt.blob_capacity)
+#ifndef HARNESS_H
+	if (owned_out && size >= WORLD_RT_OWNED_THRESHOLD)
 	{
-		unsigned char *grown = realloc(world_rt.blob, size);
+		owned = halo_world_ao_mesh_alloc(size);
+		if (owned)
+			buffer = owned;
+	}
+#endif
+	if (!buffer)
+	{
+		if (size > world_rt.blob_capacity)
+		{
+			unsigned char *grown = realloc(world_rt.blob, size);
 
-		if (!grown)
-			return 0;
-		world_rt.blob = grown;
-		world_rt.blob_capacity = size;
+			if (!grown)
+				return 0;
+			world_rt.blob = grown;
+			world_rt.blob_capacity = size;
+		}
+		buffer = world_rt.blob;
 	}
 	indices = malloc(sizeof(*indices) * (size_t)(mesh->material_count > 0 ? mesh->material_count : 1));
 	if (!indices)
+	{
+		world_rt_mesh_discard(owned);
 		return 0;
-	memset(world_rt.blob, 0, size);
-	header = (struct world_rt_mesh_header *)world_rt.blob;
-	triangle_materials = (unsigned short *)(world_rt.blob + materials_at);
-	made = (struct world_rt_material *)(world_rt.blob + made_at);
+	}
+	memset(buffer, 0, size);
+	header = (struct world_rt_mesh_header *)buffer;
+	triangle_materials = (unsigned short *)(buffer + materials_at);
+	made = (struct world_rt_material *)(buffer + made_at);
 	/* its materials the map's, those new to it carried */
 	for (index = 0; index < mesh->material_count; index++)
 	{
@@ -1219,10 +1613,10 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 	for (index = 0; index < mesh->vertex_count; index++)
 	{
 		struct world_rt_source_vertex const *in = &mesh->vertices[index];
-		struct world_rt_vertex *out = (struct world_rt_vertex *)(world_rt.blob + vertices_at) + index;
+		struct world_rt_vertex *out = (struct world_rt_vertex *)(buffer + vertices_at) + index;
 		float cross[3];
 
-		memcpy(world_rt.blob + sizeof(*header) + index * 12, in->position, 12);
+		memcpy(buffer + sizeof(*header) + index * 12, in->position, 12);
 		out->uv[0] = in->uv[0];
 		out->uv[1] = in->uv[1];
 		out->normal = (unsigned int)world_rt_octahedral(in->normal);
@@ -1244,7 +1638,7 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 
 		for (corner = 0; corner < 3; corner++)
 			corners[corner] = (unsigned int)mesh->triangles[index][corner];
-		memcpy(world_rt.blob + corners_at + index * 12, corners, 12);
+		memcpy(buffer + corners_at + index * 12, corners, 12);
 		/* (none left: the map's first, which the cutoff then tests) */
 		triangle_materials[index] = (unsigned short)(material >= 0 ? material : 0);
 	}
@@ -1253,8 +1647,15 @@ static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
 	header->triangle_count = (unsigned int)mesh->triangle_count;
 	header->opaque_count = (unsigned int)mesh->opaque_count;
 	header->material_count = (unsigned int)count;
+	if (owned_out)
+		*owned_out = owned;
 	/* (the new materials alone: the size less the rest) */
 	return made_at + (unsigned long)count * sizeof(struct world_rt_material);
+}
+
+static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
+{
+	return world_rt_blob_build(mesh, NULL);
 }
 
 /* a source mesh's arrays for its counts (FALSE: no room); and let go of */
@@ -1292,6 +1693,7 @@ static void world_rt_panes_render(short bsp_index)
 	for (pane = 0; pane < count && pane < WORLD_RT_PANES; pane++)
 	{
 		struct world_rt_source_mesh mesh;
+		unsigned char *owned = NULL;
 		long expected, got;
 		unsigned long size, id;
 
@@ -1305,16 +1707,20 @@ static void world_rt_panes_render(short bsp_index)
 			continue;
 		}
 		got = world_rt_source_pane_mesh(bsp_index, pane, &mesh);
-		size = got == expected ? world_rt_blob(&mesh) : 0;
+		size = got == expected ? world_rt_blob_build(&mesh, &owned) : 0;
 		id = size ? world_rt_id_take() : 0;
 		if (id)
 		{
-			halo_world_rt_mesh(id, world_rt.blob, size);
+			world_rt_mesh_submit(id, owned, size);
 			world_rt.count_triangles += got;
 			world_rt.render_bytes += (unsigned long long)got * WORLD_RT_TRIANGLE_BYTES;
 			world_rt.bsps[bsp_index].panes[pane] = id;
 			triangles += got;
 			made++;
+		}
+		else
+		{
+			world_rt_mesh_discard(owned);
 		}
 		/* (its glass: its shards' meshes', world_rt_shards_add) */
 		world_rt.bsps[bsp_index].pane_shaders[pane] = id && mesh.material_count > 0 ? mesh.materials[0].shader : -1;
@@ -1534,6 +1940,7 @@ static void world_rt_structure_glows_make(short bsp_index)
 		struct world_rt_structure_glow *out = &world_rt.bsps[bsp_index].glows[made_count];
 		struct world_rt_source_map maps[4];
 		struct world_rt_material made;
+		unsigned char *owned = NULL;
 		unsigned long id, size;
 		long found;
 		int map, new_one;
@@ -1562,18 +1969,25 @@ static void world_rt_structure_glows_make(short bsp_index)
 		part.opaque_count = part.triangle_count;
 		part.material_count = 1;
 		part.materials[0] = *source;
-		size = world_rt_blob(&part);
+		size = world_rt_blob_build(&part, &owned);
 		found = size ? world_rt_material(source, &source->maps[WORLD_RT_MAP_LIGHTMAP], &made, &new_one) : -1;
 		id = found >= 0 ? world_rt_id_take() : 0;
 		if (!id)
+		{
+			world_rt_mesh_discard(owned);
 			continue;
-		halo_world_rt_mesh(id, world_rt.blob, size);
+		}
+		world_rt_mesh_submit(id, owned, size);
 		world_rt.count_triangles += part.triangle_count;
 		world_rt.render_bytes += (unsigned long long)part.triangle_count * WORLD_RT_TRIANGLE_BYTES;
 		out->mesh = id;
 		out->glow.material = (unsigned int)found;
 		for (map = 0; map < 4; map++)
+		{
 			out->glow.slots[map] = maps[map].bitmap != -1 ? world_rt_slot(&maps[map], 0) : 0;
+			if (out->glow.slots[map] && world_rt.slots)
+				world_rt.slots[out->glow.slots[map]].eager = 1;
+		}
 		triangles += part.triangle_count;
 		made_count++;
 	}
@@ -1620,45 +2034,51 @@ static void world_rt_structure_glows_add(long *count)
 	}
 }
 
-/* (as drawn) the structure's render mesh in its collision
-mesh's place, the frame after that was made: its opaque triangles, then its
-alpha-tested ones and the transparent ones that let less than all light
-through; the other transparent ones counted and left out */
-static void world_rt_structure_render(void)
+/* (as drawn) a BSP's render mesh (its opaque triangles, then its alpha-tested
+ones and the transparent ones that let less than all light through; the other
+transparent ones counted and left out), plus its breakable panes and glows.
+With set_active = 0 (initial map preload of inactive campaign BSPs), populates
+world_rt.bsps[bsp_index] without overwriting world_rt.structure or
+world_rt.bsp_index. Returns the triangle count uploaded, or 0 if skipped. */
+static int world_rt_structure_render_bsp(short bsp_index, int set_active)
 {
-	short bsp_index = world_rt.bsp_index;
 	struct world_rt_source_mesh mesh;
+	unsigned char *owned = NULL;
 	long count, expected;
 	unsigned long id, size;
 	unsigned long long started = platform_shared_clock_microseconds();
 
-	world_rt.render_due = 0;
+	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS)
+		return 0;
 	memset(&mesh, 0, sizeof(mesh));
 	expected = world_rt_source_structure_mesh(bsp_index, &mesh);
 	if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES || !world_rt_source_mesh_make(&mesh))
 	{
 		world_rt_source_mesh_free(&mesh);
-		return;
+		return 0;
 	}
 	/* (past the budget: its collision mesh kept) */
 	if (!world_rt_render_fits(expected, 0))
 	{
 		world_rt_source_mesh_free(&mesh);
-		return;
+		return 0;
 	}
 	count = world_rt_source_structure_mesh(bsp_index, &mesh);
-	size = count == expected ? world_rt_blob(&mesh) : 0;
+	size = count == expected ? world_rt_blob_build(&mesh, &owned) : 0;
 	id = size ? world_rt_id_take() : 0;
 	if (!id)
 	{
+		world_rt_mesh_discard(owned);
 		world_rt_source_mesh_free(&mesh);
-		return;
+		return 0;
 	}
-	halo_world_rt_mesh(id, world_rt.blob, size);
+	world_rt_mesh_submit(id, owned, size);
 	world_rt.count_triangles += count;
 	world_rt.render_bytes += (unsigned long long)count * WORLD_RT_TRIANGLE_BYTES;
 	/* (in its collision mesh's place, which is let go of) */
-	world_rt.structure = world_rt.bsps[bsp_index].render = id;
+	world_rt.bsps[bsp_index].render = id;
+	if (set_active)
+		world_rt.structure = id;
 	if (world_rt.bsps[bsp_index].collision)
 		halo_world_ao_mesh_release(world_rt.bsps[bsp_index].collision);
 	world_rt.bsps[bsp_index].collision = 0;
@@ -1666,11 +2086,20 @@ static void world_rt_structure_render(void)
 	world_rt_structure_glows_make(bsp_index);
 	platform_log("world ao: the ray-traced scene's structure, BSP %d, as drawn: %ld "
 		"triangles (collision %ld), %ld of them alpha-tested or transparent, %ld transparent left out; %ld vertices, %ld materials "
-		"(%ld of the map's), %ld textures; %.0f KB, read in %.2f ms", (int)bsp_index, count, world_rt.collision_count,
+		"(%ld of the map's), %ld textures; %.0f KB, read in %.2f ms", (int)bsp_index, count,
+		set_active ? world_rt.collision_count : 0L,
 		count - mesh.opaque_count, mesh.left_out, mesh.vertex_count, mesh.material_count, world_rt.material_count,
 		world_rt.slot_count > 0 ? world_rt.slot_count - 1 : 0, (double)size / 1024.0,
 		(double)(platform_shared_clock_microseconds() - started) / 1000.0);
 	world_rt_source_mesh_free(&mesh);
+	return (int)count;
+}
+
+/* (as drawn) the active structure's render mesh in its collision mesh's place */
+static void world_rt_structure_render(void)
+{
+	world_rt.render_due = 0;
+	(void)world_rt_structure_render_bsp(world_rt.bsp_index, 1);
 }
 
 /* a point (or, rotation alone, a direction) by a row-major 3x4 */
@@ -1863,6 +2292,7 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 		{
 			struct world_rt_glow_mesh *grown;
 			struct world_rt_material made;
+			unsigned char *owned = NULL;
 			unsigned long id, size;
 			long found;
 			int side, new_one;
@@ -1919,15 +2349,21 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 			part.opaque_count = part.triangle_count;
 			part.material_count = 1;
 			part.materials[0] = *source;
-			size = world_rt_blob(&part);
+			size = world_rt_blob_build(&part, &owned);
 			found = size ? world_rt_material(source, &source->maps[WORLD_RT_MAP_LIGHTMAP], &made, &new_one) : -1;
 			id = found >= 0 ? world_rt_id_take() : 0;
 			if (!id)
+			{
+				world_rt_mesh_discard(owned);
 				continue;
+			}
 			grown = realloc(entry->glows, sizeof(*entry->glows) * (size_t)(entry->glow_count + 1));
 			if (!grown)
+			{
+				world_rt_mesh_discard(owned);
 				continue;
-			halo_world_rt_mesh(id, world_rt.blob, size);
+			}
+			world_rt_mesh_submit(id, owned, size);
 			world_rt.count_triangles += part.triangle_count;
 			world_rt.render_bytes += (unsigned long long)part.triangle_count * WORLD_RT_TRIANGLE_BYTES;
 			entry->glows = grown;
@@ -1938,7 +2374,11 @@ static void world_rt_definition_glows(long definition, struct world_rt_definitio
 			grown->material = found;
 			grown->shader = source->shader;
 			for (map = 0; map < 4; map++)
+			{
 				grown->slots[map] = maps[map].bitmap != -1 ? world_rt_slot(&maps[map], 0) : 0;
+				if (grown->slots[map] && world_rt.slots)
+					world_rt.slots[grown->slots[map]].eager = 1;
+			}
 		}
 	}
 	if (entry->glow_count > 0)
@@ -1957,7 +2397,7 @@ parts' meshes on its node as drawn (its region standing, at the
 permutation it was made of), with its glow as the object draws it now
 (world_rt_source_glow); the object then glows (world_rt_object_glows) */
 static void world_rt_glows_add(struct world_rt_definition const *definition, long object_id, unsigned long owner,
-	short node_count, long *count)
+	short node_count, long *count, unsigned char *inst_node)
 {
 	struct world_rt_source_shading shading;
 	int shaded = world_rt_source_shading(object_id, &shading);
@@ -1978,7 +2418,7 @@ static void world_rt_glows_add(struct world_rt_definition const *definition, lon
 		if (mesh->node >= node_count || world_rt.glow_count >= WORLD_RT_GLOWS)
 			continue;
 		if (shaded && mesh->region >= 0 && mesh->region < 8 &&
-			((shading.destroyed & (1u << mesh->region)) || shading.permutations[mesh->region] != 0))
+			((shading.destroyed & (1u << mesh->region)) || (signed char)shading.permutations[mesh->region] < 0))
 			continue;
 		memset(glow, 0, sizeof(*glow));
 		if (!world_rt_source_glow(mesh->shader, shaded ? &shading : NULL, glow, maps))
@@ -1986,7 +2426,10 @@ static void world_rt_glows_add(struct world_rt_definition const *definition, lon
 		instance = world_rt_instance_add(count, mesh->mesh, owner, WORLD_RT_GLOW);
 		if (!instance)
 			return;
-		world_rt_transform(&world_rt.frames[mesh->node], instance->transform);
+		if (inst_node)
+			inst_node[*count - 1] = (unsigned char)mesh->node;
+		else
+			world_rt_transform(&world_rt.frames[mesh->node], instance->transform);
 		glow->instance = (unsigned int)(*count - 1);
 		glow->material = (unsigned int)mesh->material;
 		memcpy(glow->slots, mesh->slots, sizeof(glow->slots));
@@ -2089,6 +2532,7 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 	memset(stamps, 0xFF, sizeof(*stamps) * (size_t)mesh.vertex_count);
 	for (node_index = 0; node_index < entry->node_count; node_index++)
 	{
+		unsigned char *owned = NULL;
 		unsigned long id, size;
 
 		part.vertex_count = part.triangle_count = part.opaque_count = 0;
@@ -2127,11 +2571,14 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 		}
 		if (!part.triangle_count)
 			continue;
-		size = world_rt_blob(&part);
+		size = world_rt_blob_build(&part, &owned);
 		id = size ? world_rt_id_take() : 0;
 		if (!id)
+		{
+			world_rt_mesh_discard(owned);
 			continue;
-		halo_world_rt_mesh(id, world_rt.blob, size);
+		}
+		world_rt_mesh_submit(id, owned, size);
 		world_rt.count_triangles += part.triangle_count;
 		entry->meshes[node_index] = (unsigned short)id;
 		made += part.triangle_count;
@@ -2334,6 +2781,84 @@ static void world_rt_pose(struct world_rt_definition const *definition, unsigned
 		world_rt_transform(&world_rt.frames[node_index], pose->transforms[node_index]);
 }
 
+static unsigned int world_rt_shader_hash(long shader)
+{
+	unsigned int x = (unsigned int)shader;
+
+	x ^= x >> 16;
+	x *= 0x45d9f3bu;
+	x ^= x >> 16;
+	return x & (WORLD_RT_SHADER_HT_SIZE - 1);
+}
+
+static long world_rt_shader_ht_find(long shader)
+{
+	unsigned int slot = world_rt_shader_hash(shader);
+	unsigned int probe;
+
+	for (probe = 0; probe < WORLD_RT_SHADER_HT_SIZE; probe++)
+	{
+		unsigned int idx = (slot + probe) & (WORLD_RT_SHADER_HT_SIZE - 1);
+		long key = world_rt.shader_ht_key[idx];
+
+		if (key == shader)
+			return world_rt.shader_ht_head[idx];
+		if (key == -1)
+			return -1;
+	}
+	return -1;
+}
+
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+struct world_rt_colour_ctx
+{
+	double game_time;
+};
+
+static unsigned int world_rt_object_hash(long object)
+{
+	unsigned int x = (unsigned int)object;
+
+	x ^= x >> 16;
+	x *= 0x45d9f3bu;
+	x ^= x >> 16;
+	return x & (WORLD_RT_COLOUR_OBJ_HT_SIZE - 1);
+}
+
+static void world_rt_colour_worker(void *context, long begin, long end, int worker_index)
+{
+	struct world_rt_colour_ctx const *ctx = (struct world_rt_colour_ctx const *)context;
+	long u;
+
+	(void)worker_index;
+	for (u = begin; u < end; u++)
+	{
+		struct world_rt_colour_unique *entry = &world_rt.colour_unique[u];
+		long shaders[64];
+		long shader_count = world_rt_source_definition_shaders(entry->definition, shaders,
+			(long)(sizeof(shaders) / sizeof(shaders[0])));
+		long shader;
+		short pairs = 0;
+
+		for (shader = 0; shader < shader_count; shader++)
+		{
+			long head = world_rt_shader_ht_find(shaders[shader]);
+			unsigned int si, cc;
+
+			if (head < 0)
+				continue;
+			if (!world_rt_source_model_colours(entry->object, shaders[shader], ctx->game_time, &si, &cc))
+				continue;
+			entry->pairs[pairs].head = head;
+			entry->pairs[pairs].si = si;
+			entry->pairs[pairs].cc = cc;
+			pairs++;
+		}
+		entry->pair_count = pairs;
+	}
+}
+#endif
+
 /* the frame's instances' colours (world_rt.h's halo_world_rt_instance_
 colours): for each instance of an object drawn as its own meshes, each
 model material of its model's shaders with the colours a draw of it takes
@@ -2344,6 +2869,7 @@ static void world_rt_instance_colours(long count)
 	unsigned long total;
 	long index, entries = 0, room = WORLD_RT_INSTANCE_COLOUR_ENTRIES, shaders[64], material, listed;
 	double game_time = world_rt_source_game_time();
+	int did_parallel = 0;
 
 	if (!world_rt.eval_model || !world_rt.instance_objects || !world_rt.eval_shaders)
 		return;
@@ -2352,17 +2878,201 @@ static void world_rt_instance_colours(long count)
 	words = world_rt.colour_words;
 	if (!words)
 		return;
-	/* (the map's model materials this frame: their indices) */
+	/* (the map's model materials this frame: their indices and O(1) shader map) */
 	if (!world_rt.model_materials)
 		world_rt.model_materials = malloc(sizeof(*world_rt.model_materials) * WORLD_RT_MATERIALS);
-	if (!world_rt.model_materials)
+	if (!world_rt.shader_ht_key)
+		world_rt.shader_ht_key = malloc(sizeof(*world_rt.shader_ht_key) * WORLD_RT_SHADER_HT_SIZE);
+	if (!world_rt.shader_ht_head)
+		world_rt.shader_ht_head = malloc(sizeof(*world_rt.shader_ht_head) * WORLD_RT_SHADER_HT_SIZE);
+	if (!world_rt.shader_ht_tail)
+		world_rt.shader_ht_tail = malloc(sizeof(*world_rt.shader_ht_tail) * WORLD_RT_SHADER_HT_SIZE);
+	if (!world_rt.shader_mat_next)
+		world_rt.shader_mat_next = malloc(sizeof(*world_rt.shader_mat_next) * WORLD_RT_MATERIALS);
+	if (!world_rt.model_materials || !world_rt.shader_ht_key || !world_rt.shader_ht_head ||
+		!world_rt.shader_ht_tail || !world_rt.shader_mat_next)
 		return;
+	memset(world_rt.shader_ht_key, 0xff, sizeof(*world_rt.shader_ht_key) * WORLD_RT_SHADER_HT_SIZE);
 	world_rt.model_material_count = 0;
 	for (material = 0; material < world_rt.material_count && material < WORLD_RT_MATERIALS; material++)
 	{
 		if (world_rt.eval_model[material] && world_rt.eval_shaders[material] != -1)
-			world_rt.model_materials[world_rt.model_material_count++] = material;
+		{
+			long listed_idx = world_rt.model_material_count++;
+			long shader_id = world_rt.eval_shaders[material];
+			unsigned int slot = world_rt_shader_hash(shader_id);
+			unsigned int probe;
+
+			world_rt.model_materials[listed_idx] = material;
+			world_rt.shader_mat_next[listed_idx] = -1;
+			for (probe = 0; probe < WORLD_RT_SHADER_HT_SIZE; probe++)
+			{
+				unsigned int idx = (slot + probe) & (WORLD_RT_SHADER_HT_SIZE - 1);
+
+				if (world_rt.shader_ht_key[idx] == -1)
+				{
+					world_rt.shader_ht_key[idx] = shader_id;
+					world_rt.shader_ht_head[idx] = listed_idx;
+					world_rt.shader_ht_tail[idx] = listed_idx;
+					break;
+				}
+				if (world_rt.shader_ht_key[idx] == shader_id)
+				{
+					world_rt.shader_mat_next[world_rt.shader_ht_tail[idx]] = listed_idx;
+					world_rt.shader_ht_tail[idx] = listed_idx;
+					break;
+				}
+			}
+		}
 	}
+	if (world_rt.model_material_count == 0)
+	{
+		if (count > 0)
+			memset(words, 0, sizeof(unsigned int) * (size_t)(2 * count));
+		did_parallel = 1;
+	}
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	if (!did_parallel && count >= 32 && render_workers_count() > 1)
+	{
+		if (!world_rt.colour_inst_unique)
+			world_rt.colour_inst_unique = malloc(sizeof(*world_rt.colour_inst_unique) * WORLD_RT_INSTANCES);
+		if (!world_rt.colour_obj_ht_key)
+			world_rt.colour_obj_ht_key = malloc(sizeof(*world_rt.colour_obj_ht_key) * WORLD_RT_COLOUR_OBJ_HT_SIZE);
+		if (!world_rt.colour_obj_ht_val)
+			world_rt.colour_obj_ht_val = malloc(sizeof(*world_rt.colour_obj_ht_val) * WORLD_RT_COLOUR_OBJ_HT_SIZE);
+		if (world_rt.colour_inst_unique && world_rt.colour_obj_ht_key && world_rt.colour_obj_ht_val)
+		{
+			long unique_count = 0;
+			int ok = 1;
+
+			memset(world_rt.colour_obj_ht_key, 0xff,
+				sizeof(*world_rt.colour_obj_ht_key) * WORLD_RT_COLOUR_OBJ_HT_SIZE);
+			for (index = 0; index < count; index++)
+			{
+				long object = world_rt.instance_objects[index][0];
+				long definition = world_rt.instance_objects[index][1];
+				unsigned int slot, probe;
+				short found_u = -1;
+
+				if (index > 0 && object != -1 && object == world_rt.instance_objects[index - 1][0])
+				{
+					world_rt.colour_inst_unique[index] = -2;
+					continue;
+				}
+				if (object == -1 || definition == -1)
+				{
+					world_rt.colour_inst_unique[index] = -1;
+					continue;
+				}
+				slot = world_rt_object_hash(object);
+				for (probe = 0; probe < WORLD_RT_COLOUR_OBJ_HT_SIZE; probe++)
+				{
+					unsigned int idx = (slot + probe) & (WORLD_RT_COLOUR_OBJ_HT_SIZE - 1);
+					long key = world_rt.colour_obj_ht_key[idx];
+
+					if (key == object)
+					{
+						found_u = world_rt.colour_obj_ht_val[idx];
+						if (world_rt.instance_glows && world_rt.instance_glows[index])
+							world_rt.colour_unique[found_u].has_glow = 1;
+						break;
+					}
+					if (key == -1)
+					{
+						if (unique_count >= world_rt.colour_unique_capacity)
+						{
+							long next_cap = world_rt.colour_unique_capacity ? world_rt.colour_unique_capacity * 2 : 512;
+							struct world_rt_colour_unique *grown;
+
+							if (next_cap > WORLD_RT_INSTANCES)
+								next_cap = WORLD_RT_INSTANCES;
+							grown = realloc(world_rt.colour_unique, sizeof(*grown) * (size_t)next_cap);
+							if (!grown)
+							{
+								ok = 0;
+								break;
+							}
+							world_rt.colour_unique = grown;
+							world_rt.colour_unique_capacity = next_cap;
+						}
+						found_u = (short)unique_count++;
+						world_rt.colour_obj_ht_key[idx] = object;
+						world_rt.colour_obj_ht_val[idx] = found_u;
+						world_rt.colour_unique[found_u].object = object;
+						world_rt.colour_unique[found_u].definition = definition;
+						world_rt.colour_unique[found_u].first_instance = index;
+						world_rt.colour_unique[found_u].has_glow =
+							(unsigned char)(world_rt.instance_glows && world_rt.instance_glows[index] ? 1 : 0);
+						world_rt.colour_unique[found_u].pair_count = 0;
+						break;
+					}
+				}
+				if (!ok)
+					break;
+				world_rt.colour_inst_unique[index] = found_u;
+			}
+			if (ok && unique_count >= 32)
+			{
+				struct world_rt_colour_ctx ctx;
+
+				ctx.game_time = game_time;
+				render_workers_parallel_for(unique_count, 16, world_rt_colour_worker, &ctx);
+				for (index = 0; index < count; index++)
+				{
+					short u = world_rt.colour_inst_unique[index];
+					long first = entries;
+
+					if (u == -2)
+					{
+						words[2 * index] = words[2 * index - 2];
+						words[2 * index + 1] = words[2 * index - 1];
+						continue;
+					}
+					if (u >= 0)
+					{
+						struct world_rt_colour_unique const *entry = &world_rt.colour_unique[u];
+						long object = entry->object;
+						int glow_ok = world_rt.instance_glows && world_rt.instance_glows[index] &&
+							((unsigned long)object & 0xffffu) < WORLD_RT_TRACED;
+						short p;
+
+						for (p = 0; p < entry->pair_count; p++)
+						{
+							unsigned int si = entry->pairs[p].si;
+							unsigned int cc = entry->pairs[p].cc;
+
+							for (listed = entry->pairs[p].head; listed != -1; listed = world_rt.shader_mat_next[listed])
+							{
+								material = world_rt.model_materials[listed];
+								if (entries >= room)
+								{
+									if (!world_rt.colours_full_logged)
+										platform_log("world ao: the ray-traced scene's instances' colours fill their %ld entries: "
+											"the rest of the frame's left out", room);
+									world_rt.colours_full_logged = 1;
+									break;
+								}
+								words[2 * count + 3 * entries] = (unsigned int)material;
+								words[2 * count + 3 * entries + 1] = si;
+								words[2 * count + 3 * entries + 2] = cc;
+								entries++;
+								if ((si & 0xFFFFFFu) && glow_ok)
+								{
+									world_rt.glow_id[(unsigned long)object & 0xffffu] = (unsigned long)object;
+									world_rt.glow_frame[(unsigned long)object & 0xffffu] = world_rt.frame;
+								}
+							}
+						}
+					}
+					words[2 * index] = (unsigned int)first;
+					words[2 * index + 1] = (unsigned int)(entries - first);
+				}
+				did_parallel = 1;
+			}
+		}
+	}
+#endif
+	if (!did_parallel)
 	for (index = 0; index < count; index++)
 	{
 		long object = world_rt.instance_objects[index][0], definition = world_rt.instance_objects[index][1];
@@ -2379,15 +3089,16 @@ static void world_rt_instance_colours(long count)
 			world_rt_source_definition_shaders(definition, shaders, (long)(sizeof(shaders) / sizeof(shaders[0]))) : 0;
 		for (shader = 0; shader < shader_count; shader++)
 		{
+			long head = world_rt_shader_ht_find(shaders[shader]);
 			unsigned int si, cc;
 
+			if (head < 0)
+				continue;
 			if (!world_rt_source_model_colours(object, shaders[shader], game_time, &si, &cc))
 				continue;
-			for (listed = 0; listed < world_rt.model_material_count; listed++)
+			for (listed = head; listed != -1; listed = world_rt.shader_mat_next[listed])
 			{
 				material = world_rt.model_materials[listed];
-				if (world_rt.eval_shaders[material] != shaders[shader])
-					continue;
 				if (entries >= room)
 				{
 					if (!world_rt.colours_full_logged)
@@ -2427,6 +3138,30 @@ static void world_rt_instance_colours(long count)
 	world_rt.sent_colour_count = total;
 }
 
+/* max component delta ignored when diffing skinned poses (suppresses sub-mm
+ragdoll micro-shiver without blocking real motion) */
+#define WORLD_RT_POSE_EPSILON 5.0e-4f
+
+/* whether a skinned pose's transforms agree with what was last handed within
+WORLD_RT_POSE_EPSILON; when within tolerance but not bit-identical, copy the
+sent transforms back into current so slow motion accumulates without drifting */
+static int world_rt_pose_same(float const (*sent)[3][4], float (*current)[3][4], unsigned int node_count)
+{
+	float const *a = &sent[0][0][0];
+	float *b = &current[0][0][0];
+	unsigned int count = node_count * 12u, i;
+
+	if (!memcmp(a, b, (size_t)count * sizeof(float)))
+		return 1;
+	for (i = 0; i < count; i++)
+	{
+		if (!(fabsf(a[i] - b[i]) < WORLD_RT_POSE_EPSILON))
+			return 0;
+	}
+	memcpy(b, a, (size_t)count * sizeof(float));
+	return 1;
+}
+
 /* the frame's poses handed to the renderer: those whose nodes moved since
 they were last handed (or new), by key; the last frame's then this one's */
 static void world_rt_poses_send(long pose_count)
@@ -2447,16 +3182,23 @@ static void world_rt_poses_send(long pose_count)
 		/* (its last: at the same place, as a frame's objects mostly are, else
 		found) */
 		last = -1;
-		if (index < world_rt.sent_pose_count && world_rt.sent_poses[index].key == pose->key)
-			last = index;
-		for (other = 0; last < 0 && other < world_rt.sent_pose_count; other++)
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		if (world_rt.pose_diff_ready && world_rt.pose_diff_state && world_rt.pose_diff_state[index] == 1)
+			continue;
+		if (!(world_rt.pose_diff_ready && world_rt.pose_diff_state && world_rt.pose_diff_state[index] == 2))
+#endif
 		{
-			if (world_rt.sent_poses[other].key == pose->key)
-				last = other;
+			if (index < world_rt.sent_pose_count && world_rt.sent_poses[index].key == pose->key)
+				last = index;
+			for (other = 0; last < 0 && other < world_rt.sent_pose_count; other++)
+			{
+				if (world_rt.sent_poses[other].key == pose->key)
+					last = other;
+			}
 		}
 		if (last >= 0 && world_rt.sent_poses[last].mesh == pose->mesh && world_rt.sent_poses[last].owner == pose->owner &&
 			world_rt.sent_poses[last].node_count == pose->node_count &&
-			!memcmp(world_rt.sent_poses[last].transforms, pose->transforms, pose->node_count * sizeof(pose->transforms[0])))
+			world_rt_pose_same(world_rt.sent_poses[last].transforms, world_rt.poses[index].transforms, pose->node_count))
 			continue;
 		memcpy(&world_rt.pose_changes[changes], pose, 16 + pose->node_count * sizeof(pose->transforms[0]));
 		memset(world_rt.pose_changes[changes].transforms[pose->node_count], 0,
@@ -2495,7 +3237,8 @@ static int world_rt_instance_facts(long count)
 		long object = world_rt.instance_objects[index][0];
 		unsigned int kind = world_rt.instances[index].kind;
 		int still = kind == WORLD_RT_STRUCTURE && object == -1 ? 1 :
-			kind == WORLD_RT_FIRST_PERSON || kind == WORLD_RT_PLAYER || kind == WORLD_RT_GLOW ? 0 :
+			kind == WORLD_RT_FIRST_PERSON || kind == WORLD_RT_PLAYER || kind == WORLD_RT_GLOW ||
+			kind == WORLD_RT_INACTIVE ? 0 :
 			world_rt_source_still(object);
 
 		world_rt.facts[index][0] = object == -1 ? 0xFFFFFFFFu : (unsigned int)object;
@@ -2690,9 +3433,11 @@ static int world_rt_definition_kept(long definition, short detail)
 static void world_rt_preload(void)
 {
 	struct world_rt_preload_count counted;
-	long *definitions = NULL, count, index, entries = 0, kept = 0, meshes = 0, triangles = 0, made = 0;
+	long *definitions = NULL, count, index, entries = 0, kept = 0, triangles = 0, made = 0, skipped = 0;
+	long new_materials = 0, new_textures = 0;
+	unsigned char *has_alpha = NULL;
 	short details[WORLD_RT_DETAILS], detail_count, detail;
-	const char *why = NULL;
+	int pass;
 	unsigned long long started = platform_shared_clock_microseconds();
 
 	world_rt.preloaded = 1;
@@ -2704,17 +3449,19 @@ static void world_rt_preload(void)
 	memset(&counted, 0, sizeof(counted));
 	count = world_rt_source_definitions(NULL, 0);
 	definitions = count > 0 ? malloc(sizeof(*definitions) * (size_t)count) : NULL;
+	has_alpha = count > 0 ? calloc((size_t)count, 1) : NULL;
 	counted.maps = malloc(sizeof(*counted.maps) * WORLD_RT_TEXTURES);
 	counted.images = malloc(sizeof(*counted.images) * WORLD_RT_TEXTURES);
 	counted.keys = malloc(sizeof(*counted.keys) * WORLD_RT_MATERIALS);
-	if (!definitions || !counted.maps || !counted.images || !counted.keys)
+	if (!definitions || !has_alpha || !counted.maps || !counted.images || !counted.keys)
 		goto done;
 	count = world_rt_source_definitions(definitions, count);
 	if (world_rt.definitions)
 		for (index = 0; index < WORLD_RT_DEFINITIONS; index++)
 			kept += world_rt.definitions[index].definition != -1;
-	/* (what they would take, counted from their meshes) */
-	for (index = 0; index < count && !why; index++)
+	/* (identify definitions with alpha-tested materials so they preload first
+	and never trigger mid-combat OMM builds) */
+	for (index = 0; index < count; index++)
 	{
 		float sphere[4];
 		int item;
@@ -2723,10 +3470,10 @@ static void world_rt_preload(void)
 		if (nodes <= 0)
 			continue;
 		detail_count = world_rt_source_details(definitions[index], details, WORLD_RT_DETAILS);
-		for (detail = 0; detail < detail_count && !why; detail++)
+		for (detail = 0; detail < detail_count && !has_alpha[index]; detail++)
 		{
 			struct world_rt_source_mesh mesh;
-			long expected;
+			long expected, m;
 
 			if (world_rt_definition_kept(definitions[index], details[detail]))
 				continue;
@@ -2734,69 +3481,643 @@ static void world_rt_preload(void)
 			expected = world_rt_source_model_mesh(definitions[index], details[detail], &mesh, NULL);
 			if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES)
 				continue;
-			if (!world_rt_source_mesh_make(&mesh) ||
-				world_rt_source_model_mesh(definitions[index], details[detail], &mesh, NULL) != expected)
-				why = "its meshes could not be read";
-			else if (!world_rt_preload_materials(&counted, &mesh))
-				why = "past the materials or textures the scene holds";
+			if (world_rt_source_mesh_make(&mesh) &&
+				world_rt_source_model_mesh(definitions[index], details[detail], &mesh, NULL) == expected)
+			{
+				for (m = 0; m < mesh.material_count; m++)
+				{
+					if (mesh.materials[m].alpha_map >= 0 &&
+						!(mesh.materials[m].flags & WORLD_RT_MATERIAL_TRANSPARENT))
+					{
+						has_alpha[index] = 1;
+						break;
+					}
+				}
+			}
 			world_rt_source_mesh_free(&mesh);
-			entries++;
-			/* (a mesh a node, and a node's additive parts' at most another) */
-			meshes += (long)nodes * 2;
-			triangles += expected;
 		}
 	}
-	if (!why && kept + entries >= WORLD_RT_DEFINITIONS)
-		why = "past the definitions' table";
-	if (!why && (long)world_rt.next_mesh + meshes > WORLD_RT_MESHES)
-		why = "past the scene's meshes";
-	if (!why && world_rt.material_count + counted.key_count > WORLD_RT_MATERIALS)
-		why = "past the scene's materials";
-	if (!why && (world_rt.slot_count > 0 ? world_rt.slot_count : 1) + counted.map_count + counted.image_count >
-		WORLD_RT_TEXTURES)
-		why = "past the scene's texture slots";
-	if (!why && world_rt.budgeted &&
-		world_rt.render_bytes + (unsigned long long)triangles * WORLD_RT_TRIANGLE_BYTES > world_rt.budget)
-		why = "past this GPU's budget";
-	if (why)
-	{
-		platform_log("world ao: the ray-traced scene's object types not made as the map loads (%ld definitions, %ld "
-			"details, %ld triangles, %ld materials and %ld textures new): %s; each made as drawn", count, entries,
-			triangles, counted.key_count, counted.map_count + counted.image_count, why);
-		goto done;
-	}
+	/* (best-effort per definition: preload alpha-tested definitions first
+	(pass 0), then the rest (pass 1), skipping only individual details that
+	would exceed the scene's headroom rather than aborting all preloading) */
 	world_rt.preloading = 1;
-	for (index = 0; index < count; index++)
+	for (pass = 0; pass < 2; pass++)
 	{
-		float sphere[4];
-		int item;
+		long tex_limit = pass == 0 ? WORLD_RT_TEXTURES - 32 : WORLD_RT_TEXTURES - 48;
 
-		if (world_rt_source_definition(definitions[index], sphere, &item) <= 0)
-			continue;
-		detail_count = world_rt_source_details(definitions[index], details, WORLD_RT_DETAILS);
-		for (detail = 0; detail < detail_count; detail++)
+		for (index = 0; index < count; index++)
 		{
-			if (world_rt_definition_kept(definitions[index], details[detail]))
+			float sphere[4];
+			int item;
+			short nodes;
+
+			if ((pass == 0) != (has_alpha[index] != 0))
 				continue;
-			if (world_rt_definition(definitions[index], details[detail]))
-				made++;
+			if (kept + 1 >= WORLD_RT_DEFINITIONS - 32 || (long)world_rt.next_mesh >= WORLD_RT_MESHES - 128)
+				break;
+			nodes = world_rt_source_definition(definitions[index], sphere, &item);
+			if (nodes <= 0)
+				continue;
+			detail_count = world_rt_source_details(definitions[index], details, WORLD_RT_DETAILS);
+			for (detail = 0; detail < detail_count; detail++)
+			{
+				struct world_rt_source_mesh mesh;
+				long expected, est_meshes, slots_now;
+				int fits;
+
+				if (world_rt_definition_kept(definitions[index], details[detail]))
+					continue;
+				memset(&mesh, 0, sizeof(mesh));
+				expected = world_rt_source_model_mesh(definitions[index], details[detail], &mesh, NULL);
+				if (expected <= 0 || expected > WORLD_RT_MESH_TRIANGLES)
+					continue;
+				entries++;
+				counted.key_count = 0;
+				counted.map_count = 0;
+				counted.image_count = 0;
+				fits = world_rt_source_mesh_make(&mesh) &&
+					world_rt_source_model_mesh(definitions[index], details[detail], &mesh, NULL) == expected &&
+					world_rt_preload_materials(&counted, &mesh);
+				est_meshes = fits ? (world_rt_blended(mesh.vertices, mesh.vertex_count) ?
+					(1 + (long)nodes) : ((long)nodes * 2)) : 0;
+				world_rt_source_mesh_free(&mesh);
+				slots_now = world_rt.slot_count > 0 ? world_rt.slot_count : 1;
+				if (!fits || kept + 1 >= WORLD_RT_DEFINITIONS - 32 ||
+					(long)world_rt.next_mesh + est_meshes > WORLD_RT_MESHES - 128 ||
+					world_rt.material_count + counted.key_count > WORLD_RT_MATERIALS - 128 ||
+					slots_now + counted.map_count + counted.image_count > tex_limit ||
+					(world_rt.budgeted &&
+						world_rt.render_bytes + (unsigned long long)expected * WORLD_RT_TRIANGLE_BYTES > world_rt.budget))
+				{
+					skipped++;
+					continue;
+				}
+				if (world_rt_definition(definitions[index], details[detail]))
+				{
+					made++;
+					kept++;
+					triangles += expected;
+					new_materials += counted.key_count;
+					new_textures += counted.map_count + counted.image_count;
+				}
+			}
 		}
 	}
-	platform_log("world ao: the ray-traced scene's object types made as the map loads: %ld definitions' details, %ld "
-		"of them with meshes as drawn (%ld triangles counted, %ld materials and %ld textures new), %.0f ms", made, entries,
-		triangles,
-		counted.key_count, counted.map_count + counted.image_count,
+	platform_log("world ao: the ray-traced scene's object types made as the map loads: %ld definitions' details made, "
+		"%ld skipped of %ld (%ld triangles, %ld materials and %ld textures new), %.0f ms", made, skipped, entries,
+		triangles, new_materials, new_textures,
 		(double)(platform_shared_clock_microseconds() - started) / 1000.0);
 done:
+	free(has_alpha);
 	free(definitions);
 	free(counted.maps);
 	free(counted.images);
 	free(counted.keys);
 }
 
+/* pre-upload every inactive campaign BSP's render mesh, panes and glows during
+initial map load (while world_rt.preloading == 1, right before
+world_rt_textures_frame() so all pre-uploaded BSPs' alpha cutout textures get
+slot->alpha = 1 and load synchronously before rt_settle()), giving 0 ms
+mid-level BSP transitions; guarded by HALO_RT_PRELOAD_BSPS (default 1, "0"
+disables) and safe headroom reserves so models and alpha slots are never
+starved */
+static void world_rt_preload_bsps(void)
+{
+#ifdef HARNESS_H
+	return;
+#else
+	char const *env = getenv("HALO_RT_PRELOAD_BSPS");
+	short bsp_count, b;
+	int uploaded = 0;
+	unsigned long total_triangles = 0;
+	unsigned long long started;
+
+	if (!world_rt.render_geometry)
+		return;
+	if (env && !strcmp(env, "0"))
+		return;
+	bsp_count = world_rt_source_bsp_count();
+	if (bsp_count > WORLD_RT_BSPS)
+		bsp_count = WORLD_RT_BSPS;
+	if (bsp_count <= 1)
+		return;
+	started = platform_shared_clock_microseconds();
+	world_rt.preloading = 1;
+	for (b = 0; b < bsp_count; b++)
+	{
+		struct world_rt_source_mesh glow_probe;
+		long slots_used = world_rt.slot_count > 0 ? world_rt.slot_count : 1;
+		short pane_count;
+		long glow_count;
+		int tris;
+
+		if (b == world_rt.bsp_index || world_rt.bsps[b].render != 0)
+			continue;
+		if (slots_used > WORLD_RT_TEXTURES - 64 || world_rt.material_count > WORLD_RT_MATERIALS - 256)
+			break;
+		pane_count = world_rt_source_pane_count(b);
+		if (pane_count < 0)
+			pane_count = 0;
+		if (pane_count > WORLD_RT_PANES)
+			pane_count = WORLD_RT_PANES;
+		memset(&glow_probe, 0, sizeof(glow_probe));
+		world_rt_source_structure_glows(b, &glow_probe);
+		glow_count = glow_probe.material_count > 0 ? glow_probe.material_count : 0;
+		if ((long)world_rt.next_mesh + 1 + (long)pane_count + glow_count > WORLD_RT_MESHES - 128)
+			continue;
+		tris = world_rt_structure_render_bsp(b, 0);
+		if (tris > 0)
+		{
+			uploaded++;
+			total_triangles += (unsigned long)tris;
+		}
+	}
+	if (uploaded > 0)
+	{
+		platform_log("world_rt: pre-uploaded %d inactive BSPs (%lu triangles) in %.1f ms",
+			uploaded, total_triangles,
+			(double)(platform_shared_clock_microseconds() - started) / 1000.0);
+	}
+#endif
+}
+
+#ifndef HARNESS_H
+static uint32_t world_rt_key_hash(uint64_t key)
+{
+	uint64_t m1 = ((uint64_t)0xff51afd7u << 32) | (uint64_t)0xed558ccdu;
+	uint64_t m2 = ((uint64_t)0xc4ceb9feu << 32) | (uint64_t)0x1a85ec53u;
+
+	key ^= key >> 33;
+	key *= m1;
+	key ^= key >> 33;
+	key *= m2;
+	key ^= key >> 33;
+	return (uint32_t)key;
+}
+#endif
+
+/* persistent stable-slot TLAS instance remapping: keeps static structure,
+pane, shard and structure-glow instances at 0..static_end-1 verbatim, maps
+each dynamic instance to its previous slot by deterministic 64-bit key, turns
+missing slots into zero-scale tombstones (WORLD_RT_INACTIVE with a permanent
+rigid BLAS), and assigns new instances into already-free tombstone slots.
+Compacts fresh every 24 frames, when static_end or the static prefix changes,
+when tomb_mesh changes, or when free tombstone slots are exhausted. Remaps and
+insertion-sorts world_rt.glows by ascending instance index. */
+static long world_rt_stable_remap(long raw_count, long static_end)
+{
+#ifdef HARNESS_H
+	(void)static_end;
+	return raw_count;
+#else
+	unsigned int tomb_mesh = (unsigned int)(world_rt.structure ? world_rt.structure : world_rt.box);
+	uint64_t *raw_keys, *ht_keys;
+	uint32_t *remap, *ht_slots, *unmatched;
+	unsigned char *slot_used;
+	struct world_ao_instance *out_inst;
+	long (*out_obj)[2];
+	unsigned char *out_glow;
+	long i, slot, pad, unmatched_count, u;
+	int compact;
+
+	if (!tomb_mesh || raw_count <= 0)
+	{
+		world_rt.stable_count = 0;
+		world_rt.stable_static_end = 0;
+		world_rt.stable_age = 0;
+		world_rt.stable_tomb_mesh = 0;
+		return raw_count;
+	}
+	if (static_end < 0)
+		static_end = 0;
+	if (static_end > raw_count)
+		static_end = raw_count;
+	if (!world_rt.stable_instances)
+		world_rt.stable_instances = malloc(sizeof(*world_rt.stable_instances) * WORLD_RT_INSTANCES);
+	if (!world_rt.stable_objects)
+		world_rt.stable_objects = malloc(sizeof(*world_rt.stable_objects) * WORLD_RT_INSTANCES);
+	if (!world_rt.stable_glows)
+		world_rt.stable_glows = malloc(WORLD_RT_INSTANCES);
+	if (!world_rt.stable_keys)
+		world_rt.stable_keys = malloc(sizeof(*world_rt.stable_keys) * WORLD_RT_INSTANCES);
+	if (!world_rt.stable_pos)
+		world_rt.stable_pos = malloc(sizeof(*world_rt.stable_pos) * WORLD_RT_INSTANCES);
+	if (!world_rt.stable_raw_keys)
+		world_rt.stable_raw_keys = malloc(sizeof(*world_rt.stable_raw_keys) * WORLD_RT_INSTANCES);
+	if (!world_rt.stable_remap)
+		world_rt.stable_remap = malloc(sizeof(*world_rt.stable_remap) * WORLD_RT_INSTANCES);
+	if (!world_rt.stable_ht_keys)
+		world_rt.stable_ht_keys = malloc(sizeof(*world_rt.stable_ht_keys) * WORLD_RT_STABLE_HT);
+	if (!world_rt.stable_ht_slots)
+		world_rt.stable_ht_slots = malloc(sizeof(*world_rt.stable_ht_slots) * WORLD_RT_STABLE_HT);
+	if (!world_rt.stable_slot_used)
+		world_rt.stable_slot_used = malloc(WORLD_RT_INSTANCES);
+	if (!world_rt.stable_unmatched)
+		world_rt.stable_unmatched = malloc(sizeof(*world_rt.stable_unmatched) * WORLD_RT_INSTANCES);
+	if (!world_rt.stable_instances || !world_rt.stable_objects || !world_rt.stable_glows ||
+		!world_rt.stable_keys || !world_rt.stable_pos || !world_rt.stable_raw_keys ||
+		!world_rt.stable_remap || !world_rt.stable_ht_keys || !world_rt.stable_ht_slots ||
+		!world_rt.stable_slot_used || !world_rt.stable_unmatched)
+	{
+		world_rt.stable_count = 0;
+		world_rt.stable_static_end = 0;
+		world_rt.stable_age = 0;
+		world_rt.stable_tomb_mesh = 0;
+		return raw_count;
+	}
+	raw_keys = world_rt.stable_raw_keys;
+	remap = world_rt.stable_remap;
+	ht_keys = world_rt.stable_ht_keys;
+	ht_slots = world_rt.stable_ht_slots;
+	slot_used = world_rt.stable_slot_used;
+	unmatched = world_rt.stable_unmatched;
+	out_inst = world_rt.stable_instances;
+	out_obj = world_rt.stable_objects;
+	out_glow = world_rt.stable_glows;
+	/* encode static prefix keys so any static structure/pane/shard/glow change forces compaction */
+	for (i = 0; i < static_end; i++)
+	{
+		struct world_ao_instance const *inst = &world_rt.instances[i];
+		uint64_t pad_hi = (uint64_t)((inst->pad >> 24) & 0xFFu);
+
+		raw_keys[i] = ((uint64_t)1u << 62) |
+			((uint64_t)(inst->mesh & 0xFFFFu) << 32) |
+			((uint64_t)(inst->kind & 0xFFu) << 24) |
+			(pad_hi << 16) |
+			(uint64_t)(inst->owner & 0xFFFFu);
+	}
+	/* build unique non-zero 64-bit keys for every active dynamic instance */
+	memset(ht_keys, 0, sizeof(*ht_keys) * WORLD_RT_STABLE_HT);
+	for (i = static_end; i < raw_count; i++)
+	{
+		struct world_ao_instance const *inst = &world_rt.instances[i];
+		long obj = world_rt.instance_objects ? world_rt.instance_objects[i][0] : -1;
+		uint32_t ns, id_lo, dup = 0;
+		uint64_t key;
+
+		if (inst->kind == WORLD_RT_FIRST_PERSON)
+		{
+			ns = 1u;
+			id_lo = inst->owner;
+		}
+		else if (obj != -1)
+		{
+			ns = 2u;
+			id_lo = (uint32_t)obj;
+		}
+		else
+		{
+			ns = 3u;
+			id_lo = inst->owner;
+		}
+		for (;;)
+		{
+			uint32_t h;
+
+			key = ((uint64_t)ns << 62) |
+				((uint64_t)(dup & 0xFFFu) << 50) |
+				((uint64_t)(inst->kind & 0x3Fu) << 44) |
+				((uint64_t)(inst->mesh & 0xFFFu) << 32) |
+				(uint64_t)id_lo;
+			h = world_rt_key_hash(key) & (WORLD_RT_STABLE_HT - 1u);
+			while (ht_keys[h] != 0 && ht_keys[h] != key)
+				h = (h + 1u) & (WORLD_RT_STABLE_HT - 1u);
+			if (ht_keys[h] == 0)
+			{
+				ht_keys[h] = key;
+				break;
+			}
+			dup++;
+		}
+		raw_keys[i] = key;
+	}
+	compact = !world_rt.stable_count ||
+		static_end != world_rt.stable_static_end ||
+		world_rt.stable_age >= 24 ||
+		raw_count > world_rt.stable_count ||
+		tomb_mesh != world_rt.stable_tomb_mesh;
+	if (!compact)
+	{
+		for (i = 0; i < static_end; i++)
+		{
+			if (raw_keys[i] != world_rt.stable_keys[i])
+			{
+				compact = 1;
+				break;
+			}
+		}
+	}
+	if (!compact)
+	{
+		memset(ht_keys, 0, sizeof(*ht_keys) * WORLD_RT_STABLE_HT);
+		for (slot = static_end; slot < world_rt.stable_count; slot++)
+		{
+			uint64_t k = world_rt.stable_keys[slot];
+			uint32_t h;
+
+			if (!k)
+				continue;
+			h = world_rt_key_hash(k) & (WORLD_RT_STABLE_HT - 1u);
+			while (ht_keys[h] != 0)
+				h = (h + 1u) & (WORLD_RT_STABLE_HT - 1u);
+			ht_keys[h] = k;
+			ht_slots[h] = (uint32_t)slot;
+		}
+		memset(slot_used, 0, (size_t)world_rt.stable_count);
+		if (static_end > 0)
+		{
+			memcpy(out_inst, world_rt.instances, sizeof(*out_inst) * (size_t)static_end);
+			if (world_rt.instance_objects)
+				memcpy(out_obj, world_rt.instance_objects, sizeof(*out_obj) * (size_t)static_end);
+			if (world_rt.instance_glows)
+				memcpy(out_glow, world_rt.instance_glows, (size_t)static_end);
+			for (i = 0; i < static_end; i++)
+			{
+				remap[i] = (uint32_t)i;
+				slot_used[i] = 1;
+			}
+		}
+		unmatched_count = 0;
+		for (i = static_end; i < raw_count; i++)
+		{
+			uint64_t k = raw_keys[i];
+			uint32_t h = world_rt_key_hash(k) & (WORLD_RT_STABLE_HT - 1u);
+			long found = -1;
+
+			while (ht_keys[h] != 0)
+			{
+				if (ht_keys[h] == k)
+				{
+					found = (long)ht_slots[h];
+					break;
+				}
+				h = (h + 1u) & (WORLD_RT_STABLE_HT - 1u);
+			}
+			if (found >= static_end && found < world_rt.stable_count && !slot_used[found])
+			{
+				slot_used[found] = 1;
+				remap[i] = (uint32_t)found;
+				out_inst[found] = world_rt.instances[i];
+				if (world_rt.instance_objects)
+				{
+					out_obj[found][0] = world_rt.instance_objects[i][0];
+					out_obj[found][1] = world_rt.instance_objects[i][1];
+				}
+				if (world_rt.instance_glows)
+					out_glow[found] = world_rt.instance_glows[i];
+			}
+			else
+			{
+				unmatched[unmatched_count++] = (uint32_t)i;
+			}
+		}
+		/* place new instances only into already-free tombstone slots (stable_keys == 0)
+		so Vulkan sees clean 0 -> active transitions rather than active -> different-active */
+		u = 0;
+		for (slot = static_end; slot < world_rt.stable_count && u < unmatched_count; slot++)
+		{
+			uint32_t raw_i;
+
+			if (slot_used[slot] || world_rt.stable_keys[slot] != 0)
+				continue;
+			raw_i = unmatched[u++];
+			slot_used[slot] = 1;
+			remap[raw_i] = (uint32_t)slot;
+			out_inst[slot] = world_rt.instances[raw_i];
+			if (world_rt.instance_objects)
+			{
+				out_obj[slot][0] = world_rt.instance_objects[raw_i][0];
+				out_obj[slot][1] = world_rt.instance_objects[raw_i][1];
+			}
+			if (world_rt.instance_glows)
+				out_glow[slot] = world_rt.instance_glows[raw_i];
+		}
+		if (u < unmatched_count)
+			goto compact;
+		/* fill every unmatched slot as a zero-scale rigid tombstone at its last translation */
+		for (slot = static_end; slot < world_rt.stable_count; slot++)
+		{
+			if (slot_used[slot])
+				continue;
+			memset(&out_inst[slot], 0, sizeof(out_inst[slot]));
+			out_inst[slot].transform[0][3] = world_rt.stable_pos[slot][0];
+			out_inst[slot].transform[1][3] = world_rt.stable_pos[slot][1];
+			out_inst[slot].transform[2][3] = world_rt.stable_pos[slot][2];
+			out_inst[slot].mesh = tomb_mesh;
+			out_inst[slot].owner = 0u;
+			out_inst[slot].kind = WORLD_RT_INACTIVE;
+			out_inst[slot].pad = 0u;
+			if (world_rt.instance_objects)
+			{
+				out_obj[slot][0] = -1;
+				out_obj[slot][1] = -1;
+			}
+			if (world_rt.instance_glows)
+				out_glow[slot] = 0;
+			world_rt.stable_keys[slot] = 0;
+		}
+		/* commit keys and last positions for all active slots */
+		for (i = 0; i < raw_count; i++)
+		{
+			slot = (long)remap[i];
+			world_rt.stable_keys[slot] = raw_keys[i];
+			world_rt.stable_pos[slot][0] = isfinite(out_inst[slot].transform[0][3]) ? out_inst[slot].transform[0][3] : 0.0f;
+			world_rt.stable_pos[slot][1] = isfinite(out_inst[slot].transform[1][3]) ? out_inst[slot].transform[1][3] : 0.0f;
+			world_rt.stable_pos[slot][2] = isfinite(out_inst[slot].transform[2][3]) ? out_inst[slot].transform[2][3] : 0.0f;
+		}
+		/* swap remapped arrays into world_rt */
+		world_rt.stable_instances = world_rt.instances;
+		world_rt.instances = out_inst;
+		if (world_rt.instance_objects)
+		{
+			world_rt.stable_objects = world_rt.instance_objects;
+			world_rt.instance_objects = out_obj;
+		}
+		if (world_rt.instance_glows)
+		{
+			world_rt.stable_glows = world_rt.instance_glows;
+			world_rt.instance_glows = out_glow;
+		}
+		world_rt.stable_age++;
+		/* remap glows and insertion-sort by instance ascending (required by
+		xgpu_vulkan_rt_glows and lt2_pt_wf_trace.comp binary search) */
+		if (world_rt.glows && world_rt.glow_count > 0)
+		{
+			long g;
+
+			for (g = 0; g < world_rt.glow_count; g++)
+			{
+				if ((long)world_rt.glows[g].instance < raw_count)
+					world_rt.glows[g].instance = remap[world_rt.glows[g].instance];
+			}
+			for (g = 1; g < world_rt.glow_count; g++)
+			{
+				struct world_rt_glow key_glow = world_rt.glows[g];
+				long j = g - 1;
+
+				while (j >= 0 && world_rt.glows[j].instance > key_glow.instance)
+				{
+					world_rt.glows[j + 1] = world_rt.glows[j];
+					j--;
+				}
+				world_rt.glows[j + 1] = key_glow;
+			}
+		}
+		return world_rt.stable_count;
+	}
+compact:
+	{
+		long target = ((raw_count + 64 + 63) / 64) * 64;
+
+		if (target > WORLD_RT_INSTANCES)
+			target = WORLD_RT_INSTANCES;
+		pad = target - raw_count;
+		if (pad < 0)
+			pad = 0;
+	}
+	for (i = 0; i < raw_count; i++)
+	{
+		world_rt.stable_keys[i] = raw_keys[i];
+		world_rt.stable_pos[i][0] = isfinite(world_rt.instances[i].transform[0][3]) ? world_rt.instances[i].transform[0][3] : 0.0f;
+		world_rt.stable_pos[i][1] = isfinite(world_rt.instances[i].transform[1][3]) ? world_rt.instances[i].transform[1][3] : 0.0f;
+		world_rt.stable_pos[i][2] = isfinite(world_rt.instances[i].transform[2][3]) ? world_rt.instances[i].transform[2][3] : 0.0f;
+	}
+	for (i = raw_count; i < raw_count + pad; i++)
+	{
+		memset(&world_rt.instances[i], 0, sizeof(world_rt.instances[i]));
+		world_rt.instances[i].mesh = tomb_mesh;
+		world_rt.instances[i].owner = 0u;
+		world_rt.instances[i].kind = WORLD_RT_INACTIVE;
+		world_rt.instances[i].pad = 0u;
+		if (world_rt.instance_objects)
+		{
+			world_rt.instance_objects[i][0] = -1;
+			world_rt.instance_objects[i][1] = -1;
+		}
+		if (world_rt.instance_glows)
+			world_rt.instance_glows[i] = 0;
+		world_rt.stable_keys[i] = 0;
+		world_rt.stable_pos[i][0] = 0.0f;
+		world_rt.stable_pos[i][1] = 0.0f;
+		world_rt.stable_pos[i][2] = 0.0f;
+	}
+	world_rt.stable_count = raw_count + pad;
+	world_rt.stable_static_end = static_end;
+	world_rt.stable_age = 0;
+	world_rt.stable_tomb_mesh = tomb_mesh;
+	return world_rt.stable_count;
+#endif
+}
+
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+static void world_rt_box_transform_from_mat(float const mat[3][4], float const sphere[4], float transform[3][4])
+{
+	float half = sphere[3] * WORLD_RT_BOX_SHARE;
+	int row, column;
+
+	for (row = 0; row < 3; row++)
+	{
+		float position = mat[row][3];
+
+		for (column = 0; column < 3; column++)
+		{
+			transform[row][column] = mat[row][column] * half;
+			position += mat[row][column] * sphere[column];
+		}
+		transform[row][3] = position;
+	}
+}
+
+static void world_rt_node_jobs_worker(void *context, long begin, long end, int worker_index)
+{
+	long j;
+
+	(void)context;
+	(void)worker_index;
+	for (j = begin; j < end; j++)
+	{
+		struct world_rt_node_job *job = &world_rt.node_jobs[j];
+		float transforms[WORLD_RT_NODES][3][4];
+		short got = world_proxies_source_node_transforms_ro(job->object_id, transforms, job->node_count);
+
+		if (got < job->node_count)
+		{
+			job->fallback = 1;
+			continue;
+		}
+		if (job->kind == WORLD_RT_JOB_BOX)
+		{
+			world_rt_box_transform_from_mat(transforms[0], job->definition->sphere,
+				world_rt.instances[job->first_inst].transform);
+		}
+		else if (job->kind == WORLD_RT_JOB_SKINNED && job->pose_idx >= 0)
+		{
+			long pose_idx = job->pose_idx;
+			struct world_rt_pose *pose = &world_rt.poses[pose_idx];
+			long k, last = -1;
+
+			memcpy(world_rt.instances[job->first_inst].transform, transforms[0], sizeof(transforms[0]));
+			memcpy(pose->transforms, transforms, (size_t)pose->node_count * sizeof(transforms[0]));
+			for (k = 1; k < job->inst_count; k++)
+			{
+				unsigned char node = world_rt.inst_node[job->first_inst + k];
+
+				memcpy(world_rt.instances[job->first_inst + k].transform, transforms[node],
+					sizeof(transforms[0]));
+			}
+			if (world_rt.sent_poses && world_rt.sent_pose_count > 0)
+			{
+				long other;
+
+				if (pose_idx < world_rt.sent_pose_count && world_rt.sent_poses[pose_idx].key == pose->key)
+					last = pose_idx;
+				for (other = 0; last < 0 && other < world_rt.sent_pose_count; other++)
+				{
+					if (world_rt.sent_poses[other].key == pose->key)
+						last = other;
+				}
+			}
+			if (last >= 0 && world_rt.sent_poses[last].mesh == pose->mesh &&
+				world_rt.sent_poses[last].owner == pose->owner &&
+				world_rt.sent_poses[last].node_count == pose->node_count &&
+				world_rt_pose_same(world_rt.sent_poses[last].transforms, pose->transforms, pose->node_count))
+			{
+				world_rt.pose_diff_state[pose_idx] = 1;
+			}
+			else
+			{
+				world_rt.pose_diff_state[pose_idx] = 2;
+			}
+		}
+		else
+		{
+			long k;
+
+			for (k = 0; k < job->inst_count; k++)
+			{
+				unsigned char node = world_rt.inst_node[job->first_inst + k];
+
+				memcpy(world_rt.instances[job->first_inst + k].transform, transforms[node],
+					sizeof(transforms[0]));
+			}
+		}
+	}
+}
+#endif
+
 void world_rt_frame(unsigned long frame)
 {
-	long object_count, object_index, count = 0, pose_count = 0;
+	long object_count, object_index, count = 0, static_end = 0, pose_count = 0;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	int use_parallel = 0;
+	long job_count = 0;
+	long player_pose_idx = -1;
+#endif
+#ifndef HARNESS_H
+	int gpu_interp_on = 0;
+	long kf_count = 0, kf_trs_count = 0, kf_next_count = 0;
+#endif
 
 	if (world_rt.framed && world_rt.frame == frame)
 		return;
@@ -2804,6 +4125,30 @@ void world_rt_frame(unsigned long frame)
 	world_rt.frame = frame;
 	if (!world_rt.counts_wanted)
 		world_rt.counts_wanted = getenv("HALO_WORLD_AO_COUNTS") ? 1 : -1;
+#ifndef HARNESS_H
+	if (!world_rt.gpu_bone_interp)
+	{
+		char const *env = getenv("HALO_GPU_BONE_INTERP");
+
+		world_rt.gpu_bone_interp = (env && *env && atoi(env) == 0) ? -1 : 1;
+	}
+	if (world_rt.gpu_bone_interp > 0)
+	{
+		if (!world_rt.kf_headers)
+			world_rt.kf_headers = malloc(sizeof(*world_rt.kf_headers) * WORLD_RT_POSES);
+		if (!world_rt.kf_trs)
+			world_rt.kf_trs = malloc(sizeof(*world_rt.kf_trs) * WORLD_RT_POSES * WORLD_RT_NODES * 2);
+		if (!world_rt.kf_sent)
+			world_rt.kf_sent = malloc(sizeof(*world_rt.kf_sent) * WORLD_RT_POSES);
+		if (!world_rt.kf_next)
+			world_rt.kf_next = malloc(sizeof(*world_rt.kf_next) * WORLD_RT_POSES);
+		if (!world_rt.kf_inst_node)
+			world_rt.kf_inst_node = malloc(WORLD_RT_INSTANCES);
+		if (world_rt.kf_headers && world_rt.kf_trs && world_rt.kf_sent &&
+			world_rt.kf_next && world_rt.kf_inst_node)
+			gpu_interp_on = 1;
+	}
+#endif
 	world_rt_render_mode();
 	world_rt.skinned_bytes = 0;
 	if (!world_rt.instances)
@@ -2818,14 +4163,31 @@ void world_rt_frame(unsigned long frame)
 		world_rt.instance_glows = malloc(WORLD_RT_INSTANCES);
 	if (!world_rt.instances || !world_rt.objects || !world_rt.poses)
 		return;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	world_rt.pose_diff_ready = 0;
+	if (render_workers_count() > 1)
+	{
+		if (!world_rt.node_jobs)
+			world_rt.node_jobs = malloc(sizeof(*world_rt.node_jobs) * WORLD_RT_OBJECTS);
+		if (!world_rt.inst_node)
+			world_rt.inst_node = malloc(WORLD_RT_INSTANCES);
+		if (!world_rt.pose_diff_state)
+			world_rt.pose_diff_state = malloc(WORLD_RT_POSES);
+		if (world_rt.node_jobs && world_rt.inst_node && world_rt.pose_diff_state)
+			use_parallel = 1;
+	}
+#endif
 	world_rt.adding_object = world_rt.adding_definition = -1;
 	world_rt.glow_count = 0;
 	world_rt_source_still_check();
 	world_rt_structure();
-	/* (the map's object types', once, as it loads; their alpha maps read
-	with this frame's textures) */
+	/* (the map's inactive campaign BSPs and object types', once, as it loads;
+	their alpha maps read with this frame's textures before rt_settle()) */
 	if (!world_rt.preloaded)
+	{
+		world_rt_preload_bsps();
 		world_rt_preload();
+	}
 	world_rt_textures_frame();
 	world_rt.preloading = 0;
 	if (world_rt.structure)
@@ -2841,6 +4203,7 @@ void world_rt_frame(unsigned long frame)
 	world_rt_shards_add(&count);
 	/* (its glows, the structure's additive surfaces: lt2's bake's) */
 	world_rt_structure_glows_add(&count);
+	static_end = count;
 	/* (the objects; the static scenery the field and its pages hold, a
 	tree or a rock, as the structure is: owner 0, so it stops a ray and
 	occludes nothing, its occlusion the field's, not counted twice, yet a
@@ -2869,6 +4232,10 @@ void world_rt_frame(unsigned long frame)
 
 		short node_count, node_index, permutation_count;
 		int fixture_lit, sky;
+		int deferred_nodes = 0;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		long first_inst;
+#endif
 
 		/* (as drawn: at the detail it is drawn at, render_model's; but with
 		the ray-traced lighting an object of its still world (one the
@@ -2913,7 +4280,26 @@ void world_rt_frame(unsigned long frame)
 		sky = object->shadowless && definition->sphere[3] > WORLD_RT_SKY_RADIUS;
 		world_rt.adding_object = object->id;
 		world_rt.adding_definition = definition->drawn ? object->definition : -1;
-		node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		if (use_parallel)
+		{
+			node_count = world_proxies_source_node_count(object->id);
+			if (node_count > WORLD_RT_NODES)
+				node_count = WORLD_RT_NODES;
+		}
+		else
+#endif
+#ifndef HARNESS_H
+		if (gpu_interp_on && definition->skinned)
+		{
+			node_count = world_proxies_source_node_count(object->id);
+			if (node_count > WORLD_RT_NODES)
+				node_count = WORLD_RT_NODES;
+			deferred_nodes = 1;
+		}
+		else
+#endif
+			node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
 		if (node_count <= 0)
 			continue;
 		/* (its sun shadow the light-transport pass's: lt_lights.c's
@@ -2936,7 +4322,25 @@ void world_rt_frame(unsigned long frame)
 			struct world_ao_instance *instance = world_rt_instance_add(&count, world_rt.box, owner, kind);
 
 			if (instance)
-				world_rt_box_transform(&world_rt.frames[0], definition->sphere, instance->transform);
+			{
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+				if (use_parallel)
+				{
+					struct world_rt_node_job *job = &world_rt.node_jobs[job_count++];
+
+					job->object_id = object->id;
+					job->definition = definition;
+					job->first_inst = count - 1;
+					job->inst_count = 1;
+					job->pose_idx = -1;
+					job->node_count = 1;
+					job->kind = WORLD_RT_JOB_BOX;
+					job->fallback = 0;
+				}
+				else
+#endif
+					world_rt_box_transform(&world_rt.frames[0], definition->sphere, instance->transform);
+			}
 			continue;
 		}
 		/* (skinned: one instance on its first node, posed; past the budget,
@@ -2945,6 +4349,16 @@ void world_rt_frame(unsigned long frame)
 		{
 			struct world_rt_definition *fallback = (struct world_rt_definition *)definition;
 
+			if (deferred_nodes)
+			{
+				node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
+				deferred_nodes = 0;
+				if (node_count <= 0)
+					continue;
+			}
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			first_inst = count;
+#endif
 			if (!fallback->collision_made)
 				world_rt_collision_meshes(fallback->definition, fallback->node_count, fallback->collision, NULL, NULL);
 			fallback->collision_made = 1;
@@ -2956,22 +4370,178 @@ void world_rt_frame(unsigned long frame)
 					continue;
 				instance = world_rt_instance_add(&count, definition->collision[node_index], owner, kind);
 				if (instance)
-					world_rt_transform(&world_rt.frames[node_index], instance->transform);
+				{
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+					if (use_parallel)
+						world_rt.inst_node[count - 1] = (unsigned char)node_index;
+					else
+#endif
+						world_rt_transform(&world_rt.frames[node_index], instance->transform);
+				}
 			}
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			if (use_parallel && count > first_inst)
+			{
+				struct world_rt_node_job *job = &world_rt.node_jobs[job_count++];
+
+				job->object_id = object->id;
+				job->definition = definition;
+				job->first_inst = first_inst;
+				job->inst_count = count - first_inst;
+				job->pose_idx = -1;
+				job->node_count = node_count < definition->node_count ? node_count : definition->node_count;
+				job->kind = WORLD_RT_JOB_RIGID;
+				job->fallback = 0;
+			}
+#endif
 			continue;
 		}
 		if (definition->skinned)
 		{
 			struct world_ao_instance *instance;
+			long skinned_first_inst = count;
 
-			if (pose_count >= WORLD_RT_POSES || node_count < definition->node_count)
+			if (node_count < definition->node_count)
+				continue;
+#ifndef HARNESS_H
+			if (gpu_interp_on && kf_next_count < WORLD_RT_POSES && definition->node_count <= WORLD_RT_NODES)
+			{
+				unsigned int obj_key = (unsigned int)object->id;
+				struct world_rt_kf_sent const *prev_kf = NULL;
+				unsigned long tick = 0, last_tick = 0;
+				float t_frac = 1.0f;
+				unsigned int kf_flags = 0;
+				float pos_offset[3];
+				int uploaded = 0, force_upload = 1, extra_count = 0, k;
+				unsigned char extra_nodes[64];
+				float extra_out[64][3][4];
+				long search;
+
+				instance = world_rt_instance_add(&count, definition->meshes[0], owner, kind);
+				if (instance)
+				{
+					long glow_save = world_rt.glow_count;
+
+					if (definition->glow_count > 0 && !sky &&
+						!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
+						world_rt_glows_add(definition, object->id, owner, node_count, &count,
+							world_rt.kf_inst_node);
+					extra_count = (int)(count - (skinned_first_inst + 1));
+					if (extra_count > 64)
+						extra_count = 64;
+					for (k = 0; k < extra_count; k++)
+						extra_nodes[k] = world_rt.kf_inst_node[skinned_first_inst + 1 + k];
+					if (kf_next_count < world_rt.kf_sent_count &&
+						world_rt.kf_sent[kf_next_count].key == obj_key)
+						prev_kf = &world_rt.kf_sent[kf_next_count];
+					for (search = 0; !prev_kf && search < world_rt.kf_sent_count; search++)
+					{
+						if (world_rt.kf_sent[search].key == obj_key)
+							prev_kf = &world_rt.kf_sent[search];
+					}
+					if (prev_kf && prev_kf->mesh == definition->meshes[0] &&
+						prev_kf->node_count == (unsigned int)definition->node_count)
+					{
+						force_upload = 0;
+						last_tick = prev_kf->tick;
+					}
+					if ((count - (skinned_first_inst + 1)) <= 64 &&
+						kf_trs_count + 2 * definition->node_count <= WORLD_RT_POSES * WORLD_RT_NODES * 2 &&
+						render_interpolation_object_rt_keyframes(
+							object->id, definition->node_count, last_tick, force_upload,
+							&tick, &t_frac, &kf_flags, pos_offset, instance->transform,
+							&uploaded,
+							(float (*)[8])&world_rt.kf_trs[kf_trs_count],
+							(float (*)[8])&world_rt.kf_trs[kf_trs_count + definition->node_count],
+							extra_nodes, extra_count, extra_out))
+					{
+						int changed;
+						struct world_rt_kf_sent *next_entry = &world_rt.kf_next[kf_next_count++];
+
+						world_rt.skinned_bytes += (unsigned long long)definition->triangles * WORLD_RT_TRIANGLE_BYTES;
+						instance->pad = obj_key;
+						if (world_rt.instance_glows && kind == WORLD_RT_OBJECT && !sky && definition->drawn)
+							world_rt.instance_glows[skinned_first_inst] = 1;
+						for (k = 0; k < extra_count; k++)
+							memcpy(world_rt.instances[skinned_first_inst + 1 + k].transform,
+								extra_out[k], sizeof(extra_out[k]));
+						changed = uploaded || force_upload || !prev_kf ||
+							fabsf(t_frac - prev_kf->last_t_frac) > 1e-6f ||
+							kf_flags != prev_kf->last_flags ||
+							fabsf(pos_offset[0] - prev_kf->last_pos_offset[0]) > 1e-6f ||
+							fabsf(pos_offset[1] - prev_kf->last_pos_offset[1]) > 1e-6f ||
+							fabsf(pos_offset[2] - prev_kf->last_pos_offset[2]) > 1e-6f;
+						if (changed && kf_count < WORLD_RT_POSES)
+						{
+							struct xgpu_world_rt_keyframe_header *hdr = &world_rt.kf_headers[kf_count++];
+
+							hdr->key = obj_key;
+							hdr->mesh = definition->meshes[0];
+							hdr->owner = (unsigned int)owner;
+							hdr->node_count = (unsigned int)definition->node_count;
+							hdr->t_frac = t_frac;
+							hdr->flags = kf_flags | (uploaded ? XGPU_WORLD_RT_KEYFRAME_UPLOAD : 0u);
+							hdr->pos_offset[0] = pos_offset[0];
+							hdr->pos_offset[1] = pos_offset[1];
+							hdr->pos_offset[2] = pos_offset[2];
+							hdr->trs_offset = uploaded ? (unsigned int)kf_trs_count : 0u;
+							if (uploaded)
+								kf_trs_count += 2 * definition->node_count;
+						}
+						next_entry->key = obj_key;
+						next_entry->mesh = definition->meshes[0];
+						next_entry->node_count = (unsigned int)definition->node_count;
+						next_entry->tick = tick;
+						next_entry->last_t_frac = t_frac;
+						next_entry->last_flags = kf_flags;
+						next_entry->last_pos_offset[0] = pos_offset[0];
+						next_entry->last_pos_offset[1] = pos_offset[1];
+						next_entry->last_pos_offset[2] = pos_offset[2];
+						continue;
+					}
+					/* GPU bone interpolation declined (ragdoll / framed substep / non-rotation / inactive):
+					roll back tentative instance & glows and fall through to CPU XGPU_STREAM_WORLD_RT_POSES. */
+					count = skinned_first_inst;
+					world_rt.glow_count = glow_save;
+				}
+			}
+#endif
+			if (deferred_nodes)
+			{
+				node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
+				deferred_nodes = 0;
+				if (node_count < definition->node_count)
+					continue;
+			}
+			if (pose_count >= WORLD_RT_POSES)
 				continue;
 			world_rt.skinned_bytes += (unsigned long long)definition->triangles * WORLD_RT_TRIANGLE_BYTES;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			first_inst = count;
+#endif
 			instance = world_rt_instance_add(&count, definition->meshes[0], owner, kind);
 			if (!instance)
 				continue;
-			world_rt_transform(&world_rt.frames[0], instance->transform);
-			world_rt_pose(definition, owner, (unsigned long)object->id, &world_rt.poses[pose_count++]);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			if (use_parallel)
+			{
+				struct world_rt_pose *pose = &world_rt.poses[pose_count];
+
+				memset(pose, 0, 16);
+				pose->mesh = definition->meshes[0];
+				pose->owner = (unsigned int)owner;
+				pose->node_count = (unsigned int)definition->node_count;
+				pose->key = (unsigned int)object->id;
+				world_rt.inst_node[first_inst] = 0;
+				world_rt.pose_diff_state[pose_count] = 0;
+				pose_count++;
+			}
+			else
+#endif
+			{
+				world_rt_transform(&world_rt.frames[0], instance->transform);
+				world_rt_pose(definition, owner, (unsigned long)object->id, &world_rt.poses[pose_count++]);
+			}
 			instance->pad = (unsigned int)object->id;
 			/* (its glowing parts the light tree's emitters, read from its
 			skinning: xgpu_vulkan_rt.c's rt_emitters_mesh) */
@@ -2982,16 +4552,43 @@ void world_rt_frame(unsigned long frame)
 			light fixture lit live: its light is its spot, its lens's glow that
 			light seen. port: a held weapon's too, lt2's light of its own,
 			xgpu_vulkan_rt_glowing) */
-			if (definition->glow_count > 0 && kind == WORLD_RT_OBJECT && !sky &&
+			if (definition->glow_count > 0 && !sky &&
 				!dynamic_lights_fixture_lit(object->id) && lt_lights_pass_on())
-				world_rt_glows_add(definition, object->id, owner, node_count, &count);
+				world_rt_glows_add(definition, object->id, owner, node_count, &count,
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+					use_parallel ? world_rt.inst_node : NULL
+#else
+					NULL
+#endif
+					);
 			/* (measuring: whether the first-person body's nodes move) */
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			if (use_parallel)
+			{
+				struct world_rt_node_job *job = &world_rt.node_jobs[job_count++];
+
+				job->object_id = object->id;
+				job->definition = definition;
+				job->first_inst = first_inst;
+				job->inst_count = count - first_inst;
+				job->pose_idx = pose_count - 1;
+				job->node_count = node_count;
+				job->kind = WORLD_RT_JOB_SKINNED;
+				job->fallback = 0;
+				if (kind == WORLD_RT_PLAYER)
+					player_pose_idx = pose_count - 1;
+			}
+			else
+#endif
 			if (kind == WORLD_RT_PLAYER)
 				world_rt_player_posed(&world_rt.poses[pose_count - 1]);
 			continue;
 		}
 		/* (each node's collision mesh of the permutation the object has now:
 		a dead Jackal's shield is off, its frame alone left, #1311) */
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		first_inst = count;
+#endif
 		fixture_lit = dynamic_lights_fixture_lit(object->id);
 		permutation_count = definition->any_permuted ?
 			world_proxies_source_permutations(object->id, world_rt.permutations, WORLD_RT_NODES) : 0;
@@ -3008,7 +4605,12 @@ void world_rt_frame(unsigned long frame)
 			instance = world_rt_instance_add(&count, mesh, owner, kind);
 			if (instance)
 			{
-				world_rt_transform(&world_rt.frames[node_index], instance->transform);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+				if (use_parallel)
+					world_rt.inst_node[count - 1] = (unsigned char)node_index;
+				else
+#endif
+					world_rt_transform(&world_rt.frames[node_index], instance->transform);
 				/* (a light fixture lit live: its glow's light is its spot,
 				not the light tree's) */
 				if (fixture_lit)
@@ -3027,9 +4629,90 @@ void world_rt_frame(unsigned long frame)
 		xgpu_vulkan_rt_glowing), its holder left unlit by it (its owner) */
 		if (definition->glow_count > 0 && !sky && !fixture_lit &&
 			lt_lights_pass_on())
-			world_rt_glows_add(definition, object->id, owner, node_count, &count);
+			world_rt_glows_add(definition, object->id, owner, node_count, &count,
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+				use_parallel ? world_rt.inst_node : NULL
+#else
+				NULL
+#endif
+				);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		if (use_parallel && count > first_inst)
+		{
+			struct world_rt_node_job *job = &world_rt.node_jobs[job_count++];
+
+			job->object_id = object->id;
+			job->definition = definition;
+			job->first_inst = first_inst;
+			job->inst_count = count - first_inst;
+			job->pose_idx = -1;
+			job->node_count = node_count;
+			job->kind = WORLD_RT_JOB_RIGID;
+			job->fallback = 0;
+		}
+#endif
 	}
 	world_rt.adding_object = world_rt.adding_definition = -1;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	if (use_parallel && job_count > 0)
+	{
+		long j;
+
+		if (job_count >= 16)
+			render_workers_parallel_for(job_count, 8, world_rt_node_jobs_worker, NULL);
+		else
+			world_rt_node_jobs_worker(NULL, 0, job_count, 0);
+		world_rt.pose_diff_ready = 1;
+		for (j = 0; j < job_count; j++)
+		{
+			struct world_rt_node_job const *job = &world_rt.node_jobs[j];
+			short got;
+			long k;
+
+			if (!job->fallback)
+				continue;
+			got = world_proxies_source_nodes(job->object_id, world_rt.frames, WORLD_RT_NODES);
+			if (got <= 0)
+				continue;
+			if (job->kind == WORLD_RT_JOB_BOX)
+			{
+				world_rt_box_transform(&world_rt.frames[0], job->definition->sphere,
+					world_rt.instances[job->first_inst].transform);
+			}
+			else if (job->kind == WORLD_RT_JOB_SKINNED && job->pose_idx >= 0)
+			{
+				struct world_rt_pose *pose = &world_rt.poses[job->pose_idx];
+				short n;
+
+				world_rt_transform(&world_rt.frames[0], world_rt.instances[job->first_inst].transform);
+				for (n = 0; n < (short)pose->node_count && n < got; n++)
+					world_rt_transform(&world_rt.frames[n], pose->transforms[n]);
+				for (k = 1; k < job->inst_count; k++)
+				{
+					unsigned char node = world_rt.inst_node[job->first_inst + k];
+
+					if (node < got)
+						world_rt_transform(&world_rt.frames[node],
+							world_rt.instances[job->first_inst + k].transform);
+				}
+				world_rt.pose_diff_state[job->pose_idx] = 0;
+			}
+			else
+			{
+				for (k = 0; k < job->inst_count; k++)
+				{
+					unsigned char node = world_rt.inst_node[job->first_inst + k];
+
+					if (node < got)
+						world_rt_transform(&world_rt.frames[node],
+							world_rt.instances[job->first_inst + k].transform);
+				}
+			}
+		}
+		if (player_pose_idx >= 0)
+			world_rt_player_posed(&world_rt.poses[player_pose_idx]);
+	}
+#endif
 	/* (as drawn) the first-person weapon and hands as last drawn, their own
 	mask's, on their nodes */
 	if (world_rt.render_geometry)
@@ -3058,6 +4741,10 @@ void world_rt_frame(unsigned long frame)
 					continue;
 				world_rt_transform(&world_rt.frames[0], instance->transform);
 				world_rt_pose(definition, owner, owner, &world_rt.poses[pose_count++]);
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+				if (world_rt.pose_diff_state)
+					world_rt.pose_diff_state[pose_count - 1] = 0;
+#endif
 				instance->pad = (unsigned int)owner;
 				continue;
 			}
@@ -3074,11 +4761,67 @@ void world_rt_frame(unsigned long frame)
 		}
 		world_rt_source_first_person_next();
 	}
+	world_rt_alpha_textures_flush();
 	world_rt_poses_send(pose_count);
+#ifndef HARNESS_H
+	if (gpu_interp_on)
+	{
+		struct world_rt_kf_sent *kf_swap;
+
+		if (kf_count > 0)
+			xgpu_backend_world_rt_keyframes(world_rt.kf_headers, (unsigned long)kf_count,
+				kf_trs_count > 0 ? world_rt.kf_trs : NULL, (unsigned long)kf_trs_count);
+		kf_swap = world_rt.kf_sent;
+		world_rt.kf_sent = world_rt.kf_next;
+		world_rt.kf_next = kf_swap;
+		world_rt.kf_sent_count = kf_next_count;
+	}
+	else
+	{
+		world_rt.kf_sent_count = 0;
+	}
+#endif
 	world_rt_material_evals_frame();
+	count = world_rt_stable_remap(count, static_end);
 	world_rt_instance_colours(count);
 	world_rt_glows_send();
 	world_rt_instances_send(count);
+#ifndef HARNESS_H
+	{
+		struct world_rt_water_wake wakes[WORLD_RT_WATER_WAKES];
+		unsigned int wake_count = world_rt_source_water_wakes(wakes, WORLD_RT_WATER_WAKES);
+
+		if (wake_count > 0 || world_rt.sent_water_wake_count > 0)
+		{
+			halo_world_rt_water_wakes(wake_count ? wakes : NULL, wake_count);
+			world_rt.sent_water_wake_count = wake_count;
+		}
+	}
+	{
+		struct world_rt_weather weather_state;
+
+		if (world_rt_source_weather(&weather_state) && weather_state.kind != WORLD_RT_WEATHER_NONE)
+		{
+			halo_world_rt_weather(&weather_state);
+			world_rt.sent_weather = 1;
+		}
+		else if (world_rt.sent_weather)
+		{
+			halo_world_rt_weather(NULL);
+			world_rt.sent_weather = 0;
+		}
+	}
+	{
+		struct world_rt_blast blasts[WORLD_RT_BLASTS];
+		unsigned int blast_count = world_rt_source_blasts(blasts, WORLD_RT_BLASTS);
+
+		if (blast_count > 0 || world_rt.sent_blast_count > 0)
+		{
+			halo_world_rt_blasts(blast_count ? blasts : NULL, blast_count);
+			world_rt.sent_blast_count = blast_count;
+		}
+	}
+#endif
 	/* (measuring) */
 	if (world_rt.counts_wanted > 0)
 	{
@@ -3141,9 +4884,11 @@ void world_rt_map_unloaded(void)
 	world_rt.material_count = 0;
 	free(world_rt.evals);
 	free(world_rt.eval_shaders);
+	free(world_rt.eval_find_hash);
 	free(world_rt.eval_frames);
 	world_rt.evals = NULL;
 	world_rt.eval_shaders = NULL;
+	world_rt.eval_find_hash = NULL;
 	world_rt.eval_frames = NULL;
 	world_rt.eval_count = 0;
 	free(world_rt.eval_model);
@@ -3158,7 +4903,17 @@ void world_rt_map_unloaded(void)
 	world_rt.framed = 0;
 	world_rt.instances_sent = world_rt.colours_sent = 0;
 	world_rt.sent_count = world_rt.sent_pose_count = 0;
+#ifndef HARNESS_H
+	world_rt.kf_sent_count = 0;
+#endif
 	world_rt.sent_colour_count = 0;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+	world_rt.pose_diff_ready = 0;
+#endif
+	world_rt.stable_count = 0;
+	world_rt.stable_static_end = 0;
+	world_rt.stable_age = 0;
+	world_rt.stable_tomb_mesh = 0;
 	/* (the objects' classes are the map's: a handle may be another's in the next) */
 	world_rt_source_still_forget();
 	world_rt_source_permutations_forget();
@@ -3185,4 +4940,23 @@ void world_rt_map_unloaded(void)
 	free(world_rt.triangles);
 	world_rt.triangles = NULL;
 	world_rt.triangle_capacity = 0;
+#ifndef HARNESS_H
+	world_rt_source_water_wakes_reset();
+	if (world_rt.sent_water_wake_count > 0)
+	{
+		halo_world_rt_water_wakes(NULL, 0);
+		world_rt.sent_water_wake_count = 0;
+	}
+	if (world_rt.sent_weather)
+	{
+		halo_world_rt_weather(NULL);
+		world_rt.sent_weather = 0;
+	}
+	world_rt_source_blasts_reset();
+	if (world_rt.sent_blast_count > 0)
+	{
+		halo_world_rt_blasts(NULL, 0);
+		world_rt.sent_blast_count = 0;
+	}
+#endif
 }

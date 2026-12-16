@@ -198,6 +198,18 @@ void xgpu_vulkan_dlss_destroy(void);
 FSR's); 0 if it could not be (then scaled as it is) */
 int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame);
 
+/* Playable PT submits these guides only for a full-size floating point view
+   whose DLSS upscale has been observed. They live until that view's upscale. */
+struct xgpu_vulkan_dlss_pt_frame
+{
+	struct xgpu_vulkan_image *normal_roughness, *diffuse_albedo, *specular_albedo, *hit_distance;
+	float camera[4][4];
+	int32_t rectangle[4];
+	int reset;
+};
+int xgpu_vulkan_dlss_pt_enabled(const int32_t rectangle[4], uint32_t width, uint32_t height);
+void xgpu_vulkan_dlss_pt_frame(const struct xgpu_vulkan_dlss_pt_frame *frame);
+
 /* ---------- Frame Generation (display.frame_generation "dlss":
 xgpu_vulkan_framegen.h's generator) */
 

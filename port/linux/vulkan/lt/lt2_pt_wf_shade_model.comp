@@ -1,0 +1,171 @@
+// Wavefront PT Stage 2C-Model: Secondary hit shading for model & dynamic/transformed hits.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define WF_HAVE_SUBGROUP_SHARC 1
+#define WF_HAVE_FP16 1
+#define MATERIAL_PT true
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_sky_tag.glsl"
+#include "sky.glsl"
+#include "lt2_pt_sharc.glsl"
+#define WF_NEED_RAY_OPS
+#define WF_NEED_LAMPS
+#define WF_NEED_LIGHTS_DIRECT
+#define WF_USE_SHARC
+#define WF_NEED_SECONDARY_SHADE
+#include "lt2_pt_wf_common.glsl"
+
+vec3 unfold(vec2 e)
+{
+    return lt2_unfold(e);
+}
+
+void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
+{
+    wf_cone_footprint(d, wide, e1, e2, uv, dx, dy);
+}
+
+#include "material.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uint total_hits = min(lt2_buffers[WF_BUF_COUNTS].words[11], own.wf.w);
+    uint task = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 64u + gl_LocalInvocationIndex;
+    if (task >= total_hits)
+        return;
+
+    uint ray_idx, primitive, instance, sbt, custom, geom;
+    float hit_t;
+    vec2 bary;
+    vec3 through_f;
+    wf_hit_model_read(task, ray_idx, hit_t, primitive, instance, sbt, custom, geom, bary, through_f);
+    if (ray_idx >= own.wf.z)
+        return;
+    f16vec3 through_h = wf_to_f16_rad(through_f);
+
+    Committed c;
+    c.t = hit_t;
+    c.custom = int(custom);
+    c.geometry = int(geom);
+    c.sbt = sbt;
+    c.primitive = primitive;
+    c.instance = instance;
+    c.barycentrics = bary;
+    c.to_world = wf_instance_to_world(instance);
+
+    vec3 ray_origin, dir, weight_f;
+    vec2 cone;
+    uint packed_flags, h;
+    wf_ray_read(ray_idx, ray_origin, packed_flags, dir, h, weight_f, cone);
+    f16vec3 weight_h = wf_to_f16_rad(weight_f);
+    bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
+    bool delta = specular_path && (packed_flags & WF_RAY_FLAG_DELTA) != 0u;
+    wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
+
+    uint material;
+    vec2 st, uv[3];
+    vec3 position[3];
+    mat3 tbn;
+    if (!hit_surface(c, material, st, uv, position, tbn))
+        return;
+
+    vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
+    flat_n = dot(flat_n, flat_n) > 0.0 ? normalize(flat_n) : tbn[2];
+    flat_n = dot(flat_n, tbn[2]) < 0.0 ? -flat_n : flat_n;
+    uint mesh = c.sbt & (HIT_MESHES - 1u);
+    bool structure = mesh == table.words[LT2_BAKE_HEADER + 1u];
+    if (dot(flat_n, dir) > 0.0)
+    {
+        if (structure)
+            return;
+        flat_n = -flat_n;
+    }
+
+    vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
+    float wide = cone.x + cone.y * hit_t;
+    vec2 dx, dy;
+    wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+
+    Material m;
+    if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
+    {
+        vec3 si, cc;
+        instance_colours(pass.owners.z, instance, material, si, cc);
+        m = material_model(material, st, dx, dy, tbn, dir, si, cc);
+    }
+    else
+        m = material_environment(material, st, dx, dy, tbn, dir, pass.owners.y);
+    if (!m.known)
+        return;
+    vec3 bumped = m.normal * (dot(m.normal, flat_n) < 0.0 ? -1.0 : 1.0);
+    if (dot(bumped, bumped) > 0.5)
+        n = normalize(bumped);
+
+    vec3 bw = vec3(1.0 - bary.x - bary.y, bary);
+    PtVertex v;
+    v.p = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
+    v.face = flat_n;
+    v.v = -dir;
+    v.n = dot(n, v.v) <= 0.0 ? v.face : n;
+    v.diffuse = max(m.diffuse, vec3(0.0));
+    v.owner = uint(c.custom);
+    v.instance = instance;
+    v.cone = vec2(wide, 0.0);
+    v.triangle = structure ? (c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u)) :
+        LT2_BAKE_NO_TRIANGLE;
+    lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask, v.f0, v.f90);
+    if (material < LT2_MATERIALS_MOST)
+    {
+        uint ev_at = HIT_EVALS + material * 32u;
+        uint cube = table.words[ev_at + 8u];
+        if ((table.words[ev_at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
+        {
+            vec4 ct = unpackUnorm4x8(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[HIT_TEXTURES + cube]);
+            if (ct.a > 0.0)
+            {
+                vec3 refl = max(v.f0, v.f90);
+                float r_mx = max(refl.r, max(refl.g, refl.b));
+                float r_mn = min(refl.r, min(refl.g, refl.b));
+                float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
+                float tint_w = ct.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
+                v.f0 *= mix(vec3(1.0), ct.rgb, tint_w * 0.65);
+                v.f90 *= mix(vec3(1.0), ct.rgb, tint_w * 0.50);
+            }
+        }
+    }
+    v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
+    v.foliage = wf_is_foliage_material(material);
+
+    // Static STILL scenery (trees, rocks, boulders, ferns) populates SHaRC on diffuse/rough
+    // bounce hits just like BSP; dynamic models (characters, vehicles, doors, weapons) stay live.
+    uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        min(instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+    bool is_still_scenery = (table.words[inst_at + SCENE_INSTANCE_FLAGS] & SCENE_INSTANCE_STILL_BIT) != 0u &&
+        table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
+    bool sharc_eligible = is_still_scenery && (!specular_path || (!delta && cone.y >= 0.25));
+    if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
+        (own.seed.w & WF_FLAG_SHARC) != 0u)
+    {
+        float cell_sz = sharc_cell_size(v.p, pass.camera[0].xyz);
+        if (hit_t > cell_sz && wide >= cell_sz)
+        {
+            vec3 qp = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
+            vec3 cached_rad;
+            if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
+            {
+                wf_result_add(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad);
+                return;
+            }
+        }
+    }
+    wf_shade_secondary_vertex(v, m.emission, vec3(weight_h), vec3(through_h), ray_idx, packed_flags, h, delta, sharc_eligible, hit_t);
+}

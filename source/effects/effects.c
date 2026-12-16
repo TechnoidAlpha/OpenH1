@@ -622,7 +622,11 @@ outside the game state (the process's memory: a saved game's layout, size
 and allocations' checksum as before them), the ticks never read them but
 to place those particles, and a game state written over as a whole puts
 them right (effects_port_game_state_rewritten). */
+#ifdef HALO_PORT_MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS
+#define MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS HALO_PORT_MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS
+#else
 #define MAXIMUM_EFFECT_FIRST_PERSON_LOCATIONS 512
+#endif
 
 struct effect_first_person
 {
@@ -649,8 +653,16 @@ particle makes one (effects_port_particles_begin) and while the frames move
 them (effects_port_particles_update), with the frame's time as the
 particles. Such an effect makes no objects, damage or lights (effect_allocate
 refuses one that must be deterministic), nor first-person locations. */
+#ifdef HALO_PORT_MAXIMUM_PARTICLE_EFFECTS
+#define MAXIMUM_PARTICLE_EFFECTS HALO_PORT_MAXIMUM_PARTICLE_EFFECTS
+#else
 #define MAXIMUM_PARTICLE_EFFECTS 512
+#endif
+#ifdef HALO_PORT_MAXIMUM_PARTICLE_EFFECT_LOCATIONS
+#define MAXIMUM_PARTICLE_EFFECT_LOCATIONS HALO_PORT_MAXIMUM_PARTICLE_EFFECT_LOCATIONS
+#else
 #define MAXIMUM_PARTICLE_EFFECT_LOCATIONS 1024
+#endif
 
 static struct data_array *effect_particle_data;
 static struct data_array *effect_particle_location_data;
@@ -2084,6 +2096,59 @@ static void effect_generate_part(
 			damage.direction = *world_forward;
 
 			area_of_effect_cause_damage(&damage, NONE);
+
+			/* port: AOE explosions near or in water emit an expanding RT shockwave
+			ripple (world_rt_game.c; render-only) */
+			if (damage.definition_index != NONE)
+			{
+				struct damage_effect_definition const *damage_def =
+					damage_effect_definition_get(damage.definition_index);
+
+				if (damage_def && damage_def->cutoff_radius > 0.35f &&
+					(damage_def->damage.damage_upper_bound > 1.0f ||
+						damage_def->damage.instantaneous_acceleration > 0.05f))
+				{
+					struct location water_loc;
+					real reach;
+					real water_depth;
+					char const *effect_name = effect->definition_index != NONE ?
+						tag_get_name(effect->definition_index) : NULL;
+					char const *damage_name = tag_get_name(damage.definition_index);
+
+					/* port: AOE detonations emit a live procedural 3D volumetric
+					explosion & refractive shockwave on land, air, and water
+					(world_rt_game.c; render-only) */
+					halo_world_rt_blast(
+						world_point->x,
+						world_point->y,
+						world_point->z,
+						damage_def->cutoff_radius,
+						damage_def->damage.damage_upper_bound,
+						effect_name,
+						damage_name);
+
+					water_loc = damage.location;
+					if (water_loc.cluster_index == NONE)
+						scenario_location_from_point(&water_loc, world_point);
+					reach = PIN(damage_def->cutoff_radius * 0.85f, 1.0f, 3.5f);
+					water_depth = scenario_location_water_depth(&water_loc, world_point);
+					if (water_depth > -reach && water_depth < reach)
+					{
+						real abs_depth = water_depth < 0.0f ? -water_depth : water_depth;
+						real atten = 1.0f - abs_depth / reach;
+						real radius = PIN(1.15f + 0.38f * damage_def->cutoff_radius, 1.60f, 2.50f);
+						real strength = PIN(0.95f + 0.16f * damage_def->cutoff_radius, 1.00f, 1.50f) *
+							(0.35f + 0.65f * atten);
+
+						halo_world_rt_water_impact(
+							world_point->x,
+							world_point->y,
+							world_point->z + water_depth,
+							strength,
+							radius);
+					}
+				}
+			}
 			break;
 		}
 

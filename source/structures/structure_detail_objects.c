@@ -70,6 +70,19 @@ symbols in this file:
 
 /* ---------- constants */
 
+#ifdef HALO_PORT_DETAIL_OBJECT_XY_RADIUS
+#define DETAIL_OBJECT_XY_RADIUS HALO_PORT_DETAIL_OBJECT_XY_RADIUS
+#else
+#define DETAIL_OBJECT_XY_RADIUS 1
+#endif
+#ifdef HALO_PORT_DETAIL_OBJECT_Z_RADIUS
+#define DETAIL_OBJECT_Z_RADIUS HALO_PORT_DETAIL_OBJECT_Z_RADIUS
+#else
+#define DETAIL_OBJECT_Z_RADIUS 1
+#endif
+#define MAXIMUM_DETAIL_OBJECT_CELLS_PER_LAYER \
+	((2 * DETAIL_OBJECT_XY_RADIUS + 1) * (2 * DETAIL_OBJECT_XY_RADIUS + 1) * (2 * DETAIL_OBJECT_Z_RADIUS + 1))
+
 /* ---------- macros */
 
 #define structure_detail_object_data_get(block, index) \
@@ -133,7 +146,7 @@ struct detail_object_view_data
 
 struct detail_object_runtime_data
 {
-	struct detail_object_cell_data cells[32][27];
+	struct detail_object_cell_data cells[32][MAXIMUM_DETAIL_OBJECT_CELLS_PER_LAYER];
 	struct detail_object_layer_data layers[32];
 	struct detail_object_view_data view_data;
 	struct detail_object_cell_coordinate cell_coordinate;
@@ -173,10 +186,6 @@ typedef char detail_object_layer_data_size[
 	sizeof(struct detail_object_layer_data) == 0x8 ? 1 : -1];
 typedef char detail_object_view_data_size[
 	sizeof(struct detail_object_view_data) == 0x8 ? 1 : -1];
-typedef char detail_object_runtime_data_size[
-	sizeof(struct detail_object_runtime_data) == 0x5210 ? 1 : -1];
-typedef char detail_object_global_runtime_data_size[
-	sizeof(struct detail_object_global_runtime_data) == 0xA430 ? 1 : -1];
 typedef char structure_detail_object_data_size[
 	sizeof(struct structure_detail_object_data) == 0x40 ? 1 : -1];
 typedef char detail_object_size[
@@ -215,7 +224,12 @@ static boolean warned_about_detail_object_counts;
 
 boolean debug_detail_objects = FALSE;
 
-static struct detail_object_global_runtime_data *detail_object_global_runtime_data = NULL;
+/* port: transient render cache in static BSS instead of game_state_malloc */
+static struct detail_object_global_runtime_data detail_object_global_runtime_data_storage;
+static struct detail_object_global_runtime_data *detail_object_global_runtime_data =
+	&detail_object_global_runtime_data_storage;
+static short last_detail_object_xy_radius = 0;
+static short last_detail_object_z_radius = 0;
 static boolean fudge_vector = FALSE;
 static real fudge_offset = 0.0f;
 static real final_offset = 0.0f;
@@ -225,14 +239,17 @@ static real final_offset = 0.0f;
 void structure_detail_objects_initialize(
 	void)
 {
-	detail_object_global_runtime_data = game_state_malloc(
-		"structure detail objects",
-		NULL,
+	detail_object_global_runtime_data = &detail_object_global_runtime_data_storage;
+	csmemset(
+		detail_object_global_runtime_data,
+		0,
 		sizeof(*detail_object_global_runtime_data));
 	detail_object_global_runtime_data->default_z_reference_vector.i = 0.0f;
 	detail_object_global_runtime_data->default_z_reference_vector.j = 0.0f;
 	detail_object_global_runtime_data->default_z_reference_vector.k = 1.0f;
 	detail_object_global_runtime_data->default_z_reference_vector.l = 0.0f;
+	last_detail_object_xy_radius = 0;
+	last_detail_object_z_radius = 0;
 
 	return;
 }
@@ -253,6 +270,8 @@ void structure_detail_objects_flush(
 	void)
 {
 	detail_object_global_runtime_data->local_player_data[0].cell_coordinate.initialized = FALSE;
+	last_detail_object_xy_radius = 0;
+	last_detail_object_z_radius = 0;
 
 	return;
 }
@@ -412,7 +431,13 @@ void structure_detail_objects_initialize_for_new_map(
 		detail_object_global_runtime_data,
 		0,
 		sizeof(*detail_object_global_runtime_data));
+	detail_object_global_runtime_data->default_z_reference_vector.i = 0.0f;
+	detail_object_global_runtime_data->default_z_reference_vector.j = 0.0f;
+	detail_object_global_runtime_data->default_z_reference_vector.k = 1.0f;
+	detail_object_global_runtime_data->default_z_reference_vector.l = 0.0f;
 	detail_object_global_runtime_data->local_player_data[0].cell_coordinate.initialized = FALSE;
+	last_detail_object_xy_radius = 0;
+	last_detail_object_z_radius = 0;
 
 	return;
 }
@@ -431,6 +456,9 @@ void structure_render_detail_objects(
 			(short)fast_ftol(render.camera.position.x * 0.125f - 0.5f),
 			(short)fast_ftol(render.camera.position.y * 0.125f - 0.5f),
 			(short)fast_ftol(render.camera.position.z * 0.125f - 0.5f) };
+		boolean expanded = halo_detail_object_fade_scale() > 1.0f;
+		short xy_radius = expanded ? DETAIL_OBJECT_XY_RADIUS : 1;
+		short z_radius = expanded ? DETAIL_OBJECT_Z_RADIUS : 1;
 
 		/* port: a bsp (from the map) with no detail object data has none to
 		draw (the retail bsps all have it) */
@@ -442,6 +470,8 @@ void structure_render_detail_objects(
 				camera_cell.y != local_player_data->cell_coordinate.y ||
 				camera_cell.z != local_player_data->cell_coordinate.z ||
 				!local_player_data->cell_coordinate.initialized ||
+				xy_radius != last_detail_object_xy_radius ||
+				z_radius != last_detail_object_z_radius ||
 				TEST_FLAG(detail_object_data->valid, 1))
 			{
 				unsigned long visible_layer_flags = 0;
@@ -452,12 +482,14 @@ void structure_render_detail_objects(
 				detail_object_data->valid = TRUE;
 				local_player_data->cell_coordinate = camera_cell;
 				local_player_data->cell_coordinate.initialized = TRUE;
+				last_detail_object_xy_radius = xy_radius;
+				last_detail_object_z_radius = z_radius;
 
 				/* port: (no cells are found in a bsp, from the map, that has
 				none) */
-				for (x_delta = -1; x_delta <= 1 && detail_object_data->cells.count > 0; x_delta++)
+				for (x_delta = (short)-xy_radius; x_delta <= xy_radius && detail_object_data->cells.count > 0; x_delta++)
 				{
-					for (y_delta = -1; y_delta <= 1; y_delta++)
+					for (y_delta = (short)-xy_radius; y_delta <= xy_radius; y_delta++)
 					{
 						struct detail_object_cell_definition *begin =
 							detail_object_cell_definition_get(&detail_object_data->cells, 0);
@@ -471,9 +503,9 @@ void structure_render_detail_objects(
 						struct detail_object_cell_definition *lower_bound_cell;
 						struct detail_object_cell_definition *upper_bound_cell;
 
-						key.z--;
+						key.z = (short)(camera_cell.z - z_radius);
 						lower_bound_cell = get_lower_bound_cell(begin, end, &key);
-						key.z += 3;
+						key.z = (short)(camera_cell.z + z_radius);
 						upper_bound_cell = get_upper_bound_cell(begin, end, &key) - 1;
 						key.z = camera_cell.z;
 
@@ -481,6 +513,7 @@ void structure_render_detail_objects(
 						past them, read past them before, found none) */
 						if (lower_bound_cell < end &&
 							upper_bound_cell >= begin &&
+							lower_bound_cell <= upper_bound_cell &&
 							lower_bound_cell->cell_x == key.x &&
 							lower_bound_cell->cell_y == key.y &&
 							upper_bound_cell->cell_x == key.x &&
@@ -496,7 +529,7 @@ void structure_render_detail_objects(
 							upper_bound_cell++;
 							for (cell = lower_bound_cell; cell < upper_bound_cell; cell++)
 							{
-								if (abs(camera_cell.z - cell->cell_z) <= 1)
+								if (abs(camera_cell.z - cell->cell_z) <= z_radius)
 								{
 									long first_detail_object_index = 0;
 									short count_index = 0;

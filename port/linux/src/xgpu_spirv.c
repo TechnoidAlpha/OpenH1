@@ -2511,6 +2511,7 @@ struct pixel_state
 	unit, the eye, the scene's distance and the fade's span */
 	unsigned int replaced_depth;
 	unsigned int effect_base, effect_column2, effect_eye, effect_to_scene, effect_span;
+	unsigned int effect_right, effect_down, effect_to_eye, effect_uv;
 	/* a model's material maps (xgpu.h's XGPU_TEXTURE_MODES_MATERIAL;
 	material_read): the maps' variables (0 none), and once read the
 	vertex's normal and the normal map's (unit vec3s), the occlusion,
@@ -2595,8 +2596,8 @@ static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, 
 	unsigned int p, unsigned int n, unsigned int shaded);
 static void lt_grid_declare(struct module *m, struct pixel_state *state);
 static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live,
-	unsigned int *fog);
-static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine);
+	unsigned int *fog, unsigned int *fog_valid, unsigned int *e1_out);
+static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, int mode);
 static int lt_grid_view(void);
 static unsigned int lt_grid_view_colour(struct module *m, unsigned int light, unsigned int live);
 static unsigned int lt_forward_light(struct module *m, struct pixel_state *state, unsigned int p, unsigned int n,
@@ -6500,7 +6501,7 @@ static unsigned int effect_prelude(struct module *m, struct pixel_state *state)
 		fmax_scalar(m, 1, fadd(m, 1, fdot(m, dux, dux), fdot(m, duy, duy)), 1.0e-20f)));
 	radius = fmul(m, 1, fmul(m, 1, extract(m, thick_texel, 1), constant_float(m, THICKNESS_UNIT)), texel);
 	span = ext2(m, GLSL_F_MAX, m->t_float, fmax_scalar(m, 1, fmul(m, 1, radius,
-		constant_float(m, XGPU_SPIRV_EFFECT_SOFTNESS)), XGPU_SPIRV_EFFECT_SOFTNESS_LEAST),
+		constant_float(m, 0.85f)), XGPU_SPIRV_EFFECT_SOFTNESS_LEAST),
 		fmul(m, 1, to_pixel, constant_float(m, XGPU_SPIRV_EFFECT_SOFTNESS_DISTANCE)));
 	front = to_pixel;
 	if (thick)
@@ -6543,7 +6544,14 @@ static unsigned int effect_prelude(struct module *m, struct pixel_state *state)
 	state->effect_eye = eye;
 	state->effect_to_scene = to_scene;
 	state->effect_span = span;
-	return saturate(m, 1, fdiv(m, 1, fsub(m, 1, to_scene, front), span));
+	state->effect_right = fscale(m, 3, dpx, ext1(m, GLSL_INVERSE_SQRT, m->t_float,
+		fmax_scalar(m, 1, fdot(m, dpx, dpx), 1.0e-20f)));
+	state->effect_down = fscale(m, 3, dpy, ext1(m, GLSL_INVERSE_SQRT, m->t_float,
+		fmax_scalar(m, 1, fdot(m, dpy, dpy), 1.0e-20f)));
+	state->effect_to_eye = fneg(m, 3, ray);
+	state->effect_uv = uv;
+	return ext3(m, GLSL_SMOOTH_STEP, m->t_float, constant_float(m, 0.0f), constant_float(m, 1.0f),
+		fdiv(m, 1, fsub(m, 1, to_scene, front), span));
 }
 
 /* a z-sprite's fade as an effect, after its stages: measured from the puff's
@@ -6557,7 +6565,7 @@ As GLSL:
 
 float front_depth = min(replaced_depth, gl_FragCoord.z);
 float front = length(point(base + unproject[view][2] * front_depth) - eye[view]);
-fade = clamp((to_scene - front) / span, 0.0, 1.0);    hidden = front >= to_scene */
+fade = smoothstep(0.0, 1.0, (to_scene - front) / span);    hidden = front >= to_scene */
 static unsigned int effect_zsprite_fade(struct module *m, struct pixel_state *state, unsigned int *hidden)
 {
 	unsigned int frag = load(m, m->t_v4, state->frag_coord);
@@ -6567,7 +6575,8 @@ static unsigned int effect_zsprite_fade(struct module *m, struct pixel_state *st
 		fscale(m, 4, state->effect_column2, front_depth))), state->effect_eye));
 
 	*hidden = compare(m, OP_F_ORD_GREATER_THAN_EQUAL, front, state->effect_to_scene);
-	return saturate(m, 1, fdiv(m, 1, fsub(m, 1, state->effect_to_scene, front), state->effect_span));
+	return ext3(m, GLSL_SMOOTH_STEP, m->t_float, constant_float(m, 0.0f), constant_float(m, 1.0f),
+		fdiv(m, 1, fsub(m, 1, state->effect_to_scene, front), state->effect_span));
 }
 
 /* the effect's fade drawn as its blend's nothing (XGPU_SPIRV_FADE_*) */
@@ -6732,12 +6741,15 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID && options->lt_vertex_light &&
 		!world_inputs && !occluder && !lt_forward && !self_illuminated)
 		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
-	/* (a draw the game left unlit for the grid: its colour v0's own, no
-	texture its light) */
+	/* (a draw the game left unlit for the grid: detail objects tint in v0,
+	while shader_effect snow/rain/smoke particles tint in v1; when v0 is not
+	read, lt_light = 2 modulates the combiner output linearly by the grid) */
 	else if (lt_shader_on && program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT && options->lt_lit_colour &&
 		!world_inputs && !occluder && !self_illuminated)
 	{
 		lt_light = xgpu_spirv_pixel_light(program, &lt_light_stage, &lt_light_why);
+		if (lt_light == 0)
+			lt_light = 2;
 		lt_light_stage = -1;
 	}
 
@@ -7153,7 +7165,7 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		state.r1 = r1;
 	}
 	if (lt_light)
-		result = lt_light_combiners(&m, &state, lt_light > 0);
+		result = lt_light_combiners(&m, &state, lt_light);
 	else
 		result = combiners(&m, &state);
 	/* (... and the light its self-illumination adds past white, toward its
@@ -10898,23 +10910,26 @@ pow(max(pow(max(lit, 0.0), vec3(2.2)) * (grid ? 0.0 : 1.0) + light * tint, 0.0),
 static unsigned int lt_forward_add(struct module *m, struct pixel_state *state, unsigned int lit, unsigned int tint,
 	unsigned int p, unsigned int n, unsigned int shaded)
 {
-	unsigned int light, grid;
+	unsigned int light, grid_w, grid_bool, classic_lin;
 
 	if (!state->lt_forward)
 		return lit;
 	if (state->lt_spec)
 		(void)lt_forward_light(m, state, p, n, shaded, tint != 0);
-	light = lt_grid_light(m, state, shaded, &grid, NULL);
+	light = lt_grid_light(m, state, shaded, &grid_w, NULL, NULL, NULL);
+	grid_bool = compare(m, OP_F_ORD_GREATER_THAN, grid_w, constant_float(m, 0.0f));
 	if (lt_grid_view())
-		return lt_grid_view_colour(m, light, grid);
+		return lt_grid_view_colour(m, light, grid_bool);
 	/* (where the pass's light is the whole light) */
-	light = lt_light_live(m, light, grid);
+	light = lt_light_live(m, light, grid_bool);
 	/* (tint: the structure's; none, a model's) */
 	if (tint)
 		light = fmul(m, 3, light, tint);
-	lit = select_n(m, 3, grid, constant_splat(m, 3, 0.0f), lit);
-	return ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, fadd(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, lit, 0.0f),
-		constant_splat(m, 3, 2.2f)), light), 0.0f), constant_splat(m, 3, 1.0f / 2.2f));
+	light = fscale(m, 3, light, grid_w);
+	classic_lin = fscale(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, lit, 0.0f),
+		constant_splat(m, 3, 2.2f)), fsub(m, 1, constant_float(m, 1.0f), grid_w));
+	return ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, fadd(m, 3, classic_lin, light), 0.0f),
+		constant_splat(m, 3, 1.0f / 2.2f));
 }
 
 /* ---------- the ray-traced lighting's light grid (xgpu.h's XGPU_LT_GRID_*;
@@ -10991,11 +11006,11 @@ static int lt_light_view(void)
 }
 
 static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, unsigned int normal, unsigned int *live,
-	unsigned int *fog)
+	unsigned int *fog, unsigned int *fog_valid, unsigned int *e1_out)
 {
 	static const int cells[3] = { XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH };
 	unsigned int image, raw, size, frag, view, clip, low, span, across, near, far, depth, cell, base, f, e0, e1, alive;
-	unsigned int corner[2][3], weight[2][3];
+	unsigned int inv_alive, corner[2][3], weight[2][3];
 	int axis, k;
 
 	lt_grid_declare(m, state);
@@ -11054,8 +11069,18 @@ static unsigned int lt_grid_light(struct module *m, struct pixel_state *state, u
 			*fog = fadd(m, 4, *fog, fscale(m, 4, lt_grid_fetch(m, raw, size, op2(m, OP_I_ADD, m->t_int, corner[i][0],
 				constant_int(m, 2 * XGPU_LT_GRID_WIDTH)), row), w));
 	}
-	*live = compare(m, OP_F_ORD_GREATER_THAN, alive, constant_float(m, 0.5f));
-	e0 = fmax_scalar(m, 3, e0, 0.0f);
+	/* Normalize e0/e1 by alive when partially lit (eliminates dimming near silhouettes) and
+	smoothstep-blend into Classic fallback over [0.05, 0.25] instead of a binary 0.5 cliff. */
+	inv_alive = op3(m, OP_SELECT, m->t_float, compare(m, OP_F_ORD_GREATER_THAN, alive, constant_float(m, 0.0f)),
+		fdiv(m, 1, constant_float(m, 1.0f), fmax_scalar(m, 1, alive, 1.0e-4f)), constant_float(m, 0.0f));
+	e0 = fscale(m, 3, fmax_scalar(m, 3, e0, 0.0f), inv_alive);
+	e1 = fscale(m, 3, e1, inv_alive);
+	*live = ext3(m, GLSL_SMOOTH_STEP, m->t_float, constant_float(m, 0.05f), constant_float(m, 0.25f), alive);
+	if (fog_valid)
+		*fog_valid = op1(m, OP_LOGICAL_NOT, m->t_bool, op2(m, OP_S_LESS_THAN, m->t_bool,
+			op2(m, OP_COMPOSITE_EXTRACT, m->t_int, size, 0), constant_int(m, 3 * XGPU_LT_GRID_WIDTH)));
+	if (e1_out)
+		*e1_out = e1;
 	if (!normal)
 		return e0;
 	return fscale(m, 3, e0, fmax_scalar(m, 1, fadd(m, 1, constant_float(m, 1.0f), fdiv(m, 1, fdot(m, e1, normal),
@@ -11154,9 +11179,9 @@ g = grid_fog(); neutral = all(fog_color <= 0) || all(fog_color >= 1);
 fog = live && !neutral ? vec4(pow(pow(fog_color, 2.2) * max(g.rgb, 0), 1 / 2.2), classic.a) : classic */
 static unsigned int lt_fog_register(struct module *m, struct pixel_state *state, unsigned int classic)
 {
-	unsigned int live, fog, colour, medium, black, white, neutral;
+	unsigned int live_w, fog, fog_valid, colour, medium, black, white, neutral;
 
-	(void)lt_grid_light(m, state, 0, &live, &fog);
+	(void)lt_grid_light(m, state, 0, &live_w, &fog, &fog_valid, NULL);
 	colour = xyz(m, classic);
 	medium = ext2(m, GLSL_POW, m->t_v3, fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, colour, 0.0f),
 		constant_splat(m, 3, 2.2f)), fmax_scalar(m, 3, xyz(m, fog), 0.0f)), constant_splat(m, 3, 1.0f / 2.2f));
@@ -11164,7 +11189,7 @@ static unsigned int lt_fog_register(struct module *m, struct pixel_state *state,
 	white = op1(m, OP_ALL, m->t_bool, op2(m, OP_F_ORD_GREATER_THAN_EQUAL, m->t_bv3, colour,
 		constant_splat(m, 3, 1.0f)));
 	neutral = op2(m, OP_LOGICAL_OR, m->t_bool, black, white);
-	return select_n(m, 4, live, vec4_of(m, select_n(m, 3, neutral, colour, medium), extract(m, classic, 3)), classic);
+	return select_n(m, 4, fog_valid, vec4_of(m, select_n(m, 3, neutral, colour, medium), extract(m, classic, 3)), classic);
 }
 
 /* HALO_LT_GRID_VIEW: what a draw the grid lights reads of it (lt_grid_view) */
@@ -11204,11 +11229,11 @@ the classic light multiplied it in). As GLSL:
 E = grid(n);  f0 = program(v0.rgb = 0, lightmap = 0);  f1 = program(v0.rgb = lit_colour ? v0.rgb : 1, lightmap = 0);
 rgb = live ? pow(pow(max(f0, 0), 2.2) + pow(max(f1 - f0, 0), 2.2) * max(E, 0), 1 / 2.2)
            : lit_colour ? f1 : f0 + (f1 - f0) * v0.rgb;   alpha = f1.a */
-static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, BOOL affine)
+static unsigned int lt_light_combiners(struct module *m, struct pixel_state *state, int mode)
 {
 	static const unsigned int rgb_a[4] = { 4, 5, 6, 3 };
 	unsigned int v0 = state->v0, v1 = state->v1, t[4], r0 = state->r0, r1 = state->r1;
-	unsigned int normal = 0, live, light, f0, f1, reflectance, lit, classic;
+	unsigned int normal = 0, live_w, live_bool, light, e1, f0, f1, reflectance, lit, classic;
 	BOOL colour = state->options->lt_lit_colour;
 
 	if (state->in_world_normal)
@@ -11218,20 +11243,88 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 		normal = fscale(m, 3, n, ext1(m, GLSL_INVERSE_SQRT, m->t_float,
 			fmax_scalar(m, 1, fdot(m, n, n), (float)1.0e-24)));
 	}
-	light = lt_grid_light(m, state, normal, &live, NULL);
+	light = lt_grid_light(m, state, mode == 2 ? 0 : normal, &live_w, NULL, NULL, &e1);
+	live_bool = compare(m, OP_F_ORD_GREATER_THAN, live_w, constant_float(m, 0.5f));
 	memcpy(t, state->t, sizeof(t));
-	if (!affine)
+	if (mode == 2)
+	{
+		/* shader_effect lit particles (snow, rain, smoke, debris): reconstruct a smooth
+		spherical billboard normal from the sprite UV and shade with e0 + directional e1
+		wrap diffuse + forward-scatter plasma glow boost so explosions and smoke read
+		volumetrically instead of as flat cards. */
+		unsigned int vol_light = light, clamped_light, uv = state->effect_uv;
+
+		if (!uv && state->in_t[0])
+		{
+			unsigned int xt = pixel_input(m, state, state->in_t[0], m->t_v4);
+			unsigned int w = extract(m, xt, 3);
+
+			w = op3(m, OP_SELECT, m->t_float, compare(m, OP_F_UNORD_NOT_EQUAL, w, constant_float(m, 0.0f)), w,
+				constant_float(m, 1.0f));
+			uv = fdiv(m, 2, xy(m, xt), splat(m, 2, w));
+		}
+		if (uv)
+		{
+			unsigned int nx, ny, r2, nz, sphere_n, e1_len, e0_lum, e1_dir, dir_strength;
+			unsigned int ndotl, wrap, shade, fwd_cos, rim, fwd_boost;
+
+			nx = ext3(m, GLSL_F_CLAMP, m->t_float, fsub(m, 1, fmul(m, 1, extract(m, uv, 0),
+				constant_float(m, 2.0f)), constant_float(m, 1.0f)), constant_float(m, -1.0f), constant_float(m, 1.0f));
+			ny = ext3(m, GLSL_F_CLAMP, m->t_float, fsub(m, 1, fmul(m, 1, extract(m, uv, 1),
+				constant_float(m, 2.0f)), constant_float(m, 1.0f)), constant_float(m, -1.0f), constant_float(m, 1.0f));
+			r2 = ext2(m, GLSL_F_MIN, m->t_float, fadd(m, 1, fmul(m, 1, nx, nx), fmul(m, 1, ny, ny)),
+				constant_float(m, 1.0f));
+			nz = ext1(m, GLSL_SQRT, m->t_float, fmax_scalar(m, 1, fsub(m, 1, constant_float(m, 1.0f), r2), 0.0f));
+			if (state->effect_right && state->effect_down && state->effect_to_eye)
+			{
+				sphere_n = fadd(m, 3, fadd(m, 3, fscale(m, 3, state->effect_right, nx),
+					fscale(m, 3, state->effect_down, ny)), fscale(m, 3, state->effect_to_eye, nz));
+				sphere_n = fscale(m, 3, sphere_n, ext1(m, GLSL_INVERSE_SQRT, m->t_float,
+					fmax_scalar(m, 1, fdot(m, sphere_n, sphere_n), 1.0e-12f)));
+			}
+			else if (normal)
+				sphere_n = normal;
+			else
+				sphere_n = construct3(m, nx, ny, nz);
+			e1_len = ext1(m, GLSL_LENGTH, m->t_float, e1);
+			e0_lum = fdot(m, light, constant_vector(m, 3, (const float[]){ 0.2126f, 0.7152f, 0.0722f }));
+			e1_dir = fscale(m, 3, e1, fdiv(m, 1, constant_float(m, 1.0f), fmax_scalar(m, 1, e1_len, 1.0e-5f)));
+			dir_strength = saturate(m, 1, fdiv(m, 1, e1_len, fmax_scalar(m, 1, e0_lum, 1.0e-4f)));
+			ndotl = fdot(m, sphere_n, e1_dir);
+			wrap = fadd(m, 1, constant_float(m, 0.55f), fmul(m, 1, constant_float(m, 0.45f), ndotl));
+			shade = ext3(m, GLSL_F_MIX, m->t_float, constant_float(m, 1.0f), wrap, dir_strength);
+			fwd_cos = state->effect_to_eye ?
+				fmax_scalar(m, 1, fdot(m, fneg(m, 3, state->effect_to_eye), e1_dir), 0.0f) : constant_float(m, 0.0f);
+			rim = fsub(m, 1, constant_float(m, 1.0f), nz);
+			fwd_boost = fmul(m, 1, dir_strength, fadd(m, 1,
+				fmul(m, 1, constant_float(m, 0.35f), fmul(m, 1, fwd_cos, fwd_cos)),
+				fmul(m, 1, constant_float(m, 0.25f), fmul(m, 1, rim, fmax_scalar(m, 1,
+					fadd(m, 1, fmul(m, 1, ndotl, constant_float(m, 0.5f)), constant_float(m, 0.5f)), 0.0f)))));
+			vol_light = fscale(m, 3, light, fadd(m, 1, shade, fwd_boost));
+		}
+		clamped_light = ext3(m, GLSL_F_CLAMP, m->t_v3, vol_light,
+			constant_splat(m, 3, 0.0f), constant_splat(m, 3, 8.0f));
+		f1 = combiners(m, state);
+		if (lt_grid_view())
+			return vec4_of(m, lt_grid_view_colour(m, vol_light, live_bool), extract(m, f1, 3));
+		if (lt_light_view())
+			return vec4_of(m, constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 1.0f }), extract(m, f1, 3));
+		lit = ext2(m, GLSL_POW, m->t_v3, fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, f1), 0.0f),
+			constant_splat(m, 3, 2.2f)), clamped_light), constant_splat(m, 3, 1.0f / 2.2f));
+		return vec4_of(m, ext3(m, GLSL_F_MIX, m->t_v3, xyz(m, f1), lit, splat(m, 3, live_w)), extract(m, f1, 3));
+	}
+	if (mode < 0)
 	{
 		unsigned int substituted = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, light, 0.0f),
 			constant_splat(m, 3, 1.0f / 2.2f));
 
 		if (colour)
 			substituted = fmul(m, 3, xyz(m, v0), substituted);
-		state->v0 = shuffle(m, 4, v0, select_n(m, 3, live, substituted, xyz(m, v0)), rgb_a);
+		state->v0 = shuffle(m, 4, v0, ext3(m, GLSL_F_MIX, m->t_v3, xyz(m, v0), substituted, splat(m, 3, live_w)), rgb_a);
 		f1 = combiners(m, state);
 		state->v0 = v0;
 		if (lt_grid_view())
-			return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, f1, 3));
+			return vec4_of(m, lt_grid_view_colour(m, light, live_bool), extract(m, f1, 3));
 		return f1;
 	}
 	state->v0 = shuffle(m, 4, v0, constant_splat(m, 3, 0.0f), rgb_a);
@@ -11244,7 +11337,7 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 	f1 = combiners(m, state);
 	state->v0 = v0;
 	if (lt_grid_view())
-		return vec4_of(m, lt_grid_view_colour(m, light, live), extract(m, f1, 3));
+		return vec4_of(m, lt_grid_view_colour(m, light, live_bool), extract(m, f1, 3));
 	if (lt_light_view())
 		return vec4_of(m, constant_vector(m, 3, (const float[]){ 1.0f, 0.0f, 1.0f }), extract(m, f1, 3));
 	reflectance = fsub(m, 3, xyz(m, f1), xyz(m, f0));
@@ -11252,7 +11345,7 @@ static unsigned int lt_light_combiners(struct module *m, struct pixel_state *sta
 		constant_splat(m, 3, 2.2f)), fmul(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, reflectance, 0.0f),
 		constant_splat(m, 3, 2.2f)), fmax_scalar(m, 3, light, 0.0f))), constant_splat(m, 3, 1.0f / 2.2f));
 	classic = colour ? xyz(m, f1) : fadd(m, 3, xyz(m, f0), fmul(m, 3, reflectance, xyz(m, v0)));
-	return vec4_of(m, select_n(m, 3, live, lit, classic), extract(m, f1, 3));
+	return vec4_of(m, ext3(m, GLSL_F_MIX, m->t_v3, classic, lit, splat(m, 3, live_w)), extract(m, f1, 3));
 }
 
 /* whether a reflection's texel is HALO_LT_E1's pass's: the structure's

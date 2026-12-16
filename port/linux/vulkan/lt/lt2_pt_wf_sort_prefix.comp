@@ -1,0 +1,55 @@
+// Wavefront PT Stage 2A-sort1: 128-bin exclusive prefix sum over global ray histogram.
+// Single workgroup (128 threads), pure LDS (zero subgroup extensions), 100% cross-platform.
+// Reads histogram in WF_BUF_COUNTS[16..143], writes exclusive scatter offsets to
+// WF_BUF_COUNTS[144..271], and sets exact 64-wide indirect dispatch args in WF_BUF_COUNTS[0..2]
+// shared by both lt2_pt_wf_sort_scatter.comp and lt2_pt_wf_trace.comp.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared uint s_scan[2][WF_RAY_SORT_BINS];
+
+void main()
+{
+    uint lid = gl_LocalInvocationIndex;
+    uint count = lt2_buffers[WF_BUF_COUNTS].words[WF_SORT_HIST_BASE + lid];
+    s_scan[0][lid] = count;
+    barrier();
+
+    // Double-buffered Hillis-Steele inclusive prefix sum over 128 bins (7 barriers).
+    uint src = 0u;
+    for (uint offset = 1u; offset < WF_RAY_SORT_BINS; offset <<= 1u)
+    {
+        uint dst = src ^ 1u;
+        uint val = s_scan[src][lid];
+        if (lid >= offset)
+            val += s_scan[src][lid - offset];
+        s_scan[dst][lid] = val;
+        barrier();
+        src = dst;
+    }
+
+    lt2_buffers[WF_BUF_COUNTS].words[WF_SORT_OFF_BASE + lid] = s_scan[src][lid] - count;
+
+    if (lid == 0u)
+    {
+        uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
+        if (total_rays == 0u)
+        {
+            lt2_buffers[WF_BUF_COUNTS].words[0] = 0u;
+            lt2_buffers[WF_BUF_COUNTS].words[1] = 0u;
+            lt2_buffers[WF_BUF_COUNTS].words[2] = 0u;
+        }
+        else
+        {
+            uint groups = (total_rays + 63u) >> 6u;
+            lt2_buffers[WF_BUF_COUNTS].words[0] = min(groups, 65535u);
+            lt2_buffers[WF_BUF_COUNTS].words[1] = (groups + 65534u) / 65535u;
+            lt2_buffers[WF_BUF_COUNTS].words[2] = 1u;
+        }
+    }
+}

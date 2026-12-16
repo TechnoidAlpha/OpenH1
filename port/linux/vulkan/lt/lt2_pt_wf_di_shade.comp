@@ -1,0 +1,1101 @@
+// Wavefront PT Stage 1B + 2A (Fused Striped):
+// Primary ReSTIR DI spatial reuse + suns + changing lights + bounce ray generation.
+// Runs per L2 stripe after Stage 1A (lt2_pt_wf_di.comp) has finished the whole screen,
+// decoding the G-buffer ONCE to both shade primary direct light into LT2_IMAGE_FINAL
+// and emit/compact 0..3 bounce rays into WF_BUF_RAYS (SoA) via subgroup ops.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_pt_light_change.glsl"
+#include "lt2_pt_reproject.glsl"
+#define WF_NEED_RAY_OPS
+#define WF_NEED_LAMPS
+#define WF_NEED_LIGHTS_DIRECT
+#define WF_NO_PRIMARY_VIS
+#define WF_NEED_UNIFIED_DI
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Compute-SER: 8-bucket per-workgroup ray compaction (when WF_FLAG_RAY_SORT is off),
+// and 128-bin global ray-direction histogram (when WF_FLAG_RAY_SORT is on).
+shared uint s_bucket_count[WF_RAY_BUCKETS];
+shared uint s_bucket_base[WF_RAY_BUCKETS];
+shared uint s_hist[WF_RAY_SORT_BINS];
+
+// Zero-lag 8x8 workgroup-local spatial reuse for crowded dynamic combat light tail reservoirs.
+shared uint s_dyn_any;
+shared uvec2 s_dyn_res[64];
+shared vec4 s_dyn_pos[64];
+shared uvec2 s_dyn_nrm[64];
+shared uvec3 s_dyn_det[64];
+shared uint s_dyn_cell[64];
+
+void main()
+{
+    uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
+    ivec2 pixel = ivec2(int(swz_gid.x) + pass.rectangle.x,
+                        int(swz_gid.y) + int(own.wf.x));
+    bool in_stripe = pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y);
+
+    uint ray_count = 0u;
+    uint samples = 0u;
+    uint ray_bucket = WF_RAY_BUCKETS - 1u;
+    bool is_fp_pixel = false;
+    bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
+    bool gi_eligible = false;
+    bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
+    bool spec_eligible = false;
+    bool rough_spec_fold = false;
+    vec3 origin = vec3(0.0);
+    uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u);
+    uint r0_w1 = 0u, r1_w1 = 0u, r2_w1 = 0u;
+
+    bool default_light = (own.read.y & 32) != 0;
+    if (default_light
+        ? (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
+        : (in_stripe && all(equal(pixel, pass.rectangle.xy))))
+    {
+        int row = pass.size.y;
+        vec4 m0 = vec4(pass.corners);
+        vec4 m1 = vec4(pass.rectangle);
+        vec4 m2 = vec4(pass.size.x, own.read.x, own.read.y, 0);
+        vec4 m3 = vec4(own.full_corners);
+        vec4 m8 = vec4(1.0, 1.0, 0.0, 0.0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(0, 0), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(1, 0), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(2, 0), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(3, 0), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(4 + k, 0), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(8, 0), m8);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), m8);
+    }
+    if (default_light)
+        return;
+
+    bool ray_sort = (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
+    bool unified_di = (own.seed.w & WF_FLAG_UNIFIED_DI) != 0u;
+    uint lid = gl_LocalInvocationIndex;
+    if (lid < WF_RAY_BUCKETS)
+        s_bucket_count[lid] = 0u;
+    if (ray_sort)
+    {
+        s_hist[lid] = 0u;
+        s_hist[lid + 64u] = 0u;
+    }
+    if (!unified_di)
+    {
+        if (lid == 0u)
+            s_dyn_any = 0u;
+        s_dyn_cell[lid] = 0xffffffffu;
+    }
+    barrier();
+
+    ivec2 offset = ivec2(pass.size.x, 0);
+    bool present = false;
+    PtVertex v;
+    uvec4 words = uvec4(0u), guide = uvec4(0u);
+    vec3 diffuse = vec3(0.0), specular = vec3(0.0);
+    vec2 weapon_light = vec2(0.0);
+    uint h = 0u;
+    float depth0 = 0.0;
+    uint dyn_row = 0xffffffffu, dyn_cell = 0xffffffffu;
+    float dyn_W = 0.0, dyn_t = 0.0;
+    uvec3 dyn_det = uvec3(0xffffffffu);
+
+    if (in_stripe)
+    {
+        if (restir_gi)
+            imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], pixel, uvec4(0u));
+        if (restir_spec)
+            imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], pixel, uvec4(0u));
+        uvec4 surf0 = uvec4(0u);
+        if (!wf_primary_vertex_cached(pixel, v, words, guide, surf0))
+        {
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset,
+                vec4(0.0, 0.0, 0.0, (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 0.0 : 1.0));
+        }
+        else
+        {
+            present = true;
+            depth0 = uintBitsToFloat(words.z);
+            wf_ray_mask = wf_path_mask(v.owner);
+            origin = wf_primary_origin(v.p, v.face, v.owner);
+            h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
+
+            uint count = wf_lamp_word(0u);
+            if (unified_di)
+            {
+                uvec2 chg_range = lt2_lights_at(v.p);
+                uint my_flashlight = lt2_changing_flashlight(chg_range);
+                int sun_count = lt2_sun_count();
+
+                if (count > 0u || sun_count > 0 || chg_range.y > 0u)
+                {
+                    uvec4 res0 = lt2_fetch_uint(WF_IMG_DI_RES_CURR, pixel);
+                    depth0 = uintBitsToFloat(surf0.y);
+                    uint M0 = min(res0.w & 0xFFFFu, 16u);
+                    float W0 = uintBitsToFloat(res0.z);
+                    if (isnan(W0) || isinf(W0) || !(W0 > 0.0))
+                        W0 = 0.0;
+                    bool own_verified_clear = (res0.w & WF_DI_RES_FLAG_VERIFIED) != 0u;
+
+                    uint cls0 = res0.x >> 30u;
+                    uint pay0 = res0.x & 0x3FFFFFFFu;
+                    vec2 u0 = unpackUnorm2x16(res0.y);
+                    uint idx0 = 0xffffffffu;
+                    if (cls0 == WF_DI_CLASS_CHANGING)
+                    {
+                        idx0 = wf_changing_id_to_row(pay0);
+                        if (idx0 == my_flashlight)
+                            idx0 = 0xffffffffu;
+                    }
+                    else if (cls0 == WF_DI_CLASS_STATIC || cls0 == WF_DI_CLASS_SUN)
+                    {
+                        idx0 = pay0;
+                    }
+
+                    WfUnifiedEval ev0 = wf_unified_eval_zero();
+                    bool valid0 = (cls0 != WF_DI_CLASS_NONE && idx0 != 0xffffffffu && M0 > 0u && W0 > 0.0) &&
+                        wf_unified_eval(v, cls0, idx0, count, my_flashlight, u0, ev0);
+                    if (!valid0)
+                    {
+                        W0 = 0.0;
+                        cls0 = WF_DI_CLASS_NONE;
+                    }
+
+                    // Unified 3-tap spatial reuse over WF_IMG_DI_RES_CURR reading ONLY
+                    // WF_IMG_DI_SURF_CURR + WF_IMG_DI_RES_CURR (zero neighbor INPUTS/GUIDES fetches)
+                    // with Bitterli 2022 Defensive Pairwise MIS.
+                    const int SPATIAL_TAPS = 3;
+                    bool  nbr_valid[SPATIAL_TAPS];
+                    vec3  nbr_p[SPATIAL_TAPS];
+                    vec3  nbr_face[SPATIAL_TAPS];
+                    vec3  nbr_n[SPATIAL_TAPS];
+                    float nbr_rough[SPATIAL_TAPS];
+                    uint  nbr_M[SPATIAL_TAPS];
+                    uint  nbr_cls[SPATIAL_TAPS];
+                    uint  nbr_idx[SPATIAL_TAPS];
+                    vec2  nbr_u[SPATIAL_TAPS];
+                    float nbr_W[SPATIAL_TAPS];
+                    uint  M_nbr = 0u;
+                    for (int si = 0; si < SPATIAL_TAPS; ++si)
+                    {
+                        nbr_valid[si] = false;
+                        nbr_p[si] = vec3(0.0);
+                        nbr_face[si] = vec3(0.0);
+                        nbr_n[si] = vec3(0.0);
+                        nbr_rough[si] = 0.0;
+                        nbr_M[si] = 0u;
+                        nbr_cls[si] = WF_DI_CLASS_NONE;
+                        nbr_idx[si] = 0xffffffffu;
+                        nbr_u[si] = vec2(0.0);
+                        nbr_W[si] = 0.0;
+                    }
+
+                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+                    {
+                        float base_angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
+                        for (int si = 0; si < SPATIAL_TAPS; ++si)
+                        {
+                            float angle = base_angle + float(si) * (2.0 * LT2_BAKE_PI / float(SPATIAL_TAPS)) +
+                                (wf_random(h) - 0.5) * 0.7;
+                            float radius = 1.5 + 8.5 * sqrt(wf_random(h));
+                            ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
+                            if (all(equal(q, pixel)) || !inside(q, pass.rectangle) || !inside(q, pass.corners))
+                                continue;
+                            uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
+                            if (!wf_di_surf_match(surf0, sn, depth0, v.roughness))
+                                continue;
+                            float rough_n = wf_surf_roughness(sn);
+                            if (v.roughness < 0.35 && abs(rough_n - v.roughness) > 0.20)
+                                continue;
+                            vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
+                            if (abs(dot(pq - v.p, v.face)) > max(0.025, 0.006 * depth0))
+                                continue;
+                            uvec4 rn = lt2_fetch_uint(WF_IMG_DI_RES_CURR, q);
+                            uint Mn = min(rn.w & 0xFFFFu, 16u);
+                            if (Mn == 0u)
+                                continue;
+                            float Wn = uintBitsToFloat(rn.z);
+                            if (isnan(Wn) || isinf(Wn) || !(Wn > 0.0))
+                                Wn = 0.0;
+
+                            vec3 view_n = normalize(pass.camera[0].xyz - pq);
+                            vec3 face_n = lt2_unfold(unpackSnorm2x16(sn.x));
+                            float fv_n = dot(face_n, view_n);
+                            if (fv_n < 0.0)
+                                face_n = wf_surf_two_sided(sn) ? -face_n : normalize(face_n + view_n * (0.02 - fv_n));
+                            vec3 n_n = wf_unpack_bump16(sn.w >> 16u);
+                            float nv_n = dot(n_n, view_n);
+                            if (nv_n <= 0.0)
+                                n_n = normalize(n_n + view_n * (0.02 - nv_n));
+                            if (dot(n_n, face_n) <= 0.0)
+                                n_n = face_n;
+
+                            uint cls_n = rn.x >> 30u;
+                            uint pay_n = rn.x & 0x3FFFFFFFu;
+                            uint idx_n = 0xffffffffu;
+                            if (Wn > 0.0 && cls_n != WF_DI_CLASS_NONE)
+                            {
+                                if (cls_n == WF_DI_CLASS_CHANGING)
+                                {
+                                    idx_n = wf_changing_id_to_row(pay_n);
+                                    if (idx_n == my_flashlight)
+                                        idx_n = 0xffffffffu;
+                                }
+                                else
+                                {
+                                    idx_n = pay_n;
+                                }
+                                if (idx_n == 0xffffffffu)
+                                {
+                                    cls_n = WF_DI_CLASS_NONE;
+                                    Wn = 0.0;
+                                }
+                            }
+                            else
+                            {
+                                cls_n = WF_DI_CLASS_NONE;
+                                Wn = 0.0;
+                            }
+
+                            nbr_valid[si] = true;
+                            nbr_p[si] = pq;
+                            nbr_face[si] = face_n;
+                            nbr_n[si] = n_n;
+                            nbr_rough[si] = rough_n;
+                            nbr_M[si] = Mn;
+                            nbr_cls[si] = cls_n;
+                            nbr_idx[si] = idx_n;
+                            nbr_u[si] = unpackUnorm2x16(rn.y);
+                            nbr_W[si] = Wn;
+                            M_nbr += Mn;
+                        }
+                    }
+
+                    uint chosen_cls = valid0 ? cls0 : WF_DI_CLASS_NONE;
+                    WfUnifiedEval chosen_ev = ev0;
+                    int chosen_src = valid0 ? 0 : -1;
+                    float W_final = valid0 ? W0 : 0.0;
+
+                    if (M_nbr > 0u)
+                    {
+                        float fM0 = float(M0);
+                        float fMnbr = float(M_nbr);
+                        float fMtot = fM0 + fMnbr;
+                        float w_sum = 0.0;
+                        float m0_sum = fM0 / fMtot;
+
+                        for (int si = 0; si < SPATIAL_TAPS; ++si)
+                        {
+                            if (!nbr_valid[si])
+                                continue;
+                            float fMi = float(nbr_M[si]);
+                            PtVertex vq = v;
+                            vq.p = nbr_p[si];
+                            vq.v = normalize(pass.camera[0].xyz - vq.p);
+                            vq.face = nbr_face[si];
+                            vq.n = nbr_n[si];
+                            vq.roughness = nbr_rough[si];
+
+                            if (valid0 && M0 > 0u && W0 > 0.0)
+                            {
+                                WfUnifiedEval ev_q_of_0;
+                                float p_i_of_0 = wf_unified_eval(vq, cls0, idx0, count, my_flashlight, u0, ev_q_of_0)
+                                    ? ev_q_of_0.target : 0.0;
+                                float denom0 = fM0 * ev0.target + fMnbr * p_i_of_0;
+                                m0_sum += (fMi / fMtot) * (denom0 > 0.0 ? (fM0 * ev0.target / denom0) : 1.0);
+                            }
+
+                            if (nbr_cls[si] != WF_DI_CLASS_NONE && nbr_idx[si] != 0xffffffffu && nbr_W[si] > 0.0)
+                            {
+                                WfUnifiedEval ev_0_of_i;
+                                if (wf_unified_eval(v, nbr_cls[si], nbr_idx[si], count, my_flashlight, nbr_u[si], ev_0_of_i))
+                                {
+                                    float ncap = (nbr_cls[si] == WF_DI_CLASS_SUN) ? max(4.0 * ev_0_of_i.bound, 32.0)
+                                        : ((ev_0_of_i.flags & WF_UEV_FLAG_TRANSIENT) != 0u ? max(4.0 * ev_0_of_i.bound, 24.0)
+                                           : min(4.0 * ev_0_of_i.bound, 16.0));
+                                    float Wn_clamped = min(nbr_W[si], ncap / max(ev_0_of_i.target, 1.0e-6));
+                                    WfUnifiedEval ev_i_self;
+                                    float p_i_self = wf_unified_eval(vq, nbr_cls[si], nbr_idx[si], count, my_flashlight, nbr_u[si], ev_i_self)
+                                        ? ev_i_self.target : ev_0_of_i.target;
+                                    float denom_i = fM0 * ev_0_of_i.target + fMnbr * p_i_self;
+                                    float m_i = denom_i > 0.0 ? ((fMi / fMtot) * (fMnbr * p_i_self / denom_i)) : 0.0;
+                                    float w_i = m_i * ev_0_of_i.target * Wn_clamped;
+                                    if (w_i > 0.0 && !isinf(w_i) && !isnan(w_i))
+                                    {
+                                        w_sum += w_i;
+                                        if (wf_random(h) * w_sum < w_i)
+                                        {
+                                            chosen_cls = nbr_cls[si];
+                                            chosen_ev = ev_0_of_i;
+                                            chosen_src = si + 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (valid0 && M0 > 0u && W0 > 0.0 && m0_sum > 0.0)
+                        {
+                            float w0 = m0_sum * ev0.target * W0;
+                            if (w0 > 0.0 && !isinf(w0) && !isnan(w0))
+                            {
+                                w_sum += w0;
+                                if (wf_random(h) * w_sum < w0)
+                                {
+                                    chosen_cls = cls0;
+                                    chosen_ev = ev0;
+                                    chosen_src = 0;
+                                }
+                            }
+                        }
+
+                        W_final = (chosen_src >= 0 && chosen_ev.target > 0.0 && w_sum > 0.0 && !isinf(w_sum) && !isnan(w_sum))
+                            ? (w_sum / chosen_ev.target) : 0.0;
+                    }
+
+                    // At most 1 shadow ray (skipped completely when chosen_src == 0 && own_verified_clear).
+                    if (chosen_src >= 0 && chosen_cls != WF_DI_CLASS_NONE && W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
+                    {
+                        vec3 through = (chosen_src == 0 && own_verified_clear)
+                            ? vec3(1.0)
+                            : wf_unified_visible(v, origin, chosen_cls, chosen_ev);
+                        if (wf_luminance(through) > 0.0)
+                        {
+                            bool is_tr = (chosen_ev.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
+                            if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
+                            {
+                                float max_contrib = (chosen_cls == WF_DI_CLASS_SUN) ? max(4.0 * chosen_ev.bound, 32.0)
+                                    : (is_tr ? max(4.0 * chosen_ev.bound, 24.0) : min(4.0 * chosen_ev.bound, 16.0));
+                                if (W_final * chosen_ev.target > max_contrib)
+                                    W_final = max_contrib / chosen_ev.target;
+                            }
+                            vec3 light_e = chosen_ev.e * W_final * through;
+                            bool back_foliage = (chosen_ev.flags & WF_UEV_FLAG_BACK_FOLIAGE) != 0u;
+                            vec3 ld = light_e * pt_diffuse_share(v, back_foliage ? -chosen_ev.l_dir : chosen_ev.l_dir);
+                            vec3 ls = vec3(0.0);
+                            if ((chosen_ev.flags & WF_UEV_FLAG_ALLOW_SPEC) != 0u && !back_foliage)
+                            {
+                                float emitter_spec = (chosen_cls == WF_DI_CLASS_CHANGING &&
+                                    (chosen_ev.flags & WF_UEV_FLAG_HAS_EMITTER) != 0u)
+                                    ? smoothstep(0.08, 0.30, v.roughness) : 1.0;
+                                if (emitter_spec > 0.0)
+                                {
+                                    PtVertex vs = v;
+                                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
+                                    {
+                                        if (chosen_cls == WF_DI_CLASS_STATIC &&
+                                            (chosen_ev.flags & WF_UEV_FLAG_STILL_LAMP) == 0u)
+                                            vs.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.16);
+                                        else if (chosen_cls == WF_DI_CLASS_CHANGING && W_final > 1.0)
+                                            vs.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.18);
+                                    }
+                                    ls = light_e * pt_specular(vs, chosen_ev.l_dir) * emitter_spec;
+                                }
+                            }
+                            // Roughness- and grazing-aware specular firefly suppression (preserves mirrors <= 0.06).
+                            if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.06)
+                            {
+                                float spec_cap;
+                                if (lt2_first_person(v.owner))
+                                {
+                                    spec_cap = (chosen_cls == WF_DI_CLASS_SUN) ? 4.0
+                                        : clamp(2.0 * chosen_ev.bound, 0.08, 1.8);
+                                }
+                                else if (chosen_cls == WF_DI_CLASS_SUN)
+                                {
+                                    float rough_t = smoothstep(0.08, 0.30, v.roughness);
+                                    float graze_t = smoothstep(0.30, 0.06, max(dot(v.n, v.v), 0.0));
+                                    spec_cap = mix(6.0, 2.5, rough_t) * mix(1.0, 0.70, graze_t);
+                                }
+                                else
+                                {
+                                    float ld_lum = wf_luminance(ld);
+                                    float rough_t = smoothstep(0.08, 0.30, v.roughness);
+                                    float graze_t = smoothstep(0.32, 0.08, max(dot(v.n, v.v), 0.0));
+                                    float max_ceil = is_tr ? mix(3.2, 2.0, rough_t) : mix(2.2, 1.25, rough_t);
+                                    float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
+                                    float ctx_cap = mix(2.0, 1.2, rough_t) * max(chosen_ev.bound, ld_lum * 2.2) * graze_scale;
+                                    spec_cap = clamp(ctx_cap, 0.05, max_ceil * graze_scale);
+                                }
+                                float ls_lum = wf_luminance(ls);
+                                if (ls_lum > spec_cap)
+                                    ls *= spec_cap / ls_lum;
+                            }
+                            diffuse += ld;
+                            specular += ls;
+                            if ((own.seed.w & WF_FLAG_RR) == 0u && lt2_first_person(v.owner) &&
+                                (own.seed.w & WF_FLAG_PLAYABLE) != 0u && chosen_cls == WF_DI_CLASS_CHANGING)
+                                weapon_light += vec2(wf_luminance(ld), wf_luminance(ls));
+                        }
+                    }
+                }
+
+                // Single deterministic player flashlight check (moving narrow cone: 0-1 ray).
+                if (my_flashlight != 0xffffffffu)
+                    wf_eval_changing_light(v, origin, my_flashlight, 1.0, true, false, h,
+                        diffuse, specular, weapon_light);
+            }
+            else
+            {
+            if (count > 0u)
+            {
+                uvec4 res0 = lt2_fetch_uint(WF_IMG_DI_RES_CURR, pixel);
+                depth0 = uintBitsToFloat(surf0.y);
+                uint M0 = res0.w & 0xFFFFu;
+                float W0 = uintBitsToFloat(res0.z);
+                bool own_verified_clear = (res0.w & 0x40000000u) != 0u;
+
+                float w_sum = 0.0, chosen_target = 0.0, chosen_bound = 0.0;
+                uint chosen_k = LT2_BAKE_NO_LAMP;
+                vec2 chosen_u = vec2(0.0);
+                vec3 chosen_f = vec3(0.0), chosen_y = vec3(0.0);
+                int chosen_src = -1;
+
+                if (res0.x != 0u && res0.x <= count && M0 > 0u && W0 > 0.0 && !isinf(W0) && !isnan(W0))
+                {
+                    uint k0 = res0.x - 1u;
+                    vec2 u0 = unpackUnorm2x16(res0.y);
+                    vec3 y0;
+                    float d0, b0;
+                    vec3 f0 = pt_wf_lamp_fast(k0, v.p, v.n, v.face, u0, y0, d0, b0);
+                    float t0 = wf_luminance(f0);
+                    if (t0 > 0.0)
+                        t0 = pt_lamp_target_ris(v, f0, y0, k0);
+                    float w0 = t0 * W0 * float(M0);
+                    if (w0 > 0.0 && !isinf(w0))
+                    {
+                        w_sum = w0;
+                        chosen_k = k0;
+                        chosen_u = u0;
+                        chosen_f = f0;
+                        chosen_y = y0;
+                        chosen_target = t0;
+                        chosen_bound = b0;
+                        chosen_src = 0;
+                    }
+                }
+
+                // Spatial reuse over 3 stratified angular neighbors within a 14-pixel radius
+                // (zero extra shadow rays; crushes multi-lamp ReSTIR color blotches in dense corridors).
+                const int SPATIAL_TAPS = 3;
+                bool nbr_valid[SPATIAL_TAPS];
+                vec3 nbr_p[SPATIAL_TAPS];
+                vec3 nbr_face[SPATIAL_TAPS];
+                vec3 nbr_n[SPATIAL_TAPS];
+                uint nbr_M[SPATIAL_TAPS];
+                uint nbr_k[SPATIAL_TAPS];
+                for (int si = 0; si < SPATIAL_TAPS; ++si)
+                {
+                    nbr_valid[si] = false;
+                    nbr_p[si] = vec3(0.0);
+                    nbr_face[si] = vec3(0.0);
+                    nbr_n[si] = vec3(0.0);
+                    nbr_M[si] = 0u;
+                    nbr_k[si] = LT2_BAKE_NO_LAMP;
+                }
+
+                if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+                {
+                    float base_angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
+                    for (int si = 0; si < SPATIAL_TAPS; ++si)
+                    {
+                        float angle = base_angle + float(si) * (2.0 * LT2_BAKE_PI / float(SPATIAL_TAPS)) +
+                            (wf_random(h) - 0.5) * 0.7;
+                        float radius = 1.5 + 8.5 * sqrt(wf_random(h));
+                        ivec2 q = pixel + ivec2(round(vec2(cos(angle), sin(angle)) * radius));
+                        if (all(equal(q, pixel)) || !inside(q, pass.rectangle) || !inside(q, pass.corners))
+                            continue;
+                        uvec4 sn = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
+                        if (!wf_di_surf_match(surf0, sn, depth0, v.roughness))
+                            continue;
+                        // Reject neighbors across parallel wall seams / doorway steps (prevents
+                        // light leaking & flickering where two surfaces meet at a corner).
+                        vec3 pq = pass.camera[0].xyz + lt2_pixel_ray(q, sn.z) * uintBitsToFloat(sn.y);
+                        if (abs(dot(pq - v.p, v.face)) > max(0.025, 0.006 * depth0))
+                            continue;
+                        uint gx = lt2_fetch_uint(LT2_IMAGE_GUIDES, q).x;
+                        vec3 ng = lt2_unfold(unpackSnorm2x16(gx));
+                        bool bump_ok = dot(ng, ng) < 0.5 || dot(v.n, ng) > (v.roughness < 0.35 ? 0.90 : 0.80);
+                        uvec4 rn = bump_ok ? lt2_fetch_uint(WF_IMG_DI_RES_CURR, q) : uvec4(0u);
+                        uint Mn = min(rn.w & 0xFFFFu, 16u);
+                        if (Mn == 0u)
+                            continue;
+                        float Wn = uintBitsToFloat(rn.z);
+                        if (isnan(Wn) || isinf(Wn) || !(Wn > 0.0))
+                            Wn = 0.0;
+                        vec3 view_n = normalize(pass.camera[0].xyz - pq);
+                        vec3 face_n = lt2_unfold(unpackSnorm2x16(sn.x));
+                        float fv_n = dot(face_n, view_n);
+                        if (fv_n < 0.0)
+                        {
+                            bool two_sided_n = (lt2_fetch_uint(LT2_IMAGE_INPUTS, q).y & LT2_INPUT_CARDS) != 0u;
+                            face_n = two_sided_n ? -face_n : normalize(face_n + view_n * (0.02 - fv_n));
+                        }
+                        vec3 n_n = dot(ng, ng) < 0.5 ? face_n : ng;
+                        float nv_n = dot(n_n, view_n);
+                        if (nv_n <= 0.0)
+                            n_n = normalize(n_n + view_n * (0.02 - nv_n));
+                        if (dot(n_n, face_n) <= 0.0)
+                            n_n = face_n;
+                        nbr_valid[si] = true;
+                        nbr_p[si] = pq;
+                        nbr_face[si] = face_n;
+                        nbr_n[si] = n_n;
+                        nbr_M[si] = Mn;
+
+                        if (rn.x != 0u && rn.x <= count && Wn > 0.0)
+                        {
+                            uint kn = rn.x - 1u;
+                            nbr_k[si] = kn;
+                            vec2 un = unpackUnorm2x16(rn.y);
+                            vec3 yn;
+                            float dn, bn;
+                            vec3 fn = pt_wf_lamp_fast(kn, v.p, v.n, v.face, un, yn, dn, bn);
+                            float tn = wf_luminance(fn);
+                            if (tn > 0.0)
+                            {
+                                tn = pt_lamp_target_ris(v, fn, yn, kn);
+                                Wn = min(Wn, min(4.0 * bn, 16.0) / max(tn, 1.0e-6));
+                            }
+                            float wn = tn * Wn * float(Mn);
+                            if (wn > 0.0 && !isinf(wn))
+                            {
+                                w_sum += wn;
+                                if (wf_random(h) * w_sum < wn)
+                                {
+                                    chosen_k = kn;
+                                    chosen_u = un;
+                                    chosen_f = fn;
+                                    chosen_y = yn;
+                                    chosen_target = tn;
+                                    chosen_bound = bn;
+                                    chosen_src = si + 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (chosen_src >= 0 && chosen_target > 0.0 && w_sum > 0.0)
+                {
+                    vec3 through;
+                    if (chosen_src == 0 && own_verified_clear)
+                    {
+                        through = vec3(1.0);
+                    }
+                    else
+                    {
+                        vec3 ray = chosen_y - origin;
+                        float dist = length(ray);
+                        through = dist > 0.0 ? wf_visible(origin, ray / dist, dist, v.cone) : vec3(0.0);
+                    }
+                    if (wf_luminance(through) > 0.0)
+                    {
+                        float Z = float(M0);
+                        for (int si = 0; si < SPATIAL_TAPS; ++si)
+                        {
+                            if (!nbr_valid[si])
+                                continue;
+                            // Fast MIS skip: if neighbor si won or already holds chosen_k with Wn > 0,
+                            // its target luminance for chosen_k is already known to be > 0 (skips pt_wf_lamp_fast).
+                            if (chosen_src == si + 1 || nbr_k[si] == chosen_k)
+                                Z += float(nbr_M[si]);
+                            else
+                            {
+                                vec3 yn;
+                                float dn, bn;
+                                vec3 fn = pt_wf_lamp_fast(chosen_k, nbr_p[si], nbr_n[si], nbr_face[si], chosen_u, yn, dn, bn);
+                                if (wf_luminance(fn) > 0.0)
+                                    Z += float(nbr_M[si]);
+                            }
+                        }
+                        float W_final = Z > 0.0 ? w_sum / (chosen_target * Z) : 0.0;
+                        if (W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
+                        {
+                            if ((own.seed.w & (WF_FLAG_PLAYABLE | WF_FLAG_DI_HISTORY)) != 0u)
+                            {
+                                float max_contrib = min(4.0 * chosen_bound, 16.0);
+                                if (W_final * chosen_target > max_contrib)
+                                    W_final = max_contrib / chosen_target;
+                            }
+                            vec3 lamp_e = chosen_f * W_final * through;
+                            vec3 to_l = chosen_y - v.p;
+                            if (dot(to_l, to_l) > 0.0)
+                            {
+                                vec3 l = normalize(to_l);
+                                vec3 ld = lamp_e * pt_diffuse_share(v, l);
+                                vec3 ls = vec3(0.0);
+                                uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + chosen_k * 16u + 3u) & 255u;
+                                if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
+                                {
+                                    PtVertex vs = v;
+                                    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && kind != LT2_BAKE_LAMP_STILL && v.roughness > 0.0)
+                                    {
+                                        float r_floor = lt2_first_person(v.owner) ? 0.12 : 0.16;
+                                        vs.roughness = max(v.roughness, r_floor);
+                                    }
+                                    ls = lamp_e * pt_specular(vs, l);
+                                }
+                                if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.06)
+                                {
+                                    float spec_cap;
+                                    if (lt2_first_person(v.owner))
+                                    {
+                                        spec_cap = clamp(2.0 * chosen_bound, 0.08, 1.5);
+                                    }
+                                    else
+                                    {
+                                        float ld_lum = wf_luminance(ld);
+                                        float rough_t = smoothstep(0.08, 0.30, v.roughness);
+                                        float graze_t = smoothstep(0.32, 0.08, max(dot(v.n, v.v), 0.0));
+                                        float graze_scale = mix(1.0, 0.62, graze_t * smoothstep(0.06, 0.16, v.roughness));
+                                        float ctx_cap = mix(2.0, 1.2, rough_t) * max(chosen_bound, ld_lum * 2.2) * graze_scale;
+                                        spec_cap = clamp(ctx_cap, 0.05, mix(2.2, 1.25, rough_t) * graze_scale);
+                                    }
+                                    float ls_lum = wf_luminance(ls);
+                                    if (ls_lum > spec_cap)
+                                        ls *= spec_cap / ls_lum;
+                                }
+                                diffuse += ld;
+                                specular += ls;
+                            }
+                        }
+                    }
+                }
+            }
+
+            wf_direct_suns_and_changing_det(v, origin, h, diffuse, specular, weapon_light,
+                dyn_row, dyn_W, dyn_t, dyn_det, dyn_cell);
+            if (dyn_cell != 0xffffffffu && !lt2_first_person(v.owner))
+            {
+                s_dyn_res[lid] = uvec2(dyn_row, floatBitsToUint(dyn_W));
+                s_dyn_pos[lid] = vec4(v.p, uintBitsToFloat(v.owner));
+                s_dyn_nrm[lid] = uvec2(
+                    packSnorm2x16(wf_oct_encode(v.face)),
+                    wf_pack_bump16(v.n) | (uint(clamp(round(v.roughness * 255.0), 0.0, 255.0)) << 16u));
+                s_dyn_det[lid] = dyn_det;
+                s_dyn_cell[lid] = dyn_cell;
+                if (dyn_row != 0xffffffffu && dyn_W > 0.0)
+                    atomicOr(s_dyn_any, 1u);
+            }
+            }
+        }
+    }
+
+    // Strictly uniform barrier before reading 8x8 tile dynamic tail reservoirs (skipped under UNIFIED_DI).
+    if (!unified_di)
+        barrier();
+
+    if (in_stripe && present)
+    {
+        if (!unified_di)
+        {
+        if (lt2_first_person(v.owner))
+        {
+            // Skip spatial tail reuse on curved glossy FP weapons; evaluate own tail directly.
+            if (dyn_row != 0xffffffffu && dyn_W > 0.0 && dyn_t > 0.0)
+            {
+                float W_fp = min(dyn_W, 8.0);
+                if (W_fp * dyn_t >= 0.0015)
+                    wf_eval_changing_light(v, origin, dyn_row, W_fp, true, true, h,
+                        diffuse, specular, weapon_light);
+            }
+        }
+        else if (s_dyn_any != 0u && dyn_cell != 0xffffffffu)
+        {
+            float own_wsum = (dyn_row != 0xffffffffu && dyn_W > 0.0 && dyn_t > 0.0) ? (dyn_t * dyn_W) : 0.0;
+            float w_sum = own_wsum;
+            uint chosen_row = dyn_row;
+            float chosen_t = dyn_t;
+            int chosen_src = own_wsum > 0.0 ? 0 : -1;
+
+            bool glossy_est = v.roughness < 0.50 && any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+            PtVertex vs = v;
+            vs.roughness = max(v.roughness, 0.20);
+
+            bool d_valid[3];
+            vec3 d_pos[3];
+            vec3 d_face[3];
+            vec3 d_n[3];
+            uint d_row[3];
+            for (int ti = 0; ti < 3; ++ti)
+            {
+                d_valid[ti] = false;
+                d_pos[ti] = vec3(0.0);
+                d_face[ti] = vec3(0.0);
+                d_n[ti] = vec3(0.0);
+                d_row[ti] = 0xffffffffu;
+            }
+
+            ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
+            for (int ti = 0; ti < 3; ++ti)
+            {
+                ivec2 nxy = ivec2(int(wf_next(h) & 7u), int(wf_next(h) & 7u));
+                if (all(equal(nxy, local_xy)))
+                    nxy.x = (nxy.x + 1) & 7;
+                uint nlid = uint(nxy.y * 8 + nxy.x);
+                if (s_dyn_cell[nlid] != dyn_cell)
+                    continue;
+                if (!all(equal(s_dyn_det[nlid], dyn_det)))
+                    continue;
+                vec4 np = s_dyn_pos[nlid];
+                if (floatBitsToUint(np.w) != v.owner)
+                    continue;
+                uvec2 nnrm = s_dyn_nrm[nlid];
+                vec3 nface = lt2_unfold(unpackSnorm2x16(nnrm.x));
+                if (!(dot(v.face, nface) > 0.90))
+                    continue;
+                vec3 nbump = lt2_unfold(unpackSnorm4x8(nnrm.y & 0xFFFFu).xy);
+                float nrough = float((nnrm.y >> 16u) & 0xFFu) * (1.0 / 255.0);
+                if (!(dot(v.n, nbump) >= (v.roughness < 0.35 ? 0.92 : 0.84)))
+                    continue;
+                if (abs(nrough - v.roughness) > 0.25)
+                    continue;
+                if (abs(dot(np.xyz - v.p, v.face)) > max(0.08, 0.015 * depth0))
+                    continue;
+
+                uvec2 nres = s_dyn_res[nlid];
+                uint nrow = nres.x;
+                float nW = uintBitsToFloat(nres.y);
+                d_valid[ti] = true;
+                d_pos[ti] = np.xyz;
+                d_face[ti] = nface;
+                d_n[ti] = nbump;
+                d_row[ti] = nrow;
+                if (nrow == 0xffffffffu || !(nW > 0.0) || isinf(nW) || isnan(nW))
+                    continue;
+
+                float tn = wf_changing_light_est(v, vs, glossy_est, nrow);
+                if (!(tn > 0.0))
+                    continue;
+                float max_nW = min(4.0 * max(own_wsum, 0.25), 12.0) / max(tn, 1.0e-4);
+                nW = min(nW, min(max_nW, 12.0));
+                float wn = tn * nW;
+                if (wn > 0.0 && !isinf(wn))
+                {
+                    w_sum += wn;
+                    if (wf_random(h) * w_sum < wn)
+                    {
+                        chosen_row = nrow;
+                        chosen_t = tn;
+                        chosen_src = ti + 1;
+                    }
+                }
+            }
+
+            if (chosen_src >= 0 && chosen_row != 0xffffffffu && chosen_t > 0.0 && w_sum > 0.0)
+            {
+                float Z = 1.0;
+                Lt2Light cl = lt2_light_record(chosen_row);
+                Lt2LightMore cm = lt2_light_more(chosen_row);
+                for (int ti = 0; ti < 3; ++ti)
+                {
+                    if (!d_valid[ti])
+                        continue;
+                    if (chosen_src == ti + 1 || d_row[ti] == chosen_row)
+                    {
+                        Z += 1.0;
+                    }
+                    else
+                    {
+                        vec3 qn = lt2_light_nearest(cl, d_pos[ti]);
+                        if (dot(d_face[ti], qn - d_pos[ti]) <= 0.0 && cl.extent.x > 0.0)
+                            qn += d_face[ti] * cl.extent.x;
+                        if (wf_luminance(lt2_light_unshadowed(cl, cm, qn, d_pos[ti], d_face[ti], d_n[ti])) > 0.0)
+                            Z += 1.0;
+                    }
+                }
+                float W_final = min(w_sum / (chosen_t * Z), 12.0);
+                if (W_final > 0.0 && !isinf(W_final) && !isnan(W_final))
+                {
+                    bool chosen_glow = (cm.flags & LT2_LIGHT_FLAG_GLOWING) != 0u;
+                    float tail_floor = clamp(0.006 * wf_luminance(diffuse), 0.0015, 0.025);
+                    float p_rr = chosen_glow ? 1.0 : clamp((W_final * chosen_t) / tail_floor, 0.35, 1.0);
+                    if (p_rr >= 1.0 || wf_random(h) < p_rr)
+                    {
+                        W_final = min(W_final / p_rr, 12.0);
+                        wf_eval_changing_light(v, origin, chosen_row, W_final, true, true, h,
+                            diffuse, specular, weapon_light);
+                    }
+                }
+            }
+        }
+        }
+
+        if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
+        if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
+
+        bool rr = (own.seed.w & WF_FLAG_RR) != 0u;
+        bool weapon_history = !rr && lt2_first_person(v.owner) && (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+        float d_alpha = weapon_history ? pt_change_pack(weapon_light) : 0.0;
+        float s_alpha = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? v.roughness : 1.0;
+
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(max(diffuse, vec3(0.0)), d_alpha));
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, vec4(max(specular, vec3(0.0)), s_alpha));
+
+        // Fused bounce ray generation using the PtVertex v and origin already in registers.
+        samples = clamp(own.seed.z, 1u, 3u);
+        bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+        bool pure_mirror = glossy_surface && all(equal(min(v.f0, v.f90), vec3(1.0)));
+        bool first_person = lt2_first_person(v.owner);
+        rough_spec_fold = wf_is_rough_spec_fold(v, glossy_surface, pure_mirror, first_person);
+        bool can_spec = restir_spec && glossy_surface && !pure_mirror && !rough_spec_fold && v.roughness >= 0.08;
+        is_fp_pixel = first_person;
+        vec3 fresnel = glossy_surface ? pt_fresnel(v, dot(v.n, v.v)) : vec3(0.0);
+        if ((own.seed.w & WF_FLAG_AUTO_SPP) != 0u && glossy_surface && !rough_spec_fold)
+        {
+            if (pure_mirror)
+                samples = 1u;
+            else if (can_spec)
+                samples = first_person ? 2u : 1u;
+            else if (first_person)
+                samples = pt_mirror(v) ? 2u : 3u;
+            else if (v.roughness < 0.62)
+            {
+                if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2 || v.roughness < 0.25)
+                    samples = 2u;
+            }
+        }
+
+        if (own.seed.y > 0u)
+        {
+            uint primary_paths = (own.seed.w & WF_FLAG_AUTO_SPP) != 0u ? samples : 1u;
+            float f = max(fresnel.r, max(fresnel.g, fresnel.b));
+            float base_chance = (!glossy_surface || rough_spec_fold) ? 0.0 : pure_mirror ? 1.0 : clamp(f, 0.15, 0.85);
+            gi_eligible = restir_gi && !pure_mirror && !v.foliage;
+            spec_eligible = can_spec;
+            uint pixel_bits = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |
+                (first_person ? WF_RAY_FLAG_FIRST_PERSON : 0u);
+            bool had_glossy = false;
+            bool had_diffuse = false;
+
+            for (uint i = 0u; i < samples; ++i)
+            {
+                uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
+                float chance = base_chance;
+                bool glossy = wf_random(rh) < chance;
+                if (primary_paths > 1u && chance > 0.0 && chance < 1.0)
+                {
+                    uint specular_paths = clamp(uint(float(primary_paths) * chance + 0.5), 1u, primary_paths - 1u);
+                    chance = float(specular_paths) / float(primary_paths);
+                    glossy = i < specular_paths;
+                }
+                if (!glossy && gi_eligible && had_diffuse)
+                    continue;
+                bool delta = glossy && pt_mirror(v);
+                if (glossy && ((delta && (own.seed.w & WF_FLAG_AUTO_SPP) != 0u) || spec_eligible) && had_glossy)
+                    continue;
+                vec3 ray;
+                vec3 weight = vec3(1.0);
+                bool valid = true;
+                if (glossy)
+                {
+                    // Match ReSTIR Glossy's max(v.roughness, 0.10) floor on spec_eligible pixels so the
+                    // VNDF draw, wf_spec_vndf_pdf_pi(), wf_spec_target(), and final shading agree exactly.
+                    float sample_r = spec_eligible ? max(v.roughness, 0.10) : v.roughness;
+                    float alpha = max(sample_r * sample_r, 0.001);
+                    vec2 u_spec = wf_random_pair(rh);
+                    vec3 hv = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, u_spec);
+                    ray = reflect(-v.v, hv);
+                    vec3 shade_n = v.n;
+                    if (dot(v.face, ray) <= 0.0 || dot(shade_n, ray) <= 0.0)
+                    {
+                        // Bumped-normal reflection pointed below the geometric triangle: fall
+                        // back to reflecting around v.face so bumped metal bevels don't drop
+                        // bounce energy into black cracks.
+                        shade_n = v.face;
+                        hv = delta ? v.face : pt_visible_normal(v.v, v.face, alpha, u_spec);
+                        ray = reflect(-v.v, hv);
+                        if (dot(v.face, ray) <= 0.0)
+                        {
+                            hv = v.face;
+                            ray = reflect(-v.v, v.face);
+                        }
+                        float face_r = dot(v.face, ray);
+                        if (face_r < 0.08)
+                            ray = normalize(ray + v.face * (0.08 - face_r));
+                    }
+                    float nv = max(dot(shade_n, v.v), 1.0e-4), nl = max(dot(shade_n, ray), 1.0e-4);
+                    float sv = pt_smith(nv, alpha * alpha), sl = pt_smith(nl, alpha * alpha);
+                    float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
+                    weight = pt_fresnel(v, max(dot(v.v, hv), 0.0)) * (ratio / chance);
+                }
+                else
+                {
+                    bool transmit = v.foliage && samples == 1u && wf_random(rh) < 0.35;
+                    vec3 hemi_n = transmit ? -v.n : v.n;
+                    ray = wf_cosine(hemi_n, wf_random_pair(rh));
+                    if (transmit)
+                    {
+                        origin = v.p - v.face * wf_lift(v.p);
+                        weight = v.diffuse * pt_diffuse_share(v, -ray) / (1.0 - chance);
+                    }
+                    else
+                        weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);
+                    if (dot(transmit ? -v.face : v.face, ray) <= 0.0)
+                        valid = false;
+                }
+                if (!valid || (glossy && dot(v.face, ray) <= 0.0) || all(lessThanEqual(weight, vec3(0.0))) ||
+                    any(isnan(weight)) || any(isinf(weight)))
+                    continue;
+
+                vec3 w_clamped = clamp(weight, vec3(0.0), vec3(65504.0));
+                float glossy_cy = max(v.roughness * v.roughness, min(2.0 / max(float(pass.size.y), 1.0), 0.006));
+                bool first_glossy = glossy && !had_glossy && !(restir_spec && !spec_eligible && glossy_cy >= 0.0064);
+                if (glossy)
+                    had_glossy = true;
+                bool first_diffuse = !glossy && gi_eligible && !had_diffuse;
+                if (first_diffuse)
+                    had_diffuse = true;
+
+                float cy_clamped = clamp(glossy ? glossy_cy : wf_cone_spread(1.0 / LT2_BAKE_PI),
+                    0.0, 65504.0);
+                uint p_flags = pixel_bits |
+                    (glossy ? WF_RAY_FLAG_SPECULAR : 0u) |
+                    (delta ? WF_RAY_FLAG_DELTA : 0u) |
+                    (first_glossy ? WF_RAY_FLAG_FIRST_GLOSSY : 0u) |
+                    (first_diffuse ? WF_RAY_FLAG_FIRST_DIFFUSE : 0u);
+                uvec4 packed_r = uvec4(p_flags, packSnorm2x16(wf_oct_encode(ray)), rh, packHalf2x16(w_clamped.rg));
+                uint packed_w1 = packHalf2x16(vec2(w_clamped.b, cy_clamped));
+                if (ray_count == 0u)
+                {
+                    r0 = packed_r;
+                    r0_w1 = packed_w1;
+                    if (!ray_sort)
+                        ray_bucket = wf_ray_bucket(glossy, delta, v.roughness, ray);
+                }
+                else if (ray_count == 1u) { r1 = packed_r; r1_w1 = packed_w1; }
+                else { r2 = packed_r; r2_w1 = packed_w1; }
+                ray_count++;
+            }
+        }
+    }
+
+    uint local_off = 0u;
+    if (ray_sort)
+    {
+        // Linear workgroup compaction into WF_BUF_RAYS; global 128-bin sort orders trace.comp.
+#ifdef GL_KHR_shader_subgroup_arithmetic
+        uint sg_sum = subgroupAdd(ray_count);
+        uint sg_off = subgroupExclusiveAdd(ray_count);
+        uint sg_base = 0u;
+        if (subgroupElect() && sg_sum > 0u)
+            sg_base = atomicAdd(s_bucket_count[0], sg_sum);
+        sg_base = subgroupBroadcastFirst(sg_base);
+        local_off = sg_base + sg_off;
+#else
+        if (ray_count > 0u)
+            local_off = atomicAdd(s_bucket_count[0], ray_count);
+#endif
+        barrier();
+
+        if (lid == 0u)
+        {
+            uint total = s_bucket_count[0];
+            s_bucket_base[0] = total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], total) : 0u;
+        }
+        barrier();
+    }
+    else
+    {
+        // Compute-SER: Coherent 8-bucket workgroup compaction via subgroup reduction before LDS atomics
+        // (<=8 LDS atomics on Wave64, <=16 on Wave32; s_bucket_count[0..7] was zeroed above).
+#ifdef GL_KHR_shader_subgroup_arithmetic
+        for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
+        {
+            uint c = (ray_count > 0u && ray_bucket == b) ? ray_count : 0u;
+            uint sg_sum = subgroupAdd(c);
+            uint sg_off = subgroupExclusiveAdd(c);
+            uint sg_base = 0u;
+            if (subgroupElect() && sg_sum > 0u)
+                sg_base = atomicAdd(s_bucket_count[b], sg_sum);
+            sg_base = subgroupBroadcastFirst(sg_base);
+            if (ray_count > 0u && ray_bucket == b)
+                local_off = sg_base + sg_off;
+        }
+#else
+        if (ray_count > 0u)
+            local_off = atomicAdd(s_bucket_count[ray_bucket], ray_count);
+#endif
+        barrier();
+
+        if (lid == 0u)
+        {
+            uint total = 0u;
+            for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
+                total += s_bucket_count[b];
+            uint wg_base = total > 0u ? atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], total) : 0u;
+            if (total > 0u)
+                wf_indirect_update(0u, min(wg_base + total, own.wf.z));
+            uint run = wg_base;
+            for (uint b = 0u; b < WF_RAY_BUCKETS; ++b)
+            {
+                s_bucket_base[b] = run;
+                run += s_bucket_count[b];
+            }
+        }
+        barrier();
+    }
+
+    if (in_stripe)
+    {
+        uint first_ray = ray_count > 0u ? ((ray_sort ? s_bucket_base[0] : s_bucket_base[ray_bucket]) + local_off) : 0u;
+        if (first_ray >= own.wf.z)
+            ray_count = 0u;
+        else if (first_ray + ray_count > own.wf.z)
+            ray_count = own.wf.z - first_ray;
+
+        uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
+            uint(pixel.x - pass.rectangle.x);
+        lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx] =
+            (first_ray & 0x00FFFFFFu) | ((ray_count & 0x3u) << 24u) | ((samples & 0x3u) << 26u) |
+            (is_fp_pixel ? (1u << 28u) : 0u) | (gi_eligible ? WF_PMAP_FLAG_GI_ELIGIBLE : 0u) |
+            (spec_eligible ? WF_PMAP_FLAG_SPEC_ELIGIBLE : 0u) |
+            (rough_spec_fold ? WF_PMAP_FLAG_ROUGH_FOLD : 0u);
+
+        if (ray_count > 0u)
+        {
+            uint ox = floatBitsToUint(origin.x);
+            uint oy = floatBitsToUint(origin.y);
+            uint oz = floatBitsToUint(origin.z);
+            wf_ray_write_packed(first_ray + 0u, ox, oy, oz, r0, r0_w1);
+            if (ray_count >= 2u) wf_ray_write_packed(first_ray + 1u, ox, oy, oz, r1, r1_w1);
+            if (ray_count >= 3u) wf_ray_write_packed(first_ray + 2u, ox, oy, oz, r2, r2_w1);
+            if (ray_sort)
+            {
+                atomicAdd(s_hist[wf_ray_sort_bin(r0.x, r0.y)], 1u);
+                if (ray_count >= 2u) atomicAdd(s_hist[wf_ray_sort_bin(r1.x, r1.y)], 1u);
+                if (ray_count >= 3u) atomicAdd(s_hist[wf_ray_sort_bin(r2.x, r2.y)], 1u);
+            }
+        }
+    }
+
+    if (ray_sort)
+    {
+        barrier();
+        uint c0 = s_hist[lid];
+        if (c0 > 0u)
+            atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_SORT_HIST_BASE + lid], c0);
+        uint c1 = s_hist[lid + 64u];
+        if (c1 > 0u)
+            atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_SORT_HIST_BASE + lid + 64u], c1);
+    }
+}

@@ -1,0 +1,46 @@
+// Wavefront PT helper: 1-thread indirect dispatch argument finalizer.
+// Eliminates hundreds of thousands of contended global atomicMax calls per frame
+// from raygen.comp and trace.comp.
+// own.wf.x == 0: finalize trace.comp indirect args (words[0..2]) from ray count (words[3]), 128-wide.
+// own.wf.x == 1: finalize shade_bsp (words[4..6]) & shade_model (words[8..10]) from words[7] & words[11], 64-wide.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void write_indirect(uint base_word, uint total_items, uint wg_shift)
+{
+    if (total_items == 0u)
+    {
+        lt2_buffers[WF_BUF_COUNTS].words[base_word + 0u] = 0u;
+        lt2_buffers[WF_BUF_COUNTS].words[base_word + 1u] = 0u;
+        lt2_buffers[WF_BUF_COUNTS].words[base_word + 2u] = 0u;
+        return;
+    }
+    uint mask = (1u << wg_shift) - 1u;
+    uint groups = (total_items + mask) >> wg_shift;
+    uint gx = min(groups, 65535u);
+    uint gy = (groups + 65534u) / 65535u;
+    lt2_buffers[WF_BUF_COUNTS].words[base_word + 0u] = gx;
+    lt2_buffers[WF_BUF_COUNTS].words[base_word + 1u] = gy;
+    lt2_buffers[WF_BUF_COUNTS].words[base_word + 2u] = 1u;
+}
+
+void main()
+{
+    if (own.wf.x == 0u)
+    {
+        uint total_rays = min(lt2_buffers[WF_BUF_COUNTS].words[3], own.wf.z);
+        write_indirect(0u, total_rays, 6u); // 64-wide workgroups for trace.comp
+    }
+    else
+    {
+        uint total_bsp = min(lt2_buffers[WF_BUF_COUNTS].words[7], own.wf.z);
+        uint total_model = min(lt2_buffers[WF_BUF_COUNTS].words[11], own.wf.w);
+        write_indirect(4u, total_bsp, 6u);   // 64-wide workgroups for shade_bsp.comp
+        write_indirect(8u, total_model, 6u); // 64-wide workgroups for shade_model.comp
+    }
+}

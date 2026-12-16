@@ -209,6 +209,1631 @@ sides are heard as two parts of a body, not one sound twice, each at
 #define RESAMPLER_ALIGNED
 #endif
 
+/* Upgrade #4A: 64-tap minimum-phase FIR HRTF grid (11 elevations -75..+75
+every 15 degrees + 2 poles, 25 azimuths 0..180 every 7.5 degrees = 277
+directions) and Upgrade #4B: 1st-Order Ambisonics (FOA) 96-tap binaural FIR */
+#define HRTF_FIR_TAPS 64
+#define HRTF_FIR_ELEVATIONS 11
+#define HRTF_FIR_AZIMUTHS 25
+#define HRTF_FIR_FFT 512
+#define FOA_HRTF_TAPS 96
+typedef char hrtf_fir_taps_eq_frames[HRTF_FIR_TAPS == HRTF_FRAMES ? 1 : -1];
+
+/* Upgrade #4C: portable 4-wide SIMD plus explicit 3-tier SIMD backends
+(x86-64 runtime-dispatched AVX2 + baseline SSE2, ARM64 NEON, scalar fallback).
+All headers live after #define OUTPUT_RATE so tools/harness/tests/test_mixer.py
+picks them up when slicing the mixer. */
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12)
+#define DSP_HAVE_SIMD 1
+typedef float dsp_v4f __attribute__((vector_size(16)));
+typedef float dsp_v4fu __attribute__((vector_size(16), aligned(4)));
+typedef int32_t dsp_v4i __attribute__((vector_size(16)));
+typedef uint32_t dsp_v4u __attribute__((vector_size(16)));
+
+static dsp_v4f dsp_splat4(float value)
+{
+	dsp_v4f result = { value, value, value, value };
+
+	return result;
+}
+
+static dsp_v4f dsp_set4(float a, float b, float c, float d)
+{
+	dsp_v4f result = { a, b, c, d };
+
+	return result;
+}
+
+static dsp_v4f dsp_loadu4(const float *pointer)
+{
+	dsp_v4f value;
+
+	memcpy(&value, pointer, sizeof(value));
+	return value;
+}
+
+static void dsp_storeu4(float *pointer, dsp_v4f value)
+{
+	memcpy(pointer, &value, sizeof(value));
+}
+
+/* flush_denormal's four at once: any lane with |x| < 1e-20f becomes +0.0f
+(bit-identical to _mm_andnot_ps(_mm_cmplt_ps(abs, 1e-20f), value)) */
+static dsp_v4f dsp_flush4(dsp_v4f value)
+{
+	dsp_v4u bits, abs_mask = { 0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu };
+	dsp_v4f size, tiny = { 1.0e-20f, 1.0e-20f, 1.0e-20f, 1.0e-20f };
+	dsp_v4i is_small;
+
+	memcpy(&bits, &value, sizeof(bits));
+	bits &= abs_mask;
+	memcpy(&size, &bits, sizeof(size));
+	is_small = (size < tiny);
+	memcpy(&bits, &value, sizeof(bits));
+	bits &= ~(dsp_v4u)is_small;
+	memcpy(&value, &bits, sizeof(value));
+	return value;
+}
+#else
+#define DSP_HAVE_SIMD 0
+#endif
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#define DSP_HAVE_SSE2 1
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define DSP_HAVE_AVX2 1
+#else
+#define DSP_HAVE_AVX2 0
+#endif
+#define DSP_HAVE_NEON 0
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define DSP_HAVE_SSE2 0
+#define DSP_HAVE_AVX2 0
+#define DSP_HAVE_NEON 1
+#else
+#define DSP_HAVE_SSE2 0
+#define DSP_HAVE_AVX2 0
+#define DSP_HAVE_NEON 0
+#endif
+
+#if DSP_HAVE_AVX2
+/* X32-safe runtime AVX2 detection via inline cpuid + xgetbv(0) (never calls
+__builtin_cpu_supports, needs no libgcc, touches no %fs/%gs; matches acoustic.c) */
+static int dsp_cpu_has_avx2(void)
+{
+	static int cached = -1;
+	int state = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+	uint32_t eax, ebx, ecx, edx;
+	int result = 0;
+
+	if (state >= 0)
+		return state;
+	__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+	if (eax >= 7u)
+	{
+		__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+		if ((ecx & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))
+		{
+			/* xgetbv(0): check OS enabled XMM (bit 1) + YMM (bit 2) state */
+			__asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0u));
+			if ((eax & 0x6u) == 0x6u)
+			{
+				__asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+				result = (ebx & (1u << 5)) != 0u ? 1 : 0;
+			}
+		}
+	}
+	__atomic_store_n(&cached, result, __ATOMIC_RELAXED);
+	return result;
+}
+
+static float __attribute__((target("avx2"))) dsp_hsum8_avx2(__m256 v)
+{
+	__m128 lo = _mm256_castps256_ps128(v);
+	__m128 hi = _mm256_extractf128_ps(v, 1);
+	__m128 s = _mm_add_ps(lo, hi);
+	__m128 s2 = _mm_add_ps(s, _mm_movehl_ps(s, s));
+	__m128 sh = _mm_shuffle_ps(s2, s2, 1);
+
+	return _mm_cvtss_f32(_mm_add_ss(s2, sh));
+}
+
+static __m128 __attribute__((target("avx2"))) dsp_hsum4x8_avx2(__m256 a, __m256 b, __m256 c, __m256 d)
+{
+	__m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+	__m128 s1 = _mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps(b, 1));
+	__m128 s2 = _mm_add_ps(_mm256_castps256_ps128(c), _mm256_extractf128_ps(c, 1));
+	__m128 s3 = _mm_add_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1));
+
+	_MM_TRANSPOSE4_PS(s0, s1, s2, s3);
+	return _mm_add_ps(_mm_add_ps(s0, s1), _mm_add_ps(s2, s3));
+}
+
+static __m256 __attribute__((target("avx2"))) dsp_flush8_avx2(__m256 value, __m256 abs_mask, __m256 tiny)
+{
+	__m256 size = _mm256_and_ps(value, abs_mask);
+	__m256 small = _mm256_cmp_ps(size, tiny, _CMP_LT_OQ);
+
+	return _mm256_andnot_ps(small, value);
+}
+
+/* 4-frame blocked dual-ear FIR convolution (AVX2, non-fused): loads each 8-tap
+filter chunk once for 4 consecutive frames and shares input x across both ears */
+static void __attribute__((target("avx2"))) dsp_fir2_block_avx2(const float *in, const float *h0, const float *h1,
+	float *out0, float *out1, unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m256 l0 = _mm256_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m256 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m256 vh0 = _mm256_loadu_ps(h0 + k);
+			__m256 vh1 = _mm256_loadu_ps(h1 + k);
+			__m256 vx;
+
+			vx = _mm256_loadu_ps(x0 + k);
+			l0 = _mm256_add_ps(l0, _mm256_mul_ps(vx, vh0));
+			r0 = _mm256_add_ps(r0, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 1 + k);
+			l1 = _mm256_add_ps(l1, _mm256_mul_ps(vx, vh0));
+			r1 = _mm256_add_ps(r1, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 2 + k);
+			l2 = _mm256_add_ps(l2, _mm256_mul_ps(vx, vh0));
+			r2 = _mm256_add_ps(r2, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 3 + k);
+			l3 = _mm256_add_ps(l3, _mm256_mul_ps(vx, vh0));
+			r3 = _mm256_add_ps(r3, _mm256_mul_ps(vx, vh1));
+		}
+		_mm_storeu_ps(out0 + f, dsp_hsum4x8_avx2(l0, l1, l2, l3));
+		_mm_storeu_ps(out1 + f, dsp_hsum4x8_avx2(r0, r1, r2, r3));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					out0[f + (unsigned long)j] += xv * c0;
+					out1[f + (unsigned long)j] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m256 s0a = _mm256_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 16 <= taps; k += 16)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+			__m256 xb = _mm256_loadu_ps(x + k + 8);
+
+			s0a = _mm256_add_ps(s0a, _mm256_mul_ps(xa, _mm256_loadu_ps(h0 + k)));
+			s1a = _mm256_add_ps(s1a, _mm256_mul_ps(xa, _mm256_loadu_ps(h1 + k)));
+			s0b = _mm256_add_ps(s0b, _mm256_mul_ps(xb, _mm256_loadu_ps(h0 + k + 8)));
+			s1b = _mm256_add_ps(s1b, _mm256_mul_ps(xb, _mm256_loadu_ps(h1 + k + 8)));
+		}
+		for (; k + 8 <= taps; k += 8)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+
+			s0a = _mm256_add_ps(s0a, _mm256_mul_ps(xa, _mm256_loadu_ps(h0 + k)));
+			s1a = _mm256_add_ps(s1a, _mm256_mul_ps(xa, _mm256_loadu_ps(h1 + k)));
+		}
+		o0 = dsp_hsum8_avx2(_mm256_add_ps(s0a, s0b));
+		o1 = dsp_hsum8_avx2(_mm256_add_ps(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		out0[f] = o0;
+		out1[f] = o1;
+	}
+}
+
+/* 4-frame blocked dual-ear FIR accumulating into interleaved stereo output */
+static void __attribute__((target("avx2"))) dsp_fir2_accum_interleaved_avx2(const float *in, const float *h0,
+	const float *h1, float *output, unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m256 l0 = _mm256_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m256 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+		__m128 res_l, res_r, p0, p1;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m256 vh0 = _mm256_loadu_ps(h0 + k);
+			__m256 vh1 = _mm256_loadu_ps(h1 + k);
+			__m256 vx;
+
+			vx = _mm256_loadu_ps(x0 + k);
+			l0 = _mm256_add_ps(l0, _mm256_mul_ps(vx, vh0));
+			r0 = _mm256_add_ps(r0, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 1 + k);
+			l1 = _mm256_add_ps(l1, _mm256_mul_ps(vx, vh0));
+			r1 = _mm256_add_ps(r1, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 2 + k);
+			l2 = _mm256_add_ps(l2, _mm256_mul_ps(vx, vh0));
+			r2 = _mm256_add_ps(r2, _mm256_mul_ps(vx, vh1));
+			vx = _mm256_loadu_ps(x0 + 3 + k);
+			l3 = _mm256_add_ps(l3, _mm256_mul_ps(vx, vh0));
+			r3 = _mm256_add_ps(r3, _mm256_mul_ps(vx, vh1));
+		}
+		res_l = dsp_hsum4x8_avx2(l0, l1, l2, l3);
+		res_r = dsp_hsum4x8_avx2(r0, r1, r2, r3);
+		p0 = _mm_unpacklo_ps(res_l, res_r);
+		p1 = _mm_unpackhi_ps(res_l, res_r);
+		_mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), p0));
+		_mm_storeu_ps(dst + 4, _mm_add_ps(_mm_loadu_ps(dst + 4), p1));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					dst[j * 2] += xv * c0;
+					dst[j * 2 + 1] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m256 s0a = _mm256_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 16 <= taps; k += 16)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+			__m256 xb = _mm256_loadu_ps(x + k + 8);
+
+			s0a = _mm256_add_ps(s0a, _mm256_mul_ps(xa, _mm256_loadu_ps(h0 + k)));
+			s1a = _mm256_add_ps(s1a, _mm256_mul_ps(xa, _mm256_loadu_ps(h1 + k)));
+			s0b = _mm256_add_ps(s0b, _mm256_mul_ps(xb, _mm256_loadu_ps(h0 + k + 8)));
+			s1b = _mm256_add_ps(s1b, _mm256_mul_ps(xb, _mm256_loadu_ps(h1 + k + 8)));
+		}
+		for (; k + 8 <= taps; k += 8)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+
+			s0a = _mm256_add_ps(s0a, _mm256_mul_ps(xa, _mm256_loadu_ps(h0 + k)));
+			s1a = _mm256_add_ps(s1a, _mm256_mul_ps(xa, _mm256_loadu_ps(h1 + k)));
+		}
+		o0 = dsp_hsum8_avx2(_mm256_add_ps(s0a, s0b));
+		o1 = dsp_hsum8_avx2(_mm256_add_ps(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+/* single-pass 4-filter crossfaded FIR sharing input loads across old & new ears */
+static void __attribute__((target("avx2"))) dsp_fir4_crossfade_block_avx2(const float *in, const float *old0,
+	const float *old1, const float *new0, const float *new1, float *out0, float *out1, unsigned long frames,
+	float share, int taps)
+{
+	unsigned long f;
+	int k;
+
+	for (f = 0; f < frames; f++)
+	{
+		__m256 so0a = _mm256_setzero_ps(), so0b = so0a, so1a = so0a, so1b = so0a;
+		__m256 sn0a = so0a, sn0b = so0a, sn1a = so0a, sn1b = so0a;
+		const float *x = in + f;
+		float o0, o1, n0, n1, alpha = (float)(f + 1) * share, inv = 1.0f - alpha;
+
+		for (k = 0; k + 16 <= taps; k += 16)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+			__m256 xb = _mm256_loadu_ps(x + k + 8);
+
+			so0a = _mm256_add_ps(so0a, _mm256_mul_ps(xa, _mm256_loadu_ps(old0 + k)));
+			so1a = _mm256_add_ps(so1a, _mm256_mul_ps(xa, _mm256_loadu_ps(old1 + k)));
+			sn0a = _mm256_add_ps(sn0a, _mm256_mul_ps(xa, _mm256_loadu_ps(new0 + k)));
+			sn1a = _mm256_add_ps(sn1a, _mm256_mul_ps(xa, _mm256_loadu_ps(new1 + k)));
+			so0b = _mm256_add_ps(so0b, _mm256_mul_ps(xb, _mm256_loadu_ps(old0 + k + 8)));
+			so1b = _mm256_add_ps(so1b, _mm256_mul_ps(xb, _mm256_loadu_ps(old1 + k + 8)));
+			sn0b = _mm256_add_ps(sn0b, _mm256_mul_ps(xb, _mm256_loadu_ps(new0 + k + 8)));
+			sn1b = _mm256_add_ps(sn1b, _mm256_mul_ps(xb, _mm256_loadu_ps(new1 + k + 8)));
+		}
+		for (; k + 8 <= taps; k += 8)
+		{
+			__m256 xa = _mm256_loadu_ps(x + k);
+
+			so0a = _mm256_add_ps(so0a, _mm256_mul_ps(xa, _mm256_loadu_ps(old0 + k)));
+			so1a = _mm256_add_ps(so1a, _mm256_mul_ps(xa, _mm256_loadu_ps(old1 + k)));
+			sn0a = _mm256_add_ps(sn0a, _mm256_mul_ps(xa, _mm256_loadu_ps(new0 + k)));
+			sn1a = _mm256_add_ps(sn1a, _mm256_mul_ps(xa, _mm256_loadu_ps(new1 + k)));
+		}
+		o0 = dsp_hsum8_avx2(_mm256_add_ps(so0a, so0b));
+		o1 = dsp_hsum8_avx2(_mm256_add_ps(so1a, so1b));
+		n0 = dsp_hsum8_avx2(_mm256_add_ps(sn0a, sn0b));
+		n1 = dsp_hsum8_avx2(_mm256_add_ps(sn1a, sn1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * old0[k];
+			o1 += xv * old1[k];
+			n0 += xv * new0[k];
+			n1 += xv * new1[k];
+		}
+		out0[f] = o0 * inv + n0 * alpha;
+		out1[f] = o1 * inv + n1 * alpha;
+	}
+}
+
+/* 4-frame blocked 2x2 MIMO crosstalk canceller FIR (AVX2) */
+static void __attribute__((target("avx2"))) dsp_transaural_block_avx2(const float *x0, const float *x1,
+	const float *h00, const float *h01, const float *h10, const float *h11, float *output, unsigned long frames,
+	int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m256 l0 = _mm256_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m256 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		__m128 res_l, res_r, out_lo, out_hi;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m256 vh00 = _mm256_loadu_ps(h00 + k), vh10 = _mm256_loadu_ps(h10 + k);
+			__m256 vh01 = _mm256_loadu_ps(h01 + k), vh11 = _mm256_loadu_ps(h11 + k);
+			__m256 vx;
+
+			vx = _mm256_loadu_ps(p0 + k);
+			l0 = _mm256_add_ps(l0, _mm256_mul_ps(vx, vh00));
+			r0 = _mm256_add_ps(r0, _mm256_mul_ps(vx, vh10));
+			vx = _mm256_loadu_ps(p0 + 1 + k);
+			l1 = _mm256_add_ps(l1, _mm256_mul_ps(vx, vh00));
+			r1 = _mm256_add_ps(r1, _mm256_mul_ps(vx, vh10));
+			vx = _mm256_loadu_ps(p0 + 2 + k);
+			l2 = _mm256_add_ps(l2, _mm256_mul_ps(vx, vh00));
+			r2 = _mm256_add_ps(r2, _mm256_mul_ps(vx, vh10));
+			vx = _mm256_loadu_ps(p0 + 3 + k);
+			l3 = _mm256_add_ps(l3, _mm256_mul_ps(vx, vh00));
+			r3 = _mm256_add_ps(r3, _mm256_mul_ps(vx, vh10));
+
+			vx = _mm256_loadu_ps(p1 + k);
+			l0 = _mm256_add_ps(l0, _mm256_mul_ps(vx, vh01));
+			r0 = _mm256_add_ps(r0, _mm256_mul_ps(vx, vh11));
+			vx = _mm256_loadu_ps(p1 + 1 + k);
+			l1 = _mm256_add_ps(l1, _mm256_mul_ps(vx, vh01));
+			r1 = _mm256_add_ps(r1, _mm256_mul_ps(vx, vh11));
+			vx = _mm256_loadu_ps(p1 + 2 + k);
+			l2 = _mm256_add_ps(l2, _mm256_mul_ps(vx, vh01));
+			r2 = _mm256_add_ps(r2, _mm256_mul_ps(vx, vh11));
+			vx = _mm256_loadu_ps(p1 + 3 + k);
+			l3 = _mm256_add_ps(l3, _mm256_mul_ps(vx, vh01));
+			r3 = _mm256_add_ps(r3, _mm256_mul_ps(vx, vh11));
+		}
+		res_l = dsp_hsum4x8_avx2(l0, l1, l2, l3);
+		res_r = dsp_hsum4x8_avx2(r0, r1, r2, r3);
+		out_lo = _mm_unpacklo_ps(res_l, res_r);
+		out_hi = _mm_unpackhi_ps(res_l, res_r);
+		_mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), out_lo));
+		_mm_storeu_ps(dst + 4, _mm_add_ps(_mm_loadu_ps(dst + 4), out_hi));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c00 = h00[k], c01 = h01[k], c10 = h10[k], c11 = h11[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float a = p0[j + k], b = p1[j + k];
+
+					dst[j * 2] += a * c00 + b * c01;
+					dst[j * 2 + 1] += a * c10 + b * c11;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m256 s0 = _mm256_setzero_ps(), s1 = s0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m256 v0 = _mm256_loadu_ps(p0 + k), v1 = _mm256_loadu_ps(p1 + k);
+
+			s0 = _mm256_add_ps(s0, _mm256_add_ps(_mm256_mul_ps(v0, _mm256_loadu_ps(h00 + k)),
+				_mm256_mul_ps(v1, _mm256_loadu_ps(h01 + k))));
+			s1 = _mm256_add_ps(s1, _mm256_add_ps(_mm256_mul_ps(v0, _mm256_loadu_ps(h10 + k)),
+				_mm256_mul_ps(v1, _mm256_loadu_ps(h11 + k))));
+		}
+		o0 = dsp_hsum8_avx2(s0);
+		o1 = dsp_hsum8_avx2(s1);
+		for (; k < taps; k++)
+		{
+			float a = p0[k], b = p1[k];
+
+			o0 += a * h00[k] + b * h01[k];
+			o1 += a * h10[k] + b * h11[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+static float __attribute__((target("avx2"))) dsp_resampler_dot_avx2(const float *frames, const float *weights,
+	const float *deltas, float blend, int taps)
+{
+	__m256 sum = _mm256_setzero_ps();
+	__m256 vb = _mm256_set1_ps(blend);
+	int tap;
+
+	for (tap = 0; tap + 8 <= taps; tap += 8)
+	{
+		__m256 w = _mm256_add_ps(_mm256_loadu_ps(weights + tap),
+			_mm256_mul_ps(_mm256_loadu_ps(deltas + tap), vb));
+
+		sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(frames + tap), w));
+	}
+	return dsp_hsum8_avx2(sum);
+}
+
+static void __attribute__((target("avx2"))) dsp_resampler_dot2_avx2(const float *left_frames, const float *right_frames,
+	const float *weights, const float *deltas, float blend, int taps, float *left, float *right)
+{
+	__m256 ls = _mm256_setzero_ps(), rs = ls;
+	__m256 vb = _mm256_set1_ps(blend);
+	int tap;
+
+	for (tap = 0; tap + 8 <= taps; tap += 8)
+	{
+		__m256 w = _mm256_add_ps(_mm256_loadu_ps(weights + tap),
+			_mm256_mul_ps(_mm256_loadu_ps(deltas + tap), vb));
+
+		ls = _mm256_add_ps(ls, _mm256_mul_ps(_mm256_loadu_ps(left_frames + tap), w));
+		rs = _mm256_add_ps(rs, _mm256_mul_ps(_mm256_loadu_ps(right_frames + tap), w));
+	}
+	*left = dsp_hsum8_avx2(ls);
+	*right = dsp_hsum8_avx2(rs);
+}
+
+static void __attribute__((target("avx2"))) dsp_blend2_avx2(const float *a0, const float *b0, const float *a1,
+	const float *b1, float *out0, float *out1, float t, int count)
+{
+	__m256 vt = _mm256_set1_ps(t);
+	int i;
+
+	for (i = 0; i + 8 <= count; i += 8)
+	{
+		__m256 la = _mm256_loadu_ps(a0 + i), lb = _mm256_loadu_ps(b0 + i);
+		__m256 ra = _mm256_loadu_ps(a1 + i), rb = _mm256_loadu_ps(b1 + i);
+
+		_mm256_storeu_ps(out0 + i, _mm256_add_ps(la, _mm256_mul_ps(_mm256_sub_ps(lb, la), vt)));
+		_mm256_storeu_ps(out1 + i, _mm256_add_ps(ra, _mm256_mul_ps(_mm256_sub_ps(rb, ra), vt)));
+	}
+	for (; i < count; i++)
+	{
+		out0[i] = a0[i] + (b0[i] - a0[i]) * t;
+		out1[i] = a1[i] + (b1[i] - a1[i]) * t;
+	}
+}
+
+static void __attribute__((target("avx2"))) dsp_add_block_avx2(float *dst, const float *src, unsigned long count)
+{
+	unsigned long i = 0;
+
+	for (; i + 16 <= count; i += 16)
+	{
+		_mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+		_mm256_storeu_ps(dst + i + 8, _mm256_add_ps(_mm256_loadu_ps(dst + i + 8), _mm256_loadu_ps(src + i + 8)));
+	}
+	for (; i + 8 <= count; i += 8)
+		_mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+	for (; i < count; i++)
+		dst[i] += src[i];
+}
+
+static void __attribute__((target("avx2"))) dsp_mac_const_block_avx2(float *dst, const float *src, float gain,
+	unsigned long count)
+{
+	__m256 vg = _mm256_set1_ps(gain);
+	unsigned long i = 0;
+
+	for (; i + 16 <= count; i += 16)
+	{
+		_mm256_storeu_ps(dst + i,
+			_mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_mul_ps(_mm256_loadu_ps(src + i), vg)));
+		_mm256_storeu_ps(dst + i + 8,
+			_mm256_add_ps(_mm256_loadu_ps(dst + i + 8), _mm256_mul_ps(_mm256_loadu_ps(src + i + 8), vg)));
+	}
+	for (; i + 8 <= count; i += 8)
+		_mm256_storeu_ps(dst + i,
+			_mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_mul_ps(_mm256_loadu_ps(src + i), vg)));
+	for (; i < count; i++)
+		dst[i] += src[i] * gain;
+}
+#endif
+
+#if DSP_HAVE_SSE2
+static float dsp_hsum4_sse2(__m128 v)
+{
+	__m128 hi = _mm_movehl_ps(v, v);
+	__m128 s = _mm_add_ps(v, hi);
+	__m128 sh = _mm_shuffle_ps(s, s, 1);
+
+	return _mm_cvtss_f32(_mm_add_ss(s, sh));
+}
+
+static __m128 dsp_hsum4x4_sse2(__m128 a, __m128 b, __m128 c, __m128 d)
+{
+	_MM_TRANSPOSE4_PS(a, b, c, d);
+	return _mm_add_ps(_mm_add_ps(a, b), _mm_add_ps(c, d));
+}
+
+static __m128 dsp_flush4_sse2(__m128 value, __m128 abs_mask, __m128 tiny)
+{
+	__m128 size = _mm_and_ps(value, abs_mask);
+	__m128 small = _mm_cmplt_ps(size, tiny);
+
+	return _mm_andnot_ps(small, value);
+}
+
+static void dsp_fir2_block_sse2(const float *in, const float *h0, const float *h1, float *out0, float *out1,
+	unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m128 l0 = _mm_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m128 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			__m128 vh0 = _mm_loadu_ps(h0 + k);
+			__m128 vh1 = _mm_loadu_ps(h1 + k);
+			__m128 vx;
+
+			vx = _mm_loadu_ps(x0 + k);
+			l0 = _mm_add_ps(l0, _mm_mul_ps(vx, vh0));
+			r0 = _mm_add_ps(r0, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 1 + k);
+			l1 = _mm_add_ps(l1, _mm_mul_ps(vx, vh0));
+			r1 = _mm_add_ps(r1, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 2 + k);
+			l2 = _mm_add_ps(l2, _mm_mul_ps(vx, vh0));
+			r2 = _mm_add_ps(r2, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 3 + k);
+			l3 = _mm_add_ps(l3, _mm_mul_ps(vx, vh0));
+			r3 = _mm_add_ps(r3, _mm_mul_ps(vx, vh1));
+		}
+		_mm_storeu_ps(out0 + f, dsp_hsum4x4_sse2(l0, l1, l2, l3));
+		_mm_storeu_ps(out1 + f, dsp_hsum4x4_sse2(r0, r1, r2, r3));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					out0[f + (unsigned long)j] += xv * c0;
+					out1[f + (unsigned long)j] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m128 s0a = _mm_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+			__m128 xb = _mm_loadu_ps(x + k + 4);
+
+			s0a = _mm_add_ps(s0a, _mm_mul_ps(xa, _mm_loadu_ps(h0 + k)));
+			s1a = _mm_add_ps(s1a, _mm_mul_ps(xa, _mm_loadu_ps(h1 + k)));
+			s0b = _mm_add_ps(s0b, _mm_mul_ps(xb, _mm_loadu_ps(h0 + k + 4)));
+			s1b = _mm_add_ps(s1b, _mm_mul_ps(xb, _mm_loadu_ps(h1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+
+			s0a = _mm_add_ps(s0a, _mm_mul_ps(xa, _mm_loadu_ps(h0 + k)));
+			s1a = _mm_add_ps(s1a, _mm_mul_ps(xa, _mm_loadu_ps(h1 + k)));
+		}
+		o0 = dsp_hsum4_sse2(_mm_add_ps(s0a, s0b));
+		o1 = dsp_hsum4_sse2(_mm_add_ps(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		out0[f] = o0;
+		out1[f] = o1;
+	}
+}
+
+static void dsp_fir2_accum_interleaved_sse2(const float *in, const float *h0, const float *h1, float *output,
+	unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m128 l0 = _mm_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m128 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+		__m128 res_l, res_r, p0, p1;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			__m128 vh0 = _mm_loadu_ps(h0 + k);
+			__m128 vh1 = _mm_loadu_ps(h1 + k);
+			__m128 vx;
+
+			vx = _mm_loadu_ps(x0 + k);
+			l0 = _mm_add_ps(l0, _mm_mul_ps(vx, vh0));
+			r0 = _mm_add_ps(r0, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 1 + k);
+			l1 = _mm_add_ps(l1, _mm_mul_ps(vx, vh0));
+			r1 = _mm_add_ps(r1, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 2 + k);
+			l2 = _mm_add_ps(l2, _mm_mul_ps(vx, vh0));
+			r2 = _mm_add_ps(r2, _mm_mul_ps(vx, vh1));
+			vx = _mm_loadu_ps(x0 + 3 + k);
+			l3 = _mm_add_ps(l3, _mm_mul_ps(vx, vh0));
+			r3 = _mm_add_ps(r3, _mm_mul_ps(vx, vh1));
+		}
+		res_l = dsp_hsum4x4_sse2(l0, l1, l2, l3);
+		res_r = dsp_hsum4x4_sse2(r0, r1, r2, r3);
+		p0 = _mm_unpacklo_ps(res_l, res_r);
+		p1 = _mm_unpackhi_ps(res_l, res_r);
+		_mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), p0));
+		_mm_storeu_ps(dst + 4, _mm_add_ps(_mm_loadu_ps(dst + 4), p1));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					dst[j * 2] += xv * c0;
+					dst[j * 2 + 1] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m128 s0a = _mm_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+			__m128 xb = _mm_loadu_ps(x + k + 4);
+
+			s0a = _mm_add_ps(s0a, _mm_mul_ps(xa, _mm_loadu_ps(h0 + k)));
+			s1a = _mm_add_ps(s1a, _mm_mul_ps(xa, _mm_loadu_ps(h1 + k)));
+			s0b = _mm_add_ps(s0b, _mm_mul_ps(xb, _mm_loadu_ps(h0 + k + 4)));
+			s1b = _mm_add_ps(s1b, _mm_mul_ps(xb, _mm_loadu_ps(h1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+
+			s0a = _mm_add_ps(s0a, _mm_mul_ps(xa, _mm_loadu_ps(h0 + k)));
+			s1a = _mm_add_ps(s1a, _mm_mul_ps(xa, _mm_loadu_ps(h1 + k)));
+		}
+		o0 = dsp_hsum4_sse2(_mm_add_ps(s0a, s0b));
+		o1 = dsp_hsum4_sse2(_mm_add_ps(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+static void dsp_fir4_crossfade_block_sse2(const float *in, const float *old0, const float *old1, const float *new0,
+	const float *new1, float *out0, float *out1, unsigned long frames, float share, int taps)
+{
+	unsigned long f;
+	int k;
+
+	for (f = 0; f < frames; f++)
+	{
+		__m128 so0a = _mm_setzero_ps(), so0b = so0a, so1a = so0a, so1b = so0a;
+		__m128 sn0a = so0a, sn0b = so0a, sn1a = so0a, sn1b = so0a;
+		const float *x = in + f;
+		float o0, o1, n0, n1, alpha = (float)(f + 1) * share, inv = 1.0f - alpha;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+			__m128 xb = _mm_loadu_ps(x + k + 4);
+
+			so0a = _mm_add_ps(so0a, _mm_mul_ps(xa, _mm_loadu_ps(old0 + k)));
+			so1a = _mm_add_ps(so1a, _mm_mul_ps(xa, _mm_loadu_ps(old1 + k)));
+			sn0a = _mm_add_ps(sn0a, _mm_mul_ps(xa, _mm_loadu_ps(new0 + k)));
+			sn1a = _mm_add_ps(sn1a, _mm_mul_ps(xa, _mm_loadu_ps(new1 + k)));
+			so0b = _mm_add_ps(so0b, _mm_mul_ps(xb, _mm_loadu_ps(old0 + k + 4)));
+			so1b = _mm_add_ps(so1b, _mm_mul_ps(xb, _mm_loadu_ps(old1 + k + 4)));
+			sn0b = _mm_add_ps(sn0b, _mm_mul_ps(xb, _mm_loadu_ps(new0 + k + 4)));
+			sn1b = _mm_add_ps(sn1b, _mm_mul_ps(xb, _mm_loadu_ps(new1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			__m128 xa = _mm_loadu_ps(x + k);
+
+			so0a = _mm_add_ps(so0a, _mm_mul_ps(xa, _mm_loadu_ps(old0 + k)));
+			so1a = _mm_add_ps(so1a, _mm_mul_ps(xa, _mm_loadu_ps(old1 + k)));
+			sn0a = _mm_add_ps(sn0a, _mm_mul_ps(xa, _mm_loadu_ps(new0 + k)));
+			sn1a = _mm_add_ps(sn1a, _mm_mul_ps(xa, _mm_loadu_ps(new1 + k)));
+		}
+		o0 = dsp_hsum4_sse2(_mm_add_ps(so0a, so0b));
+		o1 = dsp_hsum4_sse2(_mm_add_ps(so1a, so1b));
+		n0 = dsp_hsum4_sse2(_mm_add_ps(sn0a, sn0b));
+		n1 = dsp_hsum4_sse2(_mm_add_ps(sn1a, sn1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * old0[k];
+			o1 += xv * old1[k];
+			n0 += xv * new0[k];
+			n1 += xv * new1[k];
+		}
+		out0[f] = o0 * inv + n0 * alpha;
+		out1[f] = o1 * inv + n1 * alpha;
+	}
+}
+
+static void dsp_transaural_block_sse2(const float *x0, const float *x1, const float *h00, const float *h01,
+	const float *h10, const float *h11, float *output, unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		__m128 l0 = _mm_setzero_ps(), l1 = l0, l2 = l0, l3 = l0;
+		__m128 r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		__m128 res_l, res_r, out_lo, out_hi;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			__m128 vh00 = _mm_loadu_ps(h00 + k), vh10 = _mm_loadu_ps(h10 + k);
+			__m128 vh01 = _mm_loadu_ps(h01 + k), vh11 = _mm_loadu_ps(h11 + k);
+			__m128 vx;
+
+			vx = _mm_loadu_ps(p0 + k);
+			l0 = _mm_add_ps(l0, _mm_mul_ps(vx, vh00));
+			r0 = _mm_add_ps(r0, _mm_mul_ps(vx, vh10));
+			vx = _mm_loadu_ps(p0 + 1 + k);
+			l1 = _mm_add_ps(l1, _mm_mul_ps(vx, vh00));
+			r1 = _mm_add_ps(r1, _mm_mul_ps(vx, vh10));
+			vx = _mm_loadu_ps(p0 + 2 + k);
+			l2 = _mm_add_ps(l2, _mm_mul_ps(vx, vh00));
+			r2 = _mm_add_ps(r2, _mm_mul_ps(vx, vh10));
+			vx = _mm_loadu_ps(p0 + 3 + k);
+			l3 = _mm_add_ps(l3, _mm_mul_ps(vx, vh00));
+			r3 = _mm_add_ps(r3, _mm_mul_ps(vx, vh10));
+
+			vx = _mm_loadu_ps(p1 + k);
+			l0 = _mm_add_ps(l0, _mm_mul_ps(vx, vh01));
+			r0 = _mm_add_ps(r0, _mm_mul_ps(vx, vh11));
+			vx = _mm_loadu_ps(p1 + 1 + k);
+			l1 = _mm_add_ps(l1, _mm_mul_ps(vx, vh01));
+			r1 = _mm_add_ps(r1, _mm_mul_ps(vx, vh11));
+			vx = _mm_loadu_ps(p1 + 2 + k);
+			l2 = _mm_add_ps(l2, _mm_mul_ps(vx, vh01));
+			r2 = _mm_add_ps(r2, _mm_mul_ps(vx, vh11));
+			vx = _mm_loadu_ps(p1 + 3 + k);
+			l3 = _mm_add_ps(l3, _mm_mul_ps(vx, vh01));
+			r3 = _mm_add_ps(r3, _mm_mul_ps(vx, vh11));
+		}
+		res_l = dsp_hsum4x4_sse2(l0, l1, l2, l3);
+		res_r = dsp_hsum4x4_sse2(r0, r1, r2, r3);
+		out_lo = _mm_unpacklo_ps(res_l, res_r);
+		out_hi = _mm_unpackhi_ps(res_l, res_r);
+		_mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), out_lo));
+		_mm_storeu_ps(dst + 4, _mm_add_ps(_mm_loadu_ps(dst + 4), out_hi));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c00 = h00[k], c01 = h01[k], c10 = h10[k], c11 = h11[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float a = p0[j + k], b = p1[j + k];
+
+					dst[j * 2] += a * c00 + b * c01;
+					dst[j * 2 + 1] += a * c10 + b * c11;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		__m128 s0 = _mm_setzero_ps(), s1 = s0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		float o0, o1;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			__m128 v0 = _mm_loadu_ps(p0 + k), v1 = _mm_loadu_ps(p1 + k);
+
+			s0 = _mm_add_ps(s0, _mm_add_ps(_mm_mul_ps(v0, _mm_loadu_ps(h00 + k)),
+				_mm_mul_ps(v1, _mm_loadu_ps(h01 + k))));
+			s1 = _mm_add_ps(s1, _mm_add_ps(_mm_mul_ps(v0, _mm_loadu_ps(h10 + k)),
+				_mm_mul_ps(v1, _mm_loadu_ps(h11 + k))));
+		}
+		o0 = dsp_hsum4_sse2(s0);
+		o1 = dsp_hsum4_sse2(s1);
+		for (; k < taps; k++)
+		{
+			float a = p0[k], b = p1[k];
+
+			o0 += a * h00[k] + b * h01[k];
+			o1 += a * h10[k] + b * h11[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+static void dsp_blend2_sse2(const float *a0, const float *b0, const float *a1, const float *b1, float *out0,
+	float *out1, float t, int count)
+{
+	__m128 vt = _mm_set1_ps(t);
+	int i;
+
+	for (i = 0; i + 4 <= count; i += 4)
+	{
+		__m128 la = _mm_loadu_ps(a0 + i), lb = _mm_loadu_ps(b0 + i);
+		__m128 ra = _mm_loadu_ps(a1 + i), rb = _mm_loadu_ps(b1 + i);
+
+		_mm_storeu_ps(out0 + i, _mm_add_ps(la, _mm_mul_ps(_mm_sub_ps(lb, la), vt)));
+		_mm_storeu_ps(out1 + i, _mm_add_ps(ra, _mm_mul_ps(_mm_sub_ps(rb, ra), vt)));
+	}
+	for (; i < count; i++)
+	{
+		out0[i] = a0[i] + (b0[i] - a0[i]) * t;
+		out1[i] = a1[i] + (b1[i] - a1[i]) * t;
+	}
+}
+
+static void dsp_add_block_sse2(float *dst, const float *src, unsigned long count)
+{
+	unsigned long i = 0;
+
+	for (; i + 8 <= count; i += 8)
+	{
+		_mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_loadu_ps(src + i)));
+		_mm_storeu_ps(dst + i + 4, _mm_add_ps(_mm_loadu_ps(dst + i + 4), _mm_loadu_ps(src + i + 4)));
+	}
+	for (; i + 4 <= count; i += 4)
+		_mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_loadu_ps(src + i)));
+	for (; i < count; i++)
+		dst[i] += src[i];
+}
+
+static void dsp_mac_const_block_sse2(float *dst, const float *src, float gain, unsigned long count)
+{
+	__m128 vg = _mm_set1_ps(gain);
+	unsigned long i = 0;
+
+	for (; i + 8 <= count; i += 8)
+	{
+		_mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_mul_ps(_mm_loadu_ps(src + i), vg)));
+		_mm_storeu_ps(dst + i + 4, _mm_add_ps(_mm_loadu_ps(dst + i + 4), _mm_mul_ps(_mm_loadu_ps(src + i + 4), vg)));
+	}
+	for (; i + 4 <= count; i += 4)
+		_mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), _mm_mul_ps(_mm_loadu_ps(src + i), vg)));
+	for (; i < count; i++)
+		dst[i] += src[i] * gain;
+}
+#endif
+
+#if DSP_HAVE_NEON
+static float32x4_t dsp_hsum4x4_neon(float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t d)
+{
+	return vpaddq_f32(vpaddq_f32(a, b), vpaddq_f32(c, d));
+}
+
+static float32x4_t dsp_flush4_neon(float32x4_t value, float32x4_t tiny, float32x4_t zero)
+{
+	return vbslq_f32(vcltq_f32(vabsq_f32(value), tiny), zero, value);
+}
+
+static void dsp_fir2_block_neon(const float *in, const float *h0, const float *h1, float *out0, float *out1,
+	unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		float32x4_t l0 = vdupq_n_f32(0.0f), l1 = l0, l2 = l0, l3 = l0;
+		float32x4_t r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			float32x4_t vh0 = vld1q_f32(h0 + k);
+			float32x4_t vh1 = vld1q_f32(h1 + k);
+			float32x4_t vx;
+
+			vx = vld1q_f32(x0 + k);
+			l0 = vaddq_f32(l0, vmulq_f32(vx, vh0));
+			r0 = vaddq_f32(r0, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 1 + k);
+			l1 = vaddq_f32(l1, vmulq_f32(vx, vh0));
+			r1 = vaddq_f32(r1, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 2 + k);
+			l2 = vaddq_f32(l2, vmulq_f32(vx, vh0));
+			r2 = vaddq_f32(r2, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 3 + k);
+			l3 = vaddq_f32(l3, vmulq_f32(vx, vh0));
+			r3 = vaddq_f32(r3, vmulq_f32(vx, vh1));
+		}
+		vst1q_f32(out0 + f, dsp_hsum4x4_neon(l0, l1, l2, l3));
+		vst1q_f32(out1 + f, dsp_hsum4x4_neon(r0, r1, r2, r3));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					out0[f + (unsigned long)j] += xv * c0;
+					out1[f + (unsigned long)j] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		float32x4_t s0a = vdupq_n_f32(0.0f), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+			float32x4_t xb = vld1q_f32(x + k + 4);
+
+			s0a = vaddq_f32(s0a, vmulq_f32(xa, vld1q_f32(h0 + k)));
+			s1a = vaddq_f32(s1a, vmulq_f32(xa, vld1q_f32(h1 + k)));
+			s0b = vaddq_f32(s0b, vmulq_f32(xb, vld1q_f32(h0 + k + 4)));
+			s1b = vaddq_f32(s1b, vmulq_f32(xb, vld1q_f32(h1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+
+			s0a = vaddq_f32(s0a, vmulq_f32(xa, vld1q_f32(h0 + k)));
+			s1a = vaddq_f32(s1a, vmulq_f32(xa, vld1q_f32(h1 + k)));
+		}
+		o0 = vaddvq_f32(vaddq_f32(s0a, s0b));
+		o1 = vaddvq_f32(vaddq_f32(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		out0[f] = o0;
+		out1[f] = o1;
+	}
+}
+
+static void dsp_fir2_accum_interleaved_neon(const float *in, const float *h0, const float *h1, float *output,
+	unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		float32x4_t l0 = vdupq_n_f32(0.0f), l1 = l0, l2 = l0, l3 = l0;
+		float32x4_t r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *x0 = in + f;
+		float32x4_t res_l, res_r, p0, p1;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			float32x4_t vh0 = vld1q_f32(h0 + k);
+			float32x4_t vh1 = vld1q_f32(h1 + k);
+			float32x4_t vx;
+
+			vx = vld1q_f32(x0 + k);
+			l0 = vaddq_f32(l0, vmulq_f32(vx, vh0));
+			r0 = vaddq_f32(r0, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 1 + k);
+			l1 = vaddq_f32(l1, vmulq_f32(vx, vh0));
+			r1 = vaddq_f32(r1, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 2 + k);
+			l2 = vaddq_f32(l2, vmulq_f32(vx, vh0));
+			r2 = vaddq_f32(r2, vmulq_f32(vx, vh1));
+			vx = vld1q_f32(x0 + 3 + k);
+			l3 = vaddq_f32(l3, vmulq_f32(vx, vh0));
+			r3 = vaddq_f32(r3, vmulq_f32(vx, vh1));
+		}
+		res_l = dsp_hsum4x4_neon(l0, l1, l2, l3);
+		res_r = dsp_hsum4x4_neon(r0, r1, r2, r3);
+		p0 = vzip1q_f32(res_l, res_r);
+		p1 = vzip2q_f32(res_l, res_r);
+		vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), p0));
+		vst1q_f32(dst + 4, vaddq_f32(vld1q_f32(dst + 4), p1));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c0 = h0[k], c1 = h1[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float xv = x0[j + k];
+
+					dst[j * 2] += xv * c0;
+					dst[j * 2 + 1] += xv * c1;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		float32x4_t s0a = vdupq_n_f32(0.0f), s0b = s0a, s1a = s0a, s1b = s0a;
+		const float *x = in + f;
+		float o0, o1;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+			float32x4_t xb = vld1q_f32(x + k + 4);
+
+			s0a = vaddq_f32(s0a, vmulq_f32(xa, vld1q_f32(h0 + k)));
+			s1a = vaddq_f32(s1a, vmulq_f32(xa, vld1q_f32(h1 + k)));
+			s0b = vaddq_f32(s0b, vmulq_f32(xb, vld1q_f32(h0 + k + 4)));
+			s1b = vaddq_f32(s1b, vmulq_f32(xb, vld1q_f32(h1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+
+			s0a = vaddq_f32(s0a, vmulq_f32(xa, vld1q_f32(h0 + k)));
+			s1a = vaddq_f32(s1a, vmulq_f32(xa, vld1q_f32(h1 + k)));
+		}
+		o0 = vaddvq_f32(vaddq_f32(s0a, s0b));
+		o1 = vaddvq_f32(vaddq_f32(s1a, s1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * h0[k];
+			o1 += xv * h1[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+static void dsp_fir4_crossfade_block_neon(const float *in, const float *old0, const float *old1, const float *new0,
+	const float *new1, float *out0, float *out1, unsigned long frames, float share, int taps)
+{
+	unsigned long f;
+	int k;
+
+	for (f = 0; f < frames; f++)
+	{
+		float32x4_t so0a = vdupq_n_f32(0.0f), so0b = so0a, so1a = so0a, so1b = so0a;
+		float32x4_t sn0a = so0a, sn0b = so0a, sn1a = so0a, sn1b = so0a;
+		const float *x = in + f;
+		float o0, o1, n0, n1, alpha = (float)(f + 1) * share, inv = 1.0f - alpha;
+
+		for (k = 0; k + 8 <= taps; k += 8)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+			float32x4_t xb = vld1q_f32(x + k + 4);
+
+			so0a = vaddq_f32(so0a, vmulq_f32(xa, vld1q_f32(old0 + k)));
+			so1a = vaddq_f32(so1a, vmulq_f32(xa, vld1q_f32(old1 + k)));
+			sn0a = vaddq_f32(sn0a, vmulq_f32(xa, vld1q_f32(new0 + k)));
+			sn1a = vaddq_f32(sn1a, vmulq_f32(xa, vld1q_f32(new1 + k)));
+			so0b = vaddq_f32(so0b, vmulq_f32(xb, vld1q_f32(old0 + k + 4)));
+			so1b = vaddq_f32(so1b, vmulq_f32(xb, vld1q_f32(old1 + k + 4)));
+			sn0b = vaddq_f32(sn0b, vmulq_f32(xb, vld1q_f32(new0 + k + 4)));
+			sn1b = vaddq_f32(sn1b, vmulq_f32(xb, vld1q_f32(new1 + k + 4)));
+		}
+		for (; k + 4 <= taps; k += 4)
+		{
+			float32x4_t xa = vld1q_f32(x + k);
+
+			so0a = vaddq_f32(so0a, vmulq_f32(xa, vld1q_f32(old0 + k)));
+			so1a = vaddq_f32(so1a, vmulq_f32(xa, vld1q_f32(old1 + k)));
+			sn0a = vaddq_f32(sn0a, vmulq_f32(xa, vld1q_f32(new0 + k)));
+			sn1a = vaddq_f32(sn1a, vmulq_f32(xa, vld1q_f32(new1 + k)));
+		}
+		o0 = vaddvq_f32(vaddq_f32(so0a, so0b));
+		o1 = vaddvq_f32(vaddq_f32(so1a, so1b));
+		n0 = vaddvq_f32(vaddq_f32(sn0a, sn0b));
+		n1 = vaddvq_f32(vaddq_f32(sn1a, sn1b));
+		for (; k < taps; k++)
+		{
+			float xv = x[k];
+
+			o0 += xv * old0[k];
+			o1 += xv * old1[k];
+			n0 += xv * new0[k];
+			n1 += xv * new1[k];
+		}
+		out0[f] = o0 * inv + n0 * alpha;
+		out1[f] = o1 * inv + n1 * alpha;
+	}
+}
+
+static void dsp_transaural_block_neon(const float *x0, const float *x1, const float *h00, const float *h01,
+	const float *h10, const float *h11, float *output, unsigned long frames, int taps)
+{
+	unsigned long f = 0;
+	int k;
+
+	for (; f + 4 <= frames; f += 4)
+	{
+		float32x4_t l0 = vdupq_n_f32(0.0f), l1 = l0, l2 = l0, l3 = l0;
+		float32x4_t r0 = l0, r1 = l0, r2 = l0, r3 = l0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		float32x4_t res_l, res_r, out_lo, out_hi;
+		float *dst = output + f * 2;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			float32x4_t vh00 = vld1q_f32(h00 + k), vh10 = vld1q_f32(h10 + k);
+			float32x4_t vh01 = vld1q_f32(h01 + k), vh11 = vld1q_f32(h11 + k);
+			float32x4_t vx;
+
+			vx = vld1q_f32(p0 + k);
+			l0 = vaddq_f32(l0, vmulq_f32(vx, vh00));
+			r0 = vaddq_f32(r0, vmulq_f32(vx, vh10));
+			vx = vld1q_f32(p0 + 1 + k);
+			l1 = vaddq_f32(l1, vmulq_f32(vx, vh00));
+			r1 = vaddq_f32(r1, vmulq_f32(vx, vh10));
+			vx = vld1q_f32(p0 + 2 + k);
+			l2 = vaddq_f32(l2, vmulq_f32(vx, vh00));
+			r2 = vaddq_f32(r2, vmulq_f32(vx, vh10));
+			vx = vld1q_f32(p0 + 3 + k);
+			l3 = vaddq_f32(l3, vmulq_f32(vx, vh00));
+			r3 = vaddq_f32(r3, vmulq_f32(vx, vh10));
+
+			vx = vld1q_f32(p1 + k);
+			l0 = vaddq_f32(l0, vmulq_f32(vx, vh01));
+			r0 = vaddq_f32(r0, vmulq_f32(vx, vh11));
+			vx = vld1q_f32(p1 + 1 + k);
+			l1 = vaddq_f32(l1, vmulq_f32(vx, vh01));
+			r1 = vaddq_f32(r1, vmulq_f32(vx, vh11));
+			vx = vld1q_f32(p1 + 2 + k);
+			l2 = vaddq_f32(l2, vmulq_f32(vx, vh01));
+			r2 = vaddq_f32(r2, vmulq_f32(vx, vh11));
+			vx = vld1q_f32(p1 + 3 + k);
+			l3 = vaddq_f32(l3, vmulq_f32(vx, vh01));
+			r3 = vaddq_f32(r3, vmulq_f32(vx, vh11));
+		}
+		res_l = dsp_hsum4x4_neon(l0, l1, l2, l3);
+		res_r = dsp_hsum4x4_neon(r0, r1, r2, r3);
+		out_lo = vzip1q_f32(res_l, res_r);
+		out_hi = vzip2q_f32(res_l, res_r);
+		vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), out_lo));
+		vst1q_f32(dst + 4, vaddq_f32(vld1q_f32(dst + 4), out_hi));
+		if (k < taps)
+		{
+			int j;
+
+			for (; k < taps; k++)
+			{
+				float c00 = h00[k], c01 = h01[k], c10 = h10[k], c11 = h11[k];
+
+				for (j = 0; j < 4; j++)
+				{
+					float a = p0[j + k], b = p1[j + k];
+
+					dst[j * 2] += a * c00 + b * c01;
+					dst[j * 2 + 1] += a * c10 + b * c11;
+				}
+			}
+		}
+	}
+	for (; f < frames; f++)
+	{
+		float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
+		const float *p0 = x0 + f, *p1 = x1 + f;
+		float o0, o1;
+
+		for (k = 0; k + 4 <= taps; k += 4)
+		{
+			float32x4_t v0 = vld1q_f32(p0 + k), v1 = vld1q_f32(p1 + k);
+
+			s0 = vaddq_f32(s0, vaddq_f32(vmulq_f32(v0, vld1q_f32(h00 + k)),
+				vmulq_f32(v1, vld1q_f32(h01 + k))));
+			s1 = vaddq_f32(s1, vaddq_f32(vmulq_f32(v0, vld1q_f32(h10 + k)),
+				vmulq_f32(v1, vld1q_f32(h11 + k))));
+		}
+		o0 = vaddvq_f32(s0);
+		o1 = vaddvq_f32(s1);
+		for (; k < taps; k++)
+		{
+			float a = p0[k], b = p1[k];
+
+			o0 += a * h00[k] + b * h01[k];
+			o1 += a * h10[k] + b * h11[k];
+		}
+		output[f * 2] += o0;
+		output[f * 2 + 1] += o1;
+	}
+}
+
+static void dsp_blend2_neon(const float *a0, const float *b0, const float *a1, const float *b1, float *out0,
+	float *out1, float t, int count)
+{
+	float32x4_t vt = vdupq_n_f32(t);
+	int i;
+
+	for (i = 0; i + 4 <= count; i += 4)
+	{
+		float32x4_t la = vld1q_f32(a0 + i), lb = vld1q_f32(b0 + i);
+		float32x4_t ra = vld1q_f32(a1 + i), rb = vld1q_f32(b1 + i);
+
+		vst1q_f32(out0 + i, vaddq_f32(la, vmulq_f32(vsubq_f32(lb, la), vt)));
+		vst1q_f32(out1 + i, vaddq_f32(ra, vmulq_f32(vsubq_f32(rb, ra), vt)));
+	}
+	for (; i < count; i++)
+	{
+		out0[i] = a0[i] + (b0[i] - a0[i]) * t;
+		out1[i] = a1[i] + (b1[i] - a1[i]) * t;
+	}
+}
+
+static void dsp_add_block_neon(float *dst, const float *src, unsigned long count)
+{
+	unsigned long i = 0;
+
+	for (; i + 8 <= count; i += 8)
+	{
+		vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+		vst1q_f32(dst + i + 4, vaddq_f32(vld1q_f32(dst + i + 4), vld1q_f32(src + i + 4)));
+	}
+	for (; i + 4 <= count; i += 4)
+		vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+	for (; i < count; i++)
+		dst[i] += src[i];
+}
+
+static void dsp_mac_const_block_neon(float *dst, const float *src, float gain, unsigned long count)
+{
+	float32x4_t vg = vdupq_n_f32(gain);
+	unsigned long i = 0;
+
+	for (; i + 8 <= count; i += 8)
+	{
+		vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vmulq_f32(vld1q_f32(src + i), vg)));
+		vst1q_f32(dst + i + 4, vaddq_f32(vld1q_f32(dst + i + 4), vmulq_f32(vld1q_f32(src + i + 4), vg)));
+	}
+	for (; i + 4 <= count; i += 4)
+		vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vmulq_f32(vld1q_f32(src + i), vg)));
+	for (; i < count; i++)
+		dst[i] += src[i] * gain;
+}
+#endif
+
+static void dsp_fir2_block(const float *in, const float *h0, const float *h1, float *out0, float *out1,
+	unsigned long frames, int taps)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_fir2_block_avx2(in, h0, h1, out0, out1, frames, taps);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_fir2_block_sse2(in, h0, h1, out0, out1, frames, taps);
+#elif DSP_HAVE_NEON
+	dsp_fir2_block_neon(in, h0, h1, out0, out1, frames, taps);
+#else
+	{
+		unsigned long f;
+		int k;
+
+		for (f = 0; f < frames; f++)
+		{
+			const float *x = in + f;
+			float s0 = 0.0f, s1 = 0.0f;
+
+			for (k = 0; k < taps; k++)
+			{
+				float xv = x[k];
+
+				s0 += xv * h0[k];
+				s1 += xv * h1[k];
+			}
+			out0[f] = s0;
+			out1[f] = s1;
+		}
+	}
+#endif
+}
+
+static void dsp_fir2_accum_interleaved(const float *in, const float *h0, const float *h1, float *output,
+	unsigned long frames, int taps)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_fir2_accum_interleaved_avx2(in, h0, h1, output, frames, taps);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_fir2_accum_interleaved_sse2(in, h0, h1, output, frames, taps);
+#elif DSP_HAVE_NEON
+	dsp_fir2_accum_interleaved_neon(in, h0, h1, output, frames, taps);
+#else
+	{
+		unsigned long f;
+		int k;
+
+		for (f = 0; f < frames; f++)
+		{
+			const float *x = in + f;
+			float s0 = 0.0f, s1 = 0.0f;
+
+			for (k = 0; k < taps; k++)
+			{
+				float xv = x[k];
+
+				s0 += xv * h0[k];
+				s1 += xv * h1[k];
+			}
+			output[f * 2] += s0;
+			output[f * 2 + 1] += s1;
+		}
+	}
+#endif
+}
+
+static void dsp_fir4_crossfade_block(const float *in, const float *old0, const float *old1, const float *new0,
+	const float *new1, float *out0, float *out1, unsigned long frames, float share, int taps)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_fir4_crossfade_block_avx2(in, old0, old1, new0, new1, out0, out1, frames, share, taps);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_fir4_crossfade_block_sse2(in, old0, old1, new0, new1, out0, out1, frames, share, taps);
+#elif DSP_HAVE_NEON
+	dsp_fir4_crossfade_block_neon(in, old0, old1, new0, new1, out0, out1, frames, share, taps);
+#else
+	{
+		unsigned long f;
+		int k;
+
+		for (f = 0; f < frames; f++)
+		{
+			const float *x = in + f;
+			float o0 = 0.0f, o1 = 0.0f, n0 = 0.0f, n1 = 0.0f;
+			float alpha = (float)(f + 1) * share, inv = 1.0f - alpha;
+
+			for (k = 0; k < taps; k++)
+			{
+				float xv = x[k];
+
+				o0 += xv * old0[k];
+				o1 += xv * old1[k];
+				n0 += xv * new0[k];
+				n1 += xv * new1[k];
+			}
+			out0[f] = o0 * inv + n0 * alpha;
+			out1[f] = o1 * inv + n1 * alpha;
+		}
+	}
+#endif
+}
+
+static void dsp_transaural_block(const float *x0, const float *x1, const float *h00, const float *h01,
+	const float *h10, const float *h11, float *output, unsigned long frames, int taps)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_transaural_block_avx2(x0, x1, h00, h01, h10, h11, output, frames, taps);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_transaural_block_sse2(x0, x1, h00, h01, h10, h11, output, frames, taps);
+#elif DSP_HAVE_NEON
+	dsp_transaural_block_neon(x0, x1, h00, h01, h10, h11, output, frames, taps);
+#else
+	{
+		unsigned long f;
+		int k;
+
+		for (f = 0; f < frames; f++)
+		{
+			const float *p0 = x0 + f, *p1 = x1 + f;
+			float s0 = 0.0f, s1 = 0.0f;
+
+			for (k = 0; k < taps; k++)
+			{
+				float a = p0[k], b = p1[k];
+
+				s0 += a * h00[k] + b * h01[k];
+				s1 += a * h10[k] + b * h11[k];
+			}
+			output[f * 2] += s0;
+			output[f * 2 + 1] += s1;
+		}
+	}
+#endif
+}
+
+static void dsp_blend2(const float *a0, const float *b0, const float *a1, const float *b1, float *out0, float *out1,
+	float t, int count)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_blend2_avx2(a0, b0, a1, b1, out0, out1, t, count);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_blend2_sse2(a0, b0, a1, b1, out0, out1, t, count);
+#elif DSP_HAVE_NEON
+	dsp_blend2_neon(a0, b0, a1, b1, out0, out1, t, count);
+#else
+	{
+		int i;
+
+		for (i = 0; i < count; i++)
+		{
+			out0[i] = a0[i] + (b0[i] - a0[i]) * t;
+			out1[i] = a1[i] + (b1[i] - a1[i]) * t;
+		}
+	}
+#endif
+}
+
+static void dsp_add_block(float *dst, const float *src, unsigned long count)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_add_block_avx2(dst, src, count);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_add_block_sse2(dst, src, count);
+#elif DSP_HAVE_NEON
+	dsp_add_block_neon(dst, src, count);
+#else
+	{
+		unsigned long i;
+
+		for (i = 0; i < count; i++)
+			dst[i] += src[i];
+	}
+#endif
+}
+
+static void dsp_mac_const_block(float *dst, const float *src, float gain, unsigned long count)
+{
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+	{
+		dsp_mac_const_block_avx2(dst, src, gain, count);
+		return;
+	}
+#endif
+#if DSP_HAVE_SSE2
+	dsp_mac_const_block_sse2(dst, src, gain, count);
+#elif DSP_HAVE_NEON
+	dsp_mac_const_block_neon(dst, src, gain, count);
+#else
+	{
+		unsigned long i;
+
+		for (i = 0; i < count; i++)
+			dst[i] += src[i] * gain;
+	}
+#endif
+}
+
 /* ---------- voices */
 
 struct voice_packet
@@ -237,6 +1862,11 @@ struct hrtf_parameters
 	/* the gains of the front pair of speakers and the back pair (on
 	stereo 1 and 0; on 5.1 DirectSound's split, surround_split) */
 	float pair[2];
+	/* Upgrade #4A: 64-tap minimum-phase FIR HRTF (reversed taps per ear:
+	fir[ear][HRTF_FRAMES - 1 - k] is tap k; fir_on FALSE uses the 9-band Xbox
+	HRTF bit-for-bit) */
+	BOOL fir_on;
+	float fir[2][HRTF_FRAMES];
 };
 
 /* struct voice_acoustic: dsound_acoustic.h's, here again for a build of
@@ -291,6 +1921,9 @@ struct voice_acoustic
 	/* inhouse (survey #12): soft ground's dip in its direct sound, its
 	middle (Hz) and depth (dB; 0: none) */
 	float ground_frequency, ground_depth;
+	/* inhouse (upgrade #5): bypass the redundant 2001 Xbox I3DL2 reverb send
+	for this voice (its room tail is rendered by the 16-line FDN or open sky) */
+	BOOL late_only;
 };
 #endif
 
@@ -465,6 +2098,7 @@ struct sdl_stream
 	struct hrtf_parameters hrtf_current, hrtf_target;
 	float hrtf_frames[2][HRTF_FRAMES];
 	float hrtf_bands[HRTF_BANDS - 1][2];
+	float hrtf_fir_in[HRTF_FRAMES];
 	/* a placed stereo voice spread (stereo_spread_on): whether it was in the
 	last mix, and its right channel's own gains through the pan and its way
 	through the HRTF, as those above are its left channel's (mix_voice) */
@@ -477,6 +2111,7 @@ struct sdl_stream
 	struct hrtf_parameters hrtf_second_current, hrtf_second_target;
 	float hrtf_second_frames[2][HRTF_FRAMES];
 	float hrtf_second_bands[HRTF_BANDS - 1][2];
+	float hrtf_second_fir_in[HRTF_FRAMES];
 	/* what the voice was playing when the game cut it off, faded out
 	(voice_cut): frames of output_channels floats and their room send, and
 	how many of them have played */
@@ -1762,6 +3397,10 @@ static BOOL hrtf_fit(unsigned long measurements, unsigned long samples, double r
 	return TRUE;
 }
 
+static BOOL hrtf_fir_active(void);
+static void hrtf_fir_place_into(float right, float up, float ahead, float distance, float meters, BOOL near_field,
+	struct hrtf_parameters *parameters);
+
 /* the HRTF's parameters for a sound right, up and ahead of the head, as
 far away (world units); behind: on 5.1, a sound behind mirrored ahead, as
 the back pair plays it (hrtf_behind) */
@@ -1813,6 +3452,10 @@ static void hrtf_place(float right, float up, float ahead, float distance, BOOL 
 	/* (the nearer ear at no delay; whole frames, as the Xbox's) */
 	parameters->delay[mirrored] = floorf(strength * direction.delay + 0.5f);
 	parameters->delay[!mirrored] = 0.0f;
+	parameters->fir_on = FALSE;
+	memset(parameters->fir, 0, sizeof(parameters->fir));
+	if (hrtf_fir_active())
+		hrtf_fir_place_into(right, up, ahead, distance, 10.0f, FALSE, parameters);
 }
 
 /* S6 (audio.propagation "enhanced", dsound_sdl_set_near_field): a sound
@@ -2033,6 +3676,654 @@ static void hrtf_place_near(float right, float up, float ahead, float distance, 
 	}
 	parameters->delay[mirrored ? 1 : 0] = floorf(strength * middle.delay + 0.5f);
 	parameters->delay[!mirrored] = 0.0f;
+	parameters->fir_on = FALSE;
+	memset(parameters->fir, 0, sizeof(parameters->fir));
+	if (hrtf_fir_active())
+		hrtf_fir_place_into(right, up, ahead, distance, meters, TRUE, parameters);
+}
+
+/* ---------- Upgrade #4A: 64-tap minimum-phase FIR HRTF
+
+Active automatically when a SOFA file is loaded (audio.hrtf_file) or when
+elevation_cues_on ("inhouse" propagation) is enabled, leaving "xbox" and
+"enhanced" bit-exact on the 9-band Xbox HRTF table.
+The grid has 11 elevations (-75..+75 every 15 degrees) + 2 poles (-90, +90)
+and 25 azimuths (0..180 every 7.5 degrees) = 277 directions (~143 KB).
+Taps are minimum-phase (ITD factored into delay, so bilinear interpolation
+between directions never comb-filters), truncated to 64 taps with a 12-tap
+half-Hann tail fade, and stored in reversed order for forward SIMD loads. */
+
+struct hrtf_fir_direction
+{
+	float left[HRTF_FIR_TAPS];
+	float right[HRTF_FIR_TAPS];
+	float delay;
+};
+
+static const float hrtf_fir_elevations[HRTF_FIR_ELEVATIONS + 2] =
+{
+	-90.0f, -75.0f, -60.0f, -45.0f, -30.0f, -15.0f, 0.0f, 15.0f, 30.0f, 45.0f, 60.0f, 75.0f, 90.0f
+};
+
+static struct hrtf_fir_direction hrtf_fir_table[HRTF_FIR_ELEVATIONS][HRTF_FIR_AZIMUTHS] RESAMPLER_ALIGNED;
+static struct hrtf_fir_direction hrtf_fir_poles[2] RESAMPLER_ALIGNED;
+static BOOL hrtf_fir_ready = FALSE;
+static BOOL hrtf_fir_from_sofa = FALSE;
+static unsigned long hrtf_fir_serial = 0;
+
+static void hrtf_fir_synthesize_kemar(void);
+
+static BOOL hrtf_fir_active(void)
+{
+	if (!hrtf_fir_from_sofa && !elevation_cues_on)
+		return FALSE;
+	if (!hrtf_fir_ready)
+		hrtf_fir_synthesize_kemar();
+	return hrtf_fir_ready;
+}
+
+/* 512-point real cepstrum fold -> causal 64-tap minimum-phase FIR with
+12-tap half-Hann tail fade, stored reversed (out_rev[63 - t] = h_min[t]) */
+static void hrtf_fir_minphase(const double *mag, float *out_rev)
+{
+	double re[HRTF_FIR_FFT], im[HRTF_FIR_FFT];
+	unsigned long k, n;
+	int t;
+
+	for (k = 0; k <= HRTF_FIR_FFT / 2; k++)
+	{
+		double m = mag[k] > 1.0e-5 ? mag[k] : 1.0e-5;
+
+		re[k] = log(m);
+		im[k] = 0.0;
+		if (k > 0 && k < HRTF_FIR_FFT / 2)
+		{
+			re[HRTF_FIR_FFT - k] = re[k];
+			im[HRTF_FIR_FFT - k] = 0.0;
+		}
+	}
+	hrtf_fit_fft(re, im, HRTF_FIR_FFT);
+	for (n = 0; n < HRTF_FIR_FFT; n++)
+	{
+		re[n] /= (double)HRTF_FIR_FFT;
+		im[n] = 0.0;
+	}
+	for (n = 1; n < HRTF_FIR_FFT / 2; n++)
+		re[n] *= 2.0;
+	for (n = HRTF_FIR_FFT / 2 + 1; n < HRTF_FIR_FFT; n++)
+		re[n] = 0.0;
+	hrtf_fit_fft(re, im, HRTF_FIR_FFT);
+	for (k = 0; k < HRTF_FIR_FFT; k++)
+	{
+		double e = exp(re[k]), phase = im[k];
+
+		re[k] = e * cos(phase);
+		im[k] = -e * sin(phase);
+	}
+	hrtf_fit_fft(re, im, HRTF_FIR_FFT);
+	for (t = 0; t < HRTF_FIR_TAPS; t++)
+	{
+		double tap = re[t] / (double)HRTF_FIR_FFT;
+
+		if (t >= HRTF_FIR_TAPS - 12)
+		{
+			double u = (double)(t - (HRTF_FIR_TAPS - 12) + 1) / 13.0;
+
+			tap *= 0.5 + 0.5 * cos(HRTF_FIT_PI * u);
+		}
+		out_rev[HRTF_FIR_TAPS - 1 - t] = (float)tap;
+	}
+}
+
+/* BS.1770 K-weighted pink diffuse-field equalization baked across the 277
+grid power spectra so headphones voiced for a diffuse field get flat timbre
+and preserved mix headroom */
+static void hrtf_fir_bake_diffuse_eq(double *spectra, int total_dirs)
+{
+	enum { BINS = HRTF_FIR_FFT / 2 + 1 };
+	static const double k_b[2][3] = {
+		{ 1.53512485958697, -2.69169618940638, 1.19839281085285 },
+		{ 1.0, -2.0, 1.0 }
+	};
+	static const double k_a[2][3] = {
+		{ 1.0, -1.69065929318241, 0.73248077421585 },
+		{ 1.0, -1.99004745483398, 0.99007225036621 }
+	};
+	double df_power[BINS], eq_gain[BINS], weight_sum = 0.0;
+	double radians = HRTF_FIT_PI / 180.0;
+	double cap = (1.0 - cos(7.5 * radians)) / (15.0 * radians) * (HRTF_FIR_AZIMUTHS - 1);
+	double loudness = 0.0, loudness_w = 0.0, norm_power;
+	int row, col, ear, k, dir;
+
+	(void)total_dirs;
+	memset(df_power, 0, sizeof(df_power));
+	for (row = 0; row < HRTF_FIR_ELEVATIONS; row++)
+	{
+		double el_w = cos(hrtf_fir_elevations[row + 1] * radians);
+
+		for (col = 0; col < HRTF_FIR_AZIMUTHS; col++)
+		{
+			double w = el_w * (col == 0 || col == HRTF_FIR_AZIMUTHS - 1 ? 0.5 : 1.0);
+			const double *sp = spectra + (size_t)(row * HRTF_FIR_AZIMUTHS + col) * 2 * BINS;
+
+			for (k = 0; k < BINS; k++)
+				df_power[k] += w * 0.5 * (sp[k] + sp[BINS + k]);
+			weight_sum += w;
+		}
+	}
+	for (dir = 0; dir < 2; dir++)
+	{
+		const double *sp = spectra + (size_t)(HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS + dir) * 2 * BINS;
+
+		for (k = 0; k < BINS; k++)
+			df_power[k] += cap * 0.5 * (sp[k] + sp[BINS + k]);
+		weight_sum += cap;
+	}
+	for (k = 0; k < BINS; k++)
+	{
+		double hz = (double)k * OUTPUT_RATE / (double)HRTF_FIR_FFT;
+
+		df_power[k] /= weight_sum;
+		if (hz >= 40.0 && hz <= 18000.0)
+		{
+			double w = 2.0 * HRTF_FIT_PI * hz / (double)OUTPUT_RATE;
+			double kw = 1.0 / hz;
+			int q;
+
+			for (q = 0; q < 2; q++)
+			{
+				double nr = k_b[q][0] + k_b[q][1] * cos(w) + k_b[q][2] * cos(2.0 * w);
+				double ni = -k_b[q][1] * sin(w) - k_b[q][2] * sin(2.0 * w);
+				double dr = k_a[q][0] + k_a[q][1] * cos(w) + k_a[q][2] * cos(2.0 * w);
+				double di = -k_a[q][1] * sin(w) - k_a[q][2] * sin(2.0 * w);
+
+				kw *= (nr * nr + ni * ni) / (dr * dr + di * di);
+			}
+			loudness += kw * df_power[k];
+			loudness_w += kw;
+		}
+	}
+	norm_power = loudness_w > 0.0 ? loudness / loudness_w : 1.0;
+	for (k = 0; k < BINS; k++)
+	{
+		double ratio = df_power[k] > 1.0e-6 ? norm_power / df_power[k] : 1.0;
+
+		/* clamp diffuse-field EQ correction to +/-12 dB */
+		if (ratio > 16.0)
+			ratio = 16.0;
+		else if (ratio < 0.0625)
+			ratio = 0.0625;
+		eq_gain[k] = ratio;
+	}
+	for (dir = 0; dir < HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS + 2; dir++)
+		for (ear = 0; ear < 2; ear++)
+		{
+			double *sp = spectra + ((size_t)dir * 2 + (size_t)ear) * BINS;
+
+			for (k = 0; k < BINS; k++)
+				sp[k] *= eq_gain[k];
+		}
+}
+
+/* physically-modeled KEMAR 64-tap minimum-phase FIR HRTF table (~4 ms at init):
+Woodworth-Schlosberg ITD + Duda-Martens rigid-sphere diffraction (near_field_sphere)
++ Shaw/Brown-Duda concha resonance, sweeping N1 elevation notch, N2 front-back
+pinna notch & rear shadow, and Algazi torso shoulder reflection + diffuse-field EQ */
+static void hrtf_fir_synthesize_kemar(void)
+{
+	enum { BINS = HRTF_FIR_FFT / 2 + 1, SPHERE_ANGLES = 37, SPHERE_FREQS = 65 };
+	static double sphere_lut[SPHERE_ANGLES][SPHERE_FREQS];
+	double *spectra;
+	double mag[BINS];
+	int total_dirs = HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS + 2;
+	int a, f, row, col, ear, k, dir;
+	double radians = HRTF_FIT_PI / 180.0;
+
+	spectra = (double *)calloc((size_t)total_dirs * 2 * BINS, sizeof(double));
+	if (!spectra)
+		return;
+	/* precompute Duda-Martens rigid-sphere diffraction at 37 angles x 65 freqs */
+	for (a = 0; a < SPHERE_ANGLES; a++)
+	{
+		double angle = (double)a * 5.0 * radians;
+
+		sphere_lut[a][0] = 1.0;
+		for (f = 1; f < SPHERE_FREQS; f++)
+		{
+			double hz = (double)(f * 4) * OUTPUT_RATE / (double)HRTF_FIR_FFT;
+			double val = near_field_sphere(2.0, angle, hz);
+
+			sphere_lut[a][f] = isfinite(val) && val > 1.0e-4 ? val : 1.0;
+		}
+	}
+	for (dir = 0; dir < total_dirs; dir++)
+	{
+		double el_deg, az_deg, el_rad, az_rad, dx, dy, dz, theta, itd_frames;
+		struct hrtf_fir_direction *entry;
+
+		if (dir < HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS)
+		{
+			row = dir / HRTF_FIR_AZIMUTHS;
+			col = dir % HRTF_FIR_AZIMUTHS;
+			el_deg = hrtf_fir_elevations[row + 1];
+			az_deg = (double)col * 7.5;
+			entry = &hrtf_fir_table[row][col];
+		}
+		else
+		{
+			int pole = dir - HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS;
+
+			el_deg = pole ? 90.0 : -90.0;
+			az_deg = 0.0;
+			entry = &hrtf_fir_poles[pole];
+		}
+		el_rad = el_deg * radians;
+		az_rad = az_deg * radians;
+		dx = sin(az_rad) * cos(el_rad);
+		dy = sin(el_rad);
+		dz = cos(az_rad) * cos(el_rad);
+		/* Woodworth-Schlosberg ITD: (a / c) * (theta + sin(theta)) */
+		theta = asin(dx < -1.0 ? -1.0 : dx > 1.0 ? 1.0 : dx);
+		itd_frames = ((double)NEAR_FIELD_HEAD / 343.0) * (theta + dx) * (double)OUTPUT_RATE;
+		if (itd_frames < 0.0)
+			itd_frames = 0.0;
+		if (itd_frames > (double)(HRTF_FRAMES - 3))
+			itd_frames = (double)(HRTF_FRAMES - 3);
+		entry->delay = (float)itd_frames;
+
+		for (ear = 0; ear < 2; ear++)
+		{
+			double ipsi = ear ? dx : -dx;
+			double ear_angle_deg = acos(ipsi < -1.0 ? -1.0 : ipsi > 1.0 ? 1.0 : ipsi) / radians;
+			double a_pos = ear_angle_deg / 5.0;
+			int a0 = (int)a_pos < SPHERE_ANGLES - 1 ? (int)a_pos : SPHERE_ANGLES - 2;
+			double af = a_pos - (double)a0;
+			double ipsi_w = 0.5 * (1.0 + ipsi);
+			double rear = 0.5 * (1.0 - dz);
+			double front = dz > 0.0 ? dz : 0.0;
+			double pole_fade = cos(el_rad);
+			/* N1 primary elevation notch: ~4.6 kHz at -45 deg -> 6.8 kHz level -> ~10.0 kHz at +45 deg */
+			double f_n1 = 6800.0 * pow(2.0, el_deg / 80.0);
+			double d_n1 = 12.0 * pole_fade * (0.45 + 0.55 * ipsi_w) * (0.65 + 0.35 * front);
+			/* N2 front-back pinna notch + rear pinna flap shadow */
+			double f_n2 = 9500.0 + 1800.0 * dy;
+			double d_n2 = 9.0 * rear * (0.5 + 0.5 * ipsi_w) * pole_fade;
+			/* Algazi torso/shoulder reflection delay & strength */
+			double tau_torso = 0.00055 + 0.00045 * (dy > -0.35 ? dy + 0.35 : 0.0);
+			double r_torso_base = el_deg > -25.0 ? 0.22 * pole_fade * (0.5 + 0.5 * ipsi_w) : 0.0;
+			double *sp = spectra + ((size_t)dir * 2 + (size_t)ear) * BINS;
+
+			for (k = 0; k < BINS; k++)
+			{
+				double hz = (double)k * OUTPUT_RATE / (double)HRTF_FIR_FFT;
+				double f_pos = (double)k * 0.25;
+				int f0 = (int)f_pos < SPHERE_FREQS - 1 ? (int)f_pos : SPHERE_FREQS - 2;
+				double ff = f_pos - (double)f0;
+				double s0 = sphere_lut[a0][f0] + (sphere_lut[a0 + 1][f0] - sphere_lut[a0][f0]) * af;
+				double s1 = sphere_lut[a0][f0 + 1] + (sphere_lut[a0 + 1][f0 + 1] - sphere_lut[a0][f0 + 1]) * af;
+				double sphere_mag = s0 + (s1 - s0) * ff;
+				double db = 0.0, gain;
+
+				if (hz > 50.0)
+				{
+					/* Concha resonance P1 (~3.8 kHz) & cymba P2 (~12.5 kHz) */
+					double o_p1 = log2(hz / 3800.0) / 0.55;
+					double o_p2 = log2(hz / 12500.0) / 0.35;
+					double o_n1 = log2(hz / f_n1) / 0.20;
+					double o_n2 = log2(hz / f_n2) / 0.26;
+					double o_fr = log2(hz / 4200.0) / 0.45;
+					double rear_shelf = hz > 3000.0 ?
+						-6.0 * rear * (0.5 + 0.5 * ipsi_w) * (1.0 - exp(-(hz - 3000.0) / 4500.0)) : 0.0;
+
+					db += (3.5 + 2.0 * front * ipsi_w) * exp(-o_p1 * o_p1);
+					db += 2.5 * ipsi_w * exp(-o_p2 * o_p2);
+					db += 2.0 * front * ipsi_w * exp(-o_fr * o_fr);
+					db -= d_n1 * exp(-o_n1 * o_n1);
+					db -= d_n2 * exp(-o_n2 * o_n2);
+					db += rear_shelf;
+				}
+				gain = sphere_mag * pow(10.0, db / 20.0);
+				if (r_torso_base > 0.0 && hz > 100.0)
+				{
+					double lp = 1.0 / (1.0 + (hz / 2500.0) * (hz / 2500.0));
+					double rt = r_torso_base * lp;
+					double ph = 2.0 * HRTF_FIT_PI * hz * tau_torso;
+					double tr = 1.0 + rt * cos(ph), ti = -rt * sin(ph);
+
+					gain *= sqrt(tr * tr + ti * ti);
+				}
+				sp[k] = gain * gain;
+			}
+		}
+	}
+	hrtf_fir_bake_diffuse_eq(spectra, total_dirs);
+	for (dir = 0; dir < total_dirs; dir++)
+	{
+		struct hrtf_fir_direction *entry = dir < HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS ?
+			&hrtf_fir_table[dir / HRTF_FIR_AZIMUTHS][dir % HRTF_FIR_AZIMUTHS] :
+			&hrtf_fir_poles[dir - HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS];
+
+		for (ear = 0; ear < 2; ear++)
+		{
+			const double *sp = spectra + ((size_t)dir * 2 + (size_t)ear) * BINS;
+
+			for (k = 0; k < BINS; k++)
+				mag[k] = sqrt(sp[k]);
+			hrtf_fir_minphase(mag, ear ? entry->right : entry->left);
+		}
+	}
+	free(spectra);
+	hrtf_fir_ready = TRUE;
+	hrtf_fir_serial++;
+}
+
+/* Upgrade #4A: fit true 64-tap minimum-phase FIR HRTF table directly from a
+loaded SOFA file (resamples spectrum to 48 kHz, extracts ITD via hrtf_fit_onset
++ sofa->delays, IDW-blends onto the 11 x 25 + 2 grid, bakes diffuse-field EQ,
+and folds via 512-pt real cepstrum + 12-tap half-Hann fade) */
+static BOOL hrtf_fir_fit_sofa_raw(unsigned long measurements, unsigned long samples, double rate,
+	const float *responses, const double *directions, const double *delays)
+{
+	enum { BINS = HRTF_FIR_FFT / 2 + 1 };
+	int total_dirs = HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS + 2;
+	double (*vectors)[3] = NULL, *meas_power = NULL, *meas_delay = NULL, *grid_power = NULL;
+	double *re = NULL, *im = NULL;
+	unsigned long fft_size = HRTF_FIR_FFT, m, k;
+	double same = cos(HRTF_FIT_SAME_DEGREES * HRTF_FIT_PI / 180.0);
+	double radians = HRTF_FIT_PI / 180.0;
+	int dir, ear;
+
+	if (!measurements || samples < 8 || !(rate > 0.0))
+		return FALSE;
+	while (fft_size < samples)
+		fft_size <<= 1;
+	vectors = (double (*)[3])malloc(measurements * sizeof(*vectors));
+	meas_power = (double *)malloc(measurements * 2 * BINS * sizeof(double));
+	meas_delay = (double *)malloc(measurements * sizeof(double));
+	grid_power = (double *)calloc((size_t)total_dirs * 2 * BINS, sizeof(double));
+	re = (double *)malloc(fft_size * sizeof(double));
+	im = (double *)malloc(fft_size * sizeof(double));
+	if (!vectors || !meas_power || !meas_delay || !grid_power || !re || !im)
+	{
+		free(vectors);
+		free(meas_power);
+		free(meas_delay);
+		free(grid_power);
+		free(re);
+		free(im);
+		return FALSE;
+	}
+	for (m = 0; m < measurements; m++)
+	{
+		double az = directions[m * 2] * radians, el = directions[m * 2 + 1] * radians;
+		double onset[2];
+
+		/* SOFA azimuth is counterclockwise (left positive) */
+		vectors[m][0] = -sin(az) * cos(el);
+		vectors[m][1] = sin(el);
+		vectors[m][2] = cos(az) * cos(el);
+		for (ear = 0; ear < 2; ear++)
+		{
+			const float *resp = responses + (m * 2 + (unsigned long)ear) * samples;
+			double *dst = meas_power + (m * 2 + (unsigned long)ear) * BINS;
+
+			for (k = 0; k < fft_size; k++)
+			{
+				re[k] = k < samples ? (double)resp[k] : 0.0;
+				im[k] = 0.0;
+			}
+			hrtf_fit_fft(re, im, fft_size);
+			/* sample/resample power spectrum onto 48 kHz FFT bins */
+			for (k = 0; k < BINS; k++)
+			{
+				double hz = (double)k * (double)OUTPUT_RATE / (double)HRTF_FIR_FFT;
+				double bin = hz * (double)fft_size / rate;
+
+				if (bin >= (double)(fft_size / 2))
+				{
+					unsigned long top = fft_size / 2;
+					double p = re[top] * re[top] + im[top] * im[top];
+
+					dst[k] = p;
+				}
+				else
+				{
+					unsigned long b0 = (unsigned long)bin, b1 = b0 + 1;
+					double frac = bin - (double)b0;
+					double p0 = re[b0] * re[b0] + im[b0] * im[b0];
+					double p1 = re[b1] * re[b1] + im[b1] * im[b1];
+
+					dst[k] = p0 + (p1 - p0) * frac;
+				}
+			}
+			onset[ear] = delays[m * 2 + (unsigned long)ear] + hrtf_fit_onset(resp, samples);
+		}
+		meas_delay[m] = (onset[0] - onset[1]) * (double)OUTPUT_RATE / rate;
+	}
+	/* IDW-blend measured power spectra & ITDs onto the 11 x 25 + 2 grid */
+	for (dir = 0; dir < total_dirs; dir++)
+	{
+		double el_deg, az_deg, target[3], delay_sum = 0.0, weight_sum = 0.0;
+		double nearest_dot[HRTF_FIT_NEAREST];
+		unsigned long nearest[HRTF_FIT_NEAREST], c, candidates = measurements * 2;
+		int found = 0, i;
+		BOOL symmetric;
+		struct hrtf_fir_direction *entry;
+		double *dst_left = grid_power + ((size_t)dir * 2) * BINS;
+		double *dst_right = grid_power + ((size_t)dir * 2 + 1) * BINS;
+
+		if (dir < HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS)
+		{
+			int row = dir / HRTF_FIR_AZIMUTHS, col = dir % HRTF_FIR_AZIMUTHS;
+
+			el_deg = hrtf_fir_elevations[row + 1];
+			az_deg = (double)col * 7.5;
+			symmetric = col == 0 || col == HRTF_FIR_AZIMUTHS - 1;
+			entry = &hrtf_fir_table[row][col];
+		}
+		else
+		{
+			int pole = dir - HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS;
+
+			el_deg = pole ? 90.0 : -90.0;
+			az_deg = 0.0;
+			symmetric = TRUE;
+			entry = &hrtf_fir_poles[pole];
+		}
+		target[0] = sin(az_deg * radians) * cos(el_deg * radians);
+		target[1] = sin(el_deg * radians);
+		target[2] = cos(az_deg * radians) * cos(el_deg * radians);
+
+		for (c = 0; c < candidates; c++)
+		{
+			const double *v = vectors[c / 2];
+			double dot = target[0] * (c & 1 ? -v[0] : v[0]) + target[1] * v[1] + target[2] * v[2];
+
+			if (found == HRTF_FIT_NEAREST && dot <= nearest_dot[HRTF_FIT_NEAREST - 1])
+				continue;
+			i = found < HRTF_FIT_NEAREST ? found++ : HRTF_FIT_NEAREST - 1;
+			for (; i > 0 && nearest_dot[i - 1] < dot; i--)
+			{
+				nearest_dot[i] = nearest_dot[i - 1];
+				nearest[i] = nearest[i - 1];
+			}
+			nearest_dot[i] = dot;
+			nearest[i] = c;
+		}
+		for (c = 0; c < candidates; c++)
+		{
+			const double *v = vectors[c / 2];
+			double dot = target[0] * (c & 1 ? -v[0] : v[0]) + target[1] * v[1] + target[2] * v[2];
+			double weight = 0.0;
+			int mirrored = (int)(c & 1);
+
+			if (nearest_dot[0] >= same)
+				weight = dot >= same ? 1.0 : 0.0;
+			else
+				for (i = 0; i < found; i++)
+					if (nearest[i] == c)
+						weight = 1.0 / acos(dot > -1.0 ? (dot < 1.0 ? dot : 1.0) : -1.0);
+			if (weight <= 0.0)
+				continue;
+			{
+				const double *src_l = meas_power + ((c / 2) * 2 + (unsigned long)(0 ^ mirrored)) * BINS;
+				const double *src_r = meas_power + ((c / 2) * 2 + (unsigned long)(1 ^ mirrored)) * BINS;
+
+				for (k = 0; k < BINS; k++)
+				{
+					dst_left[k] += weight * src_l[k];
+					dst_right[k] += weight * src_r[k];
+				}
+			}
+			delay_sum += weight * (mirrored ? -meas_delay[c / 2] : meas_delay[c / 2]);
+			weight_sum += weight;
+		}
+		if (weight_sum > 0.0)
+		{
+			for (k = 0; k < BINS; k++)
+			{
+				dst_left[k] /= weight_sum;
+				dst_right[k] /= weight_sum;
+			}
+			delay_sum /= weight_sum;
+		}
+		if (symmetric)
+		{
+			for (k = 0; k < BINS; k++)
+				dst_left[k] = dst_right[k] = 0.5 * (dst_left[k] + dst_right[k]);
+			delay_sum = 0.0;
+		}
+		entry->delay = (float)(delay_sum < 0.0 ? 0.0 : delay_sum > HRTF_FRAMES - 3 ? HRTF_FRAMES - 3 : delay_sum);
+	}
+	hrtf_fir_bake_diffuse_eq(grid_power, total_dirs);
+	for (dir = 0; dir < total_dirs; dir++)
+	{
+		struct hrtf_fir_direction *entry = dir < HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS ?
+			&hrtf_fir_table[dir / HRTF_FIR_AZIMUTHS][dir % HRTF_FIR_AZIMUTHS] :
+			&hrtf_fir_poles[dir - HRTF_FIR_ELEVATIONS * HRTF_FIR_AZIMUTHS];
+		double mag[BINS];
+
+		for (ear = 0; ear < 2; ear++)
+		{
+			const double *sp = grid_power + ((size_t)dir * 2 + (size_t)ear) * BINS;
+
+			for (k = 0; k < BINS; k++)
+				mag[k] = sqrt(sp[k]);
+			hrtf_fir_minphase(mag, ear ? entry->right : entry->left);
+		}
+	}
+	free(vectors);
+	free(meas_power);
+	free(meas_delay);
+	free(grid_power);
+	free(re);
+	free(im);
+	hrtf_fir_from_sofa = TRUE;
+	hrtf_fir_ready = TRUE;
+	hrtf_fir_serial++;
+	return TRUE;
+}
+
+static void hrtf_fir_blend(const struct hrtf_fir_direction *a, const struct hrtf_fir_direction *b, float t,
+	struct hrtf_fir_direction *out)
+{
+	dsp_blend2(a->left, b->left, a->right, b->right, out->left, out->right, t, HRTF_FIR_TAPS);
+	out->delay = a->delay + (b->delay - a->delay) * t;
+}
+
+/* bilinear lookup on the 11 x 25 + 2 minimum-phase FIR grid (azimuth 0..180
+to the right, elevation -90..+90) */
+static void hrtf_fir_lookup(float azimuth, float elevation, struct hrtf_fir_direction *out)
+{
+	const float *rows = hrtf_fir_elevations;
+	float column = azimuth / 7.5f, round;
+	struct hrtf_fir_direction at[2];
+	int first, row, side;
+
+	column = column < 0.0f ? 0.0f : column > HRTF_FIR_AZIMUTHS - 1 ? (float)(HRTF_FIR_AZIMUTHS - 1) : column;
+	first = (int)column < HRTF_FIR_AZIMUTHS - 1 ? (int)column : HRTF_FIR_AZIMUTHS - 2;
+	round = column - (float)first;
+	elevation = elevation < -90.0f ? -90.0f : elevation > 90.0f ? 90.0f : elevation;
+	for (row = 0; row < HRTF_FIR_ELEVATIONS && elevation > rows[row + 1]; row++)
+		;
+	for (side = 0; side < 2; side++)
+	{
+		int at_row = row + side;
+
+		if (at_row == 0)
+			at[side] = hrtf_fir_poles[0];
+		else if (at_row == HRTF_FIR_ELEVATIONS + 1)
+			at[side] = hrtf_fir_poles[1];
+		else
+			hrtf_fir_blend(&hrtf_fir_table[at_row - 1][first], &hrtf_fir_table[at_row - 1][first + 1], round, &at[side]);
+	}
+	hrtf_fir_blend(&at[0], &at[1], (elevation - rows[row]) / (rows[row + 1] - rows[row]), out);
+}
+
+/* populate parameters->fir + parameters->delay for 64-tap FIR HRTF */
+static void hrtf_fir_place_into(float right, float up, float ahead, float distance, float meters, BOOL near_field,
+	struct hrtf_parameters *parameters)
+{
+	float strength, az_deg = 0.0f, el_deg = 0.0f;
+	struct hrtf_fir_direction middle;
+	int mirrored = 0, ear, tap;
+
+	if (near_field)
+	{
+		strength = (meters - NEAR_FIELD_HEAD) / NEAR_FIELD_HEAD;
+		strength = strength < 0.0f ? 0.0f : strength > 1.0f ? 1.0f : strength;
+	}
+	else
+		strength = distance < HRTF_NEAR ? distance / HRTF_NEAR : 1.0f;
+	if (distance > 1.0e-4f)
+	{
+		az_deg = atan2f(fabsf(right), ahead) * (180.0f / 3.14159265f);
+		el_deg = atan2f(up, sqrtf(right * right + ahead * ahead)) * (180.0f / 3.14159265f);
+		mirrored = right < 0.0f;
+	}
+	hrtf_fir_lookup(az_deg, el_deg, &middle);
+	if (near_field)
+	{
+		float ear_offset = NEAR_FIELD_HEAD / listener.distance_factor;
+		float fade = (NEAR_FIELD_FAR - meters) / (0.2f * NEAR_FIELD_FAR);
+
+		ear_offset *= fade < 0.0f ? 0.0f : fade > 1.0f ? 1.0f : fade;
+		for (ear = 0; ear < 2; ear++)
+		{
+			float side = right - (ear ? ear_offset : -ear_offset), horizontal = sqrtf(side * side + ahead * ahead);
+			float axis = ear ? right : -right, cosine = distance > 1.0e-4f ? axis / distance : 0.0f;
+			float correction[HRTF_BANDS], proximity_gain;
+			struct hrtf_fir_direction dir;
+			const float *taps;
+
+			hrtf_fir_lookup(atan2f(fabsf(side), ahead) * (180.0f / 3.14159265f),
+				atan2f(up, horizontal) * (180.0f / 3.14159265f), &dir);
+			taps = ear ^ (side < 0.0f) ? dir.right : dir.left;
+			cosine = cosine < -1.0f ? -1.0f : cosine > 1.0f ? 1.0f : cosine;
+			near_field_correction(meters, acosf(cosine) * (180.0f / 3.14159265f), correction);
+			/* broadband near-field proximity ILD gain (mean of bands 0..5) */
+			proximity_gain = powf(10.0f, (correction[0] + correction[1] + correction[2] + correction[3] +
+				correction[4] + correction[5]) / (6.0f * 20.0f));
+			for (tap = 0; tap < HRTF_FIR_TAPS; tap++)
+				parameters->fir[ear][tap] = strength * proximity_gain * taps[tap];
+			parameters->fir[ear][HRTF_FIR_TAPS - 1] += 1.0f - strength;
+		}
+	}
+	else
+	{
+		for (ear = 0; ear < 2; ear++)
+		{
+			const float *taps = ear ^ mirrored ? middle.right : middle.left;
+
+			for (tap = 0; tap < HRTF_FIR_TAPS; tap++)
+				parameters->fir[ear][tap] = strength * taps[tap];
+			parameters->fir[ear][HRTF_FIR_TAPS - 1] += 1.0f - strength;
+		}
+	}
+	/* fractional ITD delay (Catmull-Rom interpolation in hrtf_fir_run) */
+	parameters->delay[mirrored ? 1 : 0] = strength * middle.delay;
+	parameters->delay[!mirrored] = 0.0f;
+	parameters->fir_on = TRUE;
 }
 
 /* whether count floats are each +0, bit for bit (hrtf_run) */
@@ -2091,22 +4382,18 @@ static float hrtf_mix_step(float mix, float ramp_mix, float end)
 	return (ramp_mix > 0.0f && mix > end) || (ramp_mix < 0.0f && mix < end) ? end : mix;
 }
 
-#if defined(__SSE2__) && HRTF_BANDS == 9
-#include <emmintrin.h>
+#if DSP_HAVE_SIMD && HRTF_BANDS == 9
 
-/* hrtf_run's frames with SSE2 (1), or its scalar loop (0: the harness's
-"hrtf-simd" case compares them). Each lane does the scalar's operations in
-the scalar's order: with SSE's float arithmetic and no contraction
-(-ffp-contract=off) the same bits */
+/* hrtf_run's frames with 4-wide SIMD (1: SSE2 on x86-64, NEON on ARM64), or
+its scalar loop (0: the harness's "hrtf-simd" case compares them). Each lane
+does the scalar's operations in the scalar's order: with IEEE-754 float
+arithmetic and no contraction (-ffp-contract=off) the same bits */
 static int hrtf_simd = 1;
 
-/* flush_denormal's four at once: a lane under 1e-20 in size to +0 */
-static __m128 hrtf_flush4(__m128 value)
-{
-	__m128 size = _mm_and_ps(value, _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff)));
-
-	return _mm_andnot_ps(_mm_cmplt_ps(size, _mm_set1_ps(1.0e-20f)), value);
-}
+#ifndef _mm_set1_ps
+#define _mm_set1_ps(value) dsp_splat4(value)
+#define DSP_LOCAL_MM_SET1_PS 1
+#endif
 
 /* hrtf_run_sse's frames from from on, its parameters held (now, mix: no
 ramp left, each already the fixed point of its frame's add of nothing, so
@@ -2115,99 +4402,108 @@ sums into the lines, then the delays, the gains and the output four frames
 to a vector, an ear at a time, each lane the operations of the frame-at-a-
 time loop in its order (the same bits), and none of the weights' adds */
 static void hrtf_run_held_sse(const struct hrtf_parameters *now, float mix, float line[2][HRTF_LINE],
-	const __m128 c0[2], const __m128 c1[2], const __m128 c2[2], const __m128 c3[2], __m128 s0[2], __m128 s1[2],
-	const __m128 w[HRTF_BANDS], const float *direct, float *output, unsigned long from, unsigned long frames)
+	const dsp_v4f c0[2], const dsp_v4f c1[2], const dsp_v4f c2[2], const dsp_v4f c3[2], dsp_v4f s0[2], dsp_v4f s1[2],
+	const dsp_v4f w[HRTF_BANDS], const float *direct, float *output, unsigned long from, unsigned long frames)
 {
 	unsigned long frame, whole[2];
-	__m128 t[2], gain = _mm_set1_ps(now->gain), mixed = _mm_set1_ps(mix);
-	__m128 pair0 = _mm_set1_ps(now->pair[0]), pair1 = _mm_set1_ps(now->pair[1]);
+	dsp_v4f t[2], gain = dsp_splat4(now->gain), mixed = dsp_splat4(mix);
+	dsp_v4f pair0 = dsp_splat4(now->pair[0]), pair1 = _mm_set1_ps(now->pair[1]);
+	dsp_v4f c_half = dsp_splat4(0.5f), c_two = dsp_splat4(2.0f), c_three = dsp_splat4(3.0f);
+	dsp_v4f c_four = dsp_splat4(4.0f), c_five = dsp_splat4(5.0f);
 	int half, ear;
 
 	for (frame = from; frame < frames; frame++)
 	{
-		__m128 vx = _mm_set1_ps(direct[frame]), low[2], heard;
+		dsp_v4f vx = dsp_splat4(direct[frame]), low[2], heard;
 
 		for (half = 0; half < 2; half++)
 		{
-			__m128 y = _mm_add_ps(_mm_mul_ps(c0[half], vx), s0[half]);
+			dsp_v4f y = (c0[half] * vx) + s0[half];
 
-			s0[half] = hrtf_flush4(_mm_add_ps(_mm_sub_ps(_mm_mul_ps(c1[half], vx), _mm_mul_ps(c2[half], y)), s1[half]));
-			s1[half] = hrtf_flush4(_mm_sub_ps(_mm_mul_ps(c0[half], vx), _mm_mul_ps(c3[half], y)));
+			s0[half] = dsp_flush4(((c1[half] * vx) - (c2[half] * y)) + s1[half]);
+			s1[half] = dsp_flush4((c0[half] * vx) - (c3[half] * y));
 			low[half] = y;
 		}
-		heard = _mm_mul_ps(w[HRTF_BANDS - 1], vx);
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[0], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(0, 0, 0, 0))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[1], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(1, 1, 1, 1))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[2], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(2, 2, 2, 2))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[3], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(3, 3, 3, 3))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[4], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(0, 0, 0, 0))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[5], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(1, 1, 1, 1))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[6], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(2, 2, 2, 2))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[7], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(3, 3, 3, 3))));
-		_mm_store_ss(&line[0][HRTF_FRAMES + frame], heard);
-		_mm_store_ss(&line[1][HRTF_FRAMES + frame], _mm_shuffle_ps(heard, heard, _MM_SHUFFLE(1, 1, 1, 1)));
+		heard = w[HRTF_BANDS - 1] * vx;
+		heard = heard + (w[0] * __builtin_shufflevector(low[0], low[0], 0, 0, 0, 0));
+		heard = heard + (w[1] * __builtin_shufflevector(low[0], low[0], 1, 1, 1, 1));
+		heard = heard + (w[2] * __builtin_shufflevector(low[0], low[0], 2, 2, 2, 2));
+		heard = heard + (w[3] * __builtin_shufflevector(low[0], low[0], 3, 3, 3, 3));
+		heard = heard + (w[4] * __builtin_shufflevector(low[1], low[1], 0, 0, 0, 0));
+		heard = heard + (w[5] * __builtin_shufflevector(low[1], low[1], 1, 1, 1, 1));
+		heard = heard + (w[6] * __builtin_shufflevector(low[1], low[1], 2, 2, 2, 2));
+		heard = heard + (w[7] * __builtin_shufflevector(low[1], low[1], 3, 3, 3, 3));
+		line[0][HRTF_FRAMES + frame] = heard[0];
+		line[1][HRTF_FRAMES + frame] = heard[1];
 	}
 	for (ear = 0; ear < 2; ear++)
 	{
 		float delay = 1.0f + now->delay[ear];
 
 		whole[ear] = (unsigned long)delay;
-		t[ear] = _mm_set1_ps(delay - (float)whole[ear]);
+		t[ear] = dsp_splat4(delay - (float)whole[ear]);
 	}
 	for (frame = from; frame < frames; frame += 4)
 	{
 		/* (the last few frames: their lanes read the line's next frames,
 		written or not, and are not added) */
 		unsigned long count = frames - frame < 4 ? frames - frame : 4, lane;
-		__m128 sound[2], pairs[2];
+		dsp_v4f sound[2], pairs[2];
 
 		for (ear = 0; ear < 2; ear++)
 		{
 			const float *at = line[ear] + HRTF_FRAMES + frame - whole[ear];
-			__m128 newer = _mm_loadu_ps(at + 1), x0 = _mm_loadu_ps(at), x1 = _mm_loadu_ps(at - 1), older = _mm_loadu_ps(at - 2);
-			__m128 inner = _mm_sub_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(3.0f), _mm_sub_ps(x0, x1)), older), newer);
-			__m128 middle = _mm_add_ps(_mm_sub_ps(_mm_add_ps(_mm_sub_ps(_mm_mul_ps(_mm_set1_ps(2.0f), newer),
-				_mm_mul_ps(_mm_set1_ps(5.0f), x0)), _mm_mul_ps(_mm_set1_ps(4.0f), x1)), older), _mm_mul_ps(t[ear], inner));
+			dsp_v4f newer = dsp_loadu4(at + 1), x0 = dsp_loadu4(at), x1 = dsp_loadu4(at - 1), older = dsp_loadu4(at - 2);
+			dsp_v4f inner = ((c_three * (x0 - x1)) + older) - newer;
+			dsp_v4f middle = ((((c_two * newer) - (c_five * x0)) + (c_four * x1)) - older) + (t[ear] * inner);
 
-			sound[ear] = _mm_add_ps(x0, _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), t[ear]),
-				_mm_add_ps(_mm_sub_ps(x1, newer), _mm_mul_ps(t[ear], middle))));
-			sound[ear] = _mm_mul_ps(_mm_mul_ps(sound[ear], gain), mixed);
+			sound[ear] = x0 + ((c_half * t[ear]) * ((x1 - newer) + (t[ear] * middle)));
+			sound[ear] = (sound[ear] * gain) * mixed;
 		}
 		/* (each frame's two ears side by side: frames 0 and 1, then 2 and 3) */
-		pairs[0] = _mm_unpacklo_ps(sound[0], sound[1]);
-		pairs[1] = _mm_unpackhi_ps(sound[0], sound[1]);
+		pairs[0] = __builtin_shufflevector(sound[0], sound[1], 0, 4, 1, 5);
+		pairs[1] = __builtin_shufflevector(sound[0], sound[1], 2, 6, 3, 7);
 		if (output_channels == 6)
 		{
 			for (lane = 0; lane < count; lane++)
 			{
 				float *front = output + (frame + lane) * 6, *back = front + 4;
-				__m128 ears = lane & 1 ? _mm_movehl_ps(pairs[lane >> 1], pairs[lane >> 1]) : pairs[lane >> 1];
+				dsp_v4f ears = lane & 1 ? __builtin_shufflevector(pairs[lane >> 1], pairs[lane >> 1], 2, 3, 2, 3) :
+					pairs[lane >> 1];
+				dsp_v4f f = ears * pair0, b = ears * pair1;
 
-				_mm_storel_pi((__m64 *)front, _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)front),
-					_mm_mul_ps(ears, pair0)));
-				_mm_storel_pi((__m64 *)back, _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)back),
-					_mm_mul_ps(ears, pair1)));
+				front[0] += f[0];
+				front[1] += f[1];
+				back[0] += b[0];
+				back[1] += b[1];
 			}
 		}
 		else if (count == 4)
 		{
 			float *pair = output + frame * 2;
 
-			_mm_storeu_ps(pair, _mm_add_ps(_mm_loadu_ps(pair), pairs[0]));
-			_mm_storeu_ps(pair + 4, _mm_add_ps(_mm_loadu_ps(pair + 4), pairs[1]));
+			dsp_storeu4(pair, dsp_loadu4(pair) + pairs[0]);
+			dsp_storeu4(pair + 4, dsp_loadu4(pair + 4) + pairs[1]);
 		}
 		else
 		{
 			for (lane = 0; lane < count; lane++)
 			{
 				float *pair = output + (frame + lane) * 2;
-				__m128 ears = lane & 1 ? _mm_movehl_ps(pairs[lane >> 1], pairs[lane >> 1]) : pairs[lane >> 1];
+				dsp_v4f ears = lane & 1 ? __builtin_shufflevector(pairs[lane >> 1], pairs[lane >> 1], 2, 3, 2, 3) :
+					pairs[lane >> 1];
 
-				_mm_storel_pi((__m64 *)pair, _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)pair), ears));
+				pair[0] += ears[0];
+				pair[1] += ears[1];
 			}
 		}
 	}
 }
+
+#ifdef DSP_LOCAL_MM_SET1_PS
+#undef _mm_set1_ps
+#undef DSP_LOCAL_MM_SET1_PS
+#endif
 
 /* hrtf_run's loop over its frames: the low passes four bands to a vector,
 the two ears' weighted sums two lanes of one; the delays, the gains and
@@ -2217,7 +4513,9 @@ static void hrtf_run_sse(struct hrtf_parameters *now_at, struct hrtf_parameters 
 	const struct hrtf_parameters *target, float mix, float ramp_mix, float mix_end)
 {
 	struct hrtf_parameters now = *now_at, ramp = *ramp_at;
-	__m128 c0[2], c1[2], c2[2], c3[2], s0[2], s1[2], w[HRTF_BANDS], r[HRTF_BANDS];
+	dsp_v4f c0[2], c1[2], c2[2], c3[2], s0[2], s1[2], w[HRTF_BANDS], r[HRTF_BANDS];
+	dsp_v4f c_half = dsp_splat4(0.5f), c_two = dsp_splat4(2.0f), c_three = dsp_splat4(3.0f);
+	dsp_v4f c_four = dsp_splat4(4.0f), c_five = dsp_splat4(5.0f), v_zero = dsp_splat4(0.0f);
 	unsigned long frame;
 	int half, band;
 
@@ -2225,72 +4523,71 @@ static void hrtf_run_sse(struct hrtf_parameters *now_at, struct hrtf_parameters 
 	{
 		const float (*c)[4] = (const float (*)[4])&hrtf.lowpass[half * 4];
 
-		c0[half] = _mm_setr_ps(c[0][0], c[1][0], c[2][0], c[3][0]);
-		c1[half] = _mm_setr_ps(c[0][1], c[1][1], c[2][1], c[3][1]);
-		c2[half] = _mm_setr_ps(c[0][2], c[1][2], c[2][2], c[3][2]);
-		c3[half] = _mm_setr_ps(c[0][3], c[1][3], c[2][3], c[3][3]);
-		s0[half] = _mm_setr_ps(state[half * 4][0], state[half * 4 + 1][0], state[half * 4 + 2][0], state[half * 4 + 3][0]);
-		s1[half] = _mm_setr_ps(state[half * 4][1], state[half * 4 + 1][1], state[half * 4 + 2][1], state[half * 4 + 3][1]);
+		c0[half] = dsp_set4(c[0][0], c[1][0], c[2][0], c[3][0]);
+		c1[half] = dsp_set4(c[0][1], c[1][1], c[2][1], c[3][1]);
+		c2[half] = dsp_set4(c[0][2], c[1][2], c[2][2], c[3][2]);
+		c3[half] = dsp_set4(c[0][3], c[1][3], c[2][3], c[3][3]);
+		s0[half] = dsp_set4(state[half * 4][0], state[half * 4 + 1][0], state[half * 4 + 2][0], state[half * 4 + 3][0]);
+		s1[half] = dsp_set4(state[half * 4][1], state[half * 4 + 1][1], state[half * 4 + 2][1], state[half * 4 + 3][1]);
 	}
 	for (band = 0; band < HRTF_BANDS; band++)
 	{
-		w[band] = _mm_setr_ps(now.weights[0][band], now.weights[1][band], 0.0f, 0.0f);
-		r[band] = _mm_setr_ps(ramp.weights[0][band], ramp.weights[1][band], 0.0f, 0.0f);
+		w[band] = dsp_set4(now.weights[0][band], now.weights[1][band], 0.0f, 0.0f);
+		r[band] = dsp_set4(ramp.weights[0][band], ramp.weights[1][band], 0.0f, 0.0f);
 	}
 	for (frame = 0; frame < frames; frame++)
 	{
 		float x = direct[frame];
-		__m128 vx = _mm_set1_ps(x), low[2], heard;
-		float ears[4];
+		dsp_v4f vx = dsp_splat4(x), low[2], heard;
+
 		for (half = 0; half < 2; half++)
 		{
-			__m128 y = _mm_add_ps(_mm_mul_ps(c0[half], vx), s0[half]);
+			dsp_v4f y = (c0[half] * vx) + s0[half];
 
-			s0[half] = hrtf_flush4(_mm_add_ps(_mm_sub_ps(_mm_mul_ps(c1[half], vx), _mm_mul_ps(c2[half], y)), s1[half]));
-			s1[half] = hrtf_flush4(_mm_sub_ps(_mm_mul_ps(c0[half], vx), _mm_mul_ps(c3[half], y)));
+			s0[half] = dsp_flush4(((c1[half] * vx) - (c2[half] * y)) + s1[half]);
+			s1[half] = dsp_flush4((c0[half] * vx) - (c3[half] * y));
 			low[half] = y;
 		}
-		heard = _mm_mul_ps(w[HRTF_BANDS - 1], vx);
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[0], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(0, 0, 0, 0))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[1], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(1, 1, 1, 1))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[2], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(2, 2, 2, 2))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[3], _mm_shuffle_ps(low[0], low[0], _MM_SHUFFLE(3, 3, 3, 3))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[4], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(0, 0, 0, 0))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[5], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(1, 1, 1, 1))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[6], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(2, 2, 2, 2))));
-		heard = _mm_add_ps(heard, _mm_mul_ps(w[7], _mm_shuffle_ps(low[1], low[1], _MM_SHUFFLE(3, 3, 3, 3))));
-		_mm_storeu_ps(ears, heard);
-		line[0][HRTF_FRAMES + frame] = ears[0];
-		line[1][HRTF_FRAMES + frame] = ears[1];
+		heard = w[HRTF_BANDS - 1] * vx;
+		heard = heard + (w[0] * __builtin_shufflevector(low[0], low[0], 0, 0, 0, 0));
+		heard = heard + (w[1] * __builtin_shufflevector(low[0], low[0], 1, 1, 1, 1));
+		heard = heard + (w[2] * __builtin_shufflevector(low[0], low[0], 2, 2, 2, 2));
+		heard = heard + (w[3] * __builtin_shufflevector(low[0], low[0], 3, 3, 3, 3));
+		heard = heard + (w[4] * __builtin_shufflevector(low[1], low[1], 0, 0, 0, 0));
+		heard = heard + (w[5] * __builtin_shufflevector(low[1], low[1], 1, 1, 1, 1));
+		heard = heard + (w[6] * __builtin_shufflevector(low[1], low[1], 2, 2, 2, 2));
+		heard = heard + (w[7] * __builtin_shufflevector(low[1], low[1], 3, 3, 3, 3));
+		line[0][HRTF_FRAMES + frame] = heard[0];
+		line[1][HRTF_FRAMES + frame] = heard[1];
 		{
 			/* (hrtf_read's, an ear to a lane) */
 			float delay0 = 1.0f + now.delay[0], delay1 = 1.0f + now.delay[1];
 			unsigned long whole0 = (unsigned long)delay0, whole1 = (unsigned long)delay1;
 			const float *at0 = line[0] + HRTF_FRAMES + frame - whole0, *at1 = line[1] + HRTF_FRAMES + frame - whole1;
-			__m128 t = _mm_setr_ps(delay0 - (float)whole0, delay1 - (float)whole1, 0.0f, 0.0f);
-			__m128 newer = _mm_setr_ps(at0[1], at1[1], 0.0f, 0.0f), x0 = _mm_setr_ps(at0[0], at1[0], 0.0f, 0.0f);
-			__m128 x1 = _mm_setr_ps(at0[-1], at1[-1], 0.0f, 0.0f), older = _mm_setr_ps(at0[-2], at1[-2], 0.0f, 0.0f);
-			__m128 inner = _mm_sub_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(3.0f), _mm_sub_ps(x0, x1)), older), newer);
-			__m128 middle = _mm_add_ps(_mm_sub_ps(_mm_add_ps(_mm_sub_ps(_mm_mul_ps(_mm_set1_ps(2.0f), newer),
-				_mm_mul_ps(_mm_set1_ps(5.0f), x0)), _mm_mul_ps(_mm_set1_ps(4.0f), x1)), older), _mm_mul_ps(t, inner));
-			__m128 sound = _mm_add_ps(x0, _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), t),
-				_mm_add_ps(_mm_sub_ps(x1, newer), _mm_mul_ps(t, middle))));
+			dsp_v4f t = dsp_set4(delay0 - (float)whole0, delay1 - (float)whole1, 0.0f, 0.0f);
+			dsp_v4f newer = dsp_set4(at0[1], at1[1], 0.0f, 0.0f), x0 = dsp_set4(at0[0], at1[0], 0.0f, 0.0f);
+			dsp_v4f x1 = dsp_set4(at0[-1], at1[-1], 0.0f, 0.0f), older = dsp_set4(at0[-2], at1[-2], 0.0f, 0.0f);
+			dsp_v4f inner = ((c_three * (x0 - x1)) + older) - newer;
+			dsp_v4f middle = ((((c_two * newer) - (c_five * x0)) + (c_four * x1)) - older) + (t * inner);
+			dsp_v4f sound = x0 + ((c_half * t) * ((x1 - newer) + (t * middle)));
 
-			sound = _mm_mul_ps(_mm_mul_ps(sound, _mm_set1_ps(now.gain)), _mm_set1_ps(mix));
+			sound = (sound * dsp_splat4(now.gain)) * dsp_splat4(mix);
 			if (output_channels == 6)
 			{
 				float *front = output + frame * 6, *back = front + 4;
+				dsp_v4f f = sound * dsp_splat4(now.pair[0]), b = sound * dsp_splat4(now.pair[1]);
 
-				_mm_storel_pi((__m64 *)front, _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)front),
-					_mm_mul_ps(sound, _mm_set1_ps(now.pair[0]))));
-				_mm_storel_pi((__m64 *)back, _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)back),
-					_mm_mul_ps(sound, _mm_set1_ps(now.pair[1]))));
+				front[0] += f[0];
+				front[1] += f[1];
+				back[0] += b[0];
+				back[1] += b[1];
 			}
 			else
 			{
 				float *pair = output + frame * 2;
 
-				_mm_storel_pi((__m64 *)pair, _mm_add_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)pair), sound));
+				pair[0] += sound[0];
+				pair[1] += sound[1];
 			}
 		}
 		/* (at the ramp's end, exactly the new ones, held) */
@@ -2303,8 +4600,8 @@ static void hrtf_run_sse(struct hrtf_parameters *now_at, struct hrtf_parameters 
 			memset(&ramp, 0, sizeof(ramp));
 			for (band = 0; band < HRTF_BANDS; band++)
 			{
-				w[band] = _mm_setr_ps(target->weights[0][band], target->weights[1][band], 0.0f, 0.0f);
-				r[band] = _mm_setzero_ps();
+				w[band] = dsp_set4(target->weights[0][band], target->weights[1][band], 0.0f, 0.0f);
+				r[band] = v_zero;
 			}
 		}
 		else
@@ -2313,7 +4610,7 @@ static void hrtf_run_sse(struct hrtf_parameters *now_at, struct hrtf_parameters 
 			now.delay[0] += ramp.delay[0];
 			now.delay[1] += ramp.delay[1];
 			for (band = 0; band < HRTF_BANDS; band++)
-				w[band] = _mm_add_ps(w[band], r[band]);
+				w[band] = w[band] + r[band];
 			now.gain += ramp.gain;
 			now.pair[0] += ramp.pair[0];
 			now.pair[1] += ramp.pair[1];
@@ -2332,28 +4629,231 @@ static void hrtf_run_sse(struct hrtf_parameters *now_at, struct hrtf_parameters 
 	}
 	for (band = 0; band < HRTF_BANDS; band++)
 	{
-		float lanes[4];
-
-		_mm_storeu_ps(lanes, w[band]);
-		now.weights[0][band] = lanes[0];
-		now.weights[1][band] = lanes[1];
+		now.weights[0][band] = w[band][0];
+		now.weights[1][band] = w[band][1];
 	}
 	for (half = 0; half < 2; half++)
 	{
-		float a[4], b[4];
-
-		_mm_storeu_ps(a, s0[half]);
-		_mm_storeu_ps(b, s1[half]);
 		for (band = 0; band < 4; band++)
 		{
-			state[half * 4 + band][0] = a[band];
-			state[half * 4 + band][1] = b[band];
+			state[half * 4 + band][0] = s0[half][band];
+			state[half * 4 + band][1] = s1[half][band];
 		}
 	}
 	*now_at = now;
 	*ramp_at = ramp;
 }
 #endif
+
+/* Upgrade #4A: 64-tap minimum-phase FIR HRTF voice pass with block-level
+AVX2/SSE2/NEON dual-ear FIR convolution (and single-pass 4-filter crossfade
+during head rotation) plus 4-wide vectorized Catmull-Rom ITD delay & output */
+static void hrtf_fir_run(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES], float fir_in[HRTF_FRAMES],
+	const float *direct, float *output, unsigned long frames, unsigned long ramp_frames,
+	const struct hrtf_parameters *target, float mix, float ramp_mix, float mix_end)
+{
+	float line[2][HRTF_LINE];
+	float in_buf[HRTF_FIR_TAPS - 1 + MIX_CHUNK_FRAMES];
+	struct hrtf_parameters now = *current;
+	float share = ramp_frames ? 1.0f / (float)ramp_frames : 0.0f;
+	float ramp_delay[2], ramp_gain, ramp_pair[2];
+	unsigned long frame, fir_ramp;
+	int ear, k;
+
+	if (!now.fir_on)
+	{
+		memcpy(now.fir, target->fir, sizeof(now.fir));
+		now.fir_on = TRUE;
+	}
+	ramp_delay[0] = (target->delay[0] - now.delay[0]) * share;
+	ramp_delay[1] = (target->delay[1] - now.delay[1]) * share;
+	ramp_gain = (target->gain - now.gain) * share;
+	ramp_pair[0] = (target->pair[0] - now.pair[0]) * share;
+	ramp_pair[1] = (target->pair[1] - now.pair[1]) * share;
+	if (hrtf_at_rest(direct, frames) && hrtf_at_rest(&kept[0][0], 2 * HRTF_FRAMES) &&
+		hrtf_at_rest(fir_in, HRTF_FIR_TAPS - 1))
+	{
+		if (!ramp_frames || frames >= ramp_frames)
+		{
+			now = *target;
+		}
+		else
+		{
+			float frac = (float)frames * share;
+
+			for (ear = 0; ear < 2; ear++)
+			{
+				now.delay[ear] += (target->delay[ear] - now.delay[ear]) * frac;
+				for (k = 0; k < HRTF_FIR_TAPS; k++)
+					now.fir[ear][k] += (target->fir[ear][k] - now.fir[ear][k]) * frac;
+			}
+			now.gain += (target->gain - now.gain) * frac;
+			now.pair[0] += (target->pair[0] - now.pair[0]) * frac;
+			now.pair[1] += (target->pair[1] - now.pair[1]) * frac;
+		}
+		memcpy(now.decibels, target->decibels, sizeof(now.decibels));
+		*current = now;
+		return;
+	}
+	memcpy(in_buf, fir_in, (HRTF_FIR_TAPS - 1) * sizeof(float));
+	memcpy(in_buf + (HRTF_FIR_TAPS - 1), direct, frames * sizeof(float));
+	for (ear = 0; ear < 2; ear++)
+		memcpy(line[ear], kept[ear], sizeof(kept[ear]));
+
+	/* whole-block SIMD FIR pass (single AVX2/SSE2/NEON dispatch per chunk):
+	frames 0..fir_ramp-1 crossfade old -> target FIR in one pass; remaining
+	frames use the settled FIR with 4-frame blocked dual-ear convolution */
+	fir_ramp = ramp_frames < frames ? ramp_frames : frames;
+	if (fir_ramp > 0)
+		dsp_fir4_crossfade_block(in_buf, now.fir[0], now.fir[1], target->fir[0], target->fir[1],
+			line[0] + HRTF_FRAMES, line[1] + HRTF_FRAMES, fir_ramp, share, HRTF_FIR_TAPS);
+	if (fir_ramp < frames)
+	{
+		const float *h0 = ramp_frames > 0 ? target->fir[0] : now.fir[0];
+		const float *h1 = ramp_frames > 0 ? target->fir[1] : now.fir[1];
+
+		dsp_fir2_block(in_buf + fir_ramp, h0, h1, line[0] + HRTF_FRAMES + fir_ramp,
+			line[1] + HRTF_FRAMES + fir_ramp, frames - fir_ramp, HRTF_FIR_TAPS);
+	}
+
+	/* ramping ITD/gain phase */
+	for (frame = 0; frame < frames; frame++)
+	{
+		if (frame >= ramp_frames && (ramp_mix == 0.0f || mix == mix_end))
+			break;
+		for (ear = 0; ear < 2; ear++)
+		{
+			float heard = hrtf_read(line[ear] + HRTF_FRAMES + frame, 1.0f + now.delay[ear]) * now.gain * mix;
+
+			if (output_channels == 6)
+			{
+				output[frame * 6 + ear] += heard * now.pair[0];
+				output[frame * 6 + 4 + ear] += heard * now.pair[1];
+			}
+			else
+				output[frame * 2 + ear] += heard;
+		}
+		if (frame + 1 == ramp_frames)
+		{
+			now = *target;
+			ramp_delay[0] = ramp_delay[1] = ramp_gain = ramp_pair[0] = ramp_pair[1] = 0.0f;
+		}
+		else if (frame < ramp_frames)
+		{
+			now.delay[0] += ramp_delay[0];
+			now.delay[1] += ramp_delay[1];
+			now.gain += ramp_gain;
+			now.pair[0] += ramp_pair[0];
+			now.pair[1] += ramp_pair[1];
+		}
+		mix = hrtf_mix_step(mix, ramp_mix, mix_end);
+	}
+	/* held phase: 4-wide vectorized Catmull-Rom ITD output */
+	if (frame < frames)
+	{
+		unsigned long from = frame, whole[2];
+		float frac[2];
+
+		for (ear = 0; ear < 2; ear++)
+		{
+			float delay = 1.0f + now.delay[ear];
+
+			whole[ear] = (unsigned long)delay;
+			frac[ear] = delay - (float)whole[ear];
+		}
+#if DSP_HAVE_SIMD
+		{
+			dsp_v4f vt[2], gain = dsp_splat4(now.gain), mixed = dsp_splat4(mix);
+			dsp_v4f pair0 = dsp_splat4(now.pair[0]), pair1 = dsp_splat4(now.pair[1]);
+			dsp_v4f c_half = dsp_splat4(0.5f), c_two = dsp_splat4(2.0f), c_three = dsp_splat4(3.0f);
+			dsp_v4f c_four = dsp_splat4(4.0f), c_five = dsp_splat4(5.0f);
+
+			vt[0] = dsp_splat4(frac[0]);
+			vt[1] = dsp_splat4(frac[1]);
+			for (frame = from; frame < frames; frame += 4)
+			{
+				unsigned long count = frames - frame < 4 ? frames - frame : 4, lane;
+				dsp_v4f sound[2], pairs[2];
+
+				for (ear = 0; ear < 2; ear++)
+				{
+					const float *at = line[ear] + HRTF_FRAMES + frame - whole[ear];
+					dsp_v4f newer = dsp_loadu4(at + 1), x0 = dsp_loadu4(at), x1 = dsp_loadu4(at - 1), older = dsp_loadu4(at - 2);
+					dsp_v4f inner = ((c_three * (x0 - x1)) + older) - newer;
+					dsp_v4f middle = ((((c_two * newer) - (c_five * x0)) + (c_four * x1)) - older) + (vt[ear] * inner);
+
+					sound[ear] = x0 + ((c_half * vt[ear]) * ((x1 - newer) + (vt[ear] * middle)));
+					sound[ear] = (sound[ear] * gain) * mixed;
+				}
+				pairs[0] = __builtin_shufflevector(sound[0], sound[1], 0, 4, 1, 5);
+				pairs[1] = __builtin_shufflevector(sound[0], sound[1], 2, 6, 3, 7);
+				if (output_channels == 6)
+				{
+					for (lane = 0; lane < count; lane++)
+					{
+						float *front = output + (frame + lane) * 6, *back = front + 4;
+						dsp_v4f ears = lane & 1 ?
+							__builtin_shufflevector(pairs[lane >> 1], pairs[lane >> 1], 2, 3, 2, 3) : pairs[lane >> 1];
+						dsp_v4f f = ears * pair0, b = ears * pair1;
+
+						front[0] += f[0];
+						front[1] += f[1];
+						back[0] += b[0];
+						back[1] += b[1];
+					}
+				}
+				else if (count == 4)
+				{
+					float *pair = output + frame * 2;
+
+					dsp_storeu4(pair, dsp_loadu4(pair) + pairs[0]);
+					dsp_storeu4(pair + 4, dsp_loadu4(pair + 4) + pairs[1]);
+				}
+				else
+				{
+					for (lane = 0; lane < count; lane++)
+					{
+						float *pair = output + (frame + lane) * 2;
+						dsp_v4f ears = lane & 1 ?
+							__builtin_shufflevector(pairs[lane >> 1], pairs[lane >> 1], 2, 3, 2, 3) : pairs[lane >> 1];
+
+						pair[0] += ears[0];
+						pair[1] += ears[1];
+					}
+				}
+			}
+		}
+#else
+		for (frame = from; frame < frames; frame++)
+			for (ear = 0; ear < 2; ear++)
+			{
+				float heard = hrtf_read(line[ear] + HRTF_FRAMES + frame, 1.0f + now.delay[ear]) * now.gain * mix;
+
+				if (output_channels == 6)
+				{
+					output[frame * 6 + ear] += heard * now.pair[0];
+					output[frame * 6 + 4 + ear] += heard * now.pair[1];
+				}
+				else
+					output[frame * 2 + ear] += heard;
+			}
+#endif
+	}
+	else if (ramp_frames > frames)
+	{
+		/* ramp continues in the next chunk: advance stored FIR taps once */
+		float alpha = (float)frames * share;
+
+		for (ear = 0; ear < 2; ear++)
+			for (k = 0; k < HRTF_FIR_TAPS; k++)
+				now.fir[ear][k] += (target->fir[ear][k] - now.fir[ear][k]) * alpha;
+	}
+	memcpy(fir_in, in_buf + frames, (HRTF_FIR_TAPS - 1) * sizeof(float));
+	for (ear = 0; ear < 2; ear++)
+		memcpy(kept[ear], line[ear] + frames, sizeof(kept[ear]));
+	memcpy(now.decibels, target->decibels, sizeof(now.decibels));
+	*current = now;
+}
 
 /* frames of a mono voice's direct path (direct) through the HRTF to each
 ear, added to output (frames of output_channels: on 5.1 to the front pair
@@ -2363,8 +4863,8 @@ voice's parameters (stream->hrtf_current) to target, ramped over the
 ramp_frames left (more than frames: on in the next mix); a pass of its own
 over the mix, each ear's line one run of frames (the voice's last and
 these), so that it keeps to registers */
-static void hrtf_run(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES], float bands[HRTF_BANDS - 1][2],
-	const float *direct, float *output, unsigned long frames, unsigned long ramp_frames,
+static void hrtf_run_ex(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES], float bands[HRTF_BANDS - 1][2],
+	float *fir_in, const float *direct, float *output, unsigned long frames, unsigned long ramp_frames,
 	const struct hrtf_parameters *target, float mix, float ramp_mix, float mix_end)
 {
 	float line[2][HRTF_LINE];
@@ -2374,6 +4874,18 @@ static void hrtf_run(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES]
 	unsigned long frame;
 	int ear, band;
 
+	if (target->fir_on)
+	{
+		float local_in[HRTF_FRAMES];
+
+		if (!fir_in)
+		{
+			memset(local_in, 0, sizeof(local_in));
+			fir_in = local_in;
+		}
+		hrtf_fir_run(current, kept, fir_in, direct, output, frames, ramp_frames, target, mix, ramp_mix, mix_end);
+		return;
+	}
 	for (ear = 0; ear < 2; ear++)
 	{
 		ramp.delay[ear] = (target->delay[ear] - now.delay[ear]) * share;
@@ -2413,7 +4925,7 @@ static void hrtf_run(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES]
 		return;
 	}
 	memcpy(state, bands, sizeof(state));
-#if defined(__SSE2__) && HRTF_BANDS == 9
+#if DSP_HAVE_SIMD && HRTF_BANDS == 9
 	if (hrtf_simd)
 		hrtf_run_sse(&now, &ramp, line, state, direct, output, frames, ramp_frames, target, mix, ramp_mix, mix_end);
 	else
@@ -2471,13 +4983,20 @@ static void hrtf_run(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES]
 	memcpy(bands, state, sizeof(state));
 }
 
+static void hrtf_run(struct hrtf_parameters *current, float kept[2][HRTF_FRAMES], float bands[HRTF_BANDS - 1][2],
+	const float *direct, float *output, unsigned long frames, unsigned long ramp_frames,
+	const struct hrtf_parameters *target, float mix, float ramp_mix, float mix_end)
+{
+	hrtf_run_ex(current, kept, bands, NULL, direct, output, frames, ramp_frames, target, mix, ramp_mix, mix_end);
+}
+
 /* (the voice's own way, its one channel's or a spread voice's left's:
-hrtf_run; a spread voice's right channel takes its second, mix_voice) */
+hrtf_run_ex; a spread voice's right channel takes its second, mix_voice) */
 static void hrtf_process(struct sdl_stream *stream, const float *direct, float *output, unsigned long frames,
 	unsigned long ramp_frames, const struct hrtf_parameters *target, float mix, float ramp_mix, float mix_end)
 {
-	hrtf_run(&stream->hrtf_current, stream->hrtf_frames, stream->hrtf_bands, direct, output, frames, ramp_frames,
-		target, mix, ramp_mix, mix_end);
+	hrtf_run_ex(&stream->hrtf_current, stream->hrtf_frames, stream->hrtf_bands, stream->hrtf_fir_in, direct, output,
+		frames, ramp_frames, target, mix, ramp_mix, mix_end);
 }
 
 /* ---------- audio.spatial "transaural": the HRTF over two speakers
@@ -2735,30 +5254,19 @@ static void transaural_design(void)
 }
 
 /* the HRTF's output this chunk on one of the buses (index, stereo) through
-the canceller, added to output (stereo) */
+the canceller, added to output (stereo); 128-tap 2x2 MIMO FIR vectorized in
+4-frame blocks (AVX2, SSE2, ARM64 NEON, scalar fallback) */
 static void transaural_cancel(int index, const float *bus, float *output, unsigned long frames)
 {
 	float (*history)[TRANSAURAL_TAPS - 1 + MIX_CHUNK_FRAMES] = transaural.history[index];
 	unsigned long frame;
-	int speaker, ear, t;
+	int ear;
 
 	for (ear = 0; ear < 2; ear++)
 		for (frame = 0; frame < frames; frame++)
 			history[ear][TRANSAURAL_TAPS - 1 + frame] = bus[frame * 2 + ear];
-	for (frame = 0; frame < frames; frame++)
-		for (speaker = 0; speaker < 2; speaker++)
-		{
-			float sum = 0.0f;
-
-			for (ear = 0; ear < 2; ear++)
-			{
-				const float *x = &history[ear][frame], *h = transaural.filter[speaker][ear];
-
-				for (t = 0; t < TRANSAURAL_TAPS; t++)
-					sum += h[t] * x[t];
-			}
-			output[frame * 2 + speaker] += sum;
-		}
+	dsp_transaural_block(history[0], history[1], transaural.filter[0][0], transaural.filter[0][1],
+		transaural.filter[1][0], transaural.filter[1][1], output, frames, TRANSAURAL_TAPS);
 	for (ear = 0; ear < 2; ear++)
 		memmove(history[ear], history[ear] + frames, (TRANSAURAL_TAPS - 1) * sizeof(float));
 }
@@ -3425,7 +5933,10 @@ static void voice_gains_spread(const struct sdl_stream *stream, float *left, flo
 		level_direct = level_3d * gain_from_millibels(stream->direct);
 		if (stream->direct_hf < stream->direct)
 			*direct_lowpass = lowpass_coefficient(gain_from_millibels(stream->direct_hf - stream->direct), cosine);
-		if (reverb_enabled)
+		/* Upgrade #5: bypass the redundant 2001 Xbox I3DL2 reverb send when
+		the voice is marked late_only or handled by the 16-line FDN */
+		if (reverb_enabled && !(stream->acoustic.on &&
+			(stream->acoustic.late_only || (stream->acoustic.late_area > 0.0f && stream->acoustic.late_decay > 0.0f))))
 		{
 			LONG level = environment.lRoom + stream->room;
 			LONG high_level = environment.lRoom + environment.lRoomHF + stream->room_hf;
@@ -3797,17 +6308,23 @@ the way to the next */
 static float resampler_dot(const float *frames, const float *weights, const float *deltas, float blend)
 {
 #if RESAMPLER_LANES == 4
-	resampler_vector sum = { 0.0f, 0.0f, 0.0f, 0.0f }, blends = { blend, blend, blend, blend };
-	int tap;
-
-	for (tap = 0; tap < RESAMPLER_TAPS; tap += 4)
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+		return dsp_resampler_dot_avx2(frames, weights, deltas, blend, RESAMPLER_TAPS);
+#endif
 	{
-		resampler_vector weight = *(const resampler_vector *)(weights + tap) +
-			*(const resampler_vector *)(deltas + tap) * blends;
+		resampler_vector sum = { 0.0f, 0.0f, 0.0f, 0.0f }, blends = { blend, blend, blend, blend };
+		int tap;
 
-		sum += *(const resampler_unaligned_vector *)(frames + tap) * weight;
+		for (tap = 0; tap < RESAMPLER_TAPS; tap += 4)
+		{
+			resampler_vector weight = *(const resampler_vector *)(weights + tap) +
+				*(const resampler_vector *)(deltas + tap) * blends;
+
+			sum += *(const resampler_unaligned_vector *)(frames + tap) * weight;
+		}
+		return (sum[0] + sum[1]) + (sum[2] + sum[3]);
 	}
-	return (sum[0] + sum[1]) + (sum[2] + sum[3]);
 #else
 	float sum = 0.0f;
 	int tap;
@@ -3822,16 +6339,12 @@ static float resampler_dot(const float *frames, const float *weights, const floa
 static float direct_dot(const float *frames, const float *weights, const float *deltas, float blend)
 {
 #if RESAMPLER_LANES == 4
-	resampler_vector sum = { 0.0f, 0.0f, 0.0f, 0.0f }, blends = { blend, blend, blend, blend };
-	int tap;
+	resampler_vector blends = { blend, blend, blend, blend };
+	resampler_vector w0 = *(const resampler_vector *)(weights) + *(const resampler_vector *)(deltas) * blends;
+	resampler_vector w1 = *(const resampler_vector *)(weights + 4) + *(const resampler_vector *)(deltas + 4) * blends;
+	resampler_vector sum = *(const resampler_unaligned_vector *)(frames) * w0 +
+		*(const resampler_unaligned_vector *)(frames + 4) * w1;
 
-	for (tap = 0; tap < DIRECT_TAPS; tap += 4)
-	{
-		resampler_vector weight = *(const resampler_vector *)(weights + tap) +
-			*(const resampler_vector *)(deltas + tap) * blends;
-
-		sum += *(const resampler_unaligned_vector *)(frames + tap) * weight;
-	}
 	return (sum[0] + sum[1]) + (sum[2] + sum[3]);
 #else
 	float sum = 0.0f;
@@ -3848,20 +6361,29 @@ static void resampler_dot2(const float *left_frames, const float *right_frames, 
 	const float *deltas, float blend, float *left, float *right)
 {
 #if RESAMPLER_LANES == 4
-	resampler_vector left_sum = { 0.0f, 0.0f, 0.0f, 0.0f }, right_sum = left_sum;
-	resampler_vector blends = { blend, blend, blend, blend };
-	int tap;
-
-	for (tap = 0; tap < RESAMPLER_TAPS; tap += 4)
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
 	{
-		resampler_vector weight = *(const resampler_vector *)(weights + tap) +
-			*(const resampler_vector *)(deltas + tap) * blends;
-
-		left_sum += *(const resampler_unaligned_vector *)(left_frames + tap) * weight;
-		right_sum += *(const resampler_unaligned_vector *)(right_frames + tap) * weight;
+		dsp_resampler_dot2_avx2(left_frames, right_frames, weights, deltas, blend, RESAMPLER_TAPS, left, right);
+		return;
 	}
-	*left = (left_sum[0] + left_sum[1]) + (left_sum[2] + left_sum[3]);
-	*right = (right_sum[0] + right_sum[1]) + (right_sum[2] + right_sum[3]);
+#endif
+	{
+		resampler_vector left_sum = { 0.0f, 0.0f, 0.0f, 0.0f }, right_sum = left_sum;
+		resampler_vector blends = { blend, blend, blend, blend };
+		int tap;
+
+		for (tap = 0; tap < RESAMPLER_TAPS; tap += 4)
+		{
+			resampler_vector weight = *(const resampler_vector *)(weights + tap) +
+				*(const resampler_vector *)(deltas + tap) * blends;
+
+			left_sum += *(const resampler_unaligned_vector *)(left_frames + tap) * weight;
+			right_sum += *(const resampler_unaligned_vector *)(right_frames + tap) * weight;
+		}
+		*left = (left_sum[0] + left_sum[1]) + (left_sum[2] + left_sum[3]);
+		*right = (right_sum[0] + right_sum[1]) + (right_sum[2] + right_sum[3]);
+	}
 #else
 	*left = resampler_dot(left_frames, weights, deltas, blend);
 	*right = resampler_dot(right_frames, weights, deltas, blend);
@@ -4153,49 +6675,77 @@ further) is crossfaded over the mix from the old to the new, so nothing
 clicks. None of it runs while no voice has reflections ("xbox" never gives
 any: a voice's echo is never allocated). */
 
-#define ECHO_SPEAKERS 6
+/* ---------- early reflections & late tails: 1st-Order Ambisonics (Upgrade #4B)
+
+Early reflections (echo_mix), coupled room tails (coupled_run), and the
+listener's room diffuse tail (room_run) are encoded into a 4-channel
+1st-Order Ambisonics (FOA) soundfield (W, R, U, A: SN3D omni + right, up,
+ahead dipoles), cutting bus memory and mix work by 33% over 6 cardinal axes
+while providing rotationally uniform 3D spherical imaging with zero axis
+pulling. In echo_decode:
+  - Stereo + 64-tap FIR HRTF: 4 pre-summed 96-tap FOA-to-Binaural FIR
+    kernels (foa_hrtf[4][2][96]) built from a symmetric 12-vertex icosahedron
+    with max-rE weights (g_W = 1, g_XYZ = 1/sqrt(3)) and diffuse-field EQ
+    (only 4 SIMD dual-ear FIR runs per mix).
+  - Fallback (legacy 9-band HRTF): 8-vertex cube ((+/-1, +/-1, +/-1)/sqrt(3))
+    max-rE decode through the 9-band HRTF.
+  - Fallback (non-HRTF speakers: stereo / 5.1 / 7.1): direct 4 x output_channels
+    speaker matrix decode. */
+
+#define ECHO_FOA_CHANNELS 4
+#define ECHO_SPEAKERS ECHO_FOA_CHANNELS
+#define ECHO_CUBE_SPEAKERS 8
+#define ECHO_ICO_VERTICES 12
 /* (the high band left by the most absorbing wall, at the reference: the
 signal dulled to it, a reflection's own a blend of it and the signal) */
 #define ECHO_DULL_GAIN 0.25f
 
-static float echo_bus[ECHO_SPEAKERS][MIX_CHUNK_FRAMES];
+static float echo_bus[ECHO_FOA_CHANNELS][MIX_CHUNK_FRAMES];
 /* (written by a voice this mix; and last mix, so that the HRTF's lines play
 out) */
 static BOOL echo_bus_used, echo_bus_was_used;
 /* (the mix's reverb send, whose frames the bus's are: a voice mixed into
 anything else, mix_cut's fade, has no reflections) */
 static float *echo_send;
-static const float echo_speaker_directions[ECHO_SPEAKERS][3] = {
-	{ 1.0f, 0.0f, 0.0f }, { -1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, -1.0f, 0.0f },
-	{ 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.0f } };
+/* symmetric 12-vertex regular icosahedron (spherical 5-design) for FOA binaural */
+static const float foa_ico_vertices[ECHO_ICO_VERTICES][3] = {
+	{  0.0f,  0.52573111f,  0.85065081f }, {  0.0f, -0.52573111f,  0.85065081f },
+	{  0.0f,  0.52573111f, -0.85065081f }, {  0.0f, -0.52573111f, -0.85065081f },
+	{  0.52573111f,  0.85065081f,  0.0f }, { -0.52573111f,  0.85065081f,  0.0f },
+	{  0.52573111f, -0.85065081f,  0.0f }, { -0.52573111f, -0.85065081f,  0.0f },
+	{  0.85065081f,  0.0f,  0.52573111f }, {  0.85065081f,  0.0f, -0.52573111f },
+	{ -0.85065081f,  0.0f,  0.52573111f }, { -0.85065081f,  0.0f, -0.52573111f },
+};
+/* 8-vertex cube ((+/-1, +/-1, +/-1)/sqrt(3)) for legacy 9-band HRTF & 5.1/7.1 matrix */
+static const float foa_cube_directions[ECHO_CUBE_SPEAKERS][3] = {
+	{  0.57735027f,  0.57735027f,  0.57735027f }, { -0.57735027f,  0.57735027f,  0.57735027f },
+	{  0.57735027f, -0.57735027f,  0.57735027f }, { -0.57735027f, -0.57735027f,  0.57735027f },
+	{  0.57735027f,  0.57735027f, -0.57735027f }, { -0.57735027f,  0.57735027f, -0.57735027f },
+	{  0.57735027f, -0.57735027f, -0.57735027f }, { -0.57735027f, -0.57735027f, -0.57735027f },
+};
+/* pre-summed 96-tap FOA-to-Binaural FIR kernels (reversed taps) and histories */
+static float foa_hrtf[ECHO_FOA_CHANNELS][2][FOA_HRTF_TAPS] RESAMPLER_ALIGNED;
+static float foa_echo_hist[ECHO_FOA_CHANNELS][FOA_HRTF_TAPS - 1 + MIX_CHUNK_FRAMES];
+static float foa_tail_hist[ECHO_FOA_CHANNELS][FOA_HRTF_TAPS - 1 + MIX_CHUNK_FRAMES];
+static float foa_speaker_matrix[ECHO_FOA_CHANNELS][MAXIMUM_OUTPUT_CHANNELS];
 static struct echo_speaker
 {
 	struct hrtf_parameters hrtf;
 	float kept[2][HRTF_FRAMES], bands[HRTF_BANDS - 1][2];
 	float left, right, pair[MAXIMUM_OUTPUT_CHANNELS];
-} echo_speakers[ECHO_SPEAKERS];
-static unsigned long echo_placed_channels;
-static BOOL echo_placed, echo_placed_hrtf;
+} echo_speakers[ECHO_CUBE_SPEAKERS];
+static unsigned long echo_placed_channels, echo_placed_fir_serial;
+static BOOL echo_placed, echo_placed_hrtf, echo_placed_fir, echo_placed_diffuse_eq, echo_placed_elevation_cues, echo_placed_transaural;
 
-/* inhouse (survey #14): the listener's room's tail on its own six
-directions, heard at two ears (output_channels 2, the HRTF's or panned)
-through speakers of its own, then its two ears' likeness (coherence) set
-by band to a diffuse field's: near one low in the band (1, 0.2, 0), near none above
-some 700 Hz (where the head is larger than half the wave), as a real
-room's tail is heard; today's six uncorrelated lines, panned, are as alike
-at every frequency (0.79), wide but heard inside the head. The ears' mid
-and side split three ways (Linkwitz-Riley crossovers of the second order
-at 500 and 1100 Hz, the low band through the second's all-pass: the bands
-sum back to the signal, its phase only turned), each band's mid and side scaled so
-their powers (followed over 0.2 s) give the band's coherence, the sum
-kept; at most four times or a quarter. Leave-out letter i: the tail on
-the reflections' bus, as before */
+/* inhouse (survey #14): the listener's room's tail on its own 4-channel FOA
+bus, decoded at two ears and then its interaural coherence shaped by band to
+a diffuse field's (1, 0.2, 0). Leave-out letter i: tail on echo_bus */
 #define TAIL_BANDS 3
 static const float tail_coherence[TAIL_BANDS] = { 1.0f, 0.2f, 0.0f };
 static const float tail_crossovers[TAIL_BANDS - 1] = { 500.0f, 1100.0f };
-static float tail_bus[ECHO_SPEAKERS][MIX_CHUNK_FRAMES];
+static float tail_bus[ECHO_FOA_CHANNELS][MIX_CHUNK_FRAMES];
 static BOOL tail_bus_used, tail_bus_was_used;
-static struct echo_speaker tail_speakers[ECHO_SPEAKERS];
+static struct echo_speaker tail_speakers[ECHO_CUBE_SPEAKERS];
 static struct tail_ears
 {
 	float split[2][9]; /* (mid, side: the crossovers' states) */
@@ -4325,17 +6875,25 @@ static void tail_ears_run(float *out, unsigned long frames)
 	}
 }
 
-/* a direction's six weights scaled to sum to one (the note above) */
-static void echo_weights_sum_to_one(float weights[ECHO_SPEAKERS])
+/* encode a 3D unit direction (right, up, ahead) into 4 SN3D FOA channels:
+W = 1, R = r, U = u, A = a */
+static void foa_encode_direction(const float dir[3], float weights[ECHO_FOA_CHANNELS])
 {
-	float sum = 0.0f;
-	int speaker;
+	float len = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
 
-	for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-		sum += weights[speaker];
-	if (sum > 1e-6f)
-		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-			weights[speaker] /= sum;
+	weights[0] = 1.0f;
+	if (len > 1.0e-6f)
+	{
+		weights[1] = dir[0] / len;
+		weights[2] = dir[1] / len;
+		weights[3] = dir[2] / len;
+	}
+	else
+	{
+		weights[1] = 0.0f;
+		weights[2] = 0.0f;
+		weights[3] = 1.0f;
+	}
 }
 
 /* S5, audio.propagation "enhanced": a sound in another room is heard with
@@ -4349,13 +6907,16 @@ voices' (weighted by their sends). It runs only while something is sent to
 it or rings in it. */
 #define COUPLED_LINES 8
 #define COUPLED_SIZE 4096
+/* (+16 floats = +64 bytes per row: shifts each delay line by one cache line to
+prevent 8-way L1D cache set aliasing on simultaneous writes at the same index) */
+#define COUPLED_STRIDE (COUPLED_SIZE + 16)
 static const long coupled_lengths[COUPLED_LINES] = { 1931, 2203, 2539, 2851, 3209, 3527, 3803, 4079 };
 struct tail_network
 {
-	float lines[COUPLED_LINES][COUPLED_SIZE];
+	float lines[COUPLED_LINES][COUPLED_STRIDE];
 	float state[COUPLED_LINES], gain[COUPLED_LINES], damping[COUPLED_LINES];
 	unsigned long at, quiet;
-	float decay, decay_hf, weights[ECHO_SPEAKERS];
+	float decay, decay_hf, weights[ECHO_FOA_CHANNELS];
 	BOOL active;
 	/* this mix's: the send, and the senders' directions and rooms weighted */
 	float send[MIX_CHUNK_FRAMES];
@@ -4405,6 +6966,9 @@ six directions, each a row of the matrix). The game's leave-out letter v:
 the eight lines (HALO_ACOUSTIC_OFF) */
 #define ROOM_LINES 16
 #define ROOM_SIZE 8192
+/* (+16 floats = +64 bytes per row: breaks 16-way L1D cache set aliasing when
+writing all 16 delay lines at the same frame offset wr) */
+#define ROOM_STRIDE (ROOM_SIZE + 16)
 static const float room_lengths[ROOM_LINES] = { 1031.0f, 1171.0f, 1303.0f, 1447.0f, 1609.0f, 1777.0f, 1951.0f,
 	2129.0f, 2309.0f, 2503.0f, 2699.0f, 2903.0f, 3109.0f, 3331.0f, 3559.0f, 3797.0f };
 /* (the lines' mean, seconds: a room whose mean free path takes as long keeps
@@ -4417,14 +6981,14 @@ their scale a frame: 0.4% in pitch at most) */
 #define ROOM_WOBBLE 16.0f
 struct room_network
 {
-	float lines[ROOM_LINES][ROOM_SIZE];
+	float lines[ROOM_LINES][ROOM_STRIDE];
 	float state[ROOM_LINES], gain[ROOM_LINES], damping[ROOM_LINES], phase[ROOM_LINES], passed[ROOM_LINES];
 	float diffusers[TAIL_DIFFUSERS][1024];
 	unsigned long at, diffusers_at, quiet;
 	float decay, decay_hf, scale, gains_scale, level;
-	/* (survey #8: each direction's gain past 1, its gain the energy's share
-	it is heard from six times, sqrt'd: 0 each, all round) */
-	float speaker_lift[ECHO_SPEAKERS];
+	/* (survey #8: directional opening vector in head space; its length m in
+	[0, 1] is the directional dipole share of the room tail) */
+	float dir_way[3];
 	BOOL active;
 };
 static struct room_network room_lines;
@@ -4442,17 +7006,510 @@ static int room_network_off(void)
 	return off;
 }
 
-/* (the mixer's thread) the room's tail through the sized network: net
-holds this mix's sends (room_tail), room_lines the network */
+#if DSP_HAVE_AVX2
+/* 16-line Hadamard FDN reverb inner loop (AVX2, 2 x __m256 registers for all 16
+lines): vectorized allpass interpolation, damping low-pass, feedback decay,
+4-stage H_16 butterfly via sign-bit XOR, and constant directional-vector hoist */
+static float __attribute__((target("avx2"))) room_run_frames_avx2(struct room_network *room, const float *send,
+	BOOL sent, const float start[ROOM_LINES], const float end[ROOM_LINES], const float way_from[3],
+	const float way_to[3], float (*bus)[MIX_CHUNK_FRAMES], unsigned long frames)
+{
+	static const uint32_t k_sign1[8] = { 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[8] = { 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_sign4[8] = { 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_par0[8] = { 0u, 0x80000000u, 0x80000000u, 0u, 0x80000000u, 0u, 0u, 0x80000000u };
+	static const uint32_t k_par1[8] = { 0x80000000u, 0u, 0u, 0x80000000u, 0u, 0x80000000u, 0x80000000u, 0u };
+	__m256 v_start0 = _mm256_loadu_ps(start), v_start1 = _mm256_loadu_ps(start + 8);
+	__m256 v_delta0 = _mm256_sub_ps(_mm256_loadu_ps(end), v_start0);
+	__m256 v_delta1 = _mm256_sub_ps(_mm256_loadu_ps(end + 8), v_start1);
+	__m256 v_passed0 = _mm256_loadu_ps(room->passed), v_passed1 = _mm256_loadu_ps(room->passed + 8);
+	__m256 v_state0 = _mm256_loadu_ps(room->state), v_state1 = _mm256_loadu_ps(room->state + 8);
+	__m256 v_damp0 = _mm256_loadu_ps(room->damping), v_damp1 = _mm256_loadu_ps(room->damping + 8);
+	__m256 v_gain0 = _mm256_loadu_ps(room->gain), v_gain1 = _mm256_loadu_ps(room->gain + 8);
+	__m256 v_half = _mm256_set1_ps(0.5f), v_one = _mm256_set1_ps(1.0f), v_quarter = _mm256_set1_ps(0.25f);
+	__m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+	__m256 v_tiny = _mm256_set1_ps(1.0e-20f);
+	__m256 v_sign1 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign1));
+	__m256 v_sign2 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign2));
+	__m256 v_sign4 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign4));
+	__m256 v_par0 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_par0));
+	__m256 v_par1 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_par1));
+	float inv_frames = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
+	float wx = way_from[0], wy = way_from[1], wz = way_from[2], m, dw = 0.0f, dd = 0.0f, sw = 0.0f, inv_m = 0.0f;
+	int way_const = (way_from[0] == way_to[0] && way_from[1] == way_to[1] && way_from[2] == way_to[2]);
+	unsigned long frame;
+	int k, lane;
+
+	if (way_const)
+	{
+		m = sqrtf(wx * wx + wy * wy + wz * wz);
+		if (m > 1.0f)
+			m = 1.0f;
+		dw = sqrtf(1.0f - m) * room->level;
+		dd = dw * 0.57735027f;
+		sw = sqrtf(m) * room->level;
+		inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = sent ? send[frame] : 0.0f, t = (float)(frame + 1) * inv_frames;
+		float d0[8], d1[8], out_lo[8], fb[16];
+		int32_t wi[8];
+		__m256 vt = _mm256_set1_ps(t), v_delay, v_frac, vd0, vd1, v_a, v_y, v0, v1, a, b, t0, t1, vx;
+		__m256i v_wi;
+		unsigned long at = room->at, wr = at & (ROOM_SIZE - 1);
+		float r1, r2, r3, r4, r5;
+
+		for (k = 0; k < TAIL_DIFFUSERS; k++)
+		{
+			float *buffer = room->diffusers[k];
+			float delayed = buffer[(room->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+			float y = delayed - 0.5f * x;
+
+			buffer[room->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+			x = y;
+		}
+		room->diffusers_at++;
+
+		/* lines 0..7 */
+		v_delay = _mm256_add_ps(v_start0, _mm256_mul_ps(v_delta0, vt));
+		v_wi = _mm256_cvttps_epi32(_mm256_sub_ps(v_delay, v_half));
+		_mm256_storeu_si256((__m256i *)wi, v_wi);
+		v_frac = _mm256_sub_ps(v_delay, _mm256_cvtepi32_ps(v_wi));
+		for (lane = 0; lane < 8; lane++)
+		{
+			unsigned long w = (unsigned long)(uint32_t)wi[lane];
+
+			d0[lane] = room->lines[lane][(at - w) & (ROOM_SIZE - 1)];
+			d1[lane] = room->lines[lane][(at - w - 1) & (ROOM_SIZE - 1)];
+		}
+		vd0 = _mm256_loadu_ps(d0);
+		vd1 = _mm256_loadu_ps(d1);
+		v_a = _mm256_div_ps(_mm256_sub_ps(v_one, v_frac), _mm256_add_ps(v_one, v_frac));
+		v_y = dsp_flush8_avx2(_mm256_sub_ps(_mm256_add_ps(_mm256_mul_ps(v_a, vd0), vd1),
+			_mm256_mul_ps(v_a, v_passed0)), v_abs_mask, v_tiny);
+		v_passed0 = v_y;
+		v_state0 = dsp_flush8_avx2(_mm256_add_ps(v_y, _mm256_mul_ps(v_damp0, _mm256_sub_ps(v_state0, v_y))),
+			v_abs_mask, v_tiny);
+		v0 = _mm256_mul_ps(v_state0, v_gain0);
+
+		/* lines 8..15 */
+		v_delay = _mm256_add_ps(v_start1, _mm256_mul_ps(v_delta1, vt));
+		v_wi = _mm256_cvttps_epi32(_mm256_sub_ps(v_delay, v_half));
+		_mm256_storeu_si256((__m256i *)wi, v_wi);
+		v_frac = _mm256_sub_ps(v_delay, _mm256_cvtepi32_ps(v_wi));
+		for (lane = 0; lane < 8; lane++)
+		{
+			unsigned long w = (unsigned long)(uint32_t)wi[lane];
+
+			d0[lane] = room->lines[8 + lane][(at - w) & (ROOM_SIZE - 1)];
+			d1[lane] = room->lines[8 + lane][(at - w - 1) & (ROOM_SIZE - 1)];
+		}
+		vd0 = _mm256_loadu_ps(d0);
+		vd1 = _mm256_loadu_ps(d1);
+		v_a = _mm256_div_ps(_mm256_sub_ps(v_one, v_frac), _mm256_add_ps(v_one, v_frac));
+		v_y = dsp_flush8_avx2(_mm256_sub_ps(_mm256_add_ps(_mm256_mul_ps(v_a, vd0), vd1),
+			_mm256_mul_ps(v_a, v_passed1)), v_abs_mask, v_tiny);
+		v_passed1 = v_y;
+		v_state1 = dsp_flush8_avx2(_mm256_add_ps(v_y, _mm256_mul_ps(v_damp1, _mm256_sub_ps(v_state1, v_y))),
+			v_abs_mask, v_tiny);
+		v1 = _mm256_mul_ps(v_state1, v_gain1);
+
+		/* 4-stage 16x16 Walsh-Hadamard Transform * 0.25 in 2 x __m256 */
+		a = _mm256_moveldup_ps(v0);
+		b = _mm256_movehdup_ps(v0);
+		v0 = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign1));
+		a = _mm256_moveldup_ps(v1);
+		b = _mm256_movehdup_ps(v1);
+		v1 = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign1));
+
+		a = _mm256_shuffle_ps(v0, v0, _MM_SHUFFLE(1, 0, 1, 0));
+		b = _mm256_shuffle_ps(v0, v0, _MM_SHUFFLE(3, 2, 3, 2));
+		v0 = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign2));
+		a = _mm256_shuffle_ps(v1, v1, _MM_SHUFFLE(1, 0, 1, 0));
+		b = _mm256_shuffle_ps(v1, v1, _MM_SHUFFLE(3, 2, 3, 2));
+		v1 = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign2));
+
+		v0 = _mm256_add_ps(_mm256_xor_ps(v0, v_sign4), _mm256_permute2f128_ps(v0, v0, 0x01));
+		v1 = _mm256_add_ps(_mm256_xor_ps(v1, v_sign4), _mm256_permute2f128_ps(v1, v1, 0x01));
+
+		t0 = _mm256_mul_ps(_mm256_add_ps(v0, v1), v_quarter);
+		t1 = _mm256_mul_ps(_mm256_sub_ps(v0, v1), v_quarter);
+		v0 = t0;
+		v1 = t1;
+
+		/* FOA encoding: rows 1..4 diffuse + row 5 opening dipole */
+		if (!way_const)
+		{
+			wx = way_from[0] + (way_to[0] - way_from[0]) * t;
+			wy = way_from[1] + (way_to[1] - way_from[1]) * t;
+			wz = way_from[2] + (way_to[2] - way_from[2]) * t;
+			m = sqrtf(wx * wx + wy * wy + wz * wz);
+			if (m > 1.0f)
+				m = 1.0f;
+			dw = sqrtf(1.0f - m) * room->level;
+			dd = dw * 0.57735027f;
+			sw = sqrtf(m) * room->level;
+			inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+		}
+		_mm256_storeu_ps(out_lo, v0);
+		r1 = out_lo[1];
+		r2 = out_lo[2];
+		r3 = out_lo[3];
+		r4 = out_lo[4];
+		r5 = out_lo[5];
+		bus[0][frame] += dw * r1 + sw * r5;
+		bus[1][frame] += dd * r2 + inv_m * wx * r5;
+		bus[2][frame] += dd * r3 + inv_m * wy * r5;
+		bus[3][frame] += dd * r4 + inv_m * wz * r5;
+		peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fmaxf(fabsf(r4), fabsf(r5)))));
+
+		vx = _mm256_set1_ps(x);
+		_mm256_storeu_ps(fb, _mm256_add_ps(v0, _mm256_xor_ps(vx, v_par0)));
+		_mm256_storeu_ps(fb + 8, _mm256_add_ps(v1, _mm256_xor_ps(vx, v_par1)));
+		for (lane = 0; lane < 16; lane++)
+			room->lines[lane][wr] = fb[lane];
+		room->at++;
+	}
+	_mm256_storeu_ps(room->passed, v_passed0);
+	_mm256_storeu_ps(room->passed + 8, v_passed1);
+	_mm256_storeu_ps(room->state, v_state0);
+	_mm256_storeu_ps(room->state + 8, v_state1);
+	return peak;
+}
+#endif
+
+#if DSP_HAVE_SSE2
+static float room_run_frames_sse2(struct room_network *room, const float *send, BOOL sent,
+	const float start[ROOM_LINES], const float end[ROOM_LINES], const float way_from[3], const float way_to[3],
+	float (*bus)[MIX_CHUNK_FRAMES], unsigned long frames)
+{
+	static const uint32_t k_sign1[4] = { 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[4] = { 0u, 0u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_par0[4] = { 0u, 0x80000000u, 0x80000000u, 0u };
+	static const uint32_t k_par1[4] = { 0x80000000u, 0u, 0u, 0x80000000u };
+	__m128 v_start[4], v_delta[4], v_passed[4], v_state[4], v_damp[4], v_gain[4];
+	__m128 v_half = _mm_set1_ps(0.5f), v_one = _mm_set1_ps(1.0f), v_quarter = _mm_set1_ps(0.25f);
+	__m128 v_abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+	__m128 v_tiny = _mm_set1_ps(1.0e-20f);
+	__m128 v_sign1 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_sign1));
+	__m128 v_sign2 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_sign2));
+	__m128 v_par0 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_par0));
+	__m128 v_par1 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_par1));
+	float inv_frames = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
+	float wx = way_from[0], wy = way_from[1], wz = way_from[2], m, dw = 0.0f, dd = 0.0f, sw = 0.0f, inv_m = 0.0f;
+	int way_const = (way_from[0] == way_to[0] && way_from[1] == way_to[1] && way_from[2] == way_to[2]);
+	unsigned long frame;
+	int g, k, lane;
+
+	for (g = 0; g < 4; g++)
+	{
+		v_start[g] = _mm_loadu_ps(start + g * 4);
+		v_delta[g] = _mm_sub_ps(_mm_loadu_ps(end + g * 4), v_start[g]);
+		v_passed[g] = _mm_loadu_ps(room->passed + g * 4);
+		v_state[g] = _mm_loadu_ps(room->state + g * 4);
+		v_damp[g] = _mm_loadu_ps(room->damping + g * 4);
+		v_gain[g] = _mm_loadu_ps(room->gain + g * 4);
+	}
+	if (way_const)
+	{
+		m = sqrtf(wx * wx + wy * wy + wz * wz);
+		if (m > 1.0f)
+			m = 1.0f;
+		dw = sqrtf(1.0f - m) * room->level;
+		dd = dw * 0.57735027f;
+		sw = sqrtf(m) * room->level;
+		inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = sent ? send[frame] : 0.0f, t = (float)(frame + 1) * inv_frames;
+		float out_lo[8], fb[4];
+		__m128 vt = _mm_set1_ps(t), v_out[4], t0, t1, t2, t3, vx;
+		unsigned long at = room->at, wr = at & (ROOM_SIZE - 1);
+		float r1, r2, r3, r4, r5;
+
+		for (k = 0; k < TAIL_DIFFUSERS; k++)
+		{
+			float *buffer = room->diffusers[k];
+			float delayed = buffer[(room->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+			float y = delayed - 0.5f * x;
+
+			buffer[room->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+			x = y;
+		}
+		room->diffusers_at++;
+		for (g = 0; g < 4; g++)
+		{
+			__m128 v_delay = _mm_add_ps(v_start[g], _mm_mul_ps(v_delta[g], vt));
+			__m128i v_wi = _mm_cvttps_epi32(_mm_sub_ps(v_delay, v_half));
+			__m128 v_frac = _mm_sub_ps(v_delay, _mm_cvtepi32_ps(v_wi));
+			__m128 vd0, vd1, v_a, v_y;
+			float d0[4], d1[4];
+			int32_t wi[4];
+
+			_mm_storeu_si128((__m128i *)wi, v_wi);
+			for (lane = 0; lane < 4; lane++)
+			{
+				unsigned long w = (unsigned long)(uint32_t)wi[lane];
+				int idx = g * 4 + lane;
+
+				d0[lane] = room->lines[idx][(at - w) & (ROOM_SIZE - 1)];
+				d1[lane] = room->lines[idx][(at - w - 1) & (ROOM_SIZE - 1)];
+			}
+			vd0 = _mm_loadu_ps(d0);
+			vd1 = _mm_loadu_ps(d1);
+			v_a = _mm_div_ps(_mm_sub_ps(v_one, v_frac), _mm_add_ps(v_one, v_frac));
+			v_y = dsp_flush4_sse2(_mm_sub_ps(_mm_add_ps(_mm_mul_ps(v_a, vd0), vd1),
+				_mm_mul_ps(v_a, v_passed[g])), v_abs_mask, v_tiny);
+			v_passed[g] = v_y;
+			v_state[g] = dsp_flush4_sse2(_mm_add_ps(v_y, _mm_mul_ps(v_damp[g], _mm_sub_ps(v_state[g], v_y))),
+				v_abs_mask, v_tiny);
+			v_out[g] = _mm_mul_ps(v_state[g], v_gain[g]);
+		}
+		/* 4-stage 16x16 Walsh-Hadamard Transform * 0.25 in 4 x __m128 */
+		for (g = 0; g < 4; g++)
+		{
+			__m128 v = v_out[g];
+			__m128 a = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 0, 0));
+			__m128 b = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 1, 1));
+
+			v = _mm_add_ps(a, _mm_xor_ps(b, v_sign1));
+			a = _mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 1, 0));
+			b = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 2, 3, 2));
+			v_out[g] = _mm_add_ps(a, _mm_xor_ps(b, v_sign2));
+		}
+		t0 = _mm_add_ps(v_out[0], v_out[1]);
+		t1 = _mm_sub_ps(v_out[0], v_out[1]);
+		t2 = _mm_add_ps(v_out[2], v_out[3]);
+		t3 = _mm_sub_ps(v_out[2], v_out[3]);
+		v_out[0] = _mm_mul_ps(_mm_add_ps(t0, t2), v_quarter);
+		v_out[1] = _mm_mul_ps(_mm_add_ps(t1, t3), v_quarter);
+		v_out[2] = _mm_mul_ps(_mm_sub_ps(t0, t2), v_quarter);
+		v_out[3] = _mm_mul_ps(_mm_sub_ps(t1, t3), v_quarter);
+
+		if (!way_const)
+		{
+			wx = way_from[0] + (way_to[0] - way_from[0]) * t;
+			wy = way_from[1] + (way_to[1] - way_from[1]) * t;
+			wz = way_from[2] + (way_to[2] - way_from[2]) * t;
+			m = sqrtf(wx * wx + wy * wy + wz * wz);
+			if (m > 1.0f)
+				m = 1.0f;
+			dw = sqrtf(1.0f - m) * room->level;
+			dd = dw * 0.57735027f;
+			sw = sqrtf(m) * room->level;
+			inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+		}
+		_mm_storeu_ps(out_lo, v_out[0]);
+		_mm_storeu_ps(out_lo + 4, v_out[1]);
+		r1 = out_lo[1];
+		r2 = out_lo[2];
+		r3 = out_lo[3];
+		r4 = out_lo[4];
+		r5 = out_lo[5];
+		bus[0][frame] += dw * r1 + sw * r5;
+		bus[1][frame] += dd * r2 + inv_m * wx * r5;
+		bus[2][frame] += dd * r3 + inv_m * wy * r5;
+		bus[3][frame] += dd * r4 + inv_m * wz * r5;
+		peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fmaxf(fabsf(r4), fabsf(r5)))));
+
+		vx = _mm_set1_ps(x);
+		v_out[0] = _mm_add_ps(v_out[0], _mm_xor_ps(vx, v_par0));
+		v_out[1] = _mm_add_ps(v_out[1], _mm_xor_ps(vx, v_par1));
+		v_out[2] = _mm_add_ps(v_out[2], _mm_xor_ps(vx, v_par1));
+		v_out[3] = _mm_add_ps(v_out[3], _mm_xor_ps(vx, v_par0));
+		for (g = 0; g < 4; g++)
+		{
+			_mm_storeu_ps(fb, v_out[g]);
+			room->lines[g * 4 + 0][wr] = fb[0];
+			room->lines[g * 4 + 1][wr] = fb[1];
+			room->lines[g * 4 + 2][wr] = fb[2];
+			room->lines[g * 4 + 3][wr] = fb[3];
+		}
+		room->at++;
+	}
+	for (g = 0; g < 4; g++)
+	{
+		_mm_storeu_ps(room->passed + g * 4, v_passed[g]);
+		_mm_storeu_ps(room->state + g * 4, v_state[g]);
+	}
+	return peak;
+}
+#elif DSP_HAVE_NEON
+static float room_run_frames_neon(struct room_network *room, const float *send, BOOL sent,
+	const float start[ROOM_LINES], const float end[ROOM_LINES], const float way_from[3], const float way_to[3],
+	float (*bus)[MIX_CHUNK_FRAMES], unsigned long frames)
+{
+	static const uint32_t k_sign1[4] = { 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[4] = { 0u, 0u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_par0[4] = { 0u, 0x80000000u, 0x80000000u, 0u };
+	static const uint32_t k_par1[4] = { 0x80000000u, 0u, 0u, 0x80000000u };
+	float32x4_t v_start[4], v_delta[4], v_passed[4], v_state[4], v_damp[4], v_gain[4];
+	float32x4_t v_half = vdupq_n_f32(0.5f), v_one = vdupq_n_f32(1.0f), v_quarter = vdupq_n_f32(0.25f);
+	float32x4_t v_tiny = vdupq_n_f32(1.0e-20f), v_zero = vdupq_n_f32(0.0f);
+	uint32x4_t v_sign1 = vld1q_u32(k_sign1), v_sign2 = vld1q_u32(k_sign2);
+	uint32x4_t v_par0 = vld1q_u32(k_par0), v_par1 = vld1q_u32(k_par1);
+	float inv_frames = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
+	float wx = way_from[0], wy = way_from[1], wz = way_from[2], m, dw = 0.0f, dd = 0.0f, sw = 0.0f, inv_m = 0.0f;
+	int way_const = (way_from[0] == way_to[0] && way_from[1] == way_to[1] && way_from[2] == way_to[2]);
+	unsigned long frame;
+	int g, k, lane;
+
+	for (g = 0; g < 4; g++)
+	{
+		v_start[g] = vld1q_f32(start + g * 4);
+		v_delta[g] = vsubq_f32(vld1q_f32(end + g * 4), v_start[g]);
+		v_passed[g] = vld1q_f32(room->passed + g * 4);
+		v_state[g] = vld1q_f32(room->state + g * 4);
+		v_damp[g] = vld1q_f32(room->damping + g * 4);
+		v_gain[g] = vld1q_f32(room->gain + g * 4);
+	}
+	if (way_const)
+	{
+		m = sqrtf(wx * wx + wy * wy + wz * wz);
+		if (m > 1.0f)
+			m = 1.0f;
+		dw = sqrtf(1.0f - m) * room->level;
+		dd = dw * 0.57735027f;
+		sw = sqrtf(m) * room->level;
+		inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = sent ? send[frame] : 0.0f, t = (float)(frame + 1) * inv_frames;
+		float fb[4];
+		float32x4_t vt = vdupq_n_f32(t), v_out[4], t0, t1, t2, t3;
+		uint32x4_t vx_u;
+		unsigned long at = room->at, wr = at & (ROOM_SIZE - 1);
+		float r1, r2, r3, r4, r5;
+
+		for (k = 0; k < TAIL_DIFFUSERS; k++)
+		{
+			float *buffer = room->diffusers[k];
+			float delayed = buffer[(room->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+			float y = delayed - 0.5f * x;
+
+			buffer[room->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+			x = y;
+		}
+		room->diffusers_at++;
+		for (g = 0; g < 4; g++)
+		{
+			float32x4_t v_delay = vaddq_f32(v_start[g], vmulq_f32(v_delta[g], vt));
+			int32x4_t v_wi = vcvtq_s32_f32(vsubq_f32(v_delay, v_half));
+			float32x4_t v_frac = vsubq_f32(v_delay, vcvtq_f32_s32(v_wi));
+			float32x4_t vd0, vd1, v_a, v_y;
+			float d0[4], d1[4];
+			int32_t wi[4];
+
+			vst1q_s32(wi, v_wi);
+			for (lane = 0; lane < 4; lane++)
+			{
+				unsigned long w = (unsigned long)(uint32_t)wi[lane];
+				int idx = g * 4 + lane;
+
+				d0[lane] = room->lines[idx][(at - w) & (ROOM_SIZE - 1)];
+				d1[lane] = room->lines[idx][(at - w - 1) & (ROOM_SIZE - 1)];
+			}
+			vd0 = vld1q_f32(d0);
+			vd1 = vld1q_f32(d1);
+			v_a = vdivq_f32(vsubq_f32(v_one, v_frac), vaddq_f32(v_one, v_frac));
+			v_y = dsp_flush4_neon(vsubq_f32(vaddq_f32(vmulq_f32(v_a, vd0), vd1),
+				vmulq_f32(v_a, v_passed[g])), v_tiny, v_zero);
+			v_passed[g] = v_y;
+			v_state[g] = dsp_flush4_neon(vaddq_f32(v_y, vmulq_f32(v_damp[g], vsubq_f32(v_state[g], v_y))),
+				v_tiny, v_zero);
+			v_out[g] = vmulq_f32(v_state[g], v_gain[g]);
+		}
+		/* 4-stage 16x16 Walsh-Hadamard Transform * 0.25 using vtrn + vext + veor */
+		for (g = 0; g < 4; g++)
+		{
+			float32x4_t v = v_out[g];
+			float32x4_t a = vtrn1q_f32(v, v);
+			float32x4_t b = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vtrn2q_f32(v, v)), v_sign1));
+			float32x4_t swapped;
+
+			v = vaddq_f32(a, b);
+			swapped = vextq_f32(v, v, 2);
+			v = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v), v_sign2));
+			v_out[g] = vaddq_f32(v, swapped);
+		}
+		t0 = vaddq_f32(v_out[0], v_out[1]);
+		t1 = vsubq_f32(v_out[0], v_out[1]);
+		t2 = vaddq_f32(v_out[2], v_out[3]);
+		t3 = vsubq_f32(v_out[2], v_out[3]);
+		v_out[0] = vmulq_f32(vaddq_f32(t0, t2), v_quarter);
+		v_out[1] = vmulq_f32(vaddq_f32(t1, t3), v_quarter);
+		v_out[2] = vmulq_f32(vsubq_f32(t0, t2), v_quarter);
+		v_out[3] = vmulq_f32(vsubq_f32(t1, t3), v_quarter);
+
+		if (!way_const)
+		{
+			wx = way_from[0] + (way_to[0] - way_from[0]) * t;
+			wy = way_from[1] + (way_to[1] - way_from[1]) * t;
+			wz = way_from[2] + (way_to[2] - way_from[2]) * t;
+			m = sqrtf(wx * wx + wy * wy + wz * wz);
+			if (m > 1.0f)
+				m = 1.0f;
+			dw = sqrtf(1.0f - m) * room->level;
+			dd = dw * 0.57735027f;
+			sw = sqrtf(m) * room->level;
+			inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+		}
+		r1 = vgetq_lane_f32(v_out[0], 1);
+		r2 = vgetq_lane_f32(v_out[0], 2);
+		r3 = vgetq_lane_f32(v_out[0], 3);
+		r4 = vgetq_lane_f32(v_out[1], 0);
+		r5 = vgetq_lane_f32(v_out[1], 1);
+		bus[0][frame] += dw * r1 + sw * r5;
+		bus[1][frame] += dd * r2 + inv_m * wx * r5;
+		bus[2][frame] += dd * r3 + inv_m * wy * r5;
+		bus[3][frame] += dd * r4 + inv_m * wz * r5;
+		peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fmaxf(fabsf(r4), fabsf(r5)))));
+
+		vx_u = vreinterpretq_u32_f32(vdupq_n_f32(x));
+		v_out[0] = vaddq_f32(v_out[0], vreinterpretq_f32_u32(veorq_u32(vx_u, v_par0)));
+		v_out[1] = vaddq_f32(v_out[1], vreinterpretq_f32_u32(veorq_u32(vx_u, v_par1)));
+		v_out[2] = vaddq_f32(v_out[2], vreinterpretq_f32_u32(veorq_u32(vx_u, v_par1)));
+		v_out[3] = vaddq_f32(v_out[3], vreinterpretq_f32_u32(veorq_u32(vx_u, v_par0)));
+		for (g = 0; g < 4; g++)
+		{
+			vst1q_f32(fb, v_out[g]);
+			room->lines[g * 4 + 0][wr] = fb[0];
+			room->lines[g * 4 + 1][wr] = fb[1];
+			room->lines[g * 4 + 2][wr] = fb[2];
+			room->lines[g * 4 + 3][wr] = fb[3];
+		}
+		room->at++;
+	}
+	for (g = 0; g < 4; g++)
+	{
+		vst1q_f32(room->passed + g * 4, v_passed[g]);
+		vst1q_f32(room->state + g * 4, v_state[g]);
+	}
+	return peak;
+}
+#endif
+
+/* (the mixer's thread) the room's tail through the sized 16-line Hadamard FDN
+(AVX2 2 x __m256, SSE2 4 x __m128, ARM64 NEON 4 x float32x4_t, or scalar),
+encoded into 4-channel SN3D FOA (Upgrade #4B): orthogonal Hadamard rows 1..4
+for isotropic diffuse field plus row 5 for the directional opening dipole */
 static void room_run(struct tail_network *net, unsigned long frames)
 {
 	struct room_network *room = &room_lines;
 	float peak = 0.0f, target = room->scale > 0.0f ? room->scale : 1.0f, start[ROOM_LINES], end[ROOM_LINES];
-	float scale_from, cosine, gain_from[ECHO_SPEAKERS];
+	float scale_from, cosine, way_from[3], way_to[3];
 	float (*bus)[MIX_CHUNK_FRAMES] = tail_bus_for_room();
-	unsigned long frame;
-	int line, speaker, k;
+	int line, k;
 
+	if (!reverb_enabled)
+	{
+		memset(room, 0, sizeof(*room));
+		memset(net, 0, sizeof(*net));
+		return;
+	}
 	if (net->sent && net->weight > 0.0f)
 	{
 		float decay = expf(net->log_decay / net->weight), decay_hf = expf(net->log_decay_hf / net->weight);
@@ -4473,35 +7530,29 @@ static void room_run(struct tail_network *net, unsigned long frames)
 		room->active = TRUE;
 		room->quiet = 0;
 	}
-	/* (survey #8: the tail's share from where the room opens, its senders'
-	weighted; the rest all round, the energy kept: each direction's share
-	of it (1 - m) / 6 and m by how far it faces that way, from this chunk's
-	gains to the new ones) */
-	memcpy(gain_from, room->speaker_lift, sizeof(gain_from));
+	memcpy(way_from, room->dir_way, sizeof(way_from));
 	if (net->sent && net->weight > 0.0f)
 	{
-		float way[3], m, faces[ECHO_SPEAKERS], sum = 0.0f;
+		float m;
 
 		for (k = 0; k < 3; k++)
-			way[k] = net->direction[k] / net->weight;
-		m = sqrtf(dot3(way, way));
-		m = m > 1.0f ? 1.0f : m;
-		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
+			way_to[k] = net->direction[k] / net->weight;
+		m = sqrtf(dot3(way_to, way_to));
+		if (m > 1.0f)
 		{
-			faces[speaker] = m > 1e-4f ? fmaxf(0.0f, dot3(way, echo_speaker_directions[speaker])) : 0.0f;
-			sum += faces[speaker];
+			way_to[0] /= m;
+			way_to[1] /= m;
+			way_to[2] /= m;
 		}
-		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-			room->speaker_lift[speaker] = sum > 1e-6f ?
-				sqrtf(6.0f * ((1.0f - m) / 6.0f + m * faces[speaker] / sum)) - 1.0f : 0.0f;
+		memcpy(room->dir_way, way_to, sizeof(room->dir_way));
 	}
-	/* (the scale toward the room's, slowly while it rings) */
+	else
+		memcpy(way_to, way_from, sizeof(way_to));
 	scale_from = room->scale;
 	if (target > room->scale)
 		room->scale = fminf(target, room->scale + ROOM_SCALE_RATE * (float)frames);
 	else
 		room->scale = fmaxf(target, room->scale - ROOM_SCALE_RATE * (float)frames);
-	/* (each line's loss for its length now, and its high band's further) */
 	if (room->decay > 0.0f && fabsf(room->scale - room->gains_scale) > 1e-4f)
 	{
 		float squares = 0.0f;
@@ -4518,11 +7569,10 @@ static void room_run(struct tail_network *net, unsigned long frames)
 			squares += gain * gain;
 		}
 		squares /= ROOM_LINES;
-		room->level = sqrtf((1.0f - squares) / (6.0f * squares));
+		/* unit energy per Hadamard row (SN3D FOA: E[W^2]=1, E[R^2]=E[U^2]=E[A^2]=1/3) */
+		room->level = sqrtf((1.0f - squares) / squares);
 		room->gains_scale = room->scale;
 	}
-	/* (each line's delay at the chunk's ends, its wobble's phase moved on;
-	in between, straight) */
 	for (line = 0; line < ROOM_LINES; line++)
 	{
 		float rate = 6.28318531f * (0.2f + 0.7f * (float)((line * 7) % ROOM_LINES) / (ROOM_LINES - 1)) / OUTPUT_RATE;
@@ -4531,66 +7581,85 @@ static void room_run(struct tail_network *net, unsigned long frames)
 		room->phase[line] = fmodf(room->phase[line] + rate * (float)frames, 6.28318531f);
 		end[line] = room_lengths[line] * room->scale + ROOM_WOBBLE * sinf(room->phase[line]);
 	}
-	for (frame = 0; frame < frames; frame++)
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+		peak = room_run_frames_avx2(room, net->send, net->sent, start, end, way_from, way_to, bus, frames);
+	else
+#endif
+#if DSP_HAVE_SSE2
+		peak = room_run_frames_sse2(room, net->send, net->sent, start, end, way_from, way_to, bus, frames);
+#elif DSP_HAVE_NEON
+		peak = room_run_frames_neon(room, net->send, net->sent, start, end, way_from, way_to, bus, frames);
+#else
 	{
-		float out[ROOM_LINES], x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) / (float)frames;
-		int h;
+		unsigned long frame;
+		float inv_frames = frames ? 1.0f / (float)frames : 0.0f;
 
-		for (k = 0; k < TAIL_DIFFUSERS; k++)
+		for (frame = 0; frame < frames; frame++)
 		{
-			float *buffer = room->diffusers[k];
-			float delayed = buffer[(room->diffusers_at - tail_diffuser_lengths[k]) & 1023];
-			float y = delayed - 0.5f * x;
+			float out[ROOM_LINES], x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * inv_frames;
+			float wx = way_from[0] + (way_to[0] - way_from[0]) * t;
+			float wy = way_from[1] + (way_to[1] - way_from[1]) * t;
+			float wz = way_from[2] + (way_to[2] - way_from[2]) * t;
+			float m = sqrtf(wx * wx + wy * wy + wz * wz), dw, dd, sw, inv_m;
+			int h;
 
-			buffer[room->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
-			x = y;
+			for (k = 0; k < TAIL_DIFFUSERS; k++)
+			{
+				float *buffer = room->diffusers[k];
+				float delayed = buffer[(room->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+				float y = delayed - 0.5f * x;
+
+				buffer[room->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+				x = y;
+			}
+			room->diffusers_at++;
+			for (line = 0; line < ROOM_LINES; line++)
+			{
+				float delay = start[line] + (end[line] - start[line]) * t, fraction, a, y;
+				unsigned long whole = (unsigned long)(delay - 0.5f);
+
+				fraction = delay - (float)whole;
+				a = (1.0f - fraction) / (1.0f + fraction);
+				y = a * room->lines[line][(room->at - whole) & (ROOM_SIZE - 1)] +
+					room->lines[line][(room->at - whole - 1) & (ROOM_SIZE - 1)] - a * room->passed[line];
+				room->passed[line] = y = flush_denormal(y);
+				room->state[line] = flush_denormal(y + room->damping[line] * (room->state[line] - y));
+				out[line] = room->state[line] * room->gain[line];
+			}
+			for (h = 1; h < ROOM_LINES; h <<= 1)
+				for (line = 0; line < ROOM_LINES; line += h << 1)
+					for (k = line; k < line + h; k++)
+					{
+						float a = out[k], b = out[k + h];
+
+						out[k] = a + b;
+						out[k + h] = a - b;
+					}
+			for (line = 0; line < ROOM_LINES; line++)
+				out[line] *= 0.25f;
+			if (m > 1.0f)
+				m = 1.0f;
+			dw = sqrtf(1.0f - m) * room->level;
+			dd = dw * 0.57735027f;
+			sw = sqrtf(m) * room->level;
+			inv_m = m > 1.0e-5f ? sw / m : 0.0f;
+			bus[0][frame] += dw * out[1] + sw * out[5];
+			bus[1][frame] += dd * out[2] + inv_m * wx * out[5];
+			bus[2][frame] += dd * out[3] + inv_m * wy * out[5];
+			bus[3][frame] += dd * out[4] + inv_m * wz * out[5];
+			for (k = 1; k <= 5; k++)
+				peak = fmaxf(peak, fabsf(out[k]));
+			for (line = 0; line < ROOM_LINES; line++)
+			{
+				int parity = ((line >> 3) ^ (line >> 2) ^ (line >> 1) ^ line) & 1;
+
+				room->lines[line][room->at & (ROOM_SIZE - 1)] = out[line] + (parity ? -x : x);
+			}
+			room->at++;
 		}
-		room->diffusers_at++;
-		for (line = 0; line < ROOM_LINES; line++)
-		{
-			/* (the delay's fraction through a first-order allpass, a half to one
-			and a half samples: no loss of the highs, pass after pass, as a
-			straight line between samples would lose them) */
-			float delay = start[line] + (end[line] - start[line]) * t, fraction, a, y;
-			unsigned long whole = (unsigned long)(delay - 0.5f);
-
-			fraction = delay - (float)whole;
-			a = (1.0f - fraction) / (1.0f + fraction);
-			y = a * room->lines[line][(room->at - whole) & (ROOM_SIZE - 1)] +
-				room->lines[line][(room->at - whole - 1) & (ROOM_SIZE - 1)] - a * room->passed[line];
-			room->passed[line] = y = flush_denormal(y);
-			room->state[line] = flush_denormal(y + room->damping[line] * (room->state[line] - y));
-			out[line] = room->state[line] * room->gain[line];
-		}
-		/* (the Hadamard matrix of sixteen, over four) */
-		for (h = 1; h < ROOM_LINES; h <<= 1)
-			for (line = 0; line < ROOM_LINES; line += h << 1)
-				for (k = line; k < line + h; k++)
-				{
-					float a = out[k], b = out[k + h];
-
-					out[k] = a + b;
-					out[k + h] = a - b;
-				}
-		for (line = 0; line < ROOM_LINES; line++)
-			out[line] *= 0.25f;
-		/* (each direction a row past the first: all sixteen lines, mixed) */
-		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-		{
-			float lift = gain_from[speaker] + (room->speaker_lift[speaker] - gain_from[speaker]) * t;
-
-			bus[speaker][frame] += out[speaker + 1] * room->level * (1.0f + lift);
-			peak = fmaxf(peak, fabsf(out[speaker + 1]));
-		}
-		/* (the send into every line, its sign by the line's bits' parity) */
-		for (line = 0; line < ROOM_LINES; line++)
-		{
-			int parity = ((line >> 3) ^ (line >> 2) ^ (line >> 1) ^ line) & 1;
-
-			room->lines[line][room->at & (ROOM_SIZE - 1)] = out[line] + (parity ? -x : x);
-		}
-		room->at++;
 	}
+#endif
 	if (!net->sent && peak < 1.0e-6f && (room->quiet += frames) > ROOM_SIZE)
 	{
 		memset(room->lines, 0, sizeof(room->lines));
@@ -4606,63 +7675,37 @@ static void room_run(struct tail_network *net, unsigned long frames)
 	memset(net->send, 0, sizeof(net->send));
 }
 
-/* (the mixer's thread) the tail, onto the bus's directions */
-static void tail_run(struct tail_network *net, unsigned long frames, BOOL diffuse)
+#if DSP_HAVE_AVX2
+/* 8-line Hadamard FDN inner loop (AVX2: all 8 delay lines in 1 x __m256) */
+static float __attribute__((target("avx2"))) tail_run_frames_avx2(struct tail_network *net,
+	const float weights[ECHO_FOA_CHANNELS], float share, unsigned long frames, BOOL diffuse)
 {
-	float weights[ECHO_SPEAKERS], share = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
+	static const uint32_t k_sign1[8] = { 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[8] = { 0u, 0u, 0x80000000u, 0x80000000u, 0u, 0u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_sign4[8] = { 0u, 0u, 0u, 0u, 0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u };
+	static const uint32_t k_fb_sign[8] = { 0u, 0u, 0u, 0u, 0u, 0x80000000u, 0u, 0x80000000u };
+	__m256 v_state = _mm256_loadu_ps(net->state);
+	__m256 v_damp = _mm256_loadu_ps(net->damping);
+	__m256 v_gain = _mm256_loadu_ps(net->gain);
+	__m256 v_inv_sqrt8 = _mm256_set1_ps(0.35355339f);
+	__m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+	__m256 v_tiny = _mm256_set1_ps(1.0e-20f);
+	__m256 v_sign1 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign1));
+	__m256 v_sign2 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign2));
+	__m256 v_sign4 = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_sign4));
+	__m256 v_fb_sign = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)k_fb_sign));
+	__m128 v_w_from = _mm_loadu_ps(net->weights);
+	__m128 v_w_delta = _mm_sub_ps(_mm_loadu_ps(weights), v_w_from);
+	float peak = 0.0f;
 	unsigned long frame;
-	int line, speaker, axis;
+	int lane;
 
-	if (diffuse && !room_network_off())
-	{
-		room_run(net, frames);
-		return;
-	}
-	if (net->sent && net->weight > 0.0f)
-	{
-		float decay = expf(net->log_decay / net->weight), decay_hf = expf(net->log_decay_hf / net->weight);
-		float size = sqrtf(dot3(net->direction, net->direction));
-
-		decay = decay < 0.1f ? 0.1f : decay > 20.0f ? 20.0f : decay;
-		decay_hf = decay_hf < 0.1f ? 0.1f : decay_hf > 1.0f ? 1.0f : decay_hf;
-		/* (each line's loss for its length, and its high band's further) */
-		if (fabsf(decay - net->decay) > 0.02f * net->decay || fabsf(decay_hf - net->decay_hf) > 0.02f)
-		{
-			float cosine = frequency_cosine(environment.flHFReference), squares = 0.0f;
-
-			for (line = 0; line < COUPLED_LINES; line++)
-			{
-				float seconds = (float)coupled_lengths[line] / OUTPUT_RATE;
-				float gain = powf(10.0f, -3.0f * seconds / decay), high = powf(10.0f, -3.0f * seconds / (decay * decay_hf));
-
-				net->gain[line] = gain;
-				net->damping[line] = lowpass_coefficient(high / gain, cosine);
-				squares += gain * gain;
-			}
-			squares /= COUPLED_LINES;
-			net->level = sqrtf((1.0f - squares) / (6.0f * squares));
-			net->decay = decay;
-			net->decay_hf = decay_hf;
-		}
-		for (axis = 0; axis < 3; axis++)
-		{
-			float part = size > 1e-6f ? net->direction[axis] / size : axis == 2 ? 1.0f : 0.0f;
-
-			weights[axis * 2] = part > 0.0f ? part : 0.0f;
-			weights[axis * 2 + 1] = part < 0.0f ? -part : 0.0f;
-		}
-		echo_weights_sum_to_one(weights);
-		if (!net->active)
-			memcpy(net->weights, weights, sizeof(weights));
-		net->active = TRUE;
-		net->quiet = 0;
-	}
-	else
-		memcpy(weights, net->weights, sizeof(weights));
 	for (frame = 0; frame < frames; frame++)
 	{
-		float out[COUPLED_LINES], a, b, c, d, e, f, g, h, tail = 0.0f, x = net->sent ? net->send[frame] : 0.0f;
-		float t = (float)(frame + 1) * share;
+		float x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * share;
+		float tap[8], w_out[8], fb[8];
+		__m256 vy, v, a, b;
+		unsigned long at = net->at, wr = at & (COUPLED_SIZE - 1);
 
 		if (diffuse)
 		{
@@ -4679,58 +7722,407 @@ static void tail_run(struct tail_network *net, unsigned long frames, BOOL diffus
 			}
 			net->diffusers_at++;
 		}
+		for (lane = 0; lane < COUPLED_LINES; lane++)
+			tap[lane] = net->lines[lane][(at - (unsigned long)coupled_lengths[lane]) & (COUPLED_SIZE - 1)];
+		vy = _mm256_loadu_ps(tap);
+		v_state = dsp_flush8_avx2(_mm256_add_ps(vy, _mm256_mul_ps(v_damp, _mm256_sub_ps(v_state, vy))),
+			v_abs_mask, v_tiny);
+		v = _mm256_mul_ps(v_state, v_gain);
 
-		for (line = 0; line < COUPLED_LINES; line++)
-		{
-			float y = net->lines[line][(net->at - coupled_lengths[line]) & (COUPLED_SIZE - 1)];
+		/* 3-stage 8x8 Walsh-Hadamard Transform * (1/sqrt(8)) in 1 x __m256 */
+		a = _mm256_moveldup_ps(v);
+		b = _mm256_movehdup_ps(v);
+		v = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign1));
+		a = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 1, 0));
+		b = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 2, 3, 2));
+		v = _mm256_add_ps(a, _mm256_xor_ps(b, v_sign2));
+		v = _mm256_mul_ps(_mm256_add_ps(_mm256_xor_ps(v, v_sign4), _mm256_permute2f128_ps(v, v, 0x01)), v_inv_sqrt8);
 
-			net->state[line] = flush_denormal(y + net->damping[line] * (net->state[line] - y));
-			out[line] = net->state[line] * net->gain[line];
-			tail += out[line];
-		}
-		/* (the Hadamard matrix of eight, over the square root of eight) */
-		a = out[0] + out[1]; b = out[0] - out[1]; c = out[2] + out[3]; d = out[2] - out[3];
-		e = out[4] + out[5]; f = out[4] - out[5]; g = out[6] + out[7]; h = out[6] - out[7];
-		out[0] = a + c; out[2] = a - c; out[1] = b + d; out[3] = b - d;
-		out[4] = e + g; out[6] = e - g; out[5] = f + h; out[7] = f - h;
-		if (diffuse)
-		{
-			/* (each direction hears all eight lines, mixed: the Hadamard's
-			rows past its first, over the square root of eight, as the
-			lines' sum and difference below take them; one line alone
-			repeats at its own length, 40 ms, and rings in a long room) */
-			for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-			{
-				int row = speaker + 1;
-				float mixed = ((row & 4) ? out[row & 3] - out[(row & 3) + 4] : out[row & 3] + out[(row & 3) + 4]) * 0.35355339f;
-
-				echo_bus[speaker][frame] += mixed * net->level;
-				peak = fmaxf(peak, fabsf(mixed));
-			}
-		}
-		for (line = 0; line < 4; line++)
-		{
-			float p = out[line], q = out[line + 4];
-
-			net->lines[line][net->at & (COUPLED_SIZE - 1)] = (p + q) * 0.35355339f + x;
-			net->lines[line + 4][net->at & (COUPLED_SIZE - 1)] = (p - q) * 0.35355339f + (line & 1 ? -x : x);
-		}
+		_mm256_storeu_ps(w_out, v);
+		_mm256_storeu_ps(fb, _mm256_add_ps(v, _mm256_xor_ps(_mm256_set1_ps(x), v_fb_sign)));
+		for (lane = 0; lane < COUPLED_LINES; lane++)
+			net->lines[lane][wr] = fb[lane];
 		net->at++;
 		if (diffuse)
-			continue;
-		tail *= 0.35355339f;
-		peak = fmaxf(peak, fabsf(tail));
-		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
 		{
-			float weight = net->weights[speaker] + (weights[speaker] - net->weights[speaker]) * t;
+			float dd = net->level * 0.57735027f;
 
-			if (weight != 0.0f)
-				echo_bus[speaker][frame] += tail * weight;
+			echo_bus[0][frame] += w_out[1] * net->level;
+			echo_bus[1][frame] += w_out[2] * dd;
+			echo_bus[2][frame] += w_out[3] * dd;
+			echo_bus[3][frame] += w_out[4] * dd;
+			peak = fmaxf(peak, fmaxf(fmaxf(fabsf(w_out[1]), fabsf(w_out[2])), fmaxf(fabsf(w_out[3]), fabsf(w_out[4]))));
+		}
+		else
+		{
+			float tail = w_out[0], wf[4];
+			__m128 vw = _mm_mul_ps(_mm_add_ps(v_w_from, _mm_mul_ps(v_w_delta, _mm_set1_ps(t))), _mm_set1_ps(tail));
+
+			_mm_storeu_ps(wf, vw);
+			peak = fmaxf(peak, fabsf(tail));
+			echo_bus[0][frame] += wf[0];
+			echo_bus[1][frame] += wf[1];
+			echo_bus[2][frame] += wf[2];
+			echo_bus[3][frame] += wf[3];
 		}
 	}
+	_mm256_storeu_ps(net->state, v_state);
+	return peak;
+}
+#endif
+
+#if DSP_HAVE_SSE2
+static float tail_run_frames_sse2(struct tail_network *net, const float weights[ECHO_FOA_CHANNELS], float share,
+	unsigned long frames, BOOL diffuse)
+{
+	static const uint32_t k_sign1[4] = { 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[4] = { 0u, 0u, 0x80000000u, 0x80000000u };
+	__m128 v_state[2], v_damp[2], v_gain[2];
+	__m128 v_sign1 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_sign1));
+	__m128 v_sign2 = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)k_sign2));
+	__m128 v_abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+	__m128 v_tiny = _mm_set1_ps(1.0e-20f);
+	__m128 v_inv_sqrt8 = _mm_set1_ps(0.35355339f);
+	__m128 v_w_from = _mm_loadu_ps(net->weights);
+	__m128 v_w_delta = _mm_sub_ps(_mm_loadu_ps(weights), v_w_from);
+	float peak = 0.0f;
+	unsigned long frame;
+	int g;
+
+	for (g = 0; g < 2; g++)
+	{
+		v_state[g] = _mm_loadu_ps(net->state + g * 4);
+		v_damp[g] = _mm_loadu_ps(net->damping + g * 4);
+		v_gain[g] = _mm_loadu_ps(net->gain + g * 4);
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * share;
+		float w0f[4], w1f[4], fb0[4], fb1[4];
+		__m128 v_out[2], w0, w1, vx;
+		unsigned long at = net->at, wr = at & (COUPLED_SIZE - 1);
+
+		if (diffuse)
+		{
+			int k;
+
+			for (k = 0; k < TAIL_DIFFUSERS; k++)
+			{
+				float *buffer = net->diffusers[k];
+				float delayed = buffer[(net->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+				float y = delayed - 0.5f * x;
+
+				buffer[net->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+				x = y;
+			}
+			net->diffusers_at++;
+		}
+		for (g = 0; g < 2; g++)
+		{
+			__m128 vy = _mm_setr_ps(
+				net->lines[g * 4 + 0][(at - (unsigned long)coupled_lengths[g * 4 + 0]) & (COUPLED_SIZE - 1)],
+				net->lines[g * 4 + 1][(at - (unsigned long)coupled_lengths[g * 4 + 1]) & (COUPLED_SIZE - 1)],
+				net->lines[g * 4 + 2][(at - (unsigned long)coupled_lengths[g * 4 + 2]) & (COUPLED_SIZE - 1)],
+				net->lines[g * 4 + 3][(at - (unsigned long)coupled_lengths[g * 4 + 3]) & (COUPLED_SIZE - 1)]);
+
+			v_state[g] = dsp_flush4_sse2(_mm_add_ps(vy, _mm_mul_ps(v_damp[g], _mm_sub_ps(v_state[g], vy))),
+				v_abs_mask, v_tiny);
+			v_out[g] = _mm_mul_ps(v_state[g], v_gain[g]);
+		}
+		for (g = 0; g < 2; g++)
+		{
+			__m128 v = v_out[g];
+			__m128 a = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 0, 0));
+			__m128 b = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 1, 1));
+
+			v = _mm_add_ps(a, _mm_xor_ps(b, v_sign1));
+			a = _mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 1, 0));
+			b = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 2, 3, 2));
+			v_out[g] = _mm_add_ps(a, _mm_xor_ps(b, v_sign2));
+		}
+		w0 = _mm_mul_ps(_mm_add_ps(v_out[0], v_out[1]), v_inv_sqrt8);
+		w1 = _mm_mul_ps(_mm_sub_ps(v_out[0], v_out[1]), v_inv_sqrt8);
+		_mm_storeu_ps(w0f, w0);
+		_mm_storeu_ps(w1f, w1);
+		vx = _mm_set1_ps(x);
+		_mm_storeu_ps(fb0, _mm_add_ps(w0, vx));
+		_mm_storeu_ps(fb1, _mm_add_ps(w1, _mm_xor_ps(vx, v_sign1)));
+		net->lines[0][wr] = fb0[0]; net->lines[1][wr] = fb0[1];
+		net->lines[2][wr] = fb0[2]; net->lines[3][wr] = fb0[3];
+		net->lines[4][wr] = fb1[0]; net->lines[5][wr] = fb1[1];
+		net->lines[6][wr] = fb1[2]; net->lines[7][wr] = fb1[3];
+		net->at++;
+		if (diffuse)
+		{
+			float dd = net->level * 0.57735027f;
+
+			echo_bus[0][frame] += w0f[1] * net->level;
+			echo_bus[1][frame] += w0f[2] * dd;
+			echo_bus[2][frame] += w0f[3] * dd;
+			echo_bus[3][frame] += w1f[0] * dd;
+			peak = fmaxf(peak, fmaxf(fmaxf(fabsf(w0f[1]), fabsf(w0f[2])), fmaxf(fabsf(w0f[3]), fabsf(w1f[0]))));
+		}
+		else
+		{
+			float tail = w0f[0], wf[4];
+			__m128 vw = _mm_mul_ps(_mm_add_ps(v_w_from, _mm_mul_ps(v_w_delta, _mm_set1_ps(t))), _mm_set1_ps(tail));
+
+			_mm_storeu_ps(wf, vw);
+			peak = fmaxf(peak, fabsf(tail));
+			echo_bus[0][frame] += wf[0];
+			echo_bus[1][frame] += wf[1];
+			echo_bus[2][frame] += wf[2];
+			echo_bus[3][frame] += wf[3];
+		}
+	}
+	for (g = 0; g < 2; g++)
+		_mm_storeu_ps(net->state + g * 4, v_state[g]);
+	return peak;
+}
+#elif DSP_HAVE_NEON
+static float tail_run_frames_neon(struct tail_network *net, const float weights[ECHO_FOA_CHANNELS], float share,
+	unsigned long frames, BOOL diffuse)
+{
+	static const uint32_t k_sign1[4] = { 0u, 0x80000000u, 0u, 0x80000000u };
+	static const uint32_t k_sign2[4] = { 0u, 0u, 0x80000000u, 0x80000000u };
+	float32x4_t v_state[2], v_damp[2], v_gain[2];
+	uint32x4_t v_sign1 = vld1q_u32(k_sign1), v_sign2 = vld1q_u32(k_sign2);
+	float32x4_t v_tiny = vdupq_n_f32(1.0e-20f), v_zero = vdupq_n_f32(0.0f);
+	float32x4_t v_inv_sqrt8 = vdupq_n_f32(0.35355339f);
+	float32x4_t v_w_from = vld1q_f32(net->weights);
+	float32x4_t v_w_delta = vsubq_f32(vld1q_f32(weights), v_w_from);
+	float peak = 0.0f;
+	unsigned long frame;
+	int g;
+
+	for (g = 0; g < 2; g++)
+	{
+		v_state[g] = vld1q_f32(net->state + g * 4);
+		v_damp[g] = vld1q_f32(net->damping + g * 4);
+		v_gain[g] = vld1q_f32(net->gain + g * 4);
+	}
+	for (frame = 0; frame < frames; frame++)
+	{
+		float x = net->sent ? net->send[frame] : 0.0f, t = (float)(frame + 1) * share;
+		float fb0[4], fb1[4];
+		float32x4_t v_out[2], w0, w1, vx;
+		unsigned long at = net->at, wr = at & (COUPLED_SIZE - 1);
+
+		if (diffuse)
+		{
+			int k;
+
+			for (k = 0; k < TAIL_DIFFUSERS; k++)
+			{
+				float *buffer = net->diffusers[k];
+				float delayed = buffer[(net->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+				float y = delayed - 0.5f * x;
+
+				buffer[net->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+				x = y;
+			}
+			net->diffusers_at++;
+		}
+		for (g = 0; g < 2; g++)
+		{
+			float taps[4];
+			float32x4_t vy;
+
+			taps[0] = net->lines[g * 4 + 0][(at - (unsigned long)coupled_lengths[g * 4 + 0]) & (COUPLED_SIZE - 1)];
+			taps[1] = net->lines[g * 4 + 1][(at - (unsigned long)coupled_lengths[g * 4 + 1]) & (COUPLED_SIZE - 1)];
+			taps[2] = net->lines[g * 4 + 2][(at - (unsigned long)coupled_lengths[g * 4 + 2]) & (COUPLED_SIZE - 1)];
+			taps[3] = net->lines[g * 4 + 3][(at - (unsigned long)coupled_lengths[g * 4 + 3]) & (COUPLED_SIZE - 1)];
+			vy = vld1q_f32(taps);
+			v_state[g] = dsp_flush4_neon(vaddq_f32(vy, vmulq_f32(v_damp[g], vsubq_f32(v_state[g], vy))),
+				v_tiny, v_zero);
+			v_out[g] = vmulq_f32(v_state[g], v_gain[g]);
+		}
+		for (g = 0; g < 2; g++)
+		{
+			float32x4_t v = v_out[g];
+			float32x4_t a = vtrn1q_f32(v, v);
+			float32x4_t b = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vtrn2q_f32(v, v)), v_sign1));
+			float32x4_t swapped;
+
+			v = vaddq_f32(a, b);
+			swapped = vextq_f32(v, v, 2);
+			v = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v), v_sign2));
+			v_out[g] = vaddq_f32(v, swapped);
+		}
+		w0 = vmulq_f32(vaddq_f32(v_out[0], v_out[1]), v_inv_sqrt8);
+		w1 = vmulq_f32(vsubq_f32(v_out[0], v_out[1]), v_inv_sqrt8);
+		vx = vdupq_n_f32(x);
+		vst1q_f32(fb0, vaddq_f32(w0, vx));
+		vst1q_f32(fb1, vaddq_f32(w1, vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vx), v_sign1))));
+		net->lines[0][wr] = fb0[0]; net->lines[1][wr] = fb0[1];
+		net->lines[2][wr] = fb0[2]; net->lines[3][wr] = fb0[3];
+		net->lines[4][wr] = fb1[0]; net->lines[5][wr] = fb1[1];
+		net->lines[6][wr] = fb1[2]; net->lines[7][wr] = fb1[3];
+		net->at++;
+		if (diffuse)
+		{
+			float r1 = vgetq_lane_f32(w0, 1), r2 = vgetq_lane_f32(w0, 2);
+			float r3 = vgetq_lane_f32(w0, 3), r4 = vgetq_lane_f32(w1, 0);
+			float dd = net->level * 0.57735027f;
+
+			echo_bus[0][frame] += r1 * net->level;
+			echo_bus[1][frame] += r2 * dd;
+			echo_bus[2][frame] += r3 * dd;
+			echo_bus[3][frame] += r4 * dd;
+			peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fabsf(r4))));
+		}
+		else
+		{
+			float tail = vgetq_lane_f32(w0, 0), wf[4];
+			float32x4_t vw = vmulq_f32(vaddq_f32(v_w_from, vmulq_f32(v_w_delta, vdupq_n_f32(t))), vdupq_n_f32(tail));
+
+			vst1q_f32(wf, vw);
+			peak = fmaxf(peak, fabsf(tail));
+			echo_bus[0][frame] += wf[0];
+			echo_bus[1][frame] += wf[1];
+			echo_bus[2][frame] += wf[2];
+			echo_bus[3][frame] += wf[3];
+		}
+	}
+	for (g = 0; g < 2; g++)
+		vst1q_f32(net->state + g * 4, v_state[g]);
+	return peak;
+}
+#endif
+
+/* (the mixer's thread) 8-line Hadamard FDN (AVX2 1 x __m256, SSE2 2 x __m128,
+ARM64 NEON 2 x float32x4_t, or scalar), encoded into 4-channel SN3D FOA */
+static void tail_run(struct tail_network *net, unsigned long frames, BOOL diffuse)
+{
+	float weights[ECHO_FOA_CHANNELS], share = frames ? 1.0f / (float)frames : 0.0f, peak = 0.0f;
+	int line;
+
+	if (!reverb_enabled)
+	{
+		if (diffuse)
+			memset(&room_lines, 0, sizeof(room_lines));
+		memset(net, 0, sizeof(*net));
+		return;
+	}
+	if (diffuse && !room_network_off())
+	{
+		room_run(net, frames);
+		return;
+	}
+	if (net->sent && net->weight > 0.0f)
+	{
+		float decay = expf(net->log_decay / net->weight), decay_hf = expf(net->log_decay_hf / net->weight);
+
+		decay = decay < 0.1f ? 0.1f : decay > 20.0f ? 20.0f : decay;
+		decay_hf = decay_hf < 0.1f ? 0.1f : decay_hf > 1.0f ? 1.0f : decay_hf;
+		if (fabsf(decay - net->decay) > 0.02f * net->decay || fabsf(decay_hf - net->decay_hf) > 0.02f)
+		{
+			float cosine = frequency_cosine(environment.flHFReference), squares = 0.0f;
+
+			for (line = 0; line < COUPLED_LINES; line++)
+			{
+				float seconds = (float)coupled_lengths[line] / OUTPUT_RATE;
+				float gain = powf(10.0f, -3.0f * seconds / decay), high = powf(10.0f, -3.0f * seconds / (decay * decay_hf));
+
+				net->gain[line] = gain;
+				net->damping[line] = lowpass_coefficient(high / gain, cosine);
+				squares += gain * gain;
+			}
+			squares /= COUPLED_LINES;
+			net->level = sqrtf((1.0f - squares) / squares);
+			net->decay = decay;
+			net->decay_hf = decay_hf;
+		}
+		foa_encode_direction(net->direction, weights);
+		if (!net->active)
+			memcpy(net->weights, weights, sizeof(weights));
+		net->active = TRUE;
+		net->quiet = 0;
+	}
+	else
+		memcpy(weights, net->weights, sizeof(weights));
+#if DSP_HAVE_AVX2
+	if (dsp_cpu_has_avx2())
+		peak = tail_run_frames_avx2(net, weights, share, frames, diffuse);
+	else
+#endif
+#if DSP_HAVE_SSE2
+		peak = tail_run_frames_sse2(net, weights, share, frames, diffuse);
+#elif DSP_HAVE_NEON
+		peak = tail_run_frames_neon(net, weights, share, frames, diffuse);
+#else
+	{
+		unsigned long frame;
+		int ch;
+
+		for (frame = 0; frame < frames; frame++)
+		{
+			float out[COUPLED_LINES], a, b, c, d, e, f, g, h, tail = 0.0f, x = net->sent ? net->send[frame] : 0.0f;
+			float t = (float)(frame + 1) * share;
+
+			if (diffuse)
+			{
+				int k;
+
+				for (k = 0; k < TAIL_DIFFUSERS; k++)
+				{
+					float *buffer = net->diffusers[k];
+					float delayed = buffer[(net->diffusers_at - tail_diffuser_lengths[k]) & 1023];
+					float y = delayed - 0.5f * x;
+
+					buffer[net->diffusers_at & 1023] = flush_denormal(x + 0.5f * y);
+					x = y;
+				}
+				net->diffusers_at++;
+			}
+			for (line = 0; line < COUPLED_LINES; line++)
+			{
+				float y = net->lines[line][(net->at - (unsigned long)coupled_lengths[line]) & (COUPLED_SIZE - 1)];
+
+				net->state[line] = flush_denormal(y + net->damping[line] * (net->state[line] - y));
+				out[line] = net->state[line] * net->gain[line];
+				tail += out[line];
+			}
+			a = out[0] + out[1]; b = out[0] - out[1]; c = out[2] + out[3]; d = out[2] - out[3];
+			e = out[4] + out[5]; f = out[4] - out[5]; g = out[6] + out[7]; h = out[6] - out[7];
+			out[0] = a + c; out[2] = a - c; out[1] = b + d; out[3] = b - d;
+			out[4] = e + g; out[6] = e - g; out[5] = f + h; out[7] = f - h;
+			if (diffuse)
+			{
+				float r1 = (out[1] + out[5]) * 0.35355339f, r2 = (out[2] + out[6]) * 0.35355339f;
+				float r3 = (out[3] + out[7]) * 0.35355339f, r4 = (out[0] - out[4]) * 0.35355339f;
+				float dd = net->level * 0.57735027f;
+
+				echo_bus[0][frame] += r1 * net->level;
+				echo_bus[1][frame] += r2 * dd;
+				echo_bus[2][frame] += r3 * dd;
+				echo_bus[3][frame] += r4 * dd;
+				peak = fmaxf(peak, fmaxf(fmaxf(fabsf(r1), fabsf(r2)), fmaxf(fabsf(r3), fabsf(r4))));
+			}
+			for (line = 0; line < 4; line++)
+			{
+				float p = out[line], q = out[line + 4];
+
+				net->lines[line][net->at & (COUPLED_SIZE - 1)] = (p + q) * 0.35355339f + x;
+				net->lines[line + 4][net->at & (COUPLED_SIZE - 1)] = (p - q) * 0.35355339f + (line & 1 ? -x : x);
+			}
+			net->at++;
+			if (diffuse)
+				continue;
+			tail *= 0.35355339f;
+			peak = fmaxf(peak, fabsf(tail));
+			for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
+			{
+				float weight = net->weights[ch] + (weights[ch] - net->weights[ch]) * t;
+
+				if (weight != 0.0f)
+					echo_bus[ch][frame] += tail * weight;
+			}
+		}
+	}
+#endif
 	memcpy(net->weights, weights, sizeof(weights));
 	echo_bus_used = TRUE;
-	/* (stopped once nothing is sent and it has rung out) */
 	if (!net->sent && peak < 1.0e-6f && (net->quiet += frames) > COUPLED_SIZE)
 	{
 		memset(net->lines, 0, sizeof(net->lines));
@@ -4871,12 +8263,12 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 	{
 		float gain = stream->echo_gain[reflection], end_gain = target_gain[reflection];
 		float high = stream->echo_high[reflection], end_high = target_high[reflection];
-		float from_weights[ECHO_SPEAKERS], to_weights[ECHO_SPEAKERS];
+		float from_weights[ECHO_FOA_CHANNELS], to_weights[ECHO_FOA_CHANNELS];
 		const float *from = stream->echo_direction[reflection], *to = target_direction[reflection];
 		const float *signal = stream->echo, *dulled = stream->echo + ECHO_FRAMES;
 		unsigned long delay = (unsigned long)stream->echo_delay[reflection];
 		unsigned long end_delay = (unsigned long)target_delay[reflection];
-		int speaker;
+		int ch;
 
 		if (gain != 0.0f || end_gain != 0.0f)
 		{
@@ -4884,17 +8276,25 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 
 			if (delay == end_delay && gain == end_gain && high == end_high)
 			{
-				/* (held: the common case, in runs the ring does not wrap
-				within) */
+				/* (held: the common case, vectorized 4-wide dsp_v4f in runs the
+				ring does not wrap within) */
 				for (frame = 0; frame < frames;)
 				{
-					unsigned long slot = (at + frame - delay) & (ECHO_FRAMES - 1), run = ECHO_FRAMES - slot, n;
+					unsigned long slot = (at + frame - delay) & (ECHO_FRAMES - 1), run = ECHO_FRAMES - slot, n = 0;
 					const float *a = signal + slot, *b = dulled + slot;
 					float *out = tap + frame;
 
 					if (run > frames - frame)
 						run = frames - frame;
-					for (n = 0; n < run; n++)
+#if DSP_HAVE_SIMD
+					{
+						dsp_v4f vb = dsp_splat4(bright), vd = dsp_splat4(dim);
+
+						for (; n + 4 <= run; n += 4)
+							dsp_storeu4(out + n, vb * dsp_loadu4(a + n) + vd * dsp_loadu4(b + n));
+					}
+#endif
+					for (; n < run; n++)
 						out[n] = bright * a[n] + dim * b[n];
 					frame += run;
 				}
@@ -4915,32 +8315,49 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 						(end_bright * signal[end_slot] + end_dim * dulled[end_slot]) * t;
 				}
 			}
-			/* (onto the directions, the weights ramped if it turned) */
-			for (axis = 0; axis < 3; axis++)
+			/* (Upgrade #4B + #4C: encode into 4-channel SN3D FOA, vectorized) */
+			foa_encode_direction(from, from_weights);
+			foa_encode_direction(to, to_weights);
+			for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
 			{
-				from_weights[axis * 2] = from[axis] > 0.0f ? from[axis] : 0.0f;
-				from_weights[axis * 2 + 1] = from[axis] < 0.0f ? -from[axis] : 0.0f;
-				to_weights[axis * 2] = to[axis] > 0.0f ? to[axis] : 0.0f;
-				to_weights[axis * 2 + 1] = to[axis] < 0.0f ? -to[axis] : 0.0f;
-			}
-			echo_weights_sum_to_one(from_weights);
-			echo_weights_sum_to_one(to_weights);
-			for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-			{
-				float weight = from_weights[speaker], end_weight = to_weights[speaker];
-				float *bus = echo_bus[speaker] + bus_at;
+				float weight = from_weights[ch], end_weight = to_weights[ch];
+				float *bus = echo_bus[ch] + bus_at;
 
 				if (weight == 0.0f && end_weight == 0.0f)
 					continue;
 				if (weight == end_weight)
 				{
-					for (frame = 0; frame < frames; frame++)
+					frame = 0;
+#if DSP_HAVE_SIMD
+					{
+						dsp_v4f vw = dsp_splat4(weight);
+
+						for (; frame + 4 <= frames; frame += 4)
+							dsp_storeu4(bus + frame, dsp_loadu4(bus + frame) + dsp_loadu4(tap + frame) * vw);
+					}
+#endif
+					for (; frame < frames; frame++)
 						bus[frame] += tap[frame] * weight;
 				}
 				else
 				{
-					for (frame = 0; frame < frames; frame++)
-						bus[frame] += tap[frame] * (weight + (end_weight - weight) * (float)(frame + 1) * share);
+					float step = (end_weight - weight) * share;
+
+					frame = 0;
+#if DSP_HAVE_SIMD
+					{
+						dsp_v4f vw = dsp_set4(weight + step, weight + 2.0f * step, weight + 3.0f * step, weight + 4.0f * step);
+						dsp_v4f vstep4 = dsp_splat4(4.0f * step);
+
+						for (; frame + 4 <= frames; frame += 4)
+						{
+							dsp_storeu4(bus + frame, dsp_loadu4(bus + frame) + dsp_loadu4(tap + frame) * vw);
+							vw += vstep4;
+						}
+					}
+#endif
+					for (; frame < frames; frame++)
+						bus[frame] += tap[frame] * (weight + step * (float)(frame + 1));
 				}
 			}
 			heard = TRUE;
@@ -4952,15 +8369,19 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 	}
 	/* S5: its share of the other room's tail, from the way it arrives */
 	{
-		float wanted = acoustic->on && acoustic->coupled_gain > 0.0f ? base * fminf(acoustic->coupled_gain, 1.0f) : 0.0f;
+		float wanted = reverb_enabled && acoustic->on && acoustic->coupled_gain > 0.0f ?
+			base * fminf(acoustic->coupled_gain, 1.0f) : 0.0f;
 		float from = restart || !stream->echo_on ? wanted : stream->coupled_now;
 
 		if (from != 0.0f || wanted != 0.0f)
 		{
 			float *send = coupled.send + bus_at, size = sqrtf(dot3(offset, offset));
 
-			for (frame = 0; frame < frames; frame++)
-				send[frame] += input[frame] * (from + (wanted - from) * (float)(frame + 1) * share);
+			if (from == wanted)
+				dsp_mac_const_block(send, input, wanted, frames);
+			else
+				for (frame = 0; frame < frames; frame++)
+					send[frame] += input[frame] * (from + (wanted - from) * (float)(frame + 1) * share);
 			if (wanted > 0.0f && size > 1e-6f)
 			{
 				coupled.direction[0] += wanted * dot3(offset, right_axis) / size;
@@ -4982,7 +8403,7 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 	{
 		float wanted = 0.0f, from, bright = 1.0f;
 
-		if (acoustic->on && acoustic->late_area > 0.0f && acoustic->late_decay > 0.0f)
+		if (reverb_enabled && acoustic->on && acoustic->late_area > 0.0f && acoustic->late_decay > 0.0f)
 		{
 			float distance = sqrtf(dot3(offset, offset)), ratio;
 
@@ -5017,6 +8438,8 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 					send[frame] += (bright * input[frame] + (1.0f - bright) * dulled[(at + frame) & (ECHO_FRAMES - 1)]) *
 						(from + (wanted - from) * (float)(frame + 1) * share);
 			}
+			else if (from == wanted)
+				dsp_mac_const_block(send, input, wanted, frames);
 			else
 				for (frame = 0; frame < frames; frame++)
 					send[frame] += input[frame] * (from + (wanted - from) * (float)(frame + 1) * share);
@@ -5027,8 +8450,9 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 				room_tail.log_decay_hf += wanted * logf(fmaxf(acoustic->late_decay_hf, 0.05f));
 				room_tail.log_path += wanted * logf(fmaxf(acoustic->late_path > 0.0f ? acoustic->late_path :
 					343.0f * ROOM_LENGTHS_MEAN, 0.5f));
-				for (axis = 0; axis < 3; axis++)
-					room_tail.direction[axis] += wanted * acoustic->late_direction[axis];
+				room_tail.direction[0] += wanted * dot3(acoustic->late_direction, right_axis);
+				room_tail.direction[1] += wanted * dot3(acoustic->late_direction, listener.top);
+				room_tail.direction[2] += wanted * dot3(acoustic->late_direction, listener.front);
 			}
 			room_tail.sent = TRUE;
 			heard = TRUE;
@@ -5042,30 +8466,249 @@ static void echo_mix(struct sdl_stream *stream, const float *input, unsigned lon
 	echo_bus_used = echo_bus_used || heard;
 }
 
-/* (the mixer's thread) the bus's six directions heard, added to output,
-and the bus cleared */
+/* Upgrade #4B: precompute 4 pre-summed 96-tap FOA-to-Binaural FIR kernels
+from the symmetric 12-vertex icosahedron with max-rE weights (g_W = 1,
+g_XYZ = 1/sqrt(3) -> 3 * g_XYZ / 12 = sqrt(3)/12) and shared diffuse-field
+equalization (preserving ITD, ILD, and uniform 3D spherical imaging while
+keeping high-frequency response flat across 20 Hz - 20 kHz) */
+static void foa_binaural_build(void)
+{
+	enum { FOA_FFT = 256 };
+	double k_re[ECHO_FOA_CHANNELS][2][FOA_FFT], k_im[ECHO_FOA_CHANNELS][2][FOA_FFT];
+	double p_ref[FOA_FFT / 2 + 1];
+	int v, ch, ear, n;
+	unsigned long k;
+
+	memset(k_re, 0, sizeof(k_re));
+	memset(k_im, 0, sizeof(k_im));
+	memset(p_ref, 0, sizeof(p_ref));
+	for (v = 0; v < ECHO_ICO_VERTICES; v++)
+	{
+		const float *d = foa_ico_vertices[v];
+		struct hrtf_parameters placed, current;
+		float kept[2][HRTF_FRAMES], fir_in[HRTF_FRAMES];
+		float impulse[FOA_HRTF_TAPS], heard[FOA_HRTF_TAPS * 2];
+		double weights[ECHO_FOA_CHANNELS];
+
+		memset(&placed, 0, sizeof(placed));
+		memset(kept, 0, sizeof(kept));
+		memset(fir_in, 0, sizeof(fir_in));
+		memset(impulse, 0, sizeof(impulse));
+		memset(heard, 0, sizeof(heard));
+		hrtf_fir_place_into(d[0], d[1], d[2], 100.0f, 10.0f, FALSE, &placed);
+		placed.gain = 1.0f;
+		placed.pair[0] = 1.0f;
+		placed.pair[1] = 0.0f;
+		current = placed;
+		impulse[0] = 1.0f;
+		hrtf_fir_run(&current, kept, fir_in, impulse, heard, FOA_HRTF_TAPS, 0, &placed, 1.0f, 0.0f, 1.0f);
+		/* max-rE FOA weights: (1/12) * [1, sqrt(3)*vx, sqrt(3)*vy, sqrt(3)*vz] */
+		weights[0] = 1.0 / 12.0;
+		weights[1] = 0.14433756729740644 * (double)d[0];
+		weights[2] = 0.14433756729740644 * (double)d[1];
+		weights[3] = 0.14433756729740644 * (double)d[2];
+		for (ear = 0; ear < 2; ear++)
+		{
+			double hr[FOA_FFT], hi[FOA_FFT];
+
+			memset(hr, 0, sizeof(hr));
+			memset(hi, 0, sizeof(hi));
+			for (n = 0; n < FOA_HRTF_TAPS; n++)
+			{
+				double s = (double)heard[n * 2 + ear];
+
+				hr[n] = s;
+				for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
+					k_re[ch][ear][n] += weights[ch] * s;
+			}
+			hrtf_fit_fft(hr, hi, FOA_FFT);
+			for (k = 0; k <= FOA_FFT / 2; k++)
+				p_ref[k] += (hr[k] * hr[k] + hi[k] * hi[k]) / (2.0 * ECHO_ICO_VERTICES);
+		}
+	}
+	for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
+		for (ear = 0; ear < 2; ear++)
+			hrtf_fit_fft(k_re[ch][ear], k_im[ch][ear], FOA_FFT);
+	/* shared diffuse-field EQ across all 4 FOA channels (cancels virtual-speaker
+	phase rolloff above 1.5 kHz without altering ITD/ILD/imaging) */
+	for (k = 0; k <= FOA_FFT / 2; k++)
+	{
+		double p_dec = 0.0, eq;
+
+		for (ear = 0; ear < 2; ear++)
+		{
+			double w0 = k_re[0][ear][k] * k_re[0][ear][k] + k_im[0][ear][k] * k_im[0][ear][k];
+			double d1 = k_re[1][ear][k] * k_re[1][ear][k] + k_im[1][ear][k] * k_im[1][ear][k];
+			double d2 = k_re[2][ear][k] * k_re[2][ear][k] + k_im[2][ear][k] * k_im[2][ear][k];
+			double d3 = k_re[3][ear][k] * k_re[3][ear][k] + k_im[3][ear][k] * k_im[3][ear][k];
+
+			p_dec += 0.5 * (w0 + (d1 + d2 + d3) / 3.0);
+		}
+		eq = sqrt(p_ref[k] / (p_dec + 1.0e-6));
+		if (eq > 4.0)
+			eq = 4.0;
+		else if (eq < 0.5)
+			eq = 0.5;
+		for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
+			for (ear = 0; ear < 2; ear++)
+			{
+				k_re[ch][ear][k] *= eq;
+				k_im[ch][ear][k] *= eq;
+				if (k > 0 && k < FOA_FFT / 2)
+				{
+					k_re[ch][ear][FOA_FFT - k] = k_re[ch][ear][k];
+					k_im[ch][ear][FOA_FFT - k] = -k_im[ch][ear][k];
+				}
+			}
+	}
+	for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
+		for (ear = 0; ear < 2; ear++)
+		{
+			for (k = 0; k < FOA_FFT; k++)
+				k_im[ch][ear][k] = -k_im[ch][ear][k];
+			hrtf_fit_fft(k_re[ch][ear], k_im[ch][ear], FOA_FFT);
+			for (n = 0; n < FOA_HRTF_TAPS; n++)
+			{
+				double tap = k_re[ch][ear][n] / (double)FOA_FFT * 0.7071067811865475;
+
+				if (n >= FOA_HRTF_TAPS - 8)
+				{
+					double u = (double)(n - (FOA_HRTF_TAPS - 8) + 1) / 9.0;
+
+					tap *= 0.5 + 0.5 * cos(HRTF_FIT_PI * u);
+				}
+				foa_hrtf[ch][ear][FOA_HRTF_TAPS - 1 - n] = (float)tap;
+			}
+		}
+}
+
+/* Upgrade #4B + #4C: run 4 block-vectorized dual-ear 96-tap FOA-to-Binaural
+FIR filters (AVX2 4-frame blocked, SSE2 4-frame blocked, ARM64 NEON, scalar) */
+static void foa_binaural_run(const float bus[ECHO_FOA_CHANNELS][MIX_CHUNK_FRAMES],
+	float hist[ECHO_FOA_CHANNELS][FOA_HRTF_TAPS - 1 + MIX_CHUNK_FRAMES], float *output, unsigned long frames)
+{
+	int ch;
+
+	for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
+	{
+		float *h = hist[ch];
+		const float *k0 = foa_hrtf[ch][0], *k1 = foa_hrtf[ch][1];
+
+		memcpy(h + (FOA_HRTF_TAPS - 1), bus[ch], frames * sizeof(float));
+		if (hrtf_at_rest(h, (unsigned long)(FOA_HRTF_TAPS - 1) + frames))
+			continue;
+		dsp_fir2_accum_interleaved(h, k0, k1, output, frames, FOA_HRTF_TAPS);
+		memmove(h, h + frames, (FOA_HRTF_TAPS - 1) * sizeof(float));
+	}
+}
+
+/* decode 4-channel FOA bus to 8-vertex cube speakers (legacy 9-band HRTF fallback) */
+static void foa_cube_hrtf_run(const float bus[ECHO_FOA_CHANNELS][MIX_CHUNK_FRAMES],
+	struct echo_speaker speakers[ECHO_CUBE_SPEAKERS], float *output, unsigned long frames)
+{
+	float cube_signal[MIX_CHUNK_FRAMES];
+	int speaker;
+	unsigned long frame;
+
+	for (speaker = 0; speaker < ECHO_CUBE_SPEAKERS; speaker++)
+	{
+		struct echo_speaker *at = &speakers[speaker];
+		struct hrtf_parameters held = at->hrtf;
+		float sx = (speaker & 1) ? -0.125f : 0.125f;
+		float sy = (speaker & 2) ? -0.125f : 0.125f;
+		float sz = (speaker & 4) ? -0.125f : 0.125f;
+
+		frame = 0;
+#if DSP_HAVE_SIMD
+		{
+			dsp_v4f vw = dsp_splat4(0.125f), vx = dsp_splat4(sx), vy = dsp_splat4(sy), vz = dsp_splat4(sz);
+
+			for (; frame + 4 <= frames; frame += 4)
+			{
+				dsp_v4f s = vw * dsp_loadu4(bus[0] + frame) + vx * dsp_loadu4(bus[1] + frame) +
+					vy * dsp_loadu4(bus[2] + frame) + vz * dsp_loadu4(bus[3] + frame);
+
+				dsp_storeu4(cube_signal + frame, s);
+			}
+		}
+#endif
+		for (; frame < frames; frame++)
+			cube_signal[frame] = 0.125f * bus[0][frame] + sx * bus[1][frame] + sy * bus[2][frame] + sz * bus[3][frame];
+		hrtf_run(&at->hrtf, at->kept, at->bands, cube_signal, output, frames, 0, &held, 1.0f, 0.0f, 1.0f);
+	}
+}
+
+/* decode 4-channel FOA bus directly via 4 x output_channels speaker matrix */
+static void foa_speaker_run(const float bus[ECHO_FOA_CHANNELS][MIX_CHUNK_FRAMES], float *output, unsigned long frames)
+{
+	unsigned long frame, channel;
+
+	for (frame = 0; frame < frames; frame++)
+	{
+		float w = bus[0][frame], r = bus[1][frame], u = bus[2][frame], a = bus[3][frame];
+		float *dst = output + frame * output_channels;
+
+		for (channel = 0; channel < output_channels; channel++)
+		{
+			dst[channel] += w * foa_speaker_matrix[0][channel] + r * foa_speaker_matrix[1][channel] +
+				u * foa_speaker_matrix[2][channel] + a * foa_speaker_matrix[3][channel];
+		}
+	}
+}
+
+/* (the mixer's thread) the 4-channel FOA echo & tail buses decoded, added to
+output, and cleared */
 static void echo_decode(float *output, unsigned long frames)
 {
-	unsigned long frame;
+	BOOL use_foa_fir;
 	int speaker;
 
 	if (frames > MIX_CHUNK_FRAMES)
 		frames = MIX_CHUNK_FRAMES;
-	if (coupled.active || coupled.sent)
-		coupled_run(frames);
-	if (room_tail.active || room_tail.sent)
-		tail_run(&room_tail, frames, TRUE);
-	/* (each direction's way to the ears, or its pan, again as the output or
-	the HRTF's choice changes) */
-	if (!echo_placed || echo_placed_channels != output_channels || echo_placed_hrtf != hrtf_enabled)
+	if (reverb_enabled)
 	{
-		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
+		if (coupled.active || coupled.sent)
+			coupled_run(frames);
+		if (room_tail.active || room_tail.sent)
+			tail_run(&room_tail, frames, TRUE);
+	}
+	else
+	{
+		if (coupled.active || coupled.sent)
+			memset(&coupled, 0, sizeof(coupled));
+		if (room_tail.active || room_tail.sent || room_lines.active)
+		{
+			memset(&room_tail, 0, sizeof(room_tail));
+			memset(&room_lines, 0, sizeof(room_lines));
+		}
+	}
+	use_foa_fir = hrtf_enabled && output_channels == 2 && hrtf_fir_active();
+	if (!echo_placed || echo_placed_channels != output_channels || echo_placed_hrtf != hrtf_enabled ||
+		echo_placed_fir != use_foa_fir || echo_placed_fir_serial != hrtf_fir_serial ||
+		echo_placed_diffuse_eq != diffuse_eq_on || echo_placed_elevation_cues != elevation_cues_on ||
+		echo_placed_transaural != transaural_mixing)
+	{
+		memset(foa_speaker_matrix, 0, sizeof(foa_speaker_matrix));
+		if (use_foa_fir)
+		{
+			foa_binaural_build();
+			memset(foa_echo_hist, 0, sizeof(foa_echo_hist));
+			memset(foa_tail_hist, 0, sizeof(foa_tail_hist));
+		}
+		for (speaker = 0; speaker < ECHO_CUBE_SPEAKERS; speaker++)
 		{
 			struct echo_speaker *at = &echo_speakers[speaker];
-			const float *d = echo_speaker_directions[speaker];
+			const float *d = foa_cube_directions[speaker];
 			float horizontal = sqrtf(d[0] * d[0] + d[2] * d[2]);
-			float pan = horizontal > 1.0e-4f ? d[0] / horizontal * 0.75f : 0.0f, angle = (pan + 1.0f) * 0.25f * 3.14159265f;
+			float pan = horizontal > 1.0e-4f ? d[0] / horizontal * 0.75f : 0.0f;
+			float angle = (pan + 1.0f) * 0.25f * 3.14159265f;
+			float signs[ECHO_FOA_CHANNELS];
+			int ch;
 
+			signs[0] = 0.125f;
+			signs[1] = (speaker & 1) ? -0.125f : 0.125f;
+			signs[2] = (speaker & 2) ? -0.125f : 0.125f;
+			signs[3] = (speaker & 4) ? -0.125f : 0.125f;
 			if (speaker_panned)
 				speaker_pan(d[0], d[1], d[2], 0.0f, at->pair);
 			else
@@ -5075,7 +8718,7 @@ static void echo_decode(float *output, unsigned long frames)
 			memset(&at->hrtf, 0, sizeof(at->hrtf));
 			memset(at->kept, 0, sizeof(at->kept));
 			memset(at->bands, 0, sizeof(at->bands));
-			if (hrtf_enabled)
+			if (hrtf_enabled && !use_foa_fir)
 			{
 				hrtf_place(d[0], d[1], output_channels == 6 ? fabsf(d[2]) : d[2], 100.0f,
 					output_channels == 6 && d[2] < 0.0f, &at->hrtf);
@@ -5083,57 +8726,49 @@ static void echo_decode(float *output, unsigned long frames)
 				at->hrtf.pair[0] = at->pair[0];
 				at->hrtf.pair[1] = at->pair[1];
 			}
+			if (speaker_panned)
+			{
+				unsigned long out_ch;
+
+				for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
+					for (out_ch = 0; out_ch < output_channels; out_ch++)
+						foa_speaker_matrix[ch][out_ch] += signs[ch] * at->pair[out_ch];
+			}
+			else if (output_channels == 6)
+			{
+				for (ch = 0; ch < ECHO_FOA_CHANNELS; ch++)
+				{
+					foa_speaker_matrix[ch][0] += signs[ch] * at->left * at->pair[0];
+					foa_speaker_matrix[ch][1] += signs[ch] * at->right * at->pair[0];
+					foa_speaker_matrix[ch][4] += signs[ch] * at->left * at->pair[1];
+					foa_speaker_matrix[ch][5] += signs[ch] * at->right * at->pair[1];
+				}
+			}
 		}
-		/* (survey #14: the tail's own, placed the same) */
+		if (!speaker_panned && output_channels == 2)
+		{
+			/* stereo max-rE FOA speaker matrix: L = 0.7071*(W - 0.5774*R), R = 0.7071*(W + 0.5774*R) */
+			foa_speaker_matrix[0][0] = 0.70710678f;
+			foa_speaker_matrix[0][1] = 0.70710678f;
+			foa_speaker_matrix[1][0] = -0.70710678f * 0.57735027f;
+			foa_speaker_matrix[1][1] = 0.70710678f * 0.57735027f;
+		}
 		memcpy(tail_speakers, echo_speakers, sizeof(tail_speakers));
 		echo_placed = TRUE;
 		echo_placed_channels = output_channels;
 		echo_placed_hrtf = hrtf_enabled;
+		echo_placed_fir = use_foa_fir;
+		echo_placed_fir_serial = hrtf_fir_serial;
+		echo_placed_diffuse_eq = diffuse_eq_on;
+		echo_placed_elevation_cues = elevation_cues_on;
+		echo_placed_transaural = transaural_mixing;
 	}
-	for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-	{
-		struct echo_speaker *at = &echo_speakers[speaker];
-		const float *signal = echo_bus[speaker];
-
-		if (hrtf_enabled)
-		{
-			struct hrtf_parameters held = at->hrtf;
-
-			hrtf_run(&at->hrtf, at->kept, at->bands, signal, output, frames, 0, &held, 1.0f, 0.0f, 1.0f);
-		}
-		else if (speaker_panned)
-		{
-			/* (panned: each speaker by speaker_pan's gains) */
-			for (frame = 0; frame < frames; frame++)
-			{
-				float *speakers = output + frame * output_channels;
-				unsigned long channel;
-
-				for (channel = 0; channel < output_channels; channel++)
-					speakers[channel] += signal[frame] * at->pair[channel];
-			}
-		}
-		else if (output_channels == 6)
-		{
-			for (frame = 0; frame < frames; frame++)
-			{
-				float *speakers = output + frame * 6;
-
-				speakers[0] += signal[frame] * at->left * at->pair[0];
-				speakers[1] += signal[frame] * at->right * at->pair[0];
-				speakers[4] += signal[frame] * at->left * at->pair[1];
-				speakers[5] += signal[frame] * at->right * at->pair[1];
-			}
-		}
-		else
-		{
-			for (frame = 0; frame < frames; frame++)
-			{
-				output[frame * 2] += signal[frame] * at->left;
-				output[frame * 2 + 1] += signal[frame] * at->right;
-			}
-		}
-	}
+	if (use_foa_fir)
+		foa_binaural_run(echo_bus, foa_echo_hist, output, frames);
+	else if (hrtf_enabled)
+		foa_cube_hrtf_run(echo_bus, echo_speakers, output, frames);
+	else
+		foa_speaker_run(echo_bus, output, frames);
 	memset(echo_bus, 0, sizeof(echo_bus));
 	echo_bus_was_used = echo_bus_used;
 	echo_bus_used = FALSE;
@@ -5141,32 +8776,15 @@ static void echo_decode(float *output, unsigned long frames)
 	as a diffuse field's, then added) */
 	if ((tail_bus_used || tail_bus_was_used) && output_channels == 2)
 	{
-		unsigned long sample;
-
 		memset(tail_out, 0, sizeof(float) * 2 * frames);
-		for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-		{
-			struct echo_speaker *at = &tail_speakers[speaker];
-			const float *signal = tail_bus[speaker];
-
-			if (hrtf_enabled)
-			{
-				struct hrtf_parameters held = at->hrtf;
-
-				hrtf_run(&at->hrtf, at->kept, at->bands, signal, tail_out, frames, 0, &held, 1.0f, 0.0f, 1.0f);
-			}
-			else
-			{
-				for (frame = 0; frame < frames; frame++)
-				{
-					tail_out[frame * 2] += signal[frame] * at->left;
-					tail_out[frame * 2 + 1] += signal[frame] * at->right;
-				}
-			}
-		}
+		if (use_foa_fir)
+			foa_binaural_run(tail_bus, foa_tail_hist, tail_out, frames);
+		else if (hrtf_enabled)
+			foa_cube_hrtf_run(tail_bus, tail_speakers, tail_out, frames);
+		else
+			foa_speaker_run(tail_bus, tail_out, frames);
 		tail_ears_run(tail_out, frames);
-		for (sample = 0; sample < 2 * frames; sample++)
-			output[sample] += tail_out[sample];
+		dsp_add_block(output, tail_out, 2 * frames);
 	}
 	memset(tail_bus, 0, sizeof(tail_bus));
 	tail_bus_was_used = tail_bus_used;
@@ -5314,6 +8932,7 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 		stream->hrtf_current = target_hrtf;
 		memset(stream->hrtf_frames, 0, sizeof(stream->hrtf_frames));
 		memset(stream->hrtf_bands, 0, sizeof(stream->hrtf_bands));
+		memset(stream->hrtf_fir_in, 0, sizeof(stream->hrtf_fir_in));
 	}
 	/* (a spread voice's right channel's the same, and once it is spread:
 	its gains at once where they are going) */
@@ -5322,6 +8941,7 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 		stream->hrtf_second_current = second.hrtf;
 		memset(stream->hrtf_second_frames, 0, sizeof(stream->hrtf_second_frames));
 		memset(stream->hrtf_second_bands, 0, sizeof(stream->hrtf_second_bands));
+		memset(stream->hrtf_second_fir_in, 0, sizeof(stream->hrtf_second_fir_in));
 	}
 	if (spread && (!stream->gains_valid || !stream->spread_on))
 	{
@@ -5723,9 +9343,9 @@ static void mix_voice(struct sdl_stream *stream, float *output, float *send, uns
 		/* (a spread voice's right channel, its own way) */
 		if (spread)
 		{
-			hrtf_run(&stream->hrtf_second_current, stream->hrtf_second_frames, stream->hrtf_second_bands,
-				hrtf_second_direct, heard, frame, ramp_frames, &second.hrtf, hrtf_mix_start, ramp_hrtf_mix,
-				hrtf_mix_end);
+			hrtf_run_ex(&stream->hrtf_second_current, stream->hrtf_second_frames, stream->hrtf_second_bands,
+				stream->hrtf_second_fir_in, hrtf_second_direct, heard, frame, ramp_frames, &second.hrtf,
+				hrtf_mix_start, ramp_hrtf_mix, hrtf_mix_end);
 		}
 		if (mix_profile_on)
 		{
@@ -6693,6 +10313,7 @@ TRUE_PEAK_BOUND is the most a phase can give of the largest sample around
 it (its taps' absolute sum): while that is under the ceiling the phases are
 not worked out, which is nearly always. */
 #define MASTER_CEILING 0.891250938f /* -1 dBTP */
+#define MASTER_SOFT_KNEE_START 0.668344f /* -3.5 dBTP (2.5 dB C1 tanh soft knee to MASTER_CEILING) */
 #define TRUE_PEAK_TAPS 32
 #define TRUE_PEAK_DELAY 16
 #define TRUE_PEAK_BOUND 2.3108f
@@ -7248,7 +10869,23 @@ static void limit(float *output, unsigned long frames)
 		}
 		limiter.tap = (limiter.tap + 1) % TRUE_PEAK_TAPS;
 		limiter.limiting -= limiter.needed[position] < 1.0f;
-		limiter.needed[position] = peak > ceiling ? ceiling / peak : 1.0f;
+		if (master_improved)
+		{
+			if (peak > MASTER_SOFT_KNEE_START)
+			{
+				float knee_span = ceiling - MASTER_SOFT_KNEE_START;
+				float x = (peak - MASTER_SOFT_KNEE_START) / knee_span;
+				float e = expf(-2.0f * x);
+				float target_level = MASTER_SOFT_KNEE_START + knee_span * ((1.0f - e) / (1.0f + e));
+				float needed = target_level / peak;
+
+				limiter.needed[position] = needed < 1.0f ? needed : 1.0f;
+			}
+			else
+				limiter.needed[position] = 1.0f;
+		}
+		else
+			limiter.needed[position] = peak > ceiling ? ceiling / peak : 1.0f;
 		limiter.limiting += limiter.needed[position] < 1.0f;
 		/* (master_improved) a peak between the frames TRUE_PEAK_DELAY and
 		TRUE_PEAK_DELAY - 1 old: both of them held under it */
@@ -7853,8 +11490,10 @@ static void voice_cut(struct sdl_stream *stream)
 	stream->cut_played = 0;
 	memset(stream->hrtf_frames, 0, sizeof(stream->hrtf_frames));
 	memset(stream->hrtf_bands, 0, sizeof(stream->hrtf_bands));
+	memset(stream->hrtf_fir_in, 0, sizeof(stream->hrtf_fir_in));
 	memset(stream->hrtf_second_frames, 0, sizeof(stream->hrtf_second_frames));
 	memset(stream->hrtf_second_bands, 0, sizeof(stream->hrtf_second_bands));
+	memset(stream->hrtf_second_fir_in, 0, sizeof(stream->hrtf_second_fir_in));
 }
 
 /* (the mixer's thread) a cut voice's fade out (voice_cut), into the mix */
@@ -8356,6 +11995,12 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 	}
 	if (transaural_mixing)
 	{
+		/* Upgrade #4B: decode FOA early reflections & reverb tails into the
+		binaural bus before transaural_cancel so they receive speaker crosstalk
+		cancellation too */
+		if (echo_bus_used || echo_bus_was_used || coupled.active || coupled.sent || room_tail.active ||
+			room_tail.sent || tail_bus_was_used)
+			echo_decode(transaural_bus[0], frames);
 		transaural_cancel(0, transaural_bus[0], output, frames);
 		/* (the duck's dialogue as it was before the canceller: its plain voices and its HRTF's ears) */
 		night_key_apart = transaural_output[1] != NULL;
@@ -8394,8 +12039,10 @@ static void mix(float *output, unsigned long frames, BOOL wait)
 		if ((!enabled && reverb.level <= 0.0f) || reverb.quiet > REVERB_QUIET_FRAMES)
 			reverb_clear();
 	}
-	/* audio.propagation "enhanced": the voices' early reflections */
-	if (echo_bus_used || echo_bus_was_used || coupled.active || coupled.sent || tail_bus_was_used)
+	/* audio.propagation "enhanced"/"inhouse": the voices' early reflections
+	(already decoded before transaural_cancel when transaural_mixing is active) */
+	if (!transaural_mixing && (echo_bus_used || echo_bus_was_used || coupled.active || coupled.sent ||
+		room_tail.active || room_tail.sent || tail_bus_was_used))
 		echo_decode(output, frames);
 	if (mix_profile_on)
 		mix_part_end(_mix_part_reverb, &part_at);
@@ -9176,8 +12823,13 @@ static void hrtf_load(const char *path)
 		sizeof(why)))
 		platform_log("audio: audio.hrtf_file \"%s\" is not fitted (%s): the Xbox's HRTF instead", path, why);
 	else
-		platform_log("audio: the HRTF is fitted to %s (%lu directions measured, %lu samples at %.0f Hz)", path,
-			sofa.measurements, sofa.samples, sofa.rate);
+	{
+		BOOL fir_ok = hrtf_fir_fit_sofa_raw(sofa.measurements, sofa.samples, sofa.rate, sofa.responses,
+			sofa.directions, sofa.delays);
+
+		platform_log("audio: the HRTF is fitted to %s (%lu directions measured, %lu samples at %.0f Hz%s)", path,
+			sofa.measurements, sofa.samples, sofa.rate, fir_ok ? ", 64-tap min-phase FIR" : "");
+	}
 	hrtf_sofa_free(&sofa);
 }
 
@@ -9825,6 +13477,9 @@ void dsound_sdl_set_room_shape(const float *shape)
 
 void dsound_sdl_set_elevation_cues(int on)
 {
+	/* (synthesize the 64-tap KEMAR FIR table outside voices_lock before enabling) */
+	if (on && !hrtf_fir_ready)
+		hrtf_fir_synthesize_kemar();
 	pthread_mutex_lock(&voices_lock);
 	elevation_cues_on = on ? TRUE : FALSE;
 	pthread_mutex_unlock(&voices_lock);
@@ -10167,6 +13822,12 @@ HRESULT WINAPI dsound_sdl_stream_set_acoustic(LPDIRECTSOUNDSTREAM stream, const 
 		}
 		else
 			record->acoustic.on = FALSE)
+}
+
+/* inhouse (upgrade #5): bypass the redundant 2001 Xbox I3DL2 reverb send */
+HRESULT WINAPI dsound_sdl_stream_set_late_only(LPDIRECTSOUNDSTREAM stream, BOOL late_only)
+{
+	STREAM_SETTER(record->acoustic.late_only = late_only ? TRUE : FALSE)
 }
 
 HRESULT WINAPI IDirectSoundStream_SetMinDistance(LPDIRECTSOUNDSTREAM stream, FLOAT distance, DWORD apply)

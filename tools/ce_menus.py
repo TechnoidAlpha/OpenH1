@@ -865,15 +865,19 @@ def port_pictures_only() -> None:
         (MENUS / png).unlink(missing_ok=True)
         (MENUS / "port_svg" / (png[len("ce/port/"):-len(".png")] + ".svg")).unlink(missing_ok=True)
     listed = json.loads((MENUS / "menus.json").read_text())
-    pngs = sorted((set(name for name in listed["files"] if name.endswith(".png")) - old_pngs) | set(art.pngs))
-    xmls = [name for name in listed["files"] if not name.endswith(".png") and not name.startswith(menu_look.LOOK)
+    extra_visual = sorted(path.relative_to(MENUS).as_posix() for path in (MENUS / "visual_setup").glob("*.*")) \
+        if (MENUS / "visual_setup").is_dir() else []
+    pngs = sorted(((set(name for name in listed["files"] if name.endswith(".png")) - old_pngs) | set(art.pngs))
+                  - set(extra_visual))
+    xmls = [name for name in listed["files"] if not name.endswith(".png") and not name.startswith("visual_setup/")
+            and not name.startswith(menu_look.LOOK)
             and not name.startswith(menu_behaviour.BEHAVIOUR) and name != menu_nodes.NODES]
     xmls = sorted(xmls + looks)
     # (and a file of the port's screens new to it, before the first listed
     # after it)
     for name in sorted(set(f"ce/{name}" for name in ports) - set(xmls)):
         xmls.insert(next((index for index, listed_name in enumerate(xmls) if listed_name > name), len(xmls)), name)
-    listed["files"] = xmls + pngs
+    listed["files"] = xmls + pngs + extra_visual
     (MENUS / "menus.json").write_text(json.dumps(listed, indent=1) + "\n")
     added = sorted(set(name for name, _ in bitmap_blocks((CE / "bitmaps.xml").read_text())) - set(old_names))
     print(f"{len(ours)} of the port's pictures; added {added or 'none'}; "
@@ -1096,6 +1100,8 @@ def main() -> None:
     (MENUS / "UNWIRED.md").write_text("\n".join(report))
     files = sorted(path.relative_to(MENUS).as_posix() for path in MENUS.rglob("*.xml"))
     files += sorted(art.pngs)
+    if (MENUS / "visual_setup").is_dir():
+        files += sorted(path.relative_to(MENUS).as_posix() for path in (MENUS / "visual_setup").glob("*.*"))
     files += sorted(set(art.vectors))
     (MENUS / "menus.json").write_text(json.dumps({
         "comment": "The menus' files the game embeds (tools/ce_menus.py, tools/embed_assets.py).",

@@ -56,6 +56,10 @@ void host_render_stream_frame_finished(uint64_t input, uint64_t finished)
 	(void)finished;
 }
 
+void host_render_stream_frame_ready(void)
+{
+}
+
 void host_render_stream_pacing_statistics(struct host_render_pacing_statistics *statistics)
 {
 	memset(statistics, 0, sizeof(*statistics));

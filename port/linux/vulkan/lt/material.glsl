@@ -17,7 +17,13 @@
 //
 // The includer defines HIT_TEXTURES, table (the hit table's words) and hit_textures, as the old light pass does.
 
+#ifndef HIT_MATERIALS
+#define HIT_MATERIALS (4096u * 4u)
+#endif
 #define HIT_EVALS (4096u * 4u + 4096u * 16u)
+#ifndef MATERIAL_PT
+#define MATERIAL_PT false
+#endif
 // (xgpu_stream.h's XGPU_WORLD_RT_EVAL_*)
 #define EVAL_CLASS_ENVIRONMENT 1u
 #define EVAL_ALPHA_TESTED (1u << 10)
@@ -40,6 +46,8 @@ struct Material
     // light the surface gives of itself
     vec3 diffuse;
     vec3 specular;
+    vec3 grazing; // PT reflectance at grazing angles (F90)
+    vec3 environment_mask; // Linear reflection coverage before the tag tint and brightness; negative on models.
     vec3 emission;
     // (gamma, as the combiners have them: the checks' and views') T, M, S
     vec3 texture_result;
@@ -51,7 +59,37 @@ struct Material
     // in (material_roughness): the one value the guides carry (Ray Reconstruction's, our denoiser's) and the
     // reflections' lobe takes (the old light pass)
     float roughness;
+    bool authored_roughness;
 };
+
+// Apply authored PBR ORM map channels (R=AO, G=Roughness, B=Metallic, A=Emissive) in PT mode.
+void material_pt_apply_orm(vec4 orm, inout Material m)
+{
+    vec3 base_diffuse = max(m.diffuse, vec3(0.0));
+    float ao = mix(1.0, clamp(orm.r, 0.0, 1.0), 0.65);
+    float spec_ao = mix(1.0, clamp(orm.r, 0.0, 1.0), 0.50);
+    float metal = clamp(orm.b * 2.0, 0.0, 1.0);
+    if (orm.a > 0.0)
+        m.emission += base_diffuse * (orm.a * 1.5);
+    if (metal > 0.0)
+    {
+        vec3 cond_f0 = clamp(max(base_diffuse, vec3(0.04)), vec3(0.04), vec3(0.95));
+        m.specular = mix(m.specular, max(m.specular, cond_f0), metal);
+        m.grazing = mix(m.grazing, vec3(1.0), metal);
+        m.diffuse *= (1.0 - metal * 0.85);
+    }
+    m.diffuse *= ao;
+    m.specular *= spec_ao;
+    m.grazing *= spec_ao;
+}
+
+// The cache records an area emitter's linear radiance in the same units the light sampler uses.
+// Where no emitted radiance was authored, retain the shader's animated self-illumination.
+vec3 material_pt_emission(uint at, vec3 self_illumination)
+{
+    vec3 radiance = uintBitsToFloat(uvec3(table.words[at + 28u], table.words[at + 29u], table.words[at + 30u]));
+    return any(greaterThan(radiance, vec3(0.0))) ? max(radiance, vec3(0.0)) : max(self_illumination, vec3(0.0));
+}
 
 // ---------- roughness, from each shader's own data (no tuned numbers)
 //
@@ -213,6 +251,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint at = HIT_EVALS + material * 32u;
     uint bits = table.words[at + 1u];
     if ((bits & 15u) != EVAL_CLASS_ENVIRONMENT)
@@ -266,7 +305,9 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     vec4 bump = eval_texel(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
 #endif
     vec3 n = 2.0 * bump.rgb - 1.0;
-    m.normal = normalize(tbn * n);
+    vec3 bumped = tbn * n;
+    m.normal = MATERIAL_PT && ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(bumped, bumped) < 1.0e-8) ?
+        normalize(tbn[2]) : normalize(bumped);
     m.roughness = environment_roughness(at, bits, bump);
     vec3 s = vec3(0.0);
     if ((bits & EVAL_SELF_ILLUMINATION) != 0u)
@@ -315,7 +356,29 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     // channel) times M (the texture pass's DESTCOLOR blend multiplies the alpha too): so by bump.a as well. (m.mask
     // stays M alone, the texture pass's own output, which HALO_LT_MATERIAL_CHECK compares)
     m.specular = vec3(0.0);
-    if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR)) != 0u)
+    m.grazing = vec3(0.0);
+    if (MATERIAL_PT)
+    {
+        // Normal-incidence reflectance (F0). The path integrator applies Fresnel at the actual scattering angle.
+        // Some materials author a highlight without a reflection map. Both use the same microfacet lobe in PT.
+        vec3 strength = vec3(0.0);
+        if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR)) != 0u)
+        {
+            vec4 tint = eval_color(table.words[at + 22u]);
+            strength = tint.rgb * tint.a;
+        }
+        else
+            strength = eval_color(table.words[at + 26u]).rgb * max(uintBitsToFloat(table.words[at + 24u]), 0.0);
+        if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
+            strength *= bump.rgb;
+        m.specular = pow(clamp(strength * (m.mask * bump.a), 0.0, 1.0), vec3(2.2));
+        vec3 mask = vec3(m.mask * bump.a);
+        if ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u)
+            mask *= bump.rgb;
+        m.environment_mask = pow(clamp(mask, 0.0, 1.0), vec3(2.2));
+        m.grazing = any(greaterThan(m.specular, vec3(0.0))) ? m.environment_mask : vec3(0.0);
+    }
+    else if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR)) != 0u)
     {
         vec4 perpendicular = eval_color(table.words[at + 22u]), parallel = eval_color(table.words[at + 23u]);
         // (f the cosine squared once: combiner 0 the dot product into r0, combiner 1 r0 r0 into r0; combiner 2 squares
@@ -332,6 +395,8 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     vec3 material_color = eval_color(table.words[at + 19u]).rgb;
     m.diffuse = pow(clamp(material_color * m.texture_result, 0.0, 1.0), vec3(2.2));
     m.emission = pow(m.illumination * m.texture_result, vec3(2.2));
+    if (MATERIAL_PT)
+        m.emission = material_pt_emission(at, m.emission);
     return m;
 }
 
@@ -367,7 +432,7 @@ vec3 model_detail(uint function, vec3 x, vec3 d)
 // fog: the final combiner's fog as an affine map of the pass's colour r0 in Halo's gamma, r0' = (1 - fog.a) r0 +
 // fog.rgb (the compose's for the lit colour: lt/compose.frag), the light-free fog terms in it as the combiners have
 // them, their inputs unsigned; none (0) where there is none
-Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4 v0, vec4 v1, vec3 si, vec3 cc,
+Material material_model_at(uint at, uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4 v0, vec4 v1, vec3 si, vec3 cc,
     vec3 fog_error, vec3 fog_atmospheric, vec4 fog_color, vec4 fog_register, out vec4 classic, out vec4 fog)
 {
     Material m;
@@ -381,6 +446,8 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
     vec3 lit = reg(v0.rgb + r0 * si);
     vec3 glow = reg(r0 * si);
     // (stage 2: r0.a its green, r1.a its red by v1.a; r0 lerp(1, cc, blue))
+    if (MATERIAL_PT)
+        v1 = vec4(eval_color(table.words[at + 22u]).rgb, max(uintBitsToFloat(table.words[at + 24u]), 0.0));
     float r1a = reg(r1.b * v1.a);
     vec3 tint = reg((1.0 - r0a) * vec3(1.0) + r0a * cc);
     r0a = t2.g;
@@ -435,15 +502,46 @@ Material material_model_at(uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 cube, vec4
     // (the light-free terms, linear: each a product of the gamma framebuffer's)
     vec3 albedo = clamp(base * tint * factor, 0.0, 1.0);
     vec3 emission_gamma = base * glow * factor + offset;
+    if (MATERIAL_PT)
+    {
+        // Biased-add detail changes the texture. A panel with its lamp off cannot emit that detail.
+        albedo = clamp(base * tint * factor + offset, 0.0, 1.0);
+        emission_gamma = base * glow * factor;
+    }
     m.diffuse = pow(albedo, vec3(2.2));
     m.emission = sign(emission_gamma) * pow(abs(emission_gamma), vec3(2.2));
-    m.specular = pow(clamp(v1.rgb * r1a * factor, 0.0, 1.0), vec3(2.2));
+    if (MATERIAL_PT)
+        m.emission = material_pt_emission(at, m.emission);
+    if (MATERIAL_PT)
+    {
+        // Linearize shader_model reflection intensity at gamma 2.2 while applying a gentler
+        // chroma power so subtle slate-blue tag tints (e.g. cyborg gloves) don't turn electric
+        // violet outdoors while keeping Covenant hulls and gold visors rich.
+        vec3 s_tint = clamp(v1.rgb, 0.0, 1.0);
+        float s_mx = max(s_tint.r, max(s_tint.g, s_tint.b));
+        vec3 s_lin = s_mx > 1.0e-4 ? pow(s_mx, 2.2) * pow(s_tint / s_mx, vec3(1.35)) : vec3(0.0);
+        m.specular = clamp(s_lin * pow(max(vec3(r1a) * factor, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
+    }
+    else
+        m.specular = pow(clamp(v1.rgb * r1a * factor, 0.0, 1.0), vec3(2.2));
+    m.grazing = vec3(0.0);
+    m.environment_mask = vec3(-1.0);
+    if (MATERIAL_PT)
+    {
+        // Both endpoints of a shader_model's reflection use the same multipurpose mask and detail.
+        vec3 parallel = clamp(eval_color(table.words[at + 23u]).rgb, 0.0, 1.0);
+        float strength = max(uintBitsToFloat(table.words[at + 25u]), 0.0);
+        float g_mx = max(parallel.r, max(parallel.g, parallel.b));
+        vec3 g_lin = g_mx > 1.0e-4 ? pow(g_mx, 2.2) * pow(parallel / g_mx, vec3(1.35)) : vec3(0.0);
+        m.grazing = clamp(g_lin * pow(max(vec3(reg(r1.b * strength)) * factor, vec3(0.0)), vec3(2.2)), 0.0, 1.0);
+    }
     m.texture_result = albedo;
     m.mask = r1.b;
     m.illumination = glow;
     m.normal = vec3(0.0);
     // (the caller's: model_roughness, by its record)
     m.roughness = 1.0;
+    m.authored_roughness = false;
     return m;
 }
 
@@ -494,6 +592,7 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint at = HIT_EVALS + material * 32u;
     uint bits = table.words[at + 1u];
     if ((bits & 15u) != EVAL_CLASS_MODEL)
@@ -508,10 +607,28 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
     vec4 v1 = clamp(mix(parallel, perpendicular, f), 0.0, 1.0);
     vec4 classic, fog;
-    m = material_model_at(bits, t0, t1, t2, vec4(0.0), vec4(0.0), v1, si, cc, vec3(0.0), vec3(0.0), vec4(0.0, 0.0,
+    m = material_model_at(at, bits, t0, t1, t2, vec4(0.0), vec4(0.0), v1, si, cc, vec3(0.0), vec3(0.0), vec4(0.0, 0.0,
         0.0, 1.0), vec4(0.0), classic, fog);
     m.normal = normalize(tbn[2]);
     m.roughness = model_roughness(at);
+    uint normal_slot = table.words[HIT_MATERIALS + (material << 4) + 12u];
+    uint orm_slot = table.words[HIT_MATERIALS + (material << 4) + 13u];
+    if (normal_slot != 0u)
+    {
+        vec3 rgb = eval_texel(normal_slot, st * base_scale, dx * base_scale, dy * base_scale, false).rgb;
+        vec3 t = (rgb * 255.0 - 128.0) / 127.0;
+        vec3 perturbed = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
+        if (dot(perturbed, perturbed) > 1.0e-8)
+            m.normal = normalize(perturbed);
+    }
+    if (orm_slot != 0u)
+    {
+        vec4 orm_tex = eval_texel(orm_slot, st * base_scale, dx * base_scale, dy * base_scale, false);
+        m.roughness = orm_tex.g;
+        m.authored_roughness = true;
+        if (MATERIAL_PT)
+            material_pt_apply_orm(orm_tex, m);
+    }
     return m;
 }
 
@@ -613,6 +730,7 @@ Material material_hit(rayQueryEXT q, vec3 origin, vec3 d, vec3 dx_dir, vec3 dy_d
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint material;
     vec2 st, uv[3];
     vec3 position[3];
@@ -665,6 +783,7 @@ Material material_hit_cone(Committed c, vec3 d, float wide, vec3 view_axis, uint
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint material;
     vec2 st, uv[3];
     vec3 position[3];
@@ -683,6 +802,7 @@ Material material_hit_cone_any(rayQueryEXT q, vec3 d, float wide, vec3 view_axis
 {
     Material m;
     m.known = false;
+    m.authored_roughness = false;
     uint material;
     vec2 st, uv[3];
     vec3 position[3];

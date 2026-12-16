@@ -28,6 +28,12 @@
 #                     a self-lit structure surface's; 1 when left out: a
 #                     lamp's is 48), emission_scale on top
 #   reason            a string: why the entry is there (read past)
+#   pt_use_tag_power  true keeps a matched fixture's authored radiosity power
+#                     in source-lit PT. Its texture still depicts the glow.
+#   parallax          0 to 0.1: world-space POM ray depth on model shaders
+#                     (lt/material_draw.frag's MODEL path, host-fed)
+#   relief_bump       0 to 2.0: Sobel relief normal strength on model shaders
+#   relief_ao         0 to 1.0: cavity self-shadowing AO strength on model shaders
 #
 # For example:
 #
@@ -88,6 +94,7 @@ reason = "d20's coolant sheen: a see-through effect, not a light"
 
 
 ["levels/c10/shaders/c10light 25paleblue"]
+pt_use_tag_power = true
 glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
@@ -98,14 +105,20 @@ emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 100paleblue"]
+pt_use_tag_power = true
 glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
 
 ["levels/c10/shaders/c10light 150paleblue"]
+pt_use_tag_power = true
 glow_light = 75
 emission_scale = 0.3
 reason = "c10/b40 light strips: lit at what they draw they washed b40's Covenant room teal and outshone its column; at 0.3 their file lamps light near them"
+
+["levels/c10/shaders/c10light_inv_10paleblue"]
+glow_light = 42.0
+reason = "c10/b40 inverted pale-blue Forerunner strip fixtures: illuminates b40 hallways alongside overhead white fixtures"
 
 # ---------- the structure's light fixtures (glow_light: lt2_bake_glows_decide).
 # A self-lit structure surface gives off what it draws, x1, as an object's
@@ -170,6 +183,7 @@ glow_light = 75
 reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/b40/shaders/b40_light_25orange"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
@@ -182,22 +196,26 @@ glow_light = 75
 reason = "b40's light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light 100blue"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light bright overhead"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light bright white"]
 glow_light = 75
-reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
+reason = "c10/b40 bright white ceiling light fixtures: light sources at the structure lamps' x75 (tag power crushed b40 BSP 4 hallways 4.3x down to 17.5)"
 
 ["levels/c10/shaders/c10light dim white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
 ["levels/c10/shaders/c10light pin bright"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's Covenant light fixtures: light sources, at the structure lamps' x75 (the gain b40's and c10's rooms were approved at; x48 dimmed c10's fixtures' pools)"
 
@@ -358,14 +376,17 @@ glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 100white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 200blue"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 200white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
@@ -374,10 +395,12 @@ glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 25white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light 300white"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
@@ -386,10 +409,12 @@ glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10light brightspotred"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
 ["levels/c10/shaders/c10lightbrighter"]
+pt_use_tag_power = true
 glow_light = 75
 reason = "c10's light fixture: a light source, at the structure lamps' x75"
 
@@ -610,8 +635,44 @@ glow_light = 24
 reason = "Blood Gulch's base emblems are lit signs, not lamps: at x1 no glow, at the lamps' x48 and over a red wash across the floor; at x8 nothing seen; at x24 a soft pool just before the sign"
 
 ["levels/b30/devices/interior tech objects/holo control/shaders/holo control"]
+glow_light = 96
+reason = "b30/b40/c40 interactive hologram consoles have dark backgrounds with thin bright glyphs (small average radiance over a small card): x96 lets them cast a crisp cyan/amber pool onto the pedestal and nearby walls"
+
+["levels/b40/devices/holo halo control/shaders/holo halo control"]
 glow_light = 48
-reason = "b30's hologram displays are their dark room's light: at x1 they lit nothing past their own face"
+reason = "b40/c40 Control Room interactive hologram console displays: light sources at the campaign lamps' x48"
+
+["levels/b40/devices/holo halo control/shaders/forerunner symbols"]
+glow_light = 48
+reason = "b40/c40 Control Room glowing Forerunner hologram symbols: light sources at the campaign lamps' x48"
+
+["levels/b40/devices/holo halo control/shaders/holo halo static right"]
+glow_light = 48
+reason = "b40/c40 Control Room interactive hologram side panels: light sources at the campaign lamps' x48"
+
+["levels/b30/shaders/map room holo*"]
+glow_light = 44
+reason = "b30 Silent Cartographer Map Room hologram shaders: glowing cyan holographic projections that cast a cyan pool onto the chamber pedestal and walls"
+
+["levels/b30/shaders/holo*"]
+glow_light = 40
+reason = "b30 Silent Cartographer hologram shaders: luminous cyan Forerunner holograms"
+
+["levels/b30/devices/*holo*"]
+glow_light = 40
+reason = "b30 Silent Cartographer hologram device projections (exact holo control stays x96): glowing cyan displays and map holo elements"
+
+["levels/b30/scenery/*holo*"]
+glow_light = 40
+reason = "b30 Silent Cartographer hologram scenery projections: glowing cyan map room holograms"
+
+["scenery/*holo*"]
+glow_light = 36
+reason = "shared Forerunner hologram scenery projections: soft cyan holographic glow onto surrounding surfaces"
+
+["levels/b40/shaders/b40_metal panels generator"]
+glow_light = 36
+reason = "b40/c40 animated cyan wall light strips draw at ~0.016 average radiance (x1 was invisible): x36 casts a clean cyan glow onto the corridor walls beside them"
 
 # ---------- the objects' glows' light (glow_light: lane D's moving glows and
 # the bake's still objects'; xgpu_vulkan_lt2_materials.c's
@@ -621,6 +682,10 @@ reason = "b30's hologram displays are their dark room's light: at x1 they lit no
 # light fixture, an engine's flame, a plasma crystal) lights at the
 # campaign lamps' x48; an energy field between the two, by eye. Each with
 # its reason.
+
+["weapons/needler/shaders/needler luminous"]
+glow_light = 48
+reason = "needler projectile needles and luminous crystals are bright plasma: x48 matches needler luminous 3p so flying needles cast visible pink-purple light"
 
 ["weapons/needler/shaders/needler luminous 3p"]
 glow_light = 48
@@ -639,6 +704,7 @@ glow_light = 48
 reason = "b40's blue light discs (objects on the walls, the shaft's among them): light sources, at the campaign lamps' x48"
 
 ["levels/c10/shaders/c10light dim blue"]
+pt_use_tag_power = true
 glow_light = 48
 reason = "c10's Covenant light fixtures as objects: light sources, at the campaign lamps' x48"
 
@@ -657,6 +723,82 @@ reason = "a Shade's ring is a coil's glow, not a lamp: at x48 it lit a50's clear
 ["scenery/c_field_generator/shaders/generator shield"]
 glow_light = 12
 reason = "a field generator's shield is a wide energy dome, not a lamp: at x48 its area lit a50's whole cliff wall purple, 3 to 5 times Classic; at x12 a soft pool at its foot, the wall near Classic"
+
+["characters/jackal/shaders/jackal shield"]
+glow_light = 14
+reason = "a Jackal's energy shield casts a visible blue/orange glow on its body and nearby ground/rocks; x1 is invisible (especially under Rec.709 blue luminance reach), while x14 matches generator shield without washing out a50's night"
+
+["characters/sentinel/shaders/sentinel_metal"]
+glow_light = 24
+reason = "Sentinel eye and chassis indicator lights are small self-illuminated emitters: x24 casts a visible red/blue glow on nearby corridor walls as Sentinels approach"
+
+["characters/sentinel/shaders/sentinel_shield"]
+glow_light = 14
+reason = "Sentinel energy shields glow softly onto nearby walls like Jackal shields"
+
+["levels/b40/devices/b40_outerdoor/shaders/b40_doorlock"]
+glow_light = 28
+reason = "b40/c40 Forerunner door green/red lock arrows are bright emissive indicators: x28 casts a visible colored glow on the doorframe and floor"
+
+["levels/b30/devices/doors/door small/shaders/door lock light"]
+glow_light = 28
+parallax = 0.008
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Forerunner small door green/red lock indicator lights and metal bezel: x28 casts a visible glow on the doorframe, with subtle bezel relief depth"
+
+["levels/b40/scenery/b40_doorblinker/doorblinker"]
+glow_light = 28
+reason = "b40/c40 blinking door status lights: x28 casts a visible glow on the nearby frame"
+
+["levels/b40/scenery/b40_doorblinker/doorblinker2"]
+glow_light = 28
+reason = "b40/c40 blinking door status lights (second set): x28 casts a visible glow on the nearby frame"
+
+["vehicles/pelican/shaders/lights"]
+glow_light = 72
+emission_scale = 1.4
+reason = "Pelican troop-bay interior lamps and exterior nav light strips (schi additive): boosted so hovering Pelicans emit visible warm/cyan nav and bay glow"
+
+["vehicles/pelican/*thruster*"]
+glow_light = 75
+emission_scale = 1.8
+reason = "Pelican engine thruster glow shaders: visible warm-orange/cyan jet exhaust glow when hovering and flying"
+
+["vehicles/pelican/*exhaust*"]
+glow_light = 75
+emission_scale = 1.8
+reason = "Pelican engine exhaust shaders: visible jet thruster glow when hovering and flying"
+
+["vehicles/pelican/*jet*"]
+glow_light = 75
+emission_scale = 1.8
+reason = "Pelican jet engine plume shaders: visible thruster emission and dynamic light pool"
+
+["vehicles/pelican/*engine*"]
+glow_light = 75
+emission_scale = 1.6
+reason = "Pelican engine nacelle glow shaders: visible thruster glow beneath hovering Pelicans"
+
+["cinematics/effects/teleportation/*"]
+glow_light = 96
+emission_scale = 2.2
+reason = "c40/c20 intro cinematic orange teleporter ring shaders: strong warm-orange glowing energy ring"
+
+["cinematics/*teleport*"]
+glow_light = 96
+emission_scale = 2.2
+reason = "cinematic teleporter ring shaders (c40 intro Control Room arrival): strong warm-orange glow_light"
+
+["levels/c40/*teleport*"]
+glow_light = 96
+emission_scale = 2.2
+reason = "c40 Two Betrayals teleporter ring shaders: strong warm-orange glow_light"
+
+["effects/*teleport*"]
+glow_light = 75
+emission_scale = 1.8
+reason = "shared teleporter effect ring shaders: warm luminous energy glow"
 
 # ---------- Reflections (lane H): surfaces whose reflection is the real material's
 # (reflectance: F0, the share reflected head-on, Schlick's Fresnel toward 1 at grazing angles; the reflection is then
@@ -735,7 +877,7 @@ reason = "the Covenant ship's narrow trim strips (a50, d20): as the wide ones"
 
 ["levels/b30/shaders/metal plate floor"]
 roughness = 0.15
-reflectance = 0.55
+reflectance = 0.50
 reason = "the Forerunner polished floor plates (b30, a30, b40, c10, c20): glossy metal that mirrors the halls"
 
 ["levels/c20/shaders/metal flat generic-copper"]
@@ -754,31 +896,647 @@ reflectance = 0.5
 reason = "c20's Library generator panels: polished copper-toned metal, a sheen"
 
 ["levels/b30/shaders/metal flat generic"]
-roughness = 0.22
-reflectance = 0.5
-reason = "the Forerunner flat metal walls and floors (b30, a30, b40, c10): polished metal"
+roughness = 0.25
+reflectance = 0.34
+reason = "the Forerunner flat metal walls and floors (b30, a30, b40, c10): brushed/polished metal"
 
 ["levels/b30/shaders/metal panels generic"]
-roughness = 0.25
-reflectance = 0.45
-reason = "the Forerunner wall panels (b30, c20): polished metal, a sheen"
+roughness = 0.28
+reflectance = 0.30
+reason = "the Forerunner wall panels (b30, c20): satin/brushed metal, a sheen"
 
 ["levels/b30/shaders/metal panels generator"]
-roughness = 0.25
-reflectance = 0.45
-reason = "the Forerunner generator panels (b30, b40, c10): polished metal, a sheen"
+roughness = 0.28
+reflectance = 0.30
+reason = "the Forerunner generator panels (b30, b40, c10): satin/brushed metal, a sheen"
 
 ["levels/b30/shaders/metal strips wide"]
-roughness = 0.22
-reflectance = 0.45
-reason = "the Forerunner trim strips (b30, a30, b40, c10, c20): polished metal bands"
+roughness = 0.24
+reflectance = 0.32
+reason = "the Forerunner trim strips (b30, a30, b40, c10, c20): brushed metal bands"
 
 ["levels/b30/shaders/metal strips wide a"]
-roughness = 0.22
-reflectance = 0.45
+roughness = 0.24
+reflectance = 0.32
 reason = "the Forerunner trim strips (second set): as metal strips wide"
 
 ["levels/b30/shaders/metal strips narrow"]
+roughness = 0.24
+reflectance = 0.28
+reason = "the Forerunner narrow trim strips: as metal strips wide"
+
+# ---------- Model relief mapping (host-fed POM + Sobel normals + cavity AO +
+# rubber/metal dual roughness in lt/material_draw.frag's MODEL path; zero cost
+# on all other models).
+
+["vehicles/warthog/shaders/warthog tires"]
+parallax = 0.0
+relief_bump = 0.55
+relief_ao = 0.35
+rubber_metal = true
+reason = "Warthog wheels (real 3D displaced tread/rim geometry + rubber/metal dual roughness): flat POM disabled so it does not double-shift over 3D wheel geometry while keeping Sobel relief, cavity AO and matte-rubber vs satin-metal rim roughness split"
+
+["vehicles/scorpion/shaders/scorpion treads"]
+parallax = 0.016
+relief_bump = 1.0
+relief_ao = 0.65
+reason = "Scorpion tank treads: POM track-link depth, Sobel relief normals and cavity AO on the tread bands"
+
+["vehicles/scorpion/shaders/treads"]
+parallax = 0.016
+relief_bump = 1.0
+relief_ao = 0.65
+reason = "Scorpion tank treads (alternate tag path): POM track-link depth, Sobel relief normals and cavity AO on the tread bands"
+
+# -- UNSC vehicles (hull plating, grilles, turrets, troop-bay decks)
+
+["vehicles/warthog/shaders/warthog hull"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Warthog armored hull, radiator grille, fenders and chassis panels: subtle POM and Sobel relief brings out panel seams, rivets and vents"
+
+["vehicles/warthog/shaders/warthog chain gun"]
+parallax = 0.010
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "Warthog LAAG chain-gun turret housing, gun shield and mount: subtle relief accentuates cooling slots, bolts and machined edges"
+
+["vehicles/scorpion/shaders/hull_non_reflective"]
+parallax = 0.012
+relief_bump = 0.95
+relief_ao = 0.52
+reason = "Scorpion tank armored hull and turret plating: tactile plate seams, bolted hatches, engine louvers and vision-block frames"
+
+["vehicles/scorpion/shaders/hull_darkened"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Scorpion tank darkened inner hull, tread shrouds and cupola recesses: subtle relief on recessed armor panels and grates"
+
+["vehicles/pelican/shaders/hull"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "Pelican exterior armored fuselage, wing nacelles and vents: crisp panel seams, rivets and intake depth"
+
+["vehicles/pelican/shaders/pelican_bay"]
+glow_light = 48
+parallax = 0.012
+relief_bump = 0.95
+relief_ao = 0.52
+reason = "Pelican troop-bay interior bulkheads and overhead ceiling light strips: x48 lets the bay ceiling lights richly illuminate the troop bay on a50, with relief depth on flat ribbed walls and bolts"
+
+["vehicles/pelican/shaders/bay_floor"]
+parallax = 0.014
+relief_bump = 1.0
+relief_ao = 0.55
+reason = "Pelican troop-bay diamond-plate steel deck: POM and Sobel relief adds tactile boilerplate tread depth to the flat cargo floor"
+
+["vehicles/pelican/shaders/cockpit"]
+parallax = 0.009
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Pelican cockpit instrument console and interior paneling: subtle relief depth on switches and trim bezels"
+
+["vehicles/lifepod/shaders/lifepod_hull"]
+parallax = 0.012
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "UNSC Bumblebee escape-pod exterior hull: brings out heat-shield seams, panel bolts and hatch framing on low-poly pod surfaces"
+
+["vehicles/lifepod/shaders/interior_metal"]
+parallax = 0.010
+relief_bump = 0.88
+relief_ao = 0.48
+reason = "UNSC escape-pod interior metal bulkheads and ribs: subtle surface relief on cabin plating"
+
+["vehicles/lifepod/shaders/interior_seats"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "UNSC escape-pod harness seats: subtle relief on seat ribs and restraint hardware"
+
+# -- Covenant vehicles (Ghost, Banshee, Wraith, Spirit Dropship, Shade Turret)
+
+["vehicles/ghost/shaders/ghost hull metal"]
+parallax = 0.009
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Ghost armored alloy hull panels: subtle panel-seam relief on smooth Covenant fuselage geometry"
+
+["vehicles/ghost/shaders/ghost hull diffuse shine"]
+parallax = 0.009
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Ghost secondary hull cowling and trim: subtle panel-seam relief matching ghost hull metal"
+
+["vehicles/ghost/shaders/damaged ghost hull metal"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Battle-damaged Ghost hull metal: subtle scorch and seam relief"
+
+["vehicles/banshee/shaders/banshee"]
+parallax = 0.009
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Banshee armored fuselage and wing panels: subtle panel-seam relief without wobbling curved silhouettes"
+
+["vehicles/banshee/shaders/banshee_burned"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Scorched Banshee wreckage hull: subtle panel and damage relief"
+
+["vehicles/wraith/shaders/wraith shiny"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Wraith main armored hull and plasma-mortar housing: subtle panel-seam relief across large flat armor plates"
+
+["vehicles/wraith/shaders/wraith diffuse"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Wraith trim plates and intake housings: subtle relief matching wraith shiny"
+
+["vehicles/wraith/shaders/wraith_burned"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Damaged Wraith armored hull: subtle scorch and plate-seam relief"
+
+["vehicles/wraith/shaders/wraith_destroyed"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Destroyed Wraith hull wreckage: subtle plate-seam relief"
+
+["vehicles/c_dropship/shaders/c_dropship"]
+parallax = 0.011
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Covenant Spirit dropship primary armored hull: subtle panel-seam and rib relief across broad fuselage flats"
+
+["vehicles/c_dropship/shaders/c_dropship_fresnel"]
+parallax = 0.011
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Covenant Spirit dropship secondary hull panels: subtle panel-seam relief matching c_dropship"
+
+["vehicles/c gun turret/shaders/gun turret base"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Covenant Shade turret armored tripod base: subtle panel-seam relief"
+
+["vehicles/c gun turret/shaders/gun turret weapon"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Covenant Shade turret weapon carriage and housing: subtle panel-seam relief"
+
+# -- Scenery, props, Covenant crates/generators/uplinks & UNSC supply packs
+
+["scenery/c_storage/shaders/c_storage"]
+parallax = 0.012
+relief_bump = 0.92
+relief_ao = 0.50
+reason = "Covenant storage crates and supply canisters: POM and Sobel relief turns flat 2001 crate boxes into ribbed, latched containers"
+
+["scenery/c_field_generator/shaders/generator shell"]
+parallax = 0.012
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "Covenant deployable shield/field generator armored casing: crisp housing ribs and recessed panel seams"
+
+["scenery/c_field_generator/shaders/generator engine"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Covenant field generator emitter core housing: subtle machined vent and seam relief"
+
+["scenery/c_uplink/shaders/c_uplink"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "Covenant field uplink emitter pod: subtle panel-seam and bezel relief"
+
+["scenery/c_metalwide/shaders/c_metal"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "Covenant metallic hull debris and barricade panels: subtle plate-seam relief"
+
+["levels/b40/scenery/b40_metal_wide/shaders/b40_metaldamaged"]
+parallax = 0.012
+relief_bump = 0.92
+relief_ao = 0.50
+reason = "Damaged structural metal barricade panels: tactile plate seams and torn-metal relief"
+
+["scenery/debris/banshee_crashed/shaders/banshee_crashed"]
+parallax = 0.010
+relief_bump = 0.85
+relief_ao = 0.45
+reason = "Crashed Banshee scenery hull: subtle panel-seam relief matching live Banshee"
+
+["effects/debris objects/forerunner dark structure/shaders/forerunner dark structure"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "Forerunner structural debris panels: subtle engraved panel-line relief"
+
+["powerups/healthpack/shaders/healthpack"]
+parallax = 0.010
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "UNSC health pack case: brings out recessed clasp, handle molding and lid seam on close-up pickups"
+
+["powerups/assault rifle ammo/shaders/ar ammo bag"]
+parallax = 0.010
+relief_bump = 0.88
+relief_ao = 0.46
+reason = "UNSC Assault Rifle ammo crate/pouch: subtle strap, latch and panel relief"
+
+["powerups/pistol ammo/shaders/p ammo bag"]
+parallax = 0.010
+relief_bump = 0.88
+relief_ao = 0.46
+reason = "UNSC Pistol ammo case/pouch: subtle strap, latch and panel relief"
+
+["powerups/shotgun ammo/shaders/sg ammo metal"]
+parallax = 0.010
+relief_bump = 0.88
+relief_ao = 0.46
+reason = "UNSC Shotgun shell crate: crisp stamped metal ribs and latch relief"
+
+["powerups/sniper rifle ammo/shaders/sr ammo metal"]
+parallax = 0.010
+relief_bump = 0.88
+relief_ao = 0.46
+reason = "UNSC Sniper Rifle ammo case: crisp stamped metal ribs and latch relief"
+
+["powerups/rocket launcher ammo/shaders/rl ammo body"]
+parallax = 0.010
+relief_bump = 0.88
+relief_ao = 0.46
+reason = "UNSC Rocket Launcher ammo carrier body: subtle metal casing and clasp relief"
+
+["powerups/rocket launcher ammo/shaders/rl ammo tubes"]
+parallax = 0.010
+relief_bump = 0.88
+relief_ao = 0.46
+reason = "UNSC Rocket Launcher ammo canister tubes: subtle rib and band relief"
+
+["powerups/flamethrower ammo/shaders/ft ammo metal"]
+parallax = 0.010
+relief_bump = 0.88
+relief_ao = 0.46
+reason = "UNSC Flamethrower fuel canister: subtle valve and metal-band relief"
+
+# -- Devices (Forerunner & Covenant doors, platforms, light fixture bezels)
+
+["levels/b30/devices/light fixtures/shaders/light frame"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Forerunner wall, floor and ceiling light fixture metallic housings: crisp beveled frame and grill relief"
+
+["levels/a50/devices/small door/shaders/covenant small door"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Covenant ship armored interior doors (a50, d20): subtle recessed panel and lock-bezel relief"
+
+["levels/a50/devices/mustering_door/shaders/mustering door"]
+parallax = 0.012
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Covenant ship heavy mustering/bay doors (a50, d20): tactile panel-seam and rib relief across broad door faces"
+
+["levels/a50/devices/light_ceiling/shaders/light fixture metal"]
+parallax = 0.010
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "Covenant ceiling light fixture metal housing (a50, d20): crisp bezel and seam relief"
+
+["levels/a50/devices/light_ground/shaders/light fixture ground"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Covenant ground floodlight housing (a50, c10): crisp metallic frame and vent relief"
+
+["levels/c20/devices/door_mainshaft/shaders/door_mainshaft"]
+parallax = 0.012
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library main-shaft blast doors (c20): engraved Forerunner panel seams and recessed frame relief"
+
+["levels/c20/devices/door_large/shaders/metal flat generic-copper door"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library large blast door copper plating (c20): subtle engraved seam relief"
+
+["levels/c20/devices/door_large/shaders/metal flat gen-copper a door"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library large blast door copper plating variant (c20): subtle engraved seam relief"
+
+["levels/c20/devices/door_large/shaders/metal panels generic door"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library large blast door Forerunner wall panels (c20): subtle recessed panel relief"
+
+["levels/c20/devices/door_large/shaders/metal panels gen-copper door"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library large blast door copper generator panels (c20): subtle recessed panel relief"
+
+["levels/c20/devices/door_large/shaders/metal strips wide b door"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library large blast door wide trim strips (c20): subtle engraved trim relief"
+
+["levels/c20/devices/door_large/shaders/metal strips narrow door"]
+parallax = 0.010
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "Library large blast door narrow trim strips (c20): subtle engraved trim relief"
+
+["levels/c20/devices/platform/shaders/c20 platform"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library elevator platform main deck (c20): engraved Forerunner floor-plate relief"
+
+["levels/c20/devices/platform/shaders/platform generator-copper"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library elevator platform copper generator trim (c20): subtle panel relief"
+
+["levels/c20/devices/platform/shaders/platform generic-x"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library elevator platform metal plating (c20): subtle panel relief"
+
+["levels/c20/devices/platform/shaders/platform strips wide"]
+parallax = 0.011
+relief_bump = 0.90
+relief_ao = 0.50
+reason = "Library elevator platform wide trim bands (c20): subtle trim relief"
+
+["levels/c20/devices/platform/shaders/platform strips narrow"]
+parallax = 0.010
+relief_bump = 0.90
+relief_ao = 0.48
+reason = "Library elevator platform narrow trim bands (c20): subtle trim relief"
+
+# -- Weapons (FP & 3P receiver, grip, tube & shroud relief + curated PBR contrast)
+
+["weapons/assault rifle/fp/shaders/gun"]
+roughness = 0.28
+reflectance = 0.36
+body = 1
+parallax = 0.006
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "MA5B Assault Rifle brushed gunmetal steel receiver and barrel shroud: crisp brushed tactical alloy without clay flatness or mirror-chrome sparkle"
+
+["weapons/assault rifle/fp/shaders/grip"]
+roughness = 0.78
+parallax = 0.006
+relief_bump = 0.68
+relief_ao = 0.38
+reason = "MA5B Assault Rifle matte polymer foregrip and stock: dielectric grip contrast with tactile relief"
+
+["weapons/assault rifle/shaders/ar lod"]
+roughness = 0.44
+reflectance = 0.36
+body = 1
+parallax = 0.006
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "MA5B Assault Rifle 3P model: matches FP brushed tactical gunmetal PBR and receiver relief on carried and dropped rifles"
+
+["weapons/pistol/fp/shaders/silver"]
+roughness = 0.36
+reflectance = 0.48
+body = 1
+parallax = 0.005
+relief_bump = 0.30
+relief_ao = 0.35
+reason = "M6D Pistol brushed alloy slide and upper receiver: crisp brushed gunmetal without noisy mirror-chrome sparkle or exaggerated bump noise"
+
+["weapons/pistol/fp/shaders/black"]
+roughness = 0.78
+parallax = 0.005
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "M6D Pistol matte polymer frame and grip: dielectric contrast against the brushed alloy slide with subtle grip stippling"
+
+["weapons/pistol/shaders/p lod"]
+roughness = 0.36
+reflectance = 0.48
+body = 1
+parallax = 0.005
+relief_bump = 0.30
+relief_ao = 0.35
+reason = "M6D Pistol 3P model: matches FP brushed alloy slide PBR and relief on carried and dropped pistols"
+
+["weapons/shotgun/shaders/shotgun gun"]
+roughness = 0.32
+reflectance = 0.48
+body = 1
+parallax = 0.006
+relief_bump = 0.68
+relief_ao = 0.38
+reason = "M90 Shotgun brushed UNSC receiver, ribbed pump forend and heatshield vents: machined metallic sheen with ribbed relief"
+
+["weapons/sniper rifle/shaders/sniper rifle metal"]
+roughness = 0.28
+reflectance = 0.36
+body = 1
+parallax = 0.006
+relief_bump = 0.62
+relief_ao = 0.35
+reason = "S2 AM Sniper Rifle brushed gunmetal steel receiver, fluted barrel and scope mount: crisp machined metal and relief matching Shotgun"
+
+["weapons/sniper rifle/shaders/sniper rifle grip"]
+roughness = 0.76
+parallax = 0.005
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "S2 AM Sniper Rifle matte polymer stock, cheek rest and grip: dielectric grip contrast with subtle surface relief"
+
+["weapons/rocket launcher/shaders/rocket launcher body"]
+roughness = 0.34
+reflectance = 0.45
+body = 1
+parallax = 0.007
+relief_bump = 0.68
+relief_ao = 0.38
+reason = "M19 SSM Rocket Launcher brushed UNSC receiver chassis and carry handle: satin military metal with bolt and seam relief"
+
+["weapons/rocket launcher/shaders/rocket launcher tubes"]
+roughness = 0.32
+reflectance = 0.48
+body = 1
+parallax = 0.007
+relief_bump = 0.68
+relief_ao = 0.38
+reason = "M19 SSM Rocket Launcher twin launch tubes: brushed UNSC metal with clamp, rib and weld-seam relief"
+
+["weapons/rocket launcher/shaders/rocket launcher grip"]
+roughness = 0.80
+parallax = 0.006
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "M19 SSM Rocket Launcher matte rubberized grips and shoulder pad: dielectric rubber contrast with textured grip relief"
+
+["weapons/rocket launcher/shaders/rocket launcher ends"]
+roughness = 0.30
+reflectance = 0.52
+body = 1
+parallax = 0.006
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "M19 SSM Rocket Launcher machined muzzle rings and tube endcaps: brushed UNSC metal with rim relief"
+
+["weapons/plasma rifle/fp/shaders/gun"]
+roughness = 0.20
+reflectance = 0.50
+body = 1
+parallax = 0.005
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "Plasma Rifle glossy Covenant carapace cowling: high-gloss metallic alloy with subtle panel-seam relief on FP/3P shells"
+
+["weapons/plasma rifle/fp/shaders/dull"]
+roughness = 0.74
+parallax = 0.005
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "Plasma Rifle matte inner chassis and cooling vents: dielectric dark-grip contrast with vent relief"
+
+["weapons/plasma pistol/shaders/pp shiney"]
+roughness = 0.18
+reflectance = 0.52
+body = 1
+parallax = 0.005
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "Plasma Pistol glossy Covenant carapace cowling: glossy alloy sheen with subtle panel-seam relief"
+
+["weapons/plasma pistol/shaders/pp dull"]
+roughness = 0.76
+parallax = 0.005
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "Plasma Pistol matte inner grip and housing: dielectric grip contrast with vent relief"
+
+["weapons/needler/shaders/needler gun"]
+roughness = 0.34
+reflectance = 0.40
+body = 1
+parallax = 0.005
+relief_bump = 0.40
+relief_ao = 0.35
+reason = "Needler satin iridescent Covenant carapace and needle-bay vents: lustrous metallic shell without noisy 1-spp sparkle"
+
+["weapons/needler/shaders/needler dull"]
+roughness = 0.74
+parallax = 0.005
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "Needler matte grip and lower receiver: dielectric contrast against the glossy carapace with subtle surface relief"
+
+["weapons/flamethrower/shaders/ft gun"]
+roughness = 0.32
+reflectance = 0.48
+body = 1
+parallax = 0.006
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "Flamethrower brushed UNSC chassis and perforated barrel shroud: machined metallic sheen with vent and panel relief"
+
+["weapons/flamethrower/shaders/ft ammo"]
+roughness = 0.30
+reflectance = 0.50
+body = 1
+parallax = 0.006
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "Flamethrower metal fuel canister: brushed UNSC alloy with band and fitting relief"
+
+["weapons/fuel rod gun/shaders/fuel rod metal"]
 roughness = 0.22
 reflectance = 0.45
-reason = "the Forerunner narrow trim strips: as metal strips wide"
+body = 1
+parallax = 0.006
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "Fuel Rod Gun glossy Covenant metallic barrel housing: specular carapace sheen with subtle vent and seam relief"
+
+["weapons/fuel rod gun/shaders/fuel rod case"]
+roughness = 0.24
+reflectance = 0.42
+body = 1
+parallax = 0.006
+relief_bump = 0.65
+relief_ao = 0.35
+reason = "Fuel Rod Gun outer Covenant alloy casing: glossy carapace sheen with subtle panel-seam relief"
+
+# -- Cyborg FP hands/armor & Grenades (curated PBR + relief)
+
+["characters/cyborg/fp/shaders/cyborg hands"]
+roughness = 0.34
+reflectance = 0.45
+body = 1
+parallax = 0.005
+relief_bump = 0.72
+relief_ao = 0.42
+reason = "MJOLNIR Mark V first-person armored gauntlets and forearms: satin brushed combat armor plating with crisp plate-seam relief"
+
+["characters/cyborg/shaders/cyborg armor"]
+roughness = 0.34
+reflectance = 0.45
+body = 1
+parallax = 0.005
+relief_bump = 0.72
+relief_ao = 0.42
+reason = "MJOLNIR Mark V Spartan armor plating: satin metallic armor sheen with tactile panel relief"
+
+["characters/cyborg/shaders/cyborg metal"]
+roughness = 0.34
+reflectance = 0.45
+body = 1
+parallax = 0.005
+relief_bump = 0.72
+relief_ao = 0.42
+reason = "MJOLNIR Mark V metallic undersuit fittings and armor hardware: satin brushed metal with subtle relief"
+
+["weapons/frag grenade/shaders/frag grenade"]
+roughness = 0.35
+reflectance = 0.45
+body = 1
+parallax = 0.005
+relief_bump = 0.75
+relief_ao = 0.45
+reason = "M9 HE-DP fragmentation grenade cast-metal casing: satin military metal with crisp body-groove relief"
+
+["weapons/plasma grenade/shaders/plasma grenade"]
+roughness = 0.20
+reflectance = 0.50
+body = 1
+parallax = 0.005
+relief_bump = 0.70
+relief_ao = 0.40
+reason = "Type-1 Covenant plasma grenade glossy alloy shell: lustrous Covenant metal with engraved seam relief"

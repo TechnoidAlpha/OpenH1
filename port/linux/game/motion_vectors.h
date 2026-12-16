@@ -113,6 +113,9 @@ ray-traced lighting on (display.ray_traced_lighting) where the backend has
 it (xgpu_backend_capabilities' ray_reconstruction); the view then jittered
 and its objects' motion drawn, with or without display.temporal_aa */
 int halo_motion_ray_reconstructed(void);
+/* whether the temporal upscale splits at motion_vectors_opaque so forward
+transparents draw at native display resolution after DLSS Ray Reconstruction */
+int halo_motion_post_opaque_upscale(void);
 void halo_motion_previous_constants(int reg, float const (*values)[4], unsigned long count);
 /* the window's objects' span begun or ended, whatever the setting (the
 draws' input, journaled); their motion drawn while the window's is */

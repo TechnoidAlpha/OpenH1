@@ -57,6 +57,8 @@ play, as before).
 #include "scenario/scenario.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* the platform layer's (port/linux/src/sdl_platform.c, xgpu_backend.h,
 port_config.h) */
@@ -122,6 +124,27 @@ int lt2_bake_hold_deferring(
 	return lt2_bake_hold.held || !lt2_bake_hold.decided;
 }
 
+/* whether the renderer runs source-lit path tracing alone (xgpu_vulkan_lt2.c's
+xgpu_vulkan_pt_sources_only, xgpu_vulkan_lt2_bake.c's bake.sources_only): no
+static radiosity bake is needed on a mid-level BSP switch */
+static boolean lt2_bake_hold_sources_only(
+	void)
+{
+	static int cached = -1;
+
+	if (cached < 0)
+	{
+		char const *pt = getenv("HALO_PT");
+		char const *views = getenv("HALO_LT2_VIEWS");
+		char const *audit = getenv("HALO_LT2_AUDIT");
+
+		cached = (!pt || strcmp(pt, "0") != 0) &&
+			!(views && !strcmp(views, "1")) &&
+			!(audit && *audit);
+	}
+	return cached != 0;
+}
+
 /* whether a BSP switched to mid-level may wait for its bake */
 static boolean lt2_bake_hold_switch_possible(
 	void)
@@ -131,7 +154,7 @@ static boolean lt2_bake_hold_switch_possible(
 	if (fixed < 0)
 		fixed = config_real("debug.frame_time") > 0.0 || halo_fixed_step();
 	return !fixed && !halo_server_mode() && !halo_loading_map_shown() && lt_lights_pass_on() &&
-		!main_menu_is_loaded() && game_in_progress();
+		!lt2_bake_hold_sources_only() && !main_menu_is_loaded() && game_in_progress();
 }
 
 void lt2_bake_hold_bsp_switched(
@@ -198,9 +221,11 @@ static void lt2_bake_hold_switch_frame(
 
 		percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 		if (seconds_left > 0)
-			snprintf(caption, sizeof(caption), "BAKING LIGHT %d%%, ABOUT %lu SECONDS LEFT", percent, seconds_left);
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME), ABOUT %lu SECONDS LEFT", percent, seconds_left);
+		else if (percent > 0)
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME)", percent);
 		else
-			snprintf(caption, sizeof(caption), "BAKING LIGHT %d%%", percent);
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING");
 		halo_loading_screen_progress(progress < 0.99f ? progress : 0.99f, caption);
 	}
 }
@@ -236,7 +261,15 @@ int lt2_bake_hold_frame(
 				lt2_bake_hold.connection == _game_connection_film_playback ?
 				"the game's clock stopped meanwhile" : "a network game: its clock runs on");
 		}
-		halo_loading_bake(progress, seconds_left);
+		if (lt2_bake_hold_sources_only())
+		{
+			if (SDL_GetTicksNS() - lt2_bake_hold.began >= 500000000ULL)
+				halo_loading_bake(-1.0f, 0);
+		}
+		else
+		{
+			halo_loading_bake(progress, seconds_left);
+		}
 		return TRUE;
 	}
 	if (lt2_bake_hold.held)

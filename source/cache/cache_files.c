@@ -617,6 +617,14 @@ void scenario_tags_unload(
 	}
 	sound_cache_close();
 	texture_cache_close();
+	/* port: sky planets & 3D warthog tires unload before mods */
+	{
+		extern void sky_planets_tags_unloaded(void);
+		extern void warthog_tires_3d_tags_unloaded(void);
+
+		sky_planets_tags_unloaded();
+		warthog_tires_3d_tags_unloaded();
+	}
 	/* port: the mods' tags go, after the sound and texture caches that held
 	their sounds and bitmaps (port/linux/game/mods.c) */
 	{
@@ -1341,6 +1349,13 @@ long scenario_tags_load(
 			}
 			/* port: clear prior mods; MCC resources remain authored. */
 			mods_tags_loaded(scenario_name);
+			{
+				extern void warthog_tires_3d_tags_loaded(void);
+				extern void sky_planets_tags_loaded(void);
+
+				warthog_tires_3d_tags_loaded();
+				sky_planets_tags_loaded();
+			}
 			result = cache_file_globals.tag_header->scenario_tag_index;
 		}
 		else
@@ -1392,6 +1407,14 @@ long scenario_tags_load(
 				extern void mods_tags_loaded(char const *map_name);
 
 				mods_tags_loaded(stripped_scenario_name);
+			}
+			/* port: 3D displaced warthog tires & 4K procedural sky planets */
+			{
+				extern void warthog_tires_3d_tags_loaded(void);
+				extern void sky_planets_tags_loaded(void);
+
+				warthog_tires_3d_tags_loaded();
+				sky_planets_tags_loaded();
 			}
 			/* port: the stock weapons the headshot indicator is drawn for, the
 			map's tags as they are played (port/linux/game/headshot_indicator.c) */
@@ -1527,6 +1550,14 @@ long scenario_tags_load(
 				extern void mods_tags_loaded(char const *map_name);
 
 				mods_tags_loaded(stripped_scenario_name);
+			}
+			/* port: 3D displaced warthog tires & 4K procedural sky planets */
+			{
+				extern void warthog_tires_3d_tags_loaded(void);
+				extern void sky_planets_tags_loaded(void);
+
+				warthog_tires_3d_tags_loaded();
+				sky_planets_tags_loaded();
 			}
 			/* port: the stock weapons the headshot indicator is drawn for, the
 			map's tags as they are played, the mods' too

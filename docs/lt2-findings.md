@@ -1307,3 +1307,993 @@ Raw light at exposure 1 against classic, stops; before, then after:
 
 In the open, the old level-plane measure also left the Pelicans at 0.8 of their points' light (their pixels under
 the sunlit sand's bounce, which a level plane does not see); from every side it is about 1.
+
+## Source-lit PT on the Silent Cartographer
+
+The south gate gives two separate checks on a relight. Its door needs the level's placed lamp power. Its floor
+needs to reflect thin cyan strips while the camera moves. A high-sample image can distinguish an input error
+from a one-sample reconstruction error at the same camera pose.
+
+In the build-2565 recording the two gate lamps reached the renderer with identical white power of 0.03183 per
+channel and reach 7.98 world units. In a new recording from the corrected guest they also carry placement power
+of (0.12238, 0.12654, 0.07407) and reach 15.91. The PT renderer chooses the placement. These values come from
+the map and the existing radiosity conversion. The camera and the scene stayed fixed for each paired comparison.
+Both host revisions played the same new recording. Each reference used 64 plays at 16 paths per pixel, with the
+diffuse and specular means composed in scene-linear space.
+
+| Camera | Door diffuse luminance before | With placement | Change | Paired standard error of the difference |
+| --- | ---: | ---: | ---: | ---: |
+| Hall, frame 626 | 0.11571 | 0.12950 | +11.9% | 0.00112 |
+| Closer, frame 686 | 0.13350 | 0.14706 | +10.2% | 0.00125 |
+
+The region was the center door, from 47.4% to 52.7% across and 22% to 54% down the 960×540 frame. Its
+display-linear luminance rose from 0.03253 to 0.03598 in the hall. The left wall's diffuse change was
+−0.000077 with paired standard error 0.000072.
+
+At one sample per pixel, rough metal still breaks up during motion. In the earlier hall reference the outgoing
+specular luminance averaged 0.234 on the floor below a cyan strip and 0.0036 on the neighboring floor.
+Even at 768 paths per pixel the 90th percentile of relative specular sampling error across 32-pixel tiles was
+10.1%. Compare changes to emitter sampling and specular history against the raw lobe and the moving frames
+together. The high-sample reference shares the candidate's scene and material assumptions.
+
+The packaged Linux x86-64 preview from `63e1d22f2` ran on 5900x.fabric's RTX 4090 (NVIDIA 620.85.02).
+These are live whole-frame times from the beach firefight and south-gate hall, 240 frames per scene per run.
+The game used FSR from 1920×1080 to 3840×2160, one path per lighting pixel, one bounce and no frame generation.
+
+| Scene | First run p50 / p90 | Warm repeat p50 / p90 |
+| --- | ---: | ---: |
+| Beach firefight | 16.26 / 18.93 ms | 9.48 / 12.38 ms |
+| South-gate hall | 7.90 / 9.03 ms | 7.96 / 9.31 ms |
+
+Both warm captures fit the 16.67 ms budget used for that iteration. The first beach capture exceeded it.
+
+### The door against Classic
+
+The lightmap in the retail b30 cache contains a broad bright patch on the receiver. On the
+`metal strips decorative wide` panel at x=13.127, y=−22, its decoded luminance is 0.397 at
+z=10, 0.962 at z=11 and 0.638 at z=12. The two placed fixtures are only 0.135 world units in
+front of that plane. Their light hits it at a grazing angle. The level geometry blocks the
+narrow sun from the center of the panel. All 703 authored BSP emitter triangles reached the
+host. Three nearby material families can directly light the center, including
+`light bright overhead` and `light dim white`.
+
+A Classic raster run on the Adreno used the same retail cache, camera script and two screenshot
+times as the 4090 recording. The maximum correlation of scene edges was at zero pixel offset
+for both poses. Each held PT image here used 512 paths per pixel. Only the allowed number of
+bounces changed between PT runs. Values are mean display-linear luminance in the door region.
+
+| Camera | Classic | Shipping ray tracing | PT, one bounce | PT, four bounces |
+| --- | ---: | ---: | ---: | ---: |
+| Hall, 626 | 0.09548 | 0.07114 | 0.03499 | 0.05029 |
+| Closer, 686 | 0.10802 | 0.07569 | 0.03851 | 0.05431 |
+
+The longer paths recover 25% and 23% of the gap to Classic. Raw diffuse illumination on the door
+rises by 0.0634 and 0.0689, with paired standard errors of 0.0032 and 0.0014 across eight sample
+batches. A global fill would also brighten the adjacent wall, which at the first pose was
+already about five times as bright as Classic in the previous high-sample run. Source inventory,
+indirect transport and receiver shading remain separate tests for the rest of the baked patch.
+
+### Rough reflections during play
+
+The previous preview selected one of eight candidate static light samples by its diffuse irradiance alone.
+A small cyan emitter can be a poor diffuse sample and still dominate a strip's reflection toward the camera.
+The new reservoir evaluates each candidate against both the receiver's diffuse and GGX response, then divides
+by the selected target during reconstruction of the sample weight. Both lobes still share one shadow ray.
+The rifle required a material correction as well. Its shader looked up an artist-blurred cube at a mirror
+direction. Treating that as a perfectly smooth physical surface concentrated the sun into isolated pixels.
+PT measures the cube's angular correlation when it becomes resident and uses the resulting width for the GGX lobe.
+
+The comparisons below used the same recordings on both revisions. The roughness correction changes the
+rifle reference. Both playable builds were compared with that same corrected reference at each pose.
+Each row covers five consecutive 960×540 frames. The displayed-pixel error is mean absolute display-linear
+luminance error. The motion error uses the difference between adjacent frames after subtracting the change
+in the corresponding 512-path reference pair. Raw specular variance is the mean of the per-pixel variances
+over 32 plays with one path per lighting pixel, before filtering.
+
+| Region | Raw variance, before → after | Display error, before → after | Motion error, before → after |
+| --- | ---: | ---: | ---: |
+| Distant cyan reflection, around 626 | 0.910 → 0.364 | 0.05898 → 0.05471 | 0.06341 → 0.06081 |
+| Closer cyan reflection, around 686 | 0.289 → 0.169 | 0.02876 → 0.02523 | 0.02046 → 0.01762 |
+| Beach rifle, around 324 | 2760.84 → 0.261 | 0.03872 → 0.03361 | 0.04632 → 0.05122 |
+
+The rectangles in output pixel coordinates, with exclusive upper bounds, were (393,301)–(446,388),
+(268,410)–(349,496) and (575,351)–(674,518). The mean raw reflected luminances in the two floor crops
+were 0.1132 and 0.0768, against high-sample values of 0.1147 and 0.0778. At the distant crop the one-path
+display mean was still only 0.028 against 0.079 in the held references. Suppressing isolated samples
+removes some legitimate highlights. The rifle's maximum specular pixel in the held 512-path image
+fell from 534.4 to 0.876 after recovering the material width. This describes a changed highlight shape.
+
+Reprojecting a longer, unbounded glossy history onto the receiver left streaks during the approach.
+At frame 626 the floor near the strip reprojects about 2.5 pixels horizontally and −4.5 vertically
+between frames. A reflected emitter need not follow the same screen path. The selected build keeps
+the shorter, bounded history, filters current estimates over compatible surfaces and limits isolated
+peaks. Across frames 745–747 during the fast turn away from the door, whole-frame motion error fell
+from 0.07832 to 0.06812 against a 256-path reference.
+
+Allocating paths by primary material also addresses the moving rifle. The first automatic budget gave four paths
+to a reflective first-person surface, two to another reflective surface with perceptual roughness above zero
+and below 0.5, and one elsewhere. The allocation uses material inputs and is independent of the sampled light.
+
+| Region | 1/2/4 display error | 1/2/4 motion error | Motion error reduction from previous preview |
+| --- | ---: | ---: | ---: |
+| Distant cyan reflection | 0.04541 | 0.05609 | 11.5% |
+| Closer cyan reflection | 0.02175 | 0.01579 | 22.9% |
+| Beach rifle | 0.02332 | 0.03951 | 14.7% |
+
+The rifle's mean displayed luminance reached 0.0352 against the corrected reference's 0.0419. The distant
+strip reached 0.0416 against 0.0792 and remains visibly weak. The fast-turn whole-frame motion error reached
+0.06009, down 23% from the previous preview. The 463-frame film uses the same recorded camera, animation
+and effects on each side. The raw references and region errors were computed from lossless images.
+
+The 1/2/4 allocation missed that iteration's 16.67 ms p90 target on the beach in both warm runs. The selected build
+(`5c88be0d2`) uses three paths on reflective first-person surfaces. It spends the second world path only
+when view-dependent Fresnel reflectance reaches 0.2 in at least one channel on a non-mirror surface below
+0.5 roughness. Explicit numeric path counts and the held reference can still be fixed independently.
+
+Live whole-frame p90 in milliseconds on 5900x.fabric's RTX 4090, driver 620.85.02. Each cell gives the
+first pass followed by two warm runs. Each scene window contains 240 frames at 3840×2160 output, FSR from
+1920×1080, one bounce, with zero frames generated.
+
+| Path allocation | Beach, first / warm / warm | Hall, first / warm / warm |
+| --- | ---: | ---: |
+| One everywhere | 18.70 / 11.80 / 11.81 | 9.24 / 9.79 / 9.64 |
+| Two everywhere | 20.86 / 18.30 / 18.53 | 20.42 / 14.35 / 16.46 |
+| First automatic 1/2/4 | 20.60 / 16.72 / 17.28 | 19.24 / 14.16 / 14.04 |
+| Selected automatic 1/2/3 | 19.84 / 15.14 / 15.91 | 13.86 / 14.16 / 13.42 |
+
+On full replay with the packaged build's shader set, the selected budget gave the following results against
+the same 512-path poses. The first two regions retained their 1/2/4 motion scores. The rifle gave up some
+of the four-path improvement while beating the previous preview in both measures. During the three-frame
+fast turn, the selected whole-frame motion error was 0.06009.
+
+| Region | Selected display error | Selected motion error | Motion error reduction from previous preview |
+| --- | ---: | ---: | ---: |
+| Distant cyan reflection | 0.04541 | 0.05609 | 11.5% |
+| Closer cyan reflection | 0.02175 | 0.01579 | 22.9% |
+| Beach rifle | 0.02543 | 0.04241 | 8.4% |
+
+Selected-build mean raw specular luminance on the rifle was 0.06075 against 0.06048 in the reference.
+Its displayed mean was 0.0329 against 0.0419. The distant strip reached 0.0416 against 0.0792.
+The raw strip mean was 0.1140 against 0.1147; much of the displayed highlight is still lost between the one-frame estimates and the composed image.
+
+### RTX 4090 baseline for 120 Hz
+
+The same playable build (`5c88be0d2`) ran the b30 firefight and hall approach on the RTX 4090 with the Linux
+DLSS add-on. The NGX log confirmed Super Resolution from 1920×1080 to 3840×2160. The uncapped offscreen run
+advanced the game by 1/120 second per render, with one bounce, automatic 1/2/3 paths and zero generated frames.
+Each scene window covered 960 frames. The two runs shared a cache. The second was the warm measurement.
+
+| Scene | First whole-frame p90 | Warm whole-frame p90 | Warm whole-frame p99 | Warm GPU p90 | Warm frames within 8.33 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Beach firefight | 17.04 ms | 15.61 ms | 27.85 ms | 15.62 ms | 0 / 960 |
+| South-gate hall | 14.72 ms | 14.30 ms | 16.96 ms | 14.35 ms | 0 / 960 |
+
+Warm game-thread CPU p90 was 3.71 ms on the beach and 2.48 ms in the hall. The previous FSR run used a
+1/30-second motion step. Comparing the two tables also changes the sequence of poses and temporal histories.
+
+In a separate GPU profile, six kernel-timing summaries from inside each scene window covered 180 timed frames
+per scene. The path-tracing dispatch averaged 7.52 ms on the beach and 8.47 ms in the hall. DLSS averaged
+1.56 and 1.54 ms respectively, and the PT resolve averaged 0.33 and 0.59 ms.
+
+A separate 960×540 replay isolated noise at a fixed pose. The camera and draw commands stayed fixed, the
+renderer advanced its random seeds, and both sample budgets used the playable filter. After 32 held plays,
+16 consecutive frames gave these mean absolute changes in equivalent 8-bit gray levels.
+
+| Region | Automatic 1/2/3 paths | 16 paths |
+| --- | ---: | ---: |
+| Beach sand, frame 324 | 1.92 | 0.31 |
+| Rifle, frame 324 | 8.15 | 3.98 |
+| Distant cyan strip, frame 626 | 9.26 | 5.78 |
+| Beach sky, frame 324 | 0.00 | 0.00 |
+
+The sand's raw specular contribution was zero. Its raw diffuse standard deviation (root mean per-pixel
+variance) fell from 0.205 to 0.051. Both diffuse illumination and glossy reflections need reconstruction at
+the playable ray budget.
+
+### Full-density source-lit PT on the RTX 4090
+
+The Silent Cartographer firefight and south-gate camera route ran with NVIDIA Ray Reconstruction at
+3840×2160 output. Both the raster and PT lighting used the listed input size. This run used the 4090,
+NVIDIA driver 620.85.02, NGX runtime 310.9.16, automatic 1/2/3 camera paths and one continuation bounce.
+The benchmark advanced the game by 1/120 second per rendered frame with dynamic resolution, vsync and
+frame generation off. Each window covers 960 rendered frames in one offscreen run per input size.
+
+| Input | Scene | Frame p50 | Frame p90 | Frame p99 | GPU p90 | Frames within 8.33 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2560×1440 (Quality) | Beach | 22.04 ms | 26.59 ms | 30.44 ms | 26.54 ms | 0 / 960 |
+| 2560×1440 (Quality) | Hall | 22.73 ms | 25.75 ms | 34.22 ms | 25.80 ms | 0 / 960 |
+| 3840×2160 (native) | Beach | 43.23 ms | 53.33 ms | 65.36 ms | 53.32 ms | 0 / 960 |
+| 3840×2160 (native) | Hall | 48.70 ms | 51.47 ms | 54.20 ms | 51.45 ms | 0 / 960 |
+
+At 1440p input, game-thread CPU p90 was 4.25 ms on the beach and 2.53 ms in the hall. At native 4K,
+the corresponding GPU times were about twice those at 1440p. Both input resolutions exceeded the 120 Hz
+budget on this route.
+
+For image quality, two fresh recordings captured 196 frames of beach combat and hall motion at 30 Hz.
+Native and Quality started recording 69 frames apart. After alignment, tick, eye position, forward and up
+vectors and horizontal field of view matched in every frame. All three candidates produced 3840×2160 images.
+Each of the four test poses and its two adjacent frames had a separate native reference accumulated
+from 32 held plays at 16 paths per pixel per play.
+
+Mean absolute luma error was measured in the original 4K pixels on a 0–255 display-code scale.
+
+| Crop | 1440p + SR and PT filter | 1440p + RR | Native + RR |
+| --- | ---: | ---: | ---: |
+| Moving beach rifle | 10.96 | 3.58 | 3.22 |
+| Distant floor reflection | 17.59 | 11.68 | 9.80 |
+| Near floor reflection | 9.57 | 6.79 | 6.30 |
+
+Over nine frames with the camera at rest near the door, mean absolute change per frame was 1.01 levels
+with Quality SR, 0.26 with Quality RR and 0.30 with native RR. The finite 512-sample references also
+contain grain. At the more distant moving floor, the 99th percentile of positive luma error rose from
+49.96 with Quality SR to 66.98 with Quality RR, even as the mean error fell. Average brightness alone
+misses that behavior. Native RR retains finer sand texture and floor edges than Quality RR in the
+full-resolution crops.
+
+The preview at `31dfd00a2` skips the hybrid renderer's still-light, direction and anchor images during
+ordinary PT play. Their emitter preparation still runs. The replay requests the images when measuring
+the bake-coverage mask. Three RGBA16F images cover 199 MB at native 4K. Earlier GPU timestamp blocks
+put that pass at 1.13–1.99 ms at native and 0.52–0.83 ms at Quality. A fresh live run on the same route
+gave the following whole-frame results. Each scene again had 960 rendered frames, all above 8.33 ms.
+Differences between the two live runs also include run-to-run timing variation.
+The three 4K beach and gate pose readbacks and the requested mask were byte-identical before and
+after the pass was removed from play. A separate Keyes run verified full 3840×2160 PT and RR at
+the default lighting scale.
+
+| Input | Beach p50 / p90 / p99 | Hall p50 / p90 / p99 |
+| --- | ---: | ---: |
+| 2560×1440 (Quality) | 21.37 / 25.88 / 29.98 ms | 20.60 / 21.77 / 25.21 ms |
+| 3840×2160 (native) | 42.49 / 52.38 / 63.72 ms | 47.04 / 49.94 / 57.17 ms |
+
+Two shader experiments on the same recordings stayed out of the preview. Skipping a second traversal
+when the first encountered no attenuating transparent material produced identical raw diffuse, raw
+specular and displayed pixels in three b30 and three d20 poses. It saved about 0.4 ms in two timed
+intervals, but the late door turn took longer. Reusing the local emitter distribution more heavily
+at matte secondary hits lowered beach PT kernel time from 11.81 to 11.06 ms at Quality and 27.57 to
+25.64 ms at native. In the Quality hall it raised the kernel from 15.29 to 15.76 ms. Only 0.22–0.59%
+of static emitter queries there qualified. That makes finite-emitter sampling at primary and glossy
+surfaces a higher priority for this hall.
+
+A guide-only replay at Quality supplied the visible emitter's distance when no sampled primary
+glossy continuation had supplied one. Both raw radiance buffers were byte-identical in the three
+poses. The distant-strip crop already had glossy distances at 75.86% of pixels, and another 21.64%
+received the finite-emitter distance. The crop's mean absolute luma error moved from 11.457 to
+11.468 and its positive-error p99 from 60.68 to 61.12. Near-floor and rifle differences were also
+small. The preview keeps the original distance guide.
+
+A second Quality experiment shared candidate emitter IDs inside each 2×2 group of matching primary
+surfaces. Each receiver sampled its own point on the emitter and traced its own shadow. Over two
+opposite-order runs, the PT kernel rose from 15.29 to 21.05 ms in the hall and 11.82 to 16.26 ms
+on the beach. Mean reference error improved 0.73% on the distant strip, 1.53% on the near strip
+and 0.20% on the rifle. Selecting and scoring the neighboring candidates inside the tracing pass
+cost more than those small image gains. The experiment used only current-frame samples. The
+feedback-guided sampler in NVIDIA's RTXPT prepares its tile distributions before the main trace
+using previous-frame contributions, which remains a separate architectural test.
+
+### Previous-frame light selection in b30
+
+The optional sampler in `37ab9102d` mixes static emitter IDs learned from visible contributions in
+the previous frame with the existing power and triangle-local proposals. On the RTX 4090, with
+2560×1440 lighting and rasterization, 3840×2160 DLSS Ray Reconstruction output, auto 1/2/3 samples
+and one bounce, its tile prepass took 0.07 ms in the south gate. Counters in the trace measured the
+share of primary static-light proposals actually drawn from history. With four candidates on
+receivers with history, that share was 18.3% on the beach, 49.2% at the distant cyan strip, 47.9%
+at the near strip and 36.8% on the turn. Receivers without history and secondary hits kept eight candidates.
+
+| Variant | Beach PT plus tile pass, ms | Hall PT plus tile pass, ms | Distant strip mean absolute error | Distant strip temporal error | Distant strip positive-error p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original, eight candidates | 11.81 | 15.29 | 0.02660 | 0.04282 | 0.1942 |
+| Four with history, learned proposals | 11.93 | 14.09 | 0.02673 | 0.04297 | 0.2105 |
+| Four with history, original proposals | 11.90 | 14.04 | 0.02759 | 0.04388 | 0.2142 |
+| Eight with history, learned proposals | 12.51 | 15.85 | 0.02665 | 0.04306 | 0.2195 |
+
+The timing figures average two opposite-order clean replays. Each uses the same 515 consecutive
+recorded frames with the recorded picture readbacks removed. Timings are GPU milliseconds for the
+tracing and tile passes. Errors use display-linear luminance against three camera-matched native
+4K 512-spp poses per crop. Temporal error is the absolute difference between the change in consecutive
+output frames and the change in their references. The near-strip temporal error was 0.01558 on the
+original and 0.01557 with four guided candidates. The four-candidate control accounts for essentially
+all of the hall speedup. Learned proposals recover some image quality over the four-candidate control,
+but the distant positive outliers exceed the original. The default keeps the original sampler.
+
+### Assault rifle receiver in native 4K
+
+The Silent Cartographer's first-person assault rifle selects the same 1,964-triangle mesh at all
+five detail levels. A same-camera comparison found the silhouette and interpolated normals aligned
+with Classic. The original base texture and multipurpose texture are 512×512. The shell stores
+its worn-metal pattern in the multipurpose reflection mask. The tag has no normal or detail map.
+
+In the source-lit shader, every nonzero reflectance used to approach white at grazing angles.
+On this model the original normal and grazing endpoints both multiply the wear mask. Commit
+`5f406e227` carries both authored endpoints through camera and secondary shading, direct light
+selection and the Ray Reconstruction guide. On the same 4,500 painted pixels beside the ammunition
+counter, mean display-linear luminance was 0.01151 in Classic, 0.09372 in the old native RR path,
+and 0.01903 in the corrected native RR path. The corresponding 512-spp values changed from 0.09478
+to 0.01973. The video covers 202 consecutive 30 Hz frames at native 4K with frame generation off.
+
+Classic's silver bevel remains brighter in shade. Its artist-painted metal reflection cube and the
+PT analytic sky give that bevel different incident light. With four rounds left, the recording also
+contains an active first-person muzzle light and nearby warm particle-derived lights even though the
+flash sprite is no longer prominent. The authored firing effect spawns muzzle and ejection particles.
+The light list combines their power after losing the per-particle attachment marker. Selective removal
+of duplicated illumination would require tracking the originating shot and authored particle location
+through the aggregation. The 60-round pretrigger pose avoids these nearby lights.
+
+### Where the original draw path costs time
+
+Halo still submits structure, object and first-person draws through D3D8. The shim already discards
+the lightmap and reflection draws that ray-traced lighting replaces. The recorded prepass preserves
+the surfaces, alpha tests, depth and first-person stencil needed by subsequent draws. On the native
+4K beach capture the median frame replayed 328 draw records. The hall replayed nine. Before this
+iteration the live game thread's Quality p90 was 4.28 ms on the beach and 2.56 ms in the hall.
+The GPU p90 was 25.87 and 21.74 ms in those same windows.
+
+Across 41,044 vertex-state changes sampled from these captures, 99.8% bound a single stream.
+Commit `0d57ab005` limits updates to the streams actually bound or cleared, and reuses the Vulkan
+vertex attributes for a matching declaration and presence mask. A Ryzen CPU took 26.9–28.1 ns
+per recorded vertex-state change before and 7.7–7.8 ns after. The output state hashes matched in
+both orders, including after redefining a declaration. The change saves roughly 0.005–0.007 ms per
+recorded walk of these frames.
+
+In two 2560×1440-to-4K replays, scene acceleration structure updates, skinning, mesh builds and
+opacity micromap updates together took 0.385–0.388 ms on the beach and 0.303–0.305 ms in the hall.
+These times cover construction and refitting. Ray traversal and hit shading are charged to the
+tracing pass, which took 11.81 and 15.29 ms on those same views before the changes below.
+
+GPU timestamps also identify the cost of retaining the original geometry passes. In the integrated
+Quality replay the material raster pass took 0.663 ms on the beach and 0.377 ms in the hall.
+The additional primary-visibility query took 0.193 and 0.186 ms. The measured gaps between GPU
+submissions were 0.007 and 0.006 ms. Barriers within a submission are included in its GPU time.
+
+* **Irradiance at startup.** The old PT path scheduled 640 samples per texel over 2,097,123 texels
+  in b30. The GPU reported about two seconds for the cold solve. The main bake kernel used 1.98–2.06 ms
+  per timed beach frame while active. Replacing only that kernel with an empty dispatch preserved
+  raw diffuse, raw specular and displayed RGB at four poses. In `80e8e4f85` normal PT prepares the
+  emissive materials, fixture rows and per-triangle proposals independently. At the default b30
+  allocation size the two irradiance/scratch buffers and texel index list total 504 MiB. This
+  figure is calculated from buffer sizes. It excludes the lighting tables PT still uses.
+  With the production refactor, the GPU span in replay frames 211–327 went from 21.953 to
+  19.403 ms. The previous renderer spent 2.081 ms on the bake kernel there. In frames 570–686
+  the previous bake had finished and the span changed from 22.083 to 22.026 ms. Each interval
+  supplies 30 timestamped frames.
+* **NVIDIA reconstruction.** Splitting the GPU timestamp around NGX showed 3.84 ms inside NGX with
+  Quality input, and 7.55 ms with native 4K input. Commit `921e1e4a0` writes the encoded result
+  straight to compatible scene targets, eliminating a 63.3 MiB intermediate image at 4K. Paired
+  handoff timings were 4.081 to 4.018 ms at Quality and 7.900 to 7.837 ms at native. Ten moving
+  native beach and hall frames with matched history had identical RGB and half-float RGBA in
+  both directions of an A/B/B/A replay.
+* **Candidate evaluation.** The shader computed a candidate's selection probability by searching up
+  to 32 nearby light IDs even when its contribution was zero. In `dd9bb97b2` it performs that search
+  after rejecting a zero contribution. The native beach trace took 27.55 ms before and 24.99 ms
+  after in the paired replay. Three matched native poses had identical raw diffuse, raw specular
+  and displayed output.
+
+### Which light produced the floor outliers
+
+A diagnostic split the raw glossy value by light source and scattering lobe. It traced 128 paths
+per pixel with one bounce at the actual 2560×1440 lighting resolution. More than 96% of the mean
+glossy light in each of two south-gate floor crops came from direct light evaluated at the second
+surface hit. The distant strip's extreme samples were traced to static analytic fixtures. The CPU
+enumerated suns followed by fixtures, while the shader used a fixture-only array. With a sun
+present, static sampling could pick the wrong fixture's row and use the wrong probability for its power.
+
+Commit `7d43c2923` indexes the sampling table with the GPU fixture row. Repeating the diagnostic
+with identical seeds and shader binary, the distant crop's estimated single-path variance fell
+from 187.38 to 4.29 and its mean glossy value went from 0.1542 to 0.1473. The near crop's variance
+went from 0.222 to 0.184. These are two finite-sample measurements of a heavy-tailed estimator.
+After the fix, the secondary surface's area-light term accounted for 99.6% of the distant crop's
+measured variance and 85.5% of the near crop's. Reserving one of eight candidates for analytic
+fixtures at secondary object hits measured 4.30 and 0.184. That experiment stayed out of play.
+
+### Live 4K throughput with independent PT sources
+
+The packaged Linux x86-64 game at `b843dd53f` ran on the RTX 4090 with production source
+preparation, automatic 1/2/3 paths per lighting pixel, one bounce, DLSS Ray Reconstruction and
+frame generation off. The beach firefight and south-gate traverse each cover 960 consecutive
+frames with the simulation advancing by 1/120 second per frame. The original comparison is
+`31dfd00a2`, run with the same input sizes, script and reporting windows. These are offscreen
+whole-frame times. Each build supplied one live run per resolution.
+
+| Input → 4K output | Scene | Previous p90, ms | New p50, ms | New p90, ms | New p99, ms | New game-thread p90, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2560×1440 Quality | Beach | 25.88 | 20.12 | 25.01 | 36.19 | 4.10 |
+| 2560×1440 Quality | Hall | 21.77 | 21.38 | 22.87 | 25.63 | 2.48 |
+| 3840×2160 native | Beach | 52.38 | 40.52 | 50.69 | 61.13 | 3.88 |
+| 3840×2160 native | Hall | 49.94 | 45.62 | 48.34 | 50.65 | 3.00 |
+
+All 3,840 measured frames exceeded 8.33 ms. The Quality hall p90 and Quality beach p99 increased
+in this run. In a separate real-time cold start, the guest paused the local simulation
+while the renderer prepared sources. The loading screen released after 0.4 s at simulation tick 2,
+the game produced a 4K frame and the designated irradiance-cache directory contained zero files.
+This interval starts after map loading when the game first asks the renderer to hold the screen.
+
+Against the pre-split renderer with the corrected fixtures, three matched b30 PT poses had
+identical displayed RGB. The hybrid pose and explicit bake-coverage image also matched.
+On Keyes, two native 4K poses matched and frame 488 differed by a mean 0.537 on the 0–255
+RGB scale. Repeating the moving frame with matched history gave byte-identical output.
+Holding the pose for 32 further plays also gave identical output across the two builds.
+The original executable's own repeat differed by 0.280 in that held comparison. With RR off,
+the composed 128-spp held reference matched byte-for-byte. The moving 16-spp comparison had
+mean absolute error 0.0205/255 and p99 of 1/255.
+
+### Cost of lighting a reflected structure surface
+
+Two diagnostic shaders isolated static next-event sampling on a secondary BSP hit. Both used
+the production estimator at the first hit, and the same separately seeded stream for the sun,
+live lights and terminal sky at an eligible second hit. The control kept the eight static-light
+candidates and the selected light's visibility test. The other shader omitted that complete term.
+Each of the four pairs ran the same recorded beach and hall windows, with the ordering reversed
+between runs. Input was 2560×1440 for both rasterization and PT, with 3840×2160 RR output.
+
+| Scene | Control PT, ms | PT with term omitted, ms | Paired PT difference, ms | Whole GPU difference, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Beach | 11.307 | 9.727 | 1.581 (1.565–1.592) | 1.518 |
+| Hall | 14.946 | 9.454 | 5.492 (5.448–5.527) | 5.628 |
+
+Removing the term also removes its illumination. The measured difference bounds the opportunity
+for a replacement that still needs to produce that light, with possible changes in occupancy
+and traversal coherence. Separate untimed counters found 7.03 million eligible secondary hits
+from 7.24 million paths at the distant floor pose and 7.01 million from 7.18 million at the near
+pose. That is about 56 million static candidate draws at either pose. Counting at most the first
+eligible hit per pixel yielded about 3.66 million visits per pose to about 21,100 combinations
+of BSP triangle and outgoing direction, grouped into 64 direction bins. More than 99.9% of
+visits used a key observed in the preceding frame.
+
+This makes it possible to test a proposal shared by nearby reflected hits. Store the IDs of
+emitters that contributed light under that triangle and direction. A receiver can sample those
+IDs mixed with the existing distribution, sample a fresh position on the emitter and evaluate
+its own material, probability and current shadow. Camera moves and dynamic blockers still
+change the result. The recurrence count establishes opportunities for lookup. A moving-image
+comparison against the high-sample reference must establish whether the receivers agree on which
+emitters matter.
+
+### Sharing emitter proposals at a reflected structure hit
+
+Commits `4e249afe9` and `65599b674` implement the triangle/direction proposal described above.
+They preserve a full-support distribution and test visibility on every selected light. An analytic
+four-emitter check exercises the actual shader with repeated emitter IDs, partly populated tables
+and hash collisions. The Vulkan lifecycle test covers camera cuts, partial views, failed updates
+and switching back to the original trace. The original sampler remains available in the same build.
+
+On the RTX 4090, four interleaved runs at 2560×1440 PT input and 3840×2160 RR output measured the
+same 117 frames in each scene. Values in the GPU columns are the means across all frames and runs.
+The PT column includes the table clear and uses 30 GPU timestamp samples in the hall per run.
+
+| Secondary structure sampler | Beach GPU, ms | Hall GPU, ms | Hall PT, ms |
+| --- | ---: | ---: | ---: |
+| Original, eight candidates | 19.23 | 26.47 | 19.06 |
+| Original proposals, four candidates | 18.84 | 23.59 | 16.34 |
+| Four, also record a table | 18.89 | 23.76 | 16.58 |
+| Four, guide draws with the previous table | 19.10 | 23.64 | 16.32 |
+
+Most of the hall time saved comes from evaluating four fewer candidates per eligible hit. Guidance
+spends some of that saving on a better choice of emitters. At the near and distant cyan strips,
+80.9% and 83.5% of eligible hits found valid history. About 40% of all their draws used it.
+The clear took 0.005 ms. Ray Reconstruction took about 4.0 ms at this input size.
+
+Twelve camera-matched native 4K references used 512 paths per pixel, one bounce and no reconstruction.
+The table compares the moving 4K outputs to those common references. Errors use display-linear
+luminance. Temporal error measures the difference between the playable frame change and the
+reference change over two adjacent frame pairs.
+
+| Sampler | Distant floor absolute / temporal | Near floor absolute / temporal |
+| --- | ---: | ---: |
+| Original eight | 0.03455 / 0.05490 | 0.01861 / 0.02341 |
+| Original four | 0.03508 / 0.05575 | 0.01875 / 0.02341 |
+| Guided four | 0.03478 / 0.05542 | 0.01864 / 0.02341 |
+
+The four-candidate controls produced identical pictures. On the turn toward daylight, guided four
+reduced overview absolute error by 2.7% relative to eight. Rifle absolute error moved by less than
+0.5%. The floor differences are small and depend on the crop. Resampling 32×32 spatial blocks gives
+intervals spanning zero for the difference in floor error between guided four and the original eight.
+These are four moments from one level, and the held references retain sampling noise.
+
+One separate change reduces the cost of drawing from the triangle's 32 nearby lights. Their cumulative
+probabilities are monotonic and end at 65,535. Five binary-search probes select the same interval
+as the linear scan, including across zero-weight entries. An exhaustive GPU test covered 5,963,776
+draws on lists with repeated thresholds and checked both the selected emitter and its probability.
+On the 4090, three camera-matched Quality-input poses had byte-identical raw diffuse, raw specular
+and reconstructed 4K RGB. Two opposite-order pairs with the eight-candidate tracer lowered PT time
+from 11.27 to 10.41 ms on the beach and 14.94 to 14.25 ms in the hall. These figures belong to that
+paired test; the independent guidance timings above use their own control. The hybrid shaders
+continue to use the original lookup.
+
+With four guided candidates, the five-probe lookup reduced PT from 11.09 to 10.47 ms on the
+beach and 12.59 to 12.06 ms in the hall at Quality. The arithmetic change selected the same
+intervals. The order of concurrent votes for the next guidance table can vary between plays.
+
+Absolute timings also depend on transient frames. In the original Quality comparison, source
+frames 615–624 averaged 58.2 ms on the GPU with eight candidates. They averaged 25.2 ms when
+that comparison was repeated separately. The surrounding intervals agreed within 0.2 ms.
+In a separate four-way control, the previous and current binaries using either an embedded or
+externally loaded copy of the identical eight-candidate shader all measured 14.89–14.91 ms
+for the hall PT block. Draws and registered lights matched. The cause of the earlier spike
+was unresolved. Gains from the two paired experiments cannot be added across runs.
+
+At native 4K, the original and guided samplers averaged 47.16 and 41.06 ms over hall frames
+633–749. The beach figures were 43.72 and 37.85 ms over frames 274–390. A burst in the original
+sampler around frames 282–292 dominated the beach comparison. In frames 314–390 they took
+37.90 and 37.50 ms, and in 391–430 they took 37.68 and 40.28 ms. The near-floor temporal error
+was 0.02333 with either native sampler. The distant error was 0.04790 with eight and 0.04831
+with guided four. The high-sample comparisons and a second experiment assigning exactly half
+the candidates to each proposal did not establish a further image-quality gain from that allocation.
+
+Restricting the proposal table to specular continuations kept the four-candidate budget for diffuse
+hits. The native hall-turn temporal error increased 2.7% and the 99th percentile of positive error
+increased 6.6% versus guiding both lobes. The late beach segment gained 2.33 ms in the first pair
+and lost 1.68 ms when the order reversed. The preview uses guidance for both diffuse and glossy
+continuations. It enables guided four in its 4090 launcher; the ordinary engine default remains
+eight with guidance off.
+
+The matched pictures also expose a material difference worth isolating. On the near-strip crop
+at canonical frame 686, rays from the recorded camera intersected the retail BSP's
+`levels/b30/shaders/metal plate floor` on 6,935 of 6,966 sampled pixel centers. At the distant
+crop it was 4,427 of 4,611. These counts use static geometry. The values 0.15 roughness and
+0.55 reflectance for that material come from `port/assets/rt/materials.toml`. The retail tag
+has a bumped reflection cube and colored endpoints. The hybrid conductor path in
+`lt2_reflect_pixel.glsl` tints its normal reflectance and keeps the per-texel reflection mask.
+In `lt2_pt.comp`, an explicit reflectance override replaces the sampled RGB with a constant
+and the grazing endpoint with white. The RR specular-albedo guide makes the same replacement.
+This supplies a specific comparison to run for the broad glossy appearance of the PT floor.
+A held PT image shares those material choices. The bright pillar faces belong to other
+materials, and the dark central door has the independent lighting differences measured above.
+
+### Live frame times for the guided 4090 preview
+
+The packaged Linux executables for `b843dd53f` and `e66b79ecb` ran the same Silent
+Cartographer beach firefight and south-gate hall route on the RTX 4090. Each window covers
+960 real frames. The simulation advances by 1/120 second each frame so both builds cover
+the same action even when rendering takes longer. The game ran offscreen with frame
+generation and dynamic resolution off. Both input sizes produced a 3840×2160 output.
+The current preview uses four guided secondary light candidates and the five-probe lookup.
+
+| Input | Scene | Previous PT median, ms | Current PT median, ms | Current PT p90, ms | FPS at current median |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2560×1440 | Beach | 19.82 | 19.31 | 23.76 | 51.8 |
+| 2560×1440 | Hall | 20.10 | 18.55 | 20.04 | 53.9 |
+| 3840×2160 | Beach | 40.65 | 38.97 | 49.15 | 25.7 |
+| 3840×2160 | Hall | 45.69 | 39.50 | 41.40 | 25.3 |
+
+All 3,840 current PT frames took longer than 8.33 ms. The native hall median fell by
+6.20 ms. Its GPU median was 39.46 ms and the game thread median was 2.29 ms. The live
+numbers cover the whole preview update. The replay experiments above isolate the cost
+of changing the number of candidates, guiding the sample and accelerating the lookup.
+
+The current package also ran its hybrid renderer with full lighting density on both grids.
+Each run loaded its static irradiance cache before the firefight. A dedicated native rerun
+replaced a pass that shared the GPU with a Keyes capture.
+
+| Hybrid input | Scene | Median, ms | p90, ms | Frames within 8.33 ms |
+| --- | --- | ---: | ---: | ---: |
+| 2560×1440 | Beach | 10.35 | 12.45 | 2/960 |
+| 2560×1440 | Hall | 8.13 | 9.45 | 735/960 |
+| 3840×2160 | Beach | 19.04 | 23.22 | 0/960 |
+| 3840×2160 | Hall | 14.32 | 15.87 | 0/960 |
+
+The hybrid renderer reuses the static lighting solution across frames. The PT preview
+samples sources at reflected surfaces and runs Ray Reconstruction. At native 4K the
+two modes differed by 19.93 ms on the beach and 25.18 ms in the hall at their medians.
+
+### The south-gate floor's authored reflection mask
+
+The retail b30 environment tag `levels/b30/shaders/metal plate floor` takes its reflection
+pattern from the base bitmap's alpha. The 256×256 DXT3 top mip has 11 alpha values, from
+68 to 255 with a median of 204. Its fallback detail and micro-detail textures are opaque,
+as are all palette entries used by its bump map. The resulting mean linear coverage over
+the top mip is 0.628. The environment shader filters its texture samples before converting
+the coverage to linear light.
+
+Commit `a8e62a8cd` applies this coverage at both ends of the Fresnel curve on curated
+environment metals. For the floor, head-on reflectance at unfiltered alpha values of
+68, 204 and 255 is now 0.030, 0.337 and 0.550. Previously all three used 0.550.
+Camera shading, reflected-hit shading and Ray Reconstruction use the same material rule.
+The rule uses the existing hybrid conductor threshold of 0.2. Sixteen environment tags
+in the shipped table meet that threshold. This comparison isolates the change to coverage
+across those materials, including other metal surfaces visible in the hall. The floor
+retains its 0.15 roughness and the same light sources.
+
+The packaged before (`e66b79ecb`) and after executables replayed the same 221 consecutive
+source frames (610–830) on the RTX 4090. Play used native 3840×2160, one bounce, the
+adaptive sample count, four guided candidates, Ray Reconstruction and frame generation off.
+The held references use 32 plays of 16 samples per pixel at the recorded pose, without
+reconstruction. Frame 686 faces the cyan strips. Frame 830 looks through the doorway.
+
+At frame 830 the center of the reflected opening covers x=47–53%, y=65–90% of the frame.
+Two comparison bands at the same height cover x=38–44% and x=56–62%. These regions were
+selected from the baseline before reading the candidate. The table gives mean display-linear
+luminance on a scale of 0 to 1.
+
+| Doorway floor at native 4K | Center | Adjacent bands | Difference |
+| --- | ---: | ---: | ---: |
+| Before, 512 spp | 0.0668 | 0.0299 | 0.0369 |
+| After, 512 spp | 0.0558 | 0.0229 | 0.0329 |
+| Before, playable | 0.0696 | 0.0300 | 0.0396 |
+| After, playable | 0.0564 | 0.0228 | 0.0336 |
+
+The central plates show their etched pattern through the reflection. The broad daylight
+reflection remains weak in both the moving and held path-traced views. The mask reduced
+the held center by 16.5% and the center-minus-adjacent difference by 10.8%.
+
+In the retail game, the floor's reflection lookup is a 64×64 RGB565 cubemap named
+`levels/b30/bitmaps/cube map forerunner interiors`. The sky the player sees through the
+doorway comes from `sky/clear afternoon/clear afternoon`. Its model includes the ring
+and distant water as separate regions. `source/render/render_sky.c` draws it relative
+to the camera. A reflection of that same sky through the doorway is a target for the
+new renderer. The original floor tag supplies a prepainted interior reflection.
+
+In the cyan-strip crops, each moving frame was compared to the held reference for its
+own material. At the near strip (frames 685–687), mean held luminance fell from 0.0754
+to 0.0443. At the distant strip (625–627) it fell from 0.0926 to 0.0428. Both strips
+look considerably fainter. Mean absolute error in the change between adjacent frames
+went from 0.0155 to 0.0048 near and from 0.0353 to 0.0110 far. Dividing those errors
+by their respective mean held luminances gives 0.206 to 0.109 near and 0.381 to 0.258
+far. These two short crops include the effects of the material response, the renderer's
+adaptive sample counts and reconstruction at the new reflectance.
+
+The packaged game also ran the same live 960-frame windows at native 4K. The hall median
+went from 39.50 to 33.26 ms and p90 from 41.40 to 34.42 ms. The beach median stayed near
+38.95 ms, while its p99 went from 60.11 to 102.98 ms in this single run per build.
+The adaptive sampler can assign fewer paths to a weakly reflecting texel. These timestamps
+cover the whole frame and do not isolate that mechanism. None of the 1,920 measured
+frames of the masked build met the 8.33 ms target.
+
+### What the floor sees through the doorway
+
+The b30 sky model has an 86-triangle textured ring. Five of the ten retail campaign
+maps explicitly reference sky models with a `20.ring` region: a30, a50, b30, d20 and
+d40. Each map's sky tags select its art. The ring is drawn in the sky pass. Level
+collision geometry and the acceleration structure for world rays omit that backdrop.
+
+At the fixed outward pose, the 4090 traced 512 glossy directions per floor pixel with
+the masked build's normals, roughness, Fresnel response and transmission. All 124,200
+pixels of the central band above belong to the floor tag. Of their valid directions,
+71.1% escaped the world. Those misses accounted for 76.1% of the sampled continuation
+weight, compared with 5.2% in the left band and 3.8% in the right. On those same central
+miss directions, mean incident luminance was 0.0682 from the analytic sky tag and
+0.2878 from the drawn sky capture, weighted by the floor's response.
+
+A temporary shader changed the first glossy ray's miss response to sample the sky image
+along that ray. It retained the tagged sky for diffuse transport, later bounces and
+the analytic sun cone. None of the measured misses fell within the protected sun cone.
+Both builds used the same mask and rendered the same held 512-spp frame. Center-floor
+display-linear luminance (sRGB decoded) rose from 0.0580 to 0.1180, with the average
+of the side bands rising from 0.0232 to 0.0266. The broad daylight reflection reappeared.
+Projecting the sampled sky back into the camera reproduced the ring and cloud band,
+with luminance correlations of 0.893 and 0.909 to the corresponding visible regions.
+
+This sky experiment is separate from the mask preview. Approximately half the captured
+sky map was black at this pose and the forward-rendered water in the visible doorway
+is absent from the captured backdrop. A general environment response needs to handle
+undrawn directions while preserving legitimately dark sky art.
+
+### Camera fog in 343 Guilty Spark
+
+The source-lit path now reads the same atmospheric, planar and screen fog as the classic camera.
+The retail c10 swamp specifies atmospheric fog from the camera to 22 world units. The facility
+uses 40 units and 0.85 maximum density. The renderer integrates these along the view ray,
+including light from the helmet lamp, using the existing volumetric grid. Secondary and shadow
+rays retain their previous treatment. This path needs no hybrid irradiance bake.
+
+Simply enabling the hybrid fog in PT turned the rifle lavender. The painted fog screen already
+has positive opacity at zero distance. Assigning that opacity to the nearest volume cell let
+the flashlight illuminate an entire overlay at the eye. Commit `08ec57ac1` composites the
+authored near opacity separately and lights the increase in opacity over finite distance.
+Local scattering albedo is bounded. The lamp still lights both the terrain and the air.
+
+We matched 240 consecutive swamp cameras across Classic, the old hybrid, and PT before and
+after, with an additional matched facility pose. All four films were rendered on the RTX 4090.
+These are mean Rec. 709 luma values of display-encoded RGB (0–1) in fixed patches at tick 1500.
+
+| Swamp clearing | Classic | Previous PT | Corrected PT | Corrected PT, live native RR |
+| --- | ---: | ---: | ---: | ---: |
+| Distant canopy | 0.210 | 0.083 | 0.204 | 0.205 |
+| Rifle | 0.063 | 0.025 | 0.074 | 0.073 |
+
+The live RR run and the 128-sample held reference corroborate the local resolve. The near
+slope remains brighter than Classic (0.136 versus 0.086), as does the facility floor
+(0.298 versus 0.113 with the local resolve). Moving the facility camera through fog leaves
+that floor discrepancy visible. The fog grid itself cost 0.084 ms on the swamp route and
+0.063 ms at the facility. In two live swamp blocks on this fog revision, native 4K-to-4K
+NVIDIA Ray Reconstruction used 7.83–7.94 ms alongside 51.53–51.56 ms of path tracing.
+Total timed GPU work was 64.60–64.92 ms. Frame generation was off.
+
+### Where the 8.33 ms goes at native 4K
+
+We traced the b30 campaign route through the D3D8 guest, the host stream, the Vulkan passes
+and the lighting shader. These controls use a 3840×2160 raster grid and lighting grid, the
+guided four-candidate secondary sampler, the local resolve and zero generated frames. The
+figures below are mean GPU spans over 30 timestamped frames per replay window. The direct-only
+shader shades the primary hit. The empty shader writes black into the same native lighting
+buffers. Both are diagnostic controls.
+
+| Replay GPU span | Beach | South gate hall |
+| --- | ---: | ---: |
+| Full source lighting | 31.22 ms | 25.40 ms |
+| Primary direct lighting only | 12.90 ms | 11.91 ms |
+| Empty lighting shader | 6.65 ms | 6.12 ms |
+
+The game emitted about 390 guest draws per beach frame and 68 per hall frame. Vulkan counted
+659 and 136 draws respectively. The host walks the recorded world draws for material and
+visibility prepasses, then plays the remaining forward passes, including the sky, decals,
+depth/stencil masks and transparencies. It drops the covered opaque lighting passes. There
+was one full-path dispatch per frame. The verified hardware path used Vulkan ray queries,
+fast-trace geometry and opacity micromaps.
+
+Target selections were common in the guest stream. Of 392 selections per beach frame and
+69 per hall frame, 387 and 66 repeated the preceding target payload. Removing the repeats
+in a replay copy left actual draw counts identical. Mean per-frame GPU time went from
+30.66 to 30.28 ms on the beach and from 25.59 to 25.66 ms in the hall. Live game-thread
+and render-thread work at p90 were 4.22 and 4.12 ms on the beach in the adaptive run.
+Those timers overlap GPU work. Gaps between GPU submissions averaged 0.006 ms in the
+empty-shader control.
+
+In the empty-shader beach block the local denoiser took 1.53 ms, material capture 1.07 ms,
+object glow measurement 0.68 ms and visibility 0.42 ms. Commit `b5f8181cd` loads a
+12×12 tile of guides and lighting for each 8×8 workgroup. It preserves the 20-neighbor
+spatial filter. In the full-path control the denoiser went from 1.81 to 1.31 ms on the
+beach and from 2.51 to 1.55 ms in the hall. All RGB bytes of four 4K comparison frames
+matched both the original and a repeat of the original.
+
+### Reusing a path result across native pixels
+
+The optional `HALO_PT_NATIVE_GROUP=16` mode selects one fresh sample in a rotating 4×4
+group on compatible static surfaces and traces exceptions separately. Compatibility includes
+triangle, material, normal, depth plane and specular parameters. Movers, the first-person
+weapon and sharp specular surfaces retain independent lighting. The classifier builds a
+compact queue for Vulkan indirect dispatch. Each native pixel still has its own material
+and the selected light is from the current frame.
+
+On the initial live build this reduced median frame times from 32.55 to 22.30 ms on the
+beach and from 26.14 to 13.39 ms in the hall. The near cyan strip then broke into bright
+square patches during the camera turn. Compared with full-rate sampling, error against the
+camera-matched 512-spp near-strip reference rose 54.9%, and error in frame-to-frame change
+rose 61.5%. At the distant strip the increases were 38.1% and 38.4%. Beach sand error
+rose 202% against the 256-spp reference. The rifle retained essentially identical error
+and still showed grain against its reference. Full sampling remains the preview default.
+
+The combined Linux x86-64 preview at `b5f8181cd` ran its native launcher on the RTX 4090
+with that fog fix and the tiled resolve. These are whole-frame times in the live game.
+Each row covers 960 frames with a fixed 1/120 s simulation step, uncapped presentation,
+native 3840×2160 at every stage, and zero generated frames. The beach window covers
+scripted combat at 37–45 simulation seconds. The hall window covers a traversal and turn
+at 47–55 seconds. FPS is the reciprocal of the median frame time.
+
+| Silent Cartographer, packaged game | Median | p90 | p99 | Median FPS |
+| --- | ---: | ---: | ---: | ---: |
+| Beach, full sampling | 33.12 ms | 51.22 ms | 76.22 ms | 30.2 |
+| Beach, experimental 4×4 sharing | 22.98 ms | 35.76 ms | 48.88 ms | 43.5 |
+| Hall, full sampling | 26.12 ms | 27.60 ms | 30.46 ms | 38.3 |
+| Hall, experimental 4×4 sharing | 13.56 ms | 15.94 ms | 31.12 ms | 73.8 |
+
+None of the 3,840 frames met 8.33 ms. The preview ZIP's `./play-pt-native-4090.sh`
+selects the measured full-rate local resolve. `HALO_PT_NATIVE_GROUP=16 ./play-pt-native-4090.sh`
+selects the experimental mode for comparison. Neither run uses DLSS.
+
+The full-rate game also logged 18 graphics pipelines missed during map preparation. Fourteen
+were model draws with sampled world occlusion and two dynamic lights. Seventeen misses
+occurred by simulation tick 1110. The last followed the camera cut. In the beach window
+the GPU p90 was 51.19 ms alongside 51.22 ms whole-frame and 4.00 ms of render-thread work.
+There was no logged synchronous pipeline compilation over 10 ms. The pipeline misses are a
+separate cold-start concern tracked in [#1827](https://github.com/OpenH1/goath1/issues/1827).
+
+Two replay variants changed reconstruction so each neighboring ray sample counted only once.
+With 20 distinct donors, near-strip errors were still 20.8% higher for luminance and 17.0%
+higher for motion than full sampling. Distant-strip errors were 21.4% and 18.9% higher.
+The sand error increase fell from 202% to 15.3%. This gather added 0.43 ms on the beach and
+0.35 ms in the hall over the original queue resolve. Both reconstruction variants stayed
+out of the packaged game.
+
+For a throughput bound we also forced one fresh path per 16 or 64 pixels, ignoring native
+geometry and material boundaries. At 1/16 the GPU spans were 10.15 ms on the beach and
+8.92 ms in the hall. At 1/64 they were 8.24 and 8.35 ms. These controls sacrifice correct
+illumination at edges, in reflections and on moving objects. Even this extreme reduction in
+ray density would leave essentially the entire 120 Hz frame occupied.
+
+### Cost of lighting the hit
+
+We ran the full-sampling package's replay with one shader change at a time. The table gives
+the tracing kernel alone in milliseconds, across the same b30 windows (frames 320–436
+and 679–795, 30 GPU timestamp samples each). An unmodified control repeated at the end.
+These controls change the light reaching the camera. Their differences overlap.
+
+| Trace shader | Beach | Hall |
+| --- | ---: | ---: |
+| Full trace, repeated control | 24.57 | 19.11 |
+| Make all shadow rays visible, retain closest-hit rays and light choices | 14.70 | 16.01 |
+| Remove static finite-emitter selection and its shadow, retain sun and dynamic lights | 13.35 | 6.51 |
+| At the real secondary hit use a constant environment modulated by its albedo and normal | 11.56 | 11.20 |
+| Estimate primary direct light once while retaining each pixel's full continuation count | 22.92 | 17.36 |
+
+In the hall, eliminating static finite-emitter evaluation and its selected shadow saved
+12.60 ms. Eliminating every shadow query while keeping light selection saved 3.10 ms.
+The expensive part includes drawing light candidates, evaluating the material response,
+and computing their probabilities at millions of primary and secondary hits. Faster
+triangle traversal alone cannot recover that time. A secondary radiance cache alone
+also leaves substantial primary work. A concrete lighting change to test is to carry
+the selected emitter **point and sampling weight** across compatible shading points,
+then evaluate direction, reflectance and visibility at the receiving point. The earlier
+2×2 experiment copied emitter IDs and repeated the candidate computation in the trace.
+For indirect light, the ground-truth check is the same moving floor strip, rifle and
+combat route alongside the held references.
+
+A final experiment allowed compatible samples from the same moving instance and triangle,
+and filtered with up to 20 distinct donors. It used the same pre-fog build and native settings
+as the initial full-rate control. The live beach went from 32.55 to 11.40 ms median (14.10 ms
+p90), and the hall from 26.14 to 11.14 ms (14.12 ms p90). All 1,920 candidate frames exceeded
+8.33 ms. At the same time, mean reference error rose 40% on the rifle and 34% at the near
+reflection. On 11,722 strong silhouette-edge pixels the rifle's luminance error rose 18%.
+This variant stayed out of the preview.
+
+### The foreground floor in the c10 facility
+
+At tick 1915, after the swamp route, the camera faces the ramp into the facility. The PT
+floor was visibly washed out. Both the ambient medium and the helmet lamp were present.
+With fixed exposure and the same camera, removing the medium changed the near-floor mean
+from 0.0767 to 0.0773. Removing the flashlight gave 0.0765. Removing glossy lighting gave
+0.0635. The larger discrepancy persisted in the diffuse light.
+
+The BSP lists shader radiosity power and emission color for its fixtures. The running game
+converted that exitance to radiance by dividing by π. The remaster code
+then compared each matched source to a glow measured from the texture that depicts the
+fixture. The comparison included an artist-assigned gain, 75 for several of these materials.
+In the source-lit PT view, the brighter measured glow could replace the authored lamp.
+In this BSP, measured glows totaling 1,243 in luminance times area displaced 1,408 source
+triangles totaling 439. The runtime log calls those entries file lamps. This capture used
+the game shader tags. The optional per-BSP fit to the retail lightmaps was disabled.
+
+The initial experiment, `e8df1063b`, retained every matched source's authored power for illuminating the world.
+Unmatched emissive geometry still participates. The renderer rebuilds the light list when
+switching between hybrid and source-lit modes. Rays still evaluate the same geometry and
+materials, and the fixtures still have their visible glow.
+
+| Fixed c10 crop, mean display-linear luma | Classic | PT before | PT after |
+| --- | ---: | ---: | ---: |
+| Near floor | 0.0124 | 0.0767 | 0.0217 |
+| Corridor wall | 0.0189 | 0.0320 | 0.0210 |
+| Recess above the ramp | 0.0313 | 0.0725 | 0.0528 |
+
+The floor region covers native pixels x = 1536–2188 and y = 1620–1792.
+Its 192-path held value fell from 0.0877 to 0.0254. A CPU intersection
+of 135 evenly spaced rays in the larger foreground crop hit the retail `metal flat generic`
+material throughout. Its base map, bump map and interior cubemap are shared with b30.
+The fixed swamp canopy, rifle and slope changed by less than 0.00002 in mean linear luma.
+
+The cross-map check caught an unwanted side effect. At 256 spp in b30 the near cyan
+reflection fell from 0.0445 to 0.0157 and the distant strip from 0.0433 to 0.0157.
+The doorway crop fell from 0.0747 to 0.0211. Commit `07a515a07` therefore makes the
+choice part of the fixture material. The 17 measured c10 facility lamp materials with
+glow gains above one opt into `pt_use_tag_power`. This includes the orange fixture
+shared with b40. Each marked material uses the original power wherever the same lamp
+geometry has a matching source. Other materials keep their current lighting.
+
+A separate live c10 run used the pre-existing per-BSP emitter fit to the retail lightmaps.
+On the broad experimental build with native 4K Ray Reconstruction, it reduced the floor
+from 0.0271 to 0.0245 and the recess from 0.0636 to 0.0563. Classic measured 0.0124
+and 0.0313 respectively. The fit also emitted from both sides of its 2,050 triangles.
+The preview retains the original tag sources.
+
+The packaged preview at `07a515a07` reproduced the correction in live play on the
+RTX 4090 with NVIDIA Ray Reconstruction at 3840×2160 input and output, frame
+generation off. At the same facility camera the near-floor mean fell from 0.09345
+to 0.02713, against 0.01238 in Classic. The corridor wall fell from 0.03874
+to 0.02333 (Classic 0.01887) and the recess from 0.09152 to 0.06357 (Classic
+0.03134). The floor and recess are still roughly twice as bright as the original.
+The before/after pan replays the same 90 native camera frames in both builds.
+At 256 spp the b30 rifle, distant reflection, near reflection and doorway recovered
+their pre-experiment mean luminances of 0.00884, 0.04333, 0.04449 and 0.07475.
+The live and held scores are in `build/lt2-iterations/012/scoped-check/results/`.
+
+### The two dark panels beside the c10 facility doorway
+
+The green-gray trapezoids at the back of the facility are two layers of
+nonbreakable `c10_glass floor dark` over opaque `metal panels generator`.
+In the captured camera rays, the glass starts about 22 world units from the
+eye and the backing is about 24 units away. The nearby `c10light 300white`
+source is present and faces into the room behind the glass. On the exposed
+backing the 4090 rendered *more* light in PT than in Classic.
+
+The following values are mean display-linear luminance of the left and right
+glass patches. Each draw omission uses the same frame and renderer as its
+control. Source PT here uses a held 4K frame with one bounce and 128 samples.
+
+| Camera-visible surface | Classic left | Classic right | Source PT left | Source PT right |
+| --- | ---: | ---: | ---: | ---: |
+| All glass draws | 0.02870 | 0.01831 | 0.00659 | 0.00709 |
+| Both glass reflection draws omitted | 0.00541 | 0.00544 | 0.00659 | 0.00709 |
+| Both layers of glass entirely omitted | 0.01410 | 0.01406 | 0.02071 | 0.02288 |
+
+Disabling each reflection draw separately also dimmed the Classic frame.
+Increasing the PT path limit to five bounces gave 0.00661 and 0.00710.
+The glass shader still applied its tint and diffuse texture in PT, but sampled
+zero for the reflection. Its Vulkan pass previously cleared a window-sized
+texture to black whenever the hybrid reflection pass had supplied no result
+for the current view. Source PT skips that hybrid pass.
+
+Commit `4e8486a91` binds one constant texel in that case. Its unit RGB and
+alpha of 2 use the existing glass shader's cubemap multiplier. This restores
+the material's authored reflection color and angular response. A completed
+traced result, including a black reflection, still supplies its own radiance.
+The capture, individual draw omissions, and source geometry measurements are
+under `build/lt2-iterations/013/`.
+
+The packaged build reproduced the glass at native 4K with Ray Reconstruction.
+Left and right measured 0.03155 and 0.02140, compared with 0.00653 and 0.00702
+before the fix. Both builds replayed the same 90 camera frames for the pan.
+The hybrid renderer still traced its own glass and reproduced the old hybrid
+frame exactly across all 3840×2160 pixels. At 256 spp the b30 rifle, both cyan
+reflection crops, and the doorway retained their prior mean luminances.
+
+### Sharing primary emitter points on the moving beach and south gate
+
+Experiment `a76959efb` on `rt/primary-emitter-points` built one fresh light reservoir per 2×2
+native pixels. A receiver could draw from its cell, a neighboring cell and two reprojected cells
+from the preceding frame. Each receiver evaluated its own diffuse and glossy response and traced
+its own visibility ray. Secondary lighting used the same four-candidate guided sampler in both runs.
+The 4090 rendered 3840×2160 throughout with the local temporal filter, one bounce, automatic
+1/2/3 paths, fixed exposure and frame generation off.
+
+The same executable ran the scripted b30 combat and hall route with the experiment on and off.
+These numbers cover 960 consecutive rendered frames per scene and setting. Mean FPS is total
+frames divided by elapsed frame time.
+
+| Scene | Sampler | Median frame | p90 frame | Mean FPS |
+| --- | --- | ---: | ---: | ---: |
+| Beach | Preview | 33.30 ms | 43.71 ms | 28.05 |
+| Beach | Shared points | 34.66 ms | 43.67 ms | 27.53 |
+| Hall | Preview | 26.30 ms | 27.77 ms | 38.39 |
+| Hall | Shared points | 26.31 ms | 30.73 ms | 37.27 |
+
+Every measured frame exceeded 8.33 ms. Independent CPU execution of the GLSL on a four-light
+fixture put its estimated RGB integral within 2.19 standard errors of numerical quadrature,
+including receivers with only backfacing donors. The in-game tests measure the estimator's
+variance under a real frame budget.
+
+Across 210 timestamped frames per scene, the main tracing kernel fell from 28.12 to 27.56 ms
+on the beach and from 20.33 to 20.10 ms in the hall. Preparing the reservoirs cost 0.91 and
+0.70 ms respectively.
+
+For the image comparison we captured 48 consecutive rifle frames and 148 consecutive hall frames
+with both samplers. Three poses per crop have separately accumulated 256-spp references for
+the rifle and doorway and 512-spp references for the floor. The near reflection's mean absolute
+display-linear luminance error increased 11.34% and its frame-to-frame error increased 8.18%.
+On the distant strip the errors increased 3.06% and 2.50%. Rifle mean absolute error increased
+0.41%. The playable preview keeps the previous primary sampler.
+
+Selecting the brightest cyan pixels from the distant high-sample reference gave a mean cyan
+intensity of 0.05362 in linear light. The preview reached 0.03684 and the experiment 0.03691.
+The measure uses the lower of green and blue minus red. The full motion comparison is in
+`build/lt2-iterations/014/quality/review/results/`.
+
+### The actual emitter behind the cyan floor reflection
+
+On the 4090, a diagnostic replay labeled each light when the CPU appended it to the sampler.
+At the reflected surface the shader recorded which light its ordinary sampler selected, preserving
+the same light position, visibility test and path weight. In two native 256-spp crops the sum of
+the source classes reproduced the secondary finite-light control. The table reports the fraction
+of that control contributed by each class.
+
+| Source at the reflected hit | Distant floor | Near floor |
+| --- | ---: | ---: |
+| Transparent additive light cards | 93.92% | 98.62% |
+| Of the total, cards using `light dim white` | 92.14% | 95.60% |
+| Full triangles in the ordinary ray-traced BSP | 0.04% | 0.47% |
+| Analytic fixtures | 6.03% | 0.90% |
+
+The source name comes from the retail tag. The renderer measured blue-green emission on these
+cards. Secondary finite lighting supplied 92.9% and 91.8% of the respective raw glossy means.
+The cards also accounted for 98.6% and 96.6% of the measured secondary finite-light variance.
+The measurement describes these two b30 camera positions. The class totals, material totals and
+energy checks are in `build/lt2-iterations/014/follow-up/results/provenance/partition.json`.
+
+Two held-frame omissions checked the visible signal independently. Removing direct finite-light
+specular at the primary surface reduced the brightest tenth of the distant floor by 5.1% and the
+near floor by 3.7%. Removing the primary glossy continuation reduced those pixels by 78.1% and
+46.6%. Those percentages are changes in display-linear luminance after composition.
+
+Halo draws these cards additively and registers their emitting triangles in the light table.
+A later review found that both the playable path tracer and its reference still included the glow
+instance bit in their physical ray masks. An opaque glow proxy could therefore block a path in
+the build used for these measurements. Beta 1 excludes those proxies from physical intersections.
+A perfect mirror ray separately gathers the submitted cards in front of the physical hit, applies
+the glass transmission up to each card and continues to see the background. Rough surfaces still
+sample the registered emitters.

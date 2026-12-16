@@ -1,0 +1,32 @@
+// Held reference only. Average the diffuse and already BRDF-weighted specular radiance independently,
+// before the normal deferred material composition, lens/display mapping and overlay draws.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uint play;
+#include "lt2_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    ivec2 pixel;
+    if (!lt2_pixel(pixel))
+        return;
+    if (all(equal(pixel, pass.rectangle.xy)))
+        for (int i = 0; i <= min(8, pass.size.x * 2 - 1); ++i)
+        {
+            ivec2 q = ivec2(i, pass.size.y);
+            imageStore(lt2_float_out[LT2_IMAGE_OWN_VIS + 2], q, lt2_fetch(LT2_IMAGE_FINAL, q));
+        }
+    for (int lobe = 0; lobe < 2; ++lobe)
+    {
+        ivec2 q = pixel + ivec2(lobe * pass.size.x, 0);
+        vec4 sample_light = lt2_fetch(LT2_IMAGE_FINAL, q);
+        if (own.play > 1u)
+        {
+            vec3 previous = lt2_fetch(LT2_IMAGE_OWN_VIS, q).rgb;
+            sample_light.rgb = previous + (sample_light.rgb - previous) / float(own.play);
+        }
+        imageStore(lt2_float_out[LT2_IMAGE_OWN_VIS + 2], q, sample_light);
+    }
+}

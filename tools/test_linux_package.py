@@ -1377,3 +1377,27 @@ def test_embedded_fonts_carry_their_licenses():
     cyborg = (ROOT / "port/assets/fonts/CyborgInterfaceGothic-OFL.txt").read_text()
     assert "Copyright 2021 The Overpass Project Authors" in cyborg and "Copyright (c) 2026, fizzy" in cyborg
     assert "SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007" in cyborg and "DISCLAIMER" in cyborg
+
+
+def test_package_bundles_dlss_files(build, tmp_path):
+    """a --dlss Linux build bundles the DLSS module, runtimes and licences in non-VR trees and skips them in VR"""
+    (build / "libopenh1_dlss.so").write_bytes(b"module")
+    (build / "libnvidia-ngx-dlss.so.310.9.16").write_bytes(b"sr")
+    (build / "libnvidia-ngx-dlssd.so.310.9.16").write_bytes(b"rr")
+    (build / "libnvidia-ngx-dlssg.so.310.9.16").write_bytes(b"fg")
+    (build / "NVIDIA-DLSS-LICENSE.txt").write_text("NVIDIA DLSS SDK license\n")
+    tree = tmp_path / "tree"
+    linux_package.stage_tree(tree, build / "halo", build / "libSDL3.so.0", notices(build))
+    for rel in (
+        "lib/openh1/libopenh1_dlss.so",
+        "lib/openh1/libnvidia-ngx-dlss.so.310.9.16",
+        "lib/openh1/libnvidia-ngx-dlssd.so.310.9.16",
+        "lib/openh1/libnvidia-ngx-dlssg.so.310.9.16",
+        "share/licenses/openh1/NVIDIA-DLSS-LICENSE.txt",
+        "share/licenses/openh1/OPENH1-DLSS-LICENSE.txt",
+    ):
+        assert (tree / rel).is_file(), rel
+    vr_tree = tmp_path / "vr_tree"
+    linux_package.stage_tree(vr_tree, build / "halo", build / "libSDL3.so.0", notices(build), vr=True)
+    assert not (vr_tree / "lib/openh1/libopenh1_dlss.so").exists()
+    assert not (vr_tree / "lib/openh1/libnvidia-ngx-dlss.so.310.9.16").exists()

@@ -964,10 +964,22 @@ static int lzx_frame(struct lzx *lzx, unsigned char *frame, unsigned int size, u
 				return 0;
 			from = (unsigned int)((lzx->made - offset) & mask);
 			run -= length;
-			while (length--)
 			{
-				lzx->window[lzx->made++ & mask] = lzx->window[from];
-				from = (from + 1) & mask;
+				unsigned int dst = (unsigned int)(lzx->made & mask);
+
+				if (offset >= length && dst + length <= lzx->window_size && from + length <= lzx->window_size)
+				{
+					memcpy(lzx->window + dst, lzx->window + from, length);
+					lzx->made += length;
+				}
+				else
+				{
+					while (length--)
+					{
+						lzx->window[lzx->made++ & mask] = lzx->window[from];
+						from = (from + 1) & mask;
+					}
+				}
 			}
 		}
 	}

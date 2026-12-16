@@ -1064,8 +1064,8 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			picture->when = values[5];
 			picture->box_height = 120;
 			if (!picture->picture || (strcmp(picture->picture, "maps") && strcmp(picture->picture, "missions") &&
-				strcmp(picture->picture, "checkpoint")))
-				reader_problem(reader, "a <picture>'s set is maps, missions or checkpoint: \"%s\"", picture->picture ?
+				strcmp(picture->picture, "checkpoint") && strcmp(picture->picture, "gametypes")))
+				reader_problem(reader, "a <picture>'s set is maps, missions, checkpoint or gametypes: \"%s\"", picture->picture ?
 					picture->picture : "");
 			else if (!picture->value)
 				reader_problem(reader, "<picture> has no frame", NULL);
@@ -1265,22 +1265,32 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 	}
 	else if (parent_element == _element_screen && !strcmp(name, "cards"))
 	{
-		static char const *const names[] = { "id", "focus", NULL };
+		static char const *const names[] = { "id", "focus", "size", "hint", NULL };
 
 		element = _element_cards;
 		attributes_read(reader, name, attributes, names, values);
 		if (kind_count(screen, MENU_SCREEN_CARDS) || kind_count(screen, MENU_SCREEN_LIST) || kind_count(screen, MENU_SCREEN_COLORS))
 			reader_problem(reader, "a screen has one <list>, <cards> or <colors>", NULL);
+		if (!reader->failed && values[1] && strchr(values[1], '{'))
+			text_check(reader, values[1]);
+		if (!reader->failed && values[2] && strcmp(values[2], "normal") && strcmp(values[2], "large"))
+			reader_problem(reader, "a <cards>' size is normal or large", NULL);
+		text_attribute_check(reader, values[3]);
 		block = block_add(reader, MENU_SCREEN_CARDS, -1);
 		if (block >= 0)
 		{
 			screen->blocks[block].id = values[0];
 			screen->blocks[block].focus = values[1];
+			if (values[2] && !strcmp(values[2], "large"))
+				screen->blocks[block].cards_size = MENU_SCREEN_CARDS_LARGE;
+			if (values[3])
+				screen->blocks[block].hints[screen->blocks[block].hint_count++] = values[3];
 		}
 	}
 	else if (parent_element == _element_cards && !strcmp(name, "card"))
 	{
-		static char const *const names[] = { "id", "title", "subtitle", "picture", "frame", "do", "when", NULL };
+		static char const *const names[] = { "id", "title", "subtitle", "picture", "frame", "do", "when", "badge",
+			"disabled-if", NULL };
 
 		element = _element_card;
 		attributes_read(reader, name, attributes, names, values);
@@ -1297,6 +1307,8 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 			card->picture = values[3];
 			card->action = values[5];
 			card->when = values[6];
+			card->detail = values[7];
+			card->dim = values[8];
 			if (values[4])
 			{
 				card->frame = strtol(values[4], &end, 10);
@@ -1311,6 +1323,9 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 				text_check(reader, card->label);
 			if (!reader->failed && values[2])
 				text_check(reader, values[2]);
+			text_attribute_check(reader, card->detail);
+			if (!reader->failed && card->dim)
+				binding_check(reader, card->dim);
 			if (!reader->failed)
 				action_check(reader, card->action);
 			if (!reader->failed && card->when)
@@ -1615,7 +1630,8 @@ static void XMLCALL element_end(void *data, XML_Char const *name)
 	{
 		struct menu_screen *screen = reader->screen;
 		struct menu_screen_block const *list = &screen->blocks[reader->blocks[reader->depth]];
-		int index, items = 0, focus_found = !list->focus;
+		int index, items = 0;
+		int focus_found = !list->focus || (element == _element_cards && strchr(list->focus, '{') != NULL);
 
 		for (index = 0; index < screen->block_count && !reader->failed; index++)
 		{

@@ -1068,6 +1068,10 @@ void rasterizer_water_draw(
 			rasterizer_set_pixel_shader(&pixel_shader);
 
 			mipmap_lod_bias.value = -water->ripple_mipmap_lod_bias;
+			/* port: clamp negative ripple mipmap LOD bias when ray-traced lighting is active
+			so grazing ocean water ripples stay prefiltered instead of aliasing into speckles */
+			if (lt_lights_pass_on() && mipmap_lod_bias.value < 0.0f)
+				mipmap_lod_bias.value = 0.0f;
 			IDirect3DDevice8_SetTextureStageState(
 				global_d3d_device,
 				0,
@@ -1301,6 +1305,8 @@ static void rasterizer_water_refraction(
 	/* (the ripples' mip bias as the reflection's, so that its normal is the
 	reflection's) */
 	mipmap_lod_bias.value = -water->ripple_mipmap_lod_bias;
+	if (mipmap_lod_bias.value < 0.0f)
+		mipmap_lod_bias.value = 0.0f;
 	IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_MIPMAPLODBIAS, mipmap_lod_bias.bits);
 	halo_rt_reflection(HALO_RT_REFLECTION_REFRACTION);
 	rasterizer_transparent_geometry_group_draw__internal(group, FALSE);

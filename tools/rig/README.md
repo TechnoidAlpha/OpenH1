@@ -143,6 +143,60 @@ moves the script's camera over the seconds; the flashlight goes on with
 every tick it is held); a skipped cutscene (b30's Pelican ride, to about 29 s) is played fast and undrawn, so cues
 in it land late and no frame is drawn there; console paths are relative to the run's data folder; `debug_scenario_places "<file>"` lists each actor's `<encounter>/<squad>` for `ai_place`. With `debug.frame_time` the game waits for each pipeline and times its score popups and particles' randomness by the frames, so a classic run plays the same frames every time.
 
+### Iterating on lt2 with several agents
+
+Start with one interaction a player can repeat. For flashlight bounce, walk up to the wall in
+`c20_flashlight`, turn along it and watch the surface outside the beam. Pick a patch visible from
+the lit wall, a patch screened from it and a frame with the lamp off. Record which patch should
+change, in which direction, and what result would make you discard the idea. A field report can
+take the place of a standard clip when its demo is available (see **From an F8 to a fix** below).
+
+| Who | Work in parallel | Hand back |
+| --- | --- | --- |
+| Coordinator | Pin the baseline commit, choose the moment, controls and a second scene before tuning. Give each candidate its own worktree. | The recording or staging recipe, frame numbers, regions and expected changes. |
+| Scene agent | Reproduce the interaction on the baseline twice. Inspect the game log and the shots. | Proof the intended light and lt2 were active during gameplay, the bake state, before clips and the variation between repeats. |
+| Renderer agent | Trace the term from game data to the final pixel. Change one cause. | A reversible candidate, the light term it changes, and a way to isolate that term. |
+| Evaluation agent | Run the controls on the baseline, then evaluate the candidate using the same inputs. | Raw linear-light measurements at fixed exposure, normal-exposure clips, the result on the second scene, and frame cost. |
+
+For a rig with the game data, this starts the flashlight baseline and the later gameplay comparison.
+Use commit IDs for both builds. `--repeat` compares raw game frames before video encoding.
+
+```sh
+python3 tools/rt2_clips.py --host 5900x --build "$baseline" --moments c20_flashlight --repeat --out build/lt2-iterations/flashlight/repeat
+python3 tools/rt2_clips.py --host 5900x --base "$baseline" --build "$candidate" --moments c20_flashlight,c10_swampflash --out build/lt2-iterations/flashlight/compare
+```
+
+Use a held recording to inspect a surface and a moving clip to catch flicker, leaks and lingering
+light. Use the game's log to confirm the selected GPU and lighting path. A nonzero light-list entry
+proves the source exists; check the beam or its isolated direct contribution at the chosen frame.
+For a kernel change, verify the baseline replay against the game before comparing kernels.
+When a change affects what the guest sends, record the game again. The reference traces the lights
+and materials it receives; a wrong source color can be common to both images.
+
+Two experiments already have starting points:
+
+- On the machine holding a recorded flashlight scene, use the replay built with this diagnostic:
+  `python3 tools/lt2_reference.py flashlight-bounce "$recording" --replay "$replay" --frame "$frame" --out "$out"`.
+  It accumulates only the tagged flashlight's first diffuse bounce, before the receiver's albedo.
+  A frame with the flashlight off should give zero. Look for a nonzero patch outside the direct beam
+  in the light-on frame. Increase the number of samples with `--plays` to check a faint signal.
+- In `a50_floodlight`, inspect the wall at the center of the fixed camera. The five samples at
+  41, 43, 45, 47 and 49 seconds show the intended clear, blocked, clear, offset and clear states.
+  Verify the cyborg's position, that the camera can still see the wall in each sample, and that the
+  clears agree. This staged fixture tests the mechanism in the a50 playtest report (#1796).
+
+Picture jobs can share the rig. Measure performance with exclusive GPU access (a `goat-rig run`
+without `--shared`). Interleave baseline and candidate runs on each GPU, record internal and
+output resolution, and report whole-frame p50/p90 alongside the changed pass. Time cold map
+preparation separately if the candidate changes the bake.
+
+Keep each round's commands, commits, settings, GPU/driver, bake state, frame numbers, region
+measurements, logs and clip paths together under `build/lt2-iterations/`. End the round with
+**keep**, **revise**, **discard**, or **unverified**, and the observation that decided it. If a
+difference falls inside the baseline's own variation, take more evidence or leave it unverified.
+A failed prediction supplies the next hypothesis. Re-test combined changes together before
+promoting them. The maintainer's choice between two technically sound looks belongs with the clips.
+
 **12. The lighting workbench** (`tools/rt2_bench.py`, ray-traced lighting): a `tools/rt2_clips.py` moment
 recorded once (`HALO_RENDER_RECORD`, the menu setting, the MCC import, 1/60 s frames), then the light pass's GLSL
 and `HALO_LT_*` settings tried on it by the replay, no game, with lossless pictures and numbers:

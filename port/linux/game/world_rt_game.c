@@ -38,12 +38,14 @@ render-only.
 #include "physics/breakable_surfaces.h"
 #include "effects/particles.h"
 #include "effects/material_effect_definitions.h"
+#include "effects/weather_particle_systems.h"
 #include "tag_files/tag_groups.h"
 #include "cache/cache_files.h"
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmap_group_lookup.h"
 #include "cache/texture_cache.h"
 #include "game/game_globals.h"
+#include "items/weapon_definitions.h"
 #include "rasterizer/common/rasterizer_common.h"
 #include "mods.h"
 #include "rasterizer/rasterizer.h"
@@ -52,6 +54,9 @@ render-only.
 #include "world_proxies_source.h"
 #include "world_rt.h"
 #include "world_scene.h"
+#include "structure_bsp_cache.h"
+#include "custom_edition_cache.h"
+#include "mcc_cache.h"
 #include "model_detail.h"
 #include "render/render.h"
 #include "render/render_sprite.h"
@@ -103,6 +108,7 @@ enum
 	/* shader_model's (rasterizer_xbox_models.c's) */
 	_world_rt_shader_model_two_sided_bit = 1,
 	_world_rt_shader_model_not_alpha_tested_bit = 2,
+	_world_rt_shader_model_alpha_blended_decal_bit = 3,
 	/* a bitmap's type (bitmap_group.h's _bitmap_type_2d) */
 	_world_rt_bitmap_type_2d = 0,
 	_world_rt_bitmap_type_cube_map = 2,
@@ -361,11 +367,14 @@ static boolean shader_cutout(struct shader const *shader, struct world_rt_source
 	return TRUE;
 }
 
-/* whether a transparent shader is drawn adding to the frame (blend 3,
-rasterizer_xbox_transparent_geometry.c's add) with a first map; with
-material, that map as its base, at its scale, white self-illumination,
+/* whether a transparent shader is drawn adding to the frame (blend 3, add, or
+blend 7, alpha_multiply_add, as Halo's hologram shaders use) with a first map;
+with material, that map as its base, at its scale, white self-illumination,
 transparent: an object's glow (world_rt.c's GLOW instances) */
 #define WORLD_RT_FRAMEBUFFER_BLEND_ADD 3
+#define WORLD_RT_FRAMEBUFFER_BLEND_ALPHA_MULTIPLY_ADD 7
+/* unused bit in glow->map_flags (bits 0..11 are point/u-clamp/v-clamp for maps 0..3) */
+#define WORLD_RT_GLOW_FLAG_ALPHA_MULTIPLY_ADD (1u << 12)
 
 static boolean additive_map(struct shader const *shader, struct world_rt_source_material *material)
 {
@@ -375,7 +384,8 @@ static boolean additive_map(struct shader const *shader, struct world_rt_source_
 
 	if (!shader || (shader->base.type != _world_rt_shader_type_transparent_generic &&
 		shader->base.type != _world_rt_shader_type_transparent_chicago) ||
-		transparent->framebuffer_blend_function != WORLD_RT_FRAMEBUFFER_BLEND_ADD ||
+		(transparent->framebuffer_blend_function != WORLD_RT_FRAMEBUFFER_BLEND_ADD &&
+			transparent->framebuffer_blend_function != WORLD_RT_FRAMEBUFFER_BLEND_ALPHA_MULTIPLY_ADD) ||
 		transparent->maps.count <= 0 || !transparent->maps.address)
 	{
 		return FALSE;
@@ -902,6 +912,71 @@ short world_rt_source_bsp(void)
 	return global_scenario_try_and_get() && global_collision_bsp ? global_structure_bsp_index : NONE;
 }
 
+short world_rt_source_bsp_count(void)
+{
+	struct scenario const *scenario = global_scenario_try_and_get();
+
+	if (!scenario || !scenario->structure_bsp_references.address || scenario->structure_bsp_references.count <= 0)
+		return 0;
+	return (short)MIN(scenario->structure_bsp_references.count, MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO);
+}
+
+/* translates a pointer from an inactive cached BSP's copy into view->bytes,
+or passes an active BSP's pointer through unchanged (NULL if invalid or out of
+bounds) */
+static void const *bsp_ptr(struct structure_bsp_cache_view const *view, int cached, void const *address, long count,
+	unsigned long element_size)
+{
+	if (!address || count < 0)
+		return NULL;
+	if (!cached)
+		return address;
+	return structure_bsp_cache_view_at(view, address, count, element_size);
+}
+
+/* resolves either the active BSP (global_structure_bsp_get) or an inactive
+BSP's cached copy (structure_bsp_cache_view_get; for Custom Edition maps, also
+looks up its kept compressed vertices, returning NULL if not kept) */
+static struct structure_bsp const *structure_bsp_resolve(short bsp_index, struct structure_bsp_cache_view *view,
+	int *cached_out, byte const **ce_vertices, unsigned long *ce_size)
+{
+	struct scenario const *scenario;
+	struct scenario_structure_bsp_reference const *reference;
+
+	memset(view, 0, sizeof(*view));
+	*cached_out = 0;
+	if (ce_vertices)
+		*ce_vertices = NULL;
+	if (ce_size)
+		*ce_size = 0;
+	if (bsp_index < 0)
+		return NULL;
+	if (bsp_index == world_rt_source_bsp())
+		return global_structure_bsp_get();
+	scenario = global_scenario_try_and_get();
+	if (!scenario || !scenario->structure_bsp_references.address || bsp_index >= scenario->structure_bsp_references.count ||
+		bsp_index >= MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO)
+		return NULL;
+	reference = TAG_BLOCK_GET_ELEMENT(&scenario->structure_bsp_references, bsp_index,
+		struct scenario_structure_bsp_reference);
+	if (!structure_bsp_cache_view_get(reference, view))
+		return NULL;
+	if (custom_edition_cache_tags_loaded())
+	{
+		unsigned long kept_size = 0;
+		byte const *kept = custom_edition_structure_bsp_kept_vertices(reference->structure_bsp.index, &kept_size);
+
+		if (!kept)
+			return NULL;
+		if (ce_vertices)
+			*ce_vertices = kept;
+		if (ce_size)
+			*ce_size = kept_size;
+	}
+	*cached_out = 1;
+	return view->bsp;
+}
+
 long world_rt_source_structure(short bsp_index, float *triangles, long maximum)
 {
 	struct world_scene_triangles found;
@@ -953,9 +1028,11 @@ long world_rt_source_structure_mesh_all(short bsp_index, struct world_rt_source_
 
 short world_rt_source_pane_count(short bsp_index)
 {
-	struct structure_bsp const *structure_bsp;
+	struct structure_bsp_cache_view view;
+	int cached;
+	struct structure_bsp const *structure_bsp = structure_bsp_resolve(bsp_index, &view, &cached, NULL, NULL);
 
-	if (bsp_index < 0 || bsp_index != world_rt_source_bsp() || !(structure_bsp = global_structure_bsp_get()))
+	if (!structure_bsp)
 		return 0;
 	return (short)MIN(structure_bsp->breakable_surfaces.count, MAXIMUM_BREAKABLE_SURFACES_PER_MAP);
 }
@@ -967,16 +1044,20 @@ long world_rt_source_pane_mesh(short bsp_index, short pane, struct world_rt_sour
 
 int world_rt_source_pane_centre(short bsp_index, short pane, float centre[3])
 {
-	struct structure_bsp const *structure_bsp;
-	struct structure_breakable_surface const *surface;
+	struct structure_bsp_cache_view view;
+	int cached;
+	struct structure_bsp const *structure_bsp = structure_bsp_resolve(bsp_index, &view, &cached, NULL, NULL);
+	struct structure_breakable_surface const *surfaces;
 
-	if (bsp_index < 0 || bsp_index != world_rt_source_bsp() || !(structure_bsp = global_structure_bsp_get()) ||
-		pane < 0 || pane >= structure_bsp->breakable_surfaces.count || !structure_bsp->breakable_surfaces.address)
+	if (!structure_bsp || pane < 0 || pane >= structure_bsp->breakable_surfaces.count)
 		return 0;
-	surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->breakable_surfaces, pane, struct structure_breakable_surface);
-	centre[0] = surface->centroid.x;
-	centre[1] = surface->centroid.y;
-	centre[2] = surface->centroid.z;
+	surfaces = bsp_ptr(&view, cached, structure_bsp->breakable_surfaces.address,
+		structure_bsp->breakable_surfaces.count, sizeof(struct structure_breakable_surface));
+	if (!surfaces)
+		return 0;
+	centre[0] = surfaces[pane].centroid.x;
+	centre[1] = surfaces[pane].centroid.y;
+	centre[2] = surfaces[pane].centroid.z;
 	return 1;
 }
 
@@ -1254,43 +1335,93 @@ world_rt.c's structure glows) */
 static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, int mode, short pane)
 {
 	boolean traced = mode != STRUCTURE_MESH_ALL;
+	struct structure_bsp_cache_view view;
+	int cached;
+	byte const *ce_vertices = NULL;
+	unsigned long ce_size = 0;
 	struct structure_bsp const *structure_bsp;
+	struct structure_lightmap const *lightmaps;
+	struct structure_surface const *surfaces_block;
 	long vertex_size = rasterizer_geometry_get_vertex_size(_rasterizer_vertex_type_environment_compressed);
+	long lightmap_vertex_size = rasterizer_geometry_get_vertex_size(_rasterizer_vertex_type_environment_lightmap_compressed);
 	long lightmap_index;
 	int surfaces;
 	int filled = mesh->vertices && mesh->triangles && mesh->triangle_materials && mesh->materials;
 	long vertex_room = mesh->vertex_count, triangle_room = mesh->triangle_count, material_room = mesh->material_count;
 
 	mesh->vertex_count = mesh->triangle_count = mesh->opaque_count = mesh->material_count = mesh->left_out = 0;
-	/* (the loaded BSP alone, as the collision's: world_rt_source_bsp) */
-	if (bsp_index < 0 || bsp_index != world_rt_source_bsp())
+	structure_bsp = structure_bsp_resolve(bsp_index, &view, &cached, &ce_vertices, &ce_size);
+	if (!structure_bsp || structure_bsp->lightmaps.count <= 0 || structure_bsp->surfaces.count <= 0)
 		return 0;
-	structure_bsp = global_structure_bsp_get();
-	if (!structure_bsp || !structure_bsp->lightmaps.address || !structure_bsp->surfaces.address)
+	lightmaps = bsp_ptr(&view, cached, structure_bsp->lightmaps.address, structure_bsp->lightmaps.count,
+		sizeof(struct structure_lightmap));
+	surfaces_block = bsp_ptr(&view, cached, structure_bsp->surfaces.address, structure_bsp->surfaces.count,
+		sizeof(struct structure_surface));
+	if (!lightmaps || !surfaces_block)
 		return 0;
 	/* (the opaque materials, then the alpha-tested, then the transparent) */
 	for (surfaces = WORLD_RT_SURFACES_OPAQUE; surfaces <= WORLD_RT_SURFACES_TRANSPARENT; surfaces++)
 	{
+		unsigned long ce_offset = 0;
+
 		for (lightmap_index = 0; lightmap_index < structure_bsp->lightmaps.count; lightmap_index++)
 		{
-			struct structure_lightmap const *lightmap = TAG_BLOCK_GET_ELEMENT(&structure_bsp->lightmaps, lightmap_index,
-				struct structure_lightmap);
+			struct structure_lightmap const *lightmap = &lightmaps[lightmap_index];
+			struct structure_material const *materials = lightmap->materials.count > 0 ?
+				bsp_ptr(&view, cached, lightmap->materials.address, lightmap->materials.count,
+					sizeof(struct structure_material)) : NULL;
 			long material_index;
 
-			if (!lightmap->materials.address)
+			if (!materials)
 				continue;
 			for (material_index = 0; material_index < lightmap->materials.count; material_index++)
 			{
-				struct structure_material const *material = TAG_BLOCK_GET_ELEMENT(&lightmap->materials, material_index,
-					struct structure_material);
-				byte const *vertices = (byte const *)material->compressed_vertex_data.address;
+				struct structure_material const *material = &materials[material_index];
+				byte const *vertices = NULL;
+				byte const *lightmap_vertices;
+				unsigned long compressed_size = 0;
 				long surface_index, vertex_index, first_vertex = mesh->vertex_count;
 				long vertex_count = material->vertices.count;
+				long lightmap_vertex_count = material->lightmap_vertices.count;
 				boolean left_out;
-				int kind = material_surfaces(material, traced, &left_out);
+				int kind;
+
+				if (cached && ce_vertices)
+				{
+					unsigned long mat_bytes = 0;
+
+					if (vertex_count >= 0 && lightmap_vertex_count >= 0)
+					{
+						unsigned long env_bytes = (unsigned long)vertex_count * (unsigned long)vertex_size;
+						unsigned long lm_bytes = (unsigned long)lightmap_vertex_count * (unsigned long)lightmap_vertex_size;
+
+						if ((vertex_count == 0 || env_bytes / (unsigned long)vertex_size == (unsigned long)vertex_count) &&
+							(lightmap_vertex_count == 0 ||
+								lm_bytes / (unsigned long)lightmap_vertex_size == (unsigned long)lightmap_vertex_count) &&
+							env_bytes <= ce_size && lm_bytes <= ce_size - env_bytes)
+						{
+							mat_bytes = env_bytes + lm_bytes;
+						}
+					}
+					if (mat_bytes > 0 && ce_offset <= ce_size && mat_bytes <= ce_size - ce_offset)
+					{
+						vertices = ce_vertices + ce_offset;
+						compressed_size = mat_bytes;
+					}
+					ce_offset += mat_bytes;
+				}
+				else
+				{
+					compressed_size = material->compressed_vertex_data.size > 0 ?
+						(unsigned long)material->compressed_vertex_data.size : 0;
+					vertices = compressed_size > 0 ?
+						(byte const *)bsp_ptr(&view, cached, material->compressed_vertex_data.address, 1,
+							compressed_size) : NULL;
+				}
+				kind = material_surfaces(material, traced, &left_out);
 				/* (its lightmap vertices after its own, where it has them) */
-				byte const *lightmap_vertices = material->lightmap_vertices.count == vertex_count &&
-					material->compressed_vertex_data.size >= vertex_count * (vertex_size + 8) ?
+				lightmap_vertices = vertices && vertex_count > 0 && lightmap_vertex_count == vertex_count &&
+					compressed_size >= (unsigned long)vertex_count * (unsigned long)(vertex_size + lightmap_vertex_size) ?
 					vertices + vertex_count * vertex_size : NULL;
 
 				/* (a breakable pane's materials its own mesh's, which the scene
@@ -1307,7 +1438,7 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, i
 				/* (its compressed vertices there to read and its surfaces among
 				the BSP's: mod_lightmaps.c's material_readable) */
 				if (kind != surfaces || !vertices || vertex_count <= 0 ||
-					material->compressed_vertex_data.size < vertex_count * vertex_size ||
+					compressed_size < (unsigned long)vertex_count * (unsigned long)vertex_size ||
 					material->surface_count <= 0 || material->first_surface_index < 0 ||
 					material->first_surface_index > structure_bsp->surfaces.count - material->surface_count ||
 					mesh->material_count >= WORLD_RT_MATERIALS)
@@ -1355,8 +1486,8 @@ static long structure_mesh(short bsp_index, struct world_rt_source_mesh *mesh, i
 				mesh->vertex_count += vertex_count;
 				for (surface_index = 0; surface_index < material->surface_count; surface_index++)
 				{
-					struct structure_surface const *surface = TAG_BLOCK_GET_ELEMENT(&structure_bsp->surfaces,
-						material->first_surface_index + surface_index, struct structure_surface);
+					struct structure_surface const *surface =
+						&surfaces_block[material->first_surface_index + surface_index];
 					short corner;
 
 					if (surface->vertex_indices[0] >= vertex_count || surface->vertex_indices[1] >= vertex_count ||
@@ -1421,6 +1552,12 @@ static int model_part_add(struct world_rt_source_mesh *mesh, struct model const 
 			_world_rt_shader_environment_alpha_tested_bit) ? WORLD_RT_SURFACES_ALPHA_TESTED : WORLD_RT_SURFACES_OPAQUE;
 	else if (shader_type_is_transparent(shader->base.type) || shader->base.type != _world_rt_shader_type_model)
 		kind = WORLD_RT_SURFACES_TRANSPARENT;
+	else if (TEST_FLAG(((struct world_rt_shader_model const *)shader)->flags,
+		_world_rt_shader_model_alpha_blended_decal_bit))
+		/* (alpha-blended decals draw with ZWRITE=FALSE, ALPHATEST=FALSE and are
+		skipped by material_draw; tracing them in the BLAS causes self-shadowing
+		blotches over the hull beneath them) */
+		kind = WORLD_RT_SURFACES_TRANSPARENT;
 	else
 		kind = TEST_FLAG(((struct world_rt_shader_model const *)shader)->flags, _world_rt_shader_model_not_alpha_tested_bit) ?
 			WORLD_RT_SURFACES_OPAQUE : WORLD_RT_SURFACES_ALPHA_TESTED;
@@ -1465,6 +1602,22 @@ what it adds) */
 	scale[1] = model->base_map_scale.j != 0.0f ? model->base_map_scale.j : 1.0f;
 	if (filled)
 	{
+		byte const *local_nodes = NULL;
+		short local_node_count = 0;
+
+		if (TEST_FLAG(part->flags, _world_rt_model_part_local_nodes_bit))
+		{
+			byte const *mcc_nodes = NULL;
+			short mcc_count;
+
+			local_node_count = custom_edition_part_palette(vertex_buffer, &local_nodes);
+			mcc_count = mcc_cache_part_palette(vertex_buffer, &mcc_nodes);
+			if (mcc_count > 0 && mcc_nodes)
+			{
+				local_node_count = mcc_count;
+				local_nodes = mcc_nodes;
+			}
+		}
 		material_describe(reference->shader.index, &mesh->materials[mesh->material_count]);
 		mesh->materials[mesh->material_count].region = region;
 		/* (an environment shader on a model: drawn as a model's, its own
@@ -1508,14 +1661,24 @@ what it adds) */
 				node1 = in->nodes[1];
 				weight = in->node_weights[0];
 			}
-			/* (a part with its own node map, which this build's part doesn't
-			carry: held to the node its middle is on, as object_mesh.c holds
-			it) */
+			/* (Custom Edition / MCC / mod >44-bone parts carry a local node
+			palette mapping per-vertex indices to model node indices; remap
+			through that palette so RT/unified skinning matches raster 100%,
+			falling back to centroid_primary_node_index only when no palette
+			is available) */
 			if (TEST_FLAG(part->flags, _world_rt_model_part_local_nodes_bit))
 			{
-				node0 = node1 = VALID_INDEX(part->centroid_primary_node_index, node_count) ?
-					part->centroid_primary_node_index : 0;
-				weight = 1.0f;
+				if (local_nodes && local_node_count > 0)
+				{
+					node0 = VALID_INDEX(node0, local_node_count) ? (long)local_nodes[node0] : 0;
+					node1 = VALID_INDEX(node1, local_node_count) ? (long)local_nodes[node1] : node0;
+				}
+				else
+				{
+					node0 = node1 = VALID_INDEX(part->centroid_primary_node_index, node_count) ?
+						part->centroid_primary_node_index : 0;
+					weight = 1.0f;
+				}
 			}
 			if (!VALID_INDEX(node0, node_count))
 				node0 = 0;
@@ -1659,9 +1822,16 @@ static short world_rt_permutation_index(long definition, struct model const *mod
 	for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); region_index++)
 	{
 		struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index, struct model_region);
-		short permutation = object->object.region_permutations[region_index];
+		short permutation = (signed char)object->object.region_permutations[region_index];
 
-		if (region->permutations.count > 1 && permutation > 0 && permutation < region->permutations.count)
+		if (permutation == NONE)
+		{
+			/* (destroyed/omitted region: rasterizer skips it, models.c:471; do not
+			silently trace permutation 0 in RT) */
+			choice[region_index] = 0xFFu;
+			any = TRUE;
+		}
+		else if (region->permutations.count > 1 && permutation > 0 && permutation < region->permutations.count)
 		{
 			choice[region_index] = (unsigned char)permutation;
 			any = TRUE;
@@ -1715,7 +1885,7 @@ static short model_detail_region_geometry(struct model const *model, struct mode
 	struct model_region_permutation const *permutation;
 	short base = (short)(detail % WORLD_RT_DETAIL_STRIDE), index = choice[region_index];
 
-	if (region->permutations.count <= 0 || !region->permutations.address)
+	if (region->permutations.count <= 0 || !region->permutations.address || index == 0xFF)
 		return NONE;
 	if (index >= region->permutations.count)
 		index = 0;
@@ -1782,10 +1952,29 @@ static short world_rt_detail_at(long definition, long object_index, real pixels)
 
 short world_rt_source_detail(long definition, long object_index)
 {
+	real pixels = 0.0f;
+
+	if (object_index != NONE)
+	{
+		struct object_datum *object = object_try_and_get(object_index);
+
+		/* Lock bipeds (living and dead), vehicles, weapons, and (when not in
+		stock model detail) scenery to a single stable ordinary LOD (1000 px:
+		highest ordinary level, below close-up cutoffs) so moving units,
+		ragdolls, vehicles, weapons, and scenery/trees/rocks do not constantly
+		swap mesh ids, destroy/reallocate BLASes, force TLAS rebuilds, or
+		mismatch their raster geometry as the camera moves. */
+		if (object && (object->object.type == _object_type_biped ||
+			object->object.type == _object_type_vehicle ||
+			object->object.type == _object_type_weapon ||
+			(!halo_model_detail_stock() && object->object.type == _object_type_scenery)))
+			pixels = 1000.0f;
+		else
+			pixels = render_objects_port_level_of_detail_pixels(object_index);
+	}
 	/* (an object at its size on the screen; a view model at 0, as
 	first_person_weapons.c draws it) */
-	return world_rt_detail_at(definition, object_index,
-		object_index != NONE ? render_objects_port_level_of_detail_pixels(object_index) : 0.0f);
+	return world_rt_detail_at(definition, object_index, pixels);
 }
 
 short world_rt_source_detail_most(long definition, long object_index)
@@ -1803,6 +1992,15 @@ short world_rt_source_details(long definition, short *details, short maximum)
 
 	if (!model || !model->regions.address || !model->geometries.address)
 		return 0;
+	if (definition_is_model(definition))
+	{
+		if (maximum > 0)
+		{
+			details[0] = world_rt_source_detail(definition, NONE);
+			return 1;
+		}
+		return 0;
+	}
 	slot = world_rt_permutations_slot(definition, FALSE);
 	choices = slot >= 0 ? world_rt_permutations[slot].count : 1;
 	/* (each code world_rt_source_detail can give: each level and rules'
@@ -1822,8 +2020,47 @@ short world_rt_source_details(long definition, short *details, short maximum)
 long world_rt_source_definitions(long *definitions, long maximum)
 {
 	struct tag_iterator iterator;
-	long definition, count = 0;
+	struct game_globals *globals;
+	long definition, count = 0, existing;
+	short index;
 
+	/* Include first-person hands and weapon viewmodels first so weapon
+	switches never trigger mid-combat mesh or OMM builds. */
+	globals = scenario_get_game_globals();
+	for (index = 0; globals && index < (short)globals->first_person_interface.count; index++)
+	{
+		struct game_globals_first_person_interface const *fp = TAG_BLOCK_GET_ELEMENT(
+			&globals->first_person_interface, index, struct game_globals_first_person_interface);
+		long model_index = fp->hands.index;
+
+		if (!definition_is_model(model_index))
+			continue;
+		for (existing = 0; definitions && existing < count && existing < maximum; existing++)
+			if (definitions[existing] == model_index)
+				break;
+		if (definitions && existing < count && existing < maximum)
+			continue;
+		if (definitions && count < maximum)
+			definitions[count] = model_index;
+		count++;
+	}
+	tag_iterator_new(&iterator, WEAPON_DEFINITION_TAG);
+	while ((definition = tag_iterator_next(&iterator)) != NONE)
+	{
+		struct weapon_definition const *weapon = weapon_definition_get(definition);
+		long model_index = weapon ? weapon->weapon.interface_definition.first_person_model.index : NONE;
+
+		if (!definition_is_model(model_index))
+			continue;
+		for (existing = 0; definitions && existing < count && existing < maximum; existing++)
+			if (definitions[existing] == model_index)
+				break;
+		if (definitions && existing < count && existing < maximum)
+			continue;
+		if (definitions && count < maximum)
+			definitions[count] = model_index;
+		count++;
+	}
 	tag_iterator_new(&iterator, OBJECT_DEFINITION_TAG);
 	while ((definition = tag_iterator_next(&iterator)) != NONE)
 	{
@@ -2685,6 +2922,12 @@ static int source_glow(long shader_index, struct world_rt_source_shading const *
 {
 	struct shader *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
+	struct shader *glow_shader = shader;
+	struct
+	{
+		struct world_rt_shader_transparent base;
+		struct tag_block stages;
+	} shader_copy;
 	struct pixel_shader_definition program;
 	struct render_animation animation;
 	real_rgb_color colours[4];
@@ -2692,10 +2935,24 @@ static int source_glow(long shader_index, struct world_rt_source_shading const *
 	long bitmaps[4];
 	unsigned long map_flags;
 	short map_count;
-	int index;
+	int index, alpha_multiply_add = FALSE;
 
 	if (!shader)
 		return FALSE;
+	if ((shader->base.type == _world_rt_shader_type_transparent_generic ||
+		shader->base.type == _world_rt_shader_type_transparent_chicago) &&
+		((struct world_rt_shader_transparent const *)shader)->framebuffer_blend_function ==
+			WORLD_RT_FRAMEBUFFER_BLEND_ALPHA_MULTIPLY_ADD)
+	{
+		size_t copy_size = shader->base.type == _world_rt_shader_type_transparent_generic ?
+			sizeof(shader_copy) : sizeof(shader_copy.base) + 4;
+
+		memset(&shader_copy, 0, sizeof(shader_copy));
+		memcpy(&shader_copy, shader, copy_size);
+		shader_copy.base.framebuffer_blend_function = WORLD_RT_FRAMEBUFFER_BLEND_ADD;
+		glow_shader = (struct shader *)&shader_copy;
+		alpha_multiply_add = TRUE;
+	}
 	/* (an object's: its functions and change colours as drawn; none's,
 	functions 0 and white) */
 	for (index = 0; index < 4; index++)
@@ -2712,10 +2969,12 @@ static int source_glow(long shader_index, struct world_rt_source_shading const *
 	colour and a faded draw its whole light, not an object's of functions 0
 	and change colours white, which took the light of a fade-sourced glow
 	and the colour of a change-coloured one) */
-	map_count = rasterizer_transparent_glow(shader, shading ? &animation : NULL, game_time, &program, bitmaps,
+	map_count = rasterizer_transparent_glow(glow_shader, shading ? &animation : NULL, game_time, &program, bitmaps,
 		&map_flags, transforms, &fade);
 	if (map_count <= 0 || map_count > 4)
 		return FALSE;
+	if (alpha_multiply_add)
+		map_flags |= WORLD_RT_GLOW_FLAG_ALPHA_MULTIPLY_ADD;
 	glow->combiner_count = (unsigned int)program.combiner_count;
 	glow->final_abcd = (unsigned int)program.final_combiner_inputs_abcd;
 	glow->final_efg = (unsigned int)program.final_combiner_inputs_efg;
@@ -3286,4 +3545,1138 @@ int world_rt_source_material_frame(long shader_index, double game_time, struct w
 			(double)world_rt_periodic_mean(illumination->plasma_animation_function) * 255.0) & 0xff) << 24;
 	}
 	return 1;
+}
+
+/* ---------- interactive water wakes (world_rt.h) */
+
+#define WATER_WAKE_CACHE_SIZE 64u
+#define WATER_WAKE_MAX_AGE 3.5f
+#define WATER_WAKE_RANGE_SQ (64.0f * 64.0f)
+#define WATER_WAKE_KIND_BODY 0u
+#define WATER_WAKE_KIND_IMPACT 1u
+#define WATER_WAKE_KIND_EXPLOSION 2u
+#define WATER_WAKE_MAX_IMPACTS 16u
+#define WATER_WAKE_IMPACT_BURST_CAP 6u
+#define WATER_WAKE_IMPACT_MERGE_DIST_SQ (0.30f * 0.30f)
+#define WATER_WAKE_IMPACT_MERGE_AGE 0.08f
+#define WATER_WAKE_EXPLOSION_MERGE_DIST_SQ (1.20f * 1.20f)
+#define WATER_WAKE_EXPLOSION_MERGE_AGE 0.14f
+
+struct water_wake_tracker
+{
+	long object_id;
+	float last_pos[2];
+	double last_time;
+	int was_submerged;
+	int step_parity;
+};
+
+static struct water_wake_tracker water_wake_cache[WATER_WAKE_CACHE_SIZE];
+static struct world_rt_water_wake water_wakes[WORLD_RT_WATER_WAKES];
+static unsigned char water_wake_kind[WORLD_RT_WATER_WAKES];
+static unsigned int water_wake_count;
+static unsigned int water_wake_impact_burst_count;
+static int water_wake_initialized;
+static int water_wake_time_valid;
+static double water_wake_last_time;
+static long water_wake_last_identifier = -1;
+
+void world_rt_source_water_wakes_reset(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < WATER_WAKE_CACHE_SIZE; i++)
+	{
+		water_wake_cache[i].object_id = NONE;
+		water_wake_cache[i].last_pos[0] = 0.0f;
+		water_wake_cache[i].last_pos[1] = 0.0f;
+		water_wake_cache[i].last_time = 0.0;
+		water_wake_cache[i].was_submerged = 0;
+		water_wake_cache[i].step_parity = 0;
+	}
+	memset(water_wake_kind, 0, sizeof(water_wake_kind));
+	water_wake_count = 0;
+	water_wake_impact_burst_count = 0;
+	water_wake_initialized = 1;
+	water_wake_time_valid = 0;
+	water_wake_last_time = 0.0;
+	water_wake_last_identifier = -1;
+}
+
+static void water_wake_emit_kind(float x, float y, float z, float radius_scale, float strength,
+	float wave_speed, float foam_bias, unsigned char kind, float initial_age)
+{
+	unsigned int target = WORLD_RT_WATER_WAKES;
+	unsigned int i;
+	unsigned int impact_count = 0;
+
+	for (i = 0; i < water_wake_count; i++)
+	{
+		if (water_wake_kind[i] == WATER_WAKE_KIND_IMPACT)
+			impact_count++;
+	}
+
+	if (kind == WATER_WAKE_KIND_IMPACT)
+	{
+		if (impact_count >= WATER_WAKE_MAX_IMPACTS || water_wake_count >= WORLD_RT_WATER_WAKES)
+		{
+			float oldest_age = -1.0f;
+
+			for (i = 0; i < water_wake_count; i++)
+			{
+				if (water_wake_kind[i] == WATER_WAKE_KIND_IMPACT && water_wakes[i].age > oldest_age)
+				{
+					oldest_age = water_wakes[i].age;
+					target = i;
+				}
+			}
+			if (target >= WORLD_RT_WATER_WAKES)
+				return;
+		}
+		else
+		{
+			target = water_wake_count++;
+		}
+	}
+	else if (water_wake_count >= WORLD_RT_WATER_WAKES)
+	{
+		float oldest_age = -1.0f;
+
+		/* reclaim oldest small projectile impact first so biped, vehicle, and
+		explosion wakes are never starved by gunfire */
+		for (i = 0; i < water_wake_count; i++)
+		{
+			if (water_wake_kind[i] == WATER_WAKE_KIND_IMPACT && water_wakes[i].age > oldest_age)
+			{
+				oldest_age = water_wakes[i].age;
+				target = i;
+			}
+		}
+		if (target >= WORLD_RT_WATER_WAKES)
+		{
+			oldest_age = -1.0f;
+			target = 0;
+			for (i = 0; i < water_wake_count; i++)
+			{
+				if (water_wakes[i].age > oldest_age)
+				{
+					oldest_age = water_wakes[i].age;
+					target = i;
+				}
+			}
+		}
+	}
+	else
+	{
+		target = water_wake_count++;
+	}
+
+	water_wakes[target].pos[0] = x;
+	water_wakes[target].pos[1] = y;
+	water_wakes[target].pos[2] = z;
+	water_wakes[target].age = initial_age;
+	water_wakes[target].radius_scale = radius_scale;
+	water_wakes[target].strength = strength;
+	water_wakes[target].wave_speed = wave_speed;
+	water_wakes[target].foam_bias = foam_bias;
+	water_wake_kind[target] = kind;
+}
+
+static void water_wake_emit(float x, float y, float z, float radius_scale, float strength,
+	float wave_speed, float foam_bias)
+{
+	water_wake_emit_kind(x, y, z, radius_scale, strength, wave_speed, foam_bias,
+		WATER_WAKE_KIND_BODY, 0.02f);
+}
+
+void halo_world_rt_water_impact(float x, float y, float z, float strength, float radius)
+{
+	float cam_dx, cam_dy, cam_dz;
+	float wave_speed, foam_bias;
+	int is_explosion;
+	unsigned char kind;
+	unsigned int i;
+
+	if (!water_wake_initialized || !water_wake_time_valid || !global_structure_bsp_get())
+		return;
+	if (!(strength > 1.0e-3f) || !(radius > 1.0e-3f))
+		return;
+
+	cam_dx = x - render.camera.position.x;
+	cam_dy = y - render.camera.position.y;
+	cam_dz = z - render.camera.position.z;
+	if (cam_dx * cam_dx + cam_dy * cam_dy + cam_dz * cam_dz > WATER_WAKE_RANGE_SQ)
+		return;
+
+	if (radius < 0.35f)
+		radius = 0.35f;
+	if (radius > 2.60f)
+		radius = 2.60f;
+	if (strength < 0.15f)
+		strength = 0.15f;
+	if (strength > 1.60f)
+		strength = 1.60f;
+
+	is_explosion = (radius >= 1.35f || strength >= 0.95f);
+	kind = is_explosion ? WATER_WAKE_KIND_EXPLOSION : WATER_WAKE_KIND_IMPACT;
+
+	wave_speed = 1.25f + 0.85f * radius + 0.30f * strength;
+	if (wave_speed < 1.30f)
+		wave_speed = 1.30f;
+	if (wave_speed > 3.80f)
+		wave_speed = 3.80f;
+
+	foam_bias = 0.75f + 0.75f * strength;
+	if (foam_bias < 0.75f)
+		foam_bias = 0.75f;
+	if (foam_bias > 2.00f)
+		foam_bias = 2.00f;
+
+	if (is_explosion)
+	{
+		for (i = 0; i < water_wake_count; i++)
+		{
+			float dx, dy, dz;
+
+			if (water_wakes[i].age > WATER_WAKE_EXPLOSION_MERGE_AGE)
+				continue;
+			if (water_wake_kind[i] != WATER_WAKE_KIND_EXPLOSION &&
+				water_wake_kind[i] != WATER_WAKE_KIND_IMPACT)
+				continue;
+			dz = z - water_wakes[i].pos[2];
+			if (dz < -0.75f || dz > 0.75f)
+				continue;
+			dx = x - water_wakes[i].pos[0];
+			dy = y - water_wakes[i].pos[1];
+			if (dx * dx + dy * dy > WATER_WAKE_EXPLOSION_MERGE_DIST_SQ)
+				continue;
+
+			if (water_wake_kind[i] == WATER_WAKE_KIND_EXPLOSION)
+			{
+				if (radius > water_wakes[i].radius_scale)
+					water_wakes[i].radius_scale = radius;
+				if (strength > water_wakes[i].strength)
+					water_wakes[i].strength = strength;
+				if (wave_speed > water_wakes[i].wave_speed)
+					water_wakes[i].wave_speed = wave_speed;
+				if (foam_bias > water_wakes[i].foam_bias)
+					water_wakes[i].foam_bias = foam_bias;
+				if (water_wakes[i].age > 0.01f)
+					water_wakes[i].age = 0.01f;
+			}
+			else
+			{
+				/* upgrade fresh projectile entry splash into its explosion shockwave */
+				water_wakes[i].pos[0] = x;
+				water_wakes[i].pos[1] = y;
+				water_wakes[i].pos[2] = z;
+				water_wakes[i].age = 0.01f;
+				water_wakes[i].radius_scale = radius;
+				water_wakes[i].strength = strength;
+				water_wakes[i].wave_speed = wave_speed;
+				water_wakes[i].foam_bias = foam_bias;
+				water_wake_kind[i] = WATER_WAKE_KIND_EXPLOSION;
+			}
+			return;
+		}
+	}
+	else
+	{
+		for (i = 0; i < water_wake_count; i++)
+		{
+			float dx, dy, dz;
+
+			if (water_wakes[i].age > WATER_WAKE_IMPACT_MERGE_AGE)
+				continue;
+			if (water_wake_kind[i] == WATER_WAKE_KIND_BODY)
+				continue;
+			dz = z - water_wakes[i].pos[2];
+			if (dz < -0.75f || dz > 0.75f)
+				continue;
+			dx = x - water_wakes[i].pos[0];
+			dy = y - water_wakes[i].pos[1];
+			if (dx * dx + dy * dy > WATER_WAKE_IMPACT_MERGE_DIST_SQ)
+				continue;
+
+			if (water_wake_kind[i] == WATER_WAKE_KIND_IMPACT)
+			{
+				float merged_strength = water_wakes[i].strength + 0.25f * strength;
+				float merged_foam = water_wakes[i].foam_bias + 0.18f;
+
+				if (merged_strength > 0.75f)
+					merged_strength = 0.75f;
+				if (merged_foam > 1.65f)
+					merged_foam = 1.65f;
+				water_wakes[i].strength = merged_strength;
+				water_wakes[i].foam_bias = merged_foam;
+				if (radius > water_wakes[i].radius_scale)
+					water_wakes[i].radius_scale = radius;
+			}
+			return;
+		}
+
+		if (water_wake_impact_burst_count >= WATER_WAKE_IMPACT_BURST_CAP)
+			return;
+		if (water_wake_impact_burst_count >= 2u)
+		{
+			strength *= 0.80f;
+			if (strength < 0.20f)
+				strength = 0.20f;
+		}
+		water_wake_impact_burst_count++;
+	}
+
+	water_wake_emit_kind(x, y, z, radius, strength, wave_speed, foam_bias, kind, 0.01f);
+}
+
+unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsigned int maximum)
+{
+	struct object_iterator iterator;
+	struct object_datum *obj;
+	double now;
+	float dt;
+	long cur_identifier;
+	unsigned int i, out_count, copy_count;
+
+	if (!water_wake_initialized)
+		world_rt_source_water_wakes_reset();
+	if (!global_structure_bsp_get() || !object_header_data || !object_header_data->valid)
+	{
+		if (water_wake_count)
+			world_rt_source_water_wakes_reset();
+		return 0;
+	}
+
+	cur_identifier = (long)(unsigned short)object_header_data->next_identifier;
+	if (water_wake_last_identifier >= 0 && cur_identifier < water_wake_last_identifier)
+		world_rt_source_water_wakes_reset();
+	water_wake_last_identifier = cur_identifier;
+
+	now = world_rt_source_game_time();
+	if (!water_wake_time_valid)
+	{
+		water_wake_last_time = now;
+		water_wake_time_valid = 1;
+		dt = 0.0f;
+	}
+	else if (now < water_wake_last_time - 0.5 || now > water_wake_last_time + 5.0)
+	{
+		world_rt_source_water_wakes_reset();
+		water_wake_last_time = now;
+		water_wake_time_valid = 1;
+		water_wake_last_identifier = cur_identifier;
+		dt = 0.0f;
+	}
+	else
+	{
+		dt = (float)(now - water_wake_last_time);
+		if (dt < 0.0f)
+			dt = 0.0f;
+		if (dt > 0.1f)
+			dt = 0.1f;
+		water_wake_last_time = now;
+	}
+
+	/* advance active wakes and retire expired rings */
+	water_wake_impact_burst_count = 0;
+	out_count = 0;
+	for (i = 0; i < water_wake_count; i++)
+	{
+		water_wakes[i].age += dt;
+		if (water_wakes[i].age <= WATER_WAKE_MAX_AGE)
+		{
+			if (out_count != i)
+			{
+				water_wakes[out_count] = water_wakes[i];
+				water_wake_kind[out_count] = water_wake_kind[i];
+			}
+			out_count++;
+		}
+	}
+	water_wake_count = out_count;
+
+	object_iterator_new(&iterator,
+		_object_mask_biped | _object_mask_vehicle |
+		_object_mask_equipment | _object_mask_garbage, 0);
+	while ((obj = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		real_point3d pos;
+		float cam_dx, cam_dy, cam_dz;
+		float water_depth, water_z;
+		float fwd_x = 1.0f, fwd_y = 0.0f, left_x = 0.0f, left_y = 1.0f;
+		float wheel_x[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		float wheel_y[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		int wheel_sub[4] = { 0, 0, 0, 0 };
+		int sub_wheels = 0;
+		int submerged = 0;
+		short type;
+		struct water_wake_tracker *entry;
+		float dx, dy, dist_xy, dt_obj, vel_xy, move_v_xy, v_xy, strength;
+
+		if (obj->object.parent_object_index != NONE || obj->object.location.cluster_index == NONE)
+			continue;
+		pos = obj->object.position;
+		cam_dx = pos.x - render.camera.position.x;
+		cam_dy = pos.y - render.camera.position.y;
+		cam_dz = pos.z - render.camera.position.z;
+		if (cam_dx * cam_dx + cam_dy * cam_dy + cam_dz * cam_dz > WATER_WAKE_RANGE_SQ)
+			continue;
+
+		type = obj->object.type;
+		if (type == _object_type_biped)
+		{
+			water_depth = scenario_location_water_depth(&obj->object.location, &pos);
+			submerged = (water_depth > 0.0f && water_depth < 1.6f);
+			water_z = pos.z + water_depth;
+		}
+		else if (type == _object_type_vehicle)
+		{
+			real_vector3d fwd = obj->object.forward;
+			real_vector3d up = obj->object.up;
+			real_vector3d left;
+			real_point3d hull_p;
+			float flen, llen, drop_z, center_wd;
+			float best_depth, best_z;
+			int wi;
+			static const float wheel_f[4] = { 0.72f, 0.72f, -0.72f, -0.72f };
+			static const float wheel_l[4] = { 0.52f, -0.52f, 0.52f, -0.52f };
+
+			flen = sqrtf(fwd.i * fwd.i + fwd.j * fwd.j + fwd.k * fwd.k);
+			if (flen > 1.0e-4f)
+			{
+				fwd.i /= flen;
+				fwd.j /= flen;
+				fwd.k /= flen;
+			}
+			else
+			{
+				fwd.i = 1.0f;
+				fwd.j = 0.0f;
+				fwd.k = 0.0f;
+			}
+			left.i = up.j * fwd.k - up.k * fwd.j;
+			left.j = up.k * fwd.i - up.i * fwd.k;
+			left.k = up.i * fwd.j - up.j * fwd.i;
+			llen = sqrtf(left.i * left.i + left.j * left.j + left.k * left.k);
+			if (llen > 1.0e-4f)
+			{
+				left.i /= llen;
+				left.j /= llen;
+				left.k /= llen;
+			}
+			else
+			{
+				left.i = -fwd.j;
+				left.j = fwd.i;
+				left.k = 0.0f;
+			}
+			fwd_x = fwd.i;
+			fwd_y = fwd.j;
+			left_x = left.i;
+			left_y = left.j;
+
+			/* Probe at actual tire/hull waterline height (~0.42 wu below chassis COM, always downward
+			even if flipped) so Warthogs in ankle-to-knee-deep beach water register submerged while
+			dry-beach vehicles remain cleanly unsubmerged. */
+			drop_z = up.k >= 0.0f ? (0.42f * up.k) : (-0.42f * up.k);
+			if (drop_z < 0.28f)
+				drop_z = 0.28f;
+			hull_p = pos;
+			hull_p.z -= drop_z * 0.85f;
+			center_wd = scenario_location_water_depth(&obj->object.location, &hull_p);
+			best_depth = center_wd;
+			best_z = hull_p.z + center_wd;
+			for (wi = 0; wi < 4; wi++)
+			{
+				real_point3d wp;
+				float wd;
+
+				wp.x = pos.x + wheel_f[wi] * fwd.i + wheel_l[wi] * left.i;
+				wp.y = pos.y + wheel_f[wi] * fwd.j + wheel_l[wi] * left.j;
+				wp.z = pos.z + wheel_f[wi] * fwd.k + wheel_l[wi] * left.k - drop_z;
+				wheel_x[wi] = wp.x;
+				wheel_y[wi] = wp.y;
+				wd = scenario_location_water_depth(&obj->object.location, &wp);
+				if (wd > 0.0f && wd < 2.2f)
+				{
+					wheel_sub[wi] = 1;
+					sub_wheels++;
+					if (wd > best_depth || !(best_depth > 0.0f && best_depth < 2.2f))
+					{
+						best_depth = wd;
+						best_z = wp.z + wd;
+					}
+				}
+			}
+			water_depth = best_depth;
+			water_z = best_z;
+			submerged = (sub_wheels > 0) || (center_wd > 0.0f && center_wd < 2.2f);
+		}
+		else
+		{
+			water_depth = scenario_location_water_depth(&obj->object.location, &pos);
+			submerged = (water_depth > 0.0f && water_depth < 1.2f);
+			water_z = pos.z + water_depth;
+		}
+
+		entry = &water_wake_cache[(unsigned int)iterator.index & (WATER_WAKE_CACHE_SIZE - 1u)];
+		if (entry->object_id != iterator.index)
+		{
+			entry->object_id = iterator.index;
+			entry->last_pos[0] = pos.x;
+			entry->last_pos[1] = pos.y;
+			entry->last_time = now;
+			entry->was_submerged = submerged;
+			entry->step_parity = 0;
+			continue;
+		}
+
+		dx = pos.x - entry->last_pos[0];
+		dy = pos.y - entry->last_pos[1];
+		dist_xy = sqrtf(dx * dx + dy * dy);
+		dt_obj = (float)(now - entry->last_time);
+		if (dt_obj < 0.0f)
+			dt_obj = 0.0f;
+		vel_xy = sqrtf(
+			obj->object.translational_velocity.i * obj->object.translational_velocity.i +
+			obj->object.translational_velocity.j * obj->object.translational_velocity.j) * 30.0f;
+		move_v_xy = dt_obj > 1.0e-3f ? (dist_xy / dt_obj) : 0.0f;
+		v_xy = vel_xy > move_v_xy ? vel_xy : move_v_xy;
+
+		if (type == _object_type_biped)
+		{
+			if (submerged)
+			{
+				if (!entry->was_submerged)
+				{
+					water_wake_emit(pos.x, pos.y, water_z, 0.55f, 0.95f, 1.95f, 0.85f);
+					entry->last_pos[0] = pos.x;
+					entry->last_pos[1] = pos.y;
+					entry->last_time = now;
+				}
+				else if (dist_xy >= 0.22f && dt_obj >= 0.055f)
+				{
+					float dir_x, dir_y, perp_x, perp_y, side_sign;
+					float foot_x, foot_y, speed_t, radius, wave_speed, foam_bias;
+					float vx, vy, vlen;
+
+					if (dist_xy > 1.0e-3f)
+					{
+						dir_x = dx / dist_xy;
+						dir_y = dy / dist_xy;
+					}
+					else
+					{
+						vx = obj->object.translational_velocity.i;
+						vy = obj->object.translational_velocity.j;
+						vlen = sqrtf(vx * vx + vy * vy);
+						if (vlen > 1.0e-4f)
+						{
+							dir_x = vx / vlen;
+							dir_y = vy / vlen;
+						}
+						else
+						{
+							dir_x = 1.0f;
+							dir_y = 0.0f;
+						}
+					}
+					perp_x = -dir_y;
+					perp_y = dir_x;
+					side_sign = (entry->step_parity & 1) ? 1.0f : -1.0f;
+					entry->step_parity++;
+
+					/* alternating left/right footstep offset along stride axis */
+					foot_x = pos.x + perp_x * (0.085f * side_sign) - dir_x * 0.04f;
+					foot_y = pos.y + perp_y * (0.085f * side_sign) - dir_y * 0.04f;
+
+					speed_t = v_xy / 2.2f;
+					if (speed_t < 0.0f)
+						speed_t = 0.0f;
+					if (speed_t > 1.0f)
+						speed_t = 1.0f;
+
+					radius = 0.34f + 0.14f * speed_t;
+					strength = 0.32f + 0.48f * v_xy;
+					if (strength < 0.32f)
+						strength = 0.32f;
+					if (strength > 1.05f)
+						strength = 1.05f;
+					wave_speed = 1.15f + 0.35f * speed_t;
+					foam_bias = 0.18f + 0.16f * speed_t;
+
+					water_wake_emit(foot_x, foot_y, water_z, radius, strength, wave_speed, foam_bias);
+					entry->last_pos[0] = pos.x;
+					entry->last_pos[1] = pos.y;
+					entry->last_time = now;
+				}
+				else if (dt_obj >= 0.65f)
+				{
+					water_wake_emit(pos.x, pos.y, water_z, 0.32f, 0.18f, 0.85f, 0.03f);
+					entry->last_pos[0] = pos.x;
+					entry->last_pos[1] = pos.y;
+					entry->last_time = now;
+				}
+			}
+			else
+			{
+				entry->last_pos[0] = pos.x;
+				entry->last_pos[1] = pos.y;
+			}
+		}
+		else if (type == _object_type_vehicle)
+		{
+			if (submerged)
+			{
+				if (v_xy > 0.08f && (!entry->was_submerged || (dist_xy >= 0.28f && dt_obj >= 0.050f) || dt_obj >= 0.085f))
+				{
+					int parity = entry->step_parity++;
+					int li = -1, ri = -1;
+					float v_norm = v_xy / 4.2f;
+					float radius, wave_speed, foam_bias;
+
+					if (v_norm < 0.0f)
+						v_norm = 0.0f;
+					if (v_norm > 1.0f)
+						v_norm = 1.0f;
+
+					radius = 0.54f + 0.36f * v_norm;
+					strength = 0.65f + 0.58f * v_xy;
+					if (strength < 0.65f)
+						strength = 0.65f;
+					if (strength > 1.75f)
+						strength = 1.75f;
+					wave_speed = 1.55f + 0.95f * v_norm;
+					foam_bias = 0.80f + 0.85f * v_norm;
+
+					/* Alternate between rear and front submerged tire pairs so all submerged wheels
+					churn visible twin V-wakes; fall back to twin stern wakes for hull/hover craft. */
+					if ((parity & 1) == 0)
+					{
+						li = wheel_sub[2] ? 2 : (wheel_sub[0] ? 0 : -1);
+						ri = wheel_sub[3] ? 3 : (wheel_sub[1] ? 1 : -1);
+					}
+					else
+					{
+						li = wheel_sub[0] ? 0 : (wheel_sub[2] ? 2 : -1);
+						ri = wheel_sub[1] ? 1 : (wheel_sub[3] ? 3 : -1);
+					}
+					if (li >= 0 || ri >= 0)
+					{
+						if (li >= 0)
+							water_wake_emit(wheel_x[li], wheel_y[li], water_z, radius, strength, wave_speed, foam_bias);
+						if (ri >= 0)
+							water_wake_emit(wheel_x[ri], wheel_y[ri], water_z, radius, strength, wave_speed, foam_bias);
+					}
+					else
+					{
+						float lx = pos.x - 0.60f * fwd_x + 0.52f * left_x;
+						float ly = pos.y - 0.60f * fwd_y + 0.52f * left_y;
+						float rx = pos.x - 0.60f * fwd_x - 0.52f * left_x;
+						float ry = pos.y - 0.60f * fwd_y - 0.52f * left_y;
+
+						water_wake_emit(lx, ly, water_z, radius, strength, wave_speed, foam_bias);
+						water_wake_emit(rx, ry, water_z, radius, strength, wave_speed, foam_bias);
+					}
+					if (v_xy > 0.85f && ((parity & 1) == 0))
+					{
+						float bx = pos.x + 0.78f * fwd_x;
+						float by = pos.y + 0.78f * fwd_y;
+
+						water_wake_emit(bx, by, water_z, 0.46f + 0.16f * v_norm, strength * 0.65f,
+							wave_speed * 0.95f, foam_bias * 0.85f);
+					}
+					entry->last_pos[0] = pos.x;
+					entry->last_pos[1] = pos.y;
+					entry->last_time = now;
+				}
+				else if (!entry->was_submerged)
+				{
+					water_wake_emit(pos.x, pos.y, water_z, 0.90f, 1.25f, 2.25f, 1.05f);
+					entry->last_pos[0] = pos.x;
+					entry->last_pos[1] = pos.y;
+					entry->last_time = now;
+				}
+				else if (dt_obj >= 0.42f)
+				{
+					/* Gentle meniscus contact ripples lapping around submerged tires/hull while idling. */
+					float rx = pos.x;
+					float ry = pos.y;
+					int k, pick = entry->step_parity++;
+
+					if (sub_wheels > 0)
+					{
+						for (k = 0; k < 4; k++)
+						{
+							int wi = (pick + k) & 3;
+							if (wheel_sub[wi])
+							{
+								rx = wheel_x[wi];
+								ry = wheel_y[wi];
+								break;
+							}
+						}
+					}
+					water_wake_emit(rx, ry, water_z, 0.40f, 0.32f, 0.82f, 0.06f);
+					entry->last_pos[0] = pos.x;
+					entry->last_pos[1] = pos.y;
+					entry->last_time = now;
+				}
+			}
+			else
+			{
+				entry->last_pos[0] = pos.x;
+				entry->last_pos[1] = pos.y;
+			}
+		}
+		else
+		{
+			if (submerged && !entry->was_submerged)
+			{
+				water_wake_emit(pos.x, pos.y, water_z, 0.85f, 1.45f, 2.7f, 1.6f);
+				entry->last_pos[0] = pos.x;
+				entry->last_pos[1] = pos.y;
+				entry->last_time = now;
+			}
+			else if (!submerged)
+			{
+				entry->last_pos[0] = pos.x;
+				entry->last_pos[1] = pos.y;
+			}
+		}
+		entry->was_submerged = submerged;
+	}
+
+	copy_count = water_wake_count;
+	if (copy_count > maximum)
+		copy_count = maximum;
+	if (wakes && copy_count)
+		memcpy(wakes, water_wakes, copy_count * sizeof(wakes[0]));
+	return copy_count;
+}
+
+int world_rt_source_weather(struct world_rt_weather *weather)
+{
+	struct weather_particle_port_state state;
+
+	if (!weather)
+		return 0;
+	memset(weather, 0, sizeof(*weather));
+	if (!weather_particle_systems_port_state(&state) || state.kind == _weather_particle_port_none)
+		return 0;
+	weather->kind = state.kind;
+	weather->precip_intensity = state.precip_intensity;
+	weather->surface_intensity = state.surface_intensity;
+	weather->fall_speed = state.fall_speed;
+	weather->wind[0] = state.wind[0];
+	weather->wind[1] = state.wind[1];
+	weather->wind[2] = state.wind[2];
+	weather->flake_size = state.flake_size;
+	weather->tint[0] = state.tint[0];
+	weather->tint[1] = state.tint[1];
+	weather->tint[2] = state.tint[2];
+	weather->ripple_rate = state.ripple_rate;
+	weather->flags = (state.flags & _weather_particle_port_flag_visor) ? WORLD_RT_WEATHER_FLAG_VISOR : 0u;
+	return 1;
+}
+
+/* ---------- procedural 3D volumetric explosions & refractive shockwaves */
+
+#define BLAST_RANGE_SQ (180.0f * 180.0f)
+#define BLAST_DEDUP_DIST_SQ (0.65f * 0.65f)
+#define BLAST_DEDUP_AGE 0.08f
+
+static struct world_rt_blast rt_blasts[WORLD_RT_BLASTS];
+static unsigned int rt_blast_count;
+static int rt_blast_initialized;
+static int rt_blast_time_valid;
+static double rt_blast_last_time;
+static long rt_blast_last_identifier = -1;
+static unsigned int rt_blast_seed_seq = 1u;
+
+static int rt_blast_test_parsed;
+static int rt_blast_test_mode = -1;
+static float rt_blast_test_age = 0.18f;
+static unsigned int rt_blast_test_loop;
+
+static int blast_ascii_lower(int c)
+{
+	if (c >= 'A' && c <= 'Z')
+		return c + ('a' - 'A');
+	return c;
+}
+
+static int blast_stristr(char const *haystack, char const *needle)
+{
+	char const *h;
+	char const *n;
+	char const *p;
+
+	if (!haystack || !needle || !*needle)
+		return 0;
+	for (h = haystack; *h; h++)
+	{
+		p = h;
+		n = needle;
+		while (*p && *n && blast_ascii_lower((unsigned char)*p) == blast_ascii_lower((unsigned char)*n))
+		{
+			p++;
+			n++;
+		}
+		if (!*n)
+			return 1;
+	}
+	return 0;
+}
+
+static int blast_streqi(char const *a, char const *b)
+{
+	if (!a || !b)
+		return 0;
+	while (*a && *b)
+	{
+		if (blast_ascii_lower((unsigned char)*a) != blast_ascii_lower((unsigned char)*b))
+			return 0;
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+static unsigned int blast_classify(char const *effect_name, char const *damage_name, float cutoff_radius)
+{
+	if (blast_stristr(effect_name, "needler") || blast_stristr(damage_name, "needler") ||
+		blast_stristr(effect_name, "super_detonation") || blast_stristr(damage_name, "super_detonation"))
+		return WORLD_RT_BLAST_NEEDLER;
+	if (blast_stristr(effect_name, "fuel_rod") || blast_stristr(damage_name, "fuel_rod") ||
+		blast_stristr(effect_name, "fuel rod") || blast_stristr(damage_name, "fuel rod") ||
+		blast_stristr(effect_name, "hunter") || blast_stristr(damage_name, "hunter") ||
+		blast_stristr(effect_name, "plasma_cannon") || blast_stristr(damage_name, "plasma_cannon"))
+		return WORLD_RT_BLAST_FUEL_ROD;
+	if (blast_stristr(effect_name, "wraith") || blast_stristr(damage_name, "wraith") ||
+		blast_stristr(effect_name, "mortar") || blast_stristr(damage_name, "mortar"))
+		return WORLD_RT_BLAST_WRAITH;
+	if (blast_stristr(effect_name, "plasma") || blast_stristr(damage_name, "plasma"))
+		return WORLD_RT_BLAST_PLASMA;
+	if (blast_stristr(effect_name, "destruction") || blast_stristr(damage_name, "destruction") ||
+		cutoff_radius >= 4.5f)
+		return WORLD_RT_BLAST_VEHICLE;
+	return WORLD_RT_BLAST_FIRE;
+}
+
+static void blast_params_for(unsigned int kind, float cutoff_radius, float damage_upper,
+	float *out_radius, float *out_duration)
+{
+	float r;
+	float dur;
+
+	r = 0.55f + 0.42f * cutoff_radius;
+	if (damage_upper > 120.0f)
+		r *= 1.08f;
+
+	switch (kind)
+	{
+		case WORLD_RT_BLAST_VEHICLE:
+			r *= 1.25f;
+			if (r < 1.35f) r = 1.35f;
+			if (r > 4.20f) r = 4.20f;
+			dur = 2.15f + 0.22f * r;
+			if (dur < 2.25f) dur = 2.25f;
+			if (dur > 3.20f) dur = 3.20f;
+			break;
+		case WORLD_RT_BLAST_WRAITH:
+			r *= 1.10f;
+			if (r < 1.05f) r = 1.05f;
+			if (r > 3.40f) r = 3.40f;
+			dur = 1.45f + 0.18f * r;
+			if (dur < 1.45f) dur = 1.45f;
+			if (dur > 2.30f) dur = 2.30f;
+			break;
+		case WORLD_RT_BLAST_NEEDLER:
+			r *= 0.80f;
+			if (r < 0.60f) r = 0.60f;
+			if (r > 1.65f) r = 1.65f;
+			dur = 0.85f + 0.12f * r;
+			if (dur < 0.85f) dur = 0.85f;
+			if (dur > 1.30f) dur = 1.30f;
+			break;
+		case WORLD_RT_BLAST_PLASMA:
+			r *= 0.92f;
+			if (r < 0.70f) r = 0.70f;
+			if (r > 2.40f) r = 2.40f;
+			dur = 1.05f + 0.14f * r;
+			if (dur < 1.05f) dur = 1.05f;
+			if (dur > 1.70f) dur = 1.70f;
+			break;
+		case WORLD_RT_BLAST_FUEL_ROD:
+			r *= 0.95f;
+			if (r < 0.75f) r = 0.75f;
+			if (r > 2.60f) r = 2.60f;
+			dur = 1.20f + 0.15f * r;
+			if (dur < 1.15f) dur = 1.15f;
+			if (dur > 1.85f) dur = 1.85f;
+			break;
+		default:
+			if (r < 0.75f) r = 0.75f;
+			if (r > 3.20f) r = 3.20f;
+			dur = 1.35f + 0.16f * r;
+			if (dur < 1.35f) dur = 1.35f;
+			if (dur > 2.25f) dur = 2.25f;
+			break;
+	}
+	*out_radius = r;
+	*out_duration = dur;
+}
+
+void world_rt_source_blasts_reset(void)
+{
+	memset(rt_blasts, 0, sizeof(rt_blasts));
+	rt_blast_count = 0;
+	rt_blast_initialized = 1;
+	rt_blast_time_valid = 0;
+	rt_blast_last_time = 0.0;
+	rt_blast_last_identifier = -1;
+	rt_blast_test_age = 0.18f;
+	rt_blast_test_loop = 0u;
+}
+
+void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
+	char const *effect_name, char const *damage_name)
+{
+	float cam_dx, cam_dy, cam_dz;
+	float radius, duration;
+	unsigned int kind;
+	unsigned int i, target;
+	unsigned int seed;
+
+	if (!rt_blast_initialized || !rt_blast_time_valid || !global_structure_bsp_get())
+		return;
+	if (!(cutoff_radius > 0.35f))
+		return;
+
+	cam_dx = x - render.camera.position.x;
+	cam_dy = y - render.camera.position.y;
+	cam_dz = z - render.camera.position.z;
+	if (cam_dx * cam_dx + cam_dy * cam_dy + cam_dz * cam_dz > BLAST_RANGE_SQ)
+		return;
+
+	kind = blast_classify(effect_name, damage_name, cutoff_radius);
+	blast_params_for(kind, cutoff_radius, damage_upper, &radius, &duration);
+
+	/* Deduplicate multi-part damage events from the same detonation: keep the
+	larger radius/duration and upgrade generic FIRE to a specific kind */
+	for (i = 0; i < rt_blast_count; i++)
+	{
+		float dx, dy, dz;
+
+		if (rt_blasts[i].age >= BLAST_DEDUP_AGE)
+			continue;
+		dx = x - rt_blasts[i].pos[0];
+		dy = y - rt_blasts[i].pos[1];
+		dz = z - rt_blasts[i].pos[2];
+		if (dx * dx + dy * dy + dz * dz >= BLAST_DEDUP_DIST_SQ)
+			continue;
+
+		if (radius > rt_blasts[i].radius)
+			rt_blasts[i].radius = radius;
+		if (duration > rt_blasts[i].duration)
+			rt_blasts[i].duration = duration;
+		if (rt_blasts[i].kind == WORLD_RT_BLAST_FIRE && kind != WORLD_RT_BLAST_FIRE)
+			rt_blasts[i].kind = kind;
+		if (rt_blasts[i].age > 0.008f)
+			rt_blasts[i].age = 0.008f;
+		return;
+	}
+
+	if (rt_blast_count < WORLD_RT_BLASTS)
+	{
+		target = rt_blast_count++;
+	}
+	else
+	{
+		float oldest_frac = -1.0f;
+
+		target = 0;
+		for (i = 0; i < rt_blast_count; i++)
+		{
+			float frac = rt_blasts[i].duration > 1.0e-3f ?
+				(rt_blasts[i].age / rt_blasts[i].duration) : 1.0f;
+
+			if (frac > oldest_frac)
+			{
+				oldest_frac = frac;
+				target = i;
+			}
+		}
+	}
+
+	seed = (rt_blast_seed_seq++) * 2654435761u;
+	seed ^= (unsigned int)((int)(x * 16.0f)) * 2246822519u;
+	seed ^= (unsigned int)((int)(y * 16.0f)) * 3266489917u;
+	seed ^= (unsigned int)((int)(z * 16.0f)) * 668265263u;
+	if (!seed)
+		seed = 1u;
+
+	rt_blasts[target].pos[0] = x;
+	rt_blasts[target].pos[1] = y;
+	rt_blasts[target].pos[2] = z;
+	rt_blasts[target].age = 0.008f;
+	rt_blasts[target].radius = radius;
+	rt_blasts[target].duration = duration;
+	rt_blasts[target].kind = kind;
+	rt_blasts[target].seed = seed;
+}
+
+static void blast_parse_test_env(void)
+{
+	char const *env;
+
+	if (rt_blast_test_parsed)
+		return;
+	rt_blast_test_parsed = 1;
+	env = getenv("HALO_TEST_BLAST");
+	if (!env || !*env || (env[0] == '0' && env[1] == '\0'))
+	{
+		rt_blast_test_mode = -1;
+		return;
+	}
+	if (blast_streqi(env, "plasma"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_PLASMA;
+	else if (blast_streqi(env, "fuel_rod") || blast_streqi(env, "fuelrod"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_FUEL_ROD;
+	else if (blast_streqi(env, "wraith") || blast_streqi(env, "mortar"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_WRAITH;
+	else if (blast_streqi(env, "needler"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_NEEDLER;
+	else if (blast_streqi(env, "vehicle"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_VEHICLE;
+	else if (blast_streqi(env, "cycle") || blast_streqi(env, "all"))
+		rt_blast_test_mode = 6;
+	else
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_FIRE;
+}
+
+unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int maximum)
+{
+	double now;
+	float dt;
+	long cur_identifier;
+	unsigned int i, out_count, copy_count;
+
+	if (!rt_blast_initialized)
+		world_rt_source_blasts_reset();
+	if (!global_structure_bsp_get() || !object_header_data || !object_header_data->valid)
+	{
+		if (rt_blast_count)
+			world_rt_source_blasts_reset();
+		return 0;
+	}
+
+	cur_identifier = (long)(unsigned short)object_header_data->next_identifier;
+	if (rt_blast_last_identifier >= 0 && cur_identifier < rt_blast_last_identifier)
+		world_rt_source_blasts_reset();
+	rt_blast_last_identifier = cur_identifier;
+
+	now = world_rt_source_game_time();
+	if (!rt_blast_time_valid)
+	{
+		rt_blast_last_time = now;
+		rt_blast_time_valid = 1;
+		dt = 0.0f;
+	}
+	else if (now < rt_blast_last_time - 0.5 || now > rt_blast_last_time + 5.0)
+	{
+		world_rt_source_blasts_reset();
+		rt_blast_last_time = now;
+		rt_blast_time_valid = 1;
+		rt_blast_last_identifier = cur_identifier;
+		dt = 0.0f;
+	}
+	else
+	{
+		dt = (float)(now - rt_blast_last_time);
+		if (dt < 0.0f)
+			dt = 0.0f;
+		if (dt > 0.1f)
+			dt = 0.1f;
+		rt_blast_last_time = now;
+	}
+
+	out_count = 0;
+	for (i = 0; i < rt_blast_count; i++)
+	{
+		rt_blasts[i].age += dt;
+		if (rt_blasts[i].age < rt_blasts[i].duration)
+		{
+			if (out_count != i)
+				rt_blasts[out_count] = rt_blasts[i];
+			out_count++;
+		}
+	}
+	rt_blast_count = out_count;
+
+	copy_count = rt_blast_count;
+	if (copy_count > maximum)
+		copy_count = maximum;
+	if (blasts && copy_count)
+		memcpy(blasts, rt_blasts, copy_count * sizeof(blasts[0]));
+
+	/* Optional deterministic debug test trigger (HALO_TEST_BLAST): zero effect when unset */
+	blast_parse_test_env();
+	if (rt_blast_test_mode >= 0 && blasts && maximum > 0)
+	{
+		unsigned int test_kind;
+		float test_dur, test_rad;
+		float fx, fy, fz, flen;
+		unsigned int slot;
+
+		test_kind = (rt_blast_test_mode == 6) ? (rt_blast_test_loop % 6u) : (unsigned int)rt_blast_test_mode;
+		test_rad = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.65f :
+			(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.25f : 1.85f;
+		test_dur = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.50f :
+			(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.15f : 1.75f;
+		rt_blast_test_age += dt;
+		if (rt_blast_test_age >= test_dur)
+		{
+			rt_blast_test_age = 0.02f;
+			rt_blast_test_loop++;
+			if (rt_blast_test_mode == 6)
+			{
+				test_kind = rt_blast_test_loop % 6u;
+				test_rad = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.65f :
+					(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.25f : 1.85f;
+				test_dur = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.50f :
+					(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.15f : 1.75f;
+			}
+		}
+
+		fx = render.camera.forward.i;
+		fy = render.camera.forward.j;
+		fz = render.camera.forward.k;
+		flen = sqrtf(fx * fx + fy * fy + fz * fz);
+		if (flen > 1.0e-4f)
+		{
+			fx /= flen;
+			fy /= flen;
+			fz /= flen;
+		}
+		else
+		{
+			fx = 1.0f;
+			fy = 0.0f;
+			fz = 0.0f;
+		}
+
+		slot = copy_count < maximum ? copy_count++ : (maximum - 1u);
+		blasts[slot].pos[0] = render.camera.position.x + fx * 6.0f;
+		blasts[slot].pos[1] = render.camera.position.y + fy * 6.0f;
+		blasts[slot].pos[2] = render.camera.position.z + fz * 6.0f;
+		blasts[slot].age = rt_blast_test_age;
+		blasts[slot].radius = test_rad;
+		blasts[slot].duration = test_dur;
+		blasts[slot].kind = test_kind;
+		blasts[slot].seed = 0x517cc1b7u + rt_blast_test_loop * 193u;
+	}
+
+	return copy_count;
 }

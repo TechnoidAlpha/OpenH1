@@ -240,6 +240,9 @@ symbols in this file:
 
 #include <stddef.h>
 
+/* port: object_bounds_cache.c's */
+unsigned long object_bounds_cache_epoch(void);
+
 #undef COLLISIONS_EXTERNAL_COLLISION_TEST_LINE
 #undef REAL_MATH_EXTERNAL_NORMALIZE3D
 #undef REAL_MATH_EXTERNAL_POINT_FROM_LINE3D
@@ -462,6 +465,8 @@ typedef char ai_prop_unopposable_enemy_offset_assert[
 
 /* ---------- prototypes */
 
+void ai_los_cache_invalidate(
+	void);
 static void ai_place_pending_mounted_weapons(
 	void);
 static boolean ai_enemies_endanger_player(
@@ -471,6 +476,88 @@ static void ai_flush_spatial_effects(
 	void);
 
 /* ---------- globals */
+
+/* port: non-game_state single-tick direct-mapped cache for ai_test_line_of_sight */
+enum
+{
+	AI_LOS_CACHE_SLOTS = 256,
+};
+
+struct ai_los_cache_entry
+{
+	unsigned long generation;
+	unsigned int p0_bits[3];
+	unsigned int p1_bits[3];
+	long ignore_object_index;
+	short p0_cluster_index;
+	short p1_cluster_index;
+	short mode;
+	short result;
+	short collision_delta;
+	byte flags;
+	byte pad;
+};
+
+typedef char ai_los_cache_real_bits_assert[
+	sizeof(real) == sizeof(unsigned int) ? 1 : -1];
+
+static struct ai_los_cache_entry ai_los_cache[AI_LOS_CACHE_SLOTS];
+static unsigned long ai_los_cache_generation = 1;
+static long ai_los_cache_tick = NONE;
+static unsigned long ai_los_cache_bounds_epoch = 0;
+static short ai_los_cache_bsp_index = NONE;
+static boolean ai_los_cache_active = FALSE;
+
+static __inline__ unsigned int ai_los_float_bits(
+	real value)
+{
+	union
+	{
+		real f;
+		unsigned int u;
+	} bits;
+
+	bits.f = value;
+	return bits.u;
+}
+
+static unsigned int ai_los_cache_hash(
+	unsigned int const p0_bits[3],
+	unsigned int const p1_bits[3],
+	short p0_cluster_index,
+	short p1_cluster_index,
+	short mode,
+	byte flags,
+	long ignore_object_index)
+{
+	unsigned int h = 2166136261u;
+
+	h = (h ^ p0_bits[0]) * 16777619u;
+	h = (h ^ p0_bits[1]) * 16777619u;
+	h = (h ^ p0_bits[2]) * 16777619u;
+	h = (h ^ p1_bits[0]) * 16777619u;
+	h = (h ^ p1_bits[1]) * 16777619u;
+	h = (h ^ p1_bits[2]) * 16777619u;
+	h = (h ^ ((unsigned int)(unsigned short)p0_cluster_index |
+		((unsigned int)(unsigned short)p1_cluster_index << 16))) * 16777619u;
+	h = (h ^ ((unsigned int)(unsigned short)mode |
+		((unsigned int)flags << 16))) * 16777619u;
+	h = (h ^ (unsigned int)ignore_object_index) * 16777619u;
+	h ^= h >> 16;
+	h ^= h >> 8;
+	return h & (AI_LOS_CACHE_SLOTS - 1);
+}
+
+void ai_los_cache_invalidate(
+	void)
+{
+	ai_los_cache_generation++;
+	if (ai_los_cache_generation == 0)
+	{
+		csmemset(ai_los_cache, 0, sizeof(ai_los_cache));
+		ai_los_cache_generation = 1;
+	}
+}
 
 static struct profile_section ai_update_section = { "ai_update", NONE, TRUE };
 
@@ -541,6 +628,8 @@ void ai_dispose_from_old_map(
 	ai_debug_dispose_from_old_map();
 
 	ai_globals->ai_initialized_for_map = FALSE;
+	ai_los_cache_active = FALSE;
+	ai_los_cache_invalidate();
 
 	return;
 }
@@ -658,6 +747,8 @@ void ai_erase(
 {
 	if (!ai_globals->ai_initialized_for_map)
 		return;
+
+	ai_los_cache_invalidate();
 
 	if (encounter_index == NONE)
 	{
@@ -1372,6 +1463,8 @@ void ai_handle_deleted_object(
 	if (!ai_globals->ai_initialized_for_map)
 		return;
 
+	ai_los_cache_invalidate();
+
 	object = object_get(object_index);
 	if (!TEST_FLAG(_object_mask_unit, object->object.type))
 		return;
@@ -1497,6 +1590,7 @@ void ai_handle_enter_vehicle(
 	struct unit_datum *unit = unit_get(unit_index);
 
 	(void)vehicle_index;
+	ai_los_cache_invalidate();
 
 	if (unit->unit.actor_index != NONE)
 	{
@@ -1522,6 +1616,7 @@ void ai_handle_exit_vehicle(
 	struct actor_datum *actor;
 
 	(void)vehicle_index;
+	ai_los_cache_invalidate();
 
 	if (actor_index == NONE)
 	{
@@ -1564,6 +1659,8 @@ void ai_disconnect_from_structure_bsp(
 {
 	struct scenario *scenario = global_scenario_get();
 	short encounter_index;
+
+	ai_los_cache_invalidate();
 
 	for (encounter_index = 0;
 		encounter_index < scenario->ai_encounters.count;
@@ -1812,6 +1909,8 @@ void ai_reconnect_to_structure_bsp(
 	short structure_bsp_index = global_structure_bsp_index_get();
 	long actor_index = ai_globals->first_encounterless_actor_index;
 
+	ai_los_cache_invalidate();
+
 	while (actor_index != NONE)
 	{
 		struct actor_datum *actor = actor_get(actor_index);
@@ -1930,6 +2029,8 @@ void ai_initialize_for_new_map(
 	ai_flush_spatial_effects();
 
 	ai_globals->ai_initialized_for_map = TRUE;
+	ai_los_cache_active = FALSE;
+	ai_los_cache_invalidate();
 
 	return;
 }
@@ -1941,6 +2042,8 @@ void ai_update(
 	boolean move_actors_randomly = ai_profile.move_actors_randomly;
 
 	profile_enter(ai_update_section);
+	ai_los_cache_active = FALSE;
+	ai_los_cache_invalidate();
 
 	if (update_ai)
 	{
@@ -1950,14 +2053,20 @@ void ai_update(
 
 		if (move_actors_randomly)
 		{
+			ai_los_cache_invalidate();
+			ai_los_cache_active = TRUE;
 			actors_move_randomly();
+			ai_los_cache_active = FALSE;
 			ai_globals->ai_has_control_data = TRUE;
 		}
 		else if (ai_globals->ai_active)
 		{
 			ai_conversation_update();
 			encounters_update();
+			ai_los_cache_invalidate();
+			ai_los_cache_active = TRUE;
 			actors_update();
+			ai_los_cache_active = FALSE;
 			ai_globals->ai_has_control_data = TRUE;
 		}
 		else if (ai_globals->ai_has_control_data)
@@ -1967,6 +2076,8 @@ void ai_update(
 		}
 	}
 
+	ai_los_cache_active = FALSE;
+	ai_los_cache_invalidate();
 	profile_exit(ai_update_section);
 
 	return;
@@ -2299,6 +2410,80 @@ short ai_test_line_of_sight(
 	boolean clear_line_of_sight;
 	boolean blocked;
 	short result;
+	boolean cacheable = FALSE;
+	struct ai_los_cache_entry *cache_entry = NULL;
+	unsigned int p0_bits[3];
+	unsigned int p1_bits[3];
+	byte cache_flags = 0;
+	long cache_tick = NONE;
+	unsigned long cache_bounds_epoch = 0;
+	short cache_bsp_index = NONE;
+	unsigned long cache_generation = 0;
+	short collisions_before = 0;
+
+	/* port: single-tick deterministic LOS result cache (read-only queries only;
+	exact IEEE-754 bit patterns, invalidated on tick/bounds/BSP/AI mutations) */
+	if (ai_los_cache_active && !ai_debug.render_lineofsight)
+	{
+		boolean test_objects = !(game_connection() == _game_connection_local && ai_debug.fast_los);
+		unsigned int slot;
+
+		cache_tick = game_time_get();
+		cache_bounds_epoch = object_bounds_cache_epoch();
+		cache_bsp_index = global_structure_bsp_index_get();
+		if (cache_tick != ai_los_cache_tick ||
+			cache_bounds_epoch != ai_los_cache_bounds_epoch ||
+			cache_bsp_index != ai_los_cache_bsp_index)
+		{
+			ai_los_cache_invalidate();
+			ai_los_cache_tick = cache_tick;
+			ai_los_cache_bounds_epoch = cache_bounds_epoch;
+			ai_los_cache_bsp_index = cache_bsp_index;
+		}
+
+		p0_bits[0] = ai_los_float_bits(p0->x);
+		p0_bits[1] = ai_los_float_bits(p0->y);
+		p0_bits[2] = ai_los_float_bits(p0->z);
+		p1_bits[0] = ai_los_float_bits(p1->x);
+		p1_bits[1] = ai_los_float_bits(p1->y);
+		p1_bits[2] = ai_los_float_bits(p1->z);
+		cache_flags = (byte)(
+			(test_line_of_fire ? 1 : 0) |
+			(ignore_vehicles ? 2 : 0) |
+			(test_objects ? 4 : 0));
+
+		slot = ai_los_cache_hash(
+			p0_bits,
+			p1_bits,
+			p0_cluster_index,
+			p1_cluster_index,
+			mode,
+			cache_flags,
+			ignore_object_index);
+		cache_entry = &ai_los_cache[slot];
+		cache_generation = ai_los_cache_generation;
+
+		if (cache_entry->generation == cache_generation &&
+			cache_entry->p0_bits[0] == p0_bits[0] &&
+			cache_entry->p0_bits[1] == p0_bits[1] &&
+			cache_entry->p0_bits[2] == p0_bits[2] &&
+			cache_entry->p1_bits[0] == p1_bits[0] &&
+			cache_entry->p1_bits[1] == p1_bits[1] &&
+			cache_entry->p1_bits[2] == p1_bits[2] &&
+			cache_entry->p0_cluster_index == p0_cluster_index &&
+			cache_entry->p1_cluster_index == p1_cluster_index &&
+			cache_entry->mode == mode &&
+			cache_entry->flags == cache_flags &&
+			cache_entry->ignore_object_index == ignore_object_index)
+		{
+			ai_profile.meters[_ai_meter_line_of_sight].accumulator++;
+			ai_profile.meters[_ai_meter_collisions].accumulator += cache_entry->collision_delta;
+			return cache_entry->result;
+		}
+
+		collisions_before = ai_profile.meters[_ai_meter_collisions].accumulator;
+		cacheable = TRUE;
+	}
 
 	if (ai_debug.render_lineofsight)
 		ai_debug_lineofsight(p0, p0_cluster_index, p1, p1_cluster_index);
@@ -2525,6 +2710,30 @@ finish:
 		0x3F0,
 		global_current_collision_user_depth > 1);
 	--global_current_collision_user_depth;
+
+	if (cacheable &&
+		ai_los_cache_active &&
+		cache_generation == ai_los_cache_generation &&
+		cache_tick == game_time_get() &&
+		cache_bounds_epoch == object_bounds_cache_epoch() &&
+		cache_bsp_index == global_structure_bsp_index_get())
+	{
+		cache_entry->p0_bits[0] = p0_bits[0];
+		cache_entry->p0_bits[1] = p0_bits[1];
+		cache_entry->p0_bits[2] = p0_bits[2];
+		cache_entry->p1_bits[0] = p1_bits[0];
+		cache_entry->p1_bits[1] = p1_bits[1];
+		cache_entry->p1_bits[2] = p1_bits[2];
+		cache_entry->ignore_object_index = ignore_object_index;
+		cache_entry->p0_cluster_index = p0_cluster_index;
+		cache_entry->p1_cluster_index = p1_cluster_index;
+		cache_entry->mode = mode;
+		cache_entry->flags = cache_flags;
+		cache_entry->result = result;
+		cache_entry->collision_delta = (short)(
+			ai_profile.meters[_ai_meter_collisions].accumulator - collisions_before);
+		cache_entry->generation = cache_generation;
+	}
 
 	return result;
 }

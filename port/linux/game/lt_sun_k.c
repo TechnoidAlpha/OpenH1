@@ -91,12 +91,16 @@ render geometry and the map's pages read, nothing the simulation keeps.
 #include "lt_sun_k.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 void platform_log(const char *format, ...);
 boolean tag_index_is_group(long tag_index, long group_tag);
 unsigned long long SDL_GetTicksNS(void);
+int halo_loading_map_shown(void);
+double config_real(const char *name);
+int halo_fixed_step(void);
 
 /* ---------- constants */
 
@@ -124,6 +128,9 @@ unsigned long long SDL_GetTicksNS(void);
 #define LT_SUN_K_REACH 1024.0f
 /* the measurements kept (a BSP's suns) */
 #define LT_SUN_K_KEPT 16
+/* time-sliced live mid-level BSP switch budget (ns per frame) and sample check interval */
+#define LT_SUN_K_LIVE_BUDGET_NS 2000000ULL
+#define LT_SUN_K_LIVE_CHUNK 64
 
 /* (rt_export.c's: the lightmap pages' formats, the swizzled flag) */
 enum
@@ -200,13 +207,89 @@ static struct
 {
 	void const *structure_bsp;
 	int count, told;
+	int disk_loaded;
 	struct
 	{
+		unsigned long long key;
+		float k;
+	} disk[256];
+	int disk_count;
+	struct
+	{
+		void const *structure_bsp;
 		long sky_index, light_index;
 		float direction[3], color[3], power;
 		float k;
 	} kept[LT_SUN_K_KEPT];
 } lt_sun_k;
+
+static unsigned long long lt_sun_k_fnv(unsigned long long hash, void const *bytes, size_t size)
+{
+	unsigned char const *p = (unsigned char const *)bytes;
+	size_t i;
+
+	for (i = 0; i < size; i++)
+	{
+		hash ^= (unsigned long long)p[i];
+		hash *= 1099511628211ULL;
+	}
+	return hash;
+}
+
+static unsigned long long lt_sun_k_disk_key(struct structure_bsp const *bsp, long sky_index, int which, int count,
+	struct lt_input_sky_light const *lights)
+{
+	unsigned long long h = 14695981039346656037ULL;
+	unsigned long version = 1UL;
+	long lm_count = bsp->lightmaps.count;
+	long lm_group = bsp->lightmap_group.index;
+	long surf_count = bsp->surfaces.count;
+
+	h = lt_sun_k_fnv(h, &version, sizeof(version));
+	h = lt_sun_k_fnv(h, &bsp->world_bounds, sizeof(bsp->world_bounds));
+	h = lt_sun_k_fnv(h, &lm_count, sizeof(lm_count));
+	h = lt_sun_k_fnv(h, &lm_group, sizeof(lm_group));
+	h = lt_sun_k_fnv(h, &surf_count, sizeof(surf_count));
+	h = lt_sun_k_fnv(h, &bsp->collision_bsp.count, sizeof(bsp->collision_bsp.count));
+	h = lt_sun_k_fnv(h, &sky_index, sizeof(sky_index));
+	h = lt_sun_k_fnv(h, &which, sizeof(which));
+	h = lt_sun_k_fnv(h, &count, sizeof(count));
+	if (lights && count > 0)
+		h = lt_sun_k_fnv(h, lights, (size_t)count * sizeof(lights[0]));
+	return h;
+}
+
+static void lt_sun_k_disk_load(void)
+{
+	FILE *file;
+	unsigned long magic[2];
+
+	if (lt_sun_k.disk_loaded)
+		return;
+	lt_sun_k.disk_loaded = 1;
+	file = fopen("z:\\prepared\\sun_k.bin", "rb");
+	if (!file)
+		return;
+	if (fread(magic, sizeof(magic), 1, file) == 1 && magic[0] == 0x4B4E5553UL && magic[1] <= 256UL)
+	{
+		if (magic[1] && fread(lt_sun_k.disk, sizeof(lt_sun_k.disk[0]), magic[1], file) == magic[1])
+			lt_sun_k.disk_count = (int)magic[1];
+	}
+	fclose(file);
+}
+
+static void lt_sun_k_disk_save(void)
+{
+	FILE *file = fopen("z:\\prepared\\sun_k.bin", "wb");
+	unsigned long magic[2] = { 0x4B4E5553UL, (unsigned long)lt_sun_k.disk_count };
+
+	if (!file)
+		return;
+	fwrite(magic, sizeof(magic), 1, file);
+	if (lt_sun_k.disk_count > 0)
+		fwrite(lt_sun_k.disk, sizeof(lt_sun_k.disk[0]), (size_t)lt_sun_k.disk_count, file);
+	fclose(file);
+}
 
 /* ---------- the lightmap pages (rt_export.c's decoding) */
 
@@ -609,13 +692,33 @@ static long lt_sun_k_build(struct lt_sun_k_casters *casters, float const *centre
 	node->right = 0;
 	if (count <= 4)
 		return index;
-	/* (split at the median of the widest axis) */
+	/* (split at the midpoint of the widest axis in O(N) instead of O(N log N) qsort) */
 	axis = high[0] - low[0] >= high[1] - low[1] && high[0] - low[0] >= high[2] - low[2] ? 0 :
 		high[1] - low[1] >= high[2] - low[2] ? 1 : 2;
-	lt_sun_k_sort_centres = centres;
-	lt_sun_k_sort_axis = axis;
-	qsort(casters->order + first, (size_t)count, sizeof(long), lt_sun_k_compare);
-	middle = count / 2;
+	{
+		float split = 0.5f * (low[axis] + high[axis]);
+		long i = first, j = first + count - 1;
+
+		while (i <= j)
+		{
+			while (i <= j && centres[casters->order[i] * 3 + axis] < split)
+				i++;
+			while (i <= j && centres[casters->order[j] * 3 + axis] >= split)
+				j--;
+			if (i < j)
+			{
+				long tmp = casters->order[i];
+
+				casters->order[i] = casters->order[j];
+				casters->order[j] = tmp;
+				i++;
+				j--;
+			}
+		}
+		middle = i - first;
+		if (middle <= 0 || middle >= count)
+			middle = count / 2;
+	}
 	node->count = 0;
 	lt_sun_k_build(casters, centres, first, middle);
 	casters->nodes[index].right = lt_sun_k_build(casters, centres, first + middle, count - middle);
@@ -1067,286 +1170,65 @@ static struct lt_sun_k_fit lt_sun_k_censored(struct lt_sun_k_point const *points
 
 /* ---------- the measurement */
 
-static float lt_sun_k_measure(long sky_index, int which, int count, struct lt_input_sky_light const *lights)
+enum
 {
-	static float const bounds[LT_SUN_K_BOUNDS] = { 0.4f, 0.6f, 0.8f, 1.01f };
-	struct structure_bsp const *structure_bsp = global_structure_bsp_get();
-	long group = structure_bsp ? structure_bsp->lightmap_group.index : NONE;
-	struct lt_input_sky_light const *sun = &lights[which];
-	struct lt_sun_k_triangle *triangles = NULL;
-	struct lt_sun_k_page *pages = NULL;
-	struct lt_sun_k_point *points = NULL;
+	_lt_sun_k_job_idle = 0,
+	_lt_sun_k_job_surfaces,
+	_lt_sun_k_job_sample,
+	_lt_sun_k_job_fit,
+};
+
+static struct
+{
+	int stage;
+	void const *structure_bsp;
+	long group;
+	long sky_index;
+	int which;
+	unsigned long long dkey;
+	float direction[3], color[3], power;
+	float luminance;
+	float fill_directions[LT_SUN_K_FILLS][3];
+	int fill_count, terms;
+	struct lt_sun_k_triangle *triangles;
+	long triangle_count, page_count;
+	double *cumulative;
+	double total;
+	struct lt_sun_k_page *pages;
+	struct lt_sun_k_point *points;
 	struct lt_sun_k_casters casters, surfaces;
+	long sample, lit, taken;
+	unsigned long state;
+	double sx, sy, sxx, sxy, syy;
+	int fit_bound;
 	struct lt_sun_k_fit fits[LT_SUN_K_BOUNDS];
-	double *cumulative = NULL, total = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0;
-	long triangle_count, page_count = 0, sample, index, lit = 0, taken = 0;
-	unsigned long state = 0x9E3779B9UL ^ (unsigned long)(sky_index * 31 + which);
-	unsigned long long started = SDL_GetTicksNS();
-	float luminance = lt_light_luminance(sun->color), k = 1.0f, ks[LT_SUN_K_BOUNDS], least = 0.0f, most = 0.0f;
-	int fill_lights[LT_SUN_K_FILLS], fill_count = 0, terms, bound;
-	char const *why = NULL;
-	double r = 0.0, error_k = 0.0;
+	float ks[LT_SUN_K_BOUNDS], least, most;
+	double cpu_ms;
+} lt_sun_k_job;
 
-	if (!structure_bsp || group == NONE || !tag_index_is_group(group, BITMAP_GROUP_TAG))
-	{
-		/* (not kept: tried again at the next gather, told once a BSP) */
-		if (!lt_sun_k.told)
-		{
-			platform_log("lt lights: sun %d of sky %ld: no lightmap to measure it on yet (its bitmap %08lx): its power "
-				"as the tag's (k 1) till there is", which, sky_index, (unsigned long)group);
-			lt_sun_k.told = TRUE;
-		}
-		return -1.0f;
-	}
-	if (!(luminance * sun->power > 0.0f))
-		return 1.0f;
-	/* (the other sky lights with power: the fills' terms) */
-	for (index = 0; index < count && fill_count < LT_SUN_K_FILLS; index++)
-	{
-		if (index != which && lights[index].power > 0.0f)
-			fill_lights[fill_count++] = (int)index;
-	}
-	terms = 3 + fill_count;
-	triangle_count = lt_sun_k_triangles(structure_bsp, &triangles, &page_count);
-	if (triangle_count > 0 && page_count > 0)
-	{
-		cumulative = malloc(sizeof(*cumulative) * (size_t)triangle_count);
-		/* (the game's malloc and free are its debug memory's: no calloc) */
-		pages = malloc(sizeof(*pages) * (size_t)page_count);
-		if (pages)
-			memset(pages, 0, sizeof(*pages) * (size_t)page_count);
-		points = malloc(sizeof(*points) * LT_SUN_K_SAMPLES);
-	}
-	memset(&casters, 0, sizeof(casters));
-	memset(&surfaces, 0, sizeof(surfaces));
-	if (cumulative && pages && points && lt_sun_k_casters_make(structure_bsp, TRUE, &casters) &&
-		lt_sun_k_casters_make(structure_bsp, FALSE, &surfaces))
-	{
-		/* (each triangle's share by its area; a horizon's plane none) */
-		for (index = 0; index < triangle_count; index++)
-		{
-			struct lt_sun_k_triangle const *t = &triangles[index];
-			double e1[3], e2[3], c[3], area;
-			int a;
+static int lt_sun_k_async_wanted(void)
+{
+	static int pt_mode = -1, fixed = -1;
 
-			for (a = 0; a < 3; a++)
-			{
-				e1[a] = t->corners[1][a] - t->corners[0][a];
-				e2[a] = t->corners[2][a] - t->corners[0][a];
-			}
-			c[0] = e1[1] * e2[2] - e1[2] * e2[1];
-			c[1] = e1[2] * e2[0] - e1[0] * e2[2];
-			c[2] = e1[0] * e2[1] - e1[1] * e2[0];
-			area = 0.5 * sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
-			if (area >= LT_SUN_K_AREA_MOST || t->page < 0 || t->page >= page_count ||
-				fabs((t->corners[0][0] + t->corners[1][0] + t->corners[2][0]) / 3.0) >= LT_SUN_K_REACH_MOST ||
-				fabs((t->corners[0][1] + t->corners[1][1] + t->corners[2][1]) / 3.0) >= LT_SUN_K_REACH_MOST)
-			{
-				area = 0.0;
-			}
-			total += area;
-			cumulative[index] = total;
-		}
-		for (sample = 0; total > 0.0 && sample < LT_SUN_K_SAMPLES; sample++)
-		{
-			double pick = lt_sun_k_uniform(&state) * total;
-			float r1 = lt_sun_k_uniform(&state), r2 = lt_sun_k_uniform(&state), root, bary[3], uv[2], point[3];
-			float linear[3], tangent[3], bitangent[3], length, open = 0.0f;
-			long low = 0, high = triangle_count - 1, at, column, row;
-			struct lt_sun_k_triangle const *t;
-			struct lt_sun_k_page *page;
-			struct lt_sun_k_point *out = &points[taken];
-			int a, ray, fill, clipped = FALSE;
-
-			while (low < high)
-			{
-				long middle = (low + high) / 2;
-
-				if (cumulative[middle] <= pick)
-					low = middle + 1;
-				else
-					high = middle;
-			}
-			t = &triangles[low];
-			root = (float)sqrt(r1);
-			bary[0] = 1.0f - root;
-			bary[1] = root * (1.0f - r2);
-			bary[2] = root * r2;
-			for (a = 0; a < 3; a++)
-				point[a] = bary[0] * t->corners[0][a] + bary[1] * t->corners[1][a] + bary[2] * t->corners[2][a];
-			uv[0] = bary[0] * t->uv[0][0] + bary[1] * t->uv[1][0] + bary[2] * t->uv[2][0];
-			uv[1] = bary[0] * t->uv[0][1] + bary[1] * t->uv[1][1] + bary[2] * t->uv[2][1];
-			page = &pages[t->page];
-			if (!page->rgb && !page->width)
-			{
-				/* (a page read once, as first needed; one that cannot be: none) */
-				if (!lt_sun_k_page_read(group, t->page, page))
-					page->width = -1;
-			}
-			if (!page->rgb)
-				continue;
-			column = (long)(PIN(uv[0], 0.0f, 1.0f) * (float)page->width);
-			row = (long)(PIN(uv[1], 0.0f, 1.0f) * (float)page->height);
-			column = PIN(column, 0, page->width - 1);
-			row = PIN(row, 0, page->height - 1);
-			at = (row * page->width + column) * 3;
-			for (a = 0; a < 3; a++)
-			{
-				linear[a] = lt_image_linear(page->rgb[at + a] / 255.0f);
-				if (page->rgb[at + a] >= LT_SUN_K_CLIPPED)
-					clipped = TRUE;
-			}
-			out->y = lt_light_luminance(linear);
-			out->clipped = clipped;
-			/* (the terms: 1, the sun's, the fills', the sky's) */
-			memset(out->terms, 0, sizeof(out->terms));
-			out->terms[0] = 1.0f;
-			for (fill = -1; fill < fill_count; fill++)
-			{
-				float const *direction = fill < 0 ? sun->direction : lights[fill_lights[fill]].direction;
-				float cosine = t->normal[0] * direction[0] + t->normal[1] * direction[1] + t->normal[2] * direction[2];
-
-				if (cosine > 0.0f && lt_sun_k_open(fill < 0 ? &casters : &surfaces, point, t->normal, direction))
-					out->terms[2 + fill] = cosine;
-			}
-			/* (the sky: cosine-distributed rays about the normal, on a
-			basis of the normal's) */
-			if (fabs(t->normal[2]) < 0.9f)
-			{
-				tangent[0] = -t->normal[1];
-				tangent[1] = t->normal[0];
-				tangent[2] = 0.0f;
-			}
-			else
-			{
-				tangent[0] = 0.0f;
-				tangent[1] = -t->normal[2];
-				tangent[2] = t->normal[1];
-			}
-			length = (float)sqrt(tangent[0] * tangent[0] + tangent[1] * tangent[1] + tangent[2] * tangent[2]);
-			for (a = 0; a < 3; a++)
-				tangent[a] /= length;
-			bitangent[0] = t->normal[1] * tangent[2] - t->normal[2] * tangent[1];
-			bitangent[1] = t->normal[2] * tangent[0] - t->normal[0] * tangent[2];
-			bitangent[2] = t->normal[0] * tangent[1] - t->normal[1] * tangent[0];
-			for (ray = 0; ray < LT_SUN_K_SKY_RAYS; ray++)
-			{
-				float u1 = lt_sun_k_uniform(&state), u2 = lt_sun_k_uniform(&state), radius = (float)sqrt(u1);
-				float angle = 6.2831853f * u2, up = (float)sqrt(MAX(1.0f - u1, 0.0f)), direction[3];
-
-				for (a = 0; a < 3; a++)
-				{
-					direction[a] = tangent[a] * radius * (float)cos(angle) + bitangent[a] * radius * (float)sin(angle) +
-						t->normal[a] * up;
-				}
-				if (lt_sun_k_open(&surfaces, point, t->normal, direction))
-					open += 1.0f;
-			}
-			out->terms[2 + fill_count] = open / LT_SUN_K_SKY_RAYS;
-			/* (the sun's term second: the fills' after it, the sky last) */
-			{
-				float x = out->terms[1];
-
-				if (x > 0.05f)
-					lit++;
-				sx += x;
-				sy += out->y;
-				sxx += (double)x * x;
-				sxy += (double)x * out->y;
-				syy += (double)out->y * out->y;
-			}
-			taken++;
-		}
-	}
-	if (pages)
+	if (pt_mode < 0)
 	{
-		for (index = 0; index < page_count; index++)
-			free(pages[index].rgb);
-	}
-	free(pages);
-	free(cumulative);
-	free(triangles);
-	lt_sun_k_casters_free(&casters);
-	lt_sun_k_casters_free(&surfaces);
+		char const *pt = getenv("HALO_PT");
+		char const *views = getenv("HALO_LT2_VIEWS");
+		char const *audit = getenv("HALO_LT2_AUDIT");
 
-	for (bound = 0; bound < LT_SUN_K_BOUNDS; bound++)
-	{
-		fits[bound].ok = FALSE;
-		ks[bound] = 0.0f;
+		pt_mode = (!pt || strcmp(pt, "0") != 0) &&
+			!(views && !strcmp(views, "1")) &&
+			!(audit && *audit);
 	}
-	if (taken < 3 * LT_SUN_K_TERMS)
-		why = "no lightmapped points";
-	else
-	{
-		double n = (double)taken, vxx = n * sxx - sx * sx, vyy = n * syy - sy * sy;
-
-		r = vxx > 0.0 && vyy > 0.0 ? (n * sxy - sx * sy) / sqrt(vxx * vyy) : 0.0;
-		for (bound = 0; bound < LT_SUN_K_BOUNDS; bound++)
-		{
-			fits[bound] = lt_sun_k_censored(points, taken, bounds[bound], terms);
-			ks[bound] = fits[bound].ok ? (float)(fits[bound].slope / (luminance * sun->power)) : 0.0f;
-			if (bound == 0 || ks[bound] < least)
-				least = ks[bound];
-			if (bound == 0 || ks[bound] > most)
-				most = ks[bound];
-		}
-		k = ks[LT_SUN_K_BOUNDS - 1];
-		error_k = fits[LT_SUN_K_BOUNDS - 1].error / (luminance * sun->power);
-		if (lit < LT_SUN_K_LIT_LEAST)
-			why = "too few sunlit points";
-		else if (!fits[LT_SUN_K_BOUNDS - 1].ok)
-			why = "no fit";
-		else if (r < LT_SUN_K_R_LEAST)
-			why = "too weak a correlation";
-		else if (!(fits[LT_SUN_K_BOUNDS - 1].slope > 0.0) ||
-			fits[LT_SUN_K_BOUNDS - 1].error > LT_SUN_K_ERROR_MOST * fits[LT_SUN_K_BOUNDS - 1].slope)
-		{
-			why = "too uncertain a slope";
-		}
-		else if (!(k > 0.0f) || k > LT_SUN_K_MOST)
-			why = "a k out of its range";
-		else if (!(least > 0.0f) || most > LT_SUN_K_SPREAD_MOST * least)
-			why = "the model does not hold: k moves with the cosine's bound";
-	}
-	free(points);
-	if (why)
-	{
-		platform_log("lt lights: sun %d of sky %ld: the bake's strength not taken (%s: n %ld, %ld sunlit, r %.2f, "
-			"k %.3f, by the cosine's bounds 0.4 0.6 0.8 1: %.3f %.3f %.3f %.3f; %.0f ms): its power as the tag's (k 1)",
-			which, sky_index, why, taken, lit, r, k, ks[0], ks[1], ks[2], ks[3],
-			(double)(SDL_GetTicksNS() - started) / 1.0e6);
-		return 1.0f;
-	}
-	if (fabs(k - 1.0f) < LT_SUN_K_ERRORS * error_k)
-	{
-		platform_log("lt lights: sun %d of sky %ld: the level's bake shows k %.3f of its tag's power (error %.3f, n %ld, "
-			"%ld sunlit, r %.2f, by the cosine's bounds %.3f %.3f %.3f %.3f; %.0f ms), within %.0f of its errors of the "
-			"tag's reading: the tag's (k 1)", which, sky_index, k, error_k, taken, lit, r, ks[0], ks[1], ks[2], ks[3],
-			(double)(SDL_GetTicksNS() - started) / 1.0e6, LT_SUN_K_ERRORS);
-		return 1.0f;
-	}
-	platform_log("lt lights: sun %d of sky %ld: k %.3f, the share of its tag's power the level's bake shows (error %.3f, "
-		"n %ld, %ld sunlit, r %.2f, by the cosine's bounds 0.4 0.6 0.8 1: %.3f %.3f %.3f %.3f; %.0f ms)", which,
-		sky_index, k, error_k, taken, lit, r, ks[0], ks[1], ks[2], ks[3], (double)(SDL_GetTicksNS() - started) / 1.0e6);
-	return k;
+	if (fixed < 0)
+		fixed = config_real("debug.frame_time") > 0.0 || halo_fixed_step();
+	return pt_mode && !fixed && !halo_loading_map_shown();
 }
 
-float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_light const *lights)
+static float lt_sun_k_fallback_k(long sky_index, int which, struct lt_input_sky_light const *sun)
 {
-	void const *structure_bsp = global_structure_bsp_get();
-	struct lt_input_sky_light const *sun;
 	int index;
 
-	if (!structure_bsp || which < 0 || which >= count)
-		return 1.0f;
-	sun = &lights[which];
-	/* (a BSP's own: a switch measures its suns again) */
-	if (structure_bsp != lt_sun_k.structure_bsp)
-	{
-		lt_sun_k.structure_bsp = structure_bsp;
-		lt_sun_k.count = 0;
-		lt_sun_k.told = FALSE;
-	}
 	for (index = 0; index < lt_sun_k.count; index++)
 	{
 		if (lt_sun_k.kept[index].sky_index == sky_index && lt_sun_k.kept[index].light_index == which &&
@@ -1357,20 +1239,484 @@ float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_li
 			return lt_sun_k.kept[index].k;
 		}
 	}
-	index = lt_sun_k.count < LT_SUN_K_KEPT ? lt_sun_k.count++ : LT_SUN_K_KEPT - 1;
+	return 1.0f;
+}
+
+static void lt_sun_k_store(void const *structure_bsp, long sky_index, int which,
+	struct lt_input_sky_light const *sun, unsigned long long dkey, float k)
+{
+	int index = lt_sun_k.count < LT_SUN_K_KEPT ? lt_sun_k.count++ : LT_SUN_K_KEPT - 1;
+
+	lt_sun_k.kept[index].structure_bsp = structure_bsp;
 	lt_sun_k.kept[index].sky_index = sky_index;
 	lt_sun_k.kept[index].light_index = which;
 	memcpy(lt_sun_k.kept[index].direction, sun->direction, sizeof(lt_sun_k.kept[index].direction));
 	memcpy(lt_sun_k.kept[index].color, sun->color, sizeof(lt_sun_k.kept[index].color));
 	lt_sun_k.kept[index].power = sun->power;
-	lt_sun_k.kept[index].k = lt_sun_k_measure(sky_index, which, count, lights);
-	if (lt_sun_k.kept[index].k < 0.0f)
+	lt_sun_k.kept[index].k = k;
+	if (lt_sun_k.disk_count < 256)
 	{
-		/* (nothing to measure on yet: not kept) */
-		lt_sun_k.kept[index].sky_index = NONE;
-		if (index == lt_sun_k.count - 1)
-			lt_sun_k.count--;
+		lt_sun_k.disk[lt_sun_k.disk_count].key = dkey;
+		lt_sun_k.disk[lt_sun_k.disk_count].k = k;
+		lt_sun_k.disk_count++;
+		lt_sun_k_disk_save();
+	}
+}
+
+static void lt_sun_k_job_release_scene(void)
+{
+	long index;
+
+	if (lt_sun_k_job.pages)
+	{
+		for (index = 0; index < lt_sun_k_job.page_count; index++)
+			free(lt_sun_k_job.pages[index].rgb);
+		free(lt_sun_k_job.pages);
+		lt_sun_k_job.pages = NULL;
+	}
+	free(lt_sun_k_job.cumulative);
+	lt_sun_k_job.cumulative = NULL;
+	free(lt_sun_k_job.triangles);
+	lt_sun_k_job.triangles = NULL;
+	lt_sun_k_casters_free(&lt_sun_k_job.casters);
+	lt_sun_k_casters_free(&lt_sun_k_job.surfaces);
+}
+
+static void lt_sun_k_job_free(void)
+{
+	lt_sun_k_job_release_scene();
+	free(lt_sun_k_job.points);
+	memset(&lt_sun_k_job, 0, sizeof(lt_sun_k_job));
+}
+
+static float lt_sun_k_job_finish(void)
+{
+	long sky_index = lt_sun_k_job.sky_index;
+	int which = lt_sun_k_job.which;
+	long taken = lt_sun_k_job.taken, lit = lt_sun_k_job.lit;
+	float luminance = lt_sun_k_job.luminance, power = lt_sun_k_job.power;
+	float k = 1.0f, ks[LT_SUN_K_BOUNDS], least = lt_sun_k_job.least, most = lt_sun_k_job.most;
+	double r = 0.0, error_k = 0.0, elapsed_ms = lt_sun_k_job.cpu_ms;
+	char const *why = NULL;
+
+	memcpy(ks, lt_sun_k_job.ks, sizeof(ks));
+	if (taken < 3 * LT_SUN_K_TERMS)
+		why = "no lightmapped points";
+	else
+	{
+		double n = (double)taken;
+		double vxx = n * lt_sun_k_job.sxx - lt_sun_k_job.sx * lt_sun_k_job.sx;
+		double vyy = n * lt_sun_k_job.syy - lt_sun_k_job.sy * lt_sun_k_job.sy;
+
+		r = vxx > 0.0 && vyy > 0.0 ? (n * lt_sun_k_job.sxy - lt_sun_k_job.sx * lt_sun_k_job.sy) / sqrt(vxx * vyy) : 0.0;
+		k = ks[LT_SUN_K_BOUNDS - 1];
+		error_k = lt_sun_k_job.fits[LT_SUN_K_BOUNDS - 1].error / (luminance * power);
+		if (lit < LT_SUN_K_LIT_LEAST)
+			why = "too few sunlit points";
+		else if (!lt_sun_k_job.fits[LT_SUN_K_BOUNDS - 1].ok)
+			why = "no fit";
+		else if (r < LT_SUN_K_R_LEAST)
+			why = "too weak a correlation";
+		else if (!(lt_sun_k_job.fits[LT_SUN_K_BOUNDS - 1].slope > 0.0) ||
+			lt_sun_k_job.fits[LT_SUN_K_BOUNDS - 1].error > LT_SUN_K_ERROR_MOST * lt_sun_k_job.fits[LT_SUN_K_BOUNDS - 1].slope)
+		{
+			why = "too uncertain a slope";
+		}
+		else if (!(k > 0.0f) || k > LT_SUN_K_MOST)
+			why = "a k out of its range";
+		else if (!(least > 0.0f) || most > LT_SUN_K_SPREAD_MOST * least)
+			why = "the model does not hold: k moves with the cosine's bound";
+	}
+	lt_sun_k_job_free();
+	if (why)
+	{
+		platform_log("lt lights: sun %d of sky %ld: the bake's strength not taken (%s: n %ld, %ld sunlit, r %.2f, "
+			"k %.3f, by the cosine's bounds 0.4 0.6 0.8 1: %.3f %.3f %.3f %.3f; %.0f ms): its power as the tag's (k 1)",
+			which, sky_index, why, taken, lit, r, k, ks[0], ks[1], ks[2], ks[3], elapsed_ms);
 		return 1.0f;
 	}
-	return lt_sun_k.kept[index].k;
+	if (fabs(k - 1.0f) < LT_SUN_K_ERRORS * error_k)
+	{
+		platform_log("lt lights: sun %d of sky %ld: the level's bake shows k %.3f of its tag's power (error %.3f, n %ld, "
+			"%ld sunlit, r %.2f, by the cosine's bounds %.3f %.3f %.3f %.3f; %.0f ms), within %.0f of its errors of the "
+			"tag's reading: the tag's (k 1)", which, sky_index, k, error_k, taken, lit, r, ks[0], ks[1], ks[2], ks[3],
+			elapsed_ms, LT_SUN_K_ERRORS);
+		return 1.0f;
+	}
+	platform_log("lt lights: sun %d of sky %ld: k %.3f, the share of its tag's power the level's bake shows (error %.3f, "
+		"n %ld, %ld sunlit, r %.2f, by the cosine's bounds 0.4 0.6 0.8 1: %.3f %.3f %.3f %.3f; %.0f ms)", which,
+		sky_index, k, error_k, taken, lit, r, ks[0], ks[1], ks[2], ks[3], elapsed_ms);
+	return k;
+}
+
+static int lt_sun_k_job_start(struct structure_bsp const *structure_bsp, long sky_index, int which, int count,
+	struct lt_input_sky_light const *lights, unsigned long long dkey, float *immediate)
+{
+	long group = structure_bsp ? structure_bsp->lightmap_group.index : NONE;
+	struct lt_input_sky_light const *sun = &lights[which];
+	unsigned long long started = SDL_GetTicksNS();
+	float luminance = lt_light_luminance(sun->color);
+	long index;
+
+	if (!structure_bsp || group == NONE || !tag_index_is_group(group, BITMAP_GROUP_TAG))
+	{
+		/* (not kept: tried again at the next gather, told once a BSP) */
+		if (!lt_sun_k.told)
+		{
+			platform_log("lt lights: sun %d of sky %ld: no lightmap to measure it on yet (its bitmap %08lx): its power "
+				"as the tag's (k 1) till there is", which, sky_index, (unsigned long)group);
+			lt_sun_k.told = TRUE;
+		}
+		*immediate = -1.0f;
+		return TRUE;
+	}
+	if (!(luminance * sun->power > 0.0f))
+	{
+		*immediate = 1.0f;
+		return TRUE;
+	}
+	lt_sun_k_job_free();
+	lt_sun_k_job.structure_bsp = structure_bsp;
+	lt_sun_k_job.group = group;
+	lt_sun_k_job.sky_index = sky_index;
+	lt_sun_k_job.which = which;
+	lt_sun_k_job.dkey = dkey;
+	memcpy(lt_sun_k_job.direction, sun->direction, sizeof(lt_sun_k_job.direction));
+	memcpy(lt_sun_k_job.color, sun->color, sizeof(lt_sun_k_job.color));
+	lt_sun_k_job.power = sun->power;
+	lt_sun_k_job.luminance = luminance;
+	lt_sun_k_job.state = 0x9E3779B9UL ^ (unsigned long)(sky_index * 31 + which);
+	/* (the other sky lights with power: the fills' terms) */
+	for (index = 0; index < count && lt_sun_k_job.fill_count < LT_SUN_K_FILLS; index++)
+	{
+		if (index != which && lights[index].power > 0.0f)
+		{
+			memcpy(lt_sun_k_job.fill_directions[lt_sun_k_job.fill_count], lights[index].direction,
+				sizeof(lt_sun_k_job.fill_directions[0]));
+			lt_sun_k_job.fill_count++;
+		}
+	}
+	lt_sun_k_job.terms = 3 + lt_sun_k_job.fill_count;
+	lt_sun_k_job.triangle_count = lt_sun_k_triangles(structure_bsp, &lt_sun_k_job.triangles, &lt_sun_k_job.page_count);
+	if (lt_sun_k_job.triangle_count > 0 && lt_sun_k_job.page_count > 0)
+	{
+		lt_sun_k_job.cumulative = malloc(sizeof(*lt_sun_k_job.cumulative) * (size_t)lt_sun_k_job.triangle_count);
+		/* (the game's malloc and free are its debug memory's: no calloc) */
+		lt_sun_k_job.pages = malloc(sizeof(*lt_sun_k_job.pages) * (size_t)lt_sun_k_job.page_count);
+		if (lt_sun_k_job.pages)
+			memset(lt_sun_k_job.pages, 0, sizeof(*lt_sun_k_job.pages) * (size_t)lt_sun_k_job.page_count);
+		lt_sun_k_job.points = malloc(sizeof(*lt_sun_k_job.points) * LT_SUN_K_SAMPLES);
+	}
+	if (!lt_sun_k_job.cumulative || !lt_sun_k_job.pages || !lt_sun_k_job.points ||
+		!lt_sun_k_casters_make(structure_bsp, TRUE, &lt_sun_k_job.casters))
+	{
+		lt_sun_k_job.cpu_ms += (double)(SDL_GetTicksNS() - started) / 1.0e6;
+		*immediate = lt_sun_k_job_finish();
+		return TRUE;
+	}
+	/* (each triangle's share by its area; a horizon's plane none) */
+	for (index = 0; index < lt_sun_k_job.triangle_count; index++)
+	{
+		struct lt_sun_k_triangle const *t = &lt_sun_k_job.triangles[index];
+		double e1[3], e2[3], c[3], area;
+		int a;
+
+		for (a = 0; a < 3; a++)
+		{
+			e1[a] = t->corners[1][a] - t->corners[0][a];
+			e2[a] = t->corners[2][a] - t->corners[0][a];
+		}
+		c[0] = e1[1] * e2[2] - e1[2] * e2[1];
+		c[1] = e1[2] * e2[0] - e1[0] * e2[2];
+		c[2] = e1[0] * e2[1] - e1[1] * e2[0];
+		area = 0.5 * sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+		if (area >= LT_SUN_K_AREA_MOST || t->page < 0 || t->page >= lt_sun_k_job.page_count ||
+			fabs((t->corners[0][0] + t->corners[1][0] + t->corners[2][0]) / 3.0) >= LT_SUN_K_REACH_MOST ||
+			fabs((t->corners[0][1] + t->corners[1][1] + t->corners[2][1]) / 3.0) >= LT_SUN_K_REACH_MOST)
+		{
+			area = 0.0;
+		}
+		lt_sun_k_job.total += area;
+		lt_sun_k_job.cumulative[index] = lt_sun_k_job.total;
+	}
+	lt_sun_k_job.stage = _lt_sun_k_job_surfaces;
+	lt_sun_k_job.cpu_ms += (double)(SDL_GetTicksNS() - started) / 1.0e6;
+	return FALSE;
+}
+
+static int lt_sun_k_job_step(unsigned long long budget_ns, float *result)
+{
+	static float const bounds[LT_SUN_K_BOUNDS] = { 0.4f, 0.6f, 0.8f, 1.01f };
+	struct structure_bsp const *structure_bsp = global_structure_bsp_get();
+	unsigned long long step_start = SDL_GetTicksNS();
+
+	if (lt_sun_k_job.stage == _lt_sun_k_job_surfaces)
+	{
+		if (!structure_bsp || !lt_sun_k_casters_make(structure_bsp, FALSE, &lt_sun_k_job.surfaces))
+		{
+			lt_sun_k_job.cpu_ms += (double)(SDL_GetTicksNS() - step_start) / 1.0e6;
+			*result = lt_sun_k_job_finish();
+			return TRUE;
+		}
+		lt_sun_k_job.stage = _lt_sun_k_job_sample;
+		if (budget_ns > 0)
+		{
+			lt_sun_k_job.cpu_ms += (double)(SDL_GetTicksNS() - step_start) / 1.0e6;
+			return FALSE;
+		}
+	}
+	if (lt_sun_k_job.stage == _lt_sun_k_job_sample)
+	{
+		long chunk = 0;
+
+		while (lt_sun_k_job.total > 0.0 && lt_sun_k_job.sample < LT_SUN_K_SAMPLES)
+		{
+			double pick = lt_sun_k_uniform(&lt_sun_k_job.state) * lt_sun_k_job.total;
+			float r1 = lt_sun_k_uniform(&lt_sun_k_job.state), r2 = lt_sun_k_uniform(&lt_sun_k_job.state);
+			float root, bary[3], uv[2], point[3];
+			float linear[3], tangent[3], bitangent[3], length, open = 0.0f;
+			long low = 0, high = lt_sun_k_job.triangle_count - 1, at, column, row;
+			struct lt_sun_k_triangle const *t;
+			struct lt_sun_k_page *page;
+			struct lt_sun_k_point *out = &lt_sun_k_job.points[lt_sun_k_job.taken];
+			int a, ray, fill, clipped = FALSE;
+
+			lt_sun_k_job.sample++;
+			chunk++;
+			while (low < high)
+			{
+				long middle = (low + high) / 2;
+
+				if (lt_sun_k_job.cumulative[middle] <= pick)
+					low = middle + 1;
+				else
+					high = middle;
+			}
+			t = &lt_sun_k_job.triangles[low];
+			root = (float)sqrt(r1);
+			bary[0] = 1.0f - root;
+			bary[1] = root * (1.0f - r2);
+			bary[2] = root * r2;
+			for (a = 0; a < 3; a++)
+				point[a] = bary[0] * t->corners[0][a] + bary[1] * t->corners[1][a] + bary[2] * t->corners[2][a];
+			uv[0] = bary[0] * t->uv[0][0] + bary[1] * t->uv[1][0] + bary[2] * t->uv[2][0];
+			uv[1] = bary[0] * t->uv[0][1] + bary[1] * t->uv[1][1] + bary[2] * t->uv[2][1];
+			page = &lt_sun_k_job.pages[t->page];
+			if (!page->rgb && !page->width)
+			{
+				/* (a page read once, as first needed; one that cannot be: none) */
+				if (!lt_sun_k_page_read(lt_sun_k_job.group, t->page, page))
+					page->width = -1;
+			}
+			if (page->rgb)
+			{
+				column = (long)(PIN(uv[0], 0.0f, 1.0f) * (float)page->width);
+				row = (long)(PIN(uv[1], 0.0f, 1.0f) * (float)page->height);
+				column = PIN(column, 0, page->width - 1);
+				row = PIN(row, 0, page->height - 1);
+				at = (row * page->width + column) * 3;
+				for (a = 0; a < 3; a++)
+				{
+					linear[a] = lt_image_linear(page->rgb[at + a] / 255.0f);
+					if (page->rgb[at + a] >= LT_SUN_K_CLIPPED)
+						clipped = TRUE;
+				}
+				out->y = lt_light_luminance(linear);
+				out->clipped = clipped;
+				/* (the terms: 1, the sun's, the fills', the sky's) */
+				memset(out->terms, 0, sizeof(out->terms));
+				out->terms[0] = 1.0f;
+				for (fill = -1; fill < lt_sun_k_job.fill_count; fill++)
+				{
+					float const *direction = fill < 0 ? lt_sun_k_job.direction : lt_sun_k_job.fill_directions[fill];
+					float cosine = t->normal[0] * direction[0] + t->normal[1] * direction[1] + t->normal[2] * direction[2];
+
+					if (cosine > 0.0f && lt_sun_k_open(fill < 0 ? &lt_sun_k_job.casters : &lt_sun_k_job.surfaces,
+						point, t->normal, direction))
+						out->terms[2 + fill] = cosine;
+				}
+				/* (the sky: cosine-distributed rays about the normal, on a
+				basis of the normal's) */
+				if (fabs(t->normal[2]) < 0.9f)
+				{
+					tangent[0] = -t->normal[1];
+					tangent[1] = t->normal[0];
+					tangent[2] = 0.0f;
+				}
+				else
+				{
+					tangent[0] = 0.0f;
+					tangent[1] = -t->normal[2];
+					tangent[2] = t->normal[1];
+				}
+				length = (float)sqrt(tangent[0] * tangent[0] + tangent[1] * tangent[1] + tangent[2] * tangent[2]);
+				for (a = 0; a < 3; a++)
+					tangent[a] /= length;
+				bitangent[0] = t->normal[1] * tangent[2] - t->normal[2] * tangent[1];
+				bitangent[1] = t->normal[2] * tangent[0] - t->normal[0] * tangent[2];
+				bitangent[2] = t->normal[0] * tangent[1] - t->normal[1] * tangent[0];
+				for (ray = 0; ray < LT_SUN_K_SKY_RAYS; ray++)
+				{
+					float u1 = lt_sun_k_uniform(&lt_sun_k_job.state), u2 = lt_sun_k_uniform(&lt_sun_k_job.state);
+					float radius = (float)sqrt(u1), angle = 6.2831853f * u2, up = (float)sqrt(MAX(1.0f - u1, 0.0f));
+					float direction[3];
+
+					for (a = 0; a < 3; a++)
+					{
+						direction[a] = tangent[a] * radius * (float)cos(angle) + bitangent[a] * radius * (float)sin(angle) +
+							t->normal[a] * up;
+					}
+					if (lt_sun_k_open(&lt_sun_k_job.surfaces, point, t->normal, direction))
+						open += 1.0f;
+				}
+				out->terms[2 + lt_sun_k_job.fill_count] = open / LT_SUN_K_SKY_RAYS;
+				/* (the sun's term second: the fills' after it, the sky last) */
+				{
+					float x = out->terms[1];
+
+					if (x > 0.05f)
+						lt_sun_k_job.lit++;
+					lt_sun_k_job.sx += x;
+					lt_sun_k_job.sy += out->y;
+					lt_sun_k_job.sxx += (double)x * x;
+					lt_sun_k_job.sxy += (double)x * out->y;
+					lt_sun_k_job.syy += (double)out->y * out->y;
+				}
+				lt_sun_k_job.taken++;
+			}
+			if (budget_ns > 0 && (chunk & (LT_SUN_K_LIVE_CHUNK - 1)) == 0 &&
+				(SDL_GetTicksNS() - step_start) >= budget_ns)
+			{
+				lt_sun_k_job.cpu_ms += (double)(SDL_GetTicksNS() - step_start) / 1.0e6;
+				return FALSE;
+			}
+		}
+		lt_sun_k_job_release_scene();
+		if (lt_sun_k_job.taken < 3 * LT_SUN_K_TERMS)
+		{
+			lt_sun_k_job.cpu_ms += (double)(SDL_GetTicksNS() - step_start) / 1.0e6;
+			*result = lt_sun_k_job_finish();
+			return TRUE;
+		}
+		lt_sun_k_job.stage = _lt_sun_k_job_fit;
+		lt_sun_k_job.fit_bound = 0;
+		if (budget_ns > 0)
+		{
+			lt_sun_k_job.cpu_ms += (double)(SDL_GetTicksNS() - step_start) / 1.0e6;
+			return FALSE;
+		}
+	}
+	if (lt_sun_k_job.stage == _lt_sun_k_job_fit)
+	{
+		while (lt_sun_k_job.fit_bound < LT_SUN_K_BOUNDS)
+		{
+			int bound = lt_sun_k_job.fit_bound++;
+
+			lt_sun_k_job.fits[bound] = lt_sun_k_censored(lt_sun_k_job.points, lt_sun_k_job.taken,
+				bounds[bound], lt_sun_k_job.terms);
+			lt_sun_k_job.ks[bound] = lt_sun_k_job.fits[bound].ok ?
+				(float)(lt_sun_k_job.fits[bound].slope / (lt_sun_k_job.luminance * lt_sun_k_job.power)) : 0.0f;
+			if (bound == 0 || lt_sun_k_job.ks[bound] < lt_sun_k_job.least)
+				lt_sun_k_job.least = lt_sun_k_job.ks[bound];
+			if (bound == 0 || lt_sun_k_job.ks[bound] > lt_sun_k_job.most)
+				lt_sun_k_job.most = lt_sun_k_job.ks[bound];
+			if (budget_ns > 0 && lt_sun_k_job.fit_bound < LT_SUN_K_BOUNDS)
+			{
+				lt_sun_k_job.cpu_ms += (double)(SDL_GetTicksNS() - step_start) / 1.0e6;
+				return FALSE;
+			}
+		}
+		lt_sun_k_job.cpu_ms += (double)(SDL_GetTicksNS() - step_start) / 1.0e6;
+		*result = lt_sun_k_job_finish();
+		return TRUE;
+	}
+	*result = 1.0f;
+	return TRUE;
+}
+
+float lt_sun_bake_k(long sky_index, int which, int count, struct lt_input_sky_light const *lights)
+{
+	struct structure_bsp const *structure_bsp = global_structure_bsp_get();
+	struct lt_input_sky_light const *sun;
+	unsigned long long dkey;
+	float result = 1.0f;
+	int index;
+
+	if (!structure_bsp || which < 0 || which >= count)
+		return 1.0f;
+	sun = &lights[which];
+	if (structure_bsp != lt_sun_k.structure_bsp)
+	{
+		lt_sun_k.structure_bsp = structure_bsp;
+		lt_sun_k.told = FALSE;
+	}
+	if (lt_sun_k_job.stage != _lt_sun_k_job_idle &&
+		(lt_sun_k_job.structure_bsp != structure_bsp || lt_sun_k_job.group != structure_bsp->lightmap_group.index))
+	{
+		lt_sun_k_job_free();
+	}
+	for (index = 0; index < lt_sun_k.count; index++)
+	{
+		if (lt_sun_k.kept[index].structure_bsp == structure_bsp &&
+			lt_sun_k.kept[index].sky_index == sky_index && lt_sun_k.kept[index].light_index == which &&
+			!memcmp(lt_sun_k.kept[index].direction, sun->direction, sizeof(lt_sun_k.kept[index].direction)) &&
+			!memcmp(lt_sun_k.kept[index].color, sun->color, sizeof(lt_sun_k.kept[index].color)) &&
+			lt_sun_k.kept[index].power == sun->power)
+		{
+			return lt_sun_k.kept[index].k;
+		}
+	}
+	lt_sun_k_disk_load();
+	dkey = lt_sun_k_disk_key(structure_bsp, sky_index, which, count, lights);
+	for (index = 0; index < lt_sun_k.disk_count; index++)
+	{
+		if (lt_sun_k.disk[index].key == dkey)
+		{
+			int slot = lt_sun_k.count < LT_SUN_K_KEPT ? lt_sun_k.count++ : LT_SUN_K_KEPT - 1;
+
+			lt_sun_k.kept[slot].structure_bsp = structure_bsp;
+			lt_sun_k.kept[slot].sky_index = sky_index;
+			lt_sun_k.kept[slot].light_index = which;
+			memcpy(lt_sun_k.kept[slot].direction, sun->direction, sizeof(lt_sun_k.kept[slot].direction));
+			memcpy(lt_sun_k.kept[slot].color, sun->color, sizeof(lt_sun_k.kept[slot].color));
+			lt_sun_k.kept[slot].power = sun->power;
+			lt_sun_k.kept[slot].k = lt_sun_k.disk[index].k;
+			platform_log("lt lights: sun %d of sky %ld: k %.3f (cached)", which, sky_index, lt_sun_k.disk[index].k);
+			return lt_sun_k.disk[index].k;
+		}
+	}
+	/* (under live Pure PT mid-level BSP switches, time-slice the 48k-sample
+	measurement across frames instead of stalling the game thread for ~470 ms) */
+	if (lt_sun_k_async_wanted())
+	{
+		if (lt_sun_k_job.stage != _lt_sun_k_job_idle && lt_sun_k_job.dkey != dkey)
+			return lt_sun_k_fallback_k(sky_index, which, sun);
+		if (lt_sun_k_job.stage == _lt_sun_k_job_idle)
+		{
+			if (!lt_sun_k_job_start(structure_bsp, sky_index, which, count, lights, dkey, &result))
+				return lt_sun_k_fallback_k(sky_index, which, sun);
+		}
+		else if (!lt_sun_k_job_step(LT_SUN_K_LIVE_BUDGET_NS, &result))
+		{
+			return lt_sun_k_fallback_k(sky_index, which, sun);
+		}
+	}
+	else
+	{
+		if (lt_sun_k_job.stage != _lt_sun_k_job_idle && lt_sun_k_job.dkey != dkey)
+			lt_sun_k_job_free();
+		if (lt_sun_k_job.stage == _lt_sun_k_job_idle)
+		{
+			if (!lt_sun_k_job_start(structure_bsp, sky_index, which, count, lights, dkey, &result))
+				(void)lt_sun_k_job_step(0ULL, &result);
+		}
+		else
+		{
+			(void)lt_sun_k_job_step(0ULL, &result);
+		}
+	}
+	if (result < 0.0f)
+		return 1.0f;
+	lt_sun_k_store(structure_bsp, sky_index, which, sun, dkey, result);
+	return result;
 }

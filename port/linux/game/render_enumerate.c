@@ -64,6 +64,8 @@ each structure's first sight, every model and effect).
 #include "objects/object_definitions.h"
 #include "objects/object_types.h"
 #include "objects/widgets/glow.h"
+#include "objects/widgets/antenna.h"
+#include "game/players.h"
 #include "objects/widgets/light_volumes.h"
 #include "rasterizer/rasterizer.h"
 #include "rasterizer/rasterizer_cinematics.h"
@@ -143,6 +145,8 @@ int config_boolean(char const *name);
 /* (d3d8_device.c's: config_changes() as the frame took the settings up) */
 unsigned long halo_gpu_settings_taken(void);
 void platform_log(char const *format, ...);
+void halo_loading_pump_events(void);
+void halo_loading_map_progress(float progress);
 /* cache_files.c's */
 boolean tag_index_is_group(long tag_index, long group_tag);
 
@@ -568,16 +572,14 @@ boolean render_enumerate_structure_wanted(short structure_bsp_index)
 	return structure_bsp_cache_reference_materials(reference, structure_keys_visit, NULL) && structure_keys.found;
 }
 
-#ifdef HALO_VR
-/* The VR mode records no preparation (render_prepared.c's
-prepared_enabled: its eyes' and HUD's views are not journaled), so no record
-can carry a later structure's own walk: there, until it does, the map's
-first frame draws its other structures' materials as it did before #1181,
-each by a material of the first structure of the same class
+/* Other structures' materials drawn during the map's initial loading-screen
+enumeration, each by a material of the first structure of the same class
 (MATERIAL_KEY_CLASS) standing in for it, drawn with its shader (and its
 permutation 0) and given its own back after the round, in rounds of its
 world's passes after the frame's; a key no material of the first can stand
-in for is left to its structure's own walk, at the switch to it. */
+in for is left to its structure's own walk, at the switch to it. This avoids
+mid-level BSP-switch enumeration hitches on all builds (both desktop and VR)
+whenever a later BSP's materials were not already in a replayed record. */
 
 /* the rounds of the map's other structures' materials drawn as its first
 frame's (stand_ins_next), at most */
@@ -713,6 +715,8 @@ static boolean stand_ins_next(struct structure_bsp *structure_bsp, struct enumer
 
 				if (MATERIAL_KEY_CLASS(pending) != MATERIAL_KEY_CLASS(key))
 					continue;
+				if (stand_ins.count >= MAXIMUM_ENUMERATED_MATERIALS)
+					break;
 				stand_ins.materials[stand_ins.count] = material;
 				stand_ins.shader_indices[stand_ins.count] = material->shader.index;
 				stand_ins.permutation_indices[stand_ins.count] = material->permutation_index;
@@ -737,8 +741,6 @@ static boolean stand_ins_next(struct structure_bsp *structure_bsp, struct enumer
 	}
 	return TRUE;
 }
-
-#endif
 
 static boolean pass_window_first(void)
 {
@@ -1005,13 +1007,13 @@ boolean render_enumerate_begin(boolean mirrors, boolean scope)
 	/* A map's models and effects once, each structure once, in each view. */
 	enumerate.everything = *enumerate.structure_bsps_enumerated[view] == 0;
 	enumerate.map_drawn = enumerate.everything;
-#ifdef HALO_VR
-	/* (and with them, its other structures' materials, standing in) */
-	if (enumerate.everything)
+	/* (and with them, its other structures' materials, standing in behind the
+	loading screen so mid-level BSP switches do not hitch; skipped during
+	stock-record capture so each BSP records its own genuine segment) */
+	if (enumerate.everything && !menu_pictures_preparing())
 		stand_ins_collect(global_structure_bsp_get(), enumerate.materials_enumerated[view]);
 	else
 		stand_ins.pending.count = stand_ins.round = 0;
-#endif
 	enumerate.scope = scope;
 	enumerate.interface_drawn = FALSE;
 	if (enumerate.everything)
@@ -1035,10 +1037,12 @@ boolean render_enumerate_begin(boolean mirrors, boolean scope)
 	each), the models' material and masking pipelines first made in play) */
 	if (enumerate.everything && !scope && lt_lights_pass_on() && world_ao_rt_scene_ready())
 		world_ao_rt_frame();
+	halo_loading_map_progress(0.38f);
 	/* (a map's first: from its record, where it has one: render_prepared.c;
 	its structure's materials then counted as the walk counts them) */
 	if (enumerate.everything && !scope && render_prepared_replay(enumerate.mirrors))
 	{
+		halo_loading_map_progress(0.85f);
 		struct structure_bsp *structure_bsp = global_structure_bsp_get();
 		struct enumerated_materials *enumerated = enumerate.materials_enumerated[view];
 		unsigned long structures, mirrored;
@@ -1057,6 +1061,32 @@ boolean render_enumerate_begin(boolean mirrors, boolean scope)
 		}
 		platform_log("render: the map's and its structure %d's shaders and pipelines made from its record, with %d "
 			"other structures' own", structure_bsp_index, counted);
+		/* If any inactive BSP still has materials not covered by the replayed
+		record, pre-enumerate them as stand-ins now behind the loading screen so
+		entering those BSPs later incurs zero hitch. */
+		if (structure_bsp && !menu_pictures_preparing())
+		{
+			stand_ins_collect(structure_bsp, enumerated);
+			if (stand_ins_next(structure_bsp, enumerated))
+			{
+				enumerate.everything = FALSE;
+				enumerate.map_drawn = FALSE;
+				enumerate.own_fog = render.fog;
+				halo_load_trace("enumerate.begin", NULL);
+				enumerate.started = system_milliseconds();
+				enumerate.started_cpu = halo_thread_cpu_seconds();
+				enumerate.pass = 0;
+				enumerate.lens_flare_count = rasterizer_lens_flares_port_count();
+				while (!pass_drawn())
+					enumerate.pass++;
+				fog_set(pass_fog());
+				render_enumerating = TRUE;
+				prepared_coverage_label("walk");
+				halo_gpu_prepare(FALSE);
+				texture_cache_preparation_begin();
+				return TRUE;
+			}
+		}
 		return FALSE;
 	}
 	enumerate.own_fog = render.fog;
@@ -1085,6 +1115,7 @@ boolean render_enumerate_next(void)
 {
 	double waited, cpu;
 
+	halo_loading_pump_events();
 	if (enumerate.fog_screen == NONE)
 	{
 		do
@@ -1095,6 +1126,8 @@ boolean render_enumerate_next(void)
 			fog_set(pass_fog());
 			if (menu_pictures_preparing())
 				menu_pictures_recording((float)enumerate.pass / (float)passes());
+			else
+				halo_loading_map_progress(0.38f + 0.17f * ((float)enumerate.pass / (float)passes()));
 			return TRUE;
 		}
 	}
@@ -1108,9 +1141,7 @@ boolean render_enumerate_next(void)
 		return TRUE;
 	}
 	enumerate.fog_screen = NONE;
-#ifdef HALO_VR
 	if (!stand_ins.round)
-#endif
 	{
 		if (!enumerate.scope)
 			enumerate.interface_pending = enumerate.everything && !enumerate.interface_drawn;
@@ -1120,9 +1151,8 @@ boolean render_enumerate_next(void)
 			structure_materials(global_structure_bsp_get(), enumerate.materials_enumerated[enumerate.scope ? 1 : 0], TRUE,
 				enumerate.mirrors);
 	}
-#ifdef HALO_VR
-	/* (VR: the map's other structures' materials, standing in, in the
-	world's passes alone) */
+	/* (the map's other structures' materials, standing in, in the world's
+	passes alone) */
 	if (stand_ins_next(global_structure_bsp_get(), enumerate.materials_enumerated[enumerate.scope ? 1 : 0]))
 	{
 		enumerate.everything = FALSE;
@@ -1132,7 +1162,6 @@ boolean render_enumerate_next(void)
 		fog_set(pass_fog());
 		return TRUE;
 	}
-#endif
 	render.fog = enumerate.own_fog;
 	rasterizer_lens_flares_port_truncate(enumerate.lens_flare_count);
 	render_enumerating = FALSE;
@@ -1140,7 +1169,9 @@ boolean render_enumerate_next(void)
 	cpu = halo_thread_cpu_seconds();
 	cpu = cpu < 0.0 || enumerate.started_cpu < 0.0 ? -1.0 : cpu - enumerate.started_cpu;
 	/* (the loading screen's end: the shaders and pipelines made) */
+	halo_loading_map_progress(0.55f);
 	waited = halo_gpu_prepared();
+	halo_loading_map_progress(0.85f);
 	render_prepared_record_end();
 	if (menu_pictures_preparing())
 		menu_pictures_recording(1.0f);
@@ -1313,9 +1344,14 @@ permutations) */
 static struct model_state const model_states[] =
 {
 	{ FALSE, FALSE, _colours_black, FALSE },
+	{ FALSE, FALSE, _colours_black, TRUE },
 	{ FALSE, FALSE, _colours_white, FALSE },
+	{ FALSE, TRUE, _colours_grey, FALSE },
 	{ FALSE, TRUE, _colours_grey, TRUE },
+	{ TRUE, FALSE, _colours_black, FALSE },
+	{ TRUE, FALSE, _colours_black, TRUE },
 	{ TRUE, FALSE, _colours_white, FALSE },
+	{ TRUE, TRUE, _colours_grey, FALSE },
 	{ TRUE, TRUE, _colours_grey, TRUE },
 };
 
@@ -2014,9 +2050,10 @@ void render_enumerate_effects(void)
 	effect_sprite_emitter = TRUE;
 	glow_port_enumerate(effect_sprite);
 	effect_sprite_emitter = FALSE;
-	/* (rain and snow: lit by the light grid, weather_particle_systems.c) */
+	/* (rain, snow and antennas: lit by the light grid) */
 	effect_sprite_lit = TRUE;
 	weather_particle_systems_port_enumerate(effect_sprite);
+	antenna_port_enumerate(effect_sprite);
 	effect_sprite_lit = FALSE;
 	/* (a contrail's shader is drawn as an effect's: rasterizer_xbox_transparent_geometry.c) */
 	tag_iterator_new(&iterator, CONTRAIL_DEFINITION_TAG);
@@ -2217,8 +2254,15 @@ static void widget_bitmap_draw(void)
 
 void render_enumerate_interface(void)
 {
-	if (!render_enumerating || !enumerate.everything || enumerate.pass != 0 || render.local_player_index == NONE)
+	short saved_player;
+
+	if (!render_enumerating || !enumerate.everything || enumerate.pass != 0)
 		return;
+	if (render.local_player_index == NONE && local_player_get_player_index(0) == NONE)
+		return;
+	saved_player = render.local_player_index;
+	if (render.local_player_index == NONE)
+		render.local_player_index = 0;
 	enumerate.interface_drawn = TRUE;
 	rasterizer_hud_begin();
 	unit_huds_draw();
@@ -2234,6 +2278,7 @@ void render_enumerate_interface(void)
 
 		draw_quad(&bar, 0xff000000);
 	}
+	render.local_player_index = saved_player;
 }
 
 void render_enumerate_screen_flashes(void)

@@ -89,8 +89,18 @@ unsigned long config_changes(void);
 #define TACTICS_COLLAPSE_REACH 30.0f
 #define TACTICS_FALL_BACK_REACH 40.0f
 #define TACTICS_TRADE_REACH 40.0f
-#define TACTICS_ITEM_REACH 50.0f
+#define TACTICS_ITEM_REACH 140.0f
+#define TACTICS_ITEM_SLOTS 2
 #define TACTICS_CROSSFIRE_DEGREES 60.0f
+/* caps on how many bots of a team rally, collapse, or support one teammate,
+and the crowd-repulsion radius (14 wu, 2+ mates -> lateral flank +20..35 wu) */
+#define TACTICS_MAX_RALLY_BOTS 3
+#define TACTICS_MAX_COLLAPSE_BOTS 2
+#define TACTICS_MAX_SUPPORT_PER_MATE 2
+#define TACTICS_CROWD_RADIUS 14.0f
+#define TACTICS_CROWD_LIMIT 2
+#define TACTICS_FLANK_MIN 20.0f
+#define TACTICS_FLANK_SPAN 16
 
 struct tactics_player
 {
@@ -120,8 +130,9 @@ struct tactics_bot
 	short tactic;
 	real_point3d point;
 	long decide_tick;
-	/* it goes back to a teammate (support), until within reach */
+	/* it goes back to a teammate (support), until within reach; which mate */
 	boolean supporting;
+	long support_player_index;
 	/* the human it escorts (its datum, NONE) */
 	long escort_player_index;
 };
@@ -151,9 +162,9 @@ struct tactics_team
 	/* where its players spawn, summed */
 	real_point3d home_sum;
 	long home_count;
-	/* the bot best placed for each power item (bot number, NONE), and
-	since when it is */
-	long item_bots[BOTS_KNOWLEDGE_MAXIMUM_ITEMS];
+	/* the best placed bots for each power item (up to two per team, bot
+	number or NONE), and since when they are */
+	long item_bots[BOTS_KNOWLEDGE_MAXIMUM_ITEMS][TACTICS_ITEM_SLOTS];
 	long item_bot_ticks[BOTS_KNOWLEDGE_MAXIMUM_ITEMS];
 	/* the killer's shield as the team last saw it (a bot of the team on it
 	as its target), the tick of that */
@@ -625,9 +636,9 @@ static boolean tactics_bot_busy(struct tactics_bot const *bot)
 		bot->tactic == _bots_tactic_trade || bot->tactic == _bots_tactic_fall_back;
 }
 
-/* each power item the best placed bot's of the team: within 50 units, not
-holding it, no escort, not in a fight nor on a trade or falling back; the
-nearest, one hurt or holding another power weapon less so */
+/* each power item the best placed bots' of the team (up to two): within
+140 units, not holding it, no escort, not in a fight nor on a trade or
+falling back; the nearest, one hurt or holding another power weapon less so */
 static void tactics_choose_item_bots(short team)
 {
 	struct tactics_team *side = &bots_tactics.teams[team];
@@ -636,10 +647,13 @@ static void tactics_choose_item_bots(short team)
 	for (item_index = 0; item_index < BOTS_KNOWLEDGE_MAXIMUM_ITEMS; item_index++)
 	{
 		struct bots_item item;
-		long bot_index, best = NONE, before = side->item_bots[item_index];
-		real best_score = REAL_MAX;
+		long bot_index, best = NONE, second = NONE;
+		long before_best = side->item_bots[item_index][0];
+		long before_second = side->item_bots[item_index][1];
+		real best_score = REAL_MAX, second_score = REAL_MAX;
 
-		side->item_bots[item_index] = NONE;
+		side->item_bots[item_index][0] = NONE;
+		side->item_bots[item_index][1] = NONE;
 		if (item_index >= count || !bots_knowledge_item(item_index, &item, NULL) || !item.power)
 			continue;
 		for (bot_index = 0; bot_index < BOTS_MAXIMUM; bot_index++)
@@ -678,12 +692,20 @@ static void tactics_choose_item_bots(short team)
 			}
 			if (score < best_score)
 			{
+				second_score = best_score;
+				second = best;
 				best_score = score;
 				best = bot_index;
 			}
+			else if (score < second_score)
+			{
+				second_score = score;
+				second = bot_index;
+			}
 		}
-		side->item_bots[item_index] = best;
-		if (best != before)
+		side->item_bots[item_index][0] = best;
+		side->item_bots[item_index][1] = second;
+		if (best != before_best || second != before_second)
 			side->item_bot_ticks[item_index] = bots_tactics.now;
 	}
 }
@@ -705,14 +727,20 @@ void bots_tactics_reset(void)
 	{
 		bots_tactics.bots[index].player_index = NONE;
 		bots_tactics.bots[index].target_player_index = NONE;
+		bots_tactics.bots[index].support_player_index = NONE;
 		bots_tactics.bots[index].escort_player_index = NONE;
 	}
 	for (team = 0; team < TACTICS_TEAMS; team++)
 	{
+		short slot;
+
 		bots_tactics.teams[team].trade_killer = NONE;
 		bots_tactics.teams[team].trade_bot = NONE;
 		for (index = 0; index < BOTS_KNOWLEDGE_MAXIMUM_ITEMS; index++)
-			bots_tactics.teams[team].item_bots[index] = NONE;
+		{
+			for (slot = 0; slot < TACTICS_ITEM_SLOTS; slot++)
+				bots_tactics.teams[team].item_bots[index][slot] = NONE;
+		}
 	}
 }
 
@@ -889,6 +917,7 @@ void bots_tactics_bot_done(long bot_index, long player_index, long target_player
 	{
 		csmemset(bot, 0, sizeof(*bot));
 		bot->player_index = player_index;
+		bot->support_player_index = NONE;
 		bot->escort_player_index = NONE;
 		bot->target_player_index = NONE;
 	}
@@ -1030,6 +1059,95 @@ static void tactics_spread(long bot_index, real_point3d const *point, real dista
 	spread->z = point->z;
 }
 
+/* how many alive teammates on team (excluding ignore_a and ignore_b) stand
+within radius of point */
+static long tactics_teammates_near(short team, real_point3d const *point, real radius, long ignore_a, long ignore_b)
+{
+	long index, count = 0;
+
+	for (index = 0; index < TACTICS_PLAYERS; index++)
+	{
+		struct tactics_player const *mate = &bots_tactics.players[index];
+
+		if (mate->seen_tick != bots_tactics.now || !mate->alive || mate->team != team ||
+			mate->datum == ignore_a || mate->datum == ignore_b)
+		{
+			continue;
+		}
+		if (tactics_distance(&mate->position, point) < radius)
+			count++;
+	}
+	return count;
+}
+
+/* how many other alive bots on team currently hold that tactic (and, when
+support_target != NONE, are supporting that specific teammate) */
+static long tactics_tactic_count(short team, short tactic, long ignore_bot_index, long support_target)
+{
+	long index, count = 0;
+
+	for (index = 0; index < BOTS_MAXIMUM; index++)
+	{
+		struct tactics_player *other;
+		struct tactics_bot const *other_bot;
+
+		if (index == ignore_bot_index)
+			continue;
+		other = tactics_bot_player(index, NULL);
+		if (!other || other->team != team)
+			continue;
+		other_bot = &bots_tactics.bots[index];
+		if (other_bot->tactic != tactic)
+			continue;
+		if (support_target != NONE && other_bot->support_player_index != support_target)
+			continue;
+		count++;
+	}
+	return count;
+}
+
+/* crowd-repulsion check for a candidate tactic point: if fewer than
+TACTICS_CROWD_LIMIT (2) teammates are within TACTICS_CROWD_RADIUS (14 wu),
+use target as-is; otherwise try offsetting +20..35 wu laterally (left/right
+by bot_index) onto walkable ground to establish a flanking crossfire angle.
+FALSE if both sides are crowded or off-map (reject the clumped tactic). */
+static boolean tactics_crowd_adjust(long bot_index, struct tactics_player const *player,
+	real_point3d const *target, real_point3d *out)
+{
+	real dx, dy, base_angle, flank_dist;
+	short attempt;
+
+	if (tactics_teammates_near(player->team, target, TACTICS_CROWD_RADIUS, player->datum, NONE) < TACTICS_CROWD_LIMIT)
+	{
+		*out = *target;
+		return TRUE;
+	}
+	dx = target->x - player->position.x;
+	dy = target->y - player->position.y;
+	if (dx * dx + dy * dy > 1.0f)
+		base_angle = (real)atan2(dy, dx);
+	else
+		base_angle = (real)bot_index * 2.39996323f;
+	flank_dist = TACTICS_FLANK_MIN + (real)((bot_index * 7) % TACTICS_FLANK_SPAN);
+	for (attempt = 0; attempt < 2; attempt++)
+	{
+		real sign = ((bot_index + attempt) & 1) ? 1.0f : -1.0f;
+		real angle = base_angle + sign * (TACTICS_PI * 0.5f);
+		real_point3d candidate;
+
+		candidate.x = target->x + (real)cos(angle) * flank_dist;
+		candidate.y = target->y + (real)sin(angle) * flank_dist;
+		candidate.z = target->z;
+		if (tactics_teammates_near(player->team, &candidate, TACTICS_CROWD_RADIUS, player->datum, NONE) < TACTICS_CROWD_LIMIT &&
+			bots_point_on_ground(&candidate))
+		{
+			*out = candidate;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /* the team's ask of the bot, looked at once a second */
 static short tactics_decide(long bot_index, struct tactics_player *player, struct tactics_team *side,
 	real_point3d *point)
@@ -1038,7 +1156,9 @@ static short tactics_decide(long bot_index, struct tactics_player *player, struc
 	long now = bots_tactics.now, index;
 	struct tactics_player *human, *nearest = NULL;
 	real nearest_score = REAL_MAX;
+	real_point3d candidate;
 
+	bot->support_player_index = NONE;
 	if (side->trade_killer != NONE && side->trade_bot == bot_index)
 	{
 		struct bots_known_enemy known[BOTS_KNOWLEDGE_MAXIMUM_KNOWN];
@@ -1056,16 +1176,20 @@ static short tactics_decide(long bot_index, struct tactics_player *player, struc
 	}
 	if (now < side->fall_back_until_tick &&
 		tactics_distance(&player->position, &side->last_death_point) < TACTICS_FALL_BACK_REACH &&
-		tactics_distance(&player->position, &side->rally_point) > 5.0f)
+		tactics_distance(&player->position, &side->rally_point) > 5.0f &&
+		tactics_tactic_count(player->team, _bots_tactic_fall_back, bot_index, NONE) < TACTICS_MAX_RALLY_BOTS)
 	{
-		tactics_spread(bot_index, &side->rally_point, TACTICS_SPACING * 1.5f, point);
-		return _bots_tactic_fall_back;
+		tactics_spread(bot_index, &side->rally_point, TACTICS_SPACING * 2.5f, &candidate);
+		if (tactics_crowd_adjust(bot_index, player, &candidate, point))
+			return _bots_tactic_fall_back;
 	}
 	if (now < side->pick_until_tick && tactics_distance(&player->position, &side->pick_point) < TACTICS_COLLAPSE_REACH &&
-		tactics_distance(&player->position, &side->pick_point) > 3.0f)
+		tactics_distance(&player->position, &side->pick_point) > 3.0f &&
+		tactics_tactic_count(player->team, _bots_tactic_collapse, bot_index, NONE) < TACTICS_MAX_COLLAPSE_BOTS)
 	{
-		tactics_spread(bot_index, &side->pick_point, TACTICS_SPACING * 1.5f, point);
-		return _bots_tactic_collapse;
+		tactics_spread(bot_index, &side->pick_point, TACTICS_SPACING * 2.5f, &candidate);
+		if (tactics_crowd_adjust(bot_index, player, &candidate, point))
+			return _bots_tactic_collapse;
 	}
 	human = tactics_player(bot->escort_player_index);
 	if (human && human->alive)
@@ -1077,18 +1201,30 @@ static short tactics_decide(long bot_index, struct tactics_player *player, struc
 			*point = player->position;
 		return _bots_tactic_escort;
 	}
-	for (index = 0; index < TACTICS_PLAYERS; index++)
+	if (tactics_tactic_count(player->team, _bots_tactic_support, bot_index, NONE) < TACTICS_MAX_RALLY_BOTS)
 	{
-		struct tactics_player *mate = &bots_tactics.players[index];
-		real score;
-
-		if (mate == player || mate->seen_tick != now || !mate->alive || mate->team != player->team)
-			continue;
-		score = tactics_distance(&mate->position, &player->position) * (mate->bot ? 1.0f : 0.5f);
-		if (score < nearest_score)
+		for (index = 0; index < TACTICS_PLAYERS; index++)
 		{
-			nearest_score = score;
-			nearest = mate;
+			struct tactics_player *mate = &bots_tactics.players[index];
+			real score;
+
+			if (mate == player || mate->seen_tick != now || !mate->alive || mate->team != player->team)
+				continue;
+			/* (do not pile onto a teammate who already has >= 2 mates nearby or
+			already has 2 bots supporting them) */
+			if (tactics_teammates_near(player->team, &mate->position, TACTICS_CROWD_RADIUS,
+					player->datum, mate->datum) >= TACTICS_CROWD_LIMIT ||
+				tactics_tactic_count(player->team, _bots_tactic_support, bot_index, mate->datum) >=
+					TACTICS_MAX_SUPPORT_PER_MATE)
+			{
+				continue;
+			}
+			score = tactics_distance(&mate->position, &player->position) * (mate->bot ? 1.0f : 0.5f);
+			if (score < nearest_score)
+			{
+				nearest_score = score;
+				nearest = mate;
+			}
 		}
 	}
 	if (nearest)
@@ -1104,8 +1240,13 @@ static short tactics_decide(long bot_index, struct tactics_player *player, struc
 		bot->supporting = FALSE;
 	if (bot->supporting)
 	{
-		*point = nearest->position;
-		return _bots_tactic_support;
+		tactics_spread(bot_index, &nearest->position, 8.0f, &candidate);
+		if (tactics_crowd_adjust(bot_index, player, &candidate, point))
+		{
+			bot->support_player_index = nearest->datum;
+			return _bots_tactic_support;
+		}
+		bot->supporting = FALSE;
 	}
 	return _bots_tactic_none;
 }
@@ -1138,15 +1279,19 @@ boolean bots_tactics_may_claim(long bot_index, long item_index)
 {
 	struct tactics_team *side;
 	struct tactics_player *player = tactics_bot_player(bot_index, &side);
-	long best;
+	short slot;
 
 	if (!tactics_on(player) || item_index < 0 || item_index >= BOTS_KNOWLEDGE_MAXIMUM_ITEMS)
 		return TRUE;
-	best = side->item_bots[item_index];
-	if (best == NONE || best == bot_index || !tactics_bot_player(best, NULL))
-		return TRUE;
-	/* (the bot chosen for it has had four seconds and claimed nothing,
-	bots.c asking only when no teammate goes for the item: the next may) */
+	for (slot = 0; slot < TACTICS_ITEM_SLOTS; slot++)
+	{
+		long chosen = side->item_bots[item_index][slot];
+
+		if (chosen == NONE || chosen == bot_index || !tactics_bot_player(chosen, NULL))
+			return TRUE;
+	}
+	/* (the bots chosen for it have had four seconds and left a slot free:
+	the next may) */
 	if (bots_tactics.now - side->item_bot_ticks[item_index] >= TICKS_PER_SECOND * 4)
 		return TRUE;
 	bots_tactics.items_deferred++;

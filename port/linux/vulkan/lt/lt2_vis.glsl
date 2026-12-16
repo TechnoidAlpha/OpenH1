@@ -70,25 +70,17 @@ bool lt2_vis_alpha_passes(rayQueryEXT q, vec3 d, vec2 cone)
     if ((table.words[at + 2u] & LT2_VIS_MATERIAL_TRANSPARENT) != 0u)
         return false;
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
-    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
-    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
     vec2 uv[3];
-    vec3 position[3];
     for (int corner = 0; corner < 3; corner++)
     {
-        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
+        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u;
         uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
-            uintBitsToFloat(table.words[where + 2u]), 1.0);
     }
     vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
     vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
-    vec2 dx, dy;
-    lt2_vis_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
-        position[2] - position[0], uv, dx, dy);
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
-    return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale).a >
+    return textureLod(hit_textures[nonuniformEXT(slot)], st, 0.0).a >
         uintBitsToFloat(table.words[at + 3u]);
 }
 

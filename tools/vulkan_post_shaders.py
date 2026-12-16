@@ -375,7 +375,8 @@ MOTION_RESOLVE_SOURCE = (
     "void main()\n"
     "{\n"
     "\tivec2 texel = ivec2(gl_FragCoord.xy);\n"
-    "\tvec4 object = texelFetch(objects_texture, texel, 0);\n"
+    "\tivec2 obj_size = textureSize(objects_texture, 0);\n"
+    "\tvec4 object = (obj_size.x > 1 || obj_size.y > 1) ? texelFetch(objects_texture, texel, 0) : vec4(0.0);\n"
     "\tfloat depth = texelFetch(depth_texture, texel, 0).r;\n"
     "\tif (object.w > 0.5 && abs(object.z - depth) <= max(1.5e-7, depth * 1.0e-6))\n"
     "\t{\n"
@@ -708,12 +709,30 @@ void main()
 }
 """
 # the depth's copy (DEPTH_COPY above): the depth read (set 1, binding 0) by
-# texel
+# texel; with mode.x > 0.5, scaled and unjittered from render-res into
+# display-res (nearest, never linear); with mode.y > 0.5, 1-bit first-person
+# stencil copy discarding pixels whose source stencil bit 0 (set 1, binding 1)
+# is clear
 DEPTH_COPY = """#version 450
+layout(std140, set = 0, binding = 1) uniform DepthCopyUniforms
+{
+\tvec4 scale_jitter;
+\tvec4 clamp_rect;
+\tvec4 mode;
+};
 layout(set = 1, binding = 0) uniform sampler2D depth_texture;
+layout(set = 1, binding = 1) uniform usampler2D stencil_texture;
 void main()
 {
-\tgl_FragDepth = texelFetch(depth_texture, ivec2(gl_FragCoord.xy), 0).r;
+\tivec2 texel;
+\tif (mode.x > 0.5)
+\t\ttexel = clamp(ivec2(floor(gl_FragCoord.xy * scale_jitter.xy + scale_jitter.zw)),
+\t\t\tivec2(clamp_rect.xy), ivec2(clamp_rect.zw));
+\telse
+\t\ttexel = ivec2(gl_FragCoord.xy);
+\tif (mode.y > 0.5 && (texelFetch(stencil_texture, texel, 0).r & 1u) == 0u)
+\t\tdiscard;
+\tgl_FragDepth = texelFetch(depth_texture, texel, 0).r;
 }
 """
 # display.contact_shadows' pass: its block (std140, set 0, binding 1; as

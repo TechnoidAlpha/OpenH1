@@ -44,9 +44,9 @@ the game has loaded it (sky_planet.c), with display.menu_planet_bump's relief
 #ifdef HALO_VULKAN
 
 /* the tiles' sizes: finer than the originals' (128, 256 and 64), as the sky
-magnifies them */
-#define NEBULA_SIZE 256
-#define STARS_SIZE 512
+magnifies them (1024 stars and 512 nebula stay crisp at 4K) */
+#define NEBULA_SIZE 512
+#define STARS_SIZE 1024
 #define MASK_SIZE 256
 
 /* the prototype's fitted values (Galaxy-3D runs/layers-u.json) */
@@ -551,7 +551,16 @@ unsigned int sky_layers_texture(unsigned long data, const struct xgpu_texture_de
 				layers.image[which] = xgpu_image_create(layers.pixels[which], layers.size[which],
 					layers.size[which], layers.levels[which], XGPU_IMAGE_RGBA, FALSE);
 			}
-			/* (the planet from the sprite as loaded, the first time it is drawn) */
+			/* (the planet from the sprite as loaded, the first time it is drawn:
+			skipped while sky_planets.c / lt/sky_planet.frag renders the 4K
+			procedural atmospheric planet directly from the stock bitmap) */
+			if (which == SKY_LAYER_PLANET)
+			{
+				char const *sp_env = getenv("HALO_SKY_PLANETS");
+
+				if (!sp_env || sp_env[0] != '0')
+					return 0;
+			}
 			if (which == SKY_LAYER_PLANET && !layers.image[which])
 			{
 				int baked = layers.planet_baked;

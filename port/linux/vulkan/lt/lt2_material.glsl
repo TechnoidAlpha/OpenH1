@@ -31,6 +31,30 @@
 #define LT2_MATERIAL_REFLECTANCE 4u
 #define LT2_MATERIAL_BODY 5u
 #define LT2_MATERIAL_BUMP_SCALE 6u
+// Clear materials range from water (0.02) through diamond (0.17); higher table F0 denotes a conductor.
+#define LT2_REFLECT_CONDUCTOR 0.2
+
+// The authored material key, or the triangle's evaluated shader in an older
+// frame. The path tracer and its reconstruction guides must agree on this.
+uint lt2_surface_material(uint guide, Lt2Vis vis)
+{
+    uint key = guide & 0x3fffu;
+    if ((guide & 0x8000u) != 0u && key != 0u)
+        return key - 1u;
+    if (vis.kind != LT2_VIS_KIND_NONE)
+    {
+        uint record = vis.mesh << 2;
+        if (table.words[record + 1u] != 0u)
+            return (table.words[table.words[record + 2u] + (vis.triangle >> 1)] >> ((vis.triangle & 1u) * 16u)) & 65535u;
+    }
+    return 0xffffffffu;
+}
+
+// Default dielectric endpoint where a material supplied no grazing response.
+vec3 lt2_pt_default_grazing(vec3 f0)
+{
+    return any(greaterThan(f0, vec3(0.0))) ? vec3(1.0) : vec3(0.0);
+}
 
 // the material's value of field (LT2_MATERIAL_*) where the table sets it, else derived
 float lt2_material_value(uint material, uint field, float derived)
@@ -67,6 +91,62 @@ float lt2_material_emission_scale(uint material)
 float lt2_material_reflectance(uint material)
 {
     return lt2_material_value(material, LT2_MATERIAL_REFLECTANCE, -1.0);
+}
+
+// On curated metals F0 describes the exposed metal. The environment shader's
+// texture and bump masks cover both the normal and grazing endpoints.
+void lt2_pt_reflectance(float reflectance, vec3 specular, vec3 grazing, vec3 environment_mask,
+    out vec3 f0, out vec3 f90)
+{
+    f0 = clamp(specular, 0.0, 1.0);
+    f90 = grazing;
+    if (reflectance >= 0.0)
+    {
+        f0 = vec3(clamp(reflectance, 0.0, 1.0));
+        f90 = lt2_pt_default_grazing(f0);
+        if (reflectance >= LT2_REFLECT_CONDUCTOR && environment_mask.r >= 0.0)
+        {
+            f0 *= environment_mask;
+            f90 = environment_mask;
+        }
+    }
+}
+
+void lt2_pt_guide_reflectance(uint material, uvec4 guide, vec4 specular_tex, out vec3 f0, out vec3 f90)
+{
+    vec3 specular = specular_tex.rgb;
+    vec3 grazing = lt2_pt_default_grazing(specular), mask = vec3(-1.0);
+    bool is_model_guide = false;
+    if ((guide.z & 0x8000u) != 0u)
+    {
+        vec3 gamma = vec3(uvec3(guide.y, guide.y >> 10u, guide.y >> 20u) & 1023u) / 1023.0;
+        if ((guide.y & (1u << 30u)) != 0u)
+        {
+            mask = gamma * gamma;
+            grazing = (guide.y & (1u << 31u)) != 0u ? mask : vec3(0.0);
+        }
+        else
+        {
+            is_model_guide = true;
+            grazing = gamma * gamma;
+        }
+    }
+    float reflectance = lt2_material_reflectance(material);
+    lt2_pt_reflectance(reflectance, specular, grazing, mask, f0, f90);
+    // Curated conductor models: modulate F0 between dielectric painted/matte areas (0.04) and
+    // bare brushed metal (reflectance) using Halo's per-pixel multipurpose mask + relief cavity AO
+    // stored in specular_albedo.a (models without a multipurpose map bind Halo's white default = 1.0).
+    if (is_model_guide && reflectance >= LT2_REFLECT_CONDUCTOR)
+    {
+        float model_mask = clamp(specular_tex.a, 0.0, 1.0);
+        f0 = mix(vec3(0.04), vec3(clamp(reflectance, 0.0, 1.0)), model_mask);
+        f90 = lt2_pt_default_grazing(f0);
+    }
+}
+
+void lt2_pt_guide_reflectance(uint material, uvec4 guide, vec3 specular, out vec3 f0, out vec3 f90)
+{
+    lt2_pt_guide_reflectance(material, guide, vec4(specular, 1.0), f0, f90);
 }
 
 float lt2_material_body(uint material)

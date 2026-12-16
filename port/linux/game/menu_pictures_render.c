@@ -1015,8 +1015,8 @@ static void prepare_screen(
 		part = recording_parts[0];
 	else
 		part = parts[prepare.state] + (parts[prepare.state + 1] - parts[prepare.state]) * prepare.recorded;
-	snprintf(caption, sizeof(caption), "%s \xB7 %ld of %ld", prepare.made_pictures ? "Menu pictures" :
-		"Maps", prepare.done, prepare.count);
+	snprintf(caption, sizeof(caption), "First-time setup \xB7 %s %ld of %ld",
+		prepare.made_pictures ? "menu pictures" : "maps", prepare.done, prepare.count);
 	halo_loading_screen_progress((prepare.done + part) / (real)prepare.count, caption);
 }
 

@@ -149,7 +149,13 @@ a second, its GPU's 7.6 ms a frame to 8.9; 256 is still twice the Xbox's
 #define GRAPHICS_SHADOW_RESOLUTION "512"
 #endif
 #define GRAPHICS_PER_PIXEL_LIGHTING "true"
+/* (desktop builds match RT by defaulting to "highest" to eliminate 2001 LOD
+popping; mobile and non-macOS ARM64 handhelds keep "native") */
+#if !defined(HALO_ANDROID) && !defined(HALO_IOS) && !(defined(HALO_ARM64_GUEST) && !defined(HALO_MACOS))
+#define GRAPHICS_MODEL_DETAIL "\"highest\""
+#else
 #define GRAPHICS_MODEL_DETAIL "\"native\""
+#endif
 /* (classic on the phones: on a Pixel 11 Pro at 120 Hz the enhanced lights
 were most of the 3D view's GPU time, and a 3-minute game with 7 bots went
 from 90 to 102 frames a second, its 1% low from 18 to 28 and its frames of
@@ -252,10 +258,11 @@ static const struct config_setting config_settings[] =
 		"on another iPhone, 1.0 on an iPad; on Android 0.8, or about 1080 rows\n"
 		"where 0.8 would draw more. Read at start on a phone or tablet. On a\n"
 		"computer 1.0 draws all the display's pixels, and so does 0 but on a Mac\n"
-		"and while NVIDIA DLSS upscales the ray-traced lighting (display.temporal_aa\n"
-		"\"dlss\"): then 0 is NVIDIA's Auto mode, by the output's resolution: 1.0\n"
-		"below 1920x1080, 0.67 (Quality) to 2560x1440, 0.5 (Performance) to\n"
-		"3840x2160, 0.33 (Ultra Performance) above. The\n"
+		"and while NVIDIA DLSS or AMD FSR upscales Path Tracing\n"
+		"(display.temporal_aa \"dlss\" or \"fsr\"): then 0 chooses the scale\n"
+		"automatically by the output's resolution: 1.0 below 1920x1080, 0.67\n"
+		"(Quality) to 2560x1440, 0.5 (Performance) to 3840x2160, 0.33 (Ultra\n"
+		"Performance) above. The\n"
 		"HUD and menus are drawn at the display's always. Vulkan scales up\n"
 		"sharply (whole multiples of the pixels, then smoothed), and it\n"
 		"multiplies display.supersampling." },
@@ -602,13 +609,14 @@ static const struct config_setting config_settings[] =
 		"\"enhanced\", off elsewhere (Metal, Android, older GPUs, the VR mode)." },
 	{ "display.ray_traced_lighting", _config_boolean, "false", "HALO_RAY_TRACED_LIGHTING", _environment_value,
 		_platform_all,
-		"Experimental: the level's lights, the flashlight and the sun traced on\n"
-		"the GPU, with the enhanced dynamic lights' newer light model: the still\n"
-		"world's light baked once as a level loads (kept in the cache folder for\n"
-		"its next load), what moves or changes traced each frame (docs/lt2.md).\n"
-		"Still in progress: expect visual bugs and a lower frame rate. Vulkan\n"
-		"where the GPU has ray queries, with display.dynamic_lights \"enhanced\";\n"
-		"off elsewhere. Off, nothing of it runs (port/linux/game/lt_lights.h)." },
+		"Path Tracing: full real-time path-traced lighting, shadows, and\n"
+		"reflections on the GPU (wavefront path tracing with ReSTIR DI/GI,\n"
+		"SHaRC radiance cache, and DLSS Ray Reconstruction where available).\n"
+		"Requires a Vulkan GPU with hardware ray queries and\n"
+		"display.dynamic_lights \"enhanced\"; off elsewhere." },
+	{ "display.setup_completed", _config_boolean, "false", "HALO_SETUP_COMPLETED", _environment_value,
+		_platform_all,
+		"Whether the first-run visual experience setup has been completed." },
 	{ "display.shadows", _config_string, "\"classic\"", "HALO_SHADOWS", _environment_value, _platform_all,
 		"The objects' shadows on the level: \"classic\" as the game draws them\n"
 		"(each drawn into a map, blurred and laid over the ground under it), or\n"
@@ -656,11 +664,11 @@ static const struct config_setting config_settings[] =
 		"the HUD keep inside, for a TV that cuts off its picture's edges\n"
 		"(overscan). 100 (the default) is the whole screen; 90 a TV's usual\n"
 		"safe area." },
-	{ "display.menu_galaxy", _config_string, "\"off\"", "HALO_MENU_GALAXY", _environment_value, _platform_all,
+	{ "display.menu_galaxy", _config_string, "\"auto\"", "HALO_MENU_GALAXY", _environment_value, _platform_all,
 		"The menus' galaxy sky (a screen's sky=\"galaxy\", docs/menu_screens.md),\n"
 		"Vulkan only: \"auto\" or \"stored\" draws it again over a second's frames\n"
 		"as the camera turns; \"live\" draws it whole each time; \"off\" keeps\n"
-		"ui.map's original bitmap. Other renderers keep it." },
+		"ui.map's original bitmap. Other renderers keep it." GRAPHICS_CHOOSES },
 	{ "display.menu_stars_brightness", _config_real, "1.0", "HALO_MENU_STARS_BRIGHTNESS", _environment_value,
 		_platform_all,
 		"With display.menu_galaxy: the menu sky's baked stars and the galaxy's\n"
@@ -816,7 +824,8 @@ static const struct config_setting config_settings[] =
 		"their size on the Xbox's 480 lines, at any resolution; \"native\" by their\n"
 		"size on the display's, so that more detail is kept at a distance at high\n"
 		"resolutions; \"highest\" draws the models \"native\" does, each at its most\n"
-		"detailed level; \"auto\" is \"native\" in VR and \"stock\" on a display." GRAPHICS_CHOOSES },
+		"detailed level; \"auto\" is \"native\" in VR and \"stock\" on a display.\n"
+		"Commented out, display.graphics and display.ray_tracing choose it." },
 	{ "display.safe_graphics_offer", _config_string, "\"off\"", "HALO_SAFE_GRAPHICS_OFFER", _environment_value,
 		_platform_desktop,
 		"After the graphics device was lost (a GPU driver crash, safe_graphics.c):\n"
@@ -1805,6 +1814,9 @@ static const struct config_setting config_settings[] =
 		"Hide HUD: the HUD, the reticle and the clock hidden or shown again, for\n"
 		"clean footage and screenshots (display.hide_hud). Not while the menu\n"
 		"studio is on (debug.menu_studio), whose F3 is its own.", _scope_keyboard },
+	{ "controls.photo_mode", _config_string, "\"F4\"", "HALO_KEY_PHOTO_MODE", _environment_value, _platform_all,
+		"Path Tracing Photo Mode: freeze the world and fly a free camera with\n"
+		"progressive unbiased path tracing (campaign solo and demo playback only).", _scope_keyboard },
 
 	{ "game.console_log", _config_string, "\"important\"", "HALO_CONSOLE_LOG", _environment_value, _platform_all,
 		"What the game's console shows on screen of what it logs: \"important\"\n"
@@ -5425,6 +5437,7 @@ static const struct
 	{ "display.soft_particles", "false" },
 	{ "display.alpha_coverage", "false" },
 	{ "display.smooth_lightmaps", "false" },
+	{ "display.menu_galaxy", "\"off\"" },
 	{ "game.enhanced_animations", "false", 1 },
 	{ "display.menu_fade", "true", 1 },
 };
@@ -5466,6 +5479,7 @@ static const struct
 	{ "display.ambient_occlusion", "\"ray_traced\"" },
 	{ "display.rt_reflections", "true" },
 	{ "display.rt_bounce", "true" },
+	{ "display.model_detail", "\"highest\"" },
 };
 
 #define NUMBER_OF_CONFIG_RAY_TRACING (sizeof(config_ray_tracing) / sizeof(config_ray_tracing[0]))

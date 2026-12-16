@@ -11,7 +11,7 @@ on Linux and macOS, never the computer's own). Run by hand, the compiler is GLSL
 when a build has made it, else the PATH's glslangValidator. --check also has spirv-val check each kernel when it is on
 the PATH (the build does not: an older spirv-val than the pinned glslang refuses newer SPIR-V).
 
-The ray-traced lighting, lt2 (xgpu_vulkan_lt2.c, docs/lt2.md): every lt/lt2_*.comp and .frag, found by name
+The ray-traced lighting, lt2 (xgpu_vulkan_lt2.c, docs/lt2.md): every lt/lt2_*.comp, .frag and .vert, found by name
 (LT2_KERNELS). Around it (xgpu_vulkan_lt.c): the material pass's lt/material_draw.frag, the compose's lt/compose.frag
 over lt/e1.vert's triangle, and the sky map's lt/sky.frag (xgpu_vulkan_lt_sky.c).
 The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp and its windows' lt/omm_windows.comp,
@@ -56,6 +56,8 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_compose_spirv", "compose.frag", []),
            # (the sky map: xgpu_vulkan_lt_sky.c)
            ("lt_sky_spirv", "sky.frag", []),
+           # (4K procedural atmospheric sky planets & moons: xgpu_vulkan_stream.c)
+           ("lt_sky_planet_spirv", "sky_planet.frag", []),
            # (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*)
            ("lt_omm_spirv", "omm.comp", []),
            # (its windows, found once for each map and alpha reference: lt/omm_windows.comp)
@@ -63,18 +65,30 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            # (the ray-traced scene's instances written on the GPU: xgpu_vulkan_rt.c's rt_instances_*)
            ("lt_instances_spirv", "instances.comp", []),
            # (the emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make)
-           ("lt_emitters_spirv", "emitters.comp", [])]
-# (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag and .comp, found
+           ("lt_emitters_spirv", "emitters.comp", []),
+           # (GPU bone interpolation for skinned meshes: xgpu_vulkan_rt.c's rt_skin)
+           ("lt_rt_bone_interp_spirv", "rt_bone_interp.comp", [])]
+# (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag, .comp and .vert, found
 # by name so that a lane adds a kernel without editing this list; built in as lt2_kernels[], which
 # xgpu_vulkan_lt2_kernel looks up by its source's name)
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
-               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp")]
+               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".vert")]
+# Keep the hit-distance output out of the default path tracer's ray loop.
+LT2_KERNELS.extend([("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]),
+                    ("lt2_pt_feedback_comp_spirv", "lt2_pt.comp", ["PT_FEEDBACK"]),
+                    ("lt2_pt_rr_feedback_comp_spirv", "lt2_pt.comp", ["PT_RR", "PT_FEEDBACK"]),
+                    ("lt2_pt_secondary_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY"]),
+                    ("lt2_pt_rr_secondary_comp_spirv", "lt2_pt.comp", ["PT_RR", "PT_SECONDARY"]),
+                    ("lt2_pt_native_select_comp_spirv", "lt2_pt.comp", ["PT_NATIVE_SELECT"]),
+                    ("lt2_pt_native_scatter_comp_spirv", "lt2_pt.comp", ["PT_NATIVE_SCATTER"]),
+                    ("lt2_pt_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_NATIVE_TRACE"]),
+                    ("lt2_pt_rr_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_RR", "PT_NATIVE_TRACE"])])
 # (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
 # (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
 # radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are
 # the plain set's)
-LT2_RADV_KERNELS = [(name.replace("_spirv", "_radv_spirv"), source, ["LT_RQ_PROCEED_FIRST"])
-                    for name, source, _ in LT2_KERNELS]
+LT2_RADV_KERNELS = [(name.replace("_spirv", "_radv_spirv"), source, [*defines, "LT_RQ_PROCEED_FIRST"])
+                    for name, source, defines in LT2_KERNELS]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -86,6 +100,18 @@ def kernel_name(source: str, defines=()) -> str:
         stem += "_model"
     if "CHECK" in defines:
         stem += "_check"
+    if "PT_RR" in defines:
+        stem += "_rr"
+    if "PT_FEEDBACK" in defines:
+        stem += "_feedback"
+    if "PT_NATIVE_SELECT" in defines:
+        stem += "_native_select"
+    if "PT_NATIVE_SCATTER" in defines:
+        stem += "_native_scatter"
+    if "PT_NATIVE_TRACE" in defines:
+        stem += "_native_trace"
+    elif "PT_SECONDARY" in defines:
+        stem += "_secondary"
     return stem + dot + suffix
 
 
@@ -117,7 +143,7 @@ def text(glslang=None, validate=True) -> str:
         "*/",
         "",
     ]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
         made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate),
                              KERNELS + LT2_KERNELS + LT2_RADV_KERNELS))
     for (name, _, _), words in zip(KERNELS + LT2_KERNELS + LT2_RADV_KERNELS, made):
@@ -129,9 +155,9 @@ def text(glslang=None, validate=True) -> str:
     # (lt2's kernels by their sources' names: xgpu_vulkan_lt2.c's xgpu_vulkan_lt2_kernel)
     lines.append("static const struct { const char *source; const uint32_t *words, *radv; size_t count, radv_count; } "
                  "lt2_kernels[] = {")
-    for name, source, _ in LT2_KERNELS:
+    for name, source, defines in LT2_KERNELS:
         radv = name.replace("_spirv", "_radv_spirv")
-        lines.append(f'\t{{ "{source}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
+        lines.append(f'\t{{ "{kernel_name(source, defines)}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
                      f'sizeof({radv}) / sizeof(uint32_t) }},')
     lines += ["\t{ NULL, NULL, NULL, 0, 0 }", "};", ""]
     return "\n".join(lines)

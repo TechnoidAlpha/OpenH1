@@ -10,3 +10,4 @@ int host_vulkan_window_open(unsigned int window, unsigned int debug, const char 
 	const char *texture_folder, int interval, int battery_saver);
 int host_vulkan_vrr(void);
 void host_vulkan_gpu(const char *setting);
+int host_vulkan_acoustic_bake(const void *request);

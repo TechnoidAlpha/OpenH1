@@ -1,0 +1,588 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// LT2_ACOUSTIC_BAKE.COMP
+//
+// GPU-accelerated Vulkan RT acoustic probe baker (xgpu_vulkan_acoustic.c).
+// Mirrors port/linux/src/acoustic.c's acoustic_room_trace() +
+// acoustic_probe_trace_spot() with 1 workgroup (64 threads) per probe:
+//   - Phase 1 (optional quick cull when pc.quick_rays > 0): traces quick_rays
+//     bounce rays with seed = 1000003 + spot.index + 1; if no ray bounces a
+//     second time (open sky), writes status = 0 and exits early.
+//   - Phase 2 (full bake): traces full_rays bounce rays with seed = spot.index
+//     + 1, rain-back shadow rays to receiver sphere (r = 1.0 m), 400-bin
+//     histogram (5 ms/bin = 2 s), Schroeder backward integration, T30 / EDT /
+//     C50 / mean_free_path / absorption_area / heard_area / opening[3], and
+//     writes status = 1 (no room), 2 (in solid), or 3 (kept).
+//
+// Uses LT2_RAY_WALK so tools/vulkan_lt_shaders.py compiles both standard and
+// RADV (LT_RQ_PROCEED_FIRST) SPIR-V variants automatically.
+
+#ifdef LT_RQ_PROCEED_FIRST
+#define LT2_RAY_WALK(q, initialize) for (bool q##_begun = false; ; q##_begun = true) \
+    if (q##_begun && !rayQueryProceedEXT(q)) break; else if (!q##_begun) { initialize; } else
+#else
+#define LT2_RAY_WALK(q, initialize) initialize; while (rayQueryProceedEXT(q))
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct AcousticTriMeta
+{
+    float nx, ny, nz;
+    uint material;
+};
+
+struct AcousticSpot
+{
+    float px, py, pz;
+    uint index;
+};
+
+// Matches struct acoustic_gpu_room / struct acoustic_room (84 bytes, scalar std430).
+struct AcousticRoom
+{
+    float decay0, decay1, decay2;
+    float abs0, abs1, abs2;
+    float mean_free_path;
+    float open;
+    int rays;
+    float volume;
+    float absorption_area;
+    float edt0, edt1, edt2;
+    float c500, c501, c502;
+    float heard_area;
+    float open0, open1, open2;
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+
+layout(set = 0, binding = 1, std430) readonly buffer TriMetaBuf
+{
+    AcousticTriMeta tri_meta[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer SpotBuf
+{
+    AcousticSpot spots[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer RoomOutBuf
+{
+    AcousticRoom rooms_out[];
+};
+
+layout(set = 0, binding = 4, std430) writeonly buffer StatusOutBuf
+{
+    uint status_out[];
+};
+
+layout(push_constant) uniform AcousticPush
+{
+    float far_distance;
+    float metres;
+    float speed;
+    uint bounces;
+    float air0;
+    float air1;
+    float air2;
+    uint quick_rays;
+    uint full_rays;
+    uint batch_offset;
+    uint batch_count;
+    uint pad0;
+} pc;
+
+// Constants matching port/linux/src/acoustic.c
+const float SEGMENT_EPSILON = 1.0e-4;
+const float TRACE_BIN = 0.005;
+const int TRACE_BINS = 400;
+const float TRACE_RECEIVER = 1.0;
+const float LN10_OVER_20 = 0.11512925465;      // ln(10) / 20
+const float INV_LN10 = 0.4342944819032518;     // 1 / ln(10)
+const float TWO_PI = 6.28318531;
+const float GOLDEN_ANGLE = 2.39996323;
+const float FOUR_THIRDS_PI = 4.18879020;
+const float HIST_SCALE = 134217728.0;          // 2^27 fixed-point histogram scale
+const float INV_HIST_SCALE = 1.0 / 134217728.0;
+
+// 1.0 - preset_absorption[material][band] (low, mid, high; acoustic.c:1132-1138)
+const vec3 MATERIAL_KEPT[5] = vec3[5](
+    vec3(0.95, 0.93, 0.92), // ACOUSTIC_STONE
+    vec3(0.80, 0.93, 0.94), // ACOUSTIC_METAL_THICK
+    vec3(0.80, 0.93, 0.94), // ACOUSTIC_METAL_THIN
+    vec3(0.94, 0.97, 0.98), // ACOUSTIC_GLASS
+    vec3(0.89, 0.93, 0.94)  // ACOUSTIC_WOOD
+);
+
+struct ReduceData
+{
+    uint hits;
+    uint escapes;
+    uint walls;
+    uint chords;
+    float travelled;
+    float time_total;
+    float volume;
+    float way_energy;
+    vec3 absorbed;
+    vec3 loss;
+    vec3 way;
+};
+
+shared uint sh_hist[3][TRACE_BINS]; // 4800 B (fixed-point uint during trace, then float bits in thread 0)
+shared uint sh_ends[TRACE_BINS];    // 1600 B (ray end counts, then reused for Schroeder float bits)
+shared ReduceData sh_red[64];       // ~4352 B -> total shared memory ~10.7 KB (< 16 KB Vulkan minimum)
+
+float rand01(inout uint s)
+{
+    s = s * 1664525u + 1013904223u;
+    return float((s >> 8u) & 0xFFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec3 acoustic_air_amp(float dist)
+{
+    float d_m = max(dist * pc.metres, 0.0);
+    return exp(-vec3(pc.air0, pc.air1, pc.air2) * (d_m * LN10_OVER_20));
+}
+
+AcousticRoom zero_room(int ray_count, float open_val)
+{
+    AcousticRoom r;
+    r.decay0 = 0.0; r.decay1 = 0.0; r.decay2 = 0.0;
+    r.abs0 = 0.0; r.abs1 = 0.0; r.abs2 = 0.0;
+    r.mean_free_path = 0.0;
+    r.open = open_val;
+    r.rays = ray_count;
+    r.volume = 0.0;
+    r.absorption_area = 0.0;
+    r.edt0 = 0.0; r.edt1 = 0.0; r.edt2 = 0.0;
+    r.c500 = 0.0; r.c501 = 0.0; r.c502 = 0.0;
+    r.heard_area = 0.0;
+    r.open0 = 0.0; r.open1 = 0.0; r.open2 = 0.0;
+    return r;
+}
+
+float trace_decay_fit(int bins, float s0, float top, float bottom)
+{
+    float sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    int n = 0;
+
+    for (int k = 0; k < bins; k++)
+    {
+        float sk = uintBitsToFloat(sh_ends[k]);
+        float db = 10.0 * log(max(sk / s0, 1.0e-12)) * INV_LN10;
+        if (db > top)
+            continue;
+        if (db < bottom)
+            break;
+        float x = float(k) * TRACE_BIN;
+        sx += x;
+        sy += db;
+        sxx += x * x;
+        sxy += x * db;
+        n++;
+    }
+    if (n < 2)
+        return 0.0;
+    float fn = float(n);
+    float denom = fn * sxx - sx * sx;
+    if (abs(denom) < 1.0e-12)
+        return 0.0;
+    float slope = (fn * sxy - sx * sy) / denom;
+    return (slope < -1.0e-3) ? (-60.0 / slope) : 0.0;
+}
+
+void main()
+{
+    uint probe = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (probe >= pc.batch_count)
+        return;
+
+    AcousticSpot spot = spots[probe];
+    vec3 point = vec3(spot.px, spot.py, spot.pz);
+    float tmin_bounce = pc.far_distance * SEGMENT_EPSILON;
+    float tmax_bounce = pc.far_distance * (1.0 - SEGMENT_EPSILON);
+    float bounce_offset = pc.far_distance * 2.0 * SEGMENT_EPSILON;
+    float receiver = TRACE_RECEIVER / pc.metres;
+
+    // ---------- Phase 1: optional quick cull (open-sky early exit) ----------
+    if (pc.quick_rays > 0u)
+    {
+        uint q_rays = pc.quick_rays;
+        uint q_seed = 1000003u + spot.index + 1u;
+        float q_turn = TWO_PI * float(q_seed % 997u) / 997.0;
+        uint q_hits = 0u;
+        uint q_walls = 0u;
+        float q_time = 0.0;
+
+        for (uint ray = tid; ray < q_rays; ray += 64u)
+        {
+            float z = 1.0 - 2.0 * (float(ray) + 0.5) / float(q_rays);
+            float r = sqrt(max(0.0, 1.0 - z * z));
+            float angle = GOLDEN_ANGLE * float(ray) + q_turn;
+            vec3 from = point;
+            vec3 dir = vec3(r * cos(angle), r * sin(angle), z);
+            uint rng = (12345u + q_seed * 7919u) ^ (ray * 2654435761u + 0x9e3779b9u);
+            rng = rng * 1664525u + 1013904223u;
+
+            for (uint bounce = 0u; bounce < pc.bounces; bounce++)
+            {
+                rayQueryEXT q;
+                LT2_RAY_WALK(q, rayQueryInitializeEXT(q, tlas,
+                    gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                    0xFFu, from, tmin_bounce, dir, tmax_bounce)) {}
+
+                if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+                    break;
+
+                float leg = rayQueryGetIntersectionTEXT(q, true);
+                uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+                AcousticTriMeta meta = tri_meta[prim];
+                vec3 wn = vec3(meta.nx, meta.ny, meta.nz);
+
+                q_hits += 1u;
+                if (bounce > 0u)
+                {
+                    q_walls += 1u;
+                    q_time += leg / pc.speed;
+                }
+
+                from = from + dir * leg + wn * bounce_offset;
+
+                vec3 ref_axis = (abs(wn.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+                vec3 tangent = normalize(cross(wn, ref_axis));
+                vec3 other = cross(wn, tangent);
+                float u = rand01(rng);
+                float phi = TWO_PI * rand01(rng);
+                float s = sqrt(u);
+                float h = sqrt(max(0.0, 1.0 - u));
+                dir = tangent * (s * cos(phi)) + other * (s * sin(phi)) + wn * h;
+            }
+        }
+
+        sh_red[tid].hits = q_hits;
+        sh_red[tid].walls = q_walls;
+        sh_red[tid].time_total = q_time;
+        barrier();
+
+        for (uint stride = 32u; stride > 0u; stride >>= 1u)
+        {
+            if (tid < stride)
+            {
+                sh_red[tid].hits += sh_red[tid + stride].hits;
+                sh_red[tid].walls += sh_red[tid + stride].walls;
+                sh_red[tid].time_total += sh_red[tid + stride].time_total;
+            }
+            barrier();
+        }
+
+        // Open sky: decay[1] would be 0.0f -> early exit across whole workgroup
+        if (sh_red[0].hits == 0u || sh_red[0].walls == 0u || sh_red[0].time_total <= 0.0)
+        {
+            if (tid == 0u)
+            {
+                rooms_out[probe] = zero_room(int(q_rays), 1.0);
+                status_out[probe] = 0u;
+            }
+            return;
+        }
+        barrier();
+    }
+
+    // ---------- Phase 2: full room trace ----------
+    for (uint i = tid; i < uint(TRACE_BINS); i += 64u)
+    {
+        sh_hist[0][i] = 0u;
+        sh_hist[1][i] = 0u;
+        sh_hist[2][i] = 0u;
+        sh_ends[i] = 0u;
+    }
+    barrier();
+
+    uint rays = pc.full_rays;
+    uint seed = spot.index + 1u;
+    float turn = TWO_PI * float(seed % 997u) / 997.0;
+
+    ReduceData loc;
+    loc.hits = 0u;
+    loc.escapes = 0u;
+    loc.walls = 0u;
+    loc.chords = 0u;
+    loc.travelled = 0.0;
+    loc.time_total = 0.0;
+    loc.volume = 0.0;
+    loc.way_energy = 0.0;
+    loc.absorbed = vec3(0.0);
+    loc.loss = vec3(0.0);
+    loc.way = vec3(0.0);
+
+    for (uint ray = tid; ray < rays; ray += 64u)
+    {
+        float z = 1.0 - 2.0 * (float(ray) + 0.5) / float(rays);
+        float r = sqrt(max(0.0, 1.0 - z * z));
+        float angle = GOLDEN_ANGLE * float(ray) + turn;
+        vec3 from = point;
+        vec3 dir = vec3(r * cos(angle), r * sin(angle), z);
+        vec3 energy = vec3(1.0 / float(rays));
+        float length_acc = 0.0;
+        float last_t = 0.0;
+        uint rng = (12345u + seed * 7919u) ^ (ray * 2654435761u + 0x9e3779b9u);
+        rng = rng * 1664525u + 1013904223u;
+
+        uint bounce;
+        for (bounce = 0u; bounce < pc.bounces; bounce++)
+        {
+            rayQueryEXT q;
+            LT2_RAY_WALK(q, rayQueryInitializeEXT(q, tlas,
+                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                0xFFu, from, tmin_bounce, dir, tmax_bounce)) {}
+
+            bool is_hit = (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT);
+            float leg = is_hit ? rayQueryGetIntersectionTEXT(q, true) : pc.far_distance;
+
+            if (bounce == 0u)
+            {
+                float first_m = leg * pc.metres;
+                loc.volume += FOUR_THIRDS_PI * first_m * first_m * first_m;
+            }
+
+            if (!is_hit)
+            {
+                loc.way += energy.y * dir;
+                loc.way_energy += energy.y;
+                loc.escapes += 1u;
+                if (bounce > 0u)
+                {
+                    loc.absorbed += vec3(1.0);
+                    loc.chords += 1u;
+                }
+                break;
+            }
+
+            uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+            AcousticTriMeta meta = tri_meta[prim];
+            vec3 wn = vec3(meta.nx, meta.ny, meta.nz);
+            vec3 mat_kept = MATERIAL_KEPT[min(meta.material, 4u)];
+
+            loc.hits += 1u;
+            length_acc += leg;
+            loc.travelled += leg;
+
+            vec3 air_amp = acoustic_air_amp(leg);
+            energy *= mat_kept * (air_amp * air_amp);
+            if (bounce > 0u)
+            {
+                loc.walls += 1u;
+                loc.absorbed += (vec3(1.0) - mat_kept);
+                loc.loss += -2.0 * log(max(air_amp, vec3(1.0e-6)));
+                loc.time_total += leg / pc.speed;
+                loc.chords += 1u;
+            }
+
+            from = from + dir * leg + wn * bounce_offset;
+
+            // Rain-back shadow ray onto the receiver sphere (r = 1.0 m)
+            vec3 back = point - from;
+            float d = length(back);
+            if (d > 1.0e-6)
+            {
+                vec3 back_dir = back / d;
+                float cosine = dot(back_dir, wn);
+                if (cosine > 0.0)
+                {
+                    rayQueryEXT sq;
+                    float s_tmin = d * SEGMENT_EPSILON;
+                    float s_tmax = d * (1.0 - SEGMENT_EPSILON);
+                    LT2_RAY_WALK(sq, rayQueryInitializeEXT(sq, tlas,
+                        gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT |
+                        gl_RayFlagsTerminateOnFirstHitEXT,
+                        0xFFu, from, s_tmin, back_dir, s_tmax)) {}
+
+                    if (rayQueryGetIntersectionTypeEXT(sq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+                    {
+                        float dc = max(d, 2.0 * receiver);
+                        float share = cosine * receiver * receiver / (dc * dc);
+                        vec3 back_air = acoustic_air_amp(dc);
+                        float when = (length_acc + dc) / pc.speed;
+                        last_t = when;
+                        int bin = int(when / TRACE_BIN);
+                        if (bin >= 0 && bin < TRACE_BINS)
+                        {
+                            vec3 contrib = energy * (share * back_air * back_air);
+                            uint q0 = uint(clamp(contrib.x * HIST_SCALE + 0.5, 0.0, 2147483647.0));
+                            uint q1 = uint(clamp(contrib.y * HIST_SCALE + 0.5, 0.0, 2147483647.0));
+                            uint q2 = uint(clamp(contrib.z * HIST_SCALE + 0.5, 0.0, 2147483647.0));
+                            if (q0 > 0u) atomicAdd(sh_hist[0][bin], q0);
+                            if (q1 > 0u) atomicAdd(sh_hist[1][bin], q1);
+                            if (q2 > 0u) atomicAdd(sh_hist[2][bin], q2);
+                        }
+                    }
+                }
+            }
+
+            // Lambertian diffuse bounce off wall front
+            vec3 ref_axis = (abs(wn.x) < 0.9) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+            vec3 tangent = normalize(cross(wn, ref_axis));
+            vec3 other = cross(wn, tangent);
+            float u = rand01(rng);
+            float phi = TWO_PI * rand01(rng);
+            float s = sqrt(u);
+            float h = sqrt(max(0.0, 1.0 - u));
+            dir = tangent * (s * cos(phi)) + other * (s * sin(phi)) + wn * h;
+        }
+
+        if (bounce == pc.bounces)
+        {
+            float end_t = (last_t > 0.0) ? last_t : (length_acc / pc.speed);
+            int ebin = int(end_t / TRACE_BIN);
+            if (ebin >= 0 && ebin < TRACE_BINS)
+                atomicAdd(sh_ends[ebin], 1u);
+        }
+    }
+
+    sh_red[tid] = loc;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    {
+        if (tid < stride)
+        {
+            sh_red[tid].hits += sh_red[tid + stride].hits;
+            sh_red[tid].escapes += sh_red[tid + stride].escapes;
+            sh_red[tid].walls += sh_red[tid + stride].walls;
+            sh_red[tid].chords += sh_red[tid + stride].chords;
+            sh_red[tid].travelled += sh_red[tid + stride].travelled;
+            sh_red[tid].time_total += sh_red[tid + stride].time_total;
+            sh_red[tid].volume += sh_red[tid + stride].volume;
+            sh_red[tid].way_energy += sh_red[tid + stride].way_energy;
+            sh_red[tid].absorbed += sh_red[tid + stride].absorbed;
+            sh_red[tid].loss += sh_red[tid + stride].loss;
+            sh_red[tid].way += sh_red[tid + stride].way;
+        }
+        barrier();
+    }
+
+    if (tid != 0u)
+        return;
+
+    ReduceData tot = sh_red[0];
+    AcousticRoom room = zero_room(int(rays), (tot.hits + tot.escapes > 0u) ?
+        float(tot.escapes) / float(tot.hits + tot.escapes) : 1.0);
+    room.mean_free_path = (tot.hits > 0u) ? (tot.travelled / float(tot.hits)) * pc.metres : 0.0;
+    room.volume = (rays > 0u) ? (tot.volume / float(rays)) : 0.0;
+    if (tot.way_energy > 0.0)
+    {
+        vec3 op = tot.way / tot.way_energy;
+        room.open0 = op.x;
+        room.open1 = op.y;
+        room.open2 = op.z;
+    }
+
+    if (tot.hits == 0u || tot.time_total <= 0.0)
+    {
+        rooms_out[probe] = room;
+        status_out[probe] = 1u;
+        return;
+    }
+
+    // Compensate histogram for rays that ran out of bounces; find cover_bin
+    int cover_bin = TRACE_BINS;
+    float gone = 0.0;
+    for (int i = 0; i < TRACE_BINS; i++)
+    {
+        float alive = 1.0 - gone / float(rays);
+        if (alive < 0.5)
+        {
+            cover_bin = i;
+            break;
+        }
+        for (int b = 0; b < 3; b++)
+        {
+            float v = float(sh_hist[b][i]) * INV_HIST_SCALE / alive;
+            sh_hist[b][i] = floatBitsToUint(v);
+        }
+        gone += float(sh_ends[i]);
+    }
+    if (cover_bin < 8)
+    {
+        for (int i = cover_bin; i < 8; i++)
+        {
+            for (int b = 0; b < 3; b++)
+            {
+                float v = float(sh_hist[b][i]) * INV_HIST_SCALE;
+                sh_hist[b][i] = floatBitsToUint(v);
+            }
+        }
+        cover_bin = 8;
+    }
+
+    float decay_v[3] = float[3](0.0, 0.0, 0.0);
+    float abs_v[3] = float[3](0.0, 0.0, 0.0);
+    float edt_v[3] = float[3](0.0, 0.0, 0.0);
+    float c50_v[3] = float[3](0.0, 0.0, 0.0);
+    float heard = 0.0;
+    float walls_f = float(tot.walls);
+
+    for (int b = 0; b < 3; b++)
+    {
+        float alpha = (tot.chords > 0u) ? (tot.absorbed[b] / float(tot.chords)) : 1.0;
+        float rate = (walls_f > 0.0) ? (-log(max(1.0 - alpha, 1.0e-6)) * walls_f + tot.loss[b]) / tot.time_total : 0.0;
+        float step = exp(-rate * TRACE_BIN);
+
+        decay_v[b] = (rate > 0.0) ? (13.8155106 / rate) : 0.0;
+        abs_v[b] = alpha;
+
+        float level = 0.0;
+        for (int k = cover_bin - 4; k < cover_bin; k++)
+            level += uintBitsToFloat(sh_hist[b][k]) * 0.25;
+
+        float sum = (step < 1.0) ? (level * step / (1.0 - step)) : 0.0;
+        for (int k = cover_bin - 1; k >= 0; k--)
+        {
+            sum += uintBitsToFloat(sh_hist[b][k]);
+            sh_ends[k] = floatBitsToUint(sum);
+        }
+
+        float early = 0.0;
+        int early_bins = min(10, cover_bin); // (int)(0.05 / 0.005 + 0.5) = 10
+        for (int k = 0; k < early_bins; k++)
+            early += uintBitsToFloat(sh_hist[b][k]);
+
+        float s0 = uintBitsToFloat(sh_ends[0]);
+        if (s0 <= 0.0)
+            continue;
+
+        edt_v[b] = trace_decay_fit(cover_bin, s0, 0.0, -10.0);
+        if (edt_v[b] <= 0.0)
+            edt_v[b] = decay_v[b];
+
+        float late = s0 - early;
+        c50_v[b] = (late > 0.0) ? (10.0 * log(max(early, 1.0e-30) / late) * INV_LN10) : 30.0;
+
+        if (b == 1)
+            heard = s0;
+    }
+
+    room.decay0 = decay_v[0]; room.decay1 = decay_v[1]; room.decay2 = decay_v[2];
+    room.abs0 = abs_v[0]; room.abs1 = abs_v[1]; room.abs2 = abs_v[2];
+    room.edt0 = edt_v[0]; room.edt1 = edt_v[1]; room.edt2 = edt_v[2];
+    room.c500 = c50_v[0]; room.c501 = c50_v[1]; room.c502 = c50_v[2];
+    if (decay_v[1] > 0.0)
+        room.absorption_area = 0.161 * room.volume / decay_v[1];
+    if (heard > 0.0)
+        room.heard_area = 12.5663706 * TRACE_RECEIVER * TRACE_RECEIVER / heard;
+
+    rooms_out[probe] = room;
+
+    uint status;
+    if (room.decay1 <= 0.0)
+        status = 1u;
+    else if (room.mean_free_path > 0.0 && room.mean_free_path < 0.3)
+        status = 2u;
+    else
+        status = 3u;
+    status_out[probe] = status;
+}

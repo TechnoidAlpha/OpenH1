@@ -560,7 +560,7 @@ def test_config_mouse_sensitivity_in_cs2_units(config_check_mac):
 GRAPHICS_SETTINGS = ["anti_aliasing", "anisotropic_filtering", "shadow_resolution", "per_pixel_lighting",
                      "model_detail", "dynamic_lights", "soft_particles", "alpha_coverage", "smooth_lightmaps"]
 GRAPHICS_CLASSIC = ["off", "0", "128", "false", "auto", "classic", "false", "false", "false"]
-GRAPHICS_ENHANCED = ["smaa", "16", "512", "true", "native", "enhanced", "true", "true", "true"]
+GRAPHICS_ENHANCED = ["smaa", "16", "512", "true", "highest", "enhanced", "true", "true", "true"]
 
 
 def graphics_values(run):

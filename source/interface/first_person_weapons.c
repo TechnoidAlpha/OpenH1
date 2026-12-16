@@ -2894,13 +2894,11 @@ static void first_person_weapon_update(
 			director_get_perspective(local_player_index)==_director_perspective_first_person)
 		{
 			/* port: the sound manager's index beside the game state, the
-			sound's definition in it (above) */
-			first_person_weapon_sound_indices[local_player_index]= object_impulse_sound_new(
-				first_person_weapon->weapon_index,
+			sound's definition in it (above); local first-person weapon
+			handling sounds play relative to the listener so quick turns do
+			not leave reloads behind in world space */
+			first_person_weapon_sound_indices[local_player_index]= first_person_impulse_sound_new(
 				sound_definition_index,
-				NONE,
-				global_origin3d,
-				global_forward3d,
 				1.0f);
 			first_person_weapon->current_sound_index= sound_definition_index;
 			first_person_weapon->current_sound_state= first_person_weapon->state;

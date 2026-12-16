@@ -30,6 +30,10 @@
 // row the view (the marking kernel's).
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
+#endif
 // (lane F's kernels' own, which lt2_direct.glsl reads, then this one's)
 #define LT2_OWN uvec4 tiles; uvec4 lists; uvec4 air; vec4 sky;
 #include "lt2_common.glsl"
@@ -53,28 +57,63 @@ layout(local_size_x = 64) in;
 // about 1 / AIR_FRESH samples)
 #define AIR_SUN_NOW (LT2_IMAGE_OWN_LIGHTS + 3)
 #define AIR_SUN_BEFORE (LT2_IMAGE_OWN_LIGHTS + 4)
-#define AIR_FRESH 0.125
+// the froxels' still lighting history (xgpu_vulkan_lt2_lights.c's LT2_AIR_HIST_*): 2 WIDTH x (HEIGHT DEPTH) RGBA16F,
+// (e0_still, stamp) at x and (e1_still, lamps_still) at x + WIDTH; own.air.y bit 2 enables full temporal reprojection
+#define AIR_HIST_NOW (LT2_IMAGE_OWN_LIGHTS + 5)
+#define AIR_HIST_BEFORE (LT2_IMAGE_OWN_LIGHTS + 6)
+#define AIR_TEMPORAL ((own.air.y & 4u) != 0u)
+#define AIR_FRESH_STILL 0.14
+#define AIR_FRESH_PAN 0.35
 // (the marking kernel's list, lane D's buffer)
 #define AIR_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS].words
 #define AIR_LIST (4u + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
 
-float air_distance(float s, float near, float far)
+float air_distance(float s, float near, float log2_step)
 {
-    return near * pow(far / near, s / float(AIR_DEPTH));
+    return near * exp2(s * log2_step);
 }
 
-// the cell's first sun's visibility the frame before, at the world point p, reprojected through the previous camera
-// (its cell, trilinear over the cells written then); false where it has none (a cut, another window's frame, the point
-// outside the previous view or in cells not lit then)
-bool air_sun_before(vec3 p, out vec3 through)
+// a point placed at offset j in [-0.5, +0.5]^3 inside the froxel, clamped in front of the scene surface drawn at its
+// own pixel (ignoring sky and first-person weapon pixels)
+vec3 air_jitter_point(vec3 j, vec3 eye, vec3 axis, vec2 screen, float slice, float near, float log2_step)
 {
-    through = vec3(1.0);
+    vec2 at = screen + 2.0 * j.xy / vec2(AIR_WIDTH, AIR_HEIGHT);
+    vec3 ray = axis + pass.camera[2].xyz * at.x + pass.camera[3].xyz * at.y;
+    float z = air_distance(max(slice + 0.5 + j.z, 0.0), near, log2_step), length_ray = length(ray);
+    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
+    ivec2 pixel = clamp(ivec2(low + (at + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    float seen = uintBitsToFloat(words.z);
+    if ((words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w) && length_ray * z > seen)
+        return eye + ray / length_ray * max(seen - (0.05 + 0.002 * seen), 0.0);
+    return eye + ray * z;
+}
+
+// unified temporal froxel history fetch at unjittered world point p_center: reprojects through the previous unjittered
+// camera into AIR_SUN_BEFORE (and AIR_HIST_BEFORE when full_hist), validating each trilinear tap's stamp, falling back
+// to a 7-tap face-neighbor cross on stamp misses, applying a 3x3 same-slice neighborhood clamp on full-update froxels
+// (skipped on checkerboard carry-forward froxels), and adapting alpha smoothly to camera rotation.
+bool air_history_fetch(vec3 p_center, bool full_hist, bool skip_candidate,
+    out vec3 prev_sun0, out vec3 prev_e0, out vec3 prev_e1, out float prev_lamps, out float alpha,
+    out vec3 nbr_sun_min, out vec3 nbr_sun_max, out float pan_factor, out bool carry_forward)
+{
+    prev_sun0 = vec3(1.0);
+    prev_e0 = vec3(0.0);
+    prev_e1 = vec3(0.0);
+    prev_lamps = 0.0;
+    alpha = 1.0;
+    nbr_sun_min = vec3(0.0);
+    nbr_sun_max = vec3(1.0);
+    pan_factor = 0.0;
+    carry_forward = false;
     if (pass.size.w != 0 || pass.history.x == 0.0 || own.air.x == 0u)
         return false;
     float along;
+    vec3 cur_axis = normalize(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz));
+    vec3 prev_axis_raw = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
     // (the previous camera's cells were found along its rays without the view's jitter, as this frame's: its axis)
-    vec2 was = camera_screen(camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz),
-        pass.previous[2].xyz, pass.previous[3].xyz, p - pass.previous[0].xyz, 1.0, along);
+    vec2 was = camera_screen(prev_axis_raw,
+        pass.previous[2].xyz, pass.previous[3].xyz, p_center - pass.previous[0].xyz, 1.0, along);
     float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
     if (!(along > pnear))
         return false;
@@ -82,27 +121,163 @@ bool air_sun_before(vec3 p, out vec3 through)
         log(along / pnear) / log(pfar / pnear) * float(AIR_DEPTH)) - 0.5;
     if (any(lessThan(cell, vec3(-0.5))) || any(greaterThan(cell, vec3(AIR_WIDTH, AIR_HEIGHT, AIR_DEPTH) - 0.5)))
         return false;
+    float rot_sin = length(cross(cur_axis, normalize(prev_axis_raw)));
+    float move_dist = length(pass.camera[0].xyz - pass.previous[0].xyz);
+    // Dampen forward-walk move_dist contribution so near-camera froxel slice crossings blend smoothly
+    // without pulsing forward-rendered grass tufts, while keeping rapid camera turns responsive.
+    pan_factor = clamp(rot_sin * 25.0 + move_dist * 0.12, 0.0, 1.0);
     ivec3 base = ivec3(floor(cell));
     vec3 f = cell - vec3(base);
-    float stamp = float((own.air.x + 1023u) % 1024u + 1u), total = 0.0;
-    vec3 sum = vec3(0.0);
+    float prev_stamp = float((own.air.x + 1023u) % 1024u + 1u);
+    bool have_sun0 = lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
+    float total = 0.0, sum_lamps = 0.0;
+    vec3 sum_sun0 = vec3(0.0), sum_e0 = vec3(0.0), sum_e1 = vec3(0.0);
     for (int k = 0; k < 8; k++)
     {
         ivec3 c = base + ivec3(k & 1, (k >> 1) & 1, k >> 2);
         if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(AIR_WIDTH, AIR_HEIGHT, AIR_DEPTH))))
             continue;
-        vec4 t = texelFetch(lt2_float[AIR_SUN_BEFORE], ivec2(c.x, c.z * AIR_HEIGHT + c.y), 0);
-        if (t.a != stamp)
-            continue;
+        ivec2 coord = ivec2(c.x, c.z * AIR_HEIGHT + c.y);
+        vec4 ts = vec4(1.0);
+        if (!full_hist || have_sun0)
+        {
+            ts = texelFetch(lt2_float[AIR_SUN_BEFORE], coord, 0);
+            if (ts.a != prev_stamp)
+                continue;
+        }
+        vec4 h0 = vec4(0.0), h1 = vec4(0.0);
+        if (full_hist)
+        {
+            h0 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord, 0);
+            if (h0.a != prev_stamp)
+                continue;
+            h1 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord + ivec2(AIR_WIDTH, 0), 0);
+        }
         vec3 w3 = mix(vec3(1.0) - f, f, vec3(ivec3(k & 1, (k >> 1) & 1, k >> 2)));
         float w = w3.x * w3.y * w3.z;
-        sum += w * t.rgb;
+        if (!full_hist || have_sun0)
+            sum_sun0 += w * ts.rgb;
+        if (full_hist)
+        {
+            sum_e0 += w * h0.rgb;
+            sum_e1 += w * h1.rgb;
+            sum_lamps += w * h1.a;
+        }
         total += w;
     }
-    // (most of the trilinear weight on cells written then: else a disocclusion, its history dropped)
-    if (!(total > 0.5))
-        return false;
-    through = sum / total;
+    float trilin_total = total;
+    // Fall back gracefully to a lean 7-tap face-neighbor cross on AIR_SUN_BEFORE / AIR_HIST_BEFORE stamp
+    // mismatches (common when walking forward across near-camera logarithmic froxel slices) instead of abruptly
+    // dropping history to alpha = 1.0.
+    if (!(total > 0.05))
+    {
+        ivec3 nc_fb = clamp(ivec3(round(cell)), ivec3(0), ivec3(AIR_WIDTH - 1, AIR_HEIGHT - 1, AIR_DEPTH - 1));
+        const ivec3 fb_offs[7] = ivec3[7](
+            ivec3(0, 0, 0),
+            ivec3(-1, 0, 0), ivec3(1, 0, 0),
+            ivec3(0, -1, 0), ivec3(0, 1, 0),
+            ivec3(0, 0, -1), ivec3(0, 0, 1));
+        for (int k = 0; k < 7; k++)
+        {
+            ivec3 c = nc_fb + fb_offs[k];
+            if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(AIR_WIDTH, AIR_HEIGHT, AIR_DEPTH))))
+                continue;
+            ivec2 coord = ivec2(c.x, c.z * AIR_HEIGHT + c.y);
+            vec4 ts = vec4(1.0);
+            if (!full_hist || have_sun0)
+            {
+                ts = texelFetch(lt2_float[AIR_SUN_BEFORE], coord, 0);
+                if (ts.a != prev_stamp)
+                    continue;
+            }
+            vec4 h0 = vec4(0.0), h1 = vec4(0.0);
+            if (full_hist)
+            {
+                h0 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord, 0);
+                if (h0.a != prev_stamp)
+                    continue;
+                h1 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord + ivec2(AIR_WIDTH, 0), 0);
+            }
+            float w = k == 0 ? 1.0 : 0.5;
+            if (!full_hist || have_sun0)
+                sum_sun0 += w * ts.rgb;
+            if (full_hist)
+            {
+                sum_e0 += w * h0.rgb;
+                sum_e1 += w * h1.rgb;
+                sum_lamps += w * h1.a;
+            }
+            total += w;
+        }
+        if (!(total > 0.0))
+            return false;
+    }
+    float inv_total = 1.0 / total;
+    if (!full_hist || have_sun0)
+        prev_sun0 = clamp(sum_sun0 * inv_total, vec3(0.0), vec3(1.0));
+    if (full_hist)
+    {
+        prev_e0 = max(sum_e0 * inv_total, vec3(0.0));
+        prev_e1 = sum_e1 * inv_total;
+        prev_lamps = max(sum_lamps * inv_total, 0.0);
+    }
+    // Checkerboard half-rate carry-forward: reuse valid history directly and skip the 3x3 neighborhood clamp
+    // (no fresh sample to reject against nbr_sun_min/nbr_sun_max, saving 9-18 texelFetches on 50% of froxels).
+    if (full_hist && skip_candidate && pan_factor < 0.70)
+    {
+        carry_forward = true;
+        return true;
+    }
+    // 3x3 same-slice neighborhood clamp on reprojected history to prevent ringing/overshoot
+    // and collect tight bounds for shadow-edge pan rejection.
+    ivec3 nc = clamp(ivec3(round(cell)), ivec3(0), ivec3(AIR_WIDTH - 1, AIR_HEIGHT - 1, AIR_DEPTH - 1));
+    int nrow_base = nc.z * AIR_HEIGHT;
+    vec3 smin = vec3(1.0), smax = vec3(0.0);
+    vec3 emin = vec3(1.0e9), emax = vec3(0.0);
+    bool any_s = false, any_e = false;
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        int ny = clamp(nc.y + dy, 0, AIR_HEIGHT - 1);
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            ivec2 ncoord = ivec2(clamp(nc.x + dx, 0, AIR_WIDTH - 1), nrow_base + ny);
+            if (!full_hist || have_sun0)
+            {
+                vec4 nts = texelFetch(lt2_float[AIR_SUN_BEFORE], ncoord, 0);
+                if (nts.a == prev_stamp)
+                {
+                    smin = min(smin, nts.rgb);
+                    smax = max(smax, nts.rgb);
+                    any_s = true;
+                }
+            }
+            if (full_hist)
+            {
+                vec4 nh0 = texelFetch(lt2_float[AIR_HIST_BEFORE], ncoord, 0);
+                if (nh0.a == prev_stamp)
+                {
+                    vec3 val = max(nh0.rgb, vec3(0.0));
+                    emin = min(emin, val);
+                    emax = max(emax, val);
+                    any_e = true;
+                }
+            }
+        }
+    }
+    if (any_s)
+    {
+        nbr_sun_min = clamp(smin, vec3(0.0), vec3(1.0));
+        nbr_sun_max = clamp(smax, vec3(0.0), vec3(1.0));
+        prev_sun0 = clamp(prev_sun0, nbr_sun_min, nbr_sun_max);
+    }
+    if (any_e)
+        prev_e0 = clamp(prev_e0, emin, emax);
+    float fresh = mix(AIR_FRESH_STILL, AIR_FRESH_PAN, pan_factor);
+    // Cap gentle-walking blend alpha at 0.18 when camera rotation is small so grass tufts stay smooth
+    // across near-camera logarithmic froxel slices; allow faster convergence during sharp camera turns.
+    float rot_pan = clamp(rot_sin * 25.0, 0.0, 1.0);
+    float walk_alpha = min(fresh, mix(0.18, AIR_FRESH_PAN, rot_pan));
+    alpha = mix(0.32, walk_alpha, clamp(trilin_total, 0.0, 1.0));
     return true;
 }
 
@@ -113,34 +288,116 @@ void air_add(inout vec3 e0, inout vec3 e1, vec3 power, vec3 d)
     e1 += lt2_luminance(power) * 0.5 * d;
 }
 
-// the sun's rays a cell takes, from points spread through its volume (air_sun_point)
+vec3 air_sanitize_pos(vec3 v)
+{
+    return vec3(
+        (isnan(v.x) || isinf(v.x)) ? 0.0 : clamp(v.x, 0.0, 65000.0),
+        (isnan(v.y) || isinf(v.y)) ? 0.0 : clamp(v.y, 0.0, 65000.0),
+        (isnan(v.z) || isinf(v.z)) ? 0.0 : clamp(v.z, 0.0, 65000.0));
+}
+
+vec3 air_sanitize_signed(vec3 v)
+{
+    return vec3(
+        (isnan(v.x) || isinf(v.x)) ? 0.0 : clamp(v.x, -65000.0, 65000.0),
+        (isnan(v.y) || isinf(v.y)) ? 0.0 : clamp(v.y, -65000.0, 65000.0),
+        (isnan(v.z) || isinf(v.z)) ? 0.0 : clamp(v.z, -65000.0, 65000.0));
+}
+
+// evaluate a static emissive lamp or fixture record from LAMPS_BUF at world point p_at
+vec3 air_static_lamp_power(uint k, vec3 p_at, out vec3 ldir, out float ldist)
+{
+    const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
+    const uint LAMPS_AT = 196u;
+    uint at = LAMPS_AT + k * 16u;
+    uint kind = lt2_buffers[LAMPS_BUF].words[at + 3u] & 255u;
+    uint base_kind = kind & 3u;
+    bool is_quad = (kind & 4u) != 0u;
+    vec3 power = vec3(0.0);
+    ldir = vec3(0.0, 0.0, 1.0);
+    ldist = 0.0;
+    if (base_kind == 0u || base_kind == 1u)
+    {
+        vec3 p0 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 0u],
+            lt2_buffers[LAMPS_BUF].words[at + 1u], lt2_buffers[LAMPS_BUF].words[at + 2u]));
+        vec3 e1v = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 4u],
+            lt2_buffers[LAMPS_BUF].words[at + 5u], lt2_buffers[LAMPS_BUF].words[at + 6u]));
+        float area = uintBitsToFloat(lt2_buffers[LAMPS_BUF].words[at + 7u]);
+        vec3 e2v = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 8u],
+            lt2_buffers[LAMPS_BUF].words[at + 9u], lt2_buffers[LAMPS_BUF].words[at + 10u]));
+        vec3 rad = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 12u],
+            lt2_buffers[LAMPS_BUF].words[at + 13u], lt2_buffers[LAMPS_BUF].words[at + 14u]));
+        vec3 facing = cross(e1v, e2v);
+        float f2 = dot(facing, facing);
+        if (f2 > 1.0e-24 && area > 0.0)
+        {
+            vec3 ln = facing * inversesqrt(f2);
+            vec3 ly = p0 + (e1v + e2v) * (is_quad ? 0.5 : (1.0 / 3.0)) + ln * 0.002;
+            vec3 to = ly - p_at;
+            float d2 = dot(to, to);
+            if (d2 > 1.0e-4)
+            {
+                ldist = sqrt(d2);
+                ldir = to / ldist;
+                float em = dot(ln, -ldir);
+                if (em > 0.0)
+                    power = rad * min(area * em / max(d2, 0.09), 2.5);
+            }
+        }
+    }
+    else
+    {
+        uint idx = lt2_buffers[LAMPS_BUF].words[at + 4u];
+        if (idx < lt2_still_count())
+        {
+            uint srow = lt2_still_row(idx);
+            Lt2Light sl = lt2_light_record(srow);
+            Lt2LightMore sm = lt2_light_more(srow);
+            vec3 ly = sl.position.xyz;
+            vec3 to = ly - p_at;
+            float d2 = dot(to, to);
+            if (d2 > 1.0e-4)
+            {
+                ldist = sqrt(d2);
+                ldir = to / ldist;
+                power = lt2_light_unshadowed(sl, sm, ly, p_at, ldir, ldir);
+            }
+        }
+    }
+    return power;
+}
+
+// evaluate, optionally shadow, and accumulate one static lamp record into the froxel's still terms
+bool air_add_static_lamp(uint k, vec3 p_lamp, float weight, bool shadow, float min_power,
+    inout vec3 e0_still, inout vec3 e1_still, inout float lamps_still)
+{
+    vec3 ldir;
+    float ldist;
+    vec3 power = air_static_lamp_power(k, p_lamp, ldir, ldist);
+    if (!(lt2_luminance(power) > min_power))
+        return false;
+    if (shadow && ldist > 0.05)
+        power *= lt2_through(p_lamp, ldir, ldist - 0.02, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
+    if (lt2_luminance(power) > 1.0e-4)
+    {
+        power *= weight;
+        air_add(e0_still, e1_still, power, ldir);
+        lamps_still += 0.25 * lt2_luminance(max(power, vec3(0.0)));
+    }
+    return true;
+}
+
+// the sun's rays a cell takes on cut/disocclusion or legacy mode (air_sun_point)
 #define AIR_SUN_POINTS 8
 
-// the cell's k-th point of AIR_SUN_POINTS: its slice's depth in even strata (the cell's middle a stratum's middle
-// where the count is odd; a slice is long and thin, a sixth of its distance deep and a few hundredths of it wide, so
-// the strata go along it), across it by the plastic constant's sequence (R2: an even spread over the cell's square for
-// any count), within the half a cell about the middle; where it is behind the surface drawn at its own pixel, moved
-// onto that surface along its ray, in front, so that it is always in the air before what is seen there. Not onto the
-// farthest surface about the cell, as the middle is (main's surface): on a wall that recedes across the cell (b40's
-// canyon seen up its face, the 2026-12-05 playtest's 14.07.57) the farthest is deeper than the wall along most of the
-// cell's rays, so the points put there, and those left between the wall and it, were in the rock, and their rays to
-// the sun left by the rock's back into the open sky: the cells at the wall lit or not by where it met them, a slice
-// and a column at a time, and the fog before the wall in stairs along its depth. (The first-person weapon's pixels and
-// the sky's leave the point where it is: the weapon is not the air beyond it)
-vec3 air_sun_point(int k, vec3 eye, vec3 axis, vec2 screen, float slice, float near, float far)
+// the cell's k-th point of count: stratified along the slice depth and R2-distributed across the froxel square;
+// shifted by jitter_u in [0, 1)^3 when jittered for temporal accumulation, clamped in front of its pixel's surface
+vec3 air_sun_point(int k, int count, vec3 jitter_u, bool jittered,
+    vec3 eye, vec3 axis, vec2 screen, float slice, float near, float log2_step)
 {
-    float along = (float(k) + 0.5) / float(AIR_SUN_POINTS) - 0.5;
-    vec2 across = fract(vec2(0.5) + float(k) * vec2(0.7548777, 0.5698403)) - 0.5;
-    vec2 at = screen + 2.0 * across / vec2(AIR_WIDTH, AIR_HEIGHT);
-    vec3 ray = axis + pass.camera[2].xyz * at.x + pass.camera[3].xyz * at.y;
-    float z = air_distance(slice + 0.5 + along, near, far), length_ray = length(ray);
-    vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    ivec2 pixel = clamp(ivec2(low + (at + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
-    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-    float seen = uintBitsToFloat(words.z);
-    if ((words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w) && length_ray * z > seen)
-        return eye + ray / length_ray * max(seen - (0.05 + 0.002 * seen), 0.0);
-    return eye + ray * z;
+    float along = (float(k) + (jittered ? jitter_u.z : 0.5)) / float(count) - 0.5;
+    vec2 across = fract((jittered ? jitter_u.xy : vec2(0.5)) + float(k) * vec2(0.7548777, 0.5698403)) - 0.5;
+    return air_jitter_point(vec3(across, along), eye, axis, screen, slice, near, log2_step);
 }
 
 void main()
@@ -151,6 +408,7 @@ void main()
     uint cell = AIR_WORDS[AIR_LIST + index];
     ivec2 texel = ivec2(int(cell & 0xFFu), int(cell >> 8));
     float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
+    float log2_step = log2(far / near) / float(AIR_DEPTH);
     int column = texel.x, slice = texel.y / AIR_HEIGHT, row = texel.y - slice * AIR_HEIGHT;
     vec2 screen = (vec2(column, row) + 0.5) / vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
     // (the cell's ray along the view's axis, not camera[1]'s: the middle ray holds the view's jitter, which would move
@@ -159,131 +417,346 @@ void main()
     vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
     vec3 ray = axis + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y;
     vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
-    float z = air_distance(float(slice) + 0.5, near, far), length_ray = length(ray);
+    float z = air_distance(float(slice) + 0.5, near, log2_step), length_ray = length(ray);
     vec3 eye = pass.camera[0].xyz, unit = ray / length_ray, p = eye + ray * z;
     // (behind the surfaces drawn over the cell's middle and its half a cell about it: onto the farthest of them, in
     // front. Their farthest, not the one pixel's: at a silhouette (a leaf against the sea) the pixel under the middle
     // changes with the jitter and the motion, and the cell's point with it, the leaf's one frame and the air's the
-    // next; the farthest moves it only where every surface about it is in front)
+    // next; the farthest moves it only where every surface about it is in front. Check center first and break as soon
+    // as any tap is sky/1P or farther than ray_z, which is mathematically identical and skips 8 fetches on ~95% of cells.)
+    float ray_z = length_ray * z;
     float farthest = 0.0;
+    bool center_present = false;
     bool every = true;
+    bool any_deeper_surface = false;
+    const ivec2 clamp_offs[9] = ivec2[9](
+        ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+        ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
     for (int k = 0; k < 9; k++)
     {
-        vec2 at_screen = screen + (vec2(float(k % 3), float(k / 3)) - 1.0) / vec2(AIR_WIDTH, AIR_HEIGHT);
+        vec2 at_screen = screen + vec2(clamp_offs[k]) / vec2(AIR_WIDTH, AIR_HEIGHT);
         ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
         uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
-        if ((words.y & LT2_INPUT_PRESENT) == 0u)
+        bool present = (words.y & LT2_INPUT_PRESENT) != 0u && !lt2_first_person(words.w);
+        if (k == 0)
+            center_present = present;
+        if (!present)
+        {
             every = false;
-        else
-            farthest = max(farthest, uintBitsToFloat(words.z));
-    }
-    vec3 surface = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
-    if (every && length_ray * z > farthest)
-        p = surface;
-    vec3 e0 = vec3(0.0), e1 = vec3(0.0);
-    // (the suns: what each lets through to the cell, the mean of AIR_SUN_POINTS rays from points spread through the
-    // cell's volume (air_sun_point), the first sun's averaged with its history at the same place in the world. A cell
-    // stands for its volume, which its readers interpolate between (the draws' and lane V's trilinear reads): one ray
-    // from its middle point-sampled the shadows in the air, a cell all lit or all dark wherever a shadow's edge
-    // crossed it, and a slice is a sixth of its distance deep (64 slices from the near clip to the far, about 2^-0.22
-    // each), so in a dense fog each column's in-scattered light stepped by a whole slice's share where a shadow's edge
-    // passed its middle, and the steps, a cell (24 pixels at 4K) wide, showed as stairs along the shadows (b40's
-    // canyon, the 2026-12-05 playtest). The points are the same every frame for a still camera (no jitter of their
-    // own, none of the view's), so a still view is still; as the camera moves they slide through a canopy, the
-    // history following the cell's middle through the previous camera, so the shafts stay where they are and the
-    // camera's motion does not smear them; the other terms (the still light, the changing lights) are this frame's
-    // alone, never lagging)
-    for (int s = 0; s < lt2_sun_count(); s++)
-    {
-        Lt2Light sun = lt2_sun(s);
-        vec3 d = normalize(sun.axis.xyz);
-        if (lt2_luminance(sun.colour.rgb) <= 0.0)
-            continue;
-        // (every other point first, spread through the cell; where they all let the same through, the cell is taken
-        // as whole on one side of every shadow's edge and the rest are not traced: the others only where an edge
-        // crosses it, most cells' rays halved)
-        vec3 first = vec3(0.0), through = vec3(0.0);
-        bool same = true;
-        for (int k = 0; k < AIR_SUN_POINTS; k += 2)
-        {
-            vec3 q = air_sun_point(k, eye, axis, screen, float(slice), near, far);
-            vec3 t = lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
             if (k == 0)
-                first = t;
-            same = same && all(equal(t, first));
-            through += t;
+                break;
+            continue;
         }
-        if (same)
-            through = first;
-        else
+        float d = uintBitsToFloat(words.z);
+        if (d >= ray_z)
         {
-            for (int k = 1; k < AIR_SUN_POINTS; k += 2)
-            {
-                vec3 q = air_sun_point(k, eye, axis, screen, float(slice), near, far);
-                through += lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-            }
-            through /= float(AIR_SUN_POINTS);
+            every = false;
+            any_deeper_surface = true;
+            break;
         }
-        if (s == 0)
-        {
-            vec3 before;
-            if (air_sun_before(p, before))
-                through = mix(before, through, AIR_FRESH);
-            if (own.air.x != 0u)
-                imageStore(lt2_float_out[AIR_SUN_NOW], texel, vec4(through, float(own.air.x % 1024u + 1u)));
-        }
-        air_add(e0, e1, sun.colour.rgb * through, d);
+        farthest = max(farthest, d);
     }
-    // (the still light: the probes' linear harmonics at the six axes, where the grid has them; past it, and where it
-    // has none about the cell, the open air's, the sky tag's mean radiance over the sphere (own.sky,
-    // xgpu_vulkan_lt2_sky_tag_mean: lane V's reference light, lt/lt2_volume.glsl's L_open, with the suns), blended into
-    // the probes' over the coarser box's last cells. With none there a cell the suns did not reach was black, which
-    // lane V reads as no light at all and carries the light of the cell before it, the open air's: the shadowed air
-    // past the grid (64 units about the eye across, 32 up and down) was lit where its suns' rays all met something and
-    // dark where one got through, blocks of cells showing in the fog (b40's canyon). The sky tag's, as the probes' own
-    // (lt/lt2_probes_fill.comp's lt2_probes_sky), not the drawn sky map's: the probes are lit by the tag's dome and
-    // fills, as the lightmap tool lit the level, and the drawn sky's mean is another light altogether (b40's night sky
-    // all but black, where its dome lights the canyon: the far air in the moon's shadow black past the probes' box, the
-    // air in it lit, the canyon's far fog dark against Classic's)
-    // (lamps: the luminance of the lamps' part of e0, the lamps' share of the probes' light (lane G's
-    // lt2_probe_harmonics_lamps) and the changing lights'; the sky's and the suns' are the rest. Lane V keeps Halo's
-    // fog colour in the lamps' light and the light's own hue in the sky's and the suns': lt/lt2_volume.glsl)
-    float lamps = 0.0;
+    // Clamp in front of solid geometry when all 9 taps are closer OR when the froxel straddles a
+    // cliff-vs-sky silhouette (center on cliff, no deeper solid surface behind it). Prevents p from
+    // jumping inside cliff rock during camera pans and collapsing the 9-ray sky_vis probe from 1 to 0.
+    if ((every || (center_present && !any_deeper_surface)) && farthest > 0.0 && ray_z > farthest)
+        p = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
+    vec3 e0_still = vec3(0.0), e1_still = vec3(0.0);
+    float lamps_still = 0.0;
+    float stamp = own.air.x != 0u ? float(own.air.x % 1024u + 1u) : 0.0;
+    vec3 prev_sun0 = vec3(1.0), prev_e0 = vec3(0.0), prev_e1 = vec3(0.0);
+    vec3 nbr_sun_min = vec3(0.0), nbr_sun_max = vec3(1.0);
+    float prev_lamps = 0.0, alpha = 1.0, pan_factor = 0.0;
+    bool have_sun0 = lt2_sun_count() > 0 && lt2_luminance(lt2_sun(0).colour.rgb) > 0.0;
+    bool checker_skip_candidate = AIR_TEMPORAL && (((column + row + slice + int(own.air.x & 1u)) & 1) != 0);
+    bool carry_forward = false;
+    bool have_hist = (AIR_TEMPORAL || have_sun0) &&
+        air_history_fetch(p, AIR_TEMPORAL, checker_skip_candidate, prev_sun0, prev_e0, prev_e1, prev_lamps, alpha,
+            nbr_sun_min, nbr_sun_max, pan_factor, carry_forward);
+    if (carry_forward)
     {
-        Lt2Harmonics h;
-        float probe_lamps;
-        vec3 still = max(own.sky.rgb, vec3(0.0));
-        if (lt2_probe_harmonics_lamps(p, -unit, h, probe_lamps))
+        // 3D checkerboard half-rate carry-forward: reuse reprojected history directly and re-stamp AIR_SUN_NOW /
+        // AIR_HIST_NOW with this frame's stamp so lt2_volume_sun.comp and next frame's air_history_fetch see a valid
+        // froxel while skipping all sun shadow rays, probe/sky lookups, and static lamp evaluations.
+        if (have_sun0 && own.air.x != 0u)
+            imageStore(lt2_float_out[AIR_SUN_NOW], texel, vec4(prev_sun0, stamp));
+        e0_still = air_sanitize_pos(prev_e0);
+        e1_still = air_sanitize_signed(prev_e1);
+        lamps_still = (isnan(prev_lamps) || isinf(prev_lamps)) ? 0.0 : clamp(prev_lamps, 0.0, 65000.0);
+        if (own.air.x != 0u)
         {
-            vec3 px = lt2_harmonics_light(h, vec3(1.0, 0.0, 0.0)), nx = lt2_harmonics_light(h, vec3(-1.0, 0.0, 0.0));
-            vec3 py = lt2_harmonics_light(h, vec3(0.0, 1.0, 0.0)), ny = lt2_harmonics_light(h, vec3(0.0, -1.0, 0.0));
-            vec3 pz = lt2_harmonics_light(h, vec3(0.0, 0.0, 1.0)), nz = lt2_harmonics_light(h, vec3(0.0, 0.0, -1.0));
-            float w = lt2_probes_inside(1, p, -unit);
-            vec3 probed = max((px + nx + py + ny + pz + nz) / 6.0, vec3(0.0));
-            float l0 = lt2_luminance(max(h.l0, vec3(0.0)));
-            still = mix(still, probed, w);
-            lamps += w * lt2_luminance(probed) * (l0 > 0.0 ? clamp(probe_lamps / l0, 0.0, 1.0) : 0.0);
-            e1 += w * 0.5 * vec3(lt2_luminance(px - nx), lt2_luminance(py - ny), lt2_luminance(pz - nz));
+            imageStore(lt2_float_out[AIR_HIST_NOW], texel, vec4(e0_still, stamp));
+            imageStore(lt2_float_out[AIR_HIST_NOW], texel + ivec2(AIR_WIDTH, 0), vec4(e1_still, lamps_still));
         }
-        e0 += still;
     }
-    // (the changing lights, unshadowed, from each one's middle; the view's flashlight from where the game projects it,
-    // its gel's origin behind the eye (lt2_light_centre's, as at the weapon in hand's pixels): its cone is that
-    // projector's, and from its lamp on the barrel the air beside the lamp, inside that wide cone a hand's breadth from
-    // the lamp, took its 1 / d^2 there, hundreds of times the light a pace ahead. Every ray from the eye passed by it:
-    // in c10's swamp the mist within two units of the gun lit into an opaque white-lavender wall over half the view,
-    // the ground behind it gone. From the projector the light along any ray from the eye is at most what it is at the
-    // eye, and a pace ahead, where the beam lights the ground, the same)
+    else
+    {
+        // On checkerboard-updated froxels (when the opposite parity carries forward), lift alpha slightly so the
+        // half-rate EMA matches full-rate temporal responsiveness while keeping AIR_SUN_NOW and AIR_HIST_NOW locked
+        // to the exact same alpha for lt2_volume_sun.comp cancellation.
+        if (AIR_TEMPORAL && have_hist && pan_factor < 0.70)
+            alpha = min(alpha * 1.5, 0.5);
+        // (the suns: always deterministic unjittered AIR_SUN_POINTS (8) rays so shadow-edge froxels never snap to 0/1
+        // on a 2-ray early-out or toggle VOLUME_EDGES when walking, while keeping smooth AIR_SUN_BEFORE / AIR_HIST_BEFORE
+        // temporal reprojection. CRITICAL algebraic cancellation for lt2_volume_sun.comp: AIR_SUN_NOW stores
+        // through_filt = mix(prev_sun0, through_raw, alpha), while AIR_TEMPORAL adds sun.colour.rgb * through_raw into
+        // e0_still/e1_still so the single unified EMA matches AIR_SUN_NOW with zero double-EMA; legacy !AIR_TEMPORAL adds
+        // through_filt directly)
+        const int sun_points = AIR_SUN_POINTS;
+        const bool sun_jitter = false;
+        LT2_DONT_UNROLL for (int s = 0; s < lt2_sun_count(); s++)
+        {
+            Lt2Light sun = lt2_sun(s);
+            vec3 d = normalize(sun.axis.xyz);
+            if (lt2_luminance(sun.colour.rgb) <= 0.0)
+                continue;
+            vec3 first = vec3(0.0), through_raw = vec3(0.0);
+            bool same = true;
+            LT2_DONT_UNROLL for (int k = 0; k < sun_points; k += 2)
+            {
+                vec3 q = air_sun_point(k, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
+                vec3 t = lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                if (k == 0)
+                    first = t;
+                same = same && all(equal(t, first));
+                through_raw += t;
+            }
+            if (same)
+                through_raw = first;
+            else
+            {
+                LT2_DONT_UNROLL for (int k = 1; k < sun_points; k += 2)
+                {
+                    vec3 q = air_sun_point(k, sun_points, vec3(0.5), sun_jitter, eye, axis, screen, float(slice), near, log2_step);
+                    through_raw += lt2_through(q, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
+                }
+                through_raw /= float(sun_points);
+            }
+            vec3 through_add = through_raw;
+            if (s == 0)
+            {
+                if (have_hist)
+                {
+                    // Raise EMA responsiveness when a fresh shadow edge arrives outside the previous
+                    // 3x3 neighborhood or moves during camera pan (keeps AIR_SUN_NOW and AIR_HIST_NOW
+                    // synchronized at the same alpha for exact lt2_volume_sun.comp cancellation).
+                    vec3 out_lo = max(nbr_sun_min - through_raw, vec3(0.0));
+                    vec3 out_hi = max(through_raw - nbr_sun_max, vec3(0.0));
+                    float sun_out = length(out_lo + out_hi);
+                    vec3 sdiff = abs(through_raw - prev_sun0);
+                    float sun_delta = max(sdiff.r, max(sdiff.g, sdiff.b));
+                    float edge_boost = clamp(sun_out * 2.0 + sun_delta * pan_factor * 0.6, 0.0, 1.0);
+                    if (edge_boost > 0.08)
+                        alpha = max(alpha, mix(alpha, 0.65, smoothstep(0.08, 0.75, edge_boost)));
+                }
+                vec3 through_filt = have_hist ? mix(prev_sun0, through_raw, alpha) : through_raw;
+                if (own.air.x != 0u)
+                    imageStore(lt2_float_out[AIR_SUN_NOW], texel, vec4(through_filt, stamp));
+                if (!AIR_TEMPORAL)
+                    through_add = through_filt;
+            }
+            air_add(e0_still, e1_still, sun.colour.rgb * through_add, d);
+        }
+        // (the still light: the probes' linear harmonics at the six axes, where the grid has them; past it, and where it
+        // has none about the cell, the open air's, the sky tag's mean radiance over the sphere (own.sky,
+        // xgpu_vulkan_lt2_sky_tag_mean: lane V's reference light, lt/lt2_volume.glsl's L_open, with the suns), blended into
+        // the probes' over the coarser box's last cells.)
+        {
+            Lt2Harmonics h;
+            float probe_lamps;
+            vec3 still = max(own.sky.rgb, vec3(0.0));
+            if (lt2_probe_harmonics_lamps(p, -unit, h, probe_lamps))
+            {
+                vec3 px = lt2_harmonics_light(h, vec3(1.0, 0.0, 0.0)), nx = lt2_harmonics_light(h, vec3(-1.0, 0.0, 0.0));
+                vec3 py = lt2_harmonics_light(h, vec3(0.0, 1.0, 0.0)), ny = lt2_harmonics_light(h, vec3(0.0, -1.0, 0.0));
+                vec3 pz = lt2_harmonics_light(h, vec3(0.0, 0.0, 1.0)), nz = lt2_harmonics_light(h, vec3(0.0, 0.0, -1.0));
+                float w = lt2_probes_inside(1, p, -unit);
+                vec3 probed = max((px + nx + py + ny + pz + nz) / 6.0, vec3(0.0));
+                float l0 = lt2_luminance(max(h.l0, vec3(0.0)));
+                still = mix(still, probed, w);
+                lamps_still += w * lt2_luminance(probed) * (l0 > 0.0 ? clamp(probe_lamps / l0, 0.0, 1.0) : 0.0);
+                e1_still += w * 0.5 * vec3(lt2_luminance(px - nx), lt2_luminance(py - ny), lt2_luminance(pz - nz));
+            }
+            else if ((own.air.y & 1u) != 0u)
+            {
+                // Pure-PT air lighting (probes disabled):
+                // 1. Sky canopy occlusion: deterministic 9-ray stratified 2-ring upper hemisphere
+                //    (zenith 0.16 + 4 inner-ring 30 deg cardinal rays 0.12 each + 4 outer-ring 55 deg
+                //    diagonal rays 0.09 each) so canyon cliffs and foliage transition smoothly without
+                //    discrete coherence-branch jumps. Skip completely when sky ambient is black (indoor maps).
+                if (any(greaterThan(still, vec3(1.0e-5))))
+                {
+                    vec3 sky_vis = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.16;
+                    sky_vis += lt2_through(p, vec3(0.5, 0.0, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+                    sky_vis += lt2_through(p, vec3(-0.5, 0.0, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+                    sky_vis += lt2_through(p, vec3(0.0, 0.5, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+                    sky_vis += lt2_through(p, vec3(0.0, -0.5, 0.8660254), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.12;
+                    sky_vis += lt2_through(p, vec3(0.5792280, 0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+                    sky_vis += lt2_through(p, vec3(-0.5792280, 0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+                    sky_vis += lt2_through(p, vec3(0.5792280, -0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+                    sky_vis += lt2_through(p, vec3(-0.5792280, -0.5792280, 0.5735764), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.09;
+                    still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
+                }
+
+                // 2. Static emissive lamps & fixtures from the 2-level cascaded PT lamp grid
+                //    (C0 fine 32x32x16 around camera, falling back to C1 coarse 64x64x32).
+                if ((own.air.y & 2u) != 0u)
+                {
+                    const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
+                    const uint GRID_BUF = LT2_BUFFER_OWN_MOVERS + 0;
+                    uint count = lt2_buffers[LAMPS_BUF].words[0u];
+                    if (count > 0u && count <= 65535u)
+                    {
+                        vec3 p_lamp = p;
+                        uint gat = 0u;
+                        bool have_grid = false;
+                        bool grid_vose = false;
+                        uint w15 = lt2_buffers[GRID_BUF].words[15u];
+                        if ((w15 & 0x7FFFFFFFu) == count)
+                        {
+                            bool c0_vose = (w15 & 0x80000000u) != 0u;
+                            uint stride0 = c0_vose ? 64u : 32u;
+                            uint c0_base = 16u + 64u * 64u * 32u * stride0;
+                            vec3 c0_min = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[12u],
+                                lt2_buffers[GRID_BUF].words[13u], lt2_buffers[GRID_BUF].words[14u]));
+                            ivec3 c0 = ivec3(floor((p_lamp - c0_min) * (1.0 / 2.5)));
+                            if (c0.x >= 0 && c0.x < 32 && c0.y >= 0 && c0.y < 32 && c0.z >= 0 && c0.z < 16)
+                            {
+                                uint cell0 = uint(c0.x) + uint(c0.y) * 32u + uint(c0.z) * 1024u;
+                                uint at0 = c0_base + cell0 * stride0;
+                                bool valid0 = c0_vose ?
+                                    ((lt2_buffers[GRID_BUF].words[at0] & 0xFFFFu) < count && (lt2_buffers[GRID_BUF].words[at0] >> 16u) > 0u) :
+                                    ((lt2_buffers[GRID_BUF].words[at0 + 31u] >> 16u) == 65535u);
+                                if (valid0)
+                                {
+                                    gat = at0;
+                                    have_grid = true;
+                                    grid_vose = c0_vose;
+                                }
+                            }
+                        }
+                        uint w3 = lt2_buffers[GRID_BUF].words[3u];
+                        if (!have_grid && (w3 & 0x7FFFFFFFu) == count)
+                        {
+                            bool c1_vose = (w3 & 0x80000000u) != 0u;
+                            uint stride1 = c1_vose ? 64u : 32u;
+                            vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u],
+                                lt2_buffers[GRID_BUF].words[1u], lt2_buffers[GRID_BUF].words[2u]));
+                            vec3 inv_cell = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[4u],
+                                lt2_buffers[GRID_BUF].words[5u], lt2_buffers[GRID_BUF].words[6u]));
+                            ivec3 gc = ivec3(floor((p_lamp - gmin) * inv_cell));
+                            if (gc.x >= 0 && gc.x < 64 && gc.y >= 0 && gc.y < 64 && gc.z >= 0 && gc.z < 32)
+                            {
+                                uint gcell = uint(gc.x) + uint(gc.y) * 64u + uint(gc.z) * 4096u;
+                                uint at1 = 16u + gcell * stride1;
+                                bool valid1 = c1_vose ?
+                                    ((lt2_buffers[GRID_BUF].words[at1] & 0xFFFFu) < count && (lt2_buffers[GRID_BUF].words[at1] >> 16u) > 0u) :
+                                    ((lt2_buffers[GRID_BUF].words[at1 + 31u] >> 16u) == 65535u);
+                                if (valid1)
+                                {
+                                    gat = at1;
+                                    have_grid = true;
+                                    grid_vose = c1_vose;
+                                }
+                            }
+                        }
+                        if (have_grid)
+                        {
+                            // Scan the cell's 32-entry list once to select the top-6 brightest
+                            // lamps by visibility-weighted PMF/CDF mass, then evaluate them
+                            // deterministically at weight 1.0 (shadowing the top 4).
+                            uint top_k[6] = uint[6](0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu);
+                            uint top_m[6] = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
+                            uint below = 0u;
+                            for (uint li = 0u; li < 32u; ++li)
+                            {
+                                uint word = lt2_buffers[GRID_BUF].words[gat + li];
+                                uint upto = word >> 16u;
+                                uint k = word & 0xFFFFu;
+                                uint dm = grid_vose ? upto : (upto > below ? (upto - below) : 0u);
+                                below = upto;
+                                if (k >= count || dm == 0u)
+                                    break;
+                                if (dm > top_m[5])
+                                {
+                                    uint cur_k = k;
+                                    uint cur_m = dm;
+                                    for (int slot = 0; slot < 6; ++slot)
+                                    {
+                                        if (cur_m > top_m[slot])
+                                        {
+                                            uint prev_k = top_k[slot];
+                                            uint prev_m = top_m[slot];
+                                            top_k[slot] = cur_k;
+                                            top_m[slot] = cur_m;
+                                            cur_k = prev_k;
+                                            cur_m = prev_m;
+                                        }
+                                    }
+                                }
+                            }
+                            float local_lum = lt2_luminance(e0_still + still);
+                            float min_power = max(0.001, 0.005 * local_lum);
+                            int shadowed = 0;
+                            LT2_DONT_UNROLL for (int slot = 0; slot < 6; ++slot)
+                            {
+                                uint k = slot == 0 ? top_k[0] : (slot == 1 ? top_k[1] : (slot == 2 ? top_k[2] :
+                                    (slot == 3 ? top_k[3] : (slot == 4 ? top_k[4] : top_k[5]))));
+                                uint m = slot == 0 ? top_m[0] : (slot == 1 ? top_m[1] : (slot == 2 ? top_m[2] :
+                                    (slot == 3 ? top_m[3] : (slot == 4 ? top_m[4] : top_m[5]))));
+                                if (m == 0u || k >= count)
+                                    break;
+                                bool do_shadow = shadowed < 4;
+                                if (air_add_static_lamp(k, p_lamp, 1.0, do_shadow, min_power, e0_still, e1_still, lamps_still) &&
+                                    do_shadow)
+                                    shadowed++;
+                            }
+                        }
+                    }
+                }
+            }
+            e0_still += still;
+        }
+        // Unified temporal EMA blend + FP16 clamp + history store (still lighting only: suns, sky/probes, static lamps)
+        if (AIR_TEMPORAL)
+        {
+            if (have_hist)
+            {
+                e0_still = mix(prev_e0, e0_still, alpha);
+                e1_still = mix(prev_e1, e1_still, alpha);
+                lamps_still = mix(prev_lamps, lamps_still, alpha);
+            }
+            e0_still = air_sanitize_pos(e0_still);
+            e1_still = air_sanitize_signed(e1_still);
+            lamps_still = (isnan(lamps_still) || isinf(lamps_still)) ? 0.0 : clamp(lamps_still, 0.0, 65000.0);
+            if (own.air.x != 0u)
+            {
+                imageStore(lt2_float_out[AIR_HIST_NOW], texel, vec4(e0_still, stamp));
+                imageStore(lt2_float_out[AIR_HIST_NOW], texel + ivec2(AIR_WIDTH, 0), vec4(e1_still, lamps_still));
+            }
+        }
+    }
+    // Live changing lights evaluated at unjittered p AFTER the temporal EMA blend (zero ghost trails on plasma bolts,
+    // explosions, muzzle flashes, and the player's flashlight). Smoothly attenuate non-first-person combat lights out
+    // of far atmospheric froxels (z > 14..42 wu, where lt2_volume_sun.comp's shadowed point glows handle them per-pixel)
+    // so crowded firefights (e.g. 53-player Blood Gulch) never flash distant canyon fog columns or leak saturated
+    // Needler/plasma chroma into lt2_volume_grid.comp's sky/open ratio.
+    vec3 e0_dyn = vec3(0.0), e1_dyn = vec3(0.0);
+    float lamps_dyn = 0.0;
+    float far_dyn_fade = 1.0 - smoothstep(14.0, 42.0, z);
     uvec2 range = lt2_lights_at(p);
-    for (uint i = range.x; i < range.x + min(range.y, AIR_LIGHTS); i++)
+    LT2_DONT_UNROLL for (uint i = range.x; i < range.x + min(range.y, AIR_LIGHTS); i++)
     {
         uint light_row = lt2_light_row(i);
         Lt2Light l = lt2_light_record(light_row);
         Lt2LightMore m = lt2_light_more(light_row);
+        bool is_fp_light = (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u;
+        if (!is_fp_light && far_dyn_fade <= 1.0e-4)
+            continue;
         // (a spot's beam is lt2_volume_sun.comp's, per pixel and shadowed, in the clear air and the fog alike: from
         // here, unshadowed over a cell's breadth, a headlight lit the whole fog in front of it, a haze over half the
         // view in b30's shade. The view's own flashlight stays here)
-        if (int(l.axis.w + 0.5) == LT2_LIGHT_SPOT && l.extent.y != 0.0 && (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) == 0u)
+        if (int(l.axis.w + 0.5) == LT2_LIGHT_SPOT && l.extent.y != 0.0 && !is_fp_light)
             continue;
         // (a line's from its segment's point nearest p)
         vec3 from = int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_light_nearest(l, p) : lt2_light_centre(l, m, true);
@@ -293,9 +766,43 @@ void main()
             continue;
         vec3 d = to * inversesqrt(d2);
         vec3 power = lt2_light_unshadowed(l, m, from, p, d, d);
-        air_add(e0, e1, power, d);
-        lamps += 0.25 * lt2_luminance(max(power, vec3(0.0)));
+        if (!is_fp_light)
+            power *= far_dyn_fade;
+        // In pure PT, shadow the player's flashlight in the air grid so snow/smoke behind
+        // walls and pillars does not catch the flashlight beam.
+        if ((own.air.y & 1u) != 0u && is_fp_light &&
+            lt2_luminance(power) > 0.005)
+        {
+            float dist = sqrt(d2);
+            if (dist > 0.1)
+                power *= lt2_through(p, d, dist - 0.05, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
+        }
+        air_add(e0_dyn, e1_dyn, power, d);
+        lamps_dyn += 0.25 * lt2_luminance(max(power, vec3(0.0)));
     }
-    imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(max(e0, vec3(0.0)), 1.0));
-    imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1, max(lamps, 0.0)));
+    // Softly curb mid-range dynamic light spikes and extreme chroma excess so saturated plasma/Needler/rocket
+    // bursts cannot blow out lt2_volume_grid.comp's (e0 * (1 - lamps/lum)) / open fog lighting ratio.
+    float dyn_peak = max(e0_dyn.r, max(e0_dyn.g, e0_dyn.b));
+    if (dyn_peak > 1.0e-4)
+    {
+        float mid_t = smoothstep(6.0, 20.0, z);
+        float dyn_lum = lt2_luminance(max(e0_dyn, vec3(0.0)));
+        float max_ratio = mix(6.0, 2.2, mid_t);
+        if (dyn_peak > dyn_lum * max_ratio + 0.02)
+        {
+            e0_dyn = max(mix(e0_dyn, vec3(dyn_lum), clamp(mid_t * 0.65, 0.0, 0.65)), vec3(0.0));
+            dyn_lum = lt2_luminance(e0_dyn);
+        }
+        float dyn_knee = mix(4.0, 0.65, mid_t);
+        if (dyn_lum > dyn_knee)
+        {
+            float mapped = dyn_knee + dyn_knee * 0.5 * (dyn_lum - dyn_knee) / (dyn_lum - dyn_knee + dyn_knee * 0.5);
+            float sc = mapped / dyn_lum;
+            e0_dyn *= sc;
+            e1_dyn *= sc;
+            lamps_dyn *= sc;
+        }
+    }
+    imageStore(lt2_float_out[AIR_IMAGE], texel, vec4(max(e0_still + e0_dyn, vec3(0.0)), 1.0));
+    imageStore(lt2_float_out[AIR_IMAGE], texel + ivec2(AIR_WIDTH, 0), vec4(e1_still + e1_dyn, max(lamps_still + lamps_dyn, 0.0)));
 }

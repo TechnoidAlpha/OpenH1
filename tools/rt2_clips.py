@@ -187,6 +187,13 @@ MOMENTS = {
         "36.5 aim=-73,-4; 37-49 hunt; 38-40 fire; 42-42.4 throw; 46-46.4 throw",
         "b30's landing zone in first person: the Covenant camp's plasma and needles, the rifle's muzzle flashes, two "
         "grenades"),
+    "b30_beach_gate": (
+        "levels\\b30\\b30", 37, 57,
+        [(26, "cheat_deathless_player true"), (28, "ai_erase beach_lz_marine"),
+         (28.5, "ai_erase beach_lz"), (33, "ai_place beach_lz"), (46, cam(31, -22, 9.62, 180, -2)),
+         (47, cam(21, -22, 9.92, 180, -2, 5)), (53, cam(21, -22, 9.92, 0, -2, 2))],
+        "36.5 aim=-73,-4; 37-45 hunt; 38-40 fire; 42-42.4 throw",
+        "b30 beach combat, then a cut to the south gate, a move inside and a turn toward daylight"),
     # (the opening's Pelican flight, the player in its bay: the bay lit by the game's model lighting where no sky is
     # open above (the forward receivers' interim), its grates and the marines by the pass)
     "b30_bay": (
@@ -215,6 +222,19 @@ MOMENTS = {
          (40, cam(3.0, -30.0, 88.8, 165, -18, 12))],
         "",
         "a50's opening at night: the Covenant's portable shields on the cliff, the ground about them; a slow pan"),
+    # (a50 BSP 0, ground fixture 229. Its light marker's axis and the camera's centre ray both meet cliff
+    # triangle 1064 at (14.502, -26.089, 89.093). Place the cyborg with the beam axis 0.55 wu above its
+    # feet, then 0.8 wu to its side. Sample at 41, 43, 45, 47 and 49 s.)
+    "a50_floodlight": (
+        "levels\\a50\\a50", 40, 50,
+        [(38, "ai_erase_all"), (38.5, "object_cannot_take_damage (players)"),
+         (39, cam(12.25, -28, 88.55, 40.32, 10.42)),
+         (42, 'debug_object_place "characters\\cyborg\\cyborg 14.08 -26.137 87.39 186"'),
+         (44, 'debug_object_place "clear"'),
+         (46, 'debug_object_place "characters\\cyborg\\cyborg 14.08 -26.937 87.51 186"'),
+         (48, 'debug_object_place "clear"')],
+        "",
+        "a50's ground floodlight on the cliff: clear, cyborg in the beam, clear, cyborg beside the beam, clear"),
     # (a50's Covenant camp at night, held still (ai_braindead), its effects made on cue on its actors: a plasma bolt's
     # impact, a needle's burst, a fuel rod's blast, a Wraith mortar's; effects with no light part, lit by their glow:
     # lt_lights.c's lt_glows_append)

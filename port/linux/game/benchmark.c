@@ -697,6 +697,11 @@ long benchmark_map_choices(
 	return count;
 }
 
+int benchmark_active(void)
+{
+	return benchmark.state != _benchmark_idle;
+}
+
 void benchmark_frame(
 	int main_menu_loaded)
 {

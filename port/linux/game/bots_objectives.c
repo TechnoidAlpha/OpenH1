@@ -79,8 +79,11 @@ hill to get to */
 #define OBJECTIVES_HILL_PRESS 15.0f
 /* a defender's ground about its flag, an escort's distance behind its
 carrier */
-#define OBJECTIVES_GUARD_RADIUS 10.0f
-#define OBJECTIVES_ESCORT_RADIUS 4.0f
+#define OBJECTIVES_GUARD_RADIUS 14.0f
+#define OBJECTIVES_ESCORT_RADIUS 5.0f
+/* minimum span between bases before CTF attackers route through canyon/cave/ridge
+flanks instead of pushing straight down the middle */
+#define OBJECTIVES_FLANK_MIN_SPAN 45.0f
 /* a flag this near its place is at home */
 #define OBJECTIVES_HOME_RADIUS 1.5f
 /* a dropped flag untouched this long returns (game_engine_ctf.c's
@@ -91,6 +94,15 @@ enum
 {
 	/* game_engine_oddball.c's ball types: Juggernaut's */
 	_objectives_ball_terminator = 2,
+};
+
+/* deterministic per-bot tactical roles (bot_index % 4) */
+enum
+{
+	_objectives_role_flanker_left = 0,
+	_objectives_role_flanker_right = 1,
+	_objectives_role_high_ground = 2,
+	_objectives_role_anchor = 3,
 };
 
 /* ---------- structures */
@@ -337,8 +349,9 @@ void bots_objectives_reset(void)
 	bots_objectives.engine = NONE;
 }
 
-/* the team's bots' parts: a third of the team's players defend (rounded),
-its last bots */
+/* the team's bots' parts: capped at 1-2 defenders per team in 2-flag CTF
+(0 for 1 player, 1 for 2-4 players, 2 for 5+ players), preferring bots with
+the anchor/defender role (bot_index % 4 == 3) first */
 static void objectives_choose_defenders(void)
 {
 	struct data_iterator iterator;
@@ -348,7 +361,7 @@ static void objectives_choose_defenders(void)
 	csmemset(bots_objectives.defenders, 0, sizeof(bots_objectives.defenders));
 	for (team = 0; team < OBJECTIVES_TEAMS; team++)
 	{
-		long players = 0, bots = 0, defenders, bot_numbers[BOTS_MAXIMUM];
+		long players = 0, bots = 0, defenders, index, bot_numbers[BOTS_MAXIMUM];
 
 		data_iterator_new(&iterator, player_data);
 		while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
@@ -359,19 +372,37 @@ static void objectives_choose_defenders(void)
 			if (bots_player_is_bot(iterator.datum_index) && bots < BOTS_MAXIMUM)
 				bot_numbers[bots++] = player->network_player_data.machine_index - BOTS_FIRST_MACHINE;
 		}
-		/* (no flag of its own: all attack; none to take: all defend) */
+		/* (no flag of its own: all attack; none to take: all defend;
+		standard 2-flag CTF: cap defenders at 1-2 per team so attackers hold
+		map control and run flags) */
 		if (bots_objectives.flags[team] == NONE)
 			defenders = 0;
 		else if (bots_objectives.flags[(team + 1) % OBJECTIVES_TEAMS] == NONE)
 			defenders = bots;
 		else
-			defenders = MIN((players + 1) / 3, bots);
-		while (defenders-- > 0)
+			defenders = MIN(players < 2 ? 0 : players < 5 ? 1 : 2, bots);
+		/* (first pass: assign bots whose deterministic role is anchor/defender) */
+		for (index = bots - 1; index >= 0 && defenders > 0; index--)
 		{
-			long number = bot_numbers[bots - 1 - defenders];
+			long number = bot_numbers[index];
 
-			if (number >= 0 && number < BOTS_MAXIMUM)
+			if (number >= 0 && number < BOTS_MAXIMUM && (number % 4) == _objectives_role_anchor &&
+				!bots_objectives.defenders[number])
+			{
 				bots_objectives.defenders[number] = TRUE;
+				defenders--;
+			}
+		}
+		/* (second pass: fill any remaining defender slot from the team's tail) */
+		for (index = bots - 1; index >= 0 && defenders > 0; index--)
+		{
+			long number = bot_numbers[index];
+
+			if (number >= 0 && number < BOTS_MAXIMUM && !bots_objectives.defenders[number])
+			{
+				bots_objectives.defenders[number] = TRUE;
+				defenders--;
+			}
 		}
 	}
 }
@@ -506,11 +537,73 @@ void bots_objectives_tick_begin(void)
 
 /* ---------- what a bot does */
 
+/* a flanking canyon/cave/ridge waypoint between own_home and target for a CTF
+attacker (deterministic role bot_index % 4): left flankers swing left, right
+flankers swing right, high-ground controllers take the mid ridge, and anchor
+runners push direct. FALSE on small maps or once past mid-map so the bot pivots
+straight onto the flag */
+static boolean objectives_ctf_flank_point(long bot_index, long team, real_point3d const *position,
+	real_point3d const *own_home, real_point3d const *target, real_point3d *waypoint)
+{
+	static real const scales[3] = { 1.0f, 0.70f, 0.45f };
+	long role = bot_index >= 0 ? (bot_index % 4) : _objectives_role_anchor;
+	real dx, dy, span, ax, ay, lx, ly, progress, sign, lateral, mid_frac;
+	short attempt;
+
+	if (role == _objectives_role_anchor)
+		return FALSE;
+	dx = target->x - own_home->x;
+	dy = target->y - own_home->y;
+	span = (real)sqrt(dx * dx + dy * dy);
+	if (span < OBJECTIVES_FLANK_MIN_SPAN)
+		return FALSE;
+	ax = dx / span;
+	ay = dy / span;
+	lx = -ay;
+	ly = ax;
+	progress = ((position->x - own_home->x) * ax + (position->y - own_home->y) * ay) / span;
+	if (progress >= 0.62f)
+		return FALSE;
+	if (role == _objectives_role_flanker_left)
+	{
+		sign = -1.0f;
+		lateral = MIN(span * 0.30f, 28.0f);
+		mid_frac = 0.55f;
+	}
+	else if (role == _objectives_role_flanker_right)
+	{
+		sign = 1.0f;
+		lateral = MIN(span * 0.30f, 28.0f);
+		mid_frac = 0.55f;
+	}
+	else
+	{
+		sign = team == 0 ? 1.0f : -1.0f;
+		lateral = MIN(span * 0.18f, 18.0f);
+		mid_frac = 0.50f;
+	}
+	for (attempt = 0; attempt < 3; attempt++)
+	{
+		real_point3d candidate;
+
+		candidate.x = own_home->x + ax * (span * mid_frac) + lx * (sign * lateral * scales[attempt]);
+		candidate.y = own_home->y + ay * (span * mid_frac) + ly * (sign * lateral * scales[attempt]);
+		candidate.z = 0.5f * (own_home->z + target->z);
+		if (objectives_distance2d(position, &candidate) > 10.0f && bots_point_on_ground(&candidate))
+		{
+			*waypoint = candidate;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 static boolean objectives_ctf_goal(long bot_index, struct player_datum *player, long player_index,
 	real_point3d const *position, struct bots_objective *objective)
 {
 	long team = player->team_index, enemy;
 	long own_flag, enemy_flag;
+	long role = bot_index >= 0 ? (bot_index % 4) : _objectives_role_anchor;
 	boolean defender = bot_index >= 0 && bot_index < BOTS_MAXIMUM && bots_objectives.defenders[bot_index];
 
 	if (team < 0 || team >= OBJECTIVES_TEAMS)
@@ -565,24 +658,56 @@ static boolean objectives_ctf_goal(long bot_index, struct player_datum *player, 
 	{
 		long carrier = bots_objectives.flag_carriers[enemy];
 
-		/* the enemy's flag, to take */
+		/* the enemy's flag, to take: route flankers and ridge controllers
+		through side lanes when crossing a large map, pivoting straight onto
+		the flag once past mid-map or within reach */
 		if (carrier == NONE)
 		{
 			real distance = objectives_distance(position, &bots_objectives.flag_positions[enemy]);
+			real_point3d flank;
 
 			objective->kind = _bots_objective_take;
 			objective->point = bots_objectives.flag_positions[enemy];
 			objective->object_index = enemy_flag;
 			objective->urgent = distance < OBJECTIVES_TAKE_REACH;
 			objective->press_on = distance < OBJECTIVES_TAKE_PRESS;
+			if (!objective->urgent && bots_objectives.flag_home_known[team] &&
+				objectives_ctf_flank_point(bot_index, team, position, &bots_objectives.flag_homes[team],
+					&bots_objectives.flag_positions[enemy], &flank))
+			{
+				objective->point = flank;
+			}
 			return TRUE;
 		}
-		/* a teammate carrying it: with them */
+		/* a teammate carrying it: screen on flanks rather than stacking right
+		behind the carrier */
 		if (objectives_live_player(carrier, &objective->point))
 		{
 			objective->kind = _bots_objective_escort;
 			objective->player_index = carrier;
 			objective->radius = OBJECTIVES_ESCORT_RADIUS;
+			if ((role == _objectives_role_flanker_left || role == _objectives_role_flanker_right) &&
+				bots_objectives.flag_home_known[team])
+			{
+				real dx = bots_objectives.flag_homes[team].x - objective->point.x;
+				real dy = bots_objectives.flag_homes[team].y - objective->point.y;
+				real len = (real)sqrt(dx * dx + dy * dy);
+
+				if (len > 15.0f)
+				{
+					real sign = role == _objectives_role_flanker_left ? -1.0f : 1.0f;
+					real_point3d screen;
+
+					screen.x = objective->point.x + (dx / len) * 6.0f + (-dy / len) * (sign * 12.0f);
+					screen.y = objective->point.y + (dy / len) * 6.0f + (dx / len) * (sign * 12.0f);
+					screen.z = objective->point.z;
+					if (bots_point_on_ground(&screen))
+					{
+						objective->point = screen;
+						objective->radius = OBJECTIVES_ESCORT_RADIUS * 1.5f;
+					}
+				}
+			}
 			return TRUE;
 		}
 	}

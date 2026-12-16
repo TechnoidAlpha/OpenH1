@@ -210,29 +210,6 @@ def dlss_module_windows(n: Writer, build: Path, host_cflags: str, cross_prefix: 
     return [module, *runtimes, license_copy]
 
 
-# the DLSS add-on's targets the builds made (configure.py's ninja dlss_addon)
-DLSS_ADDON_TARGETS: List[str] = []
-
-
-def dlss_addon(n: Writer, prefix: str, platform: str, outputs: List[Path], out: Path) -> str:
-    """ninja dlss_addon_<prefix>: the add-on's archive, manifest and license
-    (tools/dlss_addon.py pack) in out from the module, the DLSS runtimes and
-    NVIDIA's license (dlss_module's outputs); its target's name"""
-    module, *runtimes, license_copy = outputs
-    runtime_options = " ".join(f"--runtime {runtime}" for runtime in runtimes)
-    stamp = out / f"{platform}.stamp"
-    n.rule(name=f"{prefix}_dlss_addon",
-           command=(f"$python tools/dlss_addon.py pack --platform {platform} --module {module} "
-                    f"{runtime_options} --license {license_copy} --out {out} --stamp $out"),
-           description=f"DLSS ADD-ON {platform}")
-    n.build(outputs=stamp, rule=f"{prefix}_dlss_addon", inputs=[module, *runtimes, license_copy],
-            implicit=[Path("tools/dlss_addon.py")])
-    target = f"dlss_addon_{prefix}"
-    n.build(outputs=target, rule="phony", inputs=[stamp])
-    DLSS_ADDON_TARGETS.append(target)
-    return target
-
-
 # AMD FSR 4 on Linux (port/linux/vulkan/xgpu_vulkan_fsr4.c): ffx-vk-linux (port/third_party/ffx-vk-linux), a loader
 # of AMD's signed Windows DLLs with no Wine, built beside the game as libffx_vk_linux.so where the computer has what it
 # links (OpenSSL's libcrypto, libdrm and libdrm_amdgpu, SPIRV-Tools: pkg-config's); else not, and the game's FSR is

@@ -81,7 +81,13 @@ struct lt_input_light
 	its light is shared among (lt_lights_build.c); lamp_count 0 none, its
 	light from where the game puts it */
 	unsigned int lamp_count;
-	float lamps[LT_HEADLIGHT_LAMPS_MOST][3];
+	union
+	{
+		float lamps[LT_HEADLIGHT_LAMPS_MOST][3];
+		/* A fixture cannot be a vehicle headlight. Its placement occupies these
+		previously zero words. A version 8 recording without it still reads as zero. */
+		struct { float color[3], intensity; } fixture;
+	};
 	/* the radius of what is seen to glow where it is (world units; 0
 	nothing seen: a point): a projectile's, its object's bounding sphere;
 	an effect's light (the game's from the effect's light part, an own
@@ -101,6 +107,10 @@ struct lt_input_light
 	hint the backend demotes where it sees a change, #1699) */
 	unsigned int still;
 };
+
+/* high bit carried in struct lt_input_sky_light.flags when the sky tag's light
+has a lens_flare reference (preserves LT_INPUTS_VERSION 8 layout) */
+#define LT_INPUT_SKY_LIGHT_SUN_FLARE (1u << 31)
 
 /* one of the sky's lights, as the tag has it, its direction worked out (the
 game's vector3d_from_euler_angles2d, HALO_LT_SUN_ANGLES applied) */

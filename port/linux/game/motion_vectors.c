@@ -38,11 +38,13 @@ feed's, or a multisampled view (the front end's).
 */
 
 #include "cseries.h"
+#include "game/players.h"
 #include "render/render.h"
 #include "render/render_cameras.h"
 
 #include "lt_lights.h"
 #include "motion_vectors.h"
+#include "photo_mode.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -115,6 +117,9 @@ static struct
 int motion_vectors_technique(void)
 {
 	unsigned long changes = halo_gpu_settings_taken();
+
+	if (photo_mode_pt_native())
+		return 0;
 
 	if (!motion_vectors.read || motion_vectors.read_at != changes)
 	{
@@ -339,9 +344,15 @@ boolean motion_vectors_window_begin(short local_player_index, boolean eligible, 
 
 void motion_vectors_opaque(rectangle2d const *viewport_bounds)
 {
-	if (motion_vectors.active && viewport_bounds)
-		halo_motion_opaque(viewport_bounds->x0, viewport_bounds->y0, viewport_bounds->x1, viewport_bounds->y1,
-			motion_vectors.slot);
+	if (!motion_vectors.active || !viewport_bounds)
+		return;
+	if (motion_vectors.slot == 0 && local_player_count() == 1 && halo_motion_post_opaque_upscale())
+	{
+		motion_vectors_window_end(viewport_bounds);
+		return;
+	}
+	halo_motion_opaque(viewport_bounds->x0, viewport_bounds->y0, viewport_bounds->x1, viewport_bounds->y1,
+		motion_vectors.slot);
 }
 
 /* (the registers as they are now, whichever projection they are: the

@@ -28,6 +28,7 @@ def test_loading_scheduler_keeps_deadlines_and_work_after_slow_callbacks(tmp_pat
 struct host_render_backend {
     void *context;
     uint64_t (*loading)(void *, const struct loading_presentation_frame *);
+    void (*loading_progress)(void *, float);
     void (*loading_caption)(void *, const unsigned char *, uint32_t, uint32_t);
     int (*preparation_progress)(void *, uint32_t *, uint32_t *);
 };
@@ -49,7 +50,7 @@ static uint64_t callback(void *context, const struct loading_presentation_frame 
 static int stream_waits;
 static int loading_stream_waits(void) { return stream_waits; }
 int main(void) {
-    struct host_render_backend backend = {0, callback, 0, 0};
+    struct host_render_backend backend = {0, callback, 0, 0, 0};
     uint64_t start;
     (void)preparation_caption_piece; /* (the shaders' caption: no backend's progress here) */
     duration = 2000000;
@@ -153,6 +154,9 @@ static void xgpu_backend_loading_glyph(unsigned piece, const unsigned char *cove
 static int flushes;
 static void xgpu_backend_flush(void) { flushes++; }
 static unsigned long long SDL_GetTicksNS(void) { return 0; }
+static int platform_event_thread;
+static int SDL_GetCurrentThreadID(void) { return 0; }
+static void SDL_PumpEvents(void) {}
 static unsigned char *text_hires_line(const char *tag, const char *text, float cap, int *width, int *height) {
     (void)tag; (void)cap; *width = (int)strlen(text) * 4; *height = 8; return calloc((size_t)*width * 8, 1);
 }
@@ -163,8 +167,8 @@ static void xgpu_backend_consume(void) {
 ''' + functions + r'''
 int main(void) {
     halo_loading_begin();
-    /* (a map load's sweep loops; the chant plays under it) */
-    assert(follows == 0 && chanting);
+    /* (a map load's sweep follows real progress (#1673); the chant plays under it) */
+    assert(follows == 1 && chanting);
     storage = borrowed = 1;
     halo_loading_begin();
     /* the menu's scene read once, before the presenter takes the screen */
@@ -178,7 +182,7 @@ int main(void) {
     assert(fades == 1 && !chanting);
     /* (the port's own waits are not shown over a map load's) */
     halo_loading_screen_begin(1);
-    assert(epochs == 1 && follows == 0);
+    assert(epochs == 1 && follows == 1);
     halo_loading_end();
     /* a wait of the port's own: the sweep following its progress, the
     chant, a caption set once for each change, and a map load's end does
@@ -433,13 +437,22 @@ def test_pipeline_worker_presents_during_compile_and_joins(tmp_path):
 #include <stdlib.h>
 #include <unistd.h>
 typedef uintptr_t VkPipeline;
+typedef uintptr_t VkPipelineCache;
+typedef uintptr_t VkDevice;
 typedef int VkResult;
+typedef struct { int sType; unsigned flags; } VkPipelineCacheCreateInfo;
 #define VK_NULL_HANDLE 0
+#define VK_SUCCESS 0
+#define VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO 1
+#define VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT 1
 #define PIPELINE_BUCKETS 8
 #define PIPELINES_RECENT 8
 struct xgpu_vulkan_pipeline_description { uintptr_t value; };
 ''' + entries + r'''
 static struct {
+    VkDevice device;
+    VkPipelineCache pipeline_cache;
+    int pipeline_cache_control, pipeline_cache_has_data;
     struct pipeline_entry *pipelines[PIPELINE_BUCKETS];
     struct pipeline_entry *pipelines_recent[PIPELINES_RECENT];
     uint32_t pipelines_recent_next;
@@ -447,6 +460,9 @@ static struct {
     uint64_t pipeline_count, pipelines_made;
     struct { unsigned pipelines_made; double pipeline_seconds; } statistics;
 } vk;
+static VkResult (*vkCreatePipelineCache)(VkDevice, const VkPipelineCacheCreateInfo *, const void *, VkPipelineCache *);
+static void (*vkDestroyPipelineCache)(VkDevice, VkPipelineCache, const void *);
+static VkResult (*vkMergePipelineCaches)(VkDevice, VkPipelineCache, uint32_t, const VkPipelineCache *);
 static pthread_t owner;
 static int serviced, calls, failures, published;
 static int synchronous;
@@ -501,6 +517,13 @@ static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *
     *elapsed = 0.002;
     __atomic_add_fetch(&calls, 1, __ATOMIC_RELEASE);
     return *result ? VK_NULL_HANDLE : value;
+}
+static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_description *description,
+    VkPipelineCache cache, int probe_shared, VkResult *result, double *elapsed, int *used_cache)
+{
+    (void)cache; (void)probe_shared;
+    if (used_cache) *used_cache = 0;
+    return pipeline_build(description, result, elapsed);
 }
 ''' + accessors + r'''
 int main(void)

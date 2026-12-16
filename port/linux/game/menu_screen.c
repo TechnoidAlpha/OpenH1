@@ -43,12 +43,13 @@ kept on the item of the same id.
 #include "galaxy_sky.h"
 #include "network_host_controls.h"
 #include "benchmark.h" /* port: port/linux/game/benchmark.c */
+#include "visual_setup.h" /* port: port/linux/game/visual_setup.c */
 #include "keyboard.h" /* port: port/linux/game/keyboard.c */
-#include "../src/dlss_addon.h" /* port: port/linux/src/dlss_addon.c */
 #include "../src/game_data_page.h" /* port: port/linux/src/game_data_page.c */
 #include "../src/licenses_page.h" /* port: port/linux/src/licenses_page.c */
 #include "custom_edition_maps.h"
 #include "mcc_maps.h"
+#include "photo_mode.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -190,12 +191,34 @@ words): ITEM_WIDTH wide, this high, this far down the item */
 filling their room) */
 #define CARD_HEIGHT 240
 #define CARD_MARGIN 10
-/* a card's title drawn larger than its font (large_ui's) */
+/* a card's title drawn larger than its font (large_ui's), and its optional
+badge slightly smaller than small_ui's */
 #define CARD_TITLE_SCALE 1.4f
+#define CARD_BADGE_SCALE 0.80f
+/* <cards size="large">: scaled up to showcase preview pictures, clamped to fit
+narrower viewports (4:3 to 16:9), with an optional centered footer hint below */
+#define CARD_LARGE_SCALE_MAX 1.32f
+#define CARD_LARGE_MARGIN_X 24
+#define CARD_LARGE_GAP_MIN 16
+#define CARD_LARGE_GAP_MAX 22
+#define CARD_LARGE_HINT_GAP 14
+#define CARD_LARGE_HINT_HEIGHT 16
+#define CARD_LARGE_HINT_WIDTH 620
+/* vertical slots inside a 158x240 card when its row uses badges (leaving rows
+without badges at blocks.xml's exact positions) */
+#define CARD_BADGE_TITLE_TOP 128
+#define CARD_BADGE_TITLE_BOTTOM 156
+#define CARD_BADGE_TOP 156
+#define CARD_BADGE_BOTTOM 172
+#define CARD_BADGE_SUBTITLE_TOP 175
+#define CARD_BADGE_SUBTITLE_BOTTOM 234
 /* an inner screen's header's room (its picture where the campaign menu's is),
-or the tall layout's band's (port_settings.py's TALL_BAND) */
+or the tall layout's band's (port_settings.py's TALL_BAND), and its detail's
+place at the band's right */
 #define HEADER_ROOM 80
 #define HEADER_ROOM_TALL 40
+#define HEADER_DETAIL_X 300
+#define HEADER_DETAIL_Y 11
 /* the header's words drawn larger than their font (the heading's), as the
 tall layout's titles (TALL_TITLE_SCALE) */
 #define HEADER_TITLE_SCALE 1.4f
@@ -351,6 +374,8 @@ static boolean screen_call_lobby(struct widget_instance *widget, struct event_re
 	boolean *deleted);
 static boolean screen_call_close(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
+static boolean screen_call_photo_mode(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
 static boolean screen_call_edit(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 static boolean screen_call_coop(struct widget_instance *widget, struct event_record *event, char const *name,
@@ -359,7 +384,7 @@ static boolean screen_call_add_player(struct widget_instance *widget, struct eve
 	boolean *deleted);
 static boolean screen_call_layout(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
-static boolean screen_call_dlss(struct widget_instance *widget, struct event_record *event, char const *name,
+static boolean screen_call_visual_setup(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 static boolean screen_call_game_data(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
@@ -368,6 +393,14 @@ static boolean screen_call_goat(struct widget_instance *widget, struct event_rec
 static boolean screen_call_checkpoints(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 static boolean screen_call_licenses(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
+static boolean screen_call_host_map(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
+static boolean screen_call_host_gt(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
+static boolean screen_call_host_setup(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted);
+static boolean screen_call_host_ctrl(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted);
 /* the row of the table an action is run for (0 up, on the table), NONE for
 none (a key's, a button's) */
@@ -538,6 +571,7 @@ static struct screen_action const screen_actions[] =
 	RESTART LEVEL, each its question first, and SAVE AND QUIT) */
 	{ "close", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_close },
 	{ "close all", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_close },
+	{ "pause photo mode", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_photo_mode },
 	{ "pause leave", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_close },
 	{ "open host controls", NULL, NULL, "port host open", NULL, "main_menu/host_controls/host_controls_screen", NULL },
 	{ "pause end game", NULL, NULL, "port pause end game", NULL, NULL, NULL },
@@ -602,14 +636,13 @@ static struct screen_action const screen_actions[] =
 	/* (a choice's values' pop-up, screens/goat_choices.xml: the value
 	chosen kept) */
 	{ "goat choose", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_goat },
-	/* (the NVIDIA DLSS add-on's, screens/dlss_addon.xml (port/linux/src/
-	dlss_addon.c): NVIDIA's license accepted and the add-on downloaded, the
-	add-on removed, the game restarted for it, the license's lines paged) */
-	{ "dlss accept", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
-	{ "dlss remove", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
-	{ "dlss restart", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
-	{ "dlss page up", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
-	{ "dlss page down", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_dlss },
+	/* (the first-run graphics preset picker, screens/visual_setup.xml:
+	port/linux/game/visual_setup.c) */
+	{ "visual_setup select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
+	{ "visual_setup select_pt", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
+	{ "visual_setup select_enhanced", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
+	{ "visual_setup select_classic", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
+	{ "visual_setup skip", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	/* (Settings' GAME DATA, screens/game_data.xml (port/linux/src/
 	game_data_page.c): the row's source added, copied again or looked for
 	again; its folder shown on the desktop) */
@@ -626,6 +659,53 @@ static struct screen_action const screen_actions[] =
 	{ "licenses open", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
 	{ "licenses page up", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
 	{ "licenses page down", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_licenses },
+	/* (Host map select's, screens/host_map_select.xml (menu_functions.c's
+	host_map_select_menu.inc): a category tab, selecting a map/folder/difficulty,
+	going back) */
+	{ "host_map select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map back", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab multiplayer", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab custom_mp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab mcc_mp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab campaign", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab custom_sp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	{ "host_map tab mcc_sp", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_map },
+	/* (Host gametype select's, screens/host_gametype_select.xml) */
+	{ "host_gt select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	{ "host_gt back", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	{ "host_gt tab standard", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	{ "host_gt tab goath1", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	{ "host_gt tab custom", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_gt },
+	/* (Host server setup's, screens/host_server_setup.xml) */
+	{ "host_setup tab server", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab voice", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab map_share", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab coop", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab rules", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab player", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab items", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab vehicles", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup tab team", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup row", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup start", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	{ "host_setup back", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_setup },
+	/* (Host controls', screens/host_controls.xml) */
+	{ "host_ctrl tab players", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab game", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab maps", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab playlist", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab bans", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl tab bots", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl row", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl left", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl right", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl act 0", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl act 1", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl act 2", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl act 3", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
+	{ "host_ctrl back", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_host_ctrl },
 };
 
 static char const *const screen_action_names[] =
@@ -645,11 +725,10 @@ static char const *const screen_action_names[] =
 	"lobby chat", "lobby card", "lobby card friend", "lobby card mute", "lobby card kick", "lobby friends",
 	"lobby friend left", "lobby friend right", "lobby friend invite", "lobby close",
 	"add player done", "add player back",
-	"close", "close all", "pause leave", "open host controls", "pause end game", "pause chapters",
+	"close", "close all", "pause photo mode", "pause leave", "open host controls", "pause end game", "pause chapters",
 	"pause friendly fire", "pause revert", "pause restart", "pause quit",
 	"layout name", "layout legend", "layout clear", "layout shape left", "layout shape right", "layout color left",
-	"layout color right", "layout bindings use", "dlss accept", "dlss remove", "dlss restart", "dlss page up",
-	"dlss page down", "data add", "data open folder",
+	"layout color right", "layout bindings use", "data add", "data open folder",
 	"goat tab display", "goat tab graphics", "goat tab audio", "goat tab controls", "goat tab gameplay",
 	"goat tab access", "goat tab system", "goat tab vr", "goat tab help", "goat row", "goat left", "goat right", "goat apply",
 	"goat cancel", "goat keep", "goat keep revert", "checkpoints play", "checkpoints pin",
@@ -659,6 +738,18 @@ static char const *const screen_action_names[] =
 	"goat changes", "goat changes row", "goat changes revert", "goat changes save", "goat changes revert ok",
 	"goat changes save ok", "goat choose",
 	"goat tab pinned", "goat pin", "goat restart",
+	"host_map select", "host_map back", "host_map tab multiplayer", "host_map tab custom_mp", "host_map tab mcc_mp",
+	"host_map tab campaign", "host_map tab custom_sp", "host_map tab mcc_sp",
+	"host_gt select", "host_gt back", "host_gt tab standard", "host_gt tab goath1", "host_gt tab custom",
+	"host_setup tab server", "host_setup tab voice", "host_setup tab map_share", "host_setup tab coop",
+	"host_setup tab rules", "host_setup tab player", "host_setup tab items", "host_setup tab vehicles",
+	"host_setup tab team", "host_setup row", "host_setup left", "host_setup right", "host_setup start",
+	"host_setup back",
+	"host_ctrl tab players", "host_ctrl tab game", "host_ctrl tab maps", "host_ctrl tab playlist",
+	"host_ctrl tab bans", "host_ctrl tab bots", "host_ctrl row", "host_ctrl left", "host_ctrl right",
+	"host_ctrl act 0", "host_ctrl act 1", "host_ctrl act 2", "host_ctrl act 3", "host_ctrl back",
+	"visual_setup select", "visual_setup select_pt", "visual_setup select_enhanced",
+	"visual_setup select_classic", "visual_setup skip",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -702,8 +793,6 @@ static char const *const screen_binding_names[] =
 	"benchmark.goat", "benchmark.stock",
 	"layout.controller", "layout.title", "layout.state", "layout.shape", "layout.color", "layout.about",
 	"layout.set", "layout.unset", "layout.bindings",
-	"dlss.detail", "dlss.heading", "dlss.status", "dlss.credit", "dlss.license.empty", "dlss.can_accept",
-	"dlss.can_remove", "dlss.can_restart", "dlss.panel",
 	"data.detail", "data.heading", "data.status", "data.from", "data.folder", "data.opened", "data.add",
 	"goat.tab", "goat.title", "goat.help", "goat.default", "goat.changed", "goat.pending", "goat.empty", "goat.can_restart", "goat.can_pin",
 	"goat.keep_text", "goat.keep_revert", "goat.keep_left",
@@ -714,6 +803,25 @@ static char const *const screen_binding_names[] =
 	"licenses.detail", "licenses.heading", "licenses.kind", "licenses.about", "licenses.title", "licenses.empty",
 	"goat.edited", "goat.tab_edited",
 	"goat.pins", "goat.vr", "goat.menu.wheel", "goat.search", "goat.pin_note",
+	"host_map.title", "host_map.count", "host_map.search", "host_map.searched", "host_map.searchable",
+	"host_map.tabs", "host_map.tab", "host_map.hosting", "host_map.has_custom_mp", "host_map.has_mcc_mp",
+	"host_map.has_custom_sp", "host_map.has_mcc_sp", "host_map.empty", "host_map.picture.map",
+	"host_map.picture.mission", "host_map.panel.name", "host_map.panel.meta", "host_map.panel.description",
+	"host_map.accept", "host_map.can_select",
+	"host_gt.count", "host_gt.search", "host_gt.searched", "host_gt.tab", "host_gt.has_custom", "host_gt.empty",
+	"host_gt.can_select", "host_gt.picture", "host_gt.panel.name", "host_gt.panel.meta", "host_gt.panel.rules",
+	"host_setup.detail", "host_setup.tab", "host_setup.network", "host_setup.coop", "host_setup.mp",
+	"host_setup.empty", "host_setup.panel.title", "host_setup.panel.meta", "host_setup.panel.help",
+	"host_ctrl.title", "host_ctrl.detail", "host_ctrl.tab", "host_ctrl.has_bots", "host_ctrl.empty",
+	"host_ctrl.panel.title", "host_ctrl.panel.where", "host_ctrl.panel.status",
+	"host_ctrl.act0", "host_ctrl.act0.label", "host_ctrl.act1", "host_ctrl.act1.label",
+	"host_ctrl.act2", "host_ctrl.act2.label", "host_ctrl.act3", "host_ctrl.act3.label",
+	"photo.available",
+	"visual_setup.gpu", "visual_setup.focus",
+	"visual_setup.pt.badge", "visual_setup.pt.subtitle", "visual_setup.pt.disabled",
+	"visual_setup.enhanced.badge", "visual_setup.enhanced.subtitle",
+	"visual_setup.classic.badge", "visual_setup.classic.subtitle",
+	"visual_setup.footer_note",
 };
 
 /* the row sources a table may name (menu_table.h), and their names */
@@ -726,7 +834,6 @@ static struct menu_table_source const *const screen_sources[] =
 	&pc_menu_add_player_source,
 	&benchmark_results_source,
 	&pc_menu_layout_source,
-	&dlss_addon_license_source,
 	&game_data_page_source,
 	&pc_menu_goat_source,
 	&pc_menu_checkpoint_source,
@@ -734,6 +841,10 @@ static struct menu_table_source const *const screen_sources[] =
 	&licenses_text_source,
 	&pc_menu_goat_changes_source,
 	&pc_menu_goat_choices_source,
+	&pc_menu_host_map_source,
+	&pc_menu_host_gt_source,
+	&pc_menu_host_setup_source,
+	&pc_menu_host_ctrl_source,
 };
 
 static char const *const screen_source_names[] =
@@ -745,7 +856,6 @@ static char const *const screen_source_names[] =
 	"add.players",
 	"benchmark.results",
 	"layout.controls",
-	"dlss.license",
 	"data.sources",
 	"goat.rows",
 	"checkpoints",
@@ -753,6 +863,10 @@ static char const *const screen_source_names[] =
 	"licenses.text",
 	"goat.changes",
 	"goat.choices",
+	"host_map.rows",
+	"host_gt.rows",
+	"host_setup.rows",
+	"host_ctrl.rows",
 };
 
 /* the chats a <chat> may name (menu_table.h), and their names */
@@ -800,15 +914,27 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (Controller Layout's: controller_layout_menu.inc) */
 	if (!strncmp(name, "layout.", 7))
 		return pc_menu_layout_value(name, value, size);
-	/* (the NVIDIA DLSS add-on's: port/linux/src/dlss_addon.c) */
-	if (!strncmp(name, "dlss.", 5))
-		return dlss_addon_value(name, value, size);
+	/* (the first-run graphics preset picker's: port/linux/game/visual_setup.c) */
+	if (!strncmp(name, "visual_setup.", 13))
+		return visual_setup_value(name, value, size);
 	/* (Settings' GAME DATA's: port/linux/src/game_data_page.c) */
 	if (!strncmp(name, "data.", 5))
 		return game_data_page_value(name, value, size);
 	/* (GOAT Settings': goat_settings.inc) */
 	if (!strncmp(name, "goat.", 5))
 		return pc_menu_goat_value(name, value, size);
+	/* (Host map select's: host_map_select_menu.inc) */
+	if (!strncmp(name, "host_map.", 9))
+		return pc_menu_host_map_value(name, value, size);
+	/* (Host gametype select's: host_gametype_select_menu.inc) */
+	if (!strncmp(name, "host_gt.", 8))
+		return pc_menu_host_gt_value(name, value, size);
+	/* (Host server setup's: host_server_setup_menu.inc) */
+	if (!strncmp(name, "host_setup.", 11))
+		return pc_menu_host_setup_value(name, value, size);
+	/* (Host controls': host_controls_tall.inc) */
+	if (!strncmp(name, "host_ctrl.", 10))
+		return pc_menu_host_ctrl_value(name, value, size);
 	/* (CONTINUE FROM...'s: checkpoint_menu.inc) */
 	if (!strncmp(name, "checkpoints.", 12))
 		return pc_menu_checkpoint_value(name, value, size);
@@ -818,6 +944,14 @@ static int screen_value(void *context, char const *name, char *value, unsigned l
 	/* (Stick Test's: the sticks' readings and drift, stick_test_menu.inc) */
 	if (!strncmp(name, "stick.", 6))
 		return pc_menu_stick_value(name, value, size);
+	/* (Path Tracing Photo Mode availability in pause menus) */
+	if (!strcmp(name, "photo.available"))
+	{
+		if (!photo_mode_available())
+			return 0;
+		snprintf(value, size, "yes");
+		return 1;
+	}
 	/* (the pause menu's: the rows this machine's has for the screen's local
 	player, as menu_tags.c adds them to the map's, the host's for its first
 	local player alone; FRIENDLY FIRE's words, this machine's choice) */
@@ -856,6 +990,12 @@ static void screen_value_set(char const *name, char const *text)
 	/* (GOAT Settings' search: goat_settings.inc's) */
 	else if (name && !strcmp(name, "goat.search"))
 		pc_menu_goat_search_set(text);
+	/* (Host map select's search: host_map_select_menu.inc's) */
+	else if (name && !strcmp(name, "host_map.search"))
+		pc_menu_host_map_search_set(text);
+	/* (Host gametype select's search: host_gametype_select_menu.inc's) */
+	else if (name && !strcmp(name, "host_gt.search"))
+		pc_menu_host_gt_search_set(text);
 }
 
 static struct menu_screen_names const screen_names =
@@ -962,9 +1102,9 @@ static struct screen_place const screen_places[] =
 	/* (the question of a controller layout's bindings, a pop-up: ITS
 	BINDINGS opens it, #1144) */
 	{ "layout_bindings", "screens\\layout_bindings", NULL, NULL },
-	/* (the NVIDIA DLSS add-on, as Frame Rate & Sync's NVIDIA DLSS rows open
-	it: NVIDIA's license, the download, the removal: dlss_addon.c) */
-	{ "dlss_addon", "screens\\dlss_addon", NULL, NULL },
+	/* (the first-run graphics preset picker, over the main menu on a fresh
+	install: visual_setup.c) */
+	{ "visual_setup", "screens\\visual_setup", NULL, NULL },
 	/* (Settings' GAME DATA, as Mods' GAME DATA › opens it: the sources of
 	the maps, their copies: game_data_page.c; the maps the lists have, told
 	each frame) */
@@ -998,6 +1138,15 @@ static struct screen_place const screen_places[] =
 	/* (the on-screen keyboard, a pop-up: keyboard.c opens it, reads its
 	input each frame it is drawn and takes every event of its own) */
 	{ "keyboard", "screens\\keyboard", keyboard_frame, NULL, NULL, keyboard_event, keyboard_screen_closed },
+	/* (Host map select, in place of connected_map_select_wrapper in the new
+	menu engine: host_map_select_menu.inc) */
+	{ "host_map_select", "main_menu\\multiplayer_type_select\\connected\\connected_map_select_wrapper", NULL, NULL },
+	/* (Host gametype select, in place of gametype_select_screen_wrapper) */
+	{ "host_gametype_select", "main_menu\\multiplayer_type_select\\connected\\gametype_select_screen_wrapper", NULL, NULL },
+	/* (Host server setup, in place of server_settings_screen) */
+	{ "host_server_setup", "main_menu\\multiplayer_type_select\\server_settings\\server_settings_screen", NULL, NULL },
+	/* (Host controls, in place of host_controls_screen) */
+	{ "host_controls", "main_menu\\host_controls\\host_controls_screen", NULL, NULL },
 };
 
 /* ---------- the screens open */
@@ -1046,9 +1195,10 @@ struct screen_open
 	long item_count;
 	char back[SCREEN_ACTION_LENGTH];
 	char start[SCREEN_ACTION_LENGTH];
-	/* (its header, and the picture its file names for it, NONE for the
-	block's own) */
+	/* (its header, its band's right-aligned detail, and the picture its file
+	names for it, NONE for the block's own) */
 	struct widget_instance *header;
+	struct widget_instance *header_detail;
 	long header_picture;
 	/* (its <colors>: its items the colors, in order; its <spartan>, and the
 	original picture drawn where no Spartan is) */
@@ -1060,6 +1210,11 @@ struct screen_open
 	card at it, every title of the row the same: 0 for CARD_TITLE_SCALE) */
 	real card_scale;
 	real card_title_scale;
+	boolean card_large;
+	boolean card_has_badges;
+	boolean card_disabled[SCREEN_MAXIMUM_ITEMS];
+	short card_wide_extra;
+	struct widget_instance *cards_hint;
 	/* (its button bar's prompts, each its key, and its place in the 640
 	and its side, which past 16:9 moves it to the screen's edge each frame) */
 	struct widget_instance *prompts[SCREEN_MAXIMUM_BUTTONS];
@@ -1119,7 +1274,7 @@ static struct
 	/* the blocks' tags, as the menus' tags were last built */
 	long prompts_tag;
 	long color_tag, spartan_tag;
-	long title_art_tag, list_tag, item_tag, hint_tag, prompt_left_tag, button_tag, cards_tag, card_tag, card_title_tag, card_art_tag, card_subtitle_tag, header_tag, prompt_tag, header_text_tag;
+	long title_art_tag, list_tag, item_tag, hint_tag, prompt_left_tag, button_tag, cards_tag, card_tag, card_title_tag, card_art_tag, card_subtitle_tag, card_badge_tag, header_tag, prompt_tag, header_text_tag, header_detail_tag;
 	/* (a <box>'s, its <legend>'s and its <objectives>') */
 	long box_left_tag, box_center_tag, box_right_tag, box_list_tag, box_item_tag, legend_tag;
 	long objectives_left_tag, objectives_center_tag, objectives_right_tag, objectives_title_tag, objectives_text_tag;
@@ -1195,9 +1350,11 @@ static boolean screen_blocks_found(void)
 	screens.card_art_tag = screen_block_tag("pc\\screens\\card_art");
 	screens.header_tag = screen_block_tag("pc\\screens\\header");
 	screens.card_subtitle_tag = screen_block_tag("pc\\screens\\card_subtitle");
+	screens.card_badge_tag = screen_block_tag("pc\\screens\\card_badge");
 	screens.prompt_tag = screen_block_tag("pc\\screens\\prompt");
 	screens.prompts_tag = screen_block_tag("pc\\screens\\prompts");
 	screens.header_text_tag = screen_block_tag("pc\\screens\\header_text");
+	screens.header_detail_tag = screen_block_tag("pc\\screens\\header_detail");
 	screens.box_left_tag = screen_block_tag("pc\\screens\\box_left");
 	screens.box_center_tag = screen_block_tag("pc\\screens\\box_center");
 	screens.box_right_tag = screen_block_tag("pc\\screens\\box_right");
@@ -1228,8 +1385,10 @@ static boolean screen_blocks_found(void)
 		screens.hint_tag == NONE || screens.prompt_left_tag == NONE || screens.button_tag == NONE ||
 		screens.cards_tag == NONE || screens.card_tag == NONE || screens.card_title_tag == NONE ||
 		screens.card_art_tag == NONE || screens.header_tag == NONE ||
-		screens.card_subtitle_tag == NONE || screens.prompt_tag == NONE || screens.prompts_tag == NONE ||
-		screens.header_text_tag == NONE || screens.color_tag == NONE || screens.spartan_tag == NONE ||
+		screens.card_subtitle_tag == NONE || screens.card_badge_tag == NONE ||
+		screens.prompt_tag == NONE || screens.prompts_tag == NONE ||
+		screens.header_text_tag == NONE || screens.header_detail_tag == NONE ||
+		screens.color_tag == NONE || screens.spartan_tag == NONE ||
 		screens.box_left_tag == NONE || screens.box_center_tag == NONE || screens.box_right_tag == NONE ||
 		screens.box_list_tag == NONE || screens.box_item_tag == NONE || screens.legend_tag == NONE ||
 		screens.objectives_left_tag == NONE || screens.objectives_center_tag == NONE ||
@@ -1512,12 +1671,76 @@ static void screen_card_title_fit(struct screen_open *open, struct widget_instan
 		open->card_title_scale = scale;
 }
 
+/* large-card row geometry from card count and widescreen width: targets
+CARD_LARGE_SCALE_MAX on 16:9 and clamps cleanly on narrower viewports */
+static void screen_cards_metrics(long count, short wide_extra, boolean large, real *out_scale, short *out_width,
+	short *out_height, short *out_gap)
+{
+	short clamped_extra, avail_w, gap;
+	real max_w_scale, scale;
+
+	if (!large)
+	{
+		*out_scale = 0.0f;
+		*out_width = CARD_WIDTH;
+		*out_height = CARD_HEIGHT;
+		*out_gap = CARD_GAP;
+		return;
+	}
+	clamped_extra = (short)PIN(wide_extra, 0, WIDE_LAYOUT_EXTRA);
+	avail_w = (short)(SCREEN_WIDTH + clamped_extra - 2 * CARD_LARGE_MARGIN_X);
+	gap = (short)(CARD_LARGE_GAP_MIN +
+		(long)(CARD_LARGE_GAP_MAX - CARD_LARGE_GAP_MIN) * clamped_extra / WIDE_LAYOUT_EXTRA);
+	max_w_scale = count > 0 ? (real)(avail_w - (count - 1) * gap) / (real)(count * CARD_WIDTH) : 1.0f;
+	scale = MIN(CARD_LARGE_SCALE_MAX, max_w_scale);
+	if (scale < 1.0f)
+		scale = 1.0f;
+	*out_scale = scale;
+	*out_width = (short)(CARD_WIDTH * scale + 0.5f);
+	*out_height = (short)(CARD_HEIGHT * scale + 0.5f);
+	*out_gap = gap;
+}
+
+/* positions a large <cards> row and its optional footer hint symmetrically
+within the current viewport width and the room between header and footer */
+static void screen_cards_place(struct screen_open *open)
+{
+	real scale;
+	short card_width, card_height, card_gap, x, y, block_height, room_top, room_height;
+	long index;
+
+	if (!open->list || !open->card_large || open->item_count <= 0)
+		return;
+	open->card_wide_extra = ui_widget_port_wide_extra();
+	screen_cards_metrics(open->item_count, open->card_wide_extra, TRUE, &scale, &card_width, &card_height, &card_gap);
+	open->card_scale = scale;
+	room_top = open->header ? (open->header_picture != NONE ? HEADER_ROOM : HEADER_ROOM_TALL) : 0;
+	room_height = (short)(SCREEN_HEIGHT - room_top - (open->prompt_count ? BUTTONS_ROOM : 0));
+	block_height = (short)(card_height + (open->cards_hint ? CARD_LARGE_HINT_GAP + CARD_LARGE_HINT_HEIGHT : 0));
+	y = (short)(room_top + (room_height - block_height) / 2);
+	x = (short)((SCREEN_WIDTH - open->item_count * card_width - (open->item_count - 1) * card_gap) / 2);
+	for (index = 0; index < open->item_count; index++)
+	{
+		open->items[index]->horizontal_offset = (short)(open->list->horizontal_offset + x);
+		open->items[index]->vertical_offset = (short)(open->list->vertical_offset + y);
+		x = (short)(x + card_width + card_gap);
+	}
+	if (open->cards_hint)
+	{
+		open->cards_hint->horizontal_offset = (short)(open->widget->horizontal_offset +
+			(SCREEN_WIDTH - CARD_LARGE_HINT_WIDTH) / 2);
+		open->cards_hint->vertical_offset = (short)(open->widget->vertical_offset + y + card_height +
+			CARD_LARGE_HINT_GAP);
+	}
+}
+
 static boolean screen_build(struct screen_open *open, struct menu_screen const *screen)
 {
 	struct widget_instance *widget = open->widget;
 	struct screen_values values;
 	char label[MENU_SCREEN_MAXIMUM_TEXT];
 	char text[MENU_SCREEN_MAXIMUM_TEXT];
+	char focus_text[SCREEN_ID_LENGTH];
 	boolean shown[MENU_SCREEN_MAXIMUM_BLOCKS];
 	short heights[MENU_SCREEN_MAXIMUM_BLOCKS];
 	char const *focus_id;
@@ -1560,8 +1783,31 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 			heights[index] = TITLE_ART_ROOM;
 			break;
 		case MENU_SCREEN_CARDS:
-			heights[index] = CARDS_ROOM;
+		{
+			if (block->cards_size == MENU_SCREEN_CARDS_LARGE)
+			{
+				long card_index, count = 0;
+				real scale;
+				short card_w, card_h, card_g;
+
+				for (card_index = 0; card_index < screen->block_count; card_index++)
+				{
+					if (screen->blocks[card_index].kind == MENU_SCREEN_CARD &&
+						screen->blocks[card_index].parent == index &&
+						screen_item_shown(&screen->blocks[card_index], &values, label, sizeof(label)))
+					{
+						count++;
+					}
+				}
+				screen_cards_metrics(count > 0 ? count : 1, ui_widget_port_wide_extra(), TRUE, &scale, &card_w,
+					&card_h, &card_g);
+				heights[index] = (short)(card_h + 2 * CARD_MARGIN +
+					(block->hint_count ? CARD_LARGE_HINT_GAP + CARD_LARGE_HINT_HEIGHT : 0));
+			}
+			else
+				heights[index] = CARDS_ROOM;
 			break;
+		}
 		case MENU_SCREEN_HEADER:
 			heights[index] = block->picture ? HEADER_ROOM : HEADER_ROOM_TALL;
 			break;
@@ -1607,6 +1853,15 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 	open->spartan_count = 0;
 	open->stick_count = 0;
 	open->keyboard_area = NULL;
+	open->header = NULL;
+	open->header_detail = NULL;
+	open->header_picture = NONE;
+	open->card_scale = 0.0f;
+	open->card_title_scale = 0.0f;
+	open->card_large = FALSE;
+	open->card_has_badges = FALSE;
+	open->cards_hint = NULL;
+	open->prompt_count = 0;
 	focus_id = screens.focused[place_index][0] ? screens.focused[place_index] : NULL;
 	screen_art_add(open, widget, screen, NONE);
 	top = 0;
@@ -1645,26 +1900,60 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 				menu_screen_text(block->label, screen_value, &values, label, sizeof(label));
 				screen_text_set(header, label);
 			}
+			if (!block->picture && block->empty && screens.header_detail_tag != NONE)
+			{
+				text[0] = 0;
+				menu_screen_text(block->empty, screen_value, &values, text, sizeof(text));
+				if (text[0])
+				{
+					open->header_detail = screen_widget_add(widget, screens.header_detail_tag,
+						(short)(HEADER_DETAIL_X + ui_widget_port_wide_scale(106, ui_widget_port_wide_extra())),
+						(short)(top + HEADER_DETAIL_Y));
+					if (open->header_detail)
+						screen_text_set(open->header_detail, text);
+				}
+			}
 			break;
 		}
 		case MENU_SCREEN_CARDS:
 		{
 			long card_index, count = 0;
-			short x, card_width, card_gap;
+			short x, card_width, card_height, card_gap;
+			real scale;
 
 			for (card_index = 0; card_index < screen->block_count; card_index++)
-				count += screen->blocks[card_index].kind == MENU_SCREEN_CARD &&
-					screen->blocks[card_index].parent == index && shown[card_index];
+			{
+				if (screen->blocks[card_index].kind == MENU_SCREEN_CARD &&
+					screen->blocks[card_index].parent == index && shown[card_index])
+				{
+					count++;
+					if (screen->blocks[card_index].detail)
+						open->card_has_badges = TRUE;
+				}
+			}
 			open->list = screen_widget_add(widget, screens.cards_tag, 0, 0);
 			if (!open->list)
 				break;
-			if (!focus_id)
-				focus_id = block->focus;
-			/* (at their own size: a scale, 0 for none, would draw them larger) */
-			open->card_scale = 0.0f;
+			if (!focus_id && block->focus)
+			{
+				if (strchr(block->focus, '{'))
+				{
+					focus_text[0] = 0;
+					if (menu_screen_text(block->focus, screen_value, &values, focus_text, sizeof(focus_text)) &&
+						focus_text[0])
+					{
+						focus_id = focus_text;
+					}
+				}
+				else
+					focus_id = block->focus;
+			}
+			open->card_large = block->cards_size == MENU_SCREEN_CARDS_LARGE;
+			open->card_wide_extra = ui_widget_port_wide_extra();
 			open->card_title_scale = 0.0f;
-			card_width = CARD_WIDTH;
-			card_gap = CARD_GAP;
+			screen_cards_metrics(count > 0 ? count : 1, open->card_wide_extra, open->card_large, &scale, &card_width,
+				&card_height, &card_gap);
+			open->card_scale = scale;
 			x = (short)((SCREEN_WIDTH - count * card_width - (count - 1) * card_gap) / 2);
 			for (card_index = 0; card_index < screen->block_count; card_index++)
 			{
@@ -1680,10 +1969,12 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 				if (!made)
 					break;
 				open->card_pictures[open->item_count] = NONE;
+				open->card_disabled[open->item_count] = card->dim &&
+					screen_value(&values, card->dim, text, sizeof(text)) ? TRUE : FALSE;
 				/* (its place: its parts' are in it) */
 				made->horizontal_offset = (short)(open->list->horizontal_offset + x);
 				made->vertical_offset = (short)(open->list->vertical_offset + top - shrink + CARD_MARGIN);
-				/* (its parts: the picture, the title, the subtitle) */
+				/* (its parts: the picture, the title, the subtitle, the optional badge) */
 				part = made->child;
 				if (part)
 				{
@@ -1707,6 +1998,15 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 					if (card->hint_count)
 						menu_screen_text(card->hints[0], screen_value, &values, text, sizeof(text));
 					screen_text_set(part, text);
+					part = part->next;
+				}
+				if (part)
+				{
+					text[0] = 0;
+					if (card->detail)
+						menu_screen_text(card->detail, screen_value, &values, text, sizeof(text));
+					screen_text_set(part, text);
+					part->visible = text[0] != 0;
 				}
 				open->items[open->item_count] = made;
 				open->hints[open->item_count] = NULL;
@@ -1721,6 +2021,19 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 				}
 				open->item_count++;
 				x = (short)(x + card_width + card_gap);
+			}
+			if (block->hint_count)
+			{
+				text[0] = 0;
+				menu_screen_text(block->hints[0], screen_value, &values, text, sizeof(text));
+				if (text[0])
+				{
+					open->cards_hint = screen_widget_add(widget, screens.hint_tag,
+						(short)((SCREEN_WIDTH - CARD_LARGE_HINT_WIDTH) / 2),
+						(short)(top - shrink + CARD_MARGIN + card_height + CARD_LARGE_HINT_GAP));
+					if (open->cards_hint)
+						screen_text_set(open->cards_hint, text);
+				}
 			}
 			break;
 		}
@@ -1915,6 +2228,9 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 		}
 		top = (short)(top + height);
 	}
+	/* (a large <cards> row placed once header and buttons are known) */
+	if (open->card_large)
+		screen_cards_place(open);
 	/* (the focus: the item focused last, else the list's focus, else its
 	first) */
 	if (open->list && focus)
@@ -2456,6 +2772,21 @@ static boolean screen_call_close(struct widget_instance *widget, struct event_re
 	return TRUE;
 }
 
+static boolean screen_call_photo_mode(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	(void)widget;
+	(void)event;
+	(void)name;
+	*deleted = FALSE;
+	if (!photo_mode_available())
+		return FALSE;
+	ui_widgets_close_all();
+	photo_mode_enter();
+	*deleted = TRUE;
+	return TRUE;
+}
+
 /* the screen the pause menu opens as, for the game's (name: the map's
 pause screen): under the menu engine, the hand-written one in its place, a
 campaign's or a multiplayer game's, pausing the game as the map's does or
@@ -2511,6 +2842,8 @@ boolean menu_screen_opened(struct widget_instance *widget)
 		pc_menu_coop_opened();
 	if (!strcmp(place->screen, "coop_who"))
 		snprintf(screens.focused[place - screen_places], SCREEN_ID_LENGTH, "%s", pc_menu_coop_who_word());
+	if (!strcmp(place->screen, "visual_setup"))
+		screens.focused[place - screen_places][0] = 0;
 	for (index = 0; index < SCREEN_MAXIMUM_OPEN; index++)
 	{
 		struct screen_open *open = &screens.open[index];
@@ -2540,6 +2873,8 @@ void menu_screen_closed(struct widget_instance *widget)
 
 	if (!open)
 		return;
+	if (!strcmp(open->place->screen, "visual_setup"))
+		visual_setup_video_close();
 	if (tall_of(open))
 	{
 		struct screen_tall *tall = tall_of(open);
@@ -3033,6 +3368,8 @@ void menu_screen_frame(struct widget_instance *widget)
 
 	if (!open)
 		return;
+	if (!strcmp(open->place->screen, "visual_setup"))
+		visual_setup_video_frame();
 	screen_game_data_poll();
 	/* (its file read again: made again, the focus on the same item) */
 	menu_screens_poll(ui_widget_port_milliseconds());
@@ -3070,6 +3407,13 @@ void menu_screen_frame(struct widget_instance *widget)
 	edges, as the tall layout's titles and footer's prompts) */
 	if (open->header && open->header_picture == NONE)
 		open->header->horizontal_offset = (short)(widget->horizontal_offset - ui_widget_port_past_move() / 2);
+	if (open->header_detail)
+	{
+		open->header_detail->horizontal_offset = (short)(widget->horizontal_offset + HEADER_DETAIL_X +
+			ui_widget_port_wide_scale(106, ui_widget_port_wide_extra()) + ui_widget_port_past_move() / 2);
+	}
+	if (open->card_large && open->card_wide_extra != ui_widget_port_wide_extra())
+		screen_cards_place(open);
 	for (index = 0; index < open->prompt_count; index++)
 	{
 		open->prompts[index]->horizontal_offset = (short)(open->prompt_x[index] +
@@ -3247,6 +3591,48 @@ static boolean screen_call_checkpoints(struct widget_instance *widget, struct ev
 	return result;
 }
 
+/* Host map select's actions (menu_functions.c's host_map_select_menu.inc),
+the row given */
+static boolean screen_call_host_map(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int host_map_deleted = FALSE;
+	boolean result = pc_menu_host_map_action(widget, event, name, screen_action_row, &host_map_deleted) != 0;
+
+	*deleted = host_map_deleted != 0;
+	return result;
+}
+
+static boolean screen_call_host_gt(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int host_gt_deleted = FALSE;
+	boolean result = pc_menu_host_gt_action(widget, event, name, screen_action_row, &host_gt_deleted) != 0;
+
+	*deleted = host_gt_deleted != 0;
+	return result;
+}
+
+static boolean screen_call_host_setup(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int host_setup_deleted = FALSE;
+	boolean result = pc_menu_host_setup_action(widget, event, name, screen_action_row, &host_setup_deleted) != 0;
+
+	*deleted = host_setup_deleted != 0;
+	return result;
+}
+
+static boolean screen_call_host_ctrl(struct widget_instance *widget, struct event_record *event, char const *name,
+	boolean *deleted)
+{
+	int host_ctrl_deleted = FALSE;
+	boolean result = pc_menu_host_ctrl_action(widget, event, name, screen_action_row, &host_ctrl_deleted) != 0;
+
+	*deleted = host_ctrl_deleted != 0;
+	return result;
+}
+
 /* Controller Layout's actions (menu_functions.c's controller_layout_menu.inc),
 the row given */
 static boolean screen_call_layout(struct widget_instance *widget, struct event_record *event, char const *name,
@@ -3261,14 +3647,15 @@ static boolean screen_call_layout(struct widget_instance *widget, struct event_r
 	return TRUE;
 }
 
-/* the NVIDIA DLSS add-on's actions (port/linux/src/dlss_addon.c) */
-static boolean screen_call_dlss(struct widget_instance *widget, struct event_record *event, char const *name,
+/* the first-run graphics preset picker's actions (port/linux/game/visual_setup.c) */
+static boolean screen_call_visual_setup(struct widget_instance *widget, struct event_record *event, char const *name,
 	boolean *deleted)
 {
-	(void)widget;
-	(void)event;
-	*deleted = FALSE;
-	return dlss_addon_action(name) != 0;
+	int setup_deleted = FALSE;
+	boolean result = visual_setup_action(widget, event, name, screen_action_row, &setup_deleted) != 0;
+
+	*deleted = setup_deleted != 0;
+	return result;
 }
 
 /* Settings' GAME DATA's actions (port/linux/src/game_data_page.c), the row
@@ -3534,7 +3921,6 @@ boolean menu_screen_back(struct widget_instance *widget, struct event_record *ev
 		return TRUE;
 	}
 	/* (a tall screen's keys: its buttons' and its tabs') */
-	if (open && tall_of(open) && event->type == SCREEN_EVENT_BUTTON) platform_log("GMSDEBUG back button %d value %d", (int)event->data.button.index, (int)event->data.button.value);
 	if (open && tall_of(open) && tall_key(open, widget, event, deleted))
 		return TRUE;
 	if (!open || !open->back[0] || event->type != SCREEN_EVENT_BUTTON || event->data.button.value != 1 ||
@@ -3563,7 +3949,7 @@ boolean menu_screen_text_scale(long definition_index, short wide_extra, real *sc
 		return TRUE;
 	}
 	if (screens.blocks_found && (definition_index == screens.card_title_tag ||
-		definition_index == screens.card_subtitle_tag))
+		definition_index == screens.card_subtitle_tag || definition_index == screens.card_badge_tag))
 	{
 		real card_scale = 1.0f, title_scale = CARD_TITLE_SCALE;
 		long open_index;
@@ -3576,7 +3962,8 @@ boolean menu_screen_text_scale(long definition_index, short wide_extra, real *sc
 			if (screens.open[open_index].widget && screens.open[open_index].card_title_scale > 0.0f)
 				title_scale = screens.open[open_index].card_title_scale;
 		}
-		*scale = (definition_index == screens.card_title_tag ? title_scale : 1.0f) * card_scale;
+		*scale = (definition_index == screens.card_title_tag ? title_scale :
+			definition_index == screens.card_badge_tag ? CARD_BADGE_SCALE : 1.0f) * card_scale;
 		return TRUE;
 	}
 	if (!screens.blocks_found || definition_index != screens.item_tag)
@@ -3616,6 +4003,56 @@ boolean menu_screen_text_color(struct widget_instance const *widget, real_argb_c
 					color->blue = MAX(rgb.blue, 0.3f);
 					return TRUE;
 				}
+			}
+		}
+		return FALSE;
+	}
+	if (screens.blocks_found && widget->parent && (widget->definition_tag_index == screens.card_title_tag ||
+		widget->definition_tag_index == screens.card_badge_tag ||
+		widget->definition_tag_index == screens.card_subtitle_tag))
+	{
+		long open_index, index;
+		struct widget_instance const *card = widget->parent;
+
+		for (open_index = 0; open_index < SCREEN_MAXIMUM_OPEN; open_index++)
+		{
+			struct screen_open const *open = &screens.open[open_index];
+
+			for (index = 0; open->widget && index < open->item_count; index++)
+			{
+				if (open->items[index] != card)
+					continue;
+				if (open->card_disabled[index])
+				{
+					if (widget->definition_tag_index == screens.card_badge_tag)
+					{
+						color->red = 0.78f;
+						color->green = 0.58f;
+						color->blue = 0.44f;
+					}
+					else if (widget->definition_tag_index == screens.card_title_tag)
+					{
+						color->red = 0.50f;
+						color->green = 0.58f;
+						color->blue = 0.68f;
+					}
+					else
+					{
+						color->red = 0.44f;
+						color->green = 0.51f;
+						color->blue = 0.60f;
+					}
+					return TRUE;
+				}
+				if (widget->definition_tag_index == screens.card_badge_tag && card->parent &&
+					card->parent->focused_child == card)
+				{
+					color->red = 0.68f;
+					color->green = 0.93f;
+					color->blue = 1.0f;
+					return TRUE;
+				}
+				return FALSE;
 			}
 		}
 		return FALSE;
@@ -3683,11 +4120,27 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 		}
 		return FALSE;
 	}
+	/* (a <cards>' optional footer hint: widened to hold a GPU name + tip cleanly) */
+	if (screens.blocks_found && widget->definition_tag_index == screens.hint_tag)
+	{
+		for (open_index = 0; open_index < SCREEN_MAXIMUM_OPEN; open_index++)
+		{
+			struct screen_open const *open = &screens.open[open_index];
+
+			if (open->widget && open->cards_hint == widget)
+			{
+				*bitmap_tag = NONE;
+				bounds->x1 = (short)(bounds->x0 + CARD_LARGE_HINT_WIDTH);
+				return TRUE;
+			}
+		}
+	}
 	/* (a card and its parts: scaled to the cards' room, from the card's
 	corner; its picture part, its card's picture where its file names one) */
 	if (screens.blocks_found && widget->parent && (widget->definition_tag_index == screens.card_tag ||
 		widget->definition_tag_index == screens.card_art_tag || widget->definition_tag_index == screens.card_title_tag ||
-		widget->definition_tag_index == screens.card_subtitle_tag))
+		widget->definition_tag_index == screens.card_subtitle_tag ||
+		widget->definition_tag_index == screens.card_badge_tag))
 	{
 		struct widget_instance const *card = widget->definition_tag_index == screens.card_tag ? widget : widget->parent;
 
@@ -3702,6 +4155,24 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 				if (open->items[index] != card)
 					continue;
 				*bitmap_tag = widget->definition_tag_index == screens.card_art_tag ? open->card_pictures[index] : NONE;
+				if (open->card_has_badges)
+				{
+					if (widget->definition_tag_index == screens.card_title_tag)
+					{
+						bounds->y0 = CARD_BADGE_TITLE_TOP;
+						bounds->y1 = CARD_BADGE_TITLE_BOTTOM;
+					}
+					else if (widget->definition_tag_index == screens.card_badge_tag)
+					{
+						bounds->y0 = CARD_BADGE_TOP;
+						bounds->y1 = CARD_BADGE_BOTTOM;
+					}
+					else if (widget->definition_tag_index == screens.card_subtitle_tag)
+					{
+						bounds->y0 = CARD_BADGE_SUBTITLE_TOP;
+						bounds->y1 = CARD_BADGE_SUBTITLE_BOTTOM;
+					}
+				}
 				if (scale > 0.0f)
 				{
 					bounds->x0 = (short)(bounds->x0 * scale);
@@ -3709,7 +4180,7 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 					bounds->x1 = (short)(bounds->x1 * scale + 0.5f);
 					bounds->y1 = (short)(bounds->y1 * scale + 0.5f);
 				}
-				return scale > 0.0f || *bitmap_tag != NONE;
+				return scale > 0.0f || open->card_has_badges || *bitmap_tag != NONE;
 			}
 		}
 		return FALSE;
@@ -3732,6 +4203,56 @@ boolean menu_screen_item_picture(struct widget_instance const *widget, long *bit
 				return TRUE;
 			}
 		}
+	}
+	return FALSE;
+}
+
+int menu_screen_tall_focus_panel(struct widget_instance *widget)
+{
+	struct screen_open *open = widget ? screen_open_of(widget_instance_get_topmost_parent(widget)) : NULL;
+	struct screen_tall *tall = open ? tall_of(open) : NULL;
+	short panel_index;
+	struct screen_panel *panel;
+	struct widget_instance *first;
+	long button;
+
+	if (!tall || !tall->body || !tall->panel_count)
+		return FALSE;
+	panel_index = tall->panel_shown != NONE && tall->panel_shown < tall->panel_count ? tall->panel_shown : 0;
+	panel = &tall->panels[panel_index];
+	for (button = 0; button < panel->button_count; button++)
+	{
+		boolean shown = tall_shown(tall, panel->buttons[button].block);
+
+		if (panel->bars[button])
+		{
+			panel->bars[button]->visible = shown;
+			panel->bars[button]->disabled = !shown;
+		}
+	}
+	first = tall_panel_first(tall, panel_index);
+	if (!first)
+		return FALSE;
+	tall_focus(tall->body, first);
+	return TRUE;
+}
+
+int menu_screen_tall_panel_focused(struct widget_instance *widget)
+{
+	struct screen_open *open = widget ? screen_open_of(widget_instance_get_topmost_parent(widget)) : NULL;
+	struct screen_tall *tall = open ? tall_of(open) : NULL;
+	short panel_index;
+	struct screen_panel *panel;
+	long button;
+
+	if (!tall || !tall->body || !tall->body->focused_child || !tall->panel_count)
+		return FALSE;
+	panel_index = tall->panel_shown != NONE && tall->panel_shown < tall->panel_count ? tall->panel_shown : 0;
+	panel = &tall->panels[panel_index];
+	for (button = 0; button < panel->button_count; button++)
+	{
+		if (panel->bars[button] && tall->body->focused_child == panel->bars[button])
+			return TRUE;
 	}
 	return FALSE;
 }

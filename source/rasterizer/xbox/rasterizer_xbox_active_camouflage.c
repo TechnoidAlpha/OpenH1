@@ -257,6 +257,10 @@ typedef char verify_transparent_geometry_group_animation_offset[
 static boolean local_active_camouflage_visibility_flag = FALSE;
 static boolean local_active_camouflage_debug_cached_flag = FALSE;
 static short local_active_camouflage_debug_cache_count = 0;
+/* port: TRUE while Pass 1 draws a partially-cloaked model underneath its
+refraction distortion, so rasterizer_xbox_models.c skips the RT material-pass
+masking hook and writes forward-lit color + depth. */
+boolean rasterizer_active_camouflage_model_pass = FALSE;
 
 /* ---------- public code */
 
@@ -694,6 +698,7 @@ void rasterizer_active_camouflage_draw(
 			}
 
 			rasterizer_profile_enable(FALSE);
+			rasterizer_active_camouflage_model_pass = TRUE;
 			rasterizer_models_begin(FALSE);
 			rasterizer_model_begin(&parameters, TRUE);
 			rasterizer_model_draw(
@@ -706,6 +711,7 @@ void rasterizer_active_camouflage_draw(
 				group->dynamic_vertex_buffer_index);
 			rasterizer_model_end();
 			rasterizer_models_end();
+			rasterizer_active_camouflage_model_pass = FALSE;
 			rasterizer_profile_enable(TRUE);
 		}
 

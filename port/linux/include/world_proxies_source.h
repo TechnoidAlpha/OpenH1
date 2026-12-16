@@ -147,6 +147,13 @@ int world_proxies_source_field(long definition, struct world_proxies_source_fiel
 /* an object's nodes as drawn this frame (world space), at most maximum;
 returns how many (0: not drawn) */
 short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, short maximum);
+/* read-only node count of an object (0: not live or no nodes) */
+short world_proxies_source_node_count(long id);
+/* strictly read-only direct conversion of an object's drawn node matrices to
+3x4 transforms; returns count (>=0), or -1 when sequential GAM fallback is
+required (interpolation_from, projectile_muzzle, lead_projectile, ragdoll, or
+unblended this frame) */
+short world_proxies_source_node_transforms_ro(long id, float (*out)[3][4], short maximum);
 /* an object's collision permutation of each node now, at most maximum
 (as the collision tests take it, collision_models.c: its region's
 permutation, the last of the node's where it has fewer; 0 for a node of

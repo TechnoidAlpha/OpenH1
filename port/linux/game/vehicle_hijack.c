@@ -90,16 +90,21 @@ let go.
 #include "game/game_globals.h"
 #include "game/players.h"
 #include "ai/ai.h"
+#include "effects/material_effect_definitions.h"
 #include "effects/player_effects.h"
 #include "interface/first_person_weapons.h"
 #include "items/weapons.h"
 #include "items/weapon_definitions.h"
 #include "objects/objects.h"
+#include "objects/object_definitions.h"
 #include "objects/damage.h"
 #include "objects/damage_effect_definitions.h"
 #include "physics/collisions.h"
+#include "physics/collision_model_definitions.h"
+#include "physics/collision_bsp_definitions.h"
 #include "physics/physics.h"
 #include "scenario/scenario.h"
+#include "sound/game_sound.h"
 #include "units/units.h"
 #include "units/unit_definitions.h"
 #include "units/bipeds.h"
@@ -152,21 +157,22 @@ step at a time, so far at most; how far down a floor is looked for (world
 units) */
 #define VEHICLE_HIJACK_BODY_RADIUS 0.25f
 #define VEHICLE_HIJACK_BODY_HEIGHT 0.7f
+#define VEHICLE_HIJACK_CROUCH_HEIGHT 0.5f
 enum { VEHICLE_HIJACK_BODY_LEVELS = 4 };
 #define VEHICLE_HIJACK_LANDING_STEP 0.1f
 #define VEHICLE_HIJACK_LANDING_FARTHEST 1.2f
 #define VEHICLE_HIJACK_FLOOR_PROBE 3.0f
-/* a biped's origin over the floor it stands on, where none is measured */
-#define VEHICLE_HIJACK_STANDING 0.45f
+/* a normal foot-origin biped's origin sits on the floor it stands on (centered
+pills use their collision_radius) */
+#define VEHICLE_HIJACK_STANDING 0.0f
 /* a seat's entrance this far to its side (world units, in the vehicle's
 frame) is a side's, boarded from the other side too */
 #define VEHICLE_HIJACK_SIDE_ENTRANCE 0.2f
-/* the Scorpion's top: looked for down from this far over its driver's
-seat, and a body raised off it at most this far to be clear of it; the
-jacker riding it got off once they are this far from where they ride
-(another machine's, which this one does not hold there) */
-#define VEHICLE_HIJACK_TANK_PROBE 1.5f
-#define VEHICLE_HIJACK_TANK_RAISE 0.6f
+/* the Scorpion's front hull / driver hatch deck: looked for down from this far
+over its driver's seat, stepping past turret/gun nodes; the jacker riding it
+got off once they are this far from where they ride (another machine's, which
+this one does not hold there) */
+#define VEHICLE_HIJACK_TANK_PROBE 1.0f
 #define VEHICLE_HIJACK_TANK_SLIP 1.0f
 /* ... and the hop off it, the jump: up and out (world units a tick) */
 #define VEHICLE_HIJACK_HOP_UP 0.06f
@@ -225,6 +231,7 @@ struct vehicle_hijack_sequence
 	boolean jump_held;
 	boolean jumped;
 	long taking_time;
+	short hatch_material_type;
 };
 
 struct vehicle_hijack_thrown
@@ -251,6 +258,7 @@ struct vehicle_hijack_vault
 	real standing;
 	boolean mirrored;
 	boolean on_top;
+	short hatch_material_type;
 };
 
 /* ---------- globals */
@@ -370,6 +378,22 @@ static struct vehicle_hijack_sequence *vehicle_hijack_sequence_of_jacker(
 	{
 		if (vehicle_hijack_globals.sequences[index].jacker_unit_index == unit_index && unit_index != NONE)
 			return &vehicle_hijack_globals.sequences[index];
+	}
+	return NULL;
+}
+
+static struct vehicle_hijack_sequence *vehicle_hijack_sequence_of_rider(
+	long unit_index)
+{
+	short index;
+
+	for (index = 0; index < MAXIMUM_VEHICLE_HIJACKS; index++)
+	{
+		if (vehicle_hijack_globals.sequences[index].jacker_unit_index != NONE &&
+			vehicle_hijack_globals.sequences[index].rider_unit_index == unit_index && unit_index != NONE)
+		{
+			return &vehicle_hijack_globals.sequences[index];
+		}
 	}
 	return NULL;
 }
@@ -672,6 +696,133 @@ static boolean vehicle_hijack_body_clear(
 	return TRUE;
 }
 
+/* whether a crouched body riding a tank's front hull hatch has clearance from
+world geometry and other vehicles (ignoring the boarded tank itself and bipeds,
+so the tank's own tall physics box does not reject or push the boarder skyward) */
+static boolean vehicle_hijack_top_clear(
+	real_point3d const *origin,
+	real floor,
+	long vehicle_index)
+{
+	static real const ways[9][2] =
+	{
+		{ 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.7071068f, 0.7071068f }, { 0.0f, 1.0f }, { -0.7071068f, 0.7071068f },
+		{ -1.0f, 0.0f }, { -0.7071068f, -0.7071068f }, { 0.0f, -1.0f }, { 0.7071068f, -0.7071068f },
+	};
+	unsigned long const flags = _collision_test_for_bipeds_living_flags & ~FLAG(_collision_test_objects_bipeds_bit);
+	real bottom = MIN(floor, origin->z) + 0.1f;
+	short way, level;
+
+	for (level = 0; level < VEHICLE_HIJACK_BODY_LEVELS; level++)
+	{
+		for (way = 0; way < 9; way++)
+		{
+			real_point3d point;
+
+			point.x = origin->x + ways[way][0] * VEHICLE_HIJACK_BODY_RADIUS;
+			point.y = origin->y + ways[way][1] * VEHICLE_HIJACK_BODY_RADIUS;
+			point.z = bottom + VEHICLE_HIJACK_CROUCH_HEIGHT * (real)level / (real)(VEHICLE_HIJACK_BODY_LEVELS - 1);
+			if (collision_test_point(flags | FLAG(_collision_test_use_vehicle_physics_bit), &point, vehicle_index) ||
+				collision_test_point(flags, &point, vehicle_index))
+			{
+				return FALSE;
+			}
+		}
+	}
+	return TRUE;
+}
+
+static boolean vehicle_hijack_name_has(
+	char const *name,
+	char const *word)
+{
+	short i, j;
+
+	if (!name || !word || !word[0])
+		return FALSE;
+	for (i = 0; name[i]; i++)
+	{
+		for (j = 0; word[j]; j++)
+		{
+			char a = name[i + j];
+			char b = word[j];
+
+			if (a >= 'A' && a <= 'Z')
+				a = (char)(a - 'A' + 'a');
+			if (b >= 'A' && b <= 'Z')
+				b = (char)(b - 'A' + 'a');
+			if (a != b)
+				break;
+		}
+		if (!word[j])
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* whether a vehicle collision node belongs to its turret or gun barrel */
+static boolean vehicle_hijack_node_is_turret(
+	long vehicle_index,
+	short node_index)
+{
+	struct object_datum *vehicle;
+	struct object_definition *definition;
+	struct collision_model *collision;
+	char const *name;
+
+	if (node_index == NONE)
+		return FALSE;
+	vehicle = object_get(vehicle_index);
+	definition = object_definition_get(vehicle->definition_index);
+	if (!definition || definition->object.collision_model.index == NONE)
+		return FALSE;
+	collision = collision_model_definition_get(definition->object.collision_model.index);
+	if (!collision || !VALID_INDEX(node_index, collision->nodes.count))
+		return FALSE;
+	name = TAG_BLOCK_GET_ELEMENT(&collision->nodes, node_index, struct collision_node)->name;
+	return vehicle_hijack_name_has(name, "turret") || vehicle_hijack_name_has(name, "gun") ||
+		vehicle_hijack_name_has(name, "cannon");
+}
+
+/* probe straight down onto a tank's hull deck, stepping past any overhanging
+turret or cannon barrel nodes */
+static boolean vehicle_hijack_tank_probe(
+	long jacker_unit_index,
+	long vehicle_index,
+	real_point3d const *anchor,
+	real min_z,
+	struct collision_result *out)
+{
+	real_point3d from = *anchor;
+	short attempt;
+
+	from.z += VEHICLE_HIJACK_TANK_PROBE;
+	for (attempt = 0; attempt < 6; attempt++)
+	{
+		real_vector3d down;
+		struct collision_result collision;
+
+		down.i = 0.0f;
+		down.j = 0.0f;
+		down.k = min_z - from.z;
+		if (down.k >= -0.02f)
+			return FALSE;
+		if (!collision_test_vector(FLAG(_collision_test_objects_bit) | FLAG(_collision_test_objects_vehicles_bit) |
+			FLAG(_collision_test_front_facing_surfaces_bit), &from, &down, jacker_unit_index, &collision) ||
+			collision.object_index != vehicle_index)
+		{
+			return FALSE;
+		}
+		if (!vehicle_hijack_node_is_turret(vehicle_index, collision.node_index))
+		{
+			*out = collision;
+			return TRUE;
+		}
+		from.z = collision.point.z - 0.05f;
+	}
+	return FALSE;
+}
+
 /* the vault's arc at a tick of it (0 its start, VEHICLE_HIJACK_VAULT_TICKS
 its landing): along the line from where the jacker stood to the landing,
 raised by a parabola of the arc's height */
@@ -741,37 +892,42 @@ static void vehicle_hijack_vault_place(
 	SET_FLAG(biped->object.flags, _object_at_rest_bit, FALSE);
 }
 
-/* the Scorpion's top over its driver's seat, where a body stands on it: down
-from above the seat onto the vehicle (its model), then up a little at a
-time until the body is clear of it (its physics and its model); FALSE if
-no top is found there, or no room on it */
+/* the Scorpion's front hull / driver hatch deck over its driver's seat, where
+a crouched boarder sits flush below turret height (ignoring turret/gun nodes
+and testing clearance only against world geometry and other vehicles, never
+pushing skyward against the tank's own physics box) */
 static boolean vehicle_hijack_tank_top(
 	long jacker_unit_index,
 	long vehicle_index,
 	real_point3d const *seat,
 	real standing,
-	real_point3d *top)
+	real_point3d *top,
+	short *material_type)
 {
 	struct collision_result collision;
-	real_point3d from = *seat;
-	real_vector3d down = { 0.0f, 0.0f, -2.0f * VEHICLE_HIJACK_TANK_PROBE };
-	real raise;
+	real min_z = seat->z - 0.5f;
+	boolean hit;
 
-	from.z += VEHICLE_HIJACK_TANK_PROBE;
-	if (!collision_test_vector(FLAG(_collision_test_objects_bit) | FLAG(_collision_test_objects_vehicles_bit) |
-		FLAG(_collision_test_front_facing_surfaces_bit), &from, &down, jacker_unit_index, &collision) ||
-		collision.object_index != vehicle_index)
+	hit = vehicle_hijack_tank_probe(jacker_unit_index, vehicle_index, seat, min_z, &collision);
+	if (!hit)
 	{
+		struct object_datum *vehicle = object_get(vehicle_index);
+		real_point3d forward_seat;
+
+		forward_seat.x = seat->x + vehicle->object.forward.i * 0.25f;
+		forward_seat.y = seat->y + vehicle->object.forward.j * 0.25f;
+		forward_seat.z = seat->z + vehicle->object.forward.k * 0.25f;
+		hit = vehicle_hijack_tank_probe(jacker_unit_index, vehicle_index, &forward_seat, min_z, &collision);
+	}
+	if (!hit)
 		return FALSE;
-	}
-	for (raise = 0.0f; raise <= VEHICLE_HIJACK_TANK_RAISE; raise += VEHICLE_HIJACK_LANDING_STEP)
-	{
-		*top = collision.point;
-		top->z += standing + raise;
-		if (vehicle_hijack_body_clear(top, collision.point.z + raise, vehicle_index, jacker_unit_index))
-			return TRUE;
-	}
-	return FALSE;
+	*top = collision.point;
+	top->z += standing;
+	if (!vehicle_hijack_top_clear(top, collision.point.z, vehicle_index))
+		return FALSE;
+	if (material_type)
+		*material_type = collision.material_type;
+	return TRUE;
 }
 
 /* where a vault lands: beside the seat, or on the Scorpion's top (boarding),
@@ -798,16 +954,18 @@ static boolean vehicle_hijack_vault_landing(
 	csmemset(vault, 0, sizeof(*vault));
 	if (!biped || !vehicle_hijack_reach(jacker_unit_index, vehicle_index, seat_index, &vault->entrance, &distance))
 		return FALSE;
-	/* (how high the jacker's origin stands over its floor, where it can be
-	found: the landing is at that height over the floor there) */
-	/* (the jacker's, standing on the floor; else a biped's) */
-	vault->standing = VEHICLE_HIJACK_STANDING;
-	if (!TEST_FLAG(biped->biped.flags, _biped_airborne_bit) &&
-		vehicle_hijack_floor(&biped->object.position, vehicle_index, &floor) &&
-		biped->object.position.z - floor > 0.2f && biped->object.position.z - floor < 0.6f)
+	/* (how high the jacker's origin sits over the surface it stands on:
+	normal foot-origin bipeds such as Spartans/Marines are at 0.0; pills
+	centered at origin sit at collision_radius above their feet) */
 	{
-		vault->standing = biped->object.position.z - floor;
+		struct biped_definition *definition = biped_definition_get(biped->definition_index);
+
+		if (TEST_FLAG(definition->biped.flags, _biped_pill_centered_at_origin_bit))
+			vault->standing = definition->biped.collision_radius > 0.0f ? definition->biped.collision_radius : VEHICLE_HIJACK_RIDER_RADIUS;
+		else
+			vault->standing = VEHICLE_HIJACK_STANDING;
 	}
+	vault->hatch_material_type = NONE;
 	/* (the seat (its marker)) */
 	{
 		struct unit_seat *seat_definition = TAG_BLOCK_GET_ELEMENT(
@@ -836,9 +994,12 @@ static boolean vehicle_hijack_vault_landing(
 			vault->mirrored = TRUE;
 		}
 	}
-	/* the Scorpion: its top, over the driver's hatch */
+	/* the Scorpion: its front hull / driver hatch deck */
 	if (boarding)
-		vault->on_top = vehicle_hijack_tank_top(jacker_unit_index, vehicle_index, &seat, vault->standing, &vault->landing);
+	{
+		vault->on_top = vehicle_hijack_tank_top(jacker_unit_index, vehicle_index, &seat, vault->standing,
+			&vault->landing, &vault->hatch_material_type);
+	}
 	if (vault->on_top)
 	{
 		vector_from_points3d(&seat, &vault->landing, &vault->out);
@@ -925,6 +1086,7 @@ static void vehicle_hijack_launch(
 	}
 	sequence->vaulting = TRUE;
 	sequence->landed = TRUE;
+	sequence->hatch_material_type = vault.on_top ? vault.hatch_material_type : NONE;
 	vehicle_hijack_vault_place(sequence, 0);
 	error(_error_log, "hijack: vault of unit %lx from %.2f %.2f %.2f to %.2f %.2f %.2f (entrance %.2f %.2f %.2f%s, "
 		"out %.2f %.2f, the vehicle's side %.2f out, standing %.2f; the vehicle at %.3f a tick%s)",
@@ -966,10 +1128,50 @@ static void vehicle_hijack_beat(
 
 	vehicle_hijack_strike(sequence);
 	sequence->last_beat_time = game_time_get();
-	if (!jacker || !rider || !vehicle_hijack_unit_is_local(sequence->jacker_unit_index))
+	if (!jacker)
 		return;
 	definition_index = vehicle_hijack_jolt_definition(sequence->jacker_unit_index);
-	if (definition_index == NONE)
+	/* (hatch impact audio on the tank itself so boarder, driver and bystanders
+	hear the metallic bash on the armor) */
+	if (sequence->hatch_material_type != NONE)
+	{
+		struct material_definition *material = scenario_material_definition_get(sequence->hatch_material_type);
+
+		if (material && material->melee_hit_sound.index != NONE)
+		{
+			object_impulse_sound_new(sequence->vehicle_index, material->melee_hit_sound.index, NONE,
+				global_origin3d, global_forward3d, 1.0f);
+		}
+	}
+	if (definition_index != NONE)
+	{
+		struct damage_effect_definition *effect = damage_effect_definition_get(definition_index);
+
+		if (effect && effect->sound.index != NONE)
+		{
+			object_impulse_sound_new(sequence->vehicle_index, effect->sound.index, NONE,
+				global_origin3d, global_forward3d, 1.0f);
+		}
+	}
+	/* (tactile camera jolt and rumble on the boarding player, matching
+	unit_cause_player_melee_damage's melee_attack_response) */
+	if (jacker->unit.player_index != NONE && player_get(jacker->unit.player_index)->local_player_index != NONE)
+	{
+		long weapon_index = unit_inventory_get_weapon(sequence->jacker_unit_index, jacker->unit.current_weapon_index);
+		long response_index = weapon_index != NONE ?
+			weapon_definition_get(object_get(weapon_index)->definition_index)->weapon.melee_attack_response.index : NONE;
+
+		if (response_index != NONE)
+		{
+			struct damage_data response;
+			real_vector3d down = *global_down3d;
+
+			damage_data_new(&response, response_index);
+			response.owner_object_index = sequence->jacker_unit_index;
+			player_effect_start(jacker->unit.player_index, &response, &down, 1.0f, 0.0f);
+		}
+	}
+	if (!rider || !vehicle_hijack_unit_is_local(sequence->jacker_unit_index) || definition_index == NONE)
 		return;
 	{
 		struct damage_data damage;
@@ -1356,6 +1558,7 @@ static void vehicle_hijack_end(
 	sequence->seat_index = NONE;
 	sequence->last_beat_time = NONE;
 	sequence->taking_time = NONE;
+	sequence->hatch_material_type = NONE;
 }
 
 /* the jacker off the Scorpion (the jump, the ride's end), where they are
@@ -1494,13 +1697,30 @@ static void vehicle_hijack_ride(
 		vehicle_hijack_end(sequence);
 		return;
 	}
+	/* (suppress the boarded tank's main cannon for both AI and player drivers
+	so a point-blank shell does not detonate on the boarder and kill the driver) */
+	{
+		struct unit_datum *rider = vehicle_hijack_living_unit(sequence->rider_unit_index);
+		struct unit_datum *vehicle = vehicle_hijack_living_unit(sequence->vehicle_index);
+
+		if (rider)
+		{
+			rider->unit.primary_trigger = 0.0f;
+			SET_FLAG(rider->unit.control_flags, _unit_control_weapon_primary_trigger_bit, FALSE);
+		}
+		if (vehicle)
+		{
+			vehicle->unit.primary_trigger = 0.0f;
+			SET_FLAG(vehicle->unit.control_flags, _unit_control_weapon_primary_trigger_bit, FALSE);
+		}
+	}
 	/* (on the arc, then on its top: the jacker's own machine, and during
 	the vault the host as for any) */
 	if (sequence->landed && (local || age <= VEHICLE_HIJACK_VAULT_TICKS))
 		vehicle_hijack_vault_place(sequence, age);
 	if (age >= VEHICLE_HIJACK_STRIKE_TICKS && !sequence->struck)
-		vehicle_hijack_beat(sequence);
-	else if (sequence->beat_asked && sequence->struck &&
+		sequence->struck = TRUE;
+	if (sequence->beat_asked && sequence->struck &&
 		(sequence->last_beat_time == NONE || now - sequence->last_beat_time >= VEHICLE_HIJACK_BEAT_TICKS))
 	{
 		/* (a press too soon after the last beat waits for its turn) */
@@ -1765,10 +1985,26 @@ void vehicle_hijack_filter_action(
 			sequence->jump_held = jump;
 		}
 	}
+	/* (a Scorpion being boarded: suppress its driver's main cannon so a
+	point-blank shell does not detonate on the boarder and kill the driver) */
+	{
+		struct vehicle_hijack_sequence *rider_sequence = vehicle_hijack_sequence_of_rider(player->unit_index);
+
+		if (rider_sequence && rider_sequence->boarding)
+		{
+			action->primary_trigger = 0.0f;
+			SET_FLAG(action->control_flags, _unit_control_weapon_primary_trigger_bit, FALSE);
+		}
+	}
 	if (vehicle_hijack_unit_held(player->unit_index))
 	{
-		/* (the facing kept: the view is theirs) */
+		struct vehicle_hijack_sequence *sequence = vehicle_hijack_sequence_of_jacker(player->unit_index);
+
+		/* (the facing kept: the view is theirs; crouch once landed on a
+		Scorpion's hatch so the body and camera hug the deck below the barrel) */
 		action->control_flags = 0;
+		if (sequence && sequence->boarding && game_time_get() - sequence->start_time >= VEHICLE_HIJACK_VAULT_TICKS)
+			SET_FLAG(action->control_flags, _unit_control_crouch_modifier_bit, TRUE);
 		action->throttle.i = 0.0f;
 		action->throttle.j = 0.0f;
 		action->primary_trigger = 0.0f;

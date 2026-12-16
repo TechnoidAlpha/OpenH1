@@ -51,18 +51,23 @@ static struct
 	int on;
 	int log_read;
 	FILE *log;
-	/* the light sources' set: its generation (0 none), triangles and
-	groups, whether solved, each triangle (had: come), how many have come,
-	and its number (counted up each time a set is whole) */
+	/* the light sources' live set: its generation (0 none), triangles and
+	groups, whether solved, and its number (counted up each time a set is
+	whole); incoming new-generation chunks stage into emitter_stage and swap
+	atomically once complete so live lighting never drops to 0 mid-transfer */
 	uint32_t emitter_generation;
-	int emitter_count, emitter_groups, emitter_solved, emitter_had_count, emitter_version, emitter_whole;
+	int emitter_count, emitter_groups, emitter_solved, emitter_version, emitter_whole;
 	struct xgpu_vulkan_lt_emitter *emitters;
 	int emitter_capacity;
+	uint32_t emitter_stage_generation;
+	int emitter_stage_count, emitter_stage_groups, emitter_stage_solved, emitter_stage_had_count;
+	struct xgpu_vulkan_lt_emitter *emitter_stage;
+	unsigned char *emitter_stage_had;
+	int emitter_stage_capacity, emitter_stage_had_capacity;
 	/* each window's last list's BSP default lighting (XGPU_LT_LIGHT_DEFAULT
 	_LIGHTING: its record as sent), whether it had one */
 	struct xgpu_stream_lt_light default_lighting[4];
 	int has_default[4];
-	unsigned char *emitter_had;
 	/* each window's last list's changes (SCENE_LIGHT_* bits, by the kept
 	lights' order), whether its list made the light sources' set whole
 	again, and the set's number it last saw; the lights demoted from still
@@ -84,90 +89,147 @@ static struct
 	objects' glows, xgpu_vulkan_lt_object_lamps) */
 	struct xgpu_vulkan_lt_object_lamp *lamps[4];
 	int lamp_counts[4], lamp_capacities[4];
-	/* the BSP's still set: its generation and size (still_sent: any
-	received), each light (had: come), how many have come, whether whole,
-	its number (counted up each time a set is whole); the share being read
-	(its next index, how many of it are left) */
+	/* the BSP's live still set: its generation and size (still_sent: any
+	received), whether whole, its number (counted up each time a set is
+	whole); incoming new-generation shares stage into still_stage and swap
+	atomically once complete so a multi-frame transfer never clears live */
 	uint32_t still_generation;
-	int still_sent, still_count, still_had_count, still_whole, still_version, still_next, still_left;
+	int still_sent, still_count, still_whole, still_version;
 	struct xgpu_stream_lt_light *still_set;
-	unsigned char *still_had;
 	int still_capacity;
+	uint32_t still_stage_generation;
+	int still_stage_count, still_stage_had_count, still_next, still_left, still_staging_live;
+	struct xgpu_stream_lt_light *still_stage;
+	unsigned char *still_stage_had;
+	int still_stage_capacity, still_stage_had_capacity;
 } lt_lights;
 
-/* room for a still set of count lights (grown to it, never less): FALSE
+/* room for a staged still set of count lights (grown to it, never less): FALSE
 where it cannot be */
-static int lt_still_room(int count)
+static int lt_still_stage_room(int count)
 {
-	struct xgpu_stream_lt_light *set;
-	unsigned char *had;
-	int capacity = lt_lights.still_capacity ? lt_lights.still_capacity : 512;
+	if (count > lt_lights.still_stage_capacity)
+	{
+		struct xgpu_stream_lt_light *set;
+		int capacity = lt_lights.still_stage_capacity ? lt_lights.still_stage_capacity : 512;
 
-	if (count <= lt_lights.still_capacity)
-		return 1;
-	while (capacity < count)
-		capacity *= 2;
-	set = realloc(lt_lights.still_set, sizeof(*set) * (size_t)capacity);
-	if (!set)
-		return 0;
-	lt_lights.still_set = set;
-	had = realloc(lt_lights.still_had, (size_t)capacity);
-	if (!had)
-		return 0;
-	lt_lights.still_had = had;
-	lt_lights.still_capacity = capacity;
+		while (capacity < count)
+			capacity *= 2;
+		set = realloc(lt_lights.still_stage, sizeof(*set) * (size_t)capacity);
+		if (!set)
+			return 0;
+		lt_lights.still_stage = set;
+		lt_lights.still_stage_capacity = capacity;
+	}
+	if (count > lt_lights.still_stage_had_capacity)
+	{
+		unsigned char *had;
+		int capacity = lt_lights.still_stage_had_capacity ? lt_lights.still_stage_had_capacity : 512;
+
+		while (capacity < count)
+			capacity *= 2;
+		had = realloc(lt_lights.still_stage_had, (size_t)capacity);
+		if (!had)
+			return 0;
+		lt_lights.still_stage_had = had;
+		lt_lights.still_stage_had_capacity = capacity;
+	}
 	return 1;
 }
 
-/* a share of the BSP's still set begun (a new generation or size starts the
-set again; a set of none is whole) */
+/* a share of the BSP's still set begun (a new generation or size stages into
+still_stage without clearing the live still_set until complete; a set of none
+commits immediately) */
 static void lt_still_head(const struct xgpu_stream_lt_light *head)
 {
 	uint32_t generation = head->id[1] & 0xffffffu;
 	int count = (int)head->object;
 
 	lt_lights.still_left = 0;
+	lt_lights.still_staging_live = 0;
 	if (count < 0 || count > XGPU_STREAM_LT_STILL_MAXIMUM || head->id[0] > (uint32_t)count ||
-		head->owner > (uint32_t)count || !lt_still_room(count))
+		head->owner > (uint32_t)count)
 		return;
 	lt_lights.still_sent = 1;
-	if (generation != lt_lights.still_generation || count != lt_lights.still_count)
+	if (!count)
 	{
-		lt_lights.still_generation = generation;
-		lt_lights.still_count = count;
-		lt_lights.still_had_count = 0;
-		lt_lights.still_whole = 0;
-		if (count)
-			memset(lt_lights.still_had, 0, (size_t)count);
-		if (!count)
+		if (!lt_lights.still_whole || generation != lt_lights.still_generation || lt_lights.still_count != 0)
 		{
+			lt_lights.still_generation = generation;
+			lt_lights.still_count = 0;
 			lt_lights.still_whole = 1;
 			lt_lights.still_version++;
+			lt_lights.still_stage_generation = 0;
+			lt_lights.still_stage_count = 0;
+			lt_lights.still_stage_had_count = 0;
 			host_logf(HOST_LOG_INFO, "vulkan: light transport: the BSP's still lights received (none)");
 		}
+		return;
+	}
+	if (lt_lights.still_whole && generation == lt_lights.still_generation && count == lt_lights.still_count)
+	{
+		lt_lights.still_staging_live = 1;
+		lt_lights.still_next = (int)head->id[0];
+		lt_lights.still_left = (int)head->owner;
+		return;
+	}
+	if (!lt_still_stage_room(count))
+		return;
+	if (generation != lt_lights.still_stage_generation || count != lt_lights.still_stage_count)
+	{
+		lt_lights.still_stage_generation = generation;
+		lt_lights.still_stage_count = count;
+		lt_lights.still_stage_had_count = 0;
+		memset(lt_lights.still_stage_had, 0, (size_t)count);
 	}
 	lt_lights.still_next = (int)head->id[0];
 	lt_lights.still_left = (int)head->owner;
 }
 
-/* one of the share's lights into the set */
+/* one of the share's lights into the live or staged set */
 static void lt_still_take(const struct xgpu_stream_lt_light *light)
 {
 	int index = lt_lights.still_next;
 
-	if (lt_lights.still_left <= 0 || index < 0 || index >= lt_lights.still_count)
+	if (lt_lights.still_left <= 0)
+		return;
+	if (lt_lights.still_staging_live)
+	{
+		if (index < 0 || index >= lt_lights.still_count)
+			return;
+		lt_lights.still_left--;
+		lt_lights.still_next = index + 1 < lt_lights.still_count ? index + 1 : 0;
+		lt_lights.still_set[index] = *light;
+		lt_lights.still_set[index].flags &= ~(uint32_t)XGPU_LT_LIGHT_SURVEYED;
+		return;
+	}
+	if (index < 0 || index >= lt_lights.still_stage_count)
 		return;
 	lt_lights.still_left--;
-	lt_lights.still_next = index + 1 < lt_lights.still_count ? index + 1 : 0;
-	lt_lights.still_set[index] = *light;
-	lt_lights.still_set[index].flags &= ~(uint32_t)XGPU_LT_LIGHT_SURVEYED;
-	if (lt_lights.still_had[index])
+	lt_lights.still_next = index + 1 < lt_lights.still_stage_count ? index + 1 : 0;
+	lt_lights.still_stage[index] = *light;
+	lt_lights.still_stage[index].flags &= ~(uint32_t)XGPU_LT_LIGHT_SURVEYED;
+	if (lt_lights.still_stage_had[index])
 		return;
-	lt_lights.still_had[index] = 1;
-	if (++lt_lights.still_had_count == lt_lights.still_count)
+	lt_lights.still_stage_had[index] = 1;
+	if (++lt_lights.still_stage_had_count == lt_lights.still_stage_count)
 	{
+		struct xgpu_stream_lt_light *swap = lt_lights.still_set;
+		int swap_cap = lt_lights.still_capacity;
+
+		lt_lights.still_set = lt_lights.still_stage;
+		lt_lights.still_capacity = lt_lights.still_stage_capacity;
+		lt_lights.still_stage = swap;
+		lt_lights.still_stage_capacity = swap_cap;
+		lt_lights.still_generation = lt_lights.still_stage_generation;
+		lt_lights.still_count = lt_lights.still_stage_count;
 		lt_lights.still_whole = 1;
 		lt_lights.still_version++;
+		lt_lights.still_stage_generation = 0;
+		lt_lights.still_stage_count = 0;
+		lt_lights.still_stage_had_count = 0;
+		if (lt_lights.still_left > 0)
+			lt_lights.still_staging_live = 1;
 		host_logf(HOST_LOG_INFO, "vulkan: light transport: the BSP's still lights received (%d, generation %06x)",
 			lt_lights.still_count, lt_lights.still_generation);
 	}
@@ -186,7 +248,48 @@ const struct xgpu_stream_lt_light *xgpu_vulkan_lt_still_set(int *count, int *ver
 	return lt_lights.still_set;
 }
 
-/* a light source's triangle into the set (a new generation starts it again) */
+static int lt_emitter_stage_room(int count)
+{
+	int resized = 0;
+
+	if (count > lt_lights.emitter_stage_capacity)
+	{
+		int room = lt_lights.emitter_stage_capacity ? lt_lights.emitter_stage_capacity : 1024;
+		struct xgpu_vulkan_lt_emitter *grown;
+
+		while (room < count)
+			room *= 2;
+		grown = realloc(lt_lights.emitter_stage, sizeof(*grown) * (size_t)room);
+		if (!grown)
+			return 0;
+		lt_lights.emitter_stage = grown;
+		lt_lights.emitter_stage_capacity = room;
+		resized = 1;
+	}
+	if (count > lt_lights.emitter_stage_had_capacity)
+	{
+		int room = lt_lights.emitter_stage_had_capacity ? lt_lights.emitter_stage_had_capacity : 1024;
+		unsigned char *had;
+
+		while (room < count)
+			room *= 2;
+		had = realloc(lt_lights.emitter_stage_had, (size_t)room);
+		if (!had)
+			return 0;
+		lt_lights.emitter_stage_had = had;
+		lt_lights.emitter_stage_had_capacity = room;
+		resized = 1;
+	}
+	if (resized)
+	{
+		/* (force fresh staging if resized mid-generation) */
+		lt_lights.emitter_stage_count = -1;
+	}
+	return 1;
+}
+
+/* a light source's triangle into the set (a new generation stages into
+emitter_stage and swaps atomically into emitters once every triangle arrives) */
 static void lt_emitter_take(const struct xgpu_stream_lt_light *light)
 {
 	uint32_t generation = light->id[1] & 0xffffffu, index = light->id[0];
@@ -200,9 +303,11 @@ static void lt_emitter_take(const struct xgpu_stream_lt_light *light)
 		if (generation != lt_lights.emitter_generation || lt_lights.emitter_count || !lt_lights.emitter_whole)
 		{
 			lt_lights.emitter_generation = generation;
-			lt_lights.emitter_count = lt_lights.emitter_groups = lt_lights.emitter_had_count = 0;
+			lt_lights.emitter_count = lt_lights.emitter_groups = 0;
 			lt_lights.emitter_whole = 1;
 			lt_lights.emitter_version++;
+			lt_lights.emitter_stage_generation = 0;
+			lt_lights.emitter_stage_count = lt_lights.emitter_stage_groups = lt_lights.emitter_stage_had_count = 0;
 			host_logf(HOST_LOG_INFO, "vulkan: light transport: the level's light sources received (none: this BSP "
 				"has no glowing surfaces)");
 		}
@@ -211,51 +316,57 @@ static void lt_emitter_take(const struct xgpu_stream_lt_light *light)
 	if (count <= 0 || count > XGPU_VULKAN_LT_EMITTERS_MAXIMUM || groups <= 0 || index >= (uint32_t)count ||
 		light->gel_slot < 0 || light->gel_slot >= groups)
 		return;
-	/* (room for the set: every triangle the BSP has) */
-	if (count > lt_lights.emitter_capacity)
+	/* (steady-state cyclic re-send for the already-live generation: refresh in place) */
+	if (lt_lights.emitter_whole && generation == lt_lights.emitter_generation && count == lt_lights.emitter_count &&
+		groups == lt_lights.emitter_groups)
 	{
-		int room = lt_lights.emitter_capacity ? lt_lights.emitter_capacity : 1024;
-		struct xgpu_vulkan_lt_emitter *grown;
-		unsigned char *had;
-
-		while (room < count)
-			room *= 2;
-		grown = realloc(lt_lights.emitters, sizeof(*grown) * (size_t)room);
-		if (!grown)
-			return;
-		lt_lights.emitters = grown;
-		had = realloc(lt_lights.emitter_had, (size_t)room);
-		if (!had)
-			return;
-		lt_lights.emitter_had = had;
-		lt_lights.emitter_capacity = room;
-		/* (a new size: the set begun again below) */
-		lt_lights.emitter_count = -1;
+		lt_lights.emitter_solved = (light->flags & XGPU_LT_LIGHT_EMITTER_SOLVED) != 0;
+		out = &lt_lights.emitters[index];
+		memcpy(out->corners, light->position, sizeof(float) * 3);
+		memcpy(out->corners + 3, light->forward, sizeof(float) * 3);
+		memcpy(out->corners + 6, light->up, sizeof(float) * 3);
+		memcpy(out->radiance, light->power, sizeof(out->radiance));
+		out->group = light->gel_slot;
+		return;
 	}
-	if (generation != lt_lights.emitter_generation || count != lt_lights.emitter_count ||
-		groups != lt_lights.emitter_groups)
+	if (!lt_emitter_stage_room(count))
+		return;
+	if (generation != lt_lights.emitter_stage_generation || count != lt_lights.emitter_stage_count ||
+		groups != lt_lights.emitter_stage_groups)
 	{
-		lt_lights.emitter_generation = generation;
-		lt_lights.emitter_count = count;
-		lt_lights.emitter_groups = groups;
-		lt_lights.emitter_had_count = 0;
-		lt_lights.emitter_whole = 0;
-		memset(lt_lights.emitter_had, 0, (size_t)count);
+		lt_lights.emitter_stage_generation = generation;
+		lt_lights.emitter_stage_count = count;
+		lt_lights.emitter_stage_groups = groups;
+		lt_lights.emitter_stage_had_count = 0;
+		memset(lt_lights.emitter_stage_had, 0, (size_t)count);
 	}
-	lt_lights.emitter_solved = (light->flags & XGPU_LT_LIGHT_EMITTER_SOLVED) != 0;
-	out = &lt_lights.emitters[index];
+	lt_lights.emitter_stage_solved = (light->flags & XGPU_LT_LIGHT_EMITTER_SOLVED) != 0;
+	out = &lt_lights.emitter_stage[index];
 	memcpy(out->corners, light->position, sizeof(float) * 3);
 	memcpy(out->corners + 3, light->forward, sizeof(float) * 3);
 	memcpy(out->corners + 6, light->up, sizeof(float) * 3);
 	memcpy(out->radiance, light->power, sizeof(out->radiance));
 	out->group = light->gel_slot;
-	if (!lt_lights.emitter_had[index])
+	if (!lt_lights.emitter_stage_had[index])
 	{
-		lt_lights.emitter_had[index] = 1;
-		if (++lt_lights.emitter_had_count == count)
+		lt_lights.emitter_stage_had[index] = 1;
+		if (++lt_lights.emitter_stage_had_count == count)
 		{
+			struct xgpu_vulkan_lt_emitter *swap = lt_lights.emitters;
+			int swap_cap = lt_lights.emitter_capacity;
+
+			lt_lights.emitters = lt_lights.emitter_stage;
+			lt_lights.emitter_capacity = lt_lights.emitter_stage_capacity;
+			lt_lights.emitter_stage = swap;
+			lt_lights.emitter_stage_capacity = swap_cap;
+			lt_lights.emitter_generation = lt_lights.emitter_stage_generation;
+			lt_lights.emitter_count = count;
+			lt_lights.emitter_groups = groups;
+			lt_lights.emitter_solved = lt_lights.emitter_stage_solved;
 			lt_lights.emitter_whole = 1;
 			lt_lights.emitter_version++;
+			lt_lights.emitter_stage_generation = 0;
+			lt_lights.emitter_stage_count = lt_lights.emitter_stage_groups = lt_lights.emitter_stage_had_count = 0;
 			host_logf(HOST_LOG_INFO, "vulkan: light transport: the level's light sources received (%d triangles, "
 				"%d groups, %s)", count, groups, lt_lights.emitter_solved ? "solved" : "the tags'");
 		}
@@ -302,6 +413,12 @@ static void lt_demote(const uint32_t id[2])
 how much it emits, and where and how it is aimed) */
 static int lt_power_differs(const struct xgpu_stream_lt_light *a, const struct xgpu_stream_lt_light *b)
 {
+	if ((a->flags ^ b->flags) & XGPU_LT_LIGHT_FIXTURE_PLACEMENT)
+		return 1;
+	if ((a->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) && (a->fixture_power_g != b->fixture_power_g ||
+		a->fixture_power_b != b->fixture_power_b))
+		return 1;
+	/* angular_diameter holds fixture_power_r on a placement record. */
 	return memcmp(a->power, b->power, sizeof(a->power)) || memcmp(a->color, b->color, sizeof(a->color)) ||
 		a->power_scale != b->power_scale || a->angular_diameter != b->angular_diameter || a->kind != b->kind ||
 		a->gel_slot != b->gel_slot || a->gel_tag != b->gel_tag;
@@ -313,7 +430,8 @@ static int lt_place_differs(const struct xgpu_stream_lt_light *a, const struct x
 		memcmp(a->up, b->up, sizeof(a->up)) || memcmp(a->left, b->left, sizeof(a->left)) ||
 		memcmp(a->emitter, b->emitter, sizeof(a->emitter)) || a->emitter_radius != b->emitter_radius ||
 		a->range != b->range || a->cone_inner != b->cone_inner || a->cone_outer != b->cone_outer ||
-		a->gel_width != b->gel_width;
+		((a->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) ? 0.0f : a->gel_width) !=
+		((b->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) ? 0.0f : b->gel_width);
 }
 
 /* a window's new list (its kept lights, count) against the last (last_count
@@ -620,9 +738,11 @@ void xgpu_vulkan_lt_lights_reset(void)
 	free(lt_lights.last);
 	free(lt_lights.slots);
 	free(lt_lights.still_set);
-	free(lt_lights.still_had);
+	free(lt_lights.still_stage);
+	free(lt_lights.still_stage_had);
 	free(lt_lights.emitters);
-	free(lt_lights.emitter_had);
+	free(lt_lights.emitter_stage);
+	free(lt_lights.emitter_stage_had);
 	memset(&lt_lights, 0, sizeof(lt_lights));
 	lt_lights.log = log;
 	lt_lights.log_read = log_read;

@@ -312,8 +312,9 @@ static short render_particles_cut_run(
 void render_particles(
 	void)
 {
-	struct rendered_particle_datum rendered_particles[MAXIMUM_RENDERED_PARTICLES];
-	short group_particle_counts[MAXIMUM_RENDERED_PARTICLE_GROUPS];
+	/* port: static BSS (single-threaded, non-recursive) to keep 72 KB off the stack */
+	static struct rendered_particle_datum rendered_particles[MAXIMUM_RENDERED_PARTICLES];
+	static short group_particle_counts[MAXIMUM_RENDERED_PARTICLE_GROUPS];
 	short rendered_particle_count;
 	struct build_sprite_data sprite_data;
 	real_point3d position;

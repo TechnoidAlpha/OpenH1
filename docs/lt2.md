@@ -10,6 +10,172 @@ still measured 13.37 ms p50. The old pass samples every light every frame and sp
 noise that makes. lt2 computes what is still once and traces only what changes. Its budget is 8.33 ms at 4K (1080p
 internal, DLSS Super Resolution), p90, on b30, a10 and a50.
 
+## Experimental source-lit path
+
+The Vulkan host can light opaque world and character surfaces directly from Halo's lights, emissive geometry and
+sky tags. Enable the ray-traced lighting setting and start the game with `HALO_PT=1`. From a Linux x86-64 source
+build, both switches can be set at launch.
+
+```sh
+HALO_RAY_TRACED_LIGHTING=1 HALO_PT=1 build/linux_x86_64/halo
+```
+
+In crowded cells the playable path tracer evaluates the flashlight separately and samples the other
+changing lights twice at a camera hit and once at a bounce. The cell stores the probability of each
+choice, using local strength with a uniform component. A selected light keeps its material response
+and current visibility. Short lists and the raw reference evaluate every changing light in the cell.
+Object glows outside the camera frustum can illuminate a reflected surface.
+
+This launches native 4K input on an RTX card with the [DLSS add-on](temporal-aa.md#the-add-on) installed.
+
+```sh
+HALO_RAY_TRACED_LIGHTING=1 HALO_PT=1 HALO_PT_RR=1 HALO_TEMPORAL_AA=dlss \
+HALO_WINDOW_SIZE=3840x2160 HALO_RESOLUTION=native HALO_RENDER_SCALE=1 HALO_LT2_SCALE=1 \
+HALO_DYNAMIC_RESOLUTION=false HALO_FRAME_GENERATION=off build/linux_x86_64/halo
+```
+
+`lt2_pt.comp` starts at the rasterized surface, evaluates diffuse and rough GGX reflection, samples registered
+sources with visibility rays, and follows a diffuse or specular continuation through the posed ray-tracing scene.
+For the static sources, eight candidates share one visibility ray. Selection accounts for the receiving
+surface's diffuse and glossy response to each candidate. At a reflecting model, the original game looks up a
+direction in an artist-blurred cube map. PT measures the angular blur of that cube and uses it for the model's
+GGX roughness at camera and bounce hits. The model's multipurpose reflection mask and the tag's perpendicular
+and parallel reflection colors determine its normal and grazing reflectance. PT and the specular albedo supplied
+to Ray Reconstruction use both endpoints. An explicit roughness override takes precedence.
+
+For an environment shader with a curated metal reflectance (F0 of at least 0.2), the table value
+describes exposed metal. The engine's texture and bump masks determine how much of it reflects at
+each texel. The path tracer applies that coverage at both normal and grazing incidence, including
+secondary hits. Ray Reconstruction receives the same masked material as the camera ray.
+
+The diffuse lighting per unit albedo and the already-weighted specular radiance occupy separate halves of the light
+image. The final material pass applies albedo, adds specular radiance and surface emission, and applies the game's
+fog and display mapping. Opaque lighting uses fixed exposure in this mode. The painted sky, forward effects, glass
+and water still use the existing renderer. The sky lighting uses the authored ambient color and directional fills.
+On a map load, PT measures the emissive materials, publishes the static light table and builds the nearby
+light lists for each structure triangle. Play can begin once those inputs are ready and the renderer has
+drawn four complete frames. The per-texel irradiance buffers and their solve belong to hybrid lighting and
+explicit bake diagnostics. PT still shares the structure geometry and scene light registration with hybrid.
+Levels can require work to recover the sources that produced the original baked lighting.
+
+The Silent Cartographer's south gate illustrates this. The two lamps flanking its center door share a generic
+white light tag with intensity 0.1. Their scenario placements give them a warm color and intensity 0.5. The
+guest records both the tag power and the available placement power. PT uses the placement for nongelled point
+and spot fixtures when positive color and intensity are present. A fresh recording carries these fields. Older
+recordings and empty placements use the tag power. The light dump exposes `placement_power` and `placement_range`
+alongside the tag values.
+
+| Launch option | Effect |
+| --- | --- |
+| `HALO_PT_SPP` | `auto` or unset assigns one path to ordinary surfaces, three to reflective first-person surfaces, and two to other non-mirror surfaces with perceptual roughness below 0.5 and view-dependent Fresnel reflectance of at least 0.2 in any color channel. A number from 1 through 16 fixes the count for every lit pixel. Held reference mode defaults to one fixed path. |
+| `HALO_PT_FEEDBACK=1` | Samples half of eligible primary static-light candidates from the previous frame's visible contributions. `control` builds and validates the same tables with the same budget and draws all candidates from the usual proposals. Both are experimental and off by default. |
+| `HALO_PT_FEEDBACK_CANDIDATES` | Candidate count from 1 through 8 for primary receivers in tiles with usable history. The default is 8. Secondary hits and empty tiles always draw 8. |
+| `HALO_PT_SECONDARY=1` | Uses visible emitters from the previous frame to guide direct lighting at the first bounce on structure geometry. `budget` draws from the original distributions at the same candidate count. `control` also maintains the two proposal tables. Unset or `0` selects the original eight-candidate tracer. This option takes precedence over primary feedback. |
+| `HALO_PT_SECONDARY_CANDIDATES` | Candidate count from 1 through 8 at an eligible structure hit, including when its history is empty. Defaults to 4. Primary surfaces, object hits and deeper bounces use 8. |
+| `HALO_PT_BOUNCES` | Surface bounces after the primary hit, 1 through 8, default 1. |
+| `HALO_LT2_SCALE` | Lighting divisor, 1 through 4. Source-lit PT defaults to 1 and traces at the full raster input resolution. |
+| `HALO_PT_RR=1` | Requests NVIDIA DLSS Ray Reconstruction for a single view with a floating-point scene buffer (`display.hdr=auto` or `on`). Requires `HALO_TEMPORAL_AA=dlss` and the DLSS add-on. A render scale of 1 uses native input. For a 4K output, `HALO_RENDER_SCALE=0.6666667` uses DLSS Quality from 2560×1440. |
+| `HALO_PT_REFERENCE=1` | Runs the same estimator with playable filtering disabled. The replay can accumulate its output across held plays. |
+
+Feedback stores one shadow-tested, BRDF-weighted primary contribution per 4×4 pixels.
+Before the next trace, `lt2_pt_feedback_tiles.comp` reprojects those sparse samples with motion, owner,
+mesh, material, normal and depth checks. Each 16×16 tile receives four emitter IDs weighted by their
+observed contribution. The trace samples fresh positions on those emitters, evaluates the receiving
+surface and traces current visibility. Its proposal PDF includes duplicates in the tile and the global
+and near-light probabilities. Changes to the visible emitter table, camera history, viewport or resolution
+start a new history. Reference mode always uses its original proposals. To count proposal activity with a
+shader override, compile the feedback trace kernel with `PT_FEEDBACK_DIAGNOSTICS`. The raw diffuse
+RGB channels then contain tile eligibility, the number of actual tile draws and total primary candidates.
+
+Secondary guidance keys a hit by its structure triangle and the outgoing direction in an 8×8
+octahedral map. One path in sixteen can record the emitter it saw, weighted by its visible
+contribution to the material at the hit. Each of the 65,536 buckets can hold three emitter IDs.
+An exact key match lets the next frame draw each occupied slot with probability 1/6. The remaining
+probability goes to the existing power and triangle-local distributions. The sampler accounts for
+repeated IDs in the combined probability. Each hit draws a fresh position on the selected light,
+evaluates its own material and casts its own shadow ray. The two tables occupy 2 MiB in total.
+Camera cuts, missed frames, resolution changes and changes to the emitter list discard history.
+Held references and partial viewports use the original sampler.
+
+`lt2_pt_resolve.comp` reconstructs playable lighting before composition. It reprojects with the raster motion
+vectors (including skinned models), falls back to the previous camera for the BSP, and tests receiver, material,
+normal and depth before reusing history. The glossy filter gathers current samples over matching roughness
+and specular mask, including a second ring of neighbors on rough reflective surfaces. An isolated peak is
+limited using the next-brightest compatible tap when the neighborhood has enough samples. This filtering
+can dim a thin highlight. Glossy history is bounded by the inner neighborhood and lasts up to four frames.
+Diffuse gathers neighbors near the receiver's plane on static geometry. The confidence of that estimate
+controls how quickly it responds to a changing shadow or flash. Diffuse history reaches 24 frames on the
+world, twelve on other objects and four on the first-person model. Camera cuts,
+resolution changes and skipped frames begin fresh history.
+
+With Ray Reconstruction active, the renderer gives NGX the current noisy image before the playable spatial
+and temporal filters. It supplies diffuse and specular albedo, world-space shading normal, roughness,
+specular hit distance, depth, motion vectors and camera jitter. The HUD is composed afterward. An unavailable
+feature or rejected evaluation falls back to the existing rendering path.
+
+### Compare a change
+
+`b30_beach_gate` in `tools/rt2_clips.py` stages the landing-zone firefight, cuts to the south gate, moves inside
+and turns toward daylight. Record it once with ray-traced lighting and render marks enabled. On the Vulkan machine,
+give the comparison tool that recording, the replay from the build under test, and frame numbers from the recording.
+The following example draws 60 consecutive frames and holds one of them. Actual frame numbers depend on the recording.
+
+```sh
+python tools/pt_compare.py beach.hrpl --replay build/linux_x86_64/halo_replay \
+    --start 300 --count 60 --frame 326 --plays 64 --out build/pt-beach
+```
+
+To compare two revisions of the playable path tracer, supply the previous executable with
+`--previous-replay`. The tool uses one fixed path for the moving frames unless you pass `--spp auto`
+or another sample count. Request consecutive held poses to measure flicker. For example,
+`--frame 625 --frame 626 --region strip 393 301 446 388` measures a crop of the cyan reflection on the
+960×540 south-gate recording. Extend `--start` and `--count` to cover the requested frames.
+The manifest reports the mean absolute luminance error for each pose. For adjacent poses it also reports
+how much the change from one playable frame to the next differs from the change in the reference at those same
+pixels. Both measures use display-linear luminance and share the candidate's high-sample reference.
+For source diagnosis, `--bounces 1 --reference-bounces 4` also reveals energy that the playable path loses
+at its bounce limit. Use equal depths to isolate sampling and reconstruction error.
+
+The tool requires NumPy and Pillow. Its two PNG sequences use the same frame IDs. The held reference averages diffuse and
+specular separately in scene-linear RGB before composition (1,024 samples per pixel in this example). It keeps
+the raw float fields, their tile-level batch error, a three-way image and the playable image's RGB error in display space. A discrepancy that survives increasing the reference's
+sampling budget points to the scene inputs, material conversion or transport model. A discrepancy confined to
+the playable image points to sampling or reconstruction. Use a separate live run for frame-time percentiles.
+
+To compare secondary light sampling in one executable, pass `--compare-secondary off guided --spp auto`.
+Use `--compare-secondary budget guided --secondary-candidates 4` to isolate the effect of guidance at
+the same candidate count. Each pair shares the recorded motion and held references. The manifest records
+both sampler settings and the runner checks that the requested kernels dispatched.
+
+The source-lit PT target on the RTX 4090 is an image close to native 3840×2160 at 120 rendered frames per
+second, with frame generation off. Compare against a native 3840×2160 high-sample reference. Measure native
+4K and DLSS Quality from 2560×1440, tracing at the full input resolution in each (`HALO_LT2_SCALE=1`).
+Judge reconstruction on moving geometry, fine floor detail and reflected highlights. Measure whole-frame p90
+against 8.33 ms and report p99 and the fraction of frames over budget. Verify the PT lighting, render and DLSS
+output sizes in the renderer log. The comparison tool's `--pt-render-size 3840 2160` checks the final
+candidate and reference dispatches. For live timing, advance the game by 1/120 second per rendered frame.
+Offscreen runs measure throughput. A 120 Hz display is
+needed to check presentation pacing.
+
+### Reference implementations for the 4090
+
+NVIDIA's RTXPT v1.9 sample uses contribution feedback from the previous frame to choose lights for
+the next frame. It combines global power and feedback with a local sampler per screen tile, reprojected
+using surface depth and motion. Halo already evaluates eight light candidates per shading point, chooses
+one and tests its visibility. A comparison of feedback-guided selection can keep Halo's emitters, GGX
+response, live shadow rays and full-resolution image while changing how those candidates are chosen.
+The moving south-gate strip and the beach rifle exercise two different distributions of glossy light.
+See the [RTXPT lighting pipeline](https://github.com/NVIDIA-RTX/RTXPT/blob/main/Docs/Design.md)
+and the [RTXDI direct-light resampling guide](https://github.com/NVIDIA-RTX/RTXDI/blob/main/Doc/Integration.md).
+
+RTXPT also updates a world-space radiance cache from sparse paths. Nearby surfaces can reuse that
+estimate for indirect illumination. For Halo, compare cache updates around a moving actor, a muzzle
+flash and a door opening against the held reference. Brightness missing from the held reference
+also warrants inspecting the map's authored sources. Quake II RTX documents how its renderer
+identifies emissive surfaces and supplies materials for a game originally presented with lightmaps.
+See the [SHaRC integration guide](https://github.com/NVIDIA-RTX/RTXGI/blob/main/Docs/SharcGuide.md)
+and [Quake II RTX materials](https://github.com/NVIDIA/Q2RTX/blob/master/readme.md).
+
 ## The frame
 
 | Order | Lane | Output (slot) | What |
@@ -25,7 +191,7 @@ internal, DLSS Super Resolution), p90, on b30, a10 and a50.
 The formats and meanings are in `port/linux/vulkan/xgpu_vulkan_lt2.h`, which is the contract. The GPU side is
 `port/linux/vulkan/lt/lt2_common.glsl`.
 
-Rules every lane keeps:
+The shipping lt2 lanes follow these rules.
 
 - No ReSTIR, no radiance cache, no denoiser. Still light is baked, changing light is traced deterministically. DLSS
   Super Resolution alone must give a clean picture.

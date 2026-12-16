@@ -299,6 +299,10 @@ static int job_start(const unsigned char *bgra, uint16_t **halves, struct host_r
 	{
 		if (!*halves && !*later)
 			memcpy(job->bgra, bgra, bytes);
+		/* Assign before spawning so the worker thread cannot observe NULL
+		 * pointers if scheduled before the caller resumes. */
+		job->halves = *halves;
+		job->later = *later;
 		snprintf(job->part, part_size, "%s.part", path);
 		/* (the .part made now: the name taken, for the next picture of
 		this second, before its file is written) */
@@ -314,16 +318,19 @@ static int job_start(const unsigned char *bgra, uint16_t **halves, struct host_r
 	if (started)
 	{
 		/* (the thread's from now on) */
-		job->halves = *halves;
 		*halves = NULL;
-		job->later = *later;
 		*later = NULL;
 		writers.jobs[index] = job;
 		if (!writers.at_exit)
 			writers.at_exit = atexit(at_exit) == 0;
 	}
 	else if (job)
+	{
+		/* Keep caller ownership on failure so job_free does not double-free. */
+		job->halves = NULL;
+		job->later = NULL;
 		job_free(job);
+	}
 	SDL_UnlockMutex(lock);
 	return started;
 }

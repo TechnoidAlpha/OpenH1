@@ -119,6 +119,13 @@ enum contents
 #define BSP3D_TEST_PILL_EPSILON (1.f/4096.f)
 #define BSP2D_TEST_PILL_EPSILON (1.f/8192.f)
 
+/* port: software prefetch for BSP traversal descent */
+#if defined(__GNUC__) || defined(__clang__)
+#define COLLISION_BSP_PREFETCH(address) __builtin_prefetch((address), 0, 1)
+#else
+#define COLLISION_BSP_PREFETCH(address) ((void)0)
+#endif
+
 /* ---------- structures */
 
 struct collision_bsp_test_pill_new_context
@@ -1551,6 +1558,10 @@ static boolean collision_surface_test_point(
 	real_point2d const *point)
 {
 	struct collision_surface const *surface;
+	struct collision_edge const *edges = NULL;
+	struct collision_vertex const *vertices = NULL;
+	long vertex_count;
+	long first_edge_index;
 	long edge_index;
 	short edge_count = 0;
 
@@ -1563,7 +1574,8 @@ static boolean collision_surface_test_point(
 		&bsp->surfaces,
 		surface_index,
 		struct collision_surface);
-	if (!collision_surface_edge_ring_continues(bsp, surface->first_edge_index, 0))
+	first_edge_index = surface->first_edge_index;
+	if (!collision_surface_edge_ring_continues(bsp, first_edge_index, 0))
 	{
 		return FALSE;
 	}
@@ -1581,22 +1593,43 @@ static boolean collision_surface_test_point(
 		}
 	}
 
-	edge_index = surface->first_edge_index;
+	/* port: hoist edges and vertices base pointers when valid */
+	if (bsp->edges.address && bsp->edges.count > 0 &&
+		(!bsp->edges.definition || bsp->edges.definition->element_size == (long)sizeof(struct collision_edge)))
+	{
+		edges = (struct collision_edge const *)bsp->edges.address;
+	}
+	vertex_count = bsp->vertices.count;
+	if (bsp->vertices.address && vertex_count > 0 &&
+		(!bsp->vertices.definition || bsp->vertices.definition->element_size == (long)sizeof(struct collision_vertex)))
+	{
+		vertices = (struct collision_vertex const *)bsp->vertices.address;
+	}
+
+	edge_index = first_edge_index;
 	do
 	{
-		struct collision_edge const *edge = TAG_BLOCK_GET_ELEMENT(
-			&bsp->edges,
-			edge_index,
-			struct collision_edge);
+		struct collision_edge const *edge = edges ?
+			&edges[edge_index] :
+			TAG_BLOCK_GET_ELEMENT(
+				&bsp->edges,
+				edge_index,
+				struct collision_edge);
 		boolean const reverse = edge->surface_indices[1] == surface_index;
-		struct collision_vertex const *vertex0 = TAG_BLOCK_GET_ELEMENT(
-			&bsp->vertices,
-			edge->vertex_indices[reverse],
-			struct collision_vertex);
-		struct collision_vertex const *vertex1 = TAG_BLOCK_GET_ELEMENT(
-			&bsp->vertices,
-			edge->vertex_indices[!reverse],
-			struct collision_vertex);
+		long const v0 = edge->vertex_indices[reverse];
+		long const v1 = edge->vertex_indices[!reverse];
+		struct collision_vertex const *vertex0 = (vertices && (unsigned long)v0 < (unsigned long)vertex_count) ?
+			&vertices[v0] :
+			TAG_BLOCK_GET_ELEMENT(
+				&bsp->vertices,
+				v0,
+				struct collision_vertex);
+		struct collision_vertex const *vertex1 = (vertices && (unsigned long)v1 < (unsigned long)vertex_count) ?
+			&vertices[v1] :
+			TAG_BLOCK_GET_ELEMENT(
+				&bsp->vertices,
+				v1,
+				struct collision_vertex);
 		real_point2d point0;
 		real_point2d point1;
 		real_vector2d vector0;
@@ -1614,7 +1647,7 @@ static boolean collision_surface_test_point(
 
 		edge_index = edge->edge_indices[reverse];
 	}
-	while (edge_index != surface->first_edge_index &&
+	while (edge_index != first_edge_index &&
 		collision_surface_edge_ring_continues(bsp, edge_index, ++edge_count));
 
 	return TRUE;
@@ -1833,25 +1866,49 @@ static long collision_leaf_test_vector(
 		&bsp->leaves,
 		leaf_index,
 		struct collision_leaf);
+	struct bsp2d_reference const *references = NULL;
+	real_plane3d const *planes = NULL;
+	long reference_count = bsp->bsp2d_references.count;
+	long plane_count = bsp->bsp3d.planes.count;
+	long reference_end = leaf->first_bsp2d_reference_index + leaf->bsp2d_reference_count;
 	long reference_index;
+
+	/* port: hoist bsp2d_references and planes base pointers when valid */
+	if (bsp->bsp2d_references.address && reference_count > 0 &&
+		(!bsp->bsp2d_references.definition ||
+			bsp->bsp2d_references.definition->element_size == (long)sizeof(struct bsp2d_reference)))
+	{
+		references = (struct bsp2d_reference const *)bsp->bsp2d_references.address;
+	}
+	if (bsp->bsp3d.planes.address && plane_count > 0 &&
+		(!bsp->bsp3d.planes.definition ||
+			bsp->bsp3d.planes.definition->element_size == (long)sizeof(real_plane3d)))
+	{
+		planes = (real_plane3d const *)bsp->bsp3d.planes.address;
+	}
 
 	for (
 		reference_index = leaf->first_bsp2d_reference_index;
-		reference_index <
-			leaf->first_bsp2d_reference_index + leaf->bsp2d_reference_count;
+		reference_index < reference_end;
 		reference_index++)
 	{
-		struct bsp2d_reference const *reference = TAG_BLOCK_GET_ELEMENT(
-			&bsp->bsp2d_references,
-			reference_index,
-			struct bsp2d_reference);
+		struct bsp2d_reference const *reference =
+			(references && (unsigned long)reference_index < (unsigned long)reference_count) ?
+			&references[reference_index] :
+			TAG_BLOCK_GET_ELEMENT(
+				&bsp->bsp2d_references,
+				reference_index,
+				struct bsp2d_reference);
 
 		if ((reference->plane_designator & LONG_MAX) == plane_index)
 		{
-			real_plane3d const *plane = TAG_BLOCK_GET_ELEMENT(
-				&bsp->bsp3d.planes,
-				plane_index,
-				real_plane3d);
+			real_plane3d const *plane =
+				(planes && (unsigned long)plane_index < (unsigned long)plane_count) ?
+				&planes[plane_index] :
+				TAG_BLOCK_GET_ELEMENT(
+					&bsp->bsp3d.planes,
+					plane_index,
+					real_plane3d);
 			real absolute_i = fabs(plane->n.i);
 			real absolute_j = fabs(plane->n.j);
 			real absolute_k = fabs(plane->n.k);
@@ -2130,10 +2187,38 @@ static boolean collision_bsp_test_vector_recursive(
 	real t1,
 	short depth)
 {
-	if (!(node_index & LONG_MIN))
+	/* port: iterative tail-loop for single-side and far-child descent with
+	hoisted node/plane base pointers and exact left-to-right IEEE-754 order */
+	struct collision_bsp const *bsp = data->bsp;
+	struct bsp3d_node const *nodes = NULL;
+	real_plane3d const *planes = NULL;
+	long node_count = bsp->bsp3d.nodes.count;
+	long plane_count = bsp->bsp3d.planes.count;
+	real px = data->point->x;
+	real py = data->point->y;
+	real pz = data->point->z;
+	real vi = data->vector->i;
+	real vj = data->vector->j;
+	real vk = data->vector->k;
+
+	if (bsp->bsp3d.nodes.address && node_count > 0 &&
+		(!bsp->bsp3d.nodes.definition ||
+			bsp->bsp3d.nodes.definition->element_size == (long)sizeof(struct bsp3d_node)))
+	{
+		nodes = (struct bsp3d_node const *)bsp->bsp3d.nodes.address;
+	}
+	if (bsp->bsp3d.planes.address && plane_count > 0 &&
+		(!bsp->bsp3d.planes.definition ||
+			bsp->bsp3d.planes.definition->element_size == (long)sizeof(real_plane3d)))
+	{
+		planes = (real_plane3d const *)bsp->bsp3d.planes.address;
+	}
+
+	while (!(node_index & LONG_MIN))
 	{
 		struct bsp3d_node const *node;
 		real_plane3d const *plane;
+		long plane_index;
 		real distance;
 		real dot;
 		real distance0;
@@ -2143,20 +2228,26 @@ static boolean collision_bsp_test_vector_recursive(
 
 		/* port: (collision_bsp3d_enter_node: the test ends with no more
 		hits) */
-		if (!collision_bsp3d_enter_node(data->bsp, node_index, depth, &data->nodes_left))
+		if (!collision_bsp3d_enter_node(bsp, node_index, depth++, &data->nodes_left))
 		{
 			return FALSE;
 		}
-		node = TAG_BLOCK_GET_ELEMENT(
-			&data->bsp->bsp3d.nodes,
-			node_index,
-			struct bsp3d_node);
-		plane = TAG_BLOCK_GET_ELEMENT(
-			&data->bsp->bsp3d.planes,
-			node->plane_designator,
-			real_plane3d);
-		distance = plane3d_distance_to_point(plane, data->point);
-		dot = dot_product3d(data->vector, &plane->n);
+		node = nodes ?
+			&nodes[node_index] :
+			TAG_BLOCK_GET_ELEMENT(
+				&bsp->bsp3d.nodes,
+				node_index,
+				struct bsp3d_node);
+		plane_index = node->plane_designator;
+		plane = (planes && (unsigned long)plane_index < (unsigned long)plane_count) ?
+			&planes[plane_index] :
+			TAG_BLOCK_GET_ELEMENT(
+				&bsp->bsp3d.planes,
+				plane_index,
+				real_plane3d);
+		/* exact left-to-right order of plane3d_distance_to_point / dot_product3d */
+		distance = (px*plane->n.i + py*plane->n.j + pz*plane->n.k) - plane->d;
+		dot = vi*plane->n.i + vj*plane->n.j + vk*plane->n.k;
 		distance0 = dot*t0 + distance;
 		distance1 = dot*t1 + distance;
 		reaches_back = distance0 < 0.f || distance1 < 0.f;
@@ -2166,13 +2257,27 @@ static boolean collision_bsp_test_vector_recursive(
 		{
 			boolean front = dot > 0.f;
 			real t = -(distance/dot);
+			long near_child = node->children[!front];
+			long far_child = node->children[front];
+
+			if (nodes)
+			{
+				if (!(far_child & LONG_MIN) && far_child < node_count)
+				{
+					COLLISION_BSP_PREFETCH(&nodes[far_child]);
+				}
+				if (!(near_child & LONG_MIN) && near_child < node_count)
+				{
+					COLLISION_BSP_PREFETCH(&nodes[near_child]);
+				}
+			}
 
 			if (collision_bsp_test_vector_recursive(
 				data,
-				node->children[!front],
+				near_child,
 				t0,
 				t,
-				depth + 1))
+				depth))
 			{
 				return TRUE;
 			}
@@ -2180,28 +2285,19 @@ static boolean collision_bsp_test_vector_recursive(
 			{
 				return FALSE;
 			}
-			data->last_plane_index = node->plane_designator;
-			if (collision_bsp_test_vector_recursive(
-				data,
-				node->children[front],
-				t,
-				t1,
-				depth + 1))
-			{
-				return TRUE;
-			}
+			data->last_plane_index = plane_index;
+			t0 = t;
+			node_index = far_child;
+			continue;
 		}
-		else if (collision_bsp_test_vector_recursive(
-			data,
-			node->children[reaches_front],
-			t0,
-			t1,
-			depth + 1))
+
+		node_index = node->children[reaches_front];
+		if (nodes && !(node_index & LONG_MIN) && node_index < node_count)
 		{
-			return TRUE;
+			COLLISION_BSP_PREFETCH(&nodes[node_index]);
 		}
 	}
-	else
+
 	{
 		long leaf_index = NONE;
 		byte contents = _contents_solid;
@@ -2211,12 +2307,12 @@ static boolean collision_bsp_test_vector_recursive(
 		/* port: a leaf (from the map) that is no leaf is solid
 		(collision_bsp_valid_leaf) */
 		if (node_index != NONE &&
-			collision_bsp_valid_leaf(data->bsp, node_index & LONG_MAX))
+			collision_bsp_valid_leaf(bsp, node_index & LONG_MAX))
 		{
 			leaf_index = node_index & LONG_MAX;
 			contents = TEST_FLAG(
 				TAG_BLOCK_GET_ELEMENT(
-					&data->bsp->leaves,
+					&bsp->leaves,
 					leaf_index,
 					struct collision_leaf)->flags,
 				_collision_leaf_contains_two_sided_bit) ?
@@ -2253,7 +2349,7 @@ static boolean collision_bsp_test_vector_recursive(
 		if (test_leaf_index != NONE)
 		{
 			long surface_index = collision_leaf_test_vector(
-				data->bsp,
+				bsp,
 				data->breakable_surface_count,
 				data->breakable_surface_flags,
 				data->point,
@@ -2266,7 +2362,7 @@ static boolean collision_bsp_test_vector_recursive(
 			if (surface_index != NONE)
 			{
 				struct collision_surface const *surface = TAG_BLOCK_GET_ELEMENT(
-					&data->bsp->surfaces,
+					&bsp->surfaces,
 					surface_index,
 					struct collision_surface);
 
@@ -2276,10 +2372,13 @@ static boolean collision_bsp_test_vector_recursive(
 						!TEST_FLAG(data->flags, _collision_test_ignore_breakable_surfaces_bit)))
 				{
 					data->result->t = t0;
-					data->result->plane = TAG_BLOCK_GET_ELEMENT(
-						&data->bsp->bsp3d.planes,
-						data->last_plane_index,
-						real_plane3d);
+					data->result->plane =
+						(planes && (unsigned long)data->last_plane_index < (unsigned long)plane_count) ?
+						&planes[data->last_plane_index] :
+						TAG_BLOCK_GET_ELEMENT(
+							&bsp->bsp3d.planes,
+							data->last_plane_index,
+							real_plane3d);
 					data->result->surface_index = surface_index;
 					data->result->plane_designator = surface->plane_designator;
 					data->result->flags = surface->flags;

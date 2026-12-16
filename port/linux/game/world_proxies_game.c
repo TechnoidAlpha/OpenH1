@@ -27,6 +27,7 @@ object's node matrices, read inside the frame's render_interpolation pose
 #include "tag_files/tag_groups.h"
 
 #include "object_mesh.h"
+#include "world_ao.h"
 #include "world_proxies.h"
 #include "world_proxies_source.h"
 #include "world_rt.h"
@@ -37,6 +38,7 @@ object's node matrices, read inside the frame's render_interpolation pose
 
 int config_boolean(char const *name);
 unsigned long config_changes(void);
+boolean render_interpolation_object_node_matrices_ro(long object_index, real_matrix4x3 const **out_matrices);
 
 /* ---------- private code */
 
@@ -388,6 +390,7 @@ long world_proxies_source_instances(struct world_proxies_source_instance *instan
 {
 	/* workstream A's scene: the frame's objects as drawn */
 	struct world_scene_instance const *scene = world_scene_instances();
+	int sdf_active = (world_ao_mode() & WORLD_AO_FIELD) != 0;
 	long index, count = 0;
 
 	for (index = 0; scene && index < world_scene_instance_count() && count < maximum; index++)
@@ -395,15 +398,15 @@ long world_proxies_source_instances(struct world_proxies_source_instance *instan
 		/* (nor the static scenery whose field is on its way: it comes with
 		the field, faded in) */
 		if (scene[index].kind != _world_scene_instance_object || !object_occludes(scene[index].id) ||
-			object_static(scene[index].id, scene[index].definition, TRUE))
+			(sdf_active && object_static(scene[index].id, scene[index].definition, TRUE)))
 		{
 			continue;
 		}
 		instances[count].id = scene[index].id;
 		instances[count].definition = scene[index].definition;
-		instances[count].baked = object_baked(scene[index].id, scene[index].definition);
+		instances[count].baked = sdf_active ? object_baked(scene[index].id, scene[index].definition) : 0;
 		instances[count].still = world_rt_source_still(scene[index].id);
-		instances[count].field_awaited = world_sdf_object_awaited(scene[index].definition);
+		instances[count].field_awaited = sdf_active ? world_sdf_object_awaited(scene[index].definition) : 0;
 		instances[count].holder = object_holder(scene[index].id);
 		instances[count].held = instances[count].holder != NONE;
 		/* (a held one: its holder's, whose own it is) */
@@ -431,6 +434,57 @@ short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, sh
 	count = MIN(count, maximum);
 	for (node_index = 0; node_index < count; node_index++)
 		frame_from_matrix(&matrices[node_index], &frames[node_index]);
+	return count;
+}
+
+short world_proxies_source_node_count(long id)
+{
+	struct object_datum *object = (struct object_datum *)object_try_and_get(id);
+	short count;
+
+	if (!object)
+		return 0;
+	count = (short)(object->object.node_matrices.size / (short)sizeof(real_matrix4x3));
+	return count > 0 ? count : 0;
+}
+
+short world_proxies_source_node_transforms_ro(long id, float (*out)[3][4], short maximum)
+{
+	struct object_datum *object = (struct object_datum *)object_try_and_get(id);
+	real_matrix4x3 const *matrices = NULL;
+	short count, node_index;
+
+	if (!object)
+		return 0;
+	count = (short)(object->object.node_matrices.size / (short)sizeof(real_matrix4x3));
+	if (count <= 0)
+		return 0;
+	if (!render_interpolation_object_node_matrices_ro(id, &matrices))
+		return -1;
+	if (!matrices)
+		matrices = (real_matrix4x3 const *)object_header_block_get(id, &object->object.node_matrices);
+	if (!matrices)
+		return 0;
+	if (count > maximum)
+		count = maximum;
+	for (node_index = 0; node_index < count; node_index++)
+	{
+		real_matrix4x3 const *m = &matrices[node_index];
+		float s = m->scale;
+
+		out[node_index][0][0] = s * m->forward.i;
+		out[node_index][0][1] = s * m->left.i;
+		out[node_index][0][2] = s * m->up.i;
+		out[node_index][0][3] = m->position.x;
+		out[node_index][1][0] = s * m->forward.j;
+		out[node_index][1][1] = s * m->left.j;
+		out[node_index][1][2] = s * m->up.j;
+		out[node_index][1][3] = m->position.y;
+		out[node_index][2][0] = s * m->forward.k;
+		out[node_index][2][1] = s * m->left.k;
+		out[node_index][2][2] = s * m->up.k;
+		out[node_index][2][3] = m->position.z;
+	}
 	return count;
 }
 

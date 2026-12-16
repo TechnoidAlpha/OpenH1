@@ -1681,7 +1681,7 @@ static int room_tail_checks(void)
 			fold_tail_bus(chunk);
 			for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
 				for (k = 0; k < chunk; k++)
-					energy += (double)echo_bus[speaker][k] * echo_bus[speaker][k];
+					energy += 0.5 * (double)echo_bus[speaker][k] * echo_bus[speaker][k];
 			memset(echo_bus, 0, sizeof(echo_bus));
 		}
 		printf("the listener's room's tail, %.1f s: %.2f dB of the energy sent\n", decays[n], 10.0 * log10(energy));
@@ -1816,7 +1816,7 @@ static int room_sized_checks(void)
 			for (k = 0; k < chunk; k++)
 			{
 				for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-					energy[done + k] += echo_bus[speaker][k] * echo_bus[speaker][k];
+					energy[done + k] += 0.5f * echo_bus[speaker][k] * echo_bus[speaker][k];
 				heard[done + k] = echo_bus[0][k];
 			}
 			memset(echo_bus, 0, sizeof(echo_bus));
@@ -1863,7 +1863,6 @@ static int room_direction_checks(void)
 	for (n = 0; n < 2; n++)
 	{
 		unsigned long frames = OUTPUT_RATE, done, k;
-		int speaker;
 
 		memset(&room_tail, 0, sizeof(room_tail));
 		memset(&room_lines, 0, sizeof(room_lines));
@@ -1883,23 +1882,27 @@ static int room_direction_checks(void)
 			tail_run(&room_tail, chunk, TRUE);
 			fold_tail_bus(chunk);
 			for (k = 0; k < chunk; k++)
-				for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
-				{
-					double e = (double)echo_bus[speaker][k] * echo_bus[speaker][k];
+			{
+				float w = echo_bus[0][k], r = echo_bus[1][k], u = echo_bus[2][k], a = echo_bus[3][k];
 
-					totals[n] += e;
-					if (n && speaker == 0)
-						facing += e;
-					else if (n)
-						others += e / 5.0;
+				totals[n] += 0.5 * ((double)w * w + (double)r * r + (double)u * u + (double)a * a);
+				if (n)
+				{
+					/* FOA: +x cardioid vs -x cardioid (0.5*(W+R) vs 0.5*(W-R)), and R^2 vs (U^2+A^2)/2 */
+					double px = 0.5 * ((double)w + (double)r);
+					double nx = 0.5 * ((double)w - (double)r);
+
+					facing += px * px;
+					others += nx * nx;
 				}
+			}
 			memset(echo_bus, 0, sizeof(echo_bus));
 			memset(tail_bus, 0, sizeof(tail_bus));
 		}
 	}
 	printf("the room's tail half from +x: %.2f dB against all round, +x %.1f dB over each other way\n",
 		10.0 * log10(totals[1] / totals[0]), 10.0 * log10(facing / fmax(others, 1e-30)));
-	if (fabs(10.0 * log10(totals[1] / totals[0])) > 0.5 || facing < 4.0 * others)
+	if (fabs(10.0 * log10(totals[1] / totals[0])) > 0.5 || facing < 3.0 * others)
 	{
 		printf("FAILED: the directed room tail\n");
 		failures++;
@@ -1910,6 +1913,49 @@ static int room_direction_checks(void)
 	memset(tail_bus, 0, sizeof(tail_bus));
 	echo_bus_used = echo_bus_was_used = FALSE;
 	tail_bus_used = tail_bus_was_used = FALSE;
+	return failures;
+}
+
+/* upgrade #5: late_only bypasses the legacy Xbox I3DL2 reverb send even when
+late_area is 0 (e.g. open sky in inhouse mode), while keeping direct gain */
+static int late_only_checks(void)
+{
+	struct sdl_stream *stream = voice_make(OUTPUT_RATE);
+	struct voice_acoustic acoustic;
+	struct hrtf_parameters hrtf;
+	float left, right, pair[2], room_off = 0.0f, room_on = 0.0f, dlp, rlp;
+	BOOL hrtf_on;
+	int failures = 0;
+
+	memset(&acoustic, 0, sizeof(acoustic));
+	acoustic.on = TRUE;
+	acoustic.position[2] = 5.0f;
+	acoustic.direct = 0;
+	acoustic.direct_hf = 0;
+	acoustic.room = 0;
+	reverb_enabled = TRUE;
+	environment.lRoom = -1000;
+	environment.lRoomHF = 0;
+	stream->position[2] = 5.0f;
+	stream->minimum_distance = 1.0f;
+	stream->volume = 1.0f;
+	acoustic.late_only = FALSE;
+	dsound_sdl_stream_set_acoustic((LPDIRECTSOUNDSTREAM)stream, &acoustic);
+	stream->acoustic = stream->pending.acoustic;
+	voice_gains_spread(stream, &left, &right, pair, &room_off, &dlp, &rlp, &hrtf_on, &hrtf, NULL);
+	acoustic.late_only = TRUE;
+	dsound_sdl_stream_set_acoustic((LPDIRECTSOUNDSTREAM)stream, &acoustic);
+	stream->acoustic = stream->pending.acoustic;
+	voice_gains_spread(stream, &left, &right, pair, &room_on, &dlp, &rlp, &hrtf_on, &hrtf, NULL);
+	if (room_off <= 0.0f || room_on != 0.0f)
+	{
+		printf("FAILED: late_only I3DL2 bypass (off %.4f, on %.4f)\n", room_off, room_on);
+		failures++;
+	}
+	else
+		printf("late_only: I3DL2 send %.4f -> %.4f (bypassed)\n", room_off, room_on);
+	free(stream->mixing[0].samples);
+	free(stream);
 	return failures;
 }
 
@@ -2309,8 +2355,8 @@ static int nearest_compare(const struct acoustic_scene *scene, int rays, int gri
 
 	for (n = 0; n < rays; n++)
 	{
-		float from[3], to[3], fraction[2];
-		int found[2];
+		float from[3], to[3], fraction[2], trans[2][ACOUSTIC_BANDS];
+		int found[2], seg[2], first[2];
 
 		for (axis = 0; axis < 3; axis++)
 		{
@@ -2332,13 +2378,23 @@ static int nearest_compare(const struct acoustic_scene *scene, int rays, int gri
 			to[1] = from[1];
 		acoustic_nearest_simd = 0;
 		found[0] = acoustic_nearest(scene, from, to, &fraction[0]);
+		seg[0] = acoustic_segment(scene, from, to, 0, trans[0]);
+		first[0] = acoustic_segment(scene, from, to, 1, NULL);
 		acoustic_nearest_simd = 1;
 		found[1] = acoustic_nearest(scene, from, to, &fraction[1]);
+		seg[1] = acoustic_segment(scene, from, to, 0, trans[1]);
+		first[1] = acoustic_segment(scene, from, to, 1, NULL);
 		*hits += found[0] >= 0;
 		if (found[0] != found[1] || memcmp(&fraction[0], &fraction[1], sizeof(float)))
 		{
 			if (failures < 3)
 				printf("FAIL: nearest ray %d: %d %.9g / %d %.9g%c", n, found[0], fraction[0], found[1], fraction[1], 10);
+			failures++;
+		}
+		if (seg[0] != seg[1] || memcmp(trans[0], trans[1], sizeof(trans[0])) || first[0] != first[1])
+		{
+			if (failures < 3)
+				printf("FAIL: segment ray %d: %d/%d first %d/%d%c", n, seg[0], seg[1], first[0], first[1], 10);
 			failures++;
 		}
 	}
@@ -2437,6 +2493,151 @@ static int nearest_checks(void)
 		printf("FAIL: nearest (%d)%c", failures, 10);
 	acoustic_scene_dispose(&soup);
 	acoustic_scene_dispose(&grid);
+	return failures;
+}
+#endif
+
+#ifdef ACOUSTIC_DYNAMIC_OBBS
+/* dynamic OBB occlusion (direct path + self-occlusion guard) and early
+reflections off a rotated OBB via acoustic_nearest_surface */
+static int dynamic_obb_checks(void)
+{
+	struct acoustic_scene scene;
+	struct acoustic_obb obb;
+	struct acoustic_reflection reflections[ACOUSTIC_REFLECTIONS];
+	float c45 = 0.70710678f, s45 = 0.70710678f;
+	float from[3], to[3], trans[ACOUSTIC_BANDS], fraction, normal[3], point[3];
+	float expected_normal[3];
+	int material, hits, count, band, k, simd, found_obb_refl = 0, failures = 0;
+	int saved_inhouse = acoustic_inhouse;
+
+	memset(&scene, 0, sizeof(scene));
+	memset(&obb, 0, sizeof(obb));
+	/* a rotated thick metal panel (45 degrees around Y) at the origin */
+	set3(obb.centre, 0.0f, 1.0f, 0.0f);
+	set3(obb.axes[0], c45, 0.0f, -s45);
+	set3(obb.axes[1], 0.0f, 1.0f, 0.0f);
+	set3(obb.axes[2], s45, 0.0f, c45);
+	set3(obb.half, 0.5f, 3.0f, 3.0f);
+	obb.radius_sq = obb.half[0] * obb.half[0] + obb.half[1] * obb.half[1] + obb.half[2] * obb.half[2];
+	obb.material = ACOUSTIC_METAL_THICK;
+	scene.dynamic_obbs = &obb;
+	scene.dynamic_obb_count = 1;
+
+	/* 1. blocked ray through rotated OBB (both scalar and SIMD modes) */
+	set3(from, -3.0f, 1.0f, 3.0f);
+	set3(to, 3.0f, 1.0f, -3.0f);
+	for (simd = 0; simd < 2; simd++)
+	{
+		acoustic_nearest_simd = simd;
+		hits = acoustic_segment(&scene, from, to, 0, trans);
+		if (hits != 1)
+		{
+			printf("FAIL: dynamic OBB blocked hits=%d (simd=%d)%c", hits, simd, 10);
+			failures++;
+		}
+		for (band = 0; band < ACOUSTIC_BANDS; band++)
+		{
+			if (fabsf(trans[band] - acoustic_materials[ACOUSTIC_METAL_THICK].transmission[band]) > 1e-6f)
+			{
+				printf("FAIL: dynamic OBB trans[%d]=%.6f (simd=%d)%c", band, trans[band], simd, 10);
+				failures++;
+			}
+		}
+	}
+	acoustic_nearest_simd = 1;
+
+	/* ray missing to the side */
+	set3(from, -3.0f, 6.0f, 3.0f);
+	set3(to, 3.0f, 6.0f, -3.0f);
+	if (acoustic_segment(&scene, from, to, 0, trans) != 0)
+	{
+		printf("FAIL: dynamic OBB miss ray blocked%c", 10);
+		failures++;
+	}
+
+	/* 2. self-occlusion guard: origin inside OBB or endpoint inside OBB */
+	set3(from, 0.0f, 1.0f, 0.0f);
+	set3(to, 3.0f, 1.0f, -3.0f);
+	if (acoustic_segment(&scene, from, to, 0, trans) != 0)
+	{
+		printf("FAIL: dynamic OBB origin-inside self-occluded%c", 10);
+		failures++;
+	}
+	if (acoustic_segment(&scene, to, from, 0, trans) != 0)
+	{
+		printf("FAIL: dynamic OBB endpoint-inside self-occluded%c", 10);
+		failures++;
+	}
+
+	/* 3. acoustic_nearest_surface hits the rotated OBB with exact outward normal */
+	set3(from, 3.0f * c45, 1.0f, -3.0f * s45);
+	set3(to, -3.0f * c45, 1.0f, 3.0f * s45);
+	set3(expected_normal, c45, 0.0f, -s45);
+	if (!acoustic_nearest_surface(&scene, from, to, &fraction, normal, point, &material) ||
+		material != ACOUSTIC_METAL_THICK ||
+		fabsf(dot(normal, expected_normal) - 1.0f) > 1e-4f ||
+		fabsf(fraction - (2.5f / 6.0f)) > 1e-3f)
+	{
+		printf("FAIL: dynamic OBB nearest_surface mat=%d frac=%.4f n=(%.3f,%.3f,%.3f)%c",
+			material, fraction, normal[0], normal[1], normal[2], 10);
+		failures++;
+	}
+
+	/* 4. early reflection off the rotated OBB (including source close enough
+	that its mirror image falls inside the OBB) */
+	acoustic_inhouse = 1;
+	set3(from, 1.2f * c45, 1.0f, -1.2f * s45); /* listener 0.7 units in front of +axes[0] face */
+	set3(to, 0.8f * c45 + 0.5f * s45, 1.0f, -0.8f * s45 + 0.5f * c45); /* source 0.3 units in front (image inside OBB!) */
+	count = acoustic_early_reflections(&scene, to, from, reflections, ACOUSTIC_REFLECTIONS);
+	for (k = 0; k < count; k++)
+	{
+		if (reflections[k].delay > 0.0f && reflections[k].gain[1] > 0.1f)
+			found_obb_refl = 1;
+	}
+	if (!found_obb_refl)
+	{
+		printf("FAIL: no early reflection off rotated dynamic OBB (count=%d)%c", count, 10);
+		failures++;
+	}
+
+	/* 5. shut_doors_crossed guard: dynamic OBB in a shut doorway is not double-attenuated */
+	{
+		struct acoustic_scene door_scene;
+		struct acoustic_obb door_obb;
+		struct acoustic_path path;
+		float src[3] = { 1.2f, EAR_HEIGHT, 1.4f }, lst[3] = { -1.2f, EAR_HEIGHT, 1.4f };
+		float expected_mid, air[ACOUSTIC_BANDS];
+
+		two_rooms(&door_scene, FALSE, ACOUSTIC_STONE, TRUE);
+		door_scene.portals[0].open = 0;
+		acoustic_scene_routes_open(&door_scene);
+		memset(&door_obb, 0, sizeof(door_obb));
+		set3(door_obb.centre, 0.0f, 0.4f, 1.4f);
+		set3(door_obb.axes[0], 1.0f, 0.0f, 0.0f);
+		set3(door_obb.axes[1], 0.0f, 1.0f, 0.0f);
+		set3(door_obb.axes[2], 0.0f, 0.0f, 1.0f);
+		set3(door_obb.half, 0.05f, 0.45f, 0.3f);
+		door_obb.radius_sq = 0.05f * 0.05f + 0.45f * 0.45f + 0.3f * 0.3f;
+		door_obb.material = ACOUSTIC_METAL_THICK;
+		door_scene.dynamic_obbs = &door_obb;
+		door_scene.dynamic_obb_count = 1;
+		acoustic_propagate(&door_scene, src, SOURCE_RADIUS, lst, &path);
+		acoustic_air(distance_between(src, lst), air);
+		expected_mid = acoustic_materials[ACOUSTIC_METAL_THICK].transmission[1] * air[1];
+		if (fabsf(path.direct[1] - expected_mid) > 1e-4f)
+		{
+			printf("FAIL: dynamic OBB door double-attenuated direct=%.6f expected=%.6f%c",
+				path.direct[1], expected_mid, 10);
+			failures++;
+		}
+		acoustic_scene_dispose(&door_scene);
+	}
+
+	acoustic_inhouse = saved_inhouse;
+	printf("dynamic OBB: blocked, self-occlusion skip, rotated reflection (%d) ok%c", count, 10);
+	if (failures)
+		printf("FAIL: dynamic OBB (%d)%c", failures, 10);
 	return failures;
 }
 #endif
@@ -2915,10 +3116,16 @@ static int tail_ears_checks(void)
 
 			for (k = 0; k < chunk; k++)
 			{
+				static const float dirs[6][3] = {
+					{ 1.0f, 0.0f, 0.0f }, { -1.0f, 0.0f, 0.0f },
+					{ 0.0f, 1.0f, 0.0f }, { 0.0f, -1.0f, 0.0f },
+					{ 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.0f }
+				};
+
 				ears[2 * k] = ears[2 * k + 1] = 0.0f;
-				for (speaker = 0; speaker < ECHO_SPEAKERS; speaker++)
+				for (speaker = 0; speaker < 6; speaker++)
 				{
-					const float *d = echo_speaker_directions[speaker];
+					const float *d = dirs[speaker];
 					float horizontal = sqrtf(d[0] * d[0] + d[2] * d[2]);
 					float pan = horizontal > 1.0e-4f ? d[0] / horizontal * 0.75f : 0.0f, angle = (pan + 1.0f) * 0.25f * 3.14159265f;
 					float noise;
@@ -2995,7 +3202,12 @@ static int coupled_checks(void)
 			}
 			coupled_run(chunk);
 			for (k = 0; k < chunk; k++)
-				energy[done + k] = echo_bus[4][k] * echo_bus[4][k];
+			{
+				/* FOA: direction (0, 0, +1) encodes to W = tail, A = tail (echo_bus[0] & echo_bus[3]) */
+				float ahead = 0.5f * (echo_bus[0][k] + echo_bus[3][k]);
+
+				energy[done + k] = ahead * ahead;
+			}
 			memset(echo_bus, 0, sizeof(echo_bus));
 		}
 		fitted = decay_fit(energy, frames, 0, 30.0f);
@@ -4346,6 +4558,7 @@ static int checks(void)
 	failures += room_tail_checks();
 	failures += room_sized_checks();
 	failures += room_direction_checks();
+	failures += late_only_checks();
 	failures += tail_ears_checks();
 #ifdef ELEVATION_NOTCH_DEPTH
 	failures += elevation_cue_checks();
@@ -4367,6 +4580,9 @@ static int checks(void)
 #endif
 #ifdef ACOUSTIC_PACKED_FIELDS
 	failures += nearest_checks();
+#endif
+#ifdef ACOUSTIC_DYNAMIC_OBBS
+	failures += dynamic_obb_checks();
 #endif
 #ifdef ACOUSTIC_TURBULENCE_HIGH
 	failures += turbulence_checks();

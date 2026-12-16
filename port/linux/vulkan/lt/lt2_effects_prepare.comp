@@ -1,0 +1,156 @@
+#version 460
+
+// LT2_EFFECTS_PREPARE.COMP
+//
+// lt2, lane I (xgpu_vulkan_lt2_effects.c): GPU compute offload for per-frame
+// effect preparation. Given raw tile-patched quads and the CPU Morton-code
+// radix-sorted index list, each thread i < params.count:
+//   1. Gathers raw_quads[order[i]] into ordered_quads[i] (bit-exact 64-byte copy).
+//   2. Computes and writes its bounding sphere (middle.xyz, radius_sq) to spheres[i].
+//   3. Computes its exact world AABB (matching CPU effects_box()) for FACING,
+//      AXIAL, or FIXED orientation.
+//   4. Reduces each 8-thread cluster's AABB in shared memory (handling partial
+//      tail clusters when count % 8 != 0) and writes VkAabbPositionsKHR (6 floats)
+//      to aabbs[i >> 3].
+
+layout(local_size_x = 64) in;
+
+#define EFFECT_FACING 0u
+#define EFFECT_AXIAL  1u
+
+// struct xgpu_lt_effect (64 bytes, 16 words, std430 stride 64):
+//   w0: middle.xyz (float3), flags (uint)
+//   w1: along.xyz (float3), taper (float)
+//   w2: across.xyz (float3), uv_middle (uint)
+//   w3: uv_along, uv_across, colour[0], colour[1] (uvec4)
+struct EffectQuad
+{
+    uvec4 w0;
+    uvec4 w1;
+    uvec4 w2;
+    uvec4 w3;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer RawQuadsBuffer
+{
+    EffectQuad quads[];
+} raw_quads;
+
+layout(set = 0, binding = 1, std430) readonly buffer OrderBuffer
+{
+    uint indices[];
+} order_buf;
+
+layout(set = 0, binding = 2, std430) writeonly buffer OrderedQuadsBuffer
+{
+    EffectQuad quads[];
+} ordered_quads;
+
+layout(set = 0, binding = 3, std430) writeonly buffer SpheresBuffer
+{
+    vec4 spheres[];
+} spheres_buf;
+
+// Tightly packed VkAabbPositionsKHR (minX, minY, minZ, maxX, maxY, maxZ: 24 bytes/cluster)
+layout(set = 0, binding = 4, std430) writeonly buffer AabbsBuffer
+{
+    float vals[];
+} aabbs;
+
+layout(push_constant) uniform Params
+{
+    uint count;
+} params;
+
+shared vec3 s_min[64];
+shared vec3 s_max[64];
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid & 7u;
+
+    vec3 bmin = vec3(3.402823466e+38);
+    vec3 bmax = vec3(-3.402823466e+38);
+
+    if (i < params.count)
+    {
+        uint src_idx = order_buf.indices[i];
+        EffectQuad q = raw_quads.quads[src_idx];
+        ordered_quads.quads[i] = q;
+
+        vec3 middle = uintBitsToFloat(q.w0.xyz);
+        uint flags = q.w0.w;
+        vec3 along = uintBitsToFloat(q.w1.xyz);
+        float taper = uintBitsToFloat(q.w1.w);
+        vec3 across = uintBitsToFloat(q.w2.xyz);
+
+        float wide = 1.0 + abs(taper);
+        float along_sq = dot(along, along);
+        float across_sq = dot(across, across);
+        float twist = abs(dot(along, across)) * wide;
+        float radius_sq = along_sq + across_sq * (wide * wide) + 2.0 * twist;
+        spheres_buf.spheres[i] = vec4(middle, radius_sq);
+
+        uint kind = flags & 3u;
+        vec3 extent;
+        if (kind == EFFECT_FACING)
+        {
+            // Sphere about the middle holding every corner however it turns
+            extent = vec3(sqrt(max(radius_sq, 0.0)));
+        }
+        else if (kind == EFFECT_AXIAL)
+        {
+            // Capsule about the axis: its radius across it
+            float along_len = sqrt(along_sq);
+            float across_len = sqrt(across_sq) * wide;
+            vec3 share = along_len > 0.0 ? along / along_len : vec3(0.0);
+            extent = abs(along) + across_len * sqrt(max(vec3(1.0) - share * share, vec3(0.0)));
+        }
+        else
+        {
+            extent = abs(along) + abs(across) * wide;
+        }
+
+        bmin = middle - extent - 1.0e-3;
+        bmax = middle + extent + 1.0e-3;
+    }
+
+    s_min[lid] = bmin;
+    s_max[lid] = bmax;
+    barrier();
+
+    // Reduce each 8-thread cluster (lanes 0..7) in shared memory.
+    if (lane < 4u && i + 4u < params.count)
+    {
+        s_min[lid] = min(s_min[lid], s_min[lid + 4u]);
+        s_max[lid] = max(s_max[lid], s_max[lid + 4u]);
+    }
+    barrier();
+
+    if (lane < 2u && i + 2u < params.count)
+    {
+        s_min[lid] = min(s_min[lid], s_min[lid + 2u]);
+        s_max[lid] = max(s_max[lid], s_max[lid + 2u]);
+    }
+    barrier();
+
+    if (lane == 0u && i < params.count)
+    {
+        vec3 cmin = s_min[lid];
+        vec3 cmax = s_max[lid];
+        if (i + 1u < params.count)
+        {
+            cmin = min(cmin, s_min[lid + 1u]);
+            cmax = max(cmax, s_max[lid + 1u]);
+        }
+        uint base = (i >> 3u) * 6u;
+        aabbs.vals[base + 0u] = cmin.x;
+        aabbs.vals[base + 1u] = cmin.y;
+        aabbs.vals[base + 2u] = cmin.z;
+        aabbs.vals[base + 3u] = cmax.x;
+        aabbs.vals[base + 4u] = cmax.y;
+        aabbs.vals[base + 5u] = cmax.z;
+    }
+}

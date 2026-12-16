@@ -46,6 +46,7 @@ symbols in this file:
 /* port: port/linux/game/spartan_link.c: a feed of the HUD's Spartan link is drawn */
 boolean spartan_link_drawing(void);
 #include "shaders/shader_definitions.h"
+#include "cache/cache_files.h" /* port: (antenna_port_enumerate) */
 
 /* ---------- constants */
 
@@ -622,4 +623,17 @@ static void antenna_update(
 	}
 
 	return;
+}
+
+/* port: each antenna's sprite, as antenna_render_proper draws it (alpha-blended
+on the light grid), for a map's preparation (port/linux/game/render_enumerate.c) */
+void antenna_port_enumerate(
+	void (*draw)(long bitmap_group_index, struct shader_effect_definition const *shader))
+{
+	struct tag_iterator iterator;
+	long tag_index;
+
+	tag_iterator_new(&iterator, ANTENNA_TAG);
+	while ((tag_index = tag_iterator_next(&iterator)) != NONE)
+		draw(antenna_definition_get(tag_index)->texture.index, &global_shader_effect_alpha_blended);
 }

@@ -2908,6 +2908,13 @@ unsigned int host_caches(int what)
 
 /* the backend, set up for this process (once; host_main.c, before the
 guest starts, so that the command stream finds it) */
+#if !TARGET_OS_IPHONE
+static void metal_event_pump(void)
+{
+	SDL_PumpEvents();
+}
+#endif
+
 int host_metal_initialize(void)
 {
 	static int result = -1;
@@ -2954,6 +2961,9 @@ int host_metal_initialize(void)
 	{
 		host_memory_remapped = xgpu_metal_guest_remapped;
 		host_render_stream_set_backend(xgpu_metal_stream_backend());
+#if !TARGET_OS_IPHONE
+		host_render_stream_set_event_pump(metal_event_pump);
+#endif
 		xgpu_metal_stream_set_shaders(xgpu_metal_shaders());
 		host_render_record_set_shooter(xgpu_metal_stream_shot);
 		host_render_stream_set_screenshot_writer(host_screenshot_write);

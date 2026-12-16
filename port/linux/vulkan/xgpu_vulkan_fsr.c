@@ -476,9 +476,7 @@ static int context_make(VkCommandBuffer commands, struct fsr_context *context, u
 		{ IMAGE_DILATED_MOTION_VECTORS, 0, 1, VK_FORMAT_R16G16_SFLOAT },
 		{ IMAGE_DILATED_DEPTH, 0, 1, VK_FORMAT_R32_SFLOAT },
 		{ IMAGE_RECONSTRUCTED_DEPTH, 0, 1, VK_FORMAT_R32_UINT },
-		{ IMAGE_OUTPUT, 2, 1, VK_FORMAT_R16G16B16A16_SFLOAT },
 		{ IMAGE_REACTIVE, 0, 1, VK_FORMAT_R32_SFLOAT },
-		{ IMAGE_MOTION, 0, 1, VK_FORMAT_R16G16B16A16_SFLOAT },
 	};
 	uint32_t index;
 
@@ -494,10 +492,10 @@ static int context_make(VkCommandBuffer commands, struct fsr_context *context, u
 			made[index].levels))
 			break;
 	}
+	/* (IMAGE_OUTPUT and the split-screen staging copies IMAGE_COLOR/DEPTH/MOTION
+	are created lazily only when a frame cannot write/read the targets directly) */
 	if (index == sizeof(made) / sizeof(made[0]) &&
-		image_make(commands, &context->images[IMAGE_COLOR], color_format, source_width, source_height, 1) &&
-		image_make(commands, &context->images[IMAGE_OPAQUE], color_format, source_width, source_height, 1) &&
-		image_make(commands, &context->images[IMAGE_DEPTH], depth_format, source_width, source_height, 1))
+		image_make(commands, &context->images[IMAGE_OPAQUE], color_format, source_width, source_height, 1))
 	{
 		context->made = 1;
 		context->first = 1;
@@ -629,7 +627,7 @@ struct dispatch_state
 {
 	struct fsr_context *context;
 	int odd, reactive;
-	VkImageView color, depth, motion;
+	VkImageView color, depth, motion, output;
 	/* cbFSR3Upscaler, cbSPD, cbGenerateReactive, cbRCAS */
 	struct xgpu_vulkan_range blocks[4];
 };
@@ -677,7 +675,7 @@ static VkImageView resource_view(const struct dispatch_state *state, int kind, i
 		return images[IMAGE_INTERMEDIATE].view;
 	case XGPU_VULKAN_FSR_FARTHEST_DEPTH_MIP1: return images[IMAGE_FARTHEST_DEPTH_MIP1].view;
 	case XGPU_VULKAN_FSR_SHADING_CHANGE: return images[IMAGE_SHADING_CHANGE].view;
-	case XGPU_VULKAN_FSR_UPSCALED_OUTPUT: return images[IMAGE_OUTPUT].view;
+	case XGPU_VULKAN_FSR_UPSCALED_OUTPUT: return state->output;
 	case XGPU_VULKAN_FSR_AUTOREACTIVE: case XGPU_VULKAN_FSR_AUTOCOMPOSITION: return images[IMAGE_REACTIVE].view;
 	/* (the upscaled colour the accumulation wrote this frame) */
 	case XGPU_VULKAN_FSR_RCAS_INPUT: return images[odd ? IMAGE_UPSCALED_1 : IMAGE_UPSCALED_2].view;
@@ -909,6 +907,39 @@ int xgpu_vulkan_fsr_upscale(int window, const struct xgpu_vulkan_fsr_frame *fram
 	return done;
 }
 
+/* Whether FSR 3.1 can write rw_upscaled_output directly into frame->destination
+as a storage image (shaderStorageImageWriteWithoutFormat is required for FSR),
+eliminating the intermediate IMAGE_OUTPUT and post-pass blit/copy. */
+static int fsr_output_direct(const struct xgpu_vulkan_fsr_frame *frame,
+	const struct xgpu_vulkan_image_description *destination, int sharpen, int staged)
+{
+	VkFormat format;
+
+	if (!frame->destination || !destination)
+		return 0;
+	/* Avoid read/write aliasing when color and destination are the same image:
+	ACCUMULATE samples INPUT_COLOR while writing UPSCALED_OUTPUT unless inputs
+	were staged to scratch copies or RCAS writes UPSCALED_OUTPUT in a later pass
+	after ACCUMULATE_SHARPEN's barrier. */
+	if (frame->color == frame->destination && !staged && !sharpen)
+		return 0;
+	/* ACCUMULATE (8x8) and RCAS (16x16) write from (0, 0) without clipping the
+	bottom/right edges of a sub-rectangle; require the full image so out-of-bounds
+	writes are dropped by hardware and split-screen tiles are never clobbered. */
+	if (frame->destination_rectangle[0] != 0 || frame->destination_rectangle[1] != 0 ||
+		frame->destination_rectangle[2] != (int32_t)destination->width ||
+		frame->destination_rectangle[3] != (int32_t)destination->height)
+		return 0;
+	if (destination->type != XGPU_VULKAN_IMAGE_2D || destination->samples > 1 || destination->levels != 1 ||
+		destination->channels || !xgpu_vulkan_image_storage(frame->destination) ||
+		!xgpu_vulkan_image_view(frame->destination))
+		return 0;
+	format = xgpu_vulkan_image_format(frame->destination);
+	return format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R16G16B16A16_UNORM ||
+		format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM ||
+		format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
+
 static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 {
 	struct fsr_context *context = context_for(window);
@@ -923,7 +954,7 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 	VkImageBlit blit;
 	int32_t render[2], upscale[2];
 	uint32_t groups_x, groups_y, largest, mips, phases;
-	int staged, reset, hdr = frame->hdr != 0, ok = 1;
+	int staged, direct_output, reset, hdr = frame->hdr != 0, ok = 1;
 	/* (RCAS: only with a sharpness) */
 	int sharpen = frame->sharpness > 0.0f;
 	void *bytes;
@@ -984,8 +1015,43 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 	state.odd = (int)(context->frame & 1);
 	/* (the inputs: from the top left corner, where the passes read them) */
 	staged = frame->source[0] != 0 || frame->source[1] != 0;
+	direct_output = fsr_output_direct(frame, destination, sharpen, staged);
 	if (staged)
 	{
+		int made = 0;
+
+		if (!context->images[IMAGE_COLOR].image)
+		{
+			if (!image_make(commands, &context->images[IMAGE_COLOR], context->color_format, context->source_width,
+				context->source_height, 1))
+				ok = 0;
+			else
+				made = 1;
+		}
+		if (ok && !context->images[IMAGE_DEPTH].image)
+		{
+			if (!image_make(commands, &context->images[IMAGE_DEPTH], context->depth_format, context->source_width,
+				context->source_height, 1))
+				ok = 0;
+			else
+				made = 1;
+		}
+		if (ok && !context->images[IMAGE_MOTION].image)
+		{
+			if (!image_make(commands, &context->images[IMAGE_MOTION], VK_FORMAT_R16G16B16A16_SFLOAT,
+				context->source_width, context->source_height, 1))
+				ok = 0;
+			else
+				made = 1;
+		}
+		if (!ok)
+		{
+			xgpu_vulkan_outside_end(commands);
+			xgpu_vulkan_pass_owner(NULL);
+			return 0;
+		}
+		if (made)
+			memory_barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 		copy_to_corner(commands, xgpu_vulkan_image_handle(frame->color), VK_IMAGE_ASPECT_COLOR_BIT, frame->source,
 			&context->images[IMAGE_COLOR]);
 		copy_to_corner(commands, xgpu_vulkan_image_handle(frame->depth), VK_IMAGE_ASPECT_DEPTH_BIT, frame->source,
@@ -1001,6 +1067,22 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 		state.color = xgpu_vulkan_image_view(frame->color);
 		state.depth = xgpu_vulkan_image_view(frame->depth);
 		state.motion = xgpu_vulkan_image_view(frame->motion);
+	}
+	if (direct_output)
+	{
+		state.output = xgpu_vulkan_image_view(frame->destination);
+	}
+	else
+	{
+		if (!context->images[IMAGE_OUTPUT].image &&
+			!image_make(commands, &context->images[IMAGE_OUTPUT], VK_FORMAT_R16G16B16A16_SFLOAT,
+			context->destination_width, context->destination_height, 1))
+		{
+			xgpu_vulkan_outside_end(commands);
+			xgpu_vulkan_pass_owner(NULL);
+			return 0;
+		}
+		state.output = context->images[IMAGE_OUTPUT].view;
 	}
 	/* (the reactive mask where this frame's opaque view was kept, of the
 	same window) */
@@ -1114,23 +1196,46 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 		ok = ok && dispatch(commands, &state, hdr, XGPU_VULKAN_FSR_PASS_RCAS, ((uint32_t)upscale[0] + 15) / 16,
 			((uint32_t)upscale[1] + 15) / 16);
 
-	/* the output into the destination's rectangle (its format's: a blit) */
+	/* the output into the destination's rectangle (skipped when FSR wrote
+	directly into frame->destination as a storage image; exact copy when
+	formats match, blit only for format conversion) */
 	if (ok)
 	{
-		memory_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-		memset(&blit, 0, sizeof(blit));
-		blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
-		blit.srcOffsets[1].x = upscale[0];
-		blit.srcOffsets[1].y = upscale[1];
-		blit.srcOffsets[1].z = 1;
-		blit.dstOffsets[0].x = frame->destination_rectangle[0];
-		blit.dstOffsets[0].y = frame->destination_rectangle[1];
-		blit.dstOffsets[1].x = frame->destination_rectangle[2];
-		blit.dstOffsets[1].y = frame->destination_rectangle[3];
-		blit.dstOffsets[1].z = 1;
-		fsr.vkCmdBlitImage(commands, context->images[IMAGE_OUTPUT].image, VK_IMAGE_LAYOUT_GENERAL,
-			xgpu_vulkan_image_handle(frame->destination), VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+		if (!direct_output)
+		{
+			memory_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+			if (xgpu_vulkan_image_format(frame->destination) == context->images[IMAGE_OUTPUT].format)
+			{
+				VkImageCopy copy;
+
+				memset(&copy, 0, sizeof(copy));
+				copy.srcSubresource.aspectMask = copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				copy.srcSubresource.layerCount = copy.dstSubresource.layerCount = 1;
+				copy.dstOffset.x = frame->destination_rectangle[0];
+				copy.dstOffset.y = frame->destination_rectangle[1];
+				copy.extent.width = (uint32_t)upscale[0];
+				copy.extent.height = (uint32_t)upscale[1];
+				copy.extent.depth = 1;
+				fsr.vkCmdCopyImage(commands, context->images[IMAGE_OUTPUT].image, VK_IMAGE_LAYOUT_GENERAL,
+					xgpu_vulkan_image_handle(frame->destination), VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+			}
+			else
+			{
+				memset(&blit, 0, sizeof(blit));
+				blit.srcSubresource.aspectMask = blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 1;
+				blit.srcOffsets[1].x = upscale[0];
+				blit.srcOffsets[1].y = upscale[1];
+				blit.srcOffsets[1].z = 1;
+				blit.dstOffsets[0].x = frame->destination_rectangle[0];
+				blit.dstOffsets[0].y = frame->destination_rectangle[1];
+				blit.dstOffsets[1].x = frame->destination_rectangle[2];
+				blit.dstOffsets[1].y = frame->destination_rectangle[3];
+				blit.dstOffsets[1].z = 1;
+				fsr.vkCmdBlitImage(commands, context->images[IMAGE_OUTPUT].image, VK_IMAGE_LAYOUT_GENERAL,
+					xgpu_vulkan_image_handle(frame->destination), VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+			}
+		}
 		context->frame++;
 	}
 	else if (!fsr.failed_said)

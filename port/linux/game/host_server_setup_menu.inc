@@ -1,0 +1,1330 @@
+/* ---------- Host server setup (screens/host_server_setup.xml,
+docs/menu_screens.md): in place of server_settings_screen (and Lobby's GAME
+SETTINGS) under the new menu engine. Included by menu_functions.c after
+host_gametype_select_menu.inc.
+
+Consolidates Server, Voice & Chat, Map Share, Co-op, and all multiplayer
+gametype options (Rules, Player, Items, Vehicles, Team & HUD) into one tall
+smooth-scrolling tabbed screen using goat_settings.xml's plate control-table
+pattern. */
+
+#define HOST_SETUP_LOBBY_SCREEN "main_menu/multiplayer_type_select/lobby/lobby_screen"
+#define HOST_SETUP_MAX_ROWS 48
+
+enum
+{
+	HOST_SETUP_TAB_SERVER = 0,
+	HOST_SETUP_TAB_VOICE,
+	HOST_SETUP_TAB_MAP_SHARE,
+	HOST_SETUP_TAB_COOP,
+	HOST_SETUP_TAB_RULES,
+	HOST_SETUP_TAB_PLAYER,
+	HOST_SETUP_TAB_ITEMS,
+	HOST_SETUP_TAB_VEHICLES,
+	HOST_SETUP_TAB_TEAM,
+	NUMBER_OF_HOST_SETUP_TABS
+};
+
+enum
+{
+	HOST_SETUP_ROW_HEADING = 0,
+	HOST_SETUP_ROW_GAME_NAME,
+	HOST_SETUP_ROW_MAX_PLAYERS,
+	HOST_SETUP_ROW_GAME_MODE,
+	HOST_SETUP_ROW_LISTING,
+	HOST_SETUP_ROW_PASSWORD,
+	HOST_SETUP_ROW_INVITE,
+	HOST_SETUP_ROW_ENGINE,
+	HOST_SETUP_ROW_OPTION,
+	HOST_SETUP_ROW_SETTING,
+	HOST_SETUP_ROW_VEHICLE_PRESET,
+	HOST_SETUP_ROW_VEHICLE_COUNT
+};
+
+struct host_setup_row
+{
+	short kind;
+	char const *label;
+	char const *spinner;
+	char const *help;
+	short arg0;
+	short arg1;
+};
+
+static struct
+{
+	short tab;
+	short first;
+	short chosen;
+	short shown;
+	boolean refocus;
+	short refocus_target;
+	short editing_kind;
+	short row_count;
+	struct host_setup_row rows[HOST_SETUP_MAX_ROWS];
+} host_setup;
+
+static struct menu_scroll host_setup_scroll;
+static short host_setup_scroll_told = NONE;
+static float host_setup_scroll_pointer_was = -1.0f;
+
+static char const *const host_setup_tab_ids[NUMBER_OF_HOST_SETUP_TABS] =
+{
+	"server", "voice", "map_share", "coop", "rules", "player", "items", "vehicles", "team"
+};
+
+static char const *const host_setup_tab_titles[NUMBER_OF_HOST_SETUP_TABS] =
+{
+	"SERVER", "VOICE & CHAT", "MAP SHARE", "CO-OP", "RULES", "PLAYER", "ITEMS", "VEHICLES", "TEAM & HUD"
+};
+
+static boolean host_setup_tab_available(short tab)
+{
+	boolean coop = hosting_cooperative();
+	boolean local = server_settings_local_game();
+
+	switch (tab)
+	{
+	case HOST_SETUP_TAB_SERVER: return TRUE;
+	case HOST_SETUP_TAB_VOICE:
+	case HOST_SETUP_TAB_MAP_SHARE: return !local;
+	case HOST_SETUP_TAB_COOP: return coop;
+	case HOST_SETUP_TAB_RULES:
+	case HOST_SETUP_TAB_PLAYER:
+	case HOST_SETUP_TAB_ITEMS:
+	case HOST_SETUP_TAB_VEHICLES:
+	case HOST_SETUP_TAB_TEAM: return !coop;
+	default: return FALSE;
+	}
+}
+
+static void host_setup_row_add(short kind, char const *label, char const *spinner, char const *help, short arg0,
+	short arg1)
+{
+	struct host_setup_row *row;
+
+	if (host_setup.row_count >= HOST_SETUP_MAX_ROWS)
+		return;
+	row = &host_setup.rows[host_setup.row_count++];
+	row->kind = kind;
+	row->label = label;
+	row->spinner = spinner;
+	row->help = help;
+	row->arg0 = arg0;
+	row->arg1 = arg1;
+}
+
+static boolean host_setup_coop_mode_any(char const *want)
+{
+	return !strcmp(config_string("network.coop_enemies_mode"), want) ||
+		!strcmp(config_string("network.coop_pickups"), want) ||
+		!strcmp(config_string("network.coop_vehicles"), want);
+}
+
+static void host_setup_rows_build(void)
+{
+	struct game_variant *variant = edit_variant();
+	struct game_variant_options *options = edit_options();
+	boolean local = server_settings_local_game();
+	boolean internet = server_settings_internet_host();
+	boolean is_private = server_settings_private();
+
+	host_setup.row_count = 0;
+	if (!host_setup_tab_available(host_setup.tab))
+		host_setup.tab = HOST_SETUP_TAB_SERVER;
+
+	switch (host_setup.tab)
+	{
+	case HOST_SETUP_TAB_SERVER:
+		host_setup_row_add(HOST_SETUP_ROW_GAME_NAME, "GAME NAME", NULL,
+			"The name shown for this game in the server browser and LAN list. Press Enter or A to edit.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_MAX_PLAYERS, "MAXIMUM PLAYERS", NULL,
+			"Maximum number of players allowed in the game at one time.", 0, 0);
+		if (!local)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_GAME_MODE, "GAME MODE", NULL,
+				"GOAT H1 runs the modern netcode at 30, 60, or 120 Hz. Legacy matches classic 30 Hz OpenCE netcode.",
+				0, 0);
+		}
+		if (internet)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_LISTING, "LISTING", NULL,
+				"Public games appear in the server browser. Private games can only be joined via friends or invite link.",
+				0, 0);
+			if (!is_private)
+			{
+				host_setup_row_add(HOST_SETUP_ROW_PASSWORD, "PASSWORD", NULL,
+					"Optional password required to join a public internet game. Leave empty for no password.", 0, 0);
+			}
+		}
+		if (!local)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_INVITE, "INVITE LINK", NULL,
+				"Select to copy the invite link to the clipboard once the game has been started.", 0, 0);
+		}
+		break;
+
+	case HOST_SETUP_TAB_VOICE:
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "VOICE CHAT", "voice_mode_spinner",
+			"Controls who players can hear over in-game voice chat during a match.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "LOBBY VOICE", "voice_lobby_spinner",
+			"Allow players to talk over voice chat while waiting in the pre-game lobby.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "VOICE QUALITY", "voice_kbps_spinner",
+			"Opus voice bitrate per speaker. Higher bitrates sound clearer at higher bandwidth.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "PROXIMITY RANGE", "voice_proximity_spinner",
+			"Maximum distance at which proximity voice chat can be heard.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "VOTEKICK", "votekick_spinner",
+			"Allow players in the match to call votes to kick disruptive players.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "TEXT CHAT", "text_chat_spinner",
+			"Controls in-game text chat and whether clickable links are permitted.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "PINGS", "pings_spinner",
+			"Allow players to place tactical location pings for teammates.", 0, 0);
+		break;
+
+	case HOST_SETUP_TAB_MAP_SHARE:
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "MAP SHARING", "map_share_spinner",
+			"Automatically send custom maps to joining players who do not already have them.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "UPLOAD LIMIT", "map_share_upload_spinner",
+			"Maximum upload speed used when sharing custom maps with joining players.", 0, 0);
+		break;
+
+	case HOST_SETUP_TAB_COOP:
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "FRIENDLY FIRE", "coop_friendly_fire_spinner",
+			"Controls whether co-op teammates can damage each other.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "TEAM WIPE", "coop_team_wipe_spinner",
+			"What happens when all co-op players are dead at the same time.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "EXTRA ENEMIES", "coop_extra_enemies_spinner",
+			"Scale enemy encounters up for larger co-op squads.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "EXTRA PICKUPS", "coop_extra_pickups_spinner",
+			"Scale weapons, ammo, and health pickups for larger co-op squads.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "EXTRA VEHICLES", "coop_extra_vehicles_spinner",
+			"Scale vehicle spawns for larger co-op squads.", 0, 0);
+		if (host_setup_coop_mode_any("multiplier"))
+		{
+			host_setup_row_add(HOST_SETUP_ROW_SETTING, "MULTIPLIER", "coop_enemies_multiplier_spinner",
+				"Static spawn multiplier applied to options set to Static Multiplier.", 0, 0);
+		}
+		if (host_setup_coop_mode_any("per_player"))
+		{
+			host_setup_row_add(HOST_SETUP_ROW_SETTING, "PER PLAYER", "coop_enemies_per_player_spinner",
+				"Percentage added per extra player for options set to Per Player.", 0, 0);
+		}
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "PLAYER COLLISIONS", "coop_player_collisions_spinner",
+			"When off, co-op players pass through each other instead of blocking doorways.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "ALLY FRIENDLY FIRE", "coop_ally_friendly_fire_spinner",
+			"Controls whether players can injure friendly AI Marines.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "VEHICLE RIDING", "coop_vehicle_riding_spinner",
+			"Allow extra players to ride on Scorpion tank treads and vehicle hulls.", 0, 0);
+		break;
+
+	case HOST_SETUP_TAB_RULES:
+		if (!variant || !options)
+			break;
+		host_setup_row_add(HOST_SETUP_ROW_HEADING, "GAME RULES", NULL, NULL, 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_ENGINE, "GAME ENGINE", NULL,
+			"Base multiplayer game mode: Capture the Flag, Slayer, Oddball, King of the Hill, or Race.", 0, 0);
+		switch (variant->game_engine_index)
+		{
+		case game_engine_ctf:
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "ASSAULT", "assault_spinner",
+				"In Assault, carry your team's flag into the enemy base to score.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "SINGLE FLAG", "single_flag_spinner",
+				"One team defends while the other attacks for each round's time limit.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "FLAG MUST RESET", "flag_must_reset_spinner",
+				"Dropped flags must be returned to base before scoring, or reset automatically.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "FLAG AT HOME TO SCORE", "flag_at_home_spinner",
+				"Require your team's flag to be safely at base in order to capture.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "CAPTURES TO WIN", "captures_to_win_spinner",
+				"Number of flag captures required to win the match.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "KILLS SCORE", "kills_score_spinner",
+				"Award points for kills in addition to flag captures.", 0, 0);
+			if (variant->game_engine_variant.ctf.kills_score)
+			{
+				host_setup_row_add(HOST_SETUP_ROW_OPTION, "POINTS PER CAPTURE", "kills_per_capture_spinner",
+					"Number of points awarded for each flag capture when Kills Score is enabled.", 0, 0);
+			}
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TIME LIMIT", "time_limit_spinner",
+				"Match duration in minutes, or Unlimited.", 0, 0);
+			break;
+
+		case game_engine_slayer:
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "DEATH BONUS", "death_bonus_spinner",
+				"Grant a temporary speed boost to players after dying.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "KILL IN ORDER", "kill_penalty_spinner",
+				"Only score when killing your designated target.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "KILL PENALTY", "kill_in_order_spinner",
+				"Slow down players slightly each time they score a kill.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "KILLS TO WIN", "kills_to_win_spinner",
+				"Number of kills required to win the match.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TEAM PLAY", "team_play_spinner",
+				"Play on Red vs. Blue teams or Free for All.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TIME LIMIT", "time_limit_spinner",
+				"Match duration in minutes, or Unlimited.", 0, 0);
+			break;
+
+		case game_engine_oddball:
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TRAIT WITH BALL", "trait_with_ball_spinner",
+				"Special trait granted to the player carrying the skull.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TRAIT WITHOUT BALL", "trait_without_ball_spinner",
+				"Special trait granted to players not carrying a skull.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "SPEED WITH BALL", "speed_with_ball_spinner",
+				"Movement speed while carrying the skull.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "BALL TYPE", "ball_type_spinner",
+				"Normal Oddball, Reverse Tag, or Juggernaut scoring rules.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "RANDOM START", "random_start_spinner",
+				"Spawn the skull at a random location at the start of the match.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "BALL SPAWN COUNT", "ball_spawn_count_spinner",
+				"Number of skulls active on the map at once.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "SCORE TO WIN", "score_to_win_spinner",
+				"Minutes (or points) required to win the match.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TEAM PLAY", "team_play_spinner",
+				"Play on Red vs. Blue teams or Free for All.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TIME LIMIT", "time_limit_spinner",
+				"Match duration in minutes, or Unlimited.", 0, 0);
+			break;
+
+		case game_engine_king:
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "MOVING HILL", "koth_moving_hill_spinner",
+				"Relocate the hill periodically during the match.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "MULTI-HILL", "koth_multi_hill_spinner",
+				"Number of simultaneous hills active on the map.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "SCORE TO WIN", "koth_score_to_win_spinner",
+				"Minutes held inside the hill required to win.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TEAM PLAY", "koth_team_play_spinner",
+				"Play on Red vs. Blue teams or Free for All.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TIME LIMIT", "time_limit_spinner",
+				"Match duration in minutes, or Unlimited.", 0, 0);
+			break;
+
+		case game_engine_race:
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TEAM SCORING", "team_scoring_spinner",
+				"How team lap totals are calculated (Minimum, Maximum, or Sum).", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "RACE TYPE", "race_type_spinner",
+				"Hit checkpoints in order (Normal), any order, or Rally.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "LAPS TO WIN", "laps_to_win_spinner",
+				"Number of laps required to win the race.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TEAM PLAY", "team_play_spinner",
+				"Play on Red vs. Blue teams or Free for All.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TIME LIMIT", "time_limit_spinner",
+				"Match duration in minutes, or Unlimited.", 0, 0);
+			break;
+		}
+		host_setup_row_add(HOST_SETUP_ROW_HEADING, "GOAT H1 MODE", NULL, NULL, 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "SPECIAL MODE", "oce_mode_spinner",
+			"Enable GOAT H1 special modes (SWAT, Infection, Gun Game) on Slayer gametypes.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "HARDCORE", "oce_hardcore_spinner",
+			"Disables HUD elements and increases lethality for hardcore play.", 0, 0);
+		if (options->mode == _game_mode_infection)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "INITIAL ZOMBIES", "inf_zombies_spinner",
+				"Number of players selected as infected at the start of the round.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "ZOMBIE SPEED", "inf_speed_spinner",
+				"Movement speed percentage for infected players.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "SKULL DAMAGE", "inf_damage_spinner",
+				"Melee damage percentage for infected players.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "ZOMBIE RESPAWN", "inf_respawn_spinner",
+				"Respawn delay in seconds for infected players.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "COUNTDOWN", "inf_countdown_spinner",
+				"Delay in seconds before the first zombies are chosen.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "ZOMBIE SHIELDS", "inf_shields_spinner",
+				"Whether infected players spawn with energy shields.", 0, 0);
+		}
+		else if (options->mode == _game_mode_gun_game)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "WEAPON ORDER", "gg_order_spinner",
+				"Order in which players progress through the Gun Game weapon ladder.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "MELEE DEMOTES", "gg_melee_spinner",
+				"Demote victims down one weapon tier when killed by a melee attack.", 0, 0);
+		}
+		else if (options->mode == _game_mode_royale)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "BLEED OUT", "br_bleed_spinner",
+				"Seconds a downed player can wait before bleeding out.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "REVIVE TIME", "br_revive_spinner",
+				"Seconds required to revive a downed squadmate.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "GULAG", "br_gulag_spinner",
+				"Give eliminated players a 1v1 second chance in the Gulag.", 0, 0);
+		}
+		break;
+
+	case HOST_SETUP_TAB_PLAYER:
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "NUMBER OF LIVES", "number_of_lives_spinner",
+			"Lives per player before elimination, or Infinite.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "MAXIMUM HEALTH", "maximum_health_spinner",
+			"Percentage of normal player health.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "SHIELDS", "shields_spinner",
+			"Enable or disable recharging energy shields.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "RESPAWN TIME", "respawn_time_spinner",
+			"Base delay before respawning after death.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "RESPAWN TIME GROWTH", "respawn_time_growth_spinner",
+			"Extra respawn delay added each time a player dies.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "ODD MAN OUT", "odd_man_out_spinner",
+			"In team games, delay respawns when one team has fewer players.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "INVISIBLE PLAYERS", "invisible_players_spinner",
+			"Grant permanent active camouflage to all players.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "SUICIDE PENALTY", "suicide_penalty_spinner",
+			"Extra respawn delay added after committing suicide.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "AIM ASSIST", "aim_assist_spinner",
+			"Allow or block mouse-and-keyboard aim assist on this server.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_SETTING, "SHIELD EFFECTS", "shield_effects_spinner",
+			"Visual shield feedback shown on damaged players across all machines.", 0, 0);
+		break;
+
+	case HOST_SETUP_TAB_ITEMS:
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "INFINITE GRENADES", "item_options_infinite_grenades_spinner",
+			"Give every player an unlimited supply of grenades.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "LOADOUT", "loadout_spinner",
+			"Use a classic Weapon Set or pick exact Primary and Secondary starting weapons.", 0, 0);
+		if (options && options->loadout == _loadout_custom)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "PRIMARY WEAPON", "primary_weapon_spinner",
+				"Starting primary weapon for all players.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "SECONDARY WEAPON", "secondary_weapon_spinner",
+				"Starting secondary weapon for all players.", 0, 0);
+		}
+		else
+		{
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "WEAPON SET", "item_options_weapon_set_spinner",
+				"Which weapons spawn on the map and in players' hands.", 0, 0);
+		}
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "STARTING EQUIPMENT", "item_options_starting_equipment_spinner",
+			"Custom uses the weapon set's starting gear; Generic starts with Assault Rifle and Pistol.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "MAP WEAPONS", "map_weapons_spinner",
+			"Whether weapons placed on the map spawn normally or are removed.", 0, 0);
+		break;
+
+	case HOST_SETUP_TAB_VEHICLES:
+	{
+		static char const *const vehicle_labels[NUMBER_OF_VARIANT_VEHICLES] =
+		{
+			"WARTHOG", "GHOST", "SCORPION", "ROCKET WARTHOG", "BANSHEE", "GUN TURRET"
+		};
+		short side, v;
+
+		host_setup_row_add(HOST_SETUP_ROW_HEADING, "GENERAL", NULL, NULL, 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "VEHICLE RESPAWN TIME", "vehicles_respawn_spinner",
+			"How long before abandoned vehicles return to their starting positions.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "VEHICLE RIDING", "vehicle_riding_spinner",
+			"Allow players to ride on Scorpion tank treads and vehicle hulls.", 0, 0);
+		for (side = 0; side < 2; side++)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_HEADING, side == 0 ? "RED TEAM" : "BLUE TEAM", NULL, NULL, 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_VEHICLE_PRESET, "VEHICLE SET", NULL,
+				side == 0 ? "Vehicle spawn preset for Red Team (or all players in Free for All)." :
+				"Vehicle spawn preset for Blue Team.", side, 0);
+			for (v = 0; v < NUMBER_OF_VARIANT_VEHICLES; v++)
+			{
+				host_setup_row_add(HOST_SETUP_ROW_VEHICLE_COUNT, vehicle_labels[v], NULL,
+					"Maximum number of this vehicle to spawn for this team. Changing sets preset to Custom.", side, v);
+			}
+		}
+		break;
+	}
+
+	case HOST_SETUP_TAB_TEAM:
+		host_setup_row_add(HOST_SETUP_ROW_HEADING, "INDICATORS", NULL, NULL, 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "OBJECTIVES INDICATOR", "indicator_options_radar display_spinner",
+			"Show objectives on the motion tracker, as nav points, or hide them.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "PLAYERS ON RADAR", "indicator_options_players_on_radar_spinner",
+			"Show all moving players, teammates only, or no players on the motion tracker.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "FRIENDS ON SCREEN", "indicator_options_friends_on_screen_spinner",
+			"Display teammate arrows over friendly players on screen.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_HEADING, "TEAMPLAY", NULL, NULL, 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "FRIENDLY FIRE", "friendly_fire_spinner",
+			"Controls whether teammates can damage each other.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "FRIENDLY FIRE PENALTY", "friendly_fire_penalty_spinner",
+			"Extra respawn delay added after betraying a teammate.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "AUTO TEAM BALANCE", "autobalance_spinner",
+			"Automatically keep Red and Blue teams balanced in player count.", 0, 0);
+		host_setup_row_add(HOST_SETUP_ROW_OPTION, "FORCE TEAM SPAWNS", "force_team_spawns_spinner",
+			"Spawn each team on its own side of the map as in Capture the Flag.", 0, 0);
+		break;
+	}
+}
+
+/* Format display text for a gametype_options[] entry by spinner name and choice index */
+static void host_setup_option_text(struct gametype_option const *option, short index, char *out, unsigned long size)
+{
+	static char const *const mode_names[] = { "NONE", "SWAT", "INFECTION", "GUN GAME", "ROYALE" };
+	static char const *const gg_order_names[] = { "STRONGEST FIRST", "WEAKEST FIRST", "RANDOM" };
+	static char const *const weapon_set_names[] =
+	{
+		"NORMAL", "PISTOLS", "RIFLES", "PLASMA WEAPONS", "SNIPER", "NO SNIPING",
+		"ROCKET LAUNCHERS", "SHOTGUNS", "SHORT RANGE", "HUMAN", "COVENANT",
+		"CLASSIC", "HEAVY WEAPONS", "NO GRENADES"
+	};
+	static char const *const loadout_names[] = { "WEAPON SET", "CUSTOM" };
+	static char const *const loadout_weapons[] =
+	{
+		"NONE", "RANDOM", "ASSAULT RIFLE", "PISTOL", "SHOTGUN",
+		"SNIPER RIFLE", "ROCKET LAUNCHER", "PLASMA PISTOL", "PLASMA RIFLE", "NEEDLER"
+	};
+	static char const *const radar_display_names[] = { "MOTION TRACKER", "NAV POINTS", "NONE" };
+	static char const *const radar_players_names[] = { "ALL", "FRIENDS", "NONE" };
+	static char const *const single_flag_names[] = { "OFF", "1 MINUTE", "2 MINUTES", "3 MINUTES", "5 MINUTES", "10 MINUTES" };
+	static char const *const trait_names[] = { "NONE", "INVISIBLE", "EXTRA DAMAGE", "DAMAGE RESISTANT" };
+	static char const *const speed_names[] = { "NORMAL", "SLOW", "FAST" };
+	static char const *const ball_type_names[] = { "NORMAL", "REVERSE TAG", "JUGGERNAUT" };
+	static char const *const team_scoring_names[] = { "MINIMUM", "MAXIMUM", "SUM" };
+	static char const *const race_type_names[] = { "NORMAL", "ANY ORDER", "RALLY" };
+	static char const *const ff_names[] = { "OFF", "ON", "SHIELD ONLY", "EXPLOSIVES ONLY" };
+	static char const *const vehicle_respawn_names[] =
+	{
+		"NEVER", "30 SECONDS", "60 SECONDS", "90 SECONDS", "2 MINUTES", "3 MINUTES", "5 MINUTES"
+	};
+	long val;
+	char const *s = option->spinner;
+
+	index = (short)PIN(index, 0, option->count - 1);
+	val = option->values[index];
+
+	if (!strcmp(s, "oce_mode_spinner"))
+		snprintf(out, size, "%s", mode_names[PIN(index, 0, (short)NUMBEROF(mode_names) - 1)]);
+	else if (!strcmp(s, "oce_hardcore_spinner") || !strcmp(s, "inf_shields_spinner") ||
+		!strcmp(s, "gg_melee_spinner") || !strcmp(s, "br_gulag_spinner") ||
+		!strcmp(s, "autobalance_spinner") || !strcmp(s, "force_team_spawns_spinner") ||
+		!strcmp(s, "kills_score_spinner") || !strcmp(s, "vehicle_riding_spinner"))
+		snprintf(out, size, "%s", val ? "ON" : "OFF");
+	else if (!strcmp(s, "shields_spinner"))
+		snprintf(out, size, "%s", val ? "OFF" : "ON");
+	else if (!strcmp(s, "map_weapons_spinner"))
+		snprintf(out, size, "%s", val ? "NONE" : "NORMAL");
+	else if (!strcmp(s, "item_options_starting_equipment_spinner"))
+		snprintf(out, size, "%s", val ? "GENERIC" : "CUSTOM");
+	else if (!strcmp(s, "odd_man_out_spinner") || !strcmp(s, "invisible_players_spinner") ||
+		!strcmp(s, "item_options_infinite_grenades_spinner") || !strcmp(s, "indicator_options_friends_on_screen_spinner") ||
+		!strcmp(s, "assault_spinner") || !strcmp(s, "flag_must_reset_spinner") ||
+		!strcmp(s, "flag_at_home_spinner") || !strcmp(s, "koth_moving_hill_spinner") ||
+		!strcmp(s, "koth_team_play_spinner") || !strcmp(s, "random_start_spinner") ||
+		!strcmp(s, "team_play_spinner") || !strcmp(s, "kill_penalty_spinner"))
+		snprintf(out, size, "%s", val ? "YES" : "NO");
+	else if (!strcmp(s, "death_bonus_spinner") || !strcmp(s, "kill_in_order_spinner"))
+		snprintf(out, size, "%s", val ? "NO" : "YES");
+	else if (!strcmp(s, "inf_speed_spinner") || !strcmp(s, "inf_damage_spinner"))
+		snprintf(out, size, "%ld%%", val);
+	else if (!strcmp(s, "inf_respawn_spinner") || !strcmp(s, "inf_countdown_spinner") ||
+		!strcmp(s, "br_bleed_spinner") || !strcmp(s, "br_revive_spinner"))
+		snprintf(out, size, val == 0 ? "NONE" : "%ld SEC", val);
+	else if (!strcmp(s, "gg_order_spinner"))
+		snprintf(out, size, "%s", gg_order_names[PIN(index, 0, (short)NUMBEROF(gg_order_names) - 1)]);
+	else if (!strcmp(s, "number_of_lives_spinner"))
+		snprintf(out, size, val == 0 ? "INFINITE" : "%ld", val);
+	else if (!strcmp(s, "maximum_health_spinner"))
+		snprintf(out, size, "%ld%%", val * 10);
+	else if (!strcmp(s, "respawn_time_spinner") || !strcmp(s, "respawn_time_growth_spinner") ||
+		!strcmp(s, "suicide_penalty_spinner"))
+		snprintf(out, size, val == 0 ? "NONE" : "%ld SEC", val / 30);
+	else if (!strcmp(s, "friendly_fire_penalty_spinner"))
+		snprintf(out, size, val == 0 ? "NONE" : "%ld SEC", val);
+	else if (!strcmp(s, "item_options_weapon_set_spinner"))
+		snprintf(out, size, "%s", weapon_set_names[PIN(index, 0, (short)NUMBEROF(weapon_set_names) - 1)]);
+	else if (!strcmp(s, "loadout_spinner"))
+		snprintf(out, size, "%s", loadout_names[PIN(index, 0, (short)NUMBEROF(loadout_names) - 1)]);
+	else if (!strcmp(s, "primary_weapon_spinner") || !strcmp(s, "secondary_weapon_spinner"))
+		snprintf(out, size, "%s", loadout_weapons[PIN(index, 0, (short)NUMBEROF(loadout_weapons) - 1)]);
+	else if (!strcmp(s, "indicator_options_radar display_spinner"))
+		snprintf(out, size, "%s", radar_display_names[PIN(index, 0, (short)NUMBEROF(radar_display_names) - 1)]);
+	else if (!strcmp(s, "indicator_options_players_on_radar_spinner"))
+		snprintf(out, size, "%s", radar_players_names[PIN(index, 0, (short)NUMBEROF(radar_players_names) - 1)]);
+	else if (!strcmp(s, "single_flag_spinner"))
+		snprintf(out, size, "%s", single_flag_names[PIN(index, 0, (short)NUMBEROF(single_flag_names) - 1)]);
+	else if (!strcmp(s, "time_limit_spinner"))
+		snprintf(out, size, val == 0 ? "UNLIMITED" : "%ld MIN", val);
+	else if (!strcmp(s, "koth_multi_hill_spinner"))
+		snprintf(out, size, val == 0 ? "OFF" : "%ld HILLS", val);
+	else if (!strcmp(s, "trait_with_ball_spinner") || !strcmp(s, "trait_without_ball_spinner"))
+		snprintf(out, size, "%s", trait_names[PIN(index, 0, (short)NUMBEROF(trait_names) - 1)]);
+	else if (!strcmp(s, "speed_with_ball_spinner"))
+		snprintf(out, size, "%s", speed_names[PIN(index, 0, (short)NUMBEROF(speed_names) - 1)]);
+	else if (!strcmp(s, "ball_type_spinner"))
+		snprintf(out, size, "%s", ball_type_names[PIN(index, 0, (short)NUMBEROF(ball_type_names) - 1)]);
+	else if (!strcmp(s, "team_scoring_spinner"))
+		snprintf(out, size, "%s", team_scoring_names[PIN(index, 0, (short)NUMBEROF(team_scoring_names) - 1)]);
+	else if (!strcmp(s, "race_type_spinner"))
+		snprintf(out, size, "%s", race_type_names[PIN(index, 0, (short)NUMBEROF(race_type_names) - 1)]);
+	else if (!strcmp(s, "friendly_fire_spinner"))
+		snprintf(out, size, "%s", ff_names[PIN(index, 0, (short)NUMBEROF(ff_names) - 1)]);
+	else if (!strcmp(s, "vehicles_respawn_spinner"))
+		snprintf(out, size, "%s", vehicle_respawn_names[PIN(index, 0, (short)NUMBEROF(vehicle_respawn_names) - 1)]);
+	else
+		snprintf(out, size, "%ld", val);
+}
+
+/* Read the model's choice shown-text for a _option_setting spinner */
+static boolean host_setup_setting_info(char const *spinner, struct pc_menu_setting *out_setting,
+	char const **out_shown, short *out_index)
+{
+	struct halo_menu_model const *model = menu_engine_model();
+	struct gametype_option const *option = gametype_option_named(spinner);
+	long i;
+
+	if (!option || !gametype_option_setting(option, out_setting))
+		return FALSE;
+	*out_index = gametype_option_setting_index(option);
+	*out_shown = out_setting->values[*out_index];
+	for (i = 0; model && i < model->row_count; i++)
+	{
+		struct halo_menu_model_row const *row = &model->rows[i];
+		char const *leaf;
+
+		if (strcmp(row->kind, "node") || !row->setting)
+			continue;
+		leaf = strrchr(row->key, '/');
+		if (strcmp(leaf ? leaf + 1 : row->key, option->spinner))
+			continue;
+		if (*out_index >= 0 && *out_index < row->choice_count &&
+			model->choices[row->first_choice + *out_index].shown)
+		{
+			*out_shown = model->choices[row->first_choice + *out_index].shown;
+		}
+		break;
+	}
+	return TRUE;
+}
+
+static boolean host_setup_is_heading(short index)
+{
+	return index >= 0 && index < host_setup.row_count && host_setup.rows[index].kind == HOST_SETUP_ROW_HEADING;
+}
+
+static int host_setup_scroll_takes(void *data, short index)
+{
+	(void)data;
+	return index >= 0 && index < host_setup.row_count && !host_setup_is_heading(index);
+}
+
+static short host_setup_first_selectable(void)
+{
+	short i;
+
+	for (i = 0; i < host_setup.row_count; i++)
+	{
+		if (!host_setup_is_heading(i))
+			return i;
+	}
+	return 0;
+}
+
+static void host_setup_scroll_frame(struct menu_table_view *view)
+{
+	short count = host_setup.row_count;
+	short shown = view->shown;
+	short focus;
+	boolean take = view->focused != NONE || host_setup.refocus;
+
+	if (host_setup_scroll.step != view->step)
+		menu_scroll_init(&host_setup_scroll, count, view->step, view->window);
+	else
+		menu_scroll_resize(&host_setup_scroll, count, view->window);
+	host_setup_scroll.takes = host_setup_scroll_takes;
+	host_setup_scroll.takes_data = NULL;
+	if (host_setup.refocus)
+	{
+		short target = host_setup.refocus_target;
+
+		host_setup.refocus = FALSE;
+		if (count > 0)
+		{
+			target = (short)PIN(target, 0, count - 1);
+			if (!host_setup_scroll_takes(NULL, target))
+				target = host_setup_first_selectable();
+			host_setup_scroll.chosen = target;
+			menu_scroll_to(&host_setup_scroll, 0.0f);
+			menu_scroll_reveal(&host_setup_scroll, target);
+			host_setup_scroll.offset = host_setup_scroll.target;
+		}
+		else
+		{
+			host_setup_scroll.chosen = MENU_SCROLL_NONE;
+			host_setup_scroll.offset = host_setup_scroll.target = 0.0f;
+		}
+		host_setup_scroll_told = NONE;
+	}
+	else if (view->want != NONE && view->want >= 0 && view->want < count && host_setup_scroll_takes(NULL, view->want))
+	{
+		take = TRUE;
+		menu_scroll_device(&host_setup_scroll);
+		host_setup_scroll.chosen = view->want;
+		menu_scroll_reveal(&host_setup_scroll, view->want);
+	}
+	else if (view->focused != NONE && (short)(host_setup.first + view->focused) != host_setup_scroll_told &&
+		host_setup_scroll_takes(NULL, (short)(host_setup.first + view->focused)))
+	{
+		host_setup_scroll.chosen = (short)(host_setup.first + view->focused);
+	}
+	menu_scroll_tick(&host_setup_scroll, view->elapsed, !config_boolean("display.menu_smooth_scroll"));
+	host_setup_scroll.pointer_active = view->pointer >= 0.0f;
+	if (host_setup_scroll.pointer_active)
+	{
+		short was = host_setup_scroll.chosen;
+
+		host_setup_scroll.pointer_y = view->pointer;
+		menu_scroll_after_scroll(&host_setup_scroll, host_setup_scroll_takes, NULL);
+		if (host_setup_scroll.entered != MENU_SCROLL_NONE && view->pointer != host_setup_scroll_pointer_was)
+			ui_play_audio_feedback_sound(SOUND_CURSOR);
+		host_setup_scroll.entered = MENU_SCROLL_NONE;
+		if (host_setup_scroll.chosen != was && host_setup_scroll.chosen == host_setup_scroll.hover &&
+			view->pointer != host_setup_scroll_pointer_was)
+		{
+			menu_scroll_reveal(&host_setup_scroll, host_setup_scroll.chosen);
+		}
+	}
+	host_setup_scroll_pointer_was = view->pointer;
+	if (count && (host_setup_scroll.chosen == MENU_SCROLL_NONE || !host_setup_scroll_takes(NULL, host_setup_scroll.chosen)))
+		menu_scroll_step(&host_setup_scroll, 1, host_setup_scroll_takes, NULL);
+	host_setup.first = menu_scroll_first(&host_setup_scroll);
+	host_setup.chosen = count ?
+		(short)PIN(host_setup_scroll.chosen != MENU_SCROLL_NONE ? host_setup_scroll.chosen : 0, 0, count - 1) : 0;
+	host_setup.shown = shown;
+	focus = (short)PIN(host_setup.chosen - host_setup.first, 0, MAX(0, shown - 1));
+	host_setup_scroll_told = (short)(host_setup.first + focus);
+	if (take && count > 0)
+		view->focus = focus;
+	view->count = count;
+	view->first = host_setup.first;
+	view->chosen = count ? host_setup.chosen : NONE;
+	view->shift = menu_scroll_shift(&host_setup_scroll);
+	view->offset = host_setup_scroll.offset;
+	view->content = host_setup_scroll.content;
+}
+
+static int host_setup_scroll_step(short vertical)
+{
+	if (host_setup_scroll.step <= 0.0f)
+		return FALSE;
+	menu_scroll_device(&host_setup_scroll);
+	menu_scroll_step(&host_setup_scroll, vertical, host_setup_scroll_takes, NULL);
+	return TRUE;
+}
+
+static void host_setup_scroll_wheel(float notches)
+{
+	if (host_setup_scroll.step > 0.0f)
+		menu_scroll_wheel(&host_setup_scroll, notches, 1.0f);
+}
+
+static void host_setup_scroll_to(float offset)
+{
+	if (host_setup_scroll.step <= 0.0f)
+		return;
+	menu_scroll_to(&host_setup_scroll, offset);
+	host_setup_scroll.offset = host_setup_scroll.target;
+}
+
+static void host_setup_opened(void)
+{
+	if (!hosting_cooperative())
+		gametype_setup_begin();
+	if (!multiplayer.game_name[0] && player_ui_get_active_player_profile_index(0) != NONE)
+	{
+		struct player_profile profile;
+
+		player_ui_get_active_player_profile(0, &profile);
+		ustrncpy(multiplayer.game_name, profile.player_name, NUMBEROF(multiplayer.game_name) - 1);
+	}
+	p2p_set_hosting_public(multiplayer.mode == _multiplayer_mode_host_internet && !server_settings_private());
+	p2p_friends_set_game_closed(hosting_cooperative() && !strcmp(config_string("network.coop_join"), "invite"));
+	host_setup.tab = HOST_SETUP_TAB_SERVER;
+	host_setup.editing_kind = NONE;
+	host_setup_rows_build();
+	host_setup.refocus = TRUE;
+	host_setup.refocus_target = host_setup_first_selectable();
+}
+
+static void host_setup_update(struct menu_table_view *view)
+{
+	short shown = view->shown;
+	short focused = view->focused;
+	short count;
+
+	server_name_keyboard_closed();
+	if (!text_field_editing(NULL))
+		host_setup.editing_kind = NONE;
+	host_setup_rows_build();
+	if (view->step > 0.0f)
+	{
+		host_setup_scroll_frame(view);
+		return;
+	}
+	count = host_setup.row_count;
+	host_setup.shown = shown;
+	if (host_setup.refocus && shown > 0)
+	{
+		short target = count ? (short)PIN(host_setup.refocus_target, 0, count - 1) : 0;
+
+		host_setup.refocus = FALSE;
+		if (count && !host_setup_scroll_takes(NULL, target))
+			target = host_setup_first_selectable();
+		host_setup.chosen = target;
+		host_setup.first = (short)PIN(target, 0, MAX(0, count - shown));
+		if (count > 0)
+		{
+			focused = (short)(host_setup.chosen - host_setup.first);
+			view->focus = focused;
+		}
+	}
+	else if (view->want != NONE && view->want >= 0 && view->want < count && shown > 0)
+	{
+		host_setup.first = (short)PIN(host_setup.first, view->want - shown + 1, view->want);
+		focused = (short)(view->want - host_setup.first);
+		view->focus = focused;
+	}
+	if (focused != NONE && focused == shown - 1 && host_setup.first + shown < count && list_scrolls_at_end())
+	{
+		host_setup.first++;
+		view->focus = --focused;
+	}
+	else if (focused == 0 && host_setup.first > 0 && list_scrolls_at_end())
+	{
+		host_setup.first--;
+		view->focus = ++focused;
+	}
+	host_setup.first = (short)PIN(host_setup.first, 0, MAX(0, count - shown));
+	if (focused != NONE && host_setup.first + focused < count && !host_setup_is_heading((short)(host_setup.first + focused)))
+		host_setup.chosen = (short)(host_setup.first + focused);
+	host_setup.chosen = count ? (short)PIN(host_setup.chosen, 0, count - 1) : 0;
+	if (count && host_setup_is_heading(host_setup.chosen))
+		host_setup.chosen = host_setup_first_selectable();
+	view->count = count;
+	view->first = host_setup.first;
+	view->chosen = count ? host_setup.chosen : NONE;
+}
+
+static int host_setup_heading(short index, unsigned short *words, short size)
+{
+	if (!host_setup_is_heading(index))
+		return FALSE;
+	halo_menus_utf16(host_setup.rows[index].label, words, size);
+	return TRUE;
+}
+
+static void host_setup_cell(short index, char const *column, int focused, struct menu_table_cell *cell)
+{
+	static char const *const game_mode_labels[] = { "GOAT H1 30 HZ", "GOAT H1 60 HZ", "GOAT H1 120 HZ", "LEGACY (30 HZ)" };
+	static char const *const engine_labels[] = { "NONE", "CAPTURE THE FLAG", "SLAYER", "ODDBALL", "KING OF THE HILL", "RACE" };
+	static char const *const preset_labels[] =
+	{
+		"DEFAULT", "NONE", "WARTHOGS", "GHOSTS", "SCORPIONS",
+		"ROCKET WARTHOGS", "BANSHEES", "GUN TURRETS", "PC", "CUSTOM"
+	};
+	struct host_setup_row const *row;
+	char text[128];
+
+	(void)focused;
+	if (index < 0 || index >= host_setup.row_count || host_setup_is_heading(index))
+		return;
+	row = &host_setup.rows[index];
+	if (!strcmp(column, "label"))
+	{
+		halo_menus_utf16(row->label, cell->text, MENU_TABLE_TEXT_LENGTH);
+		return;
+	}
+	if (strcmp(column, "value"))
+		return;
+
+	text[0] = 0;
+	switch (row->kind)
+	{
+	case HOST_SETUP_ROW_GAME_NAME:
+		cell->opens = MENU_TABLE_OPENS_PLAIN;
+		if (host_setup.editing_kind == HOST_SETUP_ROW_GAME_NAME && text_field_editing(NULL))
+		{
+			cell->editing = TRUE;
+			return;
+		}
+		wide_to_text(multiplayer.game_name, text, sizeof(text));
+		if (!text[0])
+			snprintf(text, sizeof(text), "(UNNAMED)");
+		break;
+
+	case HOST_SETUP_ROW_MAX_PLAYERS:
+		snprintf(text, sizeof(text), "%d",
+			(int)maximum_players[PIN(*server_settings_maximum_players_index(), 0, NUMBEROF(maximum_players) - 1)]);
+		break;
+
+	case HOST_SETUP_ROW_GAME_MODE:
+		snprintf(text, sizeof(text), "%s",
+			game_mode_labels[PIN(server_settings_game_mode(), 0, (short)NUMBEROF(game_mode_labels) - 1)]);
+		break;
+
+	case HOST_SETUP_ROW_LISTING:
+		snprintf(text, sizeof(text), "%s", server_settings_private() ? "PRIVATE" : "PUBLIC");
+		break;
+
+	case HOST_SETUP_ROW_PASSWORD:
+	{
+		short i;
+
+		cell->opens = MENU_TABLE_OPENS_PLAIN;
+		if (host_setup.editing_kind == HOST_SETUP_ROW_PASSWORD && text_field_editing(NULL))
+		{
+			cell->editing = TRUE;
+			return;
+		}
+		for (i = 0; multiplayer.game_password[i] && i < (short)sizeof(text) - 1; i++)
+			text[i] = '*';
+		text[i] = 0;
+		if (!i)
+			snprintf(text, sizeof(text), "NONE");
+		break;
+	}
+
+	case HOST_SETUP_ROW_INVITE:
+		cell->opens = MENU_TABLE_OPENS_PLAIN;
+		if (multiplayer.mode != _multiplayer_mode_host_internet)
+			snprintf(text, sizeof(text), "LOCAL NETWORK ONLY");
+		else if (!config_boolean("network.online"))
+			snprintf(text, sizeof(text), "INTERNET PLAY OFF");
+		else if (p2p_invite_link(text, sizeof(text)))
+			snprintf(text, sizeof(text), "COPY LINK");
+		else
+			snprintf(text, sizeof(text), "AFTER START");
+		break;
+
+	case HOST_SETUP_ROW_ENGINE:
+	{
+		struct game_variant *variant = edit_variant();
+		long engine = variant ? PIN(variant->game_engine_index, 1, 5) : game_engine_slayer;
+
+		snprintf(text, sizeof(text), "%s", engine_labels[engine]);
+		break;
+	}
+
+	case HOST_SETUP_ROW_OPTION:
+	{
+		struct gametype_option const *option = gametype_option_named(row->spinner);
+		struct game_variant *variant = edit_variant();
+		struct game_variant_options *options = edit_options();
+
+		if (option && variant && options)
+		{
+			short idx = gametype_option_index(option, gametype_option_value(option, variant, options));
+
+			if (!strcmp(option->spinner, "oce_mode_spinner") && !royale_enabled() && idx >= option->count - 1)
+				idx = 0;
+			host_setup_option_text(option, idx, text, sizeof(text));
+		}
+		break;
+	}
+
+	case HOST_SETUP_ROW_SETTING:
+	{
+		struct pc_menu_setting setting;
+		char const *shown = NULL;
+		short idx = 0;
+
+		if (host_setup_setting_info(row->spinner, &setting, &shown, &idx) && shown)
+			snprintf(text, sizeof(text), "%s", shown);
+		break;
+	}
+
+	case HOST_SETUP_ROW_VEHICLE_PRESET:
+	{
+		struct game_variant_options *options = edit_options();
+
+		if (options)
+		{
+			byte set = options->vehicle_set[row->arg0];
+			short idx = set == VARIANT_VEHICLE_SET_CUSTOM ? VEHICLE_PRESET_CUSTOM :
+				set == VARIANT_VEHICLE_SET_PC ? VEHICLE_PRESET_PC : (short)MIN(set, VEHICLE_PRESET_PC - 1);
+
+			snprintf(text, sizeof(text), "%s", preset_labels[PIN(idx, 0, (short)NUMBEROF(preset_labels) - 1)]);
+		}
+		break;
+	}
+
+	case HOST_SETUP_ROW_VEHICLE_COUNT:
+	{
+		struct game_variant_options *options = edit_options();
+
+		if (options)
+		{
+			short cnt = (short)MIN(options->vehicle_counts[row->arg0][row->arg1], MAXIMUM_VARIANT_VEHICLE_COUNT);
+
+			if (cnt == 0)
+				snprintf(text, sizeof(text), "NONE");
+			else
+				snprintf(text, sizeof(text), "%d", (int)cnt);
+		}
+		break;
+	}
+	}
+	if (text[0])
+		halo_menus_utf16(text, cell->text, MENU_TABLE_TEXT_LENGTH);
+}
+
+struct menu_table_source const pc_menu_host_setup_source =
+{
+	host_setup_update, host_setup_heading, host_setup_cell, host_setup_opened, NULL,
+	host_setup_scroll_step, host_setup_scroll_wheel, host_setup_scroll_to, NULL, NULL
+};
+
+int pc_menu_host_setup_value(char const *name, char *value, unsigned long size)
+{
+	if (!value || !size)
+		return 0;
+	value[0] = 0;
+	if (!strcmp(name, "host_setup.detail"))
+	{
+		wchar_t type[ROW_TEXT_LENGTH];
+		char type_utf8[96];
+
+		if (hosting_cooperative())
+			snprintf(value, size, "CO-OP");
+		else
+		{
+			gametype_setup_type(type);
+			host_map_wide_to_utf8(type, type_utf8, sizeof(type_utf8), FALSE);
+			snprintf(value, size, "%s", type_utf8[0] ? type_utf8 : "MULTIPLAYER");
+		}
+		return 1;
+	}
+	if (!strcmp(name, "host_setup.tab"))
+	{
+		snprintf(value, size, "%s", host_setup_tab_ids[PIN(host_setup.tab, 0, NUMBER_OF_HOST_SETUP_TABS - 1)]);
+		return 1;
+	}
+	if (!strcmp(name, "host_setup.network"))
+		return !server_settings_local_game() ? (snprintf(value, size, "1"), 1) : 0;
+	if (!strcmp(name, "host_setup.coop"))
+		return hosting_cooperative() ? (snprintf(value, size, "1"), 1) : 0;
+	if (!strcmp(name, "host_setup.mp"))
+		return !hosting_cooperative() ? (snprintf(value, size, "1"), 1) : 0;
+	if (!strcmp(name, "host_setup.empty"))
+	{
+		snprintf(value, size, "No options available.");
+		return 1;
+	}
+	if (host_setup.chosen >= 0 && host_setup.chosen < host_setup.row_count && !host_setup_is_heading(host_setup.chosen))
+	{
+		struct host_setup_row const *row = &host_setup.rows[host_setup.chosen];
+
+		if (!strcmp(name, "host_setup.panel.title"))
+		{
+			snprintf(value, size, "%s", row->label ? row->label : "");
+			return value[0] != 0;
+		}
+		if (!strcmp(name, "host_setup.panel.meta"))
+		{
+			snprintf(value, size, "%s", host_setup_tab_titles[PIN(host_setup.tab, 0, NUMBER_OF_HOST_SETUP_TABS - 1)]);
+			return 1;
+		}
+		if (!strcmp(name, "host_setup.panel.help"))
+		{
+			if (row->kind == HOST_SETUP_ROW_INVITE)
+			{
+				char link[TEXT_FIELD_LENGTH];
+
+				if (multiplayer.mode != _multiplayer_mode_host_internet)
+					snprintf(value, size, "Local network game only. Start an Internet game to create an invite link.");
+				else if (!config_boolean("network.online"))
+					snprintf(value, size, "Internet play is turned off in Settings.");
+				else if (p2p_invite_link(link, sizeof(link)))
+					snprintf(value, size, "Press A or click to copy:\n%s", link);
+				else
+					snprintf(value, size, "The invite link is created once you start the game and enter the lobby.");
+				return 1;
+			}
+			snprintf(value, size, "%s", row->help ? row->help : "");
+			return value[0] != 0;
+		}
+	}
+	return 0;
+}
+
+static short host_setup_action_index(short row)
+{
+	if (row == NONE)
+		return host_setup.chosen;
+	if (!ui_widget_port_hover_focused() && !ui_widget_port_touch_menus() &&
+		(host_setup.chosen < host_setup.first || host_setup.chosen >= host_setup.first + host_setup.shown))
+	{
+		return host_setup.chosen;
+	}
+	return (short)(host_setup.first + row);
+}
+
+static boolean host_setup_step_row(struct widget_instance *widget, short index, short delta, boolean activate)
+{
+	struct host_setup_row const *row;
+
+	if (index < 0 || index >= host_setup.row_count || host_setup_is_heading(index))
+		return FALSE;
+	row = &host_setup.rows[index];
+
+	switch (row->kind)
+	{
+	case HOST_SETUP_ROW_GAME_NAME:
+		if (!activate)
+			return FALSE;
+		if (text_field_editing(NULL))
+		{
+			text_field_end(TRUE);
+			host_setup.editing_kind = NONE;
+			return TRUE;
+		}
+		if (!halo_keyboard_prompts() && !ui_widget_port_touch_menus() && !keyboard_active())
+		{
+			csmemcpy(server_name_keyboard.text, multiplayer.game_name, sizeof(server_name_keyboard.text));
+			server_name_keyboard.text[NUMBEROF(server_name_keyboard.text) - 1] = 0;
+			server_name_keyboard.up = keyboard_field_launch(server_name_keyboard.text,
+				(word)sizeof(server_name_keyboard.text), L"GAME NAME", L"The name the game shows in the lists of games");
+			if (server_name_keyboard.up)
+				return TRUE;
+		}
+		{
+			char text[TEXT_FIELD_LENGTH];
+
+			wide_to_text(multiplayer.game_name, text, sizeof(text));
+			text_field_begin(widget, text, NUMBEROF(multiplayer.game_name) - 1, game_name_done);
+			text_field.enter_ends = TRUE;
+			host_setup.editing_kind = HOST_SETUP_ROW_GAME_NAME;
+		}
+		return TRUE;
+
+	case HOST_SETUP_ROW_PASSWORD:
+		if (!activate)
+			return FALSE;
+		if (text_field_editing(NULL))
+		{
+			text_field_end(TRUE);
+			host_setup.editing_kind = NONE;
+			return TRUE;
+		}
+		if (keyboard_new() && !halo_keyboard_prompts() && !ui_widget_port_touch_menus() && !keyboard_active())
+		{
+			struct keyboard_request request;
+			short i;
+
+			for (i = 0; multiplayer.game_password[i] && i < PASSWORD_LENGTH; i++)
+				server_password_keyboard_text[i] = (wchar_t)(unsigned char)multiplayer.game_password[i];
+			server_password_keyboard_text[i] = 0;
+			memset(&request, 0, sizeof(request));
+			request.kind = KEYBOARD_FIELD;
+			request.local_player = NONE;
+			request.controller = NONE;
+			request.text = server_password_keyboard_text;
+			request.maximum = PASSWORD_LENGTH;
+			request.title = L"PASSWORD";
+			request.caption = L"The password players type to join";
+			request.masked = TRUE;
+			request.closed = server_password_keyboard_closed;
+			if (keyboard_open(&request))
+				return TRUE;
+		}
+		text_field_begin_masked(widget, multiplayer.game_password, PASSWORD_LENGTH, server_password_done);
+		text_field.enter_ends = TRUE;
+		host_setup.editing_kind = HOST_SETUP_ROW_PASSWORD;
+		return TRUE;
+
+	case HOST_SETUP_ROW_INVITE:
+		if (!activate)
+			return FALSE;
+		return invite_copy();
+
+	case HOST_SETUP_ROW_MAX_PLAYERS:
+	{
+		short *idx = server_settings_maximum_players_index();
+		short count = (short)NUMBEROF(maximum_players);
+
+		*idx = (short)((*idx + delta + count) % count);
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+
+	case HOST_SETUP_ROW_GAME_MODE:
+	{
+		short count = (short)NUMBEROF(server_settings_game_modes);
+		short next = (short)((server_settings_game_mode() + delta + count) % count);
+
+		server_settings_game_mode_set(next);
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+
+	case HOST_SETUP_ROW_LISTING:
+	{
+		boolean next_private = !server_settings_private();
+
+		if (next_private && host_setup.editing_kind == HOST_SETUP_ROW_PASSWORD && text_field_editing(NULL))
+		{
+			text_field_end(FALSE);
+			host_setup.editing_kind = NONE;
+		}
+		server_settings_private_set(next_private);
+		p2p_set_hosting_public(!next_private);
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+
+	case HOST_SETUP_ROW_ENGINE:
+	{
+		struct game_variant *variant = edit_variant();
+		long cur, next;
+
+		if (!variant)
+			return FALSE;
+		cur = PIN(variant->game_engine_index, 1, 5) - 1;
+		next = ((cur + delta + 5) % 5) + 1;
+		if (variant->game_engine_index != next)
+		{
+			csmemset(&variant->game_engine_variant, 0, sizeof(variant->game_engine_variant));
+			variant->game_engine_index = next;
+		}
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+
+	case HOST_SETUP_ROW_OPTION:
+	{
+		struct gametype_option const *option = gametype_option_named(row->spinner);
+		struct game_variant *variant = edit_variant();
+		struct game_variant_options *options = edit_options();
+		short count, idx, next;
+
+		if (!option || !variant || !options || option->count <= 0)
+			return FALSE;
+		count = option->count;
+		if (!strcmp(option->spinner, "oce_mode_spinner") && !royale_enabled())
+			count = (short)MAX(1, count - 1);
+		idx = gametype_option_index(option, gametype_option_value(option, variant, options));
+		if (idx >= count)
+			idx = 0;
+		next = (short)((idx + delta + count) % count);
+		gametype_option_value_set(option, option->values[next], variant, options);
+		if (!strcmp(option->spinner, "oce_mode_spinner") && variant->game_engine_index == game_engine_slayer)
+		{
+			if (options->mode == _game_mode_infection)
+				variant->universal_variant.teams = TRUE;
+			else if (options->mode == _game_mode_gun_game || options->mode == _game_mode_royale)
+				variant->universal_variant.teams = FALSE;
+		}
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+
+	case HOST_SETUP_ROW_SETTING:
+	{
+		struct pc_menu_setting setting;
+		char const *shown = NULL;
+		short idx = 0, next;
+
+		if (!host_setup_setting_info(row->spinner, &setting, &shown, &idx) || setting.value_count <= 0)
+			return FALSE;
+		next = (short)((idx + delta + setting.value_count) % setting.value_count);
+		if (next != idx && !setting_write(setting.setting, setting.values[next]))
+			platform_log("menus: could not set %s", setting.setting);
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+
+	case HOST_SETUP_ROW_VEHICLE_PRESET:
+	{
+		struct game_variant *variant = edit_variant();
+		struct game_variant_options *options = edit_options();
+		short side = row->arg0, cur, next;
+
+		if (!variant || !options)
+			return FALSE;
+		cur = options->vehicle_set[side] == VARIANT_VEHICLE_SET_CUSTOM ? VEHICLE_PRESET_CUSTOM :
+			options->vehicle_set[side] == VARIANT_VEHICLE_SET_PC ? VEHICLE_PRESET_PC :
+			(short)MIN(options->vehicle_set[side], VEHICLE_PRESET_PC - 1);
+		next = (short)((cur + delta + (VEHICLE_PRESET_CUSTOM + 1)) % (VEHICLE_PRESET_CUSTOM + 1));
+		options->vehicle_set[side] = next >= VEHICLE_PRESET_CUSTOM ? VARIANT_VEHICLE_SET_CUSTOM :
+			next == VEHICLE_PRESET_PC ? VARIANT_VEHICLE_SET_PC : (byte)next;
+		variant->universal_variant.vehicle_set = options->vehicle_set[0] <= 4 ? options->vehicle_set[0] : 0;
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+
+	case HOST_SETUP_ROW_VEHICLE_COUNT:
+	{
+		struct game_variant *variant = edit_variant();
+		struct game_variant_options *options = edit_options();
+		short side = row->arg0, v = row->arg1, count = MAXIMUM_VARIANT_VEHICLE_COUNT + 1, next;
+
+		if (!variant || !options)
+			return FALSE;
+		next = (short)((options->vehicle_counts[side][v] + delta + count) % count);
+		options->vehicle_counts[side][v] = (byte)next;
+		options->vehicle_set[side] = VARIANT_VEHICLE_SET_CUSTOM;
+		variant->universal_variant.vehicle_set = options->vehicle_set[0] <= 4 ? options->vehicle_set[0] : 0;
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		return TRUE;
+	}
+	}
+	return FALSE;
+}
+
+static boolean host_setup_switch_tab(short tab)
+{
+	if (!host_setup_tab_available(tab))
+		return FALSE;
+	if (text_field_editing(NULL))
+	{
+		text_field_end(TRUE);
+		host_setup.editing_kind = NONE;
+	}
+	if (host_setup.tab != tab)
+	{
+		host_setup.tab = tab;
+		host_setup_rows_build();
+		host_setup.refocus = TRUE;
+		host_setup.refocus_target = host_setup_first_selectable();
+	}
+	return TRUE;
+}
+
+int pc_menu_host_setup_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
+	int *deleted)
+{
+	boolean widget_deleted = FALSE;
+
+	*deleted = FALSE;
+	if (!strncmp(name, "host_setup tab ", 15))
+	{
+		char const *id = name + 15;
+		short i;
+
+		for (i = 0; i < NUMBER_OF_HOST_SETUP_TABS; i++)
+		{
+			if (!strcmp(id, host_setup_tab_ids[i]))
+				return host_setup_switch_tab(i);
+		}
+		return FALSE;
+	}
+	if (!strcmp(name, "host_setup back"))
+	{
+		if (text_field_editing(NULL))
+		{
+			text_field_end(FALSE);
+			host_setup.editing_kind = NONE;
+			ui_play_audio_feedback_sound(SOUND_BACK);
+			return TRUE;
+		}
+		gametype_setup_end();
+		menu_tags_back(widget, event, &widget_deleted);
+		*deleted = widget_deleted;
+		return TRUE;
+	}
+	if (!strcmp(name, "host_setup start"))
+	{
+		if (text_field_editing(NULL))
+		{
+			text_field_end(TRUE);
+			host_setup.editing_kind = NONE;
+		}
+		if (!server_start())
+			return FALSE;
+		menu_tags_open(widget, event, HOST_SETUP_LOBBY_SCREEN, &widget_deleted);
+		*deleted = widget_deleted;
+		return TRUE;
+	}
+	if (!strcmp(name, "host_setup row"))
+		return host_setup_step_row(widget, host_setup_action_index(row), 1, TRUE);
+	if (!strcmp(name, "host_setup left"))
+		return host_setup_step_row(widget, host_setup_action_index(row), -1, FALSE);
+	if (!strcmp(name, "host_setup right"))
+		return host_setup_step_row(widget, host_setup_action_index(row), 1, FALSE);
+	return FALSE;
+}

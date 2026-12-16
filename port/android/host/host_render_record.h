@@ -53,6 +53,19 @@ together, the events, each an event header and its bytes (an event may
 span blocks) */
 #define HOST_RENDER_RECORD_BLOCK (8u << 20)
 
+/* fixed 120-byte on-disk ring snapshot inside host_render_record_file, kept
+decoupled from the in-memory struct xgpu_stream_ring cache-line padding so
+struct xgpu_stream_ring is never written raw to disk and existing recordings
+stay readable */
+struct host_render_record_ring
+{
+	uint32_t magic, version, header_size;
+	uint32_t buffer, size;
+	uint32_t frames_in_flight;
+	uint32_t visibility, pipelines;
+	uint32_t reserved[22];
+};
+
 struct host_render_record_file
 {
 	uint32_t magic, version, header_size;
@@ -62,8 +75,11 @@ struct host_render_record_file
 	/* the ring's header (guest address) and what it held when the stream
 	began */
 	uint32_t ring_address;
-	struct xgpu_stream_ring ring;
+	struct host_render_record_ring ring;
 };
+
+_Static_assert(sizeof(struct host_render_record_ring) == 120, "host_render_record_ring's size");
+_Static_assert(sizeof(struct host_render_record_file) == 144, "host_render_record_file's size");
 
 /* a block's bytes (size of them) are stored as they are (stored = size),
 or compressed (LZ4, Apple's libcompression's COMPRESSION_LZ4) into stored */

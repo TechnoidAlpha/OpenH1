@@ -68,7 +68,7 @@ screen file's, set on each widget as the screen is made. -->
 	<!-- cards side by side: the d-pad, the stick and the wheel step them -->
 	<widget name="screens/cards" type="column_list" width="640" height="480" flags="pass_unhandled_to_focused_child left_right_tabs_items"/>
 	<!-- a card, as the campaign's mission cards: its frame lit while focused;
-	its picture, title and subtitle (in this order: menu_screen.c sets them) -->
+	its picture, title, subtitle and optional badge (in this order: menu_screen.c sets them) -->
 	<widget name="screens/card" width="158" height="240" bitmap="main_menu/campaign/card_158x240">
 		<on event="a" run="port screen do"/>
 		<on event="start" run="port screen do"/>
@@ -76,10 +76,12 @@ screen file's, set on each widget as the screen is made. -->
 		<child widget="screens/card_art"/>
 		<child widget="screens/card_title"/>
 		<child widget="screens/card_subtitle"/>
+		<child widget="screens/card_badge"/>
 	</widget>
 	<widget name="screens/card_art" left="6" top="6" width="146" height="119" bitmap="main_menu/campaign/art_146x119" radius="5"/>
 	<widget name="screens/card_title" type="text" left="6" top="132" width="146" height="34" font="ui\large_ui" color="#FF8DB6E6" align="center"/>
 	<widget name="screens/card_subtitle" type="text" left="10" top="172" width="138" height="60" font="ui\small_ui" color="#FF6F9CD0" align="center" text_flags="no_focus_test wrap"/>
+	<widget name="screens/card_badge" type="text" left="4" top="156" width="150" height="16" font="ui\small_ui" color="#FF66C2FF" align="center" text_flags="no_focus_test"/>
 	<!-- the focused item's hint, under it -->
 	<widget name="screens/hint" type="text" width="440" height="16" font="ui\small_ui" color="#FF6F9CD0" align="center" text_flags="no_focus_test"/>
 	<!-- the button bar at the foot of the screen: each button a prompt, its
@@ -456,9 +458,18 @@ picture, the line, the words for no rows) -->
 	<!-- Controller Layout's (screens/controller_layout.xml, as Button Remapping's Controller Layouts' EDIT BUTTONS ›
 	opens it: menu_functions.c's controller_layout_menu.inc), pausing the game as Settings' pages do -->
 	<widget name="screens/controller_layout" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
-	<!-- the NVIDIA DLSS add-on's (screens/dlss_addon.xml, as Frame Rate & Sync's NVIDIA DLSS rows open it:
-	port/linux/src/dlss_addon.c), pausing the game as Settings' pages do -->
-	<widget name="screens/dlss_addon" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
+	<!-- the first-run graphics preset picker (screens/visual_setup.xml: port/linux/game/visual_setup.c), over the
+	main menu on a fresh install; its three card preview pictures (4x of 146x119) -->
+	<widget name="screens/visual_setup" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>
+	<bitmap name="screens/visual_setup_pt">
+		<frame png="visual_setup/preview_pt.png" width="146" height="119"/>
+	</bitmap>
+	<bitmap name="screens/visual_setup_enhanced">
+		<frame png="visual_setup/preview_enhanced.png" width="146" height="119"/>
+	</bitmap>
+	<bitmap name="screens/visual_setup_classic">
+		<frame png="visual_setup/preview_classic.png" width="146" height="119"/>
+	</bitmap>
 	<!-- Settings' GAME DATA (screens/game_data.xml, as Mods' GAME DATA › opens it: port/linux/src/game_data_page.c),
 	pausing the game as Settings' pages do -->
 	<widget name="screens/game_data" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- First-run graphics preset picker (port/linux/game/visual_setup.c; stand-in screens/visual_setup).
+Opened once over the main menu on the first run when display.setup_completed is false. Offers PATH TRACING,
+ENHANCED and CLASSIC (2001 XBOX) as three large side-by-side preview cards, dynamically marking and focusing
+the recommended preset for the detected GPU. B / ESC dismisses and marks display.setup_completed true while
+keeping current settings. -->
+<screen name="visual_setup" back="visual_setup skip">
+	<header title="CHOOSE YOUR GRAPHICS" detail="{visual_setup.gpu}"/>
+	<space/>
+	<cards size="large" focus="{visual_setup.focus}" hint="{visual_setup.footer_note}">
+		<card id="classic" title="CLASSIC" badge="{visual_setup.classic.badge}" subtitle="{visual_setup.classic.subtitle}" picture="screens/visual_setup_classic" do="visual_setup select_classic"/>
+		<card id="enhanced" title="ENHANCED" badge="{visual_setup.enhanced.badge}" subtitle="{visual_setup.enhanced.subtitle}" picture="screens/visual_setup_enhanced" do="visual_setup select_enhanced"/>
+		<card id="pt" title="PATH TRACING" badge="{visual_setup.pt.badge}" subtitle="{visual_setup.pt.subtitle}" picture="screens/visual_setup_pt" do="visual_setup select_pt" disabled-if="visual_setup.pt.disabled"/>
+	</cards>
+	<space/>
+	<buttons>
+		<button key="accept" label="SELECT"/>
+		<button key="back" label="SKIP"/>
+	</buttons>
+</screen>

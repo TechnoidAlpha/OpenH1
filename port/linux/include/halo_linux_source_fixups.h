@@ -366,6 +366,9 @@ float halo_model_detail_scale(int level);
 /* whether display.model_detail is "stock" (port/linux/src/d3d8_gl.c), for
 each permutation's level (port/linux/game/model_detail.c) */
 int halo_model_detail_stock(void);
+/* distance scale for grass/pebble detail objects (port/linux/src/d3d8_device.c):
+2.5 on desktop with enhanced graphics or ray-traced lighting, 1.0 otherwise */
+float halo_detail_object_fade_scale(void);
 /* a meter's value as drawn on the object it is drawn on: a weapon's meter
 that shows its charge shows its heat when that is more, the plasma pistol's
 gauge (port/linux/game/weapon_gauge.c) */
@@ -430,6 +433,11 @@ the light pass's sky map alone: sent as HALO_TIMING_SKY_LIGHT, which the
 backend draws into the sky's capture and never to the screen
 (render_sky.c, where the view sees no sky; port/linux/src/d3d8_device.c) */
 void halo_sky_light_only(int on);
+/* 4K procedural atmospheric sky planets & moons (port/linux/game/sky_planets.c,
+port/linux/src/d3d8_device.c): query fitted params for a sky shader and bind
+them into draw_material[0..7] around its draw (NULL to clear) */
+int sky_planets_shader_params(const void *shader, float out_params[8]);
+void halo_sky_planet_draw(const float params[8]);
 /* (display.ray_traced_lighting) the sky render_sky draws for the light
 pass's sky light where the view sees none (lt_lights.c: the level's sky,
 the one its light list's suns are of), NONE where none is (the pass off,
@@ -692,5 +700,47 @@ int halo_linux_debug_camera_input(int *middle, int *up, int *down, float *wheel)
 rename(2), on Windows MoveFileEx's replace), both Xbox paths; FALSE if it
 could not (port/linux/src/xbox_files.c) */
 int platform_replace_file(const char *from, const char *to);
+
+/* whether the ray-traced lighting's compose pass owns the current view's
+opaque lighting (after world_ao_prepass_end, with HALO_PT_FAST_PATH != 0,
+not during map preparation / journal / manifest / HALO_LT_MATERIAL_CHECK /
+HALO_LT_SEND_COMPOSED), so redundant classic opaque structure and dynamic
+light passes can be skipped before encoding D3D8 calls
+(port/linux/src/d3d8_device.c) */
+int halo_world_rt_compose_owned(void);
+/* whether pure path tracing (HALO_PT=1) owns the current window's opaque
+surface lighting (either during the single pre-pass walk or after it), so
+opaque-only objects' classic 2001 Xbox CPU lighting in render_objects.c is
+unused by material_draw.frag and compose.frag (port/linux/src/d3d8_device.c) */
+int halo_world_rt_pt_opaque_lit(void);
+/* whether a tagged BSP lightmap draw during the world_ao pre-pass walk will
+be dropped by compose_left_out (its material draw supplies the pre-pass
+inputs instead), so the lightmap draw's D3D8/shader setup can be skipped
+early while keeping untagged shaders' twins intact
+(port/linux/src/d3d8_device.c) */
+int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation);
+/* injects a circular expanding water impact ripple into the live RT water wake
+ring buffer for projectile splashes and explosions near/in water
+(port/linux/game/world_rt_game.c); render-only, no-op when RT wakes are off */
+void halo_world_rt_water_impact(float x, float y, float z, float strength, float radius);
+/* injects a procedural 3D volumetric explosion / shockwave into the live RT
+blasts ring buffer for AOE detonations on land, air, and water
+(port/linux/game/world_rt_game.c); render-only */
+void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
+	char const *effect_name, char const *damage_name);
+/* render-only ray/segment and area-of-effect impulses against settled or awake
+ragdoll limbs (port/linux/game/ragdolls.c): wakes and kicks visible ragdolls
+whose simulated pose has drifted from Halo's frozen death-animation hitboxes
+without touching game state or network determinism */
+void ragdolls_note_ray_hit(union real_point3d const *origin, union real_vector3d const *delta,
+	float impulse, long source_object_index);
+void ragdolls_note_area_blast(union real_point3d const *origin, float radius, float falloff_radius,
+	float acceleration, long source_object_index);
+/* zero-copy large RT mesh handoff (port/linux/src/d3d8_device.c,
+xgpu_stream_encode.c): allocate an aligned buffer paired with the command
+stream's aside free, and transfer ownership directly into the stream without
+copying into the ring (id 0 discards/frees data without recording) */
+void *halo_world_ao_mesh_alloc(unsigned long size);
+void halo_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsigned long size);
 
 #endif

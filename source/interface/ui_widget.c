@@ -709,6 +709,7 @@ boolean menu_studio_note_field(wchar_t *line, long size);
 #include "mcc_menu_preview.h" /* port: port/linux/game/mcc_menu_preview.c */
 #include "mcc_menu_text.h" /* port: port/linux/game/mcc_menu_text.c */
 #include "mcc_maps.h" /* port: port/linux/game/mcc_maps.h */
+#include "photo_mode.h" /* port: photo mode */
 /* port: port/linux/game/menu_functions.c: a text's colour in place of its
 own (the server browser's pings) */
 boolean pc_menu_text_color(struct widget_instance *widget, real_argb_color *color);
@@ -2652,7 +2653,7 @@ void ui_widget_delete(
 			"widget pause counter out of whack");
 		if (--widget_globals.pause_game_time_count == 0)
 		{
-			if (game_time_get_paused())
+			if (game_time_get_paused() && !photo_mode_active()) /* port: photo mode */
 			{
 				game_time_set_paused(FALSE);
 				if (we_are_at_the_main_menu)
@@ -2663,7 +2664,7 @@ void ui_widget_delete(
 					game_time_start();
 				}
 			}
-			if (widget_globals.sound_paused == TRUE)
+			if (widget_globals.sound_paused == TRUE && !photo_mode_active()) /* port: photo mode */
 			{
 				sound_pause(FALSE);
 				widget_globals.sound_paused = FALSE;

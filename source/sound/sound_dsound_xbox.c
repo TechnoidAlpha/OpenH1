@@ -2155,6 +2155,7 @@ void dsound_port_set_channel_acoustic(
 					acoustic.direct= PIN(acoustic.direct+trim, DSBVOLUME_MIN, 0);
 					acoustic.direct_hf= PIN(acoustic.direct_hf+trim, DSBVOLUME_MIN, 0);
 					acoustic.late_trim= (real)trim;
+					acoustic.late_only= TRUE;
 					for (index= 0; index<acoustic.reflection_count; index++)
 					{
 						acoustic.reflection_gain[index]*= scale;
@@ -2171,6 +2172,29 @@ void dsound_port_set_channel_acoustic(
 		dsound_sdl_stream_set_acoustic(channel->stream, NULL);
 		dsound_port_formats.acoustic_on[channel_index]= FALSE;
 	}
+
+	return;
+}
+
+/* port: audio.propagation "inhouse" (upgrade #5): bypass the redundant 2001
+Xbox I3DL2 reverb send for this voice (e.g. open sky or 16-line FDN active) */
+void dsound_port_set_channel_late_only(
+	short virtual_channel_index,
+	boolean late_only)
+{
+	short channel_index= dsound_virtual_touch(virtual_channel_index);
+	struct sound_channel *channel;
+
+	if (channel_index==NONE)
+	{
+		return;
+	}
+	channel= channel_get(channel_index);
+	if (!channel->stream || !TEST_FLAG(channel->type_flags, _sound_channel_3d_bit))
+	{
+		return;
+	}
+	dsound_sdl_stream_set_late_only(channel->stream, late_only ? TRUE : FALSE);
 
 	return;
 }

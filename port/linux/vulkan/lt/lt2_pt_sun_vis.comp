@@ -1,0 +1,148 @@
+// LT2_PT_SUN_VIS.COMP
+//
+// Pure-PT procedural HDR optical sun corona & lens flare: 64-ray Vogel-spiral sun disk
+// visibility & transmittance pass (1 workgroup, 64 threads). Traces through the kept LT2
+// scene TLAS (opaque + alpha-tested foliage + first-person weapon rejection), smooths
+// temporally in a persistent 64-byte SSBO, and projects the sun onto screen coordinates.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
+#endif
+#define LT2_OWN uvec4 flags;
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#define LT2_DIRECT_NO_TILES
+#include "lt2_direct.glsl"
+
+layout(local_size_x = 64) in;
+
+#define LT2_SUN_FLARE_BUF   lt2_buffers[LT2_BUFFER_OWN_EFFECTS + 3].words
+#define LT2_MASK_VISIBILITY 0x13u
+#define LT2_SUN_FLARE_REACH 4096.0
+// Only narrow directional suns/moons (< ~19.5 deg diameter); excludes 20-50 deg sky fills.
+#define LT2_SUN_FLARE_MAX_DIAMETER 0.34
+
+shared vec4 s_vis[64];
+
+void main()
+{
+    uint tid = gl_LocalInvocationIndex;
+    bool reset = own.flags.x != 0u;
+
+    // Select the brightest narrow sun in the active sky that carries a lens_flare tag.
+    int best = -1;
+    float best_lum = 0.0;
+    int suns = min(lt2_sun_count(), 8);
+    for (int s = 0; s < suns; ++s)
+    {
+        if ((lt2_light_more(uint(s)).flags & LT2_LIGHT_FLAG_SUN_FLARE) == 0u)
+            continue;
+        Lt2Light sun = lt2_sun(s);
+        float lum = lt2_luminance(sun.colour.rgb);
+        if (lum > best_lum && sun.extent.x < LT2_SUN_FLARE_MAX_DIAMETER)
+        {
+            best_lum = lum;
+            best = s;
+        }
+    }
+
+    if (best < 0 || best_lum <= 1.0e-5)
+    {
+        if (tid == 0u)
+        {
+            for (uint k = 0u; k < 16u; ++k)
+                LT2_SUN_FLARE_BUF[k] = 0u;
+        }
+        return;
+    }
+
+    Lt2Light sun = lt2_sun(best);
+    Lt2LightMore more = lt2_light_more(uint(best));
+    vec3 sun_dir = normalize(sun.axis.xyz);
+    vec3 eye = pass.camera[0].xyz;
+
+    float along = 0.0;
+    vec2 screen = camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, sun_dir, 1.0, along);
+
+    // Smoothly fade out as the sun moves behind the camera or far past the viewport edges.
+    float edge_dist = max(abs(screen.x), abs(screen.y));
+    float on_screen = along > 0.05 ? smoothstep(2.1, 1.15, edge_dist) * smoothstep(0.05, 0.25, along) : 0.0;
+
+    vec3 sample_vis = vec3(0.0);
+    if (on_screen > 0.0)
+    {
+        // Optical disk radius (~0.46 deg minimum) so peeking past cliffs and pine needles
+        // transitions smoothly instead of binary popping.
+        float disk_rad = clamp(max(0.5 * sun.extent.x, 0.0082), 0.006, 0.024);
+        float r = sqrt((float(tid) + 0.5) / 64.0) * disk_rad;
+        float theta = float(tid) * 2.39996323; // golden angle
+        vec3 ray_dir = normalize(sun_dir + more.left * (cos(theta) * r) + more.up * (sin(theta) * r));
+
+        // Reject rays blocked by the first-person weapon in viewmodel projection.
+        bool fp_clear = true;
+        float fp_along;
+        vec2 fp_screen = camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+            ray_dir, 1.0, fp_along);
+        if (fp_along > 0.0)
+        {
+            float fp_t = pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+            vec3 fp_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+                fp_screen, fp_t));
+            if (!any(greaterThan(lt2_through(eye, fp_dir, 4.0, LT2_MASK_FIRST_PERSON, uvec3(LT2_SKIP_NONE)),
+                vec3(0.0))))
+                fp_clear = false;
+        }
+        if (fp_clear)
+            sample_vis = max(lt2_through(eye, ray_dir, LT2_SUN_FLARE_REACH, LT2_MASK_VISIBILITY,
+                uvec3(LT2_SKIP_NONE)), vec3(0.0));
+    }
+
+    s_vis[tid] = vec4(sample_vis, 0.0);
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    {
+        if (tid < stride)
+            s_vis[tid].rgb += s_vis[tid + stride].rgb;
+        barrier();
+    }
+
+    if (tid == 0u)
+    {
+        vec3 curr_vis = s_vis[0].rgb * (1.0 / 64.0);
+        vec3 prev_vis = reset ? curr_vis : uintBitsToFloat(uvec3(
+            LT2_SUN_FLARE_BUF[12], LT2_SUN_FLARE_BUF[13], LT2_SUN_FLARE_BUF[14]));
+        if (any(isnan(prev_vis)) || any(isinf(prev_vis)))
+            prev_vis = curr_vis;
+        vec3 smooth_vis = reset ? curr_vis : mix(prev_vis, curr_vis, 0.38);
+        float vis_scalar = clamp(max(smooth_vis.r, max(smooth_vis.g, smooth_vis.b)), 0.0, 1.0);
+
+        // Normalize sun hue and map physical irradiance cleanly into HDR flare intensity
+        // (warm golden sun on a30/b30 pops; dim directional lights fade out smoothly without a hard floor).
+        vec3 hue = sun.colour.rgb / max(best_lum, 1.0e-5);
+        float strength = smoothstep(0.06, 0.25, best_lum) * clamp(pow(best_lum, 0.42) * 0.42, 0.0, 1.15);
+        vec3 flare_col = hue * strength * smooth_vis;
+
+        LT2_SUN_FLARE_BUF[0] = floatBitsToUint(sun_dir.x);
+        LT2_SUN_FLARE_BUF[1] = floatBitsToUint(sun_dir.y);
+        LT2_SUN_FLARE_BUF[2] = floatBitsToUint(sun_dir.z);
+        LT2_SUN_FLARE_BUF[3] = floatBitsToUint(vis_scalar);
+
+        LT2_SUN_FLARE_BUF[4] = floatBitsToUint(flare_col.r);
+        LT2_SUN_FLARE_BUF[5] = floatBitsToUint(flare_col.g);
+        LT2_SUN_FLARE_BUF[6] = floatBitsToUint(flare_col.b);
+        LT2_SUN_FLARE_BUF[7] = floatBitsToUint(clamp(max(0.5 * sun.extent.x, 0.008), 0.006, 0.025));
+
+        LT2_SUN_FLARE_BUF[8] = floatBitsToUint(screen.x);
+        LT2_SUN_FLARE_BUF[9] = floatBitsToUint(screen.y);
+        LT2_SUN_FLARE_BUF[10] = floatBitsToUint(on_screen);
+        LT2_SUN_FLARE_BUF[11] = floatBitsToUint(along);
+
+        LT2_SUN_FLARE_BUF[12] = floatBitsToUint(smooth_vis.r);
+        LT2_SUN_FLARE_BUF[13] = floatBitsToUint(smooth_vis.g);
+        LT2_SUN_FLARE_BUF[14] = floatBitsToUint(smooth_vis.b);
+        LT2_SUN_FLARE_BUF[15] = floatBitsToUint(vis_scalar);
+    }
+}

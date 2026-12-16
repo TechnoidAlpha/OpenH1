@@ -69,6 +69,8 @@
 #define LT2_REFLECT_LIGHTS_SHADOWED 1
 // each pixel's reflection anchored to classic's cube term there (lt2_reflect_pixel.glsl; HALO_LT2_REFLECT_ANCHOR=0 off)
 #define LT2_REFLECT_ANCHOR 16u
+// pure path-traced mode: SHaRC radiance cache is live in LT2_BUFFER_OWN_STILL + 0 (no bake/probes)
+#define LT2_REFLECT_PT_SHARC 32u
 // the debug views: the selection (green chosen; red a specular lobe below the threshold; blue a specular albedo but no
 // lobe in the guides), the reflection as traced before the compose's product, the hits' kinds (green the structure lit
 // by the bake, red the structure not, cyan an object lit by the probes, magenta an object not, blue the sky, yellow a
@@ -126,6 +128,15 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 // body too: a mirror shows the player); from the weapon's pixels, which start inside that body, not the body
 #define LT2_MASK_REFLECTIONS 0x1Bu
 #define LT2_MASK_AO 0x13u
+#ifndef LT2_PATH_MASK_PLAYER
+#define LT2_PATH_MASK_PLAYER 0x08u
+#endif
+// Frosted/forward glass reflections omit the viewer's own 3P skinned body (LT2_PATH_MASK_PLAYER)
+// so glass in front of the player does not flicker as the camera/body shifts behind it.
+#define LT2_MASK_REFLECTIONS_GLASS (LT2_MASK_REFLECTIONS & ~LT2_PATH_MASK_PLAYER)
+#ifndef LT2_PATH_MASK_GLOW
+#define LT2_PATH_MASK_GLOW 0x20u
+#endif
 // (the suns' shadow rays: the structure, the objects, the viewer's body; not a shadowless object: RT_MASK_SUN)
 #define LT2_MASK_SUN 0x0Bu
 // how far a reflection's ray and a sun's shadow ray go (world units): past any BSP, so one ray decides a hit or the
@@ -144,6 +155,7 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 // (the sky map's layout and its octahedral square; its texels read here from the slot, not its own binding)
 #include "sky.glsl"
 #include "lt2_effects.glsl"
+#include "lt2_pt_sharc.glsl"
 
 float lt2_luminance(vec3 c)
 {
@@ -157,32 +169,50 @@ vec3 unfold(vec2 e)
     return lt2_unfold(e);
 }
 
-// a ray cone's footprint on a triangle (lt/e1.frag's cone_footprint)
+// JCGT 2021 principal-axis ray-cone ellipse projection (k1/k2 dot-product form for low VGPR count).
+// Aligns textureGrad() major/minor differentials with the grazing ellipse so hardware 16x AF stays sharp
+// in traced glass, water, and specular reflections.
 void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
 {
     dx = dy = vec2(0.0);
     vec3 plane = cross(e1, e2);
-    float area = dot(plane, plane), facing = dot(d, plane);
-    if (area < 1.0e-24 || abs(facing) < 1.0e-20)
+    float area = dot(plane, plane);
+    if (area < 1.0e-24)
         return;
-    float s = d.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + d.z), c = d.x * d.y * a;
-    vec3 across[2] = vec3[2](vec3(1.0 + s * d.x * d.x * a, s * c, -s * d.x), vec3(c, s + d.y * d.y * a, -d.y));
-    vec2 duv[2];
-    for (int k = 0; k < 2; k++)
+    float inv_len = inversesqrt(area);
+    vec3 n_p = plane * inv_len;
+    float dn = dot(d, n_p);
+    float cos_t = abs(dn);
+    if (cos_t < 1.0e-10)
+        return;
+    vec3 proj = d - dn * n_p;
+    float p2 = dot(proj, proj);
+    vec3 t_maj, t_min;
+    if (p2 > 1.0e-12)
     {
-        vec3 v = across[k] * wide;
-        v -= d * (dot(v, plane) / facing);
-        float wy = dot(cross(v, e2), plane) / area, wz = dot(cross(e1, v), plane) / area;
-        duv[k] = wy * (uv[1] - uv[0]) + wz * (uv[2] - uv[0]);
+        t_maj = proj * inversesqrt(p2);
+        t_min = cross(n_p, t_maj);
     }
-    dx = duv[0];
-    dy = duv[1];
+    else
+    {
+        float s = n_p.z >= 0.0 ? 1.0 : -1.0, a = -1.0 / (s + n_p.z), c = n_p.x * n_p.y * a;
+        t_maj = vec3(1.0 + s * n_p.x * n_p.x * a, s * c, -s * n_p.x);
+        t_min = vec3(c, s + n_p.y * n_p.y * a, -n_p.y);
+    }
+    vec3 v_maj = t_maj * (wide / max(cos_t, 0.01));
+    vec3 v_min = t_min * wide;
+    vec3 k1 = cross(e2, n_p) * inv_len;
+    vec3 k2 = cross(n_p, e1) * inv_len;
+    vec2 du1 = uv[1] - uv[0], du2 = uv[2] - uv[0];
+    dx = dot(v_maj, k1) * du1 + dot(v_maj, k2) * du2;
+    dy = dot(v_min, k1) * du1 + dot(v_min, k2) * du2;
 }
 
 #include "material.glsl"
 #include "lt2_reflect_scale.glsl"
 // (lane I's material table: a shader's curated roughness and reflection scale over the derived ones)
 #include "lt2_material.glsl"
+#include "lt2_glow_draw.glsl"
 
 // ---------- the changing lights' highlight's albedo (the frame lane's: lt2_final.comp, LT2_IMAGE_SHINE)
 //
@@ -319,8 +349,8 @@ bool lt2_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, bool tint, out vec3 t
     bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
     if (transparent && !tint)
         return false;
-    vec4 texel = !transparent || table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, tint ? cone : vec2(0.0), at) :
-        vec4(1.0);
+    vec4 texel = !transparent ? lt2_candidate_texel(q, d, vec2(0.0), at) :
+        table.words[at + 4u] != 0u ? lt2_candidate_texel(q, d, cone, at) : vec4(1.0);
     if (!transparent)
         return texel.a > uintBitsToFloat(table.words[at + 3u]);
     uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
@@ -390,7 +420,7 @@ bool lt2_clear_skipping(vec3 origin, vec3 d, float t_max, uint mask, vec2 cone, 
 // the first LT2_REFLECT_LIGHTS_MOST that light it (as lane F's cap), each unshadowed (lt2_light_unshadowed, its gel
 // in) at its emitter's middle, and where shadows is set, the first LT2_REFLECT_LIGHTS_SHADOWED a shadow ray to it (its
 // owner and carrier left out; the hit's own object shadows it, as lane F's); a light's unlit instance gets none of it
-vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool shadows)
+vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool shadows, uint shadow_mask)
 {
     vec3 e = vec3(0.0);
     uvec2 range = lt2_lights_at(p);
@@ -412,7 +442,7 @@ vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool s
         {
             vec3 to = q - origin;
             float d = length(to), t_max = d - max(l.extent.x, 0.0);
-            if (t_max > 0.0 && !lt2_clear_skipping(origin, to / d, t_max, LT2_MASK_SUN, vec2(wide, 0.0),
+            if (t_max > 0.0 && !lt2_clear_skipping(origin, to / d, t_max, shadow_mask, vec2(wide, 0.0),
                 uvec3(m.owner, m.carrier, 0u)))
                 continue;
         }
@@ -423,8 +453,11 @@ vec3 lt2_changing_at(vec3 p, vec3 n, vec3 shaded, uint owner, float wide, bool s
 
 // ---------- the sky map (lt/sky.glsl's sky_radiance, from its slot)
 
-vec3 lt2_sky_radiance(vec3 d)
+vec3 lt2_sky_radiance_lod(vec3 d, float lod)
 {
+    if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
+        return max(textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+            sky_square(normalize(d)), lod).rgb, vec3(0.0));
     if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
         return vec3(0.0);
     vec2 q = sky_square(normalize(d)) * float(SKY_SIZE) - 0.5;
@@ -438,14 +471,36 @@ vec3 lt2_sky_radiance(vec3 d)
     return max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), vec3(0.0));
 }
 
+vec3 lt2_sky_radiance(vec3 d)
+{
+    return lt2_sky_radiance_lod(d, 0.0);
+}
+
 // the sky along d as a GGX lobe of alpha about it sees it, with no ray more and no noise (a rough reflection's miss):
-// the lobe's reflected directions as a von Mises-Fisher lobe (GGX's normals about alpha^2 / 2 a slope's variance,
-// their reflection twice as wide: sharpness kappa = 1 / (2 alpha^2)), whose band l attenuates the sky's harmonics by
-// exp(-l (l + 1) / (2 kappa)) (the sky map's second-order harmonics of its radiance: lt/sky.glsl's sky_irradiance
-// reads the same, convolved with the cosine instead); what is past the second order, the sky's sharp detail, kept by
-// the third band's attenuation, exp(-12 alpha^2): a mirror's sky is the map's own, a wide lobe's its harmonics'
+// samples the prefiltered octahedral sky mipmap (LT2_IMAGE_SKY_MIP) at the lobe's solid-angle LOD, blending smoothly
+// to the sky map's L2 spherical harmonics only for very wide lobes (alpha 0.45..0.90); falls back to the L2 SH blend
+// against level 0 when LT2_IMAGE_SKY_MIP is absent.
 vec3 lt2_sky_lobe(vec3 d, float alpha)
 {
+    float mip_size = float(textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x);
+    if (mip_size >= 256.0)
+    {
+        float lod = clamp(log2(max(alpha * (mip_size / 1.77245385), 1.0)), 0.0, 8.0);
+        vec3 filtered = lt2_sky_radiance_lod(d, lod);
+        float sh_w = smoothstep(0.45, 0.90, alpha);
+        if (sh_w <= 0.0 || textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+            return filtered;
+        float a2 = alpha * alpha;
+        vec3 smooth_sky = vec3(0.0);
+        vec3 u = normalize(d);
+        for (int i = 0; i < 9; i++)
+        {
+            float band = i == 0 ? 0.0 : i < 4 ? 2.0 : 6.0;
+            smooth_sky += exp(-band * a2) * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+                sky_sh_basis(i, u);
+        }
+        return max(mix(filtered, max(smooth_sky, vec3(0.0)), sh_w), vec3(0.0));
+    }
     vec3 sharp = lt2_sky_radiance(d);
     if (alpha <= 1.0e-2 || textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
         return sharp;
@@ -462,6 +517,346 @@ vec3 lt2_sky_lobe(vec3 d, float alpha)
     return max(mix(max(smooth_sky, vec3(0.0)), sharp, kept), vec3(0.0));
 }
 
+// Lambertian sky irradiance (E / pi) from the sky map's SH row (fallback for uncached PT reflection hits).
+vec3 lt2_sky_irradiance(vec3 n)
+{
+    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
+        return vec3(0.0);
+    vec3 u = normalize(n);
+    vec3 irr = vec3(0.0);
+    for (int i = 0; i < 9; i++)
+    {
+        float conv = i == 0 ? 1.0 : i < 4 ? (2.0 / 3.0) : 0.25;
+        irr += conv * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
+            sky_sh_basis(i, u);
+    }
+    return max(irr, vec3(0.0));
+}
+
+// Deterministic static-lamp fallback for pure PT reflection hits (glass/water) when SHaRC misses
+// (e.g. walls behind the camera or indoor corners with few secondary bounce hits). Reads the
+// already-bound static lamp table (LT2_BUFFER_OWN_STILL + 1) and either the BSP triangle's exact
+// 32-entry near list or the 64x64x32 3D lamp grid (LT2_BUFFER_OWN_MOVERS + 0), lighting with up
+// to 6 top near lamps (shadow rays on the strongest 2) so glass never flashes pitch black.
+vec3 lt2_pt_reflect_lamp_e(uint k, vec3 p, vec3 face, vec3 shaded, out vec3 y)
+{
+    const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
+    const uint LAMPS_AT = 196u;
+    uint at = LAMPS_AT + k * 16u;
+    uint kind_word = lt2_buffers[LAMPS_BUF].words[at + 3u];
+    uint kind = kind_word & 255u;
+    uint base_kind = kind & 3u;
+    bool is_quad = (kind & 4u) != 0u;
+    if (base_kind == 0u || base_kind == 1u)
+    {
+        vec3 p0 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at], lt2_buffers[LAMPS_BUF].words[at + 1u],
+            lt2_buffers[LAMPS_BUF].words[at + 2u]));
+        vec3 e1 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 4u], lt2_buffers[LAMPS_BUF].words[at + 5u],
+            lt2_buffers[LAMPS_BUF].words[at + 6u]));
+        float area = uintBitsToFloat(lt2_buffers[LAMPS_BUF].words[at + 7u]);
+        vec3 e2 = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 8u], lt2_buffers[LAMPS_BUF].words[at + 9u],
+            lt2_buffers[LAMPS_BUF].words[at + 10u]));
+        vec3 rad = uintBitsToFloat(uvec3(lt2_buffers[LAMPS_BUF].words[at + 12u], lt2_buffers[LAMPS_BUF].words[at + 13u],
+            lt2_buffers[LAMPS_BUF].words[at + 14u]));
+        vec3 facing = cross(e1, e2);
+        float f2 = dot(facing, facing);
+        if (!(f2 > 1.0e-24) || !(area > 0.0))
+        {
+            y = p0;
+            return vec3(0.0);
+        }
+        float inv_f = inversesqrt(f2);
+        vec3 ln = facing * inv_f;
+        float fixture_fade = 1.0;
+        if (base_kind == 1u)
+        {
+            vec3 rel = p - p0;
+            float lift = float(kind_word >> 8u) * 1.0e-4;
+            float d_back = dot(rel, ln);
+            float max_back = lift + 0.65;
+            if (d_back < -1.0e-4 || d_back >= max_back)
+            {
+                y = p0;
+                return vec3(0.0);
+            }
+            fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, d_back);
+            if (!(fixture_fade > 0.0))
+            {
+                y = p0;
+                return vec3(0.0);
+            }
+        }
+        y = p0 + (e1 + e2) * (is_quad ? 0.5 : (1.0 / 3.0)) + ln * 0.002;
+        vec3 to = y - p;
+        float d2 = dot(to, to);
+        if (!(d2 > 1.0e-6))
+            return vec3(0.0);
+        vec3 l = to * inversesqrt(d2);
+        float emitting = dot(ln, -l), lit = dot(shaded, l);
+        if (emitting <= 0.0 || lit <= 0.0 || dot(face, l) <= 0.0)
+            return vec3(0.0);
+        // Solid angle clamped to 2*pi for very close large panels
+        return rad * (fixture_fade * min(area * emitting / (3.14159265 * max(d2, 0.04)), 1.0) * lit);
+    }
+    uint index = lt2_buffers[LAMPS_BUF].words[at + 4u];
+    if (index >= lt2_still_count())
+    {
+        y = p;
+        return vec3(0.0);
+    }
+    uint row = lt2_still_row(index);
+    Lt2Light light = lt2_light_record(row);
+    Lt2LightMore more = lt2_light_more(row);
+    y = lt2_light_point(light, more, light.position.xyz, p, vec2(0.5));
+    if (dot(face, y - p) <= 0.0)
+        return vec3(0.0);
+    return lt2_light_unshadowed(light, more, y, p, face, shaded);
+}
+
+vec3 lt2_pt_static_lamps_at(vec3 p, vec3 face, vec3 shaded, uint triangle, bool is_bsp, float wide,
+    uint shadow_mask, out vec3 indirect_fill)
+{
+    indirect_fill = vec3(0.0);
+    const uint LAMPS_BUF = LT2_BUFFER_OWN_STILL + 1;
+    const uint GRID_BUF = LT2_BUFFER_OWN_MOVERS + 0;
+    const uint LAMPS_AT = 196u;
+    const uint VOSE_FLAG = 0x80000000u;
+    const uint C0_BASE_LEGACY = 16u + 64u * 64u * 32u * 32u;
+    const uint C0_BASE_VOSE = 16u + 64u * 64u * 32u * 64u;
+    uint count = lt2_buffers[LAMPS_BUF].words[0u];
+    if (count == 0u || count > 65535u)
+        return vec3(0.0);
+    bool from_grid = false;
+    bool is_vose = false;
+    uint near_at = 0u, near_len = 0u;
+    uint c0_word = lt2_buffers[GRID_BUF].words[15u];
+    if ((c0_word & 0x7FFFFFFFu) == count)
+    {
+        bool c0_vose = (c0_word & VOSE_FLAG) != 0u;
+        uint stride0 = c0_vose ? 64u : 32u;
+        uint base0 = c0_vose ? C0_BASE_VOSE : C0_BASE_LEGACY;
+        vec3 c0_min = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[12u], lt2_buffers[GRID_BUF].words[13u],
+            lt2_buffers[GRID_BUF].words[14u]));
+        ivec3 c0 = ivec3(floor((p - c0_min) * (1.0 / 2.5)));
+        if (c0.x >= 0 && c0.x < 32 && c0.y >= 0 && c0.y < 32 && c0.z >= 0 && c0.z < 16)
+        {
+            uint cell0 = uint(c0.x) + uint(c0.y) * 32u + uint(c0.z) * 1024u;
+            uint at0 = base0 + cell0 * stride0;
+            bool valid0 = c0_vose
+                ? ((lt2_buffers[GRID_BUF].words[at0] & 0xFFFFu) != 0xFFFFu)
+                : ((lt2_buffers[GRID_BUF].words[at0 + 31u] >> 16u) == 65535u);
+            if (valid0)
+            {
+                near_at = at0;
+                near_len = 32u;
+                from_grid = true;
+                is_vose = c0_vose;
+            }
+        }
+    }
+    uint c1_word = lt2_buffers[GRID_BUF].words[3u];
+    if (near_len == 0u && (c1_word & 0x7FFFFFFFu) == count)
+    {
+        bool c1_vose = (c1_word & VOSE_FLAG) != 0u;
+        uint stride1 = c1_vose ? 64u : 32u;
+        vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u], lt2_buffers[GRID_BUF].words[1u],
+            lt2_buffers[GRID_BUF].words[2u]));
+        vec3 inv_cell = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[4u], lt2_buffers[GRID_BUF].words[5u],
+            lt2_buffers[GRID_BUF].words[6u]));
+        ivec3 c = ivec3(floor((p - gmin) * inv_cell));
+        if (c.x >= 0 && c.x < 64 && c.y >= 0 && c.y < 64 && c.z >= 0 && c.z < 32)
+        {
+            uint cell = uint(c.x) + uint(c.y) * 64u + uint(c.z) * 4096u;
+            uint at = 16u + cell * stride1;
+            bool valid1 = c1_vose
+                ? ((lt2_buffers[GRID_BUF].words[at] & 0xFFFFu) != 0xFFFFu)
+                : ((lt2_buffers[GRID_BUF].words[at + 31u] >> 16u) == 65535u);
+            if (valid1)
+            {
+                near_at = at;
+                near_len = 32u;
+                from_grid = true;
+                is_vose = c1_vose;
+            }
+        }
+    }
+    if (near_len == 0u && is_bsp && triangle < table.words[LT2_BAKE_HEADER + 2u])
+    {
+        uint at = LAMPS_AT + count * 18u + triangle * 32u;
+        if ((lt2_buffers[LAMPS_BUF].words[at + 31u] >> 16u) == 65535u)
+        {
+            near_at = at;
+            near_len = 32u;
+        }
+    }
+    if (near_len == 0u)
+        return vec3(0.0);
+    vec3 origin = p + face * lt2_ray_lift(wide);
+    uint below = 0u;
+    vec3 top0_e = vec3(0.0), top0_y = vec3(0.0);
+    vec3 top1_e = vec3(0.0), top1_y = vec3(0.0);
+    float top0_lum = 0.0, top1_lum = 0.0;
+    uint top0_w = 0u, top1_w = 0u;
+    vec3 rest_e = vec3(0.0);
+    int rest_taken = 0;
+    for (uint m = 0u; m < near_len; ++m)
+    {
+        uint word = from_grid ? lt2_buffers[GRID_BUF].words[near_at + m] : lt2_buffers[LAMPS_BUF].words[near_at + m];
+        uint upto = word >> 16u;
+        uint k = word & 0xFFFFu;
+        bool valid;
+        uint cell_w;
+        if (is_vose)
+        {
+            if (k == 0xFFFFu)
+                break;
+            valid = upto > 0u && k < count;
+            cell_w = upto;
+        }
+        else
+        {
+            valid = upto > below && k < count;
+            cell_w = upto > below ? (upto - below) : 0u;
+            below = upto;
+        }
+        if (!valid)
+            continue;
+        vec3 y;
+        vec3 lamp_e = lt2_pt_reflect_lamp_e(k, p, face, shaded, y);
+        float lum = lt2_luminance(lamp_e);
+        if (!(lum > 1.0e-4))
+            continue;
+        indirect_fill += lamp_e;
+        if (lum > top0_lum)
+        {
+            if (top1_lum > 0.0 && rest_taken < 6 && (!is_vose || top1_w >= 16u))
+            {
+                rest_e += top1_e;
+                rest_taken++;
+            }
+            top1_e = top0_e;
+            top1_y = top0_y;
+            top1_lum = top0_lum;
+            top1_w = top0_w;
+            top0_e = lamp_e;
+            top0_y = y;
+            top0_lum = lum;
+            top0_w = cell_w;
+        }
+        else if (lum > top1_lum)
+        {
+            if (top1_lum > 0.0 && rest_taken < 6 && (!is_vose || top1_w >= 16u))
+            {
+                rest_e += top1_e;
+                rest_taken++;
+            }
+            top1_e = lamp_e;
+            top1_y = y;
+            top1_lum = lum;
+            top1_w = cell_w;
+        }
+        else if (rest_taken < 6 && (!is_vose || cell_w >= 16u))
+        {
+            rest_e += lamp_e;
+            rest_taken++;
+        }
+    }
+    vec3 e = rest_e;
+    if (top0_lum > 0.0)
+    {
+        vec3 to = top0_y - origin;
+        float d = length(to);
+        if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
+            e += top0_e;
+    }
+    if (top1_lum > 0.0)
+    {
+        vec3 to = top1_y - origin;
+        float d = length(to);
+        if (!(d > 0.01) || lt2_clear(origin, to / d, d - 0.005, shadow_mask, vec2(wide, 0.0)))
+            e += top1_e;
+    }
+    return e;
+}
+
+// Single-ray multi-bounce diffuse GI + sky visibility for pure PT reflection hits (glass/water).
+// Shoots 1 hemisphere ray along the shaded normal (biased slightly skyward) and queries the live
+// SHaRC world-space radiance cache at the bounce hit (never at the reflection hit itself, so
+// reflected surfaces keep 100% crisp anisotropic textures, bump normals, and live shadows with
+// zero 0.3m voxel blockiness and zero double-counting of direct light).
+vec3 lt2_pt_reflect_gi_sharc(vec3 p, vec3 n, vec3 shaded, float wide, uint shadow_mask, out bool had_gi)
+{
+    had_gi = false;
+    vec3 gi_dir = normalize(shaded + vec3(0.0, 0.0, 0.35));
+    if (dot(gi_dir, n) < 0.12)
+        gi_dir = n;
+    vec3 gi_origin = p + n * lt2_ray_lift(wide);
+    rayQueryEXT gq;
+    vec3 dummy_through;
+    LT2_RAY_WALK(gq, rayQueryInitializeEXT(gq, scene, 0u, shadow_mask, gi_origin, 0.0, gi_dir, 64.0))
+    {
+        if (lt2_candidate_taken(gq, gi_dir, vec2(0.0), false, dummy_through))
+            rayQueryConfirmIntersectionEXT(gq);
+    }
+    if (rayQueryGetIntersectionTypeEXT(gq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        had_gi = true;
+        return lt2_sky_irradiance(shaded) * 0.60;
+    }
+    // Extract ALL committed hit fields from gq immediately (100% RADV safe: no overlapping rayQueryEXT).
+    float bt = rayQueryGetIntersectionTEXT(gq, true);
+    uint bsbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(gq, true));
+    uint bmesh = bsbt & (HIT_MESHES - 1u);
+    uint bgeom = uint(rayQueryGetIntersectionGeometryIndexEXT(gq, true));
+    uint bprim_raw = uint(rayQueryGetIntersectionPrimitiveIndexEXT(gq, true));
+    mat4x3 b_to_world = rayQueryGetIntersectionObjectToWorldEXT(gq, true);
+
+    vec3 bp = gi_origin + gi_dir * bt;
+    vec3 bface = -gi_dir;
+    if (bmesh < HIT_MESHES)
+    {
+        uint rec = bmesh << 2;
+        uint attrs = table.words[rec + 1u];
+        if (attrs != 0u)
+        {
+            uint bprim = bprim_raw + (bgeom == 1u ? table.words[rec + 3u] : 0u);
+            uint bcorners = table.words[rec] + bprim * 3u;
+            uint btris = (attrs - table.words[rec]) / 3u;
+            uint bpos = table.words[rec + 2u] + (btris + 1u) / 2u;
+            uint w0 = bpos + table.words[bcorners + 0u] * 3u;
+            uint w1 = bpos + table.words[bcorners + 1u] * 3u;
+            uint w2 = bpos + table.words[bcorners + 2u] * 3u;
+            vec3 bp0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
+            vec3 bp1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
+            vec3 bp2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
+            if (bmesh != table.words[LT2_BAKE_HEADER + 1u])
+            {
+                bp0 = b_to_world * vec4(bp0, 1.0);
+                bp1 = b_to_world * vec4(bp1, 1.0);
+                bp2 = b_to_world * vec4(bp2, 1.0);
+            }
+            vec3 tri_n = cross(bp1 - bp0, bp2 - bp0);
+            float tn2 = dot(tri_n, tri_n);
+            if (tn2 > 1.0e-20)
+            {
+                bface = tri_n * inversesqrt(tn2);
+                if (dot(bface, gi_dir) > 0.0)
+                    bface = -bface;
+            }
+        }
+    }
+    vec3 brad;
+    if (sharc_query(bp, bface, pass.camera[0].xyz, brad) ||
+        sharc_query_lod(bp, bface, pass.camera[0].xyz, 1, brad))
+    {
+        had_gi = true;
+        // Strict spectral-radius contraction (0.72, matching lt2_pt_wf_common.glsl) for
+        // energy-conserving multi-bounce diffuse GI.
+        return min(brad, vec3(8.0)) * 0.72;
+    }
+    return lt2_sky_irradiance(shaded) * 0.08;
+}
+
 // the reflection's lobe for the miss's sky (lt2_reflect_ray_behind's): set by the trace before its ray, 0 a mirror
 float lt2_reflect_alpha = 0.0;
 
@@ -473,26 +868,29 @@ float lt2_reflect_alpha = 0.0;
 #define LT2_KIND_MODEL 4u
 #define LT2_HIT_LEVEL 1.0
 
-vec3 lt2_hit_texel(uint slot, vec2 st)
+vec3 lt2_hit_texel(uint slot, vec2 st, vec2 dx, vec2 dy)
 {
-    return textureLod(hit_textures[nonuniformEXT(min(slot, HIT_TEXTURES - 1u))], st, LT2_HIT_LEVEL).rgb;
+    return textureGrad(hit_textures[nonuniformEXT(min(slot, HIT_TEXTURES - 1u))], st, dx, dy).rgb;
 }
 
-void lt2_material_approximate(uint at, vec2 st, out vec3 albedo, out vec3 glow)
+void lt2_material_approximate(uint at, vec2 st, vec2 dx, vec2 dy, out vec3 albedo, out vec3 glow)
 {
     uint kind = table.words[at + 1u];
     vec2 scale = kind == LT2_KIND_MODEL ?
         vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u])) : vec2(1.0);
-    vec3 base = lt2_hit_texel(table.words[at + 7u], st * scale);
+    vec3 base = lt2_hit_texel(table.words[at + 7u], st * scale, dx * scale, dy * scale);
     uint detail = table.words[at + 8u];
     if (detail != 0u && kind == LT2_KIND_ENVIRONMENT)
-        base *= 2.0 * lt2_hit_texel(detail, st * uintBitsToFloat(table.words[at + 9u]));
+    {
+        float dscale = uintBitsToFloat(table.words[at + 9u]);
+        base *= 2.0 * lt2_hit_texel(detail, st * dscale, dx * dscale, dy * dscale);
+    }
     albedo = pow(clamp(base, 0.0, 1.0), vec3(2.2));
     glow = vec3(0.0);
     uint word = table.words[at + 15u];
     if (kind == LT2_KIND_MODEL && word != 0u)
     {
-        float mask = lt2_hit_texel(table.words[at + 10u], st * scale).g;
+        float mask = lt2_hit_texel(table.words[at + 10u], st * scale, dx * scale, dy * scale).g;
         glow = albedo * pow(clamp(unpackUnorm4x8(word).rgb * mask, 0.0, 1.0), vec3(2.2));
     }
 }
@@ -502,7 +900,7 @@ void lt2_material_approximate(uint at, vec2 st, out vec3 albedo, out vec3 glow)
 // the suns' direct light at a point (normal n geometric, shaded the bump's, both toward where the ray came from): one
 // shadow ray along each sun's axis (the same every frame), E / pi as the still and direct images hold it. A sun's
 // colour is its unblocked light on a surface facing it, in those units (lane D's lt2_lights.glsl)
-vec3 lt2_suns_at(vec3 p, vec3 n, vec3 shaded, float wide)
+vec3 lt2_suns_at(vec3 p, vec3 n, vec3 shaded, float wide, uint shadow_mask)
 {
     vec3 e = vec3(0.0);
     vec3 origin = p + n * lt2_ray_lift(wide);
@@ -514,25 +912,93 @@ vec3 lt2_suns_at(vec3 p, vec3 n, vec3 shaded, float wide)
         float cosine = max(dot(shaded, l), 0.0);
         if (cosine <= 0.0 || dot(n, l) <= 0.0 || 2.0 * sun.extent.x > LT2_SUN_WIDEST || lt2_luminance(sun.colour.rgb) <= 0.0)
             continue;
-        if (lt2_clear(origin, l, LT2_REFLECT_REACH, LT2_MASK_SUN, vec2(wide, 0.0)))
+        if (lt2_clear(origin, l, LT2_REFLECT_REACH, shadow_mask, vec2(wide, 0.0)))
             e += sun.colour.rgb * cosine;
     }
     return e;
+}
+
+// Find the active xgpu_world_rt_glow draw record for a GLOW-masked instance and material.
+uint lt2_reflect_glow_draw(uint instance, uint material)
+{
+    uint at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+        instance * SCENE_INSTANCE_WORDS;
+    uint submitted = (table.words[at + SCENE_INSTANCE_FLAGS] >> SCENE_INSTANCE_GLOW_INDEX_SHIFT) &
+        SCENE_INSTANCE_GLOW_INDEX_MASK;
+    uint lo = 0u, hi = pass.scene_at.w;
+    while (lo < hi)
+    {
+        uint mid = (lo + hi) >> 1;
+        if (table.words[pass.scene_at.z + mid * 96u] < submitted)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    for (uint i = lo; i < pass.scene_at.w; i++)
+    {
+        uint draw = pass.scene_at.z + i * 96u;
+        if (table.words[draw] != submitted)
+            break;
+        if (table.words[draw + 1u] == material)
+            return draw;
+    }
+    return 0u;
+}
+
+// Accumulate additive/alpha-multiply-add glow geometry (holograms, energy bridges, additive scenery)
+// along a reflection ray up to t_hit using LT2_RAY_WALK for RADV safety.
+vec3 lt2_reflect_glow(vec3 origin, vec3 d, float t_hit, vec2 cone)
+{
+    vec3 sum = vec3(0.0);
+    if (pass.scene_at.w == 0u || !(t_hit > 0.0))
+        return sum;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_PATH_MASK_GLOW, origin, 0.0, d, t_hit))
+    {
+        Committed c;
+        c.t = rayQueryGetIntersectionTEXT(q, false);
+        c.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, false);
+        c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+        c.custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+        c.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+        c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+        c.barycentrics = rayQueryGetIntersectionBarycentricsEXT(q, false);
+        c.to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+        uint material;
+        vec2 st, uv[3];
+        vec3 p[3];
+        mat3 tbn;
+        if (!hit_surface(c, material, st, uv, p, tbn))
+            continue;
+        vec3 e1 = p[1] - p[0], e2 = p[2] - p[0];
+        if (dot(cross(e1, e2), d) >= 0.0)
+            continue;
+        uint draw = lt2_reflect_glow_draw(c.instance, material);
+        if (draw == 0u)
+            continue;
+        vec2 dx, dy;
+        cone_footprint(d, cone.x + cone.y * c.t, e1, e2, uv, dx, dy);
+        vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material) * 1.35;
+        if (any(greaterThan(emission, vec3(0.0))))
+            sum += emission;
+    }
+    return sum;
 }
 
 // the radiance a ray from origin along d (unit) brings back (linear, the pass's units), mask the instances it meets,
 // cone its width at origin (x) and apex angle (y); met: 1 where it met the scene or a sky that is not black, else 0
 vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out float met, out float t_hit);
 
-// ... with the frame's effects along it in front of what it brings back (lane I's lt2_effects_along, to the hit, or
+// ... with the frame's additive glow meshes and effects along it in front of what it brings back (to the hit, or
 // the reach where it meets nothing)
 vec3 lt2_reflect_ray(vec3 origin, vec3 d, uint mask, vec2 cone, uint flags, out float met)
 {
     float t_hit;
     vec3 behind = lt2_reflect_ray_behind(origin, d, mask, cone, flags, met, t_hit);
+    vec3 glow = lt2_reflect_glow(origin, d, t_hit, cone);
     vec4 effects = lt2_effects_along(origin, d, t_hit);
-    vec3 seen = effects.rgb + effects.a * behind;
-    if (lt2_luminance(effects.rgb) > 0.0)
+    vec3 seen = effects.rgb + effects.a * (behind + glow);
+    if (lt2_luminance(effects.rgb) > 0.0 || lt2_luminance(glow) > 0.0)
         met = 1.0;
     return any(isnan(seen)) || any(isinf(seen)) ? behind : seen;
 }
@@ -622,42 +1088,69 @@ vec3 lt2_reflect_ray_behind(vec3 origin, vec3 d, uint mask, vec2 cone, uint flag
             shaded = bumped;
     }
     else
-        lt2_material_approximate(HIT_MATERIALS + (material << 4), st, albedo, emission);
+        lt2_material_approximate(HIT_MATERIALS + (material << 4), st, dx, dy, albedo, emission);
 
     // (its light: the still light on the structure (the custom index 0): classic's there, the lightmap's times the
     // lightmap pass's incident shading at the hit's bump normal, as the pixels' own anchored still light is (lane C's
     // lt2_still_lightmap_at and lt2_still_incident: the art's light), the bake's where it has no lightmap (and with the
-    // anchor off, HALO_LT2_REFLECT_ANCHOR=0, the bake's alone, as before); else, or where neither holds it, the probes)
+    // anchor off, HALO_LT2_REFLECT_ANCHOR=0, the bake's alone, as before); else, or where neither holds it, the probes.
+    // In pure wavefront PT (LT2_REFLECT_PT_SHARC), LT2_BUFFER_OWN_STILL holds SHaRC instead of the bake, so skip
+    // bake/probe lookups and shade with live direct lights + 1-bounce SHaRC multi-bounce GI.)
     vec3 e = vec3(0.0);
     bool lit = false;
-    if (c.custom == 0)
+    bool baked = false;
+    if ((flags & LT2_REFLECT_PT_SHARC) == 0u)
     {
-        uint mesh = c.sbt & (HIT_MESHES - 1u);
-        uint triangle = c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
-        vec3 at = vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics);
-        if ((pass.lane[LT2_LANE_REFLECT].z & LT2_REFLECT_ANCHOR) != 0u && lt2_still_anchor_on() &&
-            mesh == pass.lane[LT2_LANE_STILL].z && lt2_still_lightmap_at(mesh, triangle, at, e))
+        if (c.custom == 0)
         {
-            e *= lt2_still_incident(mesh, triangle, at, shaded);
-            lit = true;
+            uint mesh = c.sbt & (HIT_MESHES - 1u);
+            uint triangle = c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u);
+            vec3 at = vec3(1.0 - c.barycentrics.x - c.barycentrics.y, c.barycentrics);
+            if ((pass.lane[LT2_LANE_REFLECT].z & LT2_REFLECT_ANCHOR) != 0u && lt2_still_anchor_on() &&
+                mesh == pass.lane[LT2_LANE_STILL].z && lt2_still_lightmap_at(mesh, triangle, at, e))
+            {
+                e *= lt2_still_incident(mesh, triangle, at, shaded);
+                lit = true;
+            }
+            else
+                lit = lt2_still_whole_at(mesh, triangle, at, interpolated, shaded, e);
         }
-        else
-            lit = lt2_still_whole_at(mesh, triangle, at, interpolated, shaded, e);
+        baked = lit;
+        lt2_reflect_kind = c.custom == 0 ? (lit ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)) : vec3(1.0, 0.0, 1.0);
+        if (!lit && lt2_probe_at(p + n * lt2_ray_lift(wide), shaded, e))
+        {
+            lit = true;
+            lt2_reflect_kind = c.custom == 0 ? vec3(0.0, 0.5, 0.0) : vec3(0.0, 1.0, 1.0);
+        }
     }
-    bool baked = lit;
-    lt2_reflect_kind = c.custom == 0 ? (lit ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)) : vec3(1.0, 0.0, 1.0);
-    if (!lit && lt2_probe_at(p + n * lt2_ray_lift(wide), shaded, e))
+    uint shadow_mask = LT2_MASK_SUN & (mask | 0x03u);
+    if (!lit && (flags & LT2_REFLECT_PT_SHARC) != 0u)
     {
-        lit = true;
-        lt2_reflect_kind = c.custom == 0 ? vec3(0.0, 0.5, 0.0) : vec3(0.0, 1.0, 1.0);
+        uint bsp_tri = 0xFFFFFFFFu;
+        bool is_bsp = false;
+        if (c.custom == 0)
+        {
+            uint hit_mesh = c.sbt & (HIT_MESHES - 1u);
+            if (hit_mesh == table.words[LT2_BAKE_HEADER + 1u])
+            {
+                bsp_tri = c.primitive + (c.geometry == 1 ? table.words[(hit_mesh << 2) + 3u] : 0u);
+                is_bsp = true;
+            }
+        }
+        vec3 lamp_fill;
+        vec3 lamp_e = lt2_pt_static_lamps_at(p, n, shaded, bsp_tri, is_bsp, wide, shadow_mask, lamp_fill);
+        bool had_gi;
+        vec3 gi_e = lt2_pt_reflect_gi_sharc(p, n, shaded, wide, shadow_mask, had_gi);
+        e += had_gi ? (lamp_e + gi_e) : (lamp_e * 1.15 + min(lamp_fill * 0.08, vec3(0.28)) + gi_e);
+        lt2_reflect_kind = had_gi ? vec3(0.0, 1.0, 0.25) : vec3(0.5, 0.5, 0.0);
     }
     // (the still answer has the suns in it (the lightmap's, or the bake's from its visibilities), with no ray;
     // elsewhere one shadow ray a sun)
     if (suns && !baked)
-        e += lt2_suns_at(p, n, shaded, wide);
+        e += lt2_suns_at(p, n, shaded, wide, shadow_mask);
     // (the changing lights: the muzzle flashes, plasma, explosions, the flashlight)
     if ((flags & LT2_REFLECT_LIGHTS) != 0u)
-        e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u);
+        e += lt2_changing_at(p, n, shaded, uint(c.custom), wide, (flags & LT2_REFLECT_LIGHT_SHADOWS) != 0u, shadow_mask);
     lt2_reflect_seen[0] = c.t < 32.0 ? vec3(c.t / 32.0) : vec3(1.0, 0.0, 0.0);
     lt2_reflect_seen[1] = e;
     lt2_reflect_seen[2] = albedo;

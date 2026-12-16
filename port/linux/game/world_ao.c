@@ -125,6 +125,21 @@ int world_ao_window_on(void)
 	return world_ao_mode() != 0 || lt_lights_pass_on();
 }
 
+/* whether pure path tracing (default for display.ray_traced_lighting unless
+HALO_PT=0, xgpu_vulkan_lt2.c's xgpu_vulkan_pt_on) is active: the movers lane
+does not run, so the window's analytic proxy shapes, proxy grid cells, and owner
+lighting points are unused (only world_ao.grid[0].xyz, the camera position, is
+read by material_draw.frag) */
+static int world_ao_pt_on(void)
+{
+	char const *mode;
+
+	if (!lt_lights_pass_on())
+		return 0;
+	mode = getenv("HALO_PT");
+	return !mode || strcmp(mode, "0") != 0;
+}
+
 /* (display.shadows "ray_traced" where this setting is not: the scene of the
 frame's objects, which the ray-traced scene is made of, alone; found at the
 next frame where the setting came on in play) */
@@ -613,6 +628,7 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 {
 	float field[2][4], parameters[2][4];
 	int mode = world_ao_mode();
+	int pt_on = world_ao_pt_on();
 
 	(void)local_player_index;
 	(void)rasterizer_target;
@@ -639,10 +655,11 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 		world_ao.moving_count = WORLD_PROXY_MAXIMUM_PER_WINDOW;
 	else
 	{
-		/* (and with the ray-traced lighting on, whose mode here is 0: the new
+		/* (and with hybrid ray-traced lighting on, whose mode here is 0: the new
 		lighting pipeline's objects' shadows on the still light read the
-		window's shapes, xgpu_vulkan_lt2_movers.c) */
-		if ((mode & WORLD_AO_PROXIES) || lt_lights_pass_on())
+		window's shapes, xgpu_vulkan_lt2_movers.c; skipped under pure PT where
+		the movers lane does not run) */
+		if ((mode & WORLD_AO_PROXIES) || (lt_lights_pass_on() && !pt_on))
 		{
 			world_ao.count = world_proxies_window(camera_position, world_ao.proxies, world_ao.owners,
 				WORLD_PROXY_MAXIMUM_PER_WINDOW, &world_ao.dynamic_count);
@@ -723,11 +740,11 @@ void world_ao_window_begin(short local_player_index, short rasterizer_target, fl
 	bake holds the sun's direct light too, up to WORLD_AO_INDIRECT; 0, an
 	interior's bake, all of it: xgpu.h's XGPU_AMBIENT_OCCLUSION_INDIRECT) */
 	world_ao.grid[0][3] = lt_lights_pass_on() && world_proxies_source_sky_outdoor() > 0.0f ? WORLD_AO_INDIRECT : 0.0f;
-	/* (with the ray-traced lighting, each owner slot's object's lighting
+	/* (with hybrid ray-traced lighting, each owner slot's object's lighting
 	points, where the game samples its lighting: the lighting measures its
 	own light there against the model's pixels', xgpu_stream.h's block's
-	lighting) */
-	if (lt_lights_pass_on())
+	lighting; skipped under pure PT where the movers lane does not run) */
+	if (lt_lights_pass_on() && !pt_on)
 	{
 		static float points[WORLD_PROXY_MAXIMUM_PER_WINDOW][5][4];
 		char done[WORLD_PROXY_MAXIMUM_PER_WINDOW];
@@ -895,7 +912,7 @@ void world_ao_lightmap_begin(void const *lightmap_bitmap)
 	layer where the lightmap draws take their reference, or none) */
 	if (!world_ao.window)
 		return;
-	layer = world_sdf_scenery_layer(lightmap_bitmap);
+	layer = world_ao.volume ? world_sdf_scenery_layer(lightmap_bitmap) : WORLD_SDF_SCENERY_NO_LAYER;
 	if (layer >= 0)
 		world_ao_counts.paged++;
 	else

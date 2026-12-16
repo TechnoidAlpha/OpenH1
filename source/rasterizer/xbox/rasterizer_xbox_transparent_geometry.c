@@ -173,6 +173,7 @@ symbols in this file:
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 #include "draw_bounds.h" /* port: port/linux/game/draw_bounds.c */
 int lt_lights_pass_on(void); /* port: port/linux/game/lt_lights.h, the ray-traced lighting on */
+int lt_lights_skip_fake_volume_cone(void const *shader); /* port: port/linux/game/lt_lights.c */
 /* port: a static BSP glass or water group's bounds (below) */
 static boolean transparent_structure_bounds(struct transparent_geometry_group const *group, real bounds[2][3]);
 
@@ -180,7 +181,9 @@ static boolean transparent_structure_bounds(struct transparent_geometry_group co
 
 enum
 {
-	RASTERIZER_TRANSPARENT_GEOMETRY_TEXCOORD_STREAM_SIZE = 8192,
+	/* port: match dynamic_unlit_vb capacity (131,072 desktop / 65,536 mobile) so z-sprite
+	 * draws at high vertex indices never read past texcoord_stream */
+	RASTERIZER_TRANSPARENT_GEOMETRY_TEXCOORD_STREAM_SIZE = RASTERIZER_MAXIMUM_DYNAMIC_UNLIT_VERTICES,
 	RASTERIZER_STATIC_BUFFER_USAGE = D3DUSAGE_WRITEONLY,
 	RASTERIZER_STATIC_BUFFER_POOL = D3DPOOL_MANAGED,
 	RASTERIZER_TRANSPARENT_GEOMETRY_VISIBILITY_TEST_INDEX = 0xfff,
@@ -741,8 +744,10 @@ boolean rasterizer_transparent_geometry_initialize_aux_buffer(
 		char quad_texcoords[8] = { 0, 0, 0, -1, -1, -1, -1, 0 };
 		long quad_index;
 
+		/* port: each quad is 4 vertices (8 bytes), so fill size/4 quads rather than size/8
+		 * (the original /8 left the second half of texcoord_stream uninitialized) */
 		for (quad_index = 0;
-			quad_index < RASTERIZER_TRANSPARENT_GEOMETRY_TEXCOORD_STREAM_SIZE/8;
+			quad_index < RASTERIZER_TRANSPARENT_GEOMETRY_TEXCOORD_STREAM_SIZE/NUMBER_OF_VERTICES_PER_QUADRILATERAL;
 			quad_index++)
 		{
 			csmemcpy(vertices, quad_texcoords, sizeof(quad_texcoords));
@@ -1643,7 +1648,7 @@ void rasterizer_transparent_geometry_group_draw(
 						D3DRS_ZBIAS,
 						shader_is_decal(group->shader) ?
 							rasterizer_debug_options.zbias :
-							0);
+							((group->plane.n.i != 0.0f || group->plane.n.j != 0.0f || group->plane.n.k != 0.0f) ? 2 : 0));
 				}
 
 				for (pass = 0;
@@ -1716,6 +1721,10 @@ void rasterizer_transparent_geometry_group_draw(
 						TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit),
 						TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit),
 						group->shader->base.type == _shader_type_transparent_water);
+					/* port: skip old unshadowed 2D fake spotlight cone meshes when PT volumetric cones are active */
+					if (group->shader->base.type != _shader_type_environment &&
+						lt_lights_skip_fake_volume_cone(group->shader))
+						continue;
 					switch (group->shader->base.type)
 					{
 						case _shader_type_model:
@@ -2739,6 +2748,14 @@ void rasterizer_transparent_geometry_group_draw(
 								pixel_shader.constant_0[stage_index] =
 									real_argb_color_to_pixel32(&constant_color0);
 							}
+							/* port: F8 #8 4K procedural atmospheric sky planets & moons */
+							if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit))
+							{
+								float planet_params[8];
+
+								if (sky_planets_shader_params(group->shader, planet_params))
+									halo_sky_planet_draw(planet_params);
+							}
 							break;
 						}
 
@@ -3193,6 +3210,14 @@ void rasterizer_transparent_geometry_group_draw(
 							/* port: keep MCC blend semantics out of the legacy shader path. */
 							mcc_chicago_blend(&shader_transparent_chicago->chicago,
 								&pixel_shader, rasterizer_debug_options.draw_environment_fog);
+							/* port: F8 #8 4K procedural atmospheric sky planets & moons */
+							if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit))
+							{
+								float planet_params[8];
+
+								if (sky_planets_shader_params(group->shader, planet_params))
+									halo_sky_planet_draw(planet_params);
+							}
 							break;
 						}
 
@@ -3929,6 +3954,8 @@ void rasterizer_transparent_geometry_group_draw(
 
 					rasterizer_set_pixel_shader(&pixel_shader);
 					rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
+					if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit))
+						halo_sky_planet_draw(NULL); /* port: (drawn) */
 					{
 						/* port: (the effect's alone: halo_effect_soft) */
 						extern void halo_effect_soft(int soft);
@@ -4274,14 +4301,15 @@ static short transparent_chain_root(short index, long count)
    objects. Conflicting planes or malformed links leave the input untouched. */
 void rasterizer_transparent_geometry_order_models(short *order, long count)
 {
-	short roots[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short units[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short surfaces[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short original_gap[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short target_gap[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	short result[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
-	boolean seen[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS] = {0};
-	boolean unit_seen[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS] = {0};
+	/* port: static BSS (single-threaded, non-recursive) to keep 56 KB off the stack */
+	static short roots[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short units[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short surfaces[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short original_gap[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short target_gap[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static short result[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static boolean seen[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
+	static boolean unit_seen[RASTERIZER_MAXIMUM_TRANSPARENT_GEOMETRY_GROUPS];
 	long i, j, gap, phase, unit_count = 0, surface_count = 0, emitted = 0;
 	boolean changed = FALSE;
 
@@ -4301,6 +4329,8 @@ void rasterizer_transparent_geometry_order_models(short *order, long count)
 	{
 		return;
 	}
+	memset(seen, 0, (size_t)count * sizeof(seen[0]));
+	memset(unit_seen, 0, (size_t)count * sizeof(unit_seen[0]));
 	surface_count = 0;
 	for (i = 0; i < count; ++i)
 	{
@@ -4479,7 +4509,8 @@ short rasterizer_transparent_glow(
 			&((struct shader_transparent_generic_definition const *)shader)->generic;
 
 		if (generic->type != _shader_transparent_generic_type_2d_map ||
-			generic->framebuffer_blend_function != _framebuffer_blend_function_add ||
+			(generic->framebuffer_blend_function != _framebuffer_blend_function_add &&
+				generic->framebuffer_blend_function != _framebuffer_blend_function_alpha_multiply_add) ||
 			!shader_transparent_generic_create(shader, program))
 		{
 			return 0;
@@ -4537,7 +4568,8 @@ short rasterizer_transparent_glow(
 			&((struct shader_transparent_chicago_definition const *)shader)->chicago;
 
 		if (chicago->type != _shader_transparent_chicago_type_2d_map ||
-			chicago->framebuffer_blend_function != _framebuffer_blend_function_add ||
+			(chicago->framebuffer_blend_function != _framebuffer_blend_function_add &&
+				chicago->framebuffer_blend_function != _framebuffer_blend_function_alpha_multiply_add) ||
 			!shader_transparent_chicago_create(shader, program))
 		{
 			return 0;

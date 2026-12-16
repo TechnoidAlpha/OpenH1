@@ -28,7 +28,7 @@ enum
 	WORLD_SCENE_ID_NONE = -1,
 	/* the most objects a frame's scene holds (the game's own object
 	table's size, as halo_port_capacity.h raises it, is the cap) */
-	WORLD_SCENE_MAXIMUM_INSTANCES = 2048,
+	WORLD_SCENE_MAXIMUM_INSTANCES = 4096,
 	/* the most lights in its light list (the dynamic lights the game
 	submits, as display.dynamic_lights ranks them, plus the structure's
 	light fixtures) */

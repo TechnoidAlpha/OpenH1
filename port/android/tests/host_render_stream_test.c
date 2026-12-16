@@ -1859,6 +1859,7 @@ static void test_round_trip(void)
 	text_printf(&expected, "target delete 7\n");
 
 	ring = xgpu_stream_encode_ring();
+	CHECK(((uintptr_t)ring & (XGPU_STREAM_RING_HEADER_ALIGNMENT - 1)) == 0);
 	printf("round trip: %u frames, the largest %u bytes, %u waits, %u ms waited, the last decoded in %u us\n",
 		ring->frames_submitted, ring->frame_bytes_most, ring->waits, ring->wait_nanoseconds / 1000000,
 		ring->decode_nanoseconds / 1000);
@@ -2078,7 +2079,7 @@ static void test_vertices_kept(void)
 /* malformed records stop the decoder where they are, and say why */
 static void test_malformed(void)
 {
-	struct xgpu_stream_ring *ring = guest_allocate(sizeof(*ring));
+	struct xgpu_stream_ring *ring = xgpu_stream_test_allocate(XGPU_STREAM_RING_HEADER_ALIGNMENT, sizeof(*ring));
 	uint32_t *buffer = xgpu_stream_test_allocate(XGPU_STREAM_RING_ALIGNMENT, 0x10000);
 	unsigned char *pipelines = guest_allocate(XGPU_STREAM_PIPELINES);
 	struct host_render_decoder *decoder;

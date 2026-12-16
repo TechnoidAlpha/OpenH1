@@ -55,6 +55,19 @@ void main()
     float t = length(to);
     if (!(t > 0.0))
         return;
+    // Reject world lens flares / coronas occluded by the first-person weapon (in the viewmodel's
+    // own projection, pass.camera[2].w), matching Halo's Z-buffered occlusion quads so lamps
+    // behind the sniper rifle scope cannot shine through it.
+    float along;
+    vec2 screen = camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, to, 1.0, along);
+    if (along > 0.0)
+    {
+        float fp_t = pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+        vec3 fp_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, fp_t));
+        if (!any(greaterThan(lt2_through(pass.camera[0].xyz, fp_dir, 4.0, LT2_MASK_FIRST_PERSON, uvec3(LT2_SKIP_NONE)),
+            vec3(0.0))))
+            return;
+    }
     if (any(greaterThan(lt2_through(eye.xyz, to / t, t, LT2_MASK_VISIBILITY, uvec3(LT2_SKIP_NONE)), vec3(0.0))))
         atomicAdd(LT2_VISIBILITY_COUNTS[floatBitsToUint(corner.w)], 1u);
 }

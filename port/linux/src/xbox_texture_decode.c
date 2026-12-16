@@ -514,8 +514,8 @@ static unsigned long convert_texel(unsigned char kind, const unsigned char *sour
 	}
 }
 
-BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *description, unsigned long level,
-	const unsigned char *source, const D3DCOLOR *palette, DWORD *destination)
+BOOL xgpu_texture_decode_level_rows(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, const D3DCOLOR *palette, DWORD *destination, unsigned long y0, unsigned long y1)
 {
 	struct format_information information = format_information(description->format);
 	unsigned long width = xgpu_texture_level_dimension(description->width, level);
@@ -523,6 +523,10 @@ BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *descriptio
 	unsigned long depth = xgpu_texture_level_dimension(description->depth, level);
 	unsigned long x, y, z;
 
+	if (y1 > height)
+		y1 = height;
+	if (y0 >= y1)
+		return TRUE;
 	if (description->linear)
 	{
 		/* only the texels a row's pitch holds: a Size word whose pitch is
@@ -533,7 +537,7 @@ BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *descriptio
 
 		if (information.kind == _texel_yuy2 || information.kind == _texel_uyvy)
 			row_texels &= ~1UL;
-		for (y = 0; y < height; y++)
+		for (y = y0; y < y1; y++)
 		{
 			const unsigned char *row = source + y * description->pitch;
 
@@ -545,7 +549,8 @@ BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *descriptio
 	}
 	{
 		struct swizzle_masks masks = swizzle_masks(width, height, depth);
-		unsigned long *x_offsets = malloc(width * sizeof(unsigned long));
+		unsigned long stack_x_offsets[512];
+		unsigned long *x_offsets = width <= 512 ? stack_x_offsets : malloc(width * sizeof(unsigned long));
 
 		if (!x_offsets)
 			return FALSE;
@@ -555,7 +560,7 @@ BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *descriptio
 		{
 			unsigned long z_offset = spread(masks.z, z);
 
-			for (y = 0; y < height; y++)
+			for (y = y0; y < y1; y++)
 			{
 				unsigned long y_offset = spread(masks.y, y) | z_offset;
 
@@ -567,9 +572,18 @@ BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *descriptio
 				}
 			}
 		}
-		free(x_offsets);
+		if (x_offsets != stack_x_offsets)
+			free(x_offsets);
 	}
 	return TRUE;
+}
+
+BOOL xgpu_texture_decode_level(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, const D3DCOLOR *palette, DWORD *destination)
+{
+	unsigned long height = xgpu_texture_level_dimension(description->height, level);
+
+	return xgpu_texture_decode_level_rows(description, level, source, palette, destination, 0, height);
 }
 
 /* ---------- DXT decoding, for ES drivers without S3TC (Mali) */
@@ -619,8 +633,8 @@ static void dxt_color_block(const unsigned char *block, BOOL dxt1, unsigned long
 		colors[index] = palette[(bits >> (index * 2)) & 3];
 }
 
-void xgpu_texture_decode_dxt(const struct xgpu_texture_description *description, unsigned long level,
-	const unsigned char *source, DWORD *destination)
+void xgpu_texture_decode_dxt_rows(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, DWORD *destination, unsigned long block_y0, unsigned long block_y1)
 {
 	unsigned char kind = format_information(description->format).kind;
 	unsigned long width = xgpu_texture_level_dimension(description->width, level);
@@ -630,9 +644,13 @@ void xgpu_texture_decode_dxt(const struct xgpu_texture_description *description,
 	unsigned long block_bytes = kind == _texel_dxt1 ? 8 : 16;
 	unsigned long z, bx, by, x, y;
 
+	if (block_y1 > blocks_y)
+		block_y1 = blocks_y;
+	if (block_y0 >= block_y1)
+		return;
 	for (z = 0; z < depth; z++)
 	{
-		for (by = 0; by < blocks_y; by++)
+		for (by = block_y0; by < block_y1; by++)
 		{
 			for (bx = 0; bx < blocks_x; bx++)
 			{
@@ -697,6 +715,15 @@ void xgpu_texture_decode_dxt(const struct xgpu_texture_description *description,
 			}
 		}
 	}
+}
+
+void xgpu_texture_decode_dxt(const struct xgpu_texture_description *description, unsigned long level,
+	const unsigned char *source, DWORD *destination)
+{
+	unsigned long height = xgpu_texture_level_dimension(description->height, level);
+	unsigned long blocks_y = (height + 3) / 4;
+
+	xgpu_texture_decode_dxt_rows(description, level, source, destination, 0, blocks_y);
 }
 
 /* ---------- an alpha test's coverage (xgpu_coverage.h) */

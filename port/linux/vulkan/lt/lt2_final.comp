@@ -249,21 +249,32 @@ void main()
     if (all(equal(pixel, pass.rectangle.xy)))
     {
         int row = pass.size.y;
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), vec4(pass.corners));
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), vec4(pass.rectangle));
+        vec4 m0 = vec4(pass.corners);
+        vec4 m1 = vec4(pass.rectangle);
         // (w: LT2_VIEW_UPSAMPLE where the readers tint their pixels by how the upsample found their light: the view
         // "upsample", or, for builds whose HALO_LT2_VIEW has no such name, HALO_LT2_REFLECT_PREVIEW at 1000 or more,
         // which the reflections' preview then is less 1000; lt/lt2_light_read.glsl)
         bool classes = pass.size.z == LT2_VIEW_UPSAMPLE || own.preview.x >= 1000.0;
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), vec4(float(pass.size.x), float(own.read.x),
-            float(own.read.y), classes ? float(LT2_VIEW_UPSAMPLE) : 0.0));
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), vec4(own.full_corners));
-        for (int k = 0; k < 4; k++)
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
+        vec4 m2 = vec4(float(pass.size.x), float(own.read.x),
+            float(own.read.y), classes ? float(LT2_VIEW_UPSAMPLE) : 0.0);
+        vec4 m3 = vec4(own.full_corners);
         float k_preview = own.preview.x >= 1000.0 ? own.preview.x - 1000.0 : own.preview.x;
         // (y: the eye's exposure, the compose's)
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), vec4(k_preview > 0.0 ? k_preview : 1.0,
-            lt2_exposure_update(), 0.0, 0.0));
+        vec4 m8 = vec4(k_preview > 0.0 ? k_preview : 1.0, lt2_exposure_update(), 0.0, 0.0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(0, 0), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(1, 0), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(2, 0), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(3, 0), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(4 + k, 0), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(8, 0), m8);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), m8);
     }
     Lt2Vis v = lt2_vis_read(pixel);
     vec4 still = lt2_fetch(LT2_IMAGE_STILL, pixel), direct = lt2_fetch(LT2_IMAGE_DIRECT, pixel);

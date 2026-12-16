@@ -33,6 +33,7 @@ put back after: xgpu_vulkan_lt2_effects_slots); the counts' buffer
 #include "xgpu_vulkan_lt2_visibility.h"
 #include "host.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,6 +44,10 @@ put back after: xgpu_vulkan_lt2_effects_slots); the counts' buffer
 and the buffers of them in turn */
 #define VISIBILITY_MOST 256u
 #define VISIBILITY_BUFFERS 3
+#define PT_BLOOM_MIPS 5
+#define PT_BLOOM_SLOT_BASE (LT2_IMAGE_OWN_EFFECTS + 2)
+#define LT2_WEATHER_HALF_SLOT (LT2_IMAGE_OWN_VOLUME + 4)
+#define LT2_BLASTS_BYTES (16u + XGPU_WORLD_RT_BLASTS * (uint32_t)sizeof(struct xgpu_world_rt_blast))
 
 /* a test as lt2_visibility_rays.comp reads it: the eye and the rectangle's
 width, its first point and the counts' word, a pixel's step across and the
@@ -62,7 +67,9 @@ struct visibility_test
 static struct
 {
 	struct xgpu_vulkan_lt2_frame kept;
-	uint64_t kept_serial;
+	float kept_camera[4][4];
+	int kept_camera_valid;
+	uint64_t kept_serial, kept_frame;
 	int kept_valid, said;
 	/* (HALO_LT2_VISIBILITY_LOG=1: each test logged; 0 not read yet) */
 	int log;
@@ -71,18 +78,79 @@ static struct
 	uint32_t count, most;
 	struct xgpu_vulkan_buffer *buffers[VISIBILITY_BUFFERS];
 	uint64_t used[VISIBILITY_BUFFERS];
+	/* persistent 64-byte sun-flare visibility & temporal-smoothing buffer */
+	struct xgpu_vulkan_buffer *sun_buffer;
+	uint64_t sun_frame;
+	int sun_enabled, sun_reset, sun_said;
+	/* 5-mip native-res linear-HDR optical emissive bloom pyramid */
+	struct xgpu_vulkan_image *bloom_mips[PT_BLOOM_MIPS];
+	uint32_t bloom_w[PT_BLOOM_MIPS], bloom_h[PT_BLOOM_MIPS];
+	int bloom_enabled, bloom_said;
+	/* procedural 3D volumetric explosions & refractive shockwaves */
+	struct xgpu_world_rt_blast blasts[XGPU_WORLD_RT_BLASTS];
+	uint32_t blast_count;
+	struct xgpu_vulkan_buffer *blasts_buffer;
+	int blasts_enabled, blasts_said;
+	/* half-res volumetric weather Pillar 2 scratch (RGBA16F, slot LT2_WEATHER_HALF_SLOT) */
+	struct xgpu_vulkan_image *weather_half;
+	unsigned weather_half_seen;
+	int weather_half_enabled, weather_half_said;
 } visibility;
+
+void xgpu_vulkan_lt2_blasts_set(const void *data, uint32_t count)
+{
+	if (count > XGPU_WORLD_RT_BLASTS)
+		count = XGPU_WORLD_RT_BLASTS;
+	if (!data)
+		count = 0;
+	if (count)
+		memcpy(visibility.blasts, data, count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
+	visibility.blast_count = count;
+}
+
+uint32_t xgpu_vulkan_lt2_blasts_get(struct xgpu_world_rt_blast *out)
+{
+	uint32_t count = visibility.blast_count;
+
+	if (count > XGPU_WORLD_RT_BLASTS)
+		count = XGPU_WORLD_RT_BLASTS;
+	if (out && count)
+		memcpy(out, visibility.blasts, count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
+	return count;
+}
+
+void xgpu_vulkan_lt2_blasts_shutdown(void)
+{
+	if (visibility.blasts_buffer)
+	{
+		xgpu_vulkan_lt2_buffer_free(visibility.blasts_buffer);
+		visibility.blasts_buffer = NULL;
+	}
+	if (visibility.weather_half)
+	{
+		xgpu_vulkan_lt2_image_free(visibility.weather_half);
+		visibility.weather_half = NULL;
+	}
+	visibility.blast_count = 0;
+}
 
 void xgpu_vulkan_lt2_visibility_keep(const struct xgpu_vulkan_lt2_frame *frame)
 {
 	visibility.kept = *frame;
+	visibility.kept_camera_valid = frame->pass != NULL;
+	if (frame->pass)
+		memcpy(visibility.kept_camera, frame->pass->camera, sizeof(visibility.kept_camera));
 	visibility.kept_serial = xgpu_vulkan_serial();
+	visibility.kept_frame = xgpu_vulkan_frame_number();
 	visibility.kept_valid = 1;
+	if (frame->cut)
+		visibility.sun_reset = 1;
 }
 
 static int visibility_ready(void)
 {
-	return visibility.kept_valid && visibility.kept_serial == xgpu_vulkan_serial() && xgpu_vulkan_visibility_counts();
+	return visibility.kept_valid && visibility.kept_frame == xgpu_vulkan_frame_number() &&
+		xgpu_vulkan_visibility_counts();
 }
 
 int xgpu_vulkan_lt2_visibility_rays(const struct xgpu_stream_visibility_rays *rays, uint32_t counter)
@@ -97,7 +165,7 @@ int xgpu_vulkan_lt2_visibility_rays(const struct xgpu_stream_visibility_rays *ra
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 visibility: slot %u test %u, %ux%u rays from %.2f %.2f %.2f to %.2f %.2f "
 			"%.2f (kept %d, its submission %s)", rays->slot, rays->test, rays->width, rays->height, rays->eye[0],
 			rays->eye[1], rays->eye[2], rays->corner[0], rays->corner[1], rays->corner[2], visibility.kept_valid,
-			visibility.kept_serial == xgpu_vulkan_serial() ? "this one" : "another");
+			visibility.kept_frame == xgpu_vulkan_frame_number() ? "this frame" : "another");
 	/* (none to trace them with: the test counts 0) */
 	if (!items || !visibility_ready())
 		return 0;
@@ -161,4 +229,549 @@ int xgpu_vulkan_lt2_visibility_flush(void)
 	/* (those not traced count 0: their glows hidden) */
 	visibility.count = visibility.most = 0;
 	return drawn;
+}
+
+/* Project active volumetric blast spheres into a conservative clamped screen-space
+ * union bounding box within rect (matching camera_screen in lt/camera.glsl and
+ * blast_geometry in lt/lt2_volumetric_blasts.comp). Returns 1 if any blast overlaps
+ * the screen, 0 if all blasts are expired or completely off-screen. */
+static int blasts_screen_rect(const float camera[4][4], const int32_t rect[4],
+	const struct xgpu_world_rt_blast *blasts, uint32_t count, int32_t out_rect[4])
+{
+	const float *eye = camera[0];
+	const float *middle = camera[1];
+	const float *right = camera[2];
+	const float *down = camera[3];
+	float r2 = right[0] * right[0] + right[1] * right[1] + right[2] * right[2];
+	float d2 = down[0] * down[0] + down[1] * down[1] + down[2] * down[2];
+	float off_x, off_y, axis[3], a2, a_len, r_len, d_len, fx, fy;
+	float vp_w = (float)(rect[2] - rect[0]);
+	float vp_h = (float)(rect[3] - rect[1]);
+	int32_t bx0 = rect[2], by0 = rect[3], bx1 = rect[0], by1 = rect[1];
+	int any_visible = 0;
+	uint32_t i;
+
+	if (count == 0u || !(vp_w > 0.0f) || !(vp_h > 0.0f))
+		return 0;
+	if (!(r2 > 1.0e-12f) || !(d2 > 1.0e-12f))
+	{
+		memcpy(out_rect, rect, 4u * sizeof(int32_t));
+		return 1;
+	}
+	off_x = (middle[0] * right[0] + middle[1] * right[1] + middle[2] * right[2]) / r2;
+	off_y = (middle[0] * down[0] + middle[1] * down[1] + middle[2] * down[2]) / d2;
+	axis[0] = middle[0] - right[0] * off_x - down[0] * off_y;
+	axis[1] = middle[1] - right[1] * off_x - down[1] * off_y;
+	axis[2] = middle[2] - right[2] * off_x - down[2] * off_y;
+	a2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+	if (!(a2 > 1.0e-12f))
+	{
+		memcpy(out_rect, rect, 4u * sizeof(int32_t));
+		return 1;
+	}
+	a_len = sqrtf(a2);
+	r_len = sqrtf(r2);
+	d_len = sqrtf(d2);
+	fx = a_len / r_len;
+	fy = a_len / d_len;
+
+	for (i = 0u; i < count; i++)
+	{
+		const struct xgpu_world_rt_blast *b = &blasts[i];
+		float u, rise_rate, expand_hi, rise_z, r_fire, r_bound, r_vis;
+		float wx, wy, wz, xc, yc, zc;
+		float sx_min, sx_max, sy_min, sy_max;
+		int32_t x0, y0, x1, y1;
+
+		if (!(b->duration > 1.0e-3f) || !(b->age >= 0.0f) || !(b->age < b->duration) || !(b->radius > 1.0e-3f))
+			continue;
+		if (!(b->pos[0] == b->pos[0] && b->pos[1] == b->pos[1] && b->pos[2] == b->pos[2]))
+			continue;
+		u = b->age / b->duration;
+		if (u < 0.0f)
+			u = 0.0f;
+		else if (u > 1.0f)
+			u = 1.0f;
+
+		rise_rate = 0.78f;
+		expand_hi = 1.24f;
+		if (b->kind == XGPU_WORLD_RT_BLAST_VEHICLE)
+		{
+			rise_rate = 1.05f;
+			expand_hi = 1.38f;
+		}
+		else if (b->kind == XGPU_WORLD_RT_BLAST_PLASMA)
+		{
+			rise_rate = 0.28f;
+			expand_hi = 1.12f;
+		}
+		else if (b->kind == XGPU_WORLD_RT_BLAST_FUEL_ROD)
+		{
+			rise_rate = 0.48f;
+			expand_hi = 1.18f;
+		}
+		else if (b->kind == XGPU_WORLD_RT_BLAST_WRAITH)
+		{
+			rise_rate = 0.56f;
+			expand_hi = 1.30f;
+		}
+		else if (b->kind == XGPU_WORLD_RT_BLAST_NEEDLER)
+		{
+			rise_rate = 0.22f;
+			expand_hi = 1.05f;
+		}
+		rise_z = b->radius * rise_rate * powf(u, 0.82f);
+		r_fire = b->radius * (0.28f + (expand_hi - 0.28f) * powf(u, 0.34f));
+		/* Generous 1.2x + 0.25 wu margin over the shader's r_bound so plumes never clip. */
+		r_bound = r_fire * 1.34f + 0.15f * b->radius;
+		r_vis = r_bound * 1.20f + 0.25f;
+
+		wx = b->pos[0] - eye[0];
+		wy = b->pos[1] - eye[1];
+		wz = b->pos[2] + rise_z - eye[2];
+		zc = (wx * axis[0] + wy * axis[1] + wz * axis[2]) / a_len;
+		/* Completely behind the camera plane: no forward view ray can hit the sphere. */
+		if (zc + r_vis <= 0.0f)
+			continue;
+		/* Encloses or crosses near/behind the camera: conservatively dispatch full window. */
+		if (zc <= r_vis + 0.1f)
+		{
+			memcpy(out_rect, rect, 4u * sizeof(int32_t));
+			return 1;
+		}
+		xc = (wx * right[0] + wy * right[1] + wz * right[2]) / r_len;
+		yc = (wx * down[0] + wy * down[1] + wz * down[2]) / d_len;
+
+		/* Exact 2D perspective tangent bounds for the sphere in (X, Z) and (Y, Z). */
+		{
+			float lx2 = xc * xc + zc * zc;
+			float tx = sqrtf(fmaxf(lx2 - r_vis * r_vis, 0.0f));
+			float z_lo = tx * zc + r_vis * xc;
+			float z_hi = tx * zc - r_vis * xc;
+
+			sx_min = z_lo > 1.0e-6f ? ((tx * xc - r_vis * zc) / z_lo) * fx - off_x : -1.0f;
+			sx_max = z_hi > 1.0e-6f ? ((tx * xc + r_vis * zc) / z_hi) * fx - off_x : 1.0f;
+		}
+		{
+			float ly2 = yc * yc + zc * zc;
+			float ty = sqrtf(fmaxf(ly2 - r_vis * r_vis, 0.0f));
+			float z_lo = ty * zc + r_vis * yc;
+			float z_hi = ty * zc - r_vis * yc;
+
+			sy_min = z_lo > 1.0e-6f ? ((ty * yc - r_vis * zc) / z_lo) * fy - off_y : -1.0f;
+			sy_max = z_hi > 1.0e-6f ? ((ty * yc + r_vis * zc) / z_hi) * fy - off_y : 1.0f;
+		}
+
+		if (sx_max < -1.0f || sx_min > 1.0f || sy_max < -1.0f || sy_min > 1.0f)
+			continue;
+		sx_min = fmaxf(sx_min, -1.0f);
+		sx_max = fminf(sx_max, 1.0f);
+		sy_min = fmaxf(sy_min, -1.0f);
+		sy_max = fminf(sy_max, 1.0f);
+
+		x0 = rect[0] + (int32_t)floorf((sx_min + 1.0f) * 0.5f * vp_w) - 2;
+		y0 = rect[1] + (int32_t)floorf((sy_min + 1.0f) * 0.5f * vp_h) - 2;
+		x1 = rect[0] + (int32_t)ceilf((sx_max + 1.0f) * 0.5f * vp_w) + 2;
+		y1 = rect[1] + (int32_t)ceilf((sy_max + 1.0f) * 0.5f * vp_h) + 2;
+
+		if (x0 < rect[0]) x0 = rect[0];
+		if (y0 < rect[1]) y0 = rect[1];
+		if (x1 > rect[2]) x1 = rect[2];
+		if (y1 > rect[3]) y1 = rect[3];
+		if (x1 <= x0 || y1 <= y0)
+			continue;
+
+		if (!any_visible)
+		{
+			bx0 = x0;
+			by0 = y0;
+			bx1 = x1;
+			by1 = y1;
+			any_visible = 1;
+		}
+		else
+		{
+			if (x0 < bx0) bx0 = x0;
+			if (y0 < by0) by0 = y0;
+			if (x1 > bx1) bx1 = x1;
+			if (y1 > by1) by1 = y1;
+		}
+	}
+
+	if (!any_visible || bx1 <= bx0 || by1 <= by0)
+		return 0;
+
+	/* Align origin down to an 8-pixel tile boundary inside rect. */
+	bx0 = rect[0] + ((bx0 - rect[0]) & ~7);
+	by0 = rect[1] + ((by0 - rect[1]) & ~7);
+	out_rect[0] = bx0;
+	out_rect[1] = by0;
+	out_rect[2] = bx1;
+	out_rect[3] = by1;
+	return 1;
+}
+
+int xgpu_vulkan_lt2_sun_flare(struct xgpu_vulkan_image *target, const int32_t corners[4])
+{
+	const struct xgpu_vulkan_image_description *desc;
+	int32_t rect[4], blasts_rect[4];
+	uint32_t vis_groups[3] = { 1u, 1u, 1u };
+	uint32_t flare_groups[3];
+	uint32_t vis_own[4];
+	int32_t flare_own[8];
+	int vis_written = LT2_WRITES_BUFFER(VISIBILITY_COUNTS);
+	int flare_written = LT2_IMAGE_OWN_EFFECTS + 1;
+	int pt_mode = xgpu_vulkan_pt_on();
+	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0;
+	int weather_half_ready = 0;
+	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
+	int blasts_on = 0, blasts_ready = 0, blasts_ok = 0;
+	int sun_ok = 0, bloom_ok = 0, weather_ok = 0, ok = 0, k;
+
+	/* Match by frame number rather than submission serial because DLSS RR submits a
+	 * command buffer right before stream_tone_map(), incrementing xgpu_vulkan_serial(). */
+	if (!target || !corners || !visibility.kept_valid || visibility.kept_frame != xgpu_vulkan_frame_number())
+		return 0;
+	if (!xgpu_vulkan_lt2_bake_lattice())
+		return 0;
+	if (visibility.sun_frame == xgpu_vulkan_frame_number())
+		return 0;
+	if (!visibility.blasts_enabled)
+	{
+		const char *env = getenv("HALO_RT_VOLUMETRIC_BLASTS");
+		visibility.blasts_enabled = (!env || env[0] != '0') ? 1 : -1;
+	}
+	blasts_on = visibility.blasts_enabled > 0 && visibility.blast_count > 0u;
+	if (pt_mode)
+	{
+		if (!visibility.sun_enabled)
+		{
+			const char *env = getenv("HALO_PT_SUN_FLARE");
+			visibility.sun_enabled = (!env || env[0] != '0') ? 1 : -1;
+		}
+		if (!visibility.bloom_enabled)
+		{
+			const char *env = getenv("HALO_PT_BLOOM");
+			const char *ref = getenv("HALO_PT_REFERENCE");
+			visibility.bloom_enabled = ((!env || env[0] != '0') && (!ref || atoi(ref) == 0)) ? 1 : -1;
+		}
+	}
+	if (!weather_on && !blasts_on && (!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
+		return 0;
+	desc = xgpu_vulkan_image_description(target);
+	if (!desc || !desc->width || !desc->height || !xgpu_vulkan_image_storage(target))
+		return 0;
+	rect[0] = corners[0] < 0 ? 0 : corners[0] > (int32_t)desc->width ? (int32_t)desc->width : corners[0];
+	rect[1] = corners[1] < 0 ? 0 : corners[1] > (int32_t)desc->height ? (int32_t)desc->height : corners[1];
+	rect[2] = corners[2] < rect[0] ? rect[0] : corners[2] > (int32_t)desc->width ? (int32_t)desc->width : corners[2];
+	rect[3] = corners[3] < rect[1] ? rect[1] : corners[3] > (int32_t)desc->height ? (int32_t)desc->height : corners[3];
+	if (rect[2] <= rect[0] || rect[3] <= rect[1])
+		return 0;
+	vp_w = (uint32_t)(rect[2] - rect[0]);
+	vp_h = (uint32_t)(rect[3] - rect[1]);
+
+	/* Half-res Pillar 2 volumetric precipitation (default ON above 720p; HALO_LT2_WEATHER_HALF_RES=0 disables). */
+	if (weather_on)
+	{
+		if (xgpu_vulkan_lt2_settings_fresh(&visibility.weather_half_seen))
+		{
+			const char *env = getenv("HALO_LT2_WEATHER_HALF_RES");
+			visibility.weather_half_enabled = (!env || env[0] != '0') ? 1 : -1;
+		}
+		if (visibility.weather_half_enabled > 0 && (uint64_t)vp_w * vp_h > 1280u * 720u && vp_w >= 2u && vp_h >= 2u)
+		{
+			weather_half_w = (vp_w + 1u) / 2u;
+			weather_half_h = (vp_h + 1u) / 2u;
+			visibility.weather_half = xgpu_vulkan_lt2_image(visibility.weather_half,
+				XGPU_VULKAN_FORMAT_RGBA16F, weather_half_w, weather_half_h);
+			if (visibility.weather_half)
+				weather_half_ready = 1;
+		}
+	}
+
+	/* Prepare 5-mip bloom pyramid images if bloom is enabled (PT mode). */
+	if (pt_mode && visibility.bloom_enabled > 0)
+	{
+		uint32_t w = (uint32_t)(rect[2] - rect[0]);
+		uint32_t h = (uint32_t)(rect[3] - rect[1]);
+		int ready = (w >= 4u && h >= 4u);
+
+		for (k = 0; k < PT_BLOOM_MIPS && ready; k++)
+		{
+			w = w > 1u ? (w + 1u) / 2u : 1u;
+			h = h > 1u ? (h + 1u) / 2u : 1u;
+			visibility.bloom_mips[k] = xgpu_vulkan_lt2_image(visibility.bloom_mips[k],
+				XGPU_VULKAN_FORMAT_RGBA16F, w, h);
+			visibility.bloom_w[k] = w;
+			visibility.bloom_h[k] = h;
+			if (!visibility.bloom_mips[k])
+				ready = 0;
+		}
+		bloom_ok = ready;
+	}
+
+	if (pt_mode && visibility.sun_enabled > 0)
+	{
+		if (!visibility.sun_buffer)
+		{
+			static const uint32_t zeros[16];
+			visibility.sun_buffer = xgpu_vulkan_buffer_create(sizeof(zeros));
+			if (visibility.sun_buffer)
+			{
+				xgpu_vulkan_buffer_write(visibility.sun_buffer, 0, zeros, (uint32_t)sizeof(zeros), 1);
+				visibility.sun_reset = 1;
+			}
+		}
+	}
+
+	if (blasts_on)
+	{
+		uint32_t count = visibility.blast_count;
+
+		if (count > XGPU_WORLD_RT_BLASTS)
+			count = XGPU_WORLD_RT_BLASTS;
+		if (visibility.kept_camera_valid)
+		{
+			if (!blasts_screen_rect(visibility.kept_camera, rect, visibility.blasts, count, blasts_rect))
+				blasts_on = 0;
+		}
+		else
+			memcpy(blasts_rect, rect, sizeof(blasts_rect));
+	}
+	if (blasts_on)
+	{
+		if (!visibility.blasts_buffer)
+			visibility.blasts_buffer = xgpu_vulkan_buffer_create(LT2_BLASTS_BYTES);
+		if (visibility.blasts_buffer)
+		{
+			uint8_t packed[LT2_BLASTS_BYTES];
+			uint32_t header[4];
+			uint32_t count = visibility.blast_count;
+			uint32_t bytes;
+
+			if (count > XGPU_WORLD_RT_BLASTS)
+				count = XGPU_WORLD_RT_BLASTS;
+			header[0] = count;
+			header[1] = 0u;
+			header[2] = 0u;
+			header[3] = 0u;
+			memcpy(packed, header, sizeof(header));
+			memcpy(packed + 16u, visibility.blasts, count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
+			bytes = 16u + count * (uint32_t)sizeof(struct xgpu_world_rt_blast);
+			xgpu_vulkan_buffer_write(visibility.blasts_buffer, 0, packed, bytes, 1);
+			blasts_ready = 1;
+		}
+	}
+
+	xgpu_vulkan_pass_owner("LT2");
+	/* Bind target, blasts buffer (slot 0, free in sun_flare), half-res weather scratch, and all 5 bloom mips
+	 * up front so the entire post-process runs in one LT2 descriptor set & compute section. */
+	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
+	if (weather_half_ready)
+		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, visibility.weather_half);
+	if (blasts_ready)
+		xgpu_vulkan_lt2_set_buffer(&visibility.kept, LT2_BUFFER_FRAME, visibility.blasts_buffer);
+	if (bloom_ok)
+	{
+		for (k = 0; k < PT_BLOOM_MIPS; k++)
+			xgpu_vulkan_lt2_set_image(&visibility.kept, PT_BLOOM_SLOT_BASE + k, visibility.bloom_mips[k]);
+	}
+	/* Unified RT weather precipitation, splashes/sparkle, and Spartan visor droplets:
+	 * runs right BEFORE bloom for both PT and Hybrid LT2. Above 720p (unless HALO_LT2_WEATHER_HALF_RES=0),
+	 * Pillar 2 volumetric rain/snow runs at half-res into LT2_WEATHER_HALF_SLOT and is depth-aware
+	 * bilateral upsampled at native res alongside crisp native Pillar 3 glints/splashes & Pillar 4 visor beads. */
+	if (weather_on)
+	{
+		struct
+		{
+			int32_t corners[4];
+			int32_t inputs_rect[4];
+			uint32_t params[4];
+		} precip_own;
+		uint32_t precip_groups[3];
+
+		memcpy(precip_own.corners, rect, sizeof(rect));
+		memcpy(precip_own.inputs_rect, visibility.kept.full_rectangle, sizeof(precip_own.inputs_rect));
+		memset(precip_own.params, 0, sizeof(precip_own.params));
+
+		if (weather_half_ready)
+		{
+			int half_written = LT2_WEATHER_HALF_SLOT;
+			int target_written = LT2_IMAGE_OWN_EFFECTS + 1;
+			int half_ok;
+
+			precip_own.params[0] = 1u;
+			precip_own.params[1] = weather_half_w;
+			precip_own.params[2] = weather_half_h;
+			precip_groups[0] = (weather_half_w + 7u) / 8u;
+			precip_groups[1] = (weather_half_h + 7u) / 8u;
+			precip_groups[2] = 1u;
+			half_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip.comp", precip_groups,
+				&precip_own, sizeof(precip_own), &half_written, 1);
+			if (half_ok)
+			{
+				precip_groups[0] = (vp_w + 7u) / 8u;
+				precip_groups[1] = (vp_h + 7u) / 8u;
+				precip_groups[2] = 1u;
+				weather_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip_upsample.comp",
+					precip_groups, &precip_own, sizeof(precip_own), &target_written, 1);
+			}
+			if (!weather_ok)
+				weather_half_ready = 0;
+		}
+		if (!weather_half_ready)
+		{
+			int precip_written = LT2_IMAGE_OWN_EFFECTS + 1;
+
+			precip_own.params[0] = 0u;
+			precip_own.params[1] = 0u;
+			precip_own.params[2] = 0u;
+			precip_groups[0] = (vp_w + 7u) / 8u;
+			precip_groups[1] = (vp_h + 7u) / 8u;
+			precip_groups[2] = 1u;
+			weather_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip.comp", precip_groups,
+				&precip_own, sizeof(precip_own), &precip_written, 1);
+		}
+		if (weather_ok)
+			ok = 1;
+	}
+	/* Procedural 3D raymarched volumetric explosions & refractive shockwaves:
+	 * runs right after weather and BEFORE bloom so glowing fireball cores & shockwave rims
+	 * feed naturally into the 5-mip optical HDR bloom pyramid (0 GPU cost when blast_count == 0). */
+	if (blasts_ready)
+	{
+		struct
+		{
+			int32_t corners[4];
+			int32_t inputs_rect[4];
+			int32_t dispatch_rect[4];
+		} blasts_own;
+		uint32_t blasts_groups[3];
+		int blasts_written = LT2_IMAGE_OWN_EFFECTS + 1;
+
+		memcpy(blasts_own.corners, rect, sizeof(rect));
+		memcpy(blasts_own.inputs_rect, visibility.kept.full_rectangle, sizeof(blasts_own.inputs_rect));
+		memcpy(blasts_own.dispatch_rect, blasts_rect, sizeof(blasts_rect));
+		blasts_groups[0] = (uint32_t)(blasts_rect[2] - blasts_rect[0] + 7) / 8u;
+		blasts_groups[1] = (uint32_t)(blasts_rect[3] - blasts_rect[1] + 7) / 8u;
+		blasts_groups[2] = 1u;
+		blasts_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_volumetric_blasts.comp", blasts_groups,
+			&blasts_own, sizeof(blasts_own), &blasts_written, 1);
+		if (blasts_ok)
+			ok = 1;
+	}
+	if (pt_mode && visibility.sun_enabled > 0 && visibility.sun_buffer)
+	{
+		memset(vis_own, 0, sizeof(vis_own));
+		vis_own[0] = visibility.sun_reset ? 1u : 0u;
+		visibility.sun_reset = 0;
+		xgpu_vulkan_lt2_set_buffer(&visibility.kept, VISIBILITY_COUNTS, visibility.sun_buffer);
+		sun_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_vis.comp", vis_groups,
+			vis_own, sizeof(vis_own), &vis_written, 1);
+	}
+
+	if (bloom_ok)
+	{
+		for (k = 0; k < PT_BLOOM_MIPS && bloom_ok; k++)
+		{
+			struct
+			{
+				int32_t src_rect[4];
+				int32_t dst_size[4];
+				uint32_t params[4];
+			} down_own;
+			uint32_t groups[3];
+			int written = PT_BLOOM_SLOT_BASE + k;
+
+			memset(&down_own, 0, sizeof(down_own));
+			if (k == 0)
+				memcpy(down_own.src_rect, rect, sizeof(rect));
+			else
+			{
+				down_own.src_rect[2] = (int32_t)visibility.bloom_w[k - 1];
+				down_own.src_rect[3] = (int32_t)visibility.bloom_h[k - 1];
+			}
+			down_own.dst_size[0] = (int32_t)visibility.bloom_w[k];
+			down_own.dst_size[1] = (int32_t)visibility.bloom_h[k];
+			down_own.params[0] = k == 0 ? 1u : 0u;
+			down_own.params[1] = k == 0 ? (uint32_t)(LT2_IMAGE_OWN_EFFECTS + 1) : (uint32_t)(PT_BLOOM_SLOT_BASE + k - 1);
+			down_own.params[2] = (uint32_t)(PT_BLOOM_SLOT_BASE + k);
+			groups[0] = (visibility.bloom_w[k] + 7u) / 8u;
+			groups[1] = (visibility.bloom_h[k] + 7u) / 8u;
+			groups[2] = 1u;
+			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_down.comp", groups,
+				&down_own, sizeof(down_own), &written, 1);
+		}
+		for (k = PT_BLOOM_MIPS - 2; k >= 0 && bloom_ok; k--)
+		{
+			struct
+			{
+				int32_t dst_size[4];
+				uint32_t params[4];
+			} up_own;
+			uint32_t groups[3];
+			int written = PT_BLOOM_SLOT_BASE + k;
+
+			memset(&up_own, 0, sizeof(up_own));
+			up_own.dst_size[0] = (int32_t)visibility.bloom_w[k];
+			up_own.dst_size[1] = (int32_t)visibility.bloom_h[k];
+			up_own.params[0] = (uint32_t)k;
+			up_own.params[1] = (uint32_t)(PT_BLOOM_SLOT_BASE + k + 1);
+			up_own.params[2] = (uint32_t)(PT_BLOOM_SLOT_BASE + k);
+			groups[0] = (visibility.bloom_w[k] + 7u) / 8u;
+			groups[1] = (visibility.bloom_h[k] + 7u) / 8u;
+			groups[2] = 1u;
+			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_up.comp", groups,
+				&up_own, sizeof(up_own), &written, 1);
+		}
+	}
+
+	if (sun_ok || bloom_ok)
+	{
+		memset(flare_own, 0, sizeof(flare_own));
+		memcpy(flare_own, rect, sizeof(rect));
+		flare_own[4] = bloom_ok ? 1 : 0;
+		flare_own[5] = sun_ok ? 1 : 0;
+		flare_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
+		flare_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
+		flare_groups[2] = 1u;
+		ok |= xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_flare.comp", flare_groups,
+			flare_own, sizeof(flare_own), &flare_written, 1);
+	}
+	xgpu_vulkan_lt2_section_end();
+	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, NULL);
+	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, NULL);
+	if (blasts_ready)
+		xgpu_vulkan_lt2_set_buffer(&visibility.kept, LT2_BUFFER_FRAME, NULL);
+	for (k = 0; k < PT_BLOOM_MIPS; k++)
+		xgpu_vulkan_lt2_set_image(&visibility.kept, PT_BLOOM_SLOT_BASE + k, NULL);
+	xgpu_vulkan_lt2_effects_slots(&visibility.kept);
+	xgpu_vulkan_pass_owner(NULL);
+	if (ok)
+	{
+		visibility.sun_frame = xgpu_vulkan_frame_number();
+		if (sun_ok && !visibility.sun_said)
+		{
+			visibility.sun_said = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: procedural HDR optical sun corona & lens flare active");
+		}
+		if (bloom_ok && !visibility.bloom_said)
+		{
+			visibility.bloom_said = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: native-res linear-HDR optical emissive bloom pyramid active (%d mips)",
+				PT_BLOOM_MIPS);
+		}
+		if (weather_ok && weather_half_ready && !visibility.weather_half_said)
+		{
+			visibility.weather_half_said = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: half-resolution depth-aware bilateral volumetric weather active "
+				"(%ux%u -> %ux%u)", weather_half_w, weather_half_h, vp_w, vp_h);
+		}
+		if (blasts_ok && !visibility.blasts_said)
+		{
+			visibility.blasts_said = 1;
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: procedural 3D volumetric explosions & refractive shockwaves active");
+		}
+	}
+	return ok;
 }

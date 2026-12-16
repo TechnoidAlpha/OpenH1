@@ -1,0 +1,591 @@
+// Source-lit opaque surfaces. The same path estimator runs during play and on held replay frames.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define MATERIAL_PT true
+#define LT2_LIGHT_FLAG_STILL_COPY 4096u
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read;
+#define LT2_BAKE_MASK_TRACED pt_mask
+#include "lt2_common.glsl"
+#ifndef LT2_INPUT_CARDS
+#define LT2_INPUT_CARDS 0x800u
+#endif
+uint pt_mask;
+#include "lt2_still.glsl"
+
+struct PtVertex
+{
+    vec3 p, n, face, v, diffuse, f0, f90;
+    vec2 cone;
+    float roughness;
+    uint triangle, owner, instance;
+};
+
+#ifdef PT_FEEDBACK
+#include "lt2_pt_feedback.glsl"
+uvec4 pt_tile = uvec4(0u);
+bool pt_primary = false, pt_record = false;
+vec3 pt_albedo;
+uint pt_winner = 0u;
+float pt_contribution = 0.0;
+#ifdef PT_FEEDBACK_DIAGNOSTICS
+float pt_draws = 0.0, pt_tile_draws = 0.0;
+#endif
+#endif
+
+#ifdef PT_SECONDARY
+#include "lt2_pt_secondary.glsl"
+#endif
+
+float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp);
+#define LT2_BAKE_PT_LAMPS
+#include "lt2_bake.glsl"
+#include "lt2_material.glsl"
+#include "lt2_path_hit.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#ifdef PT_RR
+// World units, along the first sampled glossy continuation from the camera
+// surface. Zero means no such sample, 65504 an environment hit.
+float pt_hit_distance = 0.0;
+#endif
+
+vec2 pt_random_pair(inout uint h)
+{
+    float x = lt2_bake_random(h);
+    return vec2(x, lt2_bake_random(h));
+}
+
+vec3 pt_fresnel(PtVertex v, float cosine)
+{
+    return v.f0 + (v.f90 - v.f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+}
+
+// Heitz's GGX visible normal sampling, as in the earlier Vulkan light pass.
+vec3 pt_visible_normal(vec3 v, vec3 n, float alpha, vec2 u)
+{
+    vec3 t, b;
+    lt2_bake_frame(n, t, b);
+    vec3 ve = vec3(dot(v, t), dot(v, b), dot(v, n));
+    vec3 vh = normalize(vec3(alpha * ve.xy, ve.z));
+    float len2 = dot(vh.xy, vh.xy);
+    vec3 t1 = len2 > 0.0 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(len2) : vec3(1.0, 0.0, 0.0);
+    vec3 t2 = cross(vh, t1);
+    float r = sqrt(u.x), phi = 2.0 * LT2_BAKE_PI * u.y;
+    float a = r * cos(phi), c = mix(sqrt(max(1.0 - a*a, 0.0)), r * sin(phi), 0.5 * (1.0 + vh.z));
+    vec3 nh = a * t1 + c * t2 + sqrt(max(1.0 - a*a - c*c, 0.0)) * vh;
+    vec3 ne = normalize(vec3(alpha * nh.xy, max(nh.z, 0.0)));
+    return normalize(t * ne.x + b * ne.y + n * ne.z);
+}
+
+float pt_smith(float cosine, float alpha2)
+{
+    return sqrt(alpha2 + (1.0 - alpha2) * cosine * cosine);
+}
+
+// Returned per unit diffuse irradiance / pi, for next-event samples of analytic emitters.
+vec3 pt_specular(PtVertex v, vec3 l)
+{
+    float nv = max(dot(v.n, v.v), 0.0), nl = max(dot(v.n, l), 0.0);
+    if (nl <= 0.0 || nv <= 0.0 || all(equal(max(v.f0, v.f90), vec3(0.0))))
+        return vec3(0.0);
+    vec3 h = normalize(v.v + l);
+    float nh = max(dot(v.n, h), 0.0), alpha = max(v.roughness * v.roughness, 0.001);
+    float alpha2 = alpha * alpha, den = (1.0 - nh*nh) + nh*nh * alpha2;
+    float vis = 0.5 / max(nl * pt_smith(nv, alpha2) + nv * pt_smith(nl, alpha2), 1.0e-8);
+    return pt_fresnel(v, dot(v.v, h)) * (alpha2 * vis / max(den * den, 1.0e-14));
+}
+
+// Roughness-attenuated single-interface transmission keeps bumped/satin metals and grazing walls
+// from crushing their diffuse layer to black while remaining energy-bounded.
+vec3 pt_diffuse_share(PtVertex v, vec3 l)
+{
+    if (all(equal(max(v.f0, v.f90), vec3(0.0))))
+        return vec3(1.0);
+    vec3 f90_eff = mix(v.f90, v.f0, v.roughness * v.roughness * 0.65);
+    vec3 h_sum = v.v + l;
+    float h_len2 = dot(h_sum, h_sum);
+    vec3 h = h_len2 > 1.0e-12 ? h_sum * inversesqrt(h_len2) : v.n;
+    float vh = clamp(dot(v.v, h), 0.0, 1.0);
+    vec3 f = v.f0 + (f90_eff - v.f0) * pow(1.0 - vh, 5.0);
+    return clamp(vec3(1.0) - f, vec3(0.18), vec3(1.0));
+}
+
+// A perfectly smooth tag has a delta lobe; its specular path sees the actual emitting surface.
+// Rough lobes integrate registered emitters by next-event sampling, including triangle emitters.
+bool pt_mirror(PtVertex v)
+{
+    return v.roughness == 0.0;
+}
+
+// Resample the unshadowed light with the lobes we will actually shade. The primary
+// diffuse estimate is per unit albedo (v.diffuse is one there). For a delta
+// reflection the path samples emissive geometry itself, leaving only analytic
+// lights to the specular next-event estimator.
+float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp)
+{
+    vec3 l = normalize(y - v.p);
+    vec3 response = v.diffuse * pt_diffuse_share(v, l);
+    uint kind = lt2_bake_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 3u) & 255u;
+    if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
+        response += pt_specular(v, l);
+    return lt2_luminance(f * response);
+}
+
+#ifndef PT_RR
+#include "lt2_pt_light_change.glsl"
+vec2 pt_changing_weapon_light = vec2(0.0);
+#endif
+void pt_direct(PtVertex v, vec3 origin, inout uint h, bool primary, out vec3 diffuse, out vec3 specular)
+{
+    vec3 toward;
+    uint which;
+    vec3 lamp = lt2_bake_lamps_near_which(v, v.triangle, v.p, origin, v.n, v.face, v.cone, h, toward, which);
+    diffuse = specular = vec3(0.0);
+    if (which != LT2_BAKE_NO_LAMP && dot(toward, toward) > 0.0)
+    {
+        vec3 l = normalize(toward);
+        diffuse = lamp * pt_diffuse_share(v, l);
+        uint kind = lt2_bake_word(LT2_BAKE_LAMPS_AT + which * 16u + 3u) & 255u;
+        if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
+            specular = lamp * pt_specular(v, l);
+#ifdef PT_SECONDARY
+        if (pt_secondary_key != 0u)
+        {
+#ifdef PT_SECONDARY_DIAGNOSTICS
+            pt_secondary_writes.z += 1.0;
+#endif
+            pt_secondary_record(which, lt2_luminance(v.diffuse * diffuse + specular));
+        }
+#endif
+    }
+#ifdef PT_FEEDBACK
+    if (pt_record && pt_primary && which != LT2_BAKE_NO_LAMP)
+    {
+        float light = lt2_luminance(pt_albedo * diffuse + specular);
+        if (light > 0.0 && !isinf(light))
+        {
+            pt_winner = which + 1u;
+            pt_contribution = min(light, 65504.0);
+        }
+    }
+#endif
+    for (int s = 0; s < lt2_sun_count(); ++s)
+    {
+        Lt2Light sun = lt2_sun(s);
+        // The CPU already partitions the tagged dome and broad fills into lt2_sky_tag().
+        vec3 l = lt2_sun_direction(s, pt_random_pair(h));
+        float nl = dot(v.n, l);
+        if (nl <= 0.0 || dot(v.face, l) <= 0.0)
+            continue;
+        vec3 e = sun.colour.rgb * nl * lt2_bake_visible(origin, l, lt2_sun_reach(sun), v.cone);
+        diffuse += e * pt_diffuse_share(v, l);
+        specular += e * pt_specular(v, l);
+    }
+    uvec2 range = lt2_lights_at(v.p);
+    uint samples = primary ? 2u : 1u;
+    bool enumerate = (own.seed.w & 1u) == 0u || range.y <= samples + 1u;
+    // The raw reference and short lists evaluate each row. In a busy cell the
+    // flashlight has its own sample and zero probability in the remaining pool.
+    uint flashlight = enumerate ? 0xffffffffu : lt2_changing_flashlight(range);
+    uint evaluations = enumerate ? range.y : samples + uint(flashlight != 0xffffffffu);
+    for (uint i = 0u; i < evaluations; ++i)
+    {
+        uint row;
+        float sample_weight = 1.0;
+        if (enumerate)
+            row = lt2_light_row(range.x + i);
+        else if (i == samples)
+            row = flashlight;
+        else
+        {
+            // Split the CDF into two equal-probability strata at the camera.
+            // Across the strata the sum still estimates each row's light once.
+            uint draw = lt2_bake_next(h);
+            if (samples == 2u)
+                draw = (draw >> 1) | (i << 31);
+            float probability;
+            row = lt2_sample_changing(range, draw, probability);
+            if (row == 0xffffffffu || !(probability > 0.0))
+                continue;
+            sample_weight = 1.0 / (float(samples) * probability);
+        }
+        Lt2Light l = lt2_light_record(row);
+        Lt2LightMore m = lt2_light_more(row);
+        if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
+            (m.emitter != 0u && m.emitter == v.instance + 1u) || (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
+            continue;
+        vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, pt_random_pair(h));
+        vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
+        vec3 to = q - origin;
+        float d = length(to);
+        if (!(lt2_luminance(e) > 0.0) || !(d > 0.0))
+            continue;
+        float reach = m.emitter == 0u ? d - max(l.extent.x, 0.0) : d;
+        if (reach > 0.0)
+            e *= lt2_path_visible(origin, to/d, reach, v.cone, uvec3(m.owner, m.carrier, 0u), m.emitter);
+        e *= sample_weight;
+        vec3 dynamic_d = e * pt_diffuse_share(v, to/d);
+        vec3 dynamic_s = vec3(0.0);
+        diffuse += dynamic_d;
+        if ((m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u))
+        {
+            dynamic_s = e * pt_specular(v, to/d);
+            specular += dynamic_s;
+        }
+#ifndef PT_RR
+        if (primary && lt2_first_person(v.owner) && (own.seed.w & 1u) != 0u &&
+            row >= LT2_LIGHT_ROW_CHANGING && (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u)
+            pt_changing_weapon_light += vec2(lt2_luminance(dynamic_d), lt2_luminance(dynamic_s));
+#endif
+    }
+}
+
+float pt_roughness(uint material, float roughness, bool authored)
+{
+    // A model's zero from model_roughness means a mirror *lookup*. Its authored
+    // cube already contains the blur. Also prevent MCC v1 orm.g == 0.0 from
+    // collapsing glossy metals/painted armor into delta mirrors.
+    float cube_r = 0.0;
+    if (material < LT2_MATERIALS_MOST)
+    {
+        uint at = HIT_EVALS + material * 32u;
+        uint cube = table.words[at + 8u];
+        if ((table.words[at + 1u] & 15u) == EVAL_CLASS_MODEL && cube > 0u && cube < HIT_TEXTURES)
+            cube_r = uintBitsToFloat(lt2_buffers[LT2_BUFFER_OWN_REFLECT + 1].words[cube]);
+    }
+    if (authored)
+    {
+        float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
+        float r_orm = min(roughness * 2.0, 1.0);
+        roughness = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
+    }
+    else if (roughness == 0.0 && cube_r > 0.0)
+        roughness = cube_r;
+    return clamp(lt2_material_roughness(material, roughness), 0.0, 1.0);
+}
+
+void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inout vec3 diffuse_sum, inout vec3 specular_sum)
+{
+    vec3 weight = vec3(1.0);
+    bool specular_path = false;
+    for (uint depth = 0u; depth <= own.seed.y; ++depth)
+    {
+        float lift = lt2_reference_lift(v.p);
+        vec3 origin = v.p + v.face * lift;
+        if (depth == 0u)
+        {
+            float grazing = smoothstep(0.08, 0.02, dot(v.face, v.v));
+            if (grazing > 0.0)
+                origin += v.v * (lift * grazing);
+        }
+        vec3 diffuse, specular;
+#ifdef PT_FEEDBACK
+        pt_primary = depth == 0u;
+#endif
+#ifdef PT_SECONDARY
+        if (depth == 1u)
+            pt_secondary_receiver(v.triangle, v.v);
+        else
+            pt_secondary_key = 0u;
+#endif
+        pt_direct(v, origin, h, depth == 0u, diffuse, specular);
+        if (depth == 0u)
+        {
+            diffuse_sum += diffuse; // the compositor applies the primary albedo exactly once
+            specular_sum += specular;
+        }
+        else
+        {
+            vec3 reflected = weight * (v.diffuse * diffuse + specular);
+            if (specular_path) specular_sum += reflected;
+            else diffuse_sum += reflected;
+        }
+        float f = max(v.f0.r, max(v.f0.g, v.f0.b));
+        bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+        bool terminal = depth == own.seed.y;
+        if (terminal && lt2_sky_tag_count() == 0u && !(glossy_surface && pt_mirror(v)))
+            break;
+        float chance = !glossy_surface ? 0.0 : all(equal(min(v.f0, v.f90), vec3(1.0))) ? 1.0 : clamp(f, 0.15, 0.85);
+        bool glossy = lt2_bake_random(h) < chance;
+        // Cover both lobes of a mixed material when the live primary budget allows it.
+        // Each path carries the reciprocal of its lobe's exact sample fraction.
+        if (depth == 0u && primary_paths > 1u && chance > 0.0 && chance < 1.0)
+        {
+            uint specular_paths = clamp(uint(float(primary_paths) * chance + 0.5), 1u, primary_paths - 1u);
+            chance = float(specular_paths) / float(primary_paths);
+            glossy = path_index < specular_paths;
+        }
+        bool delta = glossy && pt_mirror(v);
+        vec3 ray;
+        if (glossy)
+        {
+            float alpha = max(v.roughness * v.roughness, 0.001);
+            vec3 half_vector = delta ? v.n : pt_visible_normal(v.v, v.n, alpha, pt_random_pair(h));
+            ray = reflect(-v.v, half_vector);
+            float nv = max(dot(v.n, v.v), 0.0), nl = dot(v.n, ray);
+            if (!(nl > 0.0))
+                break;
+            float sv = pt_smith(nv, alpha*alpha), sl = pt_smith(nl, alpha*alpha);
+            float ratio = nl * (nv + sv) / max(nl * sv + nv * sl, 1.0e-9);
+            weight *= pt_fresnel(v, dot(v.v, half_vector)) * (ratio / chance);
+        }
+        else
+        {
+            ray = lt2_bake_cosine(v.n, pt_random_pair(h));
+            weight *= v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);
+        }
+        if (dot(v.face, ray) <= 0.0 || all(lessThanEqual(weight, vec3(0.0))))
+            break;
+        if (depth == 0u)
+            specular_path = glossy;
+        vec2 cone = vec2(v.cone.x, glossy ? v.roughness*v.roughness : cone_spread(1.0 / LT2_BAKE_PI));
+        // A terminal vertex still receives direct illumination from the environment. This last
+        // visibility sample adds no scattering vertex and touches no material beyond the path limit.
+        if (terminal && !delta)
+        {
+            vec3 sky = lt2_sky_tag(ray);
+            if (lt2_luminance(sky) > 0.0)
+            {
+                vec3 e = weight * sky * lt2_bake_visible(origin, ray, LT2_BAKE_REACH, cone);
+                if (specular_path) specular_sum += e;
+                else diffuse_sum += e;
+            }
+            break;
+        }
+        Lt2BakeHit hit = lt2_bake_trace(origin, ray, LT2_BAKE_REACH, cone);
+#ifdef PT_RR
+        if (depth == 0u && glossy && pt_hit_distance == 0.0)
+            pt_hit_distance = hit.hit ? min(hit.t, 65504.0) : 65504.0;
+#endif
+        if (delta)
+        {
+            vec3 glow = weight * lt2_path_glow(origin, ray, hit.t, cone, hit.nearest_glass);
+            if (specular_path) specular_sum += glow;
+            else diffuse_sum += glow;
+        }
+        weight *= hit.through;
+        vec3 emission;
+        if (!hit.hit)
+            emission = lt2_sky_tag(ray);
+        else
+        {
+            Material m;
+            float wide;
+            bool lamp;
+            uint material;
+            if (!lt2_path_hit(hit, ray, cone, m, v.p, v.n, v.face, lamp, wide, material, v.triangle))
+                break;
+            // The registered source already supplies direct light through pt_direct for both non-delta lobes.
+            // The table also contains self-lit BSP glows and still/dynamic object glow proxies. Counting their
+            // drawn emission again on this walk would add the same light twice.
+            emission = delta ? max(m.emission, vec3(0.0)) : vec3(0.0);
+            v.v = -ray;
+            if (dot(v.n, v.v) <= 0.0) v.n = v.face;
+            v.diffuse = max(m.diffuse, vec3(0.0));
+            v.owner = uint(hit.c.custom);
+            v.instance = hit.instance;
+            v.cone = vec2(wide, 0.0);
+            lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask, v.f0, v.f90);
+            v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
+        }
+        if (specular_path) specular_sum += weight * emission;
+        else diffuse_sum += weight * emission;
+        if (!hit.hit)
+            break;
+    }
+}
+
+void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
+{
+#ifdef PT_FEEDBACK
+    ivec2 local = pixel - pass.rectangle.xy;
+    bool sparse = all(equal(pixel, pt_feedback_pixel(local / 4, own.seed.x)));
+    uvec4 feedback = uvec4(0u);
+#endif
+    PtVertex v;
+    float primary_roughness = 0.0;
+#ifndef PT_RR
+    bool weapon_history = false;
+#endif
+    vec3 diffuse = vec3(0.0), specular = vec3(0.0);
+    if (lt2_surface(pixel, v.p, v.face, v.n, v.owner))
+    {
+#ifndef PT_RR
+        weapon_history = lt2_first_person(v.owner) && (own.seed.w & 1u) != 0u;
+#endif
+        pt_mask = lt2_path_mask(v.owner);
+        v.v = normalize(pass.camera[0].xyz - v.p);
+        float fv = dot(v.face, v.v);
+        if (fv < 0.0)
+        {
+            bool two_sided = (lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel).y & LT2_INPUT_CARDS) != 0u;
+            v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+        }
+        float nv = dot(v.n, v.v);
+        if (nv <= 0.0)
+            v.n = normalize(v.n + v.v * (0.02 - nv));
+        if (dot(v.n, v.face) <= 0.0)
+            v.n = v.face;
+        Lt2Vis vis = lt2_vis_read(pixel);
+        v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
+        v.triangle = vis.kind == LT2_VIS_KIND_STRUCTURE ? vis.triangle : LT2_BAKE_NO_TRIANGLE;
+        uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
+#ifdef PT_FEEDBACK
+        pt_tile = lt2_fetch_uint(PT_FEEDBACK_TILES, local / 16);
+        if (any(equal(pt_tile, uvec4(0u))) || any(greaterThan(pt_tile, uvec4(lt2_bake_word(0u)))))
+            pt_tile = uvec4(0u);
+        if (sparse)
+        {
+            ivec2 full = pixel;
+            if (own.read.x > 1)
+            {
+                ivec2 size = textureSize(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], 0);
+                ivec4 rect = clamp(own.full_corners, ivec4(0), size.xyxy);
+                vec2 uv = (vec2(pixel - pass.corners.xy) + 0.5) / vec2(pass.corners.zw - pass.corners.xy);
+                full = clamp(rect.xy + ivec2(uv * vec2(rect.zw - rect.xy)), rect.xy, rect.zw - 1);
+            }
+            pt_albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, full).rgb;
+            uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+            feedback.zw = uvec2(words.x, pt_feedback_surface(words.w, vis.mesh, guide.z));
+            feedback.y = packHalf2x16(vec2(0.0, uintBitsToFloat(words.z)));
+        }
+#endif
+        uint material = lt2_surface_material(guide.z, vis);
+        lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb, v.f0, v.f90);
+        v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u)/255.0, (guide.z & 0xc000u) == 0xc000u);
+        primary_roughness = v.roughness;
+        v.diffuse = vec3(1.0);
+        v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y),1.0), 1.0e-4), 0.0);
+        // Allocate independent paths from the primary material alone. A fixed
+        // count (including the raw reference) uses exactly the requested paths.
+        uint samples = own.seed.z;
+        if ((own.seed.w & 2u) != 0u && any(greaterThan(max(v.f0, v.f90), vec3(0.0))))
+        {
+            if (lt2_first_person(v.owner))
+                samples = 3u;
+            else if (v.roughness > 0.0 && v.roughness < 0.5)
+            {
+                // Matte paint often has a small nonzero F0. Spend the second
+                // path when the reflected lobe carries appreciable light,
+                // including a dielectric seen at a grazing angle.
+                vec3 fresnel = pt_fresnel(v, dot(v.n, v.v));
+                if (max(fresnel.r, max(fresnel.g, fresnel.b)) >= 0.2)
+                    samples = 2u;
+            }
+        }
+        for (uint i = 0u; i < samples; ++i)
+        {
+#ifdef PT_SECONDARY
+            uvec4 seed = pcg4d(uvec4(uvec2(pixel), own.seed.x, i));
+            uint h = seed.x;
+            pt_vote_random = seed.yz;
+#else
+            uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
+#endif
+#ifdef PT_FEEDBACK
+            pt_record = sparse && i == 0u;
+#endif
+            pt_path(v, (own.seed.w & 2u) != 0u ? samples : 1u, i, h, diffuse, specular);
+        }
+#ifndef PT_RR
+        pt_changing_weapon_light /= float(samples);
+#endif
+        diffuse /= float(samples);
+        specular /= float(samples);
+    }
+#ifdef PT_FEEDBACK
+    if (sparse)
+    {
+        feedback.x = pt_winner;
+        feedback.y |= packHalf2x16(vec2(pt_contribution, 0.0));
+        imageStore(lt2_uint_out[PT_FEEDBACK_SAMPLES], local / 4, feedback);
+    }
+#ifdef PT_FEEDBACK_DIAGNOSTICS
+    diffuse = vec3(pt_tile.x != 0u ? 1.0 : 0.0, pt_tile_draws, pt_draws);
+#endif
+#endif
+#ifdef PT_SECONDARY_DIAGNOSTICS
+    diffuse = pt_secondary_reads;
+    specular = pt_secondary_writes;
+#endif
+    if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
+    if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
+#ifdef PT_RR
+    result_d = vec4(max(diffuse, vec3(0.0)), pt_hit_distance / LT2_PT_RR_HIT_SCALE);
+#else
+    result_d = vec4(max(diffuse, vec3(0.0)), weapon_history ?
+        pt_change_pack(pt_changing_weapon_light) : 0.0);
+#endif
+    result_s = vec4(max(specular, vec3(0.0)), (own.seed.w & 1u) != 0u ? primary_roughness : 1.0);
+}
+
+// The native queue shares a scratch binding with the hybrid probes, which are inactive during PT.
+#define NATIVE_LIST lt2_buffers[LT2_BUFFER_OWN_MOVERS].words
+#ifdef PT_NATIVE_SELECT
+#include "lt2_pt_native_reuse.glsl"
+#endif
+void main()
+{
+    ivec2 pixel;
+#ifdef PT_NATIVE_SELECT
+    bool valid_pixel = lt2_pixel(pixel);
+    pt_native_select(pixel, valid_pixel);
+#else
+#ifdef PT_NATIVE_TRACE
+    uint task = (gl_WorkGroupID.y * 256u + gl_WorkGroupID.x) * 64u + gl_LocalInvocationIndex;
+    if (task >= NATIVE_LIST[3])
+        return;
+    uint id = NATIVE_LIST[4u + uint(pass.size.x * pass.size.y) + task];
+    pixel = ivec2(int(id % uint(pass.size.x)), int(id / uint(pass.size.x)));
+#else
+    if (!lt2_pixel(pixel))
+        return;
+#endif
+    if (all(equal(pixel, pass.rectangle.xy)))
+    {
+        int row = pass.size.y;
+        vec4 m0 = vec4(pass.corners);
+        vec4 m1 = vec4(pass.rectangle);
+        vec4 m2 = vec4(pass.size.x, own.read.x, own.read.y, 0);
+        vec4 m3 = vec4(own.full_corners);
+        vec4 m8 = vec4(1.0, 1.0, 0.0, 0.0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(0, 0), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(1, 0), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(2, 0), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(3, 0), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(4 + k, 0), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(8, 0), m8);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(0, row), m0);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(1, row), m1);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(2, row), m2);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(3, row), m3);
+        for (int k = 0; k < 4; k++)
+            imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(4 + k, row), pass.camera[k]);
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], ivec2(8, row), m8);
+    }
+    vec4 result_d, result_s;
+    ivec2 offset = ivec2(pass.size.x, 0);
+#ifdef PT_NATIVE_SCATTER
+    uint index = uint(pixel.y * pass.size.x + pixel.x);
+    uint source = NATIVE_LIST[4u + index];
+    // The ray pass already wrote every source. This dispatch writes only receivers,
+    // so no invocation changes data another invocation reads.
+    if (source == index)
+        return;
+    result_d = vec4(0.0);
+    result_s = vec4(0.0);
+    if (source != 0xffffffffu)
+    {
+        ivec2 q = ivec2(int(source % uint(pass.size.x)), int(source / uint(pass.size.x)));
+        result_d = lt2_fetch(LT2_IMAGE_FINAL, q);
+        result_s = lt2_fetch(LT2_IMAGE_FINAL, q + offset);
+    }
+#else
+    pt_shade(pixel, result_d, result_s);
+#endif
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, result_d);
+    imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, result_s);
+#endif
+}

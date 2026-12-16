@@ -37,19 +37,18 @@
 	<screen name="goat/graphics" kind="goat" tab="GRAPHICS">
 		<section key="section_0" title="QUALITY"/>
 		<row key="graphics" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen" label="GRAPHICS PRESET"/>
-		<row key="render_resolution" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
-		<row key="render_resolution_metalfx" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
-		<row key="render_resolution_dlss" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
+		<row key="ray_traced_lighting" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen"/>
 		<row key="temporal_aa" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="temporal_aa_dlss" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="temporal_aa_metalfx" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
-		<row key="temporal_aa_dlss_get" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
+		<row key="render_resolution" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
+		<row key="render_resolution_metalfx" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
+		<row key="render_resolution_dlss" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
 		<row key="temporal_aa_sharpness" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen" label="UPSCALER SHARPNESS"/>
 		<row key="frame_generation" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="dynamic_resolution" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="battery_saver" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen"/>
 		<row key="gpu" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
-		<row key="experimental" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/video_settings_screen"/>
 		<section key="page_1" title="ADVANCED GRAPHICS" page="true"/>
 		<section key="section_1" title="DETAIL" inside="true"/>
 		<row key="anti_aliasing" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen" help="Smooths jagged edges. FXAA and SMAA cost little; MSAA is sharper and costs more of the graphics card."/>
@@ -63,7 +62,6 @@
 		<row key="alpha_coverage" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
 		<section key="section_2" title="LIGHTING" inside="true"/>
 		<row key="shadow_resolution" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
-		<row key="shadows" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/frame_rate_screen"/>
 		<row key="contact_shadows" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
 		<row key="per_pixel_lighting" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen" label="PER-PIXEL LIGHTING"/>
 		<row key="smooth_lightmaps" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen"/>
@@ -357,8 +355,6 @@
 		<row key="mods_folder" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mods_settings/mods_settings_screen"/>
 		<section key="section_9" title="GAME MAPS"/>
 		<row key="game_data" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mods_settings/mods_settings_screen"/>
-		<section key="section_10" title="ADD-ONS"/>
-		<row key="dlss_addon" kind="ref" open="main_menu/settings_select/player_setup/player_profile_edit/mods_settings/mods_settings_screen"/>
 		<row key="network_setup" kind="link" label="ONLINE" open="main_menu/settings_select/player_setup/player_profile_edit/network_setup/network_settings_screen"/>
 	</screen>
 	<screen name="goat/vr" kind="goat" tab="VR">

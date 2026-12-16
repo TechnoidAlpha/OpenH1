@@ -1343,6 +1343,29 @@ void custom_edition_structure_bsp_unload(
 	return;
 }
 
+byte const *custom_edition_structure_bsp_kept_vertices(
+	long tag_index,
+	unsigned long *size_out)
+{
+	struct custom_edition_geometry_globals const *globals = &custom_edition_geometry_globals;
+	long index;
+
+	if (size_out)
+		*size_out = 0;
+	if (tag_index == NONE)
+		return NULL;
+	for (index = 0; index < globals->kept_count; index++)
+	{
+		if (globals->kept[index].tag_index == tag_index && globals->kept[index].vertices)
+		{
+			if (size_out)
+				*size_out = globals->kept[index].size;
+			return globals->kept[index].vertices;
+		}
+	}
+	return NULL;
+}
+
 void custom_edition_structure_bsps_dispose(
 	void)
 {

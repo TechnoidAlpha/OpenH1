@@ -90,10 +90,12 @@ symbols in this file:
 #include "objects/objects.h"
 #include "physics/point_physics.h"
 #include "render/render.h"
+#include "render/render_sprite.h" /* port: _build_sprite_perpendicular */
 #include "saved games/game_state.h"
 #include "scenario/scenario.h"
 #include "sound/game_sound.h"
 #include "sound/sound_definitions.h"
+#include "tag_files/tag_files.h" /* port: tag_get_name */
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the effects' lights' emitters */
 
@@ -820,6 +822,145 @@ static boolean particle_update_physics(
 	return TRUE;
 }
 
+/* port: case-insensitive substring check for RT particle filtering (render-only) */
+static boolean particle_port_str_contains_ci(
+	char const *haystack,
+	char const *needle)
+{
+	char const *p;
+
+	if (!haystack || !needle || !*needle)
+		return FALSE;
+	for (p = haystack; *p; p++)
+	{
+		char const *a = p;
+		char const *b = needle;
+
+		while (*a && *b)
+		{
+			unsigned char ca = (unsigned char)*a;
+			unsigned char cb = (unsigned char)*b;
+
+			if (ca >= 'A' && ca <= 'Z')
+				ca = (unsigned char)(ca + ('a' - 'A'));
+			if (cb >= 'A' && cb <= 'Z')
+				cb = (unsigned char)(cb + ('a' - 'A'));
+			if (ca != cb)
+				break;
+			a++;
+			b++;
+		}
+		if (!*b)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean particle_port_name_has_any(
+	char const *a,
+	char const *b,
+	char const *const *words,
+	int count)
+{
+	int i;
+
+	for (i = 0; i < count; i++)
+	{
+		if (particle_port_str_contains_ci(a, words[i]) ||
+			particle_port_str_contains_ci(b, words[i]))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* port: flat water-surface ripple/wake cards (_build_sprite_perpendicular) replaced by
+RT water wakes (lt2_water_wakes.glsl); never matches blood, scorch, or combat explosions */
+static boolean particle_port_is_water_surface_quad(
+	struct particle_definition const *definition,
+	char const *tag_name,
+	char const *bitmap_name)
+{
+	static char const *const exclusions[] = {
+		"blood", "scorch", "decal", "explosion", "fire", "smoke",
+		"spark", "plasma", "shield", "teleport", "flash"
+	};
+	static char const *const water_words[] = {
+		"ripple", "water", "wake", "puddle", "splash"
+	};
+
+	if (definition->sprite_orientation != _build_sprite_perpendicular)
+		return FALSE;
+	if (particle_port_name_has_any(tag_name, bitmap_name, exclusions, (int)NUMBEROF(exclusions)))
+		return FALSE;
+	return particle_port_name_has_any(tag_name, bitmap_name, water_words, (int)NUMBEROF(water_words));
+}
+
+/* port: upright 2D water footstep splash/spray sprites (attenuated under RT so forced
+light = white does not flash bright white rectangles around wading feet on b30) */
+static boolean particle_port_is_water_footstep_splash(
+	struct particle_definition const *definition,
+	char const *tag_name,
+	char const *bitmap_name)
+{
+	static char const *const splash_words[] = {
+		"splash", "spray", "footstep", "ripple", "foam", "drop"
+	};
+
+	if (TEST_FLAG(definition->flags, _particle_definition_self_illuminated_bit))
+		return FALSE;
+	if (!particle_port_str_contains_ci(tag_name, "water") &&
+		!particle_port_str_contains_ci(bitmap_name, "water"))
+		return FALSE;
+	if (particle_port_str_contains_ci(tag_name, "waterfall") ||
+		particle_port_str_contains_ci(bitmap_name, "waterfall"))
+		return FALSE;
+	return particle_port_name_has_any(tag_name, bitmap_name, splash_words, (int)NUMBEROF(splash_words));
+}
+
+/* port: classify low-res 2001 explosion smoke/dirt/debris billboard cards when 3D
+volumetric blasts (lt2_volumetric_blasts.comp) are active: 1 = explicit explosion/grenade
+billboard, 2 = oversized alpha-blended dust/smoke/dirt card, 0 = leave crisp (sparks,
+plasma trails, muzzle flashes, flames, blood, etc.) */
+static int particle_port_explosion_smoke_class(
+	struct particle_definition const *definition,
+	char const *tag_name,
+	char const *bitmap_name,
+	real radius_scale)
+{
+	static char const *const keep_crisp[] = {
+		"spark", "plasma", "needle", "bolt", "flare", "beam",
+		"lightning", "shield", "blood", "water", "muzzle", "tracer",
+		"teleport", "steam", "exhaust", "contrail", "jet", "thruster",
+		"flame", "ember", "flash"
+	};
+	static char const *const blast_words[] = {
+		"explosion", "grenade", "frag", "detonat", "blast", "fireball"
+	};
+	static char const *const dust_words[] = {
+		"smoke", "dirt", "dust", "debris", "clod", "cloud", "puff"
+	};
+	short blend = definition->shader.framebuffer_blend_function;
+
+	/* keep additive (3) and alpha-multiply-add (7) emissive particles crisp */
+	if (blend == 3 || blend == 7)
+		return 0;
+	if (particle_port_name_has_any(tag_name, bitmap_name, keep_crisp, (int)NUMBEROF(keep_crisp)))
+		return 0;
+	if (particle_port_name_has_any(tag_name, bitmap_name, blast_words, (int)NUMBEROF(blast_words)))
+		return 1;
+	if (blend == 0 &&
+		!TEST_FLAG(definition->flags, _particle_definition_self_illuminated_bit) &&
+		particle_port_name_has_any(tag_name, bitmap_name, dust_words, (int)NUMBEROF(dust_words)))
+	{
+		real peak_radius = definition->radius_upper_bound * radius_scale;
+		real base_radius = definition->radius_lower_bound * radius_scale;
+
+		if (peak_radius >= 0.45f || base_radius >= 0.35f)
+			return 2;
+	}
+	return 0;
+}
+
 void particle_new(
 	struct new_particle_data const *data)
 {
@@ -829,6 +970,10 @@ void particle_new(
 	real_point3d position;
 	long particle_index;
 	boolean cosmetic, ticking = FALSE; /* port: (below) */
+	boolean rt_pass = FALSE; /* port: RT water wake & volumetric blast sprite cleanup */
+	boolean rt_water_flat = FALSE;
+	char const *tag_name = NULL;
+	char const *bitmap_name = NULL;
 
 	match_assert_valid_real_vector3d(
 		"c:\\halo\\SOURCE\\effects\\particles.c",
@@ -847,6 +992,19 @@ void particle_new(
 		return;
 
 	definition = particle_definition_get(data->definition_index);
+
+	/* port: when RT lighting & RT water wakes are active, suppress flat water-surface
+	ripple/wake quads that clash with 3D RT water wakes and flash white around wading feet */
+	rt_pass = lt_lights_pass_on() != 0;
+	if (rt_pass)
+	{
+		tag_name = tag_get_name(data->definition_index);
+		if (definition->bitmap.index != NONE)
+			bitmap_name = tag_get_name(definition->bitmap.index);
+		rt_water_flat = particle_port_is_water_surface_quad(definition, tag_name, bitmap_name);
+		if (rt_water_flat && definition->effect.index == NONE)
+			return;
+	}
 
 	if (data->object_index != NONE)
 	{
@@ -1011,6 +1169,50 @@ void particle_new(
 			particle->color.rgb.red *= diffuse.red;
 			particle->color.rgb.green *= diffuse.green;
 			particle->color.rgb.blue *= diffuse.blue;
+		}
+	}
+
+	/* port: under RT lighting, suppress flat water quads with death effects, soften bright
+	2D wading splash cards, and gently tone down oversized low-res 2001 explosion dirt/smoke
+	billboards so they blend around 3D volumetric blasts without harsh square edges */
+	if (rt_pass)
+	{
+		if (rt_water_flat)
+		{
+			particle->color.alpha = 0.0f;
+			particle->color.rgb.red = 0.0f;
+			particle->color.rgb.green = 0.0f;
+			particle->color.rgb.blue = 0.0f;
+			particle->radius = 0.0f;
+		}
+		else if (particle_port_is_water_footstep_splash(definition, tag_name, bitmap_name))
+		{
+			particle->color.alpha *= 0.65f;
+			particle->color.rgb.red *= 0.55f;
+			particle->color.rgb.green *= 0.55f;
+			particle->color.rgb.blue *= 0.55f;
+		}
+		else
+		{
+			int smoke_class = particle_port_explosion_smoke_class(
+				definition, tag_name, bitmap_name, data->radius);
+
+			if (smoke_class == 1)
+			{
+				particle->radius *= 0.65f;
+				particle->color.alpha *= 0.42f;
+				particle->color.rgb.red *= 0.62f;
+				particle->color.rgb.green *= 0.62f;
+				particle->color.rgb.blue *= 0.62f;
+			}
+			else if (smoke_class == 2)
+			{
+				particle->radius *= 0.78f;
+				particle->color.alpha *= 0.58f;
+				particle->color.rgb.red *= 0.72f;
+				particle->color.rgb.green *= 0.72f;
+				particle->color.rgb.blue *= 0.72f;
+			}
 		}
 	}
 

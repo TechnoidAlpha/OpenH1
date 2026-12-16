@@ -83,6 +83,7 @@ symbols in this file:
 #include "view_fov.h" /* port: port/linux/game/view_fov.c (the zoomed reticle's scale) */
 #include "mcc_hud_draw.h" /* port: port/linux/game/mcc_hud_draw.c */
 #include "headshot_indicator.h" /* port: port/linux/game/headshot_indicator.c */
+#include "render_interpolation.h" /* port: port/linux/game/render_interpolation.c */
 
 #include <math.h>
 #include <string.h>
@@ -1766,7 +1767,28 @@ static void render_weapon_hud(
 				hud_zoomed_layout_begin(&window_bounds);
 
 			state_index = element->header.state_type;
-			value = (byte)number_values[state_index];
+			if (state_index == 2 && weapon_state)
+			{
+				real heat = render_interpolation_hud_meter(
+					local_player_index,
+					RENDER_INTERPOLATION_METER_WEAPON_HEAT,
+					weapon_state->heat);
+
+				value = (byte)PIN((short)(heat * 255.0f), 0, UNSIGNED_CHAR_MAX);
+			}
+			else if (state_index == 3 && weapon_state)
+			{
+				real age = render_interpolation_hud_meter(
+					local_player_index,
+					RENDER_INTERPOLATION_METER_WEAPON_AGE,
+					weapon_state->age);
+
+				value = (byte)PIN((short)((1.0f - age) * 100.0f), 0, UNSIGNED_CHAR_MAX);
+			}
+			else
+			{
+				value = (byte)number_values[state_index];
+			}
 			hud_draw_meter(
 				local_player_index,
 				placement, /* port: honor the resolved MCC child anchor */

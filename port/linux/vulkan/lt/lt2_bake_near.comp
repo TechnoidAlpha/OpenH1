@@ -66,7 +66,10 @@ float lt2_bake_near_distance(vec3 p, vec3 a, vec3 b, vec3 c)
 float lt2_bake_near_bound(uint lamp, vec3 corner[3], vec3 front)
 {
     uint word = LT2_BAKE_LAMPS_AT + lamp * 16u;
-    if ((lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_TRIANGLE || (lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_FIXTURE)
+    uint kind = lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
+    if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
         vec4 w0 = lt2_bake_vec4(word), w1 = lt2_bake_vec4(word + 4u), w2 = lt2_bake_vec4(word + 8u),
             w3 = lt2_bake_vec4(word + 12u);
@@ -76,11 +79,26 @@ float lt2_bake_near_bound(uint lamp, vec3 corner[3], vec3 front)
         lit = normalize(lit);
         float ahead = max(max(dot(corner[0] - q[0], lit), dot(corner[1] - q[0], lit)), dot(corner[2] - q[0], lit));
         float above = max(max(dot(q[0] - corner[0], front), dot(q[1] - corner[0], front)), dot(q[2] - corner[0], front));
+        if (is_quad)
+        {
+            vec3 q3 = w0.xyz + w1.xyz + w2.xyz;
+            above = max(above, dot(q3 - corner[0], front));
+        }
         if (ahead <= 0.0 || above <= 0.0)
             return 0.0;
-        vec3 middle = (q[0] + q[1] + q[2]) / 3.0;
-        float reach = sqrt(max(max(dot(q[0] - middle, q[0] - middle), dot(q[1] - middle, q[1] - middle)),
-            dot(q[2] - middle, q[2] - middle)));
+        vec3 middle;
+        float reach;
+        if (is_quad)
+        {
+            middle = w0.xyz + 0.5 * (w1.xyz + w2.xyz);
+            reach = 0.5 * max(length(w1.xyz + w2.xyz), length(w1.xyz - w2.xyz));
+        }
+        else
+        {
+            middle = (q[0] + q[1] + q[2]) / 3.0;
+            reach = sqrt(max(max(dot(q[0] - middle, q[0] - middle), dot(q[1] - middle, q[1] - middle)),
+                dot(q[2] - middle, q[2] - middle)));
+        }
         float d = max(lt2_bake_near_distance(middle, corner[0], corner[1], corner[2]) - reach, 0.0);
         float d2 = max(d * d, 1.0e-8), far = max(d, 1.0e-4);
         return lt2_luminance(w3.rgb) * min(1.0, w1.w / (LT2_BAKE_PI * d2)) * min(1.0, ahead / far) *
@@ -105,10 +123,13 @@ float lt2_bake_near_bound(uint lamp, vec3 corner[3], vec3 front)
 vec3 lt2_bake_near_point(uint lamp, vec2 u)
 {
     uint word = LT2_BAKE_LAMPS_AT + lamp * 16u;
-    if ((lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_TRIANGLE || (lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u)) == LT2_BAKE_LAMP_FIXTURE)
+    uint kind = lt2_bake_word(word + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
+    if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
         vec3 c0 = lt2_bake_vec4(word).xyz, e1 = lt2_bake_vec4(word + 4u).xyz, e2 = lt2_bake_vec4(word + 8u).xyz;
-        if (u.x + u.y > 1.0)
+        if (!is_quad && u.x + u.y > 1.0)
             u = 1.0 - u;
         vec3 normal = cross(e1, e2);
         return lt2_bake_offset(c0 + u.x * e1 + u.y * e2, dot(normal, normal) > 0.0 ? normalize(normal) : vec3(0.0));

@@ -1,0 +1,73 @@
+// For each tile, reproject sixteen sparse receiver samples and resample
+// four emitter IDs in proportion to their measured, shadowed radiance.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uint frame; uint reuse;
+#include "lt2_common.glsl"
+#include "lt2_pt_reproject.glsl"
+#include "lt2_pt_feedback.glsl"
+
+layout(local_size_x = 4, local_size_y = 4) in;
+shared float weights[16];
+shared uint lamps[16], picks[4];
+
+void main()
+{
+    ivec2 tile = ivec2(gl_WorkGroupID.xy), cell = ivec2(gl_GlobalInvocationID.xy);
+    uint lane = gl_LocalInvocationIndex;
+    uint lamp = 0u;
+    float weight = 0.0;
+    if (own.reuse != 0u && all(lessThan(cell * 4, pass.rectangle.zw - pass.rectangle.xy)))
+    {
+        ivec2 p = pt_feedback_pixel(cell, own.frame), prev;
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, p);
+        uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, p);
+        float depth = uintBitsToFloat(words.z);
+        if ((words.y & LT2_INPUT_PRESENT) != 0u && depth > 0.0 && !isinf(depth))
+        {
+            vec3 world = pass.camera[0].xyz + lt2_pixel_ray(p, words.w) * depth;
+            if (previous_pixel(p, world, words.w, guide.w, prev))
+            {
+                uvec4 sample_data = lt2_fetch_uint(PT_FEEDBACK_SAMPLES, (prev - pass.rectangle.xy) / 4);
+                vec2 wd = unpackHalf2x16(sample_data.y);
+                float predicted = length(world - pass.previous[0].xyz);
+                vec3 face = lt2_unfold(unpackSnorm2x16(words.x));
+                if (sample_data.x != 0u && wd.x > 0.0 && !isinf(wd.x) && wd.y > 0.0 && !isinf(wd.y) &&
+                    predicted > 0.0 && !isinf(predicted) &&
+                    sample_data.w == pt_feedback_surface(words.w, lt2_fetch_uint(LT2_IMAGE_VIS, p).x, guide.z) &&
+                    abs(wd.y - predicted) <= max(0.001, 0.012 * predicted) &&
+                    dot(face, lt2_unfold(unpackSnorm2x16(sample_data.z))) > 0.94)
+                {
+                    lamp = sample_data.x;
+                    weight = wd.x;
+                }
+            }
+        }
+    }
+    weights[lane] = weight;
+    lamps[lane] = lamp;
+    barrier();
+    if (lane < 4u)
+    {
+        float total = 0.0;
+        for (uint i = 0u; i < 16u; ++i)
+            total += weights[i];
+        // Stratification retains low-variance proportions even for an
+        // outlier. Shading computes the PDF of these realized four picks.
+        float u = float(pcg4d(uvec4(tile, own.frame, lane)).x >> 8u) * (1.0 / 16777216.0);
+        float target = (float(lane) + u) * 0.25 * total;
+        uint pick = 0u;
+        for (uint i = 0u; i < 16u; ++i)
+        {
+            if (weights[i] > 0.0)
+                pick = lamps[i];
+            target -= weights[i];
+            if (target < 0.0)
+                break;
+        }
+        picks[lane] = pick;
+    }
+    barrier();
+    if (lane == 0u)
+        imageStore(lt2_uint_out[PT_FEEDBACK_TILES], tile, uvec4(picks[0], picks[1], picks[2], picks[3]));
+}

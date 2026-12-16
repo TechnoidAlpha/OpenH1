@@ -1,0 +1,65 @@
+/*
+XGPU_VULKAN_RT.H
+
+Stage 2 / Stage 3 Vulkan ray-tracing interfaces exported by xgpu_vulkan_rt.c:
+- GPU bone interpolation keyframe ingestion (XGPU_STREAM_WORLD_RT_KEYFRAMES)
+- Camera frustum feed for frustum-aware skinning cadence
+- Unified double-buffered skinned vertex buffer & per-object getters for
+  Stage 3 (Primary-Ray PT / VisBuf / Unified GPU skinning)
+*/
+
+#ifndef XGPU_VULKAN_RT_H
+#define XGPU_VULKAN_RT_H
+
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+struct xgpu_world_rt_keyframe_header;
+struct xgpu_world_rt_trs;
+
+/* Ingest 30 Hz TRS keyframes + per-frame interpolation headers from the stream. */
+void xgpu_vulkan_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, uint32_t count,
+	const struct xgpu_world_rt_trs *trs, uint32_t trs_count);
+
+/* Pass the active camera basis (struct xgpu_world_ao_pass.camera[4][4]:
+camera[0] = eye, [1] = middle ray, [2] = screen x unit, [3] = screen y unit)
+for frustum-aware skinning cadence and eye distance checks. */
+void xgpu_vulkan_rt_set_camera(const float camera[4][4]);
+
+/* Double-buffered unified GPU skinning output buffers (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR).
+current holds this frame's skinned vertices; previous holds the previous frame's
+skinned vertices at the exact same word offset (out_at). Returns 1 if ready, 0 otherwise. */
+struct xgpu_vulkan_rt_skinned_buffers
+{
+	VkBuffer current;
+	VkBuffer previous;
+	VkDeviceSize current_size;
+	VkDeviceSize previous_size;
+	uint32_t parity;
+};
+int xgpu_vulkan_rt_skinned_buffers(struct xgpu_vulkan_rt_skinned_buffers *out);
+
+/* Query a skinned object's output offset, vertex count, frustum state, and root
+transform by its stream key (datum handle or first-person owner). Returns 1 if
+found and built, 0 otherwise. */
+struct xgpu_vulkan_rt_skinned_object
+{
+	uint32_t key;
+	uint32_t mesh;
+	uint32_t out_at;
+	uint32_t vertex_count;
+	int in_frustum;
+	int prev_valid;
+	float root_transform[3][4];
+};
+int xgpu_vulkan_rt_skinned_object(uint32_t key, struct xgpu_vulkan_rt_skinned_object *out);
+
+/* 1 if RT is ready and the active scene contains a structure BSP mesh (same
+check as xgpu_vulkan_rt_store_metadata_only), 0 otherwise (e.g. ui.map). */
+int xgpu_vulkan_rt_has_structure(void);
+
+/* Built instance count in the active RT scene copy (0 if none built). */
+uint32_t xgpu_vulkan_rt_built_instance_count(void);
+
+#endif

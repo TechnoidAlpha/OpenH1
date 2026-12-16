@@ -80,6 +80,9 @@ static struct
 	/* when it last drew, for the longest it may wait for the stream */
 	uint64_t drawn;
 	int servicing, ready;
+	/* monotonic progress for the active load, and whether the guest owns the caption */
+	float progress;
+	int guest_caption;
 } loading;
 
 /* The line the loading screen shows while a map's preparation compiles
@@ -225,6 +228,20 @@ static void preparation_caption_update(const struct host_render_backend *backend
 	}
 	if (!preparation_caption.shown || done != preparation_caption.done || total != preparation_caption.total)
 		preparation_caption_show(backend, done, total);
+	/* During a map load (when the guest has not set its own wait caption),
+	drive the loading ring sweep across 55%..85% with real shader compile progress. */
+	if (!loading.guest_caption && total > 0 && backend->loading_progress)
+	{
+		float prep = 0.55f + 0.30f * ((float)done / (float)total);
+
+		if (prep > 0.85f)
+			prep = 0.85f;
+		if (prep > loading.progress)
+		{
+			loading.progress = prep;
+			backend->loading_progress(backend->context, loading.progress);
+		}
+	}
 }
 
 /* The loading picture covers the stream's work while the game waits for
@@ -262,6 +279,10 @@ static void loading_service(int waiting)
 		return;
 	loading.servicing = 1;
 	preparation_caption_update(loading.backend);
+	/* Re-deliver current epoch's progress once frame 0 has established art->epoch
+	so early progress updates that arrived before frame 0 are never dropped. */
+	if (loading.frame.serial > 0 && loading.progress > 0.0f && loading.backend->loading_progress)
+		loading.backend->loading_progress(loading.backend->context, loading.progress);
 	loading.frame.elapsed_ns = now - loading.frame.started_ns;
 	loading.frame.serial++;
 	loading_presentation_build(&loading.frame);
@@ -337,6 +358,8 @@ static void loading_set(const struct host_render_backend *backend, int active)
 	{
 		loading.frame.epoch++;
 		loading.frame.serial = 0;
+		loading.progress = 0.0f;
+		loading.guest_caption = 0;
 		memset(loading.costs, 0, sizeof(loading.costs));
 		loading.cost_index = 0;
 		loading.frame.started_ns = monotonic_nanoseconds();
@@ -399,10 +422,11 @@ struct host_render_decoder
 	struct
 	{
 		int twins, replaying;
+		int motion_bootstrap, motion_open;
 		uint32_t from;
 		struct host_render_draw_state start;
-		/* the walks played again, and those ended without (said once) */
-		uint32_t replayed, single;
+		/* the walks played again, skipped, and those ended without (said once) */
+		uint32_t replayed, skipped, single;
 	} walk;
 	uint32_t position;
 	struct xgpu_stream_pipeline_define *pipelines[XGPU_STREAM_PIPELINES];
@@ -522,6 +546,8 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_VR_SKY] = sizeof(struct xgpu_stream_value),
 	[XGPU_STREAM_VR_EYE_FEED] = sizeof(struct xgpu_stream_vr_values) + 7 * sizeof(float),
 	[XGPU_STREAM_VR_EYE_TINT] = sizeof(struct xgpu_stream_vr_values) + 3 * sizeof(float),
+	[XGPU_STREAM_WORLD_RT_KEYFRAMES] = sizeof(struct xgpu_stream_world_rt_keyframes),
+	[XGPU_STREAM_PHOTO_MODE] = sizeof(struct xgpu_stream_photo_mode),
 };
 
 struct host_render_decoder *host_render_decoder_new(const struct host_render_backend *backend,
@@ -911,6 +937,8 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 
 		memcpy(&progress, &value->value, sizeof(progress));
 		host_load_trace("loading.progress", "progress=%.3f", (double)progress);
+		if (progress == progress)
+			loading.progress = progress < 0.0f ? 0.0f : progress > 1.0f ? 1.0f : progress;
 		CALL(loading_progress, progress);
 		break;
 	}
@@ -934,6 +962,7 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				(uint64_t)extent[0] * extent[1] != value->value - sizeof(extent))
 				return XGPU_STREAM_ERROR_RECORD;
 		}
+		loading.guest_caption = value->value ? 1 : 0;
 		CALL(loading_caption, value->value ? start + sizeof(*value) + sizeof(extent) : NULL, extent[0], extent[1]);
 		break;
 	}
@@ -1069,7 +1098,23 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 			return XGPU_STREAM_ERROR_BOUNDS;
 		/* (none in the walk played as the pre-pass's) */
 		if (decoder->walk.twins)
+		{
+			if (motion->phase == XGPU_MOTION_OBJECTS_BEGIN)
+			{
+				decoder->walk.motion_open = 1;
+				if (!decoder->state.motion)
+					decoder->walk.motion_bootstrap = 1;
+			}
+			else if (motion->phase == XGPU_MOTION_OBJECTS_END)
+			{
+				decoder->walk.motion_open = 0;
+			}
+			else
+			{
+				decoder->walk.motion_bootstrap = 1;
+			}
 			break;
+		}
 		/* (the previous frame's constants this frame's, from the first but
 		a render scale's stretch's, as the backends keep them) */
 		memcpy(&upscale, &motion->pass, sizeof(upscale));
@@ -1147,6 +1192,8 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		if (prepass->phase == XGPU_WORLD_AO_PREPASS_BEGIN && prepass->replay)
 		{
 			decoder->walk.twins = 1;
+			decoder->walk.motion_bootstrap = 0;
+			decoder->walk.motion_open = 0;
 			decoder->walk.from = decoder->position + size;
 			decoder->walk.start = decoder->state;
 		}
@@ -1154,7 +1201,17 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		{
 			decoder->walk.twins = 0;
 			if (prepass->phase == XGPU_WORLD_AO_PREPASS_END && prepass->replay)
+			{
+				if (!decoder->walk.motion_bootstrap && !decoder->walk.motion_open &&
+					backend->world_ao_walk_skip && backend->world_ao_walk_skip(context))
+				{
+					if (!decoder->walk.skipped++)
+						host_logf(HOST_LOG_INFO, "render stream: display.ambient_occlusion \"world\"'s walk "
+							"skipped second pass (direct depth + compose)");
+					break;
+				}
 				return walk_replay(decoder, decoder->position);
+			}
 			if (!decoder->walk.single++)
 				host_logf(HOST_LOG_INFO, "render stream: display.ambient_occlusion \"world\"'s walk handed over "
 					"in parts: walked again by the game");
@@ -1181,12 +1238,14 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 
 		/* (id 0's own kinds: the textures' slots, the poses, the
 		materials' evaluations and animated values, the instances' colours
-		and moves, the glows, the facts) */
+		and moves, the glows, the facts, the water wakes, the weather, the
+		volumetric blasts) */
 		int whole_map = mesh->kind == XGPU_WORLD_AO_MESH_TEXTURES || mesh->kind == XGPU_WORLD_AO_MESH_POSES ||
 			mesh->kind == XGPU_WORLD_AO_MESH_MATERIALS || mesh->kind == XGPU_WORLD_AO_MESH_MATERIAL_FRAME ||
 			mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_COLOURS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_MOVES ||
 			mesh->kind == XGPU_WORLD_AO_MESH_GLOWS || mesh->kind == XGPU_WORLD_AO_MESH_INSTANCE_FACTS ||
-			mesh->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS;
+			mesh->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS || mesh->kind == XGPU_WORLD_AO_MESH_WATER_WAKES ||
+			mesh->kind == XGPU_WORLD_AO_MESH_WEATHER || mesh->kind == XGPU_WORLD_AO_MESH_BLASTS;
 
 		if (mesh->id >= XGPU_STREAM_WORLD_AO_MESHES || mesh->count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES ||
 			(!mesh->id && !whole_map && (mesh->count || mesh->kind != XGPU_WORLD_AO_MESH_TRIANGLES)) ||
@@ -1214,7 +1273,13 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 				(uint64_t)mesh->count * 8u != mesh->size)) ||
 			(mesh->kind == XGPU_WORLD_AO_MESH_TEXTURE_FACTS && (mesh->count > XGPU_WORLD_RT_TEXTURES ||
 				(uint64_t)mesh->count * 8u != mesh->size)) ||
-			mesh->kind > XGPU_WORLD_AO_MESH_TEXTURE_FACTS ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_WATER_WAKES && (mesh->count > XGPU_WORLD_RT_WATER_WAKES ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_water_wake) != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_WEATHER && (mesh->count > 1u ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_weather) != mesh->size)) ||
+			(mesh->kind == XGPU_WORLD_AO_MESH_BLASTS && (mesh->count > XGPU_WORLD_RT_BLASTS ||
+				(uint64_t)mesh->count * sizeof(struct xgpu_world_rt_blast) != mesh->size)) ||
+			mesh->kind > XGPU_WORLD_AO_MESH_BLASTS ||
 			(mesh->size && !data_inside(decoder, start, size, mesh->data, mesh->size)))
 			return XGPU_STREAM_ERROR_BOUNDS;
 		CALL(world_ao_mesh, mesh);
@@ -1233,6 +1298,25 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		CALL(world_ao_instances, instances);
 		break;
 	}
+	case XGPU_STREAM_WORLD_RT_KEYFRAMES:
+	{
+		const struct xgpu_stream_world_rt_keyframes *kf = (const void *)start;
+		uint64_t expected;
+
+		if (kf->count > XGPU_WORLD_RT_POSES ||
+			kf->trs_count > XGPU_WORLD_RT_POSES * XGPU_WORLD_RT_POSE_NODES * 2u)
+			return XGPU_STREAM_ERROR_BOUNDS;
+		expected = (uint64_t)kf->count * sizeof(struct xgpu_world_rt_keyframe_header) +
+			(uint64_t)kf->trs_count * sizeof(struct xgpu_world_rt_trs);
+		if (expected != kf->size ||
+			(kf->size && !data_inside(decoder, start, size, kf->data, kf->size)))
+			return XGPU_STREAM_ERROR_BOUNDS;
+		CALL(world_rt_keyframes, kf);
+		break;
+	}
+	case XGPU_STREAM_PHOTO_MODE:
+		CALL(photo_mode, (const void *)start);
+		break;
 	case XGPU_STREAM_TARGET_CREATE:
 		CALL(target_create, (const void *)start);
 		break;
@@ -1443,29 +1527,27 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 		uint32_t stream_count = (uint32_t)__builtin_popcount(vertices->streams);
 		uint32_t attribute_count = (uint32_t)__builtin_popcount(vertices->attributes);
 		const float (*values)[4];
-		int s, reg;
+		uint32_t bits;
 
 		if (!vertices->layout || vertices->layout >= XGPU_STREAM_LAYOUTS || !decoder->layouts[vertices->layout])
 			return XGPU_STREAM_ERROR_ID;
 		if (sizeof(*vertices) + stream_count * sizeof(*streams) + attribute_count * 16 > size)
 			return XGPU_STREAM_ERROR_RECORD;
 		input->layout = decoder->layouts[vertices->layout];
+		/* Draws usually bind a single stream. Clear the slots that disappeared
+		and apply only the wire records that follow, in register order. */
+		for (bits = input->present & ~vertices->streams; bits; bits &= bits - 1u)
+			memset(&input->streams[__builtin_ctz(bits)], 0, sizeof(input->streams[0]));
 		input->present = vertices->streams;
-		memset(input->streams, 0, sizeof(input->streams));
-		for (s = 0; s < 16; s++)
+		for (bits = vertices->streams; bits; bits &= bits - 1u)
 		{
-			if (!(vertices->streams & (1u << s)))
-				continue;
 			if (streams->segment < 0 && !data_inside(decoder, start, size, streams->data, streams->bytes))
 				return XGPU_STREAM_ERROR_BOUNDS;
-			input->streams[s] = *streams++;
+			input->streams[__builtin_ctz(bits)] = *streams++;
 		}
 		values = (const void *)streams;
-		for (reg = 0; reg < 16; reg++)
-		{
-			if (vertices->attributes & (1u << reg))
-				memcpy(input->attributes[reg], *values++, 16);
-		}
+		for (bits = vertices->attributes; bits; bits &= bits - 1u)
+			memcpy(input->attributes[__builtin_ctz(bits)], *values++, sizeof(input->attributes[0]));
 		CALL(set_vertices, input);
 		break;
 	}
@@ -1806,6 +1888,7 @@ struct fence_entry
 };
 
 static const struct host_render_backend *render_backend;
+static host_render_event_pump render_event_pump;
 
 static struct
 {
@@ -1813,6 +1896,9 @@ static struct
 	pthread_cond_t work;    /* for the render thread: records, a waiting guest, the end */
 	pthread_cond_t done;    /* for the guest: bytes released, frames retired */
 	pthread_t thread;
+	pthread_t owner_thread;
+	int owner_thread_valid, pumping_events;
+	uint64_t last_event_pump;
 	int running, stopping;
 	struct xgpu_stream_ring *ring;
 	struct host_render_decoder *decoder;
@@ -1925,6 +2011,9 @@ static struct
 		uint64_t due, whole, cost;
 	} step;
 	int step_woken;
+	/* optional low-latency hooks (VK_NV_low_latency2 / Reflex; atomic reads on guest thread) */
+	host_render_stream_latency_sleep_fn latency_sleep;
+	host_render_stream_latency_end_fn latency_sim_end;
 } render =
 {
 	.variable_last = 1,
@@ -1978,6 +2067,11 @@ const struct host_render_backend *host_render_stream_backend(void)
 	return render_backend;
 }
 
+void host_render_stream_set_event_pump(host_render_event_pump pump)
+{
+	render_event_pump = pump;
+}
+
 void host_render_stream_gpu_completed(void)
 {
 	pthread_mutex_lock(&render.lock);
@@ -2004,9 +2098,25 @@ static void fence_account(const struct fence_entry *entry)
 			render.targets[frame % 8].frame == frame && render.targets[frame % 8].free)
 		{
 			int64_t wait = (int64_t)(render.gpu_done - render.handed[frame % 8].time);
+			int64_t lead;
 
-			frame_pacing_lead_add(&render.leads, frame_pacing_variable_lead(render.targets[frame % 8].free,
-				render.handed[frame % 8].input, wait));
+			if (render.variable_last)
+			{
+				/* Avoid injecting raw 1-frame GPU prediction error (G_{k-2} - G_{k-1})
+				into render.leads: track actual CPU work (handed - input) plus a
+				modest 0.5 ms margin so GPU frame-time swings never drive lead
+				negative and force display_wait() to oversleep. */
+				int64_t cpu_work = render.handed[frame % 8].time > render.handed[frame % 8].input ?
+					(int64_t)(render.handed[frame % 8].time - render.handed[frame % 8].input) : 0;
+
+				lead = cpu_work + 500000ll;
+			}
+			else
+			{
+				lead = frame_pacing_variable_lead(render.targets[frame % 8].free,
+					render.handed[frame % 8].input, wait);
+			}
+			frame_pacing_lead_add(&render.leads, lead);
 			/* (the log's line each second: host_render_stream_submit writes it) */
 			frame_pacing_wait_add(&render.waits, wait);
 			if (!render.waits_since)
@@ -2430,6 +2540,10 @@ int host_render_stream_open(uint32_t ring_address)
 		render.decoder = NULL;
 		return -1;
 	}
+	render.owner_thread = pthread_self();
+	render.owner_thread_valid = 1;
+	render.pumping_events = 0;
+	render.last_event_pump = monotonic_nanoseconds();
 	render.running = 1;
 	return 0;
 }
@@ -2494,8 +2608,14 @@ uint64_t host_render_stream_frame_clock(void)
 
 void host_render_stream_variable_latency(int least)
 {
+	int next = least ? 1 : 0;
+
 	pthread_mutex_lock(&render.lock);
-	render.variable_last = least ? 1 : 0;
+	if (render.variable_last != next)
+	{
+		render.variable_last = next;
+		memset(&render.leads, 0, sizeof(render.leads));
+	}
 	pthread_mutex_unlock(&render.lock);
 }
 
@@ -2763,7 +2883,8 @@ static void display_wait(uint64_t *start)
 		render.targets[next % 8].frame = next;
 		render.targets[next % 8].target = 0;
 		render.targets[next % 8].free = gpu_free;
-		start_time = frame_pacing_lead(&render.leads, render.variable_last, &lead) ?
+		start_time = (render.variable_last ? frame_pacing_lead_recent(&render.leads, 4, &lead) :
+			frame_pacing_lead(&render.leads, 0, &lead)) ?
 			frame_pacing_variable_start_time(gpu_free, lead +
 			(int64_t)(extra < FRAME_PACING_WAIT_MAXIMUM_NS ? extra : FRAME_PACING_WAIT_MAXIMUM_NS)) : 0;
 		/* (no longer than the longest wait for the display: a GPU that
@@ -2893,6 +3014,57 @@ static int loading_stream_waits(void)
 		__atomic_load_n(&ring->decoded, __ATOMIC_ACQUIRE);
 }
 
+/* (render.lock held) if a desktop event pump is registered, we are on the
+stream's owning UI thread, and >= 100 ms has elapsed since the last frame
+submit or pump, unlock and pump OS/compositor events (Wayland xdg_wm_base.ping,
+X11 _NET_WM_PING, Win32, AppKit) so neither long waits nor bursts of short
+submits during cold map/shader preparation trigger an "unresponsive" dialog. */
+static void pump_events_if_due_locked(void)
+{
+	host_render_event_pump pump = render_event_pump;
+	uint64_t now;
+
+	if (!pump || !render.owner_thread_valid || !pthread_equal(pthread_self(), render.owner_thread) ||
+		render.pumping_events)
+	{
+		return;
+	}
+	now = monotonic_nanoseconds();
+	if (now - render.last_event_pump < 100000000ULL)
+		return;
+	render.last_event_pump = now;
+	render.pumping_events = 1;
+	pthread_mutex_unlock(&render.lock);
+	pump();
+	pthread_mutex_lock(&render.lock);
+	render.pumping_events = 0;
+	render.last_event_pump = monotonic_nanoseconds();
+}
+
+static void wait_done_pumping(void)
+{
+	host_render_event_pump pump = render_event_pump;
+
+	if (pump && render.owner_thread_valid && pthread_equal(pthread_self(), render.owner_thread) &&
+		!render.pumping_events)
+	{
+		struct timespec until;
+
+		pump_events_if_due_locked();
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_nsec += 100000000L;
+		if (until.tv_nsec >= 1000000000L)
+		{
+			until.tv_sec++;
+			until.tv_nsec -= 1000000000L;
+		}
+		if (pthread_cond_timedwait(&render.done, &render.lock, &until) == ETIMEDOUT)
+			pump_events_if_due_locked();
+		return;
+	}
+	pthread_cond_wait(&render.done, &render.lock);
+}
+
 static void guest_wait(uint64_t *start)
 {
 	if (!*start)
@@ -2904,7 +3076,7 @@ static void guest_wait(uint64_t *start)
 	/* (read by the render thread's loading picture without the lock) */
 	__atomic_add_fetch(&render.guest_waiting, 1, __ATOMIC_RELAXED);
 	pthread_cond_signal(&render.work);
-	pthread_cond_wait(&render.done, &render.lock);
+	wait_done_pumping();
 	__atomic_sub_fetch(&render.guest_waiting, 1, __ATOMIC_RELAXED);
 }
 
@@ -2932,27 +3104,43 @@ static void guest_paced(uint64_t start)
 void host_render_stream_submit(uint32_t flags)
 {
 	struct xgpu_stream_ring *ring = render.ring;
-	uint64_t start = 0;
+	uint64_t start = 0, submitted_frame = 0;
+	int do_reflex_sleep = 0;
 
 	if (!render.running)
 		return;
 	if (flags & XGPU_STREAM_SUBMIT_FRAME)
 	{
+		host_render_stream_latency_end_fn sim_end = __atomic_load_n(&render.latency_sim_end, __ATOMIC_ACQUIRE);
+
+		submitted_frame = (uint64_t)__atomic_load_n(&ring->frames_submitted, __ATOMIC_RELAXED);
+		if (sim_end && submitted_frame)
+			sim_end(submitted_frame);
 		host_performance_thread();
 		host_stall_frame();
 	}
 	pthread_mutex_lock(&render.lock);
 	render.committed = __atomic_load_n(&ring->committed, __ATOMIC_ACQUIRE);
 	if (flags & XGPU_STREAM_SUBMIT_FRAME)
-		render.frame_submitted[++render.frames_committed % 8] = monotonic_nanoseconds();
+	{
+		uint64_t now = monotonic_nanoseconds();
+
+		render.frame_submitted[++render.frames_committed % 8] = now;
+		render.last_event_pump = now;
+	}
+	else
+		pump_events_if_due_locked();
 	pthread_cond_signal(&render.work);
 	while (!ring->error)
 	{
 		/* (a display that queues the frames: those this thread has taken
 		off, so that its own wait for the display, an image or a present,
-		holds the game's next frame too) */
+		holds the game's next frame too; for VRR, gate on retired_frames
+		updated immediately by the timeline watcher thread instead of
+		taken_off_frames which lags until RENDER finishes decoding) */
 		if ((flags & XGPU_STREAM_SUBMIT_FRAME) && ring->frames_submitted -
-			(render.frames_ahead ? render.taken_off_frames : render.retired_frames) >
+			(render.frames_ahead && render.display_paced != HOST_RENDER_DISPLAY_VARIABLE ?
+			render.taken_off_frames : render.retired_frames) >
 			(render.frames_ahead && render.frames_ahead <= ring->frames_in_flight ? render.frames_ahead - 1 :
 			ring->frames_in_flight))
 			guest_wait(&start);
@@ -2973,6 +3161,9 @@ void host_render_stream_submit(uint32_t flags)
 			render.paced_nanoseconds += monotonic_nanoseconds() - paced;
 			__atomic_store_n(&ring->paced_microseconds, (uint32_t)(render.paced_nanoseconds / 1000u), __ATOMIC_RELEASE);
 		}
+		/* (avoid double-pacing with display_wait when HOST_RENDER_DISPLAY_BOUNDED
+		or another display pacing mode is already active) */
+		do_reflex_sleep = !render.display_paced;
 	}
 	guest_waited(start);
 	/* (VRR's: the frames' waits on the GPU in the last second, written
@@ -2990,9 +3181,24 @@ void host_render_stream_submit(uint32_t flags)
 				"lead %s", waits.frames, waits.waited_frames, (double)waits.waited / waits.frames / 1e6,
 				(double)waits.most / 1e6, (double)waits.idle / waits.frames / 1e6,
 				last ? "the last frame's (low latency on)" : "the most of the last frames' (low latency off)");
-		return;
 	}
-	pthread_mutex_unlock(&render.lock);
+	else
+		pthread_mutex_unlock(&render.lock);
+	if ((flags & XGPU_STREAM_SUBMIT_FRAME) && !ring->error)
+	{
+		host_render_stream_latency_sleep_fn sleep_fn = __atomic_load_n(&render.latency_sleep, __ATOMIC_ACQUIRE);
+
+		if (sleep_fn)
+		{
+			uint64_t sleep_start = monotonic_nanoseconds(), sleep_elapsed;
+
+			sleep_fn(submitted_frame + 1ull, do_reflex_sleep);
+			sleep_elapsed = monotonic_nanoseconds() - sleep_start;
+			ring->wait_nanoseconds += (uint32_t)sleep_elapsed;
+			render.paced_nanoseconds += sleep_elapsed;
+			__atomic_store_n(&ring->paced_microseconds, (uint32_t)(render.paced_nanoseconds / 1000u), __ATOMIC_RELEASE);
+		}
+	}
 }
 
 void host_render_stream_wait(uint32_t position)
@@ -3021,7 +3227,7 @@ void host_render_stream_call(void (*function)(void *argument), void *argument)
 	}
 	pthread_mutex_lock(&render.lock);
 	while (render.call && !render.ring->error)
-		pthread_cond_wait(&render.done, &render.lock);
+		wait_done_pumping();
 	if (render.ring->error)
 	{
 		/* (no records are played after a malformed one: nor is this) */
@@ -3035,7 +3241,7 @@ void host_render_stream_call(void (*function)(void *argument), void *argument)
 	run = render.calls_run;
 	pthread_cond_signal(&render.work);
 	while (render.calls_run == run && !render.ring->error)
-		pthread_cond_wait(&render.done, &render.lock);
+		wait_done_pumping();
 	pthread_mutex_unlock(&render.lock);
 }
 
@@ -3074,6 +3280,13 @@ uint32_t host_render_stream_frame_playing(void)
 	return render.submitted_at_open + (render.frames_played - render.played_at_open) + 1;
 }
 
+void host_render_stream_latency_hooks(host_render_stream_latency_sleep_fn sleep_fn,
+	host_render_stream_latency_end_fn sim_end_fn)
+{
+	__atomic_store_n(&render.latency_sleep, sleep_fn, __ATOMIC_RELEASE);
+	__atomic_store_n(&render.latency_sim_end, sim_end_fn, __ATOMIC_RELEASE);
+}
+
 void host_render_stream_gpu_frame(uint32_t frame, uint64_t nanoseconds)
 {
 	struct xgpu_stream_ring *ring = render.ring;
@@ -3109,5 +3322,7 @@ void host_render_stream_close(void)
 	host_render_record_stop();
 	host_render_decoder_free(render.decoder);
 	render.decoder = NULL;
+	render.owner_thread_valid = 0;
+	render.pumping_events = 0;
 	render.running = 0;
 }

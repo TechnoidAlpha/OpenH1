@@ -8,6 +8,8 @@
 #ifndef LT2_REFLECT_PIXEL_GLSL
 #define LT2_REFLECT_PIXEL_GLSL
 
+#include "lt2_weather_surface.glsl"
+
 // a pixel as the reflection sees it: its point, geometric normal (toward the eye) and shaded normal, owner, guides'
 // words, its next pixels' shaded normals (x, y; 0 none), its vis, its view's width in pixels, and the lighting's pixel
 // it is at (the direct image's: its suns' visibility)
@@ -298,9 +300,6 @@ float lt2_reflect_shine(Lt2ReflectPixel r, vec3 normal, vec3 n, vec3 v, float al
     return shine;
 }
 
-// (the least reflectance head-on of a conductor: past every clear material's, water 0.02, glass 0.04, diamond 0.17)
-#define LT2_REFLECT_CONDUCTOR 0.2
-
 // the pixel's reflected radiance (what the compose multiplies by the specular albedo); scale its material's
 // reflection scale (lt2_reflect_scale.glsl); shine the narrow suns' highlight, per unit of the specular pass's albedo
 vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
@@ -316,6 +315,16 @@ vec3 lt2_reflect_pixel(Lt2ReflectPixel r, out float scale, out float shine)
     float bump = material < LT2_SCALE_MATERIALS ? lt2_material_bump_scale(material) : 1.0;
     if (bump < 1.0)
         normal = normalize(mix(n, normal, bump));
+    if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && !lt2_first_person(r.owner))
+    {
+        float rough = sqrt(clamp(alpha, 1.0e-4, 1.0));
+        vec3 w_f0 = vec3(0.0);
+        vec3 w_f90 = vec3(1.0);
+        lt2_weather_apply_surface(r.p, n, r.owner, normal, rough, w_f0, w_f90);
+        if (dot(normal, v) <= 0.0)
+            normal = n;
+        alpha = max(rough * rough, 1.0e-3);
+    }
 
     // (one ray, the mirror direction about the shaded normal, at every roughness: no sample of the lobe, so nothing
     // that moves from frame to frame nor a fixed pattern of the lobe's strata for DLSS SR to keep. The lobe is in

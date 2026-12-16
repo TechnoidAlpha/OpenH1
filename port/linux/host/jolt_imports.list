@@ -22,7 +22,10 @@ host_jolt_clock_us
 host_jolt_rig_create
 host_jolt_rig_destroy
 host_jolt_rig_get_body
+host_jolt_rig_get_poses
 host_jolt_rig_add_velocity
+host_jolt_rig_add_velocities
 host_jolt_rig_drive
+host_jolt_rig_drive_batch
 host_jolt_rig_active
 host_jolt_rig_set_active

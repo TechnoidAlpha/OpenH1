@@ -15,6 +15,11 @@ static struct
 	uint32_t lamp_count, samples;
 } bake;
 static uint32_t lamp_words[LAMP_WORDS];
+static struct
+{
+	struct xgpu_vulkan_lt2_light *still;
+	int still_count;
+} lt2d;
 
 #include "under_test.inc"
 
@@ -46,6 +51,41 @@ static void case_alias(void)
 	for (k = 0; k < count; k++)
 		CHECK(fabs(chance[k] - powers[k] / total) < 1e-5, "lamp %u drawn %f, its share %f", k, chance[k],
 			powers[k] / total);
+}
+
+static void case_fixtures(void)
+{
+	struct xgpu_vulkan_lt2_light lights[3];
+	int suns, fixtures, i;
+
+	for (suns = 0; suns <= 2; suns++)
+		for (fixtures = 0; fixtures <= 1; fixtures++)
+		{
+			memset(lights, 0, sizeof(lights));
+			for (i = 0; i < suns; i++)
+			{
+				lights[i].axis[3] = LT2_LIGHT_SUN;
+				lights[i].colour[0] = 8.0f;
+			}
+			if (fixtures)
+			{
+				lights[suns].axis[3] = LT2_LIGHT_SPOT;
+				lights[suns].colour[0] = lights[suns].colour[1] = lights[suns].colour[2] = 0.25f;
+			}
+			lt2d.still = lights;
+			lt2d.still_count = suns + fixtures;
+			bake.lamp_count = 0;
+			lt2_bake_still_lights();
+			CHECK(bake.lamp_count == (uint32_t)fixtures, "%d suns and %d fixtures made %u candidates",
+				suns, fixtures, bake.lamp_count);
+			if (fixtures)
+			{
+				CHECK(lamp_words[LT2_BAKE_LAMPS_AT + 3u] == LT2_BAKE_LAMP_STILL &&
+					lamp_words[LT2_BAKE_LAMPS_AT + 4u] == 0u, "expected the first GPU fixture row");
+				CHECK(fabs(lt2_bake_get(LT2_BAKE_LAMPS_AT + 15u) - 3.14159265f) < 1e-5f,
+					"fixture power should be 0.25 times 4 pi");
+			}
+		}
 }
 
 static void case_half(void)
@@ -97,6 +137,8 @@ int main(int argc, char **argv)
 		return 2;
 	if (!strcmp(argv[1], "alias"))
 		case_alias();
+	else if (!strcmp(argv[1], "fixtures"))
+		case_fixtures();
 	else if (!strcmp(argv[1], "half"))
 		case_half();
 	else if (!strcmp(argv[1], "rounds"))

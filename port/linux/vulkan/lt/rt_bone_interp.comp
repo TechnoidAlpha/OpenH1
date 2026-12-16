@@ -1,0 +1,258 @@
+#version 460
+
+// GPU bone interpolation for ray-traced and unified skinned meshes (xgpu_vulkan_rt.c).
+// Dispatched as (1, interp_job_count, 1) with 64 lanes per workgroup (1 thread per bone).
+// Reads 30 Hz per-bone TRS keyframes (prev + curr, 32 B/bone) + persistent per-mesh
+// inverse-bind matrices, computes shortest-arc quaternion nlerp + linear pos/scale +
+// pos_offset -> frame[node], inverts frame[0] on lane 0 in shared memory, writes
+// root_transform[job] = frame[0] and skin_local[job][node] = inv(frame[0]) *
+// (frame[node] * inv_bind[node]) directly into skin_frames[frame_slot] for rt_skin.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InterpJobs
+{
+    uint words[];
+} job_buf;
+
+layout(set = 0, binding = 1, std430) readonly buffer InvBinds
+{
+    uint words[];
+} inv_bind_buf;
+
+layout(set = 0, binding = 2, std430) readonly buffer Keyframes
+{
+    uint words[];
+} kf_buf;
+
+layout(set = 0, binding = 3, std430) writeonly buffer SkinFrame
+{
+    uint words[];
+} skin_frame_buf;
+
+layout(set = 0, binding = 4, std430) writeonly buffer RootTransforms
+{
+    uint words[];
+} root_buf;
+
+const uint KF_FLAG_SNAP = 2u;
+const uint KF_FLAG_STILL = 4u;
+const uint JOB_WORDS = 12u;
+const uint TRS_WORDS = 8u;
+const uint MAX_NODES = 64u;
+
+shared vec4 s_inv_root[3];
+shared vec4 s_skin0[3];
+
+vec4 read_vec4_inv(uint at)
+{
+    return vec4(
+        uintBitsToFloat(inv_bind_buf.words[at]),
+        uintBitsToFloat(inv_bind_buf.words[at + 1u]),
+        uintBitsToFloat(inv_bind_buf.words[at + 2u]),
+        uintBitsToFloat(inv_bind_buf.words[at + 3u])
+    );
+}
+
+vec4 read_vec4_kf(uint at)
+{
+    return vec4(
+        uintBitsToFloat(kf_buf.words[at]),
+        uintBitsToFloat(kf_buf.words[at + 1u]),
+        uintBitsToFloat(kf_buf.words[at + 2u]),
+        uintBitsToFloat(kf_buf.words[at + 3u])
+    );
+}
+
+void write_mat3x4_skin(uint at, vec4 r0, vec4 r1, vec4 r2)
+{
+    skin_frame_buf.words[at + 0u] = floatBitsToUint(r0.x);
+    skin_frame_buf.words[at + 1u] = floatBitsToUint(r0.y);
+    skin_frame_buf.words[at + 2u] = floatBitsToUint(r0.z);
+    skin_frame_buf.words[at + 3u] = floatBitsToUint(r0.w);
+    skin_frame_buf.words[at + 4u] = floatBitsToUint(r1.x);
+    skin_frame_buf.words[at + 5u] = floatBitsToUint(r1.y);
+    skin_frame_buf.words[at + 6u] = floatBitsToUint(r1.z);
+    skin_frame_buf.words[at + 7u] = floatBitsToUint(r1.w);
+    skin_frame_buf.words[at + 8u] = floatBitsToUint(r2.x);
+    skin_frame_buf.words[at + 9u] = floatBitsToUint(r2.y);
+    skin_frame_buf.words[at + 10u] = floatBitsToUint(r2.z);
+    skin_frame_buf.words[at + 11u] = floatBitsToUint(r2.w);
+}
+
+void write_mat3x4_root(uint at, vec4 r0, vec4 r1, vec4 r2)
+{
+    root_buf.words[at + 0u] = floatBitsToUint(r0.x);
+    root_buf.words[at + 1u] = floatBitsToUint(r0.y);
+    root_buf.words[at + 2u] = floatBitsToUint(r0.z);
+    root_buf.words[at + 3u] = floatBitsToUint(r0.w);
+    root_buf.words[at + 4u] = floatBitsToUint(r1.x);
+    root_buf.words[at + 5u] = floatBitsToUint(r1.y);
+    root_buf.words[at + 6u] = floatBitsToUint(r1.z);
+    root_buf.words[at + 7u] = floatBitsToUint(r1.w);
+    root_buf.words[at + 8u] = floatBitsToUint(r2.x);
+    root_buf.words[at + 9u] = floatBitsToUint(r2.y);
+    root_buf.words[at + 10u] = floatBitsToUint(r2.z);
+    root_buf.words[at + 11u] = floatBitsToUint(r2.w);
+}
+
+void affine_inverse(vec4 in0, vec4 in1, vec4 in2, out vec4 out0, out vec4 out1, out vec4 out2)
+{
+    float det = in0.x * (in1.y * in2.z - in1.z * in2.y)
+              - in0.y * (in1.x * in2.z - in1.z * in2.x)
+              + in0.z * (in1.x * in2.y - in1.y * in2.x);
+    if (!(abs(det) > 1.0e-12))
+    {
+        out0 = vec4(0.0);
+        out1 = vec4(0.0);
+        out2 = vec4(0.0);
+        return;
+    }
+    float s = 1.0 / det;
+    vec3 r0 = vec3(
+        (in1.y * in2.z - in1.z * in2.y) * s,
+        (in0.z * in2.y - in0.y * in2.z) * s,
+        (in0.y * in1.z - in0.z * in1.y) * s
+    );
+    vec3 r1 = vec3(
+        (in1.z * in2.x - in1.x * in2.z) * s,
+        (in0.x * in2.z - in0.z * in2.x) * s,
+        (in0.z * in1.x - in0.x * in1.z) * s
+    );
+    vec3 r2 = vec3(
+        (in1.x * in2.y - in1.y * in2.x) * s,
+        (in0.y * in2.x - in0.x * in2.y) * s,
+        (in0.x * in1.y - in0.y * in1.x) * s
+    );
+    vec3 t = vec3(in0.w, in1.w, in2.w);
+    out0 = vec4(r0, -dot(r0, t));
+    out1 = vec4(r1, -dot(r1, t));
+    out2 = vec4(r2, -dot(r2, t));
+}
+
+vec4 compose_row(vec4 ar, vec4 b0, vec4 b1, vec4 b2)
+{
+    return vec4(
+        ar.x * b0.x + ar.y * b1.x + ar.z * b2.x,
+        ar.x * b0.y + ar.y * b1.y + ar.z * b2.y,
+        ar.x * b0.z + ar.y * b1.z + ar.z * b2.z,
+        ar.x * b0.w + ar.y * b1.w + ar.z * b2.w + ar.w
+    );
+}
+
+void main()
+{
+    uint job = gl_WorkGroupID.y;
+    uint node = gl_LocalInvocationID.x;
+    uint jb = job * JOB_WORDS;
+
+    uint inv_bind_at = job_buf.words[jb + 0u];
+    uint kf_at = job_buf.words[jb + 1u];
+    uint out_matrices_at = job_buf.words[jb + 2u];
+    uint out_root_at = job_buf.words[jb + 3u];
+    uint node_count = min(job_buf.words[jb + 4u], MAX_NODES);
+    uint flags = job_buf.words[jb + 5u];
+    float t_frac = uintBitsToFloat(job_buf.words[jb + 6u]);
+    vec3 pos_offset = vec3(
+        uintBitsToFloat(job_buf.words[jb + 7u]),
+        uintBitsToFloat(job_buf.words[jb + 8u]),
+        uintBitsToFloat(job_buf.words[jb + 9u])
+    );
+
+    vec4 f0 = vec4(1.0, 0.0, 0.0, 0.0);
+    vec4 f1 = vec4(0.0, 1.0, 0.0, 0.0);
+    vec4 f2 = vec4(0.0, 0.0, 1.0, 0.0);
+
+    if (node < node_count)
+    {
+        uint prev_at = kf_at + node * TRS_WORDS;
+        uint curr_at = kf_at + (MAX_NODES + node) * TRS_WORDS;
+        vec4 qb = read_vec4_kf(curr_at);
+        vec4 pb = read_vec4_kf(curr_at + 4u);
+        vec4 q;
+        vec3 pos;
+        float sc;
+
+        if ((flags & (KF_FLAG_SNAP | KF_FLAG_STILL)) != 0u)
+        {
+            q = qb;
+            pos = pb.xyz + pos_offset;
+            sc = pb.w;
+        }
+        else
+        {
+            vec4 qa = read_vec4_kf(prev_at);
+            vec4 pa = read_vec4_kf(prev_at + 4u);
+            vec4 qb_short = dot(qa, qb) < 0.0 ? -qb : qb;
+            vec4 q_mix = mix(qa, qb_short, t_frac);
+            float q_len = length(q_mix);
+            q = q_len > 1.0e-6 ? (q_mix / q_len) : qb;
+            pos = mix(pa.xyz, pb.xyz, t_frac) + pos_offset;
+            sc = mix(pa.w, pb.w, t_frac);
+        }
+
+        float ii = q.x * q.x;
+        float jj = q.y * q.y;
+        float kk = q.z * q.z;
+        float ij = q.x * q.y;
+        float ik = q.x * q.z;
+        float jk = q.y * q.z;
+        float wi = q.w * q.x;
+        float wj = q.w * q.y;
+        float wk = q.w * q.z;
+
+        f0 = vec4(sc * (1.0 - 2.0 * (jj + kk)), sc * (2.0 * (ij - wk)), sc * (2.0 * (ik + wj)), pos.x);
+        f1 = vec4(sc * (2.0 * (ij + wk)), sc * (1.0 - 2.0 * (ii + kk)), sc * (2.0 * (jk - wi)), pos.y);
+        f2 = vec4(sc * (2.0 * (ik - wj)), sc * (2.0 * (jk + wi)), sc * (1.0 - 2.0 * (ii + jj)), pos.z);
+    }
+
+    if (node == 0u)
+    {
+        vec4 inv0, inv1, inv2;
+        affine_inverse(f0, f1, f2, inv0, inv1, inv2);
+        s_inv_root[0] = inv0;
+        s_inv_root[1] = inv1;
+        s_inv_root[2] = inv2;
+        write_mat3x4_root(out_root_at, f0, f1, f2);
+    }
+
+    barrier();
+
+    vec4 local0 = vec4(0.0);
+    vec4 local1 = vec4(0.0);
+    vec4 local2 = vec4(0.0);
+
+    if (node < node_count)
+    {
+        uint ib_at = inv_bind_at + node * 12u;
+        vec4 ib0 = read_vec4_inv(ib_at);
+        vec4 ib1 = read_vec4_inv(ib_at + 4u);
+        vec4 ib2 = read_vec4_inv(ib_at + 8u);
+
+        vec4 w0 = compose_row(f0, ib0, ib1, ib2);
+        vec4 w1 = compose_row(f1, ib0, ib1, ib2);
+        vec4 w2 = compose_row(f2, ib0, ib1, ib2);
+
+        local0 = compose_row(s_inv_root[0], w0, w1, w2);
+        local1 = compose_row(s_inv_root[1], w0, w1, w2);
+        local2 = compose_row(s_inv_root[2], w0, w1, w2);
+
+        if (node == 0u)
+        {
+            s_skin0[0] = local0;
+            s_skin0[1] = local1;
+            s_skin0[2] = local2;
+        }
+    }
+
+    barrier();
+
+    if (node >= node_count)
+    {
+        local0 = s_skin0[0];
+        local1 = s_skin0[1];
+        local2 = s_skin0[2];
+    }
+
+    write_mat3x4_skin(out_matrices_at + node * 12u, local0, local1, local2);
+}

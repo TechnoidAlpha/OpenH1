@@ -22,7 +22,12 @@ enum
 	MAXIMUM_RENDERED_POINT_LIGHTS = 2,
 	/* port: twice the Xbox's 16384 structure triangles a frame */
 	MAXIMUM_RENDERED_ENVIRONMENT_SURFACES = 32768,
+	/* port: raised from the Xbox's 128 (halo_port_capacity.h) */
+#ifdef HALO_PORT_MAXIMUM_RENDERED_CLUSTERS
+	MAXIMUM_RENDERED_CLUSTERS = HALO_PORT_MAXIMUM_RENDERED_CLUSTERS,
+#else
 	MAXIMUM_RENDERED_CLUSTERS = 128,
+#endif
 	MAXIMUM_SURFACES_PER_STRUCTURE = 0x20000,
 	/* the native builds' (halo_port_capacity.h: the Xbox's 128 on Android
 	and the Xbox builds) */

@@ -245,7 +245,12 @@ symbols in this file:
 enum
 {
 	NUMBER_OF_DECAL_LAYERS = 5,
+#ifdef HALO_PORT_MAXIMUM_DECALS_PER_MAP
+	/* port: raised from the Xbox's 2048 (halo_port_capacity.h) */
+	MAXIMUM_DECALS_PER_MAP = HALO_PORT_MAXIMUM_DECALS_PER_MAP,
+#else
 	MAXIMUM_DECALS_PER_MAP = 2048,
+#endif
 	MAXIMUM_DECAL_VERTICES = 1024,
 	MAXIMUM_DECAL_SURFACE_QUEUE_SIZE = 1024
 };
@@ -1812,10 +1817,11 @@ void decal_new_from_collision(
 
 		{
 			struct decal_projection projection;
-			long surface_queue[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
-			long deviant_surface_list[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
-			long deviant_surface_bunch[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
-			struct decal_render_vertex render_vertices[MAXIMUM_DECAL_VERTICES];
+			/* port: static so these large scratch arrays stay off the ILP32 guest stack */
+			static long surface_queue[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
+			static long deviant_surface_list[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
+			static long deviant_surface_bunch[MAXIMUM_DECAL_SURFACE_QUEUE_SIZE];
+			static struct decal_render_vertex render_vertices[MAXIMUM_DECAL_VERTICES];
 			short surface_queue_write_index;
 			real_rectangle3d normal_bounds;
 
@@ -2381,11 +2387,21 @@ static void decal_update(
 		{
 			if (decal->lifetime > 0.0f && decal->decay_time > 0.0f)
 			{
-				real f = decal->lifetime - elapsed;
+				/* port: decals_update runs per render frame (_rasterizer_frame_begin);
+				use the frame's continuous drawn clock so decal decay fades smoothly at
+				high refresh rates instead of stepping at 30 Hz (deletion stays on tick
+				elapsed above) */
+				real fade_elapsed = ((real)(game_time_get() - decal->creation_time) -
+					render_interpolation_ticks_behind()) * SECONDS_PER_TICK;
+				real f;
+
+				if (fade_elapsed < 0.0f)
+					fade_elapsed = 0.0f;
+				f = decal->lifetime - fade_elapsed;
 
 				if (f < decal->decay_time)
 				{
-					f /= decal->decay_time;
+					f = PIN(f / decal->decay_time, 0.0f, 1.0f);
 
 					match_assert("c:\\halo\\SOURCE\\effects\\decals.c", 322, f>=0.0f && f<=1.0f);
 
@@ -2493,12 +2509,13 @@ static long decal_insert(
 			new_decal->flags = FLAG(_decal_locked_bit);
 			decal_globals->locked_count++;
 
-			if (decal_globals->locked_count > 512)
+			/* port: scale locked-decal unlock thresholds proportionally with MAXIMUM_DECALS_PER_MAP */
+			if (decal_globals->locked_count > MAXIMUM_DECALS_PER_MAP / 4)
 			{
 				short restart_count = 0;
 
 				data_iterator_new(&iterator, global_decal_data);
-				while (decal_globals->locked_count > 256)
+				while (decal_globals->locked_count > MAXIMUM_DECALS_PER_MAP / 8)
 				{
 					struct decal_datum *decal = data_iterator_next(&iterator);
 

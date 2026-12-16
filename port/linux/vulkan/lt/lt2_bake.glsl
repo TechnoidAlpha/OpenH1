@@ -53,6 +53,8 @@
 #define LT2_BAKE_LAMP_LIFT_UNIT 1.0e-4
 // (lane D's still light: its index in lane D's still list, word 4; lt/lt2_lights.glsl evaluates it)
 #define LT2_BAKE_LAMP_STILL 3u
+#define LT2_BAKE_LAMP_BASE_MASK 3u
+#define LT2_BAKE_LAMP_QUAD 4u
 #define LT2_BAKE_CANDIDATES 8
 // (each structure triangle's near lamps: LT2_BAKE_NEAR words a triangle after the lamps' alias table, each a lamp's
 // index (low 16 bits, LT2_BAKE_NEAR_NONE none) and the list's cumulative chance to it in 65535ths (high 16 bits),
@@ -274,29 +276,37 @@ vec4 lt2_bake_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
-    uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
-    mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+    uvec3 indices = uvec3(table.words[corners], table.words[corners + 1u], table.words[corners + 2u]);
     vec2 uv[3];
-    vec3 position[3];
     for (int corner = 0; corner < 3; corner++)
     {
-        uint index = table.words[corners + uint(corner)], first = attributes + index * 6u, where = positions + index * 3u;
+        uint first = attributes + indices[corner] * 6u;
         uv[corner] = vec2(uintBitsToFloat(table.words[first]), uintBitsToFloat(table.words[first + 1u]));
-        position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
-            uintBitsToFloat(table.words[where + 2u]), 1.0);
     }
     vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
     vec2 st = (uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y) * scale;
-    vec2 dx, dy;
-    cone_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
-        position[2] - position[0], uv, dx, dy);
+    // A cutout uses zero gradients. Only filtered glass needs its triangle in world space.
+    vec2 dx = vec2(0.0), dy = vec2(0.0);
+    if (any(notEqual(cone, vec2(0.0))))
+    {
+        uint positions = table.words[record + 2u] + ((attributes - table.words[record]) / 3u + 1u) / 2u;
+        mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
+        vec3 position[3];
+        for (int corner = 0; corner < 3; corner++)
+        {
+            uint where = positions + indices[corner] * 3u;
+            position[corner] = to_world * vec4(uintBitsToFloat(table.words[where]), uintBitsToFloat(table.words[where + 1u]),
+                uintBitsToFloat(table.words[where + 2u]), 1.0);
+        }
+        cone_footprint(d, cone.x + cone.y * rayQueryGetIntersectionTEXT(q, false), position[1] - position[0],
+            position[2] - position[0], uv, dx, dy);
+    }
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
     return textureGrad(hit_textures[nonuniformEXT(slot)], st, dx * scale, dy * scale);
 }
 
-// a candidate: taken (an opaque one, an alpha-tested one whose map passes), or not and through the light it lets
-// through (a transparent one's transmission, linear: lt/e1.frag's candidate_taken). An alpha-tested one's map is read
+// A candidate blocks the ray when opaque or when its cutout alpha passes. Its cutout map is read
 // at its finest level, where the ray meets it: a ray has no footprint, and the texel's hundreds of samples, each through
 // its own point of the map, take the share of it that is open. Read at the cone's footprint (the receiving texel's
 // side, a tenth of a unit), the test took a mip in which the holes were gone: the Covenant's alpha grate (a P8 bump map
@@ -304,17 +314,29 @@ vec4 lt2_bake_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
 // the circuits 9 cm behind it, a third of d20's and a50's lamps, lit nothing (the bake 2 to 4 stops under the
 // lightmap, its rare leaks the anchor's dark slashes). The near lamps' visibility read it so already (cone 0:
 // lt/lt2_bake_near.comp). A transparent one's transmission is a mean, at the footprint
-bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
+// The material address is nonzero (HIT_MATERIALS onwards) only for glass. A hole in a
+// cutout passes unit light. Only a caller integrating glass needs its textured transmission.
+bool lt2_bake_blocks(rayQueryEXT q, vec3 d, out uint glass)
 {
-    through = vec3(1.0);
+    glass = 0u;
     if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
         return true;
     uint at = lt2_bake_candidate_material(q);
-    bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
-    vec4 texel = !transparent ? lt2_bake_candidate_texel(q, d, vec2(0.0), at) :
-        table.words[at + 4u] != 0u ? lt2_bake_candidate_texel(q, d, cone, at) : vec4(1.0);
-    if (!transparent)
-        return texel.a > uintBitsToFloat(table.words[at + 3u]);
+    if ((table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) == 0u)
+        return lt2_bake_candidate_texel(q, d, vec2(0.0), at).a > uintBitsToFloat(table.words[at + 3u]);
+    glass = at;
+    return false;
+}
+
+bool lt2_bake_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
+{
+    through = vec3(1.0);
+    uint at;
+    if (lt2_bake_blocks(q, d, at))
+        return true;
+    if (at == 0u)
+        return false;
+    vec4 texel = table.words[at + 4u] != 0u ? lt2_bake_candidate_texel(q, d, cone, at) : vec4(1.0);
     uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
     if (mode == LT2_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
         return false;
@@ -345,12 +367,26 @@ vec3 lt2_bake_visible(vec3 origin, vec3 d, float t_max, vec2 cone)
     return through;
 }
 
-// a ray's nearest hit in the still world (alpha-tested), and the light the transparent surfaces short of it let
-// through (a second walk of the non-opaque geometry alone, to the hit)
+// Transmission along a segment ending at or before its nearest blocking surface.
+vec3 lt2_bake_transmission(vec3 origin, vec3 d, float t_max, vec2 cone)
+{
+    vec3 through = vec3(1.0);
+    rayQueryEXT again;
+    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, LT2_BAKE_MASK_TRACED, origin, 0.0,
+        d, t_max))
+    {
+        vec3 let_through;
+        if (!lt2_bake_candidate(again, d, cone, let_through))
+            through *= let_through;
+    }
+    return through;
+}
+
+// A ray's nearest blocking hit and the light transparent surfaces transmit in front of it.
 struct Lt2BakeHit
 {
     bool hit;
-    float t;
+    float t, nearest_glass;
     vec3 through;
     Committed c;
     uint instance;
@@ -361,14 +397,16 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
     Lt2BakeHit hit;
     hit.hit = false;
     hit.t = t_max;
-    hit.through = vec3(1.0);
     hit.instance = 0u;
+    hit.nearest_glass = uintBitsToFloat(0x7f800000u);
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, 0u, LT2_BAKE_MASK_TRACED, origin, 0.0, d, t_max))
     {
-        vec3 unused;
-        if (lt2_bake_candidate(q, d, cone, unused))
+        uint glass;
+        if (lt2_bake_blocks(q, d, glass))
             rayQueryConfirmIntersectionEXT(q);
+        else if (glass != 0u)
+            hit.nearest_glass = min(hit.nearest_glass, rayQueryGetIntersectionTEXT(q, false));
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
     {
@@ -377,14 +415,11 @@ Lt2BakeHit lt2_bake_trace(vec3 origin, vec3 d, float t_max, vec2 cone)
         hit.t = hit.c.t;
         hit.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     }
-    rayQueryEXT again;
-    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, LT2_BAKE_MASK_TRACED, origin, 0.0,
-        d, hit.t))
-    {
-        vec3 let_through;
-        if (!lt2_bake_candidate(again, d, cone, let_through))
-            hit.through *= let_through;
-    }
+    // Candidates arrive in traversal order. Glass behind the final hit cannot tint it.
+    // Where the interval contains glass, gather against the final endpoint as before.
+    hit.through = vec3(1.0);
+    if (hit.nearest_glass <= hit.t)
+        hit.through = lt2_bake_transmission(origin, d, hit.t, cone);
     return hit;
 }
 
@@ -467,6 +502,79 @@ float lt2_bake_triangle_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inou
     return area * cos_light / (omega * d2);
 }
 
+// 2-triangle Arvo solid-angle draw for a parallelogram quad (c0, e1, e2): splits into T0 = (c0, e1, e2) and
+// T1 = (c0 + e1 + e2, -e1, -e2), picks by omega0 / (omega0 + omega1), writes linear quad (u, v) to xi, and returns
+// area * cos_light / ((omega0 + omega1) * d2) (or 1.0 on fallback, leaving xi unchanged for uniform quad sampling).
+float lt2_bake_quad_draw(vec3 c0, vec3 e1, vec3 e2, float area, vec3 p, inout vec2 xi)
+{
+    vec3 v00 = c0 - p, v10 = v00 + e1, v01 = v00 + e2, v11 = v10 + e2;
+    float l00 = length(v00), l10 = length(v10), l01 = length(v01), l11 = length(v11);
+    if (l00 < 1.0e-5 || l10 < 1.0e-5 || l01 < 1.0e-5 || l11 < 1.0e-5)
+        return 1.0;
+    vec3 a00 = v00 / l00, a10 = v10 / l10, a01 = v01 / l01, a11 = v11 / l11;
+    float omega0 = 2.0 * atan(abs(dot(a00, cross(a10, a01))), 1.0 + dot(a00, a10) + dot(a10, a01) + dot(a01, a00));
+    float omega1 = 2.0 * atan(abs(dot(a11, cross(a01, a10))), 1.0 + dot(a11, a01) + dot(a01, a10) + dot(a10, a11));
+    float omega = omega0 + omega1;
+    if (!(omega >= LT2_SOLID_ANGLE_MIN && omega <= LT2_SOLID_ANGLE_MAX))
+        return 1.0;
+    float p0 = omega0 / omega;
+    bool pick_t1 = xi.x >= p0;
+    float ux = pick_t1 ? clamp((xi.x - p0) / max(1.0 - p0, 1.0e-12), 0.0, 1.0)
+        : clamp(xi.x / max(p0, 1.0e-12), 0.0, 1.0);
+    vec3 a = pick_t1 ? a11 : a00;
+    vec3 b = pick_t1 ? a01 : a10;
+    vec3 c = pick_t1 ? a10 : a01;
+    float sub_omega = pick_t1 ? omega1 : omega0;
+    if (!(sub_omega > 1.0e-7))
+        return 1.0;
+    vec3 n_ab = cross(a, b), n_ac = cross(a, c), n_bc = cross(b, c);
+    if (dot(n_ab, n_ab) < 1.0e-12 || dot(n_ac, n_ac) < 1.0e-12 || dot(n_bc, n_bc) < 1.0e-12)
+        return 1.0;
+    n_ab = normalize(n_ab);
+    n_ac = normalize(n_ac);
+    float alpha = acos(clamp(dot(n_ab, n_ac), -1.0, 1.0));
+    float cos_c = dot(a, b), sin_alpha = sin(alpha);
+    float part = ux * sub_omega;
+    float s = sin(part - alpha), t = cos(part - alpha);
+    float u = t - cos(alpha), v = s + sin_alpha * cos_c;
+    float q = clamp(((v * t - u * s) * cos(alpha) - v) / max((v * s + u * t) * sin_alpha, 1.0e-12), -1.0, 1.0);
+    vec3 c_ortho = c - dot(c, a) * a;
+    if (dot(c_ortho, c_ortho) < 1.0e-12)
+        return 1.0;
+    vec3 c2 = q * a + sqrt(max(1.0 - q * q, 0.0)) * normalize(c_ortho);
+    float z = 1.0 - xi.y * (1.0 - dot(c2, b));
+    vec3 c2_ortho = c2 - dot(c2, b) * b;
+    if (dot(c2_ortho, c2_ortho) < 1.0e-12)
+        return 1.0;
+    vec3 d = z * b + sqrt(max(1.0 - z * z, 0.0)) * normalize(c2_ortho);
+    vec3 normal = cross(e1, e2);
+    float along = dot(d, normal);
+    if (abs(along) < 1.0e-12)
+        return 1.0;
+    vec3 sub_c0 = pick_t1 ? (c0 + e1 + e2) : c0;
+    vec3 sub_e1 = pick_t1 ? -e1 : e1;
+    vec3 sub_e2 = pick_t1 ? -e2 : e2;
+    float hit = dot(sub_c0 - p, normal) / along;
+    if (!(hit > 0.0))
+        return 1.0;
+    vec3 rel = p + d * hit - sub_c0;
+    float area2 = dot(normal, normal);
+    float b1 = clamp(dot(cross(rel, sub_e2), normal) / area2, 0.0, 1.0);
+    float b2 = clamp(dot(cross(sub_e1, rel), normal) / area2, 0.0, 1.0);
+    float sum = b1 + b2;
+    if (sum > 1.0)
+    {
+        b1 /= sum;
+        b2 /= sum;
+    }
+    vec2 uv = pick_t1 ? vec2(1.0 - b1, 1.0 - b2) : vec2(b1, b2);
+    xi = uv;
+    vec3 point = c0 + e1 * uv.x + e2 * uv.y, to = point - p;
+    float d2 = max(dot(to, to), 1.0e-12);
+    float cos_light = abs(dot(normalize(normal), to)) * inversesqrt(d2);
+    return area * cos_light / (omega * d2);
+}
+
 // lamp k's light at p (n: the normal the light is taken for; flat: the surface's own, whose side a ray leaves from),
 // unshadowed, E / pi, for its point xi; its point (where the shadow ray ends) into y, and the density its point was
 // drawn with into density (over area, a triangle's; 1 lane D's light's: its chance alone)
@@ -480,34 +588,51 @@ vec3 lt2_bake_lamp(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, out
     vec4 w0 = lt2_bake_vec4(at), w1 = lt2_bake_vec4(at + 4u), w2 = lt2_bake_vec4(at + 8u),
         w3 = lt2_bake_vec4(at + 12u);
     uint kind = lt2_bake_word(at + 3u) & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
     float lift = float(lt2_bake_word(at + 3u) >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
     y = w0.xyz;
     density = 1.0;
     // (the most light, E / pi's luminance, the lamp can give a point: a triangle its radiance's, all of a point's
     // hemisphere filled with it; lane D's its colour's by its profile's floor, 1 / max(d^2, r^2))
     bound = lt2_luminance(w3.rgb);
-    if (kind == LT2_BAKE_LAMP_TRIANGLE || kind == LT2_BAKE_LAMP_FIXTURE)
+    if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
         vec3 e1 = w1.xyz, e2 = w2.xyz;
         float area = w1.w;
+#ifdef LT2_BAKE_PT_LAMPS
+        // Every point on a planar triangle/quad emits into the same half-space.
+        // Retain the original per-sample check near the plane.
+        if (dot(cross(e1, e2), p - w0.xyz) < -1.0e-5 * (is_quad ? area : 2.0 * area))
+            return vec3(0.0);
+#endif
         // (a fixture's footprint: a point whose foot on its plane is inside it; lit there, a lit panel's bars and the
         // gaps between them were washed into one blob. And a flat emitter puts no light on the plane it lies in: a
         // fixture lights only what is in front of its glow's own plane (its lift behind it, LT2_BAKE_GLOW_FIXTURE_FRONT
         // short of it), a recess's sides, a lip, the floor below, never the glow's own face or its sign's face
         // around it, which Blood Gulch's emblems tinted)
-        if (kind == LT2_BAKE_LAMP_FIXTURE)
+        if (base_kind == LT2_BAKE_LAMP_FIXTURE)
         {
             vec3 facing = cross(e1, e2), rel = p - w0.xyz;
             float f2 = dot(facing, facing);
             float b1 = dot(cross(rel, e2), facing) / max(f2, 1.0e-24), b2 = dot(cross(e1, rel), facing) / max(f2, 1.0e-24);
-            if (f2 > 0.0 && b1 >= 0.0 && b2 >= 0.0 && b1 + b2 <= 1.0)
+            if (f2 > 0.0 && b1 >= 0.0 && b2 >= 0.0 && (is_quad ? (b1 <= 1.0 && b2 <= 1.0) : (b1 + b2 <= 1.0)))
                 return vec3(0.0);
             if (!(f2 > 0.0) || dot(rel, facing) * inversesqrt(f2) >= lift - LT2_BAKE_GLOW_FIXTURE_FRONT)
                 return vec3(0.0);
         }
-        float drawn = lt2_bake_triangle_draw(w0.xyz, e1, e2, area, p, xi);
-        float s = sqrt(xi.x);
-        y = w0.xyz + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+        float drawn;
+        if (is_quad)
+        {
+            drawn = lt2_bake_quad_draw(w0.xyz, e1, e2, area, p, xi);
+            y = w0.xyz + e1 * xi.x + e2 * xi.y;
+        }
+        else
+        {
+            drawn = lt2_bake_triangle_draw(w0.xyz, e1, e2, area, p, xi);
+            float s = sqrt(xi.x);
+            y = w0.xyz + e1 * (s * (1.0 - xi.y)) + e2 * (s * xi.y);
+        }
         density = drawn / max(area, 1.0e-12);
         vec3 to = y - p;
         float d2 = dot(to, to);
@@ -577,6 +702,22 @@ float lt2_bake_near_chance(uint at, uint k)
 // a lamp drawn from a triangle's list by u in [0, 1), and its chance there
 uint lt2_bake_near_draw(uint at, float u, out float chance)
 {
+#ifdef LT2_BAKE_PT_LAMPS
+    // lt2_bake_near_list admits only complete CDFs. Find the first of the 32
+    // cumulative weights strictly above the draw, skipping zero-width intervals.
+    uint scaled = min(uint(u * 65535.0), 65534u);
+    uint slot = 0u;
+    for (uint half_step = LT2_BAKE_NEAR / 2u; half_step > 0u; half_step >>= 1u)
+    {
+        uint upper = lt2_bake_word(at + slot + half_step - 1u) >> 16;
+        if (upper <= scaled)
+            slot += half_step;
+    }
+    uint word = lt2_bake_word(at + slot);
+    uint lower = slot > 0u ? lt2_bake_word(at + slot - 1u) >> 16 : 0u;
+    chance = float((word >> 16) - lower) * (1.0 / 65535.0);
+    return word & 0xFFFFu;
+#else
     uint below = 0u, scaled = min(uint(u * 65535.0), 65534u);
     for (uint m = 0u; m < LT2_BAKE_NEAR; m++)
     {
@@ -590,6 +731,7 @@ uint lt2_bake_near_draw(uint at, float u, out float chance)
     }
     chance = 0.0;
     return LT2_BAKE_NEAR_NONE;
+#endif
 }
 
 // the still lamps' direct light at p (RIS: LT2_BAKE_CANDIDATES drawn half by their power, half from the near lamps of
@@ -597,7 +739,11 @@ uint lt2_bake_near_draw(uint at, float u, out float chance)
 // ray from origin; unbiased), E / pi; its luminance times its unit direction toward the light into toward, and the
 // lamp it took into which (LT2_BAKE_NO_LAMP none)
 #define LT2_BAKE_NO_LAMP 0xFFFFFFFFu
-vec3 lt2_bake_lamps_near_which(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h,
+vec3 lt2_bake_lamps_near_which(
+#ifdef LT2_BAKE_PT_LAMPS
+    PtVertex receiver,
+#endif
+    uint triangle, vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h,
     out vec3 toward, out uint which)
 {
     toward = vec3(0.0);
@@ -611,10 +757,68 @@ vec3 lt2_bake_lamps_near_which(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 
     float sum = 0.0, chosen_target = 0.0;
     vec3 chosen_f = vec3(0.0), chosen_y = vec3(0.0);
     uint chosen_k = LT2_BAKE_NO_LAMP;
-    for (int m = 0; m < LT2_BAKE_CANDIDATES; m++)
+#ifdef PT_FEEDBACK
+    bool history = pt_primary && pt_tile.x != 0u;
+    bool use_tile = history && own.read.w != 0;
+    int candidates = history ? own.read.z : LT2_BAKE_CANDIDATES;
+#ifdef PT_FEEDBACK_DIAGNOSTICS
+    if (pt_primary) pt_draws += float(candidates);
+#endif
+#elif defined(PT_SECONDARY)
+    bool secondary = pt_secondary_key != 0u;
+    int candidates = secondary ? own.read.z : LT2_BAKE_CANDIDATES;
+    uvec3 ids = secondary ? pt_secondary_ids(count) : uvec3(0u);
+    bool use_ids = (own.read.w & 1) != 0 && any(notEqual(ids, uvec3(0u)));
+    // Each occupied slot has probability 1/6. Missing slots draw from the
+    // original proposal. All three slots remain distinct when their IDs repeat.
+    float original_share = 1.0 - dot(vec3(notEqual(ids, uvec3(0u))), vec3(1.0 / 6.0));
+#ifdef PT_SECONDARY_DIAGNOSTICS
+    if (secondary)
+    {
+        pt_secondary_reads.x += 1.0;
+        pt_secondary_reads.y += any(notEqual(ids, uvec3(0u))) ? 1.0 : 0.0;
+        pt_secondary_writes.x += float(candidates);
+    }
+#endif
+#else
+    const int candidates = LT2_BAKE_CANDIDATES;
+#endif
+    for (int m = 0; m < candidates; m++)
     {
         uint k;
         float listed = 0.0;
+#ifdef LT2_BAKE_PT_LAMPS
+        bool lookup = false;
+#endif
+#ifdef PT_FEEDBACK
+        if (use_tile && lt2_bake_random(h) < 0.5)
+        {
+            k = pt_tile[min(uint(lt2_bake_random(h) * 4.0), 3u)] - 1u;
+            lookup = near;
+#ifdef PT_FEEDBACK_DIAGNOSTICS
+            pt_tile_draws += 1.0;
+#endif
+        }
+        else
+#endif
+#ifdef PT_SECONDARY
+        uint id = 0u;
+        if (use_ids)
+        {
+            uint slot = uint(lt2_bake_random(h) * 6.0);
+            if (slot < 3u)
+                id = ids[slot];
+        }
+        if (id != 0u)
+        {
+            k = id - 1u;
+            lookup = near;
+#ifdef PT_SECONDARY_DIAGNOSTICS
+            pt_secondary_reads.z += 1.0;
+#endif
+        }
+        else
+#endif
         if (near && lt2_bake_random(h) < 0.5)
             k = lt2_bake_near_draw(near_at, lt2_bake_random(h), listed);
         else
@@ -622,21 +826,58 @@ vec3 lt2_bake_lamps_near_which(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 
             uint bucket = min(uint(lt2_bake_random(h) * float(count)), count - 1u);
             k = lt2_bake_random(h) < lt2_bake_float(alias_at + 2u * bucket) ? bucket :
                 lt2_bake_word(alias_at + 2u * bucket + 1u);
+#ifdef LT2_BAKE_PT_LAMPS
+            lookup = near;
+#else
             listed = near ? lt2_bake_near_chance(near_at, k) : 0.0;
+#endif
         }
         if (k >= count)
             continue;
+#ifndef LT2_BAKE_PT_LAMPS
         float powered = lt2_bake_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
         float chance = near ? 0.5 * (powered + listed) : powered;
+#endif
         vec3 y;
         float density, bound;
         vec3 f = lt2_bake_lamp(k, p, n, flat_n, vec2(lt2_bake_random(h), lt2_bake_random(h)), y, density, bound);
-        float target = lt2_luminance(f), q = chance * density;
+        float target = lt2_luminance(f);
+#ifdef LT2_BAKE_PT_LAMPS
+        // The selected sample serves both lobes through one visibility ray. Dividing
+        // by this same target below leaves each lobe's expected RGB unchanged.
+        if (target > 0.0)
+            target = pt_lamp_target(receiver, f, y, k);
+        // Zero-contribution candidates cannot win. A globally or temporally
+        // drawn ID needs its 32-entry local PDF only if it can contribute.
+        if (!(target > 0.0) || !(density > 0.0))
+            continue;
+        if (lookup)
+            listed = lt2_bake_near_chance(near_at, k);
+        float powered = lt2_bake_float(LT2_BAKE_LAMPS_AT + k * 16u + 15u) / total;
+        float chance = near ? 0.5 * (powered + listed) : powered;
+#ifdef PT_FEEDBACK
+        if (use_tile)
+        {
+            // Conditional on this tile, every slot has mass 1/4. Repeated
+            // IDs add, including when a different technique drew the ID.
+            float tile_chance = dot(vec4(equal(pt_tile, uvec4(k + 1u))), vec4(0.25));
+            chance = 0.5 * (chance + tile_chance);
+        }
+#endif
+#ifdef PT_SECONDARY
+        if (use_ids)
+            chance = original_share * chance + dot(vec3(equal(ids, uvec3(k + 1u))), vec3(1.0 / 6.0));
+#endif
+        float q = chance * density;
+        float weight = q > 0.0 && target > 0.0 ? target / q : 0.0;
+#else
+        float q = chance * density;
         // (a candidate's estimate of its lamp's light, target / density, never past the most that lamp can give a
         // point (bound): one past it is the sampler's spike, not light (a point beside a lamp drawn by area, its
         // 1 / d^2), which a texel's mean of hundreds keeps for good as a white speck. The light so is a hair low at
         // worst, never bright)
         float weight = q > 0.0 && target > 0.0 ? min(target / q, bound / chance) : 0.0;
+#endif
         if (!(weight > 0.0) || isinf(weight))
             continue;
         sum += weight;
@@ -655,13 +896,14 @@ vec3 lt2_bake_lamps_near_which(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 
     if (!(length_to > 0.0))
         return vec3(0.0);
     vec3 d = ray / length_to;
-    vec3 e = chosen_f * (sum / (float(LT2_BAKE_CANDIDATES) * chosen_target)) * lt2_bake_visible(origin, d, length_to,
+    vec3 e = chosen_f * (sum / (float(candidates) * chosen_target)) * lt2_bake_visible(origin, d, length_to,
         cone);
     toward = lt2_luminance(e) * normalize(chosen_y - p);
     which = chosen_k;
     return e;
 }
 
+#ifndef LT2_BAKE_PT_LAMPS
 // the same without the lamp it took
 vec3 lt2_bake_lamps_near(uint triangle, vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout uint h,
     out vec3 toward)
@@ -682,6 +924,7 @@ vec3 lt2_bake_lamps(vec3 p, vec3 origin, vec3 n, vec3 flat_n, vec2 cone, inout u
     uint which;
     return lt2_bake_lamps_near_which(LT2_BAKE_NO_TRIANGLE, p, origin, n, flat_n, cone, h, toward, which);
 }
+#endif
 
 // (lane F's lt/lt2_direct.glsl: a sun whose disk is narrower than this is traced along its axis; a sun as wide as the
 // dome is no sun of its)

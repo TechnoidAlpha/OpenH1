@@ -31,11 +31,21 @@ void halo_loading_screen_begin(int follow_progress);
 and a line under the words (NULL or "": none; it stays until changed). */
 void halo_loading_screen_progress(float progress, char const *caption);
 
+/* Advances a map load's progress bar (0 to 1, monotonic; ignored outside an
+active map load) and flushes the progress update to the presenter so the blue
+ring sweep tracks real loading stages rather than looping continuously. */
+void halo_loading_map_progress(float progress);
+
 /* Gives the screen back: the next picture the game draws is shown. */
 void halo_loading_screen_end(void);
 /* the pieces of the line the host shows while a map's preparation compiles
 shaders ("PREPARING SHADERS n OF m"), lettered and sent to it as the map's
 preparation begins (d3d8_device.c) */
 void halo_loading_glyphs_send(void);
+
+/* Pumps OS/compositor events (SDL_PumpEvents) at most every 50 ms on the
+window's UI thread during long CPU-side loading/preparation loops so Wayland,
+X11, Windows, and macOS never pop up an "unresponsive application" dialog. */
+void halo_loading_pump_events(void);
 
 #endif

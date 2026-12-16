@@ -35,6 +35,7 @@ port/linux/README.md.
 #ifndef __HALO_XGPU_STREAM_H
 #define __HALO_XGPU_STREAM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define XGPU_STREAM_MAGIC 0x53504758u /* "XGPS" */
@@ -71,6 +72,10 @@ also counts the frames; the host releases bytes once the GPU is done with
 the work that read them (the backend's fence). */
 
 #define XGPU_STREAM_RING_ALIGNMENT 0x4000u
+/* cache-line alignment for struct xgpu_stream_ring (and its internal section
+boundaries), separating immutable config, producer-written atomics/stats, and
+consumer-written atomics/stats onto distinct 64-byte cache lines */
+#define XGPU_STREAM_RING_HEADER_ALIGNMENT 64u
 /* records and inline data: records start at 4 bytes, inline data at 16
 (vertex data's alignment in every API) */
 #define XGPU_STREAM_RECORD_ALIGNMENT 4u
@@ -84,6 +89,8 @@ counted by it (xgpu_vulkan_rt.c's RT_SCENES) */
 
 struct xgpu_stream_ring
 {
+	/* ---- Cache Line 0 [0, 64): immutable configuration (read-only after open) ---- */
+
 	/* XGPU_STREAM_MAGIC, XGPU_STREAM_VERSION, sizeof(struct xgpu_stream_ring) */
 	uint32_t magic, version, header_size;
 	/* the ring's bytes: guest address and size (a power of two) */
@@ -104,11 +111,29 @@ struct xgpu_stream_ring
 	XGPU_STREAM_PIPELINE_*) of the pipeline ids, then the frames' GPU times
 	(struct xgpu_stream_gpu_frames: XGPU_STREAM_PIPELINES_AREA bytes in all) */
 	uint32_t visibility, pipelines;
+	uint32_t _pad_config[8];
+
+	/* ---- Cache Line 1 [64, 128): producer (GAME thread) written ---- */
 
 	/* the guest's (written before each host_render_stream_submit, read by
 	the host in it) */
 	uint32_t committed;
 	uint32_t frames_submitted;
+	/* the guest's, with each frame: microseconds more than its frames take
+	that the next frame will (a load zone's switch in it): the host starts
+	that frame so much earlier (display_wait) */
+	uint32_t frame_extra_microseconds;
+	/* producer-side statistics (bytes of the last frame, the most a frame
+	has had, VERTICES records sent again for a draw in a later submit; and
+	the guest thread's waits in host_render_stream_submit/_wait/_step_wait:
+	wait count, nanoseconds waited, and microseconds paced by the display) */
+	uint32_t frame_bytes, frame_bytes_most;
+	uint32_t vertices_again;
+	uint32_t waits, wait_nanoseconds;
+	uint32_t paced_microseconds;
+	uint32_t _pad_producer[7];
+
+	/* ---- Cache Line 2 [128, 192): consumer (RENDER / host thread) written ---- */
 
 	/* the host's (read by the guest with acquire loads) */
 	uint32_t released;
@@ -117,16 +142,22 @@ struct xgpu_stream_ring
 	decodes no more: XGPU_STREAM_ERROR_*) and where it was */
 	uint32_t decoded;
 	uint32_t error, error_position;
-
-	/* statistics: the guest's (bytes of the last frame, the most a frame
-	has had, VERTICES records sent again for a draw in a later submit)
-	and the host's (the times and nanoseconds the guest waited for room, a
-	frame to retire or a synchronous record; nanoseconds the last frame
-	took to play, the backend's calls included) */
-	uint32_t frame_bytes, frame_bytes_most;
-	uint32_t vertices_again;
-	uint32_t waits, wait_nanoseconds;
+	/* nanoseconds the last frame took to play on the render thread, the
+	backend's calls included */
 	uint32_t decode_nanoseconds;
+	/* the host's, running counts of microseconds modulo 2^32 (read by the
+	guest with acquire loads at each frame presented: a report's,
+	port/linux/src/report.c): the render thread's time playing records (the
+	backend's calls included, but its waits for the display:
+	host_render_stream_display_blocking); the GPU's time on the frames, at
+	each frame's end (host_render_stream_gpu_time: Metal's, the time the GPU
+	was busy; Vulkan's, from each frame's first work to its last), and
+	nonzero once the backend measures it. The GPU's running count's change
+	from one frame presented to the next is not that frame's (its timestamps
+	are read late): each frame's own is in xgpu_stream_gpu_frames */
+	uint32_t render_microseconds;
+	uint32_t gpu_microseconds;
+	uint32_t gpu_measured;
 	/* the host's display (display.hdr: written by the host whenever it
 	looks, read by the guest between frames): whether it shows HDR (its
 	potential headroom past XGPU_HDR_DISPLAY_HEADROOM, or an HDR swapchain),
@@ -137,27 +168,7 @@ struct xgpu_stream_ring
 	uint32_t display_headroom;
 	uint32_t display_white;
 	uint32_t display_white_reported;
-	/* the guest's, with each frame: microseconds more than its frames take
-	that the next frame will (a load zone's switch in it): the host starts
-	that frame so much earlier (display_wait) */
-	uint32_t frame_extra_microseconds;
-	/* the host's, running counts of microseconds modulo 2^32 (read by the
-	guest with acquire loads at each frame presented: a report's,
-	port/linux/src/report.c): the GPU's time on the frames, at each frame's
-	end (host_render_stream_gpu_time: Metal's, the time the GPU was busy;
-	Vulkan's, from each frame's first work to its last), and nonzero once
-	the backend measures it; the render thread's time playing records (the
-	backend's calls included, but its waits for the display:
-	host_render_stream_display_blocking); the guest's waits for the
-	display's pacing, a part of wait_nanoseconds (display_wait's, and its
-	waits for the render thread or the GPU while the display held the render
-	thread). The GPU's running count's change from one frame presented to
-	the next is not that frame's (its timestamps are read late): each
-	frame's own is in xgpu_stream_gpu_frames */
-	uint32_t gpu_microseconds;
-	uint32_t gpu_measured;
-	uint32_t render_microseconds;
-	uint32_t paced_microseconds;
+	uint32_t _pad_consumer[3];
 };
 
 enum
@@ -439,6 +450,13 @@ enum
 	those, and lt2's bake waits for one after it (xgpu_vulkan_lt2_bake.c's
 	lt2_bake_inputs_whole) */
 	XGPU_STREAM_LT_LEVEL_STARTED,
+	/* GPU bone interpolation keyframes for ray-traced / unified skinned
+	objects (xgpu_stream_world_rt_keyframes): per-tick 32 B/bone TRS
+	uploads plus compact per-frame interpolation headers */
+	XGPU_STREAM_WORLD_RT_KEYFRAMES,
+	/* Path Tracing Photo Mode state (xgpu_stream_photo_mode): emitted once
+	per frame before the window draws (xgpu_backend_photo_mode) */
+	XGPU_STREAM_PHOTO_MODE,
 	XGPU_STREAM_RECORD_TYPES,
 };
 /* (BAKE_HOLD's reply: the bake not settled; and of it, whole (made, or its
@@ -582,8 +600,8 @@ struct xgpu_stream_capabilities
 	uint8_t sample_counting, bgra_vertex_colors, base_vertex, sample_mask;
 	uint8_t mixed_constant_blend, dynamic_lights, dynamic_lights_preparable, hdr;
 	/* display.ambient_occlusion "ray_traced": the backend traces the
-	occlusion's rays by the GPU's ray queries (xgpu_backend_world_ao_mesh,
-	_instances: Vulkan's VK_KHR_ray_query) */
+	occlusion's rays by the GPU's ray queries (bit 0 = VK_KHR_ray_query
+	supported; bit 1 = Path Tracing recommended for this GPU) */
 	/* (and xgpu_backend_capabilities' clear_alone and draw_bounds, and in
 	cutout_prepass its alpha_test_drop, 1, and cutout_prepass, 2) */
 	uint8_t ray_queries, cutout_prepass, clear_alone, draw_bounds;
@@ -898,7 +916,9 @@ drawn into) and in the destination's (the target it is upscaled into: the
 HUD's, at the display's scale); the window (0 to 3), the technique (1
 "fsr", 2 "dlss"), whether the colour is display.hdr's linear light (else an SDR
 picture), whether its history begins again (a cut, a new map, a resize);
-the depth target's number (the view's); the camera's near and far planes
+the depth target's number (the view's) and, where forward transparents draw
+after the upscale at the display's scale, the destination depth target's
+number (0 none); the camera's near and far planes
 (world units), vertical field of view (radians) and meters in a world unit;
 display.temporal_aa_sharpness (0 to 1, 0 none: FSR's RCAS); the frame's
 jitter in the source's pixels (x right, y down) */
@@ -907,7 +927,7 @@ struct xgpu_temporal_pass
 	int32_t corners[4];
 	int32_t destination[4];
 	uint32_t window, technique, hdr, reset;
-	uint32_t depth, unused[3];
+	uint32_t depth, destination_depth, unused[2];
 	float camera[4];
 	float sharpness, pad[3];
 	float jitter[4];
@@ -1946,6 +1966,12 @@ enum
 	LT2_HEADLIGHT_GAIN). Added without raising the version: a stream before
 	it has none, and plays as it did */
 	XGPU_LT_LIGHT_HEADLIGHT = 1 << 21,
+	/* A nongelled fixture also carries its scenario placement's linear power. The
+	three fields are otherwise unused for these lights. The tag power stays in power[]. */
+	XGPU_LT_LIGHT_FIXTURE_PLACEMENT = 1 << 22,
+	/* A sky directional light whose .sky tag carries a lens_flare reference (used to
+	gate procedural sun corona/starburst so flareless night moons do not trigger it). */
+	XGPU_LT_LIGHT_SUN_FLARE = 1 << 23,
 };
 enum
 {
@@ -1978,9 +2004,11 @@ struct xgpu_stream_lt_light
 	float up[3], cone_inner;
 	float left[3], cone_outer;
 	float emitter[3], power_scale;
-	float power[3], angular_diameter;
-	float color[3], gel_width;
-	float spot_specular_radius;
+	float power[3];
+	union { float angular_diameter, fixture_power_r; };
+	float color[3];
+	union { float gel_width, fixture_power_g; };
+	union { float spot_specular_radius, fixture_power_b; };
 };
 struct xgpu_stream_lt_lights
 {
@@ -1996,8 +2024,11 @@ with the ray-traced lighting on before the window's draws, for the light
 pass's medium (port/linux/vulkan/lt/fog.glsl): the planar fog's plane (n,
 d: n . x = d on it); the atmospheric fog's start and opaque distance, its
 maximum density (clamped to [0, 1], 0 none) and the planar fog's maximum
-depth; the planar fog's maximum distance and maximum density (clamped, 0
-none); the atmospheric and planar fogs' colours (the tags', 0 to 1).
+depth; the planar fog's maximum distance, maximum density (clamped, 0
+none), and atmosphere-dominant eye-share flag in planar[2] (1.0f clear,
+2.0f dominant; 0.0f in older streams that still deliver eye share via
+the structure fog pass); the atmospheric and planar fogs' colours (the
+tags', 0 to 1).
 classic: the share of the fog the renderer draws at Classic's brightness
 on this level, not lit (port/linux/game/lt_fog_levels.c: 1 - its lit
 share). Added in 31 without raising the version, in a pad word: a stream
@@ -2304,6 +2335,66 @@ sent once a map as its material is made: with the pass on its texels are
 never loaded, so no header gives it (lt/scene_records.glsl's SCENE_TEXTURE) */
 #define XGPU_WORLD_AO_MESH_INSTANCE_FACTS 11u
 #define XGPU_WORLD_AO_MESH_TEXTURE_FACTS 12u
+/* (_WATER_WAKES, id 0): live interactive water ripple/wake impulses
+(struct xgpu_world_rt_water_wake, count of them, at most
+XGPU_WORLD_RT_WATER_WAKES): submerged bipeds, vehicles, and projectiles
+carving expanding ripple rings that bend water reflections, warp underwater
+caustics, and generate whitewater foam crests */
+#define XGPU_WORLD_AO_MESH_WATER_WAKES 13u
+#define XGPU_WORLD_RT_WATER_WAKES 32u
+struct xgpu_world_rt_water_wake
+{
+	float pos[3];
+	float age;
+	float radius_scale;
+	float strength;
+	float wave_speed;
+	float foam_bias;
+};
+/* (_WEATHER, id 0): unified RT weather state (struct xgpu_world_rt_weather,
+count 0 or 1): active precipitation kind (0=none, 1=rain, 2=snow), intensity,
+wind velocity, flake size, linear tint, ripple rate, and visor gate flags */
+#define XGPU_WORLD_AO_MESH_WEATHER 14u
+#define XGPU_WORLD_RT_WEATHER_NONE 0u
+#define XGPU_WORLD_RT_WEATHER_RAIN 1u
+#define XGPU_WORLD_RT_WEATHER_SNOW 2u
+#define XGPU_WORLD_RT_WEATHER_FLAG_VISOR 1u
+struct xgpu_world_rt_weather
+{
+	uint32_t kind;
+	float precip_intensity;
+	float surface_intensity;
+	float fall_speed;
+	float wind[3];
+	float flake_size;
+	float tint[3];
+	float ripple_rate;
+	uint32_t flags;
+};
+/* (_BLASTS, id 0): live procedural 3D volumetric explosions, fireballs, plasma
+bursts, fuel rods, wraith mortars, needler supercombines and refractive
+shockwaves (struct xgpu_world_rt_blast, count of them, at most
+XGPU_WORLD_RT_BLASTS) */
+#define XGPU_WORLD_AO_MESH_BLASTS 15u
+#define XGPU_WORLD_RT_BLASTS 16u
+enum
+{
+	XGPU_WORLD_RT_BLAST_FIRE = 0u,
+	XGPU_WORLD_RT_BLAST_PLASMA = 1u,
+	XGPU_WORLD_RT_BLAST_FUEL_ROD = 2u,
+	XGPU_WORLD_RT_BLAST_WRAITH = 3u,
+	XGPU_WORLD_RT_BLAST_NEEDLER = 4u,
+	XGPU_WORLD_RT_BLAST_VEHICLE = 5u,
+};
+struct xgpu_world_rt_blast
+{
+	float pos[3];
+	float age;
+	float radius;
+	float duration;
+	uint32_t kind;
+	uint32_t seed;
+};
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
 animation graph, in no device group, not named by the scripts
@@ -2554,6 +2645,54 @@ struct xgpu_world_rt_pose
 	uint32_t mesh, owner, node_count, key;
 	float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
 };
+/* GPU bone interpolation keyframes (XGPU_STREAM_WORLD_RT_KEYFRAMES):
+each bone's 30 Hz tick keyframe as 32-byte TRS (unit quaternion (i,j,k,w),
+world position, uniform scale), uploaded once per tick when changed; every
+render frame sends only the 40-byte per-object header carrying t_frac and
+pos_offset (correction + substep offset). */
+#define XGPU_WORLD_RT_KEYFRAME_UPLOAD 1u
+#define XGPU_WORLD_RT_KEYFRAME_SNAP 2u
+#define XGPU_WORLD_RT_KEYFRAME_STILL 4u
+struct xgpu_world_rt_trs
+{
+	float q[4];
+	float pos[3];
+	float scale;
+};
+struct xgpu_world_rt_keyframe_header
+{
+	uint32_t key;
+	uint32_t mesh;
+	uint32_t owner;
+	uint32_t node_count;
+	float t_frac;
+	uint32_t flags;
+	float pos_offset[3];
+	uint32_t trs_offset;
+};
+/* packed payload at data (size bytes): headers[count] followed directly by
+trs[trs_count] (each 8-byte aligned: 40 B headers, 32 B TRS entries). */
+struct xgpu_stream_world_rt_keyframes
+{
+	uint32_t header;
+	uint32_t count;
+	uint32_t trs_count;
+	uint32_t data;
+	uint32_t size;
+	uint32_t pad;
+};
+/* Path Tracing Photo Mode state (XGPU_STREAM_PHOTO_MODE, 24 bytes, 8-byte aligned):
+active (1 while in Photo Mode, 0 otherwise), sample_index (0 interactive preview,
+1..N progressive unbiased PT accumulation), bounces (1..4 bounce depth), flags */
+struct xgpu_stream_photo_mode
+{
+	uint32_t header;
+	uint32_t active;
+	uint32_t sample_index;
+	uint32_t bounces;
+	uint32_t flags;
+	uint32_t pad;
+};
 /* a glow (384 bytes, 96 words, read so by the old light tree's tree_glow):
 a transparent generic or chicago shader drawn adding (an object's additive
 part: a Pelican's bay lights, a Banshee's exhaust) as its object's draw
@@ -2604,6 +2743,7 @@ which stops a ray and occludes nothing: the lightmaps and the field hold
 its occlusion) and its kind (XGPU_WORLD_AO_INSTANCE_*, the instance's mask:
 the structure's facing either way, an object's front faces alone) */
 #define XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM 4096u
+#define XGPU_WORLD_AO_INSTANCE_INACTIVE 0u
 #define XGPU_WORLD_AO_INSTANCE_STRUCTURE 1u
 #define XGPU_WORLD_AO_INSTANCE_OBJECT 2u
 /* (with debug.rt_render_geometry) the first-person weapon and hands, drawn
@@ -2664,8 +2804,14 @@ struct xgpu_stream_world_ao_instances
 /* ---------- the layouts' sizes, alike on both sides */
 
 #define XGPU_STREAM_ASSERT_SIZE(type, size) _Static_assert(sizeof(type) == (size), #type "'s size")
+#define XGPU_STREAM_ASSERT_OFFSET(type, field, offset) \
+	_Static_assert(offsetof(type, field) == (offset), #type "." #field "'s offset")
 
-XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_ring, 120);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_ring, 192);
+XGPU_STREAM_ASSERT_OFFSET(struct xgpu_stream_ring, committed, 64);
+XGPU_STREAM_ASSERT_OFFSET(struct xgpu_stream_ring, released, 128);
+_Static_assert(sizeof(struct xgpu_stream_ring) % XGPU_STREAM_RING_HEADER_ALIGNMENT == 0,
+	"struct xgpu_stream_ring's size must be a multiple of its cache-line alignment");
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_gpu_frames, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_frame_end, 20);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_capabilities, 128);
@@ -2688,7 +2834,12 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_texture, 80);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_eval, 128);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material_frame, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_pose, 16 + 64 * 48);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_trs, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_keyframe_header, 40);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_rt_keyframes, 24);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_photo_mode, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_blast, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance_move, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);

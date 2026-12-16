@@ -85,6 +85,10 @@ void xgpu_vulkan_lt_fog_record(const float plane[4], const float atmospheric[4],
 	fog.recorded[2][3] = (float)fog_colour(colours[1]);
 	fog.record = 1;
 	fog.classic = classic >= 0.0f && classic <= 1.0f ? classic : 0.0f;
+	/* (planar[2]: 1.0f clear, 2.0f atmosphere-dominant; 0.0f in older streams,
+	which still deliver the eye share via xgpu_vulkan_lt_fog_eye_share) */
+	if (planar[2] >= 0.5f)
+		fog.dominant = planar[2] >= 1.5f ? 1.0f : 0.0f;
 }
 
 /* the fog's twelve numbers as lt/fog.glsl's struct Fog holds them, from

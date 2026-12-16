@@ -11,7 +11,7 @@
 // in the sky's light (the tags' colours track their maps' light). The lit air keeps that medium and that colour, its
 // transmittance exactly Halo's, and only modulates each step's in-scattered light by the light at its place over the
 // open air's:
-//   S = sum over steps of (A ds_a + P ds_p) x (L_sky(x) / L_open + lum(L_lamps(x)) / lum(L_open))
+//   S = sum over steps of (A ds_a + P ds_p) x L_sky(x) / L_open + (a_A ds_a + a_P ds_p) x lum(L_lamps(x))
 // (ds the change of each fog's share, lt/fog.glsl's fog_shares, along the step; A, P the fogs' colours). L(x) is the
 // light in the air at the cell, lane D's (lt/lt2_lights_air.comp: the suns through their shadows, deterministic rays
 // from points spread through the cell; the still light from lane G's probes; the changing lights near it), as E(n) = e0 + e1 . n: e0 the light's
@@ -27,6 +27,7 @@
 // the canyon's far fog in the moon's shadow dark). Averaged over where one looks the phase is isotropic, so open,
 // unshadowed air shows exactly Halo's colour; air in a shadow keeps the still light's share (the haze under a canopy,
 // in a doorway's shadow, darker), the air the sun reaches through a gap the shaft; a lamp lights the haze about it.
+// a_A and a_P keep each tag colour divided by open-air luminance, limited in peak to unit scattering albedo.
 // L(x) in two parts: the sky's and the suns' (the suns through their shadows, the probes' light less its lamps' share,
 // the sky tag's past them), by channel over L_open, which is theirs: air lit by them takes their hue against the open
 // air's (b40's canyon in the moon's shadow, lit by the sky tag's blue dome, blue); and the lamps' (the probes' lamps'
@@ -48,8 +49,8 @@
 
 #include "lt2_volume_read.glsl"
 
-// lane D's light in the air (lt/lt2_lights_air.comp's AIR_IMAGE: 2 WIDTH wide, its e0 and e1; the stand-in where D
-// drew none)
+// lane D's light in the air (lt/lt2_lights_air.comp's AIR_IMAGE: 2 WIDTH wide, carrying temporally reprojected still
+// froxel lighting plus live dynamic lights as e0 and e1; the stand-in where D drew none)
 #define LT2_VOLUME_AIR (LT2_IMAGE_OWN_LIGHTS + 1)
 
 // the dispatch's own (xgpu_vulkan_lt2_volume.c's struct volume_own), which a kernel declares before it includes

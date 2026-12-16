@@ -114,6 +114,11 @@ enum
 	/* (xgpu_stream.h's: a vehicle's headlight, a spot with a gel on a
 	vehicle) */
 	XGPU_LT_LIGHT_HEADLIGHT = 1 << 21,
+	/* A nongelled fixture also carries its scenario placement's linear power. The
+	three fields are otherwise unused for these lights. The tag power stays in power[]. */
+	XGPU_LT_LIGHT_FIXTURE_PLACEMENT = 1 << 22,
+	/* A sky directional light whose .sky tag carries a lens_flare reference. */
+	XGPU_LT_LIGHT_SUN_FLARE = 1 << 23,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as
@@ -175,15 +180,17 @@ struct xgpu_stream_lt_light
 	/* linear power: the color as the game draws it, taken to linear
 	(^2.2), times k (a sun: color x the tag's power x k); a sun's angular
 	diameter (radians, 0 others) */
-	float power[3], angular_diameter;
+	float power[3];
+	union { float angular_diameter, fixture_power_r; };
 	/* the color as the game draws it (0 to 1, gamma; past 1 where the port
 	brightens it), for checking; and the gel half-width (tan) where known */
-	float color[3], gel_width;
+	float color[3];
+	union { float gel_width, fixture_power_g; };
 	/* the radius of the spot specular pass the game draws it with
 	(rasterizer_xbox_environment.c's rasterizer_environment_specular_spot_
 	light_begin: a spot with a gel and a highlight, its tag's specular
 	radius multiplier times its radius; world units), 0 none */
-	float spot_specular_radius;
+	union { float spot_specular_radius, fixture_power_b; };
 };
 
 typedef char lt_light_size_assert[sizeof(struct xgpu_stream_lt_light) == 148 ? 1 : -1];

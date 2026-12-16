@@ -40,10 +40,7 @@ void main()
         return;
     vec4 traced = texelFetch(lt2_float[LT2_REFLECT_GLASS_LIGHT], pixel, 0);
     if (!(traced.a >= 0.25))
-    {
-        imageStore(lt2_float_out[LT2_REFLECT_GLASS_RATIO], pixel, vec4(0.0));
         return;
-    }
     ivec2 low = own.rectangle.xy, high = own.rectangle.zw - 1;
     // (the glass's traced light about the pixel, near (within GLASS_NEAR, every pixel but alternate ones: the pixel's
     // own content, smoothed) and wide (the surface's mean)), the glass's pixels alone

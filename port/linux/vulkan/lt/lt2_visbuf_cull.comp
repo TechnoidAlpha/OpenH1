@@ -1,0 +1,110 @@
+// LT2_VISBUF_CULL.COMP
+//
+// #4 GPU-Driven Compact VisBuf: 64-thread compute pass over built_instance_count.
+// Skips first-person/glow instances (kind >= 2) and empty meshes, tests each instance's
+// transformed world-space bounding sphere against the 6 camera frustum planes, and
+// atomically emits VkDrawIndirectCommand entries + draw_count for vkCmdDrawIndirectCount.
+
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "scene_records.glsl"
+
+#ifndef SCENE_MESH_TRI_COUNT
+#define SCENE_MESH_TRI_COUNT 1u
+#define SCENE_MESH_BOUNDS_XY 2u
+#define SCENE_MESH_BOUNDS_ZR 3u
+#endif
+#ifndef SCENE_INSTANCE_PREV_MESH_KIND
+#define SCENE_INSTANCE_PREV_MESH_KIND 14u
+#define SCENE_INSTANCE_PREV_OWNER 15u
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
+{
+    vec4 camera[4];
+    ivec4 corners;
+    ivec4 rectangle;
+    uvec4 scene_at;
+    vec4 world_to_clip[4];
+    vec4 prev_world_to_clip[4];
+    vec4 frustum[6];
+    vec4 depth_motion;
+    uvec4 counts;
+} primary_u;
+
+layout(set = 0, binding = 11, std430) writeonly buffer IndirectCommands
+{
+    uint cmds[];
+} indirect_buf;
+
+layout(set = 0, binding = 12, std430) buffer DrawCount
+{
+    uint count;
+} draw_count_buf;
+
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+
+void main()
+{
+    uint built_id = gl_GlobalInvocationID.x;
+    if (built_id >= primary_u.counts.x || built_id >= SCENE_INSTANCES_MOST)
+        return;
+
+    uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
+    uint inst_at = scene_inst_base + built_id * SCENE_INSTANCE_WORDS;
+    uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
+
+    uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
+    uint mesh = mesh_kind & 0xFFFFu;
+    uint kind = mesh_kind >> 16u;
+    if (kind >= 2u || mesh == 0u || mesh >= SCENE_MESHES)
+        return;
+
+    uint mesh_rec = primary_u.scene_at.x + SCENE_MESH_OFFSET + mesh * SCENE_MESH_WORDS;
+    uint tri_count = table.words[mesh_rec + SCENE_MESH_TRI_COUNT];
+    if (tri_count == 0u)
+        return;
+
+    vec2 b_xy = unpackHalf2x16(table.words[mesh_rec + SCENE_MESH_BOUNDS_XY]);
+    vec2 b_zr = unpackHalf2x16(table.words[mesh_rec + SCENE_MESH_BOUNDS_ZR]);
+    vec3 local_center = vec3(b_xy, b_zr.x);
+    float local_radius = b_zr.y;
+
+    if (local_radius > 0.0)
+    {
+        uint xf = inst_at + SCENE_INSTANCE_TRANSFORM;
+        vec4 r0 = uintBitsToFloat(uvec4(table.words[xf + 0u], table.words[xf + 1u], table.words[xf + 2u], table.words[xf + 3u]));
+        vec4 r1 = uintBitsToFloat(uvec4(table.words[xf + 4u], table.words[xf + 5u], table.words[xf + 6u], table.words[xf + 7u]));
+        vec4 r2 = uintBitsToFloat(uvec4(table.words[xf + 8u], table.words[xf + 9u], table.words[xf + 10u], table.words[xf + 11u]));
+
+        vec4 lc4 = vec4(local_center, 1.0);
+        vec3 world_center = vec3(dot(r0, lc4), dot(r1, lc4), dot(r2, lc4));
+        float max_scale = max(length(r0.xyz), max(length(r1.xyz), length(r2.xyz)));
+        // Add conservative margin for animated skinned limbs relative to rest-pose bounds
+        bool is_skinned = table.words[inst_at + SCENE_INSTANCE_SKINNED] != 0u;
+        float world_radius = (is_skinned ? (local_radius * 1.5 + 0.5) : local_radius) * max(max_scale, 1.0e-4);
+
+        for (int p = 0; p < 6; p++)
+        {
+            vec4 plane = primary_u.frustum[p];
+            if (dot(plane.xyz, world_center) + plane.w < -world_radius)
+                return;
+        }
+    }
+
+    uint slot = atomicAdd(draw_count_buf.count, 1u);
+    if (slot < SCENE_INSTANCES_MOST)
+    {
+        uint base = slot * 4u;
+        indirect_buf.cmds[base + 0u] = tri_count * 3u;
+        indirect_buf.cmds[base + 1u] = 1u;
+        indirect_buf.cmds[base + 2u] = 0u;
+        indirect_buf.cmds[base + 3u] = built_id;
+    }
+}

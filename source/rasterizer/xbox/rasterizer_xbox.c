@@ -1015,7 +1015,8 @@ back: what it is made into below is not given again as it was) */
 			{ fog->plane.n.i, fog->plane.n.j, fog->plane.n.k, fog->plane.d },
 			{ fog->atmospheric_minimum_distance, fog->atmospheric_maximum_distance, fog_constants[3][0],
 				fog->planar_maximum_depth },
-			{ fog->planar_maximum_distance, fog_constants[3][2], 0.0f, 0.0f },
+			{ fog->planar_maximum_distance, fog_constants[3][2],
+				TEST_FLAG(fog->fog_definition_flags, _fog_definition_atmosphere_dominant_bit) ? 2.0f : 1.0f, 0.0f },
 			{ fog->atmospheric_color.red, fog->atmospheric_color.green, fog->atmospheric_color.blue, 0.0f },
 			{ fog->planar_color.red, fog->planar_color.green, fog->planar_color.blue, 0.0f } };
 

@@ -1,0 +1,143 @@
+// LT2_PT_BLOOM_DOWN.COMP
+//
+// Jimenez 13-tap downsample pass for native-resolution linear-HDR optical emissive bloom.
+// Mode 0 (mip 0): decodes gamma-2.2 HDR target, smoothly recovers pre-shoulder opaque
+// emissive radiance, applies a soft-knee bright-pass filter (preserving normal diffuse
+// surfaces and sunlit snow), and combines sub-groups with Karis luminance weighting to
+// eliminate temporal firefly boiling. Mode 1 (mips 1..4): standard energy-preserving
+// 13-tap Jimenez downsample.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 src_rect; ivec4 dst_size; uvec4 params;
+#include "lt2_common.glsl"
+#include "pt_display.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_BLOOM_BASE (LT2_IMAGE_OWN_EFFECTS + 1)
+
+float bloom_luma(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Recover true linear HDR radiance from Halo's post-DLSS-RR buffer:
+// - Values <= 0.80 are untouched linear diffuse.
+// - Values in (0.80, 0.975] invert pt_shoulder to restore intense opaque emissives
+//   (Forerunner light strips, Covenant consoles, glowing lamps).
+// - Values > 0.975 bridge smoothly into unshouldered additive HDR transparents
+//   (plasma explosions, Needler supercombines, headlights), clamped against fireflies.
+vec3 bloom_prefilter(vec3 encoded)
+{
+    vec3 lin = pow(max(encoded, vec3(0.0)), vec3(2.2));
+    if (any(isnan(lin)) || any(isinf(lin)))
+        return vec3(0.0);
+
+    float peak = max(lin.r, max(lin.g, lin.b));
+    if (peak > pt_knee)
+    {
+        if (peak <= 0.975)
+        {
+            lin = pt_unshoulder(lin);
+        }
+        else
+        {
+            // pt_unshoulder(0.975) == 0.8 + 0.2 * 0.175 / 0.025 == 2.20
+            float recovered = min(2.20 + (peak - 0.975) * 28.0, 12.0);
+            lin *= recovered / peak;
+        }
+    }
+
+    // Soft-knee bright-pass threshold tuned above sunlit snow/diffuse so only genuine
+    // emissives, bright specular glints, and HDR plasma/fire bloom.
+    const float threshold = 1.15;
+    const float knee = 0.45;
+    float br = max(lin.r, max(lin.g, lin.b));
+    float soft = clamp(br - threshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee + 1.0e-5);
+    float contrib = max(soft, br - threshold) / max(br, 1.0e-5);
+    return max(lin * max(contrib, 0.0), vec3(0.0));
+}
+
+vec3 sample_src(uint src_slot, vec2 uv, vec2 uv_min, vec2 uv_max, bool first_mip)
+{
+    vec3 c = textureLod(sampler2D(lt2_float[nonuniformEXT(src_slot)], lt2_linear),
+        clamp(uv, uv_min, uv_max), 0.0).rgb;
+    if (any(isnan(c)) || any(isinf(c)))
+        return vec3(0.0);
+    return first_mip ? bloom_prefilter(c) : max(c, vec3(0.0));
+}
+
+void main()
+{
+    ivec2 dst_px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(dst_px, own.dst_size.xy)))
+        return;
+
+    uint src_slot = own.params.y;
+    uint dst_slot = own.params.z;
+
+    vec2 tex_size = vec2(max(textureSize(lt2_float[nonuniformEXT(src_slot)], 0), ivec2(1)));
+    vec2 inv_tex = 1.0 / tex_size;
+    vec2 rect_min = vec2(own.src_rect.xy);
+    vec2 rect_size = vec2(max(own.src_rect.zw - own.src_rect.xy, ivec2(1)));
+
+    vec2 uv = (rect_min + ((vec2(dst_px) + 0.5) / vec2(own.dst_size.xy)) * rect_size) * inv_tex;
+    vec2 uv_min = (rect_min + 0.5) * inv_tex;
+    vec2 uv_max = (vec2(own.src_rect.zw) - 0.5) * inv_tex;
+    vec2 d = inv_tex;
+
+    bool first_mip = (own.params.x != 0u);
+
+    // Jimenez 13-tap box filter:
+    //   a . b . c
+    //   . d . e .
+    //   f . g . h
+    //   . i . j .
+    //   k . l . m
+    vec3 a = sample_src(src_slot, uv + vec2(-2.0, -2.0) * d, uv_min, uv_max, first_mip);
+    vec3 b = sample_src(src_slot, uv + vec2( 0.0, -2.0) * d, uv_min, uv_max, first_mip);
+    vec3 c = sample_src(src_slot, uv + vec2( 2.0, -2.0) * d, uv_min, uv_max, first_mip);
+
+    vec3 d0 = sample_src(src_slot, uv + vec2(-1.0, -1.0) * d, uv_min, uv_max, first_mip);
+    vec3 e0 = sample_src(src_slot, uv + vec2( 1.0, -1.0) * d, uv_min, uv_max, first_mip);
+
+    vec3 f = sample_src(src_slot, uv + vec2(-2.0,  0.0) * d, uv_min, uv_max, first_mip);
+    vec3 g = sample_src(src_slot, uv,                        uv_min, uv_max, first_mip);
+    vec3 h = sample_src(src_slot, uv + vec2( 2.0,  0.0) * d, uv_min, uv_max, first_mip);
+
+    vec3 i0 = sample_src(src_slot, uv + vec2(-1.0,  1.0) * d, uv_min, uv_max, first_mip);
+    vec3 j0 = sample_src(src_slot, uv + vec2( 1.0,  1.0) * d, uv_min, uv_max, first_mip);
+
+    vec3 k = sample_src(src_slot, uv + vec2(-2.0,  2.0) * d, uv_min, uv_max, first_mip);
+    vec3 l = sample_src(src_slot, uv + vec2( 0.0,  2.0) * d, uv_min, uv_max, first_mip);
+    vec3 m = sample_src(src_slot, uv + vec2( 2.0,  2.0) * d, uv_min, uv_max, first_mip);
+
+    vec3 out_col;
+    if (first_mip)
+    {
+        // Karis average over the 5 sub-boxes suppresses single-pixel specular firefly shimmer.
+        vec3 g0 = (d0 + e0 + i0 + j0) * 0.25;
+        vec3 g1 = (a  + b  + f  + g ) * 0.25;
+        vec3 g2 = (b  + c  + g  + h ) * 0.25;
+        vec3 g3 = (f  + g  + k  + l ) * 0.25;
+        vec3 g4 = (g  + h  + l  + m ) * 0.25;
+
+        float w0 = 0.5   / (1.0 + bloom_luma(g0));
+        float w1 = 0.125 / (1.0 + bloom_luma(g1));
+        float w2 = 0.125 / (1.0 + bloom_luma(g2));
+        float w3 = 0.125 / (1.0 + bloom_luma(g3));
+        float w4 = 0.125 / (1.0 + bloom_luma(g4));
+        out_col = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) /
+            max(w0 + w1 + w2 + w3 + w4, 1.0e-5);
+    }
+    else
+    {
+        out_col = g * 0.125;
+        out_col += (a + c + k + m) * 0.03125;
+        out_col += (b + f + h + l) * 0.0625;
+        out_col += (d0 + e0 + i0 + j0) * 0.125;
+    }
+
+    imageStore(lt2_float_out[nonuniformEXT(dst_slot)], dst_px, vec4(max(out_col, vec3(0.0)), 1.0));
+}

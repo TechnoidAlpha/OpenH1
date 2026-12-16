@@ -212,6 +212,8 @@ static int lt_suns(struct lt_inputs const *in, struct xgpu_stream_lt_light *ligh
 		out->power_scale = lt_sky_light_scale(light->diameter);
 		if (live)
 			out->flags |= XGPU_LT_LIGHT_REAL_SKY;
+		if (light->flags & LT_INPUT_SKY_LIGHT_SUN_FLARE)
+			out->flags |= XGPU_LT_LIGHT_SUN_FLARE;
 		lt_copy3(out->color, light->color[0], light->color[1], light->color[2]);
 		lt_copy3(out->power, colour[0] * light->power * out->power_scale, colour[1] * light->power * out->power_scale,
 			colour[2] * light->power * out->power_scale);
@@ -605,13 +607,78 @@ int lt_lights_build_list(struct lt_inputs const *in, struct lt_input_light const
 		bounding sphere), or its effect's glowing particles (an explosion's
 		fireball, a bolt's impact flash: their spread about it)) */
 		if (out->kind != XGPU_LT_LIGHT_PANEL && out->emitter_radius > 0.0f && light->glowing)
+		{
 			out->flags |= XGPU_LT_LIGHT_GLOWING_EMITTER;
+			/* Cap expanding fireball softening radius so near-field 1/max(d2, r2)
+			irradiance is not crushed by 4-10x on large plasma/frag explosions. */
+			if (out->emitter_radius > 0.50f)
+				out->emitter_radius = 0.50f;
+		}
 		/* (the power: its flux from the game's light, once its kind is
 		known, above) */
 		out->power_scale = lt_power_scale(out, source, reach_energy);
 		lt_light_colour_drawn(light->color, out->power);
 		for (channel = 0; channel < 3; channel++)
 			out->power[channel] *= out->power_scale;
+		/* (under RT lighting, the 2001 Xbox light tag radii were clamped tight
+		because unshadowed lights bled through walls. Keep power_scale and
+		power computed from light->radius so near-field brightness stays exact,
+		then expand range to the physical 1e-3 cutoff for physical 1/d^2 lights
+		-- flashlights, headlights, baked physical glows, and glowing explosion
+		emitters -- without distorting hybrid-classic dynamic lights whose
+		lt2_light_classic reads range directly) */
+		if (out->kind != XGPU_LT_LIGHT_PANEL && source != XGPU_LT_LIGHT_SOURCE_FIXTURE &&
+			(out->flags & (XGPU_LT_LIGHT_FLASHLIGHT | XGPU_LT_LIGHT_HEADLIGHT | XGPU_LT_LIGHT_BAKED |
+				XGPU_LT_LIGHT_GLOWING_EMITTER)))
+		{
+			float peak = out->power[0];
+			float max_reach = 64.0f;
+
+			if (out->power[1] > peak)
+				peak = out->power[1];
+			if (out->power[2] > peak)
+				peak = out->power[2];
+			if (out->flags & XGPU_LT_LIGHT_FLASHLIGHT)
+				peak *= 4.0f;
+			else if (out->flags & XGPU_LT_LIGHT_HEADLIGHT)
+				peak *= 16.0f / (float)(light->lamp_count > 0 ? light->lamp_count : 1u);
+			else if ((out->flags & XGPU_LT_LIGHT_GLOWING_EMITTER) && !(out->flags & XGPU_LT_LIGHT_PROJECTILE))
+			{
+				peak *= 4.5f;
+				max_reach = 28.0f;
+			}
+			else if (out->flags & XGPU_LT_LIGHT_GLOWING_EMITTER)
+				max_reach = 18.0f;
+			if (peak > 0.0f)
+			{
+				float phys_reach = sqrtf(peak / 1.0e-3f);
+
+				if (phys_reach > max_reach)
+					phys_reach = max_reach;
+				if (phys_reach > out->range)
+					out->range = phys_reach;
+			}
+		}
+		/* Use the same radiosity units as the source light tag. B30 has coloured
+		placements on a shared white lamp. A50 and C10 leave these fields zero. */
+		if (source == XGPU_LT_LIGHT_SOURCE_FIXTURE && (out->kind == XGPU_LT_LIGHT_POINT ||
+			out->kind == XGPU_LT_LIGHT_SPOT) && !(out->flags & XGPU_LT_LIGHT_GEL) &&
+			light->fixture.intensity > 0.0f && light->fixture.intensity < 1.0e6f)
+		{
+			float const *colour = light->fixture.color;
+
+			if (colour[0] >= 0.0f && colour[0] <= 1.0f && colour[1] >= 0.0f && colour[1] <= 1.0f &&
+				colour[2] >= 0.0f && colour[2] <= 1.0f && lt_light_luminance(colour) > 0.0f)
+			{
+				float linear[3], scale = light->fixture.intensity * LT_TOOL_K;
+
+				lt_light_colour_tool(colour, linear);
+				out->flags |= XGPU_LT_LIGHT_FIXTURE_PLACEMENT;
+				out->fixture_power_r = linear[0] * scale;
+				out->fixture_power_g = linear[1] * scale;
+				out->fixture_power_b = linear[2] * scale;
+			}
+		}
 		/* (a level lit live, every record says so (xgpu_stream.h's
 		XGPU_LT_LIGHT_REAL_SKY): the backend drops the lightmap by it, a level
 		with no sky lights too) */

@@ -154,53 +154,21 @@ no jitter (`motion_vectors_technique`).
 - **License.** The NVIDIA RTX SDKs license: the runtime may be shipped inside an application, the SDK must not be
   made subject to an open-source license, NVIDIA's attribution is required (splash, credits) and NVIDIA is to be
   told before a commercial release. The repository holds none of the SDK.
-- **Ray Reconstruction.** The module's second feature (its ABI 2; an ABI 1 module still gives Super Resolution): NGX's
-  DLSS-D. The SDK's 310.9.16 has its runtime, `libnvidia-ngx-dlssd.so.310.9.16` / `nvngx_dlssd.dll`, staged and packed
-  beside Super Resolution's, and the add-on keeps the feature, but the game uses none of it: it was the old light
-  pass's denoiser and upscaler on RTX, and the ray-traced lighting (lt2, `docs/lt2.md`) has no denoiser, Super
-  Resolution upscaling its frame as any other.
+- **Ray Reconstruction.** The ABI 2 module packs NGX's DLSS-D runtime beside Super Resolution's.
+  Experimental source-lit PT can request it with `HALO_PT_RR=1` when DLSS temporal AA is selected.
+  The host supplies the noisy frame in linear light and the PT material and reflection guides.
+  It reapplies the display transform after reconstruction. Ordinary lt2 uses Super Resolution.
+  See [source-lit PT](lt2.md#experimental-source-lit-path) for the launch settings.
 
-### The add-on
+### Bundled packaging
 
-The game's packages hold none of NVIDIA's files (`tools/dlss_addon.py check-package`, run by `linux_package.py` and
-`ci_build.py`'s Windows staging). DLSS is an add-on the player downloads from inside the game:
-
-- **Package.** `configure.py --dlss` then `ninja dlss_addon` writes `build/dlss-addon/`:
-  `openh1-dlss-<platform>-<version>.zip` (linux-x86_64: `libopenh1_dlss.so`, `libnvidia-ngx-dlss.so.310.9.16`,
-  `libnvidia-ngx-dlssd.so.310.9.16`, `libnvidia-ngx-dlssg.so.310.9.16`; windows-x64: `openh1_dlss.dll`,
-  `nvngx_dlss.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`; and `NVIDIA-DLSS-LICENSE.txt`, `OPENH1-DLSS-LICENSE.txt`), its
-  manifest (`.json`: version, platform, size, SHA-256, each file's) and `openh1-dlss-license-<version>.txt`. The
-  version is the SDK's and the module's source's (`310.9.16-<8 hex>`). The same inputs make the same bytes.
-  `openh1_dlss.c` is MIT licensed (its header; the interface it includes, `xgpu_vulkan_dlss.h`, may be used so too):
-  only the add-on links NVIDIA's NGX.
-- **Pin.** The game downloads only what it is built with: `port/linux/src/dlss_addon_pin.h`, written by
-  `tools/dlss_addon.py pin --tag <release> <manifests>` (each platform's URL,
-  `https://github.com/OpenH1/goath1/releases/download/<tag>/<file>`, its size and SHA-256, and the license's). The
-  committed file pins nothing: such a build offers no download.
-- **In the game** (`port/linux/src/dlss_addon.c`). On an NVIDIA GPU with Vulkan (`dlss_gpu` in the renderer's
-  capabilities) where the pinned add-on is not installed, Frame Rate & Sync's Upscaler row has GET DLSS; choosing it
-  opens `screens/dlss_addon.xml`: NVIDIA's license (fetched and checked against the pin), ACCEPT, the download's
-  progress. The archive is checked (size, SHA-256), unpacked into `<add-ons>/dlss.partial`, its files checked, then
-  renamed into place as `<add-ons>/dlss` with `installed.txt` last; any failure (no network, a refused download, a
-  full disk, an archive that is not the add-on's, a GPU without DLSS) says why and deletes `dlss.partial`. The
-  add-ons' folder is the player's (`dlss_addon_folder.h`: `$XDG_DATA_HOME/openh1/addons`,
-  `%LOCALAPPDATA%\OpenH1\addons`), never the game's.
-- **Restart.** NGX's Vulkan extensions are the instance's and the device's from their making, and the backend does
-  not make them again, so the module (the add-on's first, else a `--dlss` build's beside the executable:
-  `xgpu_vulkan_dlss.c`) is loaded at the next start.
-- **Remove.** Mods > Add-ons > NVIDIA DLSS ADD-ON (and the screen's REMOVE) deletes it. Where its module is loaded and
-  cannot be deleted (Windows) a `remove` file marks it; the next start deletes it before the renderer loads anything.
-- **Credit.** While it is installed, NVIDIA's attribution is in the add-on's screen and in Profiles' ABOUT (GOAT H1)
-  panel. NVIDIA's logo is not shown: its marks' use needs NVIDIA's approval of a sample.
-- **Tests.** `HALO_DLSS_ADDON_URL` (a folder's address, `http://127.0.0.1:<port>/` allowed) serves the pinned files in
-  place of the release; `HALO_DLSS_ADDON_FOLDER` is another add-ons' folder.
-- **The release workflow** (`.github/workflows/build.yml`, a release run's alone): `dlss-addon-linux` and
-  `dlss-addon-windows` build with `--dlss` and `ninja dlss_addon`; `dlss-pin` runs `tools/dlss_addon.py pin --tag
-  build-<N>` (the changes job's number, the release's tag) with both manifests; `linux-x86_64` and `windows` wait for
-  it and build the game with that pin; the release job checks the packages hold none of NVIDIA's files, then publishes
-  each `openh1-dlss-*` file beside them, the very bytes pinned. Other runs build none of it and keep the committed pin.
-  DLSS never holds a release back: a platform whose add-on fails is left out of the pin, and with no pin the game keeps
-  the committed one and the release publishes no add-on.
+Linux x86-64 (non-VR) and Windows builds (`tools/ci_build.py`, `configure.py --dlss`) bundle NVIDIA's redistributable
+DLSS runtimes (`libnvidia-ngx-dlss{,d,g}.so.310.9.16` / `nvngx_dlss{,d,g}.dll`), the MIT-licensed module
+(`libopenh1_dlss.so` / `openh1_dlss.dll`, built from `port/linux/vulkan/dlss/openh1_dlss.c`), and both licenses
+(`NVIDIA-DLSS-LICENSE.txt`, `OPENH1-DLSS-LICENSE.txt`) directly in the release package (`lib/openh1/` and
+`share/licenses/openh1/` on Linux; beside `halo.exe` on Windows). `xgpu_vulkan_dlss.c` loads the bundled module via
+`$ORIGIN:$ORIGIN/../lib/openh1` on Linux and `LOAD_LIBRARY_SEARCH_APPLICATION_DIR` on Windows, and About (GOAT H1)
+displays NVIDIA's trademark attribution when DLSS is loaded.
 
 ### Frame generation: `display.frame_generation`
 

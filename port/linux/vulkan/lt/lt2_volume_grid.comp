@@ -26,15 +26,18 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // a visibility's change between cells taken as an edge's
 #define VOLUME_EDGE 0.02
 
-// the slices where the 2 x 2 cells from the column (each clamped to the grid) were all lit by lane D this frame and
-// let different light through: a sun's shadow's edge in the air between or across them
-uvec2 lt2_volume_edges(ivec2 column)
+// the slices where the 2 x 2 cells from the column (each clamped to the grid) differ in their carried sun visibility
+// or straddle a stamped/unstamped depth silhouette; also returns column's own carried sun visibility after its last
+// stamped slice (for VOLUME_EDGES.zw so lt2_volume_sun.comp blends unstamped corners identically to compose.frag)
+uvec2 lt2_volume_edges(ivec2 column, out vec3 col_carried_sun)
 {
     uvec2 edges = uvec2(0u);
+    col_carried_sun = vec3(1.0);
     if (own.sun.x <= 0)
         return edges;
     float stamp = float(own.sun.x);
     ivec2 right = ivec2(min(column.x + 1, LT2_VOLUME_W - 1), min(column.y + 1, LT2_VOLUME_H - 1));
+    vec3 ca = vec3(1.0), cb = vec3(1.0), cc = vec3(1.0), cd = vec3(1.0);
     for (int s = 0; s < LT2_VOLUME_D; s++)
     {
         int row = s * LT2_VOLUME_H;
@@ -42,12 +45,23 @@ uvec2 lt2_volume_edges(ivec2 column)
         vec4 b = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + column.y), 0);
         vec4 c = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(column.x, row + right.y), 0);
         vec4 d = texelFetch(lt2_float[VOLUME_AIR_SUN], ivec2(right.x, row + right.y), 0);
-        if (a.a != stamp || b.a != stamp || c.a != stamp || d.a != stamp)
-            continue;
-        vec3 low = min(min(a.rgb, b.rgb), min(c.rgb, d.rgb)), high = max(max(a.rgb, b.rgb), max(c.rgb, d.rgb));
-        if (any(greaterThan(high - low, vec3(VOLUME_EDGE))))
+        if (a.a == stamp)
+            ca = a.rgb;
+        if (b.a == stamp)
+            cb = b.rgb;
+        if (c.a == stamp)
+            cc = c.rgb;
+        if (d.a == stamp)
+            cd = d.rgb;
+        int valid = int(a.a == stamp) + int(b.a == stamp) + int(c.a == stamp) + int(d.a == stamp);
+        vec3 low = min(min(ca, cb), min(cc, cd)), high = max(max(ca, cb), max(cc, cd));
+        // Mark edges wherever the 4 carried visibilities differ OR mixed stamped/unstamped
+        // neighbors straddle a cliff/base depth silhouette so lt2_volume_sun.comp traces sharp
+        // sun edges right up to rock and wall crests.
+        if (any(greaterThan(high - low, vec3(VOLUME_EDGE))) || (valid > 0 && valid < 4))
             edges[s >> 5] |= 1u << uint(s & 31);
     }
+    col_carried_sun = ca;
     return edges;
 }
 
@@ -58,9 +72,9 @@ uvec2 lt2_volume_edges(ivec2 column)
 // taken as not lit and given the open air's light, 1, from the eye to the column's first cell with any light, and
 // that cell's depth stepped a slice from one row of columns to the next: the fog in horizontal bands (the
 // 2026-12-05 playtest's 14.07.57)
-bool lt2_volume_light(vec4 a, vec4 b, vec3 v, vec3 open, out vec3 relative)
+bool lt2_volume_light(vec4 a, vec4 b, vec3 v, vec3 open, out vec4 illumination)
 {
-    relative = vec3(1.0);
+    illumination = vec4(1.0, 1.0, 1.0, 0.0);
     if (!(a.a > 0.5))
         return false;
     vec3 e0 = max(a.rgb, vec3(0.0));
@@ -72,8 +86,16 @@ bool lt2_volume_light(vec4 a, vec4 b, vec3 v, vec3 open, out vec3 relative)
     // c10's lamp-lit facility's blue fog the lamps' green)
     float lamps = clamp(b.a, 0.0, lum);
     vec3 sky = lum > 0.0 ? e0 * (1.0 - lamps / lum) : vec3(0.0);
-    relative = (sky / open + vec3(lamps / max(dot(open, vec3(0.2126, 0.7152, 0.0722)), 1.0e-6))) * phase;
+    illumination = vec4(sky / open, lamps) * phase;
     return true;
+}
+
+// The tag gives the radiance of open fog under this sky. It can be brighter than the sky itself,
+// particularly at night. When a local light illuminates the medium, its single-scattering albedo
+// cannot exceed one. Preserve the tag hue and limit the peak albedo to one.
+vec3 fog_lamp_albedo(vec3 colour, float open_luminance)
+{
+    return colour / max(open_luminance, max(colour.r, max(colour.g, colour.b)));
 }
 
 void main()
@@ -107,17 +129,30 @@ void main()
         }
         return;
     }
-    imageStore(lt2_uint_out[VOLUME_EDGES], column, uvec4(lit ? lt2_volume_edges(column) : uvec2(0u), 0u, 0u));
+    vec3 carried_sun = vec3(1.0);
+    uvec2 col_edges = lit ? lt2_volume_edges(column, carried_sun) : uvec2(0u);
+    imageStore(lt2_uint_out[VOLUME_EDGES], column,
+        uvec4(col_edges, packHalf2x16(carried_sun.rg), packHalf2x16(vec2(carried_sun.b, 0.0))));
     vec2 screen = (vec2(column) + 0.5) / vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
-    // (one unit along the eye's axis a unit of z: the point at view distance z is the eye's plus it by z)
+    // (one unit along the eye's unjittered axis a unit of z, matching lane D's froxel grid: the point at view distance
+    // z is the eye's plus it by z)
     vec3 eye = pass.camera[0].xyz;
-    vec3 ray = pass.camera[1].xyz + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
-    float share = fog_eye_share(fog, eye, own.mode.y);
+    vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
+    vec3 ray = axis + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
-    bool fogged = fog_present(fog), screened = own.screen.z > 0.0;
-    vec3 scattered = vec3(0.0), screen_scattered = vec3(0.0), light_before = vec3(1.0), carried = vec3(1.0);
+    bool fogged = fog_present(fog), screened = fog_screen_present(own.screen);
+    float open_luminance = dot(open, vec3(0.2126, 0.7152, 0.0722));
+    vec3 atmospheric_albedo = fog_lamp_albedo(atmospheric, open_luminance);
+    vec3 planar_albedo = fog_lamp_albedo(planar, open_luminance);
+    vec3 screen_albedo = fog_lamp_albedo(screen_colour, open_luminance);
     vec2 before = vec2(0.0);
-    float screen_before = 0.0;
+    vec3 scattered = vec3(0.0), open_scattered = vec3(0.0);
+    vec4 light_before = vec4(1.0, 1.0, 1.0, 0.0), carried = light_before;
+    // R(0) is a screen-space overlay in the original draw. There is no path length at the eye
+    // over which a lamp can scatter light. Start with the authored tint at R(0), then integrate
+    // successive increases in the depth ramp where they actually occur.
+    float screen_before = screened ? own.screen.z : 0.0;
+    vec3 screen_scattered = screen_colour * screen_before;
     for (int s = 0; s < LT2_VOLUME_D; s++)
     {
         ivec2 texel = ivec2(column.x, s * LT2_VOLUME_H + column.y);
@@ -125,27 +160,26 @@ void main()
         vec4 b = air ? texelFetch(lt2_float[LT2_VOLUME_AIR], texel + ivec2(LT2_VOLUME_W, 0), 0) : vec4(0.0);
         imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
         imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
-        vec3 relative;
-        if (lit && lt2_volume_light(a, b, v, open, relative))
-            carried = relative;
-        vec3 light = lit ? mix(vec3(1.0), carried, min(own.mode.x, 1.0)) : vec3(1.0);
-        vec3 step_light = s == 0 ? light : 0.5 * (light + light_before);
+        vec4 illumination;
+        if (lit && lt2_volume_light(a, b, v, open, illumination))
+            carried = illumination;
+        vec4 light = mix(vec4(1.0, 1.0, 1.0, 0.0), carried, lit ? min(own.mode.x, 1.0) : 0.0);
+        vec4 step_light = s == 0 ? light : 0.5 * (light + light_before);
         light_before = light;
         float z = lt2_volume_z(float(s) + 0.5, near, far);
         vec4 fogged_cell = vec4(1.0);
         if (fogged)
         {
-            vec2 after = fog_coverage(fog, eye, eye + ray * z, z), shares = fog_shares(after, share);
-            vec2 change = shares - fog_shares(before, share);
-            scattered += (atmospheric * change.x + planar * change.y) * step_light;
+            vec2 after = fog_coverage(fog, eye, eye + ray * z, z);
+            // Exact non-negative extinction-preserving incremental weights: da + dp == T_before - T_after >= 0.
+            // Avoids negative atmospheric change across horizontal planar-fog planes (eliminates pink waterline).
+            float da = max(after.x - before.x, 0.0) * (1.0 - before.y);
+            float dp = max(after.y - before.y, 0.0) * (1.0 - after.x);
+            vec3 step_open = atmospheric * da + planar * dp;
+            scattered += step_open * step_light.rgb
+                + (atmospheric_albedo * da + planar_albedo * dp) * step_light.a;
+            open_scattered += step_open;
             before = after;
-            // (the light in the fog from the eye to here over the open air's: the in-scattered light over what the
-            // same steps scatter in the open air's light, each fog's colour by its share, which they add up to. Its
-            // readers take each fog's colour by its share at their own point, exactly, and this light by it: the
-            // in-scattered light itself, read between a slice before a surface and one past it (the column's points
-            // under the ground, the planar fog's share deeper there), took the far one's colour by how far into the
-            // slice the surface was, and the fog's colour swung at every slice, bands across c10's swamp)
-            vec3 open_scattered = atmospheric * shares.x + planar * shares.y;
             fogged_cell = vec4((scattered + vec3(1.0e-6)) / (open_scattered + vec3(1.0e-6)),
                 (1.0 - after.x) * (1.0 - after.y));
         }
@@ -153,7 +187,7 @@ void main()
         if (screened)
         {
             float after = fog_screen_ramp(own.screen, z);
-            screen_scattered += screen_colour * (after - screen_before) * step_light;
+            screen_scattered += (after - screen_before) * (screen_colour * step_light.rgb + screen_albedo * step_light.a);
             screen_before = after;
         }
         imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(screen_before, screen_scattered));

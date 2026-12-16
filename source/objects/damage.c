@@ -1046,7 +1046,8 @@ static void object_damage_aftermath(
 	real shield_damage,
 	real body_damage,
 	real body_damage_multiplier,
-	short body_part)
+	short body_part,
+	short hit_node_index)
 {
 	struct object_datum *object = object_get(object_index);
 	struct object_definition *object_definition =
@@ -1059,7 +1060,7 @@ static void object_damage_aftermath(
 #ifdef HALO_PORT_RAGDOLLS
 	/* port: the blow, for the ragdoll of a death it brings or one it strikes
 	(port/linux/game/ragdolls.c; only the picture) */
-	ragdolls_note_damage(object_index, damage);
+	ragdolls_note_damage_hit(object_index, damage, body_part, hit_node_index);
 #endif
 
 	if (object_definition->object.acceleration_scale > _real_epsilon)
@@ -1520,6 +1521,17 @@ void object_cause_damage(
 	damage_definition = &damage_effect->damage;
 	damage_was_modified = FALSE;
 	parent_takes_body_damage = TRUE;
+#ifdef HALO_PORT_RAGDOLLS
+	/* port: render-only melee ray against visible ragdolls along the swing
+	when the melee struck another object (skipping object_index itself) */
+	if (damage_definition->category == _damage_category_melee)
+	{
+		real_vector3d melee_delta;
+
+		scale_vector3d(&damage->direction, 0.9f, &melee_delta);
+		ragdolls_note_ray_hit(&damage->origin, &melee_delta, 7.8f, object_index);
+	}
+#endif
 
 	match_assert(
 		"c:\\halo\\SOURCE\\objects\\damage.c",
@@ -1992,7 +2004,8 @@ void object_cause_damage(
 				shield_damage,
 				body_damage,
 				body_damage_multiplier,
-				body_part);
+				body_part,
+				current_object_index == object_index ? node_index : NONE);
 			/* (the host's, for its clients) */
 			network_damage_aftermath(
 				current_object_index,
@@ -2052,6 +2065,19 @@ void area_of_effect_cause_damage(
 	}
 
 	breakable_surface_damage_area_of_effect(damage);
+#ifdef HALO_PORT_RAGDOLLS
+	/* port: render-only blast wake/kick for visible ragdolls within blast
+	radius whose simulated pose moved away from Halo's frozen death origin */
+	if (definition->cutoff_radius > 0.f)
+	{
+		ragdolls_note_area_blast(
+			&damage->origin,
+			definition->cutoff_radius,
+			definition->falloff_radius,
+			definition->damage.instantaneous_acceleration,
+			damage->owner_object_index);
+	}
+#endif
 	return;
 }
 
@@ -2845,7 +2871,7 @@ void damage_replay_aftermath(
 	overwrite, and no kill, without the body depleted) */
 	SET_FLAG(damage->flags, _damage_no_statistics_bit, FALSE);
 	object_damage_aftermath(object_index, damage, being_damaged_flags & ~FLAG(_object_being_damaged_body_depleted_bit),
-		shield_damage, body_damage, body_damage_multiplier, body_part);
+		shield_damage, body_damage, body_damage_multiplier, body_part, NONE);
 }
 
 /* ... a player's killing blow, dealt as the host dealt it */

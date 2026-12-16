@@ -37,6 +37,7 @@ void ragdolls_unit_died(long unit_index);
 /* damage.c's object_damage_aftermath: the blow, for the throw of a death
 that follows it, or to wake a ragdoll it strikes */
 void ragdolls_note_damage(long object_index, struct damage_data const *damage);
+void ragdolls_note_damage_hit(long object_index, struct damage_data const *damage, short body_part, short node_index);
 /* game_time.c, after each game tick: the ragdolls a tick on */
 void ragdolls_tick(void);
 /* a checkpoint revert or a saved game loaded (game_state.c): none left, the

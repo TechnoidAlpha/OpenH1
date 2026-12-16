@@ -45,6 +45,7 @@ Conventions carried over from the Xbox:
 #include "report.h"
 #include "bink_import.h"
 #include "halo_linux_source_fixups.h"
+#include "halo_port_capacity.h"
 #include "panini_projection.h"
 #include "rt_shadows.h"
 #include "contact_shadows.h"
@@ -206,6 +207,7 @@ static int anti_aliasing_samples;
 
 static void anti_aliasing_prepare(void);
 int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
+int photo_mode_pt_native(void); /* port/linux/game/photo_mode.h */
 
 /* display.anti_aliasing's value (none of them: the first, off) */
 static void anti_aliasing_read(void)
@@ -355,25 +357,28 @@ screen_mode_choose), for render_scale_dlss_auto */
 static double render_scale_output_pixels;
 #ifdef SUPERSAMPLING
 
-/* display.render_scale's 0 (a computer's default) while NVIDIA DLSS
-upscales the ray-traced lighting (display.temporal_aa "dlss": its Ray
-Reconstruction reconstructing the view, halo_motion_ray_reconstructed, or
-its Super Resolution upscaling it, as with lt2's light, which needs no
-reconstruction: NVIDIA's Auto mode is both techniques'):
-NVIDIA's DLSS Auto mode, the default mode for the output's resolution
-(NVIDIA RTX UI Developer Guidelines, "Default DLSS Mode"; the DLSS
-Programming Guide 310.6.0, 3.2.1): below 1920x1080 none (1, DLAA here),
-up to 2560x1440 Quality (2/3 each way), up to 3840x2160 Performance (1/2),
-above it Ultra Performance (1/3). The quality mode NGX then runs is the one
-whose range holds the ratio (openh1_dlss.c's mode_choose). 0 where it does
-not apply */
+/* display.render_scale's 0 (a computer's default) while NVIDIA DLSS or
+AMD FSR upscales the 3D view (display.temporal_aa "dlss" or "fsr"):
+- With Path Tracing on (lt_lights_pass_on()): the resolution-based auto
+  curve (NVIDIA RTX UI Developer Guidelines / DLSS 310.6.0, 3.2.1): below
+  1920x1080 1.0 (DLAA / Native), up to 2560x1440 Quality (2/3), up to
+  3840x2160 Performance (1/2), above it Ultra Performance (1/3).
+- Without Path Tracing (Classic / Enhanced): Quality (2/3, matching
+  Apple MetalFX's default) so turning on FSR or DLSS with Auto actually
+  upscales and boosts frame rate; choose Full (100%) for DLAA / Native AA.
+0 where it does not apply */
 static float render_scale_dlss_auto(void)
 {
 	double pixels = render_scale_output_pixels;
+	int technique = motion_vectors_technique();
 
-	if (motion_vectors_technique() != 2 || !temporal_upscaling() || !lt_lights_pass_on() || !(pixels > 0.0))
+	if ((technique != 1 && technique != 2) || !temporal_upscaling() || !(pixels > 0.0))
 	{
 		return 0.0f;
+	}
+	if (!lt_lights_pass_on())
+	{
+		return 2.0f / 3.0f;
 	}
 	return pixels < 1920.0 * 1080.0 ? 1.0f : pixels <= 2560.0 * 1440.0 ? 2.0f / 3.0f :
 		pixels <= 3840.0 * 2160.0 ? 0.5f : 1.0f / 3.0f;
@@ -403,20 +408,25 @@ static float render_scale_configured(void)
 				platform_log("render scale: %g", factor);
 		}
 	}
-	/* (0, a computer's default: NVIDIA's DLSS Auto mode while DLSS
-	upscales the ray-traced lighting, as it comes and goes with the
-	settings and the output's size) */
+	/* (0, a computer's default: automatic resolution scale while NVIDIA DLSS
+	or AMD FSR upscales Path Tracing, as it comes and goes with the settings
+	and the output's size) */
 	if (setting == 0.0f)
 	{
 		static float said = -1.0f;
+		static int said_technique = -1;
+		int technique = motion_vectors_technique();
 		float automatic = render_scale_dlss_auto();
 
-		if (automatic != said)
+		if (automatic != said || (automatic > 0.0f && technique != said_technique))
 		{
 			said = automatic;
+			said_technique = automatic > 0.0f ? technique : -1;
 			if (automatic > 0.0f)
-				platform_log("render scale: %.2f (NVIDIA DLSS's Auto mode: %s at %.0f pixels)", automatic,
-					automatic >= 1.0f ? "DLAA" : automatic > 0.6f ? "Quality" : automatic >= 0.5f ? "Performance" :
+				platform_log("render scale: %.2f (%s Auto mode: %s at %.0f pixels)", automatic,
+					technique == 2 ? "NVIDIA DLSS" : "AMD FSR",
+					automatic >= 1.0f ? (technique == 2 ? "DLAA" : "Native") :
+					automatic > 0.6f ? "Quality" : automatic >= 0.5f ? "Performance" :
 					"Ultra Performance", render_scale_output_pixels);
 		}
 		if (automatic > 0.0f)
@@ -469,7 +479,11 @@ static float render_scale_configured(void)
 where that is lower */
 static float render_scale_wanted(void)
 {
-	float factor = render_scale_configured();
+	float factor;
+
+	if (photo_mode_pt_native())
+		return 1.0f;
+	factor = render_scale_configured();
 
 #ifdef SUPERSAMPLING
 	if (render_scale_dynamic < factor)
@@ -675,6 +689,7 @@ unsigned long halo_gpu_settings_taken(void);
 static BOOL journal_playing;
 
 int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
+int photo_mode_pt_native(void); /* port/linux/game/photo_mode.h */
 void lt_lights_update(void);
 
 static int rt_reflections_wanted(void)
@@ -947,15 +962,31 @@ void halo_world_ao_span(int span)
 /* (the window's owner slots' lighting points, halo_world_ao_lighting's,
 for its next block) */
 static float world_ao_lighting[XGPU_WORLD_AO_PROXIES_MAXIMUM][XGPU_WORLD_AO_LIGHTING_POINTS][4];
+static int world_ao_lighting_nonzero;
 
 void halo_world_ao_lighting(float const (*points)[5][4], int owners)
 {
 	_Static_assert(XGPU_WORLD_AO_LIGHTING_POINTS == 5, "world_scene_lighting_samples' five points");
-	memset(world_ao_lighting, 0, sizeof(world_ao_lighting));
 	if (points && owners > 0)
+	{
+		memset(world_ao_lighting, 0, sizeof(world_ao_lighting));
 		memcpy(world_ao_lighting, points, (size_t)(owners < XGPU_WORLD_AO_PROXIES_MAXIMUM ? owners :
 			XGPU_WORLD_AO_PROXIES_MAXIMUM) * sizeof(world_ao_lighting[0]));
+		world_ao_lighting_nonzero = 1;
+	}
+	else if (world_ao_lighting_nonzero)
+	{
+		memset(world_ao_lighting, 0, sizeof(world_ao_lighting));
+		world_ao_lighting_nonzero = 0;
+	}
 }
+
+/* dirty bits for the draw's own uniform inputs (viewport/jitter, world_ao, material) */
+#define DRAW_UNIFORM_DIRTY_VIEWPORT 1u
+#define DRAW_UNIFORM_DIRTY_WORLD_AO 2u
+#define DRAW_UNIFORM_DIRTY_MATERIAL 4u
+#define DRAW_UNIFORM_DIRTY_ALL 7u
+static uint32_t draw_uniform_own_dirty = DRAW_UNIFORM_DIRTY_ALL;
 
 void halo_world_ao_window(float const field[2][4], float const parameters[2][4], float const (*proxies)[3][4],
 	int count, float const grid[2][4], unsigned int const (*cells)[4])
@@ -973,6 +1004,7 @@ void halo_world_ao_window(float const field[2][4], float const parameters[2][4],
 	world_ao.reference = 1.0f;
 	world_ao.rays_owner = 0;
 	world_ao.cards = FALSE;
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO;
 	/* (found once a pixel: no more) */
 	if (world_ao.sampled || world_ao.prepass)
 		xgpu_backend_world_ao_prepass(XGPU_WORLD_AO_PREPASS_NONE, 0, NULL);
@@ -996,7 +1028,8 @@ void halo_world_ao_window(float const field[2][4], float const parameters[2][4],
 	made->parameters[1][3] = world_ao.scale;
 	memcpy(made->grid, grid, sizeof(made->grid));
 	memcpy(made->cells, cells, sizeof(made->cells));
-	memcpy(made->lighting, world_ao_lighting, sizeof(made->lighting));
+	if (world_ao_lighting_nonzero)
+		memcpy(made->lighting, world_ao_lighting, sizeof(made->lighting));
 	xgpu_backend_world_ao_window(made);
 }
 
@@ -1005,11 +1038,13 @@ void halo_world_ao_object(int owner, float reference, unsigned long rays_owner)
 	world_ao.owner = owner;
 	world_ao.reference = reference;
 	world_ao.rays_owner = rays_owner < XGPU_WORLD_AO_INSTANCE_OWNERS ? rays_owner : 0;
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO;
 }
 
 void halo_world_ao_cards(int cards)
 {
 	world_ao.cards = cards != 0;
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_WORLD_AO;
 }
 
 /* ---------- display.ambient_occlusion "ray_traced" (port/linux/game/world_rt.c)
@@ -1081,6 +1116,20 @@ void halo_world_rt_mesh(unsigned long id, void const *data, unsigned long size)
 		xgpu_backend_world_ao_mesh_indexed(id, data, size);
 }
 
+void *halo_world_ao_mesh_alloc(unsigned long size)
+{
+	if (!xgpu_backend_capabilities.ray_queries)
+		return NULL;
+	return xgpu_backend_world_ao_mesh_alloc(size);
+}
+
+void halo_world_ao_mesh_indexed_owned(unsigned long id, void *data, unsigned long size)
+{
+	if (!data)
+		return;
+	xgpu_backend_world_ao_mesh_indexed_owned(xgpu_backend_capabilities.ray_queries ? id : 0, data, size);
+}
+
 void halo_world_rt_skinned_mesh(unsigned long id, void const *data, unsigned long size)
 {
 	if (xgpu_backend_capabilities.ray_queries)
@@ -1145,6 +1194,53 @@ void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned 
 {
 	if (xgpu_backend_capabilities.ray_queries)
 		xgpu_backend_world_rt_facts(kind, pairs, count);
+}
+
+_Static_assert(sizeof(struct world_rt_water_wake) == sizeof(struct xgpu_world_rt_water_wake) &&
+	WORLD_RT_WATER_WAKES == XGPU_WORLD_RT_WATER_WAKES,
+	"the renderer's water wakes");
+
+extern void xgpu_backend_world_rt_water_wakes(const void *wakes, unsigned int count);
+
+void halo_world_rt_water_wakes(const void *wakes, unsigned int count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_water_wakes(wakes, count);
+}
+
+_Static_assert(sizeof(struct world_rt_weather) == sizeof(struct xgpu_world_rt_weather) &&
+	offsetof(struct world_rt_weather, flags) == offsetof(struct xgpu_world_rt_weather, flags) &&
+	WORLD_RT_WEATHER_RAIN == XGPU_WORLD_RT_WEATHER_RAIN &&
+	WORLD_RT_WEATHER_SNOW == XGPU_WORLD_RT_WEATHER_SNOW &&
+	WORLD_RT_WEATHER_FLAG_VISOR == XGPU_WORLD_RT_WEATHER_FLAG_VISOR,
+	"the renderer's weather");
+
+extern void xgpu_backend_world_rt_weather(const void *weather);
+
+void halo_world_rt_weather(struct world_rt_weather const *weather)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_weather(weather);
+}
+
+_Static_assert(sizeof(struct world_rt_blast) == sizeof(struct xgpu_world_rt_blast) &&
+	offsetof(struct world_rt_blast, kind) == offsetof(struct xgpu_world_rt_blast, kind) &&
+	offsetof(struct world_rt_blast, seed) == offsetof(struct xgpu_world_rt_blast, seed) &&
+	WORLD_RT_BLASTS == XGPU_WORLD_RT_BLASTS &&
+	WORLD_RT_BLAST_FIRE == XGPU_WORLD_RT_BLAST_FIRE &&
+	WORLD_RT_BLAST_PLASMA == XGPU_WORLD_RT_BLAST_PLASMA &&
+	WORLD_RT_BLAST_FUEL_ROD == XGPU_WORLD_RT_BLAST_FUEL_ROD &&
+	WORLD_RT_BLAST_WRAITH == XGPU_WORLD_RT_BLAST_WRAITH &&
+	WORLD_RT_BLAST_NEEDLER == XGPU_WORLD_RT_BLAST_NEEDLER &&
+	WORLD_RT_BLAST_VEHICLE == XGPU_WORLD_RT_BLAST_VEHICLE,
+	"the renderer's volumetric blasts");
+
+extern void xgpu_backend_world_rt_blasts(const void *blasts, unsigned int count);
+
+void halo_world_rt_blasts(struct world_rt_blast const *blasts, unsigned int count)
+{
+	if (xgpu_backend_capabilities.ray_queries)
+		xgpu_backend_world_rt_blasts(blasts, count);
 }
 
 void halo_world_ao_mesh_release(unsigned long id)
@@ -1543,6 +1639,8 @@ static float model_detail_screen_scale(int level)
 	/* (display.temporal_aa "fsr": the display's, not the 3D view's) */
 	if (!eyes && temporal.rendering)
 		display_scale /= temporal.factor;
+	if (detail == _model_detail_highest && !level)
+		return display_scale > 4.0f ? display_scale : 4.0f;
 	return display_scale > 1.0f ? display_scale : 1.0f;
 }
 
@@ -1560,6 +1658,32 @@ float halo_model_detail_scale(int level)
 	if (feed > setting)
 		feed = setting;
 	return feed > 1.0f ? feed : 1.0f;
+}
+
+float halo_detail_object_fade_scale(void)
+{
+#if HALO_PORT_DETAIL_OBJECT_XY_RADIUS >= 3
+	static unsigned long read_at = (unsigned long)-1;
+	static int classic = 0;
+	unsigned long changes = config_changes();
+
+	if (battery_saver_active())
+		return 1.0f;
+	if (read_at != changes)
+	{
+		const char *graphics = config_string("display.graphics");
+
+		read_at = changes;
+		classic = graphics && !strcmp(graphics, "classic");
+	}
+	if (lt_lights_pass_on() || (!classic && !halo_model_detail_stock()))
+#if HALO_PORT_DETAIL_OBJECT_XY_RADIUS >= 4
+		return 3.0f;
+#else
+		return 2.5f;
+#endif
+#endif
+	return 1.0f;
 }
 
 /* how many pixels the screen's targets draw to the Xbox's one, the larger
@@ -2626,8 +2750,14 @@ struct xgpu_render_target *xgpu_render_target_find(unsigned long data)
 			continue;
 		/* (in a VR pass, the screen's targets of its own pass: the eyes' have
 		a layer for each eye, the HUD's and the scope's one, each at its
-		pass's scale) */
-		if (entry->target.data == data && !entry->target.depth && (!best || entry->last_rendered > best->last_rendered)
+		pass's scale; with display.render_scale < 1.0, both the render-scale
+		and display-scale back buffers share data and last_rendered in the
+		same frame, so break same-frame ties by target.written so post-upscale
+		screen effects sample the denoised/upscaled display-scale target) */
+		if (entry->target.data == data && !entry->target.depth &&
+			(!best || entry->last_rendered > best->last_rendered ||
+				(entry->last_rendered == best->last_rendered &&
+					(long)(entry->target.written - best->target.written) > 0))
 #ifdef HALO_VR
 			&& (vr_gl.pass == HALO_VR_PASS_NONE || entry->kind != _render_target_screen ||
 				((entry->target.layers > 1) == (vr_gl.pass == HALO_VR_PASS_EYES) &&
@@ -2929,6 +3059,7 @@ static void viewport_update_constants(void)
 	device.viewport_offset[1] = device.viewport.Y + device.viewport.Height * 0.5f;
 	device.viewport_offset[2] = zscale * device.viewport.MinZ;
 	device.viewport_offset[3] = 0.0f;
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_VIEWPORT;
 	if (!(device.shader_constant_mode & D3DSCM_NORESERVEDCONSTANTS))
 	{
 		constants_store(XGPU_VERTEX_CONSTANT_BIAS - 38, device.viewport_scale, 1);
@@ -4032,6 +4163,7 @@ static void state_hash_forget(void)
 {
 	state_hash.summed = FALSE;
 	state_hash.uniform_moved++;
+	draw_uniform_own_dirty = DRAW_UNIFORM_DIRTY_ALL;
 }
 
 static uint64_t state_hash_now(void)
@@ -5490,13 +5622,16 @@ static void pipeline_state_describe(BOOL has_depth, struct xgpu_pipeline_key *ke
 	}
 }
 /* the uniforms of the latest draws, converted from these inputs; the serial
-counts the conversions. The inputs are the draw's own (its viewport, texture
-scale, screen offset, world object and LOD bias), read for every draw, then
-the render and texture states' (state_hash.uniform), read again only once
-one of them is set (state_hash.uniform_moved): until then they are the ones
-kept, the tables unchanged since */
-#define DRAW_UNIFORM_OWN_COUNT (4 + 4 + 16 + 1 + 4 + 1 + 8)
-#define DRAW_UNIFORM_INPUT_COUNT (DRAW_UNIFORM_OWN_COUNT + 1 + 16 + 2 + 4 + 1 + 7 * D3DTSS_MAXSTAGES)
+counts the conversions. Only raw inputs whose representation differs from
+struct xgpu_draw_uniforms are kept here (screen_offset_word, lod_bias_word,
+then the render and texture states' raw DWORDs, read again only once one of
+them is set: state_hash.uniform_moved); viewport, texture_scale, world_ao and
+material are compared and stored directly in draw_uniforms */
+#define DRAW_UNIFORM_INPUT_SCREEN_OFFSET 0
+#define DRAW_UNIFORM_INPUT_LOD_BIAS 1
+#define DRAW_UNIFORM_OWN_COUNT 2
+#define DRAW_UNIFORM_STATE_COUNT (1 + 16 + 2 + 4 + 1 + 7 * D3DTSS_MAXSTAGES)
+#define DRAW_UNIFORM_INPUT_COUNT (DRAW_UNIFORM_OWN_COUNT + DRAW_UNIFORM_STATE_COUNT)
 
 static DWORD draw_uniform_inputs[DRAW_UNIFORM_INPUT_COUNT];
 /* the engine's material pass (~/dev/rt2-material-pass.md, M1b): the next
@@ -5505,6 +5640,7 @@ structure's pass, how the draw is drawn and the view's axis, their
 uniforms' material[0] to [2] and [4] to [6]: the first three taken from the
 draw inputs (draw_material_take), the axis as the game last gave it */
 static float draw_material[8];
+static BOOL sky_planet_active;
 
 /* (draw_inputs' material_kind: an environment shader drawn on a model,
 world_rt_material_of_model's material) */
@@ -5517,12 +5653,16 @@ the draw that names it (world_rt_material_named). As the game names them,
 and as a record's entry is played (journal_restore) */
 static void draw_material_take(void)
 {
-	int on = world_rt_material_pass_on();
-
-	draw_material[0] = (float)world_rt_material_named(inputs.material_shader - 1, (short)inputs.material_permutation,
+	int on = world_rt_material_pass_on() || (preparation.active && lt_lights_pass_on());
+	unsigned long mat = world_rt_material_named(inputs.material_shader - 1, (short)inputs.material_permutation,
 		(inputs.material_kind & MATERIAL_AS_MODEL) != 0);
+
+	if (!mat && on && preparation.active && inputs.material_shader > 0)
+		mat = 1;
+	draw_material[0] = (float)mat;
 	draw_material[1] = on ? (float)inputs.material_pass : 0.0f;
 	draw_material[2] = on ? (float)(inputs.material_kind & ~MATERIAL_AS_MODEL) : 0.0f;
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_MATERIAL;
 }
 
 /* the structure's pass being drawn (xgpu_stream.h's XGPU_WORLD_RT_PASS_*,
@@ -5536,15 +5676,38 @@ void halo_world_rt_pass(int pass)
 
 void halo_world_rt_material_draw(void const *shader, short permutation, int as_model, float const *view_axis, int twin)
 {
+	sky_planet_active = FALSE;
 	inputs.material_shader = (int32_t)(world_rt_material_shader(shader) + 1);
 	inputs.material_permutation = inputs.material_shader ? permutation : 0;
 	inputs.material_kind = twin | (as_model ? MATERIAL_AS_MODEL : 0);
 	draw_material_take();
 	if (view_axis)
+	{
 		memcpy(&draw_material[4], view_axis, 3 * sizeof(float));
+		draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_MATERIAL;
+	}
 }
 static struct xgpu_draw_uniforms draw_uniforms;
 static unsigned long draw_uniforms_serial;
+
+void halo_sky_planet_draw(const float params[8])
+{
+	if (params)
+	{
+		if (!sky_planet_active || memcmp(draw_material, params, sizeof(draw_material)) != 0)
+		{
+			memcpy(draw_material, params, sizeof(draw_material));
+			sky_planet_active = TRUE;
+			draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_MATERIAL;
+		}
+	}
+	else if (sky_planet_active)
+	{
+		sky_planet_active = FALSE;
+		memset(draw_material, 0, sizeof(draw_material));
+		draw_material_take();
+	}
+}
 /* state_hash.uniform_moved as the states' inputs were last read */
 static unsigned long draw_uniform_states_read;
 /* debug.retained_draws_verify: the states read anyway, and the times they
@@ -5606,70 +5769,105 @@ static void draw_uniform_states_read_now(DWORD *inputs)
 share it with the draw before them, and so share its uniforms */
 static void draw_uniforms_update(const float texture_scale[4][4])
 {
-	float viewport_offset[4];
-	DWORD inputs[DRAW_UNIFORM_INPUT_COUNT];
-	unsigned long count = 0;
-	float world_object[4];
+	struct xgpu_draw_uniforms *converted = &draw_uniforms;
+	DWORD screen_offset_word = (DWORD)UI_OFFSET;
 	/* (display.temporal_aa: the upscaler's LOD bias, the shaders' on Metal) */
 	float lod_bias = draw_lod_bias();
-	BOOL same, states_read = FALSE;
+	DWORD lod_bias_word;
+	BOOL need_states = !draw_uniforms_serial || draw_uniform_states_read != state_hash.uniform_moved ||
+		draw_uniform_states_verify;
+	BOOL changed = FALSE, states_changed = FALSE, lod_bias_changed = FALSE;
 	int stage;
 
-	/* (display.temporal_aa: the window's jitter, its draws' pixels moved by
-	it; none without) */
-	viewport_offset[0] = device.viewport_offset[0] - motion.jitter[0];
-	viewport_offset[1] = device.viewport_offset[1] - motion.jitter[1];
-	viewport_offset[2] = device.viewport_offset[2];
-	viewport_offset[3] = device.viewport_offset[3];
-	memcpy(&inputs[count], device.viewport_scale, sizeof(device.viewport_scale));
-	count += 4;
-	memcpy(&inputs[count], viewport_offset, sizeof(viewport_offset));
-	count += 4;
-	memcpy(&inputs[count], texture_scale, 16 * sizeof(float));
-	count += 16;
-	inputs[count++] = (DWORD)UI_OFFSET;
-	/* (display.ambient_occlusion "world": the draw's object, its owner
-	slot and reference, its owner among the rays' instances, and whether it
-	is two-sided cards; -1, 1, 0 and 0 without the window's block) */
-	world_object[0] = world_ao.active ? (float)world_ao.owner : (float)WORLD_AO_OWNER_NONE;
-	world_object[1] = world_ao.active ? world_ao.reference : 1.0f;
-	world_object[2] = world_ao.active ? (float)world_ao.rays_owner : 0.0f;
-	world_object[3] = world_ao.active && world_ao.cards ? 1.0f : 0.0f;
-	memcpy(&inputs[count], world_object, sizeof(world_object));
-	count += 4;
-	memcpy(&inputs[count], &lod_bias, sizeof(lod_bias));
-	count++;
-	/* (the material pass's: the draw's material, halo_world_rt_material_draw) */
-	memcpy(&inputs[count], draw_material, sizeof(draw_material));
-	count += 8;
-	same = draw_uniforms_serial && words_equal(inputs, draw_uniform_inputs, DRAW_UNIFORM_OWN_COUNT * sizeof(DWORD));
-	/* (the states': as kept while none is set; read and compared once one is) */
-	if (!draw_uniforms_serial || draw_uniform_states_read != state_hash.uniform_moved || draw_uniform_states_verify)
+	memcpy(&lod_bias_word, &lod_bias, sizeof(lod_bias_word));
+	if (!need_states && !draw_uniform_own_dirty &&
+		screen_offset_word == draw_uniform_inputs[DRAW_UNIFORM_INPUT_SCREEN_OFFSET] &&
+		lod_bias_word == draw_uniform_inputs[DRAW_UNIFORM_INPUT_LOD_BIAS] &&
+		words_equal(texture_scale, converted->texture_scale, sizeof(converted->texture_scale)))
 	{
-		DWORD *states = &inputs[DRAW_UNIFORM_OWN_COUNT];
+		return;
+	}
+	if (!draw_uniforms_serial || (draw_uniform_own_dirty & DRAW_UNIFORM_DIRTY_VIEWPORT))
+	{
+		float viewport_offset[4];
+
+		/* (display.temporal_aa: the window's jitter, its draws' pixels moved by
+		it; none without) */
+		viewport_offset[0] = device.viewport_offset[0] - motion.jitter[0];
+		viewport_offset[1] = device.viewport_offset[1] - motion.jitter[1];
+		viewport_offset[2] = device.viewport_offset[2];
+		viewport_offset[3] = device.viewport_offset[3];
+		if (!draw_uniforms_serial ||
+			!words_equal(device.viewport_scale, converted->viewport_scale, sizeof(converted->viewport_scale)) ||
+			!words_equal(viewport_offset, converted->viewport_offset, sizeof(converted->viewport_offset)))
+		{
+			memcpy(converted->viewport_scale, device.viewport_scale, sizeof(converted->viewport_scale));
+			memcpy(converted->viewport_offset, viewport_offset, sizeof(converted->viewport_offset));
+			changed = TRUE;
+		}
+	}
+	if (!draw_uniforms_serial || !words_equal(texture_scale, converted->texture_scale, sizeof(converted->texture_scale)))
+	{
+		memcpy(converted->texture_scale, texture_scale, sizeof(converted->texture_scale));
+		changed = TRUE;
+	}
+	if (!draw_uniforms_serial || screen_offset_word != draw_uniform_inputs[DRAW_UNIFORM_INPUT_SCREEN_OFFSET])
+	{
+		draw_uniform_inputs[DRAW_UNIFORM_INPUT_SCREEN_OFFSET] = screen_offset_word;
+		converted->screen_offset = (float)UI_OFFSET;
+		changed = TRUE;
+	}
+	if (!draw_uniforms_serial || (draw_uniform_own_dirty & DRAW_UNIFORM_DIRTY_WORLD_AO))
+	{
+		float world_object[4];
+
+		/* (display.ambient_occlusion "world": the draw's object, its owner
+		slot and reference, its owner among the rays' instances, and whether it
+		is two-sided cards; -1, 1, 0 and 0 without the window's block) */
+		world_object[0] = world_ao.active ? (float)world_ao.owner : (float)WORLD_AO_OWNER_NONE;
+		world_object[1] = world_ao.active ? world_ao.reference : 1.0f;
+		world_object[2] = world_ao.active ? (float)world_ao.rays_owner : 0.0f;
+		world_object[3] = world_ao.active && world_ao.cards ? 1.0f : 0.0f;
+		if (!draw_uniforms_serial || !words_equal(world_object, converted->world_ao, sizeof(converted->world_ao)))
+		{
+			memcpy(converted->world_ao, world_object, sizeof(converted->world_ao));
+			changed = TRUE;
+		}
+	}
+	if (!draw_uniforms_serial || lod_bias_word != draw_uniform_inputs[DRAW_UNIFORM_INPUT_LOD_BIAS])
+	{
+		draw_uniform_inputs[DRAW_UNIFORM_INPUT_LOD_BIAS] = lod_bias_word;
+		lod_bias_changed = TRUE;
+		changed = TRUE;
+	}
+	if (!draw_uniforms_serial || (draw_uniform_own_dirty & DRAW_UNIFORM_DIRTY_MATERIAL))
+	{
+		if (!draw_uniforms_serial || !words_equal(draw_material, converted->material, sizeof(converted->material)))
+		{
+			memcpy(converted->material, draw_material, sizeof(converted->material));
+			changed = TRUE;
+		}
+	}
+	draw_uniform_own_dirty = 0;
+	/* (the states': as kept while none is set; read and compared once one is) */
+	if (need_states)
+	{
+		DWORD states[DRAW_UNIFORM_STATE_COUNT];
 
 		draw_uniform_states_read_now(states);
-		if (!words_equal(states, &draw_uniform_inputs[DRAW_UNIFORM_OWN_COUNT],
-			(DRAW_UNIFORM_INPUT_COUNT - DRAW_UNIFORM_OWN_COUNT) * sizeof(DWORD)))
+		if (!draw_uniforms_serial || !words_equal(states, &draw_uniform_inputs[DRAW_UNIFORM_OWN_COUNT], sizeof(states)))
 		{
 			if (draw_uniforms_serial && draw_uniform_states_read == state_hash.uniform_moved &&
 				draw_uniform_states_differed++ < 8)
 				platform_log("GPU: retained draws: a uniform's state was written past its setters");
-			same = FALSE;
+			memcpy(&draw_uniform_inputs[DRAW_UNIFORM_OWN_COUNT], states, sizeof(states));
+			states_changed = TRUE;
+			changed = TRUE;
 		}
 		draw_uniform_states_read = state_hash.uniform_moved;
-		states_read = TRUE;
 	}
-	if (!same)
+	if (states_changed)
 	{
-		struct xgpu_draw_uniforms *converted = &draw_uniforms;
-
-		memcpy(draw_uniform_inputs, inputs, (states_read ? DRAW_UNIFORM_INPUT_COUNT : DRAW_UNIFORM_OWN_COUNT) *
-			sizeof(DWORD));
-		draw_uniforms_serial++;
-		memcpy(converted->viewport_scale, device.viewport_scale, sizeof(converted->viewport_scale));
-		memcpy(converted->viewport_offset, viewport_offset, sizeof(converted->viewport_offset));
-		memcpy(converted->texture_scale, texture_scale, sizeof(converted->texture_scale));
 		converted->point_size = D3D__RenderState[D3DRS_POINTSIZE] ?
 			dword_to_float(D3D__RenderState[D3DRS_POINTSIZE]) : 1.0f;
 		for (stage = 0; stage < 8; stage++)
@@ -5698,13 +5896,14 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 			converted->bump_luminance[stage][2] = converted->bump_luminance[stage][3] = 0.0f;
 			converted->texture_lod_bias[stage] = dword_to_float(state[D3DTSS_MIPMAPLODBIAS]) + lod_bias;
 		}
-		converted->screen_offset = (float)UI_OFFSET;
-		converted->world_ao[0] = world_object[0];
-		converted->world_ao[1] = world_object[1];
-		converted->world_ao[2] = world_object[2];
-		converted->world_ao[3] = world_object[3];
-		memcpy(converted->material, draw_material, sizeof(converted->material));
 	}
+	else if (lod_bias_changed)
+	{
+		for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
+			converted->texture_lod_bias[stage] = dword_to_float(D3D__TextureState[stage][D3DTSS_MIPMAPLODBIAS]) + lod_bias;
+	}
+	if (changed || !draw_uniforms_serial)
+		draw_uniforms_serial++;
 }
 
 /* ---------- enhanced dynamic lights
@@ -6939,6 +7138,35 @@ int halo_dlss_gpu(void)
 	return xgpu_backend_capabilities.dlss_gpu != 0;
 }
 
+int halo_rt_supported(void)
+{
+	return xgpu_backend_capabilities.ray_queries != 0;
+}
+
+int halo_pt_recommended(void)
+{
+	return xgpu_backend_capabilities.pt_recommended != 0;
+}
+
+unsigned long halo_rt_budget_mb(void)
+{
+	return xgpu_backend_capabilities.rt_budget;
+}
+
+const char *halo_gpu_name(void)
+{
+	int index, count = xgpu_backend_gpu_count();
+	const char *name;
+
+	for (index = 0; index < count; index++)
+	{
+		if (xgpu_backend_gpus(index, NULL, &name) == 1 && name && *name)
+			return name;
+	}
+	name = xgpu_backend_device();
+	return name ? name : "";
+}
+
 int halo_temporal_metalfx_drawn(void)
 {
 	return xgpu_backend_capabilities.temporal_metalfx != 0;
@@ -7366,8 +7594,8 @@ static BOOL compose_left_out(void)
 	int pass = (int)(draw_material[1] + 0.5f), tagged = draw_material[0] >= 0.5f;
 	BOOL out;
 
-	if (pass < (int)XGPU_WORLD_RT_PASS_LIGHTMAP || pass > (int)XGPU_WORLD_RT_PASS_REFLECTION || !device.gl_ready ||
-		preparation.active || journal_recording || journal_playing || xgpu_manifest_recording() ||
+	if (sky_planet_active || pass < (int)XGPU_WORLD_RT_PASS_LIGHTMAP || pass > (int)XGPU_WORLD_RT_PASS_REFLECTION ||
+		!device.gl_ready || preparation.active || journal_recording || journal_playing || xgpu_manifest_recording() ||
 		device.immediate_active)
 		return FALSE;
 	if (send < 0)
@@ -7432,7 +7660,7 @@ ambient occlusion's light is found once its stand-in is told
 (world_ao_stand_in). debug.retained_draws_verify (HALO_RETAINED_DRAWS_VERIFY)
 prepares each found draw anyway and says where the kept one differs. */
 
-#define RETAINED_DRAWS 1024
+#define RETAINED_DRAWS 2048
 #define RETAINED_WAYS 4
 #define RETAINED_SETS (RETAINED_DRAWS / RETAINED_WAYS)
 /* each stage's generations (its texels', its palette's) */
@@ -7963,6 +8191,7 @@ static void retained_draw_keep(const struct xgpu_texture_source *sources, const 
 {
 	struct retained_tokens tokens;
 	struct retained_draw *draw = retained.slot;
+	unsigned long number;
 	int stage;
 
 	if (!retained.keep)
@@ -8017,8 +8246,9 @@ static void retained_draw_keep(const struct xgpu_texture_source *sources, const 
 		}
 		if (!differs)
 		{
-			draw->pipeline_number = key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD ? 0 :
-				xgpu_backend_pipeline_number();
+			number = xgpu_backend_pipeline_number();
+			draw->pipeline_number = !(key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD) ||
+				world_ao_stand_ins.number[number % WORLD_AO_STAND_INS] == number + 1 ? number : 0;
 			return;
 		}
 	}
@@ -8041,14 +8271,14 @@ static void retained_draw_keep(const struct xgpu_texture_source *sources, const 
 	draw->samples = target_samples;
 	draw->hdr_target = hdr.target;
 	draw->deep = target_deep;
-	/* (the number of the key just bound: pipeline_bind's; a pipeline with
-	the world's light bound by its key, its stand-in told between) */
-	draw->pipeline_number = key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD ? 0 :
-		xgpu_backend_pipeline_number();
+	/* (the number of the key just bound: pipeline_bind's; for a world
+	pipeline, preserve its number once world_ao_stand_in has told its
+	stand-in so retained draws rebind by number and keep retained.told) */
+	number = xgpu_backend_pipeline_number();
+	draw->pipeline_number = !(key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD) ||
+		world_ao_stand_ins.number[number % WORLD_AO_STAND_INS] == number + 1 ? number : 0;
 	draw->textures.frame = 0;
-	/* (a pipeline with the world's light: its stand-in's binding between,
-	world_ao_stand_in, the backend told it again) */
-	if (key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD)
+	if ((key->pixel.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD) && !draw->pipeline_number)
 		return;
 	retained.told = draw;
 	retained.told_count = prepare_draw_count;
@@ -8842,6 +9072,42 @@ static BOOL stream_has_colors(const struct vertex_shader_object *declaration, un
 	return FALSE;
 }
 
+/* (d3d8_resources.c) frame-cycled dynamic vertex & index buffers */
+BOOL d3d8_dynamic_vb_is(const D3DVertexBuffer *buffer);
+BOOL d3d8_dynamic_vb_pinned(const D3DVertexBuffer *buffer, unsigned long address, unsigned long bytes);
+void d3d8_dynamic_vb_mark_drawn(const D3DVertexBuffer *buffer, unsigned long stream_position);
+BOOL d3d8_dynamic_ib_is_range(unsigned long address, unsigned long size);
+
+/* dynamic VBs pinned in setup_streams(), stamped with the stream position
+right after the draw record is written */
+static const D3DVertexBuffer *pinned_draw_buffers[16];
+static int pinned_draw_count;
+
+static void mark_pinned_draws_done(void)
+{
+	int index;
+	unsigned long position;
+
+	if (!pinned_draw_count)
+		return;
+	position = xgpu_backend_stream_position();
+	for (index = 0; index < pinned_draw_count; index++)
+		d3d8_dynamic_vb_mark_drawn(pinned_draw_buffers[index], position);
+	pinned_draw_count = 0;
+}
+
+/* per-stream cache of the last mirrored vertex range: skips mirror_range's
+page scan while memory_watch_serial() stays unchanged */
+static struct
+{
+	unsigned long base;
+	unsigned long bytes;
+	unsigned long watch_serial;
+	long segment;
+	unsigned long offset;
+	BOOL valid;
+} stream_mirror_cache[16];
+
 /* the vertices [first, first + count) of every stream the declaration uses,
 from the mirror where it holds them, else streamed by the backend; the
 attributes' data then starts at vertex 0 of the range */
@@ -8850,9 +9116,11 @@ static void setup_streams(unsigned long first, unsigned long count)
 	struct vertex_shader_object *declaration = device.vertex_shader;
 	struct xgpu_vertex_input input;
 	unsigned long index;
+	unsigned long watch_serial = memory_watch_serial();
 	double traced = preparation_time();
 
 	memset(&input, 0, sizeof(input));
+	pinned_draw_count = 0;
 	input.declaration = declaration->id;
 	input.element_count = declaration->element_count;
 	memcpy(input.elements, declaration->elements, sizeof(input.elements));
@@ -8873,10 +9141,49 @@ static void setup_streams(unsigned long first, unsigned long count)
 		input.streams[stream].bytes = bytes;
 		input.streams[stream].stride = stride;
 		input.streams[stream].segment = -1;
-		if ((xgpu_backend_capabilities.bgra_vertex_colors || !stream_has_colors(declaration, stream)) &&
-			mirror_range(base, bytes, &input.streams[stream].segment, &input.streams[stream].offset, NULL))
+		if (stream < 16 && device.streams[stream].buffer && d3d8_dynamic_vb_is(device.streams[stream].buffer))
 		{
+			stream_mirror_cache[stream].valid = FALSE;
+			if (!preparation.active && !journal_recording && xgpu_backend_stream_open() &&
+				(xgpu_backend_capabilities.bgra_vertex_colors || !stream_has_colors(declaration, stream)) &&
+				d3d8_dynamic_vb_pinned(device.streams[stream].buffer, base, bytes))
+			{
+				input.streams[stream].segment = XGPU_VERTEX_SEGMENT_PINNED;
+				if (pinned_draw_count < 16)
+					pinned_draw_buffers[pinned_draw_count++] = device.streams[stream].buffer;
+			}
+			stats.streamed_bytes += bytes;
 			continue;
+		}
+		if (xgpu_backend_capabilities.bgra_vertex_colors || !stream_has_colors(declaration, stream))
+		{
+			if (stream < 16 && bytes && stream_mirror_cache[stream].valid &&
+				stream_mirror_cache[stream].watch_serial == watch_serial &&
+				base >= stream_mirror_cache[stream].base &&
+				bytes <= stream_mirror_cache[stream].bytes &&
+				base - stream_mirror_cache[stream].base <= stream_mirror_cache[stream].bytes - bytes)
+			{
+				input.streams[stream].segment = stream_mirror_cache[stream].segment;
+				input.streams[stream].offset = stream_mirror_cache[stream].offset +
+					(base - stream_mirror_cache[stream].base);
+				stats.mirrored_bytes += bytes;
+				continue;
+			}
+			if (mirror_range(base, bytes, &input.streams[stream].segment, &input.streams[stream].offset, NULL))
+			{
+				if (stream < 16 && bytes)
+				{
+					stream_mirror_cache[stream].base = base;
+					stream_mirror_cache[stream].bytes = bytes;
+					stream_mirror_cache[stream].watch_serial = watch_serial;
+					stream_mirror_cache[stream].segment = input.streams[stream].segment;
+					stream_mirror_cache[stream].offset = input.streams[stream].offset;
+					stream_mirror_cache[stream].valid = TRUE;
+				}
+				continue;
+			}
+			if (stream < 16)
+				stream_mirror_cache[stream].valid = FALSE;
 		}
 		input.streams[stream].segment = -1;
 		stats.streamed_bytes += bytes;
@@ -8976,6 +9283,22 @@ static const WORD *quad_list_indices(void)
 	return indices;
 }
 
+void d3d8_stream_buffer_rebound(const D3DVertexBuffer *buffer)
+{
+	int stream;
+
+	if (!buffer)
+		return;
+	for (stream = 0; stream < 16; stream++)
+	{
+		if (device.streams[stream].buffer == buffer)
+		{
+			device.streams[stream].data = buffer->Data;
+			stream_mirror_cache[stream].valid = FALSE;
+		}
+	}
+}
+
 void WINAPI D3DDevice_SetStreamSource(UINT stream_number, D3DVertexBuffer *stream_data, UINT stride)
 {
 	if (stream_number >= 16)
@@ -8999,6 +9322,7 @@ void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_v
 	setup_streams(start_vertex, vertex_count);
 	if (preparation.duplicate)
 	{
+		pinned_draw_count = 0;
 		preparation_draw_complete();
 		return;
 	}
@@ -9028,6 +9352,7 @@ void WINAPI D3DDevice_DrawVertices(D3DPRIMITIVETYPE primitive_type, UINT start_v
 	{
 		xgpu_backend_draw(primitive_kind(primitive_type), vertex_count);
 	}
+	mark_pinned_draws_done();
 	preparation_draw_complete();
 }
 
@@ -9316,6 +9641,7 @@ static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_c
 	traced = preparation_time();
 	/* quads are drawn as triangles, from indices made for the draw */
 	mirrored = primitive_type != D3DPT_QUADLIST && xgpu_backend_capabilities.base_vertex &&
+		!d3d8_dynamic_ib_is_range((unsigned long)index_data, vertex_count * sizeof(WORD)) &&
 		mirror_range((unsigned long)index_data, vertex_count * sizeof(WORD), &segment, &index_offset, &generation);
 	index_extent(index_data, vertex_count, generation, mirrored, &minimum, &maximum);
 	preparation_time_add(3, traced);
@@ -9324,6 +9650,7 @@ static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_c
 	setup_streams(device.base_vertex_index + minimum, maximum - minimum + 1);
 	if (preparation.duplicate)
 	{
+		pinned_draw_count = 0;
 		preparation_draw_complete();
 		return;
 	}
@@ -9335,6 +9662,7 @@ static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_c
 		/* the attributes start at vertex minimum */
 		xgpu_backend_draw_indexed(primitive_kind(primitive_type), index_data, vertex_count, minimum, segment,
 			index_offset, FALSE);
+		mark_pinned_draws_done();
 		preparation_draw_complete();
 		return;
 	}
@@ -9346,6 +9674,7 @@ static void draw_indexed_vertices(D3DPRIMITIVETYPE primitive_type, UINT vertex_c
 		source = indices;
 	}
 	xgpu_backend_draw_indexed(primitive_kind(primitive_type), source, count, minimum, -1, 0, indices != NULL);
+	mark_pinned_draws_done();
 	preparation_draw_complete();
 }
 
@@ -9393,7 +9722,7 @@ void WINAPI D3DDevice_End(void)
 {
 	unsigned long count = device.immediate_count, index_count = 0;
 	D3DPRIMITIVETYPE type = device.immediate_type;
-	WORD *indices = NULL;
+	const WORD *indices = NULL;
 
 	device.immediate_active = FALSE;
 	if (!count || !prepare_draw(TRUE, type))
@@ -9408,7 +9737,20 @@ void WINAPI D3DDevice_End(void)
 		journal_draw(JOURNAL_DRAW_IMMEDIATE, type, 0, count, 0, 0);
 	xgpu_manifest_record_draw(1, device.immediate_written);
 	if (type == D3DPT_QUADLIST)
-		indices = quad_indices(NULL, count, &index_count);
+	{
+		const WORD *shared = quad_list_indices();
+		unsigned long quads = count / 4;
+
+		if (shared && quads <= QUAD_LIST_QUADS)
+		{
+			indices = shared;
+			index_count = quads * 6;
+		}
+		else
+		{
+			indices = quad_indices(NULL, count, &index_count);
+		}
+	}
 	xgpu_backend_draw_immediate(type == D3DPT_QUADLIST ? XGPU_TRIANGLES : primitive_kind(type), device.immediate_vertices,
 		count, device.immediate_written, (const float (*)[4])device.attributes, indices, index_count);
 	preparation_draw_complete();
@@ -9426,7 +9768,7 @@ void d3d8_draw_immediate_packed(int primitive, unsigned long written, const floa
 	unsigned long registers = written & ((1UL << XGPU_VERTEX_ATTRIBUTE_COUNT) - 1);
 	unsigned long floats = (unsigned long)__builtin_popcountl(registers) * 4, index_count = 0, at = 0;
 	float first[XGPU_VERTEX_ATTRIBUTE_COUNT][4];
-	WORD *indices = NULL;
+	const WORD *indices = NULL;
 	D3DPRIMITIVETYPE primitive_type = (D3DPRIMITIVETYPE)primitive;
 	int reg;
 
@@ -9456,7 +9798,20 @@ void d3d8_draw_immediate_packed(int primitive, unsigned long written, const floa
 		journal_draw(JOURNAL_DRAW_IMMEDIATE, primitive_type, 0, count, 0, 0);
 	xgpu_manifest_record_draw(1, device.immediate_written);
 	if (primitive_type == D3DPT_QUADLIST)
-		indices = quad_indices(NULL, count, &index_count);
+	{
+		const WORD *shared = quad_list_indices();
+		unsigned long quads = count / 4;
+
+		if (shared && quads <= QUAD_LIST_QUADS)
+		{
+			indices = shared;
+			index_count = quads * 6;
+		}
+		else
+		{
+			indices = quad_indices(NULL, count, &index_count);
+		}
+	}
 	xgpu_backend_draw_immediate_packed(primitive_type == D3DPT_QUADLIST ? XGPU_TRIANGLES : primitive_kind(primitive_type),
 		vertices, count, device.immediate_written, (const float (*)[4])device.attributes, indices, index_count);
 	preparation_draw_complete();
@@ -9700,6 +10055,73 @@ static BOOL compose_lights(void)
 	return !asked && xgpu_backend_capabilities.ray_queries && lt_lights_pass_on();
 }
 
+static int pt_fast_path_on(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *fast = getenv("HALO_PT_FAST_PATH");
+		const char *skip = getenv("HALO_LT2_SKIP_CLASSIC_PASSES");
+		const char *send = getenv("HALO_LT_SEND_COMPOSED");
+
+		enabled = !(fast && *fast && atoi(fast) == 0) &&
+			!(skip && *skip && atoi(skip) == 0) &&
+			!(send && atoi(send) == 1);
+	}
+	return enabled;
+}
+
+int halo_world_rt_compose_owned(void)
+{
+	struct render_target_entry *color;
+
+	if (!pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording || journal_playing ||
+		xgpu_manifest_recording() || device.immediate_active || sky_planet_active || world_ao.prepass ||
+		!world_rt_material_pass_on() || !compose_lights())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color)
+		return 0;
+	return xgpu_backend_compose_leaves_out(color->target.number) ? 1 : 0;
+}
+
+int halo_world_rt_pt_opaque_lit(void)
+{
+	struct render_target_entry *color;
+	const char *pt;
+
+	if (!pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording || journal_playing ||
+		xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		!world_rt_material_pass_on() || !compose_lights())
+		return 0;
+	pt = getenv("HALO_PT");
+	if (pt && strcmp(pt, "0") == 0)
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color)
+		return 0;
+	return (world_ao.prepass ?
+		xgpu_backend_compose_walk_leaves_out(color->target.number) :
+		xgpu_backend_compose_leaves_out(color->target.number)) ? 1 : 0;
+}
+
+int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation)
+{
+	struct render_target_entry *color;
+	long shader_index;
+
+	if (!shader || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		!world_ao.prepass || !world_rt_material_pass_on() || !compose_lights())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color || !xgpu_backend_compose_walk_leaves_out(color->target.number))
+		return 0;
+	shader_index = world_rt_material_shader(shader);
+	return world_rt_material_named(shader_index, permutation, 0) != 0 ? 1 : 0;
+}
+
 int halo_world_ao_prepass_begin(void)
 {
 	struct render_target_entry *target;
@@ -9878,6 +10300,7 @@ int halo_motion_window(int on, float jitter_x, float jitter_y)
 	motion.previous_only = FALSE;
 	motion.jitter[0] = motion.jitter[1] = 0.0f;
 	motion.lod_bias = 0.0f;
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_VIEWPORT;
 	/* (the window's 3D view at its own scale from halo_screen_view_begin,
 	until halo_motion_resolve upscales it or halo_screen_view_end stretches
 	it; the screen's back buffer, one sample: not with multisampling) */
@@ -9903,12 +10326,38 @@ int halo_motion_window(int on, float jitter_x, float jitter_y)
 		jitter_x = jitter_y = 0.0f;
 	motion.jitter[0] = jitter_x / target->target.scale[0];
 	motion.jitter[1] = jitter_y / target->target.scale[1];
+	draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_VIEWPORT;
 	return TRUE;
 }
 
 int halo_motion_ray_reconstructed(void)
 {
+	if (photo_mode_pt_native())
+		return 0;
 	return xgpu_backend_capabilities.ray_reconstruction && lt_lights_pass_on();
+}
+
+int halo_motion_post_opaque_upscale(void)
+{
+	static int enabled = -1;
+	const char *env, *pt, *rr, *ref;
+
+	if (photo_mode_pt_native())
+		return 0;
+
+	if (enabled < 0)
+	{
+		env = getenv("HALO_PT_POST_RR_TRANSPARENTS");
+		enabled = (!env || env[0] != '0') ? 1 : 0;
+	}
+	if (!enabled || !temporal_upscaling() || motion_vectors_technique() != 2 || !lt_lights_pass_on())
+		return 0;
+	if (halo_motion_ray_reconstructed())
+		return 1;
+	pt = getenv("HALO_PT");
+	rr = getenv("HALO_PT_RR");
+	ref = getenv("HALO_PT_REFERENCE");
+	return (!pt || strcmp(pt, "0") != 0) && (!rr || strcmp(rr, "0") != 0) && !(ref && !strcmp(ref, "1"));
 }
 
 int halo_motion_jitter_phases(void)
@@ -9983,10 +10432,10 @@ and far planes, vertical field of view) */
 static void temporal_upscale(struct render_target_entry *source, short x0, short y0, short x1, short y1,
 	int history, int window, float const camera[3])
 {
-	struct render_target_entry *depth = render_target_get(&device.depth_buffer), *destination;
+	struct render_target_entry *depth = render_target_get(&device.depth_buffer), *destination, *destination_depth = NULL;
 	struct xgpu_temporal_pass pass;
 	long corners[4];
-	int index;
+	int index, post_opaque = halo_motion_post_opaque_upscale();
 
 	memset(&pass, 0, sizeof(pass));
 	view_corners(source, x0, y0, x1, y1, corners);
@@ -9998,6 +10447,8 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	buffer of it) */
 	temporal_scale_display();
 	destination = render_target_get(&device.back_buffer);
+	if (post_opaque)
+		destination_depth = render_target_get(&device.depth_buffer);
 	if (!depth || !destination)
 		return;
 	view_corners(destination, x0, y0, x1, y1, corners);
@@ -10008,6 +10459,8 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	pass.hdr = source->target.format == XGPU_FORMAT_RGBA16F;
 	pass.reset = !history;
 	pass.depth = depth->target.number;
+	if (destination_depth && destination_depth != depth)
+		pass.destination_depth = destination_depth->target.number;
 	pass.camera[0] = camera[0];
 	pass.camera[1] = camera[1];
 	pass.camera[2] = camera[2];
@@ -10019,6 +10472,11 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
 	destination->target.written = ++render_target_write_serial;
 	destination->last_rendered = device.frame + 1;
+	if (destination_depth && destination_depth != depth)
+	{
+		destination_depth->target.written = ++render_target_write_serial;
+		destination_depth->last_rendered = device.frame + 1;
+	}
 	temporal.upscaled = TRUE;
 }
 
@@ -10152,6 +10610,8 @@ void halo_screen_tone_map(short x0, short y0, short x1, short y1)
 	corners[2] = scaled_pixel(x1, target->target.scale[0]);
 	corners[3] = scaled_pixel(y1, target->target.scale[1]);
 	xgpu_backend_tone_map(target->target.number, corners);
+	target->target.written = ++render_target_write_serial;
+	target->last_rendered = device.frame + 1;
 }
 
 /* ---------- extra views (above, "extra views") */
@@ -12308,13 +12768,22 @@ static void journal_settings_blind_of(unsigned long words[3], const struct draw_
 		(unsigned long)(of->lights_environment != 0) << 2 | (unsigned long)of->world_span << 3;
 	words[2] |= (unsigned long)(of->soft_group != 0) << 16;
 	words[2] |= (unsigned long)(of->motion_objects != 0) << 17;
+	words[2] |= (unsigned long)(of->rt_reflection & 7u) << 18;
+	words[2] |= (unsigned long)(of->material_shader != 0) << 21;
+	words[2] |= (unsigned long)((unsigned long)of->material_kind & 15u) << 22;
+	words[2] |= (unsigned long)((unsigned long)of->material_pass & 15u) << 26;
+	words[2] |= (unsigned long)(of->sky_light_only != 0) << 30;
 }
 
 static void journal_settings_blind(unsigned long words[3])
 {
 	words[0] = words[1] = words[2] = 0;
-	if (journal_recording || xgpu_manifest_recording())
+	if (journal_recording || xgpu_manifest_recording() || preparation.active)
+	{
 		journal_settings_blind_of(words, &inputs);
+		if (!sky_planet_active && draw_material[0] >= 0.5f)
+			words[2] |= 1UL << 31;
+	}
 }
 
 static void journal_page(unsigned long page)
@@ -12425,7 +12894,10 @@ unsigned int halo_gpu_journal_form(void)
 under (render_prepared.c: its enumeration checked under its own alone) */
 unsigned long long halo_gpu_journal_derivation(unsigned long long hash)
 {
-	return xgpu_manifest_hash(&xgpu_backend_capabilities, sizeof(xgpu_backend_capabilities), hash);
+	uint32_t display_hdr = hdr.display ? 1u : 0u;
+
+	hash = xgpu_manifest_hash(&xgpu_backend_capabilities, sizeof(xgpu_backend_capabilities), hash);
+	return xgpu_manifest_hash(&display_hdr, sizeof(display_hdr), hash);
 }
 
 void halo_gpu_journal_free(unsigned int *words)
@@ -12531,6 +13003,7 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 	float z;
 	DWORD twin;
 
+	halo_loading_pump_events();
 	journal_restore(state);
 	journal_motion_span(inputs.motion_objects != 0);
 	twin = op == JOURNAL_DRAW || op == JOURNAL_DRAW_INDEXED ? journal_material_twin(state) : 0;

@@ -12,6 +12,7 @@ xgpu_vulkan_lt2.h's. On the render thread.
 
 struct xgpu_stream_lt_effects;
 struct xgpu_stream_texture_stage;
+struct xgpu_vulkan_lt2_frame;
 
 /* an effect group's quads (xgpu_stream.h's LT_EFFECTS: record's count of
 them at data), kept for the frame after this one (nothing without lt2) */

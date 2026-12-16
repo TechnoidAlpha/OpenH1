@@ -65,8 +65,12 @@ int host_jolt_rig_create(const struct host_jolt_rig_body *bodies, int count,
 	const struct physics_jolt_rig_options *options);
 void host_jolt_rig_destroy(int ragdoll);
 void host_jolt_rig_get_body(int ragdoll, int body, float *position, float *rotation);
+void host_jolt_rig_get_poses(int ragdoll, float *positions, float *rotations, int count);
 void host_jolt_rig_add_velocity(int ragdoll, int body, const float *velocity);
+void host_jolt_rig_add_velocities(int ragdoll, const float *velocities, int count, int uniform);
 void host_jolt_rig_drive(int ragdoll, int body, const float *position, const float *rotation, float dt, float weight);
+void host_jolt_rig_drive_batch(int ragdoll, const float *positions, const float *rotations,
+	const float *weights, int count, float dt);
 int host_jolt_rig_active(int ragdoll);
 void host_jolt_rig_set_active(int ragdoll, int active);
 

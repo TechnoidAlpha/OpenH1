@@ -58,8 +58,10 @@ struct xgpu_dynamic_lights_world
 	boxes[first[c + 1] - 1], and box[c] holds them all; their planes; FALSE:
 	none were found (every light is walked) */
 	int bounded;
+	int from_cache;
 	struct xgpu_dynamic_lights_world_box *boxes;
 	float (*planes)[4];
+	uint32_t plane_count;
 	uint32_t *first;
 	struct xgpu_dynamic_lights_world_box *box;
 	/* each cluster's leaves' boxes in a tree of groups: cluster c's from

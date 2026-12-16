@@ -771,6 +771,15 @@ void _rasterizer_environment_lightmap_draw(
 			"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
 			348,
 			vertex_buffer);
+		/* port: during the world_ao pre-pass walk, tagged BSP lightmap draws
+		are replaced by structure_render_materials and dropped by
+		compose_left_out; skip their D3D8/shader setup early while keeping
+		untagged shaders' pre-pass twins intact */
+		if (rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal &&
+			halo_world_rt_prepass_lightmap_skips(shader, bitmap_index))
+		{
+			return;
+		}
 		shader_environment = (struct shader_environment_definition *)
 			shader_get_and_verify_type((struct shader *)shader, _shader_type_environment);
 		rasterizer_set_vertex_shader_permutation(
@@ -1775,124 +1784,142 @@ void _rasterizer_environment_diffuse_texture_draw(
 
 			csmemset(&pixel_shader, 0, sizeof(pixel_shader));
 			pixel_shader.texture_modes = 0x00008421;
-			pixel_shader.combiner_count = 3;
-			switch (shader_environment->environment.type)
+			/* port: during structure_render_materials under the composed LT/PT
+			pre-pass (not HALO_LT_MATERIAL_CHECK / map preparation / untagged
+			shaders), lt/material_draw.frag evaluates the BSP material directly
+			from the four 2D texture stages and never reads NV2A combiner stages
+			or pixel constants; bind one canonical 1-stage pixel shader so
+			retained-draw caching and host pipeline IDs collapse across BSP
+			shaders */
+			if (structure_render_material_pass &&
+				rasterizer_debug_options.drawing_mode == _rasterizer_drawing_mode_normal &&
+				halo_world_rt_prepass_lightmap_skips(shader, bitmap_index))
 			{
-				case _shader_environment_type_normal:
-					pixel_shader.alpha_inputs[0] = 0x3A1A1A19;
-					pixel_shader.rgb_inputs[0] = 0x3A0A1A09;
-					pixel_shader.alpha_inputs[1] = 0x181C0000;
-					pixel_shader.alpha_outputs[1] = 0x000000C0;
-					pixel_shader.alpha_outputs[0] = 0x00000C00;
-					pixel_shader.rgb_outputs[0] = 0x00000C00;
-					break;
-
-				case _shader_environment_type_blended:
-					pixel_shader.alpha_inputs[0] = 0x381A1819;
-					pixel_shader.rgb_inputs[0] = 0x380A1809;
-					pixel_shader.alpha_outputs[1] = 0;
-					pixel_shader.alpha_outputs[0] = 0x00000C00;
-					pixel_shader.rgb_outputs[0] = 0x00000C00;
-					break;
-
-				case _shader_environment_type_blended_base_specular:
-					pixel_shader.alpha_inputs[0] = 0x18200000;
-					pixel_shader.alpha_outputs[0] = 0x000000C0;
-					pixel_shader.rgb_inputs[0] = 0x380A1809;
-					pixel_shader.alpha_outputs[1] = 0;
-					pixel_shader.rgb_outputs[0] = 0x00000C00;
-					break;
-
-				default:
-					match_vassert(
-						"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
-						1145,
-						FALSE,
-						"### ERROR unsupported environment shader type");
-					break;
+				pixel_shader.combiner_count = 1;
+				pixel_shader.final_combiner_inputs_abcd = 0x00000008;
+				pixel_shader.final_combiner_inputs_efg = 0x00001800;
 			}
-
-			switch (shader_environment->environment.diffuse.detail_map_function)
+			else
 			{
-				case _detail_map_function_double_biased_multiply:
-					pixel_shader.rgb_inputs[1] = 0x080C080C;
-					pixel_shader.rgb_outputs[1] = 0x00000C00;
-					break;
+				pixel_shader.combiner_count = 3;
+				switch (shader_environment->environment.type)
+				{
+					case _shader_environment_type_normal:
+						pixel_shader.alpha_inputs[0] = 0x3A1A1A19;
+						pixel_shader.rgb_inputs[0] = 0x3A0A1A09;
+						pixel_shader.alpha_inputs[1] = 0x181C0000;
+						pixel_shader.alpha_outputs[1] = 0x000000C0;
+						pixel_shader.alpha_outputs[0] = 0x00000C00;
+						pixel_shader.rgb_outputs[0] = 0x00000C00;
+						break;
 
-				case _detail_map_function_multiply:
-					pixel_shader.rgb_inputs[1] = 0x080C0000;
-					pixel_shader.rgb_outputs[1] = 0x00000C00;
-					break;
+					case _shader_environment_type_blended:
+						pixel_shader.alpha_inputs[0] = 0x381A1819;
+						pixel_shader.rgb_inputs[0] = 0x380A1809;
+						pixel_shader.alpha_outputs[1] = 0;
+						pixel_shader.alpha_outputs[0] = 0x00000C00;
+						pixel_shader.rgb_outputs[0] = 0x00000C00;
+						break;
 
-				case _detail_map_function_double_biased_add:
-					pixel_shader.rgb_inputs[1] = 0x08204C20;
-					pixel_shader.rgb_outputs[1] = 0x00000C00;
-					break;
+					case _shader_environment_type_blended_base_specular:
+						pixel_shader.alpha_inputs[0] = 0x18200000;
+						pixel_shader.alpha_outputs[0] = 0x000000C0;
+						pixel_shader.rgb_inputs[0] = 0x380A1809;
+						pixel_shader.alpha_outputs[1] = 0;
+						pixel_shader.rgb_outputs[0] = 0x00000C00;
+						break;
 
-				default:
-					match_vassert(
-						"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
-						1163,
-						FALSE,
-						"### ERROR unsupported environment shader detail function");
-					break;
-			}
+					default:
+						match_vassert(
+							"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
+							1145,
+							FALSE,
+							"### ERROR unsupported environment shader type");
+						break;
+				}
 
-			pixel_shader.alpha_inputs[2] = 0x1C1B0000;
-			pixel_shader.alpha_outputs[2] = 0x000000C0;
-			switch (shader_environment->environment.diffuse.micro_detail_map_function)
-			{
-				case _detail_map_function_double_biased_multiply:
-					pixel_shader.rgb_inputs[2] = 0x0C0B0C0B;
-					pixel_shader.rgb_outputs[2] = 0x00000C00;
-					break;
+				switch (shader_environment->environment.diffuse.detail_map_function)
+				{
+					case _detail_map_function_double_biased_multiply:
+						pixel_shader.rgb_inputs[1] = 0x080C080C;
+						pixel_shader.rgb_outputs[1] = 0x00000C00;
+						break;
 
-				case _detail_map_function_multiply:
-					pixel_shader.rgb_inputs[2] = 0x0C0B0000;
-					pixel_shader.rgb_outputs[2] = 0x00000C00;
-					break;
+					case _detail_map_function_multiply:
+						pixel_shader.rgb_inputs[1] = 0x080C0000;
+						pixel_shader.rgb_outputs[1] = 0x00000C00;
+						break;
 
-				case _detail_map_function_double_biased_add:
-					pixel_shader.rgb_inputs[2] = 0x0C204B20;
-					pixel_shader.rgb_outputs[2] = 0x00000C00;
-					break;
+					case _detail_map_function_double_biased_add:
+						pixel_shader.rgb_inputs[1] = 0x08204C20;
+						pixel_shader.rgb_outputs[1] = 0x00000C00;
+						break;
 
-				default:
-					match_vassert(
-						"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
-						1184,
-						FALSE,
-						"### ERROR unsupported environment shader detail function");
-					break;
-			}
+					default:
+						match_vassert(
+							"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
+							1163,
+							FALSE,
+							"### ERROR unsupported environment shader detail function");
+						break;
+				}
 
-			pixel_shader.final_combiner_inputs_efg = 0x00001C00;
-			switch (rasterizer_debug_options.drawing_mode)
-			{
-				case _rasterizer_drawing_mode_normal:
-				case _rasterizer_drawing_mode_diffuse_texture_times_bump_color:
-				case _rasterizer_drawing_mode_diffuse_texture_times_bump_edge:
-					pixel_shader.final_combiner_inputs_abcd = 0x0000000C;
-					break;
+				pixel_shader.alpha_inputs[2] = 0x1C1B0000;
+				pixel_shader.alpha_outputs[2] = 0x000000C0;
+				switch (shader_environment->environment.diffuse.micro_detail_map_function)
+				{
+					case _detail_map_function_double_biased_multiply:
+						pixel_shader.rgb_inputs[2] = 0x0C0B0C0B;
+						pixel_shader.rgb_outputs[2] = 0x00000C00;
+						break;
 
-				case _rasterizer_drawing_mode_overdraw:
-					pixel_shader.final_combiner_constant_0 = real_alpha_to_pixel32(0.33f);
-					pixel_shader.final_combiner_inputs_abcd = 0x0C110000;
-					break;
+					case _detail_map_function_multiply:
+						pixel_shader.rgb_inputs[2] = 0x0C0B0000;
+						pixel_shader.rgb_outputs[2] = 0x00000C00;
+						break;
 
-				case _rasterizer_drawing_mode_specular_mask:
-				case _rasterizer_drawing_mode_specular_mask_times_bump_color:
-				case _rasterizer_drawing_mode_specular_mask_times_bump_edge:
-					pixel_shader.final_combiner_inputs_abcd = 0x0000001C;
-					break;
+					case _detail_map_function_double_biased_add:
+						pixel_shader.rgb_inputs[2] = 0x0C204B20;
+						pixel_shader.rgb_outputs[2] = 0x00000C00;
+						break;
 
-				default:
-					match_vassert(
-						"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
-						1206,
-						FALSE,
-						"### ERROR unsupported drawing mode in environment texture pass");
-					break;
+					default:
+						match_vassert(
+							"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
+							1184,
+							FALSE,
+							"### ERROR unsupported environment shader detail function");
+						break;
+				}
+
+				pixel_shader.final_combiner_inputs_efg = 0x00001C00;
+				switch (rasterizer_debug_options.drawing_mode)
+				{
+					case _rasterizer_drawing_mode_normal:
+					case _rasterizer_drawing_mode_diffuse_texture_times_bump_color:
+					case _rasterizer_drawing_mode_diffuse_texture_times_bump_edge:
+						pixel_shader.final_combiner_inputs_abcd = 0x0000000C;
+						break;
+
+					case _rasterizer_drawing_mode_overdraw:
+						pixel_shader.final_combiner_constant_0 = real_alpha_to_pixel32(0.33f);
+						pixel_shader.final_combiner_inputs_abcd = 0x0C110000;
+						break;
+
+					case _rasterizer_drawing_mode_specular_mask:
+					case _rasterizer_drawing_mode_specular_mask_times_bump_color:
+					case _rasterizer_drawing_mode_specular_mask_times_bump_edge:
+						pixel_shader.final_combiner_inputs_abcd = 0x0000001C;
+						break;
+
+					default:
+						match_vassert(
+							"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment.c",
+							1206,
+							FALSE,
+							"### ERROR unsupported drawing mode in environment texture pass");
+						break;
+				}
 			}
 			rasterizer_set_pixel_shader(&pixel_shader);
 

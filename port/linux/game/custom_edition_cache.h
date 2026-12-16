@@ -431,6 +431,12 @@ not kept (no room), and are made as it loads, as before. */
 boolean custom_edition_structure_bsp_prepare(
 	struct structure_bsp *structure_bsp,
 	long tag_index);
+/* the kept compressed vertices of an inactive Custom Edition BSP by its tag
+index (written by custom_edition_structure_bsp_prepare in lightmap/material
+order), and their total byte size in *size_out; NULL if not kept */
+byte const *custom_edition_structure_bsp_kept_vertices(
+	long tag_index,
+	unsigned long *size_out);
 /* the kept vertices let go of, with the map */
 void custom_edition_structure_bsps_dispose(
 	void);

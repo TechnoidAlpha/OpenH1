@@ -207,11 +207,11 @@ release server (debug.update_url) has them under its own address */
 /* the files an update replaced (<name>.old), one on each line, which the new
 version deletes */
 #define UPDATE_OLD_LIST "update-old.txt"
-#define MAXIMUM_UPDATE_FILES 64
+#define MAXIMUM_UPDATE_FILES 128
 /* the most a download may be: GitHub's answer about the latest release, a
-release's zip (about 30 MB) */
+release's zip (with bundled DLSS + FSR 4, ~150 MB) */
 #define MAXIMUM_CHECK_SIZE (1024ULL * 1024)
-#define MAXIMUM_UPDATE_SIZE (256ULL * 1024 * 1024)
+#define MAXIMUM_UPDATE_SIZE (512ULL * 1024 * 1024)
 
 enum
 {

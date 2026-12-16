@@ -146,14 +146,27 @@ int physics_jolt_rig_create(struct physics_jolt_rig_body const *bodies, int coun
 	struct physics_jolt_rig_options const *options);
 void physics_jolt_rig_destroy(int ragdoll);
 void physics_jolt_rig_get_body(int ragdoll, int body, float position[3], float rotation[4]);
+/* batched pose read for the first count bodies: positions[3*i..3*i+2] and
+rotations[4*i..4*i+3] */
+void physics_jolt_rig_get_poses(int ragdoll, float *positions, float *rotations, int count);
 /* a body's velocity changed by velocity (metres a second), the ragdoll woken */
 void physics_jolt_rig_add_velocity(int ragdoll, int body, float const velocity[3]);
+/* batched velocity addition: if uniform != 0, adds velocities[0..2] to the
+first count bodies; otherwise adds velocities[3*i..3*i+2] to body i, skipping
+zero vectors. Wakes every modified body. */
+void physics_jolt_rig_add_velocities(int ragdoll, float const *velocities, int count, int uniform);
 /* a body pulled toward position and rotation (metres, the world; x y z w):
 its velocity and spin turned weight of the way (0 to 1) toward those that
 bring it there in dt seconds, the body woken (a death animation's pose the
 ragdoll follows for a moment after it takes over) */
 void physics_jolt_rig_drive(int ragdoll, int body, float const position[3], float const rotation[4], float dt,
 	float weight);
+/* batched pose drive: for each body i < count with weights[i] > 0, pulls body
+i toward positions[3*i..3*i+2] and rotations[4*i..4*i+3] (or, when positions
+and rotations are NULL, damps angular velocity toward the current orientation
+for child bodies i > 0) */
+void physics_jolt_rig_drive_batch(int ragdoll, float const *positions, float const *rotations,
+	float const *weights, int count, float dt);
 /* whether Jolt has any of its bodies awake */
 int physics_jolt_rig_active(int ragdoll);
 void physics_jolt_rig_set_active(int ragdoll, int active);

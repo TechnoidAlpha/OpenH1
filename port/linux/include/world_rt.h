@@ -103,7 +103,7 @@ enum
 	NUMBER_OF_DETAIL_LEVELS_PER_MODEL, by model_detail.h's three rules, by
 	the choices of permutations its objects use, at most
 	WORLD_RT_DETAIL_PERMUTATIONS: more taken as every region's first) */
-	WORLD_RT_DETAIL_PERMUTATIONS = 16,
+	WORLD_RT_DETAIL_PERMUTATIONS = 64,
 	WORLD_RT_DETAILS = 5 * 3 * WORLD_RT_DETAIL_PERMUTATIONS,
 	/* a material's flags (xgpu_stream.h's XGPU_WORLD_RT_MATERIAL_*) */
 	WORLD_RT_MATERIAL_ALPHA_TESTED = 1,
@@ -404,8 +404,10 @@ void world_rt_face_out(struct world_rt_source_vertex const *vertices, unsigned l
 
 /* ---------- what the scene reads of the game (port/linux/game/world_rt_game.c) */
 
-/* the loaded structure BSP's index (-1 none) */
+/* the loaded structure BSP's index (-1 none), and how many BSPs the
+scenario has (0 none) */
 short world_rt_source_bsp(void);
+short world_rt_source_bsp_count(void);
 /* its collision geometry's triangles, world space (nine floats each, into
 triangles: NULL for the count alone, at most maximum): how many (0 none) */
 long world_rt_source_structure(short bsp_index, float *triangles, long maximum);
@@ -624,6 +626,71 @@ enum
 	WORLD_RT_FACT_PLACED = 2,
 };
 void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned long count);
+/* interactive water ripples and wakes (xgpu_stream.h's
+XGPU_WORLD_AO_MESH_WATER_WAKES, struct xgpu_world_rt_water_wake): up to
+WORLD_RT_WATER_WAKES active ripple impulses per frame */
+#define WORLD_RT_WATER_WAKES 32
+struct world_rt_water_wake
+{
+	float pos[3];
+	float age;
+	float radius_scale;
+	float strength;
+	float wave_speed;
+	float foam_bias;
+};
+void halo_world_rt_water_wakes(const void *wakes, unsigned int count);
+unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsigned int maximum);
+void world_rt_source_water_wakes_reset(void);
+void halo_world_rt_water_impact(float x, float y, float z, float strength, float radius);
+/* unified RT weather state (xgpu_stream.h's XGPU_WORLD_AO_MESH_WEATHER,
+struct xgpu_world_rt_weather): 0=none, 1=rain, 2=snow; flags bit 0 = 1P visor */
+#define WORLD_RT_WEATHER_NONE 0u
+#define WORLD_RT_WEATHER_RAIN 1u
+#define WORLD_RT_WEATHER_SNOW 2u
+#define WORLD_RT_WEATHER_FLAG_VISOR 1u
+struct world_rt_weather
+{
+	unsigned int kind;
+	float precip_intensity;
+	float surface_intensity;
+	float fall_speed;
+	float wind[3];
+	float flake_size;
+	float tint[3];
+	float ripple_rate;
+	unsigned int flags;
+};
+void halo_world_rt_weather(struct world_rt_weather const *weather);
+int world_rt_source_weather(struct world_rt_weather *weather);
+/* procedural 3D volumetric explosions, fireballs, plasma bursts, fuel rods,
+wraith mortars, needler supercombines and refractive shockwaves
+(xgpu_stream.h's XGPU_WORLD_AO_MESH_BLASTS, struct xgpu_world_rt_blast):
+up to WORLD_RT_BLASTS active volumetric blasts per frame */
+#define WORLD_RT_BLASTS 16u
+enum
+{
+	WORLD_RT_BLAST_FIRE = 0u,
+	WORLD_RT_BLAST_PLASMA = 1u,
+	WORLD_RT_BLAST_FUEL_ROD = 2u,
+	WORLD_RT_BLAST_WRAITH = 3u,
+	WORLD_RT_BLAST_NEEDLER = 4u,
+	WORLD_RT_BLAST_VEHICLE = 5u,
+};
+struct world_rt_blast
+{
+	float pos[3];
+	float age;
+	float radius;
+	float duration;
+	unsigned int kind;
+	unsigned int seed;
+};
+void halo_world_rt_blasts(struct world_rt_blast const *blasts, unsigned int count);
+unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int maximum);
+void world_rt_source_blasts_reset(void);
+void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
+	char const *effect_name, char const *damage_name);
 /* a definition's nodes (at most WORLD_RT_NODES), its bounding sphere in
 its model's space (centre, radius) and whether it is an item (a weapon,
 equipment or garbage); 0 if it has none */

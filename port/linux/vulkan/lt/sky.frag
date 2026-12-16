@@ -67,6 +67,7 @@ layout(location = 0) out vec4 result;
 #define SKY_DRAW_COPY 3
 #define SKY_DRAW_TABLE 4
 #define SKY_DRAW_SAME 5
+#define SKY_DRAW_MAP_HR 6
 // (SAME's block a texel of its target reduces, a side: 512 = 8^3, so three steps to one texel)
 #define SAME_BLOCK 8
 // (the directions a map texel averages, a side)
@@ -310,6 +311,16 @@ void main()
     if (draw == SKY_DRAW_SAME)
     {
         result = vec4(same_block(p));
+        return;
+    }
+    if (draw == SKY_DRAW_MAP_HR)
+    {
+        float hr_size = float(pass.control.z);
+        vec3 sum = vec3(0.0);
+        for (int y = 0; y < 2; y++)
+            for (int x = 0; x < 2; x++)
+                sum += face_colour(sky_direction((vec2(p) + (vec2(x, y) + 0.5) * 0.5) / hr_size));
+        result = vec4(sum * 0.25, 1.0);
         return;
     }
     // (MAP: level 0's radiance alone, into the map; the rest of it, its tables, kept)

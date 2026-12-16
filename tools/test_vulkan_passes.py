@@ -41,7 +41,8 @@ def host_platform(tmp_path):
     (folder / "xdk_enums.h").write_text("\n".join(pdb[start:end] + d3d8) + "\n")
     return folder
 
-def test_vulkan_passes(tmp_path):
+@pytest.mark.parametrize("source", ["passes_test.c", "pt_mean_test.c", "lt2_volume_test.c"])
+def test_vulkan_passes(tmp_path, source):
     cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
     if not cc or not sys.platform.startswith("linux"):
         pytest.skip("needs a C compiler on Linux")
@@ -54,7 +55,7 @@ def test_vulkan_passes(tmp_path):
     subprocess.run([
         cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
         f"-I{host_platform(tmp_path)}", f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
-        f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests/passes_test.c"), "-o", str(binary), "-ldl", "-lm", "-pthread",
+        f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests" / source), "-o", str(binary), "-ldl", "-lm", "-pthread",
     ], check=True)
     run = subprocess.run([str(binary)], capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -398,6 +399,7 @@ static struct
     uint8_t border[XGPU_STREAM_TEXTURE_STAGES];
     unsigned int textures_dirty;
     int feedback_bound, uniforms_dirty;
+    unsigned int uniforms_dirty_mask;
     uint32_t textures_serial, color, depth, samples, views, base;
     int hud_group, preparing;
     struct xgpu_vulkan_texture textures[XGPU_STREAM_TEXTURE_STAGES];
@@ -439,6 +441,9 @@ static void contact_shadows_prepare(void) { }
 static void depth_copy_prepare(void) { }
 #define XGPU_VULKAN_CLEAR_COLOR 1
 #define XGPU_VULKAN_CLEAR_ALPHA 2
+#define UNIFORMS_DIRTY_SAMPLERS 1u
+static void coalesced_draw_flush(void) { }
+static void glass_batch_flush(void) { }
 static int xgpu_vulkan_clear_prepare(int parts) { (void)parts; return 1; }
 """ + set_textures + bind + set_targets + r"""
 static void set(struct host_render_texture_stage stages[XGPU_STREAM_TEXTURE_STAGES])

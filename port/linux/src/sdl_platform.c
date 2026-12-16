@@ -133,10 +133,38 @@ void halo_loading_begin(void)
 		halo_loading_scene();
 		loading_presentation_active = 1;
 		halo_load_trace("loading.request", "begin");
-		xgpu_backend_loading_mode(0);
+		xgpu_backend_loading_mode(1);
+		xgpu_backend_loading_progress(0.0f);
 		xgpu_backend_loading(1);
 		/* (the monks' chant under it, swelling with the load's progress) */
 		platform_loading_chant(1, 0.0f);
+	}
+}
+
+static float loading_map_progress_value;
+
+static void loading_map_progress_update(float progress, int flush_now)
+{
+	if (loading_presentation_active != 1)
+		return;
+	if (!(progress == progress))
+		progress = 0.0f;
+	progress = progress < 0.0f ? 0.0f : progress > 1.0f ? 1.0f : progress;
+	if (progress < loading_map_progress_value)
+		progress = loading_map_progress_value;
+	loading_map_progress_value = progress;
+	xgpu_backend_loading_progress(progress);
+	platform_loading_chant(1, progress);
+	if (flush_now)
+	{
+		static unsigned long long sent;
+		unsigned long long now = SDL_GetTicksNS();
+
+		if (progress >= 0.995f || now - sent >= 33000000ULL)
+		{
+			sent = now;
+			xgpu_backend_flush();
+		}
 	}
 }
 
@@ -144,9 +172,25 @@ void halo_loading_progress(float progress)
 {
 	if (loading_presentation_active == 1)
 	{
-		xgpu_backend_loading_progress(progress);
-		platform_loading_chant(1, progress);
+		if (!(progress == progress))
+			progress = 0.0f;
+		progress = progress < 0.0f ? 0.0f : progress > 1.0f ? 1.0f : progress;
+		/* Phase 1 of a map load (file precache): 0%..35% of the loading sweep
+		so enumeration, shader preparation, and lighting prep carry 35%..100%. */
+		loading_map_progress_update(progress * 0.35f, 0);
 	}
+}
+
+void halo_loading_pump_events(void);
+
+void halo_loading_map_progress(float progress)
+{
+	if (loading_presentation_active != 1)
+		return;
+	if (progress > 0.98f)
+		progress = 0.98f;
+	loading_map_progress_update(progress, 1);
+	halo_loading_pump_events();
 }
 
 /* ---------- the loading screen for the port's own waits (loading_screen.h):
@@ -205,6 +249,22 @@ void halo_loading_screen_begin(int follow_progress)
 	platform_loading_chant(1, 0.0f);
 }
 
+void halo_loading_pump_events(void)
+{
+#ifndef HALO_ANDROID
+	static unsigned long long pumped;
+	unsigned long long now;
+
+	if (!platform_window || SDL_GetCurrentThreadID() != platform_event_thread)
+		return;
+	now = SDL_GetTicksNS();
+	if (now - pumped < 50000000ULL)
+		return;
+	pumped = now;
+	SDL_PumpEvents();
+#endif
+}
+
 void halo_loading_screen_progress(float progress, char const *caption)
 {
 	int changed = 0;
@@ -229,6 +289,7 @@ void halo_loading_screen_progress(float progress, char const *caption)
 			xgpu_backend_flush();
 		}
 	}
+	halo_loading_pump_events();
 }
 
 /* the pieces of the loading screen's line of the shaders' preparation
@@ -300,6 +361,7 @@ void halo_loading_end(void)
 		platform_loading_chant(0, 0.0f);
 		xgpu_backend_loading(0);
 		loading_presentation_active = 0;
+		loading_map_progress_value = 0.0f;
 	}
 }
 
@@ -314,12 +376,15 @@ void halo_loading_ready(void)
 		return;
 	if (loading_presentation_active == 1)
 	{
+		/* (finish the sweep cleanly to 100% as the level comes up) */
+		loading_map_progress_update(1.0f, 0);
 		/* (the chant fades as the level comes up) */
 		platform_loading_chant(0, 0.0f);
 		/* the level's first pictures come up out of the dark (VR's eyes) */
 		halo_loading_fade_begin();
 		xgpu_backend_loading(2);
 		loading_presentation_active = 2;
+		loading_map_progress_value = 0.0f;
 	}
 }
 
@@ -332,20 +397,34 @@ int halo_loading_map_shown(void)
 	return loading_presentation_active == 1;
 }
 
-/* its line while it holds for the bake: "BAKING LIGHT n%", and the seconds
-left where they are known */
+/* its line while it holds for the lighting's preparation: "PREPARING LIGHTING
+n% (ONE TIME)" (with seconds left where known), or "PREPARING LIGHTING" when
+progress is negative or 0% with no estimate */
 void halo_loading_bake(float progress, unsigned long seconds_left)
 {
 	char caption[96];
-	int percent = (int)(progress * 100.0f);
+	int percent;
 
 	if (loading_presentation_active != 1)
 		return;
-	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-	if (seconds_left > 0)
-		snprintf(caption, sizeof(caption), "BAKING LIGHT %d%%, ABOUT %lu SECONDS LEFT", percent, seconds_left);
+	if (progress < 0.0f)
+	{
+		snprintf(caption, sizeof(caption), "PREPARING LIGHTING");
+		loading_map_progress_update(0.92f, 1);
+	}
 	else
-		snprintf(caption, sizeof(caption), "BAKING LIGHT %d%%", percent);
+	{
+		float clamped = progress > 1.0f ? 1.0f : progress;
+
+		percent = (int)(clamped * 100.0f);
+		if (seconds_left > 0)
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME), ABOUT %lu SECONDS LEFT", percent, seconds_left);
+		else if (percent > 0)
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING %d%% (ONE TIME)", percent);
+		else
+			snprintf(caption, sizeof(caption), "PREPARING LIGHTING");
+		loading_map_progress_update(0.85f + 0.13f * clamped, 1);
+	}
 	(void)loading_caption_send(caption);
 }
 
@@ -561,9 +640,6 @@ void dsound_sdl_output_device_check(void);
 /* updater.c's: the desktop self-updater */
 void updater_start(void);
 void updater_poll(SDL_Window *window);
-/* dlss_addon.c's: what the DLSS add-on's install or removal left, deleted
-before the renderer loads it */
-void dlss_addon_start(void);
 /* the windows' icon, a PNG (tools/embed_assets.py, from port/assets/icon) */
 extern const unsigned int platform_window_icon[];
 extern const unsigned long platform_window_icon_size;
@@ -608,7 +684,7 @@ static void data_check_maps(void)
 		platform_log("maps folder: %ld Halo PC maps in %s/maps (%s)", maps.stray_pc_maps, maps.root,
 			maps.stray_names);
 		if (!quiet)
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Halo", message, NULL);
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "GOAT H1", message, NULL);
 		return;
 	case _maps_folder_halo_pc:
 		snprintf(message, sizeof(message),
@@ -628,7 +704,7 @@ static void data_check_maps(void)
 		maps.ui_version);
 	platform_log("%s", message);
 	if (!quiet)
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", message, NULL);
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", message, NULL);
 	exit(EXIT_FAILURE);
 }
 #endif
@@ -651,7 +727,7 @@ static void assets_check(void)
 		"beside it.", problem);
 	platform_log("assets: %s: quitting", problem);
 	if (!quiet)
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", message, NULL);
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", message, NULL);
 	exit(EXIT_FAILURE);
 }
 
@@ -755,7 +831,6 @@ Steam Deck's "Exit game" sends SIGTERM) */
 	dedicated server's is server.auto_update's) */
 	if (!halo_server_mode())
 	{
-		dlss_addon_start();
 		updater_start();
 		/* (a player's public game on the master servers too, with a
 		publisher key: server_master.c) */
@@ -1038,7 +1113,7 @@ static void data_import_custom_edition(const char *destination)
 		if (failed)
 		{
 			platform_log("no file dialog: %s", error);
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", error, NULL);
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", error, NULL);
 		}
 		return;
 	}
@@ -1046,7 +1121,7 @@ static void data_import_custom_edition(const char *destination)
 	if (kind != _map_import_custom_edition_installer)
 	{
 		platform_log("%s is not Custom Edition's installer", installer);
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", kind == _map_import_cd_image ? map_import_cd_image_text :
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", kind == _map_import_cd_image ? map_import_cd_image_text :
 			kind == _map_import_xbox_disc ? "That is an Xbox disc image: choose Xbox disc image for it." :
 			"That file is not Custom Edition's installer (halocesetup_en_1.00.exe).", NULL);
 		return;
@@ -1054,7 +1129,7 @@ static void data_import_custom_edition(const char *destination)
 	map_import_custom_maps_folder(destination, folder, sizeof(folder));
 	if (!data_extract(installer, folder, TRUE, &written, error, sizeof(error)))
 	{
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", error, NULL);
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", error, NULL);
 		return;
 	}
 	map_sources_read(destination, &sources);
@@ -1062,7 +1137,7 @@ static void data_import_custom_edition(const char *destination)
 		written ? "Custom Edition's maps are in" : "Custom Edition's maps were already in", folder,
 		sources.present[_map_source_xbox] ? "" :
 		"\n\nHalo still needs the maps of your Xbox disc to start: choose Xbox disc image next.");
-	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Halo", message, NULL);
+	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "GOAT H1", message, NULL);
 }
 
 BOOL platform_offer_game_data(const char *destination, const char *missing)
@@ -1125,7 +1200,7 @@ BOOL platform_offer_game_data(const char *destination, const char *missing)
 	}
 	for (;;)
 	{
-		SDL_MessageBoxData question = { SDL_MESSAGEBOX_INFORMATION, NULL, "Halo", message, 3, buttons, NULL };
+		SDL_MessageBoxData question = { SDL_MESSAGEBOX_INFORMATION, NULL, "GOAT H1", message, 3, buttons, NULL };
 		char image[1024];
 		char error[512];
 		int answer = _choice_quit;
@@ -1172,12 +1247,12 @@ BOOL platform_offer_game_data(const char *destination, const char *missing)
 				"Put the disc image (.iso) in %s and start Halo again, "
 				"or install zenity.",
 				error, destination);
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", explanation, NULL);
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", explanation, NULL);
 			exit(EXIT_SUCCESS);
 		}
 		if (map_import_kind(image) == _map_import_cd_image)
 		{
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", map_import_cd_image_text, NULL);
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", map_import_cd_image_text, NULL);
 			continue;
 		}
 		platform_log("extracting the maps folder from %s to %s", image, destination);
@@ -1188,7 +1263,7 @@ BOOL platform_offer_game_data(const char *destination, const char *missing)
 		}
 		platform_log("extraction failed: %s", error);
 		image_found = FALSE;
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo", error, NULL);
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1", error, NULL);
 	}
 }
 #endif
@@ -2264,7 +2339,10 @@ static void platform_window_to_saved_display(void)
 		SDL_WINDOWPOS_CENTERED_DISPLAY(display));
 	SDL_SyncWindow(platform_window);
 	if (fullscreen)
+	{
 		SDL_SetWindowFullscreen(platform_window, true);
+		SDL_SyncWindow(platform_window);
+	}
 }
 #endif
 
@@ -2382,7 +2460,7 @@ BOOL platform_video_initialize(unsigned long width, unsigned long height)
 			platform_window_set_fullscreen(FALSE);
 #endif
 		if (!config_boolean("debug.hidden_window"))
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Halo",
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GOAT H1",
 				"The game cannot draw with Vulkan on this device. It needs a GPU and driver with Vulkan 1.3 "
 #ifdef HALO_ANDROID
 				"(most phones from about 2021 on, with their system updates)."

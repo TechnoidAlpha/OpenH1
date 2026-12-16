@@ -23,6 +23,7 @@ frames).
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_pt_mean.h"
 #include "xgpu_vulkan_lt_lights.h"
 
 #include <stddef.h>
@@ -161,7 +162,7 @@ xgpu_vulkan_lt_kernel_name: a source's latest module (a reload's, which is
 the module before where its words are the same). One entry a source, so a
 reload from HALO_LT_SHADER_DIR never runs out of room, and a module no
 longer any source's has no name */
-#define LT_NAMED 64
+#define LT_NAMED 256
 static struct
 {
 	VkShaderModule module;
@@ -182,6 +183,22 @@ int xgpu_vulkan_lt2_kernel_words(const char *source, const uint32_t **words, siz
 		{
 			*words = lt2_kernels[k].words;
 			*count = lt2_kernels[k].count;
+			return 1;
+		}
+	*words = NULL;
+	*count = 0;
+	return 0;
+}
+
+int xgpu_vulkan_lt2_kernel_spirv(const char *source, const uint32_t **words, size_t *count)
+{
+	int k, radv = lt_rq_proceed_first();
+
+	for (k = 0; lt2_kernels[k].source; k++)
+		if (!strcmp(lt2_kernels[k].source, source))
+		{
+			*words = radv ? lt2_kernels[k].radv : lt2_kernels[k].words;
+			*count = radv ? lt2_kernels[k].radv_count : lt2_kernels[k].count;
 			return 1;
 		}
 	*words = NULL;
@@ -319,15 +336,14 @@ unsigned xgpu_vulkan_lt_kernels_generation(void)
 	return lt_generation;
 }
 
-/* whether a ray-query kernel's words are its RADV set's
+/* whether a ray-query kernel's words are its RADV/Mesa proceed-first set's
 (tools/vulkan_lt_shaders.py's LT2_RADV_KERNELS, <name>_radv: lt2_common.glsl's
 LT2_RAY_WALK with its proceed ahead of its initialize): where the device's
-driver is RADV (the capabilities' ray_query_proceed_first), as RADV (Mesa
-26.3.1, still so in its main) reads a query's initialize after it has
-lowered and freed it, when it lowers the query's next proceed
-(src/amd/vulkan/nir/radv_nir_lower_ray_queries.c, lower_rq_proceed's
-vars->initialize), which crashed the pipeline compilers; the plain set's
-elsewhere (NVIDIA's 4090 faults on the RADV set's walks, Xid 13) */
+driver is Mesa RADV or Turnip (the capabilities' ray_query_proceed_first), as
+RADV (Mesa 26.3.1) reads a query's freed initialize in lower_rq_proceed and
+Turnip (Mesa 26.3.1) dereferences NULL dsts in IR3 CSE on the plain walk,
+crashing the pipeline compilers; the plain set's elsewhere (NVIDIA's 4090 faults
+on the proceed-first walks, Xid 13) */
 static int lt_rq_proceed_first(void)
 {
 	struct xgpu_vulkan_capabilities capabilities;
@@ -359,6 +375,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "compose.frag", lt_compose_spirv, sizeof(lt_compose_spirv) / sizeof(uint32_t) },
 		/* (the sky map: xgpu_vulkan_lt_sky.c) */
 		{ "sky.frag", lt_sky_spirv, sizeof(lt_sky_spirv) / sizeof(uint32_t) },
+		/* (4K procedural atmospheric sky planets & moons: xgpu_vulkan_stream.c) */
+		{ "sky_planet.frag", lt_sky_planet_spirv, sizeof(lt_sky_planet_spirv) / sizeof(uint32_t) },
 		/* (the alpha-tested triangles' opacity micromaps: xgpu_vulkan_rt.c's rt_omm_*) */
 		{ "omm.comp", lt_omm_spirv, sizeof(lt_omm_spirv) / sizeof(uint32_t) },
 		{ "omm_windows.comp", lt_omm_windows_spirv, sizeof(lt_omm_windows_spirv) / sizeof(uint32_t) },
@@ -366,6 +384,8 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 		{ "instances.comp", lt_instances_spirv, sizeof(lt_instances_spirv) / sizeof(uint32_t) },
 		/* (the emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make) */
 		{ "emitters.comp", lt_emitters_spirv, sizeof(lt_emitters_spirv) / sizeof(uint32_t) },
+		/* (GPU bone interpolation for skinned meshes: xgpu_vulkan_rt.c's rt_skin) */
+		{ "rt_bone_interp.comp", lt_rt_bone_interp_spirv, sizeof(lt_rt_bone_interp_spirv) / sizeof(uint32_t) },
 	};
 	size_t index;
 
@@ -657,6 +677,8 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	fog_undrawn) */
 	params.fog_screen_count[2] = lt.undrawn_clear ? 1.0f : 0.0f;
 	lt_triangle_draw(into, rectangle, pass, &params, &lt.compose, textures, 7, 'C');
+	if (!decals_alone)
+		xgpu_vulkan_pt_mean_composed(light);
 	return 1;
 }
 

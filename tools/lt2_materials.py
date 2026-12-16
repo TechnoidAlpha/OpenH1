@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """The ray-traced lighting's material table (port/assets/rt/materials.toml) as the renderer embeds it: its text as a C
 string, port/linux/vulkan/xgpu_vulkan_lt2_materials_table.inc, which xgpu_vulkan_lt2_materials.c includes and parses
-(the hosts need no file beside them). The table is checked as the renderer reads it: each table a quoted shader path,
-each key one of the seven fields, each value a number in its range, and an optional reason (a string: why the entry is
-there, which the renderer reads past).
+(the hosts need no file beside them). Each quoted shader path can set numeric material properties,
+the boolean pt_use_tag_power and a reason describing the authored override.
 
     python3 tools/lt2_materials.py           # writes the .inc again
     python3 tools/lt2_materials.py --check   # the .inc is the table's, and the table is well formed
@@ -20,7 +19,8 @@ OUTPUT = ROOT / "port/linux/vulkan/xgpu_vulkan_lt2_materials_table.inc"
 # (xgpu_vulkan_lt2_materials.c's fields and their ranges)
 FIELDS = {"roughness": (0.0, 1.0), "reflection_scale": (0.0, None), "highlight_scale": (0.0, None),
           "emission_scale": (0.0, None), "glow_light": (0.0, None), "reflectance": (0.0, 1.0),
-          "body": (0.0, 1.0), "bump_scale": (0.0, 1.0)}
+          "body": (0.0, 1.0), "bump_scale": (0.0, 1.0),
+          "parallax": (0.0, 0.1), "relief_bump": (0.0, 2.0), "relief_ao": (0.0, 1.0)}
 
 
 def problems(text: str) -> list:
@@ -36,6 +36,10 @@ def problems(text: str) -> list:
         if "\\" in path:
             found.append(f"{path!r}: write its path with forward slashes")
         for key, value in fields.items():
+            if key in ("pt_use_tag_power", "rubber_metal"):
+                if not isinstance(value, bool):
+                    found.append(f"{path!r}: {key}: expected true or false")
+                continue
             if key == "reason":
                 if not isinstance(value, str):
                     found.append(f"{path!r}: reason: not a string")

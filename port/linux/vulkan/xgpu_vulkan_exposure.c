@@ -45,8 +45,10 @@ wrote it, a host-visible buffer).
 #include <time.h>
 
 /* the views told apart (split screen's four); a view's counts: its bins,
-then its sky's */
+then its sky's; per-view descriptor set slots (power of two, >= 4 so target
+and resolution transitions never stall in xgpu_vulkan_wait()) */
 #define EXPOSURE_VIEWS 4
+#define EXPOSURE_SETS 4
 #define EXPOSURE_STRIDE (XGPU_HDR_CAMERA_BINS + 1)
 
 #define EXPOSURE_FUNCTIONS(F) \
@@ -60,13 +62,14 @@ struct exposure_view
 	/* its rectangle (its key), the seconds of its last frame (0: none yet) */
 	int32_t rectangle[4];
 	double last;
-	/* its sets (one may be in the GPU's hands while the other is written
-	for another image), the one in use, the images they name (the view's,
-	the material pass's albedo's) and the last submission each was used in */
-	VkDescriptorSet sets[2];
+	/* its sets (cycled across EXPOSURE_SETS slots so target/resolution
+	transitions never stall waiting on in-flight frames), the one in use,
+	the images they name (the view's, the material pass's albedo's) and the
+	last submission each was used in */
+	VkDescriptorSet sets[EXPOSURE_SETS];
 	int set;
-	VkImageView named[2][2];
-	uint64_t used[2];
+	VkImageView named[EXPOSURE_SETS][2];
+	uint64_t used[EXPOSURE_SETS];
 	/* the next frame shown at once; the last was metered with the material
 	pass's surfaces (debug's log) */
 	int snap, surfaces;
@@ -143,8 +146,8 @@ static int exposure_make(void)
 	VkSamplerCreateInfo sampler_info;
 	VkDescriptorPoolSize sizes[2];
 	VkDescriptorPoolCreateInfo pool_info;
-	VkDescriptorSetLayout layouts[2 * EXPOSURE_VIEWS];
-	VkDescriptorSet sets[2 * EXPOSURE_VIEWS];
+	VkDescriptorSetLayout layouts[EXPOSURE_SETS * EXPOSURE_VIEWS];
+	VkDescriptorSet sets[EXPOSURE_SETS * EXPOSURE_VIEWS];
 	VkDescriptorSetAllocateInfo allocate;
 	int k;
 
@@ -203,29 +206,31 @@ static int exposure_make(void)
 	if (exposure.vkCreateSampler(exposure.device, &sampler_info, NULL, &exposure.sampler) != VK_SUCCESS)
 		return 0;
 	sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	sizes[0].descriptorCount = 2 * 2 * EXPOSURE_VIEWS;
+	sizes[0].descriptorCount = 2 * EXPOSURE_SETS * EXPOSURE_VIEWS;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	sizes[1].descriptorCount = 2 * 2 * EXPOSURE_VIEWS;
+	sizes[1].descriptorCount = 2 * EXPOSURE_SETS * EXPOSURE_VIEWS;
 	memset(&pool_info, 0, sizeof(pool_info));
 	pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	pool_info.maxSets = 2 * EXPOSURE_VIEWS;
+	pool_info.maxSets = EXPOSURE_SETS * EXPOSURE_VIEWS;
 	pool_info.poolSizeCount = 2;
 	pool_info.pPoolSizes = sizes;
 	if (exposure.vkCreateDescriptorPool(exposure.device, &pool_info, NULL, &exposure.pool) != VK_SUCCESS)
 		return 0;
-	for (k = 0; k < 2 * EXPOSURE_VIEWS; k++)
+	for (k = 0; k < EXPOSURE_SETS * EXPOSURE_VIEWS; k++)
 		layouts[k] = exposure.layout;
 	memset(&allocate, 0, sizeof(allocate));
 	allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 	allocate.descriptorPool = exposure.pool;
-	allocate.descriptorSetCount = 2 * EXPOSURE_VIEWS;
+	allocate.descriptorSetCount = EXPOSURE_SETS * EXPOSURE_VIEWS;
 	allocate.pSetLayouts = layouts;
 	if (exposure.vkAllocateDescriptorSets(exposure.device, &allocate, sets) != VK_SUCCESS)
 		return 0;
 	for (k = 0; k < EXPOSURE_VIEWS; k++)
 	{
-		exposure.views[k].sets[0] = sets[2 * k];
-		exposure.views[k].sets[1] = sets[2 * k + 1];
+		int s;
+
+		for (s = 0; s < EXPOSURE_SETS; s++)
+			exposure.views[k].sets[s] = sets[EXPOSURE_SETS * k + s];
 	}
 	exposure.bins = xgpu_vulkan_buffer_create_device(EXPOSURE_VIEWS * EXPOSURE_STRIDE * sizeof(uint32_t));
 	exposure.state = xgpu_vulkan_buffer_create(EXPOSURE_VIEWS * 12 * sizeof(float));
@@ -294,7 +299,7 @@ static VkDescriptorSet exposure_set(struct exposure_view *view, VkImageView imag
 	VkDescriptorImageInfo pictures[2];
 	VkDescriptorBufferInfo buffers[2];
 	VkWriteDescriptorSet writes[4];
-	int other = view->set ^ 1, k;
+	int other = (view->set + 1) & (EXPOSURE_SETS - 1), k;
 
 	if (view->named[view->set][0] == image && view->named[view->set][1] == surfaces)
 		return view->sets[view->set];

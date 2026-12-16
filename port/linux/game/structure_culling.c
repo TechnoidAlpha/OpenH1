@@ -7,6 +7,7 @@ Six-plane rejection and conservative facing summaries for structure buckets.
 /* ---------- headers */
 
 #include "structure_culling.h"
+#include "render_workers.h"
 #include "render_enumerate.h"
 #include "far_clip.h"
 #include "custom_edition_cache.h"
@@ -27,6 +28,7 @@ Six-plane rejection and conservative facing summaries for structure buckets.
 #include <float.h>
 #include <pthread.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -148,6 +150,26 @@ struct structure_culling_workspace
 	real_point3d *points;
 };
 
+struct culling_bucket_task
+{
+	short order_idx;
+	long bucket_idx;
+};
+
+struct structure_culling_parallel_ctx
+{
+	struct structure_bsp *structure;
+	struct culling_bucket_task const *tasks;
+	real_plane3d const (*cluster_planes)[6];
+	struct render_frustum const *const *cluster_frustums;
+	uint8_t *bucket_state;
+	uint8_t *pairing_pass;
+	real_point3d camera_position;
+	real radius;
+	long tests;
+	long surface_count;
+};
+
 /* ---------- globals */
 
 static short structure_culling_split_axis;
@@ -168,6 +190,17 @@ alone (structure_culling_set_camera_radius); 0 flat */
 static real structure_culling_camera_radius;
 static boolean structure_culling_debug_enabled;
 static unsigned long structure_culling_recorded[2][BIT_VECTOR_SIZE_IN_LONGS(MAXIMUM_SURFACES_PER_STRUCTURE)];
+static struct
+{
+	struct culling_bucket_task *tasks;
+	long task_capacity;
+	uint8_t *bucket_state;
+	long bucket_capacity;
+	uint8_t *pairing_pass;
+	long pairing_capacity;
+	real_plane3d cluster_planes[MAXIMUM_RENDERED_CLUSTERS][6];
+	struct render_frustum const *cluster_frustums[MAXIMUM_RENDERED_CLUSTERS];
+} structure_culling_scratch;
 
 /* ---------- macros */
 
@@ -907,6 +940,24 @@ void structure_culling_dispose(void)
 		}
 	}
 	memset(structure_culling_kept, 0, sizeof(structure_culling_kept));
+	if (structure_culling_scratch.tasks)
+	{
+		free(structure_culling_scratch.tasks);
+		structure_culling_scratch.tasks = NULL;
+		structure_culling_scratch.task_capacity = 0;
+	}
+	if (structure_culling_scratch.bucket_state)
+	{
+		free(structure_culling_scratch.bucket_state);
+		structure_culling_scratch.bucket_state = NULL;
+		structure_culling_scratch.bucket_capacity = 0;
+	}
+	if (structure_culling_scratch.pairing_pass)
+	{
+		free(structure_culling_scratch.pairing_pass);
+		structure_culling_scratch.pairing_pass = NULL;
+		structure_culling_scratch.pairing_capacity = 0;
+	}
 }
 
 /* the bsp let go of keeps its buckets (not when it is loaded again: they
@@ -1113,6 +1164,166 @@ void structure_culling_set_tests(long tests)
 	}
 }
 
+static boolean structure_culling_scratch_ensure(long total_buckets, long bucket_count, long pairing_count)
+{
+	if (total_buckets > structure_culling_scratch.task_capacity)
+	{
+		struct culling_bucket_task *grown = structure_culling_scratch.tasks ?
+			(struct culling_bucket_task *)realloc(structure_culling_scratch.tasks,
+				(size_t)total_buckets * sizeof(*grown)) :
+			(struct culling_bucket_task *)malloc((size_t)total_buckets * sizeof(*grown));
+
+		if (!grown)
+			return FALSE;
+		structure_culling_scratch.tasks = grown;
+		structure_culling_scratch.task_capacity = total_buckets;
+	}
+	if (bucket_count > structure_culling_scratch.bucket_capacity)
+	{
+		uint8_t *grown = structure_culling_scratch.bucket_state ?
+			(uint8_t *)realloc(structure_culling_scratch.bucket_state, (size_t)bucket_count) :
+			(uint8_t *)malloc((size_t)bucket_count);
+
+		if (!grown)
+			return FALSE;
+		structure_culling_scratch.bucket_state = grown;
+		structure_culling_scratch.bucket_capacity = bucket_count;
+	}
+	if (pairing_count > structure_culling_scratch.pairing_capacity)
+	{
+		uint8_t *grown = structure_culling_scratch.pairing_pass ?
+			(uint8_t *)realloc(structure_culling_scratch.pairing_pass, (size_t)pairing_count) :
+			(uint8_t *)malloc((size_t)pairing_count);
+
+		if (!grown)
+			return FALSE;
+		structure_culling_scratch.pairing_pass = grown;
+		structure_culling_scratch.pairing_capacity = pairing_count;
+	}
+	return TRUE;
+}
+
+static void structure_culling_worker(void *context, long begin, long end, int worker_index)
+{
+	struct structure_culling_parallel_ctx const *ctx = (struct structure_culling_parallel_ctx const *)context;
+	struct structure_bsp *structure = ctx->structure;
+	long surface_count = ctx->surface_count;
+	long tests = ctx->tests;
+	real radius = ctx->radius;
+	real_point3d const camera_position = ctx->camera_position;
+	short prev_order_idx = -1;
+	real_rectangle3d const *tested_source = NULL;
+	boolean source_visible = TRUE;
+	real_plane3d const *planes = NULL;
+	struct render_frustum const *frustum = NULL;
+	long t;
+
+	(void)worker_index;
+	for (t = begin; t < end; ++t)
+	{
+		short order_idx = ctx->tasks[t].order_idx;
+		long b = ctx->tasks[t].bucket_idx;
+		struct structure_culling_bucket const *bucket = &structure_culling.buckets[b];
+		short box;
+		short facing = _structure_culling_facing_mixed;
+		short bucket_reason = 0;
+		boolean triangle_facing;
+		boolean triangle_frustum;
+		long p;
+
+		if (order_idx != prev_order_idx)
+		{
+			prev_order_idx = order_idx;
+			planes = ctx->cluster_planes[order_idx];
+			frustum = ctx->cluster_frustums[order_idx];
+			tested_source = NULL;
+			source_visible = TRUE;
+		}
+		if (bucket->source_bounds && bucket->source_bounds != tested_source)
+		{
+			tested_source = bucket->source_bounds;
+			source_visible = render_frustum_cube_visible(frustum, bucket->source_bounds, FALSE) != 0;
+		}
+		if (bucket->source_bounds && !source_visible)
+		{
+			box = 0;
+		}
+		else
+		{
+			box = structure_culling_box_test(planes, &bucket->bounds);
+		}
+		if (!box)
+		{
+			bucket_reason = 1;
+		}
+		else if (bucket->facing_eligible &&
+			(TEST_FLAG(tests, _structure_culling_bucket_facing_bit) ||
+				TEST_FLAG(tests, _structure_culling_triangle_facing_bit)))
+		{
+			facing = structure_culling_cone_facing(&bucket->cone, &camera_position, radius);
+			if (facing == _structure_culling_facing_away &&
+				TEST_FLAG(tests, _structure_culling_bucket_facing_bit))
+			{
+				bucket_reason = 2;
+			}
+		}
+		if (bucket_reason)
+		{
+			ctx->bucket_state[b] = 0;
+			continue;
+		}
+		triangle_facing = bucket->facing_eligible && facing == _structure_culling_facing_mixed &&
+			TEST_FLAG(tests, _structure_culling_triangle_facing_bit);
+		triangle_frustum = box != 2 && TEST_FLAG(tests, _structure_culling_triangle_frustum_bit);
+		if (!triangle_facing && !triangle_frustum)
+		{
+			ctx->bucket_state[b] = 1;
+			continue;
+		}
+		ctx->bucket_state[b] = 2;
+		for (p = bucket->first_pairing; p < bucket->first_pairing + bucket->pairing_count; ++p)
+		{
+			struct structure_culling_pairing const *pairing = &structure_culling.pairings[p];
+			long surface_index = pairing->surface_index;
+			uint8_t pass = 1;
+
+			if ((unsigned long)surface_index >= (unsigned long)surface_count)
+			{
+				ctx->pairing_pass[p] = 0;
+				continue;
+			}
+			if (pairing->testable)
+			{
+				struct structure_surface const *surface =
+					TAG_BLOCK_GET_ELEMENT(&structure->surfaces, surface_index, struct structure_surface);
+				struct structure_culling_material const *material =
+					&structure_culling.materials[pairing->material_index];
+
+				if (surface->vertex_indices[0] < material->vertex_count &&
+					surface->vertex_indices[1] < material->vertex_count &&
+					surface->vertex_indices[2] < material->vertex_count)
+				{
+					real_point3d points[3];
+
+					structure_culling_pairing_points(structure, structure_culling.materials, 0, pairing, points);
+					if (triangle_frustum &&
+						structure_culling_triangle_outside(planes, points, points + 1, points + 2))
+					{
+						pass = 0;
+					}
+					else if (triangle_facing &&
+						structure_culling_triangle_faces_away(
+							&camera_position, radius, points, points + 1, points + 2))
+					{
+						pass = 0;
+					}
+				}
+			}
+			ctx->pairing_pass[p] = pass;
+		}
+	}
+}
+
 boolean structure_culling_traverse(struct structure_bsp *structure)
 {
 	short order[MAXIMUM_RENDERED_CLUSTERS];
@@ -1122,6 +1333,7 @@ boolean structure_culling_traverse(struct structure_bsp *structure)
 	real_plane3d planes[6];
 	real radius = structure_culling_camera_radius;
 	struct profile_section *section;
+	long total_buckets = 0;
 
 	/* split screen deliberately keeps only the last window's call */
 	structure_culling_submitted = structure_culling_outside = structure_culling_facing = 0;
@@ -1180,6 +1392,107 @@ boolean structure_culling_traverse(struct structure_bsp *structure)
 	if (TEST_FLAG(structure_culling_tests, _structure_culling_near_first_bit))
 	{
 		structure_culling_order_clusters(order, distances, render.rendered_cluster_count);
+	}
+	for (c = 0; c < render.rendered_cluster_count; ++c)
+	{
+		total_buckets += structure_culling.clusters[rendered_cluster_get(order[c])->cluster_index].bucket_count;
+	}
+	if (!structure_culling_debug_enabled && total_buckets >= 64 && render_workers_count() > 1 &&
+		structure_culling_scratch_ensure(total_buckets, structure_culling.bucket_count,
+			structure_culling.pairing_count))
+	{
+		struct structure_culling_parallel_ctx ctx;
+		long task_count = 0;
+		long t;
+
+		for (c = 0; c < render.rendered_cluster_count; ++c)
+		{
+			struct rendered_cluster const *rendered_cluster = rendered_cluster_get(order[c]);
+			struct structure_culling_cluster const *cluster =
+				&structure_culling.clusters[rendered_cluster->cluster_index];
+			struct render_frustum const *frustum =
+				structures_use_pvs_for_vs || render.cluster_index == NONE ? &render.frustum : &rendered_cluster->frustum;
+			real_plane3d *cplanes = structure_culling_scratch.cluster_planes[c];
+			long b;
+
+			structure_culling_scratch.cluster_frustums[c] = frustum;
+			if (radius > 0.0f)
+			{
+				short plane_index;
+
+				memcpy(cplanes, render.frustum.world_planes, _structure_culling_frustum_plane_far * sizeof(*cplanes));
+				for (plane_index = 0; plane_index < _structure_culling_frustum_plane_far; ++plane_index)
+				{
+					cplanes[plane_index].d += radius;
+				}
+			}
+			else
+			{
+				memcpy(cplanes, frustum->world_planes, _structure_culling_frustum_plane_far * sizeof(*cplanes));
+			}
+			cplanes[_structure_culling_frustum_plane_far] = planes[_structure_culling_frustum_plane_far];
+			for (b = cluster->first_bucket; b < cluster->first_bucket + cluster->bucket_count; ++b)
+			{
+				structure_culling_scratch.tasks[task_count].order_idx = c;
+				structure_culling_scratch.tasks[task_count].bucket_idx = b;
+				task_count++;
+			}
+		}
+
+		ctx.structure = structure;
+		ctx.tasks = structure_culling_scratch.tasks;
+		ctx.cluster_planes = (real_plane3d const (*)[6])structure_culling_scratch.cluster_planes;
+		ctx.cluster_frustums = (struct render_frustum const *const *)structure_culling_scratch.cluster_frustums;
+		ctx.bucket_state = structure_culling_scratch.bucket_state;
+		ctx.pairing_pass = structure_culling_scratch.pairing_pass;
+		ctx.camera_position = render.camera.position;
+		ctx.radius = radius;
+		ctx.tests = structure_culling_tests;
+		ctx.surface_count = structure->surfaces.count;
+
+		render_workers_parallel_for(task_count, 16, structure_culling_worker, &ctx);
+
+		for (t = 0; t < task_count; ++t)
+		{
+			long b = structure_culling_scratch.tasks[t].bucket_idx;
+			uint8_t state = structure_culling_scratch.bucket_state[b];
+			struct structure_culling_bucket const *bucket;
+			long p;
+
+			if (render.environment_surface_count >= MAXIMUM_RENDERED_ENVIRONMENT_SURFACES)
+			{
+				break;
+			}
+			if (state == 0)
+			{
+				continue;
+			}
+			bucket = &structure_culling.buckets[b];
+			for (p = bucket->first_pairing; p < bucket->first_pairing + bucket->pairing_count; ++p)
+			{
+				struct structure_culling_pairing const *pairing = &structure_culling.pairings[p];
+				long surface_index = pairing->surface_index;
+
+				if ((unsigned long)surface_index >= (unsigned long)structure->surfaces.count ||
+					BIT_VECTOR_TEST_FLAG(render.environment_surface_flags, surface_index))
+				{
+					continue;
+				}
+				if (render.environment_surface_count >= MAXIMUM_RENDERED_ENVIRONMENT_SURFACES)
+				{
+					break;
+				}
+				if (state == 2 && !structure_culling_scratch.pairing_pass[p])
+				{
+					continue;
+				}
+				BIT_VECTOR_SET_FLAG(render.environment_surface_flags, surface_index, TRUE);
+				++render.environment_surface_count;
+				++structure_culling_submitted;
+			}
+		}
+		profile_exit((*section));
+		return TRUE;
 	}
 	for (c = 0; c < render.rendered_cluster_count; ++c)
 	{

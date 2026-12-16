@@ -1,0 +1,506 @@
+// Wavefront PT Stage 1A (Unified DI): Primary ReSTIR DI initial + temporal resampling.
+// Register-lean dedicated Unified-DI kernel (strips legacy non-unified-DI fallback paths).
+// Runs once per pixel, writing WF_IMG_DI_SURF_CURR and visibility-tested WF_IMG_DI_RES_CURR.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define WF_HAVE_FP16 1
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_pt_reproject.glsl"
+#define WF_NEED_RAY_OPS
+#define WF_NEED_LAMPS
+#define WF_NEED_LIGHTS_DIRECT
+#define WF_NO_PRIMARY_VIS
+#define WF_NEED_UNIFIED_DI
+#include "lt2_pt_wf_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main()
+{
+    uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy) + pass.rectangle.xy;
+    if (any(greaterThanEqual(pixel, pass.rectangle.zw)))
+        return;
+
+    bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
+    bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
+    PtVertex v;
+    uvec4 surf;
+    uint guide_w;
+    {
+        uvec4 words, guide;
+        if (!wf_primary_vertex_ex(pixel, !use_grid, v, words, guide))
+        {
+            imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
+            imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+            if (rr_guides)
+            {
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
+                imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+            }
+            return;
+        }
+        surf = wf_surf_pack(words, guide, v);
+        guide_w = guide.w;
+    }
+
+    // Write DLSS RR material guides here (low register pressure compared to di_shade,
+    // restoring Ada occupancy in di_shade while keeping combine.comp free of G-buffer reads).
+    if (rr_guides)
+    {
+        vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+        if (albedo.a >= 0.5)
+        {
+            vec3 em = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
+            float em_l = max(em.r, max(em.g, em.b));
+            f16vec3 rr_diff_h = f16vec3(clamp(max(albedo.rgb, em / (1.0 + em)), 0.0, 1.0));
+            float base_r = clamp((own.seed.w & WF_FLAG_PLAYABLE) != 0u ? v.roughness : 1.0, 0.0, 1.0);
+            float nr_w = mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
+            f16vec3 gs_h = f16vec3(wf_spec_env_albedo(v.f0, v.f90, nr_w, max(dot(v.n, v.v), 0.0)));
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(v.n, nr_w));
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(rr_diff_h), 1.0));
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(vec3(gs_h), 1.0));
+        }
+        else
+        {
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        }
+    }
+
+    imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
+
+    uint count = wf_lamp_word(0u);
+    float total = wf_lamp_float(2u);
+    int sun_count = lt2_sun_count();
+    uvec3 chg_range_ex = lt2_lights_at_ex(v.p);
+    uvec2 chg_range = chg_range_ex.xy;
+    if ((count == 0u || !(total > 0.0)) && sun_count <= 0 && chg_range.y == 0u)
+    {
+        imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel, uvec4(0u));
+        return;
+    }
+
+    wf_ray_mask = wf_path_mask(v.owner);
+    uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x4449544du)).x;
+    uint my_flashlight = lt2_changing_flashlight(chg_range);
+
+    // Stratified multi-class initial RIS stream (exact unbiased sum of static + changing + suns).
+    // Scoped so initial WfUnifiedEval dies right after Visibility Ray 1 (never overlapping prev_ev).
+    uint M_curr = 1u;
+    float W_curr = 0.0;
+    uint chosen_cls = WF_DI_CLASS_NONE;
+    uint chosen_payload = 0u;
+    uint chosen_idx_or_row = 0xffffffffu;
+    uint chosen_u_pack = 0u;
+    float chosen_target = 0.0;
+    float chosen_bound = 0.0;
+    bool chosen_transient = false;
+    bool init_verified_clear = false;
+
+    bool has_prev = false;
+    ivec2 prev = ivec2(0);
+    uvec4 prev_surf = uvec4(0u);
+    uvec4 prev_res = uvec4(0u);
+    uint prev_idx_or_row = 0xffffffffu;
+
+    vec3 origin = vec3(0.0);
+
+    {
+        float w_sum = 0.0;
+        WfUnifiedEval chosen_ev = wf_unified_eval_zero();
+
+        // Stratum 1: Static lamps — 4 O(1) Vose alias draws (3 near grid + 1 global alias = 0.75/0.25 MIS).
+        if (count > 0u && total > 0.0)
+        {
+            uint alias_at = LT2_BAKE_LAMPS_AT + count * 16u, near_at = 0u;
+            bool near_from_grid = false;
+            bool near = false;
+            if (use_grid)
+            {
+                near = wf_grid_near_list(v.p + v.face * 0.65, count, near_at);
+                near_from_grid = near;
+            }
+            if (!near && v.owner == 0u && !use_grid)
+                near = wf_near_list(v.triangle, count, near_at);
+
+            const int STATIC_DRAWS = 4;
+            const float inv_static = 0.25;
+            for (int m = 0; m < STATIC_DRAWS; ++m)
+            {
+                uint k;
+                float listed = 0.0;
+                bool lookup = false;
+                if (near && m < 3)
+                    k = near_from_grid ? wf_grid_near_draw(near_at, wf_random(h), listed) : wf_near_draw(near_at, wf_random(h), listed);
+                else
+                {
+                    uint bucket = min(uint(wf_random(h) * float(count)), count - 1u);
+                    k = wf_random(h) < wf_lamp_float(alias_at + 2u * bucket) ? bucket :
+                        wf_lamp_word(alias_at + 2u * bucket + 1u);
+                    lookup = near;
+                }
+                if (k >= count)
+                    continue;
+                vec2 u_uv = unpackUnorm2x16(packUnorm2x16(wf_random_pair(h)));
+                vec3 y;
+                float density, bound;
+                vec3 f = pt_wf_lamp_draw(k, v.p, v.n, v.face, u_uv, true, y, density, bound);
+                if (!(density > 0.0) || !(wf_luminance(f) > 0.0))
+                    continue;
+                vec3 to_l = y - v.p;
+                float d2 = dot(to_l, to_l);
+                if (!(d2 > 1.0e-12))
+                    continue;
+                uint at = LT2_BAKE_LAMPS_AT + k * 16u;
+                uint kind = wf_lamp_word(at + 3u) & 255u;
+                bool is_still = (kind & LT2_BAKE_LAMP_BASE_MASK) == LT2_BAKE_LAMP_STILL;
+                float area_scale = is_still ? 1.0 : max(wf_lamp_float(at + 7u), 1.0e-12);
+                vec3 e = f * area_scale;
+                float u_density = density * area_scale;
+                vec3 l_dir = to_l * inversesqrt(d2);
+                bool allow_spec = !pt_mirror(v) || is_still;
+                float target = wf_unified_target(v, e, l_dir, allow_spec, false);
+                if (!(target > 0.0) || isnan(target) || isinf(target))
+                    continue;
+                if (lookup)
+                    listed = near_from_grid ? wf_grid_near_chance(near_at, k) : wf_near_chance(near_at, k);
+                float powered = wf_lamp_float(at + 15u) / total;
+                float chance = near ? (0.75 * listed + 0.25 * powered) : powered;
+                float q = chance * u_density;
+                float brdf_ratio = target / max(wf_luminance(e), 1.0e-12);
+                float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
+                    ? min(4.0 * bound * min(brdf_ratio, 4.0), 32.0)
+                    : (bound * min(brdf_ratio, 6.0)) / max(chance, 1.0e-6);
+                float w = (q > 0.0) ? min(target / q, max_w) * inv_static : 0.0;
+                if (!(w > 0.0) || isinf(w) || isnan(w))
+                    continue;
+                w_sum += w;
+                if (wf_random(h) * w_sum < w)
+                {
+                    chosen_cls = WF_DI_CLASS_STATIC;
+                    chosen_payload = k;
+                    chosen_idx_or_row = k;
+                    chosen_u_pack = packUnorm2x16(u_uv);
+                    chosen_ev.e = e;
+                    chosen_ev.l_dir = l_dir;
+                    chosen_ev.y_or_dir = y;
+                    chosen_ev.target = target;
+                    chosen_ev.bound = bound;
+                    chosen_ev.reach = 0.0;
+                    chosen_ev.skip = uvec3(0u);
+                    chosen_ev.emitter = 0u;
+                    chosen_ev.flags = (allow_spec ? WF_UEV_FLAG_ALLOW_SPEC : 0u) | (is_still ? WF_UEV_FLAG_STILL_LAMP : 0u);
+                }
+            }
+        }
+
+        // Stratum 2: Changing/combat lights — deterministic if <=2, else 2 O(1) Vose alias draws.
+        if (chg_range.y > 0u)
+        {
+            if (chg_range.y <= 2u)
+            {
+                for (uint ci = 0u; ci < chg_range.y; ++ci)
+                {
+                    uint row = lt2_light_row(chg_range.x + ci);
+                    uint u_pack = packUnorm2x16(wf_random_pair(h));
+                    WfUnifiedEval cev;
+                    uint cid_key;
+                    if (!wf_unified_eval_changing(v, row, my_flashlight, unpackUnorm2x16(u_pack), cev, cid_key))
+                        continue;
+                    float w = cev.target;
+                    if (!(w > 0.0) || isinf(w) || isnan(w))
+                        continue;
+                    w_sum += w;
+                    if (wf_random(h) * w_sum < w)
+                    {
+                        chosen_cls = WF_DI_CLASS_CHANGING;
+                        chosen_payload = cid_key;
+                        chosen_idx_or_row = row;
+                        chosen_u_pack = u_pack;
+                        chosen_ev = cev;
+                    }
+                }
+            }
+            else
+            {
+                const int CHG_DRAWS = 2;
+                const float inv_chg = 0.5;
+                for (int cm = 0; cm < CHG_DRAWS; ++cm)
+                {
+                    float p_cell;
+                    uint row = lt2_sample_changing_fast(chg_range_ex, wf_next(h), p_cell);
+                    if (row == 0xffffffffu || !(p_cell > 0.0) || row == my_flashlight)
+                        continue;
+                    uint u_pack = packUnorm2x16(wf_random_pair(h));
+                    WfUnifiedEval cev;
+                    uint cid_key;
+                    if (!wf_unified_eval_changing(v, row, my_flashlight, unpackUnorm2x16(u_pack), cev, cid_key))
+                        continue;
+                    float inv_p = min(1.0 / p_cell, float(chg_range.y));
+                    float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
+                        ? min(8.0 * cev.target, 32.0)
+                        : (cev.target * inv_p);
+                    float w = min(cev.target * inv_p, max_w) * inv_chg;
+                    if (!(w > 0.0) || isinf(w) || isnan(w))
+                        continue;
+                    w_sum += w;
+                    if (wf_random(h) * w_sum < w)
+                    {
+                        chosen_cls = WF_DI_CLASS_CHANGING;
+                        chosen_payload = cid_key;
+                        chosen_idx_or_row = row;
+                        chosen_u_pack = u_pack;
+                        chosen_ev = cev;
+                    }
+                }
+            }
+        }
+
+        // Stratum 3: Suns — all sun candidates (p = 1.0, cone sample UV quantized to unorm16x2).
+        for (int s = 0; s < sun_count; ++s)
+        {
+            uint u_pack = packUnorm2x16(wf_random_pair(h));
+            WfUnifiedEval sev;
+            if (!wf_unified_eval_sun(v, uint(s), unpackUnorm2x16(u_pack), sev))
+                continue;
+            float w = sev.target;
+            if (!(w > 0.0) || isinf(w) || isnan(w))
+                continue;
+            w_sum += w;
+            if (wf_random(h) * w_sum < w)
+            {
+                chosen_cls = WF_DI_CLASS_SUN;
+                chosen_payload = uint(s);
+                chosen_idx_or_row = uint(s);
+                chosen_u_pack = u_pack;
+                chosen_ev = sev;
+            }
+        }
+
+        chosen_target = chosen_ev.target;
+        chosen_bound = chosen_ev.bound;
+        W_curr = (chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0 && w_sum > 0.0)
+            ? (w_sum / chosen_target) : 0.0;
+        if (isnan(W_curr) || isinf(W_curr))
+            W_curr = 0.0;
+        chosen_transient = (chosen_cls == WF_DI_CLASS_CHANGING) &&
+            ((chosen_ev.flags & WF_UEV_FLAG_TRANSIENT) != 0u);
+
+        // Temporal history lookup deferred until after initial RIS so prev_surf/prev_res are not
+        // held live across the 3-stratum candidate loops (RNG h is untouched here).
+        if ((own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0 &&
+            previous_pixel(pixel, v.p, v.owner, guide_w, prev))
+        {
+            prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
+            float depth = uintBitsToFloat(surf.y);
+            float expected = lt2_first_person(v.owner) ? depth : length(v.p - pass.previous[0].xyz);
+            if (wf_di_surf_match(surf, prev_surf, expected, v.roughness))
+            {
+                prev_res = lt2_fetch_uint(WF_IMG_DI_RES_PREV, prev);
+                uint prev_M = min(prev_res.w & 0xFFFFu, 16u);
+                if (prev_M > 0u)
+                {
+                    uint prev_cls = prev_res.x >> 30u;
+                    uint prev_payload = prev_res.x & 0x3FFFFFFFu;
+                    has_prev = true;
+                    if (prev_cls == WF_DI_CLASS_CHANGING)
+                    {
+                        prev_idx_or_row = wf_changing_id_to_row(prev_payload);
+                        if (prev_idx_or_row == 0xffffffffu || prev_idx_or_row == my_flashlight)
+                        {
+                            // Dead/removed combat light: drop temporal history cleanly so surface
+                            // snaps back to static/sun lighting immediately without a dark ghost.
+                            has_prev = false;
+                        }
+                    }
+                    else if (prev_cls == WF_DI_CLASS_STATIC)
+                    {
+                        prev_idx_or_row = prev_payload;
+                        if (prev_payload >= count)
+                        {
+                            prev_res.x = 0u;
+                            prev_res.z = 0u;
+                        }
+                    }
+                    else if (prev_cls == WF_DI_CLASS_SUN)
+                    {
+                        prev_idx_or_row = prev_payload;
+                        if (prev_payload >= uint(max(sun_count, 0)))
+                        {
+                            prev_res.x = 0u;
+                            prev_res.z = 0u;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (has_prev && !chosen_transient && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE &&
+            (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        {
+            float est = W_curr * chosen_target;
+            const float rr_cap = 0.0005;
+            if (est < rr_cap)
+            {
+                float p_keep = clamp(est / rr_cap, 0.01, 1.0);
+                if (wf_random(h) < p_keep)
+                    W_curr /= p_keep;
+                else
+                    W_curr = 0.0;
+            }
+        }
+
+        // Visibility ray 1: validate initial winning candidate before temporal reuse.
+        origin = wf_primary_origin(v.p, v.face, v.owner);
+        if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
+        {
+            vec3 through = wf_unified_visible(v, origin, chosen_cls, chosen_ev);
+            if (!(wf_luminance(through) > 0.0))
+                W_curr = 0.0;
+            else
+                init_verified_clear = !any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
+        }
+    }
+
+    // Temporal reuse via Bitterli 2022 Defensive Pairwise MIS (exact unit Jacobian in u_uv).
+    bool verified_clear = init_verified_clear;
+    if (has_prev)
+    {
+        uint prev_M = min(prev_res.w & 0xFFFFu, 16u);
+        uint prev_cls = prev_res.x >> 30u;
+        uint prev_payload = prev_res.x & 0x3FFFFFFFu;
+        float prev_W = uintBitsToFloat(prev_res.z);
+        uint prev_u_pack = prev_res.y;
+        bool prev_is_transient = (prev_res.w & WF_DI_RES_FLAG_TRANSIENT) != 0u;
+
+        if (chosen_transient && W_curr > 0.0 && W_curr * chosen_target > 0.04)
+            prev_M = min(prev_M, 4u);
+        else if (prev_is_transient)
+            prev_M = min(prev_M, 6u);
+
+        PtVertex vp = v;
+        float prev_depth = uintBitsToFloat(prev_surf.y);
+        vp.p = pass.previous[0].xyz + wf_prev_pixel_ray(prev, prev_surf.z) * prev_depth;
+        vp.v = normalize(pass.previous[0].xyz - vp.p);
+        vec3 pface = lt2_unfold(unpackSnorm2x16(prev_surf.x));
+        float pfv = dot(pface, vp.v);
+        if (pfv < 0.0)
+            pface = wf_surf_two_sided(prev_surf) ? -pface : normalize(pface + vp.v * (0.02 - pfv));
+        vec3 pn = wf_unpack_bump16(prev_surf.w >> 16u);
+        float pnv = dot(pn, vp.v);
+        if (pnv <= 0.0)
+            pn = normalize(pn + vp.v * (0.02 - pnv));
+        if (dot(pn, pface) <= 0.0)
+            pn = pface;
+        vp.face = pface;
+        vp.n = pn;
+        vp.roughness = wf_surf_roughness(prev_surf);
+
+        float fM0 = float(M_curr);
+        float fM1 = float(prev_M);
+        float fMtot = fM0 + fM1;
+
+        float w0 = 0.0;
+        if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0)
+        {
+            float p1_of_0 = 0.0;
+            {
+                WfUnifiedEval ev_prev_of_0;
+                if (wf_unified_eval(vp, chosen_cls, chosen_idx_or_row, count, my_flashlight,
+                        unpackUnorm2x16(chosen_u_pack), ev_prev_of_0))
+                    p1_of_0 = ev_prev_of_0.target;
+            }
+            float denom0 = fM0 * chosen_target + fM1 * p1_of_0;
+            float pair0 = denom0 > 0.0 ? (fM0 * chosen_target / denom0) : 1.0;
+            float m0 = (fM0 + fM1 * pair0) / fMtot;
+            w0 = m0 * chosen_target * W_curr;
+        }
+
+        float w1 = 0.0;
+        WfUnifiedEval prev_ev = wf_unified_eval_zero();
+        if (prev_cls != WF_DI_CLASS_NONE && prev_W > 0.0 && !isinf(prev_W) && !isnan(prev_W))
+        {
+            vec2 prev_u = unpackUnorm2x16(prev_u_pack);
+            if (wf_unified_eval(v, prev_cls, prev_idx_or_row, count, my_flashlight, prev_u, prev_ev))
+            {
+                float pcap = (prev_cls == WF_DI_CLASS_SUN) ? max(4.0 * prev_ev.bound, 32.0)
+                    : ((prev_ev.flags & WF_UEV_FLAG_TRANSIENT) != 0u ? max(4.0 * prev_ev.bound, 24.0)
+                       : min(4.0 * prev_ev.bound, 16.0));
+                prev_W = min(prev_W, pcap / max(prev_ev.target, 1.0e-6));
+                float p1_self = prev_ev.target;
+                {
+                    WfUnifiedEval ev_prev_self;
+                    if (wf_unified_eval(vp, prev_cls, prev_idx_or_row, count, my_flashlight, prev_u, ev_prev_self))
+                        p1_self = ev_prev_self.target;
+                }
+                float denom1 = fM0 * prev_ev.target + fM1 * p1_self;
+                float m1 = denom1 > 0.0 ? ((fM1 / fMtot) * (fM1 * p1_self / denom1)) : 0.0;
+                w1 = m1 * prev_ev.target * prev_W;
+            }
+        }
+
+        bool picked_prev = false;
+        float comb_sum = w0 + w1;
+        M_curr = min(M_curr + prev_M, 16u);
+        if (comb_sum > 0.0 && !isinf(comb_sum) && !isnan(comb_sum))
+        {
+            if (w1 > 0.0 && (w0 <= 0.0 || wf_random(h) * comb_sum < w1))
+            {
+                chosen_cls = prev_cls;
+                chosen_payload = prev_payload;
+                chosen_u_pack = prev_u_pack;
+                chosen_target = prev_ev.target;
+                chosen_bound = prev_ev.bound;
+                chosen_transient = (prev_cls == WF_DI_CLASS_CHANGING) &&
+                    ((prev_ev.flags & WF_UEV_FLAG_TRANSIENT) != 0u);
+                picked_prev = true;
+                verified_clear = false;
+            }
+            W_curr = (chosen_target > 0.0) ? (comb_sum / chosen_target) : 0.0;
+        }
+        else
+        {
+            W_curr = 0.0;
+        }
+        if (isnan(W_curr) || isinf(W_curr))
+            W_curr = 0.0;
+
+        // Visibility ray 2: validate temporal winner so newly-occluded lights purge immediately.
+        if (picked_prev && W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE)
+        {
+            vec3 through = wf_unified_visible(v, origin, chosen_cls, prev_ev);
+            if (!(wf_luminance(through) > 0.0))
+            {
+                W_curr = 0.0;
+                chosen_cls = WF_DI_CLASS_NONE;
+                M_curr = 0u;
+            }
+            else
+                verified_clear = !any(greaterThan(abs(through - vec3(1.0)), vec3(0.001)));
+        }
+    }
+
+    if (W_curr > 0.0 && chosen_cls != WF_DI_CLASS_NONE && chosen_target > 0.0 &&
+        (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+    {
+        float res_cap = (chosen_cls == WF_DI_CLASS_SUN) ? max(4.0 * chosen_bound, 32.0)
+            : (chosen_transient ? max(4.0 * chosen_bound, 24.0) : min(4.0 * chosen_bound, 16.0));
+        if (W_curr * chosen_target > res_cap)
+            W_curr = res_cap / chosen_target;
+    }
+
+    bool valid_out = (W_curr > 0.0) && (chosen_cls != WF_DI_CLASS_NONE);
+    uint out_x = valid_out ? ((chosen_cls << 30u) | (chosen_payload & 0x3FFFFFFFu)) : 0u;
+    uint out_w = (M_curr & 0xFFFFu)
+        | ((valid_out && verified_clear) ? WF_DI_RES_FLAG_VERIFIED : 0u)
+        | ((valid_out && chosen_transient) ? WF_DI_RES_FLAG_TRANSIENT : 0u);
+    imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], pixel,
+        uvec4(out_x, chosen_u_pack, floatBitsToUint(valid_out ? W_curr : 0.0), out_w));
+}

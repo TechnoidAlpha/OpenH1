@@ -390,7 +390,9 @@ symbols in this file:
 #include "party.h" /* port: port/linux/game/party_menu.inc */
 #include "matchmaking.h" /* port: port/linux/game/matchmaking.c */
 #include "perf_overlay.h" /* port: port/linux/game/perf_overlay.c */
+#include "photo_mode.h" /* port: photo mode */
 #include "benchmark.h" /* port: port/linux/game/benchmark.c */
+#include "visual_setup.h" /* port: port/linux/game/visual_setup.c */
 #include "network_aim_assist.h" /* port: port/linux/game/network_aim_assist.c */
 #include "network_shield_effects.h" /* port: port/linux/game/network_shield_effects.c */
 #include "network_riding_map.h" /* port: port/linux/game/network_riding_map.c */
@@ -1411,6 +1413,9 @@ void set_window_camera_values(
 	window->rasterizer_camera.z_near = rasterizer_globals.near_clip_distance;
 	/* port: display.draw_distance (far_clip.c) */
 	window->rasterizer_camera.z_far = render_far_clip_distance(window->local_player_index);
+	/* port: photo mode */
+	if (photo_mode_active() && window->local_player_index != NONE)
+		photo_mode_apply_camera(window);
 	if (!debug_render_freeze)
 		window->render_camera = window->rasterizer_camera;
 
@@ -4635,12 +4640,17 @@ void main_loop(
 			network_test_update(main_globals.main_menu_scenario_loaded, main_globals.seconds_elapsed);
 			/* port: debug.rt_export, a moment as a scene folder (port/linux/game/rt_export.c) */
 			rt_export_frame(main_globals.main_menu_scenario_loaded, &global_screenshot_count.windows[0].rasterizer_camera);
+			/* port: photo mode */
+			photo_mode_update();
 			/* port: a demo asked for played, and the end of one
 			(port/linux/game/demo.c) */
 			demo_frame(main_globals.main_menu_scenario_loaded, main_globals.seconds_elapsed);
 			/* port: the built-in benchmark, begun, measured and its results
 			shown (port/linux/game/benchmark.c) */
 			benchmark_frame(main_globals.main_menu_scenario_loaded);
+			/* port: the first-run graphics preset picker, shown once over the
+			main menu (port/linux/game/visual_setup.c) */
+			visual_setup_frame(main_globals.main_menu_scenario_loaded);
 			/* port: Basic Training's game started, its skip buttons
 			(port/linux/game/basic_training.c) */
 			basic_training_update(main_globals.main_menu_scenario_loaded, main_globals.seconds_elapsed);

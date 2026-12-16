@@ -445,13 +445,20 @@ static void blur(const float *in, float *out, float *work, long width, long heig
 
 		for (x = 0; x < width + 2 * radius; x++)
 			row[x] = line[reflect(x - radius, width)];
-		for (x = 0; x < width; x++)
 		{
-			float total = 0.0f;
+			float center_w = kernel[radius];
 
-			for (k = 0; k <= 2 * radius; k++)
-				total += kernel[k] * row[x + k];
-			target[x] = total;
+			for (x = 0; x < width; x++)
+				target[x] = center_w * row[x + radius];
+			for (k = 0; k < radius; k++)
+			{
+				float weight = kernel[k];
+				const float *a = row + k;
+				const float *b = row + (2 * radius - k);
+
+				for (x = 0; x < width; x++)
+					target[x] += weight * (a[x] + b[x]);
+			}
 		}
 	}
 	for (y = 0; y < height; y++)
@@ -477,31 +484,49 @@ static void extreme_filter(const float *in, float *out, float *work, long width,
 	long x, y, k;
 
 	for (y = 0; y < height; y++)
+	{
+		const float *src = in + y * width;
+		float *dst = work + y * width;
+
 		for (x = 0; x < width; x++)
 		{
-			float value = in[y * width + x];
+			float value = src[x];
 
 			for (k = -radius; k <= radius; k++)
 			{
-				float other = in[y * width + reflect(x + k, width)];
+				float other = src[reflect(x + k, width)];
 
 				value = most ? (other > value ? other : value) : (other < value ? other : value);
 			}
-			work[y * width + x] = value;
+			dst[x] = value;
 		}
+	}
 	for (y = 0; y < height; y++)
-		for (x = 0; x < width; x++)
+	{
+		float *dst = out + y * width;
+
+		memcpy(dst, work + y * width, (size_t)width * sizeof(*dst));
+		for (k = -radius; k <= radius; k++)
 		{
-			float value = work[y * width + x];
+			const float *src;
 
-			for (k = -radius; k <= radius; k++)
+			if (!k)
+				continue;
+			src = work + reflect(y + k, height) * width;
+			if (most)
 			{
-				float other = work[reflect(y + k, height) * width + x];
-
-				value = most ? (other > value ? other : value) : (other < value ? other : value);
+				for (x = 0; x < width; x++)
+					if (src[x] > dst[x])
+						dst[x] = src[x];
 			}
-			out[y * width + x] = value;
+			else
+			{
+				for (x = 0; x < width; x++)
+					if (src[x] < dst[x])
+						dst[x] = src[x];
+			}
 		}
+	}
 }
 
 /* Pillow's bicubic (a = -0.5) */
@@ -1669,21 +1694,55 @@ static void *build_thread(void *context)
 	for (;;)
 	{
 		const char *path = NULL;
+		long best_cover = 0;
 
-		/* the next map: the first not tried of the first effect still wanted
-		(one with none left is not made) */
-		for (effect = 0; effect < effect_count() && !path; effect++)
+		/* Greedy set cover: pick the untried map that serves the most pending
+		 * effects (e.g. d20.map covers all 19 effects in a single inflate
+		 * instead of inflating putput.map, damnation.map, and d20.map). */
+		for (effect = 0; effect < effect_count(); effect++)
 		{
 			long index;
+			int any = 0;
 
 			if (!state.pending[effect])
 				continue;
-			for (index = 0; index < MAXIMUM_EFFECT_MAPS && (path = map_path_at(effect, index)) != NULL; index++)
-				if (!state.tried[effect][index])
+			for (index = 0; index < MAXIMUM_EFFECT_MAPS; index++)
+			{
+				const char *candidate = map_path_at(effect, index);
+
+				if (!candidate)
 					break;
-			if (index >= MAXIMUM_EFFECT_MAPS)
-				path = NULL;
-			if (!path)
+				if (state.tried[effect][index])
+					continue;
+				any = 1;
+				{
+					long cover = 0, other_e, other_i;
+
+					for (other_e = 0; other_e < effect_count(); other_e++)
+					{
+						if (!state.pending[other_e])
+							continue;
+						for (other_i = 0; other_i < MAXIMUM_EFFECT_MAPS; other_i++)
+						{
+							const char *p = map_path_at(other_e, other_i);
+
+							if (!p)
+								break;
+							if (!state.tried[other_e][other_i] && !strcmp(p, candidate))
+							{
+								cover++;
+								break;
+							}
+						}
+					}
+					if (cover > best_cover)
+					{
+						best_cover = cover;
+						path = candidate;
+					}
+				}
+			}
+			if (!any)
 			{
 				platform_log("hd effects: %s not made: no map of it has its stock bitmap", hd_effects_embedded[effect].name);
 				effect_finish(&state, effect, 0);

@@ -12,6 +12,7 @@ forgetting.
 
 #include "../xgpu_vulkan_lt2_lights_grid.h"
 #include "../lt/scene_records.glsl"
+#include "../../game/lt_lights_inputs.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -159,6 +160,171 @@ static void check_reach(const char *what)
 	if (missing)
 		printf("%s: %d lights missing from their points' lists\n", what, missing);
 	CHECK(missing == 0);
+}
+
+/* The two lamps around b30's south-gate panel are instances of the same generic
+light. Exercise the guest's actual record builder and both Vulkan source tables. */
+static void gate_fixtures(void)
+{
+	struct lt_inputs game = { 0 };
+	struct lt_input_light placed[3] = { 0 };
+	struct lt2_lights_input input;
+	const float expected[3] = { 0.12238134f, 0.12654023f, 0.07406721f };
+	const float tag = 0.03183099f; /* 0.1 white / pi */
+	int i, channel, mode;
+
+	game.light_count = 3;
+	for (i = 0; i < 3; i++)
+	{
+		struct lt_input_light *p = &placed[i];
+		p->key[0] = 30u + (unsigned)i;
+		p->key[1] = ((unsigned)XGPU_LT_LIGHT_SOURCE_FIXTURE << 24) | (1u << 8);
+		p->position[0] = 13.1383f;
+		p->position[1] = i == 0 ? -22.8815f : i == 1 ? -21.0643f : -12.0f;
+		p->position[2] = 11.0f;
+		p->axis[0] = 1.0f;
+		p->radius = sqrtf(tag / 0.0005f);
+		p->color[0] = p->color[1] = p->color[2] = powf(tag, 1.0f / 2.2f);
+		if (i < 2)
+		{
+			p->fixture.color[0] = 196.0f / 255.0f;
+			p->fixture.color[1] = 199.0f / 255.0f;
+			p->fixture.color[2] = 156.0f / 255.0f;
+			p->fixture.intensity = 0.5f;
+		}
+	}
+	CHECK(lt_lights_build_list(&game, placed, list, 3) == 3);
+	lt2_lights_reset(&lights);
+	for (i = 0; i < 3; i++)
+	{
+		CHECK(((list[i].flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT) != 0) == (i < 2));
+		for (channel = 0; channel < 3; channel++)
+			CHECK(fabsf(list[i].power[channel] - tag) < 1e-6f);
+		bits[i] = SCENE_LIGHT_NEW;
+		row_of(i, &list[i]);
+	}
+	input_make(&input, 3, 3, 1);
+	for (mode = 0; mode < 3; mode++)
+	{
+		input.path_traced = mode == 1;
+		lt2_lights_frame(&lights, &input);
+		CHECK(lights.still_count == 3 && lights.changing == 3);
+		for (i = 0; i < 3; i++)
+		{
+			int placed_power = input.path_traced && i < 2;
+			float reach = placed_power ? 15.9085f : placed[i].radius;
+			CHECK(fabsf(lights.rows[LT2_LIGHT_ROW_STILL + i][0][3] - reach) < 1e-4f);
+			for (channel = 0; channel < 3; channel++)
+			{
+				float value = placed_power ? expected[channel] : tag;
+				CHECK(fabsf(lights.rows[LT2_LIGHT_ROW_STILL + i][1][channel] - value) < 1e-6f);
+				CHECK(fabsf(lights.rows[lights.changing_row + i][1][channel] - value) < 1e-6f);
+			}
+		}
+	}
+	lt2_lights_free(&lights);
+}
+
+static void changing_proposals(void)
+{
+	struct lt2_lights_input input;
+	struct lt2_lights_words uploads[4];
+	const uint32_t *entry = lights.grid[0][0], *slots, *cdf;
+	uint32_t before = 0, mass[4] = { 0 }, first_mass, order[4];
+	int i;
+
+	lt2_lights_reset(&lights);
+	for (i = 0; i < 4; i++)
+	{
+		struct xgpu_stream_lt_light *light = record(i, XGPU_LT_LIGHT_POINT, 0.5f + i * 0.5f, 1, 1, 8);
+		light->power[0] = light->power[1] = light->power[2] = (float)(1 << i);
+		bits[i] = SCENE_LIGHT_NEW;
+		row_of(i, light);
+	}
+	list[3].flags = XGPU_LT_LIGHT_FLASHLIGHT;
+	input_make(&input, 4, 4, 1);
+	lt2_lights_frame(&lights, &input);
+	input.path_traced = 1;
+	lt2_lights_frame(&lights, &input);
+	CHECK(entry[1] == 4 && entry[3] >= 9);
+	if (entry[1] != 4 || entry[3] < 9)
+		goto done;
+	slots = lights.lists + entry[2];
+	cdf = slots + 4;
+	memcpy(order, slots, sizeof(order));
+	for (i = 0; i < 4; i++)
+	{
+		mass[i] = cdf[i] - before;
+		before = cdf[i];
+	}
+	CHECK(cdf[4] == slots[0] && lights.slots[slots[0]].id[0] == list[3].id[0]);
+	CHECK(mass[0] == 0 && mass[1] > mass[2] && mass[2] > mass[3] && mass[3] > 0);
+	CHECK(before == (1u << 31));
+	first_mass = mass[1];
+	(void)lt2_lights_list_regions(&lights, uploads, 4);
+	lights.lists_grown = 0;
+	/* Only the brightest sampled light changes power; it keeps its slot
+	and rank. The uploaded probabilities must track the new power. */
+	list[2].power[0] = list[2].power[1] = list[2].power[2] = 6.0f;
+	lt2_lights_frame(&lights, &input);
+	slots = lights.lists + entry[2];
+	cdf = slots + 4;
+	CHECK(!memcmp(order, slots, sizeof(order)));
+	CHECK(cdf[0] == 0 && cdf[1] > first_mass && cdf[3] == (1u << 31));
+	CHECK(lt2_lights_list_regions(&lights, uploads, 4) > 0);
+done:
+	lt2_lights_free(&lights);
+}
+
+/* PT mode lifts the 128-row classic dynamic-light block cap and bins distant
+open-valley lights (e.g. x = 180 wu) into the expanded 128x128x64 grid. */
+static void pt_beyond_classic_cap(void)
+{
+	struct lt2_lights_input input;
+	static int slots[LISTED_MOST];
+	float p[3] = { 180.0f, 0.0f, 1.0f };
+	int i, count;
+
+	lt2_lights_reset(&lights);
+	for (i = 0; i < 160; i++)
+	{
+		float x = i < 128 ? 2.0f + 0.5f * (float)i :
+			i < 159 ? -10.0f - 0.5f * (float)(i - 128) : 180.0f;
+		float range = i == 159 ? 12.0f : 8.0f;
+		struct xgpu_stream_lt_light *light = record(i, XGPU_LT_LIGHT_POINT, x, 0.0f, 1.0f, range);
+
+		light->id[0] = 90000u + (uint32_t)i;
+		light->id[1] = (uint32_t)XGPU_LT_LIGHT_SOURCE_GAME << 24;
+		light->power[0] = light->power[1] = light->power[2] = i == 159 ? 5.0f : 1.0f;
+		bits[i] = SCENE_LIGHT_NEW;
+		if (i < 128)
+			row_of(i, light);
+	}
+	/* Classic (non-PT) still respects the 128-row block cap */
+	input_make(&input, 160, 128, 70);
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.changing == 128);
+	CHECK(lt2_lights_at(&lights, p, slots, LISTED_MOST) == 0);
+
+	/* PT ingests all 160 lights and bins the x = 180 wu light into the 128x128x64 grid */
+	input_make(&input, 160, 128, 71);
+	input.path_traced = 1;
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.changing == 160);
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
+	CHECK(count == 1 && lights.slots[slots[0]].id[0] == list[159].id[0]);
+
+	/* skip_grid + rebuild_cpu fallback round-trip */
+	input.skip_grid = 1;
+	list[159].position[0] = list[159].emitter[0] = 184.0f;
+	lt2_lights_frame(&lights, &input);
+	CHECK(lights.grid_dirty == 1 && lights.cells_made == 0);
+	lt2_lights_rebuild_cpu(&lights);
+	p[0] = 184.0f;
+	count = lt2_lights_at(&lights, p, slots, LISTED_MOST);
+	CHECK(count == 1 && lights.slots[slots[0]].id[0] == list[159].id[0]);
+
+	lt2_lights_free(&lights);
 }
 
 int main(void)
@@ -805,6 +971,9 @@ int main(void)
 		lt2_lights_free(&lights);
 	}
 
+	gate_fixtures();
+	changing_proposals();
+	pt_beyond_classic_cap();
 	if (failures)
 		printf("%d failures\n", failures);
 	else

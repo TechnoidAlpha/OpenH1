@@ -48,6 +48,8 @@ whose sky is the sky tag's) the sky map as
 xgpu_vulkan_lt_sky_frame last made it whole (lt/sky.glsl's layout), NULL
 none (no map, or one not whole: a draw of it not drawn) */
 struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_image(void);
+/* 1024x1024 RGBA16F octahedral sky radiance map with hardware mip chain (LT2_IMAGE_SKY_MIP), NULL none */
+struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_mip_image(void);
 /* the lighting's pipelines (lt2's, the sky map's, the scene's own kernels')
 asked for as the map's are made, so that the compilers make them while it
 loads, not at its first lit frame; nothing with the lighting off */

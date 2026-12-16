@@ -30,13 +30,32 @@ layout(local_size_x = 256) in;
 #define ANGLE_FIRST 0.01
 
 shared float sums[256];
+shared vec3 rgb_sums[256];
 shared float structure[ANGLES][256];
 shared float moments[2][256];
+
+// PT can measure the cube directly from the ray hit set as soon as it is
+// resident. Match the 64-texel face mip used by the reflection pass.
+vec3 cube_colour(vec3 d, uint slot, float level)
+{
+    return own.cube.y != 0u ? clamp(textureLod(lt2_gel_cubes[nonuniformEXT(slot)], d, level).rgb, 0.0, 1.0) :
+        lt2_scale_cube(d);
+}
 
 void main()
 {
     uint thread = gl_LocalInvocationID.x;
+    uint slot = own.cube.y != 0u ? own.cube.x : table.words[LT2_EVAL_WORDS(own.cube.x) + LT2_EVAL_CUBE_SLOT];
+    float level = 0.0;
+    if (own.cube.y != 0u)
+    {
+        if (slot == 0u || slot >= HIT_TEXTURES)
+            return;
+        int side = textureSize(lt2_gel_cubes[nonuniformEXT(slot)], 0).x;
+        level = clamp(ceil(log2(float(side) / 64.0)), 0.0, float(textureQueryLevels(lt2_gel_cubes[nonuniformEXT(slot)]) - 1));
+    }
     float sum = 0.0, first = 0.0, second = 0.0;
+    vec3 rgb_sum = vec3(0.0);
     float differences[ANGLES];
     for (int a = 0; a < ANGLES; a++)
         differences[a] = 0.0;
@@ -45,8 +64,10 @@ void main()
         float z = 1.0 - (2.0 * float(k) + 1.0) / float(DIRECTIONS), r = sqrt(max(1.0 - z * z, 0.0));
         float phi = 2.39996323 * float(k);
         vec3 d = vec3(r * cos(phi), r * sin(phi), z);
-        vec3 c = lt2_scale_cube(d);
-        sum += lt2_scale_luminance(pow(c, vec3(2.2)));
+        vec3 c = cube_colour(d, slot, level);
+        vec3 c_lin = pow(c, vec3(2.2));
+        sum += lt2_scale_luminance(c_lin);
+        rgb_sum += c;
         float seen = lt2_scale_luminance(c);
         first += seen;
         second += seen * seen;
@@ -58,11 +79,12 @@ void main()
         for (int a = 0; a < ANGLES; a++)
         {
             float t = ANGLE_FIRST * exp2(float(a));
-            float there = lt2_scale_luminance(lt2_scale_cube(d * cos(t) + across * sin(t)));
+            float there = lt2_scale_luminance(cube_colour(d * cos(t) + across * sin(t), slot, level));
             differences[a] += (seen - there) * (seen - there);
         }
     }
     sums[thread] = sum;
+    rgb_sums[thread] = rgb_sum;
     moments[0][thread] = first;
     moments[1][thread] = second;
     for (int a = 0; a < ANGLES; a++)
@@ -73,6 +95,7 @@ void main()
         if (thread < half_width)
         {
             sums[thread] += sums[thread + half_width];
+            rgb_sums[thread] += rgb_sums[thread + half_width];
             moments[0][thread] += moments[0][thread + half_width];
             moments[1][thread] += moments[1][thread + half_width];
             for (int a = 0; a < ANGLES; a++)
@@ -80,10 +103,10 @@ void main()
         }
         barrier();
     }
-    uint slot = table.words[LT2_EVAL_WORDS(own.cube.x) + LT2_EVAL_CUBE_SLOT];
     if (thread != 0u || slot == 0u || slot >= LT2_SCALE_CUBE_SLOTS)
         return;
-    SCALE[LT2_SCALE_CUBE_MEANS + slot] = floatBitsToUint(sums[0] / float(DIRECTIONS));
+    if (own.cube.y == 0u)
+        SCALE[LT2_SCALE_CUBE_MEANS + slot] = floatBitsToUint(sums[0] / float(DIRECTIONS));
     // (the correlation angle: where S first reaches the variance, between the angles about it in log t)
     float mean = moments[0][0] / float(DIRECTIONS);
     float variance = max(moments[1][0] / float(DIRECTIONS) - mean * mean, 0.0);
@@ -106,6 +129,27 @@ void main()
     }
     float alpha = angle / 1.665 / 1.41421356;
     float roughness = variance > 1.0e-6 ? clamp(sqrt(alpha), 0.0, 1.0) : 1.0;
+    if (own.cube.y != 0u && variance > 1.0e-6)
+    {
+        // Halo 1's 32x32/64x64 painted sky/room cubemaps have inherently smooth gradients,
+        // inflating angular-correlation roughness to ~0.35-0.48 even on polished chrome,
+        // visors, weapons, and Covenant hulls. Gently sharpen glossy PT model cubemaps
+        // while preserving satin/rubber gloves and keeping chrome/visors crisp.
+        roughness = mix(roughness * 0.55, roughness, smoothstep(0.14, 0.50, roughness));
+    }
     // (0 is "not measured": a measured mirror is the least above it)
-    SCALE[LT2_SCALE_CUBE_BLURS + slot] = floatBitsToUint(max(roughness, 1.0e-3));
+    SCALE[(own.cube.y != 0u ? 0u : LT2_SCALE_CUBE_BLURS) + slot] = floatBitsToUint(max(roughness, 1.0e-3));
+    if (own.cube.y != 0u)
+    {
+        // Pack normalized hue and chromaticity weight in perceptual gamma space for strongly
+        // tinted Covenant metallic cubemaps (Ghost, Banshee, Wraith, Covenant hulls) while
+        // leaving neutral/subtle cool-slate cubemaps (sat < 0.42) completely untinted.
+        vec3 mean_rgb = max(rgb_sums[0] / float(DIRECTIONS), vec3(0.0));
+        float mx = max(mean_rgb.r, max(mean_rgb.g, mean_rgb.b));
+        float mn = min(mean_rgb.r, min(mean_rgb.g, mean_rgb.b));
+        float sat = mx > 1.0e-4 ? (mx - mn) / mx : 0.0;
+        vec3 hue = mx > 1.0e-4 ? max(clamp(mean_rgb / mx, 0.0, 1.0), vec3(0.25)) : vec3(1.0);
+        float weight = smoothstep(0.42, 0.72, sat);
+        SCALE[HIT_TEXTURES + slot] = packUnorm4x8(vec4(hue, weight));
+    }
 }

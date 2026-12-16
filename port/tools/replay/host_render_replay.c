@@ -915,7 +915,7 @@ static int recording_load(const char *path)
 
 static int memory_make(void)
 {
-	const struct xgpu_stream_ring *ring = &recording.header.ring;
+	const struct host_render_record_ring *ring = &recording.header.ring;
 	uint64_t pages;
 
 	page_size = (size_t)sysconf(_SC_PAGESIZE);
@@ -1770,7 +1770,7 @@ play is written to the ring as the recording has it, then changed here:
 The jitter stays the frame's (it is in its projection). */
 static struct
 {
-	int active, reset;
+	int active, reset, pt_mean;
 	/* the play (0 the frame as recorded, played exactly) */
 	uint32_t play;
 } hold;
@@ -1799,13 +1799,13 @@ static void hold_patch(unsigned char *bytes, const struct record *record)
 			for (row = 0; row < 4; row++)
 				for (column = 0; column < 4; column++)
 					motion->pass.reproject[row][column] = row == column ? 1.0f : 0.0f;
-			motion->pass.motion[3] = hold.reset && hold.play == 1 ? 0.0f : 1.0f;
+			motion->pass.motion[3] = hold.pt_mean || (hold.reset && hold.play == 1) ? 0.0f : 1.0f;
 		}
 		else if (motion->phase == XGPU_MOTION_UPSCALE)
 		{
 			struct xgpu_temporal_pass *temporal = (void *)&motion->pass;
 
-			temporal->reset = hold.reset && hold.play == 1;
+			temporal->reset = hold.pt_mean || (hold.reset && hold.play == 1);
 		}
 	}
 	else if (record->type == XGPU_STREAM_FRAME_END && record->bytes >= offsetof(struct xgpu_stream_frame_end, clock_low))
@@ -3462,6 +3462,8 @@ static void serve_info(struct text *text)
 		TEXT(text, ",\"rt_frames\"");
 	if (platform->view_read && platform->read_target)
 		TEXT(text, ",\"rt_view\"");
+	if (platform->pt_mean_begin && platform->pt_mean_end)
+		TEXT(text, ",\"pt_mean\"");
 	if (platform->read_halves && platform->shaders_reload)
 		TEXT(text, ",\"halves\"");
 	TEXT(text, "]");
@@ -4126,6 +4128,7 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 {
 	const char *directory = request_string(request, "dir"), *error = NULL;
 	int qoi = request_qoi(request), first = 1, halves = request_true(request, "halves");
+	int pt_mean = request_true(request, "pt_mean");
 	/* (a hold ended once the bake is whole: tools/lt2_classic_drift.py's bake, made before the measured frames) */
 	int until_baked = request_true(request, "until_baked") && platform->lt2_baked, baked = 0;
 	int inline_reply = request_true(request, "inline") || !directory, compress = request_true(request, "compress");
@@ -4135,7 +4138,7 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	after the first, each without the lighting's restart: lt2's views of one held moment, tools/lt2_classic_drift.py's) */
 	const char *switch_env = request_string(request, "switch_env");
 	struct rt_measure measure;
-	uint32_t n, plays, k, measured_from;
+	uint32_t n, plays, k, measured_from, mean_plays = 0;
 
 	memset(&measure, 0, sizeof(measure));
 	if (!request_number(request, "n", &number) || number < 0)
@@ -4147,9 +4150,17 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	request_number(request, "count", &count);
 	request_number(request, "hold", &held);
 	request_number(request, "warm", &warm);
+	if (pt_mean)
+		last = held;
 	request_number(request, "last", &last);
 	request_number(request, "every", &every);
 	request_number(request, "switch_every", &switch_every);
+	if (pt_mean && (!(held >= 1 && held <= 100000 && held == floor(held)) || switch_env || until_baked ||
+		!platform->pt_mean_begin || !platform->pt_mean_end))
+	{
+		reply_error(text, "pt_mean requires a fixed hold on a backend with a scene-linear PT reference");
+		return;
+	}
 	if (switch_env && (!held || switch_every < 1 || !platform->lt_settings_changed))
 	{
 		reply_error(text, "switch_env: a hold, switch_every 1 or more and a backend whose settings change");
@@ -4181,6 +4192,9 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 	hold.active = 0;
 	/* (always from the start: the histories the game's, whatever was played before) */
 	play_inexact = 1;
+	/* The seek may draw many frames. Begin the mean only on a repeat of the requested frame. */
+	if (pt_mean)
+		error = frame_play_as(n, 0, 0, 1);
 	text_printf(text, "{\"ok\":true,\"n\":%u,\"mode\":\"%s\",\"plays\":%u,\"warm\":%d", n, held ? "hold" : "frames",
 		plays, warm < 0 ? -1 : (int)warm);
 	TEXT(text, ",\"pictures\":[");
@@ -4222,7 +4236,13 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 			}
 		}
 
-		if (k == 1 || !held)
+		if (pt_mean && measured)
+		{
+			/* The current image will already be the mean. Old TAA/upscaler frames contain earlier partial means. */
+			hold.pt_mean = 1;
+			platform->pt_mean_begin(k - measured_from + 1);
+		}
+		if (!pt_mean && (k == 1 || !held))
 		{
 			/* (frame n+k-1 played exactly, after the one before it) */
 			uint32_t frame = held ? n : n + k - 1;
@@ -4255,6 +4275,18 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 			pixels = hold_play(n, k, wanted || measured, &width, &height);
 			halves_read.wanted = 0;
 		}
+		if (pt_mean && measured)
+		{
+			hold.pt_mean = 0;
+			mean_plays = platform->pt_mean_end();
+			if (mean_plays != k - measured_from + 1)
+			{
+				if (pixels != kept.pixels)
+					free(pixels);
+				error = "pt_mean requires exactly one source-lit raw PT reference view on every measured play";
+				break;
+			}
+		}
 		if (ring->error)
 			error = "the stream stopped";
 		if (until_baked && k < plays && platform->lt2_baked())
@@ -4269,7 +4301,10 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 			continue;
 		}
 		if (measured && rt_frames_each && rt_frames_each(k, measured_from, plays))
+		{
 			plays = k;
+			wanted |= pt_mean;
+		}
 		if (measured && !rt_measure_add(&measure, pixels, width, height, k))
 			error = "the plays' pictures differ in size";
 		if (wanted)
@@ -4337,6 +4372,8 @@ static void serve_rt_frames(struct text *text, const struct request *request)
 		text_printf(text, ",\"baked\":%s", baked || platform->lt2_baked() ? "true" : "false");
 	if (until_baked)
 		text_printf(text, ",\"baked_at\":%u", plays);
+	if (pt_mean)
+		text_printf(text, ",\"pt_mean_plays\":%u", mean_plays);
 	rt_measure_json(text, &measure, request);
 	text_printf(text, ",\"width\":%u,\"height\":%u,\"ms\":%.1f}", measure.width, measure.height,
 		(seconds_now() - started) * 1000.0);
@@ -5205,6 +5242,8 @@ static const char *const record_type_names[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_WORLD_AO_INSTANCES] = "world_ao_instances", [XGPU_STREAM_MARK_STRING] = "mark_string",
 	[XGPU_STREAM_MARK_VIEW] = "mark_view", [XGPU_STREAM_MARK_OWNER] = "mark_owner",
 	[XGPU_STREAM_DYNAMIC_LIGHTS_CHANGE] = "dynamic_lights_change",
+	[XGPU_STREAM_WORLD_RT_KEYFRAMES] = "world_rt_keyframes",
+	[XGPU_STREAM_PHOTO_MODE] = "photo_mode",
 };
 
 /* the frame just played (n) played again, its CPU time measured into cpu
@@ -6117,9 +6156,16 @@ int host_render_replay_main(int argc, char *argv[], const struct host_render_rep
 	/* the ring's header, as it was when the recording began */
 	ring = host_pointer(recording.header.ring_address);
 	pages_mark(recording.header.ring_address, sizeof(*ring), 0);
-	*ring = recording.header.ring;
+	memset(ring, 0, sizeof(*ring));
+	ring->magic = recording.header.ring.magic;
 	/* (a recording of the stream's 21 is a stream of 22 without marks) */
 	ring->version = XGPU_STREAM_VERSION;
+	ring->header_size = (uint32_t)sizeof(*ring);
+	ring->buffer = recording.header.ring.buffer;
+	ring->size = recording.header.ring.size;
+	ring->frames_in_flight = recording.header.ring.frames_in_flight;
+	ring->visibility = recording.header.ring.visibility;
+	ring->pipelines = recording.header.ring.pipelines;
 	ring->committed = ring->released = written = recording.records[0].position;
 	ring->error = 0;
 	if (host_render_stream_open(recording.header.ring_address))

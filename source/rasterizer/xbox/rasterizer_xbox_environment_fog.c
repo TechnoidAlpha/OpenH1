@@ -188,7 +188,8 @@ enum
 enum
 {
 	MAXIMUM_ENVIRONMENT_FOG_SCREEN_LAYERS = 4,
-	MAXIMUM_ENVIRONMENT_FOG_SCREEN_OPAQUE_MODELS = 128,
+	/* port: raised from the Xbox's 128 (halo_port_capacity.h) */
+	MAXIMUM_ENVIRONMENT_FOG_SCREEN_OPAQUE_MODELS = HALO_PORT_MAXIMUM_ENVIRONMENT_FOG_SCREEN_OPAQUE_MODELS,
 };
 
 enum
@@ -448,7 +449,7 @@ boolean rasterizer_environment_fog_screen_initialize(
 
 	opaque_model_submit_parameters =
 		debug_malloc(
-			0x5000,
+			MAXIMUM_ENVIRONMENT_FOG_SCREEN_OPAQUE_MODELS * sizeof(struct transparent_geometry_group),
 			FALSE,
 			"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_environment_fog.c",
 			0xF8);

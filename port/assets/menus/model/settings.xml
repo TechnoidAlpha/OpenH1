@@ -88,6 +88,11 @@
 			<choice shown="CLASSIC" value="classic"/>
 			<choice shown="CUSTOM" value="custom"/>
 		</row>
+		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="PATH TRACING" crumb="VIDEO › GRAPHICS" search="pathtracing raytracing" when="desktop+ray_queries android+ray_queries">
+			<help>Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS Ray Reconstruction or AMD FSR.</help>
+			<choice shown="ON" value="true"/>
+			<choice shown="OFF" value="false"/>
+		</row>
 		<row key="high_res_text" kind="choice" setting="display.high_res_text" label="HIGH-RES TEXT" crumb="VIDEO › GRAPHICS">
 			<help>Draws text and titles with sharp high-resolution fonts. Off draws the game's own.</help>
 			<choice shown="ON" value="true"/>
@@ -104,9 +109,6 @@
 		</row>
 		<row key="advanced_graphics" kind="link" label="ADVANCED GRAPHICS ›" crumb="VIDEO › GRAPHICS" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen">
 			<help>Render resolution, anti-aliasing, texture filtering, model detail, shadows, the lighting and the shields' glow, and smooth motion.</help>
-		</row>
-		<row key="experimental" kind="link" label="EXPERIMENTAL ›" crumb="VIDEO › GRAPHICS" when="desktop+ray_queries android+ray_queries" open="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/experimental/experimental_screen">
-			<help>Features still in progress, off by default: expect visual bugs and a lower frame rate.</help>
 		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this tab's settings back to their defaults. Nothing changes until OK."/>
 		<button key="button_ok" kind="ok" run="port settings ok" help="Keeps your changes, on every tab, and applies them."/>
@@ -683,16 +685,12 @@
 		<row key="mcc_packages" kind="link" label="MCC PACKAGES ›" crumb="MODS › MASTER CHIEF COLLECTION" open="main_menu/settings_select/player_setup/player_profile_edit/network_setup/mcc_packages/mcc_packages_screen">
 			<help>The Master Chief Collection's maps: finding them, their campaign missions and collections, and the copies downloaded from hosts.</help>
 		</row>
-		<section key="section_7" title="ADD-ONS" when="desktop"/>
-		<row key="dlss_addon" kind="link" label="NVIDIA DLSS ADD-ON ›" crumb="MODS › ADD-ONS" when="desktop+dlss_addon_installed+!vr" open="screens/dlss_addon">
-			<help>NVIDIA DLSS, installed from its own download under NVIDIA's license, in your own folder. Open it to see whether it runs, or to remove it.</help>
-		</row>
 		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this tab's settings back to their defaults. Nothing changes until OK."/>
 		<button key="button_ok" kind="ok" run="port settings ok" help="Keeps your changes, on every tab, and applies them."/>
 		<button key="button_cancel" kind="cancel" run="port settings cancel" help="Leaves Settings without keeping any change."/>
 	</screen>
 	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/advanced/advanced_graphics_screen" kind="settings" layout="page" geometry="tall" title="ADVANCED GRAPHICS">
-		<row key="render_resolution" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 full" when="computer+!temporal_metalfx+!temporal_dlss">
+		<row key="render_resolution" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 full" when="computer+!temporal_metalfx+!temporal_upscale">
 			<help>Full draws at your screen's resolution. Below 100% draws fewer pixels, scaled up sharply: a steadier frame rate. Above 100% draws more, scaled down: smoother, for over twice the work at 150%. Xbox draws 640x480.</help>
 			<choice shown="XBOX 640X480" value="original"/>
 			<choice shown="25%" value="0.25"/>
@@ -717,8 +715,8 @@
 			<choice shown="175%" value="1.75"/>
 			<choice shown="200%" value="2"/>
 		</row>
-		<row key="render_resolution_dlss" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 ultra perf balanced quality full" when="computer+temporal_dlss+!temporal_metalfx" same_place="true">
-			<help>Auto: with DLSS and ray-traced lighting, NVIDIA's pick for your screen (Quality to 1440p, Performance to 4K), else Full. Full draws at your screen's resolution. Xbox draws 640x480.</help>
+		<row key="render_resolution_dlss" kind="choice" setting="display.render_resolution" label="RENDER RESOLUTION" crumb="VIDEO › ADVANCED GRAPHICS" search_choices="xbox 640x480 ultra perf balanced quality full" when="computer+temporal_upscale+!temporal_metalfx" same_place="true">
+			<help>Auto: with FSR or DLSS, Quality (67%), or with Path Tracing scaled for your screen (Quality to 1440p, Performance to 4K); without an upscaler, Full. Full draws at your screen's resolution (DLAA / Native AA with an upscaler). Xbox draws 640x480.</help>
 			<choice shown="AUTO" value="0"/>
 			<choice shown="XBOX 640X480" value="original"/>
 			<choice shown="25%" value="0.25"/>
@@ -808,7 +806,7 @@
 			<choice shown="ULTRA" value="1024"/>
 		</row>
 		<row key="contact_shadows" kind="choice" setting="display.contact_shadows" label="CONTACT SHADOWS" crumb="VIDEO › ADVANCED GRAPHICS" search="shadows" when="desktop+contact_drawn+!vr android+contact_drawn+!vr">
-			<help>Adds fine shadows where characters and vehicles touch the ground and walls. Does nothing where Ray Traced Shadows are on, which already trace them.</help>
+			<help>Adds fine shadows where characters and vehicles touch the ground and walls.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
@@ -829,12 +827,11 @@
 			<choice shown="CLASSIC" value="classic"/>
 			<choice shown="ENHANCED" value="enhanced"/>
 		</row>
-		<row key="ambient_occlusion" kind="choice" setting="display.ambient_occlusion" label="AMBIENT OCCLUSION" crumb="VIDEO › ADVANCED GRAPHICS" search="ao ssao" search_choices="world ray traced" when="desktop android" enabled="!rt_lighting_on">
-			<help>World: soft shade where characters, vehicles and scenery meet the level and each other, from the level's shape; the levels keep their own lighting. Ray Traced: the shade of characters and vehicles traced by the graphics card, where it can (else World).</help>
-			<note>Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion.</note>
+		<row key="ambient_occlusion" kind="choice" setting="display.ambient_occlusion" label="AMBIENT OCCLUSION" crumb="VIDEO › ADVANCED GRAPHICS" search="ao ssao" search_choices="world" when="desktop android" enabled="!rt_lighting_on">
+			<help>World: soft shade where characters, vehicles and scenery meet the level and each other, from the level's shape; the levels keep their own lighting.</help>
+			<note>Off while Path Tracing is on: it traces its own shadows and occlusion.</note>
 			<choice shown="OFF" value="off"/>
 			<choice shown="WORLD" value="world"/>
-			<choice shown="RAY TRACED" value="ray_traced"/>
 		</row>
 		<row key="shield_glow" kind="choice" setting="display.shield_glow" label="SHIELD GLOW" crumb="VIDEO › ADVANCED GRAPHICS">
 			<help>Shields light their surroundings as they flare, in the shield's own color. Online: the host's choice.</help>
@@ -1052,7 +1049,7 @@
 			<help>The performance overlay, the benchmark, and timings and logs of where each frame's time goes, for finding what slows the game down.</help>
 		</row>
 		<section key="section_8" title="UPSCALING" when="desktop android"/>
-		<row key="temporal_aa" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr" when="desktop+temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr android+temporal_upscale+!temporal_dlss+!dlss_addon_offer+!vr">
+		<row key="temporal_aa" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr" when="desktop+temporal_upscale+!temporal_dlss+!vr android+temporal_upscale+!temporal_dlss+!vr">
 			<help>AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="AMD FSR" value="fsr"/>
@@ -1067,12 +1064,6 @@
 			<help>Apple MetalFX builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.</help>
 			<choice shown="OFF" value="off"/>
 			<choice shown="APPLE METALFX" value="metalfx"/>
-		</row>
-		<row key="temporal_aa_dlss_get" kind="choice" setting="display.temporal_aa" label="UPSCALER" crumb="VIDEO › FRAME RATE &amp; SYNC" search_choices="amd fsr get dlss" when="desktop+temporal_upscale+dlss_addon_offer+!temporal_dlss+!vr" same_place="true">
-			<help>AMD FSR builds each frame from the frames before it: smooth edges, and a sharp picture at a Render Resolution below 100%. Get DLSS is NVIDIA DLSS, NVIDIA's own download (about 30 MB): select it to read its license and install it, for the next start.</help>
-			<choice shown="OFF" value="off"/>
-			<choice shown="AMD FSR" value="fsr"/>
-			<choice shown="GET DLSS" value="dlss"/>
 		</row>
 		<row key="temporal_aa_sharpness" kind="slider" setting="display.temporal_aa_sharpness" label="SHARPNESS" crumb="VIDEO › FRAME RATE &amp; SYNC" when="desktop+temporal_upscale+!vr desktop+temporal_metalfx+!vr android+temporal_upscale+!vr android+temporal_metalfx+!vr" enabled="!goat_menus !temporal_aa=off" least="0" most="1" step="0.05" typed_least="0" typed_most="1">
 			<help>How much AMD FSR or Apple MetalFX sharpens its picture, which offsets the softness of a Render Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.</help>
@@ -1098,27 +1089,10 @@
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>
-		<section key="section_16" title="RAY TRACING"/>
-		<row key="shadows" kind="choice" setting="display.shadows" label="RAY TRACED SHADOWS" crumb="VIDEO › FRAME RATE &amp; SYNC" search="shadows" when="desktop+ray_queries android+ray_queries" enabled="!rt_lighting_on">
-			<help>The shadows of characters and vehicles traced by the graphics card from their own shapes, soft at the edges, in the same place and darkness as the game's, which frees the processor's shadow work. Off draws them as the Xbox did.</help>
-			<note>Off while Ray-Traced Lighting is on: it traces its own shadows and occlusion.</note>
-			<choice shown="OFF" value="classic"/>
-			<choice shown="ON" value="ray_traced"/>
-		</row>
+		<section key="section_15" title="STARTUP"/>
 		<row key="movies" kind="choice" setting="display.movies" label="STARTUP MOVIES" crumb="VIDEO › FRAME RATE &amp; SYNC" search="intro">
 			<help>Plays the Xbox's intro movie as the game starts, and its attract movies on an idle main menu. Any button skips the intro.</help>
 			<note>They are the bink folder of your Xbox disc image, copied with the maps. Without them, put the disc's bink folder beside your maps folder.</note>
-			<choice shown="ON" value="true"/>
-			<choice shown="OFF" value="false"/>
-		</row>
-		<button key="button_defaults" kind="defaults" run="port settings defaults" help="Puts this page's settings back to their defaults."/>
-		<button key="button_ok" kind="ok" run="port settings keep" help="Saves your changes, on this page and every tab, and applies them."/>
-		<button key="button_cancel" kind="cancel" run="port settings page cancel" help="Goes back without these changes."/>
-	</screen>
-	<screen name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/frame_rate/experimental/experimental_screen" kind="settings" layout="page" geometry="tall" title="EXPERIMENTAL">
-		<section key="section_0" title="STILL IN PROGRESS" when="desktop android"/>
-		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="RAY-TRACED LIGHTING" crumb="VIDEO › EXPERIMENTAL" when="desktop+ray_queries android+ray_queries">
-			<help>Experimental: lighting traced from the level's own lights, the flashlight and the sun. Still in progress: expect visual bugs and a lower frame rate.</help>
 			<choice shown="ON" value="true"/>
 			<choice shown="OFF" value="false"/>
 		</row>

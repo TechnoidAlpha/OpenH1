@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Host server setup (docs/menu_screens.md): in place of the PC version's
+server_settings_screen (and Lobby's GAME SETTINGS) in the new menu engine.
+A single tall smooth-scrolling tabbed screen with goat_settings.xml's plate
+control-table pattern, consolidating Server, Voice & Chat, Map Share, Co-op,
+and all Gametype Rules/Player/Items/Vehicles/Team & HUD options into folder
+tabs with a live help panel and START GAME / BACK footer buttons.
+Its rows, bindings and actions are menu_functions.c's host_server_setup_menu.inc
+(row source host_setup.rows, host_setup.* bindings and host_setup actions). -->
+<screen name="host_server_setup" back="host_setup back" start="host_setup start" background="tall" keys="extended" band="40">
+	<header title="SERVER SETUP" detail="{host_setup.detail}" glow="ce" indent="48"/>
+	<tabs current="host_setup.tab" style="folder" keys="parts/arrow_sm">
+		<tab id="server" label="SERVER" do="host_setup tab server"/>
+		<tab id="voice" label="VOICE &amp; CHAT" if="host_setup.network" do="host_setup tab voice"/>
+		<tab id="map_share" label="MAP SHARE" if="host_setup.network" do="host_setup tab map_share"/>
+		<tab id="coop" label="CO-OP" if="host_setup.coop" do="host_setup tab coop"/>
+		<tab id="rules" label="RULES" if="host_setup.mp" do="host_setup tab rules"/>
+		<tab id="player" label="PLAYER" if="host_setup.mp" do="host_setup tab player"/>
+		<tab id="items" label="ITEMS" if="host_setup.mp" do="host_setup tab items"/>
+		<tab id="vehicles" label="VEHICLES" if="host_setup.mp" do="host_setup tab vehicles"/>
+		<tab id="team" label="TEAM &amp; HUD" if="host_setup.mp" do="host_setup tab team"/>
+	</tabs>
+	<table source="host_setup.rows" style="plate" scroll="pixel" badge="capsule" rest="none" fill="plasma" join="panel" indent="31" do="host_setup row" left="host_setup left" right="host_setup right" empty="{host_setup.empty}" wheel="goat.menu.wheel">
+		<column id="label" label="SETTING" kind="strong" width="200" grow="72" title-width="96" touch="12 7 200 0 72"/>
+		<column id="value" label="VALUE" kind="control" arrows="parts/arrow_sm" do="host_setup row" width="160" gap="16" grow="72" align="right" touch="212 7 140 72 72"/>
+	</table>
+	<panel style="plate" fill="plasma" scale="0.875">
+		<heading text="{host_setup.panel.title}" lines="2"/>
+		<text text="{host_setup.panel.meta}" lines="1" if="host_setup.panel.meta"/>
+		<text text="{host_setup.panel.help}" lines="10" touch-lines="5"/>
+	</panel>
+	<buttons style="frame">
+		<button key="y" label="START GAME" side="right" do="host_setup start"/>
+		<button key="back" label="BACK" side="right" do="host_setup back"/>
+	</buttons>
+</screen>

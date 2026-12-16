@@ -1,0 +1,102 @@
+// LT2_PT_SHARC_RESOLVE.COMP
+//
+// Per-frame resolve and stale-bucket eviction pass for the Secondary-Hit World-Space
+// Spatial Hash Radiance Cache (lt2_pt_sharc.glsl).
+// Dispatched with ceil(SHARC_BUCKETS / 64) = 4096 workgroups (local_size_x = 64).
+//
+// Push constants (LT2_OWN):
+//   own.params.x : bit 0 = clear_all (zero all buckets on camera cut / map load / lamp change)
+//   own.params.y : max_history (EMA history cap in frames; 0 uses SHARC_DEFAULT_MAX_HISTORY = 16)
+//   own.params.z : max_age (stale frames before eviction; 0 uses SHARC_DEFAULT_MAX_AGE = 32)
+//   own.params.w : reserved
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN uvec4 params;
+#include "lt2_common.glsl"
+#include "lt2_pt_sharc.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void sharc_clear_bucket(uint at)
+{
+    for (uint w = 0u; w < SHARC_WORDS_PER_BUCKET; ++w)
+        lt2_buffers[SHARC_BUF].words[at + w] = 0u;
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= SHARC_BUCKETS)
+        return;
+
+    uint at = i * SHARC_WORDS_PER_BUCKET;
+    if ((own.params.x & 1u) != 0u)
+    {
+        sharc_clear_bucket(at);
+        return;
+    }
+
+    uint k0 = lt2_buffers[SHARC_BUF].words[at + 0u];
+    if (k0 == 0u)
+        return;
+
+    if (lt2_buffers[SHARC_BUF].words[at + 1u] == 0u)
+    {
+        sharc_clear_bucket(at);
+        return;
+    }
+
+    uint n_new = lt2_buffers[SHARC_BUF].words[at + 5u];
+    uint resolved_bn = lt2_buffers[SHARC_BUF].words[at + 7u];
+    uint age = (resolved_bn >> 16u) & 0xFFu;
+    uint hist_n = (resolved_bn >> 24u) & 0xFFu;
+
+    uint max_h = own.params.y > 0u ? min(own.params.y, 255u) : SHARC_DEFAULT_MAX_HISTORY;
+    uint max_age = own.params.z > 0u ? min(own.params.z, 254u) : SHARC_DEFAULT_MAX_AGE;
+
+    if (n_new > 0u)
+    {
+        uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
+        vec3 rad_old = hist_n > 0u ? sharc_unpack_radiance(resolved_rg, resolved_bn) : vec3(0.0);
+        vec3 rad_new = vec3(
+            float(lt2_buffers[SHARC_BUF].words[at + 2u]),
+            float(lt2_buffers[SHARC_BUF].words[at + 3u]),
+            float(lt2_buffers[SHARC_BUF].words[at + 4u])) / (SHARC_SCALE * float(n_new));
+
+        // Soft-clamp per-frame outlier spikes against converged cell history so a single noisy
+        // secondary ray can never flash an entire wall voxel while real lighting changes still adapt.
+        if (hist_n >= 8u)
+        {
+            float old_lum = dot(rad_old, vec3(0.2126, 0.7152, 0.0722));
+            float new_lum = dot(rad_new, vec3(0.2126, 0.7152, 0.0722));
+            float max_lum = max(old_lum * 3.0, 0.35);
+            if (new_lum > max_lum)
+                rad_new *= max_lum / new_lum;
+        }
+
+        float prev_w = float(min(hist_n, max_h));
+        float new_w = float(hist_n >= 8u ? min(n_new, 4u) : min(n_new, max_h));
+        float total_w = prev_w + new_w;
+        vec3 rad_out = (rad_old * prev_w + rad_new * new_w) / max(total_w, 1.0);
+        uint next_h = min(uint(round(total_w)), max_h);
+
+        if (any(isnan(rad_out)) || any(isinf(rad_out)))
+            rad_out = vec3(0.0);
+        rad_out = clamp(rad_out, vec3(0.0), vec3(SHARC_MAX_RADIANCE));
+
+        lt2_buffers[SHARC_BUF].words[at + 2u] = 0u;
+        lt2_buffers[SHARC_BUF].words[at + 3u] = 0u;
+        lt2_buffers[SHARC_BUF].words[at + 4u] = 0u;
+        lt2_buffers[SHARC_BUF].words[at + 5u] = 0u;
+        lt2_buffers[SHARC_BUF].words[at + 6u] = packHalf2x16(rad_out.rg);
+        lt2_buffers[SHARC_BUF].words[at + 7u] = sharc_pack_bn(rad_out.b, 0u, next_h);
+    }
+    else
+    {
+        age += 1u;
+        if (age > max_age)
+            sharc_clear_bucket(at);
+        else
+            lt2_buffers[SHARC_BUF].words[at + 7u] = (resolved_bn & 0xFF00FFFFu) | ((age & 0xFFu) << 16u);
+    }
+}

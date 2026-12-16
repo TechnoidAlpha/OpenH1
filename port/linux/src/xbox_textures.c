@@ -390,8 +390,8 @@ struct replacement_choice
 	unsigned int image;
 	unsigned long levels;
 	unsigned char kept;
-	/* a high-res HUD texture's (its coverage and point threshold) */
-	unsigned char override, coverage, point_threshold;
+	/* a high-res HUD texture's (its coverage and point threshold), and the MSDF text atlas's */
+	unsigned char override, coverage, point_threshold, msdf;
 };
 
 static struct replacement_choice replacement_choices[REPLACEMENT_CHOICE_COUNT];
@@ -550,7 +550,7 @@ static unsigned int replacement_choose(DWORD resource, struct xgpu_texture_descr
 
 	*kept_entry = NULL;
 	*overridden = FALSE;
-	*keep = !text_hires_atlas_placeholder(header[1]);
+	*keep = TRUE;
 	/* (the high-res text's atlas, for its placeholder bitmap: text_hires.h;
 	its distance fields filtered as a high-res picture's) */
 	if ((image = text_hires_atlas_texture(header[1])) != 0)
@@ -558,8 +558,11 @@ static unsigned int replacement_choose(DWORD resource, struct xgpu_texture_descr
 		description->levels = 1;
 		description->hires = TRUE;
 		description->hires_msdf = TRUE;
+		*keep = text_hires_atlas_ready() != 0;
 		return image;
 	}
+	if (text_hires_atlas_placeholder(header[1]))
+		*keep = FALSE;
 	/* (ui.map's Vulkan particle sky: galaxy_sky.c) */
 	if ((image = galaxy_sky_texture(header[1], &levels)) != 0)
 	{
@@ -698,11 +701,14 @@ unsigned int xgpu_texture_replacement(DWORD resource, struct xgpu_texture_descri
 	BOOL overridden, keep;
 
 	/* (an MCC texture, drawn as an image of its own: below; every one's Data
-	is the same, so none is kept among the choices) */
+	is the same, so none is kept among the choices, but once its image exists
+	retained draws stay valid via D3DBaseTexture * and xgpu_images_serial) */
 	if (data == XGPU_MCC_TEXTURE_DATA)
 	{
-		choices_unkept++;
-		return xgpu_mcc_texture_image(resource, 0, description);
+		image = xgpu_mcc_texture_image(resource, 0, description);
+		if (!image)
+			choices_unkept++;
+		return image;
 	}
 	choice = &replacement_choices[replacement_hash(data, format_word, size_word) % REPLACEMENT_CHOICE_COUNT];
 	epoch = __atomic_load_n(&replacement_epoch, __ATOMIC_ACQUIRE);
@@ -721,6 +727,7 @@ unsigned int xgpu_texture_replacement(DWORD resource, struct xgpu_texture_descri
 		{
 			description->levels = choice->levels;
 			description->hires = TRUE;
+			description->hires_msdf = choice->msdf != 0;
 			if (choice->override)
 			{
 				description->hires_coverage = choice->coverage;
@@ -748,6 +755,7 @@ unsigned int xgpu_texture_replacement(DWORD resource, struct xgpu_texture_descri
 		choice->override = overridden != 0;
 		choice->coverage = description->hires_coverage != 0;
 		choice->point_threshold = description->hires_point_threshold != 0;
+		choice->msdf = description->hires_msdf != 0;
 	}
 	return image;
 }

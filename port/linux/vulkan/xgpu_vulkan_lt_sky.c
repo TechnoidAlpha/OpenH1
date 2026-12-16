@@ -82,6 +82,10 @@ half floats, rows from the first.
 #define SKY_DRAW_COPY 3
 #define SKY_DRAW_TABLE 4
 #define SKY_DRAW_SAME 5
+#define SKY_DRAW_MAP_HR 6
+/* high-resolution octahedral radiance map with hardware mip chain */
+#define SKY_MIP_SIZE 1024
+#define SKY_MIP_LEVELS 11
 /* the tables' stages, one a frame (above) */
 #define SKY_STAGES 3
 /* (SAME's steps' targets, a side: level 0's 512 by 8 a step, lt/sky.frag's
@@ -105,6 +109,8 @@ static struct
 	work into other and TABLE from other into it), its copy for the dump,
 	SAME's steps' targets; whether it is a light (-1 none made) */
 	struct xgpu_vulkan_image *map, *other, *work, *dump, *same[SKY_SAME_STEPS];
+	/* 1024x1024 RGBA16F octahedral radiance map with 11 hardware mip levels */
+	struct xgpu_vulkan_image *radiance_mip;
 	/* (radiance: MAP's, its rgb alone) */
 	struct xgpu_vulkan_pipeline_description pass, radiance, copy;
 	unsigned generation;
@@ -144,6 +150,23 @@ static struct xgpu_vulkan_image *sky_image_of(struct xgpu_vulkan_image *image, u
 static struct xgpu_vulkan_image *sky_image(struct xgpu_vulkan_image *image, uint8_t format)
 {
 	return sky_image_of(image, format, SKY_WIDTH, SKY_HEIGHT);
+}
+
+static struct xgpu_vulkan_image *sky_mip_image(struct xgpu_vulkan_image *image)
+{
+	struct xgpu_vulkan_image_description description;
+
+	if (image)
+		return image;
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = XGPU_VULKAN_FORMAT_RGBA16F;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	description.width = SKY_MIP_SIZE;
+	description.height = SKY_MIP_SIZE;
+	description.depth_or_layers = 1;
+	description.levels = SKY_MIP_LEVELS;
+	return xgpu_vulkan_image_create(&description);
 }
 
 static int sky_shaders(void)
@@ -300,7 +323,8 @@ static void sky_restart(void)
 	xgpu_vulkan_image_destroy(sky.map);
 	xgpu_vulkan_image_destroy(sky.other);
 	xgpu_vulkan_image_destroy(sky.work);
-	sky.map = sky.other = sky.work = NULL;
+	xgpu_vulkan_image_destroy(sky.radiance_mip);
+	sky.map = sky.other = sky.work = sky.radiance_mip = NULL;
 	sky.light = -1;
 }
 
@@ -317,10 +341,17 @@ static int sky_stage(int stage, int light, int watch)
 		0, watch, into[stage]);
 }
 
-/* this frame's radiance into the map's level 0 (its rgb alone) */
+/* this frame's radiance into the map's level 0 (its rgb alone), and the
+1024x1024 high-resolution octahedral radiance mip chain */
 static int sky_radiance(int light)
 {
-	return sky_draw(&sky.radiance, SKY_DRAW_MAP, light, sky.atlas, sky.map);
+	if (!sky_draw(&sky.radiance, SKY_DRAW_MAP, light, sky.atlas, sky.map))
+		return 0;
+	sky.radiance_mip = sky_mip_image(sky.radiance_mip);
+	if (sky.radiance_mip &&
+		sky_draw_with(&sky.copy, SKY_DRAW_MAP_HR, light, sky.atlas, NULL, SKY_MIP_SIZE, 0, sky.radiance_mip))
+		xgpu_vulkan_image_make_levels(sky.radiance_mip, 1);
+	return 1;
 }
 
 int xgpu_vulkan_lt_sky_frame(int light, int cut)
@@ -411,6 +442,11 @@ int xgpu_vulkan_lt_sky_frame(int light, int cut)
 struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_image(void)
 {
 	return sky.map && sky.light >= 0 ? sky.map : NULL;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt_sky_mip_image(void)
+{
+	return sky.radiance_mip && sky.light >= 0 ? sky.radiance_mip : NULL;
 }
 
 void xgpu_vulkan_lt_sky_prepare(void)

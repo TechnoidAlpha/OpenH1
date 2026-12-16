@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Host controls (docs/menu_screens.md): in place of host_controls_screen in
+the new menu engine. A tall smooth-scrolling tabbed screen with 6 folder tabs
+(PLAYERS, GAME with RULES sub-view, MAPS, PLAYLIST, BANS, BOTS), a 3-column
+plate control table (name / mid / value), and a right details panel with up to
+4 dynamic action buttons. Reuses all existing domain logic from
+host_controls_menu.inc, network_host_controls.c, network_host_game.c,
+network_host_rules.c, and network_admin.c.
+Its rows, bindings and actions are menu_functions.c's host_controls_tall.inc
+(row source host_ctrl.rows, host_ctrl.* bindings and host_ctrl actions). -->
+<screen name="host_controls" back="host_ctrl back" background="tall" keys="extended" band="40">
+	<header title="{host_ctrl.title}" detail="{host_ctrl.detail}" glow="ce" indent="14"/>
+	<tabs current="host_ctrl.tab" style="folder" keys="parts/arrow_sm">
+		<tab id="players" label="PLAYERS" do="host_ctrl tab players"/>
+		<tab id="game" label="GAME" do="host_ctrl tab game"/>
+		<tab id="maps" label="MAPS" do="host_ctrl tab maps"/>
+		<tab id="playlist" label="PLAYLIST" do="host_ctrl tab playlist"/>
+		<tab id="bans" label="BANS" do="host_ctrl tab bans"/>
+		<tab id="bots" label="BOTS" if="host_ctrl.has_bots" do="host_ctrl tab bots"/>
+	</tabs>
+	<table source="host_ctrl.rows" style="plate" scroll="pixel" badge="capsule" rest="none" fill="plasma" join="panel" do="host_ctrl row" left="host_ctrl left" right="host_ctrl right" empty="{host_ctrl.empty}" wheel="goat.menu.wheel">
+		<column id="name" kind="strong" width="196" grow="80" touch="12 7 196 0 80"/>
+		<column id="mid" width="84" gap="6" grow="32" touch="212 7 84 80 32"/>
+		<column id="value" kind="control" arrows="parts/arrow_sm" do="host_ctrl row" width="84" gap="6" grow="32" align="right" touch="302 7 84 112 32"/>
+	</table>
+	<panel style="plate" fill="plasma" scale="0.875">
+		<heading text="{host_ctrl.panel.title}" lines="2"/>
+		<text text="{host_ctrl.panel.where}" lines="3" if="host_ctrl.panel.where"/>
+		<text text="{host_ctrl.panel.status}" lines="5" touch-lines="3"/>
+		<button key="accept" label="{host_ctrl.act0.label}" if="host_ctrl.act0" do="host_ctrl act 0"/>
+		<button key="accept" label="{host_ctrl.act1.label}" if="host_ctrl.act1" do="host_ctrl act 1"/>
+		<button key="accept" label="{host_ctrl.act2.label}" if="host_ctrl.act2" do="host_ctrl act 2"/>
+		<button key="accept" label="{host_ctrl.act3.label}" if="host_ctrl.act3" do="host_ctrl act 3"/>
+	</panel>
+	<buttons style="frame">
+		<button key="back" label="BACK" side="right" do="host_ctrl back"/>
+	</buttons>
+</screen>

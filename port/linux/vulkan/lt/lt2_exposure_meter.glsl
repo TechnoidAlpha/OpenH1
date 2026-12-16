@@ -61,8 +61,11 @@ void main()
         vec3 value = texelFetch(view, at, 0).rgb;
 #ifdef METER_INPUTS
         // (the pre-pass's inputs: xgpu.h's XGPU_WORLD_AO_INPUT_PRESENT in y where it drew a surface, as the compose reads
-        // it, lt/compose.frag's INPUT_PRESENT; info.w 3)
-        vec4 surface = vec4(0.0, 0.0, 0.0, (texelFetch(surfaces, at, 0).y & 0x400u) != 0u ? 1.0 : 0.0);
+        // it, lt/compose.frag's INPUT_PRESENT; info.w 3. Exclude first-person weapon/arms (owner 65535 in w & 0xFFFFu)
+        // so melee swings and dark weapons crossing the center do not pump world exposure or shift the additive HUD.)
+        uvec4 input_w = texelFetch(surfaces, at, 0);
+        bool world_surface = (input_w.y & 0x400u) != 0u && (input_w.w & 0xFFFFu) != 65535u;
+        vec4 surface = vec4(0.0, 0.0, 0.0, world_surface ? 1.0 : 0.0);
 #else
         vec4 surface = texelFetch(surfaces, at, 0);
 #endif

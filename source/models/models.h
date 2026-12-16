@@ -59,6 +59,11 @@ short model_find_marker(
 loaded or let go of) */
 void model_port_markers_forget(
 	void);
+/* port: whether any shader on the model reads classic render_lighting under
+pure PT (transparent shaders, alpha-blended model decals, Cortana, or any
+non-opaque shader type); cached per model tag until model_port_markers_forget */
+boolean model_needs_classic_lighting(
+	long model_index);
 struct real_matrix4x3 *model_get_default_inverse_matrix(
 	struct model *model,
 	short node_index);

@@ -69,8 +69,8 @@ auto, asked every 2 s, finds it once the game's window is. Windows and Android s
 
 HALO_VULKAN_VALIDATION=1 turns on the validation layers and logs their
 messages (the layers must be installed, or found through VK_ADD_LAYER_PATH).
-The pipeline cache is $XDG_CACHE_HOME/openh1/vulkan_pipelines.bin (or
-~/.cache's; on Windows %LOCALAPPDATA%\OpenH1's); HALO_VULKAN_PIPELINE_CACHE
+The pipeline cache is $XDG_CACHE_HOME/openh1/vulkan_pipelines_<vendor>_<device>_<driver>_<uuid>.bin
+(or ~/.cache's; on Windows %LOCALAPPDATA%\OpenH1's); HALO_VULKAN_PIPELINE_CACHE
 names another file, or none (empty).
 */
 
@@ -78,6 +78,7 @@ names another file, or none (empty).
 #include "host_render_record.h"
 #include "host_render_stream.h"
 #include "xgpu_vulkan.h"
+#include "../include/acoustic_gpu.h"
 #include "../src/xgpu_hdr.h"
 #include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_loading.h"
@@ -95,6 +96,14 @@ names another file, or none (empty).
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <errno.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dirent.h>
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -147,12 +156,13 @@ the SDL the Linux builds bring */
 #define WAYLAND_REFERENCE_LUMINANCE "openh1.wayland.reference_luminance"
 
 #ifdef _WIN32
-/* the window's display's black, peak and full-frame peak in nits, and its
-primaries (red, green, blue, white: x, y each; may be NULL), as DXGI
-reports them (port/windows/host/host_display_win.c); 0 where it says
-nothing */
-int host_display_luminance(const unsigned char luid[8], void *window, float *black_nits, float *peak_nits,
-	float *full_frame_nits, float primaries[8]);
+/* the window's display's HDR state (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+SDR white level (in 80-nit units), black, peak and full-frame peak in nits, and
+its primaries (red, green, blue, white: x, y each; may be NULL), as DXGI and
+Windows DisplayConfig report them (port/windows/host/host_display_win.c); 0
+where it says nothing */
+int host_display_luminance(const unsigned char luid[8], void *window, int *hdr_enabled, float *sdr_white_level,
+	float *black_nits, float *peak_nits, float *full_frame_nits, float primaries[8]);
 /* the LUID of the adapter that drives the window's monitor; 0 if not known */
 int host_display_adapter_luid(void *window, unsigned char luid[8]);
 /* each adapter DXGI lists, told to each; the count */
@@ -183,7 +193,10 @@ static void display_adapter_add(void *context, const char *name, unsigned vendor
 #endif
 
 /* display.hdr: what the window's display says (SDL's; and, on Windows,
-DXGI's black and full-frame peak), told the backend (any thread) */
+DXGI's live HDR state, SDR white, black and peak on the window's actual
+monitor), told the backend (any thread) */
+static SDL_DisplayID vulkan_window_display;
+
 static void window_hdr_read(void)
 {
 	SDL_PropertiesID properties = vulkan_window ? SDL_GetWindowProperties(vulkan_window) : 0;
@@ -191,6 +204,8 @@ static void window_hdr_read(void)
 	float sdr_white, headroom;
 	int enabled;
 
+	if (vulkan_window)
+		vulkan_window_display = SDL_GetDisplayForWindow(vulkan_window);
 	if (chosen && atof(chosen) >= 1.0)
 	{
 		xgpu_vulkan_window_hdr(1, 203.0f / 80.0f, (float)atof(chosen));
@@ -218,19 +233,54 @@ static void window_hdr_read(void)
 #ifdef _WIN32
 	{
 		/* (logged as they change) */
+		static int logged_override = -1;
 		static float logged[3];
 		unsigned char luid[8];
-		float black = 0.0f, peak = 0.0f, full_frame = 0.0f, primaries[8] = { 0.0f };
+		int dxgi_hdr = 0;
+		float dxgi_white = 0.0f, black = 0.0f, peak = 0.0f, full_frame = 0.0f, primaries[8] = { 0.0f };
 		void *window = properties ? SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL) : NULL;
 
-		if (enabled && host_display_luminance(xgpu_vulkan_device_luid(luid) ? luid : NULL, window, &black, &peak,
-			&full_frame, primaries) && (black != logged[0] || peak != logged[1] || full_frame != logged[2]))
+		/* SDL3 caches SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN at window creation and does
+		not refresh it when a window moves between SDR and HDR monitors (#1925).
+		Query DXGI on the window's live HMONITOR as the authoritative state. */
+		if (host_display_luminance(xgpu_vulkan_device_luid(luid) ? luid : NULL, window, &dxgi_hdr, &dxgi_white,
+			&black, &peak, &full_frame, primaries))
 		{
-			host_logf(HOST_LOG_INFO, "hdr: DXGI: black %.4f nits, peak %.0f nits, full-frame %.0f nits", (double)black,
-				(double)peak, (double)full_frame);
-			logged[0] = black;
-			logged[1] = peak;
-			logged[2] = full_frame;
+			if (dxgi_hdr != enabled && logged_override != dxgi_hdr)
+			{
+				host_logf(HOST_LOG_INFO, "hdr: DXGI reports %s on the window's monitor (SDL reported %s)",
+					dxgi_hdr ? "HDR" : "SDR", enabled ? "HDR" : "SDR");
+				logged_override = dxgi_hdr;
+			}
+			enabled = dxgi_hdr;
+			if (enabled)
+			{
+				if (dxgi_white > 0.0f)
+					sdr_white = dxgi_white;
+				if (peak > 0.0f)
+				{
+					float white_nits = sdr_white > 0.0f ? sdr_white * 80.0f : 203.0f;
+					float dxgi_headroom = peak / white_nits;
+
+					if (dxgi_headroom >= 1.0f)
+						headroom = dxgi_headroom;
+				}
+				if (black != logged[0] || peak != logged[1] || full_frame != logged[2])
+				{
+					host_logf(HOST_LOG_INFO, "hdr: DXGI: black %.4f nits, peak %.0f nits, full-frame %.0f nits",
+						(double)black, (double)peak, (double)full_frame);
+					logged[0] = black;
+					logged[1] = peak;
+					logged[2] = full_frame;
+				}
+			}
+			else
+			{
+				sdr_white = 0.0f;
+				headroom = 1.0f;
+				black = 0.0f;
+				full_frame = 0.0f;
+			}
 		}
 		xgpu_vulkan_window_luminance(black, full_frame);
 		/* (display.hdr_gamut's target: the display's primaries, #1124) */
@@ -241,6 +291,13 @@ static void window_hdr_read(void)
 }
 
 /* (the thread SDL reports the window's events on) */
+#ifndef HALO_ANDROID
+static void vulkan_event_pump(void)
+{
+	SDL_PumpEvents();
+}
+#endif
+
 static bool SDLCALL window_event(void *userdata, SDL_Event *event)
 {
 	(void)userdata;
@@ -266,8 +323,19 @@ static bool SDLCALL window_event(void *userdata, SDL_Event *event)
 		break;
 	case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
 	case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+	case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+	case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
 		if (SDL_GetWindowFromID(event->window.windowID) == vulkan_window)
 			window_hdr_read();
+		break;
+	case SDL_EVENT_WINDOW_MOVED:
+		if (SDL_GetWindowFromID(event->window.windowID) == vulkan_window)
+		{
+			SDL_DisplayID display = SDL_GetDisplayForWindow(vulkan_window);
+
+			if (display && display != vulkan_window_display)
+				window_hdr_read();
+		}
 		break;
 	default:
 		break;
@@ -355,19 +423,84 @@ static const char *astc_folder(char *folder, size_t size)
 	return folder;
 }
 
+/* whether a cache directory entry is a Vulkan pipeline cache file
+(vulkan_pipelines.bin or vulkan_pipelines_<vendor>_<device>_<driver>_<uuid>.bin) */
+static int is_pipeline_cache_file(const char *name)
+{
+	size_t len = strlen(name);
+	const size_t prefix = sizeof("vulkan_pipelines") - 1;
+	const size_t suffix = sizeof(".bin") - 1;
+
+	return len >= prefix + suffix &&
+		!strncmp(name, "vulkan_pipelines", prefix) &&
+		!strcmp(name + len - suffix, ".bin");
+}
+
 /* the caches' bytes, each file deleted with clear */
 static unsigned long long caches_bytes(int clear)
 {
-	char path[1024], folder[1024];
+	char path[1400], folder[1024];
 	unsigned long long total = 0;
 	struct stat status;
-	const char *file = cache_path(path, sizeof(path));
+	const char *chosen = getenv("HALO_VULKAN_PIPELINE_CACHE");
 
-	if (file && !stat(file, &status))
+	if (chosen)
 	{
-		total += (unsigned long long)status.st_size;
-		if (clear)
-			remove(file);
+		if (*chosen && !stat(chosen, &status))
+		{
+			total += (unsigned long long)status.st_size;
+			if (clear)
+				remove(chosen);
+		}
+	}
+	else if (cache_folder(folder, sizeof(folder)))
+	{
+#ifdef _WIN32
+		WIN32_FIND_DATAA found;
+		HANDLE search;
+		char pattern[1100];
+
+		snprintf(pattern, sizeof(pattern), "%s\\vulkan_pipelines*.bin", folder);
+		search = FindFirstFileA(pattern, &found);
+		if (search != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+					!is_pipeline_cache_file(found.cFileName))
+					continue;
+				snprintf(path, sizeof(path), "%s\\%s", folder, found.cFileName);
+				if (!stat(path, &status))
+				{
+					total += (unsigned long long)status.st_size;
+					if (clear)
+						remove(path);
+				}
+			} while (FindNextFileA(search, &found));
+			FindClose(search);
+		}
+#else
+		DIR *directory = opendir(folder);
+
+		if (directory)
+		{
+			struct dirent *entry;
+
+			while ((entry = readdir(directory)))
+			{
+				if (!is_pipeline_cache_file(entry->d_name))
+					continue;
+				snprintf(path, sizeof(path), "%s/%s", folder, entry->d_name);
+				if (!stat(path, &status) && S_ISREG(status.st_mode))
+				{
+					total += (unsigned long long)status.st_size;
+					if (clear)
+						remove(path);
+				}
+			}
+			closedir(directory);
+		}
+#endif
 	}
 #ifdef HALO_ASTC
 	{
@@ -375,8 +508,6 @@ static unsigned long long caches_bytes(int clear)
 
 		total += xgpu_astc_cache_files(astc && *astc ? astc : NULL, clear);
 	}
-#else
-	(void)folder;
 #endif
 	return total;
 }
@@ -893,6 +1024,9 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 	backend = *xgpu_vulkan_stream_backend();
 	backend.exiting = vulkan_exiting;
 	host_render_stream_set_backend(&backend);
+#ifndef HALO_ANDROID
+	host_render_stream_set_event_pump(vulkan_event_pump);
+#endif
 	host_render_stream_set_screenshot_writer(host_screenshot_write);
 	host_render_stream_set_screenshot_halves_writer(host_screenshot_write_halves);
 	host_render_stream_set_screenshot_later_writer(host_screenshot_write_later);
@@ -902,4 +1036,28 @@ int host_vulkan_window_open(uint32_t window, uint32_t debug, uint32_t shader_fol
 	atexit(vulkan_shutdown);
 	opened = 1;
 	return 1;
+}
+
+int xgpu_vulkan_acoustic_bake(const struct acoustic_gpu_triangle *triangles, uint32_t tri_count,
+	const struct acoustic_gpu_spot *spots, uint32_t spot_count,
+	const struct acoustic_gpu_params *params, struct acoustic_gpu_room *rooms_out,
+	unsigned char *status_out, const volatile int *stop_flag);
+
+/* (a host import: the guest's acoustic_gpu.h, from acoustic_game_bake_thread;
+request is a guest address of struct acoustic_gpu_request) */
+int host_vulkan_acoustic_bake(uint32_t request)
+{
+	const struct acoustic_gpu_request *req = host_pointer(request);
+
+	if (!req)
+		return 0;
+	return xgpu_vulkan_acoustic_bake(
+		(const struct acoustic_gpu_triangle *)host_pointer(req->triangles),
+		req->tri_count,
+		(const struct acoustic_gpu_spot *)host_pointer(req->spots),
+		req->spot_count,
+		(const struct acoustic_gpu_params *)host_pointer(req->params),
+		(struct acoustic_gpu_room *)host_pointer(req->rooms_out),
+		(unsigned char *)host_pointer(req->status_out),
+		(const volatile int *)host_pointer(req->stop_flag));
 }

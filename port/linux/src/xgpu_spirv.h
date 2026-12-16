@@ -673,7 +673,7 @@ lt2_light_read.glsl): the light at the lighting's resolution in
 XGPU_SPIRV_BINDING_RT_BOUNCE, and XGPU_SPIRV_LT2_READS more from this one,
 in xgpu_vulkan.h's XGPU_VULKAN_BINDING_LT2_READ's order */
 #define XGPU_SPIRV_BINDING_LT2_READ 16
-#define XGPU_SPIRV_LT2_READS 8
+#define XGPU_SPIRV_LT2_READS 9
 #define XGPU_SPIRV_LT_SKY_SH_X 512
 #define XGPU_SPIRV_LT_SKY_SH_ROW 511
 #define XGPU_SPIRV_LT_TABLE_TEXELS 8

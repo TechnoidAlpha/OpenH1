@@ -136,10 +136,17 @@ vec2 fog_shares(vec2 f, float e)
 // sky's light, fog_step_scatter), its in-scattered light N times the ramp's, each step C (e0 there / e0_sky)
 // (R after - R before) (the old light pass's grid_fog_screen). It is in front of the fog, as Halo draws it over the
 // fogged picture: linear' = (1 - N R)(T linear + S) + N R S_R / R.
-// the fog screen's share of its coverage before view distance z (screen: near, far, r, the colour; r 0 none)
+// A zero near density is valid: the screen starts clear, then builds up between near and far.
+// With no screen the backend supplies four zeros; a constant screen has no ramp and r = 1.
+bool fog_screen_present(vec4 screen)
+{
+    return screen.z > 0.0 || screen.y > screen.x;
+}
+
+// the fog screen's share of its coverage before view distance z (screen: near, far, r, the colour)
 float fog_screen_ramp(vec4 screen, float z)
 {
-    if (screen.z <= 0.0 || z <= 0.0)
+    if (!fog_screen_present(screen) || z <= 0.0)
         return 0.0;
     float u = (z - screen.x) / max(screen.y - screen.x, 1.0e-6);
     return screen.z + (1.0 - screen.z) * fog_planar_ramp(u);

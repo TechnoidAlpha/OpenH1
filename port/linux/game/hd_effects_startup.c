@@ -62,15 +62,15 @@ int hd_effects_startup_preparing(
 		frame is shown, given back first) */
 		halo_loading_end();
 		halo_loading_screen_begin(TRUE);
-		halo_loading_screen_progress(0.0f, "HD effects");
+		halo_loading_screen_progress(0.0f, "First-time setup \xB7 HD effects");
 		return TRUE;
 	case _startup_effects_making:
 		if (hd_effects_build_running(&progress))
 		{
-			halo_loading_screen_progress(progress, "HD effects");
+			halo_loading_screen_progress(progress, "First-time setup \xB7 HD effects");
 			return TRUE;
 		}
-		halo_loading_screen_progress(1.0f, "HD effects");
+		halo_loading_screen_progress(1.0f, "First-time setup \xB7 HD effects");
 		hd_effects_startup.faded = SDL_GetTicksNS();
 		hd_effects_startup.state = _startup_effects_fading;
 		return TRUE;

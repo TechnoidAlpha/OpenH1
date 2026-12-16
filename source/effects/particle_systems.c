@@ -1458,11 +1458,144 @@ static void particle_system_update(
 	return;
 }
 
+/* port: bounded case-insensitive substring check for RT particle system filtering */
+static boolean particle_system_port_str_contains_ci_n(
+	char const *haystack,
+	int max_len,
+	char const *needle)
+{
+	int pos;
+
+	if (!haystack || !needle || !*needle)
+		return FALSE;
+	for (pos = 0; haystack[pos] && (max_len <= 0 || pos < max_len); pos++)
+	{
+		int a = pos;
+		int b = 0;
+
+		while (needle[b] && haystack[a] && (max_len <= 0 || a < max_len))
+		{
+			unsigned char ca = (unsigned char)haystack[a];
+			unsigned char cb = (unsigned char)needle[b];
+
+			if (ca >= 'A' && ca <= 'Z')
+				ca = (unsigned char)(ca + ('a' - 'A'));
+			if (cb >= 'A' && cb <= 'Z')
+				cb = (unsigned char)(cb + ('a' - 'A'));
+			if (ca != cb)
+				break;
+			a++;
+			b++;
+		}
+		if (!needle[b])
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean particle_system_port_names_have_any(
+	char const *sys_name,
+	char const *type_name,
+	char const *bmp_name,
+	char const *const *words,
+	int count)
+{
+	int i;
+
+	for (i = 0; i < count; i++)
+	{
+		if (particle_system_port_str_contains_ci_n(sys_name, 0, words[i]) ||
+			particle_system_port_str_contains_ci_n(type_name, 32, words[i]) ||
+			particle_system_port_str_contains_ci_n(bmp_name, 0, words[i]))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* port: flat ground/water-parallel water ripple/wake particle system types replaced by RT water wakes */
+static boolean particle_system_port_is_water_flat_type(
+	char const *sys_name,
+	struct particle_system_type const *type_definition)
+{
+	static char const *const exclusions[] = {
+		"blood", "scorch", "decal", "explosion", "fire", "smoke",
+		"spark", "plasma", "shield", "teleport", "flash"
+	};
+	static char const *const water_words[] = {
+		"ripple", "water", "wake", "puddle", "splash"
+	};
+
+	if (type_definition->sprite_render_mode != _build_sprite_perpendicular)
+		return FALSE;
+	if (particle_system_port_names_have_any(sys_name, type_definition->name, NULL,
+		exclusions, (int)NUMBEROF(exclusions)))
+		return FALSE;
+	return particle_system_port_names_have_any(sys_name, type_definition->name, NULL,
+		water_words, (int)NUMBEROF(water_words));
+}
+
+/* port: classify alpha-blended (framebuffer_blend_function == 0) particle system sprites
+under RT: 1 = water footstep splash, 2 = low-res explosion smoke/dirt/debris card,
+0 = leave untouched (all sparks, plasma trails, additive flashes, blood, flames) */
+static int particle_system_port_rt_sprite_mode(
+	struct particle_system_definition const *definition,
+	struct particle_system_type const *type_definition,
+	struct particle_system_type_particle_state const *state_definition,
+	char const *sys_name)
+{
+	static char const *const keep_crisp[] = {
+		"spark", "plasma", "needle", "bolt", "flare", "beam",
+		"lightning", "shield", "blood", "muzzle", "tracer",
+		"teleport", "steam", "exhaust", "contrail", "jet", "thruster",
+		"flame", "ember", "flash"
+	};
+	static char const *const blast_words[] = {
+		"explosion", "grenade", "frag", "detonat", "blast", "fireball"
+	};
+	static char const *const splash_words[] = {
+		"splash", "spray", "footstep", "ripple", "foam", "drop"
+	};
+	char const *bmp_name = state_definition->bitmaps.index != NONE
+		? tag_get_name(state_definition->bitmaps.index)
+		: NULL;
+
+	if (state_definition->shader.framebuffer_blend_function != 0)
+		return 0;
+	if (particle_system_port_names_have_any(sys_name, type_definition->name, bmp_name,
+		keep_crisp, (int)NUMBEROF(keep_crisp)))
+		return 0;
+
+	/* upright water footstep splashes (exclude waterfalls) */
+	if ((particle_system_port_str_contains_ci_n(sys_name, 0, "water") ||
+			particle_system_port_str_contains_ci_n(type_definition->name, 32, "water") ||
+			particle_system_port_str_contains_ci_n(bmp_name, 0, "water")) &&
+		!particle_system_port_str_contains_ci_n(sys_name, 0, "waterfall") &&
+		!particle_system_port_str_contains_ci_n(bmp_name, 0, "waterfall") &&
+		particle_system_port_names_have_any(sys_name, type_definition->name, bmp_name,
+			splash_words, (int)NUMBEROF(splash_words)))
+	{
+		return 1;
+	}
+
+	/* low-res 2001 explosion smoke/dirt/debris cards alongside 3D volumetric blasts */
+	if (definition->system_update_physics == _particle_system_update_physics_explosion ||
+		type_definition->initial_particle_creation_physics == _particle_system_type_create_explosion ||
+		particle_system_port_names_have_any(sys_name, type_definition->name, bmp_name,
+			blast_words, (int)NUMBEROF(blast_words)))
+	{
+		return 2;
+	}
+
+	return 0;
+}
+
 static void particle_system_render(
 	long system_index)
 {
 	struct particle_system_datum *system = particle_system_get(system_index);
 	struct particle_system_definition *definition = particle_system_definition_get(system->definition_index);
+	boolean rt_pass = lt_lights_pass_on() != 0; /* port: RT water wake & blast sprite cleanup */
+	char const *sys_name = rt_pass ? tag_get_name(system->definition_index) : NULL;
 	short type_index;
 
 	/* port: no more types than the system holds (the map's count) */
@@ -1476,6 +1609,10 @@ static void particle_system_render(
 
 		/* port: MCC view exclusions are evaluated separately for each split-screen view. */
 		if (!mcc_particle_system_visible(system->object_index, type_definition->flags, render.local_player_index))
+			continue;
+
+		/* port: suppress flat 2D water-surface ripple/wake cards when RT water wakes are active */
+		if (rt_pass && particle_system_port_is_water_flat_type(sys_name, type_definition))
 			continue;
 
 		if (type->state_index != NONE &&
@@ -1623,12 +1760,34 @@ static void particle_system_render(
 					if (state_weight > 0.01f)
 					{
 						real_argb_color lit_color = color;
+						real draw_scale = scale;
 
 						if (!state_definition->shader.framebuffer_blend_function)
 						{
 							lit_color.red *= system->lighting.red;
 							lit_color.green *= system->lighting.green;
 							lit_color.blue *= system->lighting.blue;
+						}
+						if (rt_pass)
+						{
+							int rt_mode = particle_system_port_rt_sprite_mode(
+								definition, type_definition, state_definition, sys_name);
+
+							if (rt_mode == 1)
+							{
+								lit_color.alpha *= 0.65f;
+								lit_color.red *= 0.55f;
+								lit_color.green *= 0.55f;
+								lit_color.blue *= 0.55f;
+							}
+							else if (rt_mode == 2)
+							{
+								draw_scale *= 0.65f;
+								lit_color.alpha *= 0.45f;
+								lit_color.red *= 0.62f;
+								lit_color.green *= 0.62f;
+								lit_color.blue *= 0.62f;
+							}
 						}
 
 						render_marks_next(RENDER_MARK_PARTICLE, state_definition->bitmaps.index); /* port: debug.render_marks */
@@ -1656,7 +1815,7 @@ static void particle_system_render(
 								&position_viewer_space,
 								&axis_viewer_space,
 								particle->rotation,
-								scale,
+								draw_scale,
 								&lit_color,
 								state_weight);
 						}
@@ -1670,7 +1829,7 @@ static void particle_system_render(
 								&position_viewer_space,
 								&axis_viewer_space,
 								particle->rotation,
-								scale,
+								draw_scale,
 								&lit_color,
 								state_weight,
 								FLAG(_build_sprite_viewer_space_bit));
@@ -1684,12 +1843,34 @@ static void particle_system_render(
 					if (transition_weight > 0.01f)
 					{
 						real_argb_color lit_color = color;
+						real draw_scale = scale;
 
 						if (!state_definition->shader.framebuffer_blend_function)
 						{
 							lit_color.red *= system->lighting.red;
 							lit_color.green *= system->lighting.green;
 							lit_color.blue *= system->lighting.blue;
+						}
+						if (rt_pass)
+						{
+							int rt_mode = particle_system_port_rt_sprite_mode(
+								definition, type_definition, transition_state_definition, sys_name);
+
+							if (rt_mode == 1)
+							{
+								lit_color.alpha *= 0.65f;
+								lit_color.red *= 0.55f;
+								lit_color.green *= 0.55f;
+								lit_color.blue *= 0.55f;
+							}
+							else if (rt_mode == 2)
+							{
+								draw_scale *= 0.65f;
+								lit_color.alpha *= 0.45f;
+								lit_color.red *= 0.62f;
+								lit_color.green *= 0.62f;
+								lit_color.blue *= 0.62f;
+							}
 						}
 
 						render_marks_next(RENDER_MARK_PARTICLE, transition_state_definition->bitmaps.index); /* port: debug.render_marks */
@@ -1718,7 +1899,7 @@ static void particle_system_render(
 								&position_viewer_space,
 								&axis_viewer_space,
 								particle->rotation,
-								scale,
+								draw_scale,
 								&lit_color,
 								transition_weight);
 						}
@@ -1732,7 +1913,7 @@ static void particle_system_render(
 								&position_viewer_space,
 								&axis_viewer_space,
 								particle->rotation,
-								scale,
+								draw_scale,
 								&lit_color,
 								transition_weight,
 								FLAG(_build_sprite_viewer_space_bit));

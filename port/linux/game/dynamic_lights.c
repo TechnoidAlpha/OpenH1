@@ -615,7 +615,7 @@ the falloff and cutoff cosines), its power the radiosity colour
 lightmap tool's irradiance a unit away on its axis) x LT_TOOL_K, the tool's
 unit as every radiosity source's (lt_lights_build.c takes a fixture's
 colour to linear as its intensity, so the colour is sent as its root). Its
-reach: where its light on axis falls to DYNAMIC_LIGHTS_BAKED_LEAST. A light
+reach: where its light on axis falls to lt_fixture_reach's threshold. A light
 the game draws (flagged dynamic) is the game's already. Lit with the
 lightmap (the setting off, or a level that keeps its lightmap), none: the
 bake has them. The object a light is on gives no object lamps then
@@ -631,13 +631,9 @@ fitted, on a50's floodlights (levels\a50\devices\light_ground's "light
 ground spot": radiosity 1.8 white), whose pools on the back walls the old
 fit against the classic's lightmap (0.446 with the colour taken linear
 after it) gave 0.617 of power, the tool's unit 0.573) */
-/* the light on axis (linear irradiance) where a light's reach ends, and the
-reach's bounds (world units) */
-#define DYNAMIC_LIGHTS_BAKED_LEAST 0.0005f
-#define DYNAMIC_LIGHTS_BAKED_REACH_LEAST 2.0f
-#define DYNAMIC_LIGHTS_BAKED_REACH_MOST 60.0f
-/* drawn while its reach comes this near the camera */
+/* drawn while its reach comes this near the camera (expanded under RT lighting) */
 #define DYNAMIC_LIGHTS_BAKED_RANGE 40.0f
+#define DYNAMIC_LIGHTS_BAKED_RANGE_RT 256.0f
 
 /* (object_lights.c's light_datum, as far as its intensity scale) */
 struct dynamic_lights_light_datum
@@ -795,11 +791,10 @@ static long dynamic_lights_power_add(long count, real_point3d const *position, r
 	strongest = MAX(power[0], MAX(power[1], power[2]));
 	if (!(strongest > 0.0f))
 		return count;
-	reach = sqrtf(strongest / DYNAMIC_LIGHTS_BAKED_LEAST);
-	reach = reach < DYNAMIC_LIGHTS_BAKED_REACH_LEAST ? DYNAMIC_LIGHTS_BAKED_REACH_LEAST :
-		reach > DYNAMIC_LIGHTS_BAKED_REACH_MOST ? DYNAMIC_LIGHTS_BAKED_REACH_MOST : reach;
+	reach = lt_fixture_reach(strongest);
 	vector_from_points3d(&render.camera.position, position, &to);
-	if (magnitude3d(&to) - reach > DYNAMIC_LIGHTS_BAKED_RANGE && !dynamic_lights_survey.lights)
+	if (magnitude3d(&to) - reach > (lt_lights_pass_on() ? DYNAMIC_LIGHTS_BAKED_RANGE_RT : DYNAMIC_LIGHTS_BAKED_RANGE) &&
+		!dynamic_lights_survey.lights)
 		return count;
 	scenario_location_from_point(&location, (real_point3d *)position);
 	if (location.cluster_index == NONE)

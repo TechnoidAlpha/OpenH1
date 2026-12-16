@@ -89,6 +89,14 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_IMAGE_STILL_DIRECTION 14
 #define LT2_IMAGE_PROBES 15
 #define LT2_IMAGE_OWN_VIS 16
+#define LT2_IMAGE_META 18
+#define LT2_IMAGE_PT_RR_NORMAL 20
+#define LT2_IMAGE_PT_RR_DIFFUSE 21
+#define LT2_IMAGE_PT_RR_SPECULAR 22
+#define LT2_IMAGE_PT_RR_DISTANCE 23
+// Scale RR hit distance (0.01..10000 wu) into normal FP16 range (4e-5..39.0)
+// without subnormal loss or FP16 overflow when LT2_IMAGE_FINAL is RGBA16F.
+#define LT2_PT_RR_HIT_SCALE 256.0
 #define LT2_IMAGE_OWN_STILL 24
 #define LT2_IMAGE_OWN_LIGHTS 32
 #define LT2_IMAGE_OWN_DIRECT 40
@@ -125,7 +133,9 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define LT2_IMAGE_VOLUME 71
 #define LT2_IMAGE_OWN_EFFECTS 72
 #define LT2_IMAGE_OWN_VOLUME 80
-#define LT2_IMAGES 88
+#define LT2_IMAGE_WEATHER_ROOF (LT2_IMAGE_OWN_VOLUME + 3)
+#define LT2_IMAGE_SKY_MIP 88
+#define LT2_IMAGES 89
 #define LT2_BUFFER_FRAME 0
 #define LT2_BUFFER_OWN_VIS 1
 #define LT2_BUFFER_OWN_STILL 3
@@ -185,6 +195,15 @@ layout(set = 0, binding = 0, std140) uniform Lt2Uniforms
     // x 1 the sky map whole this frame
     uvec4 sky;
     uvec4 lane[LT2_LANES];
+    // unified RT weather:
+    //   weather_params: x kind (0=none, 1=rain, 2=snow), y precip_intensity, z surface_intensity, w fall_speed
+    //   weather_wind:   xyz wind velocity (wu/s), w flake_size
+    //   weather_roof:   xy snapped roof map origin (wu), z inv_extent (1/80.0), w ripple_rate
+    //   weather_tint:   xyz linear tint RGB, w visor_enabled (1.0 in 1P gameplay, 0.0 otherwise)
+    vec4 weather_params;
+    vec4 weather_wind;
+    vec4 weather_roof;
+    vec4 weather_tint;
 } pass;
 layout(set = 0, binding = 1) uniform accelerationStructureEXT scene;
 // every slot sampled, by its texels' kind (a slot of the other kind, or empty, holds a stand-in of zeros)

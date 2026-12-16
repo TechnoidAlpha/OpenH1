@@ -1424,7 +1424,11 @@ static void tall_build_search(struct screen_tall *tall, struct menu_screen const
 					!strcmp(button->action, "search next") && menu_screen_when(button->when))
 				{
 					search->key_name = button->key;
-					search->key = tall_add(tall, search->list, tall_tag("header_detail_left"),
+					/* Parent to screen (like tall->detail_key), not search->list:
+					 * header_detail_left is 300px wide, so placing it in a column_list
+					 * turned it into a mouse item that swallowed clicks on SEARCH and
+					 * its magnifying glass. */
+					search->key = tall_add(tall, tall->body->parent, tall_tag("header_detail_left"),
 						(short)(right - 16 - TALL_SEARCH_GAP - TALL_BAND_SEARCH_WORD), y, 106, 0, 0, 0);
 					tall_text_set(search->key, tall_key_picture(button->key));
 				}
@@ -2235,7 +2239,8 @@ static void tall_build_panel(struct screen_tall *tall, struct screen_open *open,
 				if (box)
 					box->picture = tag_loaded(BITMAP_GROUP_TAG, !strcmp(block->picture, "missions") ?
 						"ui\\shell\\bitmaps\\sp_levels" : !strcmp(block->picture, "checkpoint") ?
-						"pc\\screens\\checkpoint_shot" : "ui\\shell\\bitmaps\\mp_map_grafix");
+						"pc\\screens\\checkpoint_shot" : !strcmp(block->picture, "gametypes") ?
+						"ui\\shell\\bitmaps\\game_type_grafix" : "ui\\shell\\bitmaps\\mp_map_grafix");
 			}
 			visible_set_safe(line->widget, FALSE);
 			y = (short)(y + line->room);
@@ -3998,7 +4003,8 @@ static boolean tall_control_frame(struct screen_tall *tall, struct screen_row_wi
 	}
 	else if (control != MENU_TABLE_CONTROL_PIP)
 		control = MENU_TABLE_CONTROL_NONE;
-	spin = choices[0] && tall_control_spins(control, tall->columns[column_index].arrows != NONE,
+	spin = cell->opens != MENU_TABLE_OPENS_PLAIN && choices[0] && tall_control_spins(control,
+		tall->columns[column_index].arrows != NONE,
 		cell->text[0] != 0 || cell->opens != MENU_TABLE_OPENS_NONE, width, cell->opens);
 	if (spin && control == MENU_TABLE_CONTROL_PIP)
 		control = MENU_TABLE_CONTROL_NONE;
@@ -4739,23 +4745,30 @@ static void tall_rows_frame(struct screen_tall *tall, struct widget_instance *sc
 			}
 			if (!row->text[column_index])
 				continue;
+			/* (its words a field being typed into: its row's, drawn directly in
+			place of any control or arrows) */
+			if (cell.editing && pc_menu_text_field_editing(NULL))
+			{
+				short choice;
+
+				row->control[column_index] = MENU_TABLE_CONTROL_NONE;
+				row->control_spin[column_index] = FALSE;
+				row->control_opens[column_index] = MENU_TABLE_OPENS_NONE;
+				for (choice = 0; choice < MENU_TABLE_CHOICES; choice++)
+					visible_set_safe(row->choice[column_index][choice], FALSE);
+				visible_set_safe(row->badge[column_index], FALSE);
+				visible_set_safe(row->lock[column_index], FALSE);
+				row->text[column_index]->visible = TRUE;
+				pc_menu_text_field_show(row->text[column_index], "", TRUE);
+				tall_color(tall, row->text[column_index], 0xFFFFFFFFUL);
+				continue;
+			}
 			/* (a control cell's control; where it has none or none fits, its
 			words, as a column of words') */
 			if (column->block->cell == MENU_SCREEN_CELL_CONTROL &&
 				tall_control_frame(tall, row, column_index, &cell, row_focused,
 					cell.disabled != 0 || (tall->plates && disabled)))
 			{
-				/* (its words a field being typed into: its row's) */
-				if (cell.editing && pc_menu_text_field_editing(NULL))
-				{
-					short choice;
-
-					row->control[column_index] = MENU_TABLE_CONTROL_NONE;
-					for (choice = 0; choice < MENU_TABLE_CHOICES; choice++)
-						visible_set_safe(row->choice[column_index][choice], FALSE);
-					visible_set_safe(row->badge[column_index], FALSE);
-					pc_menu_text_field_show(row->text[column_index], "", TRUE);
-				}
 				continue;
 			}
 			row->text[column_index]->visible = TRUE;
@@ -5397,16 +5410,21 @@ static void tall_panel_frame(struct screen_tall *tall, struct screen_open *open)
 			/* (its words again: they may have bindings, START GAME's countdown) */
 			if (shown && prompt->widget)
 			{
-				char label[MENU_SCREEN_MAXIMUM_TEXT];
-				char text[MENU_SCREEN_MAXIMUM_TEXT];
-				/* (the panel's last outlined (tall_build_panel): its key while
-				it has the focus) */
-				boolean plain = touch || button < panel->button_count - 1 ||
-					!(prompt->filled || tall->body->focused_child == panel->bars[button]);
+				if (pc_menu_text_field_editing(prompt->widget))
+					pc_menu_text_field_show(prompt->widget, "", TRUE);
+				else
+				{
+					char label[MENU_SCREEN_MAXIMUM_TEXT];
+					char text[MENU_SCREEN_MAXIMUM_TEXT];
+					/* (the panel's last outlined (tall_build_panel): its key while
+					it has the focus) */
+					boolean plain = touch || button < panel->button_count - 1 ||
+						!(prompt->filled || tall->body->focused_child == panel->bars[button]);
 
-				tall_text(tall, prompt->block->label, label, sizeof(label));
-				snprintf(text, sizeof(text), plain ? "%s%s" : "%s %s", plain ? "" : tall_key_picture(prompt->key), label);
-				tall_text_set(prompt->widget, text);
+					tall_text(tall, prompt->block->label, label, sizeof(label));
+					snprintf(text, sizeof(text), plain ? "%s%s" : "%s %s", plain ? "" : tall_key_picture(prompt->key), label);
+					tall_text_set(prompt->widget, text);
+				}
 			}
 		}
 	}

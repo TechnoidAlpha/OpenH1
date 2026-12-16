@@ -744,6 +744,43 @@ long body_impulse_sound_new(
 	return unspatialized_impulse_sound_new(definition_index, scale);
 }
 
+/* port: local first-person weapon handling sounds (reload, ready, put-away,
+melee) played relative to the listener at a subtle weapon offset (forward,
+left, up) so turning quickly does not leave the sound behind in world space */
+long first_person_impulse_sound_new(
+	long definition_index,
+	real scale)
+{
+	struct sound_source source;
+	long sound_index;
+
+	match_assert(
+		"c:\\halo\\SOURCE\\sound\\game_sound.c",
+		346,
+		scale>=0.f && scale<=1.f);
+
+	csmemset(&source, 0, sizeof(source));
+	source.spatialization_mode = _sound_spatialization_mode_relative;
+	source.scale = scale;
+	source.gain = 1.f;
+	source.location.position.x = 0.25f;
+	source.location.position.y = -0.06f;
+	source.location.position.z = -0.08f;
+	source.location.forward = *global_forward3d;
+	source.location.game_location.cluster_index = NONE;
+	game_sound_speech_begin(definition_index, NONE);
+	sound_index = sound_new_impulse(
+		definition_index,
+		&source,
+		NONE,
+		NULL,
+		NULL,
+		0);
+	sound_port_next_impulse_permutation(NONE, NONE);
+
+	return sound_index;
+}
+
 /* port: audio.propagation "inhouse": a pickup heard at the hand that took
 it (the unit's right hand's marker, or its left's), as a sound of the world
 (object_impulse_sound_new); in the other modes, or with no unit or hand,

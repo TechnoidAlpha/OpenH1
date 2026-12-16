@@ -146,6 +146,11 @@ void host_render_stream_set_backend(const struct host_render_backend *backend)
 	(void)backend;
 }
 
+void host_render_stream_set_event_pump(host_render_event_pump pump)
+{
+	(void)pump;
+}
+
 void host_render_stream_set_screenshot_writer(host_render_screenshot_writer writer)
 {
 	(void)writer;

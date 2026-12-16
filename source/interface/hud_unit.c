@@ -90,6 +90,7 @@ symbols in this file:
 #include "units/units.h"
 #include "network_chat.h" /* port: port/linux/game/network_chat.c */
 #include "spartan_link.h" /* port: port/linux/game/spartan_link.c */
+#include "render_interpolation.h" /* port: port/linux/game/render_interpolation.c */
 
 #ifdef HALO_VR
 /* port/linux/game/vr_death.c: as the player is back from the VR mode's
@@ -1146,14 +1147,24 @@ void hud_render_unit_interface(
 					if (hud_definition->shield_meter.meter.meter_bitmap.index != NONE)
 					{
 						real reference_shield_vitality;
+						real drawn_shield_vitality;
 						short value_scale;
 						struct meter_hud_element_definition overcharge_meter;
 
 						game_engine_running();
 						if (unit_count == 0)
+						{
 							reference_shield_vitality = hud_state->last_shield_vitality;
+							drawn_shield_vitality = render_interpolation_hud_meter(
+								local_player_index,
+								RENDER_INTERPOLATION_METER_SHIELD,
+								hud_unit->object.shield_vitality);
+						}
 						else
+						{
 							reference_shield_vitality = hud_unit->object.shield_vitality;
+							drawn_shield_vitality = hud_unit->object.shield_vitality;
+						}
 						value_scale = hud_definition->shield_meter.meter.value_scale ?
 							hud_definition->shield_meter.meter.value_scale :
 							UNSIGNED_CHAR_MAX;
@@ -1176,7 +1187,7 @@ void hud_render_unit_interface(
 							{
 								boolean first_meter = overcharge_index == 0;
 								real shield_vitality = PIN(
-									hud_unit->object.shield_vitality * HUD_UNIT_SHIELD_BOOT - (real)overcharge_index,
+									drawn_shield_vitality * HUD_UNIT_SHIELD_BOOT - (real)overcharge_index,
 									0.0f,
 									1.0f);
 								real last_shield_vitality = PIN(
@@ -1493,22 +1504,28 @@ void hud_render_unit_interface(
 							if (meter_bitmap_index != NONE)
 							{
 								real value_scale = (real)meter->panel.meter.value_scale;
+								real meter_value = meter->type == 0 ?
+									render_interpolation_hud_meter(
+										local_player_index,
+										RENDER_INTERPOLATION_METER_FLASHLIGHT,
+										auxilary_values[meter->type]) :
+									auxilary_values[meter->type];
 
 								hud_draw_meter(
 									local_player_index,
 									&hud_definition->absolute_placement,
 									&meter->panel.meter,
 									(byte)PIN(
-										fast_ftol(value_scale * auxilary_values[meter->type]),
+										fast_ftol(value_scale * meter_value),
 										0,
 										UNSIGNED_CHAR_MAX),
 									(byte)PIN(
-										fast_ftol(value_scale * auxilary_values[meter->type]),
+										fast_ftol(value_scale * meter_value),
 										0,
 										UNSIGNED_CHAR_MAX),
 									draw_flags,
 									-1.0f,
-									auxilary_values[meter->type]);
+									meter_value);
 							}
 						}
 						/* port: (flashing as it goes off, the tick having stepped

@@ -49,6 +49,7 @@ at startup whether to play them anyway, turn those named off, or quit
 #include "platform.h"
 #include "port_config.h"
 #include "port_mods.h"
+#include "loading_screen.h"
 #include "posix.h"
 #include "tomlc17.h"
 
@@ -1048,6 +1049,7 @@ int port_mods_path_read(const char *path, unsigned long offset, void *buffer, un
 
 	if (!path)
 		return 0;
+	halo_loading_pump_events();
 	if (bounce && !(staging = malloc(READ_BOUNCE_SIZE)))
 		return 0;
 #ifdef HALO_GUEST

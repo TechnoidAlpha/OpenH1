@@ -21,9 +21,9 @@ the executable, which alone holds NVIDIA's NGX library.
   corner given). The output is the module's own RGBA16F image, blitted into
   the destination's rectangle.
 - On the core's command buffer between wide barriers, as FSR's work.
-- Ray Reconstruction (the module's ABI 2) is the add-on's still, but
-  nothing here uses it: the ray-traced lighting (lt2) has no denoiser, and
-  Super Resolution upscales it as any frame.
+- HALO_PT_RR opts the source-lit path into Ray Reconstruction (ABI 2).
+  On a full floating-point DLSS view, PT hands its noisy frame and guides
+  to NGX before the HUD. Other views use their usual temporal method.
 - Frame Generation (the module's ABI 3; display.frame_generation "dlss",
   xgpu_vulkan_framegen.c's generator): one feature, made for the back
   buffer's size and format and the 3D view's render size, and made again
@@ -40,7 +40,9 @@ Render thread alone, as the core.
 #include "xgpu_vulkan_framegen.h"
 #include "host.h"
 #include "host_load_trace.h"
-#include "dlss_addon_folder.h"
+
+/* (xgpu_vulkan.c's shared pipeline cache) */
+VkPipelineCache xgpu_vulkan_pipeline_cache(void);
 
 #include <math.h>
 #include <stdio.h>
@@ -54,6 +56,7 @@ Render thread alone, as the core.
 #endif
 
 #define GARBAGE 16
+#define RR_POOLS 12
 
 struct dlss_output
 {
@@ -68,7 +71,7 @@ struct dlss_context
 {
 	void *feature;
 	uint32_t render[2], output[2];
-	int hdr;
+	int hdr, reset;
 	struct dlss_output output_image;
 };
 
@@ -79,6 +82,24 @@ static struct
 	VkDevice device;
 	VkPhysicalDeviceMemoryProperties memory;
 	struct dlss_context contexts[XGPU_VULKAN_FSR_WINDOWS];
+	struct
+	{
+		int ready, pending, fresh;
+		VkDescriptorSet sets[2];
+		unsigned reserved_pool;
+		uint32_t preset;
+		char version[64];
+		uint32_t seen_width, seen_height;
+		uint64_t seen_frame, guide_frame, last_frame;
+		struct xgpu_vulkan_dlss_pt_frame pt;
+		void *feature;
+		struct dlss_output decoded, denoised, encoded;
+		VkDescriptorSetLayout set_layout;
+		VkPipelineLayout layout;
+		VkPipeline transfer;
+		VkDescriptorPool pools[RR_POOLS];
+		uint64_t serials[RR_POOLS];
+	} rr;
 	/* features and images let go of, released once the submission that
 	last used them is done */
 	struct
@@ -119,34 +140,19 @@ static struct
 /* ---------- the module */
 
 #if !defined(__ANDROID__) && !defined(__APPLE__)
-/* the module at path (NULL: the one beside the executable) loaded: its
-entry, NULL if it could not be */
-static openh1_dlss_entry module_open(const char *path)
+/* the bundled module beside the executable (or in ../lib/openh1 via rpath on
+Linux) loaded: its entry, NULL if absent or unusable */
+static openh1_dlss_entry module_open(void)
 {
 #ifdef _WIN32
-	HMODULE library;
+	HMODULE library = LoadLibraryExW(L"openh1_dlss.dll", NULL,
+		LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 
-	if (path)
-	{
-		wchar_t wide[1200];
-
-		/* (the DLSS runtime beside it found there: the module's own folder,
-		openh1_dlss.c's) */
-		if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)(sizeof(wide) / sizeof(wide[0]))))
-			return NULL;
-		library = LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-	}
-	else
-		library = LoadLibraryExW(L"openh1_dlss.dll", NULL,
-			LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 	return library ? (openh1_dlss_entry)(void *)GetProcAddress(library, "openh1_dlss") : NULL;
 #else
-	/* (beside the executable: its rpath's $ORIGIN) */
-	void *library = dlopen(path ? path : "libopenh1_dlss.so", RTLD_NOW | RTLD_LOCAL);
+	/* (beside the executable: its rpath's $ORIGIN:$ORIGIN/../lib/openh1) */
+	void *library = dlopen("libopenh1_dlss.so", RTLD_NOW | RTLD_LOCAL);
 
-	if (!library && path)
-		host_logf(HOST_LOG_WARN, "vulkan: display.temporal_aa \"dlss\": the DLSS add-on's module did not load (%s)",
-			dlerror());
 	return library ? (openh1_dlss_entry)dlsym(library, "openh1_dlss") : NULL;
 #endif
 }
@@ -163,35 +169,7 @@ int xgpu_vulkan_dlss_load(void)
 		return 1;
 	if (getenv("HALO_VULKAN_NO_DLSS"))
 		return 0;
-	/* (the add-on's, unless it is to be removed: dlss_addon_folder.h) */
-	{
-		char folder[1024], path[1200], mark[1200];
-		FILE *file;
-
-		if (dlss_addon_folder(folder, sizeof(folder)))
-		{
-			snprintf(path, sizeof(path), "%s" DLSS_ADDON_SEPARATOR DLSS_ADDON_NAME DLSS_ADDON_SEPARATOR
-				DLSS_ADDON_MODULE, folder);
-			snprintf(mark, sizeof(mark), "%s" DLSS_ADDON_SEPARATOR DLSS_ADDON_NAME DLSS_ADDON_SEPARATOR
-				DLSS_ADDON_REMOVE_MARK, folder);
-			if ((file = fopen(mark, "rb")) != NULL)
-			{
-				fclose(file);
-				path[0] = 0;
-			}
-			else if ((file = fopen(path, "rb")) != NULL)
-				fclose(file);
-			else
-				path[0] = 0;
-			if (path[0])
-				entry = module_open(path);
-			if (entry)
-				host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"dlss\": the DLSS add-on's module, %s", path);
-		}
-	}
-	/* (a build's, beside the executable) */
-	if (!entry)
-		entry = module_open(NULL);
+	entry = module_open();
 	if (!entry)
 		return 0;
 	dlss.calls = entry();
@@ -278,6 +256,12 @@ int xgpu_vulkan_dlss_create(const struct xgpu_vulkan_dlss_device *device)
 		device->get_device_proc_addr, device->data_folder, module_log))
 		return 0;
 	dlss.ready = 1;
+	if (!(getenv("HALO_PT_RR") && !strcmp(getenv("HALO_PT_RR"), "0")))
+	{
+		dlss.rr.ready = calls->abi >= 2 && calls->rr_available(dlss.rr.version, sizeof(dlss.rr.version));
+		host_logf(HOST_LOG_INFO, "vulkan: PT Ray Reconstruction %s", dlss.rr.ready ?
+			"available for full-window floating-point DLSS views" : "unavailable, using the PT resolve");
+	}
 	/* (Frame Generation: the module's ABI 3, the GPU's and the runtime's) */
 	{
 		uint32_t most = 0;
@@ -359,6 +343,14 @@ static void context_release(struct dlss_context *context)
 	memset(context, 0, sizeof(*context));
 }
 
+/* NGX Vulkan requires VK_PIPELINE_STAGE_ALL_COMMANDS_BIT around feature creation,
+image transitions, and EvaluateFeature (DLSS 3.10 RR internally overlaps stages
+beyond bare COMPUTE|TRANSFER, causing Xid 13 MMU faults with 2+ frames in flight). */
+static VkPipelineStageFlags dlss_ngx_stage(void)
+{
+	return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+}
+
 /* an image of format the feature or the composition writes (storage) and
 a blit or the feature reads, into the GENERAL layout with the work
 recorded */
@@ -436,7 +428,7 @@ static int image_make(VkCommandBuffer commands, struct dlss_output *image, uint3
 	transition.srcQueueFamilyIndex = transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	transition.image = image->image;
 	transition.subresourceRange = view.subresourceRange;
-	dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
+	dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dlss_ngx_stage(), 0, 0,
 		NULL, 0, NULL, 1, &transition);
 	return 1;
 }
@@ -466,17 +458,18 @@ static void blit(VkCommandBuffer commands, VkImage from, const int32_t source[4]
 
 /* (a frame DLSS cannot do: the view scaled into the destination as it is,
 linearly, rather than nothing) */
-static void fallback_blit(const struct xgpu_vulkan_fsr_frame *frame)
+static void fallback_blit(const struct xgpu_vulkan_fsr_frame *frame, const struct dlss_output *corrected)
 {
 	struct xgpu_vulkan_image *read[1], *written[1];
 	VkCommandBuffer commands;
 
-	if (!dlss.vkCmdBlitImage || frame->color == frame->destination)
+	if (!dlss.vkCmdBlitImage || (!corrected && frame->color == frame->destination))
 		return;
 	read[0] = frame->color;
 	written[0] = frame->destination;
 	commands = xgpu_vulkan_outside_begin(read, 1, written, 1);
-	blit(commands, xgpu_vulkan_image_handle(frame->color), frame->source, xgpu_vulkan_image_handle(frame->destination),
+	blit(commands, corrected ? corrected->image : xgpu_vulkan_image_handle(frame->color), frame->source,
+		xgpu_vulkan_image_handle(frame->destination),
 		frame->destination_rectangle, VK_FILTER_LINEAR);
 	xgpu_vulkan_outside_end(commands);
 }
@@ -494,7 +487,9 @@ static struct openh1_dlss_image image_of(struct xgpu_vulkan_image *image, VkImag
 	return made;
 }
 
-static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
+static struct openh1_dlss_image rr_image(const struct dlss_output *image);
+
+static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame, const struct dlss_output *corrected)
 {
 	struct dlss_context *context = window >= 0 && window < XGPU_VULKAN_FSR_WINDOWS ? &dlss.contexts[window] : NULL;
 	const struct xgpu_vulkan_image_description *source, *destination;
@@ -561,7 +556,7 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 		context->hdr = hdr;
 	}
 	memset(&evaluate, 0, sizeof(evaluate));
-	evaluate.color = image_of(frame->color, VK_IMAGE_ASPECT_COLOR_BIT);
+	evaluate.color = corrected ? rr_image(corrected) : image_of(frame->color, VK_IMAGE_ASPECT_COLOR_BIT);
 	evaluate.depth = image_of(frame->depth, VK_IMAGE_ASPECT_DEPTH_BIT);
 	evaluate.motion = image_of(frame->motion, VK_IMAGE_ASPECT_COLOR_BIT);
 	evaluate.output.image = context->output_image.image;
@@ -578,15 +573,16 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 	/* (the motion a fraction of the view: the render's pixels) */
 	evaluate.motion_scale[0] = (float)render[0];
 	evaluate.motion_scale[1] = (float)render[1];
-	evaluate.reset = frame->reset != 0;
+	evaluate.reset = frame->reset || context->reset;
 	ok = dlss.calls->feature_evaluate(commands, context->feature, &evaluate);
 	if (ok)
 	{
+		context->reset = 0;
 		memset(&memory, 0, sizeof(memory));
 		memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 		memory.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+		dlss.vkCmdPipelineBarrier(commands, dlss_ngx_stage(), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
 			&memory, 0, NULL, 0, NULL);
 		whole[0] = whole[1] = 0;
 		whole[2] = (int32_t)output[0];
@@ -604,15 +600,431 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 	return ok;
 }
 
+/* The last full-window DLSS call supplies the actual render size. This keeps
+   an SDR, split-screen, FSR or reference view on its regular PT path. */
+static int rr_prepare(void)
+{
+	struct xgpu_vulkan_sampler_description nearest = { 0 };
+	VkDescriptorSetLayoutBinding binding[3] = { 0 };
+	VkDescriptorSetLayoutCreateInfo descriptors = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uint32_t) };
+	VkPipelineLayoutCreateInfo layout = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	VkComputePipelineCreateInfo pipeline = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+	VkSampler sampler;
+	unsigned i;
+
+	nearest.anisotropy = 1;
+	sampler = xgpu_vulkan_sampler(&nearest);
+	if (!sampler)
+		return 0;
+	for (i = 0; i < 3; i++)
+	{
+		binding[i].binding = i;
+		binding[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		binding[i].descriptorCount = 1;
+		binding[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		binding[i].pImmutableSamplers = i < 2 ? &sampler : NULL;
+	}
+	descriptors.bindingCount = 3;
+	descriptors.pBindings = binding;
+	if (dlss.vkCreateDescriptorSetLayout(dlss.device, &descriptors, NULL, &dlss.rr.set_layout) != VK_SUCCESS)
+		return 0;
+	layout.setLayoutCount = 1;
+	layout.pSetLayouts = &dlss.rr.set_layout;
+	layout.pushConstantRangeCount = 1;
+	layout.pPushConstantRanges = &push;
+	if (dlss.vkCreatePipelineLayout(dlss.device, &layout, NULL, &dlss.rr.layout) != VK_SUCCESS)
+		return 0;
+	pipeline.layout = dlss.rr.layout;
+	pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipeline.stage.module = xgpu_vulkan_lt2_kernel_built_in("lt2_pt_rr_transfer.comp");
+	pipeline.stage.pName = "main";
+	if (!pipeline.stage.module || dlss.vkCreateComputePipelines(dlss.device, xgpu_vulkan_pipeline_cache(), 1, &pipeline,
+		NULL, &dlss.rr.transfer) != VK_SUCCESS)
+		return 0;
+	xgpu_vulkan_pipeline_cache_grew(1);
+	return 1;
+}
+
+static void rr_disable(const char *why)
+{
+	host_logf(HOST_LOG_WARN, "vulkan: PT Ray Reconstruction disabled: %s; returning to PT resolve and DLSS SR", why);
+	dlss.rr.ready = dlss.rr.pending = 0;
+}
+
+static int rr_sets(VkDescriptorSet sets[2]);
+
+int xgpu_vulkan_dlss_pt_enabled(const int32_t rectangle[4], uint32_t width, uint32_t height)
+{
+	if (!dlss.rr.ready || !dlss.rr.feature || !width || !height ||
+		width != dlss.rr.seen_width || height != dlss.rr.seen_height ||
+		rectangle[0] || rectangle[1] || rectangle[2] != (int32_t)width || rectangle[3] != (int32_t)height ||
+		xgpu_vulkan_frame_number() - dlss.rr.seen_frame > 1)
+		return 0;
+	if (!rr_sets(dlss.rr.sets))
+	{
+		rr_disable("could not allocate the color-transfer descriptors");
+		return 0;
+	}
+	return 1;
+}
+
+void xgpu_vulkan_dlss_pt_frame(const struct xgpu_vulkan_dlss_pt_frame *frame)
+{
+	dlss.rr.pending = frame != NULL;
+	if (frame)
+	{
+		dlss.rr.pt = *frame;
+		dlss.rr.guide_frame = xgpu_vulkan_frame_number();
+	}
+}
+
+static void rr_release(void)
+{
+	garbage_add(dlss.rr.feature, &dlss.rr.decoded, &dlss.rr.denoised, &dlss.rr.encoded);
+	dlss.rr.feature = NULL;
+	memset(&dlss.rr.decoded, 0, sizeof(dlss.rr.decoded));
+	memset(&dlss.rr.denoised, 0, sizeof(dlss.rr.denoised));
+	memset(&dlss.rr.encoded, 0, sizeof(dlss.rr.encoded));
+}
+
+static void rr_barrier(VkCommandBuffer commands, VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+	VkPipelineStageFlags dst_stage, VkAccessFlags dst_access)
+{
+	VkMemoryBarrier barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	barrier.srcAccessMask = src_access;
+	barrier.dstAccessMask = dst_access;
+	dlss.vkCmdPipelineBarrier(commands, src_stage, dst_stage, 0, 1, &barrier, 0, NULL, 0, NULL);
+}
+
+/* One pair of sets per submission. Descriptors must remain unchanged until
+   all work using that submission's pool has completed. */
+static int rr_sets(VkDescriptorSet sets[2])
+{
+	uint64_t serial = xgpu_vulkan_serial();
+	unsigned slot = (unsigned)(serial % RR_POOLS);
+	VkDescriptorPool pool = dlss.rr.pools[slot];
+	VkDescriptorSetLayout layouts[2] = { dlss.rr.set_layout, dlss.rr.set_layout };
+	VkDescriptorSetAllocateInfo alloc = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	if (!pool)
+	{
+		VkDescriptorPoolSize sizes[2] = {
+			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 }
+		};
+		VkDescriptorPoolCreateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+		info.maxSets = 8;
+		info.poolSizeCount = 2;
+		info.pPoolSizes = sizes;
+		if (dlss.vkCreateDescriptorPool(dlss.device, &info, NULL, &pool) != VK_SUCCESS)
+			return 0;
+		dlss.rr.pools[slot] = pool;
+	}
+	else if (dlss.rr.serials[slot] != serial)
+	{
+		if (dlss.rr.serials[slot] > xgpu_vulkan_completed())
+			xgpu_vulkan_wait(dlss.rr.serials[slot]);
+		if (dlss.vkResetDescriptorPool(dlss.device, pool, 0) != VK_SUCCESS)
+			return 0;
+	}
+	dlss.rr.reserved_pool = slot;
+	dlss.rr.serials[slot] = serial;
+	alloc.descriptorPool = pool;
+	alloc.descriptorSetCount = 2;
+	alloc.pSetLayouts = layouts;
+	return dlss.vkAllocateDescriptorSets(dlss.device, &alloc, sets) == VK_SUCCESS;
+}
+
+static void rr_transfer(VkCommandBuffer commands, VkDescriptorSet set, VkImageView source, VkImageView coverage,
+	VkImageView into, uint32_t width, uint32_t height, uint32_t encode)
+{
+	VkDescriptorImageInfo images[3] = { { 0 } };
+	VkWriteDescriptorSet writes[3] = { { 0 } };
+	unsigned i;
+
+	images[0].imageView = source;
+	images[1].imageView = coverage;
+	images[2].imageView = into;
+	for (i = 0; i < 3; i++)
+	{
+		images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = set;
+		writes[i].dstBinding = i;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		writes[i].pImageInfo = &images[i];
+	}
+	dlss.vkUpdateDescriptorSets(dlss.device, 3, writes, 0, NULL);
+	dlss.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, dlss.rr.transfer);
+	dlss.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, dlss.rr.layout, 0, 1, &set, 0, NULL);
+	dlss.vkCmdPushConstants(commands, dlss.rr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(encode), &encode);
+	dlss.vkCmdDispatch(commands, (width + 7) / 8, (height + 7) / 8, 1);
+}
+
+static struct openh1_dlss_image rr_image(const struct dlss_output *image)
+{
+	struct openh1_dlss_image resource;
+	resource.image = image->image;
+	resource.view = image->view;
+	resource.format = image->format;
+	resource.width = image->width;
+	resource.height = image->height;
+	resource.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	return resource;
+}
+
+static int rr_camera(const struct xgpu_vulkan_fsr_frame *view, struct openh1_dlss_rr_frame *frame)
+{
+	const float (*camera)[4] = dlss.rr.pt.camera;
+	float axes[3][3], offset[2], length[3];
+	float near = view->near_plane, far = view->far_plane;
+	int axis, k;
+
+	if (!(far > near && near > 0.0f))
+		return 0;
+	/* The raster's middle ray includes the viewport offset and the current
+	   jitter. Remove its components along right and down to find forward. */
+	for (k = 0; k < 3; k++)
+		axes[2][k] = camera[1][k];
+	for (axis = 0; axis < 2; axis++)
+	{
+		const float *v = camera[axis + 2];
+		float squared = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
+		if (!(squared > 0.0f))
+			return 0;
+		offset[axis] = (camera[1][0]*v[0] + camera[1][1]*v[1] + camera[1][2]*v[2]) / squared;
+		for (k = 0; k < 3; k++)
+		{
+			axes[axis][k] = v[k];
+			axes[2][k] -= offset[axis] * v[k];
+		}
+	}
+	for (axis = 0; axis < 3; axis++)
+	{
+		float *v = axes[axis];
+		length[axis] = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+		if (!(length[axis] > 0.0f))
+			return 0;
+		for (k = 0; k < 3; k++)
+			frame->world_to_view[k*4 + axis] = v[k] / length[axis];
+		for (k = 0; k < 3; k++)
+			frame->world_to_view[12 + axis] -= camera[0][k] * frame->world_to_view[k*4 + axis];
+	}
+	/* NGX row-vector matrices, matching the raster depth (reversed, finite
+	   far plane) and the same jitter sign used for Super Resolution. */
+	frame->world_to_view[15] = 1.0f;
+	frame->view_to_clip[0] = length[2] / length[0];
+	frame->view_to_clip[5] = length[2] / length[1];
+	frame->view_to_clip[8] = -offset[0] - 2.0f * view->jitter[0] / frame->render[0];
+	frame->view_to_clip[9] = -offset[1] - 2.0f * view->jitter[1] / frame->render[1];
+	frame->view_to_clip[10] = -near / (far - near);
+	frame->view_to_clip[11] = 1.0f;
+	frame->view_to_clip[14] = near * far / (far - near);
+	return 1;
+}
+
+/* The transfer kernel writes rgba16f image2D. Other final targets use the
+   feature's intermediate and the Vulkan blit that converts their format. */
+static int rr_output_storage(const struct xgpu_vulkan_image *image)
+{
+	const struct xgpu_vulkan_image_description *description = xgpu_vulkan_image_description(image);
+	return description->type == XGPU_VULKAN_IMAGE_2D && description->samples <= 1 && description->levels == 1 &&
+		!description->channels && xgpu_vulkan_image_format(image) == VK_FORMAT_R16G16B16A16_SFLOAT &&
+		xgpu_vulkan_image_storage(image) && xgpu_vulkan_image_view(image);
+}
+
+/* Optional HALO_PT_RR_PRESET override (a..f or 1..6; default 0 = NGX default). */
+static uint32_t rr_preset_from_env(void)
+{
+	const char *env = getenv("HALO_PT_RR_PRESET");
+	if (!env || !env[0])
+		return 0;
+	if (env[0] >= 'a' && env[0] <= 'f' && !env[1])
+		return (uint32_t)(env[0] - 'a' + 1);
+	if (env[0] >= 'A' && env[0] <= 'F' && !env[1])
+		return (uint32_t)(env[0] - 'A' + 1);
+	return (uint32_t)strtoul(env, NULL, 10);
+}
+
+/* Allocate the feature before PT is allowed to bypass its resolve. Resizes
+   and cold starts get an ordinary playable frame while this occurs. */
+static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int direct)
+{
+	struct openh1_dlss_rr_create create = { { w, h }, { ow, oh }, rr_preset_from_env() };
+	VkCommandBuffer commands;
+	int ok;
+	if (dlss.rr.feature && dlss.rr.decoded.width == w && dlss.rr.decoded.height == h &&
+		dlss.rr.denoised.width == ow && dlss.rr.denoised.height == oh && (direct || dlss.rr.encoded.image))
+		return 1;
+	if (!dlss.rr.transfer && !rr_prepare())
+		return 0;
+	garbage_collect(0);
+	rr_release();
+	commands = xgpu_vulkan_outside_begin(NULL, 0, NULL, 0);
+	ok = image_make(commands, &dlss.rr.decoded, w, h, VK_FORMAT_R16G16B16A16_SFLOAT) &&
+		image_make(commands, &dlss.rr.denoised, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT) &&
+		(direct || image_make(commands, &dlss.rr.encoded, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT)) &&
+		(dlss.rr.feature = dlss.calls->rr_create(commands, &create)) != NULL;
+	xgpu_vulkan_outside_end(commands);
+	dlss.rr.preset = create.preset;
+	dlss.rr.fresh = 1;
+	return ok;
+}
+
+static int rr_size(struct xgpu_vulkan_image *image, uint32_t width, uint32_t height)
+{
+	return image && xgpu_vulkan_image_description(image)->width == width &&
+		xgpu_vulkan_image_description(image)->height == height;
+}
+
+static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dlss_output **corrected)
+{
+	const struct xgpu_vulkan_dlss_pt_frame *pt = &dlss.rr.pt;
+	struct xgpu_vulkan_image *read[] = { view->color, view->depth, view->motion, pt->normal_roughness,
+		pt->diffuse_albedo, pt->specular_albedo, pt->hit_distance };
+	struct xgpu_vulkan_image *write[] = { view->destination };
+	const struct xgpu_vulkan_image_description *render = xgpu_vulkan_image_description(view->color);
+	const struct xgpu_vulkan_image_description *output = xgpu_vulkan_image_description(view->destination);
+	struct openh1_dlss_rr_frame frame = { 0 };
+	VkDescriptorSet *sets = dlss.rr.sets;
+	VkCommandBuffer commands;
+	unsigned i;
+	int direct = rr_output_storage(view->destination), resized, ok;
+
+	if (!dlss.rr.pending || dlss.rr.guide_frame != xgpu_vulkan_frame_number())
+		return 0;
+	dlss.rr.pending = 0;
+	frame.render[0] = render->width;
+	frame.render[1] = render->height;
+	resized = memcmp(view->source, pt->rectangle, sizeof(pt->rectangle)) ||
+		dlss.rr.denoised.width != output->width || dlss.rr.denoised.height != output->height ||
+		(!direct && !dlss.rr.encoded.image) ||
+		view->destination_rectangle[0] || view->destination_rectangle[1] ||
+		view->destination_rectangle[2] != (int32_t)output->width ||
+		view->destination_rectangle[3] != (int32_t)output->height;
+	ok = !resized && rr_camera(view, &frame);
+	for (i = 0; i < sizeof(read)/sizeof(read[0]); i++)
+		ok = ok && rr_size(read[i], render->width, render->height);
+	xgpu_vulkan_pass_owner("DLSS RR");
+	commands = xgpu_vulkan_outside_begin(read, 7, write, 1);
+	/* The light pass reserved the sets before any intervening submissions. */
+	dlss.rr.serials[dlss.rr.reserved_pool] = xgpu_vulkan_serial();
+	if (ok)
+	{
+		/* outside_begin ordered all prior work before the decoder. */
+		rr_transfer(commands, sets[0], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
+			dlss.rr.decoded.view, render->width, render->height, 0);
+		rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+			dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+		frame.color = rr_image(&dlss.rr.decoded);
+		frame.output = rr_image(&dlss.rr.denoised);
+		frame.depth = image_of(view->depth, VK_IMAGE_ASPECT_DEPTH_BIT);
+		frame.motion = image_of(view->motion, VK_IMAGE_ASPECT_COLOR_BIT);
+		frame.normal_roughness = image_of(pt->normal_roughness, VK_IMAGE_ASPECT_COLOR_BIT);
+		frame.specular_hit_distance = image_of(pt->hit_distance, VK_IMAGE_ASPECT_COLOR_BIT);
+		frame.diffuse_albedo = image_of(pt->diffuse_albedo, VK_IMAGE_ASPECT_COLOR_BIT);
+		frame.specular_albedo = image_of(pt->specular_albedo, VK_IMAGE_ASPECT_COLOR_BIT);
+		memcpy(frame.jitter, view->jitter, sizeof(frame.jitter));
+		frame.motion_scale[0] = (float)render->width;
+		frame.motion_scale[1] = (float)render->height;
+		frame.reset = view->reset || pt->reset || dlss.rr.fresh || dlss.rr.last_frame + 1 != xgpu_vulkan_frame_number();
+		ok = dlss.calls->rr_evaluate(commands, dlss.rr.feature, &frame);
+	}
+	if (ok)
+	{
+		VkImageView destination = direct ? xgpu_vulkan_image_view(view->destination) : dlss.rr.encoded.view;
+		rr_barrier(commands, dlss_ngx_stage(), VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+		rr_transfer(commands, sets[1], dlss.rr.denoised.view, xgpu_vulkan_image_view(pt->diffuse_albedo),
+			destination, output->width, output->height, 1);
+		if (!direct)
+		{
+			int32_t whole[4] = { 0, 0, (int32_t)output->width, (int32_t)output->height };
+			rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+			blit(commands, dlss.rr.encoded.image, whole, xgpu_vulkan_image_handle(view->destination),
+				view->destination_rectangle, VK_FILTER_NEAREST);
+		}
+		dlss.rr.last_frame = xgpu_vulkan_frame_number();
+		if (dlss.rr.fresh)
+		{
+			char preset_note[32] = "";
+			if (dlss.rr.preset)
+			{
+				if (dlss.rr.preset >= 1 && dlss.rr.preset <= 6)
+					snprintf(preset_note, sizeof(preset_note), ", preset %c (%u)",
+						(char)('A' + dlss.rr.preset - 1), dlss.rr.preset);
+				else
+					snprintf(preset_note, sizeof(preset_note), ", preset %u", dlss.rr.preset);
+			}
+			host_logf(HOST_LOG_INFO, "vulkan: source-lit PT denoised and upscaled by NVIDIA DLSS Ray Reconstruction "
+				"(%ux%u to %ux%u, runtime %s%s)%s", render->width, render->height, output->width, output->height,
+				dlss.rr.version, preset_note, direct ? ", encoded directly into the destination" : "");
+		}
+	}
+	else if (rr_size(view->color, dlss.rr.decoded.width, dlss.rr.decoded.height) && pt->diffuse_albedo)
+	{
+		/* The opaque pass already used the reversible HDR shoulder. Restore
+		   Halo's ordinary display transfer before SR sees this frame. */
+		rr_barrier(commands, dlss_ngx_stage(), VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+		rr_transfer(commands, sets[1], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
+			dlss.rr.decoded.view, render->width, render->height, 2);
+		rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+			dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+		*corrected = &dlss.rr.decoded;
+	}
+	dlss.rr.fresh = resized;
+	xgpu_vulkan_outside_end(commands);
+	xgpu_vulkan_pass_owner(NULL);
+	if (!ok && !resized)
+		rr_disable("NGX or its Vulkan resources could not record the frame");
+	return ok;
+}
+
 int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 {
 	double started = host_pass_times > 0 ? host_load_trace_clock(CLOCK_MONOTONIC) : 0.0;
-	int done;
+	const struct dlss_output *corrected = NULL;
+	int done = 0;
 
-	done = upscale(window, frame);
-
+	if (dlss.rr.ready && frame->color && frame->destination)
+	{
+		const struct xgpu_vulkan_image_description *in = xgpu_vulkan_image_description(frame->color);
+		const struct xgpu_vulkan_image_description *out = xgpu_vulkan_image_description(frame->destination);
+		dlss.rr.seen_width = dlss.rr.seen_height = 0;
+		if (dlss.rr.pending && dlss.rr.guide_frame == xgpu_vulkan_frame_number())
+		{
+			done = rr_upscale(frame, &corrected);
+			if (window >= 0 && window < XGPU_VULKAN_FSR_WINDOWS)
+				dlss.contexts[window].reset = 1;
+		}
+		if (!corrected && dlss.rr.ready && window == 0 &&
+			xgpu_vulkan_image_format(frame->color) == VK_FORMAT_R16G16B16A16_SFLOAT &&
+			!frame->source[0] && !frame->source[1] && frame->source[2] == (int32_t)in->width &&
+			frame->source[3] == (int32_t)in->height && !frame->destination_rectangle[0] &&
+			!frame->destination_rectangle[1] && frame->destination_rectangle[2] == (int32_t)out->width &&
+			frame->destination_rectangle[3] == (int32_t)out->height &&
+			frame->near_plane > 0.0f && frame->far_plane > frame->near_plane &&
+			rr_size(frame->depth, in->width, in->height) && rr_size(frame->motion, in->width, in->height))
+		{
+			if (rr_arm(in->width, in->height, out->width, out->height, rr_output_storage(frame->destination)))
+			{
+				dlss.rr.seen_width = in->width;
+				dlss.rr.seen_height = in->height;
+				dlss.rr.seen_frame = xgpu_vulkan_frame_number();
+			}
+			else
+				rr_disable("could not prepare the NGX feature or its Vulkan resources");
+		}
+	}
+	if (!done)
+		done = upscale(window, frame, corrected);
 	if (!done && frame->color && frame->destination)
-		fallback_blit(frame);
+		fallback_blit(frame, corrected);
+	if (!dlss.rr.ready && dlss.rr.decoded.image)
+		rr_release();
 	/* (debug.pass_times: its CPU's share too, every 300 frames) */
 	if (host_pass_times > 0)
 	{
@@ -646,7 +1058,7 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 	VkImageCopy region;
 	uint32_t size[2], render[2], count = 0;
 	VkFormat format;
-	int ok;
+	int ok, direct_output;
 
 	if (!dlss.ready || !dlss.fg_ready || !inputs->color || !inputs->depth || !inputs->motion || !output)
 		return 0;
@@ -673,8 +1085,10 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 		read[count++] = inputs->hudless;
 	written[0] = output;
 	commands = xgpu_vulkan_outside_begin(read, count, written, 1);
+	direct_output = xgpu_vulkan_image_storage(output) != 0;
+
 	if (!dlss.fg_feature || dlss.fg_size[0] != size[0] || dlss.fg_size[1] != size[1] || dlss.fg_format != format ||
-		dlss.fg_render[0] != render[0] || dlss.fg_render[1] != render[1])
+		dlss.fg_render[0] != render[0] || dlss.fg_render[1] != render[1] || (!direct_output && !dlss.fg_output.image))
 	{
 		struct openh1_dlss_fg_create create;
 
@@ -685,7 +1099,7 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 		memcpy(create.size, size, sizeof(size));
 		memcpy(create.render, render, sizeof(render));
 		create.format = format;
-		if (!image_make(commands, &dlss.fg_output, size[0], size[1], format) ||
+		if ((!direct_output && !image_make(commands, &dlss.fg_output, size[0], size[1], format)) ||
 			!(dlss.fg_feature = dlss.calls->fg_create(commands, &create)))
 		{
 			if (!dlss.fg_failed_said)
@@ -707,12 +1121,17 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 		frame.hudless = image_of(inputs->hudless, VK_IMAGE_ASPECT_COLOR_BIT);
 	frame.depth = image_of(inputs->depth, VK_IMAGE_ASPECT_DEPTH_BIT);
 	frame.motion = image_of(inputs->motion, VK_IMAGE_ASPECT_COLOR_BIT);
-	frame.output.image = dlss.fg_output.image;
-	frame.output.view = dlss.fg_output.view;
-	frame.output.format = format;
-	frame.output.width = size[0];
-	frame.output.height = size[1];
-	frame.output.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	if (direct_output)
+		frame.output = image_of(output, VK_IMAGE_ASPECT_COLOR_BIT);
+	else
+	{
+		frame.output.image = dlss.fg_output.image;
+		frame.output.view = dlss.fg_output.view;
+		frame.output.format = format;
+		frame.output.width = size[0];
+		frame.output.height = size[1];
+		frame.output.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+	}
 	frame.corner[0] = (uint32_t)inputs->rectangle[0];
 	frame.corner[1] = (uint32_t)inputs->rectangle[1];
 	memcpy(frame.render, render, sizeof(render));
@@ -730,13 +1149,13 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 	frame.reset = inputs->reset != 0;
 	frame.hdr = inputs->hdr != 0;
 	ok = dlss.calls->fg_evaluate(commands, dlss.fg_feature, &frame);
-	if (ok)
+	if (ok && !direct_output)
 	{
 		memset(&memory, 0, sizeof(memory));
 		memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 		memory.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		dlss.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+		dlss.vkCmdPipelineBarrier(commands, dlss_ngx_stage(), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
 			&memory, 0, NULL, 0, NULL);
 		memset(&region, 0, sizeof(region));
 		region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -747,7 +1166,7 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 		dlss.vkCmdCopyImage(commands, dlss.fg_output.image, VK_IMAGE_LAYOUT_GENERAL, xgpu_vulkan_image_handle(output),
 			VK_IMAGE_LAYOUT_GENERAL, 1, &region);
 	}
-	else if (!dlss.fg_failed_said)
+	else if (!ok && !dlss.fg_failed_said)
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: DLSS Frame Generation: a frame cannot be recorded");
 		dlss.fg_failed_said = 1;
@@ -763,6 +1182,16 @@ void xgpu_vulkan_dlss_destroy(void)
 
 	if (dlss.ready)
 	{
+		rr_release();
+		if (dlss.rr.transfer)
+			dlss.vkDestroyPipeline(dlss.device, dlss.rr.transfer, NULL);
+		if (dlss.rr.layout)
+			dlss.vkDestroyPipelineLayout(dlss.device, dlss.rr.layout, NULL);
+		if (dlss.rr.set_layout)
+			dlss.vkDestroyDescriptorSetLayout(dlss.device, dlss.rr.set_layout, NULL);
+		for (index = 0; index < RR_POOLS; index++)
+			if (dlss.rr.pools[index])
+				dlss.vkDestroyDescriptorPool(dlss.device, dlss.rr.pools[index], NULL);
 		for (index = 0; index < XGPU_VULKAN_FSR_WINDOWS; index++)
 			context_release(&dlss.contexts[index]);
 		garbage_add(dlss.fg_feature, &dlss.fg_output, NULL, NULL);

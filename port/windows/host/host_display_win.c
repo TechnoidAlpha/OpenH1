@@ -15,7 +15,9 @@ asked, so that nothing links it.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <dxgi1_6.h>
+#include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 /* (their own, so that dxguid.lib is not needed) */
 static const GUID factory_iid = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
@@ -135,8 +137,100 @@ int host_display_adapter_luid(void *window, unsigned char luid[8])
 	return found;
 }
 
-int host_display_luminance(const unsigned char luid[8], void *window, float *black_nits, float *peak_nits,
-	float *full_frame_nits, float primaries[8])
+/* Windows's SDR content brightness slider for monitor, in 80-nit units
+(SDRWhiteLevel / 1000, same scale as SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT);
+0 if unavailable */
+static float monitor_sdr_white_level(HMONITOR monitor)
+{
+	typedef LONG (WINAPI *get_sizes_fn)(UINT32, UINT32 *, UINT32 *);
+	typedef LONG (WINAPI *query_config_fn)(UINT32, UINT32 *, DISPLAYCONFIG_PATH_INFO *, UINT32 *,
+		DISPLAYCONFIG_MODE_INFO *, DISPLAYCONFIG_TOPOLOGY_ID *);
+	typedef LONG (WINAPI *get_info_fn)(DISPLAYCONFIG_DEVICE_INFO_HEADER *);
+	static int loaded;
+	static get_sizes_fn get_sizes;
+	static query_config_fn query_config;
+	static get_info_fn get_info;
+	MONITORINFOEXW info;
+	UINT32 path_count = 0, mode_count = 0, i;
+	DISPLAYCONFIG_PATH_INFO *paths = NULL;
+	DISPLAYCONFIG_MODE_INFO *modes = NULL;
+	LONG status;
+	float sdr_white = 0.0f;
+
+	if (!loaded)
+	{
+		HMODULE user32 = GetModuleHandleW(L"user32.dll");
+
+		if (user32)
+		{
+			get_sizes = (get_sizes_fn)(void *)GetProcAddress(user32, "GetDisplayConfigBufferSizes");
+			query_config = (query_config_fn)(void *)GetProcAddress(user32, "QueryDisplayConfig");
+			get_info = (get_info_fn)(void *)GetProcAddress(user32, "DisplayConfigGetDeviceInfo");
+		}
+		loaded = 1;
+	}
+	if (!get_sizes || !query_config || !get_info)
+		return 0.0f;
+	memset(&info, 0, sizeof(info));
+	info.cbSize = sizeof(info);
+	if (!GetMonitorInfoW(monitor, (MONITORINFO *)&info))
+		return 0.0f;
+	do
+	{
+		DISPLAYCONFIG_PATH_INFO *new_paths;
+		DISPLAYCONFIG_MODE_INFO *new_modes;
+
+		if (get_sizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS || !path_count)
+			goto done;
+		new_paths = (DISPLAYCONFIG_PATH_INFO *)realloc(paths, path_count * sizeof(*paths));
+		if (!new_paths)
+			goto done;
+		paths = new_paths;
+		new_modes = (DISPLAYCONFIG_MODE_INFO *)realloc(modes, (mode_count ? mode_count : 1) * sizeof(*modes));
+		if (!new_modes)
+			goto done;
+		modes = new_modes;
+		status = query_config(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL);
+	} while (status == ERROR_INSUFFICIENT_BUFFER);
+	if (status == ERROR_SUCCESS)
+	{
+		for (i = 0; i < path_count; i++)
+		{
+			DISPLAYCONFIG_SOURCE_DEVICE_NAME source;
+
+			memset(&source, 0, sizeof(source));
+			source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+			source.header.size = sizeof(source);
+			source.header.adapterId = paths[i].sourceInfo.adapterId;
+			source.header.id = paths[i].sourceInfo.id;
+			if (get_info(&source.header) == ERROR_SUCCESS &&
+				wcscmp(info.szDevice, source.viewGdiDeviceName) == 0)
+			{
+				struct
+				{
+					DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+					ULONG sdr_white_level;
+				} white;
+
+				memset(&white, 0, sizeof(white));
+				white.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)11;
+				white.header.size = sizeof(white);
+				white.header.adapterId = paths[i].targetInfo.adapterId;
+				white.header.id = paths[i].targetInfo.id;
+				if (get_info(&white.header) == ERROR_SUCCESS && white.sdr_white_level > 0)
+					sdr_white = (float)white.sdr_white_level / 1000.0f;
+				break;
+			}
+		}
+	}
+done:
+	free(paths);
+	free(modes);
+	return sdr_white;
+}
+
+int host_display_luminance(const unsigned char luid[8], void *window, int *hdr_enabled, float *sdr_white_level,
+	float *black_nits, float *peak_nits, float *full_frame_nits, float primaries[8])
 {
 	DXGI_OUTPUT_DESC1 description;
 	IDXGIFactory1 *factory;
@@ -145,6 +239,10 @@ int host_display_luminance(const unsigned char luid[8], void *window, float *bla
 	UINT index;
 	int pass, found = 0;
 
+	if (hdr_enabled)
+		*hdr_enabled = 0;
+	if (sdr_white_level)
+		*sdr_white_level = 0.0f;
 	*black_nits = *peak_nits = *full_frame_nits = 0.0f;
 	if (!window)
 		return 0;
@@ -172,6 +270,10 @@ int host_display_luminance(const unsigned char luid[8], void *window, float *bla
 	IDXGIFactory1_Release(factory);
 	if (!found)
 		return 0;
+	if (hdr_enabled)
+		*hdr_enabled = description.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 1 : 0;
+	if (sdr_white_level && description.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+		*sdr_white_level = monitor_sdr_white_level(monitor);
 	*black_nits = description.MinLuminance > 0.0f ? description.MinLuminance : 0.0f;
 	*peak_nits = description.MaxLuminance > 0.0f ? description.MaxLuminance : 0.0f;
 	*full_frame_nits = description.MaxFullFrameLuminance > 0.0f ? description.MaxFullFrameLuminance : 0.0f;

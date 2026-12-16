@@ -1,6 +1,6 @@
 {
  "comment": "The stock maps' preparations' records shipped with the game (render_prepared.c), made by tools/prepared_records.py with every setting at its default: run it again whenever tools/harness/tests/test_prepared_shipped.py says the records' form has changed.",
- "prepared_version": 10,
+ "prepared_version": 11,
  "journal_form": 1114592,
  "file": "prepared.records",
  "records": [
@@ -8,10 +8,10 @@
    "map": "a10",
    "scenario": "levels\\a10\\a10",
    "checksum": "e6ac8e18",
-   "key": "25a70fe52ab055da",
-   "draws": 537,
-   "words": 218128,
-   "size": 876856,
+   "key": "c96e40dcf1d13a11",
+   "draws": 539,
+   "words": 227363,
+   "size": 913812,
    "structures": [
     0,
     1,
@@ -21,67 +21,67 @@
     7,
     8
    ],
-   "tags": 9118,
+   "tags": 9099,
    "offset": 612,
-   "compressed_size": 128900
+   "compressed_size": 136560
   },
   {
    "map": "a30",
    "scenario": "levels\\a30\\a30",
    "checksum": "5b4c2953",
-   "key": "cc0ed62ef1451306",
-   "draws": 507,
-   "words": 238682,
-   "size": 958832,
+   "key": "cc3b7e54e479233d",
+   "draws": 505,
+   "words": 264602,
+   "size": 1062496,
    "structures": [
     0,
     1
    ],
-   "tags": 8976,
-   "offset": 129512,
-   "compressed_size": 144901
+   "tags": 8957,
+   "offset": 137172,
+   "compressed_size": 159747
   },
   {
    "map": "a50",
    "scenario": "levels\\a50\\a50",
    "checksum": "2ae9c2ed",
-   "key": "a708876b22281b1a",
-   "draws": 496,
-   "words": 230925,
-   "size": 927716,
+   "key": "f28a9fe5a7d5b319",
+   "draws": 495,
+   "words": 241201,
+   "size": 968812,
    "structures": [
     0,
     1,
     2,
     3
    ],
-   "tags": 9072,
-   "offset": 274413,
-   "compressed_size": 138468
+   "tags": 9053,
+   "offset": 296919,
+   "compressed_size": 145039
   },
   {
    "map": "b30",
    "scenario": "levels\\b30\\b30",
    "checksum": "cb35bb26",
-   "key": "696397f230bb694b",
-   "draws": 973,
-   "words": 335160,
-   "size": 1348472,
+   "key": "e6b431b308c6c958",
+   "draws": 971,
+   "words": 434320,
+   "size": 1745096,
    "structures": [
     0
    ],
-   "tags": 9086,
-   "offset": 412881,
-   "compressed_size": 221026
+   "tags": 9067,
+   "offset": 441958,
+   "compressed_size": 286082
   },
   {
    "map": "b40",
    "scenario": "levels\\b40\\b40",
    "checksum": "580cd8d3",
-   "key": "18e108c25bd71167",
-   "draws": 975,
-   "words": 366079,
-   "size": 1472164,
+   "key": "30e68f2b9e9896ec",
+   "draws": 984,
+   "words": 535057,
+   "size": 2148148,
    "structures": [
     0,
     1,
@@ -92,63 +92,63 @@
     7,
     8
    ],
-   "tags": 9408,
-   "offset": 633907,
-   "compressed_size": 228006
+   "tags": 9389,
+   "offset": 728040,
+   "compressed_size": 345856
   },
   {
    "map": "beavercreek",
    "scenario": "levels\\test\\beavercreek\\beavercreek",
    "checksum": "a831a7bf",
-   "key": "704a94571c3ababa",
-   "draws": 480,
-   "words": 200185,
-   "size": 804628,
+   "key": "044519a428e63faf",
+   "draws": 484,
+   "words": 219166,
+   "size": 880584,
    "structures": [
     0
    ],
-   "tags": 7516,
-   "offset": 861913,
-   "compressed_size": 118834
+   "tags": 7497,
+   "offset": 1073896,
+   "compressed_size": 131557
   },
   {
    "map": "bloodgulch",
    "scenario": "levels\\test\\bloodgulch\\bloodgulch",
    "checksum": "035e2da3",
-   "key": "2d6c68e1bbec0344",
-   "draws": 487,
-   "words": 197925,
-   "size": 795644,
+   "key": "05891ab8c859e2e1",
+   "draws": 491,
+   "words": 224253,
+   "size": 900988,
    "structures": [
     0
    ],
-   "tags": 7567,
-   "offset": 980747,
-   "compressed_size": 115541
+   "tags": 7548,
+   "offset": 1205453,
+   "compressed_size": 132776
   },
   {
    "map": "boardingaction",
    "scenario": "levels\\test\\boardingaction\\boardingaction",
    "checksum": "a0d614f5",
-   "key": "cbaae29a6f5d138e",
-   "draws": 468,
-   "words": 162150,
-   "size": 652392,
+   "key": "4ff79e4a605f0d83",
+   "draws": 472,
+   "words": 177061,
+   "size": 712068,
    "structures": [
     0
    ],
-   "tags": 7496,
-   "offset": 1096288,
-   "compressed_size": 101719
+   "tags": 7477,
+   "offset": 1338229,
+   "compressed_size": 114195
   },
   {
    "map": "c10",
    "scenario": "levels\\c10\\c10",
    "checksum": "4a170f76",
-   "key": "07607835a8582966",
-   "draws": 519,
-   "words": 273270,
-   "size": 1097280,
+   "key": "63e3941d6d302efd",
+   "draws": 522,
+   "words": 281394,
+   "size": 1129800,
    "structures": [
     0,
     1,
@@ -156,36 +156,36 @@
     3,
     5
    ],
-   "tags": 9130,
-   "offset": 1198007,
-   "compressed_size": 168394
+   "tags": 9111,
+   "offset": 1452424,
+   "compressed_size": 174532
   },
   {
    "map": "c20",
    "scenario": "levels\\c20\\c20",
    "checksum": "d22193c1",
-   "key": "6deb50a97801d67a",
+   "key": "33eaa0b499eac389",
    "draws": 423,
-   "words": 172044,
-   "size": 691608,
+   "words": 188249,
+   "size": 756428,
    "structures": [
     0,
     1,
     2,
     3
    ],
-   "tags": 7621,
-   "offset": 1366401,
-   "compressed_size": 97409
+   "tags": 7602,
+   "offset": 1626956,
+   "compressed_size": 105121
   },
   {
    "map": "c40",
    "scenario": "levels\\c40\\c40",
    "checksum": "61a4799d",
-   "key": "5941cbf2763a2327",
-   "draws": 963,
-   "words": 396476,
-   "size": 1593656,
+   "key": "20a7c61434f9723c",
+   "draws": 970,
+   "words": 590411,
+   "size": 2369452,
    "structures": [
     0,
     1,
@@ -195,66 +195,66 @@
     5,
     8
    ],
-   "tags": 8969,
-   "offset": 1463810,
-   "compressed_size": 246706
+   "tags": 8950,
+   "offset": 1732077,
+   "compressed_size": 367490
   },
   {
    "map": "carousel",
    "scenario": "levels\\test\\carousel\\carousel",
    "checksum": "b38b62c7",
-   "key": "9c0d99d20c0127f6",
-   "draws": 483,
-   "words": 156014,
-   "size": 627968,
+   "key": "2eab0bda6b96422b",
+   "draws": 491,
+   "words": 175247,
+   "size": 704964,
    "structures": [
     0
    ],
-   "tags": 7477,
-   "offset": 1710516,
-   "compressed_size": 98754
+   "tags": 7458,
+   "offset": 2099567,
+   "compressed_size": 112657
   },
   {
    "map": "chillout",
    "scenario": "levels\\test\\chillout\\chillout",
    "checksum": "086c74ad",
-   "key": "3107f6ecfba7ef7e",
-   "draws": 482,
-   "words": 163779,
-   "size": 659020,
+   "key": "0a05280647314b53",
+   "draws": 486,
+   "words": 183236,
+   "size": 736880,
    "structures": [
     0
    ],
-   "tags": 7463,
-   "offset": 1809270,
-   "compressed_size": 101131
+   "tags": 7444,
+   "offset": 2212224,
+   "compressed_size": 113956
   },
   {
    "map": "d20",
    "scenario": "levels\\d20\\d20",
    "checksum": "3c590eec",
-   "key": "5c02e35ee9b575be",
+   "key": "26edace0691abdfd",
    "draws": 514,
-   "words": 244692,
-   "size": 982928,
+   "words": 267249,
+   "size": 1073156,
    "structures": [
     0,
     1,
     2,
     4
    ],
-   "tags": 8504,
-   "offset": 1910401,
-   "compressed_size": 145618
+   "tags": 8485,
+   "offset": 2326180,
+   "compressed_size": 161279
   },
   {
    "map": "d40",
    "scenario": "levels\\d40\\d40",
    "checksum": "eb84833e",
-   "key": "30cf73feb9802826",
+   "key": "f1417e10d48a4f8d",
    "draws": 575,
-   "words": 289380,
-   "size": 1162168,
+   "words": 312204,
+   "size": 1253464,
    "structures": [
     0,
     1,
@@ -265,159 +265,159 @@
     7,
     8
    ],
-   "tags": 8739,
-   "offset": 2056019,
-   "compressed_size": 169608
+   "tags": 8720,
+   "offset": 2487459,
+   "compressed_size": 188019
   },
   {
    "map": "damnation",
    "scenario": "levels\\test\\damnation\\damnation",
    "checksum": "911cd6ee",
-   "key": "6162ab26e29bc27e",
-   "draws": 517,
-   "words": 160168,
-   "size": 644856,
+   "key": "f838b97fe94f1c23",
+   "draws": 521,
+   "words": 177637,
+   "size": 714764,
    "structures": [
     0
    ],
-   "tags": 7519,
-   "offset": 2225627,
-   "compressed_size": 100095
+   "tags": 7500,
+   "offset": 2675478,
+   "compressed_size": 110886
   },
   {
    "map": "hangemhigh",
    "scenario": "levels\\test\\hangemhigh\\hangemhigh",
    "checksum": "8313bd85",
-   "key": "13d76efa4eab749a",
-   "draws": 464,
-   "words": 150344,
-   "size": 605136,
+   "key": "3f617d9b10cfcd53",
+   "draws": 472,
+   "words": 170491,
+   "size": 685788,
    "structures": [
     0
    ],
-   "tags": 7442,
-   "offset": 2325722,
-   "compressed_size": 89602
+   "tags": 7423,
+   "offset": 2786364,
+   "compressed_size": 102029
   },
   {
    "map": "longest",
    "scenario": "levels\\test\\longest\\longest",
    "checksum": "df1deaa6",
-   "key": "ee0d0864702ca2ea",
-   "draws": 464,
-   "words": 153248,
-   "size": 616752,
+   "key": "307014043542630f",
+   "draws": 472,
+   "words": 167347,
+   "size": 673212,
    "structures": [
     0
    ],
-   "tags": 7457,
-   "offset": 2415324,
-   "compressed_size": 92169
+   "tags": 7438,
+   "offset": 2888393,
+   "compressed_size": 102164
   },
   {
    "map": "prisoner",
    "scenario": "levels\\test\\prisoner\\prisoner",
    "checksum": "b68da242",
-   "key": "ed042f9186f23c9e",
-   "draws": 476,
-   "words": 161810,
-   "size": 651096,
+   "key": "823308f72e17c2ef",
+   "draws": 488,
+   "words": 188414,
+   "size": 757608,
    "structures": [
     0
    ],
-   "tags": 7446,
-   "offset": 2507493,
-   "compressed_size": 99524
+   "tags": 7427,
+   "offset": 2990557,
+   "compressed_size": 114665
   },
   {
    "map": "putput",
    "scenario": "levels\\test\\putput\\putput",
    "checksum": "b3f87f50",
-   "key": "dfdb778d1e3b3536",
-   "draws": 453,
-   "words": 127403,
-   "size": 513284,
+   "key": "63bad3c67bb2469b",
+   "draws": 459,
+   "words": 142682,
+   "size": 574448,
    "structures": [
     0
    ],
-   "tags": 7436,
-   "offset": 2607017,
-   "compressed_size": 76675
+   "tags": 7417,
+   "offset": 3105222,
+   "compressed_size": 86862
   },
   {
    "map": "ratrace",
    "scenario": "levels\\test\\ratrace\\ratrace",
    "checksum": "af5f3831",
-   "key": "b6f6a8263a9ec076",
-   "draws": 459,
-   "words": 128104,
-   "size": 516136,
+   "key": "e783c199af4ec793",
+   "draws": 465,
+   "words": 142011,
+   "size": 571812,
    "structures": [
     0
    ],
-   "tags": 7471,
-   "offset": 2683692,
-   "compressed_size": 77378
+   "tags": 7452,
+   "offset": 3192084,
+   "compressed_size": 87943
   },
   {
    "map": "sidewinder",
    "scenario": "levels\\test\\sidewinder\\sidewinder",
    "checksum": "4f8e749d",
-   "key": "5c3ed26fa9f54c6e",
-   "draws": 485,
-   "words": 172877,
-   "size": 695436,
+   "key": "7c37d848d385af9b",
+   "draws": 489,
+   "words": 188828,
+   "size": 759272,
    "structures": [
     0
    ],
-   "tags": 7518,
-   "offset": 2761070,
-   "compressed_size": 111941
+   "tags": 7499,
+   "offset": 3280027,
+   "compressed_size": 122290
   },
   {
    "map": "ui",
    "scenario": "levels\\ui\\ui",
    "checksum": "cdc1a39a",
-   "key": "5fb33b34ce502dd6",
-   "draws": 185,
-   "words": 32671,
-   "size": 132212,
-   "structures": [
-    0
-   ],
-   "tags": 6742,
-   "offset": 2873011,
-   "compressed_size": 14335
-  },
-  {
-   "map": "ui",
-   "scenario": "levels\\ui\\ui",
-   "checksum": "cdc1a39a",
-   "key": "eabdf81c4eb6083e",
+   "key": "bca3226e121b4d11",
    "draws": 199,
-   "words": 35049,
-   "size": 141836,
+   "words": 36479,
+   "size": 147556,
    "structures": [
     0
    ],
-   "tags": 6742,
-   "offset": 2887346,
-   "compressed_size": 17444
+   "tags": 6723,
+   "offset": 3402317,
+   "compressed_size": 17521
+  },
+  {
+   "map": "ui",
+   "scenario": "levels\\ui\\ui",
+   "checksum": "cdc1a39a",
+   "key": "eb332cb3b8b6eebd",
+   "draws": 185,
+   "words": 33442,
+   "size": 135296,
+   "structures": [
+    0
+   ],
+   "tags": 6723,
+   "offset": 3419838,
+   "compressed_size": 14249
   },
   {
    "map": "wizard",
    "scenario": "levels\\test\\wizard\\wizard",
    "checksum": "2d5a08fc",
-   "key": "6797f4c89b7e24cc",
-   "draws": 466,
-   "words": 193178,
-   "size": 776488,
+   "key": "569a671ee0c4ef79",
+   "draws": 472,
+   "words": 215481,
+   "size": 865748,
    "structures": [
     0
    ],
-   "tags": 7465,
-   "offset": 2904790,
-   "compressed_size": 111253
+   "tags": 7446,
+   "offset": 3434087,
+   "compressed_size": 126361
   }
  ]
 }

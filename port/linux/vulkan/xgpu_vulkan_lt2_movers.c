@@ -46,6 +46,9 @@ _Static_assert(sizeof(struct xgpu_world_ao_block) == LT2_MOVERS_SHAPE_LIGHT_AT *
 LT2_OWNER_LIGHT_AT and LT2_OWNER_LIGHT_WORDS) */
 #define LT2_MOVERS_PROXIES_BYTES ((uint32_t)sizeof(struct xgpu_world_ao_block) + XGPU_WORLD_AO_PROXIES_MAXIMUM * 64u + \
 	XGPU_WORLD_AO_PROXIES_MAXIMUM * 32u)
+/* per-in-flight-slot persistently CPU-mapped ring for movers.proxies (eliminates
+per-frame upload-ring staging, vkCmdCopyBuffer, and transfer->compute barrier) */
+#define LT2_MOVERS_PROXIES_SLOTS 4u
 /* a change's reach past its box, for the probes that see it (world units,
 and cells of a cascade's spacing) */
 #define LT2_MOVERS_CHANGE_MARGIN 2.0f
@@ -59,7 +62,13 @@ static struct
 	PFN_vkCmdCopyBuffer vkCmdCopyBuffer;
 	PFN_vkCmdFillBuffer vkCmdFillBuffer;
 	struct xgpu_vulkan_image *image, *probes;
+	struct xgpu_vulkan_buffer *proxies_ring[LT2_MOVERS_PROXIES_SLOTS];
+	uint64_t proxies_used[LT2_MOVERS_PROXIES_SLOTS];
+	uint32_t proxies_slot;
+	int proxies_ring_direct;
 	struct xgpu_vulkan_buffer *proxies, *state;
+	int header_uploaded;
+	uint32_t header_last[LT2_PROBES_HEADER_WORDS];
 	struct lt2_probes_grid grid;
 	int ready, live;
 	/* when the bake was last made whole (the frame's seconds) */
@@ -75,6 +84,8 @@ static struct
 static int lt2_movers_make(void)
 {
 	struct xgpu_vulkan_fsr_device device;
+	uint32_t slot;
+	int ring_ok = 1;
 
 	if (movers.made || movers.failed)
 		return movers.made;
@@ -88,10 +99,38 @@ static int lt2_movers_make(void)
 	movers.vkCmdFillBuffer = (PFN_vkCmdFillBuffer)device.get_device_proc_addr(device.device, "vkCmdFillBuffer");
 	if (!movers.vkCmdUpdateBuffer || !movers.vkCmdCopyBuffer || !movers.vkCmdFillBuffer)
 		return 0;
-	movers.proxies = xgpu_vulkan_lt2_buffer(LT2_MOVERS_PROXIES_BYTES);
+	for (slot = 0; slot < LT2_MOVERS_PROXIES_SLOTS; slot++)
+	{
+		movers.proxies_ring[slot] = xgpu_vulkan_buffer_create_bar_dynamic(LT2_MOVERS_PROXIES_BYTES);
+		if (!movers.proxies_ring[slot])
+		{
+			ring_ok = 0;
+			break;
+		}
+	}
+	if (ring_ok)
+	{
+		movers.proxies_ring_direct = 1;
+		movers.proxies_slot = LT2_MOVERS_PROXIES_SLOTS - 1u;
+		movers.proxies = movers.proxies_ring[0];
+	}
+	else
+	{
+		for (slot = 0; slot < LT2_MOVERS_PROXIES_SLOTS; slot++)
+		{
+			if (movers.proxies_ring[slot])
+			{
+				xgpu_vulkan_buffer_destroy(movers.proxies_ring[slot]);
+				movers.proxies_ring[slot] = NULL;
+			}
+		}
+		movers.proxies_ring_direct = 0;
+		movers.proxies = xgpu_vulkan_lt2_buffer(LT2_MOVERS_PROXIES_BYTES);
+	}
 	movers.state = xgpu_vulkan_lt2_buffer(LT2_MOVERS_STATE_BYTES);
 	if (!movers.proxies || !movers.state)
 		return 0;
+	movers.header_uploaded = 0;
 	lt2_probes_grid_reset(&movers.grid);
 	movers.failed = 0;
 	movers.made = 1;
@@ -174,6 +213,28 @@ void xgpu_vulkan_lt2_movers_begin(struct xgpu_vulkan_lt2_frame *frame)
 
 		row[3] = skip ? (uint32_t)atoi(skip) : 0u;
 	}
+	if (movers.proxies_ring_direct)
+	{
+		uint64_t completed = xgpu_vulkan_completed();
+		uint64_t serial = xgpu_vulkan_serial();
+		uint32_t next = (movers.proxies_slot + 1u) % LT2_MOVERS_PROXIES_SLOTS;
+		uint32_t k;
+
+		for (k = 0; k < LT2_MOVERS_PROXIES_SLOTS; k++)
+		{
+			uint32_t cand = (next + k) % LT2_MOVERS_PROXIES_SLOTS;
+
+			if (movers.proxies_used[cand] <= completed && movers.proxies_used[cand] != serial)
+			{
+				next = cand;
+				break;
+			}
+		}
+		if (movers.proxies_used[next] > completed && movers.proxies_used[next] < serial)
+			xgpu_vulkan_wait(movers.proxies_used[next]);
+		movers.proxies_slot = next;
+		movers.proxies = movers.proxies_ring[next];
+	}
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PROBES, movers.probes);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS, movers.proxies);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 1, movers.state);
@@ -187,9 +248,10 @@ static uint32_t lt2_movers_upload(struct xgpu_vulkan_lt2_frame *frame)
 	VkDescriptorBufferInfo block;
 	VkCommandBuffer commands;
 	VkBuffer state = xgpu_vulkan_buffer_handle(movers.state);
-	int c, have_block;
+	int c, have_block, header_dirty;
 	uint64_t serial;
 
+	(void)frame;
 	/* (no wait for the sky map: the probes' sky is the sky tag's, as the
 	bake's, lt/lt2_sky_tag.glsl) */
 	if (movers.live)
@@ -201,13 +263,41 @@ static uint32_t lt2_movers_upload(struct xgpu_vulkan_lt2_frame *frame)
 		memcpy(&header[c * 4], movers.grid.origin[c], 3 * sizeof(int32_t));
 		memcpy(&header[c * 4 + 3], &movers.grid.spacing[c], sizeof(float));
 	}
+	header_dirty = !movers.header_uploaded || memcmp(header, movers.header_last, sizeof(header)) != 0;
 
-	/* (the window's block as the draws read it this submission, put in the
-	upload ring first: making room in the ring may submit the commands
-	recorded so far, so it comes before this work's commands are taken, not
-	between their recording; and again where it did, so the block is in the
-	ring of the submission that copies it; zeros, no proxies, where there is
-	none) */
+	if (movers.proxies_ring_direct)
+	{
+		const struct xgpu_world_ao_block *ao = xgpu_vulkan_world_ao_current();
+		uint64_t completed = xgpu_vulkan_completed();
+		int unused;
+
+		serial = xgpu_vulkan_serial();
+		if (movers.proxies_used[movers.proxies_slot] > completed &&
+			movers.proxies_used[movers.proxies_slot] < serial)
+			xgpu_vulkan_wait(movers.proxies_used[movers.proxies_slot]);
+		unused = movers.proxies_used[movers.proxies_slot] != serial;
+		xgpu_vulkan_buffer_write(movers.proxies, 0, ao, (uint32_t)sizeof(*ao), unused);
+		movers.proxies_used[movers.proxies_slot] = xgpu_vulkan_serial();
+		if (!header_dirty && !count)
+			return count;
+		xgpu_vulkan_outside_kernel("lt2 movers upload");
+		commands = xgpu_vulkan_outside_begin(NULL, 0, NULL, 0);
+		if (header_dirty)
+		{
+			movers.vkCmdUpdateBuffer(commands, state, 0, sizeof(header), header);
+			memcpy(movers.header_last, header, sizeof(header));
+			movers.header_uploaded = 1;
+		}
+		if (count)
+			movers.vkCmdUpdateBuffer(commands, state, (VkDeviceSize)LT2_PROBES_FILL_AT * 4u, count * sizeof(uint32_t),
+				movers.fill);
+		xgpu_vulkan_outside_end(commands);
+		xgpu_vulkan_outside_kernel(NULL);
+		return count;
+	}
+
+	/* (fallback when mapped proxies ring could not be created: copy the
+	window's block from the upload ring into the device buffer) */
 	serial = xgpu_vulkan_serial();
 	have_block = xgpu_vulkan_world_ao_block(serial, &block) && block.buffer;
 	if (xgpu_vulkan_serial() != serial)
@@ -225,7 +315,12 @@ static uint32_t lt2_movers_upload(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	else
 		movers.vkCmdFillBuffer(commands, xgpu_vulkan_buffer_handle(movers.proxies), 0, VK_WHOLE_SIZE, 0);
-	movers.vkCmdUpdateBuffer(commands, state, 0, sizeof(header), header);
+	if (header_dirty)
+	{
+		movers.vkCmdUpdateBuffer(commands, state, 0, sizeof(header), header);
+		memcpy(movers.header_last, header, sizeof(header));
+		movers.header_uploaded = 1;
+	}
 	if (count)
 		movers.vkCmdUpdateBuffer(commands, state, (VkDeviceSize)LT2_PROBES_FILL_AT * 4u, count * sizeof(uint32_t),
 			movers.fill);
@@ -320,6 +415,8 @@ void xgpu_vulkan_lt2_movers_draw(struct xgpu_vulkan_lt2_frame *frame)
 			defaults, sizeof(defaults), written, 1))
 			frame->movers = movers.image;
 	}
+	if (movers.proxies_ring_direct)
+		movers.proxies_used[movers.proxies_slot] = xgpu_vulkan_serial();
 }
 
 void xgpu_vulkan_lt2_movers_prepare(void)

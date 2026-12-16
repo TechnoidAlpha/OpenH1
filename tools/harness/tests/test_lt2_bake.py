@@ -8,12 +8,12 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
+from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 SOURCE = "port/linux/vulkan/xgpu_vulkan_lt2_bake.c"
-CASES = ["alias", "half", "rounds", "hash"]
+CASES = ["alias", "fixtures", "half", "rounds", "hash"]
 FUNCTIONS = ["lt2_bake_put", "lt2_bake_get", "lt2_bake_alias", "lt2_bake_half", "lt2_bake_round_end",
-             "lt2_bake_hash", "lt2_bake_hash_start"]
+             "lt2_bake_hash", "lt2_bake_hash_start", "lt2_bake_luminance", "lt2_bake_still_lights"]
 
 CONTROLS = {
     # the alias's remainder not carried: the large lamps drawn too often
@@ -21,13 +21,18 @@ CONTROLS = {
                         "alias"),
     # the rounds a tenth of the samples apart again: the first bounce only after 64 passes
     "rounds-even": (("pass == first * ((1u << k) - 1u)", "pass == first * k * 8u"), "rounds"),
+    "suns-as-fixtures": (("lights->axis[3] == LT2_LIGHT_SUN", "0"), "fixtures"),
 }
 
 
 def generated(fault=None):
     source = read(SOURCE)
-    decls = "".join(re.findall(r"^#define LT2_BAKE_(?:SUNS|SKY_AT|SKY_MOST|LAMPS_AT)\b[^\n]*\n", source, re.M))
-    code = "\n".join(function(source, name) for name in FUNCTIONS) + "\n"
+    header = read("port/linux/vulkan/xgpu_vulkan_lt2.h")
+    decls = "".join(re.findall(r"^#define LT2_BAKE_(?:SUNS|SKY_AT|SKY_MOST|LAMPS_AT|LAMPS_MOST|LAMP_STILL)\b[^\n]*\n",
+                               source, re.M))
+    decls += structure(header, "xgpu_vulkan_lt2_light") + "\n" + enum_with(header, "LT2_LIGHT_SUN") + "\n"
+    code = function(read("port/linux/vulkan/xgpu_vulkan_lt2_lights.c"), "xgpu_vulkan_lt2_lights_still") + "\n"
+    code += "\n".join(function(source, name) for name in FUNCTIONS) + "\n"
     if fault:
         code = mutated(code, *fault)
     return (("decls.inc", decls), ("under_test.inc", code))

@@ -27,11 +27,20 @@ void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame);
 float xgpu_vulkan_lt2_material_emission_scale(uint32_t material);
 /* whether its entry sets an emission_scale */
 int xgpu_vulkan_lt2_material_emission_set(uint32_t material);
+/* A matched structure fixture lights the source-traced scene at its tag's radiosity power. */
+int xgpu_vulkan_lt2_material_pt_uses_tag_power(uint32_t material);
 /* an object's glow's emitted radiance over what it draws, before its
 material's emission_scale (lane D's moving glows', the bake's still
 objects'): its entry's glow_light, else XGPU_VULKAN_LT2_OBJECT_GLOW_LIGHT
 (xgpu_vulkan_lt2_materials.c; HALO_LT2_OBJECT_GLOW_LIGHT, checking, in its
 place) */
 float xgpu_vulkan_lt2_material_glow_light(uint32_t material);
+/* a model material's host-side relief parameters (parallax depth, Sobel bump
+strength, cavity AO strength); returns 1 if any is > 0, else 0 (writing zeros).
+When the material sets rubber_metal = true, XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS
+is added to *ao so lt/material_draw.frag can trigger the matte-rubber / satin-metal
+split even when parallax = 0.0 (real 3D wheel geometry). */
+#define XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS 2.0f
+int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *bump, float *ao);
 
 #endif

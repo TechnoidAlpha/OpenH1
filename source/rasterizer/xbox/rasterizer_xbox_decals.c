@@ -200,9 +200,18 @@ enum
 
 enum
 {
+#ifdef HALO_PORT_MAXIMUM_DECALS_PER_MAP
+	/* port: raised from the Xbox's 2048 and 2560 (halo_port_capacity.h) */
+	MAXIMUM_DECALS_PER_MAP = HALO_PORT_MAXIMUM_DECALS_PER_MAP,
+#else
 	MAXIMUM_DECALS_PER_MAP = 2048,
+#endif
 	DECAL_VERTEX_CACHE_PAGE_SIZE_BITS = 6,
+#ifdef HALO_PORT_DECAL_VERTEX_CACHE_PAGE_COUNT
+	DECAL_VERTEX_CACHE_PAGE_COUNT = HALO_PORT_DECAL_VERTEX_CACHE_PAGE_COUNT,
+#else
 	DECAL_VERTEX_CACHE_PAGE_COUNT = 2560,
+#endif
 	DECAL_VERTEX_CACHE_SIZE = DECAL_VERTEX_CACHE_PAGE_COUNT << DECAL_VERTEX_CACHE_PAGE_SIZE_BITS
 };
 
@@ -306,6 +315,7 @@ position, its texture coordinates and its decal's color, four floats each
 SetVertexData4ub gave them), from what is kept of the decal
 (decal_draw_kept). */
 #define DECAL_BATCH_MAXIMUM_DECALS 256
+#define DECAL_BATCH_MAXIMUM_VERTICES 16384
 #define DECAL_BATCH_REGISTERS ((1UL << 0) | (1UL << 4) | (1UL << 9))
 #define DECAL_BATCH_VERTEX_FLOATS 12
 #define DECAL_VERTEX_SLOTS (DECAL_VERTEX_CACHE_SIZE / sizeof(struct decal_vertex))
@@ -314,9 +324,9 @@ static struct
 	real bounds[6]; /* its vertices' box: x0, x1, y0, y1, z0, z1 */
 } decal_batch[DECAL_BATCH_MAXIMUM_DECALS];
 static short decal_batch_count = 0;
-/* (a batch's decals are each in its own block of the vertex cache: no more
-vertices than it has) */
-static float decal_batch_vertices[DECAL_VERTEX_SLOTS * DECAL_BATCH_VERTEX_FLOATS];
+/* (capped at DECAL_BATCH_MAXIMUM_VERTICES: strictly under the 16-bit WORD
+index limit in d3d8_draw_immediate_packed(D3DPT_QUADLIST, ...)) */
+static float decal_batch_vertices[DECAL_BATCH_MAXIMUM_VERTICES * DECAL_BATCH_VERTEX_FLOATS];
 static unsigned long decal_batch_vertex_count = 0;
 
 static void rasterizer_decals_draw_batch(void);
@@ -1191,7 +1201,7 @@ void _rasterizer_decals_draw(
 			byte decal_color[4];
 
 			if (decal_batch_count == DECAL_BATCH_MAXIMUM_DECALS || overlaps ||
-				decal_batch_vertex_count + vertex_count > DECAL_VERTEX_SLOTS)
+				decal_batch_vertex_count + vertex_count > DECAL_BATCH_MAXIMUM_VERTICES)
 				rasterizer_decals_draw_batch();
 			decal_color[0] = (byte)(color >> 16);
 			decal_color[1] = (byte)(color >> 8);

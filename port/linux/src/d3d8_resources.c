@@ -12,7 +12,9 @@ follows xbox_textures.c, so locks and uploads agree.
 */
 
 #include "xgpu.h"
+#include "xgpu_backend.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -74,6 +76,124 @@ void d3d8_resource_freed(void *resource);
 keeps a stream of one by its length and place among them, #1450); one let
 go is told by d3d8_resource_freed */
 void d3d8_vertex_buffer_made(const void *buffer, unsigned long length);
+/* (d3d8_device.c) updates bound stream addresses when a dynamic VB rotates slots */
+void d3d8_stream_buffer_rebound(const D3DVertexBuffer *buffer);
+
+/* ---------- frame-cycled dynamic vertex & index buffers
+
+Dynamic vertex buffers (D3DUSAGE_DYNAMIC: particles, sprites, weather,
+contrails, detail objects) are rewritten every frame. Without backing-slot
+rotation, the command stream encoder must memcpy every drawn vertex range into
+the command stream ring (and the host copies it again into the GPU upload ring),
+and mirror_range periodically write-protects and faults on their pages.
+
+Each dynamic VB keeps up to DYNAMIC_VB_SLOTS lazily-allocated slots in
+PLATFORM_CONTIGUOUS, aligned and rounded to memory_watch_page_size() so they
+never share a write-watched page with static resources. On each discard lock
+(!(flags & D3DLOCK_READONLY)), a slot whose last draw position has been released
+by the host and GPU (xgpu_backend_stream_released()) is selected; the encoder
+then passes the slot's guest address directly on the wire (XGPU_VERTEX_SEGMENT_PINNED)
+without copying into the command stream ring. If all slots are still in flight
+(e.g. multi-window splitscreen), xgpu_backend_consume() drains the stream before
+reusing slot 0 so no in-flight host or GPU read is ever overwritten. */
+
+#define DYNAMIC_VB_MAXIMUM 32
+#define DYNAMIC_VB_SLOTS 4
+#define DYNAMIC_IB_MAXIMUM 16
+
+struct dynamic_vb
+{
+	D3DVertexBuffer *buffer;
+	unsigned long length;
+	void *slots[DYNAMIC_VB_SLOTS];
+	uint32_t slot_release[DYNAMIC_VB_SLOTS];
+	BOOL slot_in_flight[DYNAMIC_VB_SLOTS];
+	int slot_count;
+	int active_slot;
+	BOOL zero_copy;
+};
+
+struct dynamic_ib
+{
+	D3DIndexBuffer *buffer;
+	unsigned long base;
+	unsigned long length;
+};
+
+static struct dynamic_vb dynamic_vbs[DYNAMIC_VB_MAXIMUM];
+static int dynamic_vb_count;
+static struct dynamic_ib dynamic_ibs[DYNAMIC_IB_MAXIMUM];
+static int dynamic_ib_count;
+
+static void *allocate_dynamic_memory(unsigned long size)
+{
+	unsigned long page = memory_watch_page_size();
+	unsigned long alignment = page > D3DTEXTURE_ALIGNMENT ? page : D3DTEXTURE_ALIGNMENT;
+	unsigned long rounded = page ? (size + page - 1) & ~(page - 1) : size;
+	void *memory = platform_contiguous_alloc(rounded ? rounded : alignment, alignment,
+		PLATFORM_ANY_PHYSICAL_ADDRESS, PAGE_READWRITE);
+
+	if (!memory)
+		platform_log("Direct3D: out of contiguous memory for a %lu byte dynamic resource", size);
+	return memory;
+}
+
+static struct dynamic_vb *dynamic_vb_find(const D3DVertexBuffer *buffer)
+{
+	int index;
+
+	if (!buffer)
+		return NULL;
+	for (index = 0; index < dynamic_vb_count; index++)
+	{
+		if (dynamic_vbs[index].buffer == buffer)
+			return &dynamic_vbs[index];
+	}
+	return NULL;
+}
+
+BOOL d3d8_dynamic_vb_is(const D3DVertexBuffer *buffer)
+{
+	return dynamic_vb_find(buffer) != NULL;
+}
+
+BOOL d3d8_dynamic_vb_pinned(const D3DVertexBuffer *buffer, unsigned long address, unsigned long bytes)
+{
+	const struct dynamic_vb *dyn = dynamic_vb_find(buffer);
+	unsigned long base;
+
+	if (!dyn || !dyn->zero_copy || !bytes)
+		return FALSE;
+	base = (unsigned long)dyn->slots[dyn->active_slot];
+	return address >= base && bytes <= dyn->length && address - base <= dyn->length - bytes;
+}
+
+void d3d8_dynamic_vb_mark_drawn(const D3DVertexBuffer *buffer, unsigned long stream_position)
+{
+	struct dynamic_vb *dyn = dynamic_vb_find(buffer);
+
+	if (!dyn || !dyn->zero_copy)
+		return;
+	dyn->slot_in_flight[dyn->active_slot] = TRUE;
+	dyn->slot_release[dyn->active_slot] = (uint32_t)stream_position;
+}
+
+BOOL d3d8_dynamic_ib_is_range(unsigned long address, unsigned long size)
+{
+	int index;
+
+	if (!size)
+		return FALSE;
+	for (index = 0; index < dynamic_ib_count; index++)
+	{
+		unsigned long base = dynamic_ibs[index].base;
+		unsigned long length = dynamic_ibs[index].length;
+
+		if (address >= base ? address - base < length : base - address < size)
+			return TRUE;
+	}
+	return FALSE;
+}
 
 /* ---------- surfaces used as the device's own targets */
 
@@ -126,6 +246,52 @@ ULONG WINAPI D3DResource_Release(D3DResource *resource)
 	/* resources the game built itself (not D3DCOMMON_D3DCREATED) are never freed here */
 	if (!count && (fields[0] & D3DCOMMON_D3DCREATED))
 	{
+		struct dynamic_vb *dyn = ((fields[0] & D3DCOMMON_TYPE_MASK) == D3DCOMMON_TYPE_VERTEXBUFFER) ?
+			dynamic_vb_find((const D3DVertexBuffer *)resource) : NULL;
+
+		if (dyn)
+		{
+			uint32_t released = (uint32_t)xgpu_backend_stream_released();
+			BOOL busy = FALSE;
+			int index;
+
+			if (xgpu_backend_stream_open())
+			{
+				for (index = 0; index < dyn->slot_count; index++)
+				{
+					if (dyn->slot_in_flight[index] &&
+						(int32_t)(released - dyn->slot_release[index]) < 0)
+					{
+						busy = TRUE;
+						break;
+					}
+				}
+				if (busy)
+					xgpu_backend_consume();
+			}
+			for (index = 0; index < dyn->slot_count; index++)
+			{
+				if (dyn->slots[index])
+					platform_contiguous_free(dyn->slots[index]);
+			}
+			*dyn = dynamic_vbs[--dynamic_vb_count];
+			d3d8_resource_freed(resource);
+			free(resource);
+			return count;
+		}
+		if ((fields[0] & D3DCOMMON_TYPE_MASK) == D3DCOMMON_TYPE_INDEXBUFFER)
+		{
+			int index;
+
+			for (index = 0; index < dynamic_ib_count; index++)
+			{
+				if (dynamic_ibs[index].buffer == (const D3DIndexBuffer *)resource)
+				{
+					dynamic_ibs[index] = dynamic_ibs[--dynamic_ib_count];
+					break;
+				}
+			}
+		}
 		/* (an index buffer's Data is the virtual address: the same block) */
 		if (fields[1])
 			platform_contiguous_free(PLATFORM_PHYSICAL_TO_VIRTUAL(fields[1]));
@@ -360,14 +526,15 @@ void WINAPI D3DSurface_LockRect(D3DSurface *surface, D3DLOCKED_RECT *locked, CON
 HRESULT WINAPI D3DDevice_CreateVertexBuffer(UINT length, DWORD usage, DWORD fvf, D3DPOOL pool, D3DVertexBuffer **result)
 {
 	D3DVertexBuffer *buffer = calloc(1, sizeof(*buffer));
+	unsigned long alloc_length = length ? (unsigned long)length : 1UL;
+	BOOL dynamic = (usage & D3DUSAGE_DYNAMIC) != 0;
 	void *memory;
 
-	(void)usage;
 	(void)fvf;
 	(void)pool;
 	if (!buffer)
 		return E_OUTOFMEMORY;
-	memory = allocate_resource_memory(length ? length : 1);
+	memory = dynamic ? allocate_dynamic_memory(alloc_length) : allocate_resource_memory(alloc_length);
 	if (!memory)
 	{
 		free(buffer);
@@ -375,17 +542,76 @@ HRESULT WINAPI D3DDevice_CreateVertexBuffer(UINT length, DWORD usage, DWORD fvf,
 	}
 	buffer->Common = D3DCOMMON_TYPE_VERTEXBUFFER | D3DCOMMON_D3DCREATED | 1;
 	buffer->Data = PLATFORM_VIRTUAL_TO_PHYSICAL(memory);
-	d3d8_vertex_buffer_made(buffer, length ? length : 1);
+	if (dynamic && dynamic_vb_count < DYNAMIC_VB_MAXIMUM)
+	{
+		struct dynamic_vb *dyn = &dynamic_vbs[dynamic_vb_count++];
+
+		memset(dyn, 0, sizeof(*dyn));
+		dyn->buffer = buffer;
+		dyn->length = alloc_length;
+		dyn->slots[0] = memory;
+		dyn->slot_count = 1;
+		dyn->active_slot = 0;
+		dyn->zero_copy = FALSE;
+	}
+	d3d8_vertex_buffer_made(buffer, alloc_length);
 	*result = buffer;
 	return S_OK;
 }
 
 void WINAPI D3DVertexBuffer_Lock(D3DVertexBuffer *buffer, UINT offset, UINT size, BYTE **data, DWORD flags)
 {
+	struct dynamic_vb *dyn = buffer ? dynamic_vb_find(buffer) : NULL;
+
+	if (dyn && !(flags & D3DLOCK_READONLY))
+	{
+		if (xgpu_backend_stream_open())
+		{
+			uint32_t released = (uint32_t)xgpu_backend_stream_released();
+			int slot = -1, index;
+
+			for (index = 0; index < dyn->slot_count; index++)
+			{
+				if (!dyn->slot_in_flight[index] ||
+					(int32_t)(released - dyn->slot_release[index]) >= 0)
+				{
+					slot = index;
+					break;
+				}
+			}
+			if (slot < 0 && dyn->slot_count < DYNAMIC_VB_SLOTS)
+			{
+				void *fresh = allocate_dynamic_memory(dyn->length);
+
+				if (fresh)
+				{
+					slot = dyn->slot_count++;
+					dyn->slots[slot] = fresh;
+					dyn->slot_in_flight[slot] = FALSE;
+					dyn->slot_release[slot] = 0;
+				}
+			}
+			if (slot < 0)
+			{
+				xgpu_backend_consume();
+				for (index = 0; index < dyn->slot_count; index++)
+					dyn->slot_in_flight[index] = FALSE;
+				slot = 0;
+			}
+			dyn->active_slot = slot;
+			dyn->slot_in_flight[slot] = FALSE;
+			dyn->zero_copy = TRUE;
+			buffer->Data = PLATFORM_VIRTUAL_TO_PHYSICAL(dyn->slots[slot]);
+			d3d8_stream_buffer_rebound(buffer);
+		}
+		else
+		{
+			dyn->zero_copy = FALSE;
+		}
+	}
 	/* (whatever the flags say: the decals' vertices are written under
 	D3DLOCK_READONLY) */
-	(void)flags;
-	*data = buffer->Data ? (BYTE *)resource_data(buffer->Data) + offset : NULL;
+	*data = buffer && buffer->Data ? (BYTE *)resource_data(buffer->Data) + offset : NULL;
 	if (*data)
 		memory_watch_prepare_write(*data, size);
 }
@@ -393,9 +619,10 @@ void WINAPI D3DVertexBuffer_Lock(D3DVertexBuffer *buffer, UINT offset, UINT size
 HRESULT WINAPI D3DDevice_CreateIndexBuffer(UINT length, DWORD usage, D3DFORMAT format, D3DPOOL pool, D3DIndexBuffer **result)
 {
 	D3DIndexBuffer *buffer = calloc(1, sizeof(*buffer));
+	unsigned long alloc_length = length ? (unsigned long)length : 1UL;
+	BOOL dynamic = (usage & D3DUSAGE_DYNAMIC) != 0;
 	void *memory;
 
-	(void)usage;
 	(void)format;
 	(void)pool;
 	if (!buffer)
@@ -404,15 +631,23 @@ HRESULT WINAPI D3DDevice_CreateIndexBuffer(UINT length, DWORD usage, D3DFORMAT f
 	mirror holds its indices (uploaded once, while the game leaves them
 	alone: d3d8_device.c's mirror_range); Data stays virtual, as the Xbox's
 	(D3DIndexBuffer_Lock reads it as the address) */
-	memory = allocate_resource_memory(length ? length : 1);
+	memory = dynamic ? allocate_dynamic_memory(alloc_length) : allocate_resource_memory(alloc_length);
 	if (!memory)
 	{
 		free(buffer);
 		return E_OUTOFMEMORY;
 	}
-	memset(memory, 0, length ? length : 1);
+	memset(memory, 0, alloc_length);
 	buffer->Common = D3DCOMMON_TYPE_INDEXBUFFER | D3DCOMMON_D3DCREATED | 1;
 	buffer->Data = (DWORD)(unsigned long)memory;
+	if (dynamic && dynamic_ib_count < DYNAMIC_IB_MAXIMUM)
+	{
+		struct dynamic_ib *dyn = &dynamic_ibs[dynamic_ib_count++];
+
+		dyn->buffer = buffer;
+		dyn->base = (unsigned long)memory;
+		dyn->length = alloc_length;
+	}
 	*result = buffer;
 	return S_OK;
 }

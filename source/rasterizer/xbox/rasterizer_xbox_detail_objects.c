@@ -93,12 +93,19 @@ symbols in this file:
 
 enum
 {
-	DETAIL_OBJECT_VERTEX_BUFFER_SIZE = 0x20000,
+#ifdef HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME
+	/* port: raised from the Xbox's 4096 (halo_port_capacity.h) */
+	MAXIMUM_DETAIL_OBJECTS_PER_FRAME = HALO_PORT_MAXIMUM_DETAIL_OBJECTS_PER_FRAME,
+#else
 	MAXIMUM_DETAIL_OBJECTS_PER_FRAME = 0x1000,
+#endif
 	MAXIMUM_DETAIL_OBJECT_TYPES_PER_COLLECTION = 16,
 	MAXIMUM_DETAIL_OBJECT_SPRITES_PER_COLLECTION = 128,
 	DETAIL_OBJECT_CELL_SIZE = 8,
 };
+
+#define DETAIL_OBJECT_VERTEX_BUFFER_SIZE \
+	(MAXIMUM_DETAIL_OBJECTS_PER_FRAME * 4 * sizeof(struct detail_object_vertex))
 
 /* ---------- macros */
 
@@ -585,7 +592,7 @@ void _rasterizer_detail_objects_rebuild_vertices(
 						&detail_objects[cell->first_detail_object_index],
 						&((struct detail_object_vertex *)locked_vertices)[vertex_index]);
 					cell->first_vertex_index = vertex_index;
-					vertex_index += cell->detail_object_count * 4;
+					vertex_index += detail_object_count * 4;
 					if (cell->detail_object_count > detail_object_count)
 					{
 						cell->detail_object_count = detail_object_count;
@@ -732,9 +739,24 @@ void _rasterizer_detail_objects_draw(
 			{
 				long type_index = 0;
 				struct detail_object_bitmap_group_sequence *type_sequence;
+				/* port: scale grass/pebble fade distances on desktop enhanced/RT,
+				keep far fade inside the gathered cell grid's guaranteed inner
+				radius ((HALO_PORT_DETAIL_OBJECT_XY_RADIUS * 8) - 0.5 = 39.5 wu
+				on desktop) so whole 8x8 wu cells never pop abruptly at the
+				boundary, and broaden the smooth fade-in band; stock/classic
+				(fade_scale == 1.0f) keeps exact Xbox fade distances */
+				real fade_scale = halo_detail_object_fade_scale();
+#ifdef HALO_PORT_DETAIL_OBJECT_XY_RADIUS
+				real max_safe_far = (real)(HALO_PORT_DETAIL_OBJECT_XY_RADIUS * DETAIL_OBJECT_CELL_SIZE) - 0.5f;
+#else
+				real max_safe_far = (real)(1 * DETAIL_OBJECT_CELL_SIZE) - 0.5f;
+#endif
 
 				do
 				{
+					real near_fade;
+					real far_fade;
+
 					type_definition = TAG_BLOCK_GET_ELEMENT(
 						type_definitions,
 						type_index,
@@ -747,8 +769,14 @@ void _rasterizer_detail_objects_draw(
 						&state.bitmap->bitmaps,
 						type_sequence->first_bitmap_index,
 						struct bitmap_data);
-					range = type_definition->far_fade_distance -
-						type_definition->near_fade_distance;
+					near_fade = type_definition->near_fade_distance * fade_scale;
+					far_fade = type_definition->far_fade_distance * fade_scale;
+					if (fade_scale > 1.0f)
+					{
+						far_fade = MIN(far_fade, max_safe_far);
+						near_fade = MIN(near_fade, far_fade * 0.55f);
+					}
+					range = far_fade - near_fade;
 					/* port: size_min is per map texel, so a mod's bitmap of
 					another size is drawn at the map's */
 					frame_scale = type_definition->size_min * mod_bitmaps_size_scale(bitmap_data);
@@ -757,7 +785,7 @@ void _rasterizer_detail_objects_draw(
 						range = 1.0f / range;
 					}
 					constants = type_data[type_index];
-					constants[0] = range * type_definition->far_fade_distance;
+					constants[0] = range * far_fade;
 					constants[1] = -range;
 					constants[2] = (real)bitmap_data->width * frame_scale;
 					constants[3] = (real)bitmap_data->height * frame_scale;

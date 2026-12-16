@@ -240,4 +240,34 @@ int halo_chat_touch_layout(void);
 last call (up positive): they scroll the lines, not the weapons */
 int halo_chat_wheel_steps(void);
 
+/* Path Tracing Photo Mode input snapshot (port/linux/src/xinput_sdl.c,
+port/linux/game/photo_mode.c): polled once per frame. While photo_mode_active()
+is nonzero, gameplay/menu inputs and the raw screenshot key are suppressed. */
+struct halo_photo_mode_input
+{
+	float move_forward;
+	float move_right;
+	float move_up;
+	float mouse_dx;
+	float mouse_dy;
+	float stick_rx;
+	float stick_ry;
+	float roll;
+	float wheel;
+	int fast;
+	int slow;
+	int fov_in;
+	int fov_out;
+	int toggle;
+	int exit_key;
+	int capture;
+	int hide_hud;
+	int reset_view;
+	int cycle_bounces;
+	int toggle_mode;
+	int gamepad_used;
+};
+
+void halo_photo_mode_input(struct halo_photo_mode_input *out);
+
 #endif

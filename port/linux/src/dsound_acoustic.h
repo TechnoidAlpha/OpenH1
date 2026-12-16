@@ -70,12 +70,18 @@ struct voice_acoustic
 	and depth (dB; 0: none), the ground's low and high bands in direct and
 	direct_hf already (acoustic_ground) */
 	float ground_frequency, ground_depth;
+	/* inhouse (upgrade #5): bypass the redundant 2001 Xbox I3DL2 reverb send
+	for this voice (its room tail is rendered by the 16-line FDN or open sky) */
+	BOOL late_only;
 };
 #endif
 
 
 /* the voice's path (NULL: the Xbox's again) */
 HRESULT WINAPI dsound_sdl_stream_set_acoustic(LPDIRECTSOUNDSTREAM stream, const struct voice_acoustic *acoustic);
+
+/* inhouse (upgrade #5): bypass the 2001 Xbox I3DL2 reverb send for this voice */
+HRESULT WINAPI dsound_sdl_stream_set_late_only(LPDIRECTSOUNDSTREAM stream, BOOL late_only);
 
 /* S5: the listener's room as the level's shape gives it (NULL: the game's
 I3DL2 room as it is): its decay, seconds, mid and high band, and how much of

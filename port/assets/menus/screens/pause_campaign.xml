@@ -13,6 +13,7 @@ are the port's. The box grows down from the Xbox's top as its rows need. -->
 	<box x="64" y="162" width="218">
 		<list focus="resume">
 			<item id="resume" label="RESUME GAME" do="close all"/>
+			<item id="photo_mode" label="PHOTO MODE" if="photo.available" do="pause photo mode"/>
 			<item id="settings" label="SETTINGS" do="open settings"/>
 			<item id="friendly_fire" label="{pause.friendly_fire}" do="pause friendly fire"/>
 			<item id="host" label="HOST CONTROLS" if="pause.host_controls" do="open host controls"/>

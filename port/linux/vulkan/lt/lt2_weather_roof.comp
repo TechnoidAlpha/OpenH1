@@ -1,0 +1,145 @@
+// LT2_WEATHER_ROOF.COMP
+//
+// Strictly vertical 256x256 RT Roof Height Map (LT2_IMAGE_WEATHER_ROOF, RGBA32F) for Unified RT Weather.
+// Traces 1 TLAS ray per texel strictly vertically (vec3(0, 0, -1)) so wind tilt never slips sideways
+// past vaulted ceilings, archways, or doorways, from 240 wu above cam.z to 140 wu below cam.z (no backface
+// culling so single-sided cave ceilings catch rays, alpha-tested foliage confirmed cleanly). Stores highest
+// solid hit Z in .r (-1e9 on miss).
+//
+// Invocation (0, 0) traces a 5-ray upward umbrella from the camera position (straight up + 4 tight
+// 18-deg cone rays within 240 wu) to update the temporally smoothed Spartan visor wetness scalar in
+// texel (0, 0).b (ramping up outdoors, drying over ~1.5s under shelter for rain, and clearing
+// immediately indoors for snow) and stores live cam_exposed (1.0/0.0) in texel (0, 0).a.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef LT_RQ_PROCEED_FIRST
+#extension GL_EXT_control_flow_attributes : require
+#define LT2_ROLLED
+#endif
+#include "lt2_common.glsl"
+#include "lt2_lights.glsl"
+#define LT2_DIRECT_NO_TILES
+#include "lt2_direct.glsl"
+#include "lt2_weather_surface.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Structure (1) | Objects (2) | Shadowless (16 = 0x10) so overhangs/bridges/doors/scenery roofs
+// block precipitation; omits first-person weapon (4) and local player shadow body (8).
+#define LT2_MASK_WEATHER_ROOF 0x13u
+
+float weather_trace_roof_z(vec3 origin, vec3 dir, float t_max, out bool hit_any)
+{
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, LT2_MASK_WEATHER_ROOF,
+        origin, 0.0, dir, t_max))
+    {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            uint at = lt2_candidate_material(q);
+            uint flags = table.words[at + 2u];
+            if ((flags & LT2_MATERIAL_TRANSPARENT) != 0u)
+            {
+                // Solid glass skylights block rain; water surfaces shelter submerged seafloors.
+                rayQueryConfirmIntersectionEXT(q);
+            }
+            else
+            {
+                float cutoff = uintBitsToFloat(table.words[at + 3u]);
+                vec4 texel = lt2_candidate_texel(q, dir, 0.15, at);
+                if (texel.a > cutoff)
+                    rayQueryConfirmIntersectionEXT(q);
+            }
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        hit_any = true;
+        float t = rayQueryGetIntersectionTEXT(q, true);
+        return origin.z + dir.z * t;
+    }
+    hit_any = false;
+    return -1.0e9;
+}
+
+void main()
+{
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= 256 || coord.y >= 256)
+        return;
+
+    float inv_extent = pass.weather_roof.z;
+    float extent = inv_extent > 0.0 ? (1.0 / inv_extent) : 80.0;
+    float step_wu = extent * (1.0 / 256.0);
+    vec2 cell_xy = pass.weather_roof.xy + (vec2(coord) + 0.5) * step_wu;
+
+    vec3 roof_dir = vec3(0.0, 0.0, -1.0);
+    vec3 origin = vec3(cell_xy, pass.camera[0].z + 240.0);
+
+    bool hit_any = false;
+    float roof_z = weather_trace_roof_z(origin, roof_dir, 380.0, hit_any);
+    float visor_wet = 0.0;
+    float exposed_out = 1.0;
+
+    if (coord.x == 0 && coord.y == 0)
+    {
+        int kind = int(pass.weather_params.x + 0.5);
+        float dt = clamp(pass.time.y, 0.0, 0.25);
+        float precip = clamp(pass.weather_params.y, 0.0, 1.0);
+        bool cam_indoors_hint = (pass.weather_wind.z < -0.5);
+        bool cam_exposed = false;
+        if (precip > 0.01 && pass.weather_tint.w > 0.5 && !cam_indoors_hint)
+        {
+            // 5-ray upward umbrella from camera (straight up + 4 tight 18-deg cone rays, 240 wu reach).
+            // If straight-up OR >= 3 of 5 rays hit a solid ceiling/overhang/bridge (never sky), mark INDOORS.
+            vec3 cam_origin = pass.camera[0].xyz + vec3(0.0, 0.0, 0.08);
+            bool straight_hit = false;
+            weather_trace_roof_z(cam_origin, vec3(0.0, 0.0, 1.0), 240.0, straight_hit);
+            int umbrella_hits = straight_hit ? 1 : 0;
+            if (!straight_hit)
+            {
+                const vec3 cone_dirs[4] = vec3[4](
+                    vec3( 0.30901699,  0.0,         0.95105652),
+                    vec3(-0.30901699,  0.0,         0.95105652),
+                    vec3( 0.0,         0.30901699,  0.95105652),
+                    vec3( 0.0,        -0.30901699,  0.95105652)
+                );
+                for (int i = 0; i < 4; ++i)
+                {
+                    bool h = false;
+                    weather_trace_roof_z(cam_origin, cone_dirs[i], 240.0, h);
+                    if (h)
+                        umbrella_hits++;
+                }
+            }
+            cam_exposed = !straight_hit && (umbrella_hits < 3);
+        }
+        exposed_out = cam_exposed ? 1.0 : 0.0;
+        float prev_w = texelFetch(lt2_float[LT2_IMAGE_WEATHER_ROOF], ivec2(0, 0), 0).b;
+        if (isnan(prev_w) || isinf(prev_w) || pass.size.w != 0)
+            prev_w = cam_exposed ? 0.35 * precip : 0.0;
+        prev_w = clamp(prev_w, 0.0, 1.0);
+
+        if (pass.weather_tint.w <= 0.5 || cam_indoors_hint)
+        {
+            // Visor suppressed (indoor cluster, weather polyhedron, 3P, cinematic, underwater):
+            // clear snow immediately; dry rain rapidly (~1.5s).
+            visor_wet = (kind == 2) ? 0.0 : max(0.0, prev_w - dt * 0.65);
+        }
+        else if (cam_exposed)
+        {
+            vec3 fwd = normalize(pass.camera[1].xyz);
+            float up_look = clamp(fwd.z, 0.0, 1.0);
+            float target_w = clamp(0.65 + 0.35 * precip, 0.0, 1.0);
+            float ramp_rate = (0.48 + 0.85 * up_look) * max(precip, 0.35);
+            visor_wet = min(target_w, prev_w + dt * ramp_rate);
+        }
+        else
+        {
+            // Indoors under cover: clear/melt snow immediately, dry rain droplets within ~1.5s.
+            visor_wet = (kind == 2) ? 0.0 : max(0.0, prev_w - dt * 0.65);
+        }
+    }
+
+    imageStore(lt2_float_out[LT2_IMAGE_WEATHER_ROOF], coord, vec4(roof_z, hit_any ? 1.0 : 0.0, visor_wet, exposed_out));
+}
