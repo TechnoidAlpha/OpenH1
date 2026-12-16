@@ -4,8 +4,9 @@
 What glassed_ai.c's two test settings may hold, and what they mean:
 HALO_GLASSED_AI_TEST (none, <encounter> or <encounter>:<delay>) and
 HALO_GLASSED_AI_KILL (<seconds>). Strict: a value is taken whole or not at
-all. And the players' teams while the test is on. Only basic types (boolean, char, long, NONE), so the asset-free harness
-compiles it (tools/harness/tests/test_glassed_ai_rules.py). */
+all. And the players' teams while the test is on. Only basic types
+(boolean, char, long, NONE), so the asset-free harness compiles it
+(tools/harness/tests/test_glassed_ai_rules.py). */
 #ifndef HALO_GLASSED_AI_RULES_H
 #define HALO_GLASSED_AI_RULES_H
 
