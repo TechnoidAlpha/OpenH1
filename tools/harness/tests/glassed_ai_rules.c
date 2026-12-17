@@ -412,6 +412,66 @@ int main(int argc, char **argv)
 		CHECK(!glassed_ai_sight_tell(TRUE, FALSE, 10.0f, 20.0f, TRUE, FALSE), "a player not on the ground told of");
 		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, -1.0f, 20.0f, TRUE, FALSE), "no distance told of");
 	}
+	else CASE("boss_test")
+	{
+		struct glassed_ai_boss_test test;
+		struct glassed_ai_boss_test const kept = { 77, 77 };
+
+		CHECK(glassed_ai_boss_test_parse("0:90", &test) && test.slot == 0 && test.second == 90,
+			"0:90 read as %ld %ld", test.slot, test.second);
+		CHECK(glassed_ai_boss_test_parse("117:900", &test) && test.slot == 117 && test.second == 900, "the bounds not taken");
+		CHECK(glassed_ai_boss_test_parse("1:1", &test) && test.second == 1, "second 1 not taken");
+#define BOSS_REFUSED(text, what) \
+		test = kept; \
+		CHECK(!glassed_ai_boss_test_parse(text, &test) && test.slot == 77 && test.second == 77, what)
+		BOSS_REFUSED("1:0", "second 0 taken");
+		BOSS_REFUSED("118:90", "slot 118 taken");
+		BOSS_REFUSED("1:901", "a second past 900 taken");
+		BOSS_REFUSED("1:90:", "a trailing colon taken");
+		BOSS_REFUSED("1:90:5", "a third field taken");
+		BOSS_REFUSED("1", "a slot with no second taken");
+		BOSS_REFUSED("1: 90", "a space taken");
+		BOSS_REFUSED("a:90", "a slot of letters taken");
+		BOSS_REFUSED("", "nothing taken");
+		CHECK(!glassed_ai_boss_test_parse(NULL, &test), "no value taken");
+	}
+	else CASE("boss_prize")
+	{
+		CHECK(glassed_ai_boss_prize_due(2, 2, FALSE), "no prize when both Hunters are dead");
+		CHECK(!glassed_ai_boss_prize_due(2, 1, FALSE), "a prize placed while one Hunter lives");
+		CHECK(!glassed_ai_boss_prize_due(2, 0, FALSE), "a prize placed while both Hunters live");
+		CHECK(!glassed_ai_boss_prize_due(2, 2, TRUE), "a prize placed twice");
+		CHECK(!glassed_ai_boss_prize_due(0, 0, FALSE), "a prize placed with no boss");
+	}
+	else CASE("boss_feed")
+	{
+		CHECK(glassed_ai_boss_feed_due(TRUE, 2, 2, FALSE), "no feed line for the boss's fall");
+		CHECK(!glassed_ai_boss_feed_due(FALSE, 2, 0, FALSE), "a feed line for an ordinary kill");
+		CHECK(!glassed_ai_boss_feed_due(FALSE, 0, 0, FALSE), "a feed line for an ordinary kill with no boss");
+		CHECK(!glassed_ai_boss_feed_due(TRUE, 2, 1, FALSE), "a feed line for the first Hunter");
+		CHECK(!glassed_ai_boss_feed_due(TRUE, 2, 2, TRUE), "a feed line twice");
+	}
+	else CASE("boss_killer")
+	{
+		long players[4] = { NONE, 3, 5, 7 };
+		long times[4] = { 100, 95, 99, 60 };
+		real damages[4] = { 5.0f, 5.0f, 0.0f, 5.0f };
+		long stale_players[1] = { 7 };
+		long stale_times[1] = { 80 };
+		real stale_damages[1] = { 5.0f };
+		long late_times[2] = { 101, 90 };
+		long two_players[2] = { 3, 5 };
+		long two_times[2] = { 90, 98 };
+		real two_damages[2] = { 5.0f, 5.0f };
+
+		CHECK(glassed_ai_boss_killer(players, times, damages, 4, 100) == 1, "the latest player's hit not the killer");
+		CHECK(glassed_ai_boss_killer(two_players, two_times, two_damages, 2, 100) == 1, "an earlier hit named the killer");
+		CHECK(glassed_ai_boss_killer(stale_players, stale_times, stale_damages, 1, 100) == NONE,
+			"a stale hit named the killer");
+		CHECK(glassed_ai_boss_killer(stale_players, stale_times, stale_damages, 1, 95) == 0, "a hit at the window's edge refused");
+		CHECK(glassed_ai_boss_killer(two_players, late_times, two_damages, 2, 100) == 1, "a hit after the death named the killer");
+		CHECK(glassed_ai_boss_killer(players, times, damages, 0, 100) == NONE, "a killer with no hits");
+	}
 	else
 		return 2;
 	return 0;

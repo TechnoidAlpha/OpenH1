@@ -138,4 +138,35 @@ acknowledged */
 boolean glassed_ai_sight_tell(boolean enemy, boolean on_ground, real distance, real radius, boolean clear,
 	boolean acknowledged);
 
+/* the boss (the island file's [[boss]]): a player's hit counts as the one
+that killed its last unit when it came this many ticks or fewer before that
+death */
+#define GLASSED_AI_BOSS_KILLER_TICKS 15
+/* HALO_GLASSED_BOSS_TEST: a player's slot and a match second: the host
+stands that player beside the boss a second before, deals each of its
+living units a killing hit as that player's at the second, and stands the
+player on the prize three seconds after */
+#define GLASSED_AI_BOSS_TEST_MAXIMUM_SECOND 900
+struct glassed_ai_boss_test
+{
+	long slot;
+	long second;
+};
+
+/* HALO_GLASSED_BOSS_TEST's value: TRUE, out filled, only for <slot>:<second>
+(whole numbers, the slot 0 to 117, the second 1 to 900); FALSE, out
+untouched, for anything else */
+boolean glassed_ai_boss_test_parse(char const *value, struct glassed_ai_boss_test *out);
+/* whether the host places the boss's prize now: only once every unit of a
+boss with units is dead, and only if it has not placed it yet */
+boolean glassed_ai_boss_prize_due(short count, short dead, boolean placed);
+/* whether a death puts the feed's line up: only the death of a boss's unit
+(boss) that leaves every unit of it dead, and only once */
+boolean glassed_ai_boss_feed_due(boolean boss, short count, short dead, boolean told);
+/* the hit that killed a unit, of its count hits (each a player's index,
+NONE for none, the time it came and its damage): the latest hit with damage
+by a player that came within GLASSED_AI_BOSS_KILLER_TICKS before the death
+(death_time); NONE for none (the fire, a fall, the beam, the AI) */
+short glassed_ai_boss_killer(long const *player, long const *time, real const *damage, short count, long death_time);
+
 #endif

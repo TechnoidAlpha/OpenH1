@@ -1,0 +1,6 @@
+with a Glassed game's Covenant on, the host places the island file's boss
+(b30's two Hunters) and, when both are dead, one legendary loot item at the
+body; a Glassed game's Royale network state carries, after the Marines' bytes,
+22 for the boss: its fall, the killer's slot, the prize, and each Hunter and
+the match tick it died (glassed_ai.c), so every machine shows the same feed
+line; an older machine would read the state wrong

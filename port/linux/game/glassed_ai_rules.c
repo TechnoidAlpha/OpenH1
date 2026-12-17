@@ -302,6 +302,62 @@ boolean glassed_ai_sight_tell(
 	return enemy && on_ground && distance >= 0.0f && distance <= radius && clear && !acknowledged;
 }
 
+boolean glassed_ai_boss_test_parse(
+	char const *value,
+	struct glassed_ai_boss_test *out)
+{
+	struct glassed_ai_boss_test test;
+
+	if (!value || !glassed_ai_rules_field(&value, GLASSED_AI_TEAM_SLOTS - 1, &test.slot) || *value++ != ':' ||
+		!glassed_ai_rules_field(&value, GLASSED_AI_BOSS_TEST_MAXIMUM_SECOND, &test.second) || *value ||
+		test.second < 1)
+	{
+		return FALSE;
+	}
+	*out = test;
+	return TRUE;
+}
+
+boolean glassed_ai_boss_prize_due(
+	short count,
+	short dead,
+	boolean placed)
+{
+	return count > 0 && dead >= count && !placed;
+}
+
+boolean glassed_ai_boss_feed_due(
+	boolean boss,
+	short count,
+	short dead,
+	boolean told)
+{
+	return boss && count > 0 && dead >= count && !told;
+}
+
+short glassed_ai_boss_killer(
+	long const *player,
+	long const *time,
+	real const *damage,
+	short count,
+	long death_time)
+{
+	short killer = NONE;
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		if (player[index] == NONE || damage[index] <= 0.0f || time[index] > death_time ||
+			death_time - time[index] > GLASSED_AI_BOSS_KILLER_TICKS)
+		{
+			continue;
+		}
+		if (killer == NONE || time[index] > time[killer])
+			killer = index;
+	}
+	return killer;
+}
+
 boolean glassed_ai_sight_test_parse(
 	char const *value,
 	struct glassed_ai_sight_test *out)

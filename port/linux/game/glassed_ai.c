@@ -27,6 +27,23 @@ between their eyes), not yet acknowledged, is told of that player as b30's
 scripts tell an encounter: an actor took a player keeping still in plain
 view as unseen and never fired.
 
+The boss (the island file's [[boss]], with the Covenant on): the host
+places its encounter (b30's two Hunters at the valley lid) after the squads
+and the Marines, on the Covenant's team, and follows its units as the
+boss's. Each tick it notes each one's death (its match tick, and the
+player whose hit came last, within half a second of it); when every one is
+dead it places, once, one item of Glassed's loot of the file's prize tier
+at the last one's body (royale_loot_place_prize), loot as any other from
+then on, and puts one line in the feed on each local player's screen, "<the
+killer> killed the Hunters" or "The Hunters died" (no player's hit: the
+fire, a fall, the beam, the AI). The host's state carries the units, their
+deaths, the killer and the prize (royale.c), so a client shows the same
+line and logs the same deaths. Every machine tells the prize seen and
+taken. HALO_GLASSED_BOSS_TEST=<slot>:<second> has the host stand that player
+beside the boss a second before, deal each living unit of it a killing hit
+as that player's (the damage path, not a delete) at the second, retried for
+two seconds, and stand the player on the prize three seconds after.
+
 The Marines (the gametype's MARINES, glassed_left_out's Marines flag clear,
 with the Covenant on): every machine reads it at the new map. The host's
 draw then takes the squad the island file's [[marines]] fight first, and
@@ -135,6 +152,7 @@ they are.
 #include "game/game_allegiance.h"
 #include "game/game_engine.h"
 #include "game/players.h"
+#include "interface/hud_messaging.h"
 #include "items/projectile_definitions.h"
 #include "items/weapon_definitions.h"
 #include "math/real_math.h"
@@ -148,6 +166,7 @@ they are.
 #include "scenario/scenario_definitions.h"
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
+#include "text/unicode.h"
 #include "units/units.h"
 #include "royale.h"
 #include "royale_map.h"
@@ -172,8 +191,21 @@ enum
 {
 	_glassed_ai_group_squad = 0,
 	_glassed_ai_group_fought,
-	_glassed_ai_group_marines
+	_glassed_ai_group_marines,
+	_glassed_ai_group_boss,
+	NUMBER_OF_GLASSED_AI_GROUPS
 };
+/* the boss's units the host follows and sends (b30's Hunters: two) */
+#define GLASSED_AI_BOSS_UNITS 2
+/* the boss's part of the host's state: its fall, the killer's slot + 1,
+the prize, and each unit and its death's match tick (4 bytes each) */
+#define GLASSED_AI_BOSS_STATE_BYTES (2 + 4 + GLASSED_AI_BOSS_UNITS * 8)
+/* the seed the prize is drawn from, with the match's ('boss') */
+#define GLASSED_AI_BOSS_PRIZE_SEED 0x626f7373UL
+/* (the boss test) how far from the boss the player is stood, and how much
+its killing hit is multiplied */
+#define GLASSED_AI_BOSS_TEST_DISTANCE 4.0f
+#define GLASSED_AI_BOSS_TEST_MULTIPLIER 1000.0f
 /* how often (seconds) the host tells the nearest player while the Marines'
 fight waits */
 #define GLASSED_AI_WAIT_TOLD_SECONDS 10
@@ -275,7 +307,37 @@ static struct
 	real_point3d sight_spot;
 	long sight_hits;
 	boolean sight_done;
+	/* the boss (every machine's: a client's from the host's state): its
+	units, each one's last place and death (match tick, NONE while it
+	lives), its fall (the feed's line shown), the killer (a slot, NONE for
+	none), the prize (the object, NONE for none; where it was placed; seen
+	and taken told), and a unit's walk into a blocked box told */
+	struct royale_glassed_boss const *boss_config;
+	short boss_count;
+	long boss_unit[GLASSED_AI_BOSS_UNITS];
+	real_point3d boss_point[GLASSED_AI_BOSS_UNITS];
+	long boss_death[GLASSED_AI_BOSS_UNITS];
+	boolean boss_in_box[GLASSED_AI_BOSS_UNITS];
+	boolean boss_down;
+	long boss_killer;
+	boolean prize_placed;
+	long prize;
+	real_point3d prize_point;
+	boolean prize_seen;
+	boolean prize_taken;
+	/* (a client's) the host's last state of it */
+	boolean state_boss_down;
+	long state_boss_killer;
+	long state_prize;
+	long state_boss_unit[GLASSED_AI_BOSS_UNITS];
+	long state_boss_death[GLASSED_AI_BOSS_UNITS];
+	/* the boss test (HALO_GLASSED_BOSS_TEST) */
+	boolean boss_test_on;
+	struct glassed_ai_boss_test boss_test;
 } glassed_ai;
+
+static void glassed_ai_boss_place(void);
+static void glassed_ai_boss_death(long unit_index, struct unit_datum *unit);
 
 static void glassed_ai_clear(
 	void)
@@ -293,6 +355,13 @@ static void glassed_ai_clear(
 	glassed_ai.sight_guard = NONE;
 	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
 		glassed_ai.player_unit[slot] = NONE;
+	glassed_ai.boss_killer = NONE;
+	glassed_ai.prize = NONE;
+	for (slot = 0; slot < GLASSED_AI_BOSS_UNITS; slot++)
+	{
+		glassed_ai.boss_unit[slot] = NONE;
+		glassed_ai.boss_death[slot] = NONE;
+	}
 }
 
 /* a refused value as a log line shows it: letters, digits, _ and : as they
@@ -569,11 +638,13 @@ static void glassed_ai_deaths(
 			glassed_ai.tracked_ended[tracked] = TRUE;
 			platform_log("glassed ai: unit %ld no longer a biped at match tick %ld",
 				glassed_ai_absolute(glassed_ai.tracked_unit[tracked]), royale_match_time());
+			glassed_ai_boss_death(glassed_ai.tracked_unit[tracked], NULL);
 			continue;
 		}
 		if (!TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
 			continue;
 		glassed_ai.tracked_ended[tracked] = TRUE;
+		glassed_ai_boss_death(glassed_ai.tracked_unit[tracked], unit);
 		for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
 		{
 			if (unit->unit.attackers[attacker].damage_inflicted > 0.0f && (most == NONE ||
@@ -838,7 +909,7 @@ static void glassed_ai_marines_place(
 	long encounter_index = glassed_ai_create(marines->encounter, GLASSED_AI_TEAM_MARINES, _glassed_ai_group_marines,
 		&team_before, &actors, &actors_encounter_index);
 	short tracked;
-	short counted[3] = { 0, 0, 0 };
+	short counted[NUMBER_OF_GLASSED_AI_GROUPS] = { 0, 0, 0, 0 };
 	real_point3d sum;
 
 	if (encounter_index == NONE)
@@ -945,6 +1016,11 @@ static void glassed_ai_squads_place(
 	}
 	if (glassed_ai.marines_config)
 		glassed_ai_marines_place();
+	if (glassed->boss_count > 0)
+	{
+		glassed_ai.boss_config = &glassed->boss[0];
+		glassed_ai_boss_place();
+	}
 }
 
 /* (a client's) the Covenant's units it has not found yet: bipeds no player
@@ -1215,7 +1291,7 @@ left, and the players near */
 static void glassed_ai_fight_end(
 	long second)
 {
-	short alive[3] = { 0, 0, 0 };
+	short alive[NUMBER_OF_GLASSED_AI_GROUPS] = { 0, 0, 0, 0 };
 	short tracked;
 	char near[256];
 
@@ -1329,7 +1405,8 @@ static void glassed_ai_test_awake(
 		struct actor_datum *actor;
 		short side = glassed_ai.tracked_group[tracked] == _glassed_ai_group_marines ? 0 : 1;
 
-		if (glassed_ai.tracked_group[tracked] == _glassed_ai_group_squad || (unit = glassed_ai_tracked_unit(tracked)) == NULL ||
+		if (glassed_ai.tracked_group[tracked] == _glassed_ai_group_squad ||
+			glassed_ai.tracked_group[tracked] == _glassed_ai_group_boss || (unit = glassed_ai_tracked_unit(tracked)) == NULL ||
 			TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
 		{
 			continue;
@@ -1818,6 +1895,494 @@ static void glassed_ai_sight_test_second(
 	}
 }
 
+/* ---- the boss (the island file's [[boss]], with the Covenant) */
+
+static char const *const glassed_ai_tier_names[] = { "common", "rare", "epic", "legendary" };
+
+/* a point inside the gulag's box or a blocked box put out of it, past its
+nearest side by a unit (the boxes keep players out, not the AI's units or
+what they leave) */
+static boolean glassed_ai_out_of_boxes(
+	real_point3d *point)
+{
+	struct royale_map_config const *config = royale_map_config_get();
+	short index;
+
+	if (!config)
+		return FALSE;
+	for (index = -1; index < config->blocked_entrance_count; index++)
+	{
+		struct royale_bounds const *bounds = index < 0 ? &config->gulag.bounds : &config->blocked_entrances[index].bounds;
+		real sides[4];
+		short side;
+		short nearest = 0;
+
+		if (point->x < bounds->minimum.x || point->x > bounds->maximum.x || point->y < bounds->minimum.y ||
+			point->y > bounds->maximum.y || point->z < bounds->minimum.z || point->z > bounds->maximum.z)
+		{
+			continue;
+		}
+		sides[0] = point->x - bounds->minimum.x;
+		sides[1] = bounds->maximum.x - point->x;
+		sides[2] = point->y - bounds->minimum.y;
+		sides[3] = bounds->maximum.y - point->y;
+		for (side = 1; side < 4; side++)
+		{
+			if (sides[side] < sides[nearest])
+				nearest = side;
+		}
+		switch (nearest)
+		{
+			case 0: point->x = bounds->minimum.x - 1.0f; break;
+			case 1: point->x = bounds->maximum.x + 1.0f; break;
+			case 2: point->y = bounds->minimum.y - 1.0f; break;
+			default: point->y = bounds->maximum.y + 1.0f; break;
+		}
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/* the boss's unit's index in the boss's, NONE for none */
+static short glassed_ai_boss_index(
+	long unit_index)
+{
+	short index;
+
+	for (index = 0; index < glassed_ai.boss_count; index++)
+	{
+		if (glassed_ai.boss_unit[index] == unit_index)
+			return index;
+	}
+	return NONE;
+}
+
+/* how many of the boss's units are dead (a death noted) */
+static short glassed_ai_boss_dead(
+	void)
+{
+	short index;
+	short dead = 0;
+
+	for (index = 0; index < glassed_ai.boss_count; index++)
+		dead += glassed_ai.boss_death[index] != NONE;
+	return dead;
+}
+
+/* the boss's unit that died last, NONE for none */
+static short glassed_ai_boss_last(
+	void)
+{
+	short index;
+	short last = NONE;
+
+	for (index = 0; index < glassed_ai.boss_count; index++)
+	{
+		if (glassed_ai.boss_death[index] != NONE && (last == NONE || glassed_ai.boss_death[index] >= glassed_ai.boss_death[last]))
+			last = index;
+	}
+	return last;
+}
+
+/* (the host's, at the drop, after the Marines) the boss placed
+(glassed_ai_create, on the Covenant's team), its units followed as the
+boss's, each with its place and whether it stands in a box */
+static void glassed_ai_boss_place(
+	void)
+{
+	struct royale_glassed_boss const *boss = glassed_ai.boss_config;
+	short team_before = NONE;
+	short actors;
+	long actors_encounter_index;
+	short followed = glassed_ai.tracked_count;
+	long encounter_index = glassed_ai_create(boss->encounter, GLASSED_AI_TEAM_COVENANT, _glassed_ai_group_boss,
+		&team_before, &actors, &actors_encounter_index);
+	short tracked;
+
+	if (encounter_index == NONE)
+		return;
+	glassed_ai.placed = TRUE;
+	for (tracked = followed; tracked < glassed_ai.tracked_count && glassed_ai.boss_count < GLASSED_AI_BOSS_UNITS;
+		tracked++)
+	{
+		short index = glassed_ai.boss_count++;
+
+		glassed_ai.boss_unit[index] = glassed_ai.tracked_unit[tracked];
+		object_get_origin(glassed_ai.boss_unit[index], &glassed_ai.boss_point[index]);
+		glassed_ai.boss_in_box[index] = glassed_ai_in_a_box(&glassed_ai.boss_point[index]);
+		platform_log("glassed ai: the boss's unit %ld at (%.2f %.2f %.2f), %s", glassed_ai_absolute(glassed_ai.boss_unit[index]),
+			glassed_ai.boss_point[index].x, glassed_ai.boss_point[index].y, glassed_ai.boss_point[index].z,
+			glassed_ai.boss_in_box[index] ? "INSIDE a blocked box (players are pushed out of it, the AI is not)" :
+				"in no box");
+	}
+	platform_log("glassed ai: placed the boss %s (encounter %ld), team %d then %d, difficulty %d, %d actors (%d units"
+		" followed, %d as the boss), its prize %s loot, at match tick %ld", boss->encounter, encounter_index,
+		(int)team_before, GLASSED_AI_TEAM_COVENANT, (int)game_difficulty_level_get(), (int)actors,
+		(int)(glassed_ai.tracked_count - followed), (int)glassed_ai.boss_count,
+		glassed_ai_tier_names[PIN(boss->prize_tier, 0, (short)NUMBEROF(glassed_ai_tier_names) - 1)], royale_match_time());
+	glassed_ai_log_actors(encounter_index);
+}
+
+/* the feed's line on every local player's screen, and in the log, when the
+boss falls: who killed its last unit (a slot), or none */
+static void glassed_ai_boss_feed(
+	long unit_index,
+	long killer)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+	wchar_t name[16];
+	wchar_t text[64];
+	char shown[64];
+	short local_player_index;
+	short index;
+
+	name[0] = 0;
+	data_iterator_new(&iterator, player_data);
+	while (killer != NONE && (player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		if (glassed_ai_absolute(iterator.datum_index) != killer)
+			continue;
+		for (index = 0; index < (short)NUMBEROF(player->name) && index < (short)NUMBEROF(name) - 1 && player->name[index];
+			index++)
+		{
+			name[index] = player->name[index];
+		}
+		name[index] = 0;
+		break;
+	}
+	if (name[0])
+		usnprintf(text, NUMBEROF(text) - 1, L"%s killed the Hunters", name);
+	else
+		usnprintf(text, NUMBEROF(text) - 1, L"The Hunters died");
+	text[NUMBEROF(text) - 1] = 0;
+	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
+	{
+		if (local_player_get_player_index(local_player_index) != NONE)
+			hud_print_message(local_player_index, text);
+	}
+	for (index = 0; index < (short)sizeof(shown) - 1 && text[index]; index++)
+		shown[index] = text[index] >= 32 && text[index] < 127 ? (char)text[index] : '?';
+	shown[index] = 0;
+	platform_log("glassed ai: t%ld the feed, for unit %ld: %s", royale_match_time(), glassed_ai_absolute(unit_index),
+		shown);
+}
+
+/* (the host's, the tick a followed unit's death or loss shows) a unit of
+the boss's: its death's match tick, the player whose hit killed it
+(glassed_ai_boss_killer), and, the last of them, the boss's fall in the
+feed (glassed_ai_boss_feed_due) */
+static void glassed_ai_boss_death(
+	long unit_index,
+	struct unit_datum *unit)
+{
+	long players[MAXIMUM_ATTACKERS_PER_UNIT];
+	long times[MAXIMUM_ATTACKERS_PER_UNIT];
+	real damages[MAXIMUM_ATTACKERS_PER_UNIT];
+	short index = glassed_ai_boss_index(unit_index);
+	short attacker;
+	short killer = NONE;
+	long slot = NONE;
+
+	if (index != NONE && glassed_ai.boss_death[index] == NONE)
+	{
+		glassed_ai.boss_death[index] = royale_match_time();
+		if (unit)
+		{
+			object_get_origin(unit_index, &glassed_ai.boss_point[index]);
+			for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
+			{
+				players[attacker] = unit->unit.attackers[attacker].object_index == NONE ? NONE :
+					unit->unit.attackers[attacker].player_index;
+				times[attacker] = (long)unit->unit.attackers[attacker].game_time_stamp;
+				damages[attacker] = unit->unit.attackers[attacker].damage_inflicted;
+			}
+			killer = glassed_ai_boss_killer(players, times, damages, MAXIMUM_ATTACKERS_PER_UNIT,
+				(long)unit->unit.time_of_death);
+			slot = killer == NONE ? NONE : glassed_ai_absolute(players[killer]);
+		}
+		platform_log("glassed ai: t%ld the boss: Hunter unit %ld died at match tick %ld, second %ld, killed by %s %ld;"
+			" its body at (%.2f %.2f %.2f)%s; %d of %d dead", royale_match_time(), glassed_ai_absolute(unit_index),
+			glassed_ai.boss_death[index], glassed_ai.boss_death[index] / TICKS_PER_SECOND,
+			slot == NONE ? "no player" : "player", slot, glassed_ai.boss_point[index].x, glassed_ai.boss_point[index].y,
+			glassed_ai.boss_point[index].z, glassed_ai_in_a_box(&glassed_ai.boss_point[index]) ? ", INSIDE a blocked box" :
+				"", (int)glassed_ai_boss_dead(), (int)glassed_ai.boss_count);
+	}
+	if (glassed_ai_boss_feed_due(index != NONE, glassed_ai.boss_count, glassed_ai_boss_dead(), glassed_ai.boss_down))
+	{
+		glassed_ai.boss_down = TRUE;
+		glassed_ai.boss_killer = slot;
+		glassed_ai_boss_feed(unit_index, slot);
+	}
+}
+
+/* (the host's, each tick) the boss's living units' places (and a walk into
+a box, once), and once every one is dead the prize placed
+(glassed_ai_boss_prize_due) at the last one's body, put out of any box */
+static void glassed_ai_boss_tick(
+	void)
+{
+	short index;
+	short last;
+	real_point3d point;
+	real_point3d ground;
+	char const *name;
+	boolean moved;
+
+	for (index = 0; index < glassed_ai.boss_count; index++)
+	{
+		struct unit_datum *unit = (struct unit_datum *)object_try_and_get_and_verify_type(glassed_ai.boss_unit[index],
+			_object_mask_biped);
+
+		if (glassed_ai.boss_death[index] != NONE || !unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+			continue;
+		object_get_origin(glassed_ai.boss_unit[index], &glassed_ai.boss_point[index]);
+		if (!glassed_ai.boss_in_box[index] && glassed_ai_in_a_box(&glassed_ai.boss_point[index]))
+		{
+			glassed_ai.boss_in_box[index] = TRUE;
+			platform_log("glassed ai: t%ld the boss's unit %ld walked into a blocked box at (%.2f %.2f %.2f) (players are"
+				" pushed out of it, the AI is not)", royale_match_time(), glassed_ai_absolute(glassed_ai.boss_unit[index]),
+				glassed_ai.boss_point[index].x, glassed_ai.boss_point[index].y, glassed_ai.boss_point[index].z);
+		}
+	}
+	if (!glassed_ai_boss_prize_due(glassed_ai.boss_count, glassed_ai_boss_dead(), glassed_ai.prize_placed))
+		return;
+	glassed_ai.prize_placed = TRUE;
+	last = glassed_ai_boss_last();
+	point = glassed_ai.boss_point[last == NONE ? 0 : last];
+	moved = glassed_ai_out_of_boxes(&point);
+	if (glassed_ai_ground(point.x, point.y, point.z + 1.0f, &ground) && fabsf(ground.z - point.z) < 3.0f)
+		point = ground;
+	glassed_ai.prize_point = point;
+	glassed_ai.prize = royale_loot_place_prize(glassed_ai.boss_config->prize_tier,
+		royale_match_seed() ^ GLASSED_AI_BOSS_PRIZE_SEED, &point, &name);
+	platform_log("glassed ai: t%ld the boss's prize placed: object %ld %s (%s loot) at (%.2f %.2f %.2f)%s, at the body of"
+		" unit %ld", royale_match_time(), glassed_ai_absolute(glassed_ai.prize), name,
+		glassed_ai_tier_names[PIN(glassed_ai.boss_config->prize_tier, 0, (short)NUMBEROF(glassed_ai_tier_names) - 1)],
+		point.x, point.y, point.z, moved ? " (put out of a blocked box)" : "",
+		last == NONE ? NONE : glassed_ai_absolute(glassed_ai.boss_unit[last]));
+}
+
+/* (every machine's, each tick) the prize: seen (a client's first sight of
+it), and taken: held by a unit (its player told), or gone (the player
+nearest where it lay, within 2, told as taking it) */
+static void glassed_ai_prize_watch(
+	void)
+{
+	struct object_datum *object;
+	struct data_iterator iterator;
+	struct player_datum *player;
+	long nearest = NONE;
+	real nearest_distance = 0.0f;
+
+	if (glassed_ai.prize == NONE || glassed_ai.prize_taken)
+		return;
+	object = object_try_and_get(glassed_ai.prize);
+	if (object && !glassed_ai.prize_seen)
+	{
+		glassed_ai.prize_seen = TRUE;
+		if (network_game_distributed_client())
+		{
+			object_get_origin(glassed_ai.prize, &glassed_ai.prize_point);
+			platform_log("glassed ai: t%ld the boss's prize seen: object %ld %s at (%.2f %.2f %.2f)", royale_match_time(),
+				glassed_ai_absolute(glassed_ai.prize), tag_get_name(object->definition_index), glassed_ai.prize_point.x,
+				glassed_ai.prize_point.y, glassed_ai.prize_point.z);
+		}
+	}
+	if (object && object->object.parent_object_index == NONE)
+		return;
+	if (!object && !glassed_ai.prize_seen)
+		return;
+	glassed_ai.prize_taken = TRUE;
+	if (object)
+	{
+		struct unit_datum *unit = (struct unit_datum *)object_try_and_get_and_verify_type(object->object.parent_object_index,
+			_object_mask_unit);
+
+		platform_log("glassed ai: t%ld the boss's prize taken: object %ld held by unit %ld, player %ld",
+			royale_match_time(), glassed_ai_absolute(glassed_ai.prize), glassed_ai_absolute(object->object.parent_object_index),
+			unit ? glassed_ai_absolute(unit->unit.player_index) : NONE);
+		return;
+	}
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		real_point3d origin;
+		real distance;
+
+		if (!glassed_ai_living_player_unit(player))
+			continue;
+		object_get_origin(player->unit_index, &origin);
+		distance = distance3d(&origin, &glassed_ai.prize_point);
+		if (nearest == NONE || distance < nearest_distance)
+		{
+			nearest = glassed_ai_absolute(iterator.datum_index);
+			nearest_distance = distance;
+		}
+	}
+	if (nearest != NONE && nearest_distance <= 2.0f)
+		platform_log("glassed ai: t%ld the boss's prize taken: object %ld used up, player %ld %.1f from it",
+			royale_match_time(), glassed_ai_absolute(glassed_ai.prize), nearest, nearest_distance);
+	else
+		platform_log("glassed ai: t%ld the boss's prize gone: object %ld, no player within 2", royale_match_time(),
+			glassed_ai_absolute(glassed_ai.prize));
+}
+
+/* (a client's, taking the host's state) the boss's units, each death the
+host has noted (its match tick, the host's), the prize, and the fall in
+the feed */
+static void glassed_ai_boss_take(
+	void)
+{
+	short index;
+
+	glassed_ai.boss_count = 0;
+	for (index = 0; index < GLASSED_AI_BOSS_UNITS; index++)
+	{
+		if (glassed_ai.state_boss_unit[index] == NONE)
+			continue;
+		glassed_ai.boss_unit[glassed_ai.boss_count] = glassed_ai.state_boss_unit[index];
+		if (glassed_ai.boss_death[glassed_ai.boss_count] == NONE && glassed_ai.state_boss_death[index] != NONE)
+		{
+			glassed_ai.boss_death[glassed_ai.boss_count] = glassed_ai.state_boss_death[index];
+			platform_log("glassed ai: t%ld the boss: Hunter unit %ld died at match tick %ld (the host's), second %ld",
+				royale_match_time(), glassed_ai_absolute(glassed_ai.state_boss_unit[index]), glassed_ai.state_boss_death[index],
+				glassed_ai.state_boss_death[index] / TICKS_PER_SECOND);
+		}
+		glassed_ai.boss_count++;
+	}
+	if (glassed_ai.prize == NONE && glassed_ai.state_prize != NONE)
+	{
+		glassed_ai.prize = glassed_ai.state_prize;
+		glassed_ai.prize_placed = TRUE;
+	}
+	if (glassed_ai.state_boss_down && !glassed_ai.boss_down)
+	{
+		short last = glassed_ai_boss_last();
+
+		glassed_ai.boss_down = TRUE;
+		glassed_ai.boss_killer = glassed_ai.state_boss_killer;
+		glassed_ai_boss_feed(last == NONE ? NONE : glassed_ai.boss_unit[last], glassed_ai.boss_killer);
+	}
+}
+
+/* (the boss test, the host's, each match second) the test's player stood
+beside the first living unit of the boss a second before its second; at it,
+and for two seconds after while one lives, each living unit dealt a killing
+hit as that player's; three seconds after, the player stood on the prize */
+static void glassed_ai_boss_test_second(
+	long second)
+{
+	struct glassed_ai_boss_test const *test = &glassed_ai.boss_test;
+	struct data_iterator iterator;
+	struct player_datum *player;
+	short index;
+
+	if (network_game_distributed_client() || second < test->second - 1 || second > test->second + 3)
+		return;
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		if (glassed_ai_absolute(iterator.datum_index) == test->slot)
+			break;
+	}
+	if (!player || !glassed_ai_living_player_unit(player))
+	{
+		platform_log("glassed ai: t%ld the boss test: player %ld not alive at second %ld", royale_match_time(), test->slot,
+			second);
+		return;
+	}
+	if (second == test->second - 1)
+	{
+		for (index = 0; index < glassed_ai.boss_count; index++)
+		{
+			struct unit_datum *unit = (struct unit_datum *)object_try_and_get_and_verify_type(glassed_ai.boss_unit[index],
+				_object_mask_biped);
+			short step;
+
+			if (!unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+				continue;
+			for (step = 0; step < 36; step++)
+			{
+				real angle = (real)step * (2.0f * _pi / 36.0f);
+				real_point3d spot;
+
+				if (!glassed_ai_ground(unit->object.position.x + GLASSED_AI_BOSS_TEST_DISTANCE * cosf(angle),
+					unit->object.position.y + GLASSED_AI_BOSS_TEST_DISTANCE * sinf(angle), unit->object.position.z + 4.0f,
+					&spot) || fabsf(spot.z - unit->object.position.z) > 2.0f || glassed_ai_in_a_box(&spot))
+				{
+					continue;
+				}
+				glassed_ai_test_stand(player, &spot);
+				platform_log("glassed ai: t%ld the boss test: player %ld stood at (%.2f %.2f %.2f), %.1f from Hunter unit %ld",
+					royale_match_time(), test->slot, spot.x, spot.y, spot.z, GLASSED_AI_BOSS_TEST_DISTANCE,
+					glassed_ai_absolute(glassed_ai.boss_unit[index]));
+				return;
+			}
+		}
+		platform_log("glassed ai: t%ld the boss test: no living Hunter with a spot beside it", royale_match_time());
+		return;
+	}
+	if (second <= test->second + 2)
+	{
+		struct unit_datum *player_unit = unit_get(player->unit_index);
+
+		for (index = 0; index < glassed_ai.boss_count; index++)
+		{
+			struct unit_datum *unit = (struct unit_datum *)object_try_and_get_and_verify_type(glassed_ai.boss_unit[index],
+				_object_mask_biped);
+			struct weapon_definition *weapon;
+			struct damage_data damage;
+			long weapon_index;
+			long damage_index = NONE;
+			real_vector3d direction;
+
+			if (!unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+				continue;
+			weapon_index = player_unit->unit.current_weapon_index == NONE ? NONE :
+				player_unit->unit.weapon_object_indices[player_unit->unit.current_weapon_index];
+			if (weapon_index != NONE)
+			{
+				weapon = weapon_definition_get(object_get(weapon_index)->definition_index);
+				damage_index = weapon->weapon.melee_attack_damage.index;
+			}
+			if (damage_index == NONE)
+			{
+				platform_log("glassed ai: t%ld the boss test: player %ld holds no weapon with a melee damage",
+					royale_match_time(), test->slot);
+				return;
+			}
+			damage_data_new(&damage, damage_index);
+			damage.owner_player_index = iterator.datum_index;
+			damage.owner_object_index = player->unit_index;
+			damage.owner_team_index = player_unit->object.owner_team_index;
+			damage.origin = unit->object.position;
+			damage.epicenter = unit->object.position;
+			direction.i = unit->object.position.x - player_unit->object.position.x;
+			direction.j = unit->object.position.y - player_unit->object.position.y;
+			direction.k = unit->object.position.z - player_unit->object.position.z;
+			normalize3d(&direction);
+			damage.direction = direction;
+			damage.multiplier = GLASSED_AI_BOSS_TEST_MULTIPLIER;
+			scenario_location_from_point(&damage.location, &damage.epicenter);
+			object_cause_damage(&damage, glassed_ai.boss_unit[index], NONE, NONE, NONE, NULL);
+			platform_log("glassed ai: t%ld the boss test: player %ld hits Hunter unit %ld with %s x%.0f: h%.2f/%.2f dead %d",
+				royale_match_time(), test->slot, glassed_ai_absolute(glassed_ai.boss_unit[index]), tag_get_name(damage_index),
+				GLASSED_AI_BOSS_TEST_MULTIPLIER, unit->object.body_vitality, unit->object.shield_vitality,
+				(int)TEST_FLAG(unit->object.damage_flags, _object_dead_bit));
+		}
+		return;
+	}
+	if (glassed_ai.prize != NONE && object_try_and_get(glassed_ai.prize))
+	{
+		glassed_ai_test_stand(player, &glassed_ai.prize_point);
+		platform_log("glassed ai: t%ld the boss test: player %ld stood on the prize at (%.2f %.2f %.2f)", royale_match_time(),
+			test->slot, glassed_ai.prize_point.x, glassed_ai.prize_point.y, glassed_ai.prize_point.z);
+	}
+	else
+		platform_log("glassed ai: t%ld the boss test: no prize lying to stand on", royale_match_time());
+}
+
 /* the gametype's Covenant, each tick from the drop: the host draws and
 places the squads and tells each unit's death and each player's; every
 machine (a client finding the units as they reach it) logs each unit each
@@ -1840,6 +2405,8 @@ static void glassed_ai_covenant_tick(
 			glassed_ai_deaths();
 			glassed_ai_player_deaths();
 		}
+		if (glassed_ai.boss_count > 0)
+			glassed_ai_boss_tick();
 		if (glassed_ai.marines_placed)
 		{
 			glassed_ai_provoke_scan();
@@ -1863,8 +2430,11 @@ static void glassed_ai_covenant_tick(
 			glassed_ai_marines_test_second(second);
 		if (glassed_ai.sight_test_on)
 			glassed_ai_sight_test_second(second);
+		if (glassed_ai.boss_test_on)
+			glassed_ai_boss_test_second(second);
 		glassed_ai.last_second = second;
 	}
+	glassed_ai_prize_watch();
 	if (!glassed_ai.counted && second >= GLASSED_AI_COUNT_SECOND)
 	{
 		glassed_ai.counted = TRUE;
@@ -1927,27 +2497,75 @@ void glassed_ai_damage(
 	}
 }
 
+/* a value of four bytes in the state (low byte first; NONE as all ones) */
+static void glassed_ai_write_four(
+	byte *buffer,
+	long value)
+{
+	unsigned long bits = (unsigned long)value;
+
+	buffer[0] = (byte)(bits & 0xFF);
+	buffer[1] = (byte)((bits >> 8) & 0xFF);
+	buffer[2] = (byte)((bits >> 16) & 0xFF);
+	buffer[3] = (byte)((bits >> 24) & 0xFF);
+}
+
+static long glassed_ai_read_four(
+	byte const *buffer)
+{
+	unsigned long bits = (unsigned long)buffer[0] | ((unsigned long)buffer[1] << 8) | ((unsigned long)buffer[2] << 16) |
+		((unsigned long)buffer[3] << 24);
+
+	return bits == 0xFFFFFFFFUL ? NONE : (long)bits;
+}
+
 long glassed_ai_write_network_state(
 	byte *buffer,
 	long size)
 {
-	if (size < 1 + GLASSED_AI_PROVOKED_BYTES)
+	byte *boss = buffer + 1 + GLASSED_AI_PROVOKED_BYTES;
+	short index;
+
+	if (size < 1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES)
 		return 0;
 	buffer[0] = glassed_ai.fight ? 1 : 0;
 	csmemcpy(buffer + 1, glassed_ai.provoked, GLASSED_AI_PROVOKED_BYTES);
-	return 1 + GLASSED_AI_PROVOKED_BYTES;
+	/* (the boss's: its fall, the killer, the prize, its units and deaths) */
+	boss[0] = glassed_ai.boss_down ? 1 : 0;
+	boss[1] = (byte)(glassed_ai.boss_killer == NONE ? 0 : glassed_ai.boss_killer + 1);
+	glassed_ai_write_four(boss + 2, glassed_ai.prize);
+	for (index = 0; index < GLASSED_AI_BOSS_UNITS; index++)
+	{
+		glassed_ai_write_four(boss + 6 + index * 8, index < glassed_ai.boss_count ? glassed_ai.boss_unit[index] : NONE);
+		glassed_ai_write_four(boss + 10 + index * 8, index < glassed_ai.boss_count ? glassed_ai.boss_death[index] : NONE);
+	}
+	return 1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES;
 }
 
 long glassed_ai_read_network_state(
 	byte const *buffer,
 	long size)
 {
-	if (size < 1 + GLASSED_AI_PROVOKED_BYTES || buffer[0] > 1)
+	byte const *boss = buffer + 1 + GLASSED_AI_PROVOKED_BYTES;
+	short index;
+
+	if (size < 1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES || buffer[0] > 1 || boss[0] > 1 ||
+		boss[1] > GLASSED_AI_TEAM_SLOTS)
+	{
 		return NONE;
+	}
 	glassed_ai.state_read = TRUE;
 	glassed_ai.state_fight = buffer[0] != 0;
 	csmemcpy(glassed_ai.state_provoked, buffer + 1, GLASSED_AI_PROVOKED_BYTES);
-	return 1 + GLASSED_AI_PROVOKED_BYTES;
+	glassed_ai.state_boss_down = boss[0] != 0;
+	glassed_ai.state_boss_killer = boss[1] == 0 ? NONE : (long)boss[1] - 1;
+	glassed_ai.state_prize = glassed_ai_read_four(boss + 2);
+	for (index = 0; index < GLASSED_AI_BOSS_UNITS; index++)
+	{
+		glassed_ai.state_boss_unit[index] = glassed_ai_read_four(boss + 6 + index * 8);
+		glassed_ai.state_boss_death[index] = glassed_ai_read_four(boss + 10 + index * 8);
+	}
+	return 1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES;
 }
 
 void glassed_ai_take_network_state(
@@ -1956,9 +2574,13 @@ void glassed_ai_take_network_state(
 	boolean changed = FALSE;
 	long slot;
 
-	if (!glassed_ai.state_read || !glassed_ai.marines)
+	if (!glassed_ai.state_read)
 		return;
 	glassed_ai.state_read = FALSE;
+	if (glassed_ai.covenant)
+		glassed_ai_boss_take();
+	if (!glassed_ai.marines)
+		return;
 	if (glassed_ai.state_fight && !glassed_ai.fight)
 	{
 		glassed_ai.fight = TRUE;
@@ -2080,6 +2702,7 @@ void glassed_ai_new_map(
 	char const *kill_value;
 	char const *marines_value;
 	char const *sight_value;
+	char const *boss_value;
 	struct glassed_ai_test test;
 	struct glassed_ai_marines_test marines_test;
 	boolean covenant;
@@ -2125,6 +2748,22 @@ void glassed_ai_new_map(
 
 		platform_log("glassed ai: HALO_GLASSED_SIGHT_TEST refused (%s%s): <slot>:<second>:open or"
 			" <slot>:<second>:cover; no sight test", shown, cut ? "..." : "");
+	}
+	/* (the boss test, with the Covenant: the host deals its hits, on every
+	machine of a run) */
+	boss_value = royale_test_setting("HALO_GLASSED_BOSS_TEST");
+	if (boss_value && glassed_ai_boss_test_parse(boss_value, &glassed_ai.boss_test))
+	{
+		glassed_ai.boss_test_on = TRUE;
+		platform_log("glassed ai: the boss test on: player %ld kills the boss at second %ld", glassed_ai.boss_test.slot,
+			glassed_ai.boss_test.second);
+	}
+	else if (boss_value)
+	{
+		boolean cut = glassed_ai_shown(boss_value, shown);
+
+		platform_log("glassed ai: HALO_GLASSED_BOSS_TEST refused (%s%s): <slot>:<second>; no boss test", shown,
+			cut ? "..." : "");
 	}
 	/* (the Marines, with the Covenant alone: HALO_GLASSED_MARINES_TEST=off
 	leaves them out whatever the gametype says, with no line, on every

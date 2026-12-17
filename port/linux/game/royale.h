@@ -513,6 +513,16 @@ long royale_bleed_out_ticks(void);
 royale_loot_tier), NONE if it is not Royale loot */
 short royale_loot_item_tier(long object_index);
 
+/* (Glassed's boss, glassed_ai.c) the host places one item of the loot of a
+tier (enum royale_loot_tier) at a point, drawn from a seed as a spot's is,
+which from then on is loot as any other: the object (its kind's tag name in
+name), NONE for none placed */
+long royale_loot_place_prize(short tier, unsigned long seed, real_point3d const *position, char const **name);
+/* (Glassed's drops, glassed_ai.c) a weapon's rounds as the loot places it
+(loaded, then in reserve; a battery weapon's none): FALSE for a weapon that
+is not one of the loot's */
+boolean royale_loot_weapon_rounds(long definition_index, short *rounds_loaded, short *rounds_total);
+
 /* (bots) beam lane: the side it sweeps from (enum royale_side, NONE before
 it starts); the fraction of the map's length (bounds' x or y, from that
 side) glassed now; the fraction the current stage ends at (while waiting,

@@ -8,7 +8,9 @@ Covenant's team, and only with the Covenant on, or a Marine only once the Marine
 their squad always drawn, first, with them on; no enemies of the Covenant until their fight starts, nor of a player
 until that player hurts one; a hit between the two sides' AI a share of its damage; the fight started by a player on
 the ground within the radius; their test's switch strict. The Covenant's sight test's switch strict; a guard's squad told of
-an enemy player on the ground near it in its clear sight, not yet acknowledged, and of no other."""
+an enemy player on the ground near it in its clear sight, not yet acknowledged, and of no other. The boss: its test's
+switch strict; the prize placed only once every unit is dead, and once; the feed's line only for the boss's fall, and
+once; its killer the latest player's hit just before the death."""
 
 import re
 import sys
@@ -20,13 +22,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw",
-         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell"]
+         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell",
+         "boss_test", "boss_prize", "boss_feed", "boss_killer"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
              "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
-             "glassed_ai_sight_test_parse", "glassed_ai_sight_tell"]
+             "glassed_ai_sight_test_parse", "glassed_ai_sight_tell",
+             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_feed_due", "glassed_ai_boss_killer"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
@@ -126,6 +130,24 @@ NEGATIVE_CONTROLS = {
                         "sight_tell", "a player in plain view not told of"),
     # the Covenant told of a friend
     "sight-tells-friends": (("return enemy && on_ground", "return on_ground"), "sight_tell", "a friend told of"),
+    # the boss test's second 0 taken: a stand at second -1
+    "boss-test-second-zero": ((" || *value ||\n\t\ttest.second < 1)", " || *value)"), "boss_test", "second 0 taken"),
+    # the prize placed while one Hunter lives
+    "prize-while-one-lives": (("return count > 0 && dead >= count && !placed;", "return count > 0 && dead > 0 && !placed;"),
+                              "boss_prize", "a prize placed while one Hunter lives"),
+    # the prize placed twice
+    "prize-twice": (("return count > 0 && dead >= count && !placed;", "return count > 0 && dead >= count;"), "boss_prize",
+                    "a prize placed twice"),
+    # a feed line for an ordinary AI kill
+    "feed-ordinary-kill": (("return boss && count > 0 && dead >= count && !told;",
+                            "return (!boss || (count > 0 && dead >= count)) && !told;"), "boss_feed",
+                           "a feed line for an ordinary kill"),
+    # the feed's line twice
+    "feed-twice": (("return boss && count > 0 && dead >= count && !told;", "return boss && count > 0 && dead >= count;"),
+                   "boss_feed", "a feed line twice"),
+    # a stale hit named the killer (a player who hit long before the fire did it)
+    "killer-stale-hit": ((" ||\n\t\t\tdeath_time - time[index] > GLASSED_AI_BOSS_KILLER_TICKS)", ")"), "boss_killer",
+                         "a stale hit named the killer"),
 }
 
 
