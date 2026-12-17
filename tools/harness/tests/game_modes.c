@@ -107,7 +107,7 @@ int main(int argc,char **argv)
   CHECK(options.infection_countdown==10&&options.infection_zombie_shields&&options.gun_game_melee_demotes,
    "a countdown, zombies' shields, melee demotes");
   CHECK(options.time_limit==(short)0xAAAA,"the game type's own options left alone");
-  CHECK(options.glassed_left_out==0,"Glassed's vehicles and Covenant not on by default (%d)",options.glassed_left_out);
+  CHECK(options.glassed_left_out==0,"Glassed's vehicles, Covenant and Marines not on by default (%d)",options.glassed_left_out);
   game_modes_options_sanitize(&options);
   CHECK(options.infection_countdown==10&&options.infection_zombie_speed==150,"the defaults are in range");
   CHECK(options.glassed_squad==0,"Glassed's default squad not 0 (%d)",options.glassed_squad);
@@ -148,8 +148,8 @@ int main(int argc,char **argv)
    options.infection_respawn_time==5&&options.infection_countdown==10,"out of range: the defaults");
   CHECK(options.glassed_squad==0,"a squad of 255: Glassed's default, 0 (%d)",options.glassed_squad);
   CHECK(options.gun_game_order==_gun_game_order_strongest_first,"an unknown order");
-  CHECK(options.glassed_left_out==(FLAG(_glassed_left_out_vehicles_bit)|FLAG(_glassed_left_out_covenant_bit)),
-   "a left-out byte of 255: its two flags alone (%d)",options.glassed_left_out);
+  CHECK(options.glassed_left_out==(FLAG(_glassed_left_out_vehicles_bit)|FLAG(_glassed_left_out_covenant_bit)|
+   FLAG(_glassed_left_out_marines_bit)),"a left-out byte of 255: its three flags alone (%d)",options.glassed_left_out);
  } else CASE("sanitize_keeps") {
   memset(&options,0,sizeof(options));
   options.mode=_game_mode_infection;options.infection_initial_zombies=16;options.infection_zombie_speed=200;
@@ -168,6 +168,11 @@ int main(int argc,char **argv)
   options.glassed_left_out=FLAG(_glassed_left_out_covenant_bit);game_modes_options_sanitize(&options);
   CHECK(options.glassed_left_out==FLAG(_glassed_left_out_covenant_bit),"Glassed's no Covenant kept (%d)",
    options.glassed_left_out);
+  options.glassed_left_out=FLAG(_glassed_left_out_marines_bit);game_modes_options_sanitize(&options);
+  CHECK(options.glassed_left_out==FLAG(_glassed_left_out_marines_bit),"Glassed's no Marines kept (%d)",
+   options.glassed_left_out);
+  options.glassed_left_out=0x08;game_modes_options_sanitize(&options);
+  CHECK(options.glassed_left_out==0,"the flag after the Marines' cleared (%d)",options.glassed_left_out);
  } else CASE("variant_mode") {
   struct game_variant variant;
   memset(&variant,0,sizeof(variant));memset(&options,0,sizeof(options));

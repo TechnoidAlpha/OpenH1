@@ -108,6 +108,8 @@ const struct server_rule_definition server_rule_definitions[] =
 		"Glassed: no Warthogs or Ghosts on the island (they are there by default)"),
 	RULE_BOOLEAN("glassed_no_covenant", NULL, "options", _server_engine_slayer,
 		"Glassed: no Covenant squads on the island (they are there by default)"),
+	RULE_BOOLEAN("glassed_no_marines", NULL, "options", _server_engine_slayer,
+		"Glassed: no Marines at the crashed Pelican (they are there by default, with the Covenant)"),
 
 	RULE_BOOLEAN("assault", NULL, "ctf", _server_engine_ctf, "One team defends the flag, the other attacks"),
 	RULE_BOOLEAN("reset_on_capture", NULL, "ctf", _server_engine_ctf, "Both flags go home at a capture"),

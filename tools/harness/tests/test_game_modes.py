@@ -104,6 +104,9 @@ def test_case(case):
     (('options->glassed_left_out &= (byte)(FLAG(NUMBER_OF_GLASSED_LEFT_OUT_BITS) - 1);', ''), 'sanitize_range'),
     (('options->glassed_left_out &= (byte)(FLAG(NUMBER_OF_GLASSED_LEFT_OUT_BITS) - 1);',
       'options->glassed_left_out &= (byte)FLAG(_glassed_left_out_vehicles_bit);'), 'sanitize_keeps'),
+    # (the Marines' flag cleared by the sanitize, as a build before it clears it)
+    (('options->glassed_left_out &= (byte)(FLAG(NUMBER_OF_GLASSED_LEFT_OUT_BITS) - 1);',
+      'options->glassed_left_out &= (byte)(FLAG(_glassed_left_out_marines_bit) - 1);'), 'sanitize_keeps'),
     # (Glassed offered without game.glassed; a hidden gametype counted, or listed, all the same)
     (('return royale_glassed_enabled();', 'return TRUE;'), 'gametype_list'),
     # (Duel offered without game.duel)
