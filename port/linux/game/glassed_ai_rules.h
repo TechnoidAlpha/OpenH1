@@ -169,4 +169,15 @@ by a player that came within GLASSED_AI_BOSS_KILLER_TICKS before the death
 (death_time); NONE for none (the fire, a fall, the beam, the AI) */
 short glassed_ai_boss_killer(long const *player, long const *time, real const *damage, short count, long death_time);
 
+/* the drops of the Covenant's units, the Marines' and the boss's (each a
+followed unit's), rationed as the loot is: a weapon's rounds (loaded, or in
+reserve) never more than it held nor than the loot places that weapon with;
+a battery weapon's used charge (its age) at least the loot's half; a type
+of grenade at most one, as a loot grenade is one */
+#define GLASSED_AI_DROP_AGE 0.5f
+#define GLASSED_AI_DROP_GRENADES 1
+short glassed_ai_drop_rounds(short held, short loot);
+real glassed_ai_drop_age(real age);
+short glassed_ai_drop_grenades(short held);
+
 #endif

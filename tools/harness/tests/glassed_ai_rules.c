@@ -472,6 +472,16 @@ int main(int argc, char **argv)
 		CHECK(glassed_ai_boss_killer(two_players, late_times, two_damages, 2, 100) == 1, "a hit after the death named the killer");
 		CHECK(glassed_ai_boss_killer(players, times, damages, 0, 100) == NONE, "a killer with no hits");
 	}
+	else CASE("drops")
+	{
+		CHECK(glassed_ai_drop_rounds(60, 32) == 32 && glassed_ai_drop_rounds(250, 4) == 4, "a drop over the loot's rounds");
+		CHECK(glassed_ai_drop_rounds(10, 32) == 10, "a drop given rounds it did not hold");
+		CHECK(glassed_ai_drop_rounds(0, 32) == 0 && glassed_ai_drop_rounds(-3, 32) == 0, "an empty drop given rounds");
+		CHECK(glassed_ai_drop_age(0.0f) == 0.5f && glassed_ai_drop_age(0.2f) == 0.5f, "a full battery dropped");
+		CHECK(glassed_ai_drop_age(0.8f) == 0.8f && glassed_ai_drop_age(1.0f) == 1.0f, "a spent battery given charge");
+		CHECK(glassed_ai_drop_grenades(4) == 1 && glassed_ai_drop_grenades(2) == 1, "grenades over the loot's");
+		CHECK(glassed_ai_drop_grenades(1) == 1 && glassed_ai_drop_grenades(0) == 0, "grenades given or lost");
+	}
 	else
 		return 2;
 	return 0;

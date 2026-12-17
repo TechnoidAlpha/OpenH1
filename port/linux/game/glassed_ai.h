@@ -61,6 +61,11 @@ void glassed_ai_damage(short attacker_team_index, long object_index, real *damag
 players they have turned on, the host's written (the bytes, 0 if size is
 too small), a client's read (the bytes, NONE if not valid), and taken once
 the whole state is */
+/* (units.c's unit_died, before the unit drops what it holds: the host's)
+a followed unit's weapons and grenades rationed as Glassed's loot is, with
+a line each; nothing for any other unit, nor outside a Glassed game's
+Covenant */
+void glassed_ai_unit_drops(long unit_index);
 long glassed_ai_write_network_state(byte *buffer, long size);
 long glassed_ai_read_network_state(byte const *buffer, long size);
 void glassed_ai_take_network_state(void);

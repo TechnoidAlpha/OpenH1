@@ -358,6 +358,31 @@ short glassed_ai_boss_killer(
 	return killer;
 }
 
+short glassed_ai_drop_rounds(
+	short held,
+	short loot)
+{
+	if (held <= 0)
+		return 0;
+	return held < loot ? held : loot;
+}
+
+real glassed_ai_drop_age(
+	real age)
+{
+	if (age > 1.0f)
+		return 1.0f;
+	return age > GLASSED_AI_DROP_AGE ? age : GLASSED_AI_DROP_AGE;
+}
+
+short glassed_ai_drop_grenades(
+	short held)
+{
+	if (held <= 0)
+		return 0;
+	return held < GLASSED_AI_DROP_GRENADES ? held : GLASSED_AI_DROP_GRENADES;
+}
+
 boolean glassed_ai_sight_test_parse(
 	char const *value,
 	struct glassed_ai_sight_test *out)

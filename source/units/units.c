@@ -705,6 +705,7 @@ symbols in this file:
 #include "ally_weapon_swap.h" /* port: port/linux/game/ally_weapon_swap.c */
 #include "mcc_grenades.h" /* port: port/linux/game/mcc_grenades.h */
 #include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
+#include "glassed_ai.h" /* port: Glassed's drops rationed (port/linux/game/glassed_ai.c) */
 
 /* port: the control and animation impulses the host's actors give their
 units go to the clients' copies (port/linux/game/network_actors.c) */
@@ -2915,6 +2916,9 @@ void unit_died(
 	}
 
 	unit->unit.speech.queued.priority = 0;
+	/* port: a Glassed game's Covenant, Marines and boss drop what they hold
+	rationed as its loot is (port/linux/game/glassed_ai.c) */
+	glassed_ai_unit_drops(unit_index);
 	unit_drop_inventory_weapons(unit_index);
 	fresh_unit = unit_get(unit_index);
 	if (fresh_unit->unit.equipment_object_index != NONE)

@@ -10,7 +10,8 @@ until that player hurts one; a hit between the two sides' AI a share of its dama
 the ground within the radius; their test's switch strict. The Covenant's sight test's switch strict; a guard's squad told of
 an enemy player on the ground near it in its clear sight, not yet acknowledged, and of no other. The boss: its test's
 switch strict; the prize placed only once every unit is dead, and once; the feed's line only for the boss's fall, and
-once; its killer the latest player's hit just before the death."""
+once; its killer the latest player's hit just before the death. The drops: a weapon's rounds never past the loot's nor
+what it held, a battery at least half used, a type of grenade one at most."""
 
 import re
 import sys
@@ -23,14 +24,15 @@ from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw",
          "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell",
-         "boss_test", "boss_prize", "boss_feed", "boss_killer"]
+         "boss_test", "boss_prize", "boss_feed", "boss_killer", "drops"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
              "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
              "glassed_ai_sight_test_parse", "glassed_ai_sight_tell",
-             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_feed_due", "glassed_ai_boss_killer"]
+             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_feed_due", "glassed_ai_boss_killer",
+             "glassed_ai_drop_rounds", "glassed_ai_drop_age", "glassed_ai_drop_grenades"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
@@ -148,6 +150,14 @@ NEGATIVE_CONTROLS = {
     # a stale hit named the killer (a player who hit long before the fire did it)
     "killer-stale-hit": ((" ||\n\t\t\tdeath_time - time[index] > GLASSED_AI_BOSS_KILLER_TICKS)", ")"), "boss_killer",
                          "a stale hit named the killer"),
+    # a drop unrationed: what the guard held kept
+    "drop-unrationed": (("\treturn held < loot ? held : loot;", "\treturn held;"), "drops", "a drop over the loot's rounds"),
+    # a battery dropped full
+    "drop-battery-full": (("return age > GLASSED_AI_DROP_AGE ? age : GLASSED_AI_DROP_AGE;", "return age;"), "drops",
+                          "a full battery dropped"),
+    # the grenades uncapped
+    "grenades-uncapped": (("return held < GLASSED_AI_DROP_GRENADES ? held : GLASSED_AI_DROP_GRENADES;", "return held;"),
+                          "drops", "grenades over the loot's"),
 }
 
 

@@ -154,6 +154,7 @@ they are.
 #include "game/players.h"
 #include "interface/hud_messaging.h"
 #include "items/projectile_definitions.h"
+#include "items/weapons.h"
 #include "items/weapon_definitions.h"
 #include "math/real_math.h"
 #include "memory/data.h"
@@ -2494,6 +2495,81 @@ void glassed_ai_damage(
 
 		glassed_ai.side_hits[side]++;
 		glassed_ai.side_damage[side] += *damage;
+	}
+}
+
+void glassed_ai_unit_drops(
+	long unit_index)
+{
+	struct unit_datum *unit;
+	short slot;
+	short type;
+
+	if (!glassed_ai.covenant || network_game_distributed_client() || !glassed_ai_is_tracked(unit_index) ||
+		(unit = unit_try_and_get(unit_index)) == NULL)
+	{
+		return;
+	}
+	for (slot = 0; slot < MAXIMUM_WEAPONS_PER_UNIT; slot++)
+	{
+		long weapon_index = unit->unit.weapon_object_indices[slot];
+		struct weapon_datum *weapon = weapon_index != NONE ? weapon_try_and_get(weapon_index) : NULL;
+		struct weapon_definition *definition;
+		short loot_loaded;
+		short loot_total;
+		short magazine;
+		boolean battery = TRUE;
+
+		if (!weapon)
+			continue;
+		if (!royale_loot_weapon_rounds(weapon->definition_index, &loot_loaded, &loot_total))
+		{
+			platform_log("glassed ai: t%ld unit %ld drops %s: not one of the loot's weapons, left as it is",
+				royale_match_time(), glassed_ai_absolute(unit_index), tag_get_name(weapon->definition_index));
+			continue;
+		}
+		definition = weapon_definition_get(weapon->definition_index);
+		for (magazine = 0; magazine < MIN(definition->weapon.magazines.count, NUMBEROF(weapon->weapon.magazines)); magazine++)
+		{
+			struct weapon_magazine_definition const *magazine_definition =
+				TAG_BLOCK_GET_ELEMENT(&definition->weapon.magazines, magazine, struct weapon_magazine_definition);
+			short loaded = weapon->weapon.magazines[magazine].rounds_loaded;
+			short total = weapon->weapon.magazines[magazine].rounds_total;
+
+			if (magazine_definition->rounds_loaded_maximum <= 0 && magazine_definition->rounds_total_maximum <= 0)
+				continue;
+			battery = FALSE;
+			weapon->weapon.magazines[magazine].rounds_loaded = glassed_ai_drop_rounds(loaded, loot_loaded);
+			weapon->weapon.magazines[magazine].rounds_total = glassed_ai_drop_rounds(total, loot_total);
+			platform_log("glassed ai: t%ld unit %ld drops %s: rationed to the loot's, loaded %d to %d (the loot's %d), in"
+				" reserve %d to %d (the loot's %d)%s", royale_match_time(), glassed_ai_absolute(unit_index),
+				tag_get_name(weapon->definition_index), (int)loaded, (int)weapon->weapon.magazines[magazine].rounds_loaded,
+				(int)loot_loaded, (int)total, (int)weapon->weapon.magazines[magazine].rounds_total, (int)loot_total,
+				weapon->weapon.magazines[magazine].rounds_loaded > loot_loaded ||
+					weapon->weapon.magazines[magazine].rounds_total > loot_total ? ", over the loot's" : "");
+		}
+		if (battery)
+		{
+			real age = weapon->weapon.age;
+
+			weapon->weapon.age = glassed_ai_drop_age(age);
+			platform_log("glassed ai: t%ld unit %ld drops %s: rationed to the loot's, charge used %.2f to %.2f (the loot's"
+				" %.2f)%s", royale_match_time(), glassed_ai_absolute(unit_index), tag_get_name(weapon->definition_index),
+				age, weapon->weapon.age, GLASSED_AI_DROP_AGE, weapon->weapon.age < GLASSED_AI_DROP_AGE ? ", over the loot's" :
+				"");
+		}
+	}
+	for (type = 0; type < NUMBER_OF_UNIT_GRENADE_TYPES; type++)
+	{
+		short held = unit->unit.grenade_counts[type];
+
+		if (held <= 0)
+			continue;
+		unit->unit.grenade_counts[type] = (char)glassed_ai_drop_grenades(held);
+		platform_log("glassed ai: t%ld unit %ld drops grenades of type %d: rationed to the loot's, %d to %d (the loot's"
+			" %d)%s", royale_match_time(), glassed_ai_absolute(unit_index), (int)type, (int)held,
+			(int)unit->unit.grenade_counts[type], GLASSED_AI_DROP_GRENADES,
+			unit->unit.grenade_counts[type] > GLASSED_AI_DROP_GRENADES ? ", over the loot's" : "");
 	}
 }
 
