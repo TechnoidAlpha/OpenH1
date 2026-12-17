@@ -74,6 +74,7 @@ Windows's as unsigned long, so this file reaches them through
 xgpu_vulkan.h's functions (xgpu_vulkan_stream.c's) */
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <dlfcn.h>
 #endif
 #include <ctype.h>
@@ -83,6 +84,7 @@ xgpu_vulkan.h's functions (xgpu_vulkan_stream.c's) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -125,8 +127,8 @@ float host_app_render_scale(void);
 	F(vkCreateImage) F(vkDestroyImage) F(vkGetImageMemoryRequirements) F(vkBindImageMemory) \
 	F(vkCreateImageView) F(vkDestroyImageView) F(vkCreateSampler) \
 	F(vkCreateShaderModule) F(vkCreatePipelineCache) F(vkDestroyPipelineCache) F(vkMergePipelineCaches) \
-	F(vkGetPipelineCacheData) F(vkCreateGraphicsPipelines) F(vkCreatePipelineLayout) \
-	F(vkCreateDescriptorSetLayout) \
+	F(vkGetPipelineCacheData) F(vkCreateGraphicsPipelines) F(vkCreatePipelineLayout) F(vkDestroyPipelineLayout) \
+	F(vkCreateDescriptorSetLayout) F(vkDestroyDescriptorSetLayout) \
 	F(vkCreateDescriptorPool) F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) \
 	F(vkUpdateDescriptorSets) F(vkCreateSemaphore) F(vkDestroySemaphore) F(vkWaitSemaphores) \
 	F(vkGetSemaphoreCounterValue) F(vkCreateQueryPool) F(vkResetQueryPool) \
@@ -1522,8 +1524,8 @@ static struct
 	unsigned char *readback_mapped;
 	VkDeviceSize readback_size;
 
-	VkDescriptorSetLayout draw_layout, texture_layout;
-	VkPipelineLayout pipeline_layout;
+	VkDescriptorSetLayout draw_layout, texture_layout, host_pass_ext_layout;
+	VkPipelineLayout pipeline_layout, host_pass_layout;
 	VkDescriptorPool draw_pool;
 	VkDescriptorSet draw_set;
 	/* the draw set's other resources: the enhanced dynamic lights' block
@@ -1573,6 +1575,14 @@ static struct
 	kernels: xgpu_vulkan_pipeline_cache_grew), monotonically counted */
 	uint64_t pipelines_other, pipelines_other_saved;
 	char cache_path[1024];
+	/* Deterministic FNV-1a layout schema digest recorded by layouts_make() and
+	combined with capabilities/version in pipeline_cache_schema_hash() */
+	uint32_t layout_schema_hash, schema_hash;
+	/* Published pipelines compiled against vk.host_pass_layout (a small set:
+	terrain_clutter and future host-owned G-buffer passes), so xgpu_vulkan_draw
+	selects the right VkPipelineLayout without extra caller state */
+	VkPipeline *host_pass_pipelines;
+	uint32_t host_pass_pipeline_count, host_pass_pipeline_capacity;
 	struct pipeline_entry *pipelines[PIPELINE_BUCKETS];
 	/* the pipelines last found, as the render owner looks them up
 	(pipeline_find_apart): a frame's draws go back and forth between a few
@@ -1636,11 +1646,11 @@ static struct
 	/* what the main command buffer has bound in this pass */
 	VkPipeline bound_pipeline;
 	/* and the rest of the state a draw sets, as the main command buffer
-	has it (every pipeline has the same dynamic state and layout, so a
-	pipeline bound or a pass begun keeps it): set again only where it
-	changes, as the driver's CPU time is much of a frame's on a phone's or
-	a headset's GPU (xgpu_vulkan_draw); all of it unknown as a recording
-	begins (dynamic set) */
+	has it (every pipeline has the same dynamic state; layouts switch between
+	vk.pipeline_layout and vk.host_pass_layout with set 0 compatible and sets
+	>= 1 invalidated on switch): set again only where it changes, as the
+	driver's CPU time is much of a frame's on a phone's or a headset's GPU
+	(xgpu_vulkan_draw); all of it unknown as a recording begins (dynamic set) */
 	struct
 	{
 		int dynamic;
@@ -1652,6 +1662,8 @@ static struct
 		float blend[4];
 		uint32_t stencil_reference;
 		VkPrimitiveTopology topology;
+		VkPipelineLayout layout;
+		uint8_t layout_kind;
 		VkDescriptorSet sets[2];
 		uint32_t offsets[2];
 		/* (display.hdr's input set; display.ambient_occlusion "world"'s set;
@@ -8406,9 +8418,43 @@ static void *pipeline_compile_worker(void *argument)
 	return NULL;
 }
 
+static void host_pass_pipeline_register(VkPipeline pipeline)
+{
+	uint32_t i;
+
+	if (pipeline == VK_NULL_HANDLE)
+		return;
+	for (i = 0; i < vk.host_pass_pipeline_count; i++)
+		if (vk.host_pass_pipelines[i] == pipeline)
+			return;
+	if (vk.host_pass_pipeline_count == vk.host_pass_pipeline_capacity)
+	{
+		uint32_t next_cap = vk.host_pass_pipeline_capacity ? vk.host_pass_pipeline_capacity * 2u : 8u;
+		VkPipeline *grown = realloc(vk.host_pass_pipelines, (size_t)next_cap * sizeof(*grown));
+
+		if (!grown)
+			return;
+		vk.host_pass_pipelines = grown;
+		vk.host_pass_pipeline_capacity = next_cap;
+	}
+	vk.host_pass_pipelines[vk.host_pass_pipeline_count++] = pipeline;
+}
+
+static uint8_t pipeline_layout_kind_of(VkPipeline pipeline)
+{
+	uint32_t i;
+
+	for (i = 0; i < vk.host_pass_pipeline_count; i++)
+		if (vk.host_pass_pipelines[i] == pipeline)
+			return XGPU_VULKAN_LAYOUT_HOST_PASS;
+	return XGPU_VULKAN_LAYOUT_GAME;
+}
+
 static void pipeline_publish(struct pipeline_entry *entry, VkPipeline pipeline, VkResult result, double elapsed)
 {
 	entry->pipeline = check(result, "vkCreateGraphicsPipelines") ? pipeline : VK_NULL_HANDLE;
+	if (entry->pipeline != VK_NULL_HANDLE && entry->description.layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS)
+		host_pass_pipeline_register(entry->pipeline);
 	entry->pending = 0;
 	vk.pipelines_made++;
 	vk.statistics.pipelines_made++;
@@ -8909,7 +8955,8 @@ static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_descri
 	info.pDepthStencilState = &depth_stencil;
 	info.pColorBlendState = &blend;
 	info.pDynamicState = &dynamic;
-	info.layout = vk.pipeline_layout;
+	info.layout = description->layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS ?
+		vk.host_pass_layout : vk.pipeline_layout;
 	if (used_cache)
 		*used_cache = 0;
 	if (description->vertex_shader && description->pixel_shader)
@@ -8966,7 +9013,11 @@ static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_descri
 static VkPipeline pipeline_build(const struct xgpu_vulkan_pipeline_description *description,
 	VkResult *result, double *elapsed)
 {
-	return pipeline_build_cached(description, VK_NULL_HANDLE, 0, result, elapsed, NULL);
+	VkPipeline pipeline = pipeline_build_cached(description, VK_NULL_HANDLE, 0, result, elapsed, NULL);
+
+	if (pipeline != VK_NULL_HANDLE && description->layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS)
+		host_pass_pipeline_register(pipeline);
+	return pipeline;
 }
 
 static struct pipeline_entry *pipeline_find_apart(const struct xgpu_vulkan_pipeline_description *description,
@@ -11285,14 +11336,20 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	VkViewport viewport;
 	VkRect2D scissor;
 	VkDescriptorSet sets[2];
+	VkPipelineLayout active_layout;
+	uint8_t layout_kind;
 	uint32_t offsets[2], index;
 	int32_t left, top, right, bottom;
 
 	if (!draw->pipeline || !draw->count || dynamic->viewport[2] <= 0 || dynamic->viewport[3] <= 0)
 		return;
+	layout_kind = (vk.bound_pipeline == draw->pipeline && vk.bound.layout) ?
+		vk.bound.layout_kind : pipeline_layout_kind_of(draw->pipeline);
+	active_layout = layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS ?
+		vk.host_pass_layout : vk.pipeline_layout;
 	/* (the texture set first: it may begin the recording) */
 	recording_begin();
-	if (!vk.push_textures)
+	if (layout_kind == XGPU_VULKAN_LAYOUT_GAME && !vk.push_textures)
 	{
 		sets[1] = texture_set(draw->textures);
 		if (!sets[1])
@@ -11317,8 +11374,11 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	/* (with discards: what the draw samples, used in this pass) */
 	if (vk.deferred)
 	{
-		for (index = 0; index < 4; index++)
-			image_use(draw->textures[index].image);
+		if (layout_kind == XGPU_VULKAN_LAYOUT_GAME)
+		{
+			for (index = 0; index < 4; index++)
+				image_use(draw->textures[index].image);
+		}
 		/* (and the enhanced dynamic lights' cells, which the draws' set
 		names: no upload of them put aside before this pass) */
 		if (draw->dynamic_lights)
@@ -11341,7 +11401,24 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, draw->pipeline);
 		vk.bound_pipeline = draw->pipeline;
 	}
-	if (vk.push_textures && !texture_push(commands, draw->textures))
+	/* Vulkan Descriptor Set Compatibility: vk.pipeline_layout (GAME) and
+	vk.host_pass_layout (HOST_PASS) share set 0 (vk.draw_layout), so set 0
+	remains compatible across switches, while sets >= 1 differ and must be
+	invalidated so they re-bind under the new VkPipelineLayout. */
+	if (vk.bound.layout != active_layout)
+	{
+		if (vk.bound.layout != VK_NULL_HANDLE)
+		{
+			vk.bound.sets[1] = VK_NULL_HANDLE;
+			vk.bound.input = VK_NULL_HANDLE;
+			vk.bound.occlusion = VK_NULL_HANDLE;
+			vk.bound.hits = VK_NULL_HANDLE;
+			vk.pushed_textures_valid = 0;
+		}
+		vk.bound.layout = active_layout;
+		vk.bound.layout_kind = layout_kind;
+	}
+	if (layout_kind == XGPU_VULKAN_LAYOUT_GAME && vk.push_textures && !texture_push(commands, draw->textures))
 		return;
 	{
 		VkPrimitiveTopology topology = topology_of(draw->topology);
@@ -11452,7 +11529,7 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	after it see its writes: below) */
 	if (!draw->stores_color)
 		color_stores_seen(commands);
-	if (draw->reads_color)
+	if (layout_kind == XGPU_VULKAN_LAYOUT_GAME && draw->reads_color)
 	{
 		VkDescriptorSet input = input_set();
 
@@ -11478,7 +11555,7 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		}
 		if (vk.bound.input != input)
 		{
-			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 2, 1, &input, 0, NULL);
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, active_layout, 2, 1, &input, 0, NULL);
 			vk.bound.input = input;
 		}
 	}
@@ -11487,26 +11564,30 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	if (draw->ambient_occlusion)
 	{
 		VkDescriptorSet occlusion = occlusion_set();
+		uint32_t occ_set = layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS ?
+			XGPU_VULKAN_HOST_SET_OCCLUSION : XGPU_VULKAN_SET_OCCLUSION;
 
 		if (!occlusion)
 			return;
 		if (vk.bound.occlusion != occlusion)
 		{
-			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout,
-				XGPU_VULKAN_SET_OCCLUSION, 1, &occlusion, 0, NULL);
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, active_layout,
+				occ_set, 1, &occlusion, 0, NULL);
 			vk.bound.occlusion = occlusion;
 		}
 		/* (and, with ray queries, what their hits read: xgpu_vulkan_rt.c) */
-		if (vk.capabilities.ray_queries)
+		if (vk.capabilities.ray_queries && xgpu_vulkan_rt_hit_layout())
 		{
 			VkDescriptorSet hits = xgpu_vulkan_rt_hit_set();
+			uint32_t hit_set = layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS ?
+				XGPU_VULKAN_HOST_SET_RT_HITS : XGPU_VULKAN_SET_RT_HITS;
 
 			if (!hits)
 				return;
 			if (vk.bound.hits != hits)
 			{
-				vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout,
-					XGPU_VULKAN_SET_RT_HITS, 1, &hits, 0, NULL);
+				vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, active_layout,
+					hit_set, 1, &hits, 0, NULL);
 				vk.bound.hits = hits;
 			}
 		}
@@ -11521,11 +11602,11 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	sets[0] = vk.draw_set;
 	offsets[0] = (uint32_t)draw->constants.offset;
 	offsets[1] = (uint32_t)draw->uniforms.offset;
-	if (vk.push_textures)
+	if (layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS || vk.push_textures)
 	{
 		if (vk.bound.sets[0] != sets[0] || vk.bound.offsets[0] != offsets[0] || vk.bound.offsets[1] != offsets[1])
 		{
-			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 1, sets, 2, offsets);
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, active_layout, 0, 1, sets, 2, offsets);
 			vk.bound.sets[0] = sets[0];
 			vk.bound.offsets[0] = offsets[0];
 			vk.bound.offsets[1] = offsets[1];
@@ -11534,7 +11615,7 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 	else if (vk.bound.sets[0] != sets[0] || vk.bound.sets[1] != sets[1] ||
 		vk.bound.offsets[0] != offsets[0] || vk.bound.offsets[1] != offsets[1])
 	{
-		vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 0, 2, sets, 2, offsets);
+		vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, active_layout, 0, 2, sets, 2, offsets);
 		vk.bound.sets[0] = sets[0];
 		vk.bound.sets[1] = sets[1];
 		vk.bound.offsets[0] = offsets[0];
@@ -17505,12 +17586,97 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 	return 1;
 }
 
+/* Deterministic 32-bit FNV-1a helpers for pipeline cache layout schema hashing */
+static uint32_t schema_hash_u32(uint32_t h, uint32_t v)
+{
+	unsigned i;
+
+	for (i = 0; i < 4; i++)
+	{
+		h ^= (v >> (i * 8u)) & 0xFFu;
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static uint32_t schema_hash_layout_info(uint32_t h, uint32_t tag, const VkDescriptorSetLayoutCreateInfo *info)
+{
+	uint32_t i;
+
+	h = schema_hash_u32(h, tag);
+	h = schema_hash_u32(h, (uint32_t)info->flags);
+	h = schema_hash_u32(h, info->bindingCount);
+	for (i = 0; i < info->bindingCount; i++)
+	{
+		const VkDescriptorSetLayoutBinding *b = &info->pBindings[i];
+
+		h = schema_hash_u32(h, b->binding);
+		h = schema_hash_u32(h, (uint32_t)b->descriptorType);
+		h = schema_hash_u32(h, b->descriptorCount);
+		h = schema_hash_u32(h, (uint32_t)b->stageFlags);
+	}
+	return h;
+}
+
+static void layouts_destroy(void)
+{
+	if (!vk.device)
+		return;
+	if (vkDestroyPipelineLayout)
+	{
+		if (vk.host_pass_layout)
+		{
+			vkDestroyPipelineLayout(vk.device, vk.host_pass_layout, NULL);
+			vk.host_pass_layout = VK_NULL_HANDLE;
+		}
+		if (vk.pipeline_layout)
+		{
+			vkDestroyPipelineLayout(vk.device, vk.pipeline_layout, NULL);
+			vk.pipeline_layout = VK_NULL_HANDLE;
+		}
+	}
+	if (vkDestroyDescriptorSetLayout)
+	{
+		if (vk.host_pass_ext_layout)
+		{
+			vkDestroyDescriptorSetLayout(vk.device, vk.host_pass_ext_layout, NULL);
+			vk.host_pass_ext_layout = VK_NULL_HANDLE;
+		}
+		if (vk.occlusion_layout)
+		{
+			vkDestroyDescriptorSetLayout(vk.device, vk.occlusion_layout, NULL);
+			vk.occlusion_layout = VK_NULL_HANDLE;
+		}
+		if (vk.empty_layout)
+		{
+			vkDestroyDescriptorSetLayout(vk.device, vk.empty_layout, NULL);
+			vk.empty_layout = VK_NULL_HANDLE;
+		}
+		if (vk.input_layout)
+		{
+			vkDestroyDescriptorSetLayout(vk.device, vk.input_layout, NULL);
+			vk.input_layout = VK_NULL_HANDLE;
+		}
+		if (vk.texture_layout)
+		{
+			vkDestroyDescriptorSetLayout(vk.device, vk.texture_layout, NULL);
+			vk.texture_layout = VK_NULL_HANDLE;
+		}
+		if (vk.draw_layout)
+		{
+			vkDestroyDescriptorSetLayout(vk.device, vk.draw_layout, NULL);
+			vk.draw_layout = VK_NULL_HANDLE;
+		}
+	}
+}
+
 static int layouts_make(void)
 {
-	VkDescriptorSetLayoutBinding draw[6], textures[OCCLUSION_BINDINGS];
+	VkDescriptorSetLayoutBinding draw[6], textures[OCCLUSION_BINDINGS], host_ext[2];
 	VkDescriptorSetLayoutCreateInfo info;
-	VkPipelineLayoutCreateInfo layout;
-	VkDescriptorSetLayout sets[5];
+	VkPipelineLayoutCreateInfo layout, host_layout;
+	VkDescriptorSetLayout sets[5], host_sets[4];
+	uint32_t schema = 2166136261u;
 	int index;
 
 	memset(draw, 0, sizeof(draw));
@@ -17548,6 +17714,7 @@ static int layouts_make(void)
 	info.pBindings = draw;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.draw_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
+	schema = schema_hash_layout_info(schema, 1u, &info);
 	memset(textures, 0, sizeof(textures));
 	for (index = 0; index < XGPU_VULKAN_TEXTURES; index++)
 	{
@@ -17561,6 +17728,7 @@ static int layouts_make(void)
 	info.flags = vk.push_textures ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.texture_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
+	schema = schema_hash_layout_info(schema, 2u, &info);
 	sets[0] = vk.draw_layout;
 	sets[1] = vk.texture_layout;
 	memset(&layout, 0, sizeof(layout));
@@ -17583,6 +17751,7 @@ static int layouts_make(void)
 		info.pBindings = textures;
 		if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.input_layout), "vkCreateDescriptorSetLayout"))
 			return 0;
+		schema = schema_hash_layout_info(schema, 3u, &info);
 		sets[2] = vk.input_layout;
 	}
 	else
@@ -17592,6 +17761,7 @@ static int layouts_make(void)
 		info.pBindings = NULL;
 		if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.empty_layout), "vkCreateDescriptorSetLayout"))
 			return 0;
+		schema = schema_hash_layout_info(schema, 3u, &info);
 		sets[2] = vk.empty_layout;
 	}
 	/* (display.ambient_occlusion "world"'s: XGPU_VULKAN_SET_OCCLUSION, the
@@ -17669,6 +17839,7 @@ static int layouts_make(void)
 	info.pBindings = textures;
 	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.occlusion_layout), "vkCreateDescriptorSetLayout"))
 		return 0;
+	schema = schema_hash_layout_info(schema, 4u, &info);
 	sets[XGPU_VULKAN_SET_OCCLUSION] = vk.occlusion_layout;
 	layout.setLayoutCount = 4;
 	/* (and what a ray's hit reads, where the device has ray queries:
@@ -17680,6 +17851,49 @@ static int layouts_make(void)
 	}
 	if (!check(vkCreatePipelineLayout(vk.device, &layout, NULL, &vk.pipeline_layout), "vkCreatePipelineLayout"))
 		return 0;
+	/* Dedicated lightweight pipeline layout for host-owned G-buffer passes
+	(terrain_clutter, future surface_sim / GPU-indirect passes), decoupled from
+	Xbox D3D8 textures_layout and input_layout:
+	  set 0: draw_layout (compatible with game set 0)
+	  set 1: occlusion_layout (WorldBlock etc.)
+	  set 2: host_pass_ext_layout (extensible host-pass resources)
+	  set 3: rt_hit_layout (optional, when ray_queries && rt_hit_layout) */
+	memset(host_ext, 0, sizeof(host_ext));
+	host_ext[0].binding = 0;
+	host_ext[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	host_ext[0].descriptorCount = 1;
+	host_ext[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	host_ext[1].binding = 1;
+	host_ext[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	host_ext[1].descriptorCount = 1;
+	host_ext[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	info.bindingCount = 2;
+	info.pBindings = host_ext;
+	if (!check(vkCreateDescriptorSetLayout(vk.device, &info, NULL, &vk.host_pass_ext_layout),
+		"vkCreateDescriptorSetLayout"))
+		return 0;
+	schema = schema_hash_layout_info(schema, 5u, &info);
+	host_sets[XGPU_VULKAN_HOST_SET_DRAW] = vk.draw_layout;
+	host_sets[XGPU_VULKAN_HOST_SET_OCCLUSION] = vk.occlusion_layout;
+	host_sets[XGPU_VULKAN_HOST_SET_EXT] = vk.host_pass_ext_layout;
+	memset(&host_layout, 0, sizeof(host_layout));
+	host_layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	host_layout.setLayoutCount = 3;
+	host_layout.pSetLayouts = host_sets;
+	if (vk.capabilities.ray_queries && xgpu_vulkan_rt_hit_layout())
+	{
+		host_sets[XGPU_VULKAN_HOST_SET_RT_HITS] = xgpu_vulkan_rt_hit_layout();
+		host_layout.setLayoutCount = 4;
+	}
+	if (!check(vkCreatePipelineLayout(vk.device, &host_layout, NULL, &vk.host_pass_layout), "vkCreatePipelineLayout"))
+		return 0;
+	schema = schema_hash_u32(schema, 6u);
+	schema = schema_hash_u32(schema, layout.setLayoutCount);
+	schema = schema_hash_u32(schema, 7u);
+	schema = schema_hash_u32(schema, host_layout.setLayoutCount);
+	vk.layout_schema_hash = schema;
 	return 1;
 }
 
@@ -17923,10 +18137,142 @@ static int stand_ins_make(void)
 	return 1;
 }
 
+/* Deterministic 32-bit FNV-1a schema hash covering explicit schema version,
+ray-tracing layout capabilities, and the exact descriptor/pipeline layout
+metadata recorded during layouts_make(). Any layout change produces a distinct
+cache filename so stale driver blobs never collide with new layouts. */
+static uint32_t pipeline_cache_schema_hash(void)
+{
+	uint32_t h = 2166136261u;
+
+	h = schema_hash_u32(h, (uint32_t)XGPU_VULKAN_PIPELINE_CACHE_SCHEMA_VERSION);
+	h = schema_hash_u32(h, vk.capabilities.ray_queries ? 1u : 0u);
+	h = schema_hash_u32(h, vk.capabilities.ray_tracing_ser ? 1u : 0u);
+	h = schema_hash_u32(h, vk.capabilities.ray_tracing_position_fetch ? 1u : 0u);
+	h = schema_hash_u32(h, xgpu_vulkan_rt_hit_layout() != VK_NULL_HANDLE ? 1u : 0u);
+	h = schema_hash_u32(h, vk.layout_schema_hash);
+	return h;
+}
+
+static int pipeline_cache_name_matches(const char *name)
+{
+	size_t len = strlen(name);
+	const size_t prefix = sizeof("vulkan_pipelines") - 1;
+	const size_t suffix = sizeof(".bin") - 1;
+
+	return len >= prefix + suffix &&
+		!strncmp(name, "vulkan_pipelines", prefix) &&
+		!strcmp(name + len - suffix, ".bin");
+}
+
+/* Remove superseded default vulkan_pipelines*.bin cache blobs in the same
+directory as active_path (old unversioned caches and previous schema hashes).
+Only invoked when pipeline_cache_keyed_path() rewrote the default filename. */
+static void pipeline_cache_prune_old(const char *active_path)
+{
+	const char *slash, *bslash, *sep, *active_name;
+	char dir[1024], candidate[1400];
+	unsigned pruned = 0;
+	uint64_t pruned_bytes = 0;
+
+	if (!active_path || !*active_path)
+		return;
+	slash = strrchr(active_path, '/');
+	bslash = strrchr(active_path, '\\');
+	sep = (!slash || (bslash && bslash > slash)) ? bslash : slash;
+	if (sep)
+	{
+		size_t dir_len = (size_t)(sep - active_path);
+
+		if (dir_len == 0)
+			snprintf(dir, sizeof(dir), "%c", *sep);
+		else if (dir_len < sizeof(dir))
+			snprintf(dir, sizeof(dir), "%.*s", (int)dir_len, active_path);
+		else
+			return;
+		active_name = sep + 1;
+	}
+	else
+	{
+		snprintf(dir, sizeof(dir), ".");
+		active_name = active_path;
+	}
+	if (!*active_name)
+		return;
+#ifdef _WIN32
+	{
+		WIN32_FIND_DATAA found;
+		HANDLE search;
+		char pattern[1100];
+
+		if (snprintf(pattern, sizeof(pattern), "%s\\vulkan_pipelines*.bin", dir) >= (int)sizeof(pattern))
+			return;
+		search = FindFirstFileA(pattern, &found);
+		if (search != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				int n;
+
+				if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+					!pipeline_cache_name_matches(found.cFileName) ||
+					!_stricmp(found.cFileName, active_name))
+					continue;
+				n = snprintf(candidate, sizeof(candidate), "%s\\%s", dir, found.cFileName);
+				if (n > 0 && (size_t)n < sizeof(candidate) && remove(candidate) == 0)
+				{
+					pruned++;
+					pruned_bytes += ((uint64_t)found.nFileSizeHigh << 32) | (uint64_t)found.nFileSizeLow;
+				}
+			} while (FindNextFileA(search, &found));
+			FindClose(search);
+		}
+	}
+#else
+	{
+		DIR *directory = opendir(dir);
+
+		if (directory)
+		{
+			struct dirent *entry;
+
+			while ((entry = readdir(directory)))
+			{
+				struct stat status;
+				int n;
+
+				if (!pipeline_cache_name_matches(entry->d_name) ||
+					!strcmp(entry->d_name, active_name))
+					continue;
+				if (!sep)
+					n = snprintf(candidate, sizeof(candidate), "%s", entry->d_name);
+				else if (dir[0] == '/' && dir[1] == '\0')
+					n = snprintf(candidate, sizeof(candidate), "/%s", entry->d_name);
+				else
+					n = snprintf(candidate, sizeof(candidate), "%s/%s", dir, entry->d_name);
+				if (n > 0 && (size_t)n < sizeof(candidate) &&
+					!stat(candidate, &status) && S_ISREG(status.st_mode) &&
+					remove(candidate) == 0)
+				{
+					pruned++;
+					pruned_bytes += (uint64_t)status.st_size;
+				}
+			}
+			closedir(directory);
+		}
+	}
+#endif
+	if (pruned)
+		host_logf(HOST_LOG_INFO, "vulkan: pruned %u stale pipeline cache file%s (%.1f MB)",
+			pruned, pruned == 1u ? "" : "s", (double)pruned_bytes / (1024.0 * 1024.0));
+}
+
 /* Key the default vulkan_pipelines.bin path by vendorID, deviceID,
-driverVersion, and pipelineCacheUUID so multi-GPU systems and driver updates
-never clobber or load incompatible cache blobs. Explicit overrides are kept. */
-static void pipeline_cache_keyed_path(const char *path, char *out, size_t out_size)
+driverVersion, pipelineCacheUUID, and layout schema hash so multi-GPU systems,
+driver updates, and descriptor/pipeline layout changes never clobber or load
+incompatible cache blobs. Explicit overrides are kept untouched. Returns 1 when
+the default filename was rewritten, 0 when an explicit path was kept. */
+static int pipeline_cache_keyed_path(const char *path, char *out, size_t out_size)
 {
 	const char *default_name = "vulkan_pipelines.bin";
 	size_t path_len = strlen(path), name_len = strlen(default_name);
@@ -17941,15 +18287,17 @@ static void pipeline_cache_keyed_path(const char *path, char *out, size_t out_si
 		for (i = 0; i < VK_UUID_SIZE; i++)
 			snprintf(uuid_hex + i * 2, 3, "%02x", (unsigned)vk.properties.pipelineCacheUUID[i]);
 		uuid_hex[VK_UUID_SIZE * 2] = 0;
-		snprintf(out, out_size, "%.*svulkan_pipelines_%04x_%04x_%08x_%s.bin",
+		snprintf(out, out_size, "%.*svulkan_pipelines_%04x_%04x_%08x_%s_s%08x.bin",
 			(int)prefix_len, path,
 			(unsigned)vk.properties.vendorID,
 			(unsigned)vk.properties.deviceID,
 			(unsigned)vk.properties.driverVersion,
-			uuid_hex);
-		return;
+			uuid_hex,
+			(unsigned)vk.schema_hash);
+		return 1;
 	}
 	snprintf(out, out_size, "%s", path);
+	return 0;
 }
 
 static int pipeline_cache_header_valid(const void *data, size_t size)
@@ -17977,9 +18325,11 @@ static void pipeline_cache_make(const char *path)
 	size_t size = 0;
 	FILE *file;
 
+	vk.schema_hash = pipeline_cache_schema_hash();
 	if (path && *path)
 	{
-		pipeline_cache_keyed_path(path, vk.cache_path, sizeof(vk.cache_path));
+		if (pipeline_cache_keyed_path(path, vk.cache_path, sizeof(vk.cache_path)))
+			pipeline_cache_prune_old(vk.cache_path);
 		file = fopen(vk.cache_path, "rb");
 		if (file)
 		{
@@ -18514,6 +18864,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	}
 	if (!layouts_make() || !stand_ins_make() || !draw_set_make())
 		return 0;
+	vk.schema_hash = pipeline_cache_schema_hash();
 	pipeline_cache_make(options->cache_path);
 	/* (display.temporal_aa "fsr": AMD FSR 3.1's upscaler, where the device
 	writes and reads its storage images: xgpu_vulkan_fsr.c) */
@@ -18659,6 +19010,10 @@ void xgpu_vulkan_shutdown(void)
 		vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
 		vk.pipeline_cache = VK_NULL_HANDLE;
 	}
+	layouts_destroy();
+	free(vk.host_pass_pipelines);
+	vk.host_pass_pipelines = NULL;
+	vk.host_pass_pipeline_count = vk.host_pass_pipeline_capacity = 0;
 	if (vk.validation)
 		host_logf(HOST_LOG_INFO, "vulkan: %u validation messages", vk.validation_messages);
 }
@@ -18700,9 +19055,13 @@ void xgpu_vulkan_initialize_undo(void)
 			vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
 			vk.pipeline_cache = VK_NULL_HANDLE;
 		}
+		layouts_destroy();
 		if (vkDestroyDevice)
 			vkDestroyDevice(vk.device, NULL);
 	}
+	free(vk.host_pass_pipelines);
+	vk.host_pass_pipelines = NULL;
+	vk.host_pass_pipeline_count = vk.host_pass_pipeline_capacity = 0;
 	if (vk.instance)
 	{
 		if (vk.surface && vkDestroySurfaceKHR)

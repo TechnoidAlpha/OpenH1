@@ -6,7 +6,8 @@
 // (zero dFdx/dFdy) and bindless hit_textures[nonuniformEXT(...)].
 //
 // Included after material.glsl (which provides HIT_TEXTURES, HIT_MATERIALS, HIT_EVALS,
-// EVAL_*, table, hit_textures, eval_texel, model_roughness, material_pt_apply_orm).
+// EVAL_*, table, hit_textures, eval_texel, eval_texel_mask, eval_texel_normal,
+// eval_texel_orm, model_roughness, material_pt_apply_orm).
 
 #ifndef MATERIAL_RELIEF_GLSL
 #define MATERIAL_RELIEF_GLSL
@@ -109,7 +110,7 @@ void env_apply_micro_rock(uint bits, uint at, uint base_slot, vec3 world_pos, ve
 vec3 model_mapped_normal_bindless(uint normal_slot, vec3 n, vec2 uv_s, vec3 dp1, vec3 dp2,
     vec2 duv1, vec2 duv2, mat3 tbn)
 {
-    vec3 t = (eval_texel(normal_slot, uv_s, duv1, duv2, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+    vec3 t = (eval_texel_normal(normal_slot, uv_s, duv1, duv2, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
     vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
     vec3 tangent = dp2perp * duv1.x + dp1perp * duv2.x;
     vec3 binormal = dp2perp * duv1.y + dp1perp * duv2.y;
@@ -124,18 +125,18 @@ vec3 model_mapped_normal_bindless(uint normal_slot, vec3 n, vec2 uv_s, vec3 dp1,
 }
 
 // Height field for model relief mapping (material_draw.frag:353-366) via bindless hit_textures.
-float model_relief_height(uint slot0, uint slot2, uint orm_slot, bool has_orm,
+float model_relief_height(uint slot0, uint mp_slot, uint orm_slot, bool has_orm,
     vec2 uv0_at, vec2 dux0, vec2 duy0)
 {
     vec3 base = eval_texel(slot0, uv0_at, dux0, duy0, false).rgb;
     float luma = clamp(dot(max(base, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     if (has_orm)
     {
-        float orm_ao = clamp(eval_texel(orm_slot, uv0_at, dux0, duy0, false).r, 0.0, 1.0);
+        float orm_ao = clamp(eval_texel_orm(orm_slot, uv0_at, dux0, duy0, false).r, 0.0, 1.0);
         float luma_p = luma > 1.0e-5 ? pow(luma, 0.65) : 0.0;
         return clamp(0.70 * orm_ao + 0.30 * luma_p, 0.0, 1.0);
     }
-    float b2_r = clamp(eval_texel(slot2, uv0_at, dux0, duy0, false).r, 0.0, 1.0);
+    float b2_r = clamp(eval_texel_mask(mp_slot, uv0_at, dux0, duy0, false).r, 0.0, 1.0);
     float luma_p = luma > 1.0e-5 ? pow(luma, 0.55) : 0.0;
     return clamp(luma_p * (1.0 - 0.18 * b2_r), 0.0, 1.0);
 }
@@ -143,7 +144,9 @@ float model_relief_height(uint slot0, uint slot2, uint orm_slot, bool has_orm,
 struct ModelReliefResult
 {
     vec4 b0, b1, b2;
+    vec4 mp_tex;
     vec4 orm_tex;
+    bool has_mp;
     bool has_orm;
     bool has_normal;
     bool has_relief;
@@ -161,6 +164,7 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
     vec3 N, mat3 tbn, bool pt_mode)
 {
     ModelReliefResult r;
+    r.mp_tex = vec4(0.0);
     r.orm_tex = vec4(1.0, 0.0, 0.0, 0.0);
     r.cavity = 1.0;
     r.authored_roughness = false;
@@ -169,8 +173,10 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
     uint slot1 = table.words[at + 3u];
     uint slot2 = table.words[at + 4u];
     uint mat_rec = HIT_MATERIALS + (material << 4u);
+    uint mp_slot = table.words[mat_rec + 10u];
     uint normal_slot = table.words[mat_rec + 12u];
     uint orm_slot = table.words[mat_rec + 13u];
+    r.has_mp = (mp_slot != 0u);
     r.has_normal = (normal_slot != 0u);
     r.has_orm = (orm_slot != 0u);
 
@@ -199,9 +205,10 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
     {
         r.b0 = eval_texel(slot0, uv0, dux0, duy0, false);
         r.b1 = eval_texel(slot1, uv1, dux1, duy1, false);
-        r.b2 = eval_texel(slot2, uv0, dux0, duy0, false);
+        r.b2 = eval_texel_mask(slot2, uv0, dux0, duy0, false);
+        r.mp_tex = (mp_slot == slot2) ? r.b2 : eval_texel_mask(mp_slot, uv0, dux0, duy0, false);
         if (r.has_orm)
-            r.orm_tex = eval_texel(orm_slot, uv0, dux0, duy0, false);
+            r.orm_tex = eval_texel_orm(orm_slot, uv0, dux0, duy0, false);
         r.shaded = r.has_normal
             ? model_mapped_normal_bindless(normal_slot, N, uv0, dp1, dp2, dux0, duy0, tbn)
             : N;
@@ -245,7 +252,7 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
 
     // Steep POM (10-14 adaptive steps) + linear secant refinement
     vec2 delta_uv = vec2(0.0);
-    float h_hit = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0, dux0, duy0);
+    float h_hit = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0, dux0, duy0);
     float pom_len = length(max_duv);
     if (pom_len > 1.0e-5)
     {
@@ -264,7 +271,7 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
             prev_delta = cur_delta;
             cur_layer -= step_h;
             cur_delta += step_uv;
-            cur_h = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0 + cur_delta, dux0, duy0);
+            cur_h = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0 + cur_delta, dux0, duy0);
         }
         float after = cur_h - cur_layer;
         float before = prev_layer - prev_h;
@@ -279,9 +286,10 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
 
     r.b0 = eval_texel(slot0, uv0_s, dux0, duy0, false);
     r.b1 = eval_texel(slot1, uv1_s, dux1, duy1, false);
-    r.b2 = eval_texel(slot2, uv0_s, dux0, duy0, false);
+    r.b2 = eval_texel_mask(slot2, uv0_s, dux0, duy0, false);
+    r.mp_tex = (mp_slot == slot2) ? r.b2 : eval_texel_mask(mp_slot, uv0_s, dux0, duy0, false);
     if (r.has_orm)
-        r.orm_tex = eval_texel(orm_slot, uv0_s, dux0, duy0, false);
+        r.orm_tex = eval_texel_orm(orm_slot, uv0_s, dux0, duy0, false);
 
     // Cavity self-shadowing AO + cheap 2-tap sightline horizon occlusion
     if (relief_ao > 0.0 && fade > 0.001)
@@ -292,8 +300,8 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
         {
             vec2 h1_d = delta_uv - max_duv * 0.25;
             vec2 h2_d = delta_uv - max_duv * 0.55;
-            float hh1 = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0 + h1_d, dux0, duy0);
-            float hh2 = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0 + h2_d, dux0, duy0);
+            float hh1 = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0 + h1_d, dux0, duy0);
+            float hh2 = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0 + h2_d, dux0, duy0);
             horizon_occ = clamp(max(hh1 - (h_hit + 0.10), hh2 - (h_hit + 0.22)) * 1.2, 0.0, 0.35);
         }
         r.cavity = clamp(mix(1.0 - relief_ao * fade, 1.0, cav_h) * (1.0 - horizon_occ * relief_ao * fade), 0.12, 1.0);
@@ -310,14 +318,14 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
         uint s0_clamped = min(slot0, HIT_TEXTURES - 1u);
         vec2 st_step = max(1.0 / max(vec2(textureSize(hit_textures[nonuniformEXT(s0_clamped)], 0)), vec2(1.0)),
             0.5 * (abs(dux0) + abs(duy0)));
-        float h_tl = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0_s + vec2(-st_step.x,  st_step.y), dux0, duy0);
-        float h_t  = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0_s + vec2( 0.0,        st_step.y), dux0, duy0);
-        float h_tr = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0_s + vec2( st_step.x,  st_step.y), dux0, duy0);
-        float h_l  = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0_s + vec2(-st_step.x,  0.0      ), dux0, duy0);
-        float h_r  = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0_s + vec2( st_step.x,  0.0      ), dux0, duy0);
-        float h_bl = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0_s + vec2(-st_step.x, -st_step.y), dux0, duy0);
-        float h_b  = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0_s + vec2( 0.0,       -st_step.y), dux0, duy0);
-        float h_br = model_relief_height(slot0, slot2, orm_slot, r.has_orm, uv0_s + vec2( st_step.x, -st_step.y), dux0, duy0);
+        float h_tl = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0_s + vec2(-st_step.x,  st_step.y), dux0, duy0);
+        float h_t  = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0_s + vec2( 0.0,        st_step.y), dux0, duy0);
+        float h_tr = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0_s + vec2( st_step.x,  st_step.y), dux0, duy0);
+        float h_l  = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0_s + vec2(-st_step.x,  0.0      ), dux0, duy0);
+        float h_r  = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0_s + vec2( st_step.x,  0.0      ), dux0, duy0);
+        float h_bl = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0_s + vec2(-st_step.x, -st_step.y), dux0, duy0);
+        float h_b  = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0_s + vec2( 0.0,       -st_step.y), dux0, duy0);
+        float h_br = model_relief_height(slot0, mp_slot, orm_slot, r.has_orm, uv0_s + vec2( st_step.x, -st_step.y), dux0, duy0);
         float gx = (h_tr + 2.0 * h_r + h_br) - (h_tl + 2.0 * h_l + h_bl);
         float gy = (h_tl + 2.0 * h_t + h_tr) - (h_bl + 2.0 * h_b + h_br);
 
@@ -355,12 +363,12 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
     if (r.has_orm)
     {
         r.roughness = r.orm_tex.g;
-        if (tire_split && r.b2.r < 0.25)
+        if (tire_split && r.mp_tex.r < 0.25)
             r.roughness = max(r.roughness, pt_mode ? 0.48 : 0.74);
     }
     else if (tire_split)
     {
-        float metal_mask = smoothstep(0.18, 0.55, r.b2.r);
+        float metal_mask = smoothstep(0.18, 0.55, r.mp_tex.r);
         float rubber_r = mix(0.86, 0.76, clamp(h_hit, 0.0, 1.0));
         float metal_r = mix(0.42, 0.28, clamp(h_hit, 0.0, 1.0));
         r.roughness = mix(rubber_r, metal_r, metal_mask);
@@ -374,7 +382,7 @@ ModelReliefResult model_eval_relief(uint material, uint at, uint bits, vec4 reli
             float grit = clamp((0.5 - d_luma) * 0.24, -0.08, 0.08);
             if (base_mr < 0.5)
             {
-                float metal_m = smoothstep(0.10, 0.85, r.b2.r);
+                float metal_m = smoothstep(0.10, 0.85, r.mp_tex.r);
                 r.roughness = clamp(mix(0.64, 0.28, metal_m) + (1.0 - r.cavity) * 0.30 + grit, 0.14, 0.88);
             }
             else

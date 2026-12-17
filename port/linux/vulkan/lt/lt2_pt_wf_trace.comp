@@ -54,6 +54,29 @@ vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
     return texelFetch(hit_textures[nonuniformEXT(slot)], at, level);
 }
 
+// Semantic texture samplers: slot 0 is the unset sentinel (never fetch the 1x1 white stand-in
+// for mask/emission, normal/bump, or ORM channels — return the exact semantic neutral with zero TMU cost).
+vec4 eval_texel_mask(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    if (slot == 0u)
+        return vec4(0.0);
+    return eval_texel(slot, st, dx, dy, point);
+}
+
+vec4 eval_texel_normal(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    if (slot == 0u)
+        return vec4(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
+    return eval_texel(slot, st, dx, dy, point);
+}
+
+vec4 eval_texel_orm(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    if (slot == 0u)
+        return vec4(1.0, 1.0, 0.0, 0.0);
+    return eval_texel(slot, st, dx, dy, point);
+}
+
 #include "lt2_glow_draw.glsl"
 
 uint wf_glow_draw(uint instance, uint material)

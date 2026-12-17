@@ -197,6 +197,29 @@ vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
     return texelFetch(hit_textures[nonuniformEXT(slot)], at, level);
 }
 
+// Semantic texture samplers: slot 0 is the unset sentinel (never fetch the 1x1 white stand-in
+// for mask/emission, normal/bump, or ORM channels — return the exact semantic neutral with zero TMU cost).
+vec4 eval_texel_mask(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    if (slot == 0u)
+        return vec4(0.0);
+    return eval_texel(slot, st, dx, dy, point);
+}
+
+vec4 eval_texel_normal(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    if (slot == 0u)
+        return vec4(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
+    return eval_texel(slot, st, dx, dy, point);
+}
+
+vec4 eval_texel_orm(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    if (slot == 0u)
+        return vec4(1.0, 1.0, 0.0, 0.0);
+    return eval_texel(slot, st, dx, dy, point);
+}
+
 // the detail functions (shader_environment's: double-biased multiply, multiply, double-biased add), one combiner
 vec3 detail_function(uint function, vec3 x, vec3 detail)
 {
@@ -348,7 +371,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
     }
     else
     {
-        bump = eval_texel(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
+        bump = eval_texel_normal(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
         vec3 n = 2.0 * bump.rgb - 1.0;
         vec3 bumped = tbn * n;
         m.normal = MATERIAL_PT && ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(bumped, bumped) < 1.0e-8) ?
@@ -356,7 +379,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
         m.roughness = environment_roughness(at, bits, bump);
     }
 #else
-    vec4 bump = eval_texel(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
+    vec4 bump = eval_texel_normal(table.words[at + 6u], c.st[COORD_BUMP], c.dx[COORD_BUMP], c.dy[COORD_BUMP], false);
     vec3 n = 2.0 * bump.rgb - 1.0;
     vec3 bumped = tbn * n;
     m.normal = MATERIAL_PT && ((bits & EVAL_BUMP_IS_SPECULAR_MASK) != 0u || dot(bumped, bumped) < 1.0e-8) ?
@@ -371,7 +394,7 @@ Material material_environment_at(uint material, Coords c, mat3 tbn, vec3 view_ax
         // and LOD bias the pass's own: material_draw.frag's stage 5)
         vec4 i1 = draw_stage_texel(5, c.st[COORD_ILLUMINATION]);
 #else
-        vec4 i1 = eval_texel(table.words[at + 7u], c.st[COORD_ILLUMINATION], c.dx[COORD_ILLUMINATION],
+        vec4 i1 = eval_texel_mask(table.words[at + 7u], c.st[COORD_ILLUMINATION], c.dx[COORD_ILLUMINATION],
             c.dy[COORD_ILLUMINATION], (bits & EVAL_SELF_ILLUMINATION_UNFILTERED) != 0u);
 #endif
         vec3 primary = eval_color(table.words[frame + 3u]).rgb;
@@ -695,7 +718,7 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
 #else
     vec4 t1 = eval_texel(table.words[at + 3u], st * detail_scale, dx * detail_scale, dy * detail_scale, false);
 #endif
-    vec4 t2 = eval_texel(table.words[at + 4u], st * base_scale, dx * base_scale, dy * base_scale, false);
+    vec4 t2 = eval_texel_mask(table.words[at + 4u], st * base_scale, dx * base_scale, dy * base_scale, false);
     float f = reg(dot(normalize(tbn[2]), -view_axis));
     vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
     vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
@@ -713,7 +736,7 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     if (normal_slot != 0u)
 #endif
     {
-        vec3 rgb = eval_texel(normal_slot, st * base_scale, dx * base_scale, dy * base_scale, false).rgb;
+        vec3 rgb = eval_texel_normal(normal_slot, st * base_scale, dx * base_scale, dy * base_scale, false).rgb;
         vec3 t = (rgb * 255.0 - 128.0) / 127.0;
         vec3 perturbed = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
         if (dot(perturbed, perturbed) > 1.0e-8)
@@ -721,7 +744,7 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     }
     if (orm_slot != 0u)
     {
-        vec4 orm_tex = eval_texel(orm_slot, st * base_scale, dx * base_scale, dy * base_scale, false);
+        vec4 orm_tex = eval_texel_orm(orm_slot, st * base_scale, dx * base_scale, dy * base_scale, false);
         m.roughness = orm_tex.g;
         m.authored_roughness = true;
         if (MATERIAL_PT)

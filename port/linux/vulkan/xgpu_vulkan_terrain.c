@@ -2326,8 +2326,8 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 			bh *= (1.0f - 0.12f * dry);
 		}
 
-		/* Half-width 0.0016..0.0028 wu (slightly leaner on sun-cured dry straw blades) */
-		float bw = (0.0016f + 0.0012f * r3) * (1.0f - 0.16f * dry);
+		/* Half-width 0.00185..0.00320 wu (slightly fuller for 4K anti-aliasing & rich lush coverage) */
+		float bw = (0.00185f + 0.00135f * r3) * (1.0f - 0.16f * dry);
 
 		float droop = terrain_clampf(0.36f * r5 * r5 + 0.64f * dry, 0.0f, 1.0f);
 		float lean_mag = 0.28f + 0.40f * r0 + 0.50f * droop;
@@ -2680,15 +2680,15 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 		return 0;
 	memset(out_protos, 0, sizeof(*out_protos) * XGPU_TERRAIN_CLUTTER_PROTO_COUNT);
 
-	/* Prototypes 0..3: 4 Dense Meadow Grass Carpet Patches (R = 0.24 wu ~ 0.73m).
+	/* Prototypes 0..3: 4 Dense Meadow Grass Carpet Patches (R = 0.28 wu ~ 0.85m, ~650 blades / ~2,020 tris).
 	 * Biome-tuned to Astra straw-strawland: on DESERT, Proto 2 is a leaner sun-cured golden-straw
 	 * fringe/boulder-collar patch while Protos 0, 1, 3 are emerald meadow with height-gated straw;
 	 * on FOREST (a30/beavercreek/c10) all 4 stay lush alpine emerald; on BEACH (b30) gentle coastal rim. */
 	for (p = 0u; p < 4u; p++)
 	{
 		struct clutter_builder cb;
-		const float R = 0.24f;
-		const uint32_t NUM_CLUMPS = 220u;
+		const float R = 0.28f;
+		const uint32_t NUM_CLUMPS = 130u;
 		uint32_t num_straw;
 		float aridity, hscale, dry_base;
 		uint32_t seed0 = 0x1a2b3c4du ^ (p * 0x9e3779b1u);
@@ -2702,7 +2702,7 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 			aridity = f_arid[p];
 			hscale = f_hscale[p];
 			dry_base = f_dry[p];
-			num_straw = 14u;
+			num_straw = 10u;
 		}
 		else if (biome == XGPU_SCENERY_ROCK_BEACH)
 		{
@@ -2712,7 +2712,7 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 			aridity = b_arid[p];
 			hscale = b_hscale[p];
 			dry_base = b_dry[p];
-			num_straw = (p == 2u) ? 44u : 28u;
+			num_straw = (p == 2u) ? 32u : 20u;
 		}
 		else /* DESERT (Blood Gulch, a50, ratrace) & default */
 		{
@@ -2722,11 +2722,11 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 			aridity = d_arid[p];
 			hscale = d_hscale[p];
 			dry_base = d_dry[p];
-			num_straw = (p == 2u) ? 72u : 48u;
+			num_straw = (p == 2u) ? 52u : 34u;
 		}
 
 		memset(&cb, 0, sizeof(cb));
-		(void)clutter_builder_reserve(&cb, 7400u, 4400u);
+		(void)clutter_builder_reserve(&cb, 3800u, 2300u);
 
 		for (i = 0u; i < NUM_CLUMPS; i++)
 		{
@@ -2749,7 +2749,7 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 			float yaw = r3 * (2.0f * (float)M_PI);
 			float wind_x = 0.22f + 0.18f * cosf(theta * 0.5f + (float)p);
 			float wind_y = 0.10f + 0.14f * sinf(theta * 0.5f + (float)p);
-			int blades = (rad_u < 0.72f) ? (6 + ((hs2 & 3u) != 0u ? 1 : 0)) : (5 + ((hs2 & 1u) ? 1 : 0));
+			int blades = (rad_u < 0.70f) ? (5 + ((hs2 & 1u) ? 1 : 0)) : (4 + ((hs2 & 1u) ? 1 : 0));
 
 			/* Subtle root sink (-0.0028 + blade -0.0022) keeps short Astra blades cleanly rooted */
 			origin[0] = cosf(theta) * r;
@@ -2783,21 +2783,21 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 		}
 	}
 
-	/* Prototypes 4..5: 2 Tall Sunlit Meadow Clump + Seed-Head Accents (R = 0.20 wu ~ 0.61m) */
+	/* Prototypes 4..5: 2 Tall Sunlit Meadow Clump + Seed-Head Accents (R = 0.23 wu ~ 0.70m, ~1,180 tris) */
 	for (p = 4u; p < 6u; p++)
 	{
 		struct clutter_builder cb;
-		const float R = 0.20f;
-		const uint32_t NUM_CLUMPS = 116u;
-		const uint32_t NUM_STALKS = 30u;
-		const uint32_t num_straw = (biome == XGPU_SCENERY_ROCK_FOREST) ? 10u : 28u;
+		const float R = 0.23f;
+		const uint32_t NUM_CLUMPS = 76u;
+		const uint32_t NUM_STALKS = 22u;
+		const uint32_t num_straw = (biome == XGPU_SCENERY_ROCK_FOREST) ? 8u : 20u;
 		const float tall_dry = (biome == XGPU_SCENERY_ROCK_FOREST) ? 0.10f : 0.44f;
 		const float tall_arid = (biome == XGPU_SCENERY_ROCK_FOREST) ? 0.12f : 0.68f;
 		uint32_t seed0 = 0x5f3759dfu ^ (p * 0x9e3779b1u);
 		uint32_t i;
 
 		memset(&cb, 0, sizeof(cb));
-		(void)clutter_builder_reserve(&cb, 4400u, 2700u);
+		(void)clutter_builder_reserve(&cb, 2400u, 1500u);
 
 		for (i = 0u; i < NUM_CLUMPS; i++)
 		{
@@ -2818,7 +2818,7 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 			float yaw = r3 * (2.0f * (float)M_PI);
 			float wind_x = 0.26f + 0.18f * cosf(theta * 0.5f);
 			float wind_y = 0.14f + 0.14f * sinf(theta * 0.5f);
-			int blades = (rad_u < 0.65f) ? 7 : 6;
+			int blades = (rad_u < 0.65f) ? 5 : 4;
 
 			origin[0] = cosf(theta) * r;
 			origin[1] = sinf(theta) * r;
@@ -4414,7 +4414,7 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 	edge_f = 0.58f + 0.42f * terrain_smoothstep(0.08f, 0.44f, grass_mask);
 	clump_h = 0.90f + 0.16f * clump;
 	dry_scale = 1.0f - (biome == XGPU_SCENERY_ROCK_DESERT ? 0.18f : 0.08f) * straw_w;
-	base_scale = is_coarse ? (1.22f + 0.30f * r_sz) : (0.94f + 0.30f * r_sz);
+	base_scale = is_coarse ? (1.24f + 0.28f * r_sz) : (1.00f + 0.26f * r_sz);
 	scale = is_collar_skirt ? (base_scale * (0.58f + 0.16f * clump)) : (base_scale * edge_f * clump_h * dry_scale);
 	pos[0] = px; pos[1] = py; pos[2] = pz;
 
@@ -4539,11 +4539,11 @@ _Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_SCREE_SCATTER * 100.0f) - (int)(XGPU
 
 /* Zero-popping unified world-locked hierarchical radial scatterer (< 0.15 ms every ~4.9m):
  *   Pure radial disks (NO cam_fwd wedge distortion -> turning camera NEVER pops side grass!).
- *   ONE unified grass lattice (STEP = 0.32 wu):
- *     - Tier 0 (Coarse Persistent Meadow: (gx&1)==0 && (gy&1)==0, 0.64 wu spacing):
- *         scattered to R_OUTER_SCATTER = 20.00 wu (~61.0m); GPU grows 0->1 across 18.00..12.50 wu.
- *     - Tier 1 (Fine Infill: remaining 3/4 cells):
- *         scattered to R_INNER_SCATTER = 9.50 wu (~29.0m); GPU grows 0->1 across 7.80..5.00 wu.
+ *   ONE unified grass lattice (STEP = 0.45 wu):
+ *     - Tier 0 (Coarse Persistent Meadow: checkerboard ((gx^gy)&1)==0, 50% of cells, ~0.64 wu spacing):
+ *         scattered to R_OUTER_SCATTER = 19.20 wu (~58.5m); GPU grows 0->1 across 17.40..11.50 wu.
+ *     - Tier 1 (Fine Infill: remaining 50% of cells):
+ *         scattered to R_INNER_SCATTER = 15.20 wu (~46.3m); GPU grows 0->1 across 13.40..7.00 wu.
  *   ONE unified stone/scree lattice (STEP_STONE = 0.56..0.72 wu):
  *     - Tier 2 (Fine Stones/Shells): scattered to 9.50 wu; GPU grows 0->1 across 7.60..5.00 wu.
  *     - Tier 3 (Coarse Scree, even-even on desert/volcanic/snow): scattered to 13.50 wu; GPU grows 11.50..7.80 wu.
@@ -4687,7 +4687,7 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 			near_rocks[near_count++] = r;
 	}
 
-	/* ---- PASS 1A: Inner Grass Disk (d <= R_INNER = 9.50 wu: ALL Tier 0 + Tier 1 cells) ---- */
+	/* ---- PASS 1A: Inner Grass Disk (d <= R_INNER = 15.20 wu: ALL Tier 0 + Tier 1 cells) ---- */
 	if (has_grass)
 	{
 		const float STEP = XGPU_TERRAIN_CLUTTER_GRASS_STEP;
@@ -4720,7 +4720,7 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 
 				if (dx * dx + dy * dy > R_INNER2)
 					continue;
-				is_coarse = (((gx & 1) == 0) && ((gy & 1) == 0)) ? 1 : 0;
+				is_coarse = ((((uint32_t)gx ^ (uint32_t)gy) & 1u) == 0u) ? 1 : 0;
 				if (terrain_lookup_or_emit_grass(gs, near_rocks, near_count, biome,
 					gx, gy, jh, is_coarse, px, py, &last_gt, &g_scatter_scratch[raw_count]))
 				{
@@ -4776,17 +4776,16 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 		}
 	}
 
-	/* ---- PASS 2A: Outer Annulus Coarse Grass (R_INNER < d <= R_OUTER = 20.00 wu, even cells ONLY) ---- */
+	/* ---- PASS 2A: Outer Annulus Coarse Grass (R_INNER < d <= R_OUTER = 19.20 wu, checkerboard ((gx^gy)&1)==0) ---- */
 	if (has_grass && raw_count < limit)
 	{
 		const float STEP = XGPU_TERRAIN_CLUTTER_GRASS_STEP;
 		const float INV_STEP = 1.0f / STEP;
-		int32_t gy0 = (int32_t)floorf((eye[1] - R_OUTER) * INV_STEP) - 2;
-		int32_t gy1 = (int32_t)floorf((eye[1] + R_OUTER) * INV_STEP) + 2;
+		int32_t gy0 = (int32_t)floorf((eye[1] - R_OUTER) * INV_STEP) - 1;
+		int32_t gy1 = (int32_t)floorf((eye[1] + R_OUTER) * INV_STEP) + 1;
 		int32_t gx, gy;
 
-		if (gy0 & 1) gy0--;
-		for (gy = gy0; gy <= gy1 && raw_count < limit; gy += 2)
+		for (gy = gy0; gy <= gy1 && raw_count < limit; gy++)
 		{
 			float row_abs_dy = fabsf(((float)gy + 0.5f) * STEP - eye[1]);
 			float dy_out = row_abs_dy - STEP;
@@ -4800,7 +4799,8 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 			x_span = sqrtf(fmaxf(0.0f, R_OUTER2 - dy_eff * dy_eff)) + STEP;
 			gx0 = (int32_t)floorf((eye[0] - x_span) * INV_STEP) - 2;
 			gx1 = (int32_t)floorf((eye[0] + x_span) * INV_STEP) + 2;
-			if (gx0 & 1) gx0--;
+			if ((((uint32_t)gx0 ^ (uint32_t)gy) & 1u) != 0u)
+				gx0--;
 			if (dy_in < R_INNER)
 			{
 				float x_in = sqrtf(fmaxf(0.0f, R_INNER2 - dy_in * dy_in)) - STEP;
@@ -4808,8 +4808,10 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 				{
 					skip_lo = (int32_t)ceilf((eye[0] - x_in) * INV_STEP);
 					skip_hi = (int32_t)floorf((eye[0] + x_in) * INV_STEP);
-					if (skip_lo & 1) skip_lo++;
-					if (skip_hi & 1) skip_hi--;
+					if ((((uint32_t)skip_lo ^ (uint32_t)gy) & 1u) != 0u)
+						skip_lo++;
+					if ((((uint32_t)skip_hi ^ (uint32_t)gy) & 1u) != 0u)
+						skip_hi--;
 				}
 			}
 			for (gx = gx0; gx <= gx1 && raw_count < limit; gx += 2)

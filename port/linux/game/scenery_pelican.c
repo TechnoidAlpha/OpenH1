@@ -250,8 +250,15 @@ static int pelican_hull_is_pinned_uv(double x, double y)
 	return 0;
 }
 
+static double pelican_uv_atlas(double coord)
+{
+	if (coord >= -0.01 && coord <= 1.01)
+		return pelican_clamp(coord, 0.0, 1.0) * 512.0;
+	return pelican_frac(coord) * 512.0;
+}
+
 /* Distance in 512x512 UV pixels from (x, y) to nearest hull sculpted relief feature
- * (wing leading guard, wing panel fold, dorsal service recess, flank cuts). */
+ * (wing leading guard, wing panel fold, dorsal service recess, inspection cover, flank cuts). */
 static double pelican_hull_feature_dist(double x, double y)
 {
 	double best = 1000.0;
@@ -286,6 +293,10 @@ static double pelican_hull_feature_dist(double x, double y)
 		if (d < best) best = d;
 		d = fabs(y - 24.0);
 		if (d < best) best = d;
+		d = fabs(x - 97.0);
+		if (d < best) best = d;
+		d = fabs(x - 172.5);
+		if (d < best) best = d;
 		d = fabs(sqrt((x - 122.6) * (x - 122.6) + (y - 34.5) * (y - 34.5)) - 3.28);
 		if (d < best) best = d;
 	}
@@ -298,6 +309,8 @@ static double pelican_hull_feature_dist(double x, double y)
 		d = pelican_seg_dist(x, y, 136.0, 263.0, 252.0, 229.0);
 		if (d < best) best = d;
 		d = fabs(pelican_rbox_dist(x, y, 117.0, 283.0, 14.0, 18.0, 2.0));
+		if (d < best) best = d;
+		d = fabs(pelican_rbox_dist(x, y, 251.4, 253.0, 10.1, 3.8, 2.9));
 		if (d < best) best = d;
 	}
 	return best;
@@ -357,8 +370,13 @@ static double pelican_hull_relief_height(double x, double y)
 	else if (x < 241.0 && y <= 62.0)
 	{
 		double d_spine = pelican_rbox_dist(x, y, 116.85, 5.15, 29.45, 5.05, 1.0);
+		double d_cap = pelican_rbox_dist(x, y, 100.65, 3.45, 6.05, 3.35, 0.52);
 		double d_latch = sqrt((x - 122.6) * (x - 122.6) + (y - 34.5) * (y - 34.5));
 		double d_join = fabs(y - 24.0);
+		double d_c1 = (y > 23.0 && y < 60.0) ? fabs(x - 97.0) : 100.0;
+		double d_c2 = (y > 23.0 && y < 60.0) ? fabs(x - 172.5) : 100.0;
+		if (d_c1 < d_join) d_join = d_c1;
+		if (d_c2 < d_join) d_join = d_c2;
 
 		if (d_spine < 2.5)
 		{
@@ -366,12 +384,14 @@ static double pelican_hull_relief_height(double x, double y)
 			double lip_s = halo_exp(-((d_spine - 1.08) / 0.55) * ((d_spine - 1.08) / 0.55));
 			h += -0.43 * inside_s + 0.32 * lip_s;
 		}
+		if (d_cap < 1.5)
+			h += 0.38 * pelican_smooth((-d_cap + 0.5) / 1.0);
 		if (d_latch < 4.5)
 		{
 			h -= 0.51 * pelican_smooth((3.28 - d_latch) / 1.0);
 			h += 0.35 * pelican_smooth((1.44 - d_latch) / 0.7);
 		}
-		if (d_join < 2.0)
+		if (d_join < 2.2)
 			h -= 0.65 * halo_exp(-((d_join / 0.75) * (d_join / 0.75)));
 	}
 	else if (y > 184.0 && y < 336.0 && x < 390.0)
@@ -379,10 +399,17 @@ static double pelican_hull_relief_height(double x, double y)
 		double d_seam = pelican_seg_dist(x, y, 24.0, 310.0, 239.0, 310.0);
 		double d2 = pelican_seg_dist(x, y, 118.0, 239.0, 246.0, 207.0);
 		double d3 = pelican_seg_dist(x, y, 136.0, 263.0, 252.0, 229.0);
+		double d_cov = pelican_rbox_dist(x, y, 251.4, 253.0, 10.1, 3.8, 2.9);
 		if (d2 < d_seam) d_seam = d2;
 		if (d3 < d_seam) d_seam = d3;
 		if (d_seam < 2.0)
 			h -= 0.68 * halo_exp(-((d_seam / 0.80) * (d_seam / 0.80)));
+		if (d_cov < 2.0)
+		{
+			double cov_in = pelican_smooth((-d_cov) / 1.0);
+			double cov_lip = halo_exp(-((d_cov - 0.72) / 0.45) * ((d_cov - 0.72) / 0.45));
+			h += -0.37 * cov_in + 0.28 * cov_lip;
+		}
 	}
 
 	return h;
@@ -634,10 +661,10 @@ static int pelican_subdivide_pass(
 		{
 			unsigned short ia = idx[e];
 			unsigned short ib = idx[(e + 1) % 3];
-			double ua = pelican_frac((double)verts[ia].texcoord.x) * 512.0;
-			double va = pelican_frac((double)verts[ia].texcoord.y) * 512.0;
-			double ub = pelican_frac((double)verts[ib].texcoord.x) * 512.0;
-			double vb = pelican_frac((double)verts[ib].texcoord.y) * 512.0;
+			double ua = pelican_uv_atlas((double)verts[ia].texcoord.x);
+			double va = pelican_uv_atlas((double)verts[ia].texcoord.y);
+			double ub = pelican_uv_atlas((double)verts[ib].texcoord.x);
+			double vb = pelican_uv_atlas((double)verts[ib].texcoord.y);
 			double mx = 0.5 * (ua + ub);
 			double my = 0.5 * (va + vb);
 			double du = ub - ua;
@@ -1038,6 +1065,7 @@ static int pelican_add_edge_rounding(
 	struct pelican_edge_entry *ecounts = NULL;
 	double *wpos = NULL;
 	long *wcnt = NULL;
+	long *wface_cnt = NULL;
 	double *wmid = NULL;
 	long *wdeg = NULL;
 	double *wavg_n = NULL;
@@ -1051,11 +1079,12 @@ static int pelican_add_edge_rounding(
 	ecounts = (struct pelican_edge_entry *)malloc((size_t)ecap * sizeof(*ecounts));
 	wpos = (double *)calloc((size_t)(weld_count * 3L), sizeof(double));
 	wcnt = (long *)calloc((size_t)weld_count, sizeof(long));
+	wface_cnt = (long *)calloc((size_t)weld_count, sizeof(long));
 	wmid = (double *)calloc((size_t)(weld_count * 3L), sizeof(double));
 	wdeg = (long *)calloc((size_t)weld_count, sizeof(long));
 	wavg_n = (double *)calloc((size_t)(weld_count * 3L), sizeof(double));
 	open_weld = (unsigned char *)calloc((size_t)weld_count, sizeof(unsigned char));
-	if (!ecounts || !wpos || !wcnt || !wmid || !wdeg || !wavg_n || !open_weld)
+	if (!ecounts || !wpos || !wcnt || !wface_cnt || !wmid || !wdeg || !wavg_n || !open_weld)
 		goto cleanup;
 
 	for (i = 0; i < (long)ecap; i++)
@@ -1105,6 +1134,9 @@ static int pelican_add_edge_rounding(
 		wavg_n[w0 * 3 + 0] += fx; wavg_n[w0 * 3 + 1] += fy; wavg_n[w0 * 3 + 2] += fz;
 		wavg_n[w1 * 3 + 0] += fx; wavg_n[w1 * 3 + 1] += fy; wavg_n[w1 * 3 + 2] += fz;
 		wavg_n[w2 * 3 + 0] += fx; wavg_n[w2 * 3 + 1] += fy; wavg_n[w2 * 3 + 2] += fz;
+		wface_cnt[w0]++;
+		wface_cnt[w1]++;
+		wface_cnt[w2]++;
 
 		if (w0 != w1) pelican_edge_insert_or_inc(ecounts, emask, w0, w1, 1L, 1);
 		if (w1 != w2) pelican_edge_insert_or_inc(ecounts, emask, w1, w2, 1L, 1);
@@ -1140,11 +1172,11 @@ static int pelican_add_edge_rounding(
 	{
 		double ax, ay, az, alen, crease, bx, by, bz, proj;
 
-		if (open_weld[i] || (pinned_weld && pinned_weld[i]) || wdeg[i] <= 0 || wcnt[i] <= 0)
+		if (open_weld[i] || (pinned_weld && pinned_weld[i]) || wdeg[i] <= 0 || wface_cnt[i] <= 0)
 			continue;
-		ax = wavg_n[i * 3 + 0] / (double)wcnt[i];
-		ay = wavg_n[i * 3 + 1] / (double)wcnt[i];
-		az = wavg_n[i * 3 + 2] / (double)wcnt[i];
+		ax = wavg_n[i * 3 + 0] / (double)wface_cnt[i];
+		ay = wavg_n[i * 3 + 1] / (double)wface_cnt[i];
+		az = wavg_n[i * 3 + 2] / (double)wface_cnt[i];
 		alen = sqrt(ax * ax + ay * ay + az * az);
 		if (alen < 1e-6)
 			continue;
@@ -1167,6 +1199,7 @@ cleanup:
 	pelican_safe_free(ecounts);
 	pelican_safe_free(wpos);
 	pelican_safe_free(wcnt);
+	pelican_safe_free(wface_cnt);
 	pelican_safe_free(wmid);
 	pelican_safe_free(wdeg);
 	pelican_safe_free(wavg_n);
@@ -1331,8 +1364,8 @@ int scenery_pelican_refine_part(
 
 		for (i = 0; i < vcount; i++)
 		{
-			double a = pelican_frac((double)verts[i].texcoord.x) * 512.0;
-			double b = pelican_frac((double)verts[i].texcoord.y) * 512.0;
+			double a = pelican_uv_atlas((double)verts[i].texcoord.x);
+			double b = pelican_uv_atlas((double)verts[i].texcoord.y);
 			long w = vert_weld[i];
 
 			wcnt[w]++;
@@ -1431,8 +1464,8 @@ int scenery_pelican_refine_part(
 
 		for (i = 0; i < vcount; i++)
 		{
-			double x = pelican_frac((double)verts[i].texcoord.x) * 512.0;
-			double y = pelican_frac((double)verts[i].texcoord.y) * 512.0;
+			double x = pelican_uv_atlas((double)verts[i].texcoord.x);
+			double y = pelican_uv_atlas((double)verts[i].texcoord.y);
 			long w = vert_weld[i];
 
 			wcnt[w]++;
@@ -1478,10 +1511,22 @@ int scenery_pelican_refine_part(
 	}
 	else if (part_role == SCENERY_PELICAN_PART_BAY)
 	{
-		/* Gentle hard-edge rounding on troop bay structural ribs */
-		if (!pelican_add_edge_rounding(verts, vcount, tris, tcount, vert_weld, weld_count, NULL, 0.009, 0.45, step_xyz))
+		/* Keep troop-bay bulkhead, service racks, and door creases razor-crisp
+		 * (matching r6/build.py:389 which restricts hard-edge rounding to exterior hull);
+		 * only gently bevel non-bulkhead structural cabin ribs. */
+		pinned = (unsigned char *)calloc((size_t)weld_count, sizeof(unsigned char));
+		if (!pinned)
 			goto cleanup;
-		if (!pelican_apply_displacement_and_normals(verts, vcount, tris, tcount, vert_weld, weld_count, step_xyz, 0.45, 0.42))
+		for (i = 0; i < vcount; i++)
+		{
+			double x = pelican_uv_atlas((double)verts[i].texcoord.x);
+			double y = pelican_uv_atlas((double)verts[i].texcoord.y);
+			if (x > 350.0 || (x > 155.0 && x < 260.0 && y < 70.0) || (x < 115.0 && y > 440.0))
+				pinned[vert_weld[i]] = 1;
+		}
+		if (!pelican_add_edge_rounding(verts, vcount, tris, tcount, vert_weld, weld_count, pinned, 0.004, 0.25, step_xyz))
+			goto cleanup;
+		if (!pelican_apply_displacement_and_normals(verts, vcount, tris, tcount, vert_weld, weld_count, step_xyz, 0.50, 0.42))
 			goto cleanup;
 	}
 

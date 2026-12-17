@@ -658,12 +658,19 @@ vec3 pt_specular(PtVertex v, vec3 l)
     float nv = max(dot(v.n, v.v), 0.0), nl = max(dot(v.n, l), 0.0);
     if (nl <= 0.0 || nv <= 0.0 || all(equal(max(v.f0, v.f90), vec3(0.0))))
         return vec3(0.0);
+    vec3 h_sum = v.v + l;
+    float h_len2 = dot(h_sum, h_sum);
+    if (!(h_len2 > 1.0e-12))
+        return vec3(0.0);
     float nv_eff = max(nv, 0.05);
-    vec3 h = normalize(v.v + l);
+    vec3 h = h_sum * inversesqrt(h_len2);
     float nh = max(dot(v.n, h), 0.0), alpha = max(v.roughness * v.roughness, 0.001);
     float alpha2 = alpha * alpha, den = (1.0 - nh * nh) + nh * nh * alpha2;
     float vis = 0.5 / max(nl * pt_smith(nv_eff, alpha2) + nv_eff * pt_smith(nl, alpha2), 1.0e-8);
-    return pt_fresnel(v, dot(v.v, h)) * (alpha2 * vis / max(den * den, 1.0e-14));
+    vec3 spec = pt_fresnel(v, dot(v.v, h)) * (alpha2 * vis / max(den * den, 1.0e-14));
+    if (any(isnan(spec)) || any(isinf(spec)))
+        return vec3(0.0);
+    return max(spec, vec3(0.0));
 }
 
 vec3 pt_diffuse_share(PtVertex v, vec3 l)
@@ -1633,14 +1640,29 @@ bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     guide = uvec4(mat.x, 0u, 0u, mat.w);
     v.owner = surf.w;
     float depth = uintBitsToFloat(surf.z);
+    if (!(depth > 0.0) || isnan(depth) || isinf(depth))
+    {
+        words = uvec4(0u);
+        guide = uvec4(0u);
+        return false;
+    }
     vec3 ray_dir = lt2_pixel_ray(pixel, v.owner);
     v.p = pass.camera[0].xyz + ray_dir * depth;
     v.v = -ray_dir;
     v.face = lt2_unfold(unpackSnorm2x16(surf.x));
+    if (any(isnan(v.face)) || any(isinf(v.face)) || !(dot(v.face, v.face) > 1.0e-8))
+        v.face = v.v;
     float fv = dot(v.face, v.v);
     if (fv < 0.0)
         v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
     v.n = lt2_unfold(unpackSnorm2x16(mat.x));
+    if (any(isnan(v.n)) || any(isinf(v.n)) || !(dot(v.n, v.n) > 1.0e-8))
+        v.n = v.face;
+    float nv = dot(v.n, v.v);
+    if (nv <= 0.0)
+        v.n = normalize(v.n + v.v * (0.02 - nv));
+    if (dot(v.n, v.face) <= 0.0)
+        v.n = v.face;
     v.f0 = wf_unpack_u10_rgb(mat.y);
     v.f90 = wf_unpack_u10_rgb(mat.z);
     v.roughness = wf_surf_roughness(surf);
@@ -3341,6 +3363,102 @@ float pt_lamp_target_ris(PtVertex v, vec3 f, vec3 y, uint lamp)
 #ifdef WF_NO_PRIMARY_VIS
 #include "scene_records.glsl"
 #endif
+// Evaluate close-range-safe unshadowed irradiance for a changing light (point/spot/panel/line).
+// Guards lt2_light_point against zero-length normalize NaNs, smoothly softens micro-normal
+// bump-map terminators under point-blank combat lights (spherical/line angular spread), and
+// applies a smooth C1 soft-knee above 16.0 so ultra-close blasts never flatten into binary
+// {0, max} bump speckles or overwhelm RIS weights.
+vec3 wf_eval_changing_irradiance(PtVertex v, Lt2Light l, Lt2LightMore m, vec2 u_uv, out vec3 q_out)
+{
+    int shape = int(l.axis.w + 0.5);
+    bool glowing = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u;
+    bool projectile = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u;
+    bool fp_self_light = lt2_first_person(v.owner) &&
+        (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u &&
+        (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u;
+
+    vec3 nearest = lt2_light_nearest(l, v.p);
+    vec3 to_c = nearest - v.p;
+    float dc2 = dot(to_c, to_c);
+    vec3 centre = l.position.xyz;
+    vec3 q;
+    if (dc2 <= 1.0e-8)
+    {
+        // Guard lt2_light_point's normalize(p - centre) against zero-length NaN when the
+        // emitter center or line axis coincides with the shaded surface point.
+        q = nearest + v.face * 0.02;
+        dc2 = 4.0e-4;
+    }
+    else
+    {
+        q = lt2_light_point(l, m, centre, v.p, u_uv);
+        if (any(isnan(q)) || any(isinf(q)))
+            q = nearest + v.face * 0.02;
+    }
+
+    if (shape == LT2_LIGHT_POINT && (glowing || projectile || fp_self_light))
+    {
+        float h_above = dot(v.face, q - v.p);
+        float min_h = glowing ? min(max(l.extent.x * 0.35, 0.06), 0.35) : 0.05;
+        if (h_above < min_h)
+        {
+            float c_above = dot(v.face, l.position.xyz - v.p);
+            if (c_above + max(l.extent.x, glowing ? 0.15 : 0.08) > 0.0)
+                q += v.face * (min_h - h_above);
+        }
+    }
+    q_out = q;
+
+    vec3 n_eval = v.n;
+    if (shape == LT2_LIGHT_POINT || shape == LT2_LIGHT_LINE)
+    {
+        // Finite-emitter angular spread: as a close combat light (Needler impact, Sentinel
+        // beam, charged Plasma Pistol) approaches a normal-mapped surface, blend v.n smoothly
+        // toward v.face so steep bump valleys stay softly lit instead of hard-clipping to 0.
+        float d_c = sqrt(max(dc2, 1.0e-8));
+        float r_ang = max(l.extent.x, (fp_self_light || glowing || projectile) ? 0.45 : 0.30);
+        float near_t = smoothstep(0.12, 0.80, r_ang / max(d_c, 1.0e-4));
+        if (near_t > 0.0)
+        {
+            vec3 n_mix = mix(v.n, v.face, near_t * 0.80);
+            float n_len2 = dot(n_mix, n_mix);
+            n_eval = n_len2 > 1.0e-8 ? (n_mix * inversesqrt(n_len2)) : v.face;
+        }
+    }
+
+    vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, n_eval);
+    if (any(isnan(e)) || any(isinf(e)))
+        return vec3(0.0);
+    if ((glowing || fp_self_light || projectile) && !(wf_luminance(e) > 0.0) &&
+        (shape == LT2_LIGHT_POINT || shape == LT2_LIGHT_LINE))
+    {
+        vec3 to_q = q - v.p;
+        float dq2 = dot(to_q, to_q);
+        if (dq2 > 1.0e-8 && dot(v.face, to_q) > 0.0)
+        {
+            vec3 n_fb = normalize(mix(n_eval, v.face, 0.85));
+            e = lt2_light_unshadowed(l, m, q, v.p, v.face, n_fb);
+            if (any(isnan(e)) || any(isinf(e)))
+                return vec3(0.0);
+        }
+    }
+    e = max(e, vec3(0.0));
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
+        (shape == LT2_LIGHT_POINT || shape == LT2_LIGHT_LINE))
+    {
+        // Smooth C1 soft-knee on raw per-light irradiance above 16.0 (asymptote 36.0)
+        // so point-blank combat blasts keep smooth tonal rolloff without flattening
+        // micro-normal gradients into a hard plateau or dominating RIS weights by 1000x.
+        float e_lum = wf_luminance(e);
+        if (e_lum > 16.0)
+        {
+            float ex = e_lum - 16.0;
+            e *= (16.0 + ex / (1.0 + ex * (1.0 / 20.0))) / e_lum;
+        }
+    }
+    return e;
+}
+
 #ifdef WF_NEED_RAY_OPS
 bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weight, bool primary,
     bool sampled, inout uint h, inout vec3 diffuse, inout vec3 specular, inout vec2 weapon_light)
@@ -3375,40 +3493,8 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
     if (m.emitter != 0u && m.emitter == v.instance + 1u)
         return false;
 #endif
-    vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, wf_random_pair(h));
-    bool glowing = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u;
-    if (glowing)
-    {
-        // Bias/clip the sampled sphere/disk point above the receiver's geometric horizon so
-        // ground-level plasma detonations brightly illuminate the floor directly underneath
-        // instead of losing ~50% of samples underground (guarded so walls never bleed).
-        float h_above = dot(v.face, q - v.p);
-        float min_h = min(max(l.extent.x * 0.35, 0.06), 0.35);
-        if (h_above < min_h)
-        {
-            float c_above = dot(v.face, l.position.xyz - v.p);
-            if (c_above + max(l.extent.x, 0.15) > 0.0)
-                q += v.face * (min_h - h_above);
-        }
-    }
-    vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
-    if (glowing && !(wf_luminance(e) > 0.0))
-    {
-        // Gentle horizon wrap when the bump normal tilts slightly away from q while the
-        // geometric surface still sees the glowing explosion above its horizon.
-        vec3 to_q = q - v.p;
-        float dq2 = dot(to_q, to_q);
-        if (dq2 > 1.0e-8 && dot(v.face, to_q) > 0.0)
-        {
-            vec3 dq = to_q * inversesqrt(dq2);
-            float wrap_nd = clamp((dot(v.n, dq) + 0.35) / 1.35, 0.0, 1.0);
-            if (wrap_nd > 0.0)
-            {
-                vec3 n_wrap = normalize(mix(v.n, dq, 0.35));
-                e = lt2_light_unshadowed(l, m, q, v.p, v.face, n_wrap) * wrap_nd;
-            }
-        }
-    }
+    vec3 q;
+    vec3 e = wf_eval_changing_irradiance(v, l, m, wf_random_pair(h), q);
     vec3 to = q - origin;
     float d = length(to);
     if (!(wf_luminance(e) > 0.0) || !(d > 0.0))
@@ -4071,35 +4157,9 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
 #endif
     vec4 t1 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(1, r), 0);
     Lt2Light l = Lt2Light(t0, t1, t2, t3);
-    vec3 q = lt2_light_point(l, m, l.position.xyz, v.p, u_uv);
     bool glowing = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u;
-    if (glowing)
-    {
-        float h_above = dot(v.face, q - v.p);
-        float min_h = min(max(l.extent.x * 0.35, 0.06), 0.35);
-        if (h_above < min_h)
-        {
-            float c_above = dot(v.face, l.position.xyz - v.p);
-            if (c_above + max(l.extent.x, 0.15) > 0.0)
-                q += v.face * (min_h - h_above);
-        }
-    }
-    vec3 e = lt2_light_unshadowed(l, m, q, v.p, v.face, v.n);
-    if (glowing && !(wf_luminance(e) > 0.0))
-    {
-        vec3 to_q = q - v.p;
-        float dq2 = dot(to_q, to_q);
-        if (dq2 > 1.0e-8 && dot(v.face, to_q) > 0.0)
-        {
-            vec3 dq = to_q * inversesqrt(dq2);
-            float wrap_nd = clamp((dot(v.n, dq) + 0.35) / 1.35, 0.0, 1.0);
-            if (wrap_nd > 0.0)
-            {
-                vec3 n_wrap = normalize(mix(v.n, dq, 0.35));
-                e = lt2_light_unshadowed(l, m, q, v.p, v.face, n_wrap) * wrap_nd;
-            }
-        }
-    }
+    vec3 q;
+    vec3 e = wf_eval_changing_irradiance(v, l, m, u_uv, q);
     float e_lum = wf_luminance(e);
     vec3 to_l = q - v.p;
     float d2 = dot(to_l, to_l);
@@ -4108,8 +4168,14 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
     vec3 l_dir = to_l * inversesqrt(d2);
     bool allow_spec = (m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u);
     diffuse = e * pt_diffuse_share(v, l_dir);
+    if (any(isnan(diffuse)) || any(isinf(diffuse)))
+        diffuse = vec3(0.0);
+    diffuse = max(diffuse, vec3(0.0));
     specular = allow_spec ? e * wf_unified_specular(v, l_dir, WF_DI_CLASS_CHANGING, false, m.emitter != 0u)
                           : vec3(0.0);
+    if (any(isnan(specular)) || any(isinf(specular)))
+        specular = vec3(0.0);
+    specular = max(specular, vec3(0.0));
     float t = wf_luminance(diffuse + specular);
     if (!(t > 0.0) || isnan(t) || isinf(t))
         return false;

@@ -170,11 +170,47 @@ power unchanged so shading applies the gain exactly once. */
 #include "lt/lt2_light_gain.h"
 static inline float lt2_grid_luminance(const float rgb[4], uint32_t flags)
 {
-	float gain = (flags & LT2_LIGHT_FLASHLIGHT) ? LT2_FLASHLIGHT_GAIN :
-		(flags & LT2_LIGHT_HEADLIGHT) ? LT2_HEADLIGHT_GAIN :
-		(flags & LT2_LIGHT_GLOWING) && !(flags & LT2_LIGHT_PROJECTILE) ? LT2_GLOWING_GAIN : 1.0f;
+	float gain = (flags & LT2_LIGHT_FLASHLIGHT) ? (float)LT2_FLASHLIGHT_GAIN :
+		(flags & LT2_LIGHT_HEADLIGHT) ? (float)LT2_HEADLIGHT_GAIN :
+		(flags & LT2_LIGHT_GLOWING) && !(flags & LT2_LIGHT_PROJECTILE) ? (float)LT2_GLOWING_GAIN : 1.0f;
 
 	return (0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2]) * gain;
+}
+
+/* Effective near-field softening radius squared (world units^2), matching
+lt2_light_unshadowed's smooth 1 / (d^2 + r_eff^2) denominator. */
+static inline float lt2_grid_floor2(int shape, float radius, uint32_t flags)
+{
+	float r = radius > 0.0f ? radius : 0.0f;
+	float r2 = r * r;
+
+	if (shape == LT2_SHAPE_SPOT)
+	{
+		float r_min = (flags & LT2_LIGHT_HEADLIGHT) ? (float)LT2_HEADLIGHT_MIN_RADIUS :
+			(flags & LT2_LIGHT_FLASHLIGHT) ? (float)LT2_FLASHLIGHT_MIN_RADIUS :
+			(float)LT2_SPOT_MIN_RADIUS;
+		float r_eff = r > r_min ? r : r_min;
+		return r_eff * r_eff;
+	}
+	if (shape == LT2_SHAPE_PANEL)
+		return r2 > 1.0e-4f ? r2 : 1.0e-4f;
+	if (flags & LT2_LIGHT_PROJECTILE)
+	{
+		if (r2 < (float)LT2_PROJECTILE_MIN_RADIUS2)
+			r2 = (float)LT2_PROJECTILE_MIN_RADIUS2;
+		if (r2 > (float)LT2_GLOWING_MAX_RADIUS2)
+			r2 = (float)LT2_GLOWING_MAX_RADIUS2;
+		return r2;
+	}
+	if (flags & LT2_LIGHT_GLOWING)
+	{
+		if (r2 < (float)LT2_GLOWING_MIN_RADIUS2)
+			r2 = (float)LT2_GLOWING_MIN_RADIUS2;
+		if (r2 > (float)LT2_GLOWING_MAX_RADIUS2)
+			r2 = (float)LT2_GLOWING_MAX_RADIUS2;
+		return r2;
+	}
+	return r2 > (float)LT2_POINT_MIN_RADIUS2 ? r2 : (float)LT2_POINT_MIN_RADIUS2;
 }
 
 /* an object's self-illuminated triangle this frame (the light list's

@@ -55,14 +55,16 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 #define XGPU_TERRAIN_CLUTTER_TIER_COARSE_SCREE 3u
 
 /* Mathematically pop-free radial distances (world units; 1 wu = 3.048m):
- *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) for every tier -> 0% pop-in guaranteed! */
-#define XGPU_TERRAIN_CLUTTER_GRASS_STEP        0.32f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER   20.00f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO      18.00f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL      12.50f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER    9.50f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO       7.80f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_FULL       5.00f
+ *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) for every tier -> 0% pop-in guaranteed!
+ *   Tier 0 (checkerboard 50% of lattice, larger patches) forms a continuous carpet to ~53m;
+ *   Tier 1 gently enriches density across a wide 40.8m -> 21.3m ramp well ahead of headlights. */
+#define XGPU_TERRAIN_CLUTTER_GRASS_STEP        0.45f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER   19.20f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO      17.40f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL      11.50f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER   15.20f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO      13.40f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_FULL       7.00f
 #define XGPU_TERRAIN_CLUTTER_R_STONE_SCATTER    9.50f
 #define XGPU_TERRAIN_CLUTTER_R_STONE_ZERO       7.60f
 #define XGPU_TERRAIN_CLUTTER_R_STONE_FULL       5.00f
@@ -273,9 +275,9 @@ int xgpu_vulkan_terrain_update_instances(const float eye[3], const float cam_fwd
 #define XGPU_TERRAIN_CLUTTER_TRAIL_MAX 64u
 void xgpu_vulkan_rt_clutter_frame_info(float out_eye[3], float out_bend_spheres[4][4]);
 /* Persistent world-space grass trail stamps (Warthog tire ruts, Ghost hover-jets, boots, blasts)
- * driven from ground-truth physics agents (xgpu_vulkan_sim_world_get) with zero VkPipelineLayout changes. */
-uint32_t xgpu_vulkan_rt_clutter_trails(float out_pos[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4],
-	float out_dir[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4]);
+ * pre-evaluated 1x per clutter instance on CPU into a triple-buffered HitTable word array
+ * (zero per-vertex stamp loop, zero VkPipelineLayout changes). Returns HitTable base word or 0. */
+uint32_t xgpu_vulkan_rt_clutter_trail_word(void);
 
 /* Mode 0 query: returns terrain shader group index [0..XGPU_TERRAIN_MAX_GROUPS-1] or -1 if not displaced terrain. */
 int xgpu_vulkan_terrain_group_for_material(uint32_t material_index, struct xgpu_terrain_draw_group *out);

@@ -6,7 +6,7 @@
 
 layout(early_fragment_tests) in;
 
-layout(set = 3, binding = 2, std140) uniform WorldBlock
+layout(set = 1, binding = 2, std140) uniform WorldBlock
 {
     layout(offset = 3136) vec4 grid0;
 } world_block;
@@ -162,10 +162,13 @@ void main()
         }
 
         float dry_total = clamp(max(blade_dry, inst_dry * 0.92), 0.0, 1.0);
+        // Analytical root contact darkening grounds rasterized blades into soil without needing
+        // grass-on-grass RT self-shadowing while keeping upper blades & sunlit tips crisp.
+        float root_ao = mix(0.68, 1.0, smoothstep(0.0, 0.42, h));
         float tip_lift = mix(
             mix(0.96, 1.15, smoothstep(0.12, 0.95, h)),
             mix(0.94, 1.08, smoothstep(0.12, 0.95, h)),
-            dry_total);
+            dry_total) * root_ao;
         // Live blades keep vibrant emerald backlit chlorophyll glow; dry straw shifts warmer/ochre so
         // thin-blade backlit sun scattering (pt_di_core.glsl) reads as warm golden amber, never neon green.
         vec3 live_tint = mix(vec3(0.96, 1.00, 0.92), vec3(1.06, 1.04, 0.90), h);

@@ -120,6 +120,10 @@ void main()
                 float inv_samples = samples > 0u ? (1.0 / float(samples)) : 0.0;
                 bd = bounce_d * inv_samples;
                 bs = bounce_s * inv_samples;
+                if (any(isnan(bd)) || any(isinf(bd))) bd = vec3(0.0);
+                if (any(isnan(bs)) || any(isinf(bs))) bs = vec3(0.0);
+                bd = max(bd, vec3(0.0));
+                bs = max(bs, vec3(0.0));
                 if (checker_di)
                 {
                     // Wave 72: Pre-combine DI + clamped bounce + rough_fold on active 2x1 checker
@@ -146,11 +150,16 @@ void main()
                         vec3 fold_s = wf_spec_env_albedo(f0_f, f90_f, roughness, max(dot(n_f, v_f), 0.0)) * bd;
                         if (playable)
                             fold_s = wf_gi_clamp_radiance(fold_s, 12.0);
-                        spec_add += fold_s;
+                        if (!any(isnan(fold_s)) && !any(isinf(fold_s)))
+                            spec_add += max(fold_s, vec3(0.0));
                     }
                     uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, wf_di_coord(pixel)).xy;
-                    tot_d = max(wf_unpack_rgb9e5(prim_raw.x) + bd, vec3(0.0));
-                    tot_s = max(wf_unpack_rgb9e5(prim_raw.y) + spec_add, vec3(0.0));
+                    vec3 prim_d = wf_unpack_rgb9e5(prim_raw.x);
+                    vec3 prim_s = wf_unpack_rgb9e5(prim_raw.y);
+                    if (any(isnan(prim_d)) || any(isinf(prim_d))) prim_d = vec3(0.0);
+                    if (any(isnan(prim_s)) || any(isinf(prim_s))) prim_s = vec3(0.0);
+                    tot_d = max(prim_d + bd, vec3(0.0));
+                    tot_s = max(prim_s + spec_add, vec3(0.0));
                     if (any(isnan(tot_d)) || any(isinf(tot_d))) tot_d = vec3(0.0);
                     if (any(isnan(tot_s)) || any(isinf(tot_s))) tot_s = vec3(0.0);
                 }
@@ -417,25 +426,30 @@ void main()
         }
 
         uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, pixel).xy;
-        diffuse = wf_unpack_rgb9e5(prim_raw.x) + bd;
+        vec3 prim_d = wf_unpack_rgb9e5(prim_raw.x);
+        vec3 prim_s = wf_unpack_rgb9e5(prim_raw.y);
+        if (any(isnan(prim_d)) || any(isinf(prim_d))) prim_d = vec3(0.0);
+        if (any(isnan(prim_s)) || any(isinf(prim_s))) prim_s = vec3(0.0);
+        if (any(isnan(bd)) || any(isinf(bd))) bd = vec3(0.0);
+        if (any(isnan(bs)) || any(isinf(bs))) bs = vec3(0.0);
+        diffuse = max(prim_d + max(bd, vec3(0.0)), vec3(0.0));
         if (any(isnan(diffuse)) || any(isinf(diffuse)))
             diffuse = vec3(0.0);
-        diffuse = max(diffuse, vec3(0.0));
 
-        vec3 spec_add = bs;
+        vec3 spec_add = max(bs, vec3(0.0));
         if (need_fold_mat)
         {
             vec3 n = lt2_unfold(unpackSnorm2x16(mat.x));
             vec3 vdir = -lt2_pixel_ray(pixel, owner);
-            vec3 fold_s = wf_spec_env_albedo(f0, f90, roughness, max(dot(n, vdir), 0.0)) * bd;
+            vec3 fold_s = wf_spec_env_albedo(f0, f90, roughness, max(dot(n, vdir), 0.0)) * max(bd, vec3(0.0));
             if (playable)
                 fold_s = wf_gi_clamp_radiance(fold_s, 12.0);
-            spec_add += fold_s;
+            if (!any(isnan(fold_s)) && !any(isinf(fold_s)))
+                spec_add += max(fold_s, vec3(0.0));
         }
-        specular = wf_unpack_rgb9e5(prim_raw.y) + spec_add;
+        specular = max(prim_s + spec_add, vec3(0.0));
         if (any(isnan(specular)) || any(isinf(specular)))
             specular = vec3(0.0);
-        specular = max(specular, vec3(0.0));
     }
 
     if (first_person && playable)

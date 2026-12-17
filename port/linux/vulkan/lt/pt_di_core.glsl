@@ -1415,6 +1415,32 @@ void di_spatial_mis_2tap(PtVertex v, uint count,
     }
 }
 
+// Sanitize and smoothly soft-cap a changing dynamic light's diffuse/specular contribution
+// before adding into accumulated radiance (or packing to RGB9E5) so overlapping close combat
+// blasts never inject NaN/Inf, blow out RGB9E5 shared-exponent precision, or crush sunlight/GI.
+void di_soft_cap_chg(inout vec3 cd, inout vec3 cs)
+{
+    if (any(isnan(cd)) || any(isinf(cd))) cd = vec3(0.0);
+    if (any(isnan(cs)) || any(isinf(cs))) cs = vec3(0.0);
+    cd = max(cd, vec3(0.0));
+    cs = max(cs, vec3(0.0));
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+    {
+        float d_lum = wf_luminance(cd);
+        if (d_lum > 10.0)
+        {
+            float ex = d_lum - 10.0;
+            cd *= (10.0 + ex / (1.0 + ex * (1.0 / 6.0))) / d_lum;
+        }
+        float s_lum = wf_luminance(cs);
+        if (s_lum > 2.5)
+        {
+            float ex = s_lum - 2.5;
+            cs *= (2.5 + ex / (1.0 + ex * (1.0 / 1.5))) / s_lum;
+        }
+    }
+}
+
 // Select changing-light candidates (1P top-3, world 1-ray O(1) Vose-RIS + bounded-variance
 // STBN RR relative to static DI, and deterministic flashlight) without tracing any rays.
 // Packs the winning world RIS shadow ray into 5 uints (ris_pack + ris_fp_self) instead of
@@ -1525,9 +1551,11 @@ bool wf_changing_select(PtVertex v, vec3 origin, ivec2 pixel, uvec3 cell_ex, uin
             }
             if (ris_row != 0xffffffffu)
             {
-                float scale = ris_total / ris_target;
-                vec3 cd = ris_d * scale;
-                vec3 cs = ris_s * scale;
+                // Divide by ris_target before multiplying by ris_total so tiny ris_target
+                // never overflows ris_total / ris_target to +Inf and creates 0 * Inf = NaN.
+                vec3 cd = (ris_d / ris_target) * ris_total;
+                vec3 cs = (ris_s / ris_target) * ris_total;
+                di_soft_cap_chg(cd, cs);
                 vec3 to = ris_q - origin;
                 float d = length(to);
                 if (d > 0.0)
@@ -1544,8 +1572,8 @@ bool wf_changing_select(PtVertex v, vec3 origin, ivec2 pixel, uvec3 cell_ex, uin
                         ris_pack = uvec4(
                             packSnorm2x16(wf_oct_encode(to / d)),
                             floatBitsToUint(reach),
-                            wf_pack_rgb9e5(max(cd, vec3(0.0))),
-                            wf_pack_rgb9e5(max(cs, vec3(0.0))));
+                            wf_pack_rgb9e5(cd),
+                            wf_pack_rgb9e5(cs));
                         ris_fp_self = (ris_flags & WF_UEV_FLAG_FP_SELF) != 0u;
                         ris_slot = 0u;
                         eval_rows.x = ris_row;
@@ -1671,10 +1699,14 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
     {
         int sun_count = lt2_sun_count();
         uint prev_vis = 272u + ((own.seed.x ^ 1u) & 1u) * 2u;
+        // Only cull sun when NEITHER sky NOR direct sun was seen anywhere on the previous frame
+        // (genuinely indoors); probe 1-in-8 rotating tiles so stepping out of shadow or turning
+        // toward a sunlit cliff (e.g. a30 bridge overlook) detects sunlight immediately.
         bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
             pass.size.w == 0 && pass.history.x > 0.0 &&
+            lt2_buffers[WF_BUF_COUNTS].words[prev_vis] == 0u &&
             lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
-            ((((swz_wg.x & 7u) + ((swz_wg.y & 7u) << 3u) + own.seed.x) & 63u) != 0u);
+            ((((swz_wg.x & 3u) + ((swz_wg.y & 1u) << 2u) + own.seed.x) & 7u) != 0u);
         if (sun_count > 0 && !indoor_cull_sun)
         {
             bool any_sun_facing = false;
@@ -1834,8 +1866,10 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
                         }
                     }
                 }
-                diffuse += ld;
-                specular += ls;
+                if (!any(isnan(ld)) && !any(isinf(ld)))
+                    diffuse += max(ld, vec3(0.0));
+                if (!any(isnan(ls)) && !any(isinf(ls)))
+                    specular += max(ls, vec3(0.0));
             }
             else
             {
@@ -1948,6 +1982,17 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
                 continue;
             if (!is_fl)
                 transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
+            if (is_fl)
+            {
+                if (any(isnan(cd)) || any(isinf(cd))) cd = vec3(0.0);
+                if (any(isnan(cs)) || any(isinf(cs))) cs = vec3(0.0);
+                cd = max(cd, vec3(0.0));
+                cs = max(cs, vec3(0.0));
+            }
+            else
+            {
+                di_soft_cap_chg(cd, cs);
+            }
             vec3 to = light.y_or_dir - origin;
             float d = length(to);
             if (!(d > 0.0))
@@ -1965,8 +2010,8 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
                 bool fp_self = (light.flags & WF_UEV_FLAG_FP_SELF) != 0u;
                 lt2_buffers[WF_BUF_HITS].words[hb + 0u] = packSnorm2x16(wf_oct_encode(to / d));
                 lt2_buffers[WF_BUF_HITS].words[hb + 1u] = floatBitsToUint(reach);
-                lt2_buffers[WF_BUF_HITS].words[hb + 2u] = wf_pack_rgb9e5(max(cd, vec3(0.0)));
-                lt2_buffers[WF_BUF_HITS].words[hb + 3u] = wf_pack_rgb9e5(max(cs, vec3(0.0)));
+                lt2_buffers[WF_BUF_HITS].words[hb + 2u] = wf_pack_rgb9e5(cd);
+                lt2_buffers[WF_BUF_HITS].words[hb + 3u] = wf_pack_rgb9e5(cs);
                 lt2_buffers[WF_BUF_HITS].words[hb + 4u] = (row & 0xFFFFu) | ((v.owner & 0xFFFFu) << 16u);
                 lt2_buffers[WF_BUF_HITS].words[hb + 5u] = (is_fl ? 3u : 2u) | (fp_self ? 4u : 0u);
                 n_vis++;
@@ -2080,6 +2125,10 @@ void di_record_saw_sky(bool saw_sky)
     {
         lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
         lt2_buffers[WF_BUF_COUNTS].words[curr_vis] = 1u;
+        // Outdoor views with primary sky visible on screen must never latch host sun_absent
+        // while walking through shade (prevents delayed cliff sunlight pop-in on a30).
+        if (lt2_sun_count() > 0)
+            lt2_buffers[WF_BUF_COUNTS].words[13] = 1u;
     }
 }
 

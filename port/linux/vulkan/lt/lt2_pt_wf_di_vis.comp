@@ -113,8 +113,10 @@ void main()
                 // Base carry slot (already-verified own_verified_clear DI radiance): zero ray trace.
                 if (!is_di && kind == 0u)
                 {
-                    diffuse += ld;
-                    specular += ls;
+                    if (!any(isnan(ld)) && !any(isinf(ld)))
+                        diffuse += max(ld, vec3(0.0));
+                    if (!any(isnan(ls)) && !any(isinf(ls)))
+                        specular += max(ls, vec3(0.0));
                     continue;
                 }
             }
@@ -171,6 +173,16 @@ void main()
 #endif
             }
 
+            if (any(isnan(through)) || any(isinf(through)))
+                through = vec3(0.0);
+            through = max(through, vec3(0.0));
+            vec3 add_d = ld * through;
+            vec3 add_s = ls * through;
+            if (any(isnan(add_d)) || any(isinf(add_d))) add_d = vec3(0.0);
+            if (any(isnan(add_s)) || any(isinf(add_s))) add_s = vec3(0.0);
+            add_d = max(add_d, vec3(0.0));
+            add_s = max(add_s, vec3(0.0));
+
             if (is_di)
             {
                 bool vis_hit = wf_luminance(through) > 0.0;
@@ -207,8 +219,8 @@ void main()
                         uint ry = clear_all ? w5 : (w5 & ~WF_DI_PACK_VERIFIED);
                         imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(w4, ry, 0u, 0u));
                     }
-                    diffuse += ld * through;
-                    specular += ls * through;
+                    diffuse += add_d;
+                    specular += add_s;
                 }
                 else
                 {
@@ -220,20 +232,20 @@ void main()
                 if (wf_luminance(through) > 0.0)
                 {
                     saw_sun = true;
-                    diffuse += ld * through;
-                    specular += ls * through;
+                    diffuse += add_d;
+                    specular += add_s;
                 }
             }
             else if (kind == 2u)
             {
-                chg_d += ld * through;
-                chg_s += ls * through;
+                chg_d += add_d;
+                chg_s += add_s;
                 had_chg = true;
             }
             else
             {
-                fl_d += ld * through;
-                fl_s += ls * through;
+                fl_d += add_d;
+                fl_s += add_s;
             }
         }
 
@@ -258,11 +270,17 @@ void main()
             if (had_chg && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
             {
                 float d_lum = wf_luminance(chg_d);
-                if (d_lum > 16.0)
-                    chg_d *= 16.0 / d_lum;
+                if (d_lum > 10.0)
+                {
+                    float ex = d_lum - 10.0;
+                    chg_d *= (10.0 + ex / (1.0 + ex * (1.0 / 6.0))) / d_lum;
+                }
                 float s_lum = wf_luminance(chg_s);
-                if (s_lum > 4.0)
-                    chg_s *= 4.0 / s_lum;
+                if (s_lum > 2.5)
+                {
+                    float ex = s_lum - 2.5;
+                    chg_s *= (2.5 + ex / (1.0 + ex * (1.0 / 1.5))) / s_lum;
+                }
             }
             chg_d += fl_d;
             chg_s += fl_s;

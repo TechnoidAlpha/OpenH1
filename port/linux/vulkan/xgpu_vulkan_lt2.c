@@ -4266,7 +4266,7 @@ static void pt_sun_vis_poll(const struct xgpu_vulkan_lt2_frame *frame, int frame
 
 			if (data)
 			{
-				if (data[13] != 0u)
+				if (data[12] != 0u || data[13] != 0u)
 					pt.sun_absent_frames = 0;
 				else if (pt.sun_absent_frames < 100)
 					pt.sun_absent_frames++;
@@ -4300,7 +4300,7 @@ static void pt_sun_vis_poll(const struct xgpu_vulkan_lt2_frame *frame, int frame
 			float inv = 1.0f / flen;
 			float dot_f = (fwd[0] * pt.sun_fwd_prev[0] + fwd[1] * pt.sun_fwd_prev[1] + fwd[2] * pt.sun_fwd_prev[2]) * inv;
 
-			if (dx * dx + dy * dy + dz * dz > 0.04f || dot_f < 0.998f)
+			if (dx * dx + dy * dy + dz * dz > 1.0e-4f || dot_f < 0.9995f)
 				cam_moved = 1;
 			pt.sun_fwd_prev[0] = fwd[0] * inv;
 			pt.sun_fwd_prev[1] = fwd[1] * inv;
@@ -4311,7 +4311,7 @@ static void pt_sun_vis_poll(const struct xgpu_vulkan_lt2_frame *frame, int frame
 		pt.sun_cam_prev[2] = frame->pass->camera[0][2];
 	}
 	{
-		uint32_t mask = cam_moved ? 15u : 127u;
+		uint32_t mask = cam_moved ? 3u : 31u;
 		int want_probe = (pt.sun_absent_frames < 3) || ((pt.sun_probe_frame & mask) == 0u);
 
 		pt.sun_probe_frame++;

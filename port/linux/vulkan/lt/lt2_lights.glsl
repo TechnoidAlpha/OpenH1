@@ -316,7 +316,9 @@ float lt2_range_window(float d, float range)
 {
     if (range <= 0.0)
         return 1.0;
-    float x = d / range, w = clamp(1.0 - x * x * x * x, 0.0, 1.0);
+    if (d >= range)
+        return 0.0;
+    float x = d / range, x2 = x * x, w = clamp(1.0 - x2 * x2, 0.0, 1.0);
     return w * w;
 }
 
@@ -372,15 +374,26 @@ float lt2_light_box_d2(Lt2Light l, vec3 low, vec3 high)
     return dot(q - b, q - b);
 }
 
+// Numerically stable asinh(x) = sign(x) * ln(|x| + sqrt(x^2 + 1)): avoids catastrophic
+// FP32 cancellation and log(0) = -Inf -> NaN when x is large and negative.
+float lt2_asinh(float x)
+{
+    float ax = abs(x);
+    float r = log(ax + sqrt(ax * ax + 1.0));
+    return x < 0.0 ? -r : r;
+}
+
 // a line light's light at p as E / pi, unshadowed and before its window: its emission along it P / 2h (1 + k s / h), s
 // from its middle, k its ramp (extent.w, -1 to 1: a beam hottest at its foot and thinning as it rises; its power P
 // whatever k is), each piece a point, cos / d^2 integrated exactly over it, the cosine toward shaded, the part behind
 // the geometric normal's plane cut off (the segment's points relative to p, v + t u: v from p square to the axis, t
-// along it, s = t - along; n.(v + t u) > 0 the part in front). The axis's distance floored by the emitter's body
-// (extent.x) as a sphere's is. Its limit as h goes to 0 is a point's cos / d^2: the same light, made long
+// along it, s = t - along; n.(v + t u) > 0 the part in front). The axis's distance softened smoothly by the emitter's
+// body (extent.x). Its limit as h goes to 0 is a point's cos / d^2: the same light, made long
 float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
 {
     vec3 u = l.axis.xyz, c = l.position.xyz - p;
+    if (dot(u, u) < 1.0e-12)
+        return 0.0;
     float h = max(l.extent.z, 1.0e-4), along = dot(c, u);
     vec3 v = c - along * u;
     float t0 = along - h, t1 = along + h, nv = dot(n, v), nu = dot(n, u);
@@ -396,13 +409,14 @@ float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
         return 0.0;
     if (!(t1 > t0))
         return 0.0;
-    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), d = sqrt(d2);
+    float r2_line = max(l.extent.x * l.extent.x, 1.0e-4);
+    float d2 = dot(v, v) + r2_line, d = sqrt(d2);
     float r0 = sqrt(d2 + t0 * t0), r1 = sqrt(d2 + t1 * t1), a = dot(shaded, v), b = dot(shaded, u);
     float k = clamp(l.extent.w, -1.0, 1.0);
     // (of (a + b t) / (d2 + t^2)^(3/2) from t0 to t1, by t^0, t^1, t^2: i0 = t / (d2 r), i1 = -1 / r,
     // i2 = asinh(t / d) - t / r)
     float i0 = t1 / (d2 * r1) - t0 / (d2 * r0), i1 = 1.0 / r0 - 1.0 / r1;
-    float i2 = asinh(t1 / d) - asinh(t0 / d) - t1 / r1 + t0 / r0;
+    float i2 = lt2_asinh(t1 / d) - lt2_asinh(t0 / d) - t1 / r1 + t0 / r0;
     float e = (1.0 - k * along / h) * (a * i0 + b * i1) + (k / h) * (a * i1 + b * i2);
     return max(e, 0.0) / (2.0 * h);
 }
@@ -414,10 +428,13 @@ float lt2_line_light(Lt2Light l, vec3 p, vec3 n, vec3 shaded)
 vec3 lt2_line_peak(Lt2Light l, vec3 p, vec3 n)
 {
     vec3 u = l.axis.xyz, c = l.position.xyz - p;
+    if (dot(u, u) < 1.0e-12)
+        return l.position.xyz;
     float h = max(l.extent.z, 1.0e-4), along = dot(c, u);
     vec3 v = c - along * u;
-    float d2 = max(dot(v, v), max(l.extent.x * l.extent.x, 1.0e-8)), a = dot(n, v), b = dot(n, u);
-    float t = 2.0 * b * d2 / max(3.0 * a + sqrt(9.0 * a * a + 8.0 * b * b * d2), 1.0e-8);
+    float d2 = dot(v, v) + max(l.extent.x * l.extent.x, 1.0e-4), a = dot(n, v), b = dot(n, u);
+    float denom = 3.0 * a + sqrt(max(9.0 * a * a + 8.0 * b * b * d2, 0.0));
+    float t = denom > 1.0e-8 ? (2.0 * b * d2 / denom) : (b > 0.0 ? along + h : along - h);
     float t0 = along - h, t1 = along + h;
     if (abs(b) > 1.0e-6)
     {
@@ -451,8 +468,8 @@ vec3 lt2_light_gel(Lt2Light l, Lt2LightMore m, vec3 p)
     }
     // (the flashlight's gel from where the game projects it, behind the eye, as the cookie is: its lamp is its emitter)
     vec3 v = p - ((m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? m.gel_origin : l.position.xyz);
-    vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.y) - 1)], vec3(dot(v, f), dot(v, m.left),
-        dot(v, m.up)), 0.0).rgb;
+    vec3 gel_dir = dot(v, v) > 1.0e-12 ? vec3(dot(v, f), dot(v, m.left), dot(v, m.up)) : vec3(1.0, 0.0, 0.0);
+    vec3 c = textureLod(lt2_gel_cubes[nonuniformEXT(int(l.extent.y) - 1)], gel_dir, 0.0).rgb;
     return pow(max(c, vec3(0.0)), vec3(2.2));
 }
 
@@ -475,7 +492,9 @@ vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
         centre += l.axis.xyz * clamp(dot(p - centre, l.axis.xyz), -l.extent.z, l.extent.z);
     if (int(l.axis.w) == LT2_LIGHT_POINT || int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
     {
-        vec3 w = normalize(p - centre);
+        vec3 to_p = p - centre;
+        float len2 = dot(to_p, to_p);
+        vec3 w = len2 > 1.0e-12 ? to_p * inversesqrt(len2) : vec3(0.0, 0.0, 1.0);
         vec3 a = normalize(abs(w.z) < 0.9 ? cross(w, vec3(0.0, 0.0, 1.0)) : cross(w, vec3(1.0, 0.0, 0.0)));
         return centre + a * disk.x + cross(w, a) * disk.y;
     }
@@ -495,32 +514,48 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
         return lit > 0.0 ? l.colour.rgb * lit : vec3(0.0);
     }
     vec3 to = q - p;
-    float d2 = max(dot(to, to), 1.0e-8), d = sqrt(d2);
-    vec3 dir = to / d;
+    float d2 = dot(to, to);
+    if (!(d2 > 1.0e-12))
+        return vec3(0.0);
+    float inv_d = inversesqrt(d2);
+    float d = d2 * inv_d;
+    vec3 dir = to * inv_d;
     float window = lt2_range_window(d, l.position.w);
     float fl = dot(n, dir);
     if (fl <= 0.0 || window <= 0.0)
         return vec3(0.0);
-    int shape = int(l.axis.w);
-    float r2 = l.extent.x * l.extent.x, e = dot(l.axis.xyz, -dir), profile;
+    int shape = int(l.axis.w + 0.5);
+    float r = max(l.extent.x, 0.0), r2 = r * r, e = dot(l.axis.xyz, -dir), profile;
     if (shape == LT2_LIGHT_SPOT)
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e / max(d2, r2);
+        // Physical finite-aperture attenuation 1 / (d^2 + r_eff^2) (Lagarde/Frostbite):
+        // preserves 96-99% long-range beam throw while preventing point-blank HDR whiteouts.
+        float r_min = (m.flags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_MIN_RADIUS :
+            (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_MIN_RADIUS :
+            LT2_SPOT_MIN_RADIUS;
+        float r_eff = max(r, r_min);
+        profile = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e / (d2 + r_eff * r_eff);
     }
     else if (shape == LT2_LIGHT_PANEL)
     {
         if (e <= 0.0)
             return vec3(0.0);
-        profile = e * r2 / (r2 + d2);
+        profile = e * r2 / max(r2 + d2, 1.0e-8);
     }
     else
     {
-        // Cap softening radius on expanding explosion/fireball emitters so large fireballs
-        // don't crush near-field irradiance by 4-10x.
-        float r2_soft = (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ? min(r2, 0.25) : r2;
-        profile = 1.0 / max(d2, r2_soft);
+        // Smooth finite-radius attenuation 1 / (d^2 + r2_eff): eliminates 1/d^2 singularities
+        // when projectiles/sparks sit centimeters from geometry, while capping expanding
+        // fireball radius so detonations stay punchy. Check PROJECTILE before GLOWING because
+        // Halo sets GLOWING on projectiles with visible_radius > 0.
+        float r2_eff = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u ?
+            clamp(r2, LT2_PROJECTILE_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+            (m.flags & LT2_LIGHT_FLAG_GLOWING) != 0u ?
+            clamp(r2, LT2_GLOWING_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+            max(r2, LT2_POINT_MIN_RADIUS2);
+        profile = 1.0 / (d2 + r2_eff);
     }
     // Tame grazing bump-map shadow terminator when shaded != geometric normal n (identity when shaded == n).
     float cos_l = mix(fl, max(dot(shaded, dir), 0.0), smoothstep(0.02, 0.35, fl));

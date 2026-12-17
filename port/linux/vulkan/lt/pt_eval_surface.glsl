@@ -634,10 +634,10 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                 {
                     uint bump_slot = table.words[ev_at + 6u];
                     vec2 bst = c.st[COORD_BUMP], bdx = c.dx[COORD_BUMP], bdy = c.dy[COORD_BUMP];
-                    if (dot(bdx, bdx) + dot(bdy, bdy) > 0.0)
+                    if (bump_slot != 0u && dot(bdx, bdx) + dot(bdy, bdy) > 0.0)
                     {
-                        vec4 bx_t = eval_texel(bump_slot, bst + bdx, bdx, bdy, false);
-                        vec4 by_t = eval_texel(bump_slot, bst + bdy, bdx, bdy, false);
+                        vec4 bx_t = eval_texel_normal(bump_slot, bst + bdx, bdx, bdy, false);
+                        vec4 by_t = eval_texel_normal(bump_slot, bst + bdy, bdx, bdy, false);
                         vec3 bx_v = tbn * (2.0 * bx_t.rgb - 1.0);
                         vec3 by_v = tbn * (2.0 * by_t.rgb - 1.0);
                         vec3 nx = dot(bx_v, bx_v) > 1.0e-8 ? normalize(bx_v) : geo_n;
@@ -648,9 +648,9 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                     bool need_bvar = pt_native
                         ? (pm.curated_r >= 0.0)
                         : ((ev_bits & EVAL_REFLECTION) == 0u && !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0));
-                    if (need_bvar)
+                    if (need_bvar && bump_slot != 0u)
                     {
-                        vec4 bc_t = eval_texel(bump_slot, bst, bdx, bdy, false);
+                        vec4 bc_t = eval_texel_normal(bump_slot, bst, bdx, bdy, false);
                         env_bump_var = bump_variance(bc_t);
                     }
                 }
@@ -787,7 +787,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
         float spec_mask = m.mask;
         if (mr.has_relief)
         {
-            float mirror_keep = smoothstep(0.84, 0.96, mr.b2.r);
+            float mirror_keep = smoothstep(0.84, 0.96, mr.mp_tex.r);
             float cav = mix(mr.cavity, 1.0, mirror_keep);
             m.diffuse *= cav;
             m.specular *= mix(1.0, cav, 0.65);
@@ -822,9 +822,9 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                 vec2 dux0 = duv_dx * base_scale, duy0 = duv_dy * base_scale;
                 if (dot(dux0, dux0) + dot(duy0, duy0) > 0.0)
                 {
-                    vec3 nc = (eval_texel(normal_slot, uv0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
-                    vec3 nx_t = (eval_texel(normal_slot, uv0 + dux0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
-                    vec3 ny_t = (eval_texel(normal_slot, uv0 + duy0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+                    vec3 nc = (eval_texel_normal(normal_slot, uv0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+                    vec3 nx_t = (eval_texel_normal(normal_slot, uv0 + dux0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+                    vec3 ny_t = (eval_texel_normal(normal_slot, uv0 + duy0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
                     vec3 vc = tbn[0] * nc.x - tbn[1] * nc.y + tbn[2] * max(nc.z, 0.001);
                     vec3 vx = tbn[0] * nx_t.x - tbn[1] * nx_t.y + tbn[2] * max(nx_t.z, 0.001);
                     vec3 vy = tbn[0] * ny_t.x - tbn[1] * ny_t.y + tbn[2] * max(ny_t.z, 0.001);
@@ -897,7 +897,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                 sc_in.px = max(length(dpx), length(dpy));
                 sc_in.ground_h = 1.0e6;
                 sc_in.b0 = mr.b0;
-                sc_in.b2 = mr.b2;
+                sc_in.b2 = mr.mp_tex;
                 sc_in.orm = mr.orm_tex;
                 sc_in.raw_diffuse = max(raw_model_diffuse, vec3(0.0));
                 sc_in.diffuse = max(m.diffuse, vec3(0.0));
@@ -905,8 +905,8 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                 sc_in.grazing = m.grazing;
                 sc_in.emission = m.emission;
                 sc_in.roughness = float(primary_share_byte(mr.roughness)) * (1.0 / 255.0);
-                sc_in.b2_mask = mr.b2.r;
-                sc_in.b2_detail = mr.b2.b;
+                sc_in.b2_mask = mr.mp_tex.r;
+                sc_in.b2_detail = mr.mp_tex.b;
                 sc_in.ill_rgb = vec3(0.0);
 
                 ScenerySurfaceOut sc_out;

@@ -1,9 +1,9 @@
 #version 460
 
-// Layer 3: Mode 0 hardware instanced raster vertex shader for TLAS-instanced 3D opaque micro-clutter
-// prototypes (lush meadow grass carpet, tall seed-head tufts, weathered desert scree/gravel, coastal shells).
-// Pulls prototype vertices + per-instance rigid (s * R) transform & packed_tint directly from HitTable
-// (set 4, binding 0) so rasterized primary geometry matches RT acceleration structures bit-for-bit.
+// Layer 3: Mode 0 hardware instanced raster vertex shader for 3D opaque micro-clutter prototypes
+// (lush meadow grass carpet, tall seed-head tufts, weathered desert scree/gravel, coastal shells).
+// Pulls prototype vertices, per-instance rigid (s * R) transform, packed_tint, and 1x-per-instance
+// pre-evaluated persistent physics trails directly from HitTable (set 3, binding 0 in host_pass_layout).
 
 layout(set = 0, binding = 0, std140) uniform ClutterConstants
 {
@@ -16,9 +16,7 @@ layout(set = 0, binding = 0, std140) uniform ClutterConstants
     vec4 cam_eye_time;      // xyz = live camera eye (world), w = monotonic elapsed time (seconds)
     vec4 bend_spheres[4];   // xyz = world center (ground-truth wheels/feet/hover jets), w = radius (0 = off)
     vec4 fade_params;       // x = biome wind amplitude, yzw = reserved
-    vec4 trail_meta;        // x = active persistent trail stamp count [0..64]
-    vec4 trail_pos[64];     // xyz = world position, w = radius (wu)
-    vec4 trail_dir[64];     // xy = unit travel dir, z = strength [0..1], w = 1 if radial blast/boot
+    uvec4 trail_meta;       // x = HitTable per-instance packed trail base word (0 = inactive), yzw = reserved
 } cc;
 
 layout(set = 0, binding = 1, std140) uniform Draw
@@ -29,7 +27,7 @@ layout(set = 0, binding = 1, std140) uniform Draw
     layout(offset = 1156) float depth_bias;
 } draw;
 
-layout(set = 4, binding = 0, std430) readonly buffer HitTable
+layout(set = 3, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
 } table;
@@ -119,9 +117,9 @@ void main()
         float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
         float grow;
         if (tier == 0u)
-            grow = smoothstep(18.00, 12.50, cam_d);      // Tier 0: Coarse persistent grass (54.9m -> 38.1m)
+            grow = smoothstep(17.40, 11.50, cam_d);      // Tier 0: Coarse persistent grass (53.0m -> 35.1m)
         else if (tier == 1u)
-            grow = smoothstep(7.80, 5.00, cam_d);        // Tier 1: Fine infill grass (23.8m -> 15.2m)
+            grow = smoothstep(13.40, 7.00, cam_d);       // Tier 1: Fine infill grass (40.8m -> 21.3m)
         else if (tier == 2u)
             grow = smoothstep(7.60, 5.00, cam_d);        // Tier 2: Fine stones / shells (23.2m -> 15.2m)
         else
@@ -144,42 +142,23 @@ void main()
         lpos.xy *= mix(is_grass ? 0.45 : 0.35, 1.0, grow);
 
         // Persistent World-Space Physics Grass Trails (Warthog 4-tire ruts, Ghost hover-jets,
-        // Spartan boot paths, grenade blast craters) via L1-cached UBO stamp ring — zero VkPipelineLayout changes.
+        // Spartan boot paths, grenade blast craters): pre-evaluated 1x per instance on CPU and
+        // read in a single L1-cached HitTable word fetch (zero per-vertex stamp loop!).
         vec2 sim_bend = vec2(0.0);
         float sim_flatten = 0.0;
         float h = clamp(uv.x, 0.0, 1.0);
         float h_w = h * (0.45 + 0.55 * h);
         float grown_lz = lpos.z;
-        int n_trails = min(int(cc.trail_meta.x + 0.5), 64);
-        if (is_grass && n_trails > 0)
+        if (is_grass && cc.trail_meta.x != 0u)
         {
-            for (int ti = 0; ti < n_trails; ++ti)
+            uint trail_pk = table.words[cc.trail_meta.x + uint(gl_InstanceIndex)];
+            if (trail_pk != 0u)
             {
-                vec4 tp = cc.trail_pos[ti];
-                vec4 td = cc.trail_dir[ti];
-                vec2 dv = inst_pos.xy - tp.xy;
-                float r = tp.w;
-                float d2 = dot(dv, dv);
-                if (d2 < r * r && abs(inst_pos.z - tp.z) < 1.35)
-                {
-                    float d = sqrt(d2);
-                    float w = 1.0 - d / max(r, 1.0e-4);
-                    w = w * w * (3.0 - 2.0 * w) * td.z;
-                    if (w > 1.0e-4)
-                    {
-                        sim_flatten = max(sim_flatten, w);
-                        vec2 out_dir = (d > 1.0e-4) ? (dv / d) : vec2(1.0, 0.0);
-                        vec2 bdir = (td.w > 0.5) ? out_dir : normalize(td.xy + 0.35 * out_dir + vec2(1.0e-5, 0.0));
-                        sim_bend += bdir * w;
-                    }
-                }
+                sim_bend = unpackSnorm4x8(trail_pk).xy;
+                sim_flatten = unpackUnorm4x8(trail_pk).z;
+                if (sim_flatten > 1.0e-3 && h_w > 1.0e-5)
+                    lpos.z *= mix(1.0, 0.24, sim_flatten * h_w);
             }
-            sim_flatten = clamp(sim_flatten, 0.0, 1.0);
-            float blen = length(sim_bend);
-            if (blen > 1.0)
-                sim_bend /= blen;
-            if (sim_flatten > 1.0e-3 && h_w > 1.0e-5)
-                lpos.z *= mix(1.0, 0.24, sim_flatten * h_w);
         }
 
         vec4 lp4 = vec4(lpos, 1.0);

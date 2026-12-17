@@ -883,9 +883,12 @@ void main()
             {
                 int sun_count = lt2_sun_count();
                 uint prev_vis = 272u + ((own.seed.x ^ 1u) & 1u) * 2u;
+                uint sun_tile = ((uint(pixel.x) >> 3u) * 73856093u) ^ ((uint(pixel.y) >> 3u) * 19349663u);
                 bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
                     pass.size.w == 0 && pass.history.x > 0.0 &&
-                    lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u;
+                    lt2_buffers[WF_BUF_COUNTS].words[prev_vis] == 0u &&
+                    lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
+                    ((sun_tile + own.seed.x) & 7u) != 0u;
                 if (sun_count > 0 && !indoor_cull_sun)
                 {
                     sun_slots = uint(sun_count);
@@ -1140,9 +1143,12 @@ void main()
             {
                 int sun_count = lt2_sun_count();
                 uint prev_vis = 272u + ((own.seed.x ^ 1u) & 1u) * 2u;
+                uint sun_tile = ((uint(pixel.x) >> 3u) * 73856093u) ^ ((uint(pixel.y) >> 3u) * 19349663u);
                 bool indoor_cull_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
                     pass.size.w == 0 && pass.history.x > 0.0 &&
-                    lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u;
+                    lt2_buffers[WF_BUF_COUNTS].words[prev_vis] == 0u &&
+                    lt2_buffers[WF_BUF_COUNTS].words[prev_vis + 1u] == 0u &&
+                    ((sun_tile + own.seed.x) & 7u) != 0u;
                 if (sun_count > 0 && !indoor_cull_sun)
                 {
                     float cam_dist = length(pass.camera[0].xyz - v.p);

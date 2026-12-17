@@ -69,7 +69,7 @@ auto, asked every 2 s, finds it once the game's window is. Windows and Android s
 
 HALO_VULKAN_VALIDATION=1 turns on the validation layers and logs their
 messages (the layers must be installed, or found through VK_ADD_LAYER_PATH).
-The pipeline cache is $XDG_CACHE_HOME/openh1/vulkan_pipelines_<vendor>_<device>_<driver>_<uuid>.bin
+The pipeline cache is $XDG_CACHE_HOME/openh1/vulkan_pipelines_<vendor>_<device>_<driver>_<uuid>_s<schema>.bin
 (or ~/.cache's; on Windows %LOCALAPPDATA%\OpenH1's); HALO_VULKAN_PIPELINE_CACHE
 names another file, or none (empty).
 */
@@ -424,7 +424,8 @@ static const char *astc_folder(char *folder, size_t size)
 }
 
 /* whether a cache directory entry is a Vulkan pipeline cache file
-(vulkan_pipelines.bin or vulkan_pipelines_<vendor>_<device>_<driver>_<uuid>.bin) */
+(vulkan_pipelines.bin, vulkan_pipelines_<vendor>_<device>_<driver>_<uuid>.bin,
+or vulkan_pipelines_<vendor>_<device>_<driver>_<uuid>_s<schema>.bin) */
 static int is_pipeline_cache_file(const char *name)
 {
 	size_t len = strlen(name);

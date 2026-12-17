@@ -70,6 +70,11 @@ work recorded so far and returns its number, xgpu_vulkan_wait waits for it.
 /* depth kept reversed (above) */
 #define XGPU_VULKAN_REVERSED_DEPTH 1
 
+/* Explicit pipeline cache schema version mixed into pipeline_cache_schema_hash().
+Bump whenever pipeline/descriptor layout semantics change in a way not already
+reflected by the per-binding layout metadata hashed in layouts_make(). */
+#define XGPU_VULKAN_PIPELINE_CACHE_SCHEMA_VERSION 1u
+
 /* ---------- the core's life */
 
 struct xgpu_hdr_frame;
@@ -618,6 +623,18 @@ enum
 	XGPU_VULKAN_CLASS_POINTS, XGPU_VULKAN_CLASS_LINES, XGPU_VULKAN_CLASS_TRIANGLES,
 };
 
+/* Which VkPipelineLayout a graphics pipeline uses.
+XGPU_VULKAN_LAYOUT_GAME is the Xbox D3D8 graphics layout (draw, textures,
+input/empty, occlusion, optional rt_hit). XGPU_VULKAN_LAYOUT_HOST_PASS is the
+dedicated lightweight layout for host-owned G-buffer passes (terrain_clutter,
+future GPU-indirect/surface_sim passes) so adding host-pass bindings never
+invalidates game pipelines. */
+enum xgpu_vulkan_pipeline_layout_kind
+{
+	XGPU_VULKAN_LAYOUT_GAME = 0,
+	XGPU_VULKAN_LAYOUT_HOST_PASS = 1
+};
+
 /* What a pipeline bakes in: the shaders, the vertex layout and the
 pipeline key's fixed-function fields (xgpu_backend.h's XGPU_* values,
 named as struct xgpu_pipeline_key names them), and the targets' formats
@@ -669,6 +686,8 @@ struct xgpu_vulkan_pipeline_description
 	masks; each of extra_added's bits added to (source and destination
 	factors one, the operation add) */
 	uint8_t motion_blended, extra_blended, extra_added;
+	/* enum xgpu_vulkan_pipeline_layout_kind (default 0: XGPU_VULKAN_LAYOUT_GAME) */
+	uint8_t layout_kind;
 };
 
 /* the pipeline of a description, made the first time; VK_NULL_HANDLE if it
@@ -916,6 +935,13 @@ the input attachment is binding 0) */
 /* (where the device has ray queries) what their hits read: the hit table
 (a storage buffer) and the textures' slots (xgpu_vulkan_rt.c) */
 #define XGPU_VULKAN_SET_RT_HITS 4
+/* Dedicated lightweight pipeline layout set indices for XGPU_VULKAN_LAYOUT_HOST_PASS:
+set 0 = draw_layout (compatible with XGPU_VULKAN_LAYOUT_GAME set 0),
+set 1 = occlusion_layout, set 2 = host_pass_ext_layout, set 3 = rt_hit_layout (optional) */
+#define XGPU_VULKAN_HOST_SET_DRAW 0
+#define XGPU_VULKAN_HOST_SET_OCCLUSION 1
+#define XGPU_VULKAN_HOST_SET_EXT 2
+#define XGPU_VULKAN_HOST_SET_RT_HITS 3
 #define XGPU_VULKAN_BINDING_RT_HIT_TABLE 0
 #define XGPU_VULKAN_BINDING_RT_HIT_TEXTURES 1
 #define XGPU_VULKAN_BINDING_WORLD_SDF 1
