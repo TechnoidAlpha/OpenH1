@@ -119,6 +119,7 @@ static struct
 	struct xgpu_vulkan_buffer *count_buf;
 	struct xgpu_vulkan_buffer *blank_relief_buf;
 	struct xgpu_vulkan_buffer *blank_pt_mat_buf;
+	struct xgpu_vulkan_buffer *blank_pbr_mat_buf;
 	int logged_mode;
 } prim;
 
@@ -179,7 +180,7 @@ static int prim_init(void)
 {
 	struct xgpu_vulkan_fsr_device dev;
 	struct xgpu_vulkan_image_description dummy_desc;
-	VkDescriptorSetLayoutBinding bindings[14];
+	VkDescriptorSetLayoutBinding bindings[15];
 	VkDescriptorSetLayoutCreateInfo set_info;
 	VkDescriptorSetLayout layouts[2];
 	VkPushConstantRange push_range;
@@ -234,8 +235,8 @@ static int prim_init(void)
 	bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 	bindings[9].descriptorCount = 1;
 	bindings[9].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-	/* 10..13: storage buffers (relief_buf, indirect_buf, count_buf, pt_mat_buf) */
-	for (k = 10; k <= 13; k++)
+	/* 10..14: storage buffers (relief_buf, indirect_buf, count_buf, pt_mat_buf, pbr_mat_buf) */
+	for (k = 10; k <= 14; k++)
 	{
 		bindings[k].binding = (uint32_t)k;
 		bindings[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -245,7 +246,7 @@ static int prim_init(void)
 
 	memset(&set_info, 0, sizeof(set_info));
 	set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	set_info.bindingCount = 14;
+	set_info.bindingCount = 15;
 	set_info.pBindings = bindings;
 	if (prim.vkCreateDescriptorSetLayout(prim.device, &set_info, NULL, &prim.set_layout) != VK_SUCCESS)
 		return 0;
@@ -275,7 +276,7 @@ static int prim_init(void)
 	pool_sizes[3].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 	pool_sizes[3].descriptorCount = PRIM_POOL_SETS * 2u;
 	pool_sizes[4].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	pool_sizes[4].descriptorCount = PRIM_POOL_SETS * 4u;
+	pool_sizes[4].descriptorCount = PRIM_POOL_SETS * 5u;
 	memset(&pool_info, 0, sizeof(pool_info));
 	pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	pool_info.maxSets = PRIM_POOL_SETS;
@@ -291,6 +292,7 @@ static int prim_init(void)
 	prim.count_buf = xgpu_vulkan_buffer_create_device(16u);
 	prim.blank_relief_buf = xgpu_vulkan_buffer_create_device(4096u * 16u);
 	prim.blank_pt_mat_buf = xgpu_vulkan_buffer_create_device(4096u * 16u * 4u);
+	prim.blank_pbr_mat_buf = xgpu_vulkan_buffer_create_device(PBR_MATERIALS_MAX * PBR_MATERIAL_BYTES);
 	memset(&dummy_desc, 0, sizeof(dummy_desc));
 	dummy_desc.type = XGPU_VULKAN_IMAGE_2D;
 	dummy_desc.format = XGPU_VULKAN_FORMAT_RGBA8;
@@ -301,7 +303,7 @@ static int prim_init(void)
 	dummy_desc.levels = 1;
 	prim.dummy_spec = xgpu_vulkan_image_create(&dummy_desc);
 	if (!prim.indirect_buf || !prim.count_buf || !prim.blank_relief_buf ||
-		!prim.blank_pt_mat_buf || !prim.dummy_spec)
+		!prim.blank_pt_mat_buf || !prim.blank_pbr_mat_buf || !prim.dummy_spec)
 		return 0;
 
 	prim.reloads_seen = xgpu_vulkan_lt_shaders_reloads();
@@ -827,6 +829,11 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 		xgpu_vulkan_lt2_buffer_free(prim.blank_pt_mat_buf);
 		prim.blank_pt_mat_buf = NULL;
 	}
+	if (prim.blank_pbr_mat_buf)
+	{
+		xgpu_vulkan_lt2_buffer_free(prim.blank_pbr_mat_buf);
+		prim.blank_pbr_mat_buf = NULL;
+	}
 	if (prim.device)
 	{
 		if (prim.vkDestroyPipeline)
@@ -872,6 +879,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	struct xgpu_vulkan_image *spec_img;
 	struct xgpu_vulkan_buffer *relief_buf;
 	struct xgpu_vulkan_buffer *pt_mat_buf;
+	struct xgpu_vulkan_buffer *pbr_mat_buf;
 	struct xgpu_vulkan_range u_range;
 	struct primary_uniforms *u;
 	struct primary_visbuf_push push;
@@ -885,10 +893,10 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	struct xgpu_vulkan_image *written_imgs[7];
 	uint32_t read_count, written_count;
 	VkCommandBuffer cmd;
-	VkDescriptorBufferInfo buf_info[5];
+	VkDescriptorBufferInfo buf_info[6];
 	VkDescriptorImageInfo img_info[8];
 	VkWriteDescriptorSetAccelerationStructureKHR as_write;
-	VkWriteDescriptorSet writes[14];
+	VkWriteDescriptorSet writes[15];
 	VkDescriptorSet sets[2];
 	int c, log_tag;
 
@@ -1077,6 +1085,9 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	pt_mat_buf = xgpu_vulkan_lt2_materials_buffer();
 	if (!pt_mat_buf)
 		pt_mat_buf = prim.blank_pt_mat_buf;
+	pbr_mat_buf = xgpu_vulkan_lt2_materials_pbr_buffer();
+	if (!pbr_mat_buf)
+		pbr_mat_buf = prim.blank_pbr_mat_buf;
 	spec_img = params->specular ? params->specular : prim.dummy_spec;
 
 	buf_info[0].buffer = u_range.buffer;
@@ -1094,6 +1105,9 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	buf_info[4].buffer = xgpu_vulkan_buffer_handle(pt_mat_buf);
 	buf_info[4].offset = 0;
 	buf_info[4].range = VK_WHOLE_SIZE;
+	buf_info[5].buffer = xgpu_vulkan_buffer_handle(pbr_mat_buf);
+	buf_info[5].offset = 0;
+	buf_info[5].range = VK_WHOLE_SIZE;
 
 	memset(img_info, 0, sizeof(img_info));
 	for (c = 0; c < 8; c++)
@@ -1113,7 +1127,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	as_write.pAccelerationStructures = &tlas;
 
 	memset(writes, 0, sizeof(writes));
-	for (c = 0; c < 14; c++)
+	for (c = 0; c < 15; c++)
 	{
 		writes[c].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[c].dstSet = set0;
@@ -1141,7 +1155,9 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	writes[12].pBufferInfo = &buf_info[3];
 	writes[13].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	writes[13].pBufferInfo = &buf_info[4];
-	prim.vkUpdateDescriptorSets(prim.device, 14, writes, 0, NULL);
+	writes[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[14].pBufferInfo = &buf_info[5];
+	prim.vkUpdateDescriptorSets(prim.device, 15, writes, 0, NULL);
 
 	read_imgs[0] = params->inputs;
 	read_imgs[1] = params->depth;

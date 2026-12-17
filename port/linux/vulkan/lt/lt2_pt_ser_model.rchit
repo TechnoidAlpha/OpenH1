@@ -1,5 +1,5 @@
 // True Multi-Stage NVIDIA Hardware SER Model Closest-Hit Stage:
-// Independent register budget (ONLY material_model + hit_skinned + wf_shade_secondary_vertex — zero
+// Independent register budget (PBR_EVAL_MODEL_ONLY + hit_skinned + wf_shade_secondary_vertex — zero
 // BVH traversal) invoked in hardware-reordered mat_id-coherent warps.
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -11,8 +11,6 @@
 #define LT2_RAYGEN 1
 #define WF_HAVE_SUBGROUP_SHARC 1
 #define WF_HAVE_FP16 1
-#define MATERIAL_PT true
-#define MATERIAL_SECONDARY_FAST
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
 #include "lt2_material.glsl"
@@ -38,9 +36,10 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 }
 
 #include "material.glsl"
-#define SCENERY_DISPATCH_COMPUTE_SAFE
+#define PBR_EVAL_MODEL_ONLY
+#define PBR_EVAL_NO_RELIEF
 #define SCENERY_DISPATCH_SECONDARY
-#include "scenery_dispatch.glsl"
+#include "pt_eval_pbr.glsl"
 
 layout(location = 0) rayPayloadInEXT SerPayload payload;
 hitAttributeEXT vec2 attribs;
@@ -82,7 +81,7 @@ void main()
     vec2 st, uv[3];
     vec3 position[3];
     mat3 tbn;
-    if (!hit_surface(c, material, st, uv, position, tbn))
+    if (!hit_surface_ex(c, specular_path, material, st, uv, position, tbn))
         return;
 
     vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
@@ -100,6 +99,7 @@ void main()
     vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
     float wide = cone.x + cone.y * hit_t;
     vec3 bw = vec3(1.0 - h_bary.x - h_bary.y, h_bary);
+    vec3 world_pos = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
     uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
         min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
     bool is_still_scenery = (table.words[inst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
@@ -109,65 +109,50 @@ void main()
     vec2 dx, dy;
     wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
 
-    material_secondary_diffuse = !specular_path;
-    Material m;
-    if ((table.words[HIT_EVALS + material * 32u + 1u] & 15u) == EVAL_CLASS_MODEL)
-    {
-        vec3 si, cc;
-        instance_colours(pass.owners.z, h_instance, material, si, cc);
-        m = material_model(material, st, dx, dy, tbn, dir, si, cc);
-    }
+    PbrEvalContext ctx = pbr_eval_context_init();
+    ctx.mat_id = material;
+    ctx.is_primary = false;
+    ctx.is_specular_path = specular_path;
+    ctx.has_local = true;
+    ctx.to_world = gl_ObjectToWorldEXT;
+    ctx.st = st;
+    ctx.dst_dx = dx;
+    ctx.dst_dy = dy;
+    ctx.world_pos = world_pos;
+    ctx.geo_n = n;
+    ctx.flat_n = flat_n;
+    ctx.tbn = tbn;
+    ctx.eye = gl_WorldRayOriginEXT;
+    ctx.view_dir = -dir;
+    ctx.cone_width = wide;
+    ctx.frame_at = pass.owners.y;
+    if ((pbr_mat_flags(material) & PBR_MAT_INSTANCE_TINT) != 0u)
+        ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
     else
-        m = material_environment(material, st, dx, dy, tbn, dir, pass.owners.y);
-    if (!m.known)
+    {
+        uint pbr_dom = (pbr_mat_header(material) >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
+        if (pbr_dom == PBR_DOMAIN_SOSO || pbr_dom == PBR_DOMAIN_SENV_ON_MODEL)
+            instance_colours(pass.owners.z, h_instance, material, ctx.inst_si, ctx.inst_cc);
+    }
+    PbrSurface surf = pt_eval_canonical_pbr(ctx);
+    if (!surf.valid)
         return;
-    vec3 bumped = m.normal * (dot(m.normal, flat_n) < 0.0 ? -1.0 : 1.0);
-    if (dot(bumped, bumped) > 0.5)
-        n = normalize(bumped);
 
     PtVertex v;
-    v.p = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
+    v.p = world_pos;
     v.face = flat_n;
     v.v = -dir;
-    v.n = dot(n, v.v) <= 0.0 ? v.face : n;
-    v.diffuse = max(m.diffuse, vec3(0.0));
-    if (material >= 4080u && material <= 4083u)
-    {
-        uint packed_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
-        if (packed_tint != 0u && packed_tint != 0xFFFFFFFFu)
-        {
-            vec4 tint = unpackUnorm4x8(packed_tint);
-            v.diffuse *= (tint.rgb * 2.0);
-        }
-    }
+    v.n = dot(surf.normal, v.v) <= 0.0 ? v.face : surf.normal;
+    v.diffuse = surf.diffuse;
+    v.f0 = surf.f0;
+    v.f90 = surf.f90;
+    v.roughness = surf.roughness;
     v.owner = uint(c.custom);
     v.instance = h_instance;
     v.cone = vec2(wide, 0.0);
     v.triangle = structure ? (c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u)) :
         LT2_BAKE_NO_TRIANGLE;
-    lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask,
-        m.environment_mask.r < 0.0 ? m.mask : -1.0, v.f0, v.f90);
-    pt_cube_tint(material, v.f0, v.f90);
-    v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
-    v.foliage = wf_is_foliage_material(material);
-
-    int sc_prof;
-    uint mdl_sc_fam = lt2_material_scenery_family(material, sc_prof);
-    if (mdl_sc_fam != PT_MAT_SCENERY_FAMILY_NONE)
-    {
-        uint ev_at = HIT_EVALS + material * 32u;
-        float bu = uintBitsToFloat(table.words[ev_at + 10u]);
-        float bv = uintBitsToFloat(table.words[ev_at + 11u]);
-        vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
-        scenery_dispatch_secondary(
-            mdl_sc_fam, sc_prof, specular_path, wide,
-            gl_ObjectToWorldEXT, gl_WorldRayOriginEXT, tbn,
-            st * base_scale, dx * base_scale, dy * base_scale,
-            m.texture_result, m.illumination, m.mask,
-            v.p, v.face, v.v,
-            v.diffuse, m.emission, v.n,
-            v.roughness, v.f0, v.f90, v.foliage);
-    }
+    v.foliage = surf.foliage;
 
     if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
         (own.seed.w & WF_FLAG_SHARC) != 0u)
@@ -187,6 +172,6 @@ void main()
             }
         }
     }
-    wf_shade_secondary_vertex(v, m.emission, weight_f, through_f,
+    wf_shade_secondary_vertex(v, surf.emission, weight_f, through_f,
         ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t, cone.y);
 }

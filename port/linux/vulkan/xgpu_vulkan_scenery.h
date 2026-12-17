@@ -11,14 +11,17 @@ finishes (lt/fp_weapon_finish.glsl).
 
 #include <stdint.h>
 
-/* Shared bit contract in PT_MAT_WORD_FLAGS (bits 16..27) and material_draw.frag pt_flags (bits 16..27):
+/* Shared bit contract in legacy PT_MAT_WORD_FLAGS (bits 16..27) and material_draw.frag pt_flags (bits 16..27):
  *   bits 16..23: scenery family ID (8 bits, 0..255)
- *   bits 24..27: scenery profile   (4 bits, 0..15)
- *   bits 28..31: reserved (0, keeping IEEE 754 float exponent <= 0x1F in draw.model_lights[0].w) */
+ *   bits 24..27: legacy scenery profile (4 bits, 0..15)
+ *   bits 28..31: reserved (0, keeping IEEE 754 float exponent <= 0x1F in draw.model_lights[0].w)
+ * Canonical 128B PbrMaterial (xgpu_pbr_material_abi.h) widens profile to full 8 bits (0..255)
+ * via PBR_HDR_ASTRA_PROF (XGPU_SCENERY_PROFILE_MASK_8BIT). */
 #define XGPU_SCENERY_FAMILY_SHIFT        16u
 #define XGPU_SCENERY_FAMILY_MASK         255u
 #define XGPU_SCENERY_PROFILE_SHIFT       24u
 #define XGPU_SCENERY_PROFILE_MASK        15u
+#define XGPU_SCENERY_PROFILE_MASK_8BIT   255u
 
 #define XGPU_SCENERY_FAMILY_NONE         0u
 #define XGPU_SCENERY_FAMILY_ROCK         1u
@@ -160,8 +163,13 @@ int xgpu_vulkan_scenery_fit_rock_contact(
 uint32_t xgpu_vulkan_scenery_detect_map_biome(const char *const *names, uint32_t count);
 
 /* Classify a single shader tag path given detected map_biome (0..4 or UINT32_MAX).
- * Returns XGPU_SCENERY_FAMILY_* and writes profile to *out_profile if non-NULL. */
+ * Returns XGPU_SCENERY_FAMILY_* (0..255) and writes full 8-bit profile (0..255) to *out_profile if non-NULL. */
 uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biome, uint32_t *out_profile);
+
+/* Classify a single shader tag path into full 8-bit family (0..255) and profile (0..255)
+ * ready for canonical 128B PbrMaterial header packing (PBR_HDR_ASTRA_FAM / PBR_HDR_ASTRA_PROF). */
+void xgpu_vulkan_scenery_classify_shader_u8(const char *name, uint32_t map_biome,
+	uint8_t *out_family, uint8_t *out_profile);
 
 /* Return 1 if shader name is a walkable ground/terrain shader for rock contact. */
 int xgpu_vulkan_scenery_is_ground_shader(const char *name);

@@ -4,18 +4,15 @@
 // VisBuf (included by lt/lt2_pt_primary_shade.comp).
 //
 // Given (pixel, built_instance_id, prim_id), recovers the triangle's posed vertices, analytical
-// ray-triangle hit + Igehy/Schied ray differentials, evaluates environment or model materials
-// (including radiosity lamp texture modulation, BSP micro-rock detail, model Steep POM/Sobel/
-// cavity AO/ORM), computes exact previous-frame motion vectors, and writes all 5 G-buffer targets
-// matching lt/material_draw.frag bit-for-bit.
+// ray-triangle hit + Igehy/Schied ray differentials, delegates all material evaluation to the
+// single canonical GPU PBR evaluator (lt/pt_eval_pbr.glsl), computes exact previous-frame motion
+// vectors, and writes all 5 G-buffer targets matching lt/material_draw.frag bit-for-bit.
 
 #ifndef PT_EVAL_SURFACE_GLSL
 #define PT_EVAL_SURFACE_GLSL
 
 #include "scene_records.glsl"
-#include "terrain_pbr.glsl"
-#define SCENERY_DISPATCH_COMPUTE_SAFE
-#include "scenery_dispatch.glsl"
+#include "pt_eval_pbr.glsl"
 
 #ifndef SCENE_MESH_TRI_COUNT
 #define SCENE_MESH_TRI_COUNT 1u
@@ -40,32 +37,7 @@
 #define PRIMARY_GUIDES_MATERIAL_AUTHORED 0x4000u
 #define PRIMARY_GUIDES_MOTION_FLIP 0x80008000u
 
-// Shared 64-byte (16 uint32) PtMaterial table contract (set 0 binding 13, 4096 entries)
-#define PT_MAT_STRIDE 16u
-#define PT_MAT_WORD_FLAGS 8u
-#define PT_MAT_WORD_CUBE_R 9u
-#define PT_MAT_WORD_CUBE_TINT 10u
-#define PT_MAT_WORD_ENV_BASE_A2_Q 11u
-#define PT_MAT_WORD_CURATED_ROUGH 12u
-#define PT_MAT_WORD_CURATED_REFL 13u
-#define PT_MAT_WORD_EMISSION_SCALE 14u
-#define PT_MAT_WORD_SPEC_TINT 15u
-
-#define PT_MAT_FLAG_VALID (1u << 0u)
-#define PT_MAT_FLAG_IS_MODEL (1u << 1u)
-#define PT_MAT_FLAG_IS_ENV (1u << 2u)
-#define PT_MAT_FLAG_HAS_REFL (1u << 3u)
-#define PT_MAT_FLAG_ENV_TOKSVIG (1u << 4u)
-#define PT_MAT_FLAG_HAS_CURATED_ROUGH (1u << 5u)
-#define PT_MAT_FLAG_HAS_CURATED_REFL (1u << 6u)
-#define PT_MAT_FLAG_HAS_CUBE_TINT (1u << 7u)
-#define PT_MAT_FLAG_HAS_SPEC_TINT (1u << 8u)
-#define PT_MAT_FLAG_IS_CONDUCTOR (1u << 9u)
-// Scenery family/profile bitfield macros & family IDs are defined in lt/scenery_dispatch.glsl.
-
 // Exact PT-native G-buffer constants from lt/material_draw.frag (#ifdef PT_NATIVE)
-#define PRIMARY_PT_MAT_REFLECT_CONDUCTOR 0.2
-#define PRIMARY_PT_MAT_SPECULAR_TINT_BIT (1u << 9u)
 #define PRIMARY_PT_SURF_FLAG_HAS_MAT 0x20u
 #define PRIMARY_PT_SURF_FLAG_SPEC 0x40u
 
@@ -108,107 +80,6 @@ uint primary_pt_pack_u10_rgb(vec3 c)
 {
     uvec3 q = uvec3(clamp(round(sqrt(clamp(c, 0.0, 1.0)) * 1023.0), 0.0, 1023.0));
     return q.r | (q.g << 10u) | (q.b << 20u);
-}
-
-vec3 primary_pt_default_grazing(vec3 f0)
-{
-    return any(greaterThan(f0, vec3(0.0))) ? vec3(1.0) : vec3(0.0);
-}
-
-void primary_pt_apply_reflectance(float reflectance, vec3 specular, vec3 grazing, vec3 env_mask,
-    float model_mask, out vec3 f0, out vec3 f90)
-{
-    f0 = clamp(specular, 0.0, 1.0);
-    f90 = grazing;
-    if (reflectance >= 0.0)
-    {
-        f0 = vec3(clamp(reflectance, 0.0, 1.0));
-        f90 = primary_pt_default_grazing(f0);
-        if (reflectance >= PRIMARY_PT_MAT_REFLECT_CONDUCTOR && env_mask.r >= 0.0)
-        {
-            f0 *= env_mask;
-            f90 = env_mask;
-        }
-        else if (reflectance >= PRIMARY_PT_MAT_REFLECT_CONDUCTOR && model_mask >= 0.0)
-        {
-            float m = clamp(model_mask, 0.0, 1.0);
-            vec3 authored = clamp(specular, 0.0, 1.0);
-            vec3 authored_g = clamp(grazing, 0.0, 1.0);
-            vec3 hue_src = max(authored, authored_g);
-            float hue_mx = max(hue_src.r, max(hue_src.g, hue_src.b));
-            vec3 tint = hue_mx > 1.0e-4 ? (hue_src / hue_mx) : vec3(1.0);
-            vec3 metal_f0 = max(vec3(clamp(reflectance, 0.0, 1.0)) * tint, authored);
-            f0 = mix(vec3(0.04), metal_f0, m);
-            f90 = max(primary_pt_default_grazing(f0), authored_g);
-        }
-    }
-}
-
-struct PrimaryPtMat
-{
-    uint mat_set;
-    uint flags;
-    bool valid;
-    float cube_r;
-    vec4 cube_tint;
-    float curated_r;
-    float curated_refl;
-    bool has_spec_tint;
-    vec3 spec_tint;
-};
-
-PrimaryPtMat primary_pt_load_mat(uint material)
-{
-    PrimaryPtMat pm;
-    pm.mat_set = 0u;
-    pm.flags = 0u;
-    pm.valid = false;
-    pm.cube_r = 0.0;
-    pm.cube_tint = vec4(0.0);
-    pm.curated_r = -1.0;
-    pm.curated_refl = -1.0;
-    pm.has_spec_tint = false;
-    pm.spec_tint = vec3(1.0);
-    if (material >= 4096u)
-        return pm;
-
-    uint base = material * PT_MAT_STRIDE;
-    pm.mat_set = pt_mat_buf.words[base + 0u];
-    pm.flags = pt_mat_buf.words[base + PT_MAT_WORD_FLAGS];
-    pm.valid = (pm.flags & PT_MAT_FLAG_VALID) != 0u;
-    if (pm.valid)
-    {
-        pm.cube_r = uintBitsToFloat(pt_mat_buf.words[base + PT_MAT_WORD_CUBE_R]);
-        if ((pm.flags & PT_MAT_FLAG_HAS_CUBE_TINT) != 0u)
-            pm.cube_tint = unpackUnorm4x8(pt_mat_buf.words[base + PT_MAT_WORD_CUBE_TINT]);
-        if ((pm.flags & PT_MAT_FLAG_HAS_CURATED_ROUGH) != 0u)
-            pm.curated_r = uintBitsToFloat(pt_mat_buf.words[base + PT_MAT_WORD_CURATED_ROUGH]);
-        if ((pm.flags & PT_MAT_FLAG_HAS_CURATED_REFL) != 0u)
-            pm.curated_refl = uintBitsToFloat(pt_mat_buf.words[base + PT_MAT_WORD_CURATED_REFL]);
-        if ((pm.flags & PT_MAT_FLAG_HAS_SPEC_TINT) != 0u)
-        {
-            vec4 st_p = unpackUnorm4x8(pt_mat_buf.words[base + PT_MAT_WORD_SPEC_TINT]);
-            if (st_p.a > 0.0)
-            {
-                pm.has_spec_tint = true;
-                pm.spec_tint = st_p.rgb;
-            }
-        }
-    }
-    else if (pm.mat_set != 0u)
-    {
-        if ((pm.mat_set & (1u << 0u)) != 0u)
-            pm.curated_r = uintBitsToFloat(pt_mat_buf.words[base + 1u]);
-        if ((pm.mat_set & (1u << 4u)) != 0u)
-            pm.curated_refl = uintBitsToFloat(pt_mat_buf.words[base + 5u]);
-        if ((pm.mat_set & PRIMARY_PT_MAT_SPECULAR_TINT_BIT) != 0u)
-        {
-            pm.has_spec_tint = true;
-            pm.spec_tint = vec3(float((pm.mat_set >> 10u) & 127u), float((pm.mat_set >> 17u) & 127u),
-                float((pm.mat_set >> 24u) & 127u)) * (1.0 / 127.0);
-        }
-    }
-    return pm;
 }
 
 // Exact bit-for-bit match to material_draw.frag's pt_native_pack_outputs + diffuse/emission stores.
@@ -520,529 +391,103 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
     vec3 B = cross(geo_n, T) * flip;
     mat3 tbn = mat3(T, B, geo_n);
 
-    uint mat_rec = HIT_MATERIALS + (material << 4u);
-    uint mat_flags = table.words[mat_rec + 2u];
-    bool two_sided = (mat_flags & 2u) != 0u;
+    vec3 p_local = w.x * local_pos[0] + w.y * local_pos[1] + w.z * local_pos[2];
+    vec3 ng_raw = cross(local_pos[1] - local_pos[0], local_pos[2] - local_pos[0]);
+    vec3 ng_obj = dot(ng_raw, ng_raw) > 1.0e-18 ? normalize(ng_raw) : vec3(0.0, 0.0, 1.0);
+    vec3 flat_w = area > 1.0e-24 ? normalize(plane) : geo_n;
+    if (dot(flat_w, geo_n) < 0.0)
+    {
+        flat_w = -flat_w;
+        ng_obj = -ng_obj;
+    }
 
-    uint ev_at = HIT_EVALS + material * 32u;
-    uint ev_bits = table.words[ev_at + 1u];
-    uint ev_class = ev_bits & 15u;
+    uint pbr_hdr = pbr_mat_header(material);
+    uint pbr_domain = (pbr_hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
     bool pt_mode = (primary_u.counts.z & 1u) != 0u;
     bool pt_native = (primary_u.counts.z & 2u) != 0u;
     bool pt_playable = (primary_u.counts.z & 4u) != 0u;
     bool pt_rough_spec_fold = (primary_u.counts.z & 8u) != 0u;
     uint structure_mesh = primary_u.counts.w;
-    bool is_bsp = (structure_mesh != 0u) ? (mesh == structure_mesh) : (kind == 0u && ev_class == EVAL_CLASS_ENVIRONMENT);
+    bool is_bsp = (structure_mesh != 0u) ? (mesh == structure_mesh)
+        : (kind == 0u && pbr_domain == PBR_DOMAIN_SENV);
+    uint out_owner = is_bsp ? 0u : owner;
+    uint motion_w = (pt_native && is_bsp) ? 0u : primary_motion_word(p_curr, p_prev);
+    uint index = material + 1u;
 
-    // Build legacy inputs (EXACT match to material_draw.frag non-PT_NATIVE path)
+    vec3 to_eye = eye - p_curr;
+    float eye_d2 = dot(to_eye, to_eye);
+    vec3 view_dir = eye_d2 > 1.0e-12 ? to_eye * inversesqrt(eye_d2) : -ray_dir;
+
+    PbrEvalContext ctx = pbr_eval_context_init();
+    ctx.mat_id = material;
+    ctx.is_primary = true;
+    ctx.is_fp = (out_owner & 0xFFFFu) == 65535u;
+    ctx.has_derivs = true;
+    ctx.has_local = true;
+    ctx.has_local_geo = true;
+    ctx.st = st;
+    ctx.dst_dx = duv_dx;
+    ctx.dst_dy = duv_dy;
+    ctx.world_pos = p_curr;
+    ctx.local_pos = p_local;
+    ctx.local_geo_n = ng_obj;
+    ctx.to_world = to_world;
+    ctx.geo_n = geo_n;
+    ctx.flat_n = flat_w;
+    ctx.tbn = tbn;
+    ctx.eye = eye;
+    ctx.view_dir = view_dir;
+    ctx.dpx = dpx;
+    ctx.dpy = dpy;
+    ctx.dnx = dgeo_dx;
+    ctx.dny = dgeo_dy;
+    ctx.cone_width = max(length(dpx), length(dpy));
+    ctx.frame_at = primary_u.scene_at.z;
+    ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
+    if (pbr_domain == PBR_DOMAIN_SOSO || pbr_domain == PBR_DOMAIN_SENV_ON_MODEL)
+    {
+        vec3 si, cc;
+        instance_colours(primary_u.scene_at.w, built_id, material, si, cc);
+        ctx.inst_si = si;
+        ctx.inst_cc = cc;
+    }
+
+    PbrSurface surf = pt_eval_canonical_pbr(ctx);
+
+    if (pt_native)
+    {
+        if (!surf.valid)
+        {
+            primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
+                vec3(0.0), vec3(0.0), out_owner, 0u, false, false, 0.0,
+                motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+            return;
+        }
+        uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
+            ? (PRIMARY_GUIDES_MATERIAL_MARK | index | (surf.authored_rough ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u))
+            : 0u;
+        float toksvig = surf.disable_toksvig ? 0.0 : surf.toksvig_a2;
+        primary_pt_native_store(pixel, geo_n, surf.normal, surf.roughness, surf.f0, surf.f90,
+            surf.diffuse, surf.emission, out_owner, gz_key, surf.two_sided, surf.foliage,
+            toksvig, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+        return;
+    }
+
+    // Non-PT-native fallback (exact G-buffer channel packing matching lt/material_draw.frag)
     uint input_flags = (2u & 0xFFu) | PRIMARY_INPUT_PRESENT;
     if (is_bsp)
         input_flags |= PRIMARY_INPUT_LIGHTMAP | PRIMARY_INPUT_ALL_SHAPES;
-    if (two_sided)
+    if (surf.two_sided)
         input_flags |= PRIMARY_INPUT_CARDS;
-    uint out_owner = is_bsp ? 0u : owner;
     uvec4 inputs = uvec4(
         primary_octahedral(geo_n),
-        input_flags | (packHalf2x16(vec2(1.0, 0.0)) << 16u),
+        input_flags | (pt_mode && surf.valid
+            ? primary_toksvig_word(surf.disable_toksvig ? 0.0 : surf.toksvig_a2)
+            : (packHalf2x16(vec2(1.0, 0.0)) << 16u)),
         floatBitsToUint(hit_t),
         out_owner);
 
-    uint motion_w = primary_motion_word(p_curr, p_prev);
-    uint index = material + 1u;
-    vec3 view_axis = normalize(camera_axis(primary_u.camera[1].xyz, primary_u.camera[2].xyz, primary_u.camera[3].xyz));
-
-    if (ev_class == EVAL_CLASS_ENVIRONMENT)
-    {
-        uint frame_at = primary_u.scene_at.z;
-        Coords c = environment_coords(material, st, duv_dx, duv_dy, frame_at);
-        Material m = material_environment_at(material, c, tbn, view_axis, frame_at);
-        if (!m.known)
-        {
-            if (pt_native)
-            {
-                primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
-                    vec3(0.0), vec3(0.0), out_owner, 0u, two_sided, false, 0.0,
-                    is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
-            }
-            else
-            {
-                imageStore(out_inputs, pixel, inputs);
-                imageStore(out_guides, pixel, uvec4(primary_octahedral(geo_n), primary_octahedral(geo_n),
-                    PRIMARY_GUIDES_ROUGHNESS_NONE << 16u, motion_w));
-                imageStore(out_diffuse, pixel, vec4(0.0, 0.0, 0.0, 0.75));
-                imageStore(out_specular, pixel, vec4(0.0));
-                imageStore(out_emission, pixel, vec4(0.0, 0.0, 0.0, 1.0));
-            }
-            return;
-        }
-        if (material >= 4080u && material <= 4083u)
-        {
-            uint packed_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
-            if (packed_tint != 0u && packed_tint != 0xFFFFFFFFu)
-            {
-                vec4 tint = unpackUnorm4x8(packed_tint);
-                m.diffuse *= (tint.rgb * 2.0);
-            }
-        }
-        vec3 env_shaded = m.normal;
-        float env_toksvig_a2 = 0.0;
-        float env_bump_var = 0.0;
-        PrimaryPtMat pm;
-        bool is_terrain_pbr = false;
-        bool is_cliff_pbr = false;
-        if (pt_native)
-        {
-            pm = primary_pt_load_mat(material);
-            uint sc_fam = (pm.flags >> PT_MAT_SCENERY_FAMILY_SHIFT) & PT_MAT_SCENERY_FAMILY_MASK;
-            is_terrain_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_TERRAIN) && (geo_n.z > 0.45);
-            is_cliff_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_CLIFF);
-        }
-        if (pt_mode)
-        {
-            // Preserve authored internal lamp texture & self-illumination pattern (material_draw.frag:1188-1210)
-            vec3 rad = uintBitsToFloat(uvec3(table.words[ev_at + 28u], table.words[ev_at + 29u], table.words[ev_at + 30u]));
-            if (any(greaterThan(rad, vec3(0.0))))
-            {
-                uint frame = frame_at + material * 8u;
-                float tex_g = clamp(dot(m.texture_result, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-                float si_peak = max(m.illumination.r, max(m.illumination.g, m.illumination.b));
-                bool has_si = (ev_bits & EVAL_SELF_ILLUMINATION) != 0u &&
-                    any(greaterThan(
-                        eval_color(table.words[frame + 3u]).rgb +
-                        eval_color(table.words[frame + 4u]).rgb +
-                        eval_color(table.words[ev_at + 20u]).rgb +
-                        eval_color(table.words[ev_at + 21u]).rgb, vec3(1.0e-3)));
-                float pat = has_si
-                    ? pow(clamp(si_peak * mix(0.25, 1.18, tex_g), 0.0, 1.25), 1.45)
-                    : mix(0.10, 1.18, pow(tex_g, 1.35));
-                vec3 tex_tint = tex_g > 1.0e-3
-                    ? mix(vec3(1.0), clamp(m.texture_result / tex_g, 0.55, 1.35), 0.35)
-                    : vec3(1.0);
-                m.emission = max(rad, vec3(0.0)) * pat * tex_tint;
-            }
-            if (!is_terrain_pbr)
-            {
-                // Nyquist-filtered close-range micro-rock detail on matte stretched BSP surfaces
-                env_apply_micro_rock(ev_bits, ev_at, table.words[ev_at + 2u], p_curr, eye, geo_n,
-                    dpx, dpy, c.dx[COORD_BASE], c.dy[COORD_BASE], m.roughness, env_shaded, m.diffuse);
-
-                // Screen-space normal variance (Kaplanyan-Hill) from geometric curvature + neighbor bump taps,
-                // matching lt/material_draw.frag's pt_toksvig_add_a2 / pt_toksvig_word.
-                vec3 dnx = dgeo_dx;
-                vec3 dny = dgeo_dy;
-                if ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
-                {
-                    uint bump_slot = table.words[ev_at + 6u];
-                    vec2 bst = c.st[COORD_BUMP], bdx = c.dx[COORD_BUMP], bdy = c.dy[COORD_BUMP];
-                    if (bump_slot != 0u && dot(bdx, bdx) + dot(bdy, bdy) > 0.0)
-                    {
-                        vec4 bx_t = eval_texel_normal(bump_slot, bst + bdx, bdx, bdy, false);
-                        vec4 by_t = eval_texel_normal(bump_slot, bst + bdy, bdx, bdy, false);
-                        vec3 bx_v = tbn * (2.0 * bx_t.rgb - 1.0);
-                        vec3 by_v = tbn * (2.0 * by_t.rgb - 1.0);
-                        vec3 nx = dot(bx_v, bx_v) > 1.0e-8 ? normalize(bx_v) : geo_n;
-                        vec3 ny = dot(by_v, by_v) > 1.0e-8 ? normalize(by_v) : geo_n;
-                        dnx += (nx - m.normal);
-                        dny += (ny - m.normal);
-                    }
-                    bool need_bvar = pt_native
-                        ? (pm.curated_r >= 0.0)
-                        : ((ev_bits & EVAL_REFLECTION) == 0u && !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0));
-                    if (need_bvar && bump_slot != 0u)
-                    {
-                        vec4 bc_t = eval_texel_normal(bump_slot, bst, bdx, bdy, false);
-                        env_bump_var = bump_variance(bc_t);
-                    }
-                }
-                float dx2 = dot(dnx, dnx);
-                float dy2 = dot(dny, dny);
-                env_toksvig_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
-                    ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
-                if (!pt_native)
-                {
-                    float add_a2 = env_toksvig_a2 + 2.0 * env_bump_var;
-                    inputs.y = input_flags | primary_toksvig_word(add_a2);
-                }
-            }
-        }
-
-        if (pt_native)
-        {
-            if (is_terrain_pbr)
-            {
-                int terr_biome = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
-                float px = max(length(dpx), length(dpy));
-                vec4 base_s0 = eval_texel(table.words[ev_at + 2u], c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE], false);
-                float blend_a = (ev_bits & 48u) != 0u ? base_s0.a : 1.0;
-                vec3 terr_src = max(m.diffuse, vec3(0.0));
-                if ((ev_bits & 48u) != 0u)
-                    terr_src = mix(terr_src, pow(clamp(base_s0.rgb, 0.0, 1.0), vec3(2.2)), terr_biome == 1 ? 0.78 : 0.45);
-                vec3 terr_diff, terr_n, terr_f0, terr_f90;
-                float terr_rough;
-                terrain_pbr_eval(2, terr_biome, p_curr, geo_n, geo_n, eye,
-                    terr_src, blend_a, px,
-                    terr_diff, terr_n, terr_rough, terr_f0, terr_f90);
-                uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-                    ? (PRIMARY_GUIDES_MATERIAL_MARK | index) : 0u;
-                primary_pt_native_store(pixel, geo_n, terr_n, terr_rough, terr_f0, terr_f90,
-                    terr_diff, m.emission, out_owner, gz_key, two_sided, false, 0.0,
-                    is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
-                return;
-            }
-            if (is_cliff_pbr)
-            {
-                int cliff_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
-                float px = max(length(dpx), length(dpy));
-                vec3 cliff_diff, cliff_n, cliff_f0, cliff_f90;
-                float cliff_rough;
-                cliff_pbr_eval(2, cliff_prof, p_curr, geo_n, env_shaded, eye,
-                    max(m.diffuse, vec3(0.0)), px,
-                    cliff_diff, cliff_n, cliff_rough, cliff_f0, cliff_f90);
-                uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-                    ? (PRIMARY_GUIDES_MATERIAL_MARK | index) : 0u;
-                primary_pt_native_store(pixel, geo_n, cliff_n, cliff_rough, cliff_f0, cliff_f90,
-                    cliff_diff, m.emission, out_owner, gz_key, two_sided, false, 0.0,
-                    is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
-                return;
-            }
-            float pt_env_rough_raw = float(primary_share_byte(m.roughness)) * (1.0 / 255.0);
-            vec3 f0 = clamp(m.specular, 0.0, 1.0);
-            vec3 env_mask = clamp(m.environment_mask, 0.0, 1.0);
-            bool has_f0 = any(greaterThan(f0, vec3(0.0)));
-            vec3 f90 = has_f0 ? env_mask : vec3(0.0);
-            float final_r = pt_env_rough_raw;
-            if (pm.mat_set != 0u || pm.curated_r >= 0.0 || pm.curated_refl >= 0.0 || pm.has_spec_tint)
-            {
-                primary_pt_apply_reflectance(pm.curated_refl, f0, f90, env_mask, -1.0, f0, f90);
-                if (pm.curated_r >= 0.0)
-                {
-                    float cr = clamp(pm.curated_r, 0.0, 1.0);
-                    final_r = roughness_of(cr * cr, env_bump_var);
-                }
-                else
-                {
-                    final_r = pt_env_rough_raw;
-                }
-                if (pm.has_spec_tint)
-                {
-                    float m_f0 = max(max(f0.r, max(f0.g, f0.b)), max(pm.curated_refl, 0.90));
-                    f0 = clamp(pm.spec_tint * m_f0, vec3(0.0), vec3(1.0));
-                    f90 = mix(vec3(1.0), pm.spec_tint, 0.30);
-                }
-            }
-            else if (!has_f0)
-            {
-                f0 = vec3(0.0);
-                f90 = vec3(0.0);
-            }
-            uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-                ? (PRIMARY_GUIDES_MATERIAL_MARK | index) : 0u;
-            bool is_clutter_foliage = (material == 4082u);
-            primary_pt_native_store(pixel, geo_n, normalize(env_shaded), final_r, f0, f90,
-                m.diffuse, m.emission, out_owner, gz_key, two_sided, is_clutter_foliage, env_toksvig_a2,
-                is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
-            return;
-        }
-
-        uint mat_z = primary_share_byte(m.roughness) << 16u;
-        uvec4 guides = uvec4(primary_octahedral(normalize(env_shaded)), primary_octahedral(geo_n), mat_z, motion_w);
-        if (pt_mode && index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-        {
-            uvec3 q = uvec3(round(sqrt(clamp(m.environment_mask, 0.0, 1.0)) * 1023.0));
-            guides.y = q.r | (q.g << 10u) | (q.b << 20u) | (1u << 30u);
-            if (any(greaterThan(m.specular, vec3(0.0))))
-                guides.y |= 1u << 31u;
-            float peak = max(m.specular.r, max(m.specular.g, m.specular.b));
-            guides.z = (guides.z & 0x00ff4000u) | PRIMARY_GUIDES_MATERIAL_MARK | index |
-                (primary_share_byte(sqrt(clamp(peak, 0.0, 1.0))) << 24u);
-        }
-
-        imageStore(out_inputs, pixel, inputs);
-        imageStore(out_guides, pixel, guides);
-        imageStore(out_diffuse, pixel, vec4(m.diffuse, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75));
-        imageStore(out_specular, pixel, vec4(m.specular, m.mask));
-        imageStore(out_emission, pixel, vec4(m.emission, 1.0));
-        return;
-    }
-
-    if (ev_class == EVAL_CLASS_MODEL)
-    {
-        vec4 relief_params = (material < 4096u) ? relief_buf.entries[material] : vec4(0.0);
-        ModelReliefResult mr = model_eval_relief(material, ev_at, ev_bits, relief_params,
-            st, duv_dx, duv_dy, dpx, dpy, p_curr, eye, geo_n, tbn, pt_mode);
-
-        vec3 si, cc;
-        instance_colours(primary_u.scene_at.w, built_id, material, si, cc);
-        float f_view = reg(dot(geo_n, -ray_dir));
-        vec4 perpendicular = vec4(eval_color(table.words[ev_at + 22u]).rgb, uintBitsToFloat(table.words[ev_at + 24u]));
-        vec4 parallel = vec4(eval_color(table.words[ev_at + 23u]).rgb, uintBitsToFloat(table.words[ev_at + 25u]));
-        vec4 v1 = clamp(mix(parallel, perpendicular, f_view), 0.0, 1.0);
-
-        vec4 classic, fogged;
-        Material m = material_model_at(ev_at, ev_bits, mr.b0, mr.b1, mr.b2, vec4(0.0), vec4(0.0), v1, si, cc,
-            vec3(0.0), vec3(0.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0), classic, fogged);
-        vec3 raw_model_diffuse = m.diffuse;
-        if (pt_mode && mr.has_orm)
-            material_pt_apply_orm(mr.orm_tex, m);
-        float spec_mask = m.mask;
-        if (mr.has_relief)
-        {
-            float mirror_keep = smoothstep(0.84, 0.96, mr.mp_tex.r);
-            float cav = mix(mr.cavity, 1.0, mirror_keep);
-            m.diffuse *= cav;
-            m.specular *= mix(1.0, cav, 0.65);
-            m.grazing *= mix(1.0, cav, 0.65);
-            float d_luma = dot(max(mr.b1.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-            float detail_mod = mix(clamp(0.84 + 0.32 * d_luma, 0.72, 1.16), 1.0, mirror_keep);
-            spec_mask *= mix(1.0, cav, 0.70) * detail_mod;
-            if (mr.pom_depth >= 0.015)
-            {
-                m.specular = max(m.specular, vec3(0.028 * mr.cavity));
-                m.grazing = max(m.grazing, vec3(0.35 * mr.cavity));
-            }
-        }
-        if (pt_mode && mr.has_orm)
-        {
-            spec_mask = clamp(max(spec_mask, clamp(mr.orm_tex.b * 2.0, 0.0, 1.0)) *
-                mix(1.0, clamp(mr.orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
-        }
-
-        float model_toksvig_a2 = 0.0;
-        if (pt_mode)
-        {
-            // Screen-space normal variance (Kaplanyan-Hill) from curved model vertex normals + normal map taps.
-            vec3 dnx = dgeo_dx;
-            vec3 dny = dgeo_dy;
-            if (mr.has_normal)
-            {
-                uint normal_slot = table.words[mat_rec + 12u];
-                vec2 base_scale = vec2(uintBitsToFloat(table.words[ev_at + 10u]),
-                    uintBitsToFloat(table.words[ev_at + 11u]));
-                vec2 uv0 = st * base_scale;
-                vec2 dux0 = duv_dx * base_scale, duy0 = duv_dy * base_scale;
-                if (dot(dux0, dux0) + dot(duy0, duy0) > 0.0)
-                {
-                    vec3 nc = (eval_texel_normal(normal_slot, uv0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
-                    vec3 nx_t = (eval_texel_normal(normal_slot, uv0 + dux0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
-                    vec3 ny_t = (eval_texel_normal(normal_slot, uv0 + duy0, dux0, duy0, false).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
-                    vec3 vc = tbn[0] * nc.x - tbn[1] * nc.y + tbn[2] * max(nc.z, 0.001);
-                    vec3 vx = tbn[0] * nx_t.x - tbn[1] * nx_t.y + tbn[2] * max(nx_t.z, 0.001);
-                    vec3 vy = tbn[0] * ny_t.x - tbn[1] * ny_t.y + tbn[2] * max(ny_t.z, 0.001);
-                    vec3 n_c = dot(vc, vc) > 1.0e-8 ? normalize(vc) : geo_n;
-                    vec3 n_x = dot(vx, vx) > 1.0e-8 ? normalize(vx) : geo_n;
-                    vec3 n_y = dot(vy, vy) > 1.0e-8 ? normalize(vy) : geo_n;
-                    dnx += (n_x - n_c);
-                    dny += (n_y - n_c);
-                }
-            }
-            float dx2 = dot(dnx, dnx);
-            float dy2 = dot(dny, dny);
-            model_toksvig_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
-                ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
-            if (!pt_native)
-                inputs.y = input_flags | primary_toksvig_word(model_toksvig_a2);
-        }
-
-        if (pt_native)
-        {
-            PrimaryPtMat pm = primary_pt_load_mat(material);
-            bool pt_mdl_has_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED);
-            bool pt_mdl_authored = mr.has_orm;
-            uint pt_mdl_gz_key = pt_mdl_has_key
-                ? (PRIMARY_GUIDES_MATERIAL_MARK | index | (pt_mdl_authored ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u))
-                : 0u;
-            uint sc_fam = (pm.flags >> PT_MAT_SCENERY_FAMILY_SHIFT) & PT_MAT_SCENERY_FAMILY_MASK;
-            if (sc_fam != PT_MAT_SCENERY_FAMILY_NONE)
-            {
-                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
-                float bu = uintBitsToFloat(table.words[ev_at + 10u]);
-                float bv = uintBitsToFloat(table.words[ev_at + 11u]);
-                vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
-                vec3 p_local = w.x * local_pos[0] + w.y * local_pos[1] + w.z * local_pos[2];
-                vec3 ng_raw = cross(local_pos[1] - local_pos[0], local_pos[2] - local_pos[0]);
-                vec3 ng_obj = dot(ng_raw, ng_raw) > 1.0e-18 ? normalize(ng_raw) : vec3(0.0, 0.0, 1.0);
-                vec3 flat_w = area > 1.0e-24 ? normalize(plane) : geo_n;
-                if (dot(flat_w, geo_n) < 0.0) { flat_w = -flat_w; ng_obj = -ng_obj; }
-
-                ScenerySurfaceIn sc_in;
-                sc_in.sc_fam = sc_fam;
-                sc_in.sc_prof = sc_prof;
-                sc_in.quality = 2;
-                sc_in.has_derivs = true;
-                sc_in.has_local = true;
-                sc_in.has_local_geo = true;
-                sc_in.has_orm = mr.has_orm;
-                sc_in.has_synth_pbr = false;
-                sc_in.is_fp = false;
-                sc_in.is_secondary = false;
-                sc_in.foliage_in = false;
-                sc_in.world_pos = p_curr;
-                sc_in.local_pos = p_local;
-                sc_in.local_geo_n = ng_obj;
-                sc_in.to_world = to_world;
-                sc_in.face_n = geo_n;
-                sc_in.flat_n = flat_w;
-                sc_in.shaded_n = normalize(mr.shaded);
-                sc_in.eye_pos = eye;
-                sc_in.view_dir = normalize(eye - p_curr);
-                sc_in.tbn_t = tbn[0];
-                sc_in.tbn_b = tbn[1];
-                sc_in.dpx = dpx;
-                sc_in.dpy = dpy;
-                sc_in.dnx = dgeo_dx;
-                sc_in.dny = dgeo_dy;
-                sc_in.uv = st * base_scale;
-                sc_in.dux = duv_dx * base_scale;
-                sc_in.duy = duv_dy * base_scale;
-                sc_in.px = max(length(dpx), length(dpy));
-                sc_in.ground_h = 1.0e6;
-                sc_in.b0 = mr.b0;
-                sc_in.b2 = mr.mp_tex;
-                sc_in.orm = mr.orm_tex;
-                sc_in.raw_diffuse = max(raw_model_diffuse, vec3(0.0));
-                sc_in.diffuse = max(m.diffuse, vec3(0.0));
-                sc_in.specular = m.specular;
-                sc_in.grazing = m.grazing;
-                sc_in.emission = m.emission;
-                sc_in.roughness = float(primary_share_byte(mr.roughness)) * (1.0 / 255.0);
-                sc_in.b2_mask = mr.mp_tex.r;
-                sc_in.b2_detail = mr.mp_tex.b;
-                sc_in.ill_rgb = vec3(0.0);
-
-                ScenerySurfaceOut sc_out;
-                if (scenery_dispatch_model(sc_in, sc_out))
-                {
-                    primary_pt_native_store(pixel, geo_n, sc_out.normal, sc_out.roughness, sc_out.f0, sc_out.f90,
-                        sc_out.diffuse, sc_out.emission, out_owner, pt_mdl_gz_key, two_sided, sc_out.foliage,
-                        sc_out.disable_toksvig ? 0.0 : model_toksvig_a2,
-                        motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
-                    return;
-                }
-            }
-            float pt_mdl_rough_raw = float(primary_share_byte(mr.roughness)) * (1.0 / 255.0);
-
-            float smask = clamp(spec_mask, 0.0, 1.0);
-            vec3 f0, f90;
-            primary_pt_apply_reflectance(pm.curated_refl, m.specular,
-                pt_mdl_has_key ? m.grazing : primary_pt_default_grazing(m.specular),
-                vec3(-1.0), pt_mdl_has_key ? smask : -1.0, f0, f90);
-
-            float cube_r = pm.cube_r;
-            bool has_refl = pm.valid
-                ? ((pm.flags & PT_MAT_FLAG_HAS_REFL) != 0u)
-                : (max(uintBitsToFloat(table.words[ev_at + 24u]), uintBitsToFloat(table.words[ev_at + 25u])) > 0.0);
-
-            float final_r = pt_mdl_rough_raw;
-            if (pt_mdl_authored && pt_mdl_has_key)
-            {
-                float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
-                float r_orm = min(final_r * 2.0, 1.0);
-                final_r = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
-                if (pm.curated_r >= 0.0)
-                    final_r = clamp(pm.curated_r + (final_r - 0.42) * 0.45, max(pm.curated_r * 0.72, 0.06), 0.95);
-            }
-            else if (final_r > 0.002 && final_r < 0.998)
-            {
-                if (pm.curated_r >= 0.0)
-                {
-                    if (has_refl)
-                    {
-                        float delta = final_r - 0.28;
-                        float scale = mix(1.0, 0.45, smoothstep(0.45, 0.80, pm.curated_r));
-                        float satin_r = clamp(pm.curated_r + delta * scale, max(pm.curated_r * 0.78, 0.08), 0.92);
-                        float mirror_w = smoothstep(0.22, 0.10, final_r);
-                        final_r = mix(satin_r, clamp(final_r, 0.04, satin_r), mirror_w);
-                    }
-                    else
-                        final_r = clamp(pm.curated_r + (final_r - 0.76), max(pm.curated_r * 0.82, 0.08), 0.96);
-                }
-            }
-            else
-            {
-                if (final_r == 0.0 && cube_r > 0.0)
-                    final_r = cube_r;
-                final_r = clamp(pm.curated_r >= 0.0 ? pm.curated_r : final_r, 0.0, 1.0);
-            }
-
-            if (pm.cube_tint.a > 0.0)
-            {
-                vec3 refl = max(f0, f90);
-                float r_mx = max(refl.r, max(refl.g, refl.b));
-                float r_mn = min(refl.r, min(refl.g, refl.b));
-                float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
-                float tint_w = pm.cube_tint.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
-                f0 *= mix(vec3(1.0), pm.cube_tint.rgb, tint_w * 0.65);
-                f90 *= mix(vec3(1.0), pm.cube_tint.rgb, tint_w * 0.50);
-            }
-
-            if (pm.has_spec_tint)
-            {
-                float m_f0 = max(max(f0.r, max(f0.g, f0.b)), max(pm.curated_refl, 0.90));
-                f0 = clamp(pm.spec_tint * m_f0, vec3(0.0), vec3(1.0));
-                f90 = mix(vec3(1.0), pm.spec_tint, 0.30);
-            }
-
-            if (pt_mdl_has_key && smask > 0.80)
-            {
-                float f0_mx = max(f0.r, max(f0.g, f0.b));
-                float f0_mn = min(f0.r, min(f0.g, f0.b));
-                float f0_sat = f0_mx > 1.0e-4 ? (f0_mx - f0_mn) / f0_mx : 0.0;
-                if (f0_sat < 0.20)
-                {
-                    vec3 base_albedo = m.diffuse;
-                    float a_mx = max(base_albedo.r, max(base_albedo.g, base_albedo.b));
-                    float a_mn = min(base_albedo.r, min(base_albedo.g, base_albedo.b));
-                    float a_sat = a_mx > 1.0e-4 ? (a_mx - a_mn) / a_mx : 0.0;
-                    if (a_sat > 0.12)
-                    {
-                        float w_metal = smoothstep(0.80, 0.92, smask) * smoothstep(0.12, 0.35, a_sat) *
-                            (1.0 - smoothstep(0.08, 0.20, f0_sat));
-                        vec3 hue = base_albedo / a_mx;
-                        float f0_mag = max(f0_mx, mix(f0_mx, 0.86, smoothstep(0.14, 0.06, final_r) * w_metal));
-                        f0 = mix(f0, hue * f0_mag, w_metal);
-                        f90 = mix(f90, mix(vec3(1.0), hue, 0.35), w_metal);
-                    }
-                }
-            }
-
-            bool is_foliage = material < 4096u && table.words[mat_rec + 1u] == 4u && (mat_flags & 3u) == 3u;
-            primary_pt_native_store(pixel, geo_n, normalize(mr.shaded), final_r, f0, f90,
-                m.diffuse, m.emission, out_owner, pt_mdl_gz_key, two_sided, is_foliage,
-                model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
-            return;
-        }
-
-        bool has_cube = table.words[ev_at + 8u] != 0u;
-        uint mat_z = (primary_share_byte(mr.roughness) << 16u) | (has_cube ? (255u << 24u) : 0u);
-        if (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-            mat_z |= PRIMARY_GUIDES_MATERIAL_MARK | index |
-                (mr.authored_roughness ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u);
-        uvec4 guides = uvec4(primary_octahedral(normalize(mr.shaded)), primary_octahedral(geo_n), mat_z, motion_w);
-        if (pt_mode && index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-        {
-            uvec3 q = uvec3(round(sqrt(clamp(m.grazing, 0.0, 1.0)) * 1023.0));
-            guides.y = q.r | (q.g << 10u) | (q.b << 20u);
-            float peak = max(m.specular.r, max(m.specular.g, m.specular.b));
-            guides.z = (guides.z & 0x00ff4000u) | PRIMARY_GUIDES_MATERIAL_MARK | index |
-                (primary_share_byte(sqrt(clamp(peak, 0.0, 1.0))) << 24u);
-        }
-
-        imageStore(out_inputs, pixel, inputs);
-        imageStore(out_guides, pixel, guides);
-        imageStore(out_diffuse, pixel, vec4(m.diffuse, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75));
-        imageStore(out_specular, pixel, vec4(m.specular, clamp(spec_mask, 0.0, 1.0)));
-        imageStore(out_emission, pixel, vec4(m.emission, 1.0));
-        return;
-    }
-
-    // Fallback for any untagged/unknown material class
-    if (pt_native)
-    {
-        primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
-            vec3(0.0), vec3(0.0), out_owner, 0u, two_sided, false, 0.0,
-            is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
-    }
-    else
+    if (!surf.valid)
     {
         imageStore(out_inputs, pixel, inputs);
         imageStore(out_guides, pixel, uvec4(primary_octahedral(geo_n), primary_octahedral(geo_n),
@@ -1050,7 +495,34 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
         imageStore(out_diffuse, pixel, vec4(0.0, 0.0, 0.0, 0.75));
         imageStore(out_specular, pixel, vec4(0.0));
         imageStore(out_emission, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
     }
+
+    uint mat_z = primary_share_byte(surf.roughness) << 16u;
+    if (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
+        mat_z |= PRIMARY_GUIDES_MATERIAL_MARK | index |
+            (surf.authored_rough ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u);
+    uvec4 guides = uvec4(primary_octahedral(surf.normal), primary_octahedral(geo_n), mat_z, motion_w);
+    if (pt_mode && index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
+    {
+        uvec3 q = uvec3(round(sqrt(clamp(surf.f90, 0.0, 1.0)) * 1023.0));
+        guides.y = q.r | (q.g << 10u) | (q.b << 20u);
+        if (surf.domain == PBR_DOMAIN_SENV || surf.domain == PBR_DOMAIN_CLUTTER)
+        {
+            guides.y |= (1u << 30u);
+            if (any(greaterThan(surf.f0, vec3(0.0))))
+                guides.y |= (1u << 31u);
+        }
+        float peak = max(surf.f0.r, max(surf.f0.g, surf.f0.b));
+        guides.z = (guides.z & 0x00ff4000u) | PRIMARY_GUIDES_MATERIAL_MARK | index |
+            (primary_share_byte(sqrt(clamp(peak, 0.0, 1.0))) << 24u);
+    }
+
+    imageStore(out_inputs, pixel, inputs);
+    imageStore(out_guides, pixel, guides);
+    imageStore(out_diffuse, pixel, vec4(surf.diffuse, any(greaterThan(surf.emission, vec3(0.0))) ? 1.0 : 0.75));
+    imageStore(out_specular, pixel, vec4(surf.f0, any(greaterThan(surf.f0, vec3(0.0))) ? 1.0 : 0.0));
+    imageStore(out_emission, pixel, vec4(surf.emission, 1.0));
 }
 
 #endif

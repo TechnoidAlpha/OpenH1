@@ -254,7 +254,14 @@ struct rt_prev_inst
 /* the new textures found a frame at most (each may be read from the guest) */
 #define RT_TEXTURES_FOUND 16u
 /* the textures' slots: the scene's, then the fog screen's layers' maps
-(xgpu_vulkan_rt_fog_screen_maps), which the game's slots never name */
+(xgpu_vulkan_rt_fog_screen_maps), which the game's slots never name.
+Host-managed bindless images (e.g. Track 4 surface synth normal/ORM maps)
+allocate from [RT_HOST_TEX_FIRST .. XGPU_WORLD_RT_TEXTURES - 1] (476..511),
+never colliding with guest slots 1..475. */
+#define RT_HOST_TEX_FIRST 476u
+#define RT_HOST_TEX_COUNT (XGPU_WORLD_RT_TEXTURES - RT_HOST_TEX_FIRST)
+_Static_assert(RT_HOST_TEX_FIRST > 0u && RT_HOST_TEX_FIRST < XGPU_WORLD_RT_TEXTURES,
+	"host bindless texture range inside XGPU_WORLD_RT_TEXTURES");
 #define RT_TEXTURE_SLOTS (XGPU_WORLD_RT_TEXTURES + XGPU_VULKAN_RT_FOG_SCREEN_LAYERS)
 _Static_assert(XGPU_VULKAN_RT_GELS == XGPU_WORLD_RT_TEXTURES,
 	"a gel entry a scene texture slot (lt/lt2_lights.glsl's lt2_gel_cubes)");
@@ -598,6 +605,14 @@ static struct
 	RT_NOT_BUILT) */
 	uint32_t built_of[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
 	unsigned char hit_materials[XGPU_WORLD_RT_MATERIALS];
+	unsigned char eval_arrived[XGPU_WORLD_RT_MATERIALS];
+	/* Detected Xbox default stand-in bitmap RT texture slots (0 = not yet seen) */
+	uint32_t default_2d_slot;
+	uint32_t default_add_slot;
+	uint32_t default_detail_slot;
+	uint32_t default_bump_slot;
+	/* Host-managed bindless images in top range [RT_HOST_TEX_FIRST .. XGPU_WORLD_RT_TEXTURES - 1] */
+	struct xgpu_vulkan_image *host_images[RT_HOST_TEX_COUNT];
 	/* (the animated values' copy this frame's: xgpu_vulkan_rt_material_frame) */
 	uint32_t eval_frame;
 	/* (the glows' copy now, and each given instance's glows in it: their
@@ -1495,6 +1510,14 @@ static void rt_meshes_release(void)
 	rt.hit_uma_direct = 0;
 	rt.hit_used = rt.hit_capacity = 0;
 	memset(rt.hit_materials, 0, sizeof(rt.hit_materials));
+	memset(rt.eval_arrived, 0, sizeof(rt.eval_arrived));
+	memset(rt.materials_kept, 0, sizeof(rt.materials_kept));
+	memset(rt.eval_slots, 0, sizeof(rt.eval_slots));
+	rt.default_2d_slot = 0u;
+	rt.default_add_slot = 0u;
+	rt.default_detail_slot = 0u;
+	rt.default_bump_slot = 0u;
+	memset(rt.host_images, 0, sizeof(rt.host_images));
 	memset(rt.texture_usage, 0, sizeof(rt.texture_usage));
 	rt.hit_ssbo_generation++;
 	rt.hit_table_version++;
@@ -1640,6 +1663,7 @@ void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles)
 		again every frame, rt_textures_find; the next map's are given
 		again) */
 		xgpu_vulkan_rt_textures_again();
+		xgpu_vulkan_lt2_materials_reset();
 		return;
 	}
 	if (id >= XGPU_STREAM_WORLD_AO_MESHES || !count || count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES || !triangles ||
@@ -1777,6 +1801,149 @@ static void rt_hit_write(uint32_t at, const void *words, uint32_t count)
 #define RT_TEX_USE_MASK   2u
 #define RT_TEX_USE_NORMAL 4u
 static void rt_texture_mark_usage(uint32_t slot, unsigned char usage);
+
+/* Deduce Xbox default stand-in bitmap slots (multiplicative/white, detail/grey, bump/flat)
+ * by comparing HIT_MATERIALS (0 when shader omits map) against HIT_EVALS (non-zero default slot). */
+static void rt_detect_default_slots(uint32_t mat_id)
+{
+	struct xgpu_world_rt_material_eval ev;
+	uint32_t cls;
+	int changed = 0;
+
+	if (!rt.hit_words || mat_id >= XGPU_WORLD_RT_MATERIALS || !rt.eval_arrived[mat_id])
+		return;
+	memcpy(&ev, rt.hit_words + RT_HIT_EVAL + mat_id * 32u, sizeof(ev));
+	cls = ev.class_bits & XGPU_WORLD_RT_EVAL_CLASS_MASK;
+	if (cls == XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT)
+	{
+		if ((ev.class_bits & XGPU_WORLD_RT_EVAL_BIT_BUMP_IS_SPECULAR_MASK) &&
+			ev.slots[XGPU_WORLD_RT_EVAL_MAP_BUMP] && !rt.default_bump_slot)
+		{
+			rt.default_bump_slot = ev.slots[XGPU_WORLD_RT_EVAL_MAP_BUMP];
+			changed = 1;
+		}
+		if (rt.hit_materials[mat_id])
+		{
+			const struct xgpu_world_rt_material *m = &rt.materials_kept[mat_id];
+
+			if (!m->base_map && ev.slots[XGPU_WORLD_RT_EVAL_MAP_BASE] && !rt.default_2d_slot)
+			{
+				rt.default_2d_slot = ev.slots[XGPU_WORLD_RT_EVAL_MAP_BASE];
+				changed = 1;
+			}
+			if (!m->detail_map && ev.slots[XGPU_WORLD_RT_EVAL_MAP_PRIMARY_DETAIL] && !rt.default_detail_slot)
+			{
+				rt.default_detail_slot = ev.slots[XGPU_WORLD_RT_EVAL_MAP_PRIMARY_DETAIL];
+				changed = 1;
+			}
+			if (!m->bump_map && ev.slots[XGPU_WORLD_RT_EVAL_MAP_BUMP] && !rt.default_bump_slot)
+			{
+				rt.default_bump_slot = ev.slots[XGPU_WORLD_RT_EVAL_MAP_BUMP];
+				changed = 1;
+			}
+		}
+	}
+	else if (cls == XGPU_WORLD_RT_EVAL_CLASS_MODEL && rt.hit_materials[mat_id])
+	{
+		const struct xgpu_world_rt_material *m = &rt.materials_kept[mat_id];
+
+		if (!m->base_map && ev.slots[0] && !rt.default_2d_slot)
+		{
+			rt.default_2d_slot = ev.slots[0];
+			changed = 1;
+		}
+		if (!m->detail_map && ev.slots[1] && !rt.default_detail_slot)
+		{
+			rt.default_detail_slot = ev.slots[1];
+			changed = 1;
+		}
+		if (!(ev.class_bits & XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL) &&
+			!m->multipurpose_map && ev.slots[2] && !rt.default_2d_slot)
+		{
+			rt.default_2d_slot = ev.slots[2];
+			changed = 1;
+		}
+		if ((ev.class_bits & XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL) &&
+			!(m->flags & XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED) && ev.slots[2] && !rt.default_2d_slot)
+		{
+			rt.default_2d_slot = ev.slots[2];
+			changed = 1;
+		}
+	}
+	if (changed)
+		rt.evals_serial++;
+}
+
+static void rt_push_material_to_pbr(const struct xgpu_world_rt_material *m)
+{
+	struct xgpu_pbr_eval_input in;
+
+	if (!m || m->index >= PBR_MATERIALS_MAX)
+		return;
+	rt_detect_default_slots(m->index);
+	memset(&in, 0, sizeof(in));
+	in.present_mask = XGPU_PBR_EVAL_HAS_MATERIAL;
+	in.mat_kind = m->kind;
+	in.mat_flags = m->flags;
+	in.alpha_cutoff = m->alpha_cutoff;
+	in.alpha_map = m->alpha_map;
+	in.alpha_scale[0] = m->alpha_scale[0];
+	in.alpha_scale[1] = m->alpha_scale[1];
+	in.base_map = m->base_map;
+	in.detail_map = m->detail_map;
+	in.detail_scale = m->detail_scale;
+	in.multipurpose_map = m->multipurpose_map;
+	in.bump_map = m->bump_map;
+	in.normal_map = m->normal_map;
+	in.orm_map = m->orm_map;
+	in.lightmap = m->lightmap;
+	in.self_illumination = m->self_illumination;
+	if (rt.default_2d_slot || rt.default_add_slot || rt.default_detail_slot || rt.default_bump_slot)
+	{
+		in.present_mask |= XGPU_PBR_EVAL_HAS_DEFAULTS;
+		in.default_2d_slot = rt.default_2d_slot;
+		in.default_add_slot = rt.default_add_slot;
+		in.default_detail_slot = rt.default_detail_slot;
+		in.default_bump_slot = rt.default_bump_slot;
+	}
+	xgpu_vulkan_lt2_materials_set_eval_fields(m->index, &in);
+}
+
+static void rt_push_eval_to_pbr(const struct xgpu_world_rt_material_eval *ev)
+{
+	struct xgpu_pbr_eval_input in;
+
+	if (!ev || ev->index >= PBR_MATERIALS_MAX)
+		return;
+	rt_detect_default_slots(ev->index);
+	memset(&in, 0, sizeof(in));
+	in.present_mask = XGPU_PBR_EVAL_HAS_EVAL;
+	in.eval_class_bits = ev->class_bits;
+	memcpy(in.eval_slots, ev->slots, sizeof(in.eval_slots));
+	memcpy(in.eval_detail_scale, ev->detail_scale, sizeof(in.eval_detail_scale));
+	memcpy(in.eval_bump_scale, ev->bump_scale, sizeof(in.eval_bump_scale));
+	in.eval_illumination_scale = ev->illumination_scale;
+	in.eval_material_color = ev->material_color;
+	in.eval_plasma_on = ev->plasma_on;
+	in.eval_plasma_off = ev->plasma_off;
+	in.eval_reflection_perpendicular = ev->reflection_perpendicular;
+	in.eval_reflection_parallel = ev->reflection_parallel;
+	in.eval_specular_brightness = ev->specular_brightness;
+	in.eval_lightmap_brightness_scale = ev->lightmap_brightness_scale;
+	in.eval_specular_perpendicular = ev->specular_perpendicular;
+	in.eval_specular_parallel = ev->specular_parallel;
+	memcpy(in.eval_intensity, ev->intensity, sizeof(in.eval_intensity));
+	in.eval_radiosity_power = ev->radiosity_power;
+	if (rt.default_2d_slot || rt.default_add_slot || rt.default_detail_slot || rt.default_bump_slot)
+	{
+		in.present_mask |= XGPU_PBR_EVAL_HAS_DEFAULTS;
+		in.default_2d_slot = rt.default_2d_slot;
+		in.default_add_slot = rt.default_add_slot;
+		in.default_detail_slot = rt.default_detail_slot;
+		in.default_bump_slot = rt.default_bump_slot;
+	}
+	xgpu_vulkan_lt2_materials_set_eval_fields(ev->index, &in);
+}
 
 /* a material's slots in range (FALSE: not) */
 static int rt_material_checked(const struct xgpu_world_rt_material *material)
@@ -2025,6 +2192,7 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 		rt_texture_mark_usage(materials[index].multipurpose_map, RT_TEX_USE_MASK);
 		rt_texture_mark_usage(materials[index].normal_map, RT_TEX_USE_NORMAL);
 		rt_texture_mark_usage(materials[index].bump_map, RT_TEX_USE_NORMAL);
+		rt_push_material_to_pbr(&materials[index]);
 	}
 	/* (its alpha-tested triangles' micromap, made once their maps are
 	found: their map coordinates and materials kept till then) */
@@ -2087,6 +2255,7 @@ void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *eva
 		if (good && memcmp(rt.hit_words + RT_HIT_EVAL + eval->index * 32u, eval, 128))
 		{
 			rt_hit_write(RT_HIT_EVAL + eval->index * 32u, eval, 32);
+			rt.eval_arrived[eval->index] = 1;
 			for (map = 0; map < XGPU_WORLD_RT_EVAL_MAPS; map++)
 				rt.eval_slots[eval->index][map] = (uint16_t)eval->slots[map];
 			if ((eval->class_bits & XGPU_WORLD_RT_EVAL_CLASS_MASK) == XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT)
@@ -2106,6 +2275,7 @@ void xgpu_vulkan_rt_material_evals(const struct xgpu_world_rt_material_eval *eva
 				rt_texture_mark_usage(eval->slots[1], RT_TEX_USE_COLOR);
 			}
 			rt.evals_serial++;
+			rt_push_eval_to_pbr(eval);
 		}
 	}
 }
@@ -2291,6 +2461,8 @@ void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint3
 		uint32_t slot = textures[index].slot;
 
 		if (!slot || slot >= XGPU_WORLD_RT_TEXTURES)
+			continue;
+		if (slot >= RT_HOST_TEX_FIRST && rt.host_images[XGPU_WORLD_RT_TEXTURES - 1u - slot])
 			continue;
 		rt.textures[slot] = textures[index].stage;
 		/* (found again at the next frame) */
@@ -2761,6 +2933,7 @@ void xgpu_vulkan_rt_textures_again(void)
 	memset(rt.textures, 0, sizeof(rt.textures));
 	memset(rt.texture_views, 0, sizeof(rt.texture_views));
 	memset(rt.texture_usage, 0, sizeof(rt.texture_usage));
+	memset(rt.host_images, 0, sizeof(rt.host_images));
 	rt.textures_all_version = rt.hit_version + 1u;
 	memset(rt.cube_views, 0, sizeof(rt.cube_views));
 	rt_bindless_dirty_clear();
@@ -2775,6 +2948,77 @@ void xgpu_vulkan_rt_textures_again(void)
 	rt.texture_keepalive_cursor = 1;
 	rt.textures_serial = 0;
 	rt.hit_version++;
+}
+
+uint16_t xgpu_vulkan_rt_register_host_image(struct xgpu_vulkan_image *img, uint32_t usage)
+{
+	VkImageView view;
+	uint32_t i;
+
+	if (!rt.ready || !img)
+		return 0u;
+	view = xgpu_vulkan_image_view(img);
+	if (view == VK_NULL_HANDLE)
+		return 0u;
+	/* Deduplicate by image pointer so each baked recipe registers at most once. */
+	for (i = 0u; i < RT_HOST_TEX_COUNT; i++)
+	{
+		uint32_t slot = XGPU_WORLD_RT_TEXTURES - 1u - i;
+
+		if (rt.host_images[i] == img)
+		{
+			rt.texture_usage[slot] |= (unsigned char)(usage & 7u);
+			if (rt.texture_views[slot] != view)
+			{
+				rt.texture_views[slot] = view;
+				rt_texture_changed(slot);
+				rt_bindless_tex_dirty(slot);
+				rt.hit_version++;
+			}
+			return (uint16_t)slot;
+		}
+	}
+	/* Allocate top-down from dedicated host range [476..511], never colliding with guest slots. */
+	for (i = 0u; i < RT_HOST_TEX_COUNT; i++)
+	{
+		uint32_t slot = XGPU_WORLD_RT_TEXTURES - 1u - i;
+
+		if (!rt.host_images[i] && rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
+		{
+			rt.host_images[i] = img;
+			rt.texture_usage[slot] = (unsigned char)(usage & 7u);
+			rt.texture_views[slot] = view;
+			rt.cube_views[slot] = VK_NULL_HANDLE;
+			rt_texture_unresolved_clear(slot);
+			rt_texture_changed(slot);
+			rt_bindless_tex_dirty(slot);
+			rt.hit_version++;
+			return (uint16_t)slot;
+		}
+	}
+	return 0u;
+}
+
+void xgpu_vulkan_rt_unregister_host_image(const struct xgpu_vulkan_image *img)
+{
+	uint32_t i;
+
+	if (!rt.ready || !img)
+		return;
+	for (i = 0u; i < RT_HOST_TEX_COUNT; i++)
+	{
+		uint32_t slot = XGPU_WORLD_RT_TEXTURES - 1u - i;
+
+		if (rt.host_images[i] == img)
+		{
+			rt.host_images[i] = NULL;
+			rt.texture_views[slot] = VK_NULL_HANDLE;
+			rt.texture_usage[slot] = 0u;
+			rt_texture_changed(slot);
+			rt_bindless_tex_dirty(slot);
+			rt.hit_version++;
+		}
+	}
 }
 
 /* ---------- the store's lattice (lt2's bake: xgpu_vulkan_lt2_bake.c,
@@ -12288,6 +12532,11 @@ static void rt_terrain_upload_clutter_materials(uint32_t biome)
 	for (k = 0u; k < XGPU_TERRAIN_CLUTTER_MAT_COUNT; k++)
 	{
 		uint32_t mid = XGPU_TERRAIN_CLUTTER_MAT_BASE + k;
+		struct xgpu_world_rt_material_eval ev_def;
+		struct xgpu_pbr_material pbr;
+		float rough = 0.5f, refl = 0.04f;
+		float r, g, b;
+		uint32_t surf, flags;
 
 		if (mid >= XGPU_WORLD_RT_MATERIALS)
 			continue;
@@ -12295,6 +12544,40 @@ static void rt_terrain_upload_clutter_materials(uint32_t biome)
 		rt_hit_write(RT_HIT_MATERIAL + mid * 16u, hit_mats[k], 16u);
 		memcpy(&rt.materials_kept[mid], hit_mats[k], sizeof(rt.materials_kept[mid]));
 		rt_hit_write(RT_HIT_EVAL + mid * 32u, hit_evals[k], 32u);
+
+		memcpy(&ev_def, hit_evals[k], sizeof(ev_def));
+		memcpy(&rough, &pt_mats[k][1], sizeof(rough));
+		memcpy(&refl, &pt_mats[k][5], sizeof(refl));
+		r = powf((float)((ev_def.material_color >> 16u) & 0xFFu) * (1.0f / 255.0f), 2.2f);
+		g = powf((float)((ev_def.material_color >> 8u) & 0xFFu) * (1.0f / 255.0f), 2.2f);
+		b = powf((float)(ev_def.material_color & 0xFFu) * (1.0f / 255.0f), 2.2f);
+
+		memset(&pbr, 0, sizeof(pbr));
+		surf = (mid == XGPU_TERRAIN_CLUTTER_MAT_GRASS) ? PBR_SURF_FOLIAGE_THIN : PBR_SURF_OPAQUE;
+		flags = PBR_MAT_VALID | PBR_MAT_INSTANCE_TINT | PBR_MAT_HAS_SPECULAR |
+			PBR_MAT_HAS_CURATED_ROUGH | PBR_MAT_HAS_CURATED_REFL | PBR_MAT_CAN_SHARC_CACHE;
+		if (mid == XGPU_TERRAIN_CLUTTER_MAT_GRASS)
+			flags |= PBR_MAT_FOLIAGE | PBR_MAT_TWO_SIDED;
+		pbr.header =
+			((PBR_DOMAIN_CLUTTER & PBR_HDR_DOMAIN_MASK) << PBR_HDR_DOMAIN_SHIFT) |
+			((surf & PBR_HDR_SURF_MASK) << PBR_HDR_SURF_SHIFT);
+		pbr.flags = flags;
+		pbr.f0_perp_rg = rt_half(refl) | (rt_half(refl) << 16u);
+		pbr.f0_perp_b_rough = rt_half(refl) | (rt_half(rough) << 16u);
+		pbr.f0_para_rg = rt_half(refl) | (rt_half(refl) << 16u);
+		pbr.f0_para_b_cube_r = rt_half(refl) | (rt_half(0.0f) << 16u);
+		pbr.curated_rr = rt_half(rough) | (rt_half(refl) << 16u);
+		pbr.base_tint_rg = rt_half(r) | (rt_half(g) << 16u);
+		pbr.base_tint_b_ior = rt_half(b) | (rt_half(1.5f) << 16u);
+		pbr.uv_scale_0[0] = pbr.uv_scale_0[1] = 1.0f;
+		pbr.uv_scale_1[0] = pbr.uv_scale_1[1] = 1.0f;
+		pbr.uv_scale_2[0] = pbr.uv_scale_2[1] = 1.0f;
+		pbr.uv_scale_3[0] = pbr.uv_scale_3[1] = 1.0f;
+		pbr.uv_scale_4 = 1.0f;
+		pbr.emit_rad_b_scale = rt_half(0.0f) | (rt_half(1.0f) << 16u);
+		pbr.relief_ao_cutoff = rt_half(0.0f) | (rt_half(127.0f / 255.0f) << 16u);
+		pbr.coat_bump_scale = rt_half(0.0f) | (rt_half(1.0f) << 16u);
+		xgpu_vulkan_lt2_materials_set_synthetic(mid, &pbr);
 	}
 	mat_buf = xgpu_vulkan_lt2_materials_buffer();
 	if (mat_buf)

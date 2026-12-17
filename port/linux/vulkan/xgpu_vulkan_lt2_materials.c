@@ -31,6 +31,7 @@ aside.
 #include "xgpu.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_materials.h"
+#include "xgpu_pbr_material_abi.h"
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_surface_synth.h"
 #include "xgpu_vulkan_rt.h"
@@ -72,6 +73,7 @@ decorations each lit as a lamp */
 #define MATERIALS_RUBBER_METAL (1u << (MATERIALS_FIELDS + 1))
 #define MATERIALS_SPECULAR_TINT (1u << (MATERIALS_FIELDS + 2))
 #define MATERIALS_MOST XGPU_WORLD_RT_MATERIALS
+_Static_assert(MATERIALS_MOST == PBR_MATERIALS_MAX, "MATERIALS_MOST must match PBR_MATERIALS_MAX");
 
 /* Pre-baked unified PBR block (words 8..15 of each 64-byte material entry;
 must match lt/lt2_material.glsl's PT_MAT_WORD_* and PT_MAT_FLAG_* exactly) */
@@ -158,6 +160,16 @@ static struct
 	int pbr_dirty, buffer_dirty;
 	struct xgpu_vulkan_buffer *buffer;
 	struct xgpu_vulkan_buffer *relief_buffer;
+	/* Canonical 128-byte PbrMaterial table (xgpu_pbr_material_abi.h, 512 KB GPU buffer) */
+	struct xgpu_pbr_material pbr[PBR_MATERIALS_MAX];
+	uint8_t pbr_synthetic[PBR_MATERIALS_MAX];
+	uint16_t pbr_synth_norm[PBR_MATERIALS_MAX];
+	uint16_t pbr_synth_orm[PBR_MATERIALS_MAX];
+	struct xgpu_pbr_eval_input pbr_eval[PBR_MATERIALS_MAX];
+	uint8_t pbr_eval_mask[PBR_MATERIALS_MAX];
+	uint32_t default_slots[4]; /* 0:2d, 1:add, 2:detail, 3:bump */
+	int pbr_buffer_dirty;
+	struct xgpu_vulkan_buffer *pbr_buffer;
 } materials;
 
 /* a path as the table and the game are compared: lower case, forward
@@ -798,9 +810,117 @@ static int materials_update_cubes(void)
 	return changed;
 }
 
-/* Bake words 8..15 (the unified PBR block) for one material from its curated words[0..7],
+/* IEEE-754 float32 -> float16 (round-to-nearest-even; clamps finite overflow to 65504.0). */
+static uint16_t pbr_f32_to_f16(float value)
+{
+	uint32_t bits, sign, exp, mant;
+
+	memcpy(&bits, &value, sizeof(bits));
+	sign = (bits >> 16u) & 0x8000u;
+	exp = (bits >> 23u) & 0xFFu;
+	mant = bits & 0x007FFFFFu;
+	if (exp == 255u)
+	{
+		if (mant != 0u)
+			return (uint16_t)(sign | 0x7E00u | (mant >> 13u));
+		return (uint16_t)(sign | 0x7C00u);
+	}
+	if (exp > 142u)
+		return (uint16_t)(sign | 0x7BFFu);
+	if (exp < 113u)
+	{
+		uint32_t shift, sub, rem, half;
+
+		if (exp < 102u)
+			return (uint16_t)sign;
+		mant |= 0x00800000u;
+		shift = 126u - exp; /* 14..24 */
+		sub = mant >> shift;
+		rem = mant & ((1u << shift) - 1u);
+		half = 1u << (shift - 1u);
+		if (rem > half || (rem == half && (sub & 1u) != 0u))
+			sub++;
+		return (uint16_t)(sign | sub);
+	}
+	{
+		uint32_t h_exp = (exp - 112u) << 10u;
+		uint32_t h_mant = mant >> 13u;
+		uint32_t rem = mant & 0x1FFFu;
+		uint32_t h = h_exp | h_mant;
+
+		if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u) != 0u))
+			h++;
+		if (h >= 0x7C00u)
+			h = 0x7BFFu;
+		return (uint16_t)(sign | h);
+	}
+}
+
+static uint32_t pbr_pack_f16x2(float lo, float hi)
+{
+	return (uint32_t)pbr_f32_to_f16(lo) | ((uint32_t)pbr_f32_to_f16(hi) << 16u);
+}
+
+static void pbr_d3d_to_rgba(uint32_t argb, float out[4])
+{
+	out[0] = (float)((argb >> 16u) & 255u) * (1.0f / 255.0f);
+	out[1] = (float)((argb >> 8u) & 255u) * (1.0f / 255.0f);
+	out[2] = (float)(argb & 255u) * (1.0f / 255.0f);
+	out[3] = (float)((argb >> 24u) & 255u) * (1.0f / 255.0f);
+}
+
+static uint32_t pbr_d3d_to_rgba8_rlow(uint32_t argb)
+{
+	uint32_t r = (argb >> 16u) & 255u;
+	uint32_t g = (argb >> 8u) & 255u;
+	uint32_t b = argb & 255u;
+	uint32_t a = (argb >> 24u) & 255u;
+
+	return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+static float pbr_gamma22_to_lin(float c)
+{
+	float clamped = materials_clampf(c, 0.0f, 1.0f);
+
+	return clamped > 0.0f ? powf(clamped, 2.2f) : 0.0f;
+}
+
+static void pbr_linearize_model_f0(const float tint_gamma[3], float brightness, float out_lin[3])
+{
+	float r = materials_clampf(tint_gamma[0], 0.0f, 1.0f);
+	float g = materials_clampf(tint_gamma[1], 0.0f, 1.0f);
+	float b = materials_clampf(tint_gamma[2], 0.0f, 1.0f);
+	float mx = fmaxf(r, fmaxf(g, b));
+	float br = materials_clampf(brightness, 0.0f, 1.0f);
+	float br_lin = br > 0.0f ? powf(br, 2.2f) : 0.0f;
+
+	if (mx > 1.0e-4f && br_lin > 0.0f)
+	{
+		float base = powf(mx, 2.2f) * br_lin;
+
+		out_lin[0] = materials_clampf(base * powf(r / mx, 1.35f), 0.0f, 1.0f);
+		out_lin[1] = materials_clampf(base * powf(g / mx, 1.35f), 0.0f, 1.0f);
+		out_lin[2] = materials_clampf(base * powf(b / mx, 1.35f), 0.0f, 1.0f);
+	}
+	else
+	{
+		out_lin[0] = out_lin[1] = out_lin[2] = 0.0f;
+	}
+}
+
+static uint32_t pbr_strip_default(uint32_t slot, uint32_t def_a, uint32_t def_b)
+{
+	if (!slot || slot >= XGPU_WORLD_RT_TEXTURES)
+		return 0u;
+	if ((def_a && slot == def_a) || (def_b && slot == def_b))
+		return 0u;
+	return slot;
+}
+
+/* Bake words 8..15 (the legacy 64B unified PBR block) for one material from its curated words[0..7],
 its HIT_EVALS record, and the CPU-measured cubemap stats. */
-static void materials_bake_pbr_one(uint32_t material)
+static void materials_bake_legacy_pbr_one(uint32_t material)
 {
 	uint32_t *words = &materials.words[material * MATERIALS_WORDS];
 	uint32_t set = words[0];
@@ -898,6 +1018,556 @@ static void materials_bake_pbr_one(uint32_t material)
 	words[PT_MAT_WORD_SPEC_TINT] = spec_tint;
 }
 
+/* Bake one canonical 128-byte struct xgpu_pbr_material (xgpu_pbr_material_abi.h).
+ * Never clobbers synthetic entries (e.g. terrain clutter 4080..4083) and preserves Track 4
+ * synth normal/ORM bindless slot attachments across re-bakes. */
+static void materials_bake_canonical_pbr_one(uint32_t mid)
+{
+	struct xgpu_pbr_material out;
+	const uint32_t *words;
+	const struct xgpu_pbr_eval_input *ev;
+	uint8_t ev_mask;
+	int has_mat, has_eval, legacy_eval_ok = 0;
+	uint32_t set, eval_bits = 0u, eval_cls = 0u, mat_kind = 0u, mat_flags = 0u;
+	uint32_t legacy_bits = 0u, legacy_cube = 0u;
+	float legacy_perp_a = 0.0f, legacy_para_a = 0.0f;
+	float spec_bright = 0.0f, para_bright = 0.0f;
+	uint32_t domain = PBR_DOMAIN_NONE, surf = PBR_SURF_OPAQUE, subtype = 0u;
+	uint32_t astra_fam = 0u, astra_prof = 0u, combiner = 0u, trans_mode = 0u;
+	uint32_t flags = 0u;
+	uint32_t def_2d, def_add, def_det, def_bmp;
+	uint32_t albedo_slot = 0u, detail_slot = 0u, detail2_slot = 0u, micro_slot = 0u;
+	uint32_t normal_slot = 0u, orm_slot = 0u, multi_slot = 0u, illum_slot = 0u;
+	uint32_t cube_slot = 0u, alpha_slot = 0u;
+	float f0_perp_lin[3] = { 0.0f, 0.0f, 0.0f };
+	float f0_para_lin[3] = { 0.0f, 0.0f, 0.0f };
+	float base_tint_lin[3] = { 1.0f, 1.0f, 1.0f };
+	float base_roughness = 1.0f, cube_r = 0.0f, ior = 1.5f;
+	float curated_rough = -1.0f, curated_refl = -1.0f;
+	float emission_scale = 1.0f, body = 0.0f, bump_scale = 1.0f;
+	float alpha_cutoff = 127.0f / 255.0f;
+	float emit_rad[3] = { 0.0f, 0.0f, 0.0f };
+	float radiosity_power = 0.0f;
+	uint32_t spec_tint = 0u, cube_tint = 0u;
+	uint32_t plasma_on = 0u, plasma_off = 0u;
+
+	if (mid >= PBR_MATERIALS_MAX || materials.pbr_synthetic[mid])
+		return;
+
+	memset(&out, 0, sizeof(out));
+	words = &materials.words[mid * MATERIALS_WORDS];
+	set = words[0];
+	ev = &materials.pbr_eval[mid];
+	ev_mask = materials.pbr_eval_mask[mid];
+	has_mat = (ev_mask & XGPU_PBR_EVAL_HAS_MATERIAL) != 0u;
+	has_eval = (ev_mask & XGPU_PBR_EVAL_HAS_EVAL) != 0u;
+
+	def_2d = ev->default_2d_slot ? ev->default_2d_slot : materials.default_slots[0];
+	def_add = ev->default_add_slot ? ev->default_add_slot : materials.default_slots[1];
+	def_det = ev->default_detail_slot ? ev->default_detail_slot : materials.default_slots[2];
+	def_bmp = ev->default_bump_slot ? ev->default_bump_slot : materials.default_slots[3];
+
+	/* Curated materials.toml overrides */
+	if ((set & (1u << 0u)) != 0u)
+	{
+		flags |= PBR_MAT_HAS_CURATED_ROUGH;
+		memcpy(&curated_rough, &words[1u + 0u], sizeof(curated_rough));
+		curated_rough = materials_clampf(curated_rough, 0.0f, 1.0f);
+	}
+	if ((set & (1u << 4u)) != 0u)
+	{
+		flags |= PBR_MAT_HAS_CURATED_REFL;
+		memcpy(&curated_refl, &words[1u + 4u], sizeof(curated_refl));
+		curated_refl = materials_clampf(curated_refl, 0.0f, 1.0f);
+		if (curated_refl >= PT_MAT_CONDUCTOR_THRESHOLD)
+			flags |= PBR_MAT_IS_CONDUCTOR;
+	}
+	if ((set & (1u << 3u)) != 0u)
+	{
+		float em = 1.0f;
+
+		memcpy(&em, &words[1u + 3u], sizeof(em));
+		emission_scale = em >= 0.0f ? em : 1.0f;
+	}
+	if ((set & (1u << 5u)) != 0u)
+	{
+		memcpy(&body, &words[1u + 5u], sizeof(body));
+		body = materials_clampf(body, 0.0f, 1.0f);
+	}
+	if ((set & (1u << 6u)) != 0u)
+	{
+		memcpy(&bump_scale, &words[1u + 6u], sizeof(bump_scale));
+		bump_scale = materials_clampf(bump_scale, 0.0f, 1.0f);
+	}
+	if ((set & MATERIALS_SPECULAR_TINT) != 0u)
+	{
+		flags |= PBR_MAT_HAS_SPEC_TINT;
+		spec_tint = materials.spec_tint[mid];
+	}
+	if ((set & MATERIALS_RUBBER_METAL) != 0u)
+		flags |= PBR_MAT_RUBBER_METAL;
+	if ((set & MATERIALS_PT_TAG_POWER) != 0u)
+		flags |= PBR_MAT_PT_TAG_POWER;
+	if (materials.relief[mid][0] > 0.0f || materials.relief[mid][1] > 0.0f || materials.relief[mid][2] > 0.0f)
+		flags |= PBR_MAT_HAS_RELIEF;
+
+	/* Gather HIT_MATERIALS & HIT_EVALS (falling back to xgpu_vulkan_rt_material_eval_pbr if needed) */
+	if (has_mat)
+	{
+		mat_kind = ev->mat_kind;
+		mat_flags = ev->mat_flags;
+		alpha_cutoff = ev->alpha_cutoff;
+	}
+	if (has_eval)
+	{
+		eval_bits = ev->eval_class_bits;
+		eval_cls = eval_bits & XGPU_WORLD_RT_EVAL_CLASS_MASK;
+		spec_bright = ev->eval_specular_brightness;
+		para_bright = ev->eval_lightmap_brightness_scale;
+		cube_slot = ev->eval_slots[XGPU_WORLD_RT_EVAL_MAP_CUBE];
+		radiosity_power = ev->eval_radiosity_power;
+		emit_rad[0] = fmaxf(ev->eval_intensity[0], 0.0f) * emission_scale;
+		emit_rad[1] = fmaxf(ev->eval_intensity[1], 0.0f) * emission_scale;
+		emit_rad[2] = fmaxf(ev->eval_intensity[2], 0.0f) * emission_scale;
+	}
+	else if (xgpu_vulkan_rt_material_eval_pbr(mid, &legacy_bits, &legacy_cube, &legacy_perp_a, &legacy_para_a))
+	{
+		legacy_eval_ok = 1;
+		eval_bits = legacy_bits;
+		eval_cls = eval_bits & XGPU_WORLD_RT_EVAL_CLASS_MASK;
+		spec_bright = legacy_perp_a;
+		para_bright = legacy_para_a;
+		cube_slot = legacy_cube;
+	}
+	if (cube_slot >= XGPU_WORLD_RT_TEXTURES)
+		cube_slot = 0u;
+
+	if (has_mat || has_eval || legacy_eval_ok)
+		flags |= PBR_MAT_VALID;
+
+	/* Domain classification */
+	if (eval_cls == XGPU_WORLD_RT_EVAL_CLASS_ENVIRONMENT)
+		domain = PBR_DOMAIN_SENV;
+	else if (eval_cls == XGPU_WORLD_RT_EVAL_CLASS_MODEL)
+		domain = (eval_bits & XGPU_WORLD_RT_EVAL_BIT_ENVIRONMENT_ON_MODEL) != 0u ?
+			PBR_DOMAIN_SENV_ON_MODEL : PBR_DOMAIN_SOSO;
+	else if (has_mat)
+	{
+		if (mat_kind == 8u) /* _shader_type_transparent_glass */
+			domain = PBR_DOMAIN_SGLA;
+		else if (mat_kind == 7u) /* _shader_type_transparent_water */
+			domain = PBR_DOMAIN_SWAT;
+		else if (mat_kind == 3u) /* _shader_type_environment */
+			domain = PBR_DOMAIN_SENV;
+		else if (mat_kind == 4u) /* _shader_type_model */
+			domain = PBR_DOMAIN_SOSO;
+		else if (mat_kind == 5u || mat_kind == 6u || (mat_flags & XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED) != 0u)
+			domain = PBR_DOMAIN_CUTOUT;
+	}
+
+	/* Two-sided, alpha-tested, foliage, transparent transmission mode */
+	if ((mat_flags & XGPU_WORLD_RT_MATERIAL_TWO_SIDED) != 0u)
+		flags |= PBR_MAT_TWO_SIDED;
+	if ((mat_flags & XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED) != 0u ||
+		(domain == PBR_DOMAIN_SENV && (eval_bits & XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED) != 0u))
+		flags |= PBR_MAT_ALPHA_TESTED;
+	if (has_mat && mat_kind == 4u &&
+		(mat_flags & (XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED | XGPU_WORLD_RT_MATERIAL_TWO_SIDED)) ==
+		(XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED | XGPU_WORLD_RT_MATERIAL_TWO_SIDED))
+		flags |= PBR_MAT_FOLIAGE;
+	if (domain == PBR_DOMAIN_SOSO)
+		flags |= PBR_MAT_INSTANCE_TINT;
+	if (has_mat && (mat_flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) != 0u)
+		trans_mode = (ev->self_illumination >> XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT) & PBR_HDR_TRANS_MODE_MASK;
+
+	/* Astra scenery family & widened 8-bit profile (0..255) */
+	if (materials.scenery_family[mid] != 0u)
+	{
+		uint32_t sc_fam = (uint32_t)materials.scenery_family[mid];
+
+		if ((sc_fam != XGPU_SCENERY_FAMILY_TERRAIN && sc_fam != XGPU_SCENERY_FAMILY_CLIFF) ||
+			!(flags & PBR_MAT_VALID) || domain == PBR_DOMAIN_SENV)
+		{
+			astra_fam = sc_fam & PBR_HDR_ASTRA_FAM_MASK;
+			astra_prof = (uint32_t)materials.scenery_profile[mid] & PBR_HDR_ASTRA_PROF_MASK;
+		}
+	}
+
+	/* Subtype, combiner, UV scales, colors, F0, base roughness, and texture slot routing */
+	out.uv_scale_0[0] = out.uv_scale_0[1] = 1.0f;
+	out.uv_scale_1[0] = out.uv_scale_1[1] = 1.0f;
+	out.uv_scale_2[0] = out.uv_scale_2[1] = 1.0f;
+	out.uv_scale_3[0] = out.uv_scale_3[1] = 1.0f;
+	out.uv_scale_4 = 1.0f;
+
+	if (domain == PBR_DOMAIN_SENV)
+	{
+		uint32_t type = (eval_bits >> XGPU_WORLD_RT_EVAL_SHIFT_TYPE) & 3u;
+		uint32_t det_fn = (eval_bits >> XGPU_WORLD_RT_EVAL_SHIFT_DETAIL_FUNCTION) & 3u;
+		uint32_t mic_fn = (eval_bits >> XGPU_WORLD_RT_EVAL_SHIFT_MICRO_FUNCTION) & 3u;
+		uint32_t refl_type = (eval_bits >> XGPU_WORLD_RT_EVAL_SHIFT_REFLECTION_TYPE) & 3u;
+
+		subtype = type;
+		combiner = (det_fn & 3u) | ((mic_fn & 3u) << 2u) | ((refl_type & 3u) << 4u);
+		if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_ANIMATED) != 0u)
+			flags |= PBR_MAT_HAS_TEX_ANIM;
+		if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR) != 0u)
+			flags |= PBR_MAT_IS_DYNAMIC_MIRROR;
+		if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_BUMP_IS_SPECULAR_MASK) != 0u)
+			flags |= PBR_MAT_BUMP_IS_SPEC_MASK;
+
+		albedo_slot = has_mat ? pbr_strip_default(ev->base_map, def_2d, 0u) :
+			(has_eval ? pbr_strip_default(ev->eval_slots[XGPU_WORLD_RT_EVAL_MAP_BASE], def_2d, 0u) : 0u);
+		detail_slot = has_mat ? pbr_strip_default(ev->detail_map, def_det, def_2d) :
+			(has_eval ? pbr_strip_default(ev->eval_slots[XGPU_WORLD_RT_EVAL_MAP_PRIMARY_DETAIL], def_det, def_2d) : 0u);
+		if (has_eval)
+		{
+			detail2_slot = pbr_strip_default(ev->eval_slots[XGPU_WORLD_RT_EVAL_MAP_SECONDARY_DETAIL], def_det, def_2d);
+			micro_slot = pbr_strip_default(ev->eval_slots[XGPU_WORLD_RT_EVAL_MAP_MICRO_DETAIL], def_det, def_2d);
+			out.uv_scale_0[0] = ev->eval_detail_scale[0];
+			out.uv_scale_0[1] = ev->eval_detail_scale[1];
+			out.uv_scale_1[0] = ev->eval_detail_scale[2];
+			out.uv_scale_1[1] = ev->eval_detail_scale[3];
+			out.uv_scale_2[0] = ev->eval_detail_scale[4];
+			out.uv_scale_2[1] = ev->eval_detail_scale[5];
+			out.uv_scale_3[0] = ev->eval_bump_scale[0];
+			out.uv_scale_3[1] = ev->eval_bump_scale[1];
+			out.uv_scale_4 = ev->eval_illumination_scale;
+			{
+				float mc[4];
+
+				pbr_d3d_to_rgba(ev->eval_material_color, mc);
+				base_tint_lin[0] = pbr_gamma22_to_lin(mc[0]);
+				base_tint_lin[1] = pbr_gamma22_to_lin(mc[1]);
+				base_tint_lin[2] = pbr_gamma22_to_lin(mc[2]);
+			}
+			plasma_on = pbr_d3d_to_rgba8_rlow(ev->eval_plasma_on);
+			plasma_off = pbr_d3d_to_rgba8_rlow(ev->eval_plasma_off);
+		}
+		if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) != 0u)
+		{
+			if (has_eval)
+				illum_slot = pbr_strip_default(ev->eval_slots[XGPU_WORLD_RT_EVAL_MAP_SELF_ILLUMINATION], def_add, def_2d);
+			if (illum_slot != 0u)
+				flags |= PBR_MAT_HAS_ILLUM_MAP;
+			if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_UNFILTERED) != 0u)
+				flags |= PBR_MAT_ILLUM_UNFILTERED;
+			if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION_ANIMATED) != 0u)
+				flags |= PBR_MAT_ILLUM_ANIMATED;
+		}
+		if ((flags & PBR_MAT_BUMP_IS_SPEC_MASK) != 0u)
+		{
+			/* Route bump-as-specular-mask into multi_slot so normal_slot stays strictly a normal map */
+			multi_slot = (has_mat && ev->bump_map) ? pbr_strip_default(ev->bump_map, def_bmp, def_2d) :
+				(has_eval ? pbr_strip_default(ev->eval_slots[XGPU_WORLD_RT_EVAL_MAP_BUMP], def_bmp, def_2d) : 0u);
+		}
+		/* Environment base roughness & pre-linearized F0 */
+		if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR) != 0u)
+			base_roughness = 0.0f;
+		else if (spec_bright > 0.0f)
+		{
+			float base_a2 = (eval_bits & XGPU_WORLD_RT_EVAL_BIT_SPECULAR_EXTRA_SHINY) != 0u ?
+				(2.0f / 130.0f) : (2.0f / 34.0f);
+
+			base_roughness = sqrtf(sqrtf(base_a2));
+		}
+		else if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_REFLECTION) != 0u)
+			base_roughness = 0.0f;
+		else
+			base_roughness = 1.0f;
+
+		if ((eval_bits & (XGPU_WORLD_RT_EVAL_BIT_REFLECTION | XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR)) != 0u)
+		{
+			flags |= PBR_MAT_HAS_SPECULAR;
+			if (has_eval)
+			{
+				float perp[4], para[4];
+
+				pbr_d3d_to_rgba(ev->eval_reflection_perpendicular, perp);
+				pbr_d3d_to_rgba(ev->eval_reflection_parallel, para);
+				f0_perp_lin[0] = pbr_gamma22_to_lin(perp[0] * perp[3]);
+				f0_perp_lin[1] = pbr_gamma22_to_lin(perp[1] * perp[3]);
+				f0_perp_lin[2] = pbr_gamma22_to_lin(perp[2] * perp[3]);
+				f0_para_lin[0] = pbr_gamma22_to_lin(para[0] * para[3]);
+				f0_para_lin[1] = pbr_gamma22_to_lin(para[1] * para[3]);
+				f0_para_lin[2] = pbr_gamma22_to_lin(para[2] * para[3]);
+			}
+			else if (spec_bright > 0.0f)
+			{
+				float f0 = pbr_gamma22_to_lin(spec_bright);
+
+				f0_perp_lin[0] = f0_perp_lin[1] = f0_perp_lin[2] = f0;
+				f0_para_lin[0] = f0_para_lin[1] = f0_para_lin[2] = f0;
+			}
+		}
+		else if (spec_bright > 0.0f)
+		{
+			flags |= PBR_MAT_HAS_SPECULAR;
+			if (has_eval)
+			{
+				float perp[4], para[4];
+
+				pbr_d3d_to_rgba(ev->eval_specular_perpendicular, perp);
+				pbr_d3d_to_rgba(ev->eval_specular_parallel, para);
+				f0_perp_lin[0] = pbr_gamma22_to_lin(perp[0] * spec_bright);
+				f0_perp_lin[1] = pbr_gamma22_to_lin(perp[1] * spec_bright);
+				f0_perp_lin[2] = pbr_gamma22_to_lin(perp[2] * spec_bright);
+				f0_para_lin[0] = pbr_gamma22_to_lin(para[0] * spec_bright);
+				f0_para_lin[1] = pbr_gamma22_to_lin(para[1] * spec_bright);
+				f0_para_lin[2] = pbr_gamma22_to_lin(para[2] * spec_bright);
+			}
+			else
+			{
+				float f0 = pbr_gamma22_to_lin(spec_bright);
+
+				f0_perp_lin[0] = f0_perp_lin[1] = f0_perp_lin[2] = f0;
+				f0_para_lin[0] = f0_para_lin[1] = f0_para_lin[2] = f0;
+			}
+		}
+	}
+	else if (domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_SENV_ON_MODEL)
+	{
+		uint32_t det_fn = (eval_bits >> XGPU_WORLD_RT_EVAL_SHIFT_DETAIL_FUNCTION) & 3u;
+		uint32_t mask_kind = (eval_bits >> XGPU_WORLD_RT_EVAL_SHIFT_DETAIL_MASK) & 15u;
+
+		subtype = ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_DETAIL_AFTER_REFLECTION) != 0u ? 1u : 0u) |
+			((eval_bits & XGPU_WORLD_RT_EVAL_BIT_TRUE_ATMOSPHERIC_FOG) != 0u ? 2u : 0u);
+		combiner = (det_fn & 3u) | ((mask_kind & 15u) << 2u);
+
+		albedo_slot = has_mat ? pbr_strip_default(ev->base_map, def_2d, 0u) :
+			(has_eval ? pbr_strip_default(ev->eval_slots[0], def_2d, 0u) : 0u);
+		detail_slot = has_mat ? pbr_strip_default(ev->detail_map, def_det, def_2d) :
+			(has_eval ? pbr_strip_default(ev->eval_slots[1], def_det, def_2d) : 0u);
+		/* PBR_MAT_HAS_MULTI_MAP strictly ONLY when hit_material.multipurpose_map != 0 */
+		if (domain == PBR_DOMAIN_SOSO && has_mat)
+		{
+			multi_slot = pbr_strip_default(ev->multipurpose_map, def_2d, 0u);
+			if (multi_slot != 0u)
+				flags |= PBR_MAT_HAS_MULTI_MAP;
+		}
+		if (has_eval)
+		{
+			out.uv_scale_0[0] = ev->eval_detail_scale[0];
+			out.uv_scale_0[1] = ev->eval_detail_scale[1];
+			out.uv_scale_1[0] = ev->eval_detail_scale[2];
+			out.uv_scale_1[1] = ev->eval_detail_scale[3];
+			out.uv_scale_3[0] = ev->eval_bump_scale[0];
+			out.uv_scale_3[1] = ev->eval_bump_scale[1];
+		}
+		else if (has_mat)
+		{
+			out.uv_scale_0[0] = ev->alpha_scale[0] != 0.0f ? ev->alpha_scale[0] : 1.0f;
+			out.uv_scale_0[1] = ev->alpha_scale[1] != 0.0f ? ev->alpha_scale[1] : 1.0f;
+			out.uv_scale_1[0] = ev->detail_scale > 0.0f ? ev->detail_scale : 1.0f;
+			out.uv_scale_1[1] = out.uv_scale_1[0];
+		}
+		if (cube_slot > 0u && cube_slot < XGPU_WORLD_RT_TEXTURES)
+		{
+			cube_r = materials.cube_r[cube_slot];
+			cube_tint = materials.cube_tint[cube_slot];
+			if ((cube_tint >> 24u) != 0u)
+				flags |= PBR_MAT_HAS_CUBE_TINT;
+		}
+		if (fmaxf(spec_bright, para_bright) > 0.0f)
+		{
+			flags |= PBR_MAT_HAS_SPECULAR;
+			base_roughness = 0.0f;
+			if (has_eval)
+			{
+				float perp[4], para[4];
+
+				pbr_d3d_to_rgba(ev->eval_reflection_perpendicular, perp);
+				pbr_d3d_to_rgba(ev->eval_reflection_parallel, para);
+				pbr_linearize_model_f0(perp, spec_bright, f0_perp_lin);
+				pbr_linearize_model_f0(para, para_bright, f0_para_lin);
+			}
+			else
+			{
+				float fp = pbr_gamma22_to_lin(spec_bright);
+				float fa = pbr_gamma22_to_lin(para_bright);
+
+				f0_perp_lin[0] = f0_perp_lin[1] = f0_perp_lin[2] = fp;
+				f0_para_lin[0] = f0_para_lin[1] = f0_para_lin[2] = fa;
+			}
+		}
+		else
+			base_roughness = 1.0f;
+	}
+	else if (domain == PBR_DOMAIN_SGLA || domain == PBR_DOMAIN_SWAT || domain == PBR_DOMAIN_CUTOUT)
+	{
+		if (has_mat)
+		{
+			albedo_slot = pbr_strip_default(ev->base_map, def_2d, 0u);
+			detail_slot = pbr_strip_default(ev->detail_map, def_det, def_2d);
+			out.uv_scale_0[0] = ev->alpha_scale[0] != 0.0f ? ev->alpha_scale[0] : 1.0f;
+			out.uv_scale_0[1] = ev->alpha_scale[1] != 0.0f ? ev->alpha_scale[1] : 1.0f;
+			out.uv_scale_1[0] = ev->detail_scale > 0.0f ? ev->detail_scale : 1.0f;
+			out.uv_scale_1[1] = out.uv_scale_1[0];
+			if (trans_mode != 0u)
+			{
+				float tr = (float)(ev->self_illumination & 255u) * (1.0f / XGPU_WORLD_RT_TRANSMISSION_SCALE);
+				float tg = (float)((ev->self_illumination >> 8u) & 255u) * (1.0f / XGPU_WORLD_RT_TRANSMISSION_SCALE);
+				float tb = (float)((ev->self_illumination >> 16u) & 255u) * (1.0f / XGPU_WORLD_RT_TRANSMISSION_SCALE);
+
+				base_tint_lin[0] = tr > 0.0f ? powf(tr, 2.2f) : 0.0f;
+				base_tint_lin[1] = tg > 0.0f ? powf(tg, 2.2f) : 0.0f;
+				base_tint_lin[2] = tb > 0.0f ? powf(tb, 2.2f) : 0.0f;
+			}
+		}
+		if (domain == PBR_DOMAIN_SGLA)
+		{
+			ior = 1.5f;
+			base_roughness = 0.04f;
+			f0_perp_lin[0] = f0_perp_lin[1] = f0_perp_lin[2] = 0.04f;
+			f0_para_lin[0] = f0_para_lin[1] = f0_para_lin[2] = 0.04f;
+			flags |= PBR_MAT_HAS_SPECULAR;
+		}
+		else if (domain == PBR_DOMAIN_SWAT)
+		{
+			ior = 1.333f;
+			base_roughness = 0.02f;
+			f0_perp_lin[0] = f0_perp_lin[1] = f0_perp_lin[2] = 0.02f;
+			f0_para_lin[0] = f0_para_lin[1] = f0_para_lin[2] = 0.02f;
+			flags |= PBR_MAT_HAS_SPECULAR;
+		}
+	}
+
+	/* Normal map routing: Track 4 synth > MCC/mod normal_map > senv bump_map (unless BUMP_IS_SPEC_MASK) */
+	if (materials.pbr_synth_norm[mid] != 0u)
+	{
+		normal_slot = materials.pbr_synth_norm[mid];
+		flags |= PBR_MAT_HAS_NORMAL_MAP | PBR_MAT_NORMAL_IS_DX_TANGENT;
+	}
+	else if (has_mat && ev->normal_map != 0u && ev->normal_map < XGPU_WORLD_RT_TEXTURES)
+	{
+		normal_slot = ev->normal_map;
+		flags |= PBR_MAT_HAS_NORMAL_MAP | PBR_MAT_NORMAL_IS_DX_TANGENT;
+	}
+	else if (domain == PBR_DOMAIN_SENV && (flags & PBR_MAT_BUMP_IS_SPEC_MASK) == 0u)
+	{
+		uint32_t bslot = has_mat ? pbr_strip_default(ev->bump_map, def_bmp, def_2d) :
+			(has_eval ? pbr_strip_default(ev->eval_slots[XGPU_WORLD_RT_EVAL_MAP_BUMP], def_bmp, def_2d) : 0u);
+
+		if (bslot != 0u)
+		{
+			normal_slot = bslot;
+			flags |= PBR_MAT_HAS_NORMAL_MAP;
+		}
+	}
+
+	/* ORM map routing: Track 4 synth > MCC/mod orm_map */
+	if (materials.pbr_synth_orm[mid] != 0u)
+	{
+		orm_slot = materials.pbr_synth_orm[mid];
+		flags |= PBR_MAT_HAS_ORM_MAP | PBR_MAT_ORM_IS_SYNTH;
+	}
+	else if (has_mat && ev->orm_map != 0u && ev->orm_map < XGPU_WORLD_RT_TEXTURES)
+	{
+		orm_slot = ev->orm_map;
+		flags |= PBR_MAT_HAS_ORM_MAP;
+	}
+
+	/* Alpha-test cutout map slot */
+	if (has_mat && ev->alpha_map != 0u && ev->alpha_map < XGPU_WORLD_RT_TEXTURES)
+		alpha_slot = pbr_strip_default(ev->alpha_map, def_2d, 0u);
+	else if (domain == PBR_DOMAIN_SENV_ON_MODEL && (flags & PBR_MAT_ALPHA_TESTED) != 0u && has_eval)
+		alpha_slot = pbr_strip_default(ev->eval_slots[2], def_2d, 0u);
+	else if ((flags & PBR_MAT_ALPHA_TESTED) != 0u)
+		alpha_slot = albedo_slot;
+
+	/* Presence flags */
+	if (albedo_slot != 0u)
+		flags |= PBR_MAT_HAS_ALBEDO_MAP;
+	if (detail_slot != 0u)
+		flags |= PBR_MAT_HAS_DETAIL_MAP;
+	if (detail2_slot != 0u)
+		flags |= PBR_MAT_HAS_DETAIL2_MAP;
+	if (micro_slot != 0u)
+		flags |= PBR_MAT_HAS_MICRO_MAP;
+	if ((flags & (PBR_MAT_HAS_CURATED_REFL | PBR_MAT_HAS_ORM_MAP)) != 0u)
+		flags |= PBR_MAT_HAS_SPECULAR;
+	if (emit_rad[0] > 0.0f || emit_rad[1] > 0.0f || emit_rad[2] > 0.0f)
+		flags |= PBR_MAT_HAS_RADIOSITY_EMIT;
+
+	/* SHaRC world-space irradiance cache eligibility (matching lt2_pt_wf_trace.comp) */
+	if ((domain == PBR_DOMAIN_SENV || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_SENV_ON_MODEL) &&
+		(flags & (PBR_MAT_IS_DYNAMIC_MIRROR | PBR_MAT_HAS_RADIOSITY_EMIT)) == 0u &&
+		!(radiosity_power > 0.0f) &&
+		!(domain == PBR_DOMAIN_SENV && (eval_bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) != 0u))
+	{
+		flags |= PBR_MAT_CAN_SHARC_CACHE;
+	}
+
+	/* Close-range micro-rock eligibility (matching lt/material_relief.glsl::env_apply_micro_rock) */
+	if (domain == PBR_DOMAIN_SENV &&
+		astra_fam != XGPU_SCENERY_FAMILY_TERRAIN && astra_fam != XGPU_SCENERY_FAMILY_CLIFF &&
+		(eval_bits & (XGPU_WORLD_RT_EVAL_BIT_REFLECTION | XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR |
+			XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION | XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED)) == 0u &&
+		!(spec_bright > 0.0f) && base_roughness >= 0.85f &&
+		(!(flags & PBR_MAT_HAS_CURATED_ROUGH) || curated_rough >= 0.85f))
+	{
+		flags |= PBR_MAT_ALLOW_MICRO_ROCK;
+	}
+
+	/* Surface classification */
+	if (domain == PBR_DOMAIN_SWAT)
+		surf = PBR_SURF_WATER;
+	else if (domain == PBR_DOMAIN_SGLA)
+		surf = PBR_SURF_GLASS_DIELECTRIC;
+	else if ((flags & PBR_MAT_IS_DYNAMIC_MIRROR) != 0u)
+		surf = PBR_SURF_MIRROR;
+	else if ((flags & PBR_MAT_FOLIAGE) != 0u)
+		surf = PBR_SURF_FOLIAGE_THIN;
+	else if ((flags & PBR_MAT_ALPHA_TESTED) != 0u)
+		surf = PBR_SURF_ALPHA_TEST;
+	else if ((flags & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u)
+		surf = PBR_SURF_EMISSIVE_LAMP;
+	else
+		surf = PBR_SURF_OPAQUE;
+
+	/* Pack Cache Line 0 (bytes 0..63) */
+	out.header =
+		((domain     & PBR_HDR_DOMAIN_MASK)     << PBR_HDR_DOMAIN_SHIFT)     |
+		((surf       & PBR_HDR_SURF_MASK)       << PBR_HDR_SURF_SHIFT)       |
+		((subtype    & PBR_HDR_SUBTYPE_MASK)    << PBR_HDR_SUBTYPE_SHIFT)    |
+		((astra_fam  & PBR_HDR_ASTRA_FAM_MASK)  << PBR_HDR_ASTRA_FAM_SHIFT)  |
+		((astra_prof & PBR_HDR_ASTRA_PROF_MASK) << PBR_HDR_ASTRA_PROF_SHIFT) |
+		((combiner   & PBR_HDR_COMBINER_MASK)   << PBR_HDR_COMBINER_SHIFT)   |
+		((trans_mode & PBR_HDR_TRANS_MODE_MASK) << PBR_HDR_TRANS_MODE_SHIFT);
+	out.flags = flags;
+	out.slots_01 = (albedo_slot & 0xFFFFu) | ((detail_slot & 0xFFFFu) << 16u);
+	out.slots_23 = (detail2_slot & 0xFFFFu) | ((micro_slot & 0xFFFFu) << 16u);
+	out.slots_45 = (normal_slot & 0xFFFFu) | ((orm_slot & 0xFFFFu) << 16u);
+	out.slots_67 = (multi_slot & 0xFFFFu) | ((illum_slot & 0xFFFFu) << 16u);
+	out.slots_89 = (cube_slot & 0xFFFFu) | ((alpha_slot & 0xFFFFu) << 16u);
+	out.f0_perp_rg = pbr_pack_f16x2(f0_perp_lin[0], f0_perp_lin[1]);
+	out.f0_perp_b_rough = pbr_pack_f16x2(f0_perp_lin[2], base_roughness);
+	out.f0_para_rg = pbr_pack_f16x2(f0_para_lin[0], f0_para_lin[1]);
+	out.f0_para_b_cube_r = pbr_pack_f16x2(f0_para_lin[2], cube_r);
+	out.curated_rr = pbr_pack_f16x2(curated_rough, curated_refl);
+	out.base_tint_rg = pbr_pack_f16x2(base_tint_lin[0], base_tint_lin[1]);
+	out.base_tint_b_ior = pbr_pack_f16x2(base_tint_lin[2], ior);
+	out.spec_tint_rgba8 = spec_tint;
+	out.cube_tint_rgba8 = cube_tint;
+
+	/* Pack Cache Line 1 (bytes 64..127) */
+	out.emit_rad_rg = pbr_pack_f16x2(emit_rad[0], emit_rad[1]);
+	out.emit_rad_b_scale = pbr_pack_f16x2(emit_rad[2], emission_scale);
+	out.plasma_on_rgba8 = plasma_on;
+	out.plasma_off_rgba8 = plasma_off;
+	out.relief_pom_bump = pbr_pack_f16x2(materials.relief[mid][0], materials.relief[mid][1]);
+	out.relief_ao_cutoff = pbr_pack_f16x2(materials.relief[mid][2], alpha_cutoff);
+	out.coat_bump_scale = pbr_pack_f16x2(body, bump_scale);
+
+	materials.pbr[mid] = out;
+}
+
+static void materials_bake_pbr_one(uint32_t material)
+{
+	materials_bake_legacy_pbr_one(material);
+	materials_bake_canonical_pbr_one(material);
+}
+
 static void materials_sync_pbr(void)
 {
 	uint64_t evals_serial;
@@ -927,11 +1597,17 @@ static void materials_sync_pbr(void)
 			materials_bake_pbr_one(material);
 		materials.pbr_dirty = 0;
 		materials.buffer_dirty = 1;
+		materials.pbr_buffer_dirty = 1;
 	}
 	if (materials.buffer && materials.buffer_dirty)
 	{
 		xgpu_vulkan_buffer_write(materials.buffer, 0, materials.words, sizeof(materials.words), 0);
 		materials.buffer_dirty = 0;
+	}
+	if (materials.pbr_buffer && materials.pbr_buffer_dirty)
+	{
+		xgpu_vulkan_buffer_write(materials.pbr_buffer, 0, materials.pbr, sizeof(materials.pbr), 0);
+		materials.pbr_buffer_dirty = 0;
 	}
 }
 
@@ -1065,6 +1741,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 			xgpu_vulkan_buffer_write(materials.buffer, 0, materials.words, sizeof(materials.words), 0);
 		if (materials.relief_buffer)
 			xgpu_vulkan_buffer_write(materials.relief_buffer, 0, materials.relief_words, sizeof(materials.relief_words), 0);
+		xgpu_vulkan_lt2_materials_reset();
 		return;
 	}
 	if (!names)
@@ -1121,13 +1798,14 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		materials.map_biome = new_biome;
 		for (k = 0; k < MATERIALS_MOST; k++)
 		{
-			uint32_t prof = 0u;
-			uint32_t fam = materials.names[k] ? xgpu_vulkan_scenery_classify_shader(materials.names[k], new_biome, &prof) : 0u;
+			uint8_t fam = 0u, prof = 0u;
 
-			if (materials.scenery_family[k] != (uint8_t)fam || materials.scenery_profile[k] != (uint8_t)prof)
+			if (materials.names[k])
+				xgpu_vulkan_scenery_classify_shader_u8(materials.names[k], new_biome, &fam, &prof);
+			if (materials.scenery_family[k] != fam || materials.scenery_profile[k] != prof)
 			{
-				materials.scenery_family[k] = (uint8_t)fam;
-				materials.scenery_profile[k] = (uint8_t)prof;
+				materials.scenery_family[k] = fam;
+				materials.scenery_profile[k] = prof;
 				scenery_changed = 1;
 			}
 		}
@@ -1162,6 +1840,25 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 	if (materials.relief_buffer && low <= high)
 		xgpu_vulkan_buffer_write(materials.relief_buffer, low * 4u * 4u, &materials.relief_words[low * 4u],
 			(high - low + 1) * 4u * 4u, 0);
+	if (low <= high)
+	{
+		if (materials.pbr_buffer)
+		{
+			if (materials.pbr_buffer_dirty)
+			{
+				xgpu_vulkan_buffer_write(materials.pbr_buffer, 0, materials.pbr, sizeof(materials.pbr), 0);
+				materials.pbr_buffer_dirty = 0;
+			}
+			else
+			{
+				xgpu_vulkan_buffer_write(materials.pbr_buffer,
+					low * (uint32_t)sizeof(materials.pbr[0]), &materials.pbr[low],
+					(high - low + 1u) * (uint32_t)sizeof(materials.pbr[0]), 0);
+			}
+		}
+		else
+			materials.pbr_buffer_dirty = 1;
+	}
 }
 
 const char *xgpu_vulkan_lt2_material_name(uint32_t material)
@@ -1195,9 +1892,14 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_buffer(void)
 
 void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame)
 {
+	struct xgpu_vulkan_buffer *pbr_buf;
+
 	materials_sync_pbr();
 	if (materials.buffer)
 		xgpu_vulkan_lt2_set_buffer(frame, MATERIALS_BUFFER, materials.buffer);
+	pbr_buf = xgpu_vulkan_lt2_materials_pbr_buffer();
+	if (pbr_buf)
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PBR_MATERIALS, pbr_buf);
 }
 
 /* a material's emission_scale, the table's where its entry sets it, else 1
@@ -1296,8 +1998,134 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_relief_buffer(void)
 	return materials.relief_buffer;
 }
 
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_pbr_buffer(void)
+{
+	materials_sync_pbr();
+	if (!materials.pbr_buffer)
+	{
+		materials.pbr_buffer = xgpu_vulkan_lt2_buffer((uint32_t)(PBR_MATERIALS_MAX * sizeof(struct xgpu_pbr_material)));
+		if (materials.pbr_buffer)
+			materials.pbr_buffer_dirty = 1;
+	}
+	if (materials.pbr_buffer && materials.pbr_buffer_dirty)
+	{
+		xgpu_vulkan_buffer_write(materials.pbr_buffer, 0, materials.pbr, sizeof(materials.pbr), 0);
+		materials.pbr_buffer_dirty = 0;
+	}
+	return materials.pbr_buffer;
+}
+
+void xgpu_vulkan_lt2_materials_attach_synth(uint32_t mat_id, uint16_t norm_slot, uint16_t orm_slot)
+{
+	if (mat_id >= PBR_MATERIALS_MAX)
+		return;
+	if (materials.pbr_synth_norm[mat_id] == norm_slot && materials.pbr_synth_orm[mat_id] == orm_slot)
+		return;
+	materials.pbr_synth_norm[mat_id] = norm_slot;
+	materials.pbr_synth_orm[mat_id] = orm_slot;
+	materials_bake_canonical_pbr_one(mat_id);
+	materials.pbr_buffer_dirty = 1;
+}
+
+void xgpu_vulkan_lt2_materials_set_synthetic(uint32_t mat_id, const struct xgpu_pbr_material *mat)
+{
+	if (mat_id >= PBR_MATERIALS_MAX || !mat)
+		return;
+	materials.pbr[mat_id] = *mat;
+	materials.pbr_synthetic[mat_id] = 1u;
+	materials.pbr_buffer_dirty = 1;
+}
+
+void xgpu_vulkan_lt2_materials_set_eval_fields(uint32_t mat_id, const struct xgpu_pbr_eval_input *in)
+{
+	struct xgpu_pbr_eval_input *dst;
+	uint32_t mask;
+
+	if (mat_id >= PBR_MATERIALS_MAX || !in)
+		return;
+	dst = &materials.pbr_eval[mat_id];
+	mask = in->present_mask ? in->present_mask :
+		(XGPU_PBR_EVAL_HAS_MATERIAL | XGPU_PBR_EVAL_HAS_EVAL | XGPU_PBR_EVAL_HAS_DEFAULTS);
+	if ((mask & XGPU_PBR_EVAL_HAS_MATERIAL) != 0u)
+	{
+		dst->mat_kind = in->mat_kind;
+		dst->mat_flags = in->mat_flags;
+		dst->alpha_cutoff = in->alpha_cutoff;
+		dst->alpha_map = in->alpha_map;
+		dst->alpha_scale[0] = in->alpha_scale[0];
+		dst->alpha_scale[1] = in->alpha_scale[1];
+		dst->base_map = in->base_map;
+		dst->detail_map = in->detail_map;
+		dst->detail_scale = in->detail_scale;
+		dst->multipurpose_map = in->multipurpose_map;
+		dst->bump_map = in->bump_map;
+		dst->normal_map = in->normal_map;
+		dst->orm_map = in->orm_map;
+		dst->lightmap = in->lightmap;
+		dst->self_illumination = in->self_illumination;
+		materials.pbr_eval_mask[mat_id] |= XGPU_PBR_EVAL_HAS_MATERIAL;
+	}
+	if ((mask & XGPU_PBR_EVAL_HAS_EVAL) != 0u)
+	{
+		dst->eval_class_bits = in->eval_class_bits;
+		memcpy(dst->eval_slots, in->eval_slots, sizeof(dst->eval_slots));
+		memcpy(dst->eval_detail_scale, in->eval_detail_scale, sizeof(dst->eval_detail_scale));
+		memcpy(dst->eval_bump_scale, in->eval_bump_scale, sizeof(dst->eval_bump_scale));
+		dst->eval_illumination_scale = in->eval_illumination_scale;
+		dst->eval_material_color = in->eval_material_color;
+		dst->eval_plasma_on = in->eval_plasma_on;
+		dst->eval_plasma_off = in->eval_plasma_off;
+		dst->eval_reflection_perpendicular = in->eval_reflection_perpendicular;
+		dst->eval_reflection_parallel = in->eval_reflection_parallel;
+		dst->eval_specular_brightness = in->eval_specular_brightness;
+		dst->eval_lightmap_brightness_scale = in->eval_lightmap_brightness_scale;
+		dst->eval_specular_perpendicular = in->eval_specular_perpendicular;
+		dst->eval_specular_parallel = in->eval_specular_parallel;
+		memcpy(dst->eval_intensity, in->eval_intensity, sizeof(dst->eval_intensity));
+		dst->eval_radiosity_power = in->eval_radiosity_power;
+		materials.pbr_eval_mask[mat_id] |= XGPU_PBR_EVAL_HAS_EVAL;
+	}
+	if ((mask & XGPU_PBR_EVAL_HAS_DEFAULTS) != 0u)
+	{
+		dst->default_2d_slot = in->default_2d_slot;
+		dst->default_add_slot = in->default_add_slot;
+		dst->default_detail_slot = in->default_detail_slot;
+		dst->default_bump_slot = in->default_bump_slot;
+		if (in->default_2d_slot)
+			materials.default_slots[0] = in->default_2d_slot;
+		if (in->default_add_slot)
+			materials.default_slots[1] = in->default_add_slot;
+		if (in->default_detail_slot)
+			materials.default_slots[2] = in->default_detail_slot;
+		if (in->default_bump_slot)
+			materials.default_slots[3] = in->default_bump_slot;
+	}
+	materials_bake_canonical_pbr_one(mat_id);
+	materials.pbr_buffer_dirty = 1;
+}
+
+void xgpu_vulkan_lt2_materials_reset(void)
+{
+	memset(materials.pbr, 0, sizeof(materials.pbr));
+	memset(materials.pbr_synthetic, 0, sizeof(materials.pbr_synthetic));
+	memset(materials.pbr_synth_norm, 0, sizeof(materials.pbr_synth_norm));
+	memset(materials.pbr_synth_orm, 0, sizeof(materials.pbr_synth_orm));
+	memset(materials.pbr_eval, 0, sizeof(materials.pbr_eval));
+	memset(materials.pbr_eval_mask, 0, sizeof(materials.pbr_eval_mask));
+	memset(materials.default_slots, 0, sizeof(materials.default_slots));
+	materials.pbr_dirty = 1;
+	materials.pbr_buffer_dirty = 0;
+	if (materials.pbr_buffer)
+		xgpu_vulkan_buffer_write(materials.pbr_buffer, 0, materials.pbr, sizeof(materials.pbr), 0);
+}
+
 void xgpu_vulkan_lt2_materials_shutdown(void)
 {
+	if (materials.pbr_buffer)
+	{
+		xgpu_vulkan_lt2_buffer_free(materials.pbr_buffer);
+		materials.pbr_buffer = NULL;
+	}
 	if (materials.relief_buffer)
 	{
 		xgpu_vulkan_lt2_buffer_free(materials.relief_buffer);
@@ -1314,4 +2142,5 @@ void xgpu_vulkan_lt2_materials_shutdown(void)
 	materials.evals_serial = 0;
 	materials.pbr_dirty = 1;
 	materials.buffer_dirty = 0;
+	materials.pbr_buffer_dirty = 0;
 }

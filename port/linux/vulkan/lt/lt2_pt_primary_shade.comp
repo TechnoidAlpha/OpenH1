@@ -35,14 +35,10 @@ layout(set = 0, binding = 4) uniform writeonly image2D out_diffuse;
 layout(set = 0, binding = 5) uniform writeonly image2D out_specular;
 layout(set = 0, binding = 6) uniform writeonly image2D out_emission;
 layout(set = 0, binding = 9) uniform utexture2D in_visbuf;
-layout(set = 0, binding = 10, std430) readonly buffer ReliefBuffer
-{
-    vec4 entries[];
-} relief_buf;
-layout(set = 0, binding = 13, std430) readonly buffer PtMaterialsBuffer
+layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {
     uint words[];
-} pt_mat_buf;
+} pbr_mat_buf;
 
 layout(set = 1, binding = 0, std430) readonly buffer HitTable
 {
@@ -58,9 +54,10 @@ layout(set = 1, binding = 3, std430) readonly buffer HitSkinnedPrev
     uint words[];
 } hit_skinned_prev;
 
+#define PBR_MAT_WORD(mat_id, w) (pbr_mat_buf.words[((mat_id) << 5u) + (w)])
+
 #include "camera.glsl"
 #include "material.glsl"
-#include "material_relief.glsl"
 #include "pt_eval_surface.glsl"
 
 uvec2 shade_swizzle_wg(uvec2 wg, uvec2 num_wg)

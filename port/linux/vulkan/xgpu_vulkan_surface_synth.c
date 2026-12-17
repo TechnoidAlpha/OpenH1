@@ -10,6 +10,7 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 */
 
 #include "xgpu_vulkan_surface_synth.h"
+#include "xgpu_vulkan_rt.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_spirv.h"
 #include "host.h"
@@ -260,11 +261,13 @@ void xgpu_vulkan_surface_synth_reset(void)
 	{
 		if (synth.cache[i].normal_map)
 		{
+			xgpu_vulkan_rt_unregister_host_image(synth.cache[i].normal_map);
 			xgpu_vulkan_image_destroy(synth.cache[i].normal_map);
 			synth.cache[i].normal_map = NULL;
 		}
 		if (synth.cache[i].orm_map)
 		{
+			xgpu_vulkan_rt_unregister_host_image(synth.cache[i].orm_map);
 			xgpu_vulkan_image_destroy(synth.cache[i].orm_map);
 			synth.cache[i].orm_map = NULL;
 		}
@@ -968,9 +971,15 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 		xgpu_vulkan_image_destroy(edge_mask_img);
 
 	if (synth.cache[slot].normal_map)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.cache[slot].normal_map);
 		xgpu_vulkan_image_destroy(synth.cache[slot].normal_map);
+	}
 	if (synth.cache[slot].orm_map)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.cache[slot].orm_map);
 		xgpu_vulkan_image_destroy(synth.cache[slot].orm_map);
+	}
 
 	synth.cache[slot].recipe_id = recipe->recipe_id;
 	synth.cache[slot].src0 = src0;

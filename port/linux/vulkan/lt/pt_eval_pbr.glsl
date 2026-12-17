@@ -1,0 +1,1430 @@
+// PT_EVAL_PBR.GLSL
+//
+// Single canonical GPU PBR material evaluator shared across ALL 6 shading entry points
+// (Mode 0 raster material_draw.frag, Mode 1/2 VisBuf pt_eval_surface.glsl / lt2_pt_primary_shade.comp,
+// Wavefront secondary lt2_pt_wf_shade_bsp.comp & lt2_pt_wf_shade_model.comp, and Hardware SER
+// lt2_pt_ser_bsp.rchit & lt2_pt_ser_model.rchit) plus trace early-out (lt2_pt_wf_trace.comp).
+//
+// Consumes the locked 128-byte (2x 64B cache line) struct xgpu_pbr_material ABI from
+// xgpu_pbr_material_abi.h through the caller-provided word accessor macro:
+//   PBR_MAT_WORD(mat_id, w)
+// Defaults to lt2_buffers[LT2_BUFFER_PBR_MATERIALS].words[((mat_id) << 5u) + (w)] whenever
+// lt2_common.glsl is already included.
+//
+// Optional compile-time specialization defines (before #include "pt_eval_pbr.glsl"):
+//   PBR_EVAL_HEADER_ONLY   : ABI constants + hot/cold unpackers only (e.g. lt2_pt_wf_trace.comp)
+//   PBR_EVAL_BSP_ONLY      : clutter + senv + terrain/cliff only (no scenery_dispatch / relief)
+//   PBR_EVAL_MODEL_ONLY    : clutter + soso/senv_on_model + scenery_dispatch (no terrain_pbr)
+//   PBR_EVAL_NO_TERRAIN    : omit terrain_pbr.glsl
+//   PBR_EVAL_NO_SCENERY    : omit scenery_dispatch.glsl
+//   PBR_EVAL_NO_RELIEF     : omit material_relief.glsl (secondary model shaders)
+//   SCENERY_DISPATCH_FRAGMENT : fragment shader mode (enables FP shotgun/pistol/glove & dFdxFine Toksvig)
+
+#ifndef PT_EVAL_PBR_GLSL
+#define PT_EVAL_PBR_GLSL
+
+// ---------- Canonical 128-byte (32-word) ABI mirror of xgpu_pbr_material_abi.h
+
+#define PBR_MATERIAL_WORDS           32u
+#define PBR_MATERIAL_BYTES           128u
+#define PBR_MATERIALS_MAX            4096u
+
+// header (w[0]) domains (bits 0..2)
+#define PBR_DOMAIN_NONE              0u
+#define PBR_DOMAIN_SENV              1u
+#define PBR_DOMAIN_SOSO              2u
+#define PBR_DOMAIN_SENV_ON_MODEL     3u
+#define PBR_DOMAIN_SGLA              4u
+#define PBR_DOMAIN_SWAT              5u
+#define PBR_DOMAIN_CUTOUT            6u
+#define PBR_DOMAIN_CLUTTER           7u
+
+// header (w[0]) surface types (bits 3..5)
+#define PBR_SURF_OPAQUE              0u
+#define PBR_SURF_ALPHA_TEST          1u
+#define PBR_SURF_FOLIAGE_THIN        2u
+#define PBR_SURF_MIRROR              3u
+#define PBR_SURF_GLASS_DIELECTRIC    4u
+#define PBR_SURF_WATER               5u
+#define PBR_SURF_EMISSIVE_LAMP       6u
+
+// header (w[0]) bit shifts & masks
+#define PBR_HDR_DOMAIN_SHIFT         0u
+#define PBR_HDR_DOMAIN_MASK          0x7u
+#define PBR_HDR_SURF_SHIFT           3u
+#define PBR_HDR_SURF_MASK            0x7u
+#define PBR_HDR_SUBTYPE_SHIFT        6u
+#define PBR_HDR_SUBTYPE_MASK         0x3u
+#define PBR_HDR_ASTRA_FAM_SHIFT      8u
+#define PBR_HDR_ASTRA_FAM_MASK       0xFFu
+#define PBR_HDR_ASTRA_PROF_SHIFT     16u
+#define PBR_HDR_ASTRA_PROF_MASK      0xFFu
+#define PBR_HDR_COMBINER_SHIFT       24u
+#define PBR_HDR_COMBINER_MASK        0x3Fu
+#define PBR_HDR_TRANS_MODE_SHIFT     30u
+#define PBR_HDR_TRANS_MODE_MASK      0x3u
+
+// flags (w[1]) explicit semantic & presence bits
+#define PBR_MAT_VALID                (1u << 0u)
+#define PBR_MAT_TWO_SIDED            (1u << 1u)
+#define PBR_MAT_ALPHA_TESTED         (1u << 2u)
+#define PBR_MAT_FOLIAGE              (1u << 3u)
+#define PBR_MAT_INSTANCE_TINT        (1u << 4u)
+#define PBR_MAT_HAS_ALBEDO_MAP       (1u << 5u)
+#define PBR_MAT_HAS_DETAIL_MAP       (1u << 6u)
+#define PBR_MAT_HAS_DETAIL2_MAP      (1u << 7u)
+#define PBR_MAT_HAS_MICRO_MAP        (1u << 8u)
+#define PBR_MAT_HAS_NORMAL_MAP       (1u << 9u)
+#define PBR_MAT_NORMAL_IS_DX_TANGENT (1u << 10u)
+#define PBR_MAT_BUMP_IS_SPEC_MASK    (1u << 11u)
+#define PBR_MAT_HAS_ORM_MAP          (1u << 12u)
+#define PBR_MAT_ORM_IS_SYNTH         (1u << 13u)
+#define PBR_MAT_HAS_MULTI_MAP        (1u << 14u)
+#define PBR_MAT_HAS_ILLUM_MAP        (1u << 15u)
+#define PBR_MAT_ILLUM_UNFILTERED     (1u << 16u)
+#define PBR_MAT_ILLUM_ANIMATED       (1u << 17u)
+#define PBR_MAT_HAS_SPECULAR         (1u << 18u)
+#define PBR_MAT_IS_CONDUCTOR         (1u << 19u)
+#define PBR_MAT_IS_DYNAMIC_MIRROR    (1u << 20u)
+#define PBR_MAT_HAS_CURATED_ROUGH    (1u << 21u)
+#define PBR_MAT_HAS_CURATED_REFL     (1u << 22u)
+#define PBR_MAT_HAS_SPEC_TINT        (1u << 23u)
+#define PBR_MAT_HAS_CUBE_TINT        (1u << 24u)
+#define PBR_MAT_HAS_RELIEF           (1u << 25u)
+#define PBR_MAT_RUBBER_METAL         (1u << 26u)
+#define PBR_MAT_HAS_RADIOSITY_EMIT   (1u << 27u)
+#define PBR_MAT_CAN_SHARC_CACHE      (1u << 28u)
+#define PBR_MAT_ALLOW_MICRO_ROCK     (1u << 29u)
+#define PBR_MAT_PT_TAG_POWER         (1u << 30u)
+#define PBR_MAT_HAS_TEX_ANIM         (1u << 31u)
+
+#define PBR_CONDUCTOR_THRESHOLD      0.2
+
+#ifndef PBR_MAT_WORD
+#ifdef LT2_COMMON_GLSL
+#define PBR_MAT_WORD(mat_id, w) (lt2_buffers[LT2_BUFFER_PBR_MATERIALS].words[((mat_id) << 5u) + (w)])
+#else
+#error "Define PBR_MAT_WORD(mat_id, w) before including pt_eval_pbr.glsl (or include lt2_common.glsl first)"
+#endif
+#endif
+
+// ---------- Hot (Cache Line 0: w[0..15]) & Cold (Cache Line 1: w[16..31]) Unpackers
+
+struct PbrMatHot
+{
+    uint domain;
+    uint surf;
+    uint subtype;
+    uint astra_fam;
+    uint astra_prof;
+    uint combiner;
+    uint trans_mode;
+    uint flags;
+    uint albedo_slot;
+    uint detail_slot;
+    uint detail2_slot;
+    uint micro_slot;
+    uint normal_slot;
+    uint orm_slot;
+    uint multi_slot;
+    uint illum_slot;
+    uint cube_slot;
+    uint alpha_slot;
+    vec3 f0_perp;
+    float base_roughness;
+    vec3 f0_para;
+    float cube_r;
+    float curated_rough;
+    float curated_refl;
+    vec3 base_tint;
+    float ior;
+    vec4 spec_tint;
+    vec4 cube_tint;
+};
+
+struct PbrMatCold
+{
+    vec2 uv_scale_0;
+    vec2 uv_scale_1;
+    vec2 uv_scale_2;
+    vec2 uv_scale_3;
+    float uv_scale_4;
+    vec3 emit_rad;
+    float emission_scale;
+    vec3 plasma_on;
+    vec3 plasma_off;
+    float pom_depth;
+    float relief_bump;
+    float relief_ao;
+    float alpha_cutoff;
+    float clearcoat_or_trans;
+    float bump_scale;
+};
+
+// 1-word header load (domain / surface / Astra family checks)
+uint pbr_mat_header(uint mat_id)
+{
+    if (mat_id >= PBR_MATERIALS_MAX)
+        return 0u;
+    return PBR_MAT_WORD(mat_id, 0u);
+}
+
+// 1-word flags load (e.g. lt2_pt_wf_trace.comp PBR_MAT_CAN_SHARC_CACHE early-out)
+uint pbr_mat_flags(uint mat_id)
+{
+    if (mat_id >= PBR_MATERIALS_MAX)
+        return 0u;
+    return PBR_MAT_WORD(mat_id, 1u);
+}
+
+// Unpack Cache Line 0 (bytes 0..63, words 0..15)
+PbrMatHot pbr_mat_load_hot(uint mat_id)
+{
+    PbrMatHot h;
+    if (mat_id >= PBR_MATERIALS_MAX)
+    {
+        h.domain = PBR_DOMAIN_NONE;
+        h.surf = PBR_SURF_OPAQUE;
+        h.subtype = 0u;
+        h.astra_fam = 0u;
+        h.astra_prof = 0u;
+        h.combiner = 0u;
+        h.trans_mode = 0u;
+        h.flags = 0u;
+        h.albedo_slot = 0u;
+        h.detail_slot = 0u;
+        h.detail2_slot = 0u;
+        h.micro_slot = 0u;
+        h.normal_slot = 0u;
+        h.orm_slot = 0u;
+        h.multi_slot = 0u;
+        h.illum_slot = 0u;
+        h.cube_slot = 0u;
+        h.alpha_slot = 0u;
+        h.f0_perp = vec3(0.0);
+        h.base_roughness = 1.0;
+        h.f0_para = vec3(0.0);
+        h.cube_r = 0.0;
+        h.curated_rough = -1.0;
+        h.curated_refl = -1.0;
+        h.base_tint = vec3(1.0);
+        h.ior = 1.5;
+        h.spec_tint = vec4(0.0);
+        h.cube_tint = vec4(0.0);
+        return h;
+    }
+
+    uint w0 = PBR_MAT_WORD(mat_id, 0u);
+    uint w1 = PBR_MAT_WORD(mat_id, 1u);
+    uint w2 = PBR_MAT_WORD(mat_id, 2u);
+    uint w3 = PBR_MAT_WORD(mat_id, 3u);
+    uint w4 = PBR_MAT_WORD(mat_id, 4u);
+    uint w5 = PBR_MAT_WORD(mat_id, 5u);
+    uint w6 = PBR_MAT_WORD(mat_id, 6u);
+    vec2 fp_rg = unpackHalf2x16(PBR_MAT_WORD(mat_id, 7u));
+    vec2 fp_br = unpackHalf2x16(PBR_MAT_WORD(mat_id, 8u));
+    vec2 fa_rg = unpackHalf2x16(PBR_MAT_WORD(mat_id, 9u));
+    vec2 fa_bc = unpackHalf2x16(PBR_MAT_WORD(mat_id, 10u));
+    vec2 crr   = unpackHalf2x16(PBR_MAT_WORD(mat_id, 11u));
+    vec2 bt_rg = unpackHalf2x16(PBR_MAT_WORD(mat_id, 12u));
+    vec2 bt_bi = unpackHalf2x16(PBR_MAT_WORD(mat_id, 13u));
+
+    h.domain       = (w0 >> PBR_HDR_DOMAIN_SHIFT)     & PBR_HDR_DOMAIN_MASK;
+    h.surf         = (w0 >> PBR_HDR_SURF_SHIFT)       & PBR_HDR_SURF_MASK;
+    h.subtype      = (w0 >> PBR_HDR_SUBTYPE_SHIFT)    & PBR_HDR_SUBTYPE_MASK;
+    h.astra_fam    = (w0 >> PBR_HDR_ASTRA_FAM_SHIFT)  & PBR_HDR_ASTRA_FAM_MASK;
+    h.astra_prof   = (w0 >> PBR_HDR_ASTRA_PROF_SHIFT) & PBR_HDR_ASTRA_PROF_MASK;
+    h.combiner     = (w0 >> PBR_HDR_COMBINER_SHIFT)   & PBR_HDR_COMBINER_MASK;
+    h.trans_mode   = (w0 >> PBR_HDR_TRANS_MODE_SHIFT) & PBR_HDR_TRANS_MODE_MASK;
+    h.flags        = w1;
+    h.albedo_slot  = w2 & 0xFFFFu;
+    h.detail_slot  = w2 >> 16u;
+    h.detail2_slot = w3 & 0xFFFFu;
+    h.micro_slot   = w3 >> 16u;
+    h.normal_slot  = w4 & 0xFFFFu;
+    h.orm_slot     = w4 >> 16u;
+    h.multi_slot   = w5 & 0xFFFFu;
+    h.illum_slot   = w5 >> 16u;
+    h.cube_slot    = w6 & 0xFFFFu;
+    h.alpha_slot   = w6 >> 16u;
+    h.f0_perp        = vec3(fp_rg, fp_br.x);
+    h.base_roughness = fp_br.y;
+    h.f0_para        = vec3(fa_rg, fa_bc.x);
+    h.cube_r         = fa_bc.y;
+    h.curated_rough  = crr.x;
+    h.curated_refl   = crr.y;
+    h.base_tint      = vec3(bt_rg, bt_bi.x);
+    h.ior            = bt_bi.y;
+    h.spec_tint      = unpackUnorm4x8(PBR_MAT_WORD(mat_id, 14u));
+    h.cube_tint      = unpackUnorm4x8(PBR_MAT_WORD(mat_id, 15u));
+    return h;
+}
+
+// Unpack Cache Line 1 (bytes 64..127, words 16..31) — called lazily only when needed
+PbrMatCold pbr_mat_load_cold(uint mat_id)
+{
+    PbrMatCold c;
+    if (mat_id >= PBR_MATERIALS_MAX)
+    {
+        c.uv_scale_0 = vec2(1.0);
+        c.uv_scale_1 = vec2(1.0);
+        c.uv_scale_2 = vec2(1.0);
+        c.uv_scale_3 = vec2(1.0);
+        c.uv_scale_4 = 1.0;
+        c.emit_rad = vec3(0.0);
+        c.emission_scale = 1.0;
+        c.plasma_on = vec3(0.0);
+        c.plasma_off = vec3(0.0);
+        c.pom_depth = 0.0;
+        c.relief_bump = 0.0;
+        c.relief_ao = 0.0;
+        c.alpha_cutoff = 127.0 / 255.0;
+        c.clearcoat_or_trans = 0.0;
+        c.bump_scale = 1.0;
+        return c;
+    }
+
+    c.uv_scale_0 = vec2(uintBitsToFloat(PBR_MAT_WORD(mat_id, 16u)), uintBitsToFloat(PBR_MAT_WORD(mat_id, 17u)));
+    c.uv_scale_1 = vec2(uintBitsToFloat(PBR_MAT_WORD(mat_id, 18u)), uintBitsToFloat(PBR_MAT_WORD(mat_id, 19u)));
+    c.uv_scale_2 = vec2(uintBitsToFloat(PBR_MAT_WORD(mat_id, 20u)), uintBitsToFloat(PBR_MAT_WORD(mat_id, 21u)));
+    c.uv_scale_3 = vec2(uintBitsToFloat(PBR_MAT_WORD(mat_id, 22u)), uintBitsToFloat(PBR_MAT_WORD(mat_id, 23u)));
+    c.uv_scale_4 = uintBitsToFloat(PBR_MAT_WORD(mat_id, 24u));
+    vec2 er_rg = unpackHalf2x16(PBR_MAT_WORD(mat_id, 25u));
+    vec2 er_bs = unpackHalf2x16(PBR_MAT_WORD(mat_id, 26u));
+    vec2 rpb   = unpackHalf2x16(PBR_MAT_WORD(mat_id, 29u));
+    vec2 rac   = unpackHalf2x16(PBR_MAT_WORD(mat_id, 30u));
+    vec2 cbs   = unpackHalf2x16(PBR_MAT_WORD(mat_id, 31u));
+
+    c.emit_rad           = vec3(er_rg, er_bs.x);
+    c.emission_scale     = er_bs.y;
+    c.plasma_on          = unpackUnorm4x8(PBR_MAT_WORD(mat_id, 27u)).rgb;
+    c.plasma_off         = unpackUnorm4x8(PBR_MAT_WORD(mat_id, 28u)).rgb;
+    c.pom_depth          = rpb.x;
+    c.relief_bump        = rpb.y;
+    c.relief_ao          = rac.x;
+    c.alpha_cutoff       = rac.y;
+    c.clearcoat_or_trans = cbs.x;
+    c.bump_scale         = cbs.y;
+    return c;
+}
+
+#ifndef PBR_EVAL_HEADER_ONLY
+
+#ifndef HIT_TEXTURES
+#define HIT_TEXTURES 512u
+#endif
+
+#ifndef PT_MAT_SCENERY_FAMILY_NONE
+#define PT_MAT_SCENERY_FAMILY_NONE    0u
+#endif
+#ifndef PT_MAT_SCENERY_FAMILY_TERRAIN
+#define PT_MAT_SCENERY_FAMILY_TERRAIN 5u
+#endif
+#ifndef PT_MAT_SCENERY_FAMILY_CLIFF
+#define PT_MAT_SCENERY_FAMILY_CLIFF   7u
+#endif
+
+#if !defined(PBR_EVAL_NO_TERRAIN) && !defined(PBR_EVAL_MODEL_ONLY)
+#include "terrain_pbr.glsl"
+#endif
+
+#if !defined(PBR_EVAL_NO_SCENERY) && !defined(PBR_EVAL_BSP_ONLY)
+#ifndef SCENERY_DISPATCH_FRAGMENT
+#ifndef SCENERY_DISPATCH_COMPUTE_SAFE
+#define SCENERY_DISPATCH_COMPUTE_SAFE
+#endif
+#endif
+#include "scenery_dispatch.glsl"
+#endif
+
+#if !defined(PBR_EVAL_NO_RELIEF) && !defined(PBR_EVAL_BSP_ONLY)
+#include "material_relief.glsl"
+#endif
+
+// ---------- Shared Context & Output Surface Contracts
+
+struct PbrEvalContext
+{
+    uint mat_id;
+    bool is_primary;       // true in Mode 0 raster / Mode 1&2 VisBuf primary; false in secondary bounces
+    bool is_specular_path; // secondary bounce path class (true = glossy/delta, false = diffuse GI)
+    bool is_fp;            // true for first-person weapon viewmodels
+    bool has_derivs;       // true when dpx/dpy/dnx/dny are valid screen-space differentials
+    bool has_local;        // true when to_world transform is valid
+    bool has_local_geo;    // true when local_pos & local_geo_n are directly interpolated
+    bool uv_pre_animated;  // true if st already includes texture animation offset (e.g. Mode 0 raster senv)
+    bool uv_is_prescaled;  // true if st/dst_dx/dst_dy are already multiplied by base_scale (e.g. Mode 0 raster model)
+    vec2 st;
+    vec2 dst_dx;
+    vec2 dst_dy;
+    vec3 world_pos;
+    vec3 local_pos;
+    vec3 local_geo_n;
+    mat4x3 to_world;
+    vec3 geo_n;            // interpolated geometric normal (unit, world space)
+    vec3 flat_n;           // flat triangle normal aligned with geo_n (unit, world space)
+    mat3 tbn;              // world-space tangent frame: (T, B, geo_n)
+    vec3 eye;              // camera / ray origin (world space)
+    vec3 view_dir;         // unit vector from surface toward eye / ray origin
+    vec3 dpx;              // d(world_pos)/dx
+    vec3 dpy;              // d(world_pos)/dy
+    vec3 dnx;              // d(geo_n)/dx
+    vec3 dny;              // d(geo_n)/dy
+    float cone_width;      // world footprint: max(length(dpx), length(dpy)) in primary, wide in secondary
+    float ground_h;        // height above rock ground-contact plane (1.0e6 if unavailable)
+    uint frame_at;         // per-frame animated material table base in hit table (pass.owners.y / scene_at.z)
+    uint instance_tint;    // packed RGBA8 instance tint (SCENE_INSTANCE_CLUSTER for clutter, 0 if none)
+    vec3 inst_si;          // model instance self-illumination color (gamma RGB)
+    vec3 inst_cc;          // model instance change color (gamma RGB, vec3(1.0) default)
+};
+
+PbrEvalContext pbr_eval_context_init()
+{
+    PbrEvalContext ctx;
+    ctx.mat_id = 0u;
+    ctx.is_primary = false;
+    ctx.is_specular_path = true;
+    ctx.is_fp = false;
+    ctx.has_derivs = false;
+    ctx.has_local = false;
+    ctx.has_local_geo = false;
+    ctx.uv_pre_animated = false;
+    ctx.uv_is_prescaled = false;
+    ctx.st = vec2(0.0);
+    ctx.dst_dx = vec2(0.0);
+    ctx.dst_dy = vec2(0.0);
+    ctx.world_pos = vec3(0.0);
+    ctx.local_pos = vec3(0.0);
+    ctx.local_geo_n = vec3(0.0, 0.0, 1.0);
+    ctx.to_world = mat4x3(1.0);
+    ctx.geo_n = vec3(0.0, 0.0, 1.0);
+    ctx.flat_n = vec3(0.0, 0.0, 1.0);
+    ctx.tbn = mat3(1.0);
+    ctx.eye = vec3(0.0);
+    ctx.view_dir = vec3(0.0, 0.0, 1.0);
+    ctx.dpx = vec3(0.0);
+    ctx.dpy = vec3(0.0);
+    ctx.dnx = vec3(0.0);
+    ctx.dny = vec3(0.0);
+    ctx.cone_width = 1.0e-5;
+    ctx.ground_h = 1.0e6;
+    ctx.frame_at = 0u;
+    ctx.instance_tint = 0u;
+    ctx.inst_si = vec3(0.0);
+    ctx.inst_cc = vec3(1.0);
+    return ctx;
+}
+
+struct PbrSurface
+{
+    bool valid;
+    uint domain;
+    uint flags;
+    vec3 diffuse;
+    vec3 f0;
+    vec3 f90;
+    vec3 emission;
+    vec3 normal;
+    float roughness;
+    float toksvig_a2;
+    bool two_sided;
+    bool foliage;
+    bool authored_rough;
+    bool disable_toksvig;
+};
+
+// ---------- Internal Math, Combiner, Texture, ORM, and Reflectance Helpers
+
+vec4 pbr_d3d_color(uint word)
+{
+    return unpackUnorm4x8(word).zyxw;
+}
+
+float pbr_reg(float x) { return clamp(x, -1.0, 1.0); }
+vec3  pbr_reg(vec3 x)  { return clamp(x, -1.0, 1.0); }
+
+vec3 pbr_detail_fn(uint fn, vec3 x, vec3 detail)
+{
+    if (fn == 0u)
+        return pbr_reg(2.0 * x * detail);
+    if (fn == 1u)
+        return pbr_reg(x * detail);
+    return pbr_reg(x + 2.0 * detail - 1.0);
+}
+
+vec3 pbr_model_detail(uint fn, vec3 x, vec3 d)
+{
+    if (fn == 0u)
+        return pbr_reg(x * d + x * d);
+    if (fn == 1u)
+        return pbr_reg(x * d);
+    return pbr_reg(x + (2.0 * d - 1.0));
+}
+
+float pbr_roughness_of(float alpha, float variance)
+{
+    return clamp(sqrt(sqrt(alpha * alpha + 2.0 * max(variance, 0.0))), 0.0, 1.0);
+}
+
+float pbr_bump_variance(vec4 bump)
+{
+    float spread = min(length(2.0 * bump.rgb - 1.0), 1.0);
+    return spread > 0.0 ? (1.0 - spread) / spread : 1.0e6;
+}
+
+vec4 pbr_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
+{
+    uint s = min(slot, HIT_TEXTURES - 1u);
+    if (!point)
+        return textureGrad(hit_textures[nonuniformEXT(s)], st, dx, dy);
+    vec2 size = vec2(textureSize(hit_textures[nonuniformEXT(s)], 0));
+    float rho = max(length(dx * size), length(dy * size));
+    int levels = textureQueryLevels(hit_textures[nonuniformEXT(s)]);
+    int level = clamp(int(floor(log2(max(rho, 1.0e-8)) + 0.5)), 0, levels - 1);
+    ivec2 at = ivec2(floor(fract(st) * vec2(textureSize(hit_textures[nonuniformEXT(s)], level))));
+    return texelFetch(hit_textures[nonuniformEXT(s)], at, level);
+}
+
+vec3 pbr_decode_dx_normal_tbn(vec3 rgb, mat3 tbn, vec3 fallback_n)
+{
+    vec3 t = (rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+    vec3 p = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
+    return dot(p, p) > 1.0e-8 ? normalize(p) : fallback_n;
+}
+
+vec3 pbr_decode_dx_normal_derivs(vec3 rgb, vec3 n, vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2, mat3 tbn)
+{
+    vec3 t = (rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+    vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
+    vec3 tangent = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 binormal = dp2perp * duv1.y + dp1perp * duv2.y;
+    float max2 = max(dot(tangent, tangent), dot(binormal, binormal));
+    if (max2 > 1.0e-24)
+    {
+        float scale = inversesqrt(max2);
+        return normalize(tangent * (scale * t.x) - binormal * (scale * t.y) + n * max(t.z, 0.001));
+    }
+    return pbr_decode_dx_normal_tbn(rgb, tbn, n);
+}
+
+vec3 pbr_default_grazing(vec3 f0)
+{
+    return any(greaterThan(f0, vec3(0.0))) ? vec3(1.0) : vec3(0.0);
+}
+
+void pbr_apply_reflectance(float reflectance, vec3 specular, vec3 grazing, vec3 env_mask,
+    float model_mask, out vec3 f0, out vec3 f90)
+{
+    f0 = clamp(specular, 0.0, 1.0);
+    f90 = grazing;
+    if (reflectance >= 0.0)
+    {
+        f0 = vec3(clamp(reflectance, 0.0, 1.0));
+        f90 = pbr_default_grazing(f0);
+        if (reflectance >= PBR_CONDUCTOR_THRESHOLD && env_mask.r >= 0.0)
+        {
+            f0 *= env_mask;
+            f90 = env_mask;
+        }
+        else if (reflectance >= PBR_CONDUCTOR_THRESHOLD && model_mask >= 0.0)
+        {
+            float m = clamp(model_mask, 0.0, 1.0);
+            vec3 authored = clamp(specular, 0.0, 1.0);
+            vec3 authored_g = clamp(grazing, 0.0, 1.0);
+            vec3 hue_src = max(authored, authored_g);
+            float hue_mx = max(hue_src.r, max(hue_src.g, hue_src.b));
+            vec3 tint = hue_mx > 1.0e-4 ? (hue_src / hue_mx) : vec3(1.0);
+            vec3 metal_f0 = max(vec3(clamp(reflectance, 0.0, 1.0)) * tint, authored);
+            f0 = mix(vec3(0.04), metal_f0, m);
+            f90 = max(pbr_default_grazing(f0), authored_g);
+        }
+    }
+}
+
+// MCC / mod authored PBR ORM map (exact match to material.glsl::material_pt_apply_orm)
+void pbr_apply_orm(vec4 orm, inout vec3 diffuse, inout vec3 specular, inout vec3 grazing, inout vec3 emission)
+{
+    vec3 base_diffuse = max(diffuse, vec3(0.0));
+    float ao = mix(1.0, clamp(orm.r, 0.0, 1.0), 0.65);
+    float spec_ao = mix(1.0, clamp(orm.r, 0.0, 1.0), 0.50);
+    float metal = clamp(orm.b * 2.0, 0.0, 1.0);
+    if (orm.a > 0.0)
+        emission += base_diffuse * (orm.a * 1.5);
+    if (metal > 0.0)
+    {
+        vec3 cond_f0 = clamp(max(base_diffuse, vec3(0.04)), vec3(0.04), vec3(0.95));
+        specular = mix(specular, max(specular, cond_f0), metal);
+        grazing = mix(grazing, vec3(1.0), metal);
+        diffuse *= (1.0 - metal * 0.85);
+    }
+    diffuse *= ao;
+    specular *= spec_ao;
+    grazing *= spec_ao;
+}
+
+// Track 4 GPU-synthesized physical PBR maps (exact match to material_draw.frag::material_pt_apply_synth_pbr)
+void pbr_apply_synth_pbr(vec4 orm, inout vec3 diffuse, inout vec3 specular, inout vec3 grazing, inout vec3 emission)
+{
+    float ao = clamp(orm.r, 0.08, 1.0);
+    float rough = clamp(orm.g, 0.06, 0.95);
+    float metal = clamp(orm.b, 0.0, 1.0);
+    float albedo_mod = mix(0.25, 1.75, clamp(orm.a, 0.0, 1.0));
+    vec3 base_col = max(diffuse, vec3(0.0)) * albedo_mod;
+    float spec_ao = mix(1.0, ao, 0.55);
+    float graz_ao = mix(1.0, ao, 0.45);
+    float smooth_diel = 1.0 - smoothstep(0.16, 0.50, rough);
+    vec3 diel_f0 = mix(vec3(0.020, 0.022, 0.025), vec3(0.036, 0.040, 0.044), smooth_diel);
+    vec3 diel_f90 = mix(vec3(0.14, 0.15, 0.17), vec3(0.92, 0.94, 0.96), smooth_diel);
+    float base_max = max(base_col.r, max(base_col.g, base_col.b));
+    float base_min = min(base_col.r, min(base_col.g, base_col.b));
+    float chroma = base_max - base_min;
+    float f0_tint = clamp(0.32 + 0.50 * smoothstep(0.45, 0.90, metal) *
+        max(smoothstep(0.38, 0.72, base_max), smoothstep(0.06, 0.22, chroma)), 0.32, 0.86);
+    vec3 tinted_f0 = clamp(base_col * 1.25 + vec3(0.14), vec3(0.24), vec3(0.92));
+    vec3 metal_f0 = mix(vec3(0.36, 0.38, 0.42), tinted_f0, f0_tint);
+    vec3 metal_graz = mix(vec3(0.82, 0.85, 0.88), mix(vec3(0.94), tinted_f0, 0.30), smoothstep(0.55, 0.92, metal));
+    float metal_w = smoothstep(0.02, 0.22, metal);
+    specular = mix(diel_f0, metal_f0, metal * metal) * spec_ao;
+    grazing = mix(diel_f90, metal_graz, metal_w) * graz_ao;
+    diffuse = base_col * (1.0 - metal * 0.65) * ao;
+    if (any(greaterThan(emission, vec3(0.0))))
+        emission *= mix(0.45, 1.25, ao);
+}
+
+#ifdef SCENERY_DISPATCH_FRAGMENT
+float pbr_toksvig_quad(vec3 shaded)
+{
+    vec3 dnx = dFdxFine(shaded);
+    vec3 dny = dFdyFine(shaded);
+    float dx2 = dot(dnx, dnx);
+    float dy2 = dot(dny, dny);
+    return (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
+        ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
+}
+#endif
+
+// ---------- Canonical Unified PBR Evaluator
+
+PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
+{
+    PbrSurface surf;
+    surf.valid = false;
+    surf.domain = PBR_DOMAIN_NONE;
+    surf.flags = 0u;
+    surf.diffuse = vec3(0.0);
+    surf.f0 = vec3(0.0);
+    surf.f90 = vec3(0.0);
+    surf.emission = vec3(0.0);
+    surf.normal = ctx.geo_n;
+    surf.roughness = 1.0;
+    surf.toksvig_a2 = 0.0;
+    surf.two_sided = false;
+    surf.foliage = false;
+    surf.authored_rough = false;
+    surf.disable_toksvig = false;
+
+    PbrMatHot hot = pbr_mat_load_hot(ctx.mat_id);
+    if ((hot.flags & PBR_MAT_VALID) == 0u || hot.domain == PBR_DOMAIN_NONE)
+        return surf;
+
+    surf.valid = true;
+    surf.domain = hot.domain;
+    surf.flags = hot.flags;
+    surf.two_sided = (hot.flags & PBR_MAT_TWO_SIDED) != 0u;
+    surf.foliage = (hot.flags & PBR_MAT_FOLIAGE) != 0u;
+
+    // ===== 1. PBR_DOMAIN_CLUTTER (zero texture fetches, zero Cold CL1 load, zero hardcoded 4080..4083) =====
+    if (hot.domain == PBR_DOMAIN_CLUTTER)
+    {
+        vec3 diff = max(hot.base_tint, vec3(0.0));
+        if ((hot.flags & PBR_MAT_INSTANCE_TINT) != 0u &&
+            ctx.instance_tint != 0u && ctx.instance_tint != 0xFFFFFFFFu)
+        {
+            diff *= unpackUnorm4x8(ctx.instance_tint).rgb * 2.0;
+        }
+        vec3 f0 = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u && hot.curated_refl >= 0.0)
+            ? vec3(clamp(hot.curated_refl, 0.0, 1.0))
+            : clamp(hot.f0_perp, vec3(0.0), vec3(1.0));
+        float rough = ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u && hot.curated_rough >= 0.0)
+            ? clamp(hot.curated_rough, 0.0, 1.0)
+            : clamp(hot.base_roughness, 0.0, 1.0);
+        vec3 n = ctx.geo_n;
+        if (!ctx.is_primary)
+        {
+            n = n * (dot(n, ctx.flat_n) < 0.0 ? -1.0 : 1.0);
+            if (dot(n, ctx.view_dir) <= 0.0)
+                n = ctx.flat_n;
+        }
+        surf.diffuse = diff;
+        surf.f0 = f0;
+        surf.f90 = pbr_default_grazing(f0);
+        surf.emission = vec3(0.0);
+        surf.normal = n;
+        surf.roughness = rough;
+        surf.toksvig_a2 = 0.0;
+        surf.disable_toksvig = true;
+        return surf;
+    }
+
+    bool secondary_diffuse = !ctx.is_primary && !ctx.is_specular_path;
+
+    // ===== 2. PBR_DOMAIN_SENV (BSP & environment surfaces) =====
+    if (hot.domain == PBR_DOMAIN_SENV)
+    {
+        uint type = hot.subtype;
+        uint det_fn = hot.combiner & 3u;
+        uint mic_fn = (hot.combiner >> 2u) & 3u;
+        bool has_albedo  = (hot.flags & PBR_MAT_HAS_ALBEDO_MAP) != 0u;
+        bool has_detail  = (hot.flags & PBR_MAT_HAS_DETAIL_MAP) != 0u;
+        bool has_detail2 = (hot.flags & PBR_MAT_HAS_DETAIL2_MAP) != 0u;
+        bool has_micro   = (hot.flags & PBR_MAT_HAS_MICRO_MAP) != 0u;
+        bool has_normal  = (hot.flags & PBR_MAT_HAS_NORMAL_MAP) != 0u;
+        bool bump_is_spec = (hot.flags & PBR_MAT_BUMP_IS_SPEC_MASK) != 0u;
+        bool has_illum   = (hot.flags & PBR_MAT_HAS_ILLUM_MAP) != 0u;
+        bool has_rad     = (hot.flags & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u;
+
+        // Lazy Cache Line 1 load only when any UV scale / plasma / emit_rad field is actually used
+        bool need_cold = has_detail || has_detail2 || has_micro || has_normal || bump_is_spec || has_illum || has_rad;
+        PbrMatCold cold;
+        if (need_cold)
+            cold = pbr_mat_load_cold(ctx.mat_id);
+
+        // Animated UV offset ONLY if PBR_MAT_HAS_TEX_ANIM
+        vec2 base_uv = ctx.st;
+        if ((hot.flags & PBR_MAT_HAS_TEX_ANIM) != 0u && !ctx.uv_pre_animated && ctx.frame_at != 0u)
+        {
+            uint frame = ctx.frame_at + ctx.mat_id * 8u;
+            base_uv += vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+        }
+
+        // Base map (zero fetch if absent)
+        vec4 t0 = has_albedo
+            ? pbr_texel(hot.albedo_slot, base_uv, ctx.dst_dx, ctx.dst_dy, false)
+            : vec4(1.0);
+
+        // Detail & secondary detail maps (fetched ONLY when HAS_*_MAP; neutral-mean skipped on secondary diffuse)
+        vec4 det_neutral = (det_fn == 1u) ? vec4(1.0) : vec4(0.5, 0.5, 0.5, 1.0);
+        vec3 r0;
+        float r0a;
+        if (type == 0u)
+        {
+            bool skip_det = (!has_detail && !has_detail2) || (secondary_diffuse && det_fn != 1u);
+            if (skip_det)
+            {
+                r0 = t0.rgb;
+                r0a = t0.a;
+            }
+            else if (has_detail && !has_detail2)
+            {
+                vec4 t1 = pbr_texel(hot.detail_slot, base_uv * cold.uv_scale_0,
+                    ctx.dst_dx * cold.uv_scale_0, ctx.dst_dy * cold.uv_scale_0, false);
+                r0a = pbr_reg(t0.a * t1.a);
+                r0 = pbr_detail_fn(det_fn, t0.rgb, t1.rgb);
+            }
+            else
+            {
+                vec4 t1 = has_detail
+                    ? pbr_texel(hot.detail_slot, base_uv * cold.uv_scale_0,
+                        ctx.dst_dx * cold.uv_scale_0, ctx.dst_dy * cold.uv_scale_0, false)
+                    : det_neutral;
+                vec4 t2 = has_detail2
+                    ? pbr_texel(hot.detail2_slot, base_uv * cold.uv_scale_1,
+                        ctx.dst_dx * cold.uv_scale_1, ctx.dst_dy * cold.uv_scale_1, false)
+                    : det_neutral;
+                r0 = pbr_reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb);
+                r0a = pbr_reg((1.0 - t2.a) * t2.a + t2.a * t1.a);
+                r0a = pbr_reg(t0.a * r0a);
+                r0 = pbr_detail_fn(det_fn, t0.rgb, r0);
+            }
+        }
+        else
+        {
+            vec4 t1 = has_detail
+                ? pbr_texel(hot.detail_slot, base_uv * cold.uv_scale_0,
+                    ctx.dst_dx * cold.uv_scale_0, ctx.dst_dy * cold.uv_scale_0, false)
+                : det_neutral;
+            vec4 t2 = has_detail2
+                ? pbr_texel(hot.detail2_slot, base_uv * cold.uv_scale_1,
+                    ctx.dst_dx * cold.uv_scale_1, ctx.dst_dy * cold.uv_scale_1, false)
+                : det_neutral;
+            r0 = pbr_reg((1.0 - t0.a) * t2.rgb + t0.a * t1.rgb);
+            r0a = (type == 1u) ? pbr_reg((1.0 - t0.a) * t2.a + t0.a * t1.a) : pbr_reg(t0.a);
+            r0 = pbr_detail_fn(det_fn, t0.rgb, r0);
+        }
+
+        // Micro detail map (ONLY if HAS_MICRO_MAP)
+        if (has_micro && !(secondary_diffuse && mic_fn != 1u))
+        {
+            vec4 t3 = pbr_texel(hot.micro_slot, base_uv * cold.uv_scale_2,
+                ctx.dst_dx * cold.uv_scale_2, ctx.dst_dy * cold.uv_scale_2, false);
+            r0 = pbr_detail_fn(mic_fn, r0, t3.rgb);
+            r0a = pbr_reg(r0a * t3.a);
+        }
+
+        vec3 texture_result = clamp(r0, 0.0, 1.0);
+        float mask = clamp(r0a, 0.0, 1.0);
+        vec3 diffuse = clamp(hot.base_tint * pow(texture_result, vec3(2.2)), vec3(0.0), vec3(1.0));
+
+        // Self-illumination ONLY if PBR_MAT_HAS_ILLUM_MAP
+        vec3 illum = vec3(0.0);
+        bool has_si_color = false;
+        if (has_illum)
+        {
+            vec2 iuv = base_uv * cold.uv_scale_4;
+            vec2 idx = ctx.dst_dx * cold.uv_scale_4;
+            vec2 idy = ctx.dst_dy * cold.uv_scale_4;
+            vec4 i1 = pbr_texel(hot.illum_slot, iuv, idx, idy, (hot.flags & PBR_MAT_ILLUM_UNFILTERED) != 0u);
+            vec3 primary_c = vec3(0.0), secondary_c = vec3(0.0);
+            float plasma = 0.0;
+            if (ctx.frame_at != 0u)
+            {
+                uint frame = ctx.frame_at + ctx.mat_id * 8u;
+                primary_c = pbr_d3d_color(table.words[frame + 3u]).rgb;
+                secondary_c = pbr_d3d_color(table.words[frame + 4u]).rgb;
+                plasma = pbr_d3d_color(table.words[frame + 5u]).a;
+            }
+            vec3 plasma_on = cold.plasma_on;
+            vec3 plasma_off = cold.plasma_off;
+            has_si_color = any(greaterThan(primary_c + secondary_c + plasma_on + plasma_off, vec3(1.0e-3)));
+            float a0 = pbr_reg(plasma + 0.5 - i1.a);
+            float b0 = pbr_reg(i1.a + 0.5 - plasma);
+            float a1 = pbr_reg(4.0 * (a0 >= 0.5 ? b0 * b0 : a0 * a0));
+            float a2 = pbr_reg(a1 * a1);
+            float blue = i1.b;
+            float band = a2 >= 0.5 ? pbr_reg((2.0 * a2 - 1.0) * (2.0 * a2 - 1.0)) : 0.0;
+            vec3 r1 = pbr_reg(i1.r * primary_c + i1.g * secondary_c);
+            vec3 plasma_color = pbr_reg(plasma_on * band + plasma_off);
+            illum = clamp(pbr_reg(plasma_color * blue + r1), 0.0, 1.0);
+        }
+
+        // Unified radiosity lamp pattern modulation (100% identical primary & secondary)
+        vec3 emission = pow(illum * texture_result, vec3(2.2));
+        if (has_rad)
+        {
+            vec3 rad = max(cold.emit_rad, vec3(0.0));
+            if (any(greaterThan(rad, vec3(0.0))))
+            {
+                float tex_g = clamp(dot(texture_result, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+                float si_peak = max(illum.r, max(illum.g, illum.b));
+                float pat = has_si_color
+                    ? pow(clamp(si_peak * mix(0.25, 1.18, tex_g), 0.0, 1.25), 1.45)
+                    : mix(0.10, 1.18, pow(tex_g, 1.35));
+                vec3 tex_tint = tex_g > 1.0e-3
+                    ? mix(vec3(1.0), clamp(texture_result / tex_g, 0.55, 1.35), 0.35)
+                    : vec3(1.0);
+                emission = rad * pat * tex_tint;
+            }
+        }
+
+#ifdef TERRAIN_PBR_GLSL
+        bool is_terrain_pbr = (hot.astra_fam == PT_MAT_SCENERY_FAMILY_TERRAIN) && (ctx.geo_n.z > 0.45);
+        bool is_cliff_pbr = (hot.astra_fam == PT_MAT_SCENERY_FAMILY_CLIFF);
+        if (is_terrain_pbr)
+        {
+            int terr_biome = int(hot.astra_prof);
+            int quality = ctx.is_primary ? 2 : 1;
+            float blend_a = (type != 0u) ? t0.a : 1.0;
+            vec3 terr_src = max(diffuse, vec3(0.0));
+            if (type != 0u)
+                terr_src = mix(terr_src, pow(clamp(t0.rgb, 0.0, 1.0), vec3(2.2)), terr_biome == 1 ? 0.78 : 0.85);
+            vec3 terr_diff, terr_n, terr_f0, terr_f90;
+            float terr_rough;
+            terrain_pbr_eval(quality, terr_biome, ctx.world_pos, ctx.geo_n, ctx.geo_n, ctx.eye,
+                terr_src, blend_a, max(ctx.cone_width, 1.0e-5),
+                terr_diff, terr_n, terr_rough, terr_f0, terr_f90);
+            surf.diffuse = max(terr_diff, vec3(0.0));
+            surf.emission = max(emission, vec3(0.0));
+            surf.normal = ctx.is_primary ? terr_n
+                : (dot(terr_n, ctx.view_dir) <= 0.0 ? ctx.flat_n : terr_n);
+            surf.roughness = clamp(terr_rough, 0.0, 1.0);
+            surf.f0 = clamp(terr_f0, vec3(0.0), vec3(1.0));
+            surf.f90 = clamp(terr_f90, vec3(0.0), vec3(1.0));
+            surf.toksvig_a2 = 0.0;
+            surf.disable_toksvig = true;
+            return surf;
+        }
+#else
+        bool is_cliff_pbr = false;
+#endif
+
+        // Bump-as-specular-mask via multi_slot ONLY if PBR_MAT_BUMP_IS_SPEC_MASK
+        vec4 bump_spec = vec4(1.0);
+        float bump_alpha = 1.0;
+        if (bump_is_spec && hot.multi_slot != 0u)
+        {
+            vec2 muv = base_uv * cold.uv_scale_3;
+            vec2 mdx = ctx.dst_dx * cold.uv_scale_3;
+            vec2 mdy = ctx.dst_dy * cold.uv_scale_3;
+            bump_spec = pbr_texel(hot.multi_slot, muv, mdx, mdy, false);
+            bump_alpha = bump_spec.a;
+        }
+
+        // Normal / bump map ONLY if PBR_MAT_HAS_NORMAL_MAP
+        vec3 shaded = ctx.geo_n;
+        float bump_var = 0.0;
+        vec2 nuv = base_uv;
+        vec2 ndx = ctx.dst_dx;
+        vec2 ndy = ctx.dst_dy;
+        bool is_dx_tan = (hot.flags & PBR_MAT_NORMAL_IS_DX_TANGENT) != 0u;
+        if (has_normal && !secondary_diffuse)
+        {
+            if (!is_dx_tan)
+            {
+                nuv = base_uv * cold.uv_scale_3;
+                ndx = ctx.dst_dx * cold.uv_scale_3;
+                ndy = ctx.dst_dy * cold.uv_scale_3;
+            }
+            vec4 b_tex = pbr_texel(hot.normal_slot, nuv, ndx, ndy, false);
+            if (is_dx_tan)
+            {
+                shaded = ctx.has_derivs
+                    ? pbr_decode_dx_normal_derivs(b_tex.rgb, ctx.geo_n, ctx.dpx, ctx.dpy, ndx, ndy, ctx.tbn)
+                    : pbr_decode_dx_normal_tbn(b_tex.rgb, ctx.tbn, ctx.geo_n);
+            }
+            else
+            {
+                bump_alpha = b_tex.a;
+                vec3 bumped = ctx.tbn * (2.0 * b_tex.rgb - 1.0);
+                shaded = dot(bumped, bumped) > 1.0e-8 ? normalize(bumped) : ctx.geo_n;
+                if ((hot.flags & PBR_MAT_IS_DYNAMIC_MIRROR) == 0u)
+                    bump_var = pbr_bump_variance(b_tex);
+            }
+        }
+
+#ifdef TERRAIN_PBR_GLSL
+        if (is_cliff_pbr)
+        {
+            int cliff_prof = int(hot.astra_prof);
+            int quality = ctx.is_primary ? 2 : 1;
+            vec3 cliff_diff, cliff_n, cliff_f0, cliff_f90;
+            float cliff_rough;
+            cliff_pbr_eval(quality, cliff_prof, ctx.world_pos, ctx.geo_n, shaded, ctx.eye,
+                max(diffuse, vec3(0.0)), max(ctx.cone_width, 1.0e-5),
+                cliff_diff, cliff_n, cliff_rough, cliff_f0, cliff_f90);
+            surf.diffuse = max(cliff_diff, vec3(0.0));
+            surf.emission = max(emission, vec3(0.0));
+            surf.normal = ctx.is_primary ? cliff_n
+                : (dot(cliff_n, ctx.view_dir) <= 0.0 ? ctx.flat_n : cliff_n);
+            surf.roughness = clamp(cliff_rough, 0.0, 1.0);
+            surf.f0 = clamp(cliff_f0, vec3(0.0), vec3(1.0));
+            surf.f90 = clamp(cliff_f90, vec3(0.0), vec3(1.0));
+            surf.toksvig_a2 = 0.0;
+            surf.disable_toksvig = true;
+            return surf;
+        }
+#endif
+
+        // Unified close-range micro-rock detail when is_primary && PBR_MAT_ALLOW_MICRO_ROCK
+#ifdef MATERIAL_RELIEF_GLSL
+        if (ctx.is_primary && ctx.has_derivs &&
+            (hot.flags & PBR_MAT_ALLOW_MICRO_ROCK) != 0u && has_albedo)
+        {
+            env_apply_micro_rock_slot(hot.albedo_slot, ctx.world_pos, ctx.eye, ctx.geo_n,
+                ctx.dpx, ctx.dpy, ctx.dst_dx, ctx.dst_dy, shaded, diffuse);
+        }
+#endif
+
+        // Primary screen-space Toksvig normal variance (Kaplanyan-Hill)
+        float toksvig_a2 = 0.0;
+        if (ctx.is_primary && ctx.has_derivs)
+        {
+#ifdef SCENERY_DISPATCH_FRAGMENT
+            toksvig_a2 = pbr_toksvig_quad(shaded);
+#else
+            vec3 dnx = ctx.dnx;
+            vec3 dny = ctx.dny;
+            if (has_normal && (hot.flags & (PBR_MAT_IS_DYNAMIC_MIRROR | PBR_MAT_BUMP_IS_SPEC_MASK)) == 0u &&
+                dot(ndx, ndx) + dot(ndy, ndy) > 0.0)
+            {
+                vec4 bx_t = pbr_texel(hot.normal_slot, nuv + ndx, ndx, ndy, false);
+                vec4 by_t = pbr_texel(hot.normal_slot, nuv + ndy, ndx, ndy, false);
+                vec3 nx, ny;
+                if (is_dx_tan)
+                {
+                    nx = pbr_decode_dx_normal_tbn(bx_t.rgb, ctx.tbn, ctx.geo_n);
+                    ny = pbr_decode_dx_normal_tbn(by_t.rgb, ctx.tbn, ctx.geo_n);
+                }
+                else
+                {
+                    vec3 bx_v = ctx.tbn * (2.0 * bx_t.rgb - 1.0);
+                    vec3 by_v = ctx.tbn * (2.0 * by_t.rgb - 1.0);
+                    nx = dot(bx_v, bx_v) > 1.0e-8 ? normalize(bx_v) : ctx.geo_n;
+                    ny = dot(by_v, by_v) > 1.0e-8 ? normalize(by_v) : ctx.geo_n;
+                }
+                dnx += (nx - shaded);
+                dny += (ny - shaded);
+            }
+            float dx2 = dot(dnx, dnx);
+            float dy2 = dot(dny, dny);
+            toksvig_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
+                ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
+#endif
+        }
+
+        // Reflectance (F0 / F90) + curated reflectance + curated spec_tint
+        vec3 env_mask_gamma = vec3(mask * bump_alpha);
+        if (bump_is_spec)
+            env_mask_gamma *= bump_spec.rgb;
+        vec3 env_mask = pow(clamp(env_mask_gamma, 0.0, 1.0), vec3(2.2));
+        vec3 f0 = ((hot.flags & PBR_MAT_HAS_SPECULAR) != 0u)
+            ? clamp(hot.f0_perp * env_mask, vec3(0.0), vec3(1.0))
+            : vec3(0.0);
+        vec3 f90 = any(greaterThan(f0, vec3(0.0))) ? env_mask : vec3(0.0);
+        float cur_refl = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u) ? hot.curated_refl : -1.0;
+        if (cur_refl >= 0.0)
+            pbr_apply_reflectance(cur_refl, f0, f90, env_mask, -1.0, f0, f90);
+        if ((hot.flags & PBR_MAT_HAS_SPEC_TINT) != 0u && hot.spec_tint.a > 0.0)
+        {
+            float m_f0 = max(max(f0.r, max(f0.g, f0.b)), max(cur_refl, 0.90));
+            f0 = clamp(hot.spec_tint.rgb * m_f0, vec3(0.0), vec3(1.0));
+            f90 = mix(vec3(1.0), hot.spec_tint.rgb, 0.30);
+        }
+
+        // Direct roughness_of(r^2, bump_var) — zero env_base_a2_q inverse hack
+        float final_r;
+        if ((hot.flags & PBR_MAT_IS_DYNAMIC_MIRROR) != 0u)
+        {
+            final_r = 0.0;
+        }
+        else if ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u && hot.curated_rough >= 0.0)
+        {
+            float cr = clamp(hot.curated_rough, 0.0, 1.0);
+            final_r = pbr_roughness_of(cr * cr, bump_var);
+        }
+        else if (hot.base_roughness >= 0.999)
+        {
+            final_r = 1.0;
+        }
+        else
+        {
+            float br = clamp(hot.base_roughness, 0.0, 1.0);
+            final_r = pbr_roughness_of(br * br, bump_var);
+        }
+
+        vec3 final_n = normalize(shaded);
+        if (!ctx.is_primary)
+        {
+            vec3 bumped = final_n * (dot(final_n, ctx.flat_n) < 0.0 ? -1.0 : 1.0);
+            final_n = dot(bumped, bumped) > 0.5 ? normalize(bumped) : ctx.geo_n;
+            if (dot(final_n, ctx.view_dir) <= 0.0)
+                final_n = ctx.flat_n;
+        }
+
+        surf.diffuse = max(diffuse, vec3(0.0));
+        surf.f0 = clamp(f0, vec3(0.0), vec3(1.0));
+        surf.f90 = clamp(f90, vec3(0.0), vec3(1.0));
+        surf.emission = max(emission, vec3(0.0));
+        surf.normal = final_n;
+        surf.roughness = clamp(final_r, 0.0, 1.0);
+        surf.toksvig_a2 = toksvig_a2;
+        return surf;
+    }
+
+    // ===== 3. PBR_DOMAIN_SOSO & PBR_DOMAIN_SENV_ON_MODEL =====
+#ifndef PBR_EVAL_BSP_ONLY
+    if (hot.domain == PBR_DOMAIN_SOSO || hot.domain == PBR_DOMAIN_SENV_ON_MODEL)
+    {
+        bool env_on_model      = (hot.domain == PBR_DOMAIN_SENV_ON_MODEL);
+        bool detail_after_refl = (hot.subtype & 1u) != 0u;
+        uint det_fn            = hot.combiner & 3u;
+        uint mask_kind         = (hot.combiner >> 2u) & 15u;
+        bool has_albedo        = (hot.flags & PBR_MAT_HAS_ALBEDO_MAP) != 0u;
+        bool has_detail        = (hot.flags & PBR_MAT_HAS_DETAIL_MAP) != 0u;
+        bool has_multi         = (hot.flags & PBR_MAT_HAS_MULTI_MAP) != 0u;
+        bool has_normal        = (hot.flags & PBR_MAT_HAS_NORMAL_MAP) != 0u;
+        bool has_orm           = (hot.flags & PBR_MAT_HAS_ORM_MAP) != 0u;
+        bool orm_is_synth      = has_orm && ((hot.flags & PBR_MAT_ORM_IS_SYNTH) != 0u);
+        bool rubber_metal      = (hot.flags & PBR_MAT_RUBBER_METAL) != 0u;
+
+        PbrMatCold cold = pbr_mat_load_cold(ctx.mat_id);
+
+        vec2 base_scale = vec2(abs(cold.uv_scale_0.x) > 1.0e-4 ? cold.uv_scale_0.x : 1.0,
+                               abs(cold.uv_scale_0.y) > 1.0e-4 ? cold.uv_scale_0.y : 1.0);
+        vec2 detail_scale = vec2(abs(cold.uv_scale_1.x) > 1.0e-4 ? cold.uv_scale_1.x : 1.0,
+                                 abs(cold.uv_scale_1.y) > 1.0e-4 ? cold.uv_scale_1.y : 1.0);
+        vec2 detail_ratio = vec2(detail_scale.x / base_scale.x, detail_scale.y / base_scale.y);
+        vec2 uv0  = ctx.uv_is_prescaled ? ctx.st : (ctx.st * base_scale);
+        vec2 dux0 = ctx.uv_is_prescaled ? ctx.dst_dx : (ctx.dst_dx * base_scale);
+        vec2 duy0 = ctx.uv_is_prescaled ? ctx.dst_dy : (ctx.dst_dy * base_scale);
+        vec2 uv1  = ctx.uv_is_prescaled ? (ctx.st * detail_ratio) : (ctx.st * detail_scale);
+        vec2 dux1 = ctx.uv_is_prescaled ? (ctx.dst_dx * detail_ratio) : (ctx.dst_dx * detail_scale);
+        vec2 duy1 = ctx.uv_is_prescaled ? (ctx.dst_dy * detail_ratio) : (ctx.dst_dy * detail_scale);
+
+        vec4 b0 = vec4(1.0);
+        vec4 b1 = (det_fn == 1u) ? vec4(1.0) : vec4(0.5, 0.5, 0.5, 1.0);
+        vec4 b2 = vec4(0.0);
+        vec4 orm_tex = vec4(1.0, 0.0, 0.0, 0.0);
+        vec3 shaded = ctx.geo_n;
+        float cavity = 1.0;
+        float pom_depth = cold.pom_depth;
+        float mr_rough = hot.base_roughness;
+        bool has_relief = false;
+
+#ifdef MATERIAL_RELIEF_GLSL
+        bool want_relief = ctx.is_primary && ctx.has_derivs && !env_on_model &&
+            ((hot.flags & (PBR_MAT_HAS_RELIEF | PBR_MAT_RUBBER_METAL)) != 0u);
+        if (want_relief)
+        {
+            ModelReliefResult mr = model_eval_relief_pbr(
+                hot.albedo_slot, hot.detail_slot, hot.multi_slot, hot.normal_slot, hot.orm_slot,
+                has_albedo, has_detail, has_multi, has_normal, has_orm, orm_is_synth,
+                base_scale, detail_scale, hot.base_roughness,
+                cold.pom_depth, cold.relief_bump, cold.relief_ao, rubber_metal,
+                env_on_model, true,
+                uv0, uv1, dux0, duy0, dux1, duy1,
+                ctx.dpx, ctx.dpy, ctx.world_pos, ctx.eye, ctx.geo_n, ctx.tbn);
+            b0 = mr.b0;
+            b1 = mr.b1;
+            b2 = mr.mp_tex;
+            orm_tex = mr.orm_tex;
+            shaded = mr.shaded;
+            cavity = mr.cavity;
+            pom_depth = mr.pom_depth;
+            mr_rough = mr.roughness;
+            has_relief = mr.has_relief;
+        }
+        else
+#endif
+        {
+            if (has_albedo)
+                b0 = pbr_texel(hot.albedo_slot, uv0, dux0, duy0, false);
+            if (has_detail && !(secondary_diffuse && !env_on_model && det_fn != 1u))
+                b1 = pbr_texel(hot.detail_slot, uv1, dux1, duy1, false);
+            // Sample multi_slot ONLY if PBR_MAT_HAS_MULTI_MAP (else vec4(0.0) with zero TMU fetch!)
+            if (has_multi)
+                b2 = pbr_texel(hot.multi_slot, uv0, dux0, duy0, false);
+            if (has_orm)
+            {
+                orm_tex = pbr_texel(hot.orm_slot, uv0, dux0, duy0, false);
+                mr_rough = orm_tex.g;
+            }
+            if (has_normal && !secondary_diffuse)
+            {
+                vec3 n_rgb = pbr_texel(hot.normal_slot, uv0, dux0, duy0, false).rgb;
+                shaded = ctx.has_derivs
+                    ? pbr_decode_dx_normal_derivs(n_rgb, ctx.geo_n, ctx.dpx, ctx.dpy, dux0, duy0, ctx.tbn)
+                    : pbr_decode_dx_normal_tbn(n_rgb, ctx.tbn, ctx.geo_n);
+                if (orm_is_synth)
+                {
+                    float ndv = dot(ctx.geo_n, ctx.view_dir);
+                    float sdv = dot(shaded, ctx.view_dir);
+                    if (sdv < 0.08 && ndv > 0.0)
+                        shaded = normalize(shaded + ctx.view_dir * (0.08 - sdv) + ctx.geo_n * 0.05);
+                }
+            }
+        }
+
+        // Model combiner (exact PT parity with material_model_at, using pre-linearized hot.f0_perp/f0_para)
+        float r1_b = env_on_model ? (b0.a * b1.a) : b2.r;
+        float r0a_blue = b2.b;
+        vec3 glow = pbr_reg(vec3(b2.g) * ctx.inst_si);
+        vec3 tint = pbr_reg((1.0 - r0a_blue) * vec3(1.0) + r0a_blue * ctx.inst_cc);
+        glow = pbr_reg(glow * tint);
+
+        vec3 base_c = b0.rgb;
+        vec3 factor = vec3(1.0);
+        vec3 offset = vec3(0.0);
+        if (has_detail)
+        {
+            float dmask = (mask_kind == 0u) ? 1.0
+                : (mask_kind == 1u) ? (1.0 - b2.r)
+                : (mask_kind == 2u) ? b2.r
+                : (mask_kind == 3u) ? (1.0 - b2.g)
+                : (mask_kind == 4u) ? b2.g
+                : (mask_kind == 5u) ? (1.0 - b2.b)
+                : (mask_kind == 6u) ? b2.b
+                : (mask_kind == 7u) ? (1.0 - b2.a)
+                : b2.a;
+            float neutral = (det_fn == 1u) ? 1.0 : 0.5;
+            vec3 detail = pbr_reg((1.0 - dmask) * vec3(neutral) + dmask * b1.rgb);
+            if (!detail_after_refl)
+            {
+                base_c = pbr_model_detail(det_fn, b0.rgb, detail);
+            }
+            else if (det_fn == 0u)
+                factor = 2.0 * detail;
+            else if (det_fn == 1u)
+                factor = detail;
+            else
+                offset = 2.0 * detail - 1.0;
+        }
+
+        vec3 albedo_gamma = clamp(base_c * tint * factor + offset, 0.0, 1.0);
+        vec3 emission_gamma = base_c * glow * factor;
+        vec3 diffuse = pow(albedo_gamma, vec3(2.2));
+        vec3 emission = sign(emission_gamma) * pow(abs(emission_gamma), vec3(2.2));
+        float glow_cov = clamp(max(glow.r, max(glow.g, glow.b)), 0.0, 1.0);
+        diffuse *= (1.0 - glow_cov * 0.90);
+        if ((hot.flags & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u && any(greaterThan(cold.emit_rad, vec3(0.0))))
+            emission = max(cold.emit_rad, vec3(0.0));
+        else
+            emission = max(emission * 2.2, vec3(0.0));
+
+        vec3 spec_scale = pow(max(vec3(r1_b) * factor, vec3(0.0)), vec3(2.2));
+        vec3 specular = clamp(hot.f0_perp * spec_scale, vec3(0.0), vec3(1.0));
+        vec3 grazing  = clamp(hot.f0_para * spec_scale, vec3(0.0), vec3(1.0));
+
+        vec3 raw_model_diffuse = diffuse;
+
+        // Track 4 ORM_IS_SYNTH & MCC HAS_ORM_MAP identically in primary & secondary
+        if (orm_is_synth)
+            pbr_apply_synth_pbr(orm_tex, diffuse, specular, grazing, emission);
+        else if (has_orm)
+            pbr_apply_orm(orm_tex, diffuse, specular, grazing, emission);
+
+        float spec_mask = r1_b;
+        if (has_relief)
+        {
+            float mirror_keep = smoothstep(0.84, 0.96, b2.r);
+            float cav = mix(cavity, 1.0, mirror_keep);
+            diffuse *= cav;
+            specular *= mix(1.0, cav, 0.65);
+            grazing *= mix(1.0, cav, 0.65);
+            float d_luma = dot(max(b1.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            float detail_mod = mix(clamp(0.84 + 0.32 * d_luma, 0.72, 1.16), 1.0, mirror_keep);
+            spec_mask *= mix(1.0, cav, 0.70) * detail_mod;
+            if (pom_depth >= 0.015)
+            {
+                specular = max(specular, vec3(0.028 * cavity));
+                grazing = max(grazing, vec3(0.35 * cavity));
+            }
+        }
+        if (orm_is_synth)
+            spec_mask = clamp(mix(0.20, 1.0, smoothstep(0.0, 0.35, orm_tex.b)) *
+                mix(1.0, clamp(orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
+        else if (has_orm)
+            spec_mask = clamp(max(spec_mask, clamp(orm_tex.b * 2.0, 0.0, 1.0)) *
+                mix(1.0, clamp(orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
+
+        // Primary screen-space Toksvig normal variance (Kaplanyan-Hill)
+        float toksvig_a2 = 0.0;
+        if (ctx.is_primary && ctx.has_derivs)
+        {
+#ifdef SCENERY_DISPATCH_FRAGMENT
+            toksvig_a2 = pbr_toksvig_quad(shaded);
+#else
+            vec3 dnx = ctx.dnx;
+            vec3 dny = ctx.dny;
+            if (has_normal && dot(dux0, dux0) + dot(duy0, duy0) > 0.0)
+            {
+                vec3 n_c = pbr_decode_dx_normal_tbn(pbr_texel(hot.normal_slot, uv0, dux0, duy0, false).rgb, ctx.tbn, ctx.geo_n);
+                vec3 n_x = pbr_decode_dx_normal_tbn(pbr_texel(hot.normal_slot, uv0 + dux0, dux0, duy0, false).rgb, ctx.tbn, ctx.geo_n);
+                vec3 n_y = pbr_decode_dx_normal_tbn(pbr_texel(hot.normal_slot, uv0 + duy0, dux0, duy0, false).rgb, ctx.tbn, ctx.geo_n);
+                dnx += (n_x - n_c);
+                dny += (n_y - n_c);
+            }
+            float dx2 = dot(dnx, dnx);
+            float dy2 = dot(dny, dny);
+            toksvig_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
+                ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
+#endif
+        }
+
+        surf.authored_rough = has_orm;
+
+        // Astra procedural study dispatch with TRUE raw b0, b2, orm (zero fake b2 hacks!)
+#ifdef SCENERY_DISPATCH_GLSL
+        if (hot.astra_fam != PT_MAT_SCENERY_FAMILY_NONE)
+        {
+            ScenerySurfaceIn sc_in;
+            sc_in.sc_fam = hot.astra_fam;
+            sc_in.sc_prof = int(hot.astra_prof);
+            sc_in.quality = (ctx.is_primary || (ctx.is_specular_path && ctx.cone_width < 0.035)) ? 2 : 1;
+            sc_in.has_derivs = ctx.has_derivs;
+            sc_in.has_local = ctx.has_local;
+            sc_in.has_local_geo = ctx.has_local_geo;
+            sc_in.has_orm = has_orm;
+            sc_in.has_synth_pbr = orm_is_synth;
+            sc_in.is_fp = ctx.is_fp;
+            sc_in.is_secondary = false;
+            sc_in.foliage_in = surf.foliage;
+            sc_in.world_pos = ctx.world_pos;
+            sc_in.local_pos = ctx.local_pos;
+            sc_in.local_geo_n = ctx.local_geo_n;
+            sc_in.to_world = ctx.to_world;
+            sc_in.face_n = ctx.geo_n;
+            sc_in.flat_n = ctx.flat_n;
+            sc_in.shaded_n = normalize(shaded);
+            sc_in.eye_pos = ctx.eye;
+            sc_in.view_dir = ctx.view_dir;
+            sc_in.tbn_t = ctx.tbn[0];
+            sc_in.tbn_b = ctx.tbn[1];
+            sc_in.dpx = ctx.dpx;
+            sc_in.dpy = ctx.dpy;
+            sc_in.dnx = ctx.dnx;
+            sc_in.dny = ctx.dny;
+            sc_in.uv = uv0;
+            sc_in.dux = dux0;
+            sc_in.duy = duy0;
+            sc_in.px = max(ctx.cone_width, 1.0e-5);
+            sc_in.ground_h = ctx.ground_h;
+            sc_in.b0 = b0;
+            sc_in.b2 = b2;
+            sc_in.orm = orm_tex;
+            sc_in.raw_diffuse = max(raw_model_diffuse, vec3(0.0));
+            sc_in.diffuse = max(diffuse, vec3(0.0));
+            sc_in.specular = specular;
+            sc_in.grazing = grazing;
+            sc_in.emission = emission;
+            sc_in.roughness = clamp(mr_rough, 0.0, 1.0);
+            sc_in.b2_mask = b2.r;
+            sc_in.b2_detail = b2.b;
+            sc_in.ill_rgb = glow;
+
+            ScenerySurfaceOut sc_out;
+            if (scenery_dispatch_model(sc_in, sc_out))
+            {
+                vec3 sc_n = ctx.is_primary ? sc_out.normal
+                    : (dot(sc_out.normal, ctx.view_dir) <= 0.0 ? ctx.flat_n : sc_out.normal);
+                surf.diffuse = max(sc_out.diffuse, vec3(0.0));
+                surf.emission = max(sc_out.emission, vec3(0.0));
+                surf.normal = sc_n;
+                surf.roughness = clamp(sc_out.roughness, 0.0, 1.0);
+                surf.f0 = clamp(sc_out.f0, vec3(0.0), vec3(1.0));
+                surf.f90 = clamp(sc_out.f90, vec3(0.0), vec3(1.0));
+                surf.foliage = sc_out.foliage;
+                surf.disable_toksvig = sc_out.disable_toksvig;
+#ifdef SCENERY_DISPATCH_FRAGMENT
+                surf.toksvig_a2 = sc_out.disable_toksvig ? 0.0 : pbr_toksvig_quad(sc_n);
+#else
+                surf.toksvig_a2 = sc_out.disable_toksvig ? 0.0 : toksvig_a2;
+#endif
+                return surf;
+            }
+        }
+#endif
+
+        // Default model PBR finalization: reflectance, roughness, cube_r, cube_tint, spec_tint, smask > 0.80 hue F0
+        float smask = clamp(spec_mask, 0.0, 1.0);
+        float curated_r = ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u) ? hot.curated_rough : -1.0;
+        float curated_refl = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u) ? hot.curated_refl : -1.0;
+
+        vec3 f0, f90;
+        pbr_apply_reflectance(orm_is_synth ? -1.0 : curated_refl, specular, grazing,
+            vec3(-1.0), smask, f0, f90);
+
+        float cube_r = hot.cube_r;
+        bool has_refl = hot.base_roughness < 0.5;
+        float final_r = clamp(mr_rough, 0.0, 1.0);
+        if (orm_is_synth)
+        {
+            final_r = clamp(orm_tex.g, 0.06, 0.95);
+        }
+        else if (has_orm)
+        {
+            float base_r = cube_r > 0.0 ? clamp(cube_r * 0.50, 0.06, 0.24) : 0.12;
+            float r_orm = min(final_r * 2.0, 1.0);
+            final_r = clamp(sqrt(base_r * base_r + r_orm * r_orm * 0.55), 0.06, 0.95);
+            if (curated_r >= 0.0)
+                final_r = clamp(curated_r + (final_r - 0.42) * 0.45, max(curated_r * 0.72, 0.06), 0.95);
+        }
+        else if (final_r > 0.002 && final_r < 0.998)
+        {
+            if (curated_r >= 0.0)
+            {
+                if (has_refl)
+                {
+                    float delta = final_r - 0.28;
+                    float scale = mix(1.0, 0.45, smoothstep(0.45, 0.80, curated_r));
+                    float satin_r = clamp(curated_r + delta * scale, max(curated_r * 0.78, 0.08), 0.92);
+                    float mirror_w = smoothstep(0.22, 0.10, final_r);
+                    final_r = mix(satin_r, clamp(final_r, 0.04, satin_r), mirror_w);
+                }
+                else
+                    final_r = clamp(curated_r + (final_r - 0.76), max(curated_r * 0.82, 0.08), 0.96);
+            }
+        }
+        else
+        {
+            if (final_r == 0.0 && cube_r > 0.0)
+                final_r = cube_r;
+            final_r = clamp(curated_r >= 0.0 ? curated_r : final_r, 0.0, 1.0);
+        }
+
+        // CPU-measured cubemap hue tint
+        if (!orm_is_synth && (hot.flags & PBR_MAT_HAS_CUBE_TINT) != 0u && hot.cube_tint.a > 0.0)
+        {
+            vec3 refl = max(f0, f90);
+            float r_mx = max(refl.r, max(refl.g, refl.b));
+            float r_mn = min(refl.r, min(refl.g, refl.b));
+            float existing_sat = r_mx > 1.0e-4 ? (r_mx - r_mn) / r_mx : 0.0;
+            float tint_w = hot.cube_tint.a * (1.0 - smoothstep(0.15, 0.45, existing_sat));
+            f0 *= mix(vec3(1.0), hot.cube_tint.rgb, tint_w * 0.65);
+            f90 *= mix(vec3(1.0), hot.cube_tint.rgb, tint_w * 0.50);
+        }
+
+        // Curated specular_tint
+        if ((hot.flags & PBR_MAT_HAS_SPEC_TINT) != 0u && hot.spec_tint.a > 0.0)
+        {
+            float m_f0 = max(max(f0.r, max(f0.g, f0.b)), max(curated_refl, 0.90));
+            f0 = clamp(hot.spec_tint.rgb * m_f0, vec3(0.0), vec3(1.0));
+            f90 = mix(vec3(1.0), hot.spec_tint.rgb, 0.30);
+        }
+
+        // High-mask metallic hue transfer into F0 (smask > 0.80)
+        if (!orm_is_synth && smask > 0.80)
+        {
+            float f0_mx = max(f0.r, max(f0.g, f0.b));
+            float f0_mn = min(f0.r, min(f0.g, f0.b));
+            float f0_sat = f0_mx > 1.0e-4 ? (f0_mx - f0_mn) / f0_mx : 0.0;
+            if (f0_sat < 0.20)
+            {
+                vec3 base_albedo = diffuse;
+                float a_mx = max(base_albedo.r, max(base_albedo.g, base_albedo.b));
+                float a_mn = min(base_albedo.r, min(base_albedo.g, base_albedo.b));
+                float a_sat = a_mx > 1.0e-4 ? (a_mx - a_mn) / a_mx : 0.0;
+                if (a_sat > 0.12)
+                {
+                    float w_metal = smoothstep(0.80, 0.92, smask) * smoothstep(0.12, 0.35, a_sat) *
+                        (1.0 - smoothstep(0.08, 0.20, f0_sat));
+                    vec3 hue = base_albedo / a_mx;
+                    float f0_mag = max(f0_mx, mix(f0_mx, 0.86, smoothstep(0.14, 0.06, final_r) * w_metal));
+                    f0 = mix(f0, hue * f0_mag, w_metal);
+                    f90 = mix(f90, mix(vec3(1.0), hue, 0.35), w_metal);
+                }
+            }
+        }
+
+        vec3 final_n = normalize(shaded);
+        if (!ctx.is_primary)
+        {
+            vec3 bumped = final_n * (dot(final_n, ctx.flat_n) < 0.0 ? -1.0 : 1.0);
+            final_n = dot(bumped, bumped) > 0.5 ? normalize(bumped) : ctx.geo_n;
+            if (dot(final_n, ctx.view_dir) <= 0.0)
+                final_n = ctx.flat_n;
+        }
+
+        surf.diffuse = max(diffuse, vec3(0.0));
+        surf.f0 = clamp(f0, vec3(0.0), vec3(1.0));
+        surf.f90 = clamp(f90, vec3(0.0), vec3(1.0));
+        surf.emission = max(emission, vec3(0.0));
+        surf.normal = final_n;
+        surf.roughness = clamp(final_r, 0.0, 1.0);
+        surf.toksvig_a2 = toksvig_a2;
+        return surf;
+    }
+#endif // !PBR_EVAL_BSP_ONLY
+
+    // ===== 4. Fallback for CUTOUT / SGLA / SWAT =====
+    {
+        vec4 t0 = ((hot.flags & PBR_MAT_HAS_ALBEDO_MAP) != 0u)
+            ? pbr_texel(hot.albedo_slot, ctx.st, ctx.dst_dx, ctx.dst_dy, false)
+            : vec4(1.0);
+        vec3 f0 = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u && hot.curated_refl >= 0.0)
+            ? vec3(clamp(hot.curated_refl, 0.0, 1.0))
+            : clamp(hot.f0_perp, vec3(0.0), vec3(1.0));
+        float rough = ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u && hot.curated_rough >= 0.0)
+            ? clamp(hot.curated_rough, 0.0, 1.0)
+            : clamp(hot.base_roughness, 0.0, 1.0);
+        surf.diffuse = clamp(hot.base_tint * pow(clamp(t0.rgb, 0.0, 1.0), vec3(2.2)), vec3(0.0), vec3(1.0));
+        surf.f0 = f0;
+        surf.f90 = pbr_default_grazing(f0);
+        surf.normal = ctx.geo_n;
+        surf.roughness = rough;
+        return surf;
+    }
+}
+
+#endif // !PBR_EVAL_HEADER_ONLY
+
+#endif // PT_EVAL_PBR_GLSL

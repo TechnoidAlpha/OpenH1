@@ -91,17 +91,7 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
 RT_SUFFIXES = (".rgen", ".rchit", ".rahit", ".rmiss")
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
                for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".vert", *RT_SUFFIXES)]
-# Keep the hit-distance output out of the default path tracer's ray loop.
-LT2_KERNELS.extend([("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]),
-                    ("lt2_pt_feedback_comp_spirv", "lt2_pt.comp", ["PT_FEEDBACK"]),
-                    ("lt2_pt_rr_feedback_comp_spirv", "lt2_pt.comp", ["PT_RR", "PT_FEEDBACK"]),
-                    ("lt2_pt_secondary_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY"]),
-                    ("lt2_pt_rr_secondary_comp_spirv", "lt2_pt.comp", ["PT_RR", "PT_SECONDARY"]),
-                    ("lt2_pt_native_select_comp_spirv", "lt2_pt.comp", ["PT_NATIVE_SELECT"]),
-                    ("lt2_pt_native_scatter_comp_spirv", "lt2_pt.comp", ["PT_NATIVE_SCATTER"]),
-                    ("lt2_pt_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_NATIVE_TRACE"]),
-                    ("lt2_pt_rr_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_RR", "PT_NATIVE_TRACE"]),
-                    ("lt2_pt_wf_trace_posfetch_comp_spirv", "lt2_pt_wf_trace.comp", ["LT_POS_FETCH"]),
+LT2_KERNELS.extend([("lt2_pt_wf_trace_posfetch_comp_spirv", "lt2_pt_wf_trace.comp", ["LT_POS_FETCH"]),
                     ("lt2_pt_wf_di_shade_unified_decoupled_comp_spirv", "lt2_pt_wf_di_shade_unified.comp", ["WF_DECOUPLED_VIS"]),
                     # Layer 1 & Layer 3: Mode 0 displaced BSP terrain & chunked 3D micro-clutter
                     ("material_terrain_vert_spirv", "material_terrain.vert", []),
@@ -124,18 +114,6 @@ def kernel_name(source: str, defines=()) -> str:
         stem += "_model"
     if "CHECK" in defines:
         stem += "_check"
-    if "PT_RR" in defines:
-        stem += "_rr"
-    if "PT_FEEDBACK" in defines:
-        stem += "_feedback"
-    if "PT_NATIVE_SELECT" in defines:
-        stem += "_native_select"
-    if "PT_NATIVE_SCATTER" in defines:
-        stem += "_native_scatter"
-    if "PT_NATIVE_TRACE" in defines:
-        stem += "_native_trace"
-    elif "PT_SECONDARY" in defines:
-        stem += "_secondary"
     if "LT_POS_FETCH" in defines:
         stem += "_posfetch"
     if "WF_DECOUPLED_VIS" in defines:

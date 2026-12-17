@@ -1,5 +1,5 @@
 // Wavefront PT Stage 2C-BSP: Secondary hit shading for static BSP triangles.
-// Includes ONLY material_environment (no material_model, no hit_skinned, no instance_colours).
+// Uses canonical pt_eval_pbr.glsl (PBR_EVAL_BSP_ONLY: clutter + senv + terrain/cliff).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : enable
@@ -8,9 +8,6 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define WF_HAVE_SUBGROUP_SHARC 1
 #define WF_HAVE_FP16 1
-#define MATERIAL_PT true
-#define MATERIAL_NO_HITS
-#define MATERIAL_SECONDARY_FAST
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
 #include "lt2_material.glsl"
@@ -19,8 +16,8 @@
 #include "sky.glsl"
 #include "lt2_pt_secondary.glsl"
 #include "lt2_pt_sharc.glsl"
-#include "material.glsl"
-#include "terrain_pbr.glsl"
+#define PBR_EVAL_BSP_ONLY
+#include "pt_eval_pbr.glsl"
 #define WF_NEED_RAY_OPS
 #define WF_NEED_LAMPS
 #define WF_NEED_LIGHTS_DIRECT
@@ -114,66 +111,51 @@ void main()
         return;
 
     vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
+    vec3 world_pos = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
     float wide = cone.x + cone.y * hit_t;
     bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.25);
     vec2 dx, dy;
     wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
-    material_secondary_diffuse = !specular_path;
-    Material m = material_environment(material, st, dx, dy, tbn, dir, pass.owners.y);
-    if (!m.known)
+
+    PbrEvalContext ctx = pbr_eval_context_init();
+    ctx.mat_id = material;
+    ctx.is_primary = false;
+    ctx.is_specular_path = specular_path;
+    ctx.st = st;
+    ctx.dst_dx = dx;
+    ctx.dst_dy = dy;
+    ctx.world_pos = world_pos;
+    ctx.geo_n = n;
+    ctx.flat_n = flat_n;
+    ctx.tbn = tbn;
+    ctx.eye = ray_origin;
+    ctx.view_dir = -dir;
+    ctx.cone_width = wide;
+    ctx.frame_at = pass.owners.y;
+    PbrSurface surf = pt_eval_canonical_pbr(ctx);
+    if (!surf.valid)
         return;
-    vec3 bumped = m.normal * (dot(m.normal, flat_n) < 0.0 ? -1.0 : 1.0);
-    if (dot(bumped, bumped) > 0.5)
-        n = normalize(bumped);
 
     PtVertex v;
-    v.p = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
+    v.p = world_pos;
     v.face = flat_n;
     v.v = -dir;
-    v.n = dot(n, v.v) <= 0.0 ? v.face : n;
-    v.diffuse = max(m.diffuse, vec3(0.0));
+    v.n = dot(surf.normal, v.v) <= 0.0 ? v.face : surf.normal;
+    v.diffuse = surf.diffuse;
+    v.f0 = surf.f0;
+    v.f90 = surf.f90;
+    v.roughness = surf.roughness;
     v.owner = 0u;
     v.instance = instance;
     v.cone = vec2(wide, 0.0);
     v.triangle = prim;
-    lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask,
-        m.environment_mask.r < 0.0 ? m.mask : -1.0, v.f0, v.f90);
-    v.roughness = pt_roughness(material, m.roughness, false);
-    int terr_biome;
-    uint bsp_sc_fam = lt2_material_scenery_family(material, terr_biome);
-    if (bsp_sc_fam == PT_MAT_SCENERY_FAMILY_TERRAIN && flat_n.z > 0.45)
-    {
-        vec3 terr_diff, terr_n, terr_f0, terr_f90;
-        float terr_r;
-        terrain_pbr_eval(1, terr_biome, v.p, v.face, v.n, v.p + v.v * hit_t,
-            v.diffuse, 1.0, max(wide, 1.0e-5),
-            terr_diff, terr_n, terr_r, terr_f0, terr_f90);
-        v.diffuse = terr_diff;
-        v.n = dot(terr_n, v.v) <= 0.0 ? v.face : terr_n;
-        v.f0 = terr_f0;
-        v.f90 = terr_f90;
-        v.roughness = terr_r;
-    }
-    else if (bsp_sc_fam == PT_MAT_SCENERY_FAMILY_CLIFF)
-    {
-        vec3 cliff_diff, cliff_n, cliff_f0, cliff_f90;
-        float cliff_r;
-        cliff_pbr_eval(1, terr_biome, v.p, v.face, v.n, v.p + v.v * hit_t,
-            v.diffuse, max(wide, 1.0e-5),
-            cliff_diff, cliff_n, cliff_r, cliff_f0, cliff_f90);
-        v.diffuse = cliff_diff;
-        v.n = dot(cliff_n, v.v) <= 0.0 ? v.face : cliff_n;
-        v.f0 = cliff_f0;
-        v.f90 = cliff_f90;
-        v.roughness = cliff_r;
-    }
+    v.foliage = surf.foliage;
     if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
     {
         lt2_weather_apply_surface(v.p, v.face, v.owner, v.n, v.roughness, v.f0, v.f90);
         if (dot(v.n, v.v) <= 0.0)
             v.n = v.face;
     }
-    v.foliage = false;
 
     if (!sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
         (own.seed.w & WF_FLAG_SHARC) != 0u)
@@ -193,6 +175,6 @@ void main()
     }
     if ((own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
         pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, task, 0x564f5445u)).yz;
-    wf_shade_secondary_vertex(v, m.emission, vec3(weight_h), vec3(through_h),
+    wf_shade_secondary_vertex(v, surf.emission, vec3(weight_h), vec3(through_h),
         ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t, cone.y);
 }

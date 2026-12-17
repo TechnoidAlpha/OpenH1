@@ -20,22 +20,6 @@ struct PtVertex
     uint triangle, owner, instance;
 };
 
-#ifdef PT_FEEDBACK
-#include "lt2_pt_feedback.glsl"
-uvec4 pt_tile = uvec4(0u);
-bool pt_primary = false, pt_record = false;
-vec3 pt_albedo;
-uint pt_winner = 0u;
-float pt_contribution = 0.0;
-#ifdef PT_FEEDBACK_DIAGNOSTICS
-float pt_draws = 0.0, pt_tile_draws = 0.0;
-#endif
-#endif
-
-#ifdef PT_SECONDARY
-#include "lt2_pt_secondary.glsl"
-#endif
-
 float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp);
 #define LT2_BAKE_PT_LAMPS
 #include "lt2_bake.glsl"
@@ -43,12 +27,6 @@ float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp);
 #include "lt2_path_hit.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
-
-#ifdef PT_RR
-// World units, along the first sampled glossy continuation from the camera
-// surface. Zero means no such sample, 65504 an environment hit.
-float pt_hit_distance = 0.0;
-#endif
 
 vec2 pt_random_pair(inout uint h)
 {
@@ -132,10 +110,8 @@ float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp)
     return lt2_luminance(f * response);
 }
 
-#ifndef PT_RR
 #include "lt2_pt_light_change.glsl"
 vec2 pt_changing_weapon_light = vec2(0.0);
-#endif
 void pt_direct(PtVertex v, vec3 origin, inout uint h, bool primary, out vec3 diffuse, out vec3 specular)
 {
     vec3 toward;
@@ -149,27 +125,7 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, bool primary, out vec3 dif
         uint kind = lt2_bake_word(LT2_BAKE_LAMPS_AT + which * 16u + 3u) & 255u;
         if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
             specular = lamp * pt_specular(v, l);
-#ifdef PT_SECONDARY
-        if (pt_secondary_key != 0u)
-        {
-#ifdef PT_SECONDARY_DIAGNOSTICS
-            pt_secondary_writes.z += 1.0;
-#endif
-            pt_secondary_record(which, lt2_luminance(v.diffuse * diffuse + specular));
-        }
-#endif
     }
-#ifdef PT_FEEDBACK
-    if (pt_record && pt_primary && which != LT2_BAKE_NO_LAMP)
-    {
-        float light = lt2_luminance(pt_albedo * diffuse + specular);
-        if (light > 0.0 && !isinf(light))
-        {
-            pt_winner = which + 1u;
-            pt_contribution = min(light, 65504.0);
-        }
-    }
-#endif
     for (int s = 0; s < lt2_sun_count(); ++s)
     {
         Lt2Light sun = lt2_sun(s);
@@ -233,11 +189,9 @@ void pt_direct(PtVertex v, vec3 origin, inout uint h, bool primary, out vec3 dif
             dynamic_s = e * pt_specular(v, to/d);
             specular += dynamic_s;
         }
-#ifndef PT_RR
         if (primary && lt2_first_person(v.owner) && (own.seed.w & 1u) != 0u &&
             row >= LT2_LIGHT_ROW_CHANGING && (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u)
             pt_changing_weapon_light += vec2(lt2_luminance(dynamic_d), lt2_luminance(dynamic_s));
-#endif
     }
 }
 
@@ -258,15 +212,6 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
                 origin += v.v * (lift * grazing);
         }
         vec3 diffuse, specular;
-#ifdef PT_FEEDBACK
-        pt_primary = depth == 0u;
-#endif
-#ifdef PT_SECONDARY
-        if (depth == 1u)
-            pt_secondary_receiver(v.triangle, v.v);
-        else
-            pt_secondary_key = 0u;
-#endif
         pt_direct(v, origin, h, depth == 0u, diffuse, specular);
         if (depth == 0u)
         {
@@ -332,10 +277,6 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
             break;
         }
         Lt2BakeHit hit = lt2_bake_trace(origin, ray, LT2_BAKE_REACH, cone);
-#ifdef PT_RR
-        if (depth == 0u && glossy && pt_hit_distance == 0.0)
-            pt_hit_distance = hit.hit ? min(hit.t, 65504.0) : 65504.0;
-#endif
         if (delta)
         {
             vec3 glow = weight * lt2_path_glow(origin, ray, hit.t, cone, hit.nearest_glass);
@@ -378,22 +319,13 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
 
 void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
 {
-#ifdef PT_FEEDBACK
-    ivec2 local = pixel - pass.rectangle.xy;
-    bool sparse = all(equal(pixel, pt_feedback_pixel(local / 4, own.seed.x)));
-    uvec4 feedback = uvec4(0u);
-#endif
     PtVertex v;
     float primary_roughness = 0.0;
-#ifndef PT_RR
     bool weapon_history = false;
-#endif
     vec3 diffuse = vec3(0.0), specular = vec3(0.0);
     if (lt2_surface(pixel, v.p, v.face, v.n, v.owner))
     {
-#ifndef PT_RR
         weapon_history = lt2_first_person(v.owner) && (own.seed.w & 1u) != 0u;
-#endif
         pt_mask = lt2_path_mask(v.owner);
         v.v = normalize(pass.camera[0].xyz - v.p);
         float fv = dot(v.face, v.v);
@@ -411,26 +343,6 @@ void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
         v.instance = vis.kind != LT2_VIS_KIND_NONE ? vis.instance : 0xffffffffu;
         v.triangle = vis.kind == LT2_VIS_KIND_STRUCTURE ? vis.triangle : LT2_BAKE_NO_TRIANGLE;
         uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
-#ifdef PT_FEEDBACK
-        pt_tile = lt2_fetch_uint(PT_FEEDBACK_TILES, local / 16);
-        if (any(equal(pt_tile, uvec4(0u))) || any(greaterThan(pt_tile, uvec4(lt2_bake_word(0u)))))
-            pt_tile = uvec4(0u);
-        if (sparse)
-        {
-            ivec2 full = pixel;
-            if (own.read.x > 1)
-            {
-                ivec2 size = textureSize(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], 0);
-                ivec4 rect = clamp(own.full_corners, ivec4(0), size.xyxy);
-                vec2 uv = (vec2(pixel - pass.corners.xy) + 0.5) / vec2(pass.corners.zw - pass.corners.xy);
-                full = clamp(rect.xy + ivec2(uv * vec2(rect.zw - rect.xy)), rect.xy, rect.zw - 1);
-            }
-            pt_albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, full).rgb;
-            uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-            feedback.zw = uvec2(words.x, pt_feedback_surface(words.w, vis.mesh, guide.z));
-            feedback.y = packHalf2x16(vec2(0.0, uintBitsToFloat(words.z)));
-        }
-#endif
         uint material = lt2_surface_material(guide.z, vis);
         lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel), v.f0, v.f90);
         pt_cube_tint(material, v.f0, v.f90);
@@ -457,72 +369,25 @@ void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
         }
         for (uint i = 0u; i < samples; ++i)
         {
-#ifdef PT_SECONDARY
-            uvec4 seed = pcg4d(uvec4(uvec2(pixel), own.seed.x, i));
-            uint h = seed.x;
-            pt_vote_random = seed.yz;
-#else
             uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, i)).x;
-#endif
-#ifdef PT_FEEDBACK
-            pt_record = sparse && i == 0u;
-#endif
             pt_path(v, (own.seed.w & 2u) != 0u ? samples : 1u, i, h, diffuse, specular);
         }
-#ifndef PT_RR
         pt_changing_weapon_light /= float(samples);
-#endif
         diffuse /= float(samples);
         specular /= float(samples);
     }
-#ifdef PT_FEEDBACK
-    if (sparse)
-    {
-        feedback.x = pt_winner;
-        feedback.y |= packHalf2x16(vec2(pt_contribution, 0.0));
-        imageStore(lt2_uint_out[PT_FEEDBACK_SAMPLES], local / 4, feedback);
-    }
-#ifdef PT_FEEDBACK_DIAGNOSTICS
-    diffuse = vec3(pt_tile.x != 0u ? 1.0 : 0.0, pt_tile_draws, pt_draws);
-#endif
-#endif
-#ifdef PT_SECONDARY_DIAGNOSTICS
-    diffuse = pt_secondary_reads;
-    specular = pt_secondary_writes;
-#endif
     if (any(isnan(diffuse)) || any(isinf(diffuse))) diffuse = vec3(0.0);
     if (any(isnan(specular)) || any(isinf(specular))) specular = vec3(0.0);
-#ifdef PT_RR
-    result_d = vec4(max(diffuse, vec3(0.0)), pt_hit_distance / LT2_PT_RR_HIT_SCALE);
-#else
     result_d = vec4(max(diffuse, vec3(0.0)), weapon_history ?
         pt_change_pack(pt_changing_weapon_light) : 0.0);
-#endif
     result_s = vec4(max(specular, vec3(0.0)), (own.seed.w & 1u) != 0u ? primary_roughness : 1.0);
 }
 
-// The native queue shares a scratch binding with the hybrid probes, which are inactive during PT.
-#define NATIVE_LIST lt2_buffers[LT2_BUFFER_OWN_MOVERS].words
-#ifdef PT_NATIVE_SELECT
-#include "lt2_pt_native_reuse.glsl"
-#endif
 void main()
 {
     ivec2 pixel;
-#ifdef PT_NATIVE_SELECT
-    bool valid_pixel = lt2_pixel(pixel);
-    pt_native_select(pixel, valid_pixel);
-#else
-#ifdef PT_NATIVE_TRACE
-    uint task = (gl_WorkGroupID.y * 256u + gl_WorkGroupID.x) * 64u + gl_LocalInvocationIndex;
-    if (task >= NATIVE_LIST[3])
-        return;
-    uint id = NATIVE_LIST[4u + uint(pass.size.x * pass.size.y) + task];
-    pixel = ivec2(int(id % uint(pass.size.x)), int(id / uint(pass.size.x)));
-#else
     if (!lt2_pixel(pixel))
         return;
-#endif
     if (all(equal(pixel, pass.rectangle.xy)))
     {
         int row = pass.size.y;
@@ -548,25 +413,7 @@ void main()
     }
     vec4 result_d, result_s;
     ivec2 offset = ivec2(pass.size.x, 0);
-#ifdef PT_NATIVE_SCATTER
-    uint index = uint(pixel.y * pass.size.x + pixel.x);
-    uint source = NATIVE_LIST[4u + index];
-    // The ray pass already wrote every source. This dispatch writes only receivers,
-    // so no invocation changes data another invocation reads.
-    if (source == index)
-        return;
-    result_d = vec4(0.0);
-    result_s = vec4(0.0);
-    if (source != 0xffffffffu)
-    {
-        ivec2 q = ivec2(int(source % uint(pass.size.x)), int(source / uint(pass.size.x)));
-        result_d = lt2_fetch(LT2_IMAGE_FINAL, q);
-        result_s = lt2_fetch(LT2_IMAGE_FINAL, q + offset);
-    }
-#else
     pt_shade(pixel, result_d, result_s);
-#endif
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, result_d);
     imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel + offset, result_s);
-#endif
 }

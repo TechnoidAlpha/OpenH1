@@ -340,7 +340,8 @@ enum
 	LT2_BUFFER_VOL_EFFECTS = 24, /* unified 3D emissive & volumetric effect primitives */
 	LT2_BUFFER_SKY_ATMO = 25,    /* 128-byte std430 struct xgpu_world_rt_sky_atmo */
 	LT2_BUFFER_BLOOD_DECALS = 26,/* world-space path-traced PBR fluid blood decals */
-	LT2_BUFFERS = 27
+	LT2_BUFFER_PBR_MATERIALS = 27,/* canonical 128-byte PbrMaterial SSBO (xgpu_pbr_material_abi.h) */
+	LT2_BUFFERS = 28
 };
 /* a written slot in a dispatch's list: an image's slot, or a buffer's by
 LT2_WRITES_BUFFER(slot) */

@@ -595,6 +595,18 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 	return XGPU_SCENERY_FAMILY_NONE;
 }
 
+void xgpu_vulkan_scenery_classify_shader_u8(const char *name, uint32_t map_biome,
+	uint8_t *out_family, uint8_t *out_profile)
+{
+	uint32_t prof = 0u;
+	uint32_t fam = xgpu_vulkan_scenery_classify_shader(name, map_biome, &prof);
+
+	if (out_family)
+		*out_family = (uint8_t)(fam & XGPU_SCENERY_FAMILY_MASK);
+	if (out_profile)
+		*out_profile = (uint8_t)(prof & XGPU_SCENERY_PROFILE_MASK_8BIT);
+}
+
 int xgpu_vulkan_scenery_is_ground_shader(const char *name)
 {
 	static const char *const words[] = {

@@ -17,6 +17,11 @@ Stage 2 / Stage 3 Vulkan ray-tracing interfaces exported by xgpu_vulkan_rt.c:
 struct xgpu_world_rt_keyframe_header;
 struct xgpu_world_rt_trs;
 struct xgpu_world_rt_skinned_part;
+struct xgpu_vulkan_image;
+
+#define XGPU_VULKAN_RT_HOST_TEX_COLOR  1u
+#define XGPU_VULKAN_RT_HOST_TEX_MASK   2u
+#define XGPU_VULKAN_RT_HOST_TEX_NORMAL 4u
 
 /* Register a skinned mesh's D3D8 vertex buffer -> concatenated vertex slice
 part table (XGPU_WORLD_AO_MESH_SKINNED_PARTS). */
@@ -97,5 +102,13 @@ uint64_t xgpu_vulkan_rt_material_evals_serial(void);
  * material is in range, else 0 (writing zeros). */
 int xgpu_vulkan_rt_material_eval_pbr(uint32_t material, uint32_t *out_bits, uint32_t *out_cube,
 	float *out_perp_a, float *out_para_a);
+
+/* Register a host-owned 2D VkImage (e.g. Track 4 surface synth normal/ORM map) into the
+ * dedicated host-managed top bindless range [476..511] of hit_textures[], deduplicated by
+ * image pointer. Returns the allocated slot in [476..511], or 0 if RT is not ready / full. */
+uint16_t xgpu_vulkan_rt_register_host_image(struct xgpu_vulkan_image *img, uint32_t usage);
+
+/* Unregister a previously registered host-owned image from hit_textures[] before destroying it. */
+void xgpu_vulkan_rt_unregister_host_image(const struct xgpu_vulkan_image *img);
 
 #endif

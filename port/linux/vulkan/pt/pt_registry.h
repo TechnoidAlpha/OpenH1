@@ -25,8 +25,6 @@ enum pt_kernel_id
 	/* Wavefront PT DI, shade, trace, resolve, and support */
 	PT_K_WF_DI_UNIFIED = 0,
 	PT_K_WF_REGIR_BUILD,
-	PT_K_WF_DI_LEGACY,
-	PT_K_WF_DI_SHADE_LEGACY,
 	PT_K_WF_DI_SHADE_UNIFIED,
 	PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
 	PT_K_WF_DI_VIS,
@@ -48,18 +46,8 @@ enum pt_kernel_id
 	PT_K_WF_HALF_VIS,
 	PT_K_SHARC_RESOLVE,
 
-	/* Non-wavefront PT megakernels */
+	/* Photo Mode / Reference unbiased PT kernel */
 	PT_K_PT,
-	PT_K_PT_RR,
-	PT_K_PT_FEEDBACK_TILES,
-	PT_K_PT_FEEDBACK,
-	PT_K_PT_RR_FEEDBACK,
-	PT_K_PT_SECONDARY,
-	PT_K_PT_RR_SECONDARY,
-	PT_K_PT_NATIVE_SELECT,
-	PT_K_PT_NATIVE_TRACE,
-	PT_K_PT_RR_NATIVE_TRACE,
-	PT_K_PT_NATIVE_SCATTER,
 
 	/* PT resolve, ReBLUR denoiser & guides */
 	PT_K_RESOLVE_QUAD,

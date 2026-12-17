@@ -233,8 +233,17 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
     else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FRAG_GRENADE)
     {
         vec3 grad_u, grad_v;
-        fpw_frag_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
-        float curv_studio = fpw_frag_curv_studio(s.dpx, s.dpy, s.dnx, s.dny);
+        float curv_studio = 0.0;
+        if (s.has_derivs)
+        {
+            fpw_frag_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
+            curv_studio = fpw_frag_curv_studio(s.dpx, s.dpy, s.dnx, s.dny);
+        }
+        else
+        {
+            grad_u = s.tbn_t;
+            grad_v = s.tbn_b;
+        }
         float fg_wear = (!s.has_synth_pbr && s.has_orm) ? s.orm.b : 0.0;
         fpw_apply_frag_grenade(s.sc_prof, s.uv, s.raw_diffuse, fg_wear,
             s.face_n, grad_u, grad_v, curv_studio,
@@ -244,7 +253,15 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
     else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_LAUNCHER)
     {
         vec3 grad_u, grad_v;
-        fpl_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
+        if (s.has_derivs)
+        {
+            fpl_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
+        }
+        else
+        {
+            grad_u = s.tbn_t;
+            grad_v = s.tbn_b;
+        }
         float rl_ao = (!s.has_synth_pbr && s.has_orm) ? s.orm.r : 1.0;
         fpl_apply_launcher(s.sc_prof, s.uv, s.dux, s.duy, s.b0.rgb, rl_ao, s.emission,
             s.face_n, grad_u, grad_v, 1,
@@ -285,9 +302,14 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             wh_T = s.tbn_t;
             wh_B = s.tbn_b;
         }
-        else
+        else if (s.has_derivs)
         {
             wh_tangent_from_derivs(s.face_n, s.dpx, s.dpy, s.dux, s.duy, wh_T, wh_B);
+        }
+        else
+        {
+            wh_T = s.tbn_t;
+            wh_B = s.tbn_b;
         }
         warthog_pbr_eval_ex(s.sc_prof, p_bind, s.has_local, l2w, s.uv,
             s.face_n, s.shaded_n, wh_T, wh_B,
@@ -310,9 +332,14 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             pel_t = s.tbn_t;
             pel_b = s.tbn_b;
         }
-        else
+        else if (s.has_derivs)
         {
             pelican_tangent_frame(s.face_n, s.dpx, s.dpy, s.dux, s.duy, pel_t, pel_b);
+        }
+        else
+        {
+            pel_t = s.tbn_t;
+            pel_b = s.tbn_b;
         }
         float pel_ao = (!s.has_synth_pbr && s.has_orm) ? s.orm.r : 1.0;
         vec3 pel_multi = s.is_secondary

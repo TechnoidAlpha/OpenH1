@@ -21,6 +21,8 @@
 #include "lt2_pt_wf_budget.glsl"
 #define LT2_EFFECTS_NO_PROBES
 #include "lt2_effects.glsl"
+#define PBR_EVAL_HEADER_ONLY
+#include "pt_eval_pbr.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -466,19 +468,29 @@ void main()
                         uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
                         mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
                         have_mat_id = true;
-                        uint ev_at = HIT_EVALS + mat_id * 32u;
-                        uint ev_bits = table.words[ev_at + 1u];
-                        uint ev_class = ev_bits & 15u;
                         bool wide_blur = wide >= 1.5 * cell_sz;
-                        bool can_cache = ev_class == EVAL_CLASS_ENVIRONMENT
-                            ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
-                                !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
-                                (wide_blur || ((ev_bits & EVAL_REFLECTION) == 0u &&
-                                    !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))))
-                            : (ev_class == EVAL_CLASS_MODEL &&
-                                !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
-                                (wide_blur || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
-                                    !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0))));
+                        uint mflags = pbr_mat_flags(mat_id);
+                        bool can_cache;
+                        if ((mflags & PBR_MAT_VALID) != 0u)
+                        {
+                            can_cache = (mflags & PBR_MAT_CAN_SHARC_CACHE) != 0u &&
+                                (wide_blur || (mflags & PBR_MAT_HAS_SPECULAR) == 0u);
+                        }
+                        else
+                        {
+                            uint ev_at = HIT_EVALS + mat_id * 32u;
+                            uint ev_bits = table.words[ev_at + 1u];
+                            uint ev_class = ev_bits & 15u;
+                            can_cache = ev_class == EVAL_CLASS_ENVIRONMENT
+                                ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
+                                    !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
+                                    (wide_blur || ((ev_bits & EVAL_REFLECTION) == 0u &&
+                                        !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))))
+                                : (ev_class == EVAL_CLASS_MODEL &&
+                                    !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
+                                    (wide_blur || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
+                                        !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0))));
+                        }
                         if (can_cache)
                         {
                             uint jseed = seed_h ^ 0x53484A54u;
