@@ -23,13 +23,15 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #include <stdlib.h>
 #include <string.h>
 
-#define SURFACE_SYNTH_CACHE_SIZE 64
+#define SURFACE_SYNTH_CACHE_SIZE 128
 #define SURFACE_SYNTH_UNIFORMS_SIZE ((uint32_t)sizeof(struct xgpu_spirv_uniforms))
 #define SURFACE_EDGE_MASK_SIZE 512u
 #define SURFACE_EDGE_MAX_TRIS 32768u
 #define SURFACE_HUMAN_PROFILES_MAX 12u
 #define SURFACE_HUMAN_BAKES_PER_FRAME 4u
 #define SURFACE_HUMAN_RETRY_LIMIT 120u
+#define SURFACE_WEAPON_BAKES_PER_FRAME 4u
+#define SURFACE_WEAPON_RETRY_LIMIT 120u
 #define SURFACE_RETIRE_MAX 64u
 #define SURFACE_MAX_MIP_VIEWS 32u
 
@@ -203,6 +205,8 @@ struct surface_cache_entry
 	uint32_t src_w, src_h;
 	struct xgpu_vulkan_image *normal_map;
 	struct xgpu_vulkan_image *orm_map;
+	uint16_t norm_slot;
+	uint16_t orm_slot;
 	uint64_t used_frame;
 };
 
@@ -232,6 +236,8 @@ static struct
 	int toksvig_enabled;
 	int human_checked;
 	int human_enabled;
+	int weapons_checked;
+	int weapons_enabled;
 	int failed;
 	unsigned generation;
 	unsigned reloads;
@@ -268,6 +274,14 @@ static struct
 	int human_logged;
 	struct surface_human_entry human_cache[SURFACE_HUMAN_PROFILES_MAX];
 	uint8_t human_attached[PBR_MATERIALS_MAX];
+
+	/* Load-time FP weapon & Cyborg hands pre-baker state (shares synth.cache[]) */
+	uint32_t weapon_scenery_gen;
+	uint32_t weapon_baked_count;
+	uint32_t weapon_retry_frames;
+	int weapon_scan_done;
+	int weapon_logged;
+	uint8_t weapon_attached[PBR_MATERIALS_MAX];
 } synth;
 
 static int surface_synth_enabled(void)
@@ -304,6 +318,18 @@ static int surface_synth_human_enabled(void)
 		synth.human_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
 	}
 	return synth.human_enabled;
+}
+
+static int surface_synth_weapons_enabled(void)
+{
+	if (!synth.weapons_checked)
+	{
+		const char *env = getenv("HALO_SURFACE_BAKE_WEAPONS");
+
+		synth.weapons_checked = 1;
+		synth.weapons_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return synth.weapons_enabled;
 }
 
 static void synth_retire_destroy_slot(struct synth_retire_entry *e)
@@ -782,6 +808,87 @@ static const struct surface_recipe_desc *recipe_find(const char *material_name)
 }
 
 static int surface_synth_ready(void);
+static void surface_synth_bake_weapons_frame(void);
+
+static int surface_image_is_real_map(const struct xgpu_vulkan_image *img)
+{
+	const struct xgpu_vulkan_image_description *desc;
+
+	if (!img)
+		return 0;
+	desc = xgpu_vulkan_image_description(img);
+	if (!desc || desc->type != XGPU_VULKAN_IMAGE_2D)
+		return 0;
+	/* Xbox default 2D stand-in bitmaps (multiplicative/detail/additive) are <= 16x16. */
+	if (desc->width < 32u || desc->height < 32u)
+		return 0;
+	return 1;
+}
+
+static int recipe_matches_src_desc(const struct surface_recipe_desc *recipe,
+	const struct xgpu_vulkan_image_description *src_desc)
+{
+	if (!recipe || !src_desc || src_desc->type != XGPU_VULKAN_IMAGE_2D)
+		return 0;
+	/* Verify source bitmap dimensions match retail UV layout (leave custom high-res mods untouched). */
+	if (recipe->expected_src_w && recipe->expected_src_h)
+	{
+		if (src_desc->width != recipe->expected_src_w || src_desc->height != recipe->expected_src_h)
+			return 0;
+	}
+	else if (recipe->max_src_dim &&
+		(src_desc->width > recipe->max_src_dim || src_desc->height > recipe->max_src_dim))
+	{
+		return 0;
+	}
+	return 1;
+}
+
+static void surface_synth_register_cache_slots(struct surface_cache_entry *e, int refresh)
+{
+	if (!e || !e->normal_map || !e->orm_map || !xgpu_vulkan_rt_ready())
+		return;
+	if (refresh || !e->norm_slot)
+		e->norm_slot = xgpu_vulkan_rt_register_host_image(e->normal_map, XGPU_VULKAN_RT_HOST_TEX_NORMAL);
+	if (refresh || !e->orm_slot)
+		e->orm_slot = e->norm_slot ?
+			xgpu_vulkan_rt_register_host_image(e->orm_map, XGPU_VULKAN_RT_HOST_TEX_MASK) : 0u;
+}
+
+static struct surface_cache_entry *surface_synth_cache_find(uint32_t recipe_id,
+	const struct xgpu_vulkan_image *src0, const struct xgpu_vulkan_image *src2,
+	uint32_t src_w, uint32_t src_h, int *out_slot)
+{
+	int i, slot = -1;
+	uint64_t oldest = UINT64_MAX;
+
+	for (i = 0; i < SURFACE_SYNTH_CACHE_SIZE; i++)
+	{
+		struct surface_cache_entry *e = &synth.cache[i];
+
+		if (e->normal_map && e->orm_map && e->recipe_id == recipe_id &&
+			e->src0 == src0 && e->src2 == src2 &&
+			e->src_w == src_w && e->src_h == src_h)
+		{
+			if (out_slot)
+				*out_slot = i;
+			return e;
+		}
+		if (!e->normal_map)
+		{
+			if (slot < 0 || synth.cache[slot].normal_map)
+				slot = i;
+		}
+		else if ((slot < 0 || synth.cache[slot].normal_map) && e->used_frame < oldest)
+		{
+			oldest = e->used_frame;
+			slot = i;
+		}
+	}
+	if (out_slot)
+		*out_slot = slot;
+	return NULL;
+}
 
 static int human_profile_bakeable(uint32_t prof)
 {
@@ -1074,6 +1181,8 @@ void xgpu_vulkan_surface_synth_reset(void)
 		synth.cache[i].src2 = NULL;
 		synth.cache[i].src_w = 0;
 		synth.cache[i].src_h = 0;
+		synth.cache[i].norm_slot = 0u;
+		synth.cache[i].orm_slot = 0u;
 		synth.cache[i].used_frame = 0;
 	}
 	for (p = 0u; p < SURFACE_HUMAN_PROFILES_MAX; p++)
@@ -1099,6 +1208,12 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.human_retry_frames = 0u;
 	synth.human_scan_done = 0;
 	synth.human_logged = 0;
+	memset(synth.weapon_attached, 0, sizeof(synth.weapon_attached));
+	synth.weapon_scenery_gen = 0u;
+	synth.weapon_baked_count = 0u;
+	synth.weapon_retry_frames = 0u;
+	synth.weapon_scan_done = 0;
+	synth.weapon_logged = 0;
 	synth.vertex_shader = VK_NULL_HANDLE;
 	synth.fragment_shader = VK_NULL_HANDLE;
 	synth.sampler = VK_NULL_HANDLE;
@@ -1111,6 +1226,7 @@ void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 	synth.frame = frame;
 	synth_retire_drain();
 	surface_synth_bake_humans_frame();
+	surface_synth_bake_weapons_frame();
 }
 
 static int surface_synth_ready(void)
@@ -1623,79 +1739,30 @@ static struct xgpu_vulkan_image *surface_synth_build_edge_mask(const struct xgpu
 	return img;
 }
 
-int xgpu_vulkan_surface_synth_resolve(const char *material_name,
+static struct surface_cache_entry *surface_synth_bake_entry(
+	const struct surface_recipe_desc *recipe,
+	const struct xgpu_vulkan_image_description *src_desc,
 	const struct xgpu_vulkan_texture *stage0,
 	const struct xgpu_vulkan_texture *stage1,
-	const struct xgpu_vulkan_texture *stage2,
+	const struct xgpu_vulkan_texture *stage2_real,
 	const struct xgpu_surface_synth_mesh *mesh,
 	void (*before_bake)(void),
-	struct xgpu_surface_synth_result *out)
+	int unbind_targets_after,
+	int slot)
 {
-	const struct surface_recipe_desc *recipe;
-	const struct xgpu_vulkan_image_description *src_desc;
 	const struct xgpu_vulkan_image *src0, *src2;
-	int i, slot = -1;
-	uint64_t oldest = UINT64_MAX;
 	struct xgpu_vulkan_image_description idesc;
 	struct xgpu_vulkan_image *normal_img = NULL, *orm_img = NULL, *edge_mask_img = NULL;
 	struct xgpu_vulkan_pipeline_description bpipe;
 	struct xgpu_vulkan_draw bdraw;
 	struct xgpu_vulkan_dynamic_state bdyn;
 	struct xgpu_spirv_uniforms *bu;
+	struct surface_cache_entry *e;
 
-	if (!out || !surface_synth_enabled() || !stage0 || !stage0->image)
-		return 0;
-	recipe = recipe_find(material_name);
-	if (!recipe)
-		return 0;
+	if (!recipe || !src_desc || !stage0 || !stage0->image || slot < 0 || slot >= SURFACE_SYNTH_CACHE_SIZE)
+		return NULL;
 	src0 = stage0->image;
-	src_desc = xgpu_vulkan_image_description(src0);
-	if (!src_desc || src_desc->type != XGPU_VULKAN_IMAGE_2D)
-		return 0;
-	/* Verify source bitmap dimensions match retail UV layout (leave custom high-res mods untouched). */
-	if (recipe->expected_src_w && recipe->expected_src_h)
-	{
-		if (src_desc->width != recipe->expected_src_w || src_desc->height != recipe->expected_src_h)
-			return 0;
-	}
-	else if (recipe->max_src_dim &&
-		(src_desc->width > recipe->max_src_dim || src_desc->height > recipe->max_src_dim))
-	{
-		return 0;
-	}
-	if (!surface_synth_ready())
-		return 0;
-	src2 = (stage2 && stage2->image) ? stage2->image : src0;
-
-	/* Fast O(1) cache lookup */
-	for (i = 0; i < SURFACE_SYNTH_CACHE_SIZE; i++)
-	{
-		struct surface_cache_entry *e = &synth.cache[i];
-
-		if (e->normal_map && e->orm_map && e->recipe_id == recipe->recipe_id &&
-			e->src0 == src0 && e->src2 == src2 &&
-			e->src_w == src_desc->width && e->src_h == src_desc->height)
-		{
-			e->used_frame = synth.frame;
-			out->normal_map = e->normal_map;
-			out->orm_map = e->orm_map;
-			out->sampler = synth.sampler;
-			out->baked_now = 0;
-			return 1;
-		}
-		if (!e->normal_map)
-		{
-			if (slot < 0 || synth.cache[slot].normal_map)
-				slot = i;
-		}
-		else if ((slot < 0 || synth.cache[slot].normal_map) && e->used_frame < oldest)
-		{
-			oldest = e->used_frame;
-			slot = i;
-		}
-	}
-	if (slot < 0)
-		return 0;
+	src2 = (stage2_real && stage2_real->image) ? stage2_real->image : src0;
 
 	/* Cache miss: allocate mipmapped RGBA16F HDR normal & RGBA8 ORM images (with COMPUTE storage
 	 * usage for Toksvig normal-variance mip-chain generation) and optional dihedral edge mask */
@@ -1716,7 +1783,7 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 			xgpu_vulkan_image_destroy(normal_img);
 		if (orm_img)
 			xgpu_vulkan_image_destroy(orm_img);
-		return 0;
+		return NULL;
 	}
 
 	if (recipe->needs_edge_mask && mesh && mesh->valid)
@@ -1742,7 +1809,7 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 			xgpu_vulkan_image_destroy(edge_mask_img);
 		xgpu_vulkan_image_destroy(normal_img);
 		xgpu_vulkan_image_destroy(orm_img);
-		return 0;
+		return NULL;
 	}
 
 	memset(bu, 0, SURFACE_SYNTH_UNIFORMS_SIZE);
@@ -1754,12 +1821,12 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	bu->material[3] = (float)recipe->bake_width;
 	bu->material[4] = (float)recipe->bake_height;
 	bu->material[5] = edge_mask_img ? 1.0f : 0.0f;
-	bu->material[6] = (stage2 && stage2->image) ? 1.0f : 0.0f;
+	bu->material[6] = (stage2_real && stage2_real->image) ? 1.0f : 0.0f;
 
 	bdraw.constants = bdraw.uniforms;
 	bdraw.textures[0] = *stage0;
 	bdraw.textures[1] = (stage1 && stage1->image) ? *stage1 : *stage0;
-	bdraw.textures[2] = (stage2 && stage2->image) ? *stage2 : *stage0;
+	bdraw.textures[2] = (stage2_real && stage2_real->image) ? *stage2_real : *stage0;
 	if (edge_mask_img)
 	{
 		bdraw.textures[3].image = edge_mask_img;
@@ -1787,39 +1854,236 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	xgpu_vulkan_set_target_views(normal_img, NULL, 0, 1);
 	xgpu_vulkan_draw(&bdraw);
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+	if (unbind_targets_after)
+		xgpu_vulkan_set_target_views(NULL, NULL, 0, 1);
 	surface_synth_generate_mips(normal_img, orm_img);
 
 	/* Temporary edge mask is safely garbage-collected by xgpu_vulkan_image_destroy after GPU completes. */
 	if (edge_mask_img)
 		xgpu_vulkan_image_destroy(edge_mask_img);
 
-	if (synth.cache[slot].normal_map)
+	e = &synth.cache[slot];
+	if (e->normal_map)
 	{
-		xgpu_vulkan_rt_unregister_host_image(synth.cache[slot].normal_map);
-		xgpu_vulkan_image_destroy(synth.cache[slot].normal_map);
+		xgpu_vulkan_rt_unregister_host_image(e->normal_map);
+		xgpu_vulkan_image_destroy(e->normal_map);
+		e->normal_map = NULL;
 	}
-	if (synth.cache[slot].orm_map)
+	if (e->orm_map)
 	{
-		xgpu_vulkan_rt_unregister_host_image(synth.cache[slot].orm_map);
-		xgpu_vulkan_image_destroy(synth.cache[slot].orm_map);
+		xgpu_vulkan_rt_unregister_host_image(e->orm_map);
+		xgpu_vulkan_image_destroy(e->orm_map);
+		e->orm_map = NULL;
 	}
 
-	synth.cache[slot].recipe_id = recipe->recipe_id;
-	synth.cache[slot].src0 = src0;
-	synth.cache[slot].src2 = src2;
-	synth.cache[slot].src_w = src_desc->width;
-	synth.cache[slot].src_h = src_desc->height;
-	synth.cache[slot].normal_map = normal_img;
-	synth.cache[slot].orm_map = orm_img;
-	synth.cache[slot].used_frame = synth.frame;
+	e->recipe_id = recipe->recipe_id;
+	e->src0 = src0;
+	e->src2 = src2;
+	e->src_w = src_desc->width;
+	e->src_h = src_desc->height;
+	e->normal_map = normal_img;
+	e->orm_map = orm_img;
+	e->norm_slot = 0u;
+	e->orm_slot = 0u;
+	e->used_frame = synth.frame;
+	surface_synth_register_cache_slots(e, 1);
 
 	host_logf(HOST_LOG_INFO, "vulkan: surface synth baked '%s' (%ux%u RGBA16F+ORM, %u mips, recipe %u, edge_mask=%d)",
 		recipe->material_name, recipe->bake_width, recipe->bake_height, idesc.levels, recipe->recipe_id,
 		edge_mask_img ? 1 : 0);
+	return e;
+}
 
-	out->normal_map = normal_img;
-	out->orm_map = orm_img;
+/* Load-time FP weapon & Cyborg hands pre-baker: scans loaded materials once per
+ * scenery_gen, bakes matched Track 4 recipes via surface_bake.frag + Toksvig mips,
+ * registers host bindless slots, and attaches them via xgpu_vulkan_lt2_materials_attach_synth().
+ * Eliminates weapon-equip hitches and populates FP-VisBuf PT shading without D3D8 draws. */
+static void surface_synth_bake_weapons_frame(void)
+{
+	uint32_t gen, mat_id, bakes_this_frame = 0u;
+	int pending = 0;
+
+	if (!surface_synth_enabled() || !surface_synth_weapons_enabled())
+		return;
+	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen == 0u)
+		return;
+	/* Check shader readiness before early-out so hot shader reloads re-trigger baking. */
+	if (!surface_synth_ready())
+		return;
+	if (gen != synth.weapon_scenery_gen)
+	{
+		synth.weapon_scenery_gen = gen;
+		synth.weapon_scan_done = 0;
+		synth.weapon_retry_frames = 0u;
+		memset(synth.weapon_attached, 0, sizeof(synth.weapon_attached));
+	}
+	if (synth.weapon_scan_done)
+		return;
+
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		const struct surface_recipe_desc *recipe;
+		struct xgpu_vulkan_image *src_base, *src_detail, *src_multi, *src_multi_real;
+		const struct xgpu_vulkan_image_description *sdesc, *ddesc;
+		const struct xgpu_vulkan_image *src2;
+		struct surface_cache_entry *e;
+		int slot = -1;
+
+		if (synth.weapon_attached[mat_id])
+			continue;
+		recipe = recipe_find(xgpu_vulkan_lt2_material_name(mat_id));
+		if (!recipe)
+			continue;
+		if (xgpu_vulkan_lt2_material_scenery(mat_id, NULL) == XGPU_SCENERY_FAMILY_ROCK)
+		{
+			synth.weapon_attached[mat_id] = 1u;
+			continue;
+		}
+		xgpu_vulkan_rt_textures_find_material(mat_id);
+		src_base = xgpu_vulkan_rt_material_map(mat_id, 0u);
+		if (!src_base)
+		{
+			pending = 1;
+			continue;
+		}
+		sdesc = xgpu_vulkan_image_description(src_base);
+		if (!recipe_matches_src_desc(recipe, sdesc))
+		{
+			synth.weapon_attached[mat_id] = 1u;
+			continue;
+		}
+		src_detail = xgpu_vulkan_rt_material_map(mat_id, 1u);
+		ddesc = src_detail ? xgpu_vulkan_image_description(src_detail) : NULL;
+		if (!ddesc || ddesc->type != XGPU_VULKAN_IMAGE_2D)
+			src_detail = NULL;
+		src_multi = xgpu_vulkan_rt_material_map(mat_id, 2u);
+		src_multi_real = surface_image_is_real_map(src_multi) ? src_multi : NULL;
+		src2 = src_multi_real ? src_multi_real : src_base;
+
+		e = surface_synth_cache_find(recipe->recipe_id, src_base, src2,
+			sdesc->width, sdesc->height, &slot);
+		if (e)
+		{
+			e->used_frame = synth.frame;
+			surface_synth_register_cache_slots(e, 1);
+			if (e->norm_slot && e->orm_slot)
+				xgpu_vulkan_lt2_materials_attach_synth(mat_id, e->norm_slot, e->orm_slot);
+			synth.weapon_attached[mat_id] = 1u;
+			continue;
+		}
+		if (bakes_this_frame >= SURFACE_WEAPON_BAKES_PER_FRAME)
+		{
+			pending = 1;
+			continue;
+		}
+		if (slot < 0)
+		{
+			synth.weapon_attached[mat_id] = 1u;
+			continue;
+		}
+		{
+			struct xgpu_vulkan_texture stage0_tex, stage1_tex, stage2_tex;
+
+			memset(&stage0_tex, 0, sizeof(stage0_tex));
+			stage0_tex.image = src_base;
+			stage0_tex.kind = XGPU_VULKAN_IMAGE_2D;
+			stage0_tex.sampler = synth.mask_sampler;
+
+			memset(&stage1_tex, 0, sizeof(stage1_tex));
+			stage1_tex.image = src_detail ? src_detail : src_base;
+			stage1_tex.kind = XGPU_VULKAN_IMAGE_2D;
+			stage1_tex.sampler = synth.mask_sampler;
+
+			memset(&stage2_tex, 0, sizeof(stage2_tex));
+			stage2_tex.image = src_multi_real;
+			stage2_tex.kind = XGPU_VULKAN_IMAGE_2D;
+			stage2_tex.sampler = synth.mask_sampler;
+
+			e = surface_synth_bake_entry(recipe, sdesc, &stage0_tex,
+				src_detail ? &stage1_tex : NULL, src_multi_real ? &stage2_tex : NULL,
+				NULL, NULL, 1, slot);
+		}
+		if (e && e->norm_slot && e->orm_slot)
+		{
+			xgpu_vulkan_lt2_materials_attach_synth(mat_id, e->norm_slot, e->orm_slot);
+			synth.weapon_baked_count++;
+			bakes_this_frame++;
+		}
+		synth.weapon_attached[mat_id] = 1u;
+	}
+
+	if (!pending || ++synth.weapon_retry_frames >= SURFACE_WEAPON_RETRY_LIMIT)
+	{
+		synth.weapon_scan_done = 1;
+		if (synth.weapon_baked_count > 0u && !synth.weapon_logged)
+		{
+			host_logf(HOST_LOG_INFO, "surface_synth: baked %u FP weapon/hand PBR maps with Toksvig mips",
+				synth.weapon_baked_count);
+			synth.weapon_logged = 1;
+		}
+	}
+}
+
+int xgpu_vulkan_surface_synth_resolve(const char *material_name,
+	const struct xgpu_vulkan_texture *stage0,
+	const struct xgpu_vulkan_texture *stage1,
+	const struct xgpu_vulkan_texture *stage2,
+	const struct xgpu_surface_synth_mesh *mesh,
+	void (*before_bake)(void),
+	struct xgpu_surface_synth_result *out)
+{
+	const struct surface_recipe_desc *recipe;
+	const struct xgpu_vulkan_image_description *src_desc;
+	const struct xgpu_vulkan_image *src0, *src2;
+	const struct xgpu_vulkan_texture *stage2_real;
+	struct surface_cache_entry *e;
+	int slot = -1;
+
+	if (!out || !surface_synth_enabled() || !stage0 || !stage0->image)
+		return 0;
+	recipe = recipe_find(material_name);
+	if (!recipe)
+		return 0;
+	src0 = stage0->image;
+	src_desc = xgpu_vulkan_image_description(src0);
+	if (!recipe_matches_src_desc(recipe, src_desc))
+		return 0;
+	if (!surface_synth_ready())
+		return 0;
+	stage2_real = (stage2 && surface_image_is_real_map(stage2->image)) ? stage2 : NULL;
+	src2 = stage2_real ? stage2_real->image : src0;
+
+	/* Fast cache lookup (hits load-time pre-baked FP weapon/hand entries at zero cost) */
+	e = surface_synth_cache_find(recipe->recipe_id, src0, src2,
+		src_desc->width, src_desc->height, &slot);
+	if (e)
+	{
+		e->used_frame = synth.frame;
+		surface_synth_register_cache_slots(e, 0);
+		out->normal_map = e->normal_map;
+		out->orm_map = e->orm_map;
+		out->sampler = synth.sampler;
+		out->norm_slot = e->norm_slot;
+		out->orm_slot = e->orm_slot;
+		out->baked_now = 0;
+		return 1;
+	}
+	if (slot < 0)
+		return 0;
+
+	e = surface_synth_bake_entry(recipe, src_desc, stage0, stage1, stage2_real,
+		mesh, before_bake, 0, slot);
+	if (!e)
+		return 0;
+
+	out->normal_map = e->normal_map;
+	out->orm_map = e->orm_map;
 	out->sampler = synth.sampler;
+	out->norm_slot = e->norm_slot;
+	out->orm_slot = e->orm_slot;
 	out->baked_now = 1;
 	return 1;
 }

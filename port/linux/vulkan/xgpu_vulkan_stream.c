@@ -5166,19 +5166,14 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 				&stream.textures[0], &stream.textures[1], &stream.textures[2],
 				&synth_mesh, surface_synth_before_bake, &synth_res))
 			{
-				uint16_t norm_slot, orm_slot;
-
 				if (synth_res.baked_now)
 				{
 					material.bound = 0;
 					material_bind(1);
 				}
-				norm_slot = xgpu_vulkan_rt_register_host_image(synth_res.normal_map,
-					XGPU_VULKAN_RT_HOST_TEX_NORMAL);
-				orm_slot = xgpu_vulkan_rt_register_host_image(synth_res.orm_map,
-					XGPU_VULKAN_RT_HOST_TEX_COLOR);
-				if (norm_slot || orm_slot)
-					xgpu_vulkan_lt2_materials_attach_synth(synth_mat_idx, norm_slot, orm_slot);
+				if (synth_res.norm_slot && synth_res.orm_slot)
+					xgpu_vulkan_lt2_materials_attach_synth(synth_mat_idx,
+						synth_res.norm_slot, synth_res.orm_slot);
 				material.bump = synth_res.normal_map;
 				material.illumination = synth_res.orm_map;
 				material.synth_sampler = synth_res.sampler;

@@ -5,6 +5,7 @@ Track 4 — Unified GPU PBR Surface Derivation Layer (Pillar #1B):
 Data-driven registry, generic mesh dihedral convex/cavity edge-mask extractor,
 Toksvig normal-variance mipmap chain generator (lt2_surface_mip_toksvig.comp),
 load-time procedural Human UV-chart PBR baker (lt2_surface_bake_human.comp),
+load-time FP weapon & Cyborg hands PBR pre-baker (surface_bake.frag + Toksvig),
 and GPU bake cache that synthesizes mipmapped tangent-space normal (+ micro-height)
 and physical PBR ORM (+ tint-safe albedo modulation) maps from verified retail
 Xbox bitmaps, bound directly into material_draw.frag's NORMAL_MAP/ORM_MAP slots
@@ -78,6 +79,8 @@ struct xgpu_surface_synth_result
 	struct xgpu_vulkan_image *normal_map;
 	struct xgpu_vulkan_image *orm_map;
 	VkSampler sampler;
+	uint16_t norm_slot; /* registered RT host bindless slot (0 if RT not ready) */
+	uint16_t orm_slot;  /* registered RT host bindless slot (0 if RT not ready) */
 	int baked_now; /* nonzero if GPU targets were switched to bake this entry */
 };
 
@@ -96,8 +99,9 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 
 #define XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE 1024u
 
-/* Advance the LRU frame counter and run bounded load-time Human PBR baking once
- * per scenery_gen (called once per frame on the render thread). */
+/* Advance the LRU frame counter and run bounded load-time Human and FP weapon/hand
+ * PBR baking with Toksvig mips once per scenery_gen (called once per frame on the
+ * render thread). */
 void xgpu_vulkan_surface_synth_frame(uint64_t frame);
 
 /* Free all cached synthesized textures (called on map unload / device reset / shader reload). */
