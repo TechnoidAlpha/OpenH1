@@ -34,15 +34,17 @@ Stage 3 primary visibility & shared bindless surface evaluation:
 #define PRIM_POOL_SETS 16
 #define PRIM_DS_VIEWS 8
 #define PRIM_DROPPED_MOST 32
-#define PRIM_HEAVY_TILES_MAX 262144u /* 8x8 tiles: 1 MB SSBO, covers up to 5K+ (4K = 129,600 tiles) */
+#define PRIM_HEAVY_BUCKETS 3u        /* 0 = terrain/rock/flora, 1 = vehicles/cov/pickups, 2 = actors/FP/relief */
+#define PRIM_HEAVY_TILES_MAX 262144u /* 8x8 tiles per bucket: 1 MB/bucket, covers up to 5K+ (4K = 129,600 tiles) */
 #define PRIM_RING_SLOTS 8u           /* Per-dispatch ring slots (> frames-in-flight * splitscreen views) */
 #define PRIM_INDIRECT_SLOT_BYTES (4u * SCENE_INSTANCES_MOST * 16u)
 #define PRIM_COUNT_SLOT_BYTES 256u
-#define PRIM_HEAVY_TILE_SLOT_BYTES (PRIM_HEAVY_TILES_MAX * (uint32_t)sizeof(uint32_t))
+#define PRIM_HEAVY_TILE_SLOT_BYTES (PRIM_HEAVY_BUCKETS * PRIM_HEAVY_TILES_MAX * (uint32_t)sizeof(uint32_t))
 #define PRIM_HEAVY_INDIRECT_SLOT_BYTES 256u
 
 _Static_assert((PRIM_INDIRECT_SLOT_BYTES % 256u) == 0u, "indirect slot 256B aligned");
 _Static_assert((PRIM_HEAVY_TILE_SLOT_BYTES % 256u) == 0u, "heavy tile slot 256B aligned");
+_Static_assert(PRIM_HEAVY_BUCKETS * 16u <= PRIM_HEAVY_INDIRECT_SLOT_BYTES, "heavy indirect slot fits all buckets");
 
 #define PRIM_FUNCTIONS(F) \
 	F(vkCreateDescriptorSetLayout) F(vkDestroyDescriptorSetLayout) \
@@ -115,7 +117,9 @@ static struct
 	VkPipeline pipe_trace;
 	VkPipeline pipe_shade;
 	VkPipeline pipe_shade_fast;
-	VkPipeline pipe_shade_heavy;
+	VkPipeline pipe_shade_terrain;
+	VkPipeline pipe_shade_vehicles;
+	VkPipeline pipe_shade_actors;
 	int shade_2tier_failed;
 	VkPipeline pipe_cull;
 	VkPipeline pipe_depth;
@@ -681,7 +685,9 @@ static void prim_check_reloads(void)
 	prim_drop_pipeline(&prim.pipe_trace);
 	prim_drop_pipeline(&prim.pipe_shade);
 	prim_drop_pipeline(&prim.pipe_shade_fast);
-	prim_drop_pipeline(&prim.pipe_shade_heavy);
+	prim_drop_pipeline(&prim.pipe_shade_terrain);
+	prim_drop_pipeline(&prim.pipe_shade_vehicles);
+	prim_drop_pipeline(&prim.pipe_shade_actors);
 	prim.shade_2tier_failed = 0;
 	prim_drop_pipeline(&prim.pipe_cull);
 	prim_drop_pipeline(&prim.pipe_depth);
@@ -835,8 +841,18 @@ static void prim_dispatch_shade(VkCommandBuffer cmd, const VkDescriptorSet sets[
 	prim.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipeline_layout, 0, 2, sets, 0, NULL);
 	if (use_2tier)
 	{
-		static const uint32_t init_indirect[4] = { 0u, 1u, 1u, 0u };
+		static const uint32_t init_indirect[PRIM_HEAVY_BUCKETS][4] = {
+			{ 0u, 1u, 1u, 0u },
+			{ 0u, 1u, 1u, 0u },
+			{ 0u, 1u, 1u, 0u }
+		};
 		VkBuffer heavy_indirect_vk = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
+		VkPipeline bucket_pipes[PRIM_HEAVY_BUCKETS];
+		uint32_t k;
+
+		bucket_pipes[0] = prim.pipe_shade_terrain;
+		bucket_pipes[1] = prim.pipe_shade_vehicles;
+		bucket_pipes[2] = prim.pipe_shade_actors;
 
 		prim_barrier(cmd,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
@@ -853,8 +869,12 @@ static void prim_dispatch_shade(VkCommandBuffer cmd, const VkDescriptorSet sets[
 			VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipe_shade_heavy);
-		prim.vkCmdDispatchIndirect(cmd, heavy_indirect_vk, heavy_indirect_offset);
+		/* Each bucket shades disjoint pixels (bucket 0 = terrain, 1 = vehicles, 2 = actors/FP/relief) */
+		for (k = 0u; k < PRIM_HEAVY_BUCKETS; k++)
+		{
+			prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bucket_pipes[k]);
+			prim.vkCmdDispatchIndirect(cmd, heavy_indirect_vk, heavy_indirect_offset + (VkDeviceSize)k * 16u);
+		}
 	}
 	else
 	{
@@ -925,12 +945,23 @@ void xgpu_vulkan_lt2_primary_prepare(void)
 			prim.pipe_shade_fast = prim_make_compute("lt2_pt_primary_shade_fast.comp");
 			xgpu_vulkan_preparation_serve();
 		}
-		if (!prim.pipe_shade_heavy)
+		if (!prim.pipe_shade_terrain)
 		{
-			prim.pipe_shade_heavy = prim_make_compute("lt2_pt_primary_shade_heavy.comp");
+			prim.pipe_shade_terrain = prim_make_compute("lt2_pt_primary_shade_terrain.comp");
 			xgpu_vulkan_preparation_serve();
 		}
-		if (!prim.pipe_shade_fast || !prim.pipe_shade_heavy)
+		if (!prim.pipe_shade_vehicles)
+		{
+			prim.pipe_shade_vehicles = prim_make_compute("lt2_pt_primary_shade_vehicles.comp");
+			xgpu_vulkan_preparation_serve();
+		}
+		if (!prim.pipe_shade_actors)
+		{
+			prim.pipe_shade_actors = prim_make_compute("lt2_pt_primary_shade_actors.comp");
+			xgpu_vulkan_preparation_serve();
+		}
+		if (!prim.pipe_shade_fast || !prim.pipe_shade_terrain ||
+			!prim.pipe_shade_vehicles || !prim.pipe_shade_actors)
 			prim.shade_2tier_failed = 1;
 	}
 	if ((!prim_2tier_enabled() || prim.shade_2tier_failed) && !prim.pipe_shade)
@@ -1015,7 +1046,9 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 			if (prim.pipe_trace) prim.vkDestroyPipeline(prim.device, prim.pipe_trace, NULL);
 			if (prim.pipe_shade) prim.vkDestroyPipeline(prim.device, prim.pipe_shade, NULL);
 			if (prim.pipe_shade_fast) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_fast, NULL);
-			if (prim.pipe_shade_heavy) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_heavy, NULL);
+			if (prim.pipe_shade_terrain) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_terrain, NULL);
+			if (prim.pipe_shade_vehicles) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_vehicles, NULL);
+			if (prim.pipe_shade_actors) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_actors, NULL);
 			if (prim.pipe_cull) prim.vkDestroyPipeline(prim.device, prim.pipe_cull, NULL);
 			if (prim.pipe_depth) prim.vkDestroyPipeline(prim.device, prim.pipe_depth, NULL);
 			if (prim.pipe_visbuf_opaque_bsp) prim.vkDestroyPipeline(prim.device, prim.pipe_visbuf_opaque_bsp, NULL);
@@ -1134,9 +1167,14 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	{
 		if (!prim.pipe_shade_fast)
 			prim.pipe_shade_fast = prim_make_compute("lt2_pt_primary_shade_fast.comp");
-		if (!prim.pipe_shade_heavy)
-			prim.pipe_shade_heavy = prim_make_compute("lt2_pt_primary_shade_heavy.comp");
-		if (prim.pipe_shade_fast && prim.pipe_shade_heavy)
+		if (!prim.pipe_shade_terrain)
+			prim.pipe_shade_terrain = prim_make_compute("lt2_pt_primary_shade_terrain.comp");
+		if (!prim.pipe_shade_vehicles)
+			prim.pipe_shade_vehicles = prim_make_compute("lt2_pt_primary_shade_vehicles.comp");
+		if (!prim.pipe_shade_actors)
+			prim.pipe_shade_actors = prim_make_compute("lt2_pt_primary_shade_actors.comp");
+		if (prim.pipe_shade_fast && prim.pipe_shade_terrain &&
+			prim.pipe_shade_vehicles && prim.pipe_shade_actors)
 			use_2tier = 1;
 		else
 			prim.shade_2tier_failed = 1;
@@ -1179,7 +1217,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			mode == 2 ? "GPU-driven VisBuf (HALO_PT_VISBUF=1)" : "Primary-Ray PT (HALO_PT_PRIMARY_RAYS=1)",
 			params->pt_native ? " [PT-native]" : "",
 			fp_active ? " [FP-VisBuf]" : "",
-			use_2tier ? " [2-Tier]" : "",
+			use_2tier ? " [2-Tier/3-Bucket]" : "",
 			rect_w, rect_h, built_count);
 	}
 
@@ -1320,7 +1358,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	buf_info[3].range = 16u;
 	buf_info[4].buffer = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
 	buf_info[4].offset = heavy_indirect_offset;
-	buf_info[4].range = 16u;
+	buf_info[4].range = PRIM_HEAVY_BUCKETS * 16u;
 	buf_info[5].buffer = xgpu_vulkan_buffer_handle(pbr_mat_buf);
 	buf_info[5].offset = 0;
 	buf_info[5].range = VK_WHOLE_SIZE;

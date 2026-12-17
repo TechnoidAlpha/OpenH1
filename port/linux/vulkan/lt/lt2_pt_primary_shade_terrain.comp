@@ -1,0 +1,137 @@
+// LT2_PT_PRIMARY_SHADE_TERRAIN.COMP
+//
+// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 0: Terrain/Flora/Rock).
+//
+// Dispatched via vkCmdDispatchIndirect (heavy_indirect.cmd[0]) strictly over 8x8 tiles queued by
+// lt2_pt_primary_shade_fast.comp containing TERRAIN, CLIFF, ROCK, FLORA_BARK, or FLORA_LEAF pixels.
+// Compiles ONLY terrain_pbr.glsl, scenery_rock.glsl, and scenery_flora.glsl (vehicles, actors,
+// FP weapons, and material_relief.glsl are completely excluded for lean SPIR-V & high occupancy).
+
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+#define HIT_TEXTURES 512u
+#define MATERIAL_NO_HITS
+#define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
+#define SCENERY_DISPATCH_ONLY_TERRAIN
+#define PBR_EVAL_NO_RELIEF
+#define MAX_HEAVY_TILES 262144u
+#define SHADE_BUCKET_INDEX 0u
+#define SHADE_TARGET_BUCKET 1u
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
+{
+    vec4 camera[4];
+    ivec4 corners;
+    ivec4 rectangle;
+    uvec4 scene_at;
+    vec4 world_to_clip[4];
+    vec4 prev_world_to_clip[4];
+    vec4 frustum[6];
+    vec4 depth_motion;
+    uvec4 counts;
+    vec4 fp_camera[4];
+    vec4 fp_world_to_clip[4];
+    vec4 fp_prev_world_to_clip[4];
+    vec4 fp_depth_range;
+} primary_u;
+
+layout(set = 0, binding = 2, rgba32ui) uniform writeonly uimage2D out_inputs;
+layout(set = 0, binding = 3, rgba32ui) uniform writeonly uimage2D out_guides;
+layout(set = 0, binding = 4) uniform writeonly image2D out_diffuse;
+layout(set = 0, binding = 5) uniform writeonly image2D out_specular;
+layout(set = 0, binding = 6) uniform writeonly image2D out_emission;
+layout(set = 0, binding = 9) uniform utexture2D in_visbuf;
+layout(set = 0, binding = 10, std430) readonly buffer HeavyTileQueue
+{
+    uint tiles[];
+} heavy_tiles;
+layout(set = 0, binding = 13, std430) readonly buffer HeavyDispatchIndirect
+{
+    uvec4 cmd[3]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+} heavy_indirect;
+layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
+{
+    uint words[];
+} pbr_mat_buf;
+
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+layout(set = 1, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+layout(set = 1, binding = 2, std430) readonly buffer HitSkinned
+{
+    uint words[];
+} hit_skinned;
+layout(set = 1, binding = 3, std430) readonly buffer HitSkinnedPrev
+{
+    uint words[];
+} hit_skinned_prev;
+
+#define PBR_MAT_WORD(mat_id, w) (pbr_mat_buf.words[((mat_id) << 5u) + (w)])
+
+#include "camera.glsl"
+#include "material.glsl"
+#include "pt_eval_surface.glsl"
+
+uint shade_tile_bucket(uint built_id, uint prim_id, bool is_fp)
+{
+    if (is_fp)
+        return 3u;
+    if (built_id >= SCENE_INSTANCES_MOST)
+        return 0u;
+    uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
+    uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
+    uint mesh = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND] & 0xFFFFu;
+    if (mesh == 0u || mesh >= PRIMARY_HIT_MESHES)
+        return 0u;
+    uint record = mesh << 2u;
+    uint corners_base = table.words[record + 0u];
+    uint attributes = table.words[record + 1u];
+    uint materials_base = table.words[record + 2u];
+    if (corners_base == 0u || attributes == 0u)
+        return 0u;
+    uint tri_count = (attributes - corners_base) / 3u;
+    if (prim_id >= tri_count)
+        return 0u;
+    uint mat_word = table.words[materials_base + (prim_id >> 1u)];
+    uint mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
+    uint hdr = pbr_mat_header(mat_id);
+    uint flags = pbr_mat_flags(mat_id);
+    uint fam = (hdr >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK;
+    bool has_relief_or_rm = (flags & (PBR_MAT_HAS_RELIEF | PBR_MAT_RUBBER_METAL)) != 0u;
+    return scenery_primary_shade_bucket(fam, has_relief_or_rm, false);
+}
+
+void main()
+{
+    uint tile_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+    uint tile_count = min(heavy_indirect.cmd[SHADE_BUCKET_INDEX].w, MAX_HEAVY_TILES);
+    if (tile_idx >= tile_count)
+        return;
+
+    uint packed = heavy_tiles.tiles[SHADE_BUCKET_INDEX * MAX_HEAVY_TILES + tile_idx];
+    uvec2 wg = uvec2(packed & 0xFFFFu, packed >> 16u);
+    ivec2 pixel = ivec2(wg * 8u + gl_LocalInvocationID.xy) + primary_u.rectangle.xy;
+    if (any(greaterThanEqual(pixel, primary_u.rectangle.zw)))
+        return;
+
+    uvec2 vis = texelFetch(in_visbuf, pixel, 0).xy;
+    if (vis.x == 0u)
+        return;
+
+    uint raw_id = vis.x & 0x7FFFFFFFu;
+    if (raw_id == 0u)
+        return;
+    bool is_fp = (vis.x & 0x80000000u) != 0u;
+    uint built_id = raw_id - 1u;
+    if (shade_tile_bucket(built_id, vis.y, is_fp) != SHADE_TARGET_BUCKET)
+        return;
+
+    pt_eval_surface(pixel, built_id, vis.y, false);
+}

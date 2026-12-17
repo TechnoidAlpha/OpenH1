@@ -1,17 +1,20 @@
 // LT2_PT_PRIMARY_SHADE_FAST.COMP
 //
-// Wave 3E: 2-Tier Tile-Classified Primary Compute Shade (Fast Tier).
+// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Fast Tier).
 //
 // Compiles pt_eval_surface.glsl with PBR_EVAL_FAST_TIER so scenery_dispatch.glsl,
 // terrain_pbr.glsl / cliff_pbr.glsl, material_relief.glsl, and fp_weapon_finish.glsl
 // are completely excluded — dramatically slashing VGPR pressure for 60-95% of 4K pixels.
 //
 // For each 8x8 tile:
-//   - Plain pixels (non-FP, astra_fam == 0, no PBR_MAT_HAS_RELIEF / PBR_MAT_RUBBER_METAL)
+//   - Plain pixels (bucket 0: non-FP, astra_fam == 0, no PBR_MAT_HAS_RELIEF / PBR_MAT_RUBBER_METAL)
 //     are shaded immediately in this high-occupancy fast pass.
-//   - Heavy pixels set shared s_has_heavy and are deferred to lt2_pt_primary_shade_heavy.comp.
-//   - If any pixel in the 8x8 tile is heavy, lane 0 appends the packed tile coord
-//     (wg.x | (wg.y << 16)) to HeavyTileQueue and monotonically updates HeavyDispatchIndirect.
+//   - Heavy pixels set their bucket bit in shared s_heavy_mask:
+//       bit 0 -> Bucket 0 (lt2_pt_primary_shade_terrain.comp: TERRAIN/CLIFF/ROCK/FLORA)
+//       bit 1 -> Bucket 1 (lt2_pt_primary_shade_vehicles.comp: vehicles/cov_scenery/pickups)
+//       bit 2 -> Bucket 2 (lt2_pt_primary_shade_actors.comp: FP/actors/relief/catch-all)
+//   - Lane 0 appends the packed tile coord (wg.x | (wg.y << 16)) to each active bucket's
+//     slice of HeavyTileQueue and monotonically updates HeavyDispatchIndirect.cmd[k].
 
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
@@ -55,7 +58,7 @@ layout(set = 0, binding = 10, std430) writeonly buffer HeavyTileQueue
 } heavy_tiles;
 layout(set = 0, binding = 13, std430) buffer HeavyDispatchIndirect
 {
-    uvec4 cmd; // x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+    uvec4 cmd[3]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
 } heavy_indirect;
 layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {
@@ -81,8 +84,10 @@ layout(set = 1, binding = 3, std430) readonly buffer HitSkinnedPrev
 #include "camera.glsl"
 #include "material.glsl"
 #include "pt_eval_surface.glsl"
+#define SCENERY_DISPATCH_IDS_ONLY
+#include "scenery_dispatch.glsl"
 
-shared uint s_has_heavy;
+shared uint s_heavy_mask;
 
 uvec2 shade_swizzle_wg(uvec2 wg, uvec2 num_wg)
 {
@@ -106,38 +111,39 @@ uvec2 shade_swizzle_wg(uvec2 wg, uvec2 num_wg)
     return uvec2(x, y);
 }
 
-bool shade_is_heavy(uint built_id, uint prim_id, bool is_fp)
+uint shade_tile_bucket(uint built_id, uint prim_id, bool is_fp)
 {
     if (is_fp)
-        return true;
+        return 3u;
     if (built_id >= SCENE_INSTANCES_MOST)
-        return false;
+        return 0u;
     uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
     uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
     uint mesh = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND] & 0xFFFFu;
     if (mesh == 0u || mesh >= PRIMARY_HIT_MESHES)
-        return false;
+        return 0u;
     uint record = mesh << 2u;
     uint corners_base = table.words[record + 0u];
     uint attributes = table.words[record + 1u];
     uint materials_base = table.words[record + 2u];
     if (corners_base == 0u || attributes == 0u)
-        return false;
+        return 0u;
     uint tri_count = (attributes - corners_base) / 3u;
     if (prim_id >= tri_count)
-        return false;
+        return 0u;
     uint mat_word = table.words[materials_base + (prim_id >> 1u)];
     uint mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
     uint hdr = pbr_mat_header(mat_id);
     uint flags = pbr_mat_flags(mat_id);
-    return (((hdr >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK) != 0u) ||
-           ((flags & (PBR_MAT_HAS_RELIEF | PBR_MAT_RUBBER_METAL)) != 0u);
+    uint fam = (hdr >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK;
+    bool has_relief_or_rm = (flags & (PBR_MAT_HAS_RELIEF | PBR_MAT_RUBBER_METAL)) != 0u;
+    return scenery_primary_shade_bucket(fam, has_relief_or_rm, false);
 }
 
 void main()
 {
     if (gl_LocalInvocationIndex == 0u)
-        s_has_heavy = 0u;
+        s_heavy_mask = 0u;
     memoryBarrierShared();
     barrier();
 
@@ -154,10 +160,11 @@ void main()
             {
                 bool is_fp = (vis.x & 0x80000000u) != 0u;
                 uint built_id = raw_id - 1u;
-                if (shade_is_heavy(built_id, vis.y, is_fp))
-                    atomicOr(s_has_heavy, 1u);
-                else
+                uint b = shade_tile_bucket(built_id, vis.y, is_fp);
+                if (b == 0u)
                     pt_eval_surface(pixel, built_id, vis.y, false);
+                else
+                    atomicOr(s_heavy_mask, 1u << (b - 1u));
             }
         }
     }
@@ -165,16 +172,23 @@ void main()
     memoryBarrierShared();
     barrier();
 
-    if (gl_LocalInvocationIndex == 0u && s_has_heavy != 0u)
+    if (gl_LocalInvocationIndex == 0u && s_heavy_mask != 0u)
     {
-        uint idx = atomicAdd(heavy_indirect.cmd.w, 1u);
-        if (idx < MAX_HEAVY_TILES)
+        uint packed_wg = (wg.x & 0xFFFFu) | (wg.y << 16u);
+        for (uint k = 0u; k < 3u; k++)
         {
-            heavy_tiles.tiles[idx] = (wg.x & 0xFFFFu) | (wg.y << 16u);
-            uint total = idx + 1u;
-            atomicMax(heavy_indirect.cmd.x, min(total, 65535u));
-            if (total > 65535u)
-                atomicMax(heavy_indirect.cmd.y, (total + 65534u) / 65535u);
+            if ((s_heavy_mask & (1u << k)) != 0u)
+            {
+                uint idx = atomicAdd(heavy_indirect.cmd[k].w, 1u);
+                if (idx < MAX_HEAVY_TILES)
+                {
+                    heavy_tiles.tiles[k * MAX_HEAVY_TILES + idx] = packed_wg;
+                    uint total = idx + 1u;
+                    atomicMax(heavy_indirect.cmd[k].x, min(total, 65535u));
+                    if (total > 65535u)
+                        atomicMax(heavy_indirect.cmd[k].y, (total + 65534u) / 65535u);
+                }
+            }
         }
     }
 }

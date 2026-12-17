@@ -9,8 +9,17 @@
 //
 // Adding a new Astra study requires editing ONLY this file (1 #include + 1 else-if branch).
 
-#ifndef SCENERY_DISPATCH_GLSL
-#define SCENERY_DISPATCH_GLSL
+// Optional compile-time family-bucket specialization macros (Pillar #1A):
+//   SCENERY_DISPATCH_IDS_ONLY       : family ID constants + scenery_primary_shade_bucket() only
+//   SCENERY_DISPATCH_ONLY_TERRAIN   : ROCK, FLORA_BARK, FLORA_LEAF only
+//   SCENERY_DISPATCH_ONLY_VEHICLES  : WARTHOG, PELICAN, SCORPION, GHOST, BANSHEE, WRAITH, SHADE,
+//                                     COV_SCENERY, PICKUPS only
+//   SCENERY_DISPATCH_ONLY_ACTORS_FP : FP_SHOTGUN, FP_PISTOL, FP_GLOVE, FRAG_GRENADE, FP_LAUNCHER,
+//                                     JACKAL, HUMAN only
+// When none of SCENERY_DISPATCH_ONLY_* are defined, all studies compile identically as before.
+
+#ifndef SCENERY_DISPATCH_IDS_GLSL
+#define SCENERY_DISPATCH_IDS_GLSL
 
 // Widened scenery family/profile bitfield contract (matching xgpu_vulkan_scenery.h & lt2_material.glsl):
 //   bits 16..23: family ID (8 bits, 0..255)
@@ -101,6 +110,63 @@
 #define PT_MAT_SCENERY_FAMILY_HUMAN       23u
 #endif
 
+// Primary compute shade bucket classifier (single source of truth shared across
+// lt2_pt_primary_shade_{fast,terrain,vehicles,actors}.comp):
+//   0u = FAST      (plain pixel: non-FP, astra_fam == 0, no relief/rubber-metal)
+//   1u = TERRAIN   (TERRAIN, CLIFF, ROCK, FLORA_BARK, FLORA_LEAF)
+//   2u = VEHICLES  (WARTHOG, PELICAN, SCORPION, GHOST, BANSHEE, WRAITH, SHADE,
+//                   SPIRIT, BUMBLEBEE, COV_SCENERY, PICKUPS)
+//   3u = ACTORS_FP (is_fp, FP weapons, FRAG_GRENADE, JACKAL, HUMAN,
+//                   relief/rubber-metal, or any future unrecognized astra_fam != 0)
+uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
+{
+    if (is_fp)
+        return 3u;
+    if (fam == PT_MAT_SCENERY_FAMILY_NONE)
+        return has_relief_or_rm ? 3u : 0u;
+    if (fam == PT_MAT_SCENERY_FAMILY_TERRAIN ||
+        fam == PT_MAT_SCENERY_FAMILY_CLIFF ||
+        fam == PT_MAT_SCENERY_FAMILY_ROCK ||
+        fam == PT_MAT_SCENERY_FAMILY_FLORA_BARK ||
+        fam == PT_MAT_SCENERY_FAMILY_FLORA_LEAF)
+        return 1u;
+    if (fam == PT_MAT_SCENERY_FAMILY_WARTHOG ||
+        fam == PT_MAT_SCENERY_FAMILY_PELICAN ||
+        fam == PT_MAT_SCENERY_FAMILY_SCORPION ||
+        fam == PT_MAT_SCENERY_FAMILY_GHOST ||
+        fam == PT_MAT_SCENERY_FAMILY_BANSHEE ||
+        fam == PT_MAT_SCENERY_FAMILY_WRAITH ||
+        fam == PT_MAT_SCENERY_FAMILY_SHADE ||
+        fam == PT_MAT_SCENERY_FAMILY_SPIRIT ||
+        fam == PT_MAT_SCENERY_FAMILY_BUMBLEBEE ||
+        fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY ||
+        fam == PT_MAT_SCENERY_FAMILY_PICKUPS)
+        return 2u;
+    return 3u;
+}
+
+#endif // SCENERY_DISPATCH_IDS_GLSL
+
+#ifndef SCENERY_DISPATCH_IDS_ONLY
+#ifndef SCENERY_DISPATCH_GLSL
+#define SCENERY_DISPATCH_GLSL
+
+#if !defined(SCENERY_DISPATCH_ONLY_TERRAIN) && !defined(SCENERY_DISPATCH_ONLY_VEHICLES) && !defined(SCENERY_DISPATCH_ONLY_ACTORS_FP)
+#define SCENERY_DISPATCH_HAS_TERRAIN
+#define SCENERY_DISPATCH_HAS_VEHICLES
+#define SCENERY_DISPATCH_HAS_ACTORS_FP
+#else
+#ifdef SCENERY_DISPATCH_ONLY_TERRAIN
+#define SCENERY_DISPATCH_HAS_TERRAIN
+#endif
+#ifdef SCENERY_DISPATCH_ONLY_VEHICLES
+#define SCENERY_DISPATCH_HAS_VEHICLES
+#endif
+#ifdef SCENERY_DISPATCH_ONLY_ACTORS_FP
+#define SCENERY_DISPATCH_HAS_ACTORS_FP
+#endif
+#endif
+
 // ---------- Study PBR shader includes (single source of truth)
 
 #ifdef SCENERY_DISPATCH_COMPUTE_SAFE
@@ -109,23 +175,29 @@
 #endif
 #endif
 
+#ifdef SCENERY_DISPATCH_HAS_TERRAIN
 #include "scenery_rock.glsl"
 #include "scenery_flora.glsl"
+#endif
+#ifdef SCENERY_DISPATCH_HAS_ACTORS_FP
 #ifndef SCENERY_DISPATCH_SECONDARY
 #include "fp_weapon_finish.glsl"
 #include "fp_launcher_finish.glsl"
 #endif
+#include "actor_jackal.glsl"
+#include "actor_human.glsl"
+#endif
+#ifdef SCENERY_DISPATCH_HAS_VEHICLES
 #include "vehicle_warthog.glsl"
 #include "vehicle_pelican.glsl"
 #include "vehicle_scorpion.glsl"
-#include "actor_jackal.glsl"
 #include "scenery_covenant.glsl"
 #include "vehicle_ghost.glsl"
 #include "scenery_pickups.glsl"
 #include "vehicle_banshee.glsl"
 #include "vehicle_wraith.glsl"
 #include "vehicle_shade.glsl"
-#include "actor_human.glsl"
+#endif
 
 // ---------- Unified input/output structs
 
@@ -205,6 +277,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
     o.foliage = s.foliage_in;
     o.disable_toksvig = false;
 
+#ifdef SCENERY_DISPATCH_HAS_TERRAIN
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_ROCK)
     {
         scenery_rock_eval(s.quality, s.world_pos, s.face_n, s.eye_pos,
@@ -213,8 +286,28 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         o.disable_toksvig = true;
         return true;
     }
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_BARK)
+    {
+        flora_bark_eval(s.quality, s.sc_prof, s.world_pos, s.face_n, s.shaded_n,
+            s.eye_pos, s.raw_diffuse, s.px,
+            o.diffuse, o.normal, o.roughness, o.f0, o.f90);
+        o.disable_toksvig = true;
+        return true;
+    }
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_LEAF)
+    {
+        float fl_tr;
+        flora_leaf_eval(s.quality, s.sc_prof, s.world_pos, s.face_n, s.shaded_n,
+            s.eye_pos, s.raw_diffuse, s.px,
+            o.diffuse, o.normal, o.roughness, o.f0, o.f90, fl_tr);
+        o.foliage = s.foliage_in || (fl_tr > 0.05);
+        o.disable_toksvig = true;
+        return true;
+    }
+#endif
+#ifdef SCENERY_DISPATCH_HAS_ACTORS_FP
 #ifndef SCENERY_DISPATCH_SECONDARY
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_SHOTGUN)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_SHOTGUN)
     {
         vec4 sg_orm = s.has_orm ? s.orm : vec4(1.0, 0.47, 0.0, 0.0);
         fpw_apply_shotgun_ex(s.uv, s.dux, s.duy, s.dpx, s.dpy,
@@ -222,7 +315,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_PISTOL && s.is_fp)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_PISTOL && s.is_fp)
     {
 #ifdef SCENERY_DISPATCH_FRAGMENT
         vec3 soft_b0 = textureLod(stage0, s.uv, 2.35).rgb;
@@ -237,7 +330,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_GLOVE && s.is_fp)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_GLOVE && s.is_fp)
     {
 #ifdef SCENERY_DISPATCH_FRAGMENT
         vec3 soft_b0 = textureLod(stage0, s.uv, 2.0).rgb;
@@ -265,7 +358,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
 #endif
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FRAG_GRENADE)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FRAG_GRENADE)
     {
         vec3 grad_u, grad_v;
         float curv_studio = 0.0;
@@ -285,7 +378,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_LAUNCHER)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_LAUNCHER)
     {
         vec3 grad_u, grad_v;
         if (s.has_derivs)
@@ -304,25 +397,52 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         return true;
     }
 #endif
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_BARK)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_JACKAL)
     {
-        flora_bark_eval(s.quality, s.sc_prof, s.world_pos, s.face_n, s.shaded_n,
-            s.eye_pos, s.raw_diffuse, s.px,
-            o.diffuse, o.normal, o.roughness, o.f0, o.f90);
-        o.disable_toksvig = true;
+        vec3 grad_u, grad_v;
+        if (s.has_derivs)
+        {
+            jackal_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
+        }
+        else
+        {
+            grad_u = s.tbn_t;
+            grad_v = s.tbn_b;
+        }
+        vec3 jk_b0 = s.is_secondary ? pow(max(s.diffuse, vec3(0.0)), vec3(1.0 / 2.2)) : s.b0.rgb;
+        vec3 jk_b2 = s.is_secondary
+            ? vec3(clamp(s.b2_mask, 0.0, 1.0), any(greaterThan(s.emission, vec3(0.01))) ? 0.65 : 0.0, 0.0)
+            : s.b2.rgb;
+        jackal_pbr_eval(s.sc_prof, s.quality, s.uv, s.dux, s.duy, jk_b0, jk_b2, s.emission,
+            s.face_n, s.shaded_n, grad_u, grad_v,
+            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_LEAF)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_HUMAN)
     {
-        float fl_tr;
-        flora_leaf_eval(s.quality, s.sc_prof, s.world_pos, s.face_n, s.shaded_n,
-            s.eye_pos, s.raw_diffuse, s.px,
-            o.diffuse, o.normal, o.roughness, o.f0, o.f90, fl_tr);
-        o.foliage = s.foliage_in || (fl_tr > 0.05);
-        o.disable_toksvig = true;
+        vec3 grad_u, grad_v;
+        if (s.has_derivs)
+        {
+            human_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
+        }
+        else
+        {
+            grad_u = s.tbn_t;
+            grad_v = s.tbn_b;
+        }
+        vec3 hm_b0 = s.is_secondary ? pow(max(s.diffuse, vec3(0.0)), vec3(1.0 / 2.2)) : s.b0.rgb;
+        vec3 hm_b2 = s.is_secondary
+            ? vec3(clamp(s.b2_mask, 0.0, 1.0), any(greaterThan(s.emission, vec3(0.01))) ? 0.65 : 0.0, 0.0)
+            : s.b2.rgb;
+        human_pbr_eval(s.sc_prof, s.quality, s.uv, s.dux, s.duy,
+            s.raw_diffuse, hm_b0, hm_b2, s.emission,
+            s.face_n, s.shaded_n, grad_u, grad_v,
+            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_WARTHOG)
+#endif
+#ifdef SCENERY_DISPATCH_HAS_VEHICLES
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_WARTHOG)
     {
         vec3 p_bind = vec3(0.0);
         mat3 l2w = mat3(1.0);
@@ -353,7 +473,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.normal, o.roughness, o.f0, o.f90, o.emission);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_PELICAN)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_PELICAN)
     {
         mat3 pel_l2w = mat3(1.0);
         vec3 pel_lp = vec3(0.0), pel_ln = vec3(0.0);
@@ -386,7 +506,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_SCORPION)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_SCORPION)
     {
         mat3 sc_R = mat3(1.0);
         vec3 p_obj = s.world_pos;
@@ -429,28 +549,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_JACKAL)
-    {
-        vec3 grad_u, grad_v;
-        if (s.has_derivs)
-        {
-            jackal_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
-        }
-        else
-        {
-            grad_u = s.tbn_t;
-            grad_v = s.tbn_b;
-        }
-        vec3 jk_b0 = s.is_secondary ? pow(max(s.diffuse, vec3(0.0)), vec3(1.0 / 2.2)) : s.b0.rgb;
-        vec3 jk_b2 = s.is_secondary
-            ? vec3(clamp(s.b2_mask, 0.0, 1.0), any(greaterThan(s.emission, vec3(0.01))) ? 0.65 : 0.0, 0.0)
-            : s.b2.rgb;
-        jackal_pbr_eval(s.sc_prof, s.quality, s.uv, s.dux, s.duy, jk_b0, jk_b2, s.emission,
-            s.face_n, s.shaded_n, grad_u, grad_v,
-            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
-        return true;
-    }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY)
     {
         vec3 grad_u, grad_v;
         if (s.has_derivs)
@@ -469,7 +568,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_GHOST)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_GHOST)
     {
         vec3 gh_T, gh_B;
         if (s.has_derivs)
@@ -490,7 +589,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_PICKUPS)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_PICKUPS)
     {
         vec3 grad_u, grad_v;
         if (s.has_derivs)
@@ -510,7 +609,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_BANSHEE)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_BANSHEE)
     {
         mat3 bn_l2w = mat3(1.0);
         vec3 bn_lp = s.world_pos;
@@ -547,7 +646,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_WRAITH)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_WRAITH)
     {
         vec3 wr_T, wr_B;
         if (s.has_derivs)
@@ -568,7 +667,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_SHADE)
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_SHADE)
     {
         mat3 sh_l2w = mat3(1.0);
         vec3 sh_lp = s.world_pos;
@@ -605,28 +704,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_HUMAN)
-    {
-        vec3 grad_u, grad_v;
-        if (s.has_derivs)
-        {
-            human_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
-        }
-        else
-        {
-            grad_u = s.tbn_t;
-            grad_v = s.tbn_b;
-        }
-        vec3 hm_b0 = s.is_secondary ? pow(max(s.diffuse, vec3(0.0)), vec3(1.0 / 2.2)) : s.b0.rgb;
-        vec3 hm_b2 = s.is_secondary
-            ? vec3(clamp(s.b2_mask, 0.0, 1.0), any(greaterThan(s.emission, vec3(0.01))) ? 0.65 : 0.0, 0.0)
-            : s.b2.rgb;
-        human_pbr_eval(s.sc_prof, s.quality, s.uv, s.dux, s.duy,
-            s.raw_diffuse, hm_b0, hm_b2, s.emission,
-            s.face_n, s.shaded_n, grad_u, grad_v,
-            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
-        return true;
-    }
+#endif
 
     return false;
 }
@@ -706,3 +784,4 @@ void scenery_dispatch_secondary(
 #endif // SCENERY_DISPATCH_SECONDARY
 
 #endif // SCENERY_DISPATCH_GLSL
+#endif // !SCENERY_DISPATCH_IDS_ONLY
