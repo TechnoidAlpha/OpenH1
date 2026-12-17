@@ -179,6 +179,8 @@ they are.
 #include <string.h>
 
 void platform_log(char const *format, ...);
+/* port/linux/game/network_damage.c's */
+void network_damage_deal_as_report(struct damage_data *damage, long object_index);
 
 /* the most of a refused value a log line shows */
 #define GLASSED_AI_SHOWN_MAXIMUM 40
@@ -2366,7 +2368,9 @@ static void glassed_ai_boss_test_second(
 			damage.direction = direction;
 			damage.multiplier = GLASSED_AI_BOSS_TEST_MULTIPLIER;
 			scenario_location_from_point(&damage.location, &damage.epicenter);
-			object_cause_damage(&damage, glassed_ai.boss_unit[index], NONE, NONE, NONE, NULL);
+			/* (as a client's player's report is dealt: the host deals none of
+			a client's player's hits but its reports) */
+			network_damage_deal_as_report(&damage, glassed_ai.boss_unit[index]);
 			platform_log("glassed ai: t%ld the boss test: player %ld hits Hunter unit %ld with %s x%.0f: h%.2f/%.2f dead %d",
 				royale_match_time(), test->slot, glassed_ai_absolute(glassed_ai.boss_unit[index]), tag_get_name(damage_index),
 				GLASSED_AI_BOSS_TEST_MULTIPLIER, unit->object.body_vitality, unit->object.shield_vitality,

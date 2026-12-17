@@ -3219,6 +3219,18 @@ void network_damage_handle_reports(
 	}
 }
 
+/* (a test's switch, glassed_ai.c's boss test: the host's) a hit as any
+player's, a client's player's too, dealt as the host deals a client's
+report, so the test kills through the damage path as that player */
+void network_damage_deal_as_report(
+	struct damage_data *damage,
+	long object_index)
+{
+	damage_dealing_report = TRUE;
+	object_cause_damage(damage, object_index, NONE, NONE, NONE, NULL);
+	damage_dealing_report = FALSE;
+}
+
 /* (a demo's playback, demo.c) a client's hit that the host dealt, as its
 demo recorded it (network_damage_handle_reports): dealt again as the host
 dealt it, the record checked as a report is */
