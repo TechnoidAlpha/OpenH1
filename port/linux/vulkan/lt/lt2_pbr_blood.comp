@@ -21,8 +21,12 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-#define BLOOD_MAX       256u
-#define BLOOD_TILE_MAX  BLOOD_MAX
+#define BLOOD_MAX              512u
+#define BLOOD_TILE_MAX         BLOOD_MAX
+#define BLOOD_FLAG_SMEAR       256u
+#define BLOOD_FLAG_BOOTPRINT   512u
+#define BLOOD_FLAG_BOOT_RIGHT  1024u
+#define BLOOD_FLAG_TIRE        2048u
 
 shared uint s_tile_count;
 shared uint s_tile_ids[BLOOD_TILE_MAX];
@@ -246,6 +250,133 @@ float blood_eval_field(vec2 q, vec2 q_iso, vec2 grav_iso, float wall_factor, flo
     }
 
     return field;
+}
+
+// High-craft procedural Mjolnir / Marine tactical combat bootprint SDF in isotropic local space:
+// q_iso.x along travel direction (+x = toe, -x = heel), q_iso.y lateral (mirrored for right foot).
+// Sculpted rounded-tapered forefoot, curved medial instep arch cutout, separate blocky heel,
+// chunky angled Vibram traction cleats + heel perimeter lugs, and wetness-driven pressure breakup.
+float blood_eval_bootprint(vec2 q_iso, bool is_right, float seed_f, float intensity)
+{
+    float x = q_iso.x;
+    float y = is_right ? -q_iso.y : q_iso.y;
+    if (abs(x) > 1.05 || abs(y) > 0.56)
+        return -1.0;
+
+    // Subtle anatomical toe-box asymmetry: medial big-toe curve (-y), lateral pinky taper (+y)
+    float toe_t = clamp((x - 0.05) / 0.83, 0.0, 1.0);
+    float y_center = -0.036 * toe_t * toe_t;
+    float lat_taper = (y > y_center) ? (0.062 * smoothstep(0.32, 0.88, x)) : 0.0;
+    float yf = y - y_center;
+
+    // Forefoot / ball-to-toe silhouette
+    float half_w_fore = mix(0.30, 0.365, smoothstep(-0.04, 0.28, x))
+                      * mix(1.0, 0.74, smoothstep(0.46, 0.88, x)) - lat_taper;
+    float dx_f = max(abs(x - 0.39) - 0.29, 0.0) / 0.22;
+    float dy_f = abs(yf) / max(half_w_fore, 0.08);
+    float d_fore = (1.0 - length(vec2(dx_f, dy_f))) * 0.42;
+    // Curved instep arch cutout (cuts deeper on medial y < 0 side)
+    float arch_cut = (x + 0.05 + 0.14 * y);
+    d_fore = min(d_fore, arch_cut * 0.95);
+
+    // Separate blocky tactical heel (x in [-0.88, -0.22])
+    float half_w_heel = mix(0.295, 0.255, smoothstep(-0.52, -0.86, x));
+    float dx_h = max(abs(x + 0.55) - 0.14, 0.0) / 0.19;
+    float dy_h = abs(y - 0.01) / max(half_w_heel, 0.08);
+    float d_heel = (1.0 - length(vec2(dx_h, dy_h))) * 0.42;
+    // Slightly concave combat-boot heel breast facing the arch
+    float breast = (-0.23 - x) - 0.045 * (1.0 - clamp(abs(y) / 0.28, 0.0, 1.0));
+    d_heel = min(d_heel, breast * 1.05);
+
+    float sole = max(d_fore, d_heel);
+    if (sole < -0.10)
+        return sole;
+
+    // Deep rubber lug tread carving:
+    // Forefoot: rounded toe bumper lug + bold angled chevron traction cleats + central flex channel
+    float chevron_x = x * 5.8 - abs(yf) * 1.40;
+    float fore_bar = smoothstep(0.24, 0.42, abs(fract(chevron_x) - 0.5) * 2.0);
+    float mid_channel = smoothstep(0.025, 0.055, abs(yf)) * smoothstep(0.72, 0.54, x);
+    float toe_cap = smoothstep(0.62, 0.72, x);
+    float fore_rim_notch = smoothstep(0.20, 0.38, abs(fract(x * 7.0) - 0.5) * 2.0);
+    float fore_rim = (1.0 - smoothstep(0.03, 0.10, d_fore)) * mix(0.45, 1.0, fore_rim_notch);
+    float fore_lug = max(max(fore_rim, toe_cap), fore_bar * mix(0.20, 1.0, mid_channel));
+
+    // Heel: bold horseshoe perimeter lugs + twin recessed center traction bars
+    float heel_ring = 1.0 - smoothstep(0.075, 0.145, d_heel);
+    float heel_notch = smoothstep(0.18, 0.36, abs(fract(x * 6.2 + abs(y) * 2.0) - 0.5) * 2.0);
+    float heel_core = smoothstep(0.14, 0.20, d_heel) *
+                      smoothstep(0.26, 0.46, abs(fract(x * 5.8) - 0.5) * 2.0);
+    float heel_lug = max(heel_ring * mix(0.48, 1.0, heel_notch), heel_core * 0.92);
+
+    float lug_mask = (x > -0.18) ? fore_lug : heel_lug;
+
+    // Wetness-driven pressure fade: early soaking steps show full glossy prints, late faint steps
+    // leave crisp raised lug-tip impressions with organic micro-granularity.
+    float wet_fill = smoothstep(0.14, 0.85, intensity);
+    float plateau = min(sole, 0.16);
+    float groove_depth = mix(0.24, 0.18, wet_fill);
+    float micro_n = blood_fbm3(q_iso * 10.5 + vec2(seed_f * 3.7, seed_f * 7.1));
+    float field = plateau - (1.0 - lug_mask) * groove_depth + (micro_n - 0.50) * 0.045;
+    field -= (1.0 - wet_fill) * 0.038;
+    return min(field, sole + 0.015);
+}
+
+// High-craft procedural Warthog / Scorpion heavy off-road chevron tire tread SDF:
+// q.x in [-1, 1] along segment, q.y in [-1, 1] across tire width; tire_phase + q_iso.x is the
+// continuous world-space rolling coordinate (in units of radius) so overlapping consecutive
+// segments lock phase seamlessly into one unbroken curving track.
+float blood_eval_tire_track(vec2 q, vec2 q_iso, float tire_phase, float wheel_seed, float intensity)
+{
+    if (abs(q.x) > 1.05 || abs(q.y) > 1.06)
+        return -1.0;
+
+    float u = tire_phase + q_iso.x;
+    float ay = abs(q.y);
+    float tire_env = (0.94 - ay) * 0.45;
+    if (tire_env < -0.10)
+        return tire_env;
+
+    // Left/right half-pitch stagger for authentic mud-terrain off-road chevron tread (period = 0.80 r)
+    float side_shift = (q.y >= 0.0) ? 0.0 : 0.5;
+
+    // Twin staggered V-chevron center blocks flanking a clean longitudinal center groove
+    float v_u = u * 1.25 - ay * 0.72 + side_shift;
+    float chev_bar = smoothstep(0.18, 0.34, abs(fract(v_u) - 0.5) * 2.0);
+    float chev_band = smoothstep(0.07, 0.13, ay) * smoothstep(0.61, 0.53, ay);
+
+    // Rugged outer mud-biter shoulder lugs
+    float sh_bar = smoothstep(0.22, 0.38, abs(fract(u * 1.25 + 0.24 + side_shift) - 0.5) * 2.0);
+    float sh_band = smoothstep(0.55, 0.63, ay) * smoothstep(0.96, 0.87, ay);
+
+    float lug = max(chev_bar * chev_band, sh_bar * sh_band);
+
+    // Continuous world-phased micro-wear noise (never jumps across overlapping stamps)
+    float wear_n = blood_fbm3(vec2(u * 3.0 + wheel_seed * 5.3, q.y * 4.5 + wheel_seed * 2.1));
+    float wet_fill = smoothstep(0.14, 0.85, intensity);
+    float plateau = min(tire_env, 0.16);
+    float groove_depth = mix(0.24, 0.17, wet_fill);
+    float field = plateau - (1.0 - lug) * groove_depth + (wear_n - 0.50) * 0.042;
+    field -= (1.0 - wet_fill) * 0.032;
+    return min(field, tire_env + 0.015);
+}
+
+float blood_eval_decal(vec2 q, vec2 q_iso, vec2 grav_iso, float wall_factor, float age_sec,
+    uint species_flags, uint seed_u, float seed_f, float crevice, float radius_wu, float intensity)
+{
+    if ((species_flags & BLOOD_FLAG_BOOTPRINT) != 0u)
+    {
+        bool is_right = (species_flags & BLOOD_FLAG_BOOT_RIGHT) != 0u;
+        return blood_eval_bootprint(q_iso, is_right, seed_f, intensity);
+    }
+    if ((species_flags & BLOOD_FLAG_TIRE) != 0u)
+    {
+        float tire_phase = float(seed_u & 65535u) * (1.0 / 1024.0);
+        float wheel_seed = float((seed_u >> 16u) & 255u) * 0.371 + 1.0;
+        return blood_eval_tire_track(q, q_iso, tire_phase, wheel_seed, intensity);
+    }
+    bool is_smear = (species_flags & BLOOD_FLAG_SMEAR) != 0u;
+    return blood_eval_field(q, q_iso, grav_iso, wall_factor, age_sec, is_smear, seed_f, crevice, radius_wu);
 }
 
 // Halo: CE iconic species PBR optical palette (balanced for BOTH dark Forerunner steel
@@ -523,12 +654,20 @@ void main()
             t_d = normalize(cross(n_d, abs(n_d.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0)));
         vec3 b_d = cross(n_d, t_d);
 
-        float inv_r = 1.0 / max(d.radius, 0.04);
+        float inv_r = 1.0 / max(d.radius, 0.025);
         vec2 q_iso = vec2(dot(delta, t_d) * inv_r, dot(delta, b_d) * inv_r);
         vec2 q = vec2(q_iso.x / aspect, q_iso.y);
 
+        bool is_boot = (d.species_flags & BLOOD_FLAG_BOOTPRINT) != 0u;
+        bool is_tire = (d.species_flags & BLOOD_FLAG_TIRE) != 0u;
+        bool is_track = is_boot || is_tire;
+        float track_fade = is_tire ? smoothstep(1.0, 0.42, abs(q.x)) : 1.0;
+        float eff_intensity = slab_fade * d.intensity * track_fade;
+        if (eff_intensity <= 0.005)
+            continue;
+
         // Isotropic gravity projection onto wall plane (never distorted by smear elongation)
-        float wall_factor = smoothstep(0.58, 0.22, abs(n_geom.z));
+        float wall_factor = is_track ? 0.0 : smoothstep(0.58, 0.22, abs(n_geom.z));
         vec2 grav_iso = vec2(0.0, 1.0);
         if (wall_factor > 0.20)
         {
@@ -544,12 +683,13 @@ void main()
             }
         }
 
-        bool is_smear = (d.species_flags & 256u) != 0u;
         float seed_f = float(d.seed & 1023u) * 0.137 + 1.0;
 
-        float f0 = blood_eval_field(q, q_iso, grav_iso, wall_factor, d.age_sec, is_smear, seed_f, seam_groove, d.radius);
-        float aa = clamp(px_world * inv_r * 1.35, 0.007, 0.060);
-        float soak_band = mix(0.04, 0.14, porosity);
+        float f0 = blood_eval_decal(q, q_iso, grav_iso, wall_factor, d.age_sec,
+            d.species_flags, d.seed, seed_f, seam_groove, d.radius, d.intensity);
+        float px_w_d = is_track ? max(depth * 2.2 / max(size.y, 1.0), 0.0007) : px_world;
+        float aa = clamp(px_w_d * inv_r * 1.35, 0.006, 0.060);
+        float soak_band = is_track ? mix(0.02, 0.055, porosity) : mix(0.04, 0.14, porosity);
         if (f0 <= -(aa + soak_band))
             continue;
 
@@ -558,7 +698,7 @@ void main()
         blood_species_pbr(d.species_flags & 255u, d.age_sec, edge_alb, core_alb, emit_col, base_rough, f0_col);
 
         // Layer 1: Soft outer capillary soak/stain ring into porous snow/stone/metal
-        float soak = smoothstep(-(aa + soak_band), aa * 0.6, f0) * slab_fade * d.intensity * mix(0.28, 0.68, porosity);
+        float soak = smoothstep(-(aa + soak_band), aa * 0.6, f0) * eff_intensity * mix(0.28, 0.68, porosity);
         if (soak > 0.005)
         {
             accum_soak_col += edge_alb * soak;
@@ -567,7 +707,7 @@ void main()
         }
 
         // Layer 2: Crisp raised wet liquid film + surface-tension meniscus dome
-        float cov = smoothstep(-aa, aa, f0) * slab_fade * d.intensity;
+        float cov = smoothstep(-aa, aa, f0) * eff_intensity;
         if (cov <= 0.005)
             continue;
 
@@ -575,16 +715,18 @@ void main()
         float thick = h0 * cov;
 
         // Forward-difference meniscus normal in isotropic tangent space
-        float eps = max(px_world * inv_r * 0.9, 0.011);
-        float fx = blood_eval_field(q + vec2(eps / aspect, 0.0), q_iso + vec2(eps, 0.0), grav_iso, wall_factor, d.age_sec, is_smear, seed_f, seam_groove, d.radius);
-        float fy = blood_eval_field(q + vec2(0.0, eps), q_iso + vec2(0.0, eps), grav_iso, wall_factor, d.age_sec, is_smear, seed_f, seam_groove, d.radius);
+        float eps = max(px_w_d * inv_r * 0.9, is_track ? 0.008 : 0.011);
+        float fx = blood_eval_decal(q + vec2(eps / aspect, 0.0), q_iso + vec2(eps, 0.0), grav_iso, wall_factor, d.age_sec,
+            d.species_flags, d.seed, seed_f, seam_groove, d.radius, d.intensity);
+        float fy = blood_eval_decal(q + vec2(0.0, eps), q_iso + vec2(0.0, eps), grav_iso, wall_factor, d.age_sec,
+            d.species_flags, d.seed, seed_f, seam_groove, d.radius, d.intensity);
         float hx = fx > 0.0 ? pow(min(fx * 2.7, 1.0), 0.46) : 0.0;
         float hy = fy > 0.0 ? pow(min(fy * 2.7, 1.0), 0.46) : 0.0;
         vec2 grad = vec2(hx - h0, hy - h0) / eps;
         float grad_mag = length(grad);
         if (grad_mag > 1.25)
             grad *= (1.25 / grad_mag);
-        float meniscus_w = mix(0.22, 0.05, smoothstep(0.14, 0.82, h0)) * cov;
+        float meniscus_w = mix(is_track ? 0.17 : 0.22, 0.05, smoothstep(0.14, 0.82, h0)) * cov;
         vec3 n_delta = (-t_d * grad.x - b_d * grad.y) * meniscus_w;
 
         vec3 fluid_alb = mix(edge_alb, core_alb, smoothstep(0.14, 0.82, thick));

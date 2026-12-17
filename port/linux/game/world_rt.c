@@ -100,6 +100,12 @@ struct world_rt_kf_sent
 	unsigned int last_flags;
 	float last_pos_offset[3];
 };
+static unsigned int world_rt_blood_tracks_update(
+	struct world_rt_blood_decal *decals,
+	unsigned int base_count,
+	unsigned int maximum,
+	int blood_on);
+static void world_rt_blood_tracks_reset(void);
 #endif
 
 /* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
@@ -4894,9 +4900,12 @@ void world_rt_frame(unsigned long frame)
 		static struct world_rt_blood_decal blood_decals[WORLD_RT_BLOOD_DECALS];
 		char const *blood_env = getenv("HALO_PBR_BLOOD");
 		int blood_on = lt_lights_pass_on() && (!blood_env || !*blood_env || atoi(blood_env) != 0);
+		unsigned int combat_max = WORLD_RT_BLOOD_DECALS > 256u ? (WORLD_RT_BLOOD_DECALS - 256u) : WORLD_RT_BLOOD_DECALS;
 		unsigned int blood_count = rasterizer_decals_port_collect_blood_pbr(
-			blood_decals, WORLD_RT_BLOOD_DECALS, blood_on);
+			blood_decals, combat_max, blood_on);
 
+		blood_count = world_rt_blood_tracks_update(
+			blood_decals, blood_count, WORLD_RT_BLOOD_DECALS, blood_on);
 		if (blood_count > 0 || world_rt.sent_blood_decal_count > 0)
 		{
 			halo_world_rt_blood_decals(blood_count ? blood_decals : NULL, blood_count);
@@ -5078,6 +5087,7 @@ void world_rt_map_unloaded(void)
 		extern unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned int maximum, int enable);
 
 		rasterizer_decals_port_collect_blood_pbr(NULL, 0u, 0);
+		world_rt_blood_tracks_reset();
 	}
 	if (world_rt.sent_blood_decal_count > 0)
 	{
@@ -5093,3 +5103,972 @@ void world_rt_map_unloaded(void)
 	}
 #endif
 }
+
+#ifndef HARNESS_H
+/* =========================================================================
+World-space PBR bloody footprints & Warthog/Scorpion bloody tire tracks.
+Tracks live biped boot wetness and independent 4-wheel/tread wetness when
+moving through combat blood puddles, emitting persistent world-space decals
+into a 256-slot FIFO ring buffer appended after combat blood puddles (up to
+WORLD_RT_BLOOD_DECALS = 512).
+========================================================================= */
+#include "cseries.h"
+#include "math/real_math.h"
+#include "objects/object_definitions.h"
+#include "objects/object_types.h"
+#include "objects/objects.h"
+#include "units/bipeds.h"
+#include "units/biped_definitions.h"
+#include "units/vehicles.h"
+#include "game/players.h"
+#include "game/game.h"
+#include "scenario/scenario.h"
+#include "tag_files/tag_groups.h"
+#include "render/render.h"
+
+extern boolean tag_index_is_group(long tag_index, long group_tag);
+
+#define BLOOD_TRACK_RING_MAX 256u
+#define BLOOD_TRACK_ACTORS_MAX 32u
+#define BLOOD_TRACK_LIFETIME_SEC 120.0f
+#define BLOOD_TRACK_FADE_START_SEC 60.0f
+#define BLOOD_TRACK_RANGE_SQ (48.0f * 48.0f)
+
+struct blood_track_slot
+{
+	struct world_rt_blood_decal decal;
+	float base_intensity;
+	int active;
+};
+
+struct blood_track_actor
+{
+	long object_index;
+	int is_vehicle; /* 0 = biped, 1 = warthog, 2 = scorpion */
+	unsigned long last_frame;
+	/* biped state */
+	float prev_pos[3];
+	int prev_valid;
+	float wetness;
+	unsigned int species;
+	float dist_accum;
+	unsigned int step_parity;
+	float puddle_normal[3];
+	/* vehicle 4-wheel / tread pod state */
+	float wheel_prev[4][3];
+	float wheel_anchor[4][3];
+	int wheel_prev_valid[4];
+	int wheel_anchor_valid[4];
+	float wheel_wet[4];
+	unsigned int wheel_species[4];
+	float wheel_phase[4];
+};
+
+static struct blood_track_slot blood_track_ring[BLOOD_TRACK_RING_MAX];
+static unsigned int blood_track_head;
+static unsigned int blood_track_seq;
+static struct blood_track_actor blood_track_actors[BLOOD_TRACK_ACTORS_MAX];
+static unsigned long blood_track_frame;
+static long blood_track_last_ticks;
+static int blood_track_ticks_valid;
+static int blood_track_inited;
+
+static int blood_track_stristr(char const *hay, char const *needle)
+{
+	char const *h;
+	char const *n;
+	unsigned char hc, nc;
+
+	if (!hay || !needle || !*needle)
+		return 0;
+	for (; *hay; hay++)
+	{
+		h = hay;
+		n = needle;
+		while (*h && *n)
+		{
+			hc = (unsigned char)*h;
+			nc = (unsigned char)*n;
+			if (hc >= 'A' && hc <= 'Z')
+				hc = (unsigned char)(hc - 'A' + 'a');
+			if (nc >= 'A' && nc <= 'Z')
+				nc = (unsigned char)(nc - 'A' + 'a');
+			if (hc != nc)
+				break;
+			h++;
+			n++;
+		}
+		if (!*n)
+			return 1;
+	}
+	return 0;
+}
+
+static int blood_track_classify_vehicle(char const *name)
+{
+	if (!name || !*name)
+		return 0;
+	if (blood_track_stristr(name, "warthog") || blood_track_stristr(name, "rwarthog"))
+		return 1;
+	if (blood_track_stristr(name, "scorpion"))
+		return 2;
+	return 0;
+}
+
+static void world_rt_blood_tracks_reset(void)
+{
+	unsigned int i;
+
+	memset(blood_track_ring, 0, sizeof(blood_track_ring));
+	memset(blood_track_actors, 0, sizeof(blood_track_actors));
+	for (i = 0u; i < BLOOD_TRACK_ACTORS_MAX; i++)
+		blood_track_actors[i].object_index = NONE;
+	blood_track_head = 0u;
+	blood_track_seq = 1u;
+	blood_track_frame = 0ul;
+	blood_track_last_ticks = 0l;
+	blood_track_ticks_valid = 0;
+	blood_track_inited = 1;
+}
+
+static int blood_track_actor_is_wet(struct blood_track_actor const *a)
+{
+	int w;
+
+	if (!a || a->object_index == NONE)
+		return 0;
+	if (!a->is_vehicle)
+		return a->wetness > 0.08f ? 1 : 0;
+	for (w = 0; w < 4; w++)
+	{
+		if (a->wheel_wet[w] > 0.08f)
+			return 1;
+	}
+	return 0;
+}
+
+static struct blood_track_actor *blood_track_actor_find(long object_index, int create)
+{
+	unsigned int i;
+	unsigned int free_slot = BLOOD_TRACK_ACTORS_MAX;
+	unsigned int stale_slot = BLOOD_TRACK_ACTORS_MAX;
+	unsigned int dry_slot = BLOOD_TRACK_ACTORS_MAX;
+	unsigned int oldest_slot = 0u;
+	unsigned long dry_age = 0ul;
+	unsigned long oldest_age = 0ul;
+	unsigned int chosen;
+
+	for (i = 0u; i < BLOOD_TRACK_ACTORS_MAX; i++)
+	{
+		if (blood_track_actors[i].object_index == object_index)
+			return &blood_track_actors[i];
+		if (blood_track_actors[i].object_index == NONE)
+		{
+			if (free_slot == BLOOD_TRACK_ACTORS_MAX)
+				free_slot = i;
+		}
+		else if (create)
+		{
+			unsigned long age = blood_track_frame - blood_track_actors[i].last_frame;
+			if (age > 30ul && stale_slot == BLOOD_TRACK_ACTORS_MAX)
+				stale_slot = i;
+			if (!blood_track_actor_is_wet(&blood_track_actors[i]) &&
+				(dry_slot == BLOOD_TRACK_ACTORS_MAX || age > dry_age))
+			{
+				dry_slot = i;
+				dry_age = age;
+			}
+			if (age >= oldest_age)
+			{
+				oldest_age = age;
+				oldest_slot = i;
+			}
+		}
+	}
+	if (!create)
+		return NULL;
+
+	if (free_slot < BLOOD_TRACK_ACTORS_MAX)
+		chosen = free_slot;
+	else if (stale_slot < BLOOD_TRACK_ACTORS_MAX)
+		chosen = stale_slot;
+	else if (dry_slot < BLOOD_TRACK_ACTORS_MAX)
+		chosen = dry_slot;
+	else
+		chosen = oldest_slot;
+
+	memset(&blood_track_actors[chosen], 0, sizeof(blood_track_actors[chosen]));
+	blood_track_actors[chosen].object_index = object_index;
+	blood_track_actors[chosen].last_frame = blood_track_frame;
+	blood_track_actors[chosen].puddle_normal[0] = 0.0f;
+	blood_track_actors[chosen].puddle_normal[1] = 0.0f;
+	blood_track_actors[chosen].puddle_normal[2] = 1.0f;
+	return &blood_track_actors[chosen];
+}
+
+static int blood_track_find_puddle(
+	struct world_rt_blood_decal const *decals,
+	unsigned int base_count,
+	float px, float py, float pz,
+	float r_scale, float pad_r, float z_tol,
+	unsigned int *out_species,
+	float out_normal[3],
+	int *out_dense_center)
+{
+	unsigned int i;
+	int found = 0;
+	int dense = 0;
+	float best_d2 = 1.0e20f;
+	unsigned int best_species = 0u;
+	float best_nx = 0.0f, best_ny = 0.0f, best_nz = 1.0f;
+
+	for (i = 0u; i < base_count; i++)
+	{
+		struct world_rt_blood_decal const *d = &decals[i];
+		float nz_abs, dz, dx, dy, d2, eff_r, soak_r, dense_r;
+
+		if ((d->species_flags & (WORLD_RT_BLOOD_FLAG_BOOTPRINT | WORLD_RT_BLOOD_FLAG_TIRE)) != 0u)
+			continue;
+		if (d->intensity <= 0.18f || d->age_sec >= BLOOD_TRACK_LIFETIME_SEC)
+			continue;
+		nz_abs = fabsf(d->normal[2]);
+		if (nz_abs <= 0.55f)
+			continue;
+		dz = fabsf(pz - d->pos[2]);
+		if (dz >= z_tol)
+			continue;
+		eff_r = d->radius * (d->aspect > 1.0f ? d->aspect : 1.0f);
+		soak_r = eff_r * r_scale + pad_r;
+		dx = px - d->pos[0];
+		dy = py - d->pos[1];
+		d2 = dx * dx + dy * dy;
+		if (d2 >= soak_r * soak_r)
+			continue;
+
+		dense_r = eff_r * 0.45f;
+		if (d2 < dense_r * dense_r)
+			dense = 1;
+		if (!found || d2 < best_d2)
+		{
+			float nx = d->normal[0];
+			float ny = d->normal[1];
+			float nz = d->normal[2];
+			if (nz < 0.0f)
+			{
+				nx = -nx;
+				ny = -ny;
+				nz = -nz;
+			}
+			found = 1;
+			best_d2 = d2;
+			best_species = d->species_flags & 255u;
+			best_nx = nx;
+			best_ny = ny;
+			best_nz = nz;
+		}
+	}
+
+	if (found)
+	{
+		if (out_species)
+			*out_species = best_species;
+		if (out_normal)
+		{
+			out_normal[0] = best_nx;
+			out_normal[1] = best_ny;
+			out_normal[2] = best_nz;
+		}
+	}
+	if (out_dense_center)
+		*out_dense_center = dense;
+	return found;
+}
+
+static void blood_track_emit(
+	float px, float py, float pz,
+	float nx, float ny, float nz,
+	float tx, float ty, float tz,
+	float radius, float aspect, float slab_depth,
+	float intensity, unsigned int species_flags, unsigned int seed)
+{
+	struct blood_track_slot *slot;
+	float nlen, tlen, dot_tn;
+
+	if (intensity <= 0.02f || radius <= 1.0e-4f)
+		return;
+	if (!isfinite(px + py + pz + nx + ny + nz + tx + ty + tz))
+		return;
+
+	nlen = sqrtf(nx * nx + ny * ny + nz * nz);
+	if (nlen > 1.0e-5f)
+	{
+		nx /= nlen;
+		ny /= nlen;
+		nz /= nlen;
+	}
+	else
+	{
+		nx = 0.0f;
+		ny = 0.0f;
+		nz = 1.0f;
+	}
+	if (nz < 0.0f)
+	{
+		nx = -nx;
+		ny = -ny;
+		nz = -nz;
+	}
+
+	dot_tn = tx * nx + ty * ny + tz * nz;
+	tx -= nx * dot_tn;
+	ty -= ny * dot_tn;
+	tz -= nz * dot_tn;
+	tlen = sqrtf(tx * tx + ty * ty + tz * tz);
+	if (tlen > 1.0e-5f)
+	{
+		tx /= tlen;
+		ty /= tlen;
+		tz /= tlen;
+	}
+	else
+	{
+		tx = 1.0f;
+		ty = 0.0f;
+		tz = 0.0f;
+	}
+
+	slot = &blood_track_ring[blood_track_head];
+	blood_track_head = (blood_track_head + 1u) % BLOOD_TRACK_RING_MAX;
+
+	slot->decal.pos[0] = px;
+	slot->decal.pos[1] = py;
+	slot->decal.pos[2] = pz;
+	slot->decal.radius = radius;
+	slot->decal.normal[0] = nx;
+	slot->decal.normal[1] = ny;
+	slot->decal.normal[2] = nz;
+	slot->decal.age_sec = 0.0f;
+	slot->decal.tangent[0] = tx;
+	slot->decal.tangent[1] = ty;
+	slot->decal.tangent[2] = tz;
+	slot->decal.aspect = aspect;
+	slot->decal.species_flags = species_flags;
+	slot->decal.seed = seed;
+	slot->decal.intensity = intensity;
+	slot->decal.slab_depth = slab_depth;
+	slot->base_intensity = intensity;
+	slot->active = 1;
+}
+
+static unsigned int world_rt_blood_tracks_update(
+	struct world_rt_blood_decal *decals,
+	unsigned int base_count,
+	unsigned int maximum,
+	int blood_on)
+{
+	long now_ticks;
+	float dt_sec = 0.0f;
+	unsigned int i, out_count;
+	int any_wet_actors = 0;
+
+	if (!blood_track_inited)
+		world_rt_blood_tracks_reset();
+
+	if (!blood_on || !decals || maximum == 0u)
+	{
+		world_rt_blood_tracks_reset();
+		return 0u;
+	}
+
+	if (!global_structure_bsp_get() || !object_header_data || !object_header_data->valid)
+	{
+		world_rt_blood_tracks_reset();
+		return base_count < maximum ? base_count : maximum;
+	}
+
+	now_ticks = game_time_get();
+	if (blood_track_ticks_valid)
+	{
+		if (now_ticks < blood_track_last_ticks)
+		{
+			/* Checkpoint revert or map restart without unload */
+			world_rt_blood_tracks_reset();
+		}
+		else
+		{
+			dt_sec = (float)(now_ticks - blood_track_last_ticks) * (1.0f / 30.0f);
+			if (dt_sec > 2.0f)
+				dt_sec = 0.0f;
+		}
+	}
+	blood_track_last_ticks = now_ticks;
+	blood_track_ticks_valid = 1;
+
+	/* Age & gently fade persistent track decals */
+	if (dt_sec > 0.0f)
+	{
+		for (i = 0u; i < BLOOD_TRACK_RING_MAX; i++)
+		{
+			struct blood_track_slot *s = &blood_track_ring[i];
+
+			if (!s->active)
+				continue;
+			s->decal.age_sec += dt_sec;
+			if (s->decal.age_sec >= BLOOD_TRACK_LIFETIME_SEC)
+			{
+				s->active = 0;
+				continue;
+			}
+			if (s->decal.age_sec > BLOOD_TRACK_FADE_START_SEC)
+			{
+				float fade = 1.0f - (s->decal.age_sec - BLOOD_TRACK_FADE_START_SEC) *
+					(1.0f / (BLOOD_TRACK_LIFETIME_SEC - BLOOD_TRACK_FADE_START_SEC));
+				if (fade < 0.0f)
+					fade = 0.0f;
+				s->decal.intensity = s->base_intensity * fade;
+			}
+			else
+			{
+				s->decal.intensity = s->base_intensity;
+			}
+		}
+	}
+
+	for (i = 0u; i < BLOOD_TRACK_ACTORS_MAX; i++)
+	{
+		if (blood_track_actor_is_wet(&blood_track_actors[i]))
+		{
+			any_wet_actors = 1;
+			break;
+		}
+	}
+
+	/* Run physics wetness & track emitter once per 30 Hz game tick */
+	if (dt_sec > 0.0f && (base_count > 0u || any_wet_actors))
+	{
+		float eye[3];
+		long local_unit = NONE;
+		long local_vehicle = NONE;
+		struct object_iterator iterator;
+		struct object_datum *obj;
+
+		blood_track_frame++;
+		eye[0] = render.camera.position.x;
+		eye[1] = render.camera.position.y;
+		eye[2] = render.camera.position.z;
+
+		if (isfinite(eye[0] + eye[1] + eye[2]))
+		{
+			/* Identify local player biped and seated vehicle */
+			{
+				short lp = render.local_player_index;
+				long player_idx;
+
+				if (lp < 0 || lp >= MAXIMUM_LOCAL_PLAYERS)
+					lp = 0;
+				player_idx = local_player_get_player_index(lp);
+				if (player_idx != NONE)
+				{
+					struct player_datum const *player = player_try_and_get(player_idx);
+					if (player && player->unit_index != NONE)
+					{
+						struct object_datum const *uobj = object_try_and_get(player->unit_index);
+						local_unit = player->unit_index;
+						if (uobj && uobj->object.parent_object_index != NONE)
+							local_vehicle = object_get_ultimate_parent(local_unit);
+					}
+				}
+			}
+
+			object_iterator_new(&iterator, _object_mask_biped | _object_mask_vehicle, 0);
+			while ((obj = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+			{
+				real_point3d pos;
+				float dx_e, dy_e, dz_e, dist_sq;
+				short type;
+
+				if (obj->object.parent_object_index != NONE || obj->object.location.cluster_index == NONE)
+					continue;
+				if (TEST_FLAG(obj->object.flags, _object_outside_of_map_bit))
+					continue;
+
+				pos = obj->object.position;
+				if (!isfinite(pos.x + pos.y + pos.z))
+					continue;
+				dx_e = pos.x - eye[0];
+				dy_e = pos.y - eye[1];
+				dz_e = pos.z - eye[2];
+				dist_sq = dx_e * dx_e + dy_e * dy_e + dz_e * dz_e;
+
+				type = obj->object.type;
+				if (type == _object_type_biped)
+				{
+					struct biped_datum const *biped = (struct biped_datum const *)obj;
+					struct biped_definition const *bdef = NULL;
+					struct blood_track_actor *actor;
+					int is_local = (local_unit != NONE && iterator.index == local_unit);
+					int flying = 0;
+					int grounded;
+					int in_puddle = 0;
+					int in_dense_center = 0;
+					unsigned int p_species = 0u;
+					float p_norm[3];
+					float boot_r = 0.062f;
+
+					if (TEST_FLAG(obj->object.damage_flags, _object_dead_bit))
+						continue;
+					if (!is_local)
+					{
+						if (dist_sq > BLOOD_TRACK_RANGE_SQ)
+							continue;
+						if (TEST_FLAG(obj->object.flags, _object_invisible_bit))
+							continue;
+					}
+
+					if (obj->definition_index != NONE &&
+						tag_index_is_group(obj->definition_index, BIPED_DEFINITION_TAG))
+					{
+						bdef = biped_definition_get(obj->definition_index);
+					}
+					if (bdef)
+					{
+						if (bdef->biped.collision_radius > 0.0f)
+						{
+							boot_r = 0.062f * (bdef->biped.collision_radius * 4.0f);
+							if (boot_r < 0.050f)
+								boot_r = 0.050f;
+							else if (boot_r > 0.078f)
+								boot_r = 0.078f;
+						}
+						if (TEST_FLAG(bdef->biped.flags, _biped_pill_centered_at_origin_bit))
+							pos.z -= bdef->biped.collision_radius;
+						if (TEST_FLAG(bdef->biped.flags, _biped_flying_bit))
+							flying = 1;
+					}
+
+					grounded = flying
+						? (TEST_FLAG(obj->object.flags, _object_on_ground_bit) ? 1 : 0)
+						: (!TEST_FLAG(biped->biped.flags, _biped_airborne_bit) ? 1 : 0);
+
+					actor = blood_track_actor_find(iterator.index, 0);
+					if (grounded && base_count > 0u)
+					{
+						in_puddle = blood_track_find_puddle(
+							decals, base_count,
+							pos.x, pos.y, pos.z,
+							0.85f, 0.05f, 0.35f,
+							&p_species, p_norm, &in_dense_center);
+						if (in_puddle)
+						{
+							actor = blood_track_actor_find(iterator.index, 1);
+							if (actor)
+							{
+								actor->is_vehicle = 0;
+								actor->wetness = 1.0f;
+								actor->species = p_species;
+								actor->puddle_normal[0] = p_norm[0];
+								actor->puddle_normal[1] = p_norm[1];
+								actor->puddle_normal[2] = p_norm[2];
+								if (in_dense_center)
+									actor->dist_accum = 0.24f;
+							}
+						}
+					}
+
+					if (!actor)
+						continue;
+					actor->last_frame = blood_track_frame;
+
+					if (!grounded)
+					{
+						actor->prev_valid = 0;
+						continue;
+					}
+					if (!actor->prev_valid)
+					{
+						actor->prev_pos[0] = pos.x;
+						actor->prev_pos[1] = pos.y;
+						actor->prev_pos[2] = pos.z;
+						actor->prev_valid = 1;
+						actor->dist_accum = 0.24f;
+						actor->step_parity = (unsigned int)(iterator.index & 1l);
+						continue;
+					}
+
+					{
+						float dx = pos.x - actor->prev_pos[0];
+						float dy = pos.y - actor->prev_pos[1];
+						float dz = pos.z - actor->prev_pos[2];
+						float hdist = sqrtf(dx * dx + dy * dy);
+
+						actor->prev_pos[0] = pos.x;
+						actor->prev_pos[1] = pos.y;
+						actor->prev_pos[2] = pos.z;
+
+						if (hdist > 1.5f || fabsf(dz) > 0.45f)
+						{
+							actor->dist_accum = 0.0f;
+							continue;
+						}
+						if (actor->wetness > 0.10f && hdist > 0.004f)
+						{
+							float stride = (biped->biped.crouch > 0.5f) ? 0.30f : 0.36f;
+
+							actor->dist_accum += hdist;
+							if (actor->dist_accum >= stride && !in_dense_center)
+							{
+								float tx = dx / hdist;
+								float ty = dy / hdist;
+								float lx = -ty;
+								float ly = tx;
+								float side = (actor->step_parity & 1u) ? -1.0f : 1.0f;
+								float nx = actor->puddle_normal[0];
+								float ny = actor->puddle_normal[1];
+								float nz = actor->puddle_normal[2];
+								unsigned int flags;
+								unsigned int seed;
+
+								/* Adapt footprint normal to terrain slope from step delta */
+								if (fabsf(dz) < 0.45f * hdist)
+								{
+									float slope = -dz / hdist;
+									nx = tx * slope;
+									ny = ty * slope;
+									nz = 1.0f;
+								}
+								flags = (actor->species & 255u) | WORLD_RT_BLOOD_FLAG_BOOTPRINT;
+								if (actor->step_parity & 1u)
+									flags |= WORLD_RT_BLOOD_FLAG_BOOT_RIGHT;
+								seed = ((unsigned int)iterator.index * 2654435761u) ^
+									((++blood_track_seq) * 2246822519u);
+
+								blood_track_emit(
+									pos.x + lx * (0.055f * side),
+									pos.y + ly * (0.055f * side),
+									pos.z,
+									nx, ny, nz,
+									tx, ty, 0.0f,
+									boot_r, 1.0f, 0.22f,
+									actor->wetness * 0.90f,
+									flags, seed);
+
+								actor->step_parity ^= 1u;
+								actor->dist_accum -= stride;
+								if (actor->dist_accum > stride)
+									actor->dist_accum = 0.0f;
+								actor->wetness *= 0.80f;
+								if (actor->wetness <= 0.10f)
+									actor->wetness = 0.0f;
+							}
+						}
+					}
+				}
+				else if (type == _object_type_vehicle)
+				{
+					static const float hog_wf[4] = { 0.82f, 0.82f, -0.82f, -0.82f };
+					static const float hog_wl[4] = { 0.56f, -0.56f, 0.56f, -0.56f };
+					static const float tank_wf[4] = { 1.25f, 1.25f, -1.25f, -1.25f };
+					static const float tank_wl[4] = { 0.92f, -0.92f, 0.92f, -0.92f };
+					float const *wf;
+					float const *wl;
+					float up_off, tire_r, tire_aspect, step_len, slab, decay;
+					int is_local_veh = (local_vehicle != NONE && iterator.index == local_vehicle);
+					int vclass;
+					char const *tname;
+					real_vector3d fwd = obj->object.forward;
+					real_vector3d up_in = obj->object.up;
+					real_vector3d left, up;
+					float flen, llen, ulen;
+					int wheels_down;
+					struct blood_track_actor *actor;
+					int w;
+
+					if (!is_local_veh)
+					{
+						if (dist_sq > BLOOD_TRACK_RANGE_SQ)
+							continue;
+						if (TEST_FLAG(obj->object.flags, _object_invisible_bit))
+							continue;
+					}
+
+					tname = obj->definition_index != NONE ? tag_get_name(obj->definition_index) : NULL;
+					vclass = blood_track_classify_vehicle(tname);
+					if (vclass == 0)
+						continue;
+
+					/* Orthonormal chassis basis (forward, left, up) */
+					flen = sqrtf(fwd.i * fwd.i + fwd.j * fwd.j + fwd.k * fwd.k);
+					if (flen > 1.0e-4f)
+					{
+						fwd.i /= flen;
+						fwd.j /= flen;
+						fwd.k /= flen;
+					}
+					else
+					{
+						fwd.i = 1.0f;
+						fwd.j = 0.0f;
+						fwd.k = 0.0f;
+					}
+					left.i = up_in.j * fwd.k - up_in.k * fwd.j;
+					left.j = up_in.k * fwd.i - up_in.i * fwd.k;
+					left.k = up_in.i * fwd.j - up_in.j * fwd.i;
+					llen = sqrtf(left.i * left.i + left.j * left.j + left.k * left.k);
+					if (llen > 1.0e-4f)
+					{
+						left.i /= llen;
+						left.j /= llen;
+						left.k /= llen;
+					}
+					else
+					{
+						float hlen = sqrtf(fwd.i * fwd.i + fwd.j * fwd.j);
+						if (hlen > 1.0e-4f)
+						{
+							left.i = -fwd.j / hlen;
+							left.j = fwd.i / hlen;
+							left.k = 0.0f;
+						}
+						else
+						{
+							left.i = 0.0f;
+							left.j = 1.0f;
+							left.k = 0.0f;
+						}
+					}
+					up.i = fwd.j * left.k - fwd.k * left.j;
+					up.j = fwd.k * left.i - fwd.i * left.k;
+					up.k = fwd.i * left.j - fwd.j * left.i;
+					ulen = sqrtf(up.i * up.i + up.j * up.j + up.k * up.k);
+					if (ulen > 1.0e-4f)
+					{
+						up.i /= ulen;
+						up.j /= ulen;
+						up.k /= ulen;
+					}
+					else
+					{
+						up.i = 0.0f;
+						up.j = 0.0f;
+						up.k = 1.0f;
+					}
+
+					wheels_down = (TEST_FLAG(obj->object.flags, _object_on_ground_bit) && up.k > 0.25f) ? 1 : 0;
+					if (vclass == 1)
+					{
+						wf = hog_wf;
+						wl = hog_wl;
+						up_off = -0.44f;
+						tire_r = 0.075f;
+						tire_aspect = 1.85f;
+						step_len = 0.18f;
+						slab = 0.24f;
+						decay = 0.91f;
+					}
+					else
+					{
+						wf = tank_wf;
+						wl = tank_wl;
+						up_off = -0.50f;
+						tire_r = 0.115f;
+						tire_aspect = 1.65f;
+						step_len = 0.22f;
+						slab = 0.26f;
+						decay = 0.92f;
+					}
+
+					actor = blood_track_actor_find(iterator.index, 0);
+					for (w = 0; w < 4; w++)
+					{
+						float wx = pos.x + wf[w] * fwd.i + wl[w] * left.i + up_off * up.i;
+						float wy = pos.y + wf[w] * fwd.j + wl[w] * left.j + up_off * up.j;
+						float wz = pos.z + wf[w] * fwd.k + wl[w] * left.k + up_off * up.k;
+						unsigned int p_species = 0u;
+						int hit_puddle = 0;
+
+						if (wheels_down && base_count > 0u)
+						{
+							hit_puddle = blood_track_find_puddle(
+								decals, base_count,
+								wx, wy, wz,
+								0.95f, tire_r, 0.45f,
+								&p_species, NULL, NULL);
+							/* Anti-tunneling midpoint soak check for fast vehicles */
+							if (!hit_puddle && actor && actor->wheel_prev_valid[w])
+							{
+								float mx = 0.5f * (wx + actor->wheel_prev[w][0]);
+								float my = 0.5f * (wy + actor->wheel_prev[w][1]);
+								float mz = 0.5f * (wz + actor->wheel_prev[w][2]);
+								hit_puddle = blood_track_find_puddle(
+									decals, base_count,
+									mx, my, mz,
+									0.95f, tire_r, 0.45f,
+									&p_species, NULL, NULL);
+							}
+							if (hit_puddle)
+							{
+								actor = blood_track_actor_find(iterator.index, 1);
+								if (actor)
+								{
+									actor->is_vehicle = vclass;
+									actor->wheel_wet[w] = 1.0f;
+									actor->wheel_species[w] = p_species;
+								}
+							}
+						}
+
+						if (!actor)
+							continue;
+						actor->last_frame = blood_track_frame;
+
+						if (!wheels_down)
+						{
+							actor->wheel_prev_valid[w] = 0;
+							actor->wheel_anchor_valid[w] = 0;
+							continue;
+						}
+						if (!actor->wheel_prev_valid[w])
+						{
+							actor->wheel_prev[w][0] = wx;
+							actor->wheel_prev[w][1] = wy;
+							actor->wheel_prev[w][2] = wz;
+							actor->wheel_prev_valid[w] = 1;
+							actor->wheel_anchor[w][0] = wx;
+							actor->wheel_anchor[w][1] = wy;
+							actor->wheel_anchor[w][2] = wz;
+							actor->wheel_anchor_valid[w] = 1;
+							actor->wheel_phase[w] = (float)w * 0.37f * tire_r;
+							continue;
+						}
+
+						{
+							float fdx = wx - actor->wheel_prev[w][0];
+							float fdy = wy - actor->wheel_prev[w][1];
+							float fdz = wz - actor->wheel_prev[w][2];
+							float fhdist = sqrtf(fdx * fdx + fdy * fdy);
+
+							actor->wheel_prev[w][0] = wx;
+							actor->wheel_prev[w][1] = wy;
+							actor->wheel_prev[w][2] = wz;
+
+							if (fhdist > 2.5f || fabsf(fdz) > 0.55f)
+							{
+								actor->wheel_anchor[w][0] = wx;
+								actor->wheel_anchor[w][1] = wy;
+								actor->wheel_anchor[w][2] = wz;
+								actor->wheel_anchor_valid[w] = 1;
+								continue;
+							}
+
+							if (!actor->wheel_anchor_valid[w])
+							{
+								actor->wheel_anchor[w][0] = wx;
+								actor->wheel_anchor[w][1] = wy;
+								actor->wheel_anchor[w][2] = wz;
+								actor->wheel_anchor_valid[w] = 1;
+								continue;
+							}
+
+							if (actor->wheel_wet[w] > 0.08f)
+							{
+								float adx = wx - actor->wheel_anchor[w][0];
+								float ady = wy - actor->wheel_anchor[w][1];
+								float adz = wz - actor->wheel_anchor[w][2];
+								float seg_dist = sqrtf(adx * adx + ady * ady + adz * adz);
+
+								if (seg_dist >= step_len)
+								{
+									int n_steps = (int)(seg_dist / step_len);
+									int s;
+									float sub_len;
+									float tx = adx / seg_dist;
+									float ty = ady / seg_dist;
+									float tz = adz / seg_dist;
+									float nx = up.k > 0.55f ? up.i : 0.0f;
+									float ny = up.k > 0.55f ? up.j : 0.0f;
+									float nz = up.k > 0.55f ? up.k : 1.0f;
+									unsigned int wheel_id = (((unsigned int)iterator.index * 5u + (unsigned int)w) & 255u) << 16u;
+
+									if (n_steps < 1)
+										n_steps = 1;
+									if (n_steps > 4)
+										n_steps = 4;
+									sub_len = seg_dist / (float)n_steps;
+
+									for (s = 0; s < n_steps && actor->wheel_wet[w] > 0.08f; s++)
+									{
+										float frac = ((float)s + 0.5f) / (float)n_steps;
+										float cx = actor->wheel_anchor[w][0] + adx * frac;
+										float cy = actor->wheel_anchor[w][1] + ady * frac;
+										float cz = actor->wheel_anchor[w][2] + adz * frac;
+										float mid_phase_r = (actor->wheel_phase[w] + 0.5f * sub_len) / tire_r;
+										unsigned int phase_u;
+										unsigned int seed;
+
+										mid_phase_r -= 64.0f * floorf(mid_phase_r * (1.0f / 64.0f));
+										if (mid_phase_r < 0.0f)
+											mid_phase_r += 64.0f;
+										phase_u = (unsigned int)(mid_phase_r * 1024.0f) & 65535u;
+										seed = wheel_id | phase_u;
+
+										blood_track_emit(
+											cx, cy, cz,
+											nx, ny, nz,
+											tx, ty, tz,
+											tire_r, tire_aspect, slab,
+											actor->wheel_wet[w] * 0.92f,
+											(actor->wheel_species[w] & 255u) | WORLD_RT_BLOOD_FLAG_TIRE,
+											seed);
+
+										actor->wheel_phase[w] += sub_len;
+										if (actor->wheel_phase[w] >= 64.0f * tire_r)
+											actor->wheel_phase[w] -= 64.0f * tire_r * floorf(actor->wheel_phase[w] / (64.0f * tire_r));
+										actor->wheel_wet[w] *= decay;
+									}
+									if (actor->wheel_wet[w] <= 0.08f)
+										actor->wheel_wet[w] = 0.0f;
+									actor->wheel_anchor[w][0] = wx;
+									actor->wheel_anchor[w][1] = wy;
+									actor->wheel_anchor[w][2] = wz;
+								}
+							}
+							else
+							{
+								actor->wheel_anchor[w][0] = wx;
+								actor->wheel_anchor[w][1] = wy;
+								actor->wheel_anchor[w][2] = wz;
+							}
+						}
+					}
+				}
+			}
+
+			/* Release stale or long-dry actor slots */
+			for (i = 0u; i < BLOOD_TRACK_ACTORS_MAX; i++)
+			{
+				if (blood_track_actors[i].object_index == NONE)
+					continue;
+				if ((blood_track_frame - blood_track_actors[i].last_frame) > 180ul ||
+					(!blood_track_actor_is_wet(&blood_track_actors[i]) &&
+					 (blood_track_frame - blood_track_actors[i].last_frame) > 30ul))
+				{
+					blood_track_actors[i].object_index = NONE;
+				}
+			}
+		}
+	}
+
+	/* Append active persistent tracks after combat blood puddles */
+	out_count = base_count < maximum ? base_count : maximum;
+	for (i = 0u; i < BLOOD_TRACK_RING_MAX && out_count < maximum; i++)
+	{
+		unsigned int idx = (blood_track_head + i) % BLOOD_TRACK_RING_MAX;
+		struct blood_track_slot const *s = &blood_track_ring[idx];
+
+		if (!s->active || s->decal.intensity <= 0.015f)
+			continue;
+		decals[out_count++] = s->decal;
+	}
+	return out_count;
+}
+#endif

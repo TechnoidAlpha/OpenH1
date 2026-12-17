@@ -739,7 +739,7 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 void world_rt_source_vol_effects_reset(void);
 /* world-space path-traced PBR fluid blood decals (xgpu_stream.h's
 XGPU_WORLD_AO_MESH_BLOOD_DECALS, struct xgpu_world_rt_blood_decal) */
-#define WORLD_RT_BLOOD_DECALS 256u
+#define WORLD_RT_BLOOD_DECALS 512u
 enum
 {
 	WORLD_RT_BLOOD_HUMAN = 0u,
@@ -751,6 +751,9 @@ enum
 	WORLD_RT_BLOOD_JACKAL = 6u
 };
 #define WORLD_RT_BLOOD_FLAG_SMEAR (1u << 8)
+#define WORLD_RT_BLOOD_FLAG_BOOTPRINT (1u << 9)
+#define WORLD_RT_BLOOD_FLAG_BOOT_RIGHT (1u << 10)
+#define WORLD_RT_BLOOD_FLAG_TIRE (1u << 11)
 struct world_rt_blood_decal
 {
 	float pos[3];

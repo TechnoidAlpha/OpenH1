@@ -2496,9 +2496,9 @@ struct xgpu_world_rt_sky_atmo
 };
 /* (_BLOOD_DECALS, id 0): world-space path-traced PBR fluid blood decals
 (struct xgpu_world_rt_blood_decal, 64 bytes = 4 * vec4, std430; up to
-XGPU_WORLD_RT_BLOOD_DECALS active splatters/smears per frame) */
+XGPU_WORLD_RT_BLOOD_DECALS active splatters/smears/bootprints/tire tracks per frame) */
 #define XGPU_WORLD_AO_MESH_BLOOD_DECALS 20u
-#define XGPU_WORLD_RT_BLOOD_DECALS 256u
+#define XGPU_WORLD_RT_BLOOD_DECALS 512u
 struct xgpu_world_rt_blood_decal
 {
 	float pos[3];
