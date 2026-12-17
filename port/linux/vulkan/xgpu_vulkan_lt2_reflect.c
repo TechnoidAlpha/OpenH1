@@ -513,7 +513,8 @@ void xgpu_vulkan_lt2_reflect_post_rr(const float jitter[2], uint32_t render_w, u
 {
 	if (!reflect.kept_valid || reflect.kept_frame != xgpu_vulkan_frame_number())
 		return;
-	if (reflect.kept_pt_mode)
+	/* pt_mode 3 (pure linear HDR end-to-end) remains 3 post-RR; legacy pre-RR mode 2 steps to 1. */
+	if (reflect.kept_pt_mode == 2)
 		reflect.kept_pt_mode = 1;
 	reflect.kept_jitter_ndc[0] = jitter && render_w ? 2.0f * jitter[0] / (float)render_w : 0.0f;
 	reflect.kept_jitter_ndc[1] = jitter && render_h ? 2.0f * jitter[1] / (float)render_h : 0.0f;

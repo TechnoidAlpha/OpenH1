@@ -279,6 +279,9 @@ struct stream_target
 	/* its colour's XGPU_VULKAN_FORMAT_* (display.hdr's back buffer:
 	RGBA16F, read where it is drawn) */
 	uint8_t format;
+	/* Layer 3 Phase 1: 1 while this RGBA16F target holds pure linear HDR
+	radiance (post-RR transparents & RT glass/water before stream_tone_map) */
+	uint8_t pt_linear;
 	/* counts the draws and clears into it */
 	uint32_t written;
 	/* (a depth target) a copy of its depth for the draws that sample it
@@ -312,8 +315,9 @@ struct variant
 	uint16_t integer_attributes;
 	uint8_t border[4];
 	/* (light_transport: the light-transport pass on, xgpu_vulkan_lt_mode:
-	the shaders made again as it is turned on or off) */
-	uint8_t foveated, light_transport;
+	the shaders made again as it is turned on or off; linear_target: Layer 3
+	Phase 1 XGPU_SPIRV_LINEAR_* mode for pure linear HDR 3D transparents) */
+	uint8_t foveated, light_transport, linear_target;
 };
 
 /* the most world pipelines waiting for their shaders, and the most made a
@@ -573,7 +577,32 @@ static struct
 	logged, the folder the shader modules are written into (NULL: none) */
 	int statistics;
 	const char *shader_folder;
+	/* Layer 3 Phase 1: 1 between pure-linear DLSS-RR upscale and stream_tone_map */
+	int pt_linear_3d;
 } stream;
+
+/* Layer 3 Phase 1: separate pipeline cache for pure-linear 3D transparent draws so
+ * pipelines shared with classic/prepass or post-tonemap sRGB HUD never evict each other. */
+static struct
+{
+	struct stream_pipeline *entries;
+	struct xgpu_stream_pipeline_define *definitions;
+} pt_linear;
+
+static int pt_linear_tables(void)
+{
+	if (pt_linear.entries)
+		return 1;
+	pt_linear.entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*pt_linear.entries));
+	pt_linear.definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*pt_linear.definitions));
+	if (pt_linear.entries && pt_linear.definitions)
+		return 1;
+	free(pt_linear.entries);
+	free(pt_linear.definitions);
+	pt_linear.entries = NULL;
+	pt_linear.definitions = NULL;
+	return 0;
+}
 
 /* display.ambient_occlusion "world" found once a pixel (xgpu_stream.h's
 WORLD_AO_PREPASS): the pre-pass is drawing (into inputs and depth, its own
@@ -2272,7 +2301,11 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 			target_get(stream.depth)->stencil_clears++;
 	}
 	if (target_get(stream.color))
+	{
 		target_get(stream.color)->written++;
+		if (parts & XGPU_VULKAN_CLEAR_COLOR)
+			target_get(stream.color)->pt_linear = 0;
+	}
 	if ((parts & XGPU_VULKAN_CLEAR_DEPTH) && target_get(stream.depth))
 	{
 		struct stream_target *depth = target_get(stream.depth), *color = target_get(stream.color);
@@ -2347,6 +2380,7 @@ static void stream_clear_target(void *context, const struct xgpu_stream_clear_ta
 	glass_batch_flush();
 	coalesced_draw_flush();
 	target->written++;
+	target->pt_linear = 0;
 	/* (not while preparing, as stream_clear) */
 	if (stream.preparing)
 		return;
@@ -3237,6 +3271,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 	options.motion = (motion.making != 0 || prepass.motion_making || material.making) && !decal.making;
 	/* (the light-transport pass: its surfaces and twins, its light model) */
 	options.light_transport = variant->light_transport;
+	options.linear_target = variant->linear_target;
 	/* (display.rt_reflections: rt_reflection_of) */
 	entry->rt_reflection = rt_reflection_of(key, lighting, &options.world_position_input,
 		&options.world_position_projected);
@@ -4486,6 +4521,63 @@ static void surface_synth_before_bake(void)
 	coalesced_draw_flush();
 }
 
+static uint8_t pt_linear_mode_for_draw(int sky_planet)
+{
+	struct stream_target *color_target;
+	const struct xgpu_stream_pipeline_key *key;
+	int reads_linear_target = 0, s, hdr_blends;
+	uint8_t b_on, b_op, b_src, b_dst;
+
+	if (!stream.pt_linear_3d || stream.preparing || prepass.drawing || material.drawing ||
+		material.check_drawing || decal.drawing || glass.drawing || sky.capturing || sky_planet ||
+		!stream.definition)
+		return XGPU_SPIRV_LINEAR_NONE;
+	color_target = target_get(stream.color);
+	if (!color_target || color_target->depth || !color_target->image)
+		return XGPU_SPIRV_LINEAR_NONE;
+	for (s = 0; s < 4; s++)
+	{
+		if (stream.stages[s].stage.source == _source_target)
+		{
+			struct stream_target *src = target_get(stream.stages[s].stage.target);
+
+			if (src && src->pt_linear)
+			{
+				reads_linear_target = 1;
+				break;
+			}
+		}
+	}
+	if (color_target->format != XGPU_VULKAN_FORMAT_RGBA16F)
+	{
+		color_target->pt_linear = 0;
+		/* Active camo step 1: copying linear HDR primary target into 8-bit scratch target. */
+		return reads_linear_target ? XGPU_SPIRV_LINEAR_ENCODE : XGPU_SPIRV_LINEAR_NONE;
+	}
+	if (reads_linear_target)
+	{
+		color_target->pt_linear = 1;
+		return XGPU_SPIRV_LINEAR_SCREEN;
+	}
+	if (!color_target->pt_linear)
+		return XGPU_SPIRV_LINEAR_NONE;
+	key = &stream.definition->key;
+	hdr_blends = stream.capabilities.color_read && XGPU_HDR_SHADER_BLENDS(key->pixel.hdr) &&
+		!XGPU_HDR_IS_FLARE(key->pixel.hdr);
+	b_on = hdr_blends ? 1 : stream.pipeline.blend;
+	b_op = hdr_blends ? (uint8_t)XGPU_HDR_BLEND_OPERATION(key->pixel.hdr) : stream.pipeline.blend_operation;
+	b_src = hdr_blends ? (uint8_t)XGPU_HDR_BLEND_SOURCE(key->pixel.hdr) : stream.pipeline.blend_source;
+	b_dst = hdr_blends ? (uint8_t)XGPU_HDR_BLEND_DESTINATION(key->pixel.hdr) : stream.pipeline.blend_destination;
+	if (b_on && b_op == XGPU_BLEND_ADD)
+	{
+		if (b_src == XGPU_BLEND_DESTINATION_COLOR && b_dst == XGPU_BLEND_SOURCE_COLOR)
+			return XGPU_SPIRV_LINEAR_DOUBLE_MUL;
+		if (b_src == XGPU_BLEND_ONE && b_dst == XGPU_BLEND_ONE_MINUS_SOURCE_ALPHA)
+			return XGPU_SPIRV_LINEAR_PREMULT;
+	}
+	return XGPU_SPIRV_LINEAR_RGB;
+}
+
 static int draw_pipeline(const struct draw_input *input, int apart)
 {
 	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
@@ -4498,6 +4590,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	struct xgpu_vulkan_dynamic_state split_dynamic;
 	uint32_t index, attempt;
 	int motion_drawn, motion_writes, sky_planet, previous_constants, made, split, first_person;
+	int use_pt_linear_table = 0;
+	uint8_t pt_linear_mode = XGPU_SPIRV_LINEAR_NONE;
 	struct xgpu_vulkan_image *sky_planet_baked = NULL;
 	double traced;
 
@@ -4693,22 +4787,35 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	motion_writes = !sky_planet && motion_drawn && motion_writer(stream.definition) && motion_tables();
 	if (motion.drawn_dirty && !motion_writes && !motion.prepare_variant)
 		motion_drawn = 0;
+	pt_linear_mode = pt_linear_mode_for_draw(sky_planet);
+	use_pt_linear_table = !decal.drawing && !glass.drawing && !material.check_drawing &&
+		!material.drawing && !prepass.drawing && !sky_planet && !motion_writes &&
+		pt_linear_mode != XGPU_SPIRV_LINEAR_NONE && pt_linear_tables();
 	entry = decal.drawing ? decal.drawing : glass.drawing ? glass.drawing : material.check_drawing ? material.check_drawing :
 		material.drawing ? material.drawing :
 		prepass.drawing ? prepass.drawing :
 		sky_planet ? &sky.planet_entries[stream.pipeline_id] :
-		motion_writes ? &motion.entries[stream.pipeline_id] : &stream.pipelines[stream.pipeline_id];
+		motion_writes ? &motion.entries[stream.pipeline_id] :
+		use_pt_linear_table ? &pt_linear.entries[stream.pipeline_id] :
+		&stream.pipelines[stream.pipeline_id];
 	variant_current(&stream.definition->key, &variant);
 	variant.integer_attributes = stream.definition->key.immediate ? 0 : input->integers;
+	variant.linear_target = pt_linear_mode;
 	/* (the material check's classic: the classic renderer's shaders) */
 	if (material.check_drawing)
 		variant.light_transport = 0;
-	if (apart && (entry->state != XGPU_STREAM_PIPELINE_MADE || memcmp(&entry->variant, &variant, sizeof(variant)) ||
+	if (apart && pt_linear_mode == XGPU_SPIRV_LINEAR_NONE &&
+		(entry->state != XGPU_STREAM_PIPELINE_MADE || memcmp(&entry->variant, &variant, sizeof(variant)) ||
 		(motion_writes && memcmp(&motion.definitions[stream.pipeline_id], stream.definition, sizeof(*stream.definition)))))
 		return 0;
 	if (motion_writes && memcmp(&motion.definitions[stream.pipeline_id], stream.definition, sizeof(*stream.definition)))
 	{
 		motion.definitions[stream.pipeline_id] = *stream.definition;
+		memset(entry, 0, sizeof(*entry));
+	}
+	if (use_pt_linear_table && memcmp(&pt_linear.definitions[stream.pipeline_id], stream.definition, sizeof(*stream.definition)))
+	{
+		pt_linear.definitions[stream.pipeline_id] = *stream.definition;
 		memset(entry, 0, sizeof(*entry));
 	}
 	motion.making = motion_writes;
@@ -4789,6 +4896,16 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	pipeline.color_read = pipeline.color_format == XGPU_VULKAN_FORMAT_RGBA16F && stream.capabilities.color_read &&
 		XGPU_HDR_SHADER_BLENDS(stream.definition->key.pixel.hdr);
 	pipeline.color_store = pipeline.color_read && entry->interlocked;
+	/* Layer 3 Phase 1: linearize 2x double-multiply (DST_COLOR / SRC_COLOR) via
+	 * src = pow(2*c, 2.2) with hardware blend ZERO / SRC_COLOR -> dst * pow(2*c, 2.2). */
+	if (pt_linear_mode == XGPU_SPIRV_LINEAR_DOUBLE_MUL && !pipeline.color_read && pipeline.blend &&
+		pipeline.blend_operation == XGPU_BLEND_ADD &&
+		pipeline.blend_source == XGPU_BLEND_DESTINATION_COLOR &&
+		pipeline.blend_destination == XGPU_BLEND_SOURCE_COLOR)
+	{
+		pipeline.blend_source = XGPU_BLEND_ZERO;
+		pipeline.blend_destination = XGPU_BLEND_SOURCE_COLOR;
+	}
 	if (sky_planet)
 	{
 		pipeline.color_read = pipeline.color_store = 0;
@@ -4987,7 +5104,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 				(void)xgpu_vulkan_pipeline_prepare(&sample_pipe);
 			}
 		}
-		else if (stream.world_now || frames_fixed() || sky_planet || sky.early_z || decal.blood_drawing || material.terrain_active)
+		else if (stream.world_now || frames_fixed() || sky_planet || sky.early_z || decal.blood_drawing ||
+			material.terrain_active || pt_linear_mode != XGPU_SPIRV_LINEAR_NONE)
 			draw.pipeline = xgpu_vulkan_pipeline(&pipeline);
 		else if (apart)
 			draw.pipeline = xgpu_vulkan_pipeline_ready(&pipeline);
@@ -9183,6 +9301,13 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 
 				memcpy(vertex->middle, record->halos[halo * 2], sizeof(vertex->middle));
 				memcpy(vertex->color, record->halos[halo * 2 + 1], sizeof(vertex->color));
+				if (stream.pt_linear_3d && color->pt_linear)
+				{
+					int c;
+
+					for (c = 0; c < 3; c++)
+						vertex->color[c] = vertex->color[c] > 0.0f ? powf(vertex->color[c], 2.2f) : 0.0f;
+				}
 				vertex->corner[0] = corners[corner][0];
 				vertex->corner[1] = corners[corner][1];
 			}
@@ -10292,6 +10417,9 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 			}
 			xgpu_vulkan_framegen_view_redrawn(target->image);
 		}
+		stream.pt_linear_3d = 0;
+		if (target)
+			target->pt_linear = 0;
 		return;
 	}
 	/* (the previous frame's registers this frame's, from the first: the
@@ -10518,10 +10646,25 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		xgpu_vulkan_lt2_upscaler_seen();
 		/* Overlap volumetric air RT queries on vk.async_queue with DLSS-RR or FSR 4. */
 		xgpu_vulkan_lt2_air_async_kick();
-		if (pass.technique == 2)
-			(void)xgpu_vulkan_dlss_upscale((int)pass.window, &frame);
-		else
-			(void)xgpu_vulkan_fsr_upscale((int)pass.window, &frame);
+		{
+			int upscale_rc = 0;
+
+			if (pass.technique == 2)
+				upscale_rc = xgpu_vulkan_dlss_upscale((int)pass.window, &frame);
+			else
+				(void)xgpu_vulkan_fsr_upscale((int)pass.window, &frame);
+			if (pass.technique == 2 && upscale_rc == 2 &&
+				destination->format == XGPU_VULKAN_FORMAT_RGBA16F)
+			{
+				destination->pt_linear = 1;
+				stream.pt_linear_3d = 1;
+			}
+			else
+			{
+				destination->pt_linear = 0;
+				stream.pt_linear_3d = 0;
+			}
+		}
 		/* (display.frame_generation: the view's depth, motion and camera,
 		and the back buffer before the HUD, xgpu_vulkan_framegen.c) */
 		{
@@ -12243,6 +12386,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 
 		material.walk_depth = 0;
 		material.walk_depth_image = NULL;
+		stream.pt_linear_3d = 0;
 		material.models_seen = 0;
 		material.prepass_motion_ready = motion.on;
 		material.models_motion_skipped = 0;
@@ -13060,6 +13204,9 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 		if (!sun_tone_mapped)
 			xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr, paper_nits);
 	}
+	/* Quarantine post-tonemap draws (sniper scope, night vision, HUD, reticle, menus, Bink) in sRGB. */
+	stream.pt_linear_3d = 0;
+	target->pt_linear = 0;
 	/* (display.frame_generation's frame before its HUD: the tone mapped
 	view once its lens flares are added over it, XGPU_MOTION_NONE_VIEW_DRAWN) */
 	/* (the stream's targets again: the same, so that the pass goes on) */
@@ -13205,6 +13352,9 @@ static void stream_frame_end(void *context)
 	motion.drawn_dirty = 0;
 	motion.drawn_written = 0;
 	motion.drawn_target_image = NULL;
+	stream.pt_linear_3d = 0;
+	if (back_buffer)
+		back_buffer->pt_linear = 0;
 	decal_compose_again();
 	decal_run_end();
 	world_make_some();

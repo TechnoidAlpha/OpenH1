@@ -1221,6 +1221,8 @@ static int lt2_kernel_index(const char *kernel, int make)
 		lt2_stage_wave32_setup(base_name, &info.stage, &sg_info);
 		if (has_spec)
 		{
+			memset(&spec_entry, 0, sizeof(spec_entry));
+			memset(&spec_info, 0, sizeof(spec_info));
 			spec_entry.constantID = 0u;
 			spec_entry.offset = 0u;
 			spec_entry.size = sizeof(spec_flags);
@@ -1288,6 +1290,8 @@ static void *lt2_kernels_making(void *unused)
 		lt2_stage_wave32_setup(base_name, &info.stage, &sg_info);
 		if (has_spec)
 		{
+			memset(&spec_entry, 0, sizeof(spec_entry));
+			memset(&spec_info, 0, sizeof(spec_info));
 			spec_entry.constantID = 0u;
 			spec_entry.offset = 0u;
 			spec_entry.size = sizeof(spec_flags);
@@ -1479,6 +1483,8 @@ static void *lt2_prepare_worker(void *argument)
 
 			if (has_spec)
 			{
+				memset(&spec_entry, 0, sizeof(spec_entry));
+				memset(&spec_info, 0, sizeof(spec_info));
 				spec_entry.constantID = 0u;
 				spec_entry.offset = 0u;
 				spec_entry.size = sizeof(spec_flags);
@@ -3564,8 +3570,13 @@ void xgpu_vulkan_lt2_prepare(void)
 	pt_on = xgpu_vulkan_pt_on();
 	sources_only = xgpu_vulkan_pt_sources_only();
 	rr_capable = pt.rr && xgpu_vulkan_dlss_rr_available();
+	/* Initialize hardware SER before pt_registry_prepare() so SER-bypassed compute
+	   bounce shaders (shade_model x4, shade_bsp x4, trace_posfetch) are not compiled. */
+	if (pt_on && pt.wavefront && lt2_make())
+		(void)lt2_ser_ensure();
 	pt_registry_prepare(pt_on, pt.wavefront, rr_capable, xgpu_vulkan_prefer_wave32(),
-		pt.ray_sort_on, pt.fused_di_on, pt.restir_gi_on || pt.restir_spec_on, pt.sharc_on, sources_only);
+		pt.ray_sort_on, pt.fused_di_on, pt.restir_gi_on || pt.restir_spec_on, pt.sharc_on,
+		sources_only, lt2.ser_ready);
 	if (pt_on && !pt.wavefront)
 	{
 		if (pt.feedback_mode)
@@ -3607,8 +3618,6 @@ void xgpu_vulkan_lt2_prepare(void)
 	lt2_prepare_batch.batching = 0;
 	lt2_prepare_batch_start();
 	/* Prepare non-LT2-batch pipelines upfront so gameplay never stalls on first use. */
-	if (pt_on && pt.wavefront && lt2_make())
-		(void)lt2_ser_ensure();
 	if (rr_capable)
 		(void)xgpu_vulkan_dlss_rr_prepare();
 	xgpu_vulkan_exposure_prepare();
@@ -5640,6 +5649,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		guides.hit_distance = pt.rr_guides[3];
 		guides.linear_depth = pt.rr_depth;
 		guides.pre_transp = pt.composed_in_lt2 ? pt.rr_pre_transp : NULL;
+		if (frame->common && (frame->common->sky[1] & 1u) != 0u && pt.composed_in_lt2)
+			guides.linear_output = 2;
+		else
 		{
 			const char *lin_env = getenv("HALO_PT_LINEAR_RR_OUT");
 			guides.linear_output = (!pt.reference && !(lin_env && !strcmp(lin_env, "0"))) ? 1 : 0;
@@ -5734,6 +5746,27 @@ static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame, int read_flags
 	memcpy(guides.rectangle, params.full, sizeof(guides.rectangle));
 	guides.reset = frame->cut;
 	xgpu_vulkan_dlss_pt_frame(&guides);
+	return 1;
+}
+
+static int pt_linear_hdr_env_on(void)
+{
+	const char *lin = getenv("HALO_PT_LINEAR_HDR");
+	const char *post_rr = getenv("HALO_PT_POST_RR_TRANSPARENTS");
+	const char *fused = getenv("HALO_PT_FUSED_COMPOSE");
+	const char *skip_tm = getenv("HALO_TONE_MAP_SKIP");
+	const char *hl = getenv("HALO_LT2_HIGHLIGHT_VIEW");
+
+	if (lin && !strcmp(lin, "0"))
+		return 0;
+	if (post_rr && !strcmp(post_rr, "0"))
+		return 0;
+	if (fused && !strcmp(fused, "0"))
+		return 0;
+	if (skip_tm && !strcmp(skip_tm, "1"))
+		return 0;
+	if (hl && atoi(hl) != 0)
+		return 0;
 	return 1;
 }
 
@@ -6022,6 +6055,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		int air_deferred = path_traced && xgpu_vulkan_lt2_bake_lattice();
 		int pt_rr = path_traced && pt.rr && !photo_active &&
 			xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
+		int pt_linear_hdr = 0;
+		int wf_rr_guides = 0;
 
 		if (async_on)
 			lt2_async_log_once();
@@ -6058,7 +6093,27 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_META, lt2.meta);
 		if (path_traced && !photo_accum && pt.wavefront && !pt.reference && pt.bounces == 1 && !pt.feedback_mode &&
 			!pt.native_width && pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice())
-			(void)pt_wavefront_ensure_images(&frame, pt_rr, NULL, NULL, NULL, NULL);
+			(void)pt_wavefront_ensure_images(&frame, pt_rr, &wf_rr_guides, NULL, NULL, NULL);
+		/* Layer 3 Phase 1: Pure linear HDR end-to-end (Wavefront PT compose -> native
+		 * linear DLSS-RR -> pure linear RT glass/water -> linear D3D8 3D transparents ->
+		 * single clean tonemap). Encoded in common.sky[1] (bit 0 = pt_linear, bit 1 =
+		 * sky_already_linear) before lt2_sky_compose and wavefront compose execute. */
+		if (pt_rr && wf_rr_guides && pt.wavefront && !pt.reference && !photo_accum && pt.bounces == 1 &&
+			frame.scale == 1 && !pt.feedback_mode && !pt.native_width && pt.samples <= 3 &&
+			xgpu_vulkan_lt2_bake_lattice() && !xgpu_vulkan_lt_has_fog_screen() &&
+			pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
+			xgpu_vulkan_image_format(pt.compose_into) == VK_FORMAT_R16G16B16A16_SFLOAT &&
+			pt_linear_hdr_env_on())
+		{
+			const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(pt.compose_into);
+
+			if (cd && cd->width == frame.full_width && cd->height == frame.full_height)
+			{
+				pt_linear_hdr = 1;
+				common.sky[1] = 1u | (xgpu_vulkan_lt_sky_atmo_active() ? 2u : 0u);
+				memcpy(bytes, &common, sizeof(common));
+			}
+		}
 		if (pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into))
 			xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, pt.compose_into);
 		if (pt_decal_light)
@@ -6320,8 +6375,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			if (resolved)
 				lt2.light_read.light = resolved;
 			/* Keep the PT frame active for forward RT water and RT glass reflections
-			(lt2_reflect_water.comp, lt2_reflect_glass.comp, lt2_glass.comp). */
-			xgpu_vulkan_lt2_reflect_keep(&frame, rr && !resolved ? 2 : 1);
+			(lt2_reflect_water.comp, lt2_reflect_glass.comp, lt2_glass.comp).
+			pt_mode 3 = pure linear HDR end-to-end. */
+			xgpu_vulkan_lt2_reflect_keep(&frame,
+				(pt_linear_hdr && pt.composed_in_lt2 && !resolved) ? 3 : (rr && !resolved ? 2 : 1));
 			/* If this frame reused the prior frame's async air grid, snapshot CONCURRENT slots to
 			 * kick air_mark + air + sharc_resolve + next-frame regir_build together onto
 			 * vk.async_queue right before DLSS Ray Reconstruction / FSR 4 / post-FX. */

@@ -8319,11 +8319,36 @@ void xgpu_vulkan_worker_cache_destroy(VkPipelineCache cache)
 		vkDestroyPipelineCache(vk.device, cache, NULL);
 }
 
+/* External synchronization for vk.pipeline_cache: concurrent vkCreate*Pipelines
+calls hold a shared read lock (zero contention across worker threads);
+vkMergePipelineCaches and vkGetPipelineCacheData hold an exclusive write lock
+(satisfies VUID-vkMergePipelineCaches-dstCache-parameter). */
+#ifdef _WIN32
+static SRWLOCK pipeline_cache_lock = SRWLOCK_INIT;
+static void pipeline_cache_rdlock(void) { AcquireSRWLockShared(&pipeline_cache_lock); }
+static void pipeline_cache_rdunlock(void) { ReleaseSRWLockShared(&pipeline_cache_lock); }
+static void pipeline_cache_wrlock(void) { AcquireSRWLockExclusive(&pipeline_cache_lock); }
+static void pipeline_cache_wrunlock(void) { ReleaseSRWLockExclusive(&pipeline_cache_lock); }
+#else
+static pthread_rwlock_t pipeline_cache_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+static void pipeline_cache_rdlock(void) { pthread_rwlock_rdlock(&pipeline_cache_rwlock); }
+static void pipeline_cache_rdunlock(void) { pthread_rwlock_unlock(&pipeline_cache_rwlock); }
+static void pipeline_cache_wrlock(void) { pthread_rwlock_wrlock(&pipeline_cache_rwlock); }
+static void pipeline_cache_wrunlock(void) { pthread_rwlock_unlock(&pipeline_cache_rwlock); }
+#endif
+
+void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total);
+
 void xgpu_vulkan_worker_caches_merge(const VkPipelineCache *caches, uint32_t count)
 {
+	VkResult result;
+
 	if (!caches || !count || !vk.device || !vk.pipeline_cache || !vkMergePipelineCaches)
 		return;
-	if (vkMergePipelineCaches(vk.device, vk.pipeline_cache, count, caches) == VK_SUCCESS)
+	pipeline_cache_wrlock();
+	result = vkMergePipelineCaches(vk.device, vk.pipeline_cache, count, caches);
+	pipeline_cache_wrunlock();
+	if (result == VK_SUCCESS)
 		__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
 }
 
@@ -8340,8 +8365,18 @@ static void pipeline_worker_caches_merge(int reset_caches)
 	VkPipelineCache sources[PIPELINE_WORKERS_MOST];
 	int indices[PIPELINE_WORKERS_MOST];
 	uint32_t count = 0;
-	int index;
+	int index, merged;
 
+	/* Defer merge while LT2 prepare workers are actively probing vk.pipeline_cache;
+	lt2_prepare_batch_finish() triggers a cache save (and merge) once its workers join. */
+	if (reset_caches)
+	{
+		uint32_t lt2_done = 0, lt2_total = 0;
+
+		xgpu_vulkan_lt2_prepare_progress(&lt2_done, &lt2_total);
+		if (lt2_total > 0)
+			return;
+	}
 	pthread_mutex_lock(&pipeline_compiler.mutex);
 	if (pipeline_compiler.active != 0 || pipeline_compiler.claimed != pipeline_compiler.submitted)
 	{
@@ -8361,7 +8396,10 @@ static void pipeline_worker_caches_merge(int reset_caches)
 	pthread_mutex_unlock(&pipeline_compiler.mutex);
 	if (!count || !vk.device || !vk.pipeline_cache || !vkMergePipelineCaches)
 		return;
-	if (vkMergePipelineCaches(vk.device, vk.pipeline_cache, count, sources) == VK_SUCCESS)
+	pipeline_cache_wrlock();
+	merged = vkMergePipelineCaches(vk.device, vk.pipeline_cache, count, sources) == VK_SUCCESS;
+	pipeline_cache_wrunlock();
+	if (merged)
 	{
 		__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
 		if (reset_caches && vkDestroyPipelineCache && vkCreatePipelineCache)
@@ -8564,8 +8602,6 @@ changed them; a preparation the caches serve ends sooner, and shows no
 line); 0 otherwise. The loading screen's line (host_render_stream.c's
 preparation caption) */
 #define PREPARATION_PROGRESS_AFTER 0.5
-
-void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total);
 
 int xgpu_vulkan_preparation_progress(void *context, uint32_t *done, uint32_t *total)
 {
@@ -8976,7 +9012,9 @@ static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_descri
 			VkResult probe_result;
 
 			probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+			pipeline_cache_rdlock();
 			probe_result = vkCreateGraphicsPipelines(vk.device, vk.pipeline_cache, 1, &probe, NULL, &pipeline);
+			pipeline_cache_rdunlock();
 			if (probe_result == VK_SUCCESS && pipeline != VK_NULL_HANDLE)
 			{
 				*result = VK_SUCCESS;
@@ -8990,7 +9028,14 @@ static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_descri
 		/* Without pipelineCreationCacheControl, a warm shared cache must be
 		used directly so disk-cached pipelines are not recompiled. */
 		compile_cache = cache && (vk.pipeline_cache_control || !shared_has_data) ? cache : vk.pipeline_cache;
-		*result = vkCreateGraphicsPipelines(vk.device, compile_cache, 1, &info, NULL, &pipeline);
+		if (compile_cache == vk.pipeline_cache && vk.pipeline_cache)
+		{
+			pipeline_cache_rdlock();
+			*result = vkCreateGraphicsPipelines(vk.device, compile_cache, 1, &info, NULL, &pipeline);
+			pipeline_cache_rdunlock();
+		}
+		else
+			*result = vkCreateGraphicsPipelines(vk.device, compile_cache, 1, &info, NULL, &pipeline);
 		*elapsed = seconds_now() - started;
 		if (*result == VK_SUCCESS)
 		{
@@ -10921,9 +10966,15 @@ static int inspect_pass_make(void)
 	pipeline_info.stage.pName = "main";
 	pipeline_info.layout = inspect.layout;
 	/* (the module is kept: a pass made once) */
-	if (!check(vkCreateComputePipelines(vk.device, vk.pipeline_cache, 1, &pipeline_info, NULL, &inspect.pipeline),
-		"vkCreateComputePipelines (inspect)"))
-		return 0;
+	{
+		VkResult inspect_result;
+
+		pipeline_cache_rdlock();
+		inspect_result = vkCreateComputePipelines(vk.device, vk.pipeline_cache, 1, &pipeline_info, NULL, &inspect.pipeline);
+		pipeline_cache_rdunlock();
+		if (!check(inspect_result, "vkCreateComputePipelines (inspect)"))
+			return 0;
+	}
 	xgpu_vulkan_pipeline_cache_grew(1);
 	sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	sizes[0].descriptorCount = INSPECT_SETS * 2;
@@ -18533,16 +18584,25 @@ void xgpu_vulkan_pipeline_cache_save_async(void)
 	pthread_mutex_unlock(&cache_saver.lock);
 	if (vk.pipelines_made <= known_made && vk.pipelines_other <= known_other)
 		return;
+	pipeline_cache_wrlock();
 	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, NULL) != VK_SUCCESS || !size)
+	{
+		pipeline_cache_wrunlock();
 		return;
+	}
 	data = malloc(size);
 	if (!data)
+	{
+		pipeline_cache_wrunlock();
 		return;
+	}
 	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, data) != VK_SUCCESS)
 	{
+		pipeline_cache_wrunlock();
 		free(data);
 		return;
 	}
+	pipeline_cache_wrunlock();
 	pthread_mutex_lock(&cache_saver.lock);
 	if (!cache_saver.started)
 	{
@@ -18577,7 +18637,7 @@ void xgpu_vulkan_pipeline_cache_save(void)
 {
 	size_t size = 0;
 	void *data;
-	int saved = 0;
+	int got_data, saved = 0;
 
 	if (!vk.pipeline_cache || !vk.cache_path[0])
 		return;
@@ -18586,12 +18646,21 @@ void xgpu_vulkan_pipeline_cache_save(void)
 	pipeline_wait(NULL, 0);
 	if (vk.pipelines_saved == vk.pipelines_made && vk.pipelines_other_saved == vk.pipelines_other)
 		return;
+	pipeline_cache_wrlock();
 	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, NULL) != VK_SUCCESS || !size)
+	{
+		pipeline_cache_wrunlock();
 		return;
+	}
 	data = malloc(size);
 	if (!data)
+	{
+		pipeline_cache_wrunlock();
 		return;
-	if (vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, data) == VK_SUCCESS)
+	}
+	got_data = vkGetPipelineCacheData(vk.device, vk.pipeline_cache, &size, data) == VK_SUCCESS;
+	pipeline_cache_wrunlock();
+	if (got_data)
 		saved = pipeline_cache_write_file(vk.cache_path, data, size);
 	free(data);
 	if (saved)

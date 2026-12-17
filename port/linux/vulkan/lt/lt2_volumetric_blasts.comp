@@ -57,7 +57,7 @@ BlastRecord blast_load(uint idx)
         uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 1u]),
         uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 2u]));
     b.age      = uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 3u]);
-    b.radius   = uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 4u]);
+    b.radius   = clamp(uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 4u]), 0.0, 4.5);
     b.duration = uintBitsToFloat(lt2_buffers[LT2_BUFFER_FRAME].words[base + 5u]);
     b.kind     = lt2_buffers[LT2_BUFFER_FRAME].words[base + 6u];
     b.seed     = lt2_buffers[LT2_BUFFER_FRAME].words[base + 7u];
@@ -339,6 +339,40 @@ vec3 blast_scene_light(vec3 center)
     return any(isnan(total)) || any(isinf(total)) ? vec3(0.15) : total;
 }
 
+// Reject non-explosive vertical beam-emitter AOE damage columns (e.g. a30 Forerunner
+// beam emitter's `beam hit` damage_effect, which spawns a rapid vertical stack of
+// identical BLAST_KIND_FIRE records climbing +Z at the same (x, y) with identical
+// radius & duration). Real explosions never form a vertically aligned rising column
+// of identical-parameter fire blasts sharing (x, y).
+bool blast_is_beam_column(uint self_idx, BlastRecord b, uint blast_count)
+{
+    if (b.kind != BLAST_KIND_FIRE || blast_count < 2u)
+        return false;
+    uint col_matches = 0u;
+    for (uint j = 0u; j < blast_count; ++j)
+    {
+        if (j == self_idx)
+            continue;
+        BlastRecord o = blast_load(j);
+        if (o.kind != BLAST_KIND_FIRE || !(o.duration > 1.0e-3) || o.age < 0.0 || o.age >= o.duration)
+            continue;
+        if (abs(o.radius - b.radius) > 0.015 || abs(o.duration - b.duration) > 0.015)
+            continue;
+        vec2 dxy = o.pos.xy - b.pos.xy;
+        if (dot(dxy, dxy) > 0.65 * 0.65)
+            continue;
+        float dz = o.pos.z - b.pos.z;
+        if (abs(dz) > 1.0)
+        {
+            col_matches++;
+            float da = b.age - o.age;
+            if (abs(da) > 0.01 && dz * da > 0.0 && abs(dz) > 4.0 * abs(da))
+                return true;
+        }
+    }
+    return col_matches >= 2u;
+}
+
 void main()
 {
     ivec2 group_origin = own.dispatch_rect.xy + ivec2(gl_WorkGroupID.xy) * 8;
@@ -365,7 +399,8 @@ void main()
     if (tid < blast_count)
     {
         BlastRecord b = blast_load(tid);
-        if (b.duration > 1.0e-3 && b.age >= 0.0 && b.age < b.duration && b.radius > 1.0e-3)
+        if (b.duration > 1.0e-3 && b.age >= 0.0 && b.age < b.duration && b.radius > 1.0e-3 &&
+            !blast_is_beam_column(tid, b, blast_count))
         {
             float u = clamp(b.age / b.duration, 0.0, 1.0);
             float rise_z, r_fire;
@@ -465,8 +500,9 @@ void main()
     bool has_surface = words.z != 0u;
     bool is_fp = has_surface && lt2_first_person(words.w);
     float t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
-    if (isnan(t_surf) || t_surf < 0.0)
+    if (isnan(t_surf) || isinf(t_surf) || !(t_surf > 0.0))
         t_surf = 1.0e6;
+    t_surf = min(t_surf, 1.0e6);
 
     // Post-AA native-resolution volumetric integration uses deterministic midpoint quadrature
     // (never spatial IGN jitter, which has no downstream denoiser and created a 45-degree

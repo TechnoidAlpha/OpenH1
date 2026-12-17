@@ -599,26 +599,29 @@ void pt_registry_prepare_glass(void)
 }
 
 void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wave32,
-	int ray_sort, int fused_di, int restir_gi_or_spec, int sharc, int sources_only)
+	int ray_sort, int fused_di, int restir_gi_or_spec, int sharc, int sources_only, int ser_ready)
 {
 	static const uint32_t di_unified_base[6] = { 0x0u, 0x2u, 0x4u, 0x8u, 0xau, 0xcu };
 	static const uint32_t di_unified_rr[6] = { 0x1u, 0x3u, 0x5u, 0x9u, 0xbu, 0xdu };
-	static const uint32_t shade_dec_base[8] = { 0x0u, 0x1u, 0x2u, 0x3u, 0x10u, 0x11u, 0x12u, 0x13u };
-	static const uint32_t shade_dec_rr[8] = { 0x8u, 0x9u, 0xau, 0xbu, 0x18u, 0x19u, 0x1au, 0x1bu };
+	static const uint32_t shade_dec_base_fused[4] = { 0x2u, 0x3u, 0x12u, 0x13u };
+	static const uint32_t shade_dec_base_split[4] = { 0x0u, 0x1u, 0x10u, 0x11u };
+	static const uint32_t shade_dec_rr_fused[4] = { 0xau, 0xbu, 0x1au, 0x1bu };
+	static const uint32_t shade_dec_rr_split[4] = { 0x8u, 0x9u, 0x18u, 0x19u };
 	static const uint32_t fused_dec_base[24] = {
 		0x0u, 0x2u, 0x3u, 0x10u, 0x12u, 0x13u,
 		0x20u, 0x22u, 0x23u, 0x30u, 0x32u, 0x33u,
 		0x40u, 0x42u, 0x43u, 0x50u, 0x52u, 0x53u,
 		0x60u, 0x62u, 0x63u, 0x70u, 0x72u, 0x73u
 	};
+	static const uint32_t fused_dec_base_fused[8] = {
+		0x2u, 0x12u, 0x22u, 0x32u,
+		0x42u, 0x52u, 0x62u, 0x72u
+	};
 	static const uint32_t fused_dec_rr[8] = {
 		0xbu, 0x1bu, 0x2bu, 0x3bu,
 		0x4bu, 0x5bu, 0x6bu, 0x7bu
 	};
-	static const uint32_t bounce_base[2] = { 0x0u, 0x1u };
-	static const uint32_t bounce_rr[2] = { 0x4u, 0x5u };
-	static const uint32_t bounce_sort_base[2] = { 0x2u, 0x3u };
-	static const uint32_t bounce_sort_rr[2] = { 0x6u, 0x7u };
+	static const uint32_t resolve_rr_specs[2] = { 0x1u, 0x3u };
 	static const uint32_t fused_di_base[2] = { 0x32u, 0x33u };
 	static const uint32_t air_pt_specs[8] = { 0x1u, 0x3u, 0x5u, 0x7u, 0x9u, 0xbu, 0xdu, 0xfu };
 	static const uint32_t air_hybrid_specs[8] = { 0x0u, 0x2u, 0x4u, 0x6u, 0x8u, 0xau, 0xcu, 0xeu };
@@ -634,36 +637,64 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			const char *env_unified = getenv("HALO_PT_UNIFIED_DI");
 			const char *env_fused_dec = getenv("HALO_PT_FUSED_DECOUPLED");
 			const char *env_fused_res = getenv("HALO_PT_FUSED_RESOLVE");
+			const char *env_restir_gi = getenv("HALO_PT_RESTIR_GI");
+			const char *env_restir_spec = getenv("HALO_PT_RESTIR_SPEC");
 			int unified_di_on = !(env_unified && !strcmp(env_unified, "0"));
-			int fused_dec_on = prefer_wave32 || (env_fused_dec && !strcmp(env_fused_dec, "1"));
+			int fused_dec_on = (!env_fused_dec || !*env_fused_dec) ? prefer_wave32 :
+				(strcmp(env_fused_dec, "0") != 0);
 			int fused_resolve_on = !(env_fused_res && !strcmp(env_fused_res, "0"));
-			struct xgpu_vulkan_capabilities caps;
+			int restir_explicit = (env_restir_gi && *env_restir_gi && strcmp(env_restir_gi, "0") != 0) ||
+				(env_restir_spec && *env_restir_spec && strcmp(env_restir_spec, "0") != 0);
+			/* Under DLSS-RR, ReSTIR GI/Spec default off unless explicitly overridden
+			 * (xgpu_vulkan_lt2.c:4160, 4179); pure 1-spp STBN + SHaRC feeds compose_rr. */
+			int restir_active = restir_gi_or_spec && (!rr_capable || restir_explicit);
+			int sort_active = ray_sort && !ser_ready;
 
 			if (unified_di_on)
 			{
-				/* Always prepare non-RR variants so DLSS <-> SMAA toggles never stall. */
-				pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_base, 6);
+				/* When DLSS-RR is active, defer non-RR variants to lazy on-demand
+				 * compilation so runtime DLSS-RR <-> SMAA toggles still work without
+				 * burning cold-boot shader compile time. */
 				if (rr_capable)
 					pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_rr, 6);
+				else
+					pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_base, 6);
 				pt_prepare_one(PT_K_WF_REGIR_BUILD);
-				pt_prepare_one(PT_K_WF_DI_SHADE_UNIFIED);
-				pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_dec_base, 8);
+				/* PT_K_WF_DI_SHADE_UNIFIED is unreachable when unified_di_on && !fused_di
+				 * because use_di_vis is always 1 (xgpu_vulkan_lt2.c:5296). */
+				if (fused_di)
+					pt_prepare_one(PT_K_WF_DI_SHADE_UNIFIED);
+				/* ui.map (no-lattice skybox) always dispatches shade_dec@0 to write the
+				 * 9-texel PT default-light parameter row; keep @0 prepared for zero menu stall. */
+				if (rr_capable || fused_resolve_on)
+					pt_prepare_spec(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, 0x0u);
 				if (rr_capable)
-					pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_dec_rr, 8);
-				pt_prepare_specs(PT_K_WF_BOUNCE_RAYGEN, bounce_base, 2);
-				if (rr_capable)
-					pt_prepare_specs(PT_K_WF_BOUNCE_RAYGEN, bounce_rr, 2);
-				if (ray_sort)
 				{
-					pt_prepare_specs(PT_K_WF_BOUNCE_RAYGEN, bounce_sort_base, 2);
-					if (rr_capable)
-						pt_prepare_specs(PT_K_WF_BOUNCE_RAYGEN, bounce_sort_rr, 2);
+					pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
+						fused_resolve_on ? shade_dec_rr_fused : shade_dec_rr_split, 4);
+				}
+				else
+				{
+					pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
+						fused_resolve_on ? shade_dec_base_fused : shade_dec_base_split, 4);
+				}
+				/* split_bounce (PT_K_WF_BOUNCE_RAYGEN) is only dispatched when fused_dec_on && !fused_di. */
+				if (fused_dec_on && !fused_di)
+				{
+					uint32_t bounce_spec = (fused_resolve_on ? 1u : 0u) | (rr_capable ? 4u : 0u);
+
+					pt_prepare_spec(PT_K_WF_BOUNCE_RAYGEN, bounce_spec);
+					if (sort_active)
+						pt_prepare_spec(PT_K_WF_BOUNCE_RAYGEN, bounce_spec | 2u);
 				}
 				if (fused_dec_on)
 				{
-					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 24);
 					if (rr_capable)
 						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr, 8);
+					else if (fused_resolve_on)
+						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base_fused, 8);
+					else
+						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 24);
 				}
 				pt_prepare_one(PT_K_WF_DI_VIS);
 			}
@@ -674,29 +705,43 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			}
 			if (fused_di)
 			{
-				pt_prepare_specs(PT_K_WF_DI_FUSED, fused_di_base, 2);
 				if (rr_capable)
 					pt_prepare_spec(PT_K_WF_DI_FUSED, 0x3bu);
+				else
+					pt_prepare_specs(PT_K_WF_DI_FUSED, fused_di_base, 2);
 			}
 			pt_prepare_one(PT_K_LAMP_GRID);
-			if (ray_sort)
+			/* When hardware SER is ready, bounce traversal and BSP/model shading run in
+			 * the SER RT pipeline; skip the heavy compute bounce fallback shaders. */
+			if (!ser_ready)
 			{
-				pt_prepare_one(PT_K_WF_SORT_PREFIX);
-				pt_prepare_one(PT_K_WF_SORT_SCATTER);
-			}
-			xgpu_vulkan_capabilities(&caps);
-			pt_prepare_one(caps.ray_tracing_position_fetch ? PT_K_WF_TRACE_POSFETCH : PT_K_WF_TRACE);
-			pt_prepare_all_specs(PT_K_WF_SHADE_BSP);
-			pt_prepare_all_specs(PT_K_WF_SHADE_MODEL);
-			pt_prepare_one(PT_K_WF_COMBINE);
-			if (fused_resolve_on)
-				pt_prepare_one(PT_K_WF_COMPOSE_RR);
-			if (restir_gi_or_spec)
-			{
-				pt_prepare_one(PT_K_WF_REUSE);
-				if (fused_resolve_on)
+				struct xgpu_vulkan_capabilities caps;
+
+				if (sort_active)
 				{
-					pt_prepare_all_specs(PT_K_WF_RESOLVE_RR);
+					pt_prepare_one(PT_K_WF_SORT_PREFIX);
+					pt_prepare_one(PT_K_WF_SORT_SCATTER);
+				}
+				xgpu_vulkan_capabilities(&caps);
+				pt_prepare_one(caps.ray_tracing_position_fetch ? PT_K_WF_TRACE_POSFETCH : PT_K_WF_TRACE);
+				pt_prepare_all_specs(PT_K_WF_SHADE_BSP);
+				pt_prepare_all_specs(PT_K_WF_SHADE_MODEL);
+			}
+			if (!fused_resolve_on)
+			{
+				pt_prepare_one(PT_K_WF_COMBINE);
+				if (restir_active)
+					pt_prepare_one(PT_K_WF_REUSE);
+			}
+			else
+			{
+				if (!restir_active)
+					pt_prepare_one(PT_K_WF_COMPOSE_RR);
+				else if (rr_capable)
+					pt_prepare_specs(PT_K_WF_RESOLVE_RR, resolve_rr_specs, 2);
+				else
+				{
+					pt_prepare_spec(PT_K_WF_RESOLVE_RR, 0x0u);
 					pt_prepare_one(PT_K_WF_HALF_RESOLVE);
 					pt_prepare_one(PT_K_WF_HALF_VIS);
 				}
@@ -706,15 +751,20 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 		}
 		else
 		{
-			pt_prepare_one(PT_K_PT);
 			if (rr_capable)
 				pt_prepare_one(PT_K_PT_RR);
+			else
+				pt_prepare_one(PT_K_PT);
 		}
-		pt_prepare_one(PT_K_RESOLVE_QUAD);
-		pt_prepare_all_specs(PT_K_RESOLVE);
-		pt_prepare_one(PT_K_REBLUR_TEMPORAL);
-		pt_prepare_all_specs(PT_K_REBLUR_ATROUS);
-		pt_prepare_one(PT_K_MEAN);
+		/* Local denoiser (ReBLUR) and fallback resolve are bypassed while DLSS-RR is active;
+		 * defer them to lazy on-demand compilation if DLSS-RR is toggled off at runtime. */
+		if (!rr_capable)
+		{
+			pt_prepare_one(PT_K_RESOLVE_QUAD);
+			pt_prepare_all_specs(PT_K_RESOLVE);
+			pt_prepare_all_specs(PT_K_REBLUR_TEMPORAL);
+			pt_prepare_all_specs(PT_K_REBLUR_ATROUS);
+		}
 		if (rr_capable)
 			pt_prepare_one(PT_K_GUIDES);
 	}

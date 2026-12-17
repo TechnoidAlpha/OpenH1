@@ -26,10 +26,12 @@ pebbles, shells, scree, and tapered grass tufts (Layer 3).
 #define M_PI 3.14159265358979323846
 #endif
 
-#define TERRAIN_DEFAULT_EDGE      0.75f
-#define TERRAIN_DEFAULT_MAX_TRIS  140000u
-#define TERRAIN_CLUTTER_MAX_TRIS  64000u
-#define TERRAIN_PIN_FADE_DIST     1.25f
+#define TERRAIN_DEFAULT_EDGE        0.75f
+#define TERRAIN_BEACH_DEFAULT_EDGE  0.48f
+#define TERRAIN_DEFAULT_MAX_TRIS    140000u
+#define TERRAIN_CLUTTER_MAX_TRIS    64000u
+#define TERRAIN_PIN_FADE_DIST       1.25f
+#define TERRAIN_BEACH_PIN_FADE_DIST 2.00f
 
 /* ---------- Math & packing helpers */
 
@@ -241,14 +243,35 @@ float xgpu_terrain_eval_displacement(float x, float y, float z, uint32_t biome,
 	{
 	case XGPU_SCENERY_ROCK_BEACH:
 	{
-		/* Astra's wind-ripple dunes aligned with (0.82, -0.572) / (0.572, 0.82) */
+		/* Real 3D coastal sand dunes:
+		 * 1) Meandering ~8.9m (2.92 wu) macro coastal berms + broad sand swells
+		 *    aligned with terr_beach_dunes() BM_R0/BM_R1 so silhouette & RT shadows roll naturally.
+		 * 2) Asymmetric ~3.25m (1.06 wu) wind-sculpted sand drifts aligned with primary wind
+		 *    (0.82, -0.572) / (0.572, 0.82) for crisp eye-level geometric relief & slip-faces.
+		 * Peak-to-peak vertical undulation ~0.22-0.28 wu on open flat beach, softly bounded
+		 * to [-0.12, +0.16] wu so bipeds/vehicles never look buried or floating. */
+		float bu = x * 0.342020f - y * 0.939693f;
+		float bv = x * 0.939693f + y * 0.342020f;
+		float b_warp = terrain_noise2(bu * 0.24f + 3.1f, bv * 0.24f - 5.4f, 101u);
+		float b_bank = terrain_noise2(bu * 0.16f - 7.3f, bv * 0.16f + 4.8f, 102u);
+		float b_env = 0.55f + 0.45f * terrain_smoothstep(-0.55f, 0.55f, b_bank);
+		float b_meander = 1.25f * sinf(bu * 0.42f + 0.45f * sinf(bv * 0.30f));
+		float b_phase = 2.15f * bv + b_meander + 1.65f * b_warp;
+		float b_wave = (sinf(b_phase) + 0.24f * sinf(2.0f * b_phase - 0.55f)) * 0.85f;
+		float h_macro = 0.095f * b_env * b_wave +
+			0.040f * terrain_noise2(bu * 0.19f + 11.2f, bv * 0.15f - 6.7f, 105u);
+
 		float u = x * 0.82f - y * 0.572f;
 		float v = x * 0.572f + y * 0.82f;
-		float swells = 0.022f * terrain_noise2(u * 0.18f, v * 0.11f, 101u);
-		float warp = terrain_noise2(u * 0.35f, v * 0.35f, 103u) * 1.4f;
-		float amp = 0.65f + 0.35f * terrain_noise2(u * 0.25f + 13.7f, v * 0.25f, 107u);
-		float rip = sinf(u * 2.8f + warp) * 0.011f * amp;
-		h = swells + rip;
+		float d_warp = terrain_noise2(u * 0.55f, v * 0.45f, 103u) * 1.45f;
+		float d_env = 0.40f + 0.60f * terrain_smoothstep(-0.50f, 0.55f,
+			terrain_noise2(u * 0.38f + 13.7f, v * 0.32f - 4.1f, 107u));
+		float d_phase = 5.90f * v + 1.10f * sinf(u * 1.05f + 0.50f * sinf(v * 0.72f)) + d_warp;
+		float d_wave = (sinf(d_phase) + 0.26f * sinf(2.0f * d_phase - 0.60f)) * 0.84f;
+		float h_drift = 0.036f * d_env * d_wave;
+
+		/* Gently bias crests slightly positive (+0.018 wu) and soft-clamp to [-0.12, +0.16] wu */
+		h = terrain_clampf(h_macro + h_drift + 0.018f, -0.12f, 0.16f);
 		break;
 	}
 	case XGPU_SCENERY_ROCK_DESERT:
@@ -290,11 +313,12 @@ float xgpu_terrain_eval_displacement(float x, float y, float z, uint32_t biome,
 	{
 		float best_bank = 0.0f;
 		float scour_sum = 0.0f;
+		float min_rock_d = 10.0f;
 		float bank_amp, scour_amp;
 
 		switch (biome)
 		{
-		case XGPU_SCENERY_ROCK_BEACH:    bank_amp = 0.045f; scour_amp = 0.008f; break;
+		case XGPU_SCENERY_ROCK_BEACH:    bank_amp = 0.055f; scour_amp = 0.010f; break;
 		case XGPU_SCENERY_ROCK_DESERT:   bank_amp = 0.032f; scour_amp = 0.004f; break;
 		case XGPU_SCENERY_ROCK_FOREST:   bank_amp = 0.035f; scour_amp = 0.000f; break;
 		case XGPU_SCENERY_ROCK_SNOW:     bank_amp = 0.065f; scour_amp = 0.010f; break;
@@ -306,7 +330,7 @@ float xgpu_terrain_eval_displacement(float x, float y, float z, uint32_t biome,
 		{
 			const struct xgpu_scenery_rock_footprint *rk = &rocks[r];
 			float rad = rk->radius;
-			float reach = rad + 0.80f;
+			float reach = rad + (biome == XGPU_SCENERY_ROCK_BEACH ? 1.40f : 0.80f);
 			float dx, dy, dz_r, dist_xy, d;
 
 			if (!(rad > 0.01f))
@@ -322,6 +346,8 @@ float xgpu_terrain_eval_displacement(float x, float y, float z, uint32_t biome,
 				continue;
 			dist_xy = sqrtf(dx * dx + dy * dy);
 			d = dist_xy - rad;
+			if (d < min_rock_d)
+				min_rock_d = d;
 			if (d > -0.20f && d < 0.75f)
 			{
 				float dc = d < 0.0f ? 0.0f : d;
@@ -346,6 +372,12 @@ float xgpu_terrain_eval_displacement(float x, float y, float z, uint32_t biome,
 					scour_sum += scour_amp * s;
 				}
 			}
+		}
+		if (biome == XGPU_SCENERY_ROCK_BEACH && min_rock_d < 1.35f)
+		{
+			/* Smoothly damp macro dune swells right around boulder footprints so rocks sit
+			 * 100% flush on the sand with their sculpted windward sand-collar (never buried/floating). */
+			h *= terrain_smoothstep(0.10f, 1.35f, min_rock_d);
 		}
 		if (scour_sum > scour_amp * 1.5f)
 			scour_sum = scour_amp * 1.5f;
@@ -901,13 +933,15 @@ static float subdiv_dist2(const float *pos, uint32_t a, uint32_t b)
 	return dx * dx + dy * dy + dz * dz;
 }
 
-/* Estimate ground tri count after 2 subdivision passes for candidate target_edge */
-static uint64_t terrain_estimate_ground_tris(const struct subdiv_mesh *m, float target_edge)
+/* Estimate ground tri count after up to max_passes subdivision passes for candidate target_edge */
+static uint64_t terrain_estimate_ground_tris(const struct subdiv_mesh *m, float target_edge, uint32_t max_passes)
 {
 	uint64_t est = 0u;
 	uint32_t t;
 	float e1 = target_edge * target_edge;
 	float e2 = (target_edge * 2.0f) * (target_edge * 2.0f);
+	float e3 = (target_edge * 4.0f) * (target_edge * 4.0f);
+	float e4 = (target_edge * 8.0f) * (target_edge * 8.0f);
 
 	for (t = 0u; t < m->t_count; t++)
 	{
@@ -923,7 +957,11 @@ static uint64_t terrain_estimate_ground_tris(const struct subdiv_mesh *m, float 
 		d1 = subdiv_dist2(m->pos, i1, i2);
 		d2 = subdiv_dist2(m->pos, i2, i0);
 		dmax = fmaxf(d0, fmaxf(d1, d2));
-		if (dmax > e2)
+		if (max_passes >= 4u && dmax > e4)
+			est += 256u;
+		else if (max_passes >= 3u && dmax > e3)
+			est += 64u;
+		else if (max_passes >= 2u && dmax > e2)
 			est += 16u;
 		else if (dmax > e1)
 			est += 4u;
@@ -1158,13 +1196,17 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 	struct weld_table wt;
 	struct subdiv_mesh m;
 	uint32_t v, t, pass, ground_init = 0u, cur_opaque;
-	uint32_t max_ground_tris;
-	float target_edge;
+	uint32_t max_ground_tris, max_subdiv_passes, relax_passes;
+	float target_edge, pin_fade_dist;
+	float min_ground_z = FLT_MAX, max_ground_z = -FLT_MAX;
+	int use_water_pin = 0;
+	float water_z = 0.0f;
 	int ok = 1;
 	float *pin_dist = NULL;
 	float *w_weight = NULL;
 	float *w_dz = NULL;
 	float *w_norm = NULL;
+	float *w_orig_norm = NULL;
 	uint8_t *v_in_ground = NULL;
 
 	if (!in || !out || !in->positions || !in->attrs || !in->indices || !in->tri_materials ||
@@ -1175,8 +1217,14 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 	memset(&m, 0, sizeof(m));
 	m.has_clusters = in->tri_clusters != NULL;
 	cur_opaque = in->opaque_count <= in->tri_count ? in->opaque_count : in->tri_count;
-	target_edge = in->target_edge > 0.05f ? in->target_edge : TERRAIN_DEFAULT_EDGE;
+	if (in->target_edge > 0.05f)
+		target_edge = in->target_edge;
+	else
+		target_edge = (in->biome == XGPU_SCENERY_ROCK_BEACH) ? TERRAIN_BEACH_DEFAULT_EDGE : TERRAIN_DEFAULT_EDGE;
 	max_ground_tris = in->max_ground_tris ? in->max_ground_tris : TERRAIN_DEFAULT_MAX_TRIS;
+	max_subdiv_passes = (in->biome == XGPU_SCENERY_ROCK_BEACH) ? 4u : 2u;
+	pin_fade_dist = (in->biome == XGPU_SCENERY_ROCK_BEACH) ? TERRAIN_BEACH_PIN_FADE_DIST : TERRAIN_PIN_FADE_DIST;
+	relax_passes = (in->biome == XGPU_SCENERY_ROCK_BEACH) ? 8u : 4u;
 
 	if (!weld_table_init(&wt, in->vertex_count))
 		return 0;
@@ -1236,7 +1284,16 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 		}
 		m.is_ground[t] = (uint8_t)is_g;
 		if (is_g)
+		{
+			uint32_t k;
+			for (k = 0u; k < 3u; k++)
+			{
+				float pz = m.pos[m.idx[t * 3u + k] * 3u + 2u];
+				if (pz < min_ground_z) min_ground_z = pz;
+				if (pz > max_ground_z) max_ground_z = pz;
+			}
 			ground_init++;
+		}
 	}
 
 	if (ground_init == 0u)
@@ -1247,27 +1304,39 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 		return 0;
 	}
 
-	/* Auto-scale target_edge if estimated 2-pass ground tris exceed cap */
+	if (in->has_water_z)
 	{
-		static const float steps[] = { 1.1f, 1.5f, 2.2f, 3.2f };
+		use_water_pin = 1;
+		water_z = in->water_z;
+	}
+	else if (in->biome == XGPU_SCENERY_ROCK_BEACH && min_ground_z < -0.20f && max_ground_z > 0.50f)
+	{
+		/* b30 ocean plane lies at z = 0.0; seabed extends below z = 0 */
+		use_water_pin = 1;
+		water_z = 0.0f;
+	}
+
+	/* Auto-scale target_edge if estimated multi-pass ground tris exceed cap */
+	{
+		static const float steps[] = { 0.62f, 0.80f, 1.1f, 1.5f, 2.2f, 3.2f };
 		size_t si;
 
 		for (si = 0u; si < sizeof(steps) / sizeof(steps[0]); si++)
 		{
-			if (terrain_estimate_ground_tris(&m, target_edge) <= (uint64_t)max_ground_tris)
+			if (terrain_estimate_ground_tris(&m, target_edge, max_subdiv_passes) <= (uint64_t)max_ground_tris)
 				break;
 			if (steps[si] > target_edge)
 				target_edge = steps[si];
 		}
 	}
 
-	/* Run up to 2 conforming red-green subdivision passes */
-	for (pass = 0u; pass < 2u; pass++)
+	/* Run adaptive conforming red-green subdivision passes (up to 4 on beach for smooth ~3m drifts) */
+	for (pass = 0u; pass < max_subdiv_passes; pass++)
 	{
 		uint32_t splits = 0u, new_opaque = cur_opaque, cur_ground = 0u;
 		float pass_edge = target_edge;
 
-		if (pass == 1u)
+		if (pass > 0u)
 		{
 			for (t = 0u; t < m.t_count; t++)
 				if (m.is_ground[t])
@@ -1333,22 +1402,50 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 		edge_table_free(&final_et);
 	}
 
-	/* Compute smooth pin-fade distance (4 edge-length relaxation passes over ground triangles) */
+	/* Compute smooth pin-fade distance (edge-length relaxation passes over ground triangles) */
 	pin_dist = (float *)malloc((size_t)wt.w_count * sizeof(float));
 	w_weight = (float *)malloc((size_t)wt.w_count * sizeof(float));
 	w_dz = (float *)calloc(wt.w_count, sizeof(float));
 	w_norm = (float *)calloc((size_t)wt.w_count * 3u, sizeof(float));
+	w_orig_norm = (float *)calloc((size_t)wt.w_count * 3u, sizeof(float));
 	v_in_ground = (uint8_t *)calloc(m.v_count, 1u);
-	if (!pin_dist || !w_weight || !w_dz || !w_norm || !v_in_ground)
+	if (!pin_dist || !w_weight || !w_dz || !w_norm || !w_orig_norm || !v_in_ground)
 	{
 		ok = 0;
 		goto fail;
 	}
 
+	/* Accumulate pre-displacement welded ground normals so steep slopes damp dunes smoothly to 0 */
+	for (t = 0u; t < m.t_count; t++)
+	{
+		uint32_t i0, i1, i2, w0, w1, w2;
+		const float *p0, *p1, *p2;
+		float e1x, e1y, e1z, e2x, e2y, e2z, fx, fy, fz;
+
+		if (!m.is_ground[t])
+			continue;
+		i0 = m.idx[t * 3u + 0u];
+		i1 = m.idx[t * 3u + 1u];
+		i2 = m.idx[t * 3u + 2u];
+		p0 = &m.pos[i0 * 3u];
+		p1 = &m.pos[i1 * 3u];
+		p2 = &m.pos[i2 * 3u];
+		e1x = p1[0] - p0[0]; e1y = p1[1] - p0[1]; e1z = p1[2] - p0[2];
+		e2x = p2[0] - p0[0]; e2y = p2[1] - p0[1]; e2z = p2[2] - p0[2];
+		fx = e1y * e2z - e1z * e2y;
+		fy = e1z * e2x - e1x * e2z;
+		fz = e1x * e2y - e1y * e2x;
+		if (fz < 0.0f) { fx = -fx; fy = -fy; fz = -fz; }
+		w0 = m.v_wid[i0]; w1 = m.v_wid[i1]; w2 = m.v_wid[i2];
+		w_orig_norm[w0 * 3u + 0u] += fx; w_orig_norm[w0 * 3u + 1u] += fy; w_orig_norm[w0 * 3u + 2u] += fz;
+		w_orig_norm[w1 * 3u + 0u] += fx; w_orig_norm[w1 * 3u + 1u] += fy; w_orig_norm[w1 * 3u + 2u] += fz;
+		w_orig_norm[w2 * 3u + 0u] += fx; w_orig_norm[w2 * 3u + 1u] += fy; w_orig_norm[w2 * 3u + 2u] += fz;
+	}
+
 	for (v = 0u; v < wt.w_count; v++)
 		pin_dist[v] = wt.w_pinned[v] ? 0.0f : 1.0e6f;
 
-	for (pass = 0u; pass < 4u; pass++)
+	for (pass = 0u; pass < relax_passes; pass++)
 	{
 		for (t = 0u; t < m.t_count; t++)
 		{
@@ -1384,14 +1481,33 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 		}
 		else
 		{
-			float w = terrain_smoothstep(0.0f, TERRAIN_PIN_FADE_DIST, pin_dist[v]);
-			w_weight[v] = w;
+			float w = terrain_smoothstep(0.0f, pin_fade_dist, pin_dist[v]);
 			if (w > 0.0f)
 			{
 				float px = wt.w_pos[v * 3u + 0u];
 				float py = wt.w_pos[v * 3u + 1u];
 				float pz = wt.w_pos[v * 3u + 2u];
-				w_dz[v] = w * xgpu_terrain_eval_displacement(px, py, pz, in->biome, in->rocks, in->rock_count);
+
+				if (in->biome == XGPU_SCENERY_ROCK_BEACH)
+				{
+					/* Pin smoothly to 0 near waterline / wet surf zone and on steep cliff-side banks */
+					float onx = w_orig_norm[v * 3u + 0u];
+					float ony = w_orig_norm[v * 3u + 1u];
+					float onz = w_orig_norm[v * 3u + 2u];
+					float olen = sqrtf(onx * onx + ony * ony + onz * onz);
+					float orig_nz = olen > 1.0e-12f ? (onz / olen) : 1.0f;
+					float slope_w = terrain_smoothstep(0.74f, 0.90f, orig_nz);
+					float water_w = use_water_pin ?
+						terrain_smoothstep(water_z + 0.12f, water_z + 0.60f, pz) : 1.0f;
+					w *= slope_w * water_w;
+				}
+				w_weight[v] = w;
+				if (w > 0.0f)
+					w_dz[v] = w * xgpu_terrain_eval_displacement(px, py, pz, in->biome, in->rocks, in->rock_count);
+			}
+			else
+			{
+				w_weight[v] = 0.0f;
 			}
 		}
 	}
@@ -1532,6 +1648,7 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 	out->used_target_edge = target_edge;
 
 	free(v_in_ground);
+	free(w_orig_norm);
 	free(w_norm);
 	free(w_dz);
 	free(w_weight);
@@ -1542,6 +1659,7 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 
 fail:
 	free(v_in_ground);
+	free(w_orig_norm);
 	free(w_norm);
 	free(w_dz);
 	free(w_weight);
@@ -5244,8 +5362,55 @@ int xgpu_vulkan_terrain_build(uint32_t bsp_id, uint32_t mat_gen,
 	in.biome = biome;
 	in.rocks = rocks;
 	in.rock_count = rock_count;
-	in.target_edge = TERRAIN_DEFAULT_EDGE;
+	in.target_edge = (biome == XGPU_SCENERY_ROCK_BEACH) ? TERRAIN_BEACH_DEFAULT_EDGE : TERRAIN_DEFAULT_EDGE;
 	in.max_ground_tris = TERRAIN_DEFAULT_MAX_TRIS;
+	/* Auto-detect horizontal ocean / water plane elevation from BSP water shader triangles */
+	{
+		uint8_t mat_is_water[4096];
+		double water_z_sum = 0.0;
+		uint32_t water_z_n = 0u, t;
+
+		for (m = 0u; m < 4096u; m++)
+		{
+			char folded[256];
+			mat_is_water[m] = 0u;
+			if (!mat_names[m])
+				continue;
+			terrain_fold_shader(mat_names[m], folded, sizeof(folded));
+			if (strstr(folded, "water") || strstr(folded, "ocean"))
+				mat_is_water[m] = 1u;
+		}
+		for (t = 0u; t < g_terrain.orig_tri_count; t++)
+		{
+			uint16_t tm = g_terrain.orig_tri_materials[t];
+			if (tm < 4096u && mat_is_water[tm])
+			{
+				uint32_t i0 = g_terrain.orig_indices[t * 3u + 0u];
+				uint32_t i1 = g_terrain.orig_indices[t * 3u + 1u];
+				uint32_t i2 = g_terrain.orig_indices[t * 3u + 2u];
+				if (i0 < g_terrain.orig_vertex_count &&
+					i1 < g_terrain.orig_vertex_count &&
+					i2 < g_terrain.orig_vertex_count)
+				{
+					float z0 = g_terrain.orig_positions[i0 * 3u + 2u];
+					float z1 = g_terrain.orig_positions[i1 * 3u + 2u];
+					float z2 = g_terrain.orig_positions[i2 * 3u + 2u];
+					float zmin = fminf(z0, fminf(z1, z2));
+					float zmax = fmaxf(z0, fmaxf(z1, z2));
+					if (zmax - zmin < 0.08f)
+					{
+						water_z_sum += (double)(z0 + z1 + z2) * (1.0 / 3.0);
+						water_z_n++;
+					}
+				}
+			}
+		}
+		if (water_z_n > 0u)
+		{
+			in.has_water_z = 1;
+			in.water_z = (float)(water_z_sum / (double)water_z_n);
+		}
+	}
 	{
 		const char *env_edge = getenv("HALO_TERRAIN_EDGE");
 		if (env_edge && env_edge[0])

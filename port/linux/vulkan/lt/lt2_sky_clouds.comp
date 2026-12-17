@@ -40,7 +40,7 @@ void main()
             {
                 ivec2 fp = clamp(base + ivec2(dx, dy), fmin, fmax);
                 uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, fp);
-                if ((words.y & LT2_INPUT_PRESENT) == 0u)
+                if (words.z == 0u)
                     pixel_has_sky = true;
             }
         }

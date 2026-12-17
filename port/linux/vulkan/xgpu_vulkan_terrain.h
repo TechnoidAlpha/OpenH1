@@ -101,8 +101,10 @@ struct xgpu_terrain_mesh_input
 	uint32_t biome;                              /* XGPU_SCENERY_ROCK_* (0..4) */
 	const struct xgpu_scenery_rock_footprint *rocks;
 	uint32_t rock_count;
-	float target_edge;                           /* <= 0 uses default 0.75 wu */
+	float target_edge;                           /* <= 0 uses default (0.48 wu beach / 0.75 wu other) */
 	uint32_t max_ground_tris;                    /* 0 uses default 140000 */
+	int has_water_z;                             /* non-zero if water_z is valid for shoreline pinning */
+	float water_z;                               /* waterline elevation in world units */
 };
 
 struct xgpu_terrain_mesh_output

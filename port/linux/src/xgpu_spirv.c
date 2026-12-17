@@ -3582,7 +3582,9 @@ static unsigned int final_input(struct module *m, struct pixel_state *state, con
 
 	if (input->mapping == XGPU_MAP_UNSIGNED_INVERT)
 		return fsub(m, count, constant_splat(m, count, 1.0f), saturate(m, count, value));
-	if (XGPU_HDR_IS_UNCLAMPED(state->program->hdr) && !alpha_portion)
+	if ((XGPU_HDR_IS_UNCLAMPED(state->program->hdr) ||
+		state->options->linear_target == XGPU_SPIRV_LINEAR_SCREEN ||
+		state->options->linear_target == XGPU_SPIRV_LINEAR_ENCODE) && !alpha_portion)
 		return fmax_scalar(m, count, value, 0.0f);
 	return saturate(m, count, value);
 }
@@ -3642,9 +3644,11 @@ static void combiner_stage(struct module *m, struct pixel_state *state, int stag
 		const struct xgpu_combiner_portion *part = &combiner->portions[portion];
 		BOOL alpha = portion == 1;
 		int count = alpha ? 1 : 3;
-		/* (display.hdr's XGPU_HDR_UNCLAMPED: the colour not above, a half
-		float's largest) */
-		float most = !alpha && XGPU_HDR_IS_UNCLAMPED(program->hdr) ? 65504.0f : 1.0f;
+		/* (display.hdr's XGPU_HDR_UNCLAMPED, or pure linear HDR screen copy: the colour not above,
+		a half float's largest) */
+		float most = !alpha && (XGPU_HDR_IS_UNCLAMPED(program->hdr) ||
+			state->options->linear_target == XGPU_SPIRV_LINEAR_SCREEN ||
+			state->options->linear_target == XGPU_SPIRV_LINEAR_ENCODE) ? 65504.0f : 1.0f;
 		unsigned int a, b, c, d;
 
 		a = combiner_input(m, state, &part->inputs[0], alpha, stage, combiner);
@@ -6412,31 +6416,85 @@ shader's result as the game's blend takes it): blended here with the pixel
 drawn over and the key's blend, a glow brightened toward its ceiling, no
 channel taken past what the pixel had or the ceiling, nor below 0,
 destination alpha not past 1 */
+static unsigned int linearize_result(struct module *m, unsigned char mode, unsigned int result)
+{
+	unsigned int rgb = xyz(m, result), alpha = extract(m, result, 3);
+	unsigned int pos = fmax_scalar(m, 3, rgb, 0.0f);
+
+	if (mode == XGPU_SPIRV_LINEAR_SCREEN)
+		return vec4_of(m, pos, alpha);
+	if (mode == XGPU_SPIRV_LINEAR_ENCODE)
+		return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fclamp(m, 3, pos, 0.0f, 1.0f),
+			constant_splat(m, 3, 1.0f / 2.2f)), alpha);
+	if (mode == XGPU_SPIRV_LINEAR_DOUBLE_MUL)
+	{
+		unsigned int doubled_rgb = fscale(m, 3, pos, constant_float(m, 2.0f));
+		unsigned int doubled_a = fmul(m, 1, fmax_scalar(m, 1, alpha, 0.0f), constant_float(m, 2.0f));
+
+		return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, doubled_rgb, constant_splat(m, 3, 2.2f)), doubled_a);
+	}
+	if (mode == XGPU_SPIRV_LINEAR_PREMULT)
+	{
+		unsigned int a = fmax_scalar(m, 1, alpha, 0.0f);
+		unsigned int a3 = splat(m, 3, a);
+		unsigned int base = ext2(m, GLSL_F_MIN, m->t_v3, pos, a3);
+		unsigned int add = fmax_scalar(m, 3, fsub(m, 3, pos, a3), 0.0f);
+		unsigned int denom = fmax_scalar(m, 1, a, 1.0e-4f);
+		unsigned int straight = fscale(m, 3, base, fdiv(m, 1, constant_float(m, 1.0f), denom));
+		unsigned int base_lin = select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, a, constant_float(m, 1.0e-4f)),
+			fscale(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, straight, 0.0f),
+				constant_splat(m, 3, 2.2f)), a),
+			constant_splat(m, 3, 0.0f));
+		unsigned int add_lin = ext2(m, GLSL_POW, m->t_v3, add, constant_splat(m, 3, 2.2f));
+
+		return vec4_of(m, fadd(m, 3, base_lin, add_lin), alpha);
+	}
+	return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, pos, constant_splat(m, 3, 2.2f)), alpha);
+}
+
 static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned int s,
 	const struct xgpu_spirv_options *options, unsigned int *frag_coord, struct hdr_store *store, unsigned int *read)
 {
+	BOOL linear_hdr = options->linear_target != XGPU_SPIRV_LINEAR_NONE &&
+		options->linear_target != XGPU_SPIRV_LINEAR_ENCODE;
 	int ceiling = XGPU_HDR_CEILING_OF(hdr);
-	float ceiling_value = ceiling == XGPU_HDR_CEILING_WEAPON ? XGPU_HDR_CEILING_WEAPON_VALUE :
+	float ceiling_value = linear_hdr ?
+		(ceiling == XGPU_HDR_CEILING_WEAPON ? 1.75f :
+		ceiling == XGPU_HDR_CEILING_HUD ? 1.5f :
+		ceiling == XGPU_HDR_CEILING_LIGHT ? 3.0f :
+		ceiling == XGPU_HDR_CEILING_NUMERIC ? 2.5f : 1.0f) :
+		(ceiling == XGPU_HDR_CEILING_WEAPON ? XGPU_HDR_CEILING_WEAPON_VALUE :
 		ceiling == XGPU_HDR_CEILING_HUD ? XGPU_HDR_CEILING_HUD_VALUE :
 		ceiling == XGPU_HDR_CEILING_LIGHT ? XGPU_HDR_CEILING_LIGHT_VALUE :
-		ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_CEILING_NUMERIC_VALUE : XGPU_HDR_CEILING_PAPER_WHITE_VALUE;
-	float knee = ceiling == XGPU_HDR_CEILING_LIGHT || ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_EXPAND_LIGHT_KNEE :
-		XGPU_HDR_EXPAND_KNEE;
+		ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_CEILING_NUMERIC_VALUE : XGPU_HDR_CEILING_PAPER_WHITE_VALUE);
+	float knee = linear_hdr ?
+		(ceiling == XGPU_HDR_CEILING_LIGHT || ceiling == XGPU_HDR_CEILING_NUMERIC ? 0.133f : 0.325f) :
+		(ceiling == XGPU_HDR_CEILING_LIGHT || ceiling == XGPU_HDR_CEILING_NUMERIC ? XGPU_HDR_EXPAND_LIGHT_KNEE :
+		XGPU_HDR_EXPAND_KNEE);
+	float numeric_full = linear_hdr ? 0.612f : XGPU_HDR_EXPAND_NUMERIC_FULL;
 	unsigned int d = *read = hdr_destination(m, options, frag_coord, store), v, rgb, had, alpha;
-	/* (a lens flare's blend is its own: its colour times its alpha, added;
-	XGPU_HDR_FLARE) */
-	unsigned int source = fmul(m, 4, s, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_SOURCE_ALPHA :
-		XGPU_HDR_BLEND_SOURCE(hdr), s, d));
-	unsigned int destination = fmul(m, 4, d, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_ONE :
-		XGPU_HDR_BLEND_DESTINATION(hdr), s, d));
 
-	switch (XGPU_HDR_BLEND_OPERATION(hdr))
+	if (options->linear_target == XGPU_SPIRV_LINEAR_DOUBLE_MUL)
 	{
-	case XGPU_BLEND_SUBTRACT: v = fsub(m, 4, source, destination); break;
-	case XGPU_BLEND_REVERSE_SUBTRACT: v = fsub(m, 4, destination, source); break;
-	case XGPU_BLEND_MIN: v = ext2(m, GLSL_F_MIN, m->t_v4, s, d); break;
-	case XGPU_BLEND_MAX: v = ext2(m, GLSL_F_MAX, m->t_v4, s, d); break;
-	default: v = fadd(m, 4, source, destination); break;
+		v = fmul(m, 4, d, s);
+	}
+	else
+	{
+		/* (a lens flare's blend is its own: its colour times its alpha, added;
+		XGPU_HDR_FLARE) */
+		unsigned int source = fmul(m, 4, s, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_SOURCE_ALPHA :
+			XGPU_HDR_BLEND_SOURCE(hdr), s, d));
+		unsigned int destination = fmul(m, 4, d, hdr_factor(m, XGPU_HDR_IS_FLARE(hdr) ? XGPU_BLEND_ONE :
+			XGPU_HDR_BLEND_DESTINATION(hdr), s, d));
+
+		switch (XGPU_HDR_BLEND_OPERATION(hdr))
+		{
+		case XGPU_BLEND_SUBTRACT: v = fsub(m, 4, source, destination); break;
+		case XGPU_BLEND_REVERSE_SUBTRACT: v = fsub(m, 4, destination, source); break;
+		case XGPU_BLEND_MIN: v = ext2(m, GLSL_F_MIN, m->t_v4, s, d); break;
+		case XGPU_BLEND_MAX: v = ext2(m, GLSL_F_MAX, m->t_v4, s, d); break;
+		default: v = fadd(m, 4, source, destination); break;
+		}
 	}
 	v = fmax_scalar(m, 4, v, 0.0f);
 	rgb = xyz(m, v);
@@ -6451,7 +6509,7 @@ static unsigned int hdr_output(struct module *m, unsigned short hdr, unsigned in
 		unsigned int added = fmax_scalar(m, 3, fsub(m, 3, rgb, had), 0.0f);
 		unsigned int added_most = brightest_of(m, added), most = brightest_of(m, rgb), more;
 		unsigned int step = ext3(m, GLSL_SMOOTH_STEP, m->t_float, constant_float(m, knee),
-			constant_float(m, XGPU_HDR_EXPAND_TO_CEILING(ceiling) ? XGPU_HDR_EXPAND_NUMERIC_FULL : 1.0f), most);
+			constant_float(m, XGPU_HDR_EXPAND_TO_CEILING(ceiling) ? numeric_full : 1.0f), most);
 
 		/* (the reach: the ceiling's share of the pixel, or for the
 		weapon's numbers what is left under the ceiling) */
@@ -7582,8 +7640,10 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	if (!program->source_blend && (program->hdr & XGPU_HDR_LIGHTS))
 		result = vec4_of(&m, fclamp(&m, 3, xyz(&m, result), 0.0f, XGPU_HDR_LIGHTS_WHITE_VALUE),
 			saturate(&m, 1, extract(&m, result, 3)));
-	/* (a screen effect's pass, the view's light past white kept) */
-	else if (!program->source_blend && XGPU_HDR_IS_UNCLAMPED(program->hdr))
+	/* (a screen effect's pass, or pure linear HDR screen copy: the view's light past white kept) */
+	else if (!program->source_blend && (XGPU_HDR_IS_UNCLAMPED(program->hdr) ||
+		options->linear_target == XGPU_SPIRV_LINEAR_SCREEN ||
+		options->linear_target == XGPU_SPIRV_LINEAR_ENCODE))
 		result = vec4_of(&m, fmax_scalar(&m, 3, xyz(&m, result), 0.0f), saturate(&m, 1, extract(&m, result, 3)));
 	else
 		result = saturate(&m, 4, result);
@@ -7624,7 +7684,10 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		}
 		result = fmul(&m, 4, result, factor);
 	}
-	else if (XGPU_HDR_SHADER_BLENDS(program->hdr) && !options->glass_layer && !state.refract_normal)
+	if (options->linear_target != XGPU_SPIRV_LINEAR_NONE && !state.refract_normal &&
+		!options->glass_layer && !options->decal_gbuffer)
+		result = linearize_result(&m, options->linear_target, result);
+	if (!program->source_blend && XGPU_HDR_SHADER_BLENDS(program->hdr) && !options->glass_layer && !state.refract_normal)
 	{
 		/* (no discard between the interlock's begin and end) */
 		if (zsprite_hidden && options->interlock)
@@ -11988,12 +12051,21 @@ static unsigned int water_refraction(struct module *m, struct pixel_state *state
 		operands_own[2] = IMAGE_OPERANDS_LOD;
 		operands_own[3] = zero;
 		own = op(m, OP_IMAGE_SAMPLE_EXPLICIT_LOD, m->t_v4, 4, operands_own);
-		mixed = ext3(m, GLSL_F_MIX, m->t_v3,
-			ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, own), 0.0f), constant_splat(m, 3, 2.2f)),
-			ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, texel), 0.0f), constant_splat(m, 3, 2.2f)),
-			splat(m, 3, share));
-		texel = vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, mixed, 0.0f), constant_splat(m, 3, 1.0f / 2.2f)),
-			extract(m, texel, 3));
+		if (state->options->linear_target != XGPU_SPIRV_LINEAR_NONE)
+		{
+			mixed = ext3(m, GLSL_F_MIX, m->t_v3, fmax_scalar(m, 3, xyz(m, own), 0.0f),
+				fmax_scalar(m, 3, xyz(m, texel), 0.0f), splat(m, 3, share));
+			texel = vec4_of(m, mixed, extract(m, texel, 3));
+		}
+		else
+		{
+			mixed = ext3(m, GLSL_F_MIX, m->t_v3,
+				ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, own), 0.0f), constant_splat(m, 3, 2.2f)),
+				ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, xyz(m, texel), 0.0f), constant_splat(m, 3, 2.2f)),
+				splat(m, 3, share));
+			texel = vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, mixed, 0.0f), constant_splat(m, 3, 1.0f / 2.2f)),
+				extract(m, texel, 3));
+		}
 	}
 	colour = select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, fdot(m, t, t), zero), xyz(m, texel),
 		constant_splat(m, 3, 0.0f));

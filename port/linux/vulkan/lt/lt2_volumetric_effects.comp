@@ -377,10 +377,14 @@ void main()
         vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
         ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
         uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
-        bool has_surface = (words.y & LT2_INPUT_PRESENT) != 0u && words.z != 0u;
+        // LT2_IMAGE_FULL_INPUTS aliases WF_IMG_DI_SURF in Wave 64 PT-Native G-Buffer mode,
+        // where words.y packs roughness & oct8 normal (bit 10 = LT2_INPUT_PRESENT is bit 3 of
+        // rough8!). In both PT-Native and Hybrid LT2 layouts, words.z == 0u is the exact sky
+        // sentinel (matching lt2_volumetric_blasts.comp, lt2_weather_precip.comp, lt2_glass.comp).
+        bool has_surface = words.z != 0u;
         is_fp = has_surface && lt2_first_person(words.w);
         t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
-        if (isnan(t_surf) || isinf(t_surf) || t_surf < 0.0)
+        if (isnan(t_surf) || isinf(t_surf) || !(t_surf > 0.0))
             t_surf = 1.0e6;
         t_surf = min(t_surf, 1.0e6);
     }

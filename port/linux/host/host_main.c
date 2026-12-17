@@ -222,6 +222,10 @@ int main(int argc, char *argv[])
 #elif defined(__APPLE__)
 	return apple_main(argc, argv);
 #endif
+	/* Prevent NVIDIA Linux driver's default 1 GB GLCache cap from silently evicting
+	   large ray-query compute pipelines across launches (respect explicit user overrides). */
+	setenv("__GL_SHADER_DISK_CACHE_SIZE", "10737418240", 0);
+	setenv("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1", 0);
 	host_log_set_sink(log_to_stderr);
 	/* (start-up's measurement: debug.load_trace) */
 	host_load_trace("host.main", "");

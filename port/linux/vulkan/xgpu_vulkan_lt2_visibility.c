@@ -649,7 +649,9 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		const char *tm_env = getenv("HALO_PT_FUSED_TONE_MAP");
 		tone_map_on = !(tm_env && tm_env[0] == '0');
 	}
-	linear_target = xgpu_vulkan_dlss_rr_take_linear(target, &linear_source, &linear_albedo);
+	int linear_mode = xgpu_vulkan_dlss_rr_take_linear(target, &linear_source, &linear_albedo);
+	int pure_linear = linear_mode == 2;
+	linear_target = linear_mode != 0;
 	if (!linear_target && !tone_map_on && !weather_on && !blasts_on && !vol_effects_on &&
 		(!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
 		return 0;
@@ -1073,7 +1075,8 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		memcpy(flare_own.corners, rect, sizeof(rect));
 		flare_own.flags[0] = bloom_ok ? 1u : 0u;
 		flare_own.flags[1] = sun_ok ? 1u : 0u;
-		flare_own.flags[2] = (linear_target ? 1u : 0u) | (src_is_rr ? 2u : 0u) | (tone_map_on ? 4u : 0u);
+		flare_own.flags[2] = (linear_target ? 1u : 0u) | (src_is_rr ? 2u : 0u) |
+			(tone_map_on ? 4u : 0u) | (pure_linear ? 8u : 0u);
 		if (tone_map_on)
 		{
 			memcpy(flare_own.hdr, hdr, sizeof(flare_own.hdr));

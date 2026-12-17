@@ -207,7 +207,7 @@ def depfile_text(output: str) -> str:
     def escaped(path):
         return str(path).replace(os.sep, "/").replace("$", "$$").replace(" ", "\\ ").replace("#", "\\#")
     sources = sorted(path for path in FOLDER.iterdir()
-                     if path.suffix in (".frag", ".vert", ".comp", *RT_SUFFIXES, ".glsl"))
+                     if path.suffix in (".frag", ".vert", ".comp", *RT_SUFFIXES, ".glsl", ".h"))
     pt_deps = []
     if PT_FOLDER.is_dir():
         pt_slots = PT_FOLDER / "pt_slots.h"

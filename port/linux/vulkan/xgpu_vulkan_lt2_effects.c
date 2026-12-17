@@ -1458,7 +1458,7 @@ void xgpu_vulkan_lt2_effects_draw(struct xgpu_vulkan_lt2_frame *frame)
 		if (stamp != effects.atlas_stamp)
 		{
 			effects.atlas_stamp = stamp;
-			for (k = 0; k < EFFECTS_TILES; k++)
+			for (k = 0; k < (int)EFFECTS_TILES; k++)
 				effects.tiles[k].stamp = 0;
 			memset(effects.tile_hash, 0, sizeof(effects.tile_hash));
 		}

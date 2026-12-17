@@ -104,7 +104,7 @@ void main()
         return;
 
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-    if ((words.y & LT2_INPUT_PRESENT) != 0u)
+    if (words.z != 0u)
         return;
 
     SkyAtmoParams atmo = sky_atmo_load();
@@ -187,7 +187,16 @@ void main()
             L += scn_add_lin;
     }
 
-    // 5. Encode to Halo gamma-2.2 framebuffer (LT2_IMAGE_COMPOSE_OUT)
+    // 5. Output to LT2_IMAGE_COMPOSE_OUT: pure linear HDR when Layer 3 pt_linear_hdr is active,
+    //    else Halo gamma-2.2 framebuffer with optional triangular dither.
+    if ((pass.sky.y & 1u) != 0u)
+    {
+        vec3 lin = max(L, vec3(0.0));
+        if (any(isnan(lin)) || any(isinf(lin)))
+            lin = vec3(0.0);
+        imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(clamp(lin, vec3(0.0), vec3(512.0)), 1.0));
+        return;
+    }
     vec3 out_rgb = pow(max(L, vec3(0.0)), vec3(1.0 / 2.2));
     if ((own.flags.x & 8u) == 0u)
         out_rgb = sky_compose_dither(out_rgb, pixel);

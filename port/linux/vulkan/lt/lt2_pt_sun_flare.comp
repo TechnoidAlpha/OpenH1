@@ -54,10 +54,9 @@ float hdr_highlight(float x, float knee, float peak, float full)
     return knee + body * u / (1.0 + u) + rest * v * v / (1.0 + v * v);
 }
 
-vec3 hdr_tone_map(vec3 value, float mode, float peak, float full)
+vec3 hdr_tone_map_linear(vec3 light, float mode, float peak, float full)
 {
-    vec3 v = max(value, vec3(0.0));
-    vec3 light = hdr_linear(v);
+    light = max(light, vec3(0.0));
     vec3 sdr = min(light, vec3(1.0));
     float sdr_luminance = dot(sdr, HDR_LUMA);
     float luminance = dot(light, HDR_LUMA);
@@ -68,12 +67,23 @@ vec3 hdr_tone_map(vec3 value, float mode, float peak, float full)
         knee = min(1.0, 0.75 * peak);
     }
     else if (luminance <= sdr_luminance)
-        return v;
-    float clipped = smoothstep(1.0, 2.0, max(v.r, max(v.g, v.b)));
-    float most = max(light.r, max(light.g, light.b)) * gain;
+        return light;
+    float peak_lin = max(light.r, max(light.g, light.b));
+    float peak_enc = peak_lin <= 0.0031308 ? peak_lin * 12.92 : (1.055 * pow(peak_lin, 1.0 / 2.4) - 0.055);
+    float clipped = smoothstep(1.0, 2.0, peak_enc);
+    float most = peak_lin * gain;
     float hue = most > 0.0 ? gain * hdr_highlight(most, knee, peak, full) / most : 0.0;
     float brightened = sdr_luminance > 0.0 ? hdr_highlight(gain * luminance / sdr_luminance, knee, peak, full) : 0.0;
-    return hdr_encoded(mix(light * hue, sdr * brightened, clipped));
+    return mix(light * hue, sdr * brightened, clipped);
+}
+
+vec3 hdr_tone_map(vec3 value, float mode, float peak, float full)
+{
+    vec3 v = max(value, vec3(0.0));
+    vec3 light = hdr_linear(v);
+    if (!(mode > 0.5) && dot(light, HDR_LUMA) <= dot(min(light, vec3(1.0)), HDR_LUMA))
+        return v;
+    return hdr_encoded(hdr_tone_map_linear(light, mode, peak, full));
 }
 
 vec3 hdr_neutral(vec3 color)
@@ -150,16 +160,21 @@ vec3 gt7_tone_map(vec3 rgb, float target)
     return min(0.4 * skewed + 0.6 * scaled, vec3(target));
 }
 
-vec3 hdr_camera(vec3 value, float peak, float paper, float exposure)
+vec3 hdr_camera_linear(vec3 light, float peak, float paper, float exposure)
 {
-    vec3 light = hdr_linear(max(value, vec3(0.0))) * exposure;
+    vec3 l = max(light, vec3(0.0)) * exposure;
     float target = peak * paper;
     if (!(target >= 250.0))
-        return hdr_encoded(hdr_neutral(light));
-    vec3 wide = mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595) * light;
+        return hdr_neutral(l);
+    vec3 wide = mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595) * l;
     vec3 mapped = gt7_tone_map(wide * paper / 100.0, target / 100.0) * 100.0 / paper;
-    return hdr_encoded(max(mat3(1.660491, -0.124550, -0.018151, -0.587641, 1.132900, -0.100579, -0.072850, -0.008349,
-        1.118730) * mapped, vec3(0.0)));
+    return max(mat3(1.660491, -0.124550, -0.018151, -0.587641, 1.132900, -0.100579, -0.072850, -0.008349,
+        1.118730) * mapped, vec3(0.0));
+}
+
+vec3 hdr_camera(vec3 value, float peak, float paper, float exposure)
+{
+    return hdr_encoded(hdr_camera_linear(hdr_linear(max(value, vec3(0.0))), peak, paper, exposure));
 }
 
 // Soft anti-aliased hexagonal bokeh disc (aspect-corrected delta in NDC).
@@ -307,6 +322,7 @@ void main()
     bool linear_target = (own.flags.z & 1u) != 0u;
     bool tone_map = (own.flags.z & 4u) != 0u;
     bool use_alt_src = (own.flags.z & 2u) != 0u;
+    bool pure_linear = (own.flags.z & 8u) != 0u;
     if (!linear_target && !tone_map && !any(greaterThan(add, vec3(1.0e-5))))
         return;
 
@@ -314,43 +330,74 @@ void main()
     vec4 screen = use_alt_src
         ? texelFetch(lt2_float[LT2_IMAGE_OWN_EFFECTS + 7u], pixel, 0)
         : texelFetch(lt2_float[LT2_SUN_FLARE_TARGET], pixel, 0);
-    vec3 linear;
-    if (linear_target)
+    vec3 out_rgb;
+    if (pure_linear)
     {
-        linear = max(screen.rgb, vec3(0.0));
-        if (any(isnan(linear)) || any(isinf(linear)))
-            linear = vec3(0.0);
-        if (max(max(linear.r, linear.g), linear.b) > pt_knee)
-        {
-            ivec2 dst_sz = max(use_alt_src
-                ? textureSize(lt2_float[LT2_IMAGE_OWN_EFFECTS + 7u], 0)
-                : textureSize(lt2_float[LT2_SUN_FLARE_TARGET], 0), ivec2(1));
-            ivec2 guide_sz = textureSize(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], 0);
-            float cov = guide_sz == dst_sz
-                ? step(0.5, texelFetch(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], pixel, 0).a)
-                : textureLod(sampler2D(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], lt2_linear),
-                    (vec2(pixel) + 0.5) / vec2(dst_sz), 0.0).a;
-            if (cov > 0.0)
-                linear = mix(linear, pt_shoulder(linear, false), cov);
-        }
+        // Layer 3 Phase 1: Pure linear HDR end-to-end — zero pt_shoulder double-tonemap,
+        // zero pow(1/2.2) -> hdr_linear(2.4) round-trip. Feed sanitized linear HDR directly
+        // into the single Khronos PBR Neutral (SDR) / GT7 ICtCp (HDR) filmic tonemapper and
+        // encode once via hdr_encoded().
+        vec3 linear = vec3(
+            (isnan(screen.r) || isinf(screen.r)) ? 0.0 : clamp(screen.r, 0.0, 65504.0),
+            (isnan(screen.g) || isinf(screen.g)) ? 0.0 : clamp(screen.g, 0.0, 65504.0),
+            (isnan(screen.b) || isinf(screen.b)) ? 0.0 : clamp(screen.b, 0.0, 65504.0));
         linear += max(add, vec3(0.0));
+        if (tone_map)
+        {
+            vec3 mapped_lin = own.hdr.x > 1.5
+                ? hdr_camera_linear(linear, own.hdr.y, own.paper.x, own.paper.y > 0.0 ? own.paper.y : 1.0)
+                : hdr_tone_map_linear(linear, own.hdr.x, own.hdr.y, own.hdr.w);
+            if (own.hdr.z > 0.0 && own.hdr.z != 1.0)
+                mapped_lin /= own.hdr.z;
+            out_rgb = min(hdr_encoded(mapped_lin), vec3(65504.0));
+        }
+        else
+        {
+            // Unfused path (e.g. HALO_RT_AUTO_EXPOSURE=1 -> lt2_exposure_meter + post_tone_map):
+            // encode once with exact sRGB transfer so hdr_linear() / linear_of() invert bit-accurately.
+            out_rgb = min(hdr_encoded(linear), vec3(65504.0));
+        }
     }
     else
-        linear = pow(max(screen.rgb, vec3(0.0)), vec3(2.2)) + max(add, vec3(0.0));
-    vec3 out_rgb = min(pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2)), vec3(65504.0));
-    if (tone_map)
     {
-        uvec3 bits = floatBitsToUint(out_rgb);
-        bvec3 special = equal(bits & uvec3(0x7f800000u), uvec3(0x7f800000u));
-        bvec3 not_number = notEqual(bits & uvec3(0x007fffffu), uvec3(0u));
-        bvec3 negative = notEqual(bits & uvec3(0x80000000u), uvec3(0u));
-        vec3 frame_val = mix(out_rgb, mix(mix(vec3(65504.0), vec3(-65504.0), negative), vec3(0.0), not_number), special);
-        vec3 mapped = own.hdr.x > 1.5
-            ? hdr_camera(frame_val, own.hdr.y, own.paper.x, own.paper.y > 0.0 ? own.paper.y : 1.0)
-            : hdr_tone_map(frame_val, own.hdr.x, own.hdr.y, own.hdr.w);
-        if (own.hdr.z > 0.0 && own.hdr.z != 1.0)
-            mapped = hdr_encoded(hdr_linear(mapped) / own.hdr.z);
-        out_rgb = min(mapped, vec3(65504.0));
+        vec3 linear;
+        if (linear_target)
+        {
+            linear = max(screen.rgb, vec3(0.0));
+            if (any(isnan(linear)) || any(isinf(linear)))
+                linear = vec3(0.0);
+            if (max(max(linear.r, linear.g), linear.b) > pt_knee)
+            {
+                ivec2 dst_sz = max(use_alt_src
+                    ? textureSize(lt2_float[LT2_IMAGE_OWN_EFFECTS + 7u], 0)
+                    : textureSize(lt2_float[LT2_SUN_FLARE_TARGET], 0), ivec2(1));
+                ivec2 guide_sz = textureSize(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], 0);
+                float cov = guide_sz == dst_sz
+                    ? step(0.5, texelFetch(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], pixel, 0).a)
+                    : textureLod(sampler2D(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], lt2_linear),
+                        (vec2(pixel) + 0.5) / vec2(dst_sz), 0.0).a;
+                if (cov > 0.0)
+                    linear = mix(linear, pt_shoulder(linear, false), cov);
+            }
+            linear += max(add, vec3(0.0));
+        }
+        else
+            linear = pow(max(screen.rgb, vec3(0.0)), vec3(2.2)) + max(add, vec3(0.0));
+        out_rgb = min(pow(max(linear, vec3(0.0)), vec3(1.0 / 2.2)), vec3(65504.0));
+        if (tone_map)
+        {
+            uvec3 bits = floatBitsToUint(out_rgb);
+            bvec3 special = equal(bits & uvec3(0x7f800000u), uvec3(0x7f800000u));
+            bvec3 not_number = notEqual(bits & uvec3(0x007fffffu), uvec3(0u));
+            bvec3 negative = notEqual(bits & uvec3(0x80000000u), uvec3(0u));
+            vec3 frame_val = mix(out_rgb, mix(mix(vec3(65504.0), vec3(-65504.0), negative), vec3(0.0), not_number), special);
+            vec3 mapped = own.hdr.x > 1.5
+                ? hdr_camera(frame_val, own.hdr.y, own.paper.x, own.paper.y > 0.0 ? own.paper.y : 1.0)
+                : hdr_tone_map(frame_val, own.hdr.x, own.hdr.y, own.hdr.w);
+            if (own.hdr.z > 0.0 && own.hdr.z != 1.0)
+                mapped = hdr_encoded(hdr_linear(mapped) / own.hdr.z);
+            out_rgb = min(mapped, vec3(65504.0));
+        }
     }
     imageStore(lt2_float_out[LT2_SUN_FLARE_TARGET], pixel, vec4(out_rgb, screen.a));
 }

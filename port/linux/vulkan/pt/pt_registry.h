@@ -127,6 +127,6 @@ void pt_registry_prepare_glass(void);
 /* Prepare every reachable PT, wavefront, glass/water reflect, air, and support
    compute pipeline variant for the current GPU and settings. */
 void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wave32,
-	int ray_sort, int fused_di, int restir_gi_or_spec, int sharc, int sources_only);
+	int ray_sort, int fused_di, int restir_gi_or_spec, int sharc, int sources_only, int ser_ready);
 
 #endif /* PT_REGISTRY_H */
