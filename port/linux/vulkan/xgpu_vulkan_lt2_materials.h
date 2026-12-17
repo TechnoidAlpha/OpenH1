@@ -75,12 +75,8 @@ struct xgpu_pbr_eval_input
 void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names *record, const void *data);
 /* a material's shader's tag path, for a lane's logs ("" none known) */
 const char *xgpu_vulkan_lt2_material_name(uint32_t material);
-/* Returns the up-to-date 64-byte/material LT2_MATERIALS_BUFFER (4096 * 16 * 4 = 262,144 bytes),
- * refreshing its pre-baked PBR block (words 8..15) if material names, RT evals, or cube stats changed. */
-struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_buffer(void);
-/* the overrides' buffer in its slot (lt2_material.glsl's
-LT2_MATERIALS_BUFFER) for the frame's dispatches: called by lane I's begin
-entry, before any of them */
+/* binds the canonical 128-byte PbrMaterial table (LT2_BUFFER_PBR_MATERIALS)
+for the frame's dispatches: called by lane I's begin entry, before any of them */
 void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame);
 /* a material's emission_scale (the table's, else 1) */
 float xgpu_vulkan_lt2_material_emission_scale(uint32_t material);
@@ -101,9 +97,6 @@ is added to *ao so lt/material_draw.frag can trigger the matte-rubber / satin-me
 split even when parallax = 0.0 (real 3D wheel geometry). */
 #define XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS 2.0f
 int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *bump, float *ao);
-/* PT-native G-buffer per-draw curated material overrides (roughness, reflectance, specular_tint word):
- * returns the raw mat_set bitmask word (0 when no curated entry exists for this material). */
-uint32_t xgpu_vulkan_lt2_material_pt_info(uint32_t material, float *out_roughness, float *out_reflectance);
 
 /* ---------- Canonical 128-byte PbrMaterial table (xgpu_pbr_material_abi.h) ---------- */
 

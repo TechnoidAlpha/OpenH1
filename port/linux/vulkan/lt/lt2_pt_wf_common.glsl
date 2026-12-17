@@ -782,14 +782,12 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
     }
     // Wave 30: Environment BSP fast-path — material_draw.frag sets guide.y bit 30 exclusively
     // on environment shaders (never EVAL_CLASS_MODEL, never foliage, never model cube maps).
-    // Collapses 6 SSBO buffer lookups (HIT_EVALS, HIT_MATERIALS, OWN_REFLECT+1, 3x MATERIALS)
-    // down to 1 single L1-cached uint load from LT2_MATERIALS_BUFFER.
+    // Collapses 6 SSBO buffer lookups down to 1 single L1-cached uint load from LT2_BUFFER_PBR_MATERIALS.
     if (has_key && (guide.y & (1u << 30u)) != 0u)
     {
-        uint mat_base = material * LT2_MATERIALS_WORDS;
-        uint mat_set = material < LT2_MATERIALS_MOST ? lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base] : 0u;
+        uint pbr_flags = material < LT2_MATERIALS_MOST ? LT2_PBR_WORD(material, 1u) : 0u;
         float r_raw = float((guide.z >> 16u) & 255u) * (1.0 / 255.0);
-        if (mat_set == 0u)
+        if ((pbr_flags & LT2_PBR_CURATED_BRDF_MASK) == 0u)
         {
             v.roughness = r_raw;
             if ((guide.z & 0xFF000000u) == 0u)
@@ -811,23 +809,21 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
         }
         else
         {
-            float reflectance = (mat_set & (1u << LT2_MATERIAL_REFLECTANCE)) != 0u
-                ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_REFLECTANCE])
-                : -1.0;
+            vec2 crr = unpackHalf2x16(LT2_PBR_WORD(material, 11u));
+            float reflectance = (pbr_flags & LT2_PBR_FLAG_HAS_CURATED_REFL) != 0u ? crr.y : -1.0;
             vec3 spec_rgb = (guide.z & 0xFF000000u) == 0u
                 ? vec3(0.0) : lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel).rgb;
             vec3 gamma = vec3(uvec3(guide.y, guide.y >> 10u, guide.y >> 20u) & 1023u) * (1.0 / 1023.0);
             vec3 env_mask = gamma * gamma;
             vec3 grazing = (guide.y & (1u << 31u)) != 0u ? env_mask : vec3(0.0);
             lt2_pt_reflectance(reflectance, spec_rgb, grazing, env_mask, -1.0, v.f0, v.f90);
-            float curated_r = (mat_set & (1u << LT2_MATERIAL_ROUGHNESS)) != 0u
-                ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_ROUGHNESS])
-                : -1.0;
-            v.roughness = clamp(curated_r >= 0.0 ? pt_finish(mat_set, curated_r, env_mask.r) : r_raw, 0.0, 1.0);
-            if ((mat_set & LT2_MATERIAL_SPECULAR_TINT_BIT) != 0u)
+            float curated_r = (pbr_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u ? crr.x : -1.0;
+            uint w14 = LT2_PBR_WORD(material, 14u);
+            uint finish_flags = (pbr_flags & LT2_PBR_FLAG_HAS_SPEC_TINT) == 0u ? w14 : 0u;
+            v.roughness = clamp(curated_r >= 0.0 ? pt_finish(finish_flags, curated_r, env_mask.r) : r_raw, 0.0, 1.0);
+            if ((pbr_flags & LT2_PBR_FLAG_HAS_SPEC_TINT) != 0u)
             {
-                vec3 curated_tint = vec3(float((mat_set >> 10u) & 127u), float((mat_set >> 17u) & 127u),
-                    float((mat_set >> 24u) & 127u)) * (1.0 / 127.0);
+                vec3 curated_tint = unpackUnorm4x8(w14).rgb;
                 float m_f0 = max(max(v.f0.r, max(v.f0.g, v.f0.b)), max(reflectance, 0.90));
                 v.f0 = clamp(curated_tint * m_f0, vec3(0.0), vec3(1.0));
                 v.f90 = mix(vec3(1.0), curated_tint, 0.30);
@@ -914,13 +910,12 @@ bool wf_primary_vertex_ex(ivec2 pixel, bool need_vis, out PtVertex v, out uvec4 
 // whenever matte or curated reflectance/tint already determines glossiness.
 uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, uint mat_off)
 {
-    uint mat_base = mat_off * LT2_MATERIALS_WORDS;
-    uint mat_set = mat_off < LT2_MATERIALS_MOST ? lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base] : 0u;
+    uint pbr_flags = mat_off < LT2_MATERIALS_MOST ? LT2_PBR_WORD(mat_off, 1u) : 0u;
     float r_raw = float((g_off.z >> 16u) & 255u) * (1.0 / 255.0);
     float rough = r_raw;
     bool glossy_s = false, mirror_s = false;
     float f0_peak = 0.0;
-    if (mat_set == 0u)
+    if ((pbr_flags & LT2_PBR_CURATED_BRDF_MASK) == 0u)
     {
         uint peak_u8 = g_off.z >> 24u;
         if (peak_u8 != 0u)
@@ -946,23 +941,21 @@ uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, ui
     else
     {
         vec3 f0 = vec3(0.0), f90 = vec3(0.0);
-        float reflectance = (mat_set & (1u << LT2_MATERIAL_REFLECTANCE)) != 0u
-            ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_REFLECTANCE])
-            : -1.0;
+        vec2 crr = unpackHalf2x16(LT2_PBR_WORD(mat_off, 11u));
+        float reflectance = (pbr_flags & LT2_PBR_FLAG_HAS_CURATED_REFL) != 0u ? crr.y : -1.0;
         vec3 spec_rgb = (g_off.z & 0xFF000000u) == 0u
             ? vec3(0.0) : lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, partner).rgb;
         vec3 gamma = vec3(uvec3(g_off.y, g_off.y >> 10u, g_off.y >> 20u) & 1023u) * (1.0 / 1023.0);
         vec3 env_mask = gamma * gamma;
         vec3 grazing = (g_off.y & (1u << 31u)) != 0u ? env_mask : vec3(0.0);
         lt2_pt_reflectance(reflectance, spec_rgb, grazing, env_mask, -1.0, f0, f90);
-        float curated_r = (mat_set & (1u << LT2_MATERIAL_ROUGHNESS)) != 0u
-            ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_ROUGHNESS])
-            : -1.0;
-        rough = clamp(curated_r >= 0.0 ? pt_finish(mat_set, curated_r, env_mask.r) : r_raw, 0.0, 1.0);
-        if ((mat_set & LT2_MATERIAL_SPECULAR_TINT_BIT) != 0u)
+        float curated_r = (pbr_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u ? crr.x : -1.0;
+        uint w14 = LT2_PBR_WORD(mat_off, 14u);
+        uint finish_flags = (pbr_flags & LT2_PBR_FLAG_HAS_SPEC_TINT) == 0u ? w14 : 0u;
+        rough = clamp(curated_r >= 0.0 ? pt_finish(finish_flags, curated_r, env_mask.r) : r_raw, 0.0, 1.0);
+        if ((pbr_flags & LT2_PBR_FLAG_HAS_SPEC_TINT) != 0u)
         {
-            vec3 curated_tint = vec3(float((mat_set >> 10u) & 127u), float((mat_set >> 17u) & 127u),
-                float((mat_set >> 24u) & 127u)) * (1.0 / 127.0);
+            vec3 curated_tint = unpackUnorm4x8(w14).rgb;
             float m_f0 = max(max(f0.r, max(f0.g, f0.b)), max(reflectance, 0.90));
             f0 = clamp(curated_tint * m_f0, vec3(0.0), vec3(1.0));
             f90 = mix(vec3(1.0), curated_tint, 0.30);

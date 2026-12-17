@@ -46,12 +46,15 @@ def test_trial_preserves_best_match():
 
 
 def test_host_overlay_matches_trial(tmp_path):
-    # Use the host parser, glob matcher and packing code directly.
+    # Use the host parser, glob matcher, finish overlay, and canonical PbrMaterial baker directly.
     folder = pt_finishes.OUT.parent
+    src_inc = folder.parent / "src"
     code = (folder / "xgpu_vulkan_lt2_materials.c").read_text()
     start = code.index("#define XGPU_VULKAN_LT2_OBJECT_GLOW_LIGHT")
-    # Isolate the host table from the Vulkan cubemap and buffer helpers.
-    gpu = code.index("static float materials_clampf(")
+    # Isolate the host table and canonical PbrMaterial baker from the Vulkan cubemap and buffer helpers.
+    gpu = code.index("static float materials_smoothstep(")
+    pbr_start = code.index("static uint16_t pbr_f32_to_f16(")
+    sync_start = code.index("static void materials_sync_pbr(")
     finish = code.index("static void materials_finish(")
     end = code.index("void xgpu_vulkan_lt2_materials_names(")
     trial = tmp_path / "trial.toml"
@@ -61,49 +64,58 @@ def test_host_overlay_matches_trial(tmp_path):
         """
 #include <assert.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xgpu_stream.h"
 #include "xgpu_pbr_material_abi.h"
+#include "xgpu_vulkan_scenery.h"
+#include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_lt2_materials_table.inc"
-struct xgpu_pbr_eval_input { int unused; };
-#define XGPU_WORLD_RT_MATERIALS 4096
-#define XGPU_WORLD_RT_TEXTURES 1
-static void materials_bake_pbr_one(uint32_t material) {}
+static int xgpu_vulkan_rt_material_eval_pbr(uint32_t material, uint32_t *bits, uint32_t *cube, float *perp_a, float *para_a)
+{
+    (void)material; (void)bits; (void)cube; (void)perp_a; (void)para_a;
+    return 0;
+}
 #define xgpu_vulkan_pt_on() 1
 #define HOST_LOG_WARN 1
 #define HOST_LOG_INFO 2
-static void host_logf(int level, const char *format, ...) {}
+static void host_logf(int level, const char *format, ...) { (void)level; (void)format; }
 """
-        + code[start:gpu] + code[finish:end]
+        + code[start:gpu] + code[pbr_start:sync_start] + code[finish:end]
         + """
 int main(void) {
     static struct { const char *name; unsigned f, r, recess; } cases[] = {
 #include "xgpu_vulkan_pt_finishes.inc"
     };
-    uint32_t w[8] = {0}, t[8] = {0};
+    struct materials_curated w = {0}, t = {0};
     materials_read();
-    materials_finish("unknown",w);
-    assert(w[0]==0);
-    t[0]=MATERIALS_SPECULAR_TINT | (07u<<10);
-    materials_finish("levels/b30/shaders/metal plate floor",t);
-    assert(t[0]==(MATERIALS_SPECULAR_TINT | (07u<<10) | 17u));
-    for(unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++){
-        materials.names[i]=strdup(cases[i].name);
+    materials_finish("unknown", &w);
+    assert(w.set == 0);
+    t.set = MATERIALS_SPECULAR_TINT;
+    t.spec_tint_rgba8 = 0xFF112233u;
+    materials_finish("levels/b30/shaders/metal plate floor", &t);
+    assert(t.set == (MATERIALS_SPECULAR_TINT | 17u));
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        const struct xgpu_pbr_material *pm;
+        materials.names[i] = strdup(cases[i].name);
         assert(materials_match(i));
-        uint32_t *words=materials.words+MATERIALS_WORDS*i;
-        assert((words[0]&17u)==17u);
-        printf("%s",cases[i].name);
-        for(int j=0;j<8;j++) printf(" %08x",words[j]);
-        printf(" %f\\n",materials.glow_light[i]);
+        pm = &materials.pbr[i];
+        assert((pm->flags & (PBR_MAT_HAS_CURATED_ROUGH | PBR_MAT_HAS_CURATED_REFL)) ==
+            (PBR_MAT_HAS_CURATED_ROUGH | PBR_MAT_HAS_CURATED_REFL));
+        printf("%s %08x %08x %08x %08x %08x %08x %08x %f\\n",
+            cases[i].name, pm->flags, pm->curated_rr, pm->spec_tint_rgba8,
+            pm->emit_rad_b_scale, pm->coat_bump_scale, pm->relief_pom_bump,
+            pm->relief_ao_cutoff, materials.glow_light[i]);
     }
     return 0;
 }
 """
     )
     binary = tmp_path / "check"
-    subprocess.run(["cc", "-I", folder, source, "-o", binary], check=True)
+    subprocess.run(["cc", "-I", folder, "-I", src_inc, source, "-lm", "-o", binary], check=True)
 
     def run(**env):
         return subprocess.check_output([binary], env=env)

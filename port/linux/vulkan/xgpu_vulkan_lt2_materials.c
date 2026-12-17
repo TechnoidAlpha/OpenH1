@@ -16,11 +16,9 @@ highlight_scale, emission_scale, reflectance, body, bump_scale (and
 reason, a string saying why). The
 game names each material as it is made
 (xgpu_stream.h's LT_MATERIAL_NAMES: its evaluation's index and its shader's
-tag path), and each named material's entry, where there is one, goes into a
-buffer of eight words a material (lt/lt2_material.glsl's
-LT2_MATERIALS_BUFFER, lane I's third buffer slot): word 0 a bit for each
-value set (LT2_MATERIAL_*), words 1 to 7 the values. A material with none
-reads as none: each lane's derived value (an empty slot reads as zeros).
+tag path), and each named material's entry, where there is one, is baked into
+the canonical 128-byte PbrMaterial SSBO (xgpu_pbr_material_abi.h, bound at
+LT2_BUFFER_PBR_MATERIALS). A material with no override reads as derived.
 
 The names also make the lanes' logs readable (xgpu_vulkan_lt2_material_name;
 HALO_LT2_MATERIALS_LOG=1 logs each as it comes). The table is read once, at
@@ -65,9 +63,7 @@ glow (#1899 to #1909) lit a50's night 1.6 times Classic: hundreds of
 decorations each lit as a lamp */
 #define XGPU_VULKAN_LT2_OBJECT_GLOW_LIGHT 1.0f
 
-/* (lt2_material.glsl's) */
-#define MATERIALS_BUFFER (LT2_BUFFER_OWN_EFFECTS + 2)
-#define MATERIALS_WORDS 16u
+/* CPU-side curated override field indices & flag bits (baked into canonical PbrMaterial) */
 #define MATERIALS_FIELDS 7
 #define MATERIALS_PT_TAG_POWER (1u << MATERIALS_FIELDS)
 #define MATERIALS_RUBBER_METAL (1u << (MATERIALS_FIELDS + 1))
@@ -75,41 +71,8 @@ decorations each lit as a lamp */
 #define MATERIALS_MOST XGPU_WORLD_RT_MATERIALS
 _Static_assert(MATERIALS_MOST == PBR_MATERIALS_MAX, "MATERIALS_MOST must match PBR_MATERIALS_MAX");
 
-/* Pre-baked unified PBR block (words 8..15 of each 64-byte material entry;
-must match lt/lt2_material.glsl's PT_MAT_WORD_* and PT_MAT_FLAG_* exactly) */
-#define PT_MAT_WORD_FLAGS           8u
-#define PT_MAT_WORD_CUBE_R          9u
-#define PT_MAT_WORD_CUBE_TINT       10u
-#define PT_MAT_WORD_ENV_BASE_A2_Q   11u
-#define PT_MAT_WORD_CURATED_ROUGH   12u
-#define PT_MAT_WORD_CURATED_REFL    13u
-#define PT_MAT_WORD_EMISSION_SCALE  14u
-#define PT_MAT_WORD_SPEC_TINT       15u
-
-#define PT_MAT_FLAG_VALID               (1u << 0u)
-#define PT_MAT_FLAG_IS_MODEL            (1u << 1u)
-#define PT_MAT_FLAG_IS_ENV              (1u << 2u)
-#define PT_MAT_FLAG_HAS_REFL            (1u << 3u)
-#define PT_MAT_FLAG_ENV_TOKSVIG         (1u << 4u)
-#define PT_MAT_FLAG_HAS_CURATED_ROUGH   (1u << 5u)
-#define PT_MAT_FLAG_HAS_CURATED_REFL    (1u << 6u)
-#define PT_MAT_FLAG_HAS_CUBE_TINT       (1u << 7u)
-#define PT_MAT_FLAG_HAS_SPEC_TINT       (1u << 8u)
-#define PT_MAT_FLAG_IS_CONDUCTOR        (1u << 9u)
-#define PT_MAT_SCENERY_FAMILY_SHIFT     XGPU_SCENERY_FAMILY_SHIFT
-#define PT_MAT_SCENERY_FAMILY_MASK      XGPU_SCENERY_FAMILY_MASK
-#define PT_MAT_SCENERY_PROFILE_SHIFT    XGPU_SCENERY_PROFILE_SHIFT
-#define PT_MAT_SCENERY_PROFILE_MASK     XGPU_SCENERY_PROFILE_MASK
-
-/* (HIT_EVALS class/flag bits, matching lt/lt2_pt_material.glsl) */
-#define PT_MAT_EVAL_CLASS_ENVIRONMENT    1u
-#define PT_MAT_EVAL_CLASS_MODEL          2u
-#define PT_MAT_EVAL_BUMP_IS_SPECULAR_MASK (1u << 11)
-#define PT_MAT_EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
-#define PT_MAT_EVAL_REFLECTION           (1u << 19)
-#define PT_MAT_EVAL_DYNAMIC_MIRROR       (1u << 21)
-#define PT_MAT_CONDUCTOR_THRESHOLD       0.2f
-#define PT_MAT_FORMAT_PALETTIZED         0x0bu
+#define MATERIALS_CONDUCTOR_THRESHOLD 0.2f
+#define PT_MAT_FORMAT_PALETTIZED      0x0bu
 
 static const char *const materials_fields[MATERIALS_FIELDS] = {
 	"roughness", "reflection_scale", "highlight_scale", "emission_scale", "reflectance", "body",
@@ -131,35 +94,36 @@ struct materials_entry
 	float parallax, relief_bump, relief_ao;
 };
 
+struct materials_curated
+{
+	uint32_t set;
+	float values[MATERIALS_FIELDS];
+	uint32_t spec_tint_rgba8;
+};
+
 static struct
 {
 	int read, logging, finish_mode;
 	struct materials_entry *entries;
 	int entry_count;
 	char *names[MATERIALS_MOST];
-	uint32_t words[MATERIALS_MOST * MATERIALS_WORDS];
-	uint32_t spec_tint[MATERIALS_MOST];
+	struct materials_curated curated[MATERIALS_MOST];
 	/* each material's object glow light (its entry's glow_light, else the
 	default) and the default (HALO_LT2_OBJECT_GLOW_LIGHT in its place) */
 	float glow_light[MATERIALS_MOST], glow_light_default;
 	/* each material's host-side relief parameters: parallax, relief_bump, relief_ao */
 	float relief[MATERIALS_MOST][3];
-	/* GPU relief table (4096 x float[4]): { pom_depth, relief_bump, relief_ao, uintBitsToFloat(flags) }
-	where flags bit 0 = rubber_metal, bit 1 = body */
-	uint32_t relief_words[MATERIALS_MOST * 4u];
 	/* CPU-measured model cubemap blur & tint cache (matching lt2_reflect_cube_mean.comp) */
 	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
 	float cube_r[XGPU_WORLD_RT_TEXTURES];
 	uint32_t cube_tint[XGPU_WORLD_RT_TEXTURES];
-	/* Scenery / FP weapon family & profile classification (bits 16..27 of PT_MAT_WORD_FLAGS) */
+	/* Scenery / FP weapon family & profile classification (packed into canonical PbrMaterial header) */
 	uint8_t scenery_family[MATERIALS_MOST];
 	uint8_t scenery_profile[MATERIALS_MOST];
 	uint32_t map_biome;
 	uint32_t scenery_gen;
 	uint64_t evals_serial;
-	int pbr_dirty, buffer_dirty;
-	struct xgpu_vulkan_buffer *buffer;
-	struct xgpu_vulkan_buffer *relief_buffer;
+	int pbr_dirty;
 	/* Canonical 128-byte PbrMaterial table (xgpu_pbr_material_abi.h, 512 KB GPU buffer) */
 	struct xgpu_pbr_material pbr[PBR_MATERIALS_MAX];
 	uint8_t pbr_synthetic[PBR_MATERIALS_MAX];
@@ -299,15 +263,11 @@ static int materials_parse(const char *text, const char *source)
 					rgb[1] >= 0.0f && rgb[1] <= 1.0f &&
 					rgb[2] >= 0.0f && rgb[2] <= 1.0f)
 				{
-					uint32_t r7 = (uint32_t)(rgb[0] * 127.0f + 0.5f) & 127u;
-					uint32_t g7 = (uint32_t)(rgb[1] * 127.0f + 0.5f) & 127u;
-					uint32_t b7 = (uint32_t)(rgb[2] * 127.0f + 0.5f) & 127u;
 					uint32_t r8 = (uint32_t)(rgb[0] * 255.0f + 0.5f) & 255u;
 					uint32_t g8 = (uint32_t)(rgb[1] * 255.0f + 0.5f) & 255u;
 					uint32_t b8 = (uint32_t)(rgb[2] * 255.0f + 0.5f) & 255u;
 
-					entry->set = (entry->set & 0x3ffu) | MATERIALS_SPECULAR_TINT |
-						(r7 << 10u) | (g7 << 17u) | (b7 << 24u);
+					entry->set = (entry->set & 0x3ffu) | MATERIALS_SPECULAR_TINT;
 					entry->spec_tint_rgba8 = r8 | (g8 << 8u) | (b8 << 16u) | (255u << 24u);
 				}
 				else
@@ -880,6 +840,38 @@ static uint32_t pbr_pack_f16x2(float lo, float hi)
 	return (uint32_t)pbr_f32_to_f16(lo) | ((uint32_t)pbr_f32_to_f16(hi) << 16u);
 }
 
+static float pbr_f16_to_f32(uint16_t h)
+{
+	uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16u;
+	uint32_t exp = (uint32_t)((h >> 10u) & 0x1Fu);
+	uint32_t mant = (uint32_t)(h & 0x03FFu);
+	uint32_t bits;
+	float out;
+
+	if (exp == 0u)
+	{
+		if (mant == 0u)
+			bits = sign;
+		else
+		{
+			exp = 1u;
+			while ((mant & 0x0400u) == 0u)
+			{
+				mant <<= 1u;
+				exp--;
+			}
+			mant &= 0x03FFu;
+			bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+		}
+	}
+	else if (exp == 31u)
+		bits = sign | 0x7F800000u | (mant << 13u);
+	else
+		bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+	memcpy(&out, &bits, sizeof(out));
+	return out;
+}
+
 static void pbr_d3d_to_rgba(uint32_t argb, float out[4])
 {
 	out[0] = (float)((argb >> 16u) & 255u) * (1.0f / 255.0f);
@@ -937,113 +929,13 @@ static uint32_t pbr_strip_default(uint32_t slot, uint32_t def_a, uint32_t def_b)
 	return slot;
 }
 
-/* Bake words 8..15 (the legacy 64B unified PBR block) for one material from its curated words[0..7],
-its HIT_EVALS record, and the CPU-measured cubemap stats. */
-static void materials_bake_legacy_pbr_one(uint32_t material)
-{
-	uint32_t *words = &materials.words[material * MATERIALS_WORDS];
-	uint32_t set = words[0];
-	uint32_t bits = 0u, cube = 0u, flags = 0u, cube_tint = 0u, spec_tint = 0u;
-	float perp_a = 0.0f, para_a = 0.0f;
-	float cube_r = 0.0f, base_a2_q = 0.0f;
-	float curated_rough = -1.0f, curated_refl = -1.0f, emission_scale = 1.0f;
-
-	if ((set & (1u << 0u)) != 0u)
-	{
-		flags |= PT_MAT_FLAG_HAS_CURATED_ROUGH;
-		memcpy(&curated_rough, &words[1u + 0u], sizeof(curated_rough));
-		curated_rough = materials_clampf(curated_rough, 0.0f, 1.0f);
-	}
-	if ((set & (1u << 4u)) != 0u)
-	{
-		flags |= PT_MAT_FLAG_HAS_CURATED_REFL;
-		memcpy(&curated_refl, &words[1u + 4u], sizeof(curated_refl));
-		curated_refl = materials_clampf(curated_refl, 0.0f, 1.0f);
-		if (curated_refl >= PT_MAT_CONDUCTOR_THRESHOLD)
-			flags |= PT_MAT_FLAG_IS_CONDUCTOR;
-	}
-	if ((set & (1u << 3u)) != 0u)
-	{
-		float em = 1.0f;
-
-		memcpy(&em, &words[1u + 3u], sizeof(em));
-		emission_scale = em >= 0.0f ? em : 1.0f;
-	}
-	if ((set & MATERIALS_SPECULAR_TINT) != 0u)
-	{
-		flags |= PT_MAT_FLAG_HAS_SPEC_TINT;
-		spec_tint = materials.spec_tint[material];
-	}
-	if (xgpu_vulkan_rt_material_eval_pbr(material, &bits, &cube, &perp_a, &para_a))
-	{
-		uint32_t cls = bits & 15u;
-
-		flags |= PT_MAT_FLAG_VALID;
-		if (cls == PT_MAT_EVAL_CLASS_MODEL)
-		{
-			flags |= PT_MAT_FLAG_IS_MODEL;
-			if (fmaxf(perp_a, para_a) > 0.0f)
-				flags |= PT_MAT_FLAG_HAS_REFL;
-			if (cube > 0u && cube < XGPU_WORLD_RT_TEXTURES)
-			{
-				cube_r = materials.cube_r[cube];
-				cube_tint = materials.cube_tint[cube];
-				if ((cube_tint >> 24u) != 0u)
-					flags |= PT_MAT_FLAG_HAS_CUBE_TINT;
-			}
-		}
-		else if (cls == PT_MAT_EVAL_CLASS_ENVIRONMENT)
-		{
-			flags |= PT_MAT_FLAG_IS_ENV;
-			if ((bits & (PT_MAT_EVAL_DYNAMIC_MIRROR | PT_MAT_EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
-			{
-				int has_spec_hi = perp_a > 0.0f;
-
-				if (has_spec_hi || (bits & PT_MAT_EVAL_REFLECTION) != 0u)
-				{
-					float base_a2 = has_spec_hi
-						? ((bits & PT_MAT_EVAL_SPECULAR_EXTRA_SHINY) != 0u ? (2.0f / 130.0f) : (2.0f / 34.0f))
-						: 0.0f;
-					float base_rq = base_a2 > 0.0f
-						? floorf(sqrtf(sqrtf(base_a2)) * 255.0f + 0.5f) * (1.0f / 255.0f)
-						: 0.0f;
-					float base_rq2 = base_rq * base_rq;
-
-					flags |= PT_MAT_FLAG_ENV_TOKSVIG;
-					base_a2_q = fmaxf(base_a2, base_rq2 * base_rq2);
-				}
-			}
-		}
-	}
-	if (materials.scenery_family[material] != 0u)
-	{
-		uint32_t sc_fam = (uint32_t)materials.scenery_family[material];
-
-		/* XGPU_SCENERY_FAMILY_TERRAIN and _CLIFF apply strictly to environment (senv) shaders once eval class is known. */
-		if ((sc_fam != XGPU_SCENERY_FAMILY_TERRAIN && sc_fam != XGPU_SCENERY_FAMILY_CLIFF) ||
-			!(flags & PT_MAT_FLAG_VALID) || (flags & PT_MAT_FLAG_IS_ENV))
-		{
-			flags |= ((sc_fam & PT_MAT_SCENERY_FAMILY_MASK) << PT_MAT_SCENERY_FAMILY_SHIFT) |
-				(((uint32_t)materials.scenery_profile[material] & PT_MAT_SCENERY_PROFILE_MASK) << PT_MAT_SCENERY_PROFILE_SHIFT);
-		}
-	}
-	words[PT_MAT_WORD_FLAGS] = flags;
-	memcpy(&words[PT_MAT_WORD_CUBE_R], &cube_r, sizeof(cube_r));
-	words[PT_MAT_WORD_CUBE_TINT] = cube_tint;
-	memcpy(&words[PT_MAT_WORD_ENV_BASE_A2_Q], &base_a2_q, sizeof(base_a2_q));
-	memcpy(&words[PT_MAT_WORD_CURATED_ROUGH], &curated_rough, sizeof(curated_rough));
-	memcpy(&words[PT_MAT_WORD_CURATED_REFL], &curated_refl, sizeof(curated_refl));
-	memcpy(&words[PT_MAT_WORD_EMISSION_SCALE], &emission_scale, sizeof(emission_scale));
-	words[PT_MAT_WORD_SPEC_TINT] = spec_tint;
-}
-
 /* Bake one canonical 128-byte struct xgpu_pbr_material (xgpu_pbr_material_abi.h).
  * Never clobbers synthetic entries (e.g. terrain clutter 4080..4083) and preserves Track 4
  * synth normal/ORM bindless slot attachments across re-bakes. */
 static void materials_bake_canonical_pbr_one(uint32_t mid)
 {
 	struct xgpu_pbr_material out;
-	const uint32_t *words;
+	const struct materials_curated *cur;
 	const struct xgpu_pbr_eval_input *ev;
 	uint8_t ev_mask;
 	int has_mat, has_eval, legacy_eval_ok = 0;
@@ -1074,8 +966,8 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		return;
 
 	memset(&out, 0, sizeof(out));
-	words = &materials.words[mid * MATERIALS_WORDS];
-	set = words[0];
+	cur = &materials.curated[mid];
+	set = cur->set;
 	ev = &materials.pbr_eval[mid];
 	ev_mask = materials.pbr_eval_mask[mid];
 	has_mat = (ev_mask & XGPU_PBR_EVAL_HAS_MATERIAL) != 0u;
@@ -1090,38 +982,25 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	if ((set & (1u << 0u)) != 0u)
 	{
 		flags |= PBR_MAT_HAS_CURATED_ROUGH;
-		memcpy(&curated_rough, &words[1u + 0u], sizeof(curated_rough));
-		curated_rough = materials_clampf(curated_rough, 0.0f, 1.0f);
+		curated_rough = materials_clampf(cur->values[0], 0.0f, 1.0f);
 	}
 	if ((set & (1u << 4u)) != 0u)
 	{
 		flags |= PBR_MAT_HAS_CURATED_REFL;
-		memcpy(&curated_refl, &words[1u + 4u], sizeof(curated_refl));
-		curated_refl = materials_clampf(curated_refl, 0.0f, 1.0f);
-		if (curated_refl >= PT_MAT_CONDUCTOR_THRESHOLD)
+		curated_refl = materials_clampf(cur->values[4], 0.0f, 1.0f);
+		if (curated_refl >= MATERIALS_CONDUCTOR_THRESHOLD)
 			flags |= PBR_MAT_IS_CONDUCTOR;
 	}
 	if ((set & (1u << 3u)) != 0u)
-	{
-		float em = 1.0f;
-
-		memcpy(&em, &words[1u + 3u], sizeof(em));
-		emission_scale = em >= 0.0f ? em : 1.0f;
-	}
+		emission_scale = cur->values[3] >= 0.0f ? cur->values[3] : 1.0f;
 	if ((set & (1u << 5u)) != 0u)
-	{
-		memcpy(&body, &words[1u + 5u], sizeof(body));
-		body = materials_clampf(body, 0.0f, 1.0f);
-	}
+		body = materials_clampf(cur->values[5], 0.0f, 1.0f);
 	if ((set & (1u << 6u)) != 0u)
-	{
-		memcpy(&bump_scale, &words[1u + 6u], sizeof(bump_scale));
-		bump_scale = materials_clampf(bump_scale, 0.0f, 1.0f);
-	}
+		bump_scale = materials_clampf(cur->values[6], 0.0f, 1.0f);
 	if ((set & MATERIALS_SPECULAR_TINT) != 0u)
 	{
 		flags |= PBR_MAT_HAS_SPEC_TINT;
-		spec_tint = materials.spec_tint[mid];
+		spec_tint = cur->spec_tint_rgba8;
 	}
 	if ((set & MATERIALS_RUBBER_METAL) != 0u)
 		flags |= PBR_MAT_RUBBER_METAL;
@@ -1569,7 +1448,7 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	out.base_tint_rg = pbr_pack_f16x2(base_tint_lin[0], base_tint_lin[1]);
 	out.base_tint_b_ior = pbr_pack_f16x2(base_tint_lin[2], ior);
 	out.spec_tint_rgba8 = (flags & PBR_MAT_HAS_SPEC_TINT) ? spec_tint :
-		((words[0] & 0x80000000u) ? (words[0] & (0x80000000u | (255u << 10u))) : 0u);
+		((set & 0x80000000u) ? (set & (0x80000000u | (255u << 10u))) : 0u);
 	out.cube_tint_rgba8 = cube_tint;
 
 	/* Pack Cache Line 1 (bytes 64..127) */
@@ -1582,12 +1461,6 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	out.coat_bump_scale = pbr_pack_f16x2(body, bump_scale);
 
 	materials.pbr[mid] = out;
-}
-
-static void materials_bake_pbr_one(uint32_t material)
-{
-	materials_bake_legacy_pbr_one(material);
-	materials_bake_canonical_pbr_one(material);
 }
 
 static void materials_sync_pbr(void)
@@ -1604,27 +1477,12 @@ static void materials_sync_pbr(void)
 		materials.evals_serial = evals_serial;
 		materials.pbr_dirty = 1;
 	}
-	if (!materials.buffer)
-	{
-		materials.buffer = xgpu_vulkan_lt2_buffer(sizeof(materials.words));
-		if (materials.buffer)
-		{
-			materials.pbr_dirty = 1;
-			materials.buffer_dirty = 1;
-		}
-	}
 	if (materials.pbr_dirty)
 	{
 		for (material = 0u; material < MATERIALS_MOST; material++)
-			materials_bake_pbr_one(material);
+			materials_bake_canonical_pbr_one(material);
 		materials.pbr_dirty = 0;
-		materials.buffer_dirty = 1;
 		materials.pbr_buffer_dirty = 1;
-	}
-	if (materials.buffer && materials.buffer_dirty)
-	{
-		xgpu_vulkan_buffer_write(materials.buffer, 0, materials.words, sizeof(materials.words), 0);
-		materials.buffer_dirty = 0;
 	}
 	if (materials.pbr_buffer && materials.pbr_buffer_dirty)
 	{
@@ -1636,7 +1494,7 @@ static void materials_sync_pbr(void)
 /* Overlay only optical fields, preserving lamp power and relief. The
 ordinary table stays in force for every unreviewed shader. The upper
 bits are available only on materials without an explicit specular tint. */
-static void materials_finish(const char *path, uint32_t *words)
+static void materials_finish(const char *path, struct materials_curated *cur)
 {
 	static const struct
 	{
@@ -1661,36 +1519,35 @@ static void materials_finish(const char *path, uint32_t *words)
 		{
 			float r = finishes[mid].polished / 255.0f, f0 = finishes[mid].f0 / 65535.0f;
 
-			words[0] |= (1u << 0) | (1u << 4);
-			memcpy(&words[1], &r, sizeof(r));
-			memcpy(&words[5], &f0, sizeof(f0));
+			cur->set |= (1u << 0) | (1u << 4);
+			cur->values[0] = r;
+			cur->values[4] = f0;
 			if (materials.finish_mode == 2 && finishes[mid].polished != finishes[mid].recess &&
-				!(words[0] & MATERIALS_SPECULAR_TINT))
-				words[0] |= 0x80000000u | ((uint32_t)finishes[mid].recess << 10);
+				!(cur->set & MATERIALS_SPECULAR_TINT))
+				cur->set = (cur->set & ~(0x80000000u | (255u << 10u))) |
+					0x80000000u | ((uint32_t)finishes[mid].recess << 10u);
 			return;
 		}
 	}
 }
 
-/* the material's words from its name's entry (none: zeros); whether it has
+/* the material's curated overrides from its name's entry (none: zeros); whether it has
 one. Exact path matches take precedence over '*' wildcard entries; among
 wildcards, the entry with the most literal characters wins. */
 static int materials_match(uint32_t material)
 {
-	uint32_t *words = &materials.words[material * MATERIALS_WORDS];
+	struct materials_curated *cur = &materials.curated[material];
 	char *folded;
 	int k, field, best = -1, best_score = -1;
 
-	memset(words, 0, MATERIALS_WORDS * sizeof(words[0]));
-	materials.spec_tint[material] = 0u;
-	memset(&materials.relief_words[material * 4u], 0, 4u * sizeof(materials.relief_words[0]));
+	memset(cur, 0, sizeof(*cur));
 	materials.glow_light[material] = materials.glow_light_default;
 	materials.relief[material][0] = 0.0f;
 	materials.relief[material][1] = 0.0f;
 	materials.relief[material][2] = 0.0f;
 	if (!materials.names[material] || !materials.entry_count || !(folded = strdup(materials.names[material])))
 	{
-		materials_bake_pbr_one(material);
+		materials_bake_canonical_pbr_one(material);
 		return 0;
 	}
 	materials_fold(folded);
@@ -1725,34 +1582,21 @@ static int materials_match(uint32_t material)
 	}
 	if (best >= 0)
 	{
-		words[0] = materials.entries[best].set;
-		materials.spec_tint[material] = materials.entries[best].spec_tint_rgba8;
+		cur->set = materials.entries[best].set;
+		cur->spec_tint_rgba8 = materials.entries[best].spec_tint_rgba8;
 		for (field = 0; field < MATERIALS_FIELDS; field++)
-			memcpy(&words[1 + field], &materials.entries[best].values[field], sizeof(float));
+			cur->values[field] = materials.entries[best].values[field];
 		if (materials.entries[best].glow_light >= 0.0f)
 			materials.glow_light[material] = materials.entries[best].glow_light;
 		materials.relief[material][0] = materials.entries[best].parallax;
 		materials.relief[material][1] = materials.entries[best].relief_bump;
 		materials.relief[material][2] = materials.entries[best].relief_ao;
-		{
-			uint32_t *rwords = &materials.relief_words[material * 4u];
-			uint32_t rflags = 0u;
-
-			if (words[0] & MATERIALS_RUBBER_METAL)
-				rflags |= 1u;
-			if (words[0] & (1u << 5))
-				rflags |= 2u;
-			memcpy(&rwords[0], &materials.relief[material][0], sizeof(float));
-			memcpy(&rwords[1], &materials.relief[material][1], sizeof(float));
-			memcpy(&rwords[2], &materials.relief[material][2], sizeof(float));
-			rwords[3] = rflags;
-		}
 	}
 	if (materials.finish_mode && xgpu_vulkan_pt_on())
-		materials_finish(folded, words);
-	materials_bake_pbr_one(material);
+		materials_finish(folded, cur);
+	materials_bake_canonical_pbr_one(material);
 	free(folded);
-	return words[0] != 0 || materials.glow_light[material] != materials.glow_light_default ||
+	return cur->set != 0u || materials.glow_light[material] != materials.glow_light_default ||
 		materials.relief[material][0] > 0.0f || materials.relief[material][1] > 0.0f ||
 		materials.relief[material][2] > 0.0f;
 }
@@ -1768,15 +1612,6 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 	if (!record)
 		return;
 	materials_read();
-	if (!materials.buffer)
-	{
-		materials.buffer = xgpu_vulkan_lt2_buffer(sizeof(materials.words));
-		if (materials.buffer)
-		{
-			materials.pbr_dirty = 1;
-			materials.buffer_dirty = 1;
-		}
-	}
 	/* (none: the map's names let go of, and their overrides) */
 	if (!record->count)
 	{
@@ -1787,10 +1622,8 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 			free(materials.names[k]);
 			materials.names[k] = NULL;
 		}
-		memset(materials.words, 0, sizeof(materials.words));
-		memset(materials.spec_tint, 0, sizeof(materials.spec_tint));
+		memset(materials.curated, 0, sizeof(materials.curated));
 		memset(materials.relief, 0, sizeof(materials.relief));
-		memset(materials.relief_words, 0, sizeof(materials.relief_words));
 		memset(materials.cube_version, 0, sizeof(materials.cube_version));
 		memset(materials.cube_r, 0, sizeof(materials.cube_r));
 		memset(materials.cube_tint, 0, sizeof(materials.cube_tint));
@@ -1798,12 +1631,6 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		memset(materials.scenery_profile, 0, sizeof(materials.scenery_profile));
 		materials.map_biome = UINT32_MAX;
 		materials.scenery_gen++;
-		materials.pbr_dirty = 1;
-		materials.buffer_dirty = 0;
-		if (materials.buffer)
-			xgpu_vulkan_buffer_write(materials.buffer, 0, materials.words, sizeof(materials.words), 0);
-		if (materials.relief_buffer)
-			xgpu_vulkan_buffer_write(materials.relief_buffer, 0, materials.relief_words, sizeof(materials.relief_words), 0);
 		xgpu_vulkan_lt2_materials_reset();
 		return;
 	}
@@ -1822,19 +1649,15 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		materials.names[material] = strdup(name);
 		if (materials_match(material))
 		{
-			const uint32_t *words = &materials.words[material * MATERIALS_WORDS];
+			const struct materials_curated *cur = &materials.curated[material];
 			char said[256];
 			int field, at = 0;
 
 			said[0] = 0;
 			for (field = 0; field < MATERIALS_FIELDS && at < (int)sizeof(said); field++)
-				if (words[0] & (1u << field))
-				{
-					float value;
-
-					memcpy(&value, &words[1 + field], sizeof(value));
-					at += snprintf(said + at, sizeof(said) - (size_t)at, " %s %g", materials_fields[field], value);
-				}
+				if (cur->set & (1u << field))
+					at += snprintf(said + at, sizeof(said) - (size_t)at, " %s %g",
+						materials_fields[field], (double)cur->values[field]);
 			if (materials.glow_light[material] != materials.glow_light_default && at < (int)sizeof(said))
 				at += snprintf(said + at, sizeof(said) - (size_t)at, " glow_light %g", (double)materials.glow_light[material]);
 			if (materials.relief[material][0] > 0.0f && at < (int)sizeof(said))
@@ -1843,7 +1666,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 				at += snprintf(said + at, sizeof(said) - (size_t)at, " relief_bump %g", (double)materials.relief[material][1]);
 			if (materials.relief[material][2] > 0.0f && at < (int)sizeof(said))
 				at += snprintf(said + at, sizeof(said) - (size_t)at, " relief_ao %g", (double)materials.relief[material][2]);
-			if ((words[0] & MATERIALS_RUBBER_METAL) != 0u && at < (int)sizeof(said))
+			if ((cur->set & MATERIALS_RUBBER_METAL) != 0u && at < (int)sizeof(said))
 				at += snprintf(said + at, sizeof(said) - (size_t)at, " rubber_metal");
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 materials: material %u (%s):%s", material, name, said);
 		}
@@ -1853,7 +1676,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		high = material > high ? material : high;
 	}
 	/* Re-detect map biome across all loaded names (multiple batches may arrive)
-	and refresh PT_MAT_WORD_FLAGS on all classified materials. */
+	and refresh canonical PbrMaterial Astra header bits on all classified materials. */
 	{
 		uint32_t new_biome = xgpu_vulkan_scenery_detect_map_biome((const char *const *)materials.names, MATERIALS_MOST);
 		int scenery_changed = (new_biome != materials.map_biome);
@@ -1877,11 +1700,11 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 			for (k = 0; k < MATERIALS_MOST; k++)
 			{
 				if (materials.names[k] || materials.scenery_family[k])
-					materials_bake_pbr_one(k);
+					materials_bake_canonical_pbr_one(k);
 			}
 			materials.scenery_gen++;
 			materials.pbr_dirty = 1;
-			materials.buffer_dirty = 1;
+			materials.pbr_buffer_dirty = 1;
 			low = 0u;
 			high = MATERIALS_MOST - 1u;
 		}
@@ -1890,19 +1713,11 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 			for (k = low; k <= high; k++)
 			{
 				if (materials.scenery_family[k])
-					materials_bake_pbr_one(k);
+					materials_bake_canonical_pbr_one(k);
 			}
 			materials.scenery_gen++;
 		}
 	}
-	/* (the named run's words, in the stream's order: lt2's frames from now
-	read them) */
-	if (materials.buffer && low <= high)
-		xgpu_vulkan_buffer_write(materials.buffer, low * MATERIALS_WORDS * 4u, &materials.words[low * MATERIALS_WORDS],
-			(high - low + 1) * MATERIALS_WORDS * 4u, 0);
-	if (materials.relief_buffer && low <= high)
-		xgpu_vulkan_buffer_write(materials.relief_buffer, low * 4u * 4u, &materials.relief_words[low * 4u],
-			(high - low + 1) * 4u * 4u, 0);
 	if (low <= high)
 	{
 		if (materials.pbr_buffer)
@@ -1947,20 +1762,10 @@ uint32_t xgpu_vulkan_lt2_materials_scenery_gen(void)
 	return materials.scenery_gen;
 }
 
-struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_buffer(void)
-{
-	materials_sync_pbr();
-	return materials.buffer;
-}
-
 void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame)
 {
-	struct xgpu_vulkan_buffer *pbr_buf;
+	struct xgpu_vulkan_buffer *pbr_buf = xgpu_vulkan_lt2_materials_pbr_buffer();
 
-	materials_sync_pbr();
-	if (materials.buffer)
-		xgpu_vulkan_lt2_set_buffer(frame, MATERIALS_BUFFER, materials.buffer);
-	pbr_buf = xgpu_vulkan_lt2_materials_pbr_buffer();
 	if (pbr_buf)
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PBR_MATERIALS, pbr_buf);
 }
@@ -1969,16 +1774,14 @@ void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame)
 (the bake's glows' light, xgpu_vulkan_lt2_bake.c's lt2_bake_glows) */
 float xgpu_vulkan_lt2_material_emission_scale(uint32_t material)
 {
-	const uint32_t *words;
-	float value;
+	uint32_t w26;
 
-	if (material >= MATERIALS_MOST)
+	if (material >= PBR_MATERIALS_MAX)
 		return 1.0f;
-	words = &materials.words[material * MATERIALS_WORDS];
-	if (!(words[0] & (1u << 3)))
+	w26 = materials.pbr[material].emit_rad_b_scale;
+	if (w26 == 0u && materials.pbr[material].base_tint_b_ior == 0u)
 		return 1.0f;
-	memcpy(&value, &words[1 + 3], sizeof(value));
-	return value >= 0.0f ? value : 1.0f;
+	return pbr_f16_to_f32((uint16_t)(w26 >> 16u));
 }
 
 /* whether a material's entry sets its emission_scale (an authored choice:
@@ -1986,12 +1789,12 @@ the bake's additive surfaces with no lamp emit only so, xgpu_vulkan_lt2_
 bake.c's lt2_bake_glows_decide) */
 int xgpu_vulkan_lt2_material_emission_set(uint32_t material)
 {
-	return material < MATERIALS_MOST && (materials.words[material * MATERIALS_WORDS] & (1u << 3)) != 0u;
+	return material < MATERIALS_MOST && (materials.curated[material].set & (1u << 3u)) != 0u;
 }
 
 int xgpu_vulkan_lt2_material_pt_uses_tag_power(uint32_t material)
 {
-	return material < MATERIALS_MOST && (materials.words[material * MATERIALS_WORDS] & MATERIALS_PT_TAG_POWER) != 0;
+	return material < PBR_MATERIALS_MAX && (materials.pbr[material].flags & PBR_MAT_PT_TAG_POWER) != 0u;
 }
 
 float xgpu_vulkan_lt2_material_glow_light(uint32_t material)
@@ -2007,12 +1810,14 @@ int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *b
 	int rubber_metal = 0;
 
 	materials_read();
-	if (material < MATERIALS_MOST && materials.names[material])
+	if (material < PBR_MATERIALS_MAX && materials.names[material])
 	{
-		p = materials.relief[material][0];
-		b = materials.relief[material][1];
-		a = materials.relief[material][2];
-		rubber_metal = (materials.words[material * MATERIALS_WORDS] & MATERIALS_RUBBER_METAL) != 0u;
+		const struct xgpu_pbr_material *pm = &materials.pbr[material];
+
+		p = pbr_f16_to_f32((uint16_t)(pm->relief_pom_bump & 0xFFFFu));
+		b = pbr_f16_to_f32((uint16_t)(pm->relief_pom_bump >> 16u));
+		a = pbr_f16_to_f32((uint16_t)(pm->relief_ao_cutoff & 0xFFFFu));
+		rubber_metal = (pm->flags & PBR_MAT_RUBBER_METAL) != 0u;
 	}
 	if (rubber_metal)
 		a += XGPU_VULKAN_LT2_RELIEF_RUBBER_METAL_BIAS;
@@ -2023,42 +1828,6 @@ int xgpu_vulkan_lt2_material_relief(uint32_t material, float *parallax, float *b
 	if (ao)
 		*ao = a;
 	return p > 0.0f || b > 0.0f || a > 0.0f;
-}
-
-uint32_t xgpu_vulkan_lt2_material_pt_info(uint32_t material, float *out_roughness, float *out_reflectance)
-{
-	const uint32_t *words;
-	uint32_t set;
-	float r = -1.0f, refl = -1.0f;
-
-	if (material < MATERIALS_MOST)
-	{
-		words = &materials.words[material * MATERIALS_WORDS];
-		set = words[0];
-		if (set & (1u << 0))
-			memcpy(&r, &words[1 + 0], sizeof(r));
-		if (set & (1u << 4))
-			memcpy(&refl, &words[1 + 4], sizeof(refl));
-	}
-	else
-		set = 0u;
-	if (out_roughness)
-		*out_roughness = r;
-	if (out_reflectance)
-		*out_reflectance = refl;
-	return set;
-}
-
-struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_relief_buffer(void)
-{
-	if (!materials.relief_buffer)
-	{
-		materials.relief_buffer = xgpu_vulkan_lt2_buffer(sizeof(materials.relief_words));
-		if (materials.relief_buffer)
-			xgpu_vulkan_buffer_write(materials.relief_buffer, 0, materials.relief_words,
-				sizeof(materials.relief_words), 0);
-	}
-	return materials.relief_buffer;
 }
 
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_pbr_buffer(void)
@@ -2189,21 +1958,10 @@ void xgpu_vulkan_lt2_materials_shutdown(void)
 		xgpu_vulkan_lt2_buffer_free(materials.pbr_buffer);
 		materials.pbr_buffer = NULL;
 	}
-	if (materials.relief_buffer)
-	{
-		xgpu_vulkan_lt2_buffer_free(materials.relief_buffer);
-		materials.relief_buffer = NULL;
-	}
-	if (materials.buffer)
-	{
-		xgpu_vulkan_lt2_buffer_free(materials.buffer);
-		materials.buffer = NULL;
-	}
 	memset(materials.cube_version, 0, sizeof(materials.cube_version));
 	memset(materials.cube_r, 0, sizeof(materials.cube_r));
 	memset(materials.cube_tint, 0, sizeof(materials.cube_tint));
 	materials.evals_serial = 0;
 	materials.pbr_dirty = 1;
-	materials.buffer_dirty = 0;
 	materials.pbr_buffer_dirty = 0;
 }

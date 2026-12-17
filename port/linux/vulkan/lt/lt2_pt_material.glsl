@@ -37,26 +37,37 @@ float pt_roughness(uint material, float roughness, bool authored, float coverage
     float cube_r = 0.0;
     float env_extra_a2 = 0.0;
     float curated = -1.0;
+    uint pbr_flags = 0u;
     if (material < LT2_MATERIALS_MOST)
     {
-        uint mat_base = material * LT2_MATERIALS_WORDS;
-        uint flags = lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_FLAGS];
-        if ((flags & PT_MAT_FLAG_VALID) != 0u)
+        pbr_flags = LT2_PBR_WORD(material, 1u);
+        if ((pbr_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u)
+            curated = unpackHalf2x16(LT2_PBR_WORD(material, 11u)).x;
+        if ((pbr_flags & LT2_PBR_FLAG_VALID) != 0u)
         {
-            is_model = (flags & PT_MAT_FLAG_IS_MODEL) != 0u;
-            has_refl = (flags & PT_MAT_FLAG_HAS_REFL) != 0u;
-            if (is_model)
-                cube_r = uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_CUBE_R]);
-            if ((flags & PT_MAT_FLAG_HAS_CURATED_ROUGH) != 0u)
+            uint domain = LT2_PBR_WORD(material, 0u) & LT2_PBR_HDR_DOMAIN_MASK;
+            float base_r = unpackHalf2x16(LT2_PBR_WORD(material, 8u)).y;
+            if (domain == LT2_PBR_DOMAIN_SOSO || domain == LT2_PBR_DOMAIN_SENV_ON_MODEL)
             {
-                curated = uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_CURATED_ROUGH]);
-                if (!authored && !is_model && (flags & PT_MAT_FLAG_ENV_TOKSVIG) != 0u)
-                {
-                    float base_a2_q = uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_ENV_BASE_A2_Q]);
-                    float r2 = clamp(roughness, 0.0, 1.0);
-                    r2 *= r2;
-                    env_extra_a2 = max(r2 * r2 - base_a2_q, 0.0);
-                }
+                is_model = true;
+                has_refl = base_r < 0.5;
+                cube_r = unpackHalf2x16(LT2_PBR_WORD(material, 10u)).y;
+            }
+            else if (domain == LT2_PBR_DOMAIN_SENV && curated >= 0.0 && !authored &&
+                (pbr_flags & (LT2_PBR_FLAG_IS_DYNAMIC_MIRROR | LT2_PBR_FLAG_BUMP_IS_SPEC_MASK)) == 0u &&
+                base_r < 0.999)
+            {
+                // Recover mipmap Toksvig bump variance (2 * bump_variance in GGX alpha^2 = r^4 space)
+                // from canonical base_roughness so curated materials.toml roughness preserves
+                // mipmap normal filtering on distant/minified bump maps while staying crisp up close.
+                float base_r2 = base_r * base_r;
+                float base_a2 = base_r2 * base_r2;
+                float base_rq = base_r > 0.0 ? floor(base_r * 255.0 + 0.5) * (1.0 / 255.0) : 0.0;
+                float base_rq2 = base_rq * base_rq;
+                float base_a2_q = max(base_a2, base_rq2 * base_rq2);
+                float r2 = clamp(roughness, 0.0, 1.0);
+                r2 *= r2;
+                env_extra_a2 = max(r2 * r2 - base_a2_q, 0.0);
             }
         }
         else
@@ -91,7 +102,6 @@ float pt_roughness(uint material, float roughness, bool authored, float coverage
                     env_extra_a2 = max(r2 * r2 - base_a2_q, 0.0);
                 }
             }
-            curated = lt2_material_value(material, LT2_MATERIAL_ROUGHNESS, -1.0);
         }
     }
     if (authored)
@@ -126,8 +136,8 @@ float pt_roughness(uint material, float roughness, bool authored, float coverage
         roughness = cube_r;
     if (curated >= 0.0)
     {
-        uint flags = lt2_buffers[LT2_MATERIALS_BUFFER].words[material * LT2_MATERIALS_WORDS];
-        float c = pt_finish(flags, clamp(curated, 0.0, 1.0), is_model ? 1.0 : coverage);
+        uint finish_flags = (pbr_flags & LT2_PBR_FLAG_HAS_SPEC_TINT) == 0u ? LT2_PBR_WORD(material, 14u) : 0u;
+        float c = pt_finish(finish_flags, clamp(curated, 0.0, 1.0), is_model ? 1.0 : coverage);
         if (env_extra_a2 > 0.0)
         {
             float c2 = c * c;
@@ -142,14 +152,13 @@ void pt_cube_tint(uint material, inout vec3 f0, inout vec3 f90)
 {
     if (material >= LT2_MATERIALS_MOST)
         return;
-    uint mat_base = material * LT2_MATERIALS_WORDS;
-    uint flags = lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_FLAGS];
+    uint pbr_flags = LT2_PBR_WORD(material, 1u);
     uint packed_ct = 0u;
-    if ((flags & PT_MAT_FLAG_VALID) != 0u)
+    if ((pbr_flags & LT2_PBR_FLAG_VALID) != 0u)
     {
-        if ((flags & PT_MAT_FLAG_HAS_CUBE_TINT) == 0u)
+        if ((pbr_flags & LT2_PBR_FLAG_HAS_CUBE_TINT) == 0u)
             return;
-        packed_ct = lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + PT_MAT_WORD_CUBE_TINT];
+        packed_ct = LT2_PBR_WORD(material, 15u);
     }
     else
     {

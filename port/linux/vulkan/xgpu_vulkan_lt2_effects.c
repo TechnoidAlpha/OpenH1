@@ -1247,7 +1247,7 @@ void xgpu_vulkan_lt2_effects_begin_for(struct xgpu_vulkan_lt2_frame *frame, int 
 	int k;
 
 	memset(row, 0, sizeof(frame->common->lane[0]));
-	/* (the material table's overrides, in lane I's third buffer slot) */
+	/* (the canonical PBR material table, in LT2_BUFFER_PBR_MATERIALS) */
 	xgpu_vulkan_lt2_materials_frame(frame);
 	effects.copy_count = 0;
 	effects.chosen = NULL;

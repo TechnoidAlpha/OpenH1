@@ -12621,7 +12621,6 @@ static void rt_terrain_upload_clutter_materials(uint32_t biome)
 	uint32_t hit_mats[XGPU_TERRAIN_CLUTTER_MAT_COUNT][16];
 	uint32_t hit_evals[XGPU_TERRAIN_CLUTTER_MAT_COUNT][32];
 	uint32_t pt_mats[XGPU_TERRAIN_CLUTTER_MAT_COUNT][16];
-	struct xgpu_vulkan_buffer *mat_buf;
 	uint32_t k;
 
 	if (!rt.hit_words)
@@ -12676,12 +12675,6 @@ static void rt_terrain_upload_clutter_materials(uint32_t biome)
 		pbr.relief_ao_cutoff = rt_half(0.0f) | (rt_half(127.0f / 255.0f) << 16u);
 		pbr.coat_bump_scale = rt_half(0.0f) | (rt_half(1.0f) << 16u);
 		xgpu_vulkan_lt2_materials_set_synthetic(mid, &pbr);
-	}
-	mat_buf = xgpu_vulkan_lt2_materials_buffer();
-	if (mat_buf)
-	{
-		xgpu_vulkan_buffer_write(mat_buf, (VkDeviceSize)XGPU_TERRAIN_CLUTTER_MAT_BASE * 16u * 4u,
-			pt_mats, sizeof(pt_mats), 0);
 	}
 	rt.clutter_mat_biome = biome;
 	rt.clutter_mat_uploaded = 1;

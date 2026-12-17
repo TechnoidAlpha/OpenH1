@@ -574,7 +574,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 (guide.y & (1u << 30u)) != 0u && (guide.z & 0xFF000000u) == 0u &&
                 pass.weather_params.z == 0.0 &&
                 (mat_act >= LT2_MATERIALS_MOST ||
-                 lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_act * LT2_MATERIALS_WORDS] == 0u);
+                 (LT2_PBR_WORD(mat_act, 1u) & LT2_PBR_CURATED_BRDF_MASK) == 0u);
             if (matte_bsp)
             {
                 uint mtag = (guide.z ^ (guide.z >> 7u)) & 0x1Fu;

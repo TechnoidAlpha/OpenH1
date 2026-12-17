@@ -20,49 +20,40 @@
 #ifndef LT2_MATERIAL_GLSL
 #define LT2_MATERIAL_GLSL
 
-// 16 words (64 bytes, 1 cache line) a material:
-//   words 0..7   curated table (0: bitmask + spec tint bits 9..30, 1..7: curated floats)
-//   words 8..15  pre-baked unified PBR block (PT_MAT_WORD_*, PT_MAT_FLAG_*)
-#define LT2_MATERIALS_BUFFER (LT2_BUFFER_OWN_EFFECTS + 2)
+// Canonical 128-byte (32-word, 2x 64B cache line) PbrMaterial SSBO (xgpu_pbr_material_abi.h)
+// bound at LT2_BUFFER_PBR_MATERIALS (slot 27).
 #define LT2_MATERIALS_MOST 4096u
-#define LT2_MATERIALS_WORDS 16u
-#define LT2_MATERIAL_ROUGHNESS 0u
-#define LT2_MATERIAL_REFLECTION_SCALE 1u
-#define LT2_MATERIAL_HIGHLIGHT_SCALE 2u
-#define LT2_MATERIAL_EMISSION_SCALE 3u
-#define LT2_MATERIAL_REFLECTANCE 4u
-#define LT2_MATERIAL_BODY 5u
-#define LT2_MATERIAL_BUMP_SCALE 6u
-#define LT2_MATERIAL_SPECULAR_TINT_BIT (1u << 9u)
+#define LT2_PBR_WORDS 32u
+#define LT2_PBR_WORD(mat, w) (lt2_buffers[LT2_BUFFER_PBR_MATERIALS].words[((mat) << 5u) + (w)])
+
+// Mirror of xgpu_pbr_material_abi.h header/flag bits (prefixed LT2_PBR_* to avoid
+// macro collisions when pt_eval_pbr.glsl is also included).
+#define LT2_PBR_DOMAIN_SENV          1u
+#define LT2_PBR_DOMAIN_SOSO          2u
+#define LT2_PBR_DOMAIN_SENV_ON_MODEL 3u
+#define LT2_PBR_HDR_DOMAIN_MASK      0x7u
+#define LT2_PBR_HDR_ASTRA_FAM_SHIFT  8u
+#define LT2_PBR_HDR_ASTRA_FAM_MASK   0xFFu
+#define LT2_PBR_HDR_ASTRA_PROF_SHIFT 16u
+#define LT2_PBR_HDR_ASTRA_PROF_MASK  0xFFu
+
+#define LT2_PBR_FLAG_VALID             (1u << 0u)
+#define LT2_PBR_FLAG_FOLIAGE           (1u << 3u)
+#define LT2_PBR_FLAG_BUMP_IS_SPEC_MASK (1u << 11u)
+#define LT2_PBR_FLAG_IS_CONDUCTOR      (1u << 19u)
+#define LT2_PBR_FLAG_IS_DYNAMIC_MIRROR (1u << 20u)
+#define LT2_PBR_FLAG_HAS_CURATED_ROUGH (1u << 21u)
+#define LT2_PBR_FLAG_HAS_CURATED_REFL  (1u << 22u)
+#define LT2_PBR_FLAG_HAS_SPEC_TINT     (1u << 23u)
+#define LT2_PBR_FLAG_HAS_CUBE_TINT     (1u << 24u)
+#define LT2_PBR_FLAG_RUBBER_METAL      (1u << 26u)
+#define LT2_PBR_FLAG_PT_TAG_POWER      (1u << 30u)
+#define LT2_PBR_CURATED_BRDF_MASK      (LT2_PBR_FLAG_HAS_CURATED_ROUGH | LT2_PBR_FLAG_HAS_CURATED_REFL | LT2_PBR_FLAG_HAS_SPEC_TINT)
+
 // Clear materials range from water (0.02) through diamond (0.17); higher table F0 denotes a conductor.
 #define LT2_REFLECT_CONDUCTOR 0.2
 
-// Pre-baked unified PBR block (words 8..15 of each 64-byte material entry)
-#define PT_MAT_WORD_FLAGS           8u
-#define PT_MAT_WORD_CUBE_R          9u
-#define PT_MAT_WORD_CUBE_TINT       10u
-#define PT_MAT_WORD_ENV_BASE_A2_Q   11u
-#define PT_MAT_WORD_CURATED_ROUGH   12u
-#define PT_MAT_WORD_CURATED_REFL    13u
-#define PT_MAT_WORD_EMISSION_SCALE  14u
-#define PT_MAT_WORD_SPEC_TINT       15u
-
-#define PT_MAT_FLAG_VALID               (1u << 0u)
-#define PT_MAT_FLAG_IS_MODEL            (1u << 1u)
-#define PT_MAT_FLAG_IS_ENV              (1u << 2u)
-#define PT_MAT_FLAG_HAS_REFL            (1u << 3u)
-#define PT_MAT_FLAG_ENV_TOKSVIG         (1u << 4u)
-#define PT_MAT_FLAG_HAS_CURATED_ROUGH   (1u << 5u)
-#define PT_MAT_FLAG_HAS_CURATED_REFL    (1u << 6u)
-#define PT_MAT_FLAG_HAS_CUBE_TINT       (1u << 7u)
-#define PT_MAT_FLAG_HAS_SPEC_TINT       (1u << 8u)
-#define PT_MAT_FLAG_IS_CONDUCTOR        (1u << 9u)
-// Bits 10..15 reserved for future PT_MAT_FLAG_* flags; bits 16..27 hold widened scenery IDs
-// matching xgpu_vulkan_scenery.h (family: 8 bits 0..255, profile: 4 bits 0..15).
-#define PT_MAT_SCENERY_FAMILY_SHIFT       16u
-#define PT_MAT_SCENERY_FAMILY_MASK        255u
-#define PT_MAT_SCENERY_PROFILE_SHIFT      24u
-#define PT_MAT_SCENERY_PROFILE_MASK       15u
+// Scenery / vehicle / actor family IDs (shared with scenery_dispatch.glsl & xgpu_vulkan_scenery.h)
 #define PT_MAT_SCENERY_FAMILY_NONE        0u
 #define PT_MAT_SCENERY_FAMILY_ROCK        1u
 #define PT_MAT_SCENERY_FAMILY_FP_SHOTGUN  2u
@@ -93,11 +84,19 @@ bool lt2_material_specular_tint(uint material, out vec3 tint)
     tint = vec3(1.0);
     if (material >= LT2_MATERIALS_MOST)
         return false;
-    uint set = lt2_buffers[LT2_MATERIALS_BUFFER].words[material * LT2_MATERIALS_WORDS];
-    if ((set & LT2_MATERIAL_SPECULAR_TINT_BIT) == 0u)
+    uint flags = LT2_PBR_WORD(material, 1u);
+    if ((flags & LT2_PBR_FLAG_HAS_SPEC_TINT) == 0u)
         return false;
-    tint = vec3(float((set >> 10u) & 127u), float((set >> 17u) & 127u), float((set >> 24u) & 127u)) * (1.0 / 127.0);
+    tint = unpackUnorm4x8(LT2_PBR_WORD(material, 14u)).rgb;
     return true;
+}
+
+uint lt2_material_finish_flags(uint material)
+{
+    if (material >= LT2_MATERIALS_MOST)
+        return 0u;
+    uint flags = LT2_PBR_WORD(material, 1u);
+    return (flags & LT2_PBR_FLAG_HAS_SPEC_TINT) == 0u ? LT2_PBR_WORD(material, 14u) : 0u;
 }
 
 // The authored material key, or the triangle's evaluated shader in an older
@@ -122,41 +121,45 @@ vec3 lt2_pt_default_grazing(vec3 f0)
     return any(greaterThan(f0, vec3(0.0))) ? vec3(1.0) : vec3(0.0);
 }
 
-// the material's value of field (LT2_MATERIAL_*) where the table sets it, else derived
-float lt2_material_value(uint material, uint field, float derived)
+float lt2_material_roughness(uint material, float derived)
 {
     if (material >= LT2_MATERIALS_MOST)
         return derived;
-    uint at = material * LT2_MATERIALS_WORDS;
-    uint set = lt2_buffers[LT2_MATERIALS_BUFFER].words[at];
-    return (set & (1u << field)) != 0u ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[at + 1u + field]) :
-        derived;
-}
-
-float lt2_material_roughness(uint material, float derived)
-{
-    return lt2_material_value(material, LT2_MATERIAL_ROUGHNESS, derived);
+    uint flags = LT2_PBR_WORD(material, 1u);
+    if ((flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) == 0u)
+        return derived;
+    return unpackHalf2x16(LT2_PBR_WORD(material, 11u)).x;
 }
 
 float lt2_material_reflection_scale(uint material, float derived)
 {
-    return lt2_material_value(material, LT2_MATERIAL_REFLECTION_SCALE, derived);
+    return derived;
 }
 
 float lt2_material_highlight_scale(uint material)
 {
-    return lt2_material_value(material, LT2_MATERIAL_HIGHLIGHT_SCALE, 1.0);
+    return 1.0;
 }
 
 float lt2_material_emission_scale(uint material)
 {
-    return lt2_material_value(material, LT2_MATERIAL_EMISSION_SCALE, 1.0);
+    if (material >= LT2_MATERIALS_MOST)
+        return 1.0;
+    uint w26 = LT2_PBR_WORD(material, 26u);
+    if (w26 == 0u && LT2_PBR_WORD(material, 13u) == 0u)
+        return 1.0;
+    return unpackHalf2x16(w26).y;
 }
 
 // the material's reflectance head-on (F0) where the table sets it, else -1 (none: classic's albedo and the anchor)
 float lt2_material_reflectance(uint material)
 {
-    return lt2_material_value(material, LT2_MATERIAL_REFLECTANCE, -1.0);
+    if (material >= LT2_MATERIALS_MOST)
+        return -1.0;
+    uint flags = LT2_PBR_WORD(material, 1u);
+    if ((flags & LT2_PBR_FLAG_HAS_CURATED_REFL) == 0u)
+        return -1.0;
+    return unpackHalf2x16(LT2_PBR_WORD(material, 11u)).y;
 }
 
 // On curated metals F0 describes the exposed metal. The environment shader's
@@ -218,12 +221,19 @@ void lt2_pt_guide_reflectance(uint material, uvec4 guide, vec4 specular_tex, out
 
 float lt2_material_body(uint material)
 {
-    return lt2_material_value(material, LT2_MATERIAL_BODY, 0.0);
+    if (material >= LT2_MATERIALS_MOST)
+        return 0.0;
+    return unpackHalf2x16(LT2_PBR_WORD(material, 31u)).x;
 }
 
 float lt2_material_bump_scale(uint material)
 {
-    return lt2_material_value(material, LT2_MATERIAL_BUMP_SCALE, 1.0);
+    if (material >= LT2_MATERIALS_MOST)
+        return 1.0;
+    uint w31 = LT2_PBR_WORD(material, 31u);
+    if (w31 == 0u && LT2_PBR_WORD(material, 13u) == 0u)
+        return 1.0;
+    return unpackHalf2x16(w31).y;
 }
 
 uint lt2_material_scenery_family(uint material, out int profile)
@@ -231,9 +241,9 @@ uint lt2_material_scenery_family(uint material, out int profile)
     profile = 0;
     if (material >= LT2_MATERIALS_MOST)
         return 0u;
-    uint flags = lt2_buffers[LT2_MATERIALS_BUFFER].words[material * LT2_MATERIALS_WORDS + PT_MAT_WORD_FLAGS];
-    profile = int((flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
-    return (flags >> PT_MAT_SCENERY_FAMILY_SHIFT) & PT_MAT_SCENERY_FAMILY_MASK;
+    uint hdr = LT2_PBR_WORD(material, 0u);
+    profile = int((hdr >> LT2_PBR_HDR_ASTRA_PROF_SHIFT) & LT2_PBR_HDR_ASTRA_PROF_MASK);
+    return (hdr >> LT2_PBR_HDR_ASTRA_FAM_SHIFT) & LT2_PBR_HDR_ASTRA_FAM_MASK;
 }
 
 #endif
