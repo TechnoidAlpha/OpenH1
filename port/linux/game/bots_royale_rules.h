@@ -119,6 +119,10 @@ enum
 	_bots_royale_decide_regroup,
 	/* the gulag: at its opponent */
 	_bots_royale_decide_gulag,
+	/* (Glassed's) its squadmate out, the squad's call to be had, no enemy
+	about: to the nearest lit beacon the beam is not on, the action held
+	there to call a Pelican for them (ranked after the revive) */
+	_bots_royale_decide_beacon,
 	NUMBER_OF_BOTS_ROYALE_DECISIONS
 };
 
@@ -146,6 +150,12 @@ struct bots_royale_view
 	one */
 	int fighting;
 	float seconds_since_enemy;
+	/* (Glassed's beacons) its squadmate out watching it and the squad's
+	call to be had; a lit beacon to call at, and how far ahead of the beam
+	it is now */
+	int mate_out;
+	int beacon_lit;
+	float beacon_margin_now;
 };
 
 /* the margins the rules keep (world units) and their times (seconds) */

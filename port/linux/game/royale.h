@@ -306,7 +306,7 @@ stages that are surges, the surge whose start closes the gulag, the land
 (a box round the island's shore with its corners cut: the ring's reach is
 measured over it, and its safe points kept on it), and how long before a
 surge its warning starts; the beacons, the places a squadmate out of the
-fight may be called back to (none yet: nothing calls one); the vehicles'
+fight may be called back to (royale_beacon_*); the vehicles'
 spots, from which the host draws each match's (royale_vehicles.c); the
 Covenant's squads, from which the host draws each match's (glassed_ai.c);
 and the Marines, with the squad they fight (glassed_ai.c) */
@@ -349,6 +349,32 @@ struct royale_glassed_config const *royale_glassed_config_get(void);
 game), and the place of one (FALSE for none) */
 short royale_glassed_beacon_count(void);
 boolean royale_glassed_beacon(short index, real_point3d *position);
+
+/* (Glassed's beacons) a squad's call for a Pelican: an ALIVE player on foot
+within ROYALE_BEACON_REACH of a lit beacon (on the ground), whose squadmate
+is out watching them and still in the game, holds action for
+ROYALE_BEACON_CALL_SECONDS; let go, hit or killed, nothing is spent. Done,
+the squad's one call of the match is spent and the mate rides back to that
+beacon with the start kit. The host counts it and sends the squads' spent
+calls and the calls held; a beacon is dark once the fire reaches it, which
+every machine works out from the fire it models */
+#define ROYALE_BEACON_REACH 2.0f
+#define ROYALE_BEACON_CALL_SECONDS 4.0f
+/* the beacon lit: the island file has it and the fire has not reached it */
+boolean royale_beacon_lit(short index);
+/* the squad's call of the match spent */
+boolean royale_beacon_call_spent(short squad);
+/* the player could call: a Glassed game in play, ALIVE, their squad's call
+not spent, their squadmate out watching them (SPECTATING) */
+boolean royale_beacon_may_call(long player_index);
+/* the player's call being held: its beacon (NONE when none), and how far
+along it is (0 to 1) */
+short royale_beacon_calling(long player_index, real *progress);
+/* the lit beacon the player stands within reach of, on foot (NONE: none) */
+short royale_beacon_in_reach(long player_index);
+/* (Glassed's) a player brought back by a call: their ride's banner's
+words, until they are down on the island */
+boolean royale_beacon_returning(long player_index);
 /* reads port/assets/royale/<map_name>.toml into config: FALSE (config at its
 defaults) if there is none or it does not parse */
 boolean royale_map_config_load(char const *map_name, struct royale_map_config *config);
@@ -533,6 +559,9 @@ unsigned long royale_match_seed(void);
 /* (loot) after a player's unit spawns (the host's spawns: the kit is the
 host's), after the game engine's loadout and before royale_gulag_postspawn */
 void royale_loot_postspawn(long player_index);
+/* (loot, Glassed's beacons) the player's next unit gets the start kit,
+whatever the phase (a mate a call brings back: the host's) */
+void royale_loot_owe_kit(long player_index);
 
 /* (insertion) the insertion lane is linked in (TRUE from its own
 definition): without it INSERTION is skipped and everyone starts ALIVE where

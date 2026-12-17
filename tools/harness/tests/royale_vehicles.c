@@ -152,13 +152,17 @@ static char const *b30_text(boolean of_glassed)
 	return NULL;
 }
 
-/* Glassed's shipped b30 up to its vehicles' spots: the file as it was
-before them */
+/* Glassed's shipped b30 up to its beacons and its vehicles' spots, the
+first of them: the file as it was before them */
 static char const *b30_before_spots(void)
 {
 	static char text[64 * 1024];
 	char const *base = b30_text(TRUE);
 	char const *spots = base ? strstr(base, "\n[[vehicle]]") : NULL;
+	char const *beacons = base ? strstr(base, "\n[[beacon]]") : NULL;
+
+	if (beacons && (!spots || beacons < spots))
+		spots = beacons;
 
 	CHECK(base && spots && strlen(base) < sizeof(text), "no Glassed b30, or no spots in it");
 	snprintf(text, sizeof(text), "%.*s", (int)(spots - base + 1), base);

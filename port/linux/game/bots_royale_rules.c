@@ -447,6 +447,13 @@ short bots_royale_decide(struct bots_royale_view const *view)
 	{
 		return _bots_royale_decide_revive;
 	}
+	/* (Glassed's) its squadmate out, a beacon lit and out of the beam, no
+	enemy about: a Pelican called for them */
+	if (view->mate_out && view->beacon_lit && !view->fighting &&
+		view->seconds_since_enemy >= BOTS_ROYALE_REVIVE_CALM_SECONDS && view->beacon_margin_now >= BOTS_ROYALE_FLEE_MARGIN)
+	{
+		return _bots_royale_decide_beacon;
+	}
 	/* strayed from its squadmate, out of a fight */
 	if (view->mate_standing && !view->fighting && view->mate_distance > BOTS_ROYALE_REGROUP_DISTANCE)
 		return _bots_royale_decide_regroup;

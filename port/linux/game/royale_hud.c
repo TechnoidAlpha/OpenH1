@@ -586,6 +586,42 @@ static void royale_hud_draw_mate(
 	}
 }
 
+/* ---- (Glassed's) the beacons: while the squadmate is out and the squad's
+call is to be had, the waypoint arrow with its distance at each lit beacon
+(a dark one has none; its uplink stays standing) */
+
+static void royale_hud_draw_beacons(
+	short local_player_index,
+	long player_index)
+{
+	long own_unit = royale_hud_living_unit(player_index);
+	real_argb_color text = royale_hud_text_color(1.0f);
+	real_rgb_color color;
+	real_point3d head;
+	short index;
+
+	if (own_unit == NONE || !royale_beacon_may_call(player_index) || royale_hud_nav_index() == NONE)
+		return;
+	color.red = text.red;
+	color.green = text.green;
+	color.blue = text.blue;
+	unit_get_head_position(own_unit, &head);
+	for (index = 0; index < royale_glassed_beacon_count(); index++)
+	{
+		real_point3d position;
+		real_point2d drawn;
+		real half_height;
+		short drawn_type;
+
+		if (!royale_beacon_lit(index) || !royale_glassed_beacon(index, &position))
+			continue;
+		position.z += 1.5f;
+		hud_render_nav_point_colored(local_player_index, &position, royale_hud.nav_index,
+			hud_get_nav_point_render_type(local_player_index, &head, &position, NONE), &color, 1.0f, &drawn,
+			&half_height, &drawn_type);
+	}
+}
+
 /* ---- downed, reviving, out: the HUD's state lines, centered under the
 crosshair, a bleed-out in the timer's digits */
 
@@ -689,7 +725,25 @@ static void royale_hud_draw_state(
 		break;
 	}
 	case ROYALE_PLAYER_ALIVE:
-		if (royale_player_state(mate) == ROYALE_PLAYER_DOWNED)
+		/* (Glassed's beacons: the squadmate out, the squad's call to be had) */
+		if (royale_beacon_may_call(player_index))
+		{
+			real progress;
+			short calling = royale_beacon_calling(player_index, &progress);
+
+			royale_hud_player_name(mate, name, NUMBEROF(name));
+			if (calling != NONE)
+				usnprintf(text, NUMBEROF(text) - 1, L"CALLING A PELICAN FOR %s", name);
+			else if (royale_beacon_in_reach(player_index) != NONE)
+				usnprintf(text, NUMBEROF(text) - 1, L"HOLD ACTION TO CALL A PELICAN");
+			else
+				usnprintf(text, NUMBEROF(text) - 1, L"%s IS OUT  -  CALL A PELICAN AT A BEACON", name);
+			text[NUMBEROF(text) - 1] = 0;
+			royale_hud_text(&bounds, 2, text, &color);
+			if (calling != NONE)
+				royale_hud_bar(&bar, progress, &color);
+		}
+		else if (royale_player_state(mate) == ROYALE_PLAYER_DOWNED)
 		{
 			real progress = royale_revive_progress(mate);
 
@@ -913,6 +967,7 @@ void royale_hud_draw(
 	if (royale_player_state(player_index) == ROYALE_PLAYER_GULAG)
 		return;
 	royale_hud_draw_mate(local_player_index, player_index);
+	royale_hud_draw_beacons(local_player_index, player_index);
 	royale_hud_draw_state(local_player_index, player_index);
 	if (phase >= ROYALE_PHASE_INSERTION)
 		royale_hud_draw_counts(local_player_index, player_index);
