@@ -128,9 +128,110 @@ static uint32_t scenery_infer_rock_profile(const char *folded)
 	return XGPU_SCENERY_ROCK_FOREST;
 }
 
+static uint32_t scenery_infer_terrain_profile(const char *folded)
+{
+	if (strstr(folded, "snow") || strstr(folded, "ice"))
+		return XGPU_SCENERY_ROCK_SNOW;
+	if (strstr(folded, "beach"))
+		return XGPU_SCENERY_ROCK_BEACH;
+	if (strstr(folded, "moss") || strstr(folded, "swamp") || strstr(folded, "forest"))
+		return XGPU_SCENERY_ROCK_FOREST;
+	if (strstr(folded, "a50") || strstr(folded, "desert") || strstr(folded, "blood") ||
+		strstr(folded, "sand") || strstr(folded, "dirt"))
+		return XGPU_SCENERY_ROCK_DESERT;
+	if (strstr(folded, "volcanic") || strstr(folded, "ash") || strstr(folded, "lava"))
+		return XGPU_SCENERY_ROCK_VOLCANIC;
+	return XGPU_SCENERY_ROCK_FOREST;
+}
+
+static int scenery_is_terrain_pbr_shader(const char *folded)
+{
+	static const char *const words[] = {
+		"ground", "riverbed", "beach", "swamp_", "cliff_snow",
+		"sidewinder ice", "c10 moss", "a50 cell01_top",
+		"sand", "dirt", "grass", "mud", "soil", "snow",
+	};
+	const char *leaf, *slash;
+	size_t i;
+
+	if (!folded || !folded[0])
+		return 0;
+	/* Never tag models, devices, weapons, vehicles, effects, skyboxes, or UI as terrain. */
+	if (strstr(folded, "devices/") || strstr(folded, "scenery/") || strstr(folded, "weapons/") ||
+		strstr(folded, "vehicles/") || strstr(folded, "characters/") || strstr(folded, "effects/") ||
+		strstr(folded, "decals/") || strstr(folded, "sky/") || strstr(folded, "ui/") ||
+		strstr(folded, "powerups/") || strstr(folded, "items/"))
+		return 0;
+	slash = strrchr(folded, '/');
+	leaf = slash ? (slash + 1) : folded;
+	/* Exclude steep/vertical cliff-only shaders and non-terrain utility shaders. */
+	if (strstr(leaf, "b40_cliff_wall") || strstr(leaf, "b40_cliff_cmap") || strstr(leaf, "cliff_ice") ||
+		strstr(leaf, "water") || strstr(leaf, "glass") || strstr(leaf, "metal") ||
+		strstr(leaf, "light") || strstr(leaf, "pipe"))
+		return 0;
+	for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+	{
+		if (strstr(leaf, words[i]) != NULL)
+			return 1;
+	}
+	return 0;
+}
+
+static int scenery_is_cliff_shader(const char *folded, int *out_is_ice)
+{
+	static const char *const walls[] = {
+		"levels/a30/shaders/cliff rock",
+		"levels/a30/shaders/cliff rock fallen",
+		"levels/a30/shaders/cliff rock tiled",
+		"levels/a50/shaders/a50 cliff_inner",
+		"levels/a50/shaders/a50 cliff_innerb",
+		"levels/a50/shaders/a50 cliff_outer",
+		"levels/b30/shaders/cliffs",
+		"levels/b40/shaders/b40_cliff_wall",
+		"levels/b40/shaders/b40_cliff_snow",
+		"levels/b40/shaders/b40_cliff_cmap",
+		"levels/b40/shaders/b40_cliff_cmapb",
+		"levels/b40/shaders/b40_cliff_ice",
+		"levels/b40/shaders/b40_cliff_iceb",
+		"levels/d20/shaders/a50 cliffs_innerb",
+		"levels/d20/shaders/a50 cliffs_innerc",
+		"levels/test/beavercreek/shaders/beavercreek cliffs",
+		"levels/test/bloodgulch/shaders/cap_cliff01b",
+		"levels/test/sidewinder/shaders/sidewinder cliff",
+	};
+	const char *slash, *leaf;
+	size_t i;
+
+	if (out_is_ice)
+		*out_is_ice = 0;
+	if (!folded || strncmp(folded, "levels/", 7) != 0)
+		return 0;
+	slash = strrchr(folded, '/');
+	leaf = slash ? (slash + 1) : folded;
+	for (i = 0; i < sizeof(walls) / sizeof(walls[0]); i++)
+	{
+		if (strcmp(folded, walls[i]) == 0)
+		{
+			if (out_is_ice)
+				*out_is_ice = (strstr(leaf, "cliff_ice") != NULL || strcmp(leaf, "sidewinder cliff") == 0);
+			return 1;
+		}
+	}
+	/* Custom Edition fallback: canyon/cliff rock wall shaders under levels/ */
+	if (strstr(leaf, "cliff") != NULL && strstr(leaf, "metal") == NULL &&
+		strstr(leaf, "ladder") == NULL && strstr(leaf, "icefall") == NULL)
+	{
+		if (out_is_ice)
+			*out_is_ice = (strstr(leaf, "ice") != NULL);
+		return 1;
+	}
+	return 0;
+}
+
 uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biome, uint32_t *out_profile)
 {
 	char folded[256];
+	int cliff_ice = 0;
 
 	if (out_profile)
 		*out_profile = 0u;
@@ -173,6 +274,43 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 		if (!scenery_env_enabled("HALO_FP_FINISH"))
 			return XGPU_SCENERY_FAMILY_NONE;
 		return XGPU_SCENERY_FAMILY_FP_GLOVE;
+	}
+	if (strcmp(folded, "weapons/frag grenade/shaders/frag metal") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FRAG_GRENADE_R2"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_FRAG_BODY;
+		return XGPU_SCENERY_FAMILY_FRAG_GRENADE;
+	}
+	if (strcmp(folded, "weapons/frag grenade/shaders/frag plastic") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FRAG_GRENADE_R2"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_FRAG_UPPER;
+		return XGPU_SCENERY_FAMILY_FRAG_GRENADE;
+	}
+	if (scenery_is_cliff_shader(folded, &cliff_ice))
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_CLIFFS"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+		{
+			if (cliff_ice)
+				*out_profile = XGPU_SCENERY_CLIFF_ICE;
+			else
+				*out_profile = (map_biome != UINT32_MAX) ? map_biome : scenery_infer_terrain_profile(folded);
+		}
+		return XGPU_SCENERY_FAMILY_CLIFF;
+	}
+	if (scenery_is_terrain_pbr_shader(folded))
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_TERRAIN"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = (map_biome != UINT32_MAX) ? map_biome : scenery_infer_terrain_profile(folded);
+		return XGPU_SCENERY_FAMILY_TERRAIN;
 	}
 	return XGPU_SCENERY_FAMILY_NONE;
 }
@@ -337,7 +475,8 @@ static int scenery_solve_plane_3x3(double A[3][3], const double rhs[3], size_t r
 	return isfinite(out_x[0]) && isfinite(out_x[1]) && isfinite(out_x[2]);
 }
 
-static int scenery_fit_contour(const struct scenery_seg *segs, size_t seg_count, double eps, float out_plane[4])
+static int scenery_fit_contour(const struct scenery_seg *segs, size_t seg_count, double eps,
+	float out_plane[4], float out_footprint[4])
 {
 	static int dirs_init = 0;
 	static double dirs[SCENERY_SLICES][2];
@@ -492,13 +631,24 @@ static int scenery_fit_contour(const struct scenery_seg *segs, size_t seg_count,
 	out_plane[1] = (float)plane[1];
 	out_plane[2] = (float)(plane[2] - plane[0] * cx - plane[1] * cy);
 	out_plane[3] = 1.0f;
+	if (out_footprint)
+	{
+		/* 75th-percentile contour radius matches exact radius on circular rocks and sits cleanly
+		 * on the outer shoulder of oblong boulders for sand-collar & clutter clearance. */
+		double r_foot = far_sorted[(SCENERY_SLICES * 3) / 4];
+
+		out_footprint[0] = (float)cx;
+		out_footprint[1] = (float)cy;
+		out_footprint[2] = (float)plane[2];
+		out_footprint[3] = (float)(r_foot > 0.01 ? r_foot : width);
+	}
 	return 1;
 }
 
-int xgpu_vulkan_scenery_fit_rock_contact(
+static int scenery_fit_rock_contact_ex(
 	const float *rock_tris_xyz, uint32_t rock_tri_count,
 	const float *ground_tris_xyz, uint32_t ground_tri_count,
-	float out_plane[4])
+	float out_plane[4], float out_footprint[4])
 {
 	struct scenery_rock_tri *rocks = NULL;
 	struct scenery_ground_tri *grounds = NULL;
@@ -511,6 +661,8 @@ int xgpu_vulkan_scenery_fit_rock_contact(
 	int has_pos = 0, has_neg = 0, ok = 0;
 
 	scenery_plane_miss(out_plane);
+	if (out_footprint)
+		out_footprint[0] = out_footprint[1] = out_footprint[2] = out_footprint[3] = 0.0f;
 	if (!rock_tris_xyz || !rock_tri_count || !ground_tris_xyz || !ground_tri_count)
 		return 0;
 
@@ -772,12 +924,21 @@ int xgpu_vulkan_scenery_fit_rock_contact(
 	}
 
 	if (has_pos && has_neg && cut_count > 0)
-		ok = scenery_fit_contour(cuts, cut_count, eps, out_plane);
+		ok = scenery_fit_contour(cuts, cut_count, eps, out_plane, out_footprint);
 
 	free(cuts);
 	free(grounds);
 	free(rocks);
 	return ok;
+}
+
+int xgpu_vulkan_scenery_fit_rock_contact(
+	const float *rock_tris_xyz, uint32_t rock_tri_count,
+	const float *ground_tris_xyz, uint32_t ground_tri_count,
+	float out_plane[4])
+{
+	return scenery_fit_rock_contact_ex(rock_tris_xyz, rock_tri_count,
+		ground_tris_xyz, ground_tri_count, out_plane, NULL);
 }
 
 #ifndef XGPU_SCENERY_STANDALONE
@@ -792,6 +953,7 @@ struct scenery_cache_slot
 	uint32_t bsp_gen;
 	uint8_t used;
 	uint8_t solved;
+	float cx, cy, cz, radius;
 	float plane[4];
 };
 
@@ -1154,6 +1316,10 @@ static struct scenery_cache_slot *scenery_cache_find(uint32_t object_key, int cr
 			e->object_key = object_key;
 			e->bsp_gen = 0;
 			e->solved = 0;
+			e->cx = 0.0f;
+			e->cy = 0.0f;
+			e->cz = 0.0f;
+			e->radius = 0.0f;
 			scenery_plane_miss(e->plane);
 			return e;
 		}
@@ -1174,6 +1340,7 @@ void xgpu_vulkan_scenery_instance(const uint32_t *hit_words, uint32_t hit_words_
 	float rmin[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
 	float rmax[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
 	float plane[4];
+	float footprint[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 	int solved = 0;
 
 	if (!scenery.ground_count || !hit_words || !object_key || object_key == 0xFFFFFFFFu ||
@@ -1301,13 +1468,17 @@ void xgpu_vulkan_scenery_instance(const uint32_t *hit_words, uint32_t hit_words_
 
 	scenery_plane_miss(plane);
 	if (valid_rock_tris > 0 && cand_count > 0)
-		solved = xgpu_vulkan_scenery_fit_rock_contact(scenery.scratch_rock, valid_rock_tris,
-			scenery.scratch_ground, cand_count, plane);
+		solved = scenery_fit_rock_contact_ex(scenery.scratch_rock, valid_rock_tris,
+			scenery.scratch_ground, cand_count, plane, footprint);
 
 	slot->mesh_id = mesh_id;
 	slot->transform_hash = t_hash;
 	slot->bsp_gen = scenery.bsp_gen;
 	slot->solved = (uint8_t)(solved ? 1u : 0u);
+	slot->cx = footprint[0];
+	slot->cy = footprint[1];
+	slot->cz = footprint[2];
+	slot->radius = footprint[3];
 	memcpy(slot->plane, plane, sizeof(plane));
 	scenery.bsp_rocks_seen++;
 	if (solved)
@@ -1335,6 +1506,42 @@ int xgpu_vulkan_scenery_ground_plane(uint32_t object_key, float out_plane[4])
 		return 0;
 	memcpy(out_plane, slot->plane, sizeof(slot->plane));
 	return 1;
+}
+
+uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, uint32_t max_out)
+{
+	uint32_t i, count = 0u;
+
+	if (!scenery.bsp_gen)
+		return 0u;
+	for (i = 0u; i < SCENERY_CACHE_SLOTS; i++)
+	{
+		const struct scenery_cache_slot *e = &scenery.cache[i];
+
+		if (!e->used || e->bsp_gen != scenery.bsp_gen || !e->solved || !(e->radius > 0.0f))
+			continue;
+		if (out)
+		{
+			if (count >= max_out)
+				break;
+			out[count].cx = e->cx;
+			out[count].cy = e->cy;
+			out[count].cz = e->cz;
+			out[count].radius = e->radius;
+			memcpy(out[count].plane, e->plane, sizeof(out[count].plane));
+		}
+		count++;
+	}
+	return count;
+}
+
+#else
+
+uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, uint32_t max_out)
+{
+	(void)out;
+	(void)max_out;
+	return 0u;
 }
 
 #endif

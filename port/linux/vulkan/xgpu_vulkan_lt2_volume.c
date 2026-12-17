@@ -508,6 +508,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	own.mode[2] = volume.g;
 	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
 	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
+	own.sky[3] = xgpu_vulkan_lt2_sky_pvs_culled() ? 1.0f : 0.0f;
 	if (!fogged && !(own.screen[2] > 0.0f || own.screen[1] > own.screen[0]))
 	{
 		/* (no fog: not this lane's grid left bound from a frame before,

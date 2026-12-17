@@ -77,6 +77,7 @@ its swapchain.
 #include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_stream.h"
 #include "xgpu_vulkan_scenery.h"
+#include "xgpu_vulkan_terrain.h"
 #include "xgpu_vulkan_surface_synth.h"
 #include "xgpu_vulkan_textures.h"
 #include "pt/pt_cluster_pvs.h"
@@ -140,6 +141,30 @@ _Static_assert(offsetof(struct xgpu_spirv_uniforms, viewport_scale) == 0 &&
 	offsetof(struct xgpu_spirv_uniforms, screen_offset) == 36 &&
 	offsetof(struct xgpu_spirv_uniforms, depth_bias) == 1156,
 	"material_skinned.vert Draw uniform block offsets");
+
+/* (Layer 1: Mode 0 hardware raster displaced BSP terrain constants block, lt/material_terrain.vert) */
+struct material_terrain_constants
+{
+	float proj[4][4];
+	float prev_proj[4][4];
+	float sc_scale[4];
+	float sc_offset[4];
+	float tex_xform[3][4];
+	uint32_t meta[4];
+};
+_Static_assert(sizeof(struct material_terrain_constants) == 224, "material_terrain.vert std140 constants size");
+
+/* (Layer 3: Mode 0 hardware raster 3D micro-clutter constants block, lt/terrain_clutter.vert) */
+struct terrain_clutter_constants
+{
+	float proj[4][4];
+	float prev_proj[4][4];
+	float sc_scale[4];
+	float sc_offset[4];
+	uint32_t chunk_meta[4];
+	uint32_t extra[4];
+};
+_Static_assert(sizeof(struct terrain_clutter_constants) == 192, "terrain_clutter.vert std140 constants size");
 
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 {
@@ -819,6 +844,20 @@ static struct
 	int single_skin, single_skin_logged, skinned_active;
 	struct xgpu_vulkan_rt_skinned_part_info skinned_part;
 	uint32_t skinned_minimum;
+	/* (Layer 1 & Layer 3: Mode 0 displaced BSP terrain & 3D micro-clutter) */
+	VkShaderModule vertex_terrain, vertex_clutter, fragment_clutter;
+	int terrain_active;
+	struct xgpu_terrain_draw_group terrain_draw;
+	uint8_t terrain_drawn_mask[XGPU_TERRAIN_MAX_GROUPS];
+	int clutter_cam_valid;
+	float clutter_proj[4][4];
+	float clutter_prev_proj[4][4];
+	float clutter_sc_scale[4];
+	float clutter_sc_offset[4];
+	float clutter_viewport_scale[4];
+	float clutter_viewport_offset[4];
+	float clutter_screen_offset;
+	struct xgpu_vulkan_dynamic_state clutter_dynamic;
 	/* (and each structure material's draws this frame: its lightmap
 	passes' twins with inputs, as occluders, none; its material draws) */
 	uint32_t (*counted)[4];
@@ -4682,12 +4721,14 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		entry->pixel_shader = decal.blood_fragment;
 	else if (sky_planet)
 		entry->pixel_shader = sky_planet_baked ? sky.planet_sample_fragment : sky.planet_fragment;
-	pipeline.vertex_shader = material.skinned_active ? material.vertex_skinned : entry->vertex_shader;
+	pipeline.vertex_shader = material.terrain_active ? material.vertex_terrain :
+		(material.skinned_active ? material.vertex_skinned : entry->vertex_shader);
 	pipeline.pixel_shader = entry->pixel_shader;
-	pipeline.primitive_class = primitive_class(input->primitive);
+	pipeline.primitive_class = material.terrain_active ? XGPU_VULKAN_CLASS_TRIANGLES : primitive_class(input->primitive);
 	memset(&draw, 0, sizeof(draw));
 	{
-		uint16_t inputs_mask = material.skinned_active ? (uint16_t)(1u << 4) : entry->inputs;
+		uint16_t inputs_mask = material.terrain_active ? 0u :
+			(material.skinned_active ? (uint16_t)(1u << 4) : entry->inputs);
 
 		for (index = 0; index < 16; index++)
 		{
@@ -4940,7 +4981,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 				(void)xgpu_vulkan_pipeline_prepare(&sample_pipe);
 			}
 		}
-		else if (stream.world_now || frames_fixed() || sky_planet || sky.early_z || decal.blood_drawing)
+		else if (stream.world_now || frames_fixed() || sky_planet || sky.early_z || decal.blood_drawing || material.terrain_active)
 			draw.pipeline = xgpu_vulkan_pipeline(&pipeline);
 		else if (apart)
 			draw.pipeline = xgpu_vulkan_pipeline_ready(&pipeline);
@@ -4982,9 +5023,9 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		prepass_motion_depth_snapshot();
 	if (motion_writes && motion.drawn_dirty && !motion_drawn_flush())
 		return 1;
-	draw.topology = primitive_topology(input->primitive);
-	draw.count = input->count;
-	draw.vertex_offset = input->vertex_offset;
+	draw.topology = material.terrain_active ? XGPU_VULKAN_TOPOLOGY_TRIANGLES : primitive_topology(input->primitive);
+	draw.count = material.terrain_active ? material.terrain_draw.vertex_count : input->count;
+	draw.vertex_offset = material.terrain_active ? 0 : input->vertex_offset;
 	/* everything the draw reads of the ring in the same submission: an
 	upload that submits the recording to make room begins them again */
 	for (attempt = 0; attempt < 3; attempt++)
@@ -5083,17 +5124,40 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			}
 			memcpy(to, input->values, 16 * 16);
 		}
-		if (!indices_upload(input, &draw))
+		if (!material.terrain_active && !indices_upload(input, &draw))
 		{
 			preparation_end(2, traced);
 			return 1;
 		}
 		/* (display.temporal_aa: a writer's registers, this frame's and the
 		frame before's, 384: its own upload, never the others'; Wave Next-B:
-		single-skinned models upload only 320 bytes instead of 6,144 bytes) */
+		single-skinned models upload only 320 bytes instead of 6,144 bytes;
+		Layer 1: displaced terrain uploads 224 bytes) */
 		if (previous_constants)
 		{
-			if (material.skinned_active)
+			if (material.terrain_active)
+			{
+				struct material_terrain_constants *tc = (struct material_terrain_constants *)
+					stream_upload((uint32_t)sizeof(*tc), 256, &previous_range);
+
+				if (!tc)
+				{
+					preparation_end(2, traced);
+					return 1;
+				}
+				memcpy(tc->proj, stream.constants[0], sizeof(tc->proj));
+				memcpy(tc->prev_proj,
+					motion.on ? stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS] : stream.constants[0],
+					sizeof(tc->prev_proj));
+				memcpy(tc->sc_scale, stream.constants[SCREEN_CONVERSION], sizeof(tc->sc_scale));
+				memcpy(tc->sc_offset, stream.constants[SCREEN_CONVERSION + 1], sizeof(tc->sc_offset));
+				memcpy(tc->tex_xform, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 84], sizeof(tc->tex_xform));
+				tc->meta[0] = material.terrain_draw.corners_word;
+				tc->meta[1] = material.terrain_draw.positions_word;
+				tc->meta[2] = material.terrain_draw.attributes_word;
+				tc->meta[3] = material.terrain_draw.max_vertex_index;
+			}
+			else if (material.skinned_active)
 			{
 				struct material_skinned_constants *sc = (struct material_skinned_constants *)
 					stream_upload((uint32_t)sizeof(*sc), 256, &previous_range);
@@ -10879,6 +10943,9 @@ static int material_draw(const struct draw_input *input)
 		material.fragment_opaque_pt = xgpu_vulkan_lt_kernel("material_draw_opaque_pt.frag");
 		material.fragment_model_opaque_pt = xgpu_vulkan_lt_kernel("material_draw_model_opaque_pt.frag");
 		material.vertex_skinned = xgpu_vulkan_lt_kernel("material_skinned.vert");
+		material.vertex_terrain = xgpu_vulkan_lt2_kernel("material_terrain.vert");
+		material.vertex_clutter = xgpu_vulkan_lt2_kernel("terrain_clutter.vert");
+		material.fragment_clutter = xgpu_vulkan_lt2_kernel("terrain_clutter.frag");
 		material.fragment_check = xgpu_vulkan_lt_kernel("material_draw_check.frag");
 		material.fragment_model_check = xgpu_vulkan_lt_kernel("material_draw_model_check.frag");
 		material.check_made = material.check > 0;
@@ -10914,6 +10981,9 @@ static int material_draw(const struct draw_input *input)
 	gen = stream.pipeline_gen[id];
 	if (!gen)
 		gen = stream.pipeline_gen[id] = 1;
+	int terrain_group = -1;
+	struct xgpu_terrain_draw_group terrain_info;
+	memset(&terrain_info, 0, sizeof(terrain_info));
 	{
 		uint32_t mat_idx = stream.uniforms.material[0] >= 0.5f ? (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u : UINT32_MAX;
 		uint32_t mat_set = 0u;
@@ -10926,6 +10996,28 @@ static int material_draw(const struct draw_input *input)
 			uint32_t sc_prof = 0u;
 			uint32_t sc_fam = (mat_idx != UINT32_MAX) ? xgpu_vulkan_lt2_material_scenery(mat_idx, &sc_prof) : 0u;
 
+			if (!model && !material.clutter_cam_valid && MATERIAL_KIND() == MATERIAL_KIND_STRUCTURE)
+			{
+				memcpy(material.clutter_proj, stream.constants[0], sizeof(material.clutter_proj));
+				memcpy(material.clutter_prev_proj,
+					motion.on ? stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS] : stream.constants[0],
+					sizeof(material.clutter_prev_proj));
+				memcpy(material.clutter_sc_scale, stream.constants[SCREEN_CONVERSION], sizeof(material.clutter_sc_scale));
+				memcpy(material.clutter_sc_offset, stream.constants[SCREEN_CONVERSION + 1], sizeof(material.clutter_sc_offset));
+				memcpy(material.clutter_viewport_scale, stream.uniforms.viewport_scale, sizeof(material.clutter_viewport_scale));
+				memcpy(material.clutter_viewport_offset, stream.uniforms.viewport_offset, sizeof(material.clutter_viewport_offset));
+				material.clutter_screen_offset = stream.uniforms.screen_offset;
+				material.clutter_dynamic = stream.dynamic;
+				material.clutter_cam_valid = 1;
+			}
+			if (!model && mat_idx != UINT32_MAX && material.replaces && !pt_primary_active() &&
+				!(material.check > 0) && !material_fog_needed() && material.vertex_terrain &&
+				xgpu_vulkan_terrain_enabled())
+			{
+				terrain_group = xgpu_vulkan_terrain_group_for_material(mat_idx, &terrain_info);
+				if (terrain_group >= 0 && material.terrain_drawn_mask[terrain_group])
+					return 1;
+			}
 			if (mat_idx != UINT32_MAX)
 				mat_set = xgpu_vulkan_lt2_material_pt_info(mat_idx, &cur_r, &cur_refl);
 			pt_flags |= ((sc_fam & 7u) << 16u) | ((sc_prof & 7u) << 20u);
@@ -10954,7 +11046,10 @@ static int material_draw(const struct draw_input *input)
 			{
 				uint32_t cls = xgpu_vulkan_rt_material_class(mat_idx);
 
-				if (!(cls & ((1u << 19) | (1u << 21))) && !(mat_set & ((1u << 4) | (1u << 9))))
+				/* Never mask out guides/PT_MAT on procedural/displaced terrain or cliff surfaces */
+				if (sc_fam != XGPU_SCENERY_FAMILY_TERRAIN && sc_fam != XGPU_SCENERY_FAMILY_CLIFF &&
+					terrain_group < 0 &&
+					!(cls & ((1u << 19) | (1u << 21))) && !(mat_set & ((1u << 4) | (1u << 9))))
 					material.pt_matte_bsp = 1;
 			}
 		}
@@ -11118,7 +11213,15 @@ static int material_draw(const struct draw_input *input)
 	a compile on the render thread stops (80 ms each, a burst of them a
 	second on b30). Waited for only where frames are fixed: a replay's,
 	exact) */
+	material.terrain_active = 0;
+	if (terrain_group >= 0)
+	{
+		material.terrain_drawn_mask[terrain_group] = 1u;
+		material.terrain_active = 1;
+		material.terrain_draw = terrain_info;
+	}
 	(void)draw_pipeline(input, 0);
+	material.terrain_active = 0;
 	material.skinned_active = 0;
 	if (stream.preparing && pt_native_use && model && MATERIAL_KIND() == MATERIAL_KIND_MODEL &&
 		material.vertex_skinned && material_single_skin_on() && !definition->key.immediate &&
@@ -11169,6 +11272,21 @@ static int material_draw(const struct draw_input *input)
 		{
 			material.fragment_drawn = material.fragment_opaque_pt;
 			(void)draw_pipeline(input, 0);
+		}
+		if (material.vertex_terrain)
+		{
+			VkShaderModule saved_frag = material.fragment_drawn;
+
+			material.terrain_active = 1;
+			if (material.fragment_opaque_pt)
+			{
+				material.fragment_drawn = material.fragment_opaque_pt;
+				(void)draw_pipeline(input, 0);
+			}
+			material.fragment_drawn = material.fragment_pt;
+			(void)draw_pipeline(input, 0);
+			material.terrain_active = 0;
+			material.fragment_drawn = saved_frag;
 		}
 	}
 	material.drawing = NULL;
@@ -11901,6 +12019,144 @@ static void pt_deferred_flush(void)
 	targets_bind();
 }
 
+/* Layer 3: Mode 0 hardware raster draw of chunked 3D opaque micro-clutter (pebbles, shells,
+ * scree, and tapered grass tufts) while the 4-MRT PT-native prepass is still open. */
+static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pass)
+{
+	const struct xgpu_terrain_clutter_draw *chunks = NULL;
+	uint32_t biome = 0u, count, c, pt_flags;
+	struct xgpu_vulkan_pipeline_description pipe;
+	VkPipeline vk_pipe;
+	float eye[3], fwd[3], right[3], up[3];
+	float fwd_len, right_len, up_len, tan_x = 0.0f, tan_y = 0.0f, sec_x = 1.0f, sec_y = 1.0f;
+	int have_frustum = 0;
+
+	if (!xgpu_vulkan_terrain_clutter_enabled() || !material.bound || !prepass.pt_native ||
+		!material.replaces || pt_primary_active() || (material.check > 0) ||
+		!material.clutter_cam_valid || !material.vertex_clutter || !material.fragment_clutter)
+		return;
+	count = xgpu_vulkan_terrain_clutter_chunks(&chunks, &biome);
+	if (!count || !chunks)
+		return;
+
+	memset(&pipe, 0, sizeof(pipe));
+	pipe.vertex_shader = material.vertex_clutter;
+	pipe.pixel_shader = material.fragment_clutter;
+	pipe.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	pipe.cull = 0; /* two-sided for 3D grass blades */
+	pipe.color_format = material_diffuse_format();
+	pipe.color_mask = 15;
+	pipe.motion_format = material_emission_format();
+	pipe.motion_mask = 15;
+	pipe.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+	pipe.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+	pipe.extra_unwritten = 0u;
+	pipe.depth_format = XGPU_VULKAN_FORMAT_D24S8;
+	pipe.depth_test = 1;
+	pipe.depth_write = 1;
+	pipe.depth_function = XGPU_COMPARE_LESS_EQUAL;
+	pipe.samples = 1;
+
+	vk_pipe = xgpu_vulkan_pipeline(&pipe);
+	if (!vk_pipe)
+		return;
+
+	eye[0] = pass->camera[0][0];
+	eye[1] = pass->camera[0][1];
+	eye[2] = pass->camera[0][2];
+	fwd[0] = pass->camera[1][0]; fwd[1] = pass->camera[1][1]; fwd[2] = pass->camera[1][2];
+	right[0] = pass->camera[2][0]; right[1] = pass->camera[2][1]; right[2] = pass->camera[2][2];
+	up[0] = pass->camera[3][0]; up[1] = pass->camera[3][1]; up[2] = pass->camera[3][2];
+	fwd_len = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
+	right_len = sqrtf(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+	up_len = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+	if (fwd_len > 1.0e-4f && right_len > 1.0e-4f && up_len > 1.0e-4f)
+	{
+		fwd[0] /= fwd_len; fwd[1] /= fwd_len; fwd[2] /= fwd_len;
+		right[0] /= right_len; right[1] /= right_len; right[2] /= right_len;
+		up[0] /= up_len; up[1] /= up_len; up[2] /= up_len;
+		tan_x = (right_len / fwd_len) * 1.08f;
+		tan_y = (up_len / fwd_len) * 1.08f;
+		sec_x = sqrtf(1.0f + tan_x * tan_x);
+		sec_y = sqrtf(1.0f + tan_y * tan_y);
+		have_frustum = 1;
+	}
+
+	pt_flags = xgpu_vulkan_lt2_pt_native_flags();
+	for (c = 0u; c < count; c++)
+	{
+		const struct xgpu_terrain_clutter_draw *ch = &chunks[c];
+		float vx = ch->centre[0] - eye[0];
+		float vy = ch->centre[1] - eye[1];
+		float vz = ch->centre[2] - eye[2];
+		float dist = sqrtf(vx * vx + vy * vy + vz * vz);
+		struct xgpu_vulkan_draw draw;
+		struct terrain_clutter_constants *cc;
+		void *u_dst;
+		int attempt;
+
+		if (!ch->tri_count || dist - ch->radius > 36.0f)
+			continue;
+		if (have_frustum)
+		{
+			float zp = vx * fwd[0] + vy * fwd[1] + vz * fwd[2];
+			if (zp + ch->radius < 0.0f)
+				continue;
+			if (zp > 0.0f)
+			{
+				float xp = fabsf(vx * right[0] + vy * right[1] + vz * right[2]);
+				float yp = fabsf(vx * up[0] + vy * up[1] + vz * up[2]);
+				if (xp > zp * tan_x + ch->radius * sec_x || yp > zp * tan_y + ch->radius * sec_y)
+					continue;
+			}
+		}
+
+		for (attempt = 0; attempt < 2; attempt++)
+		{
+			uint64_t serial = xgpu_vulkan_serial();
+
+			memset(&draw, 0, sizeof(draw));
+			cc = (struct terrain_clutter_constants *)stream_upload((uint32_t)sizeof(*cc), 256, &draw.constants);
+			u_dst = cc ? stream_upload(UNIFORMS_RANGE, 256, &draw.uniforms) : NULL;
+			if (!cc || !u_dst)
+				break;
+			if (serial != xgpu_vulkan_serial())
+				continue;
+			memcpy(cc->proj, material.clutter_proj, sizeof(cc->proj));
+			memcpy(cc->prev_proj, material.clutter_prev_proj, sizeof(cc->prev_proj));
+			memcpy(cc->sc_scale, material.clutter_sc_scale, sizeof(cc->sc_scale));
+			memcpy(cc->sc_offset, material.clutter_sc_offset, sizeof(cc->sc_offset));
+			cc->chunk_meta[0] = ch->corners_word;
+			cc->chunk_meta[1] = ch->positions_word;
+			cc->chunk_meta[2] = ch->attributes_word;
+			cc->chunk_meta[3] = ch->materials_word;
+			cc->extra[0] = pt_flags;
+			cc->extra[1] = biome;
+			cc->extra[2] = ch->tri_count;
+			cc->extra[3] = 0u;
+			{
+				struct xgpu_spirv_uniforms *u = (struct xgpu_spirv_uniforms *)u_dst;
+				memset(u, 0, sizeof(*u));
+				memcpy(u->viewport_scale, material.clutter_viewport_scale, sizeof(u->viewport_scale));
+				memcpy(u->viewport_offset, material.clutter_viewport_offset, sizeof(u->viewport_offset));
+				u->screen_offset = material.clutter_screen_offset;
+				u->depth_bias = 0.0f;
+			}
+
+			draw.pipeline = vk_pipe;
+			draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
+			draw.dynamic = &material.clutter_dynamic;
+			draw.ambient_occlusion = 1;
+			draw.writes_depth = 1;
+			draw.count = ch->tri_count * 3u;
+			draw.kind[0] = 0xf9;
+			xgpu_vulkan_draw(&draw);
+			material.drawn = 1;
+			break;
+		}
+	}
+}
+
 static void stream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_prepass *record)
 {
 	struct stream_target *target = target_get(record->target);
@@ -12105,6 +12361,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			prepass.begin_hud_group = stream.hud_group;
 			prepass.active = 1;
 			prepass.drawn_set = 0;
+			memset(material.terrain_drawn_mask, 0, sizeof(material.terrain_drawn_mask));
+			material.clutter_cam_valid = 0;
 			material.composed = material.owned = 0;
 			material.away = 0;
 			if (want_direct_depth)
@@ -12180,6 +12438,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_END && prepass.active)
 	{
+		xgpu_vulkan_terrain_draw_clutter(&record->pass);
 		sky_deferred_end();
 		/* (the material pass's targets, where they are bound, let go of) */
 		if (material.bound)

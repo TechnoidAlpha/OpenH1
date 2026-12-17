@@ -878,8 +878,15 @@ static void materials_bake_pbr_one(uint32_t material)
 	}
 	if (materials.scenery_family[material] != 0u)
 	{
-		flags |= (((uint32_t)materials.scenery_family[material] & PT_MAT_SCENERY_FAMILY_MASK) << PT_MAT_SCENERY_FAMILY_SHIFT) |
-			(((uint32_t)materials.scenery_profile[material] & PT_MAT_SCENERY_PROFILE_MASK) << PT_MAT_SCENERY_PROFILE_SHIFT);
+		uint32_t sc_fam = (uint32_t)materials.scenery_family[material];
+
+		/* XGPU_SCENERY_FAMILY_TERRAIN and _CLIFF apply strictly to environment (senv) shaders once eval class is known. */
+		if ((sc_fam != XGPU_SCENERY_FAMILY_TERRAIN && sc_fam != XGPU_SCENERY_FAMILY_CLIFF) ||
+			!(flags & PT_MAT_FLAG_VALID) || (flags & PT_MAT_FLAG_IS_ENV))
+		{
+			flags |= ((sc_fam & PT_MAT_SCENERY_FAMILY_MASK) << PT_MAT_SCENERY_FAMILY_SHIFT) |
+				(((uint32_t)materials.scenery_profile[material] & PT_MAT_SCENERY_PROFILE_MASK) << PT_MAT_SCENERY_PROFILE_SHIFT);
+		}
 	}
 	words[PT_MAT_WORD_FLAGS] = flags;
 	memcpy(&words[PT_MAT_WORD_CUBE_R], &cube_r, sizeof(cube_r));

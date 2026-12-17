@@ -392,7 +392,7 @@ vec3 air_static_lamp_power(uint k, vec3 p_at, out vec3 ldir, out float ldist)
                 ldir = to / ldist;
                 float em = dot(ln, -ldir);
                 if (em > 0.0)
-                    power = rad * min(area * em / max(d2, 0.09), 2.5);
+                    power = rad * min(area * em / (3.14159265 * max(d2, 0.09)), 2.5);
             }
         }
     }
@@ -418,20 +418,75 @@ vec3 air_static_lamp_power(uint k, vec3 p_at, out vec3 ldir, out float ldist)
     return power;
 }
 
+// Conty-Kulla Light BVH importance at volume point p (distance + emission cone attenuation)
+float air_bvh_importance(uint grid_buf, uint node_idx, uint aabb_at, vec3 p, out uint meta)
+{
+    uint base = 16u + node_idx * 8u;
+    vec4 cr = uintBitsToFloat(uvec4(
+        lt2_buffers[grid_buf].words[base + 0u],
+        lt2_buffers[grid_buf].words[base + 1u],
+        lt2_buffers[grid_buf].words[base + 2u],
+        lt2_buffers[grid_buf].words[base + 3u]));
+    float flux = uintBitsToFloat(lt2_buffers[grid_buf].words[base + 4u]);
+    meta = lt2_buffers[grid_buf].words[base + 7u];
+    if (!(flux > 0.0))
+        return 0.0;
+    vec3 ext = vec3(cr.w);
+    if (aabb_at != 0u)
+    {
+        uint ebase = aabb_at + node_idx * 2u;
+        vec2 exy = unpackHalf2x16(lt2_buffers[grid_buf].words[ebase + 0u]);
+        vec2 ez0 = unpackHalf2x16(lt2_buffers[grid_buf].words[ebase + 1u]);
+        ext = vec3(exy.x, exy.y, ez0.x);
+    }
+    vec3 v = cr.xyz - p;
+    vec3 dv = max(abs(v) - ext, vec3(0.0));
+    float d_box2 = dot(dv, dv);
+    float inv_d2 = 1.0 / max(d_box2, 0.25);
+    float emit_att = 1.0;
+    if ((meta & 0x40000000u) == 0u && d_box2 > 1.0e-12)
+    {
+        vec2 st = unpackSnorm2x16(lt2_buffers[grid_buf].words[base + 6u]);
+        if (st.y > -0.99)
+        {
+            vec3 ax = lt2_unfold(unpackSnorm2x16(lt2_buffers[grid_buf].words[base + 5u]));
+            float h_e = dot(ax, -v) + dot(abs(ax), ext);
+            float cos_axis;
+            if (h_e >= 0.0)
+                cos_axis = min(h_e * inversesqrt(d_box2), 1.0);
+            else
+            {
+                vec3 dv_max = abs(v) + ext;
+                cos_axis = max(h_e * inversesqrt(max(dot(dv_max, dv_max), 1.0e-12)), -1.0);
+            }
+            float sin_a = sqrt(max(1.0 - cos_axis * cos_axis, 0.0));
+            float cos_o = sqrt(max(1.0 - st.x * st.x, 0.0));
+            float cos_max = (cos_axis >= cos_o) ? 1.0 : clamp(cos_axis * cos_o + sin_a * st.x, -1.0, 1.0);
+            emit_att = cos_max <= st.y ? ((d_box2 <= 0.25) ? 0.01 : 0.0) : max(cos_max, 0.05);
+        }
+    }
+    return flux * inv_d2 * emit_att;
+}
+
 // evaluate, optionally shadow, and accumulate one static lamp record into the froxel's still terms
 bool air_add_static_lamp(uint k, vec3 p_lamp, float weight, bool shadow, float min_power,
     inout vec3 e0_still, inout vec3 e1_still, inout float lamps_still)
 {
     vec3 ldir;
     float ldist;
-    vec3 power = air_static_lamp_power(k, p_lamp, ldir, ldist);
+    vec3 power = air_static_lamp_power(k, p_lamp, ldir, ldist) * weight;
     if (!(lt2_luminance(power) > min_power))
         return false;
     if (shadow && ldist > 0.05)
-        power *= lt2_through(p_lamp, ldir, ldist - 0.02, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
+    {
+        vec3 vis = lt2_through(p_lamp, ldir, ldist - 0.02, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
+        // In Pure-PT (no 3D radiosity probes), nearby room lamps still illuminate shadowed
+        // under-walkway / alcove air volumes via 1-bounce diffuse wall/floor reflection.
+        float local_bounce = 0.22 * (1.0 - smoothstep(3.5, 14.0, ldist));
+        power *= mix(vec3(local_bounce), vec3(1.0), vis);
+    }
     if (lt2_luminance(power) > 1.0e-4)
     {
-        power *= weight;
         air_add(e0_still, e1_still, power, ldir);
         lamps_still += 0.25 * lt2_luminance(max(power, vec3(0.0)));
     }
@@ -779,23 +834,25 @@ void main()
                     if (count > 0u && count <= 65535u)
                     {
                         vec3 p_lamp = p;
-                        uint k0 = 0xFFFFu, k1 = 0xFFFFu;
-                        uint m0 = 0u, m1 = 0u;
-                        // Pillar 4: Always use deterministic 2-sample Conty-Kulla Light BVH descent
-                        // (u = 0.25, 0.75) instead of stochastic per-frame ReGIR slots so active
-                        // air froxels never pulse with random lamp flicker.
+                        uint k0 = 0xFFFFu, k1 = 0xFFFFu, k2 = 0xFFFFu, k3 = 0xFFFFu;
+                        float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
+                        // Pillar 4: Deterministic 4-sample stratified Conty-Kulla Light BVH descent
+                        // (u = 0.125, 0.375, 0.625, 0.875) with exact PDF weighting & cone culling
+                        // so indoor rooms recover true multi-lamp irradiance with zero frame flicker.
                         if (lt2_buffers[GRID_BUF].words[0u] == 0x4C425648u &&
                             lt2_buffers[GRID_BUF].words[1u] == count &&
                             lt2_buffers[GRID_BUF].words[2u] > 0u)
                         {
-                            // Deterministic 2-sample compact 32-byte Light BVH descent (u = 0.25, 0.75) for smooth,
-                            // voxel-seam-free static lamp lighting in volumetric air froxels.
-                            for (int pick = 0; pick < 2; ++pick)
+                            uint root_node = lt2_buffers[GRID_BUF].words[3u];
+                            uint aabb_at = lt2_buffers[GRID_BUF].words[7u];
+                            uint root_meta = lt2_buffers[GRID_BUF].words[16u + root_node * 8u + 7u];
+                            for (int pick = 0; pick < 4; ++pick)
                             {
-                                float u_bvh = pick == 0 ? 0.25 : 0.75;
-                                uint node = lt2_buffers[GRID_BUF].words[3u];
-                                uint meta = lt2_buffers[GRID_BUF].words[16u + node * 8u + 7u];
+                                float u_bvh = (float(pick) + 0.5) * 0.25;
+                                uint node = root_node;
+                                uint meta = root_meta;
                                 uint found = 0xFFFFu;
+                                float pdf = 1.0;
                                 for (int depth = 0; depth < 40; ++depth)
                                 {
                                     if ((meta & 0x80000000u) != 0u)
@@ -805,33 +862,21 @@ void main()
                                     }
                                     uint left = meta & 0x7FFFu;
                                     uint right = (meta >> 15u) & 0x7FFFu;
-                                    uint cb0 = 16u + left * 8u;
-                                    vec4 cr0 = uintBitsToFloat(uvec4(
-                                        lt2_buffers[GRID_BUF].words[cb0 + 0u],
-                                        lt2_buffers[GRID_BUF].words[cb0 + 1u],
-                                        lt2_buffers[GRID_BUF].words[cb0 + 2u],
-                                        lt2_buffers[GRID_BUF].words[cb0 + 3u]));
-                                    float flux0 = uintBitsToFloat(lt2_buffers[GRID_BUF].words[cb0 + 4u]);
-                                    uint cmeta0 = lt2_buffers[GRID_BUF].words[cb0 + 7u];
-                                    float dmin0 = max(length(cr0.xyz - p_lamp) - cr0.w, 0.0);
-                                    float imp0 = max(flux0, 0.0) / max(dmin0 * dmin0, 0.25);
-
-                                    uint cb1 = 16u + right * 8u;
-                                    vec4 cr1 = uintBitsToFloat(uvec4(
-                                        lt2_buffers[GRID_BUF].words[cb1 + 0u],
-                                        lt2_buffers[GRID_BUF].words[cb1 + 1u],
-                                        lt2_buffers[GRID_BUF].words[cb1 + 2u],
-                                        lt2_buffers[GRID_BUF].words[cb1 + 3u]));
-                                    float flux1 = uintBitsToFloat(lt2_buffers[GRID_BUF].words[cb1 + 4u]);
-                                    uint cmeta1 = lt2_buffers[GRID_BUF].words[cb1 + 7u];
-                                    float dmin1 = max(length(cr1.xyz - p_lamp) - cr1.w, 0.0);
-                                    float imp1 = max(flux1, 0.0) / max(dmin1 * dmin1, 0.25);
-
+                                    uint cmeta0, cmeta1;
+                                    float imp0 = air_bvh_importance(GRID_BUF, left, aabb_at, p_lamp, cmeta0);
+                                    float imp1 = air_bvh_importance(GRID_BUF, right, aabb_at, p_lamp, cmeta1);
                                     float tot = imp0 + imp1;
+                                    if (!(tot > 0.0))
+                                    {
+                                        imp0 = max(uintBitsToFloat(lt2_buffers[GRID_BUF].words[16u + left * 8u + 4u]), 0.0);
+                                        imp1 = max(uintBitsToFloat(lt2_buffers[GRID_BUF].words[16u + right * 8u + 4u]), 0.0);
+                                        tot = imp0 + imp1;
+                                    }
                                     float pl = tot > 0.0 ? (imp0 / tot) : 0.5;
                                     if (u_bvh < pl)
                                     {
                                         u_bvh = clamp(u_bvh / max(pl, 1.0e-30), 0.0, 0.99999994);
+                                        pdf *= max(pl, 1.0e-30);
                                         node = left;
                                         meta = cmeta0;
                                     }
@@ -839,27 +884,24 @@ void main()
                                     {
                                         float pr = 1.0 - pl;
                                         u_bvh = clamp((u_bvh - pl) / max(pr, 1.0e-30), 0.0, 0.99999994);
+                                        pdf *= max(pr, 1.0e-30);
                                         node = right;
                                         meta = cmeta1;
                                     }
                                 }
                                 if (found < count)
                                 {
-                                    if (pick == 0)
-                                    {
-                                        k0 = found;
-                                        m0 = 1u;
-                                    }
-                                    else if (found != k0)
-                                    {
-                                        k1 = found;
-                                        m1 = 1u;
-                                    }
+                                    float sw = min(0.25 / max(pdf, 1.0e-4), 24.0);
+                                    if (k0 == 0xFFFFu || k0 == found)      { k0 = found; w0 += sw; }
+                                    else if (k1 == 0xFFFFu || k1 == found) { k1 = found; w1 += sw; }
+                                    else if (k2 == 0xFFFFu || k2 == found) { k2 = found; w2 += sw; }
+                                    else if (k3 == 0xFFFFu || k3 == found) { k3 = found; w3 += sw; }
                                 }
                             }
                         }
                         else if (!SPEC_PURE_PT)
                         {
+                            uint m0 = 0u, m1 = 0u;
                             uint gat = 0u;
                             bool have_grid = false;
                             bool grid_vose = false;
@@ -888,10 +930,10 @@ void main()
                                     }
                                 }
                             }
-                            uint w3 = lt2_buffers[GRID_BUF].words[3u];
-                            if (!have_grid && (w3 & 0x7FFFFFFFu) == count)
+                            uint w3_hdr = lt2_buffers[GRID_BUF].words[3u];
+                            if (!have_grid && (w3_hdr & 0x7FFFFFFFu) == count)
                             {
-                                bool c1_vose = (w3 & 0x80000000u) != 0u;
+                                bool c1_vose = (w3_hdr & 0x80000000u) != 0u;
                                 uint stride1 = c1_vose ? 64u : 32u;
                                 vec3 gmin = uintBitsToFloat(uvec3(lt2_buffers[GRID_BUF].words[0u],
                                     lt2_buffers[GRID_BUF].words[1u], lt2_buffers[GRID_BUF].words[2u]));
@@ -938,25 +980,55 @@ void main()
                                         m1 = dm;
                                     }
                                 }
+                                if (m0 > 0u) w0 = 1.0;
+                                if (m1 > 0u) w1 = 1.0;
                             }
                         }
-                        if (m0 > 0u || m1 > 0u)
+                        if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0 || w3 > 0.0)
                         {
                             float local_lum = lt2_luminance(e0_still + still);
                             float min_power = max(0.001, 0.005 * local_lum);
+                            int max_shadows = air_integrated ? 2 : 3;
                             int shadowed = 0;
-                            if (m0 > 0u && k0 < count)
+                            vec3 lamp_e0 = vec3(0.0), lamp_e1 = vec3(0.0);
+                            float lamp_lum = 0.0;
+                            if (w0 > 0.0 && k0 < count)
                             {
-                                bool do_shadow = z < 28.0;
-                                if (air_add_static_lamp(k0, p_lamp, 1.0, do_shadow, min_power, e0_still, e1_still, lamps_still) &&
+                                bool do_shadow = shadowed < max_shadows && z < 28.0;
+                                if (air_add_static_lamp(k0, p_lamp, w0, do_shadow, min_power, lamp_e0, lamp_e1, lamp_lum) &&
                                     do_shadow)
                                     shadowed++;
                             }
-                            if (m1 > 0u && k1 < count)
+                            if (w1 > 0.0 && k1 < count)
                             {
-                                bool do_shadow = shadowed < 1 && z < 28.0;
-                                air_add_static_lamp(k1, p_lamp, 1.0, do_shadow, min_power, e0_still, e1_still, lamps_still);
+                                bool do_shadow = shadowed < max_shadows && z < 28.0;
+                                if (air_add_static_lamp(k1, p_lamp, w1, do_shadow, min_power, lamp_e0, lamp_e1, lamp_lum) &&
+                                    do_shadow)
+                                    shadowed++;
                             }
+                            if (w2 > 0.0 && k2 < count)
+                            {
+                                bool do_shadow = shadowed < max_shadows && z < 28.0;
+                                if (air_add_static_lamp(k2, p_lamp, w2, do_shadow, min_power, lamp_e0, lamp_e1, lamp_lum) &&
+                                    do_shadow)
+                                    shadowed++;
+                            }
+                            if (w3 > 0.0 && k3 < count)
+                            {
+                                bool do_shadow = shadowed < max_shadows && z < 28.0;
+                                air_add_static_lamp(k3, p_lamp, w3, do_shadow, min_power, lamp_e0, lamp_e1, lamp_lum);
+                            }
+                            if (lamp_lum > 1.2)
+                            {
+                                float mapped = 1.2 + 0.8 * (lamp_lum - 1.2) / (lamp_lum - 1.2 + 0.8);
+                                float sc = mapped / lamp_lum;
+                                lamp_e0 *= sc;
+                                lamp_e1 *= sc;
+                                lamp_lum = mapped;
+                            }
+                            e0_still += lamp_e0;
+                            e1_still += lamp_e1;
+                            lamps_still += lamp_lum;
                         }
                     }
                 }

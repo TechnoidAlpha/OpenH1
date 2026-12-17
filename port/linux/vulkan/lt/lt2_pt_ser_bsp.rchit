@@ -38,6 +38,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 }
 
 #include "material.glsl"
+#include "terrain_pbr.glsl"
 
 layout(location = 0) rayPayloadInEXT SerPayload payload;
 hitAttributeEXT vec2 attribs;
@@ -141,6 +142,34 @@ void main()
     lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask,
         m.environment_mask.r < 0.0 ? m.mask : -1.0, v.f0, v.f90);
     v.roughness = pt_roughness(material, m.roughness, false);
+    int terr_biome;
+    uint bsp_sc_fam = lt2_material_scenery_family(material, terr_biome);
+    if (bsp_sc_fam == PT_MAT_SCENERY_FAMILY_TERRAIN && flat_n.z > 0.45)
+    {
+        vec3 terr_diff, terr_n, terr_f0, terr_f90;
+        float terr_r;
+        terrain_pbr_eval(1, terr_biome, v.p, v.face, v.n, v.p + v.v * hit_t,
+            v.diffuse, 1.0, max(wide, 1.0e-5),
+            terr_diff, terr_n, terr_r, terr_f0, terr_f90);
+        v.diffuse = terr_diff;
+        v.n = dot(terr_n, v.v) <= 0.0 ? v.face : terr_n;
+        v.f0 = terr_f0;
+        v.f90 = terr_f90;
+        v.roughness = terr_r;
+    }
+    else if (bsp_sc_fam == PT_MAT_SCENERY_FAMILY_CLIFF)
+    {
+        vec3 cliff_diff, cliff_n, cliff_f0, cliff_f90;
+        float cliff_r;
+        cliff_pbr_eval(1, terr_biome, v.p, v.face, v.n, v.p + v.v * hit_t,
+            v.diffuse, max(wide, 1.0e-5),
+            cliff_diff, cliff_n, cliff_r, cliff_f0, cliff_f90);
+        v.diffuse = cliff_diff;
+        v.n = dot(cliff_n, v.v) <= 0.0 ? v.face : cliff_n;
+        v.f0 = cliff_f0;
+        v.f90 = cliff_f90;
+        v.roughness = cliff_r;
+    }
     if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
     {
         lt2_weather_apply_surface(v.p, v.face, v.owner, v.n, v.roughness, v.f0, v.f90);

@@ -102,7 +102,11 @@ LT2_KERNELS.extend([("lt2_pt_rr_comp_spirv", "lt2_pt.comp", ["PT_RR"]),
                     ("lt2_pt_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_NATIVE_TRACE"]),
                     ("lt2_pt_rr_native_trace_comp_spirv", "lt2_pt.comp", ["PT_SECONDARY", "PT_RR", "PT_NATIVE_TRACE"]),
                     ("lt2_pt_wf_trace_posfetch_comp_spirv", "lt2_pt_wf_trace.comp", ["LT_POS_FETCH"]),
-                    ("lt2_pt_wf_di_shade_unified_decoupled_comp_spirv", "lt2_pt_wf_di_shade_unified.comp", ["WF_DECOUPLED_VIS"])])
+                    ("lt2_pt_wf_di_shade_unified_decoupled_comp_spirv", "lt2_pt_wf_di_shade_unified.comp", ["WF_DECOUPLED_VIS"]),
+                    # Layer 1 & Layer 3: Mode 0 displaced BSP terrain & chunked 3D micro-clutter
+                    ("material_terrain_vert_spirv", "material_terrain.vert", []),
+                    ("terrain_clutter_vert_spirv", "terrain_clutter.vert", []),
+                    ("terrain_clutter_frag_spirv", "terrain_clutter.frag", [])])
 # (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
 # (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
 # radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are

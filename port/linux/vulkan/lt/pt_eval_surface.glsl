@@ -14,6 +14,9 @@
 
 #include "scene_records.glsl"
 #include "scenery_rock.glsl"
+#include "terrain_pbr.glsl"
+#define FPW_COMPUTE_SAFE
+#include "fp_weapon_finish.glsl"
 
 #ifndef SCENE_MESH_TRI_COUNT
 #define SCENE_MESH_TRI_COUNT 1u
@@ -64,6 +67,7 @@
 #define PT_MAT_SCENERY_PROFILE_SHIFT 13u
 #define PT_MAT_SCENERY_PROFILE_MASK 7u
 #define PT_MAT_SCENERY_FAMILY_ROCK 1u
+#define PT_MAT_SCENERY_FAMILY_FRAG_GRENADE 6u
 
 // Exact PT-native G-buffer constants from lt/material_draw.frag (#ifdef PT_NATIVE)
 #define PRIMARY_PT_MAT_REFLECT_CONDUCTOR 0.2
@@ -580,8 +584,15 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
         float env_toksvig_a2 = 0.0;
         float env_bump_var = 0.0;
         PrimaryPtMat pm;
+        bool is_terrain_pbr = false;
+        bool is_cliff_pbr = false;
         if (pt_native)
+        {
             pm = primary_pt_load_mat(material);
+            uint sc_fam = (pm.flags >> PT_MAT_SCENERY_FAMILY_SHIFT) & PT_MAT_SCENERY_FAMILY_MASK;
+            is_terrain_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_TERRAIN) && (geo_n.z > 0.45);
+            is_cliff_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_CLIFF);
+        }
         if (pt_mode)
         {
             // Preserve authored internal lamp texture & self-illumination pattern (material_draw.frag:1188-1210)
@@ -605,51 +616,89 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                     : vec3(1.0);
                 m.emission = max(rad, vec3(0.0)) * pat * tex_tint;
             }
-            // Nyquist-filtered close-range micro-rock detail on matte stretched BSP surfaces
-            env_apply_micro_rock(ev_bits, ev_at, table.words[ev_at + 2u], p_curr, eye, geo_n,
-                dpx, dpy, c.dx[COORD_BASE], c.dy[COORD_BASE], m.roughness, env_shaded, m.diffuse);
+            if (!is_terrain_pbr)
+            {
+                // Nyquist-filtered close-range micro-rock detail on matte stretched BSP surfaces
+                env_apply_micro_rock(ev_bits, ev_at, table.words[ev_at + 2u], p_curr, eye, geo_n,
+                    dpx, dpy, c.dx[COORD_BASE], c.dy[COORD_BASE], m.roughness, env_shaded, m.diffuse);
 
-            // Screen-space normal variance (Kaplanyan-Hill) from geometric curvature + neighbor bump taps,
-            // matching lt/material_draw.frag's pt_toksvig_add_a2 / pt_toksvig_word.
-            vec3 dnx = dgeo_dx;
-            vec3 dny = dgeo_dy;
-            if ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
-            {
-                uint bump_slot = table.words[ev_at + 6u];
-                vec2 bst = c.st[COORD_BUMP], bdx = c.dx[COORD_BUMP], bdy = c.dy[COORD_BUMP];
-                if (dot(bdx, bdx) + dot(bdy, bdy) > 0.0)
+                // Screen-space normal variance (Kaplanyan-Hill) from geometric curvature + neighbor bump taps,
+                // matching lt/material_draw.frag's pt_toksvig_add_a2 / pt_toksvig_word.
+                vec3 dnx = dgeo_dx;
+                vec3 dny = dgeo_dy;
+                if ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_BUMP_IS_SPECULAR_MASK)) == 0u)
                 {
-                    vec4 bx_t = eval_texel(bump_slot, bst + bdx, bdx, bdy, false);
-                    vec4 by_t = eval_texel(bump_slot, bst + bdy, bdx, bdy, false);
-                    vec3 bx_v = tbn * (2.0 * bx_t.rgb - 1.0);
-                    vec3 by_v = tbn * (2.0 * by_t.rgb - 1.0);
-                    vec3 nx = dot(bx_v, bx_v) > 1.0e-8 ? normalize(bx_v) : geo_n;
-                    vec3 ny = dot(by_v, by_v) > 1.0e-8 ? normalize(by_v) : geo_n;
-                    dnx += (nx - m.normal);
-                    dny += (ny - m.normal);
+                    uint bump_slot = table.words[ev_at + 6u];
+                    vec2 bst = c.st[COORD_BUMP], bdx = c.dx[COORD_BUMP], bdy = c.dy[COORD_BUMP];
+                    if (dot(bdx, bdx) + dot(bdy, bdy) > 0.0)
+                    {
+                        vec4 bx_t = eval_texel(bump_slot, bst + bdx, bdx, bdy, false);
+                        vec4 by_t = eval_texel(bump_slot, bst + bdy, bdx, bdy, false);
+                        vec3 bx_v = tbn * (2.0 * bx_t.rgb - 1.0);
+                        vec3 by_v = tbn * (2.0 * by_t.rgb - 1.0);
+                        vec3 nx = dot(bx_v, bx_v) > 1.0e-8 ? normalize(bx_v) : geo_n;
+                        vec3 ny = dot(by_v, by_v) > 1.0e-8 ? normalize(by_v) : geo_n;
+                        dnx += (nx - m.normal);
+                        dny += (ny - m.normal);
+                    }
+                    bool need_bvar = pt_native
+                        ? (pm.curated_r >= 0.0)
+                        : ((ev_bits & EVAL_REFLECTION) == 0u && !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0));
+                    if (need_bvar)
+                    {
+                        vec4 bc_t = eval_texel(bump_slot, bst, bdx, bdy, false);
+                        env_bump_var = bump_variance(bc_t);
+                    }
                 }
-                bool need_bvar = pt_native
-                    ? (pm.curated_r >= 0.0)
-                    : ((ev_bits & EVAL_REFLECTION) == 0u && !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0));
-                if (need_bvar)
+                float dx2 = dot(dnx, dnx);
+                float dy2 = dot(dny, dny);
+                env_toksvig_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
+                    ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
+                if (!pt_native)
                 {
-                    vec4 bc_t = eval_texel(bump_slot, bst, bdx, bdy, false);
-                    env_bump_var = bump_variance(bc_t);
+                    float add_a2 = env_toksvig_a2 + 2.0 * env_bump_var;
+                    inputs.y = input_flags | primary_toksvig_word(add_a2);
                 }
-            }
-            float dx2 = dot(dnx, dnx);
-            float dy2 = dot(dny, dny);
-            env_toksvig_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
-                ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
-            if (!pt_native)
-            {
-                float add_a2 = env_toksvig_a2 + 2.0 * env_bump_var;
-                inputs.y = input_flags | primary_toksvig_word(add_a2);
             }
         }
 
         if (pt_native)
         {
+            if (is_terrain_pbr)
+            {
+                int terr_biome = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float px = max(length(dpx), length(dpy));
+                float blend_a = (ev_bits & 48u) != 0u
+                    ? eval_texel(table.words[ev_at + 2u], c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE], false).a
+                    : 1.0;
+                vec3 terr_diff, terr_n, terr_f0, terr_f90;
+                float terr_rough;
+                terrain_pbr_eval(2, terr_biome, p_curr, geo_n, env_shaded, eye,
+                    max(m.diffuse, vec3(0.0)), blend_a, px,
+                    terr_diff, terr_n, terr_rough, terr_f0, terr_f90);
+                uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
+                    ? (PRIMARY_GUIDES_MATERIAL_MARK | index) : 0u;
+                primary_pt_native_store(pixel, geo_n, terr_n, terr_rough, terr_f0, terr_f90,
+                    terr_diff, m.emission, out_owner, gz_key, two_sided, false, 0.0,
+                    is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (is_cliff_pbr)
+            {
+                int cliff_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float px = max(length(dpx), length(dpy));
+                vec3 cliff_diff, cliff_n, cliff_f0, cliff_f90;
+                float cliff_rough;
+                cliff_pbr_eval(2, cliff_prof, p_curr, geo_n, env_shaded, eye,
+                    max(m.diffuse, vec3(0.0)), px,
+                    cliff_diff, cliff_n, cliff_rough, cliff_f0, cliff_f90);
+                uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
+                    ? (PRIMARY_GUIDES_MATERIAL_MARK | index) : 0u;
+                primary_pt_native_store(pixel, geo_n, cliff_n, cliff_rough, cliff_f0, cliff_f90,
+                    cliff_diff, m.emission, out_owner, gz_key, two_sided, false, 0.0,
+                    is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
             float pt_env_rough_raw = float(primary_share_byte(m.roughness)) * (1.0 / 255.0);
             vec3 f0 = clamp(m.specular, 0.0, 1.0);
             vec3 env_mask = clamp(m.environment_mask, 0.0, 1.0);
@@ -725,6 +774,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
         vec4 classic, fogged;
         Material m = material_model_at(ev_at, ev_bits, mr.b0, mr.b1, mr.b2, vec4(0.0), vec4(0.0), v1, si, cc,
             vec3(0.0), vec3(0.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0), classic, fogged);
+        vec3 raw_model_diffuse = m.diffuse;
         if (pt_mode && mr.has_orm)
             material_pt_apply_orm(mr.orm_tex, m);
         float spec_mask = m.mask;
@@ -806,6 +856,29 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                 primary_pt_native_store(pixel, geo_n, rock_n, rock_r, rock_f0, rock_f90,
                     rock_diff, m.emission, out_owner, pt_mdl_gz_key, two_sided, false,
                     0.0, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_FRAG_GRENADE)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float bu = uintBitsToFloat(table.words[ev_at + 10u]);
+                float bv = uintBitsToFloat(table.words[ev_at + 11u]);
+                vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
+                vec2 uv0 = st * base_scale;
+                vec2 dux0 = duv_dx * base_scale;
+                vec2 duy0 = duv_dy * base_scale;
+                vec3 grad_u, grad_v;
+                fpw_frag_tangent_grads(geo_n, dpx, dpy, dux0, duy0, grad_u, grad_v);
+                float curv_studio = fpw_frag_curv_studio(dpx, dpy, dgeo_dx, dgeo_dy);
+                float fg_wear = mr.has_orm ? mr.orm_tex.b : 0.0;
+                vec3 fg_diff, fg_n, fg_f0, fg_f90;
+                float fg_r;
+                fpw_apply_frag_grenade(sc_prof, uv0, max(raw_model_diffuse, vec3(0.0)), fg_wear,
+                    geo_n, grad_u, grad_v, curv_studio,
+                    fg_diff, fg_n, fg_r, fg_f0, fg_f90);
+                primary_pt_native_store(pixel, geo_n, fg_n, fg_r, fg_f0, fg_f90,
+                    fg_diff, m.emission, out_owner, pt_mdl_gz_key, two_sided, false,
+                    model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
                 return;
             }
             float pt_mdl_rough_raw = float(primary_share_byte(mr.roughness)) * (1.0 / 255.0);

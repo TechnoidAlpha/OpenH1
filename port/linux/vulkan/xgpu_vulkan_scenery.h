@@ -17,6 +17,9 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_FP_SHOTGUN   2u
 #define XGPU_SCENERY_FAMILY_FP_PISTOL    3u
 #define XGPU_SCENERY_FAMILY_FP_GLOVE     4u
+#define XGPU_SCENERY_FAMILY_TERRAIN      5u
+#define XGPU_SCENERY_FAMILY_FRAG_GRENADE 6u
+#define XGPU_SCENERY_FAMILY_CLIFF        7u
 
 /* Rock biome profiles (matching lt/scenery_rock.glsl) */
 #define XGPU_SCENERY_ROCK_BEACH          0u
@@ -24,10 +27,16 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_ROCK_FOREST         2u
 #define XGPU_SCENERY_ROCK_SNOW           3u
 #define XGPU_SCENERY_ROCK_VOLCANIC       4u
+/* Cliff special sub-profile: glacial ice wall (b40_cliff_ice, sidewinder cliff) */
+#define XGPU_SCENERY_CLIFF_ICE           5u
 
 /* Pistol profiles */
 #define XGPU_SCENERY_PISTOL_SILVER       0u
 #define XGPU_SCENERY_PISTOL_BLACK        1u
+
+/* Frag grenade R2 profiles */
+#define XGPU_SCENERY_FRAG_BODY           0u
+#define XGPU_SCENERY_FRAG_UPPER          1u
 
 /* Standalone double-precision port of tools/rock_study/contact.py::contact().
  * rock_tris_xyz:   rock_tri_count * 9 floats (world-space triangles)
@@ -51,6 +60,15 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 
 /* Return 1 if shader name is a walkable ground/terrain shader for rock contact. */
 int xgpu_vulkan_scenery_is_ground_shader(const char *name);
+
+/* Grounded rock footprint exported for terrain sand-collar displacement & clutter clearance. */
+struct xgpu_scenery_rock_footprint
+{
+	float cx, cy, cz;
+	float radius;
+	float plane[4];
+};
+uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, uint32_t max_out);
 
 #ifndef XGPU_SCENERY_STANDALONE
 /* Begin/refresh BSP walkable ground spatial grid for the active scene build.

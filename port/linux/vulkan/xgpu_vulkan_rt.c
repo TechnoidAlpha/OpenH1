@@ -86,7 +86,9 @@ Render thread alone, as the core.
 #include "xgpu_vulkan_rt.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_scenery.h"
+#include "xgpu_vulkan_terrain.h"
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
 #include "host_load_trace.h"
@@ -737,6 +739,10 @@ static struct
 	/* the meshes (by id) and those not yet built */
 	struct rt_mesh *meshes[XGPU_STREAM_WORLD_AO_MESHES];
 	uint32_t pending;
+	/* Layer 3: active clutter chunk built instance ids & mesh ids (4080..4095) */
+	uint32_t clutter_built[XGPU_TERRAIN_CLUTTER_MAX_CHUNKS];
+	uint32_t clutter_mesh[XGPU_TERRAIN_CLUTTER_MAX_CHUNKS];
+	uint32_t clutter_built_count;
 	/* the meshes' storage: its buffers, and what of the last is taken */
 	struct rt_buffer chunks[RT_CHUNKS];
 	uint32_t chunk_count;
@@ -1428,6 +1434,8 @@ static void rt_meshes_release(void)
 	rt.prev_inst_serial = 0;
 	rt_store_forget();
 	xgpu_vulkan_scenery_reset();
+	xgpu_vulkan_terrain_reset();
+	rt.clutter_built_count = 0;
 	/* (a new hit table: the GPU may still read the old) */
 	if (rt.hit_buffer.buffer)
 		rt_garbage_add(&rt.hit_buffer, VK_NULL_HANDLE);
@@ -2671,6 +2679,8 @@ static void rt_store_forget(void)
 	rt.store_mesh = rt.store_texels = rt.store_most = 0;
 	rt.hit_version++;
 	xgpu_vulkan_scenery_reset();
+	xgpu_vulkan_terrain_reset();
+	rt.clutter_built_count = 0;
 }
 
 /* a lattice of r subdivisions' texels */
@@ -8502,6 +8512,13 @@ static void rt_meshes_build(VkCommandBuffer commands)
 			if (rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE && mid < XGPU_STREAM_WORLD_AO_MESHES)
 				required[mid] = 1;
 		}
+		for (id = XGPU_TERRAIN_CLUTTER_MESH_BASE;
+			id < XGPU_TERRAIN_CLUTTER_MESH_BASE + XGPU_TERRAIN_CLUTTER_MAX_CHUNKS && id < XGPU_STREAM_WORLD_AO_MESHES;
+			id++)
+		{
+			if (rt.meshes[id] && !rt.meshes[id]->built)
+				required[id] = 1;
+		}
 	}
 	selected = malloc(rt.pending * sizeof(*selected));
 	if (!selected)
@@ -10311,6 +10328,45 @@ static void rt_scene_records(const struct rt_scene *scene)
 		}
 	}
 	xgpu_vulkan_scenery_scene_end();
+	/* Layer 3: populate SCENE_INSTANCE and SCENE_INSTANCE_PREV for static clutter chunks */
+	for (index = 0; index < rt.clutter_built_count; index++)
+	{
+		static const float identity[3][4] = {
+			{ 1.0f, 0.0f, 0.0f, 0.0f },
+			{ 0.0f, 1.0f, 0.0f, 0.0f },
+			{ 0.0f, 0.0f, 1.0f, 0.0f },
+		};
+		uint32_t built = rt.clutter_built[index];
+		uint32_t mid = rt.clutter_mesh[index];
+
+		if (built >= SCENE_INSTANCES_MOST)
+			continue;
+		memcpy(record + SCENE_INSTANCE_TRANSFORM, identity, 12u * 4u);
+		record[SCENE_INSTANCE_OBJECT] = 0xFFFFFFFFu;
+		record[SCENE_INSTANCE_FLAGS] = SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_OPAQUE_BIT;
+		record[SCENE_INSTANCE_CLUSTER] = 0xFFFFFFFFu;
+		record[SCENE_INSTANCE_SKINNED] = 0u;
+		if (memcmp(rt.hit_words + at + built * SCENE_INSTANCE_WORDS, record, sizeof(record)))
+			rt_hit_write(at + built * SCENE_INSTANCE_WORDS, record, SCENE_INSTANCE_WORDS);
+
+		memset(prev_record, 0, sizeof(prev_record));
+		memcpy(prev_record + SCENE_INSTANCE_PREV_TRANSFORM, identity, 12u * 4u);
+		prev_record[SCENE_INSTANCE_PREV_SKINNED] = 0u;
+		prev_record[SCENE_INSTANCE_PREV_FLAGS] = SCENE_INSTANCE_PREV_VALID_BIT;
+		prev_record[SCENE_INSTANCE_PREV_MESH_KIND] = (mid & 0xFFFFu); /* kind 0 = structure */
+		prev_record[SCENE_INSTANCE_PREV_OWNER] = 0u;
+		if (memcmp(rt.hit_words + prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, sizeof(prev_record)))
+			rt_hit_write(prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, SCENE_INSTANCE_PREV_WORDS);
+	}
+	/* Trigger one-shot terrain rebuild next frame if grounded rock count settled after scenery pass */
+	{
+		static struct xgpu_scenery_rock_footprint terrain_rocks_chk[XGPU_TERRAIN_MAX_ROCKS];
+		uint32_t bsp_mesh = rt.store_mesh ? rt.store_mesh : rt_store_structure();
+		uint32_t rock_count = xgpu_vulkan_scenery_get_rocks(terrain_rocks_chk, XGPU_TERRAIN_MAX_ROCKS);
+
+		if (bsp_mesh && xgpu_vulkan_terrain_needs_build(bsp_mesh, rock_count, xgpu_vulkan_lt2_materials_scenery_gen()))
+			rt.given_new = 1;
+	}
 }
 
 void xgpu_vulkan_rt_texture_facts(const uint32_t *pairs, uint32_t count)
@@ -11397,6 +11453,16 @@ static void rt_instances_records(uint32_t count)
 		record[0] = index;
 		memcpy(&record[1], (const uint32_t *)&rt.instances_now[built] + 12, 16);
 	}
+	for (index = 0; index < rt.clutter_built_count; index++)
+	{
+		uint32_t built = rt.clutter_built[index], *record;
+
+		if (built >= count)
+			continue;
+		record = &rt.records[(size_t)built * RT_RECORD_WORDS];
+		record[0] = XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM - 1u - index;
+		memcpy(&record[1], (const uint32_t *)&rt.instances_now[built] + 12, 16);
+	}
 }
 
 /* the scene's instances (count) written by the pass, in the commands,
@@ -11410,7 +11476,7 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 {
 	uint32_t which = (uint32_t)(scene - rt.scenes);
 	int patch_only = moved_only && !rt.transforms_whole && rt.gpu_instances_valid;
-	uint32_t moves = rt.transforms_whole ? rt.given_count : rt.moved_count;
+	uint32_t moves = rt.transforms_whole ? (rt.given_count + rt.clutter_built_count) : rt.moved_count;
 	uint32_t moves_at = 4u + scene->capacity * RT_RECORD_WORDS, index, *words;
 	VkDeviceSize bytes = ((VkDeviceSize)moves_at + (VkDeviceSize)scene->capacity * RT_MOVE_WORDS) * 4u;
 	VkDescriptorBufferInfo buffers[RT_INSTANCES_BUFFERS];
@@ -11446,14 +11512,31 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 	}
 	for (index = 0; index < moves; index++)
 	{
-		uint32_t given = rt.transforms_whole ? index : rt.moved[index];
-		uint32_t built = RT_NOT_BUILT;
+		if (rt.transforms_whole && index >= rt.given_count)
+		{
+			static const float identity[3][4] = {
+				{ 1.0f, 0.0f, 0.0f, 0.0f },
+				{ 0.0f, 1.0f, 0.0f, 0.0f },
+				{ 0.0f, 0.0f, 1.0f, 0.0f },
+			};
+			uint32_t ci = index - rt.given_count;
+			uint32_t given = XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM - 1u - ci;
 
-		if (patch_only && rt.built_of[given] < count)
-			built = rt.built_of[given];
-		words[moves_at + index * RT_MOVE_WORDS] = given;
-		words[moves_at + index * RT_MOVE_WORDS + 1u] = built;
-		memcpy(&words[moves_at + index * RT_MOVE_WORDS + 2u], rt.given[given].transform, 48);
+			words[moves_at + index * RT_MOVE_WORDS] = given;
+			words[moves_at + index * RT_MOVE_WORDS + 1u] = RT_NOT_BUILT;
+			memcpy(&words[moves_at + index * RT_MOVE_WORDS + 2u], identity, 48);
+		}
+		else
+		{
+			uint32_t given = rt.transforms_whole ? index : rt.moved[index];
+			uint32_t built = RT_NOT_BUILT;
+
+			if (patch_only && rt.built_of[given] < count)
+				built = rt.built_of[given];
+			words[moves_at + index * RT_MOVE_WORDS] = given;
+			words[moves_at + index * RT_MOVE_WORDS + 1u] = built;
+			memcpy(&words[moves_at + index * RT_MOVE_WORDS + 2u], rt.given[given].transform, 48);
+		}
 	}
 	if (scene->instances_bound[0] != scene->upload.buffer ||
 		scene->instances_bound[1] != rt.transforms.buffer ||
@@ -11609,6 +11692,14 @@ static void rt_scene_colours(const struct rt_scene *scene)
 		if (rt.built_of[index] != RT_NOT_BUILT)
 			rt_scene_colour(at, index, rt.built_of[index]);
 	}
+	for (index = 0; index < rt.clutter_built_count; index++)
+	{
+		static const uint32_t none[2] = { 0u, 0u };
+		uint32_t built = rt.clutter_built[index];
+
+		if (rt.hit_words && built < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
+			rt_hit_write(at + 2u * built, none, 2);
+	}
 	memcpy(rt.scenes[which].colours_key, key, sizeof(key));
 }
 
@@ -11647,7 +11738,7 @@ static int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t cou
 		xgpu_vulkan_wait(oldest->used);
 		scene = oldest;
 	}
-	if (!rt_scene_room(scene, rt.given_count, rt.remake_every && ++rt.remakes % rt.remake_every == 0))
+	if (!rt_scene_room(scene, rt.given_count + XGPU_TERRAIN_CLUTTER_MAX_CHUNKS, rt.remake_every && ++rt.remakes % rt.remake_every == 0))
 	{
 		if (!rt.failed_said)
 			host_logf(HOST_LOG_WARN, "vulkan: display.ambient_occlusion \"ray_traced\"'s scene cannot be made: drawn as \"world\"");
@@ -11815,6 +11906,317 @@ void xgpu_vulkan_rt_loading(int active, int ready)
 	}
 }
 
+/* ---------- Layer 1 & Layer 3: Host BSP terrain subdivision/displacement & 3D micro-clutter */
+
+static uint32_t rt_terrain_alloc_words_cb(uint32_t count, void *ctx)
+{
+	(void)ctx;
+	return rt_hit_room(count);
+}
+
+static void rt_terrain_write_words_cb(uint32_t at, const void *words, uint32_t count, void *ctx)
+{
+	(void)ctx;
+	rt_hit_write(at, words, count);
+}
+
+static void rt_terrain_release_clutter_meshes(void)
+{
+	uint32_t c;
+
+	for (c = 0u; c < XGPU_TERRAIN_CLUTTER_MAX_CHUNKS; c++)
+	{
+		uint32_t mid = XGPU_TERRAIN_CLUTTER_MESH_BASE + c;
+
+		if (mid < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[mid])
+			xgpu_vulkan_rt_mesh_release(mid);
+	}
+	rt.clutter_built_count = 0u;
+}
+
+static void rt_terrain_upload_clutter_materials(uint32_t biome)
+{
+	uint32_t hit_mats[XGPU_TERRAIN_CLUTTER_MAT_COUNT][16];
+	uint32_t hit_evals[XGPU_TERRAIN_CLUTTER_MAT_COUNT][32];
+	uint32_t pt_mats[XGPU_TERRAIN_CLUTTER_MAT_COUNT][16];
+	struct xgpu_vulkan_buffer *mat_buf;
+	uint32_t k;
+
+	if (!rt.hit_words)
+		return;
+	xgpu_vulkan_terrain_clutter_material_defs(biome, hit_mats, hit_evals, pt_mats);
+	for (k = 0u; k < XGPU_TERRAIN_CLUTTER_MAT_COUNT; k++)
+	{
+		uint32_t mid = XGPU_TERRAIN_CLUTTER_MAT_BASE + k;
+
+		if (mid >= XGPU_WORLD_RT_MATERIALS)
+			continue;
+		rt.hit_materials[mid] = 1u;
+		rt_hit_write(RT_HIT_MATERIAL + mid * 16u, hit_mats[k], 16u);
+		memcpy(&rt.materials_kept[mid], hit_mats[k], sizeof(rt.materials_kept[mid]));
+		rt_hit_write(RT_HIT_EVAL + mid * 32u, hit_evals[k], 32u);
+	}
+	mat_buf = xgpu_vulkan_lt2_materials_buffer();
+	if (mat_buf)
+	{
+		xgpu_vulkan_buffer_write(mat_buf, (VkDeviceSize)XGPU_TERRAIN_CLUTTER_MAT_BASE * 16u * 4u,
+			pt_mats, sizeof(pt_mats), 0);
+	}
+}
+
+static int rt_terrain_upload_clutter_chunk(uint32_t mesh_id, const struct xgpu_terrain_clutter_chunk_mesh *chunk,
+	struct xgpu_terrain_clutter_draw *out_draw)
+{
+	struct rt_mesh *mesh;
+	uint32_t tri_count, vert_count, mat_words, corners_at, attrs_at, mats_at, pos_at, face_at;
+	uint32_t record[4], scene_mesh[SCENE_MESH_WORDS];
+	float centre_err, radius_ceil;
+
+	if (!chunk || !chunk->tri_count || !chunk->vertex_count || mesh_id >= XGPU_STREAM_WORLD_AO_MESHES)
+		return 0;
+	tri_count = chunk->tri_count;
+	vert_count = chunk->vertex_count;
+	mat_words = (tri_count + 1u) / 2u;
+
+	mesh = (struct rt_mesh *)calloc(1, sizeof(*mesh));
+	if (!mesh)
+		return 0;
+	corners_at = rt_hit_room(tri_count * 3u + vert_count * 6u + mat_words + vert_count * 3u + tri_count);
+	if (!corners_at)
+	{
+		free(mesh);
+		return 0;
+	}
+	attrs_at = corners_at + tri_count * 3u;
+	mats_at = attrs_at + vert_count * 6u;
+	pos_at = mats_at + mat_words;
+	face_at = pos_at + vert_count * 3u;
+
+	rt_hit_write(corners_at, chunk->indices, tri_count * 3u);
+	rt_hit_write(attrs_at, chunk->attrs, vert_count * 6u);
+	rt_hit_write(mats_at, chunk->tri_materials, tri_count / 2u);
+	if (tri_count & 1u)
+	{
+		uint32_t last = chunk->tri_materials[tri_count - 1u];
+		rt_hit_write(mats_at + tri_count / 2u, &last, 1u);
+	}
+	rt_hit_write(pos_at, chunk->positions, vert_count * 3u);
+	rt_hit_write(face_at, chunk->face_normals, tri_count);
+
+	record[0] = corners_at;
+	record[1] = attrs_at;
+	record[2] = mats_at;
+	record[3] = tri_count; /* 100% opaque */
+	rt_hit_write(RT_HIT_MESH + mesh_id * 4u, record, 4u);
+
+	mesh->indexed = 1;
+	mesh->count = tri_count;
+	mesh->vertex_count = vert_count;
+	mesh->opaque_count = tri_count;
+	mesh->centre[0] = chunk->centre[0];
+	mesh->centre[1] = chunk->centre[1];
+	mesh->centre[2] = chunk->centre[2];
+	mesh->radius = chunk->radius;
+	mesh->built = 0;
+
+	centre_err = (fabsf(mesh->centre[0]) + fabsf(mesh->centre[1]) + fabsf(mesh->centre[2])) * 0.0005f;
+	radius_ceil = mesh->radius * 1.02f + 0.05f + centre_err;
+	scene_mesh[SCENE_MESH_CLUSTERS] = 0u;
+	scene_mesh[SCENE_MESH_TRI_COUNT] = tri_count;
+	scene_mesh[SCENE_MESH_BOUNDS_XY] = rt_half(mesh->centre[0]) | (rt_half(mesh->centre[1]) << 16);
+	scene_mesh[SCENE_MESH_BOUNDS_ZR] = rt_half(mesh->centre[2]) | (rt_half(radius_ceil) << 16);
+	rt_hit_write(SCENE_MESH_AT + mesh_id * SCENE_MESH_WORDS, scene_mesh, SCENE_MESH_WORDS);
+
+	rt.meshes[mesh_id] = mesh;
+	rt.pending++;
+	rt.meshes_serial++;
+
+	if (out_draw)
+	{
+		out_draw->mesh_id = mesh_id;
+		out_draw->corners_word = corners_at;
+		out_draw->positions_word = pos_at;
+		out_draw->attributes_word = attrs_at;
+		out_draw->materials_word = mats_at;
+		out_draw->tri_count = tri_count;
+		out_draw->centre[0] = chunk->centre[0];
+		out_draw->centre[1] = chunk->centre[1];
+		out_draw->centre[2] = chunk->centre[2];
+		out_draw->radius = chunk->radius;
+	}
+	return 1;
+}
+
+static void rt_terrain_apply_if_needed(void)
+{
+	static struct xgpu_scenery_rock_footprint rocks_tmp[XGPU_TERRAIN_MAX_ROCKS];
+	uint32_t bsp_id, rock_count, mat_gen, biome = XGPU_SCENERY_ROCK_BEACH;
+	struct rt_mesh *mesh;
+	struct xgpu_terrain_mesh_output bsp_out;
+	struct xgpu_terrain_clutter_output clutter_out;
+	uint32_t corners_at, attrs_at, mats_at, pos_at, face_at, clusters_at = 0u;
+	uint32_t mat_words, record[4], scene_mesh[SCENE_MESH_WORDS], i;
+	float centre_err, radius_ceil;
+
+	if (!rt.ready || !rt.hit_words || !xgpu_vulkan_terrain_enabled())
+		return;
+	bsp_id = rt.store_mesh ? rt.store_mesh : rt_store_structure();
+	if (!bsp_id || bsp_id >= XGPU_STREAM_WORLD_AO_MESHES)
+		return;
+	mesh = rt.meshes[bsp_id];
+	if (!mesh || !mesh->indexed || mesh->skinned || !mesh->count)
+		return;
+
+	/* Snapshot pristine BSP once (no-op on subsequent calls for the same BSP) */
+	xgpu_vulkan_terrain_capture_bsp(bsp_id,
+		rt.hit_words[RT_HIT_MESH + bsp_id * 4u],
+		mesh->count, rt.hit_words, rt.hit_used, RT_HIT_MESH,
+		rt.hit_words[SCENE_MESH_AT + bsp_id * SCENE_MESH_WORDS + SCENE_MESH_CLUSTERS]);
+
+	rock_count = xgpu_vulkan_scenery_get_rocks(rocks_tmp, XGPU_TERRAIN_MAX_ROCKS);
+	mat_gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (!xgpu_vulkan_terrain_needs_build(bsp_id, rock_count, mat_gen))
+		return;
+
+	memset(&bsp_out, 0, sizeof(bsp_out));
+	memset(&clutter_out, 0, sizeof(clutter_out));
+	if (!xgpu_vulkan_terrain_build(bsp_id, mat_gen, &bsp_out, &clutter_out, &biome))
+	{
+		xgpu_terrain_mesh_output_free(&bsp_out);
+		xgpu_terrain_clutter_output_free(&clutter_out);
+		return;
+	}
+
+	mat_words = (bsp_out.tri_count + 1u) / 2u;
+	corners_at = rt_hit_room(bsp_out.tri_count * 3u + bsp_out.vertex_count * 6u +
+		mat_words + bsp_out.vertex_count * 3u + bsp_out.tri_count);
+	if (!corners_at)
+	{
+		xgpu_terrain_mesh_output_free(&bsp_out);
+		xgpu_terrain_clutter_output_free(&clutter_out);
+		return;
+	}
+	attrs_at = corners_at + bsp_out.tri_count * 3u;
+	mats_at = attrs_at + bsp_out.vertex_count * 6u;
+	pos_at = mats_at + mat_words;
+	face_at = pos_at + bsp_out.vertex_count * 3u;
+
+	rt_hit_write(corners_at, bsp_out.indices, bsp_out.tri_count * 3u);
+	rt_hit_write(attrs_at, bsp_out.attrs, bsp_out.vertex_count * 6u);
+	rt_hit_write(mats_at, bsp_out.tri_materials, bsp_out.tri_count / 2u);
+	if (bsp_out.tri_count & 1u)
+	{
+		uint32_t last = bsp_out.tri_materials[bsp_out.tri_count - 1u];
+		rt_hit_write(mats_at + bsp_out.tri_count / 2u, &last, 1u);
+	}
+	rt_hit_write(pos_at, bsp_out.positions, bsp_out.vertex_count * 3u);
+	rt_hit_write(face_at, bsp_out.face_normals, bsp_out.tri_count);
+
+	if (bsp_out.tri_clusters)
+	{
+		clusters_at = rt_hit_room(mat_words);
+		if (clusters_at)
+		{
+			rt_hit_write(clusters_at, bsp_out.tri_clusters, bsp_out.tri_count / 2u);
+			if (bsp_out.tri_count & 1u)
+			{
+				uint32_t last = bsp_out.tri_clusters[bsp_out.tri_count - 1u];
+				rt_hit_write(clusters_at + bsp_out.tri_count / 2u, &last, 1u);
+			}
+		}
+	}
+
+	record[0] = corners_at;
+	record[1] = attrs_at;
+	record[2] = mats_at;
+	record[3] = bsp_out.opaque_count;
+	rt_hit_write(RT_HIT_MESH + bsp_id * 4u, record, 4u);
+
+	rt_mesh_bounds(mesh, bsp_out.positions, bsp_out.vertex_count);
+	centre_err = (fabsf(mesh->centre[0]) + fabsf(mesh->centre[1]) + fabsf(mesh->centre[2])) * 0.0005f;
+	radius_ceil = mesh->radius * 1.02f + 0.05f + centre_err;
+	scene_mesh[SCENE_MESH_CLUSTERS] = clusters_at;
+	scene_mesh[SCENE_MESH_TRI_COUNT] = bsp_out.tri_count;
+	scene_mesh[SCENE_MESH_BOUNDS_XY] = rt_half(mesh->centre[0]) | (rt_half(mesh->centre[1]) << 16);
+	scene_mesh[SCENE_MESH_BOUNDS_ZR] = rt_half(mesh->centre[2]) | (rt_half(radius_ceil) << 16);
+	rt_hit_write(SCENE_MESH_AT + bsp_id * SCENE_MESH_WORDS, scene_mesh, SCENE_MESH_WORDS);
+
+	/* Retire old BSP BLAS cleanly via garbage collector and trigger rebuild in this frame */
+	for (i = 0u; i < rt.compacted_count; i++)
+	{
+		if (rt.compacted_ids[i] == bsp_id)
+			rt.compacted_ids[i] = 0u;
+	}
+	if (mesh->structure)
+	{
+		rt_garbage_add_named(mesh->own.buffer ? &mesh->own : NULL, mesh->structure);
+		rt_live_bytes(0, mesh->bytes);
+		mesh->structure = VK_NULL_HANDLE;
+		mesh->address = 0;
+		memset(&mesh->own, 0, sizeof(mesh->own));
+		mesh->bytes = 0;
+		mesh->compaction_asked = 0;
+		mesh->compacting = 0;
+	}
+	mesh->count = bsp_out.tri_count;
+	mesh->vertex_count = bsp_out.vertex_count;
+	mesh->opaque_count = bsp_out.opaque_count;
+	free(mesh->emitter_materials);
+	mesh->emitter_materials = NULL;
+	mesh->emitter_material_count = 0;
+	mesh->emitter_ranks = 0;
+	if (mesh->built)
+	{
+		mesh->built = 0;
+		rt.pending++;
+	}
+
+	/* Invalidate lt2 bake lattice header without wiping scenery's solved rock footprints */
+	if (rt.store_mesh == bsp_id)
+	{
+		static const uint32_t none[4] = { 0u, 0u, 0u, 0u };
+		if (rt.hit_words && rt.hit_buffer.mapped && rt.hit_used >= RT_HIT_DATA)
+			rt_store_header_write(0u, none, 4u);
+		rt.store_mesh = rt.store_texels = rt.store_most = 0u;
+	}
+
+	/* Publish canonical terrain shader groups for Mode 0 vertex-pull draw */
+	xgpu_vulkan_terrain_publish_bsp(bsp_id, &bsp_out, pos_at, attrs_at,
+		rt_terrain_alloc_words_cb, rt_terrain_write_words_cb, NULL);
+
+	/* Upload Layer 3 chunked 3D micro-clutter meshes (4080..4095) & materials (4080..4083) */
+	rt_terrain_release_clutter_meshes();
+	if (clutter_out.chunk_count > 0u)
+	{
+		struct xgpu_terrain_clutter_draw draws[XGPU_TERRAIN_CLUTTER_MAX_CHUNKS];
+		uint32_t published = 0u, c;
+
+		rt_terrain_upload_clutter_materials(biome);
+		for (c = 0u; c < clutter_out.chunk_count && c < XGPU_TERRAIN_CLUTTER_MAX_CHUNKS; c++)
+		{
+			if (rt_terrain_upload_clutter_chunk(XGPU_TERRAIN_CLUTTER_MESH_BASE + c,
+				&clutter_out.chunks[c], &draws[published]))
+				published++;
+		}
+		xgpu_vulkan_terrain_publish_clutter(draws, published, biome);
+	}
+	else
+	{
+		xgpu_vulkan_terrain_publish_clutter(NULL, 0u, biome);
+	}
+
+	rt.meshes_serial++;
+	rt.hit_table_version++;
+	rt.hit_version++;
+	rt.given_new = 1;
+	rt.refit_scene = 0;
+	rt.refit_streak = 0;
+	rt_instances_lost();
+
+	xgpu_terrain_mesh_output_free(&bsp_out);
+	xgpu_terrain_clutter_output_free(&clutter_out);
+}
+
 int xgpu_vulkan_rt_build(void)
 {
 	uint64_t serial = xgpu_vulkan_serial();
@@ -11830,6 +12232,8 @@ int xgpu_vulkan_rt_build(void)
 	rt_textures_find();
 	if (rt.compacted_count && xgpu_vulkan_completed() >= rt.compacted_serial)
 		rt_meshes_compact(xgpu_vulkan_early_commands());
+	/* Layer 1 & Layer 3: subdivide/displace walkable BSP & build 3D micro-clutter once per BSP */
+	rt_terrain_apply_if_needed();
 	/* (the objects' opacity as the light-transport pass is on or off: the
 	scene built again where it changed) */
 	if (rt.objects_opaque != (xgpu_vulkan_lt_mode() != 0))
@@ -11921,7 +12325,8 @@ int xgpu_vulkan_rt_build(void)
 	/* the instances written on the GPU where they can be (the kept
 	transforms hold the list); then, where only transforms moved since the
 	last build, nothing but the moved ones looked at */
-	gpu = rt.given_count <= XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM && rt_instances_pipeline_make();
+	gpu = (rt.given_count + XGPU_TERRAIN_CLUTTER_MAX_CHUNKS) <= XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM &&
+		rt_instances_pipeline_make();
 	moved_only = gpu && rt_instances_moved_only();
 	if (moved_only)
 	{
@@ -11930,13 +12335,15 @@ int xgpu_vulkan_rt_build(void)
 	}
 	else
 	{
+		uint32_t room_need = rt.given_count + XGPU_TERRAIN_CLUTTER_MAX_CHUNKS;
+
 		/* (the instances, host copies, made larger as the list is) */
-		if (rt.given_count > rt.instances_room)
+		if (room_need > rt.instances_room)
 		{
-			VkAccelerationStructureInstanceKHR *now = malloc(rt.given_count * sizeof(*now)),
-				*last = malloc(rt.given_count * sizeof(*last));
-			float (*spheres)[4] = malloc(rt.given_count * sizeof(*spheres));
-			uint32_t *records = malloc((size_t)rt.given_count * RT_RECORD_WORDS * 4u);
+			VkAccelerationStructureInstanceKHR *now = malloc(room_need * sizeof(*now)),
+				*last = malloc(room_need * sizeof(*last));
+			float (*spheres)[4] = malloc(room_need * sizeof(*spheres));
+			uint32_t *records = malloc((size_t)room_need * RT_RECORD_WORDS * 4u);
 
 			if (!now || !last || !spheres || !records)
 			{
@@ -11956,7 +12363,7 @@ int xgpu_vulkan_rt_build(void)
 			rt.instances_last = last;
 			rt.built_spheres = spheres;
 			rt.records = records;
-			rt.instances_room = rt.given_count;
+			rt.instances_room = room_need;
 			/* (the last's gone: a new tree) */
 			rt.refit_scene = 0;
 		}
@@ -11969,6 +12376,32 @@ int xgpu_vulkan_rt_build(void)
 				continue;
 			rt.built_of[index] = count;
 			count++;
+		}
+		/* Layer 3: append static 3D micro-clutter chunks (meshes 4080..4095) */
+		rt.clutter_built_count = 0u;
+		for (index = 0u; index < XGPU_TERRAIN_CLUTTER_MAX_CHUNKS; index++)
+		{
+			uint32_t mid = XGPU_TERRAIN_CLUTTER_MESH_BASE + index;
+			struct xgpu_world_ao_instance inst;
+
+			if (mid >= XGPU_STREAM_WORLD_AO_MESHES || !rt.meshes[mid] ||
+				!rt.meshes[mid]->structure || !rt.meshes[mid]->address ||
+				count >= XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
+				continue;
+			memset(&inst, 0, sizeof(inst));
+			inst.mesh = mid;
+			inst.kind = XGPU_WORLD_AO_INSTANCE_STRUCTURE;
+			inst.owner = 0u;
+			inst.transform[0][0] = 1.0f;
+			inst.transform[1][1] = 1.0f;
+			inst.transform[2][2] = 1.0f;
+			if (rt_instance_of(&inst, &rt.instances_now[count]))
+			{
+				rt.clutter_built[rt.clutter_built_count] = count;
+				rt.clutter_mesh[rt.clutter_built_count] = mid;
+				rt.clutter_built_count++;
+				count++;
+			}
 		}
 		from = rt_scene_refits(count) ? &rt.scenes[rt.refit_scene - 1] : NULL;
 		/* (the records as of this state: the built ids are new) */

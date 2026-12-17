@@ -58,7 +58,7 @@ vec4 pt_fog_cells(float z, int quarter)
         float(GRID_DEPTH - 1));
     int s0 = int(floor(slice)), s1 = min(s0 + 1, GRID_DEPTH - 1);
     float fz = slice - float(s0);
-    vec2 cell = clamp((gl_FragCoord.xy - view.xy) / max(view.zw, vec2(1.0)), vec2(0.0), vec2(1.0)) *
+    vec2 cell = clamp((gl_FragCoord.xy - view.xy) / max(view.zw - view.xy, vec2(1.0)), vec2(0.0), vec2(1.0)) *
         vec2(GRID_WIDTH, GRID_HEIGHT);
     vec2 gsz = vec2(textureSize(lt_grid, 0));
     vec2 inv_gsz = 1.0 / gsz;
@@ -71,8 +71,14 @@ vec4 pt_fog_cells(float z, int quarter)
 
 vec3 pt_fog_light_ratio(float z)
 {
-    vec4 cells = pt_fog_cells(z, 2);
-    return max(cells.rgb, vec3(0.0));
+    vec3 r = max(pt_fog_cells(z, 2).rgb, vec3(0.0));
+    float peak = max(r.r, max(r.g, r.b));
+    if (peak > 1.15)
+    {
+        float mapped = 1.15 + 0.45 * (peak - 1.15) / (peak - 1.15 + 0.45);
+        r *= mapped / peak;
+    }
+    return r;
 }
 
 vec3 pt_fogged_linear(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)

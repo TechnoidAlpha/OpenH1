@@ -189,6 +189,8 @@ vec4 klass;
 #if defined(MODEL) && defined(PT_NATIVE)
 #include "scenery_rock.glsl"
 #include "fp_weapon_finish.glsl"
+#elif !defined(MODEL) && defined(PT_NATIVE)
+#include "terrain_pbr.glsl"
 #endif
 
 // ---------- the inputs' and guides' words (xgpu_spirv.c's world_ao_inputs, lt_octahedral, lt_e1_guides,
@@ -1045,6 +1047,25 @@ void main()
                 owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
                 pt_toksvig_add_a2(fp_n), motion_word());
         }
+        else if (sc_fam == 6u)
+        {
+            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
+            vec2 dux = dFdx(uv), duy = dFdy(uv);
+            vec3 dnx = dFdx(pt_mdl_face), dny = dFdy(pt_mdl_face);
+            vec3 grad_u, grad_v;
+            fpw_frag_tangent_grads(pt_mdl_face, dpx, dpy, dux, duy, grad_u, grad_v);
+            float curv_studio = fpw_frag_curv_studio(dpx, dpy, dnx, dny);
+            float fg_wear = (!has_synth_pbr && has_orm) ? orm_tex.b : 0.0;
+            vec3 fg_diff, fg_n, fg_f0, fg_f90;
+            float fg_r;
+            fpw_apply_frag_grenade(sc_prof, uv, max(raw_model_diffuse, vec3(0.0)), fg_wear,
+                pt_mdl_face, grad_u, grad_v, curv_studio,
+                fg_diff, fg_n, fg_r, fg_f0, fg_f90);
+            diffuse_albedo = vec4(fg_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
+            pt_native_pack_outputs(pt_mdl_face, fg_n, fg_r, fg_f0, fg_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(fg_n), motion_word());
+        }
         else
         {
         uint mat_idx = index - 1u;
@@ -1266,9 +1287,15 @@ void main()
     float env_bump_var = 0.0;
 #ifndef PT_NATIVE
     inputs = input_words(true);
+    bool is_terrain_pbr = false;
+    bool is_cliff_pbr = false;
 #else
     float pt_env_rough_raw = 1.0;
     float pt_env_toksvig_a2 = 0.0;
+    uint sc_flags = floatBitsToUint(draw.model_lights[0].w);
+    uint sc_fam = (sc_flags >> 16u) & 7u;
+    bool is_terrain_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_TERRAIN) && (env_surface.z > 0.45);
+    bool is_cliff_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_CLIFF);
 #endif
     klass = vec4(0.25, 0.0, 0.0, 0.0);
     {
@@ -1339,7 +1366,8 @@ void main()
         // Subtle Nyquist-filtered world-space micro-rock detail strictly on matte, non-reflective,
         // low-texel-density environment surfaces (e.g. stretched b40 canyon cliff walls) at close-to-medium
         // range, breaking up blurry 2001 pixels without altering Halo's colors or metal panels.
-        if ((bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION | EVAL_ALPHA_TESTED)) == 0u &&
+        if (!is_terrain_pbr && !is_cliff_pbr &&
+            (bits & (EVAL_REFLECTION | EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION | EVAL_ALPHA_TESTED)) == 0u &&
             !(uintBitsToFloat(table.words[at + 24u]) > 0.0) && m.roughness >= 0.85)
         {
             vec3 to_cam = world_block.grid0.xyz - world_position;
@@ -1387,6 +1415,38 @@ void main()
     specular_albedo = vec4(m.specular, m.mask);
     emission = vec4(m.emission, 1.0);
 #ifdef PT_NATIVE
+    if (is_terrain_pbr)
+    {
+        int terr_biome = int((sc_flags >> 20u) & 7u);
+        float px = max(length(dpx), length(dpy));
+        float blend_a = (env_bits & 48u) != 0u
+            ? textureGrad(stage0, c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE]).a
+            : 1.0;
+        vec3 terr_diff, terr_n, terr_f0, terr_f90;
+        float terr_rough;
+        terrain_pbr_eval(2, terr_biome, world_position, env_surface, env_shaded,
+            world_block.grid0.xyz, max(m.diffuse, vec3(0.0)), blend_a, px,
+            terr_diff, terr_n, terr_rough, terr_f0, terr_f90);
+        diffuse_albedo = vec4(terr_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
+        uint gz_key = (index != 0u && index < GUIDES_MATERIAL_AUTHORED) ? (GUIDES_MATERIAL_MARK | index) : 0u;
+        pt_native_pack_outputs(env_surface, terr_n, terr_rough, terr_f0, terr_f90,
+            0u, gz_key, draw.world_ao.w != 0.0, false, 0.0, 0u);
+    }
+    else if (is_cliff_pbr)
+    {
+        int cliff_prof = int((sc_flags >> 20u) & 7u);
+        float px = max(length(dpx), length(dpy));
+        vec3 cliff_diff, cliff_n, cliff_f0, cliff_f90;
+        float cliff_rough;
+        cliff_pbr_eval(2, cliff_prof, world_position, env_surface, env_shaded,
+            world_block.grid0.xyz, max(m.diffuse, vec3(0.0)), px,
+            cliff_diff, cliff_n, cliff_rough, cliff_f0, cliff_f90);
+        diffuse_albedo = vec4(cliff_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
+        uint gz_key = (index != 0u && index < GUIDES_MATERIAL_AUTHORED) ? (GUIDES_MATERIAL_MARK | index) : 0u;
+        pt_native_pack_outputs(env_surface, cliff_n, cliff_rough, cliff_f0, cliff_f90,
+            0u, gz_key, draw.world_ao.w != 0.0, false, 0.0, 0u);
+    }
+    else
     {
         float curated_r = draw.model_lights[0].x;
         float curated_refl = draw.model_lights[0].y;

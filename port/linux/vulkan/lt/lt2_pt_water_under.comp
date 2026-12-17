@@ -305,7 +305,7 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
             : lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], at, 0).x));
         if (dot(n_sh, n_sh) < 0.5 || dot(n_sh, n_geom) < 0.0)
             n_sh = n_geom;
-        vec3 n_wet = normalize(mix(mix(n_sh, n_geom, 0.55 * wetness), vec3(0.0, 0.0, 1.0), 0.78 * puddle));
+        vec3 n_wet = normalize(mix(mix(n_sh, n_geom, 0.42 * wetness), vec3(0.0, 0.0, 1.0), 0.78 * puddle));
         vec3 v_dir = -ray_s;
         float ndv = clamp(dot(n_wet, v_dir), 0.02, 1.0);
         float fresnel = 0.02 + 0.58 * pow(1.0 - ndv, 5.0);

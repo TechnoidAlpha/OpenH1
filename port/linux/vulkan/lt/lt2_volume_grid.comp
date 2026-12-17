@@ -287,13 +287,15 @@ void main()
     bool in_grid = column.x < LT2_VOLUME_W && column.y < LT2_VOLUME_H;
     float near = max(pass.camera[0].w, 1.0e-4), far = max(pass.camera[1].w, 2.0 * near);
     bool air = textureSize(lt2_float[LT2_VOLUME_AIR], 0).x == 2 * LT2_VOLUME_W;
-    // (the open air's light: the suns' P / 4 and the sky tag's mean radiance, lt/lt2_volume.glsl's L_open)
+    // (the open air's light: the suns' P / 4 and the sky tag's mean radiance, lt/lt2_volume.glsl's L_open;
+    // own.sky.w > 0.5 flags sealed indoor BSPs with 0 sky-seeing clusters, e.g. Chill Out, a10, c20, b40 interior)
+    bool indoor_only = own.sky.w > 0.5;
     vec3 open = max(own.sky.rgb, vec3(0.0));
     for (int i = 0; i < lt2_sun_count(); i++)
         open += 0.25 * max(lt2_sun(i).colour.rgb, vec3(0.0));
     // (mode.x the share of the fog lit: 0 Halo's fog, 1 the air's light, a level's own between them blends the two,
     // port/linux/game/lt_fog_levels.c)
-    bool lit = own.mode.x > 0.0 && air && max(open.r, max(open.g, open.b)) > 1.0e-6;
+    bool lit = own.mode.x > 0.0 && air && (indoor_only || max(open.r, max(open.g, open.b)) > 1.0e-6);
     open = max(open, vec3(1.0e-6));
     Fog fog = lt2_volume_fog();
     vec3 eye = pass.camera[0].xyz;
@@ -359,14 +361,17 @@ void main()
     }
     bool fogged = fog_present(fog), screened = fog_screen_present(own.screen);
     float open_luminance = dot(open, vec3(0.2126, 0.7152, 0.0722));
-    vec3 atmospheric_albedo = fog_lamp_albedo(atmospheric, open_luminance);
-    vec3 planar_albedo = fog_lamp_albedo(planar, open_luminance);
-    vec3 screen_albedo = fog_lamp_albedo(screen_colour, open_luminance);
+    // On sealed indoor BSPs (0 sky-seeing clusters), Halo's fog tag colors are authored under
+    // typical indoor room irradiance (~0.22 E/pi) rather than a phantom outdoor sky/sun.
+    const float indoor_ref = 0.22;
+    vec3 atmospheric_albedo = indoor_only ? (atmospheric / indoor_ref) : fog_lamp_albedo(atmospheric, open_luminance);
+    vec3 planar_albedo = indoor_only ? (planar / indoor_ref) : fog_lamp_albedo(planar, open_luminance);
+    vec3 screen_albedo = indoor_only ? (screen_colour / indoor_ref) : fog_lamp_albedo(screen_colour, open_luminance);
     vec2 before = vec2(0.0);
     vec3 scattered = vec3(0.0), open_scattered = vec3(0.0);
     // Uncached/disoccluded near cells start from shadowed sky ambient rather than bright 1.0
     // open sunlight so newly exposed columns behind moving vehicles or camera snaps never flash.
-    vec4 ambient_fallback = vec4(max(own.sky.rgb, vec3(0.0)) / open, 0.0);
+    vec4 ambient_fallback = indoor_only ? vec4(0.0, 0.0, 0.0, 0.08) : vec4(max(own.sky.rgb, vec3(0.0)) / open, 0.0);
     vec4 light_before = ambient_fallback, carried = ambient_fallback;
     bool have_carried = false;
     // R(0) is a screen-space overlay in the original draw. There is no path length at the eye
@@ -404,9 +409,20 @@ void main()
                 have_carried = true;
             }
         }
-        vec4 light = mix(vec4(1.0, 1.0, 1.0, 0.0), carried, lit ? min(own.mode.x, 1.0) : 0.0);
+        float lit_share = lit ? min(own.mode.x, 1.0) : 0.0;
+        vec4 light = mix(vec4(1.0, 1.0, 1.0, 0.0),
+            indoor_only ? vec4(0.0, 0.0, 0.0, carried.a) : carried,
+            lit_share);
         vec4 step_light = s == 0 ? light : 0.5 * (light + light_before);
         light_before = light;
+        float step_lamps = step_light.a;
+        if (indoor_only && lit_share > 0.0)
+        {
+            float base_lamps = max(step_lamps, 0.06 * lit_share);
+            if (base_lamps > 0.30)
+                base_lamps = 0.30 + 0.25 * (base_lamps - 0.30) / (base_lamps - 0.30 + 0.25);
+            step_lamps = base_lamps;
+        }
         vec4 fogged_cell = vec4(1.0);
         if (fogged)
         {
@@ -417,7 +433,7 @@ void main()
             float dp = max(after.y - before.y, 0.0) * (1.0 - after.x);
             vec3 step_open = atmospheric * da + planar * dp;
             scattered += step_open * step_light.rgb
-                + (atmospheric_albedo * da + planar_albedo * dp) * step_light.a;
+                + (atmospheric_albedo * da + planar_albedo * dp) * step_lamps;
             open_scattered += step_open;
             before = after;
             fogged_cell = vec4((scattered + vec3(1.0e-6)) / (open_scattered + vec3(1.0e-6)),
@@ -427,7 +443,7 @@ void main()
         if (screened)
         {
             float after = fog_screen_ramp(own.screen, z);
-            screen_scattered += (after - screen_before) * (screen_colour * step_light.rgb + screen_albedo * step_light.a);
+            screen_scattered += (after - screen_before) * (screen_colour * step_light.rgb + screen_albedo * step_lamps);
             screen_before = after;
             imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(screen_before, screen_scattered));
         }

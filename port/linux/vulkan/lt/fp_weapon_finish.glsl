@@ -10,6 +10,7 @@
 #ifndef FP_WEAPON_FINISH_GLSL
 #define FP_WEAPON_FINISH_GLSL
 
+#ifndef FPW_COMPUTE_SAFE
 vec3 fpw_bump_height(vec3 n, float h, vec3 world_pos)
 {
     vec3 a = dFdx(world_pos), b = dFdy(world_pos);
@@ -468,6 +469,405 @@ void fpw_apply_glove_rubber(vec2 uv, vec4 b0, vec3 soft_b0, vec3 orig_diffuse,
     out_f90 = mix(vec3(0.21, 0.27, 0.32), vec3(0.13, 0.15, 0.18), rubberPad);
     out_shaded = fpw_bump_height(face_n, 0.00049 * seam + 0.000025 * micro + 0.000023 * fuzz, world_pos);
     out_roughness = clamp(0.707 - 0.124 * rubberPad - 0.079 * ridge + 0.044 * fuzz, 0.085, 0.94);
+}
+#endif // !FPW_COMPUTE_SAFE
+
+// ============================================================================
+// Frag Grenade R2 (M9 HE-DP): Vector SDF Stencil & Forged-Steel PBR
+// Compute-safe (zero dFdx/dFdy/fwidth calls): shared identically between
+// lt/material_draw.frag (Mode 0 raster) and lt/pt_eval_surface.glsl (Mode 1/2).
+// ============================================================================
+
+float fpw_frag_hash(ivec3 cell)
+{
+    uvec3 c = uvec3(cell) * uvec3(0x9e3779b1u, 0x85ebca77u, 0xc2b2ae3du);
+    uint h = c.x ^ c.y ^ c.z;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    return float((h ^ (h >> 16u)) >> 8u) * (2.0 / 16777216.0) - 1.0;
+}
+
+vec4 fpw_frag_cloud(vec3 p)
+{
+    ivec3 i = ivec3(floor(p));
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    vec4 a = vec4(fpw_frag_hash(i), fpw_frag_hash(i + ivec3(0, 1, 0)),
+                  fpw_frag_hash(i + ivec3(0, 0, 1)), fpw_frag_hash(i + ivec3(0, 1, 1)));
+    vec4 b = vec4(fpw_frag_hash(i + ivec3(1, 0, 0)), fpw_frag_hash(i + ivec3(1, 1, 0)),
+                  fpw_frag_hash(i + ivec3(1, 0, 1)), fpw_frag_hash(i + ivec3(1, 1, 1)));
+    vec4 c = mix(a, b, u.x);
+    vec4 d = b - a;
+    vec2 e = mix(c.xz, c.yw, u.y);
+    return vec4(mix(e.x, e.y, u.z),
+                6.0 * f * (1.0 - f) * vec3(mix(mix(d.x, d.y, u.y), mix(d.z, d.w, u.y), u.z),
+                                           mix(c.y - c.x, c.w - c.z, u.z),
+                                           e.y - e.x));
+}
+
+float fpw_frag_stroke_d(vec2 p, vec2 a, vec2 b)
+{
+    vec2 d = b - a;
+    return length(p - a - d * clamp(dot(p - a, d) / max(dot(d, d), 1.0e-12), 0.0, 1.0));
+}
+
+// Vector SDF stencil: "AP FRAG / HGR / LOT 02 DN 71" (exact port of r2/portrait.comp:59-186)
+float fpw_frag_stencil(vec2 p)
+{
+    float d = 9.0;
+    if (abs(p.x - 7.150) < 4.400 && abs(p.y - 7.050) < 5.300)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(4.000, 11.100), vec2(7.150, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(7.150, 3.000), vec2(10.300, 11.100)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(5.575, 8.400), vec2(8.725, 8.400)) - 0.778);
+    }
+    if (abs(p.x - 15.400) < 4.400 && abs(p.y - 7.050) < 5.300)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(12.250, 11.100), vec2(12.250, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(12.250, 3.000), vec2(16.188, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(16.188, 3.000), vec2(17.762, 3.900)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(17.762, 3.900), vec2(17.762, 5.700)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(17.762, 5.700), vec2(16.188, 6.600)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(16.188, 6.600), vec2(12.250, 6.600)) - 0.778);
+    }
+    if (abs(p.x - 30.650) < 4.200 && abs(p.y - 7.050) < 5.300)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(27.700, 11.100), vec2(27.700, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(27.700, 3.000), vec2(33.600, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(27.700, 6.600), vec2(32.125, 6.600)) - 0.778);
+    }
+    if (abs(p.x - 39.380) < 4.200 && abs(p.y - 7.050) < 5.300)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(36.430, 11.100), vec2(36.430, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(36.430, 3.000), vec2(40.117, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(40.117, 3.000), vec2(41.593, 3.900)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(41.593, 3.900), vec2(41.593, 5.700)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(41.593, 5.700), vec2(40.117, 6.600)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(40.117, 6.600), vec2(36.430, 6.600)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(39.380, 6.600), vec2(42.330, 11.100)) - 0.778);
+    }
+    if (abs(p.x - 48.110) < 4.200 && abs(p.y - 7.050) < 5.300)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(45.160, 11.100), vec2(48.110, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(48.110, 3.000), vec2(51.060, 11.100)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(46.635, 8.400), vec2(49.585, 8.400)) - 0.778);
+    }
+    if (abs(p.x - 56.840) < 4.200 && abs(p.y - 7.050) < 5.300)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(59.053, 4.800), vec2(58.315, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(58.315, 3.000), vec2(55.365, 3.000)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(55.365, 3.000), vec2(53.890, 4.800)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(53.890, 4.800), vec2(53.890, 9.300)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(53.890, 9.300), vec2(55.365, 11.100)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(55.365, 11.100), vec2(58.315, 11.100)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(58.315, 11.100), vec2(59.790, 9.300)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(59.790, 9.300), vec2(59.790, 7.500)) - 0.778);
+        d = min(d, fpw_frag_stroke_d(p, vec2(59.790, 7.500), vec2(57.578, 7.500)) - 0.778);
+    }
+    if (abs(p.x - 24.400) < 3.250 && abs(p.y - 17.675) < 4.025)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(22.400, 14.900), vec2(22.400, 20.450)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(22.400, 17.367), vec2(26.400, 17.367)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(26.400, 14.900), vec2(26.400, 20.450)) - 0.533);
+    }
+    if (abs(p.x - 31.460) < 3.250 && abs(p.y - 17.675) < 4.025)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(32.960, 16.133), vec2(32.460, 14.900)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(32.460, 14.900), vec2(30.460, 14.900)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(30.460, 14.900), vec2(29.460, 16.133)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(29.460, 16.133), vec2(29.460, 19.217)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(29.460, 19.217), vec2(30.460, 20.450)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(30.460, 20.450), vec2(32.460, 20.450)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(32.460, 20.450), vec2(33.460, 19.217)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(33.460, 19.217), vec2(33.460, 17.983)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(33.460, 17.983), vec2(31.960, 17.983)) - 0.533);
+    }
+    if (abs(p.x - 38.520) < 3.250 && abs(p.y - 17.675) < 4.025)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(36.520, 20.450), vec2(36.520, 14.900)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(36.520, 14.900), vec2(39.020, 14.900)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(39.020, 14.900), vec2(40.020, 15.517)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(40.020, 15.517), vec2(40.020, 16.750)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(40.020, 16.750), vec2(39.020, 17.367)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(39.020, 17.367), vec2(36.520, 17.367)) - 0.533);
+        d = min(d, fpw_frag_stroke_d(p, vec2(38.520, 17.367), vec2(40.520, 20.450)) - 0.533);
+    }
+    if (abs(p.x - 6.130) < 3.080 && abs(p.y - 26.755) < 4.005)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(4.300, 24.000), vec2(4.300, 29.510)) - 0.529);
+        d = min(d, fpw_frag_stroke_d(p, vec2(4.300, 29.510), vec2(7.960, 29.510)) - 0.529);
+    }
+    if (abs(p.x - 11.340) < 3.080 && abs(p.y - 26.755) < 4.005)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(10.425, 24.000), vec2(12.255, 24.000)) - 0.529);
+        d = min(d, fpw_frag_stroke_d(p, vec2(12.255, 24.000), vec2(13.170, 25.224)) - 0.529);
+        d = min(d, fpw_frag_stroke_d(p, vec2(13.170, 25.224), vec2(13.170, 28.286)) - 0.529);
+        d = min(d, fpw_frag_stroke_d(p, vec2(13.170, 28.286), vec2(12.255, 29.510)) - 0.529);
+        d = min(d, fpw_frag_stroke_d(p, vec2(12.255, 29.510), vec2(10.425, 29.510)) - 0.529);
+        d = min(d, fpw_frag_stroke_d(p, vec2(10.425, 29.510), vec2(9.510, 28.286)) - 0.529);
+        d = min(d, fpw_frag_stroke_d(p, vec2(9.510, 28.286), vec2(9.510, 25.224)) - 0.529);
+        d = min(d, fpw_frag_stroke_d(p, vec2(9.510, 25.224), vec2(10.425, 24.000)) - 0.529);
+    }
+    if (abs(p.x - 16.550) < 3.080 && abs(p.y - 26.755) < 4.005)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(14.720, 24.000), vec2(18.380, 24.000)) - 0.529);
+        d = min(d, fpw_frag_stroke_d(p, vec2(16.550, 24.000), vec2(16.550, 29.510)) - 0.529);
+    }
+    if (abs(p.x - 25.920) < 2.970 && abs(p.y - 26.185) < 3.435)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(25.060, 24.000), vec2(26.780, 24.000)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(26.780, 24.000), vec2(27.640, 24.971)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(27.640, 24.971), vec2(27.640, 27.399)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(27.640, 27.399), vec2(26.780, 28.370)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(26.780, 28.370), vec2(25.060, 28.370)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(25.060, 28.370), vec2(24.200, 27.399)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(24.200, 27.399), vec2(24.200, 24.971)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(24.200, 24.971), vec2(25.060, 24.000)) - 0.420);
+    }
+    if (abs(p.x - 31.570) < 2.970 && abs(p.y - 26.185) < 3.435)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(29.850, 24.486), vec2(30.710, 24.000)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(30.710, 24.000), vec2(32.430, 24.000)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(32.430, 24.000), vec2(33.290, 24.971)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(33.290, 24.971), vec2(33.290, 25.942)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(33.290, 25.942), vec2(29.850, 28.370)) - 0.420);
+        d = min(d, fpw_frag_stroke_d(p, vec2(29.850, 28.370), vec2(33.290, 28.370)) - 0.420);
+    }
+    if (abs(p.x - 40.210) < 3.160 && abs(p.y - 26.710) < 3.960)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(38.300, 24.000), vec2(41.165, 24.000)) - 0.520);
+        d = min(d, fpw_frag_stroke_d(p, vec2(41.165, 24.000), vec2(42.120, 25.204)) - 0.520);
+        d = min(d, fpw_frag_stroke_d(p, vec2(42.120, 25.204), vec2(42.120, 28.216)) - 0.520);
+        d = min(d, fpw_frag_stroke_d(p, vec2(42.120, 28.216), vec2(41.165, 29.420)) - 0.520);
+        d = min(d, fpw_frag_stroke_d(p, vec2(41.165, 29.420), vec2(38.300, 29.420)) - 0.520);
+        d = min(d, fpw_frag_stroke_d(p, vec2(38.300, 29.420), vec2(38.300, 24.000)) - 0.520);
+    }
+    if (abs(p.x - 46.210) < 3.160 && abs(p.y - 26.710) < 3.960)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(44.300, 29.420), vec2(44.300, 24.000)) - 0.520);
+        d = min(d, fpw_frag_stroke_d(p, vec2(44.300, 24.000), vec2(48.120, 29.420)) - 0.520);
+        d = min(d, fpw_frag_stroke_d(p, vec2(48.120, 29.420), vec2(48.120, 24.000)) - 0.520);
+    }
+    if (abs(p.x - 55.920) < 2.770 && abs(p.y - 26.070) < 3.320)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(54.400, 24.000), vec2(57.440, 24.000)) - 0.397);
+        d = min(d, fpw_frag_stroke_d(p, vec2(57.440, 24.000), vec2(55.160, 28.140)) - 0.397);
+    }
+    if (abs(p.x - 60.240) < 2.770 && abs(p.y - 26.070) < 3.320)
+    {
+        d = min(d, fpw_frag_stroke_d(p, vec2(58.720, 25.380), vec2(60.240, 24.000)) - 0.397);
+        d = min(d, fpw_frag_stroke_d(p, vec2(60.240, 24.000), vec2(60.240, 28.140)) - 0.397);
+    }
+    return 1.0 - smoothstep(-0.10, 0.10, d);
+}
+
+// Exact piecewise-linear inverse of shape.py:22 (v -> sphere latitude)
+float fpw_frag_v_to_lat(float v)
+{
+    float v256 = v * 256.0;
+    if (v256 <= 4.5)
+        return 0.967;
+    if (v256 <= 16.3)
+        return mix(0.967, 0.61, (v256 - 4.5) / (16.3 - 4.5));
+    if (v256 <= 53.0)
+        return mix(0.61, 0.095, (v256 - 16.3) / (53.0 - 16.3));
+    if (v256 <= 67.0)
+        return mix(0.095, -0.11, (v256 - 53.0) / (67.0 - 53.0));
+    if (v256 <= 95.0)
+        return mix(-0.11, -0.59, (v256 - 67.0) / (95.0 - 67.0));
+    if (v256 <= 122.0)
+        return mix(-0.59, -1.24, (v256 - 95.0) / (122.0 - 95.0));
+    return mix(-1.24, -1.5707963268, clamp(v256 - 122.0, 0.0, 1.0));
+}
+
+void fpw_frag_tangent_grads(vec3 face_n, vec3 dpx, vec3 dpy, vec2 dux, vec2 duy,
+                            out vec3 grad_u, out vec3 grad_v)
+{
+    float area = dot(cross(dpx, dpy), face_n);
+    if (abs(area) > 1.0e-12)
+    {
+        vec3 e1 = cross(dpy, face_n);
+        vec3 e2 = cross(face_n, dpx);
+        float inv_area = 1.0 / area;
+        grad_u = (e1 * dux.x + e2 * duy.x) * inv_area;
+        grad_v = (e1 * dux.y + e2 * duy.y) * inv_area;
+    }
+    else
+    {
+        grad_u = vec3(0.0);
+        grad_v = vec3(0.0);
+    }
+}
+
+float fpw_frag_curv_studio(vec3 dpx, vec3 dpy, vec3 dnx, vec3 dny)
+{
+    float dx2 = dot(dpx, dpx);
+    float dy2 = dot(dpy, dpy);
+    float kx = (dx2 > 1.0e-10 && dot(dnx, dnx) < 1.0) ? (dot(dnx, dpx) / dx2) : 0.0;
+    float ky = (dy2 > 1.0e-10 && dot(dny, dny) < 1.0) ? (dot(dny, dpy) / dy2) : 0.0;
+    return clamp(0.5 * (kx + ky) * (1.0 / 13.639423275816), -80.0, 80.0);
+}
+
+// Frag Grenade R2 PBR material evaluation (rotation-invariant in object space).
+// part_profile == 0: olive cast-iron sphere + recessed equatorial seam + vector SDF stencil.
+// part_profile == 1: brushed forged-steel fuze + dark parkerized spoon + rounded side inset.
+void fpw_apply_frag_grenade(int part_profile, vec2 uv, vec3 base_diffuse, float wear_in,
+                            vec3 face_n, vec3 grad_u, vec3 grad_v, float curv_studio,
+                            out vec3 out_diffuse, out vec3 out_shaded,
+                            out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    if (part_profile == 0)
+    {
+        const float PI = 3.14159265359;
+        const mat3 basis = mat3(
+            vec3( 0.96578447, -0.00102126, -0.25934401),
+            vec3( 0.00000000,  0.99999225, -0.00393782),
+            vec3( 0.25934602,  0.00380309,  0.96577698));
+        float a = uv.x * (2.0 * PI) - 2.1;
+        float lat = fpw_frag_v_to_lat(uv.y);
+        float cl = cos(lat), sl = sin(lat);
+        float ca = cos(a), sa = sin(a);
+        vec3 q = vec3(ca * cl, sa * cl, sl);
+        float d_seam = lat - 0.095;
+        float t0 = d_seam / 0.010;
+        float t1 = (abs(d_seam) - 0.021) / 0.010;
+        float r_body = 0.378 - 0.0033 * exp(-(t0 * t0)) + 0.0014 * exp(-(t1 * t1));
+        vec3 p_studio = vec3(-0.00209248, 0.05490299, -0.15001387) + basis * (q * r_body);
+
+        vec4 fade = fpw_frag_cloud(p_studio * 16.0);
+        vec4 granule = fpw_frag_cloud(p_studio * 182.0);
+        vec4 pits = fpw_frag_cloud(p_studio * 574.0);
+        vec4 fine = fpw_frag_cloud(p_studio * 1100.0);
+        vec3 gradient = 0.06 * granule.yzw + 0.028 * pits.yzw + 0.018 * fine.yzw;
+        float patina = fade.x * 0.107 + granule.x * 0.09 + pits.x * 0.08;
+
+        float angle = mod(a - 1.669 + PI * 0.5, PI) - PI * 0.5;
+        vec2 texel = vec2(31.9 + angle * (39.0 - 3.9 * lat), 26.0 - 40.0 * lat);
+        texel.y -= 0.96 * smoothstep(20.8, 23.95, texel.y);
+        float printMask = fpw_frag_stencil(texel + 0.101 * vec2(granule.x, pits.x));
+        float age = smoothstep(0.13, 0.72, 0.37 * fade.x + 0.44 * granule.x + 0.57 * pits.x + 0.29 * fine.x);
+        float ink = printMask * (0.81 - 0.76 * age);
+
+        float seam = abs(lat - 0.095);
+        float edge = 1.0 - smoothstep(0.001, 0.013, abs(seam - 0.021));
+        float recess = 1.0 - smoothstep(0.003, 0.019, seam);
+        float abrasion = smoothstep(0.41, 0.89, wear_in + 0.27 * pits.x + 0.29 * granule.x + 0.35 * edge);
+        vec3 pigment = mix(vec3(0.144, 0.121, 0.047), max(base_diffuse, vec3(0.0)), 0.635);
+        float fleck = smoothstep(0.60, 0.92, granule.x + 0.33 * pits.x + 0.41 * fade.x);
+        pigment *= 1.0 + patina + 0.13 * fade.x - 0.24 * fleck;
+        abrasion = max(abrasion, fleck * (0.24 + 0.67 * edge));
+        pigment = mix(pigment, vec3(0.134, 0.129, 0.106), abrasion);
+        vec3 diff = mix(pigment, vec3(0.757, 0.485, 0.142) * (1.0 + patina), ink);
+        diff *= (1.0 - 0.44 * recess) * (1.0 - 0.31 * smoothstep(0.805, 0.967, lat));
+        vec3 spec = mix(vec3(0.036, 0.034, 0.028), vec3(0.31, 0.32, 0.33), abrasion * (1.0 - ink));
+        float rough = clamp(0.508 + 0.071 * granule.x + 0.063 * fade.x + 0.036 * pits.x + 0.074 * ink - 0.178 * abrasion, 0.28, 0.77);
+        gradient *= 1.0 - 0.38 * ink;
+
+        // Project studio-space micro-normal gradient onto world-space tangent frame (+u = east, +v = south)
+        vec3 e_a_studio = basis * vec3(-sa, ca, 0.0);
+        vec3 e_l_studio = basis * vec3(-ca * sl, -sa * sl, cl);
+        float g_a = dot(gradient, e_a_studio);
+        float g_l = dot(gradient, e_l_studio);
+        vec3 T_u = grad_u - face_n * dot(grad_u, face_n);
+        vec3 B_v = grad_v - face_n * dot(grad_v, face_n);
+        float tu2 = dot(T_u, T_u);
+        float bv2 = dot(B_v, B_v);
+        vec3 shaded = face_n;
+        if (tu2 > 1.0e-12 && bv2 > 1.0e-12)
+        {
+            T_u *= inversesqrt(tu2);
+            B_v *= inversesqrt(bv2);
+            vec3 pert = -g_a * T_u + g_l * B_v;
+            float plen = length(pert);
+            if (plen > 0.40)
+                pert *= 0.40 / plen;
+            shaded = normalize(face_n + pert);
+        }
+
+        out_diffuse = max(diff, vec3(0.0));
+        out_shaded = shaded;
+        out_roughness = rough;
+        out_f0 = clamp(spec, 0.0, 1.0);
+        out_f90 = mix(mix(vec3(0.26, 0.25, 0.22), vec3(0.84, 0.86, 0.88), abrasion),
+                      vec3(0.16, 0.15, 0.13), ink);
+    }
+    else
+    {
+        // Upper forged-steel fuze & dark parkerized spoon lever:
+        // uv encodes exact object-space (side, h) in [0, 1], bypassing the yellow-polluted Xbox atlas.
+        const float INV_HALO_SCALE = 1.0 / 13.639423275816;
+        float side = uv.x * 0.84 - 0.27;
+        float h = uv.y * 0.70;
+
+        // World-space tangent projections of sideAxis and axis from UV Jacobian
+        vec3 g_side = grad_u * (0.84 * INV_HALO_SCALE);
+        vec3 g_axis = grad_v * (0.70 * INV_HALO_SCALE);
+        g_side -= face_n * dot(g_side, face_n);
+        g_axis -= face_n * dot(g_axis, face_n);
+        float gs2 = min(dot(g_side, g_side), 1.0);
+        float ga2 = min(dot(g_axis, g_axis), 1.0);
+        float nc = sqrt(clamp(gs2 + ga2 - 1.0, 0.0, 1.0));
+
+        vec3 p_obj = vec3(side, nc * 0.24, h);
+        vec4 fade = fpw_frag_cloud(p_obj * 16.0);
+        vec4 granule = fpw_frag_cloud(p_obj * 182.0);
+        vec4 pits = fpw_frag_cloud(p_obj * 574.0);
+        vec4 fine = fpw_frag_cloud(p_obj * 1100.0);
+        vec4 satin = fpw_frag_cloud(vec3(side * 36.0, nc * 8.64, h * 642.0));
+        vec4 broad = fpw_frag_cloud(p_obj * 24.0);
+        float patina = fade.x * 0.107 + granule.x * 0.09 + pits.x * 0.08;
+
+        float convex = smoothstep(11.0, 64.0, curv_studio);
+        float concave = smoothstep(13.0, 57.0, -curv_studio);
+
+        float facet = smoothstep(0.267, 0.339, side);
+        float shine = clamp(0.29 + 0.24 * smoothstep(0.44, 0.66, h) - 0.19 * facet + 0.054 * broad.x + 0.069 * granule.x, 0.0, 1.0);
+        vec3 diff = mix(vec3(0.033, 0.039, 0.048), vec3(0.011, 0.016, 0.024), facet);
+        diff *= 1.0 + 0.32 * patina + 0.048 * satin.x + 0.072 * broad.x;
+        vec3 spec = mix(vec3(0.051, 0.053, 0.060), vec3(0.32, 0.36, 0.39), shine * shine);
+        float rough = clamp(0.528 - 0.21 * shine + 0.043 * granule.x + 0.036 * broad.x + 0.023 * pits.x + 0.029 * satin.x, 0.28, 0.66);
+
+        float lip = convex * smoothstep(-0.41, 0.54, broad.x + 0.37 * granule.x + 0.25 * pits.x);
+        diff *= 1.0 - 0.32 * concave;
+        spec = mix(spec, vec3(0.28, 0.285, 0.291), lip * 0.57);
+        rough += 0.086 * concave - 0.056 * lip;
+
+        // Crisp rounded side inset evaluated directly in object-space (side, h)
+        float w = smoothstep(0.35, 0.55, nc) * (1.0 - smoothstep(0.372, 0.411, side)) * smoothstep(0.301, 0.320, h);
+        vec2 lineCoords = vec2(abs(side - 0.176) - 0.135, h - 0.503);
+        float sd = length(max(lineCoords, vec2(0.0))) + min(max(lineCoords.x, lineCoords.y), 0.0) - 0.029;
+        float line = w * (1.0 - smoothstep(0.00055, 0.0021, abs(sd)));
+        float edgeGloss = w * (1.0 - smoothstep(0.00012, 0.0017, abs(sd - 0.00235)));
+        float enamel = w * (1.0 - smoothstep(-0.002, 0.001, sd));
+        float distressed = smoothstep(0.51, 0.85, 0.42 * broad.x + 0.56 * granule.x + 0.37 * fine.x);
+        diff *= 1.0 - 0.24 * enamel - 0.64 * line;
+        spec *= 1.0 - 0.23 * enamel - 0.53 * line;
+        spec += vec3(0.038, 0.040, 0.045) * edgeGloss;
+        rough += 0.031 * enamel + 0.055 * line - 0.049 * edgeGloss;
+        float speckle = distressed * (0.12 + 0.58 * convex + 0.20 * edgeGloss);
+        diff += vec3(0.052, 0.046, 0.034) * speckle;
+        spec += vec3(0.055, 0.052, 0.048) * speckle;
+
+        // World-space micro-grain, horizontal lathe brushing, and inset bevel normal
+        vec3 g_obj = 0.33 * (0.06 * granule.yzw + 0.028 * pits.yzw + 0.018 * fine.yzw);
+        vec2 D = normalize(max(vec2(0.000001), lineCoords));
+        float sgn_side = (side >= 0.176) ? 1.0 : -1.0;
+        float sgn_sd = (sd >= 0.0) ? 1.0 : -1.0;
+        vec3 g_world = g_obj.x * g_side + (g_obj.z + 0.021 * satin.w) * g_axis +
+            0.19 * (D.y * g_axis + D.x * sgn_side * g_side) * sgn_sd * line;
+        g_world -= face_n * dot(g_world, face_n);
+        float glen = length(g_world);
+        if (glen > 0.45)
+            g_world *= 0.45 / glen;
+        vec3 shaded = normalize(face_n - g_world);
+
+        out_diffuse = max(diff, vec3(0.0));
+        out_shaded = shaded;
+        out_roughness = clamp(rough, 0.22, 0.78);
+        out_f0 = clamp(spec, 0.0, 1.0);
+        out_f90 = clamp(mix(vec3(0.45, 0.48, 0.52), vec3(0.88, 0.91, 0.94), shine) *
+                        (1.0 - 0.25 * concave) * (1.0 - 0.30 * line), 0.0, 1.0);
+    }
 }
 
 #endif
