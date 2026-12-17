@@ -622,6 +622,24 @@ static void royale_hud_draw_beacons(
 	}
 }
 
+/* the call line's: a beacon still lit, or a call held (the hold's own
+bar shown until it breaks) */
+static boolean royale_hud_beacon_callable(
+	long player_index)
+{
+	real progress;
+	short index;
+
+	if (royale_beacon_calling(player_index, &progress) != NONE)
+		return TRUE;
+	for (index = 0; index < royale_glassed_beacon_count(); index++)
+	{
+		if (royale_beacon_lit(index))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /* ---- downed, reviving, out: the HUD's state lines, centered under the
 crosshair, a bleed-out in the timer's digits */
 
@@ -725,8 +743,9 @@ static void royale_hud_draw_state(
 		break;
 	}
 	case ROYALE_PLAYER_ALIVE:
-		/* (Glassed's beacons: the squadmate out, the squad's call to be had) */
-		if (royale_beacon_may_call(player_index))
+		/* (Glassed's beacons: the squadmate out, the squad's call to be had,
+		at a beacon still lit or one being held) */
+		if (royale_beacon_may_call(player_index) && royale_hud_beacon_callable(player_index))
 		{
 			real progress;
 			short calling = royale_beacon_calling(player_index, &progress);

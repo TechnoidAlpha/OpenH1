@@ -210,6 +210,9 @@ static struct
 	long player_unit[ROYALE_MAXIMUM_PLAYERS];
 	/* each followed unit's group (_glassed_ai_group_*) */
 	char tracked_group[GLASSED_AI_MAXIMUM_TRACKED];
+	/* (the host's) a Marine's hits read once after its death: the killing
+	hit turns them, a hit on the body after it does not */
+	boolean tracked_body_read[GLASSED_AI_MAXIMUM_TRACKED];
 	/* (every machine's) the gametype's Marines, with its Covenant: their
 	fight with the squad they fight started, and each player's slot they
 	have turned on (the host's, which a client takes from its state) */
@@ -1133,11 +1136,14 @@ static void glassed_ai_provoke_scan(
 		struct unit_datum *unit;
 		short attacker;
 
-		if (glassed_ai.tracked_group[tracked] != _glassed_ai_group_marines ||
+		if (glassed_ai.tracked_group[tracked] != _glassed_ai_group_marines || glassed_ai.tracked_body_read[tracked] ||
 			(unit = glassed_ai_tracked_unit(tracked)) == NULL)
 		{
 			continue;
 		}
+		/* (a body: this scan reads the hit that killed it, and none after) */
+		if (TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+			glassed_ai.tracked_body_read[tracked] = TRUE;
 		for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
 		{
 			struct unit_attacker const *hit = &unit->unit.attackers[attacker];
