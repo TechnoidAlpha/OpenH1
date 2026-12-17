@@ -512,6 +512,9 @@ nearest (x, y) at least margin ahead of the fire (now or its target), kept
 inside the play bounds (FALSE, unchanged, while no beam runs); the way toward
 safety from a point (FALSE while none) */
 real royale_beam_margin(real_point3d const *point, boolean target);
+/* (insertion's beacon ride) the front's margin some ticks from now, as the
+stages will have moved it; as royale_beam_margin's front now before PLAY */
+real royale_beam_margin_ahead(real_point3d const *point, long ticks);
 boolean royale_beam_refuge(boolean target, real margin, real *x, real *y);
 boolean royale_beam_safe_way(real_point3d const *point, real_vector2d *way);
 /* the beam's shape (enum royale_beam_shape: a line unless a Glassed game's

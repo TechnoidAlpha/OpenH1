@@ -1073,6 +1073,36 @@ real royale_beam_margin(
 	return royale_beam_margin_at(&royale_beam.geometry, royale_beam_question_fraction(target), point->x, point->y);
 }
 
+/* (the beam's plan is fixed: every machine works out the same) the margin
+royale_beam_margin(point, FALSE) will give some ticks from now, the front
+where the stages put it then, creeps and surges alike; as now while PLAY has
+not started */
+real royale_beam_margin_ahead(
+	real_point3d const *point,
+	long ticks)
+{
+	struct royale_beam_status status;
+	long play_start;
+
+	if (!royale_beam.running)
+		return BOTS_ROYALE_NO_BEAM;
+	play_start = royale_play_start_time();
+	if (play_start == NONE || ticks <= 0)
+		return royale_beam_margin(point, FALSE);
+	ticks += MAX(royale_match_time() - play_start, 0);
+	if (royale_beam.geometry.shape == ROYALE_BEAM_RING)
+	{
+		royale_beam_ring_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.surges,
+			royale_beam.ticks_per_second, ticks, &status);
+	}
+	else
+	{
+		royale_beam_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.ticks_per_second, ticks,
+			&status);
+	}
+	return royale_beam_margin_at(&royale_beam.geometry, status.front, point->x, point->y);
+}
+
 boolean royale_beam_refuge(
 	boolean target,
 	real margin,
