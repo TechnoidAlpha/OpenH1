@@ -561,7 +561,7 @@ int main(int argc, char **argv)
 			"the shipped b30 refused");
 		CHECK(beacon_keys.marines_count == 1, "the shipped Marines read as %d", beacon_keys.marines_count);
 		CHECK(!strcmp(beacon_keys.marines[0].encounter, "downed_marine") &&
-			!strcmp(beacon_keys.marines[0].covenant, "downed") && beacon_keys.marines[0].start_radius == 30.0f &&
+			!strcmp(beacon_keys.marines[0].covenant, "downed") && beacon_keys.marines[0].start_radius == 40.0f &&
 			beacon_keys.marines[0].ai_damage == 0.25f, "the shipped Marines read otherwise");
 		CHECK(beacon_keys.covenant_count == 5, "the shipped squads read as %d beside the Marines",
 			beacon_keys.covenant_count);
