@@ -349,6 +349,13 @@ static void server_gametype_rule(
 		else
 			options->glassed_left_out &= ~FLAG(_glassed_left_out_covenant_bit);
 	}
+	else if (!strcmp(key, "glassed_no_marines"))
+	{
+		if (value)
+			options->glassed_left_out |= FLAG(_glassed_left_out_marines_bit);
+		else
+			options->glassed_left_out &= ~FLAG(_glassed_left_out_marines_bit);
+	}
 	else if (!strcmp(key, "team_vehicles"))
 	{
 		byte set = value == 1 ? VARIANT_VEHICLE_SET_PC : value == 2 ? VARIANT_VEHICLE_SET_CUSTOM :

@@ -8530,8 +8530,12 @@ static void gametype_rules_text(long profile_index, wchar_t *text, short size)
 		{
 			boolean no_vehicles = TEST_FLAG(options.glassed_left_out, _glassed_left_out_vehicles_bit) != 0;
 			boolean no_covenant = TEST_FLAG(options.glassed_left_out, _glassed_left_out_covenant_bit) != 0;
+			/* (no Marines without the Covenant: the Covenant's off says it) */
+			boolean no_marines = !no_covenant &&
+				TEST_FLAG(options.glassed_left_out, _glassed_left_out_marines_bit) != 0;
 			wchar_t const *left_out = no_vehicles && no_covenant ? L", no vehicles or Covenant" :
-				no_vehicles ? L", no vehicles" : no_covenant ? L", no Covenant" : L"";
+				no_vehicles && no_marines ? L", no vehicles or Marines" : no_vehicles ? L", no vehicles" :
+				no_covenant ? L", no Covenant" : no_marines ? L", no Marines" : L"";
 
 			if (options.glassed_squad == 1)
 				usnprintf(text, size - 1, L"%s\r\nSolos%s\r\nThe last player alive wins", kind, left_out);
@@ -16048,11 +16052,13 @@ static struct gametype_option const gametype_options[] =
 	/* (Glassed's squads, two or solos: the new host screens' alone,
 	host_server_setup_menu.inc) */
 	{ "gl_squad_spinner", _option_option_byte, OPTIONS_FIELD(glassed_squad), 0, 2, { 0, 1 } },
-	/* (Glassed's vehicles and Covenant, each OFF or ON: ON is its flag's 0;
-	the new host screens' alone too) */
+	/* (Glassed's vehicles, Covenant and Marines, each OFF or ON: ON is its
+	flag's 0; the new host screens' alone too) */
 	{ "gl_vehicles_spinner", _option_option_flag, OPTIONS_FIELD(glassed_left_out), FLAG(_glassed_left_out_vehicles_bit),
 		2, { TRUE, FALSE } },
 	{ "gl_covenant_spinner", _option_option_flag, OPTIONS_FIELD(glassed_left_out), FLAG(_glassed_left_out_covenant_bit),
+		2, { TRUE, FALSE } },
+	{ "gl_marines_spinner", _option_option_flag, OPTIONS_FIELD(glassed_left_out), FLAG(_glassed_left_out_marines_bit),
 		2, { TRUE, FALSE } },
 	/* player options */
 	{ "number_of_lives_spinner", _option_long, VARIANT_FIELD(universal_variant.lives), 0, 4, { 0, 1, 3, 5 } },

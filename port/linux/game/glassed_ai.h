@@ -45,5 +45,24 @@ long glassed_ai_free_for_all_team(long slot);
 whose Covenant is on (dead ones too: bots check), and how many; none in any
 other game, the test's included */
 short glassed_ai_covenant_units(long const **units);
+/* bots.c's: the Marines have turned on the player (a Glassed game's Marines
+on, and the player has hurt one) */
+boolean glassed_ai_marines_turned_on(long player_index);
+/* game_allegiance.c's game_team_is_enemy: the Marines' say, NONE for none
+(none outside a Glassed game whose Marines are on): the Marines and the
+Covenant not enemies until their fight starts, nor the Marines and a player
+until that player hurts one */
+short glassed_ai_team_is_enemy(short our_team_index, short other_team_index);
+/* damage.c's (the host's, which deals all damage): a hit by either side's
+AI on the other's scaled to the island file's share, and counted; a
+Marine's stray hit on what is not its enemy none */
+void glassed_ai_damage(short attacker_team_index, long object_index, real *damage);
+/* royale.c's network state, a Glassed game's: the Marines' fight and the
+players they have turned on, the host's written (the bytes, 0 if size is
+too small), a client's read (the bytes, NONE if not valid), and taken once
+the whole state is */
+long glassed_ai_write_network_state(byte *buffer, long size);
+long glassed_ai_read_network_state(byte const *buffer, long size);
+void glassed_ai_take_network_state(void);
 
 #endif

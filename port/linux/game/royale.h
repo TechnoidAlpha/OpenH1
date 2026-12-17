@@ -149,6 +149,10 @@ reader's and the AI's only), and the most letters of an encounter's name
 (the scenario's tag string's) */
 #define ROYALE_GLASSED_MAXIMUM_COVENANT 16
 #define ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH 31
+/* (Glassed's) the Marines' groups a file may list: one, as every Marine is on
+the Marines' team (2) and a group that turns on a player turns as a team
+(glassed_ai.c) */
+#define ROYALE_GLASSED_MAXIMUM_MARINES 1
 
 enum royale_side
 {
@@ -269,6 +273,21 @@ struct royale_glassed_covenant
 	real_point3d loot;
 };
 
+/* (Glassed's) a group of Marines the island file lists: one of the level's
+own encounters, by name, which the host places whole at its own starting
+spots at the drop when the gametype's MARINES is on (glassed_ai.c), and the
+Covenant's squad (one of the file's) it fights, which every such match then
+draws. The fight waits until a player on the ground comes within
+start_radius of the two groups' middle, and a hit by either side's AI on the
+other's does ai_damage of its damage */
+struct royale_glassed_marines
+{
+	char encounter[ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH + 1];
+	char covenant[ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH + 1];
+	real start_radius;
+	real ai_damage;
+};
+
 /* (Glassed's) a spot the island file gives a vehicle: the host draws the
 match's vehicles' spots from them and makes each at INSERTION's start
 (royale_vehicles.c) */
@@ -288,8 +307,9 @@ stages that are surges, the surge whose start closes the gulag, the land
 measured over it, and its safe points kept on it), and how long before a
 surge its warning starts; the beacons, the places a squadmate out of the
 fight may be called back to (royale_beacon_*); the vehicles'
-spots, from which the host draws each match's (royale_vehicles.c); and the
-Covenant's squads, from which the host draws each match's (glassed_ai.c) */
+spots, from which the host draws each match's (royale_vehicles.c); the
+Covenant's squads, from which the host draws each match's (glassed_ai.c);
+and the Marines, with the squad they fight (glassed_ai.c) */
 struct royale_glassed_config
 {
 	short beam_shape; /* enum royale_beam_shape */
@@ -311,10 +331,14 @@ struct royale_glassed_config
 	were read) */
 	short vehicle_count;
 	struct royale_glassed_vehicle vehicles[ROYALE_GLASSED_MAXIMUM_VEHICLES];
-	/* (straight after the vehicles, and last: a file with none hashes as
-	before they were read. Nothing goes after them unless the hash learns it) */
+	/* (straight after the vehicles: a file with none hashes as before they
+	were read) */
 	short covenant_count;
 	struct royale_glassed_covenant covenant[ROYALE_GLASSED_MAXIMUM_COVENANT];
+	/* (straight after the Covenant's, and last: a file with none hashes as
+	before they were read. Nothing goes after them unless the hash learns it) */
+	short marines_count;
+	struct royale_glassed_marines marines[ROYALE_GLASSED_MAXIMUM_MARINES];
 };
 
 /* the config of the map being played (NULL when not a Royale game) */
@@ -507,6 +531,10 @@ boolean royale_insertion_pelican_position(long player_index, real_point3d *posit
 aboard or falling from (a ride's fallback's too), until they land; FALSE when
 none */
 boolean royale_insertion_ride_spot(long player_index, real *x, real *y);
+/* (Glassed's AI) insertion lane: the player neither aboard a Pelican (the
+drop's or a ride back) nor falling from one, by insertion's own state (the
+rules' ALIVE comes while some still fall) */
+boolean royale_insertion_on_ground(long player_index);
 
 /* the HUD's fixed rows at the top of a view, so the lanes' lines never
 overlap: a row's top and bottom in the view's own coordinates (a split

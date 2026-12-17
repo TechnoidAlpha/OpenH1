@@ -4,7 +4,10 @@ AI off; none opens the gate and places nothing; an encounter's name is 1 to 31 l
 name and a value out of range are refused, with nothing filled. While the AI is on a player's team is 10 + slot,
 for slots 0 to 117 alone. The match's squads of the Covenant: three of those listed, none twice, each as likely, by
 the match's seed alone, the game's shared random untouched. A bot fights only a living unit no player has on the
-Covenant's team, and only with the Covenant on."""
+Covenant's team, and only with the Covenant on, or a Marine only once the Marines have turned on that bot. The Marines:
+their squad always drawn, first, with them on; no enemies of the Covenant until their fight starts, nor of a player
+until that player hurts one; a hit between the two sides' AI a share of its damage; the fight started by a player on
+the ground within the radius; their test's switch strict."""
 
 import re
 import sys
@@ -16,12 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw",
-         "bot_fight"]
+         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_draw",
-             "glassed_ai_bot_may_fight"]
-HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds"]
+             "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
+             "glassed_ai_marines_start", "glassed_ai_marines_test_parse"]
+HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
 NEGATIVE_CONTROLS = {
@@ -65,8 +69,42 @@ NEGATIVE_CONTROLS = {
     # the bots' rule loosened, one part at a time
     "bot-covenant-off": (("return covenant && ", "return "), "bot_fight", "fought with the Covenant off"),
     "bot-fights-dead": (("!dead && ", ""), "bot_fight", "a dead unit fought"),
-    "bot-fights-players": (("player_index == NONE && ", ""), "bot_fight", "a player's unit fought"),
-    "bot-fights-any-team": ((" && team == GLASSED_AI_TEAM_COVENANT", ""), "bot_fight", "a unit of team 13 fought"),
+    "bot-fights-players": (("player_index == NONE &&\n", "\n"), "bot_fight", "a player's unit fought"),
+    "bot-fights-any-team": (("(team == GLASSED_AI_TEAM_COVENANT || (turned && team == GLASSED_AI_TEAM_MARINES))", "TRUE"),
+                            "bot_fight", "a unit of team 13 fought"),
+    # (the Marines) a bot fights Marines that have not turned on it
+    "bot-fights-marines": (("(turned && team == GLASSED_AI_TEAM_MARINES)", "team == GLASSED_AI_TEAM_MARINES"),
+                           "bot_marines", "a Marine fought that had not turned on the bot"),
+    # the Marines' squad not forced into the draw
+    "marines-squad-not-forced": (("if (forced >= 0 && forced < open_count && wanted > 0)", "if (FALSE)"),
+                                 "squads_forced", "not drawn first"),
+    # the forced squad left among the others: drawn twice
+    "marines-squad-left-open": (("\t\topen[forced] = open[--open_count];\n", ""), "squads_forced", "twice"),
+    # the hook's test turned round: a Marine targets every player who has not hurt one
+    "marines-hook-turned-round": (("return glassed_ai_provoked(provoked, player_team - GLASSED_AI_PLAYER_TEAM_FIRST) ? TRUE : FALSE;",
+                                   "return glassed_ai_provoked(provoked, player_team - GLASSED_AI_PLAYER_TEAM_FIRST) ? FALSE : TRUE;"),
+                                  "marines_enemy", "a Marine never targets an unprovoked player"),
+    # the Marines and the Covenant enemies from the start (the fight never waits)
+    "marines-fight-ungated": (("return fight ? TRUE : FALSE;", "return TRUE;"), "marines_enemy",
+                              "the Marines and the Covenant enemies before the fight"),
+    # the quarter left out: the AI's hits on each other whole
+    "marines-quarter-left-out": (("\t\treturn ai_damage;\n", "\t\treturn 1.0f;\n"), "marines_damage",
+                                 "a Marine's hit on the Covenant not a quarter"),
+    # a Marine's stray hit on a player it has not turned on hurts
+    "marines-stray-hits-hurt": (("\tif (attacker_team == GLASSED_AI_TEAM_MARINES && enemy == FALSE)\n\t\treturn 0.0f;\n", ""),
+                                "marines_damage", "a Marine's stray hit on a player it has not turned on did damage"),
+    # the share taken by a player's hit too
+    "marines-quarter-on-players": (("(attacker_team == GLASSED_AI_TEAM_COVENANT && victim_team == GLASSED_AI_TEAM_MARINES))\n\t{\n\t\treturn ai_damage;",
+                                    "(attacker_team == GLASSED_AI_TEAM_COVENANT && victim_team == GLASSED_AI_TEAM_MARINES) ||\n"
+                                    "\t\tvictim_team == GLASSED_AI_TEAM_MARINES)\n\t{\n\t\treturn ai_damage;"),
+                                   "marines_damage", "a player's hit on the AI scaled"),
+    # the fight started by a player not on the ground (riding, falling)
+    "marines-start-in-the-air": (("return on_ground && distance >= 0.0f && distance <= radius;",
+                                  "return distance >= 0.0f && distance <= radius;"), "marines_start",
+                                 "a player not on the ground started it"),
+    # the test's order unchecked
+    "marines-test-order": (("test.watch_second >= test.step_second ||", "FALSE ||"), "marines_test",
+                           "a step before the watch taken"),
 }
 
 

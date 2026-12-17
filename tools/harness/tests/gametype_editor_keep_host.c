@@ -397,6 +397,38 @@ int main(int argc, char **argv)
 		CHECK(row_labelled("COVENANT") == NONE, "Royale given Glassed's COVENANT row");
 		return 0;
 	}
+	/* Glassed's MARINES row, below COVENANT: ON on its flag's 0, a press
+	turns it OFF (its own flag alone, the Covenant's and the vehicles' left as
+	they are) and another ON again */
+	CASE("glassed-marines")
+	{
+		short marines, covenant;
+
+		royale_on = FALSE;
+		gametype(_game_mode_glassed, 0);
+		marines = row_labelled("MARINES");
+		covenant = row_labelled("COVENANT");
+		CHECK(marines != NONE, "Glassed's rules tab without MARINES");
+		CHECK(marines == covenant + 1, "MARINES not below COVENANT");
+		CHECK(!strcmp(value_of(marines), "ON"), "the Marines on shown as %s", value_of(marines));
+		host_setup_step_row(NULL, marines, 1, FALSE);
+		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_marines_bit),
+			"right did not turn the Marines off alone (%d)", test_options.glassed_left_out);
+		CHECK(!strcmp(value_of(marines), "OFF") && !strcmp(value_of(covenant), "ON"),
+			"the Marines off shown as %s, the Covenant as %s", value_of(marines), value_of(covenant));
+		host_setup_step_row(NULL, covenant, 1, FALSE);
+		CHECK(test_options.glassed_left_out == (FLAG(_glassed_left_out_marines_bit) |
+			FLAG(_glassed_left_out_covenant_bit)), "both off not both flags (%d)", test_options.glassed_left_out);
+		host_setup_step_row(NULL, marines, 1, FALSE);
+		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_covenant_bit),
+			"right again did not turn the Marines on, the Covenant kept off (%d)", test_options.glassed_left_out);
+		CHECK(!strcmp(value_of(marines), "ON"), "the Marines on again shown as %s", value_of(marines));
+		CHECK(test_options.mode == _game_mode_glassed && test_options.glassed_squad == 0 && test_options.royale_gulag,
+			"the MARINES row changed another option");
+		gametype(_game_mode_royale, 0);
+		CHECK(row_labelled("MARINES") == NONE, "Royale given Glassed's MARINES row");
+		return 0;
+	}
 	CASE("offered")
 	{
 		short row;

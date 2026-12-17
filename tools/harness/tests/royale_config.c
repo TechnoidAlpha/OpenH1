@@ -185,6 +185,45 @@ static boolean squad_reads(char const *lines)
 	return glassed_reads_covenant(extra);
 }
 
+/* Glassed's b30 as it shipped with its Covenant's squads and before its
+Marines, 2898e9989's: hashed so; a file with no Marines must hash so still */
+#define GLASSED_B30_SQUADS_HASH 0x203703CFUL
+
+/* the Marines' four keys, as the shipped file has them, and each alone */
+#define MARINES_ENCOUNTER "encounter = \"downed_marine\"\n"
+#define MARINES_COVENANT "covenant = \"downed\"\n"
+#define MARINES_RADIUS "start_radius = 30.0\n"
+#define MARINES_DAMAGE "ai_damage = 0.25\n"
+#define MARINES_KEYS MARINES_ENCOUNTER MARINES_COVENANT MARINES_RADIUS MARINES_DAMAGE
+
+/* Glassed's shipped b30 up to its Marines, with extra appended */
+static char const *b30_before_marines(char const *extra)
+{
+	static char text[64 * 1024];
+	char const *base = b30_text(TRUE);
+	char const *marines = base ? strstr(base, "\n[[marines]]") : NULL;
+	int length = marines ? (int)(marines - base + 1) : 0;
+
+	CHECK(marines && (size_t)length + strlen(extra) < sizeof(text), "no Glassed b30, or no Marines in it");
+	snprintf(text, sizeof(text), "%.*s%s", length, base, extra);
+	return text;
+}
+
+static boolean glassed_reads_marines(char const *extra)
+{
+	return royale_map_config_parse_glassed(b30_before_marines(extra), &beacon_config, &beacon_keys);
+}
+
+/* one Marines' table: whether the file reads with it after the shipped
+file's squads */
+static boolean marines_read(char const *lines)
+{
+	static char extra[1024];
+
+	snprintf(extra, sizeof(extra), "\n[[marines]]\n%s", lines);
+	return glassed_reads_marines(extra);
+}
+
 int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
@@ -510,6 +549,97 @@ int main(int argc, char **argv)
 		CHECK(squad_reads("encounter = \"beach_crack\"\nloot = [32.00, 31.00, 18.44]\n"), "a squad's other loot refused");
 		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
 			"a squad guarding other loot hashes the same");
+		return 0;
+	}
+	/* the Marines: one table at most, an encounter by name (as a squad's,
+	no squad's), the squad of the file's it fights, the fight's start radius
+	(over 0, up to 200) and the AI's share of damage (0 to 1); exactly these
+	four keys, each once. Any other refuses the file */
+	CASE("marines")
+	{
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys),
+			"the shipped b30 refused");
+		CHECK(beacon_keys.marines_count == 1, "the shipped Marines read as %d", beacon_keys.marines_count);
+		CHECK(!strcmp(beacon_keys.marines[0].encounter, "downed_marine") &&
+			!strcmp(beacon_keys.marines[0].covenant, "downed") && beacon_keys.marines[0].start_radius == 30.0f &&
+			beacon_keys.marines[0].ai_damage == 0.25f, "the shipped Marines read otherwise");
+		CHECK(beacon_keys.covenant_count == 5, "the shipped squads read as %d beside the Marines",
+			beacon_keys.covenant_count);
+		CHECK(glassed_reads_marines("") && beacon_keys.marines_count == 0, "the file before its Marines read with %d",
+			beacon_keys.marines_count);
+		CHECK(marines_read("encounter = \"some_Marines_2\"\ncovenant = \"valley_crack\"\nstart_radius = 200\n"
+			"ai_damage = 1\n") && beacon_keys.marines_count == 1 &&
+			!strcmp(beacon_keys.marines[0].encounter, "some_Marines_2") &&
+			!strcmp(beacon_keys.marines[0].covenant, "valley_crack") && beacon_keys.marines[0].start_radius == 200.0f &&
+			beacon_keys.marines[0].ai_damage == 1.0f, "a good table refused or read otherwise");
+		CHECK(marines_read(MARINES_ENCOUNTER MARINES_COVENANT "start_radius = 0.5\nai_damage = 0\n"),
+			"a radius of 0.5 and no damage refused");
+		CHECK(!glassed_reads_marines("\n[[marines]]\n" MARINES_KEYS "\n[[marines]]\n"
+			"encounter = \"beach_lz_marine\"\n" MARINES_COVENANT MARINES_RADIUS MARINES_DAMAGE), "a second table read");
+		CHECK(!marines_read(MARINES_COVENANT MARINES_RADIUS MARINES_DAMAGE), "Marines with no encounter read");
+		CHECK(!marines_read(MARINES_ENCOUNTER MARINES_RADIUS MARINES_DAMAGE), "Marines with no squad to fight read");
+		CHECK(!marines_read(MARINES_ENCOUNTER MARINES_COVENANT MARINES_DAMAGE), "Marines with no radius read");
+		CHECK(!marines_read(MARINES_ENCOUNTER MARINES_COVENANT MARINES_RADIUS), "Marines with no damage read");
+		CHECK(!marines_read(MARINES_KEYS MARINES_RADIUS), "a radius given twice read");
+		CHECK(!marines_read(MARINES_KEYS "count = 4\n"), "the Marines' unknown key read");
+		CHECK(!marines_read(MARINES_ENCOUNTER "covenant = \"beach_lz\"\n" MARINES_RADIUS MARINES_DAMAGE),
+			"a squad the file does not list read");
+		CHECK(!marines_read("encounter = \"downed\"\n" MARINES_COVENANT MARINES_RADIUS MARINES_DAMAGE),
+			"Marines on a squad's encounter read");
+		CHECK(!marines_read("encounter = \"beach_crack\"\n" MARINES_COVENANT MARINES_RADIUS MARINES_DAMAGE),
+			"Marines on another squad's encounter read");
+		CHECK(!marines_read("encounter = \"downed-marine\"\n" MARINES_COVENANT MARINES_RADIUS MARINES_DAMAGE),
+			"a name with a dash read");
+		CHECK(!marines_read("encounter = \"\"\n" MARINES_COVENANT MARINES_RADIUS MARINES_DAMAGE), "an empty name read");
+		CHECK(!marines_read(MARINES_ENCOUNTER "covenant = 3\n" MARINES_RADIUS MARINES_DAMAGE),
+			"a squad of a number read");
+		CHECK(!marines_read(MARINES_ENCOUNTER MARINES_COVENANT "start_radius = 0\n" MARINES_DAMAGE),
+			"a radius of 0 read");
+		CHECK(!marines_read(MARINES_ENCOUNTER MARINES_COVENANT "start_radius = -5\n" MARINES_DAMAGE),
+			"a radius below 0 read");
+		CHECK(!marines_read(MARINES_ENCOUNTER MARINES_COVENANT "start_radius = 200.5\n" MARINES_DAMAGE),
+			"a radius past 200 read");
+		CHECK(!marines_read(MARINES_ENCOUNTER MARINES_COVENANT "start_radius = \"near\"\n" MARINES_DAMAGE),
+			"a radius of a word read");
+		CHECK(!marines_read(MARINES_ENCOUNTER MARINES_COVENANT MARINES_RADIUS "ai_damage = 1.01\n"),
+			"a damage past the whole read");
+		CHECK(!marines_read(MARINES_ENCOUNTER MARINES_COVENANT MARINES_RADIUS "ai_damage = -0.25\n"),
+			"a damage below none read");
+		{
+			static struct royale_map_config with;
+
+			CHECK(royale_map_config_parse(b30_text(TRUE), &with) &&
+				royale_map_config_parse(b30_before_marines(""), &config) && !memcmp(&with, &config, sizeof(config)),
+				"the shipped Marines changed the map config Royale's reader makes");
+		}
+		return 0;
+	}
+	/* Glassed's b30 before its Marines hashes as it shipped with its squads;
+	the Marines, and each of their keys, move its hash */
+	CASE("marines-hash")
+	{
+		unsigned long plain;
+		unsigned long one;
+
+		CHECK(glassed_reads_marines(""), "Glassed's b30 before its Marines refused");
+		plain = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(plain == GLASSED_B30_SQUADS_HASH, "Glassed's b30 before its Marines hashes to %08lx, not %08lx", plain,
+			(unsigned long)GLASSED_B30_SQUADS_HASH);
+		CHECK(marines_read(MARINES_KEYS), "the Marines refused");
+		one = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(one != plain, "the Marines left out of the hash");
+		CHECK(marines_read(MARINES_ENCOUNTER MARINES_COVENANT "start_radius = 31.0\n" MARINES_DAMAGE),
+			"another radius refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
+			"another radius hashes the same");
+		CHECK(marines_read(MARINES_ENCOUNTER MARINES_COVENANT MARINES_RADIUS "ai_damage = 0.5\n"),
+			"another damage refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
+			"another damage hashes the same");
+		CHECK(marines_read(MARINES_ENCOUNTER "covenant = \"beach_crack\"\n" MARINES_RADIUS MARINES_DAMAGE),
+			"another squad refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
+			"another squad fought hashes the same");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

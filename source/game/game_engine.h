@@ -254,11 +254,13 @@ enum
 };
 
 /* port: what a Glassed game leaves out (glassed_left_out), a flag each: its
-vehicles (royale_vehicles.c), its Covenant (glassed_ai.c) */
+vehicles (royale_vehicles.c), its Covenant (glassed_ai.c), its Marines
+(glassed_ai.c; none without its Covenant) */
 enum
 {
 	_glassed_left_out_vehicles_bit = 0,
 	_glassed_left_out_covenant_bit,
+	_glassed_left_out_marines_bit,
 	NUMBER_OF_GLASSED_LEFT_OUT_BITS
 };
 
@@ -319,7 +321,8 @@ struct game_variant_options
 	older builds send). Taken from reserved, which they zero and ignore */
 	byte glassed_squad;
 	/* port: Glassed: what it leaves out, a flag each (_glassed_left_out_*:
-	its vehicles, royale_vehicles.c; its Covenant, glassed_ai.c); 0, the byte
+	its vehicles, royale_vehicles.c; its Covenant and its Marines,
+	glassed_ai.c); 0, the byte
 	older builds send, leaves out nothing. The last reserved byte, which they
 	zero and ignore */
 	byte glassed_left_out;
