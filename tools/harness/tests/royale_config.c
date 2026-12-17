@@ -269,6 +269,21 @@ int main(int argc, char **argv)
 		CHECK(!reads_with("end = 0.25\n", "end = 1.5\n"), "a stage past the map's length read");
 		return 0;
 	}
+	/* the fire never goes back: a stage that ends nearer than it starts, or
+	starts nearer than the last one ended, refused; a hold or a jump ahead
+	read */
+	CASE("stage-order")
+	{
+		CHECK(!reads_with("start = 0.0\nend = 0.25\n", "start = 0.5\nend = 0.25\n"), "a stage going back read");
+		CHECK(reads_with("start = 0.0\nend = 0.25\n", "start = 0.25\nend = 0.25\n"), "a stage that holds refused");
+		CHECK(!reads_with("damage_per_second = 0.03\n", "damage_per_second = 0.03\n[[beam_stage]]\nstart = 0.1\n"
+			"end = 0.5\nduration = 10\n"), "a stage starting behind the last one's end read");
+		CHECK(reads_with("damage_per_second = 0.03\n", "damage_per_second = 0.03\n[[beam_stage]]\nstart = 0.25\n"
+			"end = 0.5\nduration = 10\n"), "a stage going on from the last one refused");
+		CHECK(reads_with("damage_per_second = 0.03\n", "damage_per_second = 0.03\n[[beam_stage]]\nstart = 0.3\n"
+			"end = 0.5\nduration = 10\n"), "a stage jumping ahead refused");
+		return 0;
+	}
 	/* Glassed's own island file (port/assets/glassed/b30.toml) parses and
 	hashes, and a Glassed game is given it, a Royale game Royale's */
 	CASE("glassed-file")
