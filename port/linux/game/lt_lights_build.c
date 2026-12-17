@@ -901,10 +901,12 @@ __attribute__((visibility("default"))) int lt_lights_unit_build(void const *reco
 	count = lt_lights_build_list(in, lights, out, maximum);
 	for (index = 0; index < recorded_count && count < maximum; index++)
 	{
-		/* (and the effects' and contrails' glows, lt_lights.c's, of no input) */
+		/* (and the effects' and contrails' glows and node-attached emitters,
+		lt_lights.c's, of no input) */
 		if (recorded[index].kind == XGPU_LT_LIGHT_EMITTER || recorded[index].kind == XGPU_LT_LIGHT_STILL_SET ||
 			(recorded[index].flags & XGPU_LT_LIGHT_SURVEYED) ||
-			(recorded[index].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_EFFECT)
+			(recorded[index].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_EFFECT ||
+			(recorded[index].id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_ATTACHED)
 			out[count++] = recorded[index];
 	}
 	return lt_lights_build_lamps(in, lamps, out, count, maximum);

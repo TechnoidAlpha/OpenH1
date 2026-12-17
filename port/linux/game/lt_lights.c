@@ -3665,6 +3665,451 @@ int lt_lights_object_glows(long object_index)
 	return FALSE;
 }
 
+/* ---------- node-attached moving dynamic emitters (First-Principles Pillar #4)
+
+Vehicles and scenery whose authored light strips, cabin lamps, or cockpit
+fixtures glow in shaders without carrying a Halo 'ligh' tag (or whose tag
+lacks interior bay illumination) declare real physical dynamic emitters here
+in bind-pose model space. Each frame, active matching objects transform their
+attached emitters through the live node matrix
+(node_copy * node->runtime_default_inverse_matrix, mirror- and scale-aware),
+apply a small clearance lift along world_dir so shadow rays never self-hit
+the strip housing, and append standard spot/point records into the GPU light
+list sampled by ReSTIR DI and ReGIR.
+
+HALO_LT_ATTACHED_EMITTERS: 0 disables; HALO_LT_ATTACHED_EMITTERS_LOG=1 logs
+active attached emitters once a second. */
+
+enum
+{
+	LT_ATTACHED_FLAG_SKIP_DEAD = 1u << 0,
+	LT_ATTACHED_FLAG_SKIP_INVISIBLE = 1u << 1,
+	LT_ATTACHED_FLAG_NO_SPECULAR = 1u << 2,
+	LT_ATTACHED_FLAG_EXCLUDE_CRASHED = 1u << 3,
+	LT_ATTACHED_FLAG_ALLOW_SCENERY = 1u << 4,
+};
+
+struct lt_attached_emitter
+{
+	char const *model_match;
+	char const *node_name;
+	float local_pos[3];
+	float local_dir[3];
+	float local_tangent[3];
+	float radius;
+	float strip_half_len;
+	float rgb[3];
+	float power;
+	float reach;
+	float cone_cos_inner;
+	float cone_cos_outer;
+	float hull_clear_offset;
+	unsigned int flags;
+};
+
+#define LT_PELICAN_BAY_FLAGS \
+	(LT_ATTACHED_FLAG_SKIP_DEAD | LT_ATTACHED_FLAG_SKIP_INVISIBLE | \
+	 LT_ATTACHED_FLAG_EXCLUDE_CRASHED | LT_ATTACHED_FLAG_ALLOW_SCENERY)
+
+/* Pelican R6 interior cabin lights (exact bind-pose model coordinates verified
+against retail vehicles\pelican\pelican mesh and Astra's pelican-study/r6/lighting.glsl:
+10 recessed troop-bay ceiling strips, 5 port / 5 starboard at x = 0.617 + 0.4*i,
+y = +-0.509, z = 1.315 pointing downward and inward along (0, -sign(y)*0.2754, -0.9613),
+plus 1 subtle cockpit dome/avionics wash at (4.22, 0.0, 1.36) inside the canopy volume). */
+static struct lt_attached_emitter const lt_attached_emitters[] = {
+	/* Starboard troop-bay recessed cabin light strips (y = -0.509, inward +Y / -Z) */
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 0.617f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 1.017f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 1.417f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 1.817f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 2.217f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	/* Port troop-bay recessed cabin light strips (y = +0.509, inward -Y / -Z) */
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 0.617f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 1.017f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 1.417f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 1.817f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 2.217f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
+		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	/* Cockpit overhead dome / avionics console wash inside canopy aperture */
+	{ "vehicles\\pelican\\pelican", NULL,
+		{ 4.22f, 0.0f, 1.36f }, { 0.35f, 0.0f, -0.9367f }, { 0.0f, 1.0f, 0.0f },
+		0.045f, 0.0f, { 0.86f, 0.96f, 0.90f }, 0.045f, 2.4f, 0.35f, 0.05f, 0.020f, LT_PELICAN_BAY_FLAGS },
+};
+
+#define LT_ATTACHED_EMITTER_COUNT ((int)(sizeof(lt_attached_emitters) / sizeof(lt_attached_emitters[0])))
+#define LT_ATTACHED_DEF_CACHE_SIZE 128
+#define LT_ATTACHED_DEF_MAX_MATCHES 24
+#define LT_ATTACHED_CAMERA_RANGE 120.0f
+
+struct lt_attached_def_entry
+{
+	long definition_index;
+	short match_count;
+	unsigned char emitter_indices[LT_ATTACHED_DEF_MAX_MATCHES];
+	short node_indices[LT_ATTACHED_DEF_MAX_MATCHES];
+};
+
+static struct
+{
+	void const *scenario;
+	int count;
+	struct lt_attached_def_entry entries[LT_ATTACHED_DEF_CACHE_SIZE];
+	double said;
+} lt_attached_cache;
+
+static boolean lt_attached_finite(float x)
+{
+	return x == x && x >= -1.0e30f && x <= 1.0e30f;
+}
+
+static boolean lt_path_contains_ci(char const *haystack, char const *needle)
+{
+	char const *p;
+
+	if (!haystack || !needle || !*needle)
+		return FALSE;
+	for (p = haystack; *p; p++)
+	{
+		char const *a = p;
+		char const *b = needle;
+
+		while (*a && *b)
+		{
+			unsigned char ca = (unsigned char)*a;
+			unsigned char cb = (unsigned char)*b;
+
+			if (ca == '/')
+				ca = '\\';
+			else if (ca >= 'A' && ca <= 'Z')
+				ca = (unsigned char)(ca + ('a' - 'A'));
+			if (cb == '/')
+				cb = '\\';
+			else if (cb >= 'A' && cb <= 'Z')
+				cb = (unsigned char)(cb + ('a' - 'A'));
+			if (ca != cb)
+				break;
+			a++;
+			b++;
+		}
+		if (!*b)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean lt_str_eq_ci(char const *a, char const *b)
+{
+	if (!a || !b)
+		return FALSE;
+	while (*a && *b)
+	{
+		unsigned char ca = (unsigned char)*a;
+		unsigned char cb = (unsigned char)*b;
+
+		if (ca >= 'A' && ca <= 'Z')
+			ca = (unsigned char)(ca + ('a' - 'A'));
+		if (cb >= 'A' && cb <= 'Z')
+			cb = (unsigned char)(cb + ('a' - 'A'));
+		if (ca != cb)
+			return FALSE;
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+static short lt_attached_resolve_node(struct model const *model, char const *node_name)
+{
+	short index;
+
+	if (!model || !model->nodes.address || model->nodes.count <= 0)
+		return 0;
+	if (!node_name || !*node_name)
+		return 0;
+	for (index = 0; index < model->nodes.count; index++)
+	{
+		struct model_node const *node = TAG_BLOCK_GET_ELEMENT(&model->nodes, index, struct model_node);
+
+		if (node && lt_str_eq_ci(node->name, node_name))
+			return index;
+	}
+	return 0;
+}
+
+static struct lt_attached_def_entry const *lt_attached_lookup_def(long definition_index)
+{
+	struct lt_attached_def_entry *entry;
+	struct object_definition const *object_def;
+	struct model const *model;
+	char const *obj_name;
+	char const *model_name = NULL;
+	boolean is_wreck;
+	int i;
+
+	if (lt_attached_cache.scenario != (void const *)global_scenario)
+	{
+		lt_attached_cache.scenario = (void const *)global_scenario;
+		lt_attached_cache.count = 0;
+	}
+	for (i = 0; i < lt_attached_cache.count; i++)
+	{
+		if (lt_attached_cache.entries[i].definition_index == definition_index)
+			return &lt_attached_cache.entries[i];
+	}
+	if (lt_attached_cache.count >= LT_ATTACHED_DEF_CACHE_SIZE)
+		return NULL;
+	entry = &lt_attached_cache.entries[lt_attached_cache.count++];
+	entry->definition_index = definition_index;
+	entry->match_count = 0;
+	obj_name = tag_get_name(definition_index);
+	object_def = (struct object_definition const *)tag_get(OBJECT_DEFINITION_TAG, definition_index);
+	if (object_def && object_def->object.model.index != NONE)
+		model_name = tag_get_name(object_def->object.model.index);
+	model = lt_object_model_get(definition_index);
+	is_wreck = lt_path_contains_ci(obj_name, "crashed") || lt_path_contains_ci(obj_name, "wreck") ||
+		lt_path_contains_ci(obj_name, "destroyed") || lt_path_contains_ci(model_name, "crashed") ||
+		lt_path_contains_ci(model_name, "wreck") || lt_path_contains_ci(model_name, "destroyed");
+	for (i = 0; i < LT_ATTACHED_EMITTER_COUNT && entry->match_count < LT_ATTACHED_DEF_MAX_MATCHES; i++)
+	{
+		struct lt_attached_emitter const *em = &lt_attached_emitters[i];
+		boolean matched = FALSE;
+
+		if ((em->flags & LT_ATTACHED_FLAG_EXCLUDE_CRASHED) && is_wreck)
+			continue;
+		if (model_name && lt_path_contains_ci(model_name, em->model_match))
+			matched = TRUE;
+		else if (!model_name && obj_name && lt_path_contains_ci(obj_name, em->model_match))
+			matched = TRUE;
+		if (!matched)
+			continue;
+		entry->emitter_indices[entry->match_count] = (unsigned char)i;
+		entry->node_indices[entry->match_count] = lt_attached_resolve_node(model, em->node_name);
+		entry->match_count++;
+	}
+	return entry;
+}
+
+static int lt_attached_emitters_append(int count)
+{
+	static int on = -1, log = -1;
+	struct object_iterator iterator;
+	struct object_datum *object;
+	unsigned int sky;
+	int emitted = 0, objects_matched = 0;
+	real_point3d cam = render.camera.position;
+
+	if (on < 0)
+	{
+		on = lt_switch("HALO_LT_ATTACHED_EMITTERS") != 0;
+		log = lt_switch("HALO_LT_ATTACHED_EMITTERS_LOG") > 0;
+	}
+	if (!on || LT_ATTACHED_EMITTER_COUNT <= 0)
+		return count;
+	sky = lt_lights_real_sky() ? XGPU_LT_LIGHT_REAL_SKY : 0u;
+	object_iterator_new(&iterator, _object_mask_vehicle | _object_mask_scenery, 0);
+	while ((object = object_iterator_next(&iterator)) != NULL)
+	{
+		long object_index = iterator.index;
+		struct lt_attached_def_entry const *def_entry;
+		struct model const *model;
+		boolean is_scenery, is_dead, is_invisible, is_mirrored;
+		float dx, dy, dz, max_d;
+		int m;
+
+		if (object->object.node_matrices.size <= 0)
+			continue;
+		if (TEST_FLAG(object->object.flags, _object_outside_of_map_bit))
+			continue;
+		def_entry = lt_attached_lookup_def(object->definition_index);
+		if (!def_entry || def_entry->match_count <= 0)
+			continue;
+		dx = object->object.bounding_sphere_center.x - cam.x;
+		dy = object->object.bounding_sphere_center.y - cam.y;
+		dz = object->object.bounding_sphere_center.z - cam.z;
+		max_d = LT_ATTACHED_CAMERA_RANGE + object->object.bounding_sphere_radius;
+		if (dx * dx + dy * dy + dz * dz > max_d * max_d)
+			continue;
+		model = lt_object_model_get(object->definition_index);
+		if (!model || !model->nodes.address || model->nodes.count <= 0)
+			continue;
+		is_scenery = (object->object.type == _object_type_scenery);
+		is_dead = TEST_FLAG(object->object.damage_flags, _object_dead_bit);
+		is_invisible = TEST_FLAG(object->object.flags, _object_invisible_bit);
+		is_mirrored = TEST_FLAG(object->object.flags, _object_mirrored_bit);
+		if (!lt_records_room(count + def_entry->match_count))
+			break;
+		objects_matched++;
+		for (m = 0; m < def_entry->match_count; m++)
+		{
+			unsigned int table_idx = (unsigned int)def_entry->emitter_indices[m];
+			struct lt_attached_emitter const *em = &lt_attached_emitters[table_idx];
+			short node_index = def_entry->node_indices[m];
+			struct model_node const *node;
+			real_matrix4x3 const *node_matrix;
+			real_matrix4x3 node_copy, world_from_model;
+			real_point3d local_pos, world_pos;
+			real_vector3d local_dir, world_dir, local_tan, world_tan, left, up;
+			float scale, tan_len2, dot_td;
+			struct xgpu_stream_lt_light *out;
+
+			if (is_scenery && !(em->flags & LT_ATTACHED_FLAG_ALLOW_SCENERY))
+				continue;
+			if ((em->flags & LT_ATTACHED_FLAG_SKIP_DEAD) && is_dead)
+				continue;
+			if ((em->flags & LT_ATTACHED_FLAG_SKIP_INVISIBLE) && is_invisible)
+				continue;
+			if (!VALID_INDEX(node_index, model->nodes.count) || !object_has_node(object_index, node_index))
+				continue;
+			node = TAG_BLOCK_GET_ELEMENT(&model->nodes, node_index, struct model_node);
+			node_matrix = object_get_node_matrix(object_index, node_index);
+			if (!node || !node_matrix)
+				continue;
+			node_copy = *node_matrix;
+			if (is_mirrored)
+				negate_vector3d(&node_copy.left, &node_copy.left);
+			matrix4x3_multiply(&node_copy, &node->runtime_default_inverse_matrix, &world_from_model);
+			local_pos.x = em->local_pos[0];
+			local_pos.y = em->local_pos[1];
+			local_pos.z = em->local_pos[2];
+			local_dir.i = em->local_dir[0];
+			local_dir.j = em->local_dir[1];
+			local_dir.k = em->local_dir[2];
+			matrix4x3_transform_point(&world_from_model, &local_pos, &world_pos);
+			matrix4x3_transform_vector(&world_from_model, &local_dir, &world_dir);
+			if (!(normalize3d(&world_dir) > 1.0e-5f))
+				continue;
+			scale = world_from_model.scale > 0.0f ? world_from_model.scale : 1.0f;
+			if (scale < 0.1f)
+				scale = 0.1f;
+			else if (scale > 4.0f)
+				scale = 4.0f;
+			if (em->hull_clear_offset > 0.0f)
+			{
+				float lift = em->hull_clear_offset * scale;
+
+				world_pos.x += world_dir.i * lift;
+				world_pos.y += world_dir.j * lift;
+				world_pos.z += world_dir.k * lift;
+			}
+			if (!lt_attached_finite(world_pos.x) || !lt_attached_finite(world_pos.y) ||
+				!lt_attached_finite(world_pos.z) || !lt_attached_finite(world_dir.i) ||
+				!lt_attached_finite(world_dir.j) || !lt_attached_finite(world_dir.k))
+				continue;
+
+			/* Orthonormal (forward, left, up) disk frame: prefer transformed local_tangent
+			aligned with strip axis so soft-shadow disk sits cleanly in the cove plane. */
+			tan_len2 = em->local_tangent[0] * em->local_tangent[0] +
+				em->local_tangent[1] * em->local_tangent[1] +
+				em->local_tangent[2] * em->local_tangent[2];
+			if (tan_len2 > 1.0e-6f)
+			{
+				local_tan.i = em->local_tangent[0];
+				local_tan.j = em->local_tangent[1];
+				local_tan.k = em->local_tangent[2];
+				matrix4x3_transform_vector(&world_from_model, &local_tan, &world_tan);
+				dot_td = dot_product3d(&world_tan, &world_dir);
+				left.i = world_tan.i - world_dir.i * dot_td;
+				left.j = world_tan.j - world_dir.j * dot_td;
+				left.k = world_tan.k - world_dir.k * dot_td;
+			}
+			else
+			{
+				left.i = left.j = left.k = 0.0f;
+			}
+			if (!(normalize3d(&left) > 1.0e-5f))
+			{
+				real_vector3d ref;
+
+				if (fabsf(world_dir.k) < 0.9f)
+				{
+					ref.i = 0.0f;
+					ref.j = 0.0f;
+					ref.k = 1.0f;
+				}
+				else
+				{
+					ref.i = 1.0f;
+					ref.j = 0.0f;
+					ref.k = 0.0f;
+				}
+				cross_product3d(&world_dir, &ref, &left);
+				if (!(normalize3d(&left) > 1.0e-5f))
+					continue;
+			}
+			cross_product3d(&left, &world_dir, &up);
+			if (!(normalize3d(&up) > 1.0e-5f))
+				continue;
+
+			out = &lt.lights[count++];
+			memset(out, 0, sizeof(*out));
+			out->id[0] = (unsigned int)object_index;
+			out->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_ATTACHED << 24) | (table_idx & 0xffffffu);
+			out->kind = em->cone_cos_outer > -1.0f ? XGPU_LT_LIGHT_SPOT : XGPU_LT_LIGHT_POINT;
+			out->flags = sky | ((em->flags & LT_ATTACHED_FLAG_NO_SPECULAR) ? XGPU_LT_LIGHT_NO_SPECULAR : 0u);
+			/* Keep object/owner unset so the vehicle's own interior surfaces receive light
+			and its opaque hull, bulkheads, and benches cast watertight physical shadows. */
+			out->object = 0xffffffffu;
+			out->owner = 0u;
+			out->gel_slot = -1;
+			out->gel_tag = -1;
+			out->position[0] = out->emitter[0] = world_pos.x;
+			out->position[1] = out->emitter[1] = world_pos.y;
+			out->position[2] = out->emitter[2] = world_pos.z;
+			out->emitter_radius = em->radius * scale;
+			out->forward[0] = world_dir.i;
+			out->forward[1] = world_dir.j;
+			out->forward[2] = world_dir.k;
+			out->up[0] = up.i;
+			out->up[1] = up.j;
+			out->up[2] = up.k;
+			out->left[0] = left.i;
+			out->left[1] = left.j;
+			out->left[2] = left.k;
+			out->range = em->reach * scale;
+			out->cone_inner = out->kind == XGPU_LT_LIGHT_SPOT ? em->cone_cos_inner : -1.0f;
+			out->cone_outer = out->kind == XGPU_LT_LIGHT_SPOT ? em->cone_cos_outer : -1.0f;
+			out->power_scale = 0.0f;
+			out->power[0] = em->rgb[0] * em->power;
+			out->power[1] = em->rgb[1] * em->power;
+			out->power[2] = em->rgb[2] * em->power;
+			out->color[0] = em->rgb[0];
+			out->color[1] = em->rgb[1];
+			out->color[2] = em->rgb[2];
+			emitted++;
+		}
+	}
+	if (log)
+	{
+		double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
+
+		if (seconds < lt_attached_cache.said || seconds - lt_attached_cache.said >= 1.0)
+		{
+			platform_log("lt lights: attached emitters: %d objects, %d lights emitted", objects_matched, emitted);
+			lt_attached_cache.said = seconds;
+		}
+	}
+	return count;
+}
+
 
 
 /* whether the inputs ride in the stream (xgpu_stream.h's LT_INPUTS): while
@@ -3778,6 +4223,7 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 			total = lt_still_append(lt.lights, total, total + still_room);
 	}
 	total = lt_glows_append(total, in_lights, in->light_count);
+	total = lt_attached_emitters_append(total);
 	if (lt_records_room(total + in->lamp_count))
 		total = lt_lights_build_lamps(in, in_lamps, lt.lights, total, total + in->lamp_count);
 	xgpu_backend_lt_lights(lt.lights, total, window, lt.frame);

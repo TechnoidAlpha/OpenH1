@@ -197,6 +197,14 @@ typedef char lt_light_size_assert[sizeof(struct xgpu_stream_lt_light) == 148 ? 1
 
 #endif
 
+/* a node-attached moving dynamic emitter (lt_lights.c's
+lt_attached_emitters_append: low word the object's handle, high word's low
+24 bits the emitter's table index; kept outside XGPU_STREAM_LT_LIGHTS_MAXIMUM
+so host files that include xgpu_stream.h before lt_lights.h also see it) */
+#ifndef XGPU_LT_LIGHT_SOURCE_ATTACHED
+#define XGPU_LT_LIGHT_SOURCE_ATTACHED 12u
+#endif
+
 /* the frame's lights, from dynamic_lights.c's dynamic_lights_submit (the
 enhanced lights, after lights_preprocess_scene): its lights as drawn
 (count of them, the first game_count the rasterizer's, then its copies and
