@@ -3672,6 +3672,9 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 		}
 		else if (stream.definition->key.depth_bias)
 		{
+			if (visbuf_primary && !stream.definition->key.depth_write && stream.definition->key.depth_test &&
+				raw_bias > -32.0f)
+				raw_bias = -32.0f;
 			depth_bias = xgpu_reversed_depth_bias(1, raw_bias);
 		}
 		else if (!stream.definition->key.depth_write && stream.definition->key.depth_test &&

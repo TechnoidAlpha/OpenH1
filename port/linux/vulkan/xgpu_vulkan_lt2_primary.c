@@ -35,6 +35,14 @@ Stage 3 primary visibility & shared bindless surface evaluation:
 #define PRIM_DS_VIEWS 8
 #define PRIM_DROPPED_MOST 32
 #define PRIM_HEAVY_TILES_MAX 262144u /* 8x8 tiles: 1 MB SSBO, covers up to 5K+ (4K = 129,600 tiles) */
+#define PRIM_RING_SLOTS 8u           /* Per-dispatch ring slots (> frames-in-flight * splitscreen views) */
+#define PRIM_INDIRECT_SLOT_BYTES (4u * SCENE_INSTANCES_MOST * 16u)
+#define PRIM_COUNT_SLOT_BYTES 256u
+#define PRIM_HEAVY_TILE_SLOT_BYTES (PRIM_HEAVY_TILES_MAX * (uint32_t)sizeof(uint32_t))
+#define PRIM_HEAVY_INDIRECT_SLOT_BYTES 256u
+
+_Static_assert((PRIM_INDIRECT_SLOT_BYTES % 256u) == 0u, "indirect slot 256B aligned");
+_Static_assert((PRIM_HEAVY_TILE_SLOT_BYTES % 256u) == 0u, "heavy tile slot 256B aligned");
 
 #define PRIM_FUNCTIONS(F) \
 	F(vkCreateDescriptorSetLayout) F(vkDestroyDescriptorSetLayout) \
@@ -142,6 +150,7 @@ static struct
 	struct xgpu_vulkan_buffer *heavy_tile_buf;
 	struct xgpu_vulkan_buffer *heavy_indirect_buf;
 	struct xgpu_vulkan_buffer *blank_pbr_mat_buf;
+	uint32_t ring_slot;
 	int logged_mode;
 } prim;
 
@@ -325,10 +334,10 @@ static int prim_init(void)
 			return 0;
 	}
 
-	prim.indirect_buf = xgpu_vulkan_buffer_create_device(4u * SCENE_INSTANCES_MOST * 16u);
-	prim.count_buf = xgpu_vulkan_buffer_create_device(16u);
-	prim.heavy_tile_buf = xgpu_vulkan_buffer_create_device(PRIM_HEAVY_TILES_MAX * (uint32_t)sizeof(uint32_t));
-	prim.heavy_indirect_buf = xgpu_vulkan_buffer_create_device(16u);
+	prim.indirect_buf = xgpu_vulkan_buffer_create_device(PRIM_RING_SLOTS * PRIM_INDIRECT_SLOT_BYTES);
+	prim.count_buf = xgpu_vulkan_buffer_create_device(PRIM_RING_SLOTS * PRIM_COUNT_SLOT_BYTES);
+	prim.heavy_tile_buf = xgpu_vulkan_buffer_create_device(PRIM_RING_SLOTS * PRIM_HEAVY_TILE_SLOT_BYTES);
+	prim.heavy_indirect_buf = xgpu_vulkan_buffer_create_device(PRIM_RING_SLOTS * PRIM_HEAVY_INDIRECT_SLOT_BYTES);
 	prim.blank_pbr_mat_buf = xgpu_vulkan_buffer_create_device(PBR_MATERIALS_MAX * PBR_MATERIAL_BYTES);
 	memset(&dummy_desc, 0, sizeof(dummy_desc));
 	dummy_desc.type = XGPU_VULKAN_IMAGE_2D;
@@ -821,7 +830,7 @@ static void prim_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, Vk
 }
 
 static void prim_dispatch_shade(VkCommandBuffer cmd, const VkDescriptorSet sets[2],
-	uint32_t tiles_x, uint32_t tiles_y, int use_2tier)
+	uint32_t tiles_x, uint32_t tiles_y, int use_2tier, VkDeviceSize heavy_indirect_offset)
 {
 	prim.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipeline_layout, 0, 2, sets, 0, NULL);
 	if (use_2tier)
@@ -829,7 +838,11 @@ static void prim_dispatch_shade(VkCommandBuffer cmd, const VkDescriptorSet sets[
 		static const uint32_t init_indirect[4] = { 0u, 1u, 1u, 0u };
 		VkBuffer heavy_indirect_vk = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
 
-		prim.vkCmdUpdateBuffer(cmd, heavy_indirect_vk, 0, sizeof(init_indirect), init_indirect);
+		prim_barrier(cmd,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+		prim.vkCmdUpdateBuffer(cmd, heavy_indirect_vk, heavy_indirect_offset, sizeof(init_indirect), init_indirect);
 		prim_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -841,7 +854,7 @@ static void prim_dispatch_shade(VkCommandBuffer cmd, const VkDescriptorSet sets[
 			VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
 		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipe_shade_heavy);
-		prim.vkCmdDispatchIndirect(cmd, heavy_indirect_vk, 0);
+		prim.vkCmdDispatchIndirect(cmd, heavy_indirect_vk, heavy_indirect_offset);
 	}
 	else
 	{
@@ -1064,6 +1077,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	VkWriteDescriptorSetAccelerationStructureKHR as_write;
 	VkWriteDescriptorSet writes[15];
 	VkDescriptorSet sets[2];
+	uint32_t ring_slot;
+	VkDeviceSize heavy_tile_offset, indirect_offset, count_offset, heavy_indirect_offset;
 	int c, log_tag;
 
 	if (!mode || !params || !params->pass || !params->depth || !params->diffuse ||
@@ -1285,21 +1300,27 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		pbr_mat_buf = prim.blank_pbr_mat_buf;
 	spec_img = params->specular ? params->specular : prim.dummy_spec;
 
+	ring_slot = prim.ring_slot++ & (PRIM_RING_SLOTS - 1u);
+	heavy_tile_offset = (VkDeviceSize)ring_slot * PRIM_HEAVY_TILE_SLOT_BYTES;
+	indirect_offset = (VkDeviceSize)ring_slot * PRIM_INDIRECT_SLOT_BYTES;
+	count_offset = (VkDeviceSize)ring_slot * PRIM_COUNT_SLOT_BYTES;
+	heavy_indirect_offset = (VkDeviceSize)ring_slot * PRIM_HEAVY_INDIRECT_SLOT_BYTES;
+
 	buf_info[0].buffer = u_range.buffer;
 	buf_info[0].offset = u_range.offset;
 	buf_info[0].range = sizeof(struct primary_uniforms);
 	buf_info[1].buffer = xgpu_vulkan_buffer_handle(prim.heavy_tile_buf);
-	buf_info[1].offset = 0;
-	buf_info[1].range = VK_WHOLE_SIZE;
+	buf_info[1].offset = heavy_tile_offset;
+	buf_info[1].range = PRIM_HEAVY_TILE_SLOT_BYTES;
 	buf_info[2].buffer = xgpu_vulkan_buffer_handle(prim.indirect_buf);
-	buf_info[2].offset = 0;
-	buf_info[2].range = VK_WHOLE_SIZE;
+	buf_info[2].offset = indirect_offset;
+	buf_info[2].range = PRIM_INDIRECT_SLOT_BYTES;
 	buf_info[3].buffer = xgpu_vulkan_buffer_handle(prim.count_buf);
-	buf_info[3].offset = 0;
-	buf_info[3].range = VK_WHOLE_SIZE;
+	buf_info[3].offset = count_offset;
+	buf_info[3].range = 16u;
 	buf_info[4].buffer = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
-	buf_info[4].offset = 0;
-	buf_info[4].range = VK_WHOLE_SIZE;
+	buf_info[4].offset = heavy_indirect_offset;
+	buf_info[4].range = 16u;
 	buf_info[5].buffer = xgpu_vulkan_buffer_handle(pbr_mat_buf);
 	buf_info[5].offset = 0;
 	buf_info[5].range = VK_WHOLE_SIZE;
@@ -1394,7 +1415,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 
 		/* 2. Unified VisBuf decoder -> 5 G-buffer targets (2-tier fast/heavy or fallback megakernel) */
-		prim_dispatch_shade(cmd, sets, tiles_x, tiles_y, use_2tier);
+		prim_dispatch_shade(cmd, sets, tiles_x, tiles_y, use_2tier, heavy_indirect_offset);
 
 		prim_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1447,7 +1468,11 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		int row, col;
 
 		/* 1. Reset all 4 stream draw counts to 0 and frustum-cull built instances into 4 indirect streams */
-		prim.vkCmdFillBuffer(cmd, count_vk, 0, 16, 0u);
+		prim_barrier(cmd,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+		prim.vkCmdFillBuffer(cmd, count_vk, count_offset, 16, 0u);
 		prim_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -1533,8 +1558,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			prim.vkCmdPushConstants(cmd, prim.pipeline_layout,
 				VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
 				0, (uint32_t)sizeof(push), &push);
-			prim.vkCmdDrawIndirectCount(cmd, indirect_vk, 3u * stream_stride_bytes, count_vk, 3u * 4u,
-				SCENE_INSTANCES_MOST, 16u);
+			prim.vkCmdDrawIndirectCount(cmd, indirect_vk, indirect_offset + 3u * stream_stride_bytes,
+				count_vk, count_offset + 3u * 4u, SCENE_INSTANCES_MOST, 16u);
 		}
 
 		/* World Streams 0, 1, 2 (stencil bit 0 == 0 preserves FP weapon pixels) */
@@ -1554,12 +1579,13 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 
 		/* Stream 0: World Opaque BSP (CW backface cull + Hardware Early-Z) */
 		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prim.pipe_visbuf_opaque_bsp);
-		prim.vkCmdDrawIndirectCount(cmd, indirect_vk, 0u, count_vk, 0u, SCENE_INSTANCES_MOST, 16u);
+		prim.vkCmdDrawIndirectCount(cmd, indirect_vk, indirect_offset, count_vk, count_offset,
+			SCENE_INSTANCES_MOST, 16u);
 
 		/* Stream 1: World Opaque Models (CCW backface cull + Hardware Early-Z) */
 		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prim.pipe_visbuf_opaque_model);
-		prim.vkCmdDrawIndirectCount(cmd, indirect_vk, 1u * stream_stride_bytes, count_vk, 1u * 4u,
-			SCENE_INSTANCES_MOST, 16u);
+		prim.vkCmdDrawIndirectCount(cmd, indirect_vk, indirect_offset + 1u * stream_stride_bytes,
+			count_vk, count_offset + 1u * 4u, SCENE_INSTANCES_MOST, 16u);
 
 		/* Stream 2: World Cutout / Two-Sided / Neg-Det (per-material cull + animated alpha test) */
 		push.flags = 0u;
@@ -1567,8 +1593,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
 			0, (uint32_t)sizeof(push), &push);
 		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prim.pipe_visbuf_cutout);
-		prim.vkCmdDrawIndirectCount(cmd, indirect_vk, 2u * stream_stride_bytes, count_vk, 2u * 4u,
-			SCENE_INSTANCES_MOST, 16u);
+		prim.vkCmdDrawIndirectCount(cmd, indirect_vk, indirect_offset + 2u * stream_stride_bytes,
+			count_vk, count_offset + 2u * 4u, SCENE_INSTANCES_MOST, 16u);
 
 		prim.vkCmdEndRendering(cmd);
 
@@ -1578,7 +1604,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 
 		/* 3. Unified VisBuf decoder -> G-buffer targets (2-tier fast/heavy or fallback megakernel) */
-		prim_dispatch_shade(cmd, sets, tiles_x, tiles_y, use_2tier);
+		prim_dispatch_shade(cmd, sets, tiles_x, tiles_y, use_2tier, heavy_indirect_offset);
 
 		/* 4. Mode 2 GPU-indirect 3D terrain micro-clutter directly into PT-native G-buffer + depth
 		 * (before deferred sky so horizon grass also contributes to Early-Z sky rejection) */
