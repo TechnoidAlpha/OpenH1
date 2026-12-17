@@ -36,6 +36,8 @@ layout(set = 3, binding = 23) uniform sampler2D lt2_read_air;
 layout(set = 3, binding = 24) uniform sampler2D lt2_read_meta;
 
 layout(location = 0) out vec4 result;
+layout(location = 1) out vec4 out_rr_diffuse;
+layout(location = 2) out vec4 out_rr_specular;
 
 #define LT2_READ_AIR 4u
 #define LT2_READ_PT 8u
@@ -187,6 +189,8 @@ vec3 pt_dither(vec3 rgb, vec2 p)
 
 void main()
 {
+    out_rr_diffuse = vec4(vec3(0.5), 0.0);
+    out_rr_specular = vec4(0.0, 0.0, 0.0, 1.0);
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     vec4 decal = vec4(0.0);
     if (pass.sizes.x == 1)
@@ -290,6 +294,8 @@ void main()
 
     if ((flags & LT2_READ_PT_DEFAULT_LIGHT) != 0u)
     {
+        out_rr_diffuse = vec4(clamp(albedo.rgb, vec3(0.0), vec3(1.0)), 1.0);
+        out_rr_specular = vec4(0.0, 0.0, 0.0, 1.0);
         vec4 sp = texelFetch(specular_pass_albedo, pixel, 0);
         vec3 em = (pass.sizes.x == 1 || albedo.a >= 0.9) ? texelFetch(emission, pixel, 0).rgb : vec3(0.0);
         vec3 base_lit = (sp.a < MODEL_STILL_BELOW ? pow(max(sp.rgb, vec3(0.0)), vec3(2.2)) : vec3(1.0)) * albedo.rgb;
@@ -310,10 +316,16 @@ void main()
 
     if (pass.sizes.x == 0 && pass.sizes.w != 0)
         decal = texelFetch(decals, pixel, 0);
+    out_rr_diffuse = vec4(clamp(albedo.rgb, vec3(0.0), vec3(1.0)), 1.0);
+    out_rr_specular = vec4(0.0, 0.0, 0.0, 1.0);
     bool interleaved = (flags & LT2_READ_PT_INTERLEAVED) != 0u;
     vec3 diffuse_light = texelFetch(lt2_read_light, interleaved ? ivec2(pixel.x << 1, pixel.y) : pixel, 0).rgb;
+    if (any(isnan(diffuse_light)) || any(isinf(diffuse_light)))
+        diffuse_light = vec3(0.0);
     vec3 reflected_light = no_spec_half ? vec3(0.0) : texelFetch(lt2_read_light,
         interleaved ? ivec2((pixel.x << 1) | 1, pixel.y) : (pixel + ivec2(width, 0)), 0).rgb;
+    if (any(isnan(reflected_light)) || any(isinf(reflected_light)))
+        reflected_light = vec3(0.0);
     vec3 air = vec3(0.0);
     if ((flags & LT2_READ_AIR) != 0u && (words.w & 0xFFFFu) != RECEIVER_FIRST_PERSON)
     {

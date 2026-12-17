@@ -70,6 +70,13 @@ void main()
                 result = vec4(moved, 0.0, 1.0);
                 return;
             }
+            // First-person weapon pixels use FP depth range [0.9..1.0] (reversed-Z) and FP FOV:
+            // never fall through to world-camera reproject0..3, which produces wild bogus MVs.
+            if ((inp.w & 0xFFFFu) == 65535u)
+            {
+                result = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
         }
     }
     vec2 place = (gl_FragCoord.xy - window.xy) / window.zw;

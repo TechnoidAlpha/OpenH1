@@ -193,6 +193,15 @@ float ghost_ring(vec2 d, float radius, float width)
     return exp(-x * x);
 }
 
+// 1-LSB triangular TPDF dither for direct 8-bit SDR writes (preserves exact 0.0 black).
+vec3 sun_flare_dither_sdr(vec3 rgb, vec2 p)
+{
+    float n = fract(52.9829189 * fract(dot(p + 0.5, vec2(0.06711056, 0.00583715))));
+    float tri = n * 2.0 - 1.0;
+    tri = sign(tri) * (1.0 - sqrt(max(1.0 - abs(tri), 0.0)));
+    return max(rgb + (tri * (1.0 / 255.0)) * min(rgb * 255.0, vec3(1.0)), vec3(0.0));
+}
+
 void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.corners.xy;
@@ -204,9 +213,16 @@ void main()
     vec3 add = vec3(0.0);
 
     // Native-resolution linear-HDR optical emissive bloom (from 5-mip Jimenez pyramid).
+    // 4-tap half-texel tent reconstruction turns quarter-res R11G11B10F bilinear diamonds
+    // into a C1-smooth halo and suppresses 5-bit blue quantization banding in dark interiors.
     if (own.flags.x != 0u)
     {
-        vec3 bloom = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv, 0.0).rgb;
+        vec2 b_off = 0.5 / vec2(max(textureSize(lt2_float[LT2_SUN_FLARE_BLOOM], 0), ivec2(1)));
+        vec3 b0 = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv + vec2(-b_off.x, -b_off.y), 0.0).rgb;
+        vec3 b1 = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv + vec2( b_off.x, -b_off.y), 0.0).rgb;
+        vec3 b2 = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv + vec2(-b_off.x,  b_off.y), 0.0).rgb;
+        vec3 b3 = textureLod(sampler2D(lt2_float[LT2_SUN_FLARE_BLOOM], lt2_linear), uv + vec2( b_off.x,  b_off.y), 0.0).rgb;
+        vec3 bloom = 0.25 * (b0 + b1 + b2 + b3);
         if (!any(isnan(bloom)) && !any(isinf(bloom)))
             add += max(bloom, vec3(0.0)) * 0.048;
     }
@@ -397,6 +413,10 @@ void main()
             if (own.hdr.z > 0.0 && own.hdr.z != 1.0)
                 mapped = hdr_encoded(hdr_linear(mapped) / own.hdr.z);
             out_rgb = min(mapped, vec3(65504.0));
+        }
+        else if (!linear_target)
+        {
+            out_rgb = sun_flare_dither_sdr(out_rgb, vec2(pixel));
         }
     }
     imageStore(lt2_float_out[LT2_SUN_FLARE_TARGET], pixel, vec4(out_rgb, screen.a));

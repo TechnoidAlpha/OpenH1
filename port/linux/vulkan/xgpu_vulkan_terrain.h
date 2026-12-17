@@ -216,9 +216,11 @@ struct xgpu_terrain_clutter_proto_draw
 	float local_radius;
 };
 
-/* Feature switches (HALO_SCENERY_TERRAIN, HALO_SCENERY_CLUTTER; default ON unless "0") */
+/* Feature switches (HALO_SCENERY_TERRAIN, HALO_SCENERY_CLUTTER, HALO_SCENERY_CLUTTER_GPU_SCATTER;
+ * all default ON unless "0") */
 int xgpu_vulkan_terrain_enabled(void);
 int xgpu_vulkan_terrain_clutter_enabled(void);
+int xgpu_vulkan_terrain_clutter_gpu_scatter_enabled(void);
 
 /* Reset cached pristine BSP, displaced groups, and clutter metadata on map/mesh release. */
 void xgpu_vulkan_terrain_reset(void);
@@ -269,6 +271,32 @@ void xgpu_vulkan_terrain_set_base_tex(uint16_t mat, const uint8_t *rgba,
 int xgpu_vulkan_terrain_update_instances(const float eye[3], const float cam_fwd[3],
 	struct xgpu_terrain_clutter_instance *out_insts, uint32_t max_insts,
 	uint32_t *out_count,
+	uint32_t out_proto_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
+	uint32_t out_proto_count[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
+
+/* Wave 4C: GPU-driven clutter scatter & persistent trail evaluation (lt/lt2_clutter_scatter.comp).
+ * Uploads immutable ground spatial grid + decoded stage0 base textures into device-local SSBOs once
+ * per BSP / base-tex load, then scatters directly into HitTable's double-buffered instance slice on GPU
+ * whenever eye moves > 1.60 wu (0.00 ms CPU scatter, zero staging copies, zero CPU-GPU sync). */
+struct xgpu_terrain_clutter_gpu_scatter_params
+{
+	const void *hit_buffer_vk_ptr;     /* const VkBuffer * (&rt.hit_buffer.buffer) */
+	uint64_t hit_ssbo_gen;             /* rt.hit_ssbo_generation (triggers re-scatter on HitTable grow) */
+	const float *eye;                  /* float[3] live camera eye */
+	uint32_t inst_base_word_next;      /* HitTable word offset for next double-buffered scatter */
+	uint32_t inst_base_word_active;    /* currently active HitTable word offset (for trail-only update) */
+	uint32_t trail_base_word_next;     /* HitTable word offset for next triple-buffered trail bake */
+	const float (*trail_pos)[4];       /* optional [trail_count][4] {x, y, z, radius} */
+	const float (*trail_dir)[4];       /* optional [trail_count][4] {dx, dy, strength, radial} */
+	uint32_t trail_count;              /* 0..XGPU_TERRAIN_CLUTTER_TRAIL_MAX */
+	int update_trails;                 /* non-zero to evaluate trails into trail_base_word_next */
+};
+
+/* Returns 1 if GPU scatter path handled this frame (*out_scattered = 1 if scatter dispatched,
+ * *out_trails_written = 1 if GPU trail pass dispatched, out_proto_first/count filled on scatter),
+ * or 0 if GPU scatter is disabled/unavailable (caller falls back to CPU scatter + trails). */
+int xgpu_vulkan_terrain_gpu_scatter_step(const struct xgpu_terrain_clutter_gpu_scatter_params *params,
+	int *out_scattered, int *out_trails_written,
 	uint32_t out_proto_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
 	uint32_t out_proto_count[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
 

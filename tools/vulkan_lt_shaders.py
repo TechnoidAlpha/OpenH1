@@ -52,13 +52,6 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            ("lt_material_draw_model_spirv", "material_draw.frag", ["MODEL"]),
            ("lt_material_draw_opaque_spirv", "material_draw.frag", ["OPAQUE"]),
            ("lt_material_draw_model_opaque_spirv", "material_draw.frag", ["MODEL", "OPAQUE"]),
-           # (Wave 64: direct PT-native 4-MRT G-buffer emission: DI_SURF + PT_MAT)
-           ("lt_material_draw_pt_spirv", "material_draw.frag", ["PT_NATIVE"]),
-           ("lt_material_draw_model_pt_spirv", "material_draw.frag", ["MODEL", "PT_NATIVE"]),
-           ("lt_material_draw_opaque_pt_spirv", "material_draw.frag", ["OPAQUE", "PT_NATIVE"]),
-           ("lt_material_draw_model_opaque_pt_spirv", "material_draw.frag", ["MODEL", "OPAQUE", "PT_NATIVE"]),
-           # (Wave Next-B: Mode 0 hardware raster single-skinning straight from hit_skinned / hit_skinned_prev)
-           ("lt_material_skinned_vert_spirv", "material_skinned.vert", []),
            # (and with the check's outputs, HALO_LT_MATERIAL_CHECK: its attachments bound)
            ("lt_material_draw_check_spirv", "material_draw.frag", ["CHECK"]),
            ("lt_material_draw_model_check_spirv", "material_draw.frag", ["MODEL", "CHECK"]),
@@ -92,11 +85,7 @@ RT_SUFFIXES = (".rgen", ".rchit", ".rahit", ".rmiss")
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
                for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".vert", *RT_SUFFIXES)]
 LT2_KERNELS.extend([("lt2_pt_wf_trace_posfetch_comp_spirv", "lt2_pt_wf_trace.comp", ["LT_POS_FETCH"]),
-                    ("lt2_pt_wf_di_shade_unified_decoupled_comp_spirv", "lt2_pt_wf_di_shade_unified.comp", ["WF_DECOUPLED_VIS"]),
-                    # Layer 1 & Layer 3: Mode 0 displaced BSP terrain & chunked 3D micro-clutter
-                    ("material_terrain_vert_spirv", "material_terrain.vert", []),
-                    ("terrain_clutter_vert_spirv", "terrain_clutter.vert", []),
-                    ("terrain_clutter_frag_spirv", "terrain_clutter.frag", [])])
+                    ("lt2_pt_wf_di_shade_unified_decoupled_comp_spirv", "lt2_pt_wf_di_shade_unified.comp", ["WF_DECOUPLED_VIS"])])
 # (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
 # (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
 # radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are

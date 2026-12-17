@@ -63,7 +63,7 @@ struct primary_uniforms
 	float fp_camera[4][4];
 	float fp_world_to_clip[4][4];
 	float fp_prev_world_to_clip[4][4];
-	float fp_depth_range[4]; /* x=fp_near_z, y=fp_far_z, z=fp_valid (1.0f/0.0f), w=0.0f */
+	float fp_depth_range[4]; /* x=fp_near_z, y=fp_far_z, z=fp_valid (1.0f/0.0f), w=fp_prev_valid (1.0f/0.0f) */
 };
 _Static_assert(sizeof(struct primary_uniforms) == 36 * 16, "primary_uniforms 576 bytes");
 
@@ -1266,7 +1266,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		u->fp_depth_range[0] = fp_near_z;
 		u->fp_depth_range[1] = fp_far_z;
 		u->fp_depth_range[2] = 1.0f;
-		u->fp_depth_range[3] = 0.0f;
+		u->fp_depth_range[3] = params->fp_prev_valid ? 1.0f : 0.0f;
 	}
 	else
 	{

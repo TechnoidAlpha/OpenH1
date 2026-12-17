@@ -122,7 +122,7 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
     bool rough_fold = glossy_s && !mirror_s && !is_fp && rough_spec_fold_on && playable &&
         roughness >= 0.65 && f0_peak < 0.25;
     bool spec_el = glossy_s && !mirror_s && !rough_fold && roughness >= 0.045;
-    bool has_mat = (store_owner != 0u) || glossy_s || foliage;
+    bool has_mat = (store_owner != 0u) || glossy_s || foliage || (motion_w != 0u);
 
     uint mat_tag = ((gz_key ^ (gz_key >> 7u)) & 0x1Fu) |
         (has_mat ? PRIMARY_PT_SURF_FLAG_HAS_MAT : 0u) |
@@ -172,10 +172,12 @@ mat4x3 primary_load_xform(uint word_at)
     return mat4x3(vec3(r0.x, r1.x, r2.x), vec3(r0.y, r1.y, r2.y), vec3(r0.z, r1.z, r2.z), vec3(r0.w, r1.w, r2.w));
 }
 
-uint primary_motion_word(vec3 p_curr, vec3 p_prev, bool use_fp_cam)
+uint primary_motion_word(vec3 p_curr, vec3 p_prev, bool use_fp_cam, bool prev_inst_valid)
 {
     if (primary_u.counts.y == 0u)
-        return 0u;
+        return use_fp_cam ? PRIMARY_GUIDES_MOTION_FLIP : 0u;
+    if (use_fp_cam && (primary_u.fp_depth_range.w < 0.5 || !prev_inst_valid))
+        return PRIMARY_GUIDES_MOTION_FLIP;
     vec4 p4_c = vec4(p_curr, 1.0);
     vec4 p4_p = vec4(p_prev, 1.0);
     vec4 clip_c = use_fp_cam
@@ -201,11 +203,13 @@ uint primary_motion_word(vec3 p_curr, vec3 p_prev, bool use_fp_cam)
             dot(primary_u.prev_world_to_clip[2], p4_p),
             dot(primary_u.prev_world_to_clip[3], p4_p));
     if (!(clip_c.w > 0.0 && clip_p.w > 0.0))
-        return 0u;
+        return use_fp_cam ? PRIMARY_GUIDES_MOTION_FLIP : 0u;
     vec2 now = clip_c.xy / clip_c.w;
     vec2 before = clip_p.xy / clip_p.w;
     vec2 moved = (now - before) * primary_u.depth_motion.zw;
     vec2 sz = abs(moved);
+    if (use_fp_cam)
+        return packSnorm2x16(clamp(moved, -1.0, 1.0)) ^ PRIMARY_GUIDES_MOTION_FLIP;
     return max(sz.x, sz.y) <= 1.0 ? (packSnorm2x16(moved) ^ PRIMARY_GUIDES_MOTION_FLIP) : 0u;
 }
 
@@ -243,6 +247,8 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     uint owner = table.words[prev_at + SCENE_INSTANCE_PREV_OWNER];
     uint skinned = table.words[inst_at + SCENE_INSTANCE_SKINNED];
     uint prev_skinned = table.words[prev_at + SCENE_INSTANCE_PREV_SKINNED];
+    uint prev_flags = table.words[prev_at + SCENE_INSTANCE_PREV_FLAGS];
+    bool prev_inst_valid = (prev_flags & SCENE_INSTANCE_PREV_VALID_BIT) != 0u;
     mat4x3 to_world = primary_load_xform(inst_at + SCENE_INSTANCE_TRANSFORM);
     mat4x3 prev_to_world = primary_load_xform(prev_at + SCENE_INSTANCE_PREV_TRANSFORM);
 
@@ -281,7 +287,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
         world_pos[c] = to_world * vec4(lpos, 1.0);
 
         vec3 prev_lpos = lpos;
-        if (prev_skinned != 0u)
+        if (prev_inst_valid && prev_skinned != 0u)
         {
             uint psk = (prev_skinned - 1u) + idx * PRIMARY_SKINNED_WORDS;
             prev_lpos = uintBitsToFloat(uvec3(hit_skinned_prev.words[psk + 0u], hit_skinned_prev.words[psk + 1u],
@@ -435,7 +441,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     bool fp_hit = is_fp || ((out_owner & 0xFFFFu) == 65535u);
     if (fp_hit && (out_owner & 0xFFFFu) != 65535u)
         out_owner = (out_owner & 0xFFFF0000u) | 65535u;
-    uint motion_w = (pt_native && is_bsp) ? 0u : primary_motion_word(p_curr, p_prev, use_fp_cam);
+    uint motion_w = (pt_native && is_bsp) ? 0u : primary_motion_word(p_curr, p_prev, use_fp_cam, prev_inst_valid);
     uint index = material + 1u;
 
     vec3 to_eye = eye - p_curr;
@@ -472,7 +478,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     if ((inst_flags & SCENE_INSTANCE_ROCK_BIT) != 0u &&
         primary_u.scene_at.x > (10u * 2048u) && primary_u.scene_at.y < 10u)
     {
-        uint rock_idx_p1 = table.words[prev_at + SCENE_INSTANCE_PREV_FLAGS] >> 16u;
+        uint rock_idx_p1 = prev_flags >> 16u;
         if (rock_idx_p1 != 0u && rock_idx_p1 <= 512u)
         {
             // RT_HIT_ROCK_PLANES precedes RT_HIT_SCENE (scene_at.x) by RT_SCENES (10) * RT_ROCK_PLANE_COPY (512 * 4).

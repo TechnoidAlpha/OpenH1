@@ -74,6 +74,11 @@ against the truth export's lights.json at the same tick.
 #include "scenario/scenario_definitions.h"
 #include "structures/structures.h"
 #include "structures/structure_bsp_definitions.h"
+#include "models/model_definitions.h"
+#include "rasterizer/rasterizer_geometry.h"
+#include "rasterizer/rasterizer_model_types.h"
+#include "shaders/shaders.h"
+#include "shaders/shader_definitions.h"
 #include "tag_files/tag_groups.h"
 #include "tag_files/tag_files.h"
 
@@ -100,7 +105,11 @@ against the truth export's lights.json at the same tick.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xtl.h>
 #include "profile_sections.h"
+
+/* (cache_files.c) */
+boolean tag_index_is_group(long tag_index, long group_tag);
 
 /* (the C library's own fopen: the dump's folder is a whole host path, not
 an Xbox path for port/linux/include/stdio.h to translate) */
@@ -964,6 +973,657 @@ static unsigned int lt_headlight_lamps(long object_index, float const position[3
 	return count;
 }
 
+/* Recessed cone-fixture spotlight promotion:
+Halo CE light fixtures such as b40_spotlight / dam_spotlight / car_spotlight
+and b40_foglight combine a high-power emissive shader_environment lens
+(radiosity.power > 0) recessed inside an opaque metal socket with a
+translucent volumetric cone mesh shining into the room, while carrying only a
+weak omnidirectional lens-flare 'ligh' tag (cos_cutoff == -1, low radiosity
+intensity, marker tucked behind/at the socket backplate). Because the fixture
+carries a 'ligh' tag, world_rt marks it WORLD_RT_INSTANCE_OWN_LIGHT and
+suppresses its emissive lens triangles; meanwhile the weak point 'ligh' sits
+behind the recessed metal housing and is self-occluded by persistent shadow
+rays. Extracting the emissive lens, cone axis, cone half-angle, housing
+clearance and collimated spotlight power from the fixture's own model geometry
+(cached per scenario + object definition) promotes every such fixture across
+all maps into a real, unoccluded, shadow-casting finite-aperture spotlight. */
+#define LT_FIXTURE_CONE_CACHE 64
+#define LT_SHADER_TYPE_ENVIRONMENT 3
+#define LT_MODEL_PART_STRIPPED_BIT 0
+
+struct lt_model_geometry
+{
+	byte reserved[0x24];
+	struct tag_block parts;
+};
+
+struct lt_model_part
+{
+	unsigned long flags;
+	short shader_index;
+	char previous_part_index;
+	char next_part_index;
+	short centroid_primary_node_index;
+	short centroid_secondary_node_index;
+	real centroid_primary_node_weight;
+	real centroid_secondary_node_weight;
+	real_point3d centroid;
+	struct tag_block uncompressed_vertices;
+	struct tag_block compressed_vertices;
+	struct tag_block triangles;
+	struct triangle_buffer triangle_buffer;
+	struct vertex_buffer vertex_buffer;
+};
+typedef char lt_model_part_size_assert[sizeof(struct lt_model_part) == 0x68 ? 1 : -1];
+
+struct lt_model_shader_reference
+{
+	struct tag_reference shader;
+	short permutation_index;
+	word pad;
+	long unused[3];
+};
+
+struct lt_fixture_cone
+{
+	long definition_index;
+	unsigned char state; /* 0 empty, 1 none, 2 valid */
+	short node_index;
+	real_point3d lens_local;
+	real_point3d emitter_local;
+	real_vector3d axis_local;
+	float outer_cos;
+	float inner_cos;
+	float power[3];
+	float reach;
+	float emitter_radius;
+	float housing_depth;
+};
+
+static struct
+{
+	void const *scenario;
+	struct lt_fixture_cone entries[LT_FIXTURE_CONE_CACHE];
+	int count;
+} lt_fixture_cones;
+
+static struct model const *lt_object_model_get(long definition_index)
+{
+	struct object_definition const *object_definition;
+	long model_index;
+
+	if (definition_index == NONE || !tag_index_is_group(definition_index, OBJECT_DEFINITION_TAG))
+		return NULL;
+	object_definition = object_definition_get(definition_index);
+	if (!object_definition)
+		return NULL;
+	model_index = object_definition->object.model.index;
+	if (model_index == NONE || (!tag_index_is_group(model_index, MODELS_GROUP_TAG) &&
+		!tag_index_is_group(model_index, 'mod2')))
+		return NULL;
+	return model_definition_get(model_index);
+}
+
+static long lt_model_part_vertex_stride(struct vertex_buffer const *vb)
+{
+	if (!vb || !vb->hardware_format || vb->count <= 0)
+		return 0;
+	if (vb->type == _rasterizer_vertex_type_model_compressed)
+		return (long)sizeof(struct model_vertex_compressed);
+	if (vb->type == _rasterizer_vertex_type_model_uncompressed)
+		return (long)sizeof(struct model_vertex_uncompressed);
+	return 0;
+}
+
+static struct shader const *lt_model_part_shader(struct model const *model, struct lt_model_part const *part)
+{
+	struct lt_model_shader_reference const *reference;
+
+	if (!model || !part || TEST_FLAG(part->flags, LT_MODEL_PART_STRIPPED_BIT) ||
+		!VALID_INDEX(part->shader_index, model->shaders.count))
+		return NULL;
+	reference = TAG_BLOCK_GET_ELEMENT(&model->shaders, part->shader_index, struct lt_model_shader_reference);
+	if (!reference || reference->shader.index == NONE ||
+		!tag_index_is_group(reference->shader.index, SHADER_DEFINITION_TAG))
+		return NULL;
+	return shader_definition_get(reference->shader.index);
+}
+
+static void lt_fixture_cone_extract(long definition_index, struct lt_fixture_cone *out)
+{
+	struct model const *model = lt_object_model_get(definition_index);
+	short geom_indices[MAXIMUM_REGIONS_PER_MODEL];
+	int geom_count = 0, gi, pi, channel;
+	short region_index, lens_node = 0;
+	float lens_area = 0.0f, lens_power_sum = 0.0f;
+	float lens_center_sum[3], lens_normal_sum[3], lens_color_sum[3];
+	float cone_sum[3];
+	long cone_verts = 0;
+	real_point3d lens_center, cone_center;
+	real_vector3d axis, lens_normal;
+	float dir_len, lens_n_len;
+	float cone_near = 1.0e9f, cone_far = 0.0f, housing_front = 0.0f, cone_tan = 0.0f;
+	float aperture_along, outer_angle, inner_angle, omega, intensity, peak, reach, cone_reach, emitter_r;
+	float lens_color[3];
+	const float pi_val = 3.14159265f;
+
+	memset(out, 0, sizeof(*out));
+	out->definition_index = definition_index;
+	out->state = 1;
+	if (!model || !model->nodes.address || model->nodes.count <= 0 || !model->regions.address ||
+		model->regions.count <= 0 || !model->geometries.address || model->geometries.count <= 0 ||
+		!model->shaders.address || model->shaders.count <= 0)
+		return;
+	for (region_index = 0; region_index < MIN(model->regions.count, MAXIMUM_REGIONS_PER_MODEL); region_index++)
+	{
+		struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, region_index, struct model_region);
+		struct model_region_permutation const *perm;
+		int lod, dup;
+		short gidx = NONE;
+
+		if (!region || region->permutations.count <= 0 || !region->permutations.address)
+			continue;
+		perm = TAG_BLOCK_GET_ELEMENT(&region->permutations, 0, struct model_region_permutation);
+		for (lod = 4; lod >= 0; lod--)
+		{
+			if (VALID_INDEX(perm->geometry_indices[lod], model->geometries.count))
+			{
+				gidx = perm->geometry_indices[lod];
+				break;
+			}
+		}
+		if (gidx == NONE)
+			continue;
+		for (dup = 0; dup < geom_count; dup++)
+			if (geom_indices[dup] == gidx)
+				break;
+		if (dup == geom_count && geom_count < MAXIMUM_REGIONS_PER_MODEL)
+			geom_indices[geom_count++] = gidx;
+	}
+	if (geom_count == 0)
+		return;
+
+	memset(lens_center_sum, 0, sizeof(lens_center_sum));
+	memset(lens_normal_sum, 0, sizeof(lens_normal_sum));
+	memset(lens_color_sum, 0, sizeof(lens_color_sum));
+	memset(cone_sum, 0, sizeof(cone_sum));
+
+	/* Pass 1: find emissive shader_environment lens triangles and translucent cone centroid. */
+	for (gi = 0; gi < geom_count; gi++)
+	{
+		struct lt_model_geometry const *geom = TAG_BLOCK_GET_ELEMENT(&model->geometries, geom_indices[gi],
+			struct lt_model_geometry);
+
+		if (!geom || geom->parts.count <= 0 || geom->parts.count > MAXIMUM_PARTS_PER_MODEL_GEOMETRY ||
+			!geom->parts.address)
+			continue;
+		for (pi = 0; pi < geom->parts.count; pi++)
+		{
+			struct lt_model_part const *part = TAG_BLOCK_GET_ELEMENT(&geom->parts, pi, struct lt_model_part);
+			struct shader const *shader = lt_model_part_shader(model, part);
+			long stride;
+
+			if (!shader)
+				continue;
+			stride = lt_model_part_vertex_stride(&part->vertex_buffer);
+			if (stride <= 0)
+				continue;
+			if (shader->base.type == LT_SHADER_TYPE_ENVIRONMENT &&
+				shader->base.radiosity.power > 0.0f && shader->base.radiosity.power < 1.0e6f)
+			{
+				struct triangle_buffer const *tb = &part->triangle_buffer;
+				byte *verts = NULL;
+				BYTE *inds = NULL;
+				long index_count = 0, step = 1, idx;
+
+				if (!tb->hardware_format || tb->count <= 0)
+					continue;
+				if (tb->type == _triangle_buffer_type_precompiled_strip)
+				{
+					index_count = tb->count + 2;
+					step = 1;
+				}
+				else if (tb->type == _triangle_buffer_type_triangles)
+				{
+					index_count = tb->count * 3;
+					step = 3;
+				}
+				else
+					continue;
+				IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+					0, 0, &verts, D3DLOCK_READONLY);
+				IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)tb->hardware_format,
+					0, 0, &inds, D3DLOCK_READONLY);
+				if (verts && inds)
+				{
+					unsigned short const *list = (unsigned short const *)inds;
+					float rpow = shader->base.radiosity.power;
+					float rc[3];
+
+					rc[0] = shader->base.radiosity.color_of_emitted_light.red;
+					rc[1] = shader->base.radiosity.color_of_emitted_light.green;
+					rc[2] = shader->base.radiosity.color_of_emitted_light.blue;
+					if (!(lt_light_luminance(rc) > 0.0f))
+						rc[0] = rc[1] = rc[2] = 1.0f;
+					for (idx = 0; idx + 2 < index_count; idx += step)
+					{
+						unsigned short a = list[idx], b = list[idx + 1], c = list[idx + 2];
+						real_point3d const *p0, *p1, *p2;
+						real_vector3d e1, e2, cr;
+						float cr_len, tri_area;
+
+						if (a == b || b == c || a == c || a >= part->vertex_buffer.count ||
+							b >= part->vertex_buffer.count || c >= part->vertex_buffer.count)
+							continue;
+						if (tb->type == _triangle_buffer_type_precompiled_strip && (idx & 1))
+						{
+							unsigned short swap = b;
+
+							b = c;
+							c = swap;
+						}
+						p0 = (real_point3d const *)(verts + (long)a * stride);
+						p1 = (real_point3d const *)(verts + (long)b * stride);
+						p2 = (real_point3d const *)(verts + (long)c * stride);
+						vector_from_points3d(p0, p1, &e1);
+						vector_from_points3d(p0, p2, &e2);
+						cross_product3d(&e1, &e2, &cr);
+						cr_len = magnitude3d(&cr);
+						if (!(cr_len > 1.0e-7f) || !valid_real(cr_len))
+							continue;
+						tri_area = 0.5f * cr_len;
+						lens_area += tri_area;
+						lens_center_sum[0] += tri_area * (p0->x + p1->x + p2->x) * (1.0f / 3.0f);
+						lens_center_sum[1] += tri_area * (p0->y + p1->y + p2->y) * (1.0f / 3.0f);
+						lens_center_sum[2] += tri_area * (p0->z + p1->z + p2->z) * (1.0f / 3.0f);
+						lens_normal_sum[0] += 0.5f * cr.i;
+						lens_normal_sum[1] += 0.5f * cr.j;
+						lens_normal_sum[2] += 0.5f * cr.k;
+						lens_power_sum += tri_area * rpow;
+						for (channel = 0; channel < 3; channel++)
+							lens_color_sum[channel] += tri_area * rpow * rc[channel];
+						if (VALID_INDEX(part->centroid_primary_node_index, model->nodes.count))
+							lens_node = part->centroid_primary_node_index;
+					}
+				}
+				if (verts)
+					IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+				if (inds)
+					IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)tb->hardware_format);
+			}
+			else if (shader_type_is_transparent(shader->base.type))
+			{
+				byte *verts = NULL;
+				long vi;
+
+				IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+					0, 0, &verts, D3DLOCK_READONLY);
+				if (verts)
+				{
+					for (vi = 0; vi < part->vertex_buffer.count; vi++)
+					{
+						real_point3d const *p = (real_point3d const *)(verts + vi * stride);
+
+						if (!valid_real(p->x) || !valid_real(p->y) || !valid_real(p->z))
+							continue;
+						cone_sum[0] += p->x;
+						cone_sum[1] += p->y;
+						cone_sum[2] += p->z;
+						cone_verts++;
+					}
+					IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+				}
+			}
+		}
+	}
+
+	if (!(lens_area > 1.0e-5f) || !(lens_power_sum > 0.0f) || cone_verts <= 0)
+		return;
+	lens_center.x = lens_center_sum[0] / lens_area;
+	lens_center.y = lens_center_sum[1] / lens_area;
+	lens_center.z = lens_center_sum[2] / lens_area;
+	cone_center.x = cone_sum[0] / (float)cone_verts;
+	cone_center.y = cone_sum[1] / (float)cone_verts;
+	cone_center.z = cone_sum[2] / (float)cone_verts;
+	vector_from_points3d(&lens_center, &cone_center, &axis);
+	dir_len = normalize3d(&axis);
+	if (!(dir_len > 0.15f))
+		return;
+	lens_normal.i = lens_normal_sum[0];
+	lens_normal.j = lens_normal_sum[1];
+	lens_normal.k = lens_normal_sum[2];
+	lens_n_len = normalize3d(&lens_normal);
+	if (!(lens_n_len > 1.0e-6f) || !(fabsf(dot_product3d(&lens_normal, &axis)) > 0.5f))
+		return;
+
+	/* Pass 2: measure cone extent along axis and recessed housing front clearance. */
+	for (gi = 0; gi < geom_count; gi++)
+	{
+		struct lt_model_geometry const *geom = TAG_BLOCK_GET_ELEMENT(&model->geometries, geom_indices[gi],
+			struct lt_model_geometry);
+
+		if (!geom || geom->parts.count <= 0 || geom->parts.count > MAXIMUM_PARTS_PER_MODEL_GEOMETRY ||
+			!geom->parts.address)
+			continue;
+		for (pi = 0; pi < geom->parts.count; pi++)
+		{
+			struct lt_model_part const *part = TAG_BLOCK_GET_ELEMENT(&geom->parts, pi, struct lt_model_part);
+			struct shader const *shader = lt_model_part_shader(model, part);
+			long stride, vi;
+			byte *verts = NULL;
+			int is_trans, is_emissive;
+
+			if (!shader)
+				continue;
+			stride = lt_model_part_vertex_stride(&part->vertex_buffer);
+			if (stride <= 0)
+				continue;
+			is_trans = shader_type_is_transparent(shader->base.type) != FALSE;
+			is_emissive = shader->base.type == LT_SHADER_TYPE_ENVIRONMENT && shader->base.radiosity.power > 0.0f;
+			if (is_emissive)
+				continue;
+			IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+				0, 0, &verts, D3DLOCK_READONLY);
+			if (verts)
+			{
+				for (vi = 0; vi < part->vertex_buffer.count; vi++)
+				{
+					real_point3d const *p = (real_point3d const *)(verts + vi * stride);
+					real_vector3d rel;
+					float along, r2, perp;
+
+					if (!valid_real(p->x) || !valid_real(p->y) || !valid_real(p->z))
+						continue;
+					vector_from_points3d(&lens_center, p, &rel);
+					along = dot_product3d(&rel, &axis);
+					if (!(along > 0.0f))
+						continue;
+					if (is_trans)
+					{
+						if (along < cone_near)
+							cone_near = along;
+						if (along > cone_far)
+							cone_far = along;
+					}
+					else
+					{
+						r2 = rel.i * rel.i + rel.j * rel.j + rel.k * rel.k - along * along;
+						perp = r2 > 0.0f ? sqrtf(r2) : 0.0f;
+						if (perp < 1.5f && along > housing_front)
+							housing_front = along;
+					}
+				}
+				IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+			}
+		}
+	}
+	if (!(cone_far > 0.25f))
+		return;
+
+	/* Measure cone half-angle tangent from the outer half of the translucent cone mesh. */
+	for (gi = 0; gi < geom_count; gi++)
+	{
+		struct lt_model_geometry const *geom = TAG_BLOCK_GET_ELEMENT(&model->geometries, geom_indices[gi],
+			struct lt_model_geometry);
+
+		if (!geom || geom->parts.count <= 0 || geom->parts.count > MAXIMUM_PARTS_PER_MODEL_GEOMETRY ||
+			!geom->parts.address)
+			continue;
+		for (pi = 0; pi < geom->parts.count; pi++)
+		{
+			struct lt_model_part const *part = TAG_BLOCK_GET_ELEMENT(&geom->parts, pi, struct lt_model_part);
+			struct shader const *shader = lt_model_part_shader(model, part);
+			long stride, vi;
+			byte *verts = NULL;
+
+			if (!shader || !shader_type_is_transparent(shader->base.type))
+				continue;
+			stride = lt_model_part_vertex_stride(&part->vertex_buffer);
+			if (stride <= 0)
+				continue;
+			IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+				0, 0, &verts, D3DLOCK_READONLY);
+			if (verts)
+			{
+				for (vi = 0; vi < part->vertex_buffer.count; vi++)
+				{
+					real_point3d const *p = (real_point3d const *)(verts + vi * stride);
+					real_vector3d rel;
+					float along, r2, perp, t;
+
+					if (!valid_real(p->x) || !valid_real(p->y) || !valid_real(p->z))
+						continue;
+					vector_from_points3d(&lens_center, p, &rel);
+					along = dot_product3d(&rel, &axis);
+					if (!(along > 0.5f * cone_far))
+						continue;
+					r2 = rel.i * rel.i + rel.j * rel.j + rel.k * rel.k - along * along;
+					perp = r2 > 0.0f ? sqrtf(r2) : 0.0f;
+					t = perp / along;
+					if (t > cone_tan)
+						cone_tan = t;
+				}
+				IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+			}
+		}
+	}
+	if (!(cone_tan > 0.05f) || !(cone_tan < 3.0f))
+		return;
+
+	aperture_along = MAX(housing_front, cone_near < cone_far ? cone_near : 0.0f) + 0.025f;
+	if (aperture_along > cone_far * 0.45f)
+		aperture_along = cone_far * 0.45f;
+	outer_angle = atanf(cone_tan) * 1.45f;
+	if (outer_angle < 0.38397244f) /* 22 deg */
+		outer_angle = 0.38397244f;
+	else if (outer_angle > 0.78539816f) /* 45 deg */
+		outer_angle = 0.78539816f;
+	inner_angle = outer_angle * 0.50f;
+	out->outer_cos = cosf(outer_angle);
+	out->inner_cos = cosf(inner_angle);
+	if (!(out->inner_cos > out->outer_cos + 0.001f))
+		out->inner_cos = MIN(out->outer_cos + 0.001f, 1.0f);
+
+	omega = 2.0f * pi_val * (1.0f - out->outer_cos);
+	intensity = lens_power_sum * (4.0f * pi_val / MAX(omega, 0.15f));
+	if (intensity < 0.5f)
+		intensity = 0.5f;
+	else if (intensity > 24.0f)
+		intensity = 24.0f;
+	for (channel = 0; channel < 3; channel++)
+		lens_color[channel] = lens_color_sum[channel] / lens_power_sum;
+	lt_light_colour_tool(lens_color, out->power);
+	for (channel = 0; channel < 3; channel++)
+		out->power[channel] *= intensity * LT_TOOL_K;
+	peak = MAX(out->power[0], MAX(out->power[1], out->power[2]));
+	if (!(peak > 0.0f))
+		return;
+	reach = lt_fixture_reach(peak);
+	cone_reach = MAX(cone_far * 8.0f, 14.0f);
+	out->reach = reach < cone_reach ? reach : cone_reach;
+	emitter_r = sqrtf(lens_area / pi_val);
+	if (emitter_r < 0.05f)
+		emitter_r = 0.05f;
+	else if (emitter_r > 0.14f)
+		emitter_r = 0.14f;
+
+	out->node_index = lens_node;
+	out->lens_local = lens_center;
+	out->emitter_local.x = lens_center.x + axis.i * aperture_along;
+	out->emitter_local.y = lens_center.y + axis.j * aperture_along;
+	out->emitter_local.z = lens_center.z + axis.k * aperture_along;
+	out->axis_local = axis;
+	out->emitter_radius = emitter_r;
+	out->housing_depth = MAX(housing_front, 0.25f);
+	out->state = 2;
+	platform_log("lt lights: recessed cone fixture %s: lens area %.4f power %.1f, cone %.1f..%.1f deg, "
+		"intensity %.2f, reach %.1f, aperture +%.3f r=%.3f",
+		tag_get_name(definition_index) ? tag_get_name(definition_index) : "?",
+		(double)lens_area, (double)(lens_power_sum / lens_area),
+		(double)(inner_angle * (180.0f / pi_val)), (double)(outer_angle * (180.0f / pi_val)),
+		(double)intensity, (double)out->reach, (double)aperture_along, (double)out->emitter_radius);
+}
+
+static struct lt_fixture_cone const *lt_fixture_cone_lookup(long definition_index)
+{
+	void const *scenario = global_scenario_try_and_get();
+	int index;
+
+	if (lt_fixture_cones.scenario != scenario)
+	{
+		lt_fixture_cones.scenario = scenario;
+		lt_fixture_cones.count = 0;
+	}
+	for (index = 0; index < lt_fixture_cones.count; index++)
+	{
+		if (lt_fixture_cones.entries[index].definition_index == definition_index)
+			return lt_fixture_cones.entries[index].state == 2 ? &lt_fixture_cones.entries[index] : NULL;
+	}
+	if (lt_fixture_cones.count >= LT_FIXTURE_CONE_CACHE)
+		return NULL;
+	index = lt_fixture_cones.count++;
+	lt_fixture_cone_extract(definition_index, &lt_fixture_cones.entries[index]);
+	return lt_fixture_cones.entries[index].state == 2 ? &lt_fixture_cones.entries[index] : NULL;
+}
+
+static void lt_fixture_cone_apply(struct lt_input_light *out, long carrier, struct object_datum const *object)
+{
+	struct lt_fixture_cone const *cone;
+	struct model const *model;
+	struct model_node const *node;
+	real_matrix4x3 const *node_matrix;
+	real_matrix4x3 node_copy, world_from_model;
+	real_point3d world_lens, world_emitter, original;
+	real_vector3d world_axis, delta;
+	struct location loc;
+	float p0, p1, p2, max_dist, axis_len;
+	int channel;
+
+	/* Skip if already a directional spotlight or overridden by scenario placement. */
+	if (out->cone_scale > 0.0f && (-out->cone_offset / out->cone_scale) > -0.99f)
+		return;
+	if (out->fixture.intensity > 0.0f)
+		return;
+	p0 = lt_image_linear(out->color[0]);
+	p1 = lt_image_linear(out->color[1]);
+	p2 = lt_image_linear(out->color[2]);
+	if (!(MAX(p0, MAX(p1, p2)) < 0.25f))
+		return;
+	cone = lt_fixture_cone_lookup(object->definition_index);
+	if (!cone)
+		return;
+	model = lt_object_model_get(object->definition_index);
+	if (!model || !model->nodes.address || !VALID_INDEX(cone->node_index, model->nodes.count))
+		return;
+	if (!object_has_node(carrier, cone->node_index))
+		return;
+	node = TAG_BLOCK_GET_ELEMENT(&model->nodes, cone->node_index, struct model_node);
+	node_matrix = object_get_node_matrix(carrier, cone->node_index);
+	if (!node || !node_matrix)
+		return;
+	node_copy = *node_matrix;
+	if (TEST_FLAG(object->object.flags, _object_mirrored_bit))
+		negate_vector3d(&node_copy.left, &node_copy.left);
+	matrix4x3_multiply(&node_copy, &node->runtime_default_inverse_matrix, &world_from_model);
+	matrix4x3_transform_point(&world_from_model, &cone->lens_local, &world_lens);
+	matrix4x3_transform_point(&world_from_model, &cone->emitter_local, &world_emitter);
+	matrix4x3_transform_vector(&world_from_model, &cone->axis_local, &world_axis);
+	axis_len = normalize3d(&world_axis);
+	if (!(axis_len > 1.0e-5f))
+		return;
+	original.x = out->position[0];
+	original.y = out->position[1];
+	original.z = out->position[2];
+	vector_from_points3d(&original, &world_lens, &delta);
+	max_dist = MAX(0.5f, cone->housing_depth * 2.5f);
+	if (magnitude3d(&delta) > max_dist)
+		return;
+	scenario_location_from_point(&loc, &world_emitter);
+	if (loc.cluster_index == NONE)
+	{
+		real_point3d mid;
+
+		mid.x = 0.5f * (world_lens.x + world_emitter.x);
+		mid.y = 0.5f * (world_lens.y + world_emitter.y);
+		mid.z = 0.5f * (world_lens.z + world_emitter.z);
+		scenario_location_from_point(&loc, &mid);
+		if (loc.cluster_index != NONE)
+			world_emitter = mid;
+		else
+		{
+			scenario_location_from_point(&loc, &world_lens);
+			if (loc.cluster_index != NONE)
+				world_emitter = world_lens;
+			else
+				world_emitter = original;
+		}
+	}
+	out->position[0] = world_emitter.x;
+	out->position[1] = world_emitter.y;
+	out->position[2] = world_emitter.z;
+	out->axis[0] = world_axis.i;
+	out->axis[1] = world_axis.j;
+	out->axis[2] = world_axis.k;
+	out->radius = cone->reach;
+	for (channel = 0; channel < 3; channel++)
+		out->color[channel] = lt_image_encoded(cone->power[channel]);
+	out->cone_scale = 1.0f / (cone->inner_cos - cone->outer_cos);
+	out->cone_offset = -out->cone_scale * cone->outer_cos;
+	out->visible_radius = cone->emitter_radius;
+}
+
+/* Ensure every non-gel spotlight has an orthonormal (forward, left, up) disk
+frame. lt_lights_build.c defaults up to (0,0,1) when drawn == NULL (all baked
+fixtures), which makes left = forward x up degenerate for vertical ceiling
+spotlights and tilts disk jitter into the ceiling/housing. */
+static void lt_orthonormalize_spot_frames(struct xgpu_stream_lt_light *records, int count)
+{
+	int index;
+
+	for (index = 0; index < count; index++)
+	{
+		struct xgpu_stream_lt_light *r = &records[index];
+		real_vector3d fwd, ref, left, up;
+		float dot_fu, left_len2;
+
+		if (r->kind != XGPU_LT_LIGHT_SPOT || (r->flags & XGPU_LT_LIGHT_GEL))
+			continue;
+		fwd.i = r->forward[0];
+		fwd.j = r->forward[1];
+		fwd.k = r->forward[2];
+		if (!(normalize3d(&fwd) > 1.0e-5f))
+			continue;
+		dot_fu = fwd.i * r->up[0] + fwd.j * r->up[1] + fwd.k * r->up[2];
+		left_len2 = r->left[0] * r->left[0] + r->left[1] * r->left[1] + r->left[2] * r->left[2];
+		if (fabsf(dot_fu) <= 0.01f && left_len2 >= 0.5f)
+			continue;
+		if (fabsf(fwd.k) < 0.9f)
+		{
+			ref.i = 0.0f;
+			ref.j = 0.0f;
+			ref.k = 1.0f;
+		}
+		else
+		{
+			ref.i = 1.0f;
+			ref.j = 0.0f;
+			ref.k = 0.0f;
+		}
+		cross_product3d(&fwd, &ref, &left);
+		if (!(normalize3d(&left) > 1.0e-5f))
+			continue;
+		cross_product3d(&left, &fwd, &up);
+		if (!(normalize3d(&up) > 1.0e-5f))
+			continue;
+		r->left[0] = left.i;
+		r->left[1] = left.j;
+		r->left[2] = left.k;
+		r->up[0] = up.i;
+		r->up[1] = up.j;
+		r->up[2] = up.k;
+	}
+}
+
 static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light const *light, unsigned long long key,
 	long object_index, unsigned long owner, unsigned char baked,
 	struct rasterizer_light_submit_parameters const *drawn)
@@ -1045,6 +1705,9 @@ static void lt_gather_one(struct lt_input_light *out, struct halo_dynamic_light 
 			out->fixture.color[2] = fixture->color.blue;
 			out->fixture.intensity = fixture->intensity;
 		}
+		if (source == XGPU_LT_LIGHT_SOURCE_FIXTURE && object &&
+			object->object.type == _object_type_light_fixture)
+			lt_fixture_cone_apply(out, carrier, object);
 		out->carrier_exists = object != NULL;
 		out->carrier_projectile = object && object->object.type == _object_type_projectile;
 		/* bit 0: vehicle (headlight), bit 1: weapon/biped (third-person / AI handheld flashlight) */
@@ -1312,6 +1975,7 @@ static boolean lt_still_survey(struct lt_inputs const *frame)
 	in.game_count = games;
 	lt_gather_visible(lt_still.inputs, in.light_count);
 	written = lt_lights_build_cached(&in, lt_still.inputs, lt_still.built, (int)lt_still.built_room, &lt.falloff_cache);
+	lt_orthonormalize_spot_frames(lt_still.built, written);
 	/* (the still ones, and every fixture's the lightmap holds, whatever the
 	game classed it: what the bake's still set takes) */
 	lt_still.count = 0;
@@ -3082,6 +3746,7 @@ static void lt_lights_frame_timed(struct halo_dynamic_light const *lights, unsig
 		if (!lt_records_room(build_most))
 			return;
 		written = lt_lights_build_cached(in, in_lights, lt.lights, build_most, &lt.falloff_cache);
+		lt_orthonormalize_spot_frames(lt.lights, written);
 	}
 	lt.frame++;
 	if (lt_inputs_sent())

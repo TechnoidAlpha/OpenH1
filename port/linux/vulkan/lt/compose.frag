@@ -77,6 +77,8 @@ layout(set = 3, binding = 12) uniform sampler2D lt_grid;
 layout(set = 4, binding = 1) uniform sampler2D hit_textures[FOG_SCREEN_SLOT + 4];
 
 layout(location = 0) out vec4 result;
+layout(location = 1) out vec4 out_rr_diffuse;
+layout(location = 2) out vec4 out_rr_specular;
 
 // (lt/material_draw.frag's MODEL_STILL_MARK, -2, in binding 5's alpha: below this a model's still light)
 #define MODEL_STILL_BELOW -1.5
@@ -344,6 +346,8 @@ vec3 compose_apply_dither(vec3 rgb, vec2 pixel)
 
 void main()
 {
+    out_rr_diffuse = vec4(vec3(0.5), 0.0);
+    out_rr_specular = vec4(0.0, 0.0, 0.0, 1.0);
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     uint mode_flags = uint(max(pass.fog_screen_count.w, 0.0) + 0.5);
     bool linear_hdr = (mode_flags & 1u) != 0u;
@@ -417,6 +421,8 @@ void main()
         return;
     }
     // decal was already early-fetched & tested at top of main() when pass.sizes.x == 1.
+    out_rr_diffuse = vec4(clamp(albedo.rgb, vec3(0.0), vec3(1.0)), 1.0);
+    out_rr_specular = vec4(0.0, 0.0, 0.0, 1.0);
     // (lt2, sizes.y 1: its light at the pixel from the lighting's resolution, both halves, lt/lt2_light_read.glsl; else
     // the bound light at the pixel)
     vec4 diffuse_light, reflected_light = vec4(0.0);

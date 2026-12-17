@@ -366,7 +366,7 @@ static struct
 		wf_interleaved_this_frame;
 	uint32_t wf_half_max_rays, wf_checker_seed;
 	struct xgpu_vulkan_image *compose_into;
-	int compose_clear, composed_in_lt2, linear_hdr_this_frame, spec_half_unwritten;
+	int compose_clear, composed_in_lt2, linear_hdr_this_frame, spec_half_unwritten, rr_guides_ready_this_frame;
 	int feedback_valid;
 	uint64_t feedback_frame, feedback_generation;
 	int32_t feedback_corners[4];
@@ -710,6 +710,16 @@ int xgpu_vulkan_lt2_pt_linear_hdr(void)
 int xgpu_vulkan_lt2_pt_spec_half_unwritten(void)
 {
 	return pt.spec_half_unwritten;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_pt_rr_diffuse(void)
+{
+	return pt.rr_guides_ready_this_frame ? pt.rr_guides[1] : NULL;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_pt_rr_specular(void)
+{
+	return pt.rr_guides_ready_this_frame ? pt.rr_guides[2] : NULL;
 }
 
 static struct xgpu_vulkan_image *pt_decal_light;
@@ -1750,6 +1760,36 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_image(struct xgpu_vulkan_image *image,
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
 	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
+	description.width = width;
+	description.height = height;
+	description.depth_or_layers = description.levels = 1;
+	return xgpu_vulkan_image_create(&description);
+}
+
+/* DLSS-RR albedo guide images (diffuse & specular) that compute writes in lt2_draw()
+ * and deferred-decal compose (xgpu_vulkan_lt_compose decals_alone=1) updates as MRT
+ * color attachments so DLSS-RR never demodulates post-decal radiance against stale
+ * pre-decal floor albedos. */
+static struct xgpu_vulkan_image *lt2_rr_target_image(struct xgpu_vulkan_image *image, uint8_t format, uint32_t width,
+	uint32_t height)
+{
+	struct xgpu_vulkan_image_description description;
+
+	if (image)
+	{
+		const struct xgpu_vulkan_image_description *had = xgpu_vulkan_image_description(image);
+
+		if (had->width == width && had->height == height && had->format == format &&
+			(had->usage & XGPU_VULKAN_USAGE_TARGET) != 0)
+			return image;
+		lt2_cache_forget();
+		lt2_section_close();
+		xgpu_vulkan_image_destroy(image);
+	}
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = format;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE | XGPU_VULKAN_USAGE_TARGET;
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = description.levels = 1;
@@ -3953,8 +3993,9 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 			 * (-63 MiB @ 4K) and saves 16-20 B/px bandwidth across di_unified, rr_transfer, and NGX. */
 			uint8_t rr_fmt = (k == 0) ? XGPU_VULKAN_FORMAT_RGBA16F : XGPU_VULKAN_FORMAT_RGBA8;
 
-			pt.rr_guides[k] = xgpu_vulkan_lt2_image(pt.rr_guides[k], rr_fmt,
-				frame->full_width, frame->full_height);
+			pt.rr_guides[k] = (k == 1 || k == 2) ?
+				lt2_rr_target_image(pt.rr_guides[k], rr_fmt, frame->full_width, frame->full_height) :
+				xgpu_vulkan_lt2_image(pt.rr_guides[k], rr_fmt, frame->full_width, frame->full_height);
 			if (!pt.rr_guides[k] || !xgpu_vulkan_image_storage(pt.rr_guides[k]))
 			{
 				ok = 0;
@@ -5513,6 +5554,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		memcpy(guides.rectangle, frame->full_rectangle, sizeof(guides.rectangle));
 		guides.reset = frame->cut;
 		xgpu_vulkan_dlss_pt_frame(&guides);
+		pt.rr_guides_ready_this_frame = 1;
 		if (rr_guides_done)
 			*rr_guides_done = 1;
 	}
@@ -5548,7 +5590,9 @@ static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame, int read_flags
 	{
 		uint8_t format = writes[i] == LT2_IMAGE_PT_RR_DISTANCE ? XGPU_VULKAN_FORMAT_R16F :
 			XGPU_VULKAN_FORMAT_RGBA16F;
-		pt.rr_guides[i] = xgpu_vulkan_lt2_image(pt.rr_guides[i], format, frame->full_width, frame->full_height);
+		pt.rr_guides[i] = (i == 1 || i == 2) ?
+			lt2_rr_target_image(pt.rr_guides[i], format, frame->full_width, frame->full_height) :
+			xgpu_vulkan_lt2_image(pt.rr_guides[i], format, frame->full_width, frame->full_height);
 		if (!pt.rr_guides[i] || !xgpu_vulkan_image_storage(pt.rr_guides[i]))
 			return 0;
 		xgpu_vulkan_lt2_set_image(frame, writes[i], pt.rr_guides[i]);
@@ -5570,6 +5614,7 @@ static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame, int read_flags
 	memcpy(guides.rectangle, params.full, sizeof(guides.rectangle));
 	guides.reset = frame->cut;
 	xgpu_vulkan_dlss_pt_frame(&guides);
+	pt.rr_guides_ready_this_frame = 1;
 	return 1;
 }
 
@@ -5870,6 +5915,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	pt.composed_in_lt2 = 0;
 	pt.linear_hdr_this_frame = 0;
 	pt.spec_half_unwritten = 0;
+	pt.rr_guides_ready_this_frame = 0;
 	lt2.drawn_frames++;
 	if (lt2.upscaler_recent > 0)
 		lt2.upscaler_recent--;

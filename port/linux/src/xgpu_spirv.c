@@ -6433,22 +6433,10 @@ static unsigned int linearize_result(struct module *m, unsigned char mode, unsig
 
 		return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, doubled_rgb, constant_splat(m, 3, 2.2f)), doubled_a);
 	}
-	if (mode == XGPU_SPIRV_LINEAR_PREMULT)
-	{
-		unsigned int a = fmax_scalar(m, 1, alpha, 0.0f);
-		unsigned int a3 = splat(m, 3, a);
-		unsigned int base = ext2(m, GLSL_F_MIN, m->t_v3, pos, a3);
-		unsigned int add = fmax_scalar(m, 3, fsub(m, 3, pos, a3), 0.0f);
-		unsigned int denom = fmax_scalar(m, 1, a, 1.0e-4f);
-		unsigned int straight = fscale(m, 3, base, fdiv(m, 1, constant_float(m, 1.0f), denom));
-		unsigned int base_lin = select_n(m, 3, compare(m, OP_F_ORD_GREATER_THAN, a, constant_float(m, 1.0e-4f)),
-			fscale(m, 3, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, straight, 0.0f),
-				constant_splat(m, 3, 2.2f)), a),
-			constant_splat(m, 3, 0.0f));
-		unsigned int add_lin = ext2(m, GLSL_POW, m->t_v3, add, constant_splat(m, 3, 2.2f));
-
-		return vec4_of(m, fadd(m, 3, base_lin, add_lin), alpha);
-	}
+	/* XGPU_SPIRV_LINEAR_RGB (and legacy XGPU_SPIRV_LINEAR_PREMULT): Halo's
+	 * alpha_multiply_add (ONE, ONE_MINUS_SRC_ALPHA) adds an sRGB reflection/glow
+	 * with an independent alpha attenuation mask, not Porter-Duff premult;
+	 * linearize RGB directly with pow(rgb, 2.2) so low DXT3 alpha never bypasses gamma. */
 	return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, pos, constant_splat(m, 3, 2.2f)), alpha);
 }
 

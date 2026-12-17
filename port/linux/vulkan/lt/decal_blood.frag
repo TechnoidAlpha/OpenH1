@@ -148,7 +148,7 @@ void eval_blood_fluid(vec2 uv, float orig_mask, float seed, out float coverage, 
     float gx = dFdx(thickness);
     float gy = dFdy(thickness);
     float slope = length(vec2(gx, gy));
-    float uv_scale = max(length(vec2(dFdx(uv.x), dFdy(uv.y))), 1.0e-4);
+    float uv_scale = max(length(vec4(dFdx(uv), dFdy(uv))) * 0.70710678, 1.0e-4);
     float meniscus = clamp((slope / (uv_scale * 22.0)) * smoothstep(0.08, 0.35, coverage) *
         (1.0 - smoothstep(0.60, 0.94, depth_raw)), 0.0, 1.0);
     float dir_glint = clamp(dot(normalize(vec2(gx, gy) + vec2(1.0e-5)), normalize(vec2(-0.55, 0.83))) * 0.5 + 0.5, 0.0, 1.0);
@@ -162,8 +162,7 @@ void main()
     float seed = float(code & 63u) + 1.0;
 
     vec2 uv = projected(t0) * draw.texture_scale[0].xy;
-    if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999)
-        discard;
+    bool uv_oob = (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999);
 
     // Smoothly sample stage0 (5-tap micro-blur) to remove blocky 2001 DXT 4x4 edges,
     // plus a slightly wider tap so thin rims inherit clean interior blood pigment instead
@@ -231,13 +230,12 @@ void main()
         species_gamma = clamp(wide.rgb * d0.rgb, 0.0, 1.0);
     }
 
-    if (orig_mask < 0.02 || fade < 0.01)
-        discard;
-
+    // Evaluate fluid field & screen-space derivatives BEFORE any non-uniform discard so
+    // 2x2 helper lanes never feed undefined thickness/UV values into fwidth/dFdx/dFdy.
     float coverage, thickness, rim_glint;
-    eval_blood_fluid(uv, orig_mask, seed, coverage, thickness, rim_glint);
+    eval_blood_fluid(uv, uv_oob ? 0.0 : orig_mask, seed, coverage, thickness, rim_glint);
     float alpha = clamp(coverage * fade, 0.0, 1.0);
-    if (alpha < 0.015)
+    if (uv_oob || orig_mask < 0.02 || fade < 0.01 || alpha < 0.015)
         discard;
 
     // Encode wet clearcoat strength additively without any constant pedestal cliff:

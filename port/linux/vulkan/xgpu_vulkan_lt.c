@@ -26,6 +26,9 @@ frames).
 #include "xgpu_vulkan_pt_mean.h"
 #include "xgpu_vulkan_lt_lights.h"
 
+extern struct xgpu_vulkan_image *xgpu_vulkan_lt2_pt_rr_diffuse(void);
+extern struct xgpu_vulkan_image *xgpu_vulkan_lt2_pt_rr_specular(void);
+
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -371,16 +374,6 @@ VkShaderModule xgpu_vulkan_lt_kernel(const char *source)
 			sizeof(lt_material_draw_opaque_spirv) / sizeof(uint32_t) },
 		{ "material_draw_model_opaque.frag", lt_material_draw_model_opaque_spirv,
 			sizeof(lt_material_draw_model_opaque_spirv) / sizeof(uint32_t) },
-		{ "material_draw_pt.frag", lt_material_draw_pt_spirv,
-			sizeof(lt_material_draw_pt_spirv) / sizeof(uint32_t) },
-		{ "material_draw_model_pt.frag", lt_material_draw_model_pt_spirv,
-			sizeof(lt_material_draw_model_pt_spirv) / sizeof(uint32_t) },
-		{ "material_draw_opaque_pt.frag", lt_material_draw_opaque_pt_spirv,
-			sizeof(lt_material_draw_opaque_pt_spirv) / sizeof(uint32_t) },
-		{ "material_draw_model_opaque_pt.frag", lt_material_draw_model_opaque_pt_spirv,
-			sizeof(lt_material_draw_model_opaque_pt_spirv) / sizeof(uint32_t) },
-		{ "material_skinned.vert", lt_material_skinned_vert_spirv,
-			sizeof(lt_material_skinned_vert_spirv) / sizeof(uint32_t) },
 		/* (the same with the check's outputs: HALO_LT_MATERIAL_CHECK) */
 		{ "material_draw_check.frag", lt_material_draw_check_spirv,
 			sizeof(lt_material_draw_check_spirv) / sizeof(uint32_t) },
@@ -529,7 +522,7 @@ _Static_assert(LT_PARAMS_OFFSET + sizeof(struct lt_compose_params) <= 192 * 16, 
 static void lt_triangle_draw(struct xgpu_vulkan_image *into, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *uniforms, const struct lt_compose_params *params,
 	const struct xgpu_vulkan_pipeline_description *pipeline, struct xgpu_vulkan_image *const *textures, int count,
-	uint8_t label)
+	struct xgpu_vulkan_image *const *extras, uint32_t extra_count, uint8_t label)
 {
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
@@ -566,8 +559,12 @@ static void lt_triangle_draw(struct xgpu_vulkan_image *into, const int32_t recta
 	draw.dynamic_lights = 1;
 	draw.kind[0] = LT_KIND;
 	draw.kind[1] = label;
+	if (extra_count && extras)
+		xgpu_vulkan_set_extra_targets(extras, extra_count, into);
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
 	xgpu_vulkan_draw(&draw);
+	if (extra_count && extras)
+		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 }
 
 /* the light applied once (~/dev/rt2-material-pass.md, M3; lt/compose.frag):
@@ -694,7 +691,19 @@ void xgpu_vulkan_lt_compose_prepare(uint8_t format)
 		(void)xgpu_vulkan_pipeline_prepare(&lt.compose);
 	lt_compose_pt_described(format);
 	if (lt.compose_pt.pixel_shader)
+	{
+		struct xgpu_vulkan_pipeline_description rr_pipe;
+
 		(void)xgpu_vulkan_pipeline_prepare(&lt.compose_pt);
+		/* Pre-warm MRT variants used by decal_compose_again() to sync DLSS-RR albedo guides. */
+		rr_pipe = lt.compose_pt;
+		rr_pipe.motion_format = XGPU_VULKAN_FORMAT_RGBA8;
+		rr_pipe.motion_mask = 15;
+		rr_pipe.motion_blended = 0;
+		(void)xgpu_vulkan_pipeline_prepare(&rr_pipe);
+		rr_pipe.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA8;
+		(void)xgpu_vulkan_pipeline_prepare(&rr_pipe);
+	}
 }
 
 void xgpu_vulkan_lt_compose_clear(int clear)
@@ -803,13 +812,63 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	params.fog_screen_count[2] = lt.undrawn_clear ? 1.0f : 0.0f;
 	params.fog_screen_count[3] = (float)((xgpu_vulkan_lt2_pt_linear_hdr() ? 1u : 0u) |
 		(xgpu_vulkan_lt2_pt_spec_half_unwritten() ? 2u : 0u));
-	lt_triangle_draw(into, rectangle, pass, &params, pipe, textures, 7, 'C');
+	{
+		struct xgpu_vulkan_image *rr_extras[2] = { NULL, NULL };
+		uint32_t rr_extra_count = 0;
+		struct xgpu_vulkan_pipeline_description rr_pipe;
+		const struct xgpu_vulkan_pipeline_description *draw_pipe = pipe;
+
+		if (decals_alone)
+		{
+			struct xgpu_vulkan_image *rr_diffuse = xgpu_vulkan_lt2_pt_rr_diffuse();
+			const struct xgpu_vulkan_image_description *into_desc = xgpu_vulkan_image_description(into);
+
+			if (rr_diffuse && into_desc)
+			{
+				const struct xgpu_vulkan_image_description *rd = xgpu_vulkan_image_description(rr_diffuse);
+
+				if (rd && rd->width == into_desc->width && rd->height == into_desc->height &&
+					(rd->usage & XGPU_VULKAN_USAGE_TARGET) != 0)
+				{
+					rr_pipe = *pipe;
+					rr_pipe.motion_format = rd->format;
+					rr_pipe.motion_mask = 15;
+					rr_pipe.motion_blended = 0;
+					rr_extras[0] = rr_diffuse;
+					rr_extra_count = 1;
+					if (xgpu_vulkan_lt2_pt_spec_half_unwritten())
+					{
+						struct xgpu_vulkan_image *rr_specular = xgpu_vulkan_lt2_pt_rr_specular();
+						const struct xgpu_vulkan_image_description *rs = rr_specular ?
+							xgpu_vulkan_image_description(rr_specular) : NULL;
+
+						if (rs && rs->width == into_desc->width && rs->height == into_desc->height &&
+							(rs->usage & XGPU_VULKAN_USAGE_TARGET) != 0)
+						{
+							rr_pipe.extra_formats[0] = rs->format;
+							rr_pipe.extra_blended = 0;
+							rr_pipe.extra_added = 0;
+							rr_pipe.extra_unwritten = 0;
+							rr_extras[1] = rr_specular;
+							rr_extra_count = 2;
+						}
+					}
+					if (xgpu_vulkan_pipeline(&rr_pipe))
+						draw_pipe = &rr_pipe;
+					else
+						rr_extra_count = 0;
+				}
+			}
+		}
+		lt_triangle_draw(into, rectangle, pass, &params, draw_pipe, textures, 7,
+			rr_extra_count ? rr_extras : NULL, rr_extra_count, 'C');
+	}
 	/* (fog-screen fallback: compose.frag only samples decals when sizes.x == 1;
 	apply pre-PT decal light / wet blood clearcoat over decal pixels alone) */
 	if (!decals_alone && decals != NULL && pipe == &lt.compose)
 	{
 		params.sizes[0] = 1;
-		lt_triangle_draw(into, rectangle, pass, &params, pipe, textures, 7, 'C');
+		lt_triangle_draw(into, rectangle, pass, &params, pipe, textures, 7, NULL, 0, 'C');
 	}
 	if (!decals_alone)
 		xgpu_vulkan_pt_mean_composed(light);

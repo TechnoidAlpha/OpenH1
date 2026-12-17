@@ -1418,8 +1418,23 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 	frame.aspect = inputs->aspect;
 	frame.reset = inputs->reset != 0;
 	frame.hdr = inputs->hdr != 0;
+	/* NGX Optical Flow / DLSS-G internally uses non-compute stages: synchronize all prior
+	 * writes to color/hudless/depth/motion and newly created fg_feature/fg_output. */
+	rr_barrier(commands,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | dlss_ngx_stage(),
+		VK_ACCESS_MEMORY_WRITE_BIT,
+		dlss_ngx_stage(),
+		VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 	ok = dlss.calls->fg_evaluate(commands, dlss.fg_feature, &frame);
-	if (ok && !direct_output)
+	if (ok && direct_output)
+	{
+		rr_barrier(commands, dlss_ngx_stage(), VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+			VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+	}
+	else if (ok && !direct_output)
 	{
 		memset(&memory, 0, sizeof(memory));
 		memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;

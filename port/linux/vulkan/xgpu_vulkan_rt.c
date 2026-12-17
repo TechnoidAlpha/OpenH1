@@ -13451,6 +13451,8 @@ uint32_t xgpu_vulkan_rt_clutter_trail_word(void)
 static void rt_terrain_update_clutter(void)
 {
 	static const float default_fwd[3] = { 1.0f, 0.0f, 0.0f };
+	static uint64_t last_gpu_trail_frame = 0u;
+	static uint64_t last_gpu_trail_ssbo_gen = 0u;
 	uint32_t proto_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT];
 	uint32_t proto_count[XGPU_TERRAIN_CLUTTER_PROTO_COUNT];
 	const float *cam_fwd;
@@ -13471,18 +13473,8 @@ static void rt_terrain_update_clutter(void)
 
 	rt_terrain_decode_base_textures();
 
-	cam_fwd = rt.camera_valid ? rt.cam_fwd : default_fwd;
-	if (!xgpu_vulkan_terrain_update_instances(rt.eye, cam_fwd, rt.clutter_insts,
-		XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, &inst_count, proto_first, proto_count))
-	{
-		/* Steady-state 0.00 ms fast path: keep current active instance slice marked in-use */
-		if (rt.clutter_inst_hit_base[rt.clutter_inst_hit_parity])
-			rt.clutter_inst_hit_serial[rt.clutter_inst_hit_parity] = serial;
-		rt_terrain_update_clutter_trails(serial, 0);
-		return;
-	}
-
-	/* Allocate double-buffered instance slice + triple-buffered per-instance trail words once */
+	/* Allocate double-buffered instance slice + triple-buffered per-instance trail words once
+	 * before GPU/CPU scatter so rt.hit_buffer.buffer is stable for the dispatch. */
 	if (!rt.clutter_inst_hit_base[0])
 	{
 		const uint32_t slice_words = XGPU_TERRAIN_CLUTTER_MAX_INSTANCES * XGPU_TERRAIN_CLUTTER_INST_WORDS;
@@ -13503,6 +13495,89 @@ static void rt_terrain_update_clutter(void)
 		rt.clutter_trail_hit_serial[1] = 0u;
 		rt.clutter_trail_hit_serial[2] = 0u;
 		rt.clutter_trail_active_word = 0u;
+	}
+
+	/* Wave 4C: GPU-driven scatter & persistent trail pass directly into HitTable (0.00 ms CPU scatter,
+	 * zero staging upload, zero CPU-GPU wait). Falls back cleanly to CPU scatter if disabled/unavailable. */
+	if (xgpu_vulkan_terrain_clutter_gpu_scatter_enabled() && rt.hit_buffer.buffer)
+	{
+		float trail_pos[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4];
+		float trail_dir[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4];
+		struct xgpu_terrain_clutter_gpu_scatter_params gp;
+		uint64_t frame_num = xgpu_vulkan_frame_number();
+		uint32_t trail_count = rt_clutter_collect_trails(trail_pos, trail_dir);
+		uint32_t next_tp = (rt.clutter_trail_hit_parity + 1u) % 3u;
+		int gpu_scattered = 0, gpu_trails = 0;
+
+		next_parity = rt.clutter_inst_hit_parity ^ 1u;
+		memset(&gp, 0, sizeof(gp));
+		gp.hit_buffer_vk_ptr = &rt.hit_buffer.buffer;
+		gp.hit_ssbo_gen = rt.hit_ssbo_generation;
+		gp.eye = rt.eye;
+		gp.inst_base_word_next = rt.clutter_inst_hit_base[next_parity];
+		gp.inst_base_word_active = rt.clutter_inst_count ? rt.clutter_inst_hit_base[rt.clutter_inst_hit_parity] : 0u;
+		gp.trail_base_word_next = rt.clutter_trail_hit_base[next_tp];
+		gp.trail_pos = trail_count ? trail_pos : NULL;
+		gp.trail_dir = trail_count ? trail_dir : NULL;
+		gp.trail_count = trail_count;
+		gp.update_trails = (trail_count > 0u &&
+			(frame_num != last_gpu_trail_frame || rt.hit_ssbo_generation != last_gpu_trail_ssbo_gen)) ? 1 : 0;
+
+		if (xgpu_vulkan_terrain_gpu_scatter_step(&gp, &gpu_scattered, &gpu_trails, proto_first, proto_count))
+		{
+			if (gpu_scattered)
+			{
+				uint32_t g_n = proto_count[0] + proto_count[1] + proto_count[2] + proto_count[3] +
+					proto_count[4] + proto_count[5];
+				uint32_t s_n = proto_count[6] + proto_count[7] + proto_count[8] + proto_count[9];
+				uint32_t sh_n = proto_count[10] + proto_count[11];
+
+				base_word = rt.clutter_inst_hit_base[next_parity];
+				rt.clutter_inst_hit_parity = next_parity;
+				rt.clutter_inst_hit_serial[next_parity] = serial;
+				rt.clutter_inst_count = XGPU_TERRAIN_CLUTTER_MAX_INSTANCES;
+				rt.clutter_inst_gen++;
+				xgpu_vulkan_terrain_publish_instances(base_word, proto_first, proto_count,
+					XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, biome);
+				host_logf(HOST_LOG_INFO,
+					"vulkan: terrain clutter gpu scatter biome=%u cap=%u (grass=%u stone=%u shell=%u) eye=(%.2f,%.2f,%.2f)",
+					biome, XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, g_n, s_n, sh_n,
+					(double)rt.eye[0], (double)rt.eye[1], (double)rt.eye[2]);
+			}
+			else if (rt.clutter_inst_hit_base[rt.clutter_inst_hit_parity])
+			{
+				rt.clutter_inst_hit_serial[rt.clutter_inst_hit_parity] = serial;
+			}
+
+			if (gpu_trails)
+			{
+				rt.clutter_trail_hit_parity = next_tp;
+				rt.clutter_trail_hit_serial[next_tp] = serial;
+				rt.clutter_trail_active_word = rt.clutter_trail_hit_base[next_tp];
+				last_gpu_trail_frame = frame_num;
+				last_gpu_trail_ssbo_gen = rt.hit_ssbo_generation;
+			}
+			else if (trail_count == 0u)
+			{
+				rt.clutter_trail_active_word = 0u;
+			}
+			else if (rt.clutter_trail_active_word)
+			{
+				rt.clutter_trail_hit_serial[rt.clutter_trail_hit_parity] = serial;
+			}
+			return;
+		}
+	}
+
+	cam_fwd = rt.camera_valid ? rt.cam_fwd : default_fwd;
+	if (!xgpu_vulkan_terrain_update_instances(rt.eye, cam_fwd, rt.clutter_insts,
+		XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, &inst_count, proto_first, proto_count))
+	{
+		/* Steady-state 0.00 ms fast path: keep current active instance slice marked in-use */
+		if (rt.clutter_inst_hit_base[rt.clutter_inst_hit_parity])
+			rt.clutter_inst_hit_serial[rt.clutter_inst_hit_parity] = serial;
+		rt_terrain_update_clutter_trails(serial, 0);
+		return;
 	}
 
 	next_parity = rt.clutter_inst_hit_parity ^ 1u;

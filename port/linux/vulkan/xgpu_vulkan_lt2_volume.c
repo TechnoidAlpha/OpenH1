@@ -1208,7 +1208,11 @@ int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 	if (fogged)
 	{
 		plane_len = sqrtf(fog[0][0] * fog[0][0] + fog[0][1] * fog[0][1] + fog[0][2] * fog[0][2]);
-		has_planar = (fog[2][1] > 1.0e-4f) && (fog[2][0] > 1.0e-4f) && (fog[1][3] > 1.0e-4f) && (plane_len > 0.5f);
+		/* Only engage the bounded 3D floor-fog fluid sim on upward-facing floor planes
+		 * with bounded depth (<= 20 wu); upside-down ceiling blizzards (b40/c40 snowyfog,
+		 * nz = -1, opaque_depth = 120) and deep chasm voids use Halo's analytic fog.glsl. */
+		has_planar = (fog[2][1] > 1.0e-4f) && (fog[2][0] > 1.0e-4f) && (fog[1][3] > 1.0e-4f) &&
+			(fog[1][3] <= 20.0f) && (plane_len > 0.5f) && ((fog[0][2] / plane_len) > 0.25f);
 		/* On b30 (beach biome), the planar fog plane at z=0 (depth ~0.35) is the ocean's
 		 * underwater absorption plane handled by lt2_pt_water_under.comp, not air floor fog. */
 		if (has_planar)

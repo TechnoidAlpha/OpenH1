@@ -78,7 +78,6 @@ its swapchain.
 #include "xgpu_vulkan_stream.h"
 #include "xgpu_vulkan_sim_world.h"
 #include "xgpu_vulkan_scenery.h"
-#include "xgpu_vulkan_terrain.h"
 #include "xgpu_vulkan_surface_synth.h"
 #include "xgpu_vulkan_textures.h"
 #include "pt/pt_cluster_pvs.h"
@@ -120,56 +119,6 @@ _Static_assert(XGPU_SPIRV_RT_HIT_MATERIALS == XGPU_STREAM_WORLD_AO_MESHES * 4u &
 	XGPU_SPIRV_RT_HIT_INSTANCE_COPY == 2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES,
 	"the hit table as the shaders read it");
 _Static_assert(XGPU_SPIRV_RT_SKIN_GROUP == XGPU_VULKAN_RT_SKIN_GROUP, "the skinning's groups");
-
-/* (Wave Next-B: Mode 0 hardware raster single-skinning constants block, lt/material_skinned.vert) */
-struct material_skinned_constants
-{
-	float proj[4][4];
-	float prev_proj[4][4];
-	float sc_scale[4];
-	float sc_offset[4];
-	float uv_u[4];
-	float uv_v[4];
-	float uv_detail_flip[4];
-	float curr_root[3][4];
-	float prev_root[3][4];
-	uint32_t skin_meta[4];
-};
-
-_Static_assert(sizeof(struct material_skinned_constants) == 320, "material_skinned.vert std140 constants size");
-_Static_assert(offsetof(struct xgpu_spirv_uniforms, viewport_scale) == 0 &&
-	offsetof(struct xgpu_spirv_uniforms, viewport_offset) == 16 &&
-	offsetof(struct xgpu_spirv_uniforms, screen_offset) == 36 &&
-	offsetof(struct xgpu_spirv_uniforms, depth_bias) == 1156,
-	"material_skinned.vert Draw uniform block offsets");
-
-/* (Layer 1: Mode 0 hardware raster displaced BSP terrain constants block, lt/material_terrain.vert) */
-struct material_terrain_constants
-{
-	float proj[4][4];
-	float prev_proj[4][4];
-	float sc_scale[4];
-	float sc_offset[4];
-	float tex_xform[3][4];
-	uint32_t meta[4];
-};
-_Static_assert(sizeof(struct material_terrain_constants) == 224, "material_terrain.vert std140 constants size");
-
-/* (Layer 3: Mode 0 hardware raster 3D micro-clutter constants block, lt/terrain_clutter.vert) */
-struct terrain_clutter_constants
-{
-	float proj[4][4];
-	float prev_proj[4][4];
-	float sc_scale[4];
-	float sc_offset[4];
-	uint32_t chunk_meta[4];
-	uint32_t extra[4];
-	float cam_eye_time[4];
-	float bend_spheres[4][4];
-	float fade_params[4];
-	uint32_t trail_meta[4];
-};
-_Static_assert(sizeof(struct terrain_clutter_constants) == 304, "terrain_clutter.vert std140 constants size");
 
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 {
@@ -428,9 +377,6 @@ static struct
 	float material_fog, material_flags;
 	int material_is_model;
 	float material_relief[3];
-	int material_pt_native;
-	float material_pt_curated[4];
-	float material_pt_scenery_ground[4];
 	/* the uniforms uploaded have the VR effects' views (effect_views: 1,
 	the eyes'; 2, a flat screen's one), for
 	the projection as it is; and the views, made for the projection, the
@@ -587,6 +533,7 @@ static struct
 {
 	struct stream_pipeline *entries;
 	struct xgpu_stream_pipeline_define *definitions;
+	int prepare_variant;
 } pt_linear;
 
 static int pt_linear_tables(void)
@@ -744,7 +691,7 @@ static struct
 	model's fog, M3: lt/material_draw.frag's fog, which the compose applies,
 	xgpu_vulkan_stream_material_fog) */
 	struct xgpu_vulkan_image *targets[4];
-	struct stream_pipeline *entries, *matte_entries;
+	struct stream_pipeline *entries;
 	struct xgpu_stream_pipeline_define *definitions;
 	struct stream_pipeline *drawing;
 	VkShaderModule fragment;
@@ -770,15 +717,11 @@ static struct
 	/* (a model's fragment shader, M2: lt/material_draw.frag's MODEL; opaque Early-Z variants
 	without discard for non-alpha-tested BSP & model draws; the one the draw being made takes) */
 	VkShaderModule fragment_model, fragment_opaque, fragment_model_opaque, fragment_drawn;
-	VkShaderModule fragment_pt, fragment_model_pt, fragment_opaque_pt, fragment_model_opaque_pt;
 	/* (the two with the check's outputs, lt/material_draw.frag's CHECK:
 	checking, the attachments at 6 and 7 bound; and whether the pipelines
 	made were made checking, check_made) */
 	VkShaderModule fragment_check, fragment_model_check;
-	int check_made, pt_native_made;
-	int pt_matte_bsp;
-	float pt_curated[4];
-	float pt_scenery_ground[4];
+	int check_made;
 	/* the light pass's inputs and guides as the material draws write them
 	(lt/material_draw.frag's inputs and guides: RGBA32Uint, the pre-pass's
 	size), beside the twins' (HALO_LT_MATERIAL_CHECK compares them word for
@@ -884,30 +827,10 @@ static struct
 	lighting and occlusion's light, the report's list of the surfaces the
 	material pass does not evaluate) */
 	uint32_t *untagged;
-	/* (Wave Next-B: Mode 0 hardware raster single-skinning straight from hit_skinned / hit_skinned_prev) */
-	VkShaderModule vertex_skinned;
-	int single_skin, single_skin_logged, skinned_active;
-	struct xgpu_vulkan_rt_skinned_part_info skinned_part;
-	uint32_t skinned_minimum;
-	/* (Layer 1 & Layer 3: Mode 0 displaced BSP terrain & 3D micro-clutter) */
-	VkShaderModule vertex_terrain, vertex_clutter, fragment_clutter;
-	int terrain_active;
-	struct xgpu_terrain_draw_group terrain_draw;
-	uint8_t terrain_drawn_mask[XGPU_TERRAIN_MAX_GROUPS];
-	int clutter_cam_valid, clutter_drawn, clutter_prepared;
-	double clutter_time_origin;
-	float clutter_proj[4][4];
-	float clutter_prev_proj[4][4];
-	float clutter_sc_scale[4];
-	float clutter_sc_offset[4];
-	float clutter_viewport_scale[4];
-	float clutter_viewport_offset[4];
-	float clutter_screen_offset;
-	struct xgpu_vulkan_dynamic_state clutter_dynamic;
 	/* (and each structure material's draws this frame: its lightmap
 	passes' twins with inputs, as occluders, none; its material draws) */
 	uint32_t (*counted)[4];
-} material = { .check = -1, .masking_drawn = -1, .single_skin = -1 };
+} material = { .check = -1, .masking_drawn = -1 };
 static int fog_screen_depth_cleared;
 
 /* Forward glass's own reflections (xgpu.h's XGPU_RT_REFLECTION_GLASS), with
@@ -3810,23 +3733,6 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 		stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_MATERIAL;
 		stream.uniforms_dirty = 1;
 	}
-	{
-		int pt_native_cur = material.making && prepass.pt_native;
-
-		if (pt_native_cur != stream.material_pt_native ||
-			(pt_native_cur && (memcmp(material.pt_curated, stream.material_pt_curated, sizeof(material.pt_curated)) != 0 ||
-				memcmp(material.pt_scenery_ground, stream.material_pt_scenery_ground, sizeof(material.pt_scenery_ground)) != 0)))
-		{
-			stream.material_pt_native = pt_native_cur;
-			if (pt_native_cur)
-			{
-				memcpy(stream.material_pt_curated, material.pt_curated, sizeof(stream.material_pt_curated));
-				memcpy(stream.material_pt_scenery_ground, material.pt_scenery_ground, sizeof(stream.material_pt_scenery_ground));
-			}
-			stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_LIGHTS;
-			stream.uniforms_dirty = 1;
-		}
-	}
 	if (!stream.made_valid || stream.made_is_sky_draw != is_sky_draw ||
 		(!is_sky_draw && stream.made_rt_eval_frame_at != rt_eval_frame_at))
 	{
@@ -3968,11 +3874,6 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 			/* the per-pixel lighting's lights: vertex constants (xgpu_backend.h) */
 			for (light = 0; light < XGPU_MODEL_LIGHT_COUNT; light++)
 				memcpy(to->model_lights[light], stream.constants[XGPU_MODEL_LIGHT_REGISTER(light)], sizeof(to->model_lights[0]));
-			if (stream.material_pt_native)
-			{
-				memcpy(to->model_lights[0], stream.material_pt_curated, sizeof(to->model_lights[0]));
-				memcpy(to->model_lights[1], stream.material_pt_scenery_ground, sizeof(to->model_lights[1]));
-			}
 		}
 		stream.uniforms_effect = 0;
 		if (effect)
@@ -4539,9 +4440,15 @@ static uint8_t pt_linear_mode_for_draw(int sky_planet)
 	int reads_linear_target = 0, s, hdr_blends;
 	uint8_t b_on, b_op, b_src, b_dst;
 
-	if (!stream.pt_linear_3d || stream.preparing || prepass.drawing || material.drawing ||
-		material.check_drawing || decal.drawing || glass.drawing || sky.capturing || sky_planet ||
-		!stream.definition)
+	if (stream.preparing)
+	{
+		if (!pt_linear.prepare_variant)
+			return XGPU_SPIRV_LINEAR_NONE;
+	}
+	else if (!stream.pt_linear_3d)
+		return XGPU_SPIRV_LINEAR_NONE;
+	if (prepass.drawing || material.drawing || material.check_drawing || decal.drawing ||
+		glass.drawing || sky.capturing || sky_planet || !stream.definition)
 		return XGPU_SPIRV_LINEAR_NONE;
 	color_target = target_get(stream.color);
 	if (!color_target || color_target->depth || !color_target->image)
@@ -4552,7 +4459,7 @@ static uint8_t pt_linear_mode_for_draw(int sky_planet)
 		{
 			struct stream_target *src = target_get(stream.stages[s].stage.target);
 
-			if (src && src->pt_linear)
+			if (src && (stream.preparing ? (!src->depth && src->format == XGPU_VULKAN_FORMAT_RGBA16F) : src->pt_linear))
 			{
 				reads_linear_target = 1;
 				break;
@@ -4561,16 +4468,18 @@ static uint8_t pt_linear_mode_for_draw(int sky_planet)
 	}
 	if (color_target->format != XGPU_VULKAN_FORMAT_RGBA16F)
 	{
-		color_target->pt_linear = 0;
+		if (!stream.preparing)
+			color_target->pt_linear = 0;
 		/* Active camo step 1: copying linear HDR primary target into 8-bit scratch target. */
 		return reads_linear_target ? XGPU_SPIRV_LINEAR_ENCODE : XGPU_SPIRV_LINEAR_NONE;
 	}
 	if (reads_linear_target)
 	{
-		color_target->pt_linear = 1;
+		if (!stream.preparing)
+			color_target->pt_linear = 1;
 		return XGPU_SPIRV_LINEAR_SCREEN;
 	}
-	if (!color_target->pt_linear)
+	if (!stream.preparing && !color_target->pt_linear)
 		return XGPU_SPIRV_LINEAR_NONE;
 	key = &stream.definition->key;
 	hdr_blends = stream.capabilities.color_read && XGPU_HDR_SHADER_BLENDS(key->pixel.hdr) &&
@@ -4579,13 +4488,13 @@ static uint8_t pt_linear_mode_for_draw(int sky_planet)
 	b_op = hdr_blends ? (uint8_t)XGPU_HDR_BLEND_OPERATION(key->pixel.hdr) : stream.pipeline.blend_operation;
 	b_src = hdr_blends ? (uint8_t)XGPU_HDR_BLEND_SOURCE(key->pixel.hdr) : stream.pipeline.blend_source;
 	b_dst = hdr_blends ? (uint8_t)XGPU_HDR_BLEND_DESTINATION(key->pixel.hdr) : stream.pipeline.blend_destination;
-	if (b_on && b_op == XGPU_BLEND_ADD)
-	{
-		if (b_src == XGPU_BLEND_DESTINATION_COLOR && b_dst == XGPU_BLEND_SOURCE_COLOR)
-			return XGPU_SPIRV_LINEAR_DOUBLE_MUL;
-		if (b_src == XGPU_BLEND_ONE && b_dst == XGPU_BLEND_ONE_MINUS_SOURCE_ALPHA)
-			return XGPU_SPIRV_LINEAR_PREMULT;
-	}
+	if (b_on && b_op == XGPU_BLEND_ADD &&
+		b_src == XGPU_BLEND_DESTINATION_COLOR && b_dst == XGPU_BLEND_SOURCE_COLOR)
+		return XGPU_SPIRV_LINEAR_DOUBLE_MUL;
+	/* Halo's alpha_multiply_add (ONE, ONE_MINUS_SOURCE_ALPHA) adds an sRGB RGB
+	 * reflection/glow while attenuating the destination by an independent alpha
+	 * mask (e.g. a10 cryo glass: smooth cubemap RGB + 4-bit DXT3 smudge alpha).
+	 * Linearize RGB directly with pow(rgb, 2.2) instead of un-premultiplying by a. */
 	return XGPU_SPIRV_LINEAR_RGB;
 }
 
@@ -4610,7 +4519,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		return 1;
 	/* (a map prepared with display.temporal_aa on: an object's draw's
 	variant into the motion too, as the window's objects draw in play) */
-	if (stream.preparing && motion.preparing && !prepass.drawing && !motion.prepare_variant)
+	if (stream.preparing && motion.preparing && !prepass.drawing && !motion.prepare_variant &&
+		!pt_linear.prepare_variant && !material.drawing && !decal.drawing && !sky.capturing && !sky.early_z)
 	{
 		motion.prepare_variant = 1;
 		(void)draw_pipeline(input, apart);
@@ -4635,6 +4545,49 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		stream.uniforms.material[0] >= 16384.0f &&
 		(((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x4000u) != 0u &&
 		sky_planet_ready();
+	/* Wave 4E: prepare Pure Linear HDR 3D transparent pipeline variants during map
+	enumeration so forward transparents, particles, grenades and shields never miss in play. */
+	if (stream.preparing && !pt_linear.prepare_variant && !motion.prepare_variant &&
+		!prepass.drawing && !material.drawing && !material.check_drawing &&
+		!decal.drawing && !glass.drawing && !sky.capturing && !sky.early_z &&
+		!sky.layer_preparing && !material.masking && !sky_planet &&
+		sky.category != SKY_CATEGORY && sky.category != SKY_LIGHT_CATEGORY &&
+		xgpu_vulkan_pt_on() && xgpu_vulkan_rt_has_structure() && !(material.check > 0))
+	{
+		struct stream_target *ct = target_get(stream.color);
+		int can_linear = 0;
+
+		if (ct && !ct->depth && ct->image)
+		{
+			if (ct->format == XGPU_VULKAN_FORMAT_RGBA16F &&
+				stream.pipeline.depth_format != XGPU_VULKAN_FORMAT_NONE)
+				can_linear = 1;
+			else
+			{
+				int s;
+
+				for (s = 0; s < 4; s++)
+				{
+					if (stream.stages[s].stage.source == _source_target)
+					{
+						struct stream_target *src = target_get(stream.stages[s].stage.target);
+
+						if (src && !src->depth && src->format == XGPU_VULKAN_FORMAT_RGBA16F)
+						{
+							can_linear = 1;
+							break;
+						}
+					}
+				}
+			}
+		}
+		if (can_linear)
+		{
+			pt_linear.prepare_variant = 1;
+			(void)draw_pipeline(input, apart);
+			pt_linear.prepare_variant = 0;
+		}
+	}
 	if (sky_planet && stream.preparing && sky.planet_bake_fragment && sky.planet_sample_fragment &&
 		sky.planet_bake_vertex)
 	{
@@ -4845,14 +4798,12 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		entry->pixel_shader = decal.blood_fragment;
 	else if (sky_planet)
 		entry->pixel_shader = sky_planet_baked ? sky.planet_sample_fragment : sky.planet_fragment;
-	pipeline.vertex_shader = material.terrain_active ? material.vertex_terrain :
-		(material.skinned_active ? material.vertex_skinned : entry->vertex_shader);
+	pipeline.vertex_shader = entry->vertex_shader;
 	pipeline.pixel_shader = entry->pixel_shader;
-	pipeline.primitive_class = material.terrain_active ? XGPU_VULKAN_CLASS_TRIANGLES : primitive_class(input->primitive);
+	pipeline.primitive_class = primitive_class(input->primitive);
 	memset(&draw, 0, sizeof(draw));
 	{
-		uint16_t inputs_mask = material.terrain_active ? 0u :
-			(material.skinned_active ? (uint16_t)(1u << 4) : entry->inputs);
+		uint16_t inputs_mask = entry->inputs;
 
 		for (index = 0; index < 16; index++)
 		{
@@ -4977,44 +4928,29 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		{
 			int fog_needed = material_fog_needed();
 
-			if (stream.preparing ? (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer_wanted() && !(material.check > 0)) : prepass.pt_native)
+			/* (an occluder's guides unwritten, as its twin's; when fog MRT is bound
+			under PT, BSP draws leave the unused 6th RGBA16F attachment unwritten via
+			colorWriteMask = 0 while model draws keep writing it for ui.map's
+			no-lattice model_still_light) */
+			pipeline.extra_unwritten = ((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) ? 1u << 2 : 0;
+			if (fog_needed && !material.is_model && xgpu_vulkan_pt_on() && !(material.check > 0) && pt_fast_path_on())
+				pipeline.extra_unwritten |= 1u << 3;
+			pipeline.motion_format = material_specular_format();
+			pipeline.motion_mask = 15;
+			memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
+			pipeline.extra_formats[0] = material_emission_format();
+			/* (the light pass's inputs and guides) */
+			pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+			pipeline.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+			/* (a model's fog: the compose's; omitted in PT gameplay so colorAttachmentCount shrinks from 6 to 5) */
+			if (fog_needed)
+				pipeline.extra_formats[3] = XGPU_VULKAN_FORMAT_RGBA16F;
+			/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too, and the
+			pixel's class) */
+			if (material.check > 0)
 			{
-				/* Wave 64: 4-MRT PT-native layout: loc 0 diffuse_albedo, loc 1 emission,
-				 * loc 2 DI_SURF (channel-aligned with inputs), loc 3 PT_MAT (colorWriteMask = 0
-				 * on matte static BSP draws and occluders -> 24 B/px prepass write BW!). */
-				pipeline.extra_unwritten = (((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) || material.pt_matte_bsp) ? (1u << 1) : 0u;
-				pipeline.motion_format = material_emission_format();
-				pipeline.motion_mask = 15;
-				memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
-				pipeline.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-				pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-			}
-			else
-			{
-				/* (an occluder's guides unwritten, as its twin's; when fog MRT is bound
-				under PT, BSP draws leave the unused 6th RGBA16F attachment unwritten via
-				colorWriteMask = 0 while model draws keep writing it for ui.map's
-				no-lattice model_still_light) */
-				pipeline.extra_unwritten = ((unsigned)material.flags & MATERIAL_FLAG_OCCLUDER) ? 1u << 2 : 0;
-				if (fog_needed && !material.is_model && xgpu_vulkan_pt_on() && !(material.check > 0) && pt_fast_path_on())
-					pipeline.extra_unwritten |= 1u << 3;
-				pipeline.motion_format = material_specular_format();
-				pipeline.motion_mask = 15;
-				memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
-				pipeline.extra_formats[0] = material_emission_format();
-				/* (the light pass's inputs and guides) */
-				pipeline.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-				pipeline.extra_formats[2] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-				/* (a model's fog: the compose's; omitted in PT gameplay so colorAttachmentCount shrinks from 6 to 5) */
-				if (fog_needed)
-					pipeline.extra_formats[3] = XGPU_VULKAN_FORMAT_RGBA16F;
-				/* (HALO_LT_MATERIAL_CHECK: the evaluation's T and M too, and the
-				pixel's class) */
-				if (material.check > 0)
-				{
-					pipeline.extra_formats[4] = XGPU_VULKAN_FORMAT_RGBA16F;
-					pipeline.extra_formats[5] = XGPU_VULKAN_FORMAT_RGBA16F;
-				}
+				pipeline.extra_formats[4] = XGPU_VULKAN_FORMAT_RGBA16F;
+				pipeline.extra_formats[5] = XGPU_VULKAN_FORMAT_RGBA16F;
 			}
 		}
 	}
@@ -5115,8 +5051,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 				(void)xgpu_vulkan_pipeline_prepare(&sample_pipe);
 			}
 		}
-		else if (stream.world_now || frames_fixed() || sky_planet || sky.early_z || decal.blood_drawing ||
-			material.terrain_active || pt_linear_mode != XGPU_SPIRV_LINEAR_NONE)
+		else if (stream.world_now || frames_fixed() || sky_planet || sky.early_z || decal.blood_drawing)
 			draw.pipeline = xgpu_vulkan_pipeline(&pipeline);
 		else if (apart)
 			draw.pipeline = xgpu_vulkan_pipeline_ready(&pipeline);
@@ -5135,6 +5070,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	}
 	if (stream.preparing)
 	{
+		if (pt_linear.prepare_variant)
+			return 1;
 		/* Preparation needs the pipeline and resident textures. Transient
 		vertex and uniform uploads cannot survive until play, and drawing
 		the enumeration does not make either resource more ready. */
@@ -5158,9 +5095,9 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		prepass_motion_depth_snapshot();
 	if (motion_writes && motion.drawn_dirty && !motion_drawn_flush())
 		return 1;
-	draw.topology = material.terrain_active ? XGPU_VULKAN_TOPOLOGY_TRIANGLES : primitive_topology(input->primitive);
-	draw.count = material.terrain_active ? material.terrain_draw.vertex_count : input->count;
-	draw.vertex_offset = material.terrain_active ? 0 : input->vertex_offset;
+	draw.topology = primitive_topology(input->primitive);
+	draw.count = input->count;
+	draw.vertex_offset = input->vertex_offset;
 	/* everything the draw reads of the ring in the same submission: an
 	upload that submits the recording to make room begins them again */
 	for (attempt = 0; attempt < 3; attempt++)
@@ -5267,75 +5204,21 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			}
 			memcpy(to, input->values, 16 * 16);
 		}
-		if (!material.terrain_active && !indices_upload(input, &draw))
+		if (!indices_upload(input, &draw))
 		{
 			preparation_end(2, traced);
 			return 1;
 		}
 		/* (display.temporal_aa: a writer's registers, this frame's and the
-		frame before's, 384: its own upload, never the others'; Wave Next-B:
-		single-skinned models upload only 320 bytes instead of 6,144 bytes;
-		Layer 1: displaced terrain uploads 224 bytes) */
+		frame before's, 384: its own upload, never the others') */
 		if (previous_constants)
 		{
-			if (material.terrain_active)
+			if (!constants_both_update(entry, serial))
 			{
-				struct material_terrain_constants *tc = (struct material_terrain_constants *)
-					stream_upload((uint32_t)sizeof(*tc), 256, &previous_range);
-
-				if (!tc)
-				{
-					preparation_end(2, traced);
-					return 1;
-				}
-				memcpy(tc->proj, stream.constants[0], sizeof(tc->proj));
-				memcpy(tc->prev_proj,
-					motion.on ? stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS] : stream.constants[0],
-					sizeof(tc->prev_proj));
-				memcpy(tc->sc_scale, stream.constants[SCREEN_CONVERSION], sizeof(tc->sc_scale));
-				memcpy(tc->sc_offset, stream.constants[SCREEN_CONVERSION + 1], sizeof(tc->sc_offset));
-				memcpy(tc->tex_xform, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 84], sizeof(tc->tex_xform));
-				tc->meta[0] = material.terrain_draw.corners_word;
-				tc->meta[1] = material.terrain_draw.positions_word;
-				tc->meta[2] = material.terrain_draw.attributes_word;
-				tc->meta[3] = material.terrain_draw.max_vertex_index;
+				preparation_end(2, traced);
+				return 1;
 			}
-			else if (material.skinned_active)
-			{
-				struct material_skinned_constants *sc = (struct material_skinned_constants *)
-					stream_upload((uint32_t)sizeof(*sc), 256, &previous_range);
-
-				if (!sc)
-				{
-					preparation_end(2, traced);
-					return 1;
-				}
-				memcpy(sc->proj, stream.constants[0], sizeof(sc->proj));
-				memcpy(sc->prev_proj,
-					motion.on ? stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS] : stream.constants[0],
-					sizeof(sc->prev_proj));
-				memcpy(sc->sc_scale, stream.constants[SCREEN_CONVERSION], sizeof(sc->sc_scale));
-				memcpy(sc->sc_offset, stream.constants[SCREEN_CONVERSION + 1], sizeof(sc->sc_offset));
-				memcpy(sc->uv_u, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 83], sizeof(sc->uv_u));
-				memcpy(sc->uv_v, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 82], sizeof(sc->uv_v));
-				memcpy(sc->uv_detail_flip, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 84], sizeof(sc->uv_detail_flip));
-				memcpy(sc->curr_root, material.skinned_part.curr_root_transform, sizeof(sc->curr_root));
-				memcpy(sc->prev_root, material.skinned_part.prev_root_transform, sizeof(sc->prev_root));
-				sc->skin_meta[0] = material.skinned_part.skin_base_word +
-					material.skinned_minimum * XGPU_SPIRV_RT_SKIN_OUT_WORDS;
-				sc->skin_meta[1] = material.skinned_part.vertex_count - material.skinned_minimum - 1u;
-				sc->skin_meta[2] = material.skinned_part.prev_valid ? 1u : 0u;
-				sc->skin_meta[3] = 0u;
-			}
-			else
-			{
-				if (!constants_both_update(entry, serial))
-				{
-					preparation_end(2, traced);
-					return 1;
-				}
-				previous_range = stream.constants_both_range;
-			}
+			previous_range = stream.constants_both_range;
 		}
 		preparation_end(2, traced);
 		if (serial == xgpu_vulkan_serial())
@@ -6066,17 +5949,6 @@ static int pt_primary_active(void)
 		xgpu_vulkan_rt_has_structure() && material.replaces && !(material.check > 0);
 }
 
-static int material_single_skin_on(void)
-{
-	if (material.single_skin < 0)
-	{
-		const char *env = getenv("HALO_PT_SINGLE_SKIN");
-
-		material.single_skin = !(env && *env && atoi(env) == 0);
-	}
-	return material.single_skin;
-}
-
 /* (M7) a map prepared with the material pass in the twins' place: a draw
 of the view the pre-pass finds (prepass.twins: the primary view's span,
 whose structure the compose lights in play) */
@@ -6236,8 +6108,6 @@ static void sky_capture(const struct draw_input *input);
 static void sky_deferred_begin(void);
 static void sky_deferred_end(void);
 static void decal_run_end(void);
-static void stream_gbuffer_prepare_host_geometry(void);
-static void stream_gbuffer_flush_host_geometry(const struct xgpu_world_ao_pass *pass);
 static void stream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass);
 
 static void sky_deferred_begin(void)
@@ -6250,10 +6120,6 @@ static void sky_deferred_begin(void)
 	decal_run_end();
 	if (material.bound)
 	{
-		/* Explicit first-class G-buffer close boundary: flush host-generated 3D terrain clutter
-		 * into the open 4-MRT G-buffer before closing material.bound so deferred Early-Z sky
-		 * rejects pixels behind horizon grass and stream order changes can never drop clutter. */
-		stream_gbuffer_flush_host_geometry(NULL);
 		coalesced_draw_flush();
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 		material.bound = 0;
@@ -6603,6 +6469,11 @@ static void draw_input(const struct draw_input *input)
 	if (sky.category != SKY_CATEGORY && sky.category != SKY_LIGHT_CATEGORY && material_preparing() &&
 		(int)(stream.uniforms.material[1] + 0.5f) == (int)XGPU_WORLD_RT_PASS_DIFFUSE_TEXTURE)
 	{
+		if (pt_primary_active())
+		{
+			textures_bind();
+			return;
+		}
 		float saved_m0 = stream.uniforms.material[0], saved_m2 = stream.uniforms.material[2];
 		uint8_t saved_cull = stream.pipeline.cull;
 
@@ -6689,6 +6560,20 @@ static int compose_prepare(const struct draw_input *input)
 	twin = *definition;
 	if (!xgpu_stream_world_ao_twin(&twin))
 		return 0;
+	if (pt_primary_active() &&
+		(MATERIAL_KIND() == MATERIAL_KIND_MODEL || xgpu_vulkan_lt2_primary_mode() == 2))
+	{
+		textures_bind();
+		if (debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn) ||
+			!skip_model_motion_replay() ||
+			(MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON && !skip_fp_motion_replay()))
+		{
+			material.masking = 1;
+			(void)draw_pipeline(input, 0);
+			material.masking = 0;
+		}
+		return material_preparing() && material_model_drawn(definition);
+	}
 	(void)material_draw(input);
 	material.masking = 1;
 	(void)draw_pipeline(input, 0);
@@ -8057,7 +7942,8 @@ static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
 {
 	int mode = decal.making;
 	int pt_native_decal = stream.preparing ?
-		(xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer_wanted() && !(material.check > 0)) :
+		(xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer_wanted() && !(material.check > 0) &&
+			xgpu_vulkan_lt2_primary_mode() == 2 && pt_fast_path_on() && xgpu_vulkan_rt_has_structure()) :
 		(prepass.pt_native || !material.targets[1]);
 	uint8_t window_format = pipeline->color_format;
 
@@ -8575,7 +8461,12 @@ static void draw_walk(const struct draw_input *input)
 	if (MATERIAL_TAGGED() && MATERIAL_KIND() == MATERIAL_KIND_STRUCTURE)
 	{
 		if (stream.preparing)
-			(void)material_draw(input);
+		{
+			if (pt_primary_active())
+				textures_bind();
+			else
+				(void)material_draw(input);
+		}
 		return;
 	}
 	if (!stand_in || !definition || !world_definition(definition) || !stream.definitions[stand_in])
@@ -11153,28 +11044,6 @@ static float material_flags(const struct xgpu_stream_pipeline_define *definition
 	return (float)flags;
 }
 
-static void terrain_clutter_pipeline_desc(struct xgpu_vulkan_pipeline_description *pipe)
-{
-	memset(pipe, 0, sizeof(*pipe));
-	pipe->vertex_shader = material.vertex_clutter;
-	pipe->pixel_shader = material.fragment_clutter;
-	pipe->primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
-	pipe->cull = 0; /* two-sided for 3D grass blades */
-	pipe->color_format = material_diffuse_format();
-	pipe->color_mask = 15;
-	pipe->motion_format = material_emission_format();
-	pipe->motion_mask = 15;
-	pipe->extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-	pipe->extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-	pipe->extra_unwritten = 0u;
-	pipe->depth_format = XGPU_VULKAN_FORMAT_D24S8;
-	pipe->depth_test = 1;
-	pipe->depth_write = 1;
-	pipe->depth_function = XGPU_COMPARE_LESS_EQUAL;
-	pipe->samples = 1;
-	pipe->layout_kind = XGPU_VULKAN_LAYOUT_HOST_PASS;
-}
-
 /* a draw of the material pass's (its uniforms' material[0]: the game's
 structure_render_materials) drawn as its material's evaluation; nonzero
 where it was one (drawn or not) */
@@ -11189,39 +11058,30 @@ static int material_draw(const struct draw_input *input)
 
 	if (!MATERIAL_TAGGED() || MATERIAL_KIND() == MATERIAL_KIND_LIGHTMAP)
 		return 0;
-	if (!xgpu_vulkan_lt_mode() || !id || id >= XGPU_STREAM_PIPELINES || !definition || material.failed)
+	if (!xgpu_vulkan_lt_mode() || !id || id >= XGPU_STREAM_PIPELINES || !definition || material.failed ||
+		(!stream.preparing && prepass.pt_native))
 		return 1;
 	if (!material.definitions)
 	{
 		material.definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.definitions));
 		material.entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.entries));
-		material.matte_entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.matte_entries));
 		material.check_entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.check_entries));
 		material.check_definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*material.check_definitions));
 		material.fragment = xgpu_vulkan_lt_kernel("material_draw.frag");
 		material.fragment_model = xgpu_vulkan_lt_kernel("material_draw_model.frag");
 		material.fragment_opaque = xgpu_vulkan_lt_kernel("material_draw_opaque.frag");
 		material.fragment_model_opaque = xgpu_vulkan_lt_kernel("material_draw_model_opaque.frag");
-		material.fragment_pt = xgpu_vulkan_lt_kernel("material_draw_pt.frag");
-		material.fragment_model_pt = xgpu_vulkan_lt_kernel("material_draw_model_pt.frag");
-		material.fragment_opaque_pt = xgpu_vulkan_lt_kernel("material_draw_opaque_pt.frag");
-		material.fragment_model_opaque_pt = xgpu_vulkan_lt_kernel("material_draw_model_opaque_pt.frag");
-		material.vertex_skinned = xgpu_vulkan_lt_kernel("material_skinned.vert");
-		material.vertex_terrain = xgpu_vulkan_lt2_kernel("material_terrain.vert");
-		material.vertex_clutter = xgpu_vulkan_lt2_kernel("terrain_clutter.vert");
-		material.fragment_clutter = xgpu_vulkan_lt2_kernel("terrain_clutter.frag");
 		material.fragment_check = xgpu_vulkan_lt_kernel("material_draw_check.frag");
 		material.fragment_model_check = xgpu_vulkan_lt_kernel("material_draw_model_check.frag");
 		material.check_made = material.check > 0;
-		material.pt_native_made = prepass.pt_native;
-		if (!material.definitions || !material.entries || !material.matte_entries || !material.check_entries || !material.check_definitions ||
+		if (!material.definitions || !material.entries || !material.check_entries || !material.check_definitions ||
 			!material.fragment || !material.fragment_model || !material.fragment_check || !material.fragment_model_check)
 		{
 			material.failed = 1;
 			return 1;
 		}
 	}
-	if (!stream.preparing && (!material.targets[0] || (!prepass.pt_native && !material.targets[1]) || !material.targets[2] ||
+	if (!stream.preparing && (!material.targets[0] || !material.targets[1] || !material.targets[2] ||
 		(material_fog_needed() && !material.targets[3]) ||
 		(material.replaces ? !prepass.inputs || !prepass.guides : !material.words[0] || !material.words[1])))
 		return 1;
@@ -11229,97 +11089,18 @@ static int material_draw(const struct draw_input *input)
 	the world's normal, binormal, tangent and position; a model's lit as
 	it is, its light and reflection's tint its vertex colours) */
 	model = MATERIAL_KIND() == MATERIAL_KIND_MODEL || MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON;
-	/* (the check or PT-native MRT layout toggled: every pipeline made again) */
-	int pt_native_use = stream.preparing
-		? (xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer_wanted() && !(material.check > 0))
-		: prepass.pt_native;
-	if (material.check_made != (material.check > 0) || material.pt_native_made != pt_native_use)
+	/* (the check toggled: every pipeline made again) */
+	if (material.check_made != (material.check > 0))
 	{
 		material.check_made = material.check > 0;
-		material.pt_native_made = pt_native_use;
 		memset(material.entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.entries));
-		memset(material.matte_entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.matte_entries));
 		memset(material.check_entries, 0, XGPU_STREAM_PIPELINES * sizeof(*material.check_entries));
 		memset(material.definitions, 0, XGPU_STREAM_PIPELINES * sizeof(*material.definitions));
 	}
 	gen = stream.pipeline_gen[id];
 	if (!gen)
 		gen = stream.pipeline_gen[id] = 1;
-	int terrain_group = -1;
-	struct xgpu_terrain_draw_group terrain_info;
-	memset(&terrain_info, 0, sizeof(terrain_info));
-	{
-		uint32_t mat_idx = stream.uniforms.material[0] >= 0.5f ? (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u : UINT32_MAX;
-		uint32_t mat_set = 0u;
-		float cur_r = -1.0f, cur_refl = -1.0f;
-
-		material.pt_matte_bsp = 0;
-		if (prepass.pt_native && !stream.preparing)
-		{
-			uint32_t pt_flags = xgpu_vulkan_lt2_pt_native_flags();
-			uint32_t sc_prof = 0u;
-			uint32_t sc_fam = (mat_idx != UINT32_MAX) ? xgpu_vulkan_lt2_material_scenery(mat_idx, &sc_prof) : 0u;
-
-			if (!model && !material.clutter_cam_valid && MATERIAL_KIND() == MATERIAL_KIND_STRUCTURE)
-			{
-				memcpy(material.clutter_proj, stream.constants[0], sizeof(material.clutter_proj));
-				memcpy(material.clutter_prev_proj,
-					motion.on ? stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS] : stream.constants[0],
-					sizeof(material.clutter_prev_proj));
-				memcpy(material.clutter_sc_scale, stream.constants[SCREEN_CONVERSION], sizeof(material.clutter_sc_scale));
-				memcpy(material.clutter_sc_offset, stream.constants[SCREEN_CONVERSION + 1], sizeof(material.clutter_sc_offset));
-				memcpy(material.clutter_viewport_scale, stream.uniforms.viewport_scale, sizeof(material.clutter_viewport_scale));
-				memcpy(material.clutter_viewport_offset, stream.uniforms.viewport_offset, sizeof(material.clutter_viewport_offset));
-				material.clutter_screen_offset = stream.uniforms.screen_offset;
-				material.clutter_dynamic = stream.dynamic;
-				material.clutter_cam_valid = 1;
-			}
-			if (!model && mat_idx != UINT32_MAX && material.replaces && !pt_primary_active() &&
-				!(material.check > 0) && !material_fog_needed() && material.vertex_terrain &&
-				xgpu_vulkan_terrain_enabled())
-			{
-				terrain_group = xgpu_vulkan_terrain_group_for_material(mat_idx, &terrain_info);
-				if (terrain_group >= 0 && material.terrain_drawn_mask[terrain_group])
-					return 1;
-			}
-			if (mat_idx != UINT32_MAX)
-				mat_set = xgpu_vulkan_lt2_material_pt_info(mat_idx, &cur_r, &cur_refl);
-			pt_flags |= ((sc_fam & XGPU_SCENERY_FAMILY_MASK) << XGPU_SCENERY_FAMILY_SHIFT) |
-				((sc_prof & XGPU_SCENERY_PROFILE_MASK) << XGPU_SCENERY_PROFILE_SHIFT);
-			material.pt_curated[0] = cur_r;
-			material.pt_curated[1] = cur_refl;
-			memcpy(&material.pt_curated[2], &mat_set, sizeof(mat_set));
-			memcpy(&material.pt_curated[3], &pt_flags, sizeof(pt_flags));
-			if (sc_fam == XGPU_SCENERY_FAMILY_ROCK)
-			{
-				uint32_t key_lo = stream.uniforms.material[3] >= 0.5f ?
-					((uint32_t)(stream.uniforms.material[3] + 0.5f) & 0xFFFFu) : 0u;
-				uint32_t key_hi = stream.uniforms.material[7] >= 0.5f ?
-					((uint32_t)(stream.uniforms.material[7] + 0.5f) & 0xFFFFu) : 0u;
-				uint32_t obj_key = key_lo | (key_hi << 16u);
-
-				xgpu_vulkan_scenery_ground_plane(obj_key, material.pt_scenery_ground);
-			}
-			else
-			{
-				material.pt_scenery_ground[0] = 0.0f;
-				material.pt_scenery_ground[1] = 0.0f;
-				material.pt_scenery_ground[2] = -1.0e6f;
-				material.pt_scenery_ground[3] = 0.0f;
-			}
-			if (!model && mat_idx != UINT32_MAX)
-			{
-				uint32_t cls = xgpu_vulkan_rt_material_class(mat_idx);
-
-				/* Never mask out guides/PT_MAT on procedural/displaced terrain or cliff surfaces */
-				if (sc_fam != XGPU_SCENERY_FAMILY_TERRAIN && sc_fam != XGPU_SCENERY_FAMILY_CLIFF &&
-					terrain_group < 0 &&
-					!(cls & ((1u << 19) | (1u << 21))) && !(mat_set & ((1u << 4) | (1u << 9))))
-					material.pt_matte_bsp = 1;
-			}
-		}
-	}
-	entry = (pt_native_use && material.pt_matte_bsp) ? &material.matte_entries[id] : &material.entries[id];
+	entry = &material.entries[id];
 	if (entry->defined_gen != gen || entry->defined_model != (uint8_t)model)
 	{
 		struct xgpu_stream_pipeline_define lit = *definition;
@@ -11367,19 +11148,10 @@ static int material_draw(const struct draw_input *input)
 			uint32_t midx = stream.uniforms.material[0] >= 0.5f ? (uint32_t)(stream.uniforms.material[0] + 0.5f) - 1u : UINT32_MAX;
 			alpha_tested = midx == UINT32_MAX || xgpu_vulkan_rt_material_alpha_tested(midx);
 		}
-		if (pt_native_use && material.fragment_pt && material.fragment_model_pt)
-		{
-			material.fragment_drawn = (!alpha_tested && (model ? material.fragment_model_opaque_pt : material.fragment_opaque_pt)) ?
-				(model ? material.fragment_model_opaque_pt : material.fragment_opaque_pt) :
-				(model ? material.fragment_model_pt : material.fragment_pt);
-		}
-		else
-		{
-			material.fragment_drawn = material.check > 0 ? (model ? material.fragment_model_check : material.fragment_check) :
-				(!alpha_tested && (model ? material.fragment_model_opaque : material.fragment_opaque)) ?
-					(model ? material.fragment_model_opaque : material.fragment_opaque) :
-					(model ? material.fragment_model : material.fragment);
-		}
+		material.fragment_drawn = material.check > 0 ? (model ? material.fragment_model_check : material.fragment_check) :
+			(!alpha_tested && (model ? material.fragment_model_opaque : material.fragment_opaque)) ?
+				(model ? material.fragment_model_opaque : material.fragment_opaque) :
+				(model ? material.fragment_model : material.fragment);
 	}
 	if (!stream.preparing)
 		material_bind(1);
@@ -11423,54 +11195,6 @@ static int material_draw(const struct draw_input *input)
 	if (!stream.preparing)
 		material.drawn = 1;
 	stream.definition = &material.definitions[id];
-	/* Wave Next-B: Mode 0 hardware raster single-skinning straight from hit_skinned / hit_skinned_prev */
-	material.skinned_active = 0;
-	material.skinned_minimum = 0;
-	if (!stream.preparing && material_single_skin_on() && material.vertex_skinned &&
-		model && MATERIAL_KIND() == MATERIAL_KIND_MODEL && prepass.pt_native &&
-		material.replaces && !pt_primary_active() && !(material.check > 0) &&
-		!material_fog_needed() && !definition->key.immediate &&
-		(input->present & 1u) && input->sources[0].segment != NULL &&
-		input->sources[0].segment_id >= 0 && input->vertex_offset <= 0 &&
-		input->strides[0] > 0 &&
-		input->attributes[4].format != VK_FORMAT_UNDEFINED &&
-		input->attributes[4].binding == 0 &&
-		!(input->integers & (1u << 4)) &&
-		!(definition->key.packed_attributes & (1u << 4)))
-	{
-		uint32_t key_lo = stream.uniforms.material[3] >= 0.5f ?
-			((uint32_t)(stream.uniforms.material[3] + 0.5f) & 0xFFFFu) : 0u;
-		uint32_t key_hi = stream.uniforms.material[7] >= 0.5f ?
-			((uint32_t)(stream.uniforms.material[7] + 0.5f) & 0xFFFFu) : 0u;
-		uint32_t skin_object_key = key_lo | (key_hi << 16);
-
-		if (skin_object_key != 0u)
-		{
-			uint32_t minimum = (uint32_t)(-input->vertex_offset);
-			uint64_t draw_byte = (uint64_t)(uint32_t)input->sources[0].segment_id * (uint64_t)MIRROR_SEGMENT_SIZE +
-				(uint64_t)input->sources[0].offset;
-			uint64_t min_bytes = (uint64_t)minimum * (uint64_t)input->strides[0];
-
-			if (draw_byte >= min_bytes && (draw_byte - min_bytes) < (uint64_t)UINT32_MAX)
-			{
-				uint32_t vb_id = (uint32_t)(draw_byte - min_bytes) + 1u;
-
-				if (xgpu_vulkan_rt_skinned_part_offset(skin_object_key, vb_id, &material.skinned_part) &&
-					minimum < material.skinned_part.vertex_count)
-				{
-					material.skinned_active = 1;
-					material.skinned_minimum = minimum;
-					if (!material.single_skin_logged)
-					{
-						material.single_skin_logged = 1;
-						host_logf(HOST_LOG_INFO,
-							"vulkan: pt mode 0 single-skinning active (object 0x%08x, vb %u, %u verts, min %u)",
-							skin_object_key, vb_id, material.skinned_part.vertex_count, minimum);
-					}
-				}
-			}
-		}
-	}
 	/* (the map's preparation makes its pipeline first, as the rest; one it
 	did not (a model first lit by a variant of the dynamic lights in play)
 	made on the compilers and the draw left out until it is, a frame or
@@ -11478,83 +11202,7 @@ static int material_draw(const struct draw_input *input)
 	a compile on the render thread stops (80 ms each, a burst of them a
 	second on b30). Waited for only where frames are fixed: a replay's,
 	exact) */
-	material.terrain_active = 0;
-	if (terrain_group >= 0)
-	{
-		material.terrain_drawn_mask[terrain_group] = 1u;
-		material.terrain_active = 1;
-		material.terrain_draw = terrain_info;
-	}
 	(void)draw_pipeline(input, 0);
-	material.terrain_active = 0;
-	material.skinned_active = 0;
-	if (stream.preparing && pt_native_use && model && MATERIAL_KIND() == MATERIAL_KIND_MODEL &&
-		material.vertex_skinned && material_single_skin_on() && !definition->key.immediate &&
-		(input->present & 1u) && input->attributes[4].format != VK_FORMAT_UNDEFINED &&
-		input->attributes[4].binding == 0 && !(input->integers & (1u << 4)) &&
-		!(definition->key.packed_attributes & (1u << 4)))
-	{
-		VkShaderModule saved_frag = material.fragment_drawn;
-
-		material.skinned_active = 1;
-		if (material.fragment_model_opaque_pt)
-		{
-			material.fragment_drawn = material.fragment_model_opaque_pt;
-			(void)draw_pipeline(input, 0);
-		}
-		if (material.fragment_model_pt)
-		{
-			material.fragment_drawn = material.fragment_model_pt;
-			(void)draw_pipeline(input, 0);
-		}
-		material.skinned_active = 0;
-		material.fragment_drawn = saved_frag;
-	}
-	if (stream.preparing && pt_native_use && !model && material.fragment_pt)
-	{
-		/* Prepare both glossy and matte (colorWriteMask=0 on PT_MAT) + opaque/alpha-tested 4-MRT
-		 * BSP variants during map load so gameplay sees zero missed-preparation hitches. */
-		struct stream_pipeline *matte_entry = &material.matte_entries[id];
-
-		if (matte_entry->defined_gen != gen || matte_entry->defined_model != (uint8_t)model)
-		{
-			memset(matte_entry, 0, sizeof(*matte_entry));
-			matte_entry->defined_gen = gen;
-			matte_entry->defined_model = (uint8_t)model;
-		}
-		material.pt_matte_bsp = 1;
-		material.drawing = matte_entry;
-		if (material.fragment_opaque_pt)
-		{
-			material.fragment_drawn = material.fragment_opaque_pt;
-			(void)draw_pipeline(input, 0);
-		}
-		material.fragment_drawn = material.fragment_pt;
-		(void)draw_pipeline(input, 0);
-		material.pt_matte_bsp = 0;
-		material.drawing = entry;
-		if (material.fragment_opaque_pt && material.fragment_drawn != material.fragment_opaque_pt)
-		{
-			material.fragment_drawn = material.fragment_opaque_pt;
-			(void)draw_pipeline(input, 0);
-		}
-		if (material.vertex_terrain)
-		{
-			VkShaderModule saved_frag = material.fragment_drawn;
-
-			material.terrain_active = 1;
-			if (material.fragment_opaque_pt)
-			{
-				material.fragment_drawn = material.fragment_opaque_pt;
-				(void)draw_pipeline(input, 0);
-			}
-			material.fragment_drawn = material.fragment_pt;
-			(void)draw_pipeline(input, 0);
-			material.terrain_active = 0;
-			material.fragment_drawn = saved_frag;
-		}
-		stream_gbuffer_prepare_host_geometry();
-	}
 	material.drawing = NULL;
 	material.making = 0;
 	material.flags = 0.0f;
@@ -12285,159 +11933,6 @@ static void pt_deferred_flush(void)
 	targets_bind();
 }
 
-/* Layer 3: Mode 0 hardware-instanced raster draw of 12 shared 3D opaque micro-clutter prototypes
- * (grass carpet, tall seed-head tufts, weathered desert scree/gravel, coastal shells) while the
- * 4-MRT PT-native prepass is still open. Emits at most 12 instanced draws total! */
-static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pass)
-{
-	const struct xgpu_terrain_clutter_proto_draw *protos = NULL;
-	uint32_t inst_base_word = 0u, biome = 0u, count, p, pt_flags;
-	struct xgpu_vulkan_pipeline_description pipe;
-	VkPipeline vk_pipe;
-	float live_eye[3], bend_spheres[4][4], wind_time = 0.0f, wind_amp = 1.0f;
-	uint32_t trail_base_word = 0u;
-
-	(void)pass;
-	if (!xgpu_vulkan_terrain_clutter_enabled() || !material.bound || !prepass.pt_native ||
-		!material.replaces || pt_primary_active() || (material.check > 0) ||
-		!material.clutter_cam_valid || !material.vertex_clutter || !material.fragment_clutter)
-		return;
-	count = xgpu_vulkan_terrain_clutter_protos(&protos, &inst_base_word, &biome);
-	if (!count || !protos || !inst_base_word)
-		return;
-
-	terrain_clutter_pipeline_desc(&pipe);
-	vk_pipe = xgpu_vulkan_pipeline(&pipe);
-	if (!vk_pipe)
-		return;
-
-	xgpu_vulkan_rt_clutter_frame_info(live_eye, bend_spheres);
-	trail_base_word = xgpu_vulkan_rt_clutter_trail_word();
-	if (!frames_fixed())
-	{
-		double now = host_load_trace_clock(CLOCK_MONOTONIC);
-		if (material.clutter_time_origin <= 0.0)
-			material.clutter_time_origin = now;
-		wind_time = (float)fmod(now - material.clutter_time_origin, 6283.18530718);
-	}
-	if (biome == XGPU_SCENERY_ROCK_BEACH)
-		wind_amp = 1.18f;
-	else if (biome == XGPU_SCENERY_ROCK_DESERT)
-		wind_amp = 1.00f;
-	else if (biome == XGPU_SCENERY_ROCK_FOREST)
-		wind_amp = 0.85f;
-	else
-		wind_amp = 0.0f;
-
-	pt_flags = xgpu_vulkan_lt2_pt_native_flags();
-	for (p = 0u; p < count; p++)
-	{
-		const struct xgpu_terrain_clutter_proto_draw *pr = &protos[p];
-		struct xgpu_vulkan_draw draw;
-		struct terrain_clutter_constants *cc;
-		void *u_dst;
-		int attempt;
-
-		if (!pr->tri_count || !pr->inst_count)
-			continue;
-
-		for (attempt = 0; attempt < 2; attempt++)
-		{
-			uint64_t serial = xgpu_vulkan_serial();
-
-			memset(&draw, 0, sizeof(draw));
-			cc = (struct terrain_clutter_constants *)stream_upload(CONSTANTS_RANGE, 256, &draw.constants);
-			u_dst = cc ? stream_upload(UNIFORMS_RANGE, 256, &draw.uniforms) : NULL;
-			if (!cc || !u_dst)
-				break;
-			if (serial != xgpu_vulkan_serial())
-				continue;
-			memcpy(cc->proj, material.clutter_proj, sizeof(cc->proj));
-			memcpy(cc->prev_proj, material.clutter_prev_proj, sizeof(cc->prev_proj));
-			memcpy(cc->sc_scale, material.clutter_sc_scale, sizeof(cc->sc_scale));
-			memcpy(cc->sc_offset, material.clutter_sc_offset, sizeof(cc->sc_offset));
-			cc->chunk_meta[0] = pr->corners_word;
-			cc->chunk_meta[1] = pr->positions_word;
-			cc->chunk_meta[2] = pr->attributes_word;
-			cc->chunk_meta[3] = pr->materials_word;
-			cc->extra[0] = pt_flags;
-			cc->extra[1] = biome;
-			cc->extra[2] = pr->tri_count;
-			cc->extra[3] = inst_base_word;
-			cc->cam_eye_time[0] = live_eye[0];
-			cc->cam_eye_time[1] = live_eye[1];
-			cc->cam_eye_time[2] = live_eye[2];
-			cc->cam_eye_time[3] = wind_time;
-			memcpy(cc->bend_spheres, bend_spheres, sizeof(cc->bend_spheres));
-			cc->fade_params[0] = wind_amp;
-			cc->fade_params[1] = 0.0f;
-			cc->fade_params[2] = 0.0f;
-			cc->fade_params[3] = 0.0f;
-			cc->trail_meta[0] = trail_base_word;
-			cc->trail_meta[1] = 0u;
-			cc->trail_meta[2] = 0u;
-			cc->trail_meta[3] = 0u;
-			{
-				struct xgpu_spirv_uniforms *u = (struct xgpu_spirv_uniforms *)u_dst;
-				memset(u, 0, sizeof(*u));
-				memcpy(u->viewport_scale, material.clutter_viewport_scale, sizeof(u->viewport_scale));
-				memcpy(u->viewport_offset, material.clutter_viewport_offset, sizeof(u->viewport_offset));
-				u->screen_offset = material.clutter_screen_offset;
-				u->depth_bias = 0.0f;
-			}
-
-			draw.pipeline = vk_pipe;
-			draw.topology = XGPU_VULKAN_TOPOLOGY_TRIANGLES;
-			draw.dynamic = &material.clutter_dynamic;
-			draw.ambient_occlusion = 1;
-			draw.writes_depth = 1;
-			draw.count = pr->tri_count * 3u;
-			draw.instance_count = pr->inst_count;
-			draw.first_instance = pr->first_inst;
-			draw.kind[0] = 0xf9;
-			xgpu_vulkan_draw(&draw);
-			material.drawn = 1;
-			break;
-		}
-	}
-	material.clutter_drawn = 1;
-}
-
-/* Pre-warm host-generated G-buffer pipelines during stream.preparing so map start incurs zero hitches. */
-static void stream_gbuffer_prepare_host_geometry(void)
-{
-	if (material.clutter_prepared || !xgpu_vulkan_lt_mode() || !xgpu_vulkan_terrain_clutter_enabled())
-		return;
-	if (!material.vertex_clutter)
-		material.vertex_clutter = xgpu_vulkan_lt2_kernel("terrain_clutter.vert");
-	if (!material.fragment_clutter)
-		material.fragment_clutter = xgpu_vulkan_lt2_kernel("terrain_clutter.frag");
-	if (material.vertex_clutter && material.fragment_clutter)
-	{
-		struct xgpu_vulkan_pipeline_description cpipe;
-
-		terrain_clutter_pipeline_desc(&cpipe);
-		(void)xgpu_vulkan_pipeline_prepare(&cpipe);
-		material.clutter_prepared = 1;
-	}
-}
-
-/* Explicit, idempotent G-buffer-close boundary for host-generated geometry (3D terrain micro-clutter).
- * Invoked right before any deferred sky transition OR at XGPU_WORLD_AO_PREPASS_END, and pre-warms
- * pipelines during stream.preparing so an Xbox D3D8 stream render-order change can never drop it. */
-static void stream_gbuffer_flush_host_geometry(const struct xgpu_world_ao_pass *pass)
-{
-	if (stream.preparing)
-	{
-		stream_gbuffer_prepare_host_geometry();
-		return;
-	}
-	if (!prepass.active || !material.bound || material.clutter_drawn)
-		return;
-	coalesced_draw_flush();
-	xgpu_vulkan_terrain_draw_clutter(pass);
-}
-
 static void stream_pt_build_fp_camera(float out[4][4], const float world_cam[4][4],
 	const float world_clip[4][4], const float fp_clip[4][4])
 {
@@ -12582,8 +12077,6 @@ static void stream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 	{
 		material.drawn = 1;
 		prepass.primary_drawn = 1;
-		if (p.pt_native && xgpu_vulkan_lt2_primary_mode() == 2)
-			material.clutter_drawn = 1;
 	}
 	memcpy(prepass.prev_world_to_clip, prepass.world_to_clip, sizeof(prepass.prev_world_to_clip));
 	memcpy(prepass.prev_world_viewport, prepass.drawn_viewport, sizeof(prepass.prev_world_viewport));
@@ -12614,7 +12107,6 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	if (stream.preparing)
 	{
 		prepass.twins = record->phase == XGPU_WORLD_AO_PREPASS_TWINS;
-		stream_gbuffer_flush_host_geometry(NULL);
 		return;
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_TWINS)
@@ -12656,7 +12148,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			int prim_needs_storage = xgpu_vulkan_lt2_primary_mode() > 0 && xgpu_vulkan_pt_on() &&
 				pt_fast_path_on();
 			int want_pt_native = xgpu_vulkan_lt_mode() && material_replacing() && !(material.check > 0) &&
-				xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer();
+				xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer() &&
+				xgpu_vulkan_lt2_primary_mode() == 2 && pt_fast_path_on();
 
 			if (want_pt_native && xgpu_vulkan_lt2_pt_native_targets(target->width, target->height, &pt_surf, &pt_mat) &&
 				(!prim_needs_storage || (xgpu_vulkan_image_storage(pt_surf) && xgpu_vulkan_image_storage(pt_mat))))
@@ -12706,18 +12199,6 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			xgpu_vulkan_lt_guides(prepass.guides);
 			material.replaces = material_replacing();
 			prim_storage = pt_primary_active();
-			/* Wave Next-B: Build RT skinning + TLAS before Mode 0 G-buffer draws so
-			 * material_skinned.vert reads this frame's hit_skinned / hit_skinned_prev directly. */
-			if (material.replaces && !prim_storage && material_single_skin_on())
-			{
-				if (record->pass.camera[1][0] != 0.0f || record->pass.camera[1][1] != 0.0f ||
-					record->pass.camera[1][2] != 0.0f)
-					xgpu_vulkan_rt_set_camera(record->pass.camera);
-				xgpu_vulkan_rt_latch_roots(sky.frame);
-				xgpu_vulkan_pass_owner("RT BUILD");
-				(void)xgpu_vulkan_rt_build();
-				xgpu_vulkan_pass_owner("G-BUFFER");
-			}
 			/* (the material pass's targets: material_draw; and the check's.
 			Wave 67: omit STORAGE_BIT on raster-only MRTs to restore hardware DCC/FBC.) */
 			material.targets[0] = prepass_image(material.targets[0], material_diffuse_format(), target->width,
@@ -12822,9 +12303,6 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			prepass.begin_hud_group = stream.hud_group;
 			prepass.active = 1;
 			prepass.drawn_set = 0;
-			memset(material.terrain_drawn_mask, 0, sizeof(material.terrain_drawn_mask));
-			material.clutter_cam_valid = 0;
-			material.clutter_drawn = 0;
 			material.composed = material.owned = 0;
 			material.away = 0;
 			if (want_direct_depth)
@@ -12900,17 +12378,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_END && prepass.active)
 	{
-		stream_gbuffer_flush_host_geometry(&record->pass);
 		sky_deferred_end();
-		/* Guarantee host-generated G-buffer geometry is never dropped if sky ran before
-		 * structure draws or an unusual Xbox D3D8 stream order unbound material.bound early. */
-		if (!material.clutter_drawn && material.clutter_cam_valid && prepass.pt_native &&
-			material.replaces && !pt_primary_active() && !(material.check > 0) &&
-			xgpu_vulkan_terrain_clutter_enabled())
-		{
-			material_bind(1);
-			stream_gbuffer_flush_host_geometry(&record->pass);
-		}
 		/* (the material pass's targets, where they are bound, let go of) */
 		if (material.bound)
 		{
@@ -13816,10 +13284,10 @@ static void stream_prepare(void *context)
 	kernels: the render thread idle, its picture at its own pace) */
 	xgpu_vulkan_preparation_service(host_render_stream_loading_service_waiting);
 	stream.preparing = 1;
+	pt_linear.prepare_variant = 0;
 	stream.lt_prepared = 0;
 	prepass.prev_world_camera_valid = 0;
 	material.replaces = material_replacing();
-	material.clutter_prepared = 0;
 	rt_shadows.preparing = 0;
 	contact_shadows.preparing = 0;
 	stream.prepare_pipelines = xgpu_vulkan_pipeline_count();
@@ -13894,6 +13362,7 @@ static uint32_t stream_prepared(void *context)
 		xgpu_vulkan_pipeline_watch(stream_pipeline_watched);
 		prepass.twins = 0;
 		motion.preparing = 0;
+		pt_linear.prepare_variant = 0;
 		/* Offload the ~126 MB pipeline cache disk write to a background thread
 		 * when preparation actually created new pipelines (0 ms render-thread
 		 * I/O stall; exit/suspend still flushes synchronously). */

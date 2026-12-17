@@ -56,8 +56,8 @@ static struct
 	/* the view this frame: windows upscaled, and the one's copies */
 	int views, hudless_valid;
 	struct xgpu_vulkan_image *depth, *motion, *hudless, *hudless_of, *output;
-	/* (display.hdr) the frame and the frame before its HUD encoded */
-	struct xgpu_vulkan_image *encoded, *encoded_hudless;
+	/* (display.hdr) the frame encoded (copied out only when hudless also encodes) */
+	struct xgpu_vulkan_image *encoded;
 	int32_t rectangle[4];
 	float near_plane, far_plane, field_of_view;
 	float reproject[4][4];
@@ -255,7 +255,7 @@ void xgpu_vulkan_framegen_start(const struct xgpu_vulkan_framegen_device *device
 static void framegen_images_free(void)
 {
 	struct xgpu_vulkan_image **images[] = { &framegen.depth, &framegen.motion, &framegen.hudless, &framegen.output,
-		&framegen.encoded, &framegen.encoded_hudless };
+		&framegen.encoded };
 	size_t index;
 
 	for (index = 0; index < sizeof(images) / sizeof(images[0]); index++)
@@ -492,6 +492,18 @@ static int framegen_camera(struct xgpu_vulkan_framegen_inputs *inputs, uint32_t 
 	inputs->view_to_clip[14] = framegen.near_plane * framegen.far_plane / depth_range;
 	if (!framegen_inverse(inputs->view_to_clip, inputs->clip_to_view))
 		return 0;
+	/* On history reset (first frame, camera cut, unpause), motion_vectors zeroes reproject;
+	 * supply identity clip reprojection with reset=1 so NGX resets cleanly without dropping FG. */
+	if (framegen.reset)
+	{
+		memset(inputs->clip_to_previous, 0, sizeof(inputs->clip_to_previous));
+		memset(inputs->previous_to_clip, 0, sizeof(inputs->previous_to_clip));
+		inputs->clip_to_previous[0] = inputs->clip_to_previous[5] =
+			inputs->clip_to_previous[10] = inputs->clip_to_previous[15] = 1.0f;
+		inputs->previous_to_clip[0] = inputs->previous_to_clip[5] =
+			inputs->previous_to_clip[10] = inputs->previous_to_clip[15] = 1.0f;
+		return 1;
+	}
 	/* (F R F, F flipping the depth: F's rows 1 0 0 0, 0 1 0 0, 0 0 -1 1,
 	0 0 0 1; then each row of it a column) */
 	for (row = 0; row < 4; row++)
@@ -622,11 +634,15 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 {
 	struct xgpu_vulkan_image *color = image, *hudless = NULL;
 	int mode = (int)__atomic_load_n(&framegen.mode, __ATOMIC_ACQUIRE), views = framegen.views;
+	int hudless_valid = framegen.hudless_valid;
+	struct xgpu_vulkan_image *hudless_of = framegen.hudless_of;
 	const struct xgpu_vulkan_image_description *description;
 	struct xgpu_vulkan_framegen_inputs inputs;
 	const char *reason = NULL;
 
 	framegen.views = 0;
+	framegen.hudless_valid = 0;
+	framegen.hudless_of = NULL;
 	if (!mode || !xgpu_vulkan_framegen_active())
 	{
 		framegen.generated_last = 0;
@@ -641,24 +657,25 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 	/* (the frame before its HUD only where it is this frame's back buffer's:
 	else none, the HUD then found by the generator itself) */
 	if (!reason)
-		hudless = framegen.hudless_valid && framegen.hudless_of == image ? framegen.hudless : NULL;
-	/* (display.hdr: the frame and the frame before its HUD through the
-	frame's last pass, each copied out of the pass's own image) */
+		hudless = hudless_valid && hudless_of == image ? framegen.hudless : NULL;
+	/* (display.hdr / RGBA16F PT: encode color and hudless through the frame's
+	last pass. Copy color out of the pass's shared target only when hudless
+	must also be encoded; hudless stays directly in the pass's target for
+	fg_evaluate with zero extra 4K copy.) */
 	if (!reason && hdr)
 	{
 		struct xgpu_vulkan_image *encoded = encode ? encode(image) : NULL;
 
 		xgpu_vulkan_pass_owner("FRAME GENERATION");
-		if (encoded)
-			color = framegen.encoded = framegen_copy(encoded, framegen.encoded, 0);
 		if (encoded && hudless)
 		{
-			encoded = encode(hudless);
-			hudless = encoded ? (framegen.encoded_hudless = framegen_copy(encoded, framegen.encoded_hudless, 0)) :
-				NULL;
+			color = framegen.encoded = framegen_copy(encoded, framegen.encoded, 0);
+			hudless = color ? encode(hudless) : NULL;
 		}
+		else
+			color = encoded;
 		xgpu_vulkan_pass_owner(NULL);
-		if (!encoded || !color)
+		if (!color)
 			reason = "display.hdr's frame cannot be encoded for it (scRGB's output is not one it takes, HDR10's is)";
 	}
 	if (!reason)
