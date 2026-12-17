@@ -12266,8 +12266,8 @@ static void rt_terrain_update_clutter_ring(void)
 
 	rt_terrain_decode_base_textures();
 
-	/* Allow 4 tiles/frame during initial empty fill; cap strictly at 2 tiles/frame in motion */
-	budget = (rt.clutter_built_count < 4u) ? 4u : 2u;
+	/* Allow 4 tiles/frame during initial empty fill; cap strictly at 1 tile/frame in motion (smooth Warthog driving) */
+	budget = (rt.clutter_built_count < 4u) ? 4u : 1u;
 	n = xgpu_vulkan_terrain_ring_step(rt.eye, budget, updates);
 	if (!n)
 		return;

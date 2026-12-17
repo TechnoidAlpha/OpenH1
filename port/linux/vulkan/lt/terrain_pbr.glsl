@@ -418,6 +418,24 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                            + 0.12 * terr_val2(p_land * 69.0), 0.0, 0.83) * dirt_w;
         float sand = 1.0 - packed;
 
+        // Medium-scale sculpted erosion relief from dust/land.py lines 44-46 (3.4..28 wu^-1 = 10cm-1m)
+        // which Astra's 2.17M-tri offline patch encoded in mesh normals. Essential in real-time
+        // so the canyon floor has bold 3D undulations, runoff veins & clod hollows from 1m to 40m!
+        vec3 e_swell = terr_field2_cubic(p_land, 5.7, px);
+        vec3 e_gully = terr_field2_vec(p_land, vec2(16.0, 16.0 * 0.55), px);
+        vec3 e_clod  = terr_field2_cubic(p_land, 28.0, px);
+        vec3 e_vein  = terr_field2_vec(p_land + vec2(3.1, -1.7), vec2(5.3, 5.3 * 0.52), px);
+        float vein_v = e_vein.x + 0.25 * terr_val2(p_land * vec2(19.0, 19.0 * 0.63));
+        float vein_trough = exp(-vein_v * vein_v * 22.0);
+        float bed_rel = 0.42 * e_swell.x + 0.30 * e_gully.x + 0.28 * e_clod.x * (0.49 + 0.77 * loose)
+                      - 0.38 * vein_trough;
+        vec2 bed_slope = transpose(TERR_LAND_ROT) * (
+            0.145 * e_swell.yz +
+            0.165 * e_gully.yz * vec2(1.0, 0.55) +
+            0.155 * e_clod.yz * (0.49 + 0.77 * loose) +
+            e_vein.yz * vec2(1.0, 0.52) * (0.34 * vein_v * vein_trough)
+        ) * (1.0 - 0.29 * packed);
+
         // 6 silt bands from dust/earth.comp lines 85-87 (highest two gated for speed at distance)
         vec3 fa = terr_field2_cubic(q, 38.0, px);
         vec3 fb = terr_field2_cubic(rq, 117.0, px);
@@ -429,11 +447,12 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float mixDust = smoothstep(-0.36, 0.50, terr_val2(q * 4.9) + 0.34 * fa.x);
         float amp = mix(0.73, 0.84 + 0.28 * mixDust, sand);
 
-        // Analytical silt & mineral grit slopes (earth.comp lines 92-97)
-        vec2 dirt_slope = (0.066 * fa.yz
-                         + 0.090 * (transpose(TERR_SPIN) * fb.yz)
-                         + 0.120 * fc.yz
-                         + 0.143 * (transpose(TERR_SPIN) * fd.yz)
+        // Analytical medium-scale erosion + fine silt & mineral grit slopes (earth.comp lines 92-97)
+        vec2 dirt_slope = bed_slope
+                        + (0.088 * fa.yz
+                         + 0.115 * (transpose(TERR_SPIN) * fb.yz)
+                         + 0.135 * fc.yz
+                         + 0.145 * (transpose(TERR_SPIN) * fd.yz)
                          + 0.150 * fe.yz
                          + 0.130 * (TERR_SPIN * ff.yz)) * amp;
 
@@ -458,8 +477,8 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float fine = 0.090 * fa.x + 0.136 * fb.x + 0.200 * fc.x
                    + 0.220 * fd.x + 0.245 * fe.x + 0.310 * ff.x;
         float tone = clamp(1.0 + amp * fine + granules * (grit.z + dust.z), 0.24, 1.85);
-        float macro_tone = clamp(1.0 + 0.065 * terr_val2(p_land * 3.0)
-                               + 0.052 * terr_val2(p_land * 22.0), 0.78, 1.24);
+        float macro_tone = clamp(1.0 + 0.16 * bed_rel + 0.075 * terr_val2(p_land * 3.0)
+                               + 0.065 * terr_val2(p_land * 22.0), 0.66, 1.34);
         float clump = smoothstep(0.09, 0.72, 0.55 * fb.x + 0.20 * fd.x + 0.61 * fc.x);
         float silt = smoothstep(-0.69, 0.80, mineral + 0.24 * fa.x);
         float coarse_raw = fc.x + 0.34 * fb.x + 0.23 * fd.x;
@@ -470,7 +489,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         dirt_col *= 1.0 + coarse * sign(coarse_raw) * 0.40;
         dirt_col += vec3(0.068, 0.046, 0.022) * grit.w * granules;
         dirt_col *= mix(vec3(0.925, 0.920, 0.860), vec3(0.755, 1.010, 1.120), silt);
-        dirt_col *= mix(1.01, 0.91, mixDust) * (1.0 - 0.24 * split);
+        dirt_col *= mix(1.01, 0.91, mixDust) * (1.0 - 0.26 * split - 0.16 * vein_trough);
         dirt_col *= mix(vec3(0.926, 0.940, 0.890), vec3(1.060, 1.140, 1.060), sand);
 
         float dirt_rough = clamp(0.84 + 0.083 * sand + 0.037 * fc.x, 0.81, 0.97);
@@ -492,26 +511,30 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                               + 0.18 * terr_val2(p_land * 41.0), 0.0, 1.0);
             float patch_dry = 0.62 * (0.5 + 0.5 * terr_val2(rq * 2.94))
                             + 0.38 * (0.5 + 0.5 * terr_val2(rq * 11.9));
-            vec3 g_clump = terr_field2_cubic(p_land, 14.0, px);
+            vec3 g_macro  = terr_field2_cubic(p_land, 5.2, px);
+            vec3 g_clump  = terr_field2_cubic(p_land, 14.0, px);
+            vec3 g_tuft   = terr_field2_vec(p_land, vec2(26.0, 48.0), px);
             vec3 g_blade1 = terr_field2_vec(p_land, vec2(84.0, 265.0), px);
             vec3 g_blade2 = terr_field2_vec(rq, vec2(215.0, 72.0), px);
-            vec3 g_micro = (px * 460.0 < 1.15) ? terr_field2_cubic(q, 460.0, px) : vec3(0.0);
+            vec3 g_micro  = (px * 460.0 < 1.15) ? terr_field2_cubic(q, 460.0, px) : vec3(0.0);
 
-            float dry_patch = smoothstep(0.16, 0.82, (1.0 - vigor) * 0.78 + 0.32 * (1.0 - grass_w)
-                                       + 0.42 * (patch_dry - 0.5) + 0.20 * g_clump.x);
-            float straw_blade = smoothstep(0.18, 0.76, 0.56 * g_blade1.x + 0.44 * g_blade2.x)
-                              * (0.26 + 0.74 * dry_patch);
-            float thatch = smoothstep(-0.65, 0.48, 0.44 * g_clump.x + 0.34 * g_blade1.x + 0.24 * g_blade2.x);
+            float dry_patch = smoothstep(0.14, 0.82, (1.0 - vigor) * 0.78 + 0.32 * (1.0 - grass_w)
+                                       + 0.42 * (patch_dry - 0.5) + 0.24 * g_macro.x + 0.20 * g_clump.x);
+            float straw_blade = smoothstep(0.14, 0.74, 0.38 * g_tuft.x + 0.36 * g_blade1.x + 0.26 * g_blade2.x)
+                              * (0.28 + 0.72 * dry_patch);
+            float thatch = smoothstep(-0.62, 0.46, 0.32 * g_macro.x + 0.36 * g_clump.x + 0.32 * g_tuft.x
+                                    + 0.24 * g_blade1.x + 0.18 * g_blade2.x);
 
             // Vibrant chlorophyll green + golden dry straw (grass.py linear equivalent)
-            vec3 green_turf = albedo * mix(vec3(0.74, 1.08, 0.56), vec3(0.90, 1.16, 0.62), vigor);
-            vec3 straw_tint = vec3(0.38, 0.24, 0.068) * (0.86 + 0.28 * g_micro.x);
-            grass_col = mix(green_turf, straw_tint, clamp(dry_patch * 0.32 + straw_blade * 0.44, 0.0, 0.74));
-            grass_col *= mix(0.66, 1.18, thatch) * clamp(1.0 + 0.14 * g_micro.x + 0.10 * g_blade1.x, 0.76, 1.24);
+            vec3 green_turf = albedo * mix(vec3(0.72, 1.10, 0.52), vec3(0.92, 1.18, 0.58), vigor);
+            vec3 straw_tint = vec3(0.38, 0.24, 0.068) * (0.84 + 0.30 * g_tuft.x + 0.22 * g_micro.x);
+            grass_col = mix(green_turf, straw_tint, clamp(dry_patch * 0.34 + straw_blade * 0.48, 0.0, 0.78));
+            grass_col *= mix(0.56, 1.24, thatch) * clamp(1.0 + 0.14 * g_tuft.x + 0.14 * g_micro.x + 0.10 * g_blade1.x, 0.70, 1.30);
 
-            grass_slope = (transpose(TERR_LAND_ROT) * (g_clump.yz * 0.08 + g_blade1.yz * vec2(0.08, 0.15)))
-                        + (transpose(TERR_SPIN) * (g_blade2.yz * vec2(0.14, 0.07)))
-                        + g_micro.yz * 0.11;
+            grass_slope = (transpose(TERR_LAND_ROT) * (g_macro.yz * 0.11 + g_clump.yz * 0.14
+                        + g_tuft.yz * vec2(0.11, 0.17) + g_blade1.yz * vec2(0.09, 0.16)))
+                        + (transpose(TERR_SPIN) * (g_blade2.yz * vec2(0.15, 0.08)))
+                        + g_micro.yz * 0.12;
             grass_rough = clamp(mix(0.84, 0.64, thatch) - 0.06 * straw_blade, 0.60, 0.90);
             grass_f0 = vec3(0.024 + 0.006 * thatch);
             grass_f90 = vec3(0.34);

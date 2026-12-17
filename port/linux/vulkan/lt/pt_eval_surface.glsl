@@ -675,7 +675,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                 float blend_a = (ev_bits & 48u) != 0u ? base_s0.a : 1.0;
                 vec3 terr_src = max(m.diffuse, vec3(0.0));
                 if ((ev_bits & 48u) != 0u)
-                    terr_src = mix(terr_src, max(base_s0.rgb, vec3(0.0)), terr_biome == 1 ? 0.78 : 0.45);
+                    terr_src = mix(terr_src, pow(clamp(base_s0.rgb, 0.0, 1.0), vec3(2.2)), terr_biome == 1 ? 0.78 : 0.45);
                 vec3 terr_diff, terr_n, terr_f0, terr_f90;
                 float terr_rough;
                 terrain_pbr_eval(2, terr_biome, p_curr, geo_n, geo_n, eye,

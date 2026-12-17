@@ -1467,7 +1467,8 @@ void main()
         float blend_a = (env_bits & 48u) != 0u ? base_s0.a : 1.0;
         // Suppress Halo's noisy 2001 128x128 detail_ground popcorn so our 4K analytical biome PBR
         // + 3D clutter provide crisp micro-detail while preserving the map's authored macro tones.
-        vec3 base_macro = max(base_s0.rgb, vec3(0.0));
+        // CRITICAL: stage0 is raw sRGB UNORM, whereas m.diffuse is linear (pow 2.2 in material.glsl:450)!
+        vec3 base_macro = pow(clamp(base_s0.rgb, 0.0, 1.0), vec3(2.2));
         vec3 terr_src = max(m.diffuse, vec3(0.0));
         if ((env_bits & 48u) != 0u)
             terr_src = mix(terr_src, base_macro, terr_biome == 1 ? 0.78 : 0.45);

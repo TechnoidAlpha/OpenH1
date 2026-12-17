@@ -40,7 +40,7 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 #define XGPU_TERRAIN_CLUTTER_MAT_SCREE   4083u
 
 /* Camera-centered 4x4 world-space tiled streaming clutter ring parameters */
-#define XGPU_TERRAIN_CLUTTER_TILE_SIZE   2.0f   /* ~6m per tile -> 4x4 ring covers 8x8 wu (~24m x 24m) */
+#define XGPU_TERRAIN_CLUTTER_TILE_SIZE   2.5f   /* ~7.5m per tile -> 4x4 ring covers 10x10 wu (~30m x 30m) */
 #define XGPU_TERRAIN_CLUTTER_TILE_TRIS   4096u  /* strict per-tile triangle ceiling */
 #define XGPU_TERRAIN_CLUTTER_TILE_VERTS  6144u  /* strict per-tile vertex ceiling */
 #define XGPU_TERRAIN_CLUTTER_BLOCK_WORDS \

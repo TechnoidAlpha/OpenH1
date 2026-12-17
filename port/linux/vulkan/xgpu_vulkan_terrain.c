@@ -3500,25 +3500,27 @@ static void terrain_build_clutter_tile(int32_t tx, int32_t ty, struct xgpu_terra
 					float grass_p = terrain_clampf((grass_mask - 0.06f) * 1.45f, 0.0f, 0.90f) * (0.36f + 0.64f * vigor);
 					float stone_p = 0.78f * (0.24f + 0.76f * loose) * (1.0f - 0.76f * grass_mask);
 
-					if (grass_mask > 0.08f && roll < grass_p)
+					if (grass_mask > 0.06f && roll < grass_p)
 					{
-						int blades = (grass_mask > 0.45f && vigor > 0.40f) ? 4 : 3;
-						float gh = (0.022f + 0.040f * r_sz) * (0.76f + 0.30f * grass_mask) * (0.74f + 0.46f * vigor);
+						int blades = (grass_mask > 0.35f && vigor > 0.35f) ? 5 : 4;
+						float gh = (0.028f + 0.046f * r_sz) * (0.76f + 0.32f * grass_mask) * (0.76f + 0.46f * vigor);
 						(void)clutter_emit_grass_tuft_sota(&cb, pos, gt->fn, gh, yaw,
 							soil_lin, grass_mask, vigor, wind_val, patch_dry, cell_seed, blades);
 					}
 					else if (roll < stone_p)
 					{
-						/* land.py lines 116-119 iron-rich desert sandstone & dark basalt mineral variants */
-						float rad = 0.0085f + 0.0135f * r_sz * r_sz;
-						float ay = 0.50f + 0.54f * terrain_hash01(gx, gy, 1759u);
-						float az = 0.34f + 0.38f * terrain_hash01(gx, gy, 1777u);
+						/* land.py lines 116-119 iron-rich desert sandstone & weathered grey cobble variants */
+						int big_cobble = (r_sz > 0.84f);
+						float rad = big_cobble ? (0.018f + 0.016f * (r_sz - 0.84f) * 6.25f)
+							: (0.009f + 0.013f * r_sz * r_sz);
+						float ay = 0.52f + 0.52f * terrain_hash01(gx, gy, 1759u);
+						float az = 0.38f + 0.38f * terrain_hash01(gx, gy, 1777u);
 						float v3 = r_col * r_col * r_col;
-						float shade = 0.55f + 0.65f * r_luma;
+						float shade = 0.82f + 0.58f * r_luma;
 						float tint[3];
-						tint[0] = terrain_clampf(soil_lin[0] * 0.84f * shade * (1.0f - v3 * 0.69f) + v3 * 0.69f * 0.076f, 0.02f, 0.78f);
-						tint[1] = terrain_clampf(soil_lin[1] * 0.94f * shade * (1.0f - v3 * 0.69f) + v3 * 0.69f * 0.058f, 0.02f, 0.72f);
-						tint[2] = terrain_clampf(soil_lin[2] * 1.14f * shade * (1.0f - v3 * 0.69f) + v3 * 0.69f * 0.044f, 0.015f, 0.66f);
+						tint[0] = terrain_clampf(soil_lin[0] * 0.96f * shade * (1.0f - v3 * 0.52f) + v3 * 0.52f * 0.24f, 0.06f, 0.82f);
+						tint[1] = terrain_clampf(soil_lin[1] * 1.02f * shade * (1.0f - v3 * 0.52f) + v3 * 0.52f * 0.22f, 0.05f, 0.78f);
+						tint[2] = terrain_clampf(soil_lin[2] * 1.15f * shade * (1.0f - v3 * 0.52f) + v3 * 0.52f * 0.19f, 0.04f, 0.72f);
 						(void)clutter_emit_weathered_stone(&cb, pos, gt->fn, rad, ay, az, yaw,
 							tint, 0.0f, cell_seed, 5, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
 					}
@@ -3526,32 +3528,35 @@ static void terrain_build_clutter_tile(int32_t tx, int32_t ty, struct xgpu_terra
 				else if (biome == XGPU_SCENERY_ROCK_BEACH)
 				{
 					float grass_p = terrain_clampf((grass_mask - 0.08f) * 1.40f, 0.0f, 0.88f) * (0.40f + 0.60f * vigor);
+					/* Keep dry coastal dunes clean & wind-rippled (Astra strata study): light sun-bleached
+					 * pebbles & shells clustered sparsely rather than dark stones across every dune. */
+					float beach_cluster = terrain_smoothstep(0.15f, 0.65f, patch_n);
 					if (grass_mask > 0.10f && roll < grass_p)
 					{
-						float gh = (0.026f + 0.044f * r_sz) * (0.78f + 0.32f * vigor);
+						float gh = (0.028f + 0.046f * r_sz) * (0.78f + 0.34f * vigor);
 						(void)clutter_emit_grass_tuft_sota(&cb, pos, gt->fn, gh, yaw,
-							soil_lin, grass_mask, vigor, wind_val, patch_dry * 0.65f, cell_seed, 3);
+							soil_lin, grass_mask, vigor, wind_val, patch_dry * 0.65f, cell_seed, 4);
 					}
-					else if (roll < 0.42f * (1.0f - 0.70f * grass_mask))
+					else if (roll < (0.07f + 0.14f * beach_cluster) * (1.0f - 0.80f * grass_mask))
 					{
-						float rad = 0.009f + 0.015f * r_sz * r_sz;
+						float rad = 0.008f + 0.013f * r_sz * r_sz;
 						float ay = 0.60f + 0.42f * terrain_hash01(gx, gy, 1759u);
-						float az = 0.32f + 0.30f * terrain_hash01(gx, gy, 1777u);
-						float shade = 0.65f + 0.55f * r_luma;
+						float az = 0.30f + 0.28f * terrain_hash01(gx, gy, 1777u);
+						float shade = 0.92f + 0.45f * r_luma;
 						float tint[3] = {
-							terrain_clampf(soil_lin[0] * 1.05f * shade, 0.06f, 0.82f),
-							terrain_clampf(soil_lin[1] * 1.02f * shade, 0.06f, 0.78f),
-							terrain_clampf(soil_lin[2] * 0.96f * shade, 0.05f, 0.72f)
+							terrain_clampf(soil_lin[0] * 1.12f * shade + 0.04f, 0.18f, 0.86f),
+							terrain_clampf(soil_lin[1] * 1.10f * shade + 0.04f, 0.16f, 0.82f),
+							terrain_clampf(soil_lin[2] * 1.06f * shade + 0.03f, 0.13f, 0.76f)
 						};
 						(void)clutter_emit_weathered_stone(&cb, pos, gt->fn, rad, ay, az, yaw,
 							tint, 0.0f, cell_seed, 5, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
 					}
-					else if (roll < 0.58f * (1.0f - 0.85f * grass_mask))
+					else if (roll < (0.14f + 0.20f * beach_cluster) * (1.0f - 0.85f * grass_mask))
 					{
-						float rad = 0.009f + 0.012f * r_sz;
+						float rad = 0.008f + 0.011f * r_sz;
 						float ay = 0.76f + 0.24f * terrain_hash01(gx, gy, 1759u);
 						float az = 0.16f + 0.12f * terrain_hash01(gx, gy, 1777u);
-						float tint[3] = { 0.72f + 0.18f * r_luma, 0.67f + 0.16f * r_luma, 0.57f + 0.14f * r_luma };
+						float tint[3] = { 0.76f + 0.16f * r_luma, 0.71f + 0.15f * r_luma, 0.62f + 0.13f * r_luma };
 						(void)clutter_emit_weathered_stone(&cb, pos, gt->fn, rad, ay, az, yaw,
 							tint, 0.33f, cell_seed, 5, XGPU_TERRAIN_CLUTTER_MAT_SHELL);
 					}
