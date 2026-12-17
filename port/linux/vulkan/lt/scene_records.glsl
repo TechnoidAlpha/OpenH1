@@ -12,7 +12,7 @@
 //   mesh      4 words at RT_HIT_MESH + mesh * 4: corners' first word, attributes', triangles' materials (16-bit, two
 //             a word, first low), opaque triangles' count (lt/material.glsl's mesh record)
 //   material  16 words at HIT_MATERIALS + m * 16 (the approximate path, indirect.glsl)
-//   eval      32 words at HIT_EVALS + m * 32 (class and bits, six texture slots into the one 512-slot array, scales,
+//   eval      32 words at HIT_EVALS + m * 32 (class and bits, six texture slots into the one 1024-slot array, scales,
 //             colours: xgpu_stream.h's struct xgpu_world_rt_material_eval); its frame 8 words at HIT_EVAL_FRAMES
 //   colours   per built instance: first and count, then (material, self-illumination, change colour) entries
 // New here, after the glows (RT_HIT_GLOWS' copies) and before the meshes' data (RT_HIT_DATA): below.
@@ -36,7 +36,7 @@
 // instanced Layer 3 terrain clutter prototypes), texture slots (XGPU_WORLD_RT_TEXTURES) and meshes
 // (XGPU_STREAM_WORLD_AO_MESHES): asserted by xgpu_vulkan_rt.c
 #define SCENE_INSTANCES_MOST 8192u
-#define SCENE_TEXTURE_SLOTS 512u
+#define SCENE_TEXTURE_SLOTS 1024u
 #define SCENE_MESHES 4096u
 
 // ---------- SCENE_TEXTURE: one a texture slot, 2 words at SCENE_TEXTURE_OFFSET + slot * SCENE_TEXTURE_WORDS

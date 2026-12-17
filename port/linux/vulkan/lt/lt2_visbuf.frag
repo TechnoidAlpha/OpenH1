@@ -9,7 +9,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 
 #define HIT_MATERIALS (4096u * 4u)
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 #define VISBUF_MAT_ALPHA_TESTED 1u
 #define VISBUF_MAT_TWO_SIDED 2u
 #define VISBUF_MAT_TRANSPARENT 4u

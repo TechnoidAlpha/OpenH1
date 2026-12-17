@@ -318,7 +318,7 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
 #ifndef PBR_EVAL_HEADER_ONLY
 
 #ifndef HIT_TEXTURES
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 #endif
 
 #ifndef PT_MAT_SCENERY_FAMILY_NONE

@@ -2573,7 +2573,7 @@ geometry 1: XGPU_WORLD_RT_MATERIAL_TRANSPARENT, never taken, the light
 through it tinted by its transmission) */
 #define XGPU_WORLD_RT_VERTICES (1u << 20)
 #define XGPU_WORLD_RT_MATERIALS 4096u
-#define XGPU_WORLD_RT_TEXTURES 512u
+#define XGPU_WORLD_RT_TEXTURES 1024u
 struct xgpu_world_rt_mesh
 {
 	uint32_t vertex_count, triangle_count, opaque_count, material_count;

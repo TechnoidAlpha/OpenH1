@@ -13,7 +13,7 @@
 #define MATERIAL_RELIEF_GLSL
 
 #ifndef HIT_TEXTURES
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 #endif
 
 // Local bindless textureGrad helper (avoids hard dependency on material.glsl)

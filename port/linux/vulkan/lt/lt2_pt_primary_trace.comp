@@ -27,7 +27,7 @@
 
 #define HIT_MESHES 4096u
 #define HIT_MATERIALS (4096u * 4u)
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 #define PRIMARY_INPUT_PRESENT 0x400u
 // Physical scene minus first-person viewmodel (0x04) and 1P player body (0x08)
 #define PRIMARY_RAY_MASK 0x13u

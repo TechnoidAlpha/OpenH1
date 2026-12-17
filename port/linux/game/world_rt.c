@@ -897,13 +897,13 @@ static void world_rt_structure(void)
 multi-BSP lightmaps/detail/eval maps can never starve cutout alpha masks */
 static unsigned int world_rt_slot_ex(struct world_rt_source_map const *map, unsigned int image, int critical)
 {
-	long index, limit = critical ? WORLD_RT_TEXTURES : (WORLD_RT_TEXTURES - 32);
+	long index, limit = critical ? WORLD_RT_GUEST_TEXTURES : (WORLD_RT_GUEST_TEXTURES - 32);
 
 	if ((!map || map->bitmap == -1) && !image)
 		return 0;
 	if (!world_rt.slots)
 	{
-		world_rt.slots = calloc(WORLD_RT_TEXTURES, sizeof(*world_rt.slots));
+		world_rt.slots = calloc(WORLD_RT_GUEST_TEXTURES, sizeof(*world_rt.slots));
 		if (!world_rt.slots)
 			return 0;
 		world_rt.slot_count = 1;
@@ -945,7 +945,7 @@ static void world_rt_lightmap_sizes(void);
 
 static void world_rt_textures_frame(void)
 {
-	struct world_rt_texture changed[WORLD_RT_TEXTURES];
+	struct world_rt_texture changed[WORLD_RT_GUEST_TEXTURES];
 	unsigned long count = 0, evictions = world_rt_source_texture_evictions();
 	int evicted = evictions != world_rt.texture_evictions, eager_now = 0;
 	long index;
@@ -1011,7 +1011,7 @@ first BLAS build (avoiding a throwaway non-OMM BLAS + destroy + rebuild on
 Frame N+1) */
 static void world_rt_alpha_textures_flush(void)
 {
-	struct world_rt_texture changed[WORLD_RT_TEXTURES];
+	struct world_rt_texture changed[WORLD_RT_GUEST_TEXTURES];
 	unsigned long count = 0;
 	long index;
 
@@ -1045,7 +1045,7 @@ map; their texels are never loaded with the pass on, so their headers never
 come (the live bake sizes its store by Bungie's lightmap density) */
 static void world_rt_lightmap_sizes(void)
 {
-	unsigned int pairs[WORLD_RT_TEXTURES][2];
+	unsigned int pairs[WORLD_RT_GUEST_TEXTURES][2];
 	unsigned long count = 0;
 	long index;
 
@@ -1078,7 +1078,7 @@ unsigned int world_rt_gel_slot(long bitmap_group)
 		return 0;
 	if (!world_rt.slots)
 	{
-		world_rt.slots = calloc(WORLD_RT_TEXTURES, sizeof(*world_rt.slots));
+		world_rt.slots = calloc(WORLD_RT_GUEST_TEXTURES, sizeof(*world_rt.slots));
 		if (!world_rt.slots)
 			return 0;
 		world_rt.slot_count = 1;
@@ -1088,7 +1088,7 @@ unsigned int world_rt_gel_slot(long bitmap_group)
 		if (world_rt.slots[index].cube && world_rt.slots[index].map.bitmap == bitmap_group)
 			return (unsigned int)index;
 	}
-	if (world_rt.slot_count >= WORLD_RT_TEXTURES)
+	if (world_rt.slot_count >= WORLD_RT_GUEST_TEXTURES)
 		return 0;
 	memset(&world_rt.slots[index], 0, sizeof(world_rt.slots[index]));
 	world_rt.slots[index].map.bitmap = bitmap_group;
@@ -3416,7 +3416,7 @@ static int world_rt_preload_map(struct world_rt_preload_count *counted, struct w
 		for (index = 0; index < counted->image_count; index++)
 			if (counted->images[index] == image)
 				return 1;
-		if (counted->image_count >= WORLD_RT_TEXTURES)
+		if (counted->image_count >= WORLD_RT_GUEST_TEXTURES)
 			return 0;
 		counted->images[counted->image_count++] = image;
 		return 1;
@@ -3424,7 +3424,7 @@ static int world_rt_preload_map(struct world_rt_preload_count *counted, struct w
 	for (index = 0; index < counted->map_count; index++)
 		if (counted->maps[index].bitmap == map->bitmap && counted->maps[index].index == map->index)
 			return 1;
-	if (counted->map_count >= WORLD_RT_TEXTURES)
+	if (counted->map_count >= WORLD_RT_GUEST_TEXTURES)
 		return 0;
 	counted->maps[counted->map_count++] = *map;
 	return 1;
@@ -3513,8 +3513,8 @@ static void world_rt_preload(void)
 	count = world_rt_source_definitions(NULL, 0);
 	definitions = count > 0 ? malloc(sizeof(*definitions) * (size_t)count) : NULL;
 	has_alpha = count > 0 ? calloc((size_t)count, 1) : NULL;
-	counted.maps = malloc(sizeof(*counted.maps) * WORLD_RT_TEXTURES);
-	counted.images = malloc(sizeof(*counted.images) * WORLD_RT_TEXTURES);
+	counted.maps = malloc(sizeof(*counted.maps) * WORLD_RT_GUEST_TEXTURES);
+	counted.images = malloc(sizeof(*counted.images) * WORLD_RT_GUEST_TEXTURES);
 	counted.keys = malloc(sizeof(*counted.keys) * WORLD_RT_MATERIALS);
 	if (!definitions || !has_alpha || !counted.maps || !counted.images || !counted.keys)
 		goto done;
@@ -3566,7 +3566,7 @@ static void world_rt_preload(void)
 	world_rt.preloading = 1;
 	for (pass = 0; pass < 2; pass++)
 	{
-		long tex_limit = pass == 0 ? WORLD_RT_TEXTURES - 32 : WORLD_RT_TEXTURES - 48;
+		long tex_limit = pass == 0 ? WORLD_RT_GUEST_TEXTURES - 32 : WORLD_RT_GUEST_TEXTURES - 48;
 
 		for (index = 0; index < count; index++)
 		{
@@ -3677,7 +3677,7 @@ static void world_rt_preload_bsps(void)
 
 		if (b == world_rt.bsp_index || world_rt.bsps[b].render != 0)
 			continue;
-		if (slots_used > WORLD_RT_TEXTURES - 64 || world_rt.material_count > WORLD_RT_MATERIALS - 256)
+		if (slots_used > WORLD_RT_GUEST_TEXTURES - 64 || world_rt.material_count > WORLD_RT_MATERIALS - 256)
 			break;
 		pane_count = world_rt_source_pane_count(b);
 		if (pane_count < 0)

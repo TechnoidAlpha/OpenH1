@@ -21,13 +21,13 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define LT2_IMAGE_COMPOSE_OUT (LT2_IMAGE_OWN_VOLUME + 5)
 #define LT2_RECEIVER_FIRST_PERSON 65535u
 
-#define FOG_SCREEN_SLOT 512
+#define FOG_SCREEN_SLOT 1024
 #define GRID_WIDTH 160
 #define GRID_HEIGHT 90
 #define GRID_DEPTH 64
 #define GRID_FOG_TEXEL 2
 
-// Exact layout match to lt2_common.glsl set 0 / set 1 (with 516 hit_textures for fog screen slots 512..515).
+// Exact layout match to lt2_common.glsl set 0 / set 1 (with 1028 hit_textures for fog screen slots 1024..1027).
 layout(set = 0, binding = 0, std140) uniform Lt2Uniforms
 {
     vec4 camera[4];

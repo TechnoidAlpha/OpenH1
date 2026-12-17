@@ -10524,7 +10524,7 @@ void xgpu_vulkan_pt_cubes_set(struct xgpu_vulkan_buffer *buffer)
 
 static int pt_cubes_stand_in_make(void)
 {
-	static const uint32_t zeros[2 * 512];
+	static const uint32_t zeros[2 * XGPU_VULKAN_RT_GELS];
 
 	vk.pt_cubes_stand_in = xgpu_vulkan_buffer_create(sizeof(zeros));
 	if (!vk.pt_cubes_stand_in)

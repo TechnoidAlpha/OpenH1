@@ -14,7 +14,7 @@
 layout(early_fragment_tests) in;
 #endif
 
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS
 #define MATERIAL_DRAW_STAGES
 

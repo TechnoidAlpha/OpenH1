@@ -96,9 +96,12 @@ enum
 	XGPU_WORLD_RT_POSES) */
 	WORLD_RT_POSES = 512,
 	/* the materials and textures' slots of a map (xgpu_stream.h's
-	XGPU_WORLD_RT_MATERIALS, _TEXTURES: slot 0 none) */
+	XGPU_WORLD_RT_MATERIALS, _TEXTURES: slot 0 none; guest map textures cap at
+	WORLD_RT_GUEST_TEXTURES so host-managed Track 4 bindless textures own
+	[640..1023] without colliding with guest slots [1..639]) */
 	WORLD_RT_MATERIALS = 4096,
-	WORLD_RT_TEXTURES = 512,
+	WORLD_RT_TEXTURES = 1024,
+	WORLD_RT_GUEST_TEXTURES = 640,
 	/* a model's details (world_rt_source_detail's: its levels, models.c's
 	NUMBER_OF_DETAIL_LEVELS_PER_MODEL, by model_detail.h's three rules, by
 	the choices of permutations its objects use, at most

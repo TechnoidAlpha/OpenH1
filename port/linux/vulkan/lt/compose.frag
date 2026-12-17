@@ -73,7 +73,7 @@ layout(set = 1, binding = 6) uniform sampler2D decals;
 layout(set = 3, binding = 12) uniform sampler2D lt_grid;
 // (the hit set's textures: past the scene's, the fog screen's layers' maps, xgpu_vulkan.h's
 // XGPU_VULKAN_RT_FOG_SCREEN_SLOT)
-#define FOG_SCREEN_SLOT 512
+#define FOG_SCREEN_SLOT 1024
 layout(set = 4, binding = 1) uniform sampler2D hit_textures[FOG_SCREEN_SLOT + 4];
 
 layout(location = 0) out vec4 result;

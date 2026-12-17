@@ -180,6 +180,8 @@ for each scene), each texture slot's and each mesh's; ~/dev/rt2-scene-records.md
 _Static_assert(XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM <= SCENE_INSTANCES_MOST &&
 	SCENE_INSTANCES_MOST == 8192u &&
 	XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS &&
+	SCENE_TEXTURE_OFFSET == 0u &&
+	SCENE_MESH_OFFSET == SCENE_TEXTURE_OFFSET + SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS &&
 	XGPU_STREAM_WORLD_AO_MESHES == SCENE_MESHES &&
 	XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM <= SCENE_INSTANCE_GLOW_INDEX_MASK + 1u &&
 	RT_HIT_INSTANCES < RT_HIT_EMITTER_SLOTS &&
@@ -268,11 +270,11 @@ struct rt_prev_inst
 /* the textures' slots: the scene's, then the fog screen's layers' maps
 (xgpu_vulkan_rt_fog_screen_maps), which the game's slots never name.
 Host-managed bindless images (e.g. Track 4 surface synth normal/ORM maps)
-allocate from [RT_HOST_TEX_FIRST .. XGPU_WORLD_RT_TEXTURES - 1] (476..511),
-never colliding with guest slots 1..475. */
-#define RT_HOST_TEX_FIRST 476u
+allocate from [RT_HOST_TEX_FIRST .. XGPU_WORLD_RT_TEXTURES - 1] (640..1023),
+never colliding with guest slots 1..639. */
+#define RT_HOST_TEX_FIRST 640u
 #define RT_HOST_TEX_COUNT (XGPU_WORLD_RT_TEXTURES - RT_HOST_TEX_FIRST)
-_Static_assert(RT_HOST_TEX_FIRST > 0u && RT_HOST_TEX_FIRST < XGPU_WORLD_RT_TEXTURES,
+_Static_assert(RT_HOST_TEX_FIRST > 0u && RT_HOST_TEX_FIRST < XGPU_WORLD_RT_TEXTURES && RT_HOST_TEX_COUNT == 384u,
 	"host bindless texture range inside XGPU_WORLD_RT_TEXTURES");
 #define RT_TEXTURE_SLOTS (XGPU_WORLD_RT_TEXTURES + XGPU_VULKAN_RT_FOG_SCREEN_LAYERS)
 _Static_assert(XGPU_VULKAN_RT_GELS == XGPU_WORLD_RT_TEXTURES,
@@ -3004,7 +3006,7 @@ uint16_t xgpu_vulkan_rt_register_host_image(struct xgpu_vulkan_image *img, uint3
 			return (uint16_t)slot;
 		}
 	}
-	/* Allocate top-down from dedicated host range [476..511], never colliding with guest slots. */
+	/* Allocate top-down from dedicated host range [640..1023], never colliding with guest slots. */
 	for (i = 0u; i < RT_HOST_TEX_COUNT; i++)
 	{
 		uint32_t slot = XGPU_WORLD_RT_TEXTURES - 1u - i;

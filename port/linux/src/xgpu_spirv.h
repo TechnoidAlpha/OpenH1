@@ -84,7 +84,7 @@ from XGPU_SPIRV_RT_HIT_MATERIALS, sixteen each; the textures' slots; the
 level an alpha map is sampled at) */
 #define XGPU_SPIRV_RT_HIT_MESHES 4096u
 #define XGPU_SPIRV_RT_HIT_MATERIALS (4096u * 4u)
-#define XGPU_SPIRV_RT_HIT_TEXTURES 512u
+#define XGPU_SPIRV_RT_HIT_TEXTURES 1024u
 /* (a material's flags' transparent bit, its third word's: xgpu_stream.h's
 XGPU_WORLD_RT_MATERIAL_TRANSPARENT, a candidate never taken) */
 #define XGPU_SPIRV_RT_HIT_TRANSPARENT 4u

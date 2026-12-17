@@ -1010,7 +1010,7 @@ lighting's, and the 16x1 RGBA32F reader metadata (lt2_read_meta, binding 24);
 the bounced light's stand-in where none: xgpu_vulkan_lt2_read_set) */
 #define XGPU_VULKAN_BINDING_LT2_READ 16
 #define XGPU_VULKAN_LT2_READS 9
-/* PT model cubemap blur/tint table (2 * 512 uints = 4 KB, written by lt2_reflect_cube_mean.comp)
+/* PT model cubemap blur/tint table (2 * XGPU_WORLD_RT_TEXTURES uints = 8 KB, written by lt2_reflect_cube_mean.comp)
  * bound in XGPU_VULKAN_SET_OCCLUSION for direct PT-native model G-buffer emission in material_draw_model_pt.frag */
 #define XGPU_VULKAN_BINDING_PT_CUBES 25
 void xgpu_vulkan_pt_cubes_set(struct xgpu_vulkan_buffer *buffer);
@@ -1250,14 +1250,14 @@ each frame before the pass; and whether a slot's cube map has been found */
 /* the hit set's gel cubes (set 1 binding 4): one a scene texture slot, its
 cube (a stand-in where it has none), so every gel a frame names has its
 entry (lt/lt2_lights.glsl's lt2_gel_cubes) */
-#define XGPU_VULKAN_RT_GELS 512u
+#define XGPU_VULKAN_RT_GELS 1024u
 int xgpu_vulkan_rt_gel_found(uint32_t slot);
 /* the fog screen's layers' maps (the hit set's binding 1 past the scene's
 slots: XGPU_VULKAN_RT_FOG_SCREEN_SLOT, one a layer, which the compose reads,
 lt/compose.frag's fog_screen_noise): each layer's frame of the screen's map
 as the game's screen draw sampled it (its stages; count of them, the rest
 none), set before the pass */
-#define XGPU_VULKAN_RT_FOG_SCREEN_SLOT 512u
+#define XGPU_VULKAN_RT_FOG_SCREEN_SLOT 1024u
 #define XGPU_VULKAN_RT_FOG_SCREEN_LAYERS 4u
 struct xgpu_stream_texture_stage;
 void xgpu_vulkan_rt_fog_screen_maps(const struct xgpu_stream_texture_stage *stages, uint32_t count);

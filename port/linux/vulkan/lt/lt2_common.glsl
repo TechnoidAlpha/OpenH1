@@ -69,7 +69,7 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 
 #define HIT_MESHES 4096u
 #define HIT_MATERIALS (4096u * 4u)
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 
 // ---------- slots (xgpu_vulkan_lt2.h's LT2_IMAGE_*, LT2_BUFFER_*)
 #define LT2_IMAGE_INPUTS 0

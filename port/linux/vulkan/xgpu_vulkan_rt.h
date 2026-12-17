@@ -113,8 +113,8 @@ int xgpu_vulkan_rt_material_eval_pbr(uint32_t material, uint32_t *out_bits, uint
 	float *out_perp_a, float *out_para_a);
 
 /* Register a host-owned 2D VkImage (e.g. Track 4 surface synth normal/ORM map) into the
- * dedicated host-managed top bindless range [476..511] of hit_textures[], deduplicated by
- * image pointer. Returns the allocated slot in [476..511], or 0 if RT is not ready / full. */
+ * dedicated host-managed top bindless range [640..1023] of hit_textures[], deduplicated by
+ * image pointer. Returns the allocated slot in [640..1023], or 0 if RT is not ready / full. */
 uint16_t xgpu_vulkan_rt_register_host_image(struct xgpu_vulkan_image *img, uint32_t usage);
 
 /* Unregister a previously registered host-owned image from hit_textures[] before destroying it. */

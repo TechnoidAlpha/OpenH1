@@ -103,7 +103,11 @@ struct Lt2LightMore
 #ifndef LT2_GELS_DECLARED
 #define LT2_GELS_DECLARED
 // (one a scene texture slot: xgpu_stream.h's XGPU_WORLD_RT_TEXTURES, each slot's cube, a stand-in where it has none)
-layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[512];
+#ifdef HIT_TEXTURES
+layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[HIT_TEXTURES];
+#else
+layout(set = 1, binding = 4) uniform samplerCube lt2_gel_cubes[1024];
+#endif
 #endif
 
 // what this file gives beyond the contract's stub (lane F tests them)
