@@ -325,6 +325,9 @@ static struct
 	/* the host: each player's unit given the start kit (or whose weapons
 	are its own: royale_loot_kit_action) */
 	long kitted_unit[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
+	/* the host: the player's next unit given the start kit whatever the
+	phase (Glassed's: a mate a beacon's call brings back) */
+	boolean kit_owed[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
 	/* the host: weapons a unit held (a real drop when loose), and the kits'
 	pistols */
 	long held_items[ROYALE_LOOT_MAXIMUM_HELD];
@@ -567,6 +570,7 @@ static void royale_loot_give_kit(
 	struct object_placement_data placement;
 	long weapon_index;
 	short grenade;
+	short action;
 
 	if (!royale_loot.started || network_game_distributed_client() || !player ||
 		!VALID_INDEX(slot, HALO_PORT_MAXIMUM_NETWORK_PLAYERS) || player->quit_out_of_game ||
@@ -577,8 +581,12 @@ static void royale_loot_give_kit(
 	unit = unit_try_and_get(player->unit_index);
 	if (!unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
 		return;
-	switch (royale_loot_kit_action(royale_phase(), royale_player_state(player_index),
-		royale_loot.kitted_unit[slot] == player->unit_index, royale_loot_unit_armed(player->unit_index)))
+	action = royale_loot_kit_action(royale_phase(), royale_player_state(player_index),
+		royale_loot.kitted_unit[slot] == player->unit_index, royale_loot_unit_armed(player->unit_index));
+	/* (a mate a beacon's call brings back: the start kit, not the spawn's) */
+	if (royale_loot.kit_owed[slot] && royale_loot.kitted_unit[slot] != player->unit_index)
+		action = ROYALE_LOOT_KIT_GIVE;
+	switch (action)
 	{
 	case ROYALE_LOOT_KIT_GIVE:
 		break;
@@ -589,6 +597,7 @@ static void royale_loot_give_kit(
 		return;
 	}
 	royale_loot.kitted_unit[slot] = player->unit_index;
+	royale_loot.kit_owed[slot] = FALSE;
 	royale_loot_delete_weapons(player->unit_index);
 	for (grenade = 0; grenade < NUMBER_OF_UNIT_GRENADE_TYPES; grenade++)
 		unit->unit.grenade_counts[grenade] = 0;
@@ -636,6 +645,15 @@ void royale_loot_postspawn(
 	long player_index)
 {
 	royale_loot_give_kit(player_index);
+}
+
+void royale_loot_owe_kit(
+	long player_index)
+{
+	long slot = player_index != NONE ? DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index) : NONE;
+
+	if (royale_loot.started && !network_game_distributed_client() && VALID_INDEX(slot, HALO_PORT_MAXIMUM_NETWORK_PLAYERS))
+		royale_loot.kit_owed[slot] = TRUE;
 }
 
 /* each pod: waits for its time in PLAY, falls (every machine its own

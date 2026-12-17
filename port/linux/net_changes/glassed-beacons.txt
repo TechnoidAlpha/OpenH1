@@ -1,0 +1,4 @@
+a Glassed game's Royale state carries, after the map config's hash, each
+squad's beacon call spent and the calls being held: the caller, the beacon and
+the match tick it began (royale.c's royale_beacon_write); an older machine
+refuses the state
