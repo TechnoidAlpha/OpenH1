@@ -12,6 +12,7 @@
 #define LT2_OWN uvec4 tiles; uvec4 lists; uvec4 air; vec4 sky;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
+#include "lt2_fog_sim.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -294,6 +295,14 @@ void main()
                 float lamps_dyn = 0.0;
                 if (SPEC_HAS_DYNAMIC)
                 {
+                    bool fog_sim_on = lt2_fog_sim_active();
+                    float fog_sim_rho = 0.0;
+                    if (fog_sim_on && z < 26.0)
+                    {
+                        FogSimMeta fm = lt2_fog_sim_load_meta(LT2_IMAGE_FOG_SIM);
+                        if (fm.active_strength > 0.5)
+                            fog_sim_rho = lt2_fog_sim_density(fm, p);
+                    }
                     float far_dyn_fade = 1.0 - smoothstep(14.0, 42.0, z);
                     uvec2 range = (far_dyn_fade > 1.0e-4 || z < 24.0) ? lt2_lights_at(p) : uvec2(0u);
                     if (range.y > 0u)
@@ -316,10 +325,12 @@ void main()
                             vec3 d = to * inversesqrt(d2);
                             vec3 power = lt2_light_unshadowed(l, m, from, p, d, d);
                             if (!is_fp_light)
-                                power *= far_dyn_fade;
-                            if ((own.air.y & 1u) != 0u && is_fp_light && lt2_luminance(power) > 0.005 && d2 > 0.01)
+                                power *= (fog_sim_rho > 0.08) ? max(far_dyn_fade, 0.75) : far_dyn_fade;
+                            float p_lum = lt2_luminance(power);
+                            if (((own.air.y & 1u) != 0u && is_fp_light && p_lum > 0.005 && d2 > 0.01) ||
+                                (fog_sim_rho > 0.08 && p_lum > 0.18 && d2 < 256.0 && d2 > 0.01))
                             {
-                                // Defer PT flashlight-shadowed froxel to the RT active pass.
+                                // Defer PT flashlight-shadowed or blast-lit interactive-fog froxel to the RT active pass.
                                 need_active = true;
                                 break;
                             }

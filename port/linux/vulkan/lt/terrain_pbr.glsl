@@ -451,9 +451,9 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     float patch_dry = 0.62 * (0.5 + 0.5 * terr_val2(rq_wu * 2.94))
                     + 0.38 * (0.5 + 0.5 * terr_val2(rq_wu * 11.9));
 
-    // Align handoff with outer 3D grass feathering (16..34m) so dark humus sits under dense hero grass
-    // and transitions seamlessly into lush sunlit macro meadow hills at distance.
-    float far_turf = smoothstep(16.0, 34.0, dist_m);
+    // Align handoff with unified hierarchical 3D grass (Tier 1 fades 15..24m, Tier 0 grows/shrinks 33.5..47.2m)
+    // so rich dark humus sits under dense near carpet and brightens seamlessly into sunlit macro meadow hills.
+    float far_turf = smoothstep(22.0, 44.0, dist_m);
 
     // 1. Foreground rich deep earthy olive root-thatch soil under 3D grass blades
     vec3 fg_col = albedo;
@@ -653,7 +653,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             float h1 = terr_desert_macro_h(p_m, 0.55, 0.35 * (1.0 - grass_w), vein1, base1);
             float cav1 = clamp(0.92 + 0.65 * (h1 - base1), 0.72, 1.06) * mix(1.0, 0.86, vein1);
             vec3 dirt_c = col * cav1;
-            vec3 grass_c = col * mix(vec3(0.54, 0.72, 0.38), vec3(0.66, 1.16, 0.42), smoothstep(10.0, 22.0, dist_m));
+            vec3 grass_c = col * mix(vec3(0.54, 0.72, 0.38), vec3(0.66, 1.16, 0.42), smoothstep(18.0, 38.0, dist_m));
             col = mix(dirt_c, grass_c, grass_w);
             r = mix(0.86, 0.78, grass_w);
             f0 = vec3(mix(0.020, 0.024, grass_w));

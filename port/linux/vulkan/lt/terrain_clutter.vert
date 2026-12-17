@@ -13,6 +13,9 @@ layout(set = 0, binding = 0, std140) uniform ClutterConstants
     vec4 sc_offset;         // screen conversion offset
     uvec4 chunk_meta;       // x = corners_word, y = positions_word, z = attributes_word, w = materials_word
     uvec4 extra;            // x = pt_flags, y = biome, z = tri_count, w = inst_base_word
+    vec4 cam_eye_time;      // xyz = live camera eye (world), w = monotonic elapsed time (seconds)
+    vec4 bend_spheres[4];   // xyz = world center (player boots + 3 nearest vehicles/bipeds), w = radius (0 = off)
+    vec4 fade_params;       // x = biome wind amplitude, yzw = reserved
 } cc;
 
 layout(set = 0, binding = 1, std140) uniform Draw
@@ -101,12 +104,100 @@ void main()
         vec4 r2 = uintBitsToFloat(uvec4(
             table.words[inst_at + 8u], table.words[inst_at + 9u],
             table.words[inst_at + 10u], table.words[inst_at + 11u]));
+        uint proto_flags = table.words[inst_at + 13u];
+        uint proto_id = proto_flags & 0xFFu;
+        uint tier = (proto_flags >> 8u) & 3u;
+        bool is_grass = (proto_id < 6u);
+
+        // Zero-popping continuous per-frame radial distance height-grow around live camera eye.
+        // Uses instance translation (r0.w, r1.w) so every vertex of a patch grows uniformly without tearing.
+        // Every tier satisfies R_SCATTER - ANCHOR_HYST (1.60) > R_ZERO -> mathematically 0% pop-in!
+        vec3 inst_pos = vec3(r0.w, r1.w, r2.w);
+        float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
+        float grow;
+        if (tier == 0u)
+            grow = smoothstep(15.50, 11.00, cam_d);      // Tier 0: Coarse persistent grass (47.2m -> 33.5m)
+        else if (tier == 1u)
+            grow = smoothstep(7.80, 5.00, cam_d);        // Tier 1: Fine infill grass (23.8m -> 15.2m)
+        else if (tier == 2u)
+            grow = smoothstep(7.60, 5.00, cam_d);        // Tier 2: Fine stones / shells (23.2m -> 15.2m)
+        else
+            grow = smoothstep(11.50, 7.80, cam_d);       // Tier 3: Coarse scree (35.1m -> 23.8m)
+
+        if (grow <= 0.001)
+        {
+            gl_Position = vec4(0.0, 0.0, 0.0, -1.0);
+            v_world_pos = inst_pos;
+            v_world_normal = vec3(0.0, 0.0, 1.0);
+            v_color_kind = vec4(0.0);
+            v_uv = vec2(0.0);
+            v_mat_id = 4082u;
+            v_pt_flags = cc.extra.x;
+            return;
+        }
+
+        // Grow smoothly out of soil before rigid world transform (roots stay anchored at z ~ 0)
+        lpos.z *= grow;
+        lpos.xy *= mix(is_grass ? 0.45 : 0.35, 1.0, grow);
+
         vec4 lp4 = vec4(lpos, 1.0);
         wpos = vec3(dot(r0, lp4), dot(r1, lp4), dot(r2, lp4));
 
         // Rigid uniform-scale rotation preserves normals under mat3(xform) * lnorm followed by normalize
         vec3 wn = vec3(dot(r0.xyz, lnorm), dot(r1.xyz, lnorm), dot(r2.xyz, lnorm));
         wnorm = dot(wn, wn) > 1.0e-12 ? normalize(wn) : vec3(0.0, 0.0, 1.0);
+
+        if (is_grass)
+        {
+            float h = clamp(uv.x, 0.0, 1.0);
+            float flex = h * h;
+
+            // Subtle organic travelling breeze + blade flutter (strictly rooted at h = 0)
+            float wind_amp = cc.fade_params.x;
+            if (wind_amp > 0.001 && flex > 1.0e-5)
+            {
+                float t = cc.cam_eye_time.w;
+                vec2 wind_dir = vec2(0.82, -0.57);
+                vec2 wind_perp = vec2(0.57, 0.82);
+                float gust_phase = dot(wpos.xy, wind_dir) * 0.42 - t * 2.15;
+                float gust = 0.55 + 0.45 * sin(gust_phase + 0.70 * sin(dot(wpos.xy, wind_perp) * 0.28 - t * 0.85));
+                float flutter = sin(t * 3.40 + dot(inst_pos.xy, vec2(2.7, 1.9)) + dot(wpos.xy, vec2(5.1, -3.7)));
+                float sway_len = (0.011 * gust + 0.0045 * flutter) * flex * grow * wind_amp;
+                float cross_len = 0.0032 * cos(t * 2.60 + dot(wpos.xy, vec2(3.3, 4.1))) * flex * grow * wind_amp;
+                wpos.xy += wind_dir * sway_len + wind_perp * cross_len;
+                // Arc-length preservation: tips dip slightly as they lean so blades never stretch
+                wpos.z -= 0.28 * abs(sway_len) * h;
+            }
+
+            // Live player boots + up to 3 nearest moving vehicles/bipeds grass bending
+            if (h > 1.0e-4)
+            {
+                for (int bi = 0; bi < 4; bi++)
+                {
+                    vec4 sph = cc.bend_spheres[bi];
+                    if (sph.w > 0.001)
+                    {
+                        vec3 d = wpos - sph.xyz;
+                        float v_lim = sph.w * 1.45;
+                        if (abs(d.z) < v_lim)
+                        {
+                            float d_xy = length(d.xy);
+                            if (d_xy < sph.w)
+                            {
+                                float push = 1.0 - smoothstep(0.0, sph.w, d_xy);
+                                float vfade = 1.0 - smoothstep(sph.w * 0.65, v_lim, abs(d.z));
+                                float strength = push * push * vfade * h;
+                                vec2 dir = (d_xy > 1.0e-4) ? (d.xy / d_xy) : vec2(1.0, 0.0);
+                                float disp = strength * min(sph.w * 0.24, 0.045) * grow;
+                                wpos.xy += dir * disp;
+                                wpos.z -= disp * 0.68;
+                                wnorm = normalize(wnorm + vec3(dir * (0.45 * strength), 0.15 * strength));
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         uint packed_tint = table.words[inst_at + 12u];
         if (packed_tint != 0u && packed_tint != 0xFFFFFFFFu)

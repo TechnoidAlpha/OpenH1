@@ -2470,6 +2470,55 @@ int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float 
 	return count;
 }
 
+int xgpu_vulkan_lt2_lights_fog_impulses(const float center[3], float max_horiz_dist,
+	float z_min, float z_max, struct xgpu_vulkan_lt2_fog_light *out, int capacity)
+{
+	int index, count = 0;
+	float max_d2 = max_horiz_dist * max_horiz_dist;
+
+	if (!lt2d.made || !lt2_lights.rows || !out || capacity <= 0 || !center)
+		return 0;
+	for (index = 0; index < lt2_lights.top && count < capacity; index++)
+	{
+		int row = lt2_lights.changing_row + index;
+		const float (*light)[4] = lt2_lights.rows[row];
+		uint32_t flags;
+		float lum, dx, dy, pz, range;
+		int is_proj, is_fp;
+
+		if (light[2][3] != LT2_SHAPE_POINT && light[2][3] != LT2_SHAPE_LINE)
+			continue;
+		lum = 0.2126f * light[1][0] + 0.7152f * light[1][1] + 0.0722f * light[1][2];
+		if (!(lum > 0.20f))
+			continue;
+		memcpy(&flags, &light[4][3], sizeof(flags));
+		if (flags & (LT2_LIGHT_STILL | LT2_LIGHT_STILL_COPY | LT2_LIGHT_LIGHTMAP | LT2_LIGHT_SKY))
+			continue;
+		is_proj = (flags & LT2_LIGHT_PROJECTILE) != 0u;
+		is_fp = (flags & LT2_LIGHT_FIRST_PERSON) != 0u;
+		if (is_fp)
+			continue;
+		if (!is_proj && lum < 1.25f)
+			continue;
+		dx = light[0][0] - center[0];
+		dy = light[0][1] - center[1];
+		pz = light[0][2];
+		if (dx * dx + dy * dy > max_d2 || pz < z_min || pz > z_max)
+			continue;
+		range = light[0][3] > 0.0f ? light[0][3] : 3.0f;
+		if (!is_proj && range > 12.0f)
+			continue;
+		out[count].pos[0] = light[0][0];
+		out[count].pos[1] = light[0][1];
+		out[count].pos[2] = light[0][2];
+		out[count].radius = range;
+		out[count].lum = lum;
+		out[count].flags = (is_proj ? 1u : 0u);
+		count++;
+	}
+	return count;
+}
+
 int xgpu_vulkan_lt2_lights_still_whole(void)
 {
 	return !lt2d.made || !lt2_lights.still_waiting;

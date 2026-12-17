@@ -759,6 +759,7 @@ static struct
 	int clutter_protos_uploaded;
 	uint32_t clutter_mat_biome;
 	int clutter_mat_uploaded;
+	uint32_t terrain_scenery_seen_bsp;
 	/* the meshes' storage: its buffers, and what of the last is taken */
 	struct rt_buffer chunks[RT_CHUNKS];
 	uint32_t chunk_count;
@@ -1461,6 +1462,7 @@ static void rt_meshes_release(void)
 	rt.clutter_version++;
 	rt.clutter_protos_uploaded = 0;
 	rt.clutter_mat_uploaded = 0;
+	rt.terrain_scenery_seen_bsp = 0u;
 	/* (a new hit table: the GPU may still read the old) */
 	if (rt.hit_buffer.buffer)
 		rt_garbage_add(&rt.hit_buffer, VK_NULL_HANDLE);
@@ -2709,6 +2711,7 @@ static void rt_store_forget(void)
 	xgpu_vulkan_terrain_reset();
 	rt_terrain_release_clutter_meshes();
 	rt.clutter_mat_uploaded = 0;
+	rt.terrain_scenery_seen_bsp = 0u;
 }
 
 /* a lattice of r subdivisions' texels */
@@ -10360,6 +10363,11 @@ static void rt_scene_records(const struct rt_scene *scene)
 		}
 	}
 	xgpu_vulkan_scenery_scene_end();
+	{
+		uint32_t bsp_seen = rt.store_mesh ? rt.store_mesh : rt_store_structure();
+		if (bsp_seen)
+			rt.terrain_scenery_seen_bsp = bsp_seen;
+	}
 	/* Layer 3: populate SCENE_INSTANCE and SCENE_INSTANCE_PREV for TLAS-instanced clutter prototypes.
 	 * Guarded by per-scene clutter_records_key so steady-state refit frames skip the loop in 0.00 ms! */
 	{
@@ -12274,8 +12282,155 @@ static int rt_terrain_upload_prototypes(uint32_t biome)
 	return 1;
 }
 
-/* Refresh TLAS-instanced clutter placements ONLY when player moves > 4.5 wu (~14m) from anchor
- * or on initial BSP / stage0 base-texture load (0.00 ms CPU & 0 TLAS rebuilds on 99.9% of frames!). */
+/* Live per-frame camera eye & up to 4 dynamic grass-bending spheres (player boots + up to 3 nearest
+ * dynamic vehicles/bipeds) consumed by terrain_clutter.vert. */
+void xgpu_vulkan_rt_clutter_frame_info(float out_eye[3], float out_bend_spheres[4][4])
+{
+	struct
+	{
+		uint32_t key;
+		float dist2;
+		float sphere[4];
+	} best[3];
+	uint32_t best_count = 0u, index, k;
+
+	if (out_eye)
+		memset(out_eye, 0, sizeof(float) * 3u);
+	if (out_bend_spheres)
+		memset(out_bend_spheres, 0, sizeof(float) * 16u);
+	if (!rt.ready || !rt.eye_valid)
+		return;
+	if (out_eye)
+	{
+		out_eye[0] = rt.eye[0];
+		out_eye[1] = rt.eye[1];
+		out_eye[2] = rt.eye[2];
+	}
+	if (!out_bend_spheres)
+		return;
+
+	/* Sphere 0: Player boots (Chief eye is ~0.62 wu above ground) */
+	out_bend_spheres[0][0] = rt.eye[0];
+	out_bend_spheres[0][1] = rt.eye[1];
+	out_bend_spheres[0][2] = rt.eye[2] - 0.55f;
+	out_bend_spheres[0][3] = 0.42f;
+
+	/* Spheres 1..3: Up to 3 nearest dynamic vehicles/bipeds within 16 wu (~49m) */
+	for (index = 0u; index < rt.given_count && index < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; index++)
+	{
+		const struct xgpu_world_ao_instance *given = &rt.given[index];
+		const struct rt_mesh *mesh;
+		int is_dynamic = 0;
+		float col2_max = 0.0f, rad, bend_r, cx, cy, cz, dx, dy, dist2;
+		uint32_t key;
+		int c;
+
+		if (given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT && given->kind != XGPU_WORLD_AO_INSTANCE_PLAYER)
+			continue;
+		if (given->pad & XGPU_WORLD_AO_INSTANCE_GLASS)
+			continue;
+		if (given->mesh >= XGPU_STREAM_WORLD_AO_MESHES)
+			continue;
+		mesh = rt.meshes[given->mesh];
+		if (!mesh || !(mesh->radius > 0.05f))
+			continue;
+
+		if (mesh->skinned || given->kind == XGPU_WORLD_AO_INSTANCE_PLAYER || rt.built_flags[index] != 0u)
+			is_dynamic = 1;
+		else if (rt.facts_known && rt.facts && index < rt.facts_capacity &&
+			!(rt.facts[index][1] & XGPU_WORLD_RT_FACT_STILL))
+			is_dynamic = 1;
+		if (!is_dynamic)
+			continue;
+
+		for (c = 0; c < 3; c++)
+		{
+			float col2 = given->transform[0][c] * given->transform[0][c] +
+				given->transform[1][c] * given->transform[1][c] +
+				given->transform[2][c] * given->transform[2][c];
+			if (col2 > col2_max)
+				col2_max = col2;
+		}
+		rad = mesh->radius * sqrtf(col2_max > 1.0e-6f ? col2_max : 1.0f);
+		if (rad < 0.18f || rad > 2.20f)
+			continue;
+
+		cx = given->transform[0][0] * mesh->centre[0] + given->transform[0][1] * mesh->centre[1] +
+			given->transform[0][2] * mesh->centre[2] + given->transform[0][3];
+		cy = given->transform[1][0] * mesh->centre[0] + given->transform[1][1] * mesh->centre[1] +
+			given->transform[1][2] * mesh->centre[2] + given->transform[1][3];
+		cz = given->transform[2][0] * mesh->centre[0] + given->transform[2][1] * mesh->centre[1] +
+			given->transform[2][2] * mesh->centre[2] + given->transform[2][3];
+		if (!isfinite(cx) || !isfinite(cy) || !isfinite(cz))
+			continue;
+
+		dx = cx - rt.eye[0];
+		dy = cy - rt.eye[1];
+		dist2 = dx * dx + dy * dy;
+		if (dist2 > 16.0f * 16.0f || fabsf(cz - rt.eye[2]) > 4.5f)
+			continue;
+		/* Skip local player's own small shadow body (already covered by Sphere 0),
+		 * while keeping larger vehicles (e.g. Warthog the player is driving!). */
+		if (dist2 < 0.35f * 0.35f && rad < 0.55f)
+			continue;
+
+		bend_r = rad * 0.95f;
+		if (bend_r < 0.32f) bend_r = 0.32f;
+		if (bend_r > 1.35f) bend_r = 1.35f;
+		cz -= rad * 0.35f;
+
+		key = (rt.facts_known && rt.facts && index < rt.facts_capacity && rt.facts[index][0] != 0xFFFFFFFFu) ?
+			rt.facts[index][0] : (0x80000000u | (given->owner & 0xFFFFu));
+
+		/* Deduplicate multi-part objects (e.g. Warthog wheels/turret/chassis): keep largest part */
+		for (k = 0u; k < best_count; k++)
+		{
+			if (best[k].key == key)
+			{
+				if (bend_r > best[k].sphere[3])
+				{
+					best[k].dist2 = dist2;
+					best[k].sphere[0] = cx;
+					best[k].sphere[1] = cy;
+					best[k].sphere[2] = cz;
+					best[k].sphere[3] = bend_r;
+				}
+				break;
+			}
+		}
+		if (k < best_count)
+			continue;
+
+		if (best_count < 3u)
+		{
+			k = best_count++;
+		}
+		else
+		{
+			uint32_t worst = 0u;
+			for (k = 1u; k < 3u; k++)
+			{
+				if (best[k].dist2 > best[worst].dist2)
+					worst = k;
+			}
+			if (dist2 >= best[worst].dist2)
+				continue;
+			k = worst;
+		}
+		best[k].key = key;
+		best[k].dist2 = dist2;
+		best[k].sphere[0] = cx;
+		best[k].sphere[1] = cy;
+		best[k].sphere[2] = cz;
+		best[k].sphere[3] = bend_r;
+	}
+
+	for (k = 0u; k < best_count; k++)
+		memcpy(out_bend_spheres[1u + k], best[k].sphere, sizeof(float) * 4u);
+}
+
+/* Refresh TLAS-instanced clutter placements ONLY when player moves > 1.60 wu (~4.9m) from anchor
+ * or on initial BSP / stage0 base-texture load (0.00 ms CPU & 0 TLAS rebuilds on steady frames!). */
 static void rt_terrain_update_clutter(void)
 {
 	static const float default_fwd[3] = { 1.0f, 0.0f, 0.0f };
@@ -12379,8 +12534,34 @@ static void rt_terrain_apply_if_needed(void)
 		mesh->count, rt.hit_words, rt.hit_used, RT_HIT_MESH,
 		rt.hit_words[SCENE_MESH_AT + bsp_id * SCENE_MESH_WORDS + SCENE_MESH_CLUSTERS]);
 
-	rock_count = xgpu_vulkan_scenery_get_rocks(rocks_tmp, XGPU_TERRAIN_MAX_ROCKS);
 	mat_gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	/* Ensure grounded rocks have been scanned for this BSP BEFORE initial subdivision,
+	 * eliminating the redundant double BSP build (rocks=0 -> rocks=13) hitch on first spawn! */
+	if (rt.terrain_scenery_seen_bsp != bsp_id)
+	{
+		if (!rt.given_count || !rt.facts_known || !rt.facts)
+			return;
+		xgpu_vulkan_scenery_scene_begin(rt.hit_words, rt.hit_used, RT_HIT_MESH,
+			bsp_id, mesh->count, mat_gen);
+		for (i = 0u; i < rt.given_count && i < rt.facts_capacity &&
+			i < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; i++)
+		{
+			const struct rt_mesh *im = rt.given[i].mesh < XGPU_STREAM_WORLD_AO_MESHES ?
+				rt.meshes[rt.given[i].mesh] : NULL;
+			uint32_t obj_key = rt.facts[i][0];
+
+			if (im && im->indexed && !im->skinned &&
+				obj_key != 0xFFFFFFFFu && obj_key != 0u)
+			{
+				xgpu_vulkan_scenery_instance(rt.hit_words, rt.hit_used, RT_HIT_MESH,
+					obj_key, rt.given[i].mesh, im->count, rt.given[i].transform);
+			}
+		}
+		xgpu_vulkan_scenery_scene_end();
+		rt.terrain_scenery_seen_bsp = bsp_id;
+	}
+
+	rock_count = xgpu_vulkan_scenery_get_rocks(rocks_tmp, XGPU_TERRAIN_MAX_ROCKS);
 	if (!xgpu_vulkan_terrain_needs_build(bsp_id, rock_count, mat_gen))
 		return;
 
@@ -12524,7 +12705,7 @@ int xgpu_vulkan_rt_build(void)
 	rt_textures_find();
 	if (rt.compacted_count && xgpu_vulkan_completed() >= rt.compacted_serial)
 		rt_meshes_compact(xgpu_vulkan_early_commands());
-	/* Layer 1 & Layer 3: subdivide/displace walkable BSP & refresh instanced clutter (>4.5 wu anchor shift) */
+	/* Layer 1 & Layer 3: subdivide/displace walkable BSP & refresh instanced clutter (>1.60 wu anchor shift) */
 	rt_terrain_apply_if_needed();
 	rt_terrain_update_clutter();
 	/* (the objects' opacity as the light-transport pass is on or off: the

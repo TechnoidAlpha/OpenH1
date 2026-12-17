@@ -2,6 +2,8 @@
 #ifndef LT2_PT_WF_COMPOSE_GLSL
 #define LT2_PT_WF_COMPOSE_GLSL
 
+#include "lt2_fog_sim.glsl"
+
 #define WF_COMPOSE_GRID_W 160
 #define WF_COMPOSE_GRID_H 90
 #define WF_COMPOSE_GRID_D 64
@@ -308,7 +310,24 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
             float z;
             camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
             vec2 cov = fog_coverage(fog, eye, p, z);
-            if (cov.x > 1.0e-5 || cov.y > 1.0e-5)
+            if (fog.planar.y > 1.0e-5 && lt2_fog_sim_active())
+            {
+                vec4 open_dom = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 3, last), 0);
+                vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
+                vec3 pln_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 6, last), 0).rgb;
+                vec3 fog_ratio = wf_compose_fog_ratio(pixel, z);
+                float T_pln;
+                vec3 S_pln;
+                lt2_fog_sim_integrate(WF_COMPOSE_VOL_GRID, pixel, eye, p, z, fog.plane, fog.atmospheric,
+                    fog.planar.xy, pln_col, open_dom.rgb, fog_ratio, T_pln, S_pln);
+                float e_a = fog_eye_share(fog, eye, open_dom.w);
+                float f_a = cov.x;
+                float transmittance = (1.0 - f_a) * T_pln;
+                vec3 S_atm = atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln))) * fog_ratio;
+                vec3 scattered = S_atm + S_pln * (1.0 - e_a * f_a);
+                seen = transmittance * seen + max(scattered + air, vec3(0.0));
+            }
+            else if (cov.x > 1.0e-5 || cov.y > 1.0e-5)
             {
                 float transmittance = (1.0 - cov.x) * (1.0 - cov.y);
                 float dom = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 3, last), 0).w;

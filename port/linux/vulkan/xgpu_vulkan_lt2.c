@@ -1653,6 +1653,7 @@ void xgpu_vulkan_lt2_kernels_stop(void)
 	xgpu_vulkan_lt2_blasts_shutdown();
 	xgpu_vulkan_lt2_vol_effects_shutdown();
 	xgpu_vulkan_lt2_blood_decals_shutdown();
+	xgpu_vulkan_lt2_fog_sim_shutdown();
 	xgpu_vulkan_lt_sky_atmo_shutdown();
 	xgpu_vulkan_acoustic_shutdown();
 	xgpu_vulkan_lt2_primary_shutdown();
@@ -6106,6 +6107,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 
 			(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_scale_snap.comp", groups, NULL, 0, &snapped, 1);
 		}
+		/* SOTA Interactive 3D Volumetric Floor Fog: 0.00 ms on non-planar maps,
+		runs before air/volume/compose so froxel lighting and compose share live 3D density. */
+		(void)xgpu_vulkan_lt2_fog_sim_step(&frame);
 		if (air_deferred)
 			xgpu_vulkan_lt2_lights_draw_deferred(&frame);
 		else
@@ -6271,6 +6275,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 							sizeof(param2), sizeof(param2));
 				}
 			}
+			lt2.light_read.reads[6] = xgpu_vulkan_lt2_fog_sim_image();
 			if (pt.logged_width != frame.width || pt.logged_height != frame.height ||
 				pt.logged_full_width != frame.full_width || pt.logged_full_height != frame.full_height)
 			{
@@ -6316,6 +6321,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				lt2_air_kept_internal.images[LT2_IMAGE_PREVIOUS_INPUTS] = internal.images[LT2_IMAGE_PREVIOUS_INPUTS];
 				lt2_air_kept_internal.images[LT2_IMAGE_LIGHTS] = internal.images[LT2_IMAGE_LIGHTS];
 				lt2_air_kept_internal.images[LT2_IMAGE_OWN_LIGHTS] = internal.images[LT2_IMAGE_OWN_LIGHTS];
+				lt2_air_kept_internal.images[LT2_IMAGE_FOG_SIM] = internal.images[LT2_IMAGE_FOG_SIM];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_LIGHTS + 2] = internal.buffers[LT2_BUFFER_OWN_LIGHTS + 2];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1];

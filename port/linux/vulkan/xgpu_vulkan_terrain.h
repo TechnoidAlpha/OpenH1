@@ -44,7 +44,31 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 
 /* Spatial ground grid cell size (world units) for O(1) instance placement */
 #define XGPU_TERRAIN_CLUTTER_GRID_CELL     1.10f
-#define XGPU_TERRAIN_CLUTTER_ANCHOR_HYST   4.50f
+/* Tight anchor hysteresis (1.60 wu ~ 4.88m): guarantees R_SCATTER - HYST > R_ZERO
+ * for every hierarchical tier so no instance ever enters/exits inside its visible grow > 0 disk. */
+#define XGPU_TERRAIN_CLUTTER_ANCHOR_HYST   1.60f
+
+/* Unified world-locked hierarchical foliage/stone tiers (stored in proto_flags bits 8..9) */
+#define XGPU_TERRAIN_CLUTTER_TIER_COARSE_GRASS 0u
+#define XGPU_TERRAIN_CLUTTER_TIER_FINE_GRASS   1u
+#define XGPU_TERRAIN_CLUTTER_TIER_FINE_STONE   2u
+#define XGPU_TERRAIN_CLUTTER_TIER_COARSE_SCREE 3u
+
+/* Mathematically pop-free radial distances (world units; 1 wu = 3.048m):
+ *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) for every tier -> 0% pop-in guaranteed! */
+#define XGPU_TERRAIN_CLUTTER_GRASS_STEP        0.32f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER   17.50f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO      15.50f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL      11.00f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER    9.50f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO       7.80f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_FULL       5.00f
+#define XGPU_TERRAIN_CLUTTER_R_STONE_SCATTER    9.50f
+#define XGPU_TERRAIN_CLUTTER_R_STONE_ZERO       7.60f
+#define XGPU_TERRAIN_CLUTTER_R_STONE_FULL       5.00f
+#define XGPU_TERRAIN_CLUTTER_R_SCREE_SCATTER   13.50f
+#define XGPU_TERRAIN_CLUTTER_R_SCREE_ZERO      11.50f
+#define XGPU_TERRAIN_CLUTTER_R_SCREE_FULL       7.80f
 
 #define XGPU_TERRAIN_MAX_GROUPS          64u
 #define XGPU_TERRAIN_MAX_ROCKS           512u
@@ -119,7 +143,7 @@ struct xgpu_terrain_clutter_output
 /* Compact 64-byte (16-word) GPU/CPU instanced clutter placement record:
  *   words 0..11: rigid uniform-scale rotation matrix (s * R) row-major 3x4
  *   word  12:    packed_tint RGBA8 unorm (rgb * 2.0 = linear tint multiplier, a = straw/dust weight)
- *   word  13:    proto_flags (bits 0..7 = proto_id 0..11, bit 8 = outer mid-range zone)
+ *   word  13:    proto_flags (bits 0..7 = proto_id 0..11, bits 8..9 = hierarchical tier 0..3)
  *   words 14..15: padding for 64-byte alignment */
 struct xgpu_terrain_clutter_instance
 {
@@ -236,13 +260,17 @@ uint32_t xgpu_vulkan_terrain_missing_base_mats(uint16_t *out_mats, uint32_t max_
 void xgpu_vulkan_terrain_set_base_tex(uint16_t mat, const uint8_t *rgba,
 	uint32_t width, uint32_t height, int has_blend_a);
 
-/* Recompute instanced clutter placement ONLY when player moves > 4.5 wu from last anchor
+/* Recompute instanced clutter placement ONLY when player moves > 1.60 wu from last anchor
  * (or on initial BSP/base-tex load). Returns 1 if out_insts was updated, 0 on steady-state 0.00ms fast path. */
 int xgpu_vulkan_terrain_update_instances(const float eye[3], const float cam_fwd[3],
 	struct xgpu_terrain_clutter_instance *out_insts, uint32_t max_insts,
 	uint32_t *out_count,
 	uint32_t out_proto_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
 	uint32_t out_proto_count[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
+
+/* Live per-frame camera eye & up to 4 dynamic grass-bending spheres (player boots + up to 3 nearest
+ * moving vehicles/bipeds) populated by xgpu_vulkan_rt.c for terrain_clutter.vert. */
+void xgpu_vulkan_rt_clutter_frame_info(float out_eye[3], float out_bend_spheres[4][4]);
 
 /* Mode 0 query: returns terrain shader group index [0..XGPU_TERRAIN_MAX_GROUPS-1] or -1 if not displaced terrain. */
 int xgpu_vulkan_terrain_group_for_material(uint32_t material_index, struct xgpu_terrain_draw_group *out);

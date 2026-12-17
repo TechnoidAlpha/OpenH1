@@ -163,8 +163,11 @@ struct terrain_clutter_constants
 	float sc_offset[4];
 	uint32_t chunk_meta[4];
 	uint32_t extra[4];
+	float cam_eye_time[4];
+	float bend_spheres[4][4];
+	float fade_params[4];
 };
-_Static_assert(sizeof(struct terrain_clutter_constants) == 192, "terrain_clutter.vert std140 constants size");
+_Static_assert(sizeof(struct terrain_clutter_constants) == 288, "terrain_clutter.vert std140 constants size");
 
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 {
@@ -849,7 +852,8 @@ static struct
 	int terrain_active;
 	struct xgpu_terrain_draw_group terrain_draw;
 	uint8_t terrain_drawn_mask[XGPU_TERRAIN_MAX_GROUPS];
-	int clutter_cam_valid, clutter_drawn;
+	int clutter_cam_valid, clutter_drawn, clutter_prepared;
+	double clutter_time_origin;
 	float clutter_proj[4][4];
 	float clutter_prev_proj[4][4];
 	float clutter_sc_scale[4];
@@ -10916,6 +10920,27 @@ static float material_flags(const struct xgpu_stream_pipeline_define *definition
 	return (float)flags;
 }
 
+static void terrain_clutter_pipeline_desc(struct xgpu_vulkan_pipeline_description *pipe)
+{
+	memset(pipe, 0, sizeof(*pipe));
+	pipe->vertex_shader = material.vertex_clutter;
+	pipe->pixel_shader = material.fragment_clutter;
+	pipe->primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
+	pipe->cull = 0; /* two-sided for 3D grass blades */
+	pipe->color_format = material_diffuse_format();
+	pipe->color_mask = 15;
+	pipe->motion_format = material_emission_format();
+	pipe->motion_mask = 15;
+	pipe->extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+	pipe->extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+	pipe->extra_unwritten = 0u;
+	pipe->depth_format = XGPU_VULKAN_FORMAT_D24S8;
+	pipe->depth_test = 1;
+	pipe->depth_write = 1;
+	pipe->depth_function = XGPU_COMPARE_LESS_EQUAL;
+	pipe->samples = 1;
+}
+
 /* a draw of the material pass's (its uniforms' material[0]: the game's
 structure_render_materials) drawn as its material's evaluation; nonzero
 where it was one (drawn or not) */
@@ -11292,6 +11317,15 @@ static int material_draw(const struct draw_input *input)
 			(void)draw_pipeline(input, 0);
 			material.terrain_active = 0;
 			material.fragment_drawn = saved_frag;
+		}
+		if (!material.clutter_prepared && material.vertex_clutter && material.fragment_clutter &&
+			xgpu_vulkan_terrain_clutter_enabled())
+		{
+			struct xgpu_vulkan_pipeline_description cpipe;
+
+			terrain_clutter_pipeline_desc(&cpipe);
+			(void)xgpu_vulkan_pipeline_prepare(&cpipe);
+			material.clutter_prepared = 1;
 		}
 	}
 	material.drawing = NULL;
@@ -12033,6 +12067,7 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 	uint32_t inst_base_word = 0u, biome = 0u, count, p, pt_flags;
 	struct xgpu_vulkan_pipeline_description pipe;
 	VkPipeline vk_pipe;
+	float live_eye[3], bend_spheres[4][4], wind_time = 0.0f, wind_amp = 1.0f;
 
 	(void)pass;
 	if (!xgpu_vulkan_terrain_clutter_enabled() || !material.bound || !prepass.pt_native ||
@@ -12043,27 +12078,27 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 	if (!count || !protos || !inst_base_word)
 		return;
 
-	memset(&pipe, 0, sizeof(pipe));
-	pipe.vertex_shader = material.vertex_clutter;
-	pipe.pixel_shader = material.fragment_clutter;
-	pipe.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
-	pipe.cull = 0; /* two-sided for 3D grass blades */
-	pipe.color_format = material_diffuse_format();
-	pipe.color_mask = 15;
-	pipe.motion_format = material_emission_format();
-	pipe.motion_mask = 15;
-	pipe.extra_formats[0] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-	pipe.extra_formats[1] = XGPU_VULKAN_FORMAT_RGBA32_UINT;
-	pipe.extra_unwritten = 0u;
-	pipe.depth_format = XGPU_VULKAN_FORMAT_D24S8;
-	pipe.depth_test = 1;
-	pipe.depth_write = 1;
-	pipe.depth_function = XGPU_COMPARE_LESS_EQUAL;
-	pipe.samples = 1;
-
+	terrain_clutter_pipeline_desc(&pipe);
 	vk_pipe = xgpu_vulkan_pipeline(&pipe);
 	if (!vk_pipe)
 		return;
+
+	xgpu_vulkan_rt_clutter_frame_info(live_eye, bend_spheres);
+	if (!frames_fixed())
+	{
+		double now = host_load_trace_clock(CLOCK_MONOTONIC);
+		if (material.clutter_time_origin <= 0.0)
+			material.clutter_time_origin = now;
+		wind_time = (float)fmod(now - material.clutter_time_origin, 6283.18530718);
+	}
+	if (biome == XGPU_SCENERY_ROCK_BEACH)
+		wind_amp = 1.18f;
+	else if (biome == XGPU_SCENERY_ROCK_DESERT)
+		wind_amp = 1.00f;
+	else if (biome == XGPU_SCENERY_ROCK_FOREST)
+		wind_amp = 0.85f;
+	else
+		wind_amp = 0.0f;
 
 	pt_flags = xgpu_vulkan_lt2_pt_native_flags();
 	for (p = 0u; p < count; p++)
@@ -12100,6 +12135,15 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 			cc->extra[1] = biome;
 			cc->extra[2] = pr->tri_count;
 			cc->extra[3] = inst_base_word;
+			cc->cam_eye_time[0] = live_eye[0];
+			cc->cam_eye_time[1] = live_eye[1];
+			cc->cam_eye_time[2] = live_eye[2];
+			cc->cam_eye_time[3] = wind_time;
+			memcpy(cc->bend_spheres, bend_spheres, sizeof(cc->bend_spheres));
+			cc->fade_params[0] = wind_amp;
+			cc->fade_params[1] = 0.0f;
+			cc->fade_params[2] = 0.0f;
+			cc->fade_params[3] = 0.0f;
 			{
 				struct xgpu_spirv_uniforms *u = (struct xgpu_spirv_uniforms *)u_dst;
 				memset(u, 0, sizeof(*u));
@@ -13348,6 +13392,7 @@ static void stream_prepare(void *context)
 	stream.lt_prepared = 0;
 	prepass.prev_world_camera_valid = 0;
 	material.replaces = material_replacing();
+	material.clutter_prepared = 0;
 	rt_shadows.preparing = 0;
 	contact_shadows.preparing = 0;
 	stream.prepare_pipelines = xgpu_vulkan_pipeline_count();

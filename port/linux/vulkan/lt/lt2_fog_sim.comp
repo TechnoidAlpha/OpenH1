@@ -1,0 +1,395 @@
+// LT2_FOG_SIM.COMP
+//
+// Persistent world-locked 3D fluid & density simulation for SOTA Path-Traced
+// Interactive Volumetric Floor Fog (128 x 128 x 16 packed in 512 x 513 RGBA16F).
+//
+// - .xyz: 3D fluid velocity (world units / sec)
+// - .w:   relative fog density multiplier rho (resting ~0.68..1.32 curl wisps below
+//         the fog plane, 0 above; carved to ~0 by walking/blasts; compressed up to
+//         ~2.5 on billowing toroidal shockwave rims).
+// - Row y = 512 holds 5 self-describing metadata texels so every reader needs only
+//   one image slot (LT2_IMAGE_FOG_SIM) and zero changes to lt2_common.glsl.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#define LT2_OWN vec4 origin_dt; vec4 prev_origin; vec4 extent_cell; vec4 plane; vec4 fog_params; uvec4 meta;
+#include "lt2_common.glsl"
+#include "lt2_fog_sim.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 2) in;
+
+#define FOG_INJ_WORDS 12u
+#define FOG_INJ_MAX   48u
+
+float fog_hash31(vec3 p)
+{
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float fog_noise3(vec3 p)
+{
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = fog_hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = fog_hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = fog_hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = fog_hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = fog_hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = fog_hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = fog_hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = fog_hash31(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    float nxy0 = mix(nx00, nx10, u.y);
+    float nxy1 = mix(nx01, nx11, u.y);
+    return mix(nxy0, nxy1, u.z);
+}
+
+float fog_fbm3(vec3 p)
+{
+    float v = 0.0;
+    v += 0.62 * fog_noise3(p);
+    v += 0.38 * fog_noise3(p * 2.03 + vec3(17.1, 31.7, 11.3));
+    return v;
+}
+
+// Gentle divergence-free 3D curl drift so fog wisps & wakes curl organically.
+vec3 fog_curl3(vec3 p)
+{
+    const float e = 0.35;
+    float a_y1 = fog_noise3(p + vec3(0.0, e, 0.0));
+    float a_y0 = fog_noise3(p - vec3(0.0, e, 0.0));
+    float a_z1 = fog_noise3(p + vec3(0.0, 0.0, e));
+    float a_z0 = fog_noise3(p - vec3(0.0, 0.0, e));
+    vec3 pb = p + vec3(19.7, 7.3, 41.1);
+    float b_x1 = fog_noise3(pb + vec3(e, 0.0, 0.0));
+    float b_x0 = fog_noise3(pb - vec3(e, 0.0, 0.0));
+    float b_z1 = fog_noise3(pb + vec3(0.0, 0.0, e));
+    float b_z0 = fog_noise3(pb - vec3(0.0, 0.0, e));
+    vec3 pc = p + vec3(3.9, 29.3, 13.7);
+    float c_x1 = fog_noise3(pc + vec3(e, 0.0, 0.0));
+    float c_x0 = fog_noise3(pc - vec3(e, 0.0, 0.0));
+    float c_y1 = fog_noise3(pc + vec3(0.0, e, 0.0));
+    float c_y0 = fog_noise3(pc - vec3(0.0, e, 0.0));
+    float inv2e = 0.5 / e;
+    return vec3(
+        (c_y1 - c_y0) - (b_z1 - b_z0),
+        (a_z1 - a_z0) - (c_x1 - c_x0),
+        (b_x1 - b_x0) - (a_y1 - a_y0)
+    ) * inv2e;
+}
+
+// Resting equilibrium density multiplier: organic slow-drifting wisps inside the planar
+// fog slab [z_plane - fog_depth, z_plane], smoothly fading to 0 above the plane.
+float fog_equilibrium_rho(vec3 p, float t)
+{
+    float h = own.plane.w - dot(own.plane.xyz, p);
+    float depth = max(own.fog_params.x, 0.35);
+    float height_mask = smoothstep(-0.08 * depth, 0.16 * depth, h);
+    if (height_mask <= 1.0e-4)
+        return 0.0;
+    vec3 drift = vec3(t * 0.11, -t * 0.08, t * 0.03);
+    float n = fog_fbm3(p * vec3(0.42, 0.42, 0.85) + drift);
+    float wisp = mix(0.68, 1.32, clamp(n, 0.0, 1.0));
+    return height_mask * wisp;
+}
+
+ivec2 fog_atlas_coord(ivec3 c)
+{
+    int tx = c.z & 3;
+    int ty = c.z >> 2;
+    return ivec2(tx * FOG_SIM_NX + c.x, ty * FOG_SIM_NY + c.y);
+}
+
+vec4 fog_prev_fetch(ivec3 c)
+{
+    ivec3 cc = clamp(c, ivec3(0), ivec3(FOG_SIM_NX - 1, FOG_SIM_NY - 1, FOG_SIM_NZ - 1));
+    return texelFetch(lt2_float[LT2_IMAGE_FOG_SIM_PREV], fog_atlas_coord(cc), 0);
+}
+
+vec4 fog_prev_sample_world(vec3 p_world, vec3 prev_orig, vec3 inv_ext, float t, out bool inside)
+{
+    vec3 uvw = (p_world - prev_orig) * inv_ext;
+    if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0))))
+    {
+        inside = false;
+        return vec4(0.0, 0.0, 0.0, fog_equilibrium_rho(p_world, t));
+    }
+    inside = true;
+    return lt2_fog_sim_sample_slot_uvw(LT2_IMAGE_FOG_SIM_PREV, uvw);
+}
+
+vec4 fog_sanitize(vec4 v)
+{
+    vec3 vel = vec3(
+        (isnan(v.x) || isinf(v.x)) ? 0.0 : v.x,
+        (isnan(v.y) || isinf(v.y)) ? 0.0 : v.y,
+        (isnan(v.z) || isinf(v.z)) ? 0.0 : v.z);
+    float speed2 = dot(vel, vel);
+    if (speed2 > 24.0 * 24.0)
+        vel *= 24.0 * inversesqrt(speed2);
+    float rho = (isnan(v.w) || isinf(v.w)) ? 1.0 : clamp(v.w, 0.0, 2.5);
+    return vec4(vel, rho);
+}
+
+void main()
+{
+    ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
+    if (gid.x >= FOG_SIM_NX || gid.y >= FOG_SIM_NY || gid.z >= FOG_SIM_NZ)
+        return;
+
+    vec3 origin = own.origin_dt.xyz;
+    float dt = clamp(own.origin_dt.w, 1.0 / 240.0, 1.0 / 20.0);
+    vec3 prev_orig = own.prev_origin.xyz;
+    float sim_time = own.prev_origin.w;
+    float ext_xy = max(own.extent_cell.x, 1.0);
+    float ext_z = max(own.extent_cell.y, 0.5);
+    float cell_xy = own.extent_cell.z;
+    float cell_z = own.extent_cell.w;
+    vec3 inv_ext = vec3(1.0 / ext_xy, 1.0 / ext_xy, 1.0 / ext_z);
+    bool do_reset = own.meta.y != 0u;
+    uint inj_count = min(own.meta.x, FOG_INJ_MAX);
+
+    // Thread (0, 0, 0) writes the 5 self-describing metadata texels into row y = 512.
+    if (gid.x == 0 && gid.y == 0 && gid.z == 0)
+    {
+        vec3 orig_hi = floor(origin * (1.0 / 16.0)) * 16.0;
+        vec3 orig_lo = origin - orig_hi;
+        float pd_hi = floor(own.plane.w * (1.0 / 16.0)) * 16.0;
+        float pd_lo = own.plane.w - pd_hi;
+        imageStore(lt2_float_out[LT2_IMAGE_FOG_SIM], ivec2(0, FOG_SIM_META_Y), vec4(orig_hi, 1.0));
+        imageStore(lt2_float_out[LT2_IMAGE_FOG_SIM], ivec2(1, FOG_SIM_META_Y), vec4(orig_lo, own.fog_params.y));
+        imageStore(lt2_float_out[LT2_IMAGE_FOG_SIM], ivec2(2, FOG_SIM_META_Y),
+            vec4(inv_ext.x, inv_ext.z, pd_hi, pd_lo));
+        imageStore(lt2_float_out[LT2_IMAGE_FOG_SIM], ivec2(3, FOG_SIM_META_Y),
+            vec4(own.plane.xyz, own.fog_params.x));
+        imageStore(lt2_float_out[LT2_IMAGE_FOG_SIM], ivec2(4, FOG_SIM_META_Y),
+            vec4(cell_xy, cell_z, mod(sim_time, 1024.0), 1.0));
+    }
+
+    vec3 p = origin + vec3((float(gid.x) + 0.5) * cell_xy,
+        (float(gid.y) + 0.5) * cell_xy,
+        (float(gid.z) + 0.5) * cell_z);
+    float h = own.plane.w - dot(own.plane.xyz, p);
+    float rho_eq = fog_equilibrium_rho(p, sim_time);
+
+    vec3 vel = vec3(0.0);
+    float rho = rho_eq;
+
+    if (!do_reset)
+    {
+        // 1. RK2 midpoint semi-Lagrangian advection in world-locked coordinates.
+        //    When origin shifts by an integer multiple of cell_xy and vel == 0,
+        //    p maps onto an exact previous texel center -> zero scrolling smearing.
+        bool inside0 = false, inside1 = false;
+        vec4 cur_prev = fog_prev_sample_world(p, prev_orig, inv_ext, sim_time, inside0);
+        vec3 v0 = cur_prev.xyz;
+        vec3 p_mid = p - 0.5 * dt * v0;
+        vec3 v_mid = fog_prev_sample_world(p_mid, prev_orig, inv_ext, sim_time, inside1).xyz;
+        vec3 p_src = p - dt * v_mid;
+        bool inside_src = false;
+        vec4 adv = fog_prev_sample_world(p_src, prev_orig, inv_ext, sim_time, inside_src);
+        vel = adv.xyz;
+        rho = adv.w;
+
+        // 2. 3D Vorticity Confinement on active wakes & blast rings (preserves crisp rolling eddies).
+        if (inside0)
+        {
+            vec3 prev_c_f = (p - prev_orig) * inv_ext * vec3(FOG_SIM_NX, FOG_SIM_NY, FOG_SIM_NZ) - 0.5;
+            ivec3 pc = clamp(ivec3(round(prev_c_f)), ivec3(1), ivec3(FOG_SIM_NX - 2, FOG_SIM_NY - 2, FOG_SIM_NZ - 2));
+            vec3 vx_p = fog_prev_fetch(pc + ivec3(1, 0, 0)).xyz;
+            vec3 vx_m = fog_prev_fetch(pc - ivec3(1, 0, 0)).xyz;
+            vec3 vy_p = fog_prev_fetch(pc + ivec3(0, 1, 0)).xyz;
+            vec3 vy_m = fog_prev_fetch(pc - ivec3(0, 1, 0)).xyz;
+            vec3 vz_p = fog_prev_fetch(pc + ivec3(0, 0, 1)).xyz;
+            vec3 vz_m = fog_prev_fetch(pc - ivec3(0, 0, 1)).xyz;
+
+            float inv2xy = 0.5 / max(cell_xy, 0.05);
+            float inv2z = 0.5 / max(cell_z, 0.04);
+            vec3 omega = vec3(
+                (vy_p.z - vy_m.z) * inv2xy - (vz_p.y - vz_m.y) * inv2z,
+                (vz_p.x - vz_m.x) * inv2z  - (vx_p.z - vx_m.z) * inv2xy,
+                (vx_p.y - vx_m.y) * inv2xy - (vy_p.x - vy_m.x) * inv2xy);
+            float om_len = length(omega);
+            if (om_len > 0.08)
+            {
+                // Approximate |omega| gradient direction via local speed gradient (cheap 6-tap)
+                vec3 grad_s = vec3(
+                    (length(vx_p) - length(vx_m)) * inv2xy,
+                    (length(vy_p) - length(vy_m)) * inv2xy,
+                    (length(vz_p) - length(vz_m)) * inv2z);
+                float g_len = length(grad_s);
+                if (g_len > 1.0e-4)
+                {
+                    vec3 N = grad_s / g_len;
+                    vec3 f_vort = cross(N, omega) * (0.42 * min(cell_xy, cell_z));
+                    vel += clamp(f_vort, vec3(-12.0), vec3(12.0)) * dt;
+                }
+            }
+        }
+
+        // 3. Gentle curl-noise ambient turbulence inside the fog layer so cleared wakes
+        //    curl and billow back organically instead of fading linearly.
+        float curl_amp = (h > -0.25) ? 0.24 : 0.08;
+        vec3 curl_v = fog_curl3(p * 0.65 + vec3(sim_time * 0.14, -sim_time * 0.10, sim_time * 0.05));
+        vel += curl_v * (curl_amp * dt);
+
+        // 4. Gravity settling for upturned plumes above the fog plane, plus smooth exponential damping.
+        if (h < 0.0 && rho > 0.03)
+            vel.z -= 1.25 * rho * dt;
+        vel *= exp(-dt * 1.35);
+    }
+
+    // 5. Apply live gameplay physics injectors (player body/feet, moving actors & vehicles,
+    //    grenade/rocket/plasma blast shockwaves, projectile streaks, thermal updrafts).
+    for (uint i = 0u; i < inj_count; ++i)
+    {
+        uint base = 4u + i * FOG_INJ_WORDS;
+        vec4 d0 = uintBitsToFloat(uvec4(
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 0u],
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 1u],
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 2u],
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 3u]));
+        vec4 d1 = uintBitsToFloat(uvec4(
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 4u],
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 5u],
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 6u],
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 7u]));
+        vec4 d2 = uintBitsToFloat(uvec4(
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 8u],
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 9u],
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 10u],
+            lt2_buffers[LT2_BUFFER_FRAME].words[base + 11u]));
+
+        vec3 inj_pos = d0.xyz;
+        float inj_r = max(d0.w, 0.15);
+        vec3 inj_vel = d1.xyz;
+        float strength = d1.w;
+        int kind = int(d2.x + 0.5);
+        float swirl_up = d2.y;
+        float cavity = d2.z;
+        float rim_comp = d2.w;
+
+        vec3 delta = p - inj_pos;
+        // Quick bounding-sphere reject (outer rim extends to 1.65 * inj_r)
+        float max_r = (kind == 1) ? (inj_r * 1.75) : (inj_r * 1.45);
+        float dist2 = dot(delta, delta);
+        if (dist2 > max_r * max_r)
+            continue;
+        float dist = sqrt(max(dist2, 1.0e-8));
+
+        if (kind == 0)
+        {
+            // Moving body / player / actor / vehicle displacement wake
+            // Squash Z slightly so torso/legs cleanly part the floor layer
+            vec3 sd = vec3(delta.xy, delta.z * 0.72);
+            float sdist = length(sd);
+            if (sdist < inj_r * 1.35)
+            {
+                float speed = length(inj_vel);
+                vec2 rad_xy = length(delta.xy) > 1.0e-4 ? normalize(delta.xy) : vec2(1.0, 0.0);
+                if (sdist < inj_r)
+                {
+                    float core = 1.0 - smoothstep(0.15 * inj_r, inj_r, sdist);
+                    float clear_rate = (4.0 + 12.0 * clamp(speed * 0.45, 0.0, 1.2)) * cavity * strength;
+                    rho *= mix(1.0, exp(-dt * clear_rate), core);
+
+                    // Forward slipstream + outward parting push
+                    vec3 push = inj_vel * (0.65 * core) + vec3(rad_xy, 0.18) * ((1.2 + 0.95 * speed) * core);
+                    // Lateral twin-vortex swirl behind moving body
+                    if (speed > 0.25)
+                    {
+                        vec2 fwd = normalize(inj_vel.xy + vec2(1.0e-5, 0.0));
+                        vec2 right = vec2(-fwd.y, fwd.x);
+                        float side = dot(delta.xy, right);
+                        float sgn = side >= 0.0 ? 1.0 : -1.0;
+                        // Curl outward to each side then roll back around the wake
+                        vec2 vortex_dir = right * sgn * 0.75 - fwd * 0.45;
+                        push.xy += vortex_dir * (speed * swirl_up * core);
+                        push.z += 0.28 * speed * core;
+                    }
+                    vel += push * (1.0 - exp(-dt * 9.0));
+                }
+                else
+                {
+                    // Subtle bow-wave compression ridge just outside the parting radius
+                    float rim = smoothstep(inj_r * 0.85, inj_r * 1.08, sdist) *
+                        (1.0 - smoothstep(inj_r * 1.08, inj_r * 1.35, sdist));
+                    float speed_n = clamp(speed * 0.35, 0.0, 1.0);
+                    rho = min(rho + rim * rim_comp * speed_n * dt * 2.2, 2.2);
+                    vel.xy += rad_xy * (rim * (0.6 + 0.55 * speed) * dt * 4.5);
+                }
+            }
+        }
+        else if (kind == 1)
+        {
+            // Grenade / rocket / plasma / vehicle explosion shockwave + toroidal cloud wall!
+            vec3 dir3 = delta / dist;
+            vec2 rad_xy = length(delta.xy) > 1.0e-4 ? normalize(delta.xy) : vec2(1.0, 0.0);
+            float v_blast = max(length(inj_vel), strength);
+
+            // Hollow out the central blast cavity right over the floor
+            float inner_r = inj_r * 0.92;
+            if (dist < inner_r)
+            {
+                float c_fall = 1.0 - smoothstep(0.15 * inner_r, inner_r, dist);
+                rho *= mix(1.0, exp(-dt * 24.0 * cavity), c_fall);
+                vec3 out_v = normalize(vec3(rad_xy * 0.92, max(dir3.z, 0.0) * 0.45 + 0.28)) * v_blast;
+                vel = mix(vel, out_v, clamp(c_fall * (1.0 - exp(-dt * 16.0)), 0.0, 0.92));
+            }
+
+            // Dense compressed billowing toroidal shock ring at the blast rim
+            float ring_band = abs(dist - inj_r);
+            float ring_w = max(inj_r * 0.48, 0.45);
+            if (ring_band < ring_w)
+            {
+                float ring_m = 1.0 - smoothstep(0.0, ring_w, ring_band);
+                ring_m = ring_m * ring_m;
+                // Compress displaced fog into a luminous cloud wall
+                float near_floor = smoothstep(-own.fog_params.y, 0.25, h);
+                rho = min(rho + ring_m * rim_comp * near_floor * dt * 4.8, 2.45);
+
+                // Toroidal rollover vortex: inner edge curls UP (+vz), top curls OUTWARD
+                float rel = (dist - inj_r) / ring_w; // -1 inner .. +1 outer
+                float up_curl = max(0.35 - 0.55 * rel, 0.0) * swirl_up;
+                vec3 torus_v = vec3(rad_xy * (0.65 * v_blast), up_curl + 0.25 * v_blast * max(0.0, 0.5 - rel));
+                vel += torus_v * (ring_m * (1.0 - exp(-dt * 10.0)));
+            }
+        }
+        else if (kind == 2)
+        {
+            // Fast projectile (plasma bolt, Needler, rocket) wake streak
+            if (dist < inj_r)
+            {
+                float fall = 1.0 - smoothstep(0.1 * inj_r, inj_r, dist);
+                rho *= mix(1.0, exp(-dt * 14.0 * cavity), fall);
+                vec2 rad_xy = length(delta.xy) > 1.0e-4 ? normalize(delta.xy) : vec2(1.0, 0.0);
+                vel += (inj_vel * 0.35 + vec3(rad_xy * 2.2, 0.45)) * (fall * strength * dt * 6.0);
+            }
+        }
+        else
+        {
+            // Thermal convective plume / post-blast updraft
+            if (dist < inj_r)
+            {
+                float fall = 1.0 - smoothstep(0.1 * inj_r, inj_r, dist);
+                vec2 tang = length(delta.xy) > 1.0e-4 ? vec2(-delta.y, delta.x) / length(delta.xy) : vec2(0.0);
+                vel += vec3(tang * swirl_up * 0.65, strength) * (fall * dt * 3.5);
+            }
+        }
+    }
+
+    // 6. Soft relaxation of density back toward ambient swirling wisps
+    //    (cleared pockets billow back in over ~4.2s; upturned plumes above the plane settle over ~2.3s).
+    float tau = (h < 0.0) ? 2.3 : 4.2;
+    float relax = 1.0 - exp(-dt / tau);
+    rho = mix(rho, rho_eq, relax);
+
+    vec4 out_state = fog_sanitize(vec4(vel, rho));
+    imageStore(lt2_float_out[LT2_IMAGE_FOG_SIM], fog_atlas_coord(gid), out_state);
+}

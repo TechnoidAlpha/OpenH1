@@ -11,6 +11,7 @@
 #include "camera.glsl"
 #include "fog.glsl"
 #include "pt_display.glsl"
+#include "lt2_fog_sim.glsl"
 
 layout(set = 0, binding = 1, std140) uniform Pass
 {
@@ -31,6 +32,7 @@ layout(set = 1, binding = 6) uniform sampler2D decals;
 
 layout(set = 3, binding = 10) uniform sampler2D lt2_read_light;
 layout(set = 3, binding = 12) uniform sampler2D lt_grid;
+layout(set = 3, binding = 22) uniform sampler2D lt2_read_fog_sim;
 layout(set = 3, binding = 23) uniform sampler2D lt2_read_air;
 layout(set = 3, binding = 24) uniform sampler2D lt2_read_meta;
 
@@ -100,11 +102,25 @@ vec3 pt_fogged_linear(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
         uintBitsToFloat(words.z);
     float z;
     camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
-    float transmittance = fog_transmittance(fog, eye, p, z);
-    float dom = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 3, last), 0).w;
-    vec2 shares = fog_shares(fog_coverage(fog, eye, p, z), fog_eye_share(fog, eye, dom));
+    vec4 open_dom = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 3, last), 0);
     vec3 atm_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 5, last), 0).rgb;
     vec3 pln_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 6, last), 0).rgb;
+    if (fog.planar.y > 1.0e-5 && textureSize(lt2_read_fog_sim, 0).y == FOG_SIM_TEX_H)
+    {
+        vec3 fog_ratio = pt_fog_light_ratio(z);
+        float T_pln;
+        vec3 S_pln;
+        fog_sim_integrate_s2d(lt2_read_fog_sim, lt_grid, gl_FragCoord.xy, eye, p, z,
+            fog.plane, fog.atmospheric, fog.planar.xy, pln_col, open_dom.rgb, fog_ratio, T_pln, S_pln);
+        float f_a = fog_coverage(fog, eye, p, z).x;
+        float e_a = fog_eye_share(fog, eye, open_dom.w);
+        float transmittance = (1.0 - f_a) * T_pln;
+        vec3 S_atm = atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln))) * fog_ratio;
+        vec3 scattered = max(S_atm + S_pln * (1.0 - e_a * f_a) + air, vec3(0.0));
+        return transmittance * seen + scattered;
+    }
+    float transmittance = fog_transmittance(fog, eye, p, z);
+    vec2 shares = fog_shares(fog_coverage(fog, eye, p, z), fog_eye_share(fog, eye, open_dom.w));
     vec3 scattered = max((atm_col * shares.x + pln_col * shares.y) * pt_fog_light_ratio(z) + air, vec3(0.0));
     return transmittance * seen + scattered;
 }

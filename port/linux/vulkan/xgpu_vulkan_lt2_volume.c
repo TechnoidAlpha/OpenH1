@@ -50,9 +50,45 @@ leaves it out (the grid's fog alone, the comparison).
 /* (lt/lt2_volume_grid.comp's sun edges, lt/lt2_volume_sun.comp's output) */
 #define VOLUME_EDGES (LT2_IMAGE_OWN_VOLUME + 1)
 #define VOLUME_SUN (LT2_IMAGE_OWN_VOLUME + 2)
+/* SOTA Interactive 3D Volumetric Floor Fog (lt/lt2_fog_sim.comp) */
+#define FOG_SIM_NX 128u
+#define FOG_SIM_NY 128u
+#define FOG_SIM_NZ 16u
+#define FOG_SIM_ATLAS_W 512u
+#define FOG_SIM_TEX_H 513u
+#define FOG_SIM_CELL_XY 0.25f
+#define FOG_SIM_EXTENT_XY 32.0f
+#define FOG_SIM_INJECTORS_MAX 48
+#define FOG_SIM_TRACK_PROXIES 64
+#define FOG_SIM_TRACK_LIGHTS 32
 /* the phase function's g: a subtle forward lobe so looking toward the sun
 keeps natural atmospheric bloom without bleaching outdoor valleys milky beige */
 #define VOLUME_G 0.15f
+
+struct fog_sim_own
+{
+	float origin_dt[4];
+	float prev_origin[4];
+	float extent_cell[4];
+	float plane[4];
+	float fog_params[4];
+	uint32_t meta[4];
+};
+_Static_assert(sizeof(struct fog_sim_own) == 96, "lt2_fog_sim.comp LT2_OWN 96 bytes");
+
+struct fog_sim_injector
+{
+	float pos[3], radius;
+	float vel[3], strength;
+	float extra[4]; /* x: kind (0=body, 1=blast, 2=projectile, 3=plume), y: swirl/updraft, z: cavity, w: rim */
+};
+_Static_assert(sizeof(struct fog_sim_injector) == 48, "lt2_fog_sim.comp injector 48 bytes");
+
+struct fog_sim_track
+{
+	float pos[3];
+	int owner;
+};
 
 _Static_assert(XGPU_LT_GRID_WIDTH == 160 && XGPU_LT_GRID_HEIGHT == 90 && XGPU_LT_GRID_DEPTH == 64,
 	"lt/lt2_volume.glsl's LT2_VOLUME_W, _H, _D");
@@ -92,6 +128,20 @@ static struct
 	/* the sun's image made this frame */
 	int sun_now;
 	int said;
+	/* SOTA Interactive 3D Volumetric Floor Fog state */
+	int fog_sim_on;
+	int fog_sim_active, fog_sim_valid, fog_sim_parity, fog_sim_said;
+	uint32_t fog_sim_frames;
+	struct xgpu_vulkan_image *fog_sim[2];
+	struct xgpu_vulkan_buffer *fog_sim_injectors;
+	float fog_sim_origin[3];
+	float fog_sim_prev_eye[3];
+	int fog_sim_prev_eye_valid;
+	float fog_sim_time;
+	struct fog_sim_track proxy_prev[FOG_SIM_TRACK_PROXIES];
+	int proxy_prev_count;
+	struct fog_sim_track light_prev[FOG_SIM_TRACK_LIGHTS];
+	int light_prev_count;
 } volume;
 
 static void volume_settings(void)
@@ -99,6 +149,7 @@ static void volume_settings(void)
 	const char *lit = getenv("HALO_LT2_VOLUME_LIT"), *g = getenv("HALO_LT2_VOLUME_G");
 	const char *sun = getenv("HALO_LT2_VOLUME_SUN"), *spots = getenv("HALO_PT_VOLUME_SPOTS");
 	const char *vscale = getenv("HALO_LT2_VOLUME_SCALE");
+	const char *ifog = getenv("HALO_INTERACTIVE_FOG");
 
 	static unsigned seen;
 
@@ -112,6 +163,7 @@ static void volume_settings(void)
 		volume.lit = -1.0f;
 	volume.sun_on = !(sun && sun[0] == '0');
 	volume.spots_on = !(spots && spots[0] == '0');
+	volume.fog_sim_on = !(ifog && ifog[0] == '0');
 	volume.vol_scale = (vscale && *vscale) ? atoi(vscale) : 0;
 	if (volume.vol_scale != 1 && volume.vol_scale != 2 && volume.vol_scale != 4)
 		volume.vol_scale = 0;
@@ -488,6 +540,583 @@ void xgpu_vulkan_lt2_volume_prebind(struct xgpu_vulkan_lt2_frame *frame)
 		xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
 	if (volume.sun)
 		xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
+	if (volume.fog_sim_active && volume.fog_sim[volume.fog_sim_parity])
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, volume.fog_sim[volume.fog_sim_parity]);
+}
+
+static void fog_sim_free_resources(void)
+{
+	int k;
+
+	for (k = 0; k < 2; k++)
+	{
+		if (volume.fog_sim[k])
+		{
+			xgpu_vulkan_lt2_image_free(volume.fog_sim[k]);
+			volume.fog_sim[k] = NULL;
+		}
+	}
+	if (volume.fog_sim_injectors)
+	{
+		xgpu_vulkan_lt2_buffer_free(volume.fog_sim_injectors);
+		volume.fog_sim_injectors = NULL;
+	}
+	volume.fog_sim_active = 0;
+	volume.fog_sim_valid = 0;
+	volume.fog_sim_parity = 0;
+	volume.fog_sim_prev_eye_valid = 0;
+	volume.proxy_prev_count = 0;
+	volume.light_prev_count = 0;
+}
+
+void xgpu_vulkan_lt2_fog_sim_shutdown(void)
+{
+	fog_sim_free_resources();
+	volume.fog_sim_said = 0;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_fog_sim_image(void)
+{
+	return (volume.fog_sim_active && volume.fog_sim_valid) ? volume.fog_sim[volume.fog_sim_parity] : NULL;
+}
+
+static float fog_sim_clampf(float v, float lo, float hi)
+{
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static int fog_sim_add_injector(struct fog_sim_injector *list, int count,
+	const float pos[3], float radius, const float vel[3], float strength,
+	float kind, float swirl_up, float cavity, float rim_comp)
+{
+	struct fog_sim_injector *inj;
+
+	if (count >= FOG_SIM_INJECTORS_MAX)
+		return count;
+	inj = &list[count];
+	inj->pos[0] = pos[0];
+	inj->pos[1] = pos[1];
+	inj->pos[2] = pos[2];
+	inj->radius = radius;
+	inj->vel[0] = vel[0];
+	inj->vel[1] = vel[1];
+	inj->vel[2] = vel[2];
+	inj->strength = strength;
+	inj->extra[0] = kind;
+	inj->extra[1] = swirl_up;
+	inj->extra[2] = cavity;
+	inj->extra[3] = rim_comp;
+	return count + 1;
+}
+
+static int fog_sim_gather_injectors(const struct xgpu_vulkan_lt2_frame *frame,
+	const float origin[3], float ext_xy, float ext_z, float dt,
+	struct fog_sim_injector *out)
+{
+	const float *eye = frame->pass->camera[0];
+	float center_x = origin[0] + 0.5f * ext_xy;
+	float center_y = origin[1] + 0.5f * ext_xy;
+	float z_min = origin[2] - 1.5f;
+	float z_max = origin[2] + ext_z + 1.8f;
+	float inv_dt = 1.0f / (dt > 1.0e-3f ? dt : (1.0f / 60.0f));
+	int count = 0;
+
+	/* 1. Local player body & feet wake (exact camera eye minus 0.55 wu down into floor fog). */
+	{
+		float pvel[3] = { 0.0f, 0.0f, 0.0f };
+		float ppos[3] = { eye[0], eye[1], eye[2] - 0.55f };
+		float speed2 = 0.0f;
+
+		if (volume.fog_sim_prev_eye_valid && !frame->cut)
+		{
+			float dx = eye[0] - volume.fog_sim_prev_eye[0];
+			float dy = eye[1] - volume.fog_sim_prev_eye[1];
+			float dz = eye[2] - volume.fog_sim_prev_eye[2];
+			float d2 = dx * dx + dy * dy + dz * dz;
+
+			if (d2 < 2.5f * 2.5f)
+			{
+				pvel[0] = dx * inv_dt;
+				pvel[1] = dy * inv_dt;
+				pvel[2] = dz * inv_dt;
+				speed2 = pvel[0] * pvel[0] + pvel[1] * pvel[1] + pvel[2] * pvel[2];
+				if (speed2 > 14.0f * 14.0f)
+				{
+					float sc = 14.0f / sqrtf(speed2);
+					pvel[0] *= sc;
+					pvel[1] *= sc;
+					pvel[2] *= sc;
+				}
+			}
+		}
+		volume.fog_sim_prev_eye[0] = eye[0];
+		volume.fog_sim_prev_eye[1] = eye[1];
+		volume.fog_sim_prev_eye[2] = eye[2];
+		volume.fog_sim_prev_eye_valid = 1;
+
+		if (ppos[2] >= z_min && ppos[2] <= z_max)
+		{
+			float moving = speed2 > 0.08f ? 1.0f : 0.0f;
+			float body_r = moving > 0.5f ? 0.72f : 0.55f;
+			float cavity = moving > 0.5f ? 0.94f : 0.42f;
+
+			count = fog_sim_add_injector(out, count, ppos, body_r, pvel, 1.0f,
+				0.0f, 0.85f, cavity, 0.75f);
+		}
+	}
+
+	/* 2. Grenade explosions, rockets, plasma detonations & vehicle blasts (xgpu_vulkan_lt2_blasts_get). */
+	{
+		struct xgpu_world_rt_blast blasts[XGPU_WORLD_RT_BLASTS];
+		uint32_t blast_count = xgpu_vulkan_lt2_blasts_get(blasts);
+		uint32_t i;
+
+		for (i = 0; i < blast_count && count < FOG_SIM_INJECTORS_MAX; i++)
+		{
+			float dur = blasts[i].duration > 0.15f ? blasts[i].duration : 0.65f;
+			float norm_age = blasts[i].age / dur;
+			float max_r, dx, dy, max_h;
+
+			if (norm_age < 0.0f || norm_age >= 1.0f)
+				continue;
+			max_r = fog_sim_clampf(blasts[i].radius > 0.4f ? blasts[i].radius : 2.2f, 1.2f, 6.5f);
+			dx = blasts[i].pos[0] - center_x;
+			dy = blasts[i].pos[1] - center_y;
+			max_h = 0.5f * ext_xy + max_r + 2.0f;
+			if (dx * dx + dy * dy > max_h * max_h)
+				continue;
+			if (blasts[i].pos[2] < z_min - max_r || blasts[i].pos[2] > z_max + max_r)
+				continue;
+
+			if (norm_age < 0.45f)
+			{
+				float t_exp = norm_age / 0.45f;
+				float r_shock = max_r * (0.28f + 1.05f * sqrtf(t_exp));
+				float v_blast = fog_sim_clampf((1.0f - 0.62f * t_exp) * (14.5f + 2.4f * max_r), 6.0f, 22.0f);
+				float zero_vel[3] = { 0.0f, 0.0f, 0.0f };
+
+				count = fog_sim_add_injector(out, count, blasts[i].pos, r_shock, zero_vel, v_blast,
+					1.0f, 4.4f + 0.85f * max_r, 0.96f * (1.0f - 0.30f * t_exp),
+					1.50f * (1.0f - 0.38f * t_exp));
+			}
+			if (norm_age >= 0.18f && norm_age < 0.96f && count < FOG_SIM_INJECTORS_MAX)
+			{
+				float fade = 1.0f - (norm_age - 0.18f) / 0.78f;
+				float zero_vel[3] = { 0.0f, 0.0f, 0.0f };
+
+				count = fog_sim_add_injector(out, count, blasts[i].pos, max_r * 0.90f, zero_vel,
+					3.0f * fade, 3.0f, 2.8f * fade, 0.0f, 0.0f);
+			}
+		}
+	}
+
+	/* 3. Moving actors & vehicles from live world AO dynamic proxies (with host velocity tracking). */
+	{
+		const struct xgpu_world_ao_block *ao = xgpu_vulkan_world_ao_current();
+		struct fog_sim_track next_proxies[FOG_SIM_TRACK_PROXIES];
+		int next_count = 0;
+
+		if (ao)
+		{
+			int total = (int)(ao->parameters[0][3] + 0.5f);
+			int dynamic_n = (int)(ao->parameters[1][1] + 0.5f);
+			int moving_n = (ao->parameters[1][3] > 0.5f) ? (int)(ao->parameters[1][2] + 0.5f) : dynamic_n;
+			int i;
+
+			if (total > XGPU_WORLD_AO_PROXIES_MAXIMUM)
+				total = XGPU_WORLD_AO_PROXIES_MAXIMUM;
+			if (moving_n > total)
+				moving_n = total;
+			if (moving_n > FOG_SIM_TRACK_PROXIES)
+				moving_n = FOG_SIM_TRACK_PROXIES;
+
+			for (i = 0; i < moving_n; i++)
+			{
+				int kind = (int)(ao->proxies[i][0][3] + 0.5f);
+				int owner = (int)(ao->proxies[i][1][3] + 0.5f);
+				float pos[3], r, dx, dy, ex, ey;
+
+				if (kind == 1) /* sphere */
+				{
+					pos[0] = ao->proxies[i][0][0];
+					pos[1] = ao->proxies[i][0][1];
+					pos[2] = ao->proxies[i][0][2];
+					r = ao->proxies[i][2][0];
+				}
+				else if (kind == 2) /* capsule */
+				{
+					float bx = ao->proxies[i][1][0] - ao->proxies[i][0][0];
+					float by = ao->proxies[i][1][1] - ao->proxies[i][0][1];
+					float bz = ao->proxies[i][1][2] - ao->proxies[i][0][2];
+
+					pos[0] = 0.5f * (ao->proxies[i][0][0] + ao->proxies[i][1][0]);
+					pos[1] = 0.5f * (ao->proxies[i][0][1] + ao->proxies[i][1][1]);
+					pos[2] = 0.5f * (ao->proxies[i][0][2] + ao->proxies[i][1][2]);
+					r = ao->proxies[i][2][0] + 0.30f * sqrtf(bx * bx + by * by + bz * bz);
+				}
+				else if (kind == 3) /* box */
+				{
+					float hx = sqrtf(ao->proxies[i][1][0] * ao->proxies[i][1][0] +
+						ao->proxies[i][1][1] * ao->proxies[i][1][1] +
+						ao->proxies[i][1][2] * ao->proxies[i][1][2]);
+					float hy = sqrtf(ao->proxies[i][2][0] * ao->proxies[i][2][0] +
+						ao->proxies[i][2][1] * ao->proxies[i][2][1] +
+						ao->proxies[i][2][2] * ao->proxies[i][2][2]);
+
+					pos[0] = ao->proxies[i][0][0];
+					pos[1] = ao->proxies[i][0][1];
+					pos[2] = ao->proxies[i][0][2];
+					r = 0.65f * (hx + hy);
+				}
+				else
+					continue;
+
+				r = fog_sim_clampf(r, 0.35f, 2.2f);
+				dx = pos[0] - center_x;
+				dy = pos[1] - center_y;
+				if (dx * dx + dy * dy > (0.5f * ext_xy + r) * (0.5f * ext_xy + r))
+					continue;
+				if (pos[2] < z_min - r || pos[2] > z_max + r)
+					continue;
+
+				/* Skip local player's own proxy if right on top of eye (already injected above). */
+				ex = pos[0] - eye[0];
+				ey = pos[1] - eye[1];
+				if (ex * ex + ey * ey < 0.42f * 0.42f && fabsf(pos[2] - (eye[2] - 0.55f)) < 0.75f)
+					continue;
+
+				if (next_count < FOG_SIM_TRACK_PROXIES)
+				{
+					next_proxies[next_count].pos[0] = pos[0];
+					next_proxies[next_count].pos[1] = pos[1];
+					next_proxies[next_count].pos[2] = pos[2];
+					next_proxies[next_count].owner = owner;
+					next_count++;
+				}
+
+				if (count < FOG_SIM_INJECTORS_MAX)
+				{
+					float vel[3] = { 0.0f, 0.0f, 0.0f };
+					float best_d2 = 1.6f * 1.6f;
+					int best = -1, j;
+
+					for (j = 0; j < volume.proxy_prev_count; j++)
+					{
+						float px = pos[0] - volume.proxy_prev[j].pos[0];
+						float py = pos[1] - volume.proxy_prev[j].pos[1];
+						float pz = pos[2] - volume.proxy_prev[j].pos[2];
+						float d2 = px * px + py * py + pz * pz;
+
+						if (volume.proxy_prev[j].owner == owner && d2 < best_d2)
+						{
+							best_d2 = d2;
+							best = j;
+						}
+					}
+					if (best < 0)
+					{
+						for (j = 0; j < volume.proxy_prev_count; j++)
+						{
+							float px = pos[0] - volume.proxy_prev[j].pos[0];
+							float py = pos[1] - volume.proxy_prev[j].pos[1];
+							float pz = pos[2] - volume.proxy_prev[j].pos[2];
+							float d2 = px * px + py * py + pz * pz;
+
+							if (d2 < 0.85f * 0.85f && d2 < best_d2)
+							{
+								best_d2 = d2;
+								best = j;
+							}
+						}
+					}
+					if (best >= 0 && !frame->cut)
+					{
+						float speed2;
+
+						vel[0] = (pos[0] - volume.proxy_prev[best].pos[0]) * inv_dt;
+						vel[1] = (pos[1] - volume.proxy_prev[best].pos[1]) * inv_dt;
+						vel[2] = (pos[2] - volume.proxy_prev[best].pos[2]) * inv_dt;
+						speed2 = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+						if (speed2 > 18.0f * 18.0f)
+						{
+							float sc = 18.0f / sqrtf(speed2);
+							vel[0] *= sc;
+							vel[1] *= sc;
+							vel[2] *= sc;
+						}
+					}
+					count = fog_sim_add_injector(out, count, pos, r, vel, r > 0.95f ? 1.25f : 0.95f,
+						0.0f, r > 0.95f ? 1.15f : 0.80f, 0.85f, 0.70f);
+				}
+			}
+		}
+		volume.proxy_prev_count = next_count;
+		if (next_count > 0)
+			memcpy(volume.proxy_prev, next_proxies, (size_t)next_count * sizeof(next_proxies[0]));
+	}
+
+	/* 4. Live plasma bolts / projectiles & transient bright explosive flashes from lane D lights. */
+	{
+		struct xgpu_vulkan_lt2_fog_light lights[FOG_SIM_TRACK_LIGHTS];
+		struct fog_sim_track next_lights[FOG_SIM_TRACK_LIGHTS];
+		float center[3] = { center_x, center_y, origin[2] + 0.5f * ext_z };
+		int nlights = xgpu_vulkan_lt2_lights_fog_impulses(center, 0.5f * ext_xy + 1.5f, z_min, z_max,
+			lights, FOG_SIM_TRACK_LIGHTS);
+		int next_lcount = 0, i;
+
+		for (i = 0; i < nlights && count < FOG_SIM_INJECTORS_MAX; i++)
+		{
+			int is_proj = (lights[i].flags & 1u) != 0u;
+
+			if (is_proj)
+			{
+				float vel[3] = { 0.0f, 0.0f, 0.0f };
+				float best_d2 = 3.8f * 3.8f;
+				int best = -1, j;
+
+				if (next_lcount < FOG_SIM_TRACK_LIGHTS)
+				{
+					next_lights[next_lcount].pos[0] = lights[i].pos[0];
+					next_lights[next_lcount].pos[1] = lights[i].pos[1];
+					next_lights[next_lcount].pos[2] = lights[i].pos[2];
+					next_lights[next_lcount].owner = 1;
+					next_lcount++;
+				}
+				for (j = 0; j < volume.light_prev_count; j++)
+				{
+					float px = lights[i].pos[0] - volume.light_prev[j].pos[0];
+					float py = lights[i].pos[1] - volume.light_prev[j].pos[1];
+					float pz = lights[i].pos[2] - volume.light_prev[j].pos[2];
+					float d2 = px * px + py * py + pz * pz;
+
+					if (d2 < best_d2)
+					{
+						best_d2 = d2;
+						best = j;
+					}
+				}
+				if (best >= 0 && !frame->cut)
+				{
+					float speed2;
+
+					vel[0] = (lights[i].pos[0] - volume.light_prev[best].pos[0]) * inv_dt;
+					vel[1] = (lights[i].pos[1] - volume.light_prev[best].pos[1]) * inv_dt;
+					vel[2] = (lights[i].pos[2] - volume.light_prev[best].pos[2]) * inv_dt;
+					speed2 = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+					if (speed2 > 20.0f * 20.0f)
+					{
+						float sc = 20.0f / sqrtf(speed2);
+						vel[0] *= sc;
+						vel[1] *= sc;
+						vel[2] *= sc;
+					}
+				}
+				count = fog_sim_add_injector(out, count, lights[i].pos,
+					fog_sim_clampf(0.45f + 0.08f * lights[i].lum, 0.45f, 0.90f),
+					vel, 1.15f, 2.0f, 0.65f, 0.72f, 0.35f);
+			}
+			else if (lights[i].lum >= 1.5f)
+			{
+				/* Fallback radial blast pulse for transient bright explosions not already in blasts[]. */
+				int dup = 0, j;
+				float zero_vel[3] = { 0.0f, 0.0f, 0.0f };
+
+				for (j = 0; j < count; j++)
+				{
+					if (out[j].extra[0] > 0.5f && out[j].extra[0] < 1.5f)
+					{
+						float dx = out[j].pos[0] - lights[i].pos[0];
+						float dy = out[j].pos[1] - lights[i].pos[1];
+						float dz = out[j].pos[2] - lights[i].pos[2];
+
+						if (dx * dx + dy * dy + dz * dz < 2.6f * 2.6f)
+						{
+							dup = 1;
+							break;
+						}
+					}
+				}
+				if (!dup)
+				{
+					float br = fog_sim_clampf(lights[i].radius * 0.45f, 1.2f, 3.6f);
+					float bs = fog_sim_clampf(6.5f + 1.8f * lights[i].lum, 7.5f, 18.0f);
+
+					count = fog_sim_add_injector(out, count, lights[i].pos, br, zero_vel, bs,
+						1.0f, 3.2f, 0.84f, 1.15f);
+				}
+			}
+		}
+		volume.light_prev_count = next_lcount;
+		if (next_lcount > 0)
+			memcpy(volume.light_prev, next_lights, (size_t)next_lcount * sizeof(next_lights[0]));
+	}
+
+	return count;
+}
+
+int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame)
+{
+	float fog[4][4];
+	int fogged, has_planar = 0;
+	float plane_len = 0.0f;
+
+	volume_settings();
+	if (!frame || !frame->pass || !volume.fog_sim_on || !xgpu_vulkan_lt2_bake_lattice() ||
+		xgpu_vulkan_lt2_bake_holding())
+	{
+		if (frame)
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, NULL);
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME, NULL);
+		}
+		volume.fog_sim_active = 0;
+		return 0;
+	}
+
+	fogged = xgpu_vulkan_lt_fog_now(frame->pass->camera[0], fog);
+	if (fogged)
+	{
+		plane_len = sqrtf(fog[0][0] * fog[0][0] + fog[0][1] * fog[0][1] + fog[0][2] * fog[0][2]);
+		has_planar = (fog[2][1] > 1.0e-4f) && (fog[2][0] > 1.0e-4f) && (fog[1][3] > 1.0e-4f) && (plane_len > 0.5f);
+	}
+	if (!has_planar)
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, NULL);
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME, NULL);
+		if (volume.fog_sim[0] || volume.fog_sim[1])
+			fog_sim_free_resources();
+		volume.fog_sim_active = 0;
+		return 0;
+	}
+
+	/* Allocate double-buffered 512x513 RGBA16F 3D fluid atlas with async-compute sharing hint. */
+	if (!volume.fog_sim[0] || !volume.fog_sim[1])
+	{
+		xgpu_vulkan_image_async_hint(1);
+		volume.fog_sim[0] = xgpu_vulkan_lt2_image(volume.fog_sim[0], XGPU_VULKAN_FORMAT_RGBA16F,
+			FOG_SIM_ATLAS_W, FOG_SIM_TEX_H);
+		volume.fog_sim[1] = xgpu_vulkan_lt2_image(volume.fog_sim[1], XGPU_VULKAN_FORMAT_RGBA16F,
+			FOG_SIM_ATLAS_W, FOG_SIM_TEX_H);
+		xgpu_vulkan_image_async_hint(0);
+		volume.fog_sim_valid = 0;
+	}
+	if (!volume.fog_sim_injectors)
+		volume.fog_sim_injectors = xgpu_vulkan_lt2_buffer(16u + FOG_SIM_INJECTORS_MAX * (uint32_t)sizeof(struct fog_sim_injector));
+	if (!volume.fog_sim[0] || !volume.fog_sim[1] || !volume.fog_sim_injectors)
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, NULL);
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME, NULL);
+		volume.fog_sim_active = 0;
+		return 0;
+	}
+
+	{
+		const float *eye = frame->pass->camera[0];
+		float nx = fog[0][0] / plane_len;
+		float ny = fog[0][1] / plane_len;
+		float nz = fog[0][2] / plane_len;
+		float pd = fog[0][3] / plane_len;
+		float fog_depth = fog_sim_clampf(fog[1][3], 0.35f, 6.0f);
+		float z_below = fog_sim_clampf(fog_depth * 1.15f, 0.90f, 4.5f);
+		float z_above = fog_sim_clampf(fog_depth * 0.70f, 0.55f, 2.0f);
+		float ext_z = z_below + z_above;
+		float cell_z = ext_z / (float)FOG_SIM_NZ;
+		float orig_x = floorf(eye[0] / FOG_SIM_CELL_XY + 0.5f) * FOG_SIM_CELL_XY - 0.5f * FOG_SIM_EXTENT_XY;
+		float orig_y = floorf(eye[1] / FOG_SIM_CELL_XY + 0.5f) * FOG_SIM_CELL_XY - 0.5f * FOG_SIM_EXTENT_XY;
+		float cx = orig_x + 0.5f * FOG_SIM_EXTENT_XY;
+		float cy = orig_y + 0.5f * FOG_SIM_EXTENT_XY;
+		float z_plane = (pd - nx * cx - ny * cy) / (fabsf(nz) > 0.25f ? nz : 1.0f);
+		float orig_z = z_plane - z_below;
+		float origin[3] = { orig_x, orig_y, orig_z };
+		float dt = fog_sim_clampf(frame->delta > 0.0f ? frame->delta : (1.0f / 60.0f), 1.0f / 240.0f, 1.0f / 20.0f);
+		int reset = !volume.fog_sim_valid || frame->cut;
+		struct fog_sim_injector injectors[FOG_SIM_INJECTORS_MAX];
+		uint8_t upload_buf[16 + FOG_SIM_INJECTORS_MAX * sizeof(struct fog_sim_injector)];
+		uint32_t inj_hdr[4] = { 0u, 0u, 0u, 0u };
+		int inj_count;
+		struct fog_sim_own own;
+		int next = volume.fog_sim_parity ^ 1;
+		int written[1] = { LT2_IMAGE_FOG_SIM };
+		uint32_t groups[3] = { FOG_SIM_NX / 8u, FOG_SIM_NY / 8u, FOG_SIM_NZ / 2u };
+
+		if (!reset)
+		{
+			float dx = origin[0] - volume.fog_sim_origin[0];
+			float dy = origin[1] - volume.fog_sim_origin[1];
+			float dz = origin[2] - volume.fog_sim_origin[2];
+
+			if (dx * dx + dy * dy > 14.0f * 14.0f || fabsf(dz) > 1.5f)
+				reset = 1;
+		}
+		if (reset)
+		{
+			volume.fog_sim_origin[0] = origin[0];
+			volume.fog_sim_origin[1] = origin[1];
+			volume.fog_sim_origin[2] = origin[2];
+		}
+
+		volume.fog_sim_time += dt;
+		inj_count = fog_sim_gather_injectors(frame, origin, FOG_SIM_EXTENT_XY, ext_z, dt, injectors);
+		inj_hdr[0] = (uint32_t)inj_count;
+		memcpy(upload_buf, inj_hdr, sizeof(inj_hdr));
+		if (inj_count > 0)
+			memcpy(upload_buf + 16, injectors, (size_t)inj_count * sizeof(injectors[0]));
+		xgpu_vulkan_lt2_buffer_write(frame, volume.fog_sim_injectors, 0, upload_buf,
+			16u + (uint32_t)inj_count * (uint32_t)sizeof(injectors[0]));
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_FRAME, volume.fog_sim_injectors);
+
+		memset(&own, 0, sizeof(own));
+		own.origin_dt[0] = origin[0];
+		own.origin_dt[1] = origin[1];
+		own.origin_dt[2] = origin[2];
+		own.origin_dt[3] = dt;
+		own.prev_origin[0] = volume.fog_sim_origin[0];
+		own.prev_origin[1] = volume.fog_sim_origin[1];
+		own.prev_origin[2] = volume.fog_sim_origin[2];
+		own.prev_origin[3] = volume.fog_sim_time;
+		own.extent_cell[0] = FOG_SIM_EXTENT_XY;
+		own.extent_cell[1] = ext_z;
+		own.extent_cell[2] = FOG_SIM_CELL_XY;
+		own.extent_cell[3] = cell_z;
+		own.plane[0] = nx;
+		own.plane[1] = ny;
+		own.plane[2] = nz;
+		own.plane[3] = pd;
+		own.fog_params[0] = fog_depth;
+		own.fog_params[1] = z_above;
+		own.fog_params[2] = fog[2][1];
+		own.fog_params[3] = fog[2][0];
+		own.meta[0] = (uint32_t)inj_count;
+		own.meta[1] = (uint32_t)(reset ? 1u : 0u);
+		own.meta[2] = volume.fog_sim_frames++;
+		own.meta[3] = 0u;
+
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME, reset ? NULL : volume.fog_sim[volume.fog_sim_parity]);
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, volume.fog_sim[next]);
+		if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_fog_sim.comp", groups, &own, sizeof(own), written, 1))
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME, NULL);
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, NULL);
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_FRAME, NULL);
+			volume.fog_sim_active = 0;
+			return 0;
+		}
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME, NULL);
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_FRAME, NULL);
+		volume.fog_sim_parity = next;
+		volume.fog_sim_origin[0] = origin[0];
+		volume.fog_sim_origin[1] = origin[1];
+		volume.fog_sim_origin[2] = origin[2];
+		volume.fog_sim_valid = 1;
+		volume.fog_sim_active = 1;
+		if (!volume.fog_sim_said)
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: lt2: interactive 3D floor fog active (%ux%ux%u RGBA16F, %.1fx%.1fx%.2f wu, plane z=%.2f, depth=%.2f)",
+				FOG_SIM_NX, FOG_SIM_NY, FOG_SIM_NZ, FOG_SIM_EXTENT_XY, FOG_SIM_EXTENT_XY, ext_z, z_plane, fog_depth);
+			volume.fog_sim_said = 1;
+		}
+	}
+	return 1;
 }
 
 int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
@@ -568,6 +1197,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 void xgpu_vulkan_lt2_volume_prepare(void)
 {
+	xgpu_vulkan_lt2_kernel_prepare("lt2_fog_sim.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_grid.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@1");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@2");

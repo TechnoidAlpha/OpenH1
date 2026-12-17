@@ -10,6 +10,7 @@
 #define LT2_VOLUME_READ_GLSL
 
 #include "fog.glsl"
+#include "lt2_fog_sim.glsl"
 
 #define LT2_VOLUME_W 160
 #define LT2_VOLUME_H 90
@@ -58,6 +59,22 @@ vec4 lt2_volume_at(ivec2 pixel)
         vec3 w = mix(vec3(1.0) - f, f, vec3(o));
         scattered += w.x * w.y * w.z * texelFetch(lt2_float[LT2_VOLUME_GRID],
             ivec2(2 * LT2_VOLUME_W + c.x, c.z * LT2_VOLUME_H + c.y), 0).rgb;
+    }
+    if (fog.planar.y > 1.0e-5 && lt2_fog_sim_active())
+    {
+        vec4 open_dom = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 3, last), 0);
+        vec3 atm_col = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 5, last), 0).rgb;
+        vec3 pln_col = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 6, last), 0).rgb;
+        float T_pln;
+        vec3 S_pln;
+        lt2_fog_sim_integrate(LT2_VOLUME_GRID, pixel, eye, p, z, fog.plane, fog.atmospheric, fog.planar.xy,
+            pln_col, open_dom.rgb, max(scattered, vec3(0.0)), T_pln, S_pln);
+        float f_a = fog_coverage(fog, eye, p, z).x;
+        float e_a = fog_eye_share(fog, eye, open_dom.w);
+        float T_tot = (1.0 - f_a) * T_pln;
+        vec3 S_tot = atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln))) * max(scattered, vec3(0.0)) +
+            S_pln * (1.0 - e_a * f_a);
+        return vec4(max(S_tot, vec3(0.0)), T_tot);
     }
     return vec4(max(scattered, vec3(0.0)), fog_transmittance(fog, eye, p, z));
 }

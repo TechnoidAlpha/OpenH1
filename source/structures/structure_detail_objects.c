@@ -63,6 +63,7 @@ symbols in this file:
 #include "tag_files/tag_groups.h"
 #include "rasterizer/rasterizer.h"
 #include "structures.h"
+#include <stdlib.h> /* port: getenv (detail_object_port_clutter_active) */
 
 #undef memset
 #pragma intrinsic(memset)
@@ -176,6 +177,37 @@ struct detail_object
 	word color;
 };
 
+/* port: minimal dobc tag layouts for suppressing 2001 2D grass cards under PT 3D foliage */
+struct detail_object_palette_entry_port
+{
+	struct tag_reference collection;
+	byte reserved10[0x20];
+};
+
+struct detail_object_type_port
+{
+	char name[32];
+	byte reserved20[0x40];
+};
+
+struct detail_object_collection_port
+{
+	short collection_type;
+	word pad02;
+	real global_z_offset;
+	long unused08[11];
+	struct tag_reference map;
+	struct tag_block type_definitions;
+	long unused50[12];
+};
+
+typedef char detail_object_palette_entry_port_size[
+	sizeof(struct detail_object_palette_entry_port) == 0x30 ? 1 : -1];
+typedef char detail_object_type_port_size[
+	sizeof(struct detail_object_type_port) == 0x60 ? 1 : -1];
+typedef char detail_object_collection_port_size[
+	sizeof(struct detail_object_collection_port) == 0x80 ? 1 : -1];
+
 typedef char detail_object_cell_coordinate_size[
 	sizeof(struct detail_object_cell_coordinate) == 0x8 ? 1 : -1];
 typedef char detail_object_cell_definition_size[
@@ -216,6 +248,10 @@ static long structure_detail_objects_port_count(
 	struct structure_detail_object_data const *detail_object_data,
 	long count_index,
 	long first_detail_object_index);
+static boolean detail_object_port_clutter_active(
+	void);
+static boolean detail_object_port_layer_is_grass(
+	short layer_index);
 
 /* ---------- globals */
 
@@ -230,6 +266,7 @@ static struct detail_object_global_runtime_data *detail_object_global_runtime_da
 	&detail_object_global_runtime_data_storage;
 static short last_detail_object_xy_radius = 0;
 static short last_detail_object_z_radius = 0;
+static boolean last_detail_object_suppress_grass = FALSE; /* port: rebuild layers if PT clutter toggles */
 static boolean fudge_vector = FALSE;
 static real fudge_offset = 0.0f;
 static real final_offset = 0.0f;
@@ -250,6 +287,7 @@ void structure_detail_objects_initialize(
 	detail_object_global_runtime_data->default_z_reference_vector.l = 0.0f;
 	last_detail_object_xy_radius = 0;
 	last_detail_object_z_radius = 0;
+	last_detail_object_suppress_grass = FALSE;
 
 	return;
 }
@@ -272,6 +310,7 @@ void structure_detail_objects_flush(
 	detail_object_global_runtime_data->local_player_data[0].cell_coordinate.initialized = FALSE;
 	last_detail_object_xy_radius = 0;
 	last_detail_object_z_radius = 0;
+	last_detail_object_suppress_grass = FALSE;
 
 	return;
 }
@@ -413,6 +452,158 @@ static long structure_detail_objects_port_count(
 	return 0;
 }
 
+/* port: case-insensitive bounded ASCII substring test (strict C89) */
+static boolean detail_object_port_contains_ci(
+	char const *haystack,
+	long max_len,
+	char const *needle)
+{
+	long i;
+
+	if (!haystack || !needle || !needle[0])
+		return FALSE;
+	for (i = 0; i < max_len && haystack[i] != '\0'; i++)
+	{
+		long j = 0;
+
+		while (needle[j] != '\0' && (i + j) < max_len && haystack[i + j] != '\0')
+		{
+			char hc = haystack[i + j];
+			char nc = needle[j];
+
+			if (hc >= 'A' && hc <= 'Z')
+				hc = (char)(hc + ('a' - 'A'));
+			if (nc >= 'A' && nc <= 'Z')
+				nc = (char)(nc + ('a' - 'A'));
+			if (hc != nc)
+				break;
+			j++;
+		}
+		if (needle[j] == '\0')
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean detail_object_port_name_is_grass(
+	char const *name,
+	long max_len)
+{
+	return detail_object_port_contains_ci(name, max_len, "grass") ||
+		detail_object_port_contains_ci(name, max_len, "tuft") ||
+		detail_object_port_contains_ci(name, max_len, "weed") ||
+		detail_object_port_contains_ci(name, max_len, "fern") ||
+		detail_object_port_contains_ci(name, max_len, "clover") ||
+		detail_object_port_contains_ci(name, max_len, "reed") ||
+		detail_object_port_contains_ci(name, max_len, "foliage");
+}
+
+static boolean detail_object_port_name_is_kept(
+	char const *name,
+	long max_len)
+{
+	return detail_object_port_contains_ci(name, max_len, "rock") ||
+		detail_object_port_contains_ci(name, max_len, "stone") ||
+		detail_object_port_contains_ci(name, max_len, "pebble") ||
+		detail_object_port_contains_ci(name, max_len, "rubble") ||
+		detail_object_port_contains_ci(name, max_len, "pod") ||
+		detail_object_port_contains_ci(name, max_len, "fungus") ||
+		detail_object_port_contains_ci(name, max_len, "flower");
+}
+
+static boolean detail_object_port_env_zero(
+	char const *name)
+{
+	char const *val = getenv(name);
+
+	return val != NULL && val[0] == '0' && val[1] == '\0';
+}
+
+static boolean detail_object_port_clutter_active(
+	void)
+{
+	static int cached = 0;
+
+	if (!lt_lights_pass_on())
+		return FALSE;
+	if (!cached)
+	{
+		cached = (!detail_object_port_env_zero("HALO_PT") &&
+			!detail_object_port_env_zero("HALO_SCENERY_CLUTTER") &&
+			!detail_object_port_env_zero("HALO_SCENERY_TERRAIN")) ? 1 : -1;
+	}
+	return cached > 0;
+}
+
+/* port: returns TRUE when a dobc palette layer consists of legacy 2001 2D grass/foliage
+ * billboard cards that clash with PT 3D grass (e.g. a30 grass_field & grass_small, b30 grass_field),
+ * while preserving non-grass detail objects (c10 swamp pods & fungus buds, a50/d20 rocks). */
+static boolean detail_object_port_layer_is_grass(
+	short layer_index)
+{
+	struct tag_block *palette = &global_scenario_get()->detail_object_collection_palette;
+	struct detail_object_palette_entry_port *entry;
+	struct detail_object_collection_port *collection;
+	char const *path;
+	char const *leaf;
+	char const *p;
+	long grass_types = 0;
+	long non_grass_types = 0;
+	long i;
+
+	if (layer_index < 0 || layer_index >= palette->count)
+		return FALSE;
+	entry = TAG_BLOCK_GET_ELEMENT(palette, layer_index, struct detail_object_palette_entry_port);
+	if (!entry || entry->collection.index == NONE)
+		return FALSE;
+
+	path = entry->collection.name;
+	if ((!path || !path[0]) && global_tag_instances)
+	{
+		short abs_idx = (short)entry->collection.index;
+		if (abs_idx >= 0 && abs_idx < global_tag_count)
+			path = global_tag_instances[abs_idx].name;
+	}
+	leaf = path;
+	if (path)
+	{
+		for (p = path; *p != '\0'; p++)
+		{
+			if (*p == '\\' || *p == '/')
+				leaf = p + 1;
+		}
+	}
+
+	collection = (struct detail_object_collection_port *)tag_get('dobc', entry->collection.index);
+	if (collection && collection->type_definitions.count > 0)
+	{
+		for (i = 0; i < collection->type_definitions.count; i++)
+		{
+			struct detail_object_type_port *type_def = TAG_BLOCK_GET_ELEMENT(
+				&collection->type_definitions, i, struct detail_object_type_port);
+
+			if (!type_def)
+				continue;
+			if (detail_object_port_name_is_grass(type_def->name, 32))
+				grass_types++;
+			else
+			{
+				non_grass_types++;
+				if (detail_object_port_name_is_kept(type_def->name, 32))
+					return FALSE;
+			}
+		}
+		if (grass_types > 0 && non_grass_types == 0)
+			return TRUE;
+	}
+
+	if (leaf && detail_object_port_name_is_grass(leaf, 256) &&
+		!detail_object_port_name_is_kept(leaf, 256))
+		return TRUE;
+
+	return FALSE;
+}
+
 real dot_product4d(
 	real_vector4d const *a,
 	real_vector4d const *b)
@@ -438,6 +629,7 @@ void structure_detail_objects_initialize_for_new_map(
 	detail_object_global_runtime_data->local_player_data[0].cell_coordinate.initialized = FALSE;
 	last_detail_object_xy_radius = 0;
 	last_detail_object_z_radius = 0;
+	last_detail_object_suppress_grass = FALSE;
 
 	return;
 }
@@ -459,6 +651,7 @@ void structure_render_detail_objects(
 		boolean expanded = halo_detail_object_fade_scale() > 1.0f;
 		short xy_radius = expanded ? DETAIL_OBJECT_XY_RADIUS : 1;
 		short z_radius = expanded ? DETAIL_OBJECT_Z_RADIUS : 1;
+		boolean suppress_grass = detail_object_port_clutter_active(); /* port: 3D PT grass replaces 2001 cards */
 
 		/* port: a bsp (from the map) with no detail object data has none to
 		draw (the retail bsps all have it) */
@@ -472,6 +665,7 @@ void structure_render_detail_objects(
 				!local_player_data->cell_coordinate.initialized ||
 				xy_radius != last_detail_object_xy_radius ||
 				z_radius != last_detail_object_z_radius ||
+				suppress_grass != last_detail_object_suppress_grass ||
 				TEST_FLAG(detail_object_data->valid, 1))
 			{
 				unsigned long visible_layer_flags = 0;
@@ -484,6 +678,7 @@ void structure_render_detail_objects(
 				local_player_data->cell_coordinate.initialized = TRUE;
 				last_detail_object_xy_radius = xy_radius;
 				last_detail_object_z_radius = z_radius;
+				last_detail_object_suppress_grass = suppress_grass;
 
 				/* port: (no cells are found in a bsp, from the map, that has
 				none) */
@@ -599,7 +794,8 @@ void structure_render_detail_objects(
 						rasterizer finds its collection in the palette: the retail
 						layers are all the palette's) */
 						if (TEST_FLAG(visible_layer_flags, layer_index) && layer_cell_counts[layer_index] &&
-							layer_index < global_scenario_get()->detail_object_collection_palette.count)
+							layer_index < global_scenario_get()->detail_object_collection_palette.count &&
+							!(suppress_grass && detail_object_port_layer_is_grass(layer_index)))
 						{
 							struct detail_object_layer_data *layer =
 								&local_player_data->layers[render_layer_index++];

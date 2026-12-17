@@ -303,6 +303,7 @@ enum
 	LT2_IMAGE_WEATHER_ROOF = LT2_IMAGE_OWN_VOLUME + 3, /* 256x256 RGBA32F wind-aligned roof height map (slot 83) */
 	LT2_IMAGE_COMPOSE_OUT = LT2_IMAGE_OWN_VOLUME + 5,  /* fused pure-PT compose scene color target (slot 85) */
 	LT2_IMAGE_BLUE_NOISE = LT2_IMAGE_OWN_VOLUME + 6,   /* 64x128 RGBA8 Ulichney Void-and-Cluster blue noise (slot 86) */
+	LT2_IMAGE_FOG_SIM = LT2_IMAGE_OWN_VOLUME + 7,      /* 512x513 RGBA16F interactive 3D floor fog atlas (slot 87) */
 	LT2_IMAGE_SKY_MIP = 88,      /* 1024x1024 RGBA16F octahedral sky radiance with hardware mip chain (11 levels) */
 	/* Dedicated non-colliding PT slots 89..103 live in pt/pt_slots.h (PT_IMG_*). */
 	/* Track 2: Hillaire physical atmosphere & volumetric cloud skybox (104..110) */
@@ -528,6 +529,15 @@ int xgpu_vulkan_lt2_bake_volume_spots(const struct xgpu_vulkan_lt2_volume_spot *
 int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *out, int capacity);
 int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float fwd[3],
 	struct xgpu_vulkan_lt2_volume_spot *out, int capacity);
+struct xgpu_vulkan_lt2_fog_light
+{
+	float pos[3];
+	float radius;
+	float lum;
+	uint32_t flags; /* bit 0: projectile, bit 1: first_person */
+};
+int xgpu_vulkan_lt2_lights_fog_impulses(const float center[3], float max_horiz_dist,
+	float z_min, float z_max, struct xgpu_vulkan_lt2_fog_light *out, int capacity);
 
 uint64_t xgpu_vulkan_lt2_bake_lamps_generation(void);
 uint64_t xgpu_vulkan_lt2_bake_grid_generation(void);
@@ -728,6 +738,12 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void);
 in stream order after DLSS Ray Reconstruction switches from render-res to display-res
 (corners: left, top, right, bottom), so post-RR transparents sample exact display coords */
 void xgpu_vulkan_lt2_volume_set_corners(const int32_t corners[4]);
+/* SOTA Path-Traced Interactive Volumetric Floor Fog (lt/lt2_fog_sim.comp):
+world-locked 128x128x16 RGBA16F fluid/density simulation active on planar-fog maps
+(HALO_INTERACTIVE_FOG, default ON unless "0"; 0.00 ms on non-planar maps). */
+int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_fog_sim_image(void);
+void xgpu_vulkan_lt2_fog_sim_shutdown(void);
 /* optional scene color storage target for fused pure-PT compose inside lt2_pt_wf_reuse.comp */
 void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear);
 int xgpu_vulkan_lt2_composed_inline(void);
