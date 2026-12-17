@@ -3,8 +3,8 @@ infinity or a NaN, a box upside down, a structure BSP the scenario cannot have, 
 nothing) refuses the whole file, so no machine plays a broken map; a Glassed game reads Glassed's own file, and its own
 keys (a ring, its surges, the gulag's closing surge) beside a map config Royale's reader would make; Royale's b30 hashes
 as master's; Glassed's beacons (up to eight, each placed inside the play bounds) read, Royale's reader skipping them,
-and Glassed's shipped b30, which has none, hashes as before they were read (up to its vehicles' spots, which
-test_royale_vehicles.py takes); its Covenant's squads (up to sixteen, each an encounter by name and a loot spot of the
+Glassed's shipped b30 places three, and with them taken out hashes as before they were read (up to its vehicles'
+spots, which test_royale_vehicles.py takes); its Covenant's squads (up to sixteen, each an encounter by name and a loot spot of the
 file's it guards) read, Royale's reader skipping them, and the file before them hashes as it shipped with its
 vehicles."""
 
