@@ -95,9 +95,9 @@ must match lt/lt2_material.glsl's PT_MAT_WORD_* and PT_MAT_FLAG_* exactly) */
 #define PT_MAT_FLAG_HAS_SPEC_TINT       (1u << 8u)
 #define PT_MAT_FLAG_IS_CONDUCTOR        (1u << 9u)
 #define PT_MAT_SCENERY_FAMILY_SHIFT     10u
-#define PT_MAT_SCENERY_FAMILY_MASK      7u
-#define PT_MAT_SCENERY_PROFILE_SHIFT    13u
-#define PT_MAT_SCENERY_PROFILE_MASK     7u
+#define PT_MAT_SCENERY_FAMILY_MASK      15u
+#define PT_MAT_SCENERY_PROFILE_SHIFT    14u
+#define PT_MAT_SCENERY_PROFILE_MASK     15u
 
 /* (HIT_EVALS class/flag bits, matching lt/lt2_pt_material.glsl) */
 #define PT_MAT_EVAL_CLASS_ENVIRONMENT    1u

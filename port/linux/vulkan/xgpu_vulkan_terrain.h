@@ -39,6 +39,15 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 #define XGPU_TERRAIN_CLUTTER_MAT_GRASS   4082u
 #define XGPU_TERRAIN_CLUTTER_MAT_SCREE   4083u
 
+/* Camera-centered 4x4 world-space tiled streaming clutter ring parameters */
+#define XGPU_TERRAIN_CLUTTER_TILE_SIZE   2.0f   /* ~6m per tile -> 4x4 ring covers 8x8 wu (~24m x 24m) */
+#define XGPU_TERRAIN_CLUTTER_TILE_TRIS   4096u  /* strict per-tile triangle ceiling */
+#define XGPU_TERRAIN_CLUTTER_TILE_VERTS  6144u  /* strict per-tile vertex ceiling */
+#define XGPU_TERRAIN_CLUTTER_BLOCK_WORDS \
+	(XGPU_TERRAIN_CLUTTER_TILE_TRIS * 3u + XGPU_TERRAIN_CLUTTER_TILE_VERTS * 6u + \
+	 (XGPU_TERRAIN_CLUTTER_TILE_TRIS + 1u) / 2u + XGPU_TERRAIN_CLUTTER_TILE_VERTS * 3u + \
+	 XGPU_TERRAIN_CLUTTER_TILE_TRIS)
+
 #define XGPU_TERRAIN_MAX_GROUPS          64u
 #define XGPU_TERRAIN_MAX_ROCKS           512u
 
@@ -107,6 +116,13 @@ struct xgpu_terrain_clutter_output
 	struct xgpu_terrain_clutter_chunk_mesh chunks[XGPU_TERRAIN_CLUTTER_MAX_CHUNKS];
 	uint32_t chunk_count;
 	uint32_t total_tris;
+};
+
+struct xgpu_terrain_clutter_slot_update
+{
+	uint32_t slot;
+	int32_t tile_x, tile_y;
+	struct xgpu_terrain_clutter_chunk_mesh mesh;
 };
 
 /* Pure C core algorithms (available in standalone tests and host builds) */
@@ -180,6 +196,33 @@ void xgpu_vulkan_terrain_publish_bsp(uint32_t bsp_id, const struct xgpu_terrain_
 /* Register uploaded clutter chunk HitTable offsets for Mode 0 rasterization. */
 void xgpu_vulkan_terrain_publish_clutter(const struct xgpu_terrain_clutter_draw *chunks,
 	uint32_t count, uint32_t biome);
+
+/* Update a single streaming clutter ring slot [0..XGPU_TERRAIN_CLUTTER_MAX_CHUNKS-1] for Mode 0 rasterization
+ * (pass draw == NULL to clear the slot to empty). */
+void xgpu_vulkan_terrain_publish_clutter_slot(uint32_t slot,
+	const struct xgpu_terrain_clutter_draw *draw, uint32_t biome);
+
+/* Camera-tracked 4x4 world-space tiled clutter ring (called each frame by xgpu_vulkan_rt.c).
+ * Returns 1 if the ground spatial index is ready and clutter is enabled. */
+int xgpu_vulkan_terrain_ring_ready(uint32_t *out_biome);
+
+/* Returns up to max_out ground material indices whose stage0 base map has not been supplied yet. */
+uint32_t xgpu_vulkan_terrain_missing_base_mats(uint16_t *out_mats, uint32_t max_out);
+
+/* Supply a decoded CPU sRGB RGBA8 copy of a ground material's stage0 base map so clutter placement
+ * uses Halo's exact dirt-vs-grass alpha mask (has_blend_a != 0) and exact local soil RGB tint. */
+void xgpu_vulkan_terrain_set_base_tex(uint16_t mat, const uint8_t *rgba,
+	uint32_t width, uint32_t height, int has_blend_a);
+
+/* Advance the 4x4 camera-centered clutter ring by at most max_updates tiles (0.0 ms when camera stays
+ * in the same tile and all 16 slots are built). Returns number of updated slots written to out_updates. */
+uint32_t xgpu_vulkan_terrain_ring_step(const float eye[3], uint32_t max_updates,
+	struct xgpu_terrain_clutter_slot_update *out_updates);
+
+/* Mark a slot unbuilt so the next frame retries it (e.g. if GPU ring pool blocks are temporarily in flight). */
+void xgpu_vulkan_terrain_ring_defer_slot(uint32_t slot);
+
+void xgpu_vulkan_terrain_slot_update_free(struct xgpu_terrain_clutter_slot_update *upd);
 
 /* Mode 0 query: returns terrain shader group index [0..XGPU_TERRAIN_MAX_GROUPS-1] or -1 if not displaced terrain. */
 int xgpu_vulkan_terrain_group_for_material(uint32_t material_index, struct xgpu_terrain_draw_group *out);

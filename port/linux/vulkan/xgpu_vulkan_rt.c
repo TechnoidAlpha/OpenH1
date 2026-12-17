@@ -739,10 +739,15 @@ static struct
 	/* the meshes (by id) and those not yet built */
 	struct rt_mesh *meshes[XGPU_STREAM_WORLD_AO_MESHES];
 	uint32_t pending;
-	/* Layer 3: active clutter chunk built instance ids & mesh ids (4080..4095) */
+	/* Layer 3: active clutter chunk built instance ids & mesh ids (4080..4095) + fixed HitTable ring pool */
 	uint32_t clutter_built[XGPU_TERRAIN_CLUTTER_MAX_CHUNKS];
 	uint32_t clutter_mesh[XGPU_TERRAIN_CLUTTER_MAX_CHUNKS];
 	uint32_t clutter_built_count;
+	uint32_t clutter_pool_base;
+	uint64_t clutter_block_serial[XGPU_TERRAIN_CLUTTER_MAX_CHUNKS * 2u];
+	uint8_t clutter_slot_block[XGPU_TERRAIN_CLUTTER_MAX_CHUNKS]; /* 0 = none, 1..32 = block idx + 1 */
+	uint32_t clutter_mat_biome;
+	int clutter_mat_uploaded;
 	/* the meshes' storage: its buffers, and what of the last is taken */
 	struct rt_buffer chunks[RT_CHUNKS];
 	uint32_t chunk_count;
@@ -1436,6 +1441,10 @@ static void rt_meshes_release(void)
 	xgpu_vulkan_scenery_reset();
 	xgpu_vulkan_terrain_reset();
 	rt.clutter_built_count = 0;
+	rt.clutter_pool_base = 0;
+	memset(rt.clutter_block_serial, 0, sizeof(rt.clutter_block_serial));
+	memset(rt.clutter_slot_block, 0, sizeof(rt.clutter_slot_block));
+	rt.clutter_mat_uploaded = 0;
 	/* (a new hit table: the GPU may still read the old) */
 	if (rt.hit_buffer.buffer)
 		rt_garbage_add(&rt.hit_buffer, VK_NULL_HANDLE);
@@ -2668,6 +2677,8 @@ static void rt_store_header_write(uint32_t at, const uint32_t *words, uint32_t c
 	rt_hit_write(RT_STORE_HEADER + at, words, count);
 }
 
+static void rt_terrain_release_clutter_meshes(void);
+
 /* the lattice let go of (its structure's mesh gone, the map's end): its
 header says none */
 static void rt_store_forget(void)
@@ -2680,7 +2691,8 @@ static void rt_store_forget(void)
 	rt.hit_version++;
 	xgpu_vulkan_scenery_reset();
 	xgpu_vulkan_terrain_reset();
-	rt.clutter_built_count = 0;
+	rt_terrain_release_clutter_meshes();
+	rt.clutter_mat_uploaded = 0;
 }
 
 /* a lattice of r subdivisions' texels */
@@ -8644,12 +8656,16 @@ static void rt_meshes_build(VkCommandBuffer commands)
 			memcpy((unsigned char *)vertices.mapped + vertex_bytes, mesh->triangles, (size_t)mesh->count * 36u);
 			vertex_bytes += rt_mesh_input_bytes(mesh);
 		}
-		own = mesh->count >= RT_OWN_TRIANGLES;
-		info->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
-		info->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-		info->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
-			(own && rt.compacted_sizes ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0) |
-			rt_blas_data_access_flag();
+		{
+			int is_clutter = (selected[s] >= XGPU_TERRAIN_CLUTTER_MESH_BASE &&
+				selected[s] < XGPU_TERRAIN_CLUTTER_MESH_BASE + XGPU_TERRAIN_CLUTTER_MAX_CHUNKS);
+			own = mesh->count >= RT_OWN_TRIANGLES || is_clutter;
+			info->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+			info->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+			info->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+				(own && !is_clutter && rt.compacted_sizes ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0) |
+				rt_blas_data_access_flag();
+		}
 		info->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 		info->geometryCount = mesh_geometries;
 		info->pGeometries = geometry;
@@ -11920,18 +11936,171 @@ static void rt_terrain_write_words_cb(uint32_t at, const void *words, uint32_t c
 	rt_hit_write(at, words, count);
 }
 
+static void rt_terrain_release_clutter_slot(uint32_t slot)
+{
+	uint32_t mid;
+
+	if (slot >= XGPU_TERRAIN_CLUTTER_MAX_CHUNKS)
+		return;
+	mid = XGPU_TERRAIN_CLUTTER_MESH_BASE + slot;
+	if (mid < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[mid])
+		xgpu_vulkan_rt_mesh_release(mid);
+	if (rt.clutter_slot_block[slot])
+	{
+		uint32_t blk = (uint32_t)rt.clutter_slot_block[slot] - 1u;
+		if (blk < XGPU_TERRAIN_CLUTTER_MAX_CHUNKS * 2u)
+			rt.clutter_block_serial[blk] = xgpu_vulkan_serial();
+		rt.clutter_slot_block[slot] = 0u;
+	}
+}
+
 static void rt_terrain_release_clutter_meshes(void)
 {
 	uint32_t c;
 
 	for (c = 0u; c < XGPU_TERRAIN_CLUTTER_MAX_CHUNKS; c++)
-	{
-		uint32_t mid = XGPU_TERRAIN_CLUTTER_MESH_BASE + c;
-
-		if (mid < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[mid])
-			xgpu_vulkan_rt_mesh_release(mid);
-	}
+		rt_terrain_release_clutter_slot(c);
 	rt.clutter_built_count = 0u;
+}
+
+static int rt_terrain_guest_readable(uint32_t address, uint32_t size)
+{
+	uint64_t page = host_page_size();
+	uint64_t first = address & ~(page - 1u);
+	uint64_t last = ((uint64_t)address + size + page - 1u) & ~(page - 1u);
+
+	if (!address || !size || last > 0xffffffffu)
+		return 0;
+#ifdef HALO_GUEST_BASE
+	{
+		uint32_t start, end;
+		return host_memory_readable_extent(address, size, (uint32_t)first, (uint32_t)last, &start, &end) != 0;
+	}
+#else
+	if ((uint64_t)address >= HALO_GUEST_WINDOW_BASE &&
+		(uint64_t)address + size <= (uint64_t)HALO_GUEST_WINDOW_BASE + HALO_GUEST_WINDOW_SIZE)
+		return 1;
+	return host_low_owns(host_address((uint32_t)first), (size_t)(last - first)) != 0;
+#endif
+}
+
+/* Lazily decode ground materials' stage0 base textures into CPU RGBA once per map so clutter placement
+ * reads Halo's exact dirt-vs-grass alpha mask (e.g. bloodgulch_ground) and local ground RGB tint. */
+static void rt_terrain_decode_base_textures(void)
+{
+	uint16_t mats[16];
+	uint32_t count, i;
+
+	if (!rt.hit_words)
+		return;
+	count = xgpu_vulkan_terrain_missing_base_mats(mats, 16u);
+	for (i = 0u; i < count; i++)
+	{
+		uint16_t mat = mats[i];
+		uint32_t slot, ev_bits;
+		const struct xgpu_stream_texture_stage *stage;
+		int has_blend_a;
+
+		if (mat >= XGPU_WORLD_RT_MATERIALS)
+			continue;
+		slot = rt.eval_slots[mat][XGPU_WORLD_RT_EVAL_MAP_BASE];
+		if (!slot || slot >= RT_TEXTURE_SLOTS)
+			continue;
+		stage = &rt.textures[slot];
+		if (stage->source == XGPU_STREAM_SOURCE_NONE)
+			continue;
+		ev_bits = rt.hit_words[RT_HIT_EVAL + (uint32_t)mat * 32u + 1u];
+		has_blend_a = (ev_bits & 48u) != 0u ? 1 : 0;
+
+		if (stage->source == XGPU_STREAM_SOURCE_TEXTURE)
+		{
+			const uint32_t *header;
+			uint32_t data, format_word = stage->resource_format, size_word = stage->resource_size;
+			uint32_t address;
+			struct xgpu_texture_description desc;
+			unsigned long level = 0ul, w, h, level_off, level_sz, px_count, p;
+			int palettized;
+			const D3DCOLOR *palette = NULL;
+			DWORD *bgra;
+			uint8_t *rgba;
+
+			if (!stage->resource || !rt_terrain_guest_readable(stage->resource, 5u * sizeof(uint32_t)))
+				continue;
+			header = (const uint32_t *)host_pointer(stage->resource);
+			if (!header)
+				continue;
+			data = header[1];
+			xgpu_texture_describe(format_word, size_word, &desc);
+			if (desc.cube_map || desc.depth > 1ul || !xgpu_texture_size_supported(&desc))
+				continue;
+			while (level + 1ul < desc.levels &&
+				(xgpu_texture_level_dimension(desc.width, level) > 512ul ||
+				 xgpu_texture_level_dimension(desc.height, level) > 512ul))
+				level++;
+			w = xgpu_texture_level_dimension(desc.width, level);
+			h = xgpu_texture_level_dimension(desc.height, level);
+			if (!w || !h || w > 512ul || h > 512ul)
+				continue;
+			level_off = xgpu_texture_level_offset(&desc, level);
+			level_sz = xgpu_texture_level_size(&desc, level);
+			address = HALO_GUEST_WINDOW_BASE | data;
+			if (!level_sz || (uint64_t)address + level_off + level_sz >
+				(uint64_t)HALO_GUEST_WINDOW_BASE + HALO_GUEST_WINDOW_SIZE)
+				continue;
+
+			palettized = ((format_word & D3DFORMAT_FORMAT_MASK) >> D3DFORMAT_FORMAT_SHIFT) == 0x0bu;
+			if (palettized && stage->palette && rt_terrain_guest_readable(stage->palette, 256u * sizeof(D3DCOLOR)))
+				palette = (const D3DCOLOR *)host_pointer(stage->palette);
+
+			px_count = w * h;
+			bgra = (DWORD *)malloc(px_count * sizeof(DWORD));
+			rgba = (uint8_t *)malloc(px_count * 4u);
+			if (bgra && rgba)
+			{
+				const unsigned char *src = (const unsigned char *)host_pointer(address + (uint32_t)level_off);
+				int decoded = 0;
+
+				if (src)
+				{
+					if (desc.compressed)
+					{
+						xgpu_texture_decode_dxt(&desc, level, src, bgra);
+						decoded = 1;
+					}
+					else if (xgpu_texture_decode_level(&desc, level, src, palette, bgra))
+					{
+						decoded = 1;
+					}
+				}
+				if (decoded)
+				{
+					for (p = 0ul; p < px_count; p++)
+					{
+						DWORD v = bgra[p];
+						rgba[p * 4u + 0u] = (uint8_t)((v >> 16) & 0xFFu);
+						rgba[p * 4u + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+						rgba[p * 4u + 2u] = (uint8_t)(v & 0xFFu);
+						rgba[p * 4u + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+					}
+					xgpu_vulkan_terrain_set_base_tex(mat, rgba, (uint32_t)w, (uint32_t)h, has_blend_a);
+				}
+			}
+			free(bgra);
+			free(rgba);
+		}
+		else if (stage->source == XGPU_STREAM_SOURCE_IMAGE &&
+			stage->resource_format != XGPU_STREAM_IMAGE_TEXELS &&
+			stage->width > 0u && stage->height > 0u && stage->width <= 512u && stage->height <= 512u)
+		{
+			uint64_t bytes = (uint64_t)stage->width * (uint64_t)stage->height * 4u;
+			if (stage->data && bytes <= 0xffffffffu && rt_terrain_guest_readable(stage->data, (uint32_t)bytes))
+			{
+				const uint8_t *src = (const uint8_t *)host_pointer(stage->data);
+				if (src)
+					xgpu_vulkan_terrain_set_base_tex(mat, src, stage->width, stage->height, has_blend_a);
+			}
+		}
+	}
 }
 
 static void rt_terrain_upload_clutter_materials(uint32_t biome)
@@ -11962,31 +12131,62 @@ static void rt_terrain_upload_clutter_materials(uint32_t biome)
 		xgpu_vulkan_buffer_write(mat_buf, (VkDeviceSize)XGPU_TERRAIN_CLUTTER_MAT_BASE * 16u * 4u,
 			pt_mats, sizeof(pt_mats), 0);
 	}
+	rt.clutter_mat_biome = biome;
+	rt.clutter_mat_uploaded = 1;
 }
 
-static int rt_terrain_upload_clutter_chunk(uint32_t mesh_id, const struct xgpu_terrain_clutter_chunk_mesh *chunk,
+/* Upload a single streaming clutter ring tile into the fixed 32-block HitTable ring pool
+ * (0 HitTable growth after one-time pool allocation; never overwrites in-flight GPU memory).
+ * Returns 1 on success, 0 if pool blocks are temporarily in flight or allocation failed. */
+static int rt_terrain_upload_clutter_slot(uint32_t slot, const struct xgpu_terrain_clutter_chunk_mesh *chunk,
 	struct xgpu_terrain_clutter_draw *out_draw)
 {
+	const uint32_t pool_blocks = XGPU_TERRAIN_CLUTTER_MAX_CHUNKS * 2u;
+	uint32_t mesh_id = XGPU_TERRAIN_CLUTTER_MESH_BASE + slot;
 	struct rt_mesh *mesh;
-	uint32_t tri_count, vert_count, mat_words, corners_at, attrs_at, mats_at, pos_at, face_at;
+	uint32_t tri_count, vert_count, mat_words, total_words;
+	uint32_t corners_at, attrs_at, mats_at, pos_at, face_at;
 	uint32_t record[4], scene_mesh[SCENE_MESH_WORDS];
+	uint64_t completed;
+	uint32_t b, chosen = UINT32_MAX;
 	float centre_err, radius_ceil;
 
-	if (!chunk || !chunk->tri_count || !chunk->vertex_count || mesh_id >= XGPU_STREAM_WORLD_AO_MESHES)
+	if (slot >= XGPU_TERRAIN_CLUTTER_MAX_CHUNKS || !chunk || !chunk->tri_count || !chunk->vertex_count ||
+		mesh_id >= XGPU_STREAM_WORLD_AO_MESHES)
 		return 0;
 	tri_count = chunk->tri_count;
 	vert_count = chunk->vertex_count;
 	mat_words = (tri_count + 1u) / 2u;
+	total_words = tri_count * 3u + vert_count * 6u + mat_words + vert_count * 3u + tri_count;
+	if (total_words > XGPU_TERRAIN_CLUTTER_BLOCK_WORDS)
+		return 0;
+
+	if (!rt.clutter_pool_base)
+	{
+		rt.clutter_pool_base = rt_hit_room(pool_blocks * XGPU_TERRAIN_CLUTTER_BLOCK_WORDS);
+		if (!rt.clutter_pool_base)
+			return 0;
+		memset(rt.clutter_block_serial, 0, sizeof(rt.clutter_block_serial));
+		memset(rt.clutter_slot_block, 0, sizeof(rt.clutter_slot_block));
+	}
+
+	completed = xgpu_vulkan_completed();
+	for (b = 0u; b < pool_blocks; b++)
+	{
+		if (rt.clutter_block_serial[b] <= completed)
+		{
+			chosen = b;
+			break;
+		}
+	}
+	if (chosen == UINT32_MAX)
+		return 0;
 
 	mesh = (struct rt_mesh *)calloc(1, sizeof(*mesh));
 	if (!mesh)
 		return 0;
-	corners_at = rt_hit_room(tri_count * 3u + vert_count * 6u + mat_words + vert_count * 3u + tri_count);
-	if (!corners_at)
-	{
-		free(mesh);
-		return 0;
-	}
+
+	corners_at = rt.clutter_pool_base + chosen * XGPU_TERRAIN_CLUTTER_BLOCK_WORDS;
 	attrs_at = corners_at + tri_count * 3u;
 	mats_at = attrs_at + vert_count * 6u;
 	pos_at = mats_at + mat_words;
@@ -12018,6 +12218,7 @@ static int rt_terrain_upload_clutter_chunk(uint32_t mesh_id, const struct xgpu_t
 	mesh->centre[2] = chunk->centre[2];
 	mesh->radius = chunk->radius;
 	mesh->built = 0;
+	mesh->compaction_asked = 1; /* streaming tile: skip async compaction copy */
 
 	centre_err = (fabsf(mesh->centre[0]) + fabsf(mesh->centre[1]) + fabsf(mesh->centre[2])) * 0.0005f;
 	radius_ceil = mesh->radius * 1.02f + 0.05f + centre_err;
@@ -12027,6 +12228,8 @@ static int rt_terrain_upload_clutter_chunk(uint32_t mesh_id, const struct xgpu_t
 	scene_mesh[SCENE_MESH_BOUNDS_ZR] = rt_half(mesh->centre[2]) | (rt_half(radius_ceil) << 16);
 	rt_hit_write(SCENE_MESH_AT + mesh_id * SCENE_MESH_WORDS, scene_mesh, SCENE_MESH_WORDS);
 
+	rt.clutter_block_serial[chosen] = UINT64_MAX;
+	rt.clutter_slot_block[slot] = (uint8_t)(chosen + 1u);
 	rt.meshes[mesh_id] = mesh;
 	rt.pending++;
 	rt.meshes_serial++;
@@ -12047,13 +12250,71 @@ static int rt_terrain_upload_clutter_chunk(uint32_t mesh_id, const struct xgpu_t
 	return 1;
 }
 
+/* Camera-centered 4x4 streaming clutter ring refresh (0.0 ms when camera stays in same tile;
+ * strictly budgeted at <= 2 tiles/frame when walking so frame time never spikes). */
+static void rt_terrain_update_clutter_ring(void)
+{
+	struct xgpu_terrain_clutter_slot_update updates[4];
+	uint32_t biome = XGPU_SCENERY_ROCK_BEACH;
+	uint32_t budget, n, i;
+	int changed = 0;
+
+	if (!rt.ready || !rt.hit_words || !rt.eye_valid || !xgpu_vulkan_terrain_ring_ready(&biome))
+		return;
+	if (!rt.clutter_mat_uploaded || rt.clutter_mat_biome != biome)
+		rt_terrain_upload_clutter_materials(biome);
+
+	rt_terrain_decode_base_textures();
+
+	/* Allow 4 tiles/frame during initial empty fill; cap strictly at 2 tiles/frame in motion */
+	budget = (rt.clutter_built_count < 4u) ? 4u : 2u;
+	n = xgpu_vulkan_terrain_ring_step(rt.eye, budget, updates);
+	if (!n)
+		return;
+
+	for (i = 0u; i < n; i++)
+	{
+		uint32_t slot = updates[i].slot;
+		struct xgpu_terrain_clutter_draw draw;
+
+		rt_terrain_release_clutter_slot(slot);
+		if (updates[i].mesh.tri_count > 0u)
+		{
+			if (rt_terrain_upload_clutter_slot(slot, &updates[i].mesh, &draw))
+			{
+				xgpu_vulkan_terrain_publish_clutter_slot(slot, &draw, biome);
+				changed = 1;
+			}
+			else
+			{
+				xgpu_vulkan_terrain_publish_clutter_slot(slot, NULL, biome);
+				xgpu_vulkan_terrain_ring_defer_slot(slot);
+				changed = 1;
+			}
+		}
+		else
+		{
+			xgpu_vulkan_terrain_publish_clutter_slot(slot, NULL, biome);
+			changed = 1;
+		}
+		xgpu_vulkan_terrain_slot_update_free(&updates[i]);
+	}
+
+	if (changed)
+	{
+		rt.given_new = 1;
+		rt.refit_scene = 0;
+		rt.refit_streak = 0;
+		rt_instances_lost();
+	}
+}
+
 static void rt_terrain_apply_if_needed(void)
 {
 	static struct xgpu_scenery_rock_footprint rocks_tmp[XGPU_TERRAIN_MAX_ROCKS];
 	uint32_t bsp_id, rock_count, mat_gen, biome = XGPU_SCENERY_ROCK_BEACH;
 	struct rt_mesh *mesh;
 	struct xgpu_terrain_mesh_output bsp_out;
-	struct xgpu_terrain_clutter_output clutter_out;
 	uint32_t corners_at, attrs_at, mats_at, pos_at, face_at, clusters_at = 0u;
 	uint32_t mat_words, record[4], scene_mesh[SCENE_MESH_WORDS], i;
 	float centre_err, radius_ceil;
@@ -12079,11 +12340,9 @@ static void rt_terrain_apply_if_needed(void)
 		return;
 
 	memset(&bsp_out, 0, sizeof(bsp_out));
-	memset(&clutter_out, 0, sizeof(clutter_out));
-	if (!xgpu_vulkan_terrain_build(bsp_id, mat_gen, &bsp_out, &clutter_out, &biome))
+	if (!xgpu_vulkan_terrain_build(bsp_id, mat_gen, &bsp_out, NULL, &biome))
 	{
 		xgpu_terrain_mesh_output_free(&bsp_out);
-		xgpu_terrain_clutter_output_free(&clutter_out);
 		return;
 	}
 
@@ -12093,7 +12352,6 @@ static void rt_terrain_apply_if_needed(void)
 	if (!corners_at)
 	{
 		xgpu_terrain_mesh_output_free(&bsp_out);
-		xgpu_terrain_clutter_output_free(&clutter_out);
 		return;
 	}
 	attrs_at = corners_at + bsp_out.tri_count * 3u;
@@ -12184,26 +12442,10 @@ static void rt_terrain_apply_if_needed(void)
 	xgpu_vulkan_terrain_publish_bsp(bsp_id, &bsp_out, corners_at, pos_at, attrs_at,
 		rt_terrain_alloc_words_cb, rt_terrain_write_words_cb, NULL);
 
-	/* Upload Layer 3 chunked 3D micro-clutter meshes (4080..4095) & materials (4080..4083) */
+	/* Reset Layer 3 streaming clutter ring slots; rt_terrain_update_clutter_ring() populates around camera */
 	rt_terrain_release_clutter_meshes();
-	if (clutter_out.chunk_count > 0u)
-	{
-		struct xgpu_terrain_clutter_draw draws[XGPU_TERRAIN_CLUTTER_MAX_CHUNKS];
-		uint32_t published = 0u, c;
-
-		rt_terrain_upload_clutter_materials(biome);
-		for (c = 0u; c < clutter_out.chunk_count && c < XGPU_TERRAIN_CLUTTER_MAX_CHUNKS; c++)
-		{
-			if (rt_terrain_upload_clutter_chunk(XGPU_TERRAIN_CLUTTER_MESH_BASE + c,
-				&clutter_out.chunks[c], &draws[published]))
-				published++;
-		}
-		xgpu_vulkan_terrain_publish_clutter(draws, published, biome);
-	}
-	else
-	{
-		xgpu_vulkan_terrain_publish_clutter(NULL, 0u, biome);
-	}
+	rt_terrain_upload_clutter_materials(biome);
+	xgpu_vulkan_terrain_publish_clutter(NULL, 0u, biome);
 
 	rt.meshes_serial++;
 	rt.hit_table_version++;
@@ -12214,7 +12456,6 @@ static void rt_terrain_apply_if_needed(void)
 	rt_instances_lost();
 
 	xgpu_terrain_mesh_output_free(&bsp_out);
-	xgpu_terrain_clutter_output_free(&clutter_out);
 }
 
 int xgpu_vulkan_rt_build(void)
@@ -12232,8 +12473,9 @@ int xgpu_vulkan_rt_build(void)
 	rt_textures_find();
 	if (rt.compacted_count && xgpu_vulkan_completed() >= rt.compacted_serial)
 		rt_meshes_compact(xgpu_vulkan_early_commands());
-	/* Layer 1 & Layer 3: subdivide/displace walkable BSP & build 3D micro-clutter once per BSP */
+	/* Layer 1 & Layer 3: subdivide/displace walkable BSP & refresh camera-centered 4x4 clutter ring */
 	rt_terrain_apply_if_needed();
+	rt_terrain_update_clutter_ring();
 	/* (the objects' opacity as the light-transport pass is on or off: the
 	scene built again where it changed) */
 	if (rt.objects_opaque != (xgpu_vulkan_lt_mode() != 0))

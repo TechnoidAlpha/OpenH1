@@ -11020,7 +11020,7 @@ static int material_draw(const struct draw_input *input)
 			}
 			if (mat_idx != UINT32_MAX)
 				mat_set = xgpu_vulkan_lt2_material_pt_info(mat_idx, &cur_r, &cur_refl);
-			pt_flags |= ((sc_fam & 7u) << 16u) | ((sc_prof & 7u) << 20u);
+			pt_flags |= ((sc_fam & 15u) << 16u) | ((sc_prof & 15u) << 20u);
 			material.pt_curated[0] = cur_r;
 			material.pt_curated[1] = cur_refl;
 			memcpy(&material.pt_curated[2], &mat_set, sizeof(mat_set));

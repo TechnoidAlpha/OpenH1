@@ -14,9 +14,11 @@
 
 #include "scene_records.glsl"
 #include "scenery_rock.glsl"
+#include "scenery_flora.glsl"
 #include "terrain_pbr.glsl"
 #define FPW_COMPUTE_SAFE
 #include "fp_weapon_finish.glsl"
+#include "fp_launcher_finish.glsl"
 
 #ifndef SCENE_MESH_TRI_COUNT
 #define SCENE_MESH_TRI_COUNT 1u
@@ -63,11 +65,12 @@
 #define PT_MAT_FLAG_HAS_SPEC_TINT (1u << 8u)
 #define PT_MAT_FLAG_IS_CONDUCTOR (1u << 9u)
 #define PT_MAT_SCENERY_FAMILY_SHIFT 10u
-#define PT_MAT_SCENERY_FAMILY_MASK 7u
-#define PT_MAT_SCENERY_PROFILE_SHIFT 13u
-#define PT_MAT_SCENERY_PROFILE_MASK 7u
+#define PT_MAT_SCENERY_FAMILY_MASK 15u
+#define PT_MAT_SCENERY_PROFILE_SHIFT 14u
+#define PT_MAT_SCENERY_PROFILE_MASK 15u
 #define PT_MAT_SCENERY_FAMILY_ROCK 1u
 #define PT_MAT_SCENERY_FAMILY_FRAG_GRENADE 6u
+#define PT_MAT_SCENERY_FAMILY_FP_LAUNCHER 10u
 
 // Exact PT-native G-buffer constants from lt/material_draw.frag (#ifdef PT_NATIVE)
 #define PRIMARY_PT_MAT_REFLECT_CONDUCTOR 0.2
@@ -880,6 +883,54 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                     fg_diff, fg_n, fg_r, fg_f0, fg_f90);
                 primary_pt_native_store(pixel, geo_n, fg_n, fg_r, fg_f0, fg_f90,
                     fg_diff, m.emission, out_owner, pt_mdl_gz_key, two_sided, false,
+                    model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_BARK)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float px = max(length(dpx), length(dpy));
+                vec3 fl_diff, fl_n, fl_f0, fl_f90;
+                float fl_r;
+                flora_bark_eval(2, sc_prof, p_curr, geo_n, geo_n, eye, max(m.diffuse, vec3(0.0)), px,
+                    fl_diff, fl_n, fl_r, fl_f0, fl_f90);
+                primary_pt_native_store(pixel, geo_n, fl_n, fl_r, fl_f0, fl_f90,
+                    fl_diff, m.emission, out_owner, pt_mdl_gz_key, two_sided, false,
+                    0.0, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_LEAF)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float px = max(length(dpx), length(dpy));
+                vec3 fl_diff, fl_n, fl_f0, fl_f90;
+                float fl_r, fl_tr;
+                flora_leaf_eval(2, sc_prof, p_curr, geo_n, geo_n, eye, max(m.diffuse, vec3(0.0)), px,
+                    fl_diff, fl_n, fl_r, fl_f0, fl_f90, fl_tr);
+                primary_pt_native_store(pixel, geo_n, fl_n, fl_r, fl_f0, fl_f90,
+                    fl_diff, m.emission, out_owner, pt_mdl_gz_key, two_sided, fl_tr > 0.05,
+                    0.0, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_FP_LAUNCHER)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float bu = uintBitsToFloat(table.words[ev_at + 10u]);
+                float bv = uintBitsToFloat(table.words[ev_at + 11u]);
+                vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
+                vec2 uv0 = st * base_scale;
+                vec2 dux0 = duv_dx * base_scale;
+                vec2 duy0 = duv_dy * base_scale;
+                vec3 grad_u, grad_v;
+                fpl_tangent_grads(geo_n, dpx, dpy, dux0, duy0, grad_u, grad_v);
+                float rl_ao = mr.has_orm ? mr.orm_tex.r : 1.0;
+                vec3 rl_diff, rl_em, rl_n, rl_f0, rl_f90;
+                float rl_r;
+                fpl_apply_launcher(sc_prof, uv0, dux0, duy0, mr.b0.rgb, rl_ao, m.emission,
+                    geo_n, grad_u, grad_v, 1,
+                    rl_diff, rl_em, rl_n, rl_r, rl_f0, rl_f90);
+                primary_pt_native_store(pixel, geo_n, rl_n, rl_r, rl_f0, rl_f90,
+                    rl_diff, rl_em, out_owner, pt_mdl_gz_key, two_sided, false,
                     model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
                 return;
             }

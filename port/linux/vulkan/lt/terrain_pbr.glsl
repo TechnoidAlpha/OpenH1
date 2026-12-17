@@ -23,6 +23,8 @@
 #endif
 
 const mat2 TERR_SPIN = mat2(0.8, 0.6, -0.6, 0.8);
+// Matches dust/land.py noise() domain rotation: q = (x*.79 + y*.613), v = (x*-.613 + y*.79)
+const mat2 TERR_LAND_ROT = mat2(0.79, -0.613, 0.613, 0.79);
 const vec3 TERR_LUM = vec3(0.25, 0.62, 0.13);
 
 // Precision-safe integer 2D hash returning [-1, 1] (matches dust/earth.comp, no sin() drift).
@@ -34,6 +36,40 @@ float terr_hash2(ivec2 c)
     n *= 3266489917u;
     n ^= n >> 16u;
     return float(n) * 4.65661287e-10 - 1.0;
+}
+
+// Fast value-only cubic Hermite 2D noise in [-1, 1] for macro/medium soil variation.
+float terr_val2(vec2 q)
+{
+    ivec2 i = ivec2(floor(q));
+    vec2 f = fract(q);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = terr_hash2(i);
+    float b = terr_hash2(i + ivec2(1, 0));
+    float c = terr_hash2(i + ivec2(0, 1));
+    float d = terr_hash2(i + ivec2(1, 1));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Nyquist-bandlimited cubic Hermite 2D value noise + analytical gradient in lattice units
+// (exact match to dust/earth.comp field()).
+vec3 terr_field2_cubic(vec2 p, float rate, float px)
+{
+    float w = 1.0 - smoothstep(0.35, 1.15, px * rate);
+    if (w <= 0.0)
+        return vec3(0.0);
+    vec2 q = p * rate;
+    ivec2 i = ivec2(floor(q));
+    vec2 f = fract(q);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    float a = terr_hash2(i);
+    float b = terr_hash2(i + ivec2(1, 0));
+    float c = terr_hash2(i + ivec2(0, 1));
+    float d = terr_hash2(i + ivec2(1, 1));
+    float val = mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+    vec2 grad = du * vec2(mix(b - a, d - c, u.y), mix(c - a, d - b, u.x));
+    return vec3(val, grad) * w;
 }
 
 // Nyquist-bandlimited C2 quintic 2D value noise + analytical gradient in lattice units.
@@ -77,11 +113,12 @@ vec3 terr_field2_vec(vec2 p, vec2 rate, float px)
     return vec3(val, grad) * w;
 }
 
-// Analytical Nyquist-filtered mineral grit granules (ported from dust/earth.comp:63-72).
+// Analytical Nyquist-filtered mineral grit granules (exact match to dust/earth.comp:63-72).
 // Returns vec4(slope.xy, albedo_tone_delta, top_coverage).
 vec4 terr_grains2(vec2 p, float rate, float px)
 {
-    if (px * rate > 0.26)
+    float fp = px * rate;
+    if (fp > 0.26)
         return vec4(0.0);
     vec2 q_in = p * rate;
     ivec2 id = ivec2(floor(q_in));
@@ -89,7 +126,7 @@ vec4 terr_grains2(vec2 p, float rate, float px)
     float r = 0.12 + 0.16 * (0.5 + 0.5 * terr_hash2(id - ivec2(39, 39)));
     vec2 v = q / r;
     float f = length(v);
-    float amount = (1.0 - smoothstep(0.25, 0.85, (px * rate) / r)) *
+    float amount = (1.0 - smoothstep(0.18, 0.92, fp / r)) *
                    smoothstep(-0.53, 0.17, terr_hash2(id + ivec2(4, 4)));
     if (amount <= 0.0)
         return vec4(0.0);
@@ -101,13 +138,13 @@ vec4 terr_grains2(vec2 p, float rate, float px)
 
 // Project analytical XY slope onto base_n, blend back to base_n on steep faces,
 // and preserve the visible hemisphere on grazing silhouettes.
-vec3 terr_apply_slope(vec3 base_n, vec3 face_n, vec3 v, vec2 slope_xy, float slope_fade)
+vec3 terr_apply_slope(vec3 base_n, vec3 face_n, vec3 v, vec2 slope_xy, float slope_fade, float max_slope)
 {
     vec3 grad = vec3(slope_xy, 0.0);
     grad = (grad - base_n * dot(base_n, grad)) * slope_fade;
     float glen = length(grad);
-    if (glen > 0.42)
-        grad *= 0.42 / glen;
+    if (glen > max_slope)
+        grad *= max_slope / glen;
     vec3 shaded = normalize(base_n - grad);
     if (dot(shaded, face_n) < 0.25)
         shaded = normalize(mix(face_n, shaded, 0.5));
@@ -165,10 +202,12 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         }
         else if (biome == 1)
         {
-            // DESERT: authentic matte canyon earth
-            r = 0.88;
-            f0 = vec3(0.022);
-            f90 = vec3(0.40);
+            // DESERT: authentic matte canyon earth + dry grassy undergrowth
+            float grass_dom = smoothstep(0.012, 0.09, albedo.g - max(albedo.r, albedo.b) * 0.90);
+            float grass_w = clamp(max(1.0 - a_clamped, grass_dom), 0.0, 1.0);
+            r = mix(0.89, 0.80, grass_w);
+            f0 = vec3(mix(0.021, 0.026, grass_w));
+            f90 = vec3(mix(0.36, 0.34, grass_w));
         }
         else if (biome == 2)
         {
@@ -193,7 +232,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         }
 
         out_diffuse = clamp(mix(albedo, col, slope_fade), 0.0, 1.0);
-        out_normal = terr_apply_slope(bn, fn, v, slope, slope_fade);
+        out_normal = terr_apply_slope(bn, fn, v, slope, slope_fade, 0.42);
         out_roughness = r;
         out_f0 = f0;
         out_f90 = f90;
@@ -206,6 +245,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
     float res_rough = 0.86;
     vec3 res_f0 = vec3(0.024);
     vec3 res_f90 = vec3(0.45);
+    float max_slope = 0.42;
 
     if (biome == 0)
     {
@@ -303,65 +343,179 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
     }
     else if (biome == 1)
     {
-        // DESERT (bloodgulch, a50, ratrace — from dust/earth.comp)
-        // Combine Halo's blend_a with green-dominance so dirt vs grass works across any desert/canyon map.
-        float grass_dom = smoothstep(0.015, 0.11, albedo.g - max(albedo.r, albedo.b) * 0.92);
-        float grass_w = clamp(max((1.0 - a_clamped) * smoothstep(-0.04, 0.04, albedo.g - albedo.r * 0.88),
-                                  grass_dom), 0.0, 1.0);
+        // DESERT (bloodgulch, a50, ratrace — exact port of Astra's dust/earth.comp + dust/land.py + grass.py)
+        // Halo's blended ground shaders pass blend_a = stage0.a (1.0 = dirt, 0.0 = grass);
+        // non-blended shaders pass blend_a = 1.0 and fall back to green-dominance.
+        float grass_dom = smoothstep(0.012, 0.09, albedo.g - max(albedo.r, albedo.b) * 0.90);
+        float grass_w = clamp(max(1.0 - a_clamped, grass_dom), 0.0, 1.0);
         float dirt_w = 1.0 - grass_w;
+        max_slope = 0.65;
 
-        // Multi-band analytical wind-swept canyon silt & fine dust (subtle, realistic micro-relief;
-        // terr_field2 quintic gradients span [-3.75, +3.75], so keep slopes delicate so low sun
-        // never produces black-and-orange popcorn self-shadowing).
+        vec2 p_land = TERR_LAND_ROT * p.xy;
         vec2 q = p.xy + vec2(0.44, -0.68) * p.z;
         vec2 rq = TERR_SPIN * q;
-        vec3 f_broad = terr_field2(q, 4.9, px);
-        vec3 f_med   = terr_field2(rq, 16.0, px);
-        vec3 fa = terr_field2(q, 48.0, px);
-        vec3 fb = terr_field2(rq, 138.0, px);
-        vec3 fc = terr_field2(q, 340.0, px);
-        vec3 fd = terr_field2(rq, 780.0, px);
+        vec2 rtq = transpose(TERR_SPIN) * q;
 
-        float mixDust = smoothstep(-0.36, 0.50, f_broad.x + 0.34 * f_med.x);
-        float compaction = smoothstep(-0.25, 0.55, f_broad.x - 0.30 * f_med.x);
-        float sand = 1.0 - compaction;
-        float amp = mix(0.65, 0.85 + 0.15 * mixDust, sand);
+        // Procedural soil state from dust/land.py lines 42-68: loose sediment, hardpan compaction, mineral drift
+        float loose = clamp(0.55 + 0.82 * terr_val2(p_land * 3.4)
+                          + 0.43 * terr_val2(p_land * 10.0)
+                          + 0.25 * terr_val2(p_land * 23.0), 0.03, 1.0);
+        float packed0 = clamp(0.48 + 0.68 * terr_val2(p_land * vec2(4.8, 4.8 * 0.7))
+                            + 0.30 * terr_val2(p_land * 14.0)
+                            - 0.48 * (loose - 0.5), 0.0, 1.0) * dirt_w;
+        float mineral = terr_val2(p_land * vec2(6.2, 6.2 * 0.37))
+                      + 0.44 * terr_val2(p_land * vec2(27.0, 27.0 * 0.54));
 
-        vec2 dirt_slope = (0.018 * f_broad.yz
-                         + 0.022 * (transpose(TERR_SPIN) * f_med.yz)
-                         + 0.024 * fa.yz
-                         + 0.030 * (transpose(TERR_SPIN) * fb.yz)
-                         + 0.034 * fc.yz
-                         + 0.032 * (transpose(TERR_SPIN) * fd.yz)) * amp;
+        // Shallow Voronoi clay hairline fissures (land.py lines 51-61), strictly gated by px < 0.008
+        // so distant pixels pay zero cost and never alias.
+        float split = 0.0;
+        vec2 split_grad = vec2(0.0);
+        float split_fade = 1.0 - smoothstep(0.003, 0.008, px);
+        if (split_fade > 0.0 && packed0 > 0.35 && dirt_w > 0.05)
+        {
+            float w19 = terr_val2(p_land * 19.0);
+            float w67 = terr_val2(p_land * 67.0);
+            float w23 = terr_val2(p_land * 23.0 + vec2(7.1, -3.9));
+            float w82 = terr_val2(p_land * 82.0 + vec2(3.4, 5.2));
+            vec2 uv_c = vec2(p.x * 17.0 + 0.20 * w19 + 0.066 * w67,
+                             p.y * 21.0 + 0.17 * w23 + 0.054 * w82);
+            ivec2 cell = ivec2(floor(uv_c));
+            vec2 frac_c = fract(uv_c);
+            float d1 = 9.0;
+            float d2 = 9.0;
+            vec2 v1 = vec2(0.0);
+            vec2 v2 = vec2(0.0);
+            for (int cy = -1; cy <= 1; cy++)
+            {
+                for (int cx = -1; cx <= 1; cx++)
+                {
+                    ivec2 nb = cell + ivec2(cx, cy);
+                    vec2 jitter = vec2(terr_hash2(nb), terr_hash2(nb.yx + ivec2(154, 0))) * 0.39;
+                    vec2 diff = vec2(float(cx), float(cy)) + 0.5 - jitter - frac_c;
+                    float r2 = dot(diff, diff);
+                    if (r2 < d1)
+                    {
+                        d2 = d1; v2 = v1;
+                        d1 = r2; v1 = diff;
+                    }
+                    else if (r2 < d2)
+                    {
+                        d2 = r2; v2 = diff;
+                    }
+                }
+            }
+            float r1 = sqrt(max(d1, 1.0e-8));
+            float r2s = sqrt(max(d2, 1.0e-8));
+            float seam = r2s - r1;
+            float mask_cr = clamp(1.6 * packed0 - 1.02 + 0.46 * terr_val2(p_land * 42.0), 0.0, 1.0);
+            float g_cr = exp(-(seam / 0.036) * (seam / 0.036));
+            split = g_cr * mask_cr * split_fade;
+            vec2 dseam = (v1 / r1 - v2 / r2s) * vec2(17.0, 21.0);
+            split_grad = dseam * (split * (seam / (0.036 * 0.036)) * 0.00072);
+        }
 
-        // Delicate mineral grit granules (210, 520 wu^-1) — subtle sunlit pebbles & silt grains
-        vec4 grit = terr_grains2(rq, 210.0, px);
-        vec4 dust = terr_grains2(q, 520.0, px);
-        float granules = 0.45 + 0.35 * sand;
-        dirt_slope -= granules * ((transpose(TERR_SPIN) * grit.xy) * 0.11 + dust.xy * 0.08);
+        float packed = clamp(0.74 * packed0 + 0.19 * terr_val2(p_land * 28.0)
+                           + 0.12 * terr_val2(p_land * 69.0), 0.0, 0.83) * dirt_w;
+        float sand = 1.0 - packed;
 
-        float fine = 0.06 * f_med.x + 0.07 * fa.x + 0.09 * fb.x + 0.10 * fc.x + 0.09 * fd.x;
-        float tone = clamp(1.0 + amp * fine * 0.42 + granules * (grit.z + dust.z) * 0.16, 0.83, 1.18);
+        // 6 silt bands from dust/earth.comp lines 85-87 (highest two gated for speed at distance)
+        vec3 fa = terr_field2_cubic(q, 38.0, px);
+        vec3 fb = terr_field2_cubic(rq, 117.0, px);
+        vec3 fc = terr_field2_cubic(q, 310.0, px);
+        vec3 fd = terr_field2_cubic(rq, 767.0, px);
+        vec3 fe = (px * 1660.0 < 1.15) ? terr_field2_cubic(q, 1660.0, px) : vec3(0.0);
+        vec3 ff = (px * 2890.0 < 1.15) ? terr_field2_cubic(rtq, 2890.0, px) : vec3(0.0);
+
+        float mixDust = smoothstep(-0.36, 0.50, terr_val2(q * 4.9) + 0.34 * fa.x);
+        float amp = mix(0.73, 0.84 + 0.28 * mixDust, sand);
+
+        // Analytical silt & mineral grit slopes (earth.comp lines 92-97)
+        vec2 dirt_slope = (0.066 * fa.yz
+                         + 0.090 * (transpose(TERR_SPIN) * fb.yz)
+                         + 0.120 * fc.yz
+                         + 0.143 * (transpose(TERR_SPIN) * fd.yz)
+                         + 0.150 * fe.yz
+                         + 0.130 * (TERR_SPIN * ff.yz)) * amp;
+
+        vec4 grit = terr_grains2(rq, 194.0, px);
+        vec4 dust = terr_grains2(q, 509.0, px);
+        float granules = 0.52 + 0.39 * sand + 0.15 * loose;
+        dirt_slope -= granules * ((transpose(TERR_SPIN) * grit.xy) * 0.55 + dust.xy * 0.46);
+
+        // Subtle wind waves from land.py line 66-68 (203*x + 111*y, Nyquist-clamped at ~37 wu^-1)
+        float wave_aa = 1.0 - smoothstep(0.35, 1.15, px * 37.0);
+        if (wave_aa > 0.0 && dirt_w > 0.05)
+        {
+            float w_ph = 203.0 * p.x + 111.0 * p.y
+                       + 2.8 * terr_val2(p_land * 6.0)
+                       + 0.45 * terr_val2(p_land * 27.0);
+            float dw = cos(w_ph) * 0.00045 * sand * wave_aa;
+            dirt_slope += vec2(203.0, 111.0) * dw;
+        }
+        dirt_slope += split_grad;
+
+        // Exact earth.comp desert pigment, clump, coarse breakup, mineral grit & silt/sand tints (lines 106-130)
+        float fine = 0.090 * fa.x + 0.136 * fb.x + 0.200 * fc.x
+                   + 0.220 * fd.x + 0.245 * fe.x + 0.310 * ff.x;
+        float tone = clamp(1.0 + amp * fine + granules * (grit.z + dust.z), 0.24, 1.85);
+        float macro_tone = clamp(1.0 + 0.065 * terr_val2(p_land * 3.0)
+                               + 0.052 * terr_val2(p_land * 22.0), 0.78, 1.24);
         float clump = smoothstep(0.09, 0.72, 0.55 * fb.x + 0.20 * fd.x + 0.61 * fc.x);
-        float silt = smoothstep(-0.69, 0.80, 0.45 * f_broad.x + 0.24 * f_med.x);
+        float silt = smoothstep(-0.69, 0.80, mineral + 0.24 * fa.x);
+        float coarse_raw = fc.x + 0.34 * fb.x + 0.23 * fd.x;
+        float coarse = smoothstep(0.12, 0.81, abs(coarse_raw)) * (1.0 - 0.34 * packed);
 
-        vec3 dirt_col = albedo * tone * (1.0 + 0.07 * (clump - 0.33));
-        dirt_col += vec3(0.022, 0.015, 0.008) * grit.w * granules;
-        dirt_col *= mix(vec3(0.98, 0.97, 0.95), vec3(0.95, 1.00, 1.03), silt * 0.45);
-        dirt_col *= mix(1.01, 0.95, mixDust);
-        dirt_col *= mix(vec3(0.97, 0.97, 0.95), vec3(1.03, 1.03, 1.00), sand * 0.55);
+        vec3 dirt_col = albedo * tone * macro_tone;
+        dirt_col *= 1.0 + 0.26 * (clump - 0.33);
+        dirt_col *= 1.0 + coarse * sign(coarse_raw) * 0.40;
+        dirt_col += vec3(0.068, 0.046, 0.022) * grit.w * granules;
+        dirt_col *= mix(vec3(0.925, 0.920, 0.860), vec3(0.755, 1.010, 1.120), silt);
+        dirt_col *= mix(1.01, 0.91, mixDust) * (1.0 - 0.24 * split);
+        dirt_col *= mix(vec3(0.926, 0.940, 0.890), vec3(1.060, 1.140, 1.060), sand);
 
-        float dirt_rough = clamp(0.86 + 0.065 * sand + 0.03 * fc.x, 0.84, 0.96);
-        vec3 dirt_f0 = vec3(0.020 + 0.006 * compaction);
-        vec3 dirt_f90 = vec3(0.38);
+        float dirt_rough = clamp(0.84 + 0.083 * sand + 0.037 * fc.x, 0.81, 0.97);
+        vec3 dirt_f0 = vec3(0.019 + 0.003 * packed);
+        vec3 dirt_f90 = vec3(0.36);
 
-        // Desert grass hills: warm dry meadow micro-normals & chlorophyll depth
-        vec2 grass_slope = 0.024 * fa.yz + 0.034 * (transpose(TERR_SPIN) * fb.yz) + 0.036 * fc.yz;
-        vec3 grass_col = albedo * clamp(0.99 + 0.05 * f_broad.x + 0.06 * fa.x + 0.06 * fb.x, 0.86, 1.16);
-        grass_col *= mix(vec3(0.96, 0.98, 0.92), vec3(1.04, 1.03, 0.94), smoothstep(-0.4, 0.5, f_broad.x));
-        float grass_rough = clamp(0.85 - 0.05 * fa.x, 0.80, 0.90);
-        vec3 grass_f0 = vec3(0.024);
-        vec3 grass_f90 = vec3(0.42);
+        // Desert grassy hills undergrowth (matching earth6grass-0-0.webp & tools/scenery/grass.py):
+        // multi-scale anisotropic green turf + golden dry straw streaks so distant hills blend
+        // seamlessly with foreground 3D curved grass tufts & flat straw.
+        vec3 grass_col = dirt_col;
+        vec2 grass_slope = dirt_slope;
+        float grass_rough = dirt_rough;
+        vec3 grass_f0 = dirt_f0;
+        vec3 grass_f90 = dirt_f90;
+        if (grass_w > 0.001)
+        {
+            float vigor = clamp(0.49 + 0.58 * terr_val2(p_land * vec2(6.7, 6.7 * 0.63))
+                              + 0.34 * terr_val2(p_land * 15.0)
+                              + 0.18 * terr_val2(p_land * 41.0), 0.0, 1.0);
+            float patch_dry = 0.62 * (0.5 + 0.5 * terr_val2(rq * 2.94))
+                            + 0.38 * (0.5 + 0.5 * terr_val2(rq * 11.9));
+            vec3 g_clump = terr_field2_cubic(p_land, 14.0, px);
+            vec3 g_blade1 = terr_field2_vec(p_land, vec2(84.0, 265.0), px);
+            vec3 g_blade2 = terr_field2_vec(rq, vec2(215.0, 72.0), px);
+            vec3 g_micro = (px * 460.0 < 1.15) ? terr_field2_cubic(q, 460.0, px) : vec3(0.0);
+
+            float dry_patch = smoothstep(0.16, 0.82, (1.0 - vigor) * 0.78 + 0.32 * (1.0 - grass_w)
+                                       + 0.42 * (patch_dry - 0.5) + 0.20 * g_clump.x);
+            float straw_blade = smoothstep(0.18, 0.76, 0.56 * g_blade1.x + 0.44 * g_blade2.x)
+                              * (0.26 + 0.74 * dry_patch);
+            float thatch = smoothstep(-0.65, 0.48, 0.44 * g_clump.x + 0.34 * g_blade1.x + 0.24 * g_blade2.x);
+
+            // Vibrant chlorophyll green + golden dry straw (grass.py linear equivalent)
+            vec3 green_turf = albedo * mix(vec3(0.74, 1.08, 0.56), vec3(0.90, 1.16, 0.62), vigor);
+            vec3 straw_tint = vec3(0.38, 0.24, 0.068) * (0.86 + 0.28 * g_micro.x);
+            grass_col = mix(green_turf, straw_tint, clamp(dry_patch * 0.32 + straw_blade * 0.44, 0.0, 0.74));
+            grass_col *= mix(0.66, 1.18, thatch) * clamp(1.0 + 0.14 * g_micro.x + 0.10 * g_blade1.x, 0.76, 1.24);
+
+            grass_slope = (transpose(TERR_LAND_ROT) * (g_clump.yz * 0.08 + g_blade1.yz * vec2(0.08, 0.15)))
+                        + (transpose(TERR_SPIN) * (g_blade2.yz * vec2(0.14, 0.07)))
+                        + g_micro.yz * 0.11;
+            grass_rough = clamp(mix(0.84, 0.64, thatch) - 0.06 * straw_blade, 0.60, 0.90);
+            grass_f0 = vec3(0.024 + 0.006 * thatch);
+            grass_f90 = vec3(0.34);
+        }
 
         res_col = mix(grass_col, dirt_col, dirt_w);
         res_slope = mix(grass_slope, dirt_slope, dirt_w);
@@ -476,7 +630,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
     }
 
     out_diffuse = clamp(mix(albedo, res_col, slope_fade), 0.0, 1.0);
-    out_normal = terr_apply_slope(bn, fn, v, res_slope, slope_fade);
+    out_normal = terr_apply_slope(bn, fn, v, res_slope, slope_fade, max_slope);
     out_roughness = mix(0.88, res_rough, slope_fade);
     out_f0 = mix(vec3(0.024), res_f0, slope_fade);
     out_f90 = mix(vec3(0.45), res_f90, slope_fade);

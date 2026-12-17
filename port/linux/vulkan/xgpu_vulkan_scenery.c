@@ -247,6 +247,30 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 			*out_profile = (map_biome != UINT32_MAX) ? map_biome : scenery_infer_rock_profile(folded);
 		return XGPU_SCENERY_FAMILY_ROCK;
 	}
+	{
+		int is_flora = (strncmp(folded, "scenery/trees/", 14) == 0 ||
+			strncmp(folded, "scenery/plants/", 15) == 0 ||
+			(strstr(folded, "/scenery/") != NULL &&
+				(strstr(folded, "snowbush") != NULL ||
+				 strstr(folded, "c10_bigplant") != NULL ||
+				 strstr(folded, "c10_smallplant") != NULL ||
+				 strstr(folded, "c10_plantclump") != NULL)));
+		if (is_flora)
+		{
+			const char *slash = strrchr(folded, '/');
+			const char *leaf = slash ? (slash + 1) : folded;
+			size_t llen = strlen(leaf);
+			int is_bark = (strstr(leaf, "trunk") != NULL ||
+				strstr(leaf, "stump") != NULL ||
+				(llen >= 4 && strcmp(leaf + llen - 4, "bark") == 0));
+
+			if (!scenery_env_enabled("HALO_SCENERY_FLORA"))
+				return XGPU_SCENERY_FAMILY_NONE;
+			if (out_profile)
+				*out_profile = (map_biome != UINT32_MAX) ? map_biome : scenery_infer_rock_profile(folded);
+			return is_bark ? XGPU_SCENERY_FAMILY_FLORA_BARK : XGPU_SCENERY_FAMILY_FLORA_LEAF;
+		}
+	}
 	if (strcmp(folded, "weapons/shotgun/shaders/shotgun gun") == 0)
 	{
 		if (!scenery_env_enabled("HALO_FP_FINISH"))
@@ -290,6 +314,30 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 		if (out_profile)
 			*out_profile = XGPU_SCENERY_FRAG_UPPER;
 		return XGPU_SCENERY_FAMILY_FRAG_GRENADE;
+	}
+	if (strcmp(folded, "weapons/rocket launcher/shaders/rocket launcher grip") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FP_LAUNCHER_R5") || !scenery_env_enabled("HALO_FP_FINISH"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_LAUNCHER_GRIP;
+		return XGPU_SCENERY_FAMILY_FP_LAUNCHER;
+	}
+	if (strcmp(folded, "weapons/rocket launcher/shaders/rocket launcher body") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FP_LAUNCHER_R5") || !scenery_env_enabled("HALO_FP_FINISH"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_LAUNCHER_BODY;
+		return XGPU_SCENERY_FAMILY_FP_LAUNCHER;
+	}
+	if (strcmp(folded, "weapons/rocket launcher/shaders/rocket launcher tubes") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FP_LAUNCHER_R5") || !scenery_env_enabled("HALO_FP_FINISH"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_LAUNCHER_TUBES;
+		return XGPU_SCENERY_FAMILY_FP_LAUNCHER;
 	}
 	if (scenery_is_cliff_shader(folded, &cliff_ice))
 	{

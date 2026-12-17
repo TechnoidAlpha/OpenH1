@@ -188,7 +188,9 @@ vec4 klass;
 #include "material.glsl"
 #if defined(MODEL) && defined(PT_NATIVE)
 #include "scenery_rock.glsl"
+#include "scenery_flora.glsl"
 #include "fp_weapon_finish.glsl"
+#include "fp_launcher_finish.glsl"
 #elif !defined(MODEL) && defined(PT_NATIVE)
 #include "terrain_pbr.glsl"
 #endif
@@ -990,8 +992,8 @@ void main()
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
     {
         uint pt_flags = floatBitsToUint(draw.model_lights[0].w);
-        uint sc_fam = (pt_flags >> 16u) & 7u;
-        int sc_prof = int((pt_flags >> 20u) & 7u);
+        uint sc_fam = (pt_flags >> 16u) & 15u;
+        int sc_prof = int((pt_flags >> 20u) & 15u);
         uint owner_u = uint(int(draw.world_ao.z));
         bool is_fp = (owner_u & 0xFFFFu) == 65535u;
         if (sc_fam == 1u)
@@ -1065,6 +1067,48 @@ void main()
             pt_native_pack_outputs(pt_mdl_face, fg_n, fg_r, fg_f0, fg_f90,
                 owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
                 pt_toksvig_add_a2(fg_n), motion_word());
+        }
+        else if (sc_fam == 8u)
+        {
+            float px = max(length(dFdx(world_position)), length(dFdy(world_position)));
+            vec3 fl_diff, fl_n, fl_f0, fl_f90;
+            float fl_r;
+            flora_bark_eval(2, sc_prof, world_position, pt_mdl_face, pt_mdl_shaded,
+                world_block.grid0.xyz, max(raw_model_diffuse, vec3(0.0)), px,
+                fl_diff, fl_n, fl_r, fl_f0, fl_f90);
+            diffuse_albedo = vec4(fl_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
+            pt_native_pack_outputs(pt_mdl_face, fl_n, fl_r, fl_f0, fl_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false, 0.0, motion_word());
+        }
+        else if (sc_fam == 9u)
+        {
+            float px = max(length(dFdx(world_position)), length(dFdy(world_position)));
+            vec3 fl_diff, fl_n, fl_f0, fl_f90;
+            float fl_r, fl_tr;
+            flora_leaf_eval(2, sc_prof, world_position, pt_mdl_face, pt_mdl_shaded,
+                world_block.grid0.xyz, max(raw_model_diffuse, vec3(0.0)), px,
+                fl_diff, fl_n, fl_r, fl_f0, fl_f90, fl_tr);
+            diffuse_albedo = vec4(fl_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
+            pt_native_pack_outputs(pt_mdl_face, fl_n, fl_r, fl_f0, fl_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, fl_tr > 0.05, 0.0, motion_word());
+        }
+        else if (sc_fam == 10u)
+        {
+            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
+            vec2 dux = dFdx(uv), duy = dFdy(uv);
+            vec3 grad_u, grad_v;
+            fpl_tangent_grads(pt_mdl_face, dpx, dpy, dux, duy, grad_u, grad_v);
+            float rl_ao = (!has_synth_pbr && has_orm) ? orm_tex.r : 1.0;
+            vec3 rl_diff, rl_em, rl_n, rl_f0, rl_f90;
+            float rl_r;
+            fpl_apply_launcher(sc_prof, uv, dux, duy, b0.rgb, rl_ao, m.emission,
+                pt_mdl_face, grad_u, grad_v, 1,
+                rl_diff, rl_em, rl_n, rl_r, rl_f0, rl_f90);
+            diffuse_albedo = vec4(rl_diff, any(greaterThan(rl_em, vec3(0.0))) ? 1.0 : 0.75);
+            emission = vec4(rl_em, 1.0);
+            pt_native_pack_outputs(pt_mdl_face, rl_n, rl_r, rl_f0, rl_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(rl_n), motion_word());
         }
         else
         {
@@ -1293,7 +1337,7 @@ void main()
     float pt_env_rough_raw = 1.0;
     float pt_env_toksvig_a2 = 0.0;
     uint sc_flags = floatBitsToUint(draw.model_lights[0].w);
-    uint sc_fam = (sc_flags >> 16u) & 7u;
+    uint sc_fam = (sc_flags >> 16u) & 15u;
     bool is_terrain_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_TERRAIN) && (env_surface.z > 0.45);
     bool is_cliff_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_CLIFF);
 #endif
@@ -1417,7 +1461,7 @@ void main()
 #ifdef PT_NATIVE
     if (is_terrain_pbr)
     {
-        int terr_biome = int((sc_flags >> 20u) & 7u);
+        int terr_biome = int((sc_flags >> 20u) & 15u);
         float px = max(length(dpx), length(dpy));
         vec4 base_s0 = textureGrad(stage0, c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE]);
         float blend_a = (env_bits & 48u) != 0u ? base_s0.a : 1.0;
@@ -1439,7 +1483,7 @@ void main()
     }
     else if (is_cliff_pbr)
     {
-        int cliff_prof = int((sc_flags >> 20u) & 7u);
+        int cliff_prof = int((sc_flags >> 20u) & 15u);
         float px = max(length(dpx), length(dpy));
         vec3 cliff_diff, cliff_n, cliff_f0, cliff_f90;
         float cliff_rough;

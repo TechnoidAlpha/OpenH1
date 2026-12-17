@@ -39,6 +39,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 
 #include "material.glsl"
 #include "scenery_rock.glsl"
+#include "scenery_flora.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -143,7 +144,8 @@ void main()
     v.foliage = wf_is_foliage_material(material);
 
     int rock_prof;
-    if (lt2_material_scenery_family(material, rock_prof) == PT_MAT_SCENERY_FAMILY_ROCK)
+    uint mdl_sc_fam = lt2_material_scenery_family(material, rock_prof);
+    if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_ROCK)
     {
         int rock_q = (specular_path && wide < 0.035) ? 2 : 1;
         vec3 rock_diff, rock_n, rock_f0, rock_f90;
@@ -155,6 +157,33 @@ void main()
         v.f0 = rock_f0;
         v.f90 = rock_f90;
         v.roughness = rock_r;
+    }
+    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_BARK)
+    {
+        int fl_q = (specular_path && wide < 0.035) ? 2 : 1;
+        vec3 fl_diff, fl_n, fl_f0, fl_f90;
+        float fl_r;
+        flora_bark_eval(fl_q, rock_prof, v.p, v.face, v.n, ray_origin, v.diffuse, max(wide, 1.0e-5),
+            fl_diff, fl_n, fl_r, fl_f0, fl_f90);
+        v.diffuse = fl_diff;
+        v.n = dot(fl_n, v.v) <= 0.0 ? v.face : fl_n;
+        v.f0 = fl_f0;
+        v.f90 = fl_f90;
+        v.roughness = fl_r;
+    }
+    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_LEAF)
+    {
+        int fl_q = (specular_path && wide < 0.035) ? 2 : 1;
+        vec3 fl_diff, fl_n, fl_f0, fl_f90;
+        float fl_r, fl_tr;
+        flora_leaf_eval(fl_q, rock_prof, v.p, v.face, v.n, ray_origin, v.diffuse, max(wide, 1.0e-5),
+            fl_diff, fl_n, fl_r, fl_f0, fl_f90, fl_tr);
+        v.diffuse = fl_diff;
+        v.n = dot(fl_n, v.v) <= 0.0 ? v.face : fl_n;
+        v.f0 = fl_f0;
+        v.f90 = fl_f90;
+        v.roughness = fl_r;
+        v.foliage = v.foliage || (fl_tr > 0.05);
     }
 
     if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&

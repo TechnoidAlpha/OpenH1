@@ -45,30 +45,68 @@ uint pt_pack_u10_rgb(vec3 c)
     return q.r | (q.g << 10u) | (q.b << 20u);
 }
 
+// Fast integer 3D hash returning [-1, 1] for stone mineral micro-grain (earth.comp h.id == 1u).
+float clutter_hash3(ivec3 c)
+{
+    uvec3 r = uvec3(c) * uvec3(1597334677u, 3812015801u, 2798796415u);
+    uint n = (r.x ^ r.y ^ r.z) * 2246822519u;
+    n ^= n >> 15u;
+    n *= 3266489917u;
+    n ^= n >> 16u;
+    return float(n) * 4.65661287e-10 - 1.0;
+}
+
+float clutter_noise3(vec3 p)
+{
+    ivec3 i = ivec3(floor(p));
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = clutter_hash3(i);
+    float n100 = clutter_hash3(i + ivec3(1, 0, 0));
+    float n010 = clutter_hash3(i + ivec3(0, 1, 0));
+    float n110 = clutter_hash3(i + ivec3(1, 1, 0));
+    float n001 = clutter_hash3(i + ivec3(0, 0, 1));
+    float n101 = clutter_hash3(i + ivec3(1, 0, 1));
+    float n011 = clutter_hash3(i + ivec3(0, 1, 1));
+    float n111 = clutter_hash3(i + ivec3(1, 1, 1));
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
 void main()
 {
+    // Decode clutter kind cleanly from material id (4080=pebble/stone, 4081=shell, 4082=grass/straw, 4083=scree)
     bool is_grass = (v_mat_id == 4082u);
     bool is_shell = (v_mat_id == 4081u);
     bool is_scree = (v_mat_id == 4083u);
 
-    vec3 n_in = normalize(v_world_normal);
+    vec3 n_in = dot(v_world_normal, v_world_normal) > 1.0e-8 ? normalize(v_world_normal) : vec3(0.0, 0.0, 1.0);
     vec3 to_cam = world_block.grid0.xyz - v_world_pos;
     float depth = length(to_cam);
     vec3 V = to_cam / max(depth, 1.0e-6);
 
     vec3 raw_face = n_in;
-    if (is_grass && !gl_FrontFacing)
-        raw_face = -raw_face;
+    if (is_grass)
+    {
+        // Always orient thin two-sided grass & straw blades toward the camera so they never go black from behind.
+        if (!gl_FrontFacing)
+            raw_face = -raw_face;
+        if (dot(raw_face, V) < 0.0)
+            raw_face = -raw_face;
+    }
 
     vec3 face = raw_face;
     float fv = dot(face, V);
     if (fv < 0.0)
-        face = is_grass ? -face : normalize(face + V * (0.02 - fv));
+        face = is_grass ? -face : normalize(face + V * (0.04 - fv));
 
     vec3 n = face;
     float nv = dot(n, V);
-    if (nv < 0.04)
-        n = normalize(n + V * (0.04 - nv));
+    if (nv < 0.06)
+        n = normalize(n + V * (0.06 - nv));
     if (dot(n, face) <= 0.0)
         n = face;
 
@@ -82,14 +120,15 @@ void main()
 
     if (is_grass)
     {
-        // Root-to-tip self-occlusion & fresh sunlit blade tip tint
+        // Curved grass blades & dry straw: per-vertex color already encodes root-to-tip ramp (0.47..1.38)
+        // and straw.py dry tinting; add subtle sunlit tip lift and crisp matte-satin chlorophyll roughness (0.58).
         float h = clamp(v_uv.x, 0.0, 1.0);
-        float root_ao = mix(0.48, 1.12, smoothstep(0.0, 0.85, h));
-        vec3 tip_warm = mix(vec3(0.92, 0.96, 0.88), vec3(1.10, 1.06, 0.86), h);
-        albedo = clamp(albedo * root_ao * tip_warm, vec3(0.01), vec3(0.85));
-        roughness = mix(0.70, 0.56, h);
+        float tip_lift = mix(0.94, 1.12, smoothstep(0.15, 0.95, h));
+        vec3 sun_tint = mix(vec3(0.95, 0.98, 0.92), vec3(1.06, 1.04, 0.90), h);
+        albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.008), vec3(0.92));
+        roughness = mix(0.62, 0.55, h);
         f0 = vec3(0.028);
-        f90 = vec3(0.28);
+        f90 = vec3(0.32);
     }
     else if (is_shell)
     {
@@ -100,22 +139,31 @@ void main()
         f0 = vec3(0.045);
         f90 = vec3(0.72);
     }
-    else if (is_scree)
-    {
-        float shade = 0.82 + 0.24 * clamp(v_uv.x, 0.0, 1.0);
-        albedo = clamp(albedo * shade, vec3(0.02), vec3(0.55));
-        roughness = 0.85;
-        f0 = vec3(0.030);
-        f90 = vec3(0.24);
-    }
     else
     {
-        // Pebble / gravel
-        float shade = 0.84 + 0.22 * clamp(v_uv.x, 0.0, 1.0);
-        albedo = clamp(albedo * shade, vec3(0.02), vec3(0.82));
-        roughness = 0.78;
-        f0 = vec3(0.032);
-        f90 = vec3(0.32);
+        // Weathered mineral scree stones & pebbles (earth.comp h.id == 1u):
+        // 3D world-space mineral micro-grain, subtle quartz flecks & dusty embedded base collar.
+        const mat3 STONE_ROT = mat3(0.36, 0.48, -0.80, -0.80, 0.60, 0.0, 0.48, 0.64, 0.60);
+        vec3 sp = STONE_ROT * v_world_pos;
+        float dist_aa = 1.0 - smoothstep(3.5, 9.0, depth);
+        float broad = clutter_noise3(sp * 145.0) * dist_aa;
+        float fleck = clutter_noise3(sp * 420.0 + vec3(11.7, -5.3, 8.1)) * dist_aa;
+        float h = clamp(v_uv.x, 0.0, 1.0);
+        float exposed = smoothstep(0.05, 0.34, h + 0.06 * broad);
+        float quartz = smoothstep(0.38, 0.86, fleck + 0.35 * broad) * dist_aa;
+        float bedding = dot(v_world_pos, vec3(75.0, -178.0, 645.0)) + 0.72 * broad;
+        float vein = pow(max(cos(bedding), 0.0), 8.0) * (1.0 - smoothstep(1.2, 4.5, depth));
+
+        // Mineral grain & exposed cap vs dusty soil-tucked foot (earth.comp lines 112-119)
+        vec3 rock_col = albedo * vec3(0.96, 1.02, 1.08) * (0.97 + 0.14 * broad + 0.15 * fleck + 0.14 * vein + 0.24 * quartz);
+        vec3 dusty_col = albedo * vec3(1.14, 1.09, 1.02) + vec3(0.028, 0.016, 0.008);
+        albedo = mix(dusty_col, rock_col, exposed);
+        albedo = clamp(albedo, vec3(0.015), is_scree ? vec3(0.62) : vec3(0.84));
+
+        float base_r = is_scree ? 0.77 : 0.74;
+        roughness = mix(0.86, clamp(base_r + 0.065 * broad - 0.075 * quartz - 0.045 * vein, 0.68, 0.82), exposed);
+        f0 = vec3(mix(0.022, 0.032 + 0.006 * quartz, exposed));
+        f90 = vec3(is_scree ? 0.28 : 0.36);
     }
 
     bool playable = (v_pt_flags & 1u) != 0u;

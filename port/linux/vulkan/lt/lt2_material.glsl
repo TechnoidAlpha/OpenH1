@@ -58,9 +58,9 @@
 #define PT_MAT_FLAG_HAS_SPEC_TINT       (1u << 8u)
 #define PT_MAT_FLAG_IS_CONDUCTOR        (1u << 9u)
 #define PT_MAT_SCENERY_FAMILY_SHIFT     10u
-#define PT_MAT_SCENERY_FAMILY_MASK      7u
-#define PT_MAT_SCENERY_PROFILE_SHIFT    13u
-#define PT_MAT_SCENERY_PROFILE_MASK     7u
+#define PT_MAT_SCENERY_FAMILY_MASK      15u
+#define PT_MAT_SCENERY_PROFILE_SHIFT    14u
+#define PT_MAT_SCENERY_PROFILE_MASK     15u
 #define PT_MAT_SCENERY_FAMILY_ROCK      1u
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)

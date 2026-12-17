@@ -47,6 +47,8 @@ tires and Scorpion 3D track cleats are preserved untouched):
 #include "model_tessellate.h"
 #include "scenery_rock.h"
 #include "scenery_frag.h"
+#include "scenery_flora.h"
+#include "scenery_launcher.h"
 
 #include <float.h>
 #include <math.h>
@@ -78,6 +80,7 @@ enum
 	_mtess_target_fp_hard_surface = 3,
 	_mtess_target_scenery_rock = 4,
 	_mtess_target_frag_grenade = 5,
+	_mtess_target_scenery_flora = 6,
 	_mtess_frag_role_none = 0,
 	_mtess_frag_role_body = 1,
 	_mtess_frag_role_upper = 2,
@@ -85,6 +88,8 @@ enum
 	_mtess_normal_profile_none = 0,
 	_mtess_normal_profile_shotgun_fp = 1,
 	_mtess_normal_profile_pistol_fp = 2,
+	_mtess_normal_profile_launcher_body = 3,
+	_mtess_normal_profile_launcher_tubes = 4,
 	MTESS_MAX_BACKUPS = 1024,
 	MTESS_K3_MAX_TRIS = 650,
 	MTESS_MAX_ORIG_TRIS = 4000,
@@ -401,10 +406,15 @@ static int classify_target_model(char const *name)
 				return _mtess_target_fp_hard_surface;
 		}
 	}
-	else if (fp_normal_profiles_enabled())
+	else if (fp_normal_profiles_enabled() || scenery_launcher_r5_enabled())
 	{
-		if (strcmp(folded, "weapons/shotgun/fp/fp") == 0 ||
-			strcmp(folded, "weapons/pistol/fp/fp") == 0)
+		if (fp_normal_profiles_enabled() &&
+			(strcmp(folded, "weapons/shotgun/fp/fp") == 0 ||
+			 strcmp(folded, "weapons/pistol/fp/fp") == 0))
+		{
+			return _mtess_target_fp_hard_surface;
+		}
+		if (scenery_launcher_r5_enabled() && scenery_launcher_is_fp_model(folded))
 		{
 			return _mtess_target_fp_hard_surface;
 		}
@@ -415,6 +425,11 @@ static int classify_target_model(char const *name)
 		 strstr(folded, "/scenery/rocks/") != NULL))
 	{
 		return _mtess_target_scenery_rock;
+	}
+
+	if (scenery_flora_enabled() && scenery_flora_classify_model(name) >= 0)
+	{
+		return _mtess_target_scenery_flora;
 	}
 
 	if (frag_grenade_r2_enabled() &&
@@ -2931,7 +2946,18 @@ static boolean process_hard_surface_bevel_part(
 	{
 		if (normal_profile == _mtess_normal_profile_none)
 			goto cleanup;
-		profile_verts = apply_fp_normal_profile(orig_verts, orig_vcount, normal_profile);
+		if (normal_profile == _mtess_normal_profile_launcher_body ||
+			normal_profile == _mtess_normal_profile_launcher_tubes)
+		{
+			int lpart = (normal_profile == _mtess_normal_profile_launcher_body)
+				? SCENERY_LAUNCHER_PART_BODY : SCENERY_LAUNCHER_PART_TUBES;
+			profile_verts = scenery_launcher_refine_part(
+				orig_verts, orig_vcount, orig_tris, orig_tcount, NULL, orig_tcount, lpart);
+		}
+		else
+		{
+			profile_verts = apply_fp_normal_profile(orig_verts, orig_vcount, normal_profile);
+		}
 		if (profile_verts <= 0)
 			goto cleanup;
 		pack_verts = orig_verts;
@@ -3136,7 +3162,18 @@ static boolean process_hard_surface_bevel_part(
 	{
 		if (normal_profile == _mtess_normal_profile_none)
 			goto cleanup;
-		profile_verts = apply_fp_normal_profile(orig_verts, orig_vcount, normal_profile);
+		if (normal_profile == _mtess_normal_profile_launcher_body ||
+			normal_profile == _mtess_normal_profile_launcher_tubes)
+		{
+			int lpart = (normal_profile == _mtess_normal_profile_launcher_body)
+				? SCENERY_LAUNCHER_PART_BODY : SCENERY_LAUNCHER_PART_TUBES;
+			profile_verts = scenery_launcher_refine_part(
+				orig_verts, orig_vcount, orig_tris, orig_tcount, NULL, orig_tcount, lpart);
+		}
+		else
+		{
+			profile_verts = apply_fp_normal_profile(orig_verts, orig_vcount, normal_profile);
+		}
 		if (profile_verts <= 0)
 			goto cleanup;
 		pack_verts = orig_verts;
@@ -3199,7 +3236,18 @@ static boolean process_hard_surface_bevel_part(
 	{
 		if (normal_profile == _mtess_normal_profile_none)
 			goto cleanup;
-		profile_verts = apply_fp_normal_profile(orig_verts, orig_vcount, normal_profile);
+		if (normal_profile == _mtess_normal_profile_launcher_body ||
+			normal_profile == _mtess_normal_profile_launcher_tubes)
+		{
+			int lpart = (normal_profile == _mtess_normal_profile_launcher_body)
+				? SCENERY_LAUNCHER_PART_BODY : SCENERY_LAUNCHER_PART_TUBES;
+			profile_verts = scenery_launcher_refine_part(
+				orig_verts, orig_vcount, orig_tris, orig_tcount, NULL, orig_tcount, lpart);
+		}
+		else
+		{
+			profile_verts = apply_fp_normal_profile(orig_verts, orig_vcount, normal_profile);
+		}
 		if (profile_verts <= 0)
 			goto cleanup;
 		pack_verts = orig_verts;
@@ -3511,8 +3559,18 @@ static boolean process_hard_surface_bevel_part(
 		}
 	}
 
-	if (normal_profile != _mtess_normal_profile_none)
+	if (normal_profile == _mtess_normal_profile_launcher_body ||
+		normal_profile == _mtess_normal_profile_launcher_tubes)
+	{
+		int lpart = (normal_profile == _mtess_normal_profile_launcher_body)
+			? SCENERY_LAUNCHER_PART_BODY : SCENERY_LAUNCHER_PART_TUBES;
+		profile_verts = scenery_launcher_refine_part(
+			sub_verts, sub_vcount, sub_tris, sub_tcount, sub_tri_orig, orig_tcount, lpart);
+	}
+	else if (normal_profile != _mtess_normal_profile_none)
+	{
 		profile_verts = apply_fp_normal_profile(sub_verts, sub_vcount, normal_profile);
+	}
 
 	pack_verts = sub_verts;
 	pack_vcount = sub_vcount;
@@ -4456,6 +4514,403 @@ cleanup:
 	return ok;
 }
 
+/* ---------- Scenery Flora (Fern/Tree/Shrub/Stump) Runtime Refinement ---------- */
+
+static boolean process_scenery_flora_part(
+	struct mtess_model_geometry_part *part,
+	int species,
+	int part_role,
+	float uv_scale_u,
+	float uv_scale_v,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	short orig_vtype = part->vertex_buffer.type;
+	long orig_vcount = part->vertex_buffer.count;
+	long index_count;
+	byte *locked_vb = NULL;
+	byte *locked_ib = NULL;
+	struct model_vertex_uncompressed *orig_verts = NULL;
+	unsigned short *orig_tris = NULL;
+	long orig_tcount = 0;
+	float *in_pos = NULL;
+	float *in_uv = NULL;
+	float *in_nrm = NULL;
+	float *ref_pos = NULL;
+	float *ref_nrm = NULL;
+	float *ref_uv = NULL;
+	unsigned short *ref_tris = NULL;
+	long *ref_src_vert = NULL;
+	long ref_vcount = 0, ref_tcount = 0;
+	struct model_vertex_uncompressed *sub_verts = NULL;
+	real_vector3d *acc_t = NULL;
+	real_vector3d *acc_b = NULL;
+	unsigned long vb_bytes = 0, ib_bytes = 0;
+	void *vb_mem = NULL;
+	void *ib_mem = NULL;
+	boolean vb_contiguous = FALSE;
+	boolean ib_contiguous = FALSE;
+	struct vertex_buffer new_vb;
+	struct triangle_buffer new_ib;
+	char geo_name[64];
+	long i, t;
+	boolean ok = FALSE;
+
+	memset(&new_vb, 0, sizeof(new_vb));
+	memset(&new_ib, 0, sizeof(new_ib));
+
+	if (g_backup_count >= MTESS_MAX_BACKUPS)
+		return FALSE;
+
+	if (orig_vtype != _rasterizer_vertex_type_model_compressed &&
+		orig_vtype != _rasterizer_vertex_type_model_uncompressed)
+	{
+		return FALSE;
+	}
+
+	if (orig_vcount < 3 || orig_vcount >= UNSIGNED_SHORT_MAX)
+		return FALSE;
+
+	if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+		index_count = part->triangle_buffer.count + 2;
+	else if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+		index_count = part->triangle_buffer.count * 3;
+	else
+		return FALSE;
+
+	if (index_count < 3 || index_count > 262144)
+		return FALSE;
+
+	IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+		0, 0, &locked_vb, D3DLOCK_READONLY);
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_vb || !locked_ib)
+	{
+		if (locked_vb)
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		if (locked_ib)
+			IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		return FALSE;
+	}
+
+	orig_verts = (struct model_vertex_uncompressed *)malloc((size_t)orig_vcount * sizeof(*orig_verts));
+	orig_tris = (unsigned short *)malloc((size_t)part->triangle_buffer.count * 3UL * sizeof(unsigned short));
+	if (!orig_verts || !orig_tris)
+	{
+		IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		goto cleanup;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		struct model_vertex_compressed const *src = (struct model_vertex_compressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			dst->position = src[i].position;
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			dst->normal = uncompress_int32_to_real_vector3d(src[i].normal);
+			dst->binormal = uncompress_int32_to_real_vector3d(src[i].binormal);
+			dst->tangent = uncompress_int32_to_real_vector3d(src[i].tangent);
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
+			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
+			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
+			dst->node_weights[1] = 1.0f - dst->node_weights[0];
+		}
+	}
+	else
+	{
+		struct model_vertex_uncompressed const *src = (struct model_vertex_uncompressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			*dst = src[i];
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			if (!is_finite_real(dst->texcoord.x)) dst->texcoord.x = 0.0f;
+			if (!is_finite_real(dst->texcoord.y)) dst->texcoord.y = 0.0f;
+		}
+	}
+
+	{
+		unsigned short const *indices = (unsigned short const *)locked_ib;
+		long step_i = (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip) ? 1 : 3;
+
+		for (i = 0; i + 2 < index_count; i += step_i)
+		{
+			unsigned short a = indices[i];
+			unsigned short b = indices[i + 1];
+			unsigned short c = indices[i + 2];
+
+			if (a == b || b == c || a == c ||
+				a >= (unsigned short)orig_vcount ||
+				b >= (unsigned short)orig_vcount ||
+				c >= (unsigned short)orig_vcount)
+			{
+				continue;
+			}
+			if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip && (i & 1))
+			{
+				unsigned short swap = b;
+
+				b = c;
+				c = swap;
+			}
+			orig_tris[orig_tcount * 3 + 0] = a;
+			orig_tris[orig_tcount * 3 + 1] = b;
+			orig_tris[orig_tcount * 3 + 2] = c;
+			orig_tcount++;
+		}
+	}
+
+	IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+
+	if (orig_tcount <= 0)
+		goto cleanup;
+
+	in_pos = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	in_uv = (float *)malloc((size_t)orig_vcount * 2UL * sizeof(float));
+	in_nrm = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	if (!in_pos || !in_uv || !in_nrm)
+		goto cleanup;
+
+	for (i = 0; i < orig_vcount; i++)
+	{
+		in_pos[i * 3 + 0] = (float)orig_verts[i].position.x;
+		in_pos[i * 3 + 1] = (float)orig_verts[i].position.y;
+		in_pos[i * 3 + 2] = (float)orig_verts[i].position.z;
+		in_uv[i * 2 + 0] = (float)orig_verts[i].texcoord.x;
+		in_uv[i * 2 + 1] = (float)orig_verts[i].texcoord.y;
+		in_nrm[i * 3 + 0] = (float)orig_verts[i].normal.i;
+		in_nrm[i * 3 + 1] = (float)orig_verts[i].normal.j;
+		in_nrm[i * 3 + 2] = (float)orig_verts[i].normal.k;
+	}
+
+	if (!scenery_flora_refine_part(
+			in_pos, in_uv, in_nrm, orig_vcount,
+			orig_tris, orig_tcount,
+			species, part_role,
+			uv_scale_u, uv_scale_v,
+			6000L,
+			&ref_pos, &ref_nrm, &ref_uv, &ref_vcount,
+			&ref_tris, &ref_tcount, &ref_src_vert))
+	{
+		goto cleanup;
+	}
+
+	if (ref_vcount < 3 || ref_vcount >= UNSIGNED_SHORT_MAX || ref_tcount <= 0)
+		goto cleanup;
+
+	sub_verts = (struct model_vertex_uncompressed *)malloc((size_t)ref_vcount * sizeof(*sub_verts));
+	acc_t = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_t));
+	acc_b = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_b));
+	if (!sub_verts || !acc_t || !acc_b)
+		goto cleanup;
+
+	for (t = 0; t < ref_tcount; t++)
+	{
+		unsigned short i0 = ref_tris[t * 3 + 0];
+		unsigned short i1 = ref_tris[t * 3 + 1];
+		unsigned short i2 = ref_tris[t * 3 + 2];
+		real e1x = ref_pos[i1 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e1y = ref_pos[i1 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e1z = ref_pos[i1 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real e2x = ref_pos[i2 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e2y = ref_pos[i2 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e2z = ref_pos[i2 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real du1 = ref_uv[i1 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv1 = ref_uv[i1 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real du2 = ref_uv[i2 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv2 = ref_uv[i2 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real det = du1 * dv2 - du2 * dv1;
+
+		if (fabs((double)det) > 1e-12)
+		{
+			real s = (det >= 0.0f) ? 1.0f : -1.0f;
+			real tx = (dv2 * e1x - dv1 * e2x) * s;
+			real ty = (dv2 * e1y - dv1 * e2y) * s;
+			real tz = (dv2 * e1z - dv1 * e2z) * s;
+			real bx = (-du2 * e1x + du1 * e2x) * s;
+			real by = (-du2 * e1y + du1 * e2y) * s;
+			real bz = (-du2 * e1z + du1 * e2z) * s;
+
+			acc_t[i0].i += tx; acc_t[i0].j += ty; acc_t[i0].k += tz;
+			acc_t[i1].i += tx; acc_t[i1].j += ty; acc_t[i1].k += tz;
+			acc_t[i2].i += tx; acc_t[i2].j += ty; acc_t[i2].k += tz;
+
+			acc_b[i0].i += bx; acc_b[i0].j += by; acc_b[i0].k += bz;
+			acc_b[i1].i += bx; acc_b[i1].j += by; acc_b[i1].k += bz;
+			acc_b[i2].i += bx; acc_b[i2].j += by; acc_b[i2].k += bz;
+		}
+	}
+
+	for (i = 0; i < ref_vcount; i++)
+	{
+		struct model_vertex_uncompressed *dst = &sub_verts[i];
+		real_vector3d n, tv, bv, cross_nt;
+		real dot_nt, hand;
+		long sv = (ref_src_vert && ref_src_vert[i] >= 0 && ref_src_vert[i] < orig_vcount)
+			? ref_src_vert[i] : 0;
+
+		dst->position.x = ref_pos[i * 3 + 0];
+		dst->position.y = ref_pos[i * 3 + 1];
+		dst->position.z = ref_pos[i * 3 + 2];
+
+		n.i = ref_nrm[i * 3 + 0];
+		n.j = ref_nrm[i * 3 + 1];
+		n.k = ref_nrm[i * 3 + 2];
+		vec3_ensure_unit(&n, 0.0f, 0.0f, 1.0f);
+
+		tv = acc_t[i];
+		dot_nt = vec3_dot(&n, &tv);
+		tv.i -= n.i * dot_nt;
+		tv.j -= n.j * dot_nt;
+		tv.k -= n.k * dot_nt;
+		if (vec3_normalize(&tv) <= 1e-6f)
+		{
+			real_vector3d ref;
+
+			ref.i = (fabs((double)n.i) < 0.9) ? 1.0f : 0.0f;
+			ref.j = (fabs((double)n.i) < 0.9) ? 0.0f : 1.0f;
+			ref.k = 0.0f;
+			vec3_cross(&n, &ref, &tv);
+			vec3_ensure_unit(&tv, 1.0f, 0.0f, 0.0f);
+		}
+
+		vec3_cross(&n, &tv, &cross_nt);
+		hand = (vec3_dot(&cross_nt, &acc_b[i]) < 0.0f) ? -1.0f : 1.0f;
+		bv.i = cross_nt.i * hand;
+		bv.j = cross_nt.j * hand;
+		bv.k = cross_nt.k * hand;
+		vec3_ensure_unit(&bv, 0.0f, 1.0f, 0.0f);
+
+		dst->normal = n;
+		dst->tangent = tv;
+		dst->binormal = bv;
+		dst->texcoord.x = ref_uv[i * 2 + 0];
+		dst->texcoord.y = ref_uv[i * 2 + 1];
+		dst->nodes[0] = orig_verts[sv].nodes[0];
+		dst->nodes[1] = orig_verts[sv].nodes[1];
+		dst->node_weights[0] = orig_verts[sv].node_weights[0];
+		dst->node_weights[1] = orig_verts[sv].node_weights[1];
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+		vb_bytes = (unsigned long)ref_vcount * (unsigned long)sizeof(struct model_vertex_compressed);
+	else
+		vb_bytes = (unsigned long)ref_vcount * (unsigned long)sizeof(struct model_vertex_uncompressed);
+	ib_bytes = (unsigned long)ref_tcount * 3UL * (unsigned long)sizeof(unsigned short);
+
+	vb_mem = geometry_mem_alloc(vb_bytes, &vb_contiguous);
+	ib_mem = geometry_mem_alloc(ib_bytes, &ib_contiguous);
+	if (!vb_mem || !ib_mem)
+		goto cleanup;
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			ref_vcount,
+			vb_mem,
+			(long)vb_bytes,
+			sub_verts,
+			ref_vcount * (long)sizeof(struct model_vertex_uncompressed));
+	}
+	else
+	{
+		memcpy(vb_mem, sub_verts, (size_t)vb_bytes);
+	}
+	memcpy(ib_mem, ref_tris, (size_t)ib_bytes);
+
+	snprintf(geo_name, sizeof(geo_name), "scenery_flora vb %ld", g_backup_count);
+	d3d8_geometry_named(vb_mem, vb_bytes, geo_name);
+	snprintf(geo_name, sizeof(geo_name), "scenery_flora ib %ld", g_backup_count);
+	d3d8_geometry_named(ib_mem, ib_bytes, geo_name);
+
+	if (!rasterizer_vertex_buffer_new(&new_vb, orig_vtype, ref_vcount, vb_mem, (long)vb_bytes) ||
+		!rasterizer_triangle_buffer_new(&new_ib, _triangle_buffer_type_triangles, ref_tcount, ib_mem))
+	{
+		if (new_ib.hardware_format)
+			rasterizer_triangle_buffer_delete(&new_ib);
+		if (new_vb.hardware_format)
+			rasterizer_vertex_buffer_delete(&new_vb);
+		goto cleanup;
+	}
+
+	{
+		struct mtess_backup *b = &g_backups[g_backup_count++];
+
+		b->part = part;
+		b->orig_vertex_buffer = part->vertex_buffer;
+		b->orig_triangle_buffer = part->triangle_buffer;
+		b->vb_mem = vb_mem;
+		b->vb_contiguous = vb_contiguous;
+		b->ib_mem = ib_mem;
+		b->ib_contiguous = ib_contiguous;
+
+		part->vertex_buffer = new_vb;
+		part->triangle_buffer = new_ib;
+	}
+
+	vb_mem = NULL;
+	ib_mem = NULL;
+	if (out_old_tris)
+		*out_old_tris = orig_tcount;
+	if (out_new_tris)
+		*out_new_tris = ref_tcount;
+	ok = TRUE;
+
+cleanup:
+	if (vb_mem)
+	{
+		d3d8_geometry_unnamed(vb_mem);
+		geometry_mem_free(vb_mem, vb_contiguous);
+	}
+	if (ib_mem)
+	{
+		d3d8_geometry_unnamed(ib_mem);
+		geometry_mem_free(ib_mem, ib_contiguous);
+	}
+	safe_free(acc_b);
+	safe_free(acc_t);
+	safe_free(sub_verts);
+	safe_free(ref_src_vert);
+	safe_free(ref_tris);
+	safe_free(ref_uv);
+	safe_free(ref_nrm);
+	safe_free(ref_pos);
+	safe_free(in_nrm);
+	safe_free(in_uv);
+	safe_free(in_pos);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
 /* ---------- public code */
 
 void model_tessellate_tags_loaded(void)
@@ -4472,11 +4927,16 @@ void model_tessellate_tags_loaded(void)
 	long rock_old_tris = 0;
 	long rock_new_tris = 0;
 	int last_rock_profile = SCENERY_ROCK_PROFILE_FOREST;
+	long flora_parts = 0;
+	long flora_models = 0;
+	long flora_old_tris = 0;
+	long flora_new_tris = 0;
 	long frag_parts = 0;
 	long frag_old_tris = 0;
 	long frag_new_tris = 0;
 	long shotgun_profile_verts = 0;
 	long pistol_profile_verts = 0;
+	long launcher_profile_verts = 0;
 
 	if (!model_tessellation_enabled())
 		return;
@@ -4491,11 +4951,14 @@ void model_tessellate_tags_loaded(void)
 		boolean shader_organic[MAXIMUM_SHADERS_PER_MODEL];
 		int shader_normal_profile[MAXIMUM_SHADERS_PER_MODEL];
 		int shader_frag_role[MAXIMUM_SHADERS_PER_MODEL];
+		int shader_flora_role[MAXIMUM_SHADERS_PER_MODEL];
 		char folded_model[256];
 		boolean model_had_smoothed = FALSE;
 		boolean model_had_rock = FALSE;
+		boolean model_had_flora = FALSE;
 		int target_kind;
 		int rock_profile = SCENERY_ROCK_PROFILE_FOREST;
+		int flora_species = SCENERY_FLORA_SPECIES_NONE;
 		float *frag_lod0_upper_pos = NULL;
 		unsigned short *frag_lod0_upper_tris = NULL;
 		long frag_lod0_upper_vcount = 0;
@@ -4514,6 +4977,8 @@ void model_tessellate_tags_loaded(void)
 		fold_tag_name(inst->name, folded_model, sizeof(folded_model));
 		if (target_kind == _mtess_target_scenery_rock)
 			rock_profile = scenery_rock_detect_profile(inst->name);
+		else if (target_kind == _mtess_target_scenery_flora)
+			flora_species = scenery_flora_classify_model(inst->name);
 
 		model = (struct model *)inst->base_address;
 		if (model->shaders.count <= 0 || model->shaders.count > MAXIMUM_SHADERS_PER_MODEL || !model->shaders.address ||
@@ -4533,6 +4998,7 @@ void model_tessellate_tags_loaded(void)
 			shader_organic[s_idx] = FALSE;
 			shader_normal_profile[s_idx] = _mtess_normal_profile_none;
 			shader_frag_role[s_idx] = _mtess_frag_role_none;
+			shader_flora_role[s_idx] = SCENERY_FLORA_PART_NONE;
 			if (!sref)
 			{
 				shader_skip[s_idx] = TRUE;
@@ -4544,7 +5010,12 @@ void model_tessellate_tags_loaded(void)
 
 				sname = tag_get_name(sref->shader.index);
 				if (target_kind != _mtess_target_frag_grenade &&
+					target_kind != _mtess_target_scenery_flora &&
 					shader && (shader_type_is_transparent(shader->base.type) || shader_is_decal(shader)))
+				{
+					shader_skip[s_idx] = TRUE;
+				}
+				else if (target_kind == _mtess_target_scenery_flora && shader && shader_is_decal(shader))
 				{
 					shader_skip[s_idx] = TRUE;
 				}
@@ -4569,8 +5040,16 @@ void model_tessellate_tags_loaded(void)
 					shader_skip[s_idx] = TRUE;
 			}
 
+			if (target_kind == _mtess_target_scenery_flora)
+			{
+				shader_flora_role[s_idx] = scenery_flora_classify_part(flora_species, sname);
+				if (shader_flora_role[s_idx] == SCENERY_FLORA_PART_NONE)
+					shader_skip[s_idx] = TRUE;
+			}
+
 			if (!shader_skip[s_idx] && sname &&
 				target_kind != _mtess_target_scenery_rock &&
+				target_kind != _mtess_target_scenery_flora &&
 				target_kind != _mtess_target_frag_grenade &&
 				shader_name_should_skip(sname))
 			{
@@ -4598,6 +5077,15 @@ void model_tessellate_tags_loaded(void)
 						shader_normal_profile[s_idx] = _mtess_normal_profile_pistol_fp;
 					}
 				}
+				if (scenery_launcher_r5_enabled() && scenery_launcher_is_fp_model(folded_model))
+				{
+					int lpart = scenery_launcher_classify_shader(sname);
+
+					if (lpart == SCENERY_LAUNCHER_PART_BODY)
+						shader_normal_profile[s_idx] = _mtess_normal_profile_launcher_body;
+					else if (lpart == SCENERY_LAUNCHER_PART_TUBES)
+						shader_normal_profile[s_idx] = _mtess_normal_profile_launcher_tubes;
+				}
 			}
 		}
 
@@ -4614,7 +5102,8 @@ void model_tessellate_tags_loaded(void)
 				struct model_region_permutation const *perm =
 					TAG_BLOCK_GET_ELEMENT(&region->permutations, perm_idx, struct model_region_permutation);
 				long lod_slot;
-				long min_lod = (target_kind == _mtess_target_scenery_rock) ? 0 : 3;
+				long min_lod = (target_kind == _mtess_target_scenery_rock ||
+					target_kind == _mtess_target_scenery_flora) ? 0 : 3;
 
 				if (!perm)
 					continue;
@@ -4691,6 +5180,22 @@ void model_tessellate_tags_loaded(void)
 								frag_new_tris += new_tris;
 							}
 						}
+						else if (target_kind == _mtess_target_scenery_flora)
+						{
+							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
+								? (float)model->base_map_scale.i : 1.0f;
+							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
+								? (float)model->base_map_scale.j : 1.0f;
+
+							if (process_scenery_flora_part(part, flora_species,
+									shader_flora_role[part->shader_index], uv_su, uv_sv, &old_tris, &new_tris))
+							{
+								flora_parts++;
+								flora_old_tris += old_tris;
+								flora_new_tris += new_tris;
+								model_had_flora = TRUE;
+							}
+						}
 						else if (target_kind == _mtess_target_scenery_rock)
 						{
 							if (process_scenery_rock_part(part, rock_profile, &old_tris, &new_tris))
@@ -4719,6 +5224,9 @@ void model_tessellate_tags_loaded(void)
 									shotgun_profile_verts += part_profile_verts;
 								else if (nprof == _mtess_normal_profile_pistol_fp)
 									pistol_profile_verts += part_profile_verts;
+								else if (nprof == _mtess_normal_profile_launcher_body ||
+									nprof == _mtess_normal_profile_launcher_tubes)
+									launcher_profile_verts += part_profile_verts;
 								model_had_smoothed = TRUE;
 							}
 						}
@@ -4731,8 +5239,9 @@ void model_tessellate_tags_loaded(void)
 						}
 					}
 
-					/* For boulders, only refine the highest valid LOD per permutation */
-					if (target_kind == _mtess_target_scenery_rock)
+					/* For boulders and flora, only refine the highest valid LOD per permutation */
+					if (target_kind == _mtess_target_scenery_rock ||
+						target_kind == _mtess_target_scenery_flora)
 						break;
 				}
 			}
@@ -4745,6 +5254,8 @@ void model_tessellate_tags_loaded(void)
 			smoothed_models++;
 		if (model_had_rock)
 			rock_models++;
+		if (model_had_flora)
+			flora_models++;
 	}
 
 	if (smoothed_parts > 0 || beveled_parts > 0)
@@ -4752,15 +5263,20 @@ void model_tessellate_tags_loaded(void)
 		platform_log("model_tessellate: smoothed %ld parts, beveled %ld FP hard-surface parts (%ld convex edges) across %ld models (%ld -> %ld tris)",
 			smoothed_parts, beveled_parts, total_beveled_edges, smoothed_models, total_old_tris, total_new_tris);
 	}
-	if (shotgun_profile_verts > 0 || pistol_profile_verts > 0)
+	if (shotgun_profile_verts > 0 || pistol_profile_verts > 0 || launcher_profile_verts > 0)
 	{
-		platform_log("model_tessellate: FP rest-space normal profiles smoothed %ld shotgun verts, %ld pistol verts",
-			shotgun_profile_verts, pistol_profile_verts);
+		platform_log("model_tessellate: FP rest-space profiles refined %ld shotgun, %ld pistol, %ld launcher R5 verts",
+			shotgun_profile_verts, pistol_profile_verts, launcher_profile_verts);
 	}
 	if (rock_parts > 0)
 	{
 		platform_log("scenery_rock: refined %ld boulder parts across %ld models [%s] (%ld -> %ld tris)",
 			rock_parts, rock_models, scenery_rock_profile_name(last_rock_profile), rock_old_tris, rock_new_tris);
+	}
+	if (flora_parts > 0)
+	{
+		platform_log("scenery_flora: refined %ld flora parts across %ld models (%ld -> %ld tris)",
+			flora_parts, flora_models, flora_old_tris, flora_new_tris);
 	}
 	if (frag_parts > 0)
 	{

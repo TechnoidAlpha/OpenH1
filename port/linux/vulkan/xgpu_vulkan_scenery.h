@@ -11,7 +11,7 @@ finishes (lt/fp_weapon_finish.glsl).
 
 #include <stdint.h>
 
-/* Shared bit contract in PT_MAT_WORD_FLAGS (bits 10..15) and material_draw.frag pt_flags (bits 16..23) */
+/* Shared bit contract in PT_MAT_WORD_FLAGS (bits 10..17) and material_draw.frag pt_flags (bits 16..23) */
 #define XGPU_SCENERY_FAMILY_NONE         0u
 #define XGPU_SCENERY_FAMILY_ROCK         1u
 #define XGPU_SCENERY_FAMILY_FP_SHOTGUN   2u
@@ -20,6 +20,9 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_TERRAIN      5u
 #define XGPU_SCENERY_FAMILY_FRAG_GRENADE 6u
 #define XGPU_SCENERY_FAMILY_CLIFF        7u
+#define XGPU_SCENERY_FAMILY_FLORA_BARK   8u
+#define XGPU_SCENERY_FAMILY_FLORA_LEAF   9u
+#define XGPU_SCENERY_FAMILY_FP_LAUNCHER  10u
 
 /* Rock biome profiles (matching lt/scenery_rock.glsl) */
 #define XGPU_SCENERY_ROCK_BEACH          0u
@@ -37,6 +40,11 @@ finishes (lt/fp_weapon_finish.glsl).
 /* Frag grenade R2 profiles */
 #define XGPU_SCENERY_FRAG_BODY           0u
 #define XGPU_SCENERY_FRAG_UPPER          1u
+
+/* SPNKr Rocket Launcher R5 profiles */
+#define XGPU_SCENERY_LAUNCHER_GRIP       0u
+#define XGPU_SCENERY_LAUNCHER_BODY       1u
+#define XGPU_SCENERY_LAUNCHER_TUBES      2u
 
 /* Standalone double-precision port of tools/rock_study/contact.py::contact().
  * rock_tris_xyz:   rock_tri_count * 9 floats (world-space triangles)
