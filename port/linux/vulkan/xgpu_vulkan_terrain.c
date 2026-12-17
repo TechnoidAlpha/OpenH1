@@ -4473,7 +4473,9 @@ int xgpu_vulkan_terrain_enabled(void)
 
 int xgpu_vulkan_terrain_clutter_enabled(void)
 {
-	return terrain_env_enabled("HALO_SCENERY_CLUTTER");
+	/* Opt-in via HALO_SCENERY_CLUTTER=1 while Astra-faithful grass/scree shading & placement are rebuilt. */
+	const char *val = getenv("HALO_SCENERY_CLUTTER");
+	return (val && strcmp(val, "1") == 0);
 }
 
 static void terrain_fold_shader(const char *src, char *dst, size_t dst_sz)
