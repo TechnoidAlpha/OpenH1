@@ -1513,13 +1513,13 @@ static struct
 		"# Covenant are, on the Marines' team (glassed_ai.c), unless the gametype's MARINES or COVENANT is off. With them on,\n"
 		"# every match draws the squad they fight (covenant) as one of its 3. The two sides hold their fire until a player\n"
 		"# on the ground comes within start_radius of the two groups' middle (the Covenant's farthest spots are about 17\n"
-		"# from it, so 30 is about 13 past them), then fight for the rest of the match; a hit by either side's AI on the\n"
+		"# from it, so 40 is about 23 past them), then fight for the rest of the match; a hit by either side's AI on the\n"
 		"# other's does ai_damage of its damage, so the fight lasts and the players decide it. A player who hurts a Marine\n"
 		"# turns the Marines on that player alone, for the rest of the match\n"
 		"[[marines]]\n"
 		"encounter = \"downed_marine\"\n"
 		"covenant = \"downed\"\n"
-		"start_radius = 30.0\n"
+		"start_radius = 40.0\n"
 		"ai_damage = 0.25\n" },
 	{ NULL, NULL },
 };
