@@ -6,8 +6,10 @@ off turns the AI off; none places nothing; a name of 1 to 31 letters, digits
 and _, with a delay of 0 to 120 whole seconds (5 if left out); a kill of 1
 to 300 whole seconds; anything else refused, with nothing filled; a
 player's team while the AI is on, 10 + slot for slots 0 to 117, none for any
-other. The match's squads of the Covenant, drawn by its seed alone; and the
-units a bot may fight.
+other. The match's squads of the Covenant, drawn by its seed alone (the
+Marines' squad first, with them on); the units a bot may fight; and the
+Marines' rules: who is whose enemy, the AI's share of damage, the fight's
+start, and their test's switch.
 test_glassed_ai_rules.py takes the code (under_test.inc).
 */
 
@@ -177,12 +179,12 @@ int main(int argc, char **argv)
 		CHECK(GLASSED_AI_SQUADS_DRAWN == 3, "a match draws %d squads, not 3", GLASSED_AI_SQUADS_DRAWN);
 		game_random_seed = 0x5EED5EEDUL;
 		for (seed = 0; seed < 100; seed++)
-			glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, drawn);
+			glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, NONE, drawn);
 		CHECK(game_random_seed == 0x5EED5EEDUL, "the game's shared random moved, to %08lx", game_random_seed);
-		glassed_ai_squads_draw(0, 5, GLASSED_AI_SQUADS_DRAWN, drawn);
+		glassed_ai_squads_draw(0, 5, GLASSED_AI_SQUADS_DRAWN, NONE, drawn);
 		for (seed = 1; seed < 100 && !differ; seed++)
 		{
-			glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, again);
+			glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, NONE, again);
 			differ = again[0] != drawn[0] || again[1] != drawn[1] || again[2] != drawn[2];
 		}
 		CHECK(differ, "every seed draws alike");
@@ -190,7 +192,7 @@ int main(int argc, char **argv)
 		for (index = 0; index < 1000; index++)
 		{
 			seed = ((unsigned long)index * 2654435761UL) & 0xFFFFFFFFUL;
-			count = glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, drawn);
+			count = glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, NONE, drawn);
 			CHECK(count == 3, "seed %lu drew %d of five, not 3", seed, count);
 			for (other = 0; other < count; other++)
 			{
@@ -201,33 +203,177 @@ int main(int argc, char **argv)
 					CHECK(drawn[previous] != drawn[other], "seed %lu drew squad %d twice", seed, drawn[other]);
 				times[drawn[other]]++;
 			}
-			CHECK(glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, again) == 3 && again[0] == drawn[0] &&
+			CHECK(glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, NONE, again) == 3 && again[0] == drawn[0] &&
 				again[1] == drawn[1] && again[2] == drawn[2], "seed %lu drew otherwise the second time", seed);
 		}
 		/* (each 600 of 3000 if all are as likely; a squad drawn less, as one
 		left out of a draw's range, under 550) */
 		for (index = 0; index < 5; index++)
 			CHECK(times[index] > 550, "squad %d never drawn as often as the others (%ld of 3000)", index, times[index]);
-		count = glassed_ai_squads_draw(7, 5, 4, drawn);
+		count = glassed_ai_squads_draw(7, 5, 4, NONE, drawn);
 		CHECK(count == 4, "four wanted of five drew %d", count);
-		count = glassed_ai_squads_draw(7, 2, GLASSED_AI_SQUADS_DRAWN, drawn);
+		count = glassed_ai_squads_draw(7, 2, GLASSED_AI_SQUADS_DRAWN, NONE, drawn);
 		CHECK(count == 2 && drawn[0] != drawn[1] && drawn[0] >= 0 && drawn[0] < 2 && drawn[1] >= 0 && drawn[1] < 2,
 			"two listed drew %d (%d %d), not both", count, drawn[0], drawn[1]);
-		CHECK(glassed_ai_squads_draw(7, 0, GLASSED_AI_SQUADS_DRAWN, drawn) == 0, "none listed drew some");
-		CHECK(glassed_ai_squads_draw(7, 5, 0, drawn) == 0, "none wanted drew some");
-		count = glassed_ai_squads_draw(7, 40, 16, drawn);
+		CHECK(glassed_ai_squads_draw(7, 0, GLASSED_AI_SQUADS_DRAWN, NONE, drawn) == 0, "none listed drew some");
+		CHECK(glassed_ai_squads_draw(7, 5, 0, NONE, drawn) == 0, "none wanted drew some");
+		count = glassed_ai_squads_draw(7, 40, 16, NONE, drawn);
 		for (index = 0; index < count; index++)
 			CHECK(drawn[index] < GLASSED_AI_SQUADS_LISTED_MAXIMUM, "a squad past the sixteenth drawn (%d)", drawn[index]);
 		CHECK(count == 16, "sixteen of forty listed drew %d", count);
 	}
 	else CASE("bot_fight")
 	{
-		CHECK(glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 3), "a living Covenant unit not fought");
-		CHECK(!glassed_ai_bot_may_fight(FALSE, FALSE, NONE, 3), "fought with the Covenant off");
-		CHECK(!glassed_ai_bot_may_fight(TRUE, TRUE, NONE, 3), "a dead unit fought");
-		CHECK(!glassed_ai_bot_may_fight(TRUE, FALSE, 0, 3), "a player's unit fought");
-		CHECK(!glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 13), "a unit of team 13 fought");
-		CHECK(!glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 2), "a unit of team 2 fought");
+		CHECK(glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 3, FALSE), "a living Covenant unit not fought");
+		CHECK(!glassed_ai_bot_may_fight(FALSE, FALSE, NONE, 3, FALSE), "fought with the Covenant off");
+		CHECK(!glassed_ai_bot_may_fight(TRUE, TRUE, NONE, 3, FALSE), "a dead unit fought");
+		CHECK(!glassed_ai_bot_may_fight(TRUE, FALSE, 0, 3, FALSE), "a player's unit fought");
+		CHECK(!glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 13, FALSE), "a unit of team 13 fought");
+		CHECK(!glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 2, FALSE), "a unit of team 2 fought");
+	}
+	else CASE("squads_forced")
+	{
+		short drawn[GLASSED_AI_SQUADS_LISTED_MAXIMUM];
+		short plain[GLASSED_AI_SQUADS_LISTED_MAXIMUM];
+		long times[5] = { 0 };
+		unsigned long seed;
+		short count;
+		short index;
+		short other;
+
+		game_random_seed = 0x5EED5EEDUL;
+		for (index = 0; index < 1000; index++)
+		{
+			seed = ((unsigned long)index * 2654435761UL) & 0xFFFFFFFFUL;
+			count = glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, 3, drawn);
+			CHECK(count == 3, "seed %lu drew %d with the Marines' squad forced, not 3", seed, count);
+			CHECK(drawn[0] == 3, "seed %lu: the Marines' squad (3) not drawn first (%d %d %d)", seed, drawn[0], drawn[1],
+				drawn[2]);
+			for (other = 1; other < count; other++)
+			{
+				CHECK(drawn[other] != 3, "seed %lu drew the Marines' squad twice", seed);
+				CHECK(drawn[other] >= 0 && drawn[other] < 5, "seed %lu drew squad %d of five", seed, drawn[other]);
+				CHECK(drawn[1] != drawn[2], "seed %lu drew squad %d twice", seed, drawn[1]);
+				times[drawn[other]]++;
+			}
+		}
+		CHECK(game_random_seed == 0x5EED5EEDUL, "the game's shared random moved, to %08lx", game_random_seed);
+		/* (the other two each 500 of 2000 if all four are as likely) */
+		for (index = 0; index < 5; index++)
+		{
+			if (index != 3)
+				CHECK(times[index] > 430, "squad %d drawn beside the Marines' only %ld of 2000", index, times[index]);
+		}
+		/* (with none forced, the draw of before, seed for seed) */
+		for (seed = 0; seed < 200; seed++)
+		{
+			short again[GLASSED_AI_SQUADS_LISTED_MAXIMUM];
+
+			glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, NONE, plain);
+			glassed_ai_squads_draw(seed, 5, GLASSED_AI_SQUADS_DRAWN, 7, again);
+			CHECK(plain[0] == again[0] && plain[1] == again[1] && plain[2] == again[2],
+				"seed %lu: a squad past those listed forced changed the draw", seed);
+		}
+		count = glassed_ai_squads_draw(9, 5, 1, 3, drawn);
+		CHECK(count == 1 && drawn[0] == 3, "one wanted with the Marines' forced drew %d (%d)", count, drawn[0]);
+		CHECK(glassed_ai_squads_draw(9, 5, 0, 3, drawn) == 0, "none wanted with one forced drew some");
+		count = glassed_ai_squads_draw(9, 1, GLASSED_AI_SQUADS_DRAWN, 0, drawn);
+		CHECK(count == 1 && drawn[0] == 0, "one listed, forced, drew %d (%d)", count, drawn[0]);
+	}
+	else CASE("bot_marines")
+	{
+		CHECK(!glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 2, FALSE), "a Marine fought that had not turned on the bot");
+		CHECK(glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 2, TRUE), "a Marine turned on the bot not fought");
+		CHECK(!glassed_ai_bot_may_fight(TRUE, TRUE, NONE, 2, TRUE), "a dead Marine fought");
+		CHECK(!glassed_ai_bot_may_fight(FALSE, FALSE, NONE, 2, TRUE), "a Marine fought with the Covenant off");
+		CHECK(glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 3, FALSE), "a Covenant unit not fought beside the Marines");
+		CHECK(!glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 13, TRUE), "a unit of team 13 fought as a turned Marine");
+	}
+	else CASE("marines_enemy")
+	{
+		unsigned char provoked[GLASSED_AI_PROVOKED_BYTES];
+		short team;
+
+		CHECK(GLASSED_AI_PROVOKED_BYTES == 15, "%d bytes of turned bits, not 15", (int)GLASSED_AI_PROVOKED_BYTES);
+		memset(provoked, 0, sizeof(provoked));
+		CHECK(glassed_ai_marines_enemy(2, 3, FALSE, provoked) == FALSE &&
+			glassed_ai_marines_enemy(3, 2, FALSE, provoked) == FALSE, "the Marines and the Covenant enemies before the fight");
+		CHECK(glassed_ai_marines_enemy(2, 3, TRUE, provoked) == TRUE &&
+			glassed_ai_marines_enemy(3, 2, TRUE, provoked) == TRUE, "the Marines and the Covenant not enemies in the fight");
+		for (team = 10; team < 128; team++)
+		{
+			CHECK(glassed_ai_marines_enemy(2, team, TRUE, provoked) == FALSE,
+				"a Marine never targets an unprovoked player (team %d)", team);
+			CHECK(glassed_ai_marines_enemy(team, 2, FALSE, provoked) == FALSE,
+				"an unprovoked player sees the Marines as enemies (team %d)", team);
+		}
+		provoked[5 >> 3] |= 1 << (5 & 7);
+		CHECK(glassed_ai_marines_enemy(2, 15, FALSE, provoked) == TRUE, "a Marine does not target the player who hurt one");
+		CHECK(glassed_ai_marines_enemy(15, 2, FALSE, provoked) == TRUE, "the player who hurt one is not the Marines' enemy");
+		CHECK(glassed_ai_marines_enemy(2, 14, FALSE, provoked) == FALSE &&
+			glassed_ai_marines_enemy(2, 16, FALSE, provoked) == FALSE, "the Marines turned on another player too");
+		provoked[117 >> 3] |= 1 << (117 & 7);
+		CHECK(glassed_ai_marines_enemy(2, 127, FALSE, provoked) == TRUE, "slot 117 turned not taken");
+		CHECK(glassed_ai_marines_enemy(3, 15, TRUE, provoked) == NONE, "a say in the Covenant and a player");
+		CHECK(glassed_ai_marines_enemy(3, 13, FALSE, provoked) == NONE, "a say in the Covenant and team 13");
+		CHECK(glassed_ai_marines_enemy(2, 2, TRUE, provoked) == NONE, "a say in the Marines and themselves");
+		CHECK(glassed_ai_marines_enemy(2, 1, TRUE, provoked) == NONE && glassed_ai_marines_enemy(2, 9, TRUE, provoked) == NONE,
+			"a say in the Marines and another AI team");
+		CHECK(glassed_ai_marines_enemy(2, 128, TRUE, provoked) == NONE, "a say past the players' teams");
+		CHECK(glassed_ai_marines_enemy(2, NONE, TRUE, provoked) == NONE, "a say in no team");
+		CHECK(!glassed_ai_provoked(provoked, 118) && !glassed_ai_provoked(provoked, NONE), "a slot past the bits read");
+	}
+	else CASE("marines_damage")
+	{
+		CHECK(glassed_ai_marines_damage(2, 3, 0.25f) == 0.25f, "a Marine's hit on the Covenant not a quarter (%f)",
+			glassed_ai_marines_damage(2, 3, 0.25f));
+		CHECK(glassed_ai_marines_damage(3, 2, 0.25f) == 0.25f, "the Covenant's hit on a Marine not a quarter (%f)",
+			glassed_ai_marines_damage(3, 2, 0.25f));
+		CHECK(glassed_ai_marines_damage(10, 2, 0.25f) == 1.0f && glassed_ai_marines_damage(12, 3, 0.25f) == 1.0f,
+			"a player's hit on the AI scaled");
+		CHECK(glassed_ai_marines_damage(2, 10, 0.25f) == 1.0f && glassed_ai_marines_damage(3, 11, 0.25f) == 1.0f,
+			"the AI's hit on a player scaled");
+		CHECK(glassed_ai_marines_damage(3, 3, 0.25f) == 1.0f && glassed_ai_marines_damage(2, 2, 0.25f) == 1.0f,
+			"a side's hit on its own scaled");
+		CHECK(glassed_ai_marines_damage(NONE, 2, 0.25f) == 1.0f && glassed_ai_marines_damage(2, NONE, 0.25f) == 1.0f,
+			"a hit with no team scaled");
+	}
+	else CASE("marines_start")
+	{
+		CHECK(glassed_ai_marines_start(TRUE, 29.9f, 30.0f) && glassed_ai_marines_start(TRUE, 30.0f, 30.0f),
+			"a player on the ground within the radius did not start it");
+		CHECK(!glassed_ai_marines_start(TRUE, 30.1f, 30.0f), "a player past the radius started it");
+		CHECK(!glassed_ai_marines_start(FALSE, 5.0f, 30.0f), "a player not on the ground started it");
+		CHECK(!glassed_ai_marines_start(TRUE, -1.0f, 30.0f), "no distance started it");
+	}
+	else CASE("marines_test")
+	{
+		struct glassed_ai_marines_test test;
+		struct glassed_ai_marines_test const kept = { FALSE, 77, 77, 77, 77 };
+
+		CHECK(glassed_ai_marines_test_parse("off", &test) && test.off, "off not taken");
+		CHECK(glassed_ai_marines_test_parse("1:40:160:220", &test) && !test.off && test.slot == 1 &&
+			test.watch_second == 40 && test.step_second == 160 && test.provoke_second == 220,
+			"1:40:160:220 read as %ld %ld %ld %ld", test.slot, test.watch_second, test.step_second, test.provoke_second);
+		CHECK(glassed_ai_marines_test_parse("0:30:150", &test) && test.slot == 0 && test.provoke_second == NONE,
+			"no provoke not taken as none");
+		CHECK(glassed_ai_marines_test_parse("117:0:900:900", &test) && test.slot == 117, "the bounds not taken");
+#define MARINES_REFUSED(text, what) \
+		test = kept; \
+		CHECK(!glassed_ai_marines_test_parse(text, &test) && test.slot == 77 && test.watch_second == 77, what)
+		MARINES_REFUSED("118:40:160", "slot 118 taken");
+		MARINES_REFUSED("1:40:901", "a second past 900 taken");
+		MARINES_REFUSED("1:160:40", "a step before the watch taken");
+		MARINES_REFUSED("1:40:40", "a step at the watch taken");
+		MARINES_REFUSED("1:40:160:100", "a provoke before the step taken");
+		MARINES_REFUSED("1:40:160:", "a trailing colon taken");
+		MARINES_REFUSED("1:40", "a watch with no step taken");
+		MARINES_REFUSED("1:40:160:200:5", "a fifth field taken");
+		MARINES_REFUSED("a:40:160", "a slot of letters taken");
+		MARINES_REFUSED("1: 40:160", "a space taken");
+		MARINES_REFUSED("", "nothing taken");
+		MARINES_REFUSED("Off", "Off taken");
+		CHECK(!glassed_ai_marines_test_parse(NULL, &test), "no value taken");
 	}
 	else
 		return 2;

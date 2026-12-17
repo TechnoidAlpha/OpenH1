@@ -15,7 +15,14 @@ glassed_ai.c and bots.c:
   the match's seed on the Covenant's own (as royale_vehicles.c draws its
   spots), so the game's shared random numbers do not move.
 - A bot fights a living unit no player has on the Covenant's team, and
-  only in a Glassed game whose Covenant is on.
+  only in a Glassed game whose Covenant is on; a Marine only once the
+  Marines have turned on that bot.
+- The Marines: with the Marines on, every match draws the squad they fight
+  first; they and the Covenant are not enemies until their fight starts (a
+  player on the ground near enough), they and a player not until that
+  player hurts one; a hit by either side's AI on the other's does a share
+  of its damage (the island file's ai_damage).
+- HALO_GLASSED_MARINES_TEST: off, or <slot>:<watch>:<step>[:<provoke>].
 
 Strict, so a slip in a test's start line is told and not guessed at: a
 trailing colon, a delay or kill that is not all digits, out of its range or
@@ -128,17 +135,25 @@ short glassed_ai_squads_draw(
 	unsigned long seed,
 	short listed,
 	short wanted,
+	short forced,
 	short *drawn)
 {
 	/* (the Covenant's own seed, from the match's: "covn") */
 	unsigned long squads_seed = seed ^ 0x636F766EUL;
 	short open[GLASSED_AI_SQUADS_LISTED_MAXIMUM];
 	short open_count = 0;
-	short count;
+	short count = 0;
 
 	for (; open_count < listed && open_count < GLASSED_AI_SQUADS_LISTED_MAXIMUM; open_count++)
 		open[open_count] = open_count;
-	for (count = 0; count < wanted && open_count > 0; count++)
+	/* (the forced squad first, taken out of the others; nothing of the seed
+	spent on it, so the rest come as the seed draws them) */
+	if (forced >= 0 && forced < open_count && wanted > 0)
+	{
+		drawn[count++] = forced;
+		open[forced] = open[--open_count];
+	}
+	for (; count < wanted && open_count > 0; count++)
 	{
 		short pick = seed_random_range(&squads_seed, 0, open_count);
 
@@ -152,7 +167,120 @@ boolean glassed_ai_bot_may_fight(
 	boolean covenant,
 	boolean dead,
 	long player_index,
-	long team)
+	long team,
+	boolean turned)
 {
-	return covenant && !dead && player_index == NONE && team == GLASSED_AI_TEAM_COVENANT;
+	return covenant && !dead && player_index == NONE &&
+		(team == GLASSED_AI_TEAM_COVENANT || (turned && team == GLASSED_AI_TEAM_MARINES));
+}
+
+boolean glassed_ai_provoked(
+	unsigned char const *provoked,
+	long slot)
+{
+	return slot >= 0 && slot < GLASSED_AI_TEAM_SLOTS && (provoked[slot >> 3] & (1 << (slot & 7))) != 0;
+}
+
+short glassed_ai_marines_enemy(
+	short our_team,
+	short other_team,
+	boolean fight,
+	unsigned char const *provoked)
+{
+	short player_team;
+
+	if ((our_team == GLASSED_AI_TEAM_MARINES && other_team == GLASSED_AI_TEAM_COVENANT) ||
+		(our_team == GLASSED_AI_TEAM_COVENANT && other_team == GLASSED_AI_TEAM_MARINES))
+	{
+		return fight ? TRUE : FALSE;
+	}
+	if (our_team == GLASSED_AI_TEAM_MARINES)
+		player_team = other_team;
+	else if (other_team == GLASSED_AI_TEAM_MARINES)
+		player_team = our_team;
+	else
+		return NONE;
+	if (player_team < GLASSED_AI_PLAYER_TEAM_FIRST || player_team >= GLASSED_AI_PLAYER_TEAM_FIRST + GLASSED_AI_TEAM_SLOTS)
+		return NONE;
+	return glassed_ai_provoked(provoked, player_team - GLASSED_AI_PLAYER_TEAM_FIRST) ? TRUE : FALSE;
+}
+
+real glassed_ai_marines_damage(
+	short attacker_team,
+	short victim_team,
+	real ai_damage)
+{
+	if ((attacker_team == GLASSED_AI_TEAM_MARINES && victim_team == GLASSED_AI_TEAM_COVENANT) ||
+		(attacker_team == GLASSED_AI_TEAM_COVENANT && victim_team == GLASSED_AI_TEAM_MARINES))
+	{
+		return ai_damage;
+	}
+	return 1.0f;
+}
+
+boolean glassed_ai_marines_start(
+	boolean on_ground,
+	real distance,
+	real radius)
+{
+	return on_ground && distance >= 0.0f && distance <= radius;
+}
+
+/* one field of the Marines' test: whole digits up to maximum, ended by a
+colon or the value's end (where *text is left) */
+static boolean glassed_ai_rules_field(
+	char const **text,
+	long maximum,
+	long *number)
+{
+	char field[12];
+	short length = 0;
+
+	for (; (*text)[length] && (*text)[length] != ':'; length++)
+	{
+		if (length >= (short)sizeof(field) - 1)
+			return FALSE;
+		field[length] = (*text)[length];
+	}
+	field[length] = 0;
+	*text += length;
+	return glassed_ai_rules_seconds(field, maximum, number);
+}
+
+boolean glassed_ai_marines_test_parse(
+	char const *value,
+	struct glassed_ai_marines_test *out)
+{
+	struct glassed_ai_marines_test test;
+
+	if (!value)
+		return FALSE;
+	test.off = FALSE;
+	test.provoke_second = NONE;
+	if (value[0] == 'o' && value[1] == 'f' && value[2] == 'f' && value[3] == 0)
+	{
+		test.off = TRUE;
+		test.slot = test.watch_second = test.step_second = NONE;
+		*out = test;
+		return TRUE;
+	}
+	if (!glassed_ai_rules_field(&value, GLASSED_AI_TEAM_SLOTS - 1, &test.slot) || *value++ != ':' ||
+		!glassed_ai_rules_field(&value, GLASSED_AI_MARINES_TEST_MAXIMUM_SECOND, &test.watch_second) || *value++ != ':' ||
+		!glassed_ai_rules_field(&value, GLASSED_AI_MARINES_TEST_MAXIMUM_SECOND, &test.step_second))
+	{
+		return FALSE;
+	}
+	if (*value == ':')
+	{
+		value++;
+		if (!glassed_ai_rules_field(&value, GLASSED_AI_MARINES_TEST_MAXIMUM_SECOND, &test.provoke_second))
+			return FALSE;
+	}
+	if (*value || test.watch_second >= test.step_second ||
+		(test.provoke_second != NONE && test.provoke_second < test.step_second))
+	{
+		return FALSE;
+	}
+	*out = test;
+	return TRUE;
 }

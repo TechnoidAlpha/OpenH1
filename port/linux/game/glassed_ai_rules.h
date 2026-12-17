@@ -5,7 +5,10 @@ What glassed_ai.c's two test settings may hold, and what they mean:
 HALO_GLASSED_AI_TEST (off, none, <encounter> or <encounter>:<delay>) and
 HALO_GLASSED_AI_KILL (<seconds>). Strict: a value is taken whole or not at
 all. The players' teams while the AI is on; the match's draw of the
-Covenant's squads; and which units a bot may fight. Only basic types
+Covenant's squads; and which units a bot may fight. The Marines' rules:
+who is whose enemy, the share of damage between the two sides' AI, when
+their fight starts, and the test's switch (HALO_GLASSED_MARINES_TEST). Only
+basic types
 (boolean, char, short, long, NONE), so the asset-free harness compiles it
 (tools/harness/tests/test_glassed_ai_rules.py). */
 #ifndef HALO_GLASSED_AI_RULES_H
@@ -27,8 +30,13 @@ at most (a player's team is a signed char, Slayer's team_score has 128, and
 a client takes an object's owner team in 0 to 127 alone) */
 #define GLASSED_AI_PLAYER_TEAM_FIRST 10
 #define GLASSED_AI_TEAM_SLOTS 118
-/* game.h's Covenant team */
+/* game.h's Covenant team, and its human one, the Marines' */
 #define GLASSED_AI_TEAM_COVENANT 3
+#define GLASSED_AI_TEAM_MARINES 2
+/* the Marines' turned bits, one a slot of the players' teams (10 + slot) */
+#define GLASSED_AI_PROVOKED_BYTES ((GLASSED_AI_TEAM_SLOTS + 7) / 8)
+/* the Marines' test's seconds (match seconds) */
+#define GLASSED_AI_MARINES_TEST_MAXIMUM_SECOND 900
 /* the Covenant's squads: the most the island file lists (royale.h's
 ROYALE_GLASSED_MAXIMUM_COVENANT), and how many a match draws of them */
 #define GLASSED_AI_SQUADS_LISTED_MAXIMUM 16
@@ -44,6 +52,19 @@ struct glassed_ai_test
 	long delay_seconds;
 	/* off: no AI at all, whatever the gametype says (then place is FALSE) */
 	boolean off;
+};
+
+/* HALO_GLASSED_MARINES_TEST: off (no Marines, whatever the gametype says),
+or a player's slot and three match seconds: from watch the host stands that
+player outside the fight's start radius, looking on; at step inside it; at
+provoke (NONE for none) that player's own machine hits the nearest Marine */
+struct glassed_ai_marines_test
+{
+	boolean off;
+	long slot;
+	long watch_second;
+	long step_second;
+	long provoke_second;
 };
 
 /* HALO_GLASSED_AI_TEST's value: TRUE, out filled, only for off, none,
@@ -62,9 +83,29 @@ the listed ones (fewer when fewer are listed), each from those not yet
 drawn, all as likely, written to drawn in the order drawn; returns how
 many. From the match's seed on a seed of the Covenant's own, which takes
 nothing of the game's shared random numbers */
-short glassed_ai_squads_draw(unsigned long seed, short listed, short wanted, short *drawn);
+short glassed_ai_squads_draw(unsigned long seed, short listed, short wanted, short forced, short *drawn);
+/* (with forced, a listed squad's index, NONE for none: it is drawn first,
+whatever the seed, and the rest from the others as above) */
 /* whether a bot may fight a unit: only with a Glassed game's Covenant on,
-and only a living unit no player has, on the Covenant's team */
-boolean glassed_ai_bot_may_fight(boolean covenant, boolean dead, long player_index, long team);
+and only a living unit no player has, on the Covenant's team, or on the
+Marines' when they have turned on that bot (turned) */
+boolean glassed_ai_bot_may_fight(boolean covenant, boolean dead, long player_index, long team, boolean turned);
+/* whether the Marines have turned on the player of a slot */
+boolean glassed_ai_provoked(unsigned char const *provoked, long slot);
+/* who is an enemy, the Marines' say (the Marines on): the Marines and the
+Covenant only once their fight has started; the Marines and a player's team
+(either way round) only once that player has hurt one. NONE for a pair
+they have no say in */
+short glassed_ai_marines_enemy(short our_team, short other_team, boolean fight, unsigned char const *provoked);
+/* the share of a hit's damage the Marines' rule leaves: ai_damage for a hit
+by either side's AI on the other's, the whole for any other */
+real glassed_ai_marines_damage(short attacker_team, short victim_team, real ai_damage);
+/* whether a player starts the fight: on the ground, within the radius */
+boolean glassed_ai_marines_start(boolean on_ground, real distance, real radius);
+/* HALO_GLASSED_MARINES_TEST's value: TRUE, out filled, only for off or
+<slot>:<watch>:<step>[:<provoke>] (whole numbers, the slot 0 to 117, the
+seconds up to 900, watch before step, provoke not before step); FALSE, out
+untouched, for anything else */
+boolean glassed_ai_marines_test_parse(char const *value, struct glassed_ai_marines_test *out);
 
 #endif
