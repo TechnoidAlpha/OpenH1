@@ -1881,6 +1881,10 @@ void royale_insertion_redeploy(long player_index)
 	insertion_drop_over(player_index, unit_index, &point);
 }
 
+/* (a beacon's ride) the seconds from its call to its rider's landing, and
+some: the ride itself takes about 10.5 */
+#define ROYALE_INSERTION_BEACON_RIDE_SECONDS 15.0f
+
 void royale_insertion_ride(long player_index, short reason, short beacon)
 {
 	struct insertion_player *state = insertion_player_get(player_index);
@@ -1918,15 +1922,25 @@ void royale_insertion_ride(long player_index, short reason, short beacon)
 			insertion_ride_release(held);
 		}
 	}
-	/* (a beacon the fire's next reach takes, or comes within a redeploy's
-	margin of: the ride would land its rider in the fire, so it goes where a
-	gulag winner's would) */
-	if (over_beacon && royale_beam_margin(&beacon_point, TRUE) < ROYALE_INSERTION_REDEPLOY_MARGIN)
+	/* (a beacon the fire will be at, or within a redeploy's margin of, by
+	the time the ride lands: the fire now that near it, or a surge running or
+	starting within ROYALE_INSERTION_BEACON_RIDE_SECONDS that reaches that
+	near. The ride would drop its rider in the fire, so it goes where a gulag
+	winner's would; a surge still far off leaves the beacon's ride as it is) */
+	if (over_beacon)
 	{
-		platform_log("royale insertion: slot %ld's ride passes over beacon %d (%.1f ahead of where the fire reaches), "
-			"match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), beacon,
-			royale_beam_margin(&beacon_point, TRUE), royale_match_time());
-		over_beacon = FALSE;
+		real now = royale_beam_margin(&beacon_point, FALSE);
+		real target = royale_beam_margin(&beacon_point, TRUE);
+		long ticks_to_move = royale_beam_ticks_to_move();
+
+		if (now < ROYALE_INSERTION_REDEPLOY_MARGIN || (target < ROYALE_INSERTION_REDEPLOY_MARGIN &&
+			ticks_to_move <= (long)(ROYALE_INSERTION_BEACON_RIDE_SECONDS * TICKS_PER_SECOND)))
+		{
+			platform_log("royale insertion: slot %ld's ride passes over beacon %d (the fire %.1f from it, %.1f at the "
+				"surge's end, %ld ticks to it), match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), beacon, now,
+				target, ticks_to_move, royale_match_time());
+			over_beacon = FALSE;
+		}
 	}
 	/* (the spot as a redeploy's, the same draws; a beacon's draws nothing) */
 	if (over_beacon)
