@@ -166,7 +166,6 @@ fight waits */
 /* (the Marines' test) how far outside the start radius the watcher stands,
 and how far inside it the step is */
 #define GLASSED_AI_TEST_WATCH_OUTSIDE 12.0f
-#define GLASSED_AI_TEST_WATCH_LAND 1.0f
 #define GLASSED_AI_TEST_STEP_INSIDE 5.0f
 
 static struct
@@ -1236,29 +1235,6 @@ static boolean glassed_ai_ground(
 	return TRUE;
 }
 
-/* (the test) where it stands a player to watch: GLASSED_AI_TEST_WATCH_OUTSIDE
-past the radius from the middle, west, north, east or south, the first of
-them on land (ground above GLASSED_AI_TEST_WATCH_LAND: west alone is out to
-sea once the radius is 40) */
-static boolean glassed_ai_test_watch_point(
-	real radius,
-	real_point3d *point)
-{
-	static real const ways[4][2] = { { -1.0f, 0.0f }, { 0.0f, 1.0f }, { 1.0f, 0.0f }, { 0.0f, -1.0f } };
-	real out = radius + GLASSED_AI_TEST_WATCH_OUTSIDE;
-	short way;
-
-	for (way = 0; way < 4; way++)
-	{
-		if (glassed_ai_ground(glassed_ai.middle.x + ways[way][0] * out, glassed_ai.middle.y + ways[way][1] * out, 100.0f,
-			point) && point->z >= GLASSED_AI_TEST_WATCH_LAND)
-		{
-			return TRUE;
-		}
-	}
-	return FALSE;
-}
-
 /* the nearest living Marine to a point but the one left out, NONE for
 none */
 static long glassed_ai_nearest_marine(
@@ -1423,8 +1399,8 @@ static void glassed_ai_marines_test_second(
 			{
 				short awake[2], count[2];
 
-				if (glassed_ai_test_watch_point(radius, &point) && glassed_ai_test_stand(player, &point) &&
-					!glassed_ai.test_watch_told)
+				if (glassed_ai_ground(glassed_ai.middle.x - (radius + GLASSED_AI_TEST_WATCH_OUTSIDE), glassed_ai.middle.y,
+					100.0f, &point) && glassed_ai_test_stand(player, &point) && !glassed_ai.test_watch_told)
 				{
 					platform_log("glassed ai: t%ld the test stands player %ld at (%.2f %.2f %.2f), %.1f from the middle,"
 						" outside the radius", royale_match_time(), test->slot, point.x, point.y, point.z,
