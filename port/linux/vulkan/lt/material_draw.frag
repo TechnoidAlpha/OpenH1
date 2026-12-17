@@ -1471,7 +1471,7 @@ void main()
         vec3 base_macro = pow(clamp(base_s0.rgb, 0.0, 1.0), vec3(2.2));
         vec3 terr_src = max(m.diffuse, vec3(0.0));
         if ((env_bits & 48u) != 0u)
-            terr_src = mix(terr_src, base_macro, terr_biome == 1 ? 0.78 : 0.45);
+            terr_src = mix(terr_src, base_macro, terr_biome == 1 ? 0.78 : 0.85);
         vec3 terr_diff, terr_n, terr_f0, terr_f90;
         float terr_rough;
         terrain_pbr_eval(2, terr_biome, world_position, env_surface, env_surface,

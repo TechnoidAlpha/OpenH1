@@ -12268,9 +12268,13 @@ static int rt_terrain_upload_prototypes(uint32_t biome)
 	rt.clutter_proto_biome = biome;
 	rt.clutter_protos_uploaded = 1;
 	host_logf(HOST_LOG_INFO,
-		"vulkan: terrain clutter prototypes built once (biome=%u): %u protos, %u tris, %u verts, %.2f MB HitTable",
+		"vulkan: terrain clutter prototypes built once (biome=%u): %u protos, %u tris, %u verts, %.2f MB HitTable (p0_rg=0x%08x p0_bk=0x%08x p6_rg=0x%08x p6_bk=0x%08x)",
 		biome, XGPU_TERRAIN_CLUTTER_PROTO_COUNT, total_tris, total_verts,
-		(double)total_words * 4.0 / (1024.0 * 1024.0));
+		(double)total_words * 4.0 / (1024.0 * 1024.0),
+		protos[0].vertex_count ? protos[0].attrs[0].lightmap_uv : 0u,
+		protos[0].vertex_count ? protos[0].attrs[0].flags : 0u,
+		protos[6].vertex_count ? protos[6].attrs[0].lightmap_uv : 0u,
+		protos[6].vertex_count ? protos[6].attrs[0].flags : 0u);
 	return 1;
 }
 
