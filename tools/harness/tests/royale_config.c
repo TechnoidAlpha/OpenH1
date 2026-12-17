@@ -196,11 +196,13 @@ Marines, 2898e9989's: hashed so; a file with no Marines must hash so still */
 #define MARINES_DAMAGE "ai_damage = 0.25\n"
 #define MARINES_KEYS MARINES_ENCOUNTER MARINES_COVENANT MARINES_RADIUS MARINES_DAMAGE
 
-/* Glassed's shipped b30 up to its Marines, with extra appended */
+/* Glassed's shipped b30 up to its Marines, its beacons taken out (the
+squads' hash was pinned on the file before it placed any), with extra
+appended */
 static char const *b30_before_marines(char const *extra)
 {
 	static char text[64 * 1024];
-	char const *base = b30_text(TRUE);
+	char const *base = b30_without_beacons();
 	char const *marines = base ? strstr(base, "\n[[marines]]") : NULL;
 	int length = marines ? (int)(marines - base + 1) : 0;
 
