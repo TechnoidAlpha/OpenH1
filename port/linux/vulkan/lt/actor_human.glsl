@@ -422,13 +422,17 @@ void human_pbr_eval(
     vec2 fw_q = fw_uv * chart_sz;
 
     // Shared Nyquist-filtered UV noise octaves (pose-invariant!).
+    // Skip high-frequency pores/fiber gradient octaves beyond ~6 m footprint (where the
+    // baked Toksvig-filtered normal + ORM mip chain already carries exact filtered energy).
+    float uv_fp = max(length(duv_dx), length(duv_dy));
+    bool near_detail = (quality >= 2) && (uv_fp < 0.0055);
     float macro_age = hum_vnoise(aUV * 7.5 + vec2(2.3, 5.7), fw_uv * 7.5);
     float age       = hum_vnoise(aUV * 22.0 + vec2(11.4, 3.1), fw_uv * 22.0);
     float breakup   = hum_vnoise(aUV * 68.0 + vec2(5.2, 19.8), fw_uv * 68.0);
-    vec3 fiber_g    = (quality >= 2) ? hum_vnoise_g(aUV * 195.0 + vec2(17.9, 8.4), fw_uv * 195.0)
-                                     : vec3(hum_vnoise(aUV * 195.0 + vec2(17.9, 8.4), fw_uv * 195.0), 0.0, 0.0);
-    vec3 pores_g    = (quality >= 2) ? hum_vnoise_g(aUV * 460.0 + vec2(31.2, 14.6), fw_uv * 460.0)
-                                     : vec3(0.0);
+    vec3 fiber_g    = near_detail ? hum_vnoise_g(aUV * 195.0 + vec2(17.9, 8.4), fw_uv * 195.0)
+                                  : vec3(hum_vnoise(aUV * 195.0 + vec2(17.9, 8.4), fw_uv * 195.0), 0.0, 0.0);
+    vec3 pores_g    = near_detail ? hum_vnoise_g(aUV * 460.0 + vec2(31.2, 14.6), fw_uv * 460.0)
+                                  : vec3(0.0);
     float grit = 0.28 * pores_g.x + 0.36 * fiber_g.x + 0.42 * breakup + 0.34 * age;
 
     vec3 albedo = raw_diff;
@@ -1205,13 +1209,16 @@ void human_pbr_eval(
     // Fold clearcoat, Charlie cloth nap, and warm skin grazing into GGX outputs
     hum_fold_surface(coat_amt, nap_amt, skin_lobe, rough, f0, f90);
 
-    // Apply tangent-space micro-normal safely (skipped on coarse secondary diffuse bounces)
+    // Apply tangent-space micro-normal safely (attenuated when baked Track 4 normal already
+    // bent base_n so macro bevels never double-stack, and skipped beyond ~6 m footprint).
     vec3 out_n = n;
-    if (quality >= 2 && dot(slope_tb, slope_tb) > 1.0e-8)
+    if (near_detail && dot(slope_tb, slope_tb) > 1.0e-8)
     {
+        float baked_bend = length(n - fn);
+        float slope_gain = mix(1.0, 0.35, smoothstep(0.015, 0.08, baked_bend));
         vec3 T, B;
         human_ortho_tb(n, grad_u, grad_v, T, B);
-        vec3 pert = T * slope_tb.x + B * slope_tb.y;
+        vec3 pert = (T * slope_tb.x + B * slope_tb.y) * slope_gain;
         float plen = length(pert);
         if (plen > 0.45)
             pert *= 0.45 / plen;
@@ -1227,5 +1234,126 @@ void human_pbr_eval(
     out_f0 = clamp(f0, vec3(0.0), vec3(1.0));
     out_f90 = clamp(f90, vec3(0.0), vec3(1.0));
 }
+
+// ---------- Pillar #1B Fast Baked-Texture Path (2-tap Toksvig-filtered ORM + Normal)
+// Consumes Track 4 load-time baked Human normal/ORM maps (lt2_surface_bake_human.comp +
+// lt2_surface_mip_toksvig.comp). Keeps close-up micro-weave & pores crisp at < 6 m in
+// primary shade while letting distant primary pixels (>= 6 m) and secondary RT read the
+// Toksvig-filtered baked maps in 2 texture taps with zero procedural tree overhead.
+
+vec2 human_closeup_micro_slope(int part_profile, vec2 aUV, vec2 fw_uv, float close_w)
+{
+    if (close_w <= 1.0e-3)
+        return vec2(0.0);
+    vec2 micro = vec2(0.0);
+    vec3 fiber_g = hum_vnoise_g(aUV * 195.0 + vec2(17.9, 8.4), fw_uv * 195.0);
+    vec3 pores_g = hum_vnoise_g(aUV * 460.0 + vec2(31.2, 14.6), fw_uv * 460.0);
+    micro = fiber_g.yz * 0.028 + pores_g.yz * 0.018;
+    if (part_profile == HUMAN_PROF_PILOT_BODY || part_profile == HUMAN_PROF_CREW_BODY ||
+        part_profile == HUMAN_PROF_FIELD_BODY || part_profile == HUMAN_PROF_MARINE_ARMS ||
+        part_profile == HUMAN_PROF_MARINE_LEGS || part_profile == HUMAN_PROF_MARINE_TORSO)
+    {
+        float atten_tw = 1.0 - smoothstep(0.30, 1.05, length(fw_uv * 512.0) * 0.55);
+        vec2 weave_p = aUV * 512.0 * 3.14159;
+        vec2 twill_s = vec2(cos(weave_p.x + weave_p.y * 0.56), -sin(weave_p.y - weave_p.x * 0.48));
+        micro += twill_s * (0.024 * atten_tw);
+    }
+    return micro * close_w;
+}
+
+void human_pbr_eval_from_maps(
+    vec4 baked_orm, vec3 baked_n_world,
+    int part_profile, int quality, float cam_dist,
+    vec2 uv, vec2 duv_dx, vec2 duv_dy,
+    vec3 raw_diffuse, vec3 in_emission,
+    vec3 face_n, vec3 grad_u, vec3 grad_v,
+    out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
+    out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    vec3 fn = (dot(face_n, face_n) > 1.0e-8) ? normalize(face_n) : vec3(0.0, 0.0, 1.0);
+    vec3 n = (dot(baked_n_world, baked_n_world) > 1.0e-8) ? normalize(baked_n_world) : fn;
+    if (dot(n, fn) < 0.0)
+        n = fn;
+
+    float ao = clamp(baked_orm.r, 0.08, 1.0);
+    float rough = clamp(baked_orm.g, 0.06, 0.95);
+    float metal = clamp(baked_orm.b, 0.0, 1.0);
+    float albedo_mod = mix(0.25, 1.75, clamp(baked_orm.a, 0.0, 1.0));
+    vec3 base_col = max(raw_diffuse, vec3(0.0)) * albedo_mod;
+
+    float spec_ao = mix(1.0, ao, 0.55);
+    float graz_ao = mix(1.0, ao, 0.45);
+    float smooth_diel = 1.0 - smoothstep(0.16, 0.50, rough);
+    vec3 diel_f0 = mix(vec3(0.020, 0.022, 0.025), vec3(0.036, 0.040, 0.044), smooth_diel);
+    vec3 diel_f90 = mix(vec3(0.14, 0.15, 0.17), vec3(0.92, 0.94, 0.96), smooth_diel);
+    float base_max = max(base_col.r, max(base_col.g, base_col.b));
+    float base_min = min(base_col.r, min(base_col.g, base_col.b));
+    float chroma = base_max - base_min;
+    float f0_tint = clamp(0.32 + 0.50 * smoothstep(0.45, 0.90, metal) *
+        max(smoothstep(0.38, 0.72, base_max), smoothstep(0.06, 0.22, chroma)), 0.32, 0.86);
+    vec3 tinted_f0 = clamp(base_col * 1.25 + vec3(0.14), vec3(0.24), vec3(0.92));
+    vec3 metal_f0 = mix(vec3(0.36, 0.38, 0.42), tinted_f0, f0_tint);
+    vec3 metal_graz = mix(vec3(0.82, 0.85, 0.88), mix(vec3(0.94), tinted_f0, 0.30), smoothstep(0.55, 0.92, metal));
+    float metal_w = smoothstep(0.02, 0.22, metal);
+
+    vec3 out_n = n;
+    // Keep close-up micro-weave crisp at < 6 m in primary shade only
+    if (quality >= 2 && cam_dist < 6.0)
+    {
+        float close_w = smoothstep(6.0, 2.0, cam_dist);
+        vec2 micro_slope = human_closeup_micro_slope(part_profile, fract(uv), abs(duv_dx) + abs(duv_dy), close_w);
+        if (dot(micro_slope, micro_slope) > 1.0e-8)
+        {
+            vec3 T, B;
+            human_ortho_tb(n, grad_u, grad_v, T, B);
+            vec3 pert = T * micro_slope.x + B * micro_slope.y;
+            float plen = length(pert);
+            if (plen > 0.28)
+                pert *= 0.28 / plen;
+            out_n = normalize(n + pert);
+            if (dot(out_n, fn) < 0.08)
+                out_n = normalize(mix(fn, out_n, 0.45));
+        }
+    }
+
+    vec3 em = max(in_emission, vec3(0.0));
+    if (any(greaterThan(em, vec3(0.0))))
+        em *= mix(0.45, 1.25, ao);
+
+    out_diffuse = max(base_col * (1.0 - metal * 0.65) * ao, vec3(0.0));
+    out_emission = em;
+    out_normal = out_n;
+    out_roughness = rough;
+    out_f0 = clamp(mix(diel_f0, metal_f0, metal * metal) * spec_ao, vec3(0.0), vec3(1.0));
+    out_f90 = clamp(mix(diel_f90, metal_graz, metal_w) * graz_ao, vec3(0.0), vec3(1.0));
+}
+
+#ifdef HIT_TEXTURES
+bool human_pbr_eval_baked(
+    uint norm_slot, uint orm_slot,
+    int part_profile, int quality, float cam_dist,
+    vec2 uv, vec2 duv_dx, vec2 duv_dy,
+    vec3 raw_diffuse, vec3 in_emission,
+    vec3 face_n, vec3 grad_u, vec3 grad_v, mat3 tbn,
+    out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
+    out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    if (norm_slot == 0u || orm_slot == 0u || norm_slot >= HIT_TEXTURES || orm_slot >= HIT_TEXTURES)
+        return false;
+    vec4 baked_orm = textureGrad(hit_textures[nonuniformEXT(orm_slot)], uv, duv_dx, duv_dy);
+    vec3 baked_n = face_n;
+    if (quality >= 2 || cam_dist < 18.0)
+    {
+        vec3 n_rgb = textureGrad(hit_textures[nonuniformEXT(norm_slot)], uv, duv_dx, duv_dy).rgb;
+        vec3 t = (n_rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+        vec3 p = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
+        baked_n = dot(p, p) > 1.0e-8 ? normalize(p) : face_n;
+    }
+    human_pbr_eval_from_maps(baked_orm, baked_n, part_profile, quality, cam_dist,
+        uv, duv_dx, duv_dy, raw_diffuse, in_emission, face_n, grad_u, grad_v,
+        out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90);
+    return true;
+}
+#endif
 
 #endif // ACTOR_HUMAN_GLSL

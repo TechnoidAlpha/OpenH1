@@ -1,6 +1,8 @@
-// True Multi-Stage NVIDIA Hardware SER Model Closest-Hit Stage:
-// Independent register budget (PBR_EVAL_MODEL_ONLY + hit_skinned + wf_shade_secondary_vertex — zero
-// BVH traversal) invoked in hardware-reordered mat_id-coherent warps.
+// True Multi-Stage NVIDIA Hardware SER Model Closest-Hit Stage (Lean Pillar #1B):
+// Independent register budget (PBR_EVAL_MODEL_ONLY + PBR_EVAL_NO_SCENERY + hit_skinned +
+// wf_shade_secondary_vertex — zero BVH traversal, zero inline procedural scenery/actor trees;
+// samples canonical PbrMaterial + Track 4 baked Toksvig synth_norm_slot / synth_orm_slot maps)
+// invoked in hardware-reordered mat_id-coherent warps.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_tracing : require
@@ -37,8 +39,8 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 
 #include "material.glsl"
 #define PBR_EVAL_MODEL_ONLY
+#define PBR_EVAL_NO_SCENERY
 #define PBR_EVAL_NO_RELIEF
-#define SCENERY_DISPATCH_SECONDARY
 #include "pt_eval_pbr.glsl"
 
 layout(location = 0) rayPayloadInEXT SerPayload payload;
@@ -113,8 +115,6 @@ void main()
     ctx.mat_id = material;
     ctx.is_primary = false;
     ctx.is_specular_path = specular_path;
-    ctx.has_local = true;
-    ctx.to_world = gl_ObjectToWorldEXT;
     ctx.st = st;
     ctx.dst_dx = dx;
     ctx.dst_dy = dy;
@@ -126,11 +126,12 @@ void main()
     ctx.view_dir = -dir;
     ctx.cone_width = wide;
     ctx.frame_at = pass.owners.y;
+    uint pbr_hdr = pbr_mat_header(material);
     if ((pbr_mat_flags(material) & PBR_MAT_INSTANCE_TINT) != 0u)
         ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
     else
     {
-        uint pbr_dom = (pbr_mat_header(material) >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
+        uint pbr_dom = (pbr_hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
         if (pbr_dom == PBR_DOMAIN_SOSO || pbr_dom == PBR_DOMAIN_SENV_ON_MODEL)
             instance_colours(pass.owners.z, h_instance, material, ctx.inst_si, ctx.inst_cc);
     }
@@ -152,7 +153,7 @@ void main()
     v.cone = vec2(wide, 0.0);
     v.triangle = structure ? (c.primitive + (c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u)) :
         LT2_BAKE_NO_TRIANGLE;
-    v.foliage = surf.foliage;
+    v.foliage = surf.foliage || (((pbr_hdr >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK) == 9u);
 
     if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
         (own.seed.w & WF_FLAG_SHARC) != 0u)

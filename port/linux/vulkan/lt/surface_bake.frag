@@ -6,7 +6,7 @@
 // original Xbox source bitmaps + optional generic mesh dihedral convex/cavity edge mask,
 // cached in VRAM for the session.
 //
-// MRT Outputs (RGBA8):
+// MRT Outputs (out_normal: RGBA16F, out_orm: RGBA8; mip chain filtered via lt2_surface_mip_toksvig.comp):
 //   location 0 (out_normal): tangent-space normal encoded as (n * 127 + 128) / 255,
 //                            matching material_draw.frag's model_mapped_normal():
 //                              n_world = normalize(T * t.x - B * t.y + N * t.z)

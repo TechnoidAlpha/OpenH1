@@ -1,0 +1,81 @@
+// LT2_SURFACE_MIP_TOKSVIG.COMP
+//
+// Track 4 — Toksvig Normal-Variance Mipmap Filter (Pillar #1B):
+// Downsamples a synthesized tangent-space normal map (RGBA16F) and physical PBR ORM map
+// (RGBA8: R=AO, G=roughness, B=metallic, A=albedo_mod) from mip L -> L+1 using exact
+// physical Toksvig normal-variance roughness broadening:
+//   avg_n       = 0.25 * sum(decode(n_i))
+//   len         = clamp(length(avg_n), 0.001, 1.0)
+//   toksvig_var = max((1.0 - len) / max(len, 0.05), 0.0)
+//   rough_out   = sqrt(clamp(rough_avg^2 + toksvig_var, 0.001, 1.0))
+// Preserves full close-up normal crispness at mip 0 with zero distant specular shimmer.
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D src_normal;
+layout(set = 0, binding = 1, rgba8)   uniform readonly image2D src_orm;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dst_normal;
+layout(set = 0, binding = 3, rgba8)   uniform writeonly image2D dst_orm;
+
+layout(push_constant) uniform Push
+{
+    ivec4 dims; // x = src_w, y = src_h, z = dst_w, w = dst_h
+} pc;
+
+vec3 decode_normal(vec3 enc)
+{
+    vec3 n = (enc * 255.0 - vec3(128.0)) / vec3(127.0);
+    float l2 = dot(n, n);
+    return (l2 > 1.0e-6) ? (n * inversesqrt(l2)) : vec3(0.0, 0.0, 1.0);
+}
+
+vec3 encode_normal(vec3 n)
+{
+    return clamp((n * 127.0 + vec3(128.0)) / 255.0, vec3(0.0), vec3(1.0));
+}
+
+void main()
+{
+    ivec2 dst_xy = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dst_sz = pc.dims.zw;
+    if (dst_xy.x >= dst_sz.x || dst_xy.y >= dst_sz.y)
+        return;
+
+    ivec2 src_max = max(pc.dims.xy - ivec2(1), ivec2(0));
+    ivec2 base = dst_xy * 2;
+    ivec2 p00 = min(base + ivec2(0, 0), src_max);
+    ivec2 p10 = min(base + ivec2(1, 0), src_max);
+    ivec2 p01 = min(base + ivec2(0, 1), src_max);
+    ivec2 p11 = min(base + ivec2(1, 1), src_max);
+
+    vec4 s0 = imageLoad(src_normal, p00);
+    vec4 s1 = imageLoad(src_normal, p10);
+    vec4 s2 = imageLoad(src_normal, p01);
+    vec4 s3 = imageLoad(src_normal, p11);
+
+    vec4 o0 = imageLoad(src_orm, p00);
+    vec4 o1 = imageLoad(src_orm, p10);
+    vec4 o2 = imageLoad(src_orm, p01);
+    vec4 o3 = imageLoad(src_orm, p11);
+
+    vec3 avg_n = 0.25 * (decode_normal(s0.rgb) + decode_normal(s1.rgb) +
+                         decode_normal(s2.rgb) + decode_normal(s3.rgb));
+    float len = clamp(length(avg_n), 0.001, 1.0);
+    vec3 out_n = (len > 0.002) ? (avg_n / len) : vec3(0.0, 0.0, 1.0);
+    float out_h = 0.25 * (s0.a + s1.a + s2.a + s3.a);
+
+    float toksvig_var = max((1.0 - len) / max(len, 0.05), 0.0);
+    float rough_avg = 0.25 * (o0.g + o1.g + o2.g + o3.g);
+    float rough_out = sqrt(clamp(rough_avg * rough_avg + toksvig_var, 0.001, 1.0));
+
+    float ao_out = 0.25 * (o0.r + o1.r + o2.r + o3.r);
+    float metal_out = 0.25 * (o0.b + o1.b + o2.b + o3.b);
+    float alb_mod_out = 0.25 * (o0.a + o1.a + o2.a + o3.a);
+
+    imageStore(dst_normal, dst_xy, vec4(encode_normal(out_n), clamp(out_h, 0.0, 1.0)));
+    imageStore(dst_orm, dst_xy, vec4(clamp(ao_out, 0.0, 1.0),
+                                     clamp(rough_out, 0.0, 1.0),
+                                     clamp(metal_out, 0.0, 1.0),
+                                     clamp(alb_mod_out, 0.0, 1.0)));
+}

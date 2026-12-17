@@ -1,12 +1,14 @@
 /*
 XGPU_VULKAN_SURFACE_SYNTH.H
 
-Track 4 — Unified GPU PBR Surface Derivation Layer:
+Track 4 — Unified GPU PBR Surface Derivation Layer (Pillar #1B):
 Data-driven registry, generic mesh dihedral convex/cavity edge-mask extractor,
+Toksvig normal-variance mipmap chain generator (lt2_surface_mip_toksvig.comp),
+load-time procedural Human UV-chart PBR baker (lt2_surface_bake_human.comp),
 and GPU bake cache that synthesizes mipmapped tangent-space normal (+ micro-height)
 and physical PBR ORM (+ tint-safe albedo modulation) maps from verified retail
-Xbox bitmaps, bound directly into material_draw.frag's existing NORMAL_MAP
-(binding 4) and ORM_MAP (binding 5) slots in PT mode.
+Xbox bitmaps, bound directly into material_draw.frag's NORMAL_MAP/ORM_MAP slots
+and canonical PbrMaterial bindless slots (synth_norm_slot / synth_orm_slot).
 */
 
 #ifndef __HALO_LINUX_XGPU_VULKAN_SURFACE_SYNTH_H
@@ -92,7 +94,10 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	void (*before_bake)(void),
 	struct xgpu_surface_synth_result *out);
 
-/* Advance the LRU frame counter (called once per frame). */
+#define XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE 1024u
+
+/* Advance the LRU frame counter and run bounded load-time Human PBR baking once
+ * per scenery_gen (called once per frame on the render thread). */
 void xgpu_vulkan_surface_synth_frame(uint64_t frame);
 
 /* Free all cached synthesized textures (called on map unload / device reset / shader reload). */

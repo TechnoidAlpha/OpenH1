@@ -79,11 +79,19 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            # (GPU bone interpolation for skinned meshes: xgpu_vulkan_rt.c's rt_skin)
            ("lt_rt_bone_interp_spirv", "rt_bone_interp.comp", [])]
 # (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag, .comp and .vert, found
-# by name so that a lane adds a kernel without editing this list; includes lt2_smaa_*.comp for tile-culled compute SMAA;
+# by name so that a lane adds a kernel without editing this list; includes lt2_smaa_*.comp for tile-culled compute SMAA
+# and Track 4 Pillar #1B surface synth compute kernels lt2_surface_mip_toksvig.comp & lt2_surface_bake_human.comp;
 # built in as lt2_kernels[], which xgpu_vulkan_lt2_kernel looks up by its source's name)
 RT_SUFFIXES = (".rgen", ".rchit", ".rahit", ".rmiss")
+SURFACE_SYNTH_LT2_KERNELS = (
+    ("lt2_surface_mip_toksvig_comp_spirv", "lt2_surface_mip_toksvig.comp", []),
+    ("lt2_surface_bake_human_comp_spirv", "lt2_surface_bake_human.comp", []),
+)
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
                for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".vert", *RT_SUFFIXES)]
+for _synth_entry in SURFACE_SYNTH_LT2_KERNELS:
+    if _synth_entry not in LT2_KERNELS:
+        LT2_KERNELS.append(_synth_entry)
 LT2_KERNELS.extend([("lt2_pt_wf_trace_posfetch_comp_spirv", "lt2_pt_wf_trace.comp", ["LT_POS_FETCH"]),
                     ("lt2_pt_wf_di_shade_unified_decoupled_comp_spirv", "lt2_pt_wf_di_shade_unified.comp", ["WF_DECOUPLED_VIS"])])
 # (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
