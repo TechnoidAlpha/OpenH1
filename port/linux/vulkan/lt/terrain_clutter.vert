@@ -16,7 +16,9 @@ layout(set = 0, binding = 0, std140) uniform ClutterConstants
     vec4 cam_eye_time;      // xyz = live camera eye (world), w = monotonic elapsed time (seconds)
     vec4 bend_spheres[4];   // xyz = world center (ground-truth wheels/feet/hover jets), w = radius (0 = off)
     vec4 fade_params;       // x = biome wind amplitude, yzw = reserved
-    vec4 surface_sim_meta;  // xy = clipmap origin_xy (wu), z = inv_extent (1/40), w = mode/active (1.0 = grass)
+    vec4 trail_meta;        // x = active persistent trail stamp count [0..64]
+    vec4 trail_pos[64];     // xyz = world position, w = radius (wu)
+    vec4 trail_dir[64];     // xy = unit travel dir, z = strength [0..1], w = 1 if radial blast/boot
 } cc;
 
 layout(set = 0, binding = 1, std140) uniform Draw
@@ -31,10 +33,6 @@ layout(set = 4, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
 } table;
-
-// Persistent GPU Surface Interaction Clipmap (512x513 RGBA16F; rows 0..511 = data, row 512 = metadata).
-// Bound in hit set (set 4, binding 5) with a 1x1 black dummy fallback whenever inactive.
-layout(set = 4, binding = 5) uniform sampler2D surface_sim;
 
 invariant gl_Position;
 
@@ -145,44 +143,41 @@ void main()
         lpos.z *= grow;
         lpos.xy *= mix(is_grass ? 0.45 : 0.35, 1.0, grow);
 
-        // Persistent GPU Grass Trail Clipmap (Warthog tire ruts, Ghost hover wakes, Spartan boot trails,
-        // grenade blast craters). Sampled at instance world XY with smooth 0..0.08 border fade and
-        // strict v-clamping inside [0.5/513, 511.5/513] so row y=512 metadata is NEVER sampled.
+        // Persistent World-Space Physics Grass Trails (Warthog 4-tire ruts, Ghost hover-jets,
+        // Spartan boot paths, grenade blast craters) via L1-cached UBO stamp ring — zero VkPipelineLayout changes.
         vec2 sim_bend = vec2(0.0);
         float sim_flatten = 0.0;
         float h = clamp(uv.x, 0.0, 1.0);
         float h_w = h * (0.45 + 0.55 * h);
         float grown_lz = lpos.z;
-        if (is_grass && cc.surface_sim_meta.w > 0.5 && cc.surface_sim_meta.w < 1.5 && cc.surface_sim_meta.z > 0.0)
+        int n_trails = min(int(cc.trail_meta.x + 0.5), 64);
+        if (is_grass && n_trails > 0)
         {
-            vec2 sim_uv = (inst_pos.xy - cc.surface_sim_meta.xy) * cc.surface_sim_meta.z;
-            if (all(greaterThanEqual(sim_uv, vec2(0.0))) && all(lessThanEqual(sim_uv, vec2(1.0))))
+            for (int ti = 0; ti < n_trails; ++ti)
             {
-                vec2 bd = min(sim_uv, vec2(1.0) - sim_uv);
-                float bt = clamp(min(bd.x, bd.y) * (1.0 / 0.08), 0.0, 1.0);
-                float bw = bt * bt * bt * (bt * (bt * 6.0 - 15.0) + 10.0);
-                if (bw > 1.0e-4)
+                vec4 tp = cc.trail_pos[ti];
+                vec4 td = cc.trail_dir[ti];
+                vec2 dv = inst_pos.xy - tp.xy;
+                float r = tp.w;
+                float d2 = dot(dv, dv);
+                if (d2 < r * r && abs(inst_pos.z - tp.z) < 1.35)
                 {
-                    // C1 Hermite-filtered sample strictly inside data rows [0..511]
-                    vec2 tc = clamp(sim_uv * 512.0 - 0.5, vec2(0.0), vec2(511.0));
-                    vec2 ti = floor(tc);
-                    vec2 tf = tc - ti;
-                    vec2 ts = tf * tf * (3.0 - 2.0 * tf);
-                    vec2 loc = (ti + ts + 0.5) * (1.0 / 512.0);
-                    vec2 tex_uv = vec2(
-                        clamp(loc.x, 0.5 / 512.0, 511.5 / 512.0),
-                        clamp(loc.y * (512.0 / 513.0), 0.5 / 513.0, 511.5 / 513.0));
-                    vec4 sim = textureLod(surface_sim, tex_uv, 0.0);
-                    if (!any(isnan(sim)) && !any(isinf(sim)))
+                    float d = sqrt(d2);
+                    float w = 1.0 - d / max(r, 1.0e-4);
+                    w = w * w * (3.0 - 2.0 * w) * td.z;
+                    if (w > 1.0e-4)
                     {
-                        sim_flatten = clamp(sim.z * bw, 0.0, 1.0);
-                        sim_bend = sim.xy * bw;
-                        float blen = length(sim_bend);
-                        if (blen > 1.0)
-                            sim_bend /= blen;
+                        sim_flatten = max(sim_flatten, w);
+                        vec2 out_dir = (d > 1.0e-4) ? (dv / d) : vec2(1.0, 0.0);
+                        vec2 bdir = (td.w > 0.5) ? out_dir : normalize(td.xy + 0.35 * out_dir + vec2(1.0e-5, 0.0));
+                        sim_bend += bdir * w;
                     }
                 }
             }
+            sim_flatten = clamp(sim_flatten, 0.0, 1.0);
+            float blen = length(sim_bend);
+            if (blen > 1.0)
+                sim_bend /= blen;
             if (sim_flatten > 1.0e-3 && h_w > 1.0e-5)
                 lpos.z *= mix(1.0, 0.24, sim_flatten * h_w);
         }

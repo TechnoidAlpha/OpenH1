@@ -270,7 +270,12 @@ int xgpu_vulkan_terrain_update_instances(const float eye[3], const float cam_fwd
 
 /* Live per-frame camera eye & up to 4 dynamic grass-bending spheres (player boots + up to 3 nearest
  * moving vehicles/bipeds) populated by xgpu_vulkan_rt.c for terrain_clutter.vert. */
+#define XGPU_TERRAIN_CLUTTER_TRAIL_MAX 64u
 void xgpu_vulkan_rt_clutter_frame_info(float out_eye[3], float out_bend_spheres[4][4]);
+/* Persistent world-space grass trail stamps (Warthog tire ruts, Ghost hover-jets, boots, blasts)
+ * driven from ground-truth physics agents (xgpu_vulkan_sim_world_get) with zero VkPipelineLayout changes. */
+uint32_t xgpu_vulkan_rt_clutter_trails(float out_pos[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4],
+	float out_dir[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4]);
 
 /* Mode 0 query: returns terrain shader group index [0..XGPU_TERRAIN_MAX_GROUPS-1] or -1 if not displaced terrain. */
 int xgpu_vulkan_terrain_group_for_material(uint32_t material_index, struct xgpu_terrain_draw_group *out);

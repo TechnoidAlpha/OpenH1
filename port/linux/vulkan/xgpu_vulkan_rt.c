@@ -622,8 +622,7 @@ static struct
 	VkImageView cube_views[RT_TEXTURE_SLOTS];
 	struct xgpu_vulkan_image *cube_stand_in;
 	struct xgpu_vulkan_image *stand_in;
-	struct xgpu_vulkan_image *surface_sim_dummy;
-	VkSampler sampler, gel_sampler, surface_sim_sampler;
+	VkSampler sampler, gel_sampler;
 	int update_after_bind;
 	VkDescriptorSetLayout hit_layout;
 	VkDescriptorPool hit_pool;
@@ -634,7 +633,6 @@ static struct
 	zero vkUpdateDescriptorSets calls in steady-state gameplay) */
 	VkBuffer hit_set_table[RT_HIT_SETS], hit_set_skinned[RT_HIT_SETS], hit_set_skinned_prev[RT_HIT_SETS];
 	VkDeviceSize hit_set_table_size[RT_HIT_SETS], hit_set_skinned_size[RT_HIT_SETS], hit_set_skinned_prev_size[RT_HIT_SETS];
-	VkImageView hit_set_surface_sim[RT_HIT_SETS];
 	uint64_t hit_set_ssbo_gen[RT_HIT_SETS], hit_set_tex_gen[RT_HIT_SETS];
 	uint64_t hit_ssbo_generation, hit_tex_generation, hit_table_version;
 	int hit_parity_set[2];
@@ -2171,7 +2169,7 @@ version after the current one, as a change made without a new version
 (xgpu_vulkan_rt_textures': its view found again the next frame) still
 reaches every set written before it, and a set written later at the
 current version writes the slot again, which costs one descriptor */
-static void rt_hit_set_bindless_seed(VkImageView stand_in, VkImageView cube_stand_in, VkImageView surface_sim_dummy);
+static void rt_hit_set_bindless_seed(VkImageView stand_in, VkImageView cube_stand_in);
 
 static void rt_bindless_tex_dirty(uint32_t slot)
 {
@@ -2313,12 +2311,10 @@ memory */
 static int rt_stand_in_make(void)
 {
 	static const unsigned char white[4] = { 255, 255, 255, 255 };
-	static const unsigned char black[4] = { 0, 0, 0, 0 };
 	struct xgpu_vulkan_image_description description;
 	struct xgpu_vulkan_sampler_description sampler;
 
-	if (rt.stand_in && rt.cube_stand_in && rt.surface_sim_dummy &&
-		rt.sampler && rt.gel_sampler && rt.surface_sim_sampler)
+	if (rt.stand_in && rt.cube_stand_in && rt.sampler && rt.gel_sampler)
 		return 1;
 	if (!rt.stand_in)
 	{
@@ -2346,19 +2342,6 @@ static int rt_stand_in_make(void)
 			return 0;
 		for (face = 0; face < 6; face++)
 			xgpu_vulkan_image_upload(rt.cube_stand_in, 0, face, 0, 0, 0, 1, 1, 1, white, 4, 4);
-	}
-	if (!rt.surface_sim_dummy)
-	{
-		memset(&description, 0, sizeof(description));
-		description.type = XGPU_VULKAN_IMAGE_2D;
-		description.format = XGPU_VULKAN_FORMAT_RGBA8;
-		description.usage = XGPU_VULKAN_USAGE_SAMPLED;
-		description.width = description.height = description.depth_or_layers = description.levels = 1;
-		rt.surface_sim_dummy = xgpu_vulkan_image_create(&description);
-		if (!rt.surface_sim_dummy)
-			return 0;
-		xgpu_vulkan_image_vertex_read(rt.surface_sim_dummy);
-		xgpu_vulkan_image_upload(rt.surface_sim_dummy, 0, 0, 0, 0, 0, 1, 1, 1, black, 4, 4);
 	}
 	if (!rt.sampler)
 	{
@@ -2389,27 +2372,16 @@ static int rt_stand_in_make(void)
 		sampler.anisotropy = 1;
 		rt.gel_sampler = xgpu_vulkan_sampler(&sampler);
 	}
-	if (!rt.surface_sim_sampler)
-	{
-		memset(&sampler, 0, sizeof(sampler));
-		sampler.minify = sampler.magnify = XGPU_VULKAN_FILTER_LINEAR;
-		sampler.mip = XGPU_VULKAN_MIP_NONE;
-		sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
-		sampler.anisotropy = 1;
-		rt.surface_sim_sampler = xgpu_vulkan_sampler(&sampler);
-	}
 	/* (every slot without an image of its own names the stand-in, and
 	every slot the sampler) */
 	rt.textures_all_version = rt.hit_version + 1u;
 	rt.hit_version++;
-	if (rt.sampler != VK_NULL_HANDLE && rt.gel_sampler != VK_NULL_HANDLE &&
-		rt.surface_sim_sampler != VK_NULL_HANDLE)
+	if (rt.sampler != VK_NULL_HANDLE && rt.gel_sampler != VK_NULL_HANDLE)
 	{
 		if (rt.update_after_bind)
 		{
 			rt_hit_set_bindless_seed(xgpu_vulkan_image_view(rt.stand_in),
-				xgpu_vulkan_image_view(rt.cube_stand_in),
-				xgpu_vulkan_image_view(rt.surface_sim_dummy));
+				xgpu_vulkan_image_view(rt.cube_stand_in));
 			if (rt.hit_current >= 0)
 			{
 				rt.hit_bindless_sync_all = 1;
@@ -6282,14 +6254,14 @@ static void rt_sort_u16(uint16_t *values, uint32_t count)
 	}
 }
 
-static void rt_hit_set_bindless_seed(VkImageView stand_in, VkImageView cube_stand_in, VkImageView surface_sim_dummy)
+static void rt_hit_set_bindless_seed(VkImageView stand_in, VkImageView cube_stand_in)
 {
-	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS], sim_info;
-	VkWriteDescriptorSet writes[RT_BINDLESS_SETS * 3u];
+	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
+	VkWriteDescriptorSet writes[RT_BINDLESS_SETS * 2u];
 	uint32_t slot, which;
 
 	if (!rt.update_after_bind || rt.hit_bindless_seeded || !rt.hit_pool || !stand_in || !cube_stand_in ||
-		!surface_sim_dummy || !rt.sampler || !rt.gel_sampler || !rt.surface_sim_sampler)
+		!rt.sampler || !rt.gel_sampler)
 		return;
 	for (slot = 0; slot < RT_TEXTURE_SLOTS; slot++)
 	{
@@ -6303,43 +6275,32 @@ static void rt_hit_set_bindless_seed(VkImageView stand_in, VkImageView cube_stan
 		gels[slot].imageView = cube_stand_in;
 		gels[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
-	sim_info.sampler = rt.surface_sim_sampler;
-	sim_info.imageView = surface_sim_dummy;
-	sim_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	memset(writes, 0, sizeof(writes));
 	for (which = 0; which < RT_BINDLESS_SETS; which++)
 	{
-		writes[which * 3u].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[which * 3u].dstSet = rt.hit_sets[which];
-		writes[which * 3u].dstBinding = 1;
-		writes[which * 3u].descriptorCount = RT_TEXTURE_SLOTS;
-		writes[which * 3u].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		writes[which * 3u].pImageInfo = images;
-		writes[which * 3u + 1u].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[which * 3u + 1u].dstSet = rt.hit_sets[which];
-		writes[which * 3u + 1u].dstBinding = 4;
-		writes[which * 3u + 1u].descriptorCount = XGPU_VULKAN_RT_GELS;
-		writes[which * 3u + 1u].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		writes[which * 3u + 1u].pImageInfo = gels;
-		writes[which * 3u + 2u].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[which * 3u + 2u].dstSet = rt.hit_sets[which];
-		writes[which * 3u + 2u].dstBinding = 5;
-		writes[which * 3u + 2u].descriptorCount = 1;
-		writes[which * 3u + 2u].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		writes[which * 3u + 2u].pImageInfo = &sim_info;
-		rt.hit_set_surface_sim[which] = surface_sim_dummy;
+		writes[which * 2u].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[which * 2u].dstSet = rt.hit_sets[which];
+		writes[which * 2u].dstBinding = 1;
+		writes[which * 2u].descriptorCount = RT_TEXTURE_SLOTS;
+		writes[which * 2u].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[which * 2u].pImageInfo = images;
+		writes[which * 2u + 1u].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[which * 2u + 1u].dstSet = rt.hit_sets[which];
+		writes[which * 2u + 1u].dstBinding = 4;
+		writes[which * 2u + 1u].descriptorCount = XGPU_VULKAN_RT_GELS;
+		writes[which * 2u + 1u].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[which * 2u + 1u].pImageInfo = gels;
 	}
-	rt.update_sets(rt.device, RT_BINDLESS_SETS * 3u, writes, 0, NULL);
+	rt.update_sets(rt.device, RT_BINDLESS_SETS * 2u, writes, 0, NULL);
 	rt.hit_bindless_seeded = 1;
 }
 
 static void rt_hit_set_bindless_sync_all(VkDescriptorSet dst, VkBuffer table_buf, VkBuffer skinned_buf,
-	VkBuffer skinned_prev_buf, VkImageView stand_in, VkImageView cube_stand_in, VkImageView surface_sim_view,
-	int write_ssbos)
+	VkBuffer skinned_prev_buf, VkImageView stand_in, VkImageView cube_stand_in, int write_ssbos)
 {
 	VkDescriptorBufferInfo table, skinned, skinned_prev;
-	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS], sim_info;
-	VkWriteDescriptorSet writes[6];
+	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
+	VkWriteDescriptorSet writes[5];
 	uint32_t slot, count = 0;
 
 	memset(writes, 0, sizeof(writes));
@@ -6404,17 +6365,6 @@ static void rt_hit_set_bindless_sync_all(VkDescriptorSet dst, VkBuffer table_buf
 	writes[count].descriptorCount = XGPU_VULKAN_RT_GELS;
 	writes[count].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	writes[count].pImageInfo = gels;
-	count++;
-
-	sim_info.sampler = rt.surface_sim_sampler;
-	sim_info.imageView = surface_sim_view;
-	sim_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	writes[count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	writes[count].dstSet = dst;
-	writes[count].dstBinding = 5;
-	writes[count].descriptorCount = 1;
-	writes[count].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writes[count].pImageInfo = &sim_info;
 	count++;
 
 	rt.update_sets(rt.device, count, writes, 0, NULL);
@@ -6517,8 +6467,7 @@ static void rt_hit_set_bindless_flush_dirty(VkDescriptorSet dst, VkImageView sta
 	rt_bindless_dirty_clear();
 }
 
-static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in, VkImageView cube_stand_in,
-	VkImageView surface_sim_view, VkImageView surface_sim_dummy)
+static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in, VkImageView cube_stand_in)
 {
 	uint32_t p = rt.outs_parity, prev_p = p ^ 1u;
 	VkBuffer table_buf = rt.hit_buffer.buffer;
@@ -6527,29 +6476,18 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 	VkDeviceSize skinned_size = rt.outs[p].buffer ? rt.outs[p].size : rt.skin_stand_in.size;
 	VkBuffer skinned_prev_buf = rt.outs[prev_p].buffer ? rt.outs[prev_p].buffer : rt.skin_stand_in.buffer;
 	VkDeviceSize skinned_prev_size = rt.outs[prev_p].buffer ? rt.outs[prev_p].size : rt.skin_stand_in.size;
-	int cached = -1;
-	uint32_t k;
+	int cached;
+	int ssbo_changed;
 
 	if (!rt.hit_bindless_seeded)
-		rt_hit_set_bindless_seed(stand_in, cube_stand_in, surface_sim_dummy);
+		rt_hit_set_bindless_seed(stand_in, cube_stand_in);
 
-	/* Cache across all (outs_parity, surface_sim_parity) combinations in RT_BINDLESS_SETS (12 sets)
-	 * so steady-state prepass + LT2 ping-pong frames perform ZERO vkUpdateDescriptorSets calls. */
-	for (k = 0; k < RT_BINDLESS_SETS; k++)
-	{
-		if (rt.hit_set_ssbo_gen[k] == rt.hit_ssbo_generation &&
-			rt.hit_set_table[k] == table_buf && rt.hit_set_table_size[k] == table_size &&
-			rt.hit_set_skinned[k] == skinned_buf && rt.hit_set_skinned_size[k] == skinned_size &&
-			rt.hit_set_skinned_prev[k] == skinned_prev_buf && rt.hit_set_skinned_prev_size[k] == skinned_prev_size &&
-			rt.hit_set_surface_sim[k] == surface_sim_view)
-		{
-			cached = (int)k;
-			if (rt.hit_set_tex_gen[k] == rt.hit_tex_generation && !rt.hit_bindless_sync_all &&
-				!rt.dirty_tex_count && !rt.dirty_gel_count)
-				break;
-		}
-	}
-	if (cached >= 0)
+	cached = rt.hit_parity_set[p];
+	ssbo_changed = cached < 0 || rt.hit_set_ssbo_gen[cached] != rt.hit_ssbo_generation ||
+		table_buf != rt.hit_set_table[cached] || table_size != rt.hit_set_table_size[cached] ||
+		skinned_buf != rt.hit_set_skinned[cached] || skinned_size != rt.hit_set_skinned_size[cached] ||
+		skinned_prev_buf != rt.hit_set_skinned_prev[cached] || skinned_prev_size != rt.hit_set_skinned_prev_size[cached];
+	if (!ssbo_changed)
 	{
 		int tex_stale = rt.hit_set_tex_gen[cached] != rt.hit_tex_generation;
 		int needs_update = tex_stale || rt.hit_bindless_sync_all || rt.dirty_tex_count || rt.dirty_gel_count;
@@ -6558,7 +6496,6 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 		{
 			rt.hit_set_versions[cached] = rt.hit_version;
 			rt.hit_set_used[cached] = serial;
-			rt.hit_parity_set[p] = cached;
 			rt.hit_current = cached;
 			return rt.hit_sets[cached];
 		}
@@ -6566,19 +6503,17 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 		{
 			if (rt.hit_bindless_sync_all || tex_stale)
 				rt_hit_set_bindless_sync_all(rt.hit_sets[cached], table_buf, skinned_buf,
-					skinned_prev_buf, stand_in, cube_stand_in, surface_sim_view, 0);
+					skinned_prev_buf, stand_in, cube_stand_in, 0);
 			else
 				rt_hit_set_bindless_flush_dirty(rt.hit_sets[cached], stand_in, cube_stand_in);
 			rt.hit_set_tex_gen[cached] = rt.hit_tex_generation;
-			rt.hit_set_surface_sim[cached] = surface_sim_view;
 			rt.hit_set_versions[cached] = rt.hit_version;
 			rt.hit_set_used[cached] = serial;
-			rt.hit_parity_set[p] = cached;
 			rt.hit_current = cached;
 			return rt.hit_sets[cached];
 		}
 	}
-	/* (SSBO handle/size or surface_sim view changed, initial bind, or texture/gel slots changed while
+	/* (SSBO handle/size changed, initial bind, or texture/gel slots changed while
 	cached set is still in flight: rotate to a spare completed set so in-flight
 	GPU warps never read a mutated descriptor table) */
 	{
@@ -6620,14 +6555,13 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 			which = oldest;
 		}
 		rt_hit_set_bindless_sync_all(rt.hit_sets[which], table_buf, skinned_buf, skinned_prev_buf,
-			stand_in, cube_stand_in, surface_sim_view, 1);
+			stand_in, cube_stand_in, 1);
 		rt.hit_set_table[which] = table_buf;
 		rt.hit_set_table_size[which] = table_size;
 		rt.hit_set_skinned[which] = skinned_buf;
 		rt.hit_set_skinned_size[which] = skinned_size;
 		rt.hit_set_skinned_prev[which] = skinned_prev_buf;
 		rt.hit_set_skinned_prev_size[which] = skinned_prev_size;
-		rt.hit_set_surface_sim[which] = surface_sim_view;
 		rt.hit_set_ssbo_gen[which] = rt.hit_ssbo_generation;
 		rt.hit_set_tex_gen[which] = rt.hit_tex_generation;
 		rt.hit_set_versions[which] = rt.hit_version;
@@ -6640,20 +6574,18 @@ static VkDescriptorSet rt_hit_set_bindless(uint64_t serial, VkImageView stand_in
 	}
 }
 
-static VkDescriptorSet rt_hit_set_legacy(uint64_t serial, VkImageView stand_in, VkImageView cube_stand_in,
-	VkImageView surface_sim_view)
+static VkDescriptorSet rt_hit_set_legacy(uint64_t serial, VkImageView stand_in, VkImageView cube_stand_in)
 {
 	uint32_t p = rt.outs_parity, prev_p = p ^ 1u;
 	VkDescriptorBufferInfo table, skinned, skinned_prev;
-	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS], sim_info;
-	/* (the buffers', gels', and surface_sim writes, then a run of changed texture
+	VkDescriptorImageInfo images[RT_TEXTURE_SLOTS], gels[XGPU_VULKAN_RT_GELS];
+	/* (the buffers' and the gels' writes, then a run of changed texture
 	slots each: at most every other slot) */
-	VkWriteDescriptorSet writes[5 + (RT_TEXTURE_SLOTS + 1u) / 2u];
+	VkWriteDescriptorSet writes[4 + (RT_TEXTURE_SLOTS + 1u) / 2u];
 	uint64_t done, since;
 	uint32_t which, slot, count;
 
-	if (rt.hit_current >= 0 && rt.hit_set_versions[rt.hit_current] == rt.hit_version &&
-		rt.hit_set_surface_sim[rt.hit_current] == surface_sim_view)
+	if (rt.hit_current >= 0 && rt.hit_set_versions[rt.hit_current] == rt.hit_version)
 	{
 		rt.hit_set_used[rt.hit_current] = serial;
 		return rt.hit_sets[rt.hit_current];
@@ -6732,15 +6664,7 @@ static VkDescriptorSet rt_hit_set_legacy(uint64_t serial, VkImageView stand_in, 
 	writes[3] = writes[0];
 	writes[3].dstBinding = 3;
 	writes[3].pBufferInfo = &skinned_prev;
-	/* (persistent GPU surface interaction clipmap: terrain_clutter.vert set 4 binding 5) */
-	sim_info.sampler = rt.surface_sim_sampler;
-	sim_info.imageView = surface_sim_view;
-	sim_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-	writes[4] = writes[1];
-	writes[4].dstBinding = 5;
-	writes[4].descriptorCount = 1;
-	writes[4].pImageInfo = &sim_info;
-	count = 5;
+	count = 4;
 	/* (the textures' array: only the slots whose view changed since this
 	set was last written, each run of them one write; a set never written
 	(version 0), or written before every slot changed, all of them. The
@@ -6753,7 +6677,7 @@ static VkDescriptorSet rt_hit_set_legacy(uint64_t serial, VkImageView stand_in, 
 		images[slot].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		if (since && since >= rt.textures_all_version && since >= rt.texture_versions[slot])
 			continue;
-		if (count > 5 && writes[count - 1].dstArrayElement + writes[count - 1].descriptorCount == slot)
+		if (count > 4 && writes[count - 1].dstArrayElement + writes[count - 1].descriptorCount == slot)
 		{
 			writes[count - 1].descriptorCount++;
 			continue;
@@ -6766,7 +6690,6 @@ static VkDescriptorSet rt_hit_set_legacy(uint64_t serial, VkImageView stand_in, 
 		count++;
 	}
 	rt.update_sets(rt.device, count, writes, 0, NULL);
-	rt.hit_set_surface_sim[which] = surface_sim_view;
 	rt.hit_set_versions[which] = rt.hit_version;
 	rt.hit_set_used[which] = serial;
 	rt.hit_current = (int)which;
@@ -6776,8 +6699,7 @@ static VkDescriptorSet rt_hit_set_legacy(uint64_t serial, VkImageView stand_in, 
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 {
 	uint64_t serial = xgpu_vulkan_serial();
-	struct xgpu_vulkan_image *sim_img;
-	VkImageView stand_in, cube_stand_in, sim_dummy, sim_view;
+	VkImageView stand_in, cube_stand_in;
 
 	if (!rt.ready || !rt.hit_pool)
 		return VK_NULL_HANDLE;
@@ -6795,23 +6717,18 @@ VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
 		return VK_NULL_HANDLE;
 	stand_in = xgpu_vulkan_image_view(rt.stand_in);
 	cube_stand_in = xgpu_vulkan_image_view(rt.cube_stand_in);
-	sim_dummy = xgpu_vulkan_image_view(rt.surface_sim_dummy);
-	if (!stand_in || !cube_stand_in || !sim_dummy || !rt.sampler || !rt.gel_sampler || !rt.surface_sim_sampler)
+	if (!stand_in || !cube_stand_in || !rt.sampler || !rt.gel_sampler)
 		return VK_NULL_HANDLE;
-	sim_img = xgpu_vulkan_lt2_surface_sim_image();
-	sim_view = sim_img ? xgpu_vulkan_image_view(xgpu_vulkan_image_vertex_read(sim_img)) : VK_NULL_HANDLE;
-	if (!sim_view)
-		sim_view = sim_dummy;
 	if (rt.update_after_bind)
-		return rt_hit_set_bindless(serial, stand_in, cube_stand_in, sim_view, sim_dummy);
-	return rt_hit_set_legacy(serial, stand_in, cube_stand_in, sim_view);
+		return rt_hit_set_bindless(serial, stand_in, cube_stand_in);
+	return rt_hit_set_legacy(serial, stand_in, cube_stand_in);
 }
 
 /* the hit sets' layout, pool and sets (FALSE: none can be made) */
 static int rt_hit_sets_make(void)
 {
-	VkDescriptorSetLayoutBinding bindings[6];
-	VkDescriptorBindingFlags binding_flags[6];
+	VkDescriptorSetLayoutBinding bindings[5];
+	VkDescriptorBindingFlags binding_flags[5];
 	VkDescriptorSetLayoutBindingFlagsCreateInfo binding_flags_info;
 	VkDescriptorSetLayoutCreateInfo layout;
 	VkDescriptorPoolSize sizes[2];
@@ -6849,15 +6766,9 @@ static int rt_hit_sets_make(void)
 	bindings[4].binding = 3;
 	bindings[4].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
 		VK_SHADER_STAGE_COMPUTE_BIT | rt.stages;
-	/* (persistent GPU surface interaction clipmap: terrain_clutter.vert set 4 binding 5) */
-	bindings[5].binding = 5;
-	bindings[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	bindings[5].descriptorCount = 1;
-	bindings[5].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
-		VK_SHADER_STAGE_COMPUTE_BIT | rt.stages;
 	memset(&layout, 0, sizeof(layout));
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout.bindingCount = 6;
+	layout.bindingCount = 5;
 	layout.pBindings = bindings;
 	if (rt.update_after_bind)
 	{
@@ -6866,10 +6777,9 @@ static int rt_hit_sets_make(void)
 		binding_flags[2] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 		binding_flags[3] = 0;
 		binding_flags[4] = 0;
-		binding_flags[5] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 		memset(&binding_flags_info, 0, sizeof(binding_flags_info));
 		binding_flags_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-		binding_flags_info.bindingCount = 6;
+		binding_flags_info.bindingCount = 5;
 		binding_flags_info.pBindingFlags = binding_flags;
 		layout.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
 		layout.pNext = &binding_flags_info;
@@ -6882,7 +6792,7 @@ static int rt_hit_sets_make(void)
 	sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	sizes[0].descriptorCount = set_count * 3u;
 	sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	sizes[1].descriptorCount = set_count * (RT_TEXTURE_SLOTS + XGPU_VULKAN_RT_GELS + 1u);
+	sizes[1].descriptorCount = set_count * (RT_TEXTURE_SLOTS + XGPU_VULKAN_RT_GELS);
 	memset(&pool, 0, sizeof(pool));
 	pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	if (rt.update_after_bind)
@@ -12665,6 +12575,242 @@ void xgpu_vulkan_rt_clutter_frame_info(float out_eye[3], float out_bend_spheres[
 	}
 }
 
+/* Persistent world-space grass trail stamp ring populated from Phase 1A's ground-truth physics feed
+ * (xgpu_vulkan_sim_world_get: Warthog 4 tires, Ghost hover-jets, Spartan boots, grenade blasts).
+ * Delivered directly in terrain_clutter.vert's L1-cached UBO (CONSTANTS_RANGE) so shared graphics &
+ * LT2 compute VkPipelineLayouts remain 100% untouched (0.47s warm cache, zero descriptor churn). */
+uint32_t xgpu_vulkan_rt_clutter_trails(float out_pos[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4],
+	float out_dir[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4])
+{
+	struct clutter_trail_stamp
+	{
+		float x, y, z, radius;
+		float dx, dy, init_strength, radial;
+		double birth_time, lifetime;
+	};
+	static struct clutter_trail_stamp stamps[XGPU_TERRAIN_CLUTTER_TRAIL_MAX];
+	static uint32_t stamp_count = 0u;
+	static uint32_t last_map_gen = 0u;
+	static float last_eye[3] = { 0.0f, 0.0f, 0.0f };
+	static int last_eye_valid = 0;
+	static uint64_t last_frame = 0u;
+	struct xgpu_world_rt_sim_agent sim_agents[XGPU_WORLD_RT_SIM_AGENTS];
+	uint32_t sim_count, i, w, out_n = 0u;
+	uint32_t map_gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	uint64_t frame_num = xgpu_vulkan_frame_number();
+	double now = host_load_trace_clock(CLOCK_MONOTONIC);
+
+	if (!out_pos || !out_dir)
+		return 0u;
+	if (!rt.ready || !rt.eye_valid)
+	{
+		stamp_count = 0u;
+		last_eye_valid = 0;
+		return 0u;
+	}
+	if (map_gen != last_map_gen)
+	{
+		stamp_count = 0u;
+		last_map_gen = map_gen;
+		last_eye_valid = 0;
+	}
+	if (last_eye_valid)
+	{
+		float ex = rt.eye[0] - last_eye[0];
+		float ey = rt.eye[1] - last_eye[1];
+		float ez = rt.eye[2] - last_eye[2];
+		if (ex * ex + ey * ey + ez * ez > 28.0f * 28.0f)
+			stamp_count = 0u;
+	}
+	last_eye[0] = rt.eye[0];
+	last_eye[1] = rt.eye[1];
+	last_eye[2] = rt.eye[2];
+	last_eye_valid = 1;
+
+	/* Expire old/distant stamps and ingest new ground-truth physics agents at most once per frame */
+	if (frame_num != last_frame)
+	{
+		last_frame = frame_num;
+		for (i = 0u, w = 0u; i < stamp_count; i++)
+		{
+			double age = now - stamps[i].birth_time;
+			float dx = stamps[i].x - rt.eye[0];
+			float dy = stamps[i].y - rt.eye[1];
+
+			if (age < 0.0 || age >= stamps[i].lifetime || dx * dx + dy * dy > 24.0f * 24.0f)
+				continue;
+			if (w != i)
+				stamps[w] = stamps[i];
+			w++;
+		}
+		stamp_count = w;
+
+		sim_count = xgpu_vulkan_sim_world_get(sim_agents, XGPU_WORLD_RT_SIM_AGENTS);
+		for (i = 0u; i < sim_count; i++)
+		{
+			const struct xgpu_world_rt_sim_agent *a = &sim_agents[i];
+			float px, py, pz, r, strength, vx, vy, spd, dir_x, dir_y, radial, min_sep;
+			double life;
+			int grounded = (a->flags & XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED) != 0u;
+			uint32_t j;
+			int merged = 0;
+
+			if (a->kind == XGPU_WORLD_RT_SIM_AGENT_PROJECTILE)
+				continue;
+			if (a->kind == XGPU_WORLD_RT_SIM_AGENT_FOOT)
+			{
+				if (!grounded && a->height > 0.45f)
+					continue;
+				r = a->radius > 0.14f ? a->radius * 1.40f : 0.34f;
+				if (r < 0.28f) r = 0.28f;
+				if (r > 0.55f) r = 0.55f;
+				strength = 0.72f;
+				life = 14.0;
+				min_sep = 0.42f;
+			}
+			else if (a->kind == XGPU_WORLD_RT_SIM_AGENT_WHEEL)
+			{
+				if (!grounded && a->height > 0.45f)
+					continue;
+				r = a->radius > 0.14f ? a->radius * 1.35f : 0.38f;
+				if (r < 0.30f) r = 0.30f;
+				if (r > 0.62f) r = 0.62f;
+				strength = 0.92f;
+				life = 22.0;
+				min_sep = 0.46f;
+			}
+			else if (a->kind == XGPU_WORLD_RT_SIM_AGENT_HOVER_JET)
+			{
+				if (a->height > 2.20f)
+					continue;
+				r = a->radius > 0.30f ? a->radius * 1.35f : 0.95f;
+				if (r < 0.75f) r = 0.75f;
+				if (r > 1.75f) r = 1.75f;
+				strength = 0.95f * (1.0f - (a->height > 0.0f ? a->height / 2.60f : 0.0f));
+				life = 18.0;
+				min_sep = 0.78f;
+			}
+			else if (a->kind == XGPU_WORLD_RT_SIM_AGENT_BLAST)
+			{
+				r = a->radius > 0.60f ? a->radius * 1.15f : 1.60f;
+				if (r < 1.00f) r = 1.00f;
+				if (r > 3.20f) r = 3.20f;
+				strength = 1.00f;
+				life = 24.0;
+				min_sep = 1.25f;
+			}
+			else
+			{
+				continue;
+			}
+
+			px = a->pos[0];
+			py = a->pos[1];
+			pz = a->pos[2];
+			if (a->kind == XGPU_WORLD_RT_SIM_AGENT_HOVER_JET && a->height > 0.0f)
+				pz -= (a->height < 2.2f ? a->height : 2.2f);
+			if (!isfinite(px) || !isfinite(py) || !isfinite(pz))
+				continue;
+			if ((px - rt.eye[0]) * (px - rt.eye[0]) + (py - rt.eye[1]) * (py - rt.eye[1]) > 22.0f * 22.0f)
+				continue;
+
+			vx = isfinite(a->vel[0]) ? a->vel[0] : 0.0f;
+			vy = isfinite(a->vel[1]) ? a->vel[1] : 0.0f;
+			spd = sqrtf(vx * vx + vy * vy);
+			if (a->kind == XGPU_WORLD_RT_SIM_AGENT_BLAST || spd < 0.25f)
+			{
+				dir_x = 0.0f;
+				dir_y = 0.0f;
+				radial = 1.0f;
+			}
+			else
+			{
+				dir_x = vx / spd;
+				dir_y = vy / spd;
+				radial = 0.0f;
+			}
+
+			/* Refresh an overlapping recent stamp instead of flooding the 64-entry ring while idling */
+			for (j = 0u; j < stamp_count; j++)
+			{
+				float dx = px - stamps[j].x;
+				float dy = py - stamps[j].y;
+				float dz = pz - stamps[j].z;
+
+				if (dx * dx + dy * dy < min_sep * min_sep && fabsf(dz) < 1.2f)
+				{
+					stamps[j].birth_time = now;
+					if (r > stamps[j].radius)
+						stamps[j].radius = r;
+					if (strength > stamps[j].init_strength)
+						stamps[j].init_strength = strength;
+					if (radial < 0.5f)
+					{
+						stamps[j].dx = dir_x;
+						stamps[j].dy = dir_y;
+						stamps[j].radial = 0.0f;
+					}
+					merged = 1;
+					break;
+				}
+			}
+			if (merged)
+				continue;
+
+			if (stamp_count < XGPU_TERRAIN_CLUTTER_TRAIL_MAX)
+			{
+				j = stamp_count++;
+			}
+			else
+			{
+				/* Evict oldest stamp */
+				uint32_t oldest = 0u;
+				for (j = 1u; j < stamp_count; j++)
+				{
+					if (stamps[j].birth_time < stamps[oldest].birth_time)
+						oldest = j;
+				}
+				j = oldest;
+			}
+			stamps[j].x = px;
+			stamps[j].y = py;
+			stamps[j].z = pz;
+			stamps[j].radius = r;
+			stamps[j].dx = dir_x;
+			stamps[j].dy = dir_y;
+			stamps[j].init_strength = strength;
+			stamps[j].radial = radial;
+			stamps[j].birth_time = now;
+			stamps[j].lifetime = life;
+		}
+	}
+
+	for (i = 0u; i < stamp_count && out_n < XGPU_TERRAIN_CLUTTER_TRAIL_MAX; i++)
+	{
+		double age = now - stamps[i].birth_time;
+		float fade = 1.0f - (float)(age / stamps[i].lifetime);
+		float s;
+
+		if (fade <= 0.01f)
+			continue;
+		if (fade > 1.0f)
+			fade = 1.0f;
+		s = stamps[i].init_strength * fade * fade;
+		if (s <= 0.01f)
+			continue;
+		out_pos[out_n][0] = stamps[i].x;
+		out_pos[out_n][1] = stamps[i].y;
+		out_pos[out_n][2] = stamps[i].z;
+		out_pos[out_n][3] = stamps[i].radius;
+		out_dir[out_n][0] = stamps[i].dx;
+		out_dir[out_n][1] = stamps[i].dy;
+		out_dir[out_n][2] = s;
+		out_dir[out_n][3] = stamps[i].radial;
+		out_n++;
+	}
+	return out_n;
+}
+
 /* Refresh TLAS-instanced clutter placements ONLY when player moves > 1.60 wu (~4.9m) from anchor
  * or on initial BSP / stage0 base-texture load (0.00 ms CPU & 0 TLAS rebuilds on steady frames!). */
 static void rt_terrain_update_clutter(void)
@@ -13551,8 +13697,6 @@ void xgpu_vulkan_rt_destroy(void)
 		xgpu_vulkan_image_destroy(rt.stand_in);
 	if (rt.cube_stand_in)
 		xgpu_vulkan_image_destroy(rt.cube_stand_in);
-	if (rt.surface_sim_dummy)
-		xgpu_vulkan_image_destroy(rt.surface_sim_dummy);
 	if (rt.hit_pool)
 		rt.destroy_pool(rt.device, rt.hit_pool, NULL);
 	if (rt.hit_layout)

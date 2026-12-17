@@ -167,9 +167,11 @@ struct terrain_clutter_constants
 	float cam_eye_time[4];
 	float bend_spheres[4][4];
 	float fade_params[4];
-	float surface_sim_meta[4];
+	float trail_meta[4];
+	float trail_pos[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4];
+	float trail_dir[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4];
 };
-_Static_assert(sizeof(struct terrain_clutter_constants) == 304, "terrain_clutter.vert std140 constants size");
+_Static_assert(sizeof(struct terrain_clutter_constants) == 2352, "terrain_clutter.vert std140 constants size");
 
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 {
@@ -12068,7 +12070,8 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 	struct xgpu_vulkan_pipeline_description pipe;
 	VkPipeline vk_pipe;
 	float live_eye[3], bend_spheres[4][4], wind_time = 0.0f, wind_amp = 1.0f;
-	float sim_origin[2] = { 0.0f, 0.0f }, sim_inv_extent = 0.0f, sim_active = 0.0f;
+	float trail_pos[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4], trail_dir[XGPU_TERRAIN_CLUTTER_TRAIL_MAX][4];
+	uint32_t trail_count = 0u;
 
 	(void)pass;
 	if (!xgpu_vulkan_terrain_clutter_enabled() || !material.bound || !prepass.pt_native ||
@@ -12085,9 +12088,7 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 		return;
 
 	xgpu_vulkan_rt_clutter_frame_info(live_eye, bend_spheres);
-	xgpu_vulkan_lt2_surface_sim_meta(sim_origin, &sim_inv_extent, &sim_active);
-	if (!xgpu_vulkan_lt2_surface_sim_image())
-		sim_active = 0.0f;
+	trail_count = xgpu_vulkan_rt_clutter_trails(trail_pos, trail_dir);
 	if (!frames_fixed())
 	{
 		double now = host_load_trace_clock(CLOCK_MONOTONIC);
@@ -12148,10 +12149,15 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 			cc->fade_params[1] = 0.0f;
 			cc->fade_params[2] = 0.0f;
 			cc->fade_params[3] = 0.0f;
-			cc->surface_sim_meta[0] = sim_origin[0];
-			cc->surface_sim_meta[1] = sim_origin[1];
-			cc->surface_sim_meta[2] = sim_inv_extent;
-			cc->surface_sim_meta[3] = sim_active;
+			cc->trail_meta[0] = (float)trail_count;
+			cc->trail_meta[1] = 0.0f;
+			cc->trail_meta[2] = 0.0f;
+			cc->trail_meta[3] = 0.0f;
+			if (trail_count > 0u)
+			{
+				memcpy(cc->trail_pos, trail_pos, (size_t)trail_count * sizeof(trail_pos[0]));
+				memcpy(cc->trail_dir, trail_dir, (size_t)trail_count * sizeof(trail_dir[0]));
+			}
 			{
 				struct xgpu_spirv_uniforms *u = (struct xgpu_spirv_uniforms *)u_dst;
 				memset(u, 0, sizeof(*u));
