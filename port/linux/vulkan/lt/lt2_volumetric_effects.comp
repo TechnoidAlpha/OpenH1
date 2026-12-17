@@ -43,8 +43,10 @@ layout(local_size_x = 8, local_size_y = 8) in;
 shared vec3  s_tile_dir;
 shared float s_tile_tan;
 shared float s_tile_sec;
+shared uint  s_tile_max_t_bits;
 shared uint  s_tile_ids[VOL_TILE_MAX];
 shared float s_tile_dists[VOL_TILE_MAX];
+shared vec4  s_tile_spheres[VOL_TILE_MAX]; // xyz = midpoint, |w| = base bounding radius, sign(w) < 0 => FIRST_PERSON
 shared uint  s_tile_count;
 
 struct VolEffect
@@ -360,12 +362,36 @@ void main()
     vec3 cam_pos = pass.camera[0].xyz;
     float inv_res_y = 1.25 / max(vp_size.y, 720.0);
 
+    // Pre-fetch per-pixel opaque scene depth from LT2_IMAGE_FULL_INPUTS (seabed/floor/walls,
+    // NOT transparent water surfaces) so Stage 0 can reject effects strictly behind the entire
+    // 8x8 tile's farthest surface (major c40 indoor + underwater seabed occlusion win).
+    ivec2 pixel = vp_origin + ivec2(gl_GlobalInvocationID.xy);
+    bool in_vp = (pixel.x < own.corners.z && pixel.y < own.corners.w);
+    vec2 uv = (vec2(pixel - vp_origin) + 0.5) / vp_size;
+    float t_surf = 0.0;
+    bool is_fp = false;
+    if (in_vp)
+    {
+        ivec2 in_min = own.inputs_rect.xy;
+        ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
+        vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
+        ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
+        bool has_surface = (words.y & LT2_INPUT_PRESENT) != 0u && words.z != 0u;
+        is_fp = has_surface && lt2_first_person(words.w);
+        t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
+        if (isnan(t_surf) || isinf(t_surf) || t_surf < 0.0)
+            t_surf = 1.0e6;
+        t_surf = min(t_surf, 1.0e6);
+    }
+
     // =========================================================================
-    // STAGE 0: 8x8 Tile Exact Capsule-vs-Cone Culling in Shared Memory
+    // STAGE 0: 8x8 Tile Exact Capsule-vs-Cone + Depth Culling in Shared Memory
     // =========================================================================
     if (tid == 0u)
     {
         s_tile_count = 0u;
+        s_tile_max_t_bits = 0u;
         vec2 uv00 = (vec2(group_origin - vp_origin) - 1.0) / vp_size;
         vec2 uv10 = (vec2(group_origin - vp_origin) + vec2(9.0, -1.0)) / vp_size;
         vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-1.0, 9.0)) / vp_size;
@@ -386,6 +412,14 @@ void main()
     }
     barrier();
 
+    if (in_vp)
+        atomicMax(s_tile_max_t_bits, floatBitsToUint(t_surf));
+    barrier();
+
+    float tile_max_t = uintBitsToFloat(s_tile_max_t_bits);
+    if (!(tile_max_t > 0.0))
+        return;
+
     vec3 tile_dir = s_tile_dir;
     float tile_tan = s_tile_tan;
     float tile_sec = s_tile_sec;
@@ -405,6 +439,7 @@ void main()
         float r1 = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 7u]);
         uint kf = lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 16u];
         uint kind = kf & 0xFu;
+        bool eff_fp = (kf & VOL_FLAG_FIRST_PERSON) != 0u;
 
         float r_max = max(r0, r1);
         float halo_mul = (kind == VOL_KIND_SMOKE_TUBE) ? 1.70 : 3.80;
@@ -412,6 +447,15 @@ void main()
             ? max(uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 19u]), 0.0) * 1.15 + 0.05
             : 0.02;
         float r_base = r_max * halo_mul + extra;
+
+        vec3 mid = 0.5 * (p0 + p1);
+        float r_sph_base = 0.5 * length(p1 - p0) + r_base;
+        // Exact triangle-inequality lower bound on ray distance to any point in the effect's
+        // bounding sphere: reject effects strictly behind the entire tile's opaque depth.
+        float d_cam = length(mid - cam_pos);
+        float r_sph_tile = r_sph_base + max(d_cam, 0.0) * (inv_res_y * 3.5);
+        if (!eff_fp && (d_cam - r_sph_tile) >= tile_max_t + 0.05)
+            continue;
 
         float proj;
         if (vol_capsule_hits_cone(cam_pos, tile_dir, tile_tan, tile_sec, p0, p1, r_base, inv_res_y, proj))
@@ -421,6 +465,7 @@ void main()
             {
                 s_tile_ids[slot] = idx;
                 s_tile_dists[slot] = proj;
+                s_tile_spheres[slot] = vec4(mid, eff_fp ? -r_sph_base : r_sph_base);
             }
         }
     }
@@ -439,15 +484,18 @@ void main()
         {
             uint key_id = s_tile_ids[i];
             float key_d = s_tile_dists[i];
+            vec4 key_sph = s_tile_spheres[i];
             int j = int(i) - 1;
             while (j >= 0 && s_tile_dists[j] > key_d)
             {
                 s_tile_ids[j + 1] = s_tile_ids[j];
                 s_tile_dists[j + 1] = s_tile_dists[j];
+                s_tile_spheres[j + 1] = s_tile_spheres[j];
                 j--;
             }
             s_tile_ids[j + 1] = key_id;
             s_tile_dists[j + 1] = key_d;
+            s_tile_spheres[j + 1] = key_sph;
         }
     }
     barrier();
@@ -455,24 +503,11 @@ void main()
     // =========================================================================
     // STAGE 1: Native-Res Camera Ray, Exact Scene Depth & Analytical 3D Eval
     // =========================================================================
-    ivec2 pixel = vp_origin + ivec2(gl_GlobalInvocationID.xy);
-    if (pixel.x >= own.corners.z || pixel.y >= own.corners.w)
+    if (!in_vp)
         return;
 
-    vec2 uv = (vec2(pixel - vp_origin) + 0.5) / vp_size;
     vec2 screen = uv * 2.0 - 1.0;
     vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
-
-    ivec2 in_min = own.inputs_rect.xy;
-    ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
-    vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
-    ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
-    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
-    bool has_surface = words.z != 0u;
-    bool is_fp = has_surface && lt2_first_person(words.w);
-    float t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
-    if (isnan(t_surf) || t_surf < 0.0)
-        t_surf = 1.0e6;
 
     vec3 accum_rgb = vec3(0.0);
     float T = 1.0;
@@ -482,8 +517,60 @@ void main()
         if (T <= 0.01)
             break;
 
-        // Deterministic overflow fallback: never drop primitives across adjacent 8x8 tiles.
-        VolEffect e = vol_load(overflowed ? ei : s_tile_ids[ei]);
+        // Per-ray bounding-sphere + depth early-out BEFORE loading the full 80-byte effect record
+        // or running capsule/beam/smoke/10-segment arc math (major c40 combat speedup).
+        uint eff_idx;
+        float t_clip = t_surf;
+        if (!overflowed)
+        {
+            vec4 sph = s_tile_spheres[ei];
+            bool eff_fp = sph.w < 0.0;
+            if (is_fp && eff_fp)
+                t_clip = 1.0e6;
+            vec3 to_c = sph.xyz - cam_pos;
+            float proj = dot(to_c, ray_dir);
+            float r_sph = abs(sph.w) + max(proj, 0.0) * (inv_res_y * 3.5);
+            if (proj + r_sph <= 0.02 || proj - r_sph >= t_clip + 0.05)
+                continue;
+            float perp2 = dot(to_c, to_c) - proj * proj;
+            if (perp2 >= r_sph * r_sph)
+                continue;
+            eff_idx = s_tile_ids[ei];
+        }
+        else
+        {
+            eff_idx = ei;
+            uint b = 4u + eff_idx * 20u;
+            vec3 p0_c = vec3(
+                uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 0u]),
+                uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 1u]),
+                uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 2u]));
+            float r0_c = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 3u]);
+            vec3 p1_c = vec3(
+                uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 4u]),
+                uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 5u]),
+                uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 6u]));
+            float r1_c = uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 7u]);
+            uint kf_c = lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 16u];
+            bool eff_fp = (kf_c & VOL_FLAG_FIRST_PERSON) != 0u;
+            if (is_fp && eff_fp)
+                t_clip = 1.0e6;
+            uint kind_c = kf_c & 0xFu;
+            float extra_c = (kind_c == VOL_KIND_ARC)
+                ? max(uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 19u]), 0.0) * 1.15 + 0.05
+                : 0.02;
+            float r_sph_base = 0.5 * length(p1_c - p0_c) + max(r0_c, r1_c) * ((kind_c == VOL_KIND_SMOKE_TUBE) ? 1.70 : 3.80) + extra_c;
+            vec3 to_c = 0.5 * (p0_c + p1_c) - cam_pos;
+            float proj = dot(to_c, ray_dir);
+            float r_sph = r_sph_base + max(proj, 0.0) * (inv_res_y * 3.5);
+            if (proj + r_sph <= 0.02 || proj - r_sph >= t_clip + 0.05)
+                continue;
+            float perp2 = dot(to_c, to_c) - proj * proj;
+            if (perp2 >= r_sph * r_sph)
+                continue;
+        }
+
+        VolEffect e = vol_load(eff_idx);
         uint kind = e.kind_flags & 0xFu;
         bool turbulent = (e.kind_flags & VOL_FLAG_TURBULENT) != 0u;
         bool additive = (e.kind_flags & VOL_FLAG_ADDITIVE) != 0u;
@@ -500,7 +587,12 @@ void main()
                 (max(e.r0, e.r1) > min(e.r0, e.r1) * 1.85) && (max(e.r0, e.r1) > 0.18);
             float r_halo = is_tapered_cone ? (r_aa * 1.25) : (r_aa * 3.2);
 
-            if (dist2 >= r_halo * r_halo || t <= 0.02 || t - r_halo >= t_surf)
+            if (dist2 >= r_halo * r_halo || t <= 0.02 || t - r_halo >= t_clip)
+                continue;
+            // Strict opaque/seabed occlusion for compact emissive cores & halos: prevents plasma bolts/orbs
+            // behind underwater seabeds, cliffs, or walls from bleeding through while keeping underwater
+            // effects in front of the seabed (viewed through transparent water) 100% visible.
+            if (!is_tapered_cone && t >= t_clip + max(r_raw * 0.15, 0.02))
                 continue;
 
             float alpha = mix(e.alpha0, e.alpha1, s);
@@ -518,7 +610,7 @@ void main()
             }
             float half_chord = sqrt(max(r_halo * r_halo - dist2, 0.0));
             float t0 = max(t - half_chord, 0.02);
-            float t1 = min(t + half_chord, t_surf);
+            float t1 = min(t + half_chord, t_clip);
             if (t1 <= t0)
                 continue;
 
@@ -540,16 +632,18 @@ void main()
             else
             {
                 // Compact emissive plasma bolt / orb / tracer / beam:
-                // Unified chord depth visibility on both core and halo prevents rock-intersection rings,
+                // Strict depth-clip fades smoothly to 0 at t_clip (zero seabed/wall bleed-through)
                 // and restrained core desaturation preserves vivid purple/green/cyan plasma hue.
                 float c_half = sqrt(max(r_aa * r_aa * 1.44 - dist2, 0.0));
                 float ct0 = max(t - c_half, 0.02);
-                float ct1 = min(t + c_half, t_surf);
-                float core_vis = c_half > 1.0e-4 ? clamp((ct1 - ct0) / (2.0 * c_half), 0.0, 1.0) : depth_vis;
+                float ct1 = min(t + c_half, t_clip);
+                float core_chord = c_half > 1.0e-4 ? clamp((ct1 - ct0) / (2.0 * c_half), 0.0, 1.0) : depth_vis;
+                float core_front = smoothstep(-r_raw * 0.10, max(r_raw * 0.35, 0.03), t_clip - t);
+                float halo_front = smoothstep(-r_raw * 0.12, max(r_aa * 0.65, 0.05), t_clip - t);
                 float q2 = dist2 / (r_aa * r_aa);
-                float core = exp(-q2 * 2.15) * core_vis;
+                float core = exp(-q2 * 2.15) * core_chord * core_front;
                 float halo = (0.40 * exp(-q2 * 0.44) + 0.10 / (1.0 + q2 * 0.90))
-                           * smoothstep(10.24, 3.2, q2) * depth_vis * smoothstep(-r_aa * 1.5, r_aa * 0.4, t_surf - t);
+                           * smoothstep(10.24, 3.2, q2) * depth_vis * halo_front;
 
                 float turb_mul = 1.0;
                 if (turbulent)
@@ -593,7 +687,9 @@ void main()
             }
             float half_cyl = sqrt(max(r_outer * r_outer - dist2, 0.0)) / sin_a;
             float t0 = max(t_c - half_cyl, 0.04);
-            float t1 = min(t_c + half_cyl, t_surf);
+            float t1 = min(t_c + half_cyl, t_clip);
+            if (t1 <= t0 + 1.0e-4)
+                continue;
 
             // Clamp interval to primitive bounding sphere so near-axial rays never overshoot endpoints
             vec3 mid = 0.5 * (e.p0 + e.p1);
@@ -632,7 +728,7 @@ void main()
                 if (shell <= 1.0e-4)
                     continue;
 
-                float dfade = smoothstep(0.0, max(r_loc * 0.85, 0.12), t_surf - tm);
+                float dfade = smoothstep(0.0, max(r_loc * 0.85, 0.12), t_clip - tm);
                 float density = shell * a_loc * (0.48 + 1.10 * fbm) * dfade;
                 float sigma_t = density * 1.95;
                 float step_T = exp(-sigma_t * dt / max(r_loc, 0.14));
@@ -651,11 +747,20 @@ void main()
             float seg_len = length(seg);
             if (seg_len < 1.0e-4)
                 continue;
+            float amp = max(e.param, 0.01);
+
+            // Fast bounding-capsule early-out on un-displaced chord (p0 -> p1) BEFORE running the
+            // 10-segment triangle-wave polyline loop (~10x tighter cross-section than bounding sphere).
+            float tc_arc, sc_arc, d2_arc;
+            vol_ray_segment(cam_pos, ray_dir, e.p0, e.p1, tc_arc, sc_arc, d2_arc);
+            float r_arc_env = max(max(e.r0, e.r1), max(tc_arc, 0.0) * inv_res_y * 0.9) * 2.8 + amp * 1.15 + 0.04;
+            if (d2_arc >= r_arc_env * r_arc_env || tc_arc + r_arc_env <= 0.02 || tc_arc - r_arc_env >= t_clip + 0.05)
+                continue;
+
             vec3 u_dir = seg / seg_len;
             vec3 up_ref = abs(u_dir.z) < 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
             vec3 bu = normalize(cross(u_dir, up_ref));
             vec3 bv = cross(u_dir, bu);
-            float amp = max(e.param, 0.01);
 
             // Crisp 10-segment analytical 3D jagged lightning polyline closest approach
             float best_d2 = 1.0e30;
@@ -679,10 +784,10 @@ void main()
                 prev_v = cur_v;
             }
 
-            if (best_t <= 0.02 || best_t >= t_surf + 0.5)
+            float r_raw = max(mix(e.r0, e.r1, best_s), 0.004);
+            if (best_t <= 0.02 || best_t >= t_clip + max(r_raw * 0.15, 0.02))
                 continue;
 
-            float r_raw = max(mix(e.r0, e.r1, best_s), 0.004);
             float r_aa = max(r_raw, best_t * inv_res_y * 0.9);
             float aa_energy = r_raw / r_aa;
             float r_aura = r_aa * 2.8;
@@ -693,7 +798,7 @@ void main()
             if (alpha <= 1.0e-4)
                 continue;
 
-            float depth_fade = smoothstep(-r_aa * 1.5, r_aa * 1.5, t_surf - best_t);
+            float depth_fade = smoothstep(-r_raw * 0.10, max(r_aa * 0.85, 0.04), t_clip - best_t);
             if (depth_fade <= 1.0e-4)
                 continue;
 

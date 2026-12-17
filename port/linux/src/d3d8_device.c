@@ -10450,6 +10450,12 @@ int halo_motion_window(int on, float jitter_x, float jitter_y)
 	{
 		motion.previous_only = TRUE;
 		xgpu_backend_motion(XGPU_MOTION_NONE, target->target.number, NULL);
+		if (jitter_x != 0.0f || jitter_y != 0.0f)
+		{
+			motion.jitter[0] = jitter_x / target->target.scale[0];
+			motion.jitter[1] = jitter_y / target->target.scale[1];
+			draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_VIEWPORT;
+		}
 		return TRUE;
 	}
 	motion.lod_bias = temporal_lod_bias();

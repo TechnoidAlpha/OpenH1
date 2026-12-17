@@ -269,6 +269,8 @@ enum
 	/* still this long, asleep (after at least the second) */
 	RAGDOLL_SLEEP_TICKS = 15,
 	RAGDOLL_SLEEP_AGE = 20,
+	/* in-place slope chatter with negligible net displacement: asleep cleanly */
+	RAGDOLL_SETTLE_TICKS = 18,
 	/* awake this long at most */
 	RAGDOLL_AWAKE_TICKS = 300,
 	/* the game's body still thrown about this long after the death: its
@@ -344,6 +346,17 @@ enum
 #define RAGDOLL_MAXIMUM_RADIUS 0.07f
 /* moved less than this in a tick (1.5 mm): still */
 #define RAGDOLL_STILL 0.0005f
+/* max drawn-node step across all model bones (2.4 mm) for stillness */
+#define RAGDOLL_STILL_DRAWN 0.0008f
+/* in-place slope settling thresholds: a corpse vibrating against sloped BSP
+triangles with <1.8 cm net drift over RAGDOLL_SETTLE_TICKS and bounded per-tick
+step/spin sleeps cleanly instead of shivering for 10 seconds */
+#define RAGDOLL_SETTLE_DRIFT 0.006f
+#define RAGDOLL_SETTLE_STEP 0.004f
+#define RAGDOLL_SETTLE_ANGLE 0.003f
+/* sub-1.7 mm visual deadband applied while settling in place on slopes so
+contact-solver chatter does not visibly flicker limbs before sleep engages */
+#define RAGDOLL_POSE_DEADBAND 0.00055f
 /* a shot's least push on the part it meets (3.5 m/s), world units a tick */
 #define RAGDOLL_SHOT_SPEED (3.5f / 3.048f / TICKS_PER_SECOND)
 /* a melee blow's least push on the part it meets (6 m/s), world units a
@@ -534,6 +547,12 @@ struct ragdoll
 	short state;
 	short node_count, particle_count;
 	short still_ticks;
+	/* ticks all bodies stayed within RAGDOLL_SETTLE_DRIFT of settle_anchor */
+	short settle_ticks;
+	boolean settle_anchored;
+	real_point3d settle_anchor[RAGDOLL_MAXIMUM_PARTICLES];
+	/* previous tick's normalized body quaternions (x y z w) for angular-jitter checks */
+	float prev_turn[RAGDOLL_MAXIMUM_BODIES][4];
 	long age;
 	long awake_ticks;
 	/* the order it started in, and was last woken in */
@@ -1006,41 +1025,74 @@ static void ragdoll_jolt_quaternion(real_vector3d const *forward, real_vector3d 
 #define M(r, c) (axes[c].n[r])
 	if (trace > 0.f)
 	{
-		real s = (real)sqrt(trace + 1.f) * 2.f;
+		real s = (real)sqrt(MAX(0.f, trace + 1.f)) * 2.f;
 
-		q[3] = 0.25f * s;
-		q[0] = (M(2, 1) - M(1, 2)) / s;
-		q[1] = (M(0, 2) - M(2, 0)) / s;
-		q[2] = (M(1, 0) - M(0, 1)) / s;
+		if (s > 1e-6f)
+		{
+			q[3] = 0.25f * s;
+			q[0] = (M(2, 1) - M(1, 2)) / s;
+			q[1] = (M(0, 2) - M(2, 0)) / s;
+			q[2] = (M(1, 0) - M(0, 1)) / s;
+		}
+		else
+			q[0] = q[1] = q[2] = 0.f, q[3] = 1.f;
 	}
 	else if (m00 > m11 && m00 > m22)
 	{
-		real s = (real)sqrt(1.f + m00 - m11 - m22) * 2.f;
+		real s = (real)sqrt(MAX(0.f, 1.f + m00 - m11 - m22)) * 2.f;
 
-		q[3] = (M(2, 1) - M(1, 2)) / s;
-		q[0] = 0.25f * s;
-		q[1] = (M(0, 1) + M(1, 0)) / s;
-		q[2] = (M(0, 2) + M(2, 0)) / s;
+		if (s > 1e-6f)
+		{
+			q[3] = (M(2, 1) - M(1, 2)) / s;
+			q[0] = 0.25f * s;
+			q[1] = (M(0, 1) + M(1, 0)) / s;
+			q[2] = (M(0, 2) + M(2, 0)) / s;
+		}
+		else
+			q[0] = q[1] = q[2] = 0.f, q[3] = 1.f;
 	}
 	else if (m11 > m22)
 	{
-		real s = (real)sqrt(1.f + m11 - m00 - m22) * 2.f;
+		real s = (real)sqrt(MAX(0.f, 1.f + m11 - m00 - m22)) * 2.f;
 
-		q[3] = (M(0, 2) - M(2, 0)) / s;
-		q[0] = (M(0, 1) + M(1, 0)) / s;
-		q[1] = 0.25f * s;
-		q[2] = (M(1, 2) + M(2, 1)) / s;
+		if (s > 1e-6f)
+		{
+			q[3] = (M(0, 2) - M(2, 0)) / s;
+			q[0] = (M(0, 1) + M(1, 0)) / s;
+			q[1] = 0.25f * s;
+			q[2] = (M(1, 2) + M(2, 1)) / s;
+		}
+		else
+			q[0] = q[1] = q[2] = 0.f, q[3] = 1.f;
 	}
 	else
 	{
-		real s = (real)sqrt(1.f + m22 - m00 - m11) * 2.f;
+		real s = (real)sqrt(MAX(0.f, 1.f + m22 - m00 - m11)) * 2.f;
 
-		q[3] = (M(1, 0) - M(0, 1)) / s;
-		q[0] = (M(0, 2) + M(2, 0)) / s;
-		q[1] = (M(1, 2) + M(2, 1)) / s;
-		q[2] = 0.25f * s;
+		if (s > 1e-6f)
+		{
+			q[3] = (M(1, 0) - M(0, 1)) / s;
+			q[0] = (M(0, 2) + M(2, 0)) / s;
+			q[1] = (M(1, 2) + M(2, 1)) / s;
+			q[2] = 0.25f * s;
+		}
+		else
+			q[0] = q[1] = q[2] = 0.f, q[3] = 1.f;
 	}
 #undef M
+	{
+		real qlen = (real)sqrt((double)q[0] * q[0] + (double)q[1] * q[1] + (double)q[2] * q[2] + (double)q[3] * q[3]);
+
+		if (qlen > 1e-6f)
+		{
+			q[0] /= (float)qlen;
+			q[1] /= (float)qlen;
+			q[2] /= (float)qlen;
+			q[3] /= (float)qlen;
+		}
+		else
+			q[0] = q[1] = q[2] = 0.f, q[3] = 1.f;
+	}
 }
 
 static void ragdoll_jolt_metres(real_point3d const *p, float out[3])
@@ -1723,8 +1775,8 @@ static boolean ragdoll_rig_build(
 		body->box_centre[2] = 0.5f * (high.z + low.z);
 		body->friction = 0.8f;
 		body->restitution = 0.05f;
-		body->linear_damping = 0.05f;
-		body->angular_damping = 0.3f;
+		body->linear_damping = 0.14f;
+		body->angular_damping = 0.34f;
 		if (ragdolls_debug() >= 2)
 		{
 			platform_log("ragdolls: %s body %d %s (parent %d, class %d): %s of %d points, %.3f %.3f %.3f about %.3f %.3f %.3f, "
@@ -1737,7 +1789,7 @@ static boolean ragdoll_rig_build(
 
 	/* (species-specific mass, joint feel, bounce and water buoyancy) */
 	{
-		real friction = 0.8f, restitution = 0.05f, angular_damping = 0.3f;
+		real friction = 0.8f, restitution = 0.05f, angular_damping = 0.34f;
 		real joint_friction_scale = 1.f, chest_boost = 1.f;
 
 		total_mass = PIN(80.f * (height / 1.8f) * (height / 1.8f) * (height / 1.8f), 20.f, 950.f);
@@ -1783,10 +1835,10 @@ static boolean ragdoll_rig_build(
 		else if (ragdoll_name_has(rig->source, "elite"))
 		{
 			total_mass = 165.f;
-			friction = 0.82f;
-			restitution = 0.03f;
-			angular_damping = 0.32f;
-			joint_friction_scale = 1.1f;
+			friction = 0.88f;
+			restitution = 0.02f;
+			angular_damping = 0.42f;
+			joint_friction_scale = 1.25f;
 			rig->buoyancy = 0.82f;
 		}
 		else if (ragdoll_name_has(rig->source, "jackal"))
@@ -3068,6 +3120,7 @@ static boolean ragdoll_jolt_start(
 		ragdoll_jolt_metres(&node->position, out->position);
 		ragdoll_jolt_quaternion(&node->forward, &node->up, out->rotation);
 		memcpy(ragdoll->rig_turn[index], out->rotation, sizeof(ragdoll->rig_turn[index]));
+		memcpy(ragdoll->prev_turn[index], out->rotation, sizeof(ragdoll->prev_turn[index]));
 		out->velocity[0] = (particle->position.x - particle->previous.x) * RAGDOLL_JOLT_SPEED;
 		out->velocity[1] = (particle->position.y - particle->previous.y) * RAGDOLL_JOLT_SPEED;
 		out->velocity[2] = (particle->position.z - particle->previous.z) * RAGDOLL_JOLT_SPEED;
@@ -3254,9 +3307,54 @@ static void ragdoll_pose_make(
 	ragdoll->radius = 0.5f * ragdoll_distance(&low, &high) + RAGDOLL_SPHERE_MARGIN;
 	{
 		struct location location;
+		short prev_cluster = ragdoll->drawn_cluster;
 
 		scenario_location_from_point(&location, &ragdoll->center);
-		ragdoll->drawn_cluster = location.cluster_index;
+		/* (on convex sloped terrain like beach dunes/hills, the splayed AABB
+		midpoint can dip slightly beneath the BSP triangle; probe upward along +Z
+		and lift center+radius together so visibility cluster and lighting never
+		flicker to NONE/underground while keeping every node inside the sphere) */
+		if (location.cluster_index == NONE)
+		{
+			static real const lifts[2] = { 0.08f, 0.20f };
+			short l;
+
+			for (l = 0; l < 2 && location.cluster_index == NONE; l++)
+			{
+				real_point3d probe = ragdoll->center;
+
+				probe.z += lifts[l];
+				scenario_location_from_point(&location, &probe);
+				if (location.cluster_index != NONE)
+				{
+					ragdoll->center = probe;
+					ragdoll->radius += lifts[l];
+				}
+			}
+		}
+		if (location.cluster_index == NONE)
+		{
+			real_point3d probes[3];
+			short p_idx;
+
+			probes[0] = ragdoll->pose[0].position;
+			probes[1] = ragdoll->pose[0].position;
+			probes[1].z += 0.08f;
+			probes[2].x = ragdoll->center.x;
+			probes[2].y = ragdoll->center.y;
+			probes[2].z = high.z + 0.04f;
+			for (p_idx = 0; p_idx < 3 && location.cluster_index == NONE; p_idx++)
+				scenario_location_from_point(&location, &probes[p_idx]);
+		}
+		if (location.cluster_index != NONE)
+			ragdoll->drawn_cluster = location.cluster_index;
+		else if (prev_cluster == NONE)
+		{
+			struct object_datum const *obj = object_try_and_get(ragdoll->object_index);
+
+			if (obj && obj->object.location.cluster_index != NONE)
+				ragdoll->drawn_cluster = obj->object.location.cluster_index;
+		}
 	}
 }
 
@@ -3624,6 +3722,9 @@ static boolean ragdoll_start(
 	ragdoll->game_velocity = object->object.translational_velocity;
 	ragdoll->blow = FALSE;
 	ragdoll->rest_ticks = 0;
+	ragdoll->settle_ticks = 0;
+	ragdoll->settle_anchored = FALSE;
+	ragdoll->drawn_cluster = NONE;
 	ragdoll->impact_sound_cooldown = 0;
 	ragdoll->root_velocity = object->object.translational_velocity;
 	ragdoll->last_damage_hit_tick = 0;
@@ -3747,10 +3848,14 @@ static boolean ragdoll_step(
 {
 	real_matrix4x3 const *live = (real_matrix4x3 const *)object_header_block_get(ragdoll->object_index,
 		&object->object.node_matrices);
+	real_matrix4x3 saved_pose[RAGDOLL_MAXIMUM_NODES];
+	real_point3d saved_center;
+	real saved_radius;
+	short saved_cluster;
 	float positions[RAGDOLL_MAXIMUM_PARTICLES * 3];
 	float rotations[RAGDOLL_MAXIMUM_PARTICLES * 4];
 	real_vector3d root_v;
-	real most = 0.f;
+	real most = 0.f, most_rot = 0.f, most_drift = 0.f, most_drawn = 0.f;
 	short index;
 
 	if (ragdoll->jolt == NONE || ragdoll->jolt_generation != physics_jolt_generation())
@@ -3758,6 +3863,10 @@ static boolean ragdoll_step(
 		*reason = _ragdoll_released_map;
 		return FALSE;
 	}
+	memcpy(saved_pose, ragdoll->pose, (size_t)ragdoll->node_count * sizeof(real_matrix4x3));
+	saved_center = ragdoll->center;
+	saved_radius = ragdoll->radius;
+	saved_cluster = ragdoll->drawn_cluster;
 	physics_jolt_rig_get_poses(ragdoll->jolt, positions, rotations, ragdoll->particle_count);
 	for (index = 0; index < ragdoll->particle_count; index++)
 	{
@@ -3765,8 +3874,9 @@ static boolean ragdoll_step(
 		float const *position = &positions[3 * index];
 		float const *q = &rotations[4 * index];
 		float const *o = ragdoll->rig_turn[index];
+		float const *prev_q = ragdoll->prev_turn[index];
 		float x = -o[0], y = -o[1], z = -o[2], w = o[3];
-		real wijk[4];
+		real qn[4], qlen, dot, rot_delta, wijk[4], wlen;
 
 		particle->previous = particle->position;
 		particle->position.x = position[0] / RAGDOLL_JOLT_METRES;
@@ -3777,12 +3887,45 @@ static boolean ragdoll_step(
 			*reason = _ragdoll_released_not_a_number;
 			return FALSE;
 		}
+		qlen = (real)sqrt((double)q[0] * q[0] + (double)q[1] * q[1] + (double)q[2] * q[2] + (double)q[3] * q[3]);
+		if (!(qlen > 1e-6f))
+		{
+			*reason = _ragdoll_released_not_a_number;
+			return FALSE;
+		}
+		qn[0] = (real)q[0] / qlen;
+		qn[1] = (real)q[1] / qlen;
+		qn[2] = (real)q[2] / qlen;
+		qn[3] = (real)q[3] / qlen;
+		dot = qn[0] * prev_q[0] + qn[1] * prev_q[1] + qn[2] * prev_q[2] + qn[3] * prev_q[3];
+		if (dot < 0.f)
+			dot = -dot;
+		rot_delta = 1.f - MIN(dot, 1.f);
+		most_rot = MAX(most_rot, rot_delta);
+		ragdoll->prev_turn[index][0] = (float)qn[0];
+		ragdoll->prev_turn[index][1] = (float)qn[1];
+		ragdoll->prev_turn[index][2] = (float)qn[2];
+		ragdoll->prev_turn[index][3] = (float)qn[3];
 		most = MAX(most, ragdoll_distance(&particle->previous, &particle->position));
-		/* (its turn since the death: now times the death's inverse) */
-		wijk[0] = q[3] * w - q[0] * x - q[1] * y - q[2] * z;
-		wijk[1] = q[3] * x + q[0] * w + q[1] * z - q[2] * y;
-		wijk[2] = q[3] * y - q[0] * z + q[1] * w + q[2] * x;
-		wijk[3] = q[3] * z + q[0] * y - q[1] * x + q[2] * w;
+		if (ragdoll->settle_anchored)
+			most_drift = MAX(most_drift, ragdoll_distance(&ragdoll->settle_anchor[index], &particle->position));
+		/* (its turn since the death: now times the death's inverse, normalized
+		so basis_is_rotation in render_interpolation.c never fails on drift) */
+		wijk[0] = qn[3] * w - qn[0] * x - qn[1] * y - qn[2] * z;
+		wijk[1] = qn[3] * x + qn[0] * w + qn[1] * z - qn[2] * y;
+		wijk[2] = qn[3] * y - qn[0] * z + qn[1] * w + qn[2] * x;
+		wijk[3] = qn[3] * z + qn[0] * y - qn[1] * x + qn[2] * w;
+		wlen = (real)sqrt((double)wijk[0] * wijk[0] + (double)wijk[1] * wijk[1] + (double)wijk[2] * wijk[2] +
+			(double)wijk[3] * wijk[3]);
+		if (wlen > 1e-6f)
+		{
+			wijk[0] /= wlen;
+			wijk[1] /= wlen;
+			wijk[2] /= wlen;
+			wijk[3] /= wlen;
+		}
+		else
+			wijk[0] = 1.f, wijk[1] = wijk[2] = wijk[3] = 0.f;
 		ragdoll_rotation_from_quaternion(wijk, &particle->delta);
 	}
 	if (ragdoll_distance(&ragdoll->particles[0].position, &live[ragdoll->particles[0].node_index].position) >
@@ -3791,7 +3934,33 @@ static boolean ragdoll_step(
 		*reason = _ragdoll_released_far;
 		return FALSE;
 	}
+	/* (net-displacement settling window: detects in-place slope chatter where
+	individual joints bounce >1.5 mm/tick against angled terrain triangles while
+	making <1.8 cm net progress over 0.6 s, without interrupting true downhill slides) */
+	if (!ragdoll->settle_anchored || ragdoll->drive_ticks > 0 || ragdoll->blow ||
+		most >= RAGDOLL_SETTLE_STEP || most_rot >= RAGDOLL_SETTLE_ANGLE || most_drift >= RAGDOLL_SETTLE_DRIFT)
+	{
+		for (index = 0; index < ragdoll->particle_count; index++)
+			ragdoll->settle_anchor[index] = ragdoll->particles[index].position;
+		ragdoll->settle_anchored = TRUE;
+		ragdoll->settle_ticks = 0;
+	}
+	else
+		ragdoll->settle_ticks++;
 	ragdoll_pose_make(ragdoll);
+	for (index = 0; index < ragdoll->node_count; index++)
+		most_drawn = MAX(most_drawn, ragdoll_distance(&saved_pose[index].position, &ragdoll->pose[index].position));
+	/* (visual micro-chatter deadband while settling on slopes: hold the pose
+	bit-identical when every bone moved less than 1.7 mm and <1.4 deg so limbs
+	and RT skinning do not visibly flicker during final contact settling) */
+	if (ragdoll->age >= RAGDOLL_SLEEP_AGE / 2 && ragdoll->settle_ticks >= 4 && ragdoll->drive_ticks <= 0 &&
+		!ragdoll->blow && most_drawn < RAGDOLL_POSE_DEADBAND && most_rot < 0.00008f && saved_cluster != NONE)
+	{
+		memcpy(ragdoll->pose, saved_pose, (size_t)ragdoll->node_count * sizeof(real_matrix4x3));
+		ragdoll->center = saved_center;
+		ragdoll->radius = saved_radius;
+		ragdoll->drawn_cluster = saved_cluster;
+	}
 	ragdoll_between(&ragdoll->particles[0].previous, &ragdoll->particles[0].position, &root_v);
 	ragdoll_impact_sound(ragdoll, object, &root_v);
 	/* (debug.ragdolls 2: a vehicle's hit's first three seconds, the body
@@ -3829,13 +3998,16 @@ static boolean ragdoll_step(
 	ragdoll->body = object->object.position;
 	ragdoll->age++;
 	ragdoll->awake_ticks++;
-	/* (Jolt's sleep, or ours: no part moved 1.5 mm a tick for half a second
-	- a body that shivers in a corner) */
-	ragdoll->still_ticks = most < RAGDOLL_STILL ? ragdoll->still_ticks + 1 : 0;
+	/* (Jolt's sleep, or ours: no part moved 1.5 mm a tick for half a second, or
+	trapped in in-place slope chatter with <1.8 cm net drift over 0.6 s) */
+	ragdoll->still_ticks = (most < RAGDOLL_STILL && most_drawn < RAGDOLL_STILL_DRAWN && most_rot < 0.00015f) ?
+		ragdoll->still_ticks + 1 : 0;
 	if (!physics_jolt_rig_active(ragdoll->jolt))
 		ragdoll_sleep(ragdoll, "at rest (jolt)");
 	else if (ragdoll->still_ticks >= RAGDOLL_SLEEP_TICKS && ragdoll->age >= RAGDOLL_SLEEP_AGE)
 		ragdoll_sleep(ragdoll, "at rest (still)");
+	else if (ragdoll->settle_ticks >= RAGDOLL_SETTLE_TICKS && ragdoll->age >= RAGDOLL_SLEEP_AGE)
+		ragdoll_sleep(ragdoll, "at rest (settled)");
 	else if (ragdoll->awake_ticks >= RAGDOLL_AWAKE_TICKS)
 		ragdoll_sleep(ragdoll, "awake too long");
 	return TRUE;
@@ -4426,7 +4598,9 @@ static void ragdoll_follow(
 
 		if (game_at_rest && !ragdoll->blow)
 		{
-			if (ragdoll->rest_ticks < RAGDOLL_FOLLOW_REST_TICKS)
+			if (TEST_FLAG(object->object.flags, _object_at_rest_bit) && ragdoll->age >= RAGDOLL_SLEEP_AGE)
+				ragdoll->rest_ticks = RAGDOLL_FOLLOW_REST_TICKS;
+			else if (ragdoll->rest_ticks < RAGDOLL_FOLLOW_REST_TICKS)
 				ragdoll->rest_ticks++;
 		}
 		else
@@ -4767,8 +4941,11 @@ void ragdolls_note_damage_hit(
 			ragdoll_make_room_for_wake((short)(ragdoll - ragdolls));
 			ragdoll->state = _ragdoll_awake;
 			ragdoll->still_ticks = 0;
+			ragdoll->settle_ticks = 0;
+			ragdoll->settle_anchored = FALSE;
 			ragdoll->awake_ticks = 0;
-			ragdoll->rest_ticks = 0;
+			ragdoll->rest_ticks = TEST_FLAG(object->object.flags, _object_at_rest_bit) ?
+				RAGDOLL_FOLLOW_REST_TICKS : 0;
 			ragdoll->woken = ++ragdoll_sequence;
 			ragdoll_stats.woken++;
 			if (ragdolls_debug())
@@ -4778,8 +4955,11 @@ void ragdolls_note_damage_hit(
 		else
 		{
 			ragdoll->still_ticks = 0;
+			ragdoll->settle_ticks = 0;
+			ragdoll->settle_anchored = FALSE;
 			ragdoll->awake_ticks = MIN(ragdoll->awake_ticks, RAGDOLL_AWAKE_TICKS / 2);
-			ragdoll->rest_ticks = 0;
+			if (!TEST_FLAG(object->object.flags, _object_at_rest_bit))
+				ragdoll->rest_ticks = 0;
 			ragdoll->woken = ++ragdoll_sequence;
 		}
 		hit_note.hit_count = note->hit_count;
@@ -5036,10 +5216,15 @@ static void ragdoll_ray_hit_internal(
 		ragdoll->blow = TRUE;
 		if (ragdoll->state == _ragdoll_asleep)
 		{
+			struct object_datum const *hit_obj = object_try_and_get(ragdoll->object_index);
+
 			ragdoll->state = _ragdoll_awake;
 			ragdoll->still_ticks = 0;
+			ragdoll->settle_ticks = 0;
+			ragdoll->settle_anchored = FALSE;
 			ragdoll->awake_ticks = 0;
-			ragdoll->rest_ticks = 0;
+			ragdoll->rest_ticks = (hit_obj && TEST_FLAG(hit_obj->object.flags, _object_at_rest_bit)) ?
+				RAGDOLL_FOLLOW_REST_TICKS : 0;
 			ragdoll->woken = ++ragdoll_sequence;
 			ragdoll_stats.woken++;
 			if (ragdolls_debug())
@@ -5052,8 +5237,9 @@ static void ragdoll_ray_hit_internal(
 		else
 		{
 			ragdoll->still_ticks = 0;
+			ragdoll->settle_ticks = 0;
+			ragdoll->settle_anchored = FALSE;
 			ragdoll->awake_ticks = MIN(ragdoll->awake_ticks, RAGDOLL_AWAKE_TICKS / 2);
-			ragdoll->rest_ticks = 0;
 			ragdoll->woken = ++ragdoll_sequence;
 		}
 
@@ -5171,10 +5357,15 @@ void ragdolls_note_area_blast(
 		do not set ragdoll->blow which would double-apply Halo's game velocity delta) */
 		if (ragdoll->state == _ragdoll_asleep)
 		{
+			struct object_datum const *blast_obj = object_try_and_get(ragdoll->object_index);
+
 			ragdoll->state = _ragdoll_awake;
 			ragdoll->still_ticks = 0;
+			ragdoll->settle_ticks = 0;
+			ragdoll->settle_anchored = FALSE;
 			ragdoll->awake_ticks = 0;
-			ragdoll->rest_ticks = 0;
+			ragdoll->rest_ticks = (blast_obj && TEST_FLAG(blast_obj->object.flags, _object_at_rest_bit)) ?
+				RAGDOLL_FOLLOW_REST_TICKS : 0;
 			ragdoll->woken = ++ragdoll_sequence;
 			ragdoll_stats.woken++;
 			if (ragdolls_debug())
@@ -5187,8 +5378,9 @@ void ragdolls_note_area_blast(
 		else
 		{
 			ragdoll->still_ticks = 0;
+			ragdoll->settle_ticks = 0;
+			ragdoll->settle_anchored = FALSE;
 			ragdoll->awake_ticks = MIN(ragdoll->awake_ticks, RAGDOLL_AWAKE_TICKS / 2);
-			ragdoll->rest_ticks = 0;
 			ragdoll->woken = ++ragdoll_sequence;
 		}
 
@@ -5486,16 +5678,30 @@ void ragdolls_tick(
 			ragdoll->jolt_generation == physics_jolt_generation() &&
 			ragdoll_distance(&ragdoll->body, &object->object.position) > RAGDOLL_FOLLOW_WAKE)
 		{
-			physics_jolt_rig_set_active(ragdoll->jolt, TRUE);
-			ragdoll->state = _ragdoll_awake;
-			ragdoll->still_ticks = 0;
-			ragdoll->awake_ticks = 0;
-			ragdoll->woken = ++ragdoll_sequence;
-			ragdoll_stats.woken++;
-			woken_awake++;
-			if (ragdolls_debug())
-				platform_log("ragdolls: %08lx (%s) woken: its body moved", (unsigned long)ragdoll->object_index,
-					ragdoll_object_name(ragdoll->object_index));
+			if (TEST_FLAG(object->object.flags, _object_at_rest_bit) &&
+				ragdoll_length(&object->object.translational_velocity) < 0.005f &&
+				ragdoll_distance(&ragdoll->body, &object->object.position) < 0.08f)
+			{
+				/* (do not repeatedly re-wake a settled slope corpse for tiny
+				stationary game-pill drift) */
+				ragdoll->body = object->object.position;
+			}
+			else
+			{
+				physics_jolt_rig_set_active(ragdoll->jolt, TRUE);
+				ragdoll->state = _ragdoll_awake;
+				ragdoll->still_ticks = 0;
+				ragdoll->settle_ticks = 0;
+				ragdoll->settle_anchored = FALSE;
+				ragdoll->awake_ticks = 0;
+				ragdoll->body = object->object.position;
+				ragdoll->woken = ++ragdoll_sequence;
+				ragdoll_stats.woken++;
+				woken_awake++;
+				if (ragdolls_debug())
+					platform_log("ragdolls: %08lx (%s) woken: its body moved", (unsigned long)ragdoll->object_index,
+						ragdoll_object_name(ragdoll->object_index));
+			}
 		}
 		else if (ragdoll->state == _ragdoll_asleep && ragdoll_ticks - ragdoll->started_tick < RAGDOLL_FLIGHT_TICKS)
 			ragdoll->body = object->object.position;
@@ -5535,8 +5741,14 @@ void ragdolls_tick(
 			{
 				ragdoll->state = _ragdoll_awake;
 				ragdoll->still_ticks = 0;
+				ragdoll->settle_ticks = 0;
+				ragdoll->settle_anchored = FALSE;
 				ragdoll->awake_ticks = 0;
-				ragdoll->rest_ticks = 0;
+				/* (if Halo's dead game pill is already at rest, keep the leash
+				tapered to zero so contact wakes never yank sloped corpses uphill) */
+				ragdoll->rest_ticks = (TEST_FLAG(object->object.flags, _object_at_rest_bit) &&
+					ragdoll_length(&object->object.translational_velocity) < 0.005f) ?
+					RAGDOLL_FOLLOW_REST_TICKS : 0;
 				ragdoll->woken = ++ragdoll_sequence;
 				ragdoll_stats.woken++;
 				woken_awake++;

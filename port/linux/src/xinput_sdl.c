@@ -4333,6 +4333,10 @@ static void photo_mode_input_update(const struct platform_input_state *input, co
 		photo_mode_in.cycle_bounces = input->keys[SDL_SCANCODE_B] ? 1 : 0;
 		photo_mode_in.toggle_mode = (input->keys[SDL_SCANCODE_M] ||
 			(pad && (pad->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT))) ? 1 : 0;
+		photo_mode_in.toggle_renderer = (input->keys[SDL_SCANCODE_TAB] || input->keys[SDL_SCANCODE_C] ||
+			(pad && (pad->wButtons & XINPUT_GAMEPAD_BACK))) ? 1 : 0;
+		photo_mode_in.cycle_dof = (input->keys[SDL_SCANCODE_P] || input->keys[SDL_SCANCODE_L] ||
+			(pad && (pad->wButtons & XINPUT_GAMEPAD_DPAD_LEFT))) ? 1 : 0;
 		photo_mode_in.gamepad_used = halo_gamepad_last_used();
 	}
 	else

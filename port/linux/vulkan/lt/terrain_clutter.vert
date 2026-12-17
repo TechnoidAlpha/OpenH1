@@ -14,8 +14,9 @@ layout(set = 0, binding = 0, std140) uniform ClutterConstants
     uvec4 chunk_meta;       // x = corners_word, y = positions_word, z = attributes_word, w = materials_word
     uvec4 extra;            // x = pt_flags, y = biome, z = tri_count, w = inst_base_word
     vec4 cam_eye_time;      // xyz = live camera eye (world), w = monotonic elapsed time (seconds)
-    vec4 bend_spheres[4];   // xyz = world center (player boots + 3 nearest vehicles/bipeds), w = radius (0 = off)
+    vec4 bend_spheres[4];   // xyz = world center (ground-truth wheels/feet/hover jets), w = radius (0 = off)
     vec4 fade_params;       // x = biome wind amplitude, yzw = reserved
+    vec4 surface_sim_meta;  // xy = clipmap origin_xy (wu), z = inv_extent (1/40), w = mode/active (1.0 = grass)
 } cc;
 
 layout(set = 0, binding = 1, std140) uniform Draw
@@ -30,6 +31,10 @@ layout(set = 4, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
 } table;
+
+// Persistent GPU Surface Interaction Clipmap (512x513 RGBA16F; rows 0..511 = data, row 512 = metadata).
+// Bound in hit set (set 4, binding 5) with a 1x1 black dummy fallback whenever inactive.
+layout(set = 4, binding = 5) uniform sampler2D surface_sim;
 
 invariant gl_Position;
 
@@ -116,7 +121,7 @@ void main()
         float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
         float grow;
         if (tier == 0u)
-            grow = smoothstep(15.50, 11.00, cam_d);      // Tier 0: Coarse persistent grass (47.2m -> 33.5m)
+            grow = smoothstep(18.00, 12.50, cam_d);      // Tier 0: Coarse persistent grass (54.9m -> 38.1m)
         else if (tier == 1u)
             grow = smoothstep(7.80, 5.00, cam_d);        // Tier 1: Fine infill grass (23.8m -> 15.2m)
         else if (tier == 2u)
@@ -140,6 +145,48 @@ void main()
         lpos.z *= grow;
         lpos.xy *= mix(is_grass ? 0.45 : 0.35, 1.0, grow);
 
+        // Persistent GPU Grass Trail Clipmap (Warthog tire ruts, Ghost hover wakes, Spartan boot trails,
+        // grenade blast craters). Sampled at instance world XY with smooth 0..0.08 border fade and
+        // strict v-clamping inside [0.5/513, 511.5/513] so row y=512 metadata is NEVER sampled.
+        vec2 sim_bend = vec2(0.0);
+        float sim_flatten = 0.0;
+        float h = clamp(uv.x, 0.0, 1.0);
+        float h_w = h * (0.45 + 0.55 * h);
+        float grown_lz = lpos.z;
+        if (is_grass && cc.surface_sim_meta.w > 0.5 && cc.surface_sim_meta.w < 1.5 && cc.surface_sim_meta.z > 0.0)
+        {
+            vec2 sim_uv = (inst_pos.xy - cc.surface_sim_meta.xy) * cc.surface_sim_meta.z;
+            if (all(greaterThanEqual(sim_uv, vec2(0.0))) && all(lessThanEqual(sim_uv, vec2(1.0))))
+            {
+                vec2 bd = min(sim_uv, vec2(1.0) - sim_uv);
+                float bt = clamp(min(bd.x, bd.y) * (1.0 / 0.08), 0.0, 1.0);
+                float bw = bt * bt * bt * (bt * (bt * 6.0 - 15.0) + 10.0);
+                if (bw > 1.0e-4)
+                {
+                    // C1 Hermite-filtered sample strictly inside data rows [0..511]
+                    vec2 tc = clamp(sim_uv * 512.0 - 0.5, vec2(0.0), vec2(511.0));
+                    vec2 ti = floor(tc);
+                    vec2 tf = tc - ti;
+                    vec2 ts = tf * tf * (3.0 - 2.0 * tf);
+                    vec2 loc = (ti + ts + 0.5) * (1.0 / 512.0);
+                    vec2 tex_uv = vec2(
+                        clamp(loc.x, 0.5 / 512.0, 511.5 / 512.0),
+                        clamp(loc.y * (512.0 / 513.0), 0.5 / 513.0, 511.5 / 513.0));
+                    vec4 sim = textureLod(surface_sim, tex_uv, 0.0);
+                    if (!any(isnan(sim)) && !any(isinf(sim)))
+                    {
+                        sim_flatten = clamp(sim.z * bw, 0.0, 1.0);
+                        sim_bend = sim.xy * bw;
+                        float blen = length(sim_bend);
+                        if (blen > 1.0)
+                            sim_bend /= blen;
+                    }
+                }
+            }
+            if (sim_flatten > 1.0e-3 && h_w > 1.0e-5)
+                lpos.z *= mix(1.0, 0.24, sim_flatten * h_w);
+        }
+
         vec4 lp4 = vec4(lpos, 1.0);
         wpos = vec3(dot(r0, lp4), dot(r1, lp4), dot(r2, lp4));
 
@@ -149,11 +196,27 @@ void main()
 
         if (is_grass)
         {
-            float h = clamp(uv.x, 0.0, 1.0);
             float flex = h * h;
 
-            // Subtle organic travelling breeze + blade flutter (strictly rooted at h = 0)
-            float wind_amp = cc.fade_params.x;
+            // Persistent trail arc-length lateral lean along tire/boot/hover wake direction
+            if ((sim_flatten > 1.0e-3 || dot(sim_bend, sim_bend) > 1.0e-6) && h_w > 1.0e-5)
+            {
+                float scale_est = length(r2.xyz);
+                float world_h = max(grown_lz, 0.0) * scale_est;
+                float z_ratio = mix(1.0, 0.24, sim_flatten * h_w);
+                float arc_lat = sqrt(max(1.0 - z_ratio * z_ratio, 0.0)) * world_h;
+                float bend_len = length(sim_bend);
+                vec2 fallback_dir = vec2(r0.x, r1.x);
+                float fb_len = length(fallback_dir);
+                vec2 bend_dir = (bend_len > 1.0e-4) ? (sim_bend / bend_len)
+                    : (fb_len > 1.0e-4 ? (fallback_dir / fb_len) : vec2(1.0, 0.0));
+                float lat_disp = max(arc_lat * (0.55 + 0.45 * bend_len), world_h * bend_len * h_w * 0.65);
+                wpos.xy += bend_dir * lat_disp;
+                wnorm = normalize(wnorm + vec3(bend_dir * (0.55 * max(bend_len, sim_flatten) * h), 0.35 * sim_flatten * h));
+            }
+
+            // Subtle organic travelling breeze + blade flutter (strictly rooted at h = 0; damped when flattened)
+            float wind_amp = cc.fade_params.x * (1.0 - 0.82 * sim_flatten);
             if (wind_amp > 0.001 && flex > 1.0e-5)
             {
                 float t = cc.cam_eye_time.w;

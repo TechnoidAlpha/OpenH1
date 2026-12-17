@@ -105,9 +105,12 @@ vec3 pt_fogged_linear(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
     vec3 atm_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 5, last), 0).rgb;
     vec3 pln_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 6, last), 0).rgb;
     ivec2 vol_sz = textureSize(lt2_read_pt_volume, 0);
-    if (fog.planar.y > 1.0e-5 && vol_sz.x > 1)
+    bool pt_vol_on = vol_sz.x > 1;
+    vec4 pt_vol = pt_vol_on ? texelFetch(lt2_read_pt_volume, clamp(pixel, ivec2(0), vol_sz - 1), 0) : vec4(0.0, 0.0, 0.0, -1.0);
+    bool pt_vol_planar = pt_vol_on && fog.planar.y > 1.0e-5 && pt_vol.a >= 0.0;
+    vec3 pt_shafts = (pt_vol_on && pt_vol.a < 0.0) ? max(pt_vol.rgb, vec3(0.0)) : vec3(0.0);
+    if (pt_vol_planar)
     {
-        vec4 pt_vol = texelFetch(lt2_read_pt_volume, clamp(pixel, ivec2(0), vol_sz - 1), 0);
         float T_pln = clamp(pt_vol.a, 0.0, 1.0);
         vec3 S_pln = max(pt_vol.rgb, vec3(0.0));
         float f_a = fog_coverage(fog, eye, p, z).x;
@@ -121,7 +124,7 @@ vec3 pt_fogged_linear(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
     }
     float transmittance = fog_transmittance(fog, eye, p, z);
     vec2 shares = fog_shares(fog_coverage(fog, eye, p, z), fog_eye_share(fog, eye, open_dom.w));
-    vec3 scattered = max((atm_col * shares.x + pln_col * shares.y) * pt_fog_light_ratio(z) + air, vec3(0.0));
+    vec3 scattered = max((atm_col * shares.x + pln_col * shares.y) * pt_fog_light_ratio(z) + air + pt_shafts, vec3(0.0));
     return transmittance * seen + scattered;
 }
 
@@ -230,6 +233,13 @@ void main()
                 vec3 atm_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 5, last), 0).rgb;
                 vec3 sky_air = (flags & LT2_READ_AIR) != 0u ?
                     pt_read_air(pixel, width, corners, full_corners, words, true, false) : vec3(0.0);
+                ivec2 vol_sz = textureSize(lt2_read_pt_volume, 0);
+                if (vol_sz.x > 1)
+                {
+                    vec4 pt_vol = texelFetch(lt2_read_pt_volume, clamp(pixel, ivec2(0), vol_sz - 1), 0);
+                    if (pt_vol.a < 0.0)
+                        sky_air += max(pt_vol.rgb, vec3(0.0));
+                }
                 vec3 clear_lin = pt_shoulder(max(atm_col * pt_fog_light_ratio(far) + sky_air, vec3(0.0)) * exposure,
                     rr_target);
                 over = vec4(pow(max(clear_lin, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);

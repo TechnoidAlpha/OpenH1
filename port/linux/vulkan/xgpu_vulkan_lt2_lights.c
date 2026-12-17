@@ -1632,7 +1632,8 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 	{
 		uint32_t stride = 1u;
 		int pure_pt = xgpu_vulkan_pt_on() != 0;
-		int have_sun = lt2_lights.suns > 0;
+		int sky_culled = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
+		int have_sun = lt2_lights.suns > 0 && !sky_culled;
 		int has_dyn = lt2_lights.changing > 0;
 		uint32_t carry_spec, air_spec;
 
@@ -1667,6 +1668,20 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 						stride = 8u;
 					else if (pf < 0.45f)
 						stride = 4u;
+					else
+						stride = 1u;
+				}
+				else if (sky_culled)
+				{
+					/* Indoor PVS-culled BSPs (e.g. c40 BSP 2, b40 corridors): static emissive
+					 * strips never move while dynamic combat lights & flashlight run live every
+					 * frame in lt2_lights_air_carry.comp, so 8-frame still carry halves RT rays. */
+					if (pf < 0.15f)
+						stride = 8u;
+					else if (pf < 0.40f)
+						stride = 4u;
+					else if (pf < 0.60f)
+						stride = 2u;
 					else
 						stride = 1u;
 				}
@@ -1977,7 +1992,7 @@ int xgpu_vulkan_lt2_lights_air_needed(const struct xgpu_vulkan_lt2_frame *frame)
 	float fog[4][4];
 	float screen[4];
 	int has_fog = 0;
-	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0;
+	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0 && !xgpu_vulkan_lt2_sky_pvs_culled();
 	int transp = lt2d.air_transp_countdown > 0;
 
 	if (lt2d.air_transp_countdown > 0)

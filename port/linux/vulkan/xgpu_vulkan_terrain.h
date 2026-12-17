@@ -32,7 +32,7 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 /* Reserved RT mesh and material slots for TLAS-instanced 3D micro-clutter prototypes */
 #define XGPU_TERRAIN_CLUTTER_MESH_BASE     4080u
 #define XGPU_TERRAIN_CLUTTER_PROTO_COUNT   12u
-#define XGPU_TERRAIN_CLUTTER_MAX_INSTANCES 4608u
+#define XGPU_TERRAIN_CLUTTER_MAX_INSTANCES 6144u
 #define XGPU_TERRAIN_CLUTTER_INST_WORDS    16u
 #define XGPU_TERRAIN_CLUTTER_MAX_CHUNKS    16u
 #define XGPU_TERRAIN_CLUTTER_MAT_BASE      4080u
@@ -57,9 +57,9 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 /* Mathematically pop-free radial distances (world units; 1 wu = 3.048m):
  *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) for every tier -> 0% pop-in guaranteed! */
 #define XGPU_TERRAIN_CLUTTER_GRASS_STEP        0.32f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER   17.50f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO      15.50f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL      11.00f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER   20.00f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO      18.00f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL      12.50f
 #define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER    9.50f
 #define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO       7.80f
 #define XGPU_TERRAIN_CLUTTER_R_INNER_FULL       5.00f

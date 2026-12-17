@@ -265,6 +265,8 @@ struct halo_photo_mode_input
 	int reset_view;
 	int cycle_bounces;
 	int toggle_mode;
+	int toggle_renderer;
+	int cycle_dof;
 	int gamepad_used;
 };
 

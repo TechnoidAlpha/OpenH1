@@ -136,9 +136,11 @@ struct pt_volume_own
 	float fog_params[4];
 	float planar_col[4];
 	float sky_open[4];
+	float atmo_params[4];
+	float atmo_col[4];
 	uint32_t seed[4];
 };
-_Static_assert(sizeof(struct pt_volume_own) == 80, "lt2_pt_volume.comp LT2_OWN 80 bytes");
+_Static_assert(sizeof(struct pt_volume_own) == 112, "lt2_pt_volume.comp LT2_OWN 112 bytes");
 
 struct fog_sim_injector
 {
@@ -192,8 +194,9 @@ static struct
 	/* the sun's image made this frame */
 	int sun_now;
 	int said;
-	/* SOTA Interactive 3D Volumetric Floor Fog state */
+	/* SOTA Interactive 3D Volumetric Floor Fog & Pre-DLSS-RR Sun Shafts state */
 	int fog_sim_on;
+	int sun_shafts_on, sun_shafts_forced;
 	int fog_sim_active, fog_sim_valid, fog_sim_parity, fog_sim_said;
 	uint32_t fog_sim_frames;
 	struct xgpu_vulkan_image *fog_sim[2];
@@ -239,6 +242,7 @@ static void volume_settings(void)
 	const char *sun = getenv("HALO_LT2_VOLUME_SUN"), *spots = getenv("HALO_PT_VOLUME_SPOTS");
 	const char *vscale = getenv("HALO_LT2_VOLUME_SCALE");
 	const char *ifog = getenv("HALO_INTERACTIVE_FOG");
+	const char *shafts = getenv("HALO_PT_SUN_SHAFTS");
 	const char *ssim = getenv("HALO_SURFACE_SIM");
 	const char *wsim = getenv("HALO_WATER_SIM");
 
@@ -255,6 +259,8 @@ static void volume_settings(void)
 	volume.sun_on = !(sun && sun[0] == '0');
 	volume.spots_on = !(spots && spots[0] == '0');
 	volume.fog_sim_on = !(ifog && ifog[0] == '0');
+	volume.sun_shafts_on = !(shafts && shafts[0] == '0');
+	volume.sun_shafts_forced = (shafts && shafts[0] == '1') ? 1 : 0;
 	volume.surface_sim_on = !(ssim && ssim[0] == '0');
 	volume.water_sim_on = !(wsim && wsim[0] == '0');
 	volume.vol_scale = (vscale && *vscale) ? atoi(vscale) : 0;
@@ -655,11 +661,6 @@ static void fog_sim_free_resources(void)
 			volume.fog_sim[k] = NULL;
 		}
 	}
-	if (volume.pt_volume)
-	{
-		xgpu_vulkan_lt2_image_free(volume.pt_volume);
-		volume.pt_volume = NULL;
-	}
 	if (volume.fog_sim_injectors)
 	{
 		xgpu_vulkan_lt2_buffer_free(volume.fog_sim_injectors);
@@ -668,7 +669,6 @@ static void fog_sim_free_resources(void)
 	volume.fog_sim_active = 0;
 	volume.fog_sim_valid = 0;
 	volume.fog_sim_parity = 0;
-	volume.pt_volume_drawn = 0;
 	volume.fog_sim_prev_eye_valid = 0;
 	volume.proxy_prev_count = 0;
 	volume.light_prev_count = 0;
@@ -677,6 +677,12 @@ static void fog_sim_free_resources(void)
 void xgpu_vulkan_lt2_fog_sim_shutdown(void)
 {
 	fog_sim_free_resources();
+	if (volume.pt_volume)
+	{
+		xgpu_vulkan_lt2_image_free(volume.pt_volume);
+		volume.pt_volume = NULL;
+	}
+	volume.pt_volume_drawn = 0;
 	volume.fog_sim_said = 0;
 }
 
@@ -1217,8 +1223,7 @@ int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, NULL);
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME, NULL);
-		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_VOLUME, NULL);
-		if (volume.fog_sim[0] || volume.fog_sim[1] || volume.pt_volume)
+		if (volume.fog_sim[0] || volume.fog_sim[1])
 			fog_sim_free_resources();
 		volume.fog_sim_active = 0;
 		return 0;
@@ -1364,18 +1369,22 @@ int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 }
 
 /* Pre-DLSS-RR Stochastic Path-Traced Participating Media pass (lt/lt2_pt_volume.comp).
- * Runs ONLY when interactive planar floor fog is active in PT mode (0.00 ms on non-planar maps). */
+ * Runs in PT mode for interactive planar floor fog (Chill Out, c10, a50, d20) AND/OR
+ * outdoor shadowed atmospheric sun shafts (a30, b30, c10, b40, Blood Gulch; controlled by
+ * HALO_PT_SUN_SHAFTS, default ON unless "0"). Zero GPU cost (0.00 ms) indoors without planar fog. */
 int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_sharc)
 {
 	struct pt_volume_own own;
-	struct xgpu_vulkan_buffer *lamps, *lamp_bvh, *regir;
-	uint32_t lamp_count, flags = 0u, groups[3];
+	struct xgpu_vulkan_capabilities vcaps;
+	float fog[4][4];
+	uint32_t lamp_count = 0u, flags = 0u, groups[3];
 	int written[1] = { LT2_IMAGE_PT_VOLUME };
-	int indoor_only;
+	int has_planar = 0, has_sun_shafts = 0, has_sun = 0, indoor_only = 0;
+	float atmo_lit = 0.0f;
 
+	volume_settings();
 	volume.pt_volume_drawn = 0;
-	if (!frame || !frame->pass || !volume.fog_sim_active || !volume.fog_sim_valid ||
-		!volume.fog_sim[volume.fog_sim_parity] || !xgpu_vulkan_pt_on())
+	if (!frame || !frame->pass || !xgpu_vulkan_pt_on())
 	{
 		if (frame)
 			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_VOLUME, NULL);
@@ -1387,6 +1396,32 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 		return 0;
 	}
 
+	has_planar = volume.fog_sim_active && volume.fog_sim_valid && volume.fog_sim[volume.fog_sim_parity] != NULL;
+	has_sun = frame->common && frame->common->lane[LT2_LANE_LIGHTS][0] > 0u &&
+		!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent();
+	if (volume.sun_shafts_on && has_sun && xgpu_vulkan_lt2_bake_lattice() && !xgpu_vulkan_lt2_bake_holding())
+	{
+		xgpu_vulkan_capabilities(&vcaps);
+		if ((vcaps.pt_recommended || volume.sun_shafts_forced) &&
+			xgpu_vulkan_lt_fog_now(frame->pass->camera[0], fog))
+		{
+			atmo_lit = volume.lit >= 0.0f ? volume.lit : fog[3][1];
+			if (fog[1][2] > 0.02f && fog[1][1] > fog[1][0] + 1.0f && atmo_lit > 0.05f)
+				has_sun_shafts = 1;
+		}
+	}
+
+	if (!has_planar && !has_sun_shafts)
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_VOLUME, NULL);
+		if (volume.pt_volume)
+		{
+			xgpu_vulkan_lt2_image_free(volume.pt_volume);
+			volume.pt_volume = NULL;
+		}
+		return 0;
+	}
+
 	volume.pt_volume = xgpu_vulkan_lt2_image(volume.pt_volume, XGPU_VULKAN_FORMAT_RGBA16F,
 		frame->width, frame->height);
 	if (!volume.pt_volume)
@@ -1395,53 +1430,75 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 		return 0;
 	}
 
-	lamps = xgpu_vulkan_lt2_bake_lamps();
-	lamp_bvh = xgpu_vulkan_lt2_bake_lamp_bvh();
-	lamp_count = xgpu_vulkan_lt2_bake_lamp_count();
-	regir = xgpu_vulkan_lt2_pt_regir();
-	if (lamps && lamp_count > 0u)
-	{
-		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, lamps);
-		if (regir)
-		{
-			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, regir);
-			flags |= 1u; /* VOL_FLAG_REGIR */
-		}
-		if (lamp_bvh)
-		{
-			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, lamp_bvh);
-			flags |= 2u; /* VOL_FLAG_BVH */
-		}
-	}
-	if (has_sharc)
-		flags |= 4u; /* VOL_FLAG_SHARC */
-	if (frame->common && frame->common->lane[LT2_LANE_LIGHTS][1] > 0u)
-		flags |= 8u; /* VOL_FLAG_DYN_LIGHTS */
-	if (frame->common && frame->common->lane[LT2_LANE_LIGHTS][0] > 0u &&
-		!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent())
+	memset(&own, 0, sizeof(own));
+	if (has_sun)
 		flags |= 16u; /* VOL_FLAG_SUN */
 
-	memset(&own, 0, sizeof(own));
-	memcpy(own.plane, volume.fog_sim_plane, sizeof(own.plane));
-	memcpy(own.fog_params, volume.fog_sim_params, sizeof(own.fog_params));
-	indoor_only = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
-	own.planar_col[0] = volume.fog_sim_planar_col[0];
-	own.planar_col[1] = volume.fog_sim_planar_col[1];
-	own.planar_col[2] = volume.fog_sim_planar_col[2];
-	own.planar_col[3] = indoor_only ? 1.0f : 0.0f;
-	xgpu_vulkan_lt2_sky_tag_mean(own.sky_open);
-	if (!indoor_only && !(own.sky_open[0] > 1.0e-5f || own.sky_open[1] > 1.0e-5f || own.sky_open[2] > 1.0e-5f) &&
-		(flags & 16u) == 0u)
+	if (has_planar)
 	{
-		indoor_only = 1;
-		own.planar_col[3] = 1.0f;
+		struct xgpu_vulkan_buffer *lamps = xgpu_vulkan_lt2_bake_lamps();
+		struct xgpu_vulkan_buffer *lamp_bvh = xgpu_vulkan_lt2_bake_lamp_bvh();
+		struct xgpu_vulkan_buffer *regir = xgpu_vulkan_lt2_pt_regir();
+
+		lamp_count = xgpu_vulkan_lt2_bake_lamp_count();
+		flags |= 32u; /* VOL_FLAG_PLANAR */
+		if (lamps && lamp_count > 0u)
+		{
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, lamps);
+			if (regir)
+			{
+				xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, regir);
+				flags |= 1u; /* VOL_FLAG_REGIR */
+			}
+			if (lamp_bvh)
+			{
+				xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, lamp_bvh);
+				flags |= 2u; /* VOL_FLAG_BVH */
+			}
+		}
+		if (has_sharc)
+			flags |= 4u; /* VOL_FLAG_SHARC */
+		if (frame->common && frame->common->lane[LT2_LANE_LIGHTS][1] > 0u)
+			flags |= 8u; /* VOL_FLAG_DYN_LIGHTS */
+
+		memcpy(own.plane, volume.fog_sim_plane, sizeof(own.plane));
+		memcpy(own.fog_params, volume.fog_sim_params, sizeof(own.fog_params));
+		indoor_only = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
+		own.planar_col[0] = volume.fog_sim_planar_col[0];
+		own.planar_col[1] = volume.fog_sim_planar_col[1];
+		own.planar_col[2] = volume.fog_sim_planar_col[2];
+		own.planar_col[3] = indoor_only ? 1.0f : 0.0f;
+		xgpu_vulkan_lt2_sky_tag_mean(own.sky_open);
+		if (!indoor_only && !(own.sky_open[0] > 1.0e-5f || own.sky_open[1] > 1.0e-5f || own.sky_open[2] > 1.0e-5f) &&
+			(flags & 16u) == 0u)
+		{
+			indoor_only = 1;
+			own.planar_col[3] = 1.0f;
+		}
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, volume.fog_sim[volume.fog_sim_parity]);
 	}
+
+	if (has_sun_shafts)
+	{
+		float atmo_rgb[3];
+
+		flags |= 64u; /* VOL_FLAG_SUN_SHAFTS */
+		own.atmo_params[0] = fog[1][0]; /* atmospheric start distance */
+		own.atmo_params[1] = fog[1][1]; /* atmospheric opaque distance */
+		own.atmo_params[2] = fog[1][2]; /* atmospheric max density D_a */
+		own.atmo_params[3] = 0.14f * (atmo_lit > 1.0f ? 1.0f : atmo_lit);
+		fog_sim_decode_color(fog[2][2], atmo_rgb);
+		own.atmo_col[0] = atmo_rgb[0];
+		own.atmo_col[1] = atmo_rgb[1];
+		own.atmo_col[2] = atmo_rgb[2];
+		own.atmo_col[3] = 0.35f; /* forward Mie cone cos threshold (~70 deg half-angle) */
+	}
+
 	own.seed[0] = (uint32_t)xgpu_vulkan_frame_number();
 	own.seed[1] = flags;
 	own.seed[2] = lamp_count;
 	own.seed[3] = 0u;
 
-	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, volume.fog_sim[volume.fog_sim_parity]);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_VOLUME, volume.pt_volume);
 	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8u;
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8u;

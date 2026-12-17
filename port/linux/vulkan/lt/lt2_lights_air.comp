@@ -76,6 +76,70 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 10u;
 #define AIR_LIST (AIR_MASKS + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
 #define AIR_CAPACITY uint(AIR_WIDTH * AIR_HEIGHT * AIR_DEPTH)
 #define AIR_OVERFLOW (AIR_LIST + AIR_CAPACITY)
+#define AIR_REGIR_BUF     LT2_BUFFER_OWN_VIS
+#define AIR_REGIR_MAGIC   0x52454731u
+#define AIR_REGIR_HEADER  16u
+#define AIR_REGIR_SLOTS   64u
+#define AIR_REGIR_CELLS_C 2048u
+#define AIR_REGIR_C0_CELL 2.0
+#define AIR_REGIR_C1_CELL 8.0
+// Opaque BSP structure (0x01) + opaque objects (0x02) + player (0x08); skips transparent glass (0x10).
+#define AIR_LAMP_SHADOW_MASK 0x0Bu
+
+float air_unpack_e6m10(uint p)
+{
+    uint c = p & 0xFFFFu;
+    if (c == 0u)
+        return 0.0;
+    return uintBitsToFloat((((c >> 10u) + 96u) << 23u) | ((c & 0x3FFu) << 13u));
+}
+
+bool air_regir_lookup(vec3 p_s, uint count, out uint cell_base)
+{
+    cell_base = 0u;
+    if (lt2_buffers[AIR_REGIR_BUF].words[3u] != AIR_REGIR_MAGIC ||
+        lt2_buffers[AIR_REGIR_BUF].words[7u] != count)
+        return false;
+    vec3 c0 = uintBitsToFloat(uvec3(
+        lt2_buffers[AIR_REGIR_BUF].words[0u],
+        lt2_buffers[AIR_REGIR_BUF].words[1u],
+        lt2_buffers[AIR_REGIR_BUF].words[2u]));
+    vec3 f0 = (p_s - c0) * (1.0 / AIR_REGIR_C0_CELL);
+    if (all(greaterThanEqual(f0, vec3(0.0))) && all(lessThan(f0, vec3(16.0, 16.0, 8.0))))
+    {
+        uvec3 c = uvec3(clamp(f0, vec3(0.0), vec3(15.999, 15.999, 7.999)));
+        uint cid = c.x | (c.y << 4u) | (c.z << 8u);
+        cell_base = AIR_REGIR_HEADER + cid * AIR_REGIR_SLOTS;
+        return (lt2_buffers[AIR_REGIR_BUF].words[cell_base] & 0xFFFFu) != 0xFFFFu;
+    }
+    vec3 c1 = uintBitsToFloat(uvec3(
+        lt2_buffers[AIR_REGIR_BUF].words[4u],
+        lt2_buffers[AIR_REGIR_BUF].words[5u],
+        lt2_buffers[AIR_REGIR_BUF].words[6u]));
+    vec3 f1 = (p_s - c1) * (1.0 / AIR_REGIR_C1_CELL);
+    if (all(greaterThanEqual(f1, vec3(0.0))) && all(lessThan(f1, vec3(16.0, 16.0, 8.0))))
+    {
+        uvec3 c = uvec3(clamp(f1, vec3(0.0), vec3(15.999, 15.999, 7.999)));
+        uint cid = AIR_REGIR_CELLS_C + (c.x | (c.y << 4u) | (c.z << 8u));
+        cell_base = AIR_REGIR_HEADER + cid * AIR_REGIR_SLOTS;
+        return (lt2_buffers[AIR_REGIR_BUF].words[cell_base] & 0xFFFFu) != 0xFFFFu;
+    }
+    return false;
+}
+
+// Fast hardware opaque shadow ray for indoor froxel static lamps (zero hit_textures fetches -> 3-5x faster).
+float air_lamp_shadow(vec3 origin, vec3 d, float t_max)
+{
+    if (!(t_max > 0.02))
+        return 1.0;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+        AIR_LAMP_SHADOW_MASK, origin, 0.015, d, t_max))
+    {
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
 
 float air_distance(float s, float near, float log2_step)
 {
@@ -479,11 +543,11 @@ bool air_add_static_lamp(uint k, vec3 p_lamp, float weight, bool shadow, float m
         return false;
     if (shadow && ldist > 0.05)
     {
-        vec3 vis = lt2_through(p_lamp, ldir, ldist - 0.02, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
+        float vis = air_lamp_shadow(p_lamp, ldir, ldist - 0.02);
         // In Pure-PT (no 3D radiosity probes), nearby room lamps still illuminate shadowed
         // under-walkway / alcove air volumes via 1-bounce diffuse wall/floor reflection.
         float local_bounce = 0.22 * (1.0 - smoothstep(3.5, 14.0, ldist));
-        power *= mix(vec3(local_bounce), vec3(1.0), vis);
+        power *= mix(local_bounce, 1.0, vis);
     }
     if (lt2_luminance(power) > 1.0e-4)
     {
@@ -577,7 +641,8 @@ void main()
     // Clamp in front of solid geometry when all 9 taps are closer OR a majority (>= 5 of 9)
     // hit foreground geometry with no deeper solid surface behind it (avoids single-pixel
     // jitter strobing on thin tank barrels / cliff silhouettes).
-    if ((every || (present_cnt >= 5 && !any_deeper_surface)) && farthest > 0.0 && ray_z > farthest)
+    bool clamped_behind_wall = (every || (present_cnt >= 5 && !any_deeper_surface)) && farthest > 0.0 && ray_z > farthest;
+    if (clamped_behind_wall)
         p = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
     vec3 e0_still = vec3(0.0), e1_still = vec3(0.0);
     float lamps_still = 0.0;
@@ -836,10 +901,39 @@ void main()
                         vec3 p_lamp = p;
                         uint k0 = 0xFFFFu, k1 = 0xFFFFu, k2 = 0xFFFFu, k3 = 0xFFFFu;
                         float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
+                        // Fast O(1) ReGIR lookup when temporal accumulation is active (4 reads vs 4x 40-deep BVH
+                        // walks on indoor rooms with dozens of emissive strips like c40 BSP 2), falling back to
+                        // Conty-Kulla Light BVH when ReGIR is unavailable or cell is out-of-bounds.
+                        bool used_regir = false;
+                        if (AIR_TEMPORAL && (own.air.y & 64u) != 0u)
+                        {
+                            uint rbase = 0u;
+                            if (air_regir_lookup(p_lamp, count, rbase))
+                            {
+                                uint r_start = (uint(column) * 7u + uint(row) * 13u + uint(slice) * 29u) & 15u;
+                                for (int pick = 0; pick < 4; ++pick)
+                                {
+                                    uint rslot = (r_start + uint(pick) * 16u) & (AIR_REGIR_SLOTS - 1u);
+                                    uint rword = lt2_buffers[AIR_REGIR_BUF].words[rbase + rslot];
+                                    uint found = rword & 0xFFFFu;
+                                    float pdf = air_unpack_e6m10(rword >> 16u);
+                                    if (found < count && pdf > 1.0e-5)
+                                    {
+                                        float sw = min(0.25 / max(pdf, 1.0e-4), 24.0);
+                                        if (k0 == 0xFFFFu || k0 == found)      { k0 = found; w0 += sw; }
+                                        else if (k1 == 0xFFFFu || k1 == found) { k1 = found; w1 += sw; }
+                                        else if (k2 == 0xFFFFu || k2 == found) { k2 = found; w2 += sw; }
+                                        else if (k3 == 0xFFFFu || k3 == found) { k3 = found; w3 += sw; }
+                                    }
+                                }
+                                used_regir = true;
+                            }
+                        }
                         // Pillar 4: Deterministic 4-sample stratified Conty-Kulla Light BVH descent
                         // (u = 0.125, 0.375, 0.625, 0.875) with exact PDF weighting & cone culling
                         // so indoor rooms recover true multi-lamp irradiance with zero frame flicker.
-                        if (lt2_buffers[GRID_BUF].words[0u] == 0x4C425648u &&
+                        if (!used_regir &&
+                            lt2_buffers[GRID_BUF].words[0u] == 0x4C425648u &&
                             lt2_buffers[GRID_BUF].words[1u] == count &&
                             lt2_buffers[GRID_BUF].words[2u] > 0u)
                         {
@@ -899,7 +993,7 @@ void main()
                                 }
                             }
                         }
-                        else if (!SPEC_PURE_PT)
+                        else if (!used_regir && !SPEC_PURE_PT)
                         {
                             uint m0 = 0u, m1 = 0u;
                             uint gat = 0u;
@@ -986,36 +1080,46 @@ void main()
                         }
                         if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0 || w3 > 0.0)
                         {
+                            // Prioritize highest-weight lamps first so dominant room/doorway lights always
+                            // receive exact hardware opaque shadow rays under tight indoor shadow budgets.
+                            if (w1 > w0) { uint tk = k0; k0 = k1; k1 = tk; float tw = w0; w0 = w1; w1 = tw; }
+                            if (w3 > w2) { uint tk = k2; k2 = k3; k3 = tk; float tw = w2; w2 = w3; w3 = tw; }
+                            if (w2 > w0) { uint tk = k0; k0 = k2; k2 = tk; float tw = w0; w0 = w2; w2 = tw; }
+                            if (w3 > w1) { uint tk = k1; k1 = k3; k3 = tk; float tw = w1; w1 = w3; w3 = tw; }
+
+                            bool indoor_pvs = (own.air.y & 32u) != 0u;
                             float local_lum = lt2_luminance(e0_still + still);
-                            float min_power = max(0.001, 0.005 * local_lum);
-                            int max_shadows = air_integrated ? 2 : 3;
+                            float min_power = indoor_pvs ? max(0.004, 0.012 * local_lum) : max(0.001, 0.005 * local_lum);
+                            float shadow_z_max = clamped_behind_wall ? 16.0 : (indoor_pvs ? 22.0 : 28.0);
+                            int max_shadows = (air_integrated || clamped_behind_wall) ? 1 :
+                                (indoor_pvs ? (z < 14.0 ? 2 : 1) : 3);
                             int shadowed = 0;
                             vec3 lamp_e0 = vec3(0.0), lamp_e1 = vec3(0.0);
                             float lamp_lum = 0.0;
                             if (w0 > 0.0 && k0 < count)
                             {
-                                bool do_shadow = shadowed < max_shadows && z < 28.0;
+                                bool do_shadow = shadowed < max_shadows && z < shadow_z_max;
                                 if (air_add_static_lamp(k0, p_lamp, w0, do_shadow, min_power, lamp_e0, lamp_e1, lamp_lum) &&
                                     do_shadow)
                                     shadowed++;
                             }
                             if (w1 > 0.0 && k1 < count)
                             {
-                                bool do_shadow = shadowed < max_shadows && z < 28.0;
+                                bool do_shadow = shadowed < max_shadows && z < shadow_z_max;
                                 if (air_add_static_lamp(k1, p_lamp, w1, do_shadow, min_power, lamp_e0, lamp_e1, lamp_lum) &&
                                     do_shadow)
                                     shadowed++;
                             }
                             if (w2 > 0.0 && k2 < count)
                             {
-                                bool do_shadow = shadowed < max_shadows && z < 28.0;
+                                bool do_shadow = shadowed < max_shadows && z < shadow_z_max;
                                 if (air_add_static_lamp(k2, p_lamp, w2, do_shadow, min_power, lamp_e0, lamp_e1, lamp_lum) &&
                                     do_shadow)
                                     shadowed++;
                             }
                             if (w3 > 0.0 && k3 < count)
                             {
-                                bool do_shadow = shadowed < max_shadows && z < 28.0;
+                                bool do_shadow = shadowed < max_shadows && z < shadow_z_max;
                                 air_add_static_lamp(k3, p_lamp, w3, do_shadow, min_power, lamp_e0, lamp_e1, lamp_lum);
                             }
                             if (lamp_lum > 1.2)

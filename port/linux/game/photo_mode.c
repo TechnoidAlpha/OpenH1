@@ -27,6 +27,7 @@ Features:
 #include "interface/interface.h"
 #include "interface/ui_widget.h"
 #include "main/console.h"
+#include "physics/collisions.h"
 #include "rasterizer/rasterizer.h"
 #include "render/render.h"
 #include "render/render_cameras.h"
@@ -57,6 +58,7 @@ const char *platform_data_root(void);
 void platform_log(const char *format, ...);
 void halo_screenshot_png(const char *directory);
 int halo_screenshot_png_taken(char *name, unsigned long size);
+int halo_world_ao_ray_queries(void);
 void xgpu_backend_photo_mode(unsigned int active, unsigned int sample_index, unsigned int bounces, unsigned int flags);
 
 /* ---------- constants */
@@ -85,7 +87,59 @@ void xgpu_backend_photo_mode(unsigned int active, unsigned int sample_index, uns
 #define PHOTO_BOUNCES_MIN 1u
 #define PHOTO_BOUNCES_MAX 4u
 
+#define PHOTO_METRES_PER_WORLD_UNIT 3.048f
 #define PHOTO_TOAST_NS 3000000000ULL
+
+/* Settings switched temporarily for Classic vs Path-Traced A/B comparison
+via config_set_for_run() (never written to config.toml; always restored on exit). */
+#define PHOTO_AB_SETTING_COUNT 9
+static char const *const photo_ab_setting_names[PHOTO_AB_SETTING_COUNT] =
+{
+	"display.ray_traced_lighting",
+	"display.dynamic_lights",
+	"display.shadows",
+	"display.ambient_occlusion",
+	"display.rt_reflections",
+	"display.rt_bounce",
+	"display.per_pixel_lighting",
+	"display.smooth_lightmaps",
+	"display.soft_particles"
+};
+
+static char const *const photo_ab_classic_values[PHOTO_AB_SETTING_COUNT] =
+{
+	"false",
+	"classic",
+	"classic",
+	"off",
+	"false",
+	"false",
+	"false",
+	"false",
+	"false"
+};
+
+/* Curated photographic Depth-of-Field presets for Path-Traced Photo Mode. */
+struct photo_dof_spec
+{
+	char const *name;
+	char const *short_label;
+	float f_stop;
+	float focal_length_mm;
+	float min_focus_m;
+	float max_focus_m;
+	float fallback_focus_m;
+	float anamorphic_squeeze;
+};
+
+static struct photo_dof_spec const photo_dof_specs[NUMBER_OF_PHOTO_MODE_DOF_PRESETS] =
+{
+	{ "OFF",        "OFF",              0.0f,   0.0f, 0.00f,  0.0f, 0.0f, 1.0f },
+	{ "PORTRAIT",   "PORTRAIT f/1.8",   1.8f,  85.0f, 0.80f, 18.0f, 3.5f, 1.0f },
+	{ "CINEMATIC",  "CINEMATIC f/2.8",  2.8f,  50.0f, 1.00f, 35.0f, 6.0f, 1.0f },
+	{ "ANAMORPHIC", "ANAMORPHIC f/2.0", 2.0f,  40.0f, 1.20f, 30.0f, 5.0f, 2.0f },
+	{ "MACRO",      "MACRO f/1.4",      1.4f, 100.0f, 0.25f,  4.0f, 0.9f, 1.0f }
+};
 
 enum
 {
@@ -105,6 +159,20 @@ static struct
 	boolean fov_seeded;
 	boolean gamepad_used;
 	boolean unbiased;
+
+	/* Classic vs Path-Traced A/B comparison state (never persisted to config.toml) */
+	boolean entered_pt;
+	boolean ab_classic;
+	boolean ab_overridden;
+	boolean ab_saved_valid[PHOTO_AB_SETTING_COUNT];
+	char ab_saved_values[PHOTO_AB_SETTING_COUNT][64];
+
+	/* Curated Path-Traced Depth-of-Field preset & live auto-focus distance */
+	int dof_preset;
+	int prev_dof_preset;
+	float focus_distance_m;
+	float focus_distance_wu;
+	unsigned int prev_dof_flags;
 
 	real_point3d position;
 	float yaw;
@@ -141,19 +209,29 @@ static struct
 	int prev_reset_view;
 	int prev_cycle_bounces;
 	int prev_toggle_mode;
+	int prev_toggle_renderer;
+	int prev_cycle_dof;
 
 	/* wall-clock timing & capture toast */
 	unsigned long long last_ns;
 	unsigned long long toast_until_ns;
 	char toast_text[160];
+
+	/* per-sample thin-lens optical DoF viewport shear */
+	boolean dof_jitter_active;
+	float dof_jitter_x;
+	float dof_jitter_y;
 } photo = {
 	FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
+	FALSE, FALSE, FALSE, { FALSE }, { { 0 } },
+	_photo_mode_dof_off, _photo_mode_dof_off, 0.0f, 0.0f, 0u,
 	{ 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f, 0.0f, PHOTO_FOV_DEFAULT, PHOTO_FOV_DEFAULT, 1.0f,
 	{ 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f, 0.0f, 0.0f,
 	{ 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f, 0.0f, PHOTO_FOV_DEFAULT, PHOTO_BOUNCES_DEFAULT,
 	PHOTO_BOUNCES_DEFAULT, 0u,
-	0, 0, 0, 0, 0, 0, 0,
-	0ULL, 0ULL, { 0 }
+	0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0ULL, 0ULL, { 0 },
+	FALSE, 0.0f, 0.0f
 };
 
 /* ---------- helpers */
@@ -273,6 +351,164 @@ static void photo_remember_pose(void)
 	photo.prev_roll = photo.roll;
 	photo.prev_fov_deg = photo.fov_deg;
 	photo.prev_bounces = photo.bounces;
+	photo.prev_dof_preset = photo.dof_preset;
+}
+
+static void photo_ab_snapshot(void)
+{
+	int index;
+
+	photo.entered_pt = lt_lights_pass_on() ? TRUE : FALSE;
+	photo.ab_classic = !photo.entered_pt;
+	photo.ab_overridden = FALSE;
+	for (index = 0; index < PHOTO_AB_SETTING_COUNT; index++)
+	{
+		photo.ab_saved_values[index][0] = '\0';
+		photo.ab_saved_valid[index] = config_text(photo_ab_setting_names[index],
+			photo.ab_saved_values[index], sizeof(photo.ab_saved_values[index])) ? TRUE : FALSE;
+	}
+}
+
+static void photo_ab_restore(void)
+{
+	int index;
+
+	if (photo.ab_overridden)
+	{
+		for (index = 0; index < PHOTO_AB_SETTING_COUNT; index++)
+		{
+			if (photo.ab_saved_valid[index])
+				config_set_for_run(photo_ab_setting_names[index], photo.ab_saved_values[index]);
+		}
+		photo.ab_overridden = FALSE;
+	}
+	photo.ab_classic = FALSE;
+}
+
+static void photo_ab_apply(boolean want_classic)
+{
+	int index;
+
+	if (!halo_world_ao_ray_queries())
+		return;
+	if (want_classic)
+	{
+		if (photo.entered_pt)
+		{
+			for (index = 0; index < PHOTO_AB_SETTING_COUNT; index++)
+				config_set_for_run(photo_ab_setting_names[index], photo_ab_classic_values[index]);
+			photo.ab_overridden = TRUE;
+		}
+		else if (photo.ab_overridden)
+		{
+			for (index = 0; index < PHOTO_AB_SETTING_COUNT; index++)
+			{
+				if (photo.ab_saved_valid[index])
+					config_set_for_run(photo_ab_setting_names[index], photo.ab_saved_values[index]);
+			}
+			photo.ab_overridden = FALSE;
+		}
+		photo.ab_classic = TRUE;
+		photo.sample_index = 0u;
+		platform_log("photo_mode: A/B renderer switched to CLASSIC");
+	}
+	else
+	{
+		if (photo.entered_pt)
+		{
+			if (photo.ab_overridden)
+			{
+				for (index = 0; index < PHOTO_AB_SETTING_COUNT; index++)
+				{
+					if (photo.ab_saved_valid[index])
+						config_set_for_run(photo_ab_setting_names[index], photo.ab_saved_values[index]);
+				}
+				photo.ab_overridden = FALSE;
+			}
+		}
+		else
+		{
+			config_set_for_run("display.dynamic_lights", "enhanced");
+			config_set_for_run("display.ray_traced_lighting", "true");
+			photo.ab_overridden = TRUE;
+		}
+		photo.ab_classic = FALSE;
+		photo.sample_index = 0u;
+		platform_log("photo_mode: A/B renderer switched to PATH TRACED");
+	}
+}
+
+static void photo_update_autofocus(void)
+{
+	struct photo_dof_spec const *spec;
+	real_vector3d forward, right, up, ray;
+	struct collision_result hit;
+	float max_wu;
+	unsigned long flags;
+
+	if (!photo.active || !lt_lights_pass_on() ||
+		photo.dof_preset <= _photo_mode_dof_off || photo.dof_preset >= NUMBER_OF_PHOTO_MODE_DOF_PRESETS)
+	{
+		photo.focus_distance_m = 0.0f;
+		photo.focus_distance_wu = 0.0f;
+		return;
+	}
+	spec = &photo_dof_specs[photo.dof_preset];
+	photo_basis(photo.yaw, photo.pitch, photo.roll, &forward, &right, &up);
+	(void)right;
+	(void)up;
+	max_wu = spec->max_focus_m / PHOTO_METRES_PER_WORLD_UNIT;
+	ray.i = forward.i * max_wu;
+	ray.j = forward.j * max_wu;
+	ray.k = forward.k * max_wu;
+	flags = FLAG(_collision_test_front_facing_surfaces_bit) |
+		FLAG(_collision_test_ignore_invisible_surfaces_bit) |
+		FLAG(_collision_test_structure_bit) |
+		FLAG(_collision_test_objects_bit) |
+		_collision_test_objects_all_types_flags;
+	if (collision_test_vector(flags, &photo.position, &ray, NONE, &hit) && hit.t > 0.0f && hit.t <= 1.0f)
+	{
+		float hit_m = (float)hit.t * spec->max_focus_m;
+
+		photo.focus_distance_m = photo_clamp(hit_m, spec->min_focus_m, spec->max_focus_m);
+	}
+	else
+	{
+		photo.focus_distance_m = spec->fallback_focus_m;
+	}
+	photo.focus_distance_wu = photo.focus_distance_m / PHOTO_METRES_PER_WORLD_UNIT;
+}
+
+static unsigned int photo_mode_dof_flags(void)
+{
+	struct photo_dof_spec const *spec;
+	float aperture_radius_mm;
+	int aperture_q, focus_cm;
+	unsigned int flags;
+
+	if (!photo.active || !lt_lights_pass_on() ||
+		photo.dof_preset <= _photo_mode_dof_off || photo.dof_preset >= NUMBER_OF_PHOTO_MODE_DOF_PRESETS)
+	{
+		return 0u;
+	}
+	spec = &photo_dof_specs[photo.dof_preset];
+	aperture_radius_mm = spec->f_stop > 0.0f ? (spec->focal_length_mm / (2.0f * spec->f_stop)) : 0.0f;
+	aperture_q = (int)(aperture_radius_mm * 4.0f + 0.5f);
+	if (aperture_q < 1)
+		aperture_q = 1;
+	if (aperture_q > 255)
+		aperture_q = 255;
+	focus_cm = (int)(photo.focus_distance_m * 100.0f + 0.5f);
+	if (focus_cm < 25)
+		focus_cm = 25;
+	if (focus_cm > 65535)
+		focus_cm = 65535;
+	flags = ((unsigned int)photo.dof_preset & PHOTO_MODE_FLAG_DOF_PRESET_MASK);
+	if (spec->anamorphic_squeeze > 1.01f)
+		flags |= PHOTO_MODE_FLAG_DOF_ANAMORPHIC;
+	flags |= ((unsigned int)aperture_q & 0xFFu) << PHOTO_MODE_FLAG_APERTURE_SHIFT;
+	flags |= ((unsigned int)focus_cm & 0xFFFFu) << PHOTO_MODE_FLAG_FOCUS_CM_SHIFT;
+	return flags;
 }
 
 /* ---------- public API */
@@ -310,6 +546,36 @@ int photo_mode_pt_native(void)
 	return photo.active && photo.unbiased && lt_lights_pass_on() ? 1 : 0;
 }
 
+int photo_mode_classic_override(void)
+{
+	return photo.active && photo.ab_classic ? 1 : 0;
+}
+
+int photo_mode_dof_get(struct photo_mode_dof_params *out)
+{
+	struct photo_dof_spec const *spec;
+	float aperture_radius_m;
+
+	if (!out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	out->anamorphic_squeeze = 1.0f;
+	if (!photo.active || !lt_lights_pass_on() ||
+		photo.dof_preset <= _photo_mode_dof_off || photo.dof_preset >= NUMBER_OF_PHOTO_MODE_DOF_PRESETS)
+	{
+		return 0;
+	}
+	spec = &photo_dof_specs[photo.dof_preset];
+	aperture_radius_m = spec->f_stop > 0.0f ? ((spec->focal_length_mm * 0.001f) / (2.0f * spec->f_stop)) : 0.0f;
+	out->preset = photo.dof_preset;
+	out->f_stop = spec->f_stop;
+	out->focal_length_mm = spec->focal_length_mm;
+	out->aperture_radius_wu = aperture_radius_m / PHOTO_METRES_PER_WORLD_UNIT;
+	out->focus_distance_wu = photo.focus_distance_wu;
+	out->anamorphic_squeeze = spec->anamorphic_squeeze;
+	return 1;
+}
+
 void photo_mode_enter(void)
 {
 	struct halo_photo_mode_input in;
@@ -317,6 +583,7 @@ void photo_mode_enter(void)
 	if (photo.active || !photo_mode_available())
 		return;
 	photo_seed_from_observer();
+	photo_ab_snapshot();
 	photo.was_paused = game_time_get_paused();
 	game_time_set_paused(TRUE);
 	sound_pause(TRUE);
@@ -325,6 +592,11 @@ void photo_mode_enter(void)
 	photo.hud_hidden = FALSE;
 	photo.capturing = FALSE;
 	photo.unbiased = FALSE;
+	photo.dof_preset = _photo_mode_dof_off;
+	photo.prev_dof_preset = _photo_mode_dof_off;
+	photo.focus_distance_m = 0.0f;
+	photo.focus_distance_wu = 0.0f;
+	photo.prev_dof_flags = 0u;
 	photo.speed_mult = 1.0f;
 	photo.vel_pos.i = photo.vel_pos.j = photo.vel_pos.k = 0.0f;
 	photo.vel_yaw = 0.0f;
@@ -349,9 +621,12 @@ void photo_mode_enter(void)
 	photo.prev_reset_view = in.reset_view;
 	photo.prev_cycle_bounces = in.cycle_bounces;
 	photo.prev_toggle_mode = in.toggle_mode;
+	photo.prev_toggle_renderer = in.toggle_renderer;
+	photo.prev_cycle_dof = in.cycle_dof;
 	photo.gamepad_used = in.gamepad_used ? TRUE : FALSE;
 
-	platform_log("photo_mode: entered (mode=fast, bounces=%u)", photo.bounces);
+	platform_log("photo_mode: entered (renderer=%s, mode=fast, bounces=%u, dof=OFF)",
+		photo.entered_pt ? "path_traced" : "classic", photo.bounces);
 }
 
 void photo_mode_exit(void)
@@ -362,9 +637,15 @@ void photo_mode_exit(void)
 	photo.capturing = FALSE;
 	photo.hud_hidden = FALSE;
 	photo.unbiased = FALSE;
+	photo.dof_preset = _photo_mode_dof_off;
+	photo.prev_dof_preset = _photo_mode_dof_off;
+	photo.focus_distance_m = 0.0f;
+	photo.focus_distance_wu = 0.0f;
+	photo.prev_dof_flags = 0u;
 	photo.sample_index = 0u;
 	photo.toast_until_ns = 0ULL;
 	photo.toast_text[0] = '\0';
+	photo_ab_restore();
 	sound_pause(FALSE);
 	if (game_time_initialized())
 		game_time_set_paused(photo.was_paused);
@@ -378,7 +659,8 @@ void photo_mode_update(void)
 	unsigned long long now_ns;
 	float dt, alpha, speed, target_yaw, target_pitch, target_roll, target_fov;
 	real_vector3d forward, right, up, target_vel;
-	boolean camera_moved, bounces_changed;
+	boolean camera_moved, bounces_changed, dof_changed;
+	unsigned int dof_flags;
 	char saved_name[128];
 
 	halo_photo_mode_input(&in);
@@ -451,6 +733,22 @@ void photo_mode_update(void)
 		photo.vel_fov = 0.0f;
 	}
 
+	/* Toggle Classic (2001) vs Path-Traced A/B comparison (temporary for this
+	Photo Mode session; never modifies config.toml and always restores on exit). */
+	if (halo_world_ao_ray_queries() && in.toggle_renderer && !photo.prev_toggle_renderer)
+		photo_ab_apply(!photo.ab_classic);
+
+	/* Cycle curated cinematic DoF presets (active in Path-Traced mode only). */
+	if (lt_lights_pass_on() && in.cycle_dof && !photo.prev_cycle_dof)
+	{
+		photo.dof_preset = (photo.dof_preset + 1) % NUMBER_OF_PHOTO_MODE_DOF_PRESETS;
+		photo_update_autofocus();
+		platform_log("photo_mode: DoF preset -> %s (f/%.1f, focus=%.2fm)",
+			photo_dof_specs[photo.dof_preset].name,
+			(double)photo_dof_specs[photo.dof_preset].f_stop,
+			(double)photo.focus_distance_m);
+	}
+
 	/* Toggle Fast (denoised) vs Unbiased progressive PT accumulation. */
 	if (lt_lights_pass_on() && in.toggle_mode && !photo.prev_toggle_mode)
 	{
@@ -460,7 +758,7 @@ void photo_mode_update(void)
 	}
 
 	/* Cycle PT bounce depth 1 -> 2 -> 3 -> 4 -> 1 (in Unbiased mode). */
-	if (photo.unbiased && in.cycle_bounces && !photo.prev_cycle_bounces)
+	if (lt_lights_pass_on() && photo.unbiased && in.cycle_bounces && !photo.prev_cycle_bounces)
 		photo.bounces = (photo.bounces % PHOTO_BOUNCES_MAX) + PHOTO_BOUNCES_MIN;
 
 	/* Clean 1-frame HUD-hidden PNG capture (without resetting accumulation). */
@@ -482,6 +780,8 @@ void photo_mode_update(void)
 	photo.prev_reset_view = in.reset_view;
 	photo.prev_cycle_bounces = in.cycle_bounces;
 	photo.prev_toggle_mode = in.toggle_mode;
+	photo.prev_toggle_renderer = in.toggle_renderer;
+	photo.prev_cycle_dof = in.cycle_dof;
 
 	/* Speed modifier: Shift fast 3x, Alt precision 0.2x. */
 	photo.speed_mult = in.fast ? PHOTO_FAST_MULT : in.slow ? PHOTO_SLOW_MULT : 1.0f;
@@ -554,7 +854,11 @@ void photo_mode_update(void)
 	photo.position.y += photo.vel_pos.j * dt;
 	photo.position.z += photo.vel_pos.k * dt;
 
-	/* Check camera stillness + bounce setting to drive progressive PT accumulation. */
+	/* Update live center-screen auto-focus distance for active DoF preset. */
+	photo_update_autofocus();
+	dof_flags = photo_mode_dof_flags();
+
+	/* Check camera stillness + bounce/DoF setting to drive progressive PT accumulation. */
 	camera_moved =
 		photo.position.x != photo.prev_position.x ||
 		photo.position.y != photo.prev_position.y ||
@@ -564,12 +868,14 @@ void photo_mode_update(void)
 		photo.roll != photo.prev_roll ||
 		photo.fov_deg != photo.prev_fov_deg;
 	bounces_changed = photo.bounces != photo.prev_bounces;
+	dof_changed = photo.dof_preset != photo.prev_dof_preset || dof_flags != photo.prev_dof_flags;
+	photo.prev_dof_flags = dof_flags;
 
 	if (!photo.unbiased || !lt_lights_pass_on())
 		photo.sample_index = 0u;
 	else if (camera_moved)
 		photo.sample_index = 0u;
-	else if (bounces_changed)
+	else if (bounces_changed || dof_changed)
 		photo.sample_index = 1u;
 	else
 		photo.sample_index++;
@@ -607,18 +913,91 @@ void photo_mode_apply_camera(struct render_window *window)
 	}
 
 	photo_basis(photo.yaw, photo.pitch, photo.roll, &forward, &right, &up);
-	(void)right;
 	vfov = 2.0f * atanf(tanf(photo.fov_deg * 0.5f * PHOTO_DEG_TO_RAD) / aspect);
 	window->rasterizer_camera.position = photo.position;
 	window->rasterizer_camera.forward = forward;
 	window->rasterizer_camera.up = up;
 	window->rasterizer_camera.vertical_field_of_view = vfov;
+	photo.dof_jitter_active = FALSE;
+	photo.dof_jitter_x = 0.0f;
+	photo.dof_jitter_y = 0.0f;
+
+	/* Exact multi-sample progressive thin-lens optical DoF (including 2:1 Anamorphic oval bokeh):
+	shift eye across the aperture disk and apply exact compensating off-axis viewport shear so the
+	entire flat focal plane stays 0.000 px locked while out-of-focus regions accumulate creamy bokeh. */
+	if (photo.unbiased && !photo.ab_classic && photo.sample_index > 0u && lt_lights_pass_on())
+	{
+		struct photo_mode_dof_params dof;
+
+		if (photo_mode_dof_get(&dof) && dof.aperture_radius_wu > 1.0e-5f && dof.focus_distance_wu > 0.1f)
+		{
+			float s = (float)photo.sample_index;
+			float u0 = s * 0.7548776662f;
+			float v0 = s * 0.5698402909f;
+			float a, b, r, theta, du, dv;
+			float aperture_wu, focus_wu, lens_x, lens_y;
+			float tan_half_v, tan_half_h;
+
+			u0 -= (float)(long)u0;
+			v0 -= (float)(long)v0;
+			a = 2.0f * u0 - 1.0f;
+			b = 2.0f * v0 - 1.0f;
+			if (fabsf(a) < 1.0e-6f && fabsf(b) < 1.0e-6f)
+			{
+				du = 0.0f;
+				dv = 0.0f;
+			}
+			else if (fabsf(a) > fabsf(b))
+			{
+				r = a;
+				theta = (PHOTO_PI * 0.25f) * (b / a);
+				du = r * cosf(theta);
+				dv = r * sinf(theta);
+			}
+			else
+			{
+				r = b;
+				theta = (PHOTO_PI * 0.5f) - (PHOTO_PI * 0.25f) * (a / b);
+				du = r * cosf(theta);
+				dv = r * sinf(theta);
+			}
+			/* 2:1 anamorphic horizontal aperture squeeze -> authentic tall vertical oval bokeh */
+			if (dof.anamorphic_squeeze > 1.01f)
+				du /= dof.anamorphic_squeeze;
+			aperture_wu = photo_clamp(dof.aperture_radius_wu * 2.2f, 0.0f, 0.045f);
+			focus_wu = dof.focus_distance_wu > 0.20f ? dof.focus_distance_wu : 0.20f;
+			lens_x = du * aperture_wu;
+			lens_y = dv * aperture_wu;
+			window->rasterizer_camera.position.x = photo.position.x + right.i * lens_x + up.i * lens_y;
+			window->rasterizer_camera.position.y = photo.position.y + right.j * lens_x + up.j * lens_y;
+			window->rasterizer_camera.position.z = photo.position.z + right.k * lens_x + up.k * lens_y;
+			tan_half_v = tanf(vfov * 0.5f);
+			tan_half_h = tan_half_v * aspect;
+			if (tan_half_v > 1.0e-4f && tan_half_h > 1.0e-4f && width > 1.0f && height > 1.0f)
+			{
+				photo.dof_jitter_x = -(lens_x / (focus_wu * tan_half_h)) * (width * 0.5f);
+				photo.dof_jitter_y = +(lens_y / (focus_wu * tan_half_v)) * (height * 0.5f);
+				photo.dof_jitter_active = TRUE;
+			}
+		}
+	}
+}
+
+int photo_mode_dof_jitter(float *out_x, float *out_y)
+{
+	if (!photo.active || !photo.dof_jitter_active)
+		return 0;
+	if (out_x)
+		*out_x = photo.dof_jitter_x;
+	if (out_y)
+		*out_y = photo.dof_jitter_y;
+	return 1;
 }
 
 void photo_mode_emit_stream(void)
 {
-	if (photo.active && photo.unbiased)
-		xgpu_backend_photo_mode(1u, photo.sample_index, photo.bounces, 0u);
+	if (photo.active && photo.unbiased && lt_lights_pass_on())
+		xgpu_backend_photo_mode(1u, photo.sample_index, photo.bounces, photo_mode_dof_flags());
 	else
 		xgpu_backend_photo_mode(0u, 0u, 0u, 0u);
 }
@@ -641,6 +1020,7 @@ void photo_mode_draw_overlay(void)
 {
 	static real_argb_color const color_accum = { 1.0f, 0.35f, 0.88f, 1.0f };
 	static real_argb_color const color_preview = { 1.0f, 1.0f, 0.78f, 0.32f };
+	static real_argb_color const color_classic = { 1.0f, 1.0f, 0.72f, 0.34f };
 	static real_argb_color const color_white = { 1.0f, 0.94f, 0.95f, 0.97f };
 	static real_argb_color const color_hint = { 1.0f, 0.72f, 0.78f, 0.84f };
 	static real_argb_color const color_toast = { 1.0f, 0.42f, 0.96f, 0.62f };
@@ -648,6 +1028,7 @@ void photo_mode_draw_overlay(void)
 	long font_index;
 	struct font_header *font;
 	short width, height, cx, line_height;
+	short strip_y0 = 0;
 	unsigned long long now_ns;
 	boolean show_toast;
 
@@ -677,10 +1058,13 @@ void photo_mode_draw_overlay(void)
 	if (!photo.hud_hidden)
 	{
 		char status_line[160];
-		char telemetry_line[160];
+		char telemetry_line[192];
+		char dof_text[64];
 		char const *hints_line;
 		char const *speed_text;
 		real_argb_color const *status_color;
+		boolean pt_active = lt_lights_pass_on() ? TRUE : FALSE;
+		boolean ab_supported = halo_world_ao_ray_queries() ? TRUE : FALSE;
 		float roll_deg = photo.roll * PHOTO_RAD_TO_DEG;
 		float status_scale = 0.76f;
 		float hint_scale = 0.64f;
@@ -689,18 +1073,18 @@ void photo_mode_draw_overlay(void)
 		short pad_y = 6;
 		short strip_height = (short)(pad_y * 2 + row_step * 2 + hint_step);
 		short strip_margin_x = (short)MAX(12, width / 24);
-		short strip_y0 = (short)(screen->y1 - strip_height - 8);
 		rectangle2d panel;
 
+		strip_y0 = (short)(screen->y1 - strip_height - 8);
 		if (fabsf(roll_deg) < 0.05f)
 			roll_deg = 0.0f;
 		speed_text = photo.speed_mult > 1.5f ? "3.0X" : photo.speed_mult < 0.5f ? "0.2X" : "1.0X";
 
-		if (lt_lights_pass_on())
+		if (pt_active)
 		{
 			if (!photo.unbiased)
 			{
-				snprintf(status_line, sizeof(status_line), "PHOTO MODE  -  FAST (DENOISED)");
+				snprintf(status_line, sizeof(status_line), "PHOTO MODE  -  PATH TRACED (FAST)");
 				status_color = &color_toast;
 			}
 			else if (photo.sample_index > 0u)
@@ -716,26 +1100,57 @@ void photo_mode_draw_overlay(void)
 				status_color = &color_preview;
 			}
 		}
+		else if (ab_supported)
+		{
+			snprintf(status_line, sizeof(status_line), "PHOTO MODE  -  CLASSIC (2001)");
+			status_color = &color_classic;
+		}
 		else
 		{
 			snprintf(status_line, sizeof(status_line), "PHOTO MODE");
 			status_color = &color_white;
 		}
 
-		snprintf(telemetry_line, sizeof(telemetry_line), "FOV %.0f DEG  |  ROLL %.0f DEG  |  SPEED %s",
-			photo.fov_deg, roll_deg, speed_text);
+		if (pt_active)
+		{
+			if (photo.dof_preset > _photo_mode_dof_off && photo.dof_preset < NUMBER_OF_PHOTO_MODE_DOF_PRESETS)
+			{
+				snprintf(dof_text, sizeof(dof_text), "%s %.1fM",
+					photo_dof_specs[photo.dof_preset].short_label, (double)photo.focus_distance_m);
+			}
+			else
+				snprintf(dof_text, sizeof(dof_text), "OFF");
+			snprintf(telemetry_line, sizeof(telemetry_line),
+				"RENDERER: PATH TRACED  |  DOF: %s  |  FOV %.0f  |  ROLL %.0f  |  SPEED %s",
+				dof_text, photo.fov_deg, roll_deg, speed_text);
+		}
+		else if (ab_supported)
+		{
+			snprintf(telemetry_line, sizeof(telemetry_line),
+				"RENDERER: CLASSIC  |  DOF: OFF (PT ONLY)  |  FOV %.0f  |  ROLL %.0f  |  SPEED %s",
+				photo.fov_deg, roll_deg, speed_text);
+		}
+		else
+		{
+			snprintf(telemetry_line, sizeof(telemetry_line), "FOV %.0f DEG  |  ROLL %.0f DEG  |  SPEED %s",
+				photo.fov_deg, roll_deg, speed_text);
+		}
 
 		hints_line = photo.gamepad_used ?
-			(lt_lights_pass_on() ?
+			(pt_active ?
 				(photo.unbiased ?
-					"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [D-Right] Fast  [X] Reset  [Y] HUD  [A] Snap  [B] Exit" :
-					"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [D-Right] Unbiased  [X] Reset  [Y] HUD  [A] Snap  [B] Exit") :
-				"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [X] Reset  [Y] HUD  [A] Snap  [B] Exit") :
-			lt_lights_pass_on() ?
+					"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [Back] Classic  [D-Left] DoF  [D-Right] Fast  [X] Reset  [Y] HUD  [A] Snap  [B] Exit" :
+					"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [Back] Classic  [D-Left] DoF  [D-Right] Unbiased  [X] Reset  [Y] HUD  [A] Snap  [B] Exit") :
+				ab_supported ?
+					"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [Back] Path Traced  [X] Reset  [Y] HUD  [A] Snap  [B] Exit" :
+					"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [X] Reset  [Y] HUD  [A] Snap  [B] Exit") :
+			pt_active ?
 				(photo.unbiased ?
-					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [M] Fast Mode  [B] Bounces  [H] HUD  [Enter/F10] Snap  [Esc] Exit" :
-					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [M] Unbiased PT  [H] HUD  [Enter/F10] Snap  [Esc] Exit") :
-				"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [H] HUD  [Enter/F10] Snap  [Esc] Exit";
+					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [Tab/C] Classic  [P] DoF  [M] Fast  [B] Bounces  [H] HUD  [Enter] Snap  [Esc] Exit" :
+					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [Tab/C] Classic  [P] DoF  [M] Unbiased  [H] HUD  [Enter] Snap  [Esc] Exit") :
+				ab_supported ?
+					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [Tab/C] Path Traced  [H] HUD  [Enter] Snap  [Esc] Exit" :
+					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [H] HUD  [Enter/F10] Snap  [Esc] Exit";
 
 		panel.x0 = (short)(screen->x0 + strip_margin_x);
 		panel.x1 = (short)(screen->x1 - strip_margin_x);
@@ -756,7 +1171,7 @@ void photo_mode_draw_overlay(void)
 		float toast_scale = 0.80f;
 		short toast_h = (short)(line_height * toast_scale + 10.0f);
 		short toast_y0 = photo.hud_hidden ? (short)(screen->y1 - toast_h - 14) :
-			(short)(screen->y1 - toast_h - 68);
+			(short)(strip_y0 - toast_h - 8);
 		rectangle2d measure_bounds, text_bounds, cursor_bounds, pill;
 		short text_w;
 

@@ -807,7 +807,7 @@ void xgpu_vulkan_lt2_weather_set(const struct xgpu_world_rt_weather *weather)
 
 int xgpu_vulkan_lt2_weather_kind(void)
 {
-	return lt2.weather_active ? (int)lt2.weather.kind : 0;
+	return (lt2.weather_active && !lt2.sky_pvs_culled) ? (int)lt2.weather.kind : 0;
 }
 
 int xgpu_vulkan_lt2_sky_pvs_culled(void)
@@ -5923,8 +5923,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	if (!path_traced)
 		xgpu_vulkan_lt2_movers_begin(&frame);
 	xgpu_vulkan_lt2_reflect_begin(&frame);
-	/* Unified RT weather uniforms & 256x256 wind-aligned roof height map (active only on lattice maps) */
-	if (lt2.weather_active && xgpu_vulkan_lt2_bake_lattice())
+	/* Unified RT weather uniforms & 256x256 wind-aligned roof height map (active only on lattice maps
+	 * when sky is not PVS-culled; skips lt2_weather_roof + wet_albedo completely indoors on c40/b40). */
+	if (lt2.weather_active && !lt2.sky_pvs_culled && xgpu_vulkan_lt2_bake_lattice())
 	{
 		const float extent = 80.0f;
 		const float texel_step = extent / 256.0f;

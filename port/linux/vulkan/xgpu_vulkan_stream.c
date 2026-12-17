@@ -167,8 +167,9 @@ struct terrain_clutter_constants
 	float cam_eye_time[4];
 	float bend_spheres[4][4];
 	float fade_params[4];
+	float surface_sim_meta[4];
 };
-_Static_assert(sizeof(struct terrain_clutter_constants) == 288, "terrain_clutter.vert std140 constants size");
+_Static_assert(sizeof(struct terrain_clutter_constants) == 304, "terrain_clutter.vert std140 constants size");
 
 int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 {
@@ -6098,7 +6099,8 @@ static void sky_capture(const struct draw_input *input);
 static void sky_deferred_begin(void);
 static void sky_deferred_end(void);
 static void decal_run_end(void);
-static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pass);
+static void stream_gbuffer_prepare_host_geometry(void);
+static void stream_gbuffer_flush_host_geometry(const struct xgpu_world_ao_pass *pass);
 
 static void sky_deferred_begin(void)
 {
@@ -6110,11 +6112,11 @@ static void sky_deferred_begin(void)
 	decal_run_end();
 	if (material.bound)
 	{
+		/* Explicit first-class G-buffer close boundary: flush host-generated 3D terrain clutter
+		 * into the open 4-MRT G-buffer before closing material.bound so deferred Early-Z sky
+		 * rejects pixels behind horizon grass and stream order changes can never drop clutter. */
+		stream_gbuffer_flush_host_geometry(NULL);
 		coalesced_draw_flush();
-		/* Draw 3D terrain clutter into the open 4-MRT PT-native G-buffer BEFORE sky_deferred_begin
-		 * unbinds material.bound (also lets deferred Early-Z sky reject pixels behind horizon grass!). */
-		if (!material.clutter_drawn)
-			xgpu_vulkan_terrain_draw_clutter(NULL);
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 		material.bound = 0;
 		stream.bound_mode = -1;
@@ -11324,15 +11326,7 @@ static int material_draw(const struct draw_input *input)
 			material.terrain_active = 0;
 			material.fragment_drawn = saved_frag;
 		}
-		if (!material.clutter_prepared && material.vertex_clutter && material.fragment_clutter &&
-			xgpu_vulkan_terrain_clutter_enabled())
-		{
-			struct xgpu_vulkan_pipeline_description cpipe;
-
-			terrain_clutter_pipeline_desc(&cpipe);
-			(void)xgpu_vulkan_pipeline_prepare(&cpipe);
-			material.clutter_prepared = 1;
-		}
+		stream_gbuffer_prepare_host_geometry();
 	}
 	material.drawing = NULL;
 	material.making = 0;
@@ -12074,6 +12068,7 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 	struct xgpu_vulkan_pipeline_description pipe;
 	VkPipeline vk_pipe;
 	float live_eye[3], bend_spheres[4][4], wind_time = 0.0f, wind_amp = 1.0f;
+	float sim_origin[2] = { 0.0f, 0.0f }, sim_inv_extent = 0.0f, sim_active = 0.0f;
 
 	(void)pass;
 	if (!xgpu_vulkan_terrain_clutter_enabled() || !material.bound || !prepass.pt_native ||
@@ -12090,6 +12085,9 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 		return;
 
 	xgpu_vulkan_rt_clutter_frame_info(live_eye, bend_spheres);
+	xgpu_vulkan_lt2_surface_sim_meta(sim_origin, &sim_inv_extent, &sim_active);
+	if (!xgpu_vulkan_lt2_surface_sim_image())
+		sim_active = 0.0f;
 	if (!frames_fixed())
 	{
 		double now = host_load_trace_clock(CLOCK_MONOTONIC);
@@ -12150,6 +12148,10 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 			cc->fade_params[1] = 0.0f;
 			cc->fade_params[2] = 0.0f;
 			cc->fade_params[3] = 0.0f;
+			cc->surface_sim_meta[0] = sim_origin[0];
+			cc->surface_sim_meta[1] = sim_origin[1];
+			cc->surface_sim_meta[2] = sim_inv_extent;
+			cc->surface_sim_meta[3] = sim_active;
 			{
 				struct xgpu_spirv_uniforms *u = (struct xgpu_spirv_uniforms *)u_dst;
 				memset(u, 0, sizeof(*u));
@@ -12176,6 +12178,41 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 	material.clutter_drawn = 1;
 }
 
+/* Pre-warm host-generated G-buffer pipelines during stream.preparing so map start incurs zero hitches. */
+static void stream_gbuffer_prepare_host_geometry(void)
+{
+	if (material.clutter_prepared || !xgpu_vulkan_lt_mode() || !xgpu_vulkan_terrain_clutter_enabled())
+		return;
+	if (!material.vertex_clutter)
+		material.vertex_clutter = xgpu_vulkan_lt2_kernel("terrain_clutter.vert");
+	if (!material.fragment_clutter)
+		material.fragment_clutter = xgpu_vulkan_lt2_kernel("terrain_clutter.frag");
+	if (material.vertex_clutter && material.fragment_clutter)
+	{
+		struct xgpu_vulkan_pipeline_description cpipe;
+
+		terrain_clutter_pipeline_desc(&cpipe);
+		(void)xgpu_vulkan_pipeline_prepare(&cpipe);
+		material.clutter_prepared = 1;
+	}
+}
+
+/* Explicit, idempotent G-buffer-close boundary for host-generated geometry (3D terrain micro-clutter).
+ * Invoked right before any deferred sky transition OR at XGPU_WORLD_AO_PREPASS_END, and pre-warms
+ * pipelines during stream.preparing so an Xbox D3D8 stream render-order change can never drop it. */
+static void stream_gbuffer_flush_host_geometry(const struct xgpu_world_ao_pass *pass)
+{
+	if (stream.preparing)
+	{
+		stream_gbuffer_prepare_host_geometry();
+		return;
+	}
+	if (!prepass.active || !material.bound || material.clutter_drawn)
+		return;
+	coalesced_draw_flush();
+	xgpu_vulkan_terrain_draw_clutter(pass);
+}
+
 static void stream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_prepass *record)
 {
 	struct stream_target *target = target_get(record->target);
@@ -12190,6 +12227,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	if (stream.preparing)
 	{
 		prepass.twins = record->phase == XGPU_WORLD_AO_PREPASS_TWINS;
+		stream_gbuffer_flush_host_geometry(NULL);
 		return;
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_TWINS)
@@ -12458,9 +12496,17 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_END && prepass.active)
 	{
-		if (!material.clutter_drawn)
-			xgpu_vulkan_terrain_draw_clutter(&record->pass);
+		stream_gbuffer_flush_host_geometry(&record->pass);
 		sky_deferred_end();
+		/* Guarantee host-generated G-buffer geometry is never dropped if sky ran before
+		 * structure draws or an unusual Xbox D3D8 stream order unbound material.bound early. */
+		if (!material.clutter_drawn && material.clutter_cam_valid && prepass.pt_native &&
+			material.replaces && !pt_primary_active() && !(material.check > 0) &&
+			xgpu_vulkan_terrain_clutter_enabled())
+		{
+			material_bind(1);
+			stream_gbuffer_flush_host_geometry(&record->pass);
+		}
 		/* (the material pass's targets, where they are bound, let go of) */
 		if (material.bound)
 		{

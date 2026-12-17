@@ -213,6 +213,13 @@ void wf_compose_store_pre_transp(ivec2 pixel, vec3 out_rgb, float em_peak)
 void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
 {
     bool has_grid = textureSize(lt2_float[WF_COMPOSE_VOL_GRID], 0).x >= 3 * WF_COMPOSE_GRID_W;
+    vec3 pt_shafts = vec3(0.0);
+    if (lt2_pt_volume_active())
+    {
+        vec4 pt_vol = lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel);
+        if (pt_vol.a < 0.0)
+            pt_shafts = max(pt_vol.rgb, vec3(0.0));
+    }
     if (clear_flag && has_grid)
     {
         int last = WF_COMPOSE_GRID_H * WF_COMPOSE_GRID_D;
@@ -223,7 +230,7 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
         if (fog_present(fog))
         {
             float far = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(1, last), 0).y;
-            vec3 sky_air = air_on ? wf_compose_sky_air(pixel, false) : vec3(0.0);
+            vec3 sky_air = (air_on ? wf_compose_sky_air(pixel, false) : vec3(0.0)) + pt_shafts;
             vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
             vec3 clear_lin = max(atm_col * wf_compose_fog_ratio(pixel, far) + sky_air, vec3(0.0));
             clear_lin = pt_shoulder(clear_lin, rr_target);
@@ -235,18 +242,31 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
             return;
         }
     }
-    if (air_on)
+    bool has_shafts = any(greaterThan(pt_shafts, vec3(1.0e-5)));
+    if (air_on || has_shafts)
     {
-        vec3 sky_beams = wf_compose_sky_air(pixel, true);
-        if (any(greaterThan(sky_beams, vec3(1.0e-5))))
+        vec3 sky_beams = air_on ? wf_compose_sky_air(pixel, true) : vec3(0.0);
+        bool has_beams = any(greaterThan(sky_beams, vec3(1.0e-5)));
+        if (has_beams || has_shafts)
         {
-            vec3 beam = sky_beams * smoothstep(0.0, 0.012, wf_luminance(sky_beams));
-            beam = pt_shoulder(beam, rr_target);
-            vec3 beam_gamma = pow(max(beam, vec3(0.0)), vec3(1.0 / 2.2));
-            if (!rr_target)
-                beam_gamma = wf_compose_dither(beam_gamma, pixel);
             vec4 dst = lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel);
-            vec3 out_rgb = dst.rgb + beam_gamma;
+            vec3 out_rgb = dst.rgb;
+            if (has_shafts)
+            {
+                // Composite shadowed atmospheric sun shafts in true linear space over the drawn skybox
+                // so crepuscular rays stay crisp & golden across cliff silhouettes without milky gamma lift.
+                vec3 sky_lin = pow(max(out_rgb, vec3(0.0)), vec3(2.2)) + pt_shafts;
+                sky_lin = pt_shoulder(sky_lin, rr_target);
+                out_rgb = pow(max(sky_lin, vec3(0.0)), vec3(1.0 / 2.2));
+            }
+            if (has_beams)
+            {
+                vec3 beam = sky_beams * smoothstep(0.0, 0.012, wf_luminance(sky_beams));
+                beam = pt_shoulder(beam, rr_target);
+                out_rgb += pow(max(beam, vec3(0.0)), vec3(1.0 / 2.2));
+            }
+            if (!rr_target)
+                out_rgb = wf_compose_dither(out_rgb, pixel);
             imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, dst.a));
             wf_compose_store_pre_transp(pixel, out_rgb, 0.0);
             return;
@@ -310,11 +330,14 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
             float z;
             camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
             vec2 cov = fog_coverage(fog, eye, p, z);
-            if (fog.planar.y > 1.0e-5 && lt2_pt_volume_active())
+            bool pt_vol_on = lt2_pt_volume_active();
+            vec4 pt_vol = pt_vol_on ? lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel) : vec4(0.0, 0.0, 0.0, -1.0);
+            bool pt_vol_planar = pt_vol_on && fog.planar.y > 1.0e-5 && pt_vol.a >= 0.0;
+            vec3 pt_shafts = (pt_vol_on && pt_vol.a < 0.0) ? max(pt_vol.rgb, vec3(0.0)) : vec3(0.0);
+            if (pt_vol_planar)
             {
                 // Pre-DLSS-RR stochastic path-traced volumetric floor fog (lt2_pt_volume.comp):
                 // single fetch of (S_planar.rgb, T_planar) cleanly combined with atmospheric fog.
-                vec4 pt_vol = lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel);
                 float T_pln = clamp(pt_vol.a, 0.0, 1.0);
                 vec3 S_pln = max(pt_vol.rgb, vec3(0.0));
                 float f_a = cov.x;
@@ -338,10 +361,10 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
                 vec3 pln_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 6, last), 0).rgb;
                 vec3 scattered = (atm_col * shares.x + pln_col * shares.y) *
                     wf_compose_fog_ratio(pixel, z);
-                seen = transmittance * seen + max(scattered + air, vec3(0.0));
+                seen = transmittance * seen + max(scattered + air + pt_shafts, vec3(0.0));
             }
             else
-                seen = seen + max(air, vec3(0.0));
+                seen = seen + max(air + pt_shafts, vec3(0.0));
         }
         else
             seen = seen + max(air, vec3(0.0));
