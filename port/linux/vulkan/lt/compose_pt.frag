@@ -10,7 +10,6 @@
 
 #include "camera.glsl"
 #include "fog.glsl"
-#include "pt_display.glsl"
 
 layout(set = 0, binding = 1, std140) uniform Pass
 {
@@ -179,14 +178,6 @@ vec3 pt_read_air(ivec2 pixel, int width, ivec4 corners, ivec4 full_corners, uvec
     return w_sum > 1.0e-5 ? air_sum / w_sum : vec3(0.0);
 }
 
-vec3 pt_dither(vec3 rgb, vec2 p)
-{
-    float n = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-    float tri = n * 2.0 - 1.0;
-    tri = sign(tri) * (1.0 - sqrt(max(1.0 - abs(tri), 0.0)));
-    return max(rgb + (tri * (1.0 / 255.0)) * min(rgb * 255.0, vec3(1.0)), vec3(0.0));
-}
-
 void main()
 {
     out_rr_diffuse = vec4(vec3(0.5), 0.0);
@@ -212,9 +203,7 @@ void main()
     vec4 mprev = from_meta ? texelFetch(lt2_read_meta, ivec2(8, 0), 0) :
         texelFetch(lt2_read_light, ivec2(8, mrow), 0);
     float exposure = mprev.y > 0.0 ? min(mprev.y, 1.0) : 1.0;
-    bool rr_target = (flags & LT2_READ_PT_RR) != 0u;
     uint mode_flags = uint(max(pass.fog_screen_count.w, 0.0) + 0.5);
-    bool linear_hdr = (mode_flags & 1u) != 0u;
     bool no_spec_half = (mode_flags & 2u) != 0u;
 
     if (albedo.a < 0.5 || words.z == 0u)
@@ -248,17 +237,9 @@ void main()
                         sky_air += max(pt_vol.rgb, vec3(0.0));
                 }
                 vec3 clear_lin = max(atm_col * pt_fog_light_ratio(far) + sky_air, vec3(0.0)) * exposure;
-                if (linear_hdr)
-                {
-                    if (any(isnan(clear_lin)) || any(isinf(clear_lin)))
-                        clear_lin = vec3(0.0);
-                    over = vec4(clamp(clear_lin, vec3(0.0), vec3(512.0)), 1.0);
-                }
-                else
-                {
-                    clear_lin = pt_shoulder(clear_lin, rr_target);
-                    over = vec4(pow(max(clear_lin, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
-                }
+                if (any(isnan(clear_lin)) || any(isinf(clear_lin)))
+                    clear_lin = vec3(0.0);
+                over = vec4(clamp(clear_lin, vec3(0.0), vec3(512.0)), 1.0);
             }
         }
         if (!clear_applied && (flags & LT2_READ_AIR) != 0u)
@@ -269,25 +250,14 @@ void main()
                 vec3 beam = sky_beams * exposure;
                 float lum = dot(beam, vec3(0.2126, 0.7152, 0.0722));
                 beam *= smoothstep(0.0, 0.012, lum);
-                if (linear_hdr)
-                {
-                    if (any(isnan(beam)) || any(isinf(beam)))
-                        beam = vec3(0.0);
-                    result = vec4(clamp(beam, vec3(0.0), vec3(512.0)), 1.0);
-                    return;
-                }
-                beam = pt_shoulder(beam, rr_target);
-                vec3 out_rgb = pow(max(beam, vec3(0.0)), vec3(1.0 / 2.2));
-                if (!rr_target)
-                    out_rgb = pt_dither(out_rgb, gl_FragCoord.xy);
-                result = vec4(out_rgb, 1.0);
+                if (any(isnan(beam)) || any(isinf(beam)))
+                    beam = vec3(0.0);
+                result = vec4(clamp(beam, vec3(0.0), vec3(512.0)), 1.0);
                 return;
             }
         }
         if (!(over.a > 0.0))
             discard;
-        if (!rr_target && !linear_hdr)
-            over.rgb = pt_dither(over.rgb, gl_FragCoord.xy);
         result = over;
         return;
     }
@@ -300,17 +270,7 @@ void main()
         vec3 em = (pass.sizes.x == 1 || albedo.a >= 0.9) ? texelFetch(emission, pixel, 0).rgb : vec3(0.0);
         vec3 base_lit = (sp.a < MODEL_STILL_BELOW ? pow(max(sp.rgb, vec3(0.0)), vec3(2.2)) : vec3(1.0)) * albedo.rgb;
         vec3 seen = pt_fogged_linear(pixel, words, base_lit + max(em, vec3(0.0)), vec3(0.0));
-        if (linear_hdr)
-        {
-            if (any(isnan(seen)) || any(isinf(seen)))
-                seen = vec3(0.0);
-            result = vec4(clamp(seen, vec3(0.0), vec3(512.0)), 1.0);
-            return;
-        }
-        vec3 out_rgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
-        if (!rr_target)
-            out_rgb = pt_dither(out_rgb, gl_FragCoord.xy);
-        result = vec4(out_rgb, 1.0);
+        result = vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
         return;
     }
 
@@ -340,17 +300,9 @@ void main()
     vec3 em = (pass.sizes.x == 1 || decal.a > 0.0 || albedo.a >= 0.9) ?
         max(texelFetch(emission, pixel, 0).rgb, vec3(0.0)) : vec3(0.0);
     float em_peak = max(em.r, max(em.g, em.b));
-    if (linear_hdr)
+    if (em_peak > 8.0)
     {
-        if (em_peak > 8.0)
-        {
-            float em_mapped = 8.0 + 24.0 * (em_peak - 8.0) / ((em_peak - 8.0) + 24.0);
-            em *= em_mapped / em_peak;
-        }
-    }
-    else if (em_peak > 1.2)
-    {
-        float em_mapped = 1.2 + 1.35 * log(1.0 + (em_peak - 1.2) / 1.35);
+        float em_mapped = 8.0 + 24.0 * (em_peak - 8.0) / ((em_peak - 8.0) + 24.0);
         em *= em_mapped / em_peak;
     }
     vec3 radiance = lit + max(reflected_light, vec3(0.0)) + em;
@@ -361,16 +313,7 @@ void main()
         radiance += pt_refl * (0.20 * wet + 0.16 * wet * wet);
     }
     vec3 seen_lin = pt_fogged_linear(pixel, words, radiance, air) * exposure;
-    if (linear_hdr)
-    {
-        if (any(isnan(seen_lin)) || any(isinf(seen_lin)))
-            seen_lin = vec3(0.0);
-        result = vec4(clamp(seen_lin, vec3(0.0), vec3(512.0)), 1.0);
-        return;
-    }
-    vec3 seen = pt_shoulder(seen_lin, rr_target);
-    vec3 out_rgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
-    if (!rr_target)
-        out_rgb = pt_dither(out_rgb, gl_FragCoord.xy);
-    result = vec4(out_rgb, 1.0);
+    if (any(isnan(seen_lin)) || any(isinf(seen_lin)))
+        seen_lin = vec3(0.0);
+    result = vec4(clamp(seen_lin, vec3(0.0), vec3(512.0)), 1.0);
 }

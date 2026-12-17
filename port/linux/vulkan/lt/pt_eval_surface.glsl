@@ -30,17 +30,10 @@
 #define PRIMARY_HIT_MESHES 4096u
 #define PRIMARY_SKINNED_WORDS 6u
 
-// Exact bit constants from lt/material_draw.frag
-#define PRIMARY_INPUT_LIGHTMAP 0x100u
-#define PRIMARY_INPUT_ALL_SHAPES 0x200u
-#define PRIMARY_INPUT_PRESENT 0x400u
-#define PRIMARY_INPUT_CARDS 0x800u
-#define PRIMARY_GUIDES_ROUGHNESS_NONE 255u
+// Exact PT-native G-buffer constants
 #define PRIMARY_GUIDES_MATERIAL_MARK 0x8000u
 #define PRIMARY_GUIDES_MATERIAL_AUTHORED 0x4000u
 #define PRIMARY_GUIDES_MOTION_FLIP 0x80008000u
-
-// Exact PT-native G-buffer constants from lt/material_draw.frag (#ifdef PT_NATIVE)
 #define PRIMARY_PT_SURF_FLAG_HAS_MAT 0x20u
 #define PRIMARY_PT_SURF_FLAG_SPEC 0x40u
 
@@ -64,19 +57,6 @@ vec2 primary_octahedral_vec2(vec3 n)
 uint primary_octahedral(vec3 n)
 {
     return packSnorm2x16(primary_octahedral_vec2(n));
-}
-
-uint primary_share_byte(float x)
-{
-    return uint(int(floor(clamp(x, 0.0, 1.0) * 255.0 + 0.5)));
-}
-
-// Packs Kaplanyan-Hill screen-space normal variance add_a2 (clamped to [0, 0.24], wire range [0, 0.36])
-// into inputs.y[16..23] with bit 31 marker, matching lt/material_draw.frag's pt_toksvig_pack.
-uint primary_toksvig_word(float add_a2)
-{
-    float clamped = (!isnan(add_a2) && !isinf(add_a2)) ? clamp(add_a2, 0.0, 0.24) : 0.0;
-    return 0x80000000u | (primary_share_byte(clamped * (1.0 / 0.36)) << 16u);
 }
 
 uint primary_pt_pack_u10_rgb(vec3 c)
@@ -430,8 +410,6 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
 
     uint pbr_hdr = pbr_mat_header(material);
     uint pbr_domain = (pbr_hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
-    bool pt_mode = (primary_u.counts.z & 1u) != 0u;
-    bool pt_native = (primary_u.counts.z & 2u) != 0u;
     bool pt_playable = (primary_u.counts.z & 4u) != 0u;
     bool pt_rough_spec_fold = (primary_u.counts.z & 8u) != 0u;
     uint structure_mesh = primary_u.counts.w;
@@ -441,7 +419,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     bool fp_hit = is_fp || ((out_owner & 0xFFFFu) == 65535u);
     if (fp_hit && (out_owner & 0xFFFFu) != 65535u)
         out_owner = (out_owner & 0xFFFF0000u) | 65535u;
-    uint motion_w = (pt_native && is_bsp) ? 0u : primary_motion_word(p_curr, p_prev, use_fp_cam, prev_inst_valid);
+    uint motion_w = is_bsp ? 0u : primary_motion_word(p_curr, p_prev, use_fp_cam, prev_inst_valid);
     uint index = material + 1u;
 
     vec3 to_eye = eye - p_curr;
@@ -503,75 +481,20 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
 
     PbrSurface surf = pt_eval_canonical_pbr(ctx);
 
-    if (pt_native)
-    {
-        if (!surf.valid)
-        {
-            primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
-                vec3(0.0), vec3(0.0), out_owner, 0u, false, false, 0.0,
-                motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
-            return;
-        }
-        uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-            ? (PRIMARY_GUIDES_MATERIAL_MARK | index | (surf.authored_rough ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u))
-            : 0u;
-        float toksvig = surf.disable_toksvig ? 0.0 : surf.toksvig_a2;
-        primary_pt_native_store(pixel, geo_n, surf.normal, surf.roughness, surf.f0, surf.f90,
-            surf.diffuse, surf.emission, out_owner, gz_key, surf.two_sided, surf.foliage,
-            toksvig, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
-        return;
-    }
-
-    // Non-PT-native fallback (exact G-buffer channel packing matching lt/material_draw.frag)
-    uint input_flags = (2u & 0xFFu) | PRIMARY_INPUT_PRESENT;
-    if (is_bsp)
-        input_flags |= PRIMARY_INPUT_LIGHTMAP | PRIMARY_INPUT_ALL_SHAPES;
-    if (surf.two_sided)
-        input_flags |= PRIMARY_INPUT_CARDS;
-    uvec4 inputs = uvec4(
-        primary_octahedral(geo_n),
-        input_flags | (pt_mode && surf.valid
-            ? primary_toksvig_word(surf.disable_toksvig ? 0.0 : surf.toksvig_a2)
-            : (packHalf2x16(vec2(1.0, 0.0)) << 16u)),
-        floatBitsToUint(hit_t),
-        out_owner);
-
     if (!surf.valid)
     {
-        imageStore(out_inputs, pixel, inputs);
-        imageStore(out_guides, pixel, uvec4(primary_octahedral(geo_n), primary_octahedral(geo_n),
-            PRIMARY_GUIDES_ROUGHNESS_NONE << 16u, motion_w));
-        imageStore(out_diffuse, pixel, vec4(0.0, 0.0, 0.0, 0.75));
-        imageStore(out_specular, pixel, vec4(0.0));
-        imageStore(out_emission, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
+            vec3(0.0), vec3(0.0), out_owner, 0u, false, false, 0.0,
+            motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
         return;
     }
-
-    uint mat_z = primary_share_byte(surf.roughness) << 16u;
-    if (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-        mat_z |= PRIMARY_GUIDES_MATERIAL_MARK | index |
-            (surf.authored_rough ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u);
-    uvec4 guides = uvec4(primary_octahedral(surf.normal), primary_octahedral(geo_n), mat_z, motion_w);
-    if (pt_mode && index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
-    {
-        uvec3 q = uvec3(round(sqrt(clamp(surf.f90, 0.0, 1.0)) * 1023.0));
-        guides.y = q.r | (q.g << 10u) | (q.b << 20u);
-        if (surf.domain == PBR_DOMAIN_SENV || surf.domain == PBR_DOMAIN_CLUTTER)
-        {
-            guides.y |= (1u << 30u);
-            if (any(greaterThan(surf.f0, vec3(0.0))))
-                guides.y |= (1u << 31u);
-        }
-        float peak = max(surf.f0.r, max(surf.f0.g, surf.f0.b));
-        guides.z = (guides.z & 0x00ff4000u) | PRIMARY_GUIDES_MATERIAL_MARK | index |
-            (primary_share_byte(sqrt(clamp(peak, 0.0, 1.0))) << 24u);
-    }
-
-    imageStore(out_inputs, pixel, inputs);
-    imageStore(out_guides, pixel, guides);
-    imageStore(out_diffuse, pixel, vec4(surf.diffuse, any(greaterThan(surf.emission, vec3(0.0))) ? 1.0 : 0.75));
-    imageStore(out_specular, pixel, vec4(surf.f0, any(greaterThan(surf.f0, vec3(0.0))) ? 1.0 : 0.0));
-    imageStore(out_emission, pixel, vec4(surf.emission, 1.0));
+    uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
+        ? (PRIMARY_GUIDES_MATERIAL_MARK | index | (surf.authored_rough ? PRIMARY_GUIDES_MATERIAL_AUTHORED : 0u))
+        : 0u;
+    float toksvig = surf.disable_toksvig ? 0.0 : surf.toksvig_a2;
+    primary_pt_native_store(pixel, geo_n, surf.normal, surf.roughness, surf.f0, surf.f90,
+        surf.diffuse, surf.emission, out_owner, gz_key, surf.two_sided, surf.foliage,
+        toksvig, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
 }
 
 #endif

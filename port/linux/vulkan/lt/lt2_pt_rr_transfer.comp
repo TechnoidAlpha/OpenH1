@@ -1,9 +1,7 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
-#include "pt_display.glsl"
 
-// The full 3D scene, including the forward draws between PT composition and
-// temporal AA. The HUD is drawn later. Inputs and outputs are full windows.
+// Pure linear HDR transfer fallback for non-RGBA16F DLSS-RR destinations or SR fallback.
+// Inputs and outputs are full windows (no pt_shoulder / pt_unshoulder double-tonemap).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D scene;
 layout(binding = 1) uniform sampler2D albedo;
@@ -38,27 +36,6 @@ void main()
     }
     if (decode)
         color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(2.2));
-    if (max(max(color.r, color.g), color.b) > pt_knee)
-    {
-        if (decode)
-        {
-            if (texelFetch(albedo, p, 0).a >= 0.5)
-            {
-                color.rgb = pt_unshoulder(color.rgb, true);
-                if (encode)
-                    color.rgb = pt_shoulder(color.rgb, false);
-            }
-        }
-        else if (encode)
-        {
-            ivec2 albedo_sz = textureSize(albedo, 0);
-            float cov = albedo_sz == size
-                ? step(0.5, texelFetch(albedo, p, 0).a)
-                : textureLod(albedo, (vec2(p) + 0.5) / vec2(size), 0.0).a;
-            if (cov > 0.0)
-                color.rgb = mix(color.rgb, pt_shoulder(color.rgb, false), cov);
-        }
-    }
     if (encode)
         color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
     imageStore(destination, p, vec4(min(color.rgb, vec3(65504.0)), color.a));

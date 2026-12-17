@@ -151,8 +151,11 @@ static void vulkan_calls_watch(uint64_t *ticks, uint64_t *counts)
 /* the views' fields */
 static const char *const vulkan_light_view_names[4] = { "r", "g", "b", "a" };
 
-/* Material diagnostics require the ordinary PT guides (reference or
-HALO_PT_NATIVE_GBUF=0). Keep the existing light view numbers stable. */
+/* Material diagnostics decode directly from PT-native G-buffer (DI_SURF + PT_MAT +
+albedo + emission) or from the ordinary guides in reference/hybrid mode.
+Keep the existing light view numbers stable. */
+int xgpu_vulkan_lt2_pt_native_view_read(int which, float **values, uint32_t *width, uint32_t *height);
+
 static int vulkan_view_index(const char *name)
 {
 	static const char *const names[] = {
@@ -180,11 +183,12 @@ HALO_LT2_REFERENCE, the reference's in lt2's place) */
 static int vulkan_view_read(const char *name, struct host_render_replay_view *view)
 {
 	uint32_t width, height;
+	int which = vulkan_view_index(name);
 
 	memset(view, 0, sizeof(*view));
 	if (!vulkan_view_setting(name) ||
-		!xgpu_vulkan_lt2_view_read(vulkan_view_index(name), &view->values,
-			&width, &height))
+		(!xgpu_vulkan_lt2_view_read(which, &view->values, &width, &height) &&
+		!(which >= 3 && xgpu_vulkan_lt2_pt_native_view_read(which, &view->values, &width, &height))))
 		return 0;
 	view->width = width;
 	view->height = height;

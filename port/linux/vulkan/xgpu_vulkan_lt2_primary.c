@@ -1115,12 +1115,10 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	int c, log_tag;
 
 	if (!mode || !params || !params->pass || !params->depth || !params->diffuse ||
-		(!params->pt_native && !params->specular) ||
 		!params->emission || !params->inputs || !params->guides)
 		return 0;
 	if (!xgpu_vulkan_image_storage(params->inputs) || !xgpu_vulkan_image_storage(params->guides) ||
-		!xgpu_vulkan_image_storage(params->diffuse) || !xgpu_vulkan_image_storage(params->emission) ||
-		(!params->pt_native && !xgpu_vulkan_image_storage(params->specular)))
+		!xgpu_vulkan_image_storage(params->diffuse) || !xgpu_vulkan_image_storage(params->emission))
 		return 0;
 	if (!xgpu_vulkan_rt_has_structure())
 		return 0;
@@ -1209,13 +1207,12 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	}
 
 	fp_active = (mode == 2 && params->fp_valid);
-	log_tag = mode | (params->pt_native ? 4 : 0) | (fp_active ? 8 : 0) | (use_2tier ? 16 : 0);
+	log_tag = mode | 4 | (fp_active ? 8 : 0) | (use_2tier ? 16 : 0);
 	if (prim.logged_mode != log_tag)
 	{
 		prim.logged_mode = log_tag;
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s%s%s%s active (%ux%u, %u instances)",
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s [PT-native]%s%s active (%ux%u, %u instances)",
 			mode == 2 ? "GPU-driven VisBuf (HALO_PT_VISBUF=1)" : "Primary-Ray PT (HALO_PT_PRIMARY_RAYS=1)",
-			params->pt_native ? " [PT-native]" : "",
 			fp_active ? " [FP-VisBuf]" : "",
 			use_2tier ? " [2-Tier/3-Bucket]" : "",
 			rect_w, rect_h, built_count);
@@ -1297,14 +1294,13 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	/* 0.5 / GUIDES_MOTION_RANGE (0.25) with D3D8 Y-up flip, matching material_draw.frag:260 */
 	u->depth_motion[2] = 2.0f;
 	u->depth_motion[3] = -2.0f;
-	pt_flags = params->pt_native ? xgpu_vulkan_lt2_pt_native_flags() : 0u;
+	pt_flags = xgpu_vulkan_lt2_pt_native_flags();
 	struct_mesh = xgpu_vulkan_rt_structure_mesh();
 	if (!struct_mesh)
 		struct_mesh = params->structure_mesh;
 	u->counts[0] = built_count;
 	u->counts[1] = params->prev_valid ? 1u : 0u;
-	u->counts[2] = (xgpu_vulkan_pt_on() ? 1u : 0u) |
-		(params->pt_native ? 2u : 0u) |
+	u->counts[2] = (xgpu_vulkan_pt_on() ? 1u : 0u) | 2u |
 		((pt_flags & 1u) ? 4u : 0u) |
 		((pt_flags & 2u) ? 8u : 0u) |
 		(fp_active ? 16u : 0u);
@@ -1646,7 +1642,6 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 
 		/* 4. Mode 2 GPU-indirect 3D terrain micro-clutter directly into PT-native G-buffer + depth
 		 * (before deferred sky so horizon grass also contributes to Early-Z sky rejection) */
-		if (params->pt_native)
 		{
 			struct xgpu_terrain_clutter_mode2_params clutter;
 

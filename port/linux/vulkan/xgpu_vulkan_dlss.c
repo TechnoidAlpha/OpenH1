@@ -90,10 +90,9 @@ static struct
 		uint32_t preset;
 		char version[64];
 		uint32_t seen_width, seen_height;
-		uint64_t seen_frame, guide_frame, last_frame, linear_frame, pure_linear_frame;
-		int linear_pending, linear_depth, pure_linear_active;
-		int linear_flushed_early, linear_probe_countdown;
-		struct xgpu_vulkan_image *linear_target, *linear_source, *linear_albedo, *pure_linear_target;
+		uint64_t seen_frame, guide_frame, last_frame, pure_linear_frame;
+		int linear_depth, pure_linear_active;
+		struct xgpu_vulkan_image *pure_linear_target;
 		struct xgpu_vulkan_dlss_pt_frame pt;
 		void *feature;
 		struct dlss_output decoded, denoised, encoded, bias_mask;
@@ -699,12 +698,27 @@ int xgpu_vulkan_dlss_pt_enabled(const int32_t rectangle[4], uint32_t width, uint
 
 void xgpu_vulkan_dlss_pt_frame(const struct xgpu_vulkan_dlss_pt_frame *frame)
 {
-	dlss.rr.pending = frame != NULL;
-	if (frame)
+	if (!frame)
 	{
-		dlss.rr.pt = *frame;
-		dlss.rr.guide_frame = xgpu_vulkan_frame_number();
+		dlss.rr.pending = 0;
+		dlss.rr.pure_linear_active = 0;
+		dlss.rr.pure_linear_target = NULL;
+		dlss.rr.pure_linear_frame = 0;
+		return;
 	}
+	if (frame->linear_output == 2 && !frame->normal_roughness)
+	{
+		/* Non-DLSS-RR pure linear HDR handoff (AMD/FSR/native/ReBLUR): mark frame as pure linear
+		 * HDR so xgpu_vulkan_dlss_rr_take_linear() reports mode 2 to lt2_pt_sun_flare.comp. */
+		dlss.rr.pending = 0;
+		dlss.rr.pure_linear_active = 1;
+		dlss.rr.pure_linear_target = NULL;
+		dlss.rr.pure_linear_frame = xgpu_vulkan_frame_number();
+		return;
+	}
+	dlss.rr.pending = 1;
+	dlss.rr.pt = *frame;
+	dlss.rr.guide_frame = xgpu_vulkan_frame_number();
 }
 
 static void rr_release(void)
@@ -716,8 +730,6 @@ static void rr_release(void)
 		dlss.rr.denoised_image = NULL;
 	}
 	dlss.rr.feature = NULL;
-	dlss.rr.linear_flushed_early = 0;
-	dlss.rr.linear_probe_countdown = 0;
 	dlss.rr.pure_linear_active = 0;
 	dlss.rr.pure_linear_target = NULL;
 	dlss.rr.pure_linear_frame = 0;
@@ -972,7 +984,7 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	VkDescriptorSet *sets = dlss.rr.sets;
 	VkCommandBuffer commands;
 	unsigned i;
-	int direct = rr_output_storage(view->destination), resized, ok, use_bias = 0, linear_out = 0;
+	int direct = rr_output_storage(view->destination), resized, ok, use_bias = 0;
 	int pure_linear_hdr = (pt->linear_output == 2) &&
 		xgpu_vulkan_image_format(view->color) == VK_FORMAT_R16G16B16A16_SFLOAT &&
 		xgpu_vulkan_image_format(view->destination) == VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -980,8 +992,6 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	if (!dlss.rr.pending || dlss.rr.guide_frame != xgpu_vulkan_frame_number())
 		return 0;
 	dlss.rr.pending = 0;
-	dlss.rr.linear_pending = 0;
-	dlss.rr.linear_target = dlss.rr.linear_source = dlss.rr.linear_albedo = NULL;
 	dlss.rr.pure_linear_active = 0;
 	dlss.rr.pure_linear_target = NULL;
 	dlss.rr.pure_linear_frame = 0;
@@ -1003,19 +1013,6 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 		const char *bm = getenv("HALO_PT_RR_BIAS_MASK");
 		use_bias = !(bm && !strcmp(bm, "0"));
 	}
-	if (!pure_linear_hdr)
-	{
-		int try_linear = !dlss.rr.linear_flushed_early;
-		if (dlss.rr.linear_flushed_early)
-		{
-			if (dlss.rr.linear_probe_countdown > 0)
-				dlss.rr.linear_probe_countdown--;
-			else
-				try_linear = 1;
-		}
-		linear_out = ok && direct && try_linear && pt->linear_output && denoised_img &&
-			rr_size(denoised_img, output->width, output->height) && rr_output_storage(denoised_img);
-	}
 	if (pure_linear_hdr)
 	{
 		/* Direct pure linear HDR: NGX writes directly to view->destination when storage-capable,
@@ -1023,8 +1020,6 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 		if (!direct && denoised_img)
 			write[write_count++] = denoised_img;
 	}
-	else if (linear_out)
-		write[0] = denoised_img;
 	else if (denoised_img)
 		write[write_count++] = denoised_img;
 	xgpu_vulkan_pass_owner("DLSS RR");
@@ -1094,17 +1089,6 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 			dlss.rr.pure_linear_target = view->destination;
 			dlss.rr.pure_linear_frame = xgpu_vulkan_frame_number();
 		}
-		else if (linear_out)
-		{
-			rr_barrier(commands, dlss_ngx_stage(), VK_ACCESS_MEMORY_WRITE_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-			dlss.rr.linear_pending = 1;
-			dlss.rr.linear_target = view->destination;
-			dlss.rr.linear_source = denoised_img;
-			dlss.rr.linear_albedo = pt->diffuse_albedo;
-			dlss.rr.linear_frame = xgpu_vulkan_frame_number();
-		}
 		else
 		{
 			VkImageView destination = direct ? xgpu_vulkan_image_view(view->destination) : dlss.rr.encoded.view;
@@ -1138,7 +1122,6 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 				"(%ux%u to %ux%u, runtime %s%s)%s%s", render->width, render->height, output->width, output->height,
 				dlss.rr.version, preset_note,
 				pure_linear_hdr ? ", pure linear HDR end-to-end" :
-				linear_out ? ", linear HDR directly into the destination" :
 				direct ? ", encoded directly into the destination" : "",
 				use_bias ? ", reactive bias mask on" : "");
 		}
@@ -1179,31 +1162,6 @@ void xgpu_vulkan_dlss_rr_output_size(uint32_t *width, uint32_t *height)
 		*height = dlss.rr.feature ? dlss.rr.denoised.height : 0u;
 }
 
-static int rr_take_linear_internal(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_source,
-	struct xgpu_vulkan_image **out_albedo, int from_flush)
-{
-	if (!dlss.rr.linear_pending || !target || dlss.rr.linear_target != target ||
-		!dlss.rr.linear_source || dlss.rr.linear_frame != xgpu_vulkan_frame_number())
-		return 0;
-	dlss.rr.linear_pending = 0;
-	if (from_flush)
-	{
-		dlss.rr.linear_flushed_early = 1;
-		dlss.rr.linear_probe_countdown = 60;
-	}
-	else
-	{
-		dlss.rr.linear_flushed_early = 0;
-		dlss.rr.linear_probe_countdown = 0;
-	}
-	if (out_source)
-		*out_source = dlss.rr.linear_source;
-	if (out_albedo)
-		*out_albedo = dlss.rr.linear_albedo;
-	dlss.rr.linear_target = dlss.rr.linear_source = dlss.rr.linear_albedo = NULL;
-	return 1;
-}
-
 int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgpu_vulkan_image **out_source,
 	struct xgpu_vulkan_image **out_albedo)
 {
@@ -1218,35 +1176,17 @@ int xgpu_vulkan_dlss_rr_take_linear(struct xgpu_vulkan_image *target, struct xgp
 			*out_albedo = NULL;
 		return 2;
 	}
-	return rr_take_linear_internal(target, out_source, out_albedo, 0);
+	return 0;
 }
 
 int xgpu_vulkan_dlss_rr_linear_pending(void)
 {
-	return dlss.rr.linear_pending != 0;
+	return 0;
 }
 
 void xgpu_vulkan_dlss_rr_flush_linear(struct xgpu_vulkan_image *target)
 {
-	struct xgpu_vulkan_image *source = NULL, *albedo = NULL;
-	const struct xgpu_vulkan_image_description *desc;
-	struct xgpu_vulkan_image *read[2], *write[1];
-	VkCommandBuffer commands;
-
-	if (!rr_take_linear_internal(target, &source, &albedo, 1) || !source || !albedo || !dlss.rr.transfer)
-		return;
-	desc = xgpu_vulkan_image_description(target);
-	if (!desc || !rr_size(source, desc->width, desc->height))
-		return;
-	xgpu_vulkan_pass_owner("DLSS RR");
-	read[0] = source;
-	read[1] = albedo;
-	write[0] = target;
-	commands = xgpu_vulkan_outside_begin(read, 2, write, 1);
-	rr_transfer(commands, dlss.rr.sets[1], xgpu_vulkan_image_view(source), xgpu_vulkan_image_view(albedo),
-		xgpu_vulkan_image_view(target), VK_NULL_HANDLE, VK_NULL_HANDLE, desc->width, desc->height, 1);
-	xgpu_vulkan_outside_end(commands);
-	xgpu_vulkan_pass_owner(NULL);
+	(void)target;
 }
 
 int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)

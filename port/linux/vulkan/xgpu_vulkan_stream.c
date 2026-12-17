@@ -5966,7 +5966,8 @@ static uint8_t material_emission_format(void)
 static int pt_primary_active(void)
 {
 	return xgpu_vulkan_lt2_primary_mode() > 0 && xgpu_vulkan_pt_on() && pt_fast_path_on() &&
-		xgpu_vulkan_rt_has_structure() && material.replaces && !(material.check > 0);
+		xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer() &&
+		material.replaces && !(material.check > 0);
 }
 
 /* (M7) a map prepared with the material pass in the twins' place: a draw
@@ -7963,7 +7964,7 @@ static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
 	int mode = decal.making;
 	int pt_native_decal = stream.preparing ?
 		(xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_pt_native_gbuffer_wanted() && !(material.check > 0) &&
-			xgpu_vulkan_lt2_primary_mode() == 2 && pt_fast_path_on() && xgpu_vulkan_rt_has_structure()) :
+			xgpu_vulkan_lt2_primary_mode() > 0 && pt_fast_path_on() && xgpu_vulkan_rt_has_structure()) :
 		(prepass.pt_native || !material.targets[1]);
 	uint8_t window_format = pipeline->color_format;
 
@@ -10359,6 +10360,7 @@ static void view_stretch(const struct xgpu_stream_motion *record)
 	xgpu_vulkan_pass_owner(PASS_OWNER_VIEW_STRETCH);
 	target_resolve(target);
 	destination->written++;
+	destination->pt_linear = target->pt_linear;
 	xgpu_vulkan_image_stretch(target->image, from, destination->image, to);
 	xgpu_vulkan_pass_owner(NULL);
 	targets_bind();
@@ -10647,7 +10649,8 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 				upscale_rc = xgpu_vulkan_dlss_upscale((int)pass.window, &frame);
 			else
 				(void)xgpu_vulkan_fsr_upscale((int)pass.window, &frame);
-			if (pass.technique == 2 && upscale_rc == 2 &&
+			if (((pass.technique == 2 && upscale_rc == 2) ||
+				(pass.technique != 2 && target->pt_linear && pass.hdr)) &&
 				destination->format == XGPU_VULKAN_FORMAT_RGBA16F)
 			{
 				destination->pt_linear = 1;
@@ -11933,6 +11936,12 @@ static void pt_deferred_flush(void)
 			if (material.composed && color && color->image == material.pt_snap.color_image)
 				color->written++;
 		}
+		if (material.composed && xgpu_vulkan_lt2_pt_linear_hdr() && color &&
+			color->image == material.pt_snap.color_image && color->format == XGPU_VULKAN_FORMAT_RGBA16F)
+		{
+			color->pt_linear = 1;
+			stream.pt_linear_3d = 1;
+		}
 		refraction.copied_from = NULL;
 	}
 	xgpu_vulkan_lt2_set_decal_light(NULL);
@@ -12055,8 +12064,8 @@ static void stream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 	depth_img = prepass_depth_image();
 	if (end_pass)
 		targets_bind();
-	if (!depth_img || !material.targets[0] || (!prepass.pt_native && !material.targets[1]) ||
-		!material.targets[2] || !prepass.inputs || !prepass.guides || !xgpu_vulkan_rt_build())
+	if (!depth_img || !material.targets[0] || !material.targets[2] ||
+		!prepass.inputs || !prepass.guides || !xgpu_vulkan_rt_build())
 		return;
 
 	prev_same_viewport = prepass.prev_world_camera_valid &&
@@ -12093,7 +12102,6 @@ static void stream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 	memcpy(p.rectangle, pass_use.corners, sizeof(p.rectangle));
 	p.structure_mesh = prepass.structure_mesh;
 	p.prev_valid = prev_same_viewport;
-	p.pt_native = prepass.pt_native;
 
 	if (xgpu_vulkan_lt2_primary_draw(&p))
 	{
@@ -12171,7 +12179,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				pt_fast_path_on();
 			int want_pt_native = xgpu_vulkan_lt_mode() && material_replacing() && !(material.check > 0) &&
 				xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer() &&
-				xgpu_vulkan_lt2_primary_mode() == 2 && pt_fast_path_on();
+				xgpu_vulkan_lt2_primary_mode() > 0 && pt_fast_path_on();
 
 			if (want_pt_native && xgpu_vulkan_lt2_pt_native_targets(target->width, target->height, &pt_surf, &pt_mat) &&
 				(!prim_needs_storage || (xgpu_vulkan_image_storage(pt_surf) && xgpu_vulkan_image_storage(pt_mat))))
@@ -12644,6 +12652,12 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				else
 					material.composed = xgpu_vulkan_lt_compose(color->image, color->format, full, &lt_pass,
 						prepass.inputs, NULL, 0);
+				if (material.composed && xgpu_vulkan_lt2_pt_linear_hdr() &&
+					color->format == XGPU_VULKAN_FORMAT_RGBA16F)
+				{
+					color->pt_linear = 1;
+					stream.pt_linear_3d = 1;
+				}
 				refraction.copied_from = NULL;
 			}
 			/* (M7: the light is this frame's, drawn above with its pipelines

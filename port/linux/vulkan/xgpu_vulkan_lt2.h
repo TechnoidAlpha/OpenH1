@@ -787,6 +787,7 @@ int xgpu_vulkan_lt2_rain_active(void);
 int xgpu_vulkan_lt2_pt_native_targets(uint32_t width, uint32_t height,
 	struct xgpu_vulkan_image **out_surf, struct xgpu_vulkan_image **out_mat);
 uint32_t xgpu_vulkan_lt2_pt_native_flags(void);
+int xgpu_vulkan_lt2_pt_native_view_read(int which, float **values, uint32_t *width, uint32_t *height);
 /* the effects' structure the dispatches bind at set 0 binding 8 from now
 (VK_NULL_HANDLE: the scene's in its place) */
 void xgpu_vulkan_lt2_set_effects_structure(struct xgpu_vulkan_lt2_frame *frame, VkAccelerationStructureKHR structure);
@@ -880,8 +881,6 @@ mirror ray's light added. 1 drawn, 0 not (no lt2 frame in this submission,
 no glass in the scene, the kernel not made) */
 int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const int32_t rectangle[4],
 	const int32_t corners[4]);
-/* Stage 3 GPU relief table (4096 x float[4]: pom_depth, relief_bump, relief_ao, uintBitsToFloat(flags)) */
-struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_relief_buffer(void);
 /* Host scenery / FP weapon classification (xgpu_vulkan_lt2_materials.c): returns XGPU_SCENERY_FAMILY_* and optional profile. */
 uint32_t xgpu_vulkan_lt2_material_scenery(uint32_t material, uint32_t *out_profile);
 /* Monotonic generation counter incremented whenever scenery material classifications refresh. */

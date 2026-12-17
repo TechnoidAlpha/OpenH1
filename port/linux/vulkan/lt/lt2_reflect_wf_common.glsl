@@ -523,10 +523,7 @@ void rwf_glass_composite_quad_alpha(ivec2 base, uint quad_mask, vec3 p, vec3 l, 
     radiance = rwf_glass_clamp_rad(radiance);
 
     bool traced_add = own_block_w < 0;
-    int pt_mode = (traced_add ? -own_block_w : own_block_w) - 1;
-    bool is_pure_linear = (pt_mode == 3);
-    bool is_intermediate = (pt_mode == 2);
-    bool use_shoulder = (pt_mode != 0 && !is_pure_linear);
+    bool is_pure_linear = ((traced_add ? -own_block_w : own_block_w) - 1) != 0;
 
     vec3 to_p = p - pass.camera[0].xyz;
     float glass_dist = length(to_p);
@@ -598,34 +595,15 @@ void rwf_glass_composite_quad_alpha(ivec2 base, uint quad_mask, vec3 p, vec3 l, 
             (isnan(screen.r) || isinf(screen.r)) ? 0.0 : max(screen.r, 0.0),
             (isnan(screen.g) || isinf(screen.g)) ? 0.0 : max(screen.g, 0.0),
             (isnan(screen.b) || isinf(screen.b)) ? 0.0 : max(screen.b, 0.0));
-        vec3 behind;
-        if (is_pure_linear)
-            behind = scr_rgb;
-        else
-        {
-            behind = rwf_fast_gamma22(scr_rgb);
-            if (is_intermediate)
-                behind = pt_unshoulder(behind, true);
-            else if (pt_mode == 1)
-                behind = pt_unshoulder(min(behind, vec3(0.979)), false);
-        }
+        vec3 behind = is_pure_linear ? scr_rgb : rwf_fast_gamma22(scr_rgb);
         vec3 seen = behind * keep_behind + refl_rgb;
         seen = vec3(
             (isnan(seen.r) || isinf(seen.r)) ? 0.0 : clamp(seen.r, 0.0, 512.0),
             (isnan(seen.g) || isinf(seen.g)) ? 0.0 : clamp(seen.g, 0.0, 512.0),
             (isnan(seen.b) || isinf(seen.b)) ? 0.0 : clamp(seen.b, 0.0, 512.0));
         ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
-        if (is_pure_linear)
-        {
-            imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel, vec4(seen, screen.a));
-        }
-        else
-        {
-            if (use_shoulder)
-                seen = pt_shoulder(seen, is_intermediate);
-            imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
-                vec4(rwf_fast_inv_gamma22(seen), screen.a));
-        }
+        imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
+            vec4(is_pure_linear ? seen : rwf_fast_inv_gamma22(seen), screen.a));
     }
 }
 

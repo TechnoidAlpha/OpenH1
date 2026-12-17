@@ -23,7 +23,6 @@
 #define MATERIAL_SECONDARY_FAST
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
-#include "pt_display.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -173,7 +172,7 @@ void glass_store_pixel_with(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float bo
     // (block w nonzero, glass's own reflection (shader_transparent_glass): composite the glass's Fresnel-weighted
     // mirror reflection directly onto screen (LT2_GLASS_OWN_SCREEN) in place, eliminating the separate full-res
     // lt2_reflect_glass_add.comp pass and all empty-pixel writes to LT2_REFLECT_GLASS_LIGHT; own.block.w - 1 is
-    // pt_mode: 0 classic/hybrid, 1 PT post-RR, 2 PT pre-RR)
+    // pt_mode: 0 classic/hybrid sRGB, nonzero pure linear HDR PT)
     if (GLASS_SPEC_OWN && own.block.w != 0)
     {
         float strength = pane_f * fade;
@@ -187,34 +186,15 @@ void glass_store_pixel_with(ivec2 pixel, vec3 p, vec3 l, vec3 radiance, float bo
             (isnan(screen.r) || isinf(screen.r)) ? 0.0 : max(screen.r, 0.0),
             (isnan(screen.g) || isinf(screen.g)) ? 0.0 : max(screen.g, 0.0),
             (isnan(screen.b) || isinf(screen.b)) ? 0.0 : max(screen.b, 0.0));
-        int pt_mode = own.block.w - 1;
-        vec3 behind;
-        if (pt_mode == 3)
-            behind = scr_rgb;
-        else
-        {
-            behind = pow(scr_rgb, vec3(2.2));
-            if (pt_mode == 2)
-                behind = pt_unshoulder(behind, true);
-            else if (pt_mode == 1)
-                behind = pt_unshoulder(min(behind, vec3(0.979)), false);
-        }
+        bool is_pt_linear = (own.block.w - 1) != 0;
+        vec3 behind = is_pt_linear ? scr_rgb : pow(scr_rgb, vec3(2.2));
         vec3 seen = behind * (1.0 - clamp(strength, 0.0, 1.0)) + refl_rgb;
         seen = vec3(
             (isnan(seen.r) || isinf(seen.r)) ? 0.0 : clamp(seen.r, 0.0, 512.0),
             (isnan(seen.g) || isinf(seen.g)) ? 0.0 : clamp(seen.g, 0.0, 512.0),
             (isnan(seen.b) || isinf(seen.b)) ? 0.0 : clamp(seen.b, 0.0, 512.0));
-        if (pt_mode == 3)
-        {
-            imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel, vec4(seen, screen.a));
-        }
-        else
-        {
-            if (pt_mode != 0)
-                seen = pt_shoulder(seen, pt_mode == 2);
-            imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
-                vec4(pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
-        }
+        imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
+            vec4(is_pt_linear ? seen : pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2)), screen.a));
         return;
     }
     vec3 direct_refl = direct_light / max(pane_f, 0.12);

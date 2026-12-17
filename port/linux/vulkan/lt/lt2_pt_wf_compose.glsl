@@ -191,35 +191,18 @@ vec3 wf_compose_sky_air(ivec2 pixel, bool beams_only)
     return w_sum > 1.0e-5 ? air_sum / w_sum : vec3(0.0);
 }
 
-vec3 wf_compose_dither(vec3 rgb, ivec2 pixel)
-{
-    float n = fract(52.9829189 * fract(dot(vec2(pixel) + 0.5, vec2(0.06711056, 0.00583715))));
-    float tri = n * 2.0 - 1.0;
-    tri = sign(tri) * (1.0 - sqrt(max(1.0 - abs(tri), 0.0)));
-    float d = tri * (1.0 / 255.0);
-    return max(rgb + d * min(rgb * 255.0, vec3(1.0)), vec3(0.0));
-}
-
-void wf_compose_store_pre_transp(ivec2 pixel, vec3 out_rgb, float em_peak, bool pt_linear)
+void wf_compose_store_pre_transp(ivec2 pixel, float em_peak)
 {
     if ((own.seed.w & WF_FLAG_PRE_TRANSP) == 0u)
         return;
     float em_bias = smoothstep(0.6, 2.5, em_peak) * 0.65;
-    if (pt_linear)
-    {
-        // Layer 3 pure linear HDR: post-RR transparents run after DLSS-RR, so DLSS-RR reads
-        // channel R of WF_IMG_PRE_TRANSP directly as bias_current_color_mask (zero rr_transfer pass).
-        imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(em_bias, 0.0, 0.0, em_bias));
-        return;
-    }
-    vec3 c = max(out_rgb, vec3(0.0));
-    vec3 enc = clamp(c / (1.0 + c), 0.0, 1.0);
-    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(enc, em_bias));
+    // Pure linear HDR: post-RR transparents run after DLSS-RR, so DLSS-RR reads
+    // channel R of WF_IMG_PRE_TRANSP directly as bias_current_color_mask (zero rr_transfer pass).
+    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(em_bias, 0.0, 0.0, em_bias));
 }
 
 void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
 {
-    bool pt_linear = rr_target && ((pass.sky.y & 1u) != 0u);
     bool sky_already_linear = (pass.sky.y & 2u) != 0u;
     bool has_grid = textureSize(lt2_float[WF_COMPOSE_VOL_GRID], 0).x >= 3 * WF_COMPOSE_GRID_W;
     vec3 pt_shafts = vec3(0.0);
@@ -242,91 +225,40 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
             vec3 sky_air = (air_on ? wf_compose_sky_air(pixel, false) : vec3(0.0)) + pt_shafts;
             vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
             vec3 clear_lin = max(atm_col * wf_compose_fog_ratio(pixel, far) + sky_air, vec3(0.0));
-            if (pt_linear)
-            {
-                if (any(isnan(clear_lin)) || any(isinf(clear_lin)))
-                    clear_lin = vec3(0.0);
-                vec3 out_lin = clamp(clear_lin, vec3(0.0), vec3(512.0));
-                imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
-                wf_compose_store_pre_transp(pixel, out_lin, 0.0, true);
-                return;
-            }
-            clear_lin = pt_shoulder(clear_lin, rr_target);
-            vec3 out_rgb = pow(max(clear_lin, vec3(0.0)), vec3(1.0 / 2.2));
-            if (!rr_target)
-                out_rgb = wf_compose_dither(out_rgb, pixel);
-            imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, 1.0));
-            wf_compose_store_pre_transp(pixel, out_rgb, 0.0, false);
+            if (any(isnan(clear_lin)) || any(isinf(clear_lin)))
+                clear_lin = vec3(0.0);
+            vec3 out_lin = clamp(clear_lin, vec3(0.0), vec3(512.0));
+            imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
+            wf_compose_store_pre_transp(pixel, 0.0);
             return;
         }
     }
     bool has_shafts = any(greaterThan(pt_shafts, vec3(1.0e-5)));
-    if (pt_linear)
-    {
-        vec3 sky_beams = air_on ? wf_compose_sky_air(pixel, true) : vec3(0.0);
-        bool has_beams = any(greaterThan(sky_beams, vec3(1.0e-5)));
-        if (!sky_already_linear || has_beams || has_shafts)
-        {
-            vec4 dst = lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel);
-            vec3 sky_lin = max(dst.rgb, vec3(0.0));
-            if (any(isnan(sky_lin)) || any(isinf(sky_lin)))
-                sky_lin = vec3(0.0);
-            if (!sky_already_linear)
-                sky_lin = pow(sky_lin, vec3(2.2));
-            if (has_shafts)
-                sky_lin += max(pt_shafts, vec3(0.0));
-            if (has_beams)
-                sky_lin += max(sky_beams * smoothstep(0.0, 0.012, wf_luminance(sky_beams)), vec3(0.0));
-            if (any(isnan(sky_lin)) || any(isinf(sky_lin)))
-                sky_lin = vec3(0.0);
-            vec3 out_lin = clamp(sky_lin, vec3(0.0), vec3(512.0));
-            imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, dst.a));
-            wf_compose_store_pre_transp(pixel, out_lin, 0.0, true);
-            return;
-        }
-        wf_compose_store_pre_transp(pixel, vec3(0.0), 0.0, true);
-        return;
-    }
-    if (air_on || has_shafts)
-    {
-        vec3 sky_beams = air_on ? wf_compose_sky_air(pixel, true) : vec3(0.0);
-        bool has_beams = any(greaterThan(sky_beams, vec3(1.0e-5)));
-        if (has_beams || has_shafts)
-        {
-            vec4 dst = lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel);
-            vec3 out_rgb = dst.rgb;
-            if (has_shafts)
-            {
-                // Composite shadowed atmospheric sun shafts in true linear space over the drawn skybox
-                // so crepuscular rays stay crisp & golden across cliff silhouettes without milky gamma lift.
-                vec3 sky_lin = pow(max(out_rgb, vec3(0.0)), vec3(2.2)) + pt_shafts;
-                sky_lin = pt_shoulder(sky_lin, rr_target);
-                out_rgb = pow(max(sky_lin, vec3(0.0)), vec3(1.0 / 2.2));
-            }
-            if (has_beams)
-            {
-                vec3 beam = sky_beams * smoothstep(0.0, 0.012, wf_luminance(sky_beams));
-                beam = pt_shoulder(beam, rr_target);
-                out_rgb += pow(max(beam, vec3(0.0)), vec3(1.0 / 2.2));
-            }
-            if (!rr_target)
-                out_rgb = wf_compose_dither(out_rgb, pixel);
-            imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, dst.a));
-            wf_compose_store_pre_transp(pixel, out_rgb, 0.0, false);
-            return;
-        }
-    }
-    if ((own.seed.w & WF_FLAG_PRE_TRANSP) != 0u)
+    vec3 sky_beams = air_on ? wf_compose_sky_air(pixel, true) : vec3(0.0);
+    bool has_beams = any(greaterThan(sky_beams, vec3(1.0e-5)));
+    if (!sky_already_linear || has_beams || has_shafts)
     {
         vec4 dst = lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel);
-        wf_compose_store_pre_transp(pixel, dst.rgb, 0.0, false);
+        vec3 sky_lin = max(dst.rgb, vec3(0.0));
+        if (any(isnan(sky_lin)) || any(isinf(sky_lin)))
+            sky_lin = vec3(0.0);
+        if (!sky_already_linear)
+            sky_lin = pow(sky_lin, vec3(2.2));
+        if (has_shafts)
+            sky_lin += max(pt_shafts, vec3(0.0));
+        if (has_beams)
+            sky_lin += max(sky_beams * smoothstep(0.0, 0.012, wf_luminance(sky_beams)), vec3(0.0));
+        if (any(isnan(sky_lin)) || any(isinf(sky_lin)))
+            sky_lin = vec3(0.0);
+        vec3 out_lin = clamp(sky_lin, vec3(0.0), vec3(512.0));
+        imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, dst.a));
     }
+    wf_compose_store_pre_transp(pixel, 0.0);
 }
 
 void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,
     vec3 diff_albedo, vec3 diffuse, vec3 specular, bool air_on, bool rr_target, bool has_emission)
 {
-    bool pt_linear = rr_target && ((pass.sky.y & 1u) != 0u);
     vec4 dl = vec4(0.0);
     bool read_em = has_emission;
     if ((own.seed.w & PT_FLAG_DECAL_LIGHT) != 0u)
@@ -337,19 +269,11 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
     }
     vec3 em = read_em ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0)) : vec3(0.0);
     float em_peak = max(em.r, max(em.g, em.b));
-    if (pt_linear)
+    // Preserve full physical HDR headroom for emissives (bloom & filmic rolloff),
+    // softening extreme peaks above 8.0 asymptotically toward 32.0.
+    if (em_peak > 8.0)
     {
-        // Preserve full physical HDR headroom for emissives (bloom & filmic rolloff),
-        // softening extreme peaks above 8.0 asymptotically toward 32.0.
-        if (em_peak > 8.0)
-        {
-            float em_mapped = 8.0 + 24.0 * (em_peak - 8.0) / ((em_peak - 8.0) + 24.0);
-            em *= em_mapped / em_peak;
-        }
-    }
-    else if (em_peak > 1.2)
-    {
-        float em_mapped = 1.2 + 1.35 * log(1.0 + (em_peak - 1.2) / 1.35);
+        float em_mapped = 8.0 + 24.0 * (em_peak - 8.0) / ((em_peak - 8.0) + 24.0);
         em *= em_mapped / em_peak;
     }
     vec3 pt_diff = max(diffuse, vec3(0.0));
@@ -426,24 +350,14 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
     }
     else
         seen = seen + max(air, vec3(0.0));
-    if (pt_linear)
-    {
-        if (any(isnan(seen)) || any(isinf(seen)))
-            seen = vec3(0.0);
-        vec3 out_lin = clamp(seen, vec3(0.0), vec3(512.0));
-        imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
-        wf_compose_store_pre_transp(pixel, out_lin, words.w != 0u ? em_peak : 0.0, true);
-        return;
-    }
-    seen = pt_shoulder(seen, rr_target);
-    vec3 out_rgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
-    if (!rr_target)
-        out_rgb = wf_compose_dither(out_rgb, pixel);
-    imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_rgb, 1.0));
+    if (any(isnan(seen)) || any(isinf(seen)))
+        seen = vec3(0.0);
+    vec3 out_lin = clamp(seen, vec3(0.0), vec3(512.0));
+    imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
     // Static BSP emissives (owner == 0) have exact analytical motion vectors; only dynamic
     // emissive objects need reactive bias_mask so static lights (e.g. c40 ramp emblem) don't
     // discard 65% of DLSS-RR temporal history and crawl with Halton jitter.
-    wf_compose_store_pre_transp(pixel, out_rgb, words.w != 0u ? em_peak : 0.0, false);
+    wf_compose_store_pre_transp(pixel, words.w != 0u ? em_peak : 0.0);
 }
 
 void wf_compose_opaque_at(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,

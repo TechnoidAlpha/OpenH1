@@ -64,11 +64,10 @@ void main()
         ? (int(swz_gid.x) < half_size.x && int(swz_gid.y) < half_size.y)
         : !any(greaterThanEqual(pixel, pass.rectangle.zw));
     bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
-    bool pt_native = (own.seed.w & WF_FLAG_PT_NATIVE_GBUF) != 0u;
     bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
 
     di_unpack_checker_partner(swz_gid, px_y, px_par, pass.rectangle.w, in_bounds,
-        checker, quad_di, pt_native, use_grid, rr_guides);
+        checker, quad_di, true, use_grid, rr_guides);
 
     if (!SPEC_VIS_MASK && !in_bounds)
         return;
@@ -76,7 +75,7 @@ void main()
     uvec4 surf0;
     uvec2 res0;
     bool present = di_decode_and_temporal(pixel, swz_wg, in_bounds, checker, quad_di,
-        pt_native, use_grid, SPEC_RR_GUIDES, SPEC_VIS_MASK, SPEC_REGIR, SPEC_HAS_SUN,
+        true, use_grid, SPEC_RR_GUIDES, SPEC_VIS_MASK, SPEC_REGIR, SPEC_HAS_SUN,
         surf0, res0);
     if (in_bounds)
         imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], wf_di_coord(pixel), present ? uvec4(res0, 0u, 0u) : uvec4(0u));

@@ -34,7 +34,6 @@ struct xgpu_vulkan_lt2_primary_params
 	int prev_valid;
 	int fp_valid;
 	int fp_prev_valid;
-	int pt_native;
 };
 
 int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *params);

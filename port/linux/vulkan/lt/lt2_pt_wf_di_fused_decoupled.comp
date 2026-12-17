@@ -81,7 +81,6 @@ void main()
 
     bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
-    bool pt_native = (own.seed.w & WF_FLAG_PT_NATIVE_GBUF) != 0u;
 
     bool default_light = (own.read.y & 32) != 0;
     di_write_metadata_row(default_light, in_stripe, swz_gid, SPEC_PRIM_RAD);
@@ -89,7 +88,7 @@ void main()
         return;
 
     di_unpack_checker_partner(swz_gid, px_y, px_par, int(own.wf.y), in_stripe,
-        checker, quad_di, pt_native, use_grid, rr_guides);
+        checker, quad_di, true, use_grid, rr_guides);
 
     // Phase 1 & 2: STRICT lexical scope BEFORE barrier() so PtVertex v dies prior to the
     // 1.5 KB 8x8 LDS exchange (preserves 256 VGPRs/lane Wave32, 0 spills on RDNA 3.5).
@@ -98,7 +97,7 @@ void main()
         uvec4 surf_1a;
         uvec2 res_1a;
         bool present_1a = di_decode_and_temporal(pixel, swz_wg, in_stripe, checker, quad_di,
-            pt_native, use_grid, SPEC_RR_GUIDES, false, SPEC_REGIR, SPEC_HAS_SUN,
+            true, use_grid, SPEC_RR_GUIDES, false, SPEC_REGIR, SPEC_HAS_SUN,
             surf_1a, res_1a);
         if (in_stripe && !present_1a)
             saw_sky = true;
