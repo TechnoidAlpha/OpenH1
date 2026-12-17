@@ -23,6 +23,7 @@ glassed_ai.c and bots.c:
   player hurts one; a hit by either side's AI on the other's does a share
   of its damage (the island file's ai_damage).
 - HALO_GLASSED_MARINES_TEST: off, or <slot>:<watch>:<step>[:<provoke>].
+- HALO_GLASSED_SIGHT_TEST: <slot>:<second>:open or <slot>:<second>:cover.
 
 Strict, so a slip in a test's start line is told and not guessed at: a
 trailing colon, a delay or kill that is not all digits, out of its range or
@@ -284,6 +285,27 @@ boolean glassed_ai_marines_test_parse(
 	{
 		return FALSE;
 	}
+	*out = test;
+	return TRUE;
+}
+
+boolean glassed_ai_sight_test_parse(
+	char const *value,
+	struct glassed_ai_sight_test *out)
+{
+	struct glassed_ai_sight_test test;
+
+	if (!value || !glassed_ai_rules_field(&value, GLASSED_AI_TEAM_SLOTS - 1, &test.slot) || *value++ != ':' ||
+		!glassed_ai_rules_field(&value, GLASSED_AI_SIGHT_TEST_MAXIMUM_SECOND, &test.second) || *value++ != ':')
+	{
+		return FALSE;
+	}
+	if (value[0] == 'o' && value[1] == 'p' && value[2] == 'e' && value[3] == 'n' && !value[4])
+		test.cover = FALSE;
+	else if (value[0] == 'c' && value[1] == 'o' && value[2] == 'v' && value[3] == 'e' && value[4] == 'r' && !value[5])
+		test.cover = TRUE;
+	else
+		return FALSE;
 	*out = test;
 	return TRUE;
 }

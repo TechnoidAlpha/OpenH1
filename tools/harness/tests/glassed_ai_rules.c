@@ -378,6 +378,29 @@ int main(int argc, char **argv)
 		MARINES_REFUSED("Off", "Off taken");
 		CHECK(!glassed_ai_marines_test_parse(NULL, &test), "no value taken");
 	}
+	else CASE("sight_test")
+	{
+		struct glassed_ai_sight_test test;
+		struct glassed_ai_sight_test const kept = { 77, 77, TRUE };
+
+		CHECK(glassed_ai_sight_test_parse("0:60:open", &test) && test.slot == 0 && test.second == 60 && !test.cover,
+			"0:60:open read as %ld %ld %d", test.slot, test.second, (int)test.cover);
+		CHECK(glassed_ai_sight_test_parse("117:900:cover", &test) && test.slot == 117 && test.second == 900 &&
+			test.cover, "cover read as open");
+#define SIGHT_REFUSED(text, what) \
+		test = kept; \
+		CHECK(!glassed_ai_sight_test_parse(text, &test) && test.slot == 77 && test.second == 77 && test.cover, what)
+		SIGHT_REFUSED("118:60:open", "slot 118 taken");
+		SIGHT_REFUSED("1:901:open", "a second past 900 taken");
+		SIGHT_REFUSED("1:60:opened", "a word past open taken");
+		SIGHT_REFUSED("1:60:Open", "Open taken");
+		SIGHT_REFUSED("1:60", "no open or cover taken");
+		SIGHT_REFUSED("1:60:", "a trailing colon taken");
+		SIGHT_REFUSED("1:60:open:5", "a fourth field taken");
+		SIGHT_REFUSED("1: 60:open", "a space taken");
+		SIGHT_REFUSED("", "nothing taken");
+		CHECK(!glassed_ai_sight_test_parse(NULL, &test), "no value taken");
+	}
 	else
 		return 2;
 	return 0;

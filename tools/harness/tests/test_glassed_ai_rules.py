@@ -7,7 +7,7 @@ the match's seed alone, the game's shared random untouched. A bot fights only a 
 Covenant's team, and only with the Covenant on, or a Marine only once the Marines have turned on that bot. The Marines:
 their squad always drawn, first, with them on; no enemies of the Covenant until their fight starts, nor of a player
 until that player hurts one; a hit between the two sides' AI a share of its damage; the fight started by a player on
-the ground within the radius; their test's switch strict."""
+the ground within the radius; their test's switch strict. The Covenant's sight test's switch strict."""
 
 import re
 import sys
@@ -19,12 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw",
-         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test"]
+         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
-             "glassed_ai_marines_start", "glassed_ai_marines_test_parse"]
+             "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
+             "glassed_ai_sight_test_parse"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
@@ -105,6 +106,14 @@ NEGATIVE_CONTROLS = {
     # the test's order unchecked
     "marines-test-order": (("test.watch_second >= test.step_second ||", "FALSE ||"), "marines_test",
                            "a step before the watch taken"),
+    # the sight test's slot unbounded: a slot past the players' teams taken
+    "sight-test-any-slot": (("!glassed_ai_rules_field(&value, GLASSED_AI_TEAM_SLOTS - 1, &test.slot) || *value++ != ':' ||\n"
+                             "\t\t!glassed_ai_rules_field(&value, GLASSED_AI_SIGHT_TEST_MAXIMUM_SECOND",
+                             "!glassed_ai_rules_field(&value, 2147483647L, &test.slot) || *value++ != ':' ||\n"
+                             "\t\t!glassed_ai_rules_field(&value, GLASSED_AI_SIGHT_TEST_MAXIMUM_SECOND"),
+                            "sight_test", "slot 118 taken"),
+    # the sight test's open and cover read alike
+    "sight-test-cover-open": (("\t\ttest.cover = TRUE;", "\t\ttest.cover = FALSE;"), "sight_test", "cover read as open"),
 }
 
 

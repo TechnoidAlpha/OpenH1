@@ -67,6 +67,18 @@ struct glassed_ai_marines_test
 	long provoke_second;
 };
 
+/* HALO_GLASSED_SIGHT_TEST: a player's slot, a match second, and open or
+cover: from that second the host stands that player near a guard of the
+drawn squads, in its plain view (open) or behind cover from every guard
+near (cover), and logs each second what the guards do */
+#define GLASSED_AI_SIGHT_TEST_MAXIMUM_SECOND 900
+struct glassed_ai_sight_test
+{
+	long slot;
+	long second;
+	boolean cover;
+};
+
 /* HALO_GLASSED_AI_TEST's value: TRUE, out filled, only for off, none,
 <encounter> or <encounter>:<delay> (the name 1 to 31 letters, digits and _,
 the delay whole seconds 0 to 120, 5 if left out); FALSE, out untouched, for
@@ -110,5 +122,9 @@ boolean glassed_ai_marines_start(boolean on_ground, real distance, real radius);
 seconds up to 900, watch before step, provoke not before step); FALSE, out
 untouched, for anything else */
 boolean glassed_ai_marines_test_parse(char const *value, struct glassed_ai_marines_test *out);
+/* HALO_GLASSED_SIGHT_TEST's value: TRUE, out filled, only for
+<slot>:<second>:open or <slot>:<second>:cover (whole numbers, the slot 0 to
+117, the second up to 900); FALSE, out untouched, for anything else */
+boolean glassed_ai_sight_test_parse(char const *value, struct glassed_ai_sight_test *out);
 
 #endif

@@ -66,6 +66,12 @@ logs one line and leaves the test off. The test is one machine's: a client
 of a distributed game refuses its own switch, and so does a host with
 another machine in its game, each with one line, and plays as the gametype
 says (glassed_ai.h).
+HALO_GLASSED_SIGHT_TEST=<slot>:<second>:open|cover (with the Covenant on):
+from that match second, for 30 seconds, the host stands that player 10
+units from the first guard of the drawn squads that has such a spot on the
+ground, in its plain view (open) or seen by no guard within 30 (cover), and
+logs each second the line between them, the guard's combat status, its prop
+of the player, and the Covenant's hits on the player, then their sum.
 
 With an encounter named, the host places it once, <delay> seconds after
 PLAY begins, as a script's ai_place would (encounter_create, which needs
@@ -119,6 +125,7 @@ they are.
 #include "ai/actors.h"
 #include "ai/ai_scenario_definitions.h"
 #include "ai/encounters.h"
+#include "ai/props.h"
 #include "game/game.h"
 #include "game/game_engine.h"
 #include "game/players.h"
@@ -141,6 +148,7 @@ they are.
 #include "glassed_ai_rules.h"
 #include "glassed_ai.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -167,6 +175,13 @@ fight waits */
 and how far inside it the step is */
 #define GLASSED_AI_TEST_WATCH_OUTSIDE 12.0f
 #define GLASSED_AI_TEST_STEP_INSIDE 5.0f
+/* (the sight test) how far from its guard the player stands, how long it is
+held there, how near a guard may be to be checked for a covered spot, and
+how high above its feet an eye is taken for a spot with no unit on it */
+#define GLASSED_AI_SIGHT_TEST_DISTANCE 10.0f
+#define GLASSED_AI_SIGHT_TEST_SECONDS 30
+#define GLASSED_AI_SIGHT_TEST_NEAR 30.0f
+#define GLASSED_AI_EYE_HEIGHT 0.6f
 
 static struct
 {
@@ -245,6 +260,15 @@ static struct
 	boolean test_watch_told;
 	boolean test_stepped;
 	boolean test_provoked;
+	/* the sight test (HALO_GLASSED_SIGHT_TEST): its guard and spot, found
+	once, its hits on the player counted, its end told */
+	boolean sight_test_on;
+	struct glassed_ai_sight_test sight_test;
+	boolean sight_spot_tried;
+	long sight_guard;
+	real_point3d sight_spot;
+	long sight_hits;
+	boolean sight_done;
 } glassed_ai;
 
 static void glassed_ai_clear(
@@ -260,6 +284,7 @@ static void glassed_ai_clear(
 	glassed_ai.wait_told_second = NONE;
 	glassed_ai.marines_encounter = NONE;
 	glassed_ai.fought_encounter = NONE;
+	glassed_ai.sight_guard = NONE;
 	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
 		glassed_ai.player_unit[slot] = NONE;
 }
@@ -1486,6 +1511,231 @@ static void glassed_ai_side_hits(
 	glassed_ai.side_damage[0] = glassed_ai.side_damage[1] = 0.0f;
 }
 
+/* ---- the Covenant's sight */
+
+/* a line from one point to another clear of the level and its scenery
+(bipeds, vehicles and the rest do not hide what is behind them) */
+static boolean glassed_ai_clear_line(
+	real_point3d const *from,
+	real_point3d const *to)
+{
+	struct collision_result collision;
+	real_vector3d vector;
+
+	vector.i = to->x - from->x;
+	vector.j = to->y - from->y;
+	vector.k = to->z - from->z;
+	return !collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit) |
+		FLAG(_collision_test_objects_bit) | FLAG(_collision_test_objects_scenery_bit), from, &vector, NONE, &collision);
+}
+
+/* a point inside the gulag's box or a blocked box (where a player is
+pushed out) */
+static boolean glassed_ai_in_a_box(
+	real_point3d const *point)
+{
+	struct royale_map_config const *config = royale_map_config_get();
+	struct royale_bounds const *bounds;
+	short index;
+
+	if (!config)
+		return FALSE;
+	for (index = -1; index < config->blocked_entrance_count; index++)
+	{
+		bounds = index < 0 ? &config->gulag.bounds : &config->blocked_entrances[index].bounds;
+		if (point->x >= bounds->minimum.x && point->x <= bounds->maximum.x && point->y >= bounds->minimum.y &&
+			point->y <= bounds->maximum.y && point->z >= bounds->minimum.z && point->z <= bounds->maximum.z)
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* a living Covenant unit followed (a drawn squad's, the fought squad's or
+the boss's: not a Marine) */
+static struct unit_datum *glassed_ai_living_covenant(
+	short tracked)
+{
+	struct unit_datum *unit;
+
+	if (glassed_ai.tracked_group[tracked] == _glassed_ai_group_marines || glassed_ai.tracked_ended[tracked] ||
+		(unit = glassed_ai_tracked_unit(tracked)) == NULL || TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+	{
+		return NULL;
+	}
+	return unit;
+}
+
+/* (the sight test, the host's) a spot on the ground the test distance from
+the guard, at about its height, in no box, in its plain view (open), or
+seen by no living Covenant unit near it (cover); FALSE for none */
+static boolean glassed_ai_sight_spot(
+	long guard,
+	boolean cover,
+	real_point3d *spot)
+{
+	real_point3d origin;
+	short step;
+
+	object_get_origin(guard, &origin);
+	for (step = 0; step < 36; step++)
+	{
+		real angle = (real)step * (2.0f * _pi / 36.0f);
+		real_point3d point;
+		real_point3d eye;
+		real_point3d guard_eye;
+		boolean seen = FALSE;
+		short tracked;
+
+		if (!glassed_ai_ground(origin.x + GLASSED_AI_SIGHT_TEST_DISTANCE * cosf(angle),
+			origin.y + GLASSED_AI_SIGHT_TEST_DISTANCE * sinf(angle), origin.z + 4.0f, &point) ||
+			fabsf(point.z - origin.z) > 3.0f || glassed_ai_in_a_box(&point))
+		{
+			continue;
+		}
+		eye = point;
+		eye.z += GLASSED_AI_EYE_HEIGHT;
+		if (!cover)
+		{
+			unit_get_camera_position(guard, &guard_eye);
+			if (glassed_ai_clear_line(&guard_eye, &eye))
+			{
+				*spot = point;
+				return TRUE;
+			}
+			continue;
+		}
+		for (tracked = 0; tracked < glassed_ai.tracked_count && !seen; tracked++)
+		{
+			real_point3d unit_origin;
+
+			if (!glassed_ai_living_covenant(tracked))
+				continue;
+			object_get_origin(glassed_ai.tracked_unit[tracked], &unit_origin);
+			if (distance3d(&unit_origin, &point) > GLASSED_AI_SIGHT_TEST_NEAR)
+				continue;
+			unit_get_camera_position(glassed_ai.tracked_unit[tracked], &guard_eye);
+			seen = glassed_ai_clear_line(&guard_eye, &eye);
+		}
+		if (!seen)
+		{
+			*spot = point;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* (the sight test, the host's, each match second from its second for its
+seconds) the player stood near a guard of the drawn squads (the first living
+one with a spot), in its plain view or behind cover, held there, and each
+second: the distance, whether the guard's line to the player is clear, the
+guard's actor's combat status and its prop of the player, and the Covenant's
+hits on the player in the second just gone; at the end their sum */
+static void glassed_ai_sight_test_second(
+	long second)
+{
+	struct glassed_ai_sight_test const *test = &glassed_ai.sight_test;
+	struct data_iterator iterator;
+	struct player_datum *player;
+	long now = game_time_get();
+
+	if (glassed_ai.sight_done || second < test->second || network_game_distributed_client() || !glassed_ai.placed)
+		return;
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		struct unit_datum *unit;
+		struct unit_datum *guard;
+		struct actor_datum *actor;
+		real_point3d origin;
+		real_point3d guard_eye;
+		real_point3d eye;
+		long prop_index = NONE;
+		struct prop_datum *prop = NULL;
+		short attacker;
+		short hits = 0;
+		short tracked;
+
+		if (glassed_ai_absolute(iterator.datum_index) != test->slot)
+			continue;
+		if (!glassed_ai_player_on_ground(iterator.datum_index, player, &origin))
+			return;
+		if (!glassed_ai.sight_spot_tried)
+		{
+			glassed_ai.sight_spot_tried = TRUE;
+			for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+			{
+				if (glassed_ai.tracked_group[tracked] != _glassed_ai_group_squad || !glassed_ai_living_covenant(tracked) ||
+					!glassed_ai_sight_spot(glassed_ai.tracked_unit[tracked], test->cover, &glassed_ai.sight_spot))
+				{
+					continue;
+				}
+				glassed_ai.sight_guard = glassed_ai.tracked_unit[tracked];
+				break;
+			}
+			if (glassed_ai.sight_guard == NONE)
+			{
+				glassed_ai.sight_done = TRUE;
+				platform_log("glassed ai: t%ld the sight test: no guard of the drawn squads with a spot %s: not run",
+					royale_match_time(), test->cover ? "behind cover" : "in its plain view");
+				return;
+			}
+			platform_log("glassed ai: t%ld the sight test: player %ld stood at (%.2f %.2f %.2f), %.1f from guard unit %ld,"
+				" %s, for %d seconds", royale_match_time(), test->slot, glassed_ai.sight_spot.x, glassed_ai.sight_spot.y,
+				glassed_ai.sight_spot.z, GLASSED_AI_SIGHT_TEST_DISTANCE, glassed_ai_absolute(glassed_ai.sight_guard),
+				test->cover ? "behind cover from every guard within 30" : "in its plain view", GLASSED_AI_SIGHT_TEST_SECONDS);
+		}
+		if (second >= test->second + GLASSED_AI_SIGHT_TEST_SECONDS)
+		{
+			glassed_ai.sight_done = TRUE;
+			platform_log("glassed ai: t%ld the sight test over: player %ld %s, hit by the Covenant %ld times in %d seconds",
+				royale_match_time(), test->slot, test->cover ? "behind cover" : "in plain view", glassed_ai.sight_hits,
+				GLASSED_AI_SIGHT_TEST_SECONDS);
+			return;
+		}
+		glassed_ai_test_stand(player, &glassed_ai.sight_spot);
+		unit = unit_get(player->unit_index);
+		for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
+		{
+			struct unit_attacker const *hit = &unit->unit.attackers[attacker];
+
+			if (hit->object_index != NONE && hit->damage_inflicted > 0.0f &&
+				now - (long)hit->game_time_stamp < TICKS_PER_SECOND && glassed_ai_is_tracked(hit->object_index) &&
+				!glassed_ai_is_marine(hit->object_index))
+			{
+				hits++;
+			}
+		}
+		glassed_ai.sight_hits += hits;
+		guard = (struct unit_datum *)object_try_and_get_and_verify_type(glassed_ai.sight_guard, _object_mask_biped);
+		if (!guard || TEST_FLAG(guard->object.damage_flags, _object_dead_bit))
+		{
+			platform_log("glassed ai: t%ld the sight test: player %ld, guard unit %ld dead or gone; %d Covenant hits on"
+				" the player this second", royale_match_time(), test->slot, glassed_ai_absolute(glassed_ai.sight_guard),
+				(int)hits);
+			return;
+		}
+		actor = guard->unit.actor_index != NONE ? actor_try_and_get(guard->unit.actor_index) : NULL;
+		if (actor)
+		{
+			prop_index = prop_get_base_by_unit_index(guard->unit.actor_index, player->unit_index, FALSE, FALSE);
+			prop = prop_index != NONE ? prop_try_and_get(prop_index) : NULL;
+		}
+		unit_get_camera_position(glassed_ai.sight_guard, &guard_eye);
+		unit_get_camera_position(player->unit_index, &eye);
+		platform_log("glassed ai: t%ld the sight test: player %ld %.1f from guard unit %ld, the line %s; actor %ld"
+			" combat %d dormant %d; its prop of the player %s state %d perception %d; %d Covenant hits on the player"
+			" this second", royale_match_time(), test->slot, distance3d(&guard->object.position, &unit->object.position),
+			glassed_ai_absolute(glassed_ai.sight_guard), glassed_ai_clear_line(&guard_eye, &eye) ? "clear" : "blocked",
+			actor ? glassed_ai_absolute(guard->unit.actor_index) : NONE, actor ? (int)actor->state.combat_status : -1,
+			actor ? (int)actor->meta.dormant : -1, prop ? "held" : "none", prop ? (int)prop->state : -1,
+			prop ? (int)prop->perception : -1, (int)hits);
+		return;
+	}
+}
+
 /* the gametype's Covenant, each tick from the drop: the host draws and
 places the squads and tells each unit's death and each player's; every
 machine (a client finding the units as they reach it) logs each unit each
@@ -1527,6 +1777,8 @@ static void glassed_ai_covenant_tick(
 			glassed_ai_side_hits();
 		if (glassed_ai.marines_test_on)
 			glassed_ai_marines_test_second(second);
+		if (glassed_ai.sight_test_on)
+			glassed_ai_sight_test_second(second);
 		glassed_ai.last_second = second;
 	}
 	if (!glassed_ai.counted && second >= GLASSED_AI_COUNT_SECOND)
@@ -1743,6 +1995,7 @@ void glassed_ai_new_map(
 	char const *test_value;
 	char const *kill_value;
 	char const *marines_value;
+	char const *sight_value;
 	struct glassed_ai_test test;
 	struct glassed_ai_marines_test marines_test;
 	boolean covenant;
@@ -1772,6 +2025,23 @@ void glassed_ai_new_map(
 		" slot; %s %d of the island file's squads at the drop", GLASSED_AI_PLAYER_TEAM_FIRST,
 		network_game_distributed_client() ? "the host draws and places" : "this machine draws and places",
 		GLASSED_AI_SQUADS_DRAWN);
+	/* (the sight test, with the Covenant: the host stands its player, on
+	every machine of a run) */
+	sight_value = royale_test_setting("HALO_GLASSED_SIGHT_TEST");
+	if (sight_value && glassed_ai_sight_test_parse(sight_value, &glassed_ai.sight_test))
+	{
+		glassed_ai.sight_test_on = TRUE;
+		platform_log("glassed ai: the sight test on: player %ld stood near a guard %s from second %ld",
+			glassed_ai.sight_test.slot, glassed_ai.sight_test.cover ? "behind cover" : "in its plain view",
+			glassed_ai.sight_test.second);
+	}
+	else if (sight_value)
+	{
+		boolean cut = glassed_ai_shown(sight_value, shown);
+
+		platform_log("glassed ai: HALO_GLASSED_SIGHT_TEST refused (%s%s): <slot>:<second>:open or"
+			" <slot>:<second>:cover; no sight test", shown, cut ? "..." : "");
+	}
 	/* (the Marines, with the Covenant alone: HALO_GLASSED_MARINES_TEST=off
 	leaves them out whatever the gametype says, with no line, on every
 	machine of a run, so it logs as a Glassed game did before them) */
