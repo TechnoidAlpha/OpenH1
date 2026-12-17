@@ -106,8 +106,8 @@ vec3 terr_apply_slope(vec3 base_n, vec3 face_n, vec3 v, vec2 slope_xy, float slo
     vec3 grad = vec3(slope_xy, 0.0);
     grad = (grad - base_n * dot(base_n, grad)) * slope_fade;
     float glen = length(grad);
-    if (glen > 1.25)
-        grad *= 1.25 / glen;
+    if (glen > 0.42)
+        grad *= 0.42 / glen;
     vec3 shaded = normalize(base_n - grad);
     if (dot(shaded, face_n) < 0.25)
         shaded = normalize(mix(face_n, shaded, 0.5));
@@ -254,10 +254,10 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         vec3 f_grain = terr_field2(p.xy, 115.0, px);
         vec3 f_grit  = terr_field2(qr, 296.0, px);
         vec3 f_dust  = terr_field2(p.xy, 759.0, px);
-        vec2 micro_slope = (transpose(TERR_SPIN) * f_bank.yz) * 0.022
-                         + f_grain.yz * 0.048
-                         + (transpose(TERR_SPIN) * f_grit.yz) * 0.068
-                         + f_dust.yz * 0.075;
+        vec2 micro_slope = (transpose(TERR_SPIN) * f_bank.yz) * 0.015
+                         + f_grain.yz * 0.024
+                         + (transpose(TERR_SPIN) * f_grit.yz) * 0.032
+                         + f_dust.yz * 0.034;
         sand_slope += micro_slope * mix(0.58, 1.0, loose);
 
         // Sorted dark basalt wash streaks + Nyquist-clamped quartz/mica micro-glints
@@ -283,14 +283,14 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         vec3 sand_f0 = vec3(0.024 + 0.032 * mica);
         vec3 sand_f90 = vec3(0.55 + 0.18 * mica);
 
-        // Inland grass (1 - sand_w): organic multi-scale meadow tuft micro-normals
+        // Inland grass (1 - sand_w): velvety organic multi-scale meadow micro-normals
         vec3 g1 = terr_field2(p.xy, 18.0, px);
         vec3 g2 = terr_field2(qr, 64.0, px);
         vec3 g3 = terr_field2(p.xy, 195.0, px);
-        vec2 grass_slope = g1.yz * 0.075 + (transpose(TERR_SPIN) * g2.yz) * 0.105 + g3.yz * 0.115;
+        vec2 grass_slope = g1.yz * 0.030 + (transpose(TERR_SPIN) * g2.yz) * 0.040 + g3.yz * 0.044;
         float g_clump = 0.5 + 0.5 * g1.x;
-        vec3 grass_col = albedo * clamp(0.96 + 0.11 * g1.x + 0.13 * g2.x + 0.10 * g3.x, 0.65, 1.35);
-        grass_col *= mix(vec3(0.94, 0.98, 0.90), vec3(1.04, 1.06, 0.95), g_clump);
+        vec3 grass_col = albedo * clamp(0.98 + 0.06 * g1.x + 0.06 * g2.x + 0.05 * g3.x, 0.85, 1.15);
+        grass_col *= mix(vec3(0.96, 0.99, 0.93), vec3(1.03, 1.04, 0.96), g_clump);
         float grass_rough = clamp(0.87 - 0.05 * g2.x, 0.82, 0.92);
         vec3 grass_f0 = vec3(0.022);
         vec3 grass_f90 = vec3(0.42);
@@ -310,50 +310,55 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                                   grass_dom), 0.0, 1.0);
         float dirt_w = 1.0 - grass_w;
 
-        // Multi-band analytical silt & fine dust (38, 117, 310, 767 wu^-1) from dust/earth.comp:83-131
+        // Multi-band analytical wind-swept canyon silt & fine dust (subtle, realistic micro-relief;
+        // terr_field2 quintic gradients span [-3.75, +3.75], so keep slopes delicate so low sun
+        // never produces black-and-orange popcorn self-shadowing).
         vec2 q = p.xy + vec2(0.44, -0.68) * p.z;
         vec2 rq = TERR_SPIN * q;
         vec3 f_broad = terr_field2(q, 4.9, px);
-        vec3 fa = terr_field2(q, 38.0, px);
-        vec3 fb = terr_field2(rq, 117.0, px);
-        vec3 fc = terr_field2(q, 310.0, px);
-        vec3 fd = terr_field2(rq, 767.0, px);
+        vec3 f_med   = terr_field2(rq, 16.0, px);
+        vec3 fa = terr_field2(q, 48.0, px);
+        vec3 fb = terr_field2(rq, 138.0, px);
+        vec3 fc = terr_field2(q, 340.0, px);
+        vec3 fd = terr_field2(rq, 780.0, px);
 
-        float mixDust = smoothstep(-0.36, 0.50, f_broad.x + 0.34 * fa.x);
-        float compaction = smoothstep(-0.25, 0.55, f_broad.x - 0.30 * fa.x);
+        float mixDust = smoothstep(-0.36, 0.50, f_broad.x + 0.34 * f_med.x);
+        float compaction = smoothstep(-0.25, 0.55, f_broad.x - 0.30 * f_med.x);
         float sand = 1.0 - compaction;
-        float amp = mix(0.68, 0.82 + 0.24 * mixDust, sand);
+        float amp = mix(0.65, 0.85 + 0.15 * mixDust, sand);
 
-        vec2 dirt_slope = (0.066 * fa.yz
-                         + 0.090 * (transpose(TERR_SPIN) * fb.yz)
-                         + 0.115 * fc.yz
-                         + 0.130 * (transpose(TERR_SPIN) * fd.yz)) * amp;
+        vec2 dirt_slope = (0.018 * f_broad.yz
+                         + 0.022 * (transpose(TERR_SPIN) * f_med.yz)
+                         + 0.024 * fa.yz
+                         + 0.030 * (transpose(TERR_SPIN) * fb.yz)
+                         + 0.034 * fc.yz
+                         + 0.032 * (transpose(TERR_SPIN) * fd.yz)) * amp;
 
-        // Mineral grit granules (194, 509 wu^-1) from dust/earth.comp:93-96
-        vec4 grit = terr_grains2(rq, 194.0, px);
-        vec4 dust = terr_grains2(q, 509.0, px);
-        float granules = 0.52 + 0.39 * sand;
-        dirt_slope -= granules * ((transpose(TERR_SPIN) * grit.xy) * 0.45 + dust.xy * 0.38);
+        // Delicate mineral grit granules (210, 520 wu^-1) — subtle sunlit pebbles & silt grains
+        vec4 grit = terr_grains2(rq, 210.0, px);
+        vec4 dust = terr_grains2(q, 520.0, px);
+        float granules = 0.45 + 0.35 * sand;
+        dirt_slope -= granules * ((transpose(TERR_SPIN) * grit.xy) * 0.11 + dust.xy * 0.08);
 
-        float fine = 0.075 * fa.x + 0.11 * fb.x + 0.16 * fc.x + 0.18 * fd.x;
-        float tone = clamp(1.0 + amp * fine * 0.65 + granules * (grit.z + dust.z) * 0.55, 0.62, 1.48);
+        float fine = 0.06 * f_med.x + 0.07 * fa.x + 0.09 * fb.x + 0.10 * fc.x + 0.09 * fd.x;
+        float tone = clamp(1.0 + amp * fine * 0.42 + granules * (grit.z + dust.z) * 0.16, 0.83, 1.18);
         float clump = smoothstep(0.09, 0.72, 0.55 * fb.x + 0.20 * fd.x + 0.61 * fc.x);
-        float silt = smoothstep(-0.69, 0.80, 0.45 * f_broad.x + 0.24 * fa.x);
+        float silt = smoothstep(-0.69, 0.80, 0.45 * f_broad.x + 0.24 * f_med.x);
 
-        vec3 dirt_col = albedo * tone * (1.0 + 0.14 * (clump - 0.33));
-        dirt_col += vec3(0.042, 0.028, 0.014) * grit.w * granules;
-        dirt_col *= mix(vec3(0.96, 0.95, 0.91), vec3(0.90, 1.01, 1.06), silt * 0.55);
-        dirt_col *= mix(1.01, 0.93, mixDust);
-        dirt_col *= mix(vec3(0.95, 0.96, 0.93), vec3(1.04, 1.06, 1.02), sand * 0.65);
+        vec3 dirt_col = albedo * tone * (1.0 + 0.07 * (clump - 0.33));
+        dirt_col += vec3(0.022, 0.015, 0.008) * grit.w * granules;
+        dirt_col *= mix(vec3(0.98, 0.97, 0.95), vec3(0.95, 1.00, 1.03), silt * 0.45);
+        dirt_col *= mix(1.01, 0.95, mixDust);
+        dirt_col *= mix(vec3(0.97, 0.97, 0.95), vec3(1.03, 1.03, 1.00), sand * 0.55);
 
-        float dirt_rough = clamp(0.84 + 0.083 * sand + 0.037 * fc.x, 0.82, 0.96);
-        vec3 dirt_f0 = vec3(0.020 + 0.008 * compaction);
-        vec3 dirt_f90 = vec3(0.40);
+        float dirt_rough = clamp(0.86 + 0.065 * sand + 0.03 * fc.x, 0.84, 0.96);
+        vec3 dirt_f0 = vec3(0.020 + 0.006 * compaction);
+        vec3 dirt_f90 = vec3(0.38);
 
         // Desert grass hills: warm dry meadow micro-normals & chlorophyll depth
-        vec2 grass_slope = 0.055 * fa.yz + 0.085 * (transpose(TERR_SPIN) * fb.yz) + 0.095 * fc.yz;
-        vec3 grass_col = albedo * clamp(0.98 + 0.08 * f_broad.x + 0.11 * fa.x + 0.12 * fb.x, 0.68, 1.34);
-        grass_col *= mix(vec3(0.94, 0.97, 0.88), vec3(1.06, 1.05, 0.91), smoothstep(-0.4, 0.5, f_broad.x));
+        vec2 grass_slope = 0.024 * fa.yz + 0.034 * (transpose(TERR_SPIN) * fb.yz) + 0.036 * fc.yz;
+        vec3 grass_col = albedo * clamp(0.99 + 0.05 * f_broad.x + 0.06 * fa.x + 0.06 * fb.x, 0.86, 1.16);
+        grass_col *= mix(vec3(0.96, 0.98, 0.92), vec3(1.04, 1.03, 0.94), smoothstep(-0.4, 0.5, f_broad.x));
         float grass_rough = clamp(0.85 - 0.05 * fa.x, 0.80, 0.90);
         vec3 grass_f0 = vec3(0.024);
         vec3 grass_f90 = vec3(0.42);
@@ -378,13 +383,13 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float moss_w = clamp(max(1.0 - a_clamped, moss_dom), 0.0, 1.0);
         float damp = smoothstep(-0.15, 0.65, f_damp.x + 0.35 * f1.x) * (1.0 - 0.35 * moss_w);
 
-        vec2 slope = f1.yz * 0.068
-                   + (transpose(TERR_SPIN) * f2.yz) * 0.092
-                   + f3.yz * 0.105
-                   + (transpose(TERR_SPIN) * f4.yz) * 0.095;
+        vec2 slope = f1.yz * 0.028
+                   + (transpose(TERR_SPIN) * f2.yz) * 0.038
+                   + f3.yz * 0.042
+                   + (transpose(TERR_SPIN) * f4.yz) * 0.036;
         res_slope = slope * mix(1.0, 0.72, damp);
 
-        float grain = clamp(1.0 + 0.08 * f1.x + 0.11 * f2.x + 0.12 * f3.x + 0.10 * f4.x, 0.66, 1.38);
+        float grain = clamp(1.0 + 0.05 * f1.x + 0.06 * f2.x + 0.06 * f3.x + 0.05 * f4.x, 0.84, 1.18);
         vec3 soil_col = albedo * grain * mix(vec3(1.0), vec3(0.84, 0.85, 0.82), damp * 0.55);
         vec3 moss_col = albedo * grain * mix(vec3(0.86, 0.96, 0.80), vec3(1.06, 1.12, 0.92), 0.5 + 0.5 * f2.x);
 
@@ -457,12 +462,12 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float pits = smoothstep(0.28, 0.78, -f2.x - 0.55 * f3.x);
         float ash = smoothstep(-0.25, 0.55, f1.x + 0.30 * f2.x);
 
-        res_slope = f1.yz * 0.075
-                  + (transpose(TERR_SPIN) * f2.yz) * (0.105 + 0.06 * pits)
-                  + f3.yz * 0.115
-                  + (transpose(TERR_SPIN) * f4.yz) * 0.095;
+        res_slope = f1.yz * 0.032
+                  + (transpose(TERR_SPIN) * f2.yz) * (0.042 + 0.025 * pits)
+                  + f3.yz * 0.045
+                  + (transpose(TERR_SPIN) * f4.yz) * 0.036;
 
-        float mod_v = clamp(1.0 + 0.09 * f1.x + 0.12 * f2.x + 0.13 * f3.x + 0.10 * f4.x, 0.58, 1.42);
+        float mod_v = clamp(1.0 + 0.05 * f1.x + 0.07 * f2.x + 0.07 * f3.x + 0.05 * f4.x, 0.80, 1.22);
         res_col = albedo * mod_v * (1.0 - 0.24 * pits)
                 * mix(vec3(0.95, 0.94, 0.96), vec3(1.04, 1.00, 0.96), ash);
         res_rough = clamp(0.76 + 0.14 * ash + 0.06 * pits - 0.04 * f3.x, 0.72, 0.94);

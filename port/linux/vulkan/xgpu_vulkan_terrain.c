@@ -1218,8 +1218,15 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 				float fy = e1z * e2x - e1x * e2z;
 				float fz = e1x * e2y - e1y * e2x;
 				float flen = sqrtf(fx * fx + fy * fy + fz * fz);
-				if (flen > 1.0e-10f && fz > 0.5f * flen)
-					is_g = 1;
+				if (flen > 1.0e-10f && fabsf(fz) > 0.5f * flen)
+				{
+					float n0[3], n1[3], n2[3];
+					terrain_decode_oct16(m.attr[i0].normal, n0);
+					terrain_decode_oct16(m.attr[i1].normal, n1);
+					terrain_decode_oct16(m.attr[i2].normal, n2);
+					if (n0[2] + n1[2] + n2[2] > 0.0f)
+						is_g = 1;
+				}
 			}
 		}
 		m.is_ground[t] = (uint8_t)is_g;
@@ -1889,7 +1896,7 @@ int xgpu_terrain_generate_clutter(const struct xgpu_terrain_mesh_output *bsp,
 		fy = e1z * e2x - e1x * e2z;
 		fz = e1x * e2y - e1y * e2x;
 		flen = sqrtf(fx * fx + fy * fy + fz * fz);
-		if (!(flen > 1.0e-8f) || fz < 0.70f * flen)
+		if (!(flen > 1.0e-8f) || fabsf(fz) < 0.70f * flen)
 			continue;
 		walkable_area += 0.5 * (double)flen;
 		{
@@ -1944,8 +1951,14 @@ int xgpu_terrain_generate_clutter(const struct xgpu_terrain_mesh_output *bsp,
 		fy = e1z * e2x - e1x * e2z;
 		fz = e1x * e2y - e1y * e2x;
 		flen = sqrtf(fx * fx + fy * fy + fz * fz);
-		if (!(flen > 1.0e-8f) || fz < 0.70f * flen)
+		if (!(flen > 1.0e-8f) || fabsf(fz) < 0.70f * flen)
 			continue;
+		if (fz < 0.0f)
+		{
+			fx = -fx;
+			fy = -fy;
+			fz = -fz;
+		}
 		det = e1x * e2y - e1y * e2x;
 		if (fabsf(det) < 1.0e-8f)
 			continue;
