@@ -571,6 +571,7 @@ static void royale_loot_give_kit(
 	long weapon_index;
 	short grenade;
 	short action;
+	boolean owed;
 
 	if (!royale_loot.started || network_game_distributed_client() || !player ||
 		!VALID_INDEX(slot, HALO_PORT_MAXIMUM_NETWORK_PLAYERS) || player->quit_out_of_game ||
@@ -597,6 +598,7 @@ static void royale_loot_give_kit(
 		return;
 	}
 	royale_loot.kitted_unit[slot] = player->unit_index;
+	owed = royale_loot.kit_owed[slot];
 	royale_loot.kit_owed[slot] = FALSE;
 	royale_loot_delete_weapons(player->unit_index);
 	for (grenade = 0; grenade < NUMBER_OF_UNIT_GRENADE_TYPES; grenade++)
@@ -609,9 +611,18 @@ static void royale_loot_give_kit(
 		return;
 	royale_loot_ration(weapon_index, royale_loot_start_rounds[0], royale_loot_start_rounds[1]);
 	if (!unit_add_weapon_to_inventory(player->unit_index, weapon_index, 2))
+	{
 		object_delete(weapon_index);
+		weapon_index = NONE;
+	}
 	else if (royale_loot.kit_count < ROYALE_LOOT_MAXIMUM_KITS)
 		royale_loot.kit_items[royale_loot.kit_count++] = weapon_index;
+	if (owed)
+	{
+		platform_log("royale loot: slot %ld given the start kit on its return (%s, %d and %d rounds), match tick %ld",
+			slot, weapon_index != NONE ? "a pistol" : "no pistol: not taken", royale_loot_start_rounds[0],
+			royale_loot_start_rounds[1], royale_match_time());
+	}
 }
 
 /* the host: the weapons its players hold now, noted (a real drop when they
