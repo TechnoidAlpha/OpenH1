@@ -7,7 +7,8 @@ the match's seed alone, the game's shared random untouched. A bot fights only a 
 Covenant's team, and only with the Covenant on, or a Marine only once the Marines have turned on that bot. The Marines:
 their squad always drawn, first, with them on; no enemies of the Covenant until their fight starts, nor of a player
 until that player hurts one; a hit between the two sides' AI a share of its damage; the fight started by a player on
-the ground within the radius; their test's switch strict. The Covenant's sight test's switch strict."""
+the ground within the radius; their test's switch strict. The Covenant's sight test's switch strict; a guard's squad told of
+an enemy player on the ground near it in its clear sight, not yet acknowledged, and of no other."""
 
 import re
 import sys
@@ -19,13 +20,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw",
-         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test"]
+         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
              "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
-             "glassed_ai_sight_test_parse"]
+             "glassed_ai_sight_test_parse", "glassed_ai_sight_tell"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
@@ -114,6 +115,17 @@ NEGATIVE_CONTROLS = {
                             "sight_test", "slot 118 taken"),
     # the sight test's open and cover read alike
     "sight-test-cover-open": (("\t\ttest.cover = TRUE;", "\t\ttest.cover = FALSE;"), "sight_test", "cover read as open"),
+    # the Covenant's sight through walls: a guard told of a player behind cover
+    "sight-through-walls": (("distance <= radius && clear && !acknowledged", "distance <= radius && !acknowledged"),
+                            "sight_tell", "a player behind cover told of"),
+    # the Covenant's sight unbounded: a player across the island told of
+    "sight-unbounded": (("distance >= 0.0f && distance <= radius &&", "distance >= 0.0f &&"), "sight_tell",
+                        "a player past the radius told of"),
+    # the Covenant's sight taken out: a guard never told of a player in its plain view
+    "sight-taken-out": (("return enemy && on_ground && distance >= 0.0f", "return FALSE && enemy && on_ground && distance >= 0.0f"),
+                        "sight_tell", "a player in plain view not told of"),
+    # the Covenant told of a friend
+    "sight-tells-friends": (("return enemy && on_ground", "return on_ground"), "sight_tell", "a friend told of"),
 }
 
 

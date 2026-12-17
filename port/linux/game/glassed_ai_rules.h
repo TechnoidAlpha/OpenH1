@@ -67,6 +67,10 @@ struct glassed_ai_marines_test
 	long provoke_second;
 };
 
+/* the Covenant's sight: how near a player on the ground a guard with a clear
+line to them must be to be told of them (world units) */
+#define GLASSED_AI_SIGHT_RADIUS 20.0f
+
 /* HALO_GLASSED_SIGHT_TEST: a player's slot, a match second, and open or
 cover: from that second the host stands that player near a guard of the
 drawn squads, in its plain view (open) or behind cover from every guard
@@ -126,5 +130,12 @@ boolean glassed_ai_marines_test_parse(char const *value, struct glassed_ai_marin
 <slot>:<second>:open or <slot>:<second>:cover (whole numbers, the slot 0 to
 117, the second up to 900); FALSE, out untouched, for anything else */
 boolean glassed_ai_sight_test_parse(char const *value, struct glassed_ai_sight_test *out);
+/* the Covenant's sight: whether a guard's squad is told of a player (as
+b30's scripts tell an encounter: an actor takes a player who stays still in
+its sight as unseen): only an enemy, on the ground, within the radius, with
+a clear line from the guard's eyes to theirs, whom the guard has not yet
+acknowledged */
+boolean glassed_ai_sight_tell(boolean enemy, boolean on_ground, real distance, real radius, boolean clear,
+	boolean acknowledged);
 
 #endif

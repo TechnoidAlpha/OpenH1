@@ -21,6 +21,11 @@ unit each match second (a client finds them as they reach it: bipeds no
 player has on the Covenant's team), and counts them at second 60 and at
 RESULTS; the host tells each unit's death, each player's death and each
 hit as the test does. Bots fight the units (bots.c, glassed_ai_covenant_units).
+The Covenant's sight (the host's, each second): a squad whose guard has a
+player on the ground within 20 in its clear sight (no wall, rock or scenery
+between their eyes), not yet acknowledged, is told of that player as b30's
+scripts tell an encounter: an actor took a player keeping still in plain
+view as unseen and never fired.
 
 The Marines (the gametype's MARINES, glassed_left_out's Marines flag clear,
 with the Covenant on): every machine reads it at the new map. The host's
@@ -127,6 +132,7 @@ they are.
 #include "ai/encounters.h"
 #include "ai/props.h"
 #include "game/game.h"
+#include "game/game_allegiance.h"
 #include "game/game_engine.h"
 #include "game/players.h"
 #include "items/projectile_definitions.h"
@@ -1567,6 +1573,82 @@ static struct unit_datum *glassed_ai_living_covenant(
 	return unit;
 }
 
+/* (the host's, each match second) the Covenant's sight: a squad whose
+guard has a player on the ground near it in its clear sight, unacknowledged,
+is told of that player as b30's scripts tell an encounter (an actor takes a
+player who keeps still in its sight as unseen until something stirs it, the
+blind spot the Marines' fight had too); a player behind cover is not told
+of. Each squad told of each player once a second at most, with a line */
+static void glassed_ai_covenant_sight(
+	void)
+{
+	long told_encounter[GLASSED_AI_MAXIMUM_TRACKED];
+	long told_player[GLASSED_AI_MAXIMUM_TRACKED];
+	short told_count = 0;
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		struct unit_datum *unit = glassed_ai_living_covenant(tracked);
+		struct actor_datum *actor;
+		struct data_iterator iterator;
+		struct player_datum *player;
+		real_point3d eye;
+		long encounter;
+
+		if (!unit || unit->unit.actor_index == NONE || (actor = actor_try_and_get(unit->unit.actor_index)) == NULL ||
+			actor->meta.encounter_index == NONE)
+		{
+			continue;
+		}
+		encounter = glassed_ai_absolute(actor->meta.encounter_index);
+		unit_get_camera_position(glassed_ai.tracked_unit[tracked], &eye);
+		data_iterator_new(&iterator, player_data);
+		while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+		{
+			struct unit_datum *player_unit;
+			real_point3d origin;
+			real_point3d player_eye;
+			real distance;
+			long prop_index;
+			struct prop_datum *prop;
+			boolean acknowledged;
+			boolean clear;
+			short told;
+
+			if (!glassed_ai_player_on_ground(iterator.datum_index, player, &origin))
+				continue;
+			distance = distance3d(&unit->object.position, &origin);
+			if (distance > GLASSED_AI_SIGHT_RADIUS)
+				continue;
+			player_unit = unit_get(player->unit_index);
+			prop_index = prop_get_base_by_unit_index(unit->unit.actor_index, player->unit_index, FALSE, FALSE);
+			prop = prop_index != NONE ? prop_try_and_get(prop_index) : NULL;
+			acknowledged = prop && prop->state == _prop_state_acknowledged;
+			unit_get_camera_position(player->unit_index, &player_eye);
+			clear = glassed_ai_clear_line(&eye, &player_eye);
+			if (!glassed_ai_sight_tell(game_team_is_enemy(unit->object.owner_team_index, player_unit->object.owner_team_index),
+				TRUE, distance, GLASSED_AI_SIGHT_RADIUS, clear, acknowledged))
+			{
+				continue;
+			}
+			for (told = 0; told < told_count; told++)
+			{
+				if (told_encounter[told] == encounter && told_player[told] == iterator.datum_index)
+					break;
+			}
+			if (told < told_count || told_count >= GLASSED_AI_MAXIMUM_TRACKED)
+				continue;
+			told_encounter[told_count] = encounter;
+			told_player[told_count++] = iterator.datum_index;
+			platform_log("glassed ai: t%ld the Covenant's sight: unit %ld sees player %ld %.1f away (its prop %s), squad"
+				" %ld told", royale_match_time(), glassed_ai_absolute(glassed_ai.tracked_unit[tracked]),
+				glassed_ai_absolute(iterator.datum_index), distance, !prop ? "none" : "not acknowledged", encounter);
+			ai_scripting_magically_see_unit(encounter, player->unit_index);
+		}
+	}
+}
+
 /* (the sight test, the host's) a spot on the ground the test distance from
 the guard, at about its height, in no box, in its plain view (open), or
 seen by no living Covenant unit near it (cover); FALSE for none */
@@ -1775,6 +1857,8 @@ static void glassed_ai_covenant_tick(
 			glassed_ai_hits();
 		if (!network_game_distributed_client() && glassed_ai.marines_placed)
 			glassed_ai_side_hits();
+		if (!network_game_distributed_client() && glassed_ai.placed)
+			glassed_ai_covenant_sight();
 		if (glassed_ai.marines_test_on)
 			glassed_ai_marines_test_second(second);
 		if (glassed_ai.sight_test_on)

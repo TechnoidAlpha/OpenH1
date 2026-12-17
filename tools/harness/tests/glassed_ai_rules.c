@@ -401,6 +401,17 @@ int main(int argc, char **argv)
 		SIGHT_REFUSED("", "nothing taken");
 		CHECK(!glassed_ai_sight_test_parse(NULL, &test), "no value taken");
 	}
+	else CASE("sight_tell")
+	{
+		CHECK(glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, FALSE), "a player in plain view not told of");
+		CHECK(glassed_ai_sight_tell(TRUE, TRUE, 20.0f, 20.0f, TRUE, FALSE), "a player at the radius not told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, FALSE, FALSE), "a player behind cover told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 20.5f, 20.0f, TRUE, FALSE), "a player past the radius told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, TRUE), "a player already acknowledged told of again");
+		CHECK(!glassed_ai_sight_tell(FALSE, TRUE, 10.0f, 20.0f, TRUE, FALSE), "a friend told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, FALSE, 10.0f, 20.0f, TRUE, FALSE), "a player not on the ground told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, -1.0f, 20.0f, TRUE, FALSE), "no distance told of");
+	}
 	else
 		return 2;
 	return 0;

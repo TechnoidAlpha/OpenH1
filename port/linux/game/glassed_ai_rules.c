@@ -24,6 +24,8 @@ glassed_ai.c and bots.c:
   of its damage (the island file's ai_damage).
 - HALO_GLASSED_MARINES_TEST: off, or <slot>:<watch>:<step>[:<provoke>].
 - HALO_GLASSED_SIGHT_TEST: <slot>:<second>:open or <slot>:<second>:cover.
+- The Covenant's sight: a guard's squad is told of a player on the ground
+  near the guard in its clear sight, whom it has not acknowledged.
 
 Strict, so a slip in a test's start line is told and not guessed at: a
 trailing colon, a delay or kill that is not all digits, out of its range or
@@ -287,6 +289,17 @@ boolean glassed_ai_marines_test_parse(
 	}
 	*out = test;
 	return TRUE;
+}
+
+boolean glassed_ai_sight_tell(
+	boolean enemy,
+	boolean on_ground,
+	real distance,
+	real radius,
+	boolean clear,
+	boolean acknowledged)
+{
+	return enemy && on_ground && distance >= 0.0f && distance <= radius && clear && !acknowledged;
 }
 
 boolean glassed_ai_sight_test_parse(
