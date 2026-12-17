@@ -1229,9 +1229,11 @@ static boolean glassed_ai_ground(
 	return TRUE;
 }
 
-/* the nearest living Marine to a point, NONE for none */
+/* the nearest living Marine to a point but the one left out, NONE for
+none */
 static long glassed_ai_nearest_marine(
-	real_point3d const *point)
+	real_point3d const *point,
+	long excluded)
 {
 	long nearest = NONE;
 	real nearest_distance = 0.0f;
@@ -1244,6 +1246,7 @@ static long glassed_ai_nearest_marine(
 		real distance;
 
 		if (glassed_ai.tracked_group[tracked] != _glassed_ai_group_marines ||
+			glassed_ai.tracked_unit[tracked] == excluded ||
 			(unit = glassed_ai_tracked_unit(tracked)) == NULL || TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
 		{
 			continue;
@@ -1317,7 +1320,7 @@ static boolean glassed_ai_test_hit(
 	long weapon_index;
 	long damage_index = NONE;
 
-	target = glassed_ai_nearest_marine(&unit->object.position);
+	target = glassed_ai_nearest_marine(&unit->object.position, NONE);
 	if (target == NONE || unit->unit.current_weapon_index == NONE)
 		return FALSE;
 	weapon_index = unit->unit.weapon_object_indices[unit->unit.current_weapon_index];
@@ -1418,12 +1421,28 @@ static void glassed_ai_marines_test_second(
 			}
 			if (test->provoke_second != NONE && second == test->provoke_second - 1)
 			{
-				long marine = glassed_ai_nearest_marine(&origin);
+				long marine = glassed_ai_nearest_marine(&origin, NONE);
 
 				if (marine != NONE)
 				{
+					long other;
+
 					object_get_origin(marine, &point);
-					point.x -= 3.0f;
+					other = glassed_ai_nearest_marine(&point, marine);
+					if (other != NONE)
+					{
+						real_point3d beside;
+
+						/* (halfway to the next Marine: ground the Marines
+						stand on) */
+						object_get_origin(other, &beside);
+						point.x += 0.5f * (beside.x - point.x);
+						point.y += 0.5f * (beside.y - point.y);
+					}
+					else
+					{
+						point.x -= 3.0f;
+					}
 					/* (from just above the Marine: not onto the wreck or a
 					rock above it; at the Marine's own height when that finds
 					nothing) */
