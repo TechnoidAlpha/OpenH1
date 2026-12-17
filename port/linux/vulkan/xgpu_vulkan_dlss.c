@@ -1418,6 +1418,8 @@ int xgpu_vulkan_dlss_fg_generate(const struct xgpu_vulkan_framegen_inputs *input
 	frame.aspect = inputs->aspect;
 	frame.reset = inputs->reset != 0;
 	frame.hdr = inputs->hdr != 0;
+	frame.jitter_x = inputs->jitter[0];
+	frame.jitter_y = inputs->jitter[1];
 	/* NGX Optical Flow / DLSS-G internally uses non-compute stages: synchronize all prior
 	 * writes to color/hudless/depth/motion and newly created fg_feature/fg_output. */
 	rr_barrier(commands,

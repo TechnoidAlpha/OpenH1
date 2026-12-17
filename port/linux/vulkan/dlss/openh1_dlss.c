@@ -793,10 +793,10 @@ static int fg_evaluate(VkCommandBuffer commands, void *feature, const struct ope
 		(void *)frame->clip_to_previous);
 	NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_DLSSG_Parameter_PrevClipToClip,
 		(void *)frame->previous_to_clip);
-	/* (the motion and the matrices hold no jitter: the motion's is left
-	out, docs/temporal-aa.md) */
-	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, 0.0f);
-	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetY, 0.0f);
+	/* (active frame's Halton sub-pixel jitter in render pixels [-0.5, 0.5],
+	same sign/units as DLSS SR/RR Jitter_Offset_X/Y; 0 when unjittered) */
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, frame->jitter_x);
+	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_JitterOffsetY, frame->jitter_y);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_MvecScaleX, frame->motion_scale[0]);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_MvecScaleY, frame->motion_scale[1]);
 	NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_DLSSG_Parameter_CameraPinholeOffsetX, 0.0f);

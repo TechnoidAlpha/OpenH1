@@ -36,8 +36,9 @@ openh1_dlss.c is, which includes it (the DLSS add-on: tools/dlss_addon.py).
 /* 2: Ray Reconstruction's calls after the first ones (a module of ABI 1
 still gives Super Resolution); 3: Frame Generation's after those;
 4: bias_current_color_mask appended to openh1_dlss_rr_frame;
-5: linear_depth appended to openh1_dlss_rr_create */
-#define OPENH1_DLSS_ABI 5
+5: linear_depth appended to openh1_dlss_rr_create;
+6: jitter_x, jitter_y appended to openh1_dlss_fg_frame */
+#define OPENH1_DLSS_ABI 6
 
 /* an image the feature reads or writes (in the GENERAL layout): its view (a
 depth image's depth alone), size and format */
@@ -128,6 +129,8 @@ struct openh1_dlss_fg_frame
 	float view_to_clip[16], clip_to_view[16], clip_to_previous[16], previous_to_clip[16];
 	float near_plane, far_plane, field_of_view, aspect;
 	int reset, hdr;
+	/* (ABI 6) active frame's Halton sub-pixel jitter in render pixels ([-0.5, 0.5], 0 when unjittered) */
+	float jitter_x, jitter_y;
 };
 
 struct openh1_dlss

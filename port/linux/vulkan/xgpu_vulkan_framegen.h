@@ -60,6 +60,8 @@ struct xgpu_vulkan_framegen_inputs
 	int reset;
 	/* the colour (and the frame before its HUD) HDR10's PQ, else SDR */
 	int hdr;
+	/* active frame's Halton sub-pixel jitter in render pixels ([-0.5, 0.5], 0 when unjittered) */
+	float jitter[2];
 };
 
 /* a technique's generator: its name (the log's); whether it can run here;
@@ -107,6 +109,8 @@ struct xgpu_vulkan_framegen_view
 	int32_t source[4], destination_rectangle[4];
 	float near_plane, far_plane, field_of_view;
 	float reproject[4][4];
+	/* active frame's Halton sub-pixel jitter in render pixels ([-0.5, 0.5], 0 when unjittered) */
+	float jitter[2];
 	int reset;
 };
 void xgpu_vulkan_framegen_view(const struct xgpu_vulkan_framegen_view *view);

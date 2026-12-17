@@ -61,6 +61,7 @@ static struct
 	int32_t rectangle[4];
 	float near_plane, far_plane, field_of_view;
 	float reproject[4][4];
+	float jitter[2];
 	int reset, generated_last, said_first;
 	/* (HALO_FRAME_GENERATION_SHOTS) the pictures written, the generated
 	frames since the last */
@@ -401,6 +402,8 @@ void xgpu_vulkan_framegen_view(const struct xgpu_vulkan_framegen_view *view)
 	framegen.far_plane = view->far_plane;
 	framegen.field_of_view = view->field_of_view;
 	memcpy(framegen.reproject, view->reproject, sizeof(framegen.reproject));
+	framegen.jitter[0] = view->jitter[0];
+	framegen.jitter[1] = view->jitter[1];
 	framegen.reset = view->reset;
 }
 
@@ -636,6 +639,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 	int mode = (int)__atomic_load_n(&framegen.mode, __ATOMIC_ACQUIRE), views = framegen.views;
 	int hudless_valid = framegen.hudless_valid;
 	struct xgpu_vulkan_image *hudless_of = framegen.hudless_of;
+	float jitter[2] = { framegen.jitter[0], framegen.jitter[1] };
 	const struct xgpu_vulkan_image_description *description;
 	struct xgpu_vulkan_framegen_inputs inputs;
 	const char *reason = NULL;
@@ -643,6 +647,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 	framegen.views = 0;
 	framegen.hudless_valid = 0;
 	framegen.hudless_of = NULL;
+	framegen.jitter[0] = framegen.jitter[1] = 0.0f;
 	if (!mode || !xgpu_vulkan_framegen_active())
 	{
 		framegen.generated_last = 0;
@@ -710,6 +715,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 	inputs.depth = framegen.depth;
 	inputs.motion = framegen.motion;
 	memcpy(inputs.rectangle, framegen.rectangle, sizeof(inputs.rectangle));
+	inputs.jitter[0] = jitter[0];
+	inputs.jitter[1] = jitter[1];
 	inputs.reset = framegen.reset || !framegen.generated_last;
 	xgpu_vulkan_pass_owner("FRAME GENERATION");
 	if (!framegen_generators[mode].generate(&inputs, framegen.output))

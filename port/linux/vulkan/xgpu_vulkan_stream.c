@@ -10674,6 +10674,8 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 			view.far_plane = frame.far_plane;
 			view.field_of_view = frame.field_of_view;
 			memcpy(view.reproject, motion.reproject, sizeof(view.reproject));
+			view.jitter[0] = frame.jitter[0];
+			view.jitter[1] = frame.jitter[1];
 			view.reset = frame.reset;
 			xgpu_vulkan_framegen_view(&view);
 		}
