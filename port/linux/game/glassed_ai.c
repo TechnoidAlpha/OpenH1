@@ -34,13 +34,15 @@ is within the file's start_radius of that middle, for the rest of the
 match; the Marines and a player (either way round) not until that player
 has hurt a Marine (the host reads the Marines' attackers each tick), for
 the rest of the match. Each change refreshes every actor's knowledge of its
-enemies (ai_update_team_status). The host's fight and turned bits ride in
-Royale's network state (royale.c), so every machine answers alike. A hit by
-either side's AI on the other's does the file's ai_damage of its damage, and
-a Marine's stray hit on what is not its enemy (a player it has not turned
-on, in the line of its fire) none (glassed_ai_damage, damage.c, the
-host's). Bots fight a Marine only once
-the Marines have turned on that bot. Lines: the placement and the middle,
+enemies (ai_update_team_status), and the host tells the Marines of the
+other side at the start, and of each player they turn on, as b30's scripts
+tell an encounter (an actor does not notice by itself a unit in its sight
+that turns enemy). The host's fight and turned bits ride in Royale's
+network state (royale.c), so every machine answers alike. A hit by either
+side's AI on the other's does the file's ai_damage of its damage, and a
+Marine's stray hit on what is not its enemy (a player it has not turned on,
+in the line of its fire) none (glassed_ai_damage, damage.c, the host's).
+Bots fight a Marine only once the Marines have turned on that bot. Lines: the placement and the middle,
 the wait (every ten seconds), the start and who started it, each player
 turned on, each second's hits between the sides, the second the last of
 either group died and the players near; a client the host's changes.
@@ -1119,7 +1121,12 @@ static void glassed_ai_provoke_scan(
 	void)
 {
 	boolean changed = FALSE;
+	unsigned char turned[GLASSED_AI_PROVOKED_BYTES];
+	struct data_iterator iterator;
+	struct player_datum *player;
 	short tracked;
+
+	csmemset(turned, 0, sizeof(turned));
 
 	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
 	{
@@ -1142,6 +1149,7 @@ static void glassed_ai_provoke_scan(
 			if (slot < 0 || slot >= GLASSED_AI_TEAM_SLOTS || glassed_ai_provoked(glassed_ai.provoked, slot))
 				continue;
 			glassed_ai.provoked[slot >> 3] |= (unsigned char)(1 << (slot & 7));
+			turned[slot >> 3] |= (unsigned char)(1 << (slot & 7));
 			changed = TRUE;
 			platform_log("glassed ai: t%ld player %ld hurt Marine unit %ld (%.2f by them, h%.2f/%.2f): the Marines turn on"
 				" player %ld for the rest of the match", royale_match_time(), slot,
@@ -1149,8 +1157,20 @@ static void glassed_ai_provoke_scan(
 				unit->object.shield_vitality, slot);
 		}
 	}
-	if (changed)
-		ai_update_team_status();
+	if (!changed)
+		return;
+	ai_update_team_status();
+	/* (the Marines told of each player they turned on, as of the other side
+	at the fight's start: a player who hit them from afar is not seen
+	otherwise) */
+	if (glassed_ai.marines_encounter == NONE)
+		return;
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		if (glassed_ai_provoked(turned, glassed_ai_absolute(iterator.datum_index)) && glassed_ai_living_player_unit(player))
+			ai_scripting_magically_see_unit(glassed_ai.marines_encounter, player->unit_index);
+	}
 }
 
 /* (the host's) the second the last unit of either group dies, once: who is
@@ -1405,14 +1425,13 @@ static void glassed_ai_marines_test_second(
 					object_get_origin(marine, &point);
 					point.x -= 3.0f;
 					/* (from just above the Marine: not onto the wreck or a
-					rock above it) */
-					if (glassed_ai_ground(point.x, point.y, point.z + 2.0f, &point))
-					{
-						glassed_ai_test_stand(player, &point);
-						platform_log("glassed ai: t%ld the test stands player %ld beside Marine unit %ld, at (%.2f %.2f"
-							" %.2f)", royale_match_time(), test->slot, glassed_ai_absolute(marine), point.x, point.y,
-							point.z);
-					}
+					rock above it; at the Marine's own height when that finds
+					nothing) */
+					if (!glassed_ai_ground(point.x, point.y, point.z + 2.0f, &point))
+						point.z += 0.3f;
+					glassed_ai_test_stand(player, &point);
+					platform_log("glassed ai: t%ld the test stands player %ld beside Marine unit %ld, at (%.2f %.2f %.2f)",
+						royale_match_time(), test->slot, glassed_ai_absolute(marine), point.x, point.y, point.z);
 				}
 			}
 		}
