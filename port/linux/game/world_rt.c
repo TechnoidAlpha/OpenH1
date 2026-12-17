@@ -5345,7 +5345,7 @@ static int blood_track_find_puddle(
 		if (d2 >= soak_r * soak_r)
 			continue;
 
-		dense_r = eff_r * 0.45f;
+		dense_r = eff_r * 0.34f;
 		if (d2 < dense_r * dense_r)
 			dense = 1;
 		if (!found || d2 < best_d2)
@@ -5656,7 +5656,7 @@ static unsigned int world_rt_blood_tracks_update(
 						in_puddle = blood_track_find_puddle(
 							decals, base_count,
 							pos.x, pos.y, pos.z,
-							0.85f, 0.05f, 0.35f,
+							0.54f, 0.02f, 0.32f,
 							&p_species, p_norm, &in_dense_center);
 						if (in_puddle)
 						{
@@ -5765,10 +5765,13 @@ static unsigned int world_rt_blood_tracks_update(
 				}
 				else if (type == _object_type_vehicle)
 				{
-					static const float hog_wf[4] = { 0.82f, 0.82f, -0.82f, -0.82f };
-					static const float hog_wl[4] = { 0.56f, -0.56f, 0.56f, -0.56f };
-					static const float tank_wf[4] = { 1.25f, 1.25f, -1.25f, -1.25f };
-					static const float tank_wl[4] = { 0.92f, -0.92f, 0.92f, -0.92f };
+					/* Exact Halo CE physics_definition tire/tread ground contact offsets (bloodgulch.map):
+					 * Warthog tires: front (+0.67, +/-0.38, z=0), rear (-0.63, +/-0.38, z=0)
+					 * Scorpion treads: front (+0.76, +/-0.78, z=0), rear (-0.84, +/-0.87, z=0) */
+					static const float hog_wf[4] = { 0.67f, 0.67f, -0.63f, -0.63f };
+					static const float hog_wl[4] = { 0.38f, -0.38f, 0.38f, -0.38f };
+					static const float tank_wf[4] = { 0.76f, 0.76f, -0.84f, -0.84f };
+					static const float tank_wl[4] = { 0.78f, -0.78f, 0.87f, -0.87f };
 					float const *wf;
 					float const *wl;
 					float up_off, tire_r, tire_aspect, step_len, slab, decay;
@@ -5858,22 +5861,22 @@ static unsigned int world_rt_blood_tracks_update(
 					{
 						wf = hog_wf;
 						wl = hog_wl;
-						up_off = -0.44f;
-						tire_r = 0.075f;
-						tire_aspect = 1.85f;
-						step_len = 0.18f;
-						slab = 0.24f;
+						up_off = 0.0f;
+						tire_r = 0.064f;
+						tire_aspect = 1.95f;
+						step_len = 0.16f;
+						slab = 0.22f;
 						decay = 0.91f;
 					}
 					else
 					{
 						wf = tank_wf;
 						wl = tank_wl;
-						up_off = -0.50f;
-						tire_r = 0.115f;
+						up_off = 0.0f;
+						tire_r = 0.110f;
 						tire_aspect = 1.65f;
 						step_len = 0.22f;
-						slab = 0.26f;
+						slab = 0.24f;
 						decay = 0.92f;
 					}
 
@@ -5888,10 +5891,11 @@ static unsigned int world_rt_blood_tracks_update(
 
 						if (wheels_down && base_count > 0u)
 						{
+							/* Match lt2_pbr_blood.comp's true visible puddle radius (~0.54 * eff_r) */
 							hit_puddle = blood_track_find_puddle(
 								decals, base_count,
 								wx, wy, wz,
-								0.95f, tire_r, 0.45f,
+								0.54f, 0.03f, 0.34f,
 								&p_species, NULL, NULL);
 							/* Anti-tunneling midpoint soak check for fast vehicles */
 							if (!hit_puddle && actor && actor->wheel_prev_valid[w])
@@ -5902,7 +5906,7 @@ static unsigned int world_rt_blood_tracks_update(
 								hit_puddle = blood_track_find_puddle(
 									decals, base_count,
 									mx, my, mz,
-									0.95f, tire_r, 0.45f,
+									0.54f, 0.03f, 0.34f,
 									&p_species, NULL, NULL);
 							}
 							if (hit_puddle)
@@ -5938,6 +5942,23 @@ static unsigned int world_rt_blood_tracks_update(
 							actor->wheel_anchor[w][2] = wz;
 							actor->wheel_anchor_valid[w] = 1;
 							actor->wheel_phase[w] = (float)w * 0.37f * tire_r;
+							/* Emit immediate puddle-exit anchor tread so track emerges right from puddle */
+							if (hit_puddle && actor->wheel_wet[w] > 0.08f)
+							{
+								float nx = up.k > 0.55f ? up.i : 0.0f;
+								float ny = up.k > 0.55f ? up.j : 0.0f;
+								float nz = up.k > 0.55f ? up.k : 1.0f;
+								unsigned int wheel_id = (((unsigned int)iterator.index * 5u + (unsigned int)w) & 255u) << 16u;
+								unsigned int phase_u = (unsigned int)((actor->wheel_phase[w] / tire_r) * 1024.0f) & 65535u;
+								blood_track_emit(
+									wx, wy, wz,
+									nx, ny, nz,
+									fwd.i, fwd.j, fwd.k,
+									tire_r, tire_aspect, slab,
+									actor->wheel_wet[w] * 0.78f,
+									(actor->wheel_species[w] & 255u) | WORLD_RT_BLOOD_FLAG_TIRE,
+									wheel_id | phase_u);
+							}
 							continue;
 						}
 
@@ -6016,7 +6037,7 @@ static unsigned int world_rt_blood_tracks_update(
 											nx, ny, nz,
 											tx, ty, tz,
 											tire_r, tire_aspect, slab,
-											actor->wheel_wet[w] * 0.92f,
+											actor->wheel_wet[w] * 0.78f,
 											(actor->wheel_species[w] & 255u) | WORLD_RT_BLOOD_FLAG_TIRE,
 											seed);
 

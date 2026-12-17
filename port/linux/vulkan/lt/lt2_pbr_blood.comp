@@ -600,6 +600,12 @@ void main()
     float bump_dev = clamp(1.0 - dot(n_sh, n_geom), 0.0, 0.35);
     float alb_luma = dot(max(alb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
     float seam_groove = smoothstep(0.012, 0.10, bump_dev) * 0.14 - smoothstep(0.55, 0.90, alb_luma) * 0.03;
+    // Detect 3D grass/foliage blades (lt2_clutter_draw.frag sets PT_MAT bit 30 & two-sided bit 15)
+    // and porous natural soil/turf so blood stains grass bases organically and soaks into dirt
+    // instead of painting grass tips opaque glossy red or floating like a wax disk.
+    bool is_foliage = (pt_native && had_mat && ((mat.y & (1u << 30u)) != 0u)) ||
+                      (pt_native && ((words.y & 0x8000u) != 0u));
+    float soil_absorb = !is_foliage ? smoothstep(0.68, 0.88, cur_rough) : 0.0;
     // Porous surfaces (snow, dirt, matte stone) show a wider soft capillary soak halo around the liquid
     float porosity = smoothstep(0.25, 0.78, cur_rough);
 
@@ -662,7 +668,17 @@ void main()
         bool is_tire = (d.species_flags & BLOOD_FLAG_TIRE) != 0u;
         bool is_track = is_boot || is_tire;
         float track_fade = is_tire ? smoothstep(1.0, 0.42, abs(q.x)) : 1.0;
-        float eff_intensity = slab_fade * d.intensity * track_fade;
+        float foliage_fade = 1.0;
+        if (is_foliage)
+        {
+            // Grass blades only pick up damp spatter/staining near the soil root (upper tips stay clean green!)
+            float h_root = exp(-h_dist * (is_track ? 42.0 : 32.0));
+            if (h_root < 0.03)
+                continue;
+            float spatter = smoothstep(0.26, 0.76, blood_vnoise(p.xy * 38.0 + vec2(p.z * 24.0, float(d.seed & 255u))));
+            foliage_fade = h_root * (is_track ? (0.28 + 0.42 * spatter) : (0.32 + 0.55 * spatter));
+        }
+        float eff_intensity = slab_fade * d.intensity * track_fade * foliage_fade;
         if (eff_intensity <= 0.005)
             continue;
 
@@ -757,11 +773,12 @@ void main()
     if (total_soak > 0.008 && soak_wsum > 1.0e-5)
     {
         vec3 soak_pigment = accum_soak_col / soak_wsum;
-        vec3 soak_tint = mix(vec3(1.0), clamp(soak_pigment * 3.8 + vec3(0.12), vec3(0.12), vec3(0.92)), total_soak);
-        out_alb = mix(out_alb * soak_tint, soak_pigment * 0.85, total_soak * 0.32);
+        float soak_amt = is_foliage ? (total_soak * 0.45) : total_soak;
+        vec3 soak_tint = mix(vec3(1.0), clamp(soak_pigment * 3.2 + vec3(0.10), vec3(0.10), vec3(0.88)), soak_amt);
+        out_alb = mix(out_alb * soak_tint, soak_pigment * 0.75, soak_amt * (is_foliage ? 0.14 : 0.28));
     }
 
-    float cov = clamp(total_cov, 0.0, 0.98);
+    float cov = clamp(total_cov, 0.0, is_foliage ? 0.46 : 0.98);
     float pool = clamp(smoothstep(0.08, 0.68, total_thick), 0.0, 0.92);
     vec3 fluid_alb = weight_sum > 1.0e-5 ? (accum_alb / weight_sum) : out_alb;
     vec3 fluid_f0 = weight_sum > 1.0e-5 ? (accum_f0 / weight_sum) : vec3(0.034);
@@ -769,8 +786,24 @@ void main()
 
     if (cov > 0.008)
     {
-        // Blend raised wet liquid cleanly over capillary stain (translucent tinted edge -> rich glossy pool)
-        out_alb = mix(out_alb, fluid_alb, cov * mix(0.55, 0.95, pool));
+        if (is_foliage)
+        {
+            // Multiplicative wet stain on grass blade bases (deep dark burgundy-green, never opaque red paint!)
+            vec3 blade_dark = out_alb * mix(vec3(1.0), vec3(0.28, 0.18, 0.16), cov);
+            out_alb = mix(blade_dark, fluid_alb * 0.72, cov * 0.48);
+        }
+        else if (soil_absorb > 0.01)
+        {
+            // Porous grassy soil & dirt absorb blood deeper/darker into earth & thatch
+            vec3 soaked_col = mix(fluid_alb, fluid_alb * 0.62 + out_alb * 0.16, soil_absorb * 0.72);
+            float cover_w = cov * mix(0.46, mix(0.95, 0.76, soil_absorb), pool);
+            out_alb = mix(out_alb, soaked_col, cover_w);
+        }
+        else
+        {
+            // Hard concrete / Forerunner metal: translucent stained edge -> rich glossy liquid pool
+            out_alb = mix(out_alb, fluid_alb, cov * mix(0.55, 0.95, pool));
+        }
     }
 
     bool have_em = (own.flags.x & 16u) != 0u;
@@ -788,16 +821,20 @@ void main()
         return;
 
     float wet_w = clamp(max(cov, total_soak * 0.35), 0.0, 1.0);
-    // Smoothly level micro-bump inside pooled liquid while preserving subtle panel grooves
-    vec3 n_base = normalize(mix(n_sh, n_geom, cov * pool * 0.58));
-    vec3 n_delta_avg = accum_n_delta / max(weight_sum, 1.0);
+    // Smoothly level micro-bump inside pooled liquid on hard surfaces; preserve grass blade & soil relief!
+    float level_w = is_foliage ? 0.0 : (cov * pool * mix(0.58, 0.18, soil_absorb));
+    vec3 n_base = normalize(mix(n_sh, n_geom, level_w));
+    vec3 n_delta_avg = is_foliage ? vec3(0.0) : ((accum_n_delta / max(weight_sum, 1.0)) * mix(1.0, 0.35, soil_absorb));
     float nd_len = length(n_delta_avg);
     if (nd_len > 0.42)
         n_delta_avg *= (0.42 / nd_len);
     vec3 n_wet = normalize(n_base + n_delta_avg);
     if (dot(n_wet, n_geom) <= 0.05 || dot(n_wet, -ray) <= 0.01)
         n_wet = n_geom;
-    float out_rough = clamp(mix(cur_rough, fluid_rough, wet_w), 0.0, 1.0);
+    float target_rough = is_foliage
+        ? max(fluid_rough, 0.24)
+        : mix(fluid_rough, max(fluid_rough, 0.18), soil_absorb * 0.80);
+    float out_rough = clamp(mix(cur_rough, target_rough, is_foliage ? (wet_w * 0.65) : wet_w), 0.0, 1.0);
 
     if (pt_native)
     {

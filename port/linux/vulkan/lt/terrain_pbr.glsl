@@ -572,55 +572,28 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     // so rich dark humus sits under dense near carpet and brightens seamlessly into sunlit macro meadow hills.
     float far_turf = smoothstep(22.0, 44.0, dist_m);
 
-    // 1. Foreground rich deep earthy olive root-thatch soil under 3D grass blades
-    //    (shifts seamlessly to warm sun-cured straw litter underneath Blood Gulch dry-border blades)
+    // 1. Foreground sculpted root-thatch, mossy humus crowns, fallen straw & soil pebbles (0..22m)
+    //    underneath 3D grass blades — real 3-step Steep POM + heightfield normal relief + crevice AO!
     vec3 fg_col = albedo;
     vec2 fg_slope = vec2(0.0);
     float fg_rough = 0.89;
+    float h_fg_c = 0.50;
     if (far_turf < 0.999)
     {
-        float root_mottle = terr_val2(pl_m * 14.0) * 0.55 + terr_val2((TERR_SPIN * p_m) * 34.0) * 0.45;
-        vec3 humus_scale = is_desert ? vec3(0.48, 0.62, 0.35) : (is_forest ? vec3(0.40, 0.60, 0.30) : vec3(0.44, 0.58, 0.34));
-        vec3 moss_earth = is_desert ? vec3(0.042, 0.056, 0.022) : (is_forest ? vec3(0.028, 0.054, 0.018) : vec3(0.034, 0.052, 0.022));
-        vec3 humus = mix(albedo * humus_scale, moss_earth, clamp(0.28 + 0.24 * vigor, 0.0, 0.56));
-        float root_ao = clamp(0.76 + 0.22 * root_mottle, 0.54, 1.02) * mix(0.76, 1.0, soil_cavity);
-        float fg_dry = is_desert
-            ? clamp(border_dry * (0.62 + 0.38 * patch_dry) + (1.0 - vigor) * 0.32 * patch_dry, 0.0, 0.90)
-            : (is_forest ? 0.05 * (1.0 - vigor) : border_dry * 0.35);
-        float straw_fleck = smoothstep(0.28, 0.76, terr_val2(pl_m * vec2(22.0, 58.0))) *
-                            clamp((1.0 - vigor) * 0.26 + fg_dry * 0.42, 0.0, 0.65);
-        fg_col = mix(humus * root_ao, vec3(0.27, 0.178, 0.052) * root_ao, straw_fleck);
-        fg_col = mix(fg_col, vec3(0.24, 0.162, 0.050) * root_ao, fg_dry * 0.44);
-
-        vec3 r_f1 = terr_field2_cubic(pl_m * TERR_M_TO_WU, 24.0, px);
-        vec3 r_f2 = terr_field2_vec(pl_m * TERR_M_TO_WU, vec2(68.0, 155.0), px);
-        fg_slope = transpose(TERR_LAND_ROT) * (r_f1.yz * 0.090 + r_f2.yz * vec2(0.075, 0.115));
-        fg_rough = clamp(0.88 - 0.04 * root_mottle, 0.82, 0.94);
-    }
-
-    // 2. Mid-to-far directional meadow hills aligned with Astra straw-strawland-0-159-0.webp
-    //    (zero nested POM beyond 18m; zero value/hue jump across 22..44m 3D blade handoff!)
-    vec3 far_col = fg_col;
-    vec2 far_slope = fg_slope;
-    float far_rough = 0.74;
-    float h_turf_c = 0.55;
-    if (far_turf > 0.001)
-    {
-        const float POM_DEPTH_TURF_M = 0.040;
-        // Near-transition 3-step Turf-POM strictly gated below 18m (zero loop cost on distant hills!)
-        float turf_pom_fade = (1.0 - smoothstep(13.0, 18.0, dist_m))
-                            * (1.0 - smoothstep(0.010, 0.018, px_m))
-                            * slope_fade * view_fade * far_turf;
-        vec2 pt_m = p_m;
-        float h_base;
-        float h_c = terr_turf_height(pt_m, vigor, px_m, h_base);
-        if (turf_pom_fade > 0.001)
+        const float POM_DEPTH_FG_M = 0.038;
+        float fg_pom_fade = (1.0 - smoothstep(14.0, 22.0, dist_m))
+                          * (1.0 - smoothstep(0.010, 0.022, px_m))
+                          * slope_fade * view_fade;
+        vec2 pf_m = p_m;
+        float h_fbase;
+        float h_fc = terr_turf_height(pf_m, vigor, px_m, h_fbase);
+        if (fg_pom_fade > 0.001)
         {
-            const float INV_TSTEPS = 1.0 / 3.0;
-            vec2 step_m = pom_ray_m * (POM_DEPTH_TURF_M * turf_pom_fade * INV_TSTEPS);
+            const float INV_FSTEPS = 1.0 / 3.0;
+            vec2 step_m = pom_ray_m * (POM_DEPTH_FG_M * fg_pom_fade * INV_FSTEPS);
             float prev_l = 1.0, cur_l = 1.0;
-            float prev_h = h_c, cur_h = h_c;
-            vec2 prev_p = pt_m, cur_p = pt_m;
+            float prev_h = h_fc, cur_h = h_fc;
+            vec2 prev_p = pf_m, cur_p = pf_m;
             for (int s = 0; s < 3; s++)
             {
                 if (cur_h >= cur_l)
@@ -628,7 +601,7 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
                 prev_l = cur_l;
                 prev_h = cur_h;
                 prev_p = cur_p;
-                cur_l -= INV_TSTEPS;
+                cur_l -= INV_FSTEPS;
                 cur_p += step_m;
                 float dummy_b;
                 cur_h = terr_turf_height(cur_p, vigor, px_m, dummy_b);
@@ -637,9 +610,74 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
             float after = cur_h - cur_l;
             float denom = before + after;
             float wt = denom > 1.0e-5 ? clamp(before / denom, 0.0, 1.0) : 0.0;
-            pt_m = mix(prev_p, cur_p, wt);
-            h_c = terr_turf_height(pt_m, vigor, px_m, h_base);
+            pf_m = mix(prev_p, cur_p, wt);
+            h_fc = terr_turf_height(pf_m, vigor, px_m, h_fbase);
         }
+        h_fg_c = h_fc;
+
+        // 2-tap directional heightfield slope across sculpted root crowns & soil hollows
+        float eps_fg = clamp(px_m * 0.65, 0.007, 0.045);
+        float fdb0, fdb1;
+        float h_fpx = terr_turf_height(pf_m + TERR_DIR0 * eps_fg, vigor, px_m, fdb0);
+        float h_fpy = terr_turf_height(pf_m + TERR_DIR1 * eps_fg, vigor, px_m, fdb1);
+        vec2 fg_dir = vec2(h_fpx - h_fc, h_fpy - h_fc) * (POM_DEPTH_FG_M / eps_fg);
+        vec2 bed_slope = (TERR_DIR0 * fg_dir.x + TERR_DIR1 * fg_dir.y) * 1.45;
+
+        // Multi-scale soil clods, matted thatch fibers & tiny embedded soil gravel (Nyquist-safe)
+        vec2 pf_wu = pf_m * TERR_M_TO_WU;
+        vec2 plf_m = TERR_LAND_ROT * pf_m;
+        vec2 plf_wu = TERR_LAND_ROT * pf_wu;
+        vec2 prf_wu = TERR_SPIN * pf_wu;
+        vec3 r_clump = terr_field2_cubic(plf_wu, 11.0, px);
+        vec3 r_clod  = terr_field2_cubic(prf_wu, 29.0, px);
+        vec3 r_thatch = terr_field2_vec(plf_wu, vec2(44.0, 118.0), px);
+        vec3 r_cross  = terr_field2_vec(prf_wu, vec2(126.0, 46.0), px);
+        vec4 soil_grit = terr_grains2(prf_wu, 156.0, px);
+        fg_slope = bed_slope
+                 + transpose(TERR_LAND_ROT) * (r_clump.yz * 0.14 + r_thatch.yz * vec2(0.10, 0.16))
+                 + transpose(TERR_SPIN) * (r_clod.yz * 0.14 + r_cross.yz * vec2(0.14, 0.08) + soil_grit.yz * 0.12);
+
+        // Deep root-crown & soil-crevice depression AO so shaded pockets contrast crisply against raised tufts
+        float root_mottle = terr_val2(plf_m * 11.5) * 0.55 + terr_val2((TERR_SPIN * pf_m) * 29.0) * 0.45;
+        float crown_mask = smoothstep(0.24, 0.80, h_fc + 0.14 * r_clump.x + 0.10 * r_clod.x);
+        float crevice_ao = clamp(mix(0.46, 1.12, crown_mask)
+                               * clamp(0.90 + 0.72 * (h_fc - h_fbase), 0.64, 1.12), 0.42, 1.16);
+        float root_ao = crevice_ao * clamp(0.86 + 0.18 * root_mottle, 0.64, 1.06) * mix(0.76, 1.0, soil_cavity);
+
+        // Distinct soil-crevice dark humus vs raised mossy root crowns + fallen golden straw litter + dirt pebbles
+        vec3 humus_scale = is_desert ? vec3(0.44, 0.58, 0.32) : (is_forest ? vec3(0.36, 0.56, 0.28) : vec3(0.42, 0.55, 0.32));
+        vec3 dark_soil = is_desert ? vec3(0.052, 0.042, 0.022) : (is_forest ? vec3(0.024, 0.036, 0.014) : vec3(0.038, 0.042, 0.022));
+        vec3 moss_crown = is_desert ? vec3(0.056, 0.098, 0.024) : (is_forest ? vec3(0.034, 0.092, 0.020) : vec3(0.046, 0.088, 0.026));
+        vec3 bed_base = mix(dark_soil, mix(albedo * humus_scale, moss_crown, clamp(0.28 + 0.26 * vigor, 0.0, 0.58)),
+                            smoothstep(0.18, 0.78, crown_mask));
+        // Subtle warm mineral gravel / soil clod flecks in dark soil pockets
+        float clod_fleck = smoothstep(0.22, 0.78, soil_grit.x) * (1.0 - 0.55 * crown_mask);
+        bed_base *= (1.0 + 0.22 * clod_fleck - 0.14 * (1.0 - soil_grit.w));
+
+        float fg_dry = is_desert
+            ? clamp(border_dry * (0.62 + 0.38 * patch_dry) + (1.0 - vigor) * 0.32 * patch_dry, 0.0, 0.90)
+            : (is_forest ? 0.05 * (1.0 - vigor) : border_dry * 0.35);
+        float straw_dir = max(r_thatch.x, r_cross.x);
+        float straw_fleck = smoothstep(0.18, 0.68, straw_dir + 0.22 * terr_val2(plf_m * vec2(20.0, 56.0))) *
+                            clamp(0.12 + (1.0 - vigor) * 0.30 + fg_dry * 0.48, 0.0, 0.72) *
+                            smoothstep(0.28, 0.72, h_fc);
+        fg_col = mix(bed_base * root_ao, vec3(0.32, 0.21, 0.062) * root_ao, straw_fleck);
+        fg_col = mix(fg_col, vec3(0.25, 0.17, 0.052) * root_ao, fg_dry * 0.40);
+        fg_rough = clamp(mix(0.92, 0.74, crown_mask * 0.65) - 0.06 * straw_fleck - 0.04 * clod_fleck, 0.68, 0.95);
+    }
+
+    // 2. Mid-to-far directional meadow hills aligned with Astra straw-strawland-0-159-0.webp
+    //    (zero POM beyond 22m; seamless handoff from sculpted foreground root-thatch across 22..44m!)
+    vec3 far_col = fg_col;
+    vec2 far_slope = fg_slope;
+    float far_rough = 0.74;
+    float h_turf_c = h_fg_c;
+    if (far_turf > 0.001)
+    {
+        const float POM_DEPTH_TURF_M = 0.040;
+        vec2 pt_m = p_m;
+        float h_base;
+        float h_c = terr_turf_height(pt_m, vigor, px_m, h_base);
         h_turf_c = h_c;
 
         // Fast 2-tap directional turf slope (skipped on very far hills where analytical clump suffices)
