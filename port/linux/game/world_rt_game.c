@@ -56,6 +56,7 @@ render-only.
 #include "objects/widgets/lightning.h"
 #include "objects/widgets/widgets.h"
 #include "camera/director.h"
+#include "cutscene/cinematics.h"
 #include "cache/texture_cache.h"
 #include "game/game_globals.h"
 #include "items/weapon_definitions.h"
@@ -1904,12 +1905,14 @@ void world_rt_source_permutations_gather(void)
 }
 
 static void vol_bitmap_tint_cache_reset(void);
+static void world_rt_lod_cache_reset(void);
 
 void world_rt_source_permutations_forget(void)
 {
 	memset(world_rt_permutations, 0, sizeof(world_rt_permutations));
 	world_rt_permutations_said = 0;
 	vol_bitmap_tint_cache_reset();
+	world_rt_lod_cache_reset();
 }
 
 /* the geometry a model's region draws at a detail's code: its permutation
@@ -1969,6 +1972,291 @@ static short model_detail_key(struct model const *model, long definition, short 
 	return (short)(detail + offset);
 }
 
+/* ---------- Hysteretic Multi-LOD BLAS Switching (Pillar #4) ----------
+Per-object LOD band hysteresis keyed by (object_index, definition) with
++-25% deadbands and a 15-tick hold cooldown, using real screen-projected
+pixel size (render_objects_port_level_of_detail_pixels). Player's own
+unit/vehicle/held items, active cinematic/scripted cameras, and close-up
+actors (< 8 wu) stay pinned to Hero LOD0 immediately. Every returned
+detail key comes from model_detail_key() over [0, WORLD_RT_DETAIL_STRIDE),
+which world_rt_source_details() pre-builds at map load (0 mid-frame mesh
+builds). Controlled by HALO_RT_MULTI_LOD (default 1, "0" disables) and
+HALO_RT_MULTI_LOD_LOG (default 0, "1" logs periodic band telemetry). */
+enum
+{
+	WORLD_RT_LOD_CACHE_SIZE = 2048,
+	WORLD_RT_LOD_HOLD_TICKS = 15,
+	WORLD_RT_LOD_BAND_HERO = 0,    /* Halo LOD slot 4 (super-high) */
+	WORLD_RT_LOD_BAND_MID = 1,     /* Halo LOD slot 3 (high) */
+	WORLD_RT_LOD_BAND_FAR = 2,     /* Halo LOD slot 2 (medium) */
+	WORLD_RT_LOD_BAND_DISTANT = 3, /* Halo LOD slot 1 (low) */
+	WORLD_RT_LOD_BAND_COUNT = 4
+};
+
+struct world_rt_lod_state
+{
+	long object_index;
+	long definition;
+	long last_switch_tick;
+	short band;
+	short valid;
+};
+
+static struct world_rt_lod_state world_rt_lod_cache[WORLD_RT_LOD_CACHE_SIZE];
+static long world_rt_lod_log_last_tick = -1;
+static unsigned long world_rt_lod_log_bands[WORLD_RT_LOD_BAND_COUNT];
+static unsigned long world_rt_lod_log_switches = 0;
+static unsigned long world_rt_lod_log_pinned = 0;
+
+static void world_rt_lod_cache_reset(void)
+{
+	memset(world_rt_lod_cache, 0, sizeof(world_rt_lod_cache));
+	world_rt_lod_log_last_tick = -1;
+	memset(world_rt_lod_log_bands, 0, sizeof(world_rt_lod_log_bands));
+	world_rt_lod_log_switches = 0;
+	world_rt_lod_log_pinned = 0;
+}
+
+static int world_rt_multi_lod_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0)
+	{
+		char const *env = getenv("HALO_RT_MULTI_LOD");
+
+		cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+	}
+	return cached;
+}
+
+static int world_rt_multi_lod_log_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0)
+	{
+		char const *env = getenv("HALO_RT_MULTI_LOD_LOG");
+
+		cached = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
+	}
+	return cached;
+}
+
+static boolean world_rt_lod_object_pinned(long object_index, struct object_datum const *object)
+{
+	short lp;
+	real_point3d origin;
+	real dx, dy, dz;
+
+	if (cinematic_in_progress() || director_get_perspective(0) == _director_perspective_scripted)
+		return TRUE;
+
+	for (lp = 0; lp < MAXIMUM_LOCAL_PLAYERS; lp++)
+	{
+		long player_idx = local_player_get_player_index(lp);
+		struct player_datum const *player;
+
+		if (player_idx == NONE)
+			continue;
+		player = player_try_and_get(player_idx);
+		if (!player || player->unit_index == NONE)
+			continue;
+		if (object_index == player->unit_index || object->object.parent_object_index == player->unit_index)
+			return TRUE;
+		{
+			struct object_datum const *uobj = object_try_and_get(player->unit_index);
+
+			if (uobj && uobj->object.parent_object_index != NONE)
+			{
+				long veh = object_get_ultimate_parent(player->unit_index);
+
+				if (object_index == veh || object->object.parent_object_index == veh)
+					return TRUE;
+			}
+		}
+	}
+
+	object_get_origin(object_index, &origin);
+	dx = origin.x - render.camera.position.x;
+	dy = origin.y - render.camera.position.y;
+	dz = origin.z - render.camera.position.z;
+	if (dx * dx + dy * dy + dz * dz < 64.0f) /* < 8.0 world units */
+		return TRUE;
+
+	return FALSE;
+}
+
+/* Evaluate hysteretic band for an object using +-25% deadbands and 15-tick hold:
+   Hero LOD0:    enter >= 160 px, exit < 120 px
+   Mid  LOD1:    enter >=  65 px, exit <  48 px
+   Far  LOD2:    enter >=  24 px, exit <  18 px
+   Distant LOD3: < 18 px */
+static short world_rt_lod_select_band(long definition, long object_index, struct object_datum const *object, real pixels)
+{
+	unsigned long slot = (unsigned long)object_index & (WORLD_RT_LOD_CACHE_SIZE - 1);
+	struct world_rt_lod_state *state = &world_rt_lod_cache[slot];
+	long now_tick = game_time_get();
+	boolean pinned = world_rt_lod_object_pinned(object_index, object);
+	short band, desired;
+
+	if (!valid_real(pixels) || pixels < 0.0f)
+		pinned = TRUE;
+
+	if (!state->valid || state->object_index != object_index || state->definition != definition)
+	{
+		if (pinned || pixels >= 140.0f)
+			band = WORLD_RT_LOD_BAND_HERO;
+		else if (pixels >= 56.0f)
+			band = WORLD_RT_LOD_BAND_MID;
+		else if (pixels >= 21.0f)
+			band = WORLD_RT_LOD_BAND_FAR;
+		else
+			band = WORLD_RT_LOD_BAND_DISTANT;
+
+		state->object_index = object_index;
+		state->definition = definition;
+		state->last_switch_tick = now_tick;
+		state->band = band;
+		state->valid = 1;
+	}
+	else if (pinned)
+	{
+		if (state->band != WORLD_RT_LOD_BAND_HERO)
+		{
+			state->band = WORLD_RT_LOD_BAND_HERO;
+			state->last_switch_tick = now_tick;
+			world_rt_lod_log_switches++;
+		}
+		band = WORLD_RT_LOD_BAND_HERO;
+	}
+	else
+	{
+		band = state->band;
+		desired = band;
+
+		if (band == WORLD_RT_LOD_BAND_HERO)
+		{
+			if (pixels < 18.0f)
+				desired = WORLD_RT_LOD_BAND_DISTANT;
+			else if (pixels < 48.0f)
+				desired = WORLD_RT_LOD_BAND_FAR;
+			else if (pixels < 120.0f)
+				desired = WORLD_RT_LOD_BAND_MID;
+		}
+		else if (band == WORLD_RT_LOD_BAND_MID)
+		{
+			if (pixels >= 160.0f)
+				desired = WORLD_RT_LOD_BAND_HERO;
+			else if (pixels < 18.0f)
+				desired = WORLD_RT_LOD_BAND_DISTANT;
+			else if (pixels < 48.0f)
+				desired = WORLD_RT_LOD_BAND_FAR;
+		}
+		else if (band == WORLD_RT_LOD_BAND_FAR)
+		{
+			if (pixels >= 160.0f)
+				desired = WORLD_RT_LOD_BAND_HERO;
+			else if (pixels >= 65.0f)
+				desired = WORLD_RT_LOD_BAND_MID;
+			else if (pixels < 18.0f)
+				desired = WORLD_RT_LOD_BAND_DISTANT;
+		}
+		else
+		{
+			if (pixels >= 160.0f)
+				desired = WORLD_RT_LOD_BAND_HERO;
+			else if (pixels >= 65.0f)
+				desired = WORLD_RT_LOD_BAND_MID;
+			else if (pixels >= 24.0f)
+				desired = WORLD_RT_LOD_BAND_FAR;
+		}
+
+		if (now_tick < state->last_switch_tick)
+			state->last_switch_tick = now_tick;
+
+		if (desired != band && (now_tick - state->last_switch_tick) >= WORLD_RT_LOD_HOLD_TICKS)
+		{
+			state->band = desired;
+			state->last_switch_tick = now_tick;
+			band = desired;
+			world_rt_lod_log_switches++;
+		}
+	}
+
+	if (world_rt_multi_lod_log_enabled())
+	{
+		if (band >= 0 && band < WORLD_RT_LOD_BAND_COUNT)
+			world_rt_lod_log_bands[band]++;
+		if (pinned)
+			world_rt_lod_log_pinned++;
+		if (world_rt_lod_log_last_tick < 0 || now_tick < world_rt_lod_log_last_tick)
+			world_rt_lod_log_last_tick = now_tick;
+		else if (now_tick - world_rt_lod_log_last_tick >= 150)
+		{
+			platform_log("world rt multi-lod: samples hero=%lu (pinned=%lu) mid=%lu far=%lu distant=%lu switches=%lu",
+				world_rt_lod_log_bands[WORLD_RT_LOD_BAND_HERO],
+				world_rt_lod_log_pinned,
+				world_rt_lod_log_bands[WORLD_RT_LOD_BAND_MID],
+				world_rt_lod_log_bands[WORLD_RT_LOD_BAND_FAR],
+				world_rt_lod_log_bands[WORLD_RT_LOD_BAND_DISTANT],
+				world_rt_lod_log_switches);
+			world_rt_lod_log_last_tick = now_tick;
+			memset(world_rt_lod_log_bands, 0, sizeof(world_rt_lod_log_bands));
+			world_rt_lod_log_switches = 0;
+			world_rt_lod_log_pinned = 0;
+		}
+	}
+	return band;
+}
+
+/* Detail key for a specific Halo LOD slot [0..4] with ordinary rules (1000 px:
+below close-up cutoffs). Guaranteed to be inside world_rt_source_details(). */
+static short world_rt_detail_at_level(long definition, long object_index, short level, real rules_pixels)
+{
+	struct model const *model = definition_model(definition);
+	struct object_datum *object = object_index != NONE ? object_try_and_get(object_index) : NULL;
+	short rules, choice = 0;
+
+	if (!model || !model->regions.address || !model->geometries.address)
+		return 0;
+	if (rasterizer_debug_options.debug_model_lod != NONE)
+		level = (short)PIN(rasterizer_debug_options.debug_model_lod, 0, _world_rt_model_detail_levels - 1);
+	else
+		level = (short)PIN(level, 0, _world_rt_model_detail_levels - 1);
+	rules = model_detail_rules(model, rules_pixels);
+	if (object && object->definition_index == definition)
+		choice = world_rt_permutation_index(definition, model, object);
+	/* Guard custom/mod models that omit geometry across all regions at lower LODs. */
+	if (level < _world_rt_model_detail_levels - 1)
+	{
+		unsigned char const *these = world_rt_permutation_choice(definition, choice);
+		short try_level = level;
+
+		while (try_level < _world_rt_model_detail_levels - 1)
+		{
+			short r, any_geom = FALSE;
+			short code = (short)(try_level + _world_rt_model_detail_levels * rules);
+
+			for (r = 0; r < MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT); r++)
+			{
+				struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, r, struct model_region);
+
+				if (model_detail_region_geometry(model, region, these, r, code) != NONE)
+				{
+					any_geom = TRUE;
+					break;
+				}
+			}
+			if (any_geom)
+				break;
+			try_level++;
+		}
+		level = try_level;
+	}
+	return model_detail_key(model, definition, (short)(level + _world_rt_model_detail_levels * rules), choice);
+}
+
 /* (an object's detail drawn at pixels on the screen, its own
 permutations) */
 static short world_rt_detail_at(long definition, long object_index, real pixels)
@@ -1994,19 +2282,33 @@ short world_rt_source_detail(long definition, long object_index)
 	{
 		struct object_datum *object = object_try_and_get(object_index);
 
-		/* Lock bipeds (living and dead), vehicles, weapons, and (when not in
-		stock model detail) scenery to a single stable ordinary LOD (1000 px:
-		highest ordinary level, below close-up cutoffs) so moving units,
-		ragdolls, vehicles, weapons, and scenery/trees/rocks do not constantly
-		swap mesh ids, destroy/reallocate BLASes, force TLAS rebuilds, or
-		mismatch their raster geometry as the camera moves. */
 		if (object && (object->object.type == _object_type_biped ||
 			object->object.type == _object_type_vehicle ||
 			object->object.type == _object_type_weapon ||
 			(!halo_model_detail_stock() && object->object.type == _object_type_scenery)))
-			pixels = 1000.0f;
+		{
+			if (!world_rt_multi_lod_enabled())
+			{
+				pixels = 1000.0f;
+			}
+			else
+			{
+				real screen_pixels = render_objects_port_level_of_detail_pixels(object_index);
+				short band = world_rt_lod_select_band(definition, object_index, object, screen_pixels);
+
+				if (band == WORLD_RT_LOD_BAND_HERO)
+					return world_rt_detail_at(definition, object_index, 1000.0f);
+				if (band == WORLD_RT_LOD_BAND_MID)
+					return world_rt_detail_at_level(definition, object_index, 3, 1000.0f);
+				if (band == WORLD_RT_LOD_BAND_FAR)
+					return world_rt_detail_at_level(definition, object_index, 2, 1000.0f);
+				return world_rt_detail_at_level(definition, object_index, 1, 1000.0f);
+			}
+		}
 		else
+		{
 			pixels = render_objects_port_level_of_detail_pixels(object_index);
+		}
 	}
 	/* (an object at its size on the screen; a view model at 0, as
 	first_person_weapons.c draws it) */
