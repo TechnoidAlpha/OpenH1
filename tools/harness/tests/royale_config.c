@@ -111,15 +111,33 @@ on glassed/dome-gulag, 9625022f4, before beacons were read: a file with none
 must hash so still */
 #define GLASSED_B30_HASH 0x958B1852UL
 
+/* Glassed's shipped b30 with its beacons taken out (from the first
+[[beacon]] to the vehicles' spots after them): the file as it was before
+it placed any */
+static char const *b30_without_beacons(void)
+{
+	static char text[64 * 1024];
+	char const *base = b30_text(TRUE);
+	char const *beacons = base ? strstr(base, "\n[[beacon]]") : NULL;
+	char const *spots = beacons ? strstr(beacons, "\n[[vehicle]]") : NULL;
+
+	CHECK(base && strlen(base) < sizeof(text), "no Glassed b30");
+	if (!beacons)
+		return base;
+	CHECK(spots, "no vehicles' spots after Glassed b30's beacons");
+	snprintf(text, sizeof(text), "%.*s%s", (int)(beacons - base + 1), base, spots + 1);
+	return text;
+}
+
 /* Glassed's shipped b30 up to its vehicles' spots (test_royale_vehicles.py
-reads them), with extra appended: whether it reads with Glassed's keys
-(into beacon_config and beacon_keys) */
+reads them), its beacons taken out, with extra appended: whether it reads
+with Glassed's keys (into beacon_config and beacon_keys) */
 static struct royale_map_config beacon_config;
 static struct royale_glassed_config beacon_keys;
 static boolean glassed_reads_beacons(char const *extra)
 {
 	static char text[64 * 1024];
-	char const *base = b30_text(TRUE);
+	char const *base = b30_without_beacons();
 	char const *spots = base ? strstr(base, "\n[[vehicle]]") : NULL;
 	int length = spots ? (int)(spots - base + 1) : 0;
 
@@ -137,13 +155,13 @@ still */
 shipped b30 */
 #define SQUAD_LOOT "loot = [52.50, 47.50, 6.03]\n"
 
-/* Glassed's shipped b30 up to its Covenant's squads, with extra appended:
-the text (b30_before_squads), and whether it reads with Glassed's keys (into
-beacon_config and beacon_keys) */
+/* Glassed's shipped b30 up to its Covenant's squads, its beacons taken
+out, with extra appended: the text (b30_before_squads), and whether it reads
+with Glassed's keys (into beacon_config and beacon_keys) */
 static char const *b30_before_squads(char const *extra)
 {
 	static char text[64 * 1024];
-	char const *base = b30_text(TRUE);
+	char const *base = b30_without_beacons();
 	char const *squads = base ? strstr(base, "\n[[covenant]]") : NULL;
 	int length = squads ? (int)(squads - base + 1) : 0;
 
@@ -338,7 +356,7 @@ int main(int argc, char **argv)
 	/* Glassed's beacons: up to eight, each with a place inside the play
 	bounds, read beside its keys; a ninth, one outside, one with no place or
 	a place of the wrong kind refuses the file; Royale's reader skips them;
-	the shipped file has none (the places are the owner's to choose) */
+	the shipped file has three, on corner beaches */
 	CASE("beacons")
 	{
 		static struct royale_map_config royale_read;
@@ -348,8 +366,12 @@ int main(int argc, char **argv)
 		char const *text = b30_text(TRUE);
 		short index;
 
-		CHECK(text && !strstr(text, "[[beacon]]"), "the shipped Glassed b30 places a beacon");
-		CHECK(glassed_reads_beacons("") && beacon_keys.beacon_count == 0, "the shipped file read with %d beacons",
+		CHECK(text && royale_map_config_parse_glassed(text, &beacon_config, &beacon_keys) &&
+			beacon_keys.beacon_count == 3, "the shipped Glassed b30 read with %d beacons, not 3", beacon_keys.beacon_count);
+		CHECK(beacon_keys.beacons[0].x == -53.5f && beacon_keys.beacons[0].y == 42.9f &&
+			beacon_keys.beacons[0].z == 1.36f && beacon_keys.beacons[1].x == 65.7f &&
+			beacon_keys.beacons[2].y == -64.3f, "the shipped beacons' places read otherwise");
+		CHECK(glassed_reads_beacons("") && beacon_keys.beacon_count == 0, "the file without them read with %d beacons",
 			beacon_keys.beacon_count);
 		CHECK(glassed_reads_beacons("\n[[beacon]]\nposition = [-56.5, 42.5, 1.0]\n"
 			"[[beacon]]\nposition = [68.0, 47.0, 0.7]\nlook = \"uplink\"\n") && beacon_keys.beacon_count == 2,

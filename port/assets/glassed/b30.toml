@@ -704,6 +704,24 @@ tier = "rare"
 position = [2.50, 51.50, 0.78]
 tier = "legendary"
 
+# the beacons: where a player whose squadmate is out (watching them) holds action to call a Pelican that brings the
+# mate back, once a squad a match, until the fire reaches the beacon (royale.c's royale_beacon_*). Three corner
+# beaches, each about 3 units inland of a loot or pod spot (towards the land's middle), so the hold never takes up
+# a weapon lying there: on the level's own ground with no deadly drop within 4 units, no tree or boulder within 3,
+# in the bots' main walkable piece. Every machine stands an uplink 1.5 units to the side of each
+# beacon (the Covenant uplink scenery), left standing after the fire reaches it.
+# north-west beach: by the loot and pod spot at (-56.5, 42.5), turned 40 degrees off inland, clear of a tree
+[[beacon]]
+position = [-53.50, 42.90, 1.36]
+
+# north-east beach: by the loot spot at (68.0, 47.0)
+[[beacon]]
+position = [65.70, 45.10, 1.13]
+
+# south-west beach: by the pod spot at (-51.5, -66.5)
+[[beacon]]
+position = [-49.40, -64.30, 0.86]
+
 # the vehicles' spots: at the drop the host draws 3 Warthogs' and 3 Ghosts' spots from these by the match's seed
 # (royale_vehicles.c), unless the gametype's VEHICLES is off. Each is a campaign vehicle placement of b30's
 # scenario, on open ground outside the structures, at least 3 units from every loot spot and pod. kind is what a

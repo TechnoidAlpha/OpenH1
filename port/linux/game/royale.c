@@ -32,7 +32,16 @@ and HALO_ROYALE_RESULTS_SECONDS shorten the lobby and the results,
 HALO_ROYALE_TEST_END ends the match early, HALO_ROYALE_MAP_CONFIG=<file>
 reads a map config from a file, HALO_ROYALE_BRING_BACK brings a Glassed
 player out watching their squadmate back by a ride (royale_test_bring_back),
-and HALO_ROYALE_RETURN_NO_UNIT withholds that player's unit.
+HALO_ROYALE_RETURN_NO_UNIT withholds that player's unit,
+HALO_ROYALE_BEACON_CALL makes a squad call a Pelican at a beacon
+(royale_beacon_test_call), and HALO_ROYALE_TEST_DROP_SPENT has a client
+pass over the squads' spent calls it is sent (a planted fault).
+
+Glassed's beacons (royale.h's royale_beacon_*): the host counts each call
+held, as a revive's, and brings the mate back by a beacon's ride; it sends
+the squads' spent calls and the calls being held after the map config's
+hash. Every machine makes its own uplink at each beacon and works out from
+the fire it models when a beacon goes dark.
 */
 
 #include "cseries.h"
@@ -47,6 +56,7 @@ and HALO_ROYALE_RETURN_NO_UNIT withholds that player's unit.
 #include "math/real_math.h"
 #include "memory/data.h"
 #include "networking/network_game_globals.h"
+#include "objects/object_definitions.h"
 #include "objects/objects.h"
 #include "rasterizer/rasterizer.h"
 #include "render/render.h"
@@ -101,6 +111,28 @@ alive for good and the round never end */
 #define ROYALE_SPAWN_WAIT_SECONDS 10
 /* (a test's) the latest match second a test's switch may name: a day */
 #define ROYALE_TEST_MAXIMUM_SECOND 86400
+/* (Glassed's beacons) the calls held at once (one a squad, at most a few
+beacons: more waits), how far above or below a beacon a caller may stand,
+and its uplink: the scenery made at each, this far to its side (the way
+inland, to the land's middle, turned a quarter to the left), off the
+ground a caller stands on and a rider comes down on */
+#define ROYALE_BEACON_MAXIMUM_CALLS 8
+#define ROYALE_BEACON_REACH_HEIGHT 2.0f
+#define ROYALE_BEACON_UPLINK_TAG "scenery\\c_uplink\\c_uplink"
+#define ROYALE_BEACON_UPLINK_SIDE 1.5f
+
+/* (Glassed's beacons) a call held at a beacon: the host's, sent (the caller,
+the beacon, when it began); the host's own (the caller's health and shields
+at the last tick: a hit breaks the call; a test's call, which asks no action
+held or reach) */
+struct royale_beacon_call
+{
+	long slot; /* NONE: no call */
+	short beacon;
+	long start; /* the match tick it began */
+	real vitality;
+	boolean forced;
+};
 
 static struct
 {
@@ -130,6 +162,31 @@ static struct
 	unit never spawns, and the slot it is withheld from (NONE none) */
 	boolean test_withhold_unit;
 	long test_withheld_slot;
+	/* (Glassed's beacons) each squad's call of the match spent, and the
+	calls being held: the host's, sent (royale_beacon_write); a client's,
+	taken with the rest of its host's state */
+	boolean beacon_spent[ROYALE_RULES_MAXIMUM_SQUADS];
+	struct royale_beacon_call calls[ROYALE_BEACON_MAXIMUM_CALLS];
+	/* every machine's: the beacons gone dark, and the squads' spent calls
+	and the calls held as last logged (royale_beacon_update); the uplinks
+	made; the slots a call brought back (out to aboard seen), for their
+	banner until they are down on the island */
+	boolean beacon_dark[ROYALE_GLASSED_MAXIMUM_BEACONS];
+	boolean logged_spent[ROYALE_RULES_MAXIMUM_SQUADS];
+	struct royale_beacon_call logged_calls[ROYALE_BEACON_MAXIMUM_CALLS];
+	boolean beacon_uplinks_made;
+	long beacon_uplinks[ROYALE_GLASSED_MAXIMUM_BEACONS];
+	boolean returning[ROYALE_RULES_MAXIMUM_SLOTS];
+	/* (a test's, the host's: HALO_ROYALE_BEACON_CALL) the match tick a
+	squad's call is forced from (0 never), its slot, the beacon (NONE: the
+	nearest lit), whether it has begun, and the last refusal logged; (a
+	client's: HALO_ROYALE_TEST_DROP_SPENT) the spent calls passed over */
+	long test_call_ticks;
+	long test_call_slot;
+	long test_call_beacon;
+	boolean test_call_started;
+	char const *test_call_told;
+	boolean test_drop_spent;
 	/* this tick's: who holds action (players.c), who revives whom, the
 	rules' events */
 	boolean action_held[ROYALE_RULES_MAXIMUM_SLOTS];
@@ -158,6 +215,8 @@ static struct
 	unsigned long config_hash;
 	boolean config_mismatch_told;
 } royale;
+
+static void royale_beacon_clear(void);
 
 /* (the rules, the gulag and the lanes by player slot: every player the
 port allows) */
@@ -589,6 +648,29 @@ static void royale_settings_build(
 		royale.test_withhold_unit = value && atol(value) != 0;
 		royale.test_withheld_slot = NONE;
 	}
+	{
+		/* (Glassed's beacons, a test's: <second>:<slot>[:<beacon>], read as
+		the return's; a beacon past the file's count is refused once the
+		file is read) */
+		char const *value = royale_test_setting("HALO_ROYALE_BEACON_CALL");
+		long second = 0;
+
+		royale.test_call_slot = NONE;
+		royale.test_call_beacon = NONE;
+		if (value && (!royale_test_bring_back_parse(value, &second, &royale.test_call_slot, &royale.test_call_beacon) ||
+			royale.test_call_slot == NONE))
+		{
+			platform_log("royale: HALO_ROYALE_BEACON_CALL=%s refused: not <second>:<slot>[:<beacon>] in whole numbers "
+				"(a slot below %d, a beacon below %d); no call is forced", value, ROYALE_RULES_MAXIMUM_SLOTS,
+				ROYALE_GLASSED_MAXIMUM_BEACONS);
+			second = 0;
+		}
+		royale.test_call_ticks = second * TICKS_PER_SECOND;
+		royale.test_call_started = FALSE;
+		royale.test_call_told = NULL;
+		value = royale_test_setting("HALO_ROYALE_TEST_DROP_SPENT");
+		royale.test_drop_spent = value && atol(value) != 0;
+	}
 	royale.settings.skip_insertion = !royale_insertion_running();
 	/* (Glassed's rules) */
 	royale.settings.no_downs = royale_glassed();
@@ -632,6 +714,7 @@ static boolean royale_initialize_for_new_map(
 		royale.unitless_ticks[slot] = 0;
 		royale.spawn_waited_ticks[slot] = 0;
 	}
+	royale_beacon_clear();
 	royale.started = FALSE;
 	royale.results_logged = FALSE;
 	royale.clock_bytes = 0;
@@ -656,6 +739,13 @@ static boolean royale_initialize_for_new_map(
 			platform_log("royale: HALO_ROYALE_BRING_BACK refused: beacon %ld, and the island file has %d; the return is off",
 				royale.test_bring_back_beacon, royale.glassed.beacon_count);
 			royale.test_bring_back_ticks = 0;
+		}
+		if (royale.test_call_ticks > 0 && royale.test_call_beacon != NONE &&
+			royale.test_call_beacon >= royale.glassed.beacon_count)
+		{
+			platform_log("royale: HALO_ROYALE_BEACON_CALL refused: beacon %ld, and the island file has %d; no call is forced",
+				royale.test_call_beacon, royale.glassed.beacon_count);
+			royale.test_call_ticks = 0;
 		}
 	}
 	else
@@ -712,6 +802,13 @@ void royale_reset(
 	royale.test_returned_slot = NONE;
 	royale.test_withhold_unit = FALSE;
 	royale.test_withheld_slot = NONE;
+	royale.test_call_ticks = 0;
+	royale.test_call_slot = NONE;
+	royale.test_call_beacon = NONE;
+	royale.test_call_started = FALSE;
+	royale.test_call_told = NULL;
+	royale.test_drop_spent = FALSE;
+	royale_beacon_clear();
 	royale.clock_bytes = 0;
 	royale.clock_taken = FALSE;
 	csmemset(royale.action_held, 0, sizeof(royale.action_held));
@@ -876,6 +973,613 @@ static void royale_test_bring_back(
 	royale.test_returned_slot = slot;
 }
 
+/* ---- (Glassed's) the beacons: a squad's call for a Pelican (royale.h) */
+
+/* (pure) a call may be held: in play, the caller ALIVE, the squadmate out
+watching them (SPECTATING: one in the gulag is not out), the squad's call of
+the match not spent, the beacon lit (the fire not on it). That the mate is
+still in the game, and the caller on foot within reach holding action, are
+the host's to know */
+static boolean royale_beacon_call_allowed(
+	byte phase,
+	byte state,
+	byte mate_state,
+	boolean spent,
+	boolean lit)
+{
+	if (phase != ROYALE_RULES_PHASE_PLAY && phase != ROYALE_RULES_PHASE_ENDGAME)
+		return FALSE;
+	return state == ROYALE_RULES_ALIVE && mate_state == ROYALE_RULES_SPECTATING && !spent && lit;
+}
+
+/* (pure) a call held through this tick: done once held hold_ticks from its
+start, and the squad's one call of the match spent */
+static boolean royale_beacon_call_done(
+	long start,
+	long now,
+	long hold_ticks,
+	boolean *spent)
+{
+	if (now - start < hold_ticks)
+		return FALSE;
+	*spent = TRUE;
+	return TRUE;
+}
+
+/* (pure) the beacons' part of the state: the squads' count, a bit a squad
+for its call spent, the calls' count, then each call's caller, beacon and
+start (little-endian). The bytes written, 0 if size is too small */
+static long royale_beacon_write(
+	boolean const *spent,
+	short squad_count,
+	struct royale_beacon_call const *calls,
+	byte *buffer,
+	long size)
+{
+	long needed = 1 + (squad_count + 7) / 8 + 1;
+	byte *cursor = buffer;
+	short count = 0;
+	short index;
+
+	for (index = 0; index < ROYALE_BEACON_MAXIMUM_CALLS; index++)
+		count += calls[index].slot != NONE ? 1 : 0;
+	needed += count * 6;
+	if (squad_count < 0 || squad_count > ROYALE_RULES_MAXIMUM_SQUADS || size < needed)
+		return 0;
+	*cursor++ = (byte)squad_count;
+	for (index = 0; index < (squad_count + 7) / 8; index++)
+	{
+		byte bits = 0;
+		short bit;
+
+		for (bit = 0; bit < 8 && index * 8 + bit < squad_count; bit++)
+			bits |= spent[index * 8 + bit] ? (byte)(1 << bit) : 0;
+		*cursor++ = bits;
+	}
+	*cursor++ = (byte)count;
+	for (index = 0; index < ROYALE_BEACON_MAXIMUM_CALLS; index++)
+	{
+		unsigned long start = (unsigned long)calls[index].start;
+
+		if (calls[index].slot == NONE)
+			continue;
+		*cursor++ = (byte)calls[index].slot;
+		*cursor++ = (byte)calls[index].beacon;
+		*cursor++ = (byte)(start & 0xFF);
+		*cursor++ = (byte)((start >> 8) & 0xFF);
+		*cursor++ = (byte)((start >> 16) & 0xFF);
+		*cursor++ = (byte)((start >> 24) & 0xFF);
+	}
+	return (long)(cursor - buffer);
+}
+
+/* (pure) the same read, for the rules' squads' count just read: the bytes
+read, NONE if they are not a valid part (nothing written then) */
+static long royale_beacon_read(
+	byte const *buffer,
+	long size,
+	short squad_count,
+	boolean *spent,
+	struct royale_beacon_call *calls)
+{
+	byte const *cursor = buffer;
+	short bytes;
+	short count;
+	short index;
+
+	if (size < 2 || buffer[0] != squad_count)
+		return NONE;
+	bytes = (short)((squad_count + 7) / 8);
+	if (size < 1 + bytes + 1)
+		return NONE;
+	count = buffer[1 + bytes];
+	if (count > ROYALE_BEACON_MAXIMUM_CALLS || size < 1 + bytes + 1 + count * 6)
+		return NONE;
+	for (index = 0; index < count; index++)
+	{
+		byte const *call = buffer + 1 + bytes + 1 + index * 6;
+
+		if (call[0] >= ROYALE_RULES_MAXIMUM_SLOTS || call[1] >= ROYALE_GLASSED_MAXIMUM_BEACONS || (call[5] & 0x80))
+			return NONE;
+	}
+	cursor++;
+	for (index = 0; index < ROYALE_RULES_MAXIMUM_SQUADS; index++)
+		spent[index] = index < squad_count && (cursor[index / 8] & (1 << (index % 8))) != 0;
+	cursor += bytes + 1;
+	for (index = 0; index < ROYALE_BEACON_MAXIMUM_CALLS; index++)
+	{
+		csmemset(&calls[index], 0, sizeof(calls[index]));
+		calls[index].slot = NONE;
+		calls[index].beacon = NONE;
+		if (index >= count)
+			continue;
+		calls[index].slot = cursor[0];
+		calls[index].beacon = cursor[1];
+		calls[index].start = (long)((unsigned long)cursor[2] | ((unsigned long)cursor[3] << 8) |
+			((unsigned long)cursor[4] << 16) | ((unsigned long)cursor[5] << 24));
+		cursor += 6;
+	}
+	return (long)(cursor - buffer);
+}
+
+static void royale_beacon_clear(
+	void)
+{
+	short index;
+	long slot;
+
+	csmemset(royale.beacon_spent, 0, sizeof(royale.beacon_spent));
+	csmemset(royale.logged_spent, 0, sizeof(royale.logged_spent));
+	csmemset(royale.beacon_dark, 0, sizeof(royale.beacon_dark));
+	for (index = 0; index < ROYALE_BEACON_MAXIMUM_CALLS; index++)
+	{
+		csmemset(&royale.calls[index], 0, sizeof(royale.calls[index]));
+		royale.calls[index].slot = NONE;
+		royale.calls[index].beacon = NONE;
+		royale.logged_calls[index] = royale.calls[index];
+	}
+	royale.beacon_uplinks_made = FALSE;
+	for (index = 0; index < ROYALE_GLASSED_MAXIMUM_BEACONS; index++)
+		royale.beacon_uplinks[index] = NONE;
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+		royale.returning[slot] = FALSE;
+}
+
+boolean royale_beacon_lit(
+	short index)
+{
+	real_point3d position;
+
+	if (!royale_glassed_beacon(index, &position) || royale.beacon_dark[index])
+		return FALSE;
+	return royale_beam_margin(&position, FALSE) > 0.0f;
+}
+
+boolean royale_beacon_call_spent(
+	short squad)
+{
+	return royale_glassed() && VALID_INDEX(squad, ROYALE_RULES_MAXIMUM_SQUADS) && royale.beacon_spent[squad];
+}
+
+/* the call a slot holds, NONE if none */
+static short royale_beacon_call_of(
+	long slot)
+{
+	short index;
+
+	for (index = 0; slot != NONE && index < ROYALE_BEACON_MAXIMUM_CALLS; index++)
+	{
+		if (royale.calls[index].slot == slot)
+			return index;
+	}
+	return NONE;
+}
+
+/* a slot's squad's call may be held at a beacon, by the rules' bytes */
+static boolean royale_beacon_slot_allowed(
+	long slot,
+	short beacon)
+{
+	long mate = royale_rules_squadmate(&royale.rules, slot);
+	byte squad = royale.rules.slots[slot].squad;
+
+	return mate != NONE && squad != 0xFF && royale_beacon_call_allowed(royale.rules.phase,
+		royale.rules.slots[slot].state, royale.rules.slots[mate].state, royale.beacon_spent[squad],
+		royale_beacon_lit(beacon));
+}
+
+boolean royale_beacon_may_call(
+	long player_index)
+{
+	long slot = royale_slot(player_index);
+	long mate;
+	byte squad;
+
+	if (!royale_glassed() || royale.glassed.beacon_count <= 0 || slot == NONE)
+		return FALSE;
+	mate = royale_rules_squadmate(&royale.rules, slot);
+	squad = royale.rules.slots[slot].squad;
+	/* (any beacon: lit or not, that is the arrows' to say) */
+	return mate != NONE && squad != 0xFF && royale_beacon_call_allowed(royale.rules.phase,
+		royale.rules.slots[slot].state, royale.rules.slots[mate].state, royale.beacon_spent[squad], TRUE);
+}
+
+short royale_beacon_calling(
+	long player_index,
+	real *progress)
+{
+	short index = royale_beacon_call_of(royale_slot(player_index));
+	long hold_ticks = royale_seconds_to_ticks(ROYALE_BEACON_CALL_SECONDS);
+
+	*progress = 0.0f;
+	if (!royale_glassed() || index == NONE)
+		return NONE;
+	*progress = hold_ticks > 0 ? PIN((real)(royale.rules.match_time - royale.calls[index].start) / (real)hold_ticks,
+		0.0f, 1.0f) : 1.0f;
+	return royale.calls[index].beacon;
+}
+
+boolean royale_beacon_returning(
+	long player_index)
+{
+	long slot = royale_slot(player_index);
+
+	return royale_glassed() && slot != NONE && royale.returning[slot];
+}
+
+short royale_beacon_in_reach(
+	long player_index)
+{
+	long unit_index = royale_living_unit(player_index);
+	real_point3d origin;
+	real_point3d position;
+	real best = ROYALE_BEACON_REACH * ROYALE_BEACON_REACH;
+	short found = NONE;
+	short index;
+
+	if (!royale_glassed() || unit_index == NONE || object_get(unit_index)->object.parent_object_index != NONE)
+		return NONE;
+	object_get_origin(unit_index, &origin);
+	for (index = 0; index < royale.glassed.beacon_count; index++)
+	{
+		real dx, dy, apart;
+
+		if (!royale_beacon_lit(index) || !royale_glassed_beacon(index, &position) ||
+			fabsf(origin.z - position.z) > ROYALE_BEACON_REACH_HEIGHT)
+		{
+			continue;
+		}
+		dx = origin.x - position.x;
+		dy = origin.y - position.y;
+		apart = dx * dx + dy * dy;
+		if (apart <= best)
+		{
+			best = apart;
+			found = index;
+		}
+	}
+	return found;
+}
+
+/* the player's unit's health and shields (a call broken by a fall in them) */
+static real royale_beacon_vitality(
+	long unit_index)
+{
+	struct object_datum *object = unit_index != NONE ? object_get(unit_index) : NULL;
+
+	return object ? object->object.body_vitality + object->object.shield_vitality : 0.0f;
+}
+
+/* (the host's) why a call held is broken this tick, NULL if it is kept: the
+rules' (the caller no longer alive, the mate no longer out watching, the
+squad's call spent, the fire on the beacon), the mate gone from the game,
+the caller in a vehicle, let go, out of reach, or hit */
+static char const *royale_beacon_call_broken(
+	struct royale_beacon_call *call)
+{
+	long slot = call->slot;
+	long mate = royale_rules_squadmate(&royale.rules, slot);
+	long mate_player = royale_player_of_slot(mate);
+	struct player_datum *mate_datum = mate_player != NONE ? player_try_and_get(mate_player) : NULL;
+	long unit_index = royale_living_unit(royale_player_of_slot(slot));
+	real vitality = royale_beacon_vitality(unit_index);
+	boolean hit = vitality < call->vitality - 0.001f;
+
+	call->vitality = vitality;
+	if (!royale_beacon_slot_allowed(slot, call->beacon))
+	{
+		if (royale.rules.slots[slot].state != ROYALE_RULES_ALIVE)
+			return "the caller is no longer alive";
+		if (!royale_beacon_lit(call->beacon))
+			return "the fire reached the beacon";
+		if (mate == NONE || royale.rules.slots[mate].state != ROYALE_RULES_SPECTATING)
+			return "the mate is no longer out watching";
+		return "not allowed";
+	}
+	if (!mate_datum || mate_datum->quit_out_of_game)
+		return "the mate left the game";
+	if (unit_index == NONE)
+		return "the caller has no unit";
+	if (object_get(unit_index)->object.parent_object_index != NONE)
+		return "the caller is in a vehicle";
+	if (hit)
+		return "the caller was hit";
+	if (call->forced)
+		return NULL;
+	if (!royale.action_held[slot])
+		return "let go";
+	if (royale_beacon_in_reach(royale_player_of_slot(slot)) != call->beacon)
+		return "out of reach";
+	return NULL;
+}
+
+/* (the host's) a call begun */
+static void royale_beacon_call_start(
+	long slot,
+	short beacon,
+	boolean forced)
+{
+	short index;
+
+	for (index = 0; index < ROYALE_BEACON_MAXIMUM_CALLS && royale.calls[index].slot != NONE; index++)
+		;
+	if (index >= ROYALE_BEACON_MAXIMUM_CALLS)
+		return;
+	royale.calls[index].slot = slot;
+	royale.calls[index].beacon = beacon;
+	royale.calls[index].start = royale.rules.match_time;
+	royale.calls[index].vitality = royale_beacon_vitality(royale_living_unit(royale_player_of_slot(slot)));
+	royale.calls[index].forced = forced;
+	platform_log("royale: beacon: slot %ld starts a call at beacon %d for slot %ld%s, match tick %ld (second %.1f)", slot,
+		beacon, royale_rules_squadmate(&royale.rules, slot), forced ? " (a test's HALO_ROYALE_BEACON_CALL)" : "",
+		royale.rules.match_time, (real)royale.rules.match_time / TICKS_PER_SECOND);
+}
+
+/* (the host's) a call done: the squad's call spent, the mate brought back,
+asked a unit (with the start kit) and flown to the beacon */
+static void royale_beacon_call_finish(
+	struct royale_beacon_call const *call)
+{
+	long mate = royale_rules_squadmate(&royale.rules, call->slot);
+	long mate_player = royale_player_of_slot(mate);
+
+	platform_log("royale: beacon: slot %ld's call at beacon %d done after %.1f s: squad %d's call spent, match tick %ld "
+		"(second %.1f)", call->slot, call->beacon, (real)(royale.rules.match_time - call->start) / TICKS_PER_SECOND,
+		royale.rules.slots[call->slot].squad, royale.rules.match_time, (real)royale.rules.match_time / TICKS_PER_SECOND);
+	if (mate_player == NONE || !royale_rules_bring_back(&royale.rules, &royale.settings, mate))
+	{
+		platform_log("royale: beacon: slot %ld not brought back by the rules (state %d, phase %d), match tick %ld", mate,
+			mate != NONE ? royale.rules.slots[mate].state : -1, royale.rules.phase, royale.rules.match_time);
+		return;
+	}
+	platform_log("royale: beacon: slot %ld comes back by a Pelican to beacon %d, match tick %ld", mate, call->beacon,
+		royale.rules.match_time);
+	royale_request_spawn(mate_player);
+	royale_loot_owe_kit(mate_player);
+	royale_insertion_ride(mate_player, ROYALE_INSERTION_RIDE_BEACON, call->beacon);
+}
+
+/* (a test's: HALO_ROYALE_BEACON_CALL=<second>:<slot>[:<beacon>], a Glassed
+game's host) from that match second on, the slot's squad calls: the one of
+its two who is ALIVE with the other out watching, at the beacon given, else
+the lit one nearest them, with no action held or reach asked; the rest of a
+call's rules hold, and a hit breaks it. Each tick until one begins (a
+refusal logged once each), once a match */
+static void royale_beacon_test_call(
+	void)
+{
+	long now = royale.rules.match_time;
+	long slot = royale.test_call_slot;
+	long mate;
+	long caller = NONE;
+	short beacon = (short)royale.test_call_beacon;
+	char const *refused = NULL;
+
+	if (royale.test_call_ticks <= 0 || royale.test_call_started || now < royale.test_call_ticks)
+		return;
+	mate = royale_rules_squadmate(&royale.rules, slot);
+	if (royale.rules.slots[slot].state == ROYALE_RULES_ALIVE)
+		caller = slot;
+	else if (mate != NONE && royale.rules.slots[mate].state == ROYALE_RULES_ALIVE)
+		caller = mate;
+	if (caller == NONE)
+		refused = "no one of the squad alive";
+	else if (royale_beacon_call_of(caller) != NONE)
+		refused = "a call held already";
+	else
+	{
+		long unit_index = royale_living_unit(royale_player_of_slot(caller));
+		long other = royale_rules_squadmate(&royale.rules, caller);
+		long other_player = royale_player_of_slot(other);
+		struct player_datum *other_datum = other_player != NONE ? player_try_and_get(other_player) : NULL;
+
+		if (beacon == NONE && unit_index != NONE)
+		{
+			real_point3d origin;
+			real best = REAL_MAX;
+			short index;
+
+			object_get_origin(unit_index, &origin);
+			for (index = 0; index < royale.glassed.beacon_count; index++)
+			{
+				real_point3d position;
+				real dx, dy;
+
+				if (!royale_beacon_lit(index) || !royale_glassed_beacon(index, &position))
+					continue;
+				dx = origin.x - position.x;
+				dy = origin.y - position.y;
+				if (dx * dx + dy * dy < best)
+				{
+					best = dx * dx + dy * dy;
+					beacon = index;
+				}
+			}
+		}
+		if (unit_index == NONE)
+			refused = "the caller has no unit";
+		else if (beacon == NONE)
+			refused = "no beacon lit";
+		else if (!royale_beacon_slot_allowed(caller, beacon))
+			refused = "refused by the rules";
+		else if (!other_datum || other_datum->quit_out_of_game)
+			refused = "the mate is not in the game";
+	}
+	if (refused)
+	{
+		if (refused != royale.test_call_told)
+		{
+			royale.test_call_told = refused;
+			platform_log("royale: beacon: a test's call for slot %ld's squad waits: %s (states %d and %d, beacon %d%s), "
+				"match tick %ld", slot, refused, royale.rules.slots[slot].state,
+				mate != NONE ? royale.rules.slots[mate].state : -1, beacon,
+				beacon != NONE && !royale_beacon_lit(beacon) ? ", dark" : "", now);
+		}
+		return;
+	}
+	royale.test_call_started = TRUE;
+	royale_beacon_call_start(caller, beacon, TRUE);
+}
+
+/* (the host's, each tick) the calls held: kept, broken or done; then a call
+begun by each who may: on foot within reach of a lit beacon, holding action,
+their mate out watching them and still in the game */
+static void royale_beacon_host_tick(
+	void)
+{
+	long now = royale.rules.match_time;
+	long hold_ticks = royale_seconds_to_ticks(ROYALE_BEACON_CALL_SECONDS);
+	long slot;
+	short index;
+
+	if (!royale_glassed() || royale.glassed.beacon_count <= 0)
+		return;
+	for (index = 0; index < ROYALE_BEACON_MAXIMUM_CALLS; index++)
+	{
+		struct royale_beacon_call *call = &royale.calls[index];
+		char const *broken;
+		byte squad;
+
+		if (call->slot == NONE)
+			continue;
+		broken = royale_beacon_call_broken(call);
+		if (broken)
+		{
+			platform_log("royale: beacon: slot %ld's call at beacon %d broken after %.1f s: %s, match tick %ld (second %.1f)",
+				call->slot, call->beacon, (real)(now - call->start) / TICKS_PER_SECOND, broken, now,
+				(real)now / TICKS_PER_SECOND);
+			call->slot = NONE;
+			call->beacon = NONE;
+			continue;
+		}
+		squad = royale.rules.slots[call->slot].squad;
+		if (!royale_beacon_call_done(call->start, now, hold_ticks, &royale.beacon_spent[squad]))
+			continue;
+		royale_beacon_call_finish(call);
+		call->slot = NONE;
+		call->beacon = NONE;
+	}
+	royale_beacon_test_call();
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+	{
+		long player_index;
+		long mate_player;
+		struct player_datum *mate_datum;
+		short beacon;
+
+		if (!royale.action_held[slot] || royale.rules.slots[slot].state != ROYALE_RULES_ALIVE ||
+			royale_beacon_call_of(slot) != NONE)
+		{
+			continue;
+		}
+		player_index = royale_player_of_slot(slot);
+		beacon = royale_beacon_in_reach(player_index);
+		if (beacon == NONE || !royale_beacon_slot_allowed(slot, beacon))
+			continue;
+		mate_player = royale_player_of_slot(royale_rules_squadmate(&royale.rules, slot));
+		mate_datum = mate_player != NONE ? player_try_and_get(mate_player) : NULL;
+		if (!mate_datum || mate_datum->quit_out_of_game)
+			continue;
+		royale_beacon_call_start(slot, beacon, FALSE);
+	}
+}
+
+/* (every machine, each tick) the uplinks made once (each machine its own,
+as the supply pods' crates are), each beacon gone dark logged once (the
+uplink stays standing), and the squads' spent calls and the calls held
+logged as they change, so the host's and a client's logs compare */
+static void royale_beacon_update(
+	void)
+{
+	long now = royale.rules.match_time;
+	short index;
+
+	if (!royale_glassed() || royale.glassed.beacon_count <= 0)
+		return;
+	if (!royale.beacon_uplinks_made)
+	{
+		long tag_index = tag_loaded('scen', ROYALE_BEACON_UPLINK_TAG);
+
+		royale.beacon_uplinks_made = TRUE;
+		for (index = 0; index < royale.glassed.beacon_count && tag_index != NONE; index++)
+		{
+			struct object_placement_data placement;
+			real_point3d position;
+			struct royale_glassed_config const *glassed = &royale.glassed;
+			real middle_x = 0.5f * (glassed->land_minimum[0] + glassed->land_maximum[0]);
+			real middle_y = 0.5f * (glassed->land_minimum[1] + glassed->land_maximum[1]);
+			real way;
+
+			royale_glassed_beacon(index, &position);
+			way = atan2f(middle_y - position.y, middle_x - position.x) + 0.5f * _pi;
+			object_placement_data_new(&placement, tag_index, NONE);
+			placement.position = position;
+			placement.position.x += ROYALE_BEACON_UPLINK_SIDE * cosf(way);
+			placement.position.y += ROYALE_BEACON_UPLINK_SIDE * sinf(way);
+			placement.forward.i = cosf(way);
+			placement.forward.j = sinf(way);
+			placement.forward.k = 0.0f;
+			placement.up = *global_up3d;
+			royale.beacon_uplinks[index] = object_new(&placement);
+			platform_log("royale: beacon %d at (%.1f, %.1f, %.1f): its uplink %s at (%.1f, %.1f), radius %.2f", index,
+				position.x, position.y, position.z, royale.beacon_uplinks[index] != NONE ? "made" : "NOT made",
+				placement.position.x, placement.position.y,
+				object_definition_get(tag_index)->object.bounding_radius);
+		}
+		if (tag_index == NONE)
+			platform_log("royale: beacons: no uplink tag (%s): none made", ROYALE_BEACON_UPLINK_TAG);
+	}
+	for (index = 0; index < royale.glassed.beacon_count; index++)
+	{
+		real_point3d position;
+
+		if (royale.beacon_dark[index] || !royale_glassed_beacon(index, &position) ||
+			royale_beam_margin(&position, FALSE) > 0.0f)
+		{
+			continue;
+		}
+		royale.beacon_dark[index] = TRUE;
+		platform_log("royale: beacon %d dark: the fire reached it, match tick %ld (second %.1f)", index, now,
+			(real)now / TICKS_PER_SECOND);
+	}
+	for (index = 0; index < royale.rules.squad_count && index < ROYALE_RULES_MAXIMUM_SQUADS; index++)
+	{
+		if (royale.logged_spent[index] == royale.beacon_spent[index])
+			continue;
+		royale.logged_spent[index] = royale.beacon_spent[index];
+		platform_log("royale: beacon: squad %d's call %s, match tick %ld", index,
+			royale.beacon_spent[index] ? "spent" : "not spent", now);
+	}
+	for (index = 0; index < ROYALE_BEACON_MAXIMUM_CALLS; index++)
+	{
+		struct royale_beacon_call const *call = &royale.calls[index];
+		struct royale_beacon_call *logged = &royale.logged_calls[index];
+
+		if (call->slot == logged->slot && call->beacon == logged->beacon && call->start == logged->start)
+			continue;
+		if (logged->slot != NONE)
+			platform_log("royale: beacon: call %d (slot %ld at beacon %d) ends, match tick %ld", index, logged->slot,
+				logged->beacon, now);
+		if (call->slot != NONE)
+			platform_log("royale: beacon: call %d: slot %ld at beacon %d since match tick %ld, match tick %ld", index,
+				call->slot, call->beacon, call->start, now);
+		*logged = *call;
+	}
+	/* (a test's, at second 60: the uplinks in the world, the map's own two
+	of bsp 0 and the beacons', each machine's own) */
+	if (now == 60 * TICKS_PER_SECOND)
+	{
+		struct object_iterator iterator;
+		long tag_index = tag_loaded('scen', ROYALE_BEACON_UPLINK_TAG);
+		short count = 0;
+
+		object_iterator_new(&iterator, _object_mask_scenery, 0);
+		while (object_iterator_next(&iterator))
+			count += object_get(iterator.index)->definition_index == tag_index ? 1 : 0;
+		platform_log("royale: beacons: %d uplinks in the world at match second 60", count);
+	}
+}
+
 /* (the no-unit rule) whether a spawn asked for (requested) still holds the
 rule off for a slot in the fight with no unit: bounded (a Glassed game's),
 for ROYALE_SPAWN_WAIT_SECONDS of waiting at most, counted in *waited;
@@ -936,6 +1640,7 @@ static void royale_host_tick(
 		platform_log("royale: test end");
 	}
 	royale_test_bring_back();
+	royale_beacon_host_tick();
 	/* (a player in the fight with no unit for ROYALE_UNITLESS_SECONDS, once
 	the drop is over, is out: a unit lost without a death, or a seat never
 	taken, would keep their squad alive for ever. Not the gulag's, whose
@@ -1056,6 +1761,18 @@ static void royale_log_changes(
 			continue;
 		platform_log("royale: slot %ld state %d -> %d at match tick %ld", slot, royale.logged_state[slot],
 			royale.rules.slots[slot].state, royale.rules.match_time);
+		/* (Glassed's: brought back from out watching, for the banner, until
+		down on the island or out again) */
+		if (royale.logged_state[slot] == ROYALE_RULES_SPECTATING &&
+			royale.rules.slots[slot].state == ROYALE_RULES_IN_PELICAN)
+		{
+			royale.returning[slot] = TRUE;
+		}
+		else if (royale.rules.slots[slot].state != ROYALE_RULES_IN_PELICAN &&
+			royale.rules.slots[slot].state != ROYALE_RULES_FALLING)
+		{
+			royale.returning[slot] = FALSE;
+		}
 		royale.logged_state[slot] = royale.rules.slots[slot].state;
 	}
 }
@@ -1100,6 +1817,7 @@ static void royale_update(
 		royale_rules_advance(&royale.rules, &royale.settings);
 	royale_downed_update();
 	royale_log_changes();
+	royale_beacon_update();
 	royale_log_results();
 	/* (the lanes, on every machine, before the objects move) */
 	royale_map_tick();
@@ -1462,6 +2180,16 @@ long royale_write_network_state(
 		return 0;
 	csmemcpy(cursor, &royale.config_hash, sizeof(royale.config_hash));
 	cursor += sizeof(royale.config_hash);
+	/* (Glassed's: the squads' spent calls and the calls held) */
+	if (royale_glassed())
+	{
+		long beacon_size = royale_beacon_write(royale.beacon_spent, royale.rules.squad_count, royale.calls, cursor,
+			(long)(end - cursor));
+
+		if (!beacon_size)
+			return 0;
+		cursor += beacon_size;
+	}
 	/* (more of the discrete part goes here: the clock stays last) */
 	clock_size = royale_rules_write_clock(&royale.rules, cursor, (long)(end - cursor));
 	if (!clock_size)
@@ -1487,6 +2215,8 @@ boolean royale_read_network_state(
 	long read;
 	struct royale_rules rules;
 	unsigned long host_config_hash;
+	boolean spent[ROYALE_RULES_MAXIMUM_SQUADS];
+	struct royale_beacon_call calls[ROYALE_BEACON_MAXIMUM_CALLS];
 	byte const *cursor;
 	byte const *end = buffer + size;
 
@@ -1508,11 +2238,25 @@ boolean royale_read_network_state(
 		return FALSE;
 	csmemcpy(&host_config_hash, cursor, sizeof(host_config_hash));
 	cursor += sizeof(host_config_hash);
+	if (royale_glassed())
+	{
+		read = royale_beacon_read(cursor, (long)(end - cursor), rules.squad_count, spent, calls);
+		if (read == NONE)
+			return FALSE;
+		cursor += read;
+	}
 	read = royale_rules_read_clock(cursor, (long)(end - cursor), &rules);
 	if (read == NONE || cursor + read != end)
 		return FALSE;
 	if (!game_engine_slayer_read_network_state(buffer + sizeof(long), slayer_size, first))
 		return FALSE;
+	if (royale_glassed())
+	{
+		/* (a test's planted fault: the spent calls passed over) */
+		if (!royale.test_drop_spent)
+			csmemcpy(royale.beacon_spent, spent, sizeof(royale.beacon_spent));
+		csmemcpy(royale.calls, calls, sizeof(royale.calls));
+	}
 	/* (the host's clock was its own when it sent this, half a round trip
 	ago) */
 	{
@@ -1629,9 +2373,11 @@ static void royale_draw_banner(
 		/* (a Reclaimer's winner riding back to the island, Glassed's, then
 		falling back to it) */
 		if (state == ROYALE_PLAYER_IN_PELICAN && royale_glassed())
-			usnprintf(text, NUMBEROF(text) - 1, L"RECLAIMED  -  JUMP WHEN READY");
+			usnprintf(text, NUMBEROF(text) - 1, royale_beacon_returning(player_index) ? L"CALLED BACK  -  JUMP WHEN READY" :
+				L"RECLAIMED  -  JUMP WHEN READY");
 		else if (state == ROYALE_PLAYER_FALLING)
-			usnprintf(text, NUMBEROF(text) - 1, L"RECLAIMED  -  REDEPLOYING");
+			usnprintf(text, NUMBEROF(text) - 1, royale_beacon_returning(player_index) ? L"CALLED BACK  -  DROPPING IN" :
+				L"RECLAIMED  -  REDEPLOYING");
 		else
 			return;
 		break;

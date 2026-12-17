@@ -91,6 +91,9 @@ struct bots_royale_bot
 	short dropped_count;
 	real dropped_target;
 	unsigned char dropped[(ROYALE_MAXIMUM_LOOT_SPOTS + 7) / 8];
+	/* (Glassed's beacons) what last kept it from a call for its mate out,
+	or that it went to call: logged as it changes (NULL: no mate out) */
+	char const *beacon_told;
 };
 
 static struct
@@ -718,6 +721,7 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	boolean mate_found;
 	long ticks_to_move;
 	real_point3d refuge;
+	real_point3d beacon;
 	boolean have_refuge = FALSE;
 	struct bots_royale_bot *bot = bots_royale_bot(bot_index);
 
@@ -725,6 +729,7 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	goal->decision = _bots_royale_decide_default;
 	if (!royale_active() || !bots_royale.config || !bot)
 		return;
+	beacon = *position;
 	csmemset(&view, 0, sizeof(view));
 	view.in_gulag = royale_player_state(player_index) == ROYALE_PLAYER_GULAG;
 	view.margin_now = bots_royale_margin(position, FALSE);
@@ -758,8 +763,49 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	}
 	view.fighting = fighting;
 	view.seconds_since_enemy = bots_royale_seconds(ticks_since_enemy);
+	/* (Glassed's beacons: for any squadmate out, bot or person) */
+	if (royale_beacon_may_call(player_index))
+	{
+		short index;
+		real best = REAL_MAX;
+
+		view.mate_out = TRUE;
+		for (index = 0; index < royale_glassed_beacon_count(); index++)
+		{
+			real_point3d point;
+			real margin;
+			real distance;
+
+			if (!royale_beacon_lit(index) || !royale_glassed_beacon(index, &point))
+				continue;
+			margin = bots_royale_margin(&point, FALSE);
+			distance = bots_royale_distance2d(&point, position);
+			if (margin < BOTS_ROYALE_FLEE_MARGIN || distance >= best)
+				continue;
+			best = distance;
+			beacon = point;
+			view.beacon_lit = TRUE;
+			view.beacon_margin_now = margin;
+		}
+	}
 	goal->decision = bots_royale_decide(&view);
 	goal->in_fight = bots_royale_decision_in_fight(goal->decision);
+	if (view.mate_out || bot->beacon_told)
+	{
+		char const *told = !view.mate_out ? NULL :
+			goal->decision == _bots_royale_decide_beacon ? "goes to call at a beacon" :
+			!view.beacon_lit ? "no lit beacon clear of the fire" :
+			view.fighting ? "fighting" :
+			view.seconds_since_enemy < BOTS_ROYALE_REVIVE_CALM_SECONDS ? "not calm" : "another rule first";
+
+		if (told != bot->beacon_told)
+		{
+			bot->beacon_told = told;
+			platform_log("royale bots: player %ld, its mate out: %s (decision %d), at %.1fs",
+				bots_royale_slot(player_index), told ? told : "no longer", (int)goal->decision,
+				bots_royale_seconds(royale_match_time()));
+		}
+	}
 	switch (goal->decision)
 	{
 	case _bots_royale_decide_flee_beam:
@@ -782,6 +828,15 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 		goal->point = mate_position;
 		goal->direct = distance < 2.5f;
 		goal->hold_action = distance <= ROYALE_REVIVE_RADIUS + 0.3f;
+		break;
+	}
+	case _bots_royale_decide_beacon:
+	{
+		real distance = bots_royale_distance2d(&beacon, position);
+
+		goal->point = beacon;
+		goal->direct = distance < 2.5f;
+		goal->hold_action = distance <= ROYALE_BEACON_REACH - 0.5f;
 		break;
 	}
 	case _bots_royale_decide_regroup:

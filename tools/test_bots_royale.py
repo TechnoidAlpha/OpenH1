@@ -1,7 +1,7 @@
 """The bots' Royale rules (port/linux/game/bots_royale_rules.c), apart from the game: the beam's margins and the way
 in from behind it, the squads' jump points and landings, the free fall's steering, and what a bot puts first in play
-(the beam before a fight, a revive only when calm, its squadmate, the gulag), and the tally of who went out how (each
-player once, a Glassed player brought back and out again too). Each rule is checked with a case it must refuse beside
+(the beam before a fight, a revive only when calm, a Glassed beacon's call for a squadmate out after it, its squadmate,
+the gulag), and the tally of who went out how (each player once, a Glassed player brought back and out again too). Each rule is checked with a case it must refuse beside
 the one it must take; and the rules built with a planted fault (a fight put before the beam:
 BOTS_ROYALE_RULES_MUTATION) must fail the checks, so that they are seen to catch one. Needs clang."""
 
@@ -210,6 +210,32 @@ int main(void)
 	/* the beam before a revive */
 	view = calm(); view.mate_standing = 0; view.mate_downed = 1; view.margin_now = 1;
 	CHECK("beam_before_revive", bots_royale_decide(&view) == _bots_royale_decide_flee_beam);
+	/* (Glassed's) a beacon's call for a squadmate out: only calm, at a lit
+	beacon out of the beam, after the beam and a revive, before a regroup;
+	never in Royale (its fields zero) */
+	view = calm(); view.mate_standing = 0; view.mate_out = 1; view.beacon_lit = 1; view.beacon_margin_now = 40;
+	CHECK("beacon_when_calm", bots_royale_decide(&view) == _bots_royale_decide_beacon);
+	CHECK("beacon_not_in_fight", !bots_royale_decision_in_fight(_bots_royale_decide_beacon));
+	view.fighting = 1;
+	CHECK("no_beacon_fighting", bots_royale_decide(&view) != _bots_royale_decide_beacon);
+	view.fighting = 0; view.seconds_since_enemy = 1;
+	CHECK("no_beacon_enemy_near", bots_royale_decide(&view) != _bots_royale_decide_beacon);
+	view.seconds_since_enemy = 60; view.beacon_margin_now = 2;
+	CHECK("no_beacon_in_beam", bots_royale_decide(&view) != _bots_royale_decide_beacon);
+	view.beacon_margin_now = 40; view.beacon_lit = 0;
+	CHECK("no_beacon_dark", bots_royale_decide(&view) != _bots_royale_decide_beacon);
+	view = calm(); view.mate_standing = 0; view.mate_out = 1; view.beacon_lit = 1; view.beacon_margin_now = 40;
+	view.margin_now = 1;
+	CHECK("beam_before_beacon", bots_royale_decide(&view) == _bots_royale_decide_flee_beam);
+	view = calm(); view.mate_standing = 0; view.mate_downed = 1; view.mate_distance = 12;
+	view.mate_out = 1; view.beacon_lit = 1; view.beacon_margin_now = 40;
+	CHECK("revive_before_beacon", bots_royale_decide(&view) == _bots_royale_decide_revive);
+	view = calm(); view.mate_distance = 45; view.mate_out = 1; view.beacon_lit = 1; view.beacon_margin_now = 40;
+	CHECK("beacon_before_regroup", bots_royale_decide(&view) == _bots_royale_decide_beacon);
+	view = calm(); view.mate_standing = 0; view.beacon_lit = 1; view.beacon_margin_now = 40;
+	CHECK("no_beacon_royale", bots_royale_decide(&view) != _bots_royale_decide_beacon);
+	CHECK("beacon_last_value", _bots_royale_decide_beacon == NUMBER_OF_BOTS_ROYALE_DECISIONS - 1 &&
+		_bots_royale_decide_gulag == 5);
 	/* its squadmate: back when strayed, not while fighting */
 	view = calm(); view.mate_distance = 45;
 	CHECK("regroup", bots_royale_decide(&view) == _bots_royale_decide_regroup);
@@ -322,6 +348,38 @@ TALLY_FAULTS = {
                              "\telse if (*way == _bots_royale_out_combat)\n\t\t(*out_by_combat)--;\n", ""),
                             "tally_returned_once"),
 }
+
+
+# (Glassed's beacons) the rule's rank swapped with the revive's: the call before a downed squadmate's revive
+REVIVE_RULE = ("""	/* a downed squadmate, no enemy about, and they are not in the beam */
+	if (view->mate_downed && !view->fighting && view->seconds_since_enemy >= BOTS_ROYALE_REVIVE_CALM_SECONDS &&
+		view->mate_margin_now >= BOTS_ROYALE_FLEE_MARGIN)
+	{
+		return _bots_royale_decide_revive;
+	}
+""")
+BEACON_RULE = ("""	/* (Glassed's) its squadmate out, a beacon lit and out of the beam, no
+	enemy about: a Pelican called for them */
+	if (view->mate_out && view->beacon_lit && !view->fighting &&
+		view->seconds_since_enemy >= BOTS_ROYALE_REVIVE_CALM_SECONDS && view->beacon_margin_now >= BOTS_ROYALE_FLEE_MARGIN)
+	{
+		return _bots_royale_decide_beacon;
+	}
+""")
+BEACON_FAULTS = {
+    "beacon-rank-swapped": ((REVIVE_RULE + BEACON_RULE, BEACON_RULE + REVIVE_RULE), "revive_before_beacon"),
+    # (no calm asked: a call held under fire)
+    "beacon-not-calm": (("if (view->mate_out && view->beacon_lit && !view->fighting &&",
+                         "if (view->mate_out && view->beacon_lit &&"), "no_beacon_fighting"),
+}
+
+
+def test_bots_royale_rules_catch_beacon_faults(tmp_path):
+    """negative controls: each fault planted in the beacon's rule fails its check"""
+    for name, (fault, check) in BEACON_FAULTS.items():
+        (tmp_path / name).mkdir()
+        code, output = _run(tmp_path / name, False, fault)
+        assert code != 0 and f"FAIL {check}" in output, f"the beacon's fault {name} went unseen:\n{output}"
 
 
 def test_bots_royale_rules_catch_tally_faults(tmp_path):
