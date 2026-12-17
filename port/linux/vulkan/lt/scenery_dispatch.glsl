@@ -10,12 +10,12 @@
 // Adding a new Astra study requires editing ONLY this file (1 #include + 1 else-if branch).
 
 // Optional compile-time family-bucket specialization macros (Pillar #1A):
-//   SCENERY_DISPATCH_IDS_ONLY       : family ID constants + scenery_primary_shade_bucket() only
-//   SCENERY_DISPATCH_ONLY_TERRAIN   : ROCK, FLORA_BARK, FLORA_LEAF only
-//   SCENERY_DISPATCH_ONLY_VEHICLES  : WARTHOG, PELICAN, SCORPION, GHOST, BANSHEE, WRAITH, SHADE,
-//                                     COV_SCENERY, PICKUPS only
-//   SCENERY_DISPATCH_ONLY_ACTORS_FP : FP_SHOTGUN, FP_PISTOL, FP_GLOVE, FRAG_GRENADE, FP_LAUNCHER,
-//                                     JACKAL, HUMAN only
+//   SCENERY_DISPATCH_IDS_ONLY           : family ID constants + scenery_primary_shade_bucket() only
+//   SCENERY_DISPATCH_ONLY_TERRAIN       : ROCK, FLORA_BARK, FLORA_LEAF only
+//   SCENERY_DISPATCH_ONLY_VEHICLES_UNSC : WARTHOG, PELICAN, SCORPION only
+//   SCENERY_DISPATCH_ONLY_VEHICLES_COV  : GHOST, BANSHEE, WRAITH, SHADE, COV_SCENERY, PICKUPS only
+//   SCENERY_DISPATCH_ONLY_ACTORS_FP     : FP_SHOTGUN, FP_PISTOL, FP_GLOVE, FRAG_GRENADE, FP_LAUNCHER,
+//                                         JACKAL, HUMAN only
 // When none of SCENERY_DISPATCH_ONLY_* are defined, all studies compile identically as before.
 
 #ifndef SCENERY_DISPATCH_IDS_GLSL
@@ -110,39 +110,46 @@
 #define PT_MAT_SCENERY_FAMILY_HUMAN       23u
 #endif
 
+#define SCENERY_SHADE_BUCKET_TERRAIN       0u
+#define SCENERY_SHADE_BUCKET_VEHICLES_UNSC 1u
+#define SCENERY_SHADE_BUCKET_VEHICLES_COV  2u
+#define SCENERY_SHADE_BUCKET_ACTORS_FP     3u
+#define SCENERY_SHADE_BUCKET_FAST          (~0u)
+
 // Primary compute shade bucket classifier (single source of truth shared across
-// lt2_pt_primary_shade_{fast,terrain,vehicles,actors}.comp):
-//   0u = FAST      (plain pixel: non-FP, astra_fam == 0, no relief/rubber-metal)
-//   1u = TERRAIN   (TERRAIN, CLIFF, ROCK, FLORA_BARK, FLORA_LEAF)
-//   2u = VEHICLES  (WARTHOG, PELICAN, SCORPION, GHOST, BANSHEE, WRAITH, SHADE,
-//                   SPIRIT, BUMBLEBEE, COV_SCENERY, PICKUPS)
-//   3u = ACTORS_FP (is_fp, FP weapons, FRAG_GRENADE, JACKAL, HUMAN,
-//                   relief/rubber-metal, or any future unrecognized astra_fam != 0)
+// lt2_pt_primary_shade_{fast,terrain,vehicles_unsc,vehicles_cov,actors}.comp):
+//   0u  = TERRAIN       (TERRAIN, CLIFF, ROCK, FLORA_BARK, FLORA_LEAF)
+//   1u  = VEHICLES_UNSC (WARTHOG, PELICAN, SCORPION, BUMBLEBEE)
+//   2u  = VEHICLES_COV  (GHOST, BANSHEE, WRAITH, SHADE, SPIRIT, COV_SCENERY, PICKUPS)
+//   3u  = ACTORS_FP     (is_fp, FP weapons, FRAG_GRENADE, JACKAL, HUMAN,
+//                        relief/rubber-metal, or any future unrecognized astra_fam != 0)
+//   ~0u = FAST          (plain pixel: non-FP, astra_fam == 0, no relief/rubber-metal)
 uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 {
     if (is_fp)
-        return 3u;
+        return SCENERY_SHADE_BUCKET_ACTORS_FP;
     if (fam == PT_MAT_SCENERY_FAMILY_NONE)
-        return has_relief_or_rm ? 3u : 0u;
+        return has_relief_or_rm ? SCENERY_SHADE_BUCKET_ACTORS_FP : SCENERY_SHADE_BUCKET_FAST;
     if (fam == PT_MAT_SCENERY_FAMILY_TERRAIN ||
         fam == PT_MAT_SCENERY_FAMILY_CLIFF ||
         fam == PT_MAT_SCENERY_FAMILY_ROCK ||
         fam == PT_MAT_SCENERY_FAMILY_FLORA_BARK ||
         fam == PT_MAT_SCENERY_FAMILY_FLORA_LEAF)
-        return 1u;
+        return SCENERY_SHADE_BUCKET_TERRAIN;
     if (fam == PT_MAT_SCENERY_FAMILY_WARTHOG ||
         fam == PT_MAT_SCENERY_FAMILY_PELICAN ||
         fam == PT_MAT_SCENERY_FAMILY_SCORPION ||
-        fam == PT_MAT_SCENERY_FAMILY_GHOST ||
+        fam == PT_MAT_SCENERY_FAMILY_BUMBLEBEE)
+        return SCENERY_SHADE_BUCKET_VEHICLES_UNSC;
+    if (fam == PT_MAT_SCENERY_FAMILY_GHOST ||
         fam == PT_MAT_SCENERY_FAMILY_BANSHEE ||
         fam == PT_MAT_SCENERY_FAMILY_WRAITH ||
         fam == PT_MAT_SCENERY_FAMILY_SHADE ||
         fam == PT_MAT_SCENERY_FAMILY_SPIRIT ||
-        fam == PT_MAT_SCENERY_FAMILY_BUMBLEBEE ||
         fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY ||
         fam == PT_MAT_SCENERY_FAMILY_PICKUPS)
-        return 2u;
-    return 3u;
+        return SCENERY_SHADE_BUCKET_VEHICLES_COV;
+    return SCENERY_SHADE_BUCKET_ACTORS_FP;
 }
 
 #endif // SCENERY_DISPATCH_IDS_GLSL
@@ -151,16 +158,20 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 #ifndef SCENERY_DISPATCH_GLSL
 #define SCENERY_DISPATCH_GLSL
 
-#if !defined(SCENERY_DISPATCH_ONLY_TERRAIN) && !defined(SCENERY_DISPATCH_ONLY_VEHICLES) && !defined(SCENERY_DISPATCH_ONLY_ACTORS_FP)
+#if !defined(SCENERY_DISPATCH_ONLY_TERRAIN) && !defined(SCENERY_DISPATCH_ONLY_VEHICLES_UNSC) && !defined(SCENERY_DISPATCH_ONLY_VEHICLES_COV) && !defined(SCENERY_DISPATCH_ONLY_ACTORS_FP)
 #define SCENERY_DISPATCH_HAS_TERRAIN
-#define SCENERY_DISPATCH_HAS_VEHICLES
+#define SCENERY_DISPATCH_HAS_VEHICLES_UNSC
+#define SCENERY_DISPATCH_HAS_VEHICLES_COV
 #define SCENERY_DISPATCH_HAS_ACTORS_FP
 #else
 #ifdef SCENERY_DISPATCH_ONLY_TERRAIN
 #define SCENERY_DISPATCH_HAS_TERRAIN
 #endif
-#ifdef SCENERY_DISPATCH_ONLY_VEHICLES
-#define SCENERY_DISPATCH_HAS_VEHICLES
+#ifdef SCENERY_DISPATCH_ONLY_VEHICLES_UNSC
+#define SCENERY_DISPATCH_HAS_VEHICLES_UNSC
+#endif
+#ifdef SCENERY_DISPATCH_ONLY_VEHICLES_COV
+#define SCENERY_DISPATCH_HAS_VEHICLES_COV
 #endif
 #ifdef SCENERY_DISPATCH_ONLY_ACTORS_FP
 #define SCENERY_DISPATCH_HAS_ACTORS_FP
@@ -187,10 +198,12 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 #include "actor_jackal.glsl"
 #include "actor_human.glsl"
 #endif
-#ifdef SCENERY_DISPATCH_HAS_VEHICLES
+#ifdef SCENERY_DISPATCH_HAS_VEHICLES_UNSC
 #include "vehicle_warthog.glsl"
 #include "vehicle_pelican.glsl"
 #include "vehicle_scorpion.glsl"
+#endif
+#ifdef SCENERY_DISPATCH_HAS_VEHICLES_COV
 #include "scenery_covenant.glsl"
 #include "vehicle_ghost.glsl"
 #include "scenery_pickups.glsl"
@@ -441,7 +454,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         return true;
     }
 #endif
-#ifdef SCENERY_DISPATCH_HAS_VEHICLES
+#ifdef SCENERY_DISPATCH_HAS_VEHICLES_UNSC
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_WARTHOG)
     {
         vec3 p_bind = vec3(0.0);
@@ -549,6 +562,8 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
+#endif
+#ifdef SCENERY_DISPATCH_HAS_VEHICLES_COV
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY)
     {
         vec3 grad_u, grad_v;

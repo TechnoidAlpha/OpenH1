@@ -1,7 +1,7 @@
 // PT_EVAL_SURFACE.GLSL
 //
 // Shared bindless primary surface evaluator used by BOTH #6 Primary-Ray PT and #4 GPU-Driven
-// VisBuf (included by lt/lt2_pt_primary_shade.comp).
+// VisBuf (included by lt/lt2_pt_primary_shade_{fast,terrain,vehicles_unsc,vehicles_cov,actors}.comp).
 //
 // Given (pixel, built_instance_id, prim_id), recovers the triangle's posed vertices, analytical
 // ray-triangle hit + Igehy/Schied ray differentials, delegates all material evaluation to the

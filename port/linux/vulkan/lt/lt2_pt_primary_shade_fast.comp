@@ -7,12 +7,13 @@
 // are completely excluded — dramatically slashing VGPR pressure for 60-95% of 4K pixels.
 //
 // For each 8x8 tile:
-//   - Plain pixels (bucket 0: non-FP, astra_fam == 0, no PBR_MAT_HAS_RELIEF / PBR_MAT_RUBBER_METAL)
+//   - Plain pixels (SCENERY_SHADE_BUCKET_FAST: non-FP, astra_fam == 0, no PBR_MAT_HAS_RELIEF / PBR_MAT_RUBBER_METAL)
 //     are shaded immediately in this high-occupancy fast pass.
 //   - Heavy pixels set their bucket bit in shared s_heavy_mask:
 //       bit 0 -> Bucket 0 (lt2_pt_primary_shade_terrain.comp: TERRAIN/CLIFF/ROCK/FLORA)
-//       bit 1 -> Bucket 1 (lt2_pt_primary_shade_vehicles.comp: vehicles/cov_scenery/pickups)
-//       bit 2 -> Bucket 2 (lt2_pt_primary_shade_actors.comp: FP/actors/relief/catch-all)
+//       bit 1 -> Bucket 1 (lt2_pt_primary_shade_vehicles_unsc.comp: WARTHOG/PELICAN/SCORPION/BUMBLEBEE)
+//       bit 2 -> Bucket 2 (lt2_pt_primary_shade_vehicles_cov.comp: GHOST/BANSHEE/WRAITH/SHADE/SPIRIT/COV_SCENERY/PICKUPS)
+//       bit 3 -> Bucket 3 (lt2_pt_primary_shade_actors.comp: FP/actors/relief/catch-all)
 //   - Lane 0 appends the packed tile coord (wg.x | (wg.y << 16)) to each active bucket's
 //     slice of HeavyTileQueue and monotonically updates HeavyDispatchIndirect.cmd[k].
 
@@ -21,7 +22,7 @@
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_GOOGLE_include_directive : require
 
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS
 #define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
 #define PBR_EVAL_FAST_TIER
@@ -58,7 +59,7 @@ layout(set = 0, binding = 10, std430) writeonly buffer HeavyTileQueue
 } heavy_tiles;
 layout(set = 0, binding = 13, std430) buffer HeavyDispatchIndirect
 {
-    uvec4 cmd[3]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+    uvec4 cmd[4]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
 } heavy_indirect;
 layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {
@@ -114,23 +115,23 @@ uvec2 shade_swizzle_wg(uvec2 wg, uvec2 num_wg)
 uint shade_tile_bucket(uint built_id, uint prim_id, bool is_fp)
 {
     if (is_fp)
-        return 3u;
+        return SCENERY_SHADE_BUCKET_ACTORS_FP;
     if (built_id >= SCENE_INSTANCES_MOST)
-        return 0u;
+        return SCENERY_SHADE_BUCKET_FAST;
     uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
     uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
     uint mesh = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND] & 0xFFFFu;
     if (mesh == 0u || mesh >= PRIMARY_HIT_MESHES)
-        return 0u;
+        return SCENERY_SHADE_BUCKET_FAST;
     uint record = mesh << 2u;
     uint corners_base = table.words[record + 0u];
     uint attributes = table.words[record + 1u];
     uint materials_base = table.words[record + 2u];
     if (corners_base == 0u || attributes == 0u)
-        return 0u;
+        return SCENERY_SHADE_BUCKET_FAST;
     uint tri_count = (attributes - corners_base) / 3u;
     if (prim_id >= tri_count)
-        return 0u;
+        return SCENERY_SHADE_BUCKET_FAST;
     uint mat_word = table.words[materials_base + (prim_id >> 1u)];
     uint mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
     uint hdr = pbr_mat_header(mat_id);
@@ -161,10 +162,10 @@ void main()
                 bool is_fp = (vis.x & 0x80000000u) != 0u;
                 uint built_id = raw_id - 1u;
                 uint b = shade_tile_bucket(built_id, vis.y, is_fp);
-                if (b == 0u)
+                if (b == SCENERY_SHADE_BUCKET_FAST)
                     pt_eval_surface(pixel, built_id, vis.y, false);
                 else
-                    atomicOr(s_heavy_mask, 1u << (b - 1u));
+                    atomicOr(s_heavy_mask, 1u << b);
             }
         }
     }
@@ -175,7 +176,7 @@ void main()
     if (gl_LocalInvocationIndex == 0u && s_heavy_mask != 0u)
     {
         uint packed_wg = (wg.x & 0xFFFFu) | (wg.y << 16u);
-        for (uint k = 0u; k < 3u; k++)
+        for (uint k = 0u; k < 4u; k++)
         {
             if ((s_heavy_mask & (1u << k)) != 0u)
             {

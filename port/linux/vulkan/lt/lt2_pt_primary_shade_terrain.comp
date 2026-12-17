@@ -12,14 +12,13 @@
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_GOOGLE_include_directive : require
 
-#define HIT_TEXTURES 512u
+#define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS
 #define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
 #define SCENERY_DISPATCH_ONLY_TERRAIN
 #define PBR_EVAL_NO_RELIEF
 #define MAX_HEAVY_TILES 262144u
 #define SHADE_BUCKET_INDEX 0u
-#define SHADE_TARGET_BUCKET 1u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -52,7 +51,7 @@ layout(set = 0, binding = 10, std430) readonly buffer HeavyTileQueue
 } heavy_tiles;
 layout(set = 0, binding = 13, std430) readonly buffer HeavyDispatchIndirect
 {
-    uvec4 cmd[3]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+    uvec4 cmd[4]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
 } heavy_indirect;
 layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {
@@ -82,23 +81,23 @@ layout(set = 1, binding = 3, std430) readonly buffer HitSkinnedPrev
 uint shade_tile_bucket(uint built_id, uint prim_id, bool is_fp)
 {
     if (is_fp)
-        return 3u;
+        return SCENERY_SHADE_BUCKET_ACTORS_FP;
     if (built_id >= SCENE_INSTANCES_MOST)
-        return 0u;
+        return SCENERY_SHADE_BUCKET_FAST;
     uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
     uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
     uint mesh = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND] & 0xFFFFu;
     if (mesh == 0u || mesh >= PRIMARY_HIT_MESHES)
-        return 0u;
+        return SCENERY_SHADE_BUCKET_FAST;
     uint record = mesh << 2u;
     uint corners_base = table.words[record + 0u];
     uint attributes = table.words[record + 1u];
     uint materials_base = table.words[record + 2u];
     if (corners_base == 0u || attributes == 0u)
-        return 0u;
+        return SCENERY_SHADE_BUCKET_FAST;
     uint tri_count = (attributes - corners_base) / 3u;
     if (prim_id >= tri_count)
-        return 0u;
+        return SCENERY_SHADE_BUCKET_FAST;
     uint mat_word = table.words[materials_base + (prim_id >> 1u)];
     uint mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
     uint hdr = pbr_mat_header(mat_id);
@@ -130,7 +129,7 @@ void main()
         return;
     bool is_fp = (vis.x & 0x80000000u) != 0u;
     uint built_id = raw_id - 1u;
-    if (shade_tile_bucket(built_id, vis.y, is_fp) != SHADE_TARGET_BUCKET)
+    if (shade_tile_bucket(built_id, vis.y, is_fp) != SHADE_BUCKET_INDEX)
         return;
 
     pt_eval_surface(pixel, built_id, vis.y, false);
