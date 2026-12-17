@@ -523,6 +523,87 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 			*out_profile = prof;
 		return XGPU_SCENERY_FAMILY_JACKAL;
 	}
+	if (strncmp(folded, "characters/marine_armored/shaders/", 34) == 0 ||
+		strncmp(folded, "characters/marine armored/shaders/", 34) == 0)
+	{
+		const char *leaf = folded + 34;
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_HUMAN_R6"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "marine_helmet") == 0 || strcmp(leaf, "marine_helmet_hires") == 0)
+			prof = XGPU_SCENERY_HUMAN_MARINE_HELMET;
+		else if (strcmp(leaf, "marine_hud") == 0 || strcmp(leaf, "marine_helmet_hud_hires") == 0)
+			prof = XGPU_SCENERY_HUMAN_MARINE_HUD;
+		else if (strcmp(leaf, "marine_arms") == 0 || strcmp(leaf, "marine_arms_johnson") == 0)
+			prof = XGPU_SCENERY_HUMAN_MARINE_ARMS;
+		else if (strcmp(leaf, "marine_legs") == 0)
+			prof = XGPU_SCENERY_HUMAN_MARINE_LEGS;
+		else if (strcmp(leaf, "marine_torso") == 0)
+			prof = XGPU_SCENERY_HUMAN_MARINE_TORSO;
+		else if (strncmp(leaf, "face_", 5) == 0)
+			prof = XGPU_SCENERY_HUMAN_FACE;
+		else if (strncmp(leaf, "eyes_", 5) == 0)
+			prof = XGPU_SCENERY_HUMAN_EYES;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_HUMAN;
+	}
+	if (strncmp(folded, "characters/marine/shaders/", 26) == 0)
+	{
+		const char *leaf = folded + 26;
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_HUMAN_R6"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "marine_body") == 0 || strcmp(leaf, "marine_body johnson") == 0 ||
+			strcmp(leaf, "marine_body_johnson") == 0)
+			prof = XGPU_SCENERY_HUMAN_FIELD_BODY;
+		else if (strcmp(leaf, "marine_hats") == 0)
+			prof = XGPU_SCENERY_HUMAN_FIELD_HAT;
+		else if (strncmp(leaf, "face_", 5) == 0)
+			prof = XGPU_SCENERY_HUMAN_FACE;
+		else if (strncmp(leaf, "eyes_", 5) == 0)
+			prof = XGPU_SCENERY_HUMAN_EYES;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_HUMAN;
+	}
+	if (strncmp(folded, "characters/crewman/shaders/", 27) == 0)
+	{
+		const char *leaf = folded + 27;
+
+		if (!scenery_env_enabled("HALO_ACTOR_HUMAN_R6"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "crewman_body") == 0 || strcmp(leaf, "crewman_body_flesh") == 0)
+		{
+			if (out_profile)
+				*out_profile = XGPU_SCENERY_HUMAN_CREW_BODY;
+			return XGPU_SCENERY_FAMILY_HUMAN;
+		}
+		return XGPU_SCENERY_FAMILY_NONE;
+	}
+	if (strncmp(folded, "characters/pilot/shaders/", 25) == 0)
+	{
+		const char *leaf = folded + 25;
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_HUMAN_R6"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "pilot_body") == 0)
+			prof = XGPU_SCENERY_HUMAN_PILOT_BODY;
+		else if (strcmp(leaf, "teeth pilot") == 0 || strcmp(leaf, "teeth_pilot") == 0)
+			prof = XGPU_SCENERY_HUMAN_TEETH;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_HUMAN;
+	}
 	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))

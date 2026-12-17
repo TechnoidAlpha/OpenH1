@@ -97,6 +97,9 @@
 #ifndef PT_MAT_SCENERY_FAMILY_BUMBLEBEE
 #define PT_MAT_SCENERY_FAMILY_BUMBLEBEE   22u
 #endif
+#ifndef PT_MAT_SCENERY_FAMILY_HUMAN
+#define PT_MAT_SCENERY_FAMILY_HUMAN       23u
+#endif
 
 // ---------- Study PBR shader includes (single source of truth)
 
@@ -122,6 +125,7 @@
 #include "vehicle_banshee.glsl"
 #include "vehicle_wraith.glsl"
 #include "vehicle_shade.glsl"
+#include "actor_human.glsl"
 
 // ---------- Unified input/output structs
 
@@ -598,6 +602,28 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         shade_pbr_eval(s.quality, s.sc_prof, s.has_local, sh_lp, sh_l2w,
             s.face_n, s.shaded_n, s.view_dir, sh_T, sh_B, s.uv,
             sh_b0, sh_b2, s.emission, sh_bevel,
+            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
+        return true;
+    }
+    else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_HUMAN)
+    {
+        vec3 grad_u, grad_v;
+        if (s.has_derivs)
+        {
+            human_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
+        }
+        else
+        {
+            grad_u = s.tbn_t;
+            grad_v = s.tbn_b;
+        }
+        vec3 hm_b0 = s.is_secondary ? pow(max(s.diffuse, vec3(0.0)), vec3(1.0 / 2.2)) : s.b0.rgb;
+        vec3 hm_b2 = s.is_secondary
+            ? vec3(clamp(s.b2_mask, 0.0, 1.0), any(greaterThan(s.emission, vec3(0.01))) ? 0.65 : 0.0, 0.0)
+            : s.b2.rgb;
+        human_pbr_eval(s.sc_prof, s.quality, s.uv, s.dux, s.duy,
+            s.raw_diffuse, hm_b0, hm_b2, s.emission,
+            s.face_n, s.shaded_n, grad_u, grad_v,
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }

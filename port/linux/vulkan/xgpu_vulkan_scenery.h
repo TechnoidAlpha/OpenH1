@@ -46,6 +46,7 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_SHADE        20u
 #define XGPU_SCENERY_FAMILY_SPIRIT       21u
 #define XGPU_SCENERY_FAMILY_BUMBLEBEE    22u
+#define XGPU_SCENERY_FAMILY_HUMAN        23u
 
 /* Rock biome profiles (matching lt/scenery_rock.glsl) */
 #define XGPU_SCENERY_ROCK_BEACH          0u
@@ -145,6 +146,20 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_SHADE_BASE             0u
 #define XGPU_SCENERY_SHADE_WEAPON           1u
 #define XGPU_SCENERY_SHADE_BEAM             2u
+
+/* UNSC Human character R6/Crew-R4/Pilot-R4 profiles (family 23u, lt/actor_human.glsl) */
+#define XGPU_SCENERY_HUMAN_MARINE_HELMET    0u
+#define XGPU_SCENERY_HUMAN_MARINE_HUD       1u
+#define XGPU_SCENERY_HUMAN_MARINE_ARMS      2u
+#define XGPU_SCENERY_HUMAN_MARINE_LEGS      3u
+#define XGPU_SCENERY_HUMAN_MARINE_TORSO     4u
+#define XGPU_SCENERY_HUMAN_FIELD_BODY       5u
+#define XGPU_SCENERY_HUMAN_FIELD_HAT        6u
+#define XGPU_SCENERY_HUMAN_CREW_BODY        7u
+#define XGPU_SCENERY_HUMAN_PILOT_BODY       8u
+#define XGPU_SCENERY_HUMAN_FACE             9u
+#define XGPU_SCENERY_HUMAN_EYES             10u
+#define XGPU_SCENERY_HUMAN_TEETH            11u
 
 /* Standalone double-precision port of tools/rock_study/contact.py::contact().
  * rock_tris_xyz:   rock_tri_count * 9 floats (world-space triangles)
