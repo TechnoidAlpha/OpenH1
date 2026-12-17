@@ -12089,14 +12089,25 @@ static void rt_terrain_decode_base_textures(void)
 				}
 				if (decoded)
 				{
+					uint8_t a_min = 255u, a_max = 0u;
+					unsigned long grass_px = 0ul;
+
 					for (p = 0ul; p < px_count; p++)
 					{
 						DWORD v = bgra[p];
+						uint8_t a = (uint8_t)((v >> 24) & 0xFFu);
 						rgba[p * 4u + 0u] = (uint8_t)((v >> 16) & 0xFFu);
 						rgba[p * 4u + 1u] = (uint8_t)((v >> 8) & 0xFFu);
 						rgba[p * 4u + 2u] = (uint8_t)(v & 0xFFu);
-						rgba[p * 4u + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+						rgba[p * 4u + 3u] = a;
+						if (a < a_min) a_min = a;
+						if (a > a_max) a_max = a;
+						if (a < 180u) grass_px++;
 					}
+					host_logf(HOST_LOG_INFO,
+						"vulkan: terrain base tex decoded mat=%u slot=%u %lux%lu blend=%d a=[%u..%u] grass_px=%.1f%%",
+						mat, slot, w, h, has_blend_a, a_min, a_max,
+						px_count ? (100.0 * (double)grass_px / (double)px_count) : 0.0);
 					xgpu_vulkan_terrain_set_base_tex(mat, rgba, (uint32_t)w, (uint32_t)h, has_blend_a);
 				}
 			}
@@ -12105,14 +12116,19 @@ static void rt_terrain_decode_base_textures(void)
 		}
 		else if (stage->source == XGPU_STREAM_SOURCE_IMAGE &&
 			stage->resource_format != XGPU_STREAM_IMAGE_TEXELS &&
-			stage->width > 0u && stage->height > 0u && stage->width <= 512u && stage->height <= 512u)
+			stage->width > 0u && stage->height > 0u && stage->width <= 1024u && stage->height <= 1024u)
 		{
 			uint64_t bytes = (uint64_t)stage->width * (uint64_t)stage->height * 4u;
 			if (stage->data && bytes <= 0xffffffffu && rt_terrain_guest_readable(stage->data, (uint32_t)bytes))
 			{
 				const uint8_t *src = (const uint8_t *)host_pointer(stage->data);
 				if (src)
+				{
+					host_logf(HOST_LOG_INFO,
+						"vulkan: terrain base img decoded mat=%u slot=%u %ux%u blend=%d",
+						mat, slot, stage->width, stage->height, has_blend_a);
 					xgpu_vulkan_terrain_set_base_tex(mat, src, stage->width, stage->height, has_blend_a);
+				}
 			}
 		}
 	}
@@ -12320,6 +12336,16 @@ static void rt_terrain_update_clutter(void)
 	rt.clutter_version++;
 
 	xgpu_vulkan_terrain_publish_instances(base_word, proto_first, proto_count, inst_count, biome);
+	{
+		uint32_t g_n = proto_count[0] + proto_count[1] + proto_count[2] + proto_count[3] + proto_count[4] + proto_count[5];
+		uint32_t s_n = proto_count[6] + proto_count[7] + proto_count[8] + proto_count[9];
+		uint32_t sh_n = proto_count[10] + proto_count[11];
+		uint32_t st_tint = s_n ? rt.clutter_insts[proto_first[6] + (proto_count[6] ? 0u : proto_count[7] ? proto_first[7] - proto_first[6] : 0u)].packed_tint : 0u;
+		host_logf(HOST_LOG_INFO,
+			"vulkan: terrain clutter scatter biome=%u total=%u (grass=%u stone=%u shell=%u) st_tint=0x%08x eye=(%.2f,%.2f,%.2f)",
+			biome, inst_count, g_n, s_n, sh_n, st_tint,
+			(double)rt.eye[0], (double)rt.eye[1], (double)rt.eye[2]);
+	}
 
 	rt.instances_serial++;
 	rt.given_new = 1;
@@ -12672,6 +12698,11 @@ int xgpu_vulkan_rt_build(void)
 			memcpy(inst.transform, ci->xform, sizeof(inst.transform));
 			if (rt_instance_of(&inst, &rt.instances_now[count]))
 			{
+				/* Closed CCW stone/shell prototypes (6..11) must be 1-sided in RT so sun shadow rays
+				 * starting on convex stone facets never self-intersect their own backfaces!
+				 * Thin grass blades (0..5) keep TRIANGLE_FACING_CULL_DISABLE for two-sided shadows. */
+				if (proto_id >= 6u)
+					rt.instances_now[count].flags &= ~(uint32_t)VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
 				rt.clutter_built[rt.clutter_built_count] = count;
 				rt.clutter_built_src[rt.clutter_built_count] = index;
 				rt.clutter_built_count++;

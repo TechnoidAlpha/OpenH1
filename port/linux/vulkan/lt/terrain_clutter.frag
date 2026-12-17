@@ -97,13 +97,31 @@ void main()
         if (dot(raw_face, V) < 0.0)
             raw_face = -raw_face;
     }
+    else
+    {
+        // Closed CCW stones/shells: compute true geometric triangle face normal for shadow-ray origin bias
+        // so smooth vertex normals leaning across facet ridges never launch sun shadow rays back into the stone.
+        vec3 dpx = dFdx(v_world_pos);
+        vec3 dpy = dFdy(v_world_pos);
+        vec3 gfn = cross(dpx, dpy);
+        float g2 = dot(gfn, gfn);
+        if (g2 > 1.0e-18)
+        {
+            gfn *= inversesqrt(g2);
+            if (dot(gfn, n_in) < 0.0)
+                gfn = -gfn;
+            raw_face = gfn;
+        }
+    }
 
     vec3 face = raw_face;
     float fv = dot(face, V);
     if (fv < 0.0)
         face = is_grass ? -face : normalize(face + V * (0.04 - fv));
 
-    vec3 n = face;
+    vec3 n = is_grass ? face : n_in;
+    if (dot(n, face) < 0.0)
+        n = face;
     float nv = dot(n, V);
     if (nv < 0.06)
         n = normalize(n + V * (0.06 - nv));
