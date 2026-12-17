@@ -1182,10 +1182,11 @@ static void glassed_ai_fight_end(
 		glassed_ai.fight_second, glassed_ai.marines_config->start_radius, near);
 }
 
-/* the ground under a point, from high above (FALSE for none) */
+/* the ground under a point, from a height down (FALSE for none) */
 static boolean glassed_ai_ground(
 	real x,
 	real y,
+	real height,
 	real_point3d *point)
 {
 	struct collision_result collision;
@@ -1194,7 +1195,7 @@ static boolean glassed_ai_ground(
 
 	top.x = x;
 	top.y = y;
-	top.z = 100.0f;
+	top.z = height;
 	down.i = 0.0f;
 	down.j = 0.0f;
 	down.k = -200.0f;
@@ -1358,16 +1359,19 @@ static void glassed_ai_marines_test_second(
 
 		if (glassed_ai_absolute(iterator.datum_index) != test->slot)
 			continue;
-		if (!glassed_ai_player_on_ground(iterator.datum_index, player, &origin))
+		if (!glassed_ai_living_player_unit(player))
 			return;
-		if (!network_game_distributed_client() && glassed_ai.marines_placed)
+		/* (the host stands a player on the ground; a client knows no
+		player's drop and stands none) */
+		if (!network_game_distributed_client() && glassed_ai.marines_placed &&
+			glassed_ai_player_on_ground(iterator.datum_index, player, &origin))
 		{
 			if (second >= test->watch_second && second < test->step_second)
 			{
 				short awake[2], count[2];
 
 				if (glassed_ai_ground(glassed_ai.middle.x - (radius + GLASSED_AI_TEST_WATCH_OUTSIDE), glassed_ai.middle.y,
-					&point) && glassed_ai_test_stand(player, &point) && !glassed_ai.test_watch_told)
+					100.0f, &point) && glassed_ai_test_stand(player, &point) && !glassed_ai.test_watch_told)
 				{
 					platform_log("glassed ai: t%ld the test stands player %ld at (%.2f %.2f %.2f), %.1f from the middle,"
 						" outside the radius", royale_match_time(), test->slot, point.x, point.y, point.z,
@@ -1384,7 +1388,8 @@ static void glassed_ai_marines_test_second(
 				}
 			}
 			if (second >= test->step_second && !glassed_ai.test_stepped &&
-				glassed_ai_ground(glassed_ai.middle.x - (radius - GLASSED_AI_TEST_STEP_INSIDE), glassed_ai.middle.y, &point))
+				glassed_ai_ground(glassed_ai.middle.x - (radius - GLASSED_AI_TEST_STEP_INSIDE), glassed_ai.middle.y, 100.0f,
+					&point))
 			{
 				glassed_ai.test_stepped = TRUE;
 				glassed_ai_test_stand(player, &point);
@@ -1399,7 +1404,9 @@ static void glassed_ai_marines_test_second(
 				{
 					object_get_origin(marine, &point);
 					point.x -= 3.0f;
-					if (glassed_ai_ground(point.x, point.y, &point))
+					/* (from just above the Marine: not onto the wreck or a
+					rock above it) */
+					if (glassed_ai_ground(point.x, point.y, point.z + 2.0f, &point))
 					{
 						glassed_ai_test_stand(player, &point);
 						platform_log("glassed ai: t%ld the test stands player %ld beside Marine unit %ld, at (%.2f %.2f"
