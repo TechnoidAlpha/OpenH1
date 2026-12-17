@@ -34,6 +34,7 @@ Stage 3 primary visibility & shared bindless surface evaluation:
 #define PRIM_POOL_SETS 16
 #define PRIM_DS_VIEWS 8
 #define PRIM_DROPPED_MOST 32
+#define PRIM_HEAVY_TILES_MAX 262144u /* 8x8 tiles: 1 MB SSBO, covers up to 5K+ (4K = 129,600 tiles) */
 
 #define PRIM_FUNCTIONS(F) \
 	F(vkCreateDescriptorSetLayout) F(vkDestroyDescriptorSetLayout) \
@@ -43,7 +44,7 @@ Stage 3 primary visibility & shared bindless surface evaluation:
 	F(vkCreateComputePipelines) F(vkCreateGraphicsPipelines) F(vkDestroyPipeline) \
 	F(vkCreateImageView) F(vkDestroyImageView) \
 	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkCmdPushConstants) \
-	F(vkCmdDispatch) F(vkCmdFillBuffer) F(vkCmdPipelineBarrier) \
+	F(vkCmdDispatch) F(vkCmdDispatchIndirect) F(vkCmdFillBuffer) F(vkCmdUpdateBuffer) F(vkCmdPipelineBarrier) \
 	F(vkCmdBeginRendering) F(vkCmdEndRendering) F(vkCmdSetViewport) F(vkCmdSetScissor) F(vkCmdDraw)
 
 /* Matches PrimaryUniforms (std140) in lt2_pt_primary_{trace,shade}.comp, lt2_primary_depth.frag,
@@ -105,6 +106,9 @@ static struct
 	unsigned reloads_seen;
 	VkPipeline pipe_trace;
 	VkPipeline pipe_shade;
+	VkPipeline pipe_shade_fast;
+	VkPipeline pipe_shade_heavy;
+	int shade_2tier_failed;
 	VkPipeline pipe_cull;
 	VkPipeline pipe_depth;
 	VkFormat pipe_depth_fmt;
@@ -135,11 +139,26 @@ static struct
 	struct xgpu_vulkan_image *dummy_spec;
 	struct xgpu_vulkan_buffer *indirect_buf;
 	struct xgpu_vulkan_buffer *count_buf;
-	struct xgpu_vulkan_buffer *blank_relief_buf;
-	struct xgpu_vulkan_buffer *blank_pt_mat_buf;
+	struct xgpu_vulkan_buffer *heavy_tile_buf;
+	struct xgpu_vulkan_buffer *heavy_indirect_buf;
 	struct xgpu_vulkan_buffer *blank_pbr_mat_buf;
 	int logged_mode;
 } prim;
+
+static int prim_2tier_enabled(void)
+{
+	static unsigned seen;
+	static int enabled = 1;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	{
+		const char *env = getenv("HALO_PT_VISBUF_2TIER");
+
+		enabled = !(env && !strcmp(env, "0"));
+		prim.logged_mode = 0;
+	}
+	return enabled;
+}
 
 int xgpu_vulkan_lt2_primary_mode(void)
 {
@@ -151,12 +170,12 @@ int xgpu_vulkan_lt2_primary_mode(void)
 		const char *visbuf = getenv("HALO_PT_VISBUF");
 		const char *primary = getenv("HALO_PT_PRIMARY_RAYS");
 
-		if (visbuf && !strcmp(visbuf, "1"))
-			mode = 2;
-		else if (primary && !strcmp(primary, "1"))
+		if (visbuf && !strcmp(visbuf, "0"))
+			mode = (primary && !strcmp(primary, "1")) ? 1 : 0;
+		else if (primary && !strcmp(primary, "1") && !(visbuf && !strcmp(visbuf, "1")))
 			mode = 1;
 		else
-			mode = 0;
+			mode = 2;
 		prim.logged_mode = 0;
 	}
 	return xgpu_vulkan_lt_mode() ? mode : 0;
@@ -253,7 +272,7 @@ static int prim_init(void)
 	bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 	bindings[9].descriptorCount = 1;
 	bindings[9].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-	/* 10..14: storage buffers (relief_buf, indirect_buf, count_buf, pt_mat_buf, pbr_mat_buf) */
+	/* 10..14: storage buffers (heavy_tile_buf, indirect_buf, count_buf, heavy_indirect_buf, pbr_mat_buf) */
 	for (k = 10; k <= 14; k++)
 	{
 		bindings[k].binding = (uint32_t)k;
@@ -308,8 +327,8 @@ static int prim_init(void)
 
 	prim.indirect_buf = xgpu_vulkan_buffer_create_device(4u * SCENE_INSTANCES_MOST * 16u);
 	prim.count_buf = xgpu_vulkan_buffer_create_device(16u);
-	prim.blank_relief_buf = xgpu_vulkan_buffer_create_device(4096u * 16u);
-	prim.blank_pt_mat_buf = xgpu_vulkan_buffer_create_device(4096u * 16u * 4u);
+	prim.heavy_tile_buf = xgpu_vulkan_buffer_create_device(PRIM_HEAVY_TILES_MAX * (uint32_t)sizeof(uint32_t));
+	prim.heavy_indirect_buf = xgpu_vulkan_buffer_create_device(16u);
 	prim.blank_pbr_mat_buf = xgpu_vulkan_buffer_create_device(PBR_MATERIALS_MAX * PBR_MATERIAL_BYTES);
 	memset(&dummy_desc, 0, sizeof(dummy_desc));
 	dummy_desc.type = XGPU_VULKAN_IMAGE_2D;
@@ -320,8 +339,8 @@ static int prim_init(void)
 	dummy_desc.depth_or_layers = 1;
 	dummy_desc.levels = 1;
 	prim.dummy_spec = xgpu_vulkan_image_create(&dummy_desc);
-	if (!prim.indirect_buf || !prim.count_buf || !prim.blank_relief_buf ||
-		!prim.blank_pt_mat_buf || !prim.blank_pbr_mat_buf || !prim.dummy_spec)
+	if (!prim.indirect_buf || !prim.count_buf || !prim.heavy_tile_buf ||
+		!prim.heavy_indirect_buf || !prim.blank_pbr_mat_buf || !prim.dummy_spec)
 		return 0;
 
 	prim.reloads_seen = xgpu_vulkan_lt_shaders_reloads();
@@ -652,6 +671,9 @@ static void prim_check_reloads(void)
 	prim.reloads_seen = reloads;
 	prim_drop_pipeline(&prim.pipe_trace);
 	prim_drop_pipeline(&prim.pipe_shade);
+	prim_drop_pipeline(&prim.pipe_shade_fast);
+	prim_drop_pipeline(&prim.pipe_shade_heavy);
+	prim.shade_2tier_failed = 0;
 	prim_drop_pipeline(&prim.pipe_cull);
 	prim_drop_pipeline(&prim.pipe_depth);
 	prim_drop_visbuf_pipelines();
@@ -798,6 +820,36 @@ static void prim_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, Vk
 	prim.vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 
+static void prim_dispatch_shade(VkCommandBuffer cmd, const VkDescriptorSet sets[2],
+	uint32_t tiles_x, uint32_t tiles_y, int use_2tier)
+{
+	prim.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipeline_layout, 0, 2, sets, 0, NULL);
+	if (use_2tier)
+	{
+		static const uint32_t init_indirect[4] = { 0u, 1u, 1u, 0u };
+		VkBuffer heavy_indirect_vk = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
+
+		prim.vkCmdUpdateBuffer(cmd, heavy_indirect_vk, 0, sizeof(init_indirect), init_indirect);
+		prim_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipe_shade_fast);
+		prim.vkCmdDispatch(cmd, tiles_x, tiles_y, 1u);
+
+		prim_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+			VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipe_shade_heavy);
+		prim.vkCmdDispatchIndirect(cmd, heavy_indirect_vk, 0);
+	}
+	else
+	{
+		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipe_shade);
+		prim.vkCmdDispatch(cmd, tiles_x, tiles_y, 1u);
+	}
+}
+
 static float prim_dot3(const float a[4], const float b[4])
 {
 	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -853,7 +905,22 @@ void xgpu_vulkan_lt2_primary_prepare(void)
 	if (!mode || !prim_init())
 		return;
 	prim_check_reloads();
-	if (!prim.pipe_shade)
+	if (prim_2tier_enabled() && !prim.shade_2tier_failed)
+	{
+		if (!prim.pipe_shade_fast)
+		{
+			prim.pipe_shade_fast = prim_make_compute("lt2_pt_primary_shade_fast.comp");
+			xgpu_vulkan_preparation_serve();
+		}
+		if (!prim.pipe_shade_heavy)
+		{
+			prim.pipe_shade_heavy = prim_make_compute("lt2_pt_primary_shade_heavy.comp");
+			xgpu_vulkan_preparation_serve();
+		}
+		if (!prim.pipe_shade_fast || !prim.pipe_shade_heavy)
+			prim.shade_2tier_failed = 1;
+	}
+	if ((!prim_2tier_enabled() || prim.shade_2tier_failed) && !prim.pipe_shade)
 	{
 		prim.pipe_shade = prim_make_compute("lt2_pt_primary_shade.comp");
 		xgpu_vulkan_preparation_serve();
@@ -913,15 +980,15 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 		xgpu_vulkan_lt2_buffer_free(prim.count_buf);
 		prim.count_buf = NULL;
 	}
-	if (prim.blank_relief_buf)
+	if (prim.heavy_tile_buf)
 	{
-		xgpu_vulkan_lt2_buffer_free(prim.blank_relief_buf);
-		prim.blank_relief_buf = NULL;
+		xgpu_vulkan_lt2_buffer_free(prim.heavy_tile_buf);
+		prim.heavy_tile_buf = NULL;
 	}
-	if (prim.blank_pt_mat_buf)
+	if (prim.heavy_indirect_buf)
 	{
-		xgpu_vulkan_lt2_buffer_free(prim.blank_pt_mat_buf);
-		prim.blank_pt_mat_buf = NULL;
+		xgpu_vulkan_lt2_buffer_free(prim.heavy_indirect_buf);
+		prim.heavy_indirect_buf = NULL;
 	}
 	if (prim.blank_pbr_mat_buf)
 	{
@@ -934,6 +1001,8 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 		{
 			if (prim.pipe_trace) prim.vkDestroyPipeline(prim.device, prim.pipe_trace, NULL);
 			if (prim.pipe_shade) prim.vkDestroyPipeline(prim.device, prim.pipe_shade, NULL);
+			if (prim.pipe_shade_fast) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_fast, NULL);
+			if (prim.pipe_shade_heavy) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_heavy, NULL);
 			if (prim.pipe_cull) prim.vkDestroyPipeline(prim.device, prim.pipe_cull, NULL);
 			if (prim.pipe_depth) prim.vkDestroyPipeline(prim.device, prim.pipe_depth, NULL);
 			if (prim.pipe_visbuf_opaque_bsp) prim.vkDestroyPipeline(prim.device, prim.pipe_visbuf_opaque_bsp, NULL);
@@ -974,8 +1043,6 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	VkImageView ds_view;
 	struct xgpu_vulkan_image *visbuf;
 	struct xgpu_vulkan_image *spec_img;
-	struct xgpu_vulkan_buffer *relief_buf;
-	struct xgpu_vulkan_buffer *pt_mat_buf;
 	struct xgpu_vulkan_buffer *pbr_mat_buf;
 	struct xgpu_vulkan_range u_range;
 	struct primary_uniforms *u;
@@ -983,10 +1050,10 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	float vk_rows[4][4], fp_vk_rows[4][4];
 	float near_z, far_z, vp_min_z, vp_max_z;
 	float fp_near_z = 0.0f, fp_far_z = 1.0f, fp_vp_min_z = 0.0f, fp_vp_max_z = 1.0f;
-	uint32_t built_count, width, height, rect_w, rect_h;
+	uint32_t built_count, width, height, rect_w, rect_h, tiles_x, tiles_y;
 	uint32_t scene_at, scene_copy, scene_inst_base, scene_prev_base, struct_mesh;
 	uint32_t pt_flags;
-	int fp_active;
+	int fp_active, use_2tier;
 	int32_t x0, y0, x1, y1;
 	struct xgpu_vulkan_image *read_imgs[3];
 	struct xgpu_vulkan_image *written_imgs[7];
@@ -1033,6 +1100,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		return 0;
 	rect_w = (uint32_t)(x1 - x0);
 	rect_h = (uint32_t)(y1 - y0);
+	tiles_x = (rect_w + 7u) / 8u;
+	tiles_y = (rect_h + 7u) / 8u;
 
 	prim_check_reloads();
 	depth_fmt = xgpu_vulkan_image_format(params->depth);
@@ -1044,10 +1113,26 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	if (!visbuf)
 		return 0;
 
-	if (!prim.pipe_shade)
-		prim.pipe_shade = prim_make_compute("lt2_pt_primary_shade.comp");
-	if (!prim.pipe_shade)
-		return 0;
+	use_2tier = 0;
+	if (prim_2tier_enabled() && !prim.shade_2tier_failed &&
+		(uint64_t)tiles_x * (uint64_t)tiles_y <= (uint64_t)PRIM_HEAVY_TILES_MAX)
+	{
+		if (!prim.pipe_shade_fast)
+			prim.pipe_shade_fast = prim_make_compute("lt2_pt_primary_shade_fast.comp");
+		if (!prim.pipe_shade_heavy)
+			prim.pipe_shade_heavy = prim_make_compute("lt2_pt_primary_shade_heavy.comp");
+		if (prim.pipe_shade_fast && prim.pipe_shade_heavy)
+			use_2tier = 1;
+		else
+			prim.shade_2tier_failed = 1;
+	}
+	if (!use_2tier)
+	{
+		if (!prim.pipe_shade)
+			prim.pipe_shade = prim_make_compute("lt2_pt_primary_shade.comp");
+		if (!prim.pipe_shade)
+			return 0;
+	}
 
 	if (mode == 1)
 	{
@@ -1071,14 +1156,15 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	}
 
 	fp_active = (mode == 2 && params->fp_valid);
-	log_tag = mode | (params->pt_native ? 4 : 0) | (fp_active ? 8 : 0);
+	log_tag = mode | (params->pt_native ? 4 : 0) | (fp_active ? 8 : 0) | (use_2tier ? 16 : 0);
 	if (prim.logged_mode != log_tag)
 	{
 		prim.logged_mode = log_tag;
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s%s%s active (%ux%u, %u instances)",
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s%s%s%s active (%ux%u, %u instances)",
 			mode == 2 ? "GPU-driven VisBuf (HALO_PT_VISBUF=1)" : "Primary-Ray PT (HALO_PT_PRIMARY_RAYS=1)",
 			params->pt_native ? " [PT-native]" : "",
 			fp_active ? " [FP-VisBuf]" : "",
+			use_2tier ? " [2-Tier]" : "",
 			rect_w, rect_h, built_count);
 	}
 
@@ -1194,12 +1280,6 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	if (!set0)
 		return 0;
 
-	relief_buf = xgpu_vulkan_lt2_materials_relief_buffer();
-	if (!relief_buf)
-		relief_buf = prim.blank_relief_buf;
-	pt_mat_buf = xgpu_vulkan_lt2_materials_buffer();
-	if (!pt_mat_buf)
-		pt_mat_buf = prim.blank_pt_mat_buf;
 	pbr_mat_buf = xgpu_vulkan_lt2_materials_pbr_buffer();
 	if (!pbr_mat_buf)
 		pbr_mat_buf = prim.blank_pbr_mat_buf;
@@ -1208,7 +1288,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	buf_info[0].buffer = u_range.buffer;
 	buf_info[0].offset = u_range.offset;
 	buf_info[0].range = sizeof(struct primary_uniforms);
-	buf_info[1].buffer = xgpu_vulkan_buffer_handle(relief_buf);
+	buf_info[1].buffer = xgpu_vulkan_buffer_handle(prim.heavy_tile_buf);
 	buf_info[1].offset = 0;
 	buf_info[1].range = VK_WHOLE_SIZE;
 	buf_info[2].buffer = xgpu_vulkan_buffer_handle(prim.indirect_buf);
@@ -1217,7 +1297,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	buf_info[3].buffer = xgpu_vulkan_buffer_handle(prim.count_buf);
 	buf_info[3].offset = 0;
 	buf_info[3].range = VK_WHOLE_SIZE;
-	buf_info[4].buffer = xgpu_vulkan_buffer_handle(pt_mat_buf);
+	buf_info[4].buffer = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
 	buf_info[4].offset = 0;
 	buf_info[4].range = VK_WHOLE_SIZE;
 	buf_info[5].buffer = xgpu_vulkan_buffer_handle(pbr_mat_buf);
@@ -1308,14 +1388,13 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		/* 1. Trace primary camera rays -> RG32_UINT visbuf */
 		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipe_trace);
 		prim.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipeline_layout, 0, 2, sets, 0, NULL);
-		prim.vkCmdDispatch(cmd, (rect_w + 7u) / 8u, (rect_h + 7u) / 8u, 1u);
+		prim.vkCmdDispatch(cmd, tiles_x, tiles_y, 1u);
 
 		prim_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 
-		/* 2. Unified VisBuf decoder -> 5 G-buffer targets */
-		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipe_shade);
-		prim.vkCmdDispatch(cmd, (rect_w + 7u) / 8u, (rect_h + 7u) / 8u, 1u);
+		/* 2. Unified VisBuf decoder -> 5 G-buffer targets (2-tier fast/heavy or fallback megakernel) */
+		prim_dispatch_shade(cmd, sets, tiles_x, tiles_y, use_2tier);
 
 		prim_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1498,10 +1577,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 
-		/* 3. Unified VisBuf decoder -> G-buffer targets (handles both world and FP pixels) */
-		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipe_shade);
-		prim.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipeline_layout, 0, 2, sets, 0, NULL);
-		prim.vkCmdDispatch(cmd, (rect_w + 7u) / 8u, (rect_h + 7u) / 8u, 1u);
+		/* 3. Unified VisBuf decoder -> G-buffer targets (2-tier fast/heavy or fallback megakernel) */
+		prim_dispatch_shade(cmd, sets, tiles_x, tiles_y, use_2tier);
 
 		/* 4. Mode 2 GPU-indirect 3D terrain micro-clutter directly into PT-native G-buffer + depth
 		 * (before deferred sky so horizon grass also contributes to Early-Z sky rejection) */

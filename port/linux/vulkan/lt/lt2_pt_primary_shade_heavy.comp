@@ -1,0 +1,133 @@
+// LT2_PT_PRIMARY_SHADE_HEAVY.COMP
+//
+// Wave 3E: 2-Tier Tile-Classified Primary Compute Shade (Heavy Tier).
+//
+// Dispatched via vkCmdDispatchIndirect strictly over 8x8 tiles queued by
+// lt2_pt_primary_shade_fast.comp that contain at least one heavy pixel (FP weapon,
+// Astra procedural scenery / terrain / cliff, or relief / rubber-metal material).
+// Re-tests the exact same predicate per pixel so plain pixels in mixed tiles are
+// never shaded twice.
+
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+
+#define HIT_TEXTURES 512u
+#define MATERIAL_NO_HITS
+#define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
+#define MAX_HEAVY_TILES 262144u
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
+{
+    vec4 camera[4];
+    ivec4 corners;
+    ivec4 rectangle;
+    uvec4 scene_at;
+    vec4 world_to_clip[4];
+    vec4 prev_world_to_clip[4];
+    vec4 frustum[6];
+    vec4 depth_motion;
+    uvec4 counts;
+    vec4 fp_camera[4];
+    vec4 fp_world_to_clip[4];
+    vec4 fp_prev_world_to_clip[4];
+    vec4 fp_depth_range;
+} primary_u;
+
+layout(set = 0, binding = 2, rgba32ui) uniform writeonly uimage2D out_inputs;
+layout(set = 0, binding = 3, rgba32ui) uniform writeonly uimage2D out_guides;
+layout(set = 0, binding = 4) uniform writeonly image2D out_diffuse;
+layout(set = 0, binding = 5) uniform writeonly image2D out_specular;
+layout(set = 0, binding = 6) uniform writeonly image2D out_emission;
+layout(set = 0, binding = 9) uniform utexture2D in_visbuf;
+layout(set = 0, binding = 10, std430) readonly buffer HeavyTileQueue
+{
+    uint tiles[];
+} heavy_tiles;
+layout(set = 0, binding = 13, std430) readonly buffer HeavyDispatchIndirect
+{
+    uvec4 cmd; // x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+} heavy_indirect;
+layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
+{
+    uint words[];
+} pbr_mat_buf;
+
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+layout(set = 1, binding = 1) uniform sampler2D hit_textures[HIT_TEXTURES];
+layout(set = 1, binding = 2, std430) readonly buffer HitSkinned
+{
+    uint words[];
+} hit_skinned;
+layout(set = 1, binding = 3, std430) readonly buffer HitSkinnedPrev
+{
+    uint words[];
+} hit_skinned_prev;
+
+#define PBR_MAT_WORD(mat_id, w) (pbr_mat_buf.words[((mat_id) << 5u) + (w)])
+
+#include "camera.glsl"
+#include "material.glsl"
+#include "pt_eval_surface.glsl"
+
+bool shade_is_heavy(uint built_id, uint prim_id, bool is_fp)
+{
+    if (is_fp)
+        return true;
+    if (built_id >= SCENE_INSTANCES_MOST)
+        return false;
+    uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
+    uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
+    uint mesh = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND] & 0xFFFFu;
+    if (mesh == 0u || mesh >= PRIMARY_HIT_MESHES)
+        return false;
+    uint record = mesh << 2u;
+    uint corners_base = table.words[record + 0u];
+    uint attributes = table.words[record + 1u];
+    uint materials_base = table.words[record + 2u];
+    if (corners_base == 0u || attributes == 0u)
+        return false;
+    uint tri_count = (attributes - corners_base) / 3u;
+    if (prim_id >= tri_count)
+        return false;
+    uint mat_word = table.words[materials_base + (prim_id >> 1u)];
+    uint mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
+    uint hdr = pbr_mat_header(mat_id);
+    uint flags = pbr_mat_flags(mat_id);
+    return (((hdr >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK) != 0u) ||
+           ((flags & (PBR_MAT_HAS_RELIEF | PBR_MAT_RUBBER_METAL)) != 0u);
+}
+
+void main()
+{
+    uint tile_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+    uint tile_count = min(heavy_indirect.cmd.w, MAX_HEAVY_TILES);
+    if (tile_idx >= tile_count)
+        return;
+
+    uint packed = heavy_tiles.tiles[tile_idx];
+    uvec2 wg = uvec2(packed & 0xFFFFu, packed >> 16u);
+    ivec2 pixel = ivec2(wg * 8u + gl_LocalInvocationID.xy) + primary_u.rectangle.xy;
+    if (any(greaterThanEqual(pixel, primary_u.rectangle.zw)))
+        return;
+
+    uvec2 vis = texelFetch(in_visbuf, pixel, 0).xy;
+    if (vis.x == 0u)
+        return;
+
+    uint raw_id = vis.x & 0x7FFFFFFFu;
+    if (raw_id == 0u)
+        return;
+    bool is_fp = (vis.x & 0x80000000u) != 0u;
+    uint built_id = raw_id - 1u;
+    if (!shade_is_heavy(built_id, vis.y, is_fp))
+        return;
+
+    pt_eval_surface(pixel, built_id, vis.y, is_fp);
+}

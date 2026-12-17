@@ -86,8 +86,8 @@ void main()
     uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
     uint mesh = mesh_kind & 0xFFFFu;
     uint kind = mesh_kind >> 16u;
-    // Skip glow/glass/player/inactive (kind == 3) and invalid meshes
-    if (kind == 3u || kind > 4u || mesh == 0u || mesh >= SCENE_MESHES)
+    // Skip glow/glass/inactive (kind == 3), hidden 1P-camera 3P player shadow body (kind == 4), and invalid meshes
+    if (kind >= 3u || mesh == 0u || mesh >= SCENE_MESHES)
         return;
 
     uint mesh_rec = primary_u.scene_at.x + SCENE_MESH_OFFSET + mesh * SCENE_MESH_WORDS;
