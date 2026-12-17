@@ -823,7 +823,7 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
             float curated_r = (mat_set & (1u << LT2_MATERIAL_ROUGHNESS)) != 0u
                 ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_ROUGHNESS])
                 : -1.0;
-            v.roughness = clamp(curated_r >= 0.0 ? curated_r : r_raw, 0.0, 1.0);
+            v.roughness = clamp(curated_r >= 0.0 ? pt_finish(mat_set, curated_r, env_mask.r) : r_raw, 0.0, 1.0);
             if ((mat_set & LT2_MATERIAL_SPECULAR_TINT_BIT) != 0u)
             {
                 vec3 curated_tint = vec3(float((mat_set >> 10u) & 127u), float((mat_set >> 17u) & 127u),
@@ -839,7 +839,7 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
     {
         vec4 spec_tex = lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel);
         lt2_pt_guide_reflectance(material, guide, spec_tex, v.f0, v.f90);
-        v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u);
+        v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0, (guide.z & 0xc000u) == 0xc000u, pt_guide_coverage(guide));
         pt_cube_tint(material, v.f0, v.f90);
         // Curated physical conductor specular tint (materials.toml specular_tint, e.g. Master Chief gold visor).
         vec3 curated_tint;
@@ -958,7 +958,7 @@ uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, ui
         float curated_r = (mat_set & (1u << LT2_MATERIAL_ROUGHNESS)) != 0u
             ? uintBitsToFloat(lt2_buffers[LT2_MATERIALS_BUFFER].words[mat_base + 1u + LT2_MATERIAL_ROUGHNESS])
             : -1.0;
-        rough = clamp(curated_r >= 0.0 ? curated_r : r_raw, 0.0, 1.0);
+        rough = clamp(curated_r >= 0.0 ? pt_finish(mat_set, curated_r, env_mask.r) : r_raw, 0.0, 1.0);
         if ((mat_set & LT2_MATERIAL_SPECULAR_TINT_BIT) != 0u)
         {
             vec3 curated_tint = vec3(float((mat_set >> 10u) & 127u), float((mat_set >> 17u) & 127u),

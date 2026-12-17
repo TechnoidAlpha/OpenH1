@@ -24,6 +24,8 @@
 #ifndef PT_EVAL_PBR_GLSL
 #define PT_EVAL_PBR_GLSL
 
+#include "pt_finish.glsl"
+
 // ---------- Canonical 128-byte (32-word) ABI mirror of xgpu_pbr_material_abi.h
 
 #define PBR_MATERIAL_WORDS           32u
@@ -141,6 +143,7 @@ struct PbrMatHot
     float ior;
     vec4 spec_tint;
     vec4 cube_tint;
+    uint finish_flags;
 };
 
 struct PbrMatCold
@@ -212,6 +215,7 @@ PbrMatHot pbr_mat_load_hot(uint mat_id)
         h.ior = 1.5;
         h.spec_tint = vec4(0.0);
         h.cube_tint = vec4(0.0);
+        h.finish_flags = 0u;
         return h;
     }
 
@@ -256,7 +260,9 @@ PbrMatHot pbr_mat_load_hot(uint mat_id)
     h.curated_refl   = crr.y;
     h.base_tint      = vec3(bt_rg, bt_bi.x);
     h.ior            = bt_bi.y;
-    h.spec_tint      = unpackUnorm4x8(PBR_MAT_WORD(mat_id, 14u));
+    uint w14 = PBR_MAT_WORD(mat_id, 14u);
+    h.spec_tint      = ((w1 & PBR_MAT_HAS_SPEC_TINT) != 0u) ? unpackUnorm4x8(w14) : vec4(0.0);
+    h.finish_flags   = ((w1 & PBR_MAT_HAS_SPEC_TINT) == 0u) ? w14 : 0u;
     h.cube_tint      = unpackUnorm4x8(PBR_MAT_WORD(mat_id, 15u));
     return h;
 }
@@ -1003,7 +1009,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         }
         else if ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u && hot.curated_rough >= 0.0)
         {
-            float cr = clamp(hot.curated_rough, 0.0, 1.0);
+            float cr = pt_finish(hot.finish_flags, clamp(hot.curated_rough, 0.0, 1.0), env_mask.r);
             final_r = pbr_roughness_of(cr * cr, bump_var);
         }
         else if (hot.base_roughness >= 0.999)

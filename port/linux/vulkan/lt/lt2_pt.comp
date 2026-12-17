@@ -213,6 +213,20 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
         }
         vec3 diffuse, specular;
         pt_direct(v, origin, h, depth == 0u, diffuse, specular);
+#ifdef PT_INSPECTION_POWER
+        // Offline reference override only. Extra neutral point light in world units,
+        // intensity in irradiance / pi at unit distance. Use the scene's shadow rays.
+        vec3 to_probe = vec3(PT_INSPECTION_X, PT_INSPECTION_Y, PT_INSPECTION_Z) - origin;
+        float d2 = dot(to_probe, to_probe);
+        if (d2 > lift * lift && dot(v.face, to_probe) > 0.0 && dot(v.n, to_probe) > 0.0)
+        {
+            vec3 l = to_probe * inversesqrt(d2);
+            vec3 e = (PT_INSPECTION_POWER / d2) * dot(v.n, l) * lt2_bake_visible(origin, l, sqrt(d2), v.cone);
+            diffuse += e * pt_diffuse_share(v, l);
+            if (!pt_mirror(v))
+                specular += e * pt_specular(v, l);
+        }
+#endif
         if (depth == 0u)
         {
             diffuse_sum += diffuse; // the compositor applies the primary albedo exactly once
@@ -308,7 +322,7 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
             lt2_pt_reflectance(lt2_material_reflectance(material), m.specular, m.grazing, m.environment_mask,
                 m.environment_mask.r < 0.0 ? m.mask : -1.0, v.f0, v.f90);
             pt_cube_tint(material, v.f0, v.f90);
-            v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
+            v.roughness = pt_roughness(material, m.roughness, m.authored_roughness, max(m.environment_mask.r, 0.0));
         }
         if (specular_path) specular_sum += weight * emission;
         else diffuse_sum += weight * emission;
@@ -346,7 +360,7 @@ void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
         uint material = lt2_surface_material(guide.z, vis);
         lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel), v.f0, v.f90);
         pt_cube_tint(material, v.f0, v.f90);
-        v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u)/255.0, (guide.z & 0xc000u) == 0xc000u);
+        v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u)/255.0, (guide.z & 0xc000u) == 0xc000u, pt_guide_coverage(guide));
         primary_roughness = v.roughness;
         v.diffuse = vec3(1.0);
         v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y),1.0), 1.0e-4), 0.0);

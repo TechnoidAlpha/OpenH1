@@ -133,7 +133,7 @@ struct materials_entry
 
 static struct
 {
-	int read, logging;
+	int read, logging, finish_mode;
 	struct materials_entry *entries;
 	int entry_count;
 	char *names[MATERIALS_MOST];
@@ -306,7 +306,7 @@ static int materials_parse(const char *text, const char *source)
 					uint32_t g8 = (uint32_t)(rgb[1] * 255.0f + 0.5f) & 255u;
 					uint32_t b8 = (uint32_t)(rgb[2] * 255.0f + 0.5f) & 255u;
 
-					entry->set = (entry->set & ~(0x1FFFFFu << 10u)) | MATERIALS_SPECULAR_TINT |
+					entry->set = (entry->set & 0x3ffu) | MATERIALS_SPECULAR_TINT |
 						(r7 << 10u) | (g7 << 17u) | (b7 << 24u);
 					entry->spec_tint_rgba8 = r8 | (g8 << 8u) | (b8 << 16u) | (255u << 24u);
 				}
@@ -314,6 +314,18 @@ static int materials_parse(const char *text, const char *source)
 				{
 					host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: specular_tint expects [r, g, b] in 0..1", source, number);
 				}
+				continue;
+			}
+			/* Offline trials can set the second roughness endpoint in a replacement
+			table. An explicit tint owns the same bits and always wins. */
+			if (!strcmp(key, "pt_recess"))
+			{
+				read = strtod(value, &end);
+				end = materials_trim(end);
+				if (end == value || (*end && *end != '#') || !(read >= 0.0 && read <= 1.0))
+					host_logf(HOST_LOG_WARN, "vulkan: lt2 materials: %s:%d: invalid pt_recess", source, number);
+				else if (!(entry->set & MATERIALS_SPECULAR_TINT))
+					entry->set = (entry->set & 0x3ffu) | 0x80000000u | ((uint32_t)(read * 255.0 + 0.5) << 10);
 				continue;
 			}
 			/* (an object's glow's light over what it draws: host side) */
@@ -404,6 +416,13 @@ static void materials_read(void)
 			return;
 	}
 	materials_parse(lt2_materials_table, "port/assets/rt/materials.toml");
+	/* An explicit replacement file above always wins. */
+	{
+		const char *mode = getenv("HALO_PT_MATERIAL_MODE");
+
+		if (mode && (!strcmp(mode, "1") || !strcmp(mode, "2")))
+			materials.finish_mode = atoi(mode);
+	}
 }
 
 /* simple '*' wildcard matcher (every '*' matches zero or more characters,
@@ -1549,7 +1568,8 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	out.curated_rr = pbr_pack_f16x2(curated_rough, curated_refl);
 	out.base_tint_rg = pbr_pack_f16x2(base_tint_lin[0], base_tint_lin[1]);
 	out.base_tint_b_ior = pbr_pack_f16x2(base_tint_lin[2], ior);
-	out.spec_tint_rgba8 = spec_tint;
+	out.spec_tint_rgba8 = (flags & PBR_MAT_HAS_SPEC_TINT) ? spec_tint :
+		((words[0] & 0x80000000u) ? (words[0] & (0x80000000u | (255u << 10u))) : 0u);
 	out.cube_tint_rgba8 = cube_tint;
 
 	/* Pack Cache Line 1 (bytes 64..127) */
@@ -1610,6 +1630,45 @@ static void materials_sync_pbr(void)
 	{
 		xgpu_vulkan_buffer_write(materials.pbr_buffer, 0, materials.pbr, sizeof(materials.pbr), 0);
 		materials.pbr_buffer_dirty = 0;
+	}
+}
+
+/* Overlay only optical fields, preserving lamp power and relief. The
+ordinary table stays in force for every unreviewed shader. The upper
+bits are available only on materials without an explicit specular tint. */
+static void materials_finish(const char *path, uint32_t *words)
+{
+	static const struct
+	{
+		const char *path;
+		uint16_t f0;
+		uint8_t polished, recess;
+	} finishes[] = {
+#include "xgpu_vulkan_pt_finishes.inc"
+	};
+	int start = 0, end = (int)(sizeof(finishes) / sizeof(finishes[0]));
+
+	while (start < end)
+	{
+		int mid = (start + end) / 2;
+		int order = strcmp(path, finishes[mid].path);
+
+		if (order < 0)
+			end = mid;
+		else if (order > 0)
+			start = mid + 1;
+		else
+		{
+			float r = finishes[mid].polished / 255.0f, f0 = finishes[mid].f0 / 65535.0f;
+
+			words[0] |= (1u << 0) | (1u << 4);
+			memcpy(&words[1], &r, sizeof(r));
+			memcpy(&words[5], &f0, sizeof(f0));
+			if (materials.finish_mode == 2 && finishes[mid].polished != finishes[mid].recess &&
+				!(words[0] & MATERIALS_SPECULAR_TINT))
+				words[0] |= 0x80000000u | ((uint32_t)finishes[mid].recess << 10);
+			return;
+		}
 	}
 }
 
@@ -1689,6 +1748,8 @@ static int materials_match(uint32_t material)
 			rwords[3] = rflags;
 		}
 	}
+	if (materials.finish_mode && xgpu_vulkan_pt_on())
+		materials_finish(folded, words);
 	materials_bake_pbr_one(material);
 	free(folded);
 	return words[0] != 0 || materials.glow_light[material] != materials.glow_light_default ||

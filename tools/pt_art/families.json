@@ -1,0 +1,11 @@
+{
+  "control_glass": {"roughness": 0.065, "range": [0.03, 0.20], "f0": 0.04},
+  "forerunner_alloy": {"roughness": 0.34, "range": [0.18, 0.60], "f0": 0.52},
+  "rough_steel": {"roughness": 0.54, "range": [0.40, 0.70], "f0": 0.53},
+  "oxide_finish": {"roughness": 0.48, "range": [0.32, 0.68], "f0": 0.045},
+  "violet_enamel": {"roughness": 0.39, "range": [0.25, 0.60], "f0": 0.05},
+  "polished_alloy": {"roughness": 0.24, "range": [0.15, 0.50], "f0": 0.56},
+  "paint": {"roughness": 0.47, "range": [0.32, 0.70], "f0": 0.04},
+  "dark_composite": {"roughness": 0.56, "range": [0.38, 0.75], "f0": 0.04},
+  "light_diffuser": {"roughness": 0.35, "range": [0.25, 0.55], "f0": 0.04}
+}

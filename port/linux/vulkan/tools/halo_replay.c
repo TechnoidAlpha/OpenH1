@@ -151,10 +151,26 @@ static void vulkan_calls_watch(uint64_t *ticks, uint64_t *counts)
 /* the views' fields */
 static const char *const vulkan_light_view_names[4] = { "r", "g", "b", "a" };
 
+/* Material diagnostics require the ordinary PT guides (reference or
+HALO_PT_NATIVE_GBUF=0). Keep the existing light view numbers stable. */
+static int vulkan_view_index(const char *name)
+{
+	static const char *const names[] = {
+		"lt2", "lt2_mask", "lt2_reflect", "lt2_material", "lt2_normal", "lt2_face",
+		"lt2_albedo", "lt2_specular", "lt2_emission"
+	};
+	int i;
+
+	for (i = 0; name && i < (int)(sizeof(names) / sizeof(names[0])); i++)
+		if (!strcmp(names[i], name))
+			return i;
+	return -1;
+}
+
 /* Request the diagnostic images, including still-light coverage for the PT mask. */
 static const char *vulkan_view_setting(const char *name)
 {
-	return name && (!strcmp(name, "lt2") || !strcmp(name, "lt2_reflect") || !strcmp(name, "lt2_mask")) ?
+	return vulkan_view_index(name) >= 3 ? "HALO_LT2_VIEWS=0" : vulkan_view_index(name) >= 0 ?
 		"HALO_LT2_VIEWS=1" : NULL;
 }
 
@@ -167,7 +183,7 @@ static int vulkan_view_read(const char *name, struct host_render_replay_view *vi
 
 	memset(view, 0, sizeof(*view));
 	if (!vulkan_view_setting(name) ||
-		!xgpu_vulkan_lt2_view_read(!strcmp(name, "lt2_mask") ? 1 : !strcmp(name, "lt2_reflect") ? 2 : 0, &view->values,
+		!xgpu_vulkan_lt2_view_read(vulkan_view_index(name), &view->values,
 			&width, &height))
 		return 0;
 	view->width = width;

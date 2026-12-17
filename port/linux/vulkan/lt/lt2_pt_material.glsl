@@ -22,7 +22,15 @@
 #define EVAL_DYNAMIC_MIRROR (1u << 21)
 #endif
 
-float pt_roughness(uint material, float roughness, bool authored)
+#include "pt_finish.glsl"
+
+float pt_guide_coverage(uvec4 guide)
+{
+    float gamma = float(guide.y & 1023u) * (1.0 / 1023.0);
+    return (guide.y & (1u << 30u)) != 0u ? gamma * gamma : 1.0;
+}
+
+float pt_roughness(uint material, float roughness, bool authored, float coverage)
 {
     bool is_model = false;
     bool has_refl = false;
@@ -118,7 +126,8 @@ float pt_roughness(uint material, float roughness, bool authored)
         roughness = cube_r;
     if (curated >= 0.0)
     {
-        float c = clamp(curated, 0.0, 1.0);
+        uint flags = lt2_buffers[LT2_MATERIALS_BUFFER].words[material * LT2_MATERIALS_WORDS];
+        float c = pt_finish(flags, clamp(curated, 0.0, 1.0), is_model ? 1.0 : coverage);
         if (env_extra_a2 > 0.0)
         {
             float c2 = c * c;

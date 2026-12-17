@@ -50,7 +50,7 @@ def build(folder):
     folder.mkdir(parents=True, exist_ok=True)
     for name in KERNELS:
         shader = LT / f"lt2_pt_wf_{name}.comp"
-        subprocess.run(["glslangValidator", "-V", "--target-env", "vulkan1.2", f"-I{LT}",
+        subprocess.run(["glslangValidator", "-V", "--target-env", "vulkan1.2", f"-I{LT}", f"-I{LT.parent / 'pt'}",
                         "-DWF_PROBE", str(shader), "-o", str(folder / (shader.name + ".spv"))], check=True)
     print(f"HALO_LT_SHADER_DIR={folder.resolve()}")
 

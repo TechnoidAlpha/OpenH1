@@ -121,7 +121,7 @@ void main()
         }
         else
             roughness = pt_roughness(material, float((guide.z >> 16) & 255u) / 255.0,
-                (guide.z & 0xc000u) == 0xc000u);
+                (guide.z & 0xc000u) == 0xc000u, pt_guide_coverage(guide));
         vec3 f0, f90;
         vec4 spec_tex = lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, p);
         lt2_pt_guide_reflectance(material, guide, spec_tex, f0, f90);

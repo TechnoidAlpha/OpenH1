@@ -6867,6 +6867,7 @@ void xgpu_vulkan_lt2_bake_changed(const float (*boxes)[2][3], int count)
 static struct
 {
 	struct xgpu_vulkan_image *light, *vis, *direct, *still;
+	struct xgpu_vulkan_image *inputs, *materials[3];
 } lt2_view;
 
 void xgpu_vulkan_lt2_view_keep(const struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *light)
@@ -6875,6 +6876,111 @@ void xgpu_vulkan_lt2_view_keep(const struct xgpu_vulkan_lt2_frame *frame, struct
 	lt2_view.vis = frame->vis;
 	lt2_view.direct = frame->direct;
 	lt2_view.still = frame->still;
+	lt2_view.inputs = frame->inputs;
+	memcpy(lt2_view.materials, frame->materials, sizeof(lt2_view.materials));
+}
+
+/* Read only on a replay request. The guide index is one-based, zero
+means no keyed material. Normals are octahedral snorm16 pairs, with
+ray distance in the third component of the face view. */
+static int lt2_material_view(int which, float **values, uint32_t *width, uint32_t *height)
+{
+	struct xgpu_vulkan_image *image;
+	uint32_t *words = NULL;
+	uint16_t *halves = NULL;
+	size_t i, count;
+
+	if (which > 8 || xgpu_vulkan_lt2_pt_native_gbuffer())
+		return 0;
+	image = which >= 6 ? lt2_view.materials[which - 6] :
+		which == 5 ? lt2_view.inputs : xgpu_vulkan_lt_guides_image();
+	if (!image)
+		return 0;
+	*width = xgpu_vulkan_image_description(image)->width;
+	*height = xgpu_vulkan_image_description(image)->height;
+	count = (size_t)*width * *height;
+	if (which < 6)
+	{
+		if (xgpu_vulkan_read_words(image, 0, &words) != 1)
+			return 0;
+	}
+	else if (xgpu_vulkan_image_description(image)->format == XGPU_VULKAN_FORMAT_RGBA16F)
+	{
+		if (xgpu_vulkan_read_halves(image, 0, &halves) != 1)
+			return 0;
+	}
+	else
+	{
+		int format = xgpu_vulkan_image_description(image)->format;
+
+		if (format != XGPU_VULKAN_FORMAT_RGB10A2 && format != XGPU_VULKAN_FORMAT_RGBA8 &&
+			format != XGPU_VULKAN_FORMAT_R11G11B10F)
+			return 0;
+		words = malloc(count * sizeof(*words));
+		if (!words || !xgpu_vulkan_read_pixels(image, 0, words, *width * 4, 0))
+		{
+			free(words);
+			return 0;
+		}
+	}
+	*values = calloc(count, 4 * sizeof(float));
+	if (*values)
+		for (i = 0; i < count; i++)
+		{
+			float *out = *values + i * 4;
+
+			if (halves)
+			{
+				int j;
+				for (j = 0; j < 4; j++)
+					out[j] = lt2_bake_half(halves[i * 4 + j]);
+			}
+			else if (which >= 6)
+			{
+				int format = xgpu_vulkan_image_description(image)->format;
+				uint32_t v = words[i];
+
+				if (format == XGPU_VULKAN_FORMAT_R11G11B10F)
+				{
+					/* Same exponent as half, without sign, 6/6/5 fraction bits. */
+					out[0] = lt2_bake_half((v & 2047u) << 4);
+					out[1] = lt2_bake_half(((v >> 11) & 2047u) << 4);
+					out[2] = lt2_bake_half((v >> 22) << 5);
+				}
+				else
+				{
+					int bits = format == XGPU_VULKAN_FORMAT_RGBA8 ? 8 : 10;
+					uint32_t mask = (1u << bits) - 1u;
+					int j;
+
+					for (j = 0; j < 3; j++)
+						out[j] = (float)((v >> (bits * j)) & mask) / mask;
+					out[3] = (float)(v >> (bits * 3)) / (0xffffffffu >> (bits * 3));
+				}
+			}
+			else if (which == 3)
+			{
+				uint32_t key = words[i * 4 + 2], y = words[i * 4 + 1];
+				float mask = (float)(y & 1023u) / 1023.0f;
+
+				if (key & 0x8000u)
+				{
+					out[0] = (float)(key & 0x3fffu);
+					out[1] = (float)((key >> 16) & 255u) / 255.0f;
+					out[2] = (y & (1u << 30)) ? mask * mask : -1.0f;
+				}
+			}
+			else
+			{
+				out[0] = (float)(int16_t)words[i * 4] / 32767.0f;
+				out[1] = (float)(int16_t)(words[i * 4] >> 16) / 32767.0f;
+				if (which == 5)
+					memcpy(out + 2, words + i * 4 + 2, sizeof(float));
+			}
+		}
+	free(words);
+	free(halves);
+	return *values != NULL;
 }
 
 int xgpu_vulkan_lt2_view_read(int which, float **values, uint32_t *width, uint32_t *height)
@@ -6888,6 +6994,8 @@ int xgpu_vulkan_lt2_view_read(int which, float **values, uint32_t *width, uint32
 	int ok = 0;
 
 	*values = NULL;
+	if (which >= 3)
+		return lt2_material_view(which, values, width, height);
 	if (!lt2_view.light || !lt2_view.vis)
 		return 0;
 	w = xgpu_vulkan_image_description(lt2_view.vis)->width;

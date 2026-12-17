@@ -101,6 +101,12 @@ def kernel_name(source: str, defines=()) -> str:
     stem, dot, suffix = source.rpartition(".")
     if "MODEL" in defines:
         stem += "_model"
+    if "OPAQUE" in defines:
+        stem += "_opaque"
+    if "SKY_PLANET_BAKE" in defines:
+        stem += "_bake"
+    if "SKY_PLANET_SAMPLE" in defines:
+        stem += "_sample"
     if "CHECK" in defines:
         stem += "_check"
     if "LT_POS_FETCH" in defines:
