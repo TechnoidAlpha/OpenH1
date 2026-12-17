@@ -339,6 +339,164 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 			*out_profile = XGPU_SCENERY_LAUNCHER_TUBES;
 		return XGPU_SCENERY_FAMILY_FP_LAUNCHER;
 	}
+	if (strncmp(folded, "vehicles/warthog/shaders/", 25) == 0 ||
+		strncmp(folded, "vehicles/rwarthog/shaders/", 26) == 0)
+	{
+		const char *leaf = strrchr(folded, '/');
+		leaf = leaf ? (leaf + 1) : folded;
+		if (!scenery_env_enabled("HALO_VEHICLE_WARTHOG"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "warthog chain gun_blur") == 0)
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "warthog hull") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_HULL; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "warthog tires") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_TIRES; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "warthog chain gun") == 0 || strcmp(leaf, "rwarthog gun") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_TURRET; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "warthog lights") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_LIGHTS; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "warthog windshield") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_WINDSHIELD; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "decal speedometer") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_DECAL_SPEED; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "decal buttons") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_DECAL_BUTTONS; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "decal sensor") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_DECAL_SENSOR; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "decal velocity") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_DECAL_VELOCITY; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "meter engine") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_METER_ENGINE; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "meter sensor") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_METER_SENSOR; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "meter speedometer") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_METER_SPEED; return XGPU_SCENERY_FAMILY_WARTHOG; }
+		if (strcmp(leaf, "chain gun belt ammo") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WARTHOG_AMMO_BELT; return XGPU_SCENERY_FAMILY_WARTHOG; }
+	}
+	if (strncmp(folded, "vehicles/pelican/shaders/", 25) == 0)
+	{
+		const char *leaf = folded + 25;
+		uint32_t pprof = UINT32_MAX;
+
+		if (!scenery_env_enabled("HALO_VEHICLE_PELICAN"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "hull") == 0)
+			pprof = XGPU_SCENERY_PELICAN_HULL;
+		else if (strcmp(leaf, "pelican_bay") == 0)
+			pprof = XGPU_SCENERY_PELICAN_BAY;
+		else if (strcmp(leaf, "bay_floor") == 0)
+			pprof = XGPU_SCENERY_PELICAN_BAY_FLOOR;
+		else if (strcmp(leaf, "bay_cargo_net") == 0)
+			pprof = XGPU_SCENERY_PELICAN_BAY_SEAT_NET;
+		else if (strcmp(leaf, "decals") == 0)
+			pprof = XGPU_SCENERY_PELICAN_DECALS;
+		else if (strcmp(leaf, "cockpit") == 0)
+			pprof = XGPU_SCENERY_PELICAN_COCKPIT;
+		else if (strcmp(leaf, "pelican_glass") == 0)
+			pprof = XGPU_SCENERY_PELICAN_GLASS;
+		if (pprof != UINT32_MAX)
+		{
+			if (out_profile)
+				*out_profile = pprof;
+			return XGPU_SCENERY_FAMILY_PELICAN;
+		}
+	}
+	if (strncmp(folded, "vehicles/scorpion/shaders/", 26) == 0)
+	{
+		if (!scenery_env_enabled("HALO_VEHICLE_SCORPION_R4"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "vehicles/scorpion/shaders/hull_reflective") == 0 ||
+			strcmp(folded, "vehicles/scorpion/shaders/hull_non_reflective") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_SCORPION_HULL; return XGPU_SCENERY_FAMILY_SCORPION; }
+		if (strcmp(folded, "vehicles/scorpion/shaders/hull_darkened") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_SCORPION_HULL_DARKENED; return XGPU_SCENERY_FAMILY_SCORPION; }
+		if (strcmp(folded, "vehicles/scorpion/shaders/hull_double%") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_SCORPION_HULL_DOUBLE; return XGPU_SCENERY_FAMILY_SCORPION; }
+		if (strcmp(folded, "vehicles/scorpion/shaders/headlight") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_SCORPION_HEADLIGHT; return XGPU_SCENERY_FAMILY_SCORPION; }
+		if (strcmp(folded, "vehicles/scorpion/shaders/tread_left") == 0 ||
+			strcmp(folded, "vehicles/scorpion/shaders/tread_right") == 0 ||
+			strcmp(folded, "vehicles/scorpion/shaders/scorpion treads") == 0 ||
+			strcmp(folded, "vehicles/scorpion/shaders/treads") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_SCORPION_TREAD; return XGPU_SCENERY_FAMILY_SCORPION; }
+	}
+	if (strncmp(folded, "characters/jackal/shaders/", 26) == 0)
+	{
+		const char *leaf = folded + 26;
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_JACKAL_R4"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "jackal teeth and spikes") == 0)
+			prof = XGPU_SCENERY_JACKAL_TEETH;
+		else if (strcmp(leaf, "jackal head") == 0)
+			prof = XGPU_SCENERY_JACKAL_HEAD;
+		else if (strcmp(leaf, "jackal eyes") == 0)
+			prof = XGPU_SCENERY_JACKAL_EYES;
+		else if (strcmp(leaf, "jackal arms") == 0)
+			prof = XGPU_SCENERY_JACKAL_ARMS;
+		else if (strcmp(leaf, "jackal torso") == 0)
+			prof = XGPU_SCENERY_JACKAL_TORSO;
+		else if (strcmp(leaf, "jackal legs") == 0)
+			prof = XGPU_SCENERY_JACKAL_LEGS;
+		else if (strcmp(leaf, "jackal shield") == 0)
+			prof = XGPU_SCENERY_JACKAL_SHIELD;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_JACKAL;
+	}
+	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_COV_STORAGE;
+		return XGPU_SCENERY_FAMILY_COV_SCENERY;
+	}
+	if (strcmp(folded, "scenery/c_uplink/shaders/c_uplink") == 0)
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_COV_UPLINK_MAST;
+		return XGPU_SCENERY_FAMILY_COV_SCENERY;
+	}
+	if (strcmp(folded, "scenery/c_field_generator/shaders/generator engine") == 0)
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_COV_FIELD_ENGINE;
+		return XGPU_SCENERY_FAMILY_COV_SCENERY;
+	}
+	if (strcmp(folded, "scenery/c_field_generator/shaders/generator shell") == 0)
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_COV_FIELD_SHELL;
+		return XGPU_SCENERY_FAMILY_COV_SCENERY;
+	}
+	if (strcmp(folded, "scenery/c_field_generator/shaders/generator shield") == 0)
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_COV_FIELD_SHIELD;
+		return XGPU_SCENERY_FAMILY_COV_SCENERY;
+	}
+	if (strcmp(folded, "scenery/c_metalwide/shaders/c_metal") == 0)
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_COV_METAL;
+		return XGPU_SCENERY_FAMILY_COV_SCENERY;
+	}
 	if (scenery_is_cliff_shader(folded, &cliff_ice))
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_CLIFFS"))

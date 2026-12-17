@@ -107,9 +107,37 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
     vec4 grit = stoneBand(p, 487.0, px);
     vec4 fine = stoneBand(p, 982.0, px);
     float bend = dot(vec4(mass.x, plate.x, chip.x, flake.x), vec4(0.14, 0.064, 0.028, 0.012));
-    float grain = 0.148 * flake.x + 0.20 * grit.x + 0.23 * fine.x;
-    vec3 slope = 0.10 * mass.yzw + 0.12 * plate.yzw + 0.136 * chip.yzw
-               + 0.143 * flake.yzw + 0.15 * grit.yzw + 0.16 * fine.yzw;
+    float grain = 0.175 * flake.x + 0.24 * grit.x + 0.30 * fine.x;
+    vec3 slope = 0.10 * mass.yzw + 0.125 * plate.yzw + 0.145 * chip.yzw
+               + 0.165 * flake.yzw + 0.185 * grit.yzw + 0.205 * fine.yzw;
+
+    // Astra strata/stone.glsl dual-plane sedimentary bedding faults & sharp close-range fissures
+    // (purely Nyquist-filtered by px so close-up boulders stay razor-crisp with zero 2001 blur).
+    vec3 q_st = vec3(dot(p, vec3(0.8, -0.6, 0.0)),
+                     dot(p, vec3(0.516, 0.688, -0.51)),
+                     dot(p, vec3(0.306, 0.408, 0.86)));
+    float fault = dot(q_st, vec3(2.7, 0.64, 0.83)) + 0.34 * mass.x + 0.12 * plate.x + 0.038 * chip.x + 0.015 * flake.x;
+    float split_f = dot(q_st, vec3(-0.86, 1.84, 1.46)) + 0.26 * mass.x + 0.15 * plate.x + 0.036 * chip.x + 0.014 * flake.x;
+    float df_a = abs(fract(fault) - 0.5);
+    float df_b = abs(fract(split_f) - 0.5) + 0.03 * (0.5 + chip.x);
+    float fissure = min(df_a, df_b);
+    float fissure_vis = 1.0 - smoothstep(0.012, 0.055, px);
+    float seam = fissure_vis * (1.0 - smoothstep(0.002, 0.024 + px * 2.0, fissure))
+               * smoothstep(-0.49, 0.26, plate.x + 0.38 * flake.x + 0.14);
+    float lip = fissure_vis * (1.0 - smoothstep(0.003, 0.072, fissure));
+    float stratum = dot(q_st, vec3(0.43, -9.3, 22.0)) + 0.92 * mass.x + 0.46 * plate.x + 0.14 * chip.x;
+    float stripe = sin(stratum * 6.2831853) * (0.65 + 0.35 * plate.x) * (1.0 - smoothstep(0.006, 0.028, px));
+    if (fissure_vis > 0.0)
+    {
+        bool use_a = (df_a <= df_b);
+        vec3 f_axis_q = use_a ? vec3(2.7, 0.64, 0.83) : vec3(-0.86, 1.84, 1.46);
+        float f_sgn = (fract(use_a ? fault : split_f) >= 0.5) ? 1.0 : -1.0;
+        vec3 f_axis = vec3(
+            0.8 * f_axis_q.x + 0.516 * f_axis_q.y + 0.306 * f_axis_q.z,
+            -0.6 * f_axis_q.x + 0.688 * f_axis_q.y + 0.408 * f_axis_q.z,
+            -0.51 * f_axis_q.y + 0.86 * f_axis_q.z);
+        slope += normalize(f_axis) * (f_sgn * (0.28 * seam + 0.14 * lip));
+    }
 
     float cut = 0.0, bevel = 0.0, tint = 0.0;
     float visible = 1.0 - smoothstep(0.014, 0.058, px);
@@ -138,31 +166,35 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
                  * smoothstep(0.13, 0.74, mass.x + 0.42 * flake.x) * (1.0 - smoothstep(0.003, 0.017, px));
     float mica = smoothstep(0.29, 0.75, flake.x + 0.42 * grit.x);
     slope += 0.067 * silica * plate.yzw;
-    float cavity = 0.54 * cut + 0.21 * bevel;
-    vec3 color = base * clamp(1.02 + 0.29 * visible * tint + 0.12 * mass.x + 0.16 * plate.x
-                              + 0.19 * chip.x + grain, 0.42, 1.85);
+    float cavity = clamp(0.52 * cut + 0.20 * bevel + 0.36 * seam + 0.08 * lip, 0.0, 0.78);
+    // Preserve broad 2001 iron stains while letting high-frequency mineral grain & strata sharpen close-ups.
+    vec3 color = base * clamp(1.03 + 0.29 * visible * tint + 0.12 * mass.x + 0.16 * plate.x
+                              + 0.20 * chip.x + 1.35 * grain + 0.09 * stripe + 0.14 * mica, 0.36, 1.92);
     color *= 1.0 - iron * vec3(0.115, 0.244, 0.325);
-    color = mix(color, vec3(0.44, 0.38, 0.306), 0.30 * silica + 0.19 * mica);
+    color = mix(color, vec3(0.44, 0.38, 0.306), 0.28 * silica + 0.16 * mica);
     color *= 1.0 - cavity;
 
-    // Dust settles on exposed ledges, water collects near the footprint.
+    // Dust settles on exposed ledges; damp dark edge anchors the rock footprint cleanly to the ground.
     float z = groundHeight + 0.024 * mass.x + 0.014 * plate.x + 0.006 * chip.x + 0.002 * flake.x;
-    float foot = 1.0 - smoothstep(0.008, 0.059, z);
-    float close = 1.0 - smoothstep(0.025, 0.145, z);
+    float foot = 1.0 - smoothstep(0.004, 0.044, z);
+    float close = 1.0 - smoothstep(0.022, 0.135, z);
     float ledge = smoothstep(0.44, 0.94, n.z) * smoothstep(-0.4, 0.5, mass.x) * (1.0 - cavity);
     float wet = 0.0;
     float cover = 0.0;
     vec3 coat = vec3(0.0);
     if (profile == 0)
     {
+        // Astra strata/stone.glsl: damp dark capillary edge down to the sand (never a bright chalk stripe!).
         wet = close;
-        cover = max(0.17 * ledge, 0.83 * foot * smoothstep(-0.66, 0.4, 0.54 + flake.x + grain + 0.35 * n.z));
-        coat = vec3(0.32, 0.251, 0.18);
+        float sand_cling = foot * smoothstep(-0.35, 0.55, 0.28 + flake.x + grain + 0.45 * n.z);
+        cover = max(0.15 * ledge, 0.38 * sand_cling);
+        // Darken clinging beach sand by wet capillary moisture so shadowed boulder bases never glow pale.
+        coat = vec3(0.24, 0.195, 0.142) * mix(vec3(1.0), vec3(0.46, 0.49, 0.52), wet);
     }
     else if (profile == 1)
     {
-        cover = 0.32 * ledge + 0.39 * foot + 0.16 * cavity;
-        coat = vec3(0.34, 0.206, 0.114);
+        cover = 0.28 * ledge + 0.26 * foot + 0.14 * cavity;
+        coat = vec3(0.28, 0.175, 0.102);
         color *= 1.0 - iron * vec3(0.02, 0.09, 0.14);
     }
     else if (profile == 2)
@@ -184,12 +216,12 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
         float pits = smoothstep(0.36, 0.75, -chip.x - 0.64 * flake.x);
         color *= 1.0 - 0.38 * pits;
         slope += 0.13 * pits * chip.yzw;
-        cover = 0.24 * ledge + 0.37 * foot;
+        cover = 0.24 * ledge + 0.32 * foot;
         coat = vec3(0.088, 0.08, 0.075);
     }
     cover = clamp(cover, 0.0, 1.0);
-    color *= mix(vec3(1.0), vec3(0.52, 0.57, 0.61), wet);
-    diffuse = clamp(mix(color, coat * (0.98 + 0.64 * grain), cover), 0.0, 1.0);
+    color *= mix(vec3(1.0), vec3(0.50, 0.55, 0.59), wet);
+    diffuse = clamp(mix(color, coat * (0.96 + 0.55 * grain), cover), 0.0, 1.0);
     roughness = clamp(0.77 - 0.24 * mica - 0.09 * silica + 0.15 * cavity + 0.06 * flake.x
                       - 0.33 * wet + 0.19 * cover, 0.24, 0.96);
     f0 = vec3(0.033 + 0.026 * mica + 0.014 * wet - 0.009 * cover);

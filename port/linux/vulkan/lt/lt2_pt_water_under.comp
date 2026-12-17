@@ -277,17 +277,17 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
                           0.045 * cos(p_shore.y * 2.3 - p_shore.x * 0.9);
         float swash_phase = pass.time.x * 1.15 + p_shore.x * 0.42 + p_shore.y * 0.31;
         float wave = 0.045 * (0.5 + 0.5 * sin(swash_phase) + 0.25 * sin(swash_phase * 2.1 + 1.4));
-        float max_h = 0.22 + shore_var * 0.65 + wave * 0.75;
+        float max_h = 0.165 + shore_var * 0.45 + wave * 0.55;
         if (dz <= -0.05 || dz > max_h)
             return;
 
         float lo_fade = smoothstep(-0.05, 0.01, dz);
         float h_fade = 1.0 - smoothstep(0.0, max_h, dz);
         h_fade = h_fade * h_fade * (3.0 - 2.0 * h_fade) * lo_fade;
-        float d_fade = 1.0 - smoothstep(0.12, 1.85, hdist);
+        float d_fade = 1.0 - smoothstep(0.10, 1.35, hdist);
         float slope_fade = smoothstep(0.35, 0.72, n_geom.z);
         float dist_fade = (1.0 - smoothstep(20.0, 48.0, t_surf));
-        float wetness = pow(clamp(h_fade * d_fade, 0.0, 1.0), 1.35) * slope_fade * dist_fade * px_fade;
+        float wetness = pow(clamp(h_fade * d_fade, 0.0, 1.0), 1.45) * slope_fade * dist_fade * px_fade;
         if (wetness < 0.01)
             return;
 
@@ -295,7 +295,7 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
         // taper gently at dz -> 0 so puddles stay continuous across the waterline boundary.
         float p_noise = 0.5 + 0.28 * sin(p_shore.x * 2.1 + cos(p_shore.y * 1.7)) +
                         0.22 * cos(p_shore.y * 2.9 - p_shore.x * 1.3);
-        float puddle = smoothstep(0.46, 0.74, p_noise) * smoothstep(0.35, 0.72, wetness) *
+        float puddle = smoothstep(0.52, 0.78, p_noise) * smoothstep(0.42, 0.78, wetness) *
                        smoothstep(0.75, 0.94, n_geom.z) * smoothstep(0.0, 0.035, max(dz, 0.0));
 
         // Wet water-film Fresnel glint reflecting the sky (Halo ring & clouds) + local dynamic lights.
@@ -305,22 +305,23 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
             : lt2_unfold(unpackSnorm2x16(texelFetch(lt2_uint[LT2_IMAGE_FULL_GUIDES], at, 0).x));
         if (dot(n_sh, n_sh) < 0.5 || dot(n_sh, n_geom) < 0.0)
             n_sh = n_geom;
-        vec3 n_wet = normalize(mix(mix(n_sh, n_geom, 0.42 * wetness), vec3(0.0, 0.0, 1.0), 0.78 * puddle));
+        vec3 n_wet = normalize(mix(mix(n_sh, n_geom, 0.35 * wetness), vec3(0.0, 0.0, 1.0), 0.55 * puddle));
         vec3 v_dir = -ray_s;
         float ndv = clamp(dot(n_wet, v_dir), 0.02, 1.0);
-        float fresnel = 0.02 + 0.58 * pow(1.0 - ndv, 5.0);
+        float fresnel = 0.02 + 0.52 * pow(1.0 - ndv, 5.0);
         vec3 refl_dir = reflect(ray_s, n_wet);
         refl_dir.z = abs(refl_dir.z);
         vec3 sky_refl = water_sky_radiance(refl_dir);
         float lip_refl = mix(0.25, 1.0, smoothstep(0.0, 0.03, max(dz, 0.0)));
-        vec3 sky_glint_base = sky_refl * (fresnel * wetness * (0.20 * wetness + 0.26 * puddle) * lip_refl);
+        vec3 sky_glint_base = sky_refl * (fresnel * wetness * (0.16 * wetness + 0.20 * puddle) * lip_refl);
 
-        // Local dynamic-light wet-film GGX specular (flashlight, plasma fire, explosions, lamps; 0 RT rays).
+        // Local dynamic-light wet-film GGX specular (kept physically bounded so vehicle headlights
+        // never blow out damp beach sand into a clipped white mirror oval).
         vec3 wet_spec_add = vec3(0.0);
         uvec2 lrange = lt2_lights_at(p_shore);
         if (lrange.y > 0u)
         {
-            float alpha = mix(0.28, 0.085, puddle);
+            float alpha = mix(0.36, 0.16, puddle);
             float a2 = alpha * alpha;
             uint lscan = min(lrange.y, 4u);
             vec3 wet_spec = vec3(0.0);
@@ -347,10 +348,10 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
                 float ndh = max(dot(n_wet, h_vec), 0.0);
                 float denom = ndh * ndh * (a2 - 1.0) + 1.0;
                 float D = a2 / (3.14159265 * denom * denom + 1.0e-6);
-                float spec = clamp(D * 0.25 / max(ndv * ndl + 0.15, 0.15), 0.0, 12.0);
+                float spec = clamp(D * 0.25 / max(ndv * ndl + 0.20, 0.20), 0.0, 2.2);
                 wet_spec += e * (spec * fresnel);
             }
-            wet_spec_add = wet_spec * (wetness * (0.38 + 0.55 * puddle));
+            wet_spec_add = wet_spec * (wetness * (0.14 + 0.20 * puddle));
         }
 
         // Delicate waterline swash glint right at the active wet lip (faded by px_fade and illum_scale,

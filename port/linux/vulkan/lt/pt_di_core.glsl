@@ -1620,8 +1620,8 @@ bool di_eval_sun_ray(PtVertex v, ivec2 pixel, uint s,
     vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
     float nl = dot(v.n, l_dir);
     float fl = dot(v.face, l_dir);
-    front_sun = nl > 0.0 && fl > 0.0;
-    bool back_sun = !front_sun && v.foliage && nl < 0.0 && fl < 0.0;
+    front_sun = v.foliage ? (fl >= 0.0) : (nl > 0.0 && fl > 0.0);
+    bool back_sun = !front_sun && v.foliage;
     if (!(front_sun || back_sun))
         return false;
     vtmax = lt2_sun_reach(sun);
@@ -1629,10 +1629,18 @@ bool di_eval_sun_ray(PtVertex v, ivec2 pixel, uint s,
         return false;
     float cloud_sun_t = (s == 0u) ? di_cloud_sun_transmittance(v.p, sun_axis) : 1.0;
     vec3 sun_col = sun.colour.rgb * cloud_sun_t;
-    vec3 sd = front_sun
-        ? (sun_col * nl * pt_diffuse_share(v, l_dir))
-        : (sun_col * (-nl * 0.35) * pt_diffuse_share(v, -l_dir));
-    vec3 ss = front_sun ? (sun_col * nl * pt_specular(v, l_dir)) : vec3(0.0);
+    vec3 sd;
+    if (v.foliage)
+    {
+        // Astra earth.comp:140 thin-blade chlorophyll backlit translucency + grazing fill
+        vec3 fol_lobe = vec3(0.225) + max(nl, 0.0) * 0.85 + max(-nl, 0.0) * vec3(0.57, 0.85, 0.39);
+        sd = sun_col * fol_lobe * pt_diffuse_share(v, front_sun ? l_dir : -l_dir);
+    }
+    else
+    {
+        sd = sun_col * nl * pt_diffuse_share(v, l_dir);
+    }
+    vec3 ss = (nl > 0.0 && fl > 0.0) ? (sun_col * nl * pt_specular(v, l_dir)) : vec3(0.0);
     sd_pk = wf_pack_rgb9e5(max(sd, vec3(0.0)));
     ss_pk = wf_pack_rgb9e5(max(ss, vec3(0.0)));
     if (sd_pk == 0u && ss_pk == 0u)
@@ -1691,7 +1699,10 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
                     ? prim_lift
                     : (prim_lift + min(v.owner == 0u ? (0.0005 + 1.0e-4 * cam_dist) : 0.002, 0.004));
                 sun_lift_delta = max(front_lift - prim_lift, 0.0);
-                back_lift_delta = -wf_lift(v.p) - prim_lift;
+                float back_lift = (v.foliage && v.owner == 0u)
+                    ? min(wf_lift(v.p), 0.0009 + 2.5e-5 * cam_dist)
+                    : wf_lift(v.p);
+                back_lift_delta = -back_lift - prim_lift;
             }
         }
     }
@@ -2253,8 +2264,9 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
                     ray = wf_cosine(hemi_face, u_diff);
                 if (transmit)
                 {
-                    origin = v.p - v.face * wf_lift(v.p);
-                    weight = v.diffuse * pt_diffuse_share(v, -ray) / (1.0 - chance);
+                    float tl = (v.owner == 0u) ? min(wf_lift(v.p), 0.0012) : wf_lift(v.p);
+                    origin = v.p - v.face * tl;
+                    weight = v.diffuse * vec3(0.82, 1.15, 0.58) * pt_diffuse_share(v, -ray) / (1.0 - chance);
                 }
                 else
                     weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);

@@ -384,6 +384,61 @@ float terr_volcanic_height(vec2 p_m, float px_m, out float out_pit, out float ou
 
 // Evaluate seamless foreground root-thatch soil (0-18m under 3D grass carpet) blended smoothly
 // into lush, fast mid-to-far meadow hills (zero POM loops beyond 18m!).
+// Astra strata/surface.glsl:41-69 procedural embedded beach pebbles & white scalloped shell chips.
+// Returns vec4(height_offset, mineral_id [>0.73=shell], rim_edge, hit_mask) with analytical XY slope.
+vec4 terr_beach_chips(vec2 xy_wu, float freq, float cover, float px, int seed, out vec2 out_slope)
+{
+    out_slope = vec2(0.0);
+    // Strict Nyquist gate so embedded pebbles/shells fade smoothly into mineral grain with zero aliasing
+    float nyq = 1.0 - smoothstep(0.032, 0.145, px * freq);
+    if (nyq <= 0.001 || cover <= 0.005)
+        return vec4(0.0);
+    vec2 q = xy_wu * freq;
+    ivec2 cell = ivec2(floor(q));
+    uint h0 = uint(cell.x * 1664525 + cell.y * 1013904223 + seed * 374761393);
+    h0 = (h0 ^ (h0 >> 16u)) * 2246822519u;
+    h0 = (h0 ^ (h0 >> 13u)) * 3266489917u;
+    uint h1 = h0 * 747796405u + 2891336453u;
+    float r = float(h0 & 0xFFFFu) * (1.0 / 65535.0);
+    float f = float((h0 >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    float rad = 0.072 + 0.165 * f * f;
+    float exists = smoothstep(r, r + 0.12, cover) * nyq * (1.0 - smoothstep(0.20, 0.90, (px * freq) / rad));
+    if (exists <= 0.001)
+        return vec4(0.0);
+    vec2 shift = vec2(float(h1 & 0xFFu), float((h1 >> 8u) & 0xFFu)) * (1.0 / 255.0) - 0.5;
+    float ang = float((h1 >> 16u) & 0xFFu) * (6.2831853 / 255.0);
+    float ca = cos(ang), sa = sin(ang);
+    mat2 R = mat2(ca, sa, -sa, ca);
+    vec2 dv = fract(q) - 0.5 - 0.40 * shift;
+    vec2 v = (R * dv) / rad;
+    float asp = 1.05 + 0.72 * float((h1 >> 24u) & 0xFFu) * (1.0 / 255.0);
+    v.y *= asp;
+    uint h2 = h1 * 1597334677u + 1442695041u;
+    float mineral = float(h2 & 0xFFFFu) * (1.0 / 65535.0);
+    float facet = float((h2 >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    float d = max(max(abs(v.x - 0.13 * v.y), abs(v.y + 0.20 * v.x)), 0.81 * abs(v.x + v.y));
+    d = mix(d, length(v), 0.37 + 0.48 * mineral);
+    float top = min(0.58 + 0.32 * facet + 0.26 * v.x - 0.14 * v.y, 1.02 - 0.70 * abs(v.y - 0.28 * v.x));
+    float shape = max(0.0, min(top - 0.27 * d * d, (1.0 - d * d) * (0.68 + 0.42 * mineral)));
+    if (mineral > 0.73)
+    {
+        float ribs = cos((10.0 + facet * 8.0) * atan(v.y, v.x + 1.2) + 0.58 * v.x);
+        d = max(d + 0.032 * ribs + 0.13 * v.y, 0.38 + abs(v.y + 0.17 * v.x) * 0.95 - 0.23 * v.x);
+        shape = max(0.0, 1.0 - d * d) * (0.34 + 0.18 * v.x + 0.06 * ribs);
+    }
+    float hit = (1.0 - smoothstep(0.86, 1.04, d)) * exists;
+    float edge = exists * exp(-18.0 * (d - 1.0) * (d - 1.0));
+    float h_out = shape * rad * exists * (0.34 + 0.22 * facet);
+    if (hit > 0.01)
+    {
+        // Outward domed slope of the embedded pebble/shell in world XY
+        vec2 g_loc = -v * (0.68 * hit * (0.55 + 0.45 * facet));
+        out_slope = transpose(R) * vec2(g_loc.x, g_loc.y * asp);
+    }
+    return vec4(h_out, mineral, edge, hit);
+}
+
+// Smooth handoff between foreground 3D grass carpet (0-20m) and mid-far meadow hills (16-34m+)
 void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
                             float dist_m, float px, float px_m, float slope_fade, float view_fade,
                             vec3 albedo, float grass_w, float soil_cavity, bool is_coastal,
@@ -396,8 +451,9 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     float patch_dry = 0.62 * (0.5 + 0.5 * terr_val2(rq_wu * 2.94))
                     + 0.38 * (0.5 + 0.5 * terr_val2(rq_wu * 11.9));
 
-    // Smooth handoff between foreground 3D grass carpet (0-18m) and mid-far meadow hills (10m+)
-    float far_turf = smoothstep(10.0, 22.0, dist_m);
+    // Align handoff with outer 3D grass feathering (16..34m) so dark humus sits under dense hero grass
+    // and transitions seamlessly into lush sunlit macro meadow hills at distance.
+    float far_turf = smoothstep(16.0, 34.0, dist_m);
 
     // 1. Foreground rich deep earthy olive root-thatch soil under 3D grass blades
     vec3 fg_col = albedo;
@@ -478,39 +534,42 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
         float thatch_ao = clamp(mix(0.60, 1.20, smoothstep(0.18, 0.84, h_c))
                               * clamp(0.92 + 0.50 * (h_c - h_base), 0.72, 1.08), 0.48, 1.22);
 
-        // Analytical blade/clump grain (strictly Nyquist-clamped; high band auto-skips on far hills)
+        // Analytical blade/clump grain + 2 world-space macro meadow wave bands surviving out to ~250m
+        // so distant Blood Gulch green hills look rich, textured, and wind-swept (earth6grass-0-0.webp).
         vec2 pt_wu = pt_m * TERR_M_TO_WU;
         vec2 plt_wu = TERR_LAND_ROT * pt_wu;
+        vec3 g_macro = terr_field2_cubic(plt_wu, 1.8, px);
+        vec3 g_swell = terr_field2_vec(TERR_SPIN * pt_wu, vec2(4.2, 6.8), px);
         vec3 g_clump = terr_field2_cubic(plt_wu, 12.0, px);
         vec3 g_tuft  = terr_field2_vec(plt_wu, vec2(24.0, 52.0), px);
         vec3 g_blade = terr_field2_vec(TERR_SPIN * pt_wu, vec2(140.0, 52.0), px);
-        far_slope += transpose(TERR_LAND_ROT) * (g_clump.yz * 0.10 + g_tuft.yz * vec2(0.085, 0.14))
-                   + transpose(TERR_SPIN) * (g_blade.yz * vec2(0.10, 0.05));
+        far_slope += transpose(TERR_LAND_ROT) * (g_macro.yz * 0.11 + g_clump.yz * 0.11 + g_tuft.yz * vec2(0.09, 0.15))
+                   + transpose(TERR_SPIN) * (g_swell.yz * vec2(0.10, 0.12) + g_blade.yz * vec2(0.11, 0.055));
 
         // Linear meadow olive-emerald + warm golden-tan dry straw tips
         float dry_scale = is_coastal ? 0.58 : 1.0;
-        float dry_patch = smoothstep(0.16, 0.84, (1.0 - vigor) * 0.72 + 0.30 * (1.0 - grass_w)
-                                   + 0.42 * (patch_dry - 0.5) + 0.22 * g_clump.x) * dry_scale;
-        float straw_tip = smoothstep(0.46, 0.86, h_c + 0.20 * g_tuft.x + 0.16 * g_blade.x)
+        float dry_patch = smoothstep(0.14, 0.84, (1.0 - vigor) * 0.68 + 0.28 * (1.0 - grass_w)
+                                   + 0.40 * (patch_dry - 0.5) + 0.24 * g_macro.x + 0.22 * g_clump.x) * dry_scale;
+        float straw_tip = smoothstep(0.42, 0.85, h_c + 0.18 * g_swell.x + 0.20 * g_tuft.x + 0.16 * g_blade.x)
                         * (0.24 + 0.76 * dry_patch);
 
-        vec3 green_lo = is_coastal ? vec3(0.60, 1.14, 0.48) : vec3(0.56, 1.14, 0.38);
-        vec3 green_hi = is_coastal ? vec3(0.84, 1.24, 0.56) : vec3(0.78, 1.26, 0.44);
-        vec3 green_turf = albedo * mix(green_lo, green_hi, vigor);
-        vec3 meadow_floor = is_coastal ? vec3(0.058, 0.135, 0.036) : vec3(0.068, 0.132, 0.028);
-        green_turf = mix(green_turf, max(green_turf, meadow_floor), 0.32 * grass_w);
+        vec3 green_lo = is_coastal ? vec3(0.60, 1.14, 0.48) : vec3(0.56, 1.16, 0.36);
+        vec3 green_hi = is_coastal ? vec3(0.84, 1.24, 0.56) : vec3(0.82, 1.30, 0.42);
+        vec3 green_turf = albedo * mix(green_lo, green_hi, clamp(vigor + 0.18 * g_macro.x, 0.0, 1.0));
+        vec3 meadow_floor = is_coastal ? vec3(0.058, 0.135, 0.036) : vec3(0.070, 0.142, 0.026);
+        green_turf = mix(green_turf, max(green_turf, meadow_floor), 0.34 * grass_w);
 
-        vec3 straw_tint = vec3(0.44, 0.28, 0.072) * (0.86 + 0.26 * g_tuft.x + 0.16 * g_blade.x);
-        far_col = mix(green_turf, straw_tint, clamp(dry_patch * 0.28 + straw_tip * 0.46, 0.0, 0.72));
-        far_col *= thatch_ao * clamp(1.0 + 0.11 * g_tuft.x + 0.08 * g_blade.x, 0.78, 1.24);
-        far_rough = clamp(mix(0.86, 0.62, h_c) - 0.05 * straw_tip, 0.58, 0.90);
+        vec3 straw_tint = vec3(0.45, 0.29, 0.072) * (0.86 + 0.22 * g_swell.x + 0.24 * g_tuft.x + 0.16 * g_blade.x);
+        far_col = mix(green_turf, straw_tint, clamp(dry_patch * 0.30 + straw_tip * 0.48, 0.0, 0.74));
+        far_col *= thatch_ao * clamp(1.0 + 0.12 * g_macro.x + 0.12 * g_swell.x + 0.12 * g_tuft.x + 0.09 * g_blade.x, 0.72, 1.32);
+        far_rough = clamp(mix(0.84, 0.58, h_c) - 0.06 * straw_tip - 0.04 * max(g_swell.x, 0.0), 0.54, 0.88);
     }
 
     out_col = mix(fg_col, far_col, far_turf);
     out_slope = mix(fg_slope, far_slope, far_turf);
     out_rough = mix(fg_rough, far_rough, far_turf);
-    out_f0 = vec3(mix(0.020, 0.024 + 0.006 * h_turf_c, far_turf));
-    out_f90 = vec3(mix(0.32, 0.36, far_turf));
+    out_f0 = vec3(mix(0.020, 0.025 + 0.006 * h_turf_c, far_turf));
+    out_f90 = vec3(mix(0.32, 0.48, far_turf));
 }
 
 // Project analytical XY slope onto base_n, blend back to base_n on steep faces,
@@ -674,8 +733,8 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             float loose = smoothstep(-0.60, 0.62,
                 terr_val2(t_m0 * 1.15) + 0.58 * terr_val2(t_m0 * vec2(1.45, 2.75)) + 0.34 * terr_val2(p_m * 4.2));
 
-            // Near-ground 3-step macro POM + 1 linear secant interpolation (4 cheap macro evals total)
-            const float POM_DEPTH_BEACH_M = 0.024;
+            // Near-ground 3-step macro POM + 1 linear secant interpolation (Astra strata/surface.glsl depth)
+            const float POM_DEPTH_BEACH_M = 0.036;
             float pom_fade = near_pom * smoothstep(0.02, 0.25, sand_w);
             vec2 p_pom_m = p_m;
             if (pom_fade > 0.001)
@@ -708,49 +767,75 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             float crest_c, h_base;
             float h_c = terr_beach_height(p_pom_m, loose, px_m, crest_c, h_base);
 
-            // Smooth 2-tap directional slope across wind dunes & soft secondary ripples
-            float eps_m = clamp(px_m * 0.75, 0.006, 0.050);
+            // Crisp 2-tap directional slope across asymmetric wind dunes & secondary ripples
+            float eps_m = clamp(px_m * 0.72, 0.005, 0.045);
             float dc0, db0;
             float h_px = terr_beach_height(p_pom_m + TERR_DIR0 * eps_m, loose, px_m, dc0, db0);
             float h_py = terr_beach_height(p_pom_m + TERR_DIR1 * eps_m, loose, px_m, dc0, db0);
             vec2 dh_dir = vec2(h_px - h_c, h_py - h_c) * (POM_DEPTH_BEACH_M / eps_m);
-            sand_slope = (TERR_DIR0 * dh_dir.x + TERR_DIR1 * dh_dir.y) * 1.12;
+            sand_slope = (TERR_DIR0 * dh_dir.x + TERR_DIR1 * dh_dir.y) * 1.42;
 
-            // Cheap analytical depression cavity (clean sunlit troughs, never muddy or dark)
-            h_cavity = clamp(0.95 + 0.45 * (h_c - h_base), 0.84, 1.05);
+            // Analytical wind-trough depression cavity
+            h_cavity = clamp(0.93 + 0.62 * (h_c - h_base), 0.78, 1.08);
 
-            // Ultra-subtle Nyquist-bandlimited sand grain (fades completely past 2.5m -> ZERO salt-and-pepper!)
-            float grain_fade = (1.0 - smoothstep(0.9, 2.5, dist_m)) * (1.0 - smoothstep(0.0006, 0.0022, px_m));
-            float grain_x = 0.0;
-            float mica = 0.0;
-            if (grain_fade > 0.001)
-            {
-                vec2 p_pom_wu = p_pom_m * TERR_M_TO_WU;
-                vec3 f_grain = terr_field2(TERR_SPIN * p_pom_wu, 130.0, px);
-                grain_x = f_grain.x * grain_fade;
-                // Whisper-soft grain slope that never aliases or speckles shadows
-                sand_slope += (transpose(TERR_SPIN) * f_grain.yz) * (0.006 * grain_fade);
-                // Gentle close-range quartz micro-sheen (zero fireflies)
-                float sheen_fade = (1.0 - smoothstep(0.6, 2.0, dist_m)) * (1.0 - smoothstep(0.0005, 0.0015, px_m));
-                if (sheen_fade > 0.001)
-                {
-                    vec3 f_sheen = terr_field2(p_pom_wu, 310.0, px);
-                    mica = smoothstep(0.38, 0.88, 0.55 * f_grain.x + 0.65 * f_sheen.x) * sheen_fade;
-                }
-            }
+            // Astra strata/surface.glsl:197-243 — 5 Nyquist-bandlimited mineral sand grain bands
+            // (fades strictly by pixel footprint px * rate, so beach stays tactile & granular across the whole shore!).
+            vec2 p_pom_wu = p_pom_m * TERR_M_TO_WU;
+            vec2 rq_b = TERR_SPIN * p_pom_wu;
+            vec3 b_bank  = terr_field2_cubic(rq_b, 36.0, px);
+            vec3 b_grain = terr_field2_cubic(p_pom_wu, 115.0, px);
+            vec3 b_grit  = terr_field2_cubic(rq_b, 296.0, px);
+            vec3 b_dust  = terr_field2_cubic(p_pom_wu, 759.0, px);
+            vec3 b_fine  = terr_field2_cubic(rq_b, 1630.0, px);
 
-            // Bright warm sunlit golden-ivory beach sand
+            // Multi-scale mineral grain normal relief (tactile granular sand under raking light)
+            float gran_amp = mix(0.62, 1.0, loose);
+            sand_slope += (transpose(TERR_SPIN) * (b_bank.yz * 0.042 + b_grit.yz * 0.072 + b_fine.yz * 0.055)
+                        + b_grain.yz * 0.068 + b_dust.yz * 0.065) * gran_amp;
+
+            // Wind-sorted mineral streaks, quartz mica crystal sparkle, & dark basalt flecks
+            float stream_v = terr_field2_cubic(rq_b * vec2(0.37, 1.0), 24.0, px).x;
+            float streak = smoothstep(0.18, 0.76, stream_v + 0.44 * b_bank.x + 0.21 * b_grit.x);
+            float mica = smoothstep(0.42, 0.90, 0.55 * b_dust.x + 0.62 * b_fine.x + 0.48 * b_grit.x);
+            float basalt = smoothstep(0.34, 0.84, -0.64 * b_grit.x - 0.42 * b_dust.x - 0.36 * b_fine.x) * (0.28 + 0.72 * streak);
+
+            // Procedural embedded beach pebbles & scalloped shell chips (strata/surface.glsl:70-89)
+            float chip_cov = sand_w * (0.04 + 0.24 * pow(1.0 - loose, 2.0));
+            vec2 cs_big, cs_mid, cs_sm;
+            vec4 ch_big = terr_beach_chips(p_pom_wu, 12.0, chip_cov * 0.65, px, 7, cs_big);
+            vec4 ch_mid = terr_beach_chips(rq_b, 30.0, chip_cov + 0.045 * sand_w, px, 25, cs_mid);
+            vec4 ch_sm  = terr_beach_chips(transpose(TERR_SPIN) * p_pom_wu, 76.0, chip_cov + 0.085 * sand_w, px, 37, cs_sm);
+            vec4 ch_win = ch_big;
+            vec2 ch_slp = cs_big;
+            if (ch_mid.x > ch_win.x) { ch_win = ch_mid; ch_slp = transpose(TERR_SPIN) * cs_mid; }
+            if (ch_sm.x  > ch_win.x) { ch_win = ch_sm;  ch_slp = TERR_SPIN * cs_sm; }
+            float ch_rim = max(max(ch_big.z, ch_mid.z), ch_sm.z);
+            sand_slope = mix(sand_slope, sand_slope * 0.35 + ch_slp, ch_win.w);
+
+            // Neutralized sunlit coastal mineral sand albedo (strata/surface.glsl:225-239)
             float luma = dot(albedo, TERR_LUM);
-            sand_col = mix(albedo, vec3(luma), 0.08) * vec3(1.06, 1.03, 0.96);
-            float grain_mod = 1.0 + 0.025 * grain_x;
-            float crest_lift = mix(0.96, 1.05, crest_c);
-            sand_col *= grain_mod * crest_lift * h_cavity;
-            sand_col *= mix(vec3(1.0), vec3(1.025, 1.012, 0.985), loose);
-            sand_col += vec3(0.016, 0.015, 0.013) * mica;
+            sand_col = mix(albedo, vec3(luma), 0.20 * sand_w) * vec3(1.03, 1.005, 0.955);
+            float scatter = 0.095 * b_grain.x + 0.165 * b_grit.x + 0.195 * b_dust.x + 0.21 * b_fine.x;
+            float broad_tint = clamp(0.065 * b_bank.x + 0.050 * terr_val2(p_pom_wu * 8.4) + 0.035 * b_grain.x, -0.14, 0.14);
+            float grains_mod = clamp(1.0 + 0.78 * broad_tint + (0.80 + 0.18 * loose) * scatter, 0.48, 1.65);
+            float crest_lift = mix(0.93, 1.07, crest_c);
+            sand_col *= grains_mod * crest_lift * h_cavity;
+            sand_col *= 1.0 + sand_w * (0.22 * mica - 0.36 * basalt - 0.075 * streak);
+            sand_col *= mix(vec3(1.0), vec3(1.035, 1.012, 0.965), sand_w * loose);
 
-            sand_rough = clamp(0.77 + 0.07 * loose - 0.03 * crest_c - 0.05 * mica, 0.72, 0.86);
-            sand_f0 = vec3(0.024 + 0.012 * mica);
-            sand_f90 = vec3(0.52 + 0.08 * mica);
+            // Embedded dark/tan rounded beach pebbles & pale pearlescent shell fragments
+            if (ch_win.w > 0.001)
+            {
+                vec3 mineral = mix(vec3(0.30, 0.32, 0.36), vec3(0.84, 0.79, 0.76), ch_win.y);
+                if (ch_win.y > 0.73)
+                    mineral = mix(vec3(1.22, 1.14, 1.04), vec3(1.68, 1.68, 1.72), ch_win.y);
+                sand_col = mix(sand_col, sand_col * mineral, ch_win.w);
+            }
+            sand_col *= (1.0 - 0.10 * ch_rim);
+
+            sand_rough = clamp(0.80 + 0.055 * loose - 0.16 * ch_win.w + 0.03 * b_grit.x - 0.34 * mica, 0.34, 0.94);
+            sand_f0 = vec3(0.018 + 0.015 * ch_win.w + 0.042 * mica);
+            sand_f90 = vec3(0.46 + 0.16 * mica + 0.10 * ch_win.w);
         }
 
         // Inland grassy banks: seamless foreground root-thatch + mid/far coastal turf
@@ -874,41 +959,44 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             vec3 fb = terr_field2_cubic(rq, 117.0, px);
             vec3 fc = terr_field2_cubic(q, 310.0, px);
             vec3 fd = terr_field2_cubic(rq, 767.0, px);
+            vec3 fe = terr_field2_cubic(q, 1660.0, px); // early-outs past ~3.5m -> 0.00 ms on >92% of screen
 
             float mixDust = smoothstep(-0.36, 0.50, terr_val2(q * 4.9) + 0.34 * fa.x);
-            float amp = mix(0.60, 0.74 + 0.18 * mixDust, sand);
+            float amp = mix(0.66, 0.78 + 0.22 * mixDust, sand);
 
             dirt_slope = bed_slope
-                       + (0.058 * fa.yz
-                        + 0.072 * (transpose(TERR_SPIN) * fb.yz)
-                        + 0.082 * fc.yz
-                        + 0.075 * (transpose(TERR_SPIN) * fd.yz)) * amp;
+                       + (0.064 * fa.yz
+                        + 0.082 * (transpose(TERR_SPIN) * fb.yz)
+                        + 0.105 * fc.yz
+                        + 0.115 * (transpose(TERR_SPIN) * fd.yz)
+                        + 0.120 * fe.yz) * amp;
 
             vec4 grit = terr_grains2(rq, 194.0, px);
-            float granules = 0.45 + 0.35 * sand + 0.14 * loose;
-            dirt_slope -= granules * (transpose(TERR_SPIN) * grit.xy) * 0.36;
+            vec4 dust_g = terr_grains2(q, 509.0, px); // early-outs past ~3.5m
+            float granules = 0.50 + 0.38 * sand + 0.15 * loose;
+            dirt_slope -= granules * ((transpose(TERR_SPIN) * grit.xy) * 0.44 + dust_g.xy * 0.36);
 
             // Rich warm dusty terracotta-ochre Blood Gulch tone (matching earth6dirt-0-0.webp)
-            float fine = 0.070 * fa.x + 0.105 * fb.x + 0.145 * fc.x + 0.155 * fd.x;
-            float tone = clamp(1.0 + amp * fine * 0.78 + granules * grit.z * 0.58, 0.56, 1.42);
+            float fine = 0.082 * fa.x + 0.125 * fb.x + 0.180 * fc.x + 0.195 * fd.x + 0.215 * fe.x;
+            float tone = clamp(1.0 + amp * fine * 0.88 + granules * (grit.z + dust_g.z) * 0.72, 0.48, 1.52);
             float clump = smoothstep(0.09, 0.72, 0.55 * fb.x + 0.20 * fd.x + 0.61 * fc.x);
             float silt = smoothstep(-0.69, 0.80, mineral + 0.24 * fa.x);
             float coarse_raw = fc.x + 0.34 * fb.x + 0.23 * fd.x;
-            float coarse = smoothstep(0.14, 0.82, abs(coarse_raw)) * (1.0 - 0.34 * packed);
+            float coarse = smoothstep(0.12, 0.81, abs(coarse_raw)) * (1.0 - 0.34 * packed);
 
             float crest_w = smoothstep(0.46, 0.80, h_c) * sand;
             dirt_col = albedo * tone;
-            dirt_col *= 1.0 + 0.14 * (clump - 0.33);
-            dirt_col *= 1.0 + coarse * sign(coarse_raw) * 0.22;
+            dirt_col *= 1.0 + 0.18 * (clump - 0.33);
+            dirt_col *= 1.0 + coarse * sign(coarse_raw) * 0.34;
             // Soft sunlit terracotta-ochre crests & loose dust vs compacted pockets
-            dirt_col *= mix(vec3(0.95, 0.93, 0.90), vec3(1.03, 1.01, 0.98), sand);
+            dirt_col *= mix(vec3(0.94, 0.93, 0.89), vec3(1.04, 1.02, 0.98), sand);
             dirt_col *= mix(vec3(1.0), vec3(1.10, 1.04, 0.96), crest_w * 0.65);
-            dirt_col *= mix(vec3(1.02, 0.96, 0.90), vec3(0.96, 0.99, 1.01), silt * 0.45);
+            dirt_col *= mix(vec3(1.02, 0.96, 0.90), vec3(0.95, 0.99, 1.02), silt * 0.48);
             // Eroded hollows (analytical cavity), soft dendritic runoff veins, subtle hairline clay cracks
             dirt_col *= h_cavity * mix(1.0, 0.86, vein_c) * mix(1.0, 0.84, crack_c);
             // Subtle scattered pale sandstone/quartz grit flecks & embedded gravel
-            float quartz_fleck = clamp(grit.w * granules * 0.75 + max(0.0, gravel_c) * 0.45, 0.0, 1.0);
-            dirt_col += vec3(0.036, 0.026, 0.016) * quartz_fleck * (0.50 + 0.50 * h_cavity);
+            float quartz_fleck = clamp((grit.w + 0.65 * dust_g.w) * granules * 0.78 + max(0.0, gravel_c) * 0.45, 0.0, 1.0);
+            dirt_col += vec3(0.052, 0.036, 0.019) * quartz_fleck * (0.50 + 0.50 * h_cavity);
 
             // Matte dusty terracotta-ochre finish (roughness 0.78..0.92, zero plastic sheen)
             dirt_rough = clamp(mix(0.89, 0.81, packed) + 0.028 * fc.x - 0.04 * quartz_fleck + 0.02 * crack_c,

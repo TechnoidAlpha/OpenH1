@@ -191,6 +191,11 @@ vec4 klass;
 #include "scenery_flora.glsl"
 #include "fp_weapon_finish.glsl"
 #include "fp_launcher_finish.glsl"
+#include "vehicle_warthog.glsl"
+#include "vehicle_pelican.glsl"
+#include "vehicle_scorpion.glsl"
+#include "actor_jackal.glsl"
+#include "scenery_covenant.glsl"
 #elif !defined(MODEL) && defined(PT_NATIVE)
 #include "terrain_pbr.glsl"
 #endif
@@ -1109,6 +1114,101 @@ void main()
             pt_native_pack_outputs(pt_mdl_face, rl_n, rl_r, rl_f0, rl_f90,
                 owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
                 pt_toksvig_add_a2(rl_n), motion_word());
+        }
+        else if (sc_fam == 11u)
+        {
+            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
+            vec2 dux = dFdx(uv), duy = dFdy(uv);
+            float px = max(length(dpx), length(dpy));
+            vec3 wh_T, wh_B;
+            wh_tangent_from_derivs(pt_mdl_face, dpx, dpy, dux, duy, wh_T, wh_B);
+            vec3 wh_diff, wh_em, wh_n, wh_f0, wh_f90;
+            float wh_r;
+            warthog_pbr_eval_ex(sc_prof, vec3(0.0), false, mat3(1.0), uv,
+                pt_mdl_face, pt_mdl_shaded, wh_T, wh_B,
+                max(raw_model_diffuse, vec3(0.0)), pt_mdl_rough_raw,
+                m.specular, m.grazing, m.emission, b2.r, b2.b, px,
+                wh_diff, wh_n, wh_r, wh_f0, wh_f90, wh_em);
+            diffuse_albedo = vec4(wh_diff, any(greaterThan(wh_em, vec3(0.0))) ? 1.0 : 0.75);
+            emission = vec4(wh_em, 1.0);
+            pt_native_pack_outputs(pt_mdl_face, wh_n, wh_r, wh_f0, wh_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(wh_n), motion_word());
+        }
+        else if (sc_fam == 12u)
+        {
+            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
+            vec2 dux = dFdx(uv), duy = dFdy(uv);
+            vec3 pel_t, pel_b;
+            pelican_tangent_frame(pt_mdl_face, dpx, dpy, dux, duy, pel_t, pel_b);
+            float pel_ao = (!has_synth_pbr && has_orm) ? orm_tex.r : 1.0;
+            vec3 pel_diff, pel_em, pel_n, pel_f0, pel_f90;
+            float pel_r;
+            pelican_pbr_eval(sc_prof, false, vec3(0.0), vec3(0.0), mat3(1.0),
+                pt_mdl_face, pel_t, pel_b, uv, abs(dux) + abs(duy),
+                max(length(dpx), length(dpy)), max(raw_model_diffuse, vec3(0.0)),
+                b2.rgb, pel_ao, m.emission, 2,
+                pel_diff, pel_em, pel_n, pel_r, pel_f0, pel_f90);
+            diffuse_albedo = vec4(pel_diff, any(greaterThan(pel_em, vec3(0.0))) ? 1.0 : 0.75);
+            emission = vec4(pel_em, 1.0);
+            pt_native_pack_outputs(pt_mdl_face, pel_n, pel_r, pel_f0, pel_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(pel_n), motion_word());
+        }
+        else if (sc_fam == 13u)
+        {
+            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
+            vec2 dux = dFdx(uv), duy = dFdy(uv);
+            vec3 dnx = dFdx(pt_mdl_face), dny = dFdy(pt_mdl_face);
+            vec3 sc_T, sc_B;
+            scorpion_tangent_basis(pt_mdl_face, dpx, dpy, dux, duy, sc_T, sc_B);
+            float sc_bevel = scorpion_edge_bevel(dpx, dpy, dnx, dny, pt_mdl_face, pt_mdl_face);
+            vec3 sc_diff, sc_em, sc_n, sc_f0, sc_f90;
+            float sc_r;
+            scorpion_pbr_eval(2, sc_prof, false, world_position, pt_mdl_face, mat3(1.0),
+                pt_mdl_face, sc_T, sc_B, uv, b0.rgb, b2.rgb, m.emission, sc_bevel,
+                sc_diff, sc_em, sc_n, sc_r, sc_f0, sc_f90);
+            diffuse_albedo = vec4(sc_diff, any(greaterThan(sc_em, vec3(0.0))) ? 1.0 : 0.75);
+            emission = vec4(sc_em, 1.0);
+            pt_native_pack_outputs(pt_mdl_face, sc_n, sc_r, sc_f0, sc_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(sc_n), motion_word());
+        }
+        else if (sc_fam == 14u)
+        {
+            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
+            vec2 dux = dFdx(uv), duy = dFdy(uv);
+            vec3 grad_u, grad_v;
+            jackal_tangent_grads(pt_mdl_face, dpx, dpy, dux, duy, grad_u, grad_v);
+            vec3 jk_diff, jk_em, jk_n, jk_f0, jk_f90;
+            float jk_r;
+            jackal_pbr_eval(sc_prof, 2, uv, dux, duy, b0.rgb, b2.rgb, m.emission,
+                pt_mdl_face, pt_mdl_shaded, grad_u, grad_v,
+                jk_diff, jk_em, jk_n, jk_r, jk_f0, jk_f90);
+            diffuse_albedo = vec4(jk_diff, any(greaterThan(jk_em, vec3(0.0))) ? 1.0 : 0.75);
+            emission = vec4(jk_em, 1.0);
+            pt_native_pack_outputs(pt_mdl_face, jk_n, jk_r, jk_f0, jk_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(jk_n), motion_word());
+        }
+        else if (sc_fam == 15u)
+        {
+            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
+            vec2 dux = dFdx(uv), duy = dFdy(uv);
+            float px = max(length(dpx), length(dpy));
+            vec3 grad_u, grad_v;
+            cov_tangent_grads(pt_mdl_face, dpx, dpy, dux, duy, grad_u, grad_v);
+            vec3 cov_diff, cov_em, cov_n, cov_f0, cov_f90;
+            float cov_r;
+            cov_scenery_pbr_eval(2, sc_prof, world_position, world_position, false,
+                uv, dux, duy, max(raw_model_diffuse, vec3(0.0)), m.emission,
+                pt_mdl_face, pt_mdl_shaded, world_block.grid0.xyz, grad_u, grad_v, px,
+                cov_diff, cov_em, cov_n, cov_r, cov_f0, cov_f90);
+            diffuse_albedo = vec4(cov_diff, any(greaterThan(cov_em, vec3(0.0))) ? 1.0 : 0.75);
+            emission = vec4(cov_em, 1.0);
+            pt_native_pack_outputs(pt_mdl_face, cov_n, cov_r, cov_f0, cov_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(cov_n), motion_word());
         }
         else
         {

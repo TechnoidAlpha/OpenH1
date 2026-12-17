@@ -62,6 +62,11 @@
 #define PT_MAT_SCENERY_PROFILE_SHIFT    14u
 #define PT_MAT_SCENERY_PROFILE_MASK     15u
 #define PT_MAT_SCENERY_FAMILY_ROCK      1u
+#define PT_MAT_SCENERY_FAMILY_WARTHOG   11u
+#define PT_MAT_SCENERY_FAMILY_PELICAN   12u
+#define PT_MAT_SCENERY_FAMILY_SCORPION  13u
+#define PT_MAT_SCENERY_FAMILY_JACKAL    14u
+#define PT_MAT_SCENERY_FAMILY_COV_SCENERY 15u
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {

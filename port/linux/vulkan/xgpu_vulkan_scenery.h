@@ -23,6 +23,11 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_FLORA_BARK   8u
 #define XGPU_SCENERY_FAMILY_FLORA_LEAF   9u
 #define XGPU_SCENERY_FAMILY_FP_LAUNCHER  10u
+#define XGPU_SCENERY_FAMILY_WARTHOG      11u
+#define XGPU_SCENERY_FAMILY_PELICAN      12u
+#define XGPU_SCENERY_FAMILY_SCORPION     13u
+#define XGPU_SCENERY_FAMILY_JACKAL       14u
+#define XGPU_SCENERY_FAMILY_COV_SCENERY  15u
 
 /* Rock biome profiles (matching lt/scenery_rock.glsl) */
 #define XGPU_SCENERY_ROCK_BEACH          0u
@@ -45,6 +50,56 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_LAUNCHER_GRIP       0u
 #define XGPU_SCENERY_LAUNCHER_BODY       1u
 #define XGPU_SCENERY_LAUNCHER_TUBES      2u
+
+/* Warthog R8 profiles (matching lt/vehicle_warthog.glsl) */
+#define XGPU_SCENERY_WARTHOG_HULL           0u
+#define XGPU_SCENERY_WARTHOG_TIRES          1u
+#define XGPU_SCENERY_WARTHOG_TURRET         2u
+#define XGPU_SCENERY_WARTHOG_LIGHTS         3u
+#define XGPU_SCENERY_WARTHOG_WINDSHIELD     4u
+#define XGPU_SCENERY_WARTHOG_DECAL_SPEED    5u
+#define XGPU_SCENERY_WARTHOG_DECAL_BUTTONS  6u
+#define XGPU_SCENERY_WARTHOG_DECAL_SENSOR   7u
+#define XGPU_SCENERY_WARTHOG_DECAL_VELOCITY 8u
+#define XGPU_SCENERY_WARTHOG_METER_ENGINE   9u
+#define XGPU_SCENERY_WARTHOG_METER_SENSOR   10u
+#define XGPU_SCENERY_WARTHOG_METER_SPEED    11u
+#define XGPU_SCENERY_WARTHOG_AMMO_BELT      12u
+
+/* D77-TC Pelican R6 profiles (matching lt/vehicle_pelican.glsl) */
+#define XGPU_SCENERY_PELICAN_HULL           0u
+#define XGPU_SCENERY_PELICAN_BAY            1u
+#define XGPU_SCENERY_PELICAN_BAY_FLOOR      2u
+#define XGPU_SCENERY_PELICAN_BAY_SEAT_NET   3u
+#define XGPU_SCENERY_PELICAN_DECALS         4u
+#define XGPU_SCENERY_PELICAN_COCKPIT        5u
+#define XGPU_SCENERY_PELICAN_GLASS          6u
+
+/* M808B Scorpion R4 profiles (matching lt/vehicle_scorpion.glsl) */
+#define XGPU_SCENERY_SCORPION_HULL          0u
+#define XGPU_SCENERY_SCORPION_HULL_DARKENED 1u
+#define XGPU_SCENERY_SCORPION_HULL_DOUBLE   2u
+#define XGPU_SCENERY_SCORPION_HEADLIGHT     3u
+#define XGPU_SCENERY_SCORPION_TREAD         4u
+
+/* Covenant Jackal R4 actor & carried shield profiles (matching lt/actor_jackal.glsl) */
+#define XGPU_SCENERY_JACKAL_TEETH           0u
+#define XGPU_SCENERY_JACKAL_HEAD            1u
+#define XGPU_SCENERY_JACKAL_EYES            2u
+#define XGPU_SCENERY_JACKAL_ARMS            3u
+#define XGPU_SCENERY_JACKAL_TORSO           4u
+#define XGPU_SCENERY_JACKAL_LEGS            5u
+#define XGPU_SCENERY_JACKAL_SHIELD          6u
+
+/* Covenant Scenery R3 profiles (matching lt/scenery_covenant.glsl) */
+#define XGPU_SCENERY_COV_STORAGE            0u
+#define XGPU_SCENERY_COV_STORAGE_LARGE      1u
+#define XGPU_SCENERY_COV_UPLINK_CASING      2u
+#define XGPU_SCENERY_COV_UPLINK_MAST        3u
+#define XGPU_SCENERY_COV_FIELD_ENGINE       4u
+#define XGPU_SCENERY_COV_FIELD_SHELL        5u
+#define XGPU_SCENERY_COV_FIELD_SHIELD       6u
+#define XGPU_SCENERY_COV_METAL              7u
 
 /* Standalone double-precision port of tools/rock_study/contact.py::contact().
  * rock_tris_xyz:   rock_tri_count * 9 floats (world-space triangles)

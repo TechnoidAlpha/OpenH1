@@ -19,6 +19,11 @@
 #define FPW_COMPUTE_SAFE
 #include "fp_weapon_finish.glsl"
 #include "fp_launcher_finish.glsl"
+#include "vehicle_warthog.glsl"
+#include "vehicle_pelican.glsl"
+#include "vehicle_scorpion.glsl"
+#include "actor_jackal.glsl"
+#include "scenery_covenant.glsl"
 
 #ifndef SCENE_MESH_TRI_COUNT
 #define SCENE_MESH_TRI_COUNT 1u
@@ -71,6 +76,11 @@
 #define PT_MAT_SCENERY_FAMILY_ROCK 1u
 #define PT_MAT_SCENERY_FAMILY_FRAG_GRENADE 6u
 #define PT_MAT_SCENERY_FAMILY_FP_LAUNCHER 10u
+#define PT_MAT_SCENERY_FAMILY_WARTHOG 11u
+#define PT_MAT_SCENERY_FAMILY_PELICAN 12u
+#define PT_MAT_SCENERY_FAMILY_SCORPION 13u
+#define PT_MAT_SCENERY_FAMILY_JACKAL 14u
+#define PT_MAT_SCENERY_FAMILY_COV_SCENERY 15u
 
 // Exact PT-native G-buffer constants from lt/material_draw.frag (#ifdef PT_NATIVE)
 #define PRIMARY_PT_MAT_REFLECT_CONDUCTOR 0.2
@@ -365,7 +375,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
     mat4x3 to_world = primary_load_xform(inst_at + SCENE_INSTANCE_TRANSFORM);
     mat4x3 prev_to_world = primary_load_xform(prev_at + SCENE_INSTANCE_PREV_TRANSFORM);
 
-    vec3 world_pos[3], prev_world_pos[3];
+    vec3 world_pos[3], prev_world_pos[3], local_pos[3];
     vec3 local_n[3], local_t[3];
     vec2 uv[3];
     float flip = 1.0;
@@ -396,6 +406,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
             local_n[c] = primary_unfold(unpackSnorm2x16(table.words[attr_at + 2u]));
             local_t[c] = primary_unfold(unpackSnorm2x16(table.words[attr_at + 3u]));
         }
+        local_pos[c] = lpos;
         world_pos[c] = to_world * vec4(lpos, 1.0);
 
         vec3 prev_lpos = lpos;
@@ -941,6 +952,125 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                     rl_diff, rl_em, rl_n, rl_r, rl_f0, rl_f90);
                 primary_pt_native_store(pixel, geo_n, rl_n, rl_r, rl_f0, rl_f90,
                     rl_diff, rl_em, out_owner, pt_mdl_gz_key, two_sided, false,
+                    model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_WARTHOG)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float bu = uintBitsToFloat(table.words[ev_at + 10u]);
+                float bv = uintBitsToFloat(table.words[ev_at + 11u]);
+                vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
+                vec2 uv0 = st * base_scale;
+                float px = max(length(dpx), length(dpy));
+                vec3 p_local = w.x * local_pos[0] + w.y * local_pos[1] + w.z * local_pos[2];
+                vec3 p_bind = p_local + vec3(0.0, 0.0, 0.42);
+                vec3 wh_diff, wh_em, wh_n, wh_f0, wh_f90;
+                float wh_r;
+                warthog_pbr_eval_ex(sc_prof, p_bind, true, normal_to_world, uv0,
+                    geo_n, normalize(mr.shaded), tbn[0], tbn[1],
+                    max(raw_model_diffuse, vec3(0.0)), float(primary_share_byte(mr.roughness)) * (1.0 / 255.0),
+                    m.specular, m.grazing, m.emission, mr.b2.r, mr.b2.b, px,
+                    wh_diff, wh_n, wh_r, wh_f0, wh_f90, wh_em);
+                primary_pt_native_store(pixel, geo_n, wh_n, wh_r, wh_f0, wh_f90,
+                    wh_diff, wh_em, out_owner, pt_mdl_gz_key, two_sided, false,
+                    model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_PELICAN)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float bu = uintBitsToFloat(table.words[ev_at + 10u]);
+                float bv = uintBitsToFloat(table.words[ev_at + 11u]);
+                vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
+                vec2 uv0 = st * base_scale;
+                vec2 fw_uv0 = abs(duv_dx * base_scale) + abs(duv_dy * base_scale);
+                mat3 pel_l2w = mat3(to_world);
+                mat3 pel_w2l = inverse(pel_l2w);
+                vec3 pel_lp = pel_w2l * (p_curr - to_world[3]);
+                vec3 pel_ln = normalize(pel_w2l * geo_n);
+                float pel_ao = mr.has_orm ? mr.orm_tex.r : 1.0;
+                vec3 pel_diff, pel_em, pel_n, pel_f0, pel_f90;
+                float pel_r;
+                pelican_pbr_eval(sc_prof, true, pel_lp, pel_ln, pel_l2w,
+                    geo_n, tbn[0], tbn[1], uv0, fw_uv0,
+                    max(length(dpx), length(dpy)), max(raw_model_diffuse, vec3(0.0)),
+                    mr.b2.rgb, pel_ao, m.emission, 2,
+                    pel_diff, pel_em, pel_n, pel_r, pel_f0, pel_f90);
+                primary_pt_native_store(pixel, geo_n, pel_n, pel_r, pel_f0, pel_f90,
+                    pel_diff, pel_em, out_owner, pt_mdl_gz_key, two_sided, false,
+                    model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_SCORPION)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float bu = uintBitsToFloat(table.words[ev_at + 10u]);
+                float bv = uintBitsToFloat(table.words[ev_at + 11u]);
+                vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
+                vec2 uv0 = st * base_scale;
+                vec2 dux0 = duv_dx * base_scale;
+                vec2 duy0 = duv_dy * base_scale;
+                vec3 p_obj = w.x * local_pos[0] + w.y * local_pos[1] + w.z * local_pos[2];
+                vec3 ng_raw = cross(local_pos[1] - local_pos[0], local_pos[2] - local_pos[0]);
+                vec3 ng_obj = dot(ng_raw, ng_raw) > 1.0e-18 ? normalize(ng_raw) : vec3(0.0, 0.0, 1.0);
+                vec3 flat_w = area > 1.0e-24 ? normalize(plane) : geo_n;
+                if (dot(flat_w, geo_n) < 0.0) { flat_w = -flat_w; ng_obj = -ng_obj; }
+                vec3 sc_T, sc_B;
+                scorpion_tangent_basis(geo_n, dpx, dpy, dux0, duy0, sc_T, sc_B);
+                float sc_bevel = scorpion_edge_bevel(dpx, dpy, dgeo_dx, dgeo_dy, geo_n, flat_w);
+                vec3 sc_diff, sc_em, sc_n, sc_f0, sc_f90;
+                float sc_r;
+                scorpion_pbr_eval(2, sc_prof, true, p_obj, ng_obj, mat3(to_world),
+                    geo_n, sc_T, sc_B, uv0, mr.b0.rgb, mr.b2.rgb, m.emission, sc_bevel,
+                    sc_diff, sc_em, sc_n, sc_r, sc_f0, sc_f90);
+                primary_pt_native_store(pixel, geo_n, sc_n, sc_r, sc_f0, sc_f90,
+                    sc_diff, sc_em, out_owner, pt_mdl_gz_key, two_sided, false,
+                    model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_JACKAL)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float bu = uintBitsToFloat(table.words[ev_at + 10u]);
+                float bv = uintBitsToFloat(table.words[ev_at + 11u]);
+                vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
+                vec2 uv0 = st * base_scale;
+                vec2 dux0 = duv_dx * base_scale;
+                vec2 duy0 = duv_dy * base_scale;
+                vec3 grad_u, grad_v;
+                jackal_tangent_grads(geo_n, dpx, dpy, dux0, duy0, grad_u, grad_v);
+                vec3 jk_diff, jk_em, jk_n, jk_f0, jk_f90;
+                float jk_r;
+                jackal_pbr_eval(sc_prof, 2, uv0, dux0, duy0, mr.b0.rgb, mr.b2.rgb, m.emission,
+                    geo_n, normalize(mr.shaded), grad_u, grad_v,
+                    jk_diff, jk_em, jk_n, jk_r, jk_f0, jk_f90);
+                primary_pt_native_store(pixel, geo_n, jk_n, jk_r, jk_f0, jk_f90,
+                    jk_diff, jk_em, out_owner, pt_mdl_gz_key, two_sided, false,
+                    model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                return;
+            }
+            if (sc_fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY)
+            {
+                int sc_prof = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
+                float bu = uintBitsToFloat(table.words[ev_at + 10u]);
+                float bv = uintBitsToFloat(table.words[ev_at + 11u]);
+                vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
+                vec2 uv0 = st * base_scale;
+                vec2 dux0 = duv_dx * base_scale;
+                vec2 duy0 = duv_dy * base_scale;
+                float px = max(length(dpx), length(dpy));
+                vec3 grad_u, grad_v;
+                cov_tangent_grads(geo_n, dpx, dpy, dux0, duy0, grad_u, grad_v);
+                vec3 obj_p = cov_world_to_local(to_world, p_curr);
+                vec3 cov_diff, cov_em, cov_n, cov_f0, cov_f90;
+                float cov_r;
+                cov_scenery_pbr_eval(2, sc_prof, p_curr, obj_p, true,
+                    uv0, dux0, duy0, max(raw_model_diffuse, vec3(0.0)), m.emission,
+                    geo_n, geo_n, eye, grad_u, grad_v, px,
+                    cov_diff, cov_em, cov_n, cov_r, cov_f0, cov_f90);
+                primary_pt_native_store(pixel, geo_n, cov_n, cov_r, cov_f0, cov_f90,
+                    cov_diff, cov_em, out_owner, pt_mdl_gz_key, two_sided, false,
                     model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
                 return;
             }

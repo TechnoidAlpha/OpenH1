@@ -2680,16 +2680,17 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 			float theta = (float)i * 2.39996323f + (r1 - 0.5f) * 0.48f + (float)p * 1.17f;
 			float origin[3];
 			float clump_v = 0.55f + 0.45f * (1.0f - 0.55f * rad_u * rad_u);
-			float base_h = (0.048f + 0.056f * r2) * proto_hscale[p] * (1.0f - 0.14f * rad_u * rad_u);
+			/* Astra land.py:225 exact short meadow blade height (0.016..0.046 wu ~ 5-14 cm) */
+			float base_h = (0.017f + 0.028f * r2) * proto_hscale[p] * (1.0f - 0.14f * rad_u * rad_u);
 			float yaw = r3 * (2.0f * (float)M_PI);
 			float wind_x = 0.22f + 0.18f * cosf(theta * 0.5f + (float)p);
 			float wind_y = 0.10f + 0.14f * sinf(theta * 0.5f + (float)p);
 			int blades = (rad_u < 0.72f) ? (6 + ((hs2 & 3u) != 0u ? 1 : 0)) : (5 + ((hs2 & 1u) ? 1 : 0));
 
-			/* Subtle root sink (-0.0055 + blade -0.0026 = -0.0081 wu) keeps every blade rooted on rolling hills */
+			/* Subtle root sink (-0.0028 + blade -0.0022) keeps short Astra blades cleanly rooted */
 			origin[0] = cosf(theta) * r;
 			origin[1] = sinf(theta) * r;
-			origin[2] = -0.0055f - 0.0030f * rad_u * rad_u;
+			origin[2] = -0.0028f - 0.0018f * rad_u * rad_u;
 
 			(void)clutter_emit_grass_tuft_hero(&cb, origin, up_z, base_h, yaw, grass_ref_soil,
 				0.92f, clump_v, 0.68f + 0.24f * r1, wind_x, wind_y, proto_dry[p],
@@ -2745,8 +2746,8 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 			float r = R * rad_u;
 			float theta = (float)i * 2.39996323f + (r1 - 0.5f) * 0.50f + (float)p * 0.9f;
 			float origin[3];
-			/* Tall dramatic arching blades (0.080..0.145 wu) tapering gently toward clump rim */
-			float base_h = (0.082f + 0.048f * r2) * (1.0f - 0.20f * rad_u * rad_u);
+			/* Natural meadow clump accents (0.030..0.056 wu ~ 9-17 cm) */
+			float base_h = (0.030f + 0.026f * r2) * (1.0f - 0.18f * rad_u * rad_u);
 			float yaw = r3 * (2.0f * (float)M_PI);
 			float wind_x = 0.26f + 0.18f * cosf(theta * 0.5f);
 			float wind_y = 0.14f + 0.14f * sinf(theta * 0.5f);
@@ -2754,7 +2755,7 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 
 			origin[0] = cosf(theta) * r;
 			origin[1] = sinf(theta) * r;
-			origin[2] = -0.0055f - 0.0025f * rad_u * rad_u;
+			origin[2] = -0.0030f - 0.0018f * rad_u * rad_u;
 
 			(void)clutter_emit_grass_tuft_hero(&cb, origin, up_z, base_h, yaw, grass_ref_soil,
 				0.96f, 0.85f, 0.72f + 0.22f * r1, wind_x, wind_y, 0.44f, 0.68f, hs ^ 0x55aa33u, blades);
@@ -2768,7 +2769,7 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 			float r = R * 0.72f * sqrtf(((float)i + 0.5f * r0) / (float)NUM_STALKS);
 			float theta = (float)i * 2.39996323f + r1 * 0.6f;
 			float origin[3] = { cosf(theta) * r, sinf(theta) * r, -0.0050f };
-			float sh = 0.110f + 0.045f * r0;
+			float sh = 0.048f + 0.024f * r0;
 			(void)clutter_emit_seed_stalk(&cb, origin, up_z, sh, r1 * (2.0f * (float)M_PI), 0.24f, 0.14f, hs);
 		}
 
@@ -2795,9 +2796,9 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 	{
 		struct clutter_builder cb;
 		const float R = 0.30f;
-		const uint32_t NUM_TIER_A = 8u;   /* 5-11 cm angular fractured cobbles */
-		const uint32_t NUM_TIER_B = 40u;  /* 2-5 cm medium angular scree */
-		const uint32_t NUM_TIER_C = 152u; /* 8mm-2cm crisp tetrahedral gravel chips */
+		const uint32_t NUM_TIER_A = 4u;   /* Astra land.py:209 sparse 2.5-5.8 cm weathered cobbles */
+		const uint32_t NUM_TIER_B = 18u;  /* Astra land.py:210 medium 1-3 cm angular scree */
+		const uint32_t NUM_TIER_C = 64u;  /* Astra land.py:211 fine 4-10 mm gravel chips */
 		const int is_dark_scree = (biome == XGPU_SCENERY_ROCK_SNOW || biome == XGPU_SCENERY_ROCK_VOLCANIC);
 		const uint16_t mat_id = is_dark_scree ? XGPU_TERRAIN_CLUTTER_MAT_SCREE : XGPU_TERRAIN_CLUTTER_MAT_PEBBLE;
 		const float kind_f = is_dark_scree ? 1.0f : 0.0f;
@@ -2818,7 +2819,7 @@ int xgpu_terrain_build_prototypes(uint32_t biome,
 			uint32_t hs2 = terrain_hash_u32(hs ^ 0xc2b2ae35u);
 			float r2 = (float)(hs2 & 0xFFFFu) * (1.0f / 65535.0f);
 			float r3 = (float)((hs2 >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
-			float rad = 0.017f + 0.020f * r0 * r0;
+			float rad = 0.0085f + 0.0110f * r0 * r0;
 			float ay = 0.58f + 0.42f * r1;
 			float az = 0.42f + 0.34f * r2;
 			float yaw = r3 * (2.0f * (float)M_PI);
@@ -4069,15 +4070,17 @@ static uint32_t terrain_scatter_instances_core(const struct terrain_grid_state *
 
 				if (biome == XGPU_SCENERY_ROCK_DESERT)
 				{
-					if (grass_mask <= 0.06f) continue;
-					clump = terrain_clampf(0.58f + 0.45f * terrain_noise2(plx * 1.45f, ply * 1.45f, 251u), 0.25f, 1.0f);
-					grass_p = terrain_clampf((grass_mask - 0.06f) * 3.10f, 0.0f, 1.0f) * (0.86f + 0.14f * clump);
+					/* Astra land.py:214 moisture-driven organic meadow ribbons strictly where grass_mask > 0.085 */
+					if (grass_mask <= 0.085f) continue;
+					clump = terrain_clampf(0.48f + 0.65f * terrain_noise2(plx * 1.15f, ply * 0.72f, 251u) +
+						0.30f * terrain_noise2(plx * 2.60f, ply * 2.60f, 257u), 0.0f, 1.0f);
+					grass_p = terrain_clampf((grass_mask - 0.085f) * 2.60f, 0.0f, 1.0f) * (0.24f + 0.84f * clump * clump);
 				}
 				else if (biome == XGPU_SCENERY_ROCK_BEACH)
 				{
-					if (grass_mask <= 0.08f) continue;
-					clump = terrain_clampf(0.58f + 0.45f * terrain_noise2(plx * 1.45f, ply * 1.45f, 251u), 0.25f, 1.0f);
-					grass_p = terrain_clampf((grass_mask - 0.08f) * 2.90f, 0.0f, 1.0f) * (0.86f + 0.14f * clump);
+					if (grass_mask <= 0.10f) continue;
+					clump = terrain_clampf(0.50f + 0.55f * terrain_noise2(plx * 1.20f, ply * 0.80f, 251u), 0.0f, 1.0f);
+					grass_p = terrain_clampf((grass_mask - 0.10f) * 2.50f, 0.0f, 1.0f) * (0.28f + 0.78f * clump);
 				}
 				else /* FOREST */
 				{
@@ -4127,9 +4130,9 @@ static uint32_t terrain_scatter_instances_core(const struct terrain_grid_state *
 
 	/* ---- PASS 1B: Inner Hero Zone Stones / Scree / Coastal Shells ---- */
 	{
-		const float STEP = (biome == XGPU_SCENERY_ROCK_DESERT) ? 0.37f :
-			(biome == XGPU_SCENERY_ROCK_BEACH ? 0.65f :
-			(biome == XGPU_SCENERY_ROCK_VOLCANIC ? 0.50f : 0.72f));
+		const float STEP = (biome == XGPU_SCENERY_ROCK_DESERT) ? 0.58f :
+			(biome == XGPU_SCENERY_ROCK_BEACH ? 0.72f :
+			(biome == XGPU_SCENERY_ROCK_VOLCANIC ? 0.54f : 0.75f));
 		int32_t gx0 = (int32_t)floorf((eye[0] - 7.5f) / STEP);
 		int32_t gx1 = (int32_t)floorf((eye[0] + 7.5f) / STEP);
 		int32_t gy0 = (int32_t)floorf((eye[1] - 7.5f) / STEP);
@@ -4185,12 +4188,13 @@ static uint32_t terrain_scatter_instances_core(const struct terrain_grid_state *
 
 				if (biome == XGPU_SCENERY_ROCK_DESERT)
 				{
-					float dirt_f = terrain_clampf(1.0f - grass_mask * 1.48f, 0.0f, 1.0f);
-					float stone_p = terrain_clampf((0.52f + 0.48f * wash) * dirt_f, 0.0f, 0.96f);
-					if (grass_mask >= 0.55f || roll >= stone_p)
+					/* Astra earth6dirt-0-0.webp: sparse natural weathered cobbles clustered in washes & boulder halos */
+					float dirt_f = terrain_clampf(1.0f - grass_mask * 1.65f, 0.0f, 1.0f);
+					float stone_p = terrain_clampf((0.20f + 0.48f * wash * wash) * dirt_f, 0.0f, 0.78f);
+					if (grass_mask >= 0.48f || roll >= stone_p)
 						continue;
 					proto_id = 6u + (cell_h & 3u);
-					scale = 0.78f + 0.46f * r_sz;
+					scale = 0.76f + 0.38f * r_sz;
 				}
 				else if (biome == XGPU_SCENERY_ROCK_BEACH)
 				{
@@ -4473,9 +4477,7 @@ int xgpu_vulkan_terrain_enabled(void)
 
 int xgpu_vulkan_terrain_clutter_enabled(void)
 {
-	/* Opt-in via HALO_SCENERY_CLUTTER=1 while Astra-faithful grass/scree shading & placement are rebuilt. */
-	const char *val = getenv("HALO_SCENERY_CLUTTER");
-	return (val && strcmp(val, "1") == 0);
+	return terrain_env_enabled("HALO_SCENERY_CLUTTER");
 }
 
 static void terrain_fold_shader(const char *src, char *dst, size_t dst_sz)

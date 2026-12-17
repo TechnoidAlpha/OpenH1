@@ -49,6 +49,11 @@ tires and Scorpion 3D track cleats are preserved untouched):
 #include "scenery_frag.h"
 #include "scenery_flora.h"
 #include "scenery_launcher.h"
+#include "scenery_warthog.h"
+#include "scenery_pelican.h"
+#include "scenery_scorpion.h"
+#include "scenery_jackal.h"
+#include "scenery_covenant.h"
 
 #include <float.h>
 #include <math.h>
@@ -81,6 +86,9 @@ enum
 	_mtess_target_scenery_rock = 4,
 	_mtess_target_frag_grenade = 5,
 	_mtess_target_scenery_flora = 6,
+	_mtess_target_scenery_covenant = 7,
+	_mtess_target_pelican = 8,
+	_mtess_target_actor_jackal = 9,
 	_mtess_frag_role_none = 0,
 	_mtess_frag_role_body = 1,
 	_mtess_frag_role_upper = 2,
@@ -90,7 +98,7 @@ enum
 	_mtess_normal_profile_pistol_fp = 2,
 	_mtess_normal_profile_launcher_body = 3,
 	_mtess_normal_profile_launcher_tubes = 4,
-	MTESS_MAX_BACKUPS = 1024,
+	MTESS_MAX_BACKUPS = 2048,
 	MTESS_K3_MAX_TRIS = 650,
 	MTESS_MAX_ORIG_TRIS = 4000,
 	MTESS_MAX_SUBDIV_TRIS = 32000,
@@ -430,6 +438,21 @@ static int classify_target_model(char const *name)
 	if (scenery_flora_enabled() && scenery_flora_classify_model(name) >= 0)
 	{
 		return _mtess_target_scenery_flora;
+	}
+
+	if (scenery_covenant_enabled() && scenery_covenant_classify_model(name) >= 0)
+	{
+		return _mtess_target_scenery_covenant;
+	}
+
+	if (scenery_pelican_enabled() && scenery_pelican_is_model(folded))
+	{
+		return _mtess_target_pelican;
+	}
+
+	if (scenery_jackal_r4_enabled() && scenery_jackal_is_model(folded))
+	{
+		return _mtess_target_actor_jackal;
 	}
 
 	if (frag_grenade_r2_enabled() &&
@@ -1585,6 +1608,8 @@ static void recompute_normals_and_tangents(
 
 static boolean process_model_part(
 	struct mtess_model_geometry_part *part,
+	boolean warthog_r8_hull,
+	long lod_slot,
 	long *out_old_tris,
 	long *out_new_tris)
 {
@@ -2023,6 +2048,9 @@ static boolean process_model_part(
 
 	recompute_normals_and_tangents(sub_verts, sub_vcount, sub_tris, sub_tcount,
 		sub_vert_weld, sub_weld_count, winding_sign);
+
+	if (warthog_r8_hull)
+		(void)scenery_warthog_refine_hull(&sub_verts, &sub_vcount, &sub_tris, &sub_tcount, lod_slot);
 
 	/* 9. Repack vertices in original format & allocate persistent geometry buffers */
 	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
@@ -4911,6 +4939,538 @@ cleanup:
 	return ok;
 }
 
+static boolean mtess_unpack_part_uncompressed(
+	struct mtess_model_geometry_part const *part,
+	struct model_vertex_uncompressed **out_verts,
+	long *out_vcount,
+	unsigned short **out_tris,
+	long *out_tcount,
+	short *out_vtype)
+{
+	short orig_vtype;
+	long orig_vcount, orig_tcount = 0, index_count, i;
+	byte *locked_vb = NULL, *locked_ib = NULL;
+	struct model_vertex_uncompressed *orig_verts = NULL;
+	unsigned short *orig_tris = NULL;
+
+	if (!part || !out_verts || !out_vcount || !out_tris || !out_tcount || !out_vtype)
+		return FALSE;
+	orig_vtype = part->vertex_buffer.type;
+	orig_vcount = part->vertex_buffer.count;
+	if ((orig_vtype != _rasterizer_vertex_type_model_compressed &&
+		 orig_vtype != _rasterizer_vertex_type_model_uncompressed) ||
+		orig_vcount < 3 || orig_vcount >= UNSIGNED_SHORT_MAX)
+	{
+		return FALSE;
+	}
+	if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+		index_count = part->triangle_buffer.count + 2;
+	else if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+		index_count = part->triangle_buffer.count * 3;
+	else
+		return FALSE;
+	if (index_count < 3 || index_count > 262144)
+		return FALSE;
+
+	IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format,
+		0, 0, &locked_vb, D3DLOCK_READONLY);
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_vb || !locked_ib)
+	{
+		if (locked_vb)
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		if (locked_ib)
+			IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		return FALSE;
+	}
+
+	orig_verts = (struct model_vertex_uncompressed *)malloc((size_t)orig_vcount * sizeof(*orig_verts));
+	orig_tris = (unsigned short *)malloc((size_t)part->triangle_buffer.count * 3UL * sizeof(unsigned short));
+	if (!orig_verts || !orig_tris)
+	{
+		IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+		IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+		safe_free(orig_tris);
+		safe_free(orig_verts);
+		return FALSE;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		struct model_vertex_compressed const *src = (struct model_vertex_compressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+
+			dst->position = src[i].position;
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			dst->normal = uncompress_int32_to_real_vector3d(src[i].normal);
+			dst->binormal = uncompress_int32_to_real_vector3d(src[i].binormal);
+			dst->tangent = uncompress_int32_to_real_vector3d(src[i].tangent);
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
+			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
+			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
+			dst->node_weights[1] = 1.0f - dst->node_weights[0];
+		}
+	}
+	else
+	{
+		struct model_vertex_uncompressed const *src = (struct model_vertex_uncompressed const *)locked_vb;
+
+		for (i = 0; i < orig_vcount; i++)
+		{
+			struct model_vertex_uncompressed *dst = &orig_verts[i];
+			real w0, w1, wsum;
+
+			*dst = src[i];
+			if (!is_finite_real(dst->position.x) || !is_finite_real(dst->position.y) || !is_finite_real(dst->position.z))
+			{
+				dst->position.x = 0.0f;
+				dst->position.y = 0.0f;
+				dst->position.z = 0.0f;
+			}
+			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
+			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
+			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
+			if (!is_finite_real(dst->texcoord.x)) dst->texcoord.x = 0.0f;
+			if (!is_finite_real(dst->texcoord.y)) dst->texcoord.y = 0.0f;
+			w0 = is_finite_real(dst->node_weights[0]) ? clamp01(dst->node_weights[0]) : 1.0f;
+			w1 = is_finite_real(dst->node_weights[1]) ? clamp01(dst->node_weights[1]) : (1.0f - w0);
+			wsum = w0 + w1;
+			if (wsum > 1e-6f)
+			{
+				dst->node_weights[0] = w0 / wsum;
+				dst->node_weights[1] = w1 / wsum;
+			}
+			else
+			{
+				dst->node_weights[0] = 1.0f;
+				dst->node_weights[1] = 0.0f;
+			}
+		}
+	}
+
+	{
+		unsigned short const *indices = (unsigned short const *)locked_ib;
+		long step_i = (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip) ? 1 : 3;
+
+		for (i = 0; i + 2 < index_count; i += step_i)
+		{
+			unsigned short a = indices[i];
+			unsigned short b = indices[i + 1];
+			unsigned short c = indices[i + 2];
+
+			if (a == b || b == c || a == c ||
+				a >= (unsigned short)orig_vcount ||
+				b >= (unsigned short)orig_vcount ||
+				c >= (unsigned short)orig_vcount)
+			{
+				continue;
+			}
+			if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip && (i & 1))
+			{
+				unsigned short swap = b;
+				b = c;
+				c = swap;
+			}
+			orig_tris[orig_tcount * 3 + 0] = a;
+			orig_tris[orig_tcount * 3 + 1] = b;
+			orig_tris[orig_tcount * 3 + 2] = c;
+			orig_tcount++;
+		}
+	}
+
+	IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)part->vertex_buffer.hardware_format);
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+	if (orig_tcount <= 0)
+	{
+		safe_free(orig_tris);
+		safe_free(orig_verts);
+		return FALSE;
+	}
+	*out_verts = orig_verts;
+	*out_vcount = orig_vcount;
+	*out_tris = orig_tris;
+	*out_tcount = orig_tcount;
+	*out_vtype = orig_vtype;
+	return TRUE;
+}
+
+static boolean mtess_replace_part_buffers(
+	struct mtess_model_geometry_part *part,
+	short orig_vtype,
+	struct model_vertex_uncompressed *verts,
+	long vcount,
+	unsigned short const *tris,
+	long tcount,
+	char const *tag_prefix)
+{
+	void *vb_mem = NULL, *ib_mem = NULL;
+	boolean vb_contiguous = FALSE, ib_contiguous = FALSE;
+	unsigned long vb_bytes, ib_bytes;
+	struct vertex_buffer new_vb;
+	struct triangle_buffer new_ib;
+	char geo_name[64];
+
+	if (!part || !verts || !tris || vcount < 3 || vcount >= UNSIGNED_SHORT_MAX || tcount <= 0 ||
+		g_backup_count >= MTESS_MAX_BACKUPS)
+	{
+		return FALSE;
+	}
+	memset(&new_vb, 0, sizeof(new_vb));
+	memset(&new_ib, 0, sizeof(new_ib));
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+		vb_bytes = (unsigned long)vcount * (unsigned long)sizeof(struct model_vertex_compressed);
+	else
+		vb_bytes = (unsigned long)vcount * (unsigned long)sizeof(struct model_vertex_uncompressed);
+	ib_bytes = (unsigned long)tcount * 3UL * (unsigned long)sizeof(unsigned short);
+
+	vb_mem = geometry_mem_alloc(vb_bytes, &vb_contiguous);
+	ib_mem = geometry_mem_alloc(ib_bytes, &ib_contiguous);
+	if (!vb_mem || !ib_mem)
+	{
+		if (vb_mem) geometry_mem_free(vb_mem, vb_contiguous);
+		if (ib_mem) geometry_mem_free(ib_mem, ib_contiguous);
+		return FALSE;
+	}
+
+	if (orig_vtype == _rasterizer_vertex_type_model_compressed)
+	{
+		rasterizer_geometry_compress_vertices(
+			_rasterizer_vertex_type_model_uncompressed,
+			vcount,
+			vb_mem,
+			(long)vb_bytes,
+			verts,
+			vcount * (long)sizeof(struct model_vertex_uncompressed));
+	}
+	else
+	{
+		memcpy(vb_mem, verts, (size_t)vb_bytes);
+	}
+	memcpy(ib_mem, tris, (size_t)ib_bytes);
+
+	snprintf(geo_name, sizeof(geo_name), "%s vb %ld", tag_prefix, g_backup_count);
+	d3d8_geometry_named(vb_mem, vb_bytes, geo_name);
+	snprintf(geo_name, sizeof(geo_name), "%s ib %ld", tag_prefix, g_backup_count);
+	d3d8_geometry_named(ib_mem, ib_bytes, geo_name);
+
+	if (!rasterizer_vertex_buffer_new(&new_vb, orig_vtype, vcount, vb_mem, (long)vb_bytes) ||
+		!rasterizer_triangle_buffer_new(&new_ib, _triangle_buffer_type_triangles, tcount, ib_mem))
+	{
+		if (new_ib.hardware_format)
+			rasterizer_triangle_buffer_delete(&new_ib);
+		if (new_vb.hardware_format)
+			rasterizer_vertex_buffer_delete(&new_vb);
+		d3d8_geometry_unnamed(vb_mem);
+		geometry_mem_free(vb_mem, vb_contiguous);
+		d3d8_geometry_unnamed(ib_mem);
+		geometry_mem_free(ib_mem, ib_contiguous);
+		return FALSE;
+	}
+
+	{
+		struct mtess_backup *b = &g_backups[g_backup_count++];
+
+		b->part = part;
+		b->orig_vertex_buffer = part->vertex_buffer;
+		b->orig_triangle_buffer = part->triangle_buffer;
+		b->vb_mem = vb_mem;
+		b->vb_contiguous = vb_contiguous;
+		b->ib_mem = ib_mem;
+		b->ib_contiguous = ib_contiguous;
+		part->vertex_buffer = new_vb;
+		part->triangle_buffer = new_ib;
+	}
+	return TRUE;
+}
+
+static boolean process_scenery_pelican_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *ref_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+	if (scenery_pelican_refine_part(orig_verts, orig_vcount, orig_tris, orig_tcount,
+			part_role, 0L, &ref_verts, &ref_vcount, &ref_tris, &ref_tcount))
+	{
+		if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, "scenery_pelican"))
+		{
+			if (out_old_tris) *out_old_tris = orig_tcount;
+			if (out_new_tris) *out_new_tris = ref_tcount;
+			ok = TRUE;
+		}
+	}
+	safe_free(ref_tris);
+	safe_free(ref_verts);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+static boolean process_scenery_scorpion_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	int lod_slot,
+	float uv_su,
+	float uv_sv,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *ref_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+	if (scenery_scorpion_build_hull_part(orig_verts, orig_vcount, orig_tris, orig_tcount,
+			uv_su, uv_sv, part_role, lod_slot, &ref_verts, &ref_vcount, &ref_tris, &ref_tcount))
+	{
+		if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, "scenery_scorpion"))
+		{
+			if (out_old_tris) *out_old_tris = orig_tcount;
+			if (out_new_tris) *out_new_tris = ref_tcount;
+			ok = TRUE;
+		}
+	}
+	safe_free(ref_tris);
+	safe_free(ref_verts);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+static boolean process_scenery_jackal_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	float uv_su,
+	float uv_sv,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *ref_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+	if (part_role == SCENERY_JACKAL_PART_SHIELD)
+	{
+		if (scenery_jackal_subdivide_shield(orig_verts, orig_vcount, orig_tris, orig_tcount,
+				uv_su, uv_sv, 4, &ref_verts, &ref_vcount, &ref_tris, &ref_tcount))
+		{
+			if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, "jackal_shield"))
+			{
+				if (out_old_tris) *out_old_tris = orig_tcount;
+				if (out_new_tris) *out_new_tris = ref_tcount;
+				ok = TRUE;
+			}
+		}
+	}
+	else if (part_role == SCENERY_JACKAL_PART_HEAD ||
+		part_role == SCENERY_JACKAL_PART_EYES ||
+		part_role == SCENERY_JACKAL_PART_ARMS)
+	{
+		if (scenery_jackal_refine_part(orig_verts, orig_vcount, orig_tris, orig_tcount,
+				uv_su, uv_sv, part_role) > 0)
+		{
+			if (mtess_replace_part_buffers(part, orig_vtype, orig_verts, orig_vcount, orig_tris, orig_tcount, "actor_jackal"))
+			{
+				if (out_old_tris) *out_old_tris = orig_tcount;
+				if (out_new_tris) *out_new_tris = orig_tcount;
+				ok = TRUE;
+			}
+		}
+	}
+	safe_free(ref_tris);
+	safe_free(ref_verts);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
+static boolean process_scenery_covenant_part(
+	struct mtess_model_geometry_part *part,
+	int cov_prop,
+	int part_role,
+	float uv_scale_u,
+	float uv_scale_v,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *sub_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	float *in_pos = NULL, *in_uv = NULL, *in_nrm = NULL;
+	float *ref_pos = NULL, *ref_nrm = NULL, *ref_uv = NULL;
+	long *ref_src_vert = NULL;
+	real_vector3d *acc_t = NULL, *acc_b = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0, i, t;
+	long cov_budget = (part_role == SCENERY_COVENANT_PART_STORAGE_LARGE) ? 8500L : 6000L;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+
+	in_pos = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	in_uv = (float *)malloc((size_t)orig_vcount * 2UL * sizeof(float));
+	in_nrm = (float *)malloc((size_t)orig_vcount * 3UL * sizeof(float));
+	if (!in_pos || !in_uv || !in_nrm)
+		goto cleanup;
+	for (i = 0; i < orig_vcount; i++)
+	{
+		in_pos[i * 3 + 0] = (float)orig_verts[i].position.x;
+		in_pos[i * 3 + 1] = (float)orig_verts[i].position.y;
+		in_pos[i * 3 + 2] = (float)orig_verts[i].position.z;
+		in_uv[i * 2 + 0] = (float)orig_verts[i].texcoord.x;
+		in_uv[i * 2 + 1] = (float)orig_verts[i].texcoord.y;
+		in_nrm[i * 3 + 0] = (float)orig_verts[i].normal.i;
+		in_nrm[i * 3 + 1] = (float)orig_verts[i].normal.j;
+		in_nrm[i * 3 + 2] = (float)orig_verts[i].normal.k;
+	}
+
+	if (!scenery_covenant_refine_part(in_pos, in_uv, in_nrm, orig_vcount,
+			orig_tris, orig_tcount, cov_prop, part_role, uv_scale_u, uv_scale_v, cov_budget,
+			&ref_pos, &ref_nrm, &ref_uv, &ref_vcount, &ref_tris, &ref_tcount, &ref_src_vert))
+	{
+		goto cleanup;
+	}
+	if (ref_vcount < 3 || ref_vcount >= UNSIGNED_SHORT_MAX || ref_tcount <= 0)
+		goto cleanup;
+
+	sub_verts = (struct model_vertex_uncompressed *)malloc((size_t)ref_vcount * sizeof(*sub_verts));
+	acc_t = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_t));
+	acc_b = (real_vector3d *)calloc((size_t)ref_vcount, sizeof(*acc_b));
+	if (!sub_verts || !acc_t || !acc_b)
+		goto cleanup;
+
+	for (t = 0; t < ref_tcount; t++)
+	{
+		unsigned short i0 = ref_tris[t * 3 + 0];
+		unsigned short i1 = ref_tris[t * 3 + 1];
+		unsigned short i2 = ref_tris[t * 3 + 2];
+		real e1x = ref_pos[i1 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e1y = ref_pos[i1 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e1z = ref_pos[i1 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real e2x = ref_pos[i2 * 3 + 0] - ref_pos[i0 * 3 + 0];
+		real e2y = ref_pos[i2 * 3 + 1] - ref_pos[i0 * 3 + 1];
+		real e2z = ref_pos[i2 * 3 + 2] - ref_pos[i0 * 3 + 2];
+		real du1 = ref_uv[i1 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv1 = ref_uv[i1 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real du2 = ref_uv[i2 * 2 + 0] - ref_uv[i0 * 2 + 0];
+		real dv2 = ref_uv[i2 * 2 + 1] - ref_uv[i0 * 2 + 1];
+		real det = du1 * dv2 - du2 * dv1;
+
+		if (fabs((double)det) > 1e-12)
+		{
+			real inv_d = 1.0f / det;
+			real tx = (e1x * dv2 - e2x * dv1) * inv_d;
+			real ty = (e1y * dv2 - e2y * dv1) * inv_d;
+			real tz = (e1z * dv2 - e2z * dv1) * inv_d;
+			real bx = (e2x * du1 - e1x * du2) * inv_d;
+			real by = (e2y * du1 - e1y * du2) * inv_d;
+			real bz = (e2z * du1 - e1z * du2) * inv_d;
+			unsigned short idx[3];
+			int k;
+
+			idx[0] = i0; idx[1] = i1; idx[2] = i2;
+			for (k = 0; k < 3; k++)
+			{
+				acc_t[idx[k]].i += tx; acc_t[idx[k]].j += ty; acc_t[idx[k]].k += tz;
+				acc_b[idx[k]].i += bx; acc_b[idx[k]].j += by; acc_b[idx[k]].k += bz;
+			}
+		}
+	}
+
+	for (i = 0; i < ref_vcount; i++)
+	{
+		struct model_vertex_uncompressed *dst = &sub_verts[i];
+		long sv = (ref_src_vert && ref_src_vert[i] >= 0 && ref_src_vert[i] < orig_vcount) ? ref_src_vert[i] : 0;
+		real_vector3d n, tv, bv, cross_nt;
+		real dot_nt, hand;
+
+		dst->position.x = ref_pos[i * 3 + 0];
+		dst->position.y = ref_pos[i * 3 + 1];
+		dst->position.z = ref_pos[i * 3 + 2];
+		n.i = ref_nrm[i * 3 + 0]; n.j = ref_nrm[i * 3 + 1]; n.k = ref_nrm[i * 3 + 2];
+		vec3_ensure_unit(&n, 0.0f, 0.0f, 1.0f);
+		tv = acc_t[i];
+		dot_nt = vec3_dot(&n, &tv);
+		tv.i -= n.i * dot_nt; tv.j -= n.j * dot_nt; tv.k -= n.k * dot_nt;
+		if (vec3_normalize(&tv) <= 1e-6f)
+		{
+			real_vector3d ref;
+			ref.i = (fabs((double)n.i) < 0.9) ? 1.0f : 0.0f;
+			ref.j = (fabs((double)n.i) < 0.9) ? 0.0f : 1.0f;
+			ref.k = 0.0f;
+			vec3_cross(&n, &ref, &tv);
+			vec3_ensure_unit(&tv, 1.0f, 0.0f, 0.0f);
+		}
+		vec3_cross(&n, &tv, &cross_nt);
+		hand = (vec3_dot(&cross_nt, &acc_b[i]) < 0.0f) ? -1.0f : 1.0f;
+		bv.i = cross_nt.i * hand; bv.j = cross_nt.j * hand; bv.k = cross_nt.k * hand;
+		vec3_ensure_unit(&bv, 0.0f, 1.0f, 0.0f);
+
+		dst->normal = n;
+		dst->tangent = tv;
+		dst->binormal = bv;
+		dst->texcoord.x = ref_uv[i * 2 + 0];
+		dst->texcoord.y = ref_uv[i * 2 + 1];
+		dst->nodes[0] = orig_verts[sv].nodes[0];
+		dst->nodes[1] = orig_verts[sv].nodes[1];
+		dst->node_weights[0] = orig_verts[sv].node_weights[0];
+		dst->node_weights[1] = orig_verts[sv].node_weights[1];
+	}
+
+	if (mtess_replace_part_buffers(part, orig_vtype, sub_verts, ref_vcount, ref_tris, ref_tcount, "scenery_cov"))
+	{
+		if (out_old_tris) *out_old_tris = orig_tcount;
+		if (out_new_tris) *out_new_tris = ref_tcount;
+		ok = TRUE;
+	}
+
+cleanup:
+	safe_free(acc_b);
+	safe_free(acc_t);
+	safe_free(sub_verts);
+	safe_free(ref_src_vert);
+	safe_free(ref_tris);
+	safe_free(ref_uv);
+	safe_free(ref_nrm);
+	safe_free(ref_pos);
+	safe_free(in_nrm);
+	safe_free(in_uv);
+	safe_free(in_pos);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
 /* ---------- public code */
 
 void model_tessellate_tags_loaded(void)
@@ -4934,6 +5494,18 @@ void model_tessellate_tags_loaded(void)
 	long frag_parts = 0;
 	long frag_old_tris = 0;
 	long frag_new_tris = 0;
+	long cov_parts = 0;
+	long cov_old_tris = 0;
+	long cov_new_tris = 0;
+	long pelican_parts = 0;
+	long pelican_old_tris = 0;
+	long pelican_new_tris = 0;
+	long scorpion_parts = 0;
+	long scorpion_old_tris = 0;
+	long scorpion_new_tris = 0;
+	long jackal_parts = 0;
+	long jackal_old_tris = 0;
+	long jackal_new_tris = 0;
 	long shotgun_profile_verts = 0;
 	long pistol_profile_verts = 0;
 	long launcher_profile_verts = 0;
@@ -4952,6 +5524,11 @@ void model_tessellate_tags_loaded(void)
 		int shader_normal_profile[MAXIMUM_SHADERS_PER_MODEL];
 		int shader_frag_role[MAXIMUM_SHADERS_PER_MODEL];
 		int shader_flora_role[MAXIMUM_SHADERS_PER_MODEL];
+		int shader_cov_role[MAXIMUM_SHADERS_PER_MODEL];
+		int shader_pelican_role[MAXIMUM_SHADERS_PER_MODEL];
+		int shader_scorpion_role[MAXIMUM_SHADERS_PER_MODEL];
+		int shader_jackal_role[MAXIMUM_SHADERS_PER_MODEL];
+		boolean shader_warthog_hull[MAXIMUM_SHADERS_PER_MODEL];
 		char folded_model[256];
 		boolean model_had_smoothed = FALSE;
 		boolean model_had_rock = FALSE;
@@ -4959,6 +5536,9 @@ void model_tessellate_tags_loaded(void)
 		int target_kind;
 		int rock_profile = SCENERY_ROCK_PROFILE_FOREST;
 		int flora_species = SCENERY_FLORA_SPECIES_NONE;
+		int cov_prop = SCENERY_COVENANT_PROP_NONE;
+		boolean is_warthog_r8_model = FALSE;
+		boolean is_scorpion_r4_model = FALSE;
 		float *frag_lod0_upper_pos = NULL;
 		unsigned short *frag_lod0_upper_tris = NULL;
 		long frag_lod0_upper_vcount = 0;
@@ -4979,6 +5559,13 @@ void model_tessellate_tags_loaded(void)
 			rock_profile = scenery_rock_detect_profile(inst->name);
 		else if (target_kind == _mtess_target_scenery_flora)
 			flora_species = scenery_flora_classify_model(inst->name);
+		else if (target_kind == _mtess_target_scenery_covenant)
+			cov_prop = scenery_covenant_classify_model(inst->name);
+		else if (target_kind == _mtess_target_vehicle)
+		{
+			is_warthog_r8_model = (scenery_warthog_r8_geo_enabled() && scenery_warthog_is_model(inst->name)) ? TRUE : FALSE;
+			is_scorpion_r4_model = (scenery_scorpion_r4_enabled() && scenery_scorpion_is_model(inst->name)) ? TRUE : FALSE;
+		}
 
 		model = (struct model *)inst->base_address;
 		if (model->shaders.count <= 0 || model->shaders.count > MAXIMUM_SHADERS_PER_MODEL || !model->shaders.address ||
@@ -4999,6 +5586,11 @@ void model_tessellate_tags_loaded(void)
 			shader_normal_profile[s_idx] = _mtess_normal_profile_none;
 			shader_frag_role[s_idx] = _mtess_frag_role_none;
 			shader_flora_role[s_idx] = SCENERY_FLORA_PART_NONE;
+			shader_cov_role[s_idx] = SCENERY_COVENANT_PART_NONE;
+			shader_pelican_role[s_idx] = SCENERY_PELICAN_PART_NONE;
+			shader_scorpion_role[s_idx] = SCENERY_SCORPION_PART_NONE;
+			shader_jackal_role[s_idx] = SCENERY_JACKAL_PART_NONE;
+			shader_warthog_hull[s_idx] = FALSE;
 			if (!sref)
 			{
 				shader_skip[s_idx] = TRUE;
@@ -5011,7 +5603,14 @@ void model_tessellate_tags_loaded(void)
 				sname = tag_get_name(sref->shader.index);
 				if (target_kind != _mtess_target_frag_grenade &&
 					target_kind != _mtess_target_scenery_flora &&
+					target_kind != _mtess_target_actor_jackal &&
 					shader && (shader_type_is_transparent(shader->base.type) || shader_is_decal(shader)))
+				{
+					shader_skip[s_idx] = TRUE;
+				}
+				else if (target_kind == _mtess_target_actor_jackal && shader &&
+					(shader_type_is_transparent(shader->base.type) || shader_is_decal(shader)) &&
+					scenery_jackal_classify_shader(sname) != SCENERY_JACKAL_PART_SHIELD)
 				{
 					shader_skip[s_idx] = TRUE;
 				}
@@ -5047,9 +5646,54 @@ void model_tessellate_tags_loaded(void)
 					shader_skip[s_idx] = TRUE;
 			}
 
+			if (target_kind == _mtess_target_scenery_covenant)
+			{
+				shader_cov_role[s_idx] = scenery_covenant_classify_part(cov_prop, sname);
+				if (shader_cov_role[s_idx] == SCENERY_COVENANT_PART_NONE)
+					shader_skip[s_idx] = TRUE;
+			}
+
+			if (target_kind == _mtess_target_pelican)
+			{
+				int prole = scenery_pelican_classify_shader(sname);
+
+				shader_pelican_role[s_idx] = prole;
+				if (prole != SCENERY_PELICAN_PART_HULL &&
+					prole != SCENERY_PELICAN_PART_BAY &&
+					prole != SCENERY_PELICAN_PART_BAY_SEAT_NET)
+				{
+					shader_skip[s_idx] = TRUE;
+				}
+			}
+
+			if (target_kind == _mtess_target_actor_jackal)
+			{
+				int jrole = scenery_jackal_classify_shader(sname);
+
+				shader_jackal_role[s_idx] = jrole;
+				if (jrole != SCENERY_JACKAL_PART_HEAD &&
+					jrole != SCENERY_JACKAL_PART_EYES &&
+					jrole != SCENERY_JACKAL_PART_ARMS &&
+					jrole != SCENERY_JACKAL_PART_SHIELD)
+				{
+					shader_skip[s_idx] = TRUE;
+				}
+			}
+
+			if (target_kind == _mtess_target_vehicle && sname)
+			{
+				if (is_warthog_r8_model && scenery_warthog_is_hull_shader(sname))
+					shader_warthog_hull[s_idx] = TRUE;
+				if (is_scorpion_r4_model)
+					shader_scorpion_role[s_idx] = scenery_scorpion_classify_shader(sname);
+			}
+
 			if (!shader_skip[s_idx] && sname &&
 				target_kind != _mtess_target_scenery_rock &&
 				target_kind != _mtess_target_scenery_flora &&
+				target_kind != _mtess_target_scenery_covenant &&
+				target_kind != _mtess_target_pelican &&
+				target_kind != _mtess_target_actor_jackal &&
 				target_kind != _mtess_target_frag_grenade &&
 				shader_name_should_skip(sname))
 			{
@@ -5103,7 +5747,9 @@ void model_tessellate_tags_loaded(void)
 					TAG_BLOCK_GET_ELEMENT(&region->permutations, perm_idx, struct model_region_permutation);
 				long lod_slot;
 				long min_lod = (target_kind == _mtess_target_scenery_rock ||
-					target_kind == _mtess_target_scenery_flora) ? 0 : 3;
+					target_kind == _mtess_target_scenery_flora ||
+					target_kind == _mtess_target_scenery_covenant) ? 0 :
+					(target_kind == _mtess_target_actor_jackal ? 4 : 3);
 
 				if (!perm)
 					continue;
@@ -5230,7 +5876,64 @@ void model_tessellate_tags_loaded(void)
 								model_had_smoothed = TRUE;
 							}
 						}
-						else if (process_model_part(part, &old_tris, &new_tris))
+						else if (target_kind == _mtess_target_scenery_covenant)
+						{
+							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
+								? (float)model->base_map_scale.i : 1.0f;
+							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
+								? (float)model->base_map_scale.j : 1.0f;
+
+							if (shader_cov_role[part->shader_index] != SCENERY_COVENANT_PART_NONE &&
+								process_scenery_covenant_part(part, cov_prop,
+									shader_cov_role[part->shader_index], uv_su, uv_sv, &old_tris, &new_tris))
+							{
+								cov_parts++;
+								cov_old_tris += old_tris;
+								cov_new_tris += new_tris;
+							}
+						}
+						else if (target_kind == _mtess_target_pelican)
+						{
+							if (process_scenery_pelican_part(part, shader_pelican_role[part->shader_index],
+									&old_tris, &new_tris))
+							{
+								pelican_parts++;
+								pelican_old_tris += old_tris;
+								pelican_new_tris += new_tris;
+							}
+						}
+						else if (target_kind == _mtess_target_actor_jackal)
+						{
+							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
+								? (float)model->base_map_scale.i : 1.0f;
+							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
+								? (float)model->base_map_scale.j : 1.0f;
+
+							if (process_scenery_jackal_part(part, shader_jackal_role[part->shader_index],
+									uv_su, uv_sv, &old_tris, &new_tris))
+							{
+								jackal_parts++;
+								jackal_old_tris += old_tris;
+								jackal_new_tris += new_tris;
+							}
+						}
+						else if (target_kind == _mtess_target_vehicle &&
+							shader_scorpion_role[part->shader_index] == SCENERY_SCORPION_PART_HULL_REFLECTIVE)
+						{
+							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
+								? (float)model->base_map_scale.i : 1.0f;
+							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
+								? (float)model->base_map_scale.j : 1.0f;
+
+							if (process_scenery_scorpion_part(part, shader_scorpion_role[part->shader_index],
+									(int)lod_slot, uv_su, uv_sv, &old_tris, &new_tris))
+							{
+								scorpion_parts++;
+								scorpion_old_tris += old_tris;
+								scorpion_new_tris += new_tris;
+							}
+						}
+						else if (process_model_part(part, shader_warthog_hull[part->shader_index], lod_slot, &old_tris, &new_tris))
 						{
 							smoothed_parts++;
 							total_old_tris += old_tris;
@@ -5239,9 +5942,12 @@ void model_tessellate_tags_loaded(void)
 						}
 					}
 
-					/* For boulders and flora, only refine the highest valid LOD per permutation */
+					/* For boulders, flora, Covenant props, Pelican, and Jackal, refine highest valid LOD per permutation */
 					if (target_kind == _mtess_target_scenery_rock ||
-						target_kind == _mtess_target_scenery_flora)
+						target_kind == _mtess_target_scenery_flora ||
+						target_kind == _mtess_target_scenery_covenant ||
+						target_kind == _mtess_target_pelican ||
+						target_kind == _mtess_target_actor_jackal)
 						break;
 				}
 			}
@@ -5282,6 +5988,26 @@ void model_tessellate_tags_loaded(void)
 	{
 		platform_log("scenery_frag: rebuilt %ld frag grenade R2 parts (%ld -> %ld tris)",
 			frag_parts, frag_old_tris, frag_new_tris);
+	}
+	if (cov_parts > 0)
+	{
+		platform_log("scenery_covenant: refined %ld Covenant scenery R3 parts (%ld -> %ld tris)",
+			cov_parts, cov_old_tris, cov_new_tris);
+	}
+	if (pelican_parts > 0)
+	{
+		platform_log("scenery_pelican: refined %ld Pelican R6 parts (%ld -> %ld tris)",
+			pelican_parts, pelican_old_tris, pelican_new_tris);
+	}
+	if (scorpion_parts > 0)
+	{
+		platform_log("scenery_scorpion: refined %ld Scorpion R4 hull parts (%ld -> %ld tris)",
+			scorpion_parts, scorpion_old_tris, scorpion_new_tris);
+	}
+	if (jackal_parts > 0)
+	{
+		platform_log("scenery_jackal: refined %ld Jackal R4 parts (%ld -> %ld tris)",
+			jackal_parts, jackal_old_tris, jackal_new_tris);
 	}
 }
 

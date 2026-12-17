@@ -849,7 +849,7 @@ static struct
 	int terrain_active;
 	struct xgpu_terrain_draw_group terrain_draw;
 	uint8_t terrain_drawn_mask[XGPU_TERRAIN_MAX_GROUPS];
-	int clutter_cam_valid;
+	int clutter_cam_valid, clutter_drawn;
 	float clutter_proj[4][4];
 	float clutter_prev_proj[4][4];
 	float clutter_sc_scale[4];
@@ -6093,6 +6093,7 @@ static void sky_capture(const struct draw_input *input);
 static void sky_deferred_begin(void);
 static void sky_deferred_end(void);
 static void decal_run_end(void);
+static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pass);
 
 static void sky_deferred_begin(void)
 {
@@ -6105,6 +6106,10 @@ static void sky_deferred_begin(void)
 	if (material.bound)
 	{
 		coalesced_draw_flush();
+		/* Draw 3D terrain clutter into the open 4-MRT PT-native G-buffer BEFORE sky_deferred_begin
+		 * unbinds material.bound (also lets deferred Early-Z sky reject pixels behind horizon grass!). */
+		if (!material.clutter_drawn)
+			xgpu_vulkan_terrain_draw_clutter(NULL);
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 		material.bound = 0;
 		stream.bound_mode = -1;
@@ -12077,7 +12082,7 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 			uint64_t serial = xgpu_vulkan_serial();
 
 			memset(&draw, 0, sizeof(draw));
-			cc = (struct terrain_clutter_constants *)stream_upload((uint32_t)sizeof(*cc), 256, &draw.constants);
+			cc = (struct terrain_clutter_constants *)stream_upload(CONSTANTS_RANGE, 256, &draw.constants);
 			u_dst = cc ? stream_upload(UNIFORMS_RANGE, 256, &draw.uniforms) : NULL;
 			if (!cc || !u_dst)
 				break;
@@ -12118,6 +12123,7 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 			break;
 		}
 	}
+	material.clutter_drawn = 1;
 }
 
 static void stream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_prepass *record)
@@ -12326,6 +12332,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			prepass.drawn_set = 0;
 			memset(material.terrain_drawn_mask, 0, sizeof(material.terrain_drawn_mask));
 			material.clutter_cam_valid = 0;
+			material.clutter_drawn = 0;
 			material.composed = material.owned = 0;
 			material.away = 0;
 			if (want_direct_depth)
@@ -12401,7 +12408,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	}
 	if (record->phase == XGPU_WORLD_AO_PREPASS_END && prepass.active)
 	{
-		xgpu_vulkan_terrain_draw_clutter(&record->pass);
+		if (!material.clutter_drawn)
+			xgpu_vulkan_terrain_draw_clutter(&record->pass);
 		sky_deferred_end();
 		/* (the material pass's targets, where they are bound, let go of) */
 		if (material.bound)
