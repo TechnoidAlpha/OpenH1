@@ -80,8 +80,8 @@ vec3 glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2
     if (range.y == 0u)
         return vec3(0.0);
     float ndv = max(dot(n, view_dir), 1.0e-4);
-    float base_alpha = clamp(max(glass_alpha, 0.065), 0.065, 0.45);
-    float dust_albedo = mix(0.035, 0.18, smoothstep(0.015, 0.25, glass_alpha));
+    float base_alpha = clamp(sqrt(0.048 * 0.048 + glass_alpha * glass_alpha), 0.048, 0.38);
+    float dust_albedo = mix(0.020, 0.16, smoothstep(0.02, 0.24, glass_alpha));
     vec3 sum_glint = vec3(0.0);
     vec3 sum_dust = vec3(0.0);
     uint count = min(range.y, 8u);
@@ -120,7 +120,7 @@ vec3 glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2
         vec3 L = to_l * inv_d;
         float ndl = max(dot(n, L), 1.0e-4);
         float d = d2 * inv_d;
-        float alpha_eff = clamp(base_alpha + max(lt.extent.x, 0.0) / (2.0 * d + 0.25), 0.065, 0.55);
+        float alpha_eff = clamp(base_alpha + max(lt.extent.x, 0.0) / (2.0 * d + 0.25), 0.048, 0.55);
         vec3 H_sum = view_dir + L;
         float h2 = dot(H_sum, H_sum);
         vec3 H = h2 > 1.0e-12 ? (H_sum * inversesqrt(h2)) : n;
@@ -484,8 +484,9 @@ void main()
                     if (dot(dp, dp) > pane_tol * pane_tol)
                         continue;
                     vec4 dc = s_glass_dir_cnt[ny][nx];
-                    nbr_along += dc.xyz;
-                    nbr_count += dc.w;
+                    float w_tap = (dx == 0 && dy == 0) ? 1.0 : ((dx == 0 || dy == 0) ? 0.65 : 0.4225);
+                    nbr_along += dc.xyz * w_tap;
+                    nbr_count += dc.w * w_tap;
                     if (dx < 0) { p_left += pc.xyz; w_left += 1.0; }
                     if (dx > 0) { p_right += pc.xyz; w_right += 1.0; }
                     if (dy < 0) { p_up += pc.xyz; w_up += 1.0; }
@@ -512,21 +513,26 @@ void main()
                     (w_right > 0.0 ? (p_right / w_right - rep_p) : (w_left > 0.0 ? (rep_p - p_left / w_left) : vec3(0.0)));
                 vec3 dp_y = (w_up > 0.0 && w_down > 0.0) ? (p_down / w_down - p_up / w_up) :
                     (w_down > 0.0 ? (p_down / w_down - rep_p) : (w_up > 0.0 ? (rep_p - p_up / w_up) : vec3(0.0)));
-                vec3 n_cross = cross(dp_x, dp_y);
-                float nc2 = dot(n_cross, n_cross);
-                if (nc2 > 1.0e-10)
+                float dx2 = dot(dp_x, dp_x);
+                float dy2 = dot(dp_y, dp_y);
+                if (dx2 > 1.0e-12 && dy2 > 1.0e-12)
                 {
-                    vec3 n_macro = n_cross * inversesqrt(nc2);
-                    if (dot(n_macro, -v_rep) < 0.0)
-                        n_macro = -n_macro;
-                    vec3 m_nbr = nbr_l - v_rep;
-                    vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v_rep;
-                    if (dot(n_macro, n_nbr) > 0.45)
+                    vec3 n_cross = cross(dp_x * inversesqrt(dx2), dp_y * inversesqrt(dy2));
+                    float nc2 = dot(n_cross, n_cross);
+                    if (nc2 > 1.0e-4)
                     {
-                        vec3 l_geom = reflect(v_rep, n_macro);
-                        vec3 mix_geom = mix(trace_l, l_geom, 0.65 * frost);
-                        if (dot(mix_geom, mix_geom) > 1.0e-8)
-                            trace_l = normalize(mix_geom);
+                        vec3 n_macro = n_cross * inversesqrt(nc2);
+                        if (dot(n_macro, -v_rep) < 0.0)
+                            n_macro = -n_macro;
+                        vec3 m_nbr = nbr_l - v_rep;
+                        vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v_rep;
+                        if (dot(n_macro, n_nbr) > 0.45)
+                        {
+                            vec3 l_geom = reflect(v_rep, n_macro);
+                            vec3 mix_geom = mix(trace_l, l_geom, 0.65 * frost);
+                            if (dot(mix_geom, mix_geom) > 1.0e-8)
+                                trace_l = normalize(mix_geom);
+                        }
                     }
                 }
                 trace_alpha = clamp(raw_alpha * 0.50, 0.0, 0.14);

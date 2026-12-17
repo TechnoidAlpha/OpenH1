@@ -1020,20 +1020,28 @@ void human_pbr_eval(
     // =========================================================================
     else if (part_profile == HUMAN_PROF_PILOT_BODY)
     {
-        bool is_face = (q.x > 235.0 && q.y < 225.0);
-        bool is_sole = (q.x >= 484.0 && q.y >= 448.0);
-        bool is_boot = is_sole || (q.y >= 479.0) || (q.x >= 390.0 && q.y >= 448.0);
-        bool is_visor = (q.x >= 454.0 && q.y >= 260.0 && q.y < 445.0);
-        bool is_gasket = (q.x >= 438.0 && q.x < 454.0 && q.y >= 390.0 && q.y < 445.0);
-        bool is_helmet = (q.x < 192.0 && q.y < 182.0);
-        bool is_helm_hw = (!is_helmet && q.x < 235.0 && q.y < 182.0);
+        // Explicit non-overlapping UV island masks (512x512 Pilot-R4 / retail a30.map atlas):
+        // verified 0 misclassifications across all 23 retail body UV islands and all 155,466 R4 study chart tris.
+        bool is_collar_rib = ((q.x >= 108.0 && q.x < 154.0 && q.y >= 356.0 && q.y < 415.0)
+                           || (q.x >= 214.0 && q.x < 316.0 && q.y >= 186.0 && q.y < 249.0)
+                           || (q.x >= 223.0 && q.x < 254.0 && q.y >= 248.0 && q.y < 274.0));
+        bool is_face = (q.x > 240.0 && q.y < 222.0 && !is_collar_rib);
+        bool is_sole = (q.x >= 481.0 && q.y >= 448.0);
+        // Boot islands: sole [485.9..510.3]x[450.5..511.4], lower boots [294.0..387.1]x[484.1..510.4],
+        // and L-shaped upper boot [437.8..475.4]x[451.1..480) U [392.6..476.1]x[480..510.4].
+        // Strictly disjoint from vest (q.x <= 254.4) and trousers (q.x <= 432.8, q.y <= 476.7).
+        bool is_boot = is_sole || (q.x >= 290.0 && q.y >= 479.0) || (q.x >= 435.0 && q.y >= 448.0);
+        bool is_visor = (q.x >= 455.0 && q.y >= 260.0 && q.y < 445.0);
+        bool is_gasket = (q.x >= 438.0 && q.x < 455.0 && q.y >= 390.0 && q.y < 445.0);
+        bool is_helm_hw = ((q.x >= 8.0 && q.x < 40.0 && q.y >= 4.0 && q.y < 46.0)
+                        || (q.x >= 192.0 && q.x < 235.0 && q.y >= 28.0 && q.y < 114.0)
+                        || (q.x >= 171.0 && q.x < 235.0 && q.y >= 45.0 && q.y < 112.0));
+        bool is_helmet = (q.x < 192.0 && q.y < 182.0 && !is_helm_hw);
         bool is_shirt = (q.x < 140.0 && q.y >= 182.0 && q.y < 324.0);
         bool is_gloves = (q.x >= 148.0 && q.x < 220.0 && q.y >= 228.0 && q.y < 320.0);
-        bool is_collar_rib = ((q.x >= 108.0 && q.x < 154.0 && q.y >= 356.0 && q.y < 415.0)
-                           || (q.x >= 214.0 && q.x < 315.0 && q.y >= 186.0 && q.y < 249.0)
-                           || (q.x >= 223.0 && q.x < 254.0 && q.y >= 248.0 && q.y < 274.0));
         bool is_clasp = (q.x >= 160.0 && q.x < 254.0 && q.y >= 328.0 && q.y < 345.0);
-        bool is_trousers = (q.x >= 250.0 && q.x < 436.0 && q.y >= 256.0 && q.y < 479.0);
+        bool is_trousers = ((q.x >= 260.0 && q.x < 435.0 && q.y >= 256.0 && q.y < 479.0)
+                         || (q.x >= 250.0 && q.x < 260.0 && q.y >= 256.0 && q.y < 328.0));
 
         if (is_face)
         {

@@ -488,8 +488,34 @@ void main()
         }
     }
 
+    // Estimate local bump-normal dispersion for Toksvig roughness broadening on etched cuts
+    // (0 on smooth flat panes, rougher frosted cuts on beveled traces).
+    float quad_res = valid_count > 1.0 ? clamp(length(l_sum) / valid_count, 0.0, 0.9999) : 1.0;
+    vec3 disp_sum = l;
+    float disp_cnt = 1.0;
+    const ivec2 card_d[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    for (int ci = 0; ci < 4; ++ci)
+    {
+        ivec2 nc = lid + card_d[ci];
+        if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
+            continue;
+        uvec4 npd = s_pos_dir[nc.y][nc.x];
+        if (npd.w == GLASS_LDS_INACTIVE)
+            continue;
+        vec3 dp = uintBitsToFloat(npd.xyz) - p;
+        if (abs(dot(dp, n_f)) > plane_n_tol || dot(dp, dp) > max_3d2)
+            continue;
+        disp_sum += lt2_unfold(unpackSnorm2x16(npd.w)) * 0.65;
+        disp_cnt += 0.65;
+    }
+    float nbr_res = min(quad_res, clamp(length(disp_sum) / disp_cnt, 0.0, 0.9999));
+    float spread = sqrt(max(2.0 * (1.0 - nbr_res), 0.0));
+    float frost = smoothstep(0.015, 0.10, spread);
+    float toksvig = sqrt(max((1.0 - nbr_res) / max(nbr_res, 0.25), 0.0));
+    float cut_alpha = frost > 0.005 ? clamp(max(spread * 0.55, toksvig * 0.45) * frost, 0.0, 0.30) : 0.0;
+
     out_rad = rwf_glass_clamp_rad(out_rad);
     imageStore(lt2_float_out[LT2_REFLECT_GLASS_HIST_CURR], quad_coord,
         vec4(out_rad, out_t > 0.0 ? clamp(out_t, 0.01, 64.0) : 0.0));
-    rwf_glass_composite_quad_ex(base, quad_mask, p, l, out_rad, own.viewport, own.block.w, allow_direct_lights);
+    rwf_glass_composite_quad_alpha(base, quad_mask, p, l, out_rad, cut_alpha, own.viewport, own.block.w, allow_direct_lights);
 }

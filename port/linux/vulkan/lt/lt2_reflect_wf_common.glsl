@@ -430,13 +430,15 @@ float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
     return rwf_glass_border_fade_from_zw(cw.zw, glass_dist, 1.0 / max(glass_dist, 1.0e-3));
 }
 
-vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
+vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2 range)
 {
     if (range.y == 0u)
         return vec3(0.0);
     float ndv = max(dot(n, view_dir), 1.0e-4);
-    const float base_alpha = 0.065;
-    const float dust_albedo = 0.035;
+    // Toksvig quadrature broadening: keep flat glass panes crisp and glossy (0.048),
+    // while etched/beveled bump cuts broaden into smoother frosted highlights (up to 0.34).
+    float base_alpha = clamp(sqrt(0.048 * 0.048 + glass_alpha * glass_alpha), 0.048, 0.34);
+    float dust_albedo = mix(0.020, 0.14, smoothstep(0.02, 0.24, glass_alpha));
     vec3 sum_glint = vec3(0.0);
     vec3 sum_dust = vec3(0.0);
     uint count = min(range.y, 8u);
@@ -474,7 +476,7 @@ vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
         vec3 L = to_l * inv_d;
         float ndl = max(dot(n, L), 1.0e-4);
         float d = d2 * inv_d;
-        float alpha_eff = clamp(base_alpha + max(lt.extent.x, 0.0) / (2.0 * d + 0.25), 0.065, 0.55);
+        float alpha_eff = clamp(base_alpha + max(lt.extent.x, 0.0) / (2.0 * d + 0.25), 0.048, 0.55);
         vec3 H_sum = view_dir + L;
         float h2 = dot(H_sum, H_sum);
         vec3 H = h2 > 1.0e-12 ? (H_sum * inversesqrt(h2)) : n;
@@ -513,8 +515,8 @@ vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, uvec2 range)
     return total;
 }
 
-void rwf_glass_composite_quad_ex(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 radiance,
-    ivec4 viewport, int own_block_w, bool allow_direct_lights)
+void rwf_glass_composite_quad_alpha(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 radiance,
+    float glass_alpha, ivec4 viewport, int own_block_w, bool allow_direct_lights)
 {
     if (quad_mask == 0u)
         return;
@@ -545,7 +547,7 @@ void rwf_glass_composite_quad_ex(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec
     {
         uvec2 light_range = lt2_lights_at(p);
         if (light_range.y != 0u)
-            direct_light = rwf_glass_direct_lights(p, n, -v, light_range);
+            direct_light = rwf_glass_direct_lights(p, n, -v, glass_alpha, light_range);
     }
 
     ivec2 full_sz = ivec2(0);
@@ -627,9 +629,15 @@ void rwf_glass_composite_quad_ex(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec
     }
 }
 
+void rwf_glass_composite_quad_ex(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 radiance,
+    ivec4 viewport, int own_block_w, bool allow_direct_lights)
+{
+    rwf_glass_composite_quad_alpha(base, quad_mask, p, l, radiance, 0.0, viewport, own_block_w, allow_direct_lights);
+}
+
 void rwf_glass_composite_quad(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 radiance, ivec4 viewport, int own_block_w)
 {
-    rwf_glass_composite_quad_ex(base, quad_mask, p, l, radiance, viewport, own_block_w,
+    rwf_glass_composite_quad_alpha(base, quad_mask, p, l, radiance, 0.0, viewport, own_block_w,
         pass.lane[LT2_LANE_LIGHTS].y != 0u);
 }
 

@@ -183,6 +183,7 @@ void main()
     vec3 through = vec3(1.0);
     vec3 l = vec3(0.0, 0.0, 1.0);
     uint w_l = 0u;
+    float cut_alpha = 0.0;
 
     bool trace_this = active_px;
     if (trace_this)
@@ -215,11 +216,16 @@ void main()
         float w_left2 = 0.0, w_right2 = 0.0, w_up2 = 0.0, w_down2 = 0.0;
         if (full_1x1)
         {
+            // Smooth separable Gaussian weights across the 5x5 LDS footprint: isotropically filters
+            // P8 quantized etched-glass bump steps into continuous bevels and minimizes weight
+            // asymmetry at 8x8 workgroup boundaries.
+            const float w1d[3] = float[3](1.0, 0.65, 0.20);
             for (int dy = -2; dy <= 2; ++dy)
             {
                 int ny = lid.y + dy;
                 if (ny < 0 || ny >= 8)
                     continue;
+                float wy = w1d[abs(dy)];
                 for (int dx = -2; dx <= 2; ++dx)
                 {
                     if (dx == 0 && dy == 0)
@@ -233,8 +239,9 @@ void main()
                     vec3 dp = np.xyz - p;
                     if (abs(dot(dp, n_plane)) > plane_n_tol || dot(dp, dp) > max_3d2)
                         continue;
-                    nbr_l_sum += s_qdir[ny][nx];
-                    nbr_count += np.w;
+                    float w_tap = wy * w1d[abs(dx)];
+                    nbr_l_sum += s_qdir[ny][nx] * w_tap;
+                    nbr_count += np.w * w_tap;
                     if (dy == 0)
                     {
                         if (dx == -1) { p_left = np.xyz; w_left = 1.0; }
@@ -266,8 +273,8 @@ void main()
                 vec3 dp = np.xyz - p;
                 if (abs(dot(dp, n_plane)) > plane_n_tol || dot(dp, dp) > max_3d2)
                     continue;
-                nbr_l_sum += s_qdir[nc.y][nc.x];
-                nbr_count += np.w;
+                nbr_l_sum += s_qdir[nc.y][nc.x] * 0.65;
+                nbr_count += np.w * 0.65;
                 if (ci == 0) { p_left = np.xyz; w_left = 1.0; }
                 else if (ci == 1) { p_right = np.xyz; w_right = 1.0; }
                 else if (ci == 2) { p_up = np.xyz; w_up = 1.0; }
@@ -283,11 +290,11 @@ void main()
         if (frost > 0.005)
         {
             // Band-limit sub-pixel etched/hex bump grooves toward the exact geometric pane reflection
-            // (stronger at middle/far bay distances where hex grooves alias below Nyquist) while
-            // preserving crisp etched bevels up close and keeping smooth clear glass 100% mirror-sharp.
+            // (stronger at middle/far bay distances where grooves alias below Nyquist) while keeping
+            // close-up etched circuit bevels crisp and continuous, and flat panes 100% mirror-sharp.
             float dist_band = full_1x1
-                ? mix(0.60, 0.94, smoothstep(2.5, 11.0, glass_dist))
-                : mix(0.45, 0.86, smoothstep(3.0, 14.0, glass_dist));
+                ? mix(0.28, 0.92, smoothstep(2.0, 11.0, glass_dist))
+                : mix(0.32, 0.86, smoothstep(2.5, 14.0, glass_dist));
             vec3 blended = mix(l, nbr_l, (full_1x1 ? 0.85 : 0.65) * frost);
             if (dot(blended, blended) > 1.0e-8)
                 l = normalize(blended);
@@ -317,21 +324,30 @@ void main()
                 dp_y = (w_up > 0.0 && w_down > 0.0) ? (p_down - p_up) :
                     (w_down > 0.0 ? (p_down - p) : (w_up > 0.0 ? (p - p_up) : vec3(0.0)));
             }
-            vec3 n_cross = cross(dp_x, dp_y);
-            float nc2 = dot(n_cross, n_cross);
-            if (nc2 > 1.0e-10)
+            // Normalize screen-space plane tangents before cross product so the geometric pane
+            // normal test is strictly scale-invariant (fixes 8x8 workgroup-border dropouts where
+            // 2-px border spans had 4x smaller |cross(dp_x, dp_y)|^2 than 4-px interior spans on
+            // close-up etched glass such as b40_ctrlglass).
+            float dx2 = dot(dp_x, dp_x);
+            float dy2 = dot(dp_y, dp_y);
+            if (dx2 > 1.0e-12 && dy2 > 1.0e-12)
             {
-                vec3 n_macro = n_cross * inversesqrt(nc2);
-                if (dot(n_macro, -v) < 0.0)
-                    n_macro = -n_macro;
-                vec3 m_nbr = nbr_l - v;
-                vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v;
-                if (dot(n_macro, n_nbr) > 0.45)
+                vec3 n_cross = cross(dp_x * inversesqrt(dx2), dp_y * inversesqrt(dy2));
+                float nc2 = dot(n_cross, n_cross);
+                if (nc2 > 1.0e-4)
                 {
-                    vec3 l_geom = reflect(v, n_macro);
-                    vec3 mix_geom = mix(l, l_geom, dist_band * frost);
-                    if (dot(mix_geom, mix_geom) > 1.0e-8)
-                        l = normalize(mix_geom);
+                    vec3 n_macro = n_cross * inversesqrt(nc2);
+                    if (dot(n_macro, -v) < 0.0)
+                        n_macro = -n_macro;
+                    vec3 m_nbr = nbr_l - v;
+                    vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v;
+                    if (dot(n_macro, n_nbr) > 0.45)
+                    {
+                        vec3 l_geom = reflect(v, n_macro);
+                        vec3 mix_geom = mix(l, l_geom, dist_band * frost);
+                        if (dot(mix_geom, mix_geom) > 1.0e-8)
+                            l = normalize(mix_geom);
+                    }
                 }
             }
         }
@@ -377,7 +393,11 @@ void main()
                 l = normalize(l_ggx);
         }
         w_l = packSnorm2x16(rwf_fold(l));
-        float bump_alpha = clamp(spread * 0.45, 0.0, 0.12);
+        // Toksvig roughness broadening from local bump-normal dispersion: 0 on flat mirror panes,
+        // rougher frosted lobe along beveled etched cuts (packed into RWF_BUF_RAYS[7] bits 28..31).
+        float toksvig = sqrt(max((1.0 - nbr_res) / max(nbr_res, 0.25), 0.0));
+        cut_alpha = frost > 0.005 ? clamp(max(spread * 0.55, toksvig * 0.45) * frost, 0.0, 0.30) : 0.0;
+        float bump_alpha = clamp(cut_alpha * 0.65, 0.0, 0.18);
         vec3 origin = p + n * rwf_ray_lift(wide);
         vec2 refl_cone = vec2(wide, px_ang + 2.0 * bump_alpha);
 
@@ -394,7 +414,7 @@ void main()
             if (temporal_glass)
                 imageStore(lt2_float_out[LT2_REFLECT_GLASS_CURR], quad_coord, vec4(rwf_glass_clamp_rad(rad), 64.0));
             else
-                rwf_glass_composite_quad_ex(base, quad_mask, p, l, rad, own.viewport, own.block.w, allow_direct_lights);
+                rwf_glass_composite_quad_alpha(base, quad_mask, p, l, rad, cut_alpha, own.viewport, own.block.w, allow_direct_lights);
         }
         else
         {
@@ -442,7 +462,8 @@ void main()
             lt2_buffers[RWF_BUF_RAYS].words[rb + 4u] = w_l;
             lt2_buffers[RWF_BUF_RAYS].words[rb + 5u] = px_pack;
             lt2_buffers[RWF_BUF_RAYS].words[rb + 6u] = rwf_pack_rgb9e5(through);
-            lt2_buffers[RWF_BUF_RAYS].words[rb + 7u] = (custom & 0xFFFFFFu) | ((quad_mask & 0xFu) << 24u);
+            uint alpha_q = uint(clamp(round(cut_alpha * (15.0 / 0.30)), 0.0, 15.0));
+            lt2_buffers[RWF_BUF_RAYS].words[rb + 7u] = (custom & 0xFFFFFFu) | ((quad_mask & 0xFu) << 24u) | (alpha_q << 28u);
 
             lt2_buffers[RWF_BUF_HITS].words[hb + 0u] = primitive;
             lt2_buffers[RWF_BUF_HITS].words[hb + 1u] = instance;

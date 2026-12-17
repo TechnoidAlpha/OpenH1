@@ -39,6 +39,7 @@ void main()
     uint raw_custom = lt2_buffers[RWF_BUF_RAYS].words[rb + 7u];
     uint custom = raw_custom & 0xFFFFFFu;
     uint quad_mask = (raw_custom >> 24u) & 0xFu;
+    float cut_alpha = float(raw_custom >> 28u) * (0.30 / 15.0);
 
     uint sbt_geom = lt2_buffers[RWF_BUF_HITS].words[hb + 2u];
     uint instance = lt2_buffers[RWF_BUF_HITS].words[hb + 1u];
@@ -63,7 +64,8 @@ void main()
     vec3 m = l - v;
     vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
     vec3 origin = p + n * lt2_ray_lift(wide);
-    vec2 refl_cone = vec2(wide, px_ang);
+    float bump_alpha = clamp(cut_alpha * 0.65, 0.0, 0.18);
+    vec2 refl_cone = vec2(wide, px_ang + 2.0 * bump_alpha);
 
     uint refl_flags = pass.lane[LT2_LANE_REFLECT].z;
     if ((own.block.y & 2) != 0 && lt2_buffers[LT2_BUFFER_OWN_DIRECT].words[13] == 0u)
@@ -75,7 +77,7 @@ void main()
     if (temporal_glass)
         refl_flags |= LT2_REFLECT_GLASS_TEMPORAL;
 
-    lt2_reflect_alpha = 0.0;
+    lt2_reflect_alpha = bump_alpha;
     vec3 behind = lt2_reflect_shade_committed(origin, l, LT2_MASK_REFLECTIONS_GLASS,
         refl_cone, refl_flags, c, instance, through);
     vec3 glow = (pass.scene_at.w != 0u && !integrated)
@@ -88,5 +90,6 @@ void main()
         imageStore(lt2_float_out[LT2_REFLECT_GLASS_CURR], pixel >> 1,
             vec4(rwf_glass_clamp_rad(rad), clamp(t_hit, 0.01, 64.0)));
     else
-        rwf_glass_composite_quad(pixel, quad_mask, p, l, rad, own.viewport, own.block.w);
+        rwf_glass_composite_quad_alpha(pixel, quad_mask, p, l, rad, cut_alpha, own.viewport, own.block.w,
+            pass.lane[LT2_LANE_LIGHTS].y != 0u);
 }
