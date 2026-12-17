@@ -209,6 +209,8 @@ the prize, and each unit and its death's match tick (4 bytes each) */
 its killing hit is multiplied */
 #define GLASSED_AI_BOSS_TEST_DISTANCE 4.0f
 #define GLASSED_AI_BOSS_TEST_MULTIPLIER 1000.0f
+/* how often (match seconds) the host tells how near the boss the players are */
+#define GLASSED_AI_BOSS_NEAR_SECONDS 30
 /* how often (seconds) the host tells the nearest player while the Marines'
 fight waits */
 #define GLASSED_AI_WAIT_TOLD_SECONDS 10
@@ -2166,6 +2168,49 @@ static void glassed_ai_boss_tick(
 		last == NONE ? NONE : glassed_ai_absolute(glassed_ai.boss_unit[last]));
 }
 
+/* (the host's, every 30 match seconds while the boss lives) the player on
+the ground nearest a living unit of it, and how far, so a match whose
+players never came near shows it */
+static void glassed_ai_boss_second(
+	long second)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+	long nearest = NONE;
+	real nearest_distance = 0.0f;
+	short alive = 0;
+	short index;
+
+	if (second % GLASSED_AI_BOSS_NEAR_SECONDS != 0 || glassed_ai.boss_down)
+		return;
+	for (index = 0; index < glassed_ai.boss_count; index++)
+	{
+		if (glassed_ai.boss_death[index] != NONE)
+			continue;
+		alive++;
+		data_iterator_new(&iterator, player_data);
+		while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+		{
+			real_point3d origin;
+			real distance;
+
+			if (!glassed_ai_player_on_ground(iterator.datum_index, player, &origin))
+				continue;
+			distance = distance3d(&origin, &glassed_ai.boss_point[index]);
+			if (nearest == NONE || distance < nearest_distance)
+			{
+				nearest = glassed_ai_absolute(iterator.datum_index);
+				nearest_distance = distance;
+			}
+		}
+	}
+	if (nearest == NONE)
+		platform_log("glassed ai: t%ld the boss near: %d alive, no player on the ground", royale_match_time(), (int)alive);
+	else
+		platform_log("glassed ai: t%ld the boss near: %d alive, the nearest player on the ground %ld, %.1f away",
+			royale_match_time(), (int)alive, nearest, nearest_distance);
+}
+
 /* (every machine's, each tick) the prize: seen (a client's first sight of
 it), and taken: held by a unit (its player told), or gone (the player
 nearest where it lay, within 2, told as taking it) */
@@ -2437,6 +2482,8 @@ static void glassed_ai_covenant_tick(
 			glassed_ai_sight_test_second(second);
 		if (glassed_ai.boss_test_on)
 			glassed_ai_boss_test_second(second);
+		if (!network_game_distributed_client() && glassed_ai.boss_count > 0)
+			glassed_ai_boss_second(second);
 		glassed_ai.last_second = second;
 	}
 	glassed_ai_prize_watch();
