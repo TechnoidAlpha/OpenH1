@@ -1918,6 +1918,16 @@ void royale_insertion_ride(long player_index, short reason, short beacon)
 			insertion_ride_release(held);
 		}
 	}
+	/* (a beacon the fire's next reach takes, or comes within a redeploy's
+	margin of: the ride would land its rider in the fire, so it goes where a
+	gulag winner's would) */
+	if (over_beacon && royale_beam_margin(&beacon_point, TRUE) < ROYALE_INSERTION_REDEPLOY_MARGIN)
+	{
+		platform_log("royale insertion: slot %ld's ride passes over beacon %d (%.1f ahead of where the fire reaches), "
+			"match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), beacon,
+			royale_beam_margin(&beacon_point, TRUE), royale_match_time());
+		over_beacon = FALSE;
+	}
 	/* (the spot as a redeploy's, the same draws; a beacon's draws nothing) */
 	if (over_beacon)
 	{
