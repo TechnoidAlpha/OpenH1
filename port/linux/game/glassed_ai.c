@@ -166,6 +166,7 @@ fight waits */
 /* (the Marines' test) how far outside the start radius the watcher stands,
 and how far inside it the step is */
 #define GLASSED_AI_TEST_WATCH_OUTSIDE 12.0f
+#define GLASSED_AI_TEST_WATCH_LAND 1.0f
 #define GLASSED_AI_TEST_STEP_INSIDE 5.0f
 
 static struct
@@ -210,6 +211,9 @@ static struct
 	long player_unit[ROYALE_MAXIMUM_PLAYERS];
 	/* each followed unit's group (_glassed_ai_group_*) */
 	char tracked_group[GLASSED_AI_MAXIMUM_TRACKED];
+	/* (the host's) a Marine's hits read once after its death: the killing
+	hit turns them, a hit on the body after it does not */
+	boolean tracked_body_read[GLASSED_AI_MAXIMUM_TRACKED];
 	/* (every machine's) the gametype's Marines, with its Covenant: their
 	fight with the squad they fight started, and each player's slot they
 	have turned on (the host's, which a client takes from its state) */
@@ -1133,11 +1137,14 @@ static void glassed_ai_provoke_scan(
 		struct unit_datum *unit;
 		short attacker;
 
-		if (glassed_ai.tracked_group[tracked] != _glassed_ai_group_marines ||
+		if (glassed_ai.tracked_group[tracked] != _glassed_ai_group_marines || glassed_ai.tracked_body_read[tracked] ||
 			(unit = glassed_ai_tracked_unit(tracked)) == NULL)
 		{
 			continue;
 		}
+		/* (a body: this scan reads the hit that killed it, and none after) */
+		if (TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+			glassed_ai.tracked_body_read[tracked] = TRUE;
 		for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
 		{
 			struct unit_attacker const *hit = &unit->unit.attackers[attacker];
@@ -1227,6 +1234,29 @@ static boolean glassed_ai_ground(
 	*point = collision.point;
 	point->z += 0.3f;
 	return TRUE;
+}
+
+/* (the test) where it stands a player to watch: GLASSED_AI_TEST_WATCH_OUTSIDE
+past the radius from the middle, west, north, east or south, the first of
+them on land (ground above GLASSED_AI_TEST_WATCH_LAND: west alone is out to
+sea once the radius is 40) */
+static boolean glassed_ai_test_watch_point(
+	real radius,
+	real_point3d *point)
+{
+	static real const ways[4][2] = { { -1.0f, 0.0f }, { 0.0f, 1.0f }, { 1.0f, 0.0f }, { 0.0f, -1.0f } };
+	real out = radius + GLASSED_AI_TEST_WATCH_OUTSIDE;
+	short way;
+
+	for (way = 0; way < 4; way++)
+	{
+		if (glassed_ai_ground(glassed_ai.middle.x + ways[way][0] * out, glassed_ai.middle.y + ways[way][1] * out, 100.0f,
+			point) && point->z >= GLASSED_AI_TEST_WATCH_LAND)
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
 }
 
 /* the nearest living Marine to a point but the one left out, NONE for
@@ -1393,8 +1423,8 @@ static void glassed_ai_marines_test_second(
 			{
 				short awake[2], count[2];
 
-				if (glassed_ai_ground(glassed_ai.middle.x - (radius + GLASSED_AI_TEST_WATCH_OUTSIDE), glassed_ai.middle.y,
-					100.0f, &point) && glassed_ai_test_stand(player, &point) && !glassed_ai.test_watch_told)
+				if (glassed_ai_test_watch_point(radius, &point) && glassed_ai_test_stand(player, &point) &&
+					!glassed_ai.test_watch_told)
 				{
 					platform_log("glassed ai: t%ld the test stands player %ld at (%.2f %.2f %.2f), %.1f from the middle,"
 						" outside the radius", royale_match_time(), test->slot, point.x, point.y, point.z,
