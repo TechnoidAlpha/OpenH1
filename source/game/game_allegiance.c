@@ -55,6 +55,7 @@ symbols in this file:
 #include "ai/ai.h"
 #include "game/game_allegiance.h"
 #include "saved games/game_state.h"
+#include "glassed_ai.h" /* port: port/linux/game/glassed_ai.c */
 
 /* ---------- constants */
 
@@ -194,8 +195,16 @@ boolean game_team_is_enemy(
 	short other_team_index)
 {
 	boolean result = TRUE;
+	/* port: Glassed's Marines at the crashed Pelican are no one's enemy
+	until their fight with the Covenant starts, or a player hurts one
+	(port/linux/game/glassed_ai.c); NONE outside such a game */
+	short glassed = glassed_ai_team_is_enemy(our_team_index, other_team_index);
 
-	if (VALID_INDEX(our_team_index, NUMBER_OF_GAME_TEAMS) &&
+	if (glassed != NONE)
+	{
+		result = (boolean)glassed;
+	}
+	else if (VALID_INDEX(our_team_index, NUMBER_OF_GAME_TEAMS) &&
 		VALID_INDEX(other_team_index, NUMBER_OF_GAME_TEAMS))
 	{
 		result = !BIT_VECTOR_TEST_FLAG(

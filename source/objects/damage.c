@@ -141,6 +141,7 @@ symbols in this file:
 #include "units/vehicles.h"
 #include "mcc_damage.h" /* port: port/linux/game/mcc_damage.c */
 #include "mcc_ui_teams.h" /* port: port/linux/game/mcc_ui_teams.c */
+#include "glassed_ai.h" /* port: port/linux/game/glassed_ai.c */
 #include "server_team_switch.h" /* port: port/linux/game/server_team_switch.c */
 #include "royale.h" /* port: port/linux/game/royale.c */
 #include "vehicle_hijack.h" /* port: port/linux/game/vehicle_hijack.c */
@@ -1593,6 +1594,10 @@ void object_cause_damage(
 		total_damage *= game_difficulty_get_value(_game_difficulty_value_enemy_damage);
 		damage_was_modified = TRUE;
 	}
+	/* port: Glassed's Marines and Covenant at the crashed Pelican hit each
+	other for a share of the damage, so their fight lasts while players are
+	there (port/linux/game/glassed_ai.c); nothing outside such a game */
+	glassed_ai_damage(damage->owner_team_index, object_index, &total_damage);
 
 	/* port: a hijacker's blow on the Scorpion's hatch, a share of its
 	driver's whole vitality, and never a blow from behind that kills

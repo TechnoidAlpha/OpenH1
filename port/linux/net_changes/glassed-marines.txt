@@ -1,0 +1,5 @@
+a Glassed gametype's glassed_left_out gains a flag for its Marines; with it
+clear (and the Covenant's) the host places b30's Marines at the crashed
+Pelican, and a Glassed game's Royale network state carries, after the
+config's hash, a byte for the Marines' fight and 15 for the players they
+have turned on (glassed_ai.c); an older machine would read the state wrong

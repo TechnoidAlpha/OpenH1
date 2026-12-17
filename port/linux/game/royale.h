@@ -505,6 +505,10 @@ boolean royale_insertion_pelican_position(long player_index, real_point3d *posit
 aboard or falling from (a ride's fallback's too), until they land; FALSE when
 none */
 boolean royale_insertion_ride_spot(long player_index, real *x, real *y);
+/* (Glassed's AI) insertion lane: the player neither aboard a Pelican (the
+drop's or a ride back) nor falling from one, by insertion's own state (the
+rules' ALIVE comes while some still fall) */
+boolean royale_insertion_on_ground(long player_index);
 
 /* the HUD's fixed rows at the top of a view, so the lanes' lines never
 overlap: a row's top and bottom in the view's own coordinates (a split

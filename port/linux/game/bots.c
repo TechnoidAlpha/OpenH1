@@ -6439,7 +6439,8 @@ static boolean bots_bot_fight_covenant(struct bots_bot *bot, struct bots_tick *t
 			real bearing, score;
 
 			if (!unit || !glassed_ai_bot_may_fight(TRUE, TEST_FLAG(unit->object.damage_flags, _object_dead_bit),
-				unit->unit.player_index, unit->object.owner_team_index))
+				unit->unit.player_index, unit->object.owner_team_index,
+				glassed_ai_marines_turned_on(bot->player_index)))
 			{
 				continue;
 			}

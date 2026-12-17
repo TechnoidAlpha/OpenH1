@@ -1462,6 +1462,16 @@ long royale_write_network_state(
 		return 0;
 	csmemcpy(cursor, &royale.config_hash, sizeof(royale.config_hash));
 	cursor += sizeof(royale.config_hash);
+	/* (Glassed's: its Marines' fight and the players they have turned on,
+	glassed_ai.c) */
+	if (royale_glassed())
+	{
+		long glassed_size = glassed_ai_write_network_state(cursor, (long)(end - cursor));
+
+		if (!glassed_size)
+			return 0;
+		cursor += glassed_size;
+	}
 	/* (more of the discrete part goes here: the clock stays last) */
 	clock_size = royale_rules_write_clock(&royale.rules, cursor, (long)(end - cursor));
 	if (!clock_size)
@@ -1508,6 +1518,13 @@ boolean royale_read_network_state(
 		return FALSE;
 	csmemcpy(&host_config_hash, cursor, sizeof(host_config_hash));
 	cursor += sizeof(host_config_hash);
+	if (royale_glassed())
+	{
+		read = glassed_ai_read_network_state(cursor, (long)(end - cursor));
+		if (read == NONE)
+			return FALSE;
+		cursor += read;
+	}
 	read = royale_rules_read_clock(cursor, (long)(end - cursor), &rules);
 	if (read == NONE || cursor + read != end)
 		return FALSE;
@@ -1530,6 +1547,7 @@ boolean royale_read_network_state(
 	}
 	royale.clock_taken = TRUE;
 	royale_gulag_take_network_state();
+	glassed_ai_take_network_state();
 	royale_config_check(host_config_hash);
 	return TRUE;
 }

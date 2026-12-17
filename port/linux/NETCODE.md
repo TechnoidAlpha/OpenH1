@@ -463,8 +463,14 @@ units and actors reach clients as in any network game). A client reads the
 Covenant's flag as the host does: with it clear, every machine opens the
 AI's gate and puts each player on team 10 + slot (glassed_ai.c), so the
 network version was raised with it; a build from before it would keep the
-gate shut and the slot teams. No reserved byte is left, and six bits of
-this one: an option after them changes what is sent. Its mode's own value
+gate shut and the slot teams. A third flag leaves out its Marines (b30's
+own, at the crashed Pelican, which the host places beside the Covenant's
+squads while both flags are clear). A Glassed game's Royale network state
+carries, after the config's hash, a byte for the Marines' fight and 15 for
+the players they have turned on (zero while they are out), which every machine's game_team_is_enemy
+reads (glassed_ai.c), so the network version was raised again. No reserved
+byte is left, and five bits of this one: an option after them changes what
+is sent. Its mode's own value
 (`_game_mode_glassed`) is new on the wire too: a client learns the mode
 from the variant's options. A build without Glassed takes that value for
 none while its host plays Glassed and sends Royale's state, so it plays a

@@ -22,6 +22,33 @@ player has on the Covenant's team), and counts them at second 60 and at
 RESULTS; the host tells each unit's death, each player's death and each
 hit as the test does. Bots fight the units (bots.c, glassed_ai_covenant_units).
 
+The Marines (the gametype's MARINES, glassed_left_out's Marines flag clear,
+with the Covenant on): every machine reads it at the new map. The host's
+draw then takes the squad the island file's [[marines]] fight first, and
+after the squads places the Marines on the Marines' team (2), taking the
+two groups' middle from their units. Who is whose enemy
+(glassed_ai_team_is_enemy, game_allegiance.c): the Marines and the Covenant
+not until their fight starts, the first tick a player on the ground (not
+aboard a Pelican or falling, not in the gulag or watching; a bot counts)
+is within the file's start_radius of that middle, for the rest of the
+match; the Marines and a player (either way round) not until that player
+has hurt a Marine (the host reads the Marines' attackers each tick), for
+the rest of the match. Each change refreshes every actor's knowledge of its
+enemies (ai_update_team_status). The host's fight and turned bits ride in
+Royale's network state (royale.c), so every machine answers alike. A hit by
+either side's AI on the other's does the file's ai_damage of its damage
+(glassed_ai_damage, damage.c, the host's). Bots fight a Marine only once
+the Marines have turned on that bot. Lines: the placement and the middle,
+the wait (every ten seconds), the start and who started it, each player
+turned on, each second's hits between the sides, the second the last of
+either group died and the players near; a client the host's changes.
+HALO_GLASSED_MARINES_TEST=off leaves them out with no line (on every machine
+of a run); <slot>:<watch>:<step>[:<provoke>] (match seconds) has the host
+stand that player outside the start radius, looking on, from watch, inside
+it at step, and beside the nearest Marine a second before provoke, when the
+player's own machine hits that Marine with its weapon's damage (a client's
+hit reported to the host as any).
+
 Tests (a network test's run alone: royale_test_setting, read at the new
 map in a Glassed game only, so a Royale game reads neither):
 HALO_GLASSED_AI_TEST=off keeps the AI off whatever the gametype says, with
@@ -83,17 +110,23 @@ they are.
 */
 
 #include "cseries.h"
+#include "ai/ai.h"
+#include "ai/ai_script.h"
 #include "ai/actors.h"
 #include "ai/ai_scenario_definitions.h"
 #include "ai/encounters.h"
 #include "game/game.h"
 #include "game/game_engine.h"
 #include "game/players.h"
+#include "items/projectile_definitions.h"
+#include "items/weapon_definitions.h"
 #include "math/real_math.h"
 #include "memory/data.h"
 #include "networking/network_game_globals.h"
 #include "networking/network_server_manager.h"
+#include "objects/damage.h"
 #include "objects/objects.h"
+#include "physics/collisions.h"
 #include "scenario/scenario.h"
 #include "scenario/scenario_definitions.h"
 #include "tag_files/tag_files.h"
@@ -115,6 +148,21 @@ void platform_log(char const *format, ...);
 #define GLASSED_AI_MAXIMUM_TRACKED 32
 /* the match second every machine counts its Covenant's units at */
 #define GLASSED_AI_COUNT_SECOND 60
+/* the followed units' groups: a Covenant squad, the squad the Marines fight,
+the Marines */
+enum
+{
+	_glassed_ai_group_squad = 0,
+	_glassed_ai_group_fought,
+	_glassed_ai_group_marines
+};
+/* how often (seconds) the host tells the nearest player while the Marines'
+fight waits */
+#define GLASSED_AI_WAIT_TOLD_SECONDS 10
+/* (the Marines' test) how far outside the start radius the watcher stands,
+and how far inside it the step is */
+#define GLASSED_AI_TEST_WATCH_OUTSIDE 12.0f
+#define GLASSED_AI_TEST_STEP_INSIDE 5.0f
 
 static struct
 {
@@ -156,6 +204,40 @@ static struct
 	boolean team_slots_told;
 	/* each player's living unit, by slot, until its death is logged */
 	long player_unit[ROYALE_MAXIMUM_PLAYERS];
+	/* each followed unit's group (_glassed_ai_group_*) */
+	char tracked_group[GLASSED_AI_MAXIMUM_TRACKED];
+	/* (every machine's) the gametype's Marines, with its Covenant: their
+	fight with the squad they fight started, and each player's slot they
+	have turned on (the host's, which a client takes from its state) */
+	boolean marines;
+	boolean fight;
+	unsigned char provoked[GLASSED_AI_PROVOKED_BYTES];
+	/* (a client's) the host's last state of them, taken once its whole
+	state is */
+	boolean state_read;
+	boolean state_fight;
+	unsigned char state_provoked[GLASSED_AI_PROVOKED_BYTES];
+	/* (the host's) the island file's Marines, placed, the two groups' middle
+	at the placement, the fight's second, its end told, the last wait told */
+	struct royale_glassed_marines const *marines_config;
+	boolean marines_placed;
+	/* the Marines' encounter and the squad's they fight (scenario indexes) */
+	long marines_encounter;
+	long fought_encounter;
+	real_point3d middle;
+	long fight_second;
+	boolean fight_end_told;
+	long wait_told_second;
+	/* (the host's) the hits between the two sides in the second just gone:
+	the Marines' on the Covenant, then the Covenant's on the Marines */
+	long side_hits[2];
+	real side_damage[2];
+	/* the Marines' test (HALO_GLASSED_MARINES_TEST), its steps done */
+	boolean marines_test_on;
+	struct glassed_ai_marines_test marines_test;
+	boolean test_watch_told;
+	boolean test_stepped;
+	boolean test_provoked;
 } glassed_ai;
 
 static void glassed_ai_clear(
@@ -167,6 +249,10 @@ static void glassed_ai_clear(
 	glassed_ai.last_second = NONE;
 	glassed_ai.kill_unit = NONE;
 	glassed_ai.kill_weapon = NONE;
+	glassed_ai.fight_second = NONE;
+	glassed_ai.wait_told_second = NONE;
+	glassed_ai.marines_encounter = NONE;
+	glassed_ai.fought_encounter = NONE;
 	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
 		glassed_ai.player_unit[slot] = NONE;
 }
@@ -217,6 +303,20 @@ static boolean glassed_ai_is_tracked(
 	{
 		if (glassed_ai.tracked_unit[tracked] == object_index)
 			return TRUE;
+	}
+	return FALSE;
+}
+
+/* the object one of the followed Marines */
+static boolean glassed_ai_is_marine(
+	long object_index)
+{
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		if (glassed_ai.tracked_unit[tracked] == object_index)
+			return glassed_ai.tracked_group[tracked] == _glassed_ai_group_marines;
 	}
 	return FALSE;
 }
@@ -276,12 +376,15 @@ static boolean glassed_ai_encounter_point(
 }
 
 /* (the host's) an encounter placed by name as a script's ai_place would
-(encounter_create) on the Covenant's team, if it is on the loaded BSP, and
-its actors' units followed (up to GLASSED_AI_MAXIMUM_TRACKED in all): its
-index, or NONE when it placed none (told). Its team before, the count of its
-actors and their encounter index (a datum index) returned */
+(encounter_create) on a team (the Covenant's, or the Marines'), if it is on
+the loaded BSP, and its actors' units followed (up to
+GLASSED_AI_MAXIMUM_TRACKED in all) in a group: its index, or NONE when it
+placed none (told). Its team before, the count of its actors and their
+encounter index (a datum index) returned */
 static long glassed_ai_create(
 	char const *name,
+	short team,
+	char group,
 	short *team_before,
 	short *count,
 	long *actors_encounter_index)
@@ -310,7 +413,7 @@ static long glassed_ai_create(
 	}
 	datum = encounter_get(index);
 	*team_before = datum->team_index;
-	datum->team_index = GLASSED_AI_TEAM_COVENANT;
+	datum->team_index = team;
 	encounter_create(index, NONE, NONE);
 	data_iterator_new(&iterator, actor_data);
 	while ((actor = (struct actor_datum *)data_iterator_next(&iterator)) != NULL)
@@ -321,7 +424,10 @@ static long glassed_ai_create(
 			*actors_encounter_index = actor->meta.encounter_index;
 		(*count)++;
 		if (actor->meta.unit_index != NONE && glassed_ai.tracked_count < GLASSED_AI_MAXIMUM_TRACKED)
+		{
+			glassed_ai.tracked_group[glassed_ai.tracked_count] = group;
 			glassed_ai.tracked_unit[glassed_ai.tracked_count++] = actor->meta.unit_index;
+		}
 	}
 	if (*count == 0)
 	{
@@ -372,7 +478,8 @@ static void glassed_ai_place(
 	short team_before;
 	long actors_encounter_index;
 	short count;
-	long index = glassed_ai_create(glassed_ai.test.encounter, &team_before, &count, &actors_encounter_index);
+	long index = glassed_ai_create(glassed_ai.test.encounter, GLASSED_AI_TEAM_COVENANT, _glassed_ai_group_squad,
+		&team_before, &count, &actors_encounter_index);
 
 	if (index == NONE)
 		return;
@@ -527,6 +634,15 @@ static void glassed_ai_hits(
 			{
 				continue;
 			}
+			if (glassed_ai_is_marine(hit->object_index))
+			{
+				platform_log("glassed ai: t%ld player %ld team %ld hit by Marine unit %ld (%.2f so far), h%.2f/%.2f; the"
+					" Marines %s turned on this player", royale_match_time(), glassed_ai_absolute(iterator.datum_index),
+					player->team_index, glassed_ai_absolute(hit->object_index), hit->damage_inflicted,
+					target->object.body_vitality, target->object.shield_vitality,
+					glassed_ai_provoked(glassed_ai.provoked, glassed_ai_absolute(iterator.datum_index)) ? "have" : "have NOT");
+				continue;
+			}
 			platform_log("glassed ai: t%ld player %ld team %ld hit by unit %ld (%.2f so far), h%.2f/%.2f",
 				royale_match_time(), glassed_ai_absolute(iterator.datum_index), player->team_index,
 				glassed_ai_absolute(hit->object_index), hit->damage_inflicted, target->object.body_vitality,
@@ -670,8 +786,60 @@ static void glassed_ai_count_actors(
 
 /* ---- the Covenant for real (the gametype's COVENANT) */
 
+/* (the host's, at the drop) the Marines placed (glassed_ai_create, on
+their team), and the two groups' middle taken from their units' and the
+fought squad's: the fight's start is measured from it */
+static void glassed_ai_marines_place(
+	void)
+{
+	struct royale_glassed_marines const *marines = glassed_ai.marines_config;
+	short team_before = NONE;
+	short actors;
+	long actors_encounter_index;
+	short followed = glassed_ai.tracked_count;
+	long encounter_index = glassed_ai_create(marines->encounter, GLASSED_AI_TEAM_MARINES, _glassed_ai_group_marines,
+		&team_before, &actors, &actors_encounter_index);
+	short tracked;
+	short counted[3] = { 0, 0, 0 };
+	real_point3d sum = { 0.0f, 0.0f, 0.0f };
+
+	if (encounter_index == NONE)
+		return;
+	glassed_ai.marines_encounter = encounter_index;
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		real_point3d origin;
+
+		if (glassed_ai.tracked_group[tracked] == _glassed_ai_group_squad || !glassed_ai_tracked_unit(tracked))
+			continue;
+		object_get_origin(glassed_ai.tracked_unit[tracked], &origin);
+		sum.x += origin.x;
+		sum.y += origin.y;
+		sum.z += origin.z;
+		counted[(short)glassed_ai.tracked_group[tracked]]++;
+	}
+	glassed_ai.marines_placed = counted[_glassed_ai_group_marines] > 0;
+	if (counted[_glassed_ai_group_marines] + counted[_glassed_ai_group_fought] > 0)
+	{
+		real share = 1.0f / (real)(counted[_glassed_ai_group_marines] + counted[_glassed_ai_group_fought]);
+
+		glassed_ai.middle.x = sum.x * share;
+		glassed_ai.middle.y = sum.y * share;
+		glassed_ai.middle.z = sum.z * share;
+	}
+	platform_log("glassed ai: placed the Marines %s (encounter %ld), team %d then %d, difficulty %d, %d actors (%d units"
+		" followed), fighting squad %s (%d units followed); the two groups' middle (%.2f %.2f %.2f), the fight starts"
+		" within %.1f of it, the AI's hits on each other %.2f of their damage, at match tick %ld", marines->encounter,
+		encounter_index, (int)team_before, GLASSED_AI_TEAM_MARINES, (int)game_difficulty_level_get(), (int)actors,
+		(int)(glassed_ai.tracked_count - followed), marines->covenant, (int)counted[_glassed_ai_group_fought],
+		glassed_ai.middle.x, glassed_ai.middle.y, glassed_ai.middle.z, marines->start_radius, marines->ai_damage,
+		royale_match_time());
+	glassed_ai_log_actors(encounter_index);
+}
+
 /* (the host's, at the drop) the match's squads drawn from the island
-file's (glassed_ai_squads_draw) and each placed (glassed_ai_create) */
+file's (glassed_ai_squads_draw: with the Marines, their squad first) and each
+placed (glassed_ai_create), then the Marines */
 static void glassed_ai_squads_place(
 	void)
 {
@@ -681,6 +849,7 @@ static void glassed_ai_squads_place(
 	short length = 0;
 	short count;
 	short index;
+	short forced = NONE;
 
 	glassed_ai.squads_drawn = TRUE;
 	if (!glassed || glassed->covenant_count == 0)
@@ -688,7 +857,21 @@ static void glassed_ai_squads_place(
 		platform_log("glassed ai: the island file lists no Covenant squads: none placed");
 		return;
 	}
-	count = glassed_ai_squads_draw(royale_match_seed(), glassed->covenant_count, GLASSED_AI_SQUADS_DRAWN, drawn);
+	if (glassed_ai.marines)
+	{
+		if (glassed->marines_count > 0)
+		{
+			glassed_ai.marines_config = &glassed->marines[0];
+			for (index = 0; index < glassed->covenant_count; index++)
+			{
+				if (!strcmp(glassed->covenant[index].encounter, glassed_ai.marines_config->covenant))
+					forced = index;
+			}
+		}
+		else
+			platform_log("glassed ai: the island file lists no Marines: none placed");
+	}
+	count = glassed_ai_squads_draw(royale_match_seed(), glassed->covenant_count, GLASSED_AI_SQUADS_DRAWN, forced, drawn);
 	text[0] = 0;
 	for (index = 0; index < count; index++)
 	{
@@ -705,11 +888,15 @@ static void glassed_ai_squads_place(
 		short actors;
 		long actors_encounter_index;
 		short followed = glassed_ai.tracked_count;
-		long encounter_index = glassed_ai_create(squad->encounter, &team_before, &actors, &actors_encounter_index);
+		long encounter_index = glassed_ai_create(squad->encounter, GLASSED_AI_TEAM_COVENANT,
+			drawn[index] == forced ? _glassed_ai_group_fought : _glassed_ai_group_squad, &team_before, &actors,
+			&actors_encounter_index);
 
 		if (encounter_index == NONE)
 			continue;
 		glassed_ai.placed = TRUE;
+		if (drawn[index] == forced)
+			glassed_ai.fought_encounter = encounter_index;
 		platform_log("glassed ai: placed squad %d %s (encounter %ld), team %d then %d, difficulty %d, %d actors (%d units"
 			" followed), guarding the loot at (%.2f %.2f %.2f), at match tick %ld", drawn[index], squad->encounter,
 			encounter_index, (int)team_before, GLASSED_AI_TEAM_COVENANT, (int)game_difficulty_level_get(), (int)actors,
@@ -717,10 +904,13 @@ static void glassed_ai_squads_place(
 			royale_match_time());
 		glassed_ai_log_actors(encounter_index);
 	}
+	if (glassed_ai.marines_config)
+		glassed_ai_marines_place();
 }
 
 /* (a client's) the Covenant's units it has not found yet: bipeds no player
-has on the Covenant's team, in the order its objects are held */
+has on the Covenant's team (and the Marines' with the Marines on), in the
+order its objects are held */
 static void glassed_ai_find(
 	void)
 {
@@ -731,11 +921,14 @@ static void glassed_ai_find(
 	{
 		struct unit_datum *unit = unit_get(iterator.index);
 
-		if (unit->unit.player_index != NONE || unit->object.owner_team_index != GLASSED_AI_TEAM_COVENANT ||
+		boolean marine = glassed_ai.marines && unit->object.owner_team_index == GLASSED_AI_TEAM_MARINES;
+
+		if (unit->unit.player_index != NONE || (unit->object.owner_team_index != GLASSED_AI_TEAM_COVENANT && !marine) ||
 			glassed_ai_is_tracked(iterator.index))
 		{
 			continue;
 		}
+		glassed_ai.tracked_group[glassed_ai.tracked_count] = marine ? _glassed_ai_group_marines : _glassed_ai_group_squad;
 		glassed_ai.tracked_unit[glassed_ai.tracked_count++] = iterator.index;
 	}
 }
@@ -773,21 +966,470 @@ static void glassed_ai_units_second(
 	}
 }
 
-/* every machine's count of the Covenant's units it follows */
+/* every machine's count of the Covenant's units it follows, and of the
+Marines' with them on */
 static void glassed_ai_count_line(
 	char const *when)
 {
 	short tracked;
-	short alive = 0;
+	short count[2] = { 0, 0 };
+	short alive[2] = { 0, 0 };
 
 	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
 	{
 		struct unit_datum *unit = glassed_ai_tracked_unit(tracked);
+		short marine = glassed_ai.tracked_group[tracked] == _glassed_ai_group_marines;
 
-		alive += unit && !TEST_FLAG(unit->object.damage_flags, _object_dead_bit);
+		count[marine]++;
+		alive[marine] += unit && !TEST_FLAG(unit->object.damage_flags, _object_dead_bit);
 	}
 	platform_log("glassed ai: %s: this machine follows %d Covenant units, %d alive, %d dead or gone", when,
-		(int)glassed_ai.tracked_count, (int)alive, (int)(glassed_ai.tracked_count - alive));
+		(int)count[0], (int)alive[0], (int)(count[0] - alive[0]));
+	if (glassed_ai.marines)
+	{
+		platform_log("glassed ai: %s: this machine follows %d Marines, %d alive, %d dead or gone; the fight %s", when,
+			(int)count[1], (int)alive[1], (int)(count[1] - alive[1]), glassed_ai.fight ? "on" : "not started");
+	}
+}
+
+/* ---- the Marines (the gametype's MARINES, with its Covenant) */
+
+/* a player on the ground (alive or downed, neither aboard a Pelican nor
+falling from one, nor in the gulag or watching), and where */
+static boolean glassed_ai_player_on_ground(
+	long player_index,
+	struct player_datum const *player,
+	real_point3d *origin)
+{
+	enum royale_player_state state = royale_player_state(player_index);
+
+	if (!glassed_ai_living_player_unit(player) || (state != ROYALE_PLAYER_ALIVE && state != ROYALE_PLAYER_DOWNED) ||
+		!royale_insertion_on_ground(player_index))
+	{
+		return FALSE;
+	}
+	object_get_origin(player->unit_index, origin);
+	return TRUE;
+}
+
+/* the players on the ground within the start radius of the two groups'
+middle, as " slot (distance)" each, into text */
+static void glassed_ai_players_near(
+	char *text,
+	size_t size)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+	size_t length = 0;
+
+	text[0] = 0;
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL && length + 24 < size)
+	{
+		real_point3d origin;
+		real distance;
+
+		if (!glassed_ai_player_on_ground(iterator.datum_index, player, &origin))
+			continue;
+		distance = distance3d(&origin, &glassed_ai.middle);
+		if (!glassed_ai_marines_start(TRUE, distance, glassed_ai.marines_config->start_radius))
+			continue;
+		snprintf(text + length, size - length, " %ld (%.1f)", glassed_ai_absolute(iterator.datum_index), distance);
+		length = strlen(text);
+	}
+	if (!length)
+		snprintf(text, size, " none");
+}
+
+/* (the host's, each tick until it starts) the fight's start: the first
+player on the ground within the radius of the two groups' middle starts it
+for the rest of the match, and every actor learns its new enemies; until
+then, every few seconds, the nearest player on the ground */
+static void glassed_ai_fight_start(
+	long second)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+	long starter = NONE;
+	real starter_distance = 0.0f;
+	long nearest = NONE;
+	real nearest_distance = -1.0f;
+	char near[256];
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		real_point3d origin;
+		real distance;
+
+		if (!glassed_ai_player_on_ground(iterator.datum_index, player, &origin))
+			continue;
+		distance = distance3d(&origin, &glassed_ai.middle);
+		if (nearest == NONE || distance < nearest_distance)
+		{
+			nearest = glassed_ai_absolute(iterator.datum_index);
+			nearest_distance = distance;
+		}
+		if (starter == NONE && glassed_ai_marines_start(TRUE, distance, glassed_ai.marines_config->start_radius))
+		{
+			starter = glassed_ai_absolute(iterator.datum_index);
+			starter_distance = distance;
+		}
+	}
+	if (starter == NONE)
+	{
+		if (glassed_ai.wait_told_second == NONE || second - glassed_ai.wait_told_second >= GLASSED_AI_WAIT_TOLD_SECONDS)
+		{
+			glassed_ai.wait_told_second = second;
+			if (nearest == NONE)
+				platform_log("glassed ai: t%ld second %ld the Marines' fight waits: no player on the ground",
+					royale_match_time(), second);
+			else
+				platform_log("glassed ai: t%ld second %ld the Marines' fight waits: the nearest player on the ground %ld,"
+					" %.1f from the middle", royale_match_time(), second, nearest, nearest_distance);
+		}
+		return;
+	}
+	glassed_ai.fight = TRUE;
+	glassed_ai.fight_second = second;
+	glassed_ai_players_near(near, sizeof(near));
+	platform_log("glassed ai: t%ld second %ld the Marines' fight starts: player %ld on the ground %.1f from the middle"
+		" (radius %.1f); players on the ground within it:%s", royale_match_time(), second, starter, starter_distance,
+		glassed_ai.marines_config->start_radius, near);
+	ai_update_team_status();
+	/* (each side told of the other, as b30's own scripts tell an encounter:
+	an actor takes a unit that turns enemy in its sight as unseen until
+	something stirs it) */
+	if (glassed_ai.marines_encounter != NONE && glassed_ai.fought_encounter != NONE)
+	{
+		ai_scripting_magically_see_encounter(glassed_ai.marines_encounter, glassed_ai.fought_encounter);
+		ai_scripting_magically_see_encounter(glassed_ai.fought_encounter, glassed_ai.marines_encounter);
+	}
+}
+
+/* (the host's, each tick) a player who has hurt a Marine (the Marines'
+units' attackers: a hit by the player's own unit, a vehicle they drove or a
+grenade they threw is the player's; the Covenant's and the fire's are no
+player's): the Marines turn on that player for the rest of the match, and
+every actor learns it */
+static void glassed_ai_provoke_scan(
+	void)
+{
+	boolean changed = FALSE;
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		struct unit_datum *unit;
+		short attacker;
+
+		if (glassed_ai.tracked_group[tracked] != _glassed_ai_group_marines ||
+			(unit = glassed_ai_tracked_unit(tracked)) == NULL)
+		{
+			continue;
+		}
+		for (attacker = 0; attacker < MAXIMUM_ATTACKERS_PER_UNIT; attacker++)
+		{
+			struct unit_attacker const *hit = &unit->unit.attackers[attacker];
+			long slot;
+
+			if (hit->player_index == NONE || hit->damage_inflicted <= 0.0f)
+				continue;
+			slot = glassed_ai_absolute(hit->player_index);
+			if (slot < 0 || slot >= GLASSED_AI_TEAM_SLOTS || glassed_ai_provoked(glassed_ai.provoked, slot))
+				continue;
+			glassed_ai.provoked[slot >> 3] |= (unsigned char)(1 << (slot & 7));
+			changed = TRUE;
+			platform_log("glassed ai: t%ld player %ld hurt Marine unit %ld (%.2f by them, h%.2f/%.2f): the Marines turn on"
+				" player %ld for the rest of the match", royale_match_time(), slot,
+				glassed_ai_absolute(glassed_ai.tracked_unit[tracked]), hit->damage_inflicted, unit->object.body_vitality,
+				unit->object.shield_vitality, slot);
+		}
+	}
+	if (changed)
+		ai_update_team_status();
+}
+
+/* (the host's) the second the last unit of either group dies, once: who is
+left, and the players near */
+static void glassed_ai_fight_end(
+	long second)
+{
+	short alive[3] = { 0, 0, 0 };
+	short tracked;
+	char near[256];
+
+	if (glassed_ai.fight_end_told)
+		return;
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		struct unit_datum *unit = glassed_ai_tracked_unit(tracked);
+
+		if (unit && !TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+			alive[(short)glassed_ai.tracked_group[tracked]]++;
+	}
+	if (alive[_glassed_ai_group_marines] > 0 && alive[_glassed_ai_group_fought] > 0)
+		return;
+	glassed_ai.fight_end_told = TRUE;
+	glassed_ai_players_near(near, sizeof(near));
+	platform_log("glassed ai: t%ld second %ld the last of the %s died: %d Marines and %d of squad %s alive; the fight %s"
+		" (from second %ld); players on the ground within %.1f of the middle:%s", royale_match_time(), second,
+		alive[_glassed_ai_group_marines] == 0 ? "Marines" : "squad they fight", (int)alive[_glassed_ai_group_marines],
+		(int)alive[_glassed_ai_group_fought], glassed_ai.marines_config->covenant, glassed_ai.fight ? "on" : "never started",
+		glassed_ai.fight_second, glassed_ai.marines_config->start_radius, near);
+}
+
+/* the ground under a point, from high above (FALSE for none) */
+static boolean glassed_ai_ground(
+	real x,
+	real y,
+	real_point3d *point)
+{
+	struct collision_result collision;
+	real_point3d top;
+	real_vector3d down;
+
+	top.x = x;
+	top.y = y;
+	top.z = 100.0f;
+	down.i = 0.0f;
+	down.j = 0.0f;
+	down.k = -200.0f;
+	if (!collision_test_vector(FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit),
+		&top, &down, NONE, &collision))
+	{
+		return FALSE;
+	}
+	*point = collision.point;
+	point->z += 0.3f;
+	return TRUE;
+}
+
+/* the nearest living Marine to a point, NONE for none */
+static long glassed_ai_nearest_marine(
+	real_point3d const *point)
+{
+	long nearest = NONE;
+	real nearest_distance = 0.0f;
+	short tracked;
+
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		struct unit_datum *unit;
+		real_point3d origin;
+		real distance;
+
+		if (glassed_ai.tracked_group[tracked] != _glassed_ai_group_marines ||
+			(unit = glassed_ai_tracked_unit(tracked)) == NULL || TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+		{
+			continue;
+		}
+		object_get_origin(glassed_ai.tracked_unit[tracked], &origin);
+		distance = distance3d(&origin, point);
+		if (nearest == NONE || distance < nearest_distance)
+		{
+			nearest = glassed_ai.tracked_unit[tracked];
+			nearest_distance = distance;
+		}
+	}
+	return nearest;
+}
+
+/* (the Marines' test, the host's) a player stood at a point, as a teleporter
+stands one; TRUE when moved */
+static boolean glassed_ai_test_stand(
+	struct player_datum const *player,
+	real_point3d const *point)
+{
+	real_point3d origin;
+
+	object_get_origin(player->unit_index, &origin);
+	if (distance3d(&origin, point) <= 1.5f)
+		return FALSE;
+	object_set_position(player->unit_index, point, NULL, NULL);
+	return TRUE;
+}
+
+/* (the Marines' test) the awake actors of the Marines and of the squad they
+fight, as "a of b" each */
+static void glassed_ai_test_awake(
+	short *awake,
+	short *count)
+{
+	short tracked;
+
+	awake[0] = awake[1] = count[0] = count[1] = 0;
+	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
+	{
+		struct unit_datum *unit;
+		struct actor_datum *actor;
+		short side = glassed_ai.tracked_group[tracked] == _glassed_ai_group_marines ? 0 : 1;
+
+		if (glassed_ai.tracked_group[tracked] == _glassed_ai_group_squad || (unit = glassed_ai_tracked_unit(tracked)) == NULL ||
+			TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+		{
+			continue;
+		}
+		count[side]++;
+		actor = unit->unit.actor_index != NONE ? actor_try_and_get(unit->unit.actor_index) : NULL;
+		awake[side] += actor && !actor->meta.dormant;
+	}
+}
+
+/* (the Marines' test) the player's own machine hits the nearest living
+Marine with its weapon's projectile (or its melee), as its impact would:
+the host deals it, a client reports it to the host, which checks it as any
+hit of its players. TRUE when a hit was made */
+static boolean glassed_ai_test_hit(
+	long player_index,
+	struct player_datum const *player)
+{
+	struct unit_datum *unit = unit_get(player->unit_index);
+	struct object_datum *target_object;
+	struct weapon_definition *weapon;
+	struct damage_data damage;
+	real_vector3d direction;
+	long target;
+	long weapon_index;
+	long damage_index = NONE;
+
+	target = glassed_ai_nearest_marine(&unit->object.position);
+	if (target == NONE || unit->unit.current_weapon_index == NONE)
+		return FALSE;
+	weapon_index = unit->unit.weapon_object_indices[unit->unit.current_weapon_index];
+	if (weapon_index == NONE)
+		return FALSE;
+	weapon = weapon_definition_get(object_get(weapon_index)->definition_index);
+	if (weapon->weapon.triggers.count > 0)
+	{
+		struct weapon_trigger_definition *trigger = TAG_BLOCK_GET_ELEMENT(&weapon->weapon.triggers, 0,
+			struct weapon_trigger_definition);
+
+		if (trigger->projectile.index != NONE)
+			damage_index = projectile_definition_get(trigger->projectile.index)->projectile.impact_damage.index;
+	}
+	if (damage_index == NONE)
+		damage_index = weapon->weapon.melee_attack_damage.index;
+	if (damage_index == NONE)
+		return FALSE;
+	target_object = object_get(target);
+	platform_log("glassed ai: t%ld the test: player %ld hits Marine unit %ld (h%.2f/%.2f, %.1f away) with %s",
+		royale_match_time(), glassed_ai_absolute(player_index), glassed_ai_absolute(target),
+		target_object->object.body_vitality, target_object->object.shield_vitality,
+		distance3d(&unit->object.position, &target_object->object.position), tag_get_name(damage_index));
+	damage_data_new(&damage, damage_index);
+	damage.owner_player_index = player_index;
+	damage.owner_object_index = player->unit_index;
+	damage.owner_team_index = unit->object.owner_team_index;
+	damage.origin = target_object->object.position;
+	damage.epicenter = target_object->object.position;
+	direction.i = target_object->object.position.x - unit->object.position.x;
+	direction.j = target_object->object.position.y - unit->object.position.y;
+	direction.k = target_object->object.position.z - unit->object.position.z;
+	normalize3d(&direction);
+	damage.direction = direction;
+	damage.scale = 1.0f;
+	scenario_location_from_point(&damage.location, &damage.epicenter);
+	object_cause_damage(&damage, target, NONE, NONE, NONE, NULL);
+	return TRUE;
+}
+
+/* (the Marines' test, each match second) the host stands the test's player
+outside the start radius from its watch second, looking on (its distance and
+how many of each group are awake told every ten seconds), inside it at its
+step second, and beside the nearest Marine a second before its provoke
+second; at that second the player's own machine hits that Marine */
+static void glassed_ai_marines_test_second(
+	long second)
+{
+	struct glassed_ai_marines_test const *test = &glassed_ai.marines_test;
+	struct data_iterator iterator;
+	struct player_datum *player;
+	real radius = glassed_ai.marines_config ? glassed_ai.marines_config->start_radius : 0.0f;
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		real_point3d origin;
+		real_point3d point;
+
+		if (glassed_ai_absolute(iterator.datum_index) != test->slot)
+			continue;
+		if (!glassed_ai_player_on_ground(iterator.datum_index, player, &origin))
+			return;
+		if (!network_game_distributed_client() && glassed_ai.marines_placed)
+		{
+			if (second >= test->watch_second && second < test->step_second)
+			{
+				short awake[2], count[2];
+
+				if (glassed_ai_ground(glassed_ai.middle.x - (radius + GLASSED_AI_TEST_WATCH_OUTSIDE), glassed_ai.middle.y,
+					&point) && glassed_ai_test_stand(player, &point) && !glassed_ai.test_watch_told)
+				{
+					platform_log("glassed ai: t%ld the test stands player %ld at (%.2f %.2f %.2f), %.1f from the middle,"
+						" outside the radius", royale_match_time(), test->slot, point.x, point.y, point.z,
+						distance3d(&point, &glassed_ai.middle));
+				}
+				glassed_ai.test_watch_told = TRUE;
+				if ((second - test->watch_second) % 10 == 0)
+				{
+					glassed_ai_test_awake(awake, count);
+					platform_log("glassed ai: t%ld the test: player %ld watching, %.1f from the middle; awake: %d of %d"
+						" Marines, %d of %d of the squad they fight; the fight %s", royale_match_time(), test->slot,
+						distance3d(&origin, &glassed_ai.middle), (int)awake[0], (int)count[0], (int)awake[1], (int)count[1],
+						glassed_ai.fight ? "on" : "not started");
+				}
+			}
+			if (second >= test->step_second && !glassed_ai.test_stepped &&
+				glassed_ai_ground(glassed_ai.middle.x - (radius - GLASSED_AI_TEST_STEP_INSIDE), glassed_ai.middle.y, &point))
+			{
+				glassed_ai.test_stepped = TRUE;
+				glassed_ai_test_stand(player, &point);
+				platform_log("glassed ai: t%ld the test steps player %ld in, to (%.2f %.2f %.2f), %.1f from the middle",
+					royale_match_time(), test->slot, point.x, point.y, point.z, distance3d(&point, &glassed_ai.middle));
+			}
+			if (test->provoke_second != NONE && second == test->provoke_second - 1)
+			{
+				long marine = glassed_ai_nearest_marine(&origin);
+
+				if (marine != NONE)
+				{
+					object_get_origin(marine, &point);
+					point.x -= 3.0f;
+					if (glassed_ai_ground(point.x, point.y, &point))
+					{
+						glassed_ai_test_stand(player, &point);
+						platform_log("glassed ai: t%ld the test stands player %ld beside Marine unit %ld, at (%.2f %.2f"
+							" %.2f)", royale_match_time(), test->slot, glassed_ai_absolute(marine), point.x, point.y,
+							point.z);
+					}
+				}
+			}
+		}
+		if (test->provoke_second != NONE && second >= test->provoke_second && !glassed_ai.test_provoked &&
+			player->local_player_index != NONE)
+		{
+			glassed_ai.test_provoked = glassed_ai_test_hit(iterator.datum_index, player);
+			if (!glassed_ai.test_provoked)
+				platform_log("glassed ai: t%ld the test: player %ld has no Marine or no weapon to hit with",
+					royale_match_time(), test->slot);
+		}
+		return;
+	}
+}
+
+/* (the host's, each second) the hits between the two sides' AI in the
+second just gone */
+static void glassed_ai_side_hits(
+	void)
+{
+	if (!glassed_ai.side_hits[0] && !glassed_ai.side_hits[1])
+		return;
+	platform_log("glassed ai: t%ld the Marines hit the Covenant %ld times (%.3f dealt, after the share), the Covenant"
+		" hit the Marines %ld times (%.3f)", royale_match_time(), glassed_ai.side_hits[0], glassed_ai.side_damage[0],
+		glassed_ai.side_hits[1], glassed_ai.side_damage[1]);
+	glassed_ai.side_hits[0] = glassed_ai.side_hits[1] = 0;
+	glassed_ai.side_damage[0] = glassed_ai.side_damage[1] = 0.0f;
 }
 
 /* the gametype's Covenant, each tick from the drop: the host draws and
@@ -812,6 +1454,13 @@ static void glassed_ai_covenant_tick(
 			glassed_ai_deaths();
 			glassed_ai_player_deaths();
 		}
+		if (glassed_ai.marines_placed)
+		{
+			glassed_ai_provoke_scan();
+			if (!glassed_ai.fight)
+				glassed_ai_fight_start(second);
+			glassed_ai_fight_end(second);
+		}
 	}
 	else if (second != glassed_ai.last_second)
 		glassed_ai_find();
@@ -820,6 +1469,10 @@ static void glassed_ai_covenant_tick(
 		glassed_ai_units_second(second);
 		if (!network_game_distributed_client() && glassed_ai.placed)
 			glassed_ai_hits();
+		if (!network_game_distributed_client() && glassed_ai.marines_placed)
+			glassed_ai_side_hits();
+		if (glassed_ai.marines_test_on)
+			glassed_ai_marines_test_second(second);
 		glassed_ai.last_second = second;
 	}
 	if (!glassed_ai.counted && second >= GLASSED_AI_COUNT_SECOND)
@@ -839,6 +1492,99 @@ short glassed_ai_covenant_units(
 {
 	*units = glassed_ai.tracked_unit;
 	return glassed_ai.covenant ? glassed_ai.tracked_count : 0;
+}
+
+boolean glassed_ai_marines_turned_on(
+	long player_index)
+{
+	return glassed_ai.marines && player_index != NONE &&
+		glassed_ai_provoked(glassed_ai.provoked, glassed_ai_absolute(player_index));
+}
+
+short glassed_ai_team_is_enemy(
+	short our_team_index,
+	short other_team_index)
+{
+	if (!glassed_ai.marines)
+		return NONE;
+	return glassed_ai_marines_enemy(our_team_index, other_team_index, glassed_ai.fight, glassed_ai.provoked);
+}
+
+void glassed_ai_damage(
+	short attacker_team_index,
+	long object_index,
+	real *damage)
+{
+	struct object_datum *object;
+	real share;
+
+	if (!glassed_ai.marines || !glassed_ai.marines_config || attacker_team_index == NONE ||
+		(object = object_try_and_get(object_index)) == NULL)
+	{
+		return;
+	}
+	share = glassed_ai_marines_damage(attacker_team_index, object->object.owner_team_index,
+		glassed_ai.marines_config->ai_damage);
+	*damage *= share;
+	if ((attacker_team_index == GLASSED_AI_TEAM_MARINES && object->object.owner_team_index == GLASSED_AI_TEAM_COVENANT) ||
+		(attacker_team_index == GLASSED_AI_TEAM_COVENANT && object->object.owner_team_index == GLASSED_AI_TEAM_MARINES))
+	{
+		short side = attacker_team_index == GLASSED_AI_TEAM_MARINES ? 0 : 1;
+
+		glassed_ai.side_hits[side]++;
+		glassed_ai.side_damage[side] += *damage;
+	}
+}
+
+long glassed_ai_write_network_state(
+	byte *buffer,
+	long size)
+{
+	if (size < 1 + GLASSED_AI_PROVOKED_BYTES)
+		return 0;
+	buffer[0] = glassed_ai.fight ? 1 : 0;
+	csmemcpy(buffer + 1, glassed_ai.provoked, GLASSED_AI_PROVOKED_BYTES);
+	return 1 + GLASSED_AI_PROVOKED_BYTES;
+}
+
+long glassed_ai_read_network_state(
+	byte const *buffer,
+	long size)
+{
+	if (size < 1 + GLASSED_AI_PROVOKED_BYTES || buffer[0] > 1)
+		return NONE;
+	glassed_ai.state_read = TRUE;
+	glassed_ai.state_fight = buffer[0] != 0;
+	csmemcpy(glassed_ai.state_provoked, buffer + 1, GLASSED_AI_PROVOKED_BYTES);
+	return 1 + GLASSED_AI_PROVOKED_BYTES;
+}
+
+void glassed_ai_take_network_state(
+	void)
+{
+	boolean changed = FALSE;
+	long slot;
+
+	if (!glassed_ai.state_read || !glassed_ai.marines)
+		return;
+	glassed_ai.state_read = FALSE;
+	if (glassed_ai.state_fight && !glassed_ai.fight)
+	{
+		glassed_ai.fight = TRUE;
+		changed = TRUE;
+		platform_log("glassed ai: t%ld the host's state: the Marines' fight on", royale_match_time());
+	}
+	for (slot = 0; slot < GLASSED_AI_TEAM_SLOTS; slot++)
+	{
+		if (glassed_ai_provoked(glassed_ai.state_provoked, slot) && !glassed_ai_provoked(glassed_ai.provoked, slot))
+		{
+			glassed_ai.provoked[slot >> 3] |= (unsigned char)(1 << (slot & 7));
+			changed = TRUE;
+			platform_log("glassed ai: t%ld the host's state: the Marines turned on player %ld", royale_match_time(), slot);
+		}
+	}
+	if (changed)
+		ai_update_team_status();
 }
 
 boolean royale_map_ai_off(
@@ -941,8 +1687,12 @@ void glassed_ai_new_map(
 {
 	char const *test_value;
 	char const *kill_value;
+	char const *marines_value;
 	struct glassed_ai_test test;
+	struct glassed_ai_marines_test marines_test;
 	boolean covenant;
+	boolean marines;
+	char shown[GLASSED_AI_SHOWN_MAXIMUM + 1];
 
 	glassed_ai_clear();
 	if (!royale_glassed())
@@ -967,6 +1717,34 @@ void glassed_ai_new_map(
 		" slot; %s %d of the island file's squads at the drop", GLASSED_AI_PLAYER_TEAM_FIRST,
 		network_game_distributed_client() ? "the host draws and places" : "this machine draws and places",
 		GLASSED_AI_SQUADS_DRAWN);
+	/* (the Marines, with the Covenant alone: HALO_GLASSED_MARINES_TEST=off
+	leaves them out whatever the gametype says, with no line, on every
+	machine of a run, so it logs as a Glassed game did before them) */
+	marines = !TEST_FLAG(game_variant_options_get()->glassed_left_out, _glassed_left_out_marines_bit);
+	marines_value = royale_test_setting("HALO_GLASSED_MARINES_TEST");
+	if (marines_value && !glassed_ai_marines_test_parse(marines_value, &marines_test))
+	{
+		boolean cut = glassed_ai_shown(marines_value, shown);
+
+		platform_log("glassed ai: HALO_GLASSED_MARINES_TEST refused (%s%s): off, or <slot>:<watch>:<step>[:<provoke>]"
+			" match seconds; the gametype's Marines are played", shown, cut ? "..." : "");
+	}
+	else if (marines_value && marines_test.off)
+		marines = FALSE;
+	else if (marines_value && marines)
+	{
+		glassed_ai.marines_test_on = TRUE;
+		glassed_ai.marines_test = marines_test;
+		platform_log("glassed ai: the Marines' test on: player %ld watches from second %ld, steps in at %ld, hits a"
+			" Marine at %ld", marines_test.slot, marines_test.watch_second, marines_test.step_second,
+			marines_test.provoke_second);
+	}
+	if (!marines)
+		return;
+	glassed_ai.marines = TRUE;
+	platform_log("glassed ai: the Marines on (the gametype's MARINES): %s the island file's Marines and the squad they"
+		" fight at the drop; no enemies of that squad until a player on the ground comes near, nor of a player until"
+		" that player hurts one", network_game_distributed_client() ? "the host places" : "this machine places");
 }
 
 void glassed_ai_reset(

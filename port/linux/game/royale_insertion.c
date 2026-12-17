@@ -1832,6 +1832,13 @@ boolean royale_insertion_ride_spot(long player_index, real *x, real *y)
 	return TRUE;
 }
 
+boolean royale_insertion_on_ground(long player_index)
+{
+	struct insertion_player *state = insertion_player_get(player_index);
+
+	return state && state->pelican == NONE && state->ride == NONE && !state->falling;
+}
+
 boolean royale_insertion_running(void)
 {
 	return TRUE;
