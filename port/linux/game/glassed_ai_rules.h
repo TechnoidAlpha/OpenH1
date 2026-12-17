@@ -97,9 +97,12 @@ Covenant only once their fight has started; the Marines and a player's team
 (either way round) only once that player has hurt one. NONE for a pair
 they have no say in */
 short glassed_ai_marines_enemy(short our_team, short other_team, boolean fight, unsigned char const *provoked);
-/* the share of a hit's damage the Marines' rule leaves: ai_damage for a hit
-by either side's AI on the other's, the whole for any other */
-real glassed_ai_marines_damage(short attacker_team, short victim_team, real ai_damage);
+/* the share of a hit's damage the Marines' rule leaves, given the Marines'
+say on the pair (glassed_ai_marines_enemy's): none for a Marine's stray hit
+on what is not its enemy (a player it has not turned on, the Covenant before
+the fight), ai_damage for a hit by either side's AI on the other's, the
+whole for any other */
+real glassed_ai_marines_damage(short attacker_team, short victim_team, short enemy, real ai_damage);
 /* whether a player starts the fight: on the ground, within the radius */
 boolean glassed_ai_marines_start(boolean on_ground, real distance, real radius);
 /* HALO_GLASSED_MARINES_TEST's value: TRUE, out filled, only for off or

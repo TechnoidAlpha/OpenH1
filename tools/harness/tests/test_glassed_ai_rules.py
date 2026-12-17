@@ -90,6 +90,9 @@ NEGATIVE_CONTROLS = {
     # the quarter left out: the AI's hits on each other whole
     "marines-quarter-left-out": (("\t\treturn ai_damage;\n", "\t\treturn 1.0f;\n"), "marines_damage",
                                  "a Marine's hit on the Covenant not a quarter"),
+    # a Marine's stray hit on a player it has not turned on hurts
+    "marines-stray-hits-hurt": (("\tif (attacker_team == GLASSED_AI_TEAM_MARINES && enemy == FALSE)\n\t\treturn 0.0f;\n", ""),
+                                "marines_damage", "a Marine's stray hit on a player it has not turned on did damage"),
     # the share taken by a player's hit too
     "marines-quarter-on-players": (("(attacker_team == GLASSED_AI_TEAM_COVENANT && victim_team == GLASSED_AI_TEAM_MARINES))\n\t{\n\t\treturn ai_damage;",
                                     "(attacker_team == GLASSED_AI_TEAM_COVENANT && victim_team == GLASSED_AI_TEAM_MARINES) ||\n"

@@ -208,8 +208,11 @@ short glassed_ai_marines_enemy(
 real glassed_ai_marines_damage(
 	short attacker_team,
 	short victim_team,
+	short enemy,
 	real ai_damage)
 {
+	if (attacker_team == GLASSED_AI_TEAM_MARINES && enemy == FALSE)
+		return 0.0f;
 	if ((attacker_team == GLASSED_AI_TEAM_MARINES && victim_team == GLASSED_AI_TEAM_COVENANT) ||
 		(attacker_team == GLASSED_AI_TEAM_COVENANT && victim_team == GLASSED_AI_TEAM_MARINES))
 	{

@@ -1596,7 +1596,8 @@ void object_cause_damage(
 	}
 	/* port: Glassed's Marines and Covenant at the crashed Pelican hit each
 	other for a share of the damage, so their fight lasts while players are
-	there (port/linux/game/glassed_ai.c); nothing outside such a game */
+	there, and a Marine's stray hit on a player it has not turned on does
+	none (port/linux/game/glassed_ai.c); nothing outside such a game */
 	glassed_ai_damage(damage->owner_team_index, object_index, &total_damage);
 
 	/* port: a hijacker's blow on the Scorpion's hatch, a share of its

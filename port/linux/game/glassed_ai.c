@@ -36,8 +36,10 @@ has hurt a Marine (the host reads the Marines' attackers each tick), for
 the rest of the match. Each change refreshes every actor's knowledge of its
 enemies (ai_update_team_status). The host's fight and turned bits ride in
 Royale's network state (royale.c), so every machine answers alike. A hit by
-either side's AI on the other's does the file's ai_damage of its damage
-(glassed_ai_damage, damage.c, the host's). Bots fight a Marine only once
+either side's AI on the other's does the file's ai_damage of its damage, and
+a Marine's stray hit on what is not its enemy (a player it has not turned
+on, in the line of its fire) none (glassed_ai_damage, damage.c, the
+host's). Bots fight a Marine only once
 the Marines have turned on that bot. Lines: the placement and the middle,
 the wait (every ten seconds), the start and who started it, each player
 turned on, each second's hits between the sides, the second the last of
@@ -801,11 +803,12 @@ static void glassed_ai_marines_place(
 		&team_before, &actors, &actors_encounter_index);
 	short tracked;
 	short counted[3] = { 0, 0, 0 };
-	real_point3d sum = { 0.0f, 0.0f, 0.0f };
+	real_point3d sum;
 
 	if (encounter_index == NONE)
 		return;
 	glassed_ai.marines_encounter = encounter_index;
+	sum.x = sum.y = sum.z = 0.0f;
 	for (tracked = 0; tracked < glassed_ai.tracked_count; tracked++)
 	{
 		real_point3d origin;
@@ -1524,6 +1527,7 @@ void glassed_ai_damage(
 		return;
 	}
 	share = glassed_ai_marines_damage(attacker_team_index, object->object.owner_team_index,
+		glassed_ai_marines_enemy(attacker_team_index, object->object.owner_team_index, glassed_ai.fight, glassed_ai.provoked),
 		glassed_ai.marines_config->ai_damage);
 	*damage *= share;
 	if ((attacker_team_index == GLASSED_AI_TEAM_MARINES && object->object.owner_team_index == GLASSED_AI_TEAM_COVENANT) ||

@@ -54,7 +54,8 @@ Covenant not enemies until their fight starts, nor the Marines and a player
 until that player hurts one */
 short glassed_ai_team_is_enemy(short our_team_index, short other_team_index);
 /* damage.c's (the host's, which deals all damage): a hit by either side's
-AI on the other's scaled to the island file's share, and counted */
+AI on the other's scaled to the island file's share, and counted; a
+Marine's stray hit on what is not its enemy none */
 void glassed_ai_damage(short attacker_team_index, long object_index, real *damage);
 /* royale.c's network state, a Glassed game's: the Marines' fight and the
 players they have turned on, the host's written (the bytes, 0 if size is

@@ -325,17 +325,20 @@ int main(int argc, char **argv)
 	}
 	else CASE("marines_damage")
 	{
-		CHECK(glassed_ai_marines_damage(2, 3, 0.25f) == 0.25f, "a Marine's hit on the Covenant not a quarter (%f)",
-			glassed_ai_marines_damage(2, 3, 0.25f));
-		CHECK(glassed_ai_marines_damage(3, 2, 0.25f) == 0.25f, "the Covenant's hit on a Marine not a quarter (%f)",
-			glassed_ai_marines_damage(3, 2, 0.25f));
-		CHECK(glassed_ai_marines_damage(10, 2, 0.25f) == 1.0f && glassed_ai_marines_damage(12, 3, 0.25f) == 1.0f,
+		CHECK(glassed_ai_marines_damage(2, 3, TRUE, 0.25f) == 0.25f, "a Marine's hit on the Covenant not a quarter (%f)",
+			glassed_ai_marines_damage(2, 3, TRUE, 0.25f));
+		CHECK(glassed_ai_marines_damage(3, 2, TRUE, 0.25f) == 0.25f, "the Covenant's hit on a Marine not a quarter (%f)",
+			glassed_ai_marines_damage(3, 2, TRUE, 0.25f));
+		CHECK(glassed_ai_marines_damage(10, 2, FALSE, 0.25f) == 1.0f && glassed_ai_marines_damage(12, 3, NONE, 0.25f) == 1.0f,
 			"a player's hit on the AI scaled");
-		CHECK(glassed_ai_marines_damage(2, 10, 0.25f) == 1.0f && glassed_ai_marines_damage(3, 11, 0.25f) == 1.0f,
+		CHECK(glassed_ai_marines_damage(2, 10, TRUE, 0.25f) == 1.0f && glassed_ai_marines_damage(3, 11, NONE, 0.25f) == 1.0f,
 			"the AI's hit on a player scaled");
-		CHECK(glassed_ai_marines_damage(3, 3, 0.25f) == 1.0f && glassed_ai_marines_damage(2, 2, 0.25f) == 1.0f,
+		CHECK(glassed_ai_marines_damage(2, 10, FALSE, 0.25f) == 0.0f,
+			"a Marine's stray hit on a player it has not turned on did damage");
+		CHECK(glassed_ai_marines_damage(2, 3, FALSE, 0.25f) == 0.0f, "a Marine's hit on the Covenant before the fight did damage");
+		CHECK(glassed_ai_marines_damage(3, 3, NONE, 0.25f) == 1.0f && glassed_ai_marines_damage(2, 2, NONE, 0.25f) == 1.0f,
 			"a side's hit on its own scaled");
-		CHECK(glassed_ai_marines_damage(NONE, 2, 0.25f) == 1.0f && glassed_ai_marines_damage(2, NONE, 0.25f) == 1.0f,
+		CHECK(glassed_ai_marines_damage(NONE, 2, NONE, 0.25f) == 1.0f && glassed_ai_marines_damage(2, NONE, NONE, 0.25f) == 1.0f,
 			"a hit with no team scaled");
 	}
 	else CASE("marines_start")
